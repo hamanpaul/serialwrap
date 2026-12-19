@@ -1,0 +1,900 @@
+"""P9-T5B 子 PR 5B-3：L2／L3 產生端（regression plugin、realhw）的紅燈測試。
+
+依據 design-5b3-t16a §3.4（P-1～P-6）、§5.2 情況表 PD 列，以及 §12.2 的 P-8（``EndpointDaemon``，擁有者
+12-19 裁決 D1 (a)＋編排者更正：有 endpoint 時改用本側 daemon 的 on-demand ``daemon restart``）。
+- 比照 ``tests/test_realhw_main.py``：preflight 的 I/O、bench lock、能力探測一律 monkeypatch；``subprocess.run``
+  換成依 argv 回應的 ``ProcTable``（記錄 argv／env，不執行任何東西），``Popen`` 等一律丟 ``AssertionError``。
+  因此不會真的執行 serialwrap、git（含 fetch）、sudo、systemctl、tmux 或 testpilot。
+- regression plugin 需要 ``testpilot.api``：以 ``sys.modules`` 放最小替身，測試結束即移除 plugin 模組。
+- HOME／USERPROFILE 指到暫存 home；PATH 只含空的暫存目錄。
+- 「未設 env」的對照列（P-1～P-6 受 plan:1785-1786 約束）在現行碼上即為綠燈，用來釘住行為不變。
+
+本檔為 core_portable：Linux 與 Windows CI 都會執行（安裝版型依 ``os.name`` 建 POSIX 或 Windows 形狀）。
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import importlib
+import json
+import os
+import subprocess
+import sys
+import types
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable
+
+import pytest
+import yaml
+
+from realhw import __main__ as realhw_main
+from realhw import deployed_content, drivers, frontends, harness
+from realhw import preflight as realhw_preflight
+from tools.stage3 import candidate_context
+
+pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+# testbed／realhw 設定的 human_frontend 與替身 argv 比對含 tmux 字串；子程序全由 ProcTable 攔截、PATH 為空目錄，從不啟動 tmux。
+RESOURCE_AUDIT_WAIVERS = {"interactive_desktop": "只把 tmux 當設定字串與替身 argv 比對；子程序全由替身攔截，從不啟動 tmux"}
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
+TESTBED_ENV = "SW_STAGE3_TESTBED"
+START_PID = 4202
+END_PID = 5303
+DAEMON_VERSION = "0.5.1"
+VALID_CONTEXT = {
+    "candidate_round_id": "0123456789abcdef0123456789abcdef",
+    "rc_tag": "v1.0.0-rc.1",
+    "platform": "linux",
+    "archive_sha256": "a" * 64,
+    "artifact_id": "b" * 64,
+    "required_cases_sha256": "c" * 64,
+    "run_id": "pd-producers-run",
+}
+MISSING_CAPS = {"human_frontend": "cap_missing:human_frontend", "supervisor_runtime": "cap_missing:supervisor_runtime"}
+# regression 替身案例：非破壞性 PASS／FAIL、需 human_frontend（能力缺項 SKIP）、破壞性（testbed 未解鎖 SKIP）。
+REG_CASES = ("f1-limits-queryable", "f1-newline-rejected", "f5-deferred-bytes-flushed", "f4-usb-fast-reattach")
+REG_RESULTS = {"f1-newline-rejected": {"verdict": "FAIL", "category": "test", "reason_code": "fake_fail",
+                                       "reason": "替身 FAIL"}}
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# ---------------------------------------------------------------- 子程序替身
+
+
+class ProcTable:
+    """``subprocess.run`` 的替身：依 argv 回應 serialwrap CLI、git、systemctl／sudo，記錄每次呼叫。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.pid = START_PID
+        self.status_ok = True
+        self.status_queue: list[tuple[int, dict[str, Any]]] = []
+        self.restart_rc = 0
+        self.version = DAEMON_VERSION
+
+    @staticmethod
+    def cli_words(argv: list[str]) -> list[str]:
+        words: list[str] = []
+        skip = False
+        for token in argv[1:]:
+            if skip:
+                skip = False
+                continue
+            if token in {"--endpoint", "--socket"}:
+                skip = True
+                continue
+            if token.startswith(("--endpoint=", "--socket=")) or token == "--force-spawn":
+                continue
+            words.append(token)
+        return words
+
+    def _status(self) -> tuple[int, dict[str, Any]]:
+        if self.status_queue:
+            return self.status_queue.pop(0) if len(self.status_queue) > 1 else self.status_queue[0]
+        if not self.status_ok:
+            return 1, {"ok": False, "error_code": "DAEMON_NOT_RUNNING"}
+        return 0, {"ok": True, "running": True, "pid": self.pid, "version": self.version, "wal": {"healthy": True}}
+
+    def answer(self, argv: list[str]) -> tuple[int, str]:
+        program = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe") if argv else ""
+        if program == "git":
+            return 0, "abc1234\n"
+        if program == "systemctl":
+            return 0, "MainPID=0\n"
+        if program in {"sudo", "tmux", "nohup"}:
+            return 0, ""
+        words = self.cli_words(argv)
+        if words[:1] == ["--version"]:
+            return 0, f"serialwrap {self.version}\n"
+        if words[:2] == ["daemon", "status"]:
+            rc, doc = self._status()
+            return rc, json.dumps(doc)
+        if words[:2] == ["daemon", "restart"]:
+            return self.restart_rc, json.dumps({"ok": self.restart_rc == 0})
+        if words[:1] == ["doctor"]:
+            return 0, json.dumps({"ok": True, "checks": [{"name": "stub", "ok": True}]})
+        if words[:2] == ["session", "list"]:
+            return 0, json.dumps({"ok": True, "sessions": [{"com": "TEST0", "state": "READY"}]})
+        if words[:2] == ["remote", "status"]:
+            return 0, json.dumps({"ok": True})
+        return 0, "{}"
+
+    def __call__(self, argv: Any, *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
+        call_argv = [os.fspath(token) for token in argv]
+        env = kwargs.get("env")
+        self.calls.append({"argv": call_argv, "env": None if env is None else dict(env)})
+        rc, stdout = self.answer(call_argv)
+        text = bool(kwargs.get("text") or kwargs.get("encoding") or kwargs.get("universal_newlines"))
+        out: Any = stdout if text else stdout.encode("utf-8")
+        err: Any = "" if text else b""
+        return subprocess.CompletedProcess(call_argv, rc, stdout=out, stderr=err)
+
+    def matching(self, *words: str) -> list[dict[str, Any]]:
+        return [call for call in self.calls if self.cli_words(call["argv"])[:len(words)] == list(words)]
+
+
+def _refuse(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError(f"產生端測試不得啟動真實子程序：{args[:1]!r}")
+
+
+# ---------------------------------------------------------------- 替身安裝與 bench
+
+
+def _make_install(root: Path) -> tuple[Path, Path, Path]:
+    """建立宣告 cli 與 daemon launcher 的最小安裝（依平台版型）；回傳 (bundle, CLI, launcher)。"""
+    cli_bytes, daemon_bytes = b"pd-cli\n", b"pd-daemon\n"
+    if os.name == "nt":
+        bundle = root / "versions" / "v1"
+        bindir = root / "bin"
+        (bundle / "bin").mkdir(parents=True)
+        bindir.mkdir(parents=True)
+        for directory in (bindir, bundle / "bin"):
+            (directory / "serialwrap.exe").write_bytes(cli_bytes)
+            (directory / "serialwrapd.exe").write_bytes(daemon_bytes)
+        (bindir / "current-release.json").write_text(json.dumps({"dir": "versions/v1"}), encoding="utf-8")
+        cli, launcher, cli_rel, launcher_rel = (bindir / "serialwrap.exe", bundle / "bin" / "serialwrapd.exe",
+                                                "bin/serialwrap.exe", "bin/serialwrapd.exe")
+    else:
+        bundle = root
+        bindir = root / "bin"
+        bindir.mkdir(parents=True)
+        cli, launcher = bindir / "serialwrap", bindir / "serialwrapd"
+        cli.write_bytes(cli_bytes)
+        launcher.write_bytes(daemon_bytes)
+        cli.chmod(0o755)
+        launcher.chmod(0o755)
+        cli_rel, launcher_rel = "bin/serialwrap", "bin/serialwrapd"
+    manifest = {
+        "schema_version": 1,
+        "components": {
+            "cli": {"path": cli_rel, "sha256": hashlib.sha256(cli_bytes).hexdigest()},
+            "daemon": {"implementation": "rust",
+                       "launcher": {"path": launcher_rel, "sha256": hashlib.sha256(daemon_bytes).hexdigest()}},
+        },
+    }
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return bundle, cli, launcher
+
+
+@dataclass
+class Bench:
+    root: Path
+    home: Path
+    bundle: Path
+    cli: Path
+    launcher: Path
+    plugin_dir: Path
+    procs: ProcTable
+    measures: list[tuple[str, Any]] = field(default_factory=list)
+    lives: list[tuple[Any, Any]] = field(default_factory=list)
+    unavailable_pids: set[int] = field(default_factory=set)
+    bench_fds: list[int] = field(default_factory=list)
+
+
+@pytest.fixture
+def bench(tmp_path, monkeypatch) -> Bench:
+    home = tmp_path / "home"
+    home.mkdir()
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    bundle, cli, launcher = _make_install(tmp_path / "inst")
+    plugin_dir = tmp_path / "plugin"
+    plugin_dir.mkdir()
+    procs = ProcTable()
+    state = Bench(root=tmp_path, home=home, bundle=bundle, cli=cli, launcher=launcher, plugin_dir=plugin_dir,
+                  procs=procs)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("PATH", str(empty_bin))
+    for key in (CONTEXT_ENV, TESTBED_ENV, "SERIALWRAP_ENDPOINT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(subprocess, "run", procs)
+    for name in ("Popen", "call", "check_call", "check_output"):
+        monkeypatch.setattr(subprocess, name, _refuse)
+    monkeypatch.setattr(os, "system", _refuse)
+
+    monkeypatch.setattr(realhw_preflight, "_git_behind", lambda repo_root: 0)
+    monkeypatch.setattr(realhw_preflight, "_tools_missing", lambda *a, **k: [])
+    monkeypatch.setattr(realhw_preflight, "_leaked_daemons", lambda: [])
+    monkeypatch.setattr(realhw_preflight, "_other_pytest", lambda: False)
+    monkeypatch.setattr(realhw_preflight, "_state_polluted", lambda *a, **k: False)
+    monkeypatch.setattr(realhw_preflight, "_external_testpilot", lambda: [])
+    monkeypatch.setattr(realhw_preflight, "bench_lock_path", lambda *a, **k: tmp_path / "bench.lock")
+
+    def acquire(path: Path) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        state.bench_fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(realhw_preflight, "acquire_benchlock", acquire)
+    monkeypatch.setattr(realhw_preflight, "platform_missing_caps", lambda *a, **k: dict(MISSING_CAPS))
+    monkeypatch.setattr(frontends, "frontend_capability", lambda *a, **k: (True, "stub"))
+
+    original_measure = deployed_content.measure
+
+    def measure(cli_exe: Any, *, daemon_argv: Any = None, now: Any = None) -> dict[str, Any]:
+        state.measures.append((os.fspath(cli_exe), None if daemon_argv is None else list(daemon_argv)))
+        return original_measure(cli_exe, daemon_argv=daemon_argv, now=now)
+
+    def live_daemon(pid: Any, install: Any) -> dict[str, Any]:
+        state.lives.append((pid, install))
+        if int(pid) in state.unavailable_pids:
+            return {"pid": int(pid), "image_path": None, "image_sha256": None, "in_install": False,
+                    "error": "image_unavailable"}
+        return {"pid": int(pid), "image_path": str(launcher.resolve()), "image_sha256": _sha256(launcher),
+                "in_install": True, "error": None}
+
+    monkeypatch.setattr(deployed_content, "measure", measure)
+    monkeypatch.setattr(deployed_content, "live_daemon", live_daemon)
+    return state
+
+
+def _context_file(bench: Bench, doc: dict[str, Any] | None = None, *, name: str = "run-context.json") -> Path:
+    path = bench.root / name
+    path.write_text(json.dumps(VALID_CONTEXT if doc is None else doc, sort_keys=True), encoding="utf-8")
+    return path
+
+
+def _expected_context(path: Path) -> dict[str, Any]:
+    raw = path.read_bytes()
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "context": dict(candidate_context.load_run_context_bytes(raw))}
+
+
+# ---------------------------------------------------------------- regression plugin 驅動
+
+
+@pytest.fixture
+def plugin_mod(monkeypatch, bench) -> Any:
+    """以最小 ``testpilot.api`` 替身 import regression plugin；結束後移除 plugin 模組。"""
+    api = types.ModuleType("testpilot.api")
+
+    class PluginBase:  # noqa: D401 - 替身
+        """testpilot PluginBase 替身。"""
+
+    @dataclass
+    class PreparedRun:
+        cases: list
+        artifacts: dict = field(default_factory=dict)
+
+    api.PluginBase = PluginBase
+    api.PreparedRun = PreparedRun
+    package = types.ModuleType("testpilot")
+    package.__path__ = []  # type: ignore[attr-defined]
+    package.api = api  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "testpilot", package)
+    monkeypatch.setitem(sys.modules, "testpilot.api", api)
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "regression"))
+    sys.modules.pop("serialwrap_regression.plugin", None)
+    module = importlib.import_module("serialwrap_regression.plugin")
+    from serialwrap_regression import core, preflight as reg_preflight
+    from realhw.harness import CaseResult
+
+    monkeypatch.setattr(reg_preflight, "_tools_missing", lambda *a, **k: [])
+
+    def run_case(case_id: str, ctx: Any) -> Any:
+        values = dict(REG_RESULTS.get(case_id, {"verdict": "PASS"}))
+        return CaseResult(**values)
+
+    monkeypatch.setattr(core, "run_case_blackbox", run_case)
+    yield module
+    sys.modules.pop("serialwrap_regression.plugin", None)
+
+
+def _testbed_doc(bench: Bench, **overrides: Any) -> dict[str, Any]:
+    doc = {
+        "serialwrap_exe": str(bench.cli),
+        "bench_lock_path": str(bench.root / "bench.lock"),
+        "human_frontend": "tmux",
+        "cross_os_probe_argv": [],
+        "allow_destructive": False,
+        "tmux_prefix": "swreg-pd",
+        "boards": [{"com": "TEST0", "alias": "pd-dut", "serial": "pd-0", "platform": "shell"}],
+        "timeouts": {"ready_wait_s": 1, "boot_wait_s": 1, "cmd_timeout_s": 1},
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _write_yaml(path: Path, doc: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return path
+
+
+def _drive_plugin(mod: Any, bench: Bench, case_ids: tuple[str, ...] = REG_CASES, *,
+                  before_end: Callable[[], None] | None = None) -> dict[str, Any]:
+    """依 TestPilot run_loop 的順序驅動 plugin：prepare_run → 逐案 setup/execute/evaluate/teardown → reporter。"""
+    if not (bench.plugin_dir / "testbed.yaml.example").exists():
+        _write_yaml(bench.plugin_dir / "testbed.yaml.example", _testbed_doc(bench))
+    plugin = mod.Plugin()
+    plugin.plugin_root = bench.plugin_dir
+    try:
+        prepared = plugin.prepare_run(list(case_ids))
+        for case in prepared.cases:
+            plugin.setup_env(case, None)
+            step = plugin.execute_step(case, case["steps"][0], None)
+            plugin.evaluate(case, {"steps": {"exec": step}})
+            plugin.teardown(case, None)
+        if before_end is not None:
+            before_end()
+        artifact_dir = bench.root / "artifacts"
+        plugin.create_reporter().build_reports(SimpleNamespace(
+            artifacts=prepared.artifacts, artifact_dir=artifact_dir, fw_ver="", run_id="pd-run", cases=[]))
+        report_dir = Path(plugin.ctx.report_dir) if plugin.ctx is not None else artifact_dir
+        return json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
+    finally:
+        fd = getattr(plugin, "_benchlock_fd", None)
+        if fd is not None:
+            os.close(fd)
+            plugin._benchlock_fd = None
+
+
+def _reports_under(root: Path) -> list[Path]:
+    return sorted(root.rglob("report.json"))
+
+
+# ---------------------------------------------------------------- realhw 驅動
+
+
+def _realhw_cfg(bench: Bench, **overrides: Any) -> Path:
+    cfg = {
+        "boards": [{"com": "TEST0", "serial": "pd-0"}],
+        "tmux_prefix": "realhw-pd",
+        "usbipd_exe": "",
+        "win_serialwrap_exe": "",
+        "serialwrap_exe": str(bench.cli),
+        "human_frontend": "tmux",
+        "bench_lock_path": str(bench.root / "bench.lock"),
+    }
+    cfg.update(overrides)
+    path = bench.root / "realhw-config.json"
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    return path
+
+
+@dataclass
+class RealhwRun:
+    rc: int
+    report_dir: Path
+    ctx: Any
+    run_cases_calls: int
+
+    def report(self) -> dict[str, Any]:
+        return json.loads((self.report_dir / "report.json").read_text(encoding="utf-8"))
+
+
+def _run_realhw(bench: Bench, monkeypatch: Any, selection: list[str], *, cfg: dict[str, Any] | None = None,
+                during: Callable[[], None] | None = None, real_cases: bool = False) -> RealhwRun:
+    """以替身跑 ``realhw.__main__.main``；預設以替身取代 ``harness.run_cases`` 並攔下 ctx。"""
+    config = _realhw_cfg(bench, **(cfg or {}))
+    report_dir = bench.root / "realhw-report"
+    captured: dict[str, Any] = {"ctx": None, "calls": 0}
+    original = harness.run_cases
+
+    def run_cases(cases: Any, ctx: Any, **kwargs: Any) -> Any:
+        captured["ctx"] = ctx
+        captured["calls"] += 1
+        results = original(cases, ctx, **kwargs) if real_cases else []
+        if during is not None:
+            during()
+        return results
+
+    monkeypatch.setattr(harness, "run_cases", run_cases)
+    rc = realhw_main.main(["--config", str(config), *selection, "--report-dir", str(report_dir)])
+    return RealhwRun(rc, report_dir, captured["ctx"], captured["calls"])
+
+
+def _to_end_pid(bench: Bench) -> Callable[[], None]:
+    def switch() -> None:
+        bench.procs.pid = END_PID
+    return switch
+
+
+def _status_gone(bench: Bench) -> Callable[[], None]:
+    def switch() -> None:
+        bench.procs.status_ok = False
+    return switch
+
+
+def _norm(path: Any) -> str:
+    return os.path.normcase(os.path.realpath(os.fspath(path)))
+
+
+# ---------------------------------------------------------------- P-1 凍結 context
+
+
+@pytest.mark.parametrize("variant", ["valid", "invalid", "unset"])
+def test_plugin_stage3_context(bench, plugin_mod, monkeypatch, variant):
+    """PT-01（P-1）：plugin 在選案前驗證 context；合法 → meta.stage3_context；不合法 → PreflightRefused（不 preflight、不寫報告）。"""
+    if variant == "valid":
+        path = _context_file(bench)
+        monkeypatch.setenv(CONTEXT_ENV, str(path))
+        monkeypatch.setenv(TESTBED_ENV, str(_write_yaml(bench.root / "side" / "testbed.yaml", _testbed_doc(bench))))
+        report = _drive_plugin(plugin_mod, bench)
+        assert report["meta"]["stage3_context"] == _expected_context(path)
+        return
+
+    if variant == "invalid":
+        broken = dict(VALID_CONTEXT)
+        broken.pop("run_id")
+        path = _context_file(bench, broken)
+        with pytest.raises(ValueError) as reason:
+            candidate_context.load_run_context_bytes(path.read_bytes())
+        monkeypatch.setenv(CONTEXT_ENV, str(path))
+        monkeypatch.setenv(TESTBED_ENV, str(_write_yaml(bench.root / "side" / "testbed.yaml", _testbed_doc(bench))))
+        from serialwrap_regression import preflight as reg_preflight
+
+        calls: list[Any] = []
+        original = reg_preflight.run_preflight
+        monkeypatch.setattr(reg_preflight, "run_preflight", lambda cfg: calls.append(cfg) or original(cfg))
+        with pytest.raises(plugin_mod.PreflightRefused) as refused:
+            _drive_plugin(plugin_mod, bench)
+        message = str(refused.value)
+        assert type(reason.value).__name__ in message
+        assert str(reason.value) not in message
+        assert str(path) not in message
+        assert calls == []
+        assert _reports_under(bench.home) == []
+        return
+
+    report = _drive_plugin(plugin_mod, bench)
+    assert "stage3_context" not in report["meta"]
+    assert [(row["id"], row["verdict"], row["reason_code"]) for row in report["results"]] == _REG_BASELINE_RESULTS
+
+
+def test_realhw_stage3_context_invalid_exits_2(bench, monkeypatch):
+    """PT-02（P-1）：realhw 的 context 不合法 → rc 2，案例未執行，不寫 report.json。"""
+    broken = dict(VALID_CONTEXT)
+    broken["rc_tag"] = "not-a-tag"
+    path = _context_file(bench, broken)
+    monkeypatch.setenv(CONTEXT_ENV, str(path))
+
+    run = _run_realhw(bench, monkeypatch, ["--only", "p0-doctor"])
+
+    assert run.rc == 2
+    assert run.run_cases_calls == 0
+    assert not (run.report_dir / "report.json").exists()
+
+
+# ---------------------------------------------------------------- P-2 testbed 路徑
+
+
+@pytest.mark.parametrize("variant", ["env_only", "context_without_testbed", "neither"])
+def test_plugin_testbed_env(bench, plugin_mod, monkeypatch, variant):
+    """PT-03（P-2）：設了 SW_STAGE3_TESTBED 就只讀該檔；設 context 卻沒設 testbed → PreflightRefused；都沒設照舊。
+
+    以報告 ``meta.boards`` 的 alias 判斷實際讀到哪一份 testbed（三份檔的 alias 各不相同）。
+    """
+    def board(alias: str) -> list[dict[str, str]]:
+        return [{"com": "TEST0", "alias": alias, "serial": "pd-0", "platform": "shell"}]
+
+    _write_yaml(bench.plugin_dir / "testbed.yaml.example", _testbed_doc(bench, boards=board("from-example")))
+    _write_yaml(bench.plugin_dir / "testbed.yaml", _testbed_doc(bench, boards=board("from-plugin-dir")))
+
+    if variant == "context_without_testbed":
+        monkeypatch.setenv(CONTEXT_ENV, str(_context_file(bench)))
+        with pytest.raises(plugin_mod.PreflightRefused):
+            _drive_plugin(plugin_mod, bench, ("f1-limits-queryable",))
+        assert _reports_under(bench.home) == []
+        return
+
+    expected = "from-plugin-dir"
+    if variant == "env_only":
+        side = _write_yaml(bench.root / "side" / "testbed.yaml", _testbed_doc(bench, boards=board("from-env")))
+        monkeypatch.setenv(TESTBED_ENV, str(side))
+        expected = "from-env"
+    report = _drive_plugin(plugin_mod, bench, ("f1-limits-queryable",))
+    assert [item["alias"] for item in report["meta"]["boards"]] == [expected]
+
+
+# ---------------------------------------------------------------- P-3 身分欄位
+
+
+def test_plugin_meta_identity_fields(bench, plugin_mod, monkeypatch):
+    """PT-04（P-3）：plugin 保留 resolve 的 cli_identity，補 started_at_utc 與 daemon_identity（version 取 preflight 查到的值）。"""
+    resolved = os.path.realpath(bench.cli)
+    identity = {"configured": str(bench.cli), "resolved": resolved, "sha256": _sha256(bench.cli), "pinned": True}
+    monkeypatch.setattr(realhw_preflight, "resolve_serialwrap_exe", lambda cfg: (resolved, dict(identity)))
+
+    report = _drive_plugin(plugin_mod, bench)
+
+    meta = report["meta"]
+    assert meta["cli_identity"] == identity
+    started = datetime.datetime.fromisoformat(meta["started_at_utc"])
+    assert started.utcoffset() == datetime.timedelta(0)
+    daemon = meta["daemon_identity"]
+    assert set(daemon) == {"pid", "version", "image_path", "image_sha256"}
+    assert daemon["version"] == DAEMON_VERSION
+    assert daemon["pid"] == START_PID
+
+
+# ---------------------------------------------------------------- P-4 daemon 量測
+
+
+@pytest.mark.parametrize("producer", ["regression", "realhw"])
+def test_producers_measure_daemon_launcher(bench, plugin_mod, monkeypatch, producer):
+    """PT-05（P-4）：兩次 measure 都收到 ``daemon_argv=[<install>/<launcher>]``，且以同一個解析後的 CLI 路徑為對象。"""
+    configured = bench.cli.parent / ".." / bench.cli.parent.name / bench.cli.name
+    if producer == "regression":
+        _write_yaml(bench.plugin_dir / "testbed.yaml.example", _testbed_doc(bench, serialwrap_exe=str(configured)))
+        _drive_plugin(plugin_mod, bench)
+    else:
+        run = _run_realhw(bench, monkeypatch, ["--only", "p0-doctor"], cfg={"serialwrap_exe": str(configured)})
+        assert run.rc == 0
+
+    assert len(bench.measures) == 2
+    expected_cli = os.path.realpath(configured)
+    for cli_arg, daemon_argv in bench.measures:
+        assert cli_arg == expected_cli
+        assert daemon_argv is not None and len(daemon_argv) == 1
+        assert _norm(daemon_argv[0]) == _norm(bench.launcher)
+
+
+@pytest.mark.parametrize("variant", ["ok", "end_unavailable"])
+def test_producers_daemon_live_start_end(bench, plugin_mod, monkeypatch, variant):
+    """PT-06（P-4）：daemon_live 起點、終點各一筆；終點 pid 取當下 daemon status；量不到時終點記 image_unavailable。"""
+    during = _to_end_pid(bench) if variant == "ok" else _status_gone(bench)
+
+    report = _drive_plugin(plugin_mod, bench, before_end=during)
+    bench.procs.pid, bench.procs.status_ok = START_PID, True
+    realhw_run = _run_realhw(bench, monkeypatch, ["--only", "p0-doctor"], during=during)
+    assert realhw_run.rc == 0
+
+    for meta in (report["meta"], realhw_run.report()["meta"]):
+        live = meta["deployed_content"]["daemon_live"]
+        assert len(live) == 2
+        assert live[0]["pid"] == START_PID and live[0]["error"] is None
+        if variant == "ok":
+            assert live[1]["pid"] == END_PID
+            assert live[1]["error"] is None and live[1]["in_install"] is True
+        else:
+            assert live[1]["error"] == "image_unavailable"
+
+
+# ---------------------------------------------------------------- P-5 explicit endpoint
+
+
+@pytest.mark.parametrize("variant", ["set", "unset"])
+def test_swcli_endpoint_prefix(bench, variant):
+    """PT-07（P-5）：``SwCli(exe, endpoint=E)`` 每次呼叫 argv 為 ``[exe, "--endpoint", E, *args]``；未給時與現行相同。"""
+    exe = str(bench.cli)
+    if variant == "set":
+        drivers.SwCli(exe, endpoint="tcp://127.0.0.1:1").run("session", "list")
+        assert bench.procs.calls[-1]["argv"] == [exe, "--endpoint", "tcp://127.0.0.1:1", "session", "list"]
+    else:
+        drivers.SwCli(exe).run("session", "list")
+        assert bench.procs.calls[-1]["argv"] == [exe, "session", "list"]
+
+
+def test_throwaway_never_gets_side_endpoint(bench, plugin_mod, monkeypatch):
+    """PT-08（P-5 已知危險）：設定檔有 endpoint 時 throwaway daemon 的呼叫不帶 ``--endpoint``、env 無 SERIALWRAP_ENDPOINT；只有 ctx.sw 帶。"""
+    from serialwrap_regression import core, guards
+
+    endpoint = "/run/sw-b.sock"
+    monkeypatch.setenv("SERIALWRAP_ENDPOINT", endpoint)
+    cfg = core.load_testbed(_write_yaml(bench.root / "side" / "testbed.yaml", _testbed_doc(bench, endpoint=endpoint)))
+    assert cfg["endpoint"] == endpoint
+    exe = str(bench.cli)
+
+    # 正例：本側 ctx.sw 帶 explicit endpoint（P-5）。
+    ctx = core.build_ctx(cfg, bench.root / "ctx-report")
+    ctx.sw.run("daemon", "status")
+    assert bench.procs.calls[-1]["argv"] == [exe, "--endpoint", endpoint, "daemon", "status"]
+
+    # 反例：案例以 ``ctx.cfg["serialwrap_exe"]`` 建 throwaway（比照 f10_device_handoff）；不呼叫 __enter__
+    # （會 Popen），直接套用 __enter__ 使用的同一個 throwaway_env。
+    workdir = bench.root / "ta"
+    throwaway = guards.ThrowawayDaemon(exe=str(ctx.cfg["serialwrap_exe"]), workdir=workdir,
+                                       by_id_dir=workdir / "by-id", profile_yaml="profiles: {}\n")
+    throwaway._env = guards.throwaway_env(workdir, workdir / "by-id", bench.root / "ta-run")
+    throwaway.run("daemon", "status")
+    call = bench.procs.calls[-1]
+    assert call["argv"] == [exe, "daemon", "status"]
+    assert "--endpoint" not in call["argv"]
+    assert call["env"] is not None and "SERIALWRAP_ENDPOINT" not in call["env"]
+
+
+# ---------------------------------------------------------------- 未設 env 的回歸對照
+
+
+# 改動前（5c5f3056）以本檔替身實跑取得的基準：results 的 (id, verdict, reason_code)、meta 鍵集合，
+# 以及與暫存路徑、時間、cases.yaml 內容無關的 meta 值。P-4 依設計改變 deployed_content，故不比其值。
+_VOLATILE_META = frozenset({"started_at", "started_at_utc", "deployed_content", "cases_yaml_sha256", "cli_identity"})
+_REG_BASELINE_RESULTS = [
+    ('f1-limits-queryable', 'PASS', ''),
+    ('f1-newline-rejected', 'FAIL', 'fake_fail'),
+    ('f5-deferred-bytes-flushed', 'SKIP', 'cap_missing:human_frontend'),
+    ('f4-usb-fast-reattach', 'SKIP', 'destructive_gated'),
+]
+_REG_BASELINE_KEYS = frozenset({
+    'allow_destructive',
+    'boards',
+    'cross_os_detail',
+    'cross_os_guard',
+    'daemon_pid',
+    'deployed_content',
+    'fw_ver',
+    'git',
+    'issues_map',
+    'pending_issue_cases',
+    'preflight_notes',
+    'run_id',
+    'started_at',
+    'tiers',
+    'version',
+})
+_REG_BASELINE_STABLE: dict[str, Any] = {
+    "allow_destructive": False,
+    "boards": [
+        {
+            "alias": "pd-dut",
+            "com": "TEST0",
+            "platform": "shell",
+            "serial": "pd-0"
+        }
+    ],
+    "cross_os_detail": None,
+    "cross_os_guard": "unconfigured",
+    "daemon_pid": 4202,
+    "fw_ver": "",
+    "git": "abc1234",
+    "issues_map": {
+        "f1-limits-queryable": [
+            "#129",
+            "#27"
+        ],
+        "f1-newline-rejected": [
+            "#27"
+        ],
+        "f4-usb-fast-reattach": [
+            "#300"
+        ],
+        "f5-deferred-bytes-flushed": [
+            "#78"
+        ]
+    },
+    "pending_issue_cases": [],
+    "preflight_notes": [
+        "跨 OS bench 守衛 unconfigured：未設定 probe"
+    ],
+    "run_id": "pd-run",
+    "tiers": "regression",
+    "version": "serialwrap 0.5.1"
+}
+_RH_BASELINE_RESULTS = [
+    ('fake-p0-pass', 'PASS', ''),
+    ('fake-p0-fail', 'FAIL', 'fake_fail'),
+    ('fake-p1-needs-docker', 'SKIP', 'docker_unavailable'),
+    ('fake-p1-destructive', 'PASS', ''),
+]
+_RH_BASELINE_KEYS = frozenset({
+    'capabilities_missing',
+    'cases_yaml_sha256',
+    'cli_identity',
+    'contract_revision',
+    'cross_os_detail',
+    'cross_os_guard',
+    'daemon_identity',
+    'deployed_content',
+    'git',
+    'preflight_notes',
+    'started_at',
+    'started_at_utc',
+    'tiers',
+    'uart_kind',
+    'version',
+    'win_daemon_holds',
+    'win_daemon_present',
+})
+_RH_BASELINE_STABLE: dict[str, Any] = {
+    "capabilities_missing": {
+        "docker": "docker_unavailable",
+        "human_frontend": "cap_missing:human_frontend",
+        "supervisor_runtime": "cap_missing:supervisor_runtime"
+    },
+    "contract_revision": None,
+    "cross_os_detail": None,
+    "cross_os_guard": "unconfigured",
+    "daemon_identity": {
+        "image_sha256": "8cadd70d71a215a65058489b5cd9944091d09658f200ce2f1fc2adeb7c8d2b46",
+        "pid": 4202,
+        "version": "0.5.1"
+    },
+    "git": "abc1234",
+    "preflight_notes": [],
+    "tiers": "p0,p1",
+    "uart_kind": "native",
+    "version": "serialwrap 0.5.1",
+    "win_daemon_holds": [],
+    "win_daemon_present": False
+}
+
+
+def _stable_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    stable = {key: value for key, value in meta.items() if key not in _VOLATILE_META}
+    if isinstance(stable.get("daemon_identity"), dict):
+        stable["daemon_identity"] = {key: value for key, value in stable["daemon_identity"].items()
+                                     if key != "image_path"}
+    return stable
+
+
+def _fake_realhw_registry() -> list[Any]:
+    def result(**values: Any) -> Callable[[Any], Any]:
+        return lambda ctx: harness.CaseResult(**values)
+
+    return [
+        harness.Case("fake-p0-pass", "p0", "替身 PASS", result(verdict="PASS")),
+        harness.Case("fake-p0-fail", "p0", "替身 FAIL", result(verdict="FAIL", category="test",
+                                                                reason_code="fake_fail", reason="替身 FAIL")),
+        harness.Case("fake-p1-needs-docker", "p1", "替身能力缺項", result(verdict="PASS"), requires=("docker",)),
+        harness.Case("fake-p1-destructive", "p1", "替身破壞性", result(verdict="PASS"), destructive=True),
+        harness.Case("fake-remote", "remote", "替身 remote（tier 未選）", result(verdict="PASS")),
+    ]
+
+
+def test_producers_unset_env_regression_control(bench, plugin_mod, monkeypatch):
+    """PT-09（plan:1785-1786）：不設任何 SW_STAGE3_* 時，選案與判定與改動前的基準相同；meta 只多不少。"""
+    report = _drive_plugin(plugin_mod, bench)
+    monkeypatch.setattr(harness, "REGISTRY", _fake_realhw_registry())
+    realhw_run = _run_realhw(bench, monkeypatch, ["--tier", "p0,p1"], real_cases=True)
+    assert realhw_run.rc == 1
+
+    for current, results, keys, stable in (
+        (report, _REG_BASELINE_RESULTS, _REG_BASELINE_KEYS, _REG_BASELINE_STABLE),
+        (realhw_run.report(), _RH_BASELINE_RESULTS, _RH_BASELINE_KEYS, _RH_BASELINE_STABLE),
+    ):
+        assert [(row["id"], row["verdict"], row["reason_code"]) for row in current["results"]] == results
+        assert keys <= set(current["meta"])
+        meta = _stable_meta(current["meta"])
+        for key, value in stable.items():
+            assert meta[key] == value, key
+
+
+# ---------------------------------------------------------------- P-6 安全欄位
+
+
+def test_producers_safety_marker(bench, plugin_mod, monkeypatch):
+    """PT-10（P-6、D7 (a)）：兩個產生端都在 meta.safety 寫 ``{"checked": false, "source": null}``。"""
+    report = _drive_plugin(plugin_mod, bench)
+    realhw_run = _run_realhw(bench, monkeypatch, ["--only", "p0-doctor"])
+
+    assert report["meta"]["safety"] == {"checked": False, "source": None}
+    assert realhw_run.report()["meta"]["safety"] == {"checked": False, "source": None}
+
+
+# ---------------------------------------------------------------- P-8 本側 daemon 重啟驅動
+
+
+@pytest.mark.parametrize("variant", ["endpoint_set", "endpoint_unset"])
+def test_realhw_restart_driver_selected(bench, monkeypatch, variant):
+    """PT-11（P-8）：設定檔有 endpoint → ctx.systemd 是 EndpointDaemon；沒有 → 照舊 drivers.Systemd（argv 不變）。"""
+    cfg = {"endpoint": "/run/sw-b.sock"} if variant == "endpoint_set" else {}
+
+    run = _run_realhw(bench, monkeypatch, ["--only", "p0-doctor"], cfg=cfg)
+
+    assert run.rc == 0
+    assert run.ctx is not None
+    if variant == "endpoint_set":
+        assert isinstance(run.ctx.systemd, getattr(drivers, "EndpointDaemon"))
+        return
+    assert isinstance(run.ctx.systemd, drivers.Systemd)
+    before = len(bench.procs.calls)
+    run.ctx.systemd.restart()
+    assert [call["argv"] for call in bench.procs.calls[before:]] == [["sudo", "-n", "systemctl", "restart", "serialwrap"]]
+
+
+def _endpoint_daemon(exe: str, endpoint: str) -> Any:
+    return drivers.EndpointDaemon(exe=exe, endpoint=endpoint)
+
+
+def _status(pid: Any = None, *, ok: bool = True, rc: int = 0) -> tuple[int, dict[str, Any]]:
+    doc: dict[str, Any] = {"ok": ok, "running": ok, "version": DAEMON_VERSION}
+    if pid is not None:
+        doc["pid"] = pid
+    if not ok:
+        doc["error_code"] = "DAEMON_NOT_RUNNING"
+    return rc, doc
+
+
+def _no_supervisor_calls(procs: ProcTable) -> None:
+    for call in procs.calls:
+        program = call["argv"][0].replace("\\", "/").rsplit("/", 1)[-1]
+        assert program not in {"sudo", "systemctl"}, call["argv"]
+        assert "systemctl" not in call["argv"], call["argv"]
+
+
+@pytest.mark.parametrize("endpoint", ["/run/sw-b.sock", "unix:///run/sw-b.sock"], ids=["unix_path", "unix_url"])
+def test_endpoint_daemon_restart_argv(bench, endpoint):
+    """PT-12（P-8）：重啟 argv 為 ``[exe, "--socket", <path>, "daemon", "restart"]``；status 帶 ``--endpoint E``；不碰 sudo／systemctl。"""
+    exe = str(bench.cli)
+    bench.procs.status_queue = [_status(100), _status(200)]
+
+    rc = _endpoint_daemon(exe, endpoint).restart()
+
+    assert rc == 0
+    restarts = bench.procs.matching("daemon", "restart")
+    assert [call["argv"] for call in restarts] == [[exe, "--socket", "/run/sw-b.sock", "daemon", "restart"]]
+    assert "--endpoint" not in restarts[0]["argv"] and "--force-spawn" not in restarts[0]["argv"]
+    statuses = bench.procs.matching("daemon", "status")
+    assert len(statuses) == 2
+    for call in statuses:
+        assert call["argv"] == [exe, "--endpoint", endpoint, "daemon", "status"]
+    _no_supervisor_calls(bench.procs)
+
+
+@pytest.mark.parametrize("variant", ["tcp_on_posix", "pid_before_missing", "restart_fail", "pid_unchanged",
+                                     "pid_after_missing"])
+def test_endpoint_daemon_restart_failures(bench, variant):
+    """PT-13（P-8）：每種失敗都回非 0；tcp endpoint 與起點 pid 取不到時不呼叫 restart。"""
+    exe = str(bench.cli)
+    endpoint = "/run/sw-b.sock"
+    if variant == "tcp_on_posix":
+        endpoint = "tcp://127.0.0.1:1"
+    elif variant == "pid_before_missing":
+        bench.procs.status_queue = [_status(ok=False, rc=1)]
+    elif variant == "restart_fail":
+        bench.procs.status_queue = [_status(100), _status(200)]
+        bench.procs.restart_rc = 1
+    elif variant == "pid_unchanged":
+        bench.procs.status_queue = [_status(100), _status(100)]
+    else:
+        bench.procs.status_queue = [_status(100), _status(ok=False, rc=1)]
+
+    rc = _endpoint_daemon(exe, endpoint).restart()
+
+    assert rc != 0
+    restarts = bench.procs.matching("daemon", "restart")
+    if variant == "tcp_on_posix":
+        assert bench.procs.calls == []
+    elif variant == "pid_before_missing":
+        assert restarts == []
+    else:
+        assert len(restarts) == 1
+    _no_supervisor_calls(bench.procs)
+
+
+@pytest.mark.parametrize(("variant", "status", "expected"), [
+    ("ok", _status(321), 321),
+    ("status_fail", _status(ok=False, rc=1), 0),
+    ("no_pid", _status(None), 0),
+    ("bool_pid", _status(True), 0),
+    ("zero_pid", _status(0), 0),
+], ids=["ok", "status_fail", "no_pid", "bool_pid", "zero_pid"])
+def test_endpoint_daemon_main_pid(bench, variant, status, expected):
+    """PT-14（P-8）：``main_pid()`` 只在 ``ok`` 為真且 pid 是大於 0 的 int（bool 不算）時回傳，否則 0。"""
+    exe = str(bench.cli)
+    bench.procs.status_queue = [status]
+
+    pid = _endpoint_daemon(exe, "/run/sw-b.sock").main_pid()
+
+    assert pid == expected
+    assert type(pid) is int
+    statuses = bench.procs.matching("daemon", "status")
+    assert [call["argv"] for call in statuses] == [[exe, "--endpoint", "/run/sw-b.sock", "daemon", "status"]]

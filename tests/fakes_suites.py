@@ -1068,6 +1068,26 @@ class AbEnv:
         )
 
 
+_LAYER_ENV_BUILDERS: dict[str, Callable[..., AbEnv]] = {}
+
+
+@contextlib.contextmanager
+def layer_env_builder(layer: str, builder: Callable[..., AbEnv]) -> Iterator[None]:
+    """只在 context 內把 ``ab_env(layer=...)`` 接到外部替身（U10：5B-3 的 l2／l3 由 ``fakes_suites_l23`` 注入）。
+
+    離開 context 即移除該層註冊，不影響同一行程的其他測試；同一層不得重複註冊。
+    """
+    if layer == "l1.5":
+        raise ValueError("l1.5 由本檔直接處理，不經註冊")
+    if layer in _LAYER_ENV_BUILDERS:
+        raise ValueError(f"layer 已註冊：{layer!r}")
+    _LAYER_ENV_BUILDERS[layer] = builder
+    try:
+        yield
+    finally:
+        _LAYER_ENV_BUILDERS.pop(layer, None)
+
+
 def _product_fail_case(repo: Path, case_ids: Sequence[str]) -> str | None:
     rows = case_rows(repo)
     for case_id in sorted(case_ids):
@@ -1098,9 +1118,16 @@ def ab_env(
     例如 ``**{"case_ids": [...]}`` 縮小案例集合（預設為 T1 鎖的完整出口集合）。
     ``denominator="fixture-small"``（Task 6）只在假 repo 把分母縮成 ``SMALL_DENOMINATOR_CASES``；
     建好後以當下假 repo 的位元組作為 Git 快照（``runner.git``），``verify_frozen`` 需在 ``env.frozen_checks()`` 內呼叫。
+
+    l2／l3（5B-3）的替身在 ``tests/fakes_suites_l23.py``，以 ``layer_env_builder`` 註冊後才可用（U10 模式，
+    本檔不 import 該檔）；未註冊時照舊 ``NotImplementedError("5B-3")``。
     """
     if layer != "l1.5":
-        raise NotImplementedError("5B-3")
+        builder = _LAYER_ENV_BUILDERS.get(layer)
+        if builder is None:
+            raise NotImplementedError("5B-3")
+        return builder(root, layer=layer, a_pid=a_pid, b_pid=b_pid, acceptance_state=acceptance_state,
+                       denominator=denominator, **manifest_overrides)
     root = Path(root)
     repo = root / "repo"
     overrides = dict(manifest_overrides)
@@ -1158,6 +1185,7 @@ __all__ = [
     "cases_with_suite",
     "expected_trees",
     "l15_manifest",
+    "layer_env_builder",
     "layer_manifest",
     "make_instance",
     "repo_snapshot",

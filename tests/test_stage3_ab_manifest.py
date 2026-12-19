@@ -4196,3 +4196,50 @@ def test_stage3_dependency_scan_resolves_absolute_aliased_from_and_relative_impo
         "tools.stage3", "tools.stage3.ab_manifest", "tools.stage3.alpha", "tools.stage3.beta",
         "tools.stage3.gamma", "tools.stage3.delta", "tools.stage3.epsilon", "tools.stage3.zeta",
     }
+
+
+def _schema_endpoint_errors(doc: dict, schema: dict) -> list[str]:
+    """以 jsonschema 套件驗證 manifest，只回傳落在頂層 ``endpoint`` 的錯誤（與 loader 的自製驗證互為對照）。"""
+    import jsonschema
+
+    validator = jsonschema.validators.validator_for(schema)(schema)
+    return [error.message for error in validator.iter_errors(doc) if list(error.absolute_path)[:1] == ["endpoint"]]
+
+
+def test_l2_manifest_requires_endpoint(tmp_path):
+    """C-32（L23-3）：L2 manifest 的 ``endpoint`` 為 null 時，schema 與 ``load_manifest`` 都以 HARNESS_MANIFEST_INVALID 拒收；L3 既有規則不變。"""
+    endpoint = "/run/sw-b.sock"
+    schema = _read_json(Path(__file__).resolve().parent / "acceptance" / "ab_manifest.schema.json")
+
+    l2_missing = fakes.write_ab_manifest(tmp_path / "l2-missing", layer="l2", endpoint=None)
+    assert _read_json(l2_missing)["endpoint"] is None
+    assert _schema_endpoint_errors(_read_json(l2_missing), schema)
+    with pytest.raises(HarnessError) as caught:
+        _load(l2_missing)
+    assert caught.value.code == "HARNESS_MANIFEST_INVALID"
+
+    # loader 不得只靠 schema：清空 schema 的條件分支後仍要拒收。
+    weakened = fakes.write_ab_manifest(tmp_path / "l2-weakened", layer="l2", endpoint=None)
+    _install_test_schemas(tmp_path / "l2-weakened")
+    weakened_schema_path = tmp_path / "l2-weakened" / "tests" / "acceptance" / "ab_manifest.schema.json"
+    weakened_schema = _read_json(weakened_schema_path)
+    weakened_schema["allOf"] = []
+    _write_json(weakened_schema_path, weakened_schema)
+    with pytest.raises(HarnessError) as caught:
+        _load(weakened)
+    assert caught.value.code == "HARNESS_MANIFEST_INVALID"
+
+    # 對照：帶 endpoint 的 L2 可載入，且 m.endpoint 原樣保留。
+    l2_ok = fakes.write_ab_manifest(tmp_path / "l2-ok", layer="l2", endpoint=endpoint)
+    assert _schema_endpoint_errors(_read_json(l2_ok), schema) == []
+    assert _load(l2_ok).endpoint == endpoint
+
+    # L3 既有規則不變：缺 endpoint 拒收、帶 endpoint 可載入。
+    l3_missing = fakes.write_ab_manifest(tmp_path / "l3-missing", layer="l3", endpoint=None)
+    assert _schema_endpoint_errors(_read_json(l3_missing), schema)
+    with pytest.raises(HarnessError) as caught:
+        _load(l3_missing)
+    assert caught.value.code == "HARNESS_MANIFEST_INVALID"
+    l3_ok = fakes.write_ab_manifest(tmp_path / "l3-ok", layer="l3", endpoint=endpoint)
+    assert _schema_endpoint_errors(_read_json(l3_ok), schema) == []
+    assert _load(l3_ok).endpoint == endpoint
