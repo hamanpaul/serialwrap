@@ -270,9 +270,17 @@ def _expected_context(path: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------- regression plugin 驅動
 
 
+_PLUGIN_MODULE = "serialwrap_regression.plugin"
+_MISSING = object()
+
+
 @pytest.fixture
 def plugin_mod(monkeypatch, bench) -> Any:
-    """以最小 ``testpilot.api`` 替身 import regression plugin；結束後移除 plugin 模組。"""
+    """以最小 ``testpilot.api`` 替身 import regression plugin。
+
+    結束時把 ``sys.modules["serialwrap_regression.plugin"]`` 與套件屬性 ``serialwrap_regression.plugin``
+    還原成進入前的狀態（原本沒有就移除），避免同一行程後續測試拿到綁著替身 ``testpilot.api`` 的模組。
+    """
     api = types.ModuleType("testpilot.api")
 
     class PluginBase:  # noqa: D401 - 替身
@@ -291,8 +299,23 @@ def plugin_mod(monkeypatch, bench) -> Any:
     monkeypatch.setitem(sys.modules, "testpilot", package)
     monkeypatch.setitem(sys.modules, "testpilot.api", api)
     monkeypatch.syspath_prepend(str(REPO_ROOT / "regression"))
-    sys.modules.pop("serialwrap_regression.plugin", None)
-    module = importlib.import_module("serialwrap_regression.plugin")
+    package_mod = importlib.import_module("serialwrap_regression")
+    prev_module = sys.modules.pop(_PLUGIN_MODULE, _MISSING)
+    prev_attr = package_mod.__dict__.pop("plugin", _MISSING)
+    try:
+        module = importlib.import_module(_PLUGIN_MODULE)
+        yield _wire_plugin(module, monkeypatch)
+    finally:
+        sys.modules.pop(_PLUGIN_MODULE, None)
+        package_mod.__dict__.pop("plugin", None)
+        if prev_module is not _MISSING:
+            sys.modules[_PLUGIN_MODULE] = prev_module
+        if prev_attr is not _MISSING:
+            package_mod.plugin = prev_attr
+
+
+def _wire_plugin(module: Any, monkeypatch: Any) -> Any:
+    """把 regression preflight 的工具檢查與案例本體換成替身（monkeypatch 會還原）。"""
     from serialwrap_regression import core, preflight as reg_preflight
     from realhw.harness import CaseResult
 
@@ -303,8 +326,7 @@ def plugin_mod(monkeypatch, bench) -> Any:
         return CaseResult(**values)
 
     monkeypatch.setattr(core, "run_case_blackbox", run_case)
-    yield module
-    sys.modules.pop("serialwrap_regression.plugin", None)
+    return module
 
 
 def _testbed_doc(bench: Bench, **overrides: Any) -> dict[str, Any]:
@@ -420,6 +442,14 @@ def _to_end_pid(bench: Bench) -> Callable[[], None]:
 def _status_gone(bench: Bench) -> Callable[[], None]:
     def switch() -> None:
         bench.procs.status_ok = False
+    return switch
+
+
+def _image_gone(bench: Bench) -> Callable[[], None]:
+    """終點 ``daemon status`` 回新 pid，但該行程映像量不到（live_daemon 回 image_unavailable）。"""
+    def switch() -> None:
+        bench.procs.pid = END_PID
+        bench.unavailable_pids.add(END_PID)
     return switch
 
 
@@ -559,23 +589,33 @@ def test_producers_measure_daemon_launcher(bench, plugin_mod, monkeypatch, produ
 
 @pytest.mark.parametrize("variant", ["ok", "end_unavailable"])
 def test_producers_daemon_live_start_end(bench, plugin_mod, monkeypatch, variant):
-    """PT-06（P-4）：daemon_live 起點、終點各一筆；終點 pid 取當下 daemon status；量不到時終點記 image_unavailable。"""
-    during = _to_end_pid(bench) if variant == "ok" else _status_gone(bench)
+    """PT-06（P-4）：daemon_live 起點、終點各一筆；終點 pid 取當下 daemon status；量不到時終點記 image_unavailable。
 
-    report = _drive_plugin(plugin_mod, bench, before_end=during)
-    bench.procs.pid, bench.procs.status_ok = START_PID, True
-    realhw_run = _run_realhw(bench, monkeypatch, ["--only", "p0-doctor"], during=during)
-    assert realhw_run.rc == 0
+    ``end_unavailable`` 涵蓋兩種量不到：終點 ``daemon status`` 取不到 pid，以及取到新 pid 但映像量不到。
+    """
+    scenarios = {"ok": [_to_end_pid(bench)], "end_unavailable": [_status_gone(bench), _image_gone(bench)]}[variant]
 
-    for meta in (report["meta"], realhw_run.report()["meta"]):
-        live = meta["deployed_content"]["daemon_live"]
-        assert len(live) == 2
-        assert live[0]["pid"] == START_PID and live[0]["error"] is None
-        if variant == "ok":
-            assert live[1]["pid"] == END_PID
-            assert live[1]["error"] is None and live[1]["in_install"] is True
-        else:
-            assert live[1]["error"] == "image_unavailable"
+    for during in scenarios:
+        metas = []
+        for producer in ("regression", "realhw"):
+            bench.procs.pid, bench.procs.status_ok = START_PID, True
+            bench.unavailable_pids.clear()
+            if producer == "regression":
+                metas.append((producer, _drive_plugin(plugin_mod, bench, before_end=during)["meta"]))
+            else:
+                realhw_run = _run_realhw(bench, monkeypatch, ["--only", "p0-doctor"], during=during)
+                assert realhw_run.rc == 0
+                metas.append((producer, realhw_run.report()["meta"]))
+
+        for producer, meta in metas:
+            live = meta["deployed_content"]["daemon_live"]
+            assert len(live) == 2, (producer, during.__qualname__)
+            assert live[0]["pid"] == START_PID and live[0]["error"] is None
+            if variant == "ok":
+                assert live[1]["pid"] == END_PID
+                assert live[1]["error"] is None and live[1]["in_install"] is True
+            else:
+                assert live[1]["error"] == "image_unavailable", (producer, during.__qualname__)
 
 
 # ---------------------------------------------------------------- P-5 explicit endpoint
@@ -607,6 +647,18 @@ def test_throwaway_never_gets_side_endpoint(bench, plugin_mod, monkeypatch):
     ctx = core.build_ctx(cfg, bench.root / "ctx-report")
     ctx.sw.run("daemon", "status")
     assert bench.procs.calls[-1]["argv"] == [exe, "--endpoint", endpoint, "daemon", "status"]
+
+    # 正例：plugin preflight 對本側 daemon 的呼叫也帶 explicit endpoint（P-5「build_ctx／preflight」）。
+    from serialwrap_regression import preflight as reg_preflight
+
+    before = len(bench.procs.calls)
+    result = reg_preflight.run_preflight(cfg)
+    if result.get("benchlock_fd") is not None:
+        os.close(result["benchlock_fd"])
+    resolved = os.path.realpath(bench.cli)
+    preflight_calls = [call["argv"] for call in bench.procs.calls[before:] if call["argv"][0] == resolved]
+    assert preflight_calls
+    assert all(argv[1:3] == ["--endpoint", endpoint] for argv in preflight_calls), preflight_calls
 
     # 反例：案例以 ``ctx.cfg["serialwrap_exe"]`` 建 throwaway（比照 f10_device_handoff）；不呼叫 __enter__
     # （會 Popen），直接套用 __enter__ 使用的同一個 throwaway_env。
@@ -801,9 +853,20 @@ def test_realhw_restart_driver_selected(bench, monkeypatch, variant):
 
     assert run.rc == 0
     assert run.ctx is not None
+    exe = os.path.realpath(bench.cli)
     if variant == "endpoint_set":
         assert isinstance(run.ctx.systemd, getattr(drivers, "EndpointDaemon"))
+        # P-5 接線：realhw main 發出的每一筆 CLI 呼叫都帶 --endpoint（不只 SwCli 類別本身）。
+        side_calls = [call["argv"] for call in bench.procs.calls if call["argv"][0] == exe]
+        assert side_calls
+        assert all(argv[1:3] == ["--endpoint", "/run/sw-b.sock"] for argv in side_calls), side_calls
+        # P-8 的驅動拿到同一個 exe 與 endpoint。
+        before = len(bench.procs.calls)
+        assert run.ctx.systemd.main_pid() == START_PID
+        assert [call["argv"] for call in bench.procs.calls[before:]] == [
+            [exe, "--endpoint", "/run/sw-b.sock", "daemon", "status"]]
         return
+    assert all("--endpoint" not in call["argv"] for call in bench.procs.calls if call["argv"][0] == exe)
     assert isinstance(run.ctx.systemd, drivers.Systemd)
     before = len(bench.procs.calls)
     run.ctx.systemd.restart()

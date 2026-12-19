@@ -4218,16 +4218,20 @@ def test_l2_manifest_requires_endpoint(tmp_path):
         _load(l2_missing)
     assert caught.value.code == "HARNESS_MANIFEST_INVALID"
 
-    # loader 不得只靠 schema：清空 schema 的條件分支後仍要拒收。
-    weakened = fakes.write_ab_manifest(tmp_path / "l2-weakened", layer="l2", endpoint=None)
-    _install_test_schemas(tmp_path / "l2-weakened")
-    weakened_schema_path = tmp_path / "l2-weakened" / "tests" / "acceptance" / "ab_manifest.schema.json"
-    weakened_schema = _read_json(weakened_schema_path)
-    weakened_schema["allOf"] = []
-    _write_json(weakened_schema_path, weakened_schema)
+    # loader 不得只靠 schema：清空 schema 的條件分支後仍要拒收；同樣清空下帶 endpoint 的 L2 可載入（對照）。
+    def weakened(name: str, value: str | None) -> Path:
+        path = fakes.write_ab_manifest(tmp_path / name, layer="l2", endpoint=value)
+        _install_test_schemas(tmp_path / name)
+        schema_path = tmp_path / name / "tests" / "acceptance" / "ab_manifest.schema.json"
+        weakened_schema = _read_json(schema_path)
+        weakened_schema["allOf"] = []
+        _write_json(schema_path, weakened_schema)
+        return path
+
     with pytest.raises(HarnessError) as caught:
-        _load(weakened)
+        _load(weakened("l2-weakened-missing", None))
     assert caught.value.code == "HARNESS_MANIFEST_INVALID"
+    assert _load(weakened("l2-weakened-ok", endpoint)).endpoint == endpoint
 
     # 對照：帶 endpoint 的 L2 可載入，且 m.endpoint 原樣保留。
     l2_ok = fakes.write_ab_manifest(tmp_path / "l2-ok", layer="l2", endpoint=endpoint)
