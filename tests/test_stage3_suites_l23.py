@@ -412,24 +412,110 @@ def test_l3_tier_selection_equals_frozen_set(tmp_path, mode):
     assert run.status == "PASS", run.notes
 
 
+# serialwrap 根層選項（crates/sw-cli/src/cli_spec.rs 的 root_spec）：帶值者會吃掉下一個 token，
+# 不帶值者只佔自己；根層 parser 開了 allow_abbrev，所以唯一前綴也會被解析成對應選項。
+_ROOT_VALUE_OPTIONS = ("--socket", "--endpoint", "--bench", "--timeout", "--retries")
+_ROOT_FLAG_OPTIONS = ("--help", "--version", "--verbose")
+# 會連 daemon 的 CLI 群組（cli_spec.rs GROUP_ORDER 中走 RPC 者；doctor 會探測 daemon endpoint）。
+# remote／connect／benches／supervision-mode／service／setup／profile／skill 不經本側 daemon RPC。
+_RPC_GROUPS = frozenset({"daemon", "device", "session", "alias", "cmd", "stream", "log", "file", "wal", "mcu",
+                         "event", "doctor"})
+
+
+def _root_option(name: str) -> str | None:
+    """把根層長選項（含 allow_abbrev 唯一前綴）解析成正式名稱；不認得或有歧義時回 None。"""
+    if not name.startswith("--") or len(name) <= 2:
+        return None
+    known = _ROOT_VALUE_OPTIONS + _ROOT_FLAG_OPTIONS
+    if name in known:
+        return name
+    matches = [option for option in known if option.startswith(name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _split_root_options(argv: Any) -> tuple[dict[str, list[str]], list[str]]:
+    """拆出 ``argv[1:]`` 子命令之前的根層選項值，回傳（選項 → 依序出現的值、子命令起的其餘 token）。
+
+    帶值選項一併消耗其值（含 ``--opt=value`` 形式），所以 ``--endpoint /x daemon status`` 的子命令是
+    ``daemon`` 而不是 ``/x``。遇到第一個非選項 token 即停；子命令之後的 ``--endpoint`` 不是根層選項，
+    不收集（``cli_spec.rs`` 只在根層定義 ``--endpoint``／``--socket``）。
+    """
+    tokens = [str(token) for token in list(argv)[1:]]
+    values: dict[str, list[str]] = {}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--":
+            index += 1
+            break
+        if not token.startswith("-") or token == "-":
+            break
+        name, has_inline, inline = token.partition("=")
+        option = _root_option(name)
+        if option in _ROOT_VALUE_OPTIONS:
+            if has_inline:
+                values.setdefault(option, []).append(inline)
+                index += 1
+            else:
+                values.setdefault(option, []).append(tokens[index + 1] if index + 1 < len(tokens) else "")
+                index += 2
+            continue
+        index += 1
+    return values, tokens[index:]
+
+
+def _assert_rpc_calls_use_endpoint(calls: Any, endpoint: str) -> None:
+    """C-13 判定：每個 RPC 類 serialwrap 呼叫在子命令之前恰有一個根層 ``--endpoint``，且其值等於 ``endpoint``。
+
+    argparse 對重複選項取最後一個值，所以要求恰好一個值，避免「前一個對、後一個錯」被放行。
+    """
+    for call in calls:
+        argv = [str(token) for token in call["argv"]]
+        if not argv or f23.L23Runner._classify(argv)[0] != "cli":
+            continue
+        values, rest = _split_root_options(argv)
+        if not rest or rest[0] not in _RPC_GROUPS:
+            continue
+        assert values.get("--endpoint") == [endpoint], argv
+
+
 def test_l3_explicit_endpoint_everywhere(tmp_path):
     """C-13（L3-4、P-5，adapter 端）：realhw config 帶 ``endpoint=m.endpoint``；adapter 的 RPC 類 CLI 呼叫都帶 ``--endpoint``。"""
     env = _single(tmp_path, "l3")
     side = env.side("B")
+    endpoint = env.m.endpoint
+    exe = str(side.cli_exe)
+
+    # 判定本身的對照（不經 adapter）：缺 endpoint、錯 endpoint 必須被拒；正確 endpoint 與非 RPC 呼叫放行。
+    wrong = endpoint + ".WRONG"
+    rejected = [
+        [exe, "daemon", "status"],
+        [exe, "--endpoint", wrong, "daemon", "status"],
+        [exe, f"--endpoint={wrong}", "session", "list"],
+        [exe, "--endp", wrong, "daemon", "status"],
+        [exe, "--endpoint", endpoint, "--endpoint", wrong, "daemon", "status"],
+        [exe, "--timeout", "5", "daemon", "status"],
+        [exe, "--socket", endpoint, "daemon", "status"],
+        [exe, "daemon", "status", "--endpoint", endpoint],
+        [exe, "-v", "--retries", "2", "cmd", "submit", "--selector", "COM0"],
+    ]
+    for argv in rejected:
+        with pytest.raises(AssertionError):
+            _assert_rpc_calls_use_endpoint([{"argv": argv}], endpoint)
+    _assert_rpc_calls_use_endpoint([
+        {"argv": [exe, "--endpoint", endpoint, "daemon", "status"]},
+        {"argv": [exe, "-v", f"--endpoint={endpoint}", "--timeout", "5", "session", "list"]},
+        {"argv": [exe, "supervision-mode"]},
+    ], endpoint)
 
     run = env.run("B")
 
     assert len(_realhw_calls(env)) == 1, run.notes
     config = f23.read_json(Path(env.instance("B").root) / "realhw-config.json")
-    assert config["endpoint"] == env.m.endpoint
-    assert config["serialwrap_exe"] == str(side.cli_exe)
-    for call in env.runner.of_kind("cli"):
-        argv = call["argv"]
-        words = [token for token in argv[1:] if not str(token).startswith("-")]
-        if words and words[0] in {"daemon", "session", "cmd"}:
-            assert "--endpoint" in argv, argv
-            assert argv[argv.index("--endpoint") + 1] == env.m.endpoint
-    assert run.identity.get("explicit_endpoint") == env.m.endpoint
+    assert config["endpoint"] == endpoint
+    assert config["serialwrap_exe"] == exe
+    _assert_rpc_calls_use_endpoint(env.runner.of_kind("cli", "spawn"), endpoint)
+    assert run.identity.get("explicit_endpoint") == endpoint
 
 
 @pytest.mark.parametrize("variant", ["mode_systemd_user", "user_enabled", "system_disabled", "system_query_error",
@@ -798,28 +884,59 @@ def test_all_runner_reports_match_frozen_required_set(tmp_path, layer):
     assert compare(reports["A"], duplicated)["integrity"]["b"] is False
 
 
+def _step_clock(after_first: float) -> Any:
+    """第一次讀取回 0.0（``run_side`` 以它為共用 deadline 起點），之後一律回 ``after_first``。
+
+    之後的讀數固定，所以不論 adapter 在呼叫引擎前讀幾次時鐘，``deadline - now`` 都恰為 ``budget - after_first``。
+    """
+    ticks = iter([0.0])
+    return lambda: next(ticks, after_first)
+
+
+def _assert_remaining_timeout(call: dict[str, Any], expected: float) -> None:
+    """C-31 判定：引擎呼叫的 timeout 是數值（bool 不算），且等於共用 deadline 在呼叫當下的剩餘時間。"""
+    timeout = call["timeout"]
+    assert isinstance(timeout, (int, float)) and not isinstance(timeout, bool), timeout
+    assert timeout == pytest.approx(expected, abs=1e-6), (timeout, expected)
+
+
 def test_l23_timeout_shared_deadline(tmp_path):
-    """C-31（L2-4、U11）：共用 deadline 已用光 → INFRA ``case not run after suite timeout``；未用光時引擎 timeout 取剩餘時間。"""
+    """C-31（L2-4、U11）：共用 deadline 已用光 → INFRA ``case not run after suite timeout``；未用光時引擎 timeout 取剩餘時間。
+
+    三個時鐘情境：已用光（不呼叫引擎）、時鐘不動（timeout 不超過預算）、已耗部分預算（timeout 恰為剩餘期限，
+    擋下「引擎重設完整預算」或「adapter 自己重新起算 deadline」的錯誤）。
+    """
+    # 判定本身的對照（不經 adapter）：重設完整預算、缺 timeout、bool 都必須被拒；正確剩餘時間放行。
+    for bad in ({"timeout": 100.0}, {"timeout": None}, {"timeout": True}):
+        with pytest.raises(AssertionError):
+            _assert_remaining_timeout(bad, 60.0)
+    _assert_remaining_timeout({"timeout": 60.0}, 60.0)
+
     for layer in ("l2", "l3"):
         env = _single(tmp_path, layer, name=f"env-{layer}")
         budget = float(env.m.suite.timeout_s)
-        ticks = iter([0.0])
 
-        def exhausted() -> float:
-            return next(ticks, budget + 1.0)
-
-        run = env.run("B", clock=exhausted)
+        run = env.run("B", clock=_step_clock(budget + 1.0))
 
         assert env.runner.engine_calls() == [], layer
         assert run.status == "INFRA_ERROR", layer
         assert _has(run, "case not run after suite timeout"), (layer, run.notes)
         _assert_dispatched(run, env.m)
 
+        before = len(env.runner.engine_calls())
         run = env.run("B", round=2, clock=lambda: 0.0)
-        calls = env.runner.engine_calls()
+        calls = env.runner.engine_calls()[before:]
         assert len(calls) == 1, (layer, run.notes)
         timeout = calls[0]["timeout"]
-        assert isinstance(timeout, (int, float)) and 0 < timeout <= budget, timeout
+        assert isinstance(timeout, (int, float)) and not isinstance(timeout, bool), timeout
+        assert 0 < timeout <= budget, timeout
+
+        consumed = budget * 0.4
+        before = len(env.runner.engine_calls())
+        run = env.run("B", round=3, clock=_step_clock(consumed))
+        calls = env.runner.engine_calls()[before:]
+        assert len(calls) == 1, (layer, run.notes)
+        _assert_remaining_timeout(calls[0], budget - consumed)
 
 
 def test_l23_daemon_pid_change_not_violation(tmp_path):
