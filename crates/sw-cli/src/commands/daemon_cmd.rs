@@ -1557,6 +1557,27 @@ mod retired_tests {
     const LAUNCHER: &str = "/sw-t12/bundle/bin/serialwrapd";
     const RUNTIME: &str = "/sw-t12/bundle/py/bin/python3";
 
+    /// 預期 argv 以主機 `Path::join` 組出（與產品解析 manifest 相對路徑、CLI 同層候選的方式相同）：
+    /// POSIX 主機上即上方常數本身；Windows 主機上分隔字元由主機決定，避免對照列因寫死 `/` 而失真。
+    /// 同時斷言組出的路徑與植入記憶體檔案系統的常數在元件層級相同，不新增平台 cfg（T16A-11）。
+    fn expected(base: &str, relative: &str, planted: &str) -> String {
+        let joined = Path::new(base).join(relative);
+        assert_eq!(joined.as_path(), Path::new(planted), "預期路徑與植入檔案不一致");
+        joined.to_string_lossy().into_owned()
+    }
+
+    fn expected_launcher() -> String {
+        expected("/sw-t12/bundle", "bin/serialwrapd", LAUNCHER)
+    }
+
+    fn expected_sibling() -> String {
+        expected("/sw-t12/cli", "serialwrapd", SIBLING)
+    }
+
+    fn expected_runtime() -> String {
+        expected("/sw-t12/bundle", "py/bin/python3", RUNTIME)
+    }
+
     /// 依參數組出 release manifest JSON（形狀同 `contracts/release_manifest.schema.json`）。
     fn manifest_json(
         stage: &str,
@@ -1639,10 +1660,6 @@ mod retired_tests {
         locate_daemon_argv(&ctx)
     }
 
-    fn strings(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
     #[test]
     fn retired_manifest_never_falls_back_to_python_runtime() {
         // 被竄改的退役 manifest：退役標記＋rust，卻注入 runtime（並帶 delegate，使現行解析器可讀入）。
@@ -1666,12 +1683,12 @@ mod retired_tests {
         let retired = manifest_json("3", true, "rust", false, false);
         assert_eq!(
             locate(&retired, &[LAUNCHER, SIBLING, RUNTIME]).expect("退役 manifest 的 launcher"),
-            strings(&[LAUNCHER]),
+            vec![expected_launcher()],
             "退役 manifest 第 1 步（manifest launcher）必須照常"
         );
         assert_eq!(
             locate(&retired, &[SIBLING, RUNTIME]).expect("CLI 同層 serialwrapd"),
-            strings(&[SIBLING]),
+            vec![expected_sibling()],
             "退役 manifest 第 2 步（CLI 同層 serialwrapd）必須照常"
         );
     }
@@ -1682,14 +1699,14 @@ mod retired_tests {
         let unretired = manifest_json("1B", false, "python", true, true);
         assert_eq!(
             locate(&unretired, &[LAUNCHER, SIBLING, RUNTIME]).expect("第 1 步"),
-            strings(&[LAUNCHER])
+            vec![expected_launcher()]
         );
         assert_eq!(
             locate(&unretired, &[SIBLING, RUNTIME]).expect("第 2 步"),
-            strings(&[SIBLING])
+            vec![expected_sibling()]
         );
         let argv = locate(&unretired, &[RUNTIME]).expect("第 3 步");
-        assert_eq!(argv[0], RUNTIME);
+        assert_eq!(argv[0], expected_runtime());
         assert_eq!(&argv[1..], ["-I", "-B", "-m", "sw_core.daemon"]);
         assert!(matches!(
             locate(&unretired, &[]),
