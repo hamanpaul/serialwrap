@@ -8,6 +8,13 @@ use sw_proto::digest::sha256_hex;
 use sw_proto::pyjson::{PyDict, PyValue};
 use sw_proto::release_manifest::ReleaseManifest;
 
+/// Python daemon 退役 bundle（Stage 3，design-5b3-t16a D4 (a)）的出貨資產位置（版本根相對路徑）。
+/// 未退役 bundle 仍在 `py/sw_core/assets/…`。
+pub(crate) const RETIRED_SKILL_PATH: &str = "assets/skill/SKILL.md";
+pub(crate) const RETIRED_SKILL_WINDOWS_PATH: &str = "assets/skill/SKILL_WINDOWS.md";
+/// 退役 bundle 的 profiles 樹根（`components.assets.profiles_sha256` 的計算範圍）。
+pub(crate) const RETIRED_PROFILES_DIR: &str = "assets/profiles";
+
 /// 單一配對差異（`field` 名稱：`cli_version`、`daemon_version`、`bundle_version`、檔案與樹狀摘要）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingDiff {
@@ -235,12 +242,16 @@ fn valid_sha256(value: Option<&str>) -> bool {
 
 /// doctor 的 `version_pairing` 項目（逐字照 P1 `check_version_pairing` 的判定與 `mismatches` 順序）。
 /// daemon 不可達時 `daemon_version` 為 `None`。
+///
+/// Python daemon 退役 manifest（T16A-8）：期望摘要與差異清單排除 runtime、package tree 與 delegate tree，
+/// 資產改核對版本根的 `assets/skill/…`（D4 (a)）；未退役 manifest 的判定與順序不變。
 pub fn pairing_item(
     m: &ReleaseManifest,
     manifest_dir: &Path,
     cli_version: &str,
     daemon_version: Option<&str>,
 ) -> PyDict {
+    let retired = m.python_daemon_retired();
     let mut mismatches = Vec::new();
     let bundle = m.bundle_version.as_str();
     if string(m, "pairing.rule") != Some("exact") {
@@ -279,12 +290,14 @@ pub fn pairing_item(
     ) {
         mismatches.push("launcher_sha256".to_string());
     }
-    if !file_matches(
-        manifest_dir,
-        m,
-        "components.daemon.runtime.path",
-        "components.daemon.runtime.sha256",
-    ) {
+    if !retired
+        && !file_matches(
+            manifest_dir,
+            m,
+            "components.daemon.runtime.path",
+            "components.daemon.runtime.sha256",
+        )
+    {
         mismatches.push("runtime_sha256".to_string());
     }
     if let Some(component) = m.com0com() {
@@ -301,23 +314,29 @@ pub fn pairing_item(
         }
     }
 
-    let actual_tree = package_tree_sha256(manifest_dir).ok();
-    if string(m, "components.daemon.package.tree_sha256") != actual_tree.as_deref() {
-        mismatches.push("package_tree_sha256".to_string());
-    }
-    if string(m, "components.python_cli_delegate.tree_sha256") != actual_tree.as_deref() {
-        mismatches.push("python_cli_delegate_tree_sha256".to_string());
+    if !retired {
+        let actual_tree = package_tree_sha256(manifest_dir).ok();
+        if string(m, "components.daemon.package.tree_sha256") != actual_tree.as_deref() {
+            mismatches.push("package_tree_sha256".to_string());
+        }
+        if string(m, "components.python_cli_delegate.tree_sha256") != actual_tree.as_deref() {
+            mismatches.push("python_cli_delegate_tree_sha256".to_string());
+        }
     }
 
-    for (key, relative, mismatch) in [
+    let (skill_path, skill_windows_path) = if retired {
+        (RETIRED_SKILL_PATH, RETIRED_SKILL_WINDOWS_PATH)
+    } else {
         (
-            "components.assets.skill_sha256",
             "py/sw_core/assets/skill/SKILL.md",
-            "skill_sha256",
-        ),
+            "py/sw_core/assets/skill/SKILL_WINDOWS.md",
+        )
+    };
+    for (key, relative, mismatch) in [
+        ("components.assets.skill_sha256", skill_path, "skill_sha256"),
         (
             "components.assets.skill_windows_sha256",
-            "py/sw_core/assets/skill/SKILL_WINDOWS.md",
+            skill_windows_path,
             "skill_windows_sha256",
         ),
     ] {

@@ -1445,6 +1445,13 @@ A/B 程序照規格 §15.9：先停 A 並確認資源釋放，才啟動 B；兩�
 - entry 內的相對路徑以 manifest 所在目錄為基準，執行前轉成絕對路徑。
 - `tree_sha256` 是 sha256 of sorted `"<relpath>\0<sha256>\n"`，涵蓋所有部署的 Python 檔，以補足單看 `python.exe` hash 的不足（規格 §9.5）。
 - Stage 2 起 `daemon.implementation` 改為 `"rust"`，`entry` 移除。
+- **Stage 3：Python daemon 退役形狀**（plan Task 16；design-5b3-t16a T16A-4／T16A-5／T16A-8，T16-a1）：
+  - 頂層新增 `retirement: {"python_daemon": "removed"}`，只有這一鍵，不夾帶核准欄位。
+  - `stage == "3"` 時必須帶 `retirement`。`components.daemon` 為 `implementation:"rust"`，只有 `version`、`git_revision`、`launcher` 與 `code_fingerprint`，不得有 `entry`、`runtime`、`package`，也不得有 `components.python_cli_delegate`。
+  - 其他 stage 維持既有必填（`python_cli_delegate`，以及 daemon 的 `entry`／`runtime`／`package`），且不得帶 `retirement`。schema 以 `allOf` 的 if／then／else 表達，`x-catalog-revision` 為 4。
+  - `sw-proto` 的 `python_cli_delegate_entry` 改為 `Option`。`ReleaseManifest::parse` 與 `parse_manifest` 解析成功後呼叫 `validate_retirement`；不一致的退役形狀一律是解析錯誤（`RetirementInconsistent`），不降級為「當成未退役」。
+  - 退役 bundle 的資產放在版本根的 `assets/skill/SKILL.md`、`assets/skill/SKILL_WINDOWS.md`、`assets/profiles/**`（D4 (a)）。安裝驗證與 `version_pairing` 核對這些實際檔，不核對 runtime、package、delegate。`components.supervisor.definition_sha256` 的算法不變，但不出貨、不核對該檔。
+  - dev 建置另帶選填 `dev_build: true`（D11 (b)），release 建置不帶。Stage 3 A/B（P9 Task 3）拒收帶此鍵的候選 B。
 - 同目錄另有 `SHA256SUMS`。
 - **選用元件 `components.com0com`**（OD-15、`SC-36`，Rust-only，P4 Task 19；只在 Windows target 的 bundle 出現）：`optional/com0com/` 內含 com0com 3.0.0.0 簽章 driver 套件與 `setupc.exe`、`LICENSE-GPLv2.txt`、`SOURCE.md`（原始碼取得方式與書面提供承諾）、`PROVENANCE.json`（上游檔名、md5 `a07aa80024cca837dacc75d3573285ff`、sha256、Authenticode 簽署者 CyberCircuits／COMODO timestamp）。`verify_bundle` 對元件存在時一律驗 `sha256`／`tree_sha256` 與 helper sha256；元件缺席（Linux bundle 或未打包的 Windows bundle）時 bundle 仍有效，不視為缺件。§10.3 `version_pairing` 的 `components.*.sha256` 比對同樣只對實際存在的選用元件執行。`experimental` 維持 `true`，直到 Spike 1 剩餘項（控制線隔離、Console-side pair、peer-close 語意）在 HVCI 開啟機台全部通過才改 `false`。
 - **manifest 是宣告，不是內容證明**（R2-F7）：保留原 manifest、替換 `bin/serialwrapd` 時 `sha256(release-manifest.json)` 不變；`components.assets` 只帶 hash、沒有 path。凡需判定「實際檔案＝受測物」之處（P9 A/B 執行前 `verify_frozen`、Stage 3 `evidence target`、發佈時 `retirement verify --mode release` 與 `retirement verify-archive`），必須以 P9 Task 3 `verify_bundle` 逐一重算帶 `path`＋`sha256`／`tree_sha256` 的 component，並以 `bundle_tree_sha256`（sorted `"<posix relpath>\0<sha256>\n"` 的 sha256，涵蓋 bundle 目錄**全部**一般檔、不排除任何檔、遇 symlink 或非一般檔即拒絕）比對 Stage 3 target 記錄值；發佈只上傳通過 `verify-archive` 的 archive 位元組（P9 Task 14、Task 16）。

@@ -626,7 +626,9 @@ pub fn locate_daemon_argv(ctx: &CliCtx<'_>) -> Result<Vec<String>, DaemonLocateE
             }
         }
     }
-    if let Some((path, parsed)) = manifest {
+    // T16A-7：退役 manifest 一律跳過第 3 步（manifest runtime ＋ `-I -B -m sw_core.daemon`），
+    // 即使被竄改而帶 runtime（解析時已由 validate_retirement 拒絕；此處為縱深防禦）。
+    if let Some((path, parsed)) = manifest.filter(|(_, parsed)| !parsed.python_daemon_retired()) {
         if let Some(relative) = manifest_component_path(&parsed.raw, "runtime") {
             let runtime = resolve_component_path(&path, relative);
             if ctx.p.fs.is_file(&runtime) {

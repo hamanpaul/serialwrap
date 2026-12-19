@@ -67,6 +67,10 @@ pub const DOCTOR_ADVISORY_CHECKS_WIN: &[&str] = &[
     "daemon_code_current",
 ];
 
+/// Python daemon 退役 manifest 下改為 advisory 通過的 runtime 檢查（D2 (a)、BC-29）；名稱與順序不變。
+const RETIRED_RUNTIME_CHECKS: &[&str] = &["python", "pyyaml"];
+/// 退役 manifest 下 `python`／`pyyaml` 的 detail（BC-29）。
+const DETAIL_PYTHON_DAEMON_RETIRED: &str = "python daemon retired";
 /// daemon runtime 無法定位時的修復提示（python／pyyaml／pyserial 共用）。
 const FIX_REINSTALL: &str = "重新安裝發佈組合（serialwrap setup）";
 /// `version_pairing` 不一致的修復提示（逐字照 Python `_check_version_pairing`）。
@@ -539,7 +543,15 @@ fn is_nonempty_str(value: Option<&PyValue>) -> bool {
 }
 
 /// `sw_core/release_manifest.py` `load_release_manifest` 的結構驗證（逐步對照；回傳第一個不合法的 key）。
+///
+/// 帶 `retirement` 或 `stage == "3"` 的 manifest 改走 Stage 3 退役形狀（`validate_retired_manifest`，
+/// 與 `contracts/release_manifest.schema.json` 的條件分支相同）；其餘 manifest 的驗證逐字不變。
 fn validate_manifest(root: &PyDict) -> Result<(), String> {
+    let retired_shape = root.get("retirement").is_some()
+        || matches!(root.get("stage"), Some(PyValue::Str(stage)) if stage == "3");
+    if retired_shape {
+        return validate_retired_manifest(root);
+    }
     const REQUIRED: &[(&str, &[&str])] = &[
         (
             "",
@@ -696,6 +708,164 @@ fn validate_manifest(root: &PyDict) -> Result<(), String> {
         return Err("pairing.rule".to_string());
     }
     Ok(())
+}
+
+/// Stage 3 Python daemon 退役形狀的結構驗證（T16A-8；回傳第一個不合法的 key）。
+///
+/// 必帶 `retirement`（恰為 `{"python_daemon":"removed"}`）且 `stage == "3"`；daemon 為 rust 且只有 launcher；
+/// 不得有 `components.python_cli_delegate` 或 daemon 的 `entry`／`runtime`／`package`。
+fn validate_retired_manifest(root: &PyDict) -> Result<(), String> {
+    const REQUIRED: &[(&str, &[&str])] = &[
+        (
+            "",
+            &[
+                "schema_version",
+                "bundle_version",
+                "stage",
+                "created_at",
+                "target",
+                "git_revision",
+                "contract_revision",
+                "retirement",
+                "components",
+                "pairing",
+            ],
+        ),
+        ("retirement", &["python_daemon"]),
+        ("components", &["cli", "daemon", "assets", "supervisor"]),
+        (
+            "components.cli",
+            &[
+                "implementation",
+                "version",
+                "git_revision",
+                "path",
+                "sha256",
+            ],
+        ),
+        (
+            "components.daemon",
+            &["implementation", "version", "git_revision", "launcher"],
+        ),
+        ("components.daemon.launcher", &["path", "sha256"]),
+        (
+            "components.assets",
+            &["skill_sha256", "skill_windows_sha256", "profiles_sha256"],
+        ),
+        (
+            "components.supervisor",
+            &["default_mode", "definition_sha256"],
+        ),
+        ("pairing", &["rule", "cli_version", "daemon_version"]),
+    ];
+    const FORBIDDEN: &[(&str, &str)] = &[
+        ("components", "python_cli_delegate"),
+        ("components.daemon", "entry"),
+        ("components.daemon", "runtime"),
+        ("components.daemon", "package"),
+    ];
+    const STR_LEAVES: &[&str] = &[
+        "bundle_version",
+        "stage",
+        "created_at",
+        "target",
+        "git_revision",
+        "contract_revision",
+        "components.cli.implementation",
+        "components.cli.version",
+        "components.cli.git_revision",
+        "components.cli.path",
+        "components.cli.sha256",
+        "components.daemon.implementation",
+        "components.daemon.version",
+        "components.daemon.git_revision",
+        "components.daemon.launcher.path",
+        "components.daemon.launcher.sha256",
+        "components.assets.skill_sha256",
+        "components.assets.skill_windows_sha256",
+        "components.assets.profiles_sha256",
+        "components.supervisor.default_mode",
+        "components.supervisor.definition_sha256",
+        "pairing.rule",
+        "pairing.cli_version",
+        "pairing.daemon_version",
+    ];
+
+    match root.get("schema_version") {
+        Some(PyValue::Int(PyInt::Small(1))) => {}
+        Some(PyValue::Float(f)) if *f == 1.0 => {}
+        _ => return Err("schema_version".to_string()),
+    }
+    for (prefix, keys) in REQUIRED {
+        let node: Option<&PyDict> = if prefix.is_empty() {
+            Some(root)
+        } else {
+            match lookup(root, prefix) {
+                Some(PyValue::Dict(d)) => Some(d),
+                _ => None,
+            }
+        };
+        let Some(node) = node else {
+            return Err((*prefix).to_string());
+        };
+        for key in *keys {
+            if !node.0.contains_key(*key) {
+                return Err(if prefix.is_empty() {
+                    (*key).to_string()
+                } else {
+                    format!("{prefix}.{key}")
+                });
+            }
+        }
+    }
+    match lookup(root, "retirement") {
+        Some(PyValue::Dict(marker)) if marker.0.len() == 1 => {}
+        _ => return Err("retirement".to_string()),
+    }
+    if !matches!(lookup(root, "retirement.python_daemon"), Some(PyValue::Str(value)) if value == "removed")
+    {
+        return Err("retirement.python_daemon".to_string());
+    }
+    if !matches!(lookup(root, "stage"), Some(PyValue::Str(stage)) if stage == "3") {
+        return Err("stage".to_string());
+    }
+    if !matches!(lookup(root, "components.daemon.implementation"), Some(PyValue::Str(value)) if value == "rust")
+    {
+        return Err("components.daemon.implementation".to_string());
+    }
+    for (prefix, key) in FORBIDDEN {
+        if let Some(PyValue::Dict(node)) = lookup(root, prefix) {
+            if node.0.contains_key(*key) {
+                return Err(format!("{prefix}.{key}"));
+            }
+        }
+    }
+    for dotted in STR_LEAVES {
+        if !is_nonempty_str(lookup(root, dotted)) {
+            return Err((*dotted).to_string());
+        }
+    }
+    if !matches!(lookup(root, "pairing.rule"), Some(PyValue::Str(rule)) if rule == "exact") {
+        return Err("pairing.rule".to_string());
+    }
+    Ok(())
+}
+
+/// 已驗證的 manifest 帶 Python daemon 退役標記（D2 (a)）；Invalid／Missing 一律為 false（不降級為 advisory）。
+fn python_daemon_retired(state: &ManifestState) -> bool {
+    matches!(state, ManifestState::Valid { manifest, .. } if manifest.python_daemon_retired())
+}
+
+/// 退役 manifest 下的 `python`／`pyyaml`（BC-29）：不查 runtime，ok、advisory，detail 固定。
+fn retired_runtime_check(name: &'static str) -> Check {
+    Check {
+        check: name,
+        ok: true,
+        detail: DETAIL_PYTHON_DAEMON_RETIRED.to_string(),
+        fix: Some(String::new()),
+        advisory: true,
+        extra: PyDict::new(),
+    }
 }
 
 /// daemon runtime 的定位結果：可執行路徑（字串），或無法定位的原因。
@@ -2015,11 +2185,20 @@ fn check_to_dict(check: &Check) -> PyDict {
 pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     let windows = ctx.p.caps.path_flavor == PalPathFlavor::Windows;
     let state = manifest_state(ctx);
+    // D2 (a)／BC-29：退役 manifest 下 python／pyyaml 不執行 runtime 查詢，名稱與順序不變。
+    let retired = python_daemon_retired(&state);
+    let python = if retired {
+        retired_runtime_check("python")
+    } else {
+        check_python(ctx, &state)
+    };
+    let pyyaml = if retired {
+        retired_runtime_check("pyyaml")
+    } else {
+        check_module(ctx, &state, "pyyaml", PYYAML_CODE, FIX_PYYAML)
+    };
     let mut checks = if windows {
-        let mut windows_checks = vec![
-            check_python(ctx, &state),
-            check_module(ctx, &state, "pyyaml", PYYAML_CODE, FIX_PYYAML),
-        ];
+        let mut windows_checks = vec![python, pyyaml];
         if !stage2_rust_daemon(&state) {
             windows_checks.push(check_module(
                 ctx,
@@ -2045,8 +2224,8 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
         windows_checks
     } else {
         vec![
-            check_python(ctx, &state),
-            check_module(ctx, &state, "pyyaml", PYYAML_CODE, FIX_PYYAML),
+            python,
+            pyyaml,
             check_serialwrap_on_path(ctx, false),
             check_serialwrapd_on_path(ctx, false),
             check_other_installs(ctx),
@@ -2081,7 +2260,8 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
         DOCTOR_ADVISORY_CHECKS
     };
     for check in &mut checks {
-        check.advisory = advisory.contains(&check.check);
+        check.advisory = advisory.contains(&check.check)
+            || (retired && RETIRED_RUNTIME_CHECKS.contains(&check.check));
     }
     checks
 }

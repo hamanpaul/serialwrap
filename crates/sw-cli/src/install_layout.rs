@@ -16,6 +16,7 @@ use sw_proto::release_manifest::{parse_manifest, ReleaseManifest};
 
 use crate::ctx::CliCtx;
 pub use crate::pairing::{check_pairing, pairing_item, PairingDiff};
+use crate::pairing::{RETIRED_PROFILES_DIR, RETIRED_SKILL_PATH, RETIRED_SKILL_WINDOWS_PATH};
 
 /// 計畫中的 `Ctx`（即 [`CliCtx`]；見 05 計畫 §0.2）。
 pub type Ctx<'a> = CliCtx<'a>;
@@ -885,6 +886,9 @@ pub fn verify_bundle_with_warnings(
     dir: &Path,
     m: &ReleaseManifest,
 ) -> Result<Vec<String>, Vec<PairingDiff>> {
+    if m.python_daemon_retired() {
+        return verify_retired_bundle_with_warnings(ctx, dir, m);
+    }
     let mut diffs = Vec::new();
     let mut warnings = Vec::new();
     verify_manifest_matches(ctx, dir, m, &mut diffs);
@@ -991,6 +995,107 @@ pub fn verify_bundle_with_warnings(
     }
 
     match tree_sha256_with_prefix(ctx, &dir.join("py/sw_core/assets/profiles"), "") {
+        Ok(actual) => match raw_string(m, "components.assets.profiles_sha256") {
+            Some(expected) if expected == actual => {}
+            Some(expected) => {
+                add_pairing_diff(&mut diffs, "tree_sha256:profiles", expected, actual)
+            }
+            None => add_pairing_diff(
+                &mut diffs,
+                "tree_sha256:profiles",
+                "declared tree SHA-256",
+                "undeclared",
+            ),
+        },
+        Err(actual) => add_pairing_diff(
+            &mut diffs,
+            "tree_sha256:profiles",
+            raw_string(m, "components.assets.profiles_sha256").unwrap_or("declared tree SHA-256"),
+            actual,
+        ),
+    }
+
+    verify_sha256_sums(ctx, dir, &mut diffs, &mut warnings);
+    if diffs.is_empty() {
+        Ok(warnings)
+    } else {
+        Err(diffs)
+    }
+}
+
+/// Python daemon 退役 bundle 的驗證（T16A-8；design-5b3-t16a D4 (a)）。
+///
+/// 不檢查 runtime、package、delegate 與 `py/`；資產核對版本根 `assets/skill/…` 與 `assets/profiles/**`
+/// 的實際檔案。`components.supervisor.definition_sha256` 的算法不變，但該檔不出貨、不核對（留 T16-b）。
+/// CLI、launcher、com0com 與 `SHA256SUMS` 的核對與未退役 bundle 相同。
+fn verify_retired_bundle_with_warnings(
+    ctx: &Ctx<'_>,
+    dir: &Path,
+    m: &ReleaseManifest,
+) -> Result<Vec<String>, Vec<PairingDiff>> {
+    let mut diffs = Vec::new();
+    let mut warnings = Vec::new();
+    verify_manifest_matches(ctx, dir, m, &mut diffs);
+    let skill_field = format!("sha256:{RETIRED_SKILL_PATH}");
+    let skill_windows_field = format!("sha256:{RETIRED_SKILL_WINDOWS_PATH}");
+    for (path_field, hash_field, fallback, field) in [
+        (
+            Some("components.cli.path"),
+            "components.cli.sha256",
+            "bin/serialwrap",
+            "sha256:bin/serialwrap",
+        ),
+        (
+            Some("components.daemon.launcher.path"),
+            "components.daemon.launcher.sha256",
+            "bin/serialwrapd",
+            "sha256:bin/serialwrapd",
+        ),
+        (
+            None,
+            "components.assets.skill_sha256",
+            RETIRED_SKILL_PATH,
+            skill_field.as_str(),
+        ),
+        (
+            None,
+            "components.assets.skill_windows_sha256",
+            RETIRED_SKILL_WINDOWS_PATH,
+            skill_windows_field.as_str(),
+        ),
+    ] {
+        check_file_digest(
+            ctx, dir, m, path_field, hash_field, fallback, field, &mut diffs,
+        );
+    }
+
+    if let Some(component) = m.com0com() {
+        check_file_digest(
+            ctx,
+            dir,
+            m,
+            Some("components.com0com.helper.path"),
+            "components.com0com.helper.sha256",
+            "",
+            "components.com0com.helper.sha256",
+            &mut diffs,
+        );
+        match com0com_digest(ctx, dir, &component) {
+            Ok(actual) if actual == component.sha256 => {}
+            Ok(actual) | Err(actual) => add_pairing_diff(
+                &mut diffs,
+                "components.com0com.sha256",
+                &component.sha256,
+                actual,
+            ),
+        }
+    }
+
+    let mut profiles_dir = dir.to_path_buf();
+    for segment in RETIRED_PROFILES_DIR.split('/') {
+        profiles_dir.push(segment);
+    }
+    match tree_sha256_with_prefix(ctx, &profiles_dir, "") {
         Ok(actual) => match raw_string(m, "components.assets.profiles_sha256") {
             Some(expected) if expected == actual => {}
             Some(expected) => {
