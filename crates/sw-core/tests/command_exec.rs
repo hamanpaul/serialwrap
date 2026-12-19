@@ -204,6 +204,19 @@ fn expected_timeout_tx(h: &ActorRig, command_tx: &[u8]) -> Vec<u8> {
 }
 
 /// 等 WAL 出現指定 TX（OpRunner 已送出）。
+/// issue 364（BC-27）R13 調整：raw owner console 送出含終止符的 human TX 後，依 R5 agent 命令會留在佇列等 human
+/// 的 prompt 候選。本檔既有 BC-22 測試要驗的是「human TX 先於 agent TX 落在同一 RX 視窗」時的完成判定，故在
+/// agent 提交前把在途 human 行歸零（等同 R3 的歸零事件；不動 BC-22 的 pending_human、RX 內容與 TX），其餘斷言不變。
+fn bc27_zero_human_lines(h: &ActorRig) {
+    bc27_zero_human_lines_rx(&h.rx);
+}
+
+/// [`bc27_zero_human_lines`] 的 RxShared 版（manager 測試台）。
+fn bc27_zero_human_lines_rx(rx: &sw_core::uart_bridge::RxShared) {
+    assert!(rx.human_lines_open_for_test() > 0, "human TX 應已開啟 human 行（R1）");
+    rx.zero_human_lines_for_test();
+}
+
 fn wait_tx(h: &ActorRig, payload: &[u8]) {
     h.wait_for("TX 寫出", |h| wal_tx_has(h, payload));
 }
@@ -276,6 +289,7 @@ fn run_i294_shipped_prefix_case(
     let human_generation = h.rx.human_tx_state().generation;
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     h.wait_for("human TX observation 已提交", |h| {
         h.rx.human_tx_state().generation > human_generation
     });
@@ -7454,6 +7468,7 @@ fn bc22_daily_row_056_exact_vectors() {
     let second = &command[65..];
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
 
     let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -7758,6 +7773,7 @@ fn bc22_daily_background_with_human_prompt_before_tx() {
     let human_generation = h.rx.human_tx_state().generation;
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     // WAL 出現 TX 不代表 human TX observation 已登錄；先等它提交，human 的回覆才會落在 TX 邊界之後。
     // 並且等 human writer 的在途 guard 歸零：guard 仍在途時收到的 prompt 依既有規則不結案。
     h.wait_for("pre-TX human TX observation 已提交且 writer 已回報", |rig| {
@@ -7833,6 +7849,7 @@ fn bc22_daily_row_077_post_tx_human_prompt() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     h.wait_for("human TX observation 已提交並等待 post-TX prompt", |rig| {
         rig.rx.human_tx_state().pending_human
     });
@@ -8206,7 +8223,15 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
         assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "{context}");
         bc22_assert_zero_decision_meta(&h, &id, &format!("row 003 running ({context})"));
         match context {
-            "pending" | "submit_pending" => {
+            // issue 364（BC-27）R8／G-11：pending_human 改以批 0 prompt 候選分類器結清；"pending" 情境的 human
+            // 邊界之後出現 `root@prplOS:/# ` 尾端候選，故結清。"submit_pending" 的 human 邊界在 RX 之後，維持 pending。
+            "pending" => {
+                assert!(
+                    !h.rx.human_tx_state().pending_human,
+                    "{context}: human 邊界後的 prefix prompt 尾端候選依 R8 結清 pending_human"
+                );
+            }
+            "submit_pending" => {
                 assert!(
                     h.rx.human_tx_state().pending_human,
                     "{context}: prefix prompt RX 不得清除 pending_human"
@@ -9664,6 +9689,7 @@ fn bc22_daily_row_052_exact_vectors() {
             .count();
         console.push_input(b"echo HUMAN\n");
         wait_tx(&h, b"echo HUMAN\n");
+        bc27_zero_human_lines(&h);
         h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\n");
 
         let id = h.submit_with("printf AGENT", |request| request.timeout_s = 0.2);
@@ -9744,6 +9770,7 @@ fn bc22_daily_row_055_exact_vectors() {
             .count();
         console.push_input(b"echo HUMAN\n");
         wait_tx(&h, b"echo HUMAN\n");
+        bc27_zero_human_lines(&h);
         h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\n");
 
         let id = h.submit_with(&command, |request| request.timeout_s = 2.0);
@@ -16669,6 +16696,7 @@ fn i294_human_prompt_before_agent_echo_does_not_complete() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
 
     let id = h.submit_ok("echo AGENT");
     wait_tx(&h, b"echo AGENT\n");
@@ -16726,6 +16754,7 @@ fn i294_unrelated_busybox_wrap_marker_does_not_join_plain_crlf_echo() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\n");
 
     let command = format!("/tmp/{}", "x".repeat(60));
@@ -16780,6 +16809,7 @@ fn i294_unrelated_readline_wrap_marker_does_not_join_plain_space_echo() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\n");
 
     let command = format!("/tmp/{}", "x".repeat(60));
@@ -16922,6 +16952,7 @@ fn i294_incomplete_human_reply_still_makes_no_echo_command_partial() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     h.inject_rx_reader_processed(b"echo HUMAN\r\nHUMAN\r\n");
 
     let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
@@ -20818,6 +20849,10 @@ fn i294_deferred_human_prompt_between_queued_commands_does_not_complete_next() {
     bc22_assert_zero_decision_meta(&h, &first, "i294_deferred_human first completion_regex");
     wait_tx(&h, b"echo HUMAN\n");
 
+    // issue 364（BC-27）R13：回放的 human 行在途時 B 依 R5 會留在佇列等 human prompt；本測試要驗的是 deferred
+    // human 的 prompt 落在 B 的 TX 之後，故歸零在途 human 行並送 Tick 讓 actor 重新判定佇列（見 bc27_zero_human_lines）。
+    bc27_zero_human_lines(&h);
+    h.send_control(ControlEvent::Tick);
     wait_tx(&h, b"echo SECOND\n");
     assert_eq!(
         wal_tx_bytes_since(&h, tx_count),
@@ -20883,6 +20918,7 @@ fn i294_background_uses_command_echo_boundary_vector(production_quiet: bool) {
     let human_generation = h.rx.human_tx_state().generation;
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     h.wait_for("human TX observation 已提交且 writer 已回報", |rig| {
         let state = rig.rx.human_tx_state();
         state.generation > human_generation
@@ -21043,6 +21079,7 @@ fn i294_no_echo_with_pending_human_tx_returns_partial_without_recovery_tx() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
 
     let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -21300,6 +21337,7 @@ fn i294_fragmented_wrapped_echo_waits_for_complete_command() {
     let console = h.attach_pty_console("i294-wrapped-echo-human");
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
     let tx_count = h.wal_tx_payloads().len();
     let command = format!("echo {} {}", "x".repeat(50), "y".repeat(40));
     let id = h.submit_ok(&command);
@@ -21350,6 +21388,7 @@ fn i294_busybox_wrap_after_command_space_keeps_actor_completion_anchored() {
     let console = h.attach_pty_console("i294-wrap-command-space");
     console.push_input(b"echo HUMAN\n");
     wait_tx(&h, b"echo HUMAN\n");
+    bc27_zero_human_lines(&h);
 
     let command = format!("echo {} {}", "x".repeat(40), "y".repeat(40));
     let cut = 5 + 40 + 1;
@@ -28850,6 +28889,8 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
 
             console.push_input(b"echo R17_HUMAN\n");
             wait_tx(&h, b"echo R17_HUMAN\n");
+
+            bc27_zero_human_lines(&h);
             h.wait_for("human writer report 收斂", |rig| {
                 rig.rx.human_in_flight_for_test() == 0
                     && rig.rx.human_tx_state().generation > 0
@@ -29152,6 +29193,7 @@ fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
     h.inject_rx_reader_processed(b"x");
     console.push_input(b"echo R18_TIMEOUT_HUMAN\n");
     wait_tx(&h, b"echo R18_TIMEOUT_HUMAN\n");
+    bc27_zero_human_lines(&h);
     h.wait_for("human writer report 收斂", |rig| {
         rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
     });
@@ -29838,6 +29880,7 @@ fn i294_r17_profile_switch_rejects_old_regex_prompt_for_both_timeouts() {
         wait_until("新 profile human pending", || {
             rx.human_in_flight_for_test() == 0 && rx.human_tx_state().pending_human
         });
+        bc27_zero_human_lines_rx(&rx);
 
         let old_prompt = b"\r\nroot@t:/# ";
         // 前提：此刻沒有在途的 raw 發布，下面取的位元組計數與視窗結尾是同一時間點的基準。
@@ -30144,6 +30187,7 @@ fn i294_r19_prime_pending(
                 .recv_timeout(Duration::from_secs(5))
                 .expect("human writer 的 OS write 返回前收到 prompt");
             wait_tx(h, b"echo R19_PREWRITE\n");
+            bc27_zero_human_lines(h);
         }
         I294R19PendingShape::NonNewlineKey => {
             console.push_input(b"\x0c");
@@ -30153,6 +30197,7 @@ fn i294_r19_prime_pending(
             h.inject_rx_reader_processed(b"x");
             console.push_input(b"true\n");
             wait_tx(h, b"true\n");
+            bc27_zero_human_lines(h);
             h.wait_for("human writer report 收斂", |rig| {
                 rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
             });
@@ -30163,6 +30208,7 @@ fn i294_r19_prime_pending(
             h.inject_rx_reader_processed(b"x");
             console.push_input(b"true\n");
             wait_tx(h, b"true\n");
+            bc27_zero_human_lines(h);
             h.wait_for("human writer report 收斂", |rig| {
                 rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
             });

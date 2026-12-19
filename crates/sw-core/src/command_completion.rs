@@ -1865,6 +1865,29 @@ pub(crate) fn classify_prompt_candidates(input: &PromptClassifierInput<'_>) -> P
     }
 }
 
+/// issue 364（BC-27）／G-11：以批 0 prompt 候選分類器判斷單一 RX 片段是否為 prompt 候選。
+///
+/// `raw_line` 以換行結尾時視為完整行，只採中間候選（prompt 後同一行黏著 log，或整行即 prompt）；
+/// 否則視為目前的尾行，只採尾端候選。human 行結案與 BC-22 pending_human 結清共用此判斷，
+/// 分類器不讀時鐘、不做 I/O，同一片段永遠得到同一結果。
+pub(crate) fn human_line_prompt_candidate(raw_line: &str, prompt: &PyRegex) -> bool {
+    let classification = classify_prompt_candidates(&PromptClassifierInput {
+        raw: raw_line,
+        prompt,
+        prompt_evidence: None,
+        observed_prompt: None,
+        human: CompletionHumanContext::new(false, 0, false),
+        raw_half_line: false,
+        from: 0,
+        line_scan: PromptLineScan::Full,
+    });
+    if raw_line.ends_with('\n') {
+        classification.middle.is_some()
+    } else {
+        classification.tail_kind().is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1009,7 +1009,8 @@ fn dispatch(
                 | ControlEvent::Timer(
                     TimerEvent::BootQuietExpired { .. }
                     | TimerEvent::LeaseExpiry { .. }
-                    | TimerEvent::ForceRecoverPoll { .. },
+                    | TimerEvent::ForceRecoverPoll { .. }
+                    | TimerEvent::HumanGateExpiry { .. },
                 ),
             ) => false,
             #[cfg(feature = "test-fakes")]

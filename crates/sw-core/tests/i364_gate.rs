@@ -677,6 +677,14 @@ fn i364_gate_wait_excluded_from_exec_timeout() {
     advance_tick(h, Duration::from_millis(100));
     let t_r = h.clock.mono_ns();
     h.inject_rx_reader_processed(R);
+    // 受控時鐘一次跳過 0.2 s 執行期限時，OpRunner 會先走逾時救援（與閘門無關的測試台時序）；故先以 10 ms
+    // 小步推進到 R 後 50 ms（仍在期限內），等完成判定發生，再推進到 R 後 900 ms 斷言。
+    for step in 1..=5u64 {
+        advance_to(h, t_r + step * 10 * MS);
+    }
+    h.wait_for("命令在執行期限內完成", |h| {
+        h.command_get(&id).get("status") != Some(&PyValue::from("running"))
+    });
     advance_to(h, t_r + 900 * MS);
     let record = h.wait_done(&id);
     assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
@@ -716,6 +724,10 @@ fn i364_detach_while_gated_closes_human_line() {
     let h = &g.h;
     let (th, id) = vi_waiting(&g);
     advance_to(h, th + SEC);
+    // clear 收尾會在裝置在線時自動重新 attach（`request_reattach`），其 login probe 可能在本測試取得控制權前
+    // 就送出；`on_tx_reply` 是一次性且以累積 TX 比對，故在 clear 之前先清掉累積 TX 並安排 prompt。
+    let _ = h.dev.take_tx();
+    h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
     let cleared = h.request(SessionRequest::Clear);
     assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
     let record = h.wait_done(&id);
@@ -724,11 +736,6 @@ fn i364_detach_while_gated_closes_human_line() {
     assert!(cmd_tx_rows(h, &id).is_empty(), "沖刷的命令零 TX");
     wait_arbitration(h, &id, "epoch_changed");
 
-    // `on_tx_reply` 是一次性且以累積 TX 比對：先清掉累積 TX，再為重新 attach 的 login probe 安排 prompt。
-    let _ = h.dev.take_tx();
-    h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
-    let attached = h.request(SessionRequest::SessionAttach);
-    assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
     h.wait_state("READY");
     h.wait_for("重新 READY 的 prompt 已發布", |h| {
         h.rx.snapshot_from(0).text.ends_with(READY_PROMPT)
@@ -1224,3 +1231,4 @@ fn i364_pending_human_settles_on_glued_prompt() {
     assert_eq!(stdout_of(&record).split('\n').next(), Some("X"), "{record:?}");
     assert_no_arbitration(h, &id, "human 行已結案後提交的命令");
 }
+

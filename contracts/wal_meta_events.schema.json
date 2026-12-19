@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap WAL META events contract",
-  "x-catalog-revision": 11,
+  "x-catalog-revision": 12,
   "type": "object",
   "oneOf": [
     {
@@ -1125,6 +1125,70 @@
           }
         }
       ]
+    },
+    {
+      "title": "command_human_arbitration",
+      "description": "issue 364（BC-27，登記中）人機仲裁閘門：曾因 human 行在途而留在佇列等待的 agent 命令，於等待結束時寫入一次；只記錄結果、等待起訖的 monotonic 時刻與開啟 human 行的 console client，不含命令原文、RX 內容或秘密。沒有在途 human 行、也沒有命令等待時不寫入",
+      "x-outer-record": {
+        "dir": "META",
+        "source": "system",
+        "com": "本 session 的 com",
+        "cmd_id": "string（非 null，本命令 ID）",
+        "payload_b64": "",
+        "len": 0,
+        "loss_flag": false
+      },
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cmd_id",
+        "event",
+        "human_client_id",
+        "outcome",
+        "wait_ended_mono_ns",
+        "wait_started_mono_ns"
+      ],
+      "properties": {
+        "event": {
+          "const": "command_human_arbitration"
+        },
+        "cmd_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "等待的 agent 命令 ID（與外層 cmd_id 相同）"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "opened",
+            "expired",
+            "pending",
+            "canceled",
+            "epoch_changed",
+            "recovered",
+            "shutdown"
+          ],
+          "description": "等待結束方式：opened（human 行結案後出列）、expired（到期回 SESSION_BUSY）、pending（保留值，本版不產生）、canceled（等待中取消）、epoch_changed（detach／release／非 shutdown 停止的沖刷）、recovered（recover 成功的沖刷）、shutdown（daemon 停機沖刷）"
+        },
+        "wait_started_mono_ns": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "命令第一次被閘門擋下的 monotonic 時刻（ns）"
+        },
+        "wait_ended_mono_ns": {
+          "type": "integer",
+          "minimum": 0,
+          "x-constraint": "wait_started_mono_ns <= wait_ended_mono_ns",
+          "description": "等待結束的 monotonic 時刻（ns）"
+        },
+        "human_client_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "開啟在途 human 行的 console client ID（回放沿用原 client）；無法得知時為 null"
+        }
+      }
     }
   ]
 }

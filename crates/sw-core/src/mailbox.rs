@@ -283,6 +283,8 @@ pub enum TimerEvent {
     /// T14 分類同其他 `Timer`（生命週期）：Open 處理、Pending 延後並於撤銷後重播、Permanent 處理（只回覆該 bind waiter，
     /// 不啟動新工作）。
     BindWaitTimeout { id: u64 },
+    /// issue 364（BC-27）：人機仲裁閘門的等待到期檢查（`at` 為排程時刻）；只在有命令等待 human 行時排程。
+    HumanGateExpiry { at: crate::Mono },
 }
 
 /// `DeviceDetached` 原因（→ `DEVICE_REMOVED`／`DEVICE_REBOUND_REQUIRED`）。
