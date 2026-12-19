@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 59
+revision: 60
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -707,6 +707,32 @@ changes:
     compatibility_impact: "Rust 0.5.2 起，登入流程經 wait_regex／wait_regex_from 的每一個等待（初次 probe 的 prompt、login、password、密碼後與無密碼時的 prompt、post_login_cmd 後的 prompt、READY 的 nonce 與 prompt、console unlock 的空行 probe 與送出 secret 後的 prompt），先比同一起點之後的視窗文字經 clean_text 清理（去掉 CR、ANSI、BEL 並套用 backspace）後的結果，再比原文，任一命中即命中；清理不越過起點，原文仍是退路。自訂 profile 以「空白或 tab 字元類，再接 `$`」收尾的 regex 可比到 CRLF／CRCRLF 行尾；以多行模式（`(?m)`）行尾錨定的 regex，在 prompt 或 login 提示後換行接 log 時不再錯過。限制：非多行的 `$`（例如出貨 shell 範本 `.*[$#] $`）只認視窗尾端，prompt 之後只要還有 RX 就比不到；log 接在 prompt 同一行時，任何行尾錨定的 regex 仍會錯過（issue 361 繼續追蹤）。副作用（擁有者已知後決定）：清理後的比對對象是整段等待視窗，行尾錨定的 regex 會命中其中任一完整行；READY probe 前已印出的 prompt 行可滿足 READY 的 prompt 步驟（Python 為 READY_PROMPT_TIMEOUT），送 post_login_cmd 前的 CLI prompt 行（如 bcm 的 `CM> `）可滿足其後的等待（Python 為 PROMPT_UNAVAILABLE）。file transfer 的等待、matches_login_or_password 與 READY prompt 證據的觀察不變；RPC schema 與錯誤碼全集不變。Python 0.4.x 只比原文，不變。"
     approval_conditions: "只修改 Rust sw-core 登入流程的等待（新增只給登入流程用的 RxShared::wait_for_regex_cleaned_first_cancellable，wait_for_regex_cancellable 與 file transfer 不變）；Python 基線與 contracts/golden/p7/login_fsm_scenarios.ndjson 不變（OD-111）。情況表由 crates/sw-core/tests/i356_login_wait_cleaned.rs 的 11 個測試鎖定；與 golden 不同的 login_fsm_scenarios:046（虛擬耗時 15.0 秒變 0.0 秒，結果與 TX 序列不變）由 login_fsm_full.rs 的 BC26_DIVERGENT_ROWS 具名登記，其餘列仍須與 golden 完全一致。"
     related_decisions: ["OD-111", "OD-118"]
+  - id: "BC-29"
+    kind: "BC"
+    title: "Python daemon 退役 manifest 下 doctor 的 python／pyyaml 改為 advisory 通過"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-19"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "stage-3"
+    approved_at_revision: 60
+    spec_refs: ["OD-111", "rulings/s3.md", "docs/rust-refactor/plans/10-stage3-canary.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P9"]
+    case_ids: ["bc29-doctor-retired-runtime-advisory"]
+    compatibility_impact: "Rust doctor 在 release manifest 帶 Python daemon 退役標記（stage \"3\"、retirement {python_daemon: removed}，且通過 validate_retirement）時，python 與 pyyaml 兩項不再以 manifest 的 daemon runtime 執行版本與模組查詢，改為 ok:true、advisory:true、detail「python daemon retired」、fix 空字串。檢查項目的名稱、數量、順序不變（Linux 20 項加 version_pairing；contract-blackbox 的 19＋1／20＋1 計數不受影響），doctor 整體 ok 與 exit code 判準不變。同一前提下 version_pairing 不比對 runtime、package tree 與 delegate tree，資產改核對版本根 assets/skill/…（D4 (a)）。未退役 manifest（Stage 1／2）、找不到 manifest、manifest 無效（含 stage 3 帶 python_cli_delegate 等不一致的退役形狀）時行為不變：python／pyyaml 照舊查 runtime，無法定位時 ok:false、advisory:false。Windows 的 pyserial 不在本項（D6 (b)：Windows Stage 3 bundle 留 T16-b）。凍結的 Python 0.4.x 基線不接受退役 manifest（design-5b3-t16a T16A-4），不變。"
+    approval_conditions: "只修改 Rust CLI（crates/sw-cli 的 doctor_cmd.rs、pairing.rs、install_layout.rs）；未退役 manifest 的 doctor 輸出逐位元組不變（既有 cargo 節點與 contract-blackbox 的未退役 artifact 分支照舊全綠）。退役判定只認通過解析與 validate_retirement 的 manifest，不一致的退役形狀一律為 invalid release manifest，不得降級為 advisory。情況表由 crates/sw-cli/tests/retired_manifest.rs 的 doctor_retired_manifest_checks 鎖定；contract-blackbox 的 test_doctor_ab_version_pairing_in_bundle 以 SERIALWRAP_CLI_EXE 指向退役 artifact 時驗證 Rust 側期望值，nodeid 不變（D9 第 5 項）。"
+    related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
