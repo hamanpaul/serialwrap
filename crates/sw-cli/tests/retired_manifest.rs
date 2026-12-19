@@ -489,6 +489,49 @@ fn version_pairing_retired_launcher_tampered() {
     assert_eq!(as_str(&item, "detail"), "launcher_sha256");
 }
 
+#[test]
+fn version_pairing_retired_profiles_tampered() {
+    // 審查 STAGE3-ab6ee7c-1：退役 bundle 的 version_pairing 須核對 `assets/profiles/**` 的實際內容（D4 (a)），
+    // 不能只驗 `profiles_sha256` 的格式；安裝後被改、被刪或多出檔案都要回 `ok:false`。
+    type Tamper = fn(&Path);
+    let cases: [(&str, Tamper); 4] = [
+        ("改 default.yaml 一個位元組", |root| {
+            flip_last_byte(&root.join("assets/profiles/default.yaml"))
+        }),
+        ("刪 default.yaml（目錄留著、變空）", |root| {
+            std::fs::remove_file(root.join("assets/profiles/default.yaml")).expect("刪除 profile")
+        }),
+        ("刪整個 assets/profiles", |root| {
+            std::fs::remove_dir_all(root.join("assets/profiles")).expect("刪除 profiles 目錄")
+        }),
+        ("多出未宣告的 profile", |root| {
+            std::fs::write(root.join("assets/profiles/extra.yaml"), b"profile: extra\n")
+                .expect("新增 profile")
+        }),
+    ];
+    for (label, tamper) in cases {
+        let tmp = tempfile::tempdir().expect("暫存目錄");
+        let fx = write_retired_bundle(tmp.path(), RETIRED_VERSION, &[]);
+        let m = parse_manifest(&fx.manifest).expect(RETIRED_PARSE);
+        let clean = pairing_item(&m, tmp.path(), RETIRED_VERSION, Some(RETIRED_VERSION));
+        assert_eq!(
+            str_list(clean.get("mismatches")),
+            Vec::<String>::new(),
+            "{label}：竄改前必須全綠"
+        );
+
+        tamper(tmp.path());
+        let item = pairing_item(&m, tmp.path(), RETIRED_VERSION, Some(RETIRED_VERSION));
+        assert_eq!(
+            str_list(item.get("mismatches")),
+            ["profiles_sha256"],
+            "{label}：差異只應有 profiles 實檔摘要"
+        );
+        assert!(!as_bool(&item, "ok"), "{label}：必須 ok:false");
+        assert_eq!(as_str(&item, "detail"), "profiles_sha256", "{label}");
+    }
+}
+
 // ---------------------------------------------------------------- T-16 doctor（D2 (a)）
 
 #[test]
