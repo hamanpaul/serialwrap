@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "bundle_version": "1.0.0",
+  "stage": "3",
+  "created_at": "2026-12-19T00:00:00+00:00",
+  "target": "x86_64-unknown-linux-gnu",
+  "git_revision": "0000000000000000000000000000000000000000",
+  "contract_revision": "1111111111111111111111111111111111111111",
+  "retirement": {
+    "python_daemon": "removed"
+  },
+  "components": {
+    "cli": {
+      "implementation": "rust",
+      "version": "1.0.0",
+      "git_revision": "0000000000000000000000000000000000000000",
+      "path": "bin/serialwrap",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "daemon": {
+      "implementation": "python",
+      "version": "1.0.0",
+      "git_revision": "0000000000000000000000000000000000000000",
+      "launcher": {
+        "path": "bin/serialwrapd",
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "code_fingerprint": "bbbbbbbbbbbb"
+    },
+    "assets": {
+      "skill_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "skill_windows_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "profiles_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "supervisor": {
+      "default_mode": "systemd-user",
+      "definition_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "task_xml_template_sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+    }
+  },
+  "pairing": {
+    "rule": "exact",
+    "cli_version": "1.0.0",
+    "daemon_version": "1.0.0"
+  }
+}

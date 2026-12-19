@@ -1535,3 +1535,165 @@ fn int_as_i64(value: &PyValue) -> Option<i64> {
 fn dict_str<'a>(dict: &'a PyDict, key: &str) -> Option<&'a str> {
     dict.get(key).and_then(as_str)
 }
+
+/// Stage 3 T16-a1（T16A-7，T-12）：退役 manifest 下的 DF-05 daemon 定位。
+///
+/// 退役 manifest 一律跳過第 3 步（manifest runtime ＋ `-I -B -m sw_core.daemon`），即使被竄改而帶有
+/// runtime；第 1、2 步不變，都不可用時沿用既有 `DaemonLocateError::NotFound`
+/// （CLI 映射為 `DAEMON_BINARY_NOT_FOUND`，不新增錯誤碼）。只使用現有函式與型別，於執行期斷言。
+#[cfg(test)]
+mod retired_tests {
+    use super::*;
+    use crate::ctx::TextIo;
+    use std::sync::Arc;
+    use sw_pal::fakes::{platform, sysenv::FakeSysEnv, MemFs};
+    use sw_pal::traits::SysEnv;
+    use sw_proto::runtime_paths::{EnvSnapshot, NativeTraits, RuntimePaths};
+
+    const HOME: &str = "/sw-t12/home";
+    const CLI_EXE: &str = "/sw-t12/cli/serialwrap";
+    const SIBLING: &str = "/sw-t12/cli/serialwrapd";
+    const MANIFEST: &str = "/sw-t12/bundle/release-manifest.json";
+    const LAUNCHER: &str = "/sw-t12/bundle/bin/serialwrapd";
+    const RUNTIME: &str = "/sw-t12/bundle/py/bin/python3";
+
+    /// 依參數組出 release manifest JSON（形狀同 `contracts/release_manifest.schema.json`）。
+    fn manifest_json(
+        stage: &str,
+        retired: bool,
+        implementation: &str,
+        with_runtime: bool,
+        with_delegate: bool,
+    ) -> String {
+        let hex = |c: char| c.to_string().repeat(64);
+        let retirement = if retired {
+            r#""retirement":{"python_daemon":"removed"},"#
+        } else {
+            ""
+        };
+        let daemon_extra = if with_runtime {
+            format!(
+                r#","entry":["py/bin/python3","-I","-B","py/serialwrapd.py"],"runtime":{{"path":"py/bin/python3","python_version":"3.12.7","sha256":"{}"}},"package":{{"name":"serialwrap","version":"1.0.0","wheel_sha256":null,"tree_sha256":"{}"}}"#,
+                hex('7'),
+                hex('8')
+            )
+        } else {
+            String::new()
+        };
+        let delegate = if with_delegate {
+            format!(
+                r#""python_cli_delegate":{{"entry":["py/bin/python3","-I","-B","-m","sw_core.cli"],"tree_sha256":"{}"}},"#,
+                hex('8')
+            )
+        } else {
+            String::new()
+        };
+        let revision = "0".repeat(40);
+        format!(
+            r#"{{"schema_version":1,"bundle_version":"1.0.0","stage":"{stage}","created_at":"2026-12-19T00:00:00+00:00","target":"x86_64-unknown-linux-gnu","git_revision":"{revision}","contract_revision":"{contract}",{retirement}"components":{{"cli":{{"implementation":"rust","version":"1.0.0","git_revision":"{revision}","path":"bin/serialwrap","sha256":"{cli}"}},"daemon":{{"implementation":"{implementation}","version":"1.0.0","git_revision":"{revision}","launcher":{{"path":"bin/serialwrapd","sha256":"{launcher}"}}{daemon_extra}}},{delegate}"assets":{{"skill_sha256":"{c}","skill_windows_sha256":"{d}","profiles_sha256":"{e}"}},"supervisor":{{"default_mode":"systemd-user","definition_sha256":"{f}"}}}},"pairing":{{"rule":"exact","cli_version":"1.0.0","daemon_version":"1.0.0"}}}}"#,
+            contract = "1".repeat(40),
+            cli = hex('a'),
+            launcher = hex('b'),
+            c = hex('c'),
+            d = hex('d'),
+            e = hex('e'),
+            f = hex('f'),
+        )
+    }
+
+    /// 以記憶體檔案系統建 ctx：manifest 經 `SERIALWRAP_RELEASE_MANIFEST` 指定；`files` 為其餘存在的檔案。
+    fn locate(manifest: &str, files: &[&str]) -> Result<Vec<String>, DaemonLocateError> {
+        let fs = Arc::new(MemFs::default());
+        {
+            let mut table = fs.files.lock().unwrap();
+            table.insert(PathBuf::from(MANIFEST), Ok(manifest.as_bytes().to_vec()));
+            for file in files {
+                table.insert(PathBuf::from(file), Ok(b"stub".to_vec()));
+            }
+        }
+        let sysenv = FakeSysEnv::builder()
+            .home(Path::new(HOME))
+            .var("HOME", HOME)
+            .var("SERIALWRAP_RELEASE_MANIFEST", MANIFEST)
+            .current_exe(Path::new(CLI_EXE))
+            .build();
+        let platform = platform().env(sysenv.clone()).fs(fs).build();
+        let env = EnvSnapshot::from_pairs(sysenv.vars());
+        let native = NativeTraits {
+            default_endpoint_is_tcp: false,
+            path_flavor: PathFlavor::Posix,
+        };
+        let home = crate::PlatformHome(platform.env.as_ref());
+        let paths = RuntimePaths::resolve(&env, native, &home).expect("測試環境路徑應有效");
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let ctx = CliCtx {
+            p: &platform,
+            env,
+            paths,
+            io: TextIo::new(&mut stdout, &mut stderr, "\n"),
+            verbose: 0,
+            cli_version: "test",
+            autostart_lock: None,
+        };
+        locate_daemon_argv(&ctx)
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn retired_manifest_never_falls_back_to_python_runtime() {
+        // 被竄改的退役 manifest：退役標記＋rust，卻注入 runtime（並帶 delegate，使現行解析器可讀入）。
+        // launcher 與 CLI 同層 serialwrapd 都不存在，只有 runtime 檔存在 → 不得退回 Python runtime。
+        let tampered = manifest_json("3", true, "rust", true, true);
+        let located = locate(&tampered, &[RUNTIME]);
+        assert!(
+            matches!(located, Err(DaemonLocateError::NotFound)),
+            "退役 manifest 不得退回 manifest runtime（-I -B -m sw_core.daemon）：{located:?}"
+        );
+
+        // 同樣竄改但不帶 delegate（退役形狀＋注入 runtime）。
+        let tampered_no_delegate = manifest_json("3", true, "rust", true, false);
+        let located = locate(&tampered_no_delegate, &[RUNTIME]);
+        assert!(
+            matches!(located, Err(DaemonLocateError::NotFound)),
+            "退役 manifest（無 delegate）不得退回 manifest runtime：{located:?}"
+        );
+
+        // 第 1、2 步不變：合法退役 manifest 的 launcher 存在 → 用 launcher；只有同層 serialwrapd → 用同層。
+        let retired = manifest_json("3", true, "rust", false, false);
+        assert_eq!(
+            locate(&retired, &[LAUNCHER, SIBLING, RUNTIME]).expect("退役 manifest 的 launcher"),
+            strings(&[LAUNCHER]),
+            "退役 manifest 第 1 步（manifest launcher）必須照常"
+        );
+        assert_eq!(
+            locate(&retired, &[SIBLING, RUNTIME]).expect("CLI 同層 serialwrapd"),
+            strings(&[SIBLING]),
+            "退役 manifest 第 2 步（CLI 同層 serialwrapd）必須照常"
+        );
+    }
+
+    #[test]
+    fn unretired_keeps_df05_order() {
+        // 對照：未退役 Python daemon manifest 的 DF-05 順序 launcher → 同層 serialwrapd → runtime 不變。
+        let unretired = manifest_json("1B", false, "python", true, true);
+        assert_eq!(
+            locate(&unretired, &[LAUNCHER, SIBLING, RUNTIME]).expect("第 1 步"),
+            strings(&[LAUNCHER])
+        );
+        assert_eq!(
+            locate(&unretired, &[SIBLING, RUNTIME]).expect("第 2 步"),
+            strings(&[SIBLING])
+        );
+        let argv = locate(&unretired, &[RUNTIME]).expect("第 3 步");
+        assert_eq!(argv[0], RUNTIME);
+        assert_eq!(&argv[1..], ["-I", "-B", "-m", "sw_core.daemon"]);
+        assert!(matches!(
+            locate(&unretired, &[]),
+            Err(DaemonLocateError::NotFound)
+        ));
+    }
+}
