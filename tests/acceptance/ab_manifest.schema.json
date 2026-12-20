@@ -841,6 +841,10 @@
         }
       ]
     },
+    "execution_location": {
+      "pattern": "^EL-[1-4]$",
+      "type": "string"
+    },
     "exit_catalog_sha256": {
       "pattern": "^[0-9a-f]{64}$",
       "type": [
