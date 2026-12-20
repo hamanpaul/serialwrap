@@ -1550,3 +1550,55 @@ def test_legacy_obligation_resolutions_reject_unknown_method_and_manual_pass():
     manual_pass = _legacy_resolutions_fixture()
     manual_pass["resolutions"][0]["result"] = "PASS"
     assert list(schema.iter_errors(manual_pass))
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR1：處置不得縮小出口分母（機制設計 r4 DP-2、§3 T-02）
+
+
+def test_disposition_cannot_remove_lock_triple_from_report(tmp_path):
+    """T-02（DP-2）：出口報告少一個三元組 → 判定失敗；分母不因處置縮小。
+
+    - 組合出的出口報告逐列列出該（出口, 平台）分母鎖的全部案，非 FULL 列（NA_A、NA_BOTH、VO）也在列；
+    - 某 FULL 列兩側都沒有證據時，報告仍列出該列、該列不解決、出口不為 PASS；
+    - 報告核對（``validate_exit_report(report, exit_id, platform, disposition=...)``）：完整報告沒有問題；
+      刪掉任一列（FULL 或 NA）即點名該案。
+    被測模組在函式內延遲 import，使紅燈為本測試自己的失敗。
+    """
+    import importlib
+
+    import fakes_disposition as fd
+    from tools.stage3 import ab_verdict
+
+    mod = importlib.import_module("tools.stage3.disposition")
+    lock = fd.load_lock()
+    path = tmp_path / "disposition.yaml"
+    fd.write(path, fd.document(lock=lock))
+    table = mod.load_disposition(path, lock=lock)
+    exit_id, platform = fd.LINUX_L15, "linux"
+    denominator = sorted(lock["exits"][exit_id][platform]["case_ids"])
+
+    report = ab_verdict.assemble_exit(
+        exit_id, platform, disposition=table, segments=fd.segments_for(table, exit_id, platform),
+        l1_results=[fd.l1_ok()],
+    )
+    assert report["verdict"] == ab_verdict.PASS, report["notes"]
+    assert sorted(row["case_id"] for row in report["rows"]) == denominator
+    codes = {row["case_id"]: row["disposition"] for row in report["rows"]}
+    assert {codes[case_id] for case_id in fd.MIGRATED_CODES} == {fd.VERDICT_ONLY, fd.NA_A, fd.NA_BOTH}
+    assert ab_verdict.validate_exit_report(report, exit_id, platform, disposition=table) == []
+
+    plain = "p7-login-creds-fixed-then-attach-ready"
+    segments = fd.segments_for(table, exit_id, platform)
+    segments[0] = fd.segment(table, exit_id, platform, fd.DEFAULT_LOCATION,
+                             overrides={("a", plain): None, ("b", plain): None})
+    missing = ab_verdict.assemble_exit(exit_id, platform, disposition=table, segments=segments,
+                                       l1_results=[fd.l1_ok()])
+    assert sorted(row["case_id"] for row in missing["rows"]) == denominator
+    assert [row["resolved"] for row in missing["rows"] if row["case_id"] == plain] == [False]
+    assert missing["verdict"] != ab_verdict.PASS
+
+    for case_id in (plain, "sc30-quiet-mid-login-aborts", fd.WAL_CASE):
+        shrunk = copy.deepcopy(report)
+        shrunk["rows"] = [row for row in shrunk["rows"] if row["case_id"] != case_id]
+        problems = ab_verdict.validate_exit_report(shrunk, exit_id, platform, disposition=table)
+        assert problems and any(case_id in str(item) for item in problems), (case_id, problems)

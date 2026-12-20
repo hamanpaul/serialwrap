@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import copy
+import importlib
 import json
 from pathlib import Path
+from typing import Any, Mapping
 
 import pytest
 
@@ -11,6 +15,7 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
 import yaml
 
+import fakes_disposition as fd
 from tools.stage3.required_cases import required_for_exit
 
 
@@ -135,3 +140,428 @@ def test_bc_ab_fields_cases_in_stage3_required_set(tmp_path: Path):
     repo_changes = yaml.safe_load(BEHAVIOR_CHANGES_PATH.read_bytes())["changes"]
     assert sorted(_parsed_ab_field_cases(BEHAVIOR_CHANGES_PATH)) == sorted(_ab_field_cases(repo_changes))
     assert _outside_required(repo_changes, approved) == []
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR1：案例處置表（機制設計 r4 §2.①、§3）
+#
+# 被測的唯一 loader ``tools.stage3.disposition``（D-PR1 新增）一律在函式內延遲 import，
+# 使紅燈為各測試自己的失敗，不影響本檔既有節點的收集與執行。
+# 合成處置檔由 ``fakes_disposition`` 依分母鎖產生：每個三元組恰一列，非 FULL 只有 D-PR1 的 19 列。
+
+CASES_PATH = ROOT / "tests" / "acceptance" / "cases.yaml"
+CONTRACT_BLACKBOX_DIR = ROOT / "tests" / "contract_blackbox"
+_PLAIN_FULL = (fd.LINUX_L15, "linux", "co-01-line-buffering")
+
+
+def _disposition() -> Any:
+    return importlib.import_module("tools.stage3.disposition")
+
+
+def _load_table(mod: Any, path: Path, lock: Mapping[str, Any] | None = None) -> Any:
+    return mod.load_disposition(path, lock=fd.load_lock() if lock is None else lock)
+
+
+def _write_doc(tmp_path: Path, doc: Mapping[str, Any], name: str) -> Path:
+    path = tmp_path / name
+    fd.write(path, doc)
+    return path
+
+
+def _assert_rejected(mod: Any, path: Path, *fragments: str, lock: Mapping[str, Any] | None = None) -> str:
+    """loader 拒收整個檔（不做部分載入）；錯誤訊息須點名造成拒收的欄位或三元組。"""
+    with pytest.raises(mod.DispositionError) as excinfo:
+        _load_table(mod, path, lock)
+    message = str(excinfo.value)
+    for fragment in fragments:
+        assert fragment in message, message
+    return message
+
+
+def _baseline_table(mod: Any, tmp_path: Path, lock: Mapping[str, Any]) -> Any:
+    """正向前提：與分母鎖逐列相等的合成處置檔被接受，鍵集合恰為鎖的三元組集合。"""
+    table = _load_table(mod, _write_doc(tmp_path, fd.document(lock=lock), "baseline.yaml"), lock)
+    assert set(table.rows) == set(fd.lock_triples(lock))
+    assert len(table.rows) == len(fd.lock_triples(lock))
+    return table
+
+
+def test_disposition_rows_subset_of_lock(tmp_path):
+    """T-01（DP-2）：處置檔多一列鎖外三元組 → 拒收整個檔。
+
+    三種鎖外：鎖內沒有的案名；鎖內有、但不屬該（出口, 平台）的案（sc30 只在 Linux L1.5）；鎖內沒有的出口。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    _baseline_table(mod, tmp_path, lock)
+    extras = {
+        "unknown-case": fd.full_row(fd.LINUX_L15, "linux", "dpr1-not-in-lock-case"),
+        "other-platform": fd.full_row(fd.WINDOWS_L15, "windows", "sc30-quiet-mid-login-aborts"),
+        "unknown-exit": fd.full_row("S3-L15-RELEASE-AB-DPR1", "linux", "co-01-line-buffering"),
+    }
+    for label, extra in extras.items():
+        path = _write_doc(tmp_path, fd.document([*fd.rows_for(lock), extra]), f"extra-{label}.yaml")
+        message = _assert_rejected(mod, path, extra["case_id"], lock=lock)
+        assert extra["exit"] in message, (label, message)
+
+
+@pytest.mark.parametrize("defect", ["missing_row", "duplicate_same_value", "duplicate_conflicting_value"])
+def test_disposition_keys_equal_lock(tmp_path, defect):
+    """T-01a（DP-2）：缺列、原樣重複一列、重複且處置衝突 → 三種都拒收整個檔，不補 FULL、不取其一。
+
+    缺列刻意刪 FULL 列（loader 若補 FULL 就會誤收）與 NA_A 列；衝突列前後兩種順序都要拒收。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    _baseline_table(mod, tmp_path, lock)
+    rows = fd.rows_for(lock)
+    variants: list[tuple[str, list[dict[str, Any]]]] = []
+    if defect == "missing_row":
+        for triple in (_PLAIN_FULL, (fd.LINUX_L15, "linux", "sc30-quiet-mid-login-aborts")):
+            index = fd.find(rows, *triple)
+            variants.append((triple[2], rows[:index] + rows[index + 1:]))
+    elif defect == "duplicate_same_value":
+        for triple in (_PLAIN_FULL, (fd.LINUX_L15, "linux", "sc30-quiet-mid-login-aborts")):
+            variants.append((triple[2], [*rows, copy.deepcopy(rows[fd.find(rows, *triple)])]))
+    else:
+        index = fd.find(rows, *_PLAIN_FULL)
+        conflicting = {**copy.deepcopy(rows[index]), **fd.na_a_fields()}
+        variants.append((_PLAIN_FULL[2], [*rows, conflicting]))
+        variants.append((_PLAIN_FULL[2], [*rows[:index], conflicting, *rows[index:]]))
+    for number, (case_id, mutated) in enumerate(variants):
+        path = _write_doc(tmp_path, fd.document(mutated), f"{defect}-{number}.yaml")
+        _assert_rejected(mod, path, case_id, lock=lock)
+
+
+_NON_FULL_TARGETS = {
+    "na_a": ((fd.LINUX_L15, "linux", "sc30-quiet-mid-login-aborts"), fd.NA_A),
+    "na_both": ((fd.LINUX_L15, "linux", fd.WAL_CASE), fd.NA_BOTH),
+    "vo": ((fd.LINUX_L15, "linux", "s24-flash-baud-mirror"), fd.VERDICT_ONLY),
+    "external": ((fd.WINDOWS_L15, "windows", "sm-04-device-unplug"), fd.EXTERNAL),
+}
+
+
+@pytest.mark.parametrize("code", ["na_a", "na_both", "vo", "external"])
+def test_disposition_non_full_requires_decision_ref(tmp_path, code):
+    """T-03（DP-3）：非 FULL 列缺 ``decision_ref`` → 拒收。
+
+    同一節點另核對 DP-3 的其他必填欄：``reason``、``alt_coverage``；EXTERNAL 另須 ``execution_location``
+    與 ``scoring.external_mode``（缺整個 ``scoring``、缺 ``external_mode``、值不合法都拒收）。空字串不算有值。
+    正向前提：欄位齊全的同一列被接受，處置碼與 ``decision_ref`` 原樣讀出。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    triple, expected = _NON_FULL_TARGETS[code]
+    rows = fd.rows_for(lock)
+    if expected == fd.EXTERNAL:
+        rows = fd.replace_row(rows, *triple, **fd.external_fields(mode="post_release"))
+    row = rows[fd.find(rows, *triple)]
+    assert row["disposition"] == expected
+
+    table = _load_table(mod, _write_doc(tmp_path, fd.document(rows), "accepted.yaml"), lock)
+    assert fd.code_of(table.rows[triple]) == expected
+    assert fd.field(table.rows[triple], "decision_ref") == row["decision_ref"]
+
+    required = ["decision_ref", "reason", "alt_coverage"]
+    if expected == fd.EXTERNAL:
+        required += ["execution_location", "scoring"]
+    mutations: list[tuple[str, dict[str, Any]]] = [(name, {name: None}) for name in required]
+    mutations.append(("decision_ref", {"decision_ref": ""}))
+    if expected == fd.EXTERNAL:
+        mutations.append(("external_mode", {"scoring": {}}))
+        mutations.append(("external_mode", {"scoring": {"external_mode": "sometime"}}))
+    for number, (fragment, change) in enumerate(mutations):
+        path = _write_doc(tmp_path, fd.document(fd.replace_row(rows, *triple, **change)), f"missing-{number}.yaml")
+        _assert_rejected(mod, path, fragment, triple[2], lock=lock)
+
+
+def test_disposition_none_alt_only_with_special_approval(tmp_path):
+    """T-04（DP-3、DP-5）：``alt_coverage.kind: none`` 沒有特批標記 → 拒收；win-task-72h 形式（OD-113 特批）接受。
+
+    特批標記為 ``alt_coverage.special_approval``（非空，點名擁有者裁決）；空字串不算特批。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    win_task = (fd.WINDOWS_L3, "windows", fd.WIN_TASK_CASE)
+    approved_alt = {
+        "kind": "none",
+        "ref": "無（延後；1.0.0 後另案）",
+        "special_approval": "OD-113；plan:1808 擁有者特批",
+    }
+    rows = fd.replace_row(
+        fd.rows_for(lock), *win_task,
+        **{**fd.na_both_fields(), "reason": "OD-113 長跑延到 1.0.0 之後", "alt_coverage": approved_alt,
+           "decision_ref": "OD-113；plan:1808 擁有者特批"},
+    )
+    table = _load_table(mod, _write_doc(tmp_path, fd.document(rows), "win-task.yaml"), lock)
+    assert fd.code_of(table.rows[win_task]) == fd.NA_BOTH
+    assert fd.field(table.rows[win_task], "alt_coverage")["kind"] == "none"
+
+    plain_none = {"kind": "none", "ref": "無"}
+    for number, alt in enumerate((plain_none, {**approved_alt, "special_approval": ""})):
+        mutated = fd.replace_row(rows, *win_task, alt_coverage=alt)
+        _assert_rejected(mod, _write_doc(tmp_path, fd.document(mutated), f"win-task-{number}.yaml"),
+                         fd.WIN_TASK_CASE, lock=lock)
+    other = fd.replace_row(fd.rows_for(lock), *_PLAIN_FULL, **{**fd.na_both_fields(), "alt_coverage": plain_none})
+    _assert_rejected(mod, _write_doc(tmp_path, fd.document(other), "other-none.yaml"), _PLAIN_FULL[2], lock=lock)
+
+
+def test_disposition_change_requires_revision_advance(tmp_path):
+    """T-05（DP-3）：內容改了、``approved_revision`` 沒前進 → 拒收；後退也拒收；前進則接受。
+
+    檢查函式比較前後兩版位元組（``check_revision_advance(previous, current)``）。另把 repo 契約檔的
+    ``approved_revision`` 與非 FULL 列釘在本測試：DP-3 規定處置檔改動須前進 revision 並同步更新本檔。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    base_rows = fd.rows_for(lock)
+    previous = fd.dump(fd.document(base_rows, approved_revision=1))
+    mod.check_revision_advance(previous, previous)
+
+    changed = fd.replace_row(base_rows, *_PLAIN_FULL, **fd.na_a_fields())
+    reworded = fd.replace_row(base_rows, fd.LINUX_L15, "linux", "sc30-quiet-mid-login-aborts", reason="改寫過的理由")
+    for number, rows in enumerate((changed, reworded)):
+        with pytest.raises(mod.DispositionError) as excinfo:
+            mod.check_revision_advance(previous, fd.dump(fd.document(rows, approved_revision=1)))
+        assert "approved_revision" in str(excinfo.value), number
+    with pytest.raises(mod.DispositionError) as excinfo:
+        mod.check_revision_advance(fd.dump(fd.document(changed, approved_revision=2)), previous)
+    assert "approved_revision" in str(excinfo.value)
+    mod.check_revision_advance(previous, fd.dump(fd.document(changed, approved_revision=2)))
+
+    table = _load_table(mod, fd.CONTRACT_PATH, lock)
+    assert table.approved_revision == 1
+    pinned = {(row["exit"], row["platform"], row["case_id"]): row["disposition"] for row in fd.non_full_rows()}
+    actual = {key: fd.code_of(row) for key, row in table.rows.items() if fd.code_of(row) != fd.FULL}
+    assert actual == pinned
+
+
+# ---- T-17a：compare: none 情境的靜態守門（同時讀情境檔與處置檔；執行期 loader 不讀情境檔）
+
+
+def _bridge_scenarios() -> dict[str, dict[str, Any]]:
+    """cases.yaml 中以 func-test YAML 為 ``source_ref`` 的案：``{case_id: {"scenario", "invariants"}}``。"""
+    out: dict[str, dict[str, Any]] = {}
+    for case in yaml.safe_load(CASES_PATH.read_bytes())["cases"]:
+        ref = str(case.get("source_ref") or "")
+        if ref.startswith("func-test/") and ref.endswith(".yaml"):
+            out[str(case["case_id"])] = {
+                "scenario": yaml.safe_load((ROOT / ref).read_bytes()),
+                "invariants": list(case.get("invariants") or []),
+            }
+    return out
+
+
+def _compare_mode(scenario: Any) -> Any:
+    bridge = scenario.get("bridge") if isinstance(scenario, dict) else None
+    return bridge.get("compare") if isinstance(bridge, dict) else None
+
+
+def _declared_invariants(entry: Mapping[str, Any]) -> set[str]:
+    meta = (entry["scenario"].get("meta") or {}).get("scenario") or {}
+    return set(meta.get("invariants") or []) | set(entry["invariants"])
+
+
+def _compare_none_violations(rows: Mapping[tuple[str, str, str], Any], scenarios: Mapping[str, Any]) -> list[str]:
+    """DP-9：``compare: none`` 情境只能是 VERDICT_ONLY 或 NA；宣告的 invariant 只准 ``insufficient_evidence_not_pass``。"""
+    violations: list[str] = []
+    for (exit_id, platform, case_id), row in sorted(rows.items()):
+        entry = scenarios.get(case_id)
+        if entry is None or _compare_mode(entry["scenario"]) != "none":
+            continue
+        code = fd.code_of(row)
+        if code not in {fd.VERDICT_ONLY, fd.NA_A, fd.NA_BOTH}:
+            violations.append(f"compare none scenario registered {code}: {exit_id} {platform} {case_id}")
+        extra = sorted(_declared_invariants(entry) - {"insufficient_evidence_not_pass"})
+        if extra:
+            violations.append(f"compare none scenario declares other invariants: {exit_id} {platform} {case_id} {extra}")
+    return violations
+
+
+@pytest.mark.parametrize("variant", ["full_rejected", "vo_accepted", "extra_invariant_rejected"])
+def test_compare_none_scenario_disposition_guard(variant):
+    """T-17a（DP-9）：``compare: none`` 情境處置為 FULL → 拒收；VO 接受；VO 但另宣告其他 invariant → 拒收。
+
+    以 repo 契約檔與 repo 情境檔執行：現況兩者合規（wal 在 Linux 為 NA_BOTH、Windows 為 VO），再各自注入違規。
+    """
+    mod = _disposition()
+    table = _load_table(mod, fd.CONTRACT_PATH)
+    rows = dict(table.rows)
+    scenarios = _bridge_scenarios()
+    assert sorted(case for case, entry in scenarios.items() if _compare_mode(entry["scenario"]) == "none") == [
+        fd.WAL_CASE]
+    wal_linux = (fd.LINUX_L15, "linux", fd.WAL_CASE)
+    wal_windows = (fd.WINDOWS_L15, "windows", fd.WAL_CASE)
+    assert _compare_none_violations(rows, scenarios) == []
+    if variant == "full_rejected":
+        for target in (wal_windows, wal_linux):
+            violations = _compare_none_violations({**rows, target: {"disposition": fd.FULL}}, scenarios)
+            assert violations == [f"compare none scenario registered FULL: {' '.join(target)}"]
+    elif variant == "vo_accepted":
+        assert fd.code_of(rows[wal_windows]) == fd.VERDICT_ONLY
+        assert fd.code_of(rows[wal_linux]) == fd.NA_BOTH
+        assert _compare_none_violations({**rows, wal_linux: {"disposition": fd.VERDICT_ONLY}}, scenarios) == []
+    else:
+        mutated = copy.deepcopy(scenarios)
+        mutated[fd.WAL_CASE]["scenario"]["meta"]["scenario"]["invariants"].append("no_auto_resend")
+        violations = _compare_none_violations(rows, mutated)
+        assert f"compare none scenario declares other invariants: {' '.join(wal_windows)} ['no_auto_resend']" in (
+            violations)
+
+
+def test_source_built_daemon_forbids_full_or_vo(tmp_path):
+    """T-41a（DP-12）：``artifact_under_test.daemon=source_commit_build`` 的列處置為 FULL 或 VO → 拒收（只允許 NA_A）。
+
+    正向前提：#45 依 OD-124 為 NA_A 並登記 ``daemon=source_commit_build``、``EL-2``（合成檔與 repo 契約檔都是）。
+    另一列登記 ``daemon=source_commit_build`` 卻為 FULL 也拒收（規則不限 #45）。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    rollback = (fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)
+    rows = fd.rows_for(lock)
+    table = _load_table(mod, _write_doc(tmp_path, fd.document(rows), "accepted.yaml"), lock)
+    assert fd.code_of(table.rows[rollback]) == fd.NA_A
+    for code in (fd.FULL, fd.VERDICT_ONLY):
+        mutated = fd.replace_row(rows, *rollback, disposition=code)
+        _assert_rejected(mod, _write_doc(tmp_path, fd.document(mutated), f"rollback-{code}.yaml"),
+                         "source_commit_build", fd.ROLLBACK_CASE, lock=lock)
+    other = fd.replace_row(rows, *_PLAIN_FULL, artifact_under_test={"daemon": "source_commit_build", "cli": "release"})
+    _assert_rejected(mod, _write_doc(tmp_path, fd.document(other), "other.yaml"),
+                     "source_commit_build", _PLAIN_FULL[2], lock=lock)
+
+    repo_row = _load_table(mod, fd.CONTRACT_PATH, lock).rows[rollback]
+    assert fd.code_of(repo_row) == fd.NA_A
+    assert fd.field(repo_row, "artifact_under_test")["daemon"] == "source_commit_build"
+    assert fd.field(repo_row, "execution_location") == "EL-2"
+
+
+# ---- T-50：rust_only marker 的處置守門（掃描方法比照 T-46：模組層 pytestmark、class 與函式 decorator）
+
+
+def _mentions_rust_only(node: ast.AST) -> bool:
+    return any(isinstance(item, ast.Attribute) and item.attr == "rust_only" for item in ast.walk(node))
+
+
+def _block_marks_rust_only(body: list[ast.stmt]) -> bool:
+    """區塊層（含 if／try／with 內）對 ``pytestmark`` 的指派、``+=`` 或 ``append``／``extend`` 帶 rust_only。"""
+    for stmt in body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        targets: list[ast.expr] = []
+        if isinstance(stmt, ast.Assign):
+            targets = list(stmt.targets)
+        elif isinstance(stmt, (ast.AugAssign, ast.AnnAssign)):
+            targets = [stmt.target]
+        if any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in targets) and (
+                _mentions_rust_only(stmt)):
+            return True
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            func = stmt.value.func
+            if (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                    and func.value.id == "pytestmark" and _mentions_rust_only(stmt)):
+                return True
+        nested: list[ast.stmt] = []
+        for name in ("body", "orelse", "finalbody"):
+            nested.extend(item for item in getattr(stmt, name, []) or [] if isinstance(item, ast.stmt))
+        for handler in getattr(stmt, "handlers", []) or []:
+            nested.extend(handler.body)
+        if nested and _block_marks_rust_only(nested):
+            return True
+    return False
+
+
+def _rust_only_nodes(root: Path = CONTRACT_BLACKBOX_DIR) -> set[str]:
+    nodes: set[str] = set()
+    for path in sorted(root.rglob("test_*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        rel = path.relative_to(ROOT).as_posix()
+        module_marked = _block_marks_rust_only(tree.body)
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test"):
+                if module_marked or any(_mentions_rust_only(item) for item in stmt.decorator_list):
+                    nodes.add(f"{rel}::{stmt.name}")
+            elif isinstance(stmt, ast.ClassDef):
+                class_marked = (module_marked or any(_mentions_rust_only(item) for item in stmt.decorator_list)
+                                or _block_marks_rust_only(stmt.body))
+                for item in stmt.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
+                        if class_marked or any(_mentions_rust_only(dec) for dec in item.decorator_list):
+                            nodes.add(f"{rel}::{stmt.name}::{item.name}")
+    return nodes
+
+
+def _rust_only_cases() -> set[str]:
+    nodes = _rust_only_nodes()
+    return {
+        str(case["case_id"])
+        for case in yaml.safe_load(CASES_PATH.read_bytes())["cases"]
+        if str(case.get("source_ref") or "") in nodes
+    }
+
+
+def _rust_only_violations(rows: Mapping[tuple[str, str, str], Any], rust_only: set[str]) -> list[str]:
+    return [
+        f"rust_only case must be NA_A or NA_BOTH: {exit_id} {platform} {case_id} {fd.code_of(row)}"
+        for (exit_id, platform, case_id), row in sorted(rows.items())
+        if case_id in rust_only and fd.code_of(row) not in {fd.NA_A, fd.NA_BOTH}
+    ]
+
+
+def test_rust_only_marker_requires_na_disposition():
+    """T-50（§2.③）：帶 ``rust_only`` marker 的案處置為 FULL 或 VO → 拒收；NA_A／NA_BOTH 接受。
+
+    掃描須涵蓋已知三種寫法：函式 decorator、模組層 ``if`` 區塊內 ``pytestmark.append``（sc28）。
+    以 repo 契約檔執行：現況合規，再逐案注入 FULL 與 VO。
+    """
+    mod = _disposition()
+    rust_only = _rust_only_cases()
+    assert set(fd.RUST_ONLY_CASES) <= rust_only
+    rows = dict(_load_table(mod, fd.CONTRACT_PATH).rows)
+    assert _rust_only_violations(rows, rust_only) == []
+    for triple in sorted(key for key in rows if key[2] in rust_only):
+        for code in (fd.FULL, fd.VERDICT_ONLY):
+            assert _rust_only_violations({**rows, triple: {"disposition": code}}, rust_only) == [
+                f"rust_only case must be NA_A or NA_BOTH: {' '.join(triple)} {code}"]
+        assert _rust_only_violations({**rows, triple: {"disposition": fd.NA_BOTH}}, rust_only) == []
+
+
+def test_execution_plan_partitions_by_side_and_location():
+    """T-52（DP-10、EL-6）：對每個（出口, 平台, 側）逐一帶入各地點呼叫 ``execution_plan``。
+
+    - 各地點交給引擎的集合互不相交；聯集等於該側應執行的列（A：FULL＋VO；B：FULL＋VO＋NA_A）；
+    - NA 紀錄（``na_rows``：案 → 處置碼）只出現在預設地點 EL-1，恰為該側不交給引擎的列；
+    - 登記 EL-2 的 #45 只在 EL-2 交給 B 側引擎，A 側 NA 紀錄在 EL-1；
+    - 每份 plan 帶整檔 ``disposition_sha256``。
+    與 §7.1 筆數的比對屬 D-PR4，本測試只驗上列性質。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    table = _load_table(mod, fd.CONTRACT_PATH, lock)
+    assert table.sha256 == fd.sha256(fd.CONTRACT_PATH.read_bytes())
+    seen_el2 = False
+    for exit_id, platforms in sorted(lock["exits"].items()):
+        for platform in sorted(platforms):
+            codes = {case_id: fd.code_of(table.rows[(exit_id, platform, case_id)])
+                     for case_id in platforms[platform]["case_ids"]}
+            for side in fd.SIDES:
+                expected_run = {case_id for case_id, code in codes.items() if code in fd.ENGINE_CODES[side]}
+                expected_na = {case_id: code for case_id, code in codes.items() if code not in fd.ENGINE_CODES[side]}
+                union: set[str] = set()
+                for location in fd.LOCATIONS:
+                    plan = mod.execution_plan(table, exit_id, platform, side, location)
+                    run_ids = set(plan.run_ids)
+                    assert plan.disposition_sha256 == table.sha256
+                    assert not (run_ids & union), (exit_id, platform, side, location, sorted(run_ids & union))
+                    union |= run_ids
+                    if location == fd.DEFAULT_LOCATION:
+                        assert dict(plan.na_rows) == expected_na, (exit_id, platform, side)
+                    else:
+                        assert dict(plan.na_rows) == {}, (exit_id, platform, side, location)
+                    if (exit_id, platform, side, location) == (fd.LINUX_L15, "linux", "b", "EL-2"):
+                        assert run_ids == {fd.ROLLBACK_CASE}
+                        seen_el2 = True
+                    if (exit_id, platform, location) == (fd.LINUX_L15, "linux", fd.DEFAULT_LOCATION):
+                        assert fd.ROLLBACK_CASE not in run_ids
+                        if side == "a":
+                            assert dict(plan.na_rows)[fd.ROLLBACK_CASE] == fd.NA_A
+                assert union == expected_run, (exit_id, platform, side)
+    assert seen_el2

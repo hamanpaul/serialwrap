@@ -1801,3 +1801,74 @@ def test_g1_bb_chain(make_ctx):
     verdict = _combine(first.status, second.status, result)
     assert verdict[0] == "INFRA_ERROR", verdict
     assert any("bb-mode diff is measurement only" in note for note in verdict[2]), verdict
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR1：受測元件 source_commit_build（機制設計 r4 DP-12、§3 T-41）
+#
+# 消費端：比較器依處置列的 ``artifact_under_test`` 讀 B 側 run 的 ``source/source-build.json``（S-G），
+# dev bundle 的 ``git_revision`` 必須等於 B release manifest 的 ``git_revision``。生產端（S-G）屬 D-PR3，
+# 本節以合成檔測（寫入 run 目錄並列入 envelope 的 ``source_files``）。
+
+import fakes_disposition as fd
+
+_SOURCE_BUILD_REL = "source/source-build.json"
+
+
+def _write_source_build(run: Path, revision: str) -> None:
+    document = {
+        "schema_version": "stage3-source-build.v1",
+        "bundles": [{
+            "component": "daemon",
+            "manifest_path": "dev-bundle/release-manifest.json",
+            "bundle_manifest_sha256": "c" * 64,
+            "git_revision": revision,
+        }],
+    }
+    path = run / _SOURCE_BUILD_REL
+    fakes_ab_diff.write_json(path, document)
+    envelope_path = run / "runner-observation.json"
+    envelope = fakes_ab_diff.read_json(envelope_path)
+    envelope["source_files"] = [*envelope["source_files"],
+                                {"path": _SOURCE_BUILD_REL, "sha256": fakes_ab_diff.source_sha256(path)}]
+    fakes_ab_diff.write_json(envelope_path, envelope)
+
+
+@pytest.mark.parametrize("variant", ["mismatch", "missing", "match"])
+def test_source_commit_build_requires_matching_revision(tmp_path, variant):
+    """T-41（DP-12）：``artifact_under_test`` 含 ``source_commit_build`` 的案，dev bundle manifest 的 ``git_revision``
+    ≠ B manifest 的／缺 ``source-build.json``（現況）→ 該列不解決，記 ``source commit mismatch: <case>``、B 側 integrity=false；
+    相等 → 通過。
+
+    以 FULL 的 blackbox 案在處置表標 NA_A＋``daemon=source_commit_build``（與 #45 同形，但不帶 EL-2，免分段）。
+    """
+    mod = importlib.import_module("tools.stage3.disposition")
+    lock = fd.load_lock()
+    target = (fd.LINUX_L15, "linux", BB)
+    rows = fd.replace_row(fd.rows_for(lock), *target, **fd.na_a_fields(),
+                          artifact_under_test={"daemon": "source_commit_build", "cli": "release"})
+    path = tmp_path / "disposition.yaml"
+    fd.write(path, fd.document(rows))
+    table = mod.load_disposition(path, lock=lock)
+
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    fd.write_na_run_v2(a_dir, BB, runner="contract-blackbox", disposition=fd.NA_A, disposition_sha256=table.sha256)
+    plain = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
+    run = fakes_ab_diff.write_run(b_dir, BB, side="b", runner="contract-blackbox", calls=[plain])
+    b_revision = _json(run / "source" / "release-manifest.json")["git_revision"]
+    if variant != "missing":
+        _write_source_build(run, b_revision if variant == "match" else "f" * 40)
+        assert (run / _SOURCE_BUILD_REL).is_file()
+
+    result = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids={BB}, rules_path=RULES_PATH,
+                      disposition=table, exit_id=fd.LINUX_L15, platform="linux")
+
+    problem = f"source commit mismatch: {BB}"
+    if variant == "match":
+        assert not any(problem in item for item in _problems(result, "b")), result["integrity_problems"]
+        assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+        assert result["b_cases"] == {BB: "PASS"}
+        assert _combine("PASS", "PASS", result)[:2] == ("PASS", None)
+    else:
+        assert any(problem in item for item in _problems(result, "b")), result["integrity_problems"]
+        assert result["integrity"]["b"] is False
+        assert _combine("PASS", "PASS", result)[0] != "PASS"

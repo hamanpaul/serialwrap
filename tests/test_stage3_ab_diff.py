@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import importlib
 import json
 from pathlib import Path
 
@@ -12,6 +14,7 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 import yaml
 
 import fakes_ab_diff as fakes
+import fakes_disposition as fd
 from stage3_fakes import wal_record
 from tools.stage3.ab_diff import DIFF_SCHEMA, diff_l15, load_rules, normalize_response
 from tools.stage3.reason_codes import HarnessError
@@ -6051,3 +6054,316 @@ def test_scope_applies_after_normalization(tmp_path: Path):
     assert result["differences"] == []
     assert _n1b1b_waived_ids(result, case_id) == [("BC-21", 0)]
     assert _n1b_combine(result, registered=registered)[:2] == ("PASS", None)
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR1：比較器依處置表判定（機制設計 r4 §2.①、§3）
+#
+# 比較器以 ``diff_l15(..., disposition=<loader 讀出的表>, exit_id=..., platform=...)`` 取該（出口, 平台）的處置子集
+# （DP-7）；規則檔不再帶 ``l15_case_scope``（以去掉該節的 repo 規則檔執行）。NA 紀錄為 v2（DP-6）。
+# 被測的 loader 在函式內延遲 import，使紅燈為各測試自己的失敗。
+
+_DPR1_BB = "p7-login-creds-fixed-then-attach-ready"      # FULL 的 contract-blackbox 案（不在 l15_case_scope）
+_DPR1_BRIDGE = "co-01-line-buffering"                    # FULL 的 bridge 案（Linux 與 Windows L1.5 都有）
+_DPR1_SHARED = "l15-half-prompt"                         # Linux 與 Windows L1.5 共同的 bridge 案
+_DPR1_SC30 = "sc30-quiet-mid-login-aborts"               # 遷移的 NA_A 列（X-23 的形狀）
+
+
+def _dpr1_module():
+    return importlib.import_module("tools.stage3.disposition")
+
+
+def _dpr1_table(tmp_path: Path, overrides=None):
+    """依分母鎖寫合成處置檔（非 FULL 為 D-PR1 的 19 列，再套 ``{三元組: 欄位}``）並以唯一 loader 載入。"""
+    mod = _dpr1_module()
+    lock = fd.load_lock()
+    rows = fd.rows_for(lock)
+    for triple, fields in (overrides or {}).items():
+        rows = fd.replace_row(rows, *triple, **fields)
+    path = tmp_path / "disposition.yaml"
+    fd.write(path, fd.document(rows))
+    return mod.load_disposition(path, lock=lock)
+
+
+def _dpr1_rules(tmp_path: Path) -> Path:
+    """repo 規則檔去掉 ``l15_case_scope``：處置改由處置表表達後，比較器不得再依賴這一節。"""
+    rules = yaml.safe_load(RULES_PATH.read_bytes())
+    rules.pop("l15_case_scope", None)
+    path = tmp_path / "rules-without-case-scope.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(yaml.safe_dump(rules, allow_unicode=True, sort_keys=False).encode("utf-8"))
+    return path
+
+
+def _dpr1_diff(a_dir: Path, b_dir: Path, required, table, tmp_path: Path, *, exit_id=fd.LINUX_L15,
+               platform="linux"):
+    return diff_l15(
+        a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(required),
+        rules_path=_dpr1_rules(tmp_path), disposition=table, exit_id=exit_id, platform=platform,
+    )
+
+
+def _dpr1_na(report_dir: Path, case_id: str, table, code: str, *, runner: str = "contract-blackbox") -> Path:
+    return fd.write_na_run_v2(report_dir, case_id, runner=runner, disposition=code, disposition_sha256=table.sha256)
+
+
+# ---- T-06：l15_case_scope 遷移等價（G1 形狀合成報告；舊機制輸出為 43fd958c 實算的 golden）
+
+_T06_PLAIN = "p7-login-creds-fixed-then-attach-ready"     # FULL 控制案：兩側相同
+_T06_DIFF = "p7-events-rule-crud-and-reload"              # FULL 控制案：state READY／ATTACHED 差異
+_T06_B_FAIL = "sc28-console-backend-env"                  # a_side 案 B 側 FAIL（產品失敗）
+_T06_GOLDEN = ROOT / "tests" / "fixtures" / "stage3_dpr1_l15_case_scope_old_output.json"
+_T06_LIST_CODE = {"a_side": "NA_A", "both_sides": "NA_BOTH"}
+
+
+def _t06_cases() -> list[str]:
+    return sorted({*fd.MIGRATED_CODES, _T06_PLAIN, _T06_DIFF})
+
+
+def _t06_list_call(state: str) -> dict:
+    return _call(_N1B_LIST, {"ok": True, "sessions": [{"com": "COM0", "state": state}]})
+
+
+def _t06_write_reports(base: Path, write_na) -> tuple[Path, Path]:
+    """G1 形狀的合成報告：遷移的 16 案＋兩個 FULL 控制案；``write_na(report_dir, case_id, list_name)`` 寫 NA 紀錄。
+
+    - verdict_only 7 案：兩側零觀測、PASS；
+    - a_side 8 案：A 側 NA 紀錄；B 側 1 筆觀測（避開 DP-8 改變的零觀測形狀），sc28 為 FAIL、其餘 PASS；
+    - both_sides 1 案：兩側 NA 紀錄；
+    - FULL 控制案：一案兩側相同，一案 ``state`` 不同（未登記差異）。
+    """
+    a_dir, b_dir = base / "a", base / "b"
+    for case_id in fd.MIGRATED_VERDICT_ONLY:
+        _n1b_run(a_dir, case_id, "a", calls=[])
+        _n1b_run(b_dir, case_id, "b", calls=[])
+    for case_id in fd.MIGRATED_A_SIDE:
+        write_na(a_dir, case_id, "a_side")
+        _n1b_run(b_dir, case_id, "b", calls=[_n1b_plain()], verdict="FAIL" if case_id == _T06_B_FAIL else "PASS")
+    for case_id in fd.MIGRATED_BOTH_SIDES:
+        write_na(a_dir, case_id, "both_sides")
+        write_na(b_dir, case_id, "both_sides")
+    _n1b_run(a_dir, _T06_PLAIN, "a", calls=[_n1b_plain()])
+    _n1b_run(b_dir, _T06_PLAIN, "b", calls=[_n1b_plain()])
+    _n1b_run(a_dir, _T06_DIFF, "a", calls=[_t06_list_call("READY")])
+    _n1b_run(b_dir, _T06_DIFF, "b", calls=[_t06_list_call("ATTACHED")])
+    return a_dir, b_dir
+
+
+def _t06_view(result: dict, keys, *, old: bool) -> dict:
+    """逐欄比較的視圖：略過 ``*_sha256``（規則檔與處置檔本來就不同）與 ``schema_version``；
+    舊輸出的 ``not_applicable`` 清單名換成處置碼（a_side → NA_A、both_sides → NA_BOTH）。"""
+    data = json.loads(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    view = {}
+    for key in sorted(keys):
+        if key.endswith("_sha256") or key == "schema_version":
+            continue
+        value = copy.deepcopy(data[key])
+        if key == "not_applicable" and old:
+            value = {side: {case: _T06_LIST_CODE[name] for case, name in cases.items()} for side, cases in value.items()}
+        view[key] = value
+    return view
+
+
+def test_l15_case_scope_migration_equivalent(tmp_path: Path):
+    """T-06（§5 遷移）：現行 16 案改由處置表表達，G1 形狀合成報告的比較輸出與舊機制逐欄相等，combine 判定相同。
+
+    舊機制輸出存於 golden（43fd958c 的 ``diff_l15``＋``ab_normalization.yaml`` approved_revision 5 的
+    ``l15_case_scope``、v1 NA 紀錄實算）；新機制以 repo 處置檔、v2 NA 紀錄、去掉 ``l15_case_scope`` 的規則檔計算。
+    另核對 repo 處置檔 16 案的處置碼即舊清單的對應。
+    """
+    golden = json.loads(_T06_GOLDEN.read_text(encoding="utf-8"))
+    old = golden["diff"]
+    assert golden["required_case_ids"] == _t06_cases()
+    assert golden["l15_case_scope"]["verdict_only"] == list(fd.MIGRATED_VERDICT_ONLY)
+    assert golden["l15_case_scope"]["not_applicable"] == {
+        "a_side": list(fd.MIGRATED_A_SIDE), "both_sides": list(fd.MIGRATED_BOTH_SIDES)}
+    # golden 不是空殼：有 NA、verdict-only、未登記差異與 B 側產品失敗。
+    assert sorted(old["not_applicable"]["a"]) == sorted([*fd.MIGRATED_A_SIDE, *fd.MIGRATED_BOTH_SIDES])
+    assert old["not_applicable"]["b"] == {fd.MIGRATED_BOTH_SIDES[0]: "both_sides"}
+    assert old["verdict_only_cases"] == sorted(fd.MIGRATED_VERDICT_ONLY)
+    assert old["differences"] and all(item["case"] == _T06_DIFF for item in old["differences"])
+    assert [(row["side"], row["case"]) for row in old["product_failures"]] == [("b", _T06_B_FAIL)]
+    assert golden["combine"]["verdict"] == "FAIL"
+
+    mod = _dpr1_module()
+    lock = fd.load_lock()
+    table = mod.load_disposition(fd.CONTRACT_PATH, lock=lock)
+    for case_id, code in fd.MIGRATED_CODES.items():
+        assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", case_id)]) == code, case_id
+
+    a_dir, b_dir = _t06_write_reports(
+        tmp_path / "new", lambda report_dir, case_id, list_name: _dpr1_na(
+            report_dir, case_id, table, _T06_LIST_CODE[list_name]))
+    new = _dpr1_diff(a_dir, b_dir, golden["required_case_ids"], table, tmp_path)
+
+    assert new["disposition_sha256"] == table.sha256
+    assert _t06_view(new, old.keys(), old=False) == _t06_view(old, old.keys(), old=True)
+    verdict, reason_code, notes = _n1b_combine(new, b_status="FAIL")
+    assert [verdict, reason_code, notes] == [
+        golden["combine"]["verdict"], golden["combine"]["reason_code"], golden["combine"]["notes"]]
+
+
+def test_na_record_accepted_for_bridge_runner(tmp_path: Path):
+    """T-07（DP-6）：bridge 案帶 v2 NA 紀錄 → 接受（現況 NA 紀錄限 runner=contract-blackbox，bridge 一律當 bridge run 載入）。
+
+    處置表把 bridge 案 co-01 標 NA_A：A 側只有 v2 NA 紀錄，B 側照常執行；FULL 的 blackbox 控制案兩側都執行。
+    """
+    table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", _DPR1_BRIDGE): fd.na_a_fields()})
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _dpr1_na(a_dir, _DPR1_BRIDGE, table, fd.NA_A, runner="bridge")
+    fakes.write_run(b_dir, _DPR1_BRIDGE, side="b", runner="bridge", calls=[_n1b_plain()])
+    _n1b_run(a_dir, _DPR1_BB, "a", calls=[_n1b_plain()])
+    _n1b_run(b_dir, _DPR1_BB, "b", calls=[_n1b_plain()])
+
+    result = _dpr1_diff(a_dir, b_dir, {_DPR1_BRIDGE, _DPR1_BB}, table, tmp_path)
+
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["not_applicable"] == {"a": {_DPR1_BRIDGE: fd.NA_A}, "b": {}}
+    assert result["a_cases"] == {_DPR1_BB: "PASS"}
+    assert result["b_cases"] == {_DPR1_BB: "PASS", _DPR1_BRIDGE: "PASS"}
+    assert result["disposition_sha256"] == table.sha256
+    assert _n1b_combine(result)[:2] == ("PASS", None)
+
+
+def test_na_record_runner_must_match_suite(tmp_path: Path):
+    """T-08（DP-6）：blackbox 案帶 runner=bridge 的 NA 紀錄 → 拒收。
+
+    同一節點另核對 NA 紀錄的其他拒收條件：v1 紀錄（``stage3-runner-observation.v1`` 不再接受）、
+    ``disposition_sha256`` 與本次處置檔不符、處置碼與處置表不符。各情況 A 側 integrity=false、NA 不被接受、判 INFRA。
+    正向前提：runner=contract-blackbox 的 v2 紀錄被接受。
+    """
+    table = _dpr1_table(tmp_path)
+    case_id = _DPR1_SC30
+
+    def compare(label: str, write_a) -> dict:
+        base = tmp_path / label
+        write_a(base / "a")
+        _n1b_run(base / "b", case_id, "b", calls=[_n1b_plain()])
+        return _dpr1_diff(base / "a", base / "b", {case_id}, table, base)
+
+    accepted = compare("accepted", lambda report_dir: _dpr1_na(report_dir, case_id, table, fd.NA_A))
+    assert accepted["integrity"] == {"a": True, "b": True}, accepted["integrity_problems"]
+    assert accepted["not_applicable"]["a"] == {case_id: fd.NA_A}
+
+    defects = {
+        "runner_bridge": lambda report_dir: _dpr1_na(report_dir, case_id, table, fd.NA_A, runner="bridge"),
+        "schema_v1": lambda report_dir: fakes.write_not_applicable_run(
+            report_dir, case_id, list_name="a_side", scope_sha256=fakes.l15_case_scope_sha256(_n1b_scope())),
+        "sha_mismatch": lambda report_dir: fd.write_na_run_v2(
+            report_dir, case_id, runner="contract-blackbox", disposition=fd.NA_A, disposition_sha256="0" * 64),
+        "code_mismatch": lambda report_dir: _dpr1_na(report_dir, case_id, table, fd.NA_BOTH),
+    }
+    for label, writer in defects.items():
+        result = compare(label, writer)
+        assert result["integrity"]["a"] is False, label
+        assert result["not_applicable"]["a"] == {}, label
+        assert any(case_id in str(item) for item in result["integrity_problems"]["a"]), (label, result["integrity_problems"])
+        assert _n1b_combine(result)[0] == "INFRA_ERROR", label
+
+
+def test_disposition_platform_specific(tmp_path: Path):
+    """T-09（DP-7）：同案 Linux FULL、Windows NA_BOTH → 只在 Windows 不配對。
+
+    Windows：兩側 v2 NA 紀錄被接受、該案不進 ``a_cases``／``b_cases``；Linux：兩側照常執行、配對比較；
+    Linux 若寫 NA 紀錄則不被接受（該列在 Linux 是 FULL）。
+    """
+    case_id = _DPR1_SHARED
+    table = _dpr1_table(tmp_path, {(fd.WINDOWS_L15, "windows", case_id): fd.na_both_fields()})
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", case_id)]) == fd.FULL
+    assert fd.code_of(table.rows[(fd.WINDOWS_L15, "windows", case_id)]) == fd.NA_BOTH
+
+    win = tmp_path / "windows"
+    for side in ("a", "b"):
+        _dpr1_na(win / side, case_id, table, fd.NA_BOTH, runner="bridge")
+    windows = _dpr1_diff(win / "a", win / "b", {case_id}, table, win, exit_id=fd.WINDOWS_L15, platform="windows")
+    assert windows["integrity"] == {"a": True, "b": True}, windows["integrity_problems"]
+    assert windows["not_applicable"] == {"a": {case_id: fd.NA_BOTH}, "b": {case_id: fd.NA_BOTH}}
+    assert windows["a_cases"] == {} and windows["b_cases"] == {}
+
+    lin = tmp_path / "linux"
+    for side in ("a", "b"):
+        fakes.write_run(lin / side, case_id, side=side, runner="bridge", calls=[_n1b_plain()])
+    linux = _dpr1_diff(lin / "a", lin / "b", {case_id}, table, lin)
+    assert linux["integrity"] == {"a": True, "b": True}, linux["integrity_problems"]
+    assert linux["not_applicable"] == {"a": {}, "b": {}}
+    assert linux["a_cases"] == {case_id: "PASS"} and linux["b_cases"] == {case_id: "PASS"}
+
+    lin_na = tmp_path / "linux-na"
+    for side in ("a", "b"):
+        _dpr1_na(lin_na / side, case_id, table, fd.NA_BOTH, runner="bridge")
+    rejected = _dpr1_diff(lin_na / "a", lin_na / "b", {case_id}, table, lin_na)
+    assert rejected["integrity"] == {"a": False, "b": False}
+    assert rejected["not_applicable"] == {"a": {}, "b": {}}
+
+
+def test_na_a_b_side_zero_observation_not_integrity(tmp_path: Path):
+    """T-10（DP-8）：sc30 形狀（A 側 NA、B 側 PASS 且 0 觀測）→ 不記 ``cli_observations[0]``，integrity.b 為 true。
+
+    對照：同樣 B 側零觀測的 FULL 案照舊記 ``missing required observation: cli_observations[0]``（DP-8 只放寬 NA_A）。
+    """
+    table = _dpr1_table(tmp_path)
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", _DPR1_SC30)]) == fd.NA_A
+    a_dir, b_dir = tmp_path / "na-a" / "a", tmp_path / "na-a" / "b"
+    _dpr1_na(a_dir, _DPR1_SC30, table, fd.NA_A)
+    _n1b_run(b_dir, _DPR1_SC30, "b", calls=[])
+
+    result = _dpr1_diff(a_dir, b_dir, {_DPR1_SC30}, table, tmp_path / "na-a")
+
+    assert not _has_problem(result, "b", "missing required observation: cli_observations[0]"), result["integrity_problems"]
+    assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+    assert result["b_cases"] == {_DPR1_SC30: "PASS"}
+    assert _n1b_combine(result)[:2] == ("PASS", None)
+
+    ctrl = tmp_path / "full"
+    _n1b_run(ctrl / "a", _DPR1_BB, "a", calls=[])
+    _n1b_run(ctrl / "b", _DPR1_BB, "b", calls=[])
+    control = _dpr1_diff(ctrl / "a", ctrl / "b", {_DPR1_BB}, table, ctrl)
+    assert _has_problem(control, "b", "missing required observation: cli_observations[0]")
+
+
+def test_na_a_b_side_fail_is_product_failure(tmp_path: Path):
+    """T-11（DP-4）：NA_A 案 B 側 FAIL → 進 ``product_failures``，combine 為 FAIL。
+
+    以不在 ``l15_case_scope`` 的 blackbox 案在處置表標 NA_A，證明判定來自處置表。正向前提：A 側 NA 被接受；
+    同形狀 B 側 PASS 時沒有產品失敗、判 PASS。
+    """
+    table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", _DPR1_BB): fd.na_a_fields()})
+    results = {}
+    for verdict in ("PASS", "FAIL"):
+        base = tmp_path / verdict
+        _dpr1_na(base / "a", _DPR1_BB, table, fd.NA_A)
+        _n1b_run(base / "b", _DPR1_BB, "b", calls=[_n1b_plain()], verdict=verdict)
+        results[verdict] = _dpr1_diff(base / "a", base / "b", {_DPR1_BB}, table, base)
+        assert results[verdict]["integrity_problems"]["a"] == [], verdict
+        assert results[verdict]["not_applicable"] == {"a": {_DPR1_BB: fd.NA_A}, "b": {}}, verdict
+
+    assert results["PASS"]["product_failures"] == []
+    assert _n1b_combine(results["PASS"])[:2] == ("PASS", None)
+    assert [(row["side"], row["case"]) for row in results["FAIL"]["product_failures"]] == [("b", _DPR1_BB)]
+    assert _n1b_combine(results["FAIL"], b_status="FAIL")[0] == "FAIL"
+
+
+@pytest.mark.parametrize("evidence", ["blackbox_result", "bridge_run"])
+def test_na_side_with_execution_evidence_is_violation(tmp_path: Path, evidence: str):
+    """T-16a（DP-10 反向守門）：NA_A 列的 A 側出現引擎結果／bridge run 目錄 → 不計入；
+    記 ``disposition violated: a <case> executed``，該側 integrity=false，判 INFRA。
+
+    正向前提：同一案 A 側只有 v2 NA 紀錄時沒有違規。``daemon_identity_row`` 參數由 D-PR3 加入。
+    """
+    case_id, runner = (_DPR1_BB, "contract-blackbox") if evidence == "blackbox_result" else (_DPR1_BRIDGE, "bridge")
+    table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", case_id): fd.na_a_fields()})
+
+    clean = tmp_path / "clean"
+    _dpr1_na(clean / "a", case_id, table, fd.NA_A, runner=runner)
+    fakes.write_run(clean / "b", case_id, side="b", runner=runner, calls=[_n1b_plain()])
+    accepted = _dpr1_diff(clean / "a", clean / "b", {case_id}, table, clean)
+    assert accepted["integrity"] == {"a": True, "b": True}, accepted["integrity_problems"]
+
+    base = tmp_path / "violated"
+    fakes.write_run(base / "a", case_id, side="a", runner=runner, calls=[_n1b_plain()])
+    fakes.write_run(base / "b", case_id, side="b", runner=runner, calls=[_n1b_plain()])
+    result = _dpr1_diff(base / "a", base / "b", {case_id}, table, base)
+
+    assert _has_problem(result, "a", f"disposition violated: a {case_id} executed"), result["integrity_problems"]
+    assert result["integrity"]["a"] is False
+    assert case_id not in result["a_cases"]
+    assert _n1b_combine(result)[0] == "INFRA_ERROR"
