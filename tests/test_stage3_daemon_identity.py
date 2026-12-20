@@ -264,6 +264,7 @@ def test_live_daemon_records_argv(tmp_path: pathlib.Path) -> None:
     child = _spawn_ready_child(known_argv, stderr_path)
     try:
         _await_ready(child, ready, stderr_path)
+        assert ready.read_text(encoding="utf-8") == str(child.pid), "ready 檔必須由被量測的那個行程寫出"
         assert child.poll() is None, "量測時子行程必須仍在執行"
         row = dc.live_daemon(child.pid, image.parent)
 
