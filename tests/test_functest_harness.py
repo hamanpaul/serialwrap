@@ -987,6 +987,10 @@ def test_func_report_complete_flag_false_midrun_true_only_at_end(tmp_path, monke
 
 _FAKE_CLI = "sw-fake-cli"
 _CLI_TIMEOUT = object()  # 替身 CLI 回應此值時，模擬子行程逾時（cli_run 的 CLI_TIMEOUT 分支）
+
+
+class _RawStdout(str):
+    """替身 CLI 原樣輸出的 stdout（走 cli_run 的空輸出或非 JSON 分支）。"""
 _DPR2A_ROW_KEYS = ("op_id", "step_index", "action", "op_kind", "parent_op_id", "poll", "argv_template")
 
 
@@ -1018,6 +1022,8 @@ class _ScriptedCli:
             reply = self._respond(argv, nth)
         if reply is _CLI_TIMEOUT:
             raise subprocess.TimeoutExpired(cmd=list(full_argv), timeout=kwargs.get("timeout"))
+        if isinstance(reply, _RawStdout):
+            return SimpleNamespace(returncode=1, stdout=str(reply), stderr="")
         assert isinstance(reply, dict), (argv, reply)
         return SimpleNamespace(
             returncode=0 if reply.get("ok") else 1,
@@ -1152,8 +1158,12 @@ def _t18_scenario(name: str) -> dict[str, Any]:
     if name == "ready_on_third":
         def respond(argv: list[str], nth: int) -> Any:
             if argv == ["session", "list"]:
-                state = "READY" if nth >= 2 else "ATTACHED"
-                return {"ok": True, "sessions": [{"com": "COM0", "state": state}]}
+                # 前兩次查不到 READY：分別走 cli_run 的空輸出與非 JSON 分支，這兩個分支也要寫入 op 脈絡與 poll.final
+                if nth == 0:
+                    return _RawStdout("")
+                if nth == 1:
+                    return _RawStdout("not-json")
+                return {"ok": True, "sessions": [{"com": "COM0", "state": "READY"}]}
             if argv == ["wal", "current-seq"]:
                 return {"ok": True, "seq": 7}
             raise AssertionError(argv)
@@ -1468,7 +1478,7 @@ def test_cli_rows_carry_cmd_lineage(tmp_path, monkeypatch, scenario):
     res = _run_scripted_case(tmp_path, monkeypatch, steps, respond, wrap_cli_run=wrap_cli_run)
     _assert_one_row_per_call(res)
     for row in res.rows:
-        assert "op_kind" in row, f"cli.ndjson 列缺少 op_kind 欄位：{row}"
+        _assert_row_context_keys(row)  # 含逾時分支：呼叫前的欄位一律寫入
 
     if scenario == "accepted_submit":
         row = _only_row(res.rows, _T19A_SUBMIT)
