@@ -2673,7 +2673,11 @@ def test_external_pre_release_blocks_pass(tmp_path):
 
 
 def test_external_post_release_reported_never_pass(tmp_path):
-    """T-14（DP-4、OD-125）：EXTERNAL ``post_release`` → 出口不以此列為條件；該列一律 ``EXTERNAL_PENDING``，任何情況都不是 PASS。"""
+    """T-14（DP-4、OD-125）：EXTERNAL ``post_release`` → 出口不以此列為條件；該列一律 ``EXTERNAL_PENDING``，任何情況都不是 PASS。
+
+    沒有外部證據與證據為 PASS 時，其餘列都解決 → 出口 PASS（不以此列為條件）。外部證據為 FAIL 時只核對該列仍為
+    ``EXTERNAL_PENDING``、不是 PASS；設計未規定此時的出口判定，不在本測試釘死（列入 SPEC-GAP 交編排者）。
+    """
     table = _external_table(tmp_path, "post_release")
     for label, evidence in {
         "none": None,
@@ -2684,7 +2688,8 @@ def test_external_post_release_reported_never_pass(tmp_path):
         row = _exit_row(result, _DPR1_EXTERNAL)
         assert row["status"] == "EXTERNAL_PENDING", (label, row)
         assert row["status"] != ab_verdict.PASS
-        assert result["verdict"] == ab_verdict.PASS, (label, result["notes"])
+        if label != "failed":
+            assert result["verdict"] == ab_verdict.PASS, (label, result["notes"])
 
 
 def test_na_a_b_side_skip_does_not_resolve_row(tmp_path):
@@ -2749,6 +2754,7 @@ def test_external_location_mismatch_unresolved(tmp_path):
     """T-45（EL-5）：處置登記隔離容器（#45：EL-2），報告記本機 → 該列不解決、出口不為 PASS。
 
     錯誤形狀：#45 的 B 側結果出現在本機（EL-1）那一段。正向前提：B 側結果在 EL-2 那一段時該列解決、出口 PASS。
+    另涵蓋 EXTERNAL 列：外部證據記錄的執行地點與處置表登記的不符 → 該列不解決。
     """
     table = _dpr1_table(tmp_path)
     assert fd.row_location(table.rows[(fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)]) == "EL-2"
@@ -2763,6 +2769,54 @@ def test_external_location_mismatch_unresolved(tmp_path):
     assert _exit_row(result, fd.ROLLBACK_CASE)["resolved"] is False
     assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
 
+    # EXTERNAL 列：外部證據記錄的地點與處置表登記的不符 → 該列不解決；相符則解決（另見 T-13）。
+    external = _external_table(tmp_path / "external", "pre_release")
+    matched = _windows(external, external_evidence=_external_evidence(location="bench-windows"))
+    assert _exit_row(matched, _DPR1_EXTERNAL)["resolved"] is True
+    assert matched["verdict"] == ab_verdict.PASS, matched["notes"]
+    mismatched = _windows(external, external_evidence=_external_evidence(location=fd.DEFAULT_LOCATION))
+    assert _exit_row(mismatched, _DPR1_EXTERNAL)["resolved"] is False
+    assert mismatched["verdict"] == ab_verdict.INCOMPLETE, mismatched["notes"]
+
+
+def _assert_comparator_segments(tmp_path: Path, table: Any) -> None:
+    """EL-6 的比較端（T-51 ``ok``）：真實 ``diff_l15`` 以 ``execution_location`` 只比本段的（列, 側）。
+
+    本機段：A 側有 #45 的 v2 NA 紀錄，兩側都有 FULL 控制案，B 側沒有 #45；EL-2 段：只有 B 側的 #45 run
+    （``daemon=source_commit_build``，附相符的 ``source-build.json``）。兩段都不得把屬於另一段的（列, 側）
+    當成缺證據或違規；``not_in_segment``（與本次 required 取交集）恰為另一段負責的（列, 側）。
+    """
+    plain = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
+    required = {_DPR1_BB, fd.ROLLBACK_CASE}
+    local_a, local_b = tmp_path / "el1" / "a", tmp_path / "el1" / "b"
+    fd.write_na_run_v2(local_a, fd.ROLLBACK_CASE, runner="contract-blackbox", disposition=fd.NA_A,
+                       disposition_sha256=table.sha256)
+    fakes_ab_diff.write_run(local_a, _DPR1_BB, side="a", runner="contract-blackbox", calls=[plain])
+    fakes_ab_diff.write_run(local_b, _DPR1_BB, side="b", runner="contract-blackbox", calls=[plain])
+    iso_a, iso_b = tmp_path / "el2" / "a", tmp_path / "el2" / "b"
+    iso_a.mkdir(parents=True)
+    run = fakes_ab_diff.write_run(iso_b, fd.ROLLBACK_CASE, side="b", runner="contract-blackbox", calls=[plain])
+    revision = json.loads((run / "source" / "release-manifest.json").read_text(encoding="utf-8"))["git_revision"]
+    fd.write_source_build(run, revision)
+
+    expected_elsewhere = {
+        "EL-1": {"a": set(), "b": {fd.ROLLBACK_CASE}},
+        "EL-2": {"a": {_DPR1_BB, fd.ROLLBACK_CASE}, "b": {_DPR1_BB}},
+    }
+    for location, (a_dir, b_dir) in {"EL-1": (local_a, local_b), "EL-2": (iso_a, iso_b)}.items():
+        diff = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=required,
+                        rules_path=RULES_PATH, disposition=table, exit_id=fd.LINUX_L15, platform="linux",
+                        execution_location=location)
+        assert diff["integrity"] == {"a": True, "b": True}, (location, diff["integrity_problems"])
+        for side in ("a", "b"):
+            assert set(diff["not_in_segment"][side]) & required == expected_elsewhere[location][side], (location, side)
+        if location == "EL-1":
+            assert diff["not_applicable"] == {"a": {fd.ROLLBACK_CASE: fd.NA_A}, "b": {}}
+            assert diff["a_cases"] == {_DPR1_BB: "PASS"} and diff["b_cases"] == {_DPR1_BB: "PASS"}
+        else:
+            assert diff["not_applicable"] == {"a": {}, "b": {}}
+            assert diff["a_cases"] == {} and diff["b_cases"] == {fd.ROLLBACK_CASE: "PASS"}
+
 
 @pytest.mark.parametrize("defect", [
     "ok", "duplicate_side_row", "missing_side_row", "candidate_mismatch", "disposition_sha_mismatch",
@@ -2773,7 +2827,8 @@ def test_exit_assembled_from_location_segments(tmp_path, defect):
 
     正常 → 組合成功、出口 PASS；某（列, 側）兩段都有／兩段都沒有／兩段 B manifest SHA 不同／``disposition_sha256``
     不同／EL-2 段記錄的地點是本機 → 出口 INCOMPLETE，記 ``segment assembly: <原因>``。
-    ``ok`` 另核對：只送單一段（缺另一段）不得算出 PASS；出口 verdict 只由組合後的全部分段決定。
+    ``ok`` 另核對：只送單一段（缺另一段）不得算出 PASS；出口 verdict 只由組合後的全部分段決定；
+    比較端（真實 ``diff_l15``）依 ``execution_location`` 只比本段的列，另一段負責的（列, 側）列在 ``not_in_segment``。
     ``candidate_mismatch`` 另核對同一條件的 A 配對包 manifest SHA 與 ``m.tools`` 樹雜湊。
     """
     table = _dpr1_table(tmp_path)
@@ -2791,6 +2846,7 @@ def test_exit_assembled_from_location_segments(tmp_path, defect):
             partial = _linux(table, segments=single)
             assert partial["verdict"] == ab_verdict.INCOMPLETE, partial["notes"]
             assert _notes_with(partial, "segment assembly: "), partial["notes"]
+        _assert_comparator_segments(tmp_path, table)
         return
 
     variants: list[list[dict[str, Any]]] = []

@@ -437,6 +437,35 @@ def l1_ok(nodes: Mapping[str, str] | None = None, *, revision: str = CANDIDATE_R
     return l1_results(revision=revision, sets={WAL_L1_REF: "PASS"}, nodes=nodes)
 
 
+# ---------------------------------------------------------------- source/source-build.json（S-G；生產端屬 D-PR3）
+
+SOURCE_BUILD_REL = "source/source-build.json"
+
+
+def write_source_build(run: Path, revision: str) -> Path:
+    """在 contract-blackbox run 目錄寫合成的 ``source/source-build.json``，並列入 envelope 的 ``source_files``（含 SHA）。"""
+    import fakes_ab_diff
+
+    run = Path(run)
+    document = {
+        "schema_version": "stage3-source-build.v1",
+        "bundles": [{
+            "component": "daemon",
+            "manifest_path": "dev-bundle/release-manifest.json",
+            "bundle_manifest_sha256": "c" * 64,
+            "git_revision": revision,
+        }],
+    }
+    path = run / SOURCE_BUILD_REL
+    fakes_ab_diff.write_json(path, document)
+    envelope_path = run / "runner-observation.json"
+    envelope = fakes_ab_diff.read_json(envelope_path)
+    envelope["source_files"] = [*envelope["source_files"],
+                                {"path": SOURCE_BUILD_REL, "sha256": fakes_ab_diff.source_sha256(path)}]
+    fakes_ab_diff.write_json(envelope_path, envelope)
+    return path
+
+
 # ---------------------------------------------------------------- v2 NA 紀錄（DP-6）
 
 

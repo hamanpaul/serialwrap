@@ -1811,26 +1811,11 @@ def test_g1_bb_chain(make_ctx):
 
 import fakes_disposition as fd
 
-_SOURCE_BUILD_REL = "source/source-build.json"
+_SOURCE_BUILD_REL = fd.SOURCE_BUILD_REL
 
 
 def _write_source_build(run: Path, revision: str) -> None:
-    document = {
-        "schema_version": "stage3-source-build.v1",
-        "bundles": [{
-            "component": "daemon",
-            "manifest_path": "dev-bundle/release-manifest.json",
-            "bundle_manifest_sha256": "c" * 64,
-            "git_revision": revision,
-        }],
-    }
-    path = run / _SOURCE_BUILD_REL
-    fakes_ab_diff.write_json(path, document)
-    envelope_path = run / "runner-observation.json"
-    envelope = fakes_ab_diff.read_json(envelope_path)
-    envelope["source_files"] = [*envelope["source_files"],
-                                {"path": _SOURCE_BUILD_REL, "sha256": fakes_ab_diff.source_sha256(path)}]
-    fakes_ab_diff.write_json(envelope_path, envelope)
+    fd.write_source_build(run, revision)
 
 
 @pytest.mark.parametrize("variant", ["mismatch", "missing", "match"])
