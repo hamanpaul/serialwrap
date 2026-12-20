@@ -12,13 +12,17 @@
   ``safety_violations`` 恆空不代表做過安全檢查。
 - 零 CLI 觀測不由本 adapter 判斷（U2 已定），由 T7B 負責 fail closed；``verdict_only`` 清單案照常執行，
   pytest 沒有任何 CLI 呼叫時觀測檔就是 0 位元組，原樣保存（design-newwork §4.3）。
-- NOT_APPLICABLE（Stage 3 N3，design-newwork §4.1、§4.2 NA-1、NA-2、NA-10～NA-13）：清單只取自 ``m.tools``
-  以單檔項目凍結的 ``contracts/ab_normalization.yaml``（讀一次位元組、核對凍結 SHA 後才解析），缺少或不符時整側
-  INFRA、不啟動任何 pytest。依 manifest 的 side 角色（不依 label）：``baseline`` 跳過 ``not_applicable.a_side``
-  與 ``both_sides`` 清單案，``candidate`` 只跳過 ``both_sides``；跳過的案不啟動 pytest，只寫
-  ``<case>/contract-blackbox/1/runner-observation.json`` 的 NA 紀錄（清單 SHA 只算 ``l15_case_scope`` 這一節），
-  不產生 notes、rc、身分列，所以 suite 狀態只由實際執行的案彙總（NA-11、NA-12）。B 對 B 量測兩次都以
-  ``candidate`` 角色產生，``a_side`` 案兩次都照常執行（NA-13 的 adapter 對應）。
+- 處置（Stage 3 機制設計 r4 DP-10、EL-6；取代 N3 的 ``l15_case_scope`` 清單）：處置只取自 ``m.tools`` 以單檔項目
+  凍結的 ``contracts/stage3_case_disposition.yaml``，經 ``tools.stage3.disposition`` 這個唯一 loader 讀出（讀一次
+  位元組、核對凍結 SHA 與分母鎖後才解析），再以 manifest 的出口、平台、side 角色（不依 label）與
+  ``execution_location``（缺值為 EL-1）呼叫 ``execution_plan``。計畫在 A 配對包清點、release 載入與任何 pytest
+  之前決定：不交給引擎的（側, 案）不選節點、不啟動 pytest，在 EL-1 只寫
+  ``<case>/contract-blackbox/1/runner-observation.json`` 的 v2 NA 紀錄（帶處置碼與處置檔 SHA），登記在其他地點的
+  案在本段什麼都不寫；兩者都不產生 notes、rc、身分列，所以 suite 狀態只由實際執行的案彙總。處置檔凍結了但讀不到、
+  SHA 不符或內容不合規時整側 INFRA、不啟動任何 pytest；``m.tools`` 沒有凍結處置檔時不套任何處置（每案照常執行、
+  不寫 NA 紀錄；比較器此時同樣不承認任何 NA）。B 對 B 量測兩次都以 ``candidate`` 角色產生，NA_A 案兩次都照常執行。
+- 正規化規則檔 ``contracts/ab_normalization.yaml`` 仍須以單檔項目凍結在 ``m.tools``（design-newwork §4.1 第 3 點），
+  缺少、雜湊不符或不可解析時整側 INFRA、不啟動任何 pytest。
 - notes、envelope 的 ``reason`` 只記例外標籤與受控字串，不含例外訊息與路徑（U9）。例外一律經
   ``safe_text.exception_label``（型別名稱；``HarnessError`` 加受控 code；型別名稱不是 Python 識別字時為
   ``Exception``），case id 與行程 comm 經 ``token_label``／``name_label``（小 PR R1～R9，
@@ -42,7 +46,8 @@ from typing import Any, Callable
 
 import yaml
 
-from tools.stage3 import ab_diff, ab_pair_tree, release_check
+from tools.stage3 import ab_pair_tree, release_check
+from tools.stage3 import disposition as _disposition
 from tools.stage3.safe_text import exception_label, name_label, token_label
 from . import SuiteRun, _aggregate_rc, _finite_clock_value, _read_case_rows, _suite_budget, release_match_paths
 from .l15_functest import _clock_value, _elapsed_value, _remaining_timeout
@@ -96,15 +101,11 @@ FROZEN_TEST_FILES = (
     "scripts/rust/com0com_digest.py",
 )
 
-# Stage 3 N3（design-newwork §4.1 第 3 點）：NA 清單所在的規則檔，必須以單檔項目 ``{path, sha256}`` 凍結在
-# ``m.tools``；只被樹項目涵蓋不算。它不是測試碼，不列入 ``FROZEN_TEST_FILES``（U5 測試碼集合）。
+# Stage 3 N3（design-newwork §4.1 第 3 點）：正規化規則檔必須以單檔項目 ``{path, sha256}`` 凍結在 ``m.tools``；
+# 只被樹項目涵蓋不算。它不是測試碼，不列入 ``FROZEN_TEST_FILES``（U5 測試碼集合）。D-PR1 起 NA 改由處置表決定，
+# 這份凍結要求不變。
 RULES_FILE = "contracts/ab_normalization.yaml"
-NOT_APPLICABLE = "NOT_APPLICABLE"
-# NA-10：依 manifest 的 side 角色決定適用的清單（``ab_manifest`` 只允許這兩種角色）。
-_NA_LISTS_BY_ROLE: Mapping[str, tuple[str, ...]] = {
-    "baseline": ("a_side", "both_sides"),
-    "candidate": ("both_sides",),
-}
+NOT_APPLICABLE = _disposition.NA_VERDICT
 
 _SUITE = "contract-blackbox"
 _ALLOWED_EXTRA_ARGS = frozenset({"--verbose", "-v"})
@@ -224,13 +225,8 @@ def _frozen_rules_item(m: Any) -> Any | None:
     return found[0] if len(found) == 1 else None
 
 
-def _frozen_case_scope(m: Any) -> tuple[dict[str, tuple[str, ...]], str | None] | str:
-    """讀 ``m.tools`` 凍結的規則檔，回傳（``l15_case_scope`` 三份清單, 清單 SHA）或受控 note。
-
-    只讀一次位元組，SHA 等於凍結值才解析。清單形狀與清單 SHA（NA-2：只算 ``l15_case_scope`` 這一節）沿用
-    比較器的同一組函式，兩端對同一份凍結檔必然得到相同的清單與 SHA。規則檔沒有 ``l15_case_scope`` 時三份清單
-    皆空、SHA 為 ``None``（與比較器一致：此時不承認任何 NA）。
-    """
+def _frozen_rules_problem(m: Any) -> str | None:
+    """規則檔必須以單檔項目凍結、位元組雜湊等於凍結值且可解析為 mapping；不符時回傳受控 note。"""
     item = _frozen_rules_item(m)
     if item is None:
         return f"normalization rules are not frozen as a single file: {RULES_FILE}"
@@ -246,39 +242,46 @@ def _frozen_case_scope(m: Any) -> tuple[dict[str, tuple[str, ...]], str | None] 
         return f"normalization rules are invalid: {exception_label(exc)}"
     if not isinstance(document, Mapping):
         return "normalization rules are invalid: not a mapping"
+    return None
+
+
+def _side_plan(m: Any, side: Any) -> tuple[_disposition.DispositionTable, _disposition.ExecutionPlan] | None | str:
+    """DP-10：本側在本段的執行計畫（處置表, 計畫）。
+
+    ``m.tools`` 沒有凍結處置檔時回傳 ``None``（不套任何處置）；凍結了但無法確立時回傳受控 note（呼叫端整側 INFRA）。
+    """
     try:
-        scope = ab_diff._case_scope(document)
-    except ValueError as exc:
-        return f"normalization rules are invalid: {exception_label(exc)}"
-    return scope, ab_diff._case_scope_sha256(document)
-
-
-def _side_scope(m: Any, side: Any) -> tuple[dict[str, str], str | None] | str:
-    """NA-10：本側依 manifest 角色（不依 label）適用的清單案 ``{case: 清單名}`` 與清單 SHA；無法確立時回傳受控 note。"""
-    role = getattr(side, "role", None)
-    lists = _NA_LISTS_BY_ROLE.get(role) if isinstance(role, str) else None
-    if lists is None:
-        return "side role is not baseline or candidate"
-    loaded = _frozen_case_scope(m)
-    if isinstance(loaded, str):
-        return loaded
-    scope, scope_sha256 = loaded
-    listed: dict[str, str] = {}
-    for name in lists:
-        listed.update((case_id, name) for case_id in scope[name])
-    return listed, scope_sha256
+        table = _disposition.load_frozen(m)
+        if table is None:
+            return None
+        return table, _disposition.plan_for_manifest(m, side, table)
+    except Exception as exc:  # noqa: BLE001 — 任何讀取／解析失敗都收斂為受控 note
+        return f"case disposition unavailable: {exception_label(exc)}"
 
 
 def not_applicable_cases(m: Any, side: Any) -> dict[str, str] | None:
-    """本側不執行、只寫 NA 紀錄的清單案 ``{case: 清單名}``；清單無法確立時回傳 ``None``（呼叫端須 fail closed）。
+    """本側在本段不執行的案 ``{case: 處置碼}``（寫 NA 紀錄的案，以及登記在其他地點的案）。
 
-    供 ``verify_run_identity`` 判斷哪些案免身分列（NA-12）：與 adapter 依同一份凍結清單，不依「缺 run 目錄」推斷。
+    供 ``verify_run_identity`` 判斷哪些案免身分列：與 adapter 依同一份凍結處置檔與同一個計畫，不依「缺 run 目錄」
+    推斷。``m.tools`` 沒有凍結處置檔時回傳空 dict（adapter 每案照常執行，沒有任何案免列）；處置無法確立時回傳
+    ``None``（呼叫端須 fail closed）。
     """
     try:
-        scope = _side_scope(m, side)
+        loaded = _side_plan(m, side)
     except Exception:
         return None
-    return None if isinstance(scope, str) else dict(scope[0])
+    if loaded is None:
+        return {}
+    if isinstance(loaded, str):
+        return None
+    table, plan = loaded
+    try:
+        rows = table.exit_rows(plan.exit_id, plan.platform)
+        skipped = dict(plan.na_rows)
+        skipped.update((case_id, rows[case_id].disposition) for case_id in plan.not_in_segment)
+    except Exception:
+        return None
+    return skipped
 
 
 def _load_release(m: Any, side: Any) -> tuple[bytes, dict[str, Any]] | str:
@@ -700,24 +703,18 @@ class _BlackboxRun:
             self.product_fail = True
             self.guard_state["product_fail"] = True
 
-    def write_not_applicable(self, case_id: str, list_name: str, scope_sha256: str) -> None:
-        """NA-1、NA-10：清單案不啟動 pytest，run 目錄只寫 NOT_APPLICABLE 紀錄這一個檔。
+    def write_not_applicable(self, case_id: str, code: str, disposition_sha256: str) -> None:
+        """DP-6、DP-10：處置規定本側不跑的案不啟動 pytest，run 目錄只寫 v2 NOT_APPLICABLE 紀錄這一個檔。
 
-        不寫 ``source/``、不產生身分列、rc 或 notes（NA-11、NA-12）；寫入失敗才記受控 note（整側 INFRA）。
+        不寫 ``source/``、不產生身分列、rc 或 notes；寫入失敗才記受控 note（整側 INFRA）。
         """
         run_path = self.report_dir / case_id / RUNNER / str(RUN_INDEX)
         if (run_path.parent.parent.is_symlink() or run_path.parent.is_symlink()
                 or os.path.lexists(run_path)):
             _note(self.notes, case_id, "run directory already exists or is a link")
             return
-        record = {
-            "schema_version": ENVELOPE_SCHEMA,
-            "case_id": case_id,
-            "runner": RUNNER,
-            "run_index": RUN_INDEX,
-            "verdict": NOT_APPLICABLE,
-            "not_applicable": {"list": list_name, "l15_case_scope_sha256": scope_sha256},
-        }
+        record = _disposition.na_record(case_id, runner=RUNNER, disposition=code,
+                                        disposition_sha256=disposition_sha256)
         try:
             run_path.mkdir(parents=True)
             _write_new_json(run_path / ENVELOPE, record)
@@ -846,12 +843,26 @@ def _run_impl(
     missing = _missing_frozen_code(m)
     if missing:
         return infra(f"contract-blackbox test code is not frozen: {', '.join(missing)} ({label})")
-    # N3（design-newwork §4.1 第 3 點、NA-10）：NA 清單只取自 m.tools 以單檔項目凍結的規則檔；缺少、雜湊不符或
-    # 形狀不合時整側 INFRA，不啟動任何 pytest。角色依 manifest（baseline／candidate），不依 label。
-    side_scope = _side_scope(m, side)
-    if isinstance(side_scope, str):
-        return infra(f"{side_scope} ({label})")
-    listed, scope_sha256 = side_scope
+    # design-newwork §4.1 第 3 點：規則檔以單檔項目凍結；缺少、雜湊不符或形狀不合時整側 INFRA，不啟動任何 pytest。
+    rules_problem = _frozen_rules_problem(m)
+    if rules_problem is not None:
+        return infra(f"{rules_problem} ({label})")
+    # DP-10：處置在 A 配對包清點、release 載入與任何 pytest 之前決定；角色依 manifest（baseline／candidate）。
+    loaded_plan = _side_plan(m, side)
+    if isinstance(loaded_plan, str):
+        return infra(f"{loaded_plan} ({label})")
+    plan = None if loaded_plan is None else loaded_plan[1]
+    unknown: frozenset[str] = frozenset()
+    if plan is not None:
+        known = {*plan.run_ids, *plan.na_rows, *plan.not_in_segment}
+        unknown = frozenset(case_id for case_id in case_ids if case_id not in known)
+        # 不在處置子集的案留在迴圈裡，由 case 列檢查記 note；列合法者在任何 pytest 前整側 INFRA（見下）。
+        run_cases = tuple(case_id for case_id in case_ids
+                          if case_id not in plan.na_rows and case_id not in plan.not_in_segment)
+        na_cases = tuple(case_id for case_id in case_ids if case_id in plan.na_rows)
+    else:
+        run_cases = case_ids
+        na_cases = ()
     started =_clock_value(clock) if started_at is None else _finite_clock_value(started_at)
     if started is None:
         return infra(f"suite timeout clock is invalid ({label})")
@@ -872,28 +883,36 @@ def _run_impl(
         case_rows = _read_case_rows(m)
     except Exception as exc:
         return infra(f"cannot load frozen cases: {exception_label(exc)} ({label})")
+    undisposed = [case_id for case_id in case_ids if case_id in unknown
+                  and isinstance(case_rows.get(case_id), Mapping) and case_rows[case_id].get("suite") == _SUITE]
+    if undisposed:
+        return infra(f"case has no disposition row: {_ids(undisposed)}")
 
     blackbox = _BlackboxRun(m, side, inst, run, report_dir=report_dir, notes=notes, identity=identity,
                             rc_values=rc_values, guard_state=guard_state)
     blackbox.set_release(*release)
 
-    elapsed_s = 0.0
-    for index, case_id in enumerate(case_ids):
-        remaining = _remaining_timeout(budget, elapsed_s, deadline, clock)
-        if not math.isfinite(remaining) or remaining <= 0:
-            detail = ("case not run after suite timeout" if math.isfinite(remaining)
-                      else "case not run: suite timeout clock is invalid")
-            for skipped in case_ids[index:]:
-                _note(notes, skipped, detail)
-            break
+    # DP-10：處置規定本側不跑的案先寫 NA 紀錄（不選節點、不啟動 pytest、不耗用 suite 期限、不影響 suite 狀態）；
+    # 登記在其他地點的案在本段什麼都不寫。
+    for case_id in na_cases:
         row = case_rows.get(case_id)
         if row is None or row.get("suite") != _SUITE:
             _note(notes, case_id, "case is not a contract-blackbox suite")
             continue
-        list_name = listed.get(case_id)
-        if list_name is not None and scope_sha256 is not None:
-            # NA-10：本側適用的清單案不啟動 pytest，只寫 NA 紀錄（不耗用 suite 期限、不影響 suite 狀態）。
-            blackbox.write_not_applicable(case_id, list_name, scope_sha256)
+        blackbox.write_not_applicable(case_id, plan.na_rows[case_id], plan.disposition_sha256)
+
+    elapsed_s = 0.0
+    for index, case_id in enumerate(run_cases):
+        remaining = _remaining_timeout(budget, elapsed_s, deadline, clock)
+        if not math.isfinite(remaining) or remaining <= 0:
+            detail = ("case not run after suite timeout" if math.isfinite(remaining)
+                      else "case not run: suite timeout clock is invalid")
+            for skipped in run_cases[index:]:
+                _note(notes, skipped, detail)
+            break
+        row = case_rows.get(case_id)
+        if row is None or row.get("suite") != _SUITE or case_id in unknown:
+            _note(notes, case_id, "case is not a contract-blackbox suite")
             continue
         nodeid = _case_nodeid(blackbox.repo_root, row)
         if nodeid is None:
@@ -905,7 +924,7 @@ def _run_impl(
             if elapsed_s > budget:
                 _note(notes, case_id, "suite timeout")
         if stop is not None:
-            for skipped in case_ids[index + 1:]:
+            for skipped in run_cases[index + 1:]:
                 _note(notes, skipped, stop)
             break
 

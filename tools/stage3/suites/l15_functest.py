@@ -1,4 +1,12 @@
-"""L1.5 func-test adapter，逐案保存原始報告並核對收尾證據。"""
+"""L1.5 func-test adapter，逐案保存原始報告並核對收尾證據。
+
+處置（Stage 3 機制設計 r4 DP-10、EL-6）：處置只取自 ``m.tools`` 以單檔項目凍結的
+``contracts/stage3_case_disposition.yaml``（經 ``tools.stage3.disposition`` 讀出），在任何 func-test 子行程之前
+以 manifest 的出口、平台、side 角色與 ``execution_location`` 決定本側本段交給 func-test 的案。不交給引擎的（側, 案）
+不選情境、不啟動 func-test（也就不啟動 daemon），在 EL-1 只寫 ``<case>/bridge/1/runner-observation.json`` 的 v2 NA
+紀錄；登記在其他地點的案在本段什麼都不寫；兩者都不產生 notes、rc、身分列。處置檔凍結了但無法確立時整側 INFRA、
+不啟動任何子行程；``m.tools`` 沒有凍結處置檔時不套任何處置（每案照常執行）。
+"""
 
 from __future__ import annotations
 
@@ -14,6 +22,7 @@ from typing import Any, Callable
 
 import yaml
 
+from tools.stage3 import disposition as _disposition
 from tools.stage3 import release_check
 from tools.stage3.safe_text import exception_label, name_label, option_label, token_label, value_label
 from . import SuiteRun, _finite_clock_value, _suite_budget, release_match_paths
@@ -22,6 +31,38 @@ from . import SuiteRun, _finite_clock_value, _suite_budget, release_match_paths
 _BRIDGE_SUITES = frozenset({"func-test", "l15-scenario"})
 _FUNCTEST_VERDICTS = frozenset({"PASS", "FAIL", "SKIP", "INSUFFICIENT_EVIDENCE"})
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_RUNNER = "bridge"
+_NA_RUN_INDEX = "1"
+
+
+def _side_plan(m: Any, side: Any) -> _disposition.ExecutionPlan | None | str:
+    """DP-10：本側在本段的執行計畫；未凍結處置檔時回傳 ``None``，無法確立時回傳受控 note。"""
+    try:
+        table = _disposition.load_frozen(m)
+        if table is None:
+            return None
+        return _disposition.plan_for_manifest(m, side, table)
+    except Exception as exc:  # noqa: BLE001 — 任何讀取／解析失敗都收斂為受控 note
+        return f"case disposition unavailable: {exception_label(exc)}"
+
+
+def _write_not_applicable(report_dir: Path, case_id: str, code: str, disposition_sha256: str,
+                          notes: list[str]) -> None:
+    """DP-6：run 目錄只寫 v2 NOT_APPLICABLE 紀錄這一個檔；目錄已存在或為連結、寫入失敗時記受控 note。"""
+    run_path = report_dir / case_id / _RUNNER / _NA_RUN_INDEX
+    if (run_path.parent.parent.is_symlink() or run_path.parent.is_symlink()
+            or os.path.lexists(run_path)):
+        _note_case(notes, case_id, "run directory already exists or is a link")
+        return
+    record = _disposition.na_record(case_id, runner=_RUNNER, disposition=code,
+                                    disposition_sha256=disposition_sha256)
+    data = (json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        run_path.mkdir(parents=True)
+        with open(run_path / "runner-observation.json", "xb") as handle:
+            handle.write(data)
+    except OSError as exc:
+        _note_case(notes, case_id, f"cannot write not-applicable record: {exception_label(exc)}")
 
 
 def _note_case(notes: list[str], case_id: str, detail: str) -> None:
@@ -584,6 +625,31 @@ def _run_impl(
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
                         (f"cannot load frozen cases for {_ids(case_ids)}: {exception_label(exc)}",))
 
+    # DP-10：處置在任何 func-test 子行程之前決定；不交給引擎的案只寫 NA 紀錄（EL-1）或什麼都不寫（其他地點）。
+    plan = _side_plan(m, side)
+    if isinstance(plan, str):
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity, (f"{plan} ({_ids(case_ids)})",))
+    all_case_ids = case_ids
+    if plan is not None:
+        known = {*plan.run_ids, *plan.na_rows, *plan.not_in_segment}
+        # 列合法卻不在處置子集的案在任何子行程前整側 INFRA；列不合法者留給迴圈的 case 列檢查記 note。
+        undisposed = [case_id for case_id in case_ids if case_id not in known
+                      and isinstance(case_rows.get(case_id), Mapping)
+                      and case_rows[case_id].get("suite") in _BRIDGE_SUITES]
+        if undisposed:
+            return SuiteRun("INFRA_ERROR", None, report_dir, identity,
+                            (f"case has no disposition row: {_ids(undisposed)}",))
+        for case_id in case_ids:
+            if case_id not in plan.na_rows:
+                continue
+            row = case_rows.get(case_id)
+            if row is None or row.get("suite") not in _BRIDGE_SUITES:
+                _note_case(notes, case_id, "case is not a supported bridge suite")
+                continue
+            _write_not_applicable(report_dir, case_id, plan.na_rows[case_id], plan.disposition_sha256, notes)
+        case_ids = tuple(case_id for case_id in case_ids
+                         if case_id not in plan.na_rows and case_id not in plan.not_in_segment)
+
     stopped_early = False
     for index, case_id in enumerate(case_ids):
         remaining = _remaining_timeout(budget, elapsed_s, deadline, clock)
@@ -696,11 +762,11 @@ def _run_impl(
     )
     scan = release_check.validate_exe_scan(raw_scan, not_before=not_before)
     if scan is None:
-        notes.append(f"leaked daemon unknown (cases: {_ids(case_ids)})")
+        notes.append(f"leaked daemon unknown (cases: {_ids(all_case_ids)})")
     else:
         leaked = tuple(pid for pid in scan.pids if pid != os.getpid())
         if leaked:
-            notes.append(f"leaked daemon: {leaked!r} (cases: {_ids(case_ids)})")
+            notes.append(f"leaked daemon: {leaked!r} (cases: {_ids(all_case_ids)})")
         audit_notes.extend(
             f"leaked daemon scan excluded: pid={item.pid} comm={name_label(item.comm)} starttime={item.starttime}"
             for item in scan.excluded
@@ -717,7 +783,7 @@ def _run_impl(
                    f"suite timeout clock check failed: {exception_label(exc)}")
 
     if stopped_early and not notes:
-        notes.append(f"suite stopped early (cases: {_ids(case_ids)})")
+        notes.append(f"suite stopped early (cases: {_ids(all_case_ids)})")
     rc_result: int | None
     if not rc_values:
         rc_result = None
