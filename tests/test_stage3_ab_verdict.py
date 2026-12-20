@@ -2510,43 +2510,22 @@ def test_r5_02_intact_incomplete_verdict_keeps_suite_infra_mapping(layer: str):
 def test_na_does_not_make_baseline_invalid(tmp_path: Path):
     # NA-11：A 側 suite 狀態只由實際執行的案彙總，NA 案不算未執行或失敗；A 的 suite 為 PASS（NA 已排除）、
     # B 為 PASS 時，combine 為 PASS，不是 BASELINE_INVALID／INFRA。
-    # 走真的 diff_l15＋NA 紀錄（不手造 diff）：現行比較器把 NA 紀錄當成缺檔的 run，會判 INFRA，本列因而在沒有實作時失敗。
-    import yaml
+    # 走真的 diff_l15＋NA 紀錄（不手造 diff）。D-PR1：處置改由 repo 處置表表達（l15_case_scope 已遷移），
+    # NA 紀錄為 v2；原本不在鎖內的替身控制案改用處置表中的 FULL 案（DP-2：required 必須落在該出口的處置子集）。
+    import importlib
 
+    import fakes_disposition as fd
+
+    mod = importlib.import_module("tools.stage3.disposition")
+    table = mod.load_disposition(fd.CONTRACT_PATH, lock=fd.load_lock())
     a_side_case = "p7-invariants-login-bytes-not-interleaved-with-agent-or-human"
-    plain_case = "n1b1a-na-baseline-plain"
-    rules = yaml.safe_load(RULES_PATH.read_bytes())
-    rules["l15_case_scope"] = {
-        "decision_ref": "rulings/s3.md 2026-12-11「5B-2 實測後的四項擁有者裁決」",
-        "verdict_only": [
-            "p7-latency-noise-login-with-delay-and-noise",
-            "s24-flash-baud-mirror",
-            "s24-flash-holder-gone",
-            "s24-flash-silent-unbridged",
-            "s24-flash-sync-replay",
-            "s24-xfer-abort-on-release",
-            "s24-xfer-session-gates",
-        ],
-        "not_applicable": {
-            "a_side": [
-                a_side_case,
-                "p7-invariants-release-during-login-waits-for-handle-close",
-                "p7-selftest-recover-recover-force-on-ready-runs-keys-first",
-                "p7-selftest-recover-recover-force-timeout-attached",
-                "p7-selftest-recover-selftest-classifications",
-                "sc30-quiet-mid-login-aborts",
-                "sc28-console-backend-env",
-                "sc31-console-stale-context-rust",
-            ],
-            "both_sides": ["p7-invariants-evidence-insufficient-is-not-pass"],
-        },
-    }
-    rules_path = tmp_path / "rules.yaml"
-    rules_path.write_bytes(yaml.safe_dump(rules, allow_unicode=True, sort_keys=False).encode("utf-8"))
-    scope_sha = fakes_ab_diff.l15_case_scope_sha256(rules["l15_case_scope"])
+    plain_case = "p7-login-creds-fixed-then-attach-ready"
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", a_side_case)]) == fd.NA_A
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", plain_case)]) == fd.FULL
     call = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
-    fakes_ab_diff.write_not_applicable_run(a_dir, a_side_case, list_name="a_side", scope_sha256=scope_sha)
+    fd.write_na_run_v2(a_dir, a_side_case, runner="contract-blackbox", disposition=fd.NA_A,
+                       disposition_sha256=table.sha256)
     fakes_ab_diff.write_run(a_dir, plain_case, side="a", runner="contract-blackbox", calls=[call])
     for case_id in (a_side_case, plain_case):
         fakes_ab_diff.write_run(b_dir, case_id, side="b", runner="contract-blackbox", calls=[call])
@@ -2557,7 +2536,10 @@ def test_na_does_not_make_baseline_invalid(tmp_path: Path):
         registered={},
         case_changes={},
         required_case_ids={a_side_case, plain_case},
-        rules_path=rules_path,
+        rules_path=RULES_PATH,
+        disposition=table,
+        exit_id=fd.LINUX_L15,
+        platform="linux",
     )
     verdict, reason_code, notes = ab_verdict.combine("l1.5", a_status="PASS", b_status="PASS", diff=diff, registered={})
 

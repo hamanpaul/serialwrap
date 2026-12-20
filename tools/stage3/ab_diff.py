@@ -1,7 +1,8 @@
 """L1.5 A/B 報告差分工具。
 
-只讀取兩側報告目錄。正規化依據為 ``contracts/ab_normalization.yaml``；不載入
-runner、daemon、P2 bridge 或測試模組。
+只讀取兩側報告目錄。正規化依據為 ``contracts/ab_normalization.yaml``；各案的處置（FULL、VERDICT_ONLY、NA_A、
+NA_BOTH、EXTERNAL）依 ``contracts/stage3_case_disposition.yaml``，只經 ``tools.stage3.disposition`` 讀取
+（Stage 3 機制設計 r4 DP-1、DP-7）。不載入 runner、daemon、P2 bridge 或測試模組。
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Any
 
 import yaml
 
+from tools.stage3 import disposition as _disposition
 from tools.stage3.ab_verdict import CaseChanges, FieldScope
 from tools.stage3.jsonio import sha256_file
 from tools.stage3.reason_codes import HarnessError
@@ -97,7 +99,6 @@ _ALLOWED_RULE_KEYS = frozenset({
     "argv_value_options",
     "value_transforms",
     "identity_values",
-    "l15_case_scope",
 })
 
 # ---------------------------------------------------------------------------
@@ -142,18 +143,20 @@ _CRC32_RE = re.compile(r"[0-9a-f]{8}")
 _RAW_ROW_KEYS = frozenset({"argv", "call_index", "rc", "stdout"})
 _TIMEOUT_ROW_KEYS = _RAW_ROW_KEYS | {"timeout"}
 _ERROR_LABEL_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
-# §3.4、§4.1：l15_case_scope 的形狀；verdict_only_observed（§3.4.1）延到 N1b-2，本版不接受（fail closed）。
-_CASE_SCOPE_KEYS = frozenset({"decision_ref", "verdict_only", "not_applicable"})
-_NOT_APPLICABLE_LISTS = ("a_side", "both_sides")
-# NA-1：NOT_APPLICABLE 紀錄恰為這些鍵，只出現在 contract-blackbox 的第 1 個 run。
-_NOT_APPLICABLE_VERDICT = "NOT_APPLICABLE"
-_RUNNER_OBSERVATION = "runner-observation.json"
-_RUNNER_OBSERVATION_SCHEMA = "stage3-runner-observation.v1"
-_NOT_APPLICABLE_RECORD_KEYS = frozenset({
-    "schema_version", "case_id", "runner", "run_index", "verdict", "not_applicable",
-})
-_NOT_APPLICABLE_RUNNER = "contract-blackbox"
+# DP-6：NA 紀錄（``stage3-runner-observation.v2``）恰為這些鍵，只出現在任一 runner 的第 1 個 run；v1 NA 紀錄不再接受。
+# 原 ``l15_case_scope``（ab_normalization approved_revision 5）已遷移到處置表，規則檔帶這一節一律拒收（未知鍵）。
+_NOT_APPLICABLE_VERDICT = _disposition.NA_VERDICT
+_RUNNER_OBSERVATION = _disposition.NA_RECORD_FILE
+_NOT_APPLICABLE_SCHEMA = _disposition.NA_RECORD_SCHEMA
+_NOT_APPLICABLE_RECORD_KEYS = _disposition.NA_RECORD_KEYS
+_NOT_APPLICABLE_MARKER_KEYS = _disposition.NA_MARKER_KEYS
+# DP-12：S-G 的 dev bundle 建置紀錄（生產端屬 D-PR3）。
+_SOURCE_BUILD_RELATIVE = "source/source-build.json"
+_SOURCE_BUILD_SCHEMA = "stage3-source-build.v1"
+_GIT_REVISION_RE = re.compile(r"[0-9a-f]{40}")
 _DIFF_MODES = frozenset({"ab", "bb"})
+# 預設的 cases.yaml（DP-6：NA 紀錄的 runner 必須等於該案 suite 對應的 runner）。
+_DEFAULT_CASES_PATH = Path(__file__).resolve().parents[2] / "tests" / "acceptance" / "cases.yaml"
 
 # B11 依 `rulings/s3.md` 2026-11-28 擁有者追認；以下期望值只驗證契約未偏離追認內容。
 # 比對時一律讀取契約內的值，不以這份期望值作為預設值。
@@ -256,11 +259,11 @@ class _Run:
     invariant_failures: list[dict[str, Any]] = field(default_factory=list)
     unverified_invariant_failures: list[dict[str, Any]] = field(default_factory=list)
     case_map: dict[str, str] | None = None
-    # N1b-1a NA-1：runner-observation.json 的 verdict 為 NOT_APPLICABLE 時保存原文件與 run 目錄項目名；
-    # 這種 run 不走一般載入，是否合法由 diff_l15 依 l15_case_scope 判定（NA-1～NA-8）。
+    # DP-6：runner-observation.json 的 verdict 為 NOT_APPLICABLE 時保存原文件與 run 目錄項目名（任何 runner）；
+    # 這種 run 不走一般載入，是否合法由 diff_l15 依處置表判定。
     na_record: dict[str, Any] | None = None
     na_entries: tuple[str, ...] = ()
-    # N1b-1a V-1／V-2：本 run 所屬案是否為本次適用的 verdict-only 案，以及是否帶任何 CLI 觀測。
+    # V-1／V-2、DP-8：本 run 是否以 verdict-only 載入（VO 案與 NA_A 的 B 側），以及是否帶任何 CLI 觀測。
     verdict_only: bool = False
     observations_present: bool = False
     # N1b-1a R-M6：已核實的 source/release-manifest.json（未核實時為 None）。
@@ -1638,15 +1641,15 @@ def _load_run(case_id: str, path: Path, report_root: Path, *, verdict_only: bool
     runner = _runner_for_path(path)
     run = _Run(case_id=case_id, runner=runner, path=path, report_root=report_root)
     try:
+        na_document = _not_applicable_document(path)
+        if na_document is not None:
+            # DP-6：NA 紀錄不分 runner（含 bridge），不走一般載入；形狀與處置由 diff_l15 判定。
+            run.na_record = na_document
+            run.na_entries = tuple(sorted(entry.name for entry in path.iterdir()))
+            return run
         if runner == "bridge":
             _load_bridge_run(run)
         else:
-            na_document = _not_applicable_document(path)
-            if na_document is not None:
-                # NA 紀錄不走一般載入；形狀與清單由 diff_l15 判定（NA-1～NA-8）。
-                run.na_record = na_document
-                run.na_entries = tuple(sorted(entry.name for entry in path.iterdir()))
-                return run
             _load_runner_run(run, verdict_only=verdict_only)
         _check_tail_raw_records(run)
     except Exception as exc:
@@ -1758,7 +1761,6 @@ def _validate_rules(rules: Mapping[str, Any]) -> None:
     _argv_option_rules(rules)
     _transform_rules(rules)
     _identity_rules(rules)
-    _case_scope(rules)
 
 
 @dataclass(frozen=True)
@@ -1940,49 +1942,6 @@ def _identity_rules(rules: Mapping[str, Any]) -> tuple[_IdentityRule, ...]:
         seen.add(field_name)
         parsed.append(_IdentityRule(field_name, tuple(source.split("."))))
     return tuple(parsed)
-
-
-def _case_scope(rules: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
-    """驗證並解析 l15_case_scope（§3.4 V-6a、§4.1）。
-
-    回傳 ``{"verdict_only", "a_side", "both_sides"}`` 三份清單；規則檔沒有這一節時三份都是空的。
-    每份清單是不重複的字串清單，且兩兩不相交；不符時拋 ``ValueError``（呼叫端轉成 ``_harness``）。
-    """
-    if "l15_case_scope" not in rules:
-        return {"verdict_only": (), "a_side": (), "both_sides": ()}
-    scope = rules["l15_case_scope"]
-    if not isinstance(scope, Mapping) or set(scope) != _CASE_SCOPE_KEYS:
-        raise ValueError("l15_case_scope 的欄位集合不符")
-    if not isinstance(scope.get("decision_ref"), str) or not scope["decision_ref"]:
-        raise ValueError("l15_case_scope.decision_ref 必須為非空字串")
-    not_applicable = scope.get("not_applicable")
-    if not isinstance(not_applicable, Mapping) or set(not_applicable) != set(_NOT_APPLICABLE_LISTS):
-        raise ValueError("l15_case_scope.not_applicable 的欄位集合不符")
-    lists = {
-        "verdict_only": scope.get("verdict_only"),
-        "a_side": not_applicable.get("a_side"),
-        "both_sides": not_applicable.get("both_sides"),
-    }
-    parsed: dict[str, tuple[str, ...]] = {}
-    seen: set[str] = set()
-    for name, cases in lists.items():
-        if not isinstance(cases, list) or not all(isinstance(case, str) and case for case in cases):
-            raise ValueError(f"l15_case_scope 的 {name} 必須為非空字串清單")
-        if len(set(cases)) != len(cases):
-            raise ValueError(f"l15_case_scope 的 {name} 有重複案例")
-        if seen & set(cases):
-            raise ValueError("l15_case_scope 的清單兩兩不得相交")
-        seen |= set(cases)
-        parsed[name] = tuple(cases)
-    return parsed
-
-
-def _case_scope_sha256(rules: Mapping[str, Any]) -> str | None:
-    """NA-2：只算 ``l15_case_scope`` 這一節的 SHA256；規則檔沒有這一節時回傳 ``None``。"""
-    if "l15_case_scope" not in rules:
-        return None
-    encoded = json.dumps(rules["l15_case_scope"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _validate_b11_rule(rule: Any) -> None:
@@ -3414,58 +3373,122 @@ def _executed(runs: Sequence[_Run]) -> list[_Run]:
     return [run for run in runs if run.na_record is None]
 
 
-def _na_record_valid(run: _Run, list_name: str, scope_sha256: str | None) -> bool:
-    """NA-1／NA-2：紀錄恰為規定的鍵與值、run 目錄只有 runner-observation.json，且清單 SHA 等於實際讀到的那一節。"""
+# 一側一案在本段的處置（DP-10、EL-6）：交給引擎、寫 NA 紀錄、或屬其他地點的段（「不屬本段」）。
+_KIND_RUN = "run"
+_KIND_NA = "na"
+_KIND_ELSEWHERE = "elsewhere"
+
+
+def _na_record_valid(run: _Run, code: str, disposition_sha256: str, expected_runner: str | None) -> bool:
+    """DP-6：v2 紀錄恰為規定的鍵與值、run 目錄只有 runner-observation.json；runner 等於該案 suite 對應的 runner，
+    處置碼等於處置表該列、``disposition_sha256`` 等於本次讀到的處置檔。v1 紀錄一律不合法。"""
     document = run.na_record
-    if document is None or scope_sha256 is None:
+    if document is None or expected_runner is None:
         return False
     marker = document.get("not_applicable")
     run_index = document.get("run_index")
     return (
         set(document) == _NOT_APPLICABLE_RECORD_KEYS
-        and document.get("schema_version") == _RUNNER_OBSERVATION_SCHEMA
+        and document.get("schema_version") == _NOT_APPLICABLE_SCHEMA
         and document.get("case_id") == run.case_id
-        and document.get("runner") == run.runner == _NOT_APPLICABLE_RUNNER
+        and document.get("runner") == run.runner == expected_runner
         and type(run_index) is int and run_index == 1 and run.run_index == "1"
         and document.get("verdict") == _NOT_APPLICABLE_VERDICT
         and isinstance(marker, Mapping)
-        and set(marker) == {"list", "l15_case_scope_sha256"}
-        and marker.get("list") == list_name
-        and marker.get("l15_case_scope_sha256") == scope_sha256
+        and set(marker) == _NOT_APPLICABLE_MARKER_KEYS
+        and marker.get("disposition") == code
+        and marker.get("disposition_sha256") == disposition_sha256
         and run.na_entries == (_RUNNER_OBSERVATION,)
     )
 
 
-def _classify_not_applicable(
+def _classify_side(
     side: str,
     runs_by_case: Mapping[str, Sequence[_Run]],
-    listed: Mapping[str, str],
-    scope_sha256: str | None,
+    kinds: Mapping[str, str],
+    na_codes: Mapping[str, str],
+    disposition_sha256: str | None,
+    case_runners: Mapping[str, str],
+    locations: Mapping[str, str],
     problems: list[str],
-) -> dict[str, str]:
-    """NA-3～NA-8：依本次適用的清單判定一側的 NA 紀錄；回傳被接受的 ``{case: 清單名}``（NA-9）。
+) -> tuple[dict[str, str], dict[str, list[_Run]]]:
+    """DP-6、DP-10、EL-6：依本段處置判定一側的 run；回傳（被接受的 NA 紀錄 ``{case: 處置碼}``, 計入的 run）。
 
-    - 清單案在本側出現已執行結果 → ``listed not-applicable case executed``（NA-3、NA-7）；
-    - 清單案的 NA 紀錄不合法 → ``not-applicable record invalid``（NA-1、NA-2）；
-    - 非清單案出現 NA 紀錄 → ``unlisted not-applicable``（NA-4、NA-5）；
-    - 清單案在本側沒有任何 run → 既有的 ``missing required case``（NA-8，由呼叫端記錄）。
+    - 處置規定本側不跑（``na``）的案出現已執行結果 → ``disposition violated: <side> <case> executed``，該結果不計入；
+    - 處置規定本側不跑的案，NA 紀錄不合法 → ``not-applicable record invalid: <case>``；
+    - 交給引擎的案（或本次不要求的案）出現 NA 紀錄 → ``unlisted not-applicable: <side> <case>``；
+    - 屬於其他地點的案在本段出現任何證據 → ``execution location mismatch: <side> <case> registered <地點>``，不計入；
+    - 交給引擎或規定寫 NA 的案在本側完全沒有 run → 既有的 ``missing required case``（由呼叫端記錄）。
+    沒有處置表（``disposition_sha256`` 為 ``None``）時不接受任何 NA 紀錄。
     """
     accepted: dict[str, str] = {}
+    counted: dict[str, list[_Run]] = {}
     for case_id, runs in sorted(runs_by_case.items()):
         na_runs = [run for run in runs if run.na_record is not None]
         executed = _executed(runs)
-        list_name = listed.get(case_id)
-        if list_name is None:
-            if na_runs:
-                _add_problem(problems, f"unlisted not-applicable: {side} {case_id}")
+        kind = kinds.get(case_id)
+        if kind == _KIND_ELSEWHERE:
+            if runs:
+                _add_problem(
+                    problems,
+                    f"execution location mismatch: {side} {case_id} registered {locations.get(case_id, '?')}",
+                )
             continue
+        if kind == _KIND_NA:
+            code = na_codes[case_id]
+            if executed:
+                # DP-10 反向守門：處置規定不跑的（側, 案）出現執行證據，不計入。
+                _add_problem(problems, f"disposition violated: {side} {case_id} executed")
+            if na_runs and not all(
+                disposition_sha256 is not None
+                and _na_record_valid(run, code, disposition_sha256, case_runners.get(case_id))
+                for run in na_runs
+            ):
+                _add_problem(problems, f"not-applicable record invalid: {case_id}")
+            elif na_runs and not executed:
+                accepted[case_id] = code
+            continue
+        if na_runs:
+            _add_problem(problems, f"unlisted not-applicable: {side} {case_id}")
         if executed:
-            _add_problem(problems, f"listed not-applicable case executed: {side} {case_id}")
-        if na_runs and not all(_na_record_valid(run, list_name, scope_sha256) for run in na_runs):
-            _add_problem(problems, f"not-applicable record invalid: {case_id}")
-        elif na_runs and not executed:
-            accepted[case_id] = list_name
-    return accepted
+            counted[case_id] = executed
+    return accepted, counted
+
+
+def _source_build_problem(run: _Run, components: Sequence[str]) -> bool:
+    """DP-12：受測元件為 ``source_commit_build`` 的 run，``source/source-build.json`` 中各元件所屬 dev bundle 的
+    ``git_revision`` 必須等於本 run 已核實 release manifest 的 ``git_revision``。不成立（含缺檔、未核實、形狀不符）回傳 True。
+    """
+    if _SOURCE_BUILD_RELATIVE not in run.verified_sources or run.release_manifest is None:
+        return True
+    revision = run.release_manifest.get("git_revision")
+    if not isinstance(revision, str) or _GIT_REVISION_RE.fullmatch(revision) is None:
+        return True
+    try:
+        document = json.loads(_read_bytes(run.path / _SOURCE_BUILD_RELATIVE).decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+        return True
+    if not isinstance(document, Mapping) or set(document) != {"schema_version", "bundles"}:
+        return True
+    bundles = document.get("bundles")
+    if document.get("schema_version") != _SOURCE_BUILD_SCHEMA or not isinstance(bundles, list) or not bundles:
+        return True
+    by_component: dict[str, Mapping[str, Any]] = {}
+    for bundle in bundles:
+        if (
+            not isinstance(bundle, Mapping)
+            or set(bundle) != {"component", "manifest_path", "bundle_manifest_sha256", "git_revision"}
+            or bundle.get("component") not in _disposition.ARTIFACT_COMPONENTS
+            or bundle.get("component") in by_component
+            or not _nonempty_string(bundle.get("manifest_path"))
+            or not _valid_sha256(bundle.get("bundle_manifest_sha256"))
+        ):
+            return True
+        by_component[bundle["component"]] = bundle
+    return any(
+        component not in by_component or by_component[component].get("git_revision") != revision
+        for component in components
+    )
 
 
 def _mono_format_findings(
@@ -3513,11 +3536,24 @@ def diff_l15(
     required_case_ids: set[str],
     rules_path: Path,
     mode: str = "ab",
+    disposition: "_disposition.DispositionTable | None" = None,
+    exit_id: str | None = None,
+    platform: str | None = None,
+    execution_location: str | None = None,
+    case_runners: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """比較 A/B 報告；完整性、產品 FAIL 與安全 FAIL 同時收集。
 
+    ``disposition``（Stage 3 機制設計 r4 DP-7）：``tools.stage3.disposition`` 讀出的處置表；以 ``(exit_id, platform)``
+    取該出口的處置子集，取代舊的 ``l15_case_scope ∩ required_case_ids``。``required_case_ids`` 必須落在該子集內。
+    ``execution_location``（EL-6；缺值為 EL-1）：本段的執行地點；交給引擎的列限於登記在本地點者，屬於其他地點的
+    （列, 側）列在輸出的 ``not_in_segment``（不屬本段：不是缺證據，也不是違規）。單段輸出不代表出口 verdict，出口
+    verdict 由 ``ab_verdict.assemble_exit`` 組合各段後算出。沒有處置表時不授予任何 NA／VERDICT_ONLY 例外（嚴格模式）。
+    ``case_runners``（DP-6）：``{case: runner}``，NA 紀錄的 runner 必須等於它；缺值時由 repo 的
+    ``tests/acceptance/cases.yaml`` 經 suite 對應算出。
+
     ``mode``（design-newwork §4.2 NA-13）：``"ab"`` 為正式驗收（T6 不傳此參數）；``"bb"`` 只供 G1 的 B 對 B 量測，
-    ``a_side`` 清單不適用、``registered`` 必須為空且 ``case_changes`` 不得帶欄位範圍，輸出交給 ``combine`` 一律判 INFRA_ERROR。
+    處置一律依 B 側計畫（NA_A 兩次都執行）、``registered`` 必須為空且 ``case_changes`` 不得帶欄位範圍，輸出交給 ``combine`` 一律判 INFRA_ERROR。
 
     ``case_changes``（N1b-1b，§3.1）：只有 ``ab_verdict.CaseChanges`` 的 ``field_scopes`` 會被讀取；plain Mapping 視為沒有欄位範圍
     （fail closed，差異保留為未登記差異）。``registered_change`` 只指派給 ``diff`` BC 的案（F-6）；absolute_only BC 的差異
@@ -3551,20 +3587,80 @@ def diff_l15(
         raise _harness(f"A/B 報告或規則路徑無效：{exc}") from exc
     if a_root == b_root or a_root in b_root.parents or b_root in a_root.parents:
         raise _harness("A、B 報告目錄相同或互為祖先")
+    if disposition is not None:
+        if not isinstance(disposition, _disposition.DispositionTable):
+            raise _harness("disposition 必須是 tools.stage3.disposition 讀出的處置表")
+        if not isinstance(exit_id, str) or not exit_id or not isinstance(platform, str) or not platform:
+            raise _harness("帶處置表時必須指定 exit_id 與 platform")
+    elif exit_id is not None or platform is not None:
+        raise _harness("exit_id／platform 只能與處置表一起使用")
+    try:
+        location = _disposition.check_engine_location(execution_location)
+    except _disposition.DispositionError as exc:
+        raise _harness(str(exc)) from exc
+    if disposition is None and location != _disposition.DEFAULT_LOCATION:
+        raise _harness("分段執行（execution_location）需要處置表")
     rules, rules_raw = _load_rules_bytes(rules_file)
-    # V-6b：本次適用的清單案＝清單 ∩ required_case_ids；其餘清單案一律忽略、不報錯。
-    scope = _case_scope(rules)
-    scope_sha256 = _case_scope_sha256(rules)
-    verdict_only_cases = frozenset(scope["verdict_only"]) & required_case_ids
-    listed_na: dict[str, dict[str, str]] = {"a": {}, "b": {}}
-    if mode == "ab":
-        listed_na["a"].update((case, "a_side") for case in scope["a_side"] if case in required_case_ids)
-    for side in ("a", "b"):
-        listed_na[side].update((case, "both_sides") for case in scope["both_sides"] if case in required_case_ids)
+
+    # DP-7、DP-10、EL-6：每側每個 required 案在本段的處置（交給引擎、寫 NA 紀錄、或屬其他地點）。
+    kinds: dict[str, dict[str, str]] = {"a": {}, "b": {}}
+    na_codes: dict[str, dict[str, str]] = {"a": {}, "b": {}}
+    locations: dict[str, str] = {}
+    verdict_only_cases: frozenset[str] = frozenset()
+    verdict_only_load: dict[str, frozenset[str]] = {"a": frozenset(), "b": frozenset()}
+    source_built: dict[str, tuple[str, ...]] = {}
+    disposition_sha256: str | None = None
+    runners: Mapping[str, str] = {}
+    if disposition is not None:
+        exit_rows = disposition.exit_rows(exit_id, platform)  # type: ignore[arg-type]
+        if not exit_rows:
+            raise _harness(f"處置表沒有這個（出口, 平台）：{exit_id} {platform}")
+        outside = sorted(required_case_ids - set(exit_rows))
+        if outside:
+            raise _harness(f"required_case_ids 含處置表該出口沒有的案：{outside}")
+        disposition_sha256 = disposition.sha256
+        for side in ("a", "b"):
+            # NA-13：B 對 B 量測兩次都依 B 側計畫（NA_A 兩次都執行）。
+            plan = _disposition.execution_plan(
+                disposition, exit_id, platform, "b" if mode == "bb" else side, location,  # type: ignore[arg-type]
+            )
+            run_ids = set(plan.run_ids)
+            for case_id in required_case_ids:
+                if case_id in run_ids:
+                    kinds[side][case_id] = _KIND_RUN
+                elif case_id in plan.na_rows:
+                    kinds[side][case_id] = _KIND_NA
+                    na_codes[side][case_id] = plan.na_rows[case_id]
+                else:
+                    kinds[side][case_id] = _KIND_ELSEWHERE
+            # DP-8：NA_A 的 B 側（交給引擎者）以 verdict-only 載入；VO 案兩側都是。
+            verdict_only_load[side] = frozenset(
+                case_id for case_id in required_case_ids
+                if kinds[side][case_id] == _KIND_RUN
+                and exit_rows[case_id].disposition in (_disposition.VERDICT_ONLY, _disposition.NA_A)
+            )
+        locations = {case_id: exit_rows[case_id].location for case_id in required_case_ids}
+        # V-2、V-5：本段兩側都執行的 VERDICT_ONLY 案。
+        verdict_only_cases = frozenset(
+            case_id for case_id in required_case_ids
+            if exit_rows[case_id].disposition == _disposition.VERDICT_ONLY and kinds["b"][case_id] == _KIND_RUN
+        )
+        source_built = {
+            case_id: exit_rows[case_id].source_built_components()
+            for case_id in required_case_ids if exit_rows[case_id].source_built_components()
+        }
+        if any(na_codes[side] for side in ("a", "b")):
+            try:
+                runners = (
+                    dict(case_runners) if case_runners is not None
+                    else _disposition.runner_by_case(_DEFAULT_CASES_PATH)
+                )
+            except (OSError, UnicodeError, yaml.YAMLError, TypeError, ValueError) as exc:
+                raise _harness(f"無法取得案例的 runner 對應：{type(exc).__name__}") from exc
 
     try:
-        runs_a = _load_side(a_root, verdict_only_cases)
-        runs_b = _load_side(b_root, verdict_only_cases)
+        raw_a = _load_side(a_root, verdict_only_load["a"])
+        raw_b = _load_side(b_root, verdict_only_load["b"])
     except OSError as exc:
         raise _harness(f"無法讀取 A/B 報告目錄：{exc}") from exc
 
@@ -3585,23 +3681,35 @@ def diff_l15(
             continue
         plans.extend(_scope_plans({change_id: field_scopes[change_id]}))
     ledger = _ScopeLedger(plans)
-    for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
+    for side, runs_by_case in (("a", raw_a), ("b", raw_b)):
         if not required_case_ids:
             _add_problem(problems[side], "required_case_ids 為空，無法判定完整性")
         for case_id in sorted(required_case_ids):
+            if kinds[side].get(case_id) == _KIND_ELSEWHERE:
+                continue  # EL-6：不屬本段，不是缺證據
             if not runs_by_case.get(case_id):
                 _add_problem(problems[side], f"missing required case: {case_id}")
 
-    # NA-1～NA-9：NA 紀錄只在本次適用的清單內被接受；NA 案不配對、不進該側 cases。
-    not_applicable = {
-        side: _classify_not_applicable(side, runs_by_case, listed_na[side], scope_sha256, problems[side])
-        for side, runs_by_case in (("a", runs_a), ("b", runs_b))
-    }
-    # V-2：verdict-only 案任一側帶 CLI 觀測，表示清單已過時，必須回到擁有者改清單。
+    # DP-6、DP-10：NA 紀錄只在處置規定本側不跑的案被接受；處置規定不跑的案出現執行證據不計入。
+    # NA 案不配對、不進該側 cases。
+    not_applicable: dict[str, dict[str, str]] = {}
+    counted: dict[str, dict[str, list[_Run]]] = {}
+    for side, runs_by_case in (("a", raw_a), ("b", raw_b)):
+        not_applicable[side], counted[side] = _classify_side(
+            side, runs_by_case, kinds[side], na_codes[side], disposition_sha256, runners, locations, problems[side],
+        )
+    runs_a, runs_b = counted["a"], counted["b"]
+    # V-2：VERDICT_ONLY 案任一側帶 CLI 觀測，表示處置已過時，必須回到擁有者改處置表。
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
         for case_id in sorted(verdict_only_cases):
-            if any(run.observations_present for run in _executed(runs_by_case.get(case_id, []))):
+            if any(run.observations_present for run in runs_by_case.get(case_id, [])):
                 _add_problem(problems[side], f"verdict-only case has cli observations: {side} {case_id}")
+    # DP-12：受測元件為 source_commit_build 的案，dev bundle 的 git_revision 必須等於本 run 的 release manifest。
+    for runs_by_case in (runs_a, runs_b):
+        for case_id, components in sorted(source_built.items()):
+            for run in runs_by_case.get(case_id, []):
+                if _source_build_problem(run, components):
+                    _add_problem(run.problems, f"source commit mismatch: {case_id}")
 
     baseline_failures, product_failures, unverified_failures, safety_violations = _collect_failures_and_safety(
         {"a": runs_a, "b": runs_b}, required_case_ids,
@@ -3618,10 +3726,12 @@ def diff_l15(
         a_runs = runs_a.get(case_id, [])
         b_runs = runs_b.get(case_id, [])
         if (
-            case_id in listed_na["a"] or case_id in listed_na["b"]
-            or len(_executed(a_runs)) != len(a_runs) or len(_executed(b_runs)) != len(b_runs)
+            any(kinds[side].get(case_id, _KIND_RUN) != _KIND_RUN for side in ("a", "b"))
+            or any(run.na_record is not None for run in raw_a.get(case_id, []))
+            or any(run.na_record is not None for run in raw_b.get(case_id, []))
         ):
-            # NA 清單案或帶 NA 紀錄的案不做呼叫比較（NA-3～NA-6）；B 側的絕對判定經 product_failures 進入 combine。
+            # 處置規定某側不跑、某側屬其他地點的段，或帶 NA 紀錄的案不做呼叫比較；
+            # B 側的絕對判定經 product_failures 進入 combine。
             continue
         pairs = _pair_problems(a_runs, b_runs, problems, case_id)
         for run_a, run_b in pairs:
@@ -3668,16 +3778,8 @@ def diff_l15(
                     _add_problem(problems[side], issue)
 
     integrity = {"a": not problems["a"], "b": not problems["b"]}
-    a_cases = {
-        case_id: _aggregate_verdict(_executed(case_runs))
-        for case_id, case_runs in sorted(runs_a.items())
-        if _executed(case_runs)
-    }
-    b_cases = {
-        case_id: _aggregate_verdict(_executed(case_runs))
-        for case_id, case_runs in sorted(runs_b.items())
-        if _executed(case_runs)
-    }
+    a_cases = {case_id: _aggregate_verdict(case_runs) for case_id, case_runs in sorted(runs_a.items()) if case_runs}
+    b_cases = {case_id: _aggregate_verdict(case_runs) for case_id, case_runs in sorted(runs_b.items()) if case_runs}
     ok = (
         integrity["a"]
         and integrity["b"]
@@ -3690,9 +3792,11 @@ def diff_l15(
         "ok": bool(ok),
         # NA-13：比較模式；T6 不傳 mode，正式驗收恆為 "ab"。
         "mode": mode,
-        # §4.1 第 4 點：整個規則檔與 l15_case_scope 那一節（NA-2）的 SHA256，供報告核對。
+        # 整個規則檔的 SHA256，供報告核對。
         "rules_sha256": hashlib.sha256(rules_raw).hexdigest(),
-        "l15_case_scope_sha256": scope_sha256,
+        # DP-1、EL-6：本次讀到的處置檔 SHA256（沒有處置表時為 None）與本段的執行地點。
+        "disposition_sha256": disposition_sha256,
+        "execution_location": location,
         "integrity": integrity,
         "integrity_problems": {"a": problems["a"], "b": problems["b"]},
         "safety_violations": safety_violations,
@@ -3704,10 +3808,15 @@ def diff_l15(
         "field_scope_notes": ledger.notes(),
         "a_cases": a_cases,
         "b_cases": b_cases,
-        # V-5：本次適用的 verdict-only 案（清單 ∩ required_case_ids），依 case_id 排序。
+        # V-5：本段兩側都執行的 VERDICT_ONLY 案（處置子集 ∩ required_case_ids），依 case_id 排序。
         "verdict_only_cases": sorted(verdict_only_cases),
-        # NA-9：被接受的 NA 紀錄（{side: {case: 清單名}}）。
+        # DP-6：被接受的 NA 紀錄（{side: {case: 處置碼}}）。
         "not_applicable": {side: dict(sorted(not_applicable[side].items())) for side in ("a", "b")},
+        # EL-6：屬於其他地點那一段的（列, 側）（與 required_case_ids 取交集）；不是缺證據，也不是違規。
+        "not_in_segment": {
+            side: sorted(case_id for case_id, kind in kinds[side].items() if kind == _KIND_ELSEWHERE)
+            for side in ("a", "b")
+        },
         "baseline_failures": baseline_failures,
         "unverified_failures": unverified_failures,
         "product_failures": product_failures,
@@ -3722,7 +3831,7 @@ def diff_l15(
             }
             for side, runs_by_case in (("a", runs_a), ("b", runs_b))
             for case_id, case_runs in sorted(runs_by_case.items())
-            for run in _executed(case_runs)
+            for run in case_runs
         ],
         "cli_pairing": cli_pairing,
         "case_maps": [
