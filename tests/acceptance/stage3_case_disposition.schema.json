@@ -1,0 +1,270 @@
+{
+  "$defs": {
+    "AltCoverage": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "same_row_b_side",
+            "l1_set",
+            "exit_row",
+            "external",
+            "none"
+          ]
+        },
+        "ref": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "special_approval": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "ref"
+      ],
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "none"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "special_approval"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "special_approval"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ArtifactUnderTest": {
+      "additionalProperties": false,
+      "properties": {
+        "cli": {
+          "enum": [
+            "release",
+            "source_commit_build"
+          ]
+        },
+        "daemon": {
+          "enum": [
+            "release",
+            "source_commit_build"
+          ]
+        }
+      },
+      "required": [
+        "daemon",
+        "cli"
+      ],
+      "type": "object"
+    },
+    "NonEmptyText": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "Row": {
+      "additionalProperties": false,
+      "properties": {
+        "a02_extra_nodes": {
+          "items": {
+            "pattern": "^[^\\s:]+\\.py(::[^\\s:]+)+$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "alt_coverage": {
+          "$ref": "#/$defs/AltCoverage"
+        },
+        "artifact_under_test": {
+          "$ref": "#/$defs/ArtifactUnderTest"
+        },
+        "case_id": {
+          "$ref": "#/$defs/NonEmptyText"
+        },
+        "decision_ref": {
+          "$ref": "#/$defs/NonEmptyText"
+        },
+        "disposition": {
+          "enum": [
+            "FULL",
+            "VERDICT_ONLY",
+            "NA_A",
+            "NA_BOTH",
+            "EXTERNAL"
+          ]
+        },
+        "execution_location": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "type": "string"
+        },
+        "exit": {
+          "$ref": "#/$defs/NonEmptyText"
+        },
+        "platform": {
+          "$ref": "#/$defs/NonEmptyText"
+        },
+        "provider": {
+          "$ref": "#/$defs/NonEmptyText"
+        },
+        "reason": {
+          "$ref": "#/$defs/NonEmptyText"
+        },
+        "scoring": {
+          "additionalProperties": false,
+          "properties": {
+            "external_mode": {
+              "enum": [
+                "post_release",
+                "pre_release"
+              ]
+            }
+          },
+          "required": [
+            "external_mode"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "exit",
+        "platform",
+        "case_id",
+        "disposition"
+      ],
+      "type": "object",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "disposition": {
+                "enum": [
+                  "VERDICT_ONLY",
+                  "NA_A",
+                  "NA_BOTH",
+                  "EXTERNAL"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason",
+              "decision_ref",
+              "alt_coverage"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "disposition": {
+                "const": "EXTERNAL"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "execution_location",
+              "scoring"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "scoring"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "disposition": {
+                "enum": [
+                  "FULL",
+                  "VERDICT_ONLY",
+                  "NA_A"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "execution_location": {
+                "pattern": "^EL-[1-4]$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "artifact_under_test": {
+                "properties": {
+                  "daemon": {
+                    "const": "source_commit_build"
+                  }
+                },
+                "required": [
+                  "daemon"
+                ]
+              }
+            },
+            "required": [
+              "artifact_under_test"
+            ]
+          },
+          "then": {
+            "properties": {
+              "disposition": {
+                "const": "NA_A"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$id": "https://serialwrap.local/schemas/stage3_case_disposition",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Stage 3 案例處置表（contracts/stage3_case_disposition.yaml；Stage 3 機制設計 r4 DP-1～DP-3、DP-12）。本 schema 只驗單列形狀；鍵集合與分母鎖完全相等（DP-2）、無重複列與 approved_revision 前進由 tools/stage3/disposition.py 檢查。",
+  "properties": {
+    "approved_revision": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "rows": {
+      "items": {
+        "$ref": "#/$defs/Row"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "approved_revision",
+    "rows"
+  ],
+  "title": "stage3_case_disposition",
+  "type": "object"
+}

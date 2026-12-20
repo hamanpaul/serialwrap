@@ -53,11 +53,29 @@ def test_ledger_example_records_validate():
 @pytest.mark.parametrize("name", [
     "ab_manifest", "canary_policy", "canary_ledger_record", "stage3_evidence_index",
     "stage3_required_cases", "legacy_obligations_scope", "legacy_review_record", "legacy_obligations_resolutions",
+    "stage3_case_disposition",
 ])
 def test_new_schemas_have_schema_and_id(name):
     doc = _load(ACC / f"{name}.schema.json")
     assert doc["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     assert doc["$id"] == f"https://serialwrap.local/schemas/{name}"
+
+
+def test_case_disposition_contract_validates_schema_and_equals_lock():
+    """Stage 3 D-PR1（機制設計 r4 DP-1、DP-2）：處置契約檔通過其 schema，經唯一 loader 讀出後的鍵集合與分母鎖的
+    三元組集合完全相等（逐列明列，loader 不補列）。"""
+    import yaml
+
+    from tools.stage3 import disposition
+
+    data = (ROOT / disposition.CONTRACT_FILE).read_bytes()
+    jsonschema.validate(yaml.safe_load(data.decode("utf-8")), _load(ACC / "stage3_case_disposition.schema.json"))
+    lock = _load(ACC / "stage3_required_cases.lock.json")
+    table = disposition.parse_disposition(data, lock=lock)
+    triples = disposition.lock_triples(lock)
+    assert len(triples) == len(set(triples))
+    assert set(table.rows) == set(triples)
+    assert table.approved_revision >= 1
 
 
 def test_canary_policy_draft_keeps_od10_floor():
