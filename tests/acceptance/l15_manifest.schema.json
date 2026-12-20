@@ -656,6 +656,15 @@
         "image_sha256": {
           "$ref": "#/$defs/digestOrNull"
         },
+        "argv": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "in_install": {
           "type": "boolean"
         },

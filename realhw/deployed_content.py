@@ -231,9 +231,38 @@ def measure(
     return result
 
 
-def live_daemon(pid: int, install: pathlib.Path | None) -> dict[str, Any]:
-    """量測執行中 daemon 行程的實際 executable image。"""
+def _read_proc_argv(proc_dir: str) -> list[str] | None:
+    """讀 ``<proc_dir>/cmdline`` 並以 NUL 還原 argv；讀不到或內容為空一律回 None（不記環境變數）。
+
+    cmdline 以 NUL 結尾各項：只去掉最後一個 NUL 再切分，所以中段與結尾的空字串參數都會保留；
+    行程自行改寫 argv 而不帶結尾 NUL 時，原樣切分。位元組以 UTF-8 解碼並以 ``replace`` 處理非法序列
+    （結果可安全寫入 JSON；失真的項目只會讓分類器判不符，不會誤判相符）。
+    """
+    try:
+        with open(os.path.join(proc_dir, "cmdline"), "rb") as stream:
+            raw = stream.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if raw.endswith(b"\0"):
+        raw = raw[:-1]
+    return [item.decode("utf-8", "replace") for item in raw.split(b"\0")]
+
+
+def live_daemon(
+    pid: int, install: pathlib.Path | None, *, proc_root: os.PathLike[str] | str | None = None
+) -> dict[str, Any]:
+    """量測執行中 daemon 行程的實際 executable image 與 argv。
+
+    量測列新增 ``argv``（Stage 3 機制設計 r4 ID-1）：POSIX 讀 ``<proc_root>/<pid>/cmdline``，
+    Windows 暫填 null（待 5B-4）；讀不到時為 null，且不算量測錯誤（image 層結果不受影響）。
+    量測列本身沒有 schema_version，所以不升 ``deployed-content.v1``。
+
+    ``proc_root``（僅 POSIX，預設 ``/proc``）讓合成的 /proc 與實際行程走同一個量測函式；Windows 忽略。
+    """
     image: str | None = None
+    argv: list[str] | None = None
     error: str | None = None
     try:
         if os.name == "nt":
@@ -249,9 +278,11 @@ def live_daemon(pid: int, install: pathlib.Path | None) -> dict[str, Any]:
             finally:
                 ctypes.windll.kernel32.CloseHandle(process)
         else:
-            image = os.path.realpath(f"/proc/{int(pid)}/exe")
+            proc_dir = os.path.join(os.fspath(proc_root) if proc_root is not None else "/proc", str(int(pid)))
+            image = os.path.realpath(os.path.join(proc_dir, "exe"))
             if not os.path.isfile(image):
                 raise OSError("process image is unavailable")
+            argv = _read_proc_argv(proc_dir)
     except Exception:
         error = "image_unavailable"
     resolved = _path(image).resolve() if image else None
@@ -261,6 +292,7 @@ def live_daemon(pid: int, install: pathlib.Path | None) -> dict[str, Any]:
         "pid": int(pid),
         "image_path": str(resolved) if resolved else None,
         "image_sha256": file_sha256(resolved) if resolved and resolved.is_file() else None,
+        "argv": argv,
         "in_install": in_install,
         "error": error,
     }
