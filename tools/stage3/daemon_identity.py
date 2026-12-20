@@ -1,4 +1,4 @@
-"""Stage 3 daemon 行程身分的共用分類器（D-PR0；Stage 3 機制設計 r4 §2.③ ID-2）。
+"""Stage 3 daemon 行程身分的共用分類器（D-PR0；Stage 3 機制設計 r5 §2.③ ID-2、ID-2a）。
 
 A、B 兩包的 runtime 與 launcher 位元組相同，SHA 也相同（設計發現 5），只比 SHA 分不出行程是哪一包的哪個元件，
 所以分類一定要比 realpath 與 argv。本模組是唯一一份「行程實測分類」規則；之後 bridge（D-PR2b）、L2／L3（5B-3）、
@@ -14,14 +14,29 @@ blackbox 與 P-11（D-PR3）都只呼叫它，不得各自另寫一份。要改�
 它**不讀宣告的 implementation**（宣告守門屬 P-11 與 T3 的既有檢查），也**不知道啟動 prefix**（啟動入口守門只屬 P-11）。
 這兩項守門的向量對分類器而言輸入完全相同，結果仍會是 python（T-39a 明確斷言這一點）。
 
-規則（先看 ``entry[0]`` 指向哪個元件，只套用該元件的分支）：
+規則（先看 manifest 的 daemon 有沒有 ``entry``；有則看 ``entry[0]`` 指向哪個元件，只套用該元件的分支）：
 
-- ``entry[0]`` 指向 runtime → python 分支：``image_path`` 等於 ``realpath(<bundle>/<runtime.path>)`` 且 SHA 等於
+- 帶 ``entry``，``entry[0]`` 指向 runtime → python 分支：``image_path`` 等於 ``realpath(<bundle>/<runtime.path>)`` 且 SHA 等於
   ``runtime.sha256``；再比 ``argv[1:]`` 以 ``entry[1:]`` 開頭（結尾為 ``.py`` 的項目解析到 realpath 後比）；
-- ``entry[0]`` 指向 launcher → rust 分支：``image_path`` 等於 ``realpath(<bundle>/<launcher.path>)`` 且 SHA 等於
-  ``launcher.sha256``；不讀 argv，也不讀 runtime 欄位（Stage 3 退役形狀的 manifest 沒有 runtime，不算錯誤）；
-- 兩者皆非（或兩者同時指向）→ ``entry_unrecognized``；
+- 帶 ``entry``，``entry[0]`` 指向 launcher → rust 分支（Stage 1／2 的 B）：``image_path`` 等於
+  ``realpath(<bundle>/<launcher.path>)`` 且 SHA 等於 ``launcher.sha256``；不讀 argv，也不讀 runtime 欄位；
+- 帶 ``entry``，兩者皆非或兩者同時指向 → ``entry_unrecognized``；
+- **ID-2a 退役形狀**（Stage 3 的 B）：依契約 ``contracts/release_manifest.schema.json`` 的 stage ``"3"`` 分支，退役 manifest
+  的 daemon **沒有** ``entry``、``runtime``、``package``，只有 launcher，所以不能靠 ``entry[0]`` 選分支。判別條件缺一不可：
+  manifest 頂層 ``stage == "3"``（字串），``retirement`` 是物件且 ``python_daemon == "removed"``，且 daemon 沒有 ``entry`` 鍵、
+  沒有 ``runtime`` 鍵（看鍵是否存在，不看值的真假）。符合時走 rust 分支，比對對象為 launcher（路徑與 SHA 同上），不讀 argv；
+  launcher 欄位不合（缺漏、不是物件、``path`` 不是非空字串）→ ``entry_unrecognized``；``package`` 不在判別條件內；
+- **其他缺 ``entry`` 的情況一律 ``entry_unrecognized``**：非退役 manifest 拿掉 entry、有退役標記卻帶 runtime、stage 為 ``"3"``
+  但退役標記缺漏或值不對、帶標記但 stage 不是 ``"3"``。有退役標記（``stage`` 為 ``"3"`` 且 ``retirement.python_daemon`` 為
+  ``"removed"``）卻帶 ``entry`` 也是 ``entry_unrecognized``：即使 ``entry[0]`` 指向 launcher 也不得判 rust。沒有退役標記的
+  manifest 只能走 ID-2 原規則（帶 ``entry`` 且 ``entry[0]`` 指向 launcher）判 rust，缺 ``entry`` 到不了 rust；
+- 四個較嚴邊界（fail-closed）：``entry[0]`` 同時指向 runtime 與 launcher → ``entry_unrecognized``；manifest 形狀不合 →
+  ``entry_unrecognized``；宣告的 SHA 缺漏或不是字串 → ``sha_mismatch``（缺的是 SHA，不是 launcher 欄位不合）；python 分支
+  argv 為空串列 → ``argv_missing``；
 - 必要條件：``in_install is True`` 且 ``error is None``。
+
+已知差異（交 D-PR3）：argv 中相對路徑的 ``.py`` 項目，分類器不解析、判 ``argv_not_entry``（fail-closed）；現行 P-11 以檢查者的
+cwd 做 realpath。
 
 輸出 ``(implementation, reason)``：成功為 ``("python" | "rust", None)``；失敗為 ``(None, reason)``，``reason`` 是依
 ``REASON_ORDER`` 固定順序第一個不成立的檢查。缺 argv 或為 null 時 python 分支一定不成立（``argv_missing``，fail-closed），
@@ -106,16 +121,41 @@ def _component_path(daemon: Mapping[str, Any], key: str, bundle: str) -> tuple[s
     return _real(os.path.join(bundle, rel)), sha if isinstance(sha, str) else None
 
 
+def _is_retired_marker(manifest: Mapping[str, Any]) -> bool:
+    """ID-2a 的退役標記：``stage`` 是字串 ``"3"``，且 ``retirement`` 是物件、``python_daemon`` 為 ``"removed"``。"""
+    retirement = manifest.get("retirement")
+    return (
+        manifest.get("stage") == "3"
+        and isinstance(retirement, Mapping)
+        and retirement.get("python_daemon") == "removed"
+    )
+
+
 def _declared(manifest: Any, bundle_root: Any) -> _Declared | None:
-    """依 ``entry[0]`` 決定分支；無法判定（含 manifest 形狀不合）回 None，對應 ``entry_unrecognized``。"""
+    """決定分支；無法判定（含 manifest 形狀不合）回 None，對應 ``entry_unrecognized``。
+
+    退役形狀（ID-2a）沒有 ``entry``，直接走 rust 分支比對 launcher；其他一律依 ``entry[0]`` 選分支（ID-2）。
+    """
+    if not isinstance(manifest, Mapping):
+        return None
     try:
         bundle = os.path.realpath(os.fspath(bundle_root))
         daemon = manifest["components"]["daemon"]
-        entry = daemon["entry"]
     except (KeyError, TypeError, ValueError, OSError):
         return None
     if not isinstance(daemon, Mapping):
         return None
+    if _is_retired_marker(manifest):
+        # 有退役標記：不得帶 entry、runtime（鍵存在即算）；只看 launcher
+        if "entry" in daemon or "runtime" in daemon:
+            return None
+        found = _component_path(daemon, "launcher", bundle)
+        if found is None:
+            return None
+        return _Declared(RUST, found[0], found[1], [], bundle)
+    if "entry" not in daemon:
+        return None  # 非退役 manifest 缺 entry：到不了 rust
+    entry = daemon["entry"]
     if not isinstance(entry, (list, tuple)) or not entry or not all(isinstance(item, str) for item in entry):
         return None
     head = _real(os.path.join(bundle, entry[0]))
