@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -29,7 +30,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 # 確保能 import 本地 lib
 FUNC_TEST_DIR = pathlib.Path(__file__).resolve().parent
@@ -39,7 +40,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from lib.bridge_session import WireTail
-from lib.cli_client import cli_run
+from lib.cli_client import cli_call_tags, cli_run
 from lib.console_client import (
     ConsoleHandle,
     TelnetConsole,
@@ -94,6 +95,36 @@ TERMINAL_COMMAND_STATUSES: frozenset[str] = frozenset({
     "canceled",
     "interactive",
 })
+
+
+class PollSpec(NamedTuple):
+    """輪詢呼叫點的宣告（Stage 3 機制設計 r4 §2.② BR-F1／BR-F2）。
+
+    - `key`：呼叫點的固定名稱；`attempt`：本次是該呼叫點的第幾次嘗試（0 起算）；
+    - `until(response) -> bool`：依這一筆回應判定迴圈是否結束。真表示依這筆回應離開迴圈，之後 handler
+      判步驟成功或失敗都一樣算；因期限到而離開的迴圈不經過 `until`，這時沒有任何一列為 final。
+
+    `_step_*` 迴圈內的 `_cli` 一律帶 `poll=PollSpec(...)`，迴圈外的不得帶（T-21a 以 AST 守門）。
+    `_cli` 回傳 `(result, final)`，handler 只依回傳的 `final` 離開迴圈，不另外重算條件。
+    以 NamedTuple 定義（不用 dataclass）：測試以 `spec_from_file_location` 載入本檔而不登記 `sys.modules`，
+    dataclass 解析字串註記時會失敗。
+    """
+
+    key: str
+    attempt: int
+    until: Callable[[dict[str, Any]], bool]
+
+
+# `_exec_step` 的 parent_op_id 預設：沿用目前執行緒 op 脈絡的 parent_op_id（巢狀 repeat／assert_any 等）
+_INHERIT_PARENT: Any = object()
+
+
+def _submit_cmd_origin(result: Any) -> str | None:
+    """`op_kind=submit` 列的 `cmd_origin`：回應為物件、`ok` 為真且 `cmd_id` 為非空字串時取該值，否則 None。"""
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return None
+    cmd_id = result.get("cmd_id")
+    return cmd_id if isinstance(cmd_id, str) and cmd_id else None
 
 
 def parse_input_raw(value: str) -> bytes:
@@ -376,6 +407,8 @@ class TestRunner:
         # harness 關閉失敗（證據完整性不明）與關閉階段的診斷；寫入該案結果，不改寫案例本身的判定訊息。
         self._harness_stop_failure: str | None = None
         self._harness_diagnostics: list[dict[str, Any]] = []
+        # 執行緒區域的 op 脈絡（BR-F1）：_exec_step 設定，_cli 讀取後寫進 cli.ndjson；parallel 子執行緒各自一份
+        self._op_local = threading.local()
 
     def run(self) -> tuple[bool, str]:
         """執行測試，回傳 (通過, 訊息)。"""
@@ -683,22 +716,99 @@ class TestRunner:
             return
         from realhw.deployed_content import live_daemon
 
-        response = self._cli(["daemon", "status"], timeout=5.0)
+        # 前導呼叫不屬於任何步驟，cli.ndjson 列以 op_id `__preamble__` 標記（BR-F1）
+        with self._op_scope(op_id="__preamble__", parent_op_id=None, step_index=None, action=None):
+            response = self._cli(["daemon", "status"], timeout=5.0)
         pid = response.get("pid")
         if type(pid) is int:
             install = self._deployed_start.get("install_dir")
             self._live_daemon.append(live_daemon(pid, pathlib.Path(install) if install else None))
 
-    def _cli(self, argv: list[str], *, timeout: float = 10.0) -> dict[str, Any]:
+    # -- op 脈絡（Stage 3 機制設計 r4 §2.② BR-F1）--
+
+    def _op_context(self) -> dict[str, Any]:
+        """目前執行緒的 op 脈絡（op_id、parent_op_id、step_index、action）；不在任何 op 內時為空 dict。"""
+        return dict(getattr(self._op_local, "context", None) or {})
+
+    @contextlib.contextmanager
+    def _op_scope(self, *, op_id: str, parent_op_id: str | None, step_index: int | None, action: str | None):
+        """在目前執行緒設定 op 脈絡，結束時還原外層脈絡（巢狀 repeat、assert_any 等在同一執行緒內）。"""
+        previous = getattr(self._op_local, "context", None)
+        self._op_local.context = {
+            "op_id": op_id,
+            "parent_op_id": parent_op_id,
+            "step_index": step_index,
+            "action": action,
+        }
+        try:
+            yield
+        finally:
+            self._op_local.context = previous
+
+    def _cli(
+        self,
+        argv: list[str],
+        *,
+        timeout: float = 10.0,
+        argv_template: list[Any] | None = None,
+        poll: PollSpec | None = None,
+    ) -> Any:
+        """呼叫 CLI 並在 cli.ndjson 落盤一列（BR-F1）。
+
+        - 呼叫前的欄位（op 脈絡、op_kind、cmd_ref、poll.key／attempt、argv_template）經 `tags` 交給 `cli_run`；
+          `argv_template` 是 `_expand` 代入前的模板，呼叫端沒有模板時等於 argv（BR-N1）。
+        - 回應衍生的 `cmd_origin`（只有 op_kind=submit）與 `poll.final` 由 `annotate` 在落盤前併入同一列。
+        - 不帶 `poll` 時回傳回應 dict；帶 `poll` 時回傳 `(result, final)`，`final` 與落盤列的 `poll.final` 相同：
+          只有本函式的 `annotate` 實際判定過才可能為真，`annotate` 未被呼叫或失敗時為假。
+        - `until` 本身拋出的例外在該列落盤後原樣拋回 handler，與改動前 handler 讀回應時拋出的例外相同。
+        """
         assert self.harness is not None
         socket_path = getattr(self.harness, "endpoint", None) or getattr(self.harness, "socket_path", "")
-        return cli_run(
+        context = self._op_context()
+        tags = cli_call_tags(
+            argv,
+            op_id=context.get("op_id"),
+            parent_op_id=context.get("parent_op_id"),
+            step_index=context.get("step_index"),
+            action=context.get("action"),
+            poll=None if poll is None else {"key": poll.key, "attempt": poll.attempt},
+            argv_template=argv_template,
+        )
+        op_kind = tags["op_kind"]
+        decided: dict[str, bool] = {}
+        failures: list[Exception] = []
+
+        def annotate(result: dict[str, Any]) -> dict[str, Any]:
+            fields: dict[str, Any] = {}
+            try:
+                if op_kind == "submit":
+                    fields["cmd_origin"] = _submit_cmd_origin(result)
+                if poll is not None:
+                    final = poll.until(result)
+                    if type(final) is not bool:
+                        raise TypeError(f"PollSpec({poll.key}).until 須回傳 bool，實際為 {type(final).__name__}")
+                    fields["poll"] = {"final": final}
+            except Exception as exc:
+                failures.append(exc)
+                raise
+            if poll is not None:
+                decided["final"] = fields["poll"]["final"]
+            return fields
+
+        result = cli_run(
             argv,
             socket_path=socket_path,
             env=self.harness.env,
             timeout=timeout,
             log_path=self.run_dir / "cli.ndjson",
+            tags=tags,
+            annotate=annotate,
         )
+        if failures:
+            raise failures[0]
+        if poll is None:
+            return result
+        return result, decided.get("final", False)
 
     def _bridge_snapshot(self, *, settle: bool) -> dict[str, Any] | None:
         if self.harness is None or getattr(self.harness, "bridge", None) is None:
@@ -1131,8 +1241,15 @@ class TestRunner:
 
     # -- 步驟分派 --
 
-    def _exec_step(self, step: dict[str, Any], step_idx: int) -> None:
+    def _exec_step(self, step: dict[str, Any], step_idx: int, *, parent_op_id: Any = _INHERIT_PARENT) -> None:
+        """執行一個步驟。
+
+        `parent_op_id`：parallel 子步驟由 `_step_parallel` 直接傳入該 parallel 步驟的 op_id；其他呼叫沿用
+        目前執行緒 op 脈絡的 parent_op_id（頂層為 None）。handler 執行期間以執行緒區域設定本步驟的 op 脈絡。
+        """
         action = step.get("action", "")
+        if parent_op_id is _INHERIT_PARENT:
+            parent_op_id = self._op_context().get("parent_op_id")
         self._log(f"步驟 {step_idx}: {action}")
 
         applicable = step.get("platforms")
@@ -1220,7 +1337,8 @@ class TestRunner:
                 snapshot=snapshot,
             )
         try:
-            response = handler(step, step_idx)
+            with self._op_scope(op_id=op_id, parent_op_id=parent_op_id, step_index=step_idx, action=str(action)):
+                response = handler(step, step_idx)
             if str(action).startswith("assert_"):
                 self._assert_steps_passed += 1
         except Exception as exc:
@@ -1532,21 +1650,38 @@ class TestRunner:
         if cmd_id:
             deadline = time.monotonic() + timeout_s
             last_status = None
-            while True:
-                res = self._cli(["cmd", "status", "--cmd-id", cmd_id])
+            # cmd_id 來自 save_as 變數，模板記成 `{<from>.cmd_id}`，不寫執行期的值（BR-N1）
+            status_template = ["cmd", "status", "--cmd-id", "{" + str(step.get("from", "")) + ".cmd_id}"]
+
+            def _resolved(res: dict[str, Any]) -> bool:
+                # 依這筆回應離開迴圈：查詢失敗／缺 command.status、終態、未知狀態；只有 accepted／running 繼續輪詢
                 cmd_info = res.get("command") or {}
                 if not res.get("ok") or "status" not in cmd_info:
-                    raise StepError(f"assert_command_resolved: cmd status 回應缺少 command.status: {res}")
-                status = cmd_info.get("status")
-                last_status = status
-                if status in TERMINAL_COMMAND_STATUSES:
-                    break
-                if status in ("accepted", "running"):
-                    if time.monotonic() >= deadline:
-                        raise StepError(f"assert_command_resolved: 命令 {cmd_id} 逾時 ({timeout_s}s) 未到達終態，最後狀態: {status}")
-                    time.sleep(0.05)
-                else:
+                    return True
+                return cmd_info.get("status") not in ("accepted", "running")
+
+            attempt = 0
+            while True:
+                res, final = self._cli(
+                    ["cmd", "status", "--cmd-id", cmd_id],
+                    argv_template=status_template,
+                    poll=PollSpec("assert_command_resolved", attempt, _resolved),
+                )
+                attempt += 1
+                cmd_info = res.get("command") or {}
+                if final:
+                    if not res.get("ok") or "status" not in cmd_info:
+                        raise StepError(f"assert_command_resolved: cmd status 回應缺少 command.status: {res}")
+                    status = cmd_info.get("status")
+                    last_status = status
+                    if status in TERMINAL_COMMAND_STATUSES:
+                        break
                     raise StepError(f"assert_command_resolved: 未知 command 狀態: {status!r}")
+                status = cmd_info.get("status") if isinstance(cmd_info, dict) else None
+                last_status = status
+                if time.monotonic() >= deadline:
+                    raise StepError(f"assert_command_resolved: 命令 {cmd_id} 逾時 ({timeout_s}s) 未到達終態，最後狀態: {status}")
+                time.sleep(0.05)
             count = self._count_wire_occurrences(payload_bytes, observation="serial_read")
             if count > 1:
                 raise StepError(f"assert_command_resolved: 被接受命令 payload 出現 {count} 次 (超過 1 次)")
@@ -2246,7 +2381,8 @@ class TestRunner:
         return {"ok": True, "save_as": save_as, **summary}
 
     def _step_wait_cli_until(self, step: dict[str, Any], idx: int) -> dict[str, Any]:
-        argv = self._expand(step.get("argv") or [])
+        argv_template = step.get("argv") or []
+        argv = self._expand(argv_template)
         if not isinstance(argv, list) or not argv:
             raise StepError(f"步驟 {idx}: wait_cli_until 缺少 argv")
         json_path = str(self._expand(step.get("json_path", "")))
@@ -2266,10 +2402,22 @@ class TestRunner:
         deadline = time.monotonic() + timeout_s
         last: dict[str, Any] = {}
         value: Any = None
+
+        def _matched(res: dict[str, Any]) -> bool:
+            found = scenario_actions.json_path_get(res, json_path)
+            return not scenario_actions.is_missing(found) and found in accepted
+
+        attempt = 0
         while True:
-            last = self._cli([str(a) for a in argv], timeout=cli_timeout)
-            value = scenario_actions.json_path_get(last, json_path)
-            if not scenario_actions.is_missing(value) and value in accepted:
+            last, final = self._cli(
+                [str(a) for a in argv],
+                timeout=cli_timeout,
+                argv_template=argv_template,
+                poll=PollSpec("wait_cli_until", attempt, _matched),
+            )
+            attempt += 1
+            value = scenario_actions.json_path_get(last, json_path)  # 只供逾時訊息顯示最後值
+            if final:
                 save_as = step.get("save_as")
                 if save_as:
                     self.variables[str(save_as)] = last
@@ -2291,22 +2439,27 @@ class TestRunner:
         selector = step.get("selector", "COM0")
         deadline = time.monotonic() + timeout_s
         last: dict[str, Any] = {}
+
+        def _ready(res: dict[str, Any]) -> bool:
+            return any(s.get("com") == selector and s.get("state") == "READY" for s in res.get("sessions") or [])
+
+        attempt = 0
         while time.monotonic() < deadline:
-            last = self._cli(["session", "list"], timeout=5.0)
-            sessions = last.get("sessions") or []
-            for s in sessions:
-                if s.get("com") == selector and s.get("state") == "READY":
-                    self._log(f"Session {selector} READY")
-                    return last
+            last, final = self._cli(["session", "list"], timeout=5.0, poll=PollSpec("wait_ready", attempt, _ready))
+            attempt += 1
+            if final:
+                self._log(f"Session {selector} READY")
+                return last
             time.sleep(0.3)
         raise StepError(f"步驟 {idx}: wait_ready 逾時 ({timeout_s}s)，最後回應: {last}")
 
     def _step_cli(self, step: dict[str, Any], idx: int) -> dict[str, Any]:
         assert self.harness is not None
-        argv = self._expand(step.get("argv", []))
+        argv_template = step.get("argv", [])
+        argv = self._expand(argv_template)
         self._require_resolved(argv, idx, "cli argv")
         timeout = step.get("timeout", 10.0)
-        resp = self._cli(argv, timeout=timeout)
+        resp = self._cli(argv, timeout=timeout, argv_template=argv_template)
         self._log(f"CLI 回應: ok={resp.get('ok')}")
 
         # 儲存變數（save_as 可含 `{repeat.index}` 等參照，逐次另存）
@@ -2330,12 +2483,24 @@ class TestRunner:
         self._require_resolved(cmd_id, idx, "wait_command_done cmd_id")
         timeout_s = step.get("timeout_s", 10.0)
         deadline = time.monotonic() + timeout_s
+        status_template = ["cmd", "status", "--cmd-id", step.get("cmd_id", "")]
+
+        def _done(res: dict[str, Any]) -> bool:
+            # done／error／canceled 都是正常終態（error 不是步驟失敗）
+            return (res.get("command") or {}).get("status") in {"done", "error", "canceled"}
+
+        attempt = 0
         while time.monotonic() < deadline:
-            st = self._cli(["cmd", "status", "--cmd-id", cmd_id], timeout=5.0)
-            command = st.get("command") or {}
-            status = command.get("status")
-            if status in {"done", "error", "canceled"}:
-                self._log(f"命令 {cmd_id} 完成: {status}")
+            st, final = self._cli(
+                ["cmd", "status", "--cmd-id", cmd_id],
+                timeout=5.0,
+                argv_template=status_template,
+                poll=PollSpec("wait_command_done", attempt, _done),
+            )
+            attempt += 1
+            if final:
+                command = st.get("command") or {}
+                self._log(f"命令 {cmd_id} 完成: {command.get('status')}")
                 return st
             time.sleep(0.2)
         raise StepError(f"步驟 {idx}: wait_command_done 逾時 ({timeout_s}s)，cmd_id={cmd_id}")
@@ -2344,10 +2509,12 @@ class TestRunner:
         sub_steps = step.get("steps", [])
         errors: list[str] = []
         lock = threading.Lock()
+        # 子執行緒的 op 脈絡從空開始；parent_op_id 直接取本 parallel 步驟的 op_id（BR-F1，不由 step_index 推算）
+        parallel_op_id = self._op_context().get("op_id")
 
         def _run_sub(sub: dict[str, Any], sub_idx: int) -> None:
             try:
-                self._exec_step(sub, step_idx=idx * 100 + sub_idx)
+                self._exec_step(sub, step_idx=idx * 100 + sub_idx, parent_op_id=parallel_op_id)
             except Exception as exc:
                 with lock:
                     errors.append(f"{type(exc).__name__}: {exc}")
@@ -2386,14 +2553,26 @@ class TestRunner:
             telnet = TelnetConsole(endpoint)
             deadline = time.monotonic() + 3.0
             client_id = ""
-            while time.monotonic() < deadline:
-                listed = self._cli(["session", "console-list", "--selector", selector])
-                for row in listed.get("consoles", []):
+
+            def _new_client_id(res: dict[str, Any]) -> str:
+                for row in res.get("consoles", []):
                     value = row.get("client_id")
                     if value and str(value) not in existing_ids:
-                        client_id = str(value)
-                        break
-                if client_id:
+                        return str(value)
+                return ""
+
+            def _listed(res: dict[str, Any]) -> bool:
+                return _new_client_id(res) != ""
+
+            attempt = 0
+            while time.monotonic() < deadline:
+                listed, final = self._cli(
+                    ["session", "console-list", "--selector", selector],
+                    poll=PollSpec("attach_console.console_list", attempt, _listed),
+                )
+                attempt += 1
+                if final:
+                    client_id = _new_client_id(listed)
                     break
                 time.sleep(0.05)
             if not client_id:
@@ -2469,7 +2648,10 @@ class TestRunner:
         console_id = self._expand(step.get("console_id", ""))
         selector = step.get("selector", "COM0")
         handle = self.console_handles.pop(console_id, None)
-        resp = self._cli(["session", "console-detach", "--selector", selector, "--client-id", console_id])
+        resp = self._cli(
+            ["session", "console-detach", "--selector", selector, "--client-id", console_id],
+            argv_template=["session", "console-detach", "--selector", selector, "--client-id", step.get("console_id", "")],
+        )
         if handle is not None:
             handle.close_fd()
         if not resp.get("ok"):
@@ -2628,19 +2810,29 @@ class TestRunner:
         timeout_s = float(step.get("timeout_s", 15.0))
         deadline = time.monotonic() + timeout_s
         last: dict[str, Any] = {}
+
+        def _session_matches(session: dict[str, Any]) -> bool:
+            if session.get("com") != selector:
+                return False
+            if accepted and session.get("state") not in accepted:
+                return False
+            if field is not None:
+                val = session.get(field)
+                if expected_val is None and val is not None:
+                    return False
+                if expected_val is not None and val != expected_val:
+                    return False
+            return True
+
+        def _reached(res: dict[str, Any]) -> bool:
+            return any(_session_matches(session) for session in res.get("sessions") or [])
+
+        attempt = 0
         while time.monotonic() < deadline:
-            last = self._cli(["session", "list"], timeout=5.0)
-            for session in last.get("sessions") or []:
-                if session.get("com") == selector:
-                    if accepted and session.get("state") not in accepted:
-                        continue
-                    if field is not None:
-                        val = session.get(field)
-                        if expected_val is None and val is not None:
-                            continue
-                        if expected_val is not None and val != expected_val:
-                            continue
-                    return last
+            last, final = self._cli(["session", "list"], timeout=5.0, poll=PollSpec("wait_state", attempt, _reached))
+            attempt += 1
+            if final:
+                return last
             time.sleep(0.3)
         raise StepError(f"步驟 {idx}: wait_state 逾時 ({timeout_s}s)，期望 state={accepted}, field={field}:{expected_val}，最後回應：{last}")
 
