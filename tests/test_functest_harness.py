@@ -1384,6 +1384,38 @@ def _only_row(rows: list[dict[str, Any]], argv: list[str]) -> dict[str, Any]:
     return matched[0]
 
 
+def _assert_annotate_raises_rows(res: Any, sabotaged: list[list[str]]) -> None:
+    """T-19a annotate_raises 的落盤判定。
+
+    第 1 次 status 回應已是 `done`，但 annotate 拋例外，落盤為 `poll.final=False`；handler 依回傳的 final
+    離開迴圈、不另算條件（BR-F1），所以必須再查一次，第 2 次才標 final 並正常完成。
+    舊有「看 command.status 就離開」而忽略 final 的實作只會查 1 次，在此轉紅。
+    """
+    assert len(sabotaged) == 2, sabotaged
+    submit_row = _only_row(res.rows, _T19A_SUBMIT)
+    assert submit_row.get("annotate_error"), submit_row
+    assert submit_row["op_kind"] == "submit", submit_row
+    assert "cmd_origin" in submit_row and submit_row["cmd_origin"] is None, submit_row
+
+    status_rows = [row for row in res.rows if _row_cli_argv(row)[:2] == ["cmd", "status"]]
+    assert len(status_rows) == 2, f"annotate 失敗的那筆 final 為假，handler 應再查一次：{res.rows}"
+    first, second = status_rows
+    assert first.get("annotate_error"), first
+    assert "annotate_error" not in second, second
+    for row in status_rows:
+        assert row["op_kind"] == "status" and row.get("cmd_ref") == "c-ann-1", row
+        assert "cmd_origin" not in row, row
+        assert isinstance(row.get("poll"), dict), row
+    assert len({row["poll"].get("key") for row in status_rows}) == 1, status_rows
+    assert [row["poll"].get("attempt") for row in status_rows] == [0, 1], status_rows
+    assert [row["poll"].get("final") for row in status_rows] == [False, True], status_rows
+
+    # 只有被注入的兩筆帶 annotate_error；其餘列（前導、收尾、第 2 次 status）沒有這個欄位
+    flagged = [_row_cli_argv(row) for row in res.rows if "annotate_error" in row]
+    assert flagged == [_T19A_SUBMIT, ["cmd", "status", "--cmd-id", "c-ann-1"]], flagged
+    assert res.verdict == "PASS", (res.verdict, res.message)
+
+
 @pytest.mark.memory_only
 @pytest.mark.parametrize(
     "scenario",
@@ -1518,17 +1550,7 @@ def test_cli_rows_carry_cmd_lineage(tmp_path, monkeypatch, scenario):
             assert "cmd_origin" not in row, row
         assert [row.get("cmd_ref") for row in status_rows] == ["c-w-1", "c-w-2"], status_rows
     elif scenario == "annotate_raises":
-        assert len(sabotaged) == 2, sabotaged
-        submit_row = _only_row(res.rows, _T19A_SUBMIT)
-        assert submit_row.get("annotate_error"), submit_row
-        assert submit_row["op_kind"] == "submit", submit_row
-        assert "cmd_origin" in submit_row and submit_row["cmd_origin"] is None, submit_row
-        status_rows = [row for row in res.rows if _row_cli_argv(row)[:2] == ["cmd", "status"]]
-        assert status_rows, res.rows
-        first = status_rows[0]
-        assert first.get("annotate_error"), first
-        assert first["op_kind"] == "status" and first.get("cmd_ref") == "c-ann-1", first
-        assert isinstance(first.get("poll"), dict) and first["poll"].get("final") is False, first
+        _assert_annotate_raises_rows(res, sabotaged)
 
 
 _P42_POLL_HANDLERS = (
