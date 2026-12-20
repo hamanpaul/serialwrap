@@ -1,7 +1,11 @@
 """Stage 3 D-PR0：A 側身分基礎（共用分類器與量測 argv）的紅燈測試。
 
-出處：Stage 3 機制設計 r4 §3 情況表 T-33、T-34、T-39a；規則見 §2.③ ID-1（量測列加 argv、不升
-``deployed-content.v1``）與 ID-2（共用分類器、``live_daemon`` 的 ``proc_root``）。
+出處：Stage 3 機制設計 r5 §3 情況表 T-33、T-33a、T-34、T-39a；規則見 §2.③ ID-1（量測列加 argv、不升
+``deployed-content.v1``）、ID-2（共用分類器、``live_daemon`` 的 ``proc_root``）與 ID-2a（Stage 3 退役形狀與邊界）。
+
+ID-2a（r5）：真實 Stage 3 退役 B 的 manifest 依 ``contracts/release_manifest.schema.json`` 的 stage ``"3"`` 分支沒有
+``entry``、``runtime``、``package``，只有 launcher；T-33 的 ``b_retired`` 與 T-33a 用契約 schema 驗證過的 manifest 證明
+分類器認得這個形狀，也證明從非退役 manifest 到不了 rust。
 
 被測物（本輪都尚不存在，測試各自在函式內取用，所以每個節點各自失敗、不會讓整個檔收集失敗）：
 
@@ -18,8 +22,10 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib
+import json
 import os
 import pathlib
 import subprocess
@@ -27,9 +33,13 @@ import sys
 import time
 from typing import Any
 
+import jsonschema
 import pytest
 
+import stage3_fakes as fakes
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCHEMA_PATH = REPO_ROOT / "contracts" / "release_manifest.schema.json"
 
 # 分類器與量測函式都尚未實作：一律在測試函式內取用，缺功能時由該測試自己失敗。
 
@@ -66,21 +76,20 @@ def _real(path: pathlib.Path) -> pathlib.Path:
     return pathlib.Path(os.path.realpath(path))
 
 
-def _write_pack(root: pathlib.Path, *, implementation: str, entry: list[str], with_runtime: bool) -> tuple[dict[str, Any], pathlib.Path]:
-    """寫出一個合成 bundle，回傳 (release manifest 的 dict, 已解析的 bundle 根目錄)。"""
+def _write_pack(root: pathlib.Path, *, implementation: str, entry: list[str]) -> tuple[dict[str, Any], pathlib.Path]:
+    """寫出一個合成 bundle（Stage 1／2 形狀，帶 runtime），回傳 (release manifest 的 dict, 已解析的 bundle 根目錄)。"""
     root.mkdir(parents=True, exist_ok=True)
     (root / "bin").mkdir(exist_ok=True)
     (root / LAUNCHER_REL).write_bytes(LAUNCHER_BYTES)
+    (root / "py" / "bin").mkdir(parents=True, exist_ok=True)
+    (root / RUNTIME_REL).write_bytes(RUNTIME_BYTES)
+    (root / SCRIPT_REL).write_bytes(SCRIPT_BYTES)
     daemon: dict[str, Any] = {
         "implementation": implementation,
         "entry": list(entry),
         "launcher": {"path": LAUNCHER_REL, "sha256": LAUNCHER_SHA},
+        "runtime": {"path": RUNTIME_REL, "python_version": "3.12.0", "sha256": RUNTIME_SHA},
     }
-    if with_runtime:
-        (root / "py" / "bin").mkdir(parents=True, exist_ok=True)
-        (root / RUNTIME_REL).write_bytes(RUNTIME_BYTES)
-        (root / SCRIPT_REL).write_bytes(SCRIPT_BYTES)
-        daemon["runtime"] = {"path": RUNTIME_REL, "python_version": "3.12.0", "sha256": RUNTIME_SHA}
     return {"components": {"daemon": daemon}}, _real(root)
 
 
@@ -102,6 +111,49 @@ def _measurement(
     }
 
 
+# ---------------------------------------------------------------- 契約 schema 守門與真實退役形狀（ID-2a）
+
+
+def _contract_errors(manifest: Any) -> list[str]:
+    """以 ``contracts/release_manifest.schema.json`` 驗證 manifest，回傳排序後的錯誤訊息；空串列代表契約允許此形狀。"""
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    return sorted(error.message for error in jsonschema.Draft202012Validator(schema).iter_errors(manifest))
+
+
+def _assert_contract_valid(manifest: Any, label: str) -> None:
+    errors = _contract_errors(manifest)
+    assert not errors, f"{label}：manifest 必須通過契約 schema，卻有 {len(errors)} 個錯誤：{errors[:3]}"
+
+
+def _assert_contract_invalid(manifest: Any, label: str) -> None:
+    assert _contract_errors(manifest), f"{label}：manifest 必須被契約 schema 拒收（證明是契約不允許的形狀），卻驗證通過"
+
+
+def _contract_pack(root: pathlib.Path, *, stage: str) -> tuple[dict[str, Any], pathlib.Path]:
+    """以 ``stage3_fakes.make_bundle`` 建出契約允許的 bundle，回傳 (release manifest, 已解析的 bundle 根目錄)。
+
+    ``stage="3"`` 為真實的 Stage 3 退役形狀（有 ``retirement``，daemon 只有 implementation、version、git_revision、
+    launcher）；``stage="2"`` 為 Stage 1／2 形狀（帶 ``entry``、``runtime``、``package``，entry 指向 launcher）。
+    建出後立即驗證契約 schema，所以之後各向量都是從「契約允許的形狀」只改一處衍生而來。
+    """
+    bundle = fakes.make_bundle(root, stage=stage)
+    manifest = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+    _assert_contract_valid(manifest, f"make_bundle(stage={stage!r})")
+    return manifest, _real(bundle)
+
+
+def _derive(base: dict[str, Any], mutate: Any) -> dict[str, Any]:
+    """深拷貝後只改一處（``mutate`` 就地修改拷貝）；``base`` 在 ``_contract_pack`` 已驗證為契約允許。"""
+    derived = copy.deepcopy(base)
+    mutate(derived)
+    return derived
+
+
+def _launcher_of(manifest: dict[str, Any], root: pathlib.Path) -> pathlib.Path:
+    return _real(root / manifest["components"]["daemon"]["launcher"]["path"])
+
+
 T33_CASES = [
     "a_runtime_entry",
     "a_launcher",
@@ -110,10 +162,10 @@ T33_CASES = [
     "a_error",
     "b_launcher",
     "b_runtime",
-    "b_stage3_no_runtime",
+    "b_retired",
 ]
 
-# (implementation, reason)：只有 a_runtime_entry 判 python，b_launcher 與 b_stage3_no_runtime 判 rust，
+# (implementation, reason)：只有 a_runtime_entry 判 python，b_launcher 與 b_retired 判 rust，
 # 其餘一律 None；reason 依 ID-2 的固定順序取第一個不成立的檢查。
 T33_EXPECTED: dict[str, tuple[str | None, str | None]] = {
     "a_runtime_entry": ("python", None),
@@ -123,7 +175,7 @@ T33_EXPECTED: dict[str, tuple[str | None, str | None]] = {
     "a_error": (None, "measure_error"),
     "b_launcher": ("rust", None),
     "b_runtime": (None, "image_not_entry"),
-    "b_stage3_no_runtime": ("rust", None),
+    "b_retired": ("rust", None),
 }
 
 
@@ -132,8 +184,8 @@ T33_EXPECTED: dict[str, tuple[str | None, str | None]] = {
 @pytest.mark.parametrize("case", T33_CASES)
 def test_classify(tmp_path: pathlib.Path, case: str) -> None:
     """T-33：合成量測與 manifest，A、B 兩包 SHA 相同；分類器只依 entry 指向的元件、realpath 與 argv 判定。"""
-    a_manifest, a_root = _write_pack(tmp_path / "pack-a", implementation="python", entry=A_ENTRY, with_runtime=True)
-    b_manifest, b_root = _write_pack(tmp_path / "pack-b", implementation="rust", entry=B_ENTRY, with_runtime=True)
+    a_manifest, a_root = _write_pack(tmp_path / "pack-a", implementation="python", entry=A_ENTRY)
+    b_manifest, b_root = _write_pack(tmp_path / "pack-b", implementation="rust", entry=B_ENTRY)
     # 前提自檢：兩包各檔位元組相同（SHA 相同）、位置不同；只比 SHA 分不出是哪一包
     assert a_root != b_root
     for rel in (LAUNCHER_REL, RUNTIME_REL, SCRIPT_REL):
@@ -180,18 +232,209 @@ def test_classify(tmp_path: pathlib.Path, case: str) -> None:
             _real(b_root / RUNTIME_REL), [str(b_root / RUNTIME_REL), "-I", "-B", str(_real(b_root / SCRIPT_REL))]
         )
     else:
-        assert case == "b_stage3_no_runtime"
-        # Stage 3 退役形狀：manifest 沒有 runtime，分類器只走 rust 分支、不讀 runtime 欄位，不算錯誤
-        retired_manifest, retired_root = _write_pack(
-            tmp_path / "pack-b-retired", implementation="rust", entry=B_ENTRY, with_runtime=False
-        )
-        assert "runtime" not in retired_manifest["components"]["daemon"]
-        manifest, root = retired_manifest, retired_root
-        measurement = _measurement(_real(retired_root / LAUNCHER_REL), [str(retired_root / LAUNCHER_REL)])
+        assert case == "b_retired"
+        # 真實 Stage 3 退役形狀：契約 schema 的 stage "3" 分支，daemon 沒有 entry、runtime、package，只有 launcher
+        manifest, root = _contract_pack(tmp_path / "pack-b-retired", stage="3")
+        daemon = manifest["components"]["daemon"]
+        assert set(daemon) == {"implementation", "version", "git_revision", "launcher"}
+        assert manifest["stage"] == "3" and manifest["retirement"] == {"python_daemon": "removed"}
+        launcher = _launcher_of(manifest, root)
+        measurement = _measurement(launcher, [str(launcher)])
+        # 退役形狀走 rust 分支，不讀 argv：缺漏、空串列、不相符都不影響結果
+        for argv in (None, [], [str(tmp_path / "elsewhere" / "other")]):
+            assert _classify(_measurement(launcher, argv), manifest, root) == ("rust", None), f"argv={argv!r}"
 
     implementation, reason = _classify(measurement, manifest, root)
     expected_impl, expected_reason = T33_EXPECTED[case]
     assert (implementation, reason) == (expected_impl, expected_reason), case
+
+
+# ---------------------------------------------------------------- T-33a：ID-2a 退役形狀與邊界
+
+T33A_CASES = [
+    "b_retired_sha_mismatch",
+    "b_retired_cli_image",
+    "b_retired_measure_error",
+    "retired_with_entry",
+    "retired_with_runtime",
+    "retired_marker_missing",
+    "no_entry_not_retired",
+    "entry_hits_both",
+    "manifest_malformed",
+    "declared_sha_missing",
+    "argv_empty",
+]
+
+# 全部 implementation 為 None；reason 依 ID-2 的固定順序（ID-2a 的四個較嚴邊界與退役形狀的判別都落在這裡）
+T33A_EXPECTED_REASON = {
+    "b_retired_sha_mismatch": "sha_mismatch",
+    "b_retired_cli_image": "image_not_entry",
+    "b_retired_measure_error": "measure_error",
+    "retired_with_entry": "entry_unrecognized",
+    "retired_with_runtime": "entry_unrecognized",
+    "retired_marker_missing": "entry_unrecognized",
+    "no_entry_not_retired": "entry_unrecognized",
+    "entry_hits_both": "entry_unrecognized",
+    "manifest_malformed": "entry_unrecognized",
+    "declared_sha_missing": "sha_mismatch",
+    "argv_empty": "argv_missing",
+}
+
+# schema 守門：這些列的 manifest 必須通過契約 schema（證明向量是契約允許的形狀）
+T33A_SCHEMA_VALID = frozenset({"b_retired_sha_mismatch", "b_retired_cli_image", "b_retired_measure_error"})
+# 這些列的 manifest 必須被契約 schema 拒收（證明它們是契約不允許的形狀，分類器仍 fail-closed）
+T33A_SCHEMA_INVALID = frozenset({"retired_with_entry", "retired_with_runtime", "no_entry_not_retired"})
+
+# 一個向量：(標籤, manifest, 量測, bundle 根目錄)
+Vector = tuple[str, Any, dict[str, Any], pathlib.Path]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", T33A_CASES)
+def test_classify_retired_and_edges(tmp_path: pathlib.Path, case: str) -> None:
+    """T-33a：真實 Stage 3 退役形狀的量測分類，以及 ID-2a 寫定的 fail-closed 邊界。
+
+    退役形狀的 manifest 與所有「必須被契約拒收」的 manifest 都經 ``contracts/release_manifest.schema.json`` 驗證：
+    每個 manifest 都是從契約允許的 base 只改一處衍生而來。凡預期 ``entry_unrecognized`` 的列，量測都給「launcher 的
+    realpath、SHA 相符」，也就是若分類器誤把該 manifest 當成可走 rust，結果會是 ``("rust", None)``。
+    """
+    retired, root = _contract_pack(tmp_path / "retired", stage="3")
+    launcher = _launcher_of(retired, root)
+    at_launcher = _measurement(launcher, [str(launcher)])
+    vectors: list[Vector] = []
+
+    if case == "b_retired_sha_mismatch":
+        # manifest 不動，只改寫 launcher 位元組：路徑相符、實測 SHA 與宣告不符
+        launcher.write_bytes(launcher.read_bytes() + "# 位元組與宣告不同\n".encode("utf-8"))
+        vectors.append(("launcher_bytes_changed", retired, _measurement(launcher, [str(launcher)]), root))
+    elif case == "b_retired_cli_image":
+        # 行程是同一包的 CLI（in_install 為真、無 error），不是 launcher
+        cli = _real(root / retired["components"]["cli"]["path"])
+        vectors.append(("cli_image", retired, _measurement(cli, [str(cli)]), root))
+    elif case == "b_retired_measure_error":
+        vectors.append(("measure_error", retired, _measurement(None, None, in_install=False, error="image_unavailable"), root))
+    elif case == "retired_with_entry":
+        # 有退役標記卻帶 entry：即使 entry[0] 指向 launcher（舊規則會判 rust），或 entry 為空串列（鍵存在即算帶 entry）
+        for label, entry in (("entry_to_launcher", [retired["components"]["daemon"]["launcher"]["path"]]), ("entry_empty", [])):
+            vectors.append((label, _derive(retired, lambda m, e=entry: m["components"]["daemon"].__setitem__("entry", e)), at_launcher, root))
+    elif case == "retired_with_runtime":
+        runtime = {"path": RUNTIME_REL, "python_version": "3.12.0", "sha256": RUNTIME_SHA}
+        for label, value in (("runtime_full", runtime), ("runtime_empty", {})):
+            vectors.append((label, _derive(retired, lambda m, v=value: m["components"]["daemon"].__setitem__("runtime", v)), at_launcher, root))
+    elif case == "retired_marker_missing":
+        # 退役判別缺一不可：標記缺漏、值不對、不是物件、stage 不是字串 "3"（含帶標記但 stage 為 "2"）
+        vectors += [
+            ("retirement_absent", _derive(retired, lambda m: m.pop("retirement")), at_launcher, root),
+            ("retirement_value_wrong", _derive(retired, lambda m: m.__setitem__("retirement", {"python_daemon": "kept"})), at_launcher, root),
+            ("retirement_not_object", _derive(retired, lambda m: m.__setitem__("retirement", "removed")), at_launcher, root),
+            ("stage_is_2_with_marker", _derive(retired, lambda m: m.__setitem__("stage", "2")), at_launcher, root),
+            ("stage_is_int_3", _derive(retired, lambda m: m.__setitem__("stage", 3)), at_launcher, root),
+        ]
+    elif case == "no_entry_not_retired":
+        # 非退役 manifest（Stage 2 形狀）拿掉 entry：包含最像退役形狀的一種（連 runtime、package 也拿掉，只剩 launcher）
+        stage2, root2 = _contract_pack(tmp_path / "stage2", stage="2")
+        launcher2 = _launcher_of(stage2, root2)
+        at_launcher2 = _measurement(launcher2, [str(launcher2)])
+        # 前提自檢：未拿掉 entry 前，同一筆量測在 ID-2 下就是 rust，所以下面的 entry_unrecognized 只來自「沒有 entry」
+        assert _classify(at_launcher2, stage2, root2) == ("rust", None)
+
+        def lookalike(m: dict[str, Any]) -> None:
+            for key in ("entry", "runtime", "package"):
+                m["components"]["daemon"].pop(key)
+            m["components"].pop("python_cli_delegate")
+
+        vectors += [
+            ("stage2_entry_removed", _derive(stage2, lambda m: m["components"]["daemon"].pop("entry")), at_launcher2, root2),
+            ("stage2_launcher_only", _derive(stage2, lookalike), at_launcher2, root2),
+        ]
+    elif case == "entry_hits_both":
+        # entry[0] 同時指向 runtime 與 launcher（同一檔的兩種寫法）：不得挑其中一個分支
+        stage2, root2 = _contract_pack(tmp_path / "stage2", stage="2")
+        daemon2 = stage2["components"]["daemon"]
+        launcher_rel = daemon2["launcher"]["path"]
+        launcher_sha = daemon2["launcher"]["sha256"]
+        at_launcher2 = _measurement(_launcher_of(stage2, root2), [str(root2 / launcher_rel)])
+        for label, runtime_rel in (("same_path", launcher_rel), ("dotdot_spelling", f"bin/../{launcher_rel}")):
+            runtime = {"path": runtime_rel, "python_version": "3.12.0", "sha256": launcher_sha}
+            vectors.append((label, _derive(stage2, lambda m, r=runtime: m["components"]["daemon"].__setitem__("runtime", r)), at_launcher2, root2))
+    elif case == "manifest_malformed":
+        stage2, root2 = _contract_pack(tmp_path / "stage2", stage="2")
+        at_launcher2 = _measurement(_launcher_of(stage2, root2), [str(_launcher_of(stage2, root2))])
+        launcher_rel = stage2["components"]["daemon"]["launcher"]["path"]
+
+        def set_daemon(key: str, value: Any) -> Any:
+            return lambda m: m["components"]["daemon"].__setitem__(key, value)
+
+        for label, manifest in (
+            ("manifest_none", None),
+            ("manifest_list", []),
+            ("manifest_empty", {}),
+            ("components_list", {"components": []}),
+            ("daemon_list", {"components": {"daemon": []}}),
+            ("entry_string", _derive(stage2, set_daemon("entry", launcher_rel))),
+            ("entry_empty_list", _derive(stage2, set_daemon("entry", []))),
+            ("entry_non_str_item", _derive(stage2, set_daemon("entry", [launcher_rel, 1]))),
+            ("launcher_removed", _derive(stage2, lambda m: m["components"]["daemon"].pop("launcher"))),
+        ):
+            vectors.append((label, manifest, at_launcher2, root2))
+        # 退役形狀的 launcher 欄位不合（缺漏、不是物件、path 為空或不是字串）→ entry_unrecognized
+        for label, bad in (("retired_launcher_removed", None), ("retired_launcher_not_object", "bin/serialwrapd"),
+                           ("retired_launcher_path_empty", {"path": "", "sha256": "0" * 64}),
+                           ("retired_launcher_path_int", {"path": 1, "sha256": "0" * 64})):
+            def mutate(m: dict[str, Any], b: Any = bad) -> None:
+                if b is None:
+                    m["components"]["daemon"].pop("launcher")
+                else:
+                    m["components"]["daemon"]["launcher"] = b
+
+            vectors.append((label, _derive(retired, mutate), at_launcher, root))
+    elif case == "declared_sha_missing":
+        # 宣告的 SHA 缺漏（或不是字串）一律 sha_mismatch，不是 entry_unrecognized：退役、Stage 2 rust、python 三條路徑都要
+        for label, value in (("retired_launcher_sha_removed", ...), ("retired_launcher_sha_null", None)):
+            def mutate_launcher(m: dict[str, Any], v: Any = value) -> None:
+                if v is ...:
+                    m["components"]["daemon"]["launcher"].pop("sha256")
+                else:
+                    m["components"]["daemon"]["launcher"]["sha256"] = v
+
+            vectors.append((label, _derive(retired, mutate_launcher), at_launcher, root))
+        stage2, root2 = _contract_pack(tmp_path / "stage2", stage="2")
+        launcher2 = _launcher_of(stage2, root2)
+        vectors.append((
+            "stage2_launcher_sha_removed",
+            _derive(stage2, lambda m: m["components"]["daemon"]["launcher"].pop("sha256")),
+            _measurement(launcher2, [str(launcher2)]),
+            root2,
+        ))
+        a_manifest, a_root = _write_pack(tmp_path / "pack-a", implementation="python", entry=A_ENTRY)
+        a_measurement = _measurement(
+            _real(a_root / RUNTIME_REL), [str(a_root / RUNTIME_REL), "-I", "-B", str(_real(a_root / SCRIPT_REL))]
+        )
+        assert _classify(a_measurement, a_manifest, a_root) == ("python", None), "前提自檢：未缺 SHA 時 A 為 python"
+        vectors.append((
+            "python_runtime_sha_removed",
+            _derive(a_manifest, lambda m: m["components"]["daemon"]["runtime"].pop("sha256")),
+            a_measurement,
+            a_root,
+        ))
+    else:
+        assert case == "argv_empty"
+        # python 分支：image、SHA 都相符，但 argv 為空串列（或 null）→ argv_missing，不得放行
+        a_manifest, a_root = _write_pack(tmp_path / "pack-a", implementation="python", entry=A_ENTRY)
+        runtime_image = _real(a_root / RUNTIME_REL)
+        good_argv = [str(a_root / RUNTIME_REL), "-I", "-B", str(_real(a_root / SCRIPT_REL))]
+        assert _classify(_measurement(runtime_image, good_argv), a_manifest, a_root) == ("python", None), "前提自檢"
+        for label, argv in (("argv_empty_list", []), ("argv_null", None)):
+            vectors.append((label, a_manifest, _measurement(runtime_image, argv), a_root))
+
+    assert vectors, case
+    for label, manifest, measurement, bundle_root in vectors:
+        if case in T33A_SCHEMA_VALID:
+            _assert_contract_valid(manifest, f"{case}/{label}")
+        if case in T33A_SCHEMA_INVALID:
+            _assert_contract_invalid(manifest, f"{case}/{label}")
+        assert _classify(measurement, manifest, bundle_root) == (None, T33A_EXPECTED_REASON[case]), f"{case}/{label}"
 
 
 # ---------------------------------------------------------------- T-34：量測列含 argv
