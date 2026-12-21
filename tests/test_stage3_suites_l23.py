@@ -1,6 +1,8 @@
 """P9-T5B 子 PR 5B-3：L2（TestPilot regression）與 L3（realhw）suite adapter 的替身驅動紅燈測試。
 
-依據 design-5b3-t16a §3.1～§3.3（L23-*、L2-*、L3-*）、§5.2 情況表 SL 列，以及 §12 定稿後裁定（C-33）。
+依據 design-5b3-t16a §3.1～§3.3（L23-*、L2-*、L3-*）、§5.2 情況表 SL 列，以及 §12 定稿後裁定（C-33）；
+Stage 3 處置表機制設計 r4 §6.2 改寫 L23-5：daemon implementation 改由共用分類器 ``daemon_identity.classify`` 判定，
+兩側都依本側 manifest 宣告比對（C-23 擴充參數、C-34）。
 - 每個測試都經正式的 ``tools.stage3.suites.run_side``（或在 C-05 直接呼叫 adapter），引擎、監管探測與
   CLI 一律由 ``fakes_suites_l23`` 的替身回應；``no_real_processes`` 確保不會真的執行 testpilot、realhw、
   systemctl、schtasks 或 git。
@@ -18,6 +20,7 @@ import json
 import re
 import shutil
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +29,7 @@ import yaml
 
 import fakes_suites as fs
 import fakes_suites_l23 as f23
-from tools.stage3 import ab_manifest, required_cases
+from tools.stage3 import ab_manifest, daemon_identity, required_cases
 from tools.stage3.ab_verdict import compare_l2_reports
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
@@ -116,10 +119,6 @@ def _template_doc(layer: str) -> dict[str, Any]:
 
 def _launcher(side: Any) -> Path:
     return Path(side.bundle_dir) / side.manifest_doc["components"]["daemon"]["launcher"]["path"]
-
-
-def _a_runtime_sha(env: f23.L23AbEnv) -> str:
-    return env.side("A").manifest_doc["components"]["daemon"]["runtime"]["sha256"]
 
 
 def _rc_note(run: Any, rc: int) -> bool:
@@ -700,21 +699,151 @@ def test_l23_identity_never_backfilled(tmp_path):
             assert expected in violations, (layer, violations)
 
 
-@pytest.mark.parametrize("variant", ["a_runtime", "b_launcher", "b_runtime", "b_start_end_differ", "none"])
-def test_l23_daemon_impl_classified(tmp_path, variant):
-    """C-23（L23-5、L23-6）：daemon implementation 由 live image SHA 分類；B 不是 rust 或沒有量測即違規。"""
+# ---------------------------------------------------------------- 共用分類器（§6.2 L23-5 改寫）
+
+PYTHON_OK = ("python", None)
+RUST_OK = ("rust", None)
+IMAGE_NOT_ENTRY = (None, "image_not_entry")
+NOT_IN_INSTALL = (None, "not_in_install")
+ARGV_NOT_ENTRY = (None, "argv_not_entry")
+A_PID = 4101  # 替身引擎 A 側預設 daemon pid（f23.build_env 的 a_pid）
+B_PID = 4202
+
+
+def _live(pid: int, image: Path, *, argv: Sequence[Any] | None, in_install: bool = True) -> dict[str, Any]:
+    """``realhw.deployed_content.live_daemon`` 形狀的合成量測，含 D-PR0 新增的 ``argv`` 欄位。
+
+    ``f23.live_record`` 不帶 ``argv``；image 取 realpath、SHA 取檔案實際內容（與真量測相同）。
+    """
+    record = f23.live_record(pid, image, in_install=in_install)
+    record["argv"] = None if argv is None else [str(token) for token in argv]
+    return record
+
+
+def _a_entry(env: f23.L23AbEnv) -> tuple[Path, list[str]]:
+    """A 包 runtime 的 realpath，以及符合 A manifest ``entry`` 的 argv。
+
+    ``argv[0]`` 為 runtime；``entry[1:]`` 中結尾為 ``.py`` 的項目換成 A 包內該檔的絕對 realpath（分類器只解析絕對路徑）。
+    """
+    side = env.side("A")
+    bundle = Path(side.bundle_dir)
+    daemon = side.manifest_doc["components"]["daemon"]
+    runtime = (bundle / daemon["runtime"]["path"]).resolve()
+    entry = [str(item) for item in daemon["entry"]]
+    argv = [str(runtime)] + [str((bundle / item).resolve()) if item.endswith(".py") else item for item in entry[1:]]
+    return runtime, argv
+
+
+def _a_entry_live(env: f23.L23AbEnv) -> list[dict[str, Any]]:
+    """A 側起訖兩筆合格量測：image 為 A 包 runtime、argv 符合 A entry（分類器得 python）。"""
+    runtime, argv = _a_entry(env)
+    return [_live(A_PID, runtime, argv=argv), _live(A_PID, runtime, argv=argv)]
+
+
+def _expected_classification(env: f23.L23AbEnv, label: str,
+                             pairs: Sequence[tuple[dict[str, Any], tuple[str | None, str | None]]]
+                             ) -> list[tuple[dict[str, Any], tuple[str | None, str | None]]]:
+    """替身自檢：先以真分類器確認每筆 fixture 量測確實得到 §6.2 的中間結果，再交給 adapter。
+
+    替身引擎以 ``cli.parent.parent``（即 ``side.bundle_dir``）為安裝目錄，所以這裡以 ``side.bundle_dir`` 為 bundle 根。
+    """
+    side = env.side(label)
+    for record, wanted in pairs:
+        assert daemon_identity.classify(record, side.manifest_doc, side.bundle_dir) == wanted, (record, wanted)
+    return list(pairs)
+
+
+class _ClassifySpy:
+    """包住真的 ``daemon_identity.classify``：每次都呼叫真函式並原樣回傳，另記錄（量測內容, 實際回傳值）。
+
+    不是替身：回傳值永遠是真分類器的結果；測試只用它觀察 adapter 交給分類器的量測與分類器實際的回傳。
+    """
+
+    def __init__(self, real: Any) -> None:
+        self.real = real
+        self.calls: list[tuple[Any, Any]] = []
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        result = self.real(*args, **kwargs)
+        measurement = args[0] if args else kwargs.get("measurement")
+        seen = copy.deepcopy(dict(measurement)) if isinstance(measurement, Mapping) else measurement
+        self.calls.append((seen, result))
+        return result
+
+
+def _spy_classify(monkeypatch: pytest.MonkeyPatch) -> _ClassifySpy:
+    """把 ``daemon_identity.classify`` 換成包住真函式的 spy。
+
+    已以 ``from tools.stage3.daemon_identity import classify`` 綁定名稱的 ``tools.stage3.*`` 模組一併換上；
+    之後才匯入的模組在匯入時就取得 spy。monkeypatch 在測試結束時還原。
+    """
+    real = daemon_identity.classify
+    spy = _ClassifySpy(real)
+    monkeypatch.setattr(daemon_identity, "classify", spy)
+    for name, module in list(sys.modules.items()):
+        if not name.startswith("tools.stage3.") or module is None or module is daemon_identity:
+            continue
+        bound = getattr(module, "classify", None)
+        if bound is real or isinstance(bound, _ClassifySpy):
+            monkeypatch.setattr(module, "classify", spy)
+    return spy
+
+
+def _assert_classified(spy: _ClassifySpy,
+                       expected: Sequence[tuple[dict[str, Any], tuple[str | None, str | None]]]) -> None:
+    """每筆 live 量測都交給了分類器，且真分類器對它的實際回傳值等於預期；不限定呼叫次數與順序。"""
+    assert spy.calls, "daemon_identity.classify was not called"
+    for measurement, result in spy.calls:
+        wanted = [want for record, want in expected if record == measurement]
+        assert wanted, ("classify received a measurement that is not a live record of this side", measurement)
+        assert result == wanted[0], (measurement, result, wanted[0])
+    for record, _ in expected:
+        assert any(measurement == record for measurement, _ in spy.calls), ("live record not classified", record)
+
+
+@pytest.mark.parametrize("variant", ["a_runtime", "b_launcher", "b_runtime", "b_start_end_differ", "none",
+                                     "a_launcher", "a_none", "a_outside_install"])
+def test_l23_daemon_impl_classified(tmp_path, monkeypatch, variant):
+    """C-23（L23-5、L23-6；§6.2）：每筆 live 量測交給共用分類器 ``daemon_identity.classify``；兩側依本側 manifest
+    宣告比對（A 須 python、B 須 rust），分類器回 None 或沒有量測一律不符。
+
+    以 spy 包住真分類器，斷言它對每筆量測的實際回傳值（§6.2 兩張表的中間結果）；沒有量測時不得呼叫分類器。
+    """
     env = _single(tmp_path, "l2")
-    label = "A" if variant == "a_runtime" else "B"
-    launcher = _launcher(env.side("B"))
-    runtime_sha = _a_runtime_sha(env)
-    if variant == "b_runtime":
-        env.engine.set("B", live=[f23.live_record(4202, launcher, sha256=runtime_sha),
-                                  f23.live_record(4202, launcher, sha256=runtime_sha)])
+    label = "A" if variant.startswith("a_") else "B"
+    a_runtime, a_argv = _a_entry(env)
+    a_launcher = _launcher(env.side("A")).resolve()
+    b_launcher = _launcher(env.side("B")).resolve()
+    if variant == "a_runtime":
+        # 補 A 包 runtime 的 realpath 與符合 A entry 的 argv，分類器才會得 python（只給 SHA 會得 None）。
+        pairs = [(_live(A_PID, a_runtime, argv=a_argv), PYTHON_OK), (_live(A_PID, a_runtime, argv=a_argv), PYTHON_OK)]
+    elif variant == "a_launcher":
+        # 行程是 A 包 launcher 本身（在安裝內、SHA 相符），A manifest 的 entry 仍指向 runtime；
+        # argv 照 A entry 給，讓 image 成為唯一不成立的條件。
+        pairs = [(_live(A_PID, a_launcher, argv=a_argv), IMAGE_NOT_ENTRY),
+                 (_live(A_PID, a_launcher, argv=a_argv), IMAGE_NOT_ENTRY)]
+    elif variant == "a_outside_install":
+        # 其他欄位合法，只有 in_install=false；分類器依 reason 順序自己判（L23-5 不先篩量測）。
+        pairs = [(_live(A_PID, a_runtime, argv=a_argv, in_install=False), NOT_IN_INSTALL),
+                 (_live(A_PID, a_runtime, argv=a_argv, in_install=False), NOT_IN_INSTALL)]
+    elif variant == "b_launcher":
+        # 補 B 包 launcher 的 realpath；B 為退役形狀（ID-2a），走 rust 分支比對 launcher。
+        pairs = [(_live(B_PID, b_launcher, argv=[b_launcher]), RUST_OK),
+                 (_live(B_PID, b_launcher, argv=[b_launcher]), RUST_OK)]
+    elif variant == "b_runtime":
+        # B 側跑的是 Python runtime：B 包沒有 runtime（退役形狀），以 A 包 runtime 的 realpath 與其 SHA 代表；
+        # in_install 照原 fixture 為真，只讓 image（不是 B 的 launcher）不成立。
+        pairs = [(_live(B_PID, a_runtime, argv=a_argv), IMAGE_NOT_ENTRY),
+                 (_live(B_PID, a_runtime, argv=a_argv), IMAGE_NOT_ENTRY)]
     elif variant == "b_start_end_differ":
-        env.engine.set("B", live=[f23.live_record(4202, launcher),
-                                  f23.live_record(4202, launcher, sha256=runtime_sha)])
-    elif variant == "none":
-        env.engine.set("B", live=[])
+        # 起點 launcher（rust）、終點 runtime（image_not_entry）；L23-5 起訖不一致照原規則填 None。
+        pairs = [(_live(B_PID, b_launcher, argv=[b_launcher]), RUST_OK),
+                 (_live(B_PID, a_runtime, argv=a_argv), IMAGE_NOT_ENTRY)]
+    else:  # none、a_none：該側沒有任何 live 量測
+        pairs = []
+    expected = _expected_classification(env, label, pairs)
+    env.engine.set(label, live=[record for record, _ in expected])
+    spy = _spy_classify(monkeypatch)
 
     run = env.run(label)
 
@@ -722,6 +851,10 @@ def test_l23_daemon_impl_classified(tmp_path, variant):
     assert len(rows) == 1, run.notes
     implementation = rows[0]["artifacts"]["daemon"]["implementation"]
     violations = _verify(env, label, run)
+    if expected:
+        _assert_classified(spy, expected)
+    else:
+        assert spy.calls == []
     if variant == "a_runtime":
         assert implementation == "python"
         assert violations == []
@@ -731,10 +864,49 @@ def test_l23_daemon_impl_classified(tmp_path, variant):
     elif variant == "none":
         assert implementation is None
         assert "deployed daemon unmeasured" in violations
+    elif variant == "a_none":
+        assert implementation is None
+        assert "deployed daemon unmeasured" in violations
+        assert "daemon implementation mismatch" in violations
+    elif variant == "a_outside_install":
+        assert implementation is None
+        assert "deployed daemon outside install" in violations
+        assert "daemon implementation mismatch" in violations
+    elif variant == "a_launcher":
+        assert implementation is None
+        assert "daemon implementation mismatch" in violations
     else:
         assert implementation is None
         assert "daemon implementation mismatch" in violations
         assert "deployed daemon outside install" not in violations
+
+
+def test_l23_a_side_script_must_match_entry(tmp_path, monkeypatch):
+    """C-34（§6.2，L23-5）：A 的 image 是 A 包 runtime、SHA 相符，但 argv 的腳本不在 A 包內 → 分類器回
+    ``(None, argv_not_entry)``；A 預期 python → ``daemon implementation mismatch``（一般紅燈，不用 xfail）。
+    """
+    env = _single(tmp_path, "l2")
+    a_runtime, a_argv = _a_entry(env)
+    # 腳本與 A 包內的 entry 腳本位元組相同，但位置在 A 包外：只比 SHA 分不出來，必須比 argv 的 realpath。
+    sources = [Path(item) for item in a_argv[1:] if item.endswith(".py")]
+    assert len(sources) == 1, a_argv
+    foreign = tmp_path / "elsewhere" / "py" / sources[0].name
+    foreign.parent.mkdir(parents=True)
+    shutil.copyfile(sources[0], foreign)
+    argv = [a_argv[0]] + [str(foreign.resolve()) if item.endswith(".py") else item for item in a_argv[1:]]
+    expected = _expected_classification(env, "A", [(_live(A_PID, a_runtime, argv=argv), ARGV_NOT_ENTRY),
+                                                   (_live(A_PID, a_runtime, argv=argv), ARGV_NOT_ENTRY)])
+    env.engine.set("A", live=[record for record, _ in expected])
+    spy = _spy_classify(monkeypatch)
+
+    run = env.run("A")
+
+    rows = _rows(run)
+    assert len(rows) == 1, run.notes
+    assert rows[0]["artifacts"]["daemon"]["implementation"] is None
+    violations = _verify(env, "A", run)
+    _assert_classified(spy, expected)
+    assert "daemon implementation mismatch" in violations
 
 
 def test_l23_daemon_live_outside_install(tmp_path):
@@ -856,6 +1028,9 @@ def test_all_runner_reports_match_frozen_required_set(tmp_path, layer):
     lock = json.loads((env.repo / "tests" / "acceptance" / "stage3_required_cases.lock.json").read_text(encoding="utf-8"))
     required = set(required_cases.required_for_exit(lock, EXIT_IDS[layer], "linux"))
     assert set(env.m.case_ids) == required
+    # §6.2 改用共用分類器後，A 的 live 量測要帶 D-PR0 的 argv 且符合 A entry 才會得 python；
+    # 替身預設的量測列沒有 argv（分類器判 argv_missing），所以這裡補上合格量測（期望不變）。
+    env.engine.set("A", live=_a_entry_live(env))
 
     reports: dict[str, Any] = {}
     for label in ("A", "B"):
