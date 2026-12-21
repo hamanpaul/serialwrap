@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from serialwrap_regression import harness
-from serialwrap_regression.preflight import REPO_ROOT, ensure_realhw_importable
+from serialwrap_regression.preflight import REPO_ROOT, ensure_realhw_importable, side_endpoint
 
 _TESTBED_DEFAULTS: dict[str, Any] = {
     "serialwrap_exe": "~/.local/bin/serialwrap",
@@ -22,12 +22,15 @@ _TESTBED_DEFAULTS: dict[str, Any] = {
 }
 
 
-def load_testbed(path: Path) -> dict[str, Any]:
-    """讀 testbed.yaml（缺檔退 example）；補預設、展開 serialwrap_exe 的 ~。"""
+def load_testbed(path: Path, *, exact: bool = False) -> dict[str, Any]:
+    """讀 testbed.yaml（缺檔退 example）；補預設、展開 serialwrap_exe 的 ~。
+
+    ``exact=True``（Stage 3 P-2，``SW_STAGE3_TESTBED``）時只讀 ``path`` 本身，不改讀同目錄的 testbed.yaml。
+    """
     import yaml
 
     real = path.with_name("testbed.yaml")
-    src = real if real.is_file() else path
+    src = path if exact else (real if real.is_file() else path)
     cfg: dict[str, Any] = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
     for key, val in _TESTBED_DEFAULTS.items():
         cfg.setdefault(key, val)
@@ -147,7 +150,10 @@ def build_ctx(cfg: dict[str, Any], report_dir: Path) -> Any:
     from realhw import drivers, frontends
     from realhw.harness import Ctx
 
-    sw = drivers.SwCli(exe=str(cfg.get("serialwrap_exe") or "serialwrap"))
+    exe = str(cfg.get("serialwrap_exe") or "serialwrap")
+    # Stage 3 P-5：testbed 有 endpoint 鍵時只有本側 ctx.sw 帶 --endpoint；throwaway daemon 不經此 SwCli。
+    endpoint = side_endpoint(cfg)
+    sw = drivers.SwCli(exe=exe, endpoint=endpoint) if endpoint else drivers.SwCli(exe=exe)
     tmux = drivers.TmuxCtl(str(cfg.get("tmux_prefix") or "swreg"))
     return Ctx(
         cfg=cfg,

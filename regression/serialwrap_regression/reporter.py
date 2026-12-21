@@ -18,6 +18,17 @@ class RegressionReporter:
     def __init__(self, plugin: Any) -> None:
         self._plugin = plugin
 
+    def _side_cli(self, cfg: dict[str, Any], exe: str) -> Any:
+        """終點 ``daemon status`` 用的本側 CLI：優先沿用 ``ctx.sw``，沒有 ctx 時以同一 exe／endpoint 建立。"""
+        ctx = getattr(self._plugin, "ctx", None)
+        if ctx is not None and getattr(ctx, "sw", None) is not None:
+            return ctx.sw
+        from realhw import drivers
+        from serialwrap_regression.preflight import side_endpoint
+
+        endpoint = side_endpoint(cfg)
+        return drivers.SwCli(exe=exe, endpoint=endpoint) if endpoint else drivers.SwCli(exe=exe)
+
     def build_reports(self, run_result: Any) -> dict[str, Any]:
         core.ensure_realhw_importable()
         from realhw import harness as rh
@@ -35,6 +46,11 @@ class RegressionReporter:
 
         cfg = self._plugin._load_cfg()
         exe = str(cfg.get("serialwrap_exe") or "serialwrap")
+        # P-4：終點量測與起點用同一個解析後的 CLI（prepare_run 記在 plugin.resolved_exe）。
+        resolved = getattr(self._plugin, "resolved_exe", None)
+        if isinstance(resolved, str) and resolved:
+            exe = resolved
+        install_value = meta.pop("deployed_content_install", None)
         start = meta.pop("deployed_content_start", None)
         if not isinstance(start, dict):
             start = {
@@ -53,10 +69,13 @@ class RegressionReporter:
                 "daemon_sha256": None,
                 "error": "not_measured",
             }
-        end = deployed_content.measure(exe)
-        meta["deployed_content"] = deployed_content.bracket(
-            start, end, live=meta.pop("deployed_content_live", []) or []
-        )
+        end = rh.measure_deployed(exe)
+        live = list(meta.pop("deployed_content_live", []) or [])
+        if live:
+            # P-4：終點 live 量測，pid 取當下 daemon status（經本側 ctx.sw，有 endpoint 時帶 --endpoint）。
+            install = Path(install_value) if isinstance(install_value, str) and install_value else None
+            live.append(rh.end_live_daemon(self._side_cli(cfg, exe), install))
+        meta["deployed_content"] = deployed_content.bracket(start, end, live=live)
         meta["fw_ver"] = str(getattr(run_result, "fw_ver", "") or "")
         meta["run_id"] = str(getattr(run_result, "run_id", "") or "")
         meta["issues_map"] = {
