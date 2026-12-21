@@ -3709,7 +3709,7 @@ def check_index_append_only(base_index: Mapping[str, Any], head_index: Mapping[s
 def begin_candidate_round(index_path: Path, *, rc_tag: str, set_by: str, now: str) -> str
     # 產生從未使用的 uuid4 hex（candidate_round_id），附加 candidate_rounds 並更新 current_candidate_round_id；不刪 entries／targets／history
 def run_context(index: dict, *, platform: str, run_id: str) -> dict
-    # 兩平台均已凍結於目前共同輪次才可產生；輸出形狀與產生端責任見下；T17 evidence run-context 寫成檔案
+    # 兩平台均已凍結於目前共同輪次才可產生；輸出形狀與產生端責任見下；T17 evidence run-context 寫成檔案（D10 (a) 補註：T6-2 使用 `python3 -m tools.stage3 retirement pre-rc-context` 寫出的預發佈 context 檔，該檔不寫入證據索引、不可 ingest、不得作為出口證據；索引核發的 context 留到 RC 階段）
 def set_target(index_path: Path, *, stage: str, platform: str, release_manifest: Path, contract_revision: str, tool_revision: str,
                case_list_sha256: str, set_by: str, now: str, bundle_dir: Path | None = None, archive: Path | None = None,
                candidate_round_id: str | None = None) -> None
@@ -4401,7 +4401,7 @@ def verify_archive(retirement: dict, *, repo_root: Path, platform: str, archive:
 
 `verify_archive` 規則（違規前綴 `"retirement:"`）：`mode=="candidate"` 可在 retired:false 執行，只驗 Stage 3 形狀、來源 manifest／component、完整 layout／安全成員與 archive hash，不要求最後出口 PASS、不核准退役；`mode=="release"` 則必須 retired:true、stage_status(3) 與 legacy_status 都 PASS、完整必要證據及核准 target；**僅 `mode=="release"` 且 `retired is False` 時**，函式回傳的 violations 本身必含 `"retirement: retirement not approved"`，CLI 將此違規映射為 exit 2／`HARNESS_RETIREMENT_NOT_APPROVED`，不寫 SHA256SUMS。其餘違規依既有規則處理。讀 archive 一次，從同一 bytes 計 SHA 與安全解析；外層／versions 根／入口依本 Task 佈局契約定位、逐一驗證，不接受任意 wrapper 或 link。版本根重算 verify_bundle／bundle_tree；release 模式另要求核准共同輪次有效、原始執行證據屬該輪，archive SHA 等於該輪 target 的 RC archive SHA、manifest 等於核准 artifact；hosted 另驗下載 RC tag 等於該輪 rc_tag。任何不符均拒收；`--sha256sums OUT` 只有通過才寫相應 archive 的 SHA，不把 candidate 模式當正式核准。
 
-`bundle_plan` 規則（P4 對 Stage 1A～2.4 bundle 內容的既有決定不由本 Task 改變；`publishable`、`candidate` 只出現在 plan 與 mkbundle stdout，不寫進 manifest，因此不影響受測 bundle 的位元組）：
+`bundle_plan` 規則（P4 對 Stage 1A～2.4 bundle 內容的既有決定不由本 Task 改變；`publishable`、`candidate` 只出現在 plan 與 mkbundle stdout，不寫進 manifest，因此不影響受測 bundle 的位元組）。**mkbundle 旗標與表列的對應**：規則表用 manifest 的 stage 名稱，`mkbundle.sh --stage <1|2|3>` 的旗標值 `1`、`2` 對應「`1A`～`2.4`」列，`3` 對應 stage `3` 列；`--dev` 對應 dev 欄（`--release-bundle` 為非 dev）。**`dev_build` 補註（T16-a2，D11 (b)）**：Stage 3 的 manifest `stage` 一律是字串 `"3"`，`publishable`／`candidate` 不寫進 manifest；但 `--dev --stage 3`（含 test-fakes）的 manifest 另帶 `dev_build: true`，使 T3 能拒收 dev 建置當候選 B；`--release-bundle` 建置不帶這個鍵，位元組與本表形狀相同：
 
 | stage | retired | dev | 結果 |
 |---|---|---|---|
@@ -4445,7 +4445,7 @@ pub fn resolve_launch(manifest: &ReleaseManifest) -> Result<LaunchPlan, LaunchEr
 
 `sw-cli`／`sw-daemon` 中不得新增任何平台 cfg（arch §2）。
 
-**兩平台 mkbundle 變更**：擴充現行 `--stage 1|2`（Windows 對應參數）到 3，保留所有既有旗標與 Stage 1／2 形狀；新增 `--plan-only`，不 build。Stage 3 依 bundle_plan 移除產品 Python runtime／delegate，Rust daemon 只留 launcher，寫靜態 retirement 標記。manifest stage 為字串 `"3"`（與 schema／Rust／loader／validator 同步），內嵌版號 1.0.0；候選 tag 為 v1.0.0-rc.N。Stage 3 RC 以 retired:false、最終退役形狀建包；publishable 只表示可正式 promote，不妨礙 candidate prerelease。版本根與外層安裝 layout 按上列契約產出，stdout 保留 bundle_dir／publishable／candidate；修改及測試全部在 RC 前完成。
+**兩平台 mkbundle 變更**：擴充現行 `--stage 1|2`（Windows 對應參數）到 3，保留所有既有旗標與 Stage 1／2 形狀；新增 `--plan-only`，不 build。Stage 3 依 bundle_plan 移除產品 Python runtime／delegate，Rust daemon 只留 launcher，寫靜態 retirement 標記。manifest stage 為字串 `"3"`（與 schema／Rust／loader／validator 同步），內嵌版號 1.0.0；候選 tag 為 v1.0.0-rc.N。Stage 3 RC 以 retired:false、最終退役形狀建包；publishable 只表示可正式 promote，不妨礙 candidate prerelease。版本根與外層安裝 layout 按上列契約產出；建包成功時 stdout 維持只輸出絕對目錄（`--print-dir` 既有承諾，`mk_ab_pair` 等呼叫端依賴這個形狀），`publishable`／`candidate` 改由 `--plan-only` 的 JSON 取得（T16-a2 修正原「stdout 保留 bundle_dir／publishable／candidate」）；`--dev --stage 3` 的 manifest 另帶 `dev_build: true`、release 建置不帶（D11 (b)，見上方規則表補註）；修改及測試全部在 RC 前完成。
 
 **`release.yml` 變更（RC→promote；編排者推定，擁有者可改）**：
 - RC：新增真正的 hosted Linux／windows-latest Stage 3 build/link、兩平台 bundle／pack／candidate archive 驗證、SHA256SUMS 與 RC-INSTALL.md 產生、prerelease 上傳及下載重驗；現有只驗資產的 RC job 不算已完成建置入口。此路徑在 retired:false 可執行，不要求正式證據 PASS。
