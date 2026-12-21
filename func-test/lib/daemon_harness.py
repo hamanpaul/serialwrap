@@ -498,14 +498,16 @@ class DaemonHarness:
         try:
             if isinstance(daemon, _REAL_POPEN) and daemon.poll() is None and self.endpoint:
                 try:
-                    from .cli_client import cli_run
+                    from .cli_client import cli_call_tags, cli_run
 
+                    # 收尾呼叫不屬於任何步驟，cli.ndjson 列以 op_id `__teardown__` 標記（Stage 3 機制設計 r4 BR-F1）
                     cli_run(
                         ["daemon", "stop"],
                         socket_path=self.endpoint,
                         env=self.env,
                         timeout=3.0,
                         log_path=(self.evidence_dir / "cli.ndjson") if self._evidence_dir else None,
+                        tags=cli_call_tags(["daemon", "stop"], op_id="__teardown__"),
                     )
                 except Exception:
                     pass
