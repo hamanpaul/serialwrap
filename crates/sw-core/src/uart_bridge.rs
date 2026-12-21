@@ -5706,8 +5706,9 @@ fn scan_prompt_candidates(
         .nth(relative)
         .map_or(window.text.len(), |(byte, _)| byte);
     let first_eligible = if start != from {
-        // 續掃起點一定是完整段之後的行首；修剪後的視窗開頭不是可證明的行首。
-        relative > 0 || window.trimmed == 0
+        // 續掃起點（resume）一定是完整段之後的行首，即使視窗剛好修剪到這裡（相對偏移 0）也可證明；
+        // 只有被修剪強迫跳到視窗開頭（起點不是 resume）時，才不是可證明的行首。
+        resume == Some(start) || relative > 0 || window.trimmed == 0
     } else {
         let before = &window.text[..byte];
         match before.rfind('\n') {
@@ -7768,5 +7769,53 @@ mod issue311_window_tests {
         assert_eq!(window.human_rx_newlines_pending, 0);
         assert_eq!(window.human_window_deadline, None);
         assert!(window.human_prompt_candidate.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod issue364_resume_scan_tests {
+    //! issue 364 R2：續掃起點（`resume`）是先前已確認的完整段終點，本身就是可證明的行首。
+    //! 視窗剛好修剪到 `resume`（相對偏移 0）時，該行的 prompt 候選仍須採用；只有被修剪強迫跳到
+    //! 視窗開頭（起點不是 `resume`）時，才因無法證明行首而不採。
+    use super::{scan_prompt_candidates, RxWindow};
+    use sw_proto::pyre::{compile, PyFlags};
+
+    fn window(trimmed: u64, text: &str) -> RxWindow {
+        RxWindow {
+            text: text.to_owned(),
+            trimmed,
+            ..RxWindow::default()
+        }
+    }
+
+    #[test]
+    fn i364_resume_at_trimmed_window_start_is_a_proven_line_start() {
+        let prompt = compile("(?m)^root@t:/# ", PyFlags(0)).expect("shell prompt regex");
+        // 視窗修剪到偏移 10，恰好等於續掃起點：prompt 位於已證明的行首，必須採用。
+        let scan = scan_prompt_candidates(&window(10, "root@t:/# "), 4, Some(10), &[], &prompt, 1);
+        assert_eq!(scan.adopted, vec![10], "resume 恰為視窗開頭時，該行 prompt 仍須採用");
+    }
+
+    #[test]
+    fn i364_trim_forced_window_start_is_not_a_proven_line_start() {
+        let prompt = compile("(?m)^root@t:/# ", PyFlags(0)).expect("shell prompt regex");
+        // 修剪越過續掃起點（12 > 10）：起點被強迫跳到視窗開頭，無法證明行首，不採。
+        let scan = scan_prompt_candidates(&window(12, "root@t:/# "), 4, Some(10), &[], &prompt, 1);
+        assert!(scan.adopted.is_empty(), "修剪強迫的視窗開頭不得當成行首");
+    }
+
+    #[test]
+    fn i364_resume_inside_window_stays_eligible() {
+        let prompt = compile("(?m)^root@t:/# ", PyFlags(0)).expect("shell prompt regex");
+        // 續掃起點在視窗內部（相對偏移 > 0）：照舊採用。
+        let scan = scan_prompt_candidates(
+            &window(6, "abcd\nroot@t:/# "),
+            4,
+            Some(11),
+            &[],
+            &prompt,
+            1,
+        );
+        assert_eq!(scan.adopted, vec![11]);
     }
 }
