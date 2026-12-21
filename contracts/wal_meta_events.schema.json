@@ -1128,7 +1128,7 @@
     },
     {
       "title": "command_human_arbitration",
-      "description": "issue 364（BC-27，登記中）人機仲裁閘門：曾因 human 行在途而留在佇列等待的 agent 命令，於等待結束時寫入一次；只記錄結果、等待起訖的 monotonic 時刻與開啟 human 行的 console client，不含命令原文、RX 內容或秘密。沒有在途 human 行、也沒有命令等待時不寫入",
+      "description": "issue 364（BC-27）人機仲裁閘門：曾因 human 行在途而留在佇列等待的 agent 命令，於等待結束時寫入一次；只記錄結果、等待起訖的 monotonic 時刻與開啟 human 行的 console client，不含命令原文、RX 內容或秘密。沒有在途 human 行、也沒有命令等待時不寫入",
       "x-outer-record": {
         "dir": "META",
         "source": "system",

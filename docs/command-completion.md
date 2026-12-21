@@ -72,7 +72,7 @@ prompt 後的完整非同步行可由上述中間候選保留；未完成的尾�
 
 ## human 行在途時的 agent 命令
 
-本節為 BC-27（登記中）、issue 364 的人機仲裁閘門，**只適用 Rust 0.5.2 起**；Python 0.4.x 沒有這個閘門，agent 命令照舊立即送出。passthrough session 不設閘門。
+本節為 BC-27、issue 364 的人機仲裁閘門，**只適用 Rust 0.5.2 起**；Python 0.4.x 沒有這個閘門，agent 命令照舊立即送出。passthrough session 不設閘門。
 
 - **何時算「human 行在途」**：raw owner console（第一個 human console）或其 DeferredBuffer 回放的 human TX 被 UART 接受時（寫入結果不明也視為已接受，fail closed）開啟 human 行。當下沒有在途行時，該次 TX 有幾個行終止符就開幾條（CR、LF 各算一條，相鄰的 CR LF 只算一條）；已有在途行時，後續 TX 的終止符不再加計。line-buffer console 送出的整行、agent 命令、`interactive_send`、救援鍵與登入 TX 都不開 human 行；沒有終止符的半行也不開，半行的既有處理（BC-22）不變。
 - **何時結束**：開行 TX 的邊界之後，批 0 prompt 候選分類器每找到一個 prompt 候選就依序關閉一條（尾端候選，或之後只跟著完整行的中間候選；prompt 不必是最後一行）；在 RX 發布時判定，同一個候選不會關閉兩條。邊界所在的那一行只有在邊界位於行首，或同一行邊界之前的內容本身就是 prompt 候選時才採候選。連線世代變更（detach、重新 attach、release、flash、reboot 失效）、登入／READY 再確認成功、明示 `session recover`（含 force），以及與 DeferredBuffer 失效（BC-02）同一事件時，所有在途行歸零；console 離線不算結束。BC-22 的 pending_human 也改以同一個分類器、在同一時點結清（取代「尾行從行首完整符合 prompt_regex」）。
