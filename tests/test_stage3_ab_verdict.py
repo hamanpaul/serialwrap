@@ -2872,6 +2872,24 @@ def test_exit_assembled_from_location_segments(tmp_path, defect):
             assert any(expect_case in note for note in notes), notes
 
 
+@pytest.mark.parametrize("key", [
+    "b_release_manifest_sha256", "a_pair_manifest_sha256", "tools_sha256", "disposition_sha256", "b_git_revision",
+])
+@pytest.mark.parametrize("bad", [["c" * 64], {"x": 1}], ids=["list", "dict"])
+def test_segment_identity_unhashable_marks_incomplete(tmp_path, key, bad):
+    """T-51（EL-6）延伸：段報告的身分欄位是 list／dict 這類不可雜湊的畸形值時，不得拋 ``TypeError``。
+
+    必須照組合契約把出口記成 INCOMPLETE，並留下 ``segment assembly: `` 開頭的原因；只動其中一段的一個欄位，
+    另一段保持正常。
+    """
+    table = _dpr1_table(tmp_path)
+    local, isolated = fd.segments_for(table, fd.LINUX_L15, "linux")
+    result = _linux(table, segments=[local, {**isolated, key: bad}])
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    notes = _notes_with(result, "segment assembly: ")
+    assert any(key in note for note in notes), result["notes"]
+
+
 @pytest.mark.parametrize("scenario", ["pass_becomes_infra", "fail_keeps_priority", "no_pending_pass"])
 def test_combine_single_segment_cannot_decide_exit(scenario):
     """EL-6（Stage 3 機制設計 r4）：單段比較輸出有「不屬本段」的（列, 側）時，``combine`` 不判出口 PASS
