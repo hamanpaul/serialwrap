@@ -19,5 +19,7 @@ Stage 3 A/B 改以逐列的案例處置表 `contracts/stage3_case_disposition.ya
   - NA_A 的 B 側 FAIL 即 FAIL；B 側 SKIP／ERROR 不解決該列。
   - `source_commit_build` 只能 NA_A，並以 dev bundle manifest 的 `git_revision` 核對。
 - **`execution_location` 與分段組合**：run manifest 新增選填 `execution_location`（缺值為 EL-1）。
-  - 單段比較只輸出各（列, 側）結果與「不屬本段」清單，`combine` 不以單段判出口 PASS。
-  - 出口由 `ab_verdict.assemble_exit` 組合各地點分段；四個條件全部成立才組合，否則記 `segment assembly: <原因>`，出口 INCOMPLETE。
+  - 單段比較只輸出各（列, 側）結果與「不屬本段」清單，`combine` 不以單段判出口 PASS；該段 runner 報告為 INFRA_ERROR／`HARNESS_CASE_SET_INCOMPLETE`（待組合，不是比較器錯誤）。
+  - `ab-report.json` 新增 `exit_item_id`、`execution_location`，側別列新增 B 候選的 `git_revision`。
+  - 正式出口由 `ab_verdict.assemble_exit_reports` 讀各地點 `run_ab` 的段報告組合（內部逐輪呼叫 `assemble_exit`），身分只取自段報告本身；四個條件全部成立才組合，否則記 `segment assembly: <原因>`，出口 INCOMPLETE。runner 在比較之外的 INFRA／FAIL 不被「待組合」遮蓋。
+  - 逐列 FAIL 只採該段 `combine` 核實的 B 側產品失敗；未核實的 FAIL 保留該段 INFRA，A 側 FAIL 為基線無效。出口優先序與 runner 相同，FAIL 最優先。
