@@ -5,7 +5,7 @@
 //! 有 human 行在途時：
 //! - agent 命令留在佇列等待（accepted、`started_at` 為 null、零 TX），開閘後依 arbiter 既有排序出列；
 //! - 等待期限為 `min(最後一次 human TX + W, 第一次被擋 + Cmax)`，到期仍在途 → `SESSION_BUSY`＋`detail`；
-//! - self-test／file.push／file.pull／interactive_open 立即回 `SESSION_BUSY`（R7）。
+//! - self-test／file.push／file.pull／interactive_open 立即回 `SESSION_BUSY`（R7；interactive_open 在卡住時放行，S5）。
 //!
 //! 零成本路徑：沒有在途 human 行、也沒有等待中的命令時不排計時器、不做額外工作。
 //!
@@ -86,6 +86,12 @@ impl SessionCore {
         }
         let idle = now.saturating_sub(snapshot.last_human_tx_mono?);
         (idle >= HUMAN_GATE_IDLE_WAIT_NS).then_some((idle, snapshot.client_id))
+    }
+
+    /// R7／S5：interactive_open 是否被閘門拒絕。human 行在途但未卡住時拒絕；卡住時放行，交給既有的
+    /// `interactive_open_branches`（lease 形狀、ownership 與 human 活躍判定都不變）。
+    pub(super) fn human_gate_refuses_interactive_open(&self, now: Mono) -> bool {
+        self.human_line_in_flight() && self.human_line_stuck(now).is_none()
     }
 
     /// S2～S4：受管命令在 admission（紀錄建立、輸入驗證全數通過）之後，若此刻卡住，就不入列，直接把紀錄結束為
