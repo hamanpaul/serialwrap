@@ -13,11 +13,9 @@
 //! - 「PENDING」：S2 的回應與紀錄形狀（`ok:true`、`status=pending_human`、`started_at=null`、`detail` 三個鍵與值、
 //!   零 agent TX、沒有完成 META）加上 S4 的 META（以 `contracts/wal_meta_events.schema.json` 驗證）。ActorRig 的
 //!   `wall_iso` 是固定字串，不隨 FakeClock 推進，`done_at` 在本檔只斷言非 null（精確值由 RPC 列 P13 斷言）。
-//! - 情況表的 P06（`i364p_interactive_open_allowed_when_stuck`）與 P07（`i364p_interactive_send_does_not_reset_idle`）
-//!   的放行時點不是表列的 th+W+1 ms：卡住時 interactive_open 照沒有 human 行時的既有分支處理（S5），raw owner
-//!   console 的 human mirror lease 在時，既有分支在 human 最後一次鍵入後 `HUMAN_ACTIVE_WINDOW_S`（60 s，含邊界）內
-//!   回 SESSION_INTERACTIVE_BUSY，超過後才以 soft preempt 取得 lease。兩列因此在最後一次鍵入後 61 s 取得 lease；
-//!   卡住後、human 仍視為活躍的 10～60 s 之間的結果待編排者裁決，本檔不斷言。
+//! - interactive_open（S5，編排者更正第 7 點）：卡住時 #53 soft preempt 不受 human 活躍視窗
+//!   （`HUMAN_ACTIVE_WINDOW_S`）阻擋，P06、P07 在 th+W+1 ms 取得 lease；沒有 human 行時照舊（P16），請求者為
+//!   `human:` 時卡住也不 soft preempt（P17）。
 
 #![cfg(feature = "test-fakes")]
 
@@ -49,9 +47,6 @@ const SEC: u64 = 1_000_000_000;
 const HUMAN: &str = "i364-human";
 const ARBITRATION: &str = "command_human_arbitration";
 const PENDING_HUMAN: &str = "pending_human";
-/// 最後一次 human 鍵入後 61 s：已超過 `HUMAN_ACTIVE_WINDOW_S`（60 s，含邊界），human console 不再視為活躍，
-/// 既有 interactive_open 分支以 soft preempt 取得 lease。
-const PAST_HUMAN_ACTIVE: u64 = 61 * SEC;
 
 fn w_ns() -> u64 {
     W.as_nanos() as u64
@@ -807,20 +802,16 @@ fn i364p_trusted_human_not_pending() {
     assert_no_arbitration(h, &id, "可信 human");
 }
 
-fn assert_past_human_active_window() {
-    assert!(
-        PAST_HUMAN_ACTIVE > (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64,
-        "PAST_HUMAN_ACTIVE 須超過 human 活躍視窗"
-    );
-}
-
-/// interactive_open 回應中可比較的部分（去掉每次不同的 lease id 與 session 快照）。
+/// interactive_open 回應中可比較的部分（去掉每次不同的 lease id 與 session 快照），依鍵排序。
 fn lease_shape(resp: &PyDict) -> Vec<(String, PyValue)> {
-    resp.0
+    let mut shape: Vec<(String, PyValue)> = resp
+        .0
         .iter()
         .filter(|(k, _)| !matches!(k.as_str(), "interactive_id" | "session"))
         .map(|(k, v)| (k.to_string(), v.clone()))
-        .collect()
+        .collect();
+    shape.sort_by(|a, b| a.0.cmp(&b.0));
+    shape
 }
 
 fn lease_id_of(resp: &PyDict) -> String {
@@ -830,28 +821,40 @@ fn lease_id_of(resp: &PyDict) -> String {
         .to_string()
 }
 
-/// P06（S5）：human 行在途但未卡住時 interactive_open 回 SESSION_BUSY；卡住後放行，照沒有 human 行時的既有分支
-/// 取得 lease（形狀與對照相同）。agent 以 lease 送 `:q\r`、板子回 prompt 後 human 行結案，關閉 lease 後的命令
-/// 不是 PENDING、不等待。放行時點見檔頭（最後一次鍵入後 61 s）。
+/// #53 soft preempt 取得的 agent lease，照既有 soft preempt 測試的斷言方式（`ok:true`、`soft_preempted:true`、
+/// `recovery_mode:false`），並確認回應除 `interactive_id` 與 `session` 外沒有其他鍵。回傳 lease id。
+fn assert_soft_preempted(resp: &PyDict, what: &str) -> String {
+    assert_eq!(
+        lease_shape(resp),
+        vec![
+            ("ok".to_string(), PyValue::Bool(true)),
+            ("recovery_mode".to_string(), PyValue::Bool(false)),
+            ("soft_preempted".to_string(), PyValue::Bool(true)),
+        ],
+        "{what}：{resp:?}"
+    );
+    assert!(resp.get("session").is_some(), "{what}：{resp:?}");
+    lease_id_of(resp)
+}
+
+/// raw owner console 的 human lease 在時，interactive_open 不開 lease 的回應：SESSION_INTERACTIVE_BUSY，帶該 human
+/// lease 的 id。
+fn human_lease_busy(g: &GateRig) -> PyDict {
+    let mut busy = PyDict::new();
+    busy.insert("ok", PyValue::Bool(false));
+    busy.insert("error_code", PyValue::from("SESSION_INTERACTIVE_BUSY"));
+    busy.insert(
+        "interactive_session_id",
+        PyValue::from(g.human_lease.clone()),
+    );
+    busy
+}
+
+/// P06（S5，編排者更正第 7 點）：human 行在途但未卡住時 interactive_open 回 SESSION_BUSY；卡住後（th+W+1 ms，
+/// human 最後一次鍵入仍在 `HUMAN_ACTIVE_WINDOW_S` 內）以 #53 soft preempt 取得 lease。agent 以 lease 送 `:q\r`、
+/// 板子回 prompt 後 human 行結案，關閉 lease 後的命令不是 PENDING、不等待。
 #[test]
 fn i364p_interactive_open_allowed_when_stuck() {
-    assert_past_human_active_window();
-    // 對照：沒有 human 行（human 只送不含終止符的 `j`），同樣在最後一次鍵入後 61 s 開 lease。
-    let baseline = gate_rig();
-    let tj = baseline.human(b"j");
-    assert_eq!(
-        baseline.h.rx.human_lines_open_for_test(),
-        0,
-        "對照：不含終止符的按鍵不開 human 行"
-    );
-    advance_to(&baseline.h, tj + PAST_HUMAN_ACTIVE);
-    let expected = interactive_open_agent(&baseline.h);
-    assert_eq!(
-        expected.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "對照：{expected:?}"
-    );
-
     let g = gate_rig();
     let h = &g.h;
     let th = vi_opened(&g);
@@ -883,24 +886,14 @@ fn i364p_interactive_open_allowed_when_stuck() {
     let _ = h.get_state();
     assert_eq!(h.wal_tx_payloads().len(), tx0, "th+W−1 ns：零 TX");
 
-    // 卡住且 human 已不活躍：照既有分支取得 lease。
-    advance_to(h, th + PAST_HUMAN_ACTIVE);
+    // th+W+1 ms：卡住，soft preempt 不受 human 活躍視窗阻擋。
+    advance_to(h, th + w_ns() + MS);
     assert!(
         h.rx.human_lines_open_for_test() > 0,
         "human 行仍在途（卡住），不是因結案而放行"
     );
     let opened = interactive_open_agent(h);
-    assert_eq!(
-        opened.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "卡住後應取得 lease：{opened:?}"
-    );
-    assert_eq!(
-        lease_shape(&opened),
-        lease_shape(&expected),
-        "lease 形狀應與沒有 human 行時相同：stuck={opened:?} baseline={expected:?}"
-    );
-    let lease = lease_id_of(&opened);
+    let lease = assert_soft_preempted(&opened, "th+W+1 ms 卡住後應以 soft preempt 取得 lease");
 
     // agent 以 lease 送 `:q\r`，板子其後 1 ms 回 prompt：human 行依第一張 R2 結案。不斷言結案的確切時刻
     // （C7），推進到 prompt 之後 900 ms 再斷言（agent lease 的 3 s 期限尚未到）。
@@ -941,24 +934,18 @@ fn i364p_interactive_open_allowed_when_stuck() {
     assert_no_arbitration(h, &id, "關閉 lease 之後的命令");
 }
 
-/// P07（S1、S5；補第一張未測的規則）：interactive_send 的位元組不更新「最後一次 human TX」。卡住後取得 lease、
-/// 以 interactive_send 送 `j`（沒有終止符，板子不回 prompt），lease 仍開著時提交的命令回 PENDING，`idle_s` 從
-/// human 的 TX 起算（若 interactive_send 重計 W，命令會改為等待中）。放行時點見檔頭（最後一次鍵入後 61 s）。
+/// P07（S1、S5；補第一張未測的規則）：interactive_send 的位元組不更新「最後一次 human TX」。卡住後於 th+W+1 ms
+/// 以 soft preempt 取得 lease、th+W+2 ms 以 interactive_send 送 `j`（沒有終止符，板子不回 prompt），th+W+3 ms 在
+/// lease 仍開著時提交的命令回 PENDING，`idle_s` 從 human 的 TX 起算（若 interactive_send 重計 W，命令會改為等待中）。
 #[test]
 fn i364p_interactive_send_does_not_reset_idle() {
-    assert_past_human_active_window();
     let g = gate_rig();
     let h = &g.h;
     let th = vi_opened(&g);
-    let ta = th + PAST_HUMAN_ACTIVE;
+    let ta = th + w_ns() + MS;
     advance_to(h, ta);
     let opened = interactive_open_agent(h);
-    assert_eq!(
-        opened.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "卡住後應取得 lease：{opened:?}"
-    );
-    let lease = lease_id_of(&opened);
+    let lease = assert_soft_preempted(&opened, "th+W+1 ms 卡住後應以 soft preempt 取得 lease");
     advance_to(h, ta + MS);
     let sent = h.request(SessionRequest::InteractiveSend {
         interactive_id: lease,
@@ -970,7 +957,68 @@ fn i364p_interactive_send_does_not_reset_idle() {
     advance_to(h, ta + 2 * MS);
     let at = h.clock.mono_ns();
     let resp = submit_resp(h, "printf X", |_| {});
-    assert_pending(h, &resp, 61.002, at, "lease 仍開著時提交");
+    assert_pending(h, &resp, 10.003, at, "lease 仍開著時提交");
+}
+
+/// P16（編排者更正第 7 點，守門：不卡住時照舊）：沒有 human 行（human 只送不含終止符的 `j`）時 #53 不變。human
+/// 最後一次鍵入後 `HUMAN_ACTIVE_WINDOW_S`（60 s，含邊界）內 interactive_open 回 SESSION_INTERACTIVE_BUSY（帶 human
+/// lease 的 id、零 TX），超過後才以 soft preempt 取得 lease。tj+W+1 ms 是 human 行在途時已算卡住的時點。
+#[test]
+fn i364p_no_line_keeps_human_active_window() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tj = g.human(b"j");
+    assert_eq!(
+        h.rx.human_lines_open_for_test(),
+        0,
+        "不含終止符的按鍵不開 human 行"
+    );
+
+    advance_to(h, tj + w_ns() + MS);
+    let tx0 = h.wal_tx_payloads().len();
+    let busy = interactive_open_agent(h);
+    assert_eq!(busy, human_lease_busy(&g), "tj+W+1 ms：human 仍視為活躍");
+    let _ = h.get_state();
+    assert_eq!(h.wal_tx_payloads().len(), tx0, "tj+W+1 ms：零 TX");
+    assert_eq!(
+        h.rx.human_lines_open_for_test(),
+        0,
+        "tj+W+1 ms：仍沒有 human 行"
+    );
+
+    // 超過 human 活躍視窗 1 s。
+    let past_active = (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64 + SEC;
+    advance_to(h, tj + past_active);
+    let opened = interactive_open_agent(h);
+    assert_soft_preempted(&opened, "human 活躍視窗之後應以 soft preempt 取得 lease");
+}
+
+/// P17（編排者更正第 7 點，守門：卡住時放寬的其餘條件不變）：卡住時請求者為 `human:` 開頭的 owner，
+/// interactive_open 不 soft preempt，回應與修改前相同（既有 human lease 的 SESSION_INTERACTIVE_BUSY），零 TX，
+/// human 仍為 raw owner。
+#[test]
+fn i364p_stuck_human_requester_not_preempted() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = vi_opened(&g);
+    advance_to(h, th + w_ns() + MS);
+    assert!(
+        h.rx.human_lines_open_for_test() > 0,
+        "human 行仍在途（卡住）"
+    );
+    let tx0 = h.wal_tx_payloads().len();
+    let resp = h.request(SessionRequest::InteractiveOpen {
+        owner: "human:i364-other".into(),
+        timeout_s: 3.0,
+        command: String::new(),
+        allow_attached: false,
+    });
+    assert_eq!(resp, human_lease_busy(&g), "卡住時 human: 請求者");
+    let _ = h.get_state();
+    assert_eq!(h.wal_tx_payloads().len(), tx0, "零 TX");
+    // human 仍為 raw owner：按鍵不推進時鐘即送出（沒有進 DeferredBuffer）。
+    let at = h.clock.mono_ns();
+    assert_eq!(g.human(b"j"), at, "human 仍為 raw owner");
 }
 
 /// P08（第一張 R1，補未測的規則）：interactive_send 的終止符不開啟 human 行。
