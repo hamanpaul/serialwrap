@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,7 +26,7 @@ from typing import Any
 import yaml
 
 from tools.stage3 import disposition as _disposition
-from tools.stage3.jsonio import parse_iso
+from tools.stage3.jsonio import atomic_write_text, dumps_compact, dumps_report, parse_iso
 from tools.stage3.reason_codes import HarnessError
 
 L2_VERDICTS: frozenset[str] = frozenset({"PASS", "FAIL", "SKIP", "XFAIL", "XPASS", "ERROR"})
@@ -42,6 +44,8 @@ _REQUIRED_SKIP_VERDICTS: frozenset[str] = frozenset({"SKIP", "ERROR"})
 _L2_COMPARABLE_VERDICTS: frozenset[str] = L2_VERDICTS - _REQUIRED_SKIP_VERDICTS
 
 _COMPARATOR = "HARNESS_COMPARATOR_ERROR"
+# EL-6：單段只涵蓋出口的部分案例，出口 verdict 待 assemble_exit_reports 組合（不是比較器錯誤）。
+_SEGMENT_PENDING = "HARNESS_CASE_SET_INCOMPLETE"
 _SUITE = "HARNESS_SUITE_INFRA_ERROR"
 _BASELINE = "HARNESS_BASELINE_INVALID"
 _OD09_NOT_FROZEN = "HARNESS_OD09_NOT_FROZEN"
@@ -361,8 +365,9 @@ def combine(
         pending = _not_in_segment(diff)
         if verdict == PASS and pending:
             # EL-6：單段的比較輸出只列各（列, 側）結果與「不屬本段」清單，不算出口 verdict；
-            # 有不屬本段的列時，出口 verdict 只能由 assemble_exit 組合全部分段後算出。FAIL 優先序不受影響。
-            return INFRA_ERROR, _COMPARATOR, _unique([
+            # 有不屬本段的列時，出口 verdict 只能由 assemble_exit_reports 組合全部分段後算出。FAIL 優先序不受影響。
+            # 本段仍不判 PASS（runner 的 verdict 詞彙沒有「待組合」），原因碼標明本段只涵蓋部分案例、不是比較器錯誤。
+            return INFRA_ERROR, _SEGMENT_PENDING, _unique([
                 *combined,
                 "segment assembly: single segment cannot decide the exit verdict (rows not in segment: "
                 + "; ".join(f"{side}={','.join(cases)}" for side, cases in pending.items() if cases) + ")",
@@ -1512,6 +1517,10 @@ _SHA256_TEXT_RE = re.compile(r"[0-9a-f]{64}")
 _REVISION_TEXT_RE = re.compile(r"[0-9a-f]{40}")
 _EXTERNAL_EVIDENCE_KEYS = frozenset({"execution_location", "bundle_sha256", "result", "executor"})
 _L1_VERDICTS = frozenset({PASS, FAIL, "SKIP", "ERROR"})
+# 與 ab_runner.VERDICT_PRECEDENCE 相同的嚴重度（左者優先）；出口組合另在 PASS 之前插入 INCOMPLETE。
+ABORTED = "ABORTED"
+_RUN_PRECEDENCE: tuple[str, ...] = (FAIL, BASELINE_INVALID, INFRA_ERROR, ABORTED, PASS)
+_EXIT_PRECEDENCE: tuple[str, ...] = (FAIL, BASELINE_INVALID, INFRA_ERROR, ABORTED, INCOMPLETE, PASS)
 NA_RESOLVED = "na_resolved"
 NA_UNRESOLVED = "na_unresolved"
 EXTERNAL_PENDING = "EXTERNAL_PENDING"
@@ -1589,14 +1598,17 @@ def assemble_exit(
     """組合一個（出口, 平台）各地點分段的比較輸出，逐列計分並算出口 verdict（DP-4、EL-6）。
 
     ``segments``：每段 ``{execution_location, b_release_manifest_sha256, a_pair_manifest_sha256, tools_sha256,
-    disposition_sha256, b_git_revision, a_status, b_status, diff}``，``diff`` 為該段 ``ab_diff.diff_l15`` 的輸出。
+    disposition_sha256, b_git_revision, a_status, b_status, diff}``，``diff`` 為該段 ``ab_diff.diff_l15`` 的輸出；
+    選填 ``run_status``（``{verdict, reason_code}``）：該段 runner 在比較之外的判定（側別中止、release 未確認、
+    清理違規等；``assemble_exit_reports`` 從段報告的事件序列取得），與該段的 combine 結果依 runner 的優先序取較嚴重者。
     ``l1_results``：L1 執行結果摘要（``{git_revision, source, sets, nodes}``），只採 ``git_revision`` 等於 B 候選 commit 者。
     ``external_evidence``：``{case: {execution_location, bundle_sha256, result, executor}}``（EXTERNAL 列）。
 
     EL-6 的四個條件全部成立才組合，否則記 ``segment assembly: <原因>``、出口 INCOMPLETE；回傳的 ``rows`` 逐列列出
-    該出口分母鎖的每一案（不縮分母，DP-2）。出口 verdict：任一段或任一列 FAIL → FAIL（真 FAIL 不降級）；
-    否則任一段 INFRA_ERROR／BASELINE_INVALID 依序；否則組合條件不成立或有未解決的列 → INCOMPLETE；否則 PASS。
-    目前只支援 L1.5 出口（L2／L3 的處置計分屬 D-PR1b）。
+    該出口分母鎖的每一案（不縮分母，DP-2）。逐列 FAIL 只採該段 combine 核實的 B 側產品失敗；出口 verdict 依
+    ``FAIL > BASELINE_INVALID > INFRA_ERROR > ABORTED > INCOMPLETE > PASS``（與 runner 的優先序相同）：任一段 FAIL
+    或已核實的外部 FAIL → FAIL（真 FAIL 不降級）；否則依序取各段的 BASELINE_INVALID／INFRA_ERROR／ABORTED；
+    否則組合條件不成立或有未解決的列 → INCOMPLETE；否則 PASS。目前只支援 L1.5 出口（L2／L3 的處置計分屬 D-PR1b）。
     """
     if not isinstance(disposition, _disposition.DispositionTable):
         raise HarnessError(_COMPARATOR, "disposition 必須是 tools.stage3.disposition 讀出的處置表")
@@ -1663,13 +1675,29 @@ def assemble_exit(
     b_manifest = identity.get("b_release_manifest_sha256")
 
     # 各段單獨的判表（不屬本段的清單由組合處理，不再讓單段守門介入）。
+    # 逐列的 FAIL 只採該段 combine 用的同一組已核實 B 側產品失敗（collect_product_failures），
+    # 不從逐案 verdict 字串另造 FAIL：未核實的 FAIL 留給該段的 INFRA，A 側 FAIL 是基線無效（STAGE3-dab2638-2）。
     segment_verdicts: list[tuple[str, str, str | None, list[str]]] = []
+    verified_b: dict[str, set[str]] = {}
     for location, segment, diff in valid_segments:
         view = {key: value for key, value in diff.items() if key != "not_in_segment"}
         verdict, reason_code, segment_notes = combine(
             "l1.5", a_status=str(segment.get("a_status")), b_status=str(segment.get("b_status")),
             diff=view, registered=registered,
         )
+        verified_b[location] = {
+            str(row.get("case")) for row in collect_product_failures("l1.5", diff=view, registered=registered)
+        } if verdict == FAIL else set()
+        run_status = segment.get("run_status")
+        if run_status is not None:
+            run_verdict = run_status.get("verdict") if isinstance(run_status, Mapping) else None
+            run_reason = run_status.get("reason_code") if isinstance(run_status, Mapping) else None
+            if run_verdict not in _RUN_PRECEDENCE or not (run_reason is None or isinstance(run_reason, str)):
+                problem(f"segment run status invalid: {location}")
+            elif _RUN_PRECEDENCE.index(run_verdict) <= _RUN_PRECEDENCE.index(verdict) and run_verdict != PASS:
+                # runner 在比較之外的判定（同級時以 runner 為準：它依事件發生順序取原因碼）。
+                verdict, reason_code = run_verdict, run_reason
+                segment_notes = [*segment_notes, f"segment run verdict: {run_verdict} {run_reason}"]
         segment_verdicts.append((location, verdict, reason_code, segment_notes))
         notes.extend(f"[{location}] {note}" for note in segment_notes)
     segment_verdict = {location: verdict for location, verdict, _reason, _notes in segment_verdicts}
@@ -1722,7 +1750,7 @@ def assemble_exit(
         return verdict, location
 
     report_rows: list[dict[str, Any]] = []
-    row_fail = False
+    external_fail = False
     blocking_unresolved: list[str] = []
     for case_id in sorted(rows):
         row = rows[case_id]
@@ -1742,7 +1770,7 @@ def assemble_exit(
             segment_ok = all(
                 segment_verdict.get(executed_at.get(side, "")) == PASS for side in sides
             )
-            if any(verdicts[side] == FAIL for side in sides):
+            if case_id in verified_b.get(executed_at.get("b", ""), set()):
                 status = FAIL
             elif all(verdicts[side] == PASS for side in sides) and segment_ok:
                 status, resolved = PASS, True
@@ -1775,9 +1803,9 @@ def assemble_exit(
                 blocks = False
                 if note and note.startswith("external post_release evidence FAIL"):
                     # 設計未定此情況的出口判定（SPEC-GAP）；已知的外部 FAIL 不得被隱藏，出口判 FAIL。
-                    row_fail = True
+                    external_fail = True
             elif status == FAIL:
-                row_fail = True
+                external_fail = True
         a02: list[dict[str, Any]] = []
         for node in row.a02_extra_nodes:
             evidence = _l1_verdicts(l1_results, candidate, "nodes", node)
@@ -1789,8 +1817,6 @@ def assemble_exit(
                 if status == PASS:
                     status = UNRESOLVED
                 resolved = False
-        if status == FAIL and code != _disposition.EXTERNAL:
-            row_fail = True
         if blocks and not resolved:
             blocking_unresolved.append(case_id)
         entry: dict[str, Any] = {
@@ -1805,19 +1831,15 @@ def assemble_exit(
             entry["a02_extra_nodes"] = a02
         report_rows.append(entry)
 
-    verdicts_seen = {verdict for _location, verdict, _reason, _notes in segment_verdicts}
-    reason_code: str | None = None
-    if FAIL in verdicts_seen or row_fail:
-        verdict = FAIL
-    elif INFRA_ERROR in verdicts_seen:
-        verdict = INFRA_ERROR
-        reason_code = next(reason for _loc, item, reason, _n in segment_verdicts if item == INFRA_ERROR)
-    elif BASELINE_INVALID in verdicts_seen:
-        verdict, reason_code = BASELINE_INVALID, _BASELINE
-    elif assembly or blocking_unresolved:
-        verdict = INCOMPLETE
-    else:
-        verdict = PASS
+    # 出口 verdict：已核實的外部 FAIL 視同一段 FAIL；其餘依 runner 的優先序取各段最嚴重者（同級取先列者的原因碼）。
+    candidates: list[tuple[str, str | None]] = [(item, reason) for _loc, item, reason, _n in segment_verdicts]
+    if external_fail:
+        candidates.append((FAIL, None))
+    if assembly or blocking_unresolved:
+        candidates.append((INCOMPLETE, None))
+    verdict, reason_code = min(candidates, key=lambda item: _EXIT_PRECEDENCE.index(item[0]), default=(PASS, None))
+    if verdict == FAIL:
+        reason_code = None
     if blocking_unresolved:
         notes.append(f"unresolved rows: {', '.join(blocking_unresolved)}")
     return {
@@ -1862,6 +1884,310 @@ def validate_exit_report(report: Any, exit_id: str, platform: str, *, dispositio
     return problems
 
 
+# ---------------------------------------------------------------------------
+# Stage 3 D-PR1：正式 runner 段報告的出口組合入口（EL-6；astra 第 1 輪 STAGE3-dab2638-1）
+# ---------------------------------------------------------------------------
+
+EXIT_ASSEMBLY_KIND = "stage3-exit-assembly"
+_SEGMENT_REPORT_SCHEMA = 2
+_COMBINE_POINT = "round.combine"
+
+
+def _single_value(rows: list[Mapping[str, Any]], key: str) -> tuple[Any, bool]:
+    """多列的同一欄位：回傳（唯一值, 是否有多個不同值）；沒有任何列時為（None, False）。"""
+    values: list[Any] = []
+    for row in rows:
+        value = row.get(key)
+        if value not in values:
+            values.append(value)
+    if len(values) == 1:
+        return values[0], False
+    return None, len(values) > 1
+
+
+def _side_status(rows: list[Mapping[str, Any]]) -> str:
+    """runner 的 ``_suite_status``：該輪該側 suite 的狀態；沒有 suite 結果時為 INFRA_ERROR。"""
+    if len(rows) != 1:
+        return INFRA_ERROR
+    suite = rows[0].get("suite")
+    status = suite.get("status") if isinstance(suite, Mapping) else None
+    return status if isinstance(status, str) else INFRA_ERROR
+
+
+def _pending_marker(event: Mapping[str, Any], round_diffs: Mapping[int, Any]) -> bool:
+    """該事件是否為單段「待組合」標記：``round.combine`` 的 INFRA_ERROR／待組合原因碼，且該輪比較輸出確有不屬本段的列。"""
+    if event.get("point") != _COMBINE_POINT or (event.get("verdict"), event.get("reason_code")) != (
+            INFRA_ERROR, _SEGMENT_PENDING):
+        return False
+    diff = round_diffs.get(event.get("round")) if isinstance(event.get("round"), int) else None
+    return bool(_not_in_segment(diff if isinstance(diff, Mapping) else None))
+
+
+def _segment_run_status(events: list[Any], round_diffs: Mapping[int, Any]) -> dict[str, Any] | None:
+    """段報告事件序列中，排除「待組合」標記後最嚴重的 runner 判定（同級取 seq 最早者）；沒有則為 ``None``。
+
+    比較本身由組合器以該輪保存的比較輸出重算；其餘事件（側別中止、release、清理、已入冊的產品 FAIL 等）照 runner
+    的優先序保留，所以真正的 INFRA／FAIL 不會被「待組合」遮蓋。
+    """
+    found: list[tuple[int, int, str, str | None]] = []
+    for position, event in enumerate(events):
+        if not isinstance(event, Mapping):
+            continue
+        verdict = event.get("verdict")
+        if verdict not in _RUN_PRECEDENCE or verdict == PASS or _pending_marker(event, round_diffs):
+            continue
+        reason = event.get("reason_code")
+        seq = event.get("seq")
+        found.append((
+            _RUN_PRECEDENCE.index(verdict),
+            seq if isinstance(seq, int) and not isinstance(seq, bool) else position,
+            verdict,
+            reason if isinstance(reason, str) else None,
+        ))
+    if not found:
+        return None
+    _rank, _seq, verdict, reason = min(found)
+    return {"verdict": verdict, "reason_code": None if verdict == FAIL else reason}
+
+
+def _load_segment_report(
+    index: int, path: Any, exit_id: str, platform: str,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """讀一份 ``run_ab`` 段報告（``ab-report.json``），取出 EL-6 組合所需的身分、runner 判定與各輪比較輸出。"""
+    label = f"segment[{index}]"
+    try:
+        data = Path(path).read_bytes()
+    except (OSError, TypeError, ValueError) as exc:
+        return None, [f"{label} report unreadable: {type(exc).__name__}"]
+    try:
+        report = json.loads(data.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        return None, [f"{label} report is not valid JSON: {type(exc).__name__}"]
+    if not isinstance(report, Mapping):
+        return None, [f"{label} report root is not an object"]
+    if report.get("schema_version") != _SEGMENT_REPORT_SCHEMA or report.get("layer") != "l1.5":
+        return None, [f"{label} report is not an L1.5 run report (schema_version 2)"]
+    problems: list[str] = []
+    if report.get("platform") != platform:
+        problems.append(f"{label} platform differs: {report.get('platform')!r}")
+    if report.get("exit_item_id") != exit_id:
+        problems.append(f"{label} exit differs: {report.get('exit_item_id')!r}")
+    try:
+        location = _disposition.check_engine_location(report.get("execution_location"))
+    except _disposition.DispositionError:
+        return None, [*problems, f"{label} execution location invalid: {report.get('execution_location')!r}"]
+
+    sides = report.get("sides")
+    side_rows = [row for row in sides if isinstance(row, Mapping)] if isinstance(sides, list) else []
+    a_rows = [row for row in side_rows if row.get("label") == "A"]
+    b_rows = [row for row in side_rows if row.get("label") == "B"]
+    identity: dict[str, Any] = {}
+    for key, rows, field in (
+        ("a_pair_manifest_sha256", a_rows, "release_manifest_sha256"),
+        ("b_release_manifest_sha256", b_rows, "release_manifest_sha256"),
+        ("b_git_revision", b_rows, "git_revision"),
+    ):
+        identity[key], ambiguous = _single_value(rows, field)
+        if ambiguous:
+            problems.append(f"{label} {key} ambiguous within the report")
+    tools = report.get("tools")
+    identity["tools_sha256"] = (
+        hashlib.sha256(dumps_compact(tools).encode("utf-8")).hexdigest() if isinstance(tools, list) and tools else None
+    )
+
+    rounds: dict[int, dict[str, Any]] = {}
+    raw_rounds = report.get("rounds")
+    for item in raw_rounds if isinstance(raw_rounds, list) else []:
+        number = item.get("round") if isinstance(item, Mapping) else None
+        if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+            problems.append(f"{label} round entry invalid")
+            continue
+        if number in rounds:
+            problems.append(f"{label} duplicate round {number}")
+            continue
+        diff = item.get("diff")
+        rounds[number] = {
+            "a_status": _side_status([row for row in a_rows if row.get("round") == number]),
+            "b_status": _side_status([row for row in b_rows if row.get("round") == number]),
+            "diff": diff if isinstance(diff, Mapping) else None,
+        }
+        if isinstance(diff, Mapping) and diff.get("execution_location") != location:
+            problems.append(f"{label} round {number} comparison location differs from the run manifest")
+    diffs = [entry["diff"] for entry in rounds.values() if entry["diff"] is not None]
+    identity["disposition_sha256"], ambiguous = _single_value(diffs, "disposition_sha256")
+    if ambiguous:
+        problems.append(f"{label} disposition_sha256 differs between rounds")
+    events = report.get("events")
+    if not isinstance(events, list):
+        problems.append(f"{label} event journal missing")
+        events = []
+    run_status = _segment_run_status(events, {number: entry["diff"] for number, entry in rounds.items()})
+    return {
+        "report_sha256": hashlib.sha256(data).hexdigest(),
+        "execution_location": location,
+        **identity,
+        "run_status": run_status,
+        "rounds": rounds,
+    }, problems
+
+
+def _merged_rows(disposition: Any, exit_id: str, platform: str,
+                 results: list[tuple[int, Mapping[str, Any]]]) -> list[dict[str, Any]]:
+    """各輪的逐列計分合成出口報告的逐列輸出：每輪都解決才算解決；任一輪 FAIL 即 FAIL；各輪狀態不同時為未解決。"""
+    expected = disposition.exit_rows(exit_id, platform)
+    per_case: dict[str, list[tuple[int, Mapping[str, Any]]]] = {case_id: [] for case_id in expected}
+    for number, result in results:
+        for row in result.get("rows") or []:
+            if isinstance(row, Mapping) and row.get("case_id") in per_case:
+                per_case[row["case_id"]].append((number, row))
+    merged: list[dict[str, Any]] = []
+    for case_id in sorted(expected):
+        entries = per_case[case_id]
+        statuses = [row.get("status") for _number, row in entries]
+        if FAIL in statuses:
+            status = FAIL
+        elif statuses and all(item == statuses[0] for item in statuses):
+            status = statuses[0]
+        else:
+            status = UNRESOLVED
+        merged.append({
+            "case_id": case_id,
+            "disposition": expected[case_id].disposition,
+            "status": status,
+            "resolved": bool(entries) and len(entries) == len(results)
+            and all(row.get("resolved") is True for _number, row in entries),
+            "execution_location": expected[case_id].location,
+            "executed_at": dict(entries[0][1].get("executed_at") or {}) if entries else {},
+            "rounds": [
+                {"round": number, "status": row.get("status"), "resolved": row.get("resolved") is True,
+                 "executed_at": dict(row.get("executed_at") or {})}
+                for number, row in entries
+            ],
+        })
+    return merged
+
+
+def assemble_exit_reports(
+    exit_id: str,
+    platform: str,
+    *,
+    disposition: Any,
+    reports: list[Any],
+    registered: Mapping[str, str],
+    l1_results: list[Mapping[str, Any]] | None = None,
+    external_evidence: Mapping[str, Mapping[str, Any]] | None = None,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """EL-6 的正式出口組合：讀各地點 ``run_ab`` 的段報告（``ab-report.json``），組合成一個（出口, 平台）的出口報告。
+
+    一次 ``run_ab`` 只跑一個 ``execution_location``，有「不屬本段」的列時該段的 runner verdict 只是待組合
+    （``combine`` 回 INFRA_ERROR／``HARNESS_CASE_SET_INCOMPLETE``），出口 verdict 只由這裡算：
+
+    - 身分（EL-6 條件 1）取自段報告本身：A／B 側列的 ``release_manifest_sha256``、B 側列的 ``git_revision``、
+      ``tools`` 列的 canonical JSON SHA256、各輪比較輸出的 ``disposition_sha256``；不接受呼叫端另給的身分值；
+    - 每輪分別組合（複驗的兩輪都要組合成功，比照 runner「每個 planned round 都要 PASS」）；各段的輪次集合不同 →
+      ``segment assembly: segments disagree on rounds``；
+    - 各段的 runner 判定由事件序列取得，排除「待組合」標記後照 runner 優先序併入該段（真正的 INFRA／FAIL 不被遮蓋）；
+    - ``registered``：該出口凍結的 ``allowed_differences`` 讀出的登記（``load_registered_changes``）；
+      ``l1_results``、``external_evidence`` 同 ``assemble_exit``。
+
+    回傳出口報告（``rows`` 逐列列出分母，DP-2）；給 ``out_path`` 時另寫成 JSON（路徑已存在時拒絕）。報告內只記段報告的
+    SHA256 與序號，不記本機路徑。
+    """
+    if not isinstance(disposition, _disposition.DispositionTable):
+        raise HarnessError(_COMPARATOR, "disposition 必須是 tools.stage3.disposition 讀出的處置表")
+    if not isinstance(exit_id, str) or not exit_id or not isinstance(platform, str) or not platform:
+        raise HarnessError(_COMPARATOR, "exit_id 與 platform 必須是非空字串")
+    if not _l15_exit(exit_id):
+        raise HarnessError(_COMPARATOR, f"assemble_exit_reports 目前只支援 L1.5 出口：{exit_id}")
+    if not disposition.exit_rows(exit_id, platform):
+        raise HarnessError(_COMPARATOR, f"處置表沒有這個（出口, 平台）：{exit_id} {platform}")
+    if not isinstance(reports, list):
+        raise HarnessError(_COMPARATOR, "reports 必須是段報告路徑的清單")
+    if not isinstance(registered, Mapping):
+        raise HarnessError(_COMPARATOR, "registered 必須是映射")
+    if out_path is not None and os.path.lexists(str(out_path)):
+        raise HarnessError(_COMPARATOR, "出口報告路徑已存在")
+
+    problems: list[str] = []
+    segments: list[dict[str, Any]] = []
+    for index, path in enumerate(reports):
+        segment, segment_problems = _load_segment_report(index, path, exit_id, platform)
+        problems.extend(segment_problems)
+        if segment is None:
+            continue
+        if any(item["report_sha256"] == segment["report_sha256"] for item in segments):
+            problems.append(f"segment[{index}] duplicate segment report")
+            continue
+        segments.append(segment)
+    if not reports:
+        problems.append("no segment reports")
+
+    round_sets = {tuple(sorted(segment["rounds"])) for segment in segments}
+    if len(round_sets) > 1:
+        problems.append("segments disagree on rounds")
+    numbers = sorted({number for segment in segments for number in segment["rounds"]})
+    if segments and not numbers:
+        problems.append("no comparison rounds")
+
+    identity_keys = (*_SEGMENT_IDENTITY_KEYS, "execution_location")
+    results: list[tuple[int, dict[str, Any]]] = []
+    for number in numbers:
+        round_segments = [
+            {
+                **{key: segment[key] for key in identity_keys},
+                **segment["rounds"][number],
+                "run_status": segment["run_status"],
+            }
+            for segment in segments if number in segment["rounds"]
+        ]
+        results.append((number, assemble_exit(
+            exit_id, platform, disposition=disposition, segments=round_segments,
+            l1_results=l1_results, external_evidence=external_evidence, registered=registered,
+        )))
+
+    candidates: list[tuple[str, str | None]] = [(result["verdict"], result["reason_code"]) for _n, result in results]
+    candidates.extend(
+        (segment["run_status"]["verdict"], segment["run_status"]["reason_code"])
+        for segment in segments if segment["run_status"] is not None
+    )
+    assembly = [f"segment assembly: {detail}" for detail in problems]
+    if assembly or not results:
+        candidates.append((INCOMPLETE, None))
+    verdict, reason_code = min(candidates, key=lambda item: _EXIT_PRECEDENCE.index(item[0]))
+    if verdict == FAIL:
+        reason_code = None
+    document = {
+        "schema_version": 1,
+        "kind": EXIT_ASSEMBLY_KIND,
+        "exit": exit_id,
+        "platform": platform,
+        "disposition_sha256": disposition.sha256,
+        "verdict": verdict,
+        "reason_code": reason_code,
+        "segments": [
+            {
+                "index": index,
+                "report_sha256": segment["report_sha256"],
+                **{key: segment[key] for key in identity_keys},
+                "run_verdict": segment["run_status"]["verdict"] if segment["run_status"] else None,
+                "run_reason_code": segment["run_status"]["reason_code"] if segment["run_status"] else None,
+                "rounds": sorted(segment["rounds"]),
+            }
+            for index, segment in enumerate(segments)
+        ],
+        "rounds": [
+            {"round": number, "verdict": result["verdict"], "reason_code": result["reason_code"],
+             "segments": result["segments"], "notes": result["notes"]}
+            for number, result in results
+        ],
+        "rows": _merged_rows(disposition, exit_id, platform, results),
+        "notes": _unique([*assembly, *(note for _n, result in results for note in result["notes"])]),
+    }
+    if out_path is not None:
+        atomic_write_text(Path(out_path), dumps_report(document))
+    return document
+
 __all__ = [
     "EXTERNAL_PENDING",
     "L2_VERDICTS",
@@ -1872,6 +2198,7 @@ __all__ = [
     "FIELD_SCOPE_MATCHES",
     "FieldScope",
     "assemble_exit",
+    "assemble_exit_reports",
     "case_changes",
     "combine",
     "collect_product_failures",
