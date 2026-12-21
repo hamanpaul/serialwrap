@@ -121,6 +121,8 @@ serialwrap cmd submit --selector COM0 --cmd "cat /proc/version" --source agent:d
 
 Rust daemon 中，profile 設了 `max_console_line_chars` 的 session，`cmd submit` 會以命令 UTF-8 位元組數檢查單行上限；超過時回 `CMD_TOO_LONG`，`limit` 為 profile 值，命令不入列且不送 UART。此限制套用所有 `cmd submit` mode；human console 的整行輸入不套用。未設定上限時行為不變。
 
+human 行在途時（Rust 0.5.2 起，BC-27，issue 364；Python 0.4.x 沒有）：命令以 `error`／`SESSION_BUSY` 結束且 `detail.reason=human_line_in_flight`，表示 human 在 console 上的命令還沒回到 prompt，稍後重試。`cmd submit` 回 `ok:true`、`status:"pending_human"`（`detail.reason=human_line_stuck`，附 `idle_s` 與 `recommended_action:"resolve_human_line"`；CLI 結束碼 2）表示 human 已有 10 秒以上沒有輸入、板子沒有回到 prompt（例如停在 `vi`、`top`）：命令沒有執行也不在佇列，不必 cancel；先執行 `serialwrap session recover --selector COM0` 清除在途行，或請 human 回到 console 結束程式，再重送原命令。此時 `session interactive-open` 仍回 `SESSION_BUSY`，不能用來送按鍵排除。輪詢命令終態時把 `pending_human` 當成已結束。
+
 ### Dynamic session alias
 
 - `serialwrap alias set --session-id <session_id> --alias <name>` 設定 session 自訂名稱；`serialwrap alias assign --by-id <COM 名稱> --alias <name>` 將名稱綁到實體 COM 對應的 by-id。
