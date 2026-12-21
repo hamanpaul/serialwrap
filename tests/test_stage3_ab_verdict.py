@@ -2988,3 +2988,104 @@ def test_assembled_a_side_fail_is_baseline_invalid_not_fail(tmp_path):
     assert (result["verdict"], result["reason_code"]) == expected, result["notes"]
     row = _exit_row(result, _DPR1_BB)
     assert row["status"] != ab_verdict.FAIL and row["resolved"] is False, row
+
+
+# ---- D-PR1 第 4 輪：assemble_exit 的選填段輸入 ``run_status``（編排者 2026-12-21 裁定第 1 點：保留並補情況表）
+
+_RUN_STATUS_CODE = "HARNESS_CASE_SET_INCOMPLETE"
+_RUN_STATUS_OTHER_CODE = "HARNESS_RELEASE_UNCONFIRMED"
+_RUN_STATUS_ABSENT = object()
+
+
+def _unverified_b_fail(local: dict[str, Any]) -> None:
+    """本機段 FULL 案 B 側逐案 FAIL、來源未核實（同 ``test_assembled_unverified_b_fail_is_not_exit_fail``）：該段判 INFRA。"""
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": [f"failure source not verified: {_DPR1_BB}"]}
+    diff["unverified_failures"] = [_source_row("b", _DPR1_BB, "failure source not verified")]
+    local["b_status"] = "FAIL"
+
+
+def _verified_b_fail(local: dict[str, Any]) -> None:
+    """本機段 FULL 案 B 側已核實的產品 FAIL（同 ``test_assembled_verified_b_fail_with_integrity_problem_is_fail``）：該段判 FAIL。"""
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": ["artifact identity mismatch: artifacts.cli.sha256"]}
+    diff["product_failures"] = [_source_row("b", _DPR1_BB, "verified product failure")]
+    local["b_status"] = "FAIL"
+
+
+@pytest.mark.parametrize("case", [
+    "absent", "none_value", "infra_over_pass", "aborted_over_pass", "pass_does_not_override",
+    "lighter_does_not_override", "same_level_takes_runner_reason", "invalid_not_mapping", "invalid_verdict",
+    "invalid_reason_type",
+])
+def test_assemble_exit_segment_run_status(tmp_path, case):
+    """編排者 2026-12-21 裁定第 1 點：``run_status`` 為該段 runner 在比較之外的判定，與該段 combine 結果依
+    ``FAIL > BASELINE_INVALID > INFRA_ERROR > ABORTED > PASS`` 取較嚴重者（同級取 runner 的原因碼）；只會讓該段
+    更嚴重，不會轉為 PASS。形狀不合（不是映射、verdict 不在優先序內、reason_code 不是字串或 None）→ 段組合問題，
+    出口不是 PASS。沿用 T-51 的分段建構（``fd.segments_for``），只改本機段。
+    """
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    if case in ("pass_does_not_override", "same_level_takes_runner_reason"):
+        _unverified_b_fail(local)
+    elif case == "lighter_does_not_override":
+        _verified_b_fail(local)
+    compared = _segment_combine(local)
+    run_status = {
+        "absent": _RUN_STATUS_ABSENT,
+        "none_value": None,
+        "infra_over_pass": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": _RUN_STATUS_CODE},
+        "aborted_over_pass": {"verdict": ab_verdict.ABORTED, "reason_code": None},
+        "pass_does_not_override": {"verdict": ab_verdict.PASS, "reason_code": None},
+        "lighter_does_not_override": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": _RUN_STATUS_CODE},
+        "same_level_takes_runner_reason": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": _RUN_STATUS_OTHER_CODE},
+        "invalid_not_mapping": "INFRA_ERROR",
+        "invalid_verdict": {"verdict": "BOGUS", "reason_code": None},
+        "invalid_reason_type": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": 3},
+    }[case]
+    if run_status is not _RUN_STATUS_ABSENT:
+        local["run_status"] = run_status
+
+    from tools.stage3.reason_codes import load_reason_codes
+
+    registry = load_reason_codes()
+    assert _RUN_STATUS_CODE in registry and _RUN_STATUS_OTHER_CODE in registry
+
+    result = _linux(table, segments=segments)
+    notes = [str(note) for note in result["notes"]]
+    run_notes = [note for note in notes if "segment run verdict: " in note]
+    invalid_notes = [note for note in notes if "segment run status invalid" in note]
+    if case in ("absent", "none_value", "infra_over_pass", "aborted_over_pass"):
+        assert compared == (ab_verdict.PASS, None), compared
+    if case in ("absent", "none_value"):
+        assert (result["verdict"], result["reason_code"]) == (ab_verdict.PASS, None), notes
+        assert run_notes == [] and invalid_notes == [], notes
+    elif case == "infra_over_pass":
+        assert (result["verdict"], result["reason_code"]) == (ab_verdict.INFRA_ERROR, _RUN_STATUS_CODE), notes
+        assert any(f"segment run verdict: INFRA_ERROR {_RUN_STATUS_CODE}" in note for note in notes), notes
+    elif case == "aborted_over_pass":
+        assert result["verdict"] == ab_verdict.ABORTED, notes
+        assert any("segment run verdict: ABORTED None" in note for note in notes), notes
+    elif case == "pass_does_not_override":
+        assert compared[0] in (ab_verdict.INFRA_ERROR, ab_verdict.BASELINE_INVALID), compared
+        assert (result["verdict"], result["reason_code"]) == compared, notes
+        assert run_notes == [] and invalid_notes == [], notes
+    elif case == "lighter_does_not_override":
+        assert compared[0] == ab_verdict.FAIL, compared
+        assert result["verdict"] == ab_verdict.FAIL, notes
+        assert run_notes == [] and invalid_notes == [], notes
+    elif case == "same_level_takes_runner_reason":
+        assert compared[0] == ab_verdict.INFRA_ERROR and compared[1] != _RUN_STATUS_OTHER_CODE, compared
+        assert (result["verdict"], result["reason_code"]) == (ab_verdict.INFRA_ERROR, _RUN_STATUS_OTHER_CODE), notes
+        assert any(f"segment run verdict: INFRA_ERROR {_RUN_STATUS_OTHER_CODE}" in note for note in notes), notes
+    else:
+        assert result["verdict"] != ab_verdict.PASS, notes
+        assert result["verdict"] == ab_verdict.INCOMPLETE, notes
+        assert any("segment run status invalid" in note for note in invalid_notes), notes
