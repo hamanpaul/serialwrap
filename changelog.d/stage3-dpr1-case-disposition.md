@@ -8,7 +8,7 @@ Stage 3 A/B 改以逐列的案例處置表 `contracts/stage3_case_disposition.ya
 - **取代 `l15_case_scope`**：處置表取代 `contracts/ab_normalization.yaml` 的 `l15_case_scope`。原 16 列遷移為 Linux L1.5 的 VERDICT_ONLY／NA_A／NA_BOTH 列；規則檔移除該節，`approved_revision` 升為 6，再帶這一節即以未知鍵拒收。
 - **分母不縮**：處置檔逐列明列分母鎖的全部 280 個三元組。缺列、鎖外列、重複列一律拒收整個檔，不補 FULL。
 - **非 FULL 列的必填欄**：缺 `reason`／`decision_ref`／`alt_coverage`，或 EXTERNAL 缺地點與計分模式，一律拒收。
-- **唯一 loader**：比較器、判定器、L1.5 adapter 與 A/B runner 都經 `tools/stage3/disposition.py` 讀 `m.tools` 凍結的處置檔。
+- **唯一 loader**：比較器、判定器與 L1.5 adapter 都經 `tools/stage3/disposition.py` 讀 `m.tools` 凍結的處置檔。A/B runner 不直接呼叫處置模組，而是把 run manifest 與凍結的 case 列交給比較器（`diff_l15` 的 `frozen_manifest`、`frozen_cases`），由比較器在 `round.diff_l15` 依賴內讀取；manifest 沒有凍結處置檔時不授予任何 NA／VERDICT_ONLY 例外。
 - **執行前選案**：處置在選案、preflight 與 spawn 之前生效。
   - 不交給引擎的（側, 案）不呼叫引擎、不選節點或情境、不啟動子行程，改寫 NA 紀錄。
   - 反向守門：處置規定不跑的案出現執行證據時，記 `disposition violated: <side> <case> executed`，該側 integrity 失敗。

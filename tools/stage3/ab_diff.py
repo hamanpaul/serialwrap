@@ -3541,6 +3541,8 @@ def diff_l15(
     platform: str | None = None,
     execution_location: str | None = None,
     case_runners: Mapping[str, str] | None = None,
+    frozen_manifest: Any = None,
+    frozen_cases: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """比較 A/B 報告；完整性、產品 FAIL 與安全 FAIL 同時收集。
 
@@ -3551,6 +3553,12 @@ def diff_l15(
     verdict 由 ``ab_verdict.assemble_exit`` 組合各段後算出。沒有處置表時不授予任何 NA／VERDICT_ONLY 例外（嚴格模式）。
     ``case_runners``（DP-6）：``{case: runner}``，NA 紀錄的 runner 必須等於它；缺值時由 repo 的
     ``tests/acceptance/cases.yaml`` 經 suite 對應算出。
+
+    ``frozen_manifest``（A/B runner 的接法，DP-1、DP-7）：run manifest；處置只取自其 ``m.tools`` 凍結的處置檔，經唯一
+    loader ``disposition.load_frozen`` 讀出，出口、平台與 ``execution_location`` 取自 manifest，NA 紀錄的 runner 依
+    ``frozen_cases``（``ab_manifest.required_cases`` 的 ``{case: cases.yaml 列}``）算出。manifest 沒有凍結處置檔時
+    不授予任何 NA／VERDICT_ONLY 例外（嚴格模式，也不採用 manifest 宣告的地點）。不得與 ``disposition``、``exit_id``、
+    ``platform``、``execution_location``、``case_runners`` 同時指定；凍結的處置檔讀不到或不合規 → 比較器錯誤。
 
     ``mode``（design-newwork §4.2 NA-13）：``"ab"`` 為正式驗收（T6 不傳此參數）；``"bb"`` 只供 G1 的 B 對 B 量測，
     處置一律依 B 側計畫（NA_A 兩次都執行）、``registered`` 必須為空且 ``case_changes`` 不得帶欄位範圍，輸出交給 ``combine`` 一律判 INFRA_ERROR。
@@ -3587,6 +3595,25 @@ def diff_l15(
         raise _harness(f"A/B 報告或規則路徑無效：{exc}") from exc
     if a_root == b_root or a_root in b_root.parents or b_root in a_root.parents:
         raise _harness("A、B 報告目錄相同或互為祖先")
+    if frozen_manifest is not None:
+        if any(value is not None for value in (disposition, exit_id, platform, execution_location, case_runners)):
+            raise _harness("frozen_manifest 不得與 disposition／exit_id／platform／execution_location／case_runners 同時指定")
+        if frozen_cases is not None and not isinstance(frozen_cases, Mapping):
+            raise _harness("frozen_cases 必須是 {case: cases.yaml 列} 的映射")
+        # DP-1、DP-7：處置只取自 m.tools 凍結的處置檔，經唯一 loader 讀出；沒有凍結時不授予任何 NA／VERDICT_ONLY 例外。
+        try:
+            disposition = _disposition.load_frozen(frozen_manifest)
+        except _disposition.DispositionError as exc:
+            raise _harness(f"凍結的處置檔無效：{type(exc).__name__}") from exc
+        if disposition is not None:
+            exit_id = frozen_manifest.exit_item_id
+            platform = frozen_manifest.platform
+            execution_location = frozen_manifest.execution_location
+            if frozen_cases is not None:
+                # DP-6：NA 紀錄的 runner 依凍結的 case 列核對。
+                case_runners = _disposition.runner_by_case(list(frozen_cases.values()))
+    elif frozen_cases is not None:
+        raise _harness("frozen_cases 只能與 frozen_manifest 一起使用")
     if disposition is not None:
         if not isinstance(disposition, _disposition.DispositionTable):
             raise _harness("disposition 必須是 tools.stage3.disposition 讀出的處置表")

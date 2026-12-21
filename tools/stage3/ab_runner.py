@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from tools.stage3 import ab_diff, ab_manifest, ab_verdict, dut_state, jsonio, proc, reason_codes, release_check, suites
-from tools.stage3 import disposition as _disposition
 from tools.stage3.ab_manifest import AbManifest, AbSide
 from tools.stage3.proc import Runner, Spawner, run_cmd
 from tools.stage3.reason_codes import HarnessError
@@ -1694,24 +1693,18 @@ def _compare_round(
     a_side = next(side for side in sides if side.label == "A")
     b_side = next(side for side in sides if side.label == "B")
     def compare_l15(*args: Any, **kwargs: Any) -> Any:
-        # Stage 3 D-PR1（機制設計 r4 DP-1、DP-7）：處置只取自 m.tools 凍結的處置檔，經唯一 loader 讀出；
-        # 沒有凍結時比較器不授予任何 NA／VERDICT_ONLY 例外。NA 紀錄的 runner 依凍結的 case 列核對（DP-6）。
-        table = _disposition.load_frozen(manifest)
-        if table is not None:
-            kwargs.update(
-                disposition=table, exit_id=manifest.exit_item_id, platform=manifest.platform,
-                execution_location=manifest.execution_location,
-                case_runners=_disposition.runner_by_case(list(cases_by_id.values())),
-            )
         # R12-04：diff 一返回就在同一敘述保存，觀測前後到達的 K／S 由 _recover_round_sources 依保存值補登。
         progress.diff = value = ab_diff.diff_l15(*args, **kwargs)
         return value
 
+    # Stage 3 D-PR1（機制設計 r4 DP-1、DP-6、DP-7）：處置只取自 m.tools 凍結的處置檔，由比較器在 round.diff_l15
+    # 依賴內經唯一 loader 讀出（runner 不直接呼叫 disposition 模組）；沒有凍結時比較器不授予任何 NA／VERDICT_ONLY 例外。
     ok, diff, _ = call("round.diff_l15", "diff_l15", compare_l15,
                        a_side.report_dir, b_side.report_dir,
                        registered=registered, case_changes=case_change_map,
                        required_case_ids=required_case_ids,
-                       rules_path=root / "contracts" / "ab_normalization.yaml")
+                       rules_path=root / "contracts" / "ab_normalization.yaml",
+                       frozen_manifest=manifest, frozen_cases=cases_by_id)
     if not ok:
         return _round_error_result(progress, state, None)
     progress.diff = diff
