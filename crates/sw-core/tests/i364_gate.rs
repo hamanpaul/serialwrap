@@ -1191,16 +1191,38 @@ fn assert_interactive_open_busy(g: &GateRig, what: &str) {
     assert_eq!(g.human(b"j"), at, "{what}：human 仍為 raw owner");
 }
 
-/// G24：human 行在途時 interactive_open 立即回 SESSION_BUSY（本張卡住時的例外不做）。
+/// G24：human 行在途但未卡住時 interactive_open 立即回 SESSION_BUSY。卡住（issue 364 第二張 S5）後閘門放行，
+/// 照沒有 human 行時的既有分支處理：human console 最後一次鍵入超過 `HUMAN_ACTIVE_WINDOW_S`（60 s，含邊界）後，
+/// 以 soft preempt 取得 agent lease。卡住後、human 仍視為活躍的 10～60 s 之間的結果待編排者裁決，本列不斷言。
 #[test]
 fn i364_interactive_open_busy_while_human_line() {
     let g = gate_rig();
     let h = &g.h;
     let th = g.human(b"vi x\r");
     advance_to(h, th + MS);
+    // helper 結尾 human 於 th+1 ms 送出 `j`（最後一次 human 鍵入）。
     assert_interactive_open_busy(&g, "th+1 ms");
-    advance_to(h, th + W.as_nanos() as u64 + SEC);
-    assert_interactive_open_busy(&g, "th+W+1 s");
+    let last_key = th + MS;
+    let past_active = 61 * SEC;
+    assert!(
+        past_active > (sw_proto::constants::HUMAN_ACTIVE_WINDOW_S * 1e9) as u64,
+        "61 s 須超過 human 活躍視窗"
+    );
+    advance_to(h, last_key + past_active);
+    assert!(
+        h.rx.human_lines_open_for_test() > 0,
+        "human 行仍在途（卡住），不是因結案而放行"
+    );
+    let tx0 = h.wal_tx_payloads().len();
+    let opened = interactive_open_agent(h);
+    assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "卡住後應取得 lease：{opened:?}");
+    assert_eq!(opened.get("soft_preempted"), Some(&PyValue::Bool(true)), "{opened:?}");
+    assert!(
+        opened.get("interactive_id").and_then(PyValue::as_str).is_some(),
+        "{opened:?}"
+    );
+    let _ = h.get_state();
+    assert_eq!(h.wal_tx_payloads().len(), tx0, "開 lease 零 TX");
 }
 
 /// G26：human 行在途時 file.push 與 file.pull 立即回 SESSION_BUSY、零 TX。

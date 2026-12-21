@@ -14,8 +14,10 @@
 //!   零 agent TX、沒有完成 META）加上 S4 的 META（以 `contracts/wal_meta_events.schema.json` 驗證）。ActorRig 的
 //!   `wall_iso` 是固定字串，不隨 FakeClock 推進，`done_at` 在本檔只斷言非 null（精確值由 RPC 列 P13 斷言）。
 //! - 情況表的 P06（`i364p_interactive_open_allowed_when_stuck`）與 P07（`i364p_interactive_send_does_not_reset_idle`）
-//!   依退路條款不在本檔：raw owner console 的 human mirror lease 在時，既有 interactive_open 分支在 human 最後一次
-//!   鍵入後 `HUMAN_ACTIVE_WINDOW_S`（60 s）內回 SESSION_INTERACTIVE_BUSY，表列的 th+W+1 ms 取不到 lease。
+//!   的放行時點不是表列的 th+W+1 ms：卡住時 interactive_open 照沒有 human 行時的既有分支處理（S5），raw owner
+//!   console 的 human mirror lease 在時，既有分支在 human 最後一次鍵入後 `HUMAN_ACTIVE_WINDOW_S`（60 s，含邊界）內
+//!   回 SESSION_INTERACTIVE_BUSY，超過後才以 soft preempt 取得 lease。兩列因此在最後一次鍵入後 61 s 取得 lease；
+//!   卡住後、human 仍視為活躍的 10～60 s 之間的結果待編排者裁決，本檔不斷言。
 
 #![cfg(feature = "test-fakes")]
 
@@ -33,6 +35,7 @@ use sw_core::mailbox::ControlEvent;
 use sw_core::session_core::{PtyInfo, SessionRequest};
 use sw_pal::fakes::console::{FakeConsoleFactory, FakeConsoleRef, FakeIo};
 use sw_pal::traits::Clock;
+use sw_proto::constants::HUMAN_ACTIVE_WINDOW_S;
 use sw_proto::pycompat::iso_utc_now;
 use sw_proto::pyjson::{loads, PyDict, PyValue};
 
@@ -46,6 +49,9 @@ const SEC: u64 = 1_000_000_000;
 const HUMAN: &str = "i364-human";
 const ARBITRATION: &str = "command_human_arbitration";
 const PENDING_HUMAN: &str = "pending_human";
+/// 最後一次 human 鍵入後 61 s：已超過 `HUMAN_ACTIVE_WINDOW_S`（60 s，含邊界），human console 不再視為活躍，
+/// 既有 interactive_open 分支以 soft preempt 取得 lease。
+const PAST_HUMAN_ACTIVE: u64 = 61 * SEC;
 
 fn w_ns() -> u64 {
     W.as_nanos() as u64
@@ -799,6 +805,170 @@ fn i364p_trusted_human_not_pending() {
     );
     assert_eq!(stdout_of(&record), "X", "{record:?}");
     assert_no_arbitration(h, &id, "可信 human");
+}
+
+fn assert_past_human_active_window() {
+    assert!(
+        PAST_HUMAN_ACTIVE > (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64,
+        "PAST_HUMAN_ACTIVE 須超過 human 活躍視窗"
+    );
+}
+
+/// interactive_open 回應中可比較的部分（去掉每次不同的 lease id 與 session 快照）。
+fn lease_shape(resp: &PyDict) -> Vec<(String, PyValue)> {
+    resp.0
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "interactive_id" | "session"))
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
+}
+
+fn lease_id_of(resp: &PyDict) -> String {
+    resp.get("interactive_id")
+        .and_then(PyValue::as_str)
+        .expect("interactive_open 回應應含 interactive_id")
+        .to_string()
+}
+
+/// P06（S5）：human 行在途但未卡住時 interactive_open 回 SESSION_BUSY；卡住後放行，照沒有 human 行時的既有分支
+/// 取得 lease（形狀與對照相同）。agent 以 lease 送 `:q\r`、板子回 prompt 後 human 行結案，關閉 lease 後的命令
+/// 不是 PENDING、不等待。放行時點見檔頭（最後一次鍵入後 61 s）。
+#[test]
+fn i364p_interactive_open_allowed_when_stuck() {
+    assert_past_human_active_window();
+    // 對照：沒有 human 行（human 只送不含終止符的 `j`），同樣在最後一次鍵入後 61 s 開 lease。
+    let baseline = gate_rig();
+    let tj = baseline.human(b"j");
+    assert_eq!(
+        baseline.h.rx.human_lines_open_for_test(),
+        0,
+        "對照：不含終止符的按鍵不開 human 行"
+    );
+    advance_to(&baseline.h, tj + PAST_HUMAN_ACTIVE);
+    let expected = interactive_open_agent(&baseline.h);
+    assert_eq!(
+        expected.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "對照：{expected:?}"
+    );
+
+    let g = gate_rig();
+    let h = &g.h;
+    let th = vi_opened(&g);
+    // th+W−1 ns：未卡住，閘門照第一張 R7 拒絕。
+    advance_to(h, th + w_ns() - 1);
+    let tx0 = h.wal_tx_payloads().len();
+    let busy = interactive_open_agent(h);
+    assert_eq!(
+        busy.get("ok"),
+        Some(&PyValue::Bool(false)),
+        "th+W−1 ns：{busy:?}"
+    );
+    assert_eq!(
+        busy.get("error_code"),
+        Some(&PyValue::from("SESSION_BUSY")),
+        "th+W−1 ns：{busy:?}"
+    );
+    assert_eq!(
+        busy.get("detail")
+            .and_then(|d| d.get("reason"))
+            .and_then(PyValue::as_str),
+        Some("human_line_in_flight"),
+        "th+W−1 ns：{busy:?}"
+    );
+    assert!(
+        busy.get("interactive_session_id").is_none() && busy.get("interactive_id").is_none(),
+        "th+W−1 ns：不得開 lease：{busy:?}"
+    );
+    let _ = h.get_state();
+    assert_eq!(h.wal_tx_payloads().len(), tx0, "th+W−1 ns：零 TX");
+
+    // 卡住且 human 已不活躍：照既有分支取得 lease。
+    advance_to(h, th + PAST_HUMAN_ACTIVE);
+    assert!(
+        h.rx.human_lines_open_for_test() > 0,
+        "human 行仍在途（卡住），不是因結案而放行"
+    );
+    let opened = interactive_open_agent(h);
+    assert_eq!(
+        opened.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "卡住後應取得 lease：{opened:?}"
+    );
+    assert_eq!(
+        lease_shape(&opened),
+        lease_shape(&expected),
+        "lease 形狀應與沒有 human 行時相同：stuck={opened:?} baseline={expected:?}"
+    );
+    let lease = lease_id_of(&opened);
+
+    // agent 以 lease 送 `:q\r`，板子其後 1 ms 回 prompt：human 行依第一張 R2 結案。
+    let sent = h.request(SessionRequest::InteractiveSend {
+        interactive_id: lease.clone(),
+        data: ":q\r".into(),
+        encoding: "plain".into(),
+    });
+    assert_eq!(sent.get("ok"), Some(&PyValue::Bool(true)), "{sent:?}");
+    wait_tx(h, b":q\r");
+    advance_tick(h, Duration::from_millis(1));
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+    let _ = h.get_state();
+    assert_eq!(
+        h.rx.human_lines_open_for_test(),
+        0,
+        "prompt 出現後 human 行結案"
+    );
+    let closed = h.request(SessionRequest::InteractiveClose {
+        interactive_id: lease,
+    });
+    assert_eq!(closed.get("ok"), Some(&PyValue::Bool(true)), "{closed:?}");
+
+    let resp = submit_resp(h, "printf X", |_| {});
+    assert_accepted_resp(&resp, "關閉 lease 之後");
+    let id = cmd_id_of(&resp);
+    let t_s = h.clock.mono_ns();
+    advance_to(h, t_s + 900 * MS);
+    wait_agent_tx(h, &id);
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(
+        record.get("status"),
+        Some(&PyValue::from("done")),
+        "{record:?}"
+    );
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    assert_no_arbitration(h, &id, "關閉 lease 之後的命令");
+}
+
+/// P07（S1、S5；補第一張未測的規則）：interactive_send 的位元組不更新「最後一次 human TX」。卡住後取得 lease、
+/// 以 interactive_send 送 `j`（沒有終止符，板子不回 prompt），lease 仍開著時提交的命令回 PENDING，`idle_s` 從
+/// human 的 TX 起算（若 interactive_send 重計 W，命令會改為等待中）。放行時點見檔頭（最後一次鍵入後 61 s）。
+#[test]
+fn i364p_interactive_send_does_not_reset_idle() {
+    assert_past_human_active_window();
+    let g = gate_rig();
+    let h = &g.h;
+    let th = vi_opened(&g);
+    let ta = th + PAST_HUMAN_ACTIVE;
+    advance_to(h, ta);
+    let opened = interactive_open_agent(h);
+    assert_eq!(
+        opened.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "卡住後應取得 lease：{opened:?}"
+    );
+    let lease = lease_id_of(&opened);
+    advance_to(h, ta + MS);
+    let sent = h.request(SessionRequest::InteractiveSend {
+        interactive_id: lease,
+        data: "j".into(),
+        encoding: "plain".into(),
+    });
+    assert_eq!(sent.get("ok"), Some(&PyValue::Bool(true)), "{sent:?}");
+    wait_tx(h, b"j");
+    advance_to(h, ta + 2 * MS);
+    let at = h.clock.mono_ns();
+    let resp = submit_resp(h, "printf X", |_| {});
+    assert_pending(h, &resp, 61.002, at, "lease 仍開著時提交");
 }
 
 /// P08（第一張 R1，補未測的規則）：interactive_send 的終止符不開啟 human 行。
