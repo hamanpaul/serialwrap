@@ -8,13 +8,21 @@
 - 其他 stage：``python_cli_delegate`` 維持必填（T-10 另驗）；
 - 有 ``retirement`` 時 ``stage`` 必須是 ``"3"``。
 
-本檔只驗 schema 契約本身，不執行任何 CLI／daemon。
+T16-a2 另在本檔新增（design-5b3-t16a §5.3 的 T-01、T-02、T-19）：``tools.stage3.retirement`` 的
+``bundle_plan`` 規則表、``python3 -m tools.stage3 retirement bundle-plan`` 的錯誤處理，以及預發佈
+context 工具（``retirement pre-rc-context``）。這幾列都在行程內呼叫 ``tools.stage3.__main__.main``，
+不啟動子行程、不碰 cargo；新模組一律在測試函式內才匯入，使實作前每列各自失敗、不致整檔收集失敗。
+
+本檔只驗 schema 契約與上述純函式／命令列，不執行任何 CLI／daemon。
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
+import importlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -122,3 +130,205 @@ def test_manifest_has_no_approval_fields(tmp_path):
         doc = copy.deepcopy(retired)
         doc["retirement"] = bad
         assert _errors(doc) != [], f"retirement={bad!r} 必須被 schema 拒收"
+
+
+# ---------------------------------------------------------------------------
+# T16-a2：bundle_plan 規則表（T-01）、bundle-plan 命令列錯誤（T-02）、預發佈 context 工具（T-19）
+# ---------------------------------------------------------------------------
+
+RETIREMENT_METADATA = REPO_ROOT / "packaging" / "python_daemon_retirement.json"
+REQUIRED_CASES_LOCK = REPO_ROOT / "tests" / "acceptance" / "stage3_required_cases.lock.json"
+EVIDENCE_INDEX = REPO_ROOT / "docs" / "rust-refactor" / "evidence" / "index.json"
+
+# 規則表（plan Task 16，`bundle_plan` 規則）的「1A～2.4」列用 manifest 的 stage 名稱；mkbundle 的旗標值
+# `1`、`2` 對應這一列（T16A-1），所以兩個旗標值與六個 manifest 名稱都要逐一列入。
+LEGACY_STAGES = ("1", "2", "1A", "1B", "2.1", "2.2", "2.3", "2.4")
+HARNESS_INCONSISTENT = "HARNESS_RETIREMENT_INCONSISTENT"
+
+
+def _legacy_plan(stage: str, *, publishable: bool) -> dict[str, Any]:
+    """「1A～2.4」列在 retired false（任意 dev）與 retired true＋dev 時的結果；兩者形狀相同。"""
+    return {
+        "stage": stage,
+        "retirement_applies": False,
+        "publishable": publishable,
+        "candidate": False,
+        "manifest_retirement": None,
+    }
+
+
+def _stage3_plan(*, publishable: bool, candidate: bool) -> dict[str, Any]:
+    return {
+        "stage": "3",
+        "retirement_applies": True,
+        "publishable": publishable,
+        "candidate": candidate,
+        "include_python_runtime": False,
+        "include_python_cli_delegate": False,
+        "daemon_implementation": "rust",
+        "manifest_retirement": {"python_daemon": "removed"},
+    }
+
+
+def _plan_rows() -> list[Any]:
+    rows: list[Any] = []
+    for stage in LEGACY_STAGES:
+        # retired false：publishable 為 `not dev`；candidate 恆為 false。
+        rows.append(pytest.param(stage, False, False, _legacy_plan(stage, publishable=True), id=f"{stage}-unretired-release"))
+        rows.append(pytest.param(stage, False, True, _legacy_plan(stage, publishable=False), id=f"{stage}-unretired-dev"))
+        # retired true：非 dev 不得再發佈非 Stage 3 的正式 bundle；dev 只供測試。
+        rows.append(pytest.param(stage, True, False, HARNESS_INCONSISTENT, id=f"{stage}-retired-release"))
+        rows.append(pytest.param(stage, True, True, _legacy_plan(stage, publishable=False), id=f"{stage}-retired-dev"))
+    # Stage 3：核准前（retired false）可建置候選但不可正式 promote；核准後 release 才 publishable。
+    rows.append(pytest.param("3", False, False, _stage3_plan(publishable=False, candidate=True), id="3-unretired-release"))
+    rows.append(pytest.param("3", False, True, _stage3_plan(publishable=False, candidate=True), id="3-unretired-dev"))
+    rows.append(pytest.param("3", True, False, _stage3_plan(publishable=True, candidate=False), id="3-retired-release"))
+    rows.append(pytest.param("3", True, True, _stage3_plan(publishable=False, candidate=False), id="3-retired-dev"))
+    return rows
+
+
+def _compact(doc: Any) -> str:
+    return json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _stage3_cli():
+    return importlib.import_module("tools.stage3.__main__")
+
+
+@pytest.mark.parametrize(("stage", "retired", "dev", "expected"), _plan_rows())
+def test_bundle_plan_table(stage, retired, dev, expected, tmp_path, capsys):
+    """T-01：逐列驗證 plan 的 bundle_plan 規則表；函式回傳與 `retirement bundle-plan` 輸出都與規則表逐鍵相等。"""
+    retirement = importlib.import_module("tools.stage3.retirement")
+    reason_codes = importlib.import_module("tools.stage3.reason_codes")
+
+    # 規則表只讀 `retired`；其餘欄位沿用 repo 預設 metadata，證明 bundle_plan 不依賴核准欄位。
+    metadata = json.loads(RETIREMENT_METADATA.read_text(encoding="utf-8"))
+    metadata["retired"] = retired
+    metadata_path = tmp_path / "retirement.json"
+    metadata_path.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
+
+    argv = ["retirement", "bundle-plan", "--stage", stage, "--metadata", str(metadata_path)]
+    if dev:
+        argv.append("--dev")
+
+    if expected == HARNESS_INCONSISTENT:
+        # 「1A～2.4、retired true、非 dev」：退役後不得再發佈非 Stage 3 的正式 bundle（plan 規則表）。
+        with pytest.raises(reason_codes.HarnessError) as excinfo:
+            retirement.bundle_plan(stage, metadata, dev=dev)
+        assert excinfo.value.code == HARNESS_INCONSISTENT
+        assert _stage3_cli().main(argv) == 2, "命令列遇到 HARNESS_RETIREMENT_INCONSISTENT 必須 exit 2"
+        captured = capsys.readouterr()
+        assert HARNESS_INCONSISTENT in captured.out + captured.err
+        return
+
+    assert retirement.bundle_plan(stage, metadata, dev=dev) == expected
+    assert _stage3_cli().main(argv) == 0
+    out = capsys.readouterr().out
+    assert out.strip() == _compact(expected), "bundle-plan 必須輸出緊湊、鍵排序、非 ASCII 跳脫的 JSON"
+
+
+@pytest.mark.parametrize("kind", ["unreadable", "not_object", "retired_not_bool"])
+def test_bundle_plan_cli_errors(kind, tmp_path, capsys):
+    """T-02：壞的 metadata → exit 2；stderr 只含受控文字，不含例外字串或絕對路徑。"""
+    secret_dir = tmp_path / "private-metadata-dir-7f3a"
+    secret_dir.mkdir()
+    metadata_path = secret_dir / "retirement.json"
+    if kind == "unreadable":
+        # 以目錄充當 metadata：讀檔必失敗，且不受執行身分（root 可無視 chmod）影響。
+        metadata_path.mkdir()
+    elif kind == "not_object":
+        metadata_path.write_text("[1, 2, 3]\n", encoding="utf-8")
+    else:
+        # 字串 "true" 不是 bool；不得被當成 truthy 的 retired。
+        metadata_path.write_text(json.dumps({"retired": "true", "schema_version": 2}), encoding="utf-8")
+
+    rc = _stage3_cli().main(["retirement", "bundle-plan", "--stage", "3", "--metadata", str(metadata_path)])
+    captured = capsys.readouterr()
+
+    assert rc == 2, f"{kind}：metadata 不可用必須 exit 2（實際 {rc}）"
+    assert captured.err.strip(), f"{kind}：stderr 必須有受控的錯誤文字"
+    for leaked in (str(tmp_path), "private-metadata-dir-7f3a", str(REPO_ROOT)):
+        assert leaked not in captured.err, f"{kind}：stderr 不得含絕對路徑 {leaked!r}：{captured.err!r}"
+    # 任何以 `/` 開頭的路徑片段（前面不是文字字元，所以相對路徑 `packaging/x.json` 不算）。
+    assert re.search(r"(?<![\w.])/[\w.-]+/", captured.err) is None, f"{kind}：stderr 不得含絕對路徑：{captured.err!r}"
+    for fragment in ("Traceback", "Errno", "Decode", "NotADirectory", "IsADirectory", "FileNotFound"):
+        assert fragment not in captured.err, f"{kind}：stderr 不得含例外字串 {fragment!r}：{captured.err!r}"
+    assert re.search(r"\b\w+(Error|Exception)\b", captured.err) is None, f"{kind}：stderr 不得含例外類別名：{captured.err!r}"
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+PRE_RC_TAG = "v1.0.0-rc.999"
+PRE_RC_RUN_ID = "t16a2-pre-rc-ctx-1"
+
+
+def _run_pre_rc_context(bundle: Path, out: Path, *, run_id: str = PRE_RC_RUN_ID, platform: str = "linux") -> int:
+    return _stage3_cli().main([
+        "retirement", "pre-rc-context",
+        "--bundle", str(bundle),
+        "--platform", platform,
+        "--run-id", run_id,
+        "--rc-tag", PRE_RC_TAG,
+        "--out", str(out),
+    ])
+
+
+def _index_digest() -> str | None:
+    return _sha256_bytes(EVIDENCE_INDEX.read_bytes()) if EVIDENCE_INDEX.is_file() else None
+
+
+@pytest.mark.parametrize("case", ["ok", "not_retired", "sums_mismatch", "bad_run_id"])
+def test_pre_rc_context_tool(case, tmp_path, capsys):
+    """T-19（T16A-14）：預發佈 context 工具；退役形狀替身寫出合格七欄位，其餘三列 exit 2 且不寫檔。
+
+    真實 B 的路徑由 T-18 覆蓋；這裡用 `make_bundle(stage="3")` 的退役形狀替身驗工具本身。
+    """
+    candidate_context = importlib.import_module("tools.stage3.candidate_context")
+    index_before = _index_digest()
+    out = tmp_path / "context" / "run-context.json"
+    out.parent.mkdir()
+
+    if case == "ok":
+        bundle = fakes.make_bundle(tmp_path / "b", stage="3", version="1.0.0")
+        assert _run_pre_rc_context(bundle, out) == 0, capsys.readouterr().err
+        raw = out.read_bytes()
+        context = dict(candidate_context.load_run_context_bytes(raw))
+        expected = {
+            "artifact_id": _sha256_bytes((bundle / "release-manifest.json").read_bytes()),
+            "required_cases_sha256": _sha256_bytes(REQUIRED_CASES_LOCK.read_bytes()),
+            "archive_sha256": _sha256_bytes((bundle / "SHA256SUMS").read_bytes()),
+            "candidate_round_id": _sha256_bytes(f"pre-rc:{PRE_RC_RUN_ID}".encode("utf-8"))[:32],
+            "rc_tag": PRE_RC_TAG,
+            "platform": "linux",
+            "run_id": PRE_RC_RUN_ID,
+        }
+        assert context == expected
+        assert raw.decode("utf-8").rstrip("\n") == _compact(expected), "context 檔必須是緊湊、鍵排序的 JSON"
+        # 預發佈 context 不得寫入證據索引（它不是出口證據）。
+        assert _index_digest() == index_before
+        return
+
+    if case == "not_retired":
+        # 非 Stage 3 的替身，以及 Stage 3 卻缺退役標記的替身，都不是退役形狀。
+        bundles = [
+            fakes.make_bundle(tmp_path / "b-stage24", stage="2.4", version="1.0.0"),
+            fakes.make_bundle(tmp_path / "b-unmarked", stage="3", version="1.0.0", retirement_marker=False),
+        ]
+        for bundle in bundles:
+            assert _run_pre_rc_context(bundle, out) == 2, f"{bundle.name} 不是退役形狀，必須 exit 2"
+            assert not out.exists(), f"{bundle.name}：失敗時不得寫檔"
+    elif case == "sums_mismatch":
+        bundle = fakes.make_bundle(tmp_path / "b", stage="3", version="1.0.0")
+        victim = bundle / fakes.RETIRED_ASSET_DIR / "skill" / "SKILL.md"
+        victim.write_text(victim.read_text(encoding="utf-8") + "# 改動但不更新 SHA256SUMS\n", encoding="utf-8")
+        assert _run_pre_rc_context(bundle, out) == 2, "SHA256SUMS 與實際檔案不符必須 exit 2"
+        assert not out.exists()
+    else:
+        bundle = fakes.make_bundle(tmp_path / "b", stage="3", version="1.0.0")
+        # run_id 格式：^[a-z0-9][a-z0-9._-]{2,63}$（candidate_context 的規則）。
+        for bad in ("", "ab", "UPPER-1", "has space", "../escape", "-leading", "x" * 65):
+            assert _run_pre_rc_context(bundle, out, run_id=bad) == 2, f"run_id={bad!r} 必須 exit 2"
+            assert not out.exists(), f"run_id={bad!r}：失敗時不得寫檔"
+    assert _index_digest() == index_before
