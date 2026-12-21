@@ -57,8 +57,11 @@ BOARDS = (
     {"com": "TEST1", "alias": "fake-dut-1", "serial": "fake-1", "platform": "shell"},
 )
 # L2 模板含 ``regression/serialwrap_regression/testbed.yaml.example`` 的全部鍵（C-03），值為替身用。
+# ``endpoint``：Stage 3 的 testbed 模板必須自帶與 manifest 相同的 explicit endpoint（adapter 只覆寫
+# ``serialwrap_exe``，不覆寫 endpoint；審查 STAGE3-2f0bf34-1）。這裡是 Linux 值，``l23_manifest`` 依 platform 改寫。
 L2_TEMPLATE_DOC: dict[str, Any] = {
     "serialwrap_exe": "~/.local/bin/serialwrap",
+    "endpoint": LINUX_ENDPOINT,
     "bench_lock_path": BENCH_LOCK,
     "human_frontend": "auto",
     "cross_os_probe_argv": [],
@@ -192,8 +195,15 @@ def l23_manifest(
         return path, ab_manifest.load_manifest(path, repo_root=repo)
     repo.mkdir(parents=True, exist_ok=True)
     _copy_tool_sources(repo)
-    frozen = write_template(repo, layer)
-    values: dict[str, Any] = {"endpoint": LINUX_ENDPOINT if platform == "linux" else WINDOWS_ENDPOINT}
+    endpoint = LINUX_ENDPOINT if platform == "linux" else WINDOWS_ENDPOINT
+    template_doc: dict[str, Any] | None = None
+    if layer == "l2":
+        # L2 模板的 endpoint 與 manifest 的 explicit endpoint 相同（adapter 檢查兩者一致，不覆寫）。
+        template_doc = copy_doc(L2_TEMPLATE_DOC)
+        override = overrides.get("endpoint")
+        template_doc["endpoint"] = override if isinstance(override, str) else endpoint
+    frozen = write_template(repo, layer, template_doc)
+    values: dict[str, Any] = {"endpoint": endpoint}
     if layer == "l2":
         values["suite.testbed_template"] = {"path": frozen.path, "sha256": frozen.sha256}
     else:
