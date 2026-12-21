@@ -1489,3 +1489,50 @@ fn i364_split_candidate_closes_single_line() {
     advance_to(h, th + 600 * MS + 900 * MS);
     wait_agent_tx(h, &id);
 }
+
+// ---------------------------------------------------------------------------
+// 第 2 輪審查修正（V052-28f1dfb-1）新增列
+// ---------------------------------------------------------------------------
+
+/// G36（審查 V052-28f1dfb-1，R2）：一次 TX 貼上兩行；同一批 RX 同時含「暫緩的中間候選」與尾端候選
+/// （`root@t:/# echo B\r\n` 之後還有未完成的尾行 `root@t:/# `）。尾端候選先結掉一條；被暫緩的中間候選不得因此
+/// 被越過，尾行的換行補到後它成了後面只有完整行的中間候選，結掉第二條。補換行前仍在等待（G30 的未完成尾行限制）。
+#[test]
+fn i364_held_middle_candidate_survives_tail_adoption() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo A\recho B\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"echo A\r\nA\r\nroot@t:/# echo B\r\nB\r\nroot@t:/# ");
+    advance_to(h, th + 299 * MS);
+    assert_waiting(h, &id, "th+299 ms（尾端候選只結掉一條，中間候選仍暫緩）");
+    advance_to(h, th + 300 * MS);
+    h.inject_rx_reader_processed(b"\r\n");
+    advance_to(h, th + 300 * MS + 900 * MS);
+    wait_agent_tx(h, &id);
+}
+
+/// G37（審查 V052-28f1dfb-1，R2「同一個候選不得結掉兩條」）：G36 的三行版。合批時尾端候選 `root@t:/# ` 已結掉一條；
+/// 換行補到後，被暫緩的 `root@t:/# echo B` 結掉第二條，而已採用過的尾端候選補成完整行 `root@t:/# \r\n` 後不得再算一次，
+/// 第三條要等下一個 prompt。第三個 prompt 在補換行後 1 s 才發布，其前 1 ns 仍在等待；之後推進 900 ms，agent TX 已送出。
+#[test]
+fn i364_adopted_tail_not_recounted_after_held_candidate_settles() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo A\recho B\recho C\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"echo A\r\nA\r\nroot@t:/# echo B\r\nB\r\nroot@t:/# ");
+    advance_to(h, th + 300 * MS);
+    h.inject_rx_reader_processed(b"\r\n");
+    let third = th + 300 * MS + SEC;
+    advance_to(h, third - 1);
+    assert_waiting(h, &id, "第三個 prompt 前 1 ns（已採用的尾端候選不得再結掉一條）");
+    advance_to(h, third);
+    h.inject_rx_reader_processed(b"echo C\r\nC\r\nroot@t:/# ");
+    advance_to(h, third + 900 * MS);
+    wait_agent_tx(h, &id);
+}
