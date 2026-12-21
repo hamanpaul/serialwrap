@@ -3455,13 +3455,32 @@ def _classify_side(
     return accepted, counted
 
 
-def _source_build_problem(run: _Run, components: Sequence[str]) -> bool:
+def _b_release_revision(runs_b: Mapping[str, Sequence[_Run]]) -> str | None:
+    """DP-12：B 側已核實 release manifest 的 ``git_revision``（本段計入的 B 側 run 全體唯一值）。
+
+    沒有任何已核實的 B 側 release manifest、各 run 的值不一致、或值不是 40 碼小寫 hex → ``None``（判不符）。
+    """
+    revisions = {
+        run.release_manifest.get("git_revision")
+        for case_runs in runs_b.values() for run in case_runs if run.release_manifest is not None
+    }
+    if len(revisions) != 1:
+        return None
+    revision = next(iter(revisions))
+    if not isinstance(revision, str) or _GIT_REVISION_RE.fullmatch(revision) is None:
+        return None
+    return revision
+
+
+def _source_build_problem(run: _Run, components: Sequence[str], b_revision: str | None) -> bool:
     """DP-12：受測元件為 ``source_commit_build`` 的 run，``source/source-build.json`` 中各元件所屬 dev bundle 的
-    ``git_revision`` 必須等於本 run 已核實 release manifest 的 ``git_revision``。不成立（含缺檔、未核實、形狀不符）回傳 True。
+    ``git_revision`` 必須等於 **B** 側已核實 release manifest 的 ``git_revision``（``b_revision``；兩側都與 B 比，
+    不是與本側自己的 manifest 比）。B 側沒有已核實的 revision、本 run 未核實自己的 release manifest、缺檔、
+    未核實或形狀不符 → 回傳 True。
     """
     if _SOURCE_BUILD_RELATIVE not in run.verified_sources or run.release_manifest is None:
         return True
-    revision = run.release_manifest.get("git_revision")
+    revision = b_revision
     if not isinstance(revision, str) or _GIT_REVISION_RE.fullmatch(revision) is None:
         return True
     try:
@@ -3551,6 +3570,7 @@ def diff_l15(
     ``execution_location``（EL-6；缺值為 EL-1）：本段的執行地點；交給引擎的列限於登記在本地點者，屬於其他地點的
     （列, 側）列在輸出的 ``not_in_segment``（不屬本段：不是缺證據，也不是違規）。單段輸出不代表出口 verdict，出口
     verdict 由 ``ab_verdict.assemble_exit`` 組合各段後算出。沒有處置表時不授予任何 NA／VERDICT_ONLY 例外（嚴格模式）。
+    輸出帶本段的 ``execution_location``、``exit_item_id`` 與 ``platform``（後兩者在嚴格模式為 ``None``），組合時核對。
     ``case_runners``（DP-6）：``{case: runner}``，NA 紀錄的 runner 必須等於它；缺值時由 repo 的
     ``tests/acceptance/cases.yaml`` 經 suite 對應算出。
 
@@ -3731,11 +3751,13 @@ def diff_l15(
         for case_id in sorted(verdict_only_cases):
             if any(run.observations_present for run in runs_by_case.get(case_id, [])):
                 _add_problem(problems[side], f"verdict-only case has cli observations: {side} {case_id}")
-    # DP-12：受測元件為 source_commit_build 的案，dev bundle 的 git_revision 必須等於本 run 的 release manifest。
+    # DP-12：受測元件為 source_commit_build 的案，兩側 dev bundle 的 git_revision 都必須等於 B 側已核實
+    # release manifest 的 git_revision（編排者 2026-12-21 裁定第 3 點：依設計原文與 B 比，不是與本側自己的比）。
+    b_revision = _b_release_revision(runs_b)
     for runs_by_case in (runs_a, runs_b):
         for case_id, components in sorted(source_built.items()):
             for run in runs_by_case.get(case_id, []):
-                if _source_build_problem(run, components):
+                if _source_build_problem(run, components, b_revision):
                     _add_problem(run.problems, f"source commit mismatch: {case_id}")
 
     baseline_failures, product_failures, unverified_failures, safety_violations = _collect_failures_and_safety(
@@ -3824,6 +3846,9 @@ def diff_l15(
         # DP-1、EL-6：本次讀到的處置檔 SHA256（沒有處置表時為 None）與本段的執行地點。
         "disposition_sha256": disposition_sha256,
         "execution_location": location,
+        # DP-4／DP-7：本段的出口與平台（取自收到的參數，凍結時取自 run manifest；沒有處置表的嚴格模式為 None）。
+        "exit_item_id": exit_id,
+        "platform": platform,
         "integrity": integrity,
         "integrity_problems": {"a": problems["a"], "b": problems["b"]},
         "safety_violations": safety_violations,
