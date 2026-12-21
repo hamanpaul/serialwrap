@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# 建立 Stage 1A／Stage 2 bundle：開發 bundle 可含測試鉤子；正式候選 bundle 不含故障注入 feature，且自帶 PyYAML。
+# 建立 Stage 1A／Stage 2／Stage 3 bundle：開發 bundle 可含測試鉤子；正式候選 bundle 不含故障注入 feature。
+# Stage 1／2 自帶 Python runtime 與 PyYAML；Stage 3 為 Python daemon 已退役的形狀（沒有 py/、不建 venv）。
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 用法：
-  scripts/rust/mkbundle.sh --dev --out <目錄> [--stage 1|2] [--target <triple>] [--profile debug|release] [--version-override <版本>] [--with-com0com <signed zip>] [--with-com0com-fixture <fixture zip>] [--print-dir]
+  scripts/rust/mkbundle.sh --dev --out <目錄> [--stage 1|2|3] [--target <triple>] [--profile debug|release] [--version-override <版本>] [--with-com0com <signed zip>] [--with-com0com-fixture <fixture zip>] [--print-dir]
   scripts/rust/mkbundle.sh --dev --delegate-sentinel --out <目錄> [其他選項]
   scripts/rust/mkbundle.sh --release-bundle --profile release --out <目錄> [其他選項]
+  scripts/rust/mkbundle.sh (--dev|--release-bundle) --stage <1|2|3> --plan-only   # 只輸出 bundle_plan JSON，不建置
 
 選項：
   --dev                    建立開發 bundle（含 test-fakes）
-  --stage <1|2>            選擇 daemon 階段；預設 1（Stage 1A），Stage 2 使用 Rust daemon
+  --stage <1|2|3>          選擇 daemon 階段；預設 1（Stage 1A），Stage 2 使用 Rust daemon；
+                           Stage 3 為退役形狀（manifest stage "3"、retirement 標記、daemon 只有 Rust launcher、
+                           沒有 py/），不可與 --delegate-sentinel 併用；--dev 建置另帶 manifest dev_build: true
+  --plan-only              只依 bundle_plan 規則表向 stdout 輸出規劃 JSON 後結束；不呼叫 cargo，
+                           也不建立或清除 --out（可搭配任何 --stage）
   --release-bundle         建立正式候選 bundle，不編入 sw-cli/test-fakes，並將 PyYAML 納入隔離 runtime
                            須使用乾淨 Git 工作樹（含未追蹤檔案），否則 exit 3；--dev 允許開發中來源
   --delegate-sentinel      組成與 dev bundle 相同（扁平佈局於 --out 根目錄），僅將委派入口改為 P4 測試 sentinel
@@ -30,6 +36,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 DEV=0
 RELEASE_BUNDLE=0
 SENTINEL=0
+PLAN_ONLY=0
 STAGE=1
 PROFILE=debug
 TARGET=""
@@ -44,6 +51,7 @@ while [[ $# -gt 0 ]]; do
     --dev) DEV=1; shift ;;
     --release-bundle) RELEASE_BUNDLE=1; shift ;;
     --delegate-sentinel) SENTINEL=1; shift ;;
+    --plan-only) PLAN_ONLY=1; shift ;;
     --stage)
       if [[ $# -lt 2 ]]; then
         echo "mkbundle.sh: --stage 缺少階段參數" >&2
@@ -118,12 +126,12 @@ if [[ "$SENTINEL" -eq 1 && "$DEV" -ne 1 ]]; then
   echo "mkbundle.sh: --delegate-sentinel 僅支援 --dev" >&2
   exit 2
 fi
-if [[ "$STAGE" != 1 && "$STAGE" != 2 ]]; then
-  echo "mkbundle.sh: --stage 僅支援 1 或 2" >&2
+if [[ "$STAGE" != 1 && "$STAGE" != 2 && "$STAGE" != 3 ]]; then
+  echo "mkbundle.sh: --stage 僅支援 1、2 或 3" >&2
   exit 2
 fi
-if [[ "$STAGE" == 2 && "$SENTINEL" -eq 1 ]]; then
-  echo "mkbundle.sh: --stage 2 不支援 --delegate-sentinel" >&2
+if [[ ( "$STAGE" == 2 || "$STAGE" == 3 ) && "$SENTINEL" -eq 1 ]]; then
+  echo "mkbundle.sh: --stage $STAGE 不支援 --delegate-sentinel" >&2
   exit 2
 fi
 if [[ "$PROFILE" != debug && "$PROFILE" != release ]]; then
@@ -137,6 +145,17 @@ fi
 if [[ "$SENTINEL" -eq 1 && -n "$COM0COM_ZIP" ]]; then
   echo "mkbundle.sh: com0com 需使用完整 --dev bundle，不能與 --delegate-sentinel 合併" >&2
   exit 2
+fi
+
+# --plan-only：只輸出 bundle_plan 規則表的結果。必須早於 Git 工作樹檢查、--out 所有權檢查與任何 cargo／rustc 呼叫，
+# 因此不建置、不建立也不清除 --out，且不要求乾淨工作樹；bundle-plan 的結束碼與 stdout／stderr 原樣傳出。
+if [[ "$PLAN_ONLY" -eq 1 ]]; then
+  plan_args=(retirement bundle-plan --stage "$STAGE")
+  if [[ "$DEV" -eq 1 ]]; then
+    plan_args+=(--dev)
+  fi
+  cd "$REPO_ROOT"
+  exec python3 -B -m tools.stage3 "${plan_args[@]}"
 fi
 
 # 正式候選以提交作為來源證據；開發 bundle 保留供先紅後綠測試使用。
@@ -221,7 +240,7 @@ if [[ "$BUILD_ROOT" != /* ]]; then
   BUILD_ROOT="$REPO_ROOT/$BUILD_ROOT"
 fi
 
-# Stage 1 編譯期嵌入 Python daemon 的程式碼指紋（#241）；Stage 2 先建 Rust daemon，
+# Stage 1 編譯期嵌入 Python daemon 的程式碼指紋（#241）；Stage 2／3 先建 Rust daemon，
 # 再嵌入其執行檔 SHA-256 前 12 位。兩者都在 cargo 期間改寫占位檔，結束或失敗都還原。
 STAMP_FILE="$REPO_ROOT/crates/sw-cli/src/embedded_code_fingerprint.bin"
 STAMP_PLACEHOLDER='SWFP1:000000000000'
@@ -239,7 +258,7 @@ if [[ "$TARGET" != "$HOST_TRIPLE" ]]; then
 fi
 BUILD_DIR+="/$PROFILE"
 
-if [[ "$STAGE" == 2 ]]; then
+if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
   (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${DAEMON_BUILD_ARGS[@]}" --quiet)
   DAEMON_SRC="$BUILD_DIR/serialwrapd"
   if [[ ! -x "$DAEMON_SRC" ]]; then
@@ -268,7 +287,7 @@ if [[ -n "$EARLY_FP" ]]; then
   printf 'SWFP1:%s' "$EARLY_FP" > "$STAMP_FILE"
   stamp_active=1
 fi
-if [[ "$STAGE" == 2 ]]; then
+if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
   (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${CLI_BUILD_ARGS[@]}" --quiet)
 else
   (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${BUILD_ARGS[@]}" --quiet)
@@ -325,56 +344,9 @@ sha256_file() {
   sha256sum -- "$1" | awk '{print $1}'
 }
 
-# 組裝 bundle 根目錄：dev 與 sentinel 共用同一組成（bin/serialwrapd、py/sw_core、SHA256SUMS、release-manifest.json）。
-# dev：實體目錄為 versions/<V>/，bin/ 內以 symlink 指向之；sentinel：扁平佈局直接組裝於 --out 根目錄，bin/ 為實體檔。
-# sentinel 僅將 python_cli_delegate.entry 改為 P4 測試 sentinel（非委派守門：任何漏網委派都會寫入 DELEGATED marker 並 exit 97）。
-assemble_bundle() {
-  SENTINEL_ENTRY=""
-  if [[ "$SENTINEL" -eq 1 ]]; then
-    VERSION_DIR="$OUT"
-    SENTINEL_ENTRY="$REPO_ROOT/tests/contract_blackbox/delegate_sentinel.py"
-  else
-    VERSION_DIR="$OUT/versions/$VERSION"
-    if [[ -e "$VERSION_DIR" ]]; then
-      rm -rf -- "$VERSION_DIR"
-    fi
-  fi
-  mkdir -p "$VERSION_DIR/bin" "$OUT/bin"
-  cp "$BIN_SRC" "$VERSION_DIR/bin/$CLI_NAME"
-  cp "$DAEMON_SRC" "$VERSION_DIR/bin/$DAEMON_NAME"
-  chmod +x "$VERSION_DIR/bin/$CLI_NAME"
-  chmod +x "$VERSION_DIR/bin/$DAEMON_NAME"
-
-  HELPER_NAME=sw-com0com-helper
-  HELPER_MANIFEST_PATH=""
-  COM0COM_SHA=""
-  if [[ -n "$COM0COM_ZIP" ]]; then
-    if [[ "$TARGET" == *-windows-* ]]; then
-      HELPER_NAME+=.exe
-    fi
-    HELPER_SRC="$BUILD_DIR/$HELPER_NAME"
-    if [[ ! -x "$HELPER_SRC" ]]; then
-      echo "mkbundle.sh: cargo build 後仍找不到 com0com helper：$HELPER_SRC" >&2
-      exit 1
-    fi
-    cp "$HELPER_SRC" "$VERSION_DIR/bin/$HELPER_NAME"
-    chmod +x "$VERSION_DIR/bin/$HELPER_NAME"
-    HELPER_MANIFEST_PATH="bin/$HELPER_NAME"
-
-    COM0COM_DIR="$VERSION_DIR/optional/com0com"
-    mkdir -p "$COM0COM_DIR"
-    EXTRACT_ARGS=("$COM0COM_ZIP" "$COM0COM_DIR" --provenance "$REPO_ROOT/packaging/com0com/PROVENANCE.json")
-    if [[ "$COM0COM_FIXTURE" -eq 1 ]]; then
-      EXTRACT_ARGS+=(--fixture)
-    fi
-    python3 "$REPO_ROOT/scripts/rust/extract_com0com.py" "${EXTRACT_ARGS[@]}"
-    cp "$REPO_ROOT/packaging/com0com/LICENSE-GPLv2.txt" "$COM0COM_DIR/"
-    cp "$REPO_ROOT/packaging/com0com/SOURCE.md" "$COM0COM_DIR/"
-    cp "$REPO_ROOT/packaging/com0com/PROVENANCE.json" "$COM0COM_DIR/"
-    COM0COM_SHA="$(python3 "$REPO_ROOT/scripts/rust/com0com_digest.py" "$VERSION_DIR" "optional/com0com/")"
-    COM0COM_HELPER_SHA="$(sha256sum "$VERSION_DIR/$HELPER_MANIFEST_PATH" | cut -d ' ' -f 1)"
-  fi
-
+# Stage 1／2 的版本根組裝：建 py/ venv、複製 sw_core 與 PyYAML，並以 bundle 內的 Python 計算 golden、package tree、指紋與各項雜湊。
+# 原樣自 assemble_bundle 搬出（T16-a2 為了讓 Stage 3 走獨立分支）；變數皆為全域，語意與先前相同。
+compute_python_layout() {
   PY_DIR="$VERSION_DIR/py"
   python3 -m venv --copies "$PY_DIR"
   if [[ -L "$PY_DIR/lib64" ]]; then
@@ -515,6 +487,145 @@ PY
   SKILL_SHA="$(sha256_file "$REPO_ROOT/sw_core/assets/skill/SKILL.md")"
   SKILL_WINDOWS_SHA="$(sha256_file "$REPO_ROOT/sw_core/assets/skill/SKILL_WINDOWS.md")"
   SUPERVISOR_SHA="$(sha256_file "$REPO_ROOT/sw_core/systemd_units.py")"
+}
+
+# Stage 3（Python daemon 已退役）的版本根組裝：版本根只有 bin/serialwrap、bin/serialwrapd、資產檔、
+# release-manifest.json 與 SHA256SUMS；沒有 py/、不建 venv、不出貨任何 Python 檔。
+# D4 (a)：出貨 assets/skill/SKILL.md、assets/skill/SKILL_WINDOWS.md、assets/profiles/**，位元組與 repo 的 sw_core/assets 相同；
+# components.supervisor.definition_sha256 仍取 sw_core/systemd_units.py 的雜湊，但該檔不出貨。
+# 資產與監管雜湊以主機 python3 -I -B 匯入 repo 內的 sw_core.release_manifest 計算，演算法與輸入檔和 Stage 1／2 完全相同，
+# 所以 contract_revision、target、components.assets、components.supervisor 與 Stage 1 逐值相等（P-8）。
+compute_retired_layout() {
+  # 後續（Stage 1／2 共用的）task XML 樣板雜湊用 $PYTHON；Stage 3 沒有 bundle 內的 Python，改用主機的 python3。
+  PYTHON=python3
+  PYTHON_VERSION=""
+  PACKAGE_TREE_SHA=""
+  RUNTIME_SHA=""
+
+  # 以 P1 的正式實作先核對 tree_sha256 golden（與 Stage 1／2 相同，只是改用主機 python3 與 repo 內的 sw_core）。
+  python3 -I -B - "$REPO_ROOT" "$REPO_ROOT/contracts/golden/tree_sha256.ndjson" <<'PY'
+import json
+import pathlib
+import sys
+import tempfile
+
+sys.path.insert(0, sys.argv[1])
+import sw_core.release_manifest as manifest
+
+golden_path = pathlib.Path(sys.argv[2])
+for number, line in enumerate(golden_path.read_text(encoding="utf-8").splitlines(), 1):
+    fixture = json.loads(line)
+    with tempfile.TemporaryDirectory(prefix=".tree-sha256-") as raw_root:
+        root = pathlib.Path(raw_root)
+        for relative, content in fixture["files"].items():
+            path = root.joinpath(*relative.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        actual = manifest.tree_sha256(str(root))
+        if actual != fixture["tree_sha256"]:
+            raise SystemExit(f"tree_sha256 golden #{number} 不符：{actual}")
+PY
+
+  # D4 (a)：把 skill 與 profiles 複製進版本根的 assets/，並核對出貨位元組與 repo 檔相同。
+  python3 -I -B - "$REPO_ROOT" "$VERSION_DIR" <<'PY'
+import os
+import pathlib
+import shutil
+import sys
+
+repo, version_dir = (pathlib.Path(value) for value in sys.argv[1:3])
+sys.path.insert(0, str(repo))
+import sw_core.release_manifest as manifest
+
+source = repo / "sw_core" / "assets"
+target = version_dir / "assets"
+for relative in ("skill", "profiles"):
+    for root, dirs, files in os.walk(source / relative, followlinks=False):
+        for name in dirs + files:
+            path = pathlib.Path(root) / name
+            if path.is_symlink():
+                raise SystemExit(f"資產含 symlink，無法建立自含 bundle：{path}")
+
+(target / "skill").mkdir(parents=True)
+for name in ("SKILL.md", "SKILL_WINDOWS.md"):
+    shutil.copyfile(source / "skill" / name, target / "skill" / name)
+    if (target / "skill" / name).read_bytes() != (source / "skill" / name).read_bytes():
+        raise SystemExit(f"出貨的 {name} 與 repo 檔不同")
+shutil.copytree(source / "profiles", target / "profiles", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+if manifest.tree_sha256(str(target / "profiles")) != manifest.tree_sha256(str(source / "profiles")):
+    raise SystemExit("出貨的 profiles 與 repo 的 profiles 樹摘要不同")
+PY
+
+  PROFILE_TREE_SHA="$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import sw_core.release_manifest as m; print(m.tree_sha256(sys.argv[2]))' "$REPO_ROOT" "$REPO_ROOT/sw_core/assets/profiles")"
+  CLI_SHA="$(sha256_file "$VERSION_DIR/bin/$CLI_NAME")"
+  LAUNCHER_SHA="$(sha256_file "$VERSION_DIR/bin/$DAEMON_NAME")"
+  SKILL_SHA="$(sha256_file "$REPO_ROOT/sw_core/assets/skill/SKILL.md")"
+  SKILL_WINDOWS_SHA="$(sha256_file "$REPO_ROOT/sw_core/assets/skill/SKILL_WINDOWS.md")"
+  SUPERVISOR_SHA="$(sha256_file "$REPO_ROOT/sw_core/systemd_units.py")"
+  # Rust daemon 的程式碼指紋：bundle 內執行檔 SHA-256 前 12 碼，必須等於編譯期嵌入 CLI 的指紋。
+  CODE_FINGERPRINT="$(sha256_file "$VERSION_DIR/bin/$DAEMON_NAME" | cut -c1-12)"
+  if [[ "$CODE_FINGERPRINT" != "$EARLY_FP" ]]; then
+    echo "mkbundle.sh: 編譯時嵌入的指紋 ${EARLY_FP} 與 bundle 內 Rust daemon 指紋 ${CODE_FINGERPRINT} 不一致" >&2
+    exit 1
+  fi
+}
+
+# 組裝 bundle 根目錄：dev 與 sentinel 共用同一組成（bin/serialwrapd、py/sw_core、SHA256SUMS、release-manifest.json）；
+# Stage 3 沒有 py/，改由 compute_retired_layout 組裝資產（其餘的 manifest、SHA256SUMS、symlink 與 schema 驗證共用）。
+# dev：實體目錄為 versions/<V>/，bin/ 內以 symlink 指向之；sentinel：扁平佈局直接組裝於 --out 根目錄，bin/ 為實體檔。
+# sentinel 僅將 python_cli_delegate.entry 改為 P4 測試 sentinel（非委派守門：任何漏網委派都會寫入 DELEGATED marker 並 exit 97）。
+assemble_bundle() {
+  SENTINEL_ENTRY=""
+  if [[ "$SENTINEL" -eq 1 ]]; then
+    VERSION_DIR="$OUT"
+    SENTINEL_ENTRY="$REPO_ROOT/tests/contract_blackbox/delegate_sentinel.py"
+  else
+    VERSION_DIR="$OUT/versions/$VERSION"
+    if [[ -e "$VERSION_DIR" ]]; then
+      rm -rf -- "$VERSION_DIR"
+    fi
+  fi
+  mkdir -p "$VERSION_DIR/bin" "$OUT/bin"
+  cp "$BIN_SRC" "$VERSION_DIR/bin/$CLI_NAME"
+  cp "$DAEMON_SRC" "$VERSION_DIR/bin/$DAEMON_NAME"
+  chmod +x "$VERSION_DIR/bin/$CLI_NAME"
+  chmod +x "$VERSION_DIR/bin/$DAEMON_NAME"
+
+  HELPER_NAME=sw-com0com-helper
+  HELPER_MANIFEST_PATH=""
+  COM0COM_SHA=""
+  if [[ -n "$COM0COM_ZIP" ]]; then
+    if [[ "$TARGET" == *-windows-* ]]; then
+      HELPER_NAME+=.exe
+    fi
+    HELPER_SRC="$BUILD_DIR/$HELPER_NAME"
+    if [[ ! -x "$HELPER_SRC" ]]; then
+      echo "mkbundle.sh: cargo build 後仍找不到 com0com helper：$HELPER_SRC" >&2
+      exit 1
+    fi
+    cp "$HELPER_SRC" "$VERSION_DIR/bin/$HELPER_NAME"
+    chmod +x "$VERSION_DIR/bin/$HELPER_NAME"
+    HELPER_MANIFEST_PATH="bin/$HELPER_NAME"
+
+    COM0COM_DIR="$VERSION_DIR/optional/com0com"
+    mkdir -p "$COM0COM_DIR"
+    EXTRACT_ARGS=("$COM0COM_ZIP" "$COM0COM_DIR" --provenance "$REPO_ROOT/packaging/com0com/PROVENANCE.json")
+    if [[ "$COM0COM_FIXTURE" -eq 1 ]]; then
+      EXTRACT_ARGS+=(--fixture)
+    fi
+    python3 "$REPO_ROOT/scripts/rust/extract_com0com.py" "${EXTRACT_ARGS[@]}"
+    cp "$REPO_ROOT/packaging/com0com/LICENSE-GPLv2.txt" "$COM0COM_DIR/"
+    cp "$REPO_ROOT/packaging/com0com/SOURCE.md" "$COM0COM_DIR/"
+    cp "$REPO_ROOT/packaging/com0com/PROVENANCE.json" "$COM0COM_DIR/"
+    COM0COM_SHA="$(python3 "$REPO_ROOT/scripts/rust/com0com_digest.py" "$VERSION_DIR" "optional/com0com/")"
+    COM0COM_HELPER_SHA="$(sha256sum "$VERSION_DIR/$HELPER_MANIFEST_PATH" | cut -d ' ' -f 1)"
+  fi
+
+  if [[ "$STAGE" == 3 ]]; then
+    compute_retired_layout
+  else
+    compute_python_layout
+  fi
   TASK_XML_TEMPLATE_SHA="$("$PYTHON" -I -B - "$REPO_ROOT/crates/sw-pal/src/service_ctl.rs" <<'PY'
 import ast
 import hashlib
@@ -637,6 +748,23 @@ if stage == "2":
     manifest["components"]["daemon"]["implementation"] = "rust"
     manifest["components"]["daemon"]["entry"] = ["bin/serialwrapd"]
     manifest["stage"] = "rust-2-dev" if dev == "1" else "rust-2"
+if stage == "3":
+    # Stage 3（退役形狀）：stage 為字串 "3"、帶靜態退役標記；沒有 python_cli_delegate，daemon 只有 Rust launcher
+    # 與 code_fingerprint（沒有 entry／runtime／package／state_schema）。dev 建置另帶 dev_build: true，
+    # release 建置不帶這個鍵（T3 拒收 dev 建置當候選 B；D11 (b)）。
+    daemon = manifest["components"]["daemon"]
+    manifest["stage"] = "3"
+    manifest["retirement"] = {"python_daemon": "removed"}
+    del manifest["components"]["python_cli_delegate"]
+    manifest["components"]["daemon"] = {
+        "implementation": "rust",
+        "version": daemon["version"],
+        "git_revision": daemon["git_revision"],
+        "launcher": daemon["launcher"],
+        "code_fingerprint": daemon["code_fingerprint"],
+    }
+    if dev == "1":
+        manifest["dev_build"] = True
 if com0com_sha:
     manifest["components"]["com0com"] = {
         "optional": True,
