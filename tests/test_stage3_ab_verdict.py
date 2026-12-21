@@ -2864,7 +2864,7 @@ def test_combine_single_segment_cannot_decide_exit(scenario):
     B 側產品 FAIL 仍為 FAIL，不被降成 INFRA）；沒有不屬本段的列時照舊 PASS。
 
     待組合不是比較器錯誤（astra 第 1 輪 STAGE3-dab2638-1）：原因碼為 ``HARNESS_CASE_SET_INCOMPLETE``
-    （本段只涵蓋出口的部分案例，出口 verdict 由 ``assemble_exit_reports`` 組合全部分段後算出）。"""
+    （本段只涵蓋出口的部分案例，出口 verdict 由 ``assemble_exit`` 組合全部分段後算出）。"""
     pending = {"a": [], "b": ["s24-upd-rollback-cross-stage"]}
     if scenario == "pass_becomes_infra":
         diff = _empty_diff(not_in_segment=pending)
@@ -2971,81 +2971,3 @@ def test_assembled_a_side_fail_is_baseline_invalid_not_fail(tmp_path):
     assert (result["verdict"], result["reason_code"]) == expected, result["notes"]
     row = _exit_row(result, _DPR1_BB)
     assert row["status"] != ab_verdict.FAIL and row["resolved"] is False, row
-
-
-def _write_segment_report(path: Path, table: Any, segment: dict[str, Any]) -> Path:
-    """依 runner 的 ``ab-report.json`` 形狀寫一份單輪段報告：比較輸出取自合成段，``round.combine`` 事件照 runner
-    以完整比較輸出（含不屬本段清單）呼叫 ``combine`` 的結果，其餘事件不記（runner 在比較之外沒有判定）。"""
-    location = segment["execution_location"]
-    diff = {**segment["diff"], "execution_location": location}
-    verdict, reason_code, notes = ab_verdict.combine(
-        "l1.5", a_status=segment["a_status"], b_status=segment["b_status"], diff=diff, registered={},
-    )
-    report = {
-        "schema_version": 2,
-        "layer": "l1.5",
-        "platform": "linux",
-        "exit_item_id": fd.LINUX_L15,
-        "execution_location": None if location == fd.DEFAULT_LOCATION else location,
-        "tools": [{"path": "tools/stage3", "tree_sha256": fd.TOOLS_SHA256},
-                  {"path": fd.CONTRACT_REL, "sha256": table.sha256}],
-        "sides": [
-            {"label": "A", "round": 1, "release_manifest_sha256": segment["a_pair_manifest_sha256"],
-             "git_revision": fd.OTHER_REVISION, "suite": {"status": segment["a_status"], "rc": 0, "identity": None}},
-            {"label": "B", "round": 1, "release_manifest_sha256": segment["b_release_manifest_sha256"],
-             "git_revision": segment["b_git_revision"], "suite": {"status": segment["b_status"], "rc": 0, "identity": None}},
-        ],
-        "rounds": [{"round": 1, "order": ["A", "B"], "diff": diff, "verdict": verdict, "reason_code": reason_code,
-                    "notes": notes}],
-        "events": [{"seq": 1, "kind": "value", "point": "round.combine", "round": 1, "side": None, "attempt": 1,
-                    "verdict": verdict, "reason_code": reason_code, "stop": "none", "cause_seq": None,
-                    "exception_type": None}],
-        "verdict": verdict,
-        "reason_code": reason_code,
-    }
-    path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
-    return path
-
-
-@pytest.mark.parametrize("scenario", ["pass_with_l1", "missing_l1", "unverified_b_fail"])
-def test_assemble_exit_reports_on_repo_disposition(tmp_path, scenario):
-    """EL-6（astra 第 1 輪 STAGE3-dab2638-1 的原情境）：以 repo 處置表的 Linux L1.5（含 NA_BOTH 的 wal 列、NA_A、VO，
-    #45 的 B 側在 EL-2）寫兩份 runner 形狀的段報告，經正式入口 ``assemble_exit_reports`` 組合。
-
-    - 兩段都在、同一候選的 L1 證據 PASS → 出口 PASS（單段報告各自是「待組合」，不是比較器錯誤）；
-    - 缺 L1 證據 → INCOMPLETE（wal 列的替代證據未證明）；
-    - 本機段 B 側逐案 FAIL 但來源未核實（STAGE3-dab2638-2 的反例）→ 出口保留該段的 INFRA，不是 FAIL。
-    """
-    table = _dpr1_table(tmp_path)
-    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
-    local = _local_segment(segments)
-    if scenario == "unverified_b_fail":
-        diff = local["diff"]
-        diff["b_cases"][_DPR1_BB] = "FAIL"
-        diff["ok"] = False
-        diff["integrity"] = {"a": True, "b": False}
-        diff["integrity_problems"] = {"a": [], "b": [f"failure source not verified: {_DPR1_BB}"]}
-        diff["unverified_failures"] = [_source_row("b", _DPR1_BB, "failure source not verified")]
-        local["b_status"] = "FAIL"
-    reports = [_write_segment_report(tmp_path / f"segment-{item['execution_location']}.json", table, item)
-               for item in segments]
-    pending = [json.loads(path.read_text(encoding="utf-8")) for path in reports]
-    if scenario != "unverified_b_fail":
-        assert all((doc["verdict"], doc["reason_code"]) == ("INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE")
-                   for doc in pending), [(doc["verdict"], doc["reason_code"]) for doc in pending]
-
-    l1 = [] if scenario == "missing_l1" else [fd.l1_ok()]
-    result = ab_verdict.assemble_exit_reports(fd.LINUX_L15, "linux", disposition=table, reports=reports,
-                                              registered={}, l1_results=l1)
-    assert ab_verdict.validate_exit_report(result, fd.LINUX_L15, "linux", disposition=table) == []
-    assert len(result["rows"]) == len(fd.exit_rows(table, fd.LINUX_L15, "linux"))
-    if scenario == "pass_with_l1":
-        assert (result["verdict"], result["reason_code"]) == ("PASS", None), result["notes"]
-        assert _exit_row(result, fd.ROLLBACK_CASE)["executed_at"] == {"b": "EL-2"}
-        assert _exit_row(result, fd.WAL_CASE)["resolved"] is True
-    elif scenario == "missing_l1":
-        assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
-        assert _exit_row(result, fd.WAL_CASE)["resolved"] is False
-    else:
-        assert (result["verdict"], result["reason_code"]) == _segment_combine(local), result["notes"]
-        assert _exit_row(result, _DPR1_BB)["status"] != ab_verdict.FAIL

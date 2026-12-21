@@ -2515,7 +2515,7 @@ def _build_report(
         "run_id": manifest.run_id,
         "layer": manifest.layer,
         "platform": manifest.platform,
-        # EL-6（Stage 3 機制設計 r4）：本段的出口與宣告的執行地點（缺值即 EL-1），供 ab_verdict.assemble_exit_reports 組合。
+        # EL-6（Stage 3 機制設計 r4）：本段的出口與宣告的執行地點（缺值即 EL-1），供後續的出口組合核對（讀段報告由 T14B 負責）。
         "exit_item_id": manifest.exit_item_id,
         "execution_location": manifest.execution_location,
         "stage": manifest.stage,
