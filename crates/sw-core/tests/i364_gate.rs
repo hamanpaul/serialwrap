@@ -1530,7 +1530,11 @@ fn i364_adopted_tail_not_recounted_after_held_candidate_settles() {
     h.inject_rx_reader_processed(b"\r\n");
     let third = th + 300 * MS + SEC;
     advance_to(h, third - 1);
-    assert_waiting(h, &id, "第三個 prompt 前 1 ns（已採用的尾端候選不得再結掉一條）");
+    assert_waiting(
+        h,
+        &id,
+        "第三個 prompt 前 1 ns（已採用的尾端候選不得再結掉一條）",
+    );
     advance_to(h, third);
     h.inject_rx_reader_processed(b"echo C\r\nC\r\nroot@t:/# ");
     advance_to(h, third + 900 * MS);
