@@ -3,7 +3,7 @@
 流程（全部在本側 ``run_side`` 的共用 deadline 內）：
 1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 §6.2；
    目前等於 ``m.case_ids`` 中屬於 regression 的子集，D-PR1b 改為 ``execution_plan`` 的結果）；
-2. L23-2 執行前檢查與 L2-1 testbed 檢查（任何外部命令之前）；
+2. L23-2 執行前檢查與 L2-1 testbed 檢查（任何外部命令之前；模板的 ``endpoint`` 必須等於 ``m.endpoint``）；
 3. 寫 ``inst.root/testbed.yaml``（只覆寫 ``serialwrap_exe``），以 ``SW_STAGE3_TESTBED`` 傳給 plugin（L2-2）；
 4. 以子程序 env 的 PATH 解析 ``testpilot``，``run serialwrap_regression --case …``（L2-4）；
 5. 取 home 下新出現且唯一的 ``tp-*``，整個複製到 ``report_dir/testpilot`` 並核對 ``report.json`` 位元組（L2-3、L23-7）；
@@ -46,8 +46,20 @@ def _authorized(m: Any) -> bool:
 
 
 def _testbed_checks(m: Any, document: Mapping[str, Any], engine_cases: Sequence[str], notes: list[str]) -> bool:
-    """L2-1：bench lock、boards、``allow_destructive`` 與授權／選案的一致性；全部成立才回 True。"""
+    """L2-1：endpoint、bench lock、boards、``allow_destructive`` 與授權／選案的一致性；全部成立才回 True。
+
+    endpoint（L23-3、P-5；審查 STAGE3-2f0bf34-1）：adapter 只覆寫 ``serialwrap_exe``，plugin 的本側 ``SwCli``
+    從 testbed 的 ``endpoint`` 鍵取 explicit endpoint，所以模板必須自帶非空、且與 ``m.endpoint`` 逐字相等的值
+    （不做 ``unix://`` 等形式的正規化）；否則 TestPilot 會連到預設或另一個 daemon。notes 不含 endpoint 值。
+    """
     ok = True
+    endpoint = document.get("endpoint")
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        notes.append("testbed endpoint not configured")
+        ok = False
+    elif endpoint != m.endpoint:
+        notes.append("testbed endpoint differs from the manifest endpoint")
+        ok = False
     if not common.bench_lock_configured(document):
         notes.append("bench lock path not configured")
         ok = False

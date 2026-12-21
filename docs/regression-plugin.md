@@ -48,7 +48,7 @@ Stage 3 的 L2 adapter（`tools/stage3/suites/l2_regression.py`）以下列方�
 |---|---|
 | `SW_STAGE3_RUN_CONTEXT` | 凍結 run-context 檔路徑。設了就在 preflight 與選案之前以 `tools.stage3.candidate_context` 驗證七欄位，通過時報告 `meta.stage3_context` 記 `{"sha256","context"}`；不可讀或格式不符 → `PreflightRefused`（訊息只含例外型別名），不寫報告 |
 | `SW_STAGE3_TESTBED` | 本側 testbed 檔的絕對路徑（adapter 寫在 A/B 實例目錄下，只覆寫 `serialwrap_exe`）。設了就只讀這個檔，不退回 plugin 目錄的 `testbed.yaml` 或 example；設了 `SW_STAGE3_RUN_CONTEXT` 卻沒設它 → `PreflightRefused`（A/B 執行不得讀到 repo 內的本機覆寫檔） |
-| testbed 鍵 `endpoint` | 本側 daemon 的 explicit endpoint。有值時只有本側 `ctx.sw` 與 preflight 的 CLI 呼叫帶 `--endpoint`；throwaway daemon 仍自行呼叫 CLI 並移除 `SERIALWRAP_ENDPOINT`，不受影響（`--endpoint` 會壓過 `--socket`，不得改成全域 env） |
+| testbed 鍵 `endpoint` | 本側 daemon 的 explicit endpoint。有值時只有本側 `ctx.sw` 與 preflight 的 CLI 呼叫帶 `--endpoint`；throwaway daemon 仍自行呼叫 CLI 並移除 `SERIALWRAP_ENDPOINT`，不受影響（`--endpoint` 會壓過 `--socket`，不得改成全域 env）。Stage 3 的凍結 testbed 模板**必須自帶**這個鍵，值與 A/B manifest 的 `endpoint` 逐字相同（不做 `unix://` 等形式的正規化）：adapter 只覆寫 `serialwrap_exe`、不覆寫 endpoint，缺值、空白或不符時在啟動 TestPilot 之前判 INFRA（notes 記 `testbed endpoint not configured`／`testbed endpoint differs from the manifest endpoint`） |
 
 報告 `meta` 新增或改變的欄位：
 
