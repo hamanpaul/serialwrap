@@ -437,6 +437,42 @@ def test_classify_retired_and_edges(tmp_path: pathlib.Path, case: str) -> None:
         assert _classify(measurement, manifest, bundle_root) == (None, T33A_EXPECTED_REASON[case]), f"{case}/{label}"
 
 
+class _BytesPathLike:
+    """``__fspath__`` 回傳 bytes 的路徑物件：``os.fspath`` 會原樣交回 bytes。"""
+
+    def __init__(self, path: bytes) -> None:
+        self._path = path
+
+    def __fspath__(self) -> bytes:
+        return self._path
+
+
+T33B_CASES = ["bytes_root", "bytes_pathlike_root", "non_path_root"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", T33B_CASES)
+def test_classify_bundle_root_must_be_text_path(tmp_path: pathlib.Path, case: str) -> None:
+    """T-33b：bundle 根目錄只接受字串路徑；bytes 或無法形成字串路徑的形狀一律 ``entry_unrecognized``，不拋例外。
+
+    ``classify`` 宣稱對不合法輸入 fail-closed、不拋例外。bytes 路徑經 ``os.fspath`` 仍是 bytes，之後與 manifest 的
+    字串 ``path`` 以 ``os.path.join`` 混用會拋 ``TypeError``。量測給「launcher 的 realpath、SHA 相符」：若分類器
+    誤把 bytes 根目錄當成可用，結果會是 ``("rust", None)``。
+    """
+    retired, root = _contract_pack(tmp_path / "retired", stage="3")
+    launcher = _launcher_of(retired, root)
+    at_launcher = _measurement(launcher, [str(launcher)])
+    # 前提自檢：同一 manifest 與量測，以字串路徑當根目錄時判 rust，所以下面的結果只來自根目錄的型別
+    assert _classify(at_launcher, retired, root) == ("rust", None)
+    bundle_root: Any = {
+        "bytes_root": os.fsencode(str(root)),
+        "bytes_pathlike_root": _BytesPathLike(os.fsencode(str(root))),
+        "non_path_root": 42,
+    }[case]
+    assert _classify(at_launcher, retired, bundle_root) == (None, "entry_unrecognized"), case
+
+
 # ---------------------------------------------------------------- T-34：量測列含 argv
 
 # 已知 argv：含空白、非 ASCII 與中段空字串，確保 /proc/<pid>/cmdline 的逐項還原不被截斷或濾掉
