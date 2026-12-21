@@ -1215,10 +1215,21 @@ fn i364_interactive_open_busy_while_human_line() {
     );
     let tx0 = h.wal_tx_payloads().len();
     let opened = interactive_open_agent(h);
-    assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "卡住後應取得 lease：{opened:?}");
-    assert_eq!(opened.get("soft_preempted"), Some(&PyValue::Bool(true)), "{opened:?}");
+    assert_eq!(
+        opened.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "卡住後應取得 lease：{opened:?}"
+    );
+    assert_eq!(
+        opened.get("soft_preempted"),
+        Some(&PyValue::Bool(true)),
+        "{opened:?}"
+    );
     assert!(
-        opened.get("interactive_id").and_then(PyValue::as_str).is_some(),
+        opened
+            .get("interactive_id")
+            .and_then(PyValue::as_str)
+            .is_some(),
         "{opened:?}"
     );
     let _ = h.get_state();

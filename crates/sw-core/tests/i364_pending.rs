@@ -902,7 +902,8 @@ fn i364p_interactive_open_allowed_when_stuck() {
     );
     let lease = lease_id_of(&opened);
 
-    // agent 以 lease 送 `:q\r`，板子其後 1 ms 回 prompt：human 行依第一張 R2 結案。
+    // agent 以 lease 送 `:q\r`，板子其後 1 ms 回 prompt：human 行依第一張 R2 結案。不斷言結案的確切時刻
+    // （C7），推進到 prompt 之後 900 ms 再斷言（agent lease 的 3 s 期限尚未到）。
     let sent = h.request(SessionRequest::InteractiveSend {
         interactive_id: lease.clone(),
         data: ":q\r".into(),
@@ -911,8 +912,9 @@ fn i364p_interactive_open_allowed_when_stuck() {
     assert_eq!(sent.get("ok"), Some(&PyValue::Bool(true)), "{sent:?}");
     wait_tx(h, b":q\r");
     advance_tick(h, Duration::from_millis(1));
+    let t_p = h.clock.mono_ns();
     h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
-    let _ = h.get_state();
+    advance_to(h, t_p + 900 * MS);
     assert_eq!(
         h.rx.human_lines_open_for_test(),
         0,
@@ -1152,7 +1154,10 @@ fn i364p_prompt_ends_stuck() {
     let h = &g.h;
     let th = vi_opened(&g);
     advance_to(h, th + w_ns() + MS);
+    let t_p = h.clock.mono_ns();
     h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+    // 不斷言 human 行結案的確切時刻（C7）：推進到 prompt 之後 900 ms 再提交。
+    advance_to(h, t_p + 900 * MS);
     let resp = submit_resp(h, "printf X", |_| {});
     assert_accepted_resp(&resp, "prompt 之後");
     let id = cmd_id_of(&resp);
