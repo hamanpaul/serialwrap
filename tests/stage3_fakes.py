@@ -929,7 +929,7 @@ def write_ab_manifest(
     else:
         doc["suite"] = {"adapter": "l3_realhw", "timeout_s": 180000, "selftest_report": None,
                         "testbed_template": None, "realhw_config_template": frozen_file("realhw/config.json"),
-                        "tier": "longrun", "extra_args": []}
+                        "tier": "p0,p1,remote", "extra_args": []}
     dut_kind = "local-process" if layer == "l1.5" else "hardware"
     dut_transport = "posix-pty" if layer == "l1.5" else "physical-usb-uart"
     boards = [] if layer == "l1.5" else ["TEST0", "TEST1"]
@@ -949,7 +949,8 @@ def write_ab_manifest(
         doc["authorization"] = {"allow_destructive": False, "decision_ref": None, "boards": []}
     doc["release"] = {"timeout_s": 120, "poll_s": 1, "endpoints": [], "device_paths": [],
                       "lock_paths": [], "device_open_probe": layer == "l1.5", "accept_unreadable_holders": False}
-    doc["endpoint"] = None if layer != "l3" else "explicit-endpoint-placeholder"
+    # L23-3：L2 與 L3 都要求 explicit endpoint；預設值只是佔位字串，實際執行的測試以 override 帶合法路徑。
+    doc["endpoint"] = None if layer == "l1.5" else "explicit-endpoint-placeholder"
     doc["failure_retention"] = "on-demand" if layer == "l3" else None
     for dotted, value in overrides.items():
         _set_dotted(doc, dotted, value)

@@ -129,7 +129,7 @@
     },
     "selftest_report": null,
     "testbed_template": null,
-    "tier": "longrun",
+    "tier": "p0,p1,remote",
     "timeout_s": 180000
   },
   "test_device_allowlist": [],

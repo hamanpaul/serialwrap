@@ -718,6 +718,10 @@ def load_manifest(
         raise _invalid("com0com-pair requires com_pair")
     if layer == "l2" and suite.testbed_template is None:
         raise _invalid("L2 requires testbed_template")
+    # L23-3（5B-3、D9 第 1 項）：L2 與 L3 同樣要求 explicit endpoint；只核對存在且非空，
+    # 格式由 T6 建實例時的 ``dut_state`` 第二道防線核對（格式不變，只收緊驗證）。
+    if layer == "l2" and (endpoint is None or not endpoint.strip()):
+        raise _invalid("L2 requires an explicit endpoint")
     if layer == "l3" and (acceptance is None or endpoint is None or suite.realhw_config_template is None
                            or suite.tier is None or failure_retention != "on-demand"):
         raise _invalid("L3 requires acceptance, endpoint, config template, tier, and on-demand failure retention")

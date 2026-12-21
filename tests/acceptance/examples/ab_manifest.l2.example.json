@@ -41,7 +41,7 @@
     "reset_argv": [],
     "transport": "physical-usb-uart"
   },
-  "endpoint": null,
+  "endpoint": "explicit-endpoint-placeholder",
   "exit_catalog_sha256": "e8a63131f2560455b558865dd6f37c526712d5561a4e3d5652a0308de894b73b",
   "exit_item_id": "S3-L2-FULL-AB-LINUX",
   "failure_retention": null,
