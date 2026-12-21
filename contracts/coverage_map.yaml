@@ -946,6 +946,7 @@ entries:
     owner_phase: P7
   bc:BC-27:
     nodeids:
+    - cargo:sw-cli::pending_exit::cmd_submit_pending_human_exits_2
     - cargo:sw-core::i364_gate::i364_adopted_tail_not_recounted_after_held_candidate_settles
     - cargo:sw-core::i364_gate::i364_agent_waits_for_human_prompt
     - cargo:sw-core::i364_gate::i364_background_and_expect_reboot_gated
@@ -980,8 +981,24 @@ entries:
     - cargo:sw-core::i364_gate::i364_self_test_while_human_line
     - cargo:sw-core::i364_gate::i364_split_candidate_closes_single_line
     - cargo:sw-core::i364_gate::i364_unknown_tx_outcome_fail_closed
+    - cargo:sw-core::i364_pending::i364p_all_managed_modes_pending
+    - cargo:sw-core::i364_pending::i364p_boundary_waiting_busy_new_pending
+    - cargo:sw-core::i364_pending::i364p_crlf_counts_one_line
+    - cargo:sw-core::i364_pending::i364p_interactive_open_allowed_when_stuck
+    - cargo:sw-core::i364_pending::i364p_interactive_send_does_not_reset_idle
+    - cargo:sw-core::i364_pending::i364p_interactive_send_terminator_opens_no_line
+    - cargo:sw-core::i364_pending::i364p_no_line_keeps_human_active_window
+    - cargo:sw-core::i364_pending::i364p_pending_is_terminal
+    - cargo:sw-core::i364_pending::i364p_prompt_ends_stuck
+    - cargo:sw-core::i364_pending::i364p_recent_human_tx_not_stuck
+    - cargo:sw-core::i364_pending::i364p_recover_clears_stuck
+    - cargo:sw-core::i364_pending::i364p_self_test_and_file_transfer_busy_when_stuck
+    - cargo:sw-core::i364_pending::i364p_stuck_human_requester_not_preempted
+    - cargo:sw-core::i364_pending::i364p_stuck_submit_returns_pending
+    - cargo:sw-core::i364_pending::i364p_trusted_human_not_pending
     - cargo:sw-daemon::i364_gate_rpc::i364_expiry_done_at_is_deadline
     - cargo:sw-daemon::i364_gate_rpc::i364_rpc_shapes_match_schema
+    - cargo:sw-daemon::i364_pending_rpc::i364p_rpc_shapes_match_schema
     owner_phase: P7
   bc:BC-29:
     nodeids:
