@@ -8,6 +8,10 @@
 //! - self-test／file.push／file.pull／interactive_open 立即回 `SESSION_BUSY`（R7）。
 //!
 //! 零成本路徑：沒有在途 human 行、也沒有等待中的命令時不排計時器、不做額外工作。
+//!
+//! 到期計時（R9）：core 只維護「目前應排定的到期時刻」（[`HumanGateState::timer_at`]），由 actor 在每次
+//! dispatch 後以 [`SessionCore::take_human_gate_timer_update`] 取用並取代其計時器清單中的 `HumanGateExpiry`；
+//! 期限延後時取代舊的計時，最後一筆等待結束時撤銷，清單中至多一筆。
 
 use super::*;
 
@@ -34,8 +38,10 @@ pub(super) struct HumanGateState {
     waits: std::collections::BTreeMap<String, HumanGateWait>,
     /// `start_next` 因閘門而未出列；開閘後須再試一次。
     deferred: bool,
-    /// 已排程的到期計時器時刻（避免重複排程）。
+    /// 目前應排定於 actor 計時器清單的到期時刻（`None`＝不應有任何 `HumanGateExpiry`）。
     timer_at: Option<Mono>,
+    /// `timer_at` 自上次被 actor 取用後是否改變。
+    timer_dirty: bool,
     /// 本事件內佇列沖刷的 R9 outcome（recover 成功時為 `recovered`）。
     flush_outcome: Option<&'static str>,
 }
@@ -114,6 +120,7 @@ impl SessionCore {
     pub(super) fn human_gate_after_event(&mut self, now: Mono) -> Vec<Effect> {
         if self.human_gate.waits.is_empty() && !self.human_gate.deferred {
             self.human_gate.flush_outcome = None;
+            self.set_human_gate_timer(None);
             return Vec::new();
         }
         let mut effects = Vec::new();
@@ -131,22 +138,29 @@ impl SessionCore {
             effects.extend(self.start_next(now));
             self.reconcile_human_gate_waits(now, &mut effects);
         }
-        if self.human_gate.waits.is_empty() && !self.human_gate.deferred {
-            self.human_gate.timer_at = None;
-            return effects;
-        }
-        if closed {
-            if let Some(at) = self.next_human_gate_deadline(&snapshot) {
-                if self.human_gate.timer_at != Some(at) && at > now {
-                    self.human_gate.timer_at = Some(at);
-                    effects.push(Effect::Schedule {
-                        at,
-                        ev: TimerEvent::HumanGateExpiry { at },
-                    });
-                }
-            }
-        }
+        // R9：到期計時只在閘門關閉且有命令等待時存在；每次重算以最早的期限取代舊的計時。
+        let desired = if closed {
+            self.next_human_gate_deadline(&snapshot)
+                .filter(|at| *at > now)
+        } else {
+            None
+        };
+        self.set_human_gate_timer(desired);
         effects
+    }
+
+    /// 更新應排定的到期時刻；與目前不同時標記待 actor 取用。
+    fn set_human_gate_timer(&mut self, at: Option<Mono>) {
+        if self.human_gate.timer_at != at {
+            self.human_gate.timer_at = at;
+            self.human_gate.timer_dirty = true;
+        }
+    }
+
+    /// actor 於每次 dispatch 後取用（審查 F03）：`Some(at)` 表示須以 `at` 取代計時器清單中既有的
+    /// `HumanGateExpiry`（`Some(None)`＝撤銷）；`None` 表示自上次取用後沒有改變。
+    pub(crate) fn take_human_gate_timer_update(&mut self) -> Option<Option<Mono>> {
+        std::mem::take(&mut self.human_gate.timer_dirty).then_some(self.human_gate.timer_at)
     }
 
     /// 已不在佇列的等待命令：依登錄表終態寫出 R9 outcome。
@@ -217,14 +231,16 @@ impl SessionCore {
             let Some(wait) = self.human_gate.waits.remove(&cmd_id) else {
                 continue;
             };
+            // R6（審查 F04）：結束時刻是該命令的到期時刻，不是事件實際處理的當下（計時器或 Tick 可能晚到）。
+            let deadline = Self::human_gate_deadline(&wait, snapshot).min(now);
             self.queue.remove(&cmd_id);
-            let wall = self.wall_iso();
+            let wall = self.deps.wal.wall_iso_at_mono(deadline);
             if self
                 .deps
                 .registry
                 .expire_human_gate(&cmd_id, human_line_busy_detail(), &wall)
             {
-                effects.push(self.human_arbitration_meta(&cmd_id, &wait, "expired", now));
+                effects.push(self.human_arbitration_meta(&cmd_id, &wait, "expired", deadline));
             } else {
                 // 登錄表已由其他路徑結束（例如取消）：照其終態記錄。
                 self.human_gate.waits.insert(cmd_id, wait);
@@ -233,7 +249,8 @@ impl SessionCore {
         }
     }
 
-    /// `TimerEvent::HumanGateExpiry`：實際判定在事件結尾的 [`Self::human_gate_after_event`]。
+    /// `TimerEvent::HumanGateExpiry`：actor 已把這筆計時從清單移除；實際判定在事件結尾的
+    /// [`Self::human_gate_after_event`]（仍有等待時依新的期限重新排定）。
     pub(super) fn human_gate_timer(&mut self, at: Mono) -> Vec<Effect> {
         if self.human_gate.timer_at == Some(at) {
             self.human_gate.timer_at = None;

@@ -5653,7 +5653,8 @@ fn clear_human_lines_locked(human: &mut ActorDispatchGateState) {
 /// issue 364 R2／G-11：自絕對字元偏移 `from` 起依序找出 prompt 候選（最多 `limit` 個）。
 ///
 /// 邊界之後的 RX 依換行切段：完整段以批 0 分類器的中間候選判定（整行即 prompt，或 prompt 後同一行黏著
-/// log），候選結束於該段換行之後；最後的未完段以尾端候選判定，候選結束於視窗末端。邊界所在的第一段只在
+/// log），且只在其後只有完整行（RX 後綴以完整行結尾）時採用，候選結束於該段換行之後；最後的未完段以尾端
+/// 候選判定，候選結束於視窗末端。邊界所在的第一段只在
 /// 邊界位於行首、或同一行邊界之前的內容本身就是 prompt 候選（在閒置 prompt 上送出、板端未另起新行）時才
 /// 採候選；行首已被修剪而無法證明時不採。`resume` 為先前已確認不含候選的完整段終點，可跳過重掃。
 /// 回傳候選結束偏移與新的續掃起點。
@@ -5697,6 +5698,11 @@ fn scan_prompt_candidates(
             None => crate::command_completion::human_line_prompt_candidate(before, prompt),
         }
     };
+    // R2：中間候選只在「prompt 後只有完整行」時成立，等同批 0 分類器只在 RX 以完整行結尾時才找中間候選。
+    // 逐段分類時每個完整段本身都以換行結尾，故另以整段 RX 後綴判斷：後綴仍有未完成的尾行時，完整段的中間
+    // 候選暫不採用（`held`），續掃起點也不越過它，等尾行補完的那次 RX 發布再重判；尾端候選照常判定。
+    let rx_complete = crate::command_completion::human_line_rx_complete(&window.text[byte..]);
+    let mut held = false;
     let mut next_resume = resume;
     let mut position = start;
     for (index, segment) in window.text[byte..].split_inclusive('\n').enumerate() {
@@ -5705,12 +5711,16 @@ fn scan_prompt_candidates(
         if (index > 0 || first_eligible)
             && crate::command_completion::human_line_prompt_candidate(segment, prompt)
         {
-            ends.push(segment_end);
-            if ends.len() >= limit {
-                return (ends, complete.then_some(segment_end));
+            if complete && !rx_complete {
+                held = true;
+            } else {
+                ends.push(segment_end);
+                if ends.len() >= limit {
+                    return (ends, complete.then_some(segment_end));
+                }
             }
         }
-        if complete {
+        if complete && !held {
             next_resume = Some(segment_end);
         }
         position = segment_end;

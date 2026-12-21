@@ -1101,6 +1101,14 @@ fn dispatch(
             exec.execute_with_feedback(effect, control, safety, feedback);
         }
     }
+    // issue 364 R9（審查 F03）：人機仲裁閘門的到期計時以 core 目前應排定的時刻取代清單中既有的
+    // `HumanGateExpiry`；期限延後不累積舊計時，最後一筆等待結束（取消、開閘、到期、世代改變、recover、停機）時撤銷。
+    if let Some(desired) = core.take_human_gate_timer_update() {
+        timers.retain(|(_, ev)| !matches!(ev, TimerEvent::HumanGateExpiry { .. }));
+        if let Some(at) = desired {
+            timers.push((at, TimerEvent::HumanGateExpiry { at }));
+        }
+    }
     #[cfg(feature = "test-fakes")]
     if let Some(reply) = data_barrier_reply {
         let _ = reply.try_send(());

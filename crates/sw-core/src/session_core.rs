@@ -8361,6 +8361,16 @@ impl SessionCore {
                     self.settle_parked_terminal(&parked.cmd_id);
                     continue;
                 }
+                // issue 364 R4／R5（審查 F02）：回放本身的 human TX 可能已開啟 human 行（R1）。停放的命令尚未有任何
+                // TX，此時 human 行在途就撤回 running、以原排序鍵放回佇列，交由下一輪的閘門判定登記等待
+                // （accepted、started_at=null），開閘後依 arbiter 既有排序出列。
+                if !parked.req.is_trusted_human()
+                    && self.human_line_in_flight()
+                    && self.deps.registry.revert_running_to_accepted(&parked.cmd_id)
+                {
+                    self.queue.push(parked, &self.deps.registry);
+                    continue;
+                }
                 (parked, true)
             } else {
                 // issue 364 R4／R5：human 行在途時 agent 命令留在佇列；可信 human 輸入不受管。

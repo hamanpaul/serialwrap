@@ -556,6 +556,28 @@ impl CommandRegistry {
         true
     }
 
+    /// issue 364（BC-27）R5：停放在回放 hold 之後、尚未有任何 TX 的命令重新受閘門管理時，撤回 `mark_running`：
+    /// status 回到 `accepted`、`started_at` 回到 null，並移除指向它的在途指標。只改寫仍為 running 且尚未結束的
+    /// 紀錄；回傳是否實際改寫。
+    pub fn revert_running_to_accepted(&self, cmd_id: &str) -> bool {
+        let mut inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
+        let Some(record) = inner.records.get_mut(cmd_id) else {
+            return false;
+        };
+        let has_done_at = record
+            .get("done_at")
+            .is_some_and(|value| !matches!(value, PyValue::Null));
+        if has_done_at || record.get("status").and_then(PyValue::as_str) != Some("running") {
+            return false;
+        }
+        record.insert("status", PyValue::from("accepted"));
+        record.insert("started_at", PyValue::Null);
+        inner
+            .in_flight
+            .retain(|_, active_cmd_id| active_cmd_id != cmd_id);
+        true
+    }
+
     /// 只供測試（test-fakes）：改寫命令紀錄的 `session_id`（模擬 rematerialize 後的舊 session_id；審查 F76）。
     #[cfg(feature = "test-fakes")]
     pub fn set_session_id_for_test(&self, cmd_id: &str, session_id: &str) {

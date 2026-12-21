@@ -1888,6 +1888,13 @@ pub(crate) fn human_line_prompt_candidate(raw_line: &str, prompt: &PyRegex) -> b
     }
 }
 
+/// issue 364 R2：RX 片段清理後是否以完整行結尾（批 0 分類器找中間候選的前提：prompt 後只有完整行）。
+///
+/// 與 [`classify_prompt_candidates`] 用同一個 `clean_text` 判定，故尾端只有 ANSI 序列或孤立 CR 時與分類器一致。
+pub(crate) fn human_line_rx_complete(raw_suffix: &str) -> bool {
+    clean_text(raw_suffix).ends_with('\n')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
