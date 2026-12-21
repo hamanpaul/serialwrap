@@ -2515,6 +2515,9 @@ def _build_report(
         "run_id": manifest.run_id,
         "layer": manifest.layer,
         "platform": manifest.platform,
+        # EL-6（Stage 3 機制設計 r4）：本段的出口與宣告的執行地點（缺值即 EL-1），供 ab_verdict.assemble_exit_reports 組合。
+        "exit_item_id": manifest.exit_item_id,
+        "execution_location": manifest.execution_location,
         "stage": manifest.stage,
         "contract_revision": manifest.contract_revision,
         "case_list_sha256": manifest.case_list.sha256,
@@ -2593,6 +2596,8 @@ def _side_report(manifest: AbManifest, result: SideResult, trees: dict[str, str]
         "daemon_exe": daemon_exe,
         "daemon_sha256": daemon_sha256,
         "bundle_version": manifest_doc.get("bundle_version"),
+        # EL-6：各段候選必須相同（B 候選 commit），組合器以此核對並綁定同一候選的 L1 結果。
+        "git_revision": manifest_doc.get("git_revision"),
         "daemon_status_version": daemon_status_version,
         "suite": suite_doc,
         "identity_violations": list(result.identity_violations),
