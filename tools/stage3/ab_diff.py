@@ -3458,18 +3458,21 @@ def _classify_side(
 def _b_release_revision(runs_b: Mapping[str, Sequence[_Run]]) -> str | None:
     """DP-12：B 側已核實 release manifest 的 ``git_revision``（本段計入的 B 側 run 全體唯一值）。
 
-    沒有任何已核實的 B 側 release manifest、各 run 的值不一致、或值不是 40 碼小寫 hex → ``None``（判不符）。
+    沒有任何已核實的 B 側 release manifest、各 run 的值不一致、或任一值不是 40 碼小寫 hex → ``None``（判不符）。
+    逐筆先驗型別與格式再收進集合：值可能是不可雜湊的 ``list``／``dict``（審查 STAGE3-d0b54f7-1）。
     """
-    revisions = {
-        run.release_manifest.get("git_revision")
-        for case_runs in runs_b.values() for run in case_runs if run.release_manifest is not None
-    }
+    revisions: set[str] = set()
+    for case_runs in runs_b.values():
+        for run in case_runs:
+            if run.release_manifest is None:
+                continue
+            revision = run.release_manifest.get("git_revision")
+            if not isinstance(revision, str) or _GIT_REVISION_RE.fullmatch(revision) is None:
+                return None
+            revisions.add(revision)
     if len(revisions) != 1:
         return None
-    revision = next(iter(revisions))
-    if not isinstance(revision, str) or _GIT_REVISION_RE.fullmatch(revision) is None:
-        return None
-    return revision
+    return next(iter(revisions))
 
 
 def _source_build_problem(run: _Run, components: Sequence[str], b_revision: str | None) -> bool:

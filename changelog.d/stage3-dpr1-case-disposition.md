@@ -20,7 +20,7 @@ Stage 3 A/B 改以逐列的案例處置表 `contracts/stage3_case_disposition.ya
   - `a02_extra_nodes` 未證明時一律擋出口，不論該列處置。
   - L1 結果摘要必須帶 `platform`，只採等於本出口平台者。
   - NA_A 的 B 側 FAIL 即 FAIL；B 側 SKIP／ERROR 不解決該列。
-  - `artifact_under_test.daemon=source_commit_build` 只能 NA_A。任一側有 `source_commit_build` 元件時，dev bundle manifest 的 `git_revision` 必須等於 B 側已核實 release manifest 的 `git_revision`（兩側都與 B 比）；B 側沒有已核實的 release manifest 即判不符。
+  - `artifact_under_test.daemon=source_commit_build` 只能 NA_A。任一側有 `source_commit_build` 元件時，dev bundle manifest 的 `git_revision` 必須等於 B 側已核實 release manifest 的 `git_revision`（兩側都與 B 比）；B 側沒有已核實的 release manifest，或其 `git_revision` 不是 40 碼小寫 hex 字串（含 `[]`、`{}` 等非字串值），即判不符，比較器不拋例外。
 - **`execution_location` 與分段組合**：run manifest 新增選填 `execution_location`（缺值為 EL-1）。
   - 單段比較只輸出各（列, 側）結果與「不屬本段」清單，`combine` 不以單段判出口 PASS；該段 runner 報告為 INFRA_ERROR／`HARNESS_CASE_SET_INCOMPLETE`（待組合，不是比較器錯誤）。
   - `ab-report.json` 新增 `exit_item_id`、`execution_location`，側別列新增 B 候選的 `git_revision`。
