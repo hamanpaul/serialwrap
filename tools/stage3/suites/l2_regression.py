@@ -1,0 +1,279 @@
+"""L2 TestPilot ``serialwrap_regression`` suite adapter（Task 5B-3，design-5b3-t16a §3.1、§3.2）。
+
+流程（全部在本側 ``run_side`` 的共用 deadline 內）：
+1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 §6.2；
+   目前等於 ``m.case_ids`` 中屬於 regression 的子集，D-PR1b 改為 ``execution_plan`` 的結果）；
+2. L23-2 執行前檢查與 L2-1 testbed 檢查（任何外部命令之前）；
+3. 寫 ``inst.root/testbed.yaml``（只覆寫 ``serialwrap_exe``），以 ``SW_STAGE3_TESTBED`` 傳給 plugin（L2-2）；
+4. 以子程序 env 的 PATH 解析 ``testpilot``，``run serialwrap_regression --case …``（L2-4）；
+5. 取 home 下新出現且唯一的 ``tp-*``，整個複製到 ``report_dir/testpilot`` 並核對 ``report.json`` 位元組（L2-3、L23-7）；
+6. 由副本報告建身分列並判定狀態（L23-4、L23-5、L23-8、L23-10）。
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import os
+import shutil
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from tools.stage3.safe_text import exception_label
+from . import SuiteRun, _read_case_rows
+from . import l23_common as common
+
+
+RUNNER = "regression"
+LAYER = "l2"
+TESTBED_ENV = "SW_STAGE3_TESTBED"
+REPORT_SUBDIR = "testpilot"
+RUN_RECORD = "regression-run.json"
+PLUGIN = "serialwrap_regression"
+
+
+def _parse_yaml(data: bytes) -> Any:
+    return yaml.safe_load(data.decode("utf-8"))
+
+
+def _authorized(m: Any) -> bool:
+    auth = getattr(m, "authorization", None)
+    return bool(auth is not None and auth.allow_destructive is True and auth.decision_ref)
+
+
+def _testbed_checks(m: Any, document: Mapping[str, Any], engine_cases: Sequence[str], notes: list[str]) -> bool:
+    """L2-1：bench lock、boards、``allow_destructive`` 與授權／選案的一致性；全部成立才回 True。"""
+    ok = True
+    if not common.bench_lock_configured(document):
+        notes.append("bench lock path not configured")
+        ok = False
+    if common.board_coms(document) != set(m.dut.boards):
+        notes.append("testbed boards differ from dut boards")
+        ok = False
+    allow = document.get("allow_destructive")
+    if not isinstance(allow, bool):
+        notes.append("testbed allow_destructive is not a boolean")
+        return False
+    if allow and not _authorized(m):
+        notes.append("testbed allows destructive cases without authorization")
+        ok = False
+    if not allow:
+        rows = _read_case_rows(m)
+        destructive = [case_id for case_id in engine_cases if rows.get(case_id, {}).get("destructive") is True]
+        if destructive:
+            notes.append(f"destructive cases selected but testbed forbids them: {common.ids_label(destructive)}")
+            ok = False
+    return ok
+
+
+def _home(env: Mapping[str, str]) -> Path | None:
+    """L2-3：子程序的 home（POSIX 取 ``HOME``，Windows 取 ``USERPROFILE``）。"""
+    value = env.get("USERPROFILE") if os.name == "nt" else env.get("HOME")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return Path(value)
+
+
+def _tp_dirs(root: Path) -> set[str]:
+    try:
+        return {path.name for path in root.iterdir() if path.name.startswith("tp-") and path.is_dir()}
+    except FileNotFoundError:
+        return set()
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def run(
+    m: Any,
+    side: Any,
+    inst: Any,
+    *,
+    run: Callable[..., Any],
+    spawn: Callable[..., Any],
+    now: Callable[[], str],
+    probe: Any,
+    case_ids: Sequence[str],
+    not_before: int | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    started_at: float,
+) -> SuiteRun:
+    """執行本側 regression 子集；``case_ids`` 是 ``run_side`` 依凍結 cases.yaml 分到 regression 的案例。"""
+    del spawn, probe, not_before  # L2 不啟動背景程序、不做行程掃描（介面與其他 adapter 一致）
+    report_dir = Path(inst.report_dir).resolve()
+    notes: list[str] = []
+    identity = common.base_identity(m)
+    # 本側要交給引擎的案例清單（單一參數；D-PR1b 改為 execution_plan 的結果）。
+    engine_cases: tuple[str, ...] = tuple(case_ids)
+
+    def finish(status: str, rc: int | None) -> SuiteRun:
+        return SuiteRun(status, rc, report_dir, identity, tuple(dict.fromkeys(notes)))
+
+    if not engine_cases:
+        notes.append("no regression cases to run")
+        return finish("INFRA_ERROR", None)
+
+    frozen = getattr(m.suite, "testbed_template", None)
+    document = common.precheck(m, layer=LAYER, frozen=frozen, label="testbed template", parse=_parse_yaml,
+                               kind="YAML mapping", notes=notes)
+    if document is None or not _testbed_checks(m, document, engine_cases, notes):
+        return finish("INFRA_ERROR", None)
+
+    context = common.context_path(m)
+    if context is None:
+        notes.append(f"run context unavailable (cases: {common.ids_label(engine_cases)})")
+        return finish("INFRA_ERROR", None)
+
+    remaining = common.remaining_s(m, started_at, clock)
+    if not remaining > 0:
+        for case_id in engine_cases:
+            common.note_case(notes, case_id, common.TIMEOUT_NOTE)
+        return finish("INFRA_ERROR", None)
+
+    # L2-1／L2-2：testbed 寫在 inst.root 之下，只覆寫 serialwrap_exe；不寫進 plugin 目錄、不用 --testbed。
+    root = Path(inst.root).resolve()
+    testbed = root / "testbed.yaml"
+    written = dict(document)
+    written["serialwrap_exe"] = str(side.cli_exe)
+    try:
+        testbed.parent.mkdir(parents=True, exist_ok=True)
+        testbed.write_text(yaml.safe_dump(written, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        testbed.resolve().relative_to(root)
+    except (OSError, ValueError) as exc:
+        notes.append(f"testbed write failed: {exception_label(exc)}")
+        return finish("INFRA_ERROR", None)
+
+    child_env = dict(inst.env)
+    child_env[common.CONTEXT_ENV] = str(context)
+    child_env[TESTBED_ENV] = str(testbed)
+    home = _home(child_env)
+    if home is None:
+        notes.append("testpilot home directory not configured")
+        return finish("INFRA_ERROR", None)
+    tp_root = home / "b-log" / "regression-reports"
+    before = _tp_dirs(tp_root)
+
+    engine = shutil.which("testpilot", path=child_env.get("PATH", ""))
+    if engine is None:
+        notes.append("testpilot not found")
+        return finish("INFRA_ERROR", None)
+    argv = [engine, "run", PLUGIN]
+    for case_id in engine_cases:
+        argv.extend(["--case", case_id])
+
+    remaining = common.remaining_s(m, started_at, clock)
+    if not remaining > 0:
+        for case_id in engine_cases:
+            common.note_case(notes, case_id, common.TIMEOUT_NOTE)
+        return finish("INFRA_ERROR", None)
+
+    record: dict[str, Any] = {
+        "runner": RUNNER,
+        "engine": engine,
+        "argv": list(argv),
+        "env_keys": sorted(child_env),
+        "testbed": str(testbed),
+        "started_at_utc": _utc_now(),
+    }
+    rc: int | None = None
+    try:
+        result = run(argv, env=child_env, timeout=remaining, bytes_output=True)
+        rc = result.rc if isinstance(result.rc, int) and not isinstance(result.rc, bool) else None
+        timed_out = bool(result.timed_out)
+    except Exception as exc:
+        notes.append(f"testpilot launch failed: {exception_label(exc)}")
+        timed_out = False
+        result = None
+    record["finished_at_utc"] = _utc_now()
+    record["rc"] = rc
+    record["timed_out"] = timed_out
+    status = "INFRA_ERROR"
+    try:
+        status = _collect(m, side, report_dir, tp_root, before, engine_cases, rc, timed_out,
+                          launched=result is not None, identity=identity, notes=notes, record=record)
+    finally:
+        try:
+            common.write_json(report_dir / RUN_RECORD, record)
+        except OSError as exc:
+            notes.append(f"{RUN_RECORD} write failed: {exception_label(exc)}")
+            status = "FAIL" if status == "FAIL" else "INFRA_ERROR"
+    return finish(status, rc)
+
+
+def _collect(
+    m: Any,
+    side: Any,
+    report_dir: Path,
+    tp_root: Path,
+    before: set[str],
+    engine_cases: Sequence[str],
+    rc: int | None,
+    timed_out: bool,
+    *,
+    launched: bool,
+    identity: dict[str, Any],
+    notes: list[str],
+    record: dict[str, Any],
+) -> str:
+    """辨識新的 tp-* 目錄、複製並判讀報告；回傳本側 status。"""
+    if not launched:
+        return "INFRA_ERROR"
+    if timed_out:
+        for case_id in engine_cases:
+            common.note_case(notes, case_id, common.TIMEOUT_NOTE)
+        return "INFRA_ERROR"
+    fresh = sorted(_tp_dirs(tp_root) - before)
+    if len(fresh) != 1:
+        notes.append(f"testpilot report dir ambiguous ({len(fresh)} new)")
+        if rc not in (None, 0):
+            notes.append(f"testpilot rc={rc}")
+        return "INFRA_ERROR"
+    source = tp_root / fresh[0]
+    record["source_dir"] = str(source)
+    target = report_dir / REPORT_SUBDIR
+    source_report = source / "report.json"
+    if not source_report.is_file():
+        notes.append("testpilot report.json missing")
+        if rc not in (None, 0):
+            notes.append(f"testpilot rc={rc}")
+        return "INFRA_ERROR"
+    try:
+        if target.exists():
+            raise FileExistsError("report copy target already exists")
+        shutil.copytree(source, target, symlinks=True)
+        source_sha = hashlib.sha256(source_report.read_bytes()).hexdigest()
+        copied_sha = common.file_sha256(target / "report.json")
+    except (OSError, shutil.Error) as exc:
+        notes.append(f"report copy failed: {exception_label(exc)}")
+        return "INFRA_ERROR"
+    record["report_sha256"] = source_sha
+    if copied_sha != source_sha:
+        notes.append("report copy differs from the engine output")
+        return "INFRA_ERROR"
+    report = common.read_report(target / "report.json")
+    if report is None:
+        notes.append("testpilot report.json is not a JSON object")
+        if rc not in (None, 0):
+            notes.append(f"testpilot rc={rc}")
+        return "INFRA_ERROR"
+    verifiable, failed = common.judge_report(
+        m, side, report, layer=LAYER, runner=RUNNER, report_path=f"{REPORT_SUBDIR}/report.json",
+        engine_cases=engine_cases, identity=identity, notes=notes,
+    )
+    if rc is None:
+        notes.append("testpilot rc unavailable")
+        return "INFRA_ERROR"
+    if rc != 0:
+        # TestPilot 的 rc 語意由外部套件定義：有報告就依報告判定，另記 rc（L23-8）。
+        notes.append(f"testpilot rc={rc}")
+    if not verifiable:
+        return "INFRA_ERROR"
+    return "FAIL" if failed else "PASS"
+
+
+__all__ = ["REPORT_SUBDIR", "RUNNER", "RUN_RECORD", "TESTBED_ENV", "run"]

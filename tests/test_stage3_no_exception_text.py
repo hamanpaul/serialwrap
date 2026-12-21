@@ -979,6 +979,9 @@ GUARDED_PRODUCTS = (
     "tools/stage3/suites/__init__.py",
     "tools/stage3/suites/l15_functest.py",
     "tools/stage3/suites/contract_blackbox.py",
+    "tools/stage3/suites/l23_common.py",
+    "tools/stage3/suites/l2_regression.py",
+    "tools/stage3/suites/l3_realhw.py",
     "tools/stage3/ab_manifest.py",
 )
 
