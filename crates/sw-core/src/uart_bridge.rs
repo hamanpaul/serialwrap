@@ -95,10 +95,13 @@ struct ActorDispatchGateState {
     /// issue 364（BC-27）：在途 human 行數。raw owner console／回放的 human TX 被 UART 接受時開啟，
     /// 邊界之後每個 prompt 候選依序關閉一條。
     human_lines: usize,
-    /// 第一條在途 human 行的 RX 邊界（epoch、絕對字元偏移）；每關閉一條即推進到該候選之後。
+    /// 第一條在途 human 行的 RX 邊界（epoch、絕對字元偏移）；關閉候選時推進到最後一個已結算候選之後，
+    /// 但前方仍有被暫緩的中間候選時不推進（R2，見 [`scan_prompt_candidates`]）。
     human_line_boundary: Option<(u64, u64)>,
-    /// 邊界之後已確認不含 prompt 候選的完整行終點（續掃起點）。
+    /// 邊界之後已確認不含 prompt 候選的完整行終點（續掃起點）；不越過被暫緩的中間候選。
     human_line_scan: Option<u64>,
+    /// 前方仍有被暫緩的中間候選時，已先採用（已結掉一條）的候選所在行首偏移；重掃時跳過，同一候選不結掉兩條（R2）。
+    human_line_adopted: Vec<u64>,
     /// 開啟目前在途行的 console client（回放沿用原 client）。
     human_line_client: Option<String>,
     /// 目前 human TX 作業的開行記帳（同一作業分多次被接受時沿用）。
@@ -5633,6 +5636,7 @@ fn note_human_line_bytes_locked(
             if human.human_lines == 0 {
                 human.human_line_boundary = Some(boundary);
                 human.human_line_scan = None;
+                human.human_line_adopted.clear();
                 human.human_line_client = line.client_id.map(str::to_string);
             }
             human.human_lines = human.human_lines.saturating_add(opened);
@@ -5646,26 +5650,45 @@ fn clear_human_lines_locked(human: &mut ActorDispatchGateState) {
     human.human_lines = 0;
     human.human_line_boundary = None;
     human.human_line_scan = None;
+    human.human_line_adopted.clear();
     human.human_line_client = None;
     human.human_line_job = None;
 }
 
-/// issue 364 R2／G-11：自絕對字元偏移 `from` 起依序找出 prompt 候選（最多 `limit` 個）。
+/// issue 364 R2：一次 prompt 候選掃描的結果。
+struct PromptCandidateScan {
+    /// 本次新採用的候選所在段的起點偏移（依序）。
+    adopted: Vec<u64>,
+    /// 是否有被暫緩的中間候選（其後仍有未完成的尾行）。
+    held: bool,
+    /// 沒有暫緩候選時，最後一個已結算候選（本次採用，或先前已採用而跳過）的結束偏移。
+    settled_end: Option<u64>,
+    /// 新的續掃起點：已確認不含候選的完整段終點，不越過被暫緩的中間候選。
+    resume: Option<u64>,
+}
+
+/// issue 364 R2／G-11：自絕對字元偏移 `from` 起依序找出 prompt 候選（最多採用 `limit` 個）。
 ///
 /// 邊界之後的 RX 依換行切段：完整段以批 0 分類器的中間候選判定（整行即 prompt，或 prompt 後同一行黏著
 /// log），且只在其後只有完整行（RX 後綴以完整行結尾）時採用，候選結束於該段換行之後；最後的未完段以尾端
 /// 候選判定，候選結束於視窗末端。邊界所在的第一段只在
 /// 邊界位於行首、或同一行邊界之前的內容本身就是 prompt 候選（在閒置 prompt 上送出、板端未另起新行）時才
 /// 採候選；行首已被修剪而無法證明時不採。`resume` 為先前已確認不含候選的完整段終點，可跳過重掃。
-/// 回傳候選結束偏移與新的續掃起點。
+/// `adopted_before` 為先前已採用、但前方仍有暫緩候選而尚未越過的候選所在行首；重掃到這些段時跳過，不再採用。
 fn scan_prompt_candidates(
     window: &RxWindow,
     from: u64,
     resume: Option<u64>,
+    adopted_before: &[u64],
     prompt: &PyRegex,
     limit: usize,
-) -> (Vec<u64>, Option<u64>) {
-    let mut ends = Vec::new();
+) -> PromptCandidateScan {
+    let mut scan = PromptCandidateScan {
+        adopted: Vec::new(),
+        held: false,
+        settled_end: None,
+        resume,
+    };
     let end_offset = window
         .trimmed
         .saturating_add(window.text.chars().count() as u64);
@@ -5674,7 +5697,7 @@ fn scan_prompt_candidates(
         .unwrap_or(from)
         .max(window.trimmed);
     if limit == 0 || start > end_offset {
-        return (ends, resume);
+        return scan;
     }
     let relative = (start - window.trimmed) as usize;
     let byte = window
@@ -5701,31 +5724,40 @@ fn scan_prompt_candidates(
     // R2：中間候選只在「prompt 後只有完整行」時成立，等同批 0 分類器只在 RX 以完整行結尾時才找中間候選。
     // 逐段分類時每個完整段本身都以換行結尾，故另以整段 RX 後綴判斷：後綴仍有未完成的尾行時，完整段的中間
     // 候選暫不採用（`held`），續掃起點也不越過它，等尾行補完的那次 RX 發布再重判；尾端候選照常判定。
+    // 暫緩候選之後先被採用的尾端候選，由呼叫端記進 `adopted_before`：結案邊界不因它越過前方的暫緩候選，
+    // 它補成完整行後重掃時也不再算一次（同一個候選不得結掉兩條）。
     let rx_complete = crate::command_completion::human_line_rx_complete(&window.text[byte..]);
-    let mut held = false;
-    let mut next_resume = resume;
     let mut position = start;
     for (index, segment) in window.text[byte..].split_inclusive('\n').enumerate() {
+        let segment_start = position;
         let segment_end = position.saturating_add(segment.chars().count() as u64);
         let complete = segment.ends_with('\n');
-        if (index > 0 || first_eligible)
+        if adopted_before.contains(&segment_start) {
+            if !scan.held {
+                scan.settled_end = Some(segment_end);
+            }
+        } else if (index > 0 || first_eligible)
             && crate::command_completion::human_line_prompt_candidate(segment, prompt)
         {
             if complete && !rx_complete {
-                held = true;
+                scan.held = true;
             } else {
-                ends.push(segment_end);
-                if ends.len() >= limit {
-                    return (ends, complete.then_some(segment_end));
+                scan.adopted.push(segment_start);
+                if !scan.held {
+                    scan.settled_end = Some(segment_end);
+                }
+                if scan.adopted.len() >= limit {
+                    scan.resume = complete.then_some(segment_end);
+                    return scan;
                 }
             }
         }
-        if complete && !held {
-            next_resume = Some(segment_end);
+        if complete && !scan.held {
+            scan.resume = Some(segment_end);
         }
         position = segment_end;
     }
-    (ends, next_resume)
+    scan
 }
 
 /// issue 364 R2：RX 發布時依序以 prompt 候選關閉在途 human 行；同一候選不重複關閉。
@@ -5745,25 +5777,31 @@ fn settle_human_lines_locked(
     if boundary_epoch != epoch || window.watermark.0 != epoch {
         return;
     }
-    let (ends, resume) = scan_prompt_candidates(
+    let scan = scan_prompt_candidates(
         window,
         boundary,
         human.human_line_scan,
+        &human.human_line_adopted,
         prompt,
         human.human_lines,
     );
-    let Some(last) = ends.last().copied() else {
-        human.human_line_scan = resume;
-        return;
-    };
-    human.human_lines = human.human_lines.saturating_sub(ends.len());
+    human.human_lines = human.human_lines.saturating_sub(scan.adopted.len());
     if human.human_lines == 0 {
         human.human_line_boundary = None;
+        human.human_line_scan = None;
+        human.human_line_adopted.clear();
         human.human_line_client = None;
+    } else if scan.held {
+        // 前方仍有被暫緩的中間候選：邊界不動、續掃起點停在它之前，記下其後已採用的候選以免重掃時重算。
+        human.human_line_scan = scan.resume;
+        human.human_line_adopted.extend(scan.adopted);
+    } else if let Some(settled) = scan.settled_end {
+        human.human_line_boundary = Some((boundary_epoch, settled));
+        human.human_line_scan = None;
+        human.human_line_adopted.clear();
     } else {
-        human.human_line_boundary = Some((boundary_epoch, last));
+        human.human_line_scan = scan.resume;
     }
-    human.human_line_scan = None;
 }
 
 fn settle_pending_human_locked(
@@ -5789,10 +5827,10 @@ fn settle_pending_human_locked(
         return false;
     }
     // G-11：與 human 行結案（R2）同一個 prompt 候選分類器、同一個 RX 發布時點。
-    let (ends, resume) =
-        scan_prompt_candidates(window, rx_offset, human.pending_human_scan, prompt, 1);
-    if ends.is_empty() {
-        human.pending_human_scan = resume;
+    // 只需一個候選即結清（limit=1），不必記錄已採用的候選。
+    let scan = scan_prompt_candidates(window, rx_offset, human.pending_human_scan, &[], prompt, 1);
+    if scan.adopted.is_empty() {
+        human.pending_human_scan = scan.resume;
         return false;
     }
     human.pending_human = false;
