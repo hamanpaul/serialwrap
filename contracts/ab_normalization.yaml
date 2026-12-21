@@ -18,7 +18,8 @@ reviewed_by:
   - codex-gpt-6.1-terra-xhigh  # approved_revision 4 的非實作者獨立審閱（B11 第 1～2 輪，第 2 輪 0/0/0）；approved_revision 3 為 T7B 第 1～5 輪
   - codex-gpt-6-astra  # approved_revision 5（Stage 3 N1b-1a：新增 l15_case_scope）的非實作者獨立審閱（N1b-1a 與 N3 各段審查，最終輪可放行）；
   # 實作者識別 claude-opus-5-5 記在 changelog.d/rust-p9-n1b1a-l15-normalization.md（design-newwork §6.6）。
-  # approved_revision 6（Stage 3 D-PR1：移除 l15_case_scope，內容遷移到處置表）的非實作者審閱者待審查通過後補上。
+  # approved_revision 6（Stage 3 D-PR1：移除 l15_case_scope，內容遷移到 contracts/stage3_case_disposition.yaml）同樣由
+  # codex-gpt-6-astra 做非實作者獨立審閱（D-PR1 紅燈段與實作第 1～4 輪，最終輪可放行）；實作者 claude-opus-5-5。
 mappings:
   - field: wall_ts
     kind: key
