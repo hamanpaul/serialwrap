@@ -148,6 +148,8 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 | `p1-rst-bootwindow`（#69/#94） ⚡ | 開機窗自動重探 | `cmd submit 'reboot'`→等 8s 開機窗→`session clear --selector COM0`＋`session attach --selector COM0`（非致命 error_code 或 ok 皆記）→輪詢 `reprobe_attempts`／狀態 | 降級斷言：無人工介入下最終自動 READY 即 PASS；`reprobe_attempts` 記進 evidence | live profile timeout_s=10s 可能卡不住板 boot 窗——採降級斷言不視為 FAIL；還原：clear+attach 等 READY |
 | `p1-rst-recover` ⚡ | recover TIMEOUT 複檢 | `session recover --selector COM0`（TIMEOUT/ok:false 都接受）→立刻 `session self-test --selector COM0` | self-test `probe_ok=true`＋`classification==OK`＝實已成功 | recover 回 TIMEOUT 常其實已成功（契約行為，非失敗）；`bridge_generation` 記進 evidence |
 
+> **realhw 設定有 `endpoint` 鍵時的重啟方式（Stage 3 P-8；擁有者 12-19 裁決 D1 (a)）**：`p1-rst-daemon`、`p1-ho-persist`、`p1-hp-reorder` 這 3 案的 `ctx.systemd` 改為 `drivers.EndpointDaemon`，重啟改用本側 daemon 的 on-demand `daemon restart`：argv 為 `serialwrap --socket <path> daemon restart`（不帶 `--endpoint`、`--force-spawn`；CLI 內部 stop → 等舊行程全數退出（最多 10 s）→ 以同一 socket start），`MainPID` 改由帶 `--endpoint` 的 `daemon status` 取 pid。重啟前後 pid 必須改變；POSIX 上非 Unix endpoint（如 `tcp://`）或起點 pid 取不到時不呼叫重啟、直接回非 0。不經 sudo／systemctl，所以 Stage 3 bench 上不得有已註冊的 serialwrap systemd unit（L3 監管檢查）。案例程式碼、標題與 reason_code 一律不改，這是裁決第 5 項「不得改變判定語意」的例外。**已知差異**：`p1-rst-daemon` 在「restart 回 0 但 pid 未變」時，原本由案例自己的 pid 比對報 `systemd_restart_ineffective`，改由驅動先擋後會報 `systemd_restart_failed`；兩者都是 FAIL、category 都是 environment，判定不變。未設 `endpoint` 鍵時照舊使用 `drivers.Systemd`（`sudo -n systemctl restart serialwrap`），argv 與行為不變。Windows 上這 3 案因 `supervisor_runtime` 缺少而 SKIP，維持不變。
+
 ### P1 裝置交接（2 條，全 ⚡，#54；對象＝COM1）
 
 | case id | 驗什麼 | 手動等效命令 | 判定 | 坑／還原 |
@@ -319,6 +321,24 @@ Windows 無 PTY，human console 改走 `127.0.0.1` TCP listener（預設 RPC `tc
 - 政策（測試/policy/分支/commit）：`CLAUDE.md`
 
 ---
+
+## Stage 3 A/B 執行的輸入與報告欄位（5B-3）
+
+Stage 3 的 L3 adapter（`tools/stage3/suites/l3_realhw.py`）以 `python3 -m realhw --config <實例目錄>/realhw-config.json --tier p0,p1,remote --report-dir <報告>/realhw`（單一案改用 `--only <id>`）驅動 realhw；不呼叫 observer、winexcl、gate，也不複製 WAL。**以下輸入都沒設時，選案、判定與 argv 與既往相同**（plan:1785-1786）。
+
+| 輸入 | 說明 |
+|---|---|
+| `SW_STAGE3_RUN_CONTEXT` | 凍結 run-context 檔路徑。設了就在選案前以 `tools.stage3.candidate_context` 驗證七欄位，通過時 `meta.stage3_context` 記 `{"sha256","context"}`；不可讀或格式不符 → rc 2，不執行案例、不寫報告（訊息只含例外型別名） |
+| 設定檔鍵 `endpoint` | 本側 daemon 的 explicit endpoint（adapter 寫入 `m.endpoint`，並覆寫 `serialwrap_exe` 為本側 CLI）。有值時 realhw 本側 CLI 的每一筆呼叫都帶 `--endpoint`，且 3 個重啟案改用 `EndpointDaemon`（見 P1 重啟恢復一節的說明） |
+| `SERIALWRAP_CLI_BUNDLE_DIR` | adapter 設為本側 CLI 所在的版本根（`<dir>/bin/serialwrap`），讓 rm-topo 系列的容器掛載本側 bundle 的 CLI（擁有者 12-19 裁決 D8 (b)）。rm-live 的容器端仍使用容器內建的 `serialwrap`，屬已知缺口（SPEC-GAP） |
+
+報告 `meta` 新增或改變的欄位：
+
+- `deployed_content`：manifest 宣告了 daemon launcher 且該檔存在時，起訖量測補傳 `daemon_argv`；`daemon_live` 由只量起點改為起點、終點各一筆（終點 pid 取第二次量測之後的 `daemon status`，量不到時記 `error: "image_unavailable"`）。呼叫序仍為「measure → case → measure → write」。重啟類案例讓 pid 在套件中途改變屬正常，身分核對只看 image 與 `in_install`。
+- `safety`：固定為 `{"checked": false, "source": null}`（擁有者 12-19 裁決 D7 (a)：1.0.0 接受 L2／L3 安全違規「未檢查」，來源另案補）；adapter 據此在 notes 記 `l3 safety not checked (s3:32)`。
+- preflight 拒跑（rc 2）的報告同樣帶 `safety`，以及設了 context 時的 `stage3_context`。
+
+L3 adapter 在執行 realhw 前另做監管檢查：`serialwrap supervision-mode` 必須是 `on-demand`，且 Linux 上 user 與 system 兩個 scope 的 `systemctl is-enabled`／`is-active serialwrap.service` 都明確回報不存在且未執行（`not-found`／`inactive`），Windows 上 `schtasks /Query /FO CSV /NH` 沒有名稱為 `serialwrap` 或以 `\serialwrap` 開頭的工作；任一項不成立或無法確認 → notes 以 `HARNESS_FAILURE_RETENTION_UNVERIFIED` 開頭、整側 INFRA。各 systemd 版本與 schtasks 的實際輸出屬推論，待實機驗收（HW-02）確認。
 
 ## testpilot plugin 入口（Phase 2，dev-only）
 

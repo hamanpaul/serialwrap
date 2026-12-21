@@ -40,6 +40,24 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case
 | `timeouts.wal_oracle_s` | 10.0 | WAL oracle 判定（F12／`p0-wal-live`）等待 marker 逾時上限 |
 | `tmux_prefix` | `swreg` | console case 的 tmux session 前綴（收尾自動掃除） |
 
+### Stage 3 A/B 執行的輸入與報告欄位（5B-3）
+
+Stage 3 的 L2 adapter（`tools/stage3/suites/l2_regression.py`）以下列方式驅動本 plugin；**都沒設時行為與既往相同**（plan:1785-1786）。
+
+| 輸入 | 說明 |
+|---|---|
+| `SW_STAGE3_RUN_CONTEXT` | 凍結 run-context 檔路徑。設了就在 preflight 與選案之前以 `tools.stage3.candidate_context` 驗證七欄位，通過時報告 `meta.stage3_context` 記 `{"sha256","context"}`；不可讀或格式不符 → `PreflightRefused`（訊息只含例外型別名），不寫報告 |
+| `SW_STAGE3_TESTBED` | 本側 testbed 檔的絕對路徑（adapter 寫在 A/B 實例目錄下，只覆寫 `serialwrap_exe`）。設了就只讀這個檔，不退回 plugin 目錄的 `testbed.yaml` 或 example；設了 `SW_STAGE3_RUN_CONTEXT` 卻沒設它 → `PreflightRefused`（A/B 執行不得讀到 repo 內的本機覆寫檔） |
+| testbed 鍵 `endpoint` | 本側 daemon 的 explicit endpoint。有值時只有本側 `ctx.sw` 與 preflight 的 CLI 呼叫帶 `--endpoint`；throwaway daemon 仍自行呼叫 CLI 並移除 `SERIALWRAP_ENDPOINT`，不受影響（`--endpoint` 會壓過 `--socket`，不得改成全域 env） |
+
+報告 `meta` 新增或改變的欄位：
+
+- `cli_identity`：`resolve_serialwrap_exe` 的回傳（`configured`、`resolved`、`sha256`、`pinned`）。
+- `started_at_utc`：UTC ISO 8601 開始時間。
+- `daemon_identity`：`{pid, version, image_path, image_sha256}`；`version` 取 preflight 已查到的 daemon 版本，取不到時為 null。
+- `deployed_content`：起訖兩次量測都以同一個解析後的 CLI 為對象；manifest 宣告了 daemon launcher 且該檔存在時補傳 `daemon_argv`，`daemon_sha256` 因此有值。`daemon_live` 由只量起點改為起點、終點各一筆，終點 pid 取當下的 `daemon status`，量不到時記 `error: "image_unavailable"`。
+- `safety`：固定為 `{"checked": false, "source": null}`。擁有者 12-19 裁決 D7 (a)：1.0.0 接受 L2／L3 安全違規「未檢查」，來源另案補；adapter 據此在 notes 記 `l2 safety not checked (s3:32)`，下游不得把空的 `safety_violations` 當成「已檢查無違規」。
+
 ## preflight（suite-refuse 條件）
 
 doctor 全綠、testbed 板卡 READY、無殘留 throwaway daemon、無並行 pytest、state 無污染哨兵、benchlock 取得、無外部 testpilot run，以及——
