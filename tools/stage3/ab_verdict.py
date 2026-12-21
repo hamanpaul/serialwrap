@@ -1526,8 +1526,6 @@ NA_RESOLVED = "na_resolved"
 NA_UNRESOLVED = "na_unresolved"
 EXTERNAL_PENDING = "EXTERNAL_PENDING"
 UNRESOLVED = "unresolved"
-# ``external_evidence`` 沒有該案的鍵（與鍵存在但值不合格式區分：後者是格式不合的證據）。
-_NO_EXTERNAL_EVIDENCE = object()
 
 
 def _l15_exit(exit_id: str) -> bool:
@@ -1567,9 +1565,9 @@ def _all_pass(verdicts: list[tuple[str, str]]) -> bool:
 def _external_status(row: Any, evidence: Any, b_manifest: str | None) -> tuple[str, bool, bool, bool, str | None]:
     """DP-4、EL-5：EXTERNAL 列的（狀態, 已解決, 擋出口, 觸發出口 FAIL, note）。
 
-    ``evidence`` 為 ``_NO_EXTERNAL_EVIDENCE`` 表示沒有證據；鍵存在但值不合格式（含 ``None``）是格式不合的證據。
-    「有效」：映射、鍵集合恰為 ``{execution_location, bundle_sha256, result, executor}``、``result`` 為 PASS／FAIL、
-    ``executor`` 為非空白字串、``bundle_sha256`` 為 64 碼小寫 hex 且等於 B release manifest SHA。
+    ``evidence`` 為 ``None`` 表示沒有證據。「有效」：映射、鍵集合恰為
+    ``{execution_location, bundle_sha256, result, executor}``、``result`` 為 PASS／FAIL、``executor`` 為非空白字串、
+    ``bundle_sha256`` 為 64 碼小寫 hex 且等於 B release manifest SHA。
 
     - ``pre_release``：無證據、無效、地點不符 → 不解決並擋出口；有效且地點相符的 FAIL → FAIL（觸發出口 FAIL）；
       有效且地點相符的 PASS → 解決。
@@ -1577,7 +1575,7 @@ def _external_status(row: Any, evidence: Any, b_manifest: str | None) -> tuple[s
       PASS → 不擋；有效且地點相符的 FAIL → 觸發出口 FAIL；地點不符的 PASS → 只留 note；地點不符的 FAIL、任何無效
       證據 → 擋出口（INCOMPLETE）並留 note。
     """
-    present = evidence is not _NO_EXTERNAL_EVIDENCE
+    present = evidence is not None
     bundle = evidence.get("bundle_sha256") if isinstance(evidence, Mapping) else None
     valid = (
         isinstance(evidence, Mapping)
@@ -1864,7 +1862,7 @@ def assemble_exit(
                 notes.append(f"na_both alternative coverage not assessable here: {case_id} kind={kind}")
             status = NA_RESOLVED if resolved else NA_UNRESOLVED
         elif code == _disposition.EXTERNAL:
-            evidence = (external_evidence or {}).get(case_id, _NO_EXTERNAL_EVIDENCE)
+            evidence = (external_evidence or {}).get(case_id)
             # 擋出口與觸發出口 FAIL 由結構化旗標決定（編排者 2026-12-21 裁定第 9 點），不比對 note 文字。
             status, resolved, blocks, triggers_fail, note = _external_status(row, evidence, b_manifest)
             if note:
