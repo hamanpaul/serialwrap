@@ -121,7 +121,7 @@ serialwrap cmd submit --selector COM0 --cmd "cat /proc/version" --source agent:d
 
 Rust daemon 中，profile 設了 `max_console_line_chars` 的 session，`cmd submit` 會以命令 UTF-8 位元組數檢查單行上限；超過時回 `CMD_TOO_LONG`，`limit` 為 profile 值，命令不入列且不送 UART。此限制套用所有 `cmd submit` mode；human console 的整行輸入不套用。未設定上限時行為不變。
 
-human 行在途時（Rust 0.5.2 起，BC-27，issue 364；Python 0.4.x 沒有）：命令以 `error`／`SESSION_BUSY` 結束且 `detail.reason=human_line_in_flight`，表示 human 在 console 上的命令還沒回到 prompt，稍後重試。`cmd submit` 回 `ok:true`、`status:"pending_human"`（`detail.reason=human_line_stuck`，附 `idle_s` 與 `recommended_action:"resolve_human_line"`；CLI 結束碼 2）表示 human 已有 10 秒以上沒有輸入、板子沒有回到 prompt（例如停在 `vi`、`top`）：命令沒有執行也不在佇列，不必 cancel；先用 `serialwrap session interactive-open --selector COM0` 開 lease，以 `interactive-send` 送 Ctrl-Z、`:q` 加 Enter 等按鍵讓板子回到 prompt 再 `interactive-close`，或執行 `serialwrap session recover --selector COM0` 清除在途行，再重送原命令。human console 最後一次鍵入後 60 秒內 `interactive-open` 回 `SESSION_INTERACTIVE_BUSY`（human 仍視為活躍），此時改用 `session recover` 或稍後再開。輪詢命令終態時把 `pending_human` 當成已結束。
+human 行在途時（Rust 0.5.2 起，BC-27，issue 364；Python 0.4.x 沒有）：命令以 `error`／`SESSION_BUSY` 結束且 `detail.reason=human_line_in_flight`，表示 human 在 console 上的命令還沒回到 prompt，稍後重試。`cmd submit` 回 `ok:true`、`status:"pending_human"`（`detail.reason=human_line_stuck`，附 `idle_s` 與 `recommended_action:"resolve_human_line"`；CLI 結束碼 2）表示 human 已有 10 秒以上沒有輸入、板子沒有回到 prompt（例如停在 `vi`、`top`）：命令沒有執行也不在佇列，不必 cancel；先用 `serialwrap session interactive-open --selector COM0` 開 lease，以 `interactive-send` 送 Ctrl-Z、`:q` 加 Enter 等按鍵讓板子回到 prompt 再 `interactive-close`，或執行 `serialwrap session recover --selector COM0` 清除在途行，再重送原命令。卡住時（human 最後一次輸入已達 10 秒）`interactive-open` 即以 soft preempt 取得 lease（`soft_preempted:true`），不必等 human 的 60 秒活躍視窗；沒有 human 行在途時，60 秒的 human 活躍保護照舊（human 60 秒內有鍵入時 `interactive-open` 回 `SESSION_INTERACTIVE_BUSY`）。輪詢命令終態時把 `pending_human` 當成已結束。
 
 ### Dynamic session alias
 
@@ -194,7 +194,7 @@ console listener 講 **Telnet**（server 主動協商 char-mode + 遠端回顯�
 首個 Telnet console 會取得 raw 擁有權。Rust 0.5.1（BC-23）會在 session 層鏡像這筆 TCP owner lease，待遇與 Linux 經 `console-attach` 的 minicom 對齊：
 
 - `session self-test` 回報 `human_attached: true`；最後一次鍵入在 60 秒內時 `human_active: true`。agent 送命令前可據此判斷人類是否正在打字。
-- 人類閒置時，agent `interactive-open` 會 soft preempt；人類仍在打字時回 `SESSION_INTERACTIVE_BUSY`。
+- 人類閒置時，agent `interactive-open` 會 soft preempt；人類仍在打字時回 `SESSION_INTERACTIVE_BUSY`（例外：Rust 0.5.2 起 human 行卡住時，即最後一次輸入已達 10 秒，60 秒內也會 soft preempt）。
 - agent interactive lease 會沿用 suspend／resume 與 deferred input 回放；TCP client EOF 會撤除該 client lifetime 的鏡像 lease。明確 `interactive_close` 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease）後，同步不會立即補回 mirror。self-heal、retained／stash 還原與 `interactive_open` 等既有授權路徑重新授予該 client 時，以目前 console lifetime 清除撤權並維持修前的 Lease／LeaseIndex 記法；`interactive_open` 的普通 human lease 仍是 `Insert`，不帶 mirror 標記。detach、EOF、stale prune 與 release close-all 會在 lifetime 離開 console table 時立即清除撤權，不等待 EOF。
 - 已有 human lease 時，預設 line mode 的 bare `--source human` `cmd submit` 在執行 gate 回 `SESSION_INTERACTIVE_BUSY` 且零 UART TX：人類請直接在 Tera Term 裡打字。
 - `file.push`／`file.pull` 仍走 agent 執行政策與既有傳輸 gate；不因 bare human `source` 而改成 human lease 命令。
