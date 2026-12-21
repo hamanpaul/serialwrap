@@ -2879,3 +2879,91 @@ def test_combine_single_segment_cannot_decide_exit(scenario):
         diff = _empty_diff(not_in_segment={"a": [], "b": []})
         assert ab_verdict.combine("l1.5", a_status="PASS", b_status="PASS", diff=diff, registered={})[:2] == (
             "PASS", None)
+
+
+def _local_segment(segments: list[dict[str, Any]]) -> dict[str, Any]:
+    return next(item for item in segments if item["execution_location"] == fd.DEFAULT_LOCATION)
+
+
+def _segment_combine(segment: dict[str, Any]) -> tuple[str, str | None]:
+    """單段比較輸出去掉「不屬本段」清單後的 ``combine`` 判表結果（組合器對各段的判定基準）。"""
+    view = {key: value for key, value in segment["diff"].items() if key != "not_in_segment"}
+    verdict, reason_code, _notes = ab_verdict.combine(
+        "l1.5", a_status=segment["a_status"], b_status=segment["b_status"], diff=view, registered={},
+    )
+    return verdict, reason_code
+
+
+def _source_row(side: str, case_id: str, reason: str) -> dict[str, str]:
+    return {
+        "side": side,
+        "case": case_id,
+        "source_ref": f"{case_id}/contract-blackbox/1/source/l1-results.json#results[0]",
+        "reason": reason,
+    }
+
+
+def test_assembled_unverified_b_fail_is_not_exit_fail(tmp_path):
+    """EL-6／DP-4（astra 第 1 輪 STAGE3-dab2638-2）：出口 FAIL 只能來自已核實的失敗來源。
+
+    本機段 FULL 案的 B 側逐案 verdict 是 FAIL，但來源核對失敗：``integrity.b`` 為 false、``product_failures`` 為空、
+    失敗只列在 ``unverified_failures``。``combine`` 對該段判 INFRA；組合後的出口必須保留同一個 INFRA（判定與原因碼），
+    不得從逐案 verdict 字串另造 FAIL；該列不解決、狀態不是 FAIL。
+    """
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": [f"failure source not verified: {_DPR1_BB}"]}
+    diff["unverified_failures"] = [_source_row("b", _DPR1_BB, "failure source not verified")]
+    local["b_status"] = "FAIL"
+    expected = _segment_combine(local)
+    assert expected[0] == ab_verdict.INFRA_ERROR, expected
+
+    result = _linux(table, segments=segments)
+    assert (result["verdict"], result["reason_code"]) == expected, result["notes"]
+    row = _exit_row(result, _DPR1_BB)
+    assert row["status"] != ab_verdict.FAIL and row["resolved"] is False, row
+
+
+def test_assembled_verified_b_fail_with_integrity_problem_is_fail(tmp_path):
+    """EL-6／DP-4（astra 第 1 輪 STAGE3-dab2638-2 的正向對照）：已核實的 B 側產品 FAIL 與完整性問題並存時，
+    ``combine`` 的 FAIL 優先序不變，組合後的出口仍是 FAIL，該列狀態為 FAIL（真 FAIL 不被降成 INFRA）。"""
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": ["artifact identity mismatch: artifacts.cli.sha256"]}
+    diff["product_failures"] = [_source_row("b", _DPR1_BB, "verified product failure")]
+    local["b_status"] = "FAIL"
+    assert _segment_combine(local)[0] == ab_verdict.FAIL
+
+    result = _linux(table, segments=segments)
+    assert result["verdict"] == ab_verdict.FAIL, result["notes"]
+    assert _exit_row(result, _DPR1_BB)["status"] == ab_verdict.FAIL
+
+
+def test_assembled_a_side_fail_is_baseline_invalid_not_fail(tmp_path):
+    """EL-6／DP-4：FULL 列 A 側 FAIL、B 側 PASS 是基線無效，不是產品失敗。``combine`` 對該段判 BASELINE_INVALID；
+    組合後的出口必須是同一個判定，不得因 A 側的逐案 FAIL 判出口 FAIL；該列不解決、狀態不是 FAIL。"""
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    diff["a_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["baseline_failures"] = [_source_row("a", _DPR1_BB, "baseline failure")]
+    local["a_status"] = "FAIL"
+    expected = _segment_combine(local)
+    assert expected[0] == ab_verdict.BASELINE_INVALID, expected
+
+    result = _linux(table, segments=segments)
+    assert (result["verdict"], result["reason_code"]) == expected, result["notes"]
+    row = _exit_row(result, _DPR1_BB)
+    assert row["status"] != ab_verdict.FAIL and row["resolved"] is False, row
