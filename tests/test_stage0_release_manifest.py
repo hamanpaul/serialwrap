@@ -570,6 +570,83 @@ def test_pipx_layout_no_longer_spawns_missing_serialwrapd_py(tmp_path: Path) -> 
     assert argv_default == [sys.executable, "-m", "sw_core.daemon"]
 
 
+def _schema_valid_unretired_manifest(stage: str) -> dict[str, Any]:
+    """合乎 release manifest schema 的未退役 manifest（Python daemon、帶 python_cli_delegate）。"""
+    revision = "0" * 40
+    return {
+        "schema_version": 1,
+        "bundle_version": "0.4.0",
+        "stage": stage,
+        "created_at": "2026-12-01T03:00:00+00:00",
+        "target": "x86_64-unknown-linux-gnu",
+        "git_revision": revision,
+        "contract_revision": "1" * 40,
+        "components": {
+            "cli": {
+                "implementation": "rust",
+                "version": "0.4.0",
+                "git_revision": revision,
+                "path": "bin/serialwrap",
+                "sha256": "a" * 64,
+            },
+            "daemon": {
+                "implementation": "python",
+                "version": "0.4.0",
+                "git_revision": revision,
+                "launcher": {"path": "bin/serialwrapd", "sha256": "b" * 64},
+                "entry": ["py/bin/python3", "-I", "-B", "py/serialwrapd.py"],
+                "runtime": {"path": "py/bin/python3", "python_version": "3.12.7", "sha256": "c" * 64},
+                "package": {
+                    "name": "serialwrap",
+                    "version": "0.4.0",
+                    "wheel_sha256": None,
+                    "tree_sha256": "d" * 64,
+                },
+            },
+            "python_cli_delegate": {
+                "entry": ["py/bin/python3", "-I", "-B", "-m", "sw_core.cli"],
+                "tree_sha256": "d" * 64,
+            },
+            "assets": {
+                "skill_sha256": "e" * 64,
+                "skill_windows_sha256": "f" * 64,
+                "profiles_sha256": "3" * 64,
+            },
+            "supervisor": {"default_mode": "systemd-user", "definition_sha256": "4" * 64},
+        },
+        "pairing": {"rule": "exact", "cli_version": "0.4.0", "daemon_version": "0.4.0"},
+    }
+
+
+def _assert_delegate_required_outside_stage3(schema: dict[str, Any]) -> None:
+    """非 Stage 3 分支必填 python_cli_delegate；Stage 3 退役形狀不帶 delegate 仍合法（T16A-4）。"""
+    import copy
+
+    import jsonschema
+
+    jsonschema.Draft202012Validator.check_schema(schema)
+    validator = jsonschema.Draft202012Validator(schema)
+    for stage in ("1A", "1B", "2.4", "rust-2-dev", "rust-2"):
+        doc = _schema_valid_unretired_manifest(stage)
+        assert list(validator.iter_errors(doc)) == [], f"stage={stage} 的未退役 manifest 為合法對照"
+        missing = copy.deepcopy(doc)
+        del missing["components"]["python_cli_delegate"]
+        assert list(validator.iter_errors(missing)) != [], (
+            f"stage={stage}（非 Stage 3）缺 python_cli_delegate 時 schema 必須拒收"
+        )
+
+    retired = _schema_valid_unretired_manifest("3")
+    retired["retirement"] = {"python_daemon": "removed"}
+    daemon = retired["components"]["daemon"]
+    daemon["implementation"] = "rust"
+    for key in ("entry", "runtime", "package"):
+        del daemon[key]
+    del retired["components"]["python_cli_delegate"]
+    assert list(validator.iter_errors(retired)) == [], (
+        "Stage 3 退役 manifest 不帶 python_cli_delegate 時必須通過 schema"
+    )
+
+
 def test_manifest_schema_file_matches_loader_required_keys(tmp_path: Path) -> None:
     """contracts/release_manifest.schema.json 的 required 與 load_release_manifest 驗證鍵一致（含 python_cli_delegate、assets、supervisor）。"""
     rm = _load_rm()
@@ -590,7 +667,13 @@ def test_manifest_schema_file_matches_loader_required_keys(tmp_path: Path) -> No
         "pairing",
     }.issubset(top_required)
     comp_required = set(schema.get("properties", {}).get("components", {}).get("required", []))
-    assert {"cli", "daemon", "python_cli_delegate", "assets", "supervisor"}.issubset(comp_required)
+    assert {"cli", "daemon", "assets", "supervisor"}.issubset(comp_required)
+    # Stage 3 T16-a1（T16A-4）：python_cli_delegate 由 components 的基本必填移到條件分支；
+    # 「非 Stage 3 分支必填」以實際 schema 驗證行為斷言如下。
+    assert "python_cli_delegate" not in comp_required, (
+        "python_cli_delegate 必須移出 components 基本必填，改由非 Stage 3 分支要求"
+    )
+    _assert_delegate_required_outside_stage3(schema)
 
     for key in ("components.python_cli_delegate", "components.assets", "components.supervisor"):
         parts = key.split(".")

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap release-manifest.json",
-  "description": "發佈組合（bundle）的 release manifest（規格 §9.5、OD-13；arch §10.1）。由 P1 T18 建立，供 sw_core/release_manifest.py 讀取驗證，並供 P3／P4 mkbundle 與 Rust doctor 沿用。manifest 是宣告而非內容證明：實際檔案比對見 version_pairing 與 tree_sha256。修改 contracts 內 revision 時依 P0 規則遞增 x-catalog-revision。",
-  "x-catalog-revision": 3,
+  "description": "發佈組合（bundle）的 release manifest（規格 §9.5、OD-13；arch §10.1）。由 P1 T18 建立，供 sw_core/release_manifest.py 讀取驗證，並供 P3／P4 mkbundle 與 Rust doctor 沿用。manifest 是宣告而非內容證明：實際檔案比對見 version_pairing 與 tree_sha256。修改 contracts 內 revision 時依 P0 規則遞增 x-catalog-revision。Stage 3（T16-a1，design-5b3-t16a T16A-4）起以 allOf 條件分支區分：stage 為 \"3\" 時為 Python daemon 退役形狀（必帶 retirement、daemon 只有 Rust launcher、不帶 python_cli_delegate 與 daemon 的 entry／runtime／package）；其他 stage 維持既有必填（python_cli_delegate 與 daemon 的 entry／runtime／package）；帶 retirement 時 stage 必須是 \"3\"。",
+  "x-catalog-revision": 4,
   "type": "object",
   "required": [
     "schema_version",
@@ -44,12 +44,24 @@
       "pattern": "^[0-9a-f]{40}$",
       "description": "contracts/ 的 git tree SHA，只記錄於 manifest（不得寫入 contracts/ 內任何檔）"
     },
+    "retirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python_daemon"],
+      "properties": {
+        "python_daemon": {"const": "removed"}
+      },
+      "description": "Python daemon 退役標記（Stage 3，plan Task 16）。只有 python_daemon 一鍵且值固定為 removed；不得夾帶核准欄位。只能出現在 stage 為 \"3\" 的 manifest。"
+    },
+    "dev_build": {
+      "type": "boolean",
+      "description": "mkbundle --dev 建置的標記（design-5b3-t16a D11 (b)）：dev 建置帶 true；release 建置不帶此鍵，位元組與 plan 的形狀相同。Stage 3 的 A/B（T3）拒收帶此鍵的候選 B。"
+    },
     "components": {
       "type": "object",
       "required": [
         "cli",
         "daemon",
-        "python_cli_delegate",
         "assets",
         "supervisor"
       ],
@@ -67,7 +79,7 @@
         },
         "daemon": {
           "type": "object",
-          "required": ["implementation", "version", "git_revision", "launcher", "entry", "runtime", "package"],
+          "required": ["implementation", "version", "git_revision", "launcher"],
           "properties": {
             "implementation": {"type": "string", "enum": ["python", "rust"]},
             "version": {"type": "string", "minLength": 1},
@@ -215,5 +227,43 @@
         "daemon_version": {"type": "string", "minLength": 1}
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "description": "T16A-4：stage 為 \"3\" 時為 Python daemon 退役形狀；其他 stage 維持既有必填，且不得帶退役標記。",
+      "if": {
+        "required": ["stage"],
+        "properties": {"stage": {"const": "3"}}
+      },
+      "then": {
+        "required": ["retirement"],
+        "properties": {
+          "components": {
+            "not": {"required": ["python_cli_delegate"]},
+            "properties": {
+              "daemon": {
+                "properties": {"implementation": {"const": "rust"}},
+                "allOf": [
+                  {"not": {"required": ["entry"]}},
+                  {"not": {"required": ["runtime"]}},
+                  {"not": {"required": ["package"]}}
+                ]
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "not": {"required": ["retirement"]},
+        "properties": {
+          "components": {
+            "required": ["python_cli_delegate"],
+            "properties": {
+              "daemon": {"required": ["entry", "runtime", "package"]}
+            }
+          }
+        }
+      }
+    }
+  ]
 }

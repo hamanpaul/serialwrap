@@ -743,6 +743,10 @@ def load_manifest(
         candidate = sides[1].manifest_doc
         if candidate.get("stage") != "3" or candidate.get("retirement") != {"python_daemon": "removed"}:
             raise _invalid("Stage 3 candidate requires retirement marker")
+        # T16-a1（design-5b3-t16a D11 (b)）：dev 建置的 manifest 帶 dev_build；release 建置不帶此鍵。
+        # 只要鍵存在即拒收（fail-closed），不以值判斷。
+        if "dev_build" in candidate:
+            raise _invalid("Stage 3 candidate must not be a dev build")
     if not _valid_templates(dut, sides, suite):
         raise _invalid("unknown template key")
 

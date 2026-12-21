@@ -7,7 +7,7 @@ use sw_pal::process::ExecOpts;
 use sw_pal::traits::PalErrorKind;
 use sw_pal::FsRead;
 use sw_proto::pyjson::PyValue;
-use sw_proto::release_manifest::{ManifestError, ReleaseManifest};
+use sw_proto::release_manifest::{ManifestError, ReleaseManifest, RETIRED_PYTHON_DAEMON};
 
 /// launcher 失敗原因；失敗時 stderr 一行 `serialwrapd: <原因>`、exit 2。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,9 @@ pub enum LauncherError {
     ManifestInvalid(String),
     ProcessStart { program: String, reason: String },
     UnsupportedImplementation(String),
+    /// Stage 3（plan Task 16）：manifest 帶 Python daemon 退役標記卻宣告 python daemon（被竄改）；
+    /// 不啟動 Python 子行程，沿用既有 INTERNAL_ERROR（不新增錯誤碼）。
+    PythonDaemonRetired,
 }
 
 impl LauncherError {
@@ -33,7 +36,80 @@ impl LauncherError {
             Self::UnsupportedImplementation(value) => {
                 format!("不支援 daemon implementation：{value}")
             }
+            Self::PythonDaemonRetired => format!("INTERNAL_ERROR: {RETIRED_PYTHON_DAEMON}"),
         }
+    }
+}
+
+/// `resolve_launch` 的結果（plan Task 16 Interfaces）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchPlan {
+    /// `components.daemon.implementation == "rust"`：直接執行 Rust daemon 本體。
+    RustNative,
+    /// 未退役的 python daemon：以 manifest `components.daemon.entry`（原樣字串）啟動子行程。
+    PythonChild { argv: Vec<String> },
+}
+
+/// `resolve_launch` 的失敗原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchError {
+    /// 退役標記加 python daemon（被竄改的 manifest）。
+    PythonDaemonRetired,
+    ManifestInvalid(String),
+}
+
+/// 依已解析的 manifest 決定啟動方式（T16A-6）。
+///
+/// `python_daemon_retired()` 為真而 implementation 為 `"python"` → `PythonDaemonRetired`（不論是否繞過
+/// `validate_retirement` 建構）；`"rust"` → `RustNative`；未退役 `"python"` → `PythonChild`；其他值與
+/// 結構錯誤 → `ManifestInvalid`。不讀檔、不改寫路徑；子行程 argv 的組裝仍由 `launcher_argv` 負責。
+pub fn resolve_launch(manifest: &ReleaseManifest) -> Result<LaunchPlan, LaunchError> {
+    let daemon = manifest
+        .raw
+        .get("components")
+        .and_then(as_dict)
+        .and_then(|components| components.get("daemon"))
+        .and_then(as_dict)
+        .ok_or_else(|| LaunchError::ManifestInvalid("缺少 components.daemon 物件".to_string()))?;
+    let implementation = daemon
+        .get("implementation")
+        .and_then(PyValue::as_str)
+        .ok_or_else(|| {
+            LaunchError::ManifestInvalid(
+                "components.daemon.implementation 缺少或非字串".to_string(),
+            )
+        })?;
+    if manifest.python_daemon_retired() && implementation == "python" {
+        return Err(LaunchError::PythonDaemonRetired);
+    }
+    match implementation {
+        "rust" => Ok(LaunchPlan::RustNative),
+        "python" => {
+            let entry = daemon
+                .get("entry")
+                .and_then(PyValue::as_array)
+                .ok_or_else(|| {
+                    LaunchError::ManifestInvalid("components.daemon.entry 缺少或非陣列".to_string())
+                })?;
+            if entry.is_empty() {
+                return Err(LaunchError::ManifestInvalid(
+                    "components.daemon.entry 不得為空".to_string(),
+                ));
+            }
+            let mut argv = Vec::with_capacity(entry.len());
+            for value in entry {
+                let Some(value) = value.as_str() else {
+                    return Err(LaunchError::ManifestInvalid(
+                        "components.daemon.entry 含非字串項目".to_string(),
+                    ));
+                };
+                argv.push(value.to_string());
+            }
+            Ok(LaunchPlan::PythonChild { argv })
+        }
+        other => Err(LaunchError::ManifestInvalid(format!(
+            "不支援 daemon implementation：{other}"
+        ))),
     }
 }
 
@@ -142,6 +218,7 @@ fn is_windows_absolute(value: &str) -> bool {
 fn manifest_error_detail(error: ManifestError) -> String {
     match error {
         ManifestError::InvalidJson(detail) | ManifestError::Schema(detail) => detail,
+        ManifestError::RetirementInconsistent(reason) => reason.to_string(),
     }
 }
 
@@ -237,8 +314,14 @@ fn load_manifest(platform: &sw_pal::Platform) -> Result<(PathBuf, ReleaseManifes
     })?;
     let manifest_text = std::str::from_utf8(&manifest_bytes)
         .map_err(|error| LauncherError::ManifestInvalid(format!("manifest 不是 UTF-8：{error}")))?;
-    let manifest = sw_proto::release_manifest::parse_manifest(manifest_text)
-        .map_err(|error| LauncherError::ManifestInvalid(manifest_error_detail(error)))?;
+    let manifest =
+        sw_proto::release_manifest::parse_manifest(manifest_text).map_err(|error| match error {
+            // 退役標記加 python daemon（被竄改）：不得降級為一般 manifest 錯誤以外的路徑，也不啟動子行程。
+            ManifestError::RetirementInconsistent(reason) if reason == RETIRED_PYTHON_DAEMON => {
+                LauncherError::PythonDaemonRetired
+            }
+            error => LauncherError::ManifestInvalid(manifest_error_detail(error)),
+        })?;
     Ok((manifest_dir, manifest))
 }
 
@@ -272,6 +355,11 @@ pub fn dispatch_to_rust_daemon(platform: &sw_pal::Platform) -> bool {
 
 fn launch(argv: Vec<OsString>, platform: &sw_pal::Platform) -> Result<i32, LauncherError> {
     let (manifest_dir, manifest) = load_manifest(platform)?;
+    // 縱深防禦：退役標記加 python daemon 一律拒絕（解析時已由 validate_retirement 擋下）。
+    // 其餘情況（含未退役 python）照舊交 launcher_argv，錯誤訊息不變。
+    if let Err(LaunchError::PythonDaemonRetired) = resolve_launch(&manifest) {
+        return Err(LauncherError::PythonDaemonRetired);
+    }
     let tail = argv.get(1..).unwrap_or_default();
     let child_argv = launcher_argv(&manifest_dir, &manifest, tail)?;
     let error = platform.process.exec_or_wait_opts(

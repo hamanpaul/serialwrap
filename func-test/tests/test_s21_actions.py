@@ -493,7 +493,13 @@ def test_assert_any_rejects_nested_side_effects_before_running_any_branch(tmp_pa
     with pytest.raises(runner_mod.StepError):
         tr._exec_step(deep, 2)
     # 唯讀查詢的 wait_cli_until 照常可用
-    tr._cli = lambda argv, timeout=None: calls.append(list(argv)) or {"sessions": [{"state": "READY"}]}  # type: ignore[method-assign]
+    def _readonly_cli(argv, timeout=None, argv_template=None, poll=None):
+        calls.append(list(argv))
+        result = {"sessions": [{"state": "READY"}]}
+        # 比照 runner._cli：帶 poll 時回傳 (result, final)，final 由宣告的 until 判定（Stage 3 D-PR2a）
+        return result if poll is None else (result, poll.until(result))
+
+    tr._cli = _readonly_cli  # type: ignore[method-assign]
     ok = {"action": "assert_any", "of": [[{"action": "wait_cli_until", "argv": ["session", "list"],
                                            "json_path": "sessions.0.state", "equals": "READY", "timeout_s": 1}]]}
     tr._exec_step(ok, 3)

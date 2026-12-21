@@ -52,6 +52,35 @@ python func-test/runner.py --mode bridge `
 
 執行結果寫到 `<report-dir>/<case>/<mode>/<run-index>/`，並在 report root 產生 `func-test-report.json`。每次 run 包含 `manifest.json`、`cli.ndjson`、`daemon.log` 與隔離 WAL 複本；bridge 模式另外包含 wire、control、DUT stderr、correlation 與 `comparison.json`。不存在的證據檔在 manifest 中記為 `null`，不建立空檔冒充證據。`tests/acceptance/cases.yaml` 尚未建立時，`cases_yaml_sha256` 為 `null` 且 `gate_eligible` 為 `false`。工具自測或核准 revision 不合格時，bridge run 會以 `INSUFFICIENT_EVIDENCE` 結束，不會標為 PASS。
 
+### cli.ndjson 每列的 op 脈絡
+
+依 Stage 3 機制設計 r4 §2.② BR-F1、BR-F2、BR-N1（D-PR2a，產生端）。A/B 比較端依這些欄位折疊輪詢、依子步驟排序，並把狀態查詢關聯回原始 submit；比較端不解析 argv，也不從回應推算這些欄位。`cli.ndjson` 目前沒有 schema；`tests/acceptance/correlation.schema.json` 只描述 `correlation.ndjson`，不含下列欄位。
+
+每次 CLI 呼叫恰好落盤一列（`lib/cli_client.cli_run`），不寫補充列，也不回頭改檔。既有欄位（`mono_start_ns`、`argv`、`rc`、`stdout`、`stderr`、`response`；逾時分支為 `ok`、`error_code`、`argv` 等）不變；`argv` 仍是代入後、含執行檔與 socket 參數的實際 argv（逾時分支照舊只寫 runner 層 argv）。runner 與 harness 收尾寫出的每列另有下列欄位：
+
+| 欄位 | 取得時點 | 內容 |
+|---|---|---|
+| `op_id` | 呼叫前 | 所屬步驟的 op，與 `correlation.ndjson` 相同，例如 `s000-wait_ready`、`s100-cli`；前導 `daemon status` 為 `__preamble__`，harness 收尾的 `daemon stop` 為 `__teardown__` |
+| `parent_op_id` | 呼叫前 | parallel 子步驟（含其底下巢狀 `repeat`、`assert_any` 等的步驟）為該 parallel 步驟的 op_id，例如 `s001-parallel`；其他為 `null`。由 runner 直接寫入，不由 `step_index` 推算 |
+| `step_index`、`action` | 呼叫前 | 步驟索引與動作；前導與收尾為 `null` |
+| `op_kind` | 呼叫前 | 依注入 socket 參數之前的 argv，以下方固定對照表決定；每列都有這個欄位，值可為 `null` |
+| `cmd_ref` | 呼叫前 | `op_kind` 為 `status` 或 `linked` 時，代入後 argv 中 `--cmd-id` 的值；其他為 `null` |
+| `poll` | 呼叫前（`key`、`attempt`）；回應後（`final`） | 只有 runner 宣告為輪詢的呼叫點才是物件 `{key, attempt, final}`，其他為 `null`。`key` 是呼叫點的固定名稱，`attempt` 從 0 起算；`final` 為真表示依這一筆回應離開迴圈，因期限到而離開時沒有任何一列為真 |
+| `argv_template` | 呼叫前 | `_expand` 代入前的 runner 層 argv 模板（BR-N1），例如 `["cmd","status","--cmd-id","{w_{repeat.index}.cmd_id}"]`；沒有模板的呼叫等於 runner 層 argv。`assert_command_resolved` 的 cmd_id 來自 save_as 變數，模板記為 `{<from>.cmd_id}` |
+| `cmd_origin` | 回應解析後、落盤前 | 只有 `op_kind=submit` 的列才有：回應為物件、`ok` 為真且 `cmd_id` 是非空字串時為該 `cmd_id`，否則為 `null`（被拒、`CLI_TIMEOUT`、非 JSON 回應等）。只看 `op_kind`，不看回應有沒有 `cmd_id`（cancel 的回應也帶 `cmd_id`） |
+| `annotate_error` | 回應解析後、落盤前 | 只在補回應衍生欄位失敗時出現；這時 `op_kind=submit` 的列 `cmd_origin` 為 `null`，有輪詢宣告的列 `poll.final` 為假 |
+
+`op_kind` 對照表（只看 runner 層 argv）：
+
+| argv | `op_kind` |
+|---|---|
+| `cmd submit …` | `submit` |
+| `cmd status … --cmd-id <id>` | `status` |
+| 其他帶 `--cmd-id` 的子命令（目前情境只有 `cmd cancel`） | `linked` |
+| 其餘，包括不帶 `--cmd-id` 的 `cmd status` | `null` |
+
+輪詢由 runner 在呼叫點宣告：`_step_*` 迴圈內的 `_cli` 一律帶 `poll=PollSpec(key, attempt, until)`，迴圈外的不得帶（`tests/test_functest_harness.py::test_runner_loop_cli_calls_declare_poll` 以 AST 守門）。`cli_run` 在逾時、空輸出或非 JSON、正常回應三個分支都先以 `annotate` 補上 `cmd_origin` 與 `poll.final`，併入同一列後才落盤；`_cli` 回傳 `(result, final)`，`wait_ready`、`wait_command_done`、`wait_state`、`wait_cli_until`、`assert_command_resolved` 與 `attach_console` 的 console-list 輪詢只依回傳的 `final` 離開迴圈。各 handler 的成功、失敗與逾時判定不變；`wait_command_done` 查到 `error` 是正常終態，`assert_command_resolved` 收到不 ok 或缺 `command.status` 的回應時在迴圈內失敗離開，該列標 final。
+
 ## 目錄結構
 
 ```
