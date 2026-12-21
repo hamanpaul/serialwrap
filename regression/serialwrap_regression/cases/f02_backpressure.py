@@ -62,7 +62,7 @@ def _cancel_all(ctx: Any, cmd_ids: list[str]) -> list[dict]:
 
 def _poll_until_no_pending(ctx: Any, cmd_ids: list[str], *, timeout_s: float,
                             poll_s: float = 1.0) -> list[str]:
-    """輪詢給定 cmd_id 清單直到全數落終態（done/error/canceled/timeout）或逾時。
+    """輪詢給定 cmd_id 清單直到全數落終態（done/error/canceled/timeout/pending_human）或逾時。
 
     回傳仍在途者（正常應為空清單）——收尾防線，避免本 case 灌入的 pending 命令遺留到
     下一個 case，污染其佇列額度判讀。
@@ -75,7 +75,7 @@ def _poll_until_no_pending(ctx: Any, cmd_ids: list[str], *, timeout_s: float,
             st = ctx.sw.run("cmd", "status", "--cmd-id", cid)
             command = st.get("command") or {}
             status = command.get("status")
-            if st.get("error_code") == "CMD_NOT_FOUND" or status in ("done", "error", "canceled", "timeout"):
+            if st.get("error_code") == "CMD_NOT_FOUND" or status in ("done", "error", "canceled", "timeout", "pending_human"):
                 continue
             still.append(cid)
         remaining = still

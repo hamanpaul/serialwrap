@@ -9,6 +9,10 @@
 //!
 //! 零成本路徑：沒有在途 human 行、也沒有等待中的命令時不排計時器、不做額外工作。
 //!
+//! 卡住（issue 364 第二張，OD-122 第 3 點，S1～S4）：human 行在途、最後一次 human TX 已知、且
+//! `現在 − 最後一次 human TX ≥ W` 時，新送到的受管命令在 admission 之後立即結束為 `pending_human`
+//! （不入列、零 TX、不寫完成 META，寫一筆 `outcome=pending` 的稽核 META）；已在等待的命令不受影響，照 R6 到期。
+//!
 //! 到期計時（R9）：core 只維護「目前應排定的到期時刻」（[`HumanGateState::timer_at`]），由 actor 在每次
 //! dispatch 後以 [`SessionCore::take_human_gate_timer_update`] 取用並取代其計時器清單中的 `HumanGateExpiry`；
 //! 期限延後時取代舊的計時，最後一筆等待結束時撤銷，清單中至多一筆。
@@ -21,6 +25,10 @@ pub const HUMAN_GATE_IDLE_WAIT_NS: Mono = 10_000_000_000;
 pub const HUMAN_GATE_TOTAL_CAP_NS: Mono = 60_000_000_000;
 /// R6／R7 的 `detail.reason`。
 pub(crate) const HUMAN_LINE_IN_FLIGHT: &str = "human_line_in_flight";
+/// S2：卡住時 `pending_human` 的 `detail.reason`。
+const HUMAN_LINE_STUCK: &str = "human_line_stuck";
+/// S2：卡住時 `pending_human` 的 `detail.recommended_action`。
+const RESOLVE_HUMAN_LINE: &str = "resolve_human_line";
 /// R9 的 WAL META 事件名稱。
 const HUMAN_ARBITRATION_EVENT: &str = "command_human_arbitration";
 
@@ -51,10 +59,82 @@ pub(super) fn human_line_busy_detail() -> PyDict {
     pydict! { "reason" => HUMAN_LINE_IN_FLIGHT }
 }
 
+/// S2：卡住時 `pending_human` 的 `detail`（`idle_s` 以 `py_round` 取到小數第 3 位）。
+fn human_line_stuck_detail(idle_ns: Mono) -> PyDict {
+    pydict! {
+        "reason" => HUMAN_LINE_STUCK,
+        "idle_s" => PyValue::Float(py_round(idle_ns as f64 / 1_000_000_000.0, 3)),
+        "recommended_action" => RESOLVE_HUMAN_LINE,
+    }
+}
+
 impl SessionCore {
     /// 閘門是否因 human 行在途而關閉（passthrough 不設閘門，R4）。
     pub(super) fn human_line_in_flight(&self) -> bool {
         !self.is_passthrough() && self.deps.rx.human_line_snapshot().lines > 0
+    }
+
+    /// S1：human 行是否卡住（非 passthrough、human 行在途、最後一次 human TX 已知且距今 `≥ W`）。卡住時回傳
+    /// （距最後一次 human TX 的 ns，開啟目前在途行的 console client id）；最後一次 human TX 不明時不算卡住。
+    fn human_line_stuck(&self, now: Mono) -> Option<(Mono, Option<String>)> {
+        if self.is_passthrough() {
+            return None;
+        }
+        let snapshot = self.deps.rx.human_line_snapshot();
+        if snapshot.lines == 0 {
+            return None;
+        }
+        let idle = now.saturating_sub(snapshot.last_human_tx_mono?);
+        (idle >= HUMAN_GATE_IDLE_WAIT_NS).then_some((idle, snapshot.client_id))
+    }
+
+    /// S2～S4：受管命令在 admission（紀錄建立、輸入驗證全數通過）之後，若此刻卡住，就不入列，直接把紀錄結束為
+    /// `pending_human`；回傳（稽核 META，RPC 回應）。回傳 `None` 表示未卡住（或可信 human），呼叫端照常入列。
+    ///
+    /// 不出列、不做 fg_begin、零 TX、不寫完成 META；寫一筆 `command_human_arbitration`（`outcome=pending`，等待的
+    /// 開始與結束都是提交當下）。回應保留 admission 的其他欄位（`expect_reboot`、`warning` 等），`status` 改為
+    /// `pending_human` 並在 `session_id` 之後加上與紀錄相同的 `detail`。
+    pub(super) fn human_gate_pending_submit(
+        &mut self,
+        admitted: &crate::arbiter::Admitted,
+        now: Mono,
+    ) -> Option<(Effect, PyDict)> {
+        if admitted.queued.req.is_trusted_human() {
+            return None;
+        }
+        let (idle, human_client_id) = self.human_line_stuck(now)?;
+        let cmd_id = admitted.queued.cmd_id.as_str();
+        let detail = human_line_stuck_detail(idle);
+        if !self
+            .deps
+            .registry
+            .finish_pending_human(cmd_id, detail.clone(), &self.wall_iso())
+        {
+            return None;
+        }
+        let wait = HumanGateWait {
+            first_blocked: now,
+            human_client_id,
+        };
+        let meta = self.human_arbitration_meta(cmd_id, &wait, "pending", now);
+        let mut response = PyDict::new();
+        for (key, value) in admitted.response.0.iter() {
+            if key.as_str() == "status" {
+                response.insert(
+                    "status",
+                    PyValue::from(crate::arbiter::PENDING_HUMAN_STATUS),
+                );
+            } else {
+                response.insert(key.as_str(), value.clone());
+            }
+            if key.as_str() == "session_id" {
+                response.insert("detail", PyValue::Dict(detail.clone()));
+            }
+        }
+        if response.get("detail").is_none() {
+            response.insert("detail", PyValue::Dict(detail));
+        }
+        Some((meta, response))
     }
 
     /// `start_next` 的閘門判定：回傳 `true` 表示 agent 命令此刻不得出列。關閉時把佇列中受管的命令登記為等待。

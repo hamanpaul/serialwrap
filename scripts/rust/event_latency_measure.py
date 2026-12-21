@@ -470,7 +470,7 @@ def _sample_cancel(rpc: _Rpc) -> float:
         st = command.get("status")
         if st == "running":
             break
-        if st in ("done", "error", "canceled"):
+        if st in ("done", "error", "canceled", "pending_human"):
             raise RuntimeError(f"命令於進入 running 前已終止：{command_response!r}")
         now = time.monotonic()
         if now > deadline:

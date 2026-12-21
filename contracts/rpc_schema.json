@@ -686,7 +686,8 @@
             "done",
             "error",
             "interactive",
-            "canceled"
+            "canceled",
+            "pending_human"
           ]
         },
         "created_at": {
@@ -769,7 +770,7 @@
           "properties": {
             "reason": {
               "type": "string",
-              "x-note": "拒絕／到期原因；issue 364（BC-27）人機仲裁閘門到期為 human_line_in_flight"
+              "x-note": "帶原因的結束原因；issue 364（BC-27）人機仲裁閘門：等待到期為 human_line_in_flight，human 行卡住時為 human_line_stuck"
             },
             "idle_s": {
               "type": "number",
@@ -779,7 +780,7 @@
               "type": "string"
             }
           },
-          "x-note": "選填；只在命令以帶原因的錯誤結束時出現（issue 364 R6：human 行在途等待到期 → status=error、error_code=SESSION_BUSY、started_at=null、detail.reason=human_line_in_flight）"
+          "x-note": "選填；只在命令以帶原因的方式結束時出現。issue 364（BC-27）兩種原因：(1) human 行在途等待到期 → status=error、error_code=SESSION_BUSY、started_at=null、detail={reason:human_line_in_flight}；(2) human 行卡住（human 行在途且最後一次 human TX 距提交當下 ≥ W=10 s）時新提交的命令 → status=pending_human、error_code=null、started_at=null、done_at 為提交當下，detail 必有 reason=human_line_stuck、idle_s（距最後一次 human TX 的秒數，取到小數第 3 位）、recommended_action=resolve_human_line"
         },
         "source_class": {
           "type": "string",
@@ -1661,6 +1662,7 @@
           "cmd_id",
           "status",
           "session_id",
+          "detail",
           "expect_reboot",
           "warning",
           "warnings",
@@ -1679,10 +1681,18 @@
           },
           "status": {
             "type": "string",
-            "const": "accepted"
+            "enum": [
+              "accepted",
+              "pending_human"
+            ],
+            "x-note": "pending_human：issue 364（BC-27，Rust 0.5.2 起）human 行卡住，命令沒有執行、不排隊（紀錄同時結束為 pending_human）；其餘一律 accepted"
           },
           "session_id": {
             "type": "string"
+          },
+          "detail": {
+            "$ref": "#/$defs/CommandRecord/properties/detail",
+            "x-note": "僅 status=pending_human 時出現，內容與命令紀錄的 detail 相同（reason=human_line_stuck、idle_s、recommended_action）"
           },
           "expect_reboot": {
             "type": "boolean",
@@ -1740,7 +1750,7 @@
           "CMD_CONTAINS_NEWLINE",
           "SESSION_QUEUE_FULL"
         ],
-        "x-conditional-order": "expect_reboot 僅 true 時出現；warning/warnings 僅有警告時出現；來源標註在成功結果末端，common version/code_fingerprint 依 x-wire 規則補入"
+        "x-conditional-order": "detail 僅 status=pending_human 時出現；expect_reboot 僅 true 時出現；warning/warnings 僅有警告時出現；來源標註在成功結果末端，common version/code_fingerprint 依 x-wire 規則補入"
       },
       "errors": [
         "INVALID_COMPLETION_REGEX",

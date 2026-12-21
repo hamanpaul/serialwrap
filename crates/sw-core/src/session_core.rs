@@ -4116,6 +4116,10 @@ impl SessionCore {
                     return vec![Effect::Reply(reply, Ok(result))];
                 }
             };
+        // issue 364（BC-27）S2：human 行卡住時，受管命令在 admission 之後直接結束為 `pending_human`（不入列、零 TX）。
+        if let Some((meta, response)) = self.human_gate_pending_submit(&admitted, now) {
+            return vec![meta, Effect::Reply(reply, Ok(response))];
+        }
         self.note_tick_close_interactive(&admitted.queued);
         self.queue.push(admitted.queued, &self.deps.registry);
         let mut effects = vec![Effect::Reply(reply, Ok(admitted.response))];
@@ -7779,7 +7783,7 @@ impl SessionCore {
         let terminal = record.get("done_at").is_some_and(|value| !value.is_null())
             || matches!(
                 record.get("status").and_then(PyValue::as_str),
-                Some("done" | "error" | "canceled")
+                Some("done" | "error" | "canceled" | crate::arbiter::PENDING_HUMAN_STATUS)
             );
         if terminal {
             return;

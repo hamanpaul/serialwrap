@@ -332,7 +332,7 @@ def _throwaway_line_command(ta: Any, com: str, command: str, *, timeout_s: float
     while time.monotonic() < deadline:
         result = ta.run("cmd", "status", "--cmd-id", str(cmd_id), timeout=10.0)
         command_result = result.get("command") or {}
-        if command_result.get("status") in {"done", "error", "timeout", "canceled"}:
+        if command_result.get("status") in {"done", "error", "timeout", "canceled", "pending_human"}:
             return command_result
         time.sleep(0.1)
     return {"status": "wait_timeout", "cmd_id": str(cmd_id)}

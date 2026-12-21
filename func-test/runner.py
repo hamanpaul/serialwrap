@@ -93,6 +93,7 @@ TERMINAL_COMMAND_STATUSES: frozenset[str] = frozenset({
     "error",
     "canceled",
     "interactive",
+    "pending_human",
 })
 
 
@@ -2334,7 +2335,7 @@ class TestRunner:
             st = self._cli(["cmd", "status", "--cmd-id", cmd_id], timeout=5.0)
             command = st.get("command") or {}
             status = command.get("status")
-            if status in {"done", "error", "canceled"}:
+            if status in {"done", "error", "canceled", "pending_human"}:
                 self._log(f"命令 {cmd_id} 完成: {status}")
                 return st
             time.sleep(0.2)

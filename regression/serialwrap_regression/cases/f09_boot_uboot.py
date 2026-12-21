@@ -665,7 +665,7 @@ def has_tx_containing(records: list[dict[str, Any]], needle: str) -> bool:
 PT_QUIET_S: float = 30.0          # SC-35 靜默下限；regression 套件不 import 產品碼，與 PASSTHROUGH_READY_QUIET_S 同值
 PT_ATTACH_WINDOW_S: float = 90.0  # 自 daemon 就緒起最長等待 READY（靜默 30 秒＋餘裕）
 _PT_AGE_TOL_S: float = 0.1        # daemon 的 last_rx_age_s 取至 0.1 秒，比較時容許取整誤差
-_PT_CMD_TERMINAL = frozenset({"done", "error", "canceled"})
+_PT_CMD_TERMINAL = frozenset({"done", "error", "canceled", "pending_human"})
 
 
 def _rx_active(sample: dict[str, Any], quiet_s: float) -> bool:

@@ -368,6 +368,8 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
     let exit_ok = if method == "session.recover" {
         // 第 1 列：ok 必須是布林 true；其他值（字串、數字、清單）一律視為非 true
         matches!(resp.get("ok"), Some(PyValue::Bool(true))) && !recover_not_ready(&resp)
+    } else if method == "command.submit" {
+        ok && !submit_pending_human(&resp)
     } else {
         ok
     };
@@ -394,6 +396,12 @@ fn recover_not_ready(resp: &PyDict) -> bool {
             // 精確比對全大寫的 reattach 動作碼（避免大寫錯誤碼樣式的字串常值被稽核誤判）
             if *a == a.to_ascii_uppercase() && a.eq_ignore_ascii_case("reattach"))
         || matches!(resp.get("released"), Some(PyValue::Bool(true)))
+}
+
+/// issue 364（BC-27，OD-122 第 3 點）：`command.submit` 回 `ok:true` 但 `status == "pending_human"`（human 行卡住，
+/// 命令沒有執行）時 `cmd submit` 回 2，理由同 OD-117。只改結束碼，不影響 stdout／stderr。
+fn submit_pending_human(resp: &PyDict) -> bool {
+    matches!(resp.get("status"), Some(PyValue::Str(status)) if status == "pending_human")
 }
 
 /// 檢查 CLI 外部來源；只拒絕 daemon 保留前綴，合法值仍以原字串送進 RPC。
