@@ -280,6 +280,57 @@ def _index_digest() -> str | None:
     return _sha256_bytes(EVIDENCE_INDEX.read_bytes()) if EVIDENCE_INDEX.is_file() else None
 
 
+def _schema_invalid_variants() -> dict[str, Any]:
+    """Stage 3 退役形狀 manifest 的非法變形：每個都帶 `stage:"3"`、正確標記與 Rust daemon，但 schema 拒收。"""
+
+    def add_daemon_key(key: str, value: Any):
+        def mutate(manifest: dict[str, Any]) -> None:
+            manifest["components"]["daemon"][key] = value
+        return mutate
+
+    def drop_pairing(manifest: dict[str, Any]) -> None:
+        del manifest["pairing"]
+
+    def bad_bundle_version(manifest: dict[str, Any]) -> None:
+        manifest["bundle_version"] = "not-a-version"
+
+    return {
+        "daemon_entry": add_daemon_key("entry", ["bin/serialwrapd"]),
+        "daemon_runtime": add_daemon_key("runtime", {"path": "py/bin/python3", "python_version": "3.12.0", "sha256": "0" * 64}),
+        "daemon_package": add_daemon_key("package", {"name": "serialwrap", "version": "1.0.0", "wheel_sha256": None, "tree_sha256": "0" * 64}),
+        "pairing_missing": drop_pairing,
+        "bundle_version_malformed": bad_bundle_version,
+    }
+
+
+@pytest.mark.parametrize("variant", sorted(_schema_invalid_variants()))
+def test_pre_rc_context_rejects_schema_invalid_manifest(variant, tmp_path, capsys):
+    """審查回歸（T16A-14）：context 工具先以正式 release manifest schema 驗證完整 manifest，違規 → exit 2、不寫檔。
+
+    只檢查 `stage`、標記與 daemon implementation 會放行「daemon 仍帶 entry／runtime／package」這類 schema 明文禁止的形狀，
+    產出的 context 還能通過 `load_run_context_bytes`——但那份 B 並不是合格的退役形狀。
+    """
+    bundle = fakes.make_bundle(tmp_path / "b", stage="3", version="1.0.0")
+    manifest_path = bundle / "release-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert _errors(manifest) == [], "前置：未變形的替身必須通過 schema"
+    _schema_invalid_variants()[variant](manifest)
+    assert _errors(manifest) != [], f"前置：{variant} 必須是 schema 拒收的形狀"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    out = tmp_path / "context" / "run-context.json"
+    out.parent.mkdir()
+    index_before = _index_digest()
+
+    assert _run_pre_rc_context(bundle, out) == 2, f"{variant}：schema 拒收的 manifest 必須 exit 2"
+    assert not out.exists(), f"{variant}：失敗時不得寫檔"
+    assert _index_digest() == index_before
+    err = capsys.readouterr().err
+    assert err.strip(), f"{variant}：必須輸出受控的拒絕文字"
+    assert str(tmp_path) not in err, f"{variant}：stderr 不得含絕對路徑：{err!r}"
+    assert re.search(r"\b\w+(Error|Exception)\b", err) is None, f"{variant}：stderr 不得含例外類別名：{err!r}"
+
+
 @pytest.mark.parametrize("case", ["ok", "not_retired", "sums_mismatch", "bad_run_id"])
 def test_pre_rc_context_tool(case, tmp_path, capsys):
     """T-19（T16A-14）：預發佈 context 工具；退役形狀替身寫出合格七欄位，其餘三列 exit 2 且不寫檔。

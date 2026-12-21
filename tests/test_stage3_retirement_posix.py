@@ -194,6 +194,71 @@ def test_mkbundle_stage3_flag_conflicts(case, tmp_path):
         assert "P3-T17" in res.stderr, f"Windows target 沿用現行拒絕：{res.stderr!r}"
 
 
+def _mini_repo(tmp_path: Path, *, retired: bool | None) -> Path:
+    """只放 `mkbundle.sh`、`tools/stage3` 與退役 metadata 的最小 repo，讓 metadata 內容可由測試決定。
+
+    `mkbundle.sh` 以自身位置推得 repo 根，所以複本會讀複本旁的 `packaging/python_daemon_retirement.json`。
+    `retired is None` 表示不放 metadata 檔（不可讀）。真實 repo 的檔案一律不動。
+    """
+    root = tmp_path / "mini-repo"
+    (root / "scripts" / "rust").mkdir(parents=True)
+    shutil.copy2(MKBUNDLE, root / "scripts" / "rust" / "mkbundle.sh")
+    (root / "tools").mkdir()
+    shutil.copy2(REPO / "tools" / "__init__.py", root / "tools" / "__init__.py")
+    shutil.copytree(
+        REPO / "tools" / "stage3", root / "tools" / "stage3",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    (root / "packaging").mkdir()
+    if retired is not None:
+        (root / "packaging" / "python_daemon_retirement.json").write_text(
+            json.dumps({"retired": retired, "schema_version": 1}), encoding="utf-8",
+        )
+    (root / "VERSION").write_text(f"{BUNDLE_VERSION}\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize("case", [
+    "release_stage1_retired",
+    "release_stage2_retired",
+    "dev_stage2_metadata_unreadable",
+    "dev_stage2_retired_allowed",
+    "dev_stage3_retired_allowed",
+])
+def test_mkbundle_ordinary_build_applies_bundle_plan(case, tmp_path):
+    """審查回歸（T16A-1／T16A-2）：一般建包也依 bundle_plan 規則表守門，不只 `--plan-only`。
+
+    退役 metadata 為 `retired: true` 時，「1A～2.4、非 dev」的正式建包必須在 cargo、git 工作樹檢查與 `--out` 寫入之前
+    以 `HARNESS_RETIREMENT_INCONSISTENT` exit 2；metadata 不可讀同樣 fail-closed。規則表的其餘列（dev 建置、Stage 3）
+    必須放行，所以兩個「allowed」列要求能走到 cargo——避免「一律拒絕」冒充通過。
+    """
+    env, cargo_called = _fake_toolchain(tmp_path)
+    out = tmp_path / "plan-gated-out"
+    retired = None if case == "dev_stage2_metadata_unreadable" else True
+    script = _mini_repo(tmp_path, retired=retired) / "scripts" / "rust" / "mkbundle.sh"
+
+    if case.startswith("release_"):
+        stage = "1" if "stage1" in case else "2"
+        args = ["--release-bundle", "--stage", stage, "--profile", "release", "--out", str(out)]
+    elif case == "dev_stage3_retired_allowed":
+        args = ["--dev", "--stage", "3", "--out", str(out)]
+    else:
+        args = ["--dev", "--stage", "2", "--out", str(out)]
+
+    res = _mkbundle(args, env=env, script=script, cwd=tmp_path)
+
+    if case.endswith("_allowed"):
+        assert cargo_called.exists(), f"{case}：規則表放行的組合必須走到 cargo（rc={res.returncode}，stderr={res.stderr.strip()!r}）"
+        assert "HARNESS_RETIREMENT_INCONSISTENT" not in res.stderr, res.stderr
+        return
+    assert res.returncode == 2, f"{case}：必須 exit 2（rc={res.returncode}，stderr={res.stderr.strip()!r}）"
+    assert "HARNESS_RETIREMENT_INCONSISTENT" in res.stderr, res.stderr
+    assert str(tmp_path) not in res.stderr, f"{case}：錯誤文字不得含絕對路徑：{res.stderr!r}"
+    assert res.stdout == "", f"{case}：失敗時 stdout 不得有輸出：{res.stdout!r}"
+    assert not cargo_called.exists(), f"{case}：不得呼叫 cargo"
+    assert not out.exists(), f"{case}：不得寫 --out"
+
+
 # ---------------------------------------------------------------------------
 # T-05、T-06：`--dev --stage 3` 的真實建包（需要 cargo）
 # ---------------------------------------------------------------------------
