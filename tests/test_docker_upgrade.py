@@ -2675,6 +2675,15 @@ def _runner_repo(tmp_path: Path, script: Path) -> tuple[Path, Path]:
     shutil.copy2(script, entry)
     # run-upgrade.sh 由 VERSION 讀新版候選，fixture 要帶同一份 VERSION。
     shutil.copy2(REPO / "VERSION", repo / "VERSION")
+    if script.name == "mkbundle.sh":
+        # T16-a2：mkbundle.sh 在 Git 工作樹檢查之前，先以 `python3 -m tools.stage3 retirement bundle-plan` 守門
+        # （讀 packaging/python_daemon_retirement.json），fixture 要帶這兩份依賴。
+        shutil.copytree(REPO / "tools" / "stage3", repo / "tools" / "stage3",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(REPO / "tools" / "__init__.py", repo / "tools" / "__init__.py")
+        (repo / "packaging").mkdir()
+        shutil.copy2(REPO / "packaging" / "python_daemon_retirement.json",
+                     repo / "packaging" / "python_daemon_retirement.json")
     (repo / "input.txt").write_text("原始輸入\n", encoding="utf-8")
     (repo / ".gitignore").write_text("/target/\n", encoding="utf-8")
     for args in (["init", "-q"], ["add", "."],
