@@ -76,7 +76,7 @@ impl SessionCore {
 
     /// S1：human 行是否卡住（非 passthrough、human 行在途、最後一次 human TX 已知且距今 `≥ W`）。卡住時回傳
     /// （距最後一次 human TX 的 ns，開啟目前在途行的 console client id）；最後一次 human TX 不明時不算卡住。
-    fn human_line_stuck(&self, now: Mono) -> Option<(Mono, Option<String>)> {
+    pub(super) fn human_line_stuck(&self, now: Mono) -> Option<(Mono, Option<String>)> {
         if self.is_passthrough() {
             return None;
         }
@@ -89,7 +89,8 @@ impl SessionCore {
     }
 
     /// R7／S5：interactive_open 是否被閘門拒絕。human 行在途但未卡住時拒絕；卡住時放行，交給既有的
-    /// `interactive_open_branches`（lease 形狀、ownership 與 human 活躍判定都不變）。
+    /// `interactive_open_branches`（lease 形狀與 ownership 不變；卡住時 #53 soft preempt 不以 human 活躍視窗阻擋，
+    /// 編排者更正第 7 點）。
     pub(super) fn human_gate_refuses_interactive_open(&self, now: Mono) -> bool {
         self.human_line_in_flight() && self.human_line_stuck(now).is_none()
     }

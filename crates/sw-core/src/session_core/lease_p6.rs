@@ -730,7 +730,10 @@ impl SessionCore {
                         .get("human_active")
                         .and_then(PyValue::as_bool)
                         .unwrap_or(false);
-                    if existing.is_human() && !human_active && !owner.starts_with("human:") {
+                    // issue 364 S5（編排者更正第 7 點）：human 行卡住（S1）時不以 human 活躍視窗阻擋 soft preempt，
+                    // 讓 agent 以 lease 協助排除；其餘條件（既有 lease 為 human、請求者不是 `human:`）不變。
+                    let stuck = self.human_line_stuck(now).is_some();
+                    if existing.is_human() && (!human_active || stuck) && !owner.starts_with("human:") {
                         // #53 soft preempt：非破壞性降級，human 輸入進 deferred，close 後還原並回放。
                         self.revoke_replay();
                         let stashed_tcp_lifetime = self.stash_human_and_suspend();
