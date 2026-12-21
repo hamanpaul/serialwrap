@@ -31,6 +31,7 @@ from tools.stage3.reason_codes import HarnessError
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RETIREMENT_PATH = REPO_ROOT / "packaging" / "python_daemon_retirement.json"
 REQUIRED_CASES_LOCK_REL = "tests/acceptance/stage3_required_cases.lock.json"
+RELEASE_MANIFEST_SCHEMA_REL = "contracts/release_manifest.schema.json"
 
 MANIFEST_MARKER: Mapping[str, str] = {"python_daemon": "removed"}
 
@@ -132,6 +133,25 @@ def _check_retired_shape(manifest: Mapping[str, Any]) -> None:
         raise HarnessError(_INCONSISTENT, "bundle manifest daemon is not rust")
 
 
+def _check_manifest_schema(manifest: Mapping[str, Any], repo_root: Path) -> None:
+    """以正式 release manifest schema 驗證完整 manifest；違規一律轉成固定文字的 ``HarnessError``。
+
+    ``_check_retired_shape`` 只看 stage、標記與 daemon implementation，放行不了的形狀（例如 daemon 仍帶
+    ``entry``／``runtime``／``package``、缺 ``pairing``）要靠 schema 擋下。錯誤文字不含 schema 的違規訊息，
+    因為那會帶入輸入內容。``jsonschema`` 不可用時匯入錯誤原樣拋出（CLI 邊界以 exit 1 回報環境問題，不當成輸入錯誤）。
+    """
+    import jsonschema  # 延後匯入：只有 pre-rc-context 需要，bundle-plan 不依賴它
+
+    raw = _read_regular(Path(repo_root) / RELEASE_MANIFEST_SCHEMA_REL, "release manifest schema")
+    try:
+        schema = json.loads(raw.decode("utf-8"))
+        validator = jsonschema.validators.validator_for(schema)(schema)
+    except (ValueError, RecursionError, jsonschema.SchemaError):
+        raise HarnessError(_INCONSISTENT, "release manifest schema is invalid") from None
+    if not validator.is_valid(manifest):
+        raise HarnessError(_INCONSISTENT, "bundle manifest does not satisfy the release manifest schema")
+
+
 def _safe_relpath(rel: str) -> bool:
     pure = PurePosixPath(rel)
     return bool(rel) and not pure.is_absolute() and ".." not in pure.parts and "\\" not in rel and not _ASCII_CONTROL.search(rel)
@@ -188,7 +208,8 @@ def pre_rc_context(
     取法（T16A-14）：``artifact_id`` = sha256(B 的 ``release-manifest.json``)；``required_cases_sha256`` =
     sha256(``stage3_required_cases.lock.json``)；``archive_sha256`` = sha256(B 的 ``SHA256SUMS``)（沒有正式 archive
     時的替代值）；``candidate_round_id`` = sha256(``"pre-rc:" + run_id``) 前 32 個十六進位字元；``rc_tag``、``platform``、
-    ``run_id`` 照參數。B 不是退役形狀、``SHA256SUMS`` 與實際檔案不符、欄位格式不合都拋 ``HarnessError``。
+    ``run_id`` 照參數。B 不是退役形狀、manifest 不符合 release manifest schema、``SHA256SUMS`` 與實際檔案不符、
+    欄位格式不合都拋 ``HarnessError``。
     """
     bundle = Path(bundle_dir)
     manifest_raw = _read_regular(bundle / "release-manifest.json", "bundle manifest")
@@ -199,6 +220,7 @@ def pre_rc_context(
     if not isinstance(manifest, dict):
         raise HarnessError(_INCONSISTENT, "bundle manifest is not an object")
     _check_retired_shape(manifest)
+    _check_manifest_schema(manifest, Path(repo_root))
 
     sums_raw = _read_regular(bundle / "SHA256SUMS", "SHA256SUMS")
     _verify_sums(bundle, sums_raw)

@@ -17,7 +17,8 @@ usage() {
                            Stage 3 為退役形狀（manifest stage "3"、retirement 標記、daemon 只有 Rust launcher、
                            沒有 py/），不可與 --delegate-sentinel 併用；--dev 建置另帶 manifest dev_build: true
   --plan-only              只依 bundle_plan 規則表向 stdout 輸出規劃 JSON 後結束；不呼叫 cargo，
-                           也不建立或清除 --out（可搭配任何 --stage）
+                           也不建立或清除 --out（可搭配任何 --stage）；一般建包也先依同一張規則表檢查，
+                           不合法的組合（例如退役後的非 Stage 3 正式建包）exit 2，不呼叫 cargo、不寫 --out
   --release-bundle         建立正式候選 bundle，不編入 sw-cli/test-fakes，並將 PyYAML 納入隔離 runtime
                            須使用乾淨 Git 工作樹（含未追蹤檔案），否則 exit 3；--dev 允許開發中來源
   --delegate-sentinel      組成與 dev bundle 相同（扁平佈局於 --out 根目錄），僅將委派入口改為 P4 測試 sentinel
@@ -147,16 +148,21 @@ if [[ "$SENTINEL" -eq 1 && -n "$COM0COM_ZIP" ]]; then
   exit 2
 fi
 
-# --plan-only：只輸出 bundle_plan 規則表的結果。必須早於 Git 工作樹檢查、--out 所有權檢查與任何 cargo／rustc 呼叫，
-# 因此不建置、不建立也不清除 --out，且不要求乾淨工作樹；bundle-plan 的結束碼與 stdout／stderr 原樣傳出。
+# bundle_plan 規則表守門。必須早於 Git 工作樹檢查、--out 所有權檢查與任何 cargo／rustc 呼叫。
+# --plan-only：只輸出規則表的結果；不建置、不建立也不清除 --out，且不要求乾淨工作樹；bundle-plan 的結束碼與
+# stdout／stderr 原樣傳出。
+# 一般建包：同一張規則表也守門（例如退役 metadata 為 retired:true 時，「1A～2.4、非 dev」的正式建包以
+# HARNESS_RETIREMENT_INCONSISTENT 拒絕）；規劃 JSON 丟棄，所以成功時 stdout 仍只有最後的絕對目錄，
+# 失敗時以 bundle-plan 的結束碼退出（受控文字走 stderr），不寫 --out。
+plan_args=(retirement bundle-plan --stage "$STAGE")
+if [[ "$DEV" -eq 1 ]]; then
+  plan_args+=(--dev)
+fi
 if [[ "$PLAN_ONLY" -eq 1 ]]; then
-  plan_args=(retirement bundle-plan --stage "$STAGE")
-  if [[ "$DEV" -eq 1 ]]; then
-    plan_args+=(--dev)
-  fi
   cd "$REPO_ROOT"
   exec python3 -B -m tools.stage3 "${plan_args[@]}"
 fi
+(cd "$REPO_ROOT" && python3 -B -m tools.stage3 "${plan_args[@]}" > /dev/null) || exit $?
 
 # 正式候選以提交作為來源證據；開發 bundle 保留供先紅後綠測試使用。
 SOURCE_REVISION=""
