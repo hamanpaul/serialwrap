@@ -6532,6 +6532,34 @@ def test_frozen_manifest_supplies_execution_location(tmp_path: Path):
     assert via_manifest["b_cases"] == {fd.ROLLBACK_CASE: "PASS"}
     assert _DPR1_BB in via_manifest["not_in_segment"]["a"] and _DPR1_BB in via_manifest["not_in_segment"]["b"]
 
+
+@pytest.mark.parametrize("mode", ["frozen", "unfrozen"])
+def test_diff_l15_reports_exit_and_platform(tmp_path: Path, mode: str):
+    """編排者 2026-12-21 裁定第 7 點（DP-4／DP-7）：比較輸出帶 ``exit_item_id`` 與 ``platform``，取自比較器收到的
+    參數（凍結時取自 run manifest，與明確傳入同一處置表時相同）；未凍結的嚴格模式（沒有處置表）兩者皆為 ``None``。
+    ``assemble_exit`` 以這兩欄核對每段比較輸出屬於本出口。"""
+    m = _dpr1_manifest(tmp_path, freeze=mode == "frozen")
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    cases = _dpr1_cases(_DPR1_MANIFEST_CASES)
+    a_dir, b_dir = _dpr1_reports(tmp_path / "reports", table)
+    rules = _dpr1_rules(tmp_path)
+
+    via_manifest = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                            rules_path=rules, frozen_manifest=m, frozen_cases=cases)
+    if mode == "frozen":
+        assert via_manifest["disposition_sha256"] == table.sha256
+        assert (via_manifest["exit_item_id"], via_manifest["platform"]) == (fd.LINUX_L15, "linux")
+        explicit = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                            rules_path=rules, disposition=table, exit_id=fd.LINUX_L15, platform="linux",
+                            case_runners=_dpr1_module().runner_by_case(list(cases.values())))
+        assert (explicit["exit_item_id"], explicit["platform"]) == (fd.LINUX_L15, "linux")
+    else:
+        assert via_manifest["disposition_sha256"] is None
+        assert (via_manifest["exit_item_id"], via_manifest["platform"]) == (None, None)
+        strict = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                          rules_path=rules)
+        assert (strict["exit_item_id"], strict["platform"]) == (None, None)
+
 @pytest.mark.parametrize("defect", ["with_disposition", "with_exit_id", "with_location", "with_case_runners",
                                     "cases_without_manifest", "sha_mismatch"])
 def test_frozen_manifest_rejects_mixed_or_invalid_input(tmp_path: Path, defect: str):

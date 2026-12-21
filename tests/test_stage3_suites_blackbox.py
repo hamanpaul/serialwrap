@@ -1893,3 +1893,62 @@ def test_source_commit_build_requires_matching_revision(tmp_path, variant):
         assert any(problem in item for item in _problems(result, "b")), result["integrity_problems"]
         assert result["integrity"]["b"] is False
         assert _combine("PASS", "PASS", result)[0] != "PASS"
+
+
+_DPR12_A_REVISION = "a" * 40
+_FIXTURE_B_REVISION = "0" * 40  # fakes_ab_diff 的 release manifest 預設 git_revision
+
+
+@pytest.mark.parametrize("variant", ["a_side_matches_b", "a_side_matches_own_only", "b_manifest_missing"])
+def test_source_commit_build_compares_b_revision(tmp_path, variant):
+    """編排者 2026-12-21 裁定第 3 點（DP-12 原文）：某側有 ``source_commit_build`` 元件時，該元件所屬 dev bundle 的
+    ``git_revision`` 必須等於 **B** 側已核實 release manifest 的 ``git_revision``（不是本側自己的）；B 側沒有已核實的
+    release manifest → 判不符（``source commit mismatch: <case>``）。
+
+    T-41 只測 NA_A 單側（B 側 dev bundle 與 B 的 revision 比）。本測試以 FULL 案標
+    ``artifact_under_test={daemon: release, cli: source_commit_build}``（處置表只限制 daemon 的 source_commit_build
+    為 NA_A）讓 A 側也執行；A 側 release manifest 的 ``git_revision`` 與 B 不同：
+    A 的 dev bundle 等於 B → 通過；只等於 A 自己的 → 不符；B 側缺 release manifest → A 側不符。
+    """
+    mod = importlib.import_module("tools.stage3.disposition")
+    lock = fd.load_lock()
+    target = (fd.LINUX_L15, "linux", BB)
+    rows = fd.replace_row(fd.rows_for(lock), *target,
+                          artifact_under_test={"daemon": "release", "cli": "source_commit_build"})
+    path = tmp_path / "disposition.yaml"
+    fd.write(path, fd.document(rows))
+    table = mod.load_disposition(path, lock=lock)
+    assert fd.code_of(table.rows[target]) == fd.FULL
+    assert table.rows[target].source_built_components() == ("cli",)
+
+    plain = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a_run = fakes_ab_diff.write_run(a_dir, BB, side="a", runner="contract-blackbox", calls=[plain],
+                                    release_manifest_overrides={"git_revision": _DPR12_A_REVISION})
+    b_missing = ("source/release-manifest.json",) if variant == "b_manifest_missing" else ()
+    b_run = fakes_ab_diff.write_run(b_dir, BB, side="b", runner="contract-blackbox", calls=[plain], missing=b_missing)
+    assert _json(a_run / "source" / "release-manifest.json")["git_revision"] == _DPR12_A_REVISION
+    if b_missing:
+        assert not (b_run / "source" / "release-manifest.json").exists()
+    else:
+        assert _json(b_run / "source" / "release-manifest.json")["git_revision"] == _FIXTURE_B_REVISION
+    a_dev = _FIXTURE_B_REVISION if variant == "a_side_matches_b" else _DPR12_A_REVISION
+    fd.write_source_build(a_run, a_dev, component="cli")
+    fd.write_source_build(b_run, _FIXTURE_B_REVISION, component="cli")
+
+    result = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids={BB}, rules_path=RULES_PATH,
+                      disposition=table, exit_id=fd.LINUX_L15, platform="linux")
+
+    problem = f"source commit mismatch: {BB}"
+    if variant == "a_side_matches_b":
+        for side in ("a", "b"):
+            assert not any(problem in item for item in _problems(result, side)), result["integrity_problems"]
+        assert result["integrity"] == {"a": True, "b": True}, result["integrity_problems"]
+        assert _combine("PASS", "PASS", result)[:2] == ("PASS", None)
+        return
+    assert any(problem in item for item in _problems(result, "a")), result["integrity_problems"]
+    assert result["integrity"]["a"] is False
+    assert _combine("PASS", "PASS", result)[0] != "PASS"
+    if variant == "a_side_matches_own_only":
+        assert not any(problem in item for item in _problems(result, "b")), result["integrity_problems"]
+        assert result["integrity"]["b"] is True, result["integrity_problems"]

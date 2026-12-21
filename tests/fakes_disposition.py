@@ -384,6 +384,10 @@ def segment_diff(table: Any, exit_id: str, platform: str, location: str,
         "product_failures": [],
         "case_maps": [],
         "disposition_sha256": table.sha256,
+        # DP-4／DP-7／EL-6：比較器自帶本段的地點、出口與平台，組合時核對與外層宣告相同。
+        "execution_location": location,
+        "exit_item_id": exit_id,
+        "platform": platform,
     }
 
 
@@ -419,22 +423,26 @@ def segments_for(table: Any, exit_id: str, platform: str) -> list[dict[str, Any]
 
 
 def l1_results(*, revision: str = CANDIDATE_REVISION, sets: Mapping[str, str] | None = None,
-               nodes: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """一次 L1 執行的結果摘要：``git_revision`` 為該次 L1 的 commit；``sets``（集合 → verdict）、``nodes``（節點 → verdict）。
+               nodes: Mapping[str, str] | None = None, platform: str = "linux") -> dict[str, Any]:
+    """一次 L1 執行的結果摘要：``git_revision`` 為該次 L1 的 commit；``platform`` 為該次 L1 的平台；
+    ``sets``（集合 → verdict）、``nodes``（節點 → verdict）。
 
-    判定器收這種摘要的清單（可含不同 commit 的多次執行），只採 ``git_revision`` 等於 B 候選 commit 的那幾筆。
+    判定器收這種摘要的清單（可含不同 commit、不同平台的多次執行），只採 ``git_revision`` 等於 B 候選 commit、
+    且 ``platform`` 等於本出口平台的那幾筆（DP-7／S-K）。
     """
     return {
         "git_revision": revision,
+        "platform": platform,
         "source": "l1-results.json",
         "sets": dict(sets or {}),
         "nodes": dict(nodes or {}),
     }
 
 
-def l1_ok(nodes: Mapping[str, str] | None = None, *, revision: str = CANDIDATE_REVISION) -> dict[str, Any]:
+def l1_ok(nodes: Mapping[str, str] | None = None, *, revision: str = CANDIDATE_REVISION,
+          platform: str = "linux") -> dict[str, Any]:
     """預設資料中 NA_BOTH（``l1_set``）列的 L1 集合在同一候選上 PASS。"""
-    return l1_results(revision=revision, sets={WAL_L1_REF: "PASS"}, nodes=nodes)
+    return l1_results(revision=revision, sets={WAL_L1_REF: "PASS"}, nodes=nodes, platform=platform)
 
 
 # ---------------------------------------------------------------- source/source-build.json（S-G；生產端屬 D-PR3）
@@ -442,15 +450,18 @@ def l1_ok(nodes: Mapping[str, str] | None = None, *, revision: str = CANDIDATE_R
 SOURCE_BUILD_REL = "source/source-build.json"
 
 
-def write_source_build(run: Path, revision: str) -> Path:
-    """在 contract-blackbox run 目錄寫合成的 ``source/source-build.json``，並列入 envelope 的 ``source_files``（含 SHA）。"""
+def write_source_build(run: Path, revision: str, *, component: str = "daemon") -> Path:
+    """在 contract-blackbox run 目錄寫合成的 ``source/source-build.json``，並列入 envelope 的 ``source_files``（含 SHA）。
+
+    ``component``：dev bundle 所屬的受測元件（``daemon`` 或 ``cli``）。
+    """
     import fakes_ab_diff
 
     run = Path(run)
     document = {
         "schema_version": "stage3-source-build.v1",
         "bundles": [{
-            "component": "daemon",
+            "component": component,
             "manifest_path": "dev-bundle/release-manifest.json",
             "bundle_manifest_sha256": "c" * 64,
             "git_revision": revision,

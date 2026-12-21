@@ -2655,11 +2655,11 @@ def test_external_pre_release_blocks_pass(tmp_path):
 
 
 def test_external_post_release_reported_never_pass(tmp_path):
-    """T-14（DP-4、OD-125）：EXTERNAL ``post_release`` → 出口不以此列為條件；該列一律 ``EXTERNAL_PENDING``，任何情況都不是 PASS。
+    """T-14（DP-4、OD-125）：EXTERNAL ``post_release`` 列一律 ``EXTERNAL_PENDING``，任何情況都不是 PASS。
 
-    沒有外部證據與證據為 PASS 時，其餘列都解決 → 出口 PASS（不以此列為條件）。外部證據為 FAIL 時只核對該列仍為
-    ``EXTERNAL_PENDING``、不是 PASS；此時的出口判定不在本測試釘死（編排者 2026-12-21 裁定判 FAIL，
-    由 ``test_external_post_release_fail_evidence_fails_exit`` 釘住）。
+    各參數只核對列狀態；出口 verdict 依擁有者 2026-12-21 裁決的情況表，由
+    ``test_external_post_release_evidence_outcomes`` 逐列釘住（``none``／``passed`` 的出口 PASS 即該表的
+    ``no_evidence``／``valid_pass``，``failed`` 的出口 FAIL 即 ``valid_fail``）。
     """
     table = _external_table(tmp_path, "post_release")
     for label, evidence in {
@@ -2670,9 +2670,7 @@ def test_external_post_release_reported_never_pass(tmp_path):
         result = _windows(table, external_evidence=evidence)
         row = _exit_row(result, _DPR1_EXTERNAL)
         assert row["status"] == "EXTERNAL_PENDING", (label, row)
-        assert row["status"] != ab_verdict.PASS
-        if label != "failed":
-            assert result["verdict"] == ab_verdict.PASS, (label, result["notes"])
+        assert row["status"] != ab_verdict.PASS, label
 
 
 def test_external_post_release_fail_evidence_fails_exit(tmp_path):
@@ -3089,3 +3087,233 @@ def test_assemble_exit_segment_run_status(tmp_path, case):
         assert result["verdict"] != ab_verdict.PASS, notes
         assert result["verdict"] == ab_verdict.INCOMPLETE, notes
         assert any("segment run status invalid" in note for note in invalid_notes), notes
+
+
+# ---- D-PR1 第 4 輪：出口組合的 fail-closed 補強（s3 rulings 2026-12-21「D-PR1 出口組合的 fail-closed 補強」）
+
+_POST_FAIL = "external post_release evidence FAIL"
+_POST_LOCATION = "external post_release evidence location mismatch"
+_POST_INVALID = "external post_release evidence invalid"
+_POST_PREFIX = "external post_release evidence"
+
+
+def _post_release_evidence(variant: str) -> Any:
+    """擁有者 2026-12-21 裁決情況表各列的外部證據（``None``＝無證據）。"""
+    if variant == "no_evidence":
+        return None
+    if variant == "not_mapping":
+        return "FAIL"
+    result = "PASS" if variant in ("valid_pass", "location_mismatch_pass", "bundle_mismatch_pass", "bundle_not_hex") \
+        else "FAIL"
+    evidence = dict(_external_evidence(result)[_DPR1_EXTERNAL])
+    if variant.startswith("location_mismatch"):
+        evidence["execution_location"] = fd.DEFAULT_LOCATION
+    elif variant.startswith("bundle_mismatch"):
+        evidence["bundle_sha256"] = "c" * 64
+    elif variant == "extra_key":
+        evidence["executed_at"] = "2026-12-21T00:00:00+00:00"
+    elif variant == "missing_key":
+        del evidence["executor"]
+    elif variant == "executor_blank":
+        evidence["executor"] = "  "
+    elif variant == "result_lowercase":
+        evidence["result"] = "fail"
+    elif variant == "result_none":
+        evidence["result"] = None
+    elif variant == "bundle_not_hex":
+        evidence["bundle_sha256"] = "x" * 64
+    return evidence
+
+
+_POST_RELEASE_TABLE = [
+    ("no_evidence", "PASS", None),
+    ("valid_pass", "PASS", None),
+    ("valid_fail", "FAIL", _POST_FAIL),
+    ("location_mismatch_fail", "INCOMPLETE", _POST_LOCATION),
+    ("location_mismatch_pass", "PASS", _POST_LOCATION),
+    ("bundle_mismatch_fail", "INCOMPLETE", _POST_INVALID),
+    ("bundle_mismatch_pass", "INCOMPLETE", _POST_INVALID),
+    ("extra_key", "INCOMPLETE", _POST_INVALID),
+    ("missing_key", "INCOMPLETE", _POST_INVALID),
+    ("executor_blank", "INCOMPLETE", _POST_INVALID),
+    ("result_lowercase", "INCOMPLETE", _POST_INVALID),
+    ("result_none", "INCOMPLETE", _POST_INVALID),
+    ("bundle_not_hex", "INCOMPLETE", _POST_INVALID),
+    ("not_mapping", "INCOMPLETE", _POST_INVALID),
+]
+
+
+@pytest.mark.parametrize(("variant", "exit_verdict", "note"), [
+    pytest.param(variant, exit_verdict, note, id=variant) for variant, exit_verdict, note in _POST_RELEASE_TABLE
+])
+def test_external_post_release_evidence_outcomes(tmp_path, variant, exit_verdict, note):
+    """擁有者 2026-12-21 裁決（補充 DP-4／T-14／OD-125）：EXTERNAL ``post_release`` 外部證據的出口結果。
+
+    - 地點與 bundle 都相符的有效 FAIL → 出口 FAIL；
+    - 地點不符、bundle 不符、格式不合的 FAIL，或任何格式不合的證據 → 出口 INCOMPLETE，並留 note；
+    - 地點不符的 PASS → 只留 note，不擋出口；無證據、有效且地點相符的 PASS → 不擋出口；
+    - 任何情況下該列都是 ``EXTERNAL_PENDING``、永不 PASS。其餘列皆解決。
+    「有效」：鍵集合恰為四鍵、``result`` 為 PASS／FAIL、``executor`` 非空白、``bundle_sha256`` 為 64 碼小寫 hex
+    且等於 B release manifest SHA。
+    """
+    table = _external_table(tmp_path, "post_release")
+    evidence = _post_release_evidence(variant)
+    result = _windows(table, external_evidence=None if evidence is None else {_DPR1_EXTERNAL: evidence})
+    row = _exit_row(result, _DPR1_EXTERNAL)
+    assert row["status"] == "EXTERNAL_PENDING", row
+    assert row["status"] != ab_verdict.PASS
+    others = [item for item in result["rows"] if item["case_id"] != _DPR1_EXTERNAL]
+    assert others and all(item["resolved"] for item in others), [item for item in others if not item["resolved"]]
+    assert result["verdict"] == exit_verdict, result["notes"]
+    if exit_verdict == ab_verdict.FAIL:
+        assert result["reason_code"] is None
+    if exit_verdict == ab_verdict.INCOMPLETE:
+        assert any(str(item).startswith("unresolved rows: ") and _DPR1_EXTERNAL in str(item)
+                   for item in result["notes"]), result["notes"]
+    post_notes = _notes_with(result, _POST_PREFIX)
+    if note is None:
+        assert post_notes == [], result["notes"]
+    else:
+        assert post_notes and all(item.startswith(note) for item in post_notes), result["notes"]
+        assert all(_DPR1_EXTERNAL in item for item in post_notes), post_notes
+
+
+@pytest.mark.parametrize("key", ["unknown_case", "non_external_case"])
+def test_external_evidence_unknown_case_is_incomplete(tmp_path, key):
+    """編排者 2026-12-21 裁定第 8 點：``external_evidence`` 的鍵不在本出口的 EXTERNAL 列集合內（不在分母的案、或該案
+    在本出口不是 EXTERNAL）→ ``segment assembly: external evidence for non-EXTERNAL case: <case>``，出口 INCOMPLETE。
+
+    正向前提：同一出口只帶 EXTERNAL 列自己的有效證據時出口 PASS。
+    """
+    table = _external_table(tmp_path, "pre_release")
+    rows = fd.exit_rows(table, fd.WINDOWS_L15, "windows")
+    case_id = "no-such-case-in-exit" if key == "unknown_case" else fd.WAL_CASE
+    if key == "unknown_case":
+        assert case_id not in rows
+    else:
+        assert fd.code_of(rows[case_id]) != fd.EXTERNAL
+    baseline = _windows(table, external_evidence=_external_evidence())
+    assert baseline["verdict"] == ab_verdict.PASS, baseline["notes"]
+
+    evidence = {**_external_evidence(), case_id: dict(_external_evidence()[_DPR1_EXTERNAL])}
+    result = _windows(table, external_evidence=evidence)
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert f"segment assembly: external evidence for non-EXTERNAL case: {case_id}" in result["notes"], result["notes"]
+
+
+@pytest.mark.parametrize("defect", ["mismatch", "missing"])
+def test_segment_diff_location_must_match(tmp_path, defect):
+    """編排者 2026-12-21 裁定第 4 點（EL-6）：每段 ``diff`` 自帶的 ``execution_location`` 必須等於外層 segment 宣告的
+    地點；不相等或缺漏 → ``segment assembly: comparison output execution_location differs: <地點>``，出口 INCOMPLETE。"""
+    table = _dpr1_table(tmp_path)
+    assert _linux(table)["verdict"] == ab_verdict.PASS
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    assert local["diff"]["execution_location"] == fd.DEFAULT_LOCATION
+    if defect == "mismatch":
+        local["diff"]["execution_location"] = "EL-2"
+    else:
+        del local["diff"]["execution_location"]
+    result = _linux(table, segments=segments)
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert f"segment assembly: comparison output execution_location differs: {fd.DEFAULT_LOCATION}" \
+        in result["notes"], result["notes"]
+
+
+@pytest.mark.parametrize("defect", [
+    "exit_mismatch", "platform_mismatch", "missing_exit", "verdict_only_extra", "verdict_only_missing",
+    "na_not_granted",
+])
+def test_segment_diff_exit_and_exceptions_must_match(tmp_path, defect):
+    """編排者 2026-12-21 裁定第 7 點（DP-4／DP-7）：每段 ``diff`` 的 ``exit_item_id``、``platform`` 必須與本出口相同；
+    ``verdict_only_cases`` 必須恰等於處置表在本（出口, 平台）該段地點的 VERDICT_ONLY 案集合；``not_applicable`` 的
+    每一案必須是處置表在本出口授予 NA 的案。不符或缺漏 → 段組合問題，出口 INCOMPLETE。"""
+    table = _dpr1_table(tmp_path)
+    assert _linux(table)["verdict"] == ab_verdict.PASS
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    vo_here = sorted(case_id for case_id, row in fd.exit_rows(table, fd.LINUX_L15, "linux").items()
+                     if fd.code_of(row) == fd.VERDICT_ONLY and fd.row_location(row) == fd.DEFAULT_LOCATION)
+    assert vo_here and diff["verdict_only_cases"] == vo_here
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", _DPR1_BB)]) == fd.FULL
+    vo_note = f"segment assembly: comparison output verdict_only_cases differ from the disposition table: " \
+              f"{fd.DEFAULT_LOCATION}"
+    expected = {
+        "exit_mismatch": f"segment assembly: comparison output exit_item_id differs: {fd.DEFAULT_LOCATION}",
+        "platform_mismatch": f"segment assembly: comparison output platform differs: {fd.DEFAULT_LOCATION}",
+        "missing_exit": f"segment assembly: comparison output exit_item_id differs: {fd.DEFAULT_LOCATION}",
+        "verdict_only_extra": vo_note,
+        "verdict_only_missing": vo_note,
+        "na_not_granted": f"segment assembly: not-applicable record does not match disposition: a {_DPR1_BB}",
+    }[defect]
+    if defect == "exit_mismatch":
+        diff["exit_item_id"] = fd.WINDOWS_L15
+    elif defect == "platform_mismatch":
+        diff["platform"] = "windows"
+    elif defect == "missing_exit":
+        del diff["exit_item_id"]
+    elif defect == "verdict_only_extra":
+        diff["verdict_only_cases"] = sorted([*vo_here, _DPR1_BB])
+    elif defect == "verdict_only_missing":
+        diff["verdict_only_cases"] = vo_here[1:]
+    else:
+        # FULL 案在 A 側改記 NA（A 側逐案結果拿掉）：處置表沒有在本出口授予它 NA。
+        del diff["a_cases"][_DPR1_BB]
+        diff["not_applicable"]["a"][_DPR1_BB] = fd.NA_A
+    result = _linux(table, segments=segments)
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert expected in result["notes"], result["notes"]
+
+
+def test_a02_unproven_blocks_even_on_post_release(tmp_path):
+    """編排者 2026-12-21 裁定第 5 點（DP-11）：``a02_extra_nodes`` 未證明時一律擋出口（INCOMPLETE），
+    EXTERNAL ``post_release`` 列也一樣，與外部證據的「不擋」無關。
+
+    現行處置檔沒有帶 ``a02_extra_nodes`` 的 EXTERNAL 列，以合成處置列建構。正向前提：同一候選、同一平台的 L1 結果中
+    該節點 PASS → 出口 PASS。
+    """
+    node = fd.ROLLBACK_EXTRA_NODE
+    target = (fd.WINDOWS_L15, "windows", _DPR1_EXTERNAL)
+    table = _dpr1_table(tmp_path, {target: {
+        **fd.external_fields(mode="post_release", location="bench-windows"), "a02_extra_nodes": [node],
+    }})
+    assert fd.field(table.rows[target], "a02_extra_nodes") == (node,)
+
+    proven = _windows(table, l1_results=[fd.l1_results(platform="windows", nodes={node: "PASS"})])
+    assert proven["verdict"] == ab_verdict.PASS, proven["notes"]
+    assert not any(f"a02 coverage unproven: {node}" in str(item) for item in proven["notes"])
+
+    result = _windows(table)
+    row = _exit_row(result, _DPR1_EXTERNAL)
+    assert row["status"] == "EXTERNAL_PENDING", row
+    assert row["resolved"] is False
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert f"a02 coverage unproven: {node}" in result["notes"], result["notes"]
+    assert any(str(item).startswith("unresolved rows: ") and _DPR1_EXTERNAL in str(item)
+               for item in result["notes"]), result["notes"]
+
+
+@pytest.mark.parametrize("platform", ["same_platform", "other_platform", "missing_platform"])
+def test_l1_results_filtered_by_platform(tmp_path, platform):
+    """編排者 2026-12-21 裁定第 6 點（DP-7／S-K）：``l1_results`` 每項必須帶 ``platform`` 且等於本出口平台才採；
+    缺 ``platform``、平台不同 → 不採（＝該證據不存在），依賴它的 NA_BOTH 列與 a02 節點不解決、出口 INCOMPLETE。"""
+    node = fd.ROLLBACK_EXTRA_NODE
+    triple = (fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)
+    table = _dpr1_table(tmp_path, {triple: {"a02_extra_nodes": [node]}})
+    item = fd.l1_ok({node: "PASS"}, platform="windows" if platform == "other_platform" else "linux")
+    if platform == "missing_platform":
+        del item["platform"]
+    result = _linux(table, l1_results=[item])
+    wal = _exit_row(result, fd.WAL_CASE)
+    rollback = _exit_row(result, fd.ROLLBACK_CASE)
+    if platform == "same_platform":
+        assert result["verdict"] == ab_verdict.PASS, result["notes"]
+        assert wal["status"] == "na_resolved" and rollback["resolved"] is True
+        return
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert wal["status"] == "na_unresolved" and wal["resolved"] is False, wal
+    assert rollback["resolved"] is False, rollback
+    assert f"a02 coverage unproven: {node}" in result["notes"], result["notes"]
+    assert any(str(note).startswith(f"na_both alternative coverage unproven: {fd.WAL_CASE}")
+               for note in result["notes"]), result["notes"]
