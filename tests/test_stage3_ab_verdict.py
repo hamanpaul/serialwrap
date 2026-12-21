@@ -2658,7 +2658,8 @@ def test_external_post_release_reported_never_pass(tmp_path):
     """T-14（DP-4、OD-125）：EXTERNAL ``post_release`` → 出口不以此列為條件；該列一律 ``EXTERNAL_PENDING``，任何情況都不是 PASS。
 
     沒有外部證據與證據為 PASS 時，其餘列都解決 → 出口 PASS（不以此列為條件）。外部證據為 FAIL 時只核對該列仍為
-    ``EXTERNAL_PENDING``、不是 PASS；設計未規定此時的出口判定，不在本測試釘死（列入 SPEC-GAP 交編排者）。
+    ``EXTERNAL_PENDING``、不是 PASS；此時的出口判定不在本測試釘死（編排者 2026-12-21 裁定判 FAIL，
+    由 ``test_external_post_release_fail_evidence_fails_exit`` 釘住）。
     """
     table = _external_table(tmp_path, "post_release")
     for label, evidence in {
@@ -2672,6 +2673,22 @@ def test_external_post_release_reported_never_pass(tmp_path):
         assert row["status"] != ab_verdict.PASS
         if label != "failed":
             assert result["verdict"] == ab_verdict.PASS, (label, result["notes"])
+
+
+def test_external_post_release_fail_evidence_fails_exit(tmp_path):
+    """編排者裁定（2026-12-21 第 2 點）：EXTERNAL ``post_release`` 出現有效的 FAIL 證據（地點與 bundle SHA 都相符）時，
+    出口判 FAIL（事故不能因延後收證而消失，fail closed）；該列仍為 ``EXTERNAL_PENDING``、原因碼為 ``None``。
+
+    對照：同一列的證據為 PASS 時出口 PASS（不以此列為條件）。
+    """
+    table = _external_table(tmp_path, "post_release")
+    failed = _windows(table, external_evidence=_external_evidence("FAIL"))
+    assert (failed["verdict"], failed["reason_code"]) == (ab_verdict.FAIL, None), failed["notes"]
+    assert _exit_row(failed, _DPR1_EXTERNAL)["status"] == "EXTERNAL_PENDING"
+    assert any("external post_release evidence FAIL" in str(note) for note in failed["notes"]), failed["notes"]
+
+    passed = _windows(table, external_evidence=_external_evidence("PASS"))
+    assert passed["verdict"] == ab_verdict.PASS, passed["notes"]
 
 
 def test_na_a_b_side_skip_does_not_resolve_row(tmp_path):

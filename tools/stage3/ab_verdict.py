@@ -1807,7 +1807,7 @@ def assemble_exit(
             if row.external_mode == "post_release":
                 blocks = False
                 if note and note.startswith("external post_release evidence FAIL"):
-                    # 設計未定此情況的出口判定（SPEC-GAP）；已知的外部 FAIL 不得被隱藏，出口判 FAIL。
+                    # 編排者裁定（2026-12-21）：已知的外部 FAIL 不得因延後收證而被隱藏，出口判 FAIL（fail closed）。
                     external_fail = True
             elif status == FAIL:
                 external_fail = True
