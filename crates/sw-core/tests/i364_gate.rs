@@ -30,6 +30,7 @@ use sw_core::session_core::{PtyInfo, SessionRequest};
 use sw_pal::fakes::console::{FakeConsoleFactory, FakeConsoleRef, FakeIo};
 use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::traits::Clock;
+use sw_proto::pycompat::iso_utc_now;
 use sw_proto::pyjson::{loads, PyDict, PyValue};
 
 const READY_PROMPT: &str = "root@t:/# ";
@@ -317,8 +318,11 @@ fn assert_waiting(h: &ActorRig, id: &str, what: &str) {
 }
 
 /// 「BUSY」（R6 的結束形狀）：status=error、error_code=SESSION_BUSY、detail={"reason":"human_line_in_flight"}、
-/// started_at=null、done_at 已設、零 TX、不寫完成 META（只允許 command_human_arbitration）。
-fn assert_busy(h: &ActorRig, id: &str, what: &str) -> PyDict {
+/// started_at=null、done_at 為到期時刻、零 TX、不寫完成 META（只允許 command_human_arbitration）。
+///
+/// `deadline` 為 R6 的到期時刻（單調 ns）；呼叫端都在時鐘恰好推到 `deadline` 時斷言，期望的 done_at 取同一個受控
+/// 時鐘在該時刻的 wall 時間（`FakeClock::wall_unix_us`，隨 `advance` 推進），以 `iso_utc_now` 格式化。
+fn assert_busy(h: &ActorRig, id: &str, what: &str, deadline: u64) -> PyDict {
     let record = h.wait_done(id);
     assert_eq!(record.get("status"), Some(&PyValue::from("error")), "{what}：{record:?}");
     assert_eq!(record.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{what}：{record:?}");
@@ -326,7 +330,13 @@ fn assert_busy(h: &ActorRig, id: &str, what: &str) -> PyDict {
     detail.insert("reason", PyValue::from("human_line_in_flight"));
     assert_eq!(record.get("detail"), Some(&PyValue::Dict(detail)), "{what}：{record:?}");
     assert!(is_null(record.get("started_at")), "{what}：started_at 應為 null：{record:?}");
-    assert!(!is_null(record.get("done_at")), "{what}：done_at 應已設定：{record:?}");
+    assert_eq!(h.clock.mono_ns(), deadline, "{what}：BUSY 須在時鐘恰為到期時刻時斷言");
+    let expected_done_at = iso_utc_now(h.clock.wall_unix_us());
+    assert_eq!(
+        record.get("done_at"),
+        Some(&PyValue::from(expected_done_at.as_str())),
+        "{what}：done_at 須精確等於到期時刻（R6）：{record:?}"
+    );
     assert!(cmd_tx_rows(h, id).is_empty(), "{what}：BUSY 命令零 TX");
     let other: Vec<String> = meta_events_of(h, id)
         .into_iter()
@@ -587,7 +597,7 @@ fn i364_gate_expiry_session_busy() {
     advance_to(h, th + w - 1);
     assert_waiting(h, &id, "th+W−1 ns");
     advance_to(h, th + w);
-    assert_busy(h, &id, "th+W");
+    assert_busy(h, &id, "th+W", th + w);
     let meta = wait_arbitration(h, &id, "expired");
     assert_eq!(meta.get("human_client_id"), Some(&PyValue::from(HUMAN)), "{meta:?}");
 }
@@ -604,7 +614,7 @@ fn i364_gate_timer_resets_on_human_tx() {
     advance_to(h, th + 2 * w - 2);
     assert_waiting(h, &id, "th+2W−2 ns");
     advance_to(h, th + 2 * w - 1);
-    assert_busy(h, &id, "th+2W−1 ns");
+    assert_busy(h, &id, "th+2W−1 ns", th + 2 * w - 1);
     wait_arbitration(h, &id, "expired");
 }
 
@@ -624,7 +634,7 @@ fn i364_gate_total_cap_cmax() {
     advance_to(h, cap - 1);
     assert_waiting(h, &id, "th+1 ms+Cmax−1 ns");
     advance_to(h, cap);
-    assert_busy(h, &id, "th+1 ms+Cmax");
+    assert_busy(h, &id, "th+1 ms+Cmax", cap);
     wait_arbitration(h, &id, "expired");
     while key_at <= th + 63 * SEC {
         advance_to(h, key_at);
@@ -644,7 +654,7 @@ fn i364_gate_timer_ignores_rx_log() {
     noise.advance_to(h, th + w - 1);
     assert_waiting(h, &id, "th+W−1 ns");
     noise.advance_to(h, th + w);
-    assert_busy(h, &id, "th+W（持續 log）");
+    assert_busy(h, &id, "th+W（持續 log）", th + w);
     wait_arbitration(h, &id, "expired");
 }
 
@@ -674,17 +684,27 @@ fn i364_gate_wait_excluded_from_exec_timeout() {
     }
     assert!(started, "human prompt 後 900 ms 內命令應已開始");
     wait_agent_tx(h, &id);
+    // TX 在目前時刻寫出；執行期限從 TX 起算 timeout_s=0.2（OpRunner 於 TX 後取時鐘計算，只可能更晚）。
+    let t_tx = h.clock.mono_ns();
     advance_tick(h, Duration::from_millis(100));
     let t_r = h.clock.mono_ns();
-    h.inject_rx_reader_processed(R);
-    // 受控時鐘一次跳過 0.2 s 執行期限時，OpRunner 會先走逾時救援（與閘門無關的測試台時序）；故先以 10 ms
-    // 小步推進到 R 後 50 ms（仍在期限內），等完成判定發生，再推進到 R 後 900 ms 斷言。
-    for step in 1..=5u64 {
-        advance_to(h, t_r + step * 10 * MS);
-    }
-    h.wait_for("命令在執行期限內完成", |h| {
-        h.command_get(&id).get("status") != Some(&PyValue::from("running"))
+    // 時序（審查 F05）：
+    // - 先掛「判定器已採用」觀察點，再發布 R；把時鐘推到執行期限前 1 ns（R 後 100 ms−1 ns），讓判定器在期限內
+    //   的任何時刻採用 R：產品 Q=0 時在 R 當下採用，issue 363 恢復靜置觀察期（公式 Q 小於 100 ms）時在 R+Q 採用，
+    //   兩者都不被本測試鎖死。
+    // - 等的是判定器的採用事件（觀察點不改變判定，只在採用後通知），不是命令終態；命令終態只在推進到 R 後
+    //   900 ms 之後才斷言。
+    // - 必須在越過執行期限前取得這個事件：FakeClock 一次跳過期限時，若判定器執行緒尚未讀到 R，採用前的期限
+    //   重驗會改走逾時路徑，結果取決於測試台執行緒排程而非產品行為。
+    let (accepted, resume) = pause_on_snapshot_accepted(&h.rx, |snapshot| {
+        snapshot.text.contains("X\r\nroot@t:/# ")
     });
+    h.inject_rx_reader_processed(R);
+    advance_to(h, t_tx + 200 * MS - 1);
+    accepted
+        .recv_timeout(Duration::from_secs(5))
+        .expect("完成判定器應在執行期限內採用含 R 的 snapshot");
+    resume.send(()).expect("釋放已採用的 snapshot");
     advance_to(h, t_r + 900 * MS);
     let record = h.wait_done(&id);
     assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
@@ -1024,7 +1044,7 @@ fn i364_unknown_tx_outcome_fail_closed() {
     advance_to(h, th + w - 1);
     assert_waiting(h, &id, "th+W−1 ns");
     advance_to(h, th + w);
-    assert_busy(h, &id, "th+W");
+    assert_busy(h, &id, "th+W", th + w);
     wait_arbitration(h, &id, "expired");
 }
 
@@ -1067,8 +1087,8 @@ fn i364_background_and_expect_reboot_gated() {
     assert_waiting(h, &bg, "background：th+W−1 ns");
     assert_waiting(h, &reboot, "expect_reboot：th+W−1 ns");
     advance_to(h, th + w);
-    assert_busy(h, &bg, "background：th+W");
-    assert_busy(h, &reboot, "expect_reboot：th+W");
+    assert_busy(h, &bg, "background：th+W", th + w);
+    assert_busy(h, &reboot, "expect_reboot：th+W", th + w);
     wait_arbitration(h, &bg, "expired");
     wait_arbitration(h, &reboot, "expired");
 }
@@ -1232,3 +1252,240 @@ fn i364_pending_human_settles_on_glued_prompt() {
     assert_no_arbitration(h, &id, "human 行已結案後提交的命令");
 }
 
+
+// ---------------------------------------------------------------------------
+// 審查修正輪（F01～F05）新增列
+// ---------------------------------------------------------------------------
+
+/// G30（F01）：prompt 樣式行之後同批還有未完成的尾行時，它不是「後面只有完整行」的中間候選（R2），閘門不得打開。
+///
+/// 後半段成立的原因：th+300 ms 的 `\r\n` 把尾行補完後，`root@t:/# log` 成了後面只有完整行的中間候選，閘門因此打開；
+/// 這與 G22 同屬已知限制（human 輸出中途的 prompt 樣式行會讓閘門提早打開）。
+#[test]
+fn i364_gate_ignores_prompt_before_incomplete_tail() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"cat log.txt\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"cat log.txt\r\nroot@t:/# log\r\nincomplete");
+    advance_to(h, th + 299 * MS);
+    assert_waiting(h, &id, "th+299 ms（prompt 樣式行之後仍有未完成的尾行）");
+    advance_to(h, th + 300 * MS);
+    h.inject_rx_reader_processed(b"\r\n");
+    advance_to(h, th + 300 * MS + 900 * MS);
+    wait_agent_tx(h, &id);
+}
+
+/// G31（F01 的 R8 路徑）：BC-22 pending_human 與 human 行結案用同一個候選判定；prompt 樣式行之後同批還有未完成的
+/// 尾行時不得結清 pending_human，尾行補完後才結清。
+#[test]
+fn i364_pending_human_not_settled_by_prompt_before_incomplete_tail() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo H\r");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"root@t:/# log\r\nincomplete");
+    advance_to(h, th + 299 * MS);
+    let _ = h.get_state();
+    assert!(
+        h.rx.human_tx_state().pending_human,
+        "prompt 樣式行之後仍有未完成的尾行時 pending_human 不得結清：{:?}",
+        h.rx.human_tx_state()
+    );
+    advance_to(h, th + 300 * MS);
+    h.inject_rx_reader_processed(b"\r\n");
+    advance_to(h, th + 300 * MS + 900 * MS);
+    let _ = h.get_state();
+    assert!(
+        !h.rx.human_tx_state().pending_human,
+        "尾行補完後 pending_human 應已結清：{:?}",
+        h.rx.human_tx_state()
+    );
+}
+
+/// G32 共同前段：agent 開 1 s interactive lease（soft preempt human），human 的 `sleep 2\r` 依現行規則進
+/// DeferredBuffer；在 lease 期限前把 `cmds` 依序送進 mailbox，第一筆的 dispatch 先暫停，等時鐘越過 lease 期限才放行。
+/// 第一筆出列時的 execute-time refresh 惰性結束過期 lease、建立回放 hold，命令停放（`replay_parked`，審查 F02 的路徑）；
+/// 之後的命令因回放 hold 占用前景槽而留在佇列。回放 `sleep 2\r` 開啟 human 行（R1）。
+///
+/// 回傳（回放 TX 完成的時刻，各命令的 cmd_id）；回傳前已確認 actor 處理完回放的 `HumanTxCompleted`。
+fn parked_behind_replay(g: &GateRig, cmds: &[&str]) -> (u64, Vec<String>) {
+    let h = &g.h;
+    let opened = h.request(SessionRequest::InteractiveOpen {
+        owner: "agent:a".into(),
+        timeout_s: 1.0,
+        command: String::new(),
+        allow_attached: false,
+    });
+    assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "agent lease：{opened:?}");
+    assert_eq!(opened.get("soft_preempted"), Some(&PyValue::Bool(true)), "agent lease：{opened:?}");
+    g.console.push_input(b"sleep 2\r");
+    h.wait_for("hub 已取走 human 輸入且 actor 已處理", |h| {
+        g.console.input_pending() == 0 && h.data_backlog() == 0
+    });
+    let _ = h.get_state();
+    assert_eq!(tx_count(h, b"sleep 2\r"), 0, "agent lease 期間 human 輸入進 DeferredBuffer，不得直接送出");
+    let replays_before = h.actor_probe().human_tx_completed_handled();
+
+    let pause = h.pause_before_event("Request");
+    let mut replies = Vec::new();
+    for (index, cmd) in cmds.iter().enumerate() {
+        let mut req = agent_submit(cmd);
+        req.timeout_s = 2.0;
+        replies.push(h.request_async(SessionRequest::Submit(req)));
+        if index == 0 {
+            pause
+                .entered
+                .recv_timeout(Duration::from_secs(5))
+                .expect("第一筆提交的 dispatch 應已暫停");
+        }
+    }
+    // lease 期限（open 後 1 s）已過，但 actor 尚未處理 LeaseExpiry／Tick：第一筆出列時才惰性結束 lease。
+    h.clock.advance(Duration::from_millis(1500));
+    pause.resume.send(()).expect("放行第一筆提交");
+    let ids: Vec<String> = replies
+        .into_iter()
+        .map(|reply| {
+            let resp = reply
+                .recv_timeout(Duration::from_secs(5))
+                .expect("submit 應回覆")
+                .expect("submit 不應穿越例外");
+            assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+            resp.get("cmd_id")
+                .and_then(PyValue::as_str)
+                .expect("cmd_id")
+                .to_string()
+        })
+        .collect();
+    wait_tx(h, b"sleep 2\r");
+    let t_replay = h.clock.mono_ns();
+    h.wait_for("actor 已處理回放的 HumanTxCompleted", |h| {
+        h.actor_probe().human_tx_completed_handled() > replays_before
+    });
+    (t_replay, ids)
+}
+
+/// G32（F02）：停放在回放 hold 後的命令，回放結束時若 replay 已開啟 human 行，必須重新受閘門管理：等待中
+/// （accepted、started_at=null、零 TX），開閘後依既有佇列排序送出；human 行一直沒有 prompt 時依 R6 到期為 BUSY。
+#[test]
+fn i364_replay_parked_commands_stay_gated_in_order() {
+    // 開閘：A、B 都等到 prompt 之後才送出，A 的 TX 早於 B 的 TX。
+    {
+        let g = gate_rig();
+        let h = &g.h;
+        let (t_replay, ids) = parked_behind_replay(&g, &["printf A", "printf B"]);
+        let (a, b) = (ids[0].clone(), ids[1].clone());
+        h.inject_rx_reader_processed(b"sleep 2\r\n");
+        advance_tick(h, Duration::from_millis(1));
+        assert_waiting(h, &a, "A：回放送出後、prompt 發布前");
+        assert_waiting(h, &b, "B：回放送出後、prompt 發布前");
+        advance_to(h, t_replay + 2 * SEC - 1);
+        assert_waiting(h, &a, "A：prompt 發布前 1 ns");
+        assert_waiting(h, &b, "B：prompt 發布前 1 ns");
+        advance_to(h, t_replay + 2 * SEC);
+        h.inject_rx_reader_processed(READY_PROMPT.as_bytes());
+        advance_to(h, t_replay + 2 * SEC + 900 * MS);
+        let a_seq = wait_agent_tx(h, &a);
+        assert!(!agent_sent(h, &b), "B 不得先於 A 送出");
+        let record = reply_and_finish(h, &a, b"printf A\r\nA\r\nroot@t:/# ");
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "A：{record:?}");
+        let b_seq = wait_agent_tx(h, &b);
+        assert!(a_seq < b_seq, "A 的 TX 應早於 B：A={a_seq} B={b_seq}");
+        let record = reply_and_finish(h, &b, b"printf B\r\nB\r\nroot@t:/# ");
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "B：{record:?}");
+        wait_arbitration(h, &a, "opened");
+        wait_arbitration(h, &b, "opened");
+    }
+    // 到期：human 行一直沒有 prompt，停放過的命令依 R6 在到期時刻（最後一次 human TX＝回放 TX ＋W）成為 BUSY。
+    {
+        let g = gate_rig();
+        let h = &g.h;
+        let (t_replay, ids) = parked_behind_replay(&g, &["printf A"]);
+        let a = ids[0].clone();
+        h.inject_rx_reader_processed(b"sleep 2\r\n");
+        let w = W.as_nanos() as u64;
+        advance_to(h, t_replay + w - 1);
+        assert_waiting(h, &a, "A：到期前 1 ns");
+        advance_to(h, t_replay + w);
+        assert_busy(h, &a, "A：到期當下", t_replay + w);
+        wait_arbitration(h, &a, "expired");
+    }
+}
+
+/// 同步兩次（第二次請求被取出前，actor 已在迴圈開頭記下第一次請求處理後的計時器清單），回傳
+/// （目前排定的 `HumanGateExpiry` 筆數，累計已分派的 `HumanGateExpiry` 次數）。觀察點只在 test-fakes 下存在。
+fn human_gate_timers(h: &ActorRig) -> (usize, usize) {
+    let _ = h.get_state();
+    let _ = h.get_state();
+    let probe = h.actor_probe();
+    (
+        probe.human_gate_timers_scheduled(),
+        probe.entries("HumanGateExpiry").len(),
+    )
+}
+
+/// G33（F03）：到期計時器只在有命令等待時存在，且同時只有一個（R9 零成本路徑）。human TX 延後期限時取代舊的
+/// 計時器；最後一筆等待結束後撤銷實際的計時事件，越過原本的 W 與 Cmax 邊界都不得再分派。
+#[test]
+fn i364_gate_timer_lifecycle() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"sleep 1\r");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"sleep 1\r\n");
+    let id = submit(h, "printf X");
+    let first_blocked = th + MS;
+    // (a) human 再送三次單鍵，每次都把期限延後到該次 TX＋W。
+    for k in 1..=3u64 {
+        advance_to(h, th + k * SEC);
+        g.human(b"j");
+    }
+    assert_waiting(h, &id, "三次單鍵之後");
+    let (scheduled, fired) = human_gate_timers(h);
+    assert_eq!(scheduled, 1, "延後期限時應取代舊的計時器，排定的 HumanGateExpiry 恰為 1 個");
+    assert_eq!(fired, 0, "期限未到不得分派 HumanGateExpiry");
+
+    // (b) 取消唯一的等待命令，再以 prompt 結清 human 行。
+    let canceled = h.op_ctx_for_test().registry.cancel(&id, "wall-rig");
+    assert_eq!(canceled.get("ok"), Some(&PyValue::Bool(true)), "{canceled:?}");
+    let resp = h.request(SessionRequest::CancelQueued { cmd_id: id.clone() });
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    wait_arbitration(h, &id, "canceled");
+    h.inject_rx_reader_processed(READY_PROMPT.as_bytes());
+    advance_to(h, th + W.as_nanos() as u64 + MS);
+    assert_eq!(
+        human_gate_timers(h),
+        (0, 0),
+        "越過原本的 W 邊界 1 ms：不得分派 HumanGateExpiry，排定數為 0"
+    );
+    advance_to(h, first_blocked + CMAX.as_nanos() as u64 + MS);
+    assert_eq!(
+        human_gate_timers(h),
+        (0, 0),
+        "越過 Cmax 邊界 1 ms：不得分派 HumanGateExpiry，排定數為 0"
+    );
+}
+
+/// G35（F01 修法的守門列，R2「同一個候選不得結掉兩條」）：一次 TX 開啟 2 條 human 行；跨批補完的 prompt 候選
+/// （`root@t:/` ＋ `# echo 2\r\n`）只結掉 1 條，第 2 條要等尾端候選。G01～G29 沒有等價的列（G12 的兩個 prompt
+/// 各在一批內完整出現，沒有跨批補完的候選）。
+#[test]
+fn i364_split_candidate_closes_single_line() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo 1\recho 2\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"echo 1\r\n1\r\nroot@t:/");
+    advance_to(h, th + 100 * MS);
+    h.inject_rx_reader_processed(b"# echo 2\r\n2\r\n");
+    advance_to(h, th + 599 * MS);
+    assert_waiting(h, &id, "th+599 ms（跨批補完的候選只結掉一條）");
+    advance_to(h, th + 600 * MS);
+    h.inject_rx_reader_processed(READY_PROMPT.as_bytes());
+    advance_to(h, th + 600 * MS + 900 * MS);
+    wait_agent_tx(h, &id);
+}
