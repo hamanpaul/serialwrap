@@ -1526,20 +1526,27 @@ NA_RESOLVED = "na_resolved"
 NA_UNRESOLVED = "na_unresolved"
 EXTERNAL_PENDING = "EXTERNAL_PENDING"
 UNRESOLVED = "unresolved"
+# ``external_evidence`` 沒有該案的鍵（與鍵存在但值不合格式區分：後者是格式不合的證據）。
+_NO_EXTERNAL_EVIDENCE = object()
 
 
 def _l15_exit(exit_id: str) -> bool:
     return exit_id.startswith("S3-L15-")
 
 
-def _l1_verdicts(l1_results: Any, candidate: str | None, kind: str, key: str) -> list[tuple[str, str]]:
-    """DP-4、DP-11：同一候選（``git_revision`` 等於 B 候選 commit）的 L1 結果中，``kind``（sets／nodes）``key`` 的
-    （verdict, 來源）清單；別的 commit 的結果不採。"""
+def _l1_verdicts(l1_results: Any, candidate: str | None, platform: str, kind: str, key: str) -> list[tuple[str, str]]:
+    """DP-4、DP-7／S-K、DP-11：同一候選（``git_revision`` 等於 B 候選 commit）且同一平台（``platform`` 等於本出口平台）
+    的 L1 結果中，``kind``（sets／nodes）``key`` 的（verdict, 來源）清單；別的 commit、別的平台、缺 ``platform`` 或
+    不是映射的項目一律不採（不採＝該證據不存在）。"""
     found: list[tuple[str, str]] = []
     if candidate is None or not isinstance(l1_results, list):
         return found
     for index, item in enumerate(l1_results):
-        if not isinstance(item, Mapping) or item.get("git_revision") != candidate:
+        if (
+            not isinstance(item, Mapping)
+            or item.get("git_revision") != candidate
+            or item.get("platform") != platform
+        ):
             continue
         values = item.get(kind)
         if not isinstance(values, Mapping) or key not in values:
@@ -1557,33 +1564,58 @@ def _all_pass(verdicts: list[tuple[str, str]]) -> bool:
     return bool(verdicts) and all(verdict == PASS for verdict, _source in verdicts)
 
 
-def _external_status(row: Any, evidence: Any, b_manifest: str | None) -> tuple[str, bool, str | None]:
-    """DP-4、EL-5：EXTERNAL 列的（狀態, 已解決, note）。``post_release`` 永遠 ``EXTERNAL_PENDING``、永遠不是 PASS。"""
+def _external_status(row: Any, evidence: Any, b_manifest: str | None) -> tuple[str, bool, bool, bool, str | None]:
+    """DP-4、EL-5：EXTERNAL 列的（狀態, 已解決, 擋出口, 觸發出口 FAIL, note）。
+
+    ``evidence`` 為 ``_NO_EXTERNAL_EVIDENCE`` 表示沒有證據；鍵存在但值不合格式（含 ``None``）是格式不合的證據。
+    「有效」：映射、鍵集合恰為 ``{execution_location, bundle_sha256, result, executor}``、``result`` 為 PASS／FAIL、
+    ``executor`` 為非空白字串、``bundle_sha256`` 為 64 碼小寫 hex 且等於 B release manifest SHA。
+
+    - ``pre_release``：無證據、無效、地點不符 → 不解決並擋出口；有效且地點相符的 FAIL → FAIL（觸發出口 FAIL）；
+      有效且地點相符的 PASS → 解決。
+    - ``post_release``（擁有者 2026-12-21 裁決）：列永遠 ``EXTERNAL_PENDING``、永遠不是 PASS。無證據、有效且地點相符的
+      PASS → 不擋；有效且地點相符的 FAIL → 觸發出口 FAIL；地點不符的 PASS → 只留 note；地點不符的 FAIL、任何無效
+      證據 → 擋出口（INCOMPLETE）並留 note。
+    """
+    present = evidence is not _NO_EXTERNAL_EVIDENCE
+    bundle = evidence.get("bundle_sha256") if isinstance(evidence, Mapping) else None
     valid = (
         isinstance(evidence, Mapping)
         and set(evidence) == _EXTERNAL_EVIDENCE_KEYS
         and evidence.get("result") in (PASS, FAIL)
         and isinstance(evidence.get("executor"), str) and bool(evidence.get("executor").strip())
+        and isinstance(bundle, str) and _SHA256_TEXT_RE.fullmatch(bundle) is not None
         and b_manifest is not None
-        and evidence.get("bundle_sha256") == b_manifest
+        and bundle == b_manifest
     )
     location_ok = valid and evidence.get("execution_location") == row.location
+    failed = valid and evidence.get("result") == FAIL
+    location_note = (
+        f"{row.case_id} recorded {evidence.get('execution_location')!r}, registered {row.location}"
+        if valid else row.case_id
+    )
     if row.external_mode == "post_release":
-        if location_ok and evidence.get("result") == FAIL:
-            return EXTERNAL_PENDING, False, f"external post_release evidence FAIL: {row.case_id}"
-        return EXTERNAL_PENDING, False, None
-    if evidence is None:
-        return UNRESOLVED, False, f"external evidence missing: {row.case_id}"
+        if not present:
+            return EXTERNAL_PENDING, False, False, False, None
+        if not valid:
+            return EXTERNAL_PENDING, False, True, False, f"external post_release evidence invalid: {row.case_id}"
+        if not location_ok:
+            # 地點不符的 FAIL 擋出口（INCOMPLETE）；地點不符的 PASS 只留 note。
+            return EXTERNAL_PENDING, False, failed, False, (
+                f"external post_release evidence location mismatch: {location_note}"
+            )
+        if failed:
+            return EXTERNAL_PENDING, False, False, True, f"external post_release evidence FAIL: {row.case_id}"
+        return EXTERNAL_PENDING, False, False, False, None
+    if not present:
+        return UNRESOLVED, False, True, False, f"external evidence missing: {row.case_id}"
     if not valid:
-        return UNRESOLVED, False, f"external evidence invalid: {row.case_id}"
+        return UNRESOLVED, False, True, False, f"external evidence invalid: {row.case_id}"
     if not location_ok:
-        return UNRESOLVED, False, (
-            f"external evidence location mismatch: {row.case_id} "
-            f"recorded {evidence.get('execution_location')!r}, registered {row.location}"
-        )
-    if evidence.get("result") == FAIL:
-        return FAIL, False, f"external evidence FAIL: {row.case_id}"
-    return PASS, True, None
+        return UNRESOLVED, False, True, False, f"external evidence location mismatch: {location_note}"
+    if failed:
+        return FAIL, False, True, True, f"external evidence FAIL: {row.case_id}"
+    return PASS, True, True, False, None
 
 
 def assemble_exit(
@@ -1606,8 +1638,14 @@ def assemble_exit(
     disposition_sha256, b_git_revision, a_status, b_status, diff}``，``diff`` 為該段 ``ab_diff.diff_l15`` 的輸出；
     選填 ``run_status``（``{verdict, reason_code}``）：該段 runner 在比較之外的判定（側別中止、release 未確認、
     清理違規等，由呼叫端提供），與該段的 combine 結果依 runner 的優先序取較嚴重者；只會讓該段更嚴重，不會轉為 PASS。
-    ``l1_results``：L1 執行結果摘要（``{git_revision, source, sets, nodes}``），只採 ``git_revision`` 等於 B 候選 commit 者。
-    ``external_evidence``：``{case: {execution_location, bundle_sha256, result, executor}}``（EXTERNAL 列）。
+    ``diff`` 必須自帶本段的 ``execution_location``（等於外層宣告的地點）、``exit_item_id`` 與 ``platform``（等於本出口）、
+    ``disposition_sha256``（等於處置表），且 ``verdict_only_cases`` 恰為處置表在本（出口, 平台）該段地點的 VERDICT_ONLY
+    案、``not_applicable`` 每一案都是處置表在本出口授予 NA 的案（DP-4、DP-7、EL-6）；不符即段組合問題。
+    ``l1_results``：L1 執行結果摘要（``{git_revision, platform, source, sets, nodes}``），只採 ``git_revision`` 等於
+    B 候選 commit、且 ``platform`` 等於本出口平台者；缺 ``platform``、平台不同或不是映射的項目不採（DP-7／S-K）。
+    ``external_evidence``：``{case: {execution_location, bundle_sha256, result, executor}}``，鍵只能是本出口的
+    EXTERNAL 列；其他鍵（不在分母、或該案在本出口不是 EXTERNAL）即段組合問題。``post_release`` 列依擁有者
+    2026-12-21 裁決計分（見 ``_external_status``）。``a02_extra_nodes`` 未證明時一律擋出口，不論處置（DP-11）。
 
     EL-6 的四個條件全部成立才組合，否則記 ``segment assembly: <原因>``、出口 INCOMPLETE；回傳的 ``rows`` 逐列列出
     該出口分母鎖的每一案（不縮分母，DP-2）。逐列 FAIL 只採該段 combine 核實的 B 側產品失敗；出口 verdict 依
@@ -1641,6 +1679,12 @@ def assemble_exit(
         note = f"segment assembly: {detail}"
         if note not in assembly:
             assembly.append(note)
+
+    # 外部證據的鍵只能是本出口的 EXTERNAL 列（編排者 2026-12-21 裁定第 8 點）。
+    external_cases = {case_id for case_id, row in rows.items() if row.disposition == _disposition.EXTERNAL}
+    for key in sorted(external_evidence or {}, key=str):
+        if key not in external_cases:
+            problem(f"external evidence for non-EXTERNAL case: {key}")
 
     valid_segments: list[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = []
     if not segments:
@@ -1676,6 +1720,26 @@ def assemble_exit(
     for location, _segment, diff in valid_segments:
         if diff.get("disposition_sha256") != disposition.sha256:
             problem(f"comparison output disposition_sha256 differs from the disposition table: {location}")
+        # EL-6：比較輸出自帶的地點必須是外層宣告的地點；DP-4／DP-7：出口與平台必須是本出口。
+        if diff.get("execution_location") != location:
+            problem(f"comparison output execution_location differs: {location}")
+        if diff.get("exit_item_id") != exit_id:
+            problem(f"comparison output exit_item_id differs: {location}")
+        if diff.get("platform") != platform:
+            problem(f"comparison output platform differs: {location}")
+        # DP-7：比較輸出採用的 VERDICT_ONLY 例外必須恰為處置表在本出口該地點授予的集合。
+        expected_vo = {
+            case_id for case_id, row in rows.items()
+            if row.disposition == _disposition.VERDICT_ONLY and row.location == location
+        }
+        recorded_vo = diff.get("verdict_only_cases")
+        if (
+            not isinstance(recorded_vo, list)
+            or not all(isinstance(case_id, str) for case_id in recorded_vo)
+            or len(set(recorded_vo)) != len(recorded_vo)
+            or set(recorded_vo) != expected_vo
+        ):
+            problem(f"comparison output verdict_only_cases differ from the disposition table: {location}")
     candidate = identity.get("b_git_revision")
     b_manifest = identity.get("b_release_manifest_sha256")
 
@@ -1789,7 +1853,7 @@ def assemble_exit(
             kind = alt.get("kind")
             covered = all(len(na_seen.get((case_id, side), [])) == 1 for side in ("a", "b"))
             if kind == "l1_set":
-                evidence = _l1_verdicts(l1_results, candidate, "sets", str(alt.get("ref")))
+                evidence = _l1_verdicts(l1_results, candidate, platform, "sets", str(alt.get("ref")))
                 resolved = covered and _all_pass(evidence)
                 if not resolved:
                     notes.append(f"na_both alternative coverage unproven: {case_id} {alt.get('ref')}")
@@ -1800,29 +1864,28 @@ def assemble_exit(
                 notes.append(f"na_both alternative coverage not assessable here: {case_id} kind={kind}")
             status = NA_RESOLVED if resolved else NA_UNRESOLVED
         elif code == _disposition.EXTERNAL:
-            evidence = (external_evidence or {}).get(case_id)
-            status, resolved, note = _external_status(row, evidence, b_manifest)
+            evidence = (external_evidence or {}).get(case_id, _NO_EXTERNAL_EVIDENCE)
+            # 擋出口與觸發出口 FAIL 由結構化旗標決定（編排者 2026-12-21 裁定第 9 點），不比對 note 文字。
+            status, resolved, blocks, triggers_fail, note = _external_status(row, evidence, b_manifest)
             if note:
                 notes.append(note)
-            if row.external_mode == "post_release":
-                blocks = False
-                if note and note.startswith("external post_release evidence FAIL"):
-                    # 編排者裁定（2026-12-21）：已知的外部 FAIL 不得因延後收證而被隱藏，出口判 FAIL（fail closed）。
-                    external_fail = True
-            elif status == FAIL:
+            if triggers_fail:
                 external_fail = True
         a02: list[dict[str, Any]] = []
+        a02_unproven = False
         for node in row.a02_extra_nodes:
-            evidence = _l1_verdicts(l1_results, candidate, "nodes", node)
+            evidence = _l1_verdicts(l1_results, candidate, platform, "nodes", node)
             proven = _all_pass(evidence)
             a02.append({"node": node, "proven": proven,
                         "l1": [{"verdict": verdict, "source": source} for verdict, source in evidence]})
             if not proven:
                 notes.append(f"a02 coverage unproven: {node}")
+                a02_unproven = True
                 if status == PASS:
                     status = UNRESOLVED
                 resolved = False
-        if blocks and not resolved:
+        # DP-11：a02 節點未證明一律擋出口，不論處置（含 EXTERNAL post_release 的「不擋」）。
+        if (blocks and not resolved) or a02_unproven:
             blocking_unresolved.append(case_id)
         entry: dict[str, Any] = {
             "case_id": case_id,
