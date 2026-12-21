@@ -9,7 +9,8 @@ blackbox 與 P-11（D-PR3）都只呼叫它，不得各自另寫一份。要改�
 - ``measurement``：一筆 live 量測（``realhw.deployed_content.live_daemon`` 的列）：``image_path``、``image_sha256``、
   ``argv``、``in_install``、``error``；
 - ``manifest``：本側 release manifest，已解析成 dict；
-- ``bundle_root``：本側 bundle 根目錄。
+- ``bundle_root``：本側 bundle 根目錄，必須是字串路徑（``str`` 或 ``__fspath__`` 回傳 ``str`` 的路徑物件）；bytes 或其他
+  形狀一律 ``entry_unrecognized``。
 
 它**不讀宣告的 implementation**（宣告守門屬 P-11 與 T3 的既有檢查），也**不知道啟動 prefix**（啟動入口守門只屬 P-11）。
 這兩項守門的向量對分類器而言輸入完全相同，結果仍會是 python（T-39a 明確斷言這一點）。
@@ -139,7 +140,10 @@ def _declared(manifest: Any, bundle_root: Any) -> _Declared | None:
     if not isinstance(manifest, Mapping):
         return None
     try:
-        bundle = os.path.realpath(os.fspath(bundle_root))
+        root = os.fspath(bundle_root)
+        if not isinstance(root, str):
+            return None  # bytes 路徑會與 manifest 的字串 path 混用而拋例外：只接受字串路徑
+        bundle = os.path.realpath(root)
         daemon = manifest["components"]["daemon"]
     except (KeyError, TypeError, ValueError, OSError):
         return None
