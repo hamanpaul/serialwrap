@@ -1,4 +1,4 @@
-//! issue 364（BC-27，登記中）：人機仲裁閘門（`session_core` 子模組，可直接操作私有欄位）。
+//! issue 364（BC-27）：人機仲裁閘門（`session_core` 子模組，可直接操作私有欄位）。
 //!
 //! raw owner console（或其 DeferredBuffer 回放）的 human TX 被 UART 接受時開啟 human 行；邊界之後每個批 0
 //! prompt 候選依序關閉一條（行數與 RX 邊界由 `uart_bridge` 的 session gate 於 TX 接受與 RX 發布時點維護）。
