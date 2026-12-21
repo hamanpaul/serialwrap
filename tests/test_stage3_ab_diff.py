@@ -6393,3 +6393,133 @@ def test_na_side_with_execution_evidence_is_violation(tmp_path: Path, evidence: 
     assert result["integrity"]["a"] is False
     assert case_id not in result["a_cases"]
     assert _n1b_combine(result)[0] == "INFRA_ERROR"
+
+
+# ---- D-PR1 第 3 輪：比較器自行由 run manifest 讀凍結的處置檔（A/B runner 不直接呼叫 disposition 模組，
+# 讀檔計入 round.diff_l15 依賴；比照 L1.5 adapter 在 side.suite 依賴內自行讀處置）
+
+
+def _dpr1_cases(case_ids) -> dict[str, dict]:
+    """repo ``cases.yaml`` 的 ``{case_id: 列}``（``ab_manifest.required_cases`` 回傳的形狀）。"""
+    document = yaml.safe_load(fd.CASES_PATH.read_bytes())
+    wanted = set(case_ids)
+    return {row["case_id"]: row for row in document["cases"] if row.get("case_id") in wanted}
+
+
+def _dpr1_manifest(tmp_path: Path, *, freeze: bool = True, data: bytes | None = None, execution_location=None):
+    """假 run manifest：repo 根下寫 D-PR1 合成處置檔與分母鎖；``freeze`` 時 ``tools`` 以單檔項目凍結處置檔。
+
+    ``data`` 給定時凍結的 SHA256 取自它（與磁碟上的處置檔不符時即「凍結值不符」）。
+    """
+    from types import SimpleNamespace
+
+    from tools.stage3 import ab_manifest
+
+    repo = tmp_path / "repo"
+    lock_rel = "tests/acceptance/stage3_required_cases.lock.json"
+    lock_bytes = fd.LOCK_PATH.read_bytes()
+    (repo / lock_rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / lock_rel).write_bytes(lock_bytes)
+    written = fd.write(repo / fd.CONTRACT_REL, fd.document(fd.rows_for(fd.load_lock())))
+    frozen = fd.sha256(written if data is None else data)
+    return SimpleNamespace(
+        repo_root=repo.resolve(),
+        tools=(ab_manifest.FrozenFile(path=fd.CONTRACT_REL, sha256=frozen),) if freeze else (),
+        required_cases_lock=ab_manifest.FrozenFile(path=lock_rel, sha256=fd.sha256(lock_bytes)),
+        exit_item_id=fd.LINUX_L15,
+        platform="linux",
+        execution_location=execution_location,
+    )
+
+
+def _dpr1_reports(base: Path, table) -> tuple[Path, Path]:
+    """NA_A（sc30：A 側 v2 NA 紀錄）、VERDICT_ONLY（兩側零觀測）與 FULL 控制案的兩側報告。"""
+    a_dir, b_dir = base / "a", base / "b"
+    _dpr1_na(a_dir, _DPR1_SC30, table, fd.NA_A)
+    _n1b_run(b_dir, _DPR1_SC30, "b", calls=[_n1b_plain()])
+    _n1b_run(a_dir, _N1B_VO_CASE, "a", calls=[])
+    _n1b_run(b_dir, _N1B_VO_CASE, "b", calls=[])
+    _n1b_run(a_dir, _DPR1_BB, "a", calls=[_n1b_plain()])
+    _n1b_run(b_dir, _DPR1_BB, "b", calls=[_n1b_plain()])
+    return a_dir, b_dir
+
+
+_DPR1_MANIFEST_CASES = (_DPR1_SC30, _N1B_VO_CASE, _DPR1_BB)
+
+
+def test_frozen_manifest_supplies_disposition(tmp_path: Path):
+    """``frozen_manifest``：比較器經唯一 loader 讀 ``m.tools`` 凍結的處置檔，出口、平台、地點取自 manifest，
+    NA 紀錄的 runner 依 ``frozen_cases``（凍結的 case 列）核對；輸出與明確傳入同一處置表時逐欄相等。"""
+    m = _dpr1_manifest(tmp_path)
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", _DPR1_SC30)]) == fd.NA_A
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", _N1B_VO_CASE)]) == fd.VERDICT_ONLY
+    cases = _dpr1_cases(_DPR1_MANIFEST_CASES)
+    assert set(cases) == set(_DPR1_MANIFEST_CASES)
+    a_dir, b_dir = _dpr1_reports(tmp_path / "reports", table)
+    rules = _dpr1_rules(tmp_path)
+
+    via_manifest = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                            rules_path=rules, frozen_manifest=m, frozen_cases=cases)
+    explicit = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                        rules_path=rules, disposition=table, exit_id=fd.LINUX_L15, platform="linux",
+                        case_runners=_dpr1_module().runner_by_case(list(cases.values())))
+
+    assert via_manifest == explicit
+    assert via_manifest["disposition_sha256"] == table.sha256
+    assert via_manifest["integrity"] == {"a": True, "b": True}, via_manifest["integrity_problems"]
+    assert via_manifest["not_applicable"] == {"a": {_DPR1_SC30: fd.NA_A}, "b": {}}
+    assert via_manifest["verdict_only_cases"] == [_N1B_VO_CASE]
+    assert _n1b_combine(via_manifest)[:2] == ("PASS", None)
+
+
+def test_unfrozen_manifest_grants_no_disposition_exceptions(tmp_path: Path):
+    """fail closed（編排者 2026-12-21 第 3 點）：manifest 沒有凍結處置檔時，比較器不授予任何 NA／VERDICT_ONLY 例外。
+
+    同一組報告：sc30 的 A 側 NA 紀錄不被接受（``unlisted not-applicable``）、VO 案零觀測記 ``missing required
+    observation``，``combine`` 判 INFRA，不是 PASS；manifest 宣告的地點也不採用（沒有處置表就沒有分段）。
+    處置表本身（凍結時）會接受同一組報告，見 ``test_frozen_manifest_supplies_disposition``。
+    """
+    m = _dpr1_manifest(tmp_path, freeze=False, execution_location="EL-2")
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    cases = _dpr1_cases(_DPR1_MANIFEST_CASES)
+    a_dir, b_dir = _dpr1_reports(tmp_path / "reports", table)
+
+    result = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                      rules_path=_dpr1_rules(tmp_path), frozen_manifest=m, frozen_cases=cases)
+
+    assert result["disposition_sha256"] is None
+    assert result["execution_location"] == fd.DEFAULT_LOCATION
+    assert result["not_applicable"] == {"a": {}, "b": {}}
+    assert result["verdict_only_cases"] == []
+    assert _has_problem(result, "a", f"unlisted not-applicable: a {_DPR1_SC30}"), result["integrity_problems"]
+    for side in ("a", "b"):
+        assert _has_problem(result, side, "missing required observation: cli_observations[0]"), (
+            side, result["integrity_problems"])
+    assert _n1b_combine(result)[0] == "INFRA_ERROR"
+
+
+@pytest.mark.parametrize("defect", ["with_disposition", "with_exit_id", "with_location", "with_case_runners",
+                                    "cases_without_manifest", "sha_mismatch"])
+def test_frozen_manifest_rejects_mixed_or_invalid_input(tmp_path: Path, defect: str):
+    """``frozen_manifest`` 與明確的處置參數互斥；``frozen_cases`` 只能與它一起使用；凍結值與處置檔不符時
+    比較器錯誤（``HARNESS_COMPARATOR_ERROR``），不退回嚴格模式繼續比較。"""
+    m = _dpr1_manifest(tmp_path, data=b"other" if defect == "sha_mismatch" else None)
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    cases = _dpr1_cases((_DPR1_BB,))
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    _n1b_run(a_dir, _DPR1_BB, "a", calls=[_n1b_plain()])
+    _n1b_run(b_dir, _DPR1_BB, "b", calls=[_n1b_plain()])
+    extra = {
+        "with_disposition": {"frozen_manifest": m, "disposition": table},
+        "with_exit_id": {"frozen_manifest": m, "exit_id": fd.LINUX_L15},
+        "with_location": {"frozen_manifest": m, "execution_location": fd.DEFAULT_LOCATION},
+        "with_case_runners": {"frozen_manifest": m, "case_runners": {}},
+        "cases_without_manifest": {"frozen_cases": cases},
+        "sha_mismatch": {"frozen_manifest": m, "frozen_cases": cases},
+    }[defect]
+
+    with pytest.raises(HarnessError) as excinfo:
+        diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids={_DPR1_BB},
+                 rules_path=_dpr1_rules(tmp_path), **extra)
+    assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR", defect
