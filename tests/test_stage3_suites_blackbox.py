@@ -1952,3 +1952,73 @@ def test_source_commit_build_compares_b_revision(tmp_path, variant):
     if variant == "a_side_matches_own_only":
         assert not any(problem in item for item in _problems(result, "b")), result["integrity_problems"]
         assert result["integrity"]["b"] is True, result["integrity_problems"]
+
+
+_MALFORMED_REVISIONS = {"list": [], "dict": {}}
+
+
+@pytest.mark.parametrize("variant", sorted(_MALFORMED_REVISIONS))
+def test_source_commit_build_malformed_b_revision_is_mismatch(tmp_path, variant):
+    """審查 STAGE3-d0b54f7-1（DP-12）：B 側已核實 release manifest 的 ``git_revision`` 不是字串（``[]``／``{}``）時，
+    比較器必須判不符（兩側都記 ``source commit mismatch: <case>``），不得在型別檢查前因不可雜湊而拋例外。
+
+    處置列同 ``test_source_commit_build_compares_b_revision``（FULL＋``cli=source_commit_build``，A 側也執行）；
+    兩側 dev bundle 的 revision 都寫成合法 hex，唯一的毛病是 B manifest 的 ``git_revision`` 型別。
+    """
+    mod = importlib.import_module("tools.stage3.disposition")
+    lock = fd.load_lock()
+    target = (fd.LINUX_L15, "linux", BB)
+    rows = fd.replace_row(fd.rows_for(lock), *target,
+                          artifact_under_test={"daemon": "release", "cli": "source_commit_build"})
+    path = tmp_path / "disposition.yaml"
+    fd.write(path, fd.document(rows))
+    table = mod.load_disposition(path, lock=lock)
+    assert table.rows[target].source_built_components() == ("cli",)
+
+    malformed = _MALFORMED_REVISIONS[variant]
+    plain = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a_run = fakes_ab_diff.write_run(a_dir, BB, side="a", runner="contract-blackbox", calls=[plain])
+    b_run = fakes_ab_diff.write_run(b_dir, BB, side="b", runner="contract-blackbox", calls=[plain],
+                                    release_manifest_overrides={"git_revision": malformed})
+    assert _json(b_run / "source" / "release-manifest.json")["git_revision"] == malformed
+    fd.write_source_build(a_run, _FIXTURE_B_REVISION, component="cli")
+    fd.write_source_build(b_run, _FIXTURE_B_REVISION, component="cli")
+
+    result = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids={BB}, rules_path=RULES_PATH,
+                      disposition=table, exit_id=fd.LINUX_L15, platform="linux")
+
+    problem = f"source commit mismatch: {BB}"
+    for side in ("a", "b"):
+        assert any(problem in item for item in _problems(result, side)), result["integrity_problems"]
+    assert result["integrity"] == {"a": False, "b": False}, result["integrity_problems"]
+    assert _combine("PASS", "PASS", result)[0] != "PASS"
+
+
+@pytest.mark.parametrize("variant", sorted(_MALFORMED_REVISIONS))
+def test_malformed_b_revision_without_source_build_does_not_raise(tmp_path, variant):
+    """審查 STAGE3-d0b54f7-1：B 側 revision 的取值在比較器內無條件執行，因此沒有 ``source_commit_build`` 的段，
+    B manifest 的 ``git_revision`` 為 ``[]``／``{}`` 時也不得拋例外，且不得冒出 ``source commit mismatch``。
+    """
+    mod = importlib.import_module("tools.stage3.disposition")
+    lock = fd.load_lock()
+    target = (fd.LINUX_L15, "linux", BB)
+    path = tmp_path / "disposition.yaml"
+    fd.write(path, fd.document(fd.rows_for(lock)))
+    table = mod.load_disposition(path, lock=lock)
+    assert table.rows[target].source_built_components() == ()
+
+    malformed = _MALFORMED_REVISIONS[variant]
+    plain = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    fakes_ab_diff.write_run(a_dir, BB, side="a", runner="contract-blackbox", calls=[plain])
+    b_run = fakes_ab_diff.write_run(b_dir, BB, side="b", runner="contract-blackbox", calls=[plain],
+                                    release_manifest_overrides={"git_revision": malformed})
+    assert _json(b_run / "source" / "release-manifest.json")["git_revision"] == malformed
+
+    result = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids={BB}, rules_path=RULES_PATH,
+                      disposition=table, exit_id=fd.LINUX_L15, platform="linux")
+
+    problem = f"source commit mismatch: {BB}"
+    for side in ("a", "b"):
+        assert not any(problem in item for item in _problems(result, side)), result["integrity_problems"]
