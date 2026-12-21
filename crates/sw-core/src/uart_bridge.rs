@@ -5706,8 +5706,9 @@ fn scan_prompt_candidates(
         .nth(relative)
         .map_or(window.text.len(), |(byte, _)| byte);
     let first_eligible = if start != from {
-        // 續掃起點一定是完整段之後的行首；修剪後的視窗開頭不是可證明的行首。
-        relative > 0 || window.trimmed == 0
+        // 續掃起點（resume）一定是完整段之後的行首，即使視窗剛好修剪到這裡（相對偏移 0）也可證明；
+        // 只有被修剪強迫跳到視窗開頭（起點不是 resume）時，才不是可證明的行首。
+        resume == Some(start) || relative > 0 || window.trimmed == 0
     } else {
         let before = &window.text[..byte];
         match before.rfind('\n') {
