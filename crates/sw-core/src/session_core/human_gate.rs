@@ -157,9 +157,9 @@ impl SessionCore {
         }
     }
 
-    /// actor 於每次 dispatch 後取用（審查 F03）：`Some(at)` 表示須以 `at` 取代計時器清單中既有的
-    /// `HumanGateExpiry`（`Some(None)`＝撤銷）；`None` 表示自上次取用後沒有改變。
-    pub(crate) fn take_human_gate_timer_update(&mut self) -> Option<Option<Mono>> {
+    /// 驅動端（actor；測試替身 CoreHarness 比照）於每次 `on_event` 後取用（審查 F03）：`Some(at)` 表示須以 `at`
+    /// 取代計時器清單中既有的 `HumanGateExpiry`（`Some(None)`＝撤銷）；`None` 表示自上次取用後沒有改變。
+    pub fn take_human_gate_timer_update(&mut self) -> Option<Option<Mono>> {
         std::mem::take(&mut self.human_gate.timer_dirty).then_some(self.human_gate.timer_at)
     }
 

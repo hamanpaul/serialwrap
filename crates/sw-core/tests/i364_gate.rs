@@ -689,11 +689,11 @@ fn i364_gate_wait_excluded_from_exec_timeout() {
     advance_tick(h, Duration::from_millis(100));
     let t_r = h.clock.mono_ns();
     // 時序（審查 F05）：
-    // - 先掛「判定器已採用」觀察點，再發布 R；把時鐘推到執行期限前 1 ns（R 後 100 ms−1 ns），讓判定器在期限內
-    //   的任何時刻採用 R：產品 Q=0 時在 R 當下採用，issue 363 恢復靜置觀察期（公式 Q 小於 100 ms）時在 R+Q 採用，
-    //   兩者都不被本測試鎖死。
-    // - 等的是判定器的採用事件（觀察點不改變判定，只在採用後通知），不是命令終態；命令終態只在推進到 R 後
-    //   900 ms 之後才斷言。
+    // - 先掛判定器的 accepted 觀察點（snapshot 判定並通過採用前的期限與狀態重驗後通知，不論是否匹配；觀察點
+    //   不改變判定），再發布 R；把時鐘推到執行期限前 1 ns（R 後 100 ms−1 ns），讓判定器在期限內的任何時刻處理
+    //   R：產品 Q=0 時在 R 當下，issue 363 恢復靜置觀察期（公式 Q 小於 100 ms）時在 R+Q，兩者都不被本測試鎖死。
+    // - 等的是判定器處理含 R 的 snapshot 這個事件，不是命令終態；命令終態只在推進到 R 後 900 ms 之後才斷言。
+    //   若等待時間被計入執行期限，判定器在期限重驗就離開、到不了觀察點，recv 逾時失敗。
     // - 必須在越過執行期限前取得這個事件：FakeClock 一次跳過期限時，若判定器執行緒尚未讀到 R，採用前的期限
     //   重驗會改走逾時路徑，結果取決於測試台執行緒排程而非產品行為。
     let (accepted, resume) = pause_on_snapshot_accepted(&h.rx, |snapshot| {
@@ -703,8 +703,8 @@ fn i364_gate_wait_excluded_from_exec_timeout() {
     advance_to(h, t_tx + 200 * MS - 1);
     accepted
         .recv_timeout(Duration::from_secs(5))
-        .expect("完成判定器應在執行期限內採用含 R 的 snapshot");
-    resume.send(()).expect("釋放已採用的 snapshot");
+        .expect("完成判定器應在執行期限內處理含 R 的 snapshot");
+    resume.send(()).expect("釋放已處理的 snapshot");
     advance_to(h, t_r + 900 * MS);
     let record = h.wait_done(&id);
     assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
