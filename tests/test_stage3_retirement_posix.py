@@ -206,20 +206,30 @@ class _LazyBuilds:
         self.root = root
         self._stage3: Path | None = None
         self._stage1: Path | None = None
+        self._failures: dict[str, str] = {}
 
-    def _build(self, args: list[str], out: Path) -> Path:
-        res = _mkbundle([*args, "--out", str(out)])
-        assert res.returncode == 0, f"mkbundle.sh {' '.join(args)} 失敗（rc={res.returncode}）：{res.stderr.strip()[-2000:]}"
-        printed = res.stdout.strip()
-        assert len(printed.splitlines()) == 1 and Path(printed).is_absolute(), f"成功時 stdout 只輸出絕對目錄：{res.stdout!r}"
-        assert Path(printed).resolve() == out.resolve()
+    def _build(self, key: str, args: list[str], out: Path) -> Path:
+        # 失敗也快取：同一模組內其他列直接重述同一個失敗，不重跑一次完整 cargo 建置。
+        if key in self._failures:
+            raise AssertionError(self._failures[key])
+        try:
+            res = _mkbundle([*args, "--out", str(out)])
+            assert res.returncode == 0, (
+                f"mkbundle.sh {' '.join(args)} 失敗（rc={res.returncode}）：{res.stderr.strip()[-2000:]}"
+            )
+            printed = res.stdout.strip()
+            assert len(printed.splitlines()) == 1 and Path(printed).is_absolute(), f"成功時 stdout 只輸出絕對目錄：{res.stdout!r}"
+            assert Path(printed).resolve() == out.resolve()
+        except AssertionError as exc:
+            self._failures[key] = str(exc)
+            raise
         return out
 
     def stage3_dev(self) -> Path:
         _require_cargo()
         if self._stage3 is None:
             self._stage3 = self._build(
-                ["--dev", "--stage", "3", "--version-override", BUNDLE_VERSION], self.root / "stage3 dev bundle",
+                "stage3", ["--dev", "--stage", "3", "--version-override", BUNDLE_VERSION], self.root / "stage3 dev bundle",
             )
         return self._stage3
 
@@ -227,7 +237,7 @@ class _LazyBuilds:
         _require_cargo()
         if self._stage1 is None:
             self._stage1 = self._build(
-                ["--dev", "--stage", "1", "--version-override", BUNDLE_VERSION], self.root / "stage1 dev bundle",
+                "stage1", ["--dev", "--stage", "1", "--version-override", BUNDLE_VERSION], self.root / "stage1 dev bundle",
             )
         return self._stage1
 
@@ -379,15 +389,33 @@ class _ReleaseWorld:
         self.b_root = self.bundles / "B"
         self.timings: dict[str, float] = {}
         self._built = False
+        self._failure: str | None = None
         self._selftest: Path | None = None
 
     def build(self) -> "_ReleaseWorld":
         if self._built:
             return self
         _require_cargo()
+        if self._failure is not None:
+            # 失敗也快取：T-07 失敗後 T-18 不再重跑一次完整建置。
+            raise AssertionError(self._failure)
+        try:
+            self._build()
+        except AssertionError as exc:
+            self._failure = str(exc)
+            raise
+        self._built = True
+        return self
+
+    def _build(self) -> None:
+        # 本檔驗的是「已提交的內容」：工作樹有未提交的已追蹤變更時，複本不含它們，結果不代表目前的檔案。
+        assert _git("status", "--porcelain", "--untracked-files=no") == "", (
+            "T-07／T-18 在乾淨複本建包，只涵蓋已提交內容；請先 commit 已追蹤檔的變更再執行"
+        )
         # `--release-bundle` 要求乾淨工作樹（含未追蹤檔）：在暫存目錄複製目前 HEAD 的已提交內容，不動主工作樹。
         shutil.rmtree(self.src, ignore_errors=True)
         _git("clone", "--quiet", "--local", str(REPO), str(self.src), cwd=self.root)
+        assert _git("rev-parse", "HEAD", cwd=self.src) == _git("rev-parse", "HEAD"), "複本 HEAD 必須等於目前 HEAD"
         assert _git("status", "--porcelain", "--untracked-files=all", cwd=self.src) == "", "複本必須是乾淨工作樹"
 
         started = time.monotonic()
@@ -411,8 +439,6 @@ class _ReleaseWorld:
         assert pair.returncode == 0, (
             f"mk_ab_pair 失敗（rc={pair.returncode}）：{pair.stdout.strip()[-800:]} {pair.stderr.strip()[-1200:]}"
         )
-        self._built = True
-        return self
 
     def selftest_report(self) -> Path:
         """以真實 bridge 自測（posix-pty 端點）產生合格報告；adapter 與 runner 要求它對本 repo 的工具樹合格。"""
@@ -429,6 +455,16 @@ class _ReleaseWorld:
             report = out / "selftest-report.json"
             assert report.is_file(), f"bridge 自測沒有產生報告（rc={res.returncode}）：{res.stderr.strip()[-1200:]}"
             assert json.loads(report.read_text(encoding="utf-8")).get("verdict") == "PASS", "bridge 自測必須 PASS"
+            # adapter 與 func-test runner 依賴的是 `evaluate_bridge_eligibility`（工具樹、核准 revision、平台）。
+            check = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import sys, runner; print(runner.evaluate_bridge_eligibility(sys.argv[1]))", str(report)],
+                capture_output=True, text=True, cwd=str(REPO), timeout=120, check=False,
+                env=dict(os.environ, PYTHONPATH=str(REPO / "func-test")),
+            )
+            assert check.stdout.strip() == "('PASS', True)", (
+                f"bridge 自測報告對目前工具樹不具資格：{check.stdout.strip()} {check.stderr.strip()[-600:]}"
+            )
             self._selftest = report
         return self._selftest
 
@@ -655,10 +691,15 @@ def test_stage3_b_l15_formal_path_e2e(release_world, tmp_path, record_property):
         assert suite_run.status != "INFRA_ERROR", f"兩案都不得是 INFRA_ERROR：{suite_run.status} {notes}"
         assert not any("run context unavailable" in note for note in notes), notes
 
+        # 逐案判定：合併後的 FAIL 可能蓋住另一案的 INFRA，所以每案都要有身分列（確實執行過），
+        # 且沒有任何 note 提到該案（adapter 只對 INFRA 類狀況寫以案例 id 起頭的 note）。
+        rows = list(suite_run.identity["runs"])
+        assert {row["case_id"] for row in rows} == {BRIDGE_CASE, BLACKBOX_CASE}, f"兩案都必須有身分列：{rows}"
+        for case_id in (BRIDGE_CASE, BLACKBOX_CASE):
+            assert [note for note in notes if case_id in note] == [], f"{case_id} 不得有 INFRA 類 note：{notes}"
+
         violations = suites.verify_run_identity(m, side, suite_run, expected_trees=trees_before)
         assert violations == [], violations
-        rows = list(suite_run.identity["runs"])
-        assert len(rows) >= 2, f"bridge 與 contract-blackbox 各至少一筆身分列：{rows}"
         for row in rows:
             assert row["artifacts"]["daemon"]["implementation"] == "rust"
             assert row["stage3_context"]["sha256"] == _sha256(context)

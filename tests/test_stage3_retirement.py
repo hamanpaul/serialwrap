@@ -269,7 +269,8 @@ def _run_pre_rc_context(bundle: Path, out: Path, *, run_id: str = PRE_RC_RUN_ID,
         "retirement", "pre-rc-context",
         "--bundle", str(bundle),
         "--platform", platform,
-        "--run-id", run_id,
+        # 以單一 token 傳入：`-leading` 這類值不會被 argparse 當成選項，才是在測 run_id 的格式檢查。
+        f"--run-id={run_id}",
         "--rc-tag", PRE_RC_TAG,
         "--out", str(out),
     ])
