@@ -6499,6 +6499,39 @@ def test_unfrozen_manifest_grants_no_disposition_exceptions(tmp_path: Path):
     assert _n1b_combine(result)[0] == "INFRA_ERROR"
 
 
+
+def test_frozen_manifest_supplies_execution_location(tmp_path: Path):
+    """``frozen_manifest`` 的 ``execution_location``（EL-6）：凍結時地點取自 manifest，交給引擎的列限於登記在本地點者。
+
+    合成處置表把 #45（``s24-upd-rollback-cross-stage``）登記在 EL-2：manifest 宣告 EL-2 時，輸出的地點為 EL-2、
+    本機（EL-1）的 FULL 控制案列在 ``not_in_segment``，且與明確傳入同一處置表與地點時逐欄相等。
+    """
+    m = _dpr1_manifest(tmp_path, execution_location="EL-2")
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    assert fd.row_location(table.rows[(fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)]) == "EL-2"
+    assert fd.row_location(table.rows[(fd.LINUX_L15, "linux", _DPR1_BB)]) == fd.DEFAULT_LOCATION
+    cases = _dpr1_cases((_DPR1_BB, fd.ROLLBACK_CASE))
+    assert set(cases) == {_DPR1_BB, fd.ROLLBACK_CASE}
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a_dir.mkdir()
+    run = fakes.write_run(b_dir, fd.ROLLBACK_CASE, side="b", runner="contract-blackbox", calls=[_n1b_plain()])
+    revision = json.loads((run / "source" / "release-manifest.json").read_text(encoding="utf-8"))["git_revision"]
+    fd.write_source_build(run, revision)
+    rules = _dpr1_rules(tmp_path)
+
+    via_manifest = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                            rules_path=rules, frozen_manifest=m, frozen_cases=cases)
+    explicit = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=set(cases),
+                        rules_path=rules, disposition=table, exit_id=fd.LINUX_L15, platform="linux",
+                        execution_location="EL-2",
+                        case_runners=_dpr1_module().runner_by_case(list(cases.values())))
+
+    assert via_manifest == explicit
+    assert via_manifest["execution_location"] == "EL-2"
+    assert via_manifest["integrity"] == {"a": True, "b": True}, via_manifest["integrity_problems"]
+    assert via_manifest["b_cases"] == {fd.ROLLBACK_CASE: "PASS"}
+    assert _DPR1_BB in via_manifest["not_in_segment"]["a"] and _DPR1_BB in via_manifest["not_in_segment"]["b"]
+
 @pytest.mark.parametrize("defect", ["with_disposition", "with_exit_id", "with_location", "with_case_runners",
                                     "cases_without_manifest", "sha_mismatch"])
 def test_frozen_manifest_rejects_mixed_or_invalid_input(tmp_path: Path, defect: str):
