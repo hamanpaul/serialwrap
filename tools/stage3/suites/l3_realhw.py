@@ -284,13 +284,13 @@ def run(
         return finish("INFRA_ERROR", None)
 
     record: dict[str, Any] = {"runner": RUNNER, "tiers": tiers, "only": only}
-    status = "INFRA_ERROR"
-    rc: int | None = None
-    try:
+
+    def execute() -> tuple[str, int | None]:
+        """監管檢查、寫 config、執行 realhw 並判定；只回傳 (status, rc)，紀錄由外層寫完後才建立結果。"""
         reason = _supervision_checks(m, side, inst, run, min(_PROBE_TIMEOUT_S, remaining), record)
         if reason is not None:
             notes.append(f"{RETENTION_CODE}: registered supervisor present or unverifiable ({reason})")
-            return finish("INFRA_ERROR", None)
+            return "INFRA_ERROR", None
         identity["supervisor_absent"] = True
 
         # L3-4：realhw config 只覆寫 serialwrap_exe 與 endpoint（P-5 的新鍵）。
@@ -302,7 +302,7 @@ def run(
             common.write_json(config_path, written)
         except OSError as exc:
             notes.append(f"realhw config write failed: {exception_label(exc)}")
-            return finish("INFRA_ERROR", None)
+            return "INFRA_ERROR", None
 
         target = report_dir / REPORT_SUBDIR
         argv = [sys.executable, "-m", "realhw", "--config", str(config_path)]
@@ -326,29 +326,37 @@ def run(
             "rm_live_container_cli": "container-builtin (SPEC-GAP, D8 (b))",
         })
 
-        remaining = common.remaining_s(m, started_at, clock)
-        if not remaining > 0:
+        left = common.remaining_s(m, started_at, clock)
+        if not left > 0:
             for case_id in engine_cases:
                 common.note_case(notes, case_id, common.TIMEOUT_NOTE)
-            return finish("INFRA_ERROR", None)
+            return "INFRA_ERROR", None
         record["started_at_utc"] = _utc_now()
         try:
-            result = run(argv, env=child_env, timeout=remaining, cwd=Path(m.repo_root), bytes_output=True)
+            result = run(argv, env=child_env, timeout=left, cwd=Path(m.repo_root), bytes_output=True)
         except Exception as exc:
             record["finished_at_utc"] = _utc_now()
             notes.append(f"realhw launch failed: {exception_label(exc)}")
-            return finish("INFRA_ERROR", None)
+            return "INFRA_ERROR", None
         record["finished_at_utc"] = _utc_now()
         rc = result.rc if isinstance(result.rc, int) and not isinstance(result.rc, bool) else None
         record["rc"] = rc
         record["timed_out"] = bool(result.timed_out)
-        status = _judge(m, side, target, engine_cases, rc, bool(result.timed_out), identity, notes)
-        return finish(status, rc)
+        return _judge(m, side, target, engine_cases, rc, bool(result.timed_out), identity, notes), rc
+
+    # 審查 STAGE3-2f0bf34-2：所有路徑都先寫 realhw-run.json 再建立最終結果；寫入失敗時保留 note，
+    # 非 FAIL 改為 INFRA_ERROR、FAIL 保持 FAIL（與 L2 相同）。execute() 拋出的例外照常交給 run_side。
+    status = "INFRA_ERROR"
+    rc: int | None = None
+    try:
+        status, rc = execute()
     finally:
         try:
             common.write_json(report_dir / RUN_RECORD, record)
         except OSError as exc:
             notes.append(f"{RUN_RECORD} write failed: {exception_label(exc)}")
+            status = "FAIL" if status == "FAIL" else "INFRA_ERROR"
+    return finish(status, rc)
 
 
 def _judge(
