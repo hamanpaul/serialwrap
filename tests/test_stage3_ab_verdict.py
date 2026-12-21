@@ -2861,13 +2861,17 @@ def test_exit_assembled_from_location_segments(tmp_path, defect):
 def test_combine_single_segment_cannot_decide_exit(scenario):
     """EL-6（Stage 3 機制設計 r4）：單段比較輸出有「不屬本段」的（列, 側）時，``combine`` 不判出口 PASS
     （改 ``INFRA_ERROR``，note 以 ``segment assembly:`` 開頭並列出不屬本段的列）；FAIL 優先序不變（已確認的
-    B 側產品 FAIL 仍為 FAIL，不被降成 INFRA）；沒有不屬本段的列時照舊 PASS。"""
+    B 側產品 FAIL 仍為 FAIL，不被降成 INFRA）；沒有不屬本段的列時照舊 PASS。
+
+    待組合不是比較器錯誤（astra 第 1 輪 STAGE3-dab2638-1）：原因碼為 ``HARNESS_CASE_SET_INCOMPLETE``
+    （本段只涵蓋出口的部分案例，出口 verdict 由 ``assemble_exit_reports`` 組合全部分段後算出）。"""
     pending = {"a": [], "b": ["s24-upd-rollback-cross-stage"]}
     if scenario == "pass_becomes_infra":
         diff = _empty_diff(not_in_segment=pending)
         verdict, code, notes = ab_verdict.combine("l1.5", a_status="PASS", b_status="PASS", diff=diff,
                                                   registered={})
-        assert (verdict, code) == ("INFRA_ERROR", "HARNESS_COMPARATOR_ERROR")
+        assert (verdict, code) == ("INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE")
+        assert code != "HARNESS_COMPARATOR_ERROR"
         assert any(note.startswith("segment assembly: ") and "s24-upd-rollback-cross-stage" in note
                    for note in notes), notes
     elif scenario == "fail_keeps_priority":
