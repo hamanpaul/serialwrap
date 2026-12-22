@@ -8635,12 +8635,18 @@ mod issue264_half_line_tests {
     //! - Windows 重疊寫入：OS submit 先回 `Pending`，寫入期間 RX 照常發布，最後才回報確認的位元組數。
     //! - 200 ms 判定只看期滿當下的 RX，期滿之後才到的內容不得改變結果。
     //! - 最後一個未換行的行以板端畫面判斷（控制序列、CR 重畫、退格、寬字元、視窗裁切）。
-    use super::{ActorDispatchGate, HumanLineTx, RxShared, HALF_LINE_SETTLE_NS};
+    //! - 跨連線世代的寫入回報（規則 E）：正式路徑先收完舊 writer 才開新連線，整合測試台做不出「重連之後舊回報才到」。
+    use super::{
+        ActorDispatchGate, HumanLineTx, HumanStateEventKind, HumanTxState, LeaseTxSubmit, RxShared,
+        HALF_LINE_SETTLE_NS,
+    };
+    use crate::tx_writer::{Fence, FenceReject, FenceSubmitGate, OpId, TxClass, TxPermit};
+    use crate::Mono;
     use std::cell::Cell;
     use std::sync::Arc;
     use std::time::Duration;
     use sw_pal::fakes::clock::FakeClock;
-    use sw_pal::traits::{Clock, SubmitStep};
+    use sw_pal::traits::{Clock, SubmitGate, SubmitStep};
 
     const SHELL_REGEX: &str = ".*[$#] $";
     const PROMPT: &str = "root@t:/# ";
@@ -8651,6 +8657,8 @@ mod issue264_half_line_tests {
         clock: Arc<FakeClock>,
         rx_seq: Cell<u64>,
         op: Cell<u64>,
+        /// 這條連線的世代（writer 與 RX 視窗共用）。
+        epoch: u64,
     }
 
     impl Rig {
@@ -8661,6 +8669,7 @@ mod issue264_half_line_tests {
                 clock: FakeClock::new(),
                 rx_seq: Cell::new(0),
                 op: Cell::new(0),
+                epoch: 1,
             };
             rig.rx.activate_epoch(1);
             rig.advance(MS);
@@ -8674,18 +8683,106 @@ mod issue264_half_line_tests {
 
         fn publish(&self, text: &str) {
             self.rx_seq.set(self.rx_seq.get() + 1);
-            self.rx.append(text.as_bytes(), self.clock.mono_ns(), 1, self.rx_seq.get());
+            self.rx
+                .append(text.as_bytes(), self.clock.mono_ns(), self.epoch, self.rx_seq.get());
         }
 
         fn human_with(&self, keys: &[u8], step: SubmitStep, during: impl FnOnce(&Rig)) {
+            let op = self.submit_human(keys, step);
+            during(self);
+            self.report_human(op, keys, keys.len(), false);
+        }
+
+        /// human TX 交給 UART（尚未回報）；回傳 op id。
+        fn submit_human(&self, keys: &[u8], step: SubmitStep) -> u64 {
             self.op.set(self.op.get() + 1);
-            let line = HumanLineTx { op_id: self.op.get(), client_id: Some("c"), opens_lines: true };
+            let line = human_line(self.op.get());
             let human = Some((keys, true, 0));
             let mut submit = || step.clone();
+            self.rx.observe_tx_submit(
+                None,
+                false,
+                self.epoch,
+                human,
+                Some(line),
+                &*self.clock,
+                &mut submit,
+            );
+            self.op.get()
+        }
+
+        /// 本連線的 writer 回報 human TX 的寫入結果。
+        fn report_human(&self, op: u64, keys: &[u8], confirmed: usize, unknown: bool) {
             self.rx
-                .observe_tx_submit(None, false, 1, human, Some(line), &*self.clock, &mut submit);
-            during(self);
-            self.rx.finish_human_raw_tx(keys, keys.len(), false, Some(line));
+                .finish_human_raw_tx(keys, confirmed, unknown, Some(human_line(op)));
+        }
+
+        /// 本連線的 writer 回報 agent 命令的寫入結果。
+        fn report_command(&self, payload: &[u8], confirmed: usize) {
+            self.rx.finish_command_tx(payload, confirmed);
+        }
+
+        /// 本連線的 writer 回報 interactive_send 的寫入結果。
+        fn report_lease(&self, accepted: &[u8], submit: Option<LeaseTxSubmit>) {
+            self.rx.finish_lease_tx(accepted, submit);
+        }
+
+        /// 重新連線：新連線有自己的 RX 視窗並接管同一個 session gate；`self` 留給舊 writer 回報。
+        fn reconnect(&self) -> Rig {
+            let gate = self.rx.actor_dispatch_gate();
+            let next = Rig {
+                rx: RxShared::new_with_actor_dispatch_gate(4096, self.clock.mono_ns(), gate),
+                clock: Arc::clone(&self.clock),
+                rx_seq: Cell::new(0),
+                op: Cell::new(self.op.get() + 100),
+                epoch: self.epoch + 1,
+            };
+            next.rx.activate_epoch(next.epoch);
+            next.advance(MS);
+            next.publish(PROMPT);
+            next
+        }
+
+        /// 閘門狀態（在途 human 行、半行與輔助欄位、最後一次 human TX）與 BC-22 的 pending 欄位；不含送出中的脈絡。
+        fn gate_facts(&self) -> String {
+            let gate = self.rx.actor_dispatch_gate();
+            let human = gate.state.lock().unwrap();
+            format!(
+                "lines={:?} open={} half={:?} seq={} last={:?} pending={:?}",
+                (
+                    human.human_lines,
+                    human.human_line_boundary,
+                    human.human_line_scan,
+                    &human.human_line_adopted,
+                    &human.human_line_client,
+                    human.human_line_job,
+                ),
+                human.human_raw_line_open,
+                human.half_line,
+                human.raw_human_tx_seq,
+                (
+                    human.last_human_tx_mono,
+                    human.human_tx_epoch,
+                    human.last_human_tx_rx_offset,
+                    human.human_tx_generation,
+                ),
+                (
+                    human.pending_human,
+                    human.pending_human_epoch,
+                    human.pending_human_rx_offset,
+                ),
+            )
+        }
+
+        /// BC-22 的 human 狀態事件紀錄。
+        fn history(&self) -> Vec<(Mono, HumanStateEventKind, HumanTxState)> {
+            let gate = self.rx.actor_dispatch_gate();
+            let human = gate.state.lock().unwrap();
+            human
+                .human_state_events
+                .iter()
+                .map(|event| (event.mono_ns, event.kind, event.state))
+                .collect()
         }
 
         /// 一般 human TX：submit 當下即確認。
@@ -8706,6 +8803,10 @@ mod issue264_half_line_tests {
         fn lines(&self) -> usize {
             self.rx.human_line_snapshot(self.clock.mono_ns()).lines
         }
+    }
+
+    fn human_line(op_id: u64) -> HumanLineTx<'static> {
+        HumanLineTx { op_id, client_id: Some("c"), opens_lines: true }
     }
 
     #[test]
@@ -9002,5 +9103,335 @@ mod issue264_half_line_tests {
         assert!(!kept_after(64, "\r\nroot@t:/# ", &[&flood, "root@t:/# "]));
         assert!(!kept_after(64, "\r\nroot@t:/# ", &[&flood]));
         assert!(!kept_after(64, "\r\nroot@t:/# ", &[&flood, "KDBG:ti"]));
+    }
+
+    // -----------------------------------------------------------------------
+    // 規則 E：跨連線世代的寫入回報不得改動目前世代的閘門狀態（情況表 E1～E6）
+    // -----------------------------------------------------------------------
+
+    /// 舊 human TX 的寫入結果怎麼回報。
+    #[derive(Clone, Copy, Debug)]
+    enum HumanReport {
+        /// submit 回 `Pending`，最後結果不明。
+        Unknown,
+        /// submit 回 `Pending`，最後確認全部位元組（Windows 重疊寫入）。
+        PendingThenConfirmed,
+        /// submit 當下即接受全部位元組，回報只是確認。
+        AcceptedThenConfirmed,
+    }
+
+    const HUMAN_REPORTS: [HumanReport; 3] = [
+        HumanReport::Unknown,
+        HumanReport::PendingThenConfirmed,
+        HumanReport::AcceptedThenConfirmed,
+    ];
+
+    /// 舊回報到達時新連線上的 human 狀態。
+    #[derive(Clone, Copy, Debug)]
+    enum NewInput {
+        /// 還沒有輸入。
+        Idle,
+        /// 打了半行。
+        HalfLine,
+        /// 執行 `less` 並按了 `q`，兩者都還沒結案。
+        ProgramKey,
+        /// 半行的寫入還沒回報。
+        InFlight,
+    }
+
+    const NEW_INPUTS: [NewInput; 4] = [
+        NewInput::Idle,
+        NewInput::HalfLine,
+        NewInput::ProgramKey,
+        NewInput::InFlight,
+    ];
+
+    impl NewInput {
+        fn apply(self, rig: &Rig) {
+            match self {
+                NewInput::Idle => {}
+                NewInput::HalfLine => rig.human(b"x"),
+                NewInput::ProgramKey => {
+                    rig.human(b"less f\r");
+                    rig.publish("less f\r\nline1\r\n(END)");
+                    rig.human(b"q");
+                }
+                NewInput::InFlight => {
+                    rig.submit_human(b"x", SubmitStep::Accepted(1));
+                }
+            }
+        }
+    }
+
+    /// E1：human raw 的回報 × {結果不明、已確認} × {無終止符、有終止符、Ctrl-C}，重連一次或兩次之後才到：在途 human
+    /// 行、半行與輔助欄位、最後一次 human TX 都不變。
+    #[test]
+    fn i264_stale_epoch_human_report_changes_nothing() {
+        let mut changed = Vec::new();
+        for reconnects in [1, 2] {
+            for input in NEW_INPUTS {
+                for report in HUMAN_REPORTS {
+                    for keys in [&b"e"[..], b"ls\r", b"\x03"] {
+                        let old = Rig::new(4096);
+                        let step = match report {
+                            HumanReport::AcceptedThenConfirmed => SubmitStep::Accepted(keys.len()),
+                            _ => SubmitStep::Pending,
+                        };
+                        let op = old.submit_human(keys, step);
+                        let mut new = old.reconnect();
+                        for _ in 1..reconnects {
+                            new = new.reconnect();
+                        }
+                        input.apply(&new);
+                        let before = new.gate_facts();
+                        match report {
+                            HumanReport::Unknown => old.report_human(op, keys, 0, true),
+                            _ => old.report_human(op, keys, keys.len(), false),
+                        }
+                        let after = new.gate_facts();
+                        if after != before {
+                            let keys = String::from_utf8_lossy(keys);
+                            changed.push(format!(
+                                "重連 {reconnects} 次／{input:?}／{report:?}／{keys:?}\n  前 {before}\n  後 {after}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(changed.is_empty(), "{} 格被舊回報改動：\n{}", changed.len(), changed.join("\n"));
+    }
+
+    fn fence_permit(op: u64, epoch: u64) -> TxPermit {
+        TxPermit {
+            op_id: OpId(op),
+            epoch,
+            owner_gen: 0,
+            fsm_gen: 0,
+            class: TxClass::HumanRaw,
+            source: "human:c".into(),
+            cmd_id: None,
+            log: false,
+            secret_tx: None,
+            input_epoch: Some(0),
+            replay_hold: None,
+            probe_id: None,
+        }
+    }
+
+    /// E2：`observe_tx_submit` 的 Pending 與接受分支不會遇到世代改變，因此不另外判斷世代。整個 `observe_tx_submit` 都在
+    /// Fence 鎖內執行（[`FenceSubmitGate`]），而換世代必須先以同一把鎖改掉 `active_epoch`（停止與接手新 bridge 都是），
+    /// 之後才呼叫 `activate_epoch`：
+    /// - 送出期間取不到 Fence 鎖，世代換不了；
+    /// - 世代換過之後，舊 op 的後續分段被 Fence 拒絕，進不了 `observe_tx_submit`。
+    ///
+    /// 舊 op 只剩寫入結果會跨世代回報，同樣什麼都不改。
+    #[test]
+    fn i264_stale_epoch_pending_submit_changes_nothing() {
+        for (name, step) in [
+            ("Pending", SubmitStep::Pending),
+            ("接受前半", SubmitStep::Accepted(1)),
+        ] {
+            let old = Rig::new(4096);
+            let fence = Fence::new();
+            fence.with(|state| {
+                state.active_epoch = Some(old.epoch);
+                state.frozen = false;
+            });
+            let permit = fence_permit(7, old.epoch);
+            let gate = FenceSubmitGate { fence: &fence, permit: &permit, last_reject: Cell::new(None) };
+            let keys = &b"e\r"[..];
+            // 與 `tx_writer` 的 `ObservedTxSubmitGate` 相同：觀察整段都在 Fence 准許的提交之內。
+            let segment = |offset: usize, step: &SubmitStep| {
+                gate.submit(&mut || {
+                    let mut os_submit = || {
+                        assert!(fence.try_with(|_| ()).is_none(), "{name}：送出期間不得換世代");
+                        step.clone()
+                    };
+                    let (step, _) = old.rx.observe_tx_submit(
+                        None,
+                        false,
+                        old.epoch,
+                        Some((keys, true, offset)),
+                        Some(human_line(7)),
+                        &*old.clock,
+                        &mut os_submit,
+                    );
+                    assert!(fence.try_with(|_| ()).is_none(), "{name}：登記期間不得換世代");
+                    step
+                })
+            };
+            assert!(segment(0, &step).is_ok(), "{name}：同世代的提交應被准許");
+
+            fence.with(|state| state.active_epoch = None);
+            fence.with(|state| state.active_epoch = Some(old.epoch + 1));
+            let new = old.reconnect();
+            new.human(b"x");
+            let before = new.gate_facts();
+            assert!(segment(1, &step).is_err(), "{name}：舊世代的後續分段應被拒絕");
+            assert_eq!(gate.last_reject.get(), Some(FenceReject::StaleEpoch), "{name}");
+            assert_eq!(new.gate_facts(), before, "{name}：被拒絕的分段不得改動閘門狀態");
+            old.report_human(7, keys, 1, true);
+            assert_eq!(new.gate_facts(), before, "{name}：寫入結果不得改動閘門狀態");
+        }
+    }
+
+    /// interactive_send 的四種清行按鍵。
+    const LEASE_KEYS: [&[u8]; 4] = [b"\r", b"\n", b"\x15", b"\x03"];
+
+    /// E3：新世代已有半行，舊 interactive_send 的 CR、LF、Ctrl-U、Ctrl-C 回報不影響它。
+    ///
+    /// 新半行另以「寫入結果不明」開啟：這種半行不增加 `raw_human_tx_seq`，只有世代能分辨舊回報。
+    #[test]
+    fn i264_stale_epoch_lease_report_does_not_clear_new_half_line() {
+        let mut changed = Vec::new();
+        for (when, captured_late) in [("重連前取得送出脈絡", false), ("重連後才取得送出脈絡", true)] {
+            for (how, unknown) in [("已確認的半行", false), ("結果不明的半行", true)] {
+                for keys in LEASE_KEYS {
+                    let old = Rig::new(4096);
+                    old.human(b"e");
+                    let mut submit = old.rx.lease_tx_submit(old.epoch);
+                    assert!(submit.is_some(), "舊世代有半行在途");
+                    let new = old.reconnect();
+                    if unknown {
+                        let op = new.submit_human(b"x", SubmitStep::Pending);
+                        new.report_human(op, b"x", 0, true);
+                    } else {
+                        new.human(b"x");
+                    }
+                    assert!(new.half_line(), "新世代有半行在途");
+                    if captured_late {
+                        submit = old.rx.lease_tx_submit(old.epoch);
+                    }
+                    let before = new.gate_facts();
+                    old.report_lease(keys, submit);
+                    let after = new.gate_facts();
+                    if after != before {
+                        changed.push(format!(
+                            "{when}／{how}／{keys:02x?}\n  前 {before}\n  後 {after}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(changed.is_empty(), "{} 格被舊回報改動：\n{}", changed.len(), changed.join("\n"));
+    }
+
+    /// E4：新世代已有半行，舊 agent 命令的換行回報不影響它。
+    #[test]
+    fn i264_stale_epoch_command_report_does_not_clear_new_half_line() {
+        for payload in [&b"printf X\n"[..], b"printf X\r", b"\n"] {
+            let old = Rig::new(4096);
+            let new = old.reconnect();
+            new.human(b"x");
+            let before = new.gate_facts();
+            old.report_command(payload, payload.len());
+            assert_eq!(new.gate_facts(), before, "{payload:02x?}：舊命令的換行不得清掉新半行");
+            assert!(new.half_line(), "{payload:02x?}：半行仍在途");
+        }
+    }
+
+    /// E5（守門）：世代相同時各種回報的結果與加入規則 E 之前相同。除了一般情況，也涵蓋測試台會用到的兩種：RX 尚未被
+    /// 任何世代接管，以及 writer 比接管的世代新（`human_boundary_after_submit` 以保守邊界處理）。
+    #[test]
+    fn i264_same_epoch_reports_unchanged() {
+        #[derive(Clone, Copy, Debug)]
+        enum Path {
+            Human(HumanReport),
+            Lease,
+            Command(usize),
+        }
+        use HumanReport::{AcceptedThenConfirmed, PendingThenConfirmed, Unknown};
+        // （回報路徑, 位元組, 之後的在途 human 行數, 半行是否在途, 是否等 Ctrl-C 之後的 prompt）
+        let rows: [(Path, &[u8], usize, bool, bool); 15] = [
+            (Path::Human(Unknown), b"e", 0, true, false),
+            (Path::Human(Unknown), b"ls\r", 1, true, false),
+            (Path::Human(Unknown), b"\x03", 0, true, false),
+            (Path::Human(PendingThenConfirmed), b"e", 0, true, false),
+            (Path::Human(PendingThenConfirmed), b"ls\r", 1, false, false),
+            (Path::Human(PendingThenConfirmed), b"\x03", 0, true, true),
+            (Path::Human(AcceptedThenConfirmed), b"e", 0, true, false),
+            (Path::Human(AcceptedThenConfirmed), b"ls\r", 1, false, false),
+            (Path::Human(AcceptedThenConfirmed), b"\x03", 0, true, true),
+            (Path::Lease, b"\r", 0, false, false),
+            (Path::Lease, b"\n", 0, false, false),
+            (Path::Lease, b"\x15", 0, false, false),
+            (Path::Lease, b"\x03", 0, true, true),
+            (Path::Command(9), b"printf X\n", 0, false, false),
+            (Path::Command(8), b"printf X\n", 0, true, false),
+        ];
+        for setup in ["同世代", "尚未接管", "writer 較新"] {
+            for (path, bytes, lines, half_line, ctrl_c) in rows {
+                let mut rig = Rig::new(4096);
+                match setup {
+                    "尚未接管" => rig.rx.actor_dispatch_gate().state.lock().unwrap().active_rx_epoch = None,
+                    "writer 較新" => rig.epoch = 2,
+                    _ => {}
+                }
+                match path {
+                    Path::Human(report) => {
+                        let step = match report {
+                            AcceptedThenConfirmed => SubmitStep::Accepted(bytes.len()),
+                            _ => SubmitStep::Pending,
+                        };
+                        let op = rig.submit_human(bytes, step);
+                        let unknown = matches!(report, Unknown);
+                        rig.report_human(op, bytes, if unknown { 0 } else { bytes.len() }, unknown);
+                    }
+                    Path::Lease => {
+                        rig.human(b"e");
+                        let submit = rig.rx.lease_tx_submit(rig.epoch);
+                        rig.report_lease(bytes, submit);
+                    }
+                    Path::Command(confirmed) => {
+                        rig.human(b"e");
+                        rig.report_command(bytes, confirmed);
+                    }
+                }
+                let what = format!("{setup}／{path:?}／{:?}", String::from_utf8_lossy(bytes));
+                assert_eq!(rig.lines(), lines, "{what}：在途 human 行數");
+                assert_eq!(rig.half_line(), half_line, "{what}：半行");
+                let gate = rig.rx.actor_dispatch_gate();
+                let waits_prompt = gate.state.lock().unwrap().half_line.ctrl_c.is_some();
+                assert_eq!(waits_prompt, ctrl_c, "{what}：Ctrl-C 邊界");
+            }
+        }
+    }
+
+    /// E6：BC-22 的事件紀錄保留舊 TX 登記當下的狀態；晚到的舊回報不把它改寫成新世代的現況，也不改寫新世代自己的事件。
+    #[test]
+    fn i264_stale_epoch_report_keeps_completion_history() {
+        let mut changed = Vec::new();
+        for input in NEW_INPUTS {
+            for report in HUMAN_REPORTS {
+                for keys in [&b"e"[..], b"ls\r"] {
+                    let old = Rig::new(4096);
+                    // 命令的完成判定正在擷取。
+                    old.rx.actor_dispatch_gate().state.lock().unwrap().completion_capture_op_id = Some(1);
+                    let step = match report {
+                        HumanReport::AcceptedThenConfirmed => SubmitStep::Accepted(keys.len()),
+                        _ => SubmitStep::Pending,
+                    };
+                    let op = old.submit_human(keys, step);
+                    let registered = old.history();
+                    assert_eq!(registered.len(), 1, "應有舊 TX 的登記事件");
+                    assert_eq!(registered[0].2.epoch, Some(1), "登記當下是舊世代");
+                    let new = old.reconnect();
+                    input.apply(&new);
+                    let before = new.history();
+                    assert_eq!(before[0], registered[0], "換世代不改寫登記事件");
+                    let unknown = matches!(report, HumanReport::Unknown);
+                    old.report_human(op, keys, if unknown { 0 } else { keys.len() }, unknown);
+                    if new.history() != before {
+                        let keys = String::from_utf8_lossy(keys);
+                        let after = new.history();
+                        changed.push(format!(
+                            "{input:?}／{report:?}／{keys:?}\n  前 {before:?}\n  後 {after:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(changed.is_empty(), "{} 格被舊回報改寫：\n{}", changed.len(), changed.join("\n"));
     }
 }

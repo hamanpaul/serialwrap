@@ -23,7 +23,7 @@ use std::time::Duration;
 use common::repo_path;
 use support::*;
 use sw_core::human_console::hub::{spawn_hub_with, HubCmd, HubHandle};
-use sw_core::mailbox::ControlEvent;
+use sw_core::mailbox::{ControlEvent, DetachReason};
 use sw_core::session_core::{PtyInfo, SessionRequest};
 use sw_pal::fakes::console::{FakeConsoleFactory, FakeConsoleRef, FakeIo};
 use sw_pal::traits::Clock;
@@ -1841,4 +1841,97 @@ fn i264_late_write_result_ignores_stale_candidate() {
         advance_tick(h, Duration::from_millis(900));
         assert_waiting(h, &id, &format!("{what}：推進 900 ms 之後"));
     });
+}
+
+/// 舊連線的 human TX 已被 UART 接受、寫入結果還沒回報時裝置斷線重連。daemon 一定先收完舊 writer 的回報，才開新連線：
+/// - 停止時 `IoWorker::finish_async` 先等 writer thread 結束才關閉序列埠並送 `WorkerStopped`，寫入結果由同一條 thread
+///   回報，所以一定在 `WorkerStopped` 之前；
+/// - `SessionCore` 收到 `WorkerStopped` 之前停在 RECOVERING，`device_attached` 不開埠；
+/// - submit 還沒返回時 writer 持有 Fence 鎖，停止與換世代都要先取得同一把鎖。
+///
+/// 因此整合層做不出「重連之後舊回報才到」，由 `uart_bridge` 的單元測試（情況表 E1～E6）涵蓋；這裡鎖定上述保證，並確認
+/// 重連回 READY 之後命令不等待、正常完成。
+fn assert_old_report_precedes_new_connection(keys: &[u8]) {
+    use sw_pal::fakes::FakeWriteStep;
+    use sw_pal::{PalError, PalErrorKind};
+    let lost = || PalError::plain(PalErrorKind::Io, "[Errno 5] Input/output error");
+    let unknown = FakeWriteStep::UnknownPause { confirmed: 0, error: lost() };
+    let confirmed = FakeWriteStep::AcceptThenErrorPause(keys.len(), lost());
+    let cells = [
+        ("結果不明".to_string(), Some(unknown)),
+        ("已確認".to_string(), Some(confirmed)),
+        ("submit 未返回".to_string(), None),
+    ];
+    each_cell(cells, |what, step| {
+        let g = gate_rig();
+        let h = &g.h;
+        let held = match step {
+            Some(step) => {
+                h.dev.script_write(vec![step]);
+                None
+            }
+            None => Some(hold_next_tx(h, HoldPoint::SubmitNotReturned, keys.len())),
+        };
+        let opened = h.dev.open_attempts();
+        g.console.push_input(keys);
+        match held.as_ref() {
+            Some(held) => held.wait_accepted(),
+            None => assert!(h.dev.wait_paused(Duration::from_secs(5)), "{what}：TX 未停在回報之前"),
+        }
+
+        // 斷線後裝置馬上回來：舊 writer 還沒回報，不得開新連線。
+        let attached = || ControlEvent::DeviceAttached {
+            by_id: DEVICE_BY_ID.into(),
+            real_path: REAL_PATH.into(),
+        };
+        h.send_control(ControlEvent::DeviceDetached {
+            by_id: DEVICE_BY_ID.into(),
+            reason: DetachReason::Removed,
+        });
+        h.send_control(attached());
+        match held {
+            Some(held) => {
+                // actor 要取得 Fence 鎖才能停止舊連線，此時不得送 session 請求。
+                assert!(h.fence.try_with(|_| ()).is_none(), "{what}：submit 期間不得換世代");
+                assert_eq!(h.dev.open_attempts(), opened, "{what}：不得開新連線");
+                held.release();
+            }
+            None => {
+                h.wait_state("RECOVERING");
+                h.send_control(attached());
+                let _ = h.get_state();
+                h.wait_state("RECOVERING");
+                assert_eq!(h.fence.with(|f| f.active_epoch), None, "{what}：舊世代已失效");
+                assert_eq!(h.dev.open_attempts(), opened, "{what}：不得開新連線");
+                assert_eq!(h.dev.close_count(), 0, "{what}：舊連線尚未關閉");
+                h.dev.release_pause();
+            }
+        }
+
+        h.wait_state("DETACHED");
+        assert_eq!(h.dev.close_count(), 1, "{what}：舊 writer 回報後才關閉舊連線");
+        let _ = h.dev.take_tx();
+        h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
+        h.send_control(attached());
+        h.wait_state("READY");
+        h.wait_for("重新 READY 的 prompt 已發布", |h| {
+            h.rx.snapshot_from(0).text.ends_with(READY_PROMPT)
+        });
+        assert_eq!(h.dev.open_attempts(), opened + 1, "{what}：只開一條新連線");
+        assert_eq!(h.rx.human_lines_open_for_test(), 0, "{what}：新連線沒有在途 human 行");
+        assert!(!h.rx.human_tx_state().raw_line_open, "{what}：新連線沒有半行");
+        submit_not_waiting_done(h, what);
+    });
+}
+
+/// HL37：human 送 `e`，UART 已接受、回報未到時斷線重連；新連線上的命令不等待。
+#[test]
+fn i264_old_epoch_key_report_does_not_close_new_gate() {
+    assert_old_report_precedes_new_connection(b"e");
+}
+
+/// HL38：同 HL37，human 送 `ls\r`：新連線上也不留在途 human 行。
+#[test]
+fn i264_old_epoch_enter_report_does_not_open_human_line() {
+    assert_old_report_precedes_new_connection(b"ls\r");
 }
