@@ -31,7 +31,7 @@ import stage3_fakes as fakes
 from tools.stage3 import ab_manifest, jsonio
 from tools.stage3.reason_codes import HarnessError
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+# 本檔混合不同平台與資源的測試，依 tests/test_resource_markers.py 的規則，marker 一律放在函式層。
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENDPOINT = "tcp://127.0.0.1:48700"
@@ -180,6 +180,8 @@ def instances():
 # ---------------------------------------------------------------- 實例建立與隔離（plan 列出的測試）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_b_instance_never_reuses_a_root(tmp_path, instances):
     m = _load(tmp_path)
     a = _fresh(m, tmp_path, side=0, base_env={"SERIALWRAP_ENDPOINT": "tcp://x"})
@@ -195,16 +197,22 @@ def test_b_instance_never_reuses_a_root(tmp_path, instances):
     assert a.env["SERIALWRAP_CLI_EXE"] == str(m.sides[0].cli_exe)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_reused_root_rejected(tmp_path, instances):
     m = _load(tmp_path)
     instances.append(_fresh(m, tmp_path))
     _raises("HARNESS_DUT_NOT_CLEAN", lambda: _fresh(m, tmp_path), match="instance root reused")
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_side_env_marks_side():
     assert _dut().side_env({}, side="B", round=2) == {"SW_STAGE3_SIDE": "B", "SW_STAGE3_ROUND": "2"}
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("bad_round", [0, -1, True, "1", 1.0], ids=["zero", "negative", "bool", "str", "float"])
 def test_round_must_be_positive_int(tmp_path, bad_round):
     m = _load(tmp_path)
@@ -213,6 +221,8 @@ def test_round_must_be_positive_int(tmp_path, bad_round):
     assert not (tmp_path / "out").exists() or not any((tmp_path / "out").iterdir())
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_relative_base_dir_yields_absolute_paths(tmp_path, instances, monkeypatch):
     m = _load(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -224,6 +234,8 @@ def test_relative_base_dir_yields_absolute_paths(tmp_path, instances, monkeypatc
         assert Path(inst.env[key]).is_absolute(), key
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_instance_env_is_read_only_and_hidden_from_repr(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path, base_env={"SW_T5_SECRET_PROBE": "hunter2"})
@@ -234,6 +246,8 @@ def test_instance_env_is_read_only_and_hidden_from_repr(tmp_path, instances):
         inst.env["SERIALWRAP_STATE_DIR"] = "elsewhere"  # type: ignore[index]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_fresh_instance_rejects_side_not_in_manifest(tmp_path):
     m = _load(tmp_path)
     foreign = dataclasses.replace(m.sides[0], label="C")
@@ -241,6 +255,8 @@ def test_fresh_instance_rejects_side_not_in_manifest(tmp_path):
         m, foreign, round=1, base_dir=tmp_path / "out", base_env={}))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_report_dir_created_under_root(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -270,6 +286,8 @@ def _conftest_keys() -> tuple[set[str], set[str]]:
     return assigned, popped
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_isolated_dir_keys_match_conftest_overrides():
     assigned, _ = _conftest_keys()
     managed_extra = {"SERIALWRAP_INSTALL_ROOT", "SERIALWRAP_TEST_SYSTEM_CONFIG_PATH"}
@@ -277,6 +295,8 @@ def test_isolated_dir_keys_match_conftest_overrides():
     assert len(_dut().ISOLATED_DIR_KEYS) == len(set(_dut().ISOLATED_DIR_KEYS)) == 9
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_drops_every_inherited_serialwrap_key(tmp_path, instances):
     """先刪除全部 SERIALWRAP_*：conftest 會 pop 的鍵與產品另外讀的鍵，外層值都不得留在實例 env。"""
     _, popped = _conftest_keys()
@@ -302,6 +322,8 @@ def _managed_keys() -> set[str]:
                "SERIALWRAP_TEST_DEVICE_ALLOWLIST"})
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_isolated_env_points_under_root(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path, base_env={"SERIALWRAP_ENDPOINT": "tcp://x", "SERIALWRAP_TEST_DEVICE_ALLOWLIST": "COM9"})
@@ -321,6 +343,8 @@ def test_l15_isolated_env_points_under_root(tmp_path, instances):
     assert Path(inst.env["SERIALWRAP_RUN_DIR"]).is_dir()
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_system_config_and_install_root_inside_instance(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path, base_env={"SERIALWRAP_TEST_SYSTEM_CONFIG_PATH": "/etc/serialwrap/config.yaml",
@@ -332,6 +356,8 @@ def test_l15_system_config_and_install_root_inside_instance(tmp_path, instances)
     assert inst.root in Path(inst.env["SERIALWRAP_INSTALL_ROOT"]).parents
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_daemon_env_file_is_empty_file_inside_instance(tmp_path, instances, monkeypatch):
     """裁決 3 修改點：DAEMON_ENV_FILE 指向實例內內容為空的檔案，不是空字串。
 
@@ -356,6 +382,8 @@ def test_l15_daemon_env_file_is_empty_file_inside_instance(tmp_path, instances, 
     assert not any("hunter2" in value for value in inst.env.values())
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_default_base_env_comes_from_process_env(tmp_path, instances, monkeypatch):
     monkeypatch.setenv("SERIALWRAP_ENDPOINT", "tcp://host")
     monkeypatch.setenv("SERIALWRAP_TEST_DEVICE_ALLOWLIST", "COM9")
@@ -372,6 +400,8 @@ def test_default_base_env_comes_from_process_env(tmp_path, instances, monkeypatc
 # ---------------------------------------------------------------- artifact env 與 AB_LABEL（裁決 10）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_artifact_env_selects_side_artifacts(tmp_path):
     m = _load(tmp_path)
     env = _dut().artifact_env(m, m.sides[1])
@@ -380,6 +410,8 @@ def test_artifact_env_selects_side_artifacts(tmp_path):
     assert env["SERIALWRAP_DAEMON_EXE"] == str(m.sides[1].daemon_exe)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(("stage", "expected_prefix"), [("3", ("rust", "rust")), ("1B", ("python", "rust"))])
 def test_ab_label_prefix_follows_cli_implementation(tmp_path, stage, expected_prefix):
     """label 以 rust 開頭與否，必須與該側 release manifest 的 components.cli.implementation 一致。"""
@@ -392,6 +424,8 @@ def test_ab_label_prefix_follows_cli_implementation(tmp_path, stage, expected_pr
     assert labels[0] != labels[1]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("implementation", ["", "go", None, 1], ids=["empty", "unknown", "missing", "non-string"])
 def test_ab_label_unknown_cli_kind_is_invalid(tmp_path, implementation):
     m = _load(tmp_path)
@@ -404,6 +438,8 @@ def test_ab_label_unknown_cli_kind_is_invalid(tmp_path, implementation):
     _raises("HARNESS_MANIFEST_INVALID", lambda: _dut().artifact_env(m, side))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("run_id", ["abc.def", "abc_def", "abc-def"])
 def test_ab_label_normalizes_run_id_to_label_format(tmp_path, run_id):
     m = _load(tmp_path)
@@ -413,12 +449,16 @@ def test_ab_label_normalizes_run_id_to_label_format(tmp_path, run_id):
     assert "abc-def" in label
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("run_id", ["a..b", "a._b", "-abc"])
 def test_ab_label_rejects_run_id_that_cannot_form_valid_label(tmp_path, run_id):
     m = dataclasses.replace(_load(tmp_path), run_id=run_id)
     _raises("HARNESS_MANIFEST_INVALID", lambda: _dut().artifact_env(m, m.sides[1]))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(
     "run_id",
     ["s21-x", "1b", "1a", "1a-win", "s22", "s29-y", "p7", "p7-ab", "linux", "s21_x", "1b.dev",
@@ -436,6 +476,8 @@ def test_ab_label_rejects_reserved_gate_run_slug(tmp_path, run_id):
         _raises("HARNESS_MANIFEST_INVALID", lambda side=side: _dut().artifact_env(m, side))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("run_id", ["s2x", "s2", "linuxish", "test-1b", "p70", "1c", "x-s21"])
 def test_ab_label_accepts_run_slug_outside_reserved_prefixes(tmp_path, run_id):
     """正向對照：`1a`、`1b`、`p7`、`linux` 須以 `-` 或結尾分界才算保留字；`s2` 後面不是數字也不算。"""
@@ -447,6 +489,8 @@ def test_ab_label_accepts_run_slug_outside_reserved_prefixes(tmp_path, run_id):
 # ---------------------------------------------------------------- Windows l1.5 allowlist（裁決 2）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_allowlist_env(tmp_path, instances):
     m = _win_l15(tmp_path, ["COM20", "COM21"], pair={"daemon_side": "COM20", "bridge_side": "COM21"})
     inst = _fresh(m, tmp_path, base_env={"SERIALWRAP_TEST_DEVICE_ALLOWLIST": "COM99"})
@@ -454,6 +498,8 @@ def test_windows_allowlist_env(tmp_path, instances):
     assert inst.env["SERIALWRAP_TEST_DEVICE_ALLOWLIST"] == "COM20"   # 只放 daemon 端；外層舊值被移除後重設
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("allowlist", [["COM20", ""], [" "], ["COM20", "com20"], ["COM20", "COM20"]],
                          ids=["empty-entry", "blank-entry", "casefold-duplicate", "duplicate"])
 def test_allowlist_empty_or_duplicate_entry_fails_closed(tmp_path, allowlist):
@@ -461,11 +507,15 @@ def test_allowlist_empty_or_duplicate_entry_fails_closed(tmp_path, allowlist):
     _raises("HARNESS_MANIFEST_INVALID", lambda: _fresh(m, tmp_path))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_allowlist_daemon_side_must_be_declared(tmp_path):
     m = _win_l15(tmp_path, ["COM21"], pair={"daemon_side": "COM20", "bridge_side": "COM21"})
     _raises("HARNESS_MANIFEST_INVALID", lambda: _fresh(m, tmp_path))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_allowlist_not_set_without_com_pair(tmp_path, instances):
     m = _win_l15(tmp_path, ["COM20"])
     inst = _fresh(m, tmp_path, base_env={"SERIALWRAP_TEST_DEVICE_ALLOWLIST": "COM99"})
@@ -473,6 +523,8 @@ def test_allowlist_not_set_without_com_pair(tmp_path, instances):
     assert "SERIALWRAP_TEST_DEVICE_ALLOWLIST" not in inst.env
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_allowlist_not_set_off_windows(tmp_path, instances):
     m = _load(tmp_path, test_device_allowlist=["COM9"])
     inst = _fresh(m, tmp_path, base_env={"SERIALWRAP_TEST_DEVICE_ALLOWLIST": "COM8"})
@@ -483,6 +535,8 @@ def test_allowlist_not_set_off_windows(tmp_path, instances):
 # ---------------------------------------------------------------- l1.5 實例新鮮度自檢（裁決 1）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_clean_passes(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -490,6 +544,8 @@ def test_l15_clean_passes(tmp_path, instances):
     assert _verify(m, inst) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_leftover_state_json_detected(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -498,6 +554,8 @@ def test_leftover_state_json_detected(tmp_path, instances):
     assert _verify(m, inst) == ["state.json present"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_leftover_wal_and_run_detected(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -507,6 +565,8 @@ def test_l15_leftover_wal_and_run_detected(tmp_path, instances):
     assert _verify(m, inst) == ["wal not empty", "run dir not empty"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_host_l15_wal_walk_and_iterative_delete_use_paths(tmp_path, instances, monkeypatch):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -539,6 +599,8 @@ def test_windows_host_l15_wal_walk_and_iterative_delete_use_paths(tmp_path, inst
         assert not os.path.lexists(run_dir)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_run_dir_dev_subdir_is_allowed(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -547,6 +609,8 @@ def test_l15_run_dir_dev_subdir_is_allowed(tmp_path, instances):
     assert _verify(m, inst) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_verify_clean_runs_no_commands(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -559,12 +623,16 @@ def test_l15_verify_clean_runs_no_commands(tmp_path, instances):
 # ---------------------------------------------------------------- profile 凍結
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_missing_profile_file_is_drift(tmp_path):
     m = _load(tmp_path)
     (tmp_path / "profiles" / "default.yaml").unlink()
     _raises("HARNESS_MANIFEST_DRIFT", lambda: _fresh(m, tmp_path))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_profile_sha_mismatch_is_drift(tmp_path):
     m = _load(tmp_path)
     (tmp_path / "profiles" / "default.yaml").write_text("changed: true\n", encoding="utf-8")
@@ -580,6 +648,8 @@ def _with_profiles(tmp_path: Path, rows: list[tuple[str, Path]]) -> Any:
     return ab_manifest.load_manifest(manifest, repo_root=tmp_path)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("other_name", ["default.yaml", "DEFAULT.yaml"], ids=["same", "casefold"])
 def test_duplicate_profile_name_is_rejected(tmp_path, other_name):
     """不同目錄下同名（不分大小寫）的 profile 攤平到 root/profiles 會互相覆寫 → HARNESS_MANIFEST_INVALID。"""
@@ -592,6 +662,8 @@ def test_duplicate_profile_name_is_rejected(tmp_path, other_name):
     _raises("HARNESS_MANIFEST_INVALID", lambda: _fresh(m, tmp_path))
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_profiles_copied_into_instance(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -603,6 +675,8 @@ def test_profiles_copied_into_instance(tmp_path, instances):
 # ---------------------------------------------------------------- l2／l3：設定與模板（裁決 4、5、11）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_requires_endpoint(tmp_path):
     # L23-3（5B-3、D9 第 1 項）起，T3 載入即拒收沒有 endpoint 的 L2 manifest；這裡改以載入後
     # 清空 endpoint 的方式，繼續核對 dut_state 建實例時的第二道防線。
@@ -611,6 +685,8 @@ def test_hardware_requires_endpoint(tmp_path):
     _raises("HARNESS_MANIFEST_INVALID", lambda: _fresh(m, tmp_path, base_env=_bench_env(tmp_path)), match="endpoint")
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_verify_requires_endpoint_before_any_command(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -619,6 +695,8 @@ def test_hardware_verify_requires_endpoint_before_any_command(tmp_path):
     assert runner.calls == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_clean_passes(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -630,6 +708,8 @@ def test_hardware_clean_passes(tmp_path):
     assert all(isinstance(c["timeout"], (int, float)) and 0 < c["timeout"] < float("inf") for c in runner.calls)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l2_inherits_bench_env_but_pops_endpoint(tmp_path):
     m = _hw(tmp_path)
     bench = _bench_env(tmp_path)
@@ -641,6 +721,8 @@ def test_l2_inherits_bench_env_but_pops_endpoint(tmp_path):
     assert not (inst.root / "run-dir.txt").exists()
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_unconfigured_reset_fails_closed(tmp_path):
     m = _hw(tmp_path, **{"dut.reset_argv": []})
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -649,6 +731,8 @@ def test_hardware_unconfigured_reset_fails_closed(tmp_path):
     assert "rig reset" not in [c["sub"] for c in runner.calls]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("overrides", [{"dut.fingerprint_argv": []}, {"dut.expected_fingerprint": {}}],
                          ids=["no-command", "no-expected"])
 def test_hardware_unconfigured_fingerprint_fails_closed(tmp_path, overrides):
@@ -657,6 +741,8 @@ def test_hardware_unconfigured_fingerprint_fails_closed(tmp_path, overrides):
     assert _verify(m, inst, _hw_runner()) == ["dut fingerprint not configured"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_all_argv_rendered_before_reset(tmp_path):
     m = _hw(tmp_path, **{"dut.fingerprint_argv": ["{cli_exe}", "rig", "fingerprint", "{seed:04d}"]})
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -665,6 +751,8 @@ def test_all_argv_rendered_before_reset(tmp_path):
     assert runner.calls == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_invalid_fingerprint_pattern_rejected_before_reset(tmp_path):
     m = _hw(tmp_path, **{"dut.expected_fingerprint": {"uptime_s": "[0-9"}})
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -673,6 +761,8 @@ def test_invalid_fingerprint_pattern_rejected_before_reset(tmp_path):
     assert runner.calls == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_empty_board_name_is_invalid(tmp_path):
     m = _hw(tmp_path, **{"dut.boards": ["COM0", ""]})
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -681,6 +771,8 @@ def test_empty_board_name_is_invalid(tmp_path):
     assert runner.calls == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_templates_render_repo_root_and_out_dir(tmp_path):
     m = _hw(tmp_path, **{"dut.reset_argv": ["{repo_root}/r.sh", "{out_dir}"]})
     base_dir = tmp_path / "out"
@@ -690,6 +782,8 @@ def test_templates_render_repo_root_and_out_dir(tmp_path):
     assert runner.calls[0]["argv"] == [f"{m.repo_root}/r.sh", str(base_dir.resolve())]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_verify_clean_rejects_side_mismatch(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -701,6 +795,8 @@ def test_verify_clean_rejects_side_mismatch(tmp_path):
 # ---------------------------------------------------------------- l2／l3：reset（裁決 6）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_reset_failure(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -709,6 +805,8 @@ def test_hardware_reset_failure(tmp_path):
     assert [c["sub"] for c in runner.calls] == ["rig reset"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_reset_timeout_reported(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -717,6 +815,8 @@ def test_reset_timeout_reported(tmp_path):
     assert [c["sub"] for c in runner.calls] == ["rig reset"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_reset_oserror_is_reported_not_raised(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -728,6 +828,8 @@ def test_reset_oserror_is_reported_not_raised(tmp_path):
 # ---------------------------------------------------------------- l2／l3：READY 等待與 session list（裁決 6）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_board_not_ready(tmp_path):
     m = _hw(tmp_path, **{"dut.boards": ["COM0", "COM1"]})
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -736,6 +838,8 @@ def test_hardware_board_not_ready(tmp_path):
     assert "rig fingerprint" not in [c["sub"] for c in runner.calls]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_waits_until_boards_ready(tmp_path):
     m = _hw(tmp_path, **{"dut.boards": ["COM0", "COM1"]})
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -748,6 +852,8 @@ def test_hardware_waits_until_boards_ready(tmp_path):
     assert [c["sub"] for c in runner.calls].count("session list") == 3
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_ready_wait_is_bounded_by_timeout(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -762,6 +868,8 @@ def test_ready_wait_is_bounded_by_timeout(tmp_path):
     assert 100 <= polls <= 122
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(
     ("elapsed", "expected"),
     [
@@ -784,6 +892,8 @@ def test_ready_reply_is_accepted_only_on_or_before_deadline(tmp_path, elapsed, e
     assert bool(fingerprint_calls) is (elapsed <= _dut().READY_TIMEOUT_S)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_first_ready_poll_after_deadline_marks_every_board_not_ready(tmp_path):
     boards = ["COM0", "COM1"]
     m = _hw(tmp_path, **{"dut.boards": boards})
@@ -799,6 +909,8 @@ def test_first_ready_poll_after_deadline_marks_every_board_not_ready(tmp_path):
     assert "rig fingerprint" not in [call["sub"] for call in runner.calls]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_late_ready_reply_keeps_last_pre_deadline_not_ready_boards(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -822,6 +934,8 @@ def test_late_ready_reply_keeps_last_pre_deadline_not_ready_boards(tmp_path):
     assert "rig fingerprint" not in [call["sub"] for call in runner.calls]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_ready_poll_subprocess_timeout_is_bounded_by_remaining_time(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -852,6 +966,8 @@ def test_ready_poll_subprocess_timeout_is_bounded_by_remaining_time(tmp_path):
         assert call["timeout"] <= remaining
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(
     ("sessions", "expected_boards"),
     [
@@ -867,6 +983,8 @@ def test_session_list_missing_or_duplicate_rows_not_ready(tmp_path, sessions, ex
     assert _verify(m, inst, runner) == [f"board not READY: {b}" for b in expected_boards] + ["dut not ready after reset"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("session_result", [
     {"rc": 2, "stdout": ""},
     {"rc": -1, "stdout": "", "timed_out": True},
@@ -880,6 +998,8 @@ def test_session_list_failure_is_not_ready(tmp_path, session_result):
     assert _verify(m, inst, runner) == ["board not READY: COM0", "dut not ready after reset"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_session_list_passes_endpoint(tmp_path, layer):
     m = _hw(tmp_path, layer=layer)
@@ -893,6 +1013,8 @@ def test_session_list_passes_endpoint(tmp_path, layer):
 # ---------------------------------------------------------------- l2／l3：fingerprint（裁決 7）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_fingerprint_mismatch(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -900,6 +1022,8 @@ def test_hardware_fingerprint_mismatch(tmp_path):
     assert _verify(m, inst, runner) == ["fingerprint mismatch: uptime_s"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(
     ("value", "pattern", "expected"),
     [
@@ -922,6 +1046,8 @@ def test_fingerprint_value_rules(tmp_path, value, pattern, expected):
     assert _verify(m, inst, runner) == expected
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_fingerprint_missing_key_is_mismatch(tmp_path):
     m = _hw(tmp_path, **{"dut.expected_fingerprint": {"a": ".*", "b": ".*"}})
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -929,6 +1055,8 @@ def test_fingerprint_missing_key_is_mismatch(tmp_path):
     assert _verify(m, inst, runner) == ["fingerprint mismatch: b"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("fingerprint_result", [
     {"rc": 3, "stdout": json.dumps({"uptime_s": "42"})},
     {"rc": 0, "stdout": "not json"},
@@ -944,6 +1072,8 @@ def test_fingerprint_command_failure_is_unavailable(tmp_path, fingerprint_result
     assert _verify(m, inst, runner) == ["fingerprint unavailable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_fingerprint_oserror_is_unavailable_not_raised(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env=_bench_env(tmp_path))
@@ -964,17 +1094,23 @@ def _hw_with_state(tmp_path: Path, content: str | bytes | None) -> tuple[Any, An
     return m, _fresh(m, tmp_path, base_env=env)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_missing_is_clean(tmp_path):
     m, inst = _hw_with_state(tmp_path, None)
     assert _verify(m, inst, _hw_runner()) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_directory_is_unreadable(tmp_path):
     m, inst = _hw_with_state(tmp_path, None)
     (Path(inst.env["SERIALWRAP_STATE_DIR"]) / "state.json").mkdir()
     assert _verify(m, inst, _hw_runner()) == ["state unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("bindings", [
     {"COM0": {"device": "/tmp/fake-ttyUSB"}},
     {"COM0": {"device": "C:\\Users\\x\\AppData\\Local\\Temp\\sw-pytest-iso-abc\\by-id\\dev"}},
@@ -985,6 +1121,8 @@ def test_hardware_state_polluted(tmp_path, bindings):
     assert _verify(m, inst, _hw_runner()) == ["state polluted"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(
     "leaf, expected",
     [("/tmp/x", ["state polluted"]), ("COM0", [])],
@@ -998,6 +1136,8 @@ def test_hardware_state_600_nested_arrays_are_fully_checked(tmp_path, leaf, expe
     assert _verify(m, inst, _hw_runner()) == expected
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_deep_mapping_key_is_checked(tmp_path):
     raw = '{"bindings":{"COM0":' + '{"nested":' * 600 + '{"/tmp/x":"COM0"}' + "}" * 600 + "}}"
     json.loads(raw)  # 確認深層 dict 輸入有效，並將污染字串放在 mapping key。
@@ -1006,6 +1146,8 @@ def test_hardware_state_deep_mapping_key_is_checked(tmp_path):
     assert _verify(m, inst, _hw_runner()) == ["state polluted"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_unexpected_pollution_walk_error_is_unreadable(tmp_path, monkeypatch):
     m, inst = _hw_with_state(tmp_path, json.dumps({"bindings": {"COM0": "COM0"}}))
     dut = _dut()
@@ -1018,11 +1160,15 @@ def test_hardware_state_unexpected_pollution_walk_error_is_unreadable(tmp_path, 
     assert _verify(m, inst, _hw_runner()) == ["state unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_real_bindings_are_clean(tmp_path):
     m, inst = _hw_with_state(tmp_path, json.dumps({"bindings": {"COM0": {"device": "/dev/serial/by-id/usb-FTDI"}}}))
     assert _verify(m, inst, _hw_runner()) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("content", ["{", "[]", '{"bindings": []}', b"\xff\xfe"],
                          ids=["truncated", "not-object", "bindings-not-object", "not-utf8"])
 def test_hardware_state_unreadable_is_violation(tmp_path, content):
@@ -1030,6 +1176,8 @@ def test_hardware_state_unreadable_is_violation(tmp_path, content):
     assert _verify(m, inst, _hw_runner()) == ["state unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_dir_keyword_overrides_env(tmp_path):
     """裁決 8：路徑取該側 testbed 的 state_dir（由呼叫端以 state_dir 傳入），優先於 inst.env。"""
     m, inst = _hw_with_state(tmp_path, None)
@@ -1039,6 +1187,8 @@ def test_hardware_state_dir_keyword_overrides_env(tmp_path):
     assert _verify(m, inst, _hw_runner(), state_dir=testbed_state) == ["state polluted"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_dir_unknown_is_violation(tmp_path):
     m = _hw(tmp_path)
     inst = _fresh(m, tmp_path, base_env={})
@@ -1046,6 +1196,8 @@ def test_hardware_state_dir_unknown_is_violation(tmp_path):
     assert _verify(m, inst, _hw_runner()) == ["state dir unknown"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
 def test_hardware_state_lookup_error_is_unreadable(tmp_path, monkeypatch, error_type):
     m, inst = _hw_with_state(tmp_path, None)
@@ -1055,6 +1207,8 @@ def test_hardware_state_lookup_error_is_unreadable(tmp_path, monkeypatch, error_
     assert _verify(m, inst, _hw_runner()) == ["state unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
 def test_l15_state_lookup_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
     m = _load(tmp_path)
@@ -1065,6 +1219,8 @@ def test_l15_state_lookup_error_is_unreadable(tmp_path, monkeypatch, error_type,
     assert _verify(m, inst) == ["state unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
 def test_l15_wal_root_scan_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
     m = _load(tmp_path)
@@ -1074,6 +1230,8 @@ def test_l15_wal_root_scan_error_is_unreadable(tmp_path, monkeypatch, error_type
     assert _verify(m, inst) == ["wal unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
 def test_l15_wal_child_scan_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
     m = _load(tmp_path)
@@ -1085,6 +1243,8 @@ def test_l15_wal_child_scan_error_is_unreadable(tmp_path, monkeypatch, error_typ
     assert _verify(m, inst) == ["wal unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("error_type", [PermissionError, NotADirectoryError], ids=["permission", "not-directory"])
 def test_l15_run_dir_scan_error_is_unreadable(tmp_path, monkeypatch, error_type, instances):
     m = _load(tmp_path)
@@ -1095,6 +1255,8 @@ def test_l15_run_dir_scan_error_is_unreadable(tmp_path, monkeypatch, error_type,
     assert _verify(m, inst) == ["run dir unreadable"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_directory_without_file_is_clean(tmp_path):
     m, inst = _hw_with_state(tmp_path, None)
     state_dir = Path(inst.env["SERIALWRAP_STATE_DIR"])
@@ -1102,6 +1264,8 @@ def test_hardware_state_directory_without_file_is_clean(tmp_path):
     assert _verify(m, inst, _hw_runner()) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_clean_violations_keep_state_wal_run_order(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -1122,6 +1286,8 @@ def _home_env(home: Path) -> dict[str, str]:
     return {"HOME" if os.name == "posix" else "USERPROFILE": str(home)}
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(
     "source",
     ["keyword", "state-env", "xdg", "blank-state-env", "blank-keyword"],
@@ -1153,6 +1319,8 @@ def test_hardware_state_dir_sources_expand_home_and_fallback(tmp_path, source):
     assert _verify(m, inst, _hw_runner(), state_dir=state_dir) == ["state polluted"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_dir_default_home_fallback_expands(tmp_path):
     home = tmp_path / "instance-home"
     _write_polluted_state(home / ".local" / "state" / "serialwrap")
@@ -1161,6 +1329,8 @@ def test_hardware_state_dir_default_home_fallback_expands(tmp_path):
     assert _verify(m, inst, _hw_runner()) == ["state polluted"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(
     "state_dir, env",
     [
@@ -1176,6 +1346,8 @@ def test_hardware_state_dir_unsafe_expansion_is_unknown(tmp_path, state_dir, env
     assert _verify(m, inst, _hw_runner(), state_dir=state_dir) == ["state dir unknown"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_state_dir_uses_instance_env_not_outer_environment(tmp_path, monkeypatch):
     outer_home = tmp_path / "outer-home"
     instance_home = tmp_path / "instance-home"
@@ -1189,6 +1361,8 @@ def test_hardware_state_dir_uses_instance_env_not_outer_environment(tmp_path, mo
     assert _verify(m, inst, _hw_runner(), state_dir="~/bench/state") == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_state_home_prefers_userprofile_and_ignores_home(tmp_path, monkeypatch):
     dut = _dut()
     userprofile = tmp_path / "userprofile"
@@ -1207,6 +1381,8 @@ def test_windows_state_home_prefers_userprofile_and_ignores_home(tmp_path, monke
     assert dut._state_violation(env, None) == "state polluted"
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_state_home_uses_homedrive_and_homepath_without_userprofile(tmp_path, monkeypatch):
     dut = _dut()
     drive_home = tmp_path / "drive-home"
@@ -1216,6 +1392,8 @@ def test_windows_state_home_uses_homedrive_and_homepath_without_userprofile(tmp_
     assert dut._state_violation(env, "~/bench/state") == "state polluted"
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_state_home_does_not_fall_back_to_home(tmp_path, monkeypatch):
     dut = _dut()
     home = tmp_path / "home-must-be-ignored"
@@ -1224,6 +1402,8 @@ def test_windows_state_home_does_not_fall_back_to_home(tmp_path, monkeypatch):
     assert dut._state_violation({"HOME": str(home)}, "~/bench/state") == "state dir unknown"
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("key", ["serialwrap_state_dir", "Serialwrap_State_Dir"], ids=["lower", "mixed"])
 def test_windows_state_dir_resolves_case_insensitive_state_key(tmp_path, monkeypatch, key):
     dut = _dut()
@@ -1238,6 +1418,8 @@ def test_windows_state_dir_resolves_case_insensitive_state_key(tmp_path, monkeyp
     assert _verify(m, inst, _hw_runner()) == ["state polluted"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_state_dir_conflicting_case_variants_are_unknown(tmp_path, monkeypatch):
     dut = _dut()
     polluted = tmp_path / "polluted-state"
@@ -1254,6 +1436,8 @@ def test_windows_state_dir_conflicting_case_variants_are_unknown(tmp_path, monke
     assert _verify(m, inst, _hw_runner()) == ["state dir unknown"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_state_dir_identical_case_variants_resolve_normally(tmp_path, monkeypatch):
     dut = _dut()
     clean = tmp_path / "clean-state"
@@ -1267,6 +1451,8 @@ def test_windows_state_dir_identical_case_variants_resolve_normally(tmp_path, mo
     assert _verify(m, inst, _hw_runner()) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_windows_state_home_expands_lowercase_userprofile(tmp_path, monkeypatch):
     dut = _dut()
     home = tmp_path / "instance-home"
@@ -1278,6 +1464,8 @@ def test_windows_state_home_expands_lowercase_userprofile(tmp_path, monkeypatch)
     assert _verify(m, inst, _hw_runner(), state_dir="~/bench/state") == ["state polluted"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_posix_state_dir_ignores_lowercase_windows_variant(tmp_path, monkeypatch):
     dut = _dut()
     polluted = tmp_path / "polluted-state"
@@ -1293,6 +1481,8 @@ def test_posix_state_dir_ignores_lowercase_windows_variant(tmp_path, monkeypatch
     assert _verify(m, inst, _hw_runner()) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_side_env_replaces_case_insensitive_managed_keys():
     env = _dut().side_env({"sw_stage3_side": "X", "Sw_Stage3_Round": "99", "KEEP": "yes", "keep": "also"},
                           side="B", round=2)
@@ -1306,6 +1496,8 @@ def test_side_env_replaces_case_insensitive_managed_keys():
     assert env["KEEP"] == "yes" and env["keep"] == "also"
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_case_insensitive_serialwrap_filter_and_replacement(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path, base_env={
@@ -1326,6 +1518,8 @@ def test_l15_case_insensitive_serialwrap_filter_and_replacement(tmp_path, instan
     assert side_keys == ["SW_STAGE3_SIDE"] and inst.env[side_keys[0]] == "A"
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_hardware_case_insensitive_popped_and_set_keys(tmp_path):
     m = _hw(tmp_path)
     state_dir = tmp_path / "bench-state"
@@ -1358,6 +1552,8 @@ def test_hardware_case_insensitive_popped_and_set_keys(tmp_path):
 # ---------------------------------------------------------------- 黑箱邊界（T4 R3-05 的教訓）
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_dut_state_has_no_product_import():
     sources = [Path(_dut().__file__),
                REPO_ROOT / "tests" / "test_stage3_dut_state.py",
@@ -1377,6 +1573,8 @@ def test_dut_state_has_no_product_import():
 # ---------------------------------------------------------------- R7-03：RUN_DIR 的 dev/ 僅允許為空真目錄
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_empty_real_dev_directory_is_allowed(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -1385,6 +1583,8 @@ def test_l15_empty_real_dev_directory_is_allowed(tmp_path, instances):
     assert _verify(m, inst) == []
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_dev_stale_file_is_not_allowed(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
@@ -1395,6 +1595,8 @@ def test_l15_dev_stale_file_is_not_allowed(tmp_path, instances):
     assert _verify(m, inst) == ["run dir not empty"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_l15_dev_empty_child_directory_is_not_allowed(tmp_path, instances):
     m = _load(tmp_path)
     inst = _fresh(m, tmp_path)
