@@ -169,12 +169,15 @@ impl GateRig {
     }
 }
 
-/// 指定 console 送出 human 按鍵並等該次 TX 寫進 WAL（以筆數判斷，同內容可重複送）。
+/// 指定 console 送出 human 按鍵，等該次 TX 寫進 WAL（以筆數判斷，同內容可重複送）且 writer 回報完成。
 fn human_via(h: &ActorRig, console: &FakeConsoleRef, bytes: &[u8]) -> u64 {
     let before = tx_count(h, bytes);
     let at = h.clock.mono_ns();
     console.push_input(bytes);
     h.wait_for("human TX 寫出", |h| tx_count(h, bytes) > before);
+    // WAL 寫入早於 writer 回報完成。假時鐘在回報之前就往前跳，等於寫入延遲了數秒：BC-22 在寫入進行中不結清
+    // `pending_human`，之後的命令會保守地不回 `done`。刻意停在回報之前的交錯另由 `hold_next_tx` 安排。
+    h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
     assert_eq!(h.clock.mono_ns(), at, "human TX 前時鐘不得被推進");
     at
 }
