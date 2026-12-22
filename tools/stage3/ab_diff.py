@@ -39,7 +39,9 @@ from tools.stage3.reason_codes import HarnessError
 
 DIFF_SCHEMA = "stage3-ab-diff.v1"
 
-_RUNNERS = ("bridge", "contract-blackbox", "windows-native", "rust-l1")
+# ``regression``／``realhw``（L2／L3）的逐案結果在引擎報告裡，它們的 run 目錄只放 NA 紀錄，由
+# ``l23_compare`` 判定（T6-2 L2／L3 接線設計 CP-3）。
+_RUNNERS = ("bridge", "contract-blackbox", "windows-native", "rust-l1", "regression", "realhw")
 # ``comparison.json`` 不在這份清單：要不要求它依處置與報告而定（``_judge_bridge_run``，BR-A1、DP-9）。
 _BRIDGE_FILES = (
     "manifest.json",
@@ -380,7 +382,7 @@ def _run_key(name: str) -> tuple[int, int, str]:
 
 
 def load_case_runs(report_dir: Path) -> dict[str, list[Path]]:
-    """載入 bridge 與三種 runner 的 run 目錄，並依 case 及 run 序號排序。"""
+    """載入 ``_RUNNERS`` 各 runner 的 run 目錄，並依 case 及 run 序號排序。"""
     try:
         root = Path(report_dir)
     except (TypeError, ValueError) as exc:

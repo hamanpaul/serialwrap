@@ -967,12 +967,17 @@ def compare_l2_reports(
     now: str,
     a_report_ref: str,
     b_report_ref: str,
+    not_applicable: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """逐案比較兩側 L2 報告；先完整性、後判定。
 
     TestPilot 逐案結果沒有明確安全或 invariant verdict，所以 L2 的
     `safety_violations` 固定為空；`cases.yaml` 的覆蓋清單不是執行結果證據。
     產品失敗主來源指向原始結果列，附加 evidence 引用另列於 `evidence_refs`。
+
+    ``not_applicable``（``{"a": 集合, "b": 集合}``；T6-2 L2／L3 接線設計 CP-2、CP-4）：各側依處置不執行的案。
+    這些案不列入該側的必要集合；A 側的這些案沒有可比的結果，只看 B。結果列本身不剔除，``source_ref`` 的序號
+    仍是原始報告的序號，B 側的 FAIL 照常計入。是否接受 NA 紀錄、有沒有違反處置由呼叫端判定。
     """
     if not isinstance(required_case_ids, (set, frozenset)) or not all(isinstance(item, str) for item in required_case_ids):
         raise HarnessError(_COMPARATOR, "required_case_ids 必須是字串集合")
@@ -981,12 +986,20 @@ def compare_l2_reports(
     a_report_ref = _validated_report_ref(a_report_ref, "A")
     b_report_ref = _validated_report_ref(b_report_ref, "B")
     required = set(required_case_ids)
+    skipped: dict[str, frozenset[str]] = {"a": frozenset(), "b": frozenset()}
+    if not_applicable is not None:
+        if not isinstance(not_applicable, Mapping) or set(not_applicable) != {"a", "b"} or not all(
+            isinstance(cases_of_side, (set, frozenset)) and all(isinstance(item, str) for item in cases_of_side)
+            for cases_of_side in not_applicable.values()
+        ):
+            raise HarnessError(_COMPARATOR, "not_applicable 必須是 {a: 字串集合, b: 字串集合}")
+        skipped = {side: frozenset(not_applicable[side]) for side in ("a", "b")}
     try:
         now_dt = parse_iso(now)
     except (TypeError, ValueError) as exc:
         raise HarnessError(_COMPARATOR, f"now 不是有效的 aware ISO 時間：{exc}") from exc
-    a_side = _summarize_side(a_report, required, "A")
-    b_side = _summarize_side(b_report, required, "B")
+    a_side = _summarize_side(a_report, required - skipped["a"], "A")
+    b_side = _summarize_side(b_report, required - skipped["b"], "B")
 
     b_failures: list[str] = []
     xfail_accepted: list[str] = []
@@ -998,7 +1011,7 @@ def compare_l2_reports(
     for case_id, b_item, index in sorted(b_side["rows"], key=lambda row: (row[0], row[2])):
         b_result_index.setdefault(case_id, (b_item, index))
         b_verdict = _verdict_of(b_item)
-        a_verdict = _verdict_of(a_side["by_id"].get(case_id))
+        a_verdict = None if case_id in skipped["a"] else _verdict_of(a_side["by_id"].get(case_id))
         case = _case_of(cases, case_id)
         if b_verdict in (FAIL, _XFAIL):
             waiver = _sentinel_waiver(case_id, case, b_item.get("reason"), now_dt)
