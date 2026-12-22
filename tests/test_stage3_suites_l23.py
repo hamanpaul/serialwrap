@@ -1700,6 +1700,62 @@ def test_l3_subset_reports_preserved_and_merged(tmp_path):
     assert run_d.status == "INFRA_ERROR", run_d.notes
 
 
+def test_l3_subset_merged_keeps_duplicate_of_reported_case(tmp_path):
+    """R7：某案的報告多帶另一個「自己也有報告」的案的列 → 合成檔保留重複與其 FAIL，
+    T7 的 ``compare_l2_reports`` 看得見（不得濾成乾淨完整的合成檔）。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    carrier, duplicated = expected[0], expected[1]
+
+    run_a, _ = _run_calls(env, "A", m=m)
+    env.engine.set_case(carrier, extra_ids=(duplicated,), verdicts={duplicated: "FAIL"})
+
+    run_b, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run_b.notes
+    assert run_b.status == "INFRA_ERROR", run_b.notes
+    merged_a = f23.read_json(Path(run_a.report_dir) / "realhw" / "report.json")
+    merged_b = f23.read_json(Path(run_b.report_dir) / "realhw" / "report.json")
+    assert [(row["id"], row["verdict"]) for row in merged_b["results"]] == [
+        (carrier, "PASS"), (duplicated, "FAIL"), (duplicated, "PASS"), (expected[2], "PASS")]
+    ref = "realhw/report.json"
+    compared = compare_l2_reports(merged_a, merged_b, required_case_ids=set(expected),
+                                  cases=fs.case_rows(env.repo), registered_case_changes={}, now=f23.NOW,
+                                  a_report_ref=ref, b_report_ref=ref)
+    assert compared["duplicates"] == {"a": [], "b": [duplicated]}
+    assert compared["integrity"] == {"a": True, "b": False}
+    assert compared["b_failures"] == [duplicated]
+    assert compared["verdict"] == "FAIL"
+
+
+def test_l3_subset_merged_refused_case_stays_missing(tmp_path):
+    """R7：某案 preflight 拒跑（rc 2、``results`` 空）而另一案的報告多帶它的 PASS 列 → 合成檔不得因此補滿。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    carrier, refused = expected[0], expected[1]
+
+    run_a, _ = _run_calls(env, "A", m=m)
+    env.engine.set_case(carrier, extra_ids=(refused,))
+    env.engine.set_case(refused, rc=2, results_override=[])
+
+    run_b, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run_b.notes
+    assert run_b.status == "INFRA_ERROR", run_b.notes
+    merged_a = f23.read_json(Path(run_a.report_dir) / "realhw" / "report.json")
+    merged_b = f23.read_json(Path(run_b.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged_b["results"]] == [carrier, expected[2]]
+    ref = "realhw/report.json"
+    compared = compare_l2_reports(merged_a, merged_b, required_case_ids=set(expected),
+                                  cases=fs.case_rows(env.repo), registered_case_changes={}, now=f23.NOW,
+                                  a_report_ref=ref, b_report_ref=ref)
+    assert compared["missing"] == {"a": [], "b": [refused]}
+    assert compared["integrity"] == {"a": True, "b": False}
+    assert compared["verdict"] != "PASS"
+
+
 def test_l3_subset_identity_row_per_run(tmp_path):
     """B-10（R7）：每次引擎呼叫一筆身分列（``case_ids`` 只含該案）；任一筆身分不符即違規。"""
     env = _env(tmp_path, "l3")
