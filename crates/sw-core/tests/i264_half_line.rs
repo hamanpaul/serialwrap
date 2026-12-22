@@ -704,6 +704,61 @@ fn i264_half_line_stuck_then_agent_ctrl_c() {
     submit_not_waiting_done(h, "Ctrl-C 與 prompt 之後");
 }
 
+/// 兩種常見 shell 對 Ctrl-U 的回顯：bash readline 以退格加清到行尾；BusyBox ash 重畫 prompt 再清到螢幕尾。
+const CTRL_U_ECHOES: [(&str, &[u8]); 2] = [
+    ("readline", b"\x08\x08\x08\x1b[K"),
+    ("busybox", b"\rroot@t:/# \x1b[J"),
+];
+
+/// 板端已回顯 `abc` 的半行；回傳 human TX 完成的時刻。
+fn echoed_half_line(g: &GateRig) -> u64 {
+    let th = g.human(b"abc");
+    advance_to(&g.h, th + MS);
+    g.h.inject_rx_reader_processed(b"abc");
+    advance_tick(&g.h, Duration::from_millis(1));
+    th
+}
+
+/// HL06：human 按 Ctrl-U 清行、板端照 shell 的方式回顯之後，agent 命令不等待，並正常完成。
+#[test]
+fn i264_ctrl_u_clears_half_line() {
+    for (shell, echo) in CTRL_U_ECHOES {
+        let g = gate_rig();
+        let h = &g.h;
+        echoed_half_line(&g);
+        g.human(b"\x15");
+        advance_tick(h, Duration::from_millis(1));
+        h.inject_rx_reader_processed(echo);
+        let record = submit_not_waiting_done(h, shell);
+        assert_eq!(stdout_of(&record), "X", "{shell}: {record:?}");
+    }
+}
+
+/// HL04 補列：human 留下已回顯的半行後離開；agent 收到 PENDING，以 interactive_send 送 Ctrl-U 清行，板端回顯之後
+/// 重送的命令正常完成。這是文件教 agent 的排除步驟，必須整段走得通。
+#[test]
+fn i264_agent_ctrl_u_with_shell_echo_then_command_completes() {
+    for (shell, echo) in CTRL_U_ECHOES {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = echoed_half_line(&g);
+        advance_to(h, th + w_ns() + 500 * MS);
+        let at = h.clock.mono_ns();
+        let resp = submit_resp(h, "printf X");
+        assert_pending(h, &resp, 10.5, at, shell);
+        let opened = interactive_open_agent(h);
+        assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "{shell}: {opened:?}");
+        let lease = lease_id_of(&opened);
+        interactive_send(h, &lease, "\x15");
+        advance_tick(h, Duration::from_millis(1));
+        h.inject_rx_reader_processed(echo);
+        let _ = h.get_state();
+        interactive_close(h, &lease);
+        let record = submit_not_waiting_done(h, shell);
+        assert_eq!(stdout_of(&record), "X", "{shell}: {record:?}");
+    }
+}
+
 /// HL07：human 在半行上按 Ctrl-C，之後出現 prompt 時半行立即結束。
 #[test]
 fn i264_ctrl_c_then_prompt_clears_half_line() {
