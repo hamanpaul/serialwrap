@@ -1914,3 +1914,177 @@ def test_l23_unreadable_disposition_is_infra(tmp_path, layer):
         assert _na_files(run) == set(), name
         assert not (Path(env.instance("B", round_).root) / config_name).exists(), name
         assert _endpoints(run)["endpoints"] == [m.endpoint], name
+
+
+# ---------------------------------------------------------------- 逾時後的報告（R9）
+
+
+def _timeout_note(case_id: str) -> str:
+    return f"{case_id}: {SKIPPED_BY_TIMEOUT_NOTE}"
+
+
+def _result_row(case_id: str, verdict: str) -> dict[str, Any]:
+    return {"id": case_id, "verdict": verdict}
+
+
+@pytest.mark.parametrize("report", ["fail_report", "pass_report", "invalid_report", "no_report"])
+def test_l3_subset_timeout_keeps_verified_fail(tmp_path, report):
+    """R9（R7）：逾時判定與報告核對分開。逾時那一案的現存報告照平常方式核對——
+
+    可核對且為 FAIL → 併入該案的 FAIL 列、本側 FAIL；可核對而非 FAIL → 不併入、INFRA；不可核對 → 不併入、
+    INFRA；沒有報告 → 不併入、缺值身分列、INFRA。逐案原始報告一律照原樣保存，逾時說明一律保留。
+    """
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    before, bad, after = expected
+    rounds = iter(range(1, 20))
+
+    def execute(label: str = "B", **behavior: Any) -> tuple[Any, dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """``bad`` 那一案依 ``behavior`` 執行；回傳（結果, 合成檔, ``bad`` 的呼叫紀錄, ``bad`` 的 runs 紀錄）。"""
+        env.engine.by_case.clear()
+        env.engine.set_case(bad, **behavior)
+        start = len(env.engine.invocations)
+        run, calls = _run_calls(env, label, round=next(rounds), m=m)
+        assert _requested_ids(calls) == expected, (behavior, run.notes)  # 時鐘不動：其餘案照常執行
+        assert _timeout_note(bad) in run.notes, (behavior, run.notes)
+        assert sorted(row["case_ids"] for row in _rows(run)) == sorted([case_id] for case_id in expected), run.notes
+        record = next(item for item in env.engine.invocations[start:] if item["only"] == bad)
+        for relative, data in record["files"].items():
+            assert (Path(run.report_dir) / "realhw" / "cases" / bad / relative).read_bytes() == data, relative
+        document = f23.read_json(Path(run.report_dir) / "realhw-run.json")
+        entry = next(item for item in document["runs"] if item["case_id"] == bad)
+        assert entry["timed_out"] is True, document
+        merged = f23.read_json(Path(run.report_dir) / "realhw" / "report.json")
+        return run, merged, record, entry
+
+    def assert_not_merged(run: Any, merged: Mapping[str, Any], context: Any) -> None:
+        assert run.status == "INFRA_ERROR", (context, run.notes)
+        assert [row["id"] for row in merged["results"]] == [before, after], (context, merged)
+        assert [item["case_id"] for item in merged["merged"]["cases"]] == [before, after], (context, merged)
+
+    if report == "fail_report":
+        run_a, _ = _run_calls(env, "A", round=next(rounds), m=m)
+        run, merged, record, _ = execute(verdicts={bad: "FAIL"}, timeout_after_report=True)
+        assert run.status == "FAIL", run.notes
+        assert [(row["id"], row["verdict"]) for row in merged["results"]] == [
+            (before, "PASS"), (bad, "FAIL"), (after, "PASS")]
+        assert [item["case_id"] for item in merged["merged"]["cases"]] == expected
+        assert merged["merged"]["cases"][1] == {
+            "case_id": bad, "report": f"cases/{bad}/report.json",
+            "report_sha256": hashlib.sha256(record["files"]["report.json"]).hexdigest()}
+        assert run.identity.get("report_path") == "realhw/report.json"
+        assert _verify(env, "B", run, m) == []  # 身分列是逾時那次報告的實際量測值
+        ref = "realhw/report.json"
+        compared = compare_l2_reports(
+            f23.read_json(Path(run_a.report_dir) / "realhw" / "report.json"), merged, required_case_ids=set(expected),
+            cases=fs.case_rows(env.repo), registered_case_changes={}, now=f23.NOW, a_report_ref=ref, b_report_ref=ref)
+        assert compared["b_failures"] == [bad]
+
+        # 同一份逾時報告裡該案的非 FAIL 列不得併入。
+        run, merged, _, _ = execute(results_override=[_result_row(bad, "PASS"), _result_row(bad, "FAIL")],
+                                    timeout_after_report=True)
+        assert run.status == "FAIL", run.notes
+        assert [row["verdict"] for row in merged["results"] if row["id"] == bad] == ["FAIL"]
+
+        # 真實的逾時同時用完共用期限：其餘案不執行，run_side 的期限檢查照樣保留 FAIL。
+        env.engine.by_case.clear()
+        env.engine.set_case(bad, verdicts={bad: "FAIL"}, timeout_after_report=True)
+        now = [0.0]
+
+        def exhaust(record: dict[str, Any]) -> None:
+            if record["only"] == bad:
+                now[0] = float(m.suite.timeout_s) + 1.0
+
+        env.engine.after_call = exhaust
+        run, calls = _run_calls(env, "B", round=next(rounds), m=m, clock=lambda: now[0])
+        assert _requested_ids(calls) == [before, bad], run.notes
+        assert run.status == "FAIL", run.notes
+        assert _timeout_note(bad) in run.notes and _timeout_note(after) in run.notes, run.notes
+        assert _has(run, "suite timeout ("), run.notes
+        merged = f23.read_json(Path(run.report_dir) / "realhw" / "report.json")
+        assert [(row["id"], row["verdict"]) for row in merged["results"]] == [(before, "PASS"), (bad, "FAIL")]
+
+    elif report == "pass_report":
+        for verdict in ("PASS", "SKIP"):
+            run, merged, _, _ = execute(verdicts={bad: verdict}, timeout_after_report=True)
+            assert_not_merged(run, merged, verdict)
+            assert _verify(env, "B", run, m) == [], verdict  # 身分列用實際量測值
+
+    elif report == "invalid_report":
+        defects: tuple[tuple[str, dict[str, Any], str, bool], ...] = (
+            # （缺陷, 引擎行為, 照平常核對會留的說明, 身分列是否有量測值）
+            ("format", {"raw_report": "{不是 JSON\n"}, SKIPPED_BY_TIMEOUT_NOTE, False),
+            ("unrequested id", {"results_override": [_result_row(bad, "FAIL"), _result_row("p0-cmd-async", "PASS")]},
+             UNREQUESTED_NOTE, True),
+            ("missing id", {"results_override": [{"verdict": "FAIL"}]}, "report results are invalid", True),
+            ("unknown verdict", {"results_override": [_result_row(bad, "BOGUS")]},
+             "report verdict is missing or unknown", True),
+        )
+        for name, behavior, note, measured in defects:
+            run, merged, _, _ = execute(timeout_after_report=True, **behavior)
+            assert_not_merged(run, merged, name)
+            assert _has(run, note), (name, run.notes)
+            assert (_verify(env, "B", run, m) == []) is measured, name
+
+    else:
+        run, merged, record, _ = execute(timed_out=True)
+        assert record["files"] == {}
+        assert_not_merged(run, merged, report)
+        assert "cli not pinned" in _verify(env, "B", run, m)
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_tier_timeout_keeps_verified_fail(tmp_path, layer):
+    """R9：單次執行的路徑（L2 ``--case``、L3 ``--tier``）也一樣——逾時但已有可核對的 FAIL 時本側 FAIL、
+    報告與身分保留；逾時而非可核對的 FAIL 時本側 INFRA，報告不列為有效輸入（``report_path`` 為 None）。"""
+    env = _env(tmp_path, layer)
+    failing = SINGLE_CASE[layer]
+    report_path = f"{REPORT_SUBDIR[layer]}/report.json"
+    rounds = iter(range(1, 20))
+
+    def execute(*, exhaust: bool = False, **behavior: Any) -> tuple[Any, bytes | None]:
+        """回傳（結果, 引擎寫出的 report.json 位元組；沒寫時 None）。"""
+        env.engine.by_side.clear()
+        env.engine.set("B", **behavior)
+        start = len(env.engine.invocations)
+        budget = float(env.m.suite.timeout_s)
+
+        def clock() -> float:
+            # ``exhaust``：引擎一被呼叫就超過共用期限（真實逾時的情形）。
+            return budget + 1.0 if exhaust and len(env.engine.invocations) > start else 0.0
+
+        run, calls = _run_calls(env, "B", round=next(rounds), clock=clock)
+        assert len(calls) == 1, (behavior, run.notes)
+        assert _has(run, SKIPPED_BY_TIMEOUT_NOTE), (behavior, run.notes)
+        record = env.engine.invocations[-1]
+        if layer == "l3":
+            return run, record["files"].get("report.json")
+        written = record["tp_dirs"][0] / "report.json" if record["tp_dirs"] else None
+        return run, written.read_bytes() if written is not None and written.is_file() else None
+
+    for exhaust in (False, True):
+        run, original = execute(exhaust=exhaust, verdicts={failing: "FAIL"}, timeout_after_report=True)
+        assert run.status == "FAIL", (exhaust, run.notes)
+        assert run.identity.get("report_path") == report_path, run.notes
+        assert original is not None and (Path(run.report_dir) / report_path).read_bytes() == original
+        assert len(_rows(run)) == 1, run.notes
+        assert _verify(env, "B", run) == [], exhaust
+        assert _has(run, "suite timeout (") is exhaust, run.notes
+
+    for name, behavior in (
+        ("PASS", {}),
+        ("unrequested id", {"verdicts": {failing: "FAIL"}, "extra_ids": ("p9-unrequested",)}),
+    ):
+        run, original = execute(timeout_after_report=True, **behavior)
+        assert run.status == "INFRA_ERROR", (name, run.notes)
+        assert run.identity.get("report_path") is None, (name, run.notes)
+        assert original is not None and (Path(run.report_dir) / report_path).read_bytes() == original, name
+        assert _verify(env, "B", run) == [], name  # 身分列用實際量測值
+
+    run, original = execute(timed_out=True)
+    assert original is None
+    assert run.status == "INFRA_ERROR", run.notes
+    assert run.identity.get("report_path") is None
+    assert _rows(run) == []
+    assert all(SKIPPED_BY_TIMEOUT_NOTE in note for note in run.notes), run.notes  # 沒有報告：只有逾時說明

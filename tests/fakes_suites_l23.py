@@ -297,6 +297,8 @@ class EngineBehavior:
     end_pid: int | None = None
     context: Mapping[str, Any] | None = None
     timed_out: bool = False
+    # 照常寫完整報告後才逾時（rc -1，同 ``proc.run_cmd``）；``timed_out`` 則是沒寫報告就逾時。
+    timeout_after_report: bool = False
     # 以下只影響 realhw 替身。
     launch_error: BaseException | None = None
     raw_report: str | None = None
@@ -380,6 +382,8 @@ class EngineFake:
             record["tp_dirs"].append(tp_dir)
             if report is not None:
                 self._write_report(tp_dir, report)
+        if behavior.timeout_after_report:
+            return _cmd(-1, bytes_output=bytes_output, timed_out=True)
         rc = behavior.rc if behavior.rc is not None else 0
         return _cmd(rc, bytes_output=bytes_output)
 
@@ -428,6 +432,8 @@ class EngineFake:
             # 寫完當下的快照：adapter 可能直接指定最終保存位置，事後讀檔無法證明「未被改寫」。
             record["files"] = {path.relative_to(directory).as_posix(): path.read_bytes()
                                for path in sorted(directory.rglob("*")) if path.is_file()}
+        if behavior.timeout_after_report:
+            return _cmd(-1, bytes_output=bytes_output, timed_out=True)
         if behavior.rc is not None:
             rc = behavior.rc
         else:
