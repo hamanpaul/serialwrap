@@ -1811,3 +1811,83 @@ def test_l23_empty_side_requires_no_identity(tmp_path: Path):
                     assert missing <= set(violations(env, m, "B", result)), where
                 executed, _ = f23.freeze_disposition(env.m, {})
                 assert missing <= set(violations(env, executed, label, result)), where
+
+
+@pytest.mark.parametrize("scenario", ["impl_mismatch", "unmeasured"])
+def test_verify_run_identity_case_suffix(tmp_path: Path, scenario: str):
+    """F-5（s3.md 2026-12-22 登記規則）：L1.5 的 ``daemon implementation mismatch`` 與 ``deployed daemon unmeasured``
+    帶 ``: <case>``，只點名違規的案；L2／L3 沒有逐案列，字串不帶案例。
+    """
+    import fakes_suites_l23 as f23
+
+    text = {"impl_mismatch": "daemon implementation mismatch", "unmeasured": "deployed daemon unmeasured"}[scenario]
+    env = _ab_env(tmp_path, "f5")
+    for label in ("A", "B"):
+        side = env.side(label)
+        wrong = (fs.launcher_row(side.bundle_dir) if label == "A"
+                 else fs.launcher_row(side.bundle_dir, in_install=False))
+        env.functest.set(PLAIN, side=label, daemon_live=[wrong] if scenario == "impl_mismatch" else [])
+        _, result = _env_run(env, label)
+        assert result.status == "PASS", result.notes
+        expected = {f"daemon implementation mismatch: {PLAIN}"}
+        if scenario == "unmeasured":
+            expected.add(f"deployed daemon unmeasured: {PLAIN}")
+        assert set(_d3_verify(env, label, result)) == expected, label
+
+    with f23.registered():
+        for layer in ("l2", "l3"):
+            env = fs.ab_env(tmp_path / layer, layer=layer)
+            env.engine.set("B", live=[] if scenario == "unmeasured" else [
+                f23.live_record(4202, env.side("B").bundle_dir / "release-manifest.json")] * 2)
+            violations = _d3_verify(env, "B", env.run("B"))
+            assert text in violations, (layer, violations)
+            assert not any(item.startswith(f"{text}:") for item in violations), (layer, violations)
+
+
+def test_identity_partition_fails_closed_on_ambiguous_input():
+    """登記規則的分級只有一份，對任何輸入都不拋例外；歸屬不明的一律列未核實。
+
+    涵蓋審查列出的反例：偽造的案例後綴、案例名含冒號、單案級與整側級並存、同一案的兩筆違規、核對沒完成（空清單）。
+    """
+    suites = _suites()
+    cases = ("case-a", "case-b", "case-a:x")
+
+    def row(case: Any) -> dict[str, Any]:
+        return {"side": "b", "case": case, "source_ref": f"{case}/x", "round": 1}
+
+    found = {"failures": [row("case-a"), row("case-b"), row("case-outside")], "unverified_failures": [row("case-b")],
+             "safety_violations": ["B:case-a:inv", "B:case-b:inv", "B:case-a:x:inv", "B:inv", "A:case-b:inv", None]}
+
+    def split(violations: Any, case_ids: Any = cases) -> tuple[Any, Any, Any]:
+        trusted, rows, tokens = suites.partition_side_findings("B", case_ids, violations, found)
+        assert len(trusted["failures"]) + len(trusted["unverified_failures"]) + len(rows) == 4
+        assert len(trusted["safety_violations"]) + len(tokens) == 6
+        assert all(item["unverified_reason"] for item in rows) and all(why for _token, why in tokens)
+        return ([item["case"] for item in trusted["failures"]], trusted["safety_violations"],
+                [token for token, _why in tokens])
+
+    everything = ([], [], found["safety_violations"])
+    # 單案級：違規案、凍結集合外的案、歸不到案例或歸屬有歧義的 token 列未核實；其餘照已核實處理。
+    only_a = (["case-b"], ["B:case-b:inv"], ["B:case-a:inv", "B:case-a:x:inv", "B:inv", "A:case-b:inv", None])
+    for violations in (["daemon identity missing: case-a"],
+                       ["daemon identity missing: case-a", "daemon implementation mismatch: case-a"]):
+        assert split(violations) == only_a, violations
+    # 後綴以整段比對：「case-a:x」是另一案，不得只取冒號前段當成 case-a。
+    assert split(["run identity missing: case-a:x"]) == (
+        ["case-a", "case-b"], ["B:case-a:inv", "B:case-b:inv"], ["B:case-a:x:inv", "B:inv", "A:case-b:inv", None])
+
+    side_wide = [
+        [], None, "daemon identity missing: case-a", [None], [["daemon identity missing: case-a"]],
+        ["daemon identity missing: case-outside"], ["daemon identity missing: case-a "],
+        ["daemon identity missing: case-a, case-b"], ["daemon identity missing: <withheld>"],
+        ["daemon identity missing"], ["daemon implementation mismatch"], ["deployed daemon unmeasured"],
+        ["cli sha256 mismatch: case-a"], [" daemon identity missing: case-a"],
+        ["daemon identity missing: case-a", "cli sha256 mismatch"],
+        ["deployed tree mismatch", "daemon identity missing: case-a"],
+    ]
+    for violations in side_wide:
+        assert split(violations) == everything, violations
+    for case_ids in ((), None, (None, 3)):
+        assert split(["daemon identity missing: case-a"], case_ids) == everything, case_ids
+    # 名稱不能原樣印出的案例，違規字串只會是 ``<withheld>``：不得配到剛好叫這個名字的案。
+    assert split(["daemon identity missing: <withheld>"], ("<withheld>", *cases)) == everything

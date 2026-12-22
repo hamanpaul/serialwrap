@@ -2208,6 +2208,86 @@ def test_execution_environment_evidence_matches_location(make_ctx, tmp_path, mon
             assert result.status == "INFRA_ERROR", (variant, index, label, result.status, result.notes)
 
 
+@pytest.mark.parametrize("variant", ["ok", "over_load", "missing_load", "bad_type", "nan", "has_image_id", "missing_file"])
+def test_quiet_window_evidence(make_ctx, tmp_path, monkeypatch, variant):
+    """F-6（S-I、EL-4 本機靜默窗）：佐證是 ``cpu_count`` 與 ``loadavg_1m_start``，且起始負載不高於 CPU 數。
+
+    EL-4 在本機執行，沒有映像或 VM：出現 ``image_id``、``vm_id``、``flags_sha256``（即使是 null）一律拒收。
+    每個反例都先以同一份 manifest 配上合格佐證跑過 PASS；被拒時兩側都是 INFRA 且沒有啟動任何子行程。
+    EL-2、EL-3 規則不變：仍要求映像或 VM 識別與旗標摘要，不接受 EL-4 的欄位。
+    """
+    ctx = make_ctx(case_ids=(BB,))
+    evidence = tmp_path / "execution-evidence.json"
+    monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+    quiet = {"schema_version": fb.EXECUTION_EVIDENCE_SCHEMA, "execution_location": "EL-4",
+             "cpu_count": 24, "loadavg_1m_start": 1.25}
+
+    def write(document: dict[str, Any], *drop: str) -> None:
+        kept = {key: value for key, value in document.items() if key not in drop}
+        evidence.write_text(json.dumps(kept), encoding="utf-8")
+
+    _d3_freeze(ctx, {BB: {"execution_location": "EL-4"}}, execution_location="EL-4")
+    accepted = [quiet, {**quiet, "loadavg_1m_start": 0}, {**quiet, "cpu_count": 2, "loadavg_1m_start": 2.0}]
+    round_ = 0
+    for document in accepted if variant == "ok" else accepted[:1]:
+        write(document)
+        for label in ("A", "B"):
+            round_ += 1
+            _, result = _pass(ctx, label, round=round_)
+            recorded = result.identity["execution_environment"]
+            assert recorded == {"execution_location": "EL-4", "cpu_count": document["cpu_count"],
+                                "loadavg_1m_start": document["loadavg_1m_start"],
+                                "evidence_sha256": _sha256(evidence.read_bytes())}
+    if variant == "ok":
+        for location, overrides in (("EL-2", {}), ("EL-3", _D3_VM)):
+            _d3_freeze(ctx, {BB: {"execution_location": location}}, execution_location=location)
+            fb.write_execution_evidence(evidence, location, **overrides)
+            round_ += 1
+            _pass(ctx, "B", round=round_)
+            for extra in ({"cpu_count": 24, "loadavg_1m_start": 1.25}, {"cpu_count": 24}):
+                fb.write_execution_evidence(evidence, location, **overrides, **extra)
+                round_ += 1
+                assert ctx.run("B", round=round_)[1].status == "INFRA_ERROR", (location, extra)
+            write({**quiet, "execution_location": location})
+            round_ += 1
+            assert ctx.run("B", round=round_)[1].status == "INFRA_ERROR", location
+        return
+
+    broken = {
+        "over_load": [lambda: write({**quiet, "loadavg_1m_start": 24.01}),
+                      lambda: write({**quiet, "cpu_count": 1, "loadavg_1m_start": 1.5})],
+        "missing_load": [lambda: write(quiet, "loadavg_1m_start"), lambda: write(quiet, "cpu_count"),
+                         lambda: write({**quiet, "loadavg_1m_start": None}),
+                         lambda: write({**quiet, "cpu_count": None})],
+        "bad_type": [lambda: write({**quiet, "cpu_count": True}), lambda: write({**quiet, "cpu_count": 24.0}),
+                     lambda: write({**quiet, "cpu_count": "24"}), lambda: write({**quiet, "cpu_count": 0}),
+                     lambda: write({**quiet, "cpu_count": -1}), lambda: write({**quiet, "loadavg_1m_start": "1.25"}),
+                     lambda: write({**quiet, "loadavg_1m_start": False}),
+                     lambda: write({**quiet, "loadavg_1m_start": -0.5}),
+                     lambda: write({**quiet, "loadavg_1m_start": [1.25]})],
+        "nan": [lambda: write({**quiet, "loadavg_1m_start": float("nan")}),
+                lambda: write({**quiet, "loadavg_1m_start": float("inf")}),
+                lambda: write({**quiet, "loadavg_1m_start": float("-inf")}),
+                lambda: write({**quiet, "loadavg_1m_start": 10 ** 400, "cpu_count": 10 ** 401})],
+        "has_image_id": [lambda: write({**quiet, "image_id": "sha256:" + "e" * 64}),
+                         lambda: write({**quiet, "vm_id": "vm-stage3-01"}),
+                         lambda: write({**quiet, "flags_sha256": "f" * 64}),
+                         lambda: write({**quiet, "image_id": None}), lambda: write({**quiet, "unknown": 1})],
+        "missing_file": [lambda: evidence.unlink(), lambda: monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV)],
+    }[variant]
+    for index, damage in enumerate(broken):
+        write(quiet)
+        monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+        damage()
+        for label in ("A", "B"):
+            round_ += 1
+            before = len(ctx.runner.calls)
+            _, result = ctx.run(label, round=round_)
+            assert result.status == "INFRA_ERROR", (variant, index, label, result.notes)
+            assert any("execution environment evidence" in note for note in result.notes), result.notes
+            assert len(ctx.runner.calls) == before, "佐證不合格時不得啟動任何子行程"
+
+
 def test_blackbox_child_env_carries_side_identity(make_ctx):
     """S-E、S-J：pytest 子行程的 daemon 身分變數由 adapter 依 manifest 逐側指定，不採用繼承來的值。
 

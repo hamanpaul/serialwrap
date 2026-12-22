@@ -41,10 +41,12 @@ envelope 與 identity 列都屬 adapter 的工作，替身不寫。v2 NOT_APPLIC
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from unittest import mock
 
 import yaml
 
@@ -52,6 +54,7 @@ import fakes_ab_diff
 import fakes_disposition
 import fakes_suites as fs
 import stage3_fakes as fakes
+from tools.stage3 import ab_manifest
 from tools.stage3.proc import CmdResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -561,6 +564,35 @@ def combined_runner(repo_root: Path) -> tuple[BlackboxRunner, BlackboxFake, fs.F
     return BlackboxRunner(blackbox, functest), blackbox, functest
 
 
+def mixed_ab_env(root: Path, blackbox_cases: Sequence[str], **overrides: Any) -> tuple[fs.AbEnv, BlackboxFake]:
+    """完整 runner 用的混合環境：``fixture-small`` 的 bridge 案另加 ``blackbox_cases``，兩種子行程都由替身模擬。
+
+    ``run identity missing``、``daemon identity missing`` 只會由 contract-blackbox 案產生，而 ``fixture-small`` 只有
+    bridge 案，所以分母要多留這幾案。測試碼替身與規則檔另列入 ``tools`` 凍結（U5、N3）；全部檔案寫完後才取 Git
+    快照，``verify_frozen`` 看到的內容與 manifest 一致。不凍結處置檔，兩側都執行全部案例。
+    """
+    keep = tuple(sorted({*fs.SMALL_DENOMINATOR_CASES, *blackbox_cases}))
+    shrink = fs.shrink_l15_denominator
+    # 明確傳 case_ids，讓 fakes_suites 的範本快取鍵與一般 fixture-small 不同。
+    with mock.patch.object(fs, "shrink_l15_denominator", lambda repo: shrink(repo, keep=keep)):
+        env = fs.ab_env(root, denominator="fixture-small", case_ids=list(keep), **overrides)
+    repo = env.repo
+    _write_blackbox_stubs(repo)
+    document = json.loads(env.manifest.read_text(encoding="utf-8"))
+    listed = {item["path"] for item in document["tools"]}
+    document["tools"].extend({"path": rel, "tree_sha256": fakes.tree_sha256(repo / rel)}
+                             for rel in BLACKBOX_TOOL_TREES if rel not in listed)
+    document["tools"].extend({"path": rel, "sha256": fakes.sha256_file(repo / rel)}
+                             for rel in (*BLACKBOX_TOOL_FILES, RULES_REL) if rel not in listed)
+    env.manifest.write_text(json.dumps(document, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    m = ab_manifest.load_manifest(env.manifest, repo_root=repo)
+    blackbox = BlackboxFake(repo)
+    runner = BlackboxRunner(blackbox, env.functest)
+    runner.git = fs.GitSnapshot(repo, fs.repo_snapshot(repo), contract_revision=m.contract_revision,
+                                tool_revision=env.tool_revision)
+    return dataclasses.replace(env, m=m, runner=runner), blackbox
+
+
 # ---------------------------------------------------------------- 讀回輔助
 
 
@@ -638,6 +670,7 @@ __all__ = [
     "fill_basetemp_stdout",
     "flag_value",
     "lock_case_ids",
+    "mixed_ab_env",
     "not_applicable_record",
     "pytest_nodeids",
     "read_envelope",
