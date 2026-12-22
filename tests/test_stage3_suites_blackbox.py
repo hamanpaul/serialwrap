@@ -1168,11 +1168,16 @@ def test_all_runner_reports_match_frozen_required_set(make_ctx):
         assert ctx.verify(label, result) == []
         dirs[label] = inst.report_dir
         # D-PR1（DP-10、EL-6）：本段（EL-1）不交給引擎的案寫 NA 紀錄；登記在其他地點的（列, 側）本段沒有 run 目錄。
-        # 現行處置表中後者只有 B 側的 s24-upd-rollback-cross-stage（NA_A，EL-2）。
+        # 現行處置表中後者兩側都有 s24-sup-systemd-runtime（EL-3）與
+        # p7-latency-noise-control-latency-under-flood-with-events（EL-4）；B 側另有 EL-2 的 s24-upd-guards、
+        # s24-upd-rollback-cross-stage（兩案皆 NA_A，A 側的 NA 紀錄在本段）。
         side_key = "a" if ctx.side(label).role == "baseline" else "b"
         plan = disposition.execution_plan(_repo_disposition(), fb.LINUX_EXIT, "linux", side_key, "EL-1")
         elsewhere = set(plan.not_in_segment) & set(required)
-        assert elsewhere == ({fd.ROLLBACK_CASE} if side_key == "b" else set()), (label, elsewhere)
+        expected_elsewhere = {"s24-sup-systemd-runtime", "p7-latency-noise-control-latency-under-flood-with-events"}
+        if side_key == "b":
+            expected_elsewhere |= {"s24-upd-guards", fd.ROLLBACK_CASE}
+        assert elsewhere == expected_elsewhere, (label, elsewhere)
         present = set(required) - elsewhere
         assert set(load_case_runs(inst.report_dir)) == present
         for case_id in present:
