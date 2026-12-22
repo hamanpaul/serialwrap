@@ -1783,3 +1783,255 @@ def test_parallel_evidence_files_are_only_appended_through_the_shared_writer():
             if called == "open" and any(isinstance(value, ast.Constant) and value.value == "a" for value in values):
                 offenders.append(f"{path.name}:{node.lineno}")
     assert offenders == []
+
+
+# ---------------------------------------------------------------------------
+# `assert_wal` 的 `source: file`（rulings/s3.md 2026-12-22「N-01 差異的處置」第 4 點）
+# ---------------------------------------------------------------------------
+
+
+def _wal_row(seq: int, *, com: str = "COM0", direction: str = "TX", source: str = "agent:1",
+             payload: bytes = b"ls\n") -> dict[str, Any]:
+    import base64
+
+    return {"seq": seq, "com": com, "dir": direction, "source": source,
+            "payload_b64": base64.b64encode(payload).decode("ascii")}
+
+
+def _wal_bytes(rows: list[dict[str, Any]]) -> bytes:
+    return b"".join(json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n" for row in rows)
+
+
+def _write_wal(wal_dir: pathlib.Path, data: bytes, name: str = "raw.wal.ndjson") -> None:
+    wal_dir.mkdir(parents=True, exist_ok=True)
+    (wal_dir / name).write_bytes(data)
+
+
+def _wal_assert_runner(monkeypatch: pytest.MonkeyPatch, wal_dir: pathlib.Path, cli_records: list[dict[str, Any]]):
+    """只跑 `assert_wal` 用的最小 runner：CLI 以替身回 `cli_records`，回傳 `(runner 模組, runner, CLI 呼叫紀錄)`。"""
+    from types import SimpleNamespace
+
+    import runner
+    from lib.yaml_loader import TestCase
+
+    calls: list[list[str]] = []
+
+    def fake_cli_run(argv: list[str], **kwargs: Any) -> dict[str, Any]:
+        calls.append(list(argv))
+        return {"ok": True, "records": [dict(row) for row in cli_records]}
+
+    monkeypatch.setattr(runner, "cli_run", fake_cli_run)
+    tr = runner.TestRunner(TestCase(name="wal-probe", category="probe", severity="critical"))
+    tr.harness = SimpleNamespace(endpoint="unused", env={}, wal_dir=lambda: wal_dir)
+    return runner, tr, calls
+
+
+def _assert_wal_outcome(runner: Any, tr: Any, step: dict[str, Any]) -> str | None:
+    """執行一個 `assert_wal` 步驟：通過回 None，斷言失敗回錯誤訊息。"""
+    try:
+        tr._exec_step(step, 0)
+    except runner.StepError as exc:
+        return str(exc)
+    return None
+
+
+_WAL_PARITY_ROWS = [
+    _wal_row(1, source="system", payload=b"\n"),
+    _wal_row(2, direction="RX", source="target", payload=b"root@prplOS:/# "),
+    _wal_row(3, source="agent:1", payload=b"echo de"),
+    _wal_row(4, source="human:hk", payload=b"ferred\r"),
+]
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    ("passing", "failing"),
+    [
+        ({"min_tx_count": {"gte": 3}}, {"min_tx_count": {"gte": 4}}),
+        ({"has_source": ["agent:1", "human:hk"]}, {"has_source": ["agent:2"]}),
+        (
+            {"any_tx_contains_raw": ["echo deferred\r"]},
+            {"any_tx_contains_raw": ["echo deferred\r"], "tx_source_prefix": "human:"},
+        ),
+    ],
+    ids=["min_tx_count", "has_source", "any_tx_contains_raw"],
+)
+def test_assert_wal_file_source_applies_same_checks(tmp_path, monkeypatch, passing, failing):
+    """W-1：同一份記錄經 `cli` 與 `file` 兩種來源，通過與失敗（含錯誤訊息）相同。"""
+    wal_dir = tmp_path / "wal"
+    _write_wal(wal_dir, _wal_bytes(_WAL_PARITY_ROWS))
+    runner, tr, calls = _wal_assert_runner(monkeypatch, wal_dir, _WAL_PARITY_ROWS)
+
+    for expect, should_pass in ((passing, True), (failing, False)):
+        calls.clear()
+        cli = _assert_wal_outcome(runner, tr, {"action": "assert_wal", "expect": expect})
+        assert len(calls) == 1
+        calls.clear()
+        from_file = _assert_wal_outcome(
+            runner, tr, {"action": "assert_wal", "source": "file", "timeout_s": 0, "expect": expect}
+        )
+        assert calls == [], "file 來源不得呼叫 CLI"
+        assert (cli is None) is should_pass, cli
+        assert from_file == cli
+
+
+@pytest.mark.memory_only
+def test_assert_wal_file_source_makes_no_cli_call(tmp_path, monkeypatch):
+    """W-2：`file` 來源不呼叫 CLI，`cli.ndjson` 沒有任何屬於 `assert_wal` 的列。"""
+    from lib import daemon_harness
+
+    wal_dir = tmp_path / "wal"
+    _write_wal(wal_dir, _wal_bytes([_wal_row(1)]))
+    monkeypatch.setattr(daemon_harness.DaemonHarness, "wal_dir", lambda self: wal_dir)
+    res = _run_scripted_case(
+        tmp_path,
+        monkeypatch,
+        [{"action": "assert_wal", "source": "file", "expect": {"has_source": ["agent:1"]}}],
+        lambda argv, nth: {"ok": True, "records": [_wal_row(1)]},
+    )
+    assert res.verdict == "PASS", res.message
+    assert [argv for argv in res.calls if argv[:1] == ["log"]] == []
+    assert [row for row in res.rows if row.get("action") == "assert_wal"] == []
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("broken", ["missing_dir", "corrupt_row", "other_com_only"])
+def test_assert_wal_file_source_fails_closed(tmp_path, monkeypatch, broken):
+    """W-3：目錄不存在、JSON 損壞、只有別的 COM 都讓步驟失敗並說明原因。
+
+    CLI 替身回傳足以通過的記錄：`file` 來源若退回 CLI 就會轉為通過。
+    """
+    wal_dir = tmp_path / "wal"
+    good = [_wal_row(1), _wal_row(2), _wal_row(3)]
+    expect: dict[str, Any] = {"min_tx_count": {"gte": 3}}
+    if broken == "corrupt_row":
+        _write_wal(wal_dir, _wal_bytes(good[:2]) + b"{\"seq\": 9, \n" + _wal_bytes(good[2:]))
+        reason = "JSON"
+    elif broken == "other_com_only":
+        _write_wal(wal_dir, _wal_bytes([{**row, "com": "COM1"} for row in good]))
+        reason = "沒有 COM0 的紀錄"
+    else:
+        reason = "目錄不存在"
+    runner, tr, calls = _wal_assert_runner(monkeypatch, wal_dir, good)
+
+    step = {"action": "assert_wal", "source": "file", "timeout_s": 0, "expect": expect}
+    message = _assert_wal_outcome(runner, tr, step)
+    assert message is not None and reason in message, message
+    assert calls == []
+
+    if broken == "other_com_only":
+        # 別的 COM 的紀錄不得湊數；也不得因為斷言為空就通過
+        _write_wal(wal_dir, _wal_bytes([_wal_row(1), *[{**row, "com": "COM1", "seq": row["seq"] + 1} for row in good]]))
+        message = _assert_wal_outcome(runner, tr, step)
+        assert message is not None and "TX 記錄數 1 < 3" in message, message
+        _write_wal(wal_dir, _wal_bytes([{**row, "com": "COM1"} for row in good]))
+        assert _assert_wal_outcome(runner, tr, {**step, "expect": {}}) is not None
+
+
+@pytest.mark.memory_only
+def test_assert_wal_file_source_rejects_unknown_source_and_selector(tmp_path, monkeypatch):
+    """`source` 只接受 cli／file；`file` 不呼叫 CLI、無法解析 alias，selector 只接受 COMn。"""
+    wal_dir = tmp_path / "wal"
+    _write_wal(wal_dir, _wal_bytes([_wal_row(1)]))
+    runner, tr, calls = _wal_assert_runner(monkeypatch, wal_dir, [_wal_row(1)])
+
+    message = _assert_wal_outcome(runner, tr, {"action": "assert_wal", "source": "fle", "expect": {}})
+    assert message is not None and "source" in message, message
+    message = _assert_wal_outcome(
+        runner, tr, {"action": "assert_wal", "source": "file", "selector": "board-a", "timeout_s": 0, "expect": {}}
+    )
+    assert message is not None and "board-a" in message, message
+    assert calls == []
+
+
+@pytest.mark.memory_only
+def test_assert_wal_file_source_waits_for_inflight_write(tmp_path, monkeypatch):
+    """W3：寫到一半的最後一行不得當成通過；重試到期限內寫完即通過，到期仍不完整就失敗。"""
+    from types import SimpleNamespace
+
+    wal_dir = tmp_path / "wal"
+    head = _wal_bytes([_wal_row(1)])
+    last = _wal_bytes([_wal_row(2, source="agent:2")])
+    _write_wal(wal_dir, head + last[:10])
+    runner, tr, calls = _wal_assert_runner(monkeypatch, wal_dir, [])
+    step = {"action": "assert_wal", "source": "file", "expect": {"has_source": ["agent:1"]}}
+
+    message = _assert_wal_outcome(runner, tr, {**step, "timeout_s": 0})
+    assert message is not None and "JSON" in message, message
+
+    sleeps: list[float] = []
+
+    def finish_write(seconds: float) -> None:
+        sleeps.append(seconds)
+        _write_wal(wal_dir, head + last)
+
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=time.monotonic, sleep=finish_write))
+    tr._exec_step({**step, "expect": {"has_source": ["agent:1", "agent:2"]}}, 0)
+    assert len(sleeps) == 1
+    assert calls == []
+
+
+@pytest.mark.memory_only
+def test_assert_wal_file_source_reads_rotated_then_current(tmp_path, monkeypatch):
+    """W1：含輪替檔，且依時間順序（輪替檔在前）組成，跨檔的 TX payload 串得起來。"""
+    wal_dir = tmp_path / "wal"
+    _write_wal(wal_dir, _wal_bytes([_wal_row(1, payload=b"echo def")]), "raw.wal.ndjson.20260101-000000")
+    _write_wal(wal_dir, _wal_bytes([_wal_row(1, payload=b"erred\r")]))
+    runner, tr, calls = _wal_assert_runner(monkeypatch, wal_dir, [])
+
+    tr._exec_step(
+        {"action": "assert_wal", "source": "file", "timeout_s": 0,
+         "expect": {"any_tx_contains_raw": ["echo deferred\r"], "min_tx_count": {"gte": 2}}},
+        0,
+    )
+    assert calls == []
+
+
+@pytest.mark.memory_only
+def test_assert_wal_file_source_range_matches_tail_raw(tmp_path, monkeypatch):
+    """W3：單一現行檔時，取到的記錄與 `tail_raw(from_seq=0, com=..., limit=10000)` 相同。"""
+    from sw_core.wal import WalWriter
+
+    writer = WalWriter(str(tmp_path / "wal"))
+    try:
+        for index in range(3):
+            writer.append(com="COM1", direction="TX", source="agent:9", payload=b"other\n")
+            writer.append(com="COM0", direction="TX", source="agent:1", payload=b"ls %d\n" % index)
+        expected = writer.tail_raw(from_seq=0, com="COM0", limit=10000)
+    finally:
+        writer.close()
+
+    runner, tr, _ = _wal_assert_runner(monkeypatch, tmp_path / "wal", [])
+    assert len(expected) == 3
+    assert runner.read_wal_records(tmp_path / "wal", "COM0") == expected
+
+    # seq 不大於 0 的列不在範圍內；超過上限時只取最舊的 10000 筆
+    capped = tmp_path / "capped"
+    rows = [_wal_row(0, source="agent:zero")]
+    rows += [_wal_row(seq) for seq in range(1, 10001)]
+    rows.append(_wal_row(10001, source="agent:late"))
+    _write_wal(capped, _wal_bytes(rows))
+    records = runner.read_wal_records(capped, "COM0")
+    assert [records[0]["seq"], records[-1]["seq"], len(records)] == [1, 10000, 10000]
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("extra", [{}, {"source": "cli"}], ids=["omitted", "cli"])
+def test_assert_wal_default_source_unchanged(tmp_path, monkeypatch, extra):
+    """W-4：沒有 `source`（或明寫 `cli`）時，呼叫的 argv 與落盤列維持現狀。"""
+    res = _run_scripted_case(
+        tmp_path,
+        monkeypatch,
+        [{"action": "assert_wal", "expect": {"has_source": ["agent:1"]}, **extra}],
+        lambda argv, nth: {"ok": True, "records": [_wal_row(1)]},
+    )
+    assert res.verdict == "PASS", res.message
+    argv = ["log", "tail-raw", "--selector", "COM0", "--from-seq", "0", "--limit", "10000"]
+    assert [call for call in res.calls if call[:1] == ["log"]] == [argv]
+    rows = [row for row in res.rows if row.get("action") == "assert_wal"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert _row_cli_argv(row) == argv
+    assert row["argv_template"] == argv
+    assert [row[key] for key in ("step_index", "op_kind", "cmd_ref", "poll")] == [0, None, None, None]
+    assert row["response"]["records"] == [_wal_row(1)]

@@ -924,3 +924,32 @@ def test_bridge_cases_echo_like_real_board():
             if "EXEC:" in step.respond:
                 problems.append(f"{case_id}: login {step.expect!r} 回應 {step.respond!r}")
     assert not problems, f"{len(problems)} 項回顯與真機不同：\n" + "\n".join(problems)
+
+
+# ---------------------------------------------------------------------------
+# `assert_wal` 的 `source: file`（rulings/s3.md 2026-12-22「N-01 差異的處置」第 4 點）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.memory_only
+def test_wal_file_source_only_in_approved_cases():
+    """W-5：全部案例與情境中，只有 ha-05、hk-03 的 `assert_wal` 使用 `source: file`。
+
+    直接走訪整份 YAML（含 `assert_any.of` 這類清單套清單與 `pre_daemon_steps`），不只走 `steps`。
+    """
+    def _mappings(node):
+        if isinstance(node, dict):
+            yield node
+            for value in node.values():
+                yield from _mappings(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from _mappings(value)
+
+    found = {
+        path.stem
+        for path in sorted(SCEN_DIR.glob("*.yaml")) + sorted((FUNC_TEST / "cases").glob("*.yaml"))
+        for step in _mappings(_yaml(path))
+        if step.get("action") == "assert_wal" and step.get("source") == "file"
+    }
+    assert found == {"ha-05-concurrent-submit", "hk-03-deferred-input-flush"}
