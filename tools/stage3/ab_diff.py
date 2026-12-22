@@ -1106,7 +1106,8 @@ def _judge_bridge_run(
     """BR-A1／A2、DP-9：由報告與比較檔決定本 run 的 verdict、FAIL 來源與證據是否足夠。
 
     - 可核對 FAIL：不論有沒有比較檔都是本側的 FAIL，比較檔的內容（PASS、壞檔、身分不符）都不得推翻它。FULL 案的
-      比較檔也是 FAIL 時只留比較檔那一筆，並照既有規則要求它的 case／run 身分相符。
+      比較檔也是 FAIL 時，兩筆各自核對：比較檔那筆也已核實才去重（只留比較檔）；它的 case／run 身分不符時，報告那筆
+      照樣成立，比較檔那筆留作未核實的線索。
     - PASS：報告必須是可核對的 PASS。FULL 另須比較檔為 PASS；VERDICT_ONLY 另須 ``gate_eligible`` 為真，
       比較檔可以不存在，存在時必須是 PASS。
     - 其他：``bridge verdict evidence insufficient``，本側 integrity=false。FULL 的比較檔 FAIL 不因此消失（照舊由
@@ -1114,14 +1115,17 @@ def _judge_bridge_run(
     """
     comparison_verdict = run.verdict
     insufficient = report.reason
-    if report.verdict == "FAIL" and not (comparison_verdict == "FAIL" and not verdict_only):
+    comparison_fail = comparison_verdict == "FAIL" and not verdict_only
+    if report.verdict == "FAIL" and not (comparison_fail and (insufficient or run.failure_verified)):
+        # 走到這裡而 ``comparison_fail`` 為真時，比較檔的 FAIL 必為未核實。
+        comparison_clues = run.failure_records if comparison_fail else []
         run.report_fail_verified = not insufficient
         run.verdict = "FAIL"
         run.verdict_ref = run.failure_ref = run.report_ref
         run.reason = run.failure_reason = "func-test report verdict FAIL"
         run.failure_records = [{
             "source_ref": run.report_ref, "reason": run.failure_reason, "verified": run.report_fail_verified,
-        }]
+        }, *comparison_clues]
         run.report_only_fail = run.report_fail_verified and not comparison_present
     elif not insufficient and report.verdict == "PASS":
         if comparison_present and comparison_verdict != "PASS":

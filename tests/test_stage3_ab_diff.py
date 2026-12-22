@@ -1272,7 +1272,8 @@ def test_bridge_run_identity_mismatch_makes_failure_unverified(tmp_path: Path):
     a_dir = tmp_path / "a"
     b_dir = tmp_path / "b"
     fakes.write_run(a_dir, case_id, side="a")
-    b_run = fakes.write_run(b_dir, case_id, side="b", verdict="FAIL")
+    # 只有比較檔說 FAIL；報告另有可核對的 FAIL 時見 test_bridge_verified_report_fail_survives_unverified_comparison_fail
+    b_run = fakes.write_run(b_dir, case_id, side="b", verdict="FAIL", functest_report=False)
     comparison = fakes.read_json(b_run / "comparison.json")
     comparison["run_id"] = "other-run"
     fakes.write_json(b_run / "comparison.json", comparison)
@@ -7471,6 +7472,61 @@ def test_bridge_verifiable_fail_not_overturned_by_comparison(tmp_path: Path, dam
     assert [(item["side"], item["case"]) for item in result["product_failures"]] == [("b", _DPR2B_CASE)]
     assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
     assert _n1b_combine(result, b_status="FAIL")[0] == "FAIL"
+
+
+@pytest.mark.parametrize("field", ["run_id", "case_id"])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_bridge_verified_report_fail_survives_unverified_comparison_fail(tmp_path: Path, side: str, field: str):
+    """BR-A1：FULL 案的報告與比較檔都是 FAIL 時，兩筆各自核對，只有比較檔那筆也已核實才去重。
+
+    | 報告 FAIL | 比較檔 FAIL | 逐側失敗清單 | ``unverified_failures`` | 該側 integrity |
+    |---|---|---|---|---|
+    | 可核對 | 身分相符 | 比較檔一筆 | 無 | true |
+    | 可核對 | 身分不符 | 報告一筆 | 比較檔一筆 | false |
+    | 不可核對 | 身分不符 | 無 | 比較檔一筆 | false |
+    """
+    other = "b" if side == "a" else "a"
+    expected, empty = ("product_failures", "baseline_failures") if side == "b" else (
+        "baseline_failures", "product_failures")
+    packs = fb.packs(tmp_path)
+    comparison_ref = f"{_DPR2B_CASE}/bridge/0/comparison.json"
+    report_ref = f"{_DPR2B_CASE}/func-test-report.json#/results/0"
+
+    def compare(name: str, *, mismatch: bool, result=None):
+        roots = {key: tmp_path / name / key for key in ("a", "b")}
+        fb.write_case(roots[other], _DPR2B_CASE, packs[other], _dpr2b_plain_rows())
+        run_dir = fb.write_case(roots[side], _DPR2B_CASE, packs[side], _dpr2b_plain_rows(),
+                                verdict="FAIL", comparison="FAIL", result=result)
+        if mismatch:
+            comparison = fakes.read_json(run_dir / "comparison.json")
+            comparison[field] = f"other-{field}"
+            fakes.write_json(run_dir / "comparison.json", comparison)
+        found = _n1b_diff(roots["a"], roots["b"], {_DPR2B_CASE})
+        assert found[empty] == [], name
+        return found
+
+    def refs(rows) -> list[tuple[str, str, str]]:
+        return [(row["side"], row["case"], row["source_ref"]) for row in rows]
+
+    same = compare("same", mismatch=False)
+    assert refs(same[expected]) == [(side, _DPR2B_CASE, comparison_ref)]
+    assert same["unverified_failures"] == []
+    assert same["integrity"] == _DPR2B_CLEAN, same["integrity_problems"]
+
+    kept = compare("mismatch", mismatch=True)
+    assert refs(kept[expected]) == [(side, _DPR2B_CASE, report_ref)]
+    assert refs(kept["unverified_failures"]) == [(side, _DPR2B_CASE, comparison_ref)]
+    assert _has_problem(kept, side, "bridge case/run identity mismatch"), kept["integrity_problems"]
+    assert kept["integrity"] == {side: False, other: True}, kept["integrity_problems"]
+    assert not any(row["verified"] for row in kept["differences"]), kept["differences"]
+    # B 側的真 FAIL 不得降成 INFRA；A 側是基線失敗加證據不完整，不得成為 PASS，也不得算成產品失敗
+    assert _n1b_combine(kept, **{f"{side}_status": "FAIL"})[0] == ("FAIL" if side == "b" else "INFRA_ERROR")
+
+    unverifiable = compare("unverifiable", mismatch=True, result={"case_id": _DPR1_SHARED})
+    assert unverifiable[expected] == []
+    assert refs(unverifiable["unverified_failures"]) == [(side, _DPR2B_CASE, comparison_ref)]
+    assert unverifiable["integrity"] == {side: False, other: True}, unverifiable["integrity_problems"]
+    assert _n1b_combine(unverifiable, **{f"{side}_status": "FAIL"})[0] == "INFRA_ERROR"
 
 
 @pytest.mark.parametrize("damage", ["missing_op_kind", "null_op_kind"])
