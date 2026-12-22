@@ -271,6 +271,8 @@ class _SideProgress:
     post_tree_recorded: dict[str, bool] | None = None
     finalized: bool = False
     finish_owned: Callable[..., None] | None = None
+    # 本側凍結案例；身分未通過時用來判斷哪些來源不受單案級違規影響。預設為空，等於全部列未核實。
+    case_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.identity_violations is None:
@@ -1824,7 +1826,8 @@ def _run_side(
     trusted_pair_map: Mapping[str, Any] | None,
 ) -> SideResult:
     side = _side(manifest, label)
-    progress = _SideProgress(label, side.role, round_number, out_dir / f"r{round_number}-{label}" / "report")
+    progress = _SideProgress(label, side.role, round_number, out_dir / f"r{round_number}-{label}" / "report",
+                             case_ids=tuple(manifest.case_ids))
     state.add_side(progress)
     release_points = {
         "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
@@ -2330,19 +2333,24 @@ def _register_side_findings(
 ) -> None:
     """把單側收集的結果登記進 journal 與報告清單；可重入（同一來源不重複入冊），供修補重做。
 
-    ``backfill`` 由補登呼叫端傳入；補登與正常路徑同樣先檢查身分是否已驗證，未驗證的來源不補登成 FAIL。"""
+    ``backfill`` 由補登呼叫端傳入；補登與正常路徑同樣先檢查身分是否已驗證，未驗證的來源不補登成 FAIL。
+
+    身分未通過時依 s3.md 2026-12-22 的登記規則表分流（判斷只在 ``suites.partition_side_findings``）：只有單案級違規時，
+    其他案的來源照已核實處理；整側級違規或核對沒完成時，全部列未核實。這裡只決定來源登記到哪裡，不改變
+    ``identity_verified``、INFRA 事件與停止後續側別。"""
+    trusted = found
     if not progress.identity_verified:
-        why = "suite artifact identity was not verified"
-        for row in [*found["failures"], *found["unverified_failures"]]:
-            _append_finding(state.unverified_failures, {**row, "unverified_reason": why})
+        trusted, withheld_rows, withheld_tokens = suites.partition_side_findings(
+            progress.label, progress.case_ids, progress.identity_violations, found,
+        )
+        for row in withheld_rows:
+            _append_finding(state.unverified_failures, row)
         # 設計 §3.3／§3.6：身分未驗證時，parser 回傳的安全來源只作未驗證診斷保留，
         # 不升格為已核實的 safety FAIL（I7），也不得丟棄（R10-05）。
-        for token in found["safety_violations"]:
+        for token, why in withheld_tokens:
             _append_unverified_safety(state.unverified_failures, token, side_label=progress.label,
                                       round_number=progress.round, report_ref=report_ref, why=why)
-        progress.findings_registered = True
-        return
-    for row in found["failures"]:
+    for row in trusted["failures"]:
         if progress.label == "B":
             # 結構規則二：先入冊 FAIL 事件，再登記來源列。
             _register_product_failure(state, row, point="side.collect_findings", round=progress.round,
@@ -2350,12 +2358,12 @@ def _register_side_findings(
         else:
             # A 單側 FAIL 是 baseline，不產生產品 FAIL 候選。
             _append_finding(state.baseline_failures, row)
-    for row in found["unverified_failures"]:
+    for row in trusted["unverified_failures"]:
         _append_finding(state.unverified_failures, row)
-    for token in found["safety_violations"]:
+    for token in trusted["safety_violations"]:
         _register_safety_finding(state, token, report_ref=report_ref, point="side.collect_findings",
                                  round=progress.round, side=progress.label, backfill=backfill)
-    progress.findings_collected = True
+    progress.findings_collected = progress.identity_verified
     progress.findings_registered = True
 
 

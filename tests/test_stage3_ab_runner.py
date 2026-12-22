@@ -9402,6 +9402,8 @@ _DEPENDENCY_CALL_LIMITS = {
                                             rounds=(1, 2), sides=("A", "B")),
     "side.suite": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側 suite 執行一次",
                                      rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.partition_findings": _dependency_limit(2, (1, "A", 1, 3), "s3.md 2026-12-22：身分未通過時分流，正常登記與補登各一次",
+                                                 rounds=(1, 2), sides=("A", "B")),
     "side.verify_identity": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側身分驗證一次",
                                                rounds=(1, 2), sides=("A", "B")),
     "side.collect_findings": _dependency_limit(2, (1, "A", 1, 3), "設計 §3.3：單側只讀收集最多兩次",
@@ -9461,6 +9463,7 @@ _EXTERNAL_CALL_SITE_POINTS = {
                            "run.timestamp_fallback", "side.timestamp_fallback"),
     "jsonio.dumps_report": ("run.report_dumps",),
     "jsonio.atomic_write_text": ("run.report_atomic_write",),
+    "suites.partition_side_findings": ("side.partition_findings",),
     "suites.release_match_paths": ("side.release_match_paths",),
     "suites.run_side": ("side.suite",),
     "suites.verify_run_identity": ("side.verify_identity",),
@@ -20946,6 +20949,23 @@ def _scope_wrong_daemon(env, label):
     return fakes_suites.launcher_row(env.side("B").bundle_dir, in_install=False)
 
 
+def _scope_edit_identity(monkeypatch, label, edit):
+    """suite 回傳後改寫該側的身分列（報告檔不動）；``edit`` 收到各身分列，回傳要保留的（可為改寫後的）列。"""
+    original = suites.run_side
+
+    def edited(m, side, *args, **kwargs):
+        result = original(m, side, *args, **kwargs)
+        if side.label != label:
+            return result
+        rows = edit(list(result.identity["runs"]))
+        identity = {**result.identity, "runs": rows,
+                    "deployed_content": [row["deployed_content"] for row in rows],
+                    "stage3_context": [row["stage3_context"] for row in rows]}
+        return replace(result, identity=identity)
+
+    monkeypatch.setattr(suites, "run_side", edited)
+
+
 def _scope_assert_side_stopped(res, report, label, violations):
     """不論分級結果：該側 identity_verified 為 false、有 INFRA 事件，而且沒有後續側別。"""
     side = _scope_side(res, label)
@@ -20983,19 +21003,13 @@ def test_case_scoped_identity_violation_keeps_other_verified_failures(tmp_path, 
         blackbox.set(kept, side=label, outcomes=("failed",))
         if scenario == "b_run_missing":
             blackbox.set(violating, side=label, outcomes=("failed",))
-            original = suites.run_side
 
-            def without_row(m, side, *args, **kwargs):
-                result = original(m, side, *args, **kwargs)
-                if side.label != label:
-                    return result
-                keep = [index for index, row in enumerate(result.identity["runs"]) if row["case_id"] != violating]
-                assert len(keep) == len(result.identity["runs"]) - 1
-                identity = {**result.identity, **{key: [result.identity[key][index] for index in keep]
-                                                  for key in ("runs", "deployed_content", "stage3_context")}}
-                return replace(result, identity=identity)
+            def without_row(rows):
+                kept_rows = [row for row in rows if row["case_id"] != violating]
+                assert len(kept_rows) == len(rows) - 1
+                return kept_rows
 
-            monkeypatch.setattr(suites, "run_side", without_row)
+            _scope_edit_identity(monkeypatch, label, without_row)
             violations = [f"run identity missing: {violating}"]
         else:
             blackbox.set(violating, side=label, outcomes=("failed",), daemon_rows=())
@@ -21005,6 +21019,7 @@ def test_case_scoped_identity_violation_keeps_other_verified_failures(tmp_path, 
     report = _report(res)
     assert _scope_side(res, label).suite.status == "FAIL"
     if label == "B":
+        assert _scope_side(res, "A").identity_violations == (), "前提：身分全部正確的一側沒有違規"
         assert _scope_cases(report["product_failures"], "B") == [kept]
         assert (res.verdict, report["verdict"]) == ("FAIL", "FAIL")
         assert len(_assert_sources_backed_by_fail_events(report)) == 1
@@ -21068,12 +21083,27 @@ def test_case_scoped_identity_safety_violation(tmp_path, monkeypatch, scenario):
     """F-3：只有單案級違規時，安全違規依案例登記。
 
     身分完整案的 token 照常登記成安全 FAIL；違規案的 token、以及沒有案例欄（歸不到任何一案）的 token 只列未核實。
+
+    ``violating_case``：同一案跑兩次，只有第二次的身分列違規。比較器自己也會分類 daemon 量測，兩邊都不認得的 run 只會
+    給未核實來源列、不給 token；所以只改 adapter 交出的身分列、報告檔不動，讓比較器仍交出已核實的 FAIL 與 token。
+    以案例為單位判定：第一次的證據完整，也不得升成產品 FAIL。
     """
     env = _env(tmp_path)
     violating, kept = env.m.case_ids[:2]
     failed = ((_SCOPE_INVARIANT, "FAIL"),)
-    env.functest.set(violating, side="B", daemon_live=[_scope_wrong_daemon(env, "B")],
-                     invariants=failed if scenario == "violating_case" else ())
+    wrong = [_scope_wrong_daemon(env, "B")]
+    if scenario == "violating_case":
+        env.functest.set(violating, side="B", verdict="FAIL", invariants=failed, runs=2)
+
+        def second_run_wrong(rows):
+            targets = [row for row in rows if row["case_id"] == violating]
+            assert len(targets) == 2
+            return [{**row, "deployed_content": {**row["deployed_content"], "daemon_live": wrong}}
+                    if row is targets[1] else row for row in rows]
+
+        _scope_edit_identity(monkeypatch, "B", second_run_wrong)
+    else:
+        env.functest.set(violating, side="B", daemon_live=wrong)
     if scenario == "verified_case":
         env.functest.set(kept, side="B", invariants=failed)
     tokens = {"verified_case": [f"B:{kept}:{_SCOPE_INVARIANT}"],
@@ -21103,7 +21133,10 @@ def test_case_scoped_identity_safety_violation(tmp_path, monkeypatch, scenario):
     assert [(row["token"], row["status"], row["side"]) for row in rows] == [(t, "unverified", "b") for t in tokens]
     assert all(row["unverified_reason"] for row in rows)
     if scenario == "violating_case":
-        assert [row["unverified_reason"] for row in rows] == [_WHY_CASE]
+        failures = [row for row in report["unverified_failures"] if row.get("kind") != "safety_violation"]
+        assert len({row["source_ref"] for row in failures}) == 2, "兩次 run 的 FAIL 都保留成未核實來源"
+        assert {row["case"] for row in failures} == {violating}
+        assert {row["unverified_reason"] for row in [*rows, *failures]} == {_WHY_CASE}
 
 
 def test_case_scoped_identity_backfill_same_rule(tmp_path, monkeypatch):

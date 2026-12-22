@@ -1122,7 +1122,7 @@ def test_l15_identity_mismatch_detected(tmp_path: Path):
     _, b = _env_run(python_default, "B")
     violations = _suites().verify_run_identity(python_default.m, python_default.side("B"), b,
                                                expected_trees=python_default.expected_trees("B"))
-    assert "daemon implementation mismatch" in violations
+    assert f"daemon implementation mismatch: {PLAIN}" in violations
 
     ok = _ab_env(tmp_path, "perenv")
     for label in ("A", "B"):
@@ -1691,8 +1691,8 @@ def test_verify_run_identity_a_side_classified(tmp_path: Path, scenario: str):
 
     - ``launcher_not_entry``：image 為 A 包 launcher 的 realpath、SHA 相符、在安裝目錄內、無量測錯誤；
     - ``foreign_script``：image 為 A runtime，argv 的腳本在 A 包之外；
-    - 兩者分類器都回 None → ``daemon implementation mismatch``；同一 run 另有一筆合格量測也不能抵銷；
-    - ``unmeasured``：零量測 → ``deployed daemon unmeasured``；
+    - 兩者分類器都回 None → ``daemon implementation mismatch: <case>``；同一 run 另有一筆合格量測也不能抵銷；
+    - ``unmeasured``：零量測 → ``deployed daemon unmeasured: <case>``；
     - ``python_ok``：無違規。只有目標案的量測不同，另一案（與 B 側）維持合格，違規只可能來自目標案。
     """
     from tools.stage3 import daemon_identity
@@ -1715,9 +1715,9 @@ def test_verify_run_identity_a_side_classified(tmp_path: Path, scenario: str):
         row, reason = bad[scenario]
         assert row["in_install"] is True and row["error"] is None
         assert daemon_identity.classify(row, side.manifest_doc, side.bundle_dir) == (None, reason)
-        variants, expected = [[row], [good, row], [row, good]], "daemon implementation mismatch"
+        variants, expected = [[row], [good, row], [row, good]], f"daemon implementation mismatch: {PLAIN}"
     elif scenario == "unmeasured":
-        variants, expected = [[]], "deployed daemon unmeasured"
+        variants, expected = [[]], f"deployed daemon unmeasured: {PLAIN}"
     else:
         variants, expected = [[good], [good, good]], None
 
@@ -1730,7 +1730,7 @@ def test_verify_run_identity_a_side_classified(tmp_path: Path, scenario: str):
             assert violations == []
         else:
             assert expected in violations, (rows, violations)
-            assert set(violations) <= {expected, "daemon implementation mismatch"}, violations
+            assert set(violations) <= {expected, f"daemon implementation mismatch: {PLAIN}"}, violations
     if expected is not None:
         env.functest.set(PLAIN, side="A", daemon_live=[good])
         _, restored = _env_run(env, "A", round=len(variants) + 1)
@@ -1742,7 +1742,7 @@ def test_bridge_label_ignored_live_used(tmp_path: Path):
 
     1. A 標籤 rust、實測 python → 無違規；
     2. A 標籤 python、實測 image 為 A 包 launcher（在安裝目錄內、無量測錯誤）→ 分類器得
-       ``(None, image_not_entry)`` → ``daemon implementation mismatch``；
+       ``(None, image_not_entry)`` → ``daemon implementation mismatch: <case>``；
     3. B 標籤 python、實測為 B 包 launcher → 無違規（兩側同一規則）。
     """
     from tools.stage3 import daemon_identity
@@ -1769,7 +1769,7 @@ def test_bridge_label_ignored_live_used(tmp_path: Path):
     assert launcher["in_install"] is True and launcher["error"] is None
     assert daemon_identity.classify(launcher, a.manifest_doc, a.bundle_dir) == (None, daemon_identity.IMAGE_NOT_ENTRY)
     label("A", "python", [launcher])
-    assert run("A", 2, "python") == ["daemon implementation mismatch"]
+    assert run("A", 2, "python") == [f"daemon implementation mismatch: {PLAIN}"]
 
     label("B", "python", [fs.live_row(b.bundle_dir)])
     assert daemon_identity.classify(fs.live_row(b.bundle_dir), b.manifest_doc, b.bundle_dir) == (

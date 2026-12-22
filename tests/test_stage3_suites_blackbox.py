@@ -2090,9 +2090,9 @@ def test_blackbox_case_without_identity_row_violation(make_ctx):
     undeclared = {key: value for key, value in foreign.items() if key != "role"}
     for rows, expected in (
         ((good, foreign), set()),
-        ((foreign,), {problem, "deployed daemon unmeasured"}),
-        ((good, undeclared), {"daemon implementation mismatch"}),
-        ((good, {**foreign, "role": "under_test"}), {"daemon implementation mismatch"}),
+        ((foreign,), {problem, f"deployed daemon unmeasured: {BB}"}),
+        ((good, undeclared), {f"daemon implementation mismatch: {BB}"}),
+        ((good, {**foreign, "role": "under_test"}), {f"daemon implementation mismatch: {BB}"}),
     ):
         round_ += 1
         ctx.bb.set(BB, side="A", daemon_rows=rows)
@@ -2103,7 +2103,7 @@ def test_blackbox_case_without_identity_row_violation(make_ctx):
 
 def test_source_commit_build_identity_uses_build_dir(make_ctx, tmp_path):
     """T-42（DP-12、ID-3）：處置列登記 ``daemon=source_commit_build`` 的案，受測 daemon 位於本次建置目錄 → 不記
-    ``daemon implementation mismatch``；建置目錄取自本次 run 的 dev bundle 建置紀錄（S-G）。
+    ``daemon implementation mismatch: <case>``；建置目錄取自本次 run 的 dev bundle 建置紀錄（S-G）。
 
     形狀同 s24-upd-rollback-cross-stage：NA_A，A 側不執行、B 側執行；daemon 由 dev bundle 啟動，所以不在本側安裝目錄內。
     反例：daemon 在建置目錄外（含目錄名稱以建置目錄為前綴的另一個 bundle）、沒有建置紀錄、
@@ -2124,7 +2124,7 @@ def test_source_commit_build_identity_uses_build_dir(make_ctx, tmp_path):
         assert result.status in {"PASS", "INFRA_ERROR"}, result.notes
         return ctx.verify("B", result)
 
-    mismatch = "daemon implementation mismatch"
+    mismatch = f"daemon implementation mismatch: {BB}"
     ctx.bb.set(BB, side="B", daemon_rows=(row(build),), source_builds=(record,))
     inst, result = _pass(ctx, "B")
     assert ctx.calls_for(BB)[-1]["env"].get(fb.SOURCE_BUILD_LOG_ENV), "建置紀錄的路徑由 adapter 指定"
@@ -2145,7 +2145,7 @@ def test_source_commit_build_identity_uses_build_dir(make_ctx, tmp_path):
 
     ctx.bb.set(BB, side="B", daemon_rows=(row(build),), source_builds=(record,))
     ctx.bb.set(BB2, side="B", daemon_rows=(row(build),), source_builds=(record,))
-    assert mismatch in verify(5), "受測物為 release 的案不得改用建置目錄核對"
+    assert f"daemon implementation mismatch: {BB2}" in verify(5), "受測物為 release 的案不得改用建置目錄核對"
 
 
 _D3_VM = {"image_id": None, "vm_id": "vm-stage3-privileged-01"}
@@ -2340,7 +2340,7 @@ def test_blackbox_unreadable_evidence_row_fails_closed(make_ctx, log):
         assert result.status == status, result.notes
         assert _note_for(result, BB, note), result.notes
         if log == "daemon_identity":
-            assert "daemon implementation mismatch" in ctx.verify("B", result)
+            assert f"daemon implementation mismatch: {BB}" in ctx.verify("B", result)
         else:
             assert not (ctx.run_dir(inst, BB) / "source" / "source-build.json").exists()
 
