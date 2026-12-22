@@ -82,9 +82,14 @@ def _load(tmp_path: Path, **overrides: Any) -> Any:
 
 
 def _hw(tmp_path: Path, *, layer: str = "l2", **overrides: Any) -> Any:
+    """Windows 硬體層的 manifest（屬 5B-4）：沿用 T5 的 bench 環境、reset 優先與 120 秒 READY 期限。
+
+    T6-2 L2／L3 接線後，Linux 硬體層改走隔離實例與共用預算（B-4～B-13，``_linux_hw``），其 manifest 也不再
+    接受這裡的 endpoint。本檔 T5 的硬體測試因此固定守住未改動的 Windows 分支；斷言與 nodeid 都不變。
+    """
     values = dict(HW)
     values.update(overrides)
-    return _load(tmp_path, layer=layer, **values)
+    return _load(tmp_path, layer=layer, platform="windows", **values)
 
 
 def _win_l15(tmp_path: Path, allowlist: list[str], *, pair: dict[str, str] | None = None) -> Any:
@@ -2176,3 +2181,214 @@ def test_hardware_instance_cleanup_retains_run_dir(tmp_path, instances, case):
         assert inst.report_dir.is_dir()
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)  # 只刪本測試這個實例建立的目錄
+
+
+# ---------------------------------------------------------------- 上列規則的反例與中斷（Linux 硬體層）
+# T5 的硬體測試（``_hw``）守的是 Windows 分支；兩個分支共用的指紋、state 與設定檢查，在這裡對 Linux 再核對一次。
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["no_reset", "no_fingerprint", "bad_pattern", "template_drift", "template_not_mapping",
+                                  "serial_missing", "serial_twice", "serial_not_text", "paths_short"])
+def test_linux_hardware_misconfiguration_runs_nothing(tmp_path, instances, device_links, case):
+    """設定或凍結模板對不起來時，在任何命令之前就停；停在 configuration。"""
+    overrides: dict[str, Any] = {
+        "no_reset": {"dut.reset_argv": []},
+        "no_fingerprint": {"dut.expected_fingerprint": {}},
+        "bad_pattern": {"dut.expected_fingerprint": {"uptime_s": "[0-9"}},
+    }.get(case, {})
+    m = _linux_hw(tmp_path / "repo", **overrides)
+    inst = _hw_instance(m, tmp_path, instances)
+    template = m.repo_root / m.suite.testbed_template.path
+    document = yaml.safe_load(template.read_text(encoding="utf-8"))
+    changed: Any = document
+    if case == "serial_missing":
+        del document["boards"][1]["serial"]
+    elif case == "serial_twice":
+        document["boards"].append(dict(document["boards"][1]))
+    elif case == "serial_not_text":
+        document["boards"][1]["serial"] = 1
+    elif case == "template_not_mapping":
+        changed = ["boards"]
+    if case.startswith(("serial", "template")):
+        template.write_text(yaml.safe_dump(changed) + ("# drift\n" if case == "template_drift" else ""), encoding="utf-8")
+        if case != "template_drift":
+            frozen = dataclasses.replace(m.suite.testbed_template, sha256=jsonio.sha256_file(template))
+            m = dataclasses.replace(m, suite=dataclasses.replace(m.suite, testbed_template=frozen))
+    if case == "paths_short":
+        m = dataclasses.replace(m, release=dataclasses.replace(m.release, device_paths=(_DEVICE_0,)))
+    bench = _FakeBench()
+    record: dict[str, Any] = {}
+
+    if case in {"no_reset", "no_fingerprint"}:
+        what = "reset" if case == "no_reset" else "fingerprint"
+        assert _verify_bench(m, inst, bench, dut_clean=record) == [f"dut {what} not configured"]
+    else:
+        code = "HARNESS_MANIFEST_DRIFT" if case == "template_drift" else "HARNESS_MANIFEST_INVALID"
+        _raises(code, lambda: _verify_bench(m, inst, bench, dut_clean=record))
+    assert bench.calls == []
+    assert record["stopped_at"] == "configuration"
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_linux_hardware_fingerprint_and_state_violations(tmp_path, instances, device_links):
+    """四段都走完後，指紋不符與本側 state 污染照樣是違規，``stopped_at`` 不得當成通過。"""
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+
+    record: dict[str, Any] = {}
+    assert _verify_bench(m, inst, _FakeBench(), dut_clean=record) == []
+    assert record["stopped_at"] is None
+    assert set(record["seconds"]) == {"binding", "reset", "ready", "fingerprint"}
+
+    strict = dataclasses.replace(m, dut=dataclasses.replace(m.dut, expected_fingerprint={"uptime_s": "x"}))
+    assert _verify_bench(strict, inst, _FakeBench(), dut_clean=record) == ["fingerprint mismatch: uptime_s"]
+    assert record["stopped_at"] == "fingerprint"
+
+    _write_polluted_state(Path(inst.env["SERIALWRAP_STATE_DIR"]))
+    assert _verify_bench(m, inst, _FakeBench(), dut_clean=record) == ["state polluted"]
+    assert record["stopped_at"] == "state"
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_board_serial_is_not_matched_by_prefix(tmp_path, instances, device_links):
+    """serial 是裝置檔名的一部分字串還不夠：``SN000`` 不得認成 ``SN0001`` 那塊板。"""
+    m = _linux_hw(tmp_path / "repo", template_serials={"COM1": "SN000"})
+    bench = _FakeBench()
+    assert _verify_bench(m, _hw_instance(m, tmp_path, instances), bench) == ["board identity mismatch: COM1"]
+    assert "reset" not in bench.kinds()
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["duplicate_row", "query_failed"])
+def test_unclear_session_list_is_not_a_binding(tmp_path, instances, device_links, case):
+    """同一 COM 兩列，或查詢一直失敗：都算沒綁定，用完預算也不 reset。"""
+    m = _linux_hw(tmp_path / "repo")
+    bench = _FakeBench()
+
+    def run(argv: Any, **kwargs: Any) -> CmdResult:
+        result = bench(argv, **kwargs)
+        if case == "query_failed":
+            return dataclasses.replace(result, rc=1)
+        document = json.loads(result.stdout)
+        document["sessions"].append(dict(document["sessions"][1]))
+        return dataclasses.replace(result, stdout=json.dumps(document))
+
+    result = _dut().verify_clean(m, _hw_instance(m, tmp_path, instances), m.sides[0], run=run,
+                                 clock=bench.clock.now, sleep=bench.clock.sleep)
+    unbound = ["COM1"] if case == "duplicate_row" else ["COM0", "COM1"]
+    assert result == [*(f"board not bound: {com}" for com in unbound), "dut clean budget exhausted (binding)"]
+    assert set(bench.kinds()) == {"session"} and bench.elapsed() <= 420
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("stage", ["binding", "reset", "ready", "fingerprint"])
+def test_each_stage_can_use_up_the_budget_or_be_interrupted(tmp_path, instances, device_links, stage):
+    """任一段的命令拖過期限才回成功：回應丟棄、不進下一段。任一段被中斷：例外照拋，紀錄留有停在哪一段。"""
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+    kind = {"binding": "session", "ready": "session"}.get(stage, stage)
+
+    def at_stage(bench: _FakeBench, effect: Any) -> Any:
+        def run(argv: Any, **kwargs: Any) -> CmdResult:
+            result = bench(argv, **kwargs)
+            call = bench.calls[-1]["kind"]
+            if call == kind and (stage != "ready" or "reset" in bench.kinds()):
+                effect()
+            return result
+        return run
+
+    def verify(bench: _FakeBench, effect: Any, record: dict[str, Any]) -> list[str]:
+        return _dut().verify_clean(m, inst, m.sides[0], run=at_stage(bench, effect), clock=bench.clock.now,
+                                   sleep=bench.clock.sleep, dut_clean=record)
+
+    late = _FakeBench()
+    record: dict[str, Any] = {}
+    result = verify(late, lambda: late.clock.sleep(421), record)
+    assert f"dut clean budget exhausted ({stage})" in result
+    assert record["stopped_at"] == stage and record["seconds"][stage] == pytest.approx(421, abs=1.0)
+    order = ["binding", "reset", "ready", "fingerprint"]
+    assert list(record["seconds"]) == order[:order.index(stage) + 1]
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    interrupted: dict[str, Any] = {}
+    with pytest.raises(KeyboardInterrupt):
+        verify(_FakeBench(), interrupt, interrupted)
+    assert interrupted["stopped_at"] == stage and stage in interrupted["seconds"]
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_reset_output_that_cannot_be_stored_is_a_violation(tmp_path, instances, device_links):
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+    (inst.report_dir / "dut-reset.stdout.txt").mkdir()
+    bench = _FakeBench()
+    assert _verify_bench(m, inst, bench) == ["dut reset stdout not stored: IsADirectoryError"]
+    assert bench.kinds()[-1] == "reset"
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_hardware_path_drops_entries_it_cannot_confirm(tmp_path, instances, monkeypatch):
+    """空項目與相對項目取決於子行程的工作目錄，讀不到的目錄查不清楚：都不留在 PATH，也不從那裡找工具。"""
+    plain, unreadable, dangling = tmp_path / "plain", tmp_path / "unreadable", tmp_path / "dangling"
+    for directory in (plain, unreadable, dangling, tmp_path / "relative"):
+        directory.mkdir()
+    (dangling / "serialwrap").symlink_to(tmp_path / "missing")
+    _tool(tmp_path / "relative" / "tmux")
+    monkeypatch.chdir(tmp_path)
+    real_lstat = os.lstat
+
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(path) == str(unreadable / "serialwrap"):
+            raise PermissionError(errno.EACCES, "permission denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    m = _linux_hw(tmp_path / "repo")
+    original = os.pathsep.join(["", ".", "relative", str(unreadable), str(dangling), str(plain),
+                                str(tmp_path / "absent")])
+    inst = _hw_instance(m, tmp_path, instances, base_env={"PATH": original, "TMUX_TMPDIR": "/bench/tmux"})
+    assert "TMUX_TMPDIR" not in inst.env
+    assert inst.env["PATH"].split(os.pathsep)[2:] == [str(plain), str(tmp_path / "absent")]
+    assert not (inst.root / "bin" / "tmux").exists()
+    # 路徑含分隔字元時 PATH 會被拆開，兩個本側目錄都不再有效。
+    _raises("HARNESS_MANIFEST_INVALID", lambda: _hw_instance(m, tmp_path, instances, out="out:colon"))
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["empty", "missing"])
+def test_hardware_router_that_proves_nothing_is_rejected(tmp_path, instances, case):
+    """空檔是任何執行檔的子字串；讀不到則無從比對。"""
+    m = _linux_hw(tmp_path / "repo")
+    router = m.repo_root / fakes.ROUTER_REPO_PATH
+    if case == "empty":
+        router.write_bytes(b"")
+    else:
+        router.unlink()
+    _raises("HARNESS_ARTIFACT_MISMATCH", lambda: _hw_instance(m, tmp_path, instances))
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_retained_run_dir_is_not_claimed_when_unconfirmed(tmp_path, instances):
+    """RUN_DIR 已不在或被換掉時，不得回報已保留；空的原因字串仍是「要保留」。"""
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+    run_dir = _run_dir(inst)
+    assert _dut().cleanup_instance(inst, retain_reason="") == ["run dir retained: "]
+    assert run_dir.is_dir()
+    replaced = dataclasses.replace(inst, run_dir_identity=(0, 0))
+    assert _dut().cleanup_instance(replaced, retain_reason="r") == ["run dir retention unconfirmed: r"]
+    assert run_dir.is_dir()
+    assert _dut().cleanup_instance(inst) == []
+    assert _dut().cleanup_instance(inst, retain_reason="r") == ["run dir retention unconfirmed: r"]
