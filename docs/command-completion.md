@@ -81,10 +81,16 @@ prompt 後的完整非同步行可由上述中間候選保留；未完成的尾�
   1. **Enter 或 Ctrl-U**：CR、LF、Ctrl-U（0x15）都是清行位元組。一次 human TX 中最後一個清行位元組之後沒有其他位元組，半行就結束；後面還有位元組（例如 `abc` Ctrl-U `d`），半行仍在途。CR／LF 另照上一點開啟 human 行。
   2. **Ctrl-U 立即生效**：不必等任何 RX，TX 被 UART 接受時就結束。
   3. **Ctrl-C 之後出現 prompt**：Ctrl-C（0x03）本身不結束半行；該次 TX 邊界之後出現 prompt 候選（與 human 行結案同一個批 0 分類器、同一次判定，可以是同一個候選）時才結束。在那之前 human 又送出其他按鍵，這次 Ctrl-C 就作廢，半行照一般半行處理。乾淨 prompt 上單獨按 Ctrl-C 也照這一條。
-  4. **程式執行中按的鍵**（OD-126）：送出時已有 human 行在途的按鍵，視為給執行中程式的輸入（例如 `less` 裡按的 `q`）。在途 human 行因 prompt 候選全部結案、而半行仍在途時，從該 prompt 的 RX 發布時刻起等 200 ms（常數，不可設定），再看當時 RX 視窗最後一個未換行的行：若是「prompt 之後還有字元」（shell 重新顯示了先打好的內容），半行仍在途，之後只由其他四種方式結束；其他情況（只有 prompt、空行、不以 prompt 開頭的未完成 log 行）半行結束。這 200 ms 內閘門維持關閉，但不算卡住、不判到期：新送到的命令一律等待、不回 `pending_human`；原期限落在這段期間的命令延到判定後再處理（半行結束就開閘，否則已過期限的立即到期）。human 在這段期間又按鍵，取消這次判定，照前三種或一般半行處理。
+  4. **程式執行中按的鍵**（OD-126）：送出時已有 human 行在途的按鍵，視為給執行中程式的輸入（例如 `less` 裡按的 `q`）。在途 human 行因 prompt 候選全部結案、而半行仍在途時，從該 prompt 的 RX 發布時刻起等 200 ms（常數，不可設定），再看期滿當下的板端畫面。判定只看讓 human 行結案的那個 prompt 候選（它在 RX 中的位置與 prompt 字面），不再用 profile 的 `prompt_regex` 比對整行，所以有沒有行尾錨點結果都一樣：
+     - 候選之後同一行接著可見文字、還沒換行：shell 重新顯示了先打好的內容，半行仍在途。
+     - 候選之後已換行，而最後一個未換行的行以同一個 prompt 字面開頭、後面還有可見文字：半行仍在途。
+     - 其他情況（候選之後沒有文字或只有終端控制序列；最後一行是空行、只有 prompt，或不以該 prompt 開頭的未完成 log 行）：半行結束。候選已被 RX 視窗裁掉時，只看最後一個未換行的行。
+
+     半行仍在途時，之後只由其他四種方式結束。這 200 ms 內閘門維持關閉，但不算卡住、不判到期：新送到的命令一律等待、不回 `pending_human`；原期限落在這段期間的命令延到判定後再處理（半行結束就開閘，否則已過期限的立即到期）。human 在這段期間又按鍵，取消這次判定，照前三種或一般半行處理。
   5. **歸零事件**：會把 human 行歸零的事件（連線世代變更、登入／READY 再確認成功、明示 `session recover`、DeferredBuffer 失效）同時結束半行。
+- **寫入結果晚於 RX**：板子的回應可能在「UART 已接受」與「寫入結果回報」之間就到達。回報時立即以現有 RX 補判，不等下一批 RX：human 或 `interactive_send` 的 Ctrl-C 邊界之後已有 prompt 候選，半行立即結束；human 按鍵是不是給執行中程式的輸入，以送出當下有沒有在途 human 行決定，human 行已在回報前結案時，200 ms 仍從該 prompt 的發布時刻起算。回報前連線世代已變，或 human 又送了其他位元組，舊的候選不採用。Enter 開啟的 human 行仍以寫入提交返回後的位置為邊界（issue 364 不變）：在那之前到達的 prompt 可能早於 Enter，不拿來結案。
 - **agent 協助清行**：`interactive_send` 被接受的位元組含 CR、LF 或 Ctrl-U 時立即結束半行；含 Ctrl-C 時照第 3 種方式，等該次 TX 邊界之後的 prompt 候選。`interactive_send` 不開 human 行、不開半行，也不更新「最後一次 human TX」。
-- **BC-22 不放寬**：完成判定、stdout 裁切與 prompt evidence 對半行的處理一個都不變；即使有閘門，命令開始時若仍有半行（例如 human 按鍵在命令出列之後、TX 之前才被接受），命令仍不會回 `done`。
+- **BC-22 不放寬**：完成判定、stdout 裁切與 prompt evidence 對半行的處理一個都不變；即使有閘門，命令開始時若仍有半行（例如 human 按鍵在命令出列之後、TX 之前才被接受），命令仍不會回 `done`。這種命令的換行確認送出後，板子上的半行已隨該行一起執行，半行狀態照既有行為清掉；這不是上述五種結束方式之一，閘門不會因為 agent 命令開始而打開。
 - **agent 命令等待**：所有 agent 命令（`line`、`background`、指定 `completion_regex`、`expect_reboot`）在 human 行在途時留在佇列（human 行卡住後才送到的命令除外，見下方[human 行卡住時的 agent 命令](#human-行卡住時的-agent-命令pending_human)）：`status=accepted`、`started_at=null`、零 TX。等待期間 human 的 raw 輸入照常即時送出，不進 DeferredBuffer。human 行結束後依 arbiter 既有排序（priority 小者優先、同 priority 依提交順序）挑下一筆；執行期限從 agent 命令的 TX 完成後才起算，等待時間不計入。等待中取消、detach、release、非停機的停止、停機或 recover 成功，依既有語意結束（`canceled`、`FLUSHED_BY_RECOVERY`、`FLUSHED_BY_SHUTDOWN`），零 TX、不寫完成 META。可信 human 輸入與 `interactive_send` 不受閘門管理。
 - **等待期限**：`min(最後一次 human TX + W, 第一次被擋 + Cmax)`，W＝10 秒、Cmax＝60 秒（不可設定）。任何 human TX（任一 console、raw 或回放、單一按鍵）都更新「最後一次 human TX」；RX 不更新。到期時 human 行仍在途，命令以 `status=error`、`error_code=SESSION_BUSY`、`detail={"reason":"human_line_in_flight"}`、`started_at=null` 結束，`done_at` 為到期時刻，零 TX、不寫完成 META。
 - **立即回忙碌的入口**：human 行在途時，`session.self_test`、`file.push`、`file.pull` 與 `session.interactive_open` 立即回 `SESSION_BUSY` 並附 `detail={"reason":"human_line_in_flight"}`，零 TX（human 行卡住後 `session.interactive_open` 放行，見下方[human 行卡住時的 agent 命令](#human-行卡住時的-agent-命令pending_human)）。self-test 沿用 BC-13 的被動忙碌形狀（`ok=false`、`classification=SESSION_BUSY`、`recommended_action=wait`），不送 probe、不 suspend human、不更新 `last_probe_at`。
