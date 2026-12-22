@@ -1234,7 +1234,11 @@ def _make_exited_process(
     (process / "stat").write_text(f"{pid} ({comm}) {fields_3_to_21} 200 1000000 100\n", encoding="utf-8")
     (process / "task").mkdir()
     for tid, state in threads.items():
-        _write_stat(process / "task", tid, comm, state, 1)
+        # 欄位沿用核心的實際格式，含 tpgid -1 這類負值。
+        thread = process / "task" / str(tid)
+        thread.mkdir()
+        line = f"{tid} ({comm}) {state} 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 200 0 0\n"
+        (thread / "stat").write_text(line, encoding="utf-8")
     return probe, process
 
 
@@ -1318,6 +1322,14 @@ def test_posix_scan_zombie_with_unreadable_threads_is_unknown(
             "322 (daemon) Z\n",  # 只有狀態
             "999 (daemon) Z 1 0 0 0\n",  # tid 與目錄名不符
             "322 (daemon) Zombie 1 0 0 0\n",
+            "322 (daemon) Z not-a-ppid\n",  # ppid 不是整數
+            "322 (daemon) Z -1 0 0 0\n",  # ppid 是負值
+            "322 (daemon) Z +1 0 0 0\n",  # 以下三列：int() 收得下、核心不會這樣寫
+            "322 (daemon) Z 1_0 0 0 0\n",
+            "322 (daemon) Z \u0661 0 0 0\n",
+            "322 (daemon) Z 1 garbage 0 0\n",  # 後段欄位不是整數
+            "322 (daemon) Z 1 0 - 0\n",
+            "322 (daemon) Z 1 0 --1 0\n",
         )
     elif variant == "stat_denied":
         original_read_bytes = Path.read_bytes
