@@ -1683,6 +1683,7 @@ class _NonAtomicAppend:
         return len(text)
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("writer", ["cli", "correlation", "external_control"])
 def test_parallel_evidence_appends_never_lose_rows(tmp_path, monkeypatch, writer):
     """parallel 子步驟同時落盤時每次呼叫都要留下一列（PR 403 的 pytest-windows 紅燈：`cli.ndjson` 少一列）。
@@ -1743,6 +1744,7 @@ def test_parallel_evidence_appends_never_lose_rows(tmp_path, monkeypatch, writer
         assert sorted(row["seq"] for row in rows) == [1, 2]
 
 
+@pytest.mark.memory_only
 def test_parallel_evidence_files_are_only_appended_through_the_shared_writer():
     """靜態守門：func-test 的 runner 與 lib 不得自行以附加文字模式開證據檔，一律經 `lib.evidence_log`。
 
