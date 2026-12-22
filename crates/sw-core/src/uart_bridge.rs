@@ -6456,13 +6456,21 @@ fn has_visible_text(text: &str) -> bool {
 
 /// 一個未換行的 RX 行顯示在終端機上的文字。
 ///
-/// shell 的行編輯會以 CR 重畫整行、以退格與清除序列刪字，原始位元組的先後不等於畫面。只處理單行內會改變文字的
-/// 控制：CR、退格、TAB、CSI 的游標左右移動與定位（C、D、G、H）、清除（K、J）與刪字（P）；其他控制序列不顯示也不
-/// 影響文字，行尾尚未收完的序列視為不顯示。寬字元佔兩格。
+/// shell 的行編輯會以 CR 重畫整行、以退格與清除序列刪字，原始位元組的先後不等於畫面。這裡是單行模型，處理會改變這
+/// 一行文字或游標欄位的控制：
+/// - 游標：CR、退格、TAB、CSI `C`／`a`、`D`、`G`／`` ` ``、`H`／`f`（只看欄）、`I`、`Z`；儲存與還原 ESC `7`／`8`、
+///   CSI `s`／`u`。這一行沒有儲存過就還原時不動：儲存的位置在別行，欄位不明。
+/// - 清除與編輯：CSI `K`、`J`（`3J` 只清捲動緩衝區，不影響畫面）、`X`、`P`、`@`、`b`，插入模式 CSI `4h`／`4l`，ESC `c`。
+///
+/// 其他控制序列不顯示也不影響文字，行尾尚未收完的序列視為不顯示。寬字元佔兩格，零寬字元不佔格。不追蹤游標所在的列：
+/// 移到別列再寫的文字（例如全螢幕程式的狀態列）視為寫在這一行。
 fn displayed_line(raw: &str) -> String {
     // `None` 為寬字元的第二格。
     let mut cells: Vec<Option<char>> = Vec::new();
     let mut column = 0usize;
+    let mut saved_column = None;
+    let mut insert_mode = false;
+    let mut last_char = None;
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
         match ch {
@@ -6479,31 +6487,76 @@ fn displayed_line(raw: &str) -> String {
                         break;
                     };
                     params.pop();
-                    let param = |index: usize| params.split(';').nth(index)?.parse::<usize>().ok();
-                    let count = param(0).unwrap_or(1).max(1);
+                    // CSI ? J、CSI ? K 清除未受保護的文字，與沒有前綴時相同；其他帶 private 前綴或中間位元組的是另一組
+                    // 功能（例如 CSI ? u 查詢鍵盤協定）。
+                    if matches!(action, 'J' | 'K') && params.starts_with('?') {
+                        params.remove(0);
+                    }
+                    if !params.chars().all(|ch| ch.is_ascii_digit() || ch == ';') {
+                        continue;
+                    }
+                    let param = |index: usize| {
+                        let value = params
+                            .split(';')
+                            .nth(index)
+                            .filter(|value| !value.is_empty())?;
+                        // 只可能因位數過多而失敗。
+                        Some(value.parse::<usize>().unwrap_or(usize::MAX))
+                    };
+                    // 參數來自板端：單次的格數與累計的行長都不超過上限。
+                    let count = param(0).unwrap_or(1).clamp(1, DISPLAY_COLUMNS_MAX);
+                    let forward = |to: usize| to.min(DISPLAY_COLUMNS_MAX).max(column);
                     match action {
-                        'C' => column = column.saturating_add(count).min(DISPLAY_COLUMNS_MAX),
+                        'C' | 'a' => column = forward(column + count),
                         'D' => column = column.saturating_sub(count),
-                        'G' => column = (count - 1).min(DISPLAY_COLUMNS_MAX),
+                        'G' | '`' => column = count - 1,
                         'H' | 'f' => {
-                            let target = param(1).unwrap_or(1).max(1) - 1;
-                            column = target.min(DISPLAY_COLUMNS_MAX);
+                            column = param(1).unwrap_or(1).clamp(1, DISPLAY_COLUMNS_MAX) - 1
                         }
+                        'I' => column = forward((column / 8 + count) * 8),
+                        'Z' => column = (column.div_ceil(8).saturating_sub(count)) * 8,
+                        's' if params.is_empty() => saved_column = Some(column),
+                        'u' if params.is_empty() => column = saved_column.unwrap_or(column),
+                        'h' | 'l' if params.split(';').any(|mode| mode == "4") => {
+                            insert_mode = action == 'h';
+                        }
+                        'X' => blank_cells(&mut cells, column, column + count),
                         'P' => {
+                            blank_cells(&mut cells, column, column + count);
                             let from = column.min(cells.len());
-                            let to = column.saturating_add(count).min(cells.len());
+                            let to = (column + count).min(cells.len());
                             cells.drain(from..to);
                         }
+                        '@' => insert_blank_cells(&mut cells, column, count),
+                        'b' => {
+                            let Some(ch) = last_char else { continue };
+                            let end = forward(column + count * char_width(ch));
+                            if insert_mode {
+                                insert_blank_cells(&mut cells, column, end - column);
+                            }
+                            while column < end {
+                                column = put_char(&mut cells, column, ch);
+                            }
+                        }
                         'K' | 'J' => match param(0).unwrap_or(0) {
-                            0 => cells.truncate(column),
-                            1 => cells
-                                .iter_mut()
-                                .take(column.saturating_add(1))
-                                .for_each(|cell| *cell = Some(' ')),
-                            _ => cells.clear(),
+                            0 => {
+                                blank_cells(&mut cells, column, usize::MAX);
+                                cells.truncate(column);
+                            }
+                            1 => blank_cells(&mut cells, 0, column + 1),
+                            2 => cells.clear(),
+                            _ => {}
                         },
                         _ => {}
                     }
+                }
+                Some('7') => saved_column = Some(column),
+                Some('8') => column = saved_column.unwrap_or(column),
+                Some('c') => {
+                    cells.clear();
+                    column = 0;
+                    saved_column = None;
+                    insert_mode = false;
                 }
                 // OSC、DCS 等字串：到 BEL 或 ST（ESC \）為止。
                 Some(']' | 'P' | 'X' | '^' | '_') => {
@@ -6525,31 +6578,81 @@ fn displayed_line(raw: &str) -> String {
                 }
                 _ => {}
             },
-            ch if ch.is_control() => {}
+            ch if ch.is_control() || is_zero_width_char(ch) => {}
             ch => {
-                let width = if is_wide_char(ch) { 2 } else { 1 };
-                let end = column.saturating_add(width);
-                if cells.len() < end {
-                    cells.resize(end, Some(' '));
+                if insert_mode {
+                    insert_blank_cells(&mut cells, column, char_width(ch));
                 }
-                // 蓋掉半個寬字元時，另一半變成空白。
-                if column > 0 && cells[column].is_none() {
-                    cells[column - 1] = Some(' ');
-                }
-                if let Some(cell) = cells.get_mut(end).filter(|cell| cell.is_none()) {
-                    *cell = Some(' ');
-                }
-                cells[column] = Some(ch);
-                cells[column + 1..end].fill(None);
-                column = end;
+                column = put_char(&mut cells, column, ch);
+                last_char = Some(ch);
             }
         }
     }
     cells.into_iter().flatten().collect()
 }
 
+/// [`displayed_line`]：在 `column` 覆寫一個字元，回傳寫入後的游標位置。
+fn put_char(cells: &mut Vec<Option<char>>, column: usize, ch: char) -> usize {
+    let end = column + char_width(ch);
+    if cells.len() < end {
+        cells.resize(end, Some(' '));
+    }
+    blank_cells(cells, column, end);
+    cells[column] = Some(ch);
+    cells[column + 1..end].fill(None);
+    end
+}
+
+/// [`displayed_line`]：把 `from..to` 變成空白，其他格不動；只切到寬字元的一半時，另一半也變成空白。
+fn blank_cells(cells: &mut [Option<char>], from: usize, to: usize) {
+    let to = to.min(cells.len());
+    if from >= to {
+        return;
+    }
+    // 起點是第二格時連同前一格，終點之後是第二格時連同後一格。
+    let from = from - usize::from(cells[from].is_none());
+    let to = to + usize::from(cells.get(to).is_some_and(Option::is_none));
+    cells[from..to].fill(Some(' '));
+}
+
+/// [`displayed_line`]：在 `column` 插入空白，其後的文字右移；推出行長上限的文字捨去。
+fn insert_blank_cells(cells: &mut Vec<Option<char>>, column: usize, count: usize) {
+    if column >= cells.len() {
+        return;
+    }
+    if cells[column].is_none() {
+        blank_cells(cells, column, column + 1);
+    }
+    let limit = cells.len().max(DISPLAY_COLUMNS_MAX);
+    cells.splice(column..column, std::iter::repeat_n(Some(' '), count));
+    cells.truncate(limit);
+}
+
 /// [`displayed_line`] 接受的游標位置上限：避免異常的 CSI 參數配置過大的行。
 const DISPLAY_COLUMNS_MAX: usize = 4096;
+
+fn char_width(ch: char) -> usize {
+    1 + usize::from(is_wide_char(ch))
+}
+
+/// 不佔格的字元：組合附加符號、零寬空白與連接符、變體選擇符。
+fn is_zero_width_char(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x20D0..=0x20FF
+            | 0x3099..=0x309A
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    )
+}
 
 /// 在終端機上佔兩格的字元（東亞寬字元與常見 emoji）。
 fn is_wide_char(ch: char) -> bool {
@@ -8797,7 +8900,7 @@ mod issue264_half_line_tests {
         let echoed = "ecroot@t:/# ";
         // prompt 之前先查詢終端機大小：儲存游標、移到右下角、查位置、還原。
         let sized = "\r\n\x1b7\x1b[r\x1b[999;999H\x1b[6n\x1b8root@t:/# ";
-        let rows: [(&str, &str, &[&str], bool); 63] = [
+        let rows: [(&str, &str, &[&str], bool); 64] = [
             ("只有空白", plain, &["  "], false),
             ("未完成的控制序列", plain, &["\x1b["], false),
             ("色碼 prompt：沒有其他內容", COLOR, &["\x1b[0m"], false),
@@ -8858,6 +8961,7 @@ mod issue264_half_line_tests {
             ("CHT：跳到下一個定位點顯示後清除", plain, &["\x1b[Iec\x1b[17G\x1b[K"], false),
             ("CBT：退回上一個定位點再清除", plain, &["ec\x1b[Z\x1b[2C\x1b[K"], false),
             ("CSI 3J：只清捲動緩衝區", plain, &["ec\x1b[3J"], true),
+            ("CSI ? J：與沒有前綴時相同", plain, &["ec\x1b[2D\x1b[?J"], false),
             ("CSI 1K：只清到游標為止", plain, &["ec\x1b[2D\x1b[1K"], true),
             ("CSI K：切到寬字元的一半", plain, &["中\x1b[D\x1b[K"], false),
             ("CSI P：切到寬字元的一半", plain, &["中\x1b[D\x1b[P"], false),
