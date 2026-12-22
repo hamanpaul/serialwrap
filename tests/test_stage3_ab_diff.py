@@ -7364,7 +7364,7 @@ _DPR2B_OUTCOMES = (
 def test_bridge_lineage_accepts_every_producer_row(tmp_path: Path, monkeypatch, launcher: list[str]):
     """astra STAGE3-15a65ca-1、STAGE3-54d285e-1：以真正的產生端（``cli_call_tags``＋``cli_run`` 落盤，只替換子行程）
     寫出「呼叫者全域選項 × 命令 × 結果分支」的每一種列，比較端都不得判成未標記。逾時列落盤的是沒有啟動器與
-    注入路由參數的原 argv，其餘各分支落盤的是完整啟動命令。"""
+    注入路由參數的原 argv，其餘各分支落盤的是完整啟動命令。命令含 ``--cmd-id 值`` 與 ``--cmd-id=值`` 兩種寫法。"""
     client = fb._func_test_module("lib.cli_client")
     runner = fb._func_test_module("runner")
     log = tmp_path / "cli.ndjson"
@@ -7399,6 +7399,8 @@ def test_bridge_lineage_accepts_every_producer_row(tmp_path: Path, monkeypatch, 
             call([*prefix, *fb.submit_argv(1)], kind, serial)
             call([*prefix, *fb.status_argv("cmd-source")], kind, serial)
             call([*prefix, *fb.cancel_argv("cmd-source")], kind, serial)
+            call([*prefix, "cmd", "status", "--cmd-id=cmd-source"], kind, serial)
+            call([*prefix, "cmd", "cancel", "--cmd-id=cmd-source"], kind, serial)
             call([*prefix, "session", "list"], kind, serial)
 
     ab_diff = importlib.import_module("tools.stage3.ab_diff")
@@ -7408,10 +7410,50 @@ def test_bridge_lineage_accepts_every_producer_row(tmp_path: Path, monkeypatch, 
     rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     untagged = {problem.rsplit(" ", 1)[-1] for problem in run.problems if "lineage" in problem}
     assert not untagged, [(row["op_id"], row["op_kind"], row["argv"]) for row in rows if row["op_id"] in untagged][:6]
-    assert len(rows) == 1 + 4 * len(_DPR2B_CALLER_PREFIXES) * len(_DPR2B_OUTCOMES)
+    assert len(rows) == 1 + 6 * len(_DPR2B_CALLER_PREFIXES) * len(_DPR2B_OUTCOMES)
     assert {row["op_kind"] for row in rows} == {"submit", "status", "linked", None}
     assert any(row["argv"][:1] != launcher[:1] for row in rows), "逾時列應落盤原 argv"
     assert run.lineage_verified is True
+
+
+@pytest.mark.parametrize("case", [
+    "status_argv_other_command", "linked_argv_other_command", "status_tagged_null",
+    "empty_value_claims_ref", "empty_value_null_ref",
+])
+def test_bridge_lineage_equals_form_contradiction_is_untagged(tmp_path: Path, case: str):
+    """``--cmd-id=值`` 的列依同一套規則核對：標記正確時接受；與 argv 矛盾、或沒有指名任何命令時判未標記。"""
+    def equals_rows() -> list[dict[str, Any]]:
+        rows = _dpr2b_two_submits()
+        for item, verb in ((rows[2], "status"), (rows[4], "cancel")):
+            item["argv"] = item["argv_template"] = ["cmd", verb, "--cmd-id=cmd-1"]
+        return rows
+
+    rows = equals_rows()
+    query, cancel = rows[2], rows[4]
+    assert [(item["op_kind"], item["cmd_ref"]) for item in (query, cancel)] == [
+        ("status", "cmd-1"), ("linked", "cmd-1")]
+    broken = query
+    if case == "status_argv_other_command":
+        query["argv"] = ["cmd", "status", "--cmd-id=cmd-2"]
+    elif case == "linked_argv_other_command":
+        broken = cancel
+        cancel["argv"] = ["cmd", "cancel", "--cmd-id=cmd-2"]
+    elif case == "status_tagged_null":
+        query.update(op_kind=None, cmd_ref=None)
+    elif case == "empty_value_claims_ref":
+        query["argv"] = ["cmd", "status", "--cmd-id="]
+    else:
+        # 產生端對 ``--cmd-id=`` 寫出的列：有旗標、沒有值，和結尾只有 ``--cmd-id`` 一樣無法關聯
+        query.update(argv=["cmd", "status", "--cmd-id="], cmd_ref=None)
+
+    # 前提：標記正確的等號形式列，兩側完整且相同
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", equals_rows(), equals_rows()))
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / case, equals_rows(), rows)
+
+    expected = f"bridge command lineage untagged: {broken['op_id']}"
+    assert expected in result["integrity_problems"]["b"], result["integrity_problems"]
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+    assert _n1b_combine(result)[0] != "PASS"
 
 
 # ---- T-48b：BR-F7 linked 列與查詢失敗都不得取代有效觀測

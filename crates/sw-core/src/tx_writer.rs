@@ -1815,6 +1815,12 @@ impl TxWriter {
                         && is_trusted_human_tx(job.permit.class);
                     let command_tx = !job.payload.is_empty()
                         && job.permit.class == TxClass::Command;
+                    // issue 264 H4：interactive_send 對半行的作用以送出當下的狀態與 RX 邊界為準。
+                    let lease_tx = !job.payload.is_empty()
+                        && job.permit.class == TxClass::LeaseOwner;
+                    let lease_submit = lease_tx
+                        .then(|| self.rx.lease_tx_submit(job.permit.epoch))
+                        .flatten();
                     let mut write = || {
                         let result = if human_tx || command_tx {
                             let observed_gate = ObservedTxSubmitGate {
@@ -1866,8 +1872,11 @@ impl TxWriter {
                     };
                     let confirmed = confirmed_bytes(&result.outcome);
                     let unknown = matches!(&result.outcome, TxOutcome::Unknown { .. });
+                    // issue 264 規則 E：回報帶著送出當下的連線世代（Fence 核對過的 permit），舊連線的回報不改新連線的
+                    // 閘門狀態。
                     if human_tx && is_raw_human_input(job.permit.class) {
                         self.rx.finish_human_raw_tx(
+                            job.permit.epoch,
                             &job.payload,
                             confirmed,
                             unknown,
@@ -1875,7 +1884,14 @@ impl TxWriter {
                         );
                     }
                     if command_tx {
-                        self.rx.finish_command_tx(&job.payload, confirmed);
+                        self.rx
+                            .finish_command_tx(job.permit.epoch, &job.payload, confirmed);
+                    }
+                    if lease_tx {
+                        // issue 264 H4：只採用確認被接受的位元組（結果不明的尾段不清行，保守維持半行）。
+                        let accepted = confirmed.min(job.payload.len());
+                        self.rx
+                            .finish_lease_tx(&job.payload[..accepted], lease_submit);
                     }
                     // 0 byte 即被 cancel（drain 先凍結 fence 再 cancel）時，重驗授權並以 fence 原因收斂。
                     let recheck = self.fence.with(|state| Fence::admit(state, &job.permit));

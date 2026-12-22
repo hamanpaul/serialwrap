@@ -960,14 +960,16 @@ fn i364p_interactive_send_does_not_reset_idle() {
     assert_pending(h, &resp, 10.003, at, "lease 仍開著時提交");
 }
 
-/// P16（編排者更正第 7 點，守門：不卡住時照舊）：沒有 human 行（human 只送不含終止符的 `j`）時 #53 不變。human
+/// P16（編排者更正第 7 點，守門：不卡住時照舊）：沒有 human 行、也沒有半行（human 只送 Ctrl-U）時 #53 不變。human
 /// 最後一次鍵入後 `HUMAN_ACTIVE_WINDOW_S`（60 s，含邊界）內 interactive_open 回 SESSION_INTERACTIVE_BUSY（帶 human
 /// lease 的 id、零 TX），超過後才以 soft preempt 取得 lease。tj+W+1 ms 是 human 行在途時已算卡住的時點。
+/// issue 264：不含終止符的一般按鍵（原本的 `j`）會開啟半行（H1），tj+W+1 ms 即算卡住而放行（H2），故改送不開
+/// human 行、也不開半行的 Ctrl-U（H3(a)），斷言不變。
 #[test]
 fn i364p_no_line_keeps_human_active_window() {
     let g = gate_rig();
     let h = &g.h;
-    let tj = g.human(b"j");
+    let tj = g.human(b"\x15");
     assert_eq!(
         h.rx.human_lines_open_for_test(),
         0,

@@ -3551,6 +3551,7 @@ fn bc22_human_half_line_survives_rx_clear() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"e");
     wait_tx(&h, b"e");
+    h.rx.ignore_half_line_for_gate_for_test();
     assert!(h.rx.snapshot_from(0).human_tx_state.raw_line_open);
     h.rx.clear();
     assert!(h.rx.snapshot_from(0).human_tx_state.raw_line_open);
@@ -3607,6 +3608,7 @@ fn bc22_tx_boundary_echo_rejects_human_contexts() {
             "in-flight" => Some(h.rx.begin_human_tx_effect()),
             "raw-half-line" => {
                 h.rx.record_human_tx_for_test(b"e", &*h.clock);
+                h.rx.ignore_half_line_for_gate_for_test();
                 None
             }
             "window" => None,
@@ -20395,6 +20397,7 @@ fn i294_r14_actor_guards_submit_execute_time_lease_replay() {
     });
     assert_eq!(opened.get("soft_preempted"), Some(&PyValue::Bool(true)), "{opened:?}");
     i294_r14_buffer_human_until_actor_accepts(&h, &console);
+    h.rx.ignore_half_line_for_gate_for_test();
     h.clock.advance(Duration::from_millis(900));
 
     h.dev.on_tx_reply(b"echo R14_SUBMIT\n", b"echo R14_SUBMIT\r\nR14_SUBMIT\r\nroot@t:/# ");
@@ -21146,6 +21149,7 @@ fn i294_raw_half_line_does_not_anchor_agent_echo() {
     let tx_count = h.wal_tx_payloads().len();
     console.push_input(b"e");
     wait_tx(&h, b"e");
+    h.rx.ignore_half_line_for_gate_for_test();
 
     let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -21190,6 +21194,7 @@ fn i294_raw_half_line_does_not_poison_next_agent_echo() {
     let console = h.attach_pty_console("i294-half-line-next");
     console.push_input(b"e");
     wait_tx(&h, b"e");
+    h.rx.ignore_half_line_for_gate_for_test();
 
     let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
     h.rx
@@ -21237,6 +21242,7 @@ fn bc22_daily_row_053_exact_outcomes() {
         let tx_count = h.wal_tx_payloads().len();
         console.push_input(b"e");
         wait_tx(&h, b"e");
+        h.rx.ignore_half_line_for_gate_for_test();
 
         let (deadline_started_tx, deadline_started_rx) = crossbeam_channel::bounded(1);
         h.rx
@@ -30198,6 +30204,7 @@ fn i294_r19_prime_pending(
         I294R19PendingShape::NonNewlineKey => {
             console.push_input(b"\x0c");
             wait_tx(h, b"\x0c");
+            h.rx.ignore_half_line_for_gate_for_test();
         }
         I294R19PendingShape::NoEchoHumanCommand => {
             h.inject_rx_reader_processed(b"x");
@@ -30519,6 +30526,7 @@ fn i294_r19_pending_timeout_keeps_new_human_submit_until_next_timeout() {
         let console = h.attach_pty_console(&format!("i294-r19-new-submit-{timeout_entry:?}"));
         console.push_input(b"\x0c");
         wait_tx(&h, b"\x0c");
+        h.rx.ignore_half_line_for_gate_for_test();
         h.wait_for("初始 human guard 收斂", |rig| {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
@@ -30668,6 +30676,7 @@ fn i294_r19_pending_timeout_keeps_inflight_human_writer() {
         let console = h.attach_pty_console(&format!("i294-r19-inflight-{timeout_entry:?}"));
         console.push_input(b"\x0c");
         wait_tx(&h, b"\x0c");
+        h.rx.ignore_half_line_for_gate_for_test();
         h.wait_for("初始 human guard 收斂", |rig| {
             rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
         });
@@ -30857,6 +30866,7 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
             let console = h.attach_pty_console(&format!("i294-r19-interleave-{label}-{timeout_entry:?}"));
             console.push_input(b"\x0c");
             wait_tx(&h, b"\x0c");
+            h.rx.ignore_half_line_for_gate_for_test();
             h.wait_for("初始 human guard 收斂", |rig| {
                 rig.rx.human_in_flight_for_test() == 0 && rig.rx.human_tx_state().pending_human
             });

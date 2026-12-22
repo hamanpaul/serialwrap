@@ -9,6 +9,11 @@
 //!
 //! 零成本路徑：沒有在途 human 行、也沒有等待中的命令時不排計時器、不做額外工作。
 //!
+//! 半行（issue 264，BC-27，OD-126）：raw owner console 或回放送出、沒有以行終止符結束的 human 位元組開啟半行
+//! （`uart_bridge` 的 `human_raw_line_open`，與 BC-22 完成判定共用）。半行在途視同 human 行在途，以上規則全部沿用；
+//! 唯一例外是 H3(d) 的 200 ms 判定期間（程式執行中按的鍵在 human 行結案後等待判定）：閘門維持關閉，但不算卡住、
+//! 不判到期，原期限落在這段期間的命令延到判定後再處理；有命令等待時計時器排在判定時刻。
+//!
 //! 卡住（issue 364 第二張，OD-122 第 3 點，S1～S4）：human 行在途、最後一次 human TX 已知、且
 //! `現在 − 最後一次 human TX ≥ W` 時，新送到的受管命令在 admission 之後立即結束為 `pending_human`
 //! （不入列、零 TX、不寫完成 META，寫一筆 `outcome=pending` 的稽核 META）；已在等待的命令不受影響，照 R6 到期。
@@ -69,9 +74,14 @@ fn human_line_stuck_detail(idle_ns: Mono) -> PyDict {
 }
 
 impl SessionCore {
-    /// 閘門是否因 human 行在途而關閉（passthrough 不設閘門，R4）。
-    pub(super) fn human_line_in_flight(&self) -> bool {
-        !self.is_passthrough() && self.deps.rx.human_line_snapshot().lines > 0
+    /// 閘門是否因 human 行或半行在途而關閉（passthrough 不設閘門，R4；issue 264 H2）。
+    pub(super) fn human_line_in_flight(&self, now: Mono) -> bool {
+        !self.is_passthrough() && Self::gate_closed(&self.deps.rx.human_line_snapshot(now))
+    }
+
+    /// H2：human 行在途或半行在途任一成立，閘門就關閉。
+    fn gate_closed(snapshot: &crate::uart_bridge::HumanLineSnapshot) -> bool {
+        snapshot.lines > 0 || snapshot.half_line
     }
 
     /// S1：human 行是否卡住（非 passthrough、human 行在途、最後一次 human TX 已知且距今 `≥ W`）。卡住時回傳
@@ -80,8 +90,9 @@ impl SessionCore {
         if self.is_passthrough() {
             return None;
         }
-        let snapshot = self.deps.rx.human_line_snapshot();
-        if snapshot.lines == 0 {
+        let snapshot = self.deps.rx.human_line_snapshot(now);
+        // issue 264 H3(d)：200 ms 判定期間不算卡住。
+        if !Self::gate_closed(&snapshot) || snapshot.settle_due.is_some() {
             return None;
         }
         let idle = now.saturating_sub(snapshot.last_human_tx_mono?);
@@ -92,7 +103,7 @@ impl SessionCore {
     /// `interactive_open_branches`（lease 形狀與 ownership 不變；卡住時 #53 soft preempt 不以 human 活躍視窗阻擋，
     /// 編排者更正第 7 點）。
     pub(super) fn human_gate_refuses_interactive_open(&self, now: Mono) -> bool {
-        self.human_line_in_flight() && self.human_line_stuck(now).is_none()
+        self.human_line_in_flight(now) && self.human_line_stuck(now).is_none()
     }
 
     /// S2～S4：受管命令在 admission（紀錄建立、輸入驗證全數通過）之後，若此刻卡住，就不入列，直接把紀錄結束為
@@ -150,8 +161,8 @@ impl SessionCore {
             return false;
         }
         // R1：human 行在 TX 被 UART 接受（或結果不明）時才開啟；尚未被接受的 human TX 不擋 agent 命令。
-        let snapshot = self.deps.rx.human_line_snapshot();
-        if snapshot.lines == 0 {
+        let snapshot = self.deps.rx.human_line_snapshot(now);
+        if !Self::gate_closed(&snapshot) {
             return false;
         }
         for command in self.queue.iter() {
@@ -198,7 +209,7 @@ impl SessionCore {
         }
     }
 
-    /// R3：所有在途 human 行歸零（等待中的命令於本事件結尾重新判定）。
+    /// R3：所有在途 human 行歸零，半行同時結束（issue 264 H3(e)；等待中的命令於本事件結尾重新判定）。
     pub(super) fn clear_human_lines(&mut self) {
         self.deps.rx.clear_human_lines();
     }
@@ -214,10 +225,13 @@ impl SessionCore {
         self.reconcile_human_gate_waits(now, &mut effects);
         self.human_gate.flush_outcome = None;
 
-        let snapshot = self.deps.rx.human_line_snapshot();
-        let closed = !self.is_passthrough() && snapshot.lines > 0;
+        let snapshot = self.deps.rx.human_line_snapshot(now);
+        let closed = !self.is_passthrough() && Self::gate_closed(&snapshot);
         if closed {
-            self.expire_human_gate_waits(&snapshot, now, &mut effects);
+            // issue 264 H3(d)：判定期間不判到期，原期限落在這段期間的命令延到判定後再處理。
+            if snapshot.settle_due.is_none() {
+                self.expire_human_gate_waits(&snapshot, now, &mut effects);
+            }
         } else if self.human_gate.deferred
             && self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Open
         {
@@ -225,8 +239,13 @@ impl SessionCore {
             effects.extend(self.start_next(now));
             self.reconcile_human_gate_waits(now, &mut effects);
         }
-        // R9：到期計時只在閘門關閉且有命令等待時存在；每次重算以最早的期限取代舊的計時。
-        let desired = if closed {
+        // R9：到期計時只在閘門關閉且有命令等待時存在；每次重算以最早的期限取代舊的計時。半行的 200 ms 判定期間
+        // 排在判定時刻（issue 264 H3(d)）。
+        let desired = if closed && self.human_gate.waits.is_empty() {
+            None
+        } else if let Some(due) = snapshot.settle_due.filter(|_| closed) {
+            Some(due)
+        } else if closed {
             self.next_human_gate_deadline(&snapshot)
                 .filter(|at| *at > now)
         } else {
@@ -287,9 +306,14 @@ impl SessionCore {
         let last_tx = snapshot
             .last_human_tx_mono
             .unwrap_or(wait.first_blocked);
-        last_tx
+        let deadline = last_tx
             .saturating_add(HUMAN_GATE_IDLE_WAIT_NS)
-            .min(wait.first_blocked.saturating_add(HUMAN_GATE_TOTAL_CAP_NS))
+            .min(wait.first_blocked.saturating_add(HUMAN_GATE_TOTAL_CAP_NS));
+        // issue 264 H3(d)：原期限落在 200 ms 判定期間者，延到判定時刻（判定後半行仍在途則立即到期）。
+        match snapshot.settled_at {
+            Some(settled) if settled >= wait.first_blocked => deadline.max(settled),
+            _ => deadline,
+        }
     }
 
     fn next_human_gate_deadline(&self, snapshot: &crate::uart_bridge::HumanLineSnapshot) -> Option<Mono> {

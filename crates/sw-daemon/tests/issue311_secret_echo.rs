@@ -5546,14 +5546,17 @@ fn issue312_raw_password_without_enter_settles_meta_on_disconnect() {
     issue312_assert_all_sinks_masked(&rig, &["partial-312"], &[&console], &log_path);
 }
 
+/// 斷線重連案例的部分密碼哨兵。含 `-`：十六進位與標準 base64 字元集都沒有這個字元，WAL 的隨機 hex 欄位
+/// （`source`、`cmd_id`、`crc32`）與任何 `payload_b64` 都不可能含有它，原始 WAL JSON 的子字串搜尋才不會誤報外洩
+/// （短哨兵 `abc` 曾撞到 `human:e43abc2e3900`，issue 368）。
+const ISSUE312_PARTIAL_SECRET: &str = "x-z";
+
 #[test]
 fn issue312_disconnect_halfway_clears_password_state_for_reconnect() {
-    // 哨兵不得全由十六進位字元組成：WAL 的 `source`、`cmd_id`、`crc32` 是隨機 hex，短哨兵 `abc` 曾撞到
-    // `human:e43abc2e3900` 而誤報外洩（issue 368）。
     let rig = build_issue312_human_rig(false);
     let log_path = start_log(&rig.service);
     let (client_id, console) = issue312_attach_console(&rig);
-    issue312_set_event_probes(&rig, &["xyz"]);
+    issue312_set_event_probes(&rig, &[ISSUE312_PARTIAL_SECRET]);
 
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
@@ -5561,19 +5564,25 @@ fn issue312_disconnect_halfway_clears_password_state_for_reconnect() {
     issue312_wait_console_prompt(&console, b"Password: ");
     rig.service.settle();
 
-    for byte in b"xyz" {
+    for byte in ISSUE312_PARTIAL_SECRET.bytes() {
         let expected = rig.device.tx_len() + 1;
-        console.push_input(&[*byte]);
+        console.push_input(&[byte]);
         issue312_wait_tx(&rig.device, expected, "raw 部分密碼");
     }
-    issue312_assert_secret_wal_chunks(&rig, "xyz", &[1, 1, 1], &client_id, b"");
+    issue312_assert_secret_wal_chunks(
+        &rig,
+        ISSUE312_PARTIAL_SECRET,
+        &[1; ISSUE312_PARTIAL_SECRET.len()],
+        &client_id,
+        b"",
+    );
     rig.service.settle();
 
     rig.device.hold_rx_reads();
     let echo_rx_start = rig.device.rx_bytes_read();
-    issue312_push_secret_echo(&rig, "xyz");
+    issue312_push_secret_echo(&rig, ISSUE312_PARTIAL_SECRET);
     support::wait_until("明確 detach 前的 partial echo 留在 reader buffer", || {
-        rig.device.rx_bytes_pending() == b"xyz\r\n".len()
+        rig.device.rx_bytes_pending() == ISSUE312_PARTIAL_SECRET.len() + b"\r\n".len()
     });
 
     let detached = rig.service.call(
@@ -5585,7 +5594,7 @@ fn issue312_disconnect_halfway_clears_password_state_for_reconnect() {
     rig.device.release_rx_reads();
     wait_controlled_rx(
         &rig.device,
-        echo_rx_start + b"xyz\r\n".len(),
+        echo_rx_start + ISSUE312_PARTIAL_SECRET.len() + b"\r\n".len(),
         "detach 結算後 reader 遮罩 partial echo",
     );
 
@@ -5623,7 +5632,7 @@ fn issue312_disconnect_halfway_clears_password_state_for_reconnect() {
         .flat_map(|payload| a2b_base64_lenient(payload.as_bytes()).expect("human2 TX payload"))
         .collect::<Vec<_>>();
     assert_eq!(human2_tx, b"status\r", "新 console 的普通輸入應完整保留");
-    issue312_assert_all_sinks_masked(&rig, &["xyz"], &[&console, &console2], &log_path);
+    issue312_assert_all_sinks_masked(&rig, &[ISSUE312_PARTIAL_SECRET], &[&console, &console2], &log_path);
 }
 
 #[test]

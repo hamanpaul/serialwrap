@@ -5,7 +5,7 @@ meta:
   severity: critical
   description: "開機 Quiet 窗口內拒絕命令且零 TX，窗口結束後恢復 READY（§11.6 Slice 2.1）"
   scenario:
-    revision: "2026-10-15.1"
+    revision: "2026-12-22.1"
     seed: 1015
     capabilities: [posix_pty, process_rpc]
     timeout_s: 60
@@ -19,7 +19,7 @@ target:
   boot_banner: "boot done\r\nroot@prplOS:/# "
   noise: {enabled: false}
   commands:
-    default: "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
+    default: "{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
 profile:
   prompt_regex: '(?m)^root@prplOS:.*# '
   ready_probe: 'echo __READY__${nonce}'

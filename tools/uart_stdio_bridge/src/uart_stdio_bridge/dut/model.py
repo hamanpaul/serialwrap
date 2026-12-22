@@ -2,6 +2,7 @@
 
 重現 FakeTarget 的命令回應、登入流程、背景雜訊、動態提示符、串行延遲與 pause 語意，
 所有時間由呼叫端注入，不執行任何底層 I/O 或執行緒等待。
+行尾比照真實板子的 tty：CR 或 LF 都結束一行（見 ``DutModel.feed``）。
 """
 from __future__ import annotations
 
@@ -197,7 +198,7 @@ class DutModel:
         """排空緩衝區中尚未執行的完整行命令（於 stdin 恢復時調用）。"""
         while not self.stdin_paused and b"\n" in self._buf:
             line_bytes, remaining = self._buf.split(b"\n", 1)
-            cmd = line_bytes.replace(b"\r", b"").decode("utf-8", errors="replace").strip()
+            cmd = line_bytes.decode("utf-8", errors="replace").strip()
             line_emits = self._handle_line(cmd, now_ms)
             for e in line_emits:
                 self._push_emit(e)
@@ -221,13 +222,18 @@ class DutModel:
         return emits
 
     def feed(self, data: bytes, now_ms: int) -> list[Emit]:
-        """餵入輸入位元組；回傳此刻（<= now_ms）即可輸出者，延後者存入 heap。"""
-        self._buf += data
+        """餵入輸入位元組；回傳此刻（<= now_ms）即可輸出者，延後者存入 heap。
+
+        CR 或 LF 都結束一行，同一次輸入中相鄰的 CR LF 只算一次。行尾在入口就換成 LF
+        （``_buf`` 只含 LF），且不看前一次輸入的結尾：分兩次送到的 CR 與 LF 各算一次，
+        stdin 暫停期間累積的輸入與即時處理的結果也因此相同。
+        """
+        self._buf += data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         if self.stdin_paused:
             return []
         while b"\n" in self._buf:
             line_bytes, remaining = self._buf.split(b"\n", 1)
-            cmd = line_bytes.replace(b"\r", b"").decode("utf-8", errors="replace").strip()
+            cmd = line_bytes.decode("utf-8", errors="replace").strip()
             line_emits = self._handle_line(cmd, now_ms)
             for e in line_emits:
                 self._push_emit(e)

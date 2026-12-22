@@ -165,6 +165,59 @@ def check_wal_tx_contains_raw(
         return False
 
 
+# 歸檔檔名（同 `realhw/wal_oracle.py`）：`<時間戳>`，同一秒再輪替時依序加 `.1`、`.2`…
+_WAL_ARCHIVE_RE = re.compile(r"raw\.wal\.ndjson\.(\d{8}-\d{6})(?:\.(\d+))?")
+
+
+def read_wal_records(wal_dir: pathlib.Path, com: str, *, limit: int = 10000) -> list[dict[str, Any]]:
+    """直接讀 WAL 檔，組成與 `log tail-raw --selector <com> --from-seq 0 --limit <limit>` 同義的記錄清單。
+
+    取 `com` 相符且 `seq > 0` 的列，超過上限時留最舊的 `limit` 筆。與 `tail-raw` 不同處：
+
+    - 含輪替檔，依（時間戳, 碰撞後綴整數）排在現行檔之前；`tail-raw` 只讀現行檔。
+      檔名不符歸檔格式的旁系檔案（`.lock`、`.bak`…）不是證據，不讀。
+    - 任何一行解析不了（含寫到一半的最後一行）即拋 `StepError`；`tail-raw` 會跳過。
+    - 目錄不存在、沒有 WAL 檔、讀取失敗、沒有該 COM 的記錄也拋 `StepError`。
+
+    行尾只認 `\\n`（容許 `\\r\\n`）：`str.splitlines()` 會在 U+2028 等字元切開合法的 JSON。
+    """
+    if not wal_dir.is_dir():
+        raise StepError(f"WAL 目錄不存在: {wal_dir}")
+    archives: list[tuple[str, int, pathlib.Path]] = []
+    for path in wal_dir.glob("raw.wal.ndjson.*"):
+        match = _WAL_ARCHIVE_RE.fullmatch(path.name)
+        if match:
+            archives.append((match.group(1), int(match.group(2) or 0), path))
+    paths = [path for _, _, path in sorted(archives)]
+    current = wal_dir / "raw.wal.ndjson"
+    if current.exists():
+        paths.append(current)
+    if not paths:
+        raise StepError(f"WAL 目錄沒有 raw.wal.ndjson 檔: {wal_dir}")
+
+    records: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise StepError(f"WAL 讀取失敗: {path.name}: {exc}") from exc
+        for number, line in enumerate(data.split(b"\n"), start=1):
+            line = line.rstrip(b"\r")
+            if not line:
+                continue
+            try:
+                row = json.loads(line.decode("utf-8"))
+            except ValueError as exc:  # JSONDecodeError 與 UnicodeDecodeError
+                raise StepError(f"WAL JSON 損壞: {path.name} 第 {number} 行: {exc}") from exc
+            if not isinstance(row, dict) or not isinstance(row.get("seq"), int):
+                raise StepError(f"WAL JSON 損壞: {path.name} 第 {number} 行不是含整數 seq 的物件")
+            if row.get("com") == com and row["seq"] > 0:
+                records.append(row)
+    if not records:
+        raise StepError(f"WAL 中沒有 {com} 的紀錄: {wal_dir}")
+    return records[:limit]
+
+
 def compute_has_interactive(consoles: list[dict[str, Any]]) -> bool:
     """依 console-list 的 interactive_owner 欄位計算互動 ownership。"""
     return any(row.get("interactive_owner") is True for row in consoles)
@@ -2686,13 +2739,45 @@ class TestRunner:
     def _step_assert_wal(self, step: dict[str, Any], idx: int) -> None:
         assert self.harness is not None
         selector = step.get("selector", "COM0")
+        source = step.get("source", "cli")
+        if source == "file":
+            self._assert_wal_from_file(step, idx, selector)
+            return
+        if source != "cli":
+            raise StepError(f"步驟 {idx}: assert_wal 的 source 只接受 cli 或 file，實際為 {source!r}")
         resp = self._cli(["log", "tail-raw", "--selector", selector, "--from-seq", "0", "--limit", "10000"])
         if not resp.get("ok"):
             raise StepError(f"步驟 {idx}: assert_wal tail-raw 失敗: {resp}")
 
-        records = resp.get("records") or []
-        expect = step.get("expect", {})
+        self._check_wal_expect(resp.get("records") or [], step.get("expect", {}), idx)
 
+    def _assert_wal_from_file(self, step: dict[str, Any], idx: int, selector: str) -> None:
+        """`source: file`：不呼叫 CLI，直接讀本 run 的 WAL 目錄。
+
+        寫入可能還在途，讀檔與斷言整體重試到期限（`timeout_s`，預設 5 秒）；到期拋出最後一次的錯誤。
+        現有斷言都是「至少有」類型，重試只等資料到齊，不會放寬判定。
+        """
+        # 不呼叫 CLI 就無法解析 alias 或 session id，只接受 COM 編號。
+        if not re.fullmatch(r"COM\d+", str(selector)):
+            raise StepError(f"步驟 {idx}: assert_wal source=file 的 selector 須為 COMn，實際為 {selector!r}")
+        expect = step.get("expect", {})
+        deadline = time.monotonic() + float(step.get("timeout_s", 5.0))
+        while True:
+            try:
+                try:
+                    records = read_wal_records(self._wal_dir_path(), selector)
+                except StepError as exc:
+                    raise StepError(f"步驟 {idx}: assert_wal source=file {exc}") from exc
+                self._check_wal_expect(records, expect, idx)
+                return
+            except StepError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+            time.sleep(min(0.1, remaining))
+
+    def _check_wal_expect(self, records: list[dict[str, Any]], expect: dict[str, Any], idx: int) -> None:
+        """`assert_wal` 的斷言本體；`cli` 與 `file` 兩種來源共用。"""
         if "min_tx_count" in expect:
             tx_count = sum(1 for r in records if r.get("dir") == "TX")
             threshold = expect["min_tx_count"]

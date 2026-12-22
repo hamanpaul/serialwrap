@@ -94,6 +94,8 @@ uart-stdio-bridge compare --evidence-dir <dir> --wal-dir <wal-dir> \
 uart-stdio-bridge selftest --endpoint posix-pty --out <evidence-dir>
 ```
 
+DUT 模擬器（`--mode model`／`dut`）的行尾比照真實板子的 tty：CR 或 LF 都結束一行，同一次讀到的相鄰 CR LF 只算一次，分兩次讀到的各算一次。`--mode echo` 是原樣回顯，不分行。
+
 ### `run` 執行與隔離
 
 - `run` 僅開啟序列埠 pair 的 bridge 對端 B；POSIX 以 `--by-id-link` 建立 PTY slave symlink，Windows 以 `--com` 開啟 bridge 端 COM。受測程式自行開啟另一端，bridge 不碰受測端。

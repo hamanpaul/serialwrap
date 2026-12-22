@@ -11,7 +11,7 @@ target:
   noise:
     enabled: false
   commands:
-    default: "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\n$ "
+    default: "{cmd}\r\nRESULT:{cmd}:OK\r\n$ "
     overrides:
       "bad-hang":
         response: "partial output..."
