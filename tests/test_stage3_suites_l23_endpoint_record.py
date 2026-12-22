@@ -6,6 +6,7 @@
   testbed 建出的 ``SwCli`` 實際 argv 帶 ``--endpoint m.endpoint``。
 - STAGE3-2f0bf34-2（L23-7、L23-8）：``<runner>-run.json`` 寫入失敗時保留錯誤 note；原本非 FAIL 的結果改為
   INFRA_ERROR，FAIL 保持 FAIL。L2 與 L3 兩個 adapter 都要成立（L3 也包含監管拒跑的早退路徑）。
+- STAGE3-8fcc7a4-1（L3-3、U11）：監管探測與引擎共用同一個 suite 期限；每次探測前重算剩餘時間，用完就不再查詢。
 - PR 審查（L23-8）：報告結果列的 ``verdict`` 缺漏、型別不符或不在 ``ab_verdict.L2_VERDICTS`` 時，報告視為不可核對，
   不得判 PASS；同一份報告另有 FAIL 列時仍判 FAIL，不得因此降成 INFRA。
 
@@ -240,3 +241,57 @@ def test_l23_report_invalid_verdict_keeps_real_fail(tmp_path, layer):
     assert run.status == "FAIL", run.notes
     assert _has(run, VERDICT_NOTE), run.notes
     assert _has(run, malformed), run.notes
+
+
+# ---------------------------------------------------------------- STAGE3-8fcc7a4-1：監管探測共用 suite 期限
+
+
+def _clock_advanced_by_probes(monkeypatch: Any, env: f23.L23AbEnv, cost: float) -> tuple[Any, list[float]]:
+    """回傳（時鐘, 各次監管探測的啟動時刻）；每次監管探測完成後時鐘前進 ``cost`` 秒，其他呼叫不耗時。"""
+    now = [0.0]
+    starts: list[float] = []
+    original = type(env.runner).__call__
+
+    def call(self: Any, argv: Any, **kwargs: Any) -> Any:
+        before = len(self.supervisor_calls())
+        at = now[0]
+        result = original(self, argv, **kwargs)
+        if len(self.supervisor_calls()) > before:
+            starts.append(at)
+            now[0] += cost
+        return result
+
+    monkeypatch.setattr(type(env.runner), "__call__", call)
+    return (lambda: now[0]), starts
+
+
+def test_l3_supervision_probes_stop_at_suite_deadline(tmp_path, monkeypatch):
+    """預算 10 秒、每次探測耗 9 秒：第 2 次只拿剩餘的 1 秒，期限用完後零新增探測、不執行 realhw。"""
+    env = _single(tmp_path, "l3", **{"suite.timeout_s": 10})
+    clock, starts = _clock_advanced_by_probes(monkeypatch, env, 9.0)
+
+    run = env.run("B", clock=clock)
+
+    probes = env.runner.supervisor_calls()
+    assert starts == [0.0, 9.0], starts
+    assert [call["timeout"] for call in probes] == [pytest.approx(10.0), pytest.approx(1.0)]
+    assert env.runner.engine_calls() == []
+    assert run.status == "INFRA_ERROR", run.notes
+    assert _has(run, "case not run after suite timeout"), run.notes
+    # 期限用完不等於「查到有監管」：不得記成監管殘留。
+    assert not _has(run, RETENTION_CODE), run.notes
+    record = json.loads((Path(run.report_dir) / RUN_RECORD["l3"]).read_text(encoding="utf-8"))
+    assert len(record["supervision_probes"]) == 2
+
+
+def test_l3_engine_timeout_excludes_probe_time(tmp_path, monkeypatch):
+    """探測總共耗 5 秒、預算 100 秒：五次探測的 timeout 上限仍為 30 秒，引擎的 timeout 恰為剩餘的 95 秒。"""
+    env = _single(tmp_path, "l3", **{"suite.timeout_s": 100})
+    clock, starts = _clock_advanced_by_probes(monkeypatch, env, 1.0)
+
+    run = env.run("B", clock=clock)
+
+    assert run.status == "PASS", run.notes
+    assert starts == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert [call["timeout"] for call in env.runner.supervisor_calls()] == [pytest.approx(30.0)] * 5
+    assert [call["timeout"] for call in env.runner.engine_calls()] == [pytest.approx(95.0)]
