@@ -741,3 +741,33 @@ def test_execution_plan_partitions_by_side_and_location():
                             assert dict(plan.na_rows)[fd.ROLLBACK_CASE] == fd.NA_A
                 assert union == expected_run, (exit_id, platform, side)
     assert seen_el2
+
+
+_MALFORMED_FIELDS = (
+    ("exit",), ("platform",), ("case_id",), ("disposition",), ("reason",), ("decision_ref",), ("provider",),
+    ("execution_location",), ("alt_coverage", "kind"), ("alt_coverage", "ref"), ("alt_coverage", "special_approval"),
+    ("scoring", "external_mode"), ("artifact_under_test", "daemon"), ("artifact_under_test", "cli"),
+    ("a02_extra_nodes",),
+)
+
+
+@pytest.mark.parametrize("value", [[], {}, [[]], 1, True, None], ids=["list", "dict", "nested", "int", "bool", "null"])
+@pytest.mark.parametrize("path", _MALFORMED_FIELDS, ids=[".".join(path) for path in _MALFORMED_FIELDS])
+def test_disposition_malformed_field_is_controlled_rejection(path, value):
+    """DP-2／DP-3（D-PR1 補審 STAGE3-96bf7d7-2）：任何欄位的型別不合（含 list／dict 這類不可雜湊的值）都以
+    ``DispositionError`` 拒收整個檔，不得洩漏 ``TypeError`` 等未處理例外。"""
+    disposition = importlib.import_module("tools.stage3.disposition")
+    lock = fd.load_lock()
+    rows = copy.deepcopy(fd.rows_for(lock))
+    index = next(i for i, row in enumerate(rows) if row["disposition"] == "NA_BOTH")
+    row = rows[index]
+    row.setdefault("artifact_under_test", {"daemon": "release", "cli": "release"})
+    if path[0] == "scoring":
+        row.update(disposition="EXTERNAL", execution_location="bench-linux", scoring={"external_mode": "post_release"})
+    target = row
+    for name in path[:-1]:
+        target = target[name]
+    target[path[-1]] = copy.deepcopy(value)
+    data = fd.dump(fd.document(rows))
+    with pytest.raises(disposition.DispositionError):
+        disposition.parse_disposition(data, lock=lock)
