@@ -13,7 +13,7 @@ target:
     enabled: true
     interval_ms: 50
   commands:
-    default: "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
+    default: "{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
 
 profile:
   prompt_regex: '(?m)^root@prplOS:.*# '
@@ -56,7 +56,9 @@ steps:
       state: "READY"
 
   # 驗證 WAL 有 3 個 agent TX 記錄
+  # tail-raw 的回應會進 A/B 比較；本案有背景雜訊與並行命令，改為直接讀 WAL 檔
   - action: assert_wal
+    source: file
     selector: COM0
     expect:
       min_tx_count:

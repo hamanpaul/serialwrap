@@ -27,6 +27,20 @@ from .evidence_log import append_line
 CMD_ID_FLAG = "--cmd-id"
 
 
+def _cmd_id_option(args: list[str]) -> tuple[bool, str | None]:
+    """找第一個 `--cmd-id` 旗標，回傳 `(有旗標, 值)`。
+
+    `--cmd-id 值` 與 `--cmd-id=值` 相同；`--cmd-id=` 是有旗標、沒有值。
+    """
+    prefix = f"{CMD_ID_FLAG}="
+    for position, token in enumerate(args):
+        if token == CMD_ID_FLAG:
+            return True, args[position + 1] if position + 1 < len(args) else None
+        if token.startswith(prefix):
+            return True, token[len(prefix):] or None
+    return False, None
+
+
 def cli_op_kind(argv: list[Any]) -> str | None:
     """依注入 socket 參數之前的 argv，以固定對照表決定 `op_kind`（BR-F1）。
 
@@ -34,7 +48,7 @@ def cli_op_kind(argv: list[Any]) -> str | None:
     其餘（含不帶 `--cmd-id` 的 `cmd status`）→ None。只看 argv，不看回應。
     """
     args = [str(item) for item in argv]
-    has_cmd_id = CMD_ID_FLAG in args
+    has_cmd_id, _ = _cmd_id_option(args)
     if args[:2] == ["cmd", "submit"]:
         return "submit"
     if args[:2] == ["cmd", "status"] and has_cmd_id:
@@ -45,12 +59,8 @@ def cli_op_kind(argv: list[Any]) -> str | None:
 
 
 def cli_cmd_ref(argv: list[Any]) -> str | None:
-    """代入後 argv 中 `--cmd-id` 的值；沒有該旗標或旗標後沒有值時為 None。"""
-    args = [str(item) for item in argv]
-    if CMD_ID_FLAG not in args:
-        return None
-    position = args.index(CMD_ID_FLAG)
-    return args[position + 1] if position + 1 < len(args) else None
+    """代入後 argv 中 `--cmd-id` 的值；沒有該旗標、旗標後沒有值或 `--cmd-id=` 時為 None。"""
+    return _cmd_id_option([str(item) for item in argv])[1]
 
 
 def cli_call_tags(

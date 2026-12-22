@@ -727,17 +727,26 @@ def _caller_argv(row: Mapping[str, Any]) -> list[str] | None:
 
 
 def _argv_lineage(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。"""
+    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。
+
+    取第一個 ``--cmd-id``；``--cmd-id 值`` 與 ``--cmd-id=值`` 相同，``--cmd-id=`` 是有旗標、沒有值。
+    """
     tokens = _caller_argv(row)
     if tokens is None:
         return None, None
     if tokens[:2] == ["cmd", "submit"]:
         return _OP_SUBMIT, None
-    if _CMD_ID_FLAG not in tokens:
+    prefix = f"{_CMD_ID_FLAG}="
+    position = next(
+        (index for index, token in enumerate(tokens) if token == _CMD_ID_FLAG or token.startswith(prefix)), None,
+    )
+    if position is None:
         return None, None
-    position = tokens.index(_CMD_ID_FLAG) + 1
-    kind = _OP_STATUS if tokens[:2] == ["cmd", "status"] else _OP_LINKED
-    return kind, tokens[position] if position < len(tokens) else None
+    if tokens[position] == _CMD_ID_FLAG:
+        value = tokens[position + 1] if position + 1 < len(tokens) else None
+    else:
+        value = tokens[position][len(prefix):] or None
+    return _OP_STATUS if tokens[:2] == ["cmd", "status"] else _OP_LINKED, value
 
 
 def _op_tag(run: _Run, row: Mapping[str, Any], ref: str, accepted_cmd_id: str | None) -> _OpTag | None:

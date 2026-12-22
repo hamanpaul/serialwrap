@@ -819,3 +819,137 @@ def test_win_com_txrx_bridge_expects_each_payload_exactly_once():
                and (s.get("expect") or {}).get("command.status") == "done" for s in sub)
     assert [i for i, s in enumerate(sub) if s.get("action") == "wait_command_done"] < \
         [i for i, s in enumerate(sub) if _cli_argv_has(s, "cmd", "status")]
+
+
+@pytest.mark.memory_only
+def test_raw_cr_scenarios_expect_execution():
+    """`input_raw` 含 CR 的案：假 DUT 把 CR 當 Enter，human 行會執行；逐案確認斷言與 compare 設定仍成立。"""
+    if str(BRIDGE_SRC) not in sys.path:
+        sys.path.insert(0, str(BRIDGE_SRC))
+    from uart_stdio_bridge.dut.model import DutModel, TargetConfig
+
+    found: dict[str, tuple[dict, list[str]]] = {}
+    for path in sorted(SCEN_DIR.glob("*.yaml")) + sorted((FUNC_TEST / "cases").glob("*.yaml")):
+        doc = _yaml(path)
+        lines = [s["input_raw"] for s in _iter_steps(doc.get("steps")) if "\r" in s.get("input_raw", "")]
+        if lines:
+            found[path.stem] = (doc, lines)
+    # 新增含 CR 的案時必須先在此確認斷言在「human 行會執行」下成立
+    assert set(found) == {
+        "l15-multi-source-contention-console",
+        "hk-03-deferred-input-flush",
+        "win-com-txrx-bridge",
+    }
+
+    for name, (doc, lines) in found.items():
+        steps = list(_iter_steps(doc["steps"]))
+        # full 是 wire↔WAL 雙向位元組比對：human 行的回應兩邊都會記到
+        assert doc["bridge"]["compare"] == "full", name
+        # 只允許看 TX、session 狀態或 wire↔WAL 一致性的斷言；沒有「DUT 不回應」類的斷言
+        asserts = {s["action"] for s in steps if s.get("action", "").startswith("assert_")}
+        assert asserts <= {"assert_wire_contiguous", "assert_compare", "assert_state", "assert_wal"}, name
+        for step in steps:
+            if step.get("action") == "assert_wal":
+                assert set(step["expect"]) <= {"any_tx_contains_raw", "tx_source_prefix"}, name
+            if step.get("action") == "assert_state":
+                assert step["expect"] == {"state": "READY"}, name
+
+        # 以該案的 target 組態實際餵入：human 行被執行，且回應以 prompt 收尾
+        for line in lines:
+            model = DutModel(TargetConfig.from_yaml({**doc["target"], "noise": {"enabled": False}}))
+            model.boot(0)
+            out = b"".join(e.data for e in model.feed(line.encode("latin-1"), 0))
+            command = line.rstrip("\r").strip()
+            # 回顯格式依各案的 target（Linux bridge A/B 案為命令原文，Windows 專屬案仍帶前綴）
+            echo = model.config.default_response.split("\r\n", 1)[0]
+            assert "{cmd}" in echo, (name, echo)
+            assert out.startswith(f"{echo.replace('{cmd}', command)}\r\n".encode("latin-1")), (name, out)
+            assert out.endswith(b"root@prplOS:/# "), (name, out)
+
+
+# ---------------------------------------------------------------------------
+# 假 DUT 的回顯格式（rulings/s3.md 2026-12-22「N-01 差異的處置」第 4 點）
+# ---------------------------------------------------------------------------
+
+
+def _bridge_ab_cases() -> list[tuple[str, str, pathlib.Path]]:
+    """S3-L15-RELEASE-AB-LINUX 中由 bridge runner 執行的案：``(case_id, suite, 案例檔)``。
+
+    由處置表與 cases.yaml 推導；只排除兩側都不跑的處置（NA_BOTH、EXTERNAL）。
+    """
+    from tools.stage3 import disposition
+
+    lock = json.loads(
+        (REPO_ROOT / "tests" / "acceptance" / "stage3_required_cases.lock.json").read_text(encoding="utf-8")
+    )
+    table = disposition.load_disposition(REPO_ROOT / disposition.CONTRACT_FILE, lock=lock)
+    cases_yaml = REPO_ROOT / "tests" / "acceptance" / "cases.yaml"
+    runners = disposition.runner_by_case(cases_yaml)
+    catalog = {row["case_id"]: row for row in _yaml(cases_yaml)["cases"]}
+    return [
+        (case_id, catalog[case_id]["suite"], REPO_ROOT / catalog[case_id]["source_ref"])
+        for case_id, row in sorted(table.exit_rows("S3-L15-RELEASE-AB-LINUX", "linux").items())
+        if runners[case_id] == "bridge"
+        and row.disposition not in (disposition.NA_BOTH, disposition.EXTERNAL)
+    ]
+
+
+@pytest.mark.memory_only
+def test_bridge_cases_echo_like_real_board():
+    """E-1：Stage 3 bridge A/B 會執行的案，假 DUT 回顯與真機相同——命令原文，不帶 ``EXEC:`` 前綴。
+
+    回應經 ``TargetConfig.from_yaml`` 取得，案例省略 ``commands.default`` 時落到模型內建的
+    ``EXEC:{cmd}`` 也會被抓到。``overrides`` 可以沒有回顯行；首行以該命令結尾時必須恰為命令原文。
+    """
+    if str(BRIDGE_SRC) not in sys.path:
+        sys.path.insert(0, str(BRIDGE_SRC))
+    from uart_stdio_bridge.dut.model import TargetConfig
+
+    cases = _bridge_ab_cases()
+    assert {suite for _, suite, _ in cases} == {"func-test", "l15-scenario"}
+
+    problems: list[str] = []
+    for case_id, _suite, path in cases:
+        config = TargetConfig.from_yaml(_yaml(path).get("target"))
+        # 與 DutModel 相同的代入方式
+        probe = "echo E1_PROBE"
+        echo = config.default_response.replace("{cmd}", probe).split("\r\n", 1)[0]
+        if "EXEC:" in config.default_response or echo != probe:
+            problems.append(f"{case_id}: default 首行 {echo!r}")
+        for command, override in config.overrides.items():
+            first = override.response.split("\r\n", 1)[0]
+            if "EXEC:" in override.response or (first.endswith(command) and first != command):
+                problems.append(f"{case_id}: override {command!r} 首行 {first!r}")
+        for step in config.login_steps:
+            if "EXEC:" in step.respond:
+                problems.append(f"{case_id}: login {step.expect!r} 回應 {step.respond!r}")
+    assert not problems, f"{len(problems)} 項回顯與真機不同：\n" + "\n".join(problems)
+
+
+# ---------------------------------------------------------------------------
+# `assert_wal` 的 `source: file`（rulings/s3.md 2026-12-22「N-01 差異的處置」第 4 點）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.memory_only
+def test_wal_file_source_only_in_approved_cases():
+    """W-5：全部案例與情境中，只有 ha-05、hk-03 的 `assert_wal` 使用 `source: file`。
+
+    直接走訪整份 YAML（含 `assert_any.of` 這類清單套清單與 `pre_daemon_steps`），不只走 `steps`。
+    """
+    def _mappings(node):
+        if isinstance(node, dict):
+            yield node
+            for value in node.values():
+                yield from _mappings(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from _mappings(value)
+
+    found = {
+        path.stem
+        for path in sorted(SCEN_DIR.glob("*.yaml")) + sorted((FUNC_TEST / "cases").glob("*.yaml"))
+        for step in _mappings(_yaml(path))
+        if step.get("action") == "assert_wal" and step.get("source") == "file"
+    }
+    assert found == {"ha-05-concurrent-submit", "hk-03-deferred-input-flush"}

@@ -100,9 +100,8 @@ def update_bundles() -> tuple[Path, Path]:
         return _bundle_pair
 
     # 雙版本 bundle 由 prepare_v051_ci_thin_bundles 建置：舊版自 HEAD 的隔離快照建置，快照內 VERSION 改為
-    # OLD_BUNDLE_VERSION。Rust daemon 以 include_str! 內嵌 VERSION，只靠 mkbundle --version-override 時，
-    # 舊版 daemon 仍會回報目前版本。cargo 產物留在 CARGO_TARGET_DIR；bundle 暫存根放在系統短路徑，
-    # 避免長 worktree 路徑（Windows 路徑長度上限）。
+    # OLD_BUNDLE_VERSION，並以 mkbundle --version-override 建置，CLI 與 Rust daemon 都回報舊版。
+    # cargo 產物留在 CARGO_TARGET_DIR；bundle 暫存根放在系統短路徑，避免長 worktree 路徑（Windows 路徑長度上限）。
     target = cargo_target_dir()
     _bundle_work = tempfile.TemporaryDirectory(prefix="sw-g5-bundles-", dir=tempfile.gettempdir())
     root = Path(_bundle_work.name) / "pair"
