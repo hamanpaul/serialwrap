@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from bb_harness import ab_env, observed_call, repo_root
+from bb_harness import ab_env, observed_call, record_source_builds, repo_root
 from prepare_v051_ci_thin_bundles import cargo_target_dir, verify_bundle
 
 ROOT = repo_root()
@@ -82,6 +82,12 @@ def bundle_manifest_path(bundle: Path, expected_version: str | None = None) -> P
     raise AssertionError(f"無法唯一定位 bundle manifest：{bundle}")
 
 
+def _record_bundle_pair(bundles: tuple[Path, Path]) -> None:
+    """Stage 3 S-G：本 fixture 供應的受測元件是 CLI；新舊兩個 bundle 各記一列。先記錄再記憶，寫入失敗不會被略過。"""
+    versions = (OLD_BUNDLE_VERSION, NEW_BUNDLE_VERSION)
+    record_source_builds("cli", [bundle_manifest_path(b, v) for b, v in zip(bundles, versions, strict=True)])
+
+
 def update_bundles() -> tuple[Path, Path]:
     """建立由上一個正式版 0.4.1 升至目前版本的 test-hooks bundle。"""
     global _bundle_work, _bundle_pair
@@ -96,6 +102,7 @@ def update_bundles() -> tuple[Path, Path]:
         target = cargo_target_dir()
         for bundle, expected in zip(bundles, (OLD_BUNDLE_VERSION, NEW_BUNDLE_VERSION), strict=True):
             verify_bundle(bundle, expected, target_dir=target)
+        _record_bundle_pair(bundles)
         _bundle_pair = bundles
         return _bundle_pair
 
@@ -123,6 +130,7 @@ def update_bundles() -> tuple[Path, Path]:
         outputs = (Path(report["old"]["bundle"]), Path(report["new"]["bundle"]))
     except (KeyError, json.JSONDecodeError, TypeError) as exc:
         raise AssertionError(f"雙版本 bundle 準備器輸出無效：{result.stdout!r}") from exc
+    _record_bundle_pair(outputs)
     _bundle_pair = outputs
     return _bundle_pair
 

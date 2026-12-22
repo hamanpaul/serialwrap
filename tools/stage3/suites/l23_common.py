@@ -4,8 +4,12 @@
 - L23-2：endpoint、凍結模板（只讀一次、核對 SHA、可解析）、``extra_args`` 的執行前檢查；
 - L23-4：身分列只取產生端報告 ``meta`` 的量測，缺值留 None，不從 manifest 或模板回填；
 - L23-5：每筆 live 量測都交給共用分類器 ``daemon_identity.classify``，全部一致才採用；
-- L23-8：報告判讀（未要求的案例 → INFRA）；
+- L23-8：報告判讀（未要求的案例 → INFRA）；引擎逾時不代表沒有報告，現存報告照常核對，只有可核對的 FAIL 有效
+  （``judge_timed_out_report``）；
 - L23-10：``meta.safety`` 不是「已檢查且有來源」時記 ``<layer> safety not checked (s3:32)``。
+
+依處置表選案（處置表設計 DP-6、DP-10、EL-6）：``select_cases`` 是兩個 adapter 共用的唯一入口，在任何檢查、
+寫檔、外部命令之前呼叫；沒有凍結處置表時行為與 5B-3 相同。
 
 回傳文字只含受控字串、型別名與經 ``token_label`` 處理的 id，不含例外訊息或路徑。
 """
@@ -15,14 +19,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from tools.stage3 import daemon_identity, release_check
+from tools.stage3 import daemon_identity, disposition, release_check
 from tools.stage3.ab_verdict import L2_VERDICTS
 from tools.stage3.safe_text import exception_label, token_label
 from . import _finite_clock_value, _suite_budget
+from .l15_functest import _side_plan
 
 
 CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
@@ -39,6 +46,74 @@ def note_case(notes: list[str], case_id: str, detail: str) -> None:
 def ids_label(case_ids: Sequence[str]) -> str:
     """回傳文字中的案例清單；每個 id 都過 ``token_label``（manifest 的 case id 是自由字串）。"""
     return ", ".join(token_label(value) for value in case_ids)
+
+
+@dataclass(frozen=True)
+class CaseSelection:
+    """本側交給引擎的案（``engine_cases``，順序同本 runner 分到的案）；``na_failed`` 表示有 NA 紀錄沒寫成。"""
+
+    engine_cases: tuple[str, ...]
+    na_failed: bool = False
+
+    def status(self, status: str) -> str:
+        """NA 紀錄沒寫成時不得當成已寫：非 FAIL 一律 INFRA。"""
+        return "INFRA_ERROR" if self.na_failed and status != "FAIL" else status
+
+
+def _write_not_applicable(report_dir: Path, case_id: str, runner: str, code: str, disposition_sha256: str,
+                          notes: list[str]) -> bool:
+    """DP-6：run 目錄只寫 v2 NOT_APPLICABLE 紀錄這一個檔；目錄已存在或為連結、寫入失敗時記受控 note 回 False。"""
+    run_path = report_dir / case_id / runner / "1"
+    if (run_path.parent.parent.is_symlink() or run_path.parent.is_symlink()
+            or os.path.lexists(run_path)):
+        note_case(notes, case_id, "run directory already exists or is a link")
+        return False
+    record = disposition.na_record(case_id, runner=runner, disposition=code, disposition_sha256=disposition_sha256)
+    data = (json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        run_path.mkdir(parents=True)
+        with open(run_path / disposition.NA_RECORD_FILE, "xb") as handle:
+            handle.write(data)
+    except OSError as exc:
+        note_case(notes, case_id, f"cannot write not-applicable record: {exception_label(exc)}")
+        return False
+    return True
+
+
+def select_cases(
+    m: Any,
+    side: Any,
+    case_ids: Sequence[str],
+    *,
+    runner: str,
+    report_dir: Path,
+    notes: list[str],
+) -> CaseSelection | None:
+    """DP-10：依凍結處置表決定本側交給引擎的案；不交給引擎的案寫 NA 紀錄。
+
+    - 沒有凍結處置表：全部交給引擎（與 5B-3 相同）；
+    - 有凍結處置表：``execution_plan`` 的 ``run_ids`` 與 ``case_ids`` 的交集；本側不跑的案寫 v2 NA 紀錄
+      （``plan.na_rows`` 只在預設地點非空），登記在其他地點的案什麼都不做（EL-6）；
+    - 處置無法確立（讀不到、SHA 不符、不合規），或某案沒有處置列：記 note 回 None，呼叫端判 INFRA，
+      不得退回「沒有處置表」的行為。
+    """
+    plan = _side_plan(m, side)
+    if plan is None:
+        return CaseSelection(tuple(case_ids))
+    if isinstance(plan, str):
+        notes.append(f"{plan} ({ids_label(case_ids)})")
+        return None
+    known = {*plan.run_ids, *plan.na_rows, *plan.not_in_segment}
+    undisposed = [case_id for case_id in case_ids if case_id not in known]
+    if undisposed:
+        notes.append(f"case has no disposition row: {ids_label(undisposed)}")
+        return None
+    written = [
+        _write_not_applicable(report_dir, case_id, runner, plan.na_rows[case_id], plan.disposition_sha256, notes)
+        for case_id in case_ids if case_id in plan.na_rows
+    ]
+    run_ids = set(plan.run_ids)
+    return CaseSelection(tuple(case_id for case_id in case_ids if case_id in run_ids), na_failed=not all(written))
 
 
 def file_sha256(path: Path) -> str | None:
@@ -139,12 +214,20 @@ def write_json(path: Path, value: Mapping[str, Any]) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
 
-def read_report(path: Path) -> dict[str, Any] | None:
+def parse_report(data: bytes) -> dict[str, Any] | None:
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError, RecursionError):
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def read_report(path: Path) -> dict[str, Any] | None:
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    return parse_report(data)
 
 
 def report_results(report: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
@@ -192,6 +275,10 @@ def safety_checked(meta: Mapping[str, Any]) -> bool:
     if isinstance(source, str):
         return bool(source.strip())
     return isinstance(source, (Mapping, list)) and bool(source)
+
+
+def safety_note(layer: str) -> str:
+    return f"{layer} safety not checked (s3:32)"
 
 
 def identity_row(
@@ -285,7 +372,7 @@ def judge_report(
     checked = safety_checked(meta) if isinstance(meta, Mapping) else False
     identity["safety_checked"] = checked
     if not checked:
-        notes.append(f"{layer} safety not checked (s3:32)")
+        notes.append(safety_note(layer))
     if extra:
         notes.append(f"{UNREQUESTED_NOTE}: {ids_label(tuple(dict.fromkeys(extra)))}")
         return False, False
@@ -302,8 +389,22 @@ def judge_report(
     return True, failed
 
 
+def judge_timed_out_report(m: Any, side: Any, report: Mapping[str, Any], **kwargs: Any) -> str:
+    """引擎逾時後的現存報告：照 ``judge_report`` 核對（參數相同），回傳本側 status。
+
+    可核對且含 FAIL → ``FAIL``；其餘 → ``INFRA_ERROR``，且該報告不列為有效輸入（``report_path`` 清空）。
+    身分欄位保留 ``judge_report`` 由報告 ``meta`` 取得的量測值。
+    """
+    verifiable, failed = judge_report(m, side, report, **kwargs)
+    if verifiable and failed:
+        return "FAIL"
+    kwargs["identity"]["report_path"] = None
+    return "INFRA_ERROR"
+
+
 __all__ = [
     "CONTEXT_ENV",
+    "CaseSelection",
     "TIMEOUT_NOTE",
     "UNREQUESTED_NOTE",
     "VERDICT_NOTE",
@@ -316,11 +417,15 @@ __all__ = [
     "identity_row",
     "ids_label",
     "judge_report",
+    "judge_timed_out_report",
     "note_case",
+    "parse_report",
     "precheck",
     "read_report",
     "remaining_s",
     "report_results",
     "safety_checked",
+    "safety_note",
+    "select_cases",
     "write_json",
 ]

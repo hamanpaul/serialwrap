@@ -458,7 +458,9 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert envelope["run_index"] == 1
         rows = envelope["source_files"]
         # N1a：第 6 個來源檔 instance-roots.json（design-newwork §7.4；N1a-1、N1a-10）。
-        assert sorted(row["path"] for row in rows) == sorted((*SOURCE_FILES, "source/instance-roots.json"))
+        # D-PR3：第 7 個來源檔 daemon-identity.ndjson（Stage 3 機制設計 r4 ID-4）。
+        assert sorted(row["path"] for row in rows) == sorted(
+            (*SOURCE_FILES, "source/instance-roots.json", fb.DAEMON_IDENTITY_REL))
         for row in rows:
             assert row["sha256"] == _sha256((run / row["path"]).read_bytes()), row["path"]
         # 原始報告位元組保持原樣（adapter 不改寫 pytest 子行程寫的檔）。
@@ -467,6 +469,7 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert (run / "source" / "junit.xml").read_bytes() == written["junit"]
         assert (run / "source" / "cli-observations.ndjson").read_bytes() == written["cli"]
         assert (run / "source" / "instance-roots.json").read_bytes() == written["roots"]
+        assert written["daemon_identity"] and (run / fb.DAEMON_IDENTITY_REL).read_bytes() == written["daemon_identity"]
         # adapter 以 SW_STAGE3_INSTANCE_ROOTS 指向本 run 的 roots 檔（絕對路徑），並以 --basetemp 指定 basetemp 根。
         call = ctx.calls_for(case_id)[0]
         env_path = Path(call["env"][fb.INSTANCE_ROOTS_ENV])
@@ -1168,15 +1171,16 @@ def test_all_runner_reports_match_frozen_required_set(make_ctx):
         assert ctx.verify(label, result) == []
         dirs[label] = inst.report_dir
         # D-PR1（DP-10、EL-6）：本段（EL-1）不交給引擎的案寫 NA 紀錄；登記在其他地點的（列, 側）本段沒有 run 目錄。
-        # 現行處置表中後者兩側都有 s24-sup-systemd-runtime（EL-3）與
-        # p7-latency-noise-control-latency-under-flood-with-events（EL-4）；B 側另有 EL-2 的 s24-upd-guards、
-        # s24-upd-rollback-cross-stage（兩案皆 NA_A，A 側的 NA 紀錄在本段）。
+        # 現行處置表中後者兩側都有 s24-sup-systemd-runtime（EL-3）、
+        # p7-latency-noise-control-latency-under-flood-with-events（EL-4）與 s24-upd-guards（EL-2，VERDICT_ONLY）；
+        # B 側另有 EL-2 的 s24-upd-rollback-cross-stage（NA_A，A 側的 NA 紀錄在本段）。
         side_key = "a" if ctx.side(label).role == "baseline" else "b"
         plan = disposition.execution_plan(_repo_disposition(), fb.LINUX_EXIT, "linux", side_key, "EL-1")
         elsewhere = set(plan.not_in_segment) & set(required)
-        expected_elsewhere = {"s24-sup-systemd-runtime", "p7-latency-noise-control-latency-under-flood-with-events"}
+        expected_elsewhere = {"s24-sup-systemd-runtime", "p7-latency-noise-control-latency-under-flood-with-events",
+                              "s24-upd-guards"}
         if side_key == "b":
-            expected_elsewhere |= {"s24-upd-guards", fd.ROLLBACK_CASE}
+            expected_elsewhere |= {fd.ROLLBACK_CASE}
         assert elsewhere == expected_elsewhere, (label, elsewhere)
         present = set(required) - elsewhere
         assert set(load_case_runs(inst.report_dir)) == present
@@ -2027,3 +2031,335 @@ def test_malformed_b_revision_without_source_build_does_not_raise(tmp_path, vari
     problem = f"source commit mismatch: {BB}"
     for side in ("a", "b"):
         assert not any(problem in item for item in _problems(result, side)), result["integrity_problems"]
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR3（機制設計 r4 §2.③ ID-3、ID-4、DP-12，S-E、S-G、S-H、S-I、S-J）
+
+
+def _d3_freeze(ctx: Ctx, fields: dict[str, dict[str, Any]], **values: Any) -> Any:
+    """改寫假 repo 的處置檔（``{case_id: 欄位}`` 套在 Linux L1.5 列）並重新凍結進 ``ctx.m``；``values`` 為其他欄位。"""
+    rows = fd.rows_for(fd.load_lock())
+    for case_id, row in fields.items():
+        rows = fd.replace_row(rows, fd.LINUX_L15, "linux", case_id, **row)
+    data = fd.write(Path(ctx.m.repo_root) / fb.DISPOSITION_REL, fd.document(rows))
+    kept = tuple(item for item in ctx.m.tools if item.path != fb.DISPOSITION_REL)
+    frozen = ab_manifest.FrozenFile(path=fb.DISPOSITION_REL, sha256=_sha256(data))
+    ctx.m = dataclasses.replace(ctx.m, tools=(*kept, frozen), **values)
+    return ctx.m
+
+
+def test_blackbox_case_without_identity_row_violation(make_ctx):
+    """T-38（ID-4）：已執行的案沒有任何 daemon 身分列 → ``daemon identity missing: <case>``；有列的案不被點名。
+
+    正向前提：兩側每案都有一列 → 無違規，身分檔列為 run 的來源檔，路徑經 ``SW_STAGE3_DAEMON_ID_LOG`` 逐案指定。
+    零列分兩種形狀：0 位元組檔、沒有檔。產品 FAIL 的案同樣記違規，但 FAIL 不得因此降級。
+    另驗 S-H：只有 auxiliary 列不算已核對；auxiliary 列不參與判定；沒有 role 的列一律當受測 daemon。
+    """
+    ctx = make_ctx(case_ids=(BB, BB2))
+    for label in ("A", "B"):
+        inst, result = _pass(ctx, label)
+        assert ctx.verify(label, result) == []
+        for case_id in ctx.m.case_ids:
+            path = ctx.run_dir(inst, case_id) / fb.DAEMON_IDENTITY_REL
+            call = ctx.calls_for(case_id)[-1]
+            assert call["env"].get(fb.DAEMON_ID_LOG_ENV) == str(path.resolve()), (label, case_id)
+            sources = json.dumps(_json(ctx.run_dir(inst, case_id) / "runner-observation.json"))
+            assert path.is_file() and _sha256(path.read_bytes()) in sources, (label, case_id)
+        assert fb.DAEMON_ID_LOG_ENV not in inst.env, "inst.env 本身不得被修改"
+
+    problem = f"daemon identity missing: {BB}"
+    round_ = 1
+    for label in ("A", "B"):
+        for rows in ((), None):
+            round_ += 1
+            ctx.bb.set(BB, side=label, daemon_rows=rows)
+            _, result = ctx.run(label, round=round_)
+            violations = ctx.verify(label, result)
+            assert problem in violations, (label, rows, violations)
+            assert not any(BB2 in item for item in violations), violations
+        round_ += 1
+        ctx.bb.set(BB, side=label, daemon_rows=(), outcomes=("failed",))
+        _, result = ctx.run(label, round=round_)
+        assert result.status == "FAIL", result.notes
+        assert problem in ctx.verify(label, result)
+        ctx.bb.set(BB, side=label, daemon_rows=fs.AUTO, outcomes=None)
+
+    side = ctx.side("A")
+    good = {**fs.live_row(side.bundle_dir), "role": "under_test"}
+    foreign = {**fs.launcher_row(ctx.side("B").bundle_dir, in_install=False), "role": "auxiliary"}
+    undeclared = {key: value for key, value in foreign.items() if key != "role"}
+    for rows, expected in (
+        ((good, foreign), set()),
+        ((foreign,), {problem, f"deployed daemon unmeasured: {BB}"}),
+        ((good, undeclared), {f"daemon implementation mismatch: {BB}"}),
+        ((good, {**foreign, "role": "under_test"}), {f"daemon implementation mismatch: {BB}"}),
+    ):
+        round_ += 1
+        ctx.bb.set(BB, side="A", daemon_rows=rows)
+        _, result = ctx.run("A", round=round_)
+        violations = ctx.verify("A", result)
+        assert bool(violations) == bool(expected) and (not expected or expected & set(violations)), (rows, violations)
+
+
+def test_source_commit_build_identity_uses_build_dir(make_ctx, tmp_path):
+    """T-42（DP-12、ID-3）：處置列登記 ``daemon=source_commit_build`` 的案，受測 daemon 位於本次建置目錄 → 不記
+    ``daemon implementation mismatch: <case>``；建置目錄取自本次 run 的 dev bundle 建置紀錄（S-G）。
+
+    形狀同 s24-upd-rollback-cross-stage：NA_A，A 側不執行、B 側執行；daemon 由 dev bundle 啟動，所以不在本側安裝目錄內。
+    反例：daemon 在建置目錄外（含目錄名稱以建置目錄為前綴的另一個 bundle）、沒有建置紀錄、
+    以及受測物是 release 的案卻由建置目錄啟動，都必須記不符。
+    """
+    ctx = make_ctx(case_ids=(BB, BB2))
+    _d3_freeze(ctx, {BB: {**fd.na_a_fields(),
+                          "artifact_under_test": {"daemon": "source_commit_build", "cli": "release"}}})
+    build = stage3_fakes.make_bundle(tmp_path / "dev" / "bundle").resolve()
+    other = stage3_fakes.make_bundle(tmp_path / "dev" / "bundle-other").resolve()
+    record = fb.source_build_row(build, component="daemon")
+
+    def row(bundle: Path) -> dict[str, Any]:
+        return {**fs.launcher_row(bundle, in_install=False), "role": "under_test"}
+
+    def verify(round_: int) -> list[str]:
+        _, result = ctx.run("B", round=round_)
+        assert result.status in {"PASS", "INFRA_ERROR"}, result.notes
+        return ctx.verify("B", result)
+
+    mismatch = f"daemon implementation mismatch: {BB}"
+    ctx.bb.set(BB, side="B", daemon_rows=(row(build),), source_builds=(record,))
+    inst, result = _pass(ctx, "B")
+    assert ctx.calls_for(BB)[-1]["env"].get(fb.SOURCE_BUILD_LOG_ENV), "建置紀錄的路徑由 adapter 指定"
+    run = ctx.run_dir(inst, BB)
+    assert _json(run / "source" / "source-build.json") == {
+        "schema_version": "stage3-source-build.v1", "bundles": [record]}
+    # 比較器只採信列在 envelope ``source_files`` 且 SHA 相符的建置紀錄（DP-12）。
+    listed = {item["path"]: item["sha256"] for item in _json(run / "runner-observation.json")["source_files"]}
+    assert listed.get("source/source-build.json") == _sha256((run / "source" / "source-build.json").read_bytes())
+    assert ctx.verify("B", result) == []
+
+    ctx.bb.set(BB, side="B", daemon_rows=(row(other),), source_builds=(record,))
+    assert mismatch in verify(2), "建置目錄外的 daemon 不得通過"
+    ctx.bb.set(BB, side="B", daemon_rows=(row(build), row(other)), source_builds=(record,))
+    assert mismatch in verify(3), "每一筆受測 daemon 都要在建置目錄內"
+    ctx.bb.set(BB, side="B", daemon_rows=(row(build),), source_builds=())
+    assert mismatch in verify(4), "沒有建置紀錄時無從證明，不得通過"
+
+    ctx.bb.set(BB, side="B", daemon_rows=(row(build),), source_builds=(record,))
+    ctx.bb.set(BB2, side="B", daemon_rows=(row(build),), source_builds=(record,))
+    assert f"daemon implementation mismatch: {BB2}" in verify(5), "受測物為 release 的案不得改用建置目錄核對"
+
+
+_D3_VM = {"image_id": None, "vm_id": "vm-stage3-privileged-01"}
+
+
+@pytest.mark.parametrize("variant", ["match", "mismatch", "missing_non_default"])
+def test_execution_environment_evidence_matches_location(make_ctx, tmp_path, monkeypatch, variant):
+    """C-2（S-I）：非預設執行地點必須有環境佐證（映像 ID 或 VM ID、旗標摘要），且與 ``m.execution_location`` 一致；
+    不一致或缺漏 → 該段 INFRA，不得當成有效證據。預設地點不要求。
+
+    每個參數都先以同一份 manifest 配上相符的佐證跑過 PASS，INFRA 只可能來自佐證。
+    """
+    ctx = make_ctx(case_ids=(BB,))
+    evidence = tmp_path / "execution-evidence.json"
+    monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV, raising=False)
+    _pass(ctx, "B")
+
+    _d3_freeze(ctx, {BB: {"execution_location": "EL-2"}}, execution_location="EL-2")
+    monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+    document = fb.write_execution_evidence(evidence, "EL-2")
+    round_ = 2
+    inst, result = _pass(ctx, "B", round=round_)
+    if variant == "match":
+        for location, overrides in (("EL-2", {}), ("EL-3", _D3_VM)):
+            _d3_freeze(ctx, {BB: {"execution_location": location}}, execution_location=location)
+            document = fb.write_execution_evidence(evidence, location, **overrides)
+            for label in ("A", "B"):
+                round_ += 1
+                inst, result = _pass(ctx, label, round=round_)
+                recorded = json.dumps(result.identity) + "".join(
+                    path.read_text(encoding="utf-8") for path in sorted(inst.report_dir.glob("*.json")))
+                for key in ("image_id", "vm_id", "flags_sha256"):
+                    assert document.get(key) is None or document[key] in recorded, (
+                        f"{label} 側報告沒有記下環境佐證 {key}（EL-5）")
+        return
+
+    def write(**overrides: Any) -> None:
+        fb.write_execution_evidence(evidence, **{"location": "EL-2", **overrides})
+
+    broken = {
+        "mismatch": [
+            lambda: write(location="EL-1"),
+            lambda: write(location="EL-3"),
+        ],
+        "missing_non_default": [
+            lambda: monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV),
+            lambda: evidence.unlink(),
+            lambda: write(image_id=None),
+            lambda: write(flags_sha256=None),
+            lambda: evidence.write_text("{", encoding="utf-8"),
+        ],
+    }[variant]
+    for index, damage in enumerate(broken):
+        write()
+        monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+        damage()
+        for label in ("A", "B"):
+            round_ += 1
+            _, result = ctx.run(label, round=round_)
+            assert result.status == "INFRA_ERROR", (variant, index, label, result.status, result.notes)
+
+
+@pytest.mark.parametrize("variant", ["ok", "over_load", "missing_load", "bad_type", "nan", "has_image_id", "missing_file"])
+def test_quiet_window_evidence(make_ctx, tmp_path, monkeypatch, variant):
+    """F-6（S-I、EL-4 本機靜默窗）：佐證是 ``cpu_count`` 與 ``loadavg_1m_start``，且起始負載不高於 CPU 數。
+
+    EL-4 在本機執行，沒有映像或 VM：出現 ``image_id``、``vm_id``、``flags_sha256``（即使是 null）一律拒收。
+    每個反例都先以同一份 manifest 配上合格佐證跑過 PASS；被拒時兩側都是 INFRA 且沒有啟動任何子行程。
+    EL-2、EL-3 規則不變：仍要求映像或 VM 識別與旗標摘要，不接受 EL-4 的欄位。
+    """
+    ctx = make_ctx(case_ids=(BB,))
+    evidence = tmp_path / "execution-evidence.json"
+    monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+    quiet = {"schema_version": fb.EXECUTION_EVIDENCE_SCHEMA, "execution_location": "EL-4",
+             "cpu_count": 24, "loadavg_1m_start": 1.25}
+
+    def write(document: dict[str, Any], *drop: str) -> None:
+        kept = {key: value for key, value in document.items() if key not in drop}
+        evidence.write_text(json.dumps(kept), encoding="utf-8")
+
+    _d3_freeze(ctx, {BB: {"execution_location": "EL-4"}}, execution_location="EL-4")
+    accepted = [quiet, {**quiet, "loadavg_1m_start": 0}, {**quiet, "cpu_count": 2, "loadavg_1m_start": 2.0}]
+    round_ = 0
+    for document in accepted if variant == "ok" else accepted[:1]:
+        write(document)
+        for label in ("A", "B"):
+            round_ += 1
+            _, result = _pass(ctx, label, round=round_)
+            recorded = result.identity["execution_environment"]
+            assert recorded == {"execution_location": "EL-4", "cpu_count": document["cpu_count"],
+                                "loadavg_1m_start": document["loadavg_1m_start"],
+                                "evidence_sha256": _sha256(evidence.read_bytes())}
+    if variant == "ok":
+        for location, overrides in (("EL-2", {}), ("EL-3", _D3_VM)):
+            _d3_freeze(ctx, {BB: {"execution_location": location}}, execution_location=location)
+            fb.write_execution_evidence(evidence, location, **overrides)
+            round_ += 1
+            _pass(ctx, "B", round=round_)
+            for extra in ({"cpu_count": 24, "loadavg_1m_start": 1.25}, {"cpu_count": 24}):
+                fb.write_execution_evidence(evidence, location, **overrides, **extra)
+                round_ += 1
+                assert ctx.run("B", round=round_)[1].status == "INFRA_ERROR", (location, extra)
+            write({**quiet, "execution_location": location})
+            round_ += 1
+            assert ctx.run("B", round=round_)[1].status == "INFRA_ERROR", location
+        return
+
+    broken = {
+        "over_load": [lambda: write({**quiet, "loadavg_1m_start": 24.01}),
+                      lambda: write({**quiet, "cpu_count": 1, "loadavg_1m_start": 1.5})],
+        "missing_load": [lambda: write(quiet, "loadavg_1m_start"), lambda: write(quiet, "cpu_count"),
+                         lambda: write({**quiet, "loadavg_1m_start": None}),
+                         lambda: write({**quiet, "cpu_count": None})],
+        "bad_type": [lambda: write({**quiet, "cpu_count": True}), lambda: write({**quiet, "cpu_count": 24.0}),
+                     lambda: write({**quiet, "cpu_count": "24"}), lambda: write({**quiet, "cpu_count": 0}),
+                     lambda: write({**quiet, "cpu_count": -1}), lambda: write({**quiet, "loadavg_1m_start": "1.25"}),
+                     lambda: write({**quiet, "loadavg_1m_start": False}),
+                     lambda: write({**quiet, "loadavg_1m_start": -0.5}),
+                     lambda: write({**quiet, "loadavg_1m_start": [1.25]})],
+        "nan": [lambda: write({**quiet, "loadavg_1m_start": float("nan")}),
+                lambda: write({**quiet, "loadavg_1m_start": float("inf")}),
+                lambda: write({**quiet, "loadavg_1m_start": float("-inf")}),
+                lambda: write({**quiet, "loadavg_1m_start": 10 ** 400, "cpu_count": 10 ** 401})],
+        "has_image_id": [lambda: write({**quiet, "image_id": "sha256:" + "e" * 64}),
+                         lambda: write({**quiet, "vm_id": "vm-stage3-01"}),
+                         lambda: write({**quiet, "flags_sha256": "f" * 64}),
+                         lambda: write({**quiet, "image_id": None}), lambda: write({**quiet, "unknown": 1})],
+        "missing_file": [lambda: evidence.unlink(), lambda: monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV)],
+    }[variant]
+    for index, damage in enumerate(broken):
+        write(quiet)
+        monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+        damage()
+        for label in ("A", "B"):
+            round_ += 1
+            before = len(ctx.runner.calls)
+            _, result = ctx.run(label, round=round_)
+            assert result.status == "INFRA_ERROR", (variant, index, label, result.notes)
+            assert any("execution environment evidence" in note for note in result.notes), result.notes
+            assert len(ctx.runner.calls) == before, "佐證不合格時不得啟動任何子行程"
+
+
+def test_blackbox_child_env_carries_side_identity(make_ctx):
+    """S-E、S-J：pytest 子行程的 daemon 身分變數由 adapter 依 manifest 逐側指定，不採用繼承來的值。
+
+    ``SW_STAGE3_DAEMON_ROLE`` 只能由測試的白名單呼叫點宣告；從外層帶進來的 ``auxiliary`` 會讓受測 daemon 不被核對，
+    所以必須移除。
+    """
+    ctx = make_ctx(case_ids=(BB,))
+    inherited = {fb.SIDE_ROLE_ENV: "candidate-of-other-run", fb.DAEMON_IMPLEMENTATION_ENV: "other",
+                 fb.DAEMON_ID_LOG_ENV: "/nonexistent/other.ndjson", fb.SOURCE_BUILD_LOG_ENV: "/nonexistent/build.ndjson",
+                 "SW_STAGE3_DAEMON_ROLE": "auxiliary"}
+    for label, role, implementation in (("A", "baseline", "python"), ("B", "candidate", "rust")):
+        inst = ctx.inst(label)
+        ctx._insts[(label, 1)] = dataclasses.replace(inst, env={**inst.env, **inherited})
+        inst, result = _pass(ctx, label)
+        assert ctx.verify(label, result) == []
+        env = ctx.calls_for(BB)[-1]["env"]
+        source = ctx.run_dir(inst, BB).resolve() / "source"
+        assert env[fb.SIDE_ROLE_ENV] == role
+        assert env[fb.DAEMON_IMPLEMENTATION_ENV] == implementation
+        assert env[fb.DAEMON_ID_LOG_ENV] == str(source / "daemon-identity.ndjson")
+        assert env[fb.SOURCE_BUILD_LOG_ENV] == str(source / "source-build.ndjson")
+        assert "SW_STAGE3_DAEMON_ROLE" not in env
+        assert result.identity["runs"][0]["artifacts"]["daemon"]["implementation"] == implementation
+
+
+@pytest.mark.parametrize("log", ["daemon_identity", "source_build"])
+def test_blackbox_unreadable_evidence_row_fails_closed(make_ctx, log):
+    """ID-4、S-G：身分檔或建置紀錄有讀不懂的列（例如寫到一半）→ 該案 INFRA，不得只採用讀得懂的列；產品 FAIL 不降級。"""
+    ctx = make_ctx(case_ids=(BB,))
+    env_name, note = {
+        "daemon_identity": (fb.DAEMON_ID_LOG_ENV, "daemon identity evidence is invalid"),
+        "source_build": (fb.SOURCE_BUILD_LOG_ENV, "source build log is invalid"),
+    }[log]
+    ctx.bb.set(BB, source_builds=(fb.source_build_row(ctx.side("B").bundle_dir, component="cli"),))
+    _, clean = _pass(ctx, "B")
+    assert ctx.verify("B", clean) == []
+
+    def truncated(argv, *, env=None, **kwargs):
+        outcome = ctx.runner(argv, env=env, **kwargs)
+        with open(env[env_name], "ab") as handle:
+            handle.write(b'{"role":"under_test","pid":')
+        return outcome
+
+    for round_, outcomes, status in ((2, None, "INFRA_ERROR"), (3, ("failed",), "FAIL")):
+        ctx.bb.set(BB, side="B", round=round_, outcomes=outcomes,
+                   source_builds=(fb.source_build_row(ctx.side("B").bundle_dir, component="cli"),))
+        inst = ctx.inst("B", round_)
+        result = _suites().run_side(ctx.m, ctx.side("B"), inst, run=truncated, spawn=ctx.runner.spawn,
+                                    now=lambda: NOW, probe=fs.RecordingProbe())
+        assert result.status == status, result.notes
+        assert _note_for(result, BB, note), result.notes
+        if log == "daemon_identity":
+            assert f"daemon implementation mismatch: {BB}" in ctx.verify("B", result)
+        else:
+            assert not (ctx.run_dir(inst, BB) / "source" / "source-build.json").exists()
+
+
+def test_execution_environment_evidence_covers_bridge_runner(make_ctx, tmp_path, monkeypatch):
+    """C-2（S-I）：bridge 與 contract-blackbox 用同一份環境佐證；缺漏時兩個 runner 都不啟動任何子行程。"""
+    ctx = make_ctx(case_ids=(fs.PLAIN_CASE, BB))
+    _d3_freeze(ctx, {case_id: {"execution_location": "EL-2"} for case_id in ctx.m.case_ids}, execution_location="EL-2")
+    monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV, raising=False)
+    _, missing = ctx.run("B")
+    assert missing.status == "INFRA_ERROR"
+    assert ctx.runner.calls == [], "佐證缺漏時不得啟動任何子行程"
+    assert "execution_environment" not in missing.identity
+
+    evidence = tmp_path / "evidence.json"
+    document = fb.write_execution_evidence(evidence, "EL-2")
+    monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+    _, result = _pass(ctx, "B", round=2)
+    assert {row["case_id"] for row in result.identity["runs"]} == set(ctx.m.case_ids)
+    assert result.identity["execution_environment"] == {
+        "execution_location": "EL-2", "image_id": document["image_id"], "flags_sha256": document["flags_sha256"],
+        "evidence_sha256": _sha256(evidence.read_bytes())}

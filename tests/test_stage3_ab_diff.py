@@ -6370,14 +6370,15 @@ def test_na_a_b_side_fail_is_product_failure(tmp_path: Path):
     assert _n1b_combine(results["FAIL"], b_status="FAIL")[0] == "FAIL"
 
 
-@pytest.mark.parametrize("evidence", ["blackbox_result", "bridge_run"])
+@pytest.mark.parametrize("evidence", ["blackbox_result", "bridge_run", "daemon_identity_row"])
 def test_na_side_with_execution_evidence_is_violation(tmp_path: Path, evidence: str):
-    """T-16a（DP-10 反向守門）：NA_A 列的 A 側出現引擎結果／bridge run 目錄 → 不計入；
+    """T-16a（DP-10 反向守門）：NA_A 列的 A 側出現引擎結果／bridge run 目錄／daemon 身分列 → 不計入；
     記 ``disposition violated: a <case> executed``，該側 integrity=false，判 INFRA。
 
-    正向前提：同一案 A 側只有 v2 NA 紀錄時沒有違規。``daemon_identity_row`` 參數由 D-PR3 加入。
+    正向前提：同一案 A 側只有 v2 NA 紀錄時沒有違規。``daemon_identity_row``（D-PR3）：NA 紀錄本身合法，但同一 run
+    目錄有本側啟動 daemon 時寫下的身分列，表示引擎其實跑過這一案。
     """
-    case_id, runner = (_DPR1_BB, "contract-blackbox") if evidence == "blackbox_result" else (_DPR1_BRIDGE, "bridge")
+    case_id, runner = (_DPR1_BRIDGE, "bridge") if evidence == "bridge_run" else (_DPR1_BB, "contract-blackbox")
     table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", case_id): fd.na_a_fields()})
 
     clean = tmp_path / "clean"
@@ -6387,14 +6388,75 @@ def test_na_side_with_execution_evidence_is_violation(tmp_path: Path, evidence: 
     assert accepted["integrity"] == {"a": True, "b": True}, accepted["integrity_problems"]
 
     base = tmp_path / "violated"
-    fakes.write_run(base / "a", case_id, side="a", runner=runner, calls=[_n1b_plain()])
+    if evidence == "daemon_identity_row":
+        run_dir = _dpr1_na(base / "a", case_id, table, fd.NA_A, runner=runner)
+        identity = run_dir / "source" / "daemon-identity.ndjson"
+        identity.parent.mkdir(parents=True)
+        identity.write_text(json.dumps({
+            "role": "under_test", "pid": 4242, "image_path": "/bundle/py/bin/python3", "image_sha256": "a" * 64,
+            "argv": ["/bundle/py/bin/python3", "-I", "-B", "/bundle/py/serialwrapd.py"], "in_install": True,
+            "error": None,
+        }) + "\n", encoding="utf-8")
+    else:
+        fakes.write_run(base / "a", case_id, side="a", runner=runner, calls=[_n1b_plain()])
     fakes.write_run(base / "b", case_id, side="b", runner=runner, calls=[_n1b_plain()])
     result = _dpr1_diff(base / "a", base / "b", {case_id}, table, base)
 
     assert _has_problem(result, "a", f"disposition violated: a {case_id} executed"), result["integrity_problems"]
     assert result["integrity"]["a"] is False
-    assert case_id not in result["a_cases"]
+    assert case_id not in result["a_cases"] and case_id not in result["not_applicable"]["a"]
     assert _n1b_combine(result)[0] == "INFRA_ERROR"
+
+
+@pytest.mark.parametrize("variant", ["all_match", "one_mismatch", "duplicate_manifest_path"])
+def test_source_build_multiple_bundles_per_component(tmp_path: Path, variant: str):
+    """C-4（DP-12；編排者 2026-12-22 裁定第 2 點）：同一 ``component`` 可有多筆建置紀錄（``update_bundles`` 產生新舊兩個
+    bundle），**每一筆**的 ``git_revision`` 都必須等於 B 的 revision；任一筆不符，或 ``manifest_path`` 重複 →
+    ``source commit mismatch: <case>``、該側 integrity=false。
+
+    形狀同 ``s24-upd-guards``（``cli=source_commit_build``，兩側都執行）。每個參數都先證明兩筆都相符時兩側通過，再只破壞
+    B 側的紀錄，所以不符只可能來自那一處；A 側紀錄不變，不得被牽連。
+    """
+    artifact = {"artifact_under_test": {"daemon": "release", "cli": "source_commit_build"}}
+    table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", _DPR1_BB): artifact})
+    problem = f"source commit mismatch: {_DPR1_BB}"
+    good = "0" * 40     # fakes 的 release manifest 預設 git_revision
+    other = "f" * 40
+
+    def bundle(name: str, revision: str = good, component: str = "cli") -> dict[str, Any]:
+        return fd.source_build_bundle(revision, component=component, name=name)
+
+    def compare(name: str, bundles: list[dict[str, Any]]) -> dict[str, Any]:
+        base = tmp_path / name
+        for side, rows in (("a", [bundle("old"), bundle("new")]), ("b", bundles)):
+            run = fakes.write_run(base / side, _DPR1_BB, side=side, runner="contract-blackbox", calls=[_n1b_plain()])
+            manifest = json.loads((run / "source" / "release-manifest.json").read_text(encoding="utf-8"))
+            assert manifest["git_revision"] == good
+            fd.write_source_build(run, good, bundles=rows)
+        return _dpr1_diff(base / "a", base / "b", {_DPR1_BB}, table, base)
+
+    accepted = compare("accepted", [bundle("old"), bundle("new")])
+    assert accepted["integrity"] == {"a": True, "b": True}, accepted["integrity_problems"]
+    assert _n1b_combine(accepted)[:2] == ("PASS", None)
+
+    broken = {
+        "all_match": [],
+        "one_mismatch": [
+            [bundle("old", other), bundle("new")],
+            [bundle("old"), bundle("new", other)],
+            # 每一筆都要相符，不只登記為 source_commit_build 的元件。
+            [bundle("old"), bundle("new"), bundle("third", other, component="daemon")],
+        ],
+        "duplicate_manifest_path": [
+            [bundle("old"), bundle("old")],
+            [bundle("old"), bundle("new"), bundle("old", component="daemon")],
+        ],
+    }[variant]
+    for index, bundles in enumerate(broken):
+        result = compare(f"broken-{index}", bundles)
+        assert _has_problem(result, "b", problem), (index, result["integrity_problems"])
+        assert result["integrity"] == {"a": True, "b": False}, (index, result["integrity_problems"])
+        assert _n1b_combine(result)[0] == "INFRA_ERROR", index
 
 
 # ---- D-PR1 第 3 輪：比較器自行由 run manifest 讀凍結的處置檔（A/B runner 不直接呼叫 disposition 模組，

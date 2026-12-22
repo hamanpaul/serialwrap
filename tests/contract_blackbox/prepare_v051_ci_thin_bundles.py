@@ -142,6 +142,8 @@ def verify_bundle(bundle: Path, expected_version: str, *, target_dir: Path | Non
         if key.startswith("SERIALWRAP_"):
             probe_env.pop(key, None)
     probe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # Stage 3 ID-6：這裡啟動的是另一個 bundle 的 daemon，只為取版本，不是受測 daemon。只放進 probe 子行程的環境。
+    probe_env["SW_STAGE3_DAEMON_ROLE"] = "auxiliary"
     with tempfile.TemporaryDirectory(prefix="sw-v051-probe-home-") as home:
         probe_env["HOME"] = home
         probe_env["XDG_CONFIG_HOME"] = str(Path(home) / "config")

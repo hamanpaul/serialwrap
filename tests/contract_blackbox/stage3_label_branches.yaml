@@ -1,0 +1,30 @@
+# Stage 3 A 側會執行（處置為 FULL 或 VERDICT_ONLY）的 blackbox 受測節點中，依 CLI label（is_rust()／ab_label()／
+# SERIALWRAP_AB_LABEL／rust_only）分支的白名單（Stage 3 機制設計 r4 §2.③ ID-7）。
+# 守門：tests/test_stage3_ab_contract_scope.py::test_stage3_scope_is_rust_branches_registered。
+#
+# 只登記「分支的確實是 CLI 行為」的案（branches_on: cli）。以 daemon 行為分支的測試必須改用
+# bb_harness.daemon_is_rust()，不能靠登記放行。
+# via：分支所在位置（body 受測函式本體、helper 同模組 helper、fixture、marker）；sites：該位置的分支數。
+schema_version: 1
+branches:
+  - case_id: p7-quiet-reconfirm-attach-during-quiet-zero-tx
+    via: body
+    sites: 1
+    branches_on: cli
+    reason: >-
+      session recover 走 REPROBE 而未恢復時，daemon 回應的各欄位兩側用同一組斷言；只有 CLI 的 exit code 不同
+      （Rust CLI 回 2，Python CLI 回 0）。Stage 3 兩側都是 Rust CLI，都應回 2。
+  - case_id: p7-quiet-reconfirm-attached-bootloader-probe-sets-stuck
+    via: body
+    sites: 1
+    branches_on: cli
+    reason: >-
+      判定 BOOTLOADER_STUCK 後的 session recover：回應內容（action、classification、recommended_action 等）兩側用
+      同一組斷言；只有 CLI 的 exit code 不同（Rust CLI 回 2，Python CLI 回 0）。
+  - case_id: sc34-attach-recover-last-error-field
+    via: body
+    sites: 2
+    branches_on: cli
+    reason: >-
+      兩次 session recover（帳密未解析、nonce 逾時）的回應欄位兩側用同一組斷言；兩處分支都只比 CLI 的 exit code
+      （Rust CLI 回 2，Python CLI 回 0）。

@@ -9402,6 +9402,8 @@ _DEPENDENCY_CALL_LIMITS = {
                                             rounds=(1, 2), sides=("A", "B")),
     "side.suite": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側 suite 執行一次",
                                      rounds=(1, 2), sides=("A", "B"), attempts=(1, 2)),
+    "side.partition_findings": _dependency_limit(2, (1, "A", 1, 3), "s3.md 2026-12-22：身分未通過時分流，正常登記與補登各一次",
+                                                 rounds=(1, 2), sides=("A", "B")),
     "side.verify_identity": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.3：每側身分驗證一次",
                                                rounds=(1, 2), sides=("A", "B")),
     "side.collect_findings": _dependency_limit(2, (1, "A", 1, 3), "設計 §3.3：單側只讀收集最多兩次",
@@ -9461,6 +9463,7 @@ _EXTERNAL_CALL_SITE_POINTS = {
                            "run.timestamp_fallback", "side.timestamp_fallback"),
     "jsonio.dumps_report": ("run.report_dumps",),
     "jsonio.atomic_write_text": ("run.report_atomic_write",),
+    "suites.partition_side_findings": ("side.partition_findings",),
     "suites.release_match_paths": ("side.release_match_paths",),
     "suites.run_side": ("side.suite",),
     "suites.verify_run_identity": ("side.verify_identity",),
@@ -20918,3 +20921,288 @@ def test_r21b_saved_return_violation_cleanup_call_counts_by_position(tmp_path, m
     assert [item for item in _dependency_limit_violations(flags) if item[0] == "side.cleanup"] == []
     if found is not None:
         assert found == [], found
+
+
+# ==== Stage 3 D-PR3 第 3 段：身分違規分級（s3.md 2026-12-22 登記規則表）=================================================
+#
+# 單案級違規（固定前綴＋凍結集合內的案例）只讓該案的來源列未核實；整側級、認不得的字串、或核對沒完成，全部列未核實。
+# 不論哪一種，該側 identity_verified 都是 false、入 INFRA 事件、停後續側別。F-1、F-2（除了直接給字串的兩格）與 F-3
+# 的違規都由替身寫出的證據經真實 ``verify_run_identity`` 產生，不以字串代替。
+
+_WHY_SIDE = "suite artifact identity was not verified"
+_WHY_CASE = "identity of this case was not verified"
+_SCOPE_INVARIANT = "zero_tx_on_reject"
+
+
+def _scope_side(res, label):
+    return next(side for side in res.sides if (side.label, side.round) == (label, 1))
+
+
+def _scope_cases(rows, side_label):
+    return sorted(row["case"] for row in rows if row.get("side") == side_label.lower() and row.get("round") == 1)
+
+
+def _scope_wrong_daemon(env, label):
+    """分類不出實作的一筆受測量測：A 側是 launcher（不是 entry 指向的 runtime），B 側是在安裝目錄外的 launcher。"""
+    if label == "A":
+        return fakes_suites.launcher_row(env.side("A").bundle_dir)
+    return fakes_suites.launcher_row(env.side("B").bundle_dir, in_install=False)
+
+
+def _scope_edit_identity(monkeypatch, label, edit):
+    """suite 回傳後改寫該側的身分列（報告檔不動）；``edit`` 收到各身分列，回傳要保留的（可為改寫後的）列。"""
+    original = suites.run_side
+
+    def edited(m, side, *args, **kwargs):
+        result = original(m, side, *args, **kwargs)
+        if side.label != label:
+            return result
+        rows = edit(list(result.identity["runs"]))
+        identity = {**result.identity, "runs": rows,
+                    "deployed_content": [row["deployed_content"] for row in rows],
+                    "stage3_context": [row["stage3_context"] for row in rows]}
+        return replace(result, identity=identity)
+
+    monkeypatch.setattr(suites, "run_side", edited)
+
+
+def _scope_assert_side_stopped(res, report, label, violations):
+    """不論分級結果：該側 identity_verified 為 false、有 INFRA 事件，而且沒有後續側別。"""
+    side = _scope_side(res, label)
+    assert set(side.identity_violations) == set(violations), side.identity_violations
+    assert side.identity_verified is False
+    events = [event for event in report["events"] if event["point"] == "side.verify_identity"
+              and event["side"] == label and event["verdict"] is not None]
+    assert [(event["verdict"], event["reason_code"], event["stop"]) for event in events] == [
+        ("INFRA_ERROR", "HARNESS_ARTIFACT_MISMATCH", "block_sides")]
+    assert [item.label for item in res.sides] == (["A"] if label == "A" else ["A", "B"])
+
+
+@pytest.mark.parametrize("scenario", ["b_daemon_missing", "b_run_missing", "b_impl_mismatch", "a_daemon_missing"])
+def test_case_scoped_identity_violation_keeps_other_verified_failures(tmp_path, monkeypatch, scenario):
+    """F-1（STAGE3-c520e6f-1）：一案身分未核實，不得讓同側另一案已核實的 FAIL 消失。
+
+    兩案都 FAIL。B 側：身分完整的那一案進 ``product_failures``、最終 FAIL；違規案的 FAIL 只在 ``unverified_failures``。
+    A 側：身分完整的那一案進 ``baseline_failures``，不產生產品 FAIL。
+
+    ``b_run_missing``：真實 adapter 只有在該案沒有 ``l1-results.json`` 時才不產生身分列，那時也不會有 FAIL 來源。為了
+    讓「缺整筆身分列」與「該案有 FAIL」同時成立，這一格在 suite 回傳後去掉該案的身分列；違規字串仍由真實核對產生。
+    """
+    import fakes_suites_blackbox as fb
+
+    label = scenario[0].upper()
+    if scenario == "b_impl_mismatch":
+        env = _env(tmp_path)
+        violating, kept = env.m.case_ids[:2]
+        env.functest.set(violating, side=label, verdict="FAIL", daemon_live=[_scope_wrong_daemon(env, label)])
+        env.functest.set(kept, side=label, verdict="FAIL")
+        violations = [f"daemon implementation mismatch: {violating}"]
+    else:
+        env, blackbox = fb.mixed_ab_env(tmp_path, (fb.PLAIN_BB, fb.SECOND_BB), **ONE_ROUND)
+        violating, kept = fb.PLAIN_BB, fb.SECOND_BB
+        blackbox.set(kept, side=label, outcomes=("failed",))
+        if scenario == "b_run_missing":
+            blackbox.set(violating, side=label, outcomes=("failed",))
+
+            def without_row(rows):
+                kept_rows = [row for row in rows if row["case_id"] != violating]
+                assert len(kept_rows) == len(rows) - 1
+                return kept_rows
+
+            _scope_edit_identity(monkeypatch, label, without_row)
+            violations = [f"run identity missing: {violating}"]
+        else:
+            blackbox.set(violating, side=label, outcomes=("failed",), daemon_rows=())
+            violations = [f"daemon identity missing: {violating}", f"daemon implementation mismatch: {violating}"]
+
+    res = _run(tmp_path, env)
+    report = _report(res)
+    assert _scope_side(res, label).suite.status == "FAIL"
+    if label == "B":
+        assert _scope_side(res, "A").identity_violations == (), "前提：身分全部正確的一側沒有違規"
+        assert _scope_cases(report["product_failures"], "B") == [kept]
+        assert (res.verdict, report["verdict"]) == ("FAIL", "FAIL")
+        assert len(_assert_sources_backed_by_fail_events(report)) == 1
+    else:
+        assert _scope_cases(report["baseline_failures"], "A") == [kept]
+        assert report["product_failures"] == [] and _fail_source_events(report) == []
+        assert report["verdict"] == "INFRA_ERROR"
+    unverified = [row for row in report["unverified_failures"] if row["side"] == label.lower()]
+    assert _scope_cases(unverified, label) == [violating]
+    assert [row["unverified_reason"] for row in unverified] == [_WHY_CASE]
+    _scope_assert_side_stopped(res, report, label, violations)
+
+
+@pytest.mark.parametrize("scenario", ["cli_sha", "release", "context", "tree", "unknown_text", "unknown_case", "mixed"])
+def test_side_wide_identity_violation_unverifies_all(tmp_path, monkeypatch, scenario):
+    """F-2：任何整側級、認不得、案例不在凍結集合的違規，或單案級與整側級並存 → 本側全部列未核實（與現況相同）。
+
+    兩案都 FAIL，違規證據只出現在其中一案；另一案自己的證據完整，仍不得升成產品 FAIL。
+    """
+    env = _env(tmp_path)
+    violating, other = env.m.case_ids[:2]
+    values: dict[str, Any] = {
+        "cli_sha": {"artifact_overrides": {"cli": {"sha256": "0" * 64}}},
+        "release": {"release_manifest_sha256": "f" * 64},
+        "context": {"stage3_context": {"sha256": "0" * 64, "context": {}}},
+        "tree": {"deployed_patch": lambda doc: [doc[end].update(bundle_tree_sha256="0" * 64)
+                                                for end in ("start", "end")] and None},
+        "mixed": {"release_manifest_sha256": "f" * 64, "daemon_live": [_scope_wrong_daemon(env, "B")]},
+    }.get(scenario, {})
+    expected = {
+        "cli_sha": "cli sha256 mismatch",
+        "release": "release manifest mismatch",
+        "context": "run context mismatch",
+        "tree": "deployed tree mismatch",
+        "unknown_text": "synthetic identity mismatch",
+        "unknown_case": "daemon implementation mismatch: case-outside-the-frozen-set",
+        "mixed": "release manifest mismatch",
+    }[scenario]
+    env.functest.set(violating, side="B", verdict="FAIL", **values)
+    env.functest.set(other, side="B", verdict="FAIL")
+    if scenario.startswith("unknown_"):
+        _value_at(monkeypatch, suites, "verify_run_identity", (1, "B", "side.verify_identity", 1),
+                  lambda *_a, **_k: [expected])
+
+    res = _run(tmp_path, env)
+    report = _report(res)
+    violations = _scope_side(res, "B").identity_violations
+    assert expected in violations, violations
+    _scope_assert_side_stopped(res, report, "B", violations)
+    if scenario == "mixed":
+        assert f"daemon implementation mismatch: {violating}" in violations, "單案級違規必須同時存在"
+    assert (report["product_failures"], report["safety_violations"], report["safety_findings"]) == ([], [], [])
+    assert _fail_source_events(report) == [] and report["verdict"] == "INFRA_ERROR"
+    unverified = [row for row in report["unverified_failures"] if row["side"] == "b"]
+    assert _scope_cases(unverified, "B") == sorted([violating, other])
+    assert {row["unverified_reason"] for row in unverified} == {_WHY_SIDE}
+
+
+@pytest.mark.parametrize("scenario", ["verified_case", "violating_case", "no_case"])
+def test_case_scoped_identity_safety_violation(tmp_path, monkeypatch, scenario):
+    """F-3：只有單案級違規時，安全違規依案例登記。
+
+    身分完整案的 token 照常登記成安全 FAIL；違規案的 token、以及沒有案例欄（歸不到任何一案）的 token 只列未核實。
+
+    ``violating_case``：同一案跑兩次，只有第二次的身分列違規。比較器自己也會分類 daemon 量測，兩邊都不認得的 run 只會
+    給未核實來源列、不給 token；所以只改 adapter 交出的身分列、報告檔不動，讓比較器仍交出已核實的 FAIL 與 token。
+    以案例為單位判定：第一次的證據完整，也不得升成產品 FAIL。
+    """
+    env = _env(tmp_path)
+    violating, kept = env.m.case_ids[:2]
+    failed = ((_SCOPE_INVARIANT, "FAIL"),)
+    wrong = [_scope_wrong_daemon(env, "B")]
+    if scenario == "violating_case":
+        env.functest.set(violating, side="B", verdict="FAIL", invariants=failed, runs=2)
+
+        def second_run_wrong(rows):
+            targets = [row for row in rows if row["case_id"] == violating]
+            assert len(targets) == 2
+            return [{**row, "deployed_content": {**row["deployed_content"], "daemon_live": wrong}}
+                    if row is targets[1] else row for row in rows]
+
+        _scope_edit_identity(monkeypatch, "B", second_run_wrong)
+    else:
+        env.functest.set(violating, side="B", daemon_live=wrong)
+    if scenario == "verified_case":
+        env.functest.set(kept, side="B", invariants=failed)
+    tokens = {"verified_case": [f"B:{kept}:{_SCOPE_INVARIANT}"],
+              "violating_case": [f"B:{violating}:{_SCOPE_INVARIANT}"],
+              "no_case": [f"B:{_SCOPE_INVARIANT}", _SCOPE_INVARIANT]}[scenario]
+    if scenario == "no_case":
+        original = ab_diff.collect_side_findings
+
+        def with_unscoped_tokens(*args, **kwargs):
+            found = original(*args, **kwargs)
+            return {**found, "safety_violations": list(tokens)} if kwargs["side"] == "b" else found
+
+        monkeypatch.setattr(ab_diff, "collect_side_findings", with_unscoped_tokens)
+
+    res = _run(tmp_path, env)
+    report = _report(res)
+    rows = [row for row in report["unverified_failures"] if row.get("kind") == "safety_violation"]
+    if scenario == "verified_case":
+        assert report["safety_violations"] == tokens and rows == []
+        assert [row["token"] for row in report["safety_findings"]] == tokens
+        assert len(_assert_sources_backed_by_fail_events(report)) == 1 and report["verdict"] == "FAIL"
+    _scope_assert_side_stopped(res, report, "B", [f"daemon implementation mismatch: {violating}"])
+    if scenario == "verified_case":
+        return
+    assert (report["safety_violations"], report["safety_findings"], report["product_failures"]) == ([], [], [])
+    assert _fail_source_events(report) == [] and report["verdict"] == "INFRA_ERROR"
+    assert [(row["token"], row["status"], row["side"]) for row in rows] == [(t, "unverified", "b") for t in tokens]
+    assert all(row["unverified_reason"] for row in rows)
+    if scenario == "violating_case":
+        failures = [row for row in report["unverified_failures"] if row.get("kind") != "safety_violation"]
+        assert len({row["source_ref"] for row in failures}) == 2, "兩次 run 的 FAIL 都保留成未核實來源"
+        assert {row["case"] for row in failures} == {violating}
+        assert {row["unverified_reason"] for row in [*rows, *failures]} == {_WHY_CASE}
+
+
+def test_case_scoped_identity_backfill_same_rule(tmp_path, monkeypatch):
+    """F-4：登記中斷後的補登與正常登記用同一個判斷，結果相同、同一來源不重複入冊。
+
+    先跑一次不中斷的當基準，再於三個位置各注入一次 K／S：產品 FAIL 入冊前、入冊後，以及未核實列追加時。
+    最後一格讓身分核對自己拋例外（核對沒完成）：違規清單是空的，也不得當成「沒有違規」而升成產品 FAIL。
+    """
+    def scoped_env(root):
+        env = _env(root)
+        violating, kept, safe = env.m.case_ids[:3]
+        failed = ((_SCOPE_INVARIANT, "FAIL"),)
+        env.functest.set(violating, side="B", verdict="FAIL", daemon_live=[_scope_wrong_daemon(env, "B")],
+                         invariants=failed)
+        env.functest.set(kept, side="B", verdict="FAIL")
+        env.functest.set(safe, side="B", invariants=failed)
+        return env, (violating, kept, safe)
+
+    def sources(report):
+        return {key: report[key] for key in ("product_failures", "baseline_failures", "unverified_failures",
+                                             "safety_violations", "safety_findings")}
+
+    root = tmp_path / "normal"
+    env, (violating, kept, safe) = scoped_env(root)
+    normal = _report(_run(root, env))
+    assert _scope_cases(normal["product_failures"], "B") == [kept]
+    assert normal["safety_violations"] == [f"B:{safe}:{_SCOPE_INVARIANT}"]
+    assert {row["case"] for row in normal["unverified_failures"]} == {violating}
+    assert [event["kind"] for event in _assert_sources_backed_by_fail_events(normal)] == ["finding"] * 2
+
+    for kind, position in itertools.product((K, S), ("emit", "emit_after", "unverified")):
+        root = tmp_path / f"{position}-{kind}"
+        env, _cases = scoped_env(root)
+        injected, _type = _differential_exception(kind)
+        with monkeypatch.context() as patch:
+            if position == "unverified":
+                original = ab_runner._append_finding
+                state = {"injected": False}
+
+                def append(target, row):
+                    if row.get("case") == violating and row.get("side") == "b" and not state["injected"]:
+                        state["injected"] = True
+                        raise injected
+                    return original(target, row)
+
+                patch.setattr(ab_runner, "_append_finding", append)
+            else:
+                state = _inject_t6_fault(patch, position, "side.collect_findings", injected, round_number=1,
+                                         side_label="B")
+            with pytest.raises(BaseException) as excinfo:
+                _run(root, env)
+        where = (kind, position)
+        assert excinfo.value is injected and state["injected"], where
+        interrupted = _read_out_report(root)
+        assert sources(interrupted) == sources(normal), where
+        findings = _assert_sources_backed_by_fail_events(interrupted)
+        assert {event["kind"] for event in findings} == (
+            {"finding", "finding_backfill"} if position == "emit_after" else {"finding_backfill"}), where
+        assert interrupted["verdict"] == "FAIL", where
+
+    root = tmp_path / "unfinished"
+    env, _cases = scoped_env(root)
+    _inject_exception_at(monkeypatch, env, "suites.verify_run_identity", RuntimeError(_SECRET_MESSAGE),
+                         round_number=1, side_label="B", attempt_number=1)
+    report = _report(_run(root, env))
+    assert (report["product_failures"], report["safety_violations"]) == ([], [])
+    assert {row["unverified_reason"] for row in report["unverified_failures"]} == {_WHY_SIDE}
+    assert {row["case"] for row in report["unverified_failures"]} == {violating, kept, safe}
+    assert report["verdict"] == "INFRA_ERROR"

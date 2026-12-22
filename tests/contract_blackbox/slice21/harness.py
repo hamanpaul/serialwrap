@@ -20,7 +20,6 @@ stdlib＋pytest＋PyYAML，不得 import sw_core／serialwrap／serialwrapd。
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import inspect
 import json
 import os
@@ -36,6 +35,13 @@ from typing import Any
 from bb_faketarget import FakeTarget
 from bb_harness import CliResult, cli_prefix, daemon_prefix, isolated_env, observed_call, run_cli
 from bb_harness import register_instance_root   # Stage 3 N1a
+from bb_harness import (   # Stage 3 D-PR3（機制設計 r4 ID-4、ID-6）
+    PAIR_MANIFEST_ENV,
+    deployed_content,
+    load_repo_module,
+    record_daemon_identity,
+    resolve_daemon_role,
+)
 
 BY_ID_NAME = "fake-uart0"
 DEVICE_PLACEHOLDER = "__DEVICE_BY_ID__"
@@ -185,69 +191,71 @@ def _expected_exe(prefix: list[str]) -> tuple[str, str | None]:
     return os.path.realpath(first), None
 
 
-PAIR_MANIFEST_ENV = "SW_STAGE3_DAEMON_PAIR_MANIFEST"
+# 共用分類器的 reason → P-11 的失敗原因（粒度與分類器抽出之前相同）。
+_PAIR_REASONS = {
+    "entry_unrecognized": "配對 manifest 的 daemon entry 不是指向 runtime",
+    "measure_error": "無法讀取 daemon 行程的 exe",
+    "not_in_install": "daemon 行程的 exe 不是配對包的 runtime",
+    "image_not_entry": "daemon 行程的 exe 不是配對包的 runtime",
+    "sha_mismatch": "daemon 行程的 exe 位元組與 manifest 的 runtime.sha256 不符",
+    "argv_missing": "無法讀取 daemon 行程的 cmdline",
+    "argv_not_entry": "daemon 行程的 cmdline 不是配對包 manifest 的 entry",
+}
 
 
 def _pair_identity_failure(proc_dir: Path, prefix: list[str], manifest_path: str) -> str | None:
     """P-11：A 配對包（同 CLI＋repo 凍結的 Python daemon）的 daemon 身分規則；回傳受控的失敗原因或 None。
 
-    只看 manifest 宣告的角色（不看 label）：prefix[0] 在該 manifest 目錄的 bin/ 下、daemon 實作為 python、
-    `/proc/<pid>/exe` 等於 runtime 的 realpath 且 SHA256 相符、cmdline[1:] 以 entry[1:] 解析後的 argv 開頭
-    （`.py` 項以 realpath 比較）。訊息不含路徑、exe 或 cmdline。
+    只看 manifest 宣告的角色（不看 label），依序為：manifest 可讀；宣告守門（daemon 實作為 python）；啟動入口守門
+    （prefix[0] 在該 manifest 目錄的 bin/ 下）；行程實測（``live_daemon`` 量測後交共用分類器，結果必須是 python）。
+    前兩道守門的內容分類器都不知道，所以留在這裡。訊息不含路徑、exe 或 cmdline。
     """
     try:
         with open(manifest_path, "rb") as handle:
             manifest = json.loads(handle.read().decode("utf-8"))
         daemon = manifest["components"]["daemon"]
         bundle = os.path.realpath(os.path.dirname(os.path.realpath(manifest_path)))
-        entry = daemon["entry"]
-        runtime = daemon["runtime"]
-        runtime_exe = os.path.realpath(os.path.join(bundle, runtime["path"]))
-        runtime_sha = runtime["sha256"]
         implementation = daemon["implementation"]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        daemon["runtime"]["sha256"]     # 必須有這一欄；值不對由分類器判 SHA 不符
+        if not all(isinstance(value, str) for value in (daemon["entry"][0], daemon["runtime"]["path"])):
+            raise TypeError("manifest field")
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         return "配對 manifest 無法讀取或欄位不完整"
     if implementation != "python":
         return "配對 manifest 的 daemon 實作不是 python"
     if not prefix or not os.path.realpath(prefix[0]).startswith(os.path.join(bundle, "bin") + os.sep):
         return "daemon prefix 不在配對包的 bin/ 下"
-    exe = os.path.realpath(proc_dir / "exe")
-    if exe != runtime_exe:
-        return "daemon 行程的 exe 不是配對包的 runtime"
     try:
-        with open(exe, "rb") as handle:
-            digest = hashlib.sha256(handle.read()).hexdigest()
+        measurement = deployed_content().live_daemon(int(proc_dir.name), Path(bundle), proc_root=proc_dir.parent)
     except OSError:
         return "無法讀取 daemon 行程的 exe"
-    if digest != runtime_sha:
-        return "daemon 行程的 exe 位元組與 manifest 的 runtime.sha256 不符"
-    try:
-        wanted = [os.path.realpath(os.path.join(bundle, item)) if str(item).endswith(".py") else item
-                  for item in entry[1:]]
-        argv = (proc_dir / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
-    except (OSError, TypeError):
-        return "無法讀取 daemon 行程的 cmdline"
-    if argv and argv[-1] == "":
-        argv = argv[:-1]
-    actual = [os.path.realpath(arg) if arg.endswith(".py") else arg for arg in argv[1:1 + len(wanted)]]
-    if actual != wanted:
-        return "daemon 行程的 cmdline 不是配對包 manifest 的 entry"
-    return None
+    classifier = load_repo_module("tools.stage3.daemon_identity", "tools/stage3/daemon_identity.py")
+    classified, reason = classifier.classify(measurement, manifest, bundle)
+    if classified == "python":
+        return None
+    # 分類成 rust 表示行程執行的是 launcher，同樣不是 runtime。
+    return _PAIR_REASONS.get(reason, "daemon 行程的 exe 不是配對包的 runtime")
 
 
-def check_artifact_identity(pid: int, prefix: list[str], *, proc_root: str = "/proc") -> None:
+def check_artifact_identity(
+    pid: int, prefix: list[str], *, proc_root: str = "/proc", role: str = "under_test"
+) -> None:
     """斷言 pid 實際執行的是所選 daemon artifact（防止 Rust 輪靜默跑 Python）。
 
     Linux 讀 `/proc/<pid>/exe`；無 /proc 的平台（Windows）不檢查（LOCAL-WINDOWS-TODO：QueryFullProcessImageName）。
 
     設了環境變數 `SW_STAGE3_DAEMON_PAIR_MANIFEST`（A/B 的 baseline 側由 adapter 設，P-11）時改走 A 配對包規則；
     未設時行為與先前完全相同（P-12，B 側不放寬）。`proc_root` 只供測試注入合成的 /proc 根。
+
+    `role`（ID-6）：A 配對包規則只核對受測 daemon。呼叫端明確宣告 `role="auxiliary"` 的 daemon（例如為探測版本而啟動的
+    另一個 bundle）改套 P-12 的一般規則，仍須是所選 prefix 的 artifact。沒宣告的一律當受測 daemon，不由 prefix 推斷。
     """
+    role = resolve_daemon_role(role)
     proc_dir = Path(proc_root) / str(pid)
     if not proc_dir.is_dir():
         return
     pair_manifest = os.environ.get(PAIR_MANIFEST_ENV)
-    if pair_manifest is not None:
+    if pair_manifest is not None and role != "auxiliary":
         failure = _pair_identity_failure(proc_dir, prefix, pair_manifest)
         if failure is not None:
             import pytest
@@ -415,11 +423,15 @@ def start_daemon(
     reuse_dirs: bool = False,
     ready_timeout: float = 20.0,
     share_tty_with: "Slice21Daemon | None" = None,
+    role: str | None = None,
 ) -> Slice21Daemon:
     """啟動受測 daemon（預設 `daemon_prefix()`）＋COM0 FakeTarget；回傳 `Slice21Daemon`。
 
     `share_tty_with`：與既有 daemon 共用同一 tty（兩個 daemon 搶同一 UART）——沿用其 by-id 目錄與 FakeTarget，
-    不另建 FakeTarget、不改寫其 by-id symlink；本 daemon stop 時不關閉共用的 FakeTarget（rulings/p5.md，P6 SPEC-GAP #1）。"""
+    不另建 FakeTarget、不改寫其 by-id symlink；本 daemon stop 時不關閉共用的 FakeTarget（rulings/p5.md，P6 SPEC-GAP #1）。
+
+    `role`：本 daemon 在測試中的角色（Stage 3 ID-6）；`None` 時取環境變數 `SW_STAGE3_DAEMON_ROLE`，都沒有就是受測 daemon。"""
+    role = resolve_daemon_role(role)
     root = Path(root)
     if not reuse_dirs and root.exists():
         shutil.rmtree(root)
@@ -501,7 +513,8 @@ def start_daemon(
             raise TimeoutError(f"daemon 未在 {ready_timeout}s 內回應 health.ping；stderr 尾段：{d._stderr_tail()!r}")
         time.sleep(0.1)
     try:
-        check_artifact_identity(proc.pid, daemon_cmd)
+        record_daemon_identity(proc.pid, role=role)     # 先留紀錄再核對：核對失敗時仍看得到實際跑的是什麼
+        check_artifact_identity(proc.pid, daemon_cmd, role=role)
     except BaseException:
         d.stop()
         raise

@@ -165,6 +165,7 @@ def _start_windows(root: Path, *, profile_yaml: str, extra_env: dict[str, str] |
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Windows daemon 未就緒；stderr={d._stderr_tail()!r}")
             time.sleep(0.1)
+        harness.record_daemon_identity(proc.pid)     # POSIX 走 harness.start_daemon，已在其中記錄
         harness.check_artifact_identity(proc.pid, daemon_cmd)
         return d
     except BaseException:

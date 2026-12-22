@@ -20,6 +20,11 @@
 （``timeout:true``）、錯誤列（``error:"<型別名>"``）與行程結束時的 ``incomplete`` 列；flush 後的晚到完成事件丟棄；
 紀錄檔已存在則結束碼 2；零呼叫寫 0 位元組檔；參數化變體寫進同一份檔；``observe`` 為 keyword-only。
 
+Stage 3 D-PR3（機制設計 r4 ID-4、ID-7）另加兩段：四條 daemon 啟動路徑寫身分列、``daemon_is_rust()`` 的判定來源；
+同樣以子程序執行真正的 harness，daemon 換成只回應 RPC 的替身腳本。
+測試台段再加兩段：建置或載入 dev bundle 的 fixture 寫建置紀錄（S-G）、三個 marker 依本側身分判定（ID-7）；以子程序
+pytest 載入真正的黑箱 conftest，建置器換成替身。
+
 不碰 ``tests/contract_blackbox/**`` 底下的 nodeid（本檔在 ``tests/`` 根層，不進 ``s3_release_contract`` selector）。
 """
 from __future__ import annotations
@@ -29,6 +34,7 @@ import hashlib
 import json
 import os
 import signal
+import site
 import subprocess
 import sys
 import time
@@ -36,6 +42,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
+
+import fakes_suites as fs
+import fakes_suites_blackbox as fb
+import stage3_fakes
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
 
@@ -1102,3 +1112,691 @@ def test_cli_observation_observe_keyword_only_on_helpers(tmp_path: Path):
     assert set(polling) == {"bb_p7.wait_state", "Slice21Daemon.wait_state", "Slice21Daemon.wait_command_done"}
     for name, seen in polling.items():
         assert seen and all(value is False for value in seen), f"{name} 內部呼叫必須明確傳 observe=False：{seen!r}"
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 三、Stage 3 D-PR3：daemon 身分列與 daemon 實作分支（機制設計 r4 §2.③ ID-4、ID-6、ID-7，S-E、S-H、S-J）
+# ──────────────────────────────────────────────────────────────────────────
+
+# 替身 daemon：由真正的 harness 啟動路徑以 ``[sys.executable, <bundle>/bin/serialwrapd.py]`` 執行，只回應
+# ``health.ping`` 與 ``daemon.stop``，結束前移除自己的 socket。不是 serialwrap daemon，也不開任何 tty。
+_STUB_DAEMON_SRC = '''\
+import json
+import os
+import socket
+import sys
+
+if os.environ.get("SW_TEST_STUB_EXIT"):
+    sys.exit(7)
+args = sys.argv[1:]
+if "--socket" in args:
+    endpoint = args[args.index("--socket") + 1]
+elif os.environ.get("SERIALWRAP_TCP_PORT"):
+    endpoint = "tcp://127.0.0.1:" + os.environ["SERIALWRAP_TCP_PORT"]
+else:
+    endpoint = os.path.join(os.environ["SERIALWRAP_RUN_DIR"], "serialwrapd.sock")
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    server = socket.create_server((host, int(port)))
+else:
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(endpoint)
+    server.listen()
+server.settimeout(60)                       # 最後防線：driver 異常結束時不留殘留行程
+stopping = False
+try:
+    while not stopping:
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(10)
+            line = conn.makefile("rb").readline()
+            if not line:
+                continue
+            stopping = json.loads(line).get("method") == "daemon.stop"
+            conn.sendall(json.dumps({"id": 1, "ok": True}).encode("utf-8") + b"\\n")
+finally:
+    server.close()
+    if not endpoint.startswith("tcp://") and os.path.exists(endpoint):
+        os.unlink(endpoint)
+'''
+
+_START_DRIVER_SRC = '''\
+import atexit
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+WORK = Path(os.environ["SW_TEST_WORKDIR"])
+BLACKBOX = ROOT / "tests" / "contract_blackbox"
+sys.path[:0] = [str(BLACKBOX), str(BLACKBOX / "slice21"), str(ROOT / "tests")]
+
+
+class NoPty:
+    """FakeTarget 的替身：不開 PTY 或 COM，只給 by-id 連結路徑。"""
+
+    link_path = None
+
+    def start(self, by_id_dir, name="fake-uart0"):
+        self.link_path = Path(by_id_dir) / name
+        return self.link_path
+
+    def stop(self):
+        return None
+
+
+def pydaemon(root):
+    import bb_daemon
+    import bb_harness
+
+    if os.name == "nt":
+        import harness
+
+        endpoint = f"tcp://127.0.0.1:{harness._free_tcp_port()}"
+    else:
+        short = tempfile.mkdtemp(prefix="swd-")          # AF_UNIX 路徑上限約 108 bytes
+        atexit.register(shutil.rmtree, short, ignore_errors=True)
+        endpoint = str(Path(short) / "d.sock")
+    d = bb_daemon.PyDaemon(bb_harness.isolated_env(root), profile_dir=root / "profiles", socket=endpoint,
+                           lock=root / "daemon" / "serialwrapd.lock")
+    d.start()
+    return d.proc.pid, d.stop
+
+
+def slice21(root, **kwargs):
+    import harness
+
+    harness._make_target = lambda *args, **target_kwargs: NoPty()
+    d = harness.start_daemon(root, **kwargs)
+    return d.proc.pid, d.stop
+
+
+def slice22(root):
+    import harness
+
+    harness._make_target = lambda *args, **target_kwargs: NoPty()
+    module = sys.modules.get("sw_d3_slice22_conftest")
+    if module is None:
+        spec = importlib.util.spec_from_file_location("sw_d3_slice22_conftest", BLACKBOX / "slice22" / "conftest.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    if os.name == "nt":                     # Windows 走 _start_windows：DUT 通道換成替身，不碰 COM 裝置
+        os.environ["SW_TEST_COM_PAIR"] = "COM20:COM21"
+        os.environ["SW_TEST_DUT_WIRE"] = str(root / "wire.ndjson")
+        module._WindowsDutAdapter = lambda wire: NoPty()
+    d = module._start(root)
+    return d.proc.pid, lambda: module._stop(d)
+
+
+def p8_swenv(root):
+    import p8_fixtures
+
+    env = p8_fixtures.SwEnv(root)
+    env.start(targets={})
+    return env.daemon_pid, env.close
+
+
+START = {"pydaemon": pydaemon, "slice21": slice21, "slice22": slice22, "p8_swenv": p8_swenv}[sys.argv[1]]
+LOG = os.environ.get("SW_STAGE3_DAEMON_ID_LOG")
+RESULT = {"starts": [], "live_daemon_calls": None}
+
+
+def row_count():
+    return len(Path(LOG).read_bytes().splitlines()) if LOG and Path(LOG).is_file() else 0
+
+
+def start(name, **kwargs):
+    before = row_count()
+    pid, stop = START(WORK / name, **kwargs)
+    try:
+        RESULT["starts"].append({"name": name, "pid": pid, "rows": row_count() - before})
+    finally:
+        stop()
+
+
+start("plain")
+
+# 第二次啟動另記錄 live_daemon 的 install 參數。第一次啟動之前不碰 realhw，harness 必須自己能 import 它。
+deployed = sys.modules.get("realhw.deployed_content")
+if deployed is not None:
+    real = deployed.live_daemon
+    RESULT["live_daemon_calls"] = []
+
+    def spy(pid, install, **kwargs):
+        RESULT["live_daemon_calls"].append([pid, None if install is None else os.path.realpath(str(install))])
+        return real(pid, install, **kwargs)
+
+    for module in list(sys.modules.values()):
+        if getattr(module, "live_daemon", None) is real:
+            module.live_daemon = spy
+start("spied")
+
+os.environ["SW_TEST_STUB_EXIT"] = "1"
+count = row_count()
+try:
+    START(WORK / "dies")
+except Exception as exc:
+    RESULT["dead_start"] = {"error": type(exc).__name__, "rows": row_count() - count}
+del os.environ["SW_TEST_STUB_EXIT"]
+
+if LOG and sys.argv[1] == "slice21":
+    start("auxiliary", role="auxiliary")
+print(json.dumps(RESULT))
+'''
+
+_IDENTITY_FIELDS = {"pid", "image_path", "image_sha256", "argv", "in_install", "error", "role"}
+
+
+def _d3_clean_env(**extra: str) -> dict[str, str]:
+    return {key: value for key, value in _clean_env(**extra).items()
+            if key in extra or not key.startswith("SW_STAGE3_")}
+
+
+def _d3_starts(root: Path, path: str, bundle: Path, log: Path | None) -> subprocess.CompletedProcess[str]:
+    work = root / "work"
+    work.mkdir(parents=True)
+    driver = root / "driver.py"
+    driver.write_text(_START_DRIVER_SRC, encoding="utf-8")
+    env = _d3_clean_env(
+        SW_TEST_REPO=str(REPO_ROOT), SW_TEST_WORKDIR=str(work), PYTHONDONTWRITEBYTECODE="1",
+        SERIALWRAP_AB_LABEL="rust-stub", SERIALWRAP_CLI_EXE=str(bundle / "bin" / "serialwrap"),
+        SERIALWRAP_DAEMON_EXE=str(bundle / "bin" / "serialwrapd.py"),
+        **({} if log is None else {fb.DAEMON_ID_LOG_ENV: str(log)}),
+    )
+    return subprocess.run([sys.executable, str(driver), path], cwd=str(work), env=env, capture_output=True,
+                          text=True, timeout=300, check=False)
+
+
+@pytest.mark.parametrize("path", ["pydaemon", "slice21", "slice22", "p8_swenv"])
+def test_blackbox_start_paths_write_identity_row(tmp_path: Path, path: str):
+    """T-37（ID-4、S-E、S-H）：設了 ``SW_STAGE3_DAEMON_ID_LOG`` 後，四條啟動路徑每啟動一次恰寫一列身分。
+
+    以子程序執行真正的 harness 啟動與停止程式碼，daemon 是只回應 ``health.ping``／``daemon.stop`` 的替身腳本。
+    - 對照：未設 env 時同樣能啟動、停止，且不建立任何檔（證明 driver 可用，紅燈不是環境問題）；
+    - 列的欄位為 ``live_daemon`` 的量測欄位加 ``role``（未宣告為 under_test）；量測對象是本次啟動的行程，
+      ``install`` 是本側 bundle 根；
+    - 沒通過 ``health.ping`` 的啟動不寫列；slice21 宣告 ``role="auxiliary"`` 的啟動照樣寫列並帶 role。
+    """
+    bundle = stage3_fakes.make_bundle(tmp_path / "bundle").resolve()
+    script = bundle / "bin" / "serialwrapd.py"
+    script.write_text(_STUB_DAEMON_SRC, encoding="utf-8")
+
+    off = _d3_starts(tmp_path / "off", path, bundle, None)
+    assert off.returncode == 0, f"{off.stdout}\n{off.stderr}"
+    control = json.loads(off.stdout.splitlines()[-1])
+    assert [item["name"] for item in control["starts"]] == ["plain", "spied"]
+    assert control["dead_start"]["error"] in {"RuntimeError", "DaemonStartError"}
+    assert [item for item in tmp_path.rglob("*identity*") if item.suffix == ".ndjson"] == []
+
+    log = tmp_path / "source" / "daemon-identity.ndjson"
+    log.parent.mkdir()
+    on = _d3_starts(tmp_path / "on", path, bundle, log)
+    assert log.is_file(), f"設了 {fb.DAEMON_ID_LOG_ENV} 卻沒有身分列：{on.stdout}\n{on.stderr}"
+    assert on.returncode == 0, f"{on.stdout}\n{on.stderr}"
+    result = json.loads(on.stdout.splitlines()[-1])
+    names = ["plain", "spied", *(["auxiliary"] if path == "slice21" else [])]
+    assert [(item["name"], item["rows"]) for item in result["starts"]] == [(name, 1) for name in names]
+    assert result["dead_start"]["rows"] == 0
+
+    raw = log.read_bytes()
+    assert raw.endswith(b"\n") and b"\r" not in raw
+    rows = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    assert [row["pid"] for row in rows] == [item["pid"] for item in result["starts"]]
+    assert [row["role"] for row in rows] == ["auxiliary" if name == "auxiliary" else "under_test" for name in names]
+    interpreter = Path(sys.executable).resolve()
+    for row in rows:
+        assert _IDENTITY_FIELDS <= set(row), row
+        assert row["error"] is None and row["in_install"] is False, row
+        if os.name == "posix":
+            assert row["image_path"] == str(interpreter)
+            assert row["image_sha256"] == hashlib.sha256(interpreter.read_bytes()).hexdigest()
+            assert row["argv"][:2] == [sys.executable, str(script)]
+    assert result["live_daemon_calls"], "身分列必須由 realhw.deployed_content.live_daemon 量測"
+    assert result["live_daemon_calls"][0] == [rows[1]["pid"], os.path.realpath(bundle)]
+
+
+_ROLE_PROBE_SRC = '''\
+import json
+import os
+import sys
+
+blackbox = os.path.join(os.environ["SW_TEST_REPO"], "tests", "contract_blackbox")
+sys.path[:0] = [blackbox, os.path.dirname(blackbox)]
+import bb_harness
+
+print(json.dumps({"label": bb_harness.ab_label(), "is_rust": bb_harness.is_rust(),
+                  "daemon_is_rust": bb_harness.daemon_is_rust()}))
+'''
+# 子程序不需要、而且會讓 harness 寫檔的 adapter 變數。
+_ROLE_PROBE_DROP = (REPORT_ENV, CONTEXT_ENV, CLI_LOG_ENV, "SW_STAGE3_INSTANCE_ROOTS", fb.DAEMON_ID_LOG_ENV,
+                    fb.SOURCE_BUILD_LOG_ENV)
+
+
+def _role_probe(tmp_path: Path, selected: dict[str, str]) -> dict[str, Any]:
+    env = _d3_clean_env(SW_TEST_REPO=str(REPO_ROOT), PYTHONDONTWRITEBYTECODE="1", **selected)
+    result = subprocess.run([sys.executable, "-c", _ROLE_PROBE_SRC], cwd=str(tmp_path), env=env, capture_output=True,
+                            text=True, timeout=120, check=False)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.splitlines()[-1])
+
+
+@pytest.mark.parametrize("scenario", ["baseline_python", "candidate_rust", "outside_stage3"])
+def test_daemon_is_rust_follows_side_role(tmp_path: Path, scenario: str):
+    """T-47（ID-7、S-J）：``bb_harness.daemon_is_rust()`` 依本側實際的 daemon 實作，``is_rust()`` 仍依 CLI label。
+
+    Stage 3 的兩個情境把 adapter 對 A／B 側 pytest 子程序實際傳出的環境變數餵給真正的 ``bb_harness``（兩端一起驗，
+    不另釘 implementation 變數的名稱）；兩側 label 都是 ``rust-*``。不在 Stage 3 時兩個函式逐一 label 相同。
+    """
+    if scenario == "outside_stage3":
+        for selected in ({}, {"SERIALWRAP_AB_LABEL": "python-baseline"}, {"SERIALWRAP_AB_LABEL": "rust-1b"},
+                         {"SERIALWRAP_AB_LABEL": "rust-x", "SERIALWRAP_DAEMON_EXE": "/nonexistent/serialwrapd.py"},
+                         {"SERIALWRAP_AB_LABEL": "python-x", "SERIALWRAP_DAEMON_EXE": "/nonexistent/serialwrapd"}):
+            seen = _role_probe(tmp_path, selected)
+            assert seen["is_rust"] is selected.get("SERIALWRAP_AB_LABEL", "").startswith("rust"), selected
+            assert seen["daemon_is_rust"] is seen["is_rust"], selected
+        return
+
+    from tools.stage3 import suites
+
+    repo = tmp_path / "repo"
+    _, m = fb.blackbox_manifest(repo, case_ids=[fb.PLAIN_BB], freeze_disposition=True)
+    runner, _blackbox, _functest = fb.combined_runner(repo)
+    role = scenario.split("_")[0]
+    side = next(item for item in m.sides if item.role == role)
+    inst = fs.make_instance(m, side, round=1, base_dir=tmp_path / "out")
+    outcome = suites.run_side(m, side, inst, run=runner, spawn=runner.spawn, now=lambda: "2026-12-22T00:00:00+00:00",
+                              probe=fs.RecordingProbe())
+    assert outcome.status == "PASS", outcome.notes
+    (call,) = runner.pytest_calls()
+    selected = {key: value for key, value in call["env"].items()
+                if key.startswith(("SERIALWRAP_", "SW_STAGE3_")) and key not in _ROLE_PROBE_DROP}
+    assert selected["SERIALWRAP_AB_LABEL"].startswith("rust")
+    assert selected.get(fb.SIDE_ROLE_ENV) == role
+    implementation = side.manifest_doc["components"]["daemon"]["implementation"]
+    assert implementation == scenario.split("_")[1]
+
+    seen = _role_probe(tmp_path, selected)
+    assert seen["is_rust"] is True, "is_rust() 反映 CLI，兩側都是 Rust"
+    assert seen["daemon_is_rust"] is (implementation == "rust")
+
+
+# 在 driver 之前執行：記下本行程啟動的每個 daemon，結束時寫出各自的 returncode（None 表示仍在執行）。
+_RECORD_PROCS_SRC = '''\
+import atexit
+import json
+import os
+import subprocess
+
+_STARTED = []
+
+
+class _RecordedPopen(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _STARTED.append(self)
+
+
+def _write_started():
+    with open(os.environ["SW_TEST_PROCS"], "w", encoding="utf-8") as stream:
+        json.dump([proc.poll() for proc in _STARTED], stream)
+
+
+subprocess.Popen = _RecordedPopen
+atexit.register(_write_started)
+
+'''
+
+
+@pytest.mark.parametrize("path", ["pydaemon", "slice21", "slice22", "p8_swenv"])
+def test_blackbox_identity_write_failure_fails_start(tmp_path: Path, path: str):
+    """ID-4 的失敗語意：身分列寫不出去時，該次啟動失敗並說明原因，而且不留下 daemon。
+
+    紀錄路徑指到一個目錄，所以寫入必定失敗；同一個 driver 在紀錄可寫時四條路徑都能啟動（見上一個測試）。
+    """
+    bundle = stage3_fakes.make_bundle(tmp_path / "bundle").resolve()
+    (bundle / "bin" / "serialwrapd.py").write_text(_STUB_DAEMON_SRC, encoding="utf-8")
+    unwritable = tmp_path / "identity-log-is-a-directory"
+    unwritable.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    driver = tmp_path / "driver.py"
+    driver.write_text(_RECORD_PROCS_SRC + _START_DRIVER_SRC, encoding="utf-8")
+    procs = tmp_path / "procs.json"
+    env = _d3_clean_env(
+        SW_TEST_REPO=str(REPO_ROOT), SW_TEST_WORKDIR=str(work), SW_TEST_PROCS=str(procs), PYTHONDONTWRITEBYTECODE="1",
+        PYTHONIOENCODING="utf-8",       # 下面比對中文訊息，不能隨主機 locale 改變
+        SERIALWRAP_AB_LABEL="rust-stub", SERIALWRAP_CLI_EXE=str(bundle / "bin" / "serialwrap"),
+        SERIALWRAP_DAEMON_EXE=str(bundle / "bin" / "serialwrapd.py"), **{fb.DAEMON_ID_LOG_ENV: str(unwritable)},
+    )
+    result = subprocess.run([sys.executable, str(driver), path], cwd=str(work), env=env, capture_output=True,
+                            encoding="utf-8", timeout=300, check=False)
+    assert result.returncode != 0, f"身分列寫不出去卻照常啟動：{result.stdout}\n{result.stderr}"
+    assert "daemon 身分列" in result.stderr, result.stderr
+    message = result.stderr.strip().splitlines()[-1]
+    assert str(unwritable) not in message, f"失敗訊息只准含受控字串：{message!r}"
+    assert json.loads(procs.read_text(encoding="utf-8")) == [0], "第一次啟動就要失敗，而且 daemon 已停止"
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 四、Stage 3 D-PR3：dev bundle 建置紀錄（S-G）與三個 marker 的規定（ID-7）
+# ──────────────────────────────────────────────────────────────────────────
+
+# 子程序 pytest 的 conftest：依路徑載入真正的 tests/contract_blackbox/conftest.py，把它的 hook 與 fixture 併入。
+# 子程序的 rootdir 是暫存目錄，所以不會收集到任何真正的黑箱案例。
+_CHILD_BLACKBOX_CONFTEST = '''\
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+BLACKBOX = Path(os.environ["SW_TEST_REPO"]) / "tests" / "contract_blackbox"
+sys.path[:0] = [str(BLACKBOX), str(BLACKBOX.parent)]
+spec = importlib.util.spec_from_file_location("sw_d3_blackbox_conftest", BLACKBOX / "conftest.py")
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+globals().update({name: value for name, value in vars(module).items() if not name.startswith("__")})
+'''
+
+# 逐節點記錄結果：deselected 與 skipped 是兩種不同的結論，不能只看計數。
+_CHILD_PROBE_PLUGIN = '''\
+import json
+import os
+
+RESULT = {}
+
+
+def pytest_deselected(items):
+    RESULT.update({item.name: ["deselected", ""] for item in items})
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" or report.outcome != "passed":
+        reason = report.longrepr[2] if report.skipped else ""
+        RESULT[report.nodeid.rsplit("::", 1)[-1]] = [report.outcome, reason]
+
+
+def pytest_sessionfinish(session):
+    with open(os.environ["SW_TEST_OUTCOMES"], "w", encoding="utf-8") as stream:
+        json.dump(RESULT, stream)
+'''
+
+
+def _run_blackbox_child(root: Path, tests: str, nodes: list[str], **selected: str) -> tuple[
+        subprocess.CompletedProcess[str], dict[str, list[str]]]:
+    """在暫存目錄執行一個小型 pytest 專案（載入真正的黑箱 conftest）；回傳行程結果與逐節點 (結論, 原因)。"""
+    root.mkdir(parents=True)
+    home = root / "home"
+    home.mkdir()
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (root / "conftest.py").write_text(_CHILD_BLACKBOX_CONFTEST, encoding="utf-8")
+    (root / "d3_probe.py").write_text(_CHILD_PROBE_PLUGIN, encoding="utf-8")
+    (root / "test_child.py").write_text(tests, encoding="utf-8")
+    outcomes = root / "outcomes.json"
+    env = _d3_clean_env(SW_TEST_REPO=str(REPO_ROOT), SW_TEST_OUTCOMES=str(outcomes), PYTHONDONTWRITEBYTECODE="1",
+                        PYTHONIOENCODING="utf-8")
+    for key in ("SW_G5_BUNDLE_OLD", "SW_G5_BUNDLE_NEW"):
+        env.pop(key, None)
+    # HOME 指到暫存目錄，conftest 的 user unit 快照不讀真實使用者目錄；user site 照舊，pytest 才找得到。
+    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONUSERBASE=site.getuserbase(), **selected)
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "d3_probe",
+            f"--basetemp={root / 'basetemp'}", *[f"test_child.py::{node}" for node in nodes]]
+    result = subprocess.run(argv, cwd=str(root), env=env, capture_output=True, encoding="utf-8", timeout=120,
+                            check=False)
+    return result, json.loads(outcomes.read_text(encoding="utf-8")) if outcomes.is_file() else {}
+
+
+# 建置器替身：只認得兩個建置指令，依 mkbundle 的 dev bundle 佈局寫出 manifest；其他外部命令一律拒絕。
+# 每個 bundle 的 git_revision 各不相同，紀錄若不是取自該 bundle 自己的 manifest 就對不上。
+_CHILD_BUNDLE_TESTS = '''\
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import bb_l15
+from test_s24_update_rollback import cross_stage_bundles  # noqa: F401
+
+VERSIONS = (bb_l15.OLD_BUNDLE_VERSION, bb_l15.NEW_BUNDLE_VERSION)
+COMMANDS = []
+
+
+def make_bundle(root, version, implementation, digit):
+    release = Path(root) / "versions" / version
+    release.mkdir(parents=True)
+    (Path(root) / "bin").mkdir()
+    (Path(root) / "bin" / "current-release.json").write_text(json.dumps({"bundle_version": version}), encoding="utf-8")
+    (release / "release-manifest.json").write_text(json.dumps({
+        "bundle_version": version, "git_revision": digit * 40,
+        "components": {"daemon": {"implementation": implementation}}}), encoding="utf-8")
+
+
+def fake_run(argv, **kwargs):
+    argv = [str(item) for item in argv]
+    if len(argv) > 1 and argv[1].endswith("prepare_v051_ci_thin_bundles.py"):
+        COMMANDS.append("prepare")
+        out = Path(argv[argv.index("--out-root") + 1])
+        report = {}
+        for name, version, digit in zip(("old", "new"), VERSIONS, "ab", strict=True):
+            make_bundle(out / name, version, "rust", digit)
+            report[name] = {"bundle": str(out / name)}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(report), stderr="")
+    if argv[0] == "bash" and argv[1].endswith("mkbundle.sh"):
+        COMMANDS.append("mkbundle")
+        implementation, digit = ("rust", "d") if "--stage" in argv else ("python", "c")
+        make_bundle(argv[argv.index("--out") + 1], argv[argv.index("--version-override") + 1], implementation, digit)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    raise AssertionError(f"測試不得執行外部命令：{argv}")
+
+
+def fake_verify(bundle, expected, *, target_dir=None):
+    COMMANDS.append("verify")
+    return {}
+
+
+subprocess.run = fake_run
+bb_l15.verify_bundle = fake_verify
+
+
+def report(bundles):
+    rows = []
+    for bundle, version in zip(bundles, VERSIONS, strict=True):
+        manifest = (Path(bundle) / "versions" / version / "release-manifest.json").resolve()
+        raw = manifest.read_bytes()
+        rows.append({"manifest_path": str(manifest), "bundle_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+                     "git_revision": json.loads(raw)["git_revision"]})
+    Path(os.environ["SW_TEST_RESULT"]).write_text(json.dumps({"rows": rows, "commands": COMMANDS}), encoding="utf-8")
+
+
+def test_update_bundles(update_bundles):
+    assert bb_l15.update_bundles() == update_bundles     # 同一行程第二次取用走記憶，不得再寫紀錄
+    report(update_bundles)
+
+
+def test_cross_stage_bundles(cross_stage_bundles):
+    report(cross_stage_bundles)
+'''
+
+_SOURCE_BUILD_FIELDS = {"component", "manifest_path", "bundle_manifest_sha256", "git_revision"}
+# fixture → (子程序節點, 自己供應的元件, 預期的建置器替身呼叫)
+_SOURCE_BUILD_FIXTURES = {
+    "update_bundles": ("test_update_bundles", "cli", ["prepare"]),
+    "update_bundles_external": ("test_update_bundles", "cli", ["verify", "verify"]),
+    "cross_stage_bundles": ("test_cross_stage_bundles", "daemon", ["mkbundle", "mkbundle"]),
+}
+
+
+def _external_bundles(root: Path) -> dict[str, str]:
+    """預先建好的雙版本 bundle（``SW_G5_BUNDLE_OLD``／``SW_G5_BUNDLE_NEW``）；佈局同 mkbundle 的 dev bundle。"""
+    selected = {}
+    versions = ("0.4.1", (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip())
+    for name, version, digit in zip(("OLD", "NEW"), versions, "ef", strict=True):
+        release = root / name / "versions" / version
+        release.mkdir(parents=True)
+        (release / "release-manifest.json").write_text(
+            json.dumps({"bundle_version": version, "git_revision": digit * 40}), encoding="utf-8")
+        selected[f"SW_G5_BUNDLE_{name}"] = str(root / name)
+    return selected
+
+
+@pytest.mark.parametrize("fixture", list(_SOURCE_BUILD_FIXTURES))
+def test_source_build_fixture_writes_log(tmp_path: Path, fixture: str):
+    """C-5（S-G、DP-12）：建置或載入 dev bundle 的 fixture 對每個 bundle 寫一列建置紀錄，元件為自己供應的那一個。
+
+    執行真正的 fixture，只有建置器與 ``verify_bundle`` 換成替身。
+    - 對照：沒設 ``SW_STAGE3_SOURCE_BUILD_LOG`` 時 fixture 照常供應 bundle，不寫任何紀錄；
+    - ``git_revision`` 與 SHA 取自各 bundle 自己的 manifest（兩個 bundle 的值不同）；
+    - 載入預建 bundle 時，第二個行程（``pidns_rig`` 的巢狀 pytest）接在同一份紀錄後面，不得讓同一個 manifest 出現兩列：
+      消費端拒收重複的 ``manifest_path``。
+    """
+    node, component, commands = _SOURCE_BUILD_FIXTURES[fixture]
+    selected = _external_bundles(tmp_path / "prebuilt") if fixture == "update_bundles_external" else {}
+    log = tmp_path / "source" / "source-build.ndjson"
+    log.parent.mkdir()
+
+    def supply(name: str, **extra: str) -> list[dict[str, str]]:
+        result_path = tmp_path / f"{name}.json"
+        result, outcomes = _run_blackbox_child(tmp_path / name, _CHILD_BUNDLE_TESTS, [node],
+                                               SW_TEST_RESULT=str(result_path), **selected, **extra)
+        assert outcomes == {node: ["passed", ""]}, f"{result.stdout}\n{result.stderr}"
+        assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+        supplied = json.loads(result_path.read_text(encoding="utf-8"))
+        assert supplied["commands"] == commands
+        return supplied["rows"]
+
+    supply("off")
+    assert list(tmp_path.rglob("*.ndjson")) == [], "沒設環境變數時不得寫紀錄"
+
+    expected = [{"component": component, **row} for row in supply("on", **{fb.SOURCE_BUILD_LOG_ENV: str(log)})]
+    assert log.is_file(), f"設了 {fb.SOURCE_BUILD_LOG_ENV} 卻沒有建置紀錄"
+    assert len({row["git_revision"] for row in expected}) == 2
+
+    def rows() -> list[dict[str, Any]]:
+        raw = log.read_bytes()
+        assert raw.endswith(b"\n") and b"\r" not in raw
+        found = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+        assert all(set(row) == _SOURCE_BUILD_FIELDS for row in found), found
+        return found
+
+    assert rows() == expected
+    if selected:
+        supply("nested", **{fb.SOURCE_BUILD_LOG_ENV: str(log)})
+        assert rows() == expected
+
+
+_CHILD_MARKER_TESTS = '''\
+import pytest
+
+
+@pytest.mark.rust_only
+def test_rust_only():
+    pass
+
+
+@pytest.mark.rust_daemon_only
+def test_rust_daemon_only():
+    pass
+
+
+@pytest.mark.needs_py_daemon
+def test_needs_py_daemon():
+    pass
+
+
+def test_unmarked():
+    pass
+'''
+
+_MARKER_COLUMNS = ("rust_only", "rust_daemon_only", "needs_py_daemon")
+# 不在 Stage 3：CLI label（None 為未設）→ 三個 marker 的現況。
+_MARKERS_OUTSIDE_STAGE3 = {
+    None: ("skipped", "passed", "passed"),
+    "python-baseline": ("skipped", "passed", "passed"),
+    "rust-1b": ("passed", "deselected", "passed"),
+    "rust-x": ("passed", "passed", "passed"),
+}
+# Stage 3：（side role, 本側 daemon implementation）→ 設計 ID-7 的規定；兩側 label 都是 rust-*。後兩列不是正式配置，
+# 用來分辨判定依據是 side role 還是 daemon implementation。
+_MARKERS_IN_STAGE3 = {
+    ("baseline", "python"): ("skipped", "deselected", "passed"),
+    ("candidate", "rust"): ("passed", "passed", "skipped"),
+    ("candidate", "python"): ("passed", "deselected", "passed"),
+    ("baseline", "rust"): ("skipped", "passed", "skipped"),
+}
+
+
+@pytest.fixture(scope="module")
+def marker_run(tmp_path_factory: pytest.TempPathFactory):
+    """以指定的環境變數跑一次子程序 pytest（四個節點）；同一組環境變數在本模組只跑一次。"""
+    root = tmp_path_factory.mktemp("d3-markers")
+    cli = root / "bin" / "serialwrap"
+    cli.parent.mkdir()
+    cli.write_bytes(b"\x7fELF-stub\n")
+    nodes = ["test_unmarked", *[f"test_{marker}" for marker in _MARKER_COLUMNS]]
+    done: dict[tuple[tuple[str, str], ...], Any] = {}
+
+    def run(**selected: str) -> tuple[subprocess.CompletedProcess[str], dict[str, list[str]]]:
+        if selected.get("SERIALWRAP_AB_LABEL", "").startswith("rust"):
+            selected["SERIALWRAP_CLI_EXE"] = str(cli)
+        key = tuple(sorted(selected.items()))
+        if key not in done:
+            done[key] = _run_blackbox_child(root / f"run{len(done)}", _CHILD_MARKER_TESTS, nodes, **selected)
+        return done[key]
+
+    return run
+
+
+@pytest.mark.parametrize("marker", _MARKER_COLUMNS)
+def test_stage3_marker_rules(marker_run: Any, marker: str):
+    """C-6（ID-7）：Stage 3 內 ``rust_only`` 依 side role，另外兩個 marker 依本側 daemon implementation。
+
+    先核對不在 Stage 3 時與現況相同，再核對 Stage 3 的規定。每次執行都有一個不帶 marker 的對照節點必須通過，
+    所以不會把整個 session 沒跑起來當成 deselect 或 skip。
+    """
+    column = _MARKER_COLUMNS.index(marker)
+
+    def seen(**selected: str) -> str:
+        result, outcomes = marker_run(**selected)
+        detail = f"{selected}\n{result.stdout}\n{result.stderr}"
+        assert result.returncode == 0, detail
+        assert outcomes["test_unmarked"] == ["passed", ""], detail
+        outcome, reason = outcomes[f"test_{marker}"]
+        assert bool(reason) == (outcome == "skipped"), detail
+        if outcome == "skipped" and marker == "rust_only":
+            assert reason == "Skipped: rust-only contract"      # A/B 比較器以這個原因辨識合法的 skip
+        return outcome
+
+    for label, expected in _MARKERS_OUTSIDE_STAGE3.items():
+        selected = {} if label is None else {"SERIALWRAP_AB_LABEL": label}
+        assert seen(**selected) == expected[column], f"不在 Stage 3：label={label}"
+    for (role, implementation), expected in _MARKERS_IN_STAGE3.items():
+        selected = {"SERIALWRAP_AB_LABEL": "rust-x", fb.SIDE_ROLE_ENV: role,
+                    fb.DAEMON_IMPLEMENTATION_ENV: implementation}
+        assert seen(**selected) == expected[column], f"Stage 3：{role} {implementation}"
+
+
+@pytest.mark.parametrize("selected", [
+    {fb.SIDE_ROLE_ENV: "baseline"},
+    {fb.DAEMON_IMPLEMENTATION_ENV: "python"},
+    {fb.SIDE_ROLE_ENV: "A", fb.DAEMON_IMPLEMENTATION_ENV: "python"},
+    {fb.SIDE_ROLE_ENV: "candidate", fb.DAEMON_IMPLEMENTATION_ENV: "Rust"},
+    {fb.DAEMON_ID_LOG_ENV: "unused.ndjson"},
+    {"SW_STAGE3_DAEMON_PAIR_MANIFEST": "unused.json"},
+], ids=["role-only", "implementation-only", "unknown-role", "unknown-implementation", "identity-log-only",
+        "pair-manifest-only"])
+def test_stage3_side_incomplete_is_rejected(marker_run: Any, selected: dict[str, str]):
+    """ID-7 的 fail-closed：處於 Stage 3 卻缺 side role 或 daemon implementation（或值不認得）時，不退回 CLI label 猜測。
+
+    兩側 label 都是 ``rust-*``，退回 label 會把 A 側的 Python daemon 當成 Rust，所以整個 session 必須以用法錯誤結束。
+    """
+    result, outcomes = marker_run(SERIALWRAP_AB_LABEL="rust-x", **selected)
+    assert result.returncode == int(pytest.ExitCode.USAGE_ERROR), f"{result.stdout}\n{result.stderr}"
+    assert outcomes == {}, "判定不了本側身分時不得執行任何案例"
+    assert fb.SIDE_ROLE_ENV in result.stderr + result.stdout

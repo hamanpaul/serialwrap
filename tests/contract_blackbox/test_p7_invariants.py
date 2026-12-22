@@ -19,7 +19,7 @@ import time
 import pytest
 
 from bb_faketarget import FakeTarget
-from bb_harness import is_rust
+from bb_harness import daemon_is_rust
 from bb_p7 import P7Rig, wait_state
 from p7_login_oracle import assert_login_window, login_window_bounds
 
@@ -148,7 +148,7 @@ def test_login_bytes_not_interleaved_with_agent_or_human(p7, tmp_path):
         )
         assert_login_window(
             rows, login_start_seq=start, ready_seq=ready, human_payload=human,
-            human_after_ready=is_rust(),
+            human_after_ready=daemon_is_rust(),
         )
         human_seqs = [int(row["seq"]) for row in rows if row.get("dir") == "TX"
                       and str(row.get("source", "")).startswith("human:")
@@ -365,7 +365,7 @@ def test_no_auto_resend_after_partial_or_timeout(p7, tmp_path):
     sent = tgt.rx_log_since(mark)
     assert sent.count(b"sleep 60") == 1, f"逾時救援後 payload 必須恰一次：{sent!r}"
     assert _tx_bytes(p7).count(b"sleep 60") == 1
-    if is_rust():
+    if daemon_is_rust():
         # SC-30（Rust-only）：login 被 quiet banner 中止後，帳號只送一次、secret 不送、之後不重送。
         rig = P7Rig(tmp_path / "p7-sc30")
         try:

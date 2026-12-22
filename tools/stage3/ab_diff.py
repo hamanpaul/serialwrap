@@ -176,6 +176,8 @@ _NOT_APPLICABLE_RECORD_KEYS = _disposition.NA_RECORD_KEYS
 _NOT_APPLICABLE_MARKER_KEYS = _disposition.NA_MARKER_KEYS
 # DP-12：S-G 的 dev bundle 建置紀錄（生產端屬 D-PR3）。
 _SOURCE_BUILD_RELATIVE = "source/source-build.json"
+# ID-4：contract-blackbox 每次啟動 daemon 寫的身分列；DP-10 反向守門用它判斷不執行的（側, 案）其實跑過。
+_DAEMON_IDENTITY_RELATIVE = "source/daemon-identity.ndjson"
 _SOURCE_BUILD_SCHEMA = "stage3-source-build.v1"
 _GIT_REVISION_RE = re.compile(r"[0-9a-f]{40}")
 _DIFF_MODES = frozenset({"ab", "bb"})
@@ -307,6 +309,8 @@ class _Run:
     # 這種 run 不走一般載入，是否合法由 diff_l15 依處置表判定。
     na_record: dict[str, Any] | None = None
     na_entries: tuple[str, ...] = ()
+    # NA 紀錄所在的 run 目錄另有 daemon 身分列（ID-4）：引擎其實跑過這一案（DP-10）。
+    na_daemon_identity: bool = False
     # V-1／V-2、DP-8：本 run 是否以 verdict-only 載入（VO 案與 NA_A 的 B 側），以及是否帶任何 CLI 觀測。
     verdict_only: bool = False
     observations_present: bool = False
@@ -2156,6 +2160,20 @@ def _not_applicable_document(path: Path) -> dict[str, Any] | None:
     return None
 
 
+def _has_daemon_identity_rows(path: Path) -> bool:
+    """run 目錄內的 daemon 身分檔（ID-4）是否有任何一列。
+
+    只看有沒有內容，不解析：壞掉的列一樣證明 daemon 啟動過。檔案存在卻讀不到時視為有列（fail closed）。
+    """
+    identity = path / Path(*PurePosixPath(_DAEMON_IDENTITY_RELATIVE).parts)
+    if not identity.is_symlink() and not identity.exists():
+        return False
+    try:
+        return bool(_read_bytes(identity).strip())
+    except OSError:
+        return True
+
+
 def _load_run(case_id: str, path: Path, report_root: Path, *, verdict_only: bool = False) -> _Run:
     runner = _runner_for_path(path)
     run = _Run(case_id=case_id, runner=runner, path=path, report_root=report_root)
@@ -2165,6 +2183,7 @@ def _load_run(case_id: str, path: Path, report_root: Path, *, verdict_only: bool
             # DP-6：NA 紀錄不分 runner（含 bridge），不走一般載入；形狀與處置由 diff_l15 判定。
             run.na_record = na_document
             run.na_entries = tuple(sorted(entry.name for entry in path.iterdir()))
+            run.na_daemon_identity = _has_daemon_identity_rows(path)
             return run
         if runner == "bridge":
             _load_bridge_run(run, verdict_only=verdict_only)
@@ -4122,7 +4141,8 @@ def _classify_side(
 ) -> tuple[dict[str, str], dict[str, list[_Run]]]:
     """DP-6、DP-10、EL-6：依本段處置判定一側的 run；回傳（被接受的 NA 紀錄 ``{case: 處置碼}``, 計入的 run）。
 
-    - 處置規定本側不跑（``na``）的案出現已執行結果 → ``disposition violated: <side> <case> executed``，該結果不計入；
+    - 處置規定本側不跑（``na``）的案出現已執行結果，或 NA 紀錄的 run 目錄另有 daemon 身分列（ID-4）
+      → ``disposition violated: <side> <case> executed``，該結果不計入；
     - 處置規定本側不跑的案，NA 紀錄不合法 → ``not-applicable record invalid: <case>``；
     - 交給引擎的案（或本次不要求的案）出現 NA 紀錄 → ``unlisted not-applicable: <side> <case>``；
     - 屬於其他地點的案在本段出現任何證據 → ``execution location mismatch: <side> <case> registered <地點>``，不計入；
@@ -4144,8 +4164,9 @@ def _classify_side(
             continue
         if kind == _KIND_NA:
             code = na_codes[case_id]
-            if executed:
-                # DP-10 反向守門：處置規定不跑的（側, 案）出現執行證據，不計入。
+            started = any(run.na_daemon_identity for run in na_runs)
+            if executed or started:
+                # DP-10 反向守門：處置規定不跑的（側, 案）出現執行證據（引擎結果或 daemon 身分列），不計入。
                 _add_problem(problems, f"disposition violated: {side} {case_id} executed")
             if na_runs and not all(
                 disposition_sha256 is not None
@@ -4153,7 +4174,7 @@ def _classify_side(
                 for run in na_runs
             ):
                 _add_problem(problems, f"not-applicable record invalid: {case_id}")
-            elif na_runs and not executed:
+            elif na_runs and not executed and not started:
                 accepted[case_id] = code
             continue
         if na_runs:
@@ -4184,10 +4205,13 @@ def _b_release_revision(runs_b: Mapping[str, Sequence[_Run]]) -> str | None:
 
 
 def _source_build_problem(run: _Run, components: Sequence[str], b_revision: str | None) -> bool:
-    """DP-12：受測元件為 ``source_commit_build`` 的 run，``source/source-build.json`` 中各元件所屬 dev bundle 的
-    ``git_revision`` 必須等於 **B** 側已核實 release manifest 的 ``git_revision``（``b_revision``；兩側都與 B 比，
-    不是與本側自己的 manifest 比）。B 側沒有已核實的 revision、本 run 未核實自己的 release manifest、缺檔、
-    未核實或形狀不符 → 回傳 True。
+    """DP-12：受測元件為 ``source_commit_build`` 的 run，``source/source-build.json`` 中**每一筆** dev bundle 的
+    ``git_revision`` 都必須等於 **B** 側已核實 release manifest 的 ``git_revision``（``b_revision``；兩側都與 B 比，
+    不是與本側自己的 manifest 比）。
+
+    同一元件可有多筆（``update_bundles`` 產生新舊兩個 bundle；編排者 2026-12-22 裁定），每個登記的元件至少要有一筆；
+    ``manifest_path`` 不得重複。B 側沒有已核實的 revision、本 run 未核實自己的 release manifest、缺檔、未核實、
+    任一筆不符或形狀不符 → 回傳 True。
     """
     if _SOURCE_BUILD_RELATIVE not in run.verified_sources or run.release_manifest is None:
         return True
@@ -4203,22 +4227,22 @@ def _source_build_problem(run: _Run, components: Sequence[str], b_revision: str 
     bundles = document.get("bundles")
     if document.get("schema_version") != _SOURCE_BUILD_SCHEMA or not isinstance(bundles, list) or not bundles:
         return True
-    by_component: dict[str, Mapping[str, Any]] = {}
+    recorded: set[str] = set()
+    manifest_paths: set[str] = set()
     for bundle in bundles:
         if (
             not isinstance(bundle, Mapping)
             or set(bundle) != {"component", "manifest_path", "bundle_manifest_sha256", "git_revision"}
             or bundle.get("component") not in _disposition.ARTIFACT_COMPONENTS
-            or bundle.get("component") in by_component
             or not _nonempty_string(bundle.get("manifest_path"))
+            or bundle["manifest_path"] in manifest_paths
             or not _valid_sha256(bundle.get("bundle_manifest_sha256"))
+            or bundle.get("git_revision") != revision
         ):
             return True
-        by_component[bundle["component"]] = bundle
-    return any(
-        component not in by_component or by_component[component].get("git_revision") != revision
-        for component in components
-    )
+        recorded.add(bundle["component"])
+        manifest_paths.add(bundle["manifest_path"])
+    return any(component not in recorded for component in components)
 
 
 def _mono_format_findings(

@@ -13,7 +13,8 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from types import ModuleType
+from typing import Any, Iterable, Mapping, NoReturn, Sequence
 
 NL: bytes = b"\r\n" if os.name == "nt" else b"\n"
 
@@ -126,6 +127,173 @@ def ab_label() -> str:
 
 def is_rust() -> bool:
     return ab_label().startswith("rust")
+
+
+# Stage 3 兩側身分（機制設計 r4 §2.③ ID-4、ID-6、ID-7）。變數都由 A/B adapter 設定；一個都沒設時，本節函式不做任何事。
+SIDE_ROLE_ENV = "SW_STAGE3_SIDE_ROLE"
+DAEMON_IMPLEMENTATION_ENV = "SW_STAGE3_DAEMON_IMPLEMENTATION"
+PAIR_MANIFEST_ENV = "SW_STAGE3_DAEMON_PAIR_MANIFEST"
+DAEMON_ID_LOG_ENV = "SW_STAGE3_DAEMON_ID_LOG"
+SOURCE_BUILD_LOG_ENV = "SW_STAGE3_SOURCE_BUILD_LOG"
+DAEMON_ROLE_ENV = "SW_STAGE3_DAEMON_ROLE"
+SIDE_ROLES = ("baseline", "candidate")
+DAEMON_IMPLEMENTATIONS = ("python", "rust")
+DAEMON_ROLES = ("under_test", "auxiliary")
+
+
+def stage3_side() -> tuple[str, str] | None:
+    """本側的 ``(side role, daemon implementation)``；不在 Stage 3 時回 ``None``。
+
+    兩側的 CLI 都是 Rust、label 都是 ``rust-*``，所以身分只能取自 adapter 傳入的變數。只要有任何一個 daemon 身分
+    變數存在，就視為在 Stage 3：這時 side role 或 implementation 缺漏、值不認得，一律拋 ``ValueError``，
+    不退回 label 猜測（否則 A 側的 Python daemon 會被當成 Rust）。
+    """
+    names = (SIDE_ROLE_ENV, DAEMON_IMPLEMENTATION_ENV, PAIR_MANIFEST_ENV, DAEMON_ID_LOG_ENV)
+    if not any(name in os.environ for name in names):
+        return None
+    role = os.environ.get(SIDE_ROLE_ENV)
+    implementation = os.environ.get(DAEMON_IMPLEMENTATION_ENV)
+    if role not in SIDE_ROLES or implementation not in DAEMON_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Stage 3 本側身分不完整：{SIDE_ROLE_ENV} 必須是 {'／'.join(SIDE_ROLES)}，"
+            f"{DAEMON_IMPLEMENTATION_ENV} 必須是 {'／'.join(DAEMON_IMPLEMENTATIONS)}"
+        )
+    return role, implementation
+
+
+def daemon_is_rust() -> bool:
+    """受測 daemon 是否為 Rust 實作（ID-7）。以 daemon 行為分支的測試用這個；CLI 行為（例如 rc）用 ``is_rust()``。
+
+    Stage 3 依 adapter 傳入的本側 daemon implementation；不在 Stage 3 時與 ``is_rust()`` 相同。
+    """
+    side = stage3_side()
+    return is_rust() if side is None else side[1] == "rust"
+
+
+def load_repo_module(name: str, relative: str) -> ModuleType:
+    """依路徑載入 repo 內的共用模組並以正式名稱登記，同一行程只有一份（已 import 過就直接沿用）。
+
+    不用一般 import：黑箱可獨立執行（repo 根不在 ``sys.path``），而且 import 套件會一併執行凍結清單以外的
+    ``__init__``。
+    """
+    import importlib.util
+
+    module = sys.modules.get(name)
+    if module is not None:
+        return module
+    spec = importlib.util.spec_from_file_location(name, repo_root() / relative)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {relative}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    package, _, attribute = name.rpartition(".")
+    if package in sys.modules:
+        setattr(sys.modules[package], attribute, module)
+    return module
+
+
+def deployed_content() -> ModuleType:
+    """與 ``tests/resource_report_plugin.py`` 共用的已部署內容量測模組。"""
+    return load_repo_module("realhw.deployed_content", "realhw/deployed_content.py")
+
+
+def resolve_daemon_role(role: str | None = None) -> str:
+    """daemon 在本次測試中的角色（ID-6）：``under_test``（預設）或 ``auxiliary``。
+
+    只由呼叫端明確宣告：直接呼叫傳 ``role``，跨行程用 ``SW_STAGE3_DAEMON_ROLE``。不由 prefix 或路徑推斷；
+    其他值一律拒收。
+    """
+    if role is None:
+        role = os.environ.get(DAEMON_ROLE_ENV, "under_test")
+    if role not in DAEMON_ROLES:
+        raise ValueError(f"daemon role 必須是 {'／'.join(DAEMON_ROLES)}")
+    return role
+
+
+def _evidence_failure(what: str, exc: Exception) -> NoReturn:
+    """Stage 3 證據寫不出去：以 ``pytest.fail`` 結束。它不是 ``Exception`` 子類，不會被測試的例外處理吞掉。"""
+    import pytest
+
+    reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else "無法量測或寫入"
+    pytest.fail(f"{what}寫入失敗，證據不足：{type(exc).__name__}（{reason}）")
+
+
+def _append_rows(path: str, rows: Iterable[Mapping[str, Any]]) -> None:
+    """附加 NDJSON 列；一次寫出，多個行程（例如 ``pidns_rig`` 的巢狀 pytest）可接在同一檔後面。"""
+    data = "".join(
+        json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n" for row in rows
+    ).encode("utf-8")
+    with open(path, "ab", buffering=0) as stream:
+        if stream.write(data) != len(data):
+            raise OSError("short write")
+
+
+def _side_install(deployed: ModuleType) -> Path | None:
+    """本側 bundle 根目錄（由受測 CLI 推得）；受測 CLI 不在 bundle 內時為 ``None``。
+
+    ``install_dir`` 在 Windows 只認安裝後的佈局；A/B 直接執行 bundle 內的 CLI，所以再看 CLI 的上兩層。
+    """
+    cli = Path(cli_prefix()[-1])
+    install = deployed.install_dir(cli)
+    if install is None:
+        candidate = cli.resolve().parent.parent
+        install = candidate if (candidate / "release-manifest.json").is_file() else None
+    return install
+
+
+def record_daemon_identity(pid: int, *, role: str = "under_test") -> None:
+    """量測剛通過 ``health.ping`` 的 daemon 行程，寫一列身分到 ``SW_STAGE3_DAEMON_ID_LOG``（ID-4）。
+
+    列為 ``realhw.deployed_content.live_daemon`` 的量測欄位加 ``role``；這裡只記錄，不判定。沒設環境變數時不動作。
+    量測不到或寫不出去就讓測試失敗；呼叫端負責先停掉 daemon。
+    """
+    path = os.environ.get(DAEMON_ID_LOG_ENV)
+    if path is None:
+        return
+    role = resolve_daemon_role(role)
+    try:
+        deployed = deployed_content()
+        row = deployed.live_daemon(pid, _side_install(deployed))
+        _append_rows(path, [{**row, "role": role}])
+    except Exception as exc:
+        _evidence_failure("daemon 身分列", exc)
+
+
+def record_source_builds(component: str, manifests: Iterable[Path]) -> None:
+    """把由受測 source commit 建出的 dev bundle 逐一寫進 ``SW_STAGE3_SOURCE_BUILD_LOG``（S-G、DP-12）。
+
+    ``component`` 是該 fixture 供應給受測端的元件。``git_revision`` 與 SHA 取自各 bundle 自己的 manifest，缺漏時照實
+    記 null，由比較端判不符。沒設環境變數時不動作；寫不出去就讓測試失敗。
+
+    完全相同的列不重複寫：巢狀 pytest 會再次載入同一組預建 bundle，而比較端拒收重複的 ``manifest_path``。同一路徑但
+    內容不同的列照寫，由比較端拒收。
+    """
+    path = os.environ.get(SOURCE_BUILD_LOG_ENV)
+    if path is None:
+        return
+    try:
+        rows = []
+        for manifest in manifests:
+            resolved = Path(manifest).resolve(strict=True)
+            raw = resolved.read_bytes()
+            rows.append({
+                "component": component,
+                "manifest_path": str(resolved),
+                "bundle_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+                "git_revision": json.loads(raw.decode("utf-8")).get("git_revision"),
+            })
+        log = Path(path)
+        known = [json.loads(line) for line in log.read_bytes().splitlines()] if log.exists() else []
+        fresh = [row for row in rows if row not in known]
+        if fresh:
+            _append_rows(path, fresh)
+    except Exception as exc:
+        _evidence_failure("dev bundle 建置紀錄", exc)
 
 
 def python_baseline_prefix() -> list[str]:

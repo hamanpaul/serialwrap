@@ -10,6 +10,7 @@ scope: stage3
 - **G1 未量四案（OD-124）**：
   - `s24-sup-systemd-runtime` 記 VERDICT_ONLY，執行地點 EL-3。
   - `s24-upd-guards` 在 ID-6 合併前暫記 NA_A（cli 用 `source_commit_build`，EL-2）。
+  - `s24-upd-rollback-cross-stage` 記 NA_A（daemon 用 `source_commit_build`，EL-2）：只看 B 側結果。
   - `p7-latency-noise-control-latency-under-flood-with-events` 維持 FULL，改在 EL-4 安靜時段執行。
 - **EXTERNAL（OD-125）**：Windows 的 `l15-transport-disconnect` 與 `sm-04-device-unplug` 記 EXTERNAL、`post_release`。
 - **其他**：cargo 類 5 案與 `ev-01-spawn-handler` 的 Windows 列記 NA_A；`win-task-72h` 記 NA_BOTH（擁有者特批）。

@@ -1,14 +1,20 @@
 """L3 ``python -m realhw`` suite adapter（Task 5B-3，design-5b3-t16a §3.1、§3.3）。
 
 流程（全部在本側 ``run_side`` 的共用 deadline 內）：
-1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 §6.2；
-   目前等於 ``m.case_ids`` 中屬於 realhw 的子集，D-PR1b 改為 ``execution_plan`` 的結果）；
-2. L23-2 執行前檢查、L3-1 tier 檢查、L3-4 config 檢查、L3-2 選案與凍結集合精確相等（任何外部命令之前）；
+1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 DP-10）：
+   沒有凍結處置表時為 ``m.case_ids`` 中屬於 realhw 的子集；有處置表時再與 ``execution_plan`` 的 ``run_ids``
+   取交集，本側不跑的案寫 NA 紀錄。交集為空時到此為止：不做下列任何步驟；
+2. L23-2 執行前檢查、L3-1 tier 檢查、L3-4 config 檢查、L3-2 選案核對（任何外部命令之前）；
 3. L3-3 監管檢查：``supervision-mode`` 必須是 ``on-demand``，且 systemd（Linux）或排程工作（Windows）
    明確不存在；任何一項不成立或無法確認 → ``HARNESS_FAILURE_RETENTION_UNVERIFIED``；
 4. 寫 ``inst.root/realhw-config.json``（覆寫 ``serialwrap_exe`` 與 ``endpoint``），以 tier 或單一 ``--only``
    執行一次 realhw，報告直接寫到 ``report_dir/realhw``（L3-4、L3-5）；不呼叫 observer、winexcl、gate；
 5. 由報告建身分列並判定狀態（L23-4、L23-5、L23-8、L23-10）。
+
+逐案執行（擁有者 2026-12-19 裁決 (a)）：處置表把本 runner 分到的案拿掉一部分、且剩下的集合不等於 tier 選案時，
+依 tier 選案順序對剩下的案逐一 ``--only <id>``（不用 ``--skip``、不改 realhw）。監管檢查與寫 config 只做一次，
+整段共用 suite 期限；各案原始報告在 ``report_dir/realhw/cases/<id>/``，``report_dir/realhw/report.json`` 是由
+它們合成的檔（``merged`` 記各原始報告的 SHA256）。每次呼叫各一筆身分列。
 
 D8 (b)：rm-topo 案例以 ``SERIALWRAP_CLI_BUNDLE_DIR`` 讓容器掛載本側 bundle 的 CLI；rm-live 的容器端仍用
 容器內建的 ``serialwrap``（SPEC-GAP，記在 ``realhw-run.json``）。
@@ -18,6 +24,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import hashlib
 import importlib
 import importlib.util
 import io
@@ -29,7 +36,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
 
-from tools.stage3.safe_text import exception_label
+from tools.stage3.safe_text import exception_label, token_label
 from . import SuiteRun
 from . import l23_common as common
 
@@ -37,6 +44,8 @@ from . import l23_common as common
 RUNNER = "realhw"
 LAYER = "l3"
 REPORT_SUBDIR = "realhw"
+CASES_SUBDIR = "cases"
+MERGED_SCHEMA = "stage3-l3-merged.v1"
 RUN_RECORD = "realhw-run.json"
 RETENTION_CODE = "HARNESS_FAILURE_RETENTION_UNVERIFIED"
 CLI_BUNDLE_ENV = "SERIALWRAP_CLI_BUNDLE_DIR"
@@ -239,15 +248,20 @@ def run(
     report_dir = Path(inst.report_dir).resolve()
     notes: list[str] = []
     identity = common.base_identity(m)
-    # 本側要交給引擎的案例清單（單一參數；D-PR1b 改為 execution_plan 的結果）。
-    engine_cases: tuple[str, ...] = tuple(case_ids)
+    if not case_ids:
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity, ("no realhw cases to run",))
+    # 本側要交給引擎的案例清單（單一參數）：依凍結處置表決定，早於任何檢查、寫檔與外部命令（DP-10）。
+    selection = common.select_cases(m, side, case_ids, runner=RUNNER, report_dir=report_dir, notes=notes)
+    if selection is None:
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity, tuple(dict.fromkeys(notes)))
+    engine_cases = selection.engine_cases
 
     def finish(status: str, rc: int | None) -> SuiteRun:
-        return SuiteRun(status, rc, report_dir, identity, tuple(dict.fromkeys(notes)))
+        return SuiteRun(selection.status(status), rc, report_dir, identity, tuple(dict.fromkeys(notes)))
 
     if not engine_cases:
-        notes.append("no realhw cases to run")
-        return finish("INFRA_ERROR", None)
+        # 處置表規定本側一案都不跑：只寫 NA 紀錄，比照 L1.5 adapter「只有 NA」的結果。
+        return finish("PASS", None)
 
     frozen = getattr(m.suite, "realhw_config_template", None)
     document = common.precheck(m, layer=LAYER, frozen=frozen, label="realhw config template", parse=_parse_json,
@@ -272,16 +286,22 @@ def run(
 
     # L3-2：選案必須與凍結集合精確相等；只有一案時改用 --only（該案仍須在 tier 的選案內）。
     try:
-        selection = frozen_selection(Path(m.repo_root), tiers)
+        tier_cases = frozen_selection(Path(m.repo_root), tiers)
     except Exception as exc:
         notes.append(f"frozen realhw selection failed: {exception_label(exc)}")
         return finish("INFRA_ERROR", None)
-    if len(engine_cases) == 1:
-        only: str | None = engine_cases[0]
-        matches = only in selection
+    only: str | None = None
+    order: tuple[str, ...] | None = None  # 逐案執行的順序；None 表示單次呼叫
+    reduced = len(engine_cases) < len(case_ids)  # 處置表拿掉了本 runner 分到的案（含登記在其他地點者）
+    if reduced and set(engine_cases) != set(tier_cases):
+        # 逐案 --only：每一案都要在 tier 的凍結選案內，順序取選案順序。
+        order = tuple(case_id for case_id in tier_cases if case_id in engine_cases)
+        matches = len(order) == len(engine_cases)
+    elif len(engine_cases) == 1:
+        only = engine_cases[0]
+        matches = only in tier_cases
     else:
-        only = None
-        matches = set(selection) == set(engine_cases) and len(selection) == len(engine_cases)
+        matches = set(tier_cases) == set(engine_cases) and len(tier_cases) == len(engine_cases)
     if not matches:
         notes.append("realhw tier selection differs from the frozen case set")
         return finish("INFRA_ERROR", None)
@@ -324,10 +344,7 @@ def run(
             notes.append(f"realhw config write failed: {exception_label(exc)}")
             return "INFRA_ERROR", None
 
-        target = report_dir / REPORT_SUBDIR
-        argv = [sys.executable, "-m", "realhw", "--config", str(config_path)]
-        argv.extend(["--only", only] if only is not None else ["--tier", m.suite.tier])
-        argv.extend(["--report-dir", str(target)])
+        base_argv = [sys.executable, "-m", "realhw", "--config", str(config_path)]
         child_env = dict(inst.env)
         child_env[common.CONTEXT_ENV] = str(context)
         bundle_dir = _cli_bundle_dir(side)
@@ -337,7 +354,6 @@ def run(
             child_env.pop(CLI_BUNDLE_ENV, None)
         record.update({
             "engine": sys.executable,
-            "argv": list(argv),
             "cwd": str(Path(m.repo_root)),
             "env_keys": sorted(child_env),
             "config": str(config_path),
@@ -346,23 +362,25 @@ def run(
             "rm_live_container_cli": "container-builtin (SPEC-GAP, D8 (b))",
         })
 
+        if order is not None:
+            return _run_cases(m, side, report_dir, order, base_argv, child_env, run=run, clock=clock,
+                              started_at=started_at, identity=identity, notes=notes, record=record)
+
+        target = report_dir / REPORT_SUBDIR
+        argv = [*base_argv, *(["--only", only] if only is not None else ["--tier", m.suite.tier]),
+                "--report-dir", str(target)]
+        record["argv"] = list(argv)
         left = common.remaining_s(m, started_at, clock)
         if not left > 0:
             for case_id in engine_cases:
                 common.note_case(notes, case_id, common.TIMEOUT_NOTE)
             return "INFRA_ERROR", None
-        record["started_at_utc"] = _utc_now()
-        try:
-            result = run(argv, env=child_env, timeout=left, cwd=Path(m.repo_root), bytes_output=True)
-        except Exception as exc:
-            record["finished_at_utc"] = _utc_now()
-            notes.append(f"realhw launch failed: {exception_label(exc)}")
+        launched, rc, timed_out = _invoke(run, argv, child_env, left, Path(m.repo_root), record, notes)
+        if not launched:
             return "INFRA_ERROR", None
-        record["finished_at_utc"] = _utc_now()
-        rc = result.rc if isinstance(result.rc, int) and not isinstance(result.rc, bool) else None
-        record["rc"] = rc
-        record["timed_out"] = bool(result.timed_out)
-        return _judge(m, side, target, engine_cases, rc, bool(result.timed_out), identity, notes), rc
+        status = _judge(m, side, common.read_report(target / "report.json"), engine_cases, rc, timed_out, identity,
+                        notes, report_path=f"{REPORT_SUBDIR}/report.json")
+        return status, rc
 
     # 審查 STAGE3-2f0bf34-2：所有路徑都先寫 realhw-run.json 再建立最終結果；寫入失敗時保留 note，
     # 非 FAIL 改為 INFRA_ERROR、FAIL 保持 FAIL（與 L2 相同）。execute() 拋出的例外照常交給 run_side。
@@ -379,32 +397,195 @@ def run(
     return finish(status, rc)
 
 
+def _invoke(
+    run: Callable[..., Any],
+    argv: list[str],
+    env: Mapping[str, str],
+    timeout: float,
+    cwd: Path,
+    entry: dict[str, Any],
+    notes: list[str],
+) -> tuple[bool, int | None, bool]:
+    """執行一次 realhw，把起訖時間、rc 與逾時寫進 ``entry``；回傳（已啟動, rc, 逾時）。"""
+    entry["started_at_utc"] = _utc_now()
+    try:
+        result = run(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=True)
+    except Exception as exc:
+        entry["finished_at_utc"] = _utc_now()
+        notes.append(f"realhw launch failed: {exception_label(exc)}")
+        return False, None, False
+    entry["finished_at_utc"] = _utc_now()
+    rc = result.rc if isinstance(result.rc, int) and not isinstance(result.rc, bool) else None
+    entry["rc"] = rc
+    entry["timed_out"] = bool(result.timed_out)
+    return True, rc, bool(result.timed_out)
+
+
+def _case_report(path: Path) -> tuple[bytes, dict[str, Any] | None]:
+    """逐案原始報告只讀一次位元組：算 SHA 與解析用同一份。讀不到時回（空位元組, None）。"""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return b"", None
+    return data, common.parse_report(data)
+
+
+def _empty_or_reported_row(side: Any, report: Mapping[str, Any] | None, case_id: str) -> dict[str, Any]:
+    """判讀沒有建出身分列時補一筆（每次呼叫各一筆）：有報告取其量測，否則全缺值，身分核對必然不過。"""
+    try:
+        return common.identity_row(side, report or {}, runner=RUNNER, case_ids=(case_id,))
+    except Exception:
+        return common.identity_row(side, {}, runner=RUNNER, case_ids=(case_id,))
+
+
+def _add_case_notes(notes: list[str], case_id: str, case_notes: Sequence[str]) -> None:
+    """單次判讀的受控字串多半不含案例 id：加上該案前綴；已帶前綴者與層級性的 safety note 原樣併入。"""
+    prefix = f"{token_label(case_id)}: "
+    for note in case_notes:
+        if note.startswith(prefix) or note == common.safety_note(LAYER):
+            notes.append(note)
+        else:
+            common.note_case(notes, case_id, note)
+
+
+def _run_cases(
+    m: Any,
+    side: Any,
+    report_dir: Path,
+    order: Sequence[str],
+    base_argv: Sequence[str],
+    env: Mapping[str, str],
+    *,
+    run: Callable[..., Any],
+    clock: Callable[[], float],
+    started_at: float,
+    identity: dict[str, Any],
+    notes: list[str],
+    record: dict[str, Any],
+) -> tuple[str, int | None]:
+    """依 tier 順序逐案 ``--only``，回傳（本側 status, 彙總 rc）。
+
+    共用 suite 期限：每一案開始前重算剩餘時間，用完就停止。任一案啟動失敗、逾時、preflight 拒跑或報告不可核對
+    只讓本側 INFRA，其餘案照常執行；任一案有可核對的 FAIL（含逾時前已寫出的報告，R9）時本側為 FAIL。彙總 rc：
+    任一次呼叫沒有 rc 時為 None，否則取最大值。
+    """
+    runs: list[dict[str, Any]] = []
+    record["runs"] = runs
+    outcomes: list[str] = []
+    safety_flags: list[bool] = []
+    versions: list[str | None] = []
+    merged_cases: list[dict[str, str]] = []
+    collected: list[tuple[str, list[Mapping[str, Any]]]] = []
+    for index, case_id in enumerate(order):
+        left = common.remaining_s(m, started_at, clock)
+        if not left > 0:
+            for skipped in order[index:]:
+                common.note_case(notes, skipped, common.TIMEOUT_NOTE)
+            outcomes.append("INFRA_ERROR")
+            break
+        relative = f"{CASES_SUBDIR}/{case_id}"
+        target = report_dir / REPORT_SUBDIR / CASES_SUBDIR / case_id
+        argv = [*base_argv, "--only", case_id, "--report-dir", str(target)]
+        entry: dict[str, Any] = {"case_id": case_id, "argv": list(argv), "rc": None}
+        runs.append(entry)
+        scratch = common.base_identity(m)  # 判讀會覆寫身分欄位：每案另存，再累加
+        case_notes: list[str] = []
+        status = "INFRA_ERROR"
+        data, report = b"", None
+        timed_out = False
+        try:
+            launched, rc, timed_out = _invoke(run, argv, dict(env), left, Path(m.repo_root), entry, case_notes)
+            if launched:
+                data, report = _case_report(target / "report.json")  # 逾時也讀：是否採用由 _judge 決定
+                status = _judge(m, side, report, (case_id,), rc, timed_out, scratch, case_notes,
+                                report_path=f"{REPORT_SUBDIR}/{relative}/report.json")
+        except Exception as exc:  # noqa: BLE001 — 單案的非預期例外不得讓其他案不跑、或讓已取得的 FAIL 遺失
+            case_notes.append(f"realhw case failed: {exception_label(exc)}")
+            status = "INFRA_ERROR"
+            # 判讀沒做完的案視為不可核對：不採身分量測、不併入合成檔。
+            scratch, report = common.base_identity(m), None
+        _add_case_notes(notes, case_id, case_notes)
+        outcomes.append(status)
+        safety_flags.append(scratch["safety_checked"])
+        for row in scratch["runs"] or [_empty_or_reported_row(side, report, case_id)]:
+            identity["runs"].append(row)
+            identity["deployed_content"].append(row["deployed_content"])
+            identity["stage3_context"].append(row["stage3_context"])
+        if report is None:
+            continue
+        versions.append(common.daemon_status_version(report))
+        rows = common.report_results(report)
+        if rows is None:
+            continue
+        if timed_out:
+            # R9：逾時那次只有可核對的 FAIL 能併入；同一份報告的非 FAIL 列不得當成有效結果。
+            if status != "FAIL":
+                continue
+            rows = [row for row in rows if row.get("verdict") == "FAIL"]
+        merged_cases.append({"case_id": case_id, "report": f"{relative}/report.json",
+                             "report_sha256": hashlib.sha256(data).hexdigest()})
+        collected.append((case_id, rows))
+
+    rcs = [entry["rc"] for entry in runs]
+    rc_total = None if not rcs or any(value is None for value in rcs) else max(rcs)
+    record["rc"] = rc_total
+    identity["safety_checked"] = bool(safety_flags) and all(safety_flags)
+    identity["daemon_status_version"] = versions[0] if len(set(versions)) == 1 else None
+    if "FAIL" in outcomes:
+        status = "FAIL"
+    else:
+        status = "PASS" if set(outcomes) == {"PASS"} else "INFRA_ERROR"
+    if runs:
+        # 受測案自己的報告沒有自己那一列時（拒跑、缺報告、逾時而非 FAIL），別案報告裡同 id 的列不得拿來補它；
+        # 其餘列原樣串接，重複與本側不跑的案的列照留，供比較端看見。
+        own = {case_id for case_id, rows in collected if any(row["id"] == case_id for row in rows)}
+        merged_results = [row for case_id, rows in collected for row in rows
+                          if row["id"] == case_id or row["id"] not in order or row["id"] in own]
+        document = {"merged": {"schema": MERGED_SCHEMA, "cases": merged_cases}, "results": merged_results}
+        try:
+            common.write_json(report_dir / REPORT_SUBDIR / "report.json", document)
+            identity["report_path"] = f"{REPORT_SUBDIR}/report.json"
+        except Exception as exc:  # noqa: BLE001 — 寫不出合成檔不得讓已取得的 FAIL 遺失
+            notes.append(f"realhw merged report write failed: {exception_label(exc)}")
+            status = "FAIL" if status == "FAIL" else "INFRA_ERROR"
+    return status, rc_total
+
+
 def _judge(
     m: Any,
     side: Any,
-    target: Path,
+    report: Mapping[str, Any] | None,
     engine_cases: Sequence[str],
     rc: int | None,
     timed_out: bool,
     identity: dict[str, Any],
     notes: list[str],
+    *,
+    report_path: str,
 ) -> str:
-    """L23-8：rc 0／1 為正常範圍，rc 2 為 preflight 拒跑；rc 與報告的 FAIL 必須一致。"""
+    """L23-8：rc 0／1 為正常範圍，rc 2 為 preflight 拒跑；rc 與報告的 FAIL 必須一致。
+
+    逾時判定與報告核對分開（R9）：逾時那次的 rc 不核對，現存報告照常核對，只有可核對的 FAIL 有效。
+    """
     if timed_out:
         for case_id in engine_cases:
             common.note_case(notes, case_id, common.TIMEOUT_NOTE)
-        return "INFRA_ERROR"
+        if report is None:
+            return "INFRA_ERROR"
+        return common.judge_timed_out_report(
+            m, side, report, layer=LAYER, runner=RUNNER, report_path=report_path,
+            engine_cases=engine_cases, identity=identity, notes=notes,
+        )
     if rc == 2:
         notes.append("realhw preflight refused")
         return "INFRA_ERROR"
-    report = common.read_report(target / "report.json")
     if report is None:
         notes.append("realhw report.json missing or invalid")
         if rc is not None:
             notes.append(f"realhw rc={rc}")
         return "INFRA_ERROR"
     verifiable, failed = common.judge_report(
-        m, side, report, layer=LAYER, runner=RUNNER, report_path=f"{REPORT_SUBDIR}/report.json",
+        m, side, report, layer=LAYER, runner=RUNNER, report_path=report_path,
         engine_cases=engine_cases, identity=identity, notes=notes,
     )
     if rc not in (0, 1):

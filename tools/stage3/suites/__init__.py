@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -14,8 +16,9 @@ from typing import Any, Callable
 
 import yaml
 
-from tools.stage3 import release_check
-from tools.stage3.safe_text import exception_label, token_label
+from tools.stage3 import daemon_identity, release_check
+from tools.stage3.disposition import DEFAULT_LOCATION
+from tools.stage3.safe_text import WITHHELD, exception_label, token_label
 
 
 RUNNER_BY_SUITE: Mapping[str, str] = {
@@ -40,6 +43,26 @@ _RUNNER_LAYERS: Mapping[str, str] = {
     "realhw": "l3",
 }
 _ENDPOINT_KEYS = ("endpoints", "device_paths", "lock_paths")
+# S-I（Stage 3 機制設計 r4 EL-5、EL-6）：執行包裝層寫的環境佐證檔，由 A/B 行程自己的環境變數指定。
+EXECUTION_EVIDENCE_ENV = "SW_STAGE3_EXECUTION_EVIDENCE"
+EXECUTION_EVIDENCE_SCHEMA = "stage3-execution-evidence.v1"
+_ENVIRONMENT_IDS = ("image_id", "vm_id")
+_ENVIRONMENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/+-]{0,255}")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# EL-4（本機靜默窗）在本機執行，沒有映像或 VM；佐證是開始時的 CPU 數與 1 分鐘負載。
+_QUIET_WINDOW_LOCATION = "EL-4"
+_QUIET_WINDOW_KEYS = frozenset({"schema_version", "execution_location", "cpu_count", "loadavg_1m_start"})
+
+# 身分違規的單案級前綴（s3.md 2026-12-22 登記規則）：固定前綴後接凍結集合內的案例。產生端與 ``partition_side_findings``
+# 用同一組常數；L2／L3 沒有逐案列，同名字串不帶案例，屬整側級。
+_RUN_IDENTITY_MISSING = "run identity missing"
+_DAEMON_IDENTITY_MISSING = "daemon identity missing"
+_DAEMON_MISMATCH = "daemon implementation mismatch"
+_DAEMON_UNMEASURED = "deployed daemon unmeasured"
+_CASE_SCOPED_VIOLATIONS = (_RUN_IDENTITY_MISSING, _DAEMON_IDENTITY_MISSING, _DAEMON_MISMATCH, _DAEMON_UNMEASURED)
+_UNVERIFIED_SIDE = "suite artifact identity was not verified"
+_UNVERIFIED_CASE = "identity of this case was not verified"
+_UNVERIFIED_UNSCOPED = "source is not attributable to a verified case of this side"
 
 
 @dataclass(frozen=True)
@@ -101,6 +124,61 @@ def _suite_budget(value: Any) -> float | None:
     return converted if converted is not None and converted > 0 else None
 
 
+def execution_environment(m: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """S-I：本段執行地點的環境佐證；回傳（寫進身分的佐證, 受控 note），兩者至多一個不是 ``None``。
+
+    預設地點 EL-1（``m.execution_location`` 缺值或為 EL-1）不要求，回傳 ``(None, None)``。其他地點的 manifest 只是
+    宣告，必須另有 ``SW_STAGE3_EXECUTION_EVIDENCE`` 指向的檔證明：schema 相符、記錄的地點等於宣告、有映像 ID 或
+    VM ID、有旗標摘要；EL-4 改為本機靜默窗的規則（``_quiet_window``）。缺漏或不符時回傳 note，adapter 不得啟動
+    任何子行程，整側 INFRA。note 不含路徑與檔案內容。
+    """
+    location = getattr(m, "execution_location", None)
+    if location is None or location == DEFAULT_LOCATION:
+        return None, None
+    path = os.environ.get(EXECUTION_EVIDENCE_ENV)
+    if not path:
+        return None, "execution environment evidence is not configured"
+    try:
+        data = Path(path).read_bytes()
+        document = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, f"execution environment evidence unreadable: {exception_label(exc)}"
+    quiet_window = location == _QUIET_WINDOW_LOCATION
+    known = (_QUIET_WINDOW_KEYS if quiet_window
+             else {"schema_version", "execution_location", "flags_sha256", *_ENVIRONMENT_IDS})
+    if (not isinstance(document, Mapping) or not set(document) <= known
+            or document.get("schema_version") != EXECUTION_EVIDENCE_SCHEMA):
+        return None, "execution environment evidence is invalid"
+    if document.get("execution_location") != location:
+        return None, "execution environment evidence differs from the declared location"
+    evidence_sha256 = hashlib.sha256(data).hexdigest()
+    if quiet_window:
+        measured = _quiet_window(document)
+        if measured is None:
+            return None, "execution environment evidence has no valid quiet window measurement"
+        return {"execution_location": location, **measured, "evidence_sha256": evidence_sha256}, None
+    ids = {name: document[name] for name in _ENVIRONMENT_IDS if document.get(name) is not None}
+    if not ids or any(not isinstance(value, str) or _ENVIRONMENT_ID_RE.fullmatch(value) is None
+                      for value in ids.values()):
+        return None, "execution environment evidence has no valid image or VM identity"
+    flags = document.get("flags_sha256")
+    if not isinstance(flags, str) or _SHA256_RE.fullmatch(flags) is None:
+        return None, "execution environment evidence has no valid flags digest"
+    return {"execution_location": location, **ids, "flags_sha256": flags, "evidence_sha256": evidence_sha256}, None
+
+
+def _quiet_window(document: Mapping[str, Any]) -> dict[str, Any] | None:
+    """EL-4：``cpu_count`` 為正整數、``loadavg_1m_start`` 為有限非負數且不高於 CPU 數；不成立時為 ``None``。"""
+    cpu_count = document.get("cpu_count")
+    load = document.get("loadavg_1m_start")
+    if not isinstance(cpu_count, int) or isinstance(cpu_count, bool) or cpu_count <= 0:
+        return None
+    measured = _finite_clock_value(load)
+    if measured is None or measured < 0 or measured > cpu_count:
+        return None
+    return {"cpu_count": cpu_count, "loadavg_1m_start": load}
+
+
 def _aggregate_rc(values: Sequence[Any]) -> int | None:
     """彙總各次子程序 rc：任何不在 {0, 1} 的值優先，其次 1，再次 0；沒有合法值時為 None。"""
     valid = [value for value in values if isinstance(value, int) and not isinstance(value, bool)]
@@ -134,8 +212,9 @@ def _merge_runs(report_dir: Path, runs: Sequence[SuiteRun]) -> SuiteRun:
             values = source.get(key)
             if isinstance(values, list):
                 identity[key].extend(values)
-        if "evidence_layer" not in identity and source.get("evidence_layer") is not None:
-            identity["evidence_layer"] = source.get("evidence_layer")
+        for key in ("evidence_layer", "execution_environment"):
+            if key not in identity and source.get(key) is not None:
+                identity[key] = source.get(key)
     notes = _unique_notes(tuple(note for run in runs for note in run.notes))
     return SuiteRun(status, _aggregate_rc([run.rc for run in runs]), report_dir, identity, notes)
 
@@ -373,6 +452,75 @@ def _deployed_brackets(identity: Mapping[str, Any], rows: Sequence[Mapping[str, 
     return value if isinstance(value, list) else [value]
 
 
+def _case_violation(problem: str, case_id: Any) -> str:
+    """單案級違規字串：``<固定前綴>: <case>``。"""
+    return f"{problem}: {token_label(case_id)}"
+
+
+def _unverified_cases(violations: Any, case_ids: frozenset[str]) -> frozenset[str] | None:
+    """違規全部是單案級時回傳違規案例；有任何整側級、認不得的字串，或清單是空的（核對沒完成）時回傳 ``None``。
+
+    前綴之後的整段必須等於凍結集合內的案例，不切割字串：偽造的後綴、多餘的字元與不在集合內的案例都算整側級。
+    """
+    if not isinstance(violations, (list, tuple)) or not violations:
+        return None
+    # ``token_label`` 不能原樣印出的案例，違規字串只會是 ``<withheld>``，無從得知是哪一案，因此不列入可對應的案例。
+    scoped = {_case_violation(problem, case_id): case_id for problem in _CASE_SCOPED_VIOLATIONS
+              for case_id in case_ids if token_label(case_id) != WITHHELD}
+    if any(not isinstance(value, str) or value not in scoped for value in violations):
+        return None
+    return frozenset(scoped[value] for value in violations)
+
+
+def partition_side_findings(
+    label: str,
+    case_ids: Any,
+    violations: Any,
+    found: Mapping[str, Any],
+) -> tuple[dict[str, list[Any]], list[dict[str, Any]], list[tuple[Any, str]]]:
+    """身分核對沒有通過的一側，把單側收集的結果分成「照已核實處理」與「列未核實」（s3.md 2026-12-22 登記規則）。
+
+    只在 ``identity_verified`` 為 false 時呼叫；正常登記與中斷後補登用同一個判斷。本函式不做任何 I/O，``violations``
+    與 ``case_ids`` 是什麼值都不拋例外（在登記途中拋錯會連補登一起失敗，遺失來源）。
+    回傳（照已核實處理的 ``found`` 子集, 附 ``unverified_reason`` 的未核實來源列, 未核實安全 token 與理由）：
+
+    - 只有單案級違規：違規案例、不在凍結集合的案例列未核實，其餘照已核實處理；
+    - 有任何整側級或認不得的違規，或核對沒完成（``violations`` 為空）：全部列未核實。
+
+    安全 token 的形狀是 ``<側>:<case>:<invariant>``。案例名或 invariant 含冒號時可能對到不只一案，所有對得上的案例
+    都已核實才算已核實；對不上任何凍結案例（含沒有案例欄）一律未核實。
+    """
+    known = case_ids if isinstance(case_ids, (list, tuple)) else ()
+    frozen = frozenset(value for value in known if isinstance(value, str))
+    unverified = _unverified_cases(violations, frozen)
+
+    def refusal(cases: Sequence[Any]) -> str | None:
+        """這筆來源不能照已核實處理的理由；``None`` 表示可以。"""
+        if unverified is None:
+            return _UNVERIFIED_SIDE
+        if any(case in unverified for case in cases):
+            return _UNVERIFIED_CASE
+        return None if cases else _UNVERIFIED_UNSCOPED
+
+    trusted: dict[str, list[Any]] = {"failures": [], "unverified_failures": [], "safety_violations": []}
+    rows: list[dict[str, Any]] = []
+    for key in ("failures", "unverified_failures"):
+        for row in found[key]:
+            why = refusal([case for case in frozen if case == row.get("case")])
+            if why is None:
+                trusted[key].append(row)
+            else:
+                rows.append({**row, "unverified_reason": why})
+    tokens: list[tuple[Any, str]] = []
+    for token in found["safety_violations"]:
+        why = refusal([case for case in frozen if isinstance(token, str) and token.startswith(f"{label}:{case}:")])
+        if why is None:
+            trusted["safety_violations"].append(token)
+        else:
+            tokens.append((token, why))
+    return trusted, rows, tokens
+
+
 def _blackbox_identity_gaps(m: Any, side: Any, rows: Sequence[Mapping[str, Any]]) -> list[str]:
     """NA-12（design-newwork §4.2、§11 U-13）：L1.5 contract-blackbox 每個應實際執行的案都要有身分列。
 
@@ -402,10 +550,96 @@ def _blackbox_identity_gaps(m: Any, side: Any, rows: Sequence[Mapping[str, Any]]
 
     listed = contract_blackbox.not_applicable_cases(m, side)
     return [
-        f"run identity missing: {token_label(case_id)}"
+        _case_violation(_RUN_IDENTITY_MISSING, case_id)
         for case_id in blackbox
         if listed is None or case_id not in listed
     ]
+
+
+def under_test_rows(rows: Any) -> list[Any]:
+    """ID-6、S-H：受測 daemon 的量測列。只排除明確宣告 ``role: auxiliary`` 的列，沒有 role 或不認得的一律當受測。"""
+    if not isinstance(rows, (list, tuple)):
+        return []
+    return [row for row in rows if not (isinstance(row, Mapping) and row.get("role") == "auxiliary")]
+
+
+def measured_implementation(side: Any, rows: Sequence[Any]) -> str | None:
+    """ID-3：受測 daemon 量測列的實作；每一筆都經共用分類器判定且結果相同才採用，否則（含零筆）為 ``None``。
+
+    bundle 根取本側凍結的 ``side.bundle_dir``：T3 已確認受測 CLI 就是該目錄的 CLI 元件，所以執行時的安裝目錄與它
+    相同；部署樹是否相符由 ``deployed tree mismatch`` 另外核對。
+    """
+    results = {daemon_identity.classify(row, side.manifest_doc, side.bundle_dir)[0] for row in rows}
+    return next(iter(results)) if len(results) == 1 else None
+
+
+def _in_source_build(row: Any, source_builds: Any) -> bool:
+    """DP-12：這筆量測的 image 是否位於本次建置的 daemon bundle 目錄內（建置紀錄所列 manifest 的所在目錄）。
+
+    依路徑階層比較，不是字串前綴：``bundle-other`` 不算在 ``bundle`` 內。量測有錯誤或沒有建置紀錄都不成立。
+    """
+    image = row.get("image_path") if isinstance(row, Mapping) else None
+    if not isinstance(image, str) or "\0" in image or not os.path.isabs(image) or row.get("error") is not None:
+        return False
+    actual = Path(os.path.realpath(image))
+    for build in source_builds if isinstance(source_builds, (list, tuple)) else ():
+        if not isinstance(build, Mapping) or build.get("component") != "daemon":
+            continue
+        manifest = build.get("manifest_path")
+        if (isinstance(manifest, str) and "\0" not in manifest and os.path.isabs(manifest)
+                and Path(os.path.realpath(manifest)).parent in actual.parents):
+            return True
+    return False
+
+
+def _l15_daemon_violations(side: Any, row: Mapping[str, Any], declared: Any, *, source_built: bool) -> list[str]:
+    """ID-3、ID-4、DP-12：一筆 L1.5 身分列的 daemon 實測核對；兩側同一規則，不看 runner 自報的標籤。
+
+    contract-blackbox 讀 harness 每次啟動 daemon 寫的身分列，bridge 讀 func-test 的 ``deployed_content.daemon_live``。
+    沒有任何受測量測時分別記 ``daemon identity missing: <case>``、``deployed daemon unmeasured: <case>``。每一筆受測
+    量測都要分類為本側 manifest 宣告的實作，否則記 ``daemon implementation mismatch: <case>``；處置登記 daemon 為
+    ``source_commit_build`` 的案（``source_built``）不是本側 artifact，改為每一筆都要位於本次建置目錄內。
+    """
+    case_id = row.get("case_id")
+    if row.get("runner") == "contract-blackbox":
+        rows = under_test_rows(row.get("daemon_identity"))
+        missing = _DAEMON_IDENTITY_MISSING
+    else:
+        rows = under_test_rows(_nested(row, "deployed_content", "daemon_live"))
+        missing = _DAEMON_UNMEASURED
+    violations = [] if rows else [_case_violation(missing, case_id)]
+    if source_built:
+        matched = bool(rows) and all(_in_source_build(item, row.get("source_builds")) for item in rows)
+    else:
+        matched = declared in (daemon_identity.PYTHON, daemon_identity.RUST) and (
+            measured_implementation(side, rows) == declared)
+    if not matched:
+        violations.append(_case_violation(_DAEMON_MISMATCH, case_id))
+    return violations
+
+
+def _source_built_daemon_cases(m: Any, side: Any, rows: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """DP-12：凍結處置登記受測 daemon 為 ``source_commit_build`` 的案；沒有 contract-blackbox 身分列時不讀檔。"""
+    if not any(row.get("runner") == "contract-blackbox" for row in rows):
+        return frozenset()
+    from . import contract_blackbox
+
+    return contract_blackbox.source_built_daemon_cases(m, side)
+
+
+def _no_case_executed(m: Any, side: Any, identity: Mapping[str, Any]) -> bool:
+    """C-1（D-PR1b 裁定第 6 點）：L2／L3 本側依凍結處置沒有任何案交給引擎，而且確實沒有任何執行紀錄。
+
+    依據是處置，不是「身分列是空的」：處置無法確立、沒有凍結，或有任何一案應執行時回 ``False``，照常要求身分。
+    """
+    if getattr(m, "layer", None) not in {"l2", "l3"} or any(
+            identity.get(key) for key in ("runs", "deployed_content", "stage3_context")):
+        return False
+    from . import contract_blackbox
+
+    skipped = contract_blackbox.not_applicable_cases(m, side)
+    case_ids = getattr(m, "case_ids", ()) or ()
+    return bool(case_ids) and bool(skipped) and all(case_id in skipped for case_id in case_ids)
 
 
 def _daemon_live_violations(deployed: Any) -> list[str]:
@@ -416,14 +650,14 @@ def _daemon_live_violations(deployed: Any) -> list[str]:
     """
     live = deployed.get("daemon_live") if isinstance(deployed, Mapping) else None
     if not isinstance(live, list):
-        return ["deployed daemon unmeasured"]
+        return [_DAEMON_UNMEASURED]
     violations: list[str] = []
     if len(live) < 2:
-        violations.append("deployed daemon unmeasured")
+        violations.append(_DAEMON_UNMEASURED)
     for record in live:
         if not isinstance(record, Mapping):
-            if "deployed daemon unmeasured" not in violations:
-                violations.append("deployed daemon unmeasured")
+            if _DAEMON_UNMEASURED not in violations:
+                violations.append(_DAEMON_UNMEASURED)
             continue
         if record.get("in_install") is not True or record.get("error") is not None:
             if "deployed daemon outside install" not in violations:
@@ -442,10 +676,18 @@ def verify_run_identity(
 
     身分列只列實際執行的 run（NA-12）：本側依凍結清單不執行的 NOT_APPLICABLE 案沒有身分列，不因此報錯；
     其他 contract-blackbox 案缺身分列時記 ``run identity missing: <case>``。
+
+    回傳的字串分兩級，由 ``partition_side_findings`` 判讀：``_CASE_SCOPED_VIOLATIONS`` 前綴帶凍結案例者只影響該案，
+    其餘（CLI／daemon SHA、release、context、部署樹等）影響整側。不論哪一級，本側都是未通過核對。
+
+    L2／L3 本側沒有任何案交給引擎時（C-1）沒有受測物可核對，回傳空清單。這只表示「不要求」，不表示已核對。
     """
     violations: list[str] = []
     identity = run.identity if isinstance(run.identity, Mapping) else {}
+    if _no_case_executed(m, side, identity):
+        return violations
     rows = _run_rows(identity)
+    source_built = _source_built_daemon_cases(m, side, rows) if m.layer == "l1.5" else frozenset()
     components = side.manifest_doc.get("components") if isinstance(side.manifest_doc, Mapping) else None
     expected_cli = _nested(components, "cli", "sha256")
     expected_daemon_impl = _nested(components, "daemon", "implementation")
@@ -487,10 +729,12 @@ def verify_run_identity(
             # adapter 由共用分類器得到的 None 一律不符。
             if (expected_daemon_impl not in {"python", "rust"} or actual_impl is None
                     or actual_impl != expected_daemon_impl):
-                _append_once(violations, "daemon implementation mismatch")
-        elif expected_daemon_impl == "rust" and actual_impl != "rust":
-            # L1.5 維持「只在預期 rust 時才比」，兩側比對留給 D-PR3（ID-3）。
-            _append_once(violations, "daemon implementation mismatch")
+                _append_once(violations, _DAEMON_MISMATCH)
+        else:
+            # ID-3：L1.5 兩側都以實測分類核對；身分列的 implementation 只供報告，不參與判定。
+            for violation in _l15_daemon_violations(side, row, expected_daemon_impl,
+                                                    source_built=row.get("case_id") in source_built):
+                _append_once(violations, violation)
         actual_daemon_sha = daemon.get("sha256")
         if not isinstance(expected_daemon_sha, str) or actual_daemon_sha != expected_daemon_sha:
             _append_once(violations, "daemon sha256 mismatch")
@@ -558,5 +802,6 @@ def verify_run_identity(
     return violations
 
 
-__all__ = ["REPORT_ENDPOINTS", "RUNNER_BY_SUITE", "SuiteRun", "release_match_paths", "run_side",
-           "verify_run_identity"]
+__all__ = ["EXECUTION_EVIDENCE_ENV", "EXECUTION_EVIDENCE_SCHEMA", "REPORT_ENDPOINTS", "RUNNER_BY_SUITE", "SuiteRun",
+           "execution_environment", "measured_implementation", "partition_side_findings", "release_match_paths",
+           "run_side", "under_test_rows", "verify_run_identity"]

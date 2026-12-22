@@ -8,6 +8,14 @@
 - 身分有兩種視圖（§4.6、U12）：envelope 的 ``artifacts`` 依 T7B 契約由 release manifest 複本對應，
   只證明這份 run 宣稱屬於哪個 release；``identity["runs"]`` 取自報告 ``deployed_content`` 的起訖量測，
   由 ``verify_run_identity`` 證明實際跑的就是那個 release。
+- daemon 行程身分（Stage 3 機制設計 r4 ID-3、ID-4、S-E、S-H、S-J）：兩側的 CLI 都是 Rust、label 都是 ``rust-*``，
+  所以 adapter 把 side 角色與本側 daemon implementation 傳進 pytest（``SW_STAGE3_SIDE_ROLE``、
+  ``SW_STAGE3_DAEMON_IMPLEMENTATION``），並以 ``SW_STAGE3_DAEMON_ID_LOG`` 指定
+  ``source/daemon-identity.ndjson``：harness 每次啟動 daemon 寫一列實測身分。這裡只搬進身分列，判定在
+  ``verify_run_identity``：零列記 ``daemon identity missing: <case>``，``auxiliary`` 列不判定。
+- dev bundle 建置紀錄（S-G、DP-12）：fixture 把每個 bundle 附加到 ``source/source-build.ndjson``，adapter 收成
+  比較器讀的 ``source/source-build.json``；沒有建置 bundle 的案兩個檔都沒有。
+- 環境佐證（S-I）：非預設執行地點在任何 pytest 之前核對佐證檔，缺漏或不符時整側 INFRA。
 - ``invariants`` 恆為空清單（U4 已定，SPEC-GAP）：contract-blackbox 不產生 invariant 證據，
   ``safety_violations`` 恆空不代表做過安全檢查。
 - 零 CLI 觀測不由本 adapter 判斷（U2 已定），由 T7B 負責 fail closed；``verdict_only`` 清單案照常執行，
@@ -49,7 +57,8 @@ import yaml
 from tools.stage3 import ab_pair_tree, release_check
 from tools.stage3 import disposition as _disposition
 from tools.stage3.safe_text import exception_label, name_label, token_label
-from . import SuiteRun, _aggregate_rc, _finite_clock_value, _read_case_rows, _suite_budget, release_match_paths
+from . import (SuiteRun, _aggregate_rc, _finite_clock_value, _read_case_rows, _suite_budget, execution_environment,
+               measured_implementation, release_match_paths, under_test_rows)
 from .l15_functest import _clock_value, _elapsed_value, _remaining_timeout
 
 
@@ -64,14 +73,28 @@ SOURCE_JUNIT = "source/junit.xml"
 SOURCE_CLI = "source/cli-observations.ndjson"
 SOURCE_INVARIANTS = "source/invariant-evidence.json"
 SOURCE_ROOTS = "source/instance-roots.json"
-# 與 T7B ``ab_diff._RUNNER_FILES["contract-blackbox"]`` 同一組六個必要來源檔（N1a 加入 instance-roots.json）。
-SOURCE_FILES = (SOURCE_RELEASE, SOURCE_L1, SOURCE_JUNIT, SOURCE_CLI, SOURCE_INVARIANTS, SOURCE_ROOTS)
+SOURCE_DAEMON_ID = "source/daemon-identity.ndjson"
+SOURCE_BUILD_LOG = "source/source-build.ndjson"
+SOURCE_BUILD = "source/source-build.json"
+SOURCE_BUILD_SCHEMA = "stage3-source-build.v1"
+# 必要來源檔：前六個與 T7B ``ab_diff._RUNNER_FILES["contract-blackbox"]`` 同一組（N1a 加入 instance-roots.json）；
+# daemon 身分檔（ID-4）由 adapter 的 ``verify_run_identity`` 把關，比較器不把它列為必要檔。
+SOURCE_FILES = (SOURCE_RELEASE, SOURCE_L1, SOURCE_JUNIT, SOURCE_CLI, SOURCE_INVARIANTS, SOURCE_ROOTS, SOURCE_DAEMON_ID)
+# 只有 fixture 建置 dev bundle 的案才有（S-G）；存在就列入 envelope 的 ``source_files``，不存在不算缺漏。
+_OPTIONAL_SOURCE_FILES = (SOURCE_BUILD_LOG, SOURCE_BUILD)
 CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
 REPORT_ENV = "SW_RESOURCE_REPORT"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
 ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
 # N2／P-11：A 配對包的 daemon 身分規則只在 baseline 側生效；env 指向 A 包的 release-manifest.json 絕對路徑。
 PAIR_MANIFEST_ENV = "SW_STAGE3_DAEMON_PAIR_MANIFEST"
+# ID-4、ID-7、S-G、S-J：本側身分與證據檔。harness 見到任一個 daemon 身分變數就要求角色與 implementation 齊全。
+SIDE_ROLE_ENV = "SW_STAGE3_SIDE_ROLE"
+DAEMON_IMPLEMENTATION_ENV = "SW_STAGE3_DAEMON_IMPLEMENTATION"
+DAEMON_ID_LOG_ENV = "SW_STAGE3_DAEMON_ID_LOG"
+SOURCE_BUILD_LOG_ENV = "SW_STAGE3_SOURCE_BUILD_LOG"
+# ID-6：只由測試的白名單呼叫點對子行程宣告；從 A/B 行程繼承來的值會讓受測 daemon 變成不核對，一律移除。
+DAEMON_ROLE_ENV = "SW_STAGE3_DAEMON_ROLE"
 # U5：contract-blackbox 實際執行的測試碼必須由 T3 凍結在 ``m.tools``，缺少即 fail closed；內容偏離由 T3
 # ``verify_frozen`` 逐項重驗（只驗已宣告項）。清單＝選定案 pytest session 內 import、依路徑載入或以子行程
 # 執行的 repo 內測試工具碼，含 fixture 以子行程執行的 shell 腳本及其遞移呼叫的 repo 內工具（編排者裁定，不豁免；
@@ -282,6 +305,19 @@ def not_applicable_cases(m: Any, side: Any) -> dict[str, str] | None:
     except Exception:
         return None
     return skipped
+
+
+def source_built_daemon_cases(m: Any, side: Any) -> frozenset[str]:
+    """DP-12：凍結處置登記受測 daemon 為 ``source_commit_build`` 的案。
+
+    沒有凍結處置檔或處置無法確立時回傳空集合：該案照 release 的規則核對，dev bundle 的 daemon 必然不符（fail closed）。
+    """
+    loaded = _side_plan(m, side)
+    if loaded is None or isinstance(loaded, str):
+        return frozenset()
+    table, plan = loaded
+    return frozenset(case_id for case_id, row in table.exit_rows(plan.exit_id, plan.platform).items()
+                     if "daemon" in row.source_built_components())
 
 
 def _load_release(m: Any, side: Any) -> tuple[bytes, dict[str, Any]] | str:
@@ -524,10 +560,34 @@ def _pair_problem(side: Any, when: str) -> str | None:
     return None
 
 
+def _ndjson_rows(path: Path) -> tuple[list[Any], bool]:
+    """讀 harness 附加的 NDJSON；回傳（各列, 是否每列都是 JSON 物件）。
+
+    壞掉的列以 ``None`` 留在原位，讓呼叫端看得到「有一筆讀不懂的紀錄」；檔案不存在等同零列，連結或讀不到不合格。
+    """
+    if not os.path.lexists(path):
+        return [], True
+    try:
+        if path.is_symlink() or not path.is_file():
+            return [], False
+        raw = path.read_bytes()
+    except OSError:
+        return [], False
+    rows: list[Any] = []
+    for line in raw.splitlines():
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            value = None
+        rows.append(value if isinstance(value, dict) else None)
+    return rows, all(row is not None for row in rows)
+
+
 def _source_files(run_path: Path) -> tuple[list[dict[str, str]], list[str]]:
     rows: list[dict[str, str]] = []
     missing: list[str] = []
-    for relative in SOURCE_FILES:
+    present = tuple(relative for relative in _OPTIONAL_SOURCE_FILES if os.path.lexists(run_path / relative))
+    for relative in (*SOURCE_FILES, *present):
         path = run_path / relative
         try:
             if path.is_symlink() or not path.is_file():
@@ -570,7 +630,7 @@ class _BlackboxRun:
         self.context_path = (Path(m.repo_root) / Path(m.candidate_context.path)).resolve()
         self.expected_context = {"sha256": m.candidate_context.sha256, "context": dict(m.candidate_context_doc)}
         self.case_map = {"path": m.case_list.path, "sha256": m.case_list.sha256}
-        self.implementation = "python" if str(side.daemon_exe).endswith("serialwrapd.py") else "rust"
+        self.implementation = ""
         self.release_bytes = b""
         self.release_sha = ""
         self.artifacts: dict[str, Any] = {}
@@ -579,6 +639,7 @@ class _BlackboxRun:
         self.release_bytes = data
         self.release_sha = _sha256(data)
         self.artifacts = _envelope_artifacts(document, self.release_sha)
+        self.implementation = str(_nested(document, "components", "daemon", "implementation"))
 
     def _release_copy_intact(self, run_path: Path) -> bool:
         path = run_path / SOURCE_RELEASE
@@ -587,8 +648,26 @@ class _BlackboxRun:
         except OSError:
             return False
 
-    def _identity_row(self, case_id: str, report: Mapping[str, Any]) -> dict[str, Any]:
-        """T5B 視圖：artifacts 取自報告 ``deployed_content.start`` 的量測（U12）。"""
+    def _collect_source_builds(self, run_path: Path) -> tuple[list[Any], str | None]:
+        """S-G：把 fixture 的建置紀錄收成 ``source/source-build.json``；回傳（各列, 受控 note 或 ``None``）。
+
+        各欄位的核對屬比較器（DP-12）與 ``verify_run_identity``；這裡只確認每列都是 JSON 物件，否則不產生收成檔。
+        """
+        builds, intact = _ndjson_rows(run_path / SOURCE_BUILD_LOG)
+        if not intact:
+            return builds, "source build log is invalid"
+        if builds:
+            try:
+                _write_new_json(run_path / SOURCE_BUILD, {"schema_version": SOURCE_BUILD_SCHEMA, "bundles": builds})
+            except OSError as exc:
+                return builds, f"cannot write source build evidence: {exception_label(exc)}"
+        return builds, None
+
+    def _identity_row(self, case_id: str, report: Mapping[str, Any], daemons: list[Any],
+                      source_builds: list[Any]) -> dict[str, Any]:
+        """T5B 視圖：artifacts 取自報告 ``deployed_content.start`` 的量測（U12）；daemon implementation 取自受測
+        daemon 行程的實測分類（ID-3），分不出來時為 ``None``。
+        """
         deployed = report.get("deployed_content")
         start = _nested(deployed, "start")
         start = start if isinstance(start, Mapping) else {}
@@ -598,9 +677,12 @@ class _BlackboxRun:
             "run_index": str(RUN_INDEX),
             "artifacts": {
                 "cli": {"sha256": start.get("cli_sha256")},
-                "daemon": {"implementation": self.implementation, "sha256": start.get("daemon_sha256")},
+                "daemon": {"implementation": measured_implementation(self.side, under_test_rows(daemons)),
+                           "sha256": start.get("daemon_sha256")},
                 "release_manifest_sha256": start.get("release_manifest_sha256"),
             },
+            "daemon_identity": daemons,
+            "source_builds": source_builds,
             "deployed_content": deployed,
             "stage3_context": report.get("stage3_context"),
         }
@@ -640,13 +722,19 @@ class _BlackboxRun:
             _write_new_json(run_path / SOURCE_INVARIANTS, {"schema_version": INVARIANT_SCHEMA, "invariants": []})
         except OSError as exc:
             problems.append(f"cannot write invariant evidence: {exception_label(exc)}")
+        daemons, intact = _ndjson_rows(run_path / SOURCE_DAEMON_ID)
+        if not intact:
+            problems.append("daemon identity evidence is invalid")
+        source_builds, build_problem = self._collect_source_builds(run_path)
+        if build_problem is not None:
+            problems.append(build_problem)
         source_rows, missing = _source_files(run_path)
         if failure is None:
             problems.extend(f"source file missing: {relative}" for relative in missing)
 
         report = evaluation.report
         if report is not None:
-            row = self._identity_row(case_id, report)
+            row = self._identity_row(case_id, report, daemons, source_builds)
             self.identity["runs"].append(row)
             self.identity["deployed_content"].append(row["deployed_content"])
             self.identity["stage3_context"].append(row["stage3_context"])
@@ -734,6 +822,9 @@ class _BlackboxRun:
                 source.mkdir(parents=True)
                 with open(run_path / SOURCE_RELEASE, "xb") as handle:
                     handle.write(self.release_bytes)
+                # ID-4：先建空檔；harness 沒寫任何列時就是零列，由 verify_run_identity 逐案點名。
+                with open(run_path / SOURCE_DAEMON_ID, "xb"):
+                    pass
             except OSError as exc:
                 _note(self.notes, case_id, f"cannot prepare run directory: {exception_label(exc)}")
                 if run_path.is_dir() and not run_path.is_symlink():
@@ -762,6 +853,11 @@ class _BlackboxRun:
             child_env[CLI_LOG_ENV] = str(run_path / SOURCE_CLI)
             child_env[ROOTS_ENV] = str(run_path / SOURCE_ROOTS)
             child_env["PYTHONDONTWRITEBYTECODE"] = "1"
+            child_env[DAEMON_ID_LOG_ENV] = str(run_path / SOURCE_DAEMON_ID)
+            child_env[SOURCE_BUILD_LOG_ENV] = str(run_path / SOURCE_BUILD_LOG)
+            child_env[SIDE_ROLE_ENV] = str(self.side.role)
+            child_env[DAEMON_IMPLEMENTATION_ENV] = self.implementation
+            child_env.pop(DAEMON_ROLE_ENV, None)
             # 依 manifest 角色判斷（A、B 的 label 都以 rust 開頭，不能用 label）；B 側不放寬，一律移除這個變數。
             if self.side.role == "baseline":
                 child_env[PAIR_MANIFEST_ENV] = str(Path(self.side.bundle_dir) / "release-manifest.json")
@@ -847,6 +943,12 @@ def _run_impl(
     rules_problem = _frozen_rules_problem(m)
     if rules_problem is not None:
         return infra(f"{rules_problem} ({label})")
+    # S-I：非預設執行地點的環境佐證；缺漏或與宣告不符時整側 INFRA，不啟動任何 pytest。
+    environment, environment_problem = execution_environment(m)
+    if environment_problem is not None:
+        return infra(f"{environment_problem} ({label})")
+    if environment is not None:
+        identity["execution_environment"] = environment
     # DP-10：處置在 A 配對包清點、release 載入與任何 pytest 之前決定；角色依 manifest（baseline／candidate）。
     loaded_plan = _side_plan(m, side)
     if isinstance(loaded_plan, str):
@@ -1008,4 +1110,4 @@ def run(
 
 
 __all__ = ["FROZEN_TEST_FILES", "FROZEN_TEST_TREES", "NOT_APPLICABLE", "RULES_FILE", "RUNNER", "SOURCE_FILES",
-           "not_applicable_cases", "run"]
+           "not_applicable_cases", "run", "source_built_daemon_cases"]

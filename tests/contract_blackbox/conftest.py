@@ -38,6 +38,7 @@ from bb_harness import (  # noqa: E402
     ab_label,
     is_rust,
     snapshot_systemd_user_unit,
+    stage3_side,
 )  # isolated_env 登記的隔離根與 session 防線
 import config_digest as _config_digest  # noqa: E402
 
@@ -76,9 +77,9 @@ _STANDARD_MARKERS = {
 }
 
 _BLACKBOX_MARKERS = {
-    "rust_only": "僅 Rust 輪執行；is_rust() 為假時 skip（原因 rust-only contract）",
-    "rust_daemon_only": "需要 Rust daemon artifact；Stage 1B Python daemon 收集時精確 deselect",
-    "needs_py_daemon": "需要 Python daemon 基線",
+    "rust_only": "僅 Rust 輪執行；is_rust() 為假（Stage 3：本側為 baseline）時 skip（原因 rust-only contract）",
+    "rust_daemon_only": "需要 Rust daemon artifact；Stage 1B 或 Stage 3 本側為 Python daemon 時，收集階段精確 deselect",
+    "needs_py_daemon": "需要 Python daemon 基線；Stage 3 本側為 Rust daemon 時 skip",
     "needs_delegation": "Rust 輪需要 Task 16 委派（Task 14 以 -m 'not needs_delegation' 排除）",
     "case": "P4 驗收案例綁定（對應 tests/acceptance/p4_case_map.yaml）",
     "pidns_rig": "自啟 daemon 並呼叫 CLI daemon start／restart／update／supervision 的 Linux rig；整段於獨立 pid namespace 重跑",
@@ -136,12 +137,25 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         _USER_UNIT_START_ERROR = f"起始快照讀取失敗：{type(exc).__name__}: {exc}"
 
 
+def _stage3_side() -> tuple[str, str] | None:
+    """本側的 (side role, daemon implementation)；不在 Stage 3 時為 None。身分不完整時整個 session 以用法錯誤結束。"""
+    try:
+        return stage3_side()
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
-    """Stage 1B 只缺 Rust daemon；保留凍結 argv，於 collection 階段排除此能力節點。"""
-    if ab_label() != "rust-1b":
+    """本側沒有 Rust daemon 時，保留凍結 argv，於 collection 階段排除需要它的節點。
+
+    Stage 1B 以 label `rust-1b` 辨識；Stage 3 兩側 label 都是 `rust-*`，改依本側 daemon implementation（機制設計 r4 ID-7）。
+    """
+    side = _stage3_side()
+    lacks_rust_daemon = ab_label() == "rust-1b" if side is None else side[1] == "python"
+    if not lacks_rust_daemon:
         return
     deselected = [
         item for item in items if item.get_closest_marker("rust_daemon_only") is not None
@@ -196,10 +210,14 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         pytest.skip("posix_only")
     if item.get_closest_marker("windows_native") and os.name != "nt":
         pytest.skip("windows_native：須於原生 Windows 執行（證據不足，非 PASS）")
+    # Stage 3（機制設計 r4 ID-7）：rust_only 是「契約只在 Rust 側成立」，依 side role；needs_py_daemon 依 daemon 實作。
+    side = _stage3_side()
     if item.get_closest_marker("rust_only"):
         from bb_harness import is_rust
-        if not is_rust():
+        if not (is_rust() if side is None else side[0] == "candidate"):
             pytest.skip("rust-only contract")
+    if item.get_closest_marker("needs_py_daemon") and side is not None and side[1] == "rust":
+        pytest.skip("needs python daemon")
 
 
 @pytest.fixture(scope="session")

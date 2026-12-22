@@ -1122,7 +1122,7 @@ def test_l15_identity_mismatch_detected(tmp_path: Path):
     _, b = _env_run(python_default, "B")
     violations = _suites().verify_run_identity(python_default.m, python_default.side("B"), b,
                                                expected_trees=python_default.expected_trees("B"))
-    assert "daemon implementation mismatch" in violations
+    assert f"daemon implementation mismatch: {PLAIN}" in violations
 
     ok = _ab_env(tmp_path, "perenv")
     for label in ("A", "B"):
@@ -1666,3 +1666,228 @@ def test_functest_verifiable_rule_shared(make_ctx, tmp_path):
     assert adapter == expected
     assert comparator == expected
     assert used["adapter"] & used["comparator"], used
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR3（機制設計 r4 §2.③ ID-3、ID-4；D-PR1b 裁定第 6 點）
+
+
+def _d3_verify(env: Any, label: str, result: Any) -> list[str]:
+    return _suites().verify_run_identity(env.m, env.side(label), result, expected_trees=env.expected_trees(label))
+
+
+def _d3_foreign_script(tmp_path: Path) -> str:
+    """本側配對包之外的 daemon 腳本（真實存在，不靠路徑不存在而被拒）。"""
+    script = tmp_path / "foreign" / "serialwrapd.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("# 配對包外的腳本\n", encoding="utf-8")
+    return str(script.resolve())
+
+
+@pytest.mark.parametrize("scenario", ["python_ok", "launcher_not_entry", "unmeasured", "foreign_script"])
+def test_verify_run_identity_a_side_classified(tmp_path: Path, scenario: str):
+    """T-35（ID-3）：L1.5 A 側身分列的 daemon 以實測分類判定，並與 A manifest 宣告的 python 比對。
+
+    量測在 runner 產生證據時就給定（不事後改身分列），A manifest 不改（``entry[0]`` 指向 runtime）：
+
+    - ``launcher_not_entry``：image 為 A 包 launcher 的 realpath、SHA 相符、在安裝目錄內、無量測錯誤；
+    - ``foreign_script``：image 為 A runtime，argv 的腳本在 A 包之外；
+    - 兩者分類器都回 None → ``daemon implementation mismatch: <case>``；同一 run 另有一筆合格量測也不能抵銷；
+    - ``unmeasured``：零量測 → ``deployed daemon unmeasured: <case>``；
+    - ``python_ok``：無違規。只有目標案的量測不同，另一案（與 B 側）維持合格，違規只可能來自目標案。
+    """
+    from tools.stage3 import daemon_identity
+
+    env = _ab_env(tmp_path, "t35")
+    side = env.side("A")
+    assert env.m.layer == "l1.5" and side.role == "baseline"
+    daemon = side.manifest_doc["components"]["daemon"]
+    assert daemon["implementation"] == "python" and daemon["entry"][0] == daemon["runtime"]["path"]
+    good = fs.live_row(side.bundle_dir)
+    runtime, flags, script = good["argv"][0], good["argv"][1:-1], good["argv"][-1]
+    assert script.endswith(".py")
+    bad = {
+        "launcher_not_entry": (fs.launcher_row(side.bundle_dir), daemon_identity.IMAGE_NOT_ENTRY),
+        "foreign_script": (fs.live_row(side.bundle_dir, argv=[runtime, *flags, _d3_foreign_script(tmp_path)]),
+                           daemon_identity.ARGV_NOT_ENTRY),
+    }
+    assert daemon_identity.classify(good, side.manifest_doc, side.bundle_dir) == (daemon_identity.PYTHON, None)
+    if scenario in bad:
+        row, reason = bad[scenario]
+        assert row["in_install"] is True and row["error"] is None
+        assert daemon_identity.classify(row, side.manifest_doc, side.bundle_dir) == (None, reason)
+        variants, expected = [[row], [good, row], [row, good]], f"daemon implementation mismatch: {PLAIN}"
+    elif scenario == "unmeasured":
+        variants, expected = [[]], f"deployed daemon unmeasured: {PLAIN}"
+    else:
+        variants, expected = [[good], [good, good]], None
+
+    for round_, rows in enumerate(variants, start=1):
+        env.functest.set(PLAIN, side="A", daemon_live=rows)
+        _, result = _env_run(env, "A", round=round_)
+        assert result.status == "PASS", result.notes
+        violations = _d3_verify(env, "A", result)
+        if expected is None:
+            assert violations == []
+        else:
+            assert expected in violations, (rows, violations)
+            assert set(violations) <= {expected, f"daemon implementation mismatch: {PLAIN}"}, violations
+    if expected is not None:
+        env.functest.set(PLAIN, side="A", daemon_live=[good])
+        _, restored = _env_run(env, "A", round=len(variants) + 1)
+        assert _d3_verify(env, "A", restored) == []
+
+
+def test_bridge_label_ignored_live_used(tmp_path: Path):
+    """T-36（ID-3、BR-I2）：bridge 身分列的 implementation 取自 live 量測的分類，不取 runner 自報的標籤。
+
+    1. A 標籤 rust、實測 python → 無違規；
+    2. A 標籤 python、實測 image 為 A 包 launcher（在安裝目錄內、無量測錯誤）→ 分類器得
+       ``(None, image_not_entry)`` → ``daemon implementation mismatch: <case>``；
+    3. B 標籤 python、實測為 B 包 launcher → 無違規（兩側同一規則）。
+    """
+    from tools.stage3 import daemon_identity
+
+    env = _ab_env(tmp_path, "t36", case_ids=[PLAIN])
+    a, b = env.side("A"), env.side("B")
+
+    def label(side: str, implementation: str, rows: list[dict[str, Any]]) -> None:
+        env.functest.set(PLAIN, side=side, daemon_live=rows,
+                         artifact_overrides={"daemon": {"implementation": implementation}})
+
+    def run(side: str, round_: int, implementation: str) -> list[str]:
+        inst, result = _env_run(env, side, round=round_)
+        assert result.status == "PASS", result.notes
+        labels = [manifest["artifacts"]["daemon"]["implementation"] for manifest in _manifests(inst.report_dir)
+                  if manifest["case_id"] == PLAIN]
+        assert labels == [implementation], "替身寫出的標籤必須是這一組情境指定的值"
+        return _d3_verify(env, side, result)
+
+    label("A", "rust", [fs.live_row(a.bundle_dir)])
+    assert run("A", 1, "rust") == [], "標籤 rust、實測 python 不得判不符"
+
+    launcher = fs.launcher_row(a.bundle_dir)
+    assert launcher["in_install"] is True and launcher["error"] is None
+    assert daemon_identity.classify(launcher, a.manifest_doc, a.bundle_dir) == (None, daemon_identity.IMAGE_NOT_ENTRY)
+    label("A", "python", [launcher])
+    assert run("A", 2, "python") == [f"daemon implementation mismatch: {PLAIN}"]
+
+    label("B", "python", [fs.live_row(b.bundle_dir)])
+    assert daemon_identity.classify(fs.live_row(b.bundle_dir), b.manifest_doc, b.bundle_dir) == (
+        daemon_identity.RUST, None)
+    assert run("B", 1, "python") == [], "標籤 python、實測 rust 的 B 側不得判不符"
+
+
+def test_l23_empty_side_requires_no_identity(tmp_path: Path):
+    """C-1（D-PR1b 裁定第 6 點）：L2／L3 本側沒有任何案例交給引擎、只寫 NA 紀錄時，不記身分違規，也不產生身分列。
+
+    免除依據是處置，不是「身分列是空的」：同一份空身分，配上本側要執行的處置（NA_A 的 B 側、或全部 FULL）時，
+    仍須記身分缺漏。
+    """
+    import fakes_suites_l23 as f23
+
+    missing = {"cli not pinned", "deployed content unmeasured"}
+
+    def violations(env: Any, m: Any, label: str, result: Any) -> list[str]:
+        return _suites().verify_run_identity(m, env.side(label), result, expected_trees=env.expected_trees(label))
+
+    with f23.registered():
+        for layer in ("l2", "l3"):
+            env = fs.ab_env(tmp_path / layer, layer=layer)
+            cases = list(env.m.case_ids)
+            for label, round_, fields in (("A", 1, fd.na_both_fields), ("B", 1, fd.na_both_fields),
+                                          ("A", 2, fd.na_a_fields)):
+                where = (layer, label, round_)
+                m, _ = f23.freeze_disposition(env.m, {case_id: fields() for case_id in cases})
+                result = env.run(label, m=m, round=round_)
+                assert result.status == "PASS", (where, result.notes)
+                records = list(Path(env.instance(label, round_).report_dir).rglob("runner-observation.json"))
+                assert len(records) == len(cases), where
+
+                assert violations(env, m, label, result) == [], where
+                assert not result.identity.get("runs"), (where, result.identity)
+                assert not result.identity.get("deployed_content"), (where, result.identity)
+
+                if fields is fd.na_a_fields:
+                    assert missing <= set(violations(env, m, "B", result)), where
+                executed, _ = f23.freeze_disposition(env.m, {})
+                assert missing <= set(violations(env, executed, label, result)), where
+
+
+@pytest.mark.parametrize("scenario", ["impl_mismatch", "unmeasured"])
+def test_verify_run_identity_case_suffix(tmp_path: Path, scenario: str):
+    """F-5（s3.md 2026-12-22 登記規則）：L1.5 的 ``daemon implementation mismatch`` 與 ``deployed daemon unmeasured``
+    帶 ``: <case>``，只點名違規的案；L2／L3 沒有逐案列，字串不帶案例。
+    """
+    import fakes_suites_l23 as f23
+
+    text = {"impl_mismatch": "daemon implementation mismatch", "unmeasured": "deployed daemon unmeasured"}[scenario]
+    env = _ab_env(tmp_path, "f5")
+    for label in ("A", "B"):
+        side = env.side(label)
+        wrong = (fs.launcher_row(side.bundle_dir) if label == "A"
+                 else fs.launcher_row(side.bundle_dir, in_install=False))
+        env.functest.set(PLAIN, side=label, daemon_live=[wrong] if scenario == "impl_mismatch" else [])
+        _, result = _env_run(env, label)
+        assert result.status == "PASS", result.notes
+        expected = {f"daemon implementation mismatch: {PLAIN}"}
+        if scenario == "unmeasured":
+            expected.add(f"deployed daemon unmeasured: {PLAIN}")
+        assert set(_d3_verify(env, label, result)) == expected, label
+
+    with f23.registered():
+        for layer in ("l2", "l3"):
+            env = fs.ab_env(tmp_path / layer, layer=layer)
+            env.engine.set("B", live=[] if scenario == "unmeasured" else [
+                f23.live_record(4202, env.side("B").bundle_dir / "release-manifest.json")] * 2)
+            violations = _d3_verify(env, "B", env.run("B"))
+            assert text in violations, (layer, violations)
+            assert not any(item.startswith(f"{text}:") for item in violations), (layer, violations)
+
+
+def test_identity_partition_fails_closed_on_ambiguous_input():
+    """登記規則的分級只有一份，對任何輸入都不拋例外；歸屬不明的一律列未核實。
+
+    涵蓋審查列出的反例：偽造的案例後綴、案例名含冒號、單案級與整側級並存、同一案的兩筆違規、核對沒完成（空清單）。
+    """
+    suites = _suites()
+    cases = ("case-a", "case-b", "case-a:x")
+
+    def row(case: Any) -> dict[str, Any]:
+        return {"side": "b", "case": case, "source_ref": f"{case}/x", "round": 1}
+
+    found = {"failures": [row("case-a"), row("case-b"), row("case-outside")], "unverified_failures": [row("case-b")],
+             "safety_violations": ["B:case-a:inv", "B:case-b:inv", "B:case-a:x:inv", "B:inv", "A:case-b:inv", None]}
+
+    def split(violations: Any, case_ids: Any = cases) -> tuple[Any, Any, Any]:
+        trusted, rows, tokens = suites.partition_side_findings("B", case_ids, violations, found)
+        assert len(trusted["failures"]) + len(trusted["unverified_failures"]) + len(rows) == 4
+        assert len(trusted["safety_violations"]) + len(tokens) == 6
+        assert all(item["unverified_reason"] for item in rows) and all(why for _token, why in tokens)
+        return ([item["case"] for item in trusted["failures"]], trusted["safety_violations"],
+                [token for token, _why in tokens])
+
+    everything = ([], [], found["safety_violations"])
+    # 單案級：違規案、凍結集合外的案、歸不到案例或歸屬有歧義的 token 列未核實；其餘照已核實處理。
+    only_a = (["case-b"], ["B:case-b:inv"], ["B:case-a:inv", "B:case-a:x:inv", "B:inv", "A:case-b:inv", None])
+    for violations in (["daemon identity missing: case-a"],
+                       ["daemon identity missing: case-a", "daemon implementation mismatch: case-a"]):
+        assert split(violations) == only_a, violations
+    # 後綴以整段比對：「case-a:x」是另一案，不得只取冒號前段當成 case-a。
+    assert split(["run identity missing: case-a:x"]) == (
+        ["case-a", "case-b"], ["B:case-a:inv", "B:case-b:inv"], ["B:case-a:x:inv", "B:inv", "A:case-b:inv", None])
+
+    side_wide = [
+        [], None, "daemon identity missing: case-a", [None], [["daemon identity missing: case-a"]],
+        ["daemon identity missing: case-outside"], ["daemon identity missing: case-a "],
+        ["daemon identity missing: case-a, case-b"], ["daemon identity missing: <withheld>"],
+        ["daemon identity missing"], ["daemon implementation mismatch"], ["deployed daemon unmeasured"],
+        ["cli sha256 mismatch: case-a"], [" daemon identity missing: case-a"],
+        ["daemon identity missing: case-a", "cli sha256 mismatch"],
+        ["deployed tree mismatch", "daemon identity missing: case-a"],
+    ]
+    for violations in side_wide:
+        assert split(violations) == everything, violations
+    for case_ids in ((), None, (None, 3)):
+        assert split(["daemon identity missing: case-a"], case_ids) == everything, case_ids
+    # 名稱不能原樣印出的案例，違規字串只會是 ``<withheld>``：不得配到剛好叫這個名字的案。
+    assert split(["daemon identity missing: <withheld>"], ("<withheld>", *cases)) == everything

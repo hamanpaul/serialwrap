@@ -9,12 +9,16 @@ Stage 3 處置表機制設計 r4 §6.2 改寫 L23-5：daemon implementation 改�
 - ``fakes_suites.ab_env(layer="l2"|"l3")`` 只在本檔 autouse fixture 的註冊 context 內可用（U10）。
 - 規則中寫死的受控字串照設計斷言；設計未寫死的字串不猜，只斷言狀態、呼叫次數與 ``endpoints.json``。
 
+D-PR1b（檔尾一節）：L2／L3 adapter 依凍結處置表選案（Stage 3 機制設計 r4 DP-6、DP-10 與 T-15a），
+L3 本側集合小於 tier 選案時依 tier 順序逐案 ``--only``（擁有者 2026-12-19 裁決 (a)）。
+
 本檔為 core_portable：Linux 與 Windows CI 都會執行；只用替身與暫存檔。
 """
 from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import importlib
 import json
 import re
@@ -27,9 +31,10 @@ from typing import Any
 import pytest
 import yaml
 
+import fakes_disposition as fd
 import fakes_suites as fs
 import fakes_suites_l23 as f23
-from tools.stage3 import ab_manifest, daemon_identity, required_cases
+from tools.stage3 import ab_diff, ab_manifest, daemon_identity, disposition, required_cases
 from tools.stage3.ab_verdict import compare_l2_reports
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
@@ -1131,3 +1136,959 @@ def test_l23_daemon_pid_change_not_violation(tmp_path):
     assert [item["pid"] for item in live] == [4202, 5303]
     assert rows[0]["artifacts"]["daemon"]["implementation"] == "rust"
     assert _verify(env, "B", run) == []
+
+
+# ---------------------------------------------------------------- D-PR1b：依處置表選案（機制設計 r4 DP-6、DP-10）
+#
+# 處置表由 ``f23.freeze_disposition`` 合成並以單檔項目凍結進 ``m.tools``；本側集合一律用正式的
+# ``tools.stage3.disposition`` 先做 fixture 自檢。L3 的「本側集合小於 tier」一律由處置表造成
+# （manifest 維持完整分母），不靠縮小 ``m.case_ids``（那是沒有處置表時的 C-12）。
+
+# tier 順序（p0-doctor 在 p0-blog-clean 之前）與字母序不同，可分辨依 ``run_ids`` 排序與依 tier 排序。
+L3_SUBSET = ("p0-doctor", "p0-blog-clean", "p1-cmd-modes", "rm-topo-direct")
+L3_SUBSET_3 = ("p0-doctor", "p0-blog-clean", "p1-cmd-modes")
+TIER_MISMATCH_NOTE = "realhw tier selection differs from the frozen case set"
+UNREQUESTED_NOTE = "report contains unrequested case"
+SKIPPED_BY_TIMEOUT_NOTE = "case not run after suite timeout"
+
+
+def _na_both(case_ids: Sequence[str]) -> dict[str, Any]:
+    return {case_id: fd.na_both_fields() for case_id in case_ids}
+
+
+def _l3_keep(env: f23.L23AbEnv, keep: Sequence[str], *, na_a: Sequence[str] = (), m: Any = None
+             ) -> tuple[Any, str]:
+    """本出口只留 ``keep``（兩側都跑）與 ``na_a``（只跑 B），其餘登記 NA_BOTH。"""
+    manifest = env.m if m is None else m
+    fields = _na_both([case_id for case_id in manifest.case_ids if case_id not in {*keep, *na_a}])
+    fields.update({case_id: fd.na_a_fields() for case_id in na_a})
+    return f23.freeze_disposition(manifest, fields)
+
+
+def _side_set(m: Any, label: str) -> set[str]:
+    """fixture 自檢：以正式 loader 與 ``execution_plan`` 算出本側在本段應交給引擎的案。"""
+    side = next(item for item in m.sides if item.label == label)
+    table = disposition.load_frozen(m)
+    assert table is not None
+    return set(disposition.plan_for_manifest(m, side, table).run_ids) & set(m.case_ids)
+
+
+def _tier_order(m: Any, case_ids: Sequence[str]) -> list[str]:
+    wanted = set(case_ids)
+    return [case_id for case_id in f23.realhw_tier_ids(m.suite.tier) if case_id in wanted]
+
+
+def _run_calls(env: f23.L23AbEnv, label: str, **kwargs: Any) -> tuple[Any, list[dict[str, Any]]]:
+    """執行一側，回傳（結果, 這一次新增的引擎呼叫）。"""
+    before = len(env.runner.engine_calls())
+    run = env.run(label, **kwargs)
+    return run, env.runner.engine_calls()[before:]
+
+
+def _requested_ids(calls: Sequence[Mapping[str, Any]]) -> list[str]:
+    """引擎實際被要求執行的案（依呼叫與參數順序）；realhw 以整個 tier 執行時記 ``<tier>``。"""
+    ids: list[str] = []
+    for call in calls:
+        argv = [str(token) for token in call["argv"]]
+        if call["kind"] == "testpilot":
+            ids.extend(argv[index + 1] for index, token in enumerate(argv) if token == "--case")
+        else:
+            ids.append(argv[argv.index("--only") + 1] if "--only" in argv else "<tier>")
+    return ids
+
+
+def _assert_only_argv(argv: Sequence[Any]) -> None:
+    tokens = [str(token) for token in argv]
+    assert tokens.count("--only") == 1, tokens
+    assert not any(token.partition("=")[0] in {"--tier", "--skip"} for token in tokens), tokens
+
+
+def _na_files(run: Any) -> set[str]:
+    root = Path(run.report_dir)
+    return {path.relative_to(root).as_posix() for path in root.rglob("runner-observation.json")}
+
+
+def _assert_na_records(run: Any, m: Any, expected: Mapping[str, str], sha256: str) -> None:
+    """R3／DP-6：恰為 ``expected``（案 → 處置碼）各一筆 v2 NA 紀錄，且比較器的 v2 檢查接受。
+
+    比較器的 ``load_case_runs`` 目前不掃 regression／realhw 目錄，所以直接以它的單一 run 載入與 v2 核對函式驗證。
+    """
+    runner = RUNNER_NAME[m.layer]
+    root = Path(run.report_dir)
+    assert _na_files(run) == {f"{case_id}/{runner}/1/runner-observation.json" for case_id in expected}, run.notes
+    case_runners = disposition.runner_by_case(Path(m.repo_root) / m.case_list.path)
+    for case_id, code in expected.items():
+        run_dir = root / case_id / runner / "1"
+        assert sorted(path.name for path in run_dir.iterdir()) == ["runner-observation.json"]
+        document = json.loads((run_dir / "runner-observation.json").read_text(encoding="utf-8"))
+        assert document == fd.na_record_v2(case_id, runner=runner, disposition=code, disposition_sha256=sha256)
+        loaded = ab_diff._load_run(case_id, run_dir, root)
+        assert ab_diff._na_record_valid(loaded, code, sha256, case_runners.get(case_id)), (case_id, loaded.problems)
+
+
+@pytest.mark.parametrize("scenario", ["l2_subset", "l3_subset", "empty_side"])
+def test_l23_adapter_skips_engine_per_disposition(tmp_path, scenario):
+    """T-15a（DP-10；R1、R4、R7）：處置規定本側不跑的案不交給引擎。
+
+    - L2：``--case`` 只含本側集合，順序同 ``m.case_ids``；
+    - L3：本側集合小於 tier 選案 → 依 tier 順序逐案 ``--only``，不用 ``--tier``／``--skip``；
+    - 本側集合為空：不呼叫引擎、不做引擎前檢查與監管探測，照寫 NA 紀錄與 ``endpoints.json``；
+      狀態比照 L1.5 adapter 的「只有 NA」（PASS、rc None、沒有身分列）。
+    """
+    if scenario == "empty_side":
+        for layer in ("l2", "l3"):
+            env = _env(tmp_path, layer, name=f"env-{layer}")
+            # 模板內容與凍結 SHA 不符：若仍做引擎前檢查，本側會變成 INFRA。
+            frozen = env.m.suite.testbed_template if layer == "l2" else env.m.suite.realhw_config_template
+            path = env.repo / frozen.path
+            path.write_bytes(path.read_bytes() + b"\n")
+            m, sha = f23.freeze_disposition(env.m, _na_both(env.m.case_ids))
+            for label in ("A", "B"):
+                assert _side_set(m, label) == set()
+                run = env.run(label, m=m)
+                assert env.runner.calls == [], (layer, label, run.notes)
+                assert run.status == "PASS", (layer, label, run.notes)
+                assert run.rc is None
+                assert _rows(run) == []
+                assert run.identity.get("report_path") is None
+                assert _endpoints(run)["endpoints"] == [m.endpoint]
+                _assert_na_records(run, m, {case_id: fd.NA_BOTH for case_id in m.case_ids}, sha)
+        return
+
+    if scenario == "l2_subset":
+        env = _env(tmp_path, "l2", case_ids=[REG_PLAIN, REG_PLAIN_2, REG_PLAIN_3])
+        m, sha = f23.freeze_disposition(env.m, {REG_PLAIN_2: fd.na_a_fields(), REG_PLAIN_3: fd.na_both_fields()})
+        selected = {"A": {REG_PLAIN}, "B": {REG_PLAIN, REG_PLAIN_2}}
+        skipped = {"A": {REG_PLAIN_2: fd.NA_A, REG_PLAIN_3: fd.NA_BOTH}, "B": {REG_PLAIN_3: fd.NA_BOTH}}
+        for label in ("A", "B"):
+            assert _side_set(m, label) == selected[label]
+            run, calls = _run_calls(env, label, m=m)
+            assert len(calls) == 1, run.notes
+            expected = ["run", "serialwrap_regression"]
+            for case_id in m.case_ids:
+                if case_id in selected[label]:
+                    expected.extend(["--case", case_id])
+            assert [str(token) for token in calls[0]["argv"][1:]] == expected
+            assert run.status == "PASS", (label, run.notes)
+            _assert_na_records(run, m, skipped[label], sha)
+        return
+
+    env = _env(tmp_path, "l3")
+    keep, na_a = ("p0-doctor", "p0-blog-clean"), ("p1-cmd-modes",)
+    m, sha = _l3_keep(env, keep, na_a=na_a)
+    na_both = {case_id: fd.NA_BOTH for case_id in m.case_ids if case_id not in {*keep, *na_a}}
+    selected = {"A": set(keep), "B": {*keep, *na_a}}
+    skipped = {"A": {**na_both, na_a[0]: fd.NA_A}, "B": na_both}
+    for label in ("A", "B"):
+        assert _side_set(m, label) == selected[label]
+        run, calls = _run_calls(env, label, m=m)
+        assert _requested_ids(calls) == _tier_order(m, selected[label]), (label, run.notes)
+        for call in calls:
+            _assert_only_argv(call["argv"])
+        assert run.status == "PASS", (label, run.notes)
+        _assert_na_records(run, m, skipped[label], sha)
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_full_disposition_keeps_5b3_behavior(tmp_path, layer):
+    """B-01（R2、R6；守門列）：本出口全 FULL 的凍結處置表，引擎 argv、呼叫次數、報告路徑、身分列與沒有處置表時相同。"""
+    env = _env(tmp_path, layer)
+    m, _ = f23.freeze_disposition(env.m, {})
+    table = disposition.load_frozen(m)
+    assert {row.disposition for row in table.exit_rows(m.exit_item_id, m.platform).values()} == {fd.FULL}
+
+    def shape(label: str, round_: int, manifest: Any) -> dict[str, Any]:
+        before_supervisor = len(env.runner.supervisor_calls())
+        run, calls = _run_calls(env, label, round=round_, m=manifest)
+        inst = env.instance(label, round_)
+
+        def normalized(token: Any) -> str:
+            text = str(token)
+            for path, marker in ((inst.report_dir, "<report>"), (inst.root, "<root>")):
+                text = text.replace(str(Path(path).resolve()), marker).replace(str(path), marker)
+            return text
+
+        return {
+            "argv": [[normalized(token) for token in call["argv"]] for call in calls],
+            "status": run.status,
+            "report_path": run.identity.get("report_path"),
+            "rows": [row["case_ids"] for row in _rows(run)],
+            "notes": list(run.notes),
+            "na_files": _na_files(run),
+            "supervisor_calls": len(env.runner.supervisor_calls()) - before_supervisor,
+        }
+
+    for label in ("A", "B"):
+        without = shape(label, 1, env.m)
+        with_table = shape(label, 2, m)
+        assert len(without["argv"]) == 1 and without["status"] == "PASS", without
+        if layer == "l3":
+            assert "--tier" in without["argv"][0] and "--only" not in without["argv"][0]
+        assert with_table == without, label
+
+
+@pytest.mark.parametrize(("layer", "side"), [("l2", "a"), ("l2", "b"), ("l3", "a"), ("l3", "b")],
+                         ids=["l2-a", "l2-b", "l3-a", "l3-b"])
+def test_l23_na_record_v2_written(tmp_path, layer, side):
+    """B-02（R3、DP-6、EL-6）：NA_A 只在 A 側寫、B 側照跑；NA_BOTH 兩側都寫；紀錄通過比較器的 v2 檢查；
+    只替本側本次分到的案寫；非預設地點一律不寫。"""
+    label = side.upper()
+    if layer == "l2":
+        env = _env(tmp_path, "l2", case_ids=[REG_PLAIN, REG_PLAIN_2, REG_PLAIN_3])
+        controls, na_a, na_both = (REG_PLAIN,), REG_PLAIN_2, [REG_PLAIN_3]
+        # 不在本次 manifest 的案也登記 NA_BOTH：不屬本次分到的案，不得替它寫紀錄。
+        outside = {REG_DESTRUCTIVE: fd.na_both_fields()}
+    else:
+        env = _env(tmp_path, "l3")
+        controls, na_a = ("p0-doctor", "p0-selftest"), "p0-cmd-async"
+        na_both = [case_id for case_id in env.m.case_ids if case_id not in {*controls, na_a}]
+        outside = {}
+    fields = {**_na_both(na_both), na_a: fd.na_a_fields(), **outside}
+    m, sha = f23.freeze_disposition(env.m, fields)
+    skipped = {case_id: fd.NA_BOTH for case_id in na_both}
+    if side == "a":
+        skipped[na_a] = fd.NA_A
+    selected = set(m.case_ids) - set(skipped)
+    assert _side_set(m, label) == selected
+
+    run, calls = _run_calls(env, label, m=m)
+
+    assert sorted(_requested_ids(calls)) == sorted(selected), run.notes
+    assert run.status == "PASS", run.notes
+    _assert_na_records(run, m, skipped, sha)
+
+    # 非預設地點（EL-6）：控制案登記在 EL-2、manifest 也在 EL-2；本段只跑控制案，不寫任何 NA 紀錄。
+    fields.update({case_id: {"execution_location": "EL-2"} for case_id in controls})
+    elsewhere, _ = f23.freeze_disposition(env.m, fields)
+    elsewhere = dataclasses.replace(elsewhere, execution_location="EL-2")
+    assert _side_set(elsewhere, label) == set(controls)
+
+    run, calls = _run_calls(env, label, round=2, m=elsewhere)
+
+    assert sorted(_requested_ids(calls)) == sorted(controls), run.notes
+    assert _na_files(run) == set()
+    assert run.status == "PASS", run.notes
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_na_record_write_failure_is_infra(tmp_path, layer):
+    """B-03（R3）：NA 紀錄寫不進去 → 本側 INFRA，不得當成已寫。"""
+    if layer == "l2":
+        env = _env(tmp_path, "l2", case_ids=[REG_PLAIN, REG_PLAIN_3])
+        blocked = REG_PLAIN_3
+        m, _ = f23.freeze_disposition(env.m, _na_both([blocked]))
+    else:
+        env = _env(tmp_path, "l3")
+        blocked = "p0-cmd-async"
+        m, _ = _l3_keep(env, ("p0-doctor", "p0-selftest"))
+    # 案目錄的位置放一個一般檔案，NA 紀錄的目錄就建不起來（各平台一致）。
+    (Path(env.instance("B").report_dir) / blocked).write_text("占位\n", encoding="utf-8")
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    requested = _requested_ids(calls)
+    assert blocked not in requested and "<tier>" not in requested, (requested, run.notes)
+    assert run.status == "INFRA_ERROR", run.notes
+    assert any(blocked in note for note in run.notes), run.notes
+    assert not _has(run, TIER_MISMATCH_NOTE), run.notes
+
+
+def test_l23_preflight_ignores_na_cases(tmp_path):
+    """B-04（R1、R5）：處置規定本側不跑的破壞性案或需要額外能力（remote 容器）的案，不影響本側的執行前檢查與選案。"""
+    env = _env(tmp_path, "l2", case_ids=[REG_PLAIN, REG_DESTRUCTIVE])
+    assert f23.destructive_cases(env.repo, env.m.case_ids) == [REG_DESTRUCTIVE]
+    doc = _template_doc("l2")
+    doc["allow_destructive"] = False
+    forbidding = f23.with_template(env.m, doc)
+    m, _ = f23.freeze_disposition(forbidding, _na_both([REG_DESTRUCTIVE]))
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == [REG_PLAIN], run.notes
+    assert run.status == "PASS", run.notes
+
+    # NA_A：A 側不受影響；B 側仍要跑那個破壞性案，檢查照擋（只看本側集合，不是一律放行）。
+    m, _ = f23.freeze_disposition(forbidding, {REG_DESTRUCTIVE: fd.na_a_fields()})
+    run, calls = _run_calls(env, "A", round=2, m=m)
+    assert _requested_ids(calls) == [REG_PLAIN], run.notes
+    assert run.status == "PASS", run.notes
+    run, calls = _run_calls(env, "B", round=2, m=m)
+    assert calls == [], run.notes
+    assert run.status == "INFRA_ERROR"
+    assert _has(run, "destructive cases selected but testbed forbids them"), run.notes
+
+    env = _env(tmp_path, "l3", name="env-l3")
+    remote = [case_id for case_id in env.m.case_ids if case_id.startswith("rm-")]
+    m, _ = f23.freeze_disposition(f23.with_suite(env.m, tier="p0,p1"), _na_both(remote))
+    assert remote and _side_set(m, "B") == set(f23.realhw_tier_ids("p0,p1"))
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == ["<tier>"], run.notes
+    argv = calls[0]["argv"]
+    assert argv[argv.index("--tier") + 1] == "p0,p1"
+    assert run.status == "PASS", run.notes
+
+
+def _records_with_argv(node: Any, argv: list[str]) -> list[Mapping[str, Any]]:
+    """``realhw-run.json`` 中 ``argv`` 等於指定值的紀錄（不指定外層容器的鍵名）。"""
+    found: list[Mapping[str, Any]] = []
+    if isinstance(node, Mapping):
+        if node.get("argv") == argv:
+            found.append(node)
+        for value in node.values():
+            found.extend(_records_with_argv(value, argv))
+    elif isinstance(node, list):
+        for value in node:
+            found.extend(_records_with_argv(value, argv))
+    return found
+
+
+def test_l3_subset_runs_only_in_tier_order(tmp_path):
+    """B-05（R7）：逐案 argv 都是 ``--only <id>``、沒有 ``--tier``／``--skip``，順序等於 tier 凍結選案；
+    監管檢查與寫 config 各只做一次且在第一案之前；每次呼叫的 argv、rc、起訖時間都記在 ``realhw-run.json``。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET)
+    assert _side_set(m, "B") == set(L3_SUBSET)
+    expected = _tier_order(m, L3_SUBSET)
+    assert len(expected) == 4
+    assert expected != sorted(L3_SUBSET)
+    assert expected != [case_id for case_id in m.case_ids if case_id in L3_SUBSET]
+    failing = expected[2]
+    env.engine.set_case(failing, verdicts={failing: "FAIL"})
+
+    def mark_config(record: dict[str, Any]) -> None:
+        # 呼叫結束後在 config 檔尾加一個空白；之後若重寫 config，這些空白會消失。
+        path = Path(record["config"])
+        path.write_bytes(path.read_bytes() + b" ")
+
+    env.engine.after_call = mark_config
+    inst = env.instance("B")
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run.notes
+    for call in calls:
+        argv = [str(token) for token in call["argv"]]
+        _assert_only_argv(argv)
+        assert argv[0] == sys.executable and argv[1:3] == ["-m", "realhw"]
+        assert Path(argv[argv.index("--config") + 1]) == Path(inst.root) / "realhw-config.json"
+        assert call["cwd"] is not None and Path(call["cwd"]).resolve() == Path(m.repo_root).resolve()
+    report_dirs = {call["argv"][call["argv"].index("--report-dir") + 1] for call in calls}
+    assert len(report_dirs) == len(calls), report_dirs
+
+    supervisor = env.runner.supervisor_calls()
+    assert len([call for call in supervisor if "supervision-mode" in call["argv"]]) == 1
+    assert len(env.runner.of_kind("systemctl")) == 4  # user／system × is-enabled／is-active，一輪
+    first_case = env.runner.calls.index(calls[0])
+    assert all(env.runner.calls.index(call) < first_case for call in supervisor)
+
+    seen = [record["config_bytes"] for record in env.engine.invocations]
+    assert seen == [seen[0] + b" " * index for index in range(len(expected))]
+    config = json.loads(seen[0])
+    assert config["serialwrap_exe"] == str(env.side("B").cli_exe)
+    assert config["endpoint"] == m.endpoint
+
+    assert run.status == "FAIL", run.notes
+    assert run.identity.get("supervisor_absent") is True
+    document = f23.read_json(Path(run.report_dir) / "realhw-run.json")
+    for case_id, call in zip(expected, calls):
+        records = _records_with_argv(document, [str(token) for token in call["argv"]])
+        assert records, (case_id, document)
+        for record in records:
+            assert record.get("rc") == (1 if case_id == failing else 0), (case_id, record)
+            assert record.get("started_at_utc") and record.get("finished_at_utc"), (case_id, record)
+    assert [record["case_id"] for record in document["runs"]] == expected
+    assert [record["argv"] for record in document["runs"]] == [[str(token) for token in call["argv"]] for call in calls]
+    assert "argv" not in document
+    assert document["rc"] == 1 and run.rc == 1  # 彙總 rc 取最大值
+
+
+def test_l3_subset_case_outside_tier_is_infra(tmp_path):
+    """B-06（R7）：本側集合小於 tier 選案時，只要有一案不在 tier 的凍結選案內 → INFRA，引擎與監管探測都不呼叫。"""
+    env = _env(tmp_path, "l3")
+    narrowed = f23.with_suite(env.m, tier="p0")
+    inside, mixed = ("p0-doctor", "p0-selftest"), ("p0-doctor", "p1-cmd-modes")
+    assert set(inside) < set(f23.realhw_tier_ids("p0")) and "p1-cmd-modes" not in f23.realhw_tier_ids("p0")
+
+    # 正向對照：本側集合全在 tier 內 → 逐案執行。沒有這一步，下面的「0 次呼叫」在舊行為下也成立。
+    m, _ = _l3_keep(env, inside, m=narrowed)
+    run, calls = _run_calls(env, "B", m=m)
+    assert _requested_ids(calls) == _tier_order(m, inside), run.notes
+    assert run.status == "PASS", run.notes
+
+    m, _ = _l3_keep(env, mixed, m=narrowed)
+    assert _side_set(m, "B") == set(mixed)
+    supervisor_before = len(env.runner.supervisor_calls())
+
+    run, calls = _run_calls(env, "B", round=2, m=m)
+
+    assert calls == [], run.notes
+    assert len(env.runner.supervisor_calls()) == supervisor_before
+    assert run.status == "INFRA_ERROR"
+    assert _has(run, TIER_MISMATCH_NOTE), run.notes
+
+
+@pytest.mark.parametrize("failure", ["launch_error", "timeout", "preflight_refused", "report_invalid"])
+def test_l3_subset_one_case_infra_continues(tmp_path, failure):
+    """B-07（R7）：某一案啟動失敗、逾時、preflight 拒跑或報告不可核對 → 本側 INFRA，其餘案照常執行；
+    另有可核對的 FAIL（在出問題那案之前或之後）時本側為 FAIL。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET)
+    expected = _tier_order(m, L3_SUBSET)
+    bad = expected[1]
+    behavior = {
+        "launch_error": {"launch_error": OSError("synthetic launch failure")},
+        "timeout": {"timed_out": True},  # 時鐘不動：共用期限未用完
+        "preflight_refused": {"rc": 2, "results_override": []},
+        "report_invalid": {"raw_report": "{不是 JSON\n"},
+    }[failure]
+
+    for round_, failing in enumerate((None, expected[0], expected[3]), start=1):
+        env.engine.by_case.clear()
+        env.engine.set_case(bad, **behavior)
+        if failing is not None:
+            env.engine.set_case(failing, verdicts={failing: "FAIL"})
+
+        run, calls = _run_calls(env, "B", round=round_, m=m)
+
+        assert _requested_ids(calls) == expected, (failing, run.notes)
+        assert run.status == ("INFRA_ERROR" if failing is None else "FAIL"), (failing, run.notes)
+        assert any(bad in note for note in run.notes), (failing, run.notes)
+        rows = [row["case_ids"] for row in _rows(run)]
+        for case_id in expected:
+            if case_id != bad:
+                assert rows.count([case_id]) == 1, (failing, case_id, rows)
+        document = f23.read_json(Path(run.report_dir) / "realhw-run.json")
+        assert [record["case_id"] for record in document["runs"]] == expected, (failing, document)
+        others = 1 if failing is not None else 0
+        aggregated = {"launch_error": None, "timeout": others, "preflight_refused": 2, "report_invalid": others}
+        assert document["rc"] == aggregated[failure] and run.rc == aggregated[failure], (failing, document)
+
+
+def test_l3_subset_shared_deadline(tmp_path):
+    """B-08（R7）：整段共用一個 suite 期限；第 2 案後用完，剩下的案不執行並各留一筆說明，本側 INFRA。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET)
+    expected = _tier_order(m, L3_SUBSET)
+    budget = float(m.suite.timeout_s)
+    now = [0.0]
+
+    def advance(_record: dict[str, Any]) -> None:
+        # 由引擎呼叫事件推進時鐘：第 1 案用掉 40%，第 2 案結束時恰到期限（run_side 外層的逾時檢查不觸發）。
+        now[0] = budget * 0.4 if len(env.engine.invocations) == 1 else budget
+
+    env.engine.after_call = advance
+
+    run, calls = _run_calls(env, "B", m=m, clock=lambda: now[0])
+
+    assert _requested_ids(calls) == expected[:2], run.notes
+    _assert_remaining_timeout(calls[0], budget)
+    _assert_remaining_timeout(calls[1], budget - budget * 0.4)
+    assert run.status == "INFRA_ERROR", run.notes
+    skipped = [note for note in run.notes if SKIPPED_BY_TIMEOUT_NOTE in note]
+    assert sorted(skipped) == sorted(f"{case_id}: {SKIPPED_BY_TIMEOUT_NOTE}" for case_id in expected[2:]), run.notes
+
+
+def _associates(node: Any, case_id: str, digest: str) -> bool:
+    """合成檔是否（在 ``results`` 之外的任一處）把 ``case_id`` 與 ``digest`` 對在一起；不指定鍵名。"""
+    if isinstance(node, Mapping):
+        value = node.get(case_id)
+        if value == digest or (isinstance(value, Mapping) and digest in value.values()):
+            return True
+        texts = [item for item in node.values() if isinstance(item, str)]
+        if digest in texts and any(text == case_id or f"cases/{case_id}/" in text for text in texts):
+            return True
+        return any(_associates(item, case_id, digest) for key, item in node.items() if key != "results")
+    if isinstance(node, list):
+        return any(_associates(item, case_id, digest) for item in node)
+    return False
+
+
+def _assert_preserved_and_merged(run: Any, records: Sequence[Mapping[str, Any]], case_ids: Sequence[str]
+                                 ) -> dict[str, Any]:
+    """逐案原始報告保存在 ``realhw/cases/<id>/``（位元組同引擎輸出）；``realhw/report.json`` 由它們合成。"""
+    root = Path(run.report_dir) / "realhw"
+    originals: dict[str, Any] = {}
+    digests: dict[str, str] = {}
+    for record in records:
+        case_id = record["only"]
+        files = record["files"]
+        assert {"report.json", "report.md", f"{case_id}/evidence.log"} <= set(files), (case_id, sorted(files))
+        for relative, data in files.items():
+            assert (root / "cases" / case_id / relative).read_bytes() == data, (case_id, relative)
+        originals[case_id] = json.loads(files["report.json"].decode("utf-8"))
+        digests[case_id] = hashlib.sha256(files["report.json"]).hexdigest()
+    assert sorted(originals) == sorted(case_ids)
+
+    merged = f23.read_json(root / "report.json")
+    assert set(merged) == {"merged", "results"}  # 頂層不帶任何一案的 meta
+    assert merged["merged"] == {
+        "schema": "stage3-l3-merged.v1",
+        "cases": [{"case_id": case_id, "report": f"cases/{case_id}/report.json",
+                   "report_sha256": digests[case_id]} for case_id in case_ids],
+    }
+    assert merged["results"] == [row for case_id in case_ids for row in originals[case_id]["results"]]
+    for case_id in case_ids:
+        for other in case_ids:
+            assert _associates(merged, other, digests[case_id]) is (other == case_id), (other, case_id, merged)
+    assert run.identity.get("report_path") == "realhw/report.json"
+    return merged
+
+
+def test_l3_subset_reports_preserved_and_merged(tmp_path):
+    """B-09（R7）：逐案原始報告位元組相同；合成檔依執行順序串接並帶各原始報告的 SHA256；
+    某案缺報告時合成檔不含該案，T7 的 ``compare_l2_reports`` 判缺案。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+
+    run_a, calls = _run_calls(env, "A", m=m)
+
+    assert _requested_ids(calls) == expected, run_a.notes
+    merged_a = _assert_preserved_and_merged(run_a, env.engine.invocations, expected)
+    assert run_a.status == "PASS", run_a.notes
+
+    missing = expected[1]
+    env.engine.set_case(missing, write_report=False)
+    before = len(env.engine.invocations)
+
+    run_b, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run_b.notes
+    assert run_b.status == "INFRA_ERROR", run_b.notes
+    present = [case_id for case_id in expected if case_id != missing]
+    records = [record for record in env.engine.invocations[before:] if record["only"] != missing]
+    merged_b = _assert_preserved_and_merged(run_b, records, present)
+    assert not (Path(run_b.report_dir) / "realhw" / "cases" / missing / "report.json").exists()
+
+    ref = "realhw/report.json"
+    compared = compare_l2_reports(merged_a, merged_b, required_case_ids=set(expected),
+                                  cases=fs.case_rows(env.repo), registered_case_changes={}, now=f23.NOW,
+                                  a_report_ref=ref, b_report_ref=ref)
+    assert compared["missing"] == {"a": [], "b": [missing]}
+    assert compared["integrity"] == {"a": True, "b": False}
+    assert compared["verdict"] != "PASS"
+
+    # 另一案的報告多帶缺報告案的 PASS 列：不得拿來補滿；處置表規定不跑的案的列照留（R8 的證據）。
+    env.engine.by_case.clear()
+    env.engine.set_case(missing, write_report=False)
+    env.engine.set_case(expected[0], extra_ids=(missing, "p0-cmd-async"))
+
+    run_c, calls = _run_calls(env, "B", round=2, m=m)
+
+    merged_c = f23.read_json(Path(run_c.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged_c["results"]] == [expected[0], "p0-cmd-async", expected[2]]
+    assert [item["case_id"] for item in merged_c["merged"]["cases"]] == present
+    assert run_c.status == "INFRA_ERROR", run_c.notes
+    assert any(UNREQUESTED_NOTE in note and missing in note for note in run_c.notes), run_c.notes
+
+    # 逾時的案即使留下報告檔也不併入（該次執行沒有跑完）。
+    env.engine.by_case.clear()
+    env.engine.set_case(missing, timed_out=True)
+
+    def late_report(record: dict[str, Any]) -> None:
+        if record["only"] == missing:
+            directory = Path(record["report_dir"])
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "report.json").write_text(
+                json.dumps({"meta": {}, "results": [{"id": missing, "verdict": "PASS"}]}), encoding="utf-8")
+
+    env.engine.after_call = late_report
+
+    run_d, calls = _run_calls(env, "A", round=2, m=m)
+
+    merged_d = f23.read_json(Path(run_d.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged_d["results"]] == present
+    assert [item["case_id"] for item in merged_d["merged"]["cases"]] == present
+    assert run_d.status == "INFRA_ERROR", run_d.notes
+
+
+def test_l3_subset_merged_keeps_duplicate_of_reported_case(tmp_path):
+    """R7：某案的報告多帶另一個「自己也有報告」的案的列 → 合成檔保留重複與其 FAIL，
+    T7 的 ``compare_l2_reports`` 看得見（不得濾成乾淨完整的合成檔）。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    carrier, duplicated = expected[0], expected[1]
+
+    run_a, _ = _run_calls(env, "A", m=m)
+    env.engine.set_case(carrier, extra_ids=(duplicated,), verdicts={duplicated: "FAIL"})
+
+    run_b, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run_b.notes
+    assert run_b.status == "INFRA_ERROR", run_b.notes
+    merged_a = f23.read_json(Path(run_a.report_dir) / "realhw" / "report.json")
+    merged_b = f23.read_json(Path(run_b.report_dir) / "realhw" / "report.json")
+    assert [(row["id"], row["verdict"]) for row in merged_b["results"]] == [
+        (carrier, "PASS"), (duplicated, "FAIL"), (duplicated, "PASS"), (expected[2], "PASS")]
+    ref = "realhw/report.json"
+    compared = compare_l2_reports(merged_a, merged_b, required_case_ids=set(expected),
+                                  cases=fs.case_rows(env.repo), registered_case_changes={}, now=f23.NOW,
+                                  a_report_ref=ref, b_report_ref=ref)
+    assert compared["duplicates"] == {"a": [], "b": [duplicated]}
+    assert compared["integrity"] == {"a": True, "b": False}
+    assert compared["b_failures"] == [duplicated]
+    assert compared["verdict"] == "FAIL"
+
+
+def test_l3_subset_merged_refused_case_stays_missing(tmp_path):
+    """R7：某案 preflight 拒跑（rc 2、``results`` 空）而另一案的報告多帶它的 PASS 列 → 合成檔不得因此補滿。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    carrier, refused = expected[0], expected[1]
+
+    run_a, _ = _run_calls(env, "A", m=m)
+    env.engine.set_case(carrier, extra_ids=(refused,))
+    env.engine.set_case(refused, rc=2, results_override=[])
+
+    run_b, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run_b.notes
+    assert run_b.status == "INFRA_ERROR", run_b.notes
+    merged_a = f23.read_json(Path(run_a.report_dir) / "realhw" / "report.json")
+    merged_b = f23.read_json(Path(run_b.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged_b["results"]] == [carrier, expected[2]]
+    ref = "realhw/report.json"
+    compared = compare_l2_reports(merged_a, merged_b, required_case_ids=set(expected),
+                                  cases=fs.case_rows(env.repo), registered_case_changes={}, now=f23.NOW,
+                                  a_report_ref=ref, b_report_ref=ref)
+    assert compared["missing"] == {"a": [], "b": [refused]}
+    assert compared["integrity"] == {"a": True, "b": False}
+    assert compared["verdict"] != "PASS"
+
+
+def test_l3_subset_identity_row_per_run(tmp_path):
+    """B-10（R7）：每次引擎呼叫一筆身分列（``case_ids`` 只含該案）；任一筆身分不符即違規。"""
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run.notes
+    rows = _rows(run)
+    assert sorted(row["case_ids"] for row in rows) == sorted([case_id] for case_id in expected), run.notes
+    assert {row["runner"] for row in rows} == {"realhw"}
+    assert _verify(env, "B", run, m) == []
+
+    other = dict(m.candidate_context_doc)
+    other["run_id"] = "other-run-left-behind"
+    mismatches = (
+        ({"meta_patch": lambda meta: meta["cli_identity"].__setitem__("pinned", False)}, "cli not pinned"),
+        ({"context": {"sha256": "f" * 64, "context": other}}, "run context mismatch"),
+        ({"meta_patch": _drop_daemon_sha}, "daemon sha256 mismatch"),
+    )
+    for round_, (behavior, violation) in enumerate(mismatches, start=2):
+        env.engine.by_case.clear()
+        env.engine.set_case(expected[-1], **behavior)  # 只有非第一案的身分不符
+        run, calls = _run_calls(env, "B", round=round_, m=m)
+        assert len(_rows(run)) == len(expected), (violation, run.notes)
+        assert violation in _verify(env, "B", run, m), violation
+
+    env.engine.by_case.clear()
+    env.engine.set_case(expected[-1], write_report=False)
+    run, calls = _run_calls(env, "B", round=len(mismatches) + 2, m=m)
+    assert sorted(row["case_ids"] for row in _rows(run)) == sorted([case_id] for case_id in expected), run.notes
+    assert "cli not pinned" in _verify(env, "B", run, m)
+
+
+def test_l3_subset_merged_write_failure_is_infra(tmp_path, monkeypatch):
+    """R7：合成檔寫不出來 → 本側 INFRA（已有 FAIL 時仍 FAIL），``report_path`` 不得指向不存在的檔。"""
+    from tools.stage3.suites import l23_common
+
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    original = l23_common.write_json
+
+    def write_json(path: Path, value: Any) -> None:
+        if Path(path).name == "report.json" and Path(path).parent.name == "realhw":
+            raise OSError(28, "No space left on device")
+        original(path, value)
+
+    monkeypatch.setattr(l23_common, "write_json", write_json)
+
+    for round_, failing in enumerate((None, expected[0]), start=1):
+        env.engine.by_case.clear()
+        if failing is not None:
+            env.engine.set_case(failing, verdicts={failing: "FAIL"})
+
+        run, calls = _run_calls(env, "B", round=round_, m=m)
+
+        assert _requested_ids(calls) == expected, run.notes
+        assert run.status == ("INFRA_ERROR" if failing is None else "FAIL"), (failing, run.notes)
+        assert _has(run, "realhw merged report write failed"), run.notes
+        assert run.identity.get("report_path") is None
+        assert (Path(run.report_dir) / "realhw-run.json").is_file()
+
+
+def test_l3_subset_unexpected_error_keeps_fail(tmp_path, monkeypatch):
+    """R7：某一案的判讀拋出非預期例外 → 該案記 note、其餘案照常執行，先前取得的 FAIL 不遺失。"""
+    from tools.stage3.suites import l23_common
+
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    failing, broken = expected[0], expected[1]
+    env.engine.set_case(failing, verdicts={failing: "FAIL"})
+    original = l23_common.judge_report
+
+    def judge_report(*args: Any, **kwargs: Any) -> Any:
+        if tuple(kwargs["engine_cases"]) == (broken,):
+            raise RuntimeError("synthetic judge failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(l23_common, "judge_report", judge_report)
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run.notes
+    assert run.status == "FAIL", run.notes
+    assert any(broken in note and "RuntimeError" in note for note in run.notes), run.notes
+    assert not any("synthetic judge failure" in note for note in run.notes), run.notes
+    assert sorted(row["case_ids"] for row in _rows(run)) == sorted([case_id] for case_id in expected), run.notes
+    assert "cli not pinned" in _verify(env, "B", run, m)
+    merged = f23.read_json(Path(run.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged["results"]] == [expected[0], expected[2]]
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_unrequested_na_case_in_report_is_infra(tmp_path, layer):
+    """B-11（R8）：引擎報告出現處置規定本側不跑的案 → INFRA ``report contains unrequested case``。"""
+    if layer == "l2":
+        env = _env(tmp_path, "l2", case_ids=[REG_PLAIN, REG_PLAIN_2])
+        unrequested = REG_PLAIN_2
+        m, _ = f23.freeze_disposition(env.m, _na_both([unrequested]))
+        expected = [REG_PLAIN]
+    else:
+        env = _env(tmp_path, "l3")
+        unrequested = "p0-cmd-async"
+        keep = ("p0-doctor", "p0-selftest")
+        m, _ = _l3_keep(env, keep)
+        expected = _tier_order(m, keep)
+    env.engine.set(extra_ids=(unrequested,))
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run.notes
+    assert run.status == "INFRA_ERROR", run.notes
+    assert any(UNREQUESTED_NOTE in note and unrequested in note for note in run.notes), run.notes
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_unreadable_disposition_is_infra(tmp_path, layer):
+    """B-12（R1；編排者裁定 2026-12-22 第 3 項）：處置表已凍結但讀不到、格式不合或 SHA 不符 → 本側 INFRA，
+    引擎、監管探測等外部命令都是 0 次，也不寫 NA 紀錄與引擎設定檔；不得退回「沒有處置表」的行為。"""
+    env = _env(tmp_path, layer)
+    contract = env.repo / fd.CONTRACT_REL
+    config_name = {"l2": "testbed.yaml", "l3": "realhw-config.json"}[layer]
+
+    def unreadable(m: Any) -> Any:
+        contract.unlink()
+        return m
+
+    def malformed(m: Any) -> Any:
+        data = b"approved_revision: 1\nrows: not-a-list\n"
+        contract.write_bytes(data)
+        kept = tuple(item for item in m.tools if item.path != fd.CONTRACT_REL)
+        frozen = ab_manifest.FrozenFile(path=fd.CONTRACT_REL, sha256=hashlib.sha256(data).hexdigest())
+        return dataclasses.replace(m, tools=(*kept, frozen))  # SHA 相符、內容不合法
+
+    def sha_mismatch(m: Any) -> Any:
+        contract.write_bytes(contract.read_bytes() + b"\n")  # 凍結後內容改動
+        return m
+
+    for round_, defect in enumerate((unreadable, malformed, sha_mismatch), start=1):
+        name = defect.__name__
+        m, _ = f23.freeze_disposition(env.m, {})  # 每輪先寫一份完好的處置檔再弄壞
+        m = defect(m)
+        with pytest.raises(disposition.DispositionError):  # fixture 自檢
+            disposition.load_frozen(m)
+        before = len(env.runner.calls)
+
+        run = env.run("B", round=round_, m=m)
+
+        assert env.runner.calls[before:] == [], (name, run.notes)
+        assert run.status == "INFRA_ERROR", (name, run.notes)
+        assert _has(run, "case disposition unavailable"), (name, run.notes)
+        assert _rows(run) == [], name
+        assert _na_files(run) == set(), name
+        assert not (Path(env.instance("B", round_).root) / config_name).exists(), name
+        assert _endpoints(run)["endpoints"] == [m.endpoint], name
+
+
+# ---------------------------------------------------------------- 逾時後的報告（R9）
+
+
+def _timeout_note(case_id: str) -> str:
+    return f"{case_id}: {SKIPPED_BY_TIMEOUT_NOTE}"
+
+
+def _result_row(case_id: str, verdict: str) -> dict[str, Any]:
+    return {"id": case_id, "verdict": verdict}
+
+
+@pytest.mark.parametrize("report", ["fail_report", "pass_report", "invalid_report", "no_report"])
+def test_l3_subset_timeout_keeps_verified_fail(tmp_path, report):
+    """R9（R7）：逾時判定與報告核對分開。逾時那一案的現存報告照平常方式核對——
+
+    可核對且為 FAIL → 併入該案的 FAIL 列、本側 FAIL；可核對而非 FAIL → 不併入、INFRA；不可核對 → 不併入、
+    INFRA；沒有報告 → 不併入、缺值身分列、INFRA。逐案原始報告一律照原樣保存，逾時說明一律保留。
+    """
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    before, bad, after = expected
+    rounds = iter(range(1, 20))
+
+    def execute(label: str = "B", **behavior: Any) -> tuple[Any, dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """``bad`` 那一案依 ``behavior`` 執行；回傳（結果, 合成檔, ``bad`` 的呼叫紀錄, ``bad`` 的 runs 紀錄）。"""
+        env.engine.by_case.clear()
+        env.engine.set_case(bad, **behavior)
+        start = len(env.engine.invocations)
+        run, calls = _run_calls(env, label, round=next(rounds), m=m)
+        assert _requested_ids(calls) == expected, (behavior, run.notes)  # 時鐘不動：其餘案照常執行
+        assert _timeout_note(bad) in run.notes, (behavior, run.notes)
+        assert sorted(row["case_ids"] for row in _rows(run)) == sorted([case_id] for case_id in expected), run.notes
+        record = next(item for item in env.engine.invocations[start:] if item["only"] == bad)
+        for relative, data in record["files"].items():
+            assert (Path(run.report_dir) / "realhw" / "cases" / bad / relative).read_bytes() == data, relative
+        document = f23.read_json(Path(run.report_dir) / "realhw-run.json")
+        entry = next(item for item in document["runs"] if item["case_id"] == bad)
+        assert entry["timed_out"] is True, document
+        merged = f23.read_json(Path(run.report_dir) / "realhw" / "report.json")
+        return run, merged, record, entry
+
+    def assert_not_merged(run: Any, merged: Mapping[str, Any], context: Any) -> None:
+        assert run.status == "INFRA_ERROR", (context, run.notes)
+        assert [row["id"] for row in merged["results"]] == [before, after], (context, merged)
+        assert [item["case_id"] for item in merged["merged"]["cases"]] == [before, after], (context, merged)
+
+    if report == "fail_report":
+        run_a, _ = _run_calls(env, "A", round=next(rounds), m=m)
+        run, merged, record, _ = execute(verdicts={bad: "FAIL"}, timeout_after_report=True)
+        assert run.status == "FAIL", run.notes
+        assert [(row["id"], row["verdict"]) for row in merged["results"]] == [
+            (before, "PASS"), (bad, "FAIL"), (after, "PASS")]
+        assert [item["case_id"] for item in merged["merged"]["cases"]] == expected
+        assert merged["merged"]["cases"][1] == {
+            "case_id": bad, "report": f"cases/{bad}/report.json",
+            "report_sha256": hashlib.sha256(record["files"]["report.json"]).hexdigest()}
+        assert run.identity.get("report_path") == "realhw/report.json"
+        assert _verify(env, "B", run, m) == []  # 身分列是逾時那次報告的實際量測值
+        ref = "realhw/report.json"
+        compared = compare_l2_reports(
+            f23.read_json(Path(run_a.report_dir) / "realhw" / "report.json"), merged, required_case_ids=set(expected),
+            cases=fs.case_rows(env.repo), registered_case_changes={}, now=f23.NOW, a_report_ref=ref, b_report_ref=ref)
+        assert compared["b_failures"] == [bad]
+
+        # 同一份逾時報告裡該案的非 FAIL 列不得併入。
+        run, merged, _, _ = execute(results_override=[_result_row(bad, "PASS"), _result_row(bad, "FAIL")],
+                                    timeout_after_report=True)
+        assert run.status == "FAIL", run.notes
+        assert [row["verdict"] for row in merged["results"] if row["id"] == bad] == ["FAIL"]
+
+        # 真實的逾時同時用完共用期限：其餘案不執行，run_side 的期限檢查照樣保留 FAIL。
+        env.engine.by_case.clear()
+        env.engine.set_case(bad, verdicts={bad: "FAIL"}, timeout_after_report=True)
+        now = [0.0]
+
+        def exhaust(record: dict[str, Any]) -> None:
+            if record["only"] == bad:
+                now[0] = float(m.suite.timeout_s) + 1.0
+
+        env.engine.after_call = exhaust
+        run, calls = _run_calls(env, "B", round=next(rounds), m=m, clock=lambda: now[0])
+        assert _requested_ids(calls) == [before, bad], run.notes
+        assert run.status == "FAIL", run.notes
+        assert _timeout_note(bad) in run.notes and _timeout_note(after) in run.notes, run.notes
+        assert _has(run, "suite timeout ("), run.notes
+        merged = f23.read_json(Path(run.report_dir) / "realhw" / "report.json")
+        assert [(row["id"], row["verdict"]) for row in merged["results"]] == [(before, "PASS"), (bad, "FAIL")]
+
+    elif report == "pass_report":
+        for verdict in ("PASS", "SKIP"):
+            run, merged, _, _ = execute(verdicts={bad: verdict}, timeout_after_report=True)
+            assert_not_merged(run, merged, verdict)
+            assert _verify(env, "B", run, m) == [], verdict  # 身分列用實際量測值
+
+    elif report == "invalid_report":
+        defects: tuple[tuple[str, dict[str, Any], str, bool], ...] = (
+            # （缺陷, 引擎行為, 照平常核對會留的說明, 身分列是否有量測值）
+            ("format", {"raw_report": "{不是 JSON\n"}, SKIPPED_BY_TIMEOUT_NOTE, False),
+            ("unrequested id", {"results_override": [_result_row(bad, "FAIL"), _result_row("p0-cmd-async", "PASS")]},
+             UNREQUESTED_NOTE, True),
+            ("missing id", {"results_override": [{"verdict": "FAIL"}]}, "report results are invalid", True),
+            ("unknown verdict", {"results_override": [_result_row(bad, "BOGUS")]},
+             "report verdict is missing or unknown", True),
+        )
+        for name, behavior, note, measured in defects:
+            run, merged, _, _ = execute(timeout_after_report=True, **behavior)
+            assert_not_merged(run, merged, name)
+            assert _has(run, note), (name, run.notes)
+            assert (_verify(env, "B", run, m) == []) is measured, name
+
+    else:
+        run, merged, record, _ = execute(timed_out=True)
+        assert record["files"] == {}
+        assert_not_merged(run, merged, report)
+        assert "cli not pinned" in _verify(env, "B", run, m)
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_tier_timeout_keeps_verified_fail(tmp_path, layer):
+    """R9：單次執行的路徑（L2 ``--case``、L3 ``--tier``）也一樣——逾時但已有可核對的 FAIL 時本側 FAIL、
+    報告與身分保留；逾時而非可核對的 FAIL 時本側 INFRA，報告不列為有效輸入（``report_path`` 為 None）。"""
+    env = _env(tmp_path, layer)
+    failing = SINGLE_CASE[layer]
+    report_path = f"{REPORT_SUBDIR[layer]}/report.json"
+    rounds = iter(range(1, 20))
+
+    def execute(*, exhaust: bool = False, **behavior: Any) -> tuple[Any, bytes | None]:
+        """回傳（結果, 引擎寫出的 report.json 位元組；沒寫時 None）。"""
+        env.engine.by_side.clear()
+        env.engine.set("B", **behavior)
+        start = len(env.engine.invocations)
+        budget = float(env.m.suite.timeout_s)
+
+        def clock() -> float:
+            # ``exhaust``：引擎一被呼叫就超過共用期限（真實逾時的情形）。
+            return budget + 1.0 if exhaust and len(env.engine.invocations) > start else 0.0
+
+        run, calls = _run_calls(env, "B", round=next(rounds), clock=clock)
+        assert len(calls) == 1, (behavior, run.notes)
+        assert _has(run, SKIPPED_BY_TIMEOUT_NOTE), (behavior, run.notes)
+        record = env.engine.invocations[-1]
+        if layer == "l3":
+            return run, record["files"].get("report.json")
+        written = record["tp_dirs"][0] / "report.json" if record["tp_dirs"] else None
+        return run, written.read_bytes() if written is not None and written.is_file() else None
+
+    for exhaust in (False, True):
+        run, original = execute(exhaust=exhaust, verdicts={failing: "FAIL"}, timeout_after_report=True)
+        assert run.status == "FAIL", (exhaust, run.notes)
+        assert run.identity.get("report_path") == report_path, run.notes
+        assert original is not None and (Path(run.report_dir) / report_path).read_bytes() == original
+        assert len(_rows(run)) == 1, run.notes
+        assert _verify(env, "B", run) == [], exhaust
+        assert _has(run, "suite timeout (") is exhaust, run.notes
+
+    for name, behavior in (
+        ("PASS", {}),
+        ("unrequested id", {"verdicts": {failing: "FAIL"}, "extra_ids": ("p9-unrequested",)}),
+    ):
+        run, original = execute(timeout_after_report=True, **behavior)
+        assert run.status == "INFRA_ERROR", (name, run.notes)
+        assert run.identity.get("report_path") is None, (name, run.notes)
+        assert original is not None and (Path(run.report_dir) / report_path).read_bytes() == original, name
+        assert _verify(env, "B", run) == [], name  # 身分列用實際量測值
+
+    run, original = execute(timed_out=True)
+    assert original is None
+    assert run.status == "INFRA_ERROR", run.notes
+    assert run.identity.get("report_path") is None
+    assert _rows(run) == []
+    assert all(SKIPPED_BY_TIMEOUT_NOTE in note for note in run.notes), run.notes  # 沒有報告：只有逾時說明
