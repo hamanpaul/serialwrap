@@ -17,6 +17,8 @@ D8 (b)：L3 adapter 對 realhw 子行程設 `SERIALWRAP_CLI_BUNDLE_DIR` 為本�
 
 報告結果列的 `verdict` 缺漏、非字串或不在既有集合時，adapter 判 INFRA、不判 PASS；同一份報告另有 FAIL 時仍判 FAIL。
 
+L3 的監管探測與引擎共用同一個 suite 期限：每次探測前重算剩餘時間，用完就停止查詢並判 INFRA。
+
 本 PR 只交付 adapter 與產生端。正式 A/B 執行器（`tools/stage3/ab_runner.py`）的 L2／L3 層別防線仍在，拆除防線、執行 activate／deactivate 與改接 `compare_l2_reports` 屬後續的 T6-2。
 
 真實的 L2／L3 執行在實機進行，替身結果不代表任何實機 PASS；systemd／schtasks 的實際輸出、bench 上 `daemon restart` 的行為等列為實機驗收項（HW-01～HW-06）。
