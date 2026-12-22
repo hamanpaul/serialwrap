@@ -3,6 +3,8 @@
 //! - [`LoginMatchRule::Window`]：目前視窗，先比清理後文字、再比原文（BC-26，不變）。
 //! - [`LoginMatchRule::Boundary`]：每次 RX 發布結束時的視窗狀態（R361-1，BC-31）。等待者醒來前若已有好幾筆發布，
 //!   中間「prompt 剛好在尾端」的狀態在目前視窗已看不到，改由發布邊界補評估。
+//! - [`LoginMatchRule::AfterNonce`]：只用於 READY 步與預設 ready probe。以恰好等於 `__READY__<nonce>` 的完整輸出行為錨，
+//!   下一行的前綴符合 prompt 即成立，同一行後面可以接 log（R361-2，BC-32）。
 //!
 //! 新路徑共同遵守 R361-5：只看本步邊界之後的內容；本步 TX 的回顯行、bootloader prompt、human TX 那一行的剩餘文字
 //! 都不得當成 prompt。所有 regex 都在 [`LoginWindow`] 的副本上執行，不持有 RX 視窗鎖。
@@ -11,7 +13,7 @@ use sw_proto::pycompat::clean_text;
 use sw_proto::pyre::{compile, PyFlags, PyMatch, PyRegex};
 
 use crate::reprobe::UBOOT_FALLBACK_PROMPTS;
-use crate::uart_bridge::{HumanTxState, RxShared};
+use crate::uart_bridge::{prompt_full_literal_matches, HumanTxState, RxShared};
 
 /// 命中的規則。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,12 +115,16 @@ pub(crate) fn window_matches(re: &PyRegex, text: &str) -> bool {
 
 /// 一個狀態最多略過幾處被排除的命中；超過時視為不命中。
 const EXCLUDED_MATCHES_MAX: usize = 32;
+/// R361-2：prompt 前綴最多試幾個字元。
+const PROMPT_PREFIX_MAX: usize = 256;
 
 /// 一個登入等待的判定。
 pub(crate) struct PromptJudge<'a> {
     re: &'a PyRegex,
     step: LoginStep<'a>,
     bootloader: Vec<PyRegex>,
+    /// READY 步且為預設 ready probe 時的 nonce（R361-2）。
+    ready_nonce: Option<&'a str>,
 }
 
 impl<'a> PromptJudge<'a> {
@@ -133,10 +139,19 @@ impl<'a> PromptJudge<'a> {
         } else {
             bootloader_prompts.iter().filter_map(|p| compiled(p)).collect()
         };
-        PromptJudge { re, step, bootloader }
+        PromptJudge {
+            re,
+            step,
+            bootloader,
+            ready_nonce: None,
+        }
     }
 
-    /// 依序比目前視窗與發布邊界；回傳命中的規則。
+    pub(crate) fn with_ready_nonce(self, ready_nonce: Option<&'a str>) -> PromptJudge<'a> {
+        PromptJudge { ready_nonce, ..self }
+    }
+
+    /// 依序比目前視窗、發布邊界與 nonce 輸出行之後的前綴；回傳命中的規則。
     pub(crate) fn judge(&self, w: &LoginWindow) -> Option<LoginMatchRule> {
         if window_matches(self.re, &w.text) {
             return Some(LoginMatchRule::Window);
@@ -144,7 +159,56 @@ impl<'a> PromptJudge<'a> {
         if self.boundary_matches(w) {
             return Some(LoginMatchRule::Boundary);
         }
+        if self.after_nonce_matches(w) {
+            return Some(LoginMatchRule::AfterNonce);
+        }
         None
+    }
+
+    /// R361-2：本步邊界之後有一個完整行恰好等於 `__READY__<nonce>`（命令真的執行過；回顯行前面一定帶 `echo `），
+    /// 且緊接的下一行以 prompt 開頭。本步期間有 human TX 時不適用。
+    fn after_nonce_matches(&self, w: &LoginWindow) -> bool {
+        let Some(nonce) = self.ready_nonce else {
+            return false;
+        };
+        if self.step.human_tx_since_start(w) {
+            return false;
+        }
+        let mut text = &w.text[CharCursor::new(w).byte_at(self.step.boundary)..];
+        if w.base > self.step.boundary {
+            // 視窗已修剪到本步邊界之後：第一行不完整，可能是被切掉 `echo ` 的回顯行。
+            text = text.split_once('\n').map_or("", |(_, rest)| rest);
+        }
+        let marker = format!("__READY__{nonce}\n");
+        let cleaned = clean_text(text);
+        let mut lines = cleaned.split_inclusive('\n').peekable();
+        while let Some(line) = lines.next() {
+            if line == marker
+                && lines
+                    .peek()
+                    .is_some_and(|next| self.starts_with_prompt(next.trim_end_matches('\n'), nonce))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 行首有一段前綴，單獨比對時從頭到尾都符合 prompt。任一前綴命中 bootloader prompt 就整行不採用：寬鬆的
+    /// prompt_regex 也接受少了尾端空白的 `=>`，只看命中的那一段會漏掉 U-Boot 的 `=> `。
+    fn starts_with_prompt(&self, line: &str, nonce: &str) -> bool {
+        if line.contains(nonce) {
+            return false;
+        }
+        let mut found = false;
+        for (at, ch) in line.char_indices().take(PROMPT_PREFIX_MAX) {
+            let prefix = &line[..at + ch.len_utf8()];
+            if self.bootloader.iter().any(|re| re.search(prefix).is_some()) {
+                return false;
+            }
+            found = found || prompt_full_literal_matches(prefix, self.re);
+        }
+        found
     }
 
     /// R361-1：逐一評估尚未看過的發布邊界。
@@ -349,6 +413,37 @@ mod tests {
         assert!(!judge_only_boundary(&text, &[end]));
         let text = format!("{echo}\r\nroot@t:~# x");
         assert!(judge_only_boundary(&text, &[end, end + 12]));
+    }
+
+    #[test]
+    fn i361_after_nonce_requires_complete_exact_line_from_step_start() {
+        let re = compile(r"(?m)^root@t:~# $", PyFlags(0)).unwrap();
+        let hit = |w: &LoginWindow, boundary: u64| {
+            PromptJudge::new(&re, step(boundary, "echo __READY__ab12"), &[])
+                .with_ready_nonce(Some("ab12"))
+                .judge(w)
+                == Some(LoginMatchRule::AfterNonce)
+        };
+        let ok = "__READY__ab12\r\nroot@t:~# LOG\r\n";
+        assert!(hit(&window(ok, &[]), 0));
+        // 輸出行前後有其他文字、下一行不是緊接、下一行帶 nonce、還沒有下一行：都不成立。
+        for text in [
+            "echo __READY__ab12\r\nroot@t:~# LOG\r\n",
+            "__READY__ab12 x\r\nroot@t:~# LOG\r\n",
+            "__READY__ab12\r\nLOG\r\nroot@t:~# LOG\r\n",
+            "__READY__ab12\r\nroot@t:~# ab12\r\n",
+            "__READY__ab12\r\n",
+            "__READY__ab12",
+        ] {
+            assert!(!hit(&window(text, &[]), 0), "{text:?}");
+        }
+        // 輸出行在本步邊界之前：不看。
+        assert!(!hit(&window(ok, &[]), 15));
+        // 視窗修剪到本步邊界之後，開頭的不完整行不可信。
+        let mut trimmed = window(ok, &[]);
+        trimmed.base = 5;
+        assert!(!hit(&trimmed, 0));
+        assert!(hit(&trimmed, 5));
     }
 
     #[test]

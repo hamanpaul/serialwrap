@@ -684,16 +684,20 @@ struct StepWait<'a> {
     from: Option<u64>,
     /// 本步邊界（R361-0）；`None` 只比目前視窗（console unlock 流程）。
     step: Option<LoginStep<'a>>,
+    /// READY 步且為預設 ready probe 時的 nonce（R361-2）。
+    ready_nonce: Option<&'a str>,
 }
 
-/// 目前視窗（BC-26）之外，再逐一評估本步邊界之後每次 RX 發布結束時的視窗狀態（R361-1，BC-31）。
+/// 目前視窗（BC-26）之外，再逐一評估本步邊界之後每次 RX 發布結束時的視窗狀態（R361-1，BC-31）；READY 步另接受
+/// nonce 輸出行之後的 prompt 前綴（R361-2，BC-32）。
 fn wait_step(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool> {
     let timeout = secs(p.template.timeout_s);
     let Some(step) = wait.step else {
         return wait_regex_from(io, wait.name, wait.pattern, wait.from, timeout);
     };
     let re = compile_or_raise(wait.pattern)?;
-    let judge = PromptJudge::new(&re, step, &p.template.bootloader_prompts);
+    let judge = PromptJudge::new(&re, step, &p.template.bootloader_prompts)
+        .with_ready_nonce(wait.ready_nonce);
     let mut rule = None;
     let mut publications_lost = false;
     let outcome = io.rx.wait_login_window_cancellable(
@@ -723,6 +727,7 @@ fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<bool> {
             pattern: &p.template.prompt_regex,
             from: None,
             step: Some(step),
+            ready_nonce: None,
         },
     )
 }
@@ -760,6 +765,7 @@ fn finalize_ready(
             pattern: &t.prompt_regex,
             from: None,
             step,
+            ready_nonce: None,
         };
         if !wait_step(io, p, wait)? {
             if tail_requires_login(io, p) {
@@ -801,6 +807,7 @@ fn finalize_ready(
         pattern: &t.prompt_regex,
         from: None,
         step: (!unlock).then_some(ready_step),
+        ready_nonce: (t.ready_probe == DEFAULT_READY_PROBE).then_some(nonce.as_str()),
     };
     if !wait_step(io, p, wait)? {
         return Ok(Some("READY_PROMPT_TIMEOUT".into()));
@@ -872,6 +879,7 @@ fn maybe_login(
         from: None,
         // 緊接在前沒有本步的 TX：邊界為等待開始時的位置（R361-0）。
         step: Some(LoginStep::begin(io.rx, "")),
+        ready_nonce: None,
     };
     if !wait_step(io, p, wait)? {
         return Ok((false, Some("LOGIN_PROMPT_TIMEOUT".into()), None));
@@ -888,6 +896,7 @@ fn maybe_login(
         from: None,
         // R361-0：同 login，邊界為等待開始時的位置。
         step: Some(LoginStep::begin(io.rx, &user)),
+        ready_nonce: None,
     };
     if wait_step(io, p, wait)? {
         let password = match resolve_login_password(p, auth, env) {
@@ -902,6 +911,7 @@ fn maybe_login(
             pattern: &t.prompt_regex,
             from: Some(from),
             step: Some(step.at(from)),
+            ready_nonce: None,
         };
         let ok = wait_step(io, p, wait)?;
         let observed_prompt = ok.then(|| io.rx.tail(RX_TAIL_CHARS));
@@ -914,6 +924,7 @@ fn maybe_login(
         pattern: &t.prompt_regex,
         from: None,
         step: Some(user_step),
+        ready_nonce: None,
     };
     let ok = wait_step(io, p, wait)?;
     let observed_prompt = ok.then(|| io.rx.tail(RX_TAIL_CHARS));

@@ -5833,7 +5833,7 @@ pub(crate) fn prompt_evidence_literal_is_identifiable(literal: &str) -> bool {
         && literal.chars().any(char::is_alphanumeric)
 }
 
-fn prompt_full_literal_matches(literal: &str, prompt: &PyRegex) -> bool {
+pub(crate) fn prompt_full_literal_matches(literal: &str, prompt: &PyRegex) -> bool {
     if prompt.search(literal).is_some_and(|matched| {
         matched.start == 0 && matched.end == literal.chars().count()
     }) {
