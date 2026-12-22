@@ -860,5 +860,67 @@ def test_raw_cr_scenarios_expect_execution():
             model.boot(0)
             out = b"".join(e.data for e in model.feed(line.encode("latin-1"), 0))
             command = line.rstrip("\r").strip()
-            assert out.startswith(f"EXEC:{command}\r\n".encode("latin-1")), (name, out)
+            # 回顯格式依各案的 target（Linux bridge A/B 案為命令原文，Windows 專屬案仍帶前綴）
+            echo = model.config.default_response.split("\r\n", 1)[0]
+            assert "{cmd}" in echo, (name, echo)
+            assert out.startswith(f"{echo.replace('{cmd}', command)}\r\n".encode("latin-1")), (name, out)
             assert out.endswith(b"root@prplOS:/# "), (name, out)
+
+
+# ---------------------------------------------------------------------------
+# 假 DUT 的回顯格式（rulings/s3.md 2026-12-22「N-01 差異的處置」第 4 點）
+# ---------------------------------------------------------------------------
+
+
+def _bridge_ab_cases() -> list[tuple[str, str, pathlib.Path]]:
+    """S3-L15-RELEASE-AB-LINUX 中由 bridge runner 執行的案：``(case_id, suite, 案例檔)``。
+
+    由處置表與 cases.yaml 推導；只排除兩側都不跑的處置（NA_BOTH、EXTERNAL）。
+    """
+    from tools.stage3 import disposition
+
+    lock = json.loads(
+        (REPO_ROOT / "tests" / "acceptance" / "stage3_required_cases.lock.json").read_text(encoding="utf-8")
+    )
+    table = disposition.load_disposition(REPO_ROOT / disposition.CONTRACT_FILE, lock=lock)
+    cases_yaml = REPO_ROOT / "tests" / "acceptance" / "cases.yaml"
+    runners = disposition.runner_by_case(cases_yaml)
+    catalog = {row["case_id"]: row for row in _yaml(cases_yaml)["cases"]}
+    return [
+        (case_id, catalog[case_id]["suite"], REPO_ROOT / catalog[case_id]["source_ref"])
+        for case_id, row in sorted(table.exit_rows("S3-L15-RELEASE-AB-LINUX", "linux").items())
+        if runners[case_id] == "bridge"
+        and row.disposition not in (disposition.NA_BOTH, disposition.EXTERNAL)
+    ]
+
+
+@pytest.mark.memory_only
+def test_bridge_cases_echo_like_real_board():
+    """E-1：Stage 3 bridge A/B 會執行的案，假 DUT 回顯與真機相同——命令原文，不帶 ``EXEC:`` 前綴。
+
+    回應經 ``TargetConfig.from_yaml`` 取得，案例省略 ``commands.default`` 時落到模型內建的
+    ``EXEC:{cmd}`` 也會被抓到。``overrides`` 可以沒有回顯行；首行以該命令結尾時必須恰為命令原文。
+    """
+    if str(BRIDGE_SRC) not in sys.path:
+        sys.path.insert(0, str(BRIDGE_SRC))
+    from uart_stdio_bridge.dut.model import TargetConfig
+
+    cases = _bridge_ab_cases()
+    assert {suite for _, suite, _ in cases} == {"func-test", "l15-scenario"}
+
+    problems: list[str] = []
+    for case_id, _suite, path in cases:
+        config = TargetConfig.from_yaml(_yaml(path).get("target"))
+        # 與 DutModel 相同的代入方式
+        probe = "echo E1_PROBE"
+        echo = config.default_response.replace("{cmd}", probe).split("\r\n", 1)[0]
+        if "EXEC:" in config.default_response or echo != probe:
+            problems.append(f"{case_id}: default 首行 {echo!r}")
+        for command, override in config.overrides.items():
+            first = override.response.split("\r\n", 1)[0]
+            if "EXEC:" in override.response or (first.endswith(command) and first != command):
+                problems.append(f"{case_id}: override {command!r} 首行 {first!r}")
+        for step in config.login_steps:
+            if "EXEC:" in step.respond:
+                problems.append(f"{case_id}: login {step.expect!r} 回應 {step.respond!r}")
+    assert not problems, f"{len(problems)} 項回顯與真機不同：\n" + "\n".join(problems)
