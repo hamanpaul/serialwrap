@@ -495,6 +495,90 @@ def test_side_findings_match_compare_source(tmp_path: Path):
         assert [(row["case"], row["source_ref"]) for row in collected] == [(failed, expected)]
 
 
+# ---------------------------------------------------------------- 補充：CP-2～CP-7 的 fail-closed 分支
+
+
+def test_na_a_side_result_is_not_a_comparison_baseline(tmp_path: Path):
+    """CP-4「NA_A 案只看 B」：A 側不該跑卻留下 FAIL 時判不完整，不得反過來把 B 的 PASS 記成產品 FAIL。"""
+    case_id = _case_ids("l2")[3]
+    bench = _Bench(tmp_path, "l2", overrides={case_id: fd.na_a_fields()})
+    bench.run_side("a", extra=[_row(case_id, "FAIL")])
+    bench.run_side("b")
+
+    result = _compare(bench)
+
+    assert result["product_failures"] == [] and result["needs_review"] == [], result
+    assert result["integrity"] == {"a": False, "b": True}, result["integrity_problems"]
+    assert result["verdict"] == "INCOMPLETE", result
+    assert _combine(bench, result) == "INFRA_ERROR"
+
+
+def test_b_fail_survives_disposition_problems(tmp_path: Path):
+    """處置規定不跑的案在 B 側回報 FAIL：違規照記，產品 FAIL 照樣保留。"""
+    case_id = _case_ids("l2")[3]
+    bench = _Bench(tmp_path, "l2", overrides={case_id: fd.na_both_fields()})
+    bench.run_side("a")
+    bench.run_side("b", extra=[_row(case_id, "FAIL")])
+
+    result = _compare(bench)
+
+    assert result["verdict"] == "FAIL", result
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+    assert _product_cases(result) == [case_id]
+    assert _combine(bench, result) == "FAIL"
+
+
+@pytest.mark.parametrize("content", [
+    pytest.param(b"", id="empty"), pytest.param(b"{not json", id="truncated"), pytest.param(b"{}\n", id="other"),
+])
+def test_damaged_record_on_engine_case_is_not_silent(tmp_path: Path, content: bytes):
+    """寫到一半或認不得的紀錄檔讀不出 NOT_APPLICABLE：兩側報告完整全 PASS 也不得判 PASS。"""
+    bench = _Bench(tmp_path, "l2")
+    case_id = bench.required[3]
+    bench.run_both()
+    run_dir = bench.dirs["a"] / case_id / "regression" / "1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "runner-observation.json").write_bytes(content)
+
+    result = _compare(bench)
+
+    assert f"unexpected run record: a {case_id}" in result["integrity_problems"]["a"], result["integrity_problems"]
+    assert result["integrity"] == {"a": False, "b": True}, result["integrity_problems"]
+    assert result["verdict"] == "INCOMPLETE", result
+
+
+def test_case_of_another_location_is_not_covered_here(tmp_path: Path):
+    """登記在其他執行地點的案留在必要集合：缺了是不完整，本段回報了結果則是地點不符。"""
+    case_id = _case_ids("l2")[3]
+    for name, extra in (("absent", []), ("reported", [_row(case_id)])):
+        bench = _Bench(tmp_path / name, "l2", overrides={case_id: {"execution_location": "EL-2"}})
+        bench.run_side("a", extra=extra)
+        bench.run_side("b", extra=extra)
+
+        result = _compare(bench)
+
+        assert result["verdict"] == "INCOMPLETE", (name, result)
+        for side in ("a", "b"):
+            if extra:
+                problem = f"execution location mismatch: {side} {case_id} registered EL-2"
+                assert problem in result["integrity_problems"][side], result["integrity_problems"]
+            else:
+                assert result["missing"][side] == [case_id], result
+
+
+@pytest.mark.parametrize("suite_status", ["PASS", None])
+def test_side_findings_keep_fail_rows_of_unexpected_status(tmp_path: Path, suite_status: str | None):
+    """suite 狀態不是 FAIL 時，報告裡的 FAIL 列列為未核實，不得丟掉。"""
+    bench = _Bench(tmp_path, "l2")
+    failed = bench.required[2]
+    bench.run_side("b", {failed: "FAIL"})
+
+    found = _collect(bench, "b", suite_status)
+
+    assert found["failures"] == []
+    assert [row["case"] for row in found["unverified_failures"]] == [failed]
+
+
 # ---------------------------------------------------------------- C-12：L1.5 不受影響
 
 
