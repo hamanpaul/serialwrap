@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from bb_harness import daemon_prefix
+from bb_harness import daemon_prefix, record_daemon_identity
 
 
 def _send_rpc(endpoint: str, method: str, params: dict[str, Any], timeout_s: float = 1.0) -> dict[str, Any] | None:
@@ -241,6 +241,13 @@ class PyDaemon:
             }
             with open(pidlog, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+        try:
+            # Stage 3 ID-4：p8_fixtures.SwEnv、mgmt_fixtures、bb_p7、bb_l15 等都經由本方法啟動，只在這裡記一次。
+            record_daemon_identity(self.proc.pid)
+        except BaseException:
+            self.stop(handoff_only=self.handoff_only_stop)
+            raise
 
     def stop(self, timeout_s: float = 5.0, *, handoff_only: bool = False) -> None:
         if self.proc is None:
