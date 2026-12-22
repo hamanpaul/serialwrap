@@ -29,6 +29,7 @@ suite 於 `realhw/preflight.py` 自動執行以下六項；手動跑時亦逐項
 
 **suite-refuse 追加**：
 - `benchlock`：取得 `~/.local/state/serialwrap/bench.lock` flock 且 `pgrep -af 'testpilot ru[n]'` 無進行中的外部 testpilot run——reliability 與 wifi_llapi 不可同跑，拿不到即整場拒跑。
+  - Stage 3 A/B 執行時鎖由執行器全程持有，並把已上鎖的檔案描述子傳給引擎，編號寫在 `SW_STAGE3_BENCH_LOCK_FD`。有這個變數（含空字串）時，套件只核對傳入的描述子：描述子有效、與鎖檔是同一個檔、另外開檔上不了鎖、對傳入的描述子上鎖成功，四項都成立才沿用；任一項不成立就整場拒跑，不會自行取鎖。沒有這個變數時照舊自行取鎖。
 - `windows_daemon` 診斷：`WinSwCli` 探測 Windows 端 serialwrapd（存在＋持有清單烙進 run meta）；Windows 端持有目標裝置時，「兩板 READY」缺項訊息歸因 `windows_daemon_holds_device`。
 
 **family-gate（capabilities，缺項不擋整場、對應 case 執行期 SKIP＝FailEnv）**：
