@@ -458,7 +458,9 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert envelope["run_index"] == 1
         rows = envelope["source_files"]
         # N1a：第 6 個來源檔 instance-roots.json（design-newwork §7.4；N1a-1、N1a-10）。
-        assert sorted(row["path"] for row in rows) == sorted((*SOURCE_FILES, "source/instance-roots.json"))
+        # D-PR3：第 7 個來源檔 daemon-identity.ndjson（Stage 3 機制設計 r4 ID-4）。
+        assert sorted(row["path"] for row in rows) == sorted(
+            (*SOURCE_FILES, "source/instance-roots.json", fb.DAEMON_IDENTITY_REL))
         for row in rows:
             assert row["sha256"] == _sha256((run / row["path"]).read_bytes()), row["path"]
         # 原始報告位元組保持原樣（adapter 不改寫 pytest 子行程寫的檔）。
@@ -467,6 +469,7 @@ def test_blackbox_run_dir_layout_and_source_hashes(make_ctx):
         assert (run / "source" / "junit.xml").read_bytes() == written["junit"]
         assert (run / "source" / "cli-observations.ndjson").read_bytes() == written["cli"]
         assert (run / "source" / "instance-roots.json").read_bytes() == written["roots"]
+        assert written["daemon_identity"] and (run / fb.DAEMON_IDENTITY_REL).read_bytes() == written["daemon_identity"]
         # adapter 以 SW_STAGE3_INSTANCE_ROOTS 指向本 run 的 roots 檔（絕對路徑），並以 --basetemp 指定 basetemp 根。
         call = ctx.calls_for(case_id)[0]
         env_path = Path(call["env"][fb.INSTANCE_ROOTS_ENV])
@@ -2202,3 +2205,80 @@ def test_execution_environment_evidence_matches_location(make_ctx, tmp_path, mon
             round_ += 1
             _, result = ctx.run(label, round=round_)
             assert result.status == "INFRA_ERROR", (variant, index, label, result.status, result.notes)
+
+
+def test_blackbox_child_env_carries_side_identity(make_ctx):
+    """S-E、S-J：pytest 子行程的 daemon 身分變數由 adapter 依 manifest 逐側指定，不採用繼承來的值。
+
+    ``SW_STAGE3_DAEMON_ROLE`` 只能由測試的白名單呼叫點宣告；從外層帶進來的 ``auxiliary`` 會讓受測 daemon 不被核對，
+    所以必須移除。
+    """
+    ctx = make_ctx(case_ids=(BB,))
+    inherited = {fb.SIDE_ROLE_ENV: "candidate-of-other-run", fb.DAEMON_IMPLEMENTATION_ENV: "other",
+                 fb.DAEMON_ID_LOG_ENV: "/nonexistent/other.ndjson", fb.SOURCE_BUILD_LOG_ENV: "/nonexistent/build.ndjson",
+                 "SW_STAGE3_DAEMON_ROLE": "auxiliary"}
+    for label, role, implementation in (("A", "baseline", "python"), ("B", "candidate", "rust")):
+        inst = ctx.inst(label)
+        ctx._insts[(label, 1)] = dataclasses.replace(inst, env={**inst.env, **inherited})
+        inst, result = _pass(ctx, label)
+        assert ctx.verify(label, result) == []
+        env = ctx.calls_for(BB)[-1]["env"]
+        source = ctx.run_dir(inst, BB).resolve() / "source"
+        assert env[fb.SIDE_ROLE_ENV] == role
+        assert env[fb.DAEMON_IMPLEMENTATION_ENV] == implementation
+        assert env[fb.DAEMON_ID_LOG_ENV] == str(source / "daemon-identity.ndjson")
+        assert env[fb.SOURCE_BUILD_LOG_ENV] == str(source / "source-build.ndjson")
+        assert "SW_STAGE3_DAEMON_ROLE" not in env
+        assert result.identity["runs"][0]["artifacts"]["daemon"]["implementation"] == implementation
+
+
+@pytest.mark.parametrize("log", ["daemon_identity", "source_build"])
+def test_blackbox_unreadable_evidence_row_fails_closed(make_ctx, log):
+    """ID-4、S-G：身分檔或建置紀錄有讀不懂的列（例如寫到一半）→ 該案 INFRA，不得只採用讀得懂的列；產品 FAIL 不降級。"""
+    ctx = make_ctx(case_ids=(BB,))
+    env_name, note = {
+        "daemon_identity": (fb.DAEMON_ID_LOG_ENV, "daemon identity evidence is invalid"),
+        "source_build": (fb.SOURCE_BUILD_LOG_ENV, "source build log is invalid"),
+    }[log]
+    ctx.bb.set(BB, source_builds=(fb.source_build_row(ctx.side("B").bundle_dir, component="cli"),))
+    _, clean = _pass(ctx, "B")
+    assert ctx.verify("B", clean) == []
+
+    def truncated(argv, *, env=None, **kwargs):
+        outcome = ctx.runner(argv, env=env, **kwargs)
+        with open(env[env_name], "ab") as handle:
+            handle.write(b'{"role":"under_test","pid":')
+        return outcome
+
+    for round_, outcomes, status in ((2, None, "INFRA_ERROR"), (3, ("failed",), "FAIL")):
+        ctx.bb.set(BB, side="B", round=round_, outcomes=outcomes,
+                   source_builds=(fb.source_build_row(ctx.side("B").bundle_dir, component="cli"),))
+        inst = ctx.inst("B", round_)
+        result = _suites().run_side(ctx.m, ctx.side("B"), inst, run=truncated, spawn=ctx.runner.spawn,
+                                    now=lambda: NOW, probe=fs.RecordingProbe())
+        assert result.status == status, result.notes
+        assert _note_for(result, BB, note), result.notes
+        if log == "daemon_identity":
+            assert "daemon implementation mismatch" in ctx.verify("B", result)
+        else:
+            assert not (ctx.run_dir(inst, BB) / "source" / "source-build.json").exists()
+
+
+def test_execution_environment_evidence_covers_bridge_runner(make_ctx, tmp_path, monkeypatch):
+    """C-2（S-I）：bridge 與 contract-blackbox 用同一份環境佐證；缺漏時兩個 runner 都不啟動任何子行程。"""
+    ctx = make_ctx(case_ids=(fs.PLAIN_CASE, BB))
+    _d3_freeze(ctx, {case_id: {"execution_location": "EL-2"} for case_id in ctx.m.case_ids}, execution_location="EL-2")
+    monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV, raising=False)
+    _, missing = ctx.run("B")
+    assert missing.status == "INFRA_ERROR"
+    assert ctx.runner.calls == [], "佐證缺漏時不得啟動任何子行程"
+    assert "execution_environment" not in missing.identity
+
+    evidence = tmp_path / "evidence.json"
+    document = fb.write_execution_evidence(evidence, "EL-2")
+    monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
+    _, result = _pass(ctx, "B", round=2)
+    assert {row["case_id"] for row in result.identity["runs"]} == set(ctx.m.case_ids)
+    assert result.identity["execution_environment"] == {
+        "execution_location": "EL-2", "image_id": document["image_id"], "flags_sha256": document["flags_sha256"],
+        "evidence_sha256": _sha256(evidence.read_bytes())}

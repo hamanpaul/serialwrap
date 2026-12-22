@@ -10,6 +10,10 @@
 release manifest 副本（Stage 3 機制設計 r5 BR-R1）：每次 func-test 子行程結束後（含逾時、啟動失敗與中斷），把本側凍結的
 release manifest 原位元組寫進該案每個 ``bridge/<n>/release-manifest.json``，供比較器核對身分（BR-R2、BR-I1）。
 「可核對的 PASS／FAIL」規則在 ``tools.stage3.functest_evidence``，與比較器共用（BR-A1）。
+
+daemon 行程身分（ID-3、BR-I2）：身分列的 ``artifacts.daemon.implementation`` 是 ``deployed_content.daemon_live`` 的實測
+分類；func-test 依 argv 自報的標籤只留在 run 目錄的 ``manifest.json``。非預設執行地點的環境佐證（S-I）在任何子行程
+之前核對，缺漏或不符時整側 INFRA。
 """
 
 from __future__ import annotations
@@ -33,7 +37,8 @@ from tools.stage3.functest_evidence import REPORT_NAME as _REPORT_NAME
 from tools.stage3.functest_evidence import json_object as _json_object
 from tools.stage3.functest_evidence import result_run_is_verifiable as _result_run_is_verifiable
 from tools.stage3.safe_text import exception_label, name_label, option_label, token_label, value_label
-from . import SuiteRun, _finite_clock_value, _suite_budget, release_match_paths
+from . import (SuiteRun, _finite_clock_value, _nested, _suite_budget, execution_environment, measured_implementation,
+               release_match_paths, under_test_rows)
 
 
 _BRIDGE_SUITES = frozenset({"func-test", "l15-scenario"})
@@ -384,8 +389,17 @@ def _expected_context(m: Any) -> dict[str, Any] | None:
     return {"sha256": m.candidate_context.sha256, "context": dict(m.candidate_context_doc)}
 
 
+def _measured_artifacts(side: Any, artifacts: Mapping[str, Any]) -> dict[str, Any]:
+    """身分列的 artifacts：daemon implementation 換成 live 量測的分類（分不出來為 ``None``），其他欄位照抄（ID-3）。"""
+    live = under_test_rows(_nested(artifacts, "deployed_content", "daemon_live"))
+    daemon = artifacts.get("daemon")
+    return {**artifacts, "daemon": {**(daemon if isinstance(daemon, Mapping) else {}),
+                                    "implementation": measured_implementation(side, live)}}
+
+
 def _identity_from_reports(
     m: Any,
+    side: Any,
     report_dir: Path,
     case_ids: Sequence[str],
     notes: list[str],
@@ -448,7 +462,7 @@ def _identity_from_reports(
                 "case_id": case_id,
                 "run_index": run_dir.name,
                 "run_id": manifest.get("run_id"),
-                "artifacts": dict(artifacts),
+                "artifacts": _measured_artifacts(side, artifacts),
                 "transport": dict(transport) if isinstance(transport, Mapping) else {},
                 "tool": dict(tool) if isinstance(tool, Mapping) else {},
                 "dut": dict(manifest.get("dut")) if isinstance(manifest.get("dut"), Mapping) else {},
@@ -604,6 +618,12 @@ def _run_impl(
         if token not in {"--verbose", "-v"}:
             return SuiteRun("INFRA_ERROR", None, report_dir, identity,
                             (f"unsupported func-test extra argument: {option_label(token)}",))
+    # S-I：非預設執行地點的環境佐證；缺漏或與宣告不符時整側 INFRA，不啟動任何子行程。
+    environment, environment_problem = execution_environment(m)
+    if environment_problem is not None:
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity, (f"{environment_problem} ({_ids(case_ids)})",))
+    if environment is not None:
+        identity["execution_environment"] = environment
     started_at = _clock_value(clock) if started_at is None else _finite_clock_value(started_at)
     if started_at is None:
         return SuiteRun("INFRA_ERROR", None, report_dir, identity,
@@ -742,7 +762,9 @@ def _run_impl(
             break
 
     try:
-        identity = _identity_from_reports(m, report_dir, case_ids, notes)
+        identity = _identity_from_reports(m, side, report_dir, case_ids, notes)
+        if environment is not None:
+            identity["execution_environment"] = environment
     except Exception as exc:
         _note_case(notes, case_ids[0] if case_ids else "suite",
                    f"cannot inspect L1.5 evidence: {exception_label(exc)}")
