@@ -163,11 +163,13 @@ def test_mkbundle_plan_only_never_builds(stage, tmp_path):
     assert not cargo_called.exists()
 
 
-@pytest.mark.parametrize("case", ["sentinel", "stage4", "windows_target"])
+@pytest.mark.parametrize("case", ["sentinel", "stage4", "windows_target", "com0com", "com0com_fixture"])
 def test_mkbundle_stage3_flag_conflicts(case, tmp_path):
     """T-04：旗標組合不合法 → exit 2，不寫 `--out`，也不呼叫 cargo。
 
     先以合法的 `--stage 3` 當對照（必須被接受），避免「Stage 3 根本不存在所以一律 exit 2」冒充通過。
+    com0com 兩列用真的存在的 zip 路徑，避免由「zip 不存在」的既有檢查代為 exit 2；正式 Windows 包由
+    `mkbundle-windows.ps1` 附 com0com，不受這條限制。
     """
     env, cargo_called = _fake_toolchain(tmp_path)
     control = _mkbundle(["--dev", "--stage", "3", "--plan-only", "--out", str(tmp_path / "control")], env=env)
@@ -178,6 +180,11 @@ def test_mkbundle_stage3_flag_conflicts(case, tmp_path):
         args = ["--dev", "--stage", "3", "--delegate-sentinel", "--out", str(out)]
     elif case == "stage4":
         args = ["--dev", "--stage", "4", "--out", str(out)]
+    elif case in ("com0com", "com0com_fixture"):
+        archive = tmp_path / "com0com.zip"
+        archive.write_bytes(b"placeholder")
+        flag = "--with-com0com" if case == "com0com" else "--with-com0com-fixture"
+        args = ["--dev", "--stage", "3", flag, str(archive), "--out", str(out)]
     else:
         args = ["--dev", "--stage", "3", "--target", "x86_64-pc-windows-msvc", "--out", str(out)]
 
@@ -190,6 +197,9 @@ def test_mkbundle_stage3_flag_conflicts(case, tmp_path):
         assert "--delegate-sentinel" in res.stderr, res.stderr
     elif case == "stage4":
         assert "--stage" in res.stderr and "3" in res.stderr, f"錯誤訊息必須列出支援的階段（含 3）：{res.stderr!r}"
+    elif case in ("com0com", "com0com_fixture"):
+        assert "--stage 3" in res.stderr and "com0com" in res.stderr, res.stderr
+        assert str(tmp_path) not in res.stderr, f"拒絕文字不得含路徑：{res.stderr!r}"
     else:
         assert "P3-T17" in res.stderr, f"Windows target 沿用現行拒絕：{res.stderr!r}"
 

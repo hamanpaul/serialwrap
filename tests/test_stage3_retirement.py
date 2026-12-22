@@ -331,6 +331,30 @@ def test_pre_rc_context_rejects_schema_invalid_manifest(variant, tmp_path, capsy
     assert re.search(r"\b\w+(Error|Exception)\b", err) is None, f"{variant}：stderr 不得含例外類別名：{err!r}"
 
 
+@pytest.mark.parametrize("value", [True, False], ids=["true", "false"])
+def test_pre_rc_context_rejects_dev_build(value, tmp_path, capsys):
+    """審查回歸（D11 (b)）：帶 ``dev_build`` 鍵的 manifest 不得產出 context → exit 2、不寫檔。
+
+    與 ``ab_manifest.load_manifest`` 同一判準：鍵存在即拒收，不看值。這種 manifest 本身合乎 schema，
+    所以不能靠 schema 檢查擋下。
+    """
+    bundle = fakes.make_bundle(tmp_path / "b", stage="3", version="1.0.0")
+    manifest_path = bundle / "release-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["dev_build"] = value
+    assert _errors(manifest) == [], "前置：dev_build 是 schema 允許的鍵"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    out = tmp_path / "context" / "run-context.json"
+    out.parent.mkdir()
+    index_before = _index_digest()
+
+    assert _run_pre_rc_context(bundle, out) == 2, "dev 建置的 bundle 不得產出 context"
+    assert not out.exists(), "失敗時不得寫檔"
+    assert _index_digest() == index_before
+    assert "dev build" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("case", ["ok", "not_retired", "sums_mismatch", "bad_run_id"])
 def test_pre_rc_context_tool(case, tmp_path, capsys):
     """T-19（T16A-14）：預發佈 context 工具；退役形狀替身寫出合格七欄位，其餘三列 exit 2 且不寫檔。
