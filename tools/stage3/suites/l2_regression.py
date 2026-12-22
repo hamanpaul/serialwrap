@@ -7,7 +7,8 @@
 2. L23-2 執行前檢查與 L2-1 testbed 檢查（任何外部命令之前；模板的 ``endpoint`` 必須等於 ``m.endpoint``）；
 3. 寫 ``inst.root/testbed.yaml``（只覆寫 ``serialwrap_exe``），以 ``SW_STAGE3_TESTBED`` 傳給 plugin（L2-2）；
 4. 以子程序 env 的 PATH 解析 ``testpilot``，``run serialwrap_regression --case …``（L2-4）；
-5. 取 home 下新出現且唯一的 ``tp-*``，複製到 ``report_dir/testpilot`` 並核對 ``report.json`` 位元組（L2-3、L23-7）；
+5. 取 home 下新出現且唯一的 ``tp-*``（本側環境有資源標記時，目錄名必須以該標記結尾，T6-2 RS-2），
+   複製到 ``report_dir/testpilot`` 並核對 ``report.json`` 位元組（L2-3、L23-7）；
    只複製一般檔與目錄，略過的項目記在 ``regression-run.json`` 的 ``omitted_entries``（T6-2 EN-4）；
 6. 報告的 ``meta.plugin_root`` 必須解析到凍結 repo 的 plugin 目錄（T6-2 EN-3），
    再由副本報告建身分列並判定狀態（L23-4、L23-5、L23-8、L23-10）。
@@ -18,6 +19,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import os
+import re
 import shutil
 import stat
 import time
@@ -41,6 +43,9 @@ PLUGIN = "serialwrap_regression"
 # EN-4：帳密檔永遠不複製進報告。
 CREDENTIALS_NAME = "creds.env"
 NOT_FROZEN_NOTE = "testpilot plugin is not the frozen tree"
+# RS-2：本側的隨機標記（16 個小寫十六進位字元），plugin 以它結尾命名報告目錄。
+RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
+_RESOURCE_TAG_RE = re.compile(r"[0-9a-f]{16}")
 
 
 def _parse_yaml(data: bytes) -> Any:
@@ -206,6 +211,12 @@ def run(
         notes.append(f"run context unavailable (cases: {common.ids_label(engine_cases)})")
         return finish("INFRA_ERROR", None)
 
+    # RS-2：格式不符的標記不能當身分用，啟動 TestPilot 之前就拒絕。
+    tag = inst.env.get(RESOURCE_TAG_ENV)
+    if tag is not None and not _RESOURCE_TAG_RE.fullmatch(tag):
+        notes.append("resource tag is invalid")
+        return finish("INFRA_ERROR", None)
+
     remaining = common.remaining_s(m, started_at, clock)
     if not remaining > 0:
         for case_id in engine_cases:
@@ -272,7 +283,7 @@ def run(
     status = "INFRA_ERROR"
     try:
         status = _collect(m, side, report_dir, tp_root, before, engine_cases, rc, timed_out,
-                          launched=result is not None, identity=identity, notes=notes, record=record)
+                          launched=result is not None, identity=identity, notes=notes, record=record, tag=tag)
     finally:
         try:
             common.write_json(report_dir / RUN_RECORD, record)
@@ -296,6 +307,7 @@ def _collect(
     identity: dict[str, Any],
     notes: list[str],
     record: dict[str, Any],
+    tag: str | None,
 ) -> str:
     """辨識新的 tp-* 目錄、複製並判讀報告；回傳本側 status。"""
     if not launched:
@@ -309,6 +321,12 @@ def _collect(
             return "INFRA_ERROR"
     if len(fresh) != 1:
         notes.append(f"testpilot report dir ambiguous ({len(fresh)} new)")
+        if rc not in (None, 0):
+            notes.append(f"testpilot rc={rc}")
+        return "INFRA_ERROR"
+    # RS-2：只收帶本側標記的目錄；唯一的新目錄沒帶標記就是別人的報告，不複製、不記來源。
+    if tag is not None and not fresh[0].endswith(f"-{tag}"):
+        notes.append("testpilot report dir does not carry the side resource tag")
         if rc not in (None, 0):
             notes.append(f"testpilot rc={rc}")
         return "INFRA_ERROR"
