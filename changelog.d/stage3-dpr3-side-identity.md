@@ -15,7 +15,7 @@ Stage 3 D-PR3「A 側身分」（Stage 3 機制設計 r4 §2.① DP-10、DP-12 �
 
 比較與判定端：
 
-- **兩側都核對實測身分（ID-3、ID-4）**：L1.5 不再「只在預期 Rust 時才比」。contract-blackbox 讀每案的 `source/daemon-identity.ndjson`，bridge 讀 `deployed_content.daemon_live`；每一筆受測 daemon 都要經共用分類器判為本側 manifest 宣告的實作，否則記 `daemon implementation mismatch`。已執行的 blackbox 案沒有受測 daemon 的身分列時記 `daemon identity missing: <case>`，bridge 沒有量測時記 `deployed daemon unmeasured`。runner 自報的標籤不再參與判定；`auxiliary` 列不判定。
+- **兩側都核對實測身分（ID-3、ID-4）**：L1.5 不再「只在預期 Rust 時才比」。contract-blackbox 讀每案的 `source/daemon-identity.ndjson`，bridge 讀 `deployed_content.daemon_live`；每一筆受測 daemon 都要經共用分類器判為本側 manifest 宣告的實作，否則記 `daemon implementation mismatch`。已執行的 blackbox 案沒有受測 daemon 的身分列時記 `daemon identity missing: <case>`，bridge 沒有量測時記 `deployed daemon unmeasured`。runner 自報的標籤不再用來判定 daemon 是哪一種實作（同側各 run 的標籤仍須一致）；`auxiliary` 列不判定。
 - **受測物是來源 commit 建置的案（DP-12）**：處置登記 `daemon: source_commit_build` 的案改核對 daemon 位於本次建置目錄內。adapter 把建置紀錄收成 `source/source-build.json`；同一元件可有多筆，每一筆的 `git_revision` 都要等於 B 的 revision，`manifest_path` 重複時拒收。
 - **NA 側不得有執行證據（DP-10）**：不執行的一側出現 daemon 身分列時，記 `disposition violated: <side> <case> executed`。
 - **執行地點的環境佐證（S-I）**：非預設地點的 L1.5 段必須由 `SW_STAGE3_EXECUTION_EVIDENCE` 提供佐證檔（`stage3-execution-evidence.v1`：地點、映像 ID 或 VM ID、旗標摘要）。缺漏或與 manifest 宣告不符時整側 INFRA，不啟動任何子行程。

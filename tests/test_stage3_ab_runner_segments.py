@@ -27,6 +27,7 @@ import pytest
 
 import fakes_disposition as fd
 import fakes_suites
+import fakes_suites_blackbox as fb
 import stage3_fakes as fakes
 from tools.stage3 import ab_manifest, ab_runner, release_check
 
@@ -121,13 +122,19 @@ def _run_segment(root: Path, location: str) -> tuple[fakes_suites.AbEnv, str, di
     return env, disposition_sha256, json.loads(result.report_path.read_text(encoding="utf-8"))
 
 
-def test_formal_runner_segments_under_frozen_disposition(tmp_path):
+def test_formal_runner_segments_under_frozen_disposition(tmp_path, monkeypatch):
     """EL-6、DP-1／DP-7：凍結處置下 runner 的本機段與 EL-2 段都判「待組合」，比較輸出依凍結處置只比本段的列。
 
     漏傳 ``frozen_manifest``（或處置未經 run manifest 讀出）時，比較器不是報錯就是退回沒有處置表的嚴格模式：
     兩段都不會是 ``HARNESS_CASE_SET_INCOMPLETE``，本機段也不會把 EL-2 的案列在 ``not_in_segment``。
+
+    D-PR3（S-I）起 EL-2 段另需與宣告相符的環境佐證；本機段不需要。
     """
+    monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV, raising=False)
     env, local_sha, local_doc = _run_segment(tmp_path, fd.DEFAULT_LOCATION)
+    evidence = tmp_path / "execution-evidence.json"
+    document = fb.write_execution_evidence(evidence, "EL-2")
+    monkeypatch.setenv(fb.EXECUTION_EVIDENCE_ENV, str(evidence))
     iso_env, iso_sha, iso_doc = _run_segment(tmp_path, "EL-2")
     assert local_sha == iso_sha
 
@@ -153,9 +160,25 @@ def test_formal_runner_segments_under_frozen_disposition(tmp_path):
         assert set(row["diff"]["b_cases"]) == {EL2_CASE}, row["diff"]["b_cases"]
         assert EL2_CASE not in row["diff"]["not_in_segment"]["b"]
 
+    # S-I：EL-2 段每一側的報告都記下環境佐證；本機段沒有。
+    assert env.runner.functest_calls() and iso_env.runner.functest_calls()
+    for side in iso_doc["sides"]:
+        recorded = side["suite"]["identity"]["execution_environment"]
+        assert {key: recorded[key] for key in ("execution_location", "image_id", "flags_sha256")} == {
+            key: document[key] for key in ("execution_location", "image_id", "flags_sha256")}
+    assert all("execution_environment" not in side["suite"]["identity"] for side in local_doc["sides"])
+
     # 段報告的 B 側 git_revision（第 2 輪 fcd31119 的欄位）等於 B bundle release manifest 的 git_revision。
     for label, segment_env, doc in (("EL-1", env, local_doc), ("EL-2", iso_env, iso_doc)):
         b_sides = [side for side in doc["sides"] if side["label"] == "B"]
         assert b_sides and all("git_revision" in side for side in b_sides), label
         expected = json.loads((segment_env.side("B").bundle_dir / "release-manifest.json").read_text())["git_revision"]
         assert {side["git_revision"] for side in b_sides} == {expected}, label
+
+
+def test_formal_runner_segment_without_environment_evidence_is_infra(tmp_path, monkeypatch):
+    """C-2（S-I）：EL-2 段沒有環境佐證時，段報告是 suite INFRA，不是「待組合」；func-test 一次都沒有啟動。"""
+    monkeypatch.delenv(fb.EXECUTION_EVIDENCE_ENV, raising=False)
+    env, _, doc = _run_segment(tmp_path, "EL-2")
+    assert (doc["verdict"], doc["reason_code"]) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR"), doc["notes"]
+    assert env.runner.functest_calls() == []
