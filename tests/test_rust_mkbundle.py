@@ -1137,6 +1137,103 @@ def test_formal_stage2_build_passes_version_to_rust_daemon(tmp_path: Path) -> No
     assert result.returncode != 0, "fake cargo 未產生 daemon，後續 bundle 組裝應 fail-closed"
 
 
+@pytest.fixture(scope="module")
+def version_probe_target(tmp_path_factory) -> Path:
+    """版本探測專用的 cargo target：反覆切換 SW_BUNDLE_VERSION，不得弄髒外層共用的 target。"""
+    return tmp_path_factory.mktemp("version-probe-target")
+
+
+def _compiled_proto_version(target_dir: Path, bundle_version: str | None) -> str:
+    """以指定的 SW_BUNDLE_VERSION（None＝沒有設）編譯 sw-proto，回傳 `version()` 的原始輸出。"""
+    _require_cargo()
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+    env.pop("SW_BUNDLE_VERSION", None)
+    if bundle_version is not None:
+        env["SW_BUNDLE_VERSION"] = bundle_version
+    result = subprocess.run(
+        ["cargo", "run", "--quiet", "--locked", "-p", "sw-proto", "--example", "print_version"],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+@pytest.mark.parametrize("bundle_version", ["9.8.7", " 9.8.7 "], ids=["plain", "surrounding-space"])
+def test_version_override_reaches_daemon(version_probe_target: Path, bundle_version: str) -> None:
+    """daemon 的 RPC `version` 取自 sw-proto `version()`；編譯時的 SW_BUNDLE_VERSION 必須到達它。"""
+    assert _compiled_proto_version(version_probe_target, bundle_version) == "9.8.7\n"
+
+
+@pytest.mark.parametrize("bundle_version", [None, "", "  "], ids=["unset", "empty", "blank"])
+def test_version_defaults_to_repo_version(version_probe_target: Path, bundle_version: str | None) -> None:
+    """沒有設、空字串或只有空白都視同沒有覆寫，版本等於 repo 的 VERSION。"""
+    assert _compiled_proto_version(version_probe_target, bundle_version) == f"{VERSION}\n"
+
+
+def test_version_override_change_triggers_rebuild(version_probe_target: Path) -> None:
+    """同一個 target 目錄改變或移除 SW_BUNDLE_VERSION 時必須重新編譯，不得沿用上一次的版本。"""
+    seen = [_compiled_proto_version(version_probe_target, value) for value in ("1.2.3", "4.5.6", None)]
+    assert seen == ["1.2.3\n", "4.5.6\n", f"{VERSION}\n"]
+
+
+def test_bundle_version_env_has_single_rust_reader() -> None:
+    """CLI 與 daemon 共用 sw-proto 的判斷；其他 crate 不得自行讀 SW_BUNDLE_VERSION。"""
+    crates = REPO / "crates"
+    sources = [*crates.glob("*/src/**/*.rs"), *crates.glob("*/build.rs")]
+    readers = {
+        path.relative_to(REPO).as_posix()
+        for path in sources
+        if "SW_BUNDLE_VERSION" in path.read_text(encoding="utf-8")
+    }
+    assert readers == {"crates/sw-proto/src/version.rs"}
+
+
+# 可以提到版本覆寫的腳本。前兩支是打包腳本本身，內容由下方測試逐條限制；其餘只建測試用 bundle，
+# 產物不能發布（publish_rc_assets.sh 只收 gate_shared.sh 記錄的候選）。
+_VERSION_OVERRIDE_SCRIPTS = {
+    "scripts/rust/mkbundle.sh",
+    "scripts/rust/mkbundle-windows.ps1",
+    "scripts/rust/gate_prereqs.sh",  # handoff 測試的舊版 dev bundle
+    "scripts/rust/mk_ab_pair.py",  # Stage 3 A/B 配對
+    "scripts/docker/run-upgrade.sh",  # 容器內升級驗證
+}
+
+
+def test_release_paths_never_override_version() -> None:
+    """release.yml 與正式打包路徑只能用 repo 的 VERSION，不得覆寫版本。"""
+    candidates = [REPO / "install.sh"]
+    for top in (".github", "scripts", "packaging"):
+        candidates += [p for p in (REPO / top).rglob("*") if p.is_file() and "__pycache__" not in p.parts]
+    users = {
+        path.relative_to(REPO).as_posix()
+        for path in candidates
+        if any(token in path.read_bytes() for token in (b"--version-override", b"SW_BUNDLE_VERSION"))
+    }
+    assert users <= _VERSION_OVERRIDE_SCRIPTS, sorted(users - _VERSION_OVERRIDE_SCRIPTS)
+
+    # mkbundle.sh：版本只來自 --version-override 或 VERSION 檔，不採用外部環境變數。
+    posix = MKBUNDLE.read_text(encoding="utf-8")
+    assert set(re.findall(r"SW_BUNDLE_VERSION\S*", posix)) == {'SW_BUNDLE_VERSION="$VERSION"'}
+    assert re.findall(r"^\s*(VERSION=.*)$", posix, re.M) == [
+        r'''VERSION="${VERSION_OVERRIDE:-$(tr -d ' \n' < "$REPO_ROOT/VERSION")}"'''
+    ]
+    assert re.findall(r"^\s*(VERSION_OVERRIDE=.*)$", posix, re.M) == ['VERSION_OVERRIDE=""', 'VERSION_OVERRIDE="$2"']
+
+    # mkbundle-windows.ps1：沒有覆寫參數，版本只來自 VERSION 檔（PowerShell 變數不分大小寫）。
+    windows = (REPO / "scripts" / "rust" / "mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
+    assert re.findall(r"^.*SW_BUNDLE_VERSION.*$", windows, re.M) == [
+        "            $env:SW_BUNDLE_VERSION = $Version"
+    ]
+    assert re.findall(r"^\s*(\$Version\s*=.*)$", windows, re.M | re.I) == [
+        "$Version = (Get-Content -LiteralPath (Join-Path $SourceRoot 'VERSION') -Raw).Trim()"
+    ]
+
+
 def test_help_lists_supported_options_without_building():
     result = subprocess.run(
         [str(MKBUNDLE), "--help"],

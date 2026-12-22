@@ -142,6 +142,12 @@ fn native_paths_match_python_3_12_golden() {
     );
 }
 
+/// CLI 與 daemon 的對外版本同源；以 `SW_BUNDLE_VERSION` 編譯時也必須相等。
+#[test]
+fn cli_version_matches_proto_version() {
+    assert_eq!(sw_cli::CLI_VERSION, sw_proto::version::version());
+}
+
 #[test]
 fn help_width_rules() {
     use sw_cli::argparse::help_width;

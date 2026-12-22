@@ -8,7 +8,11 @@ use sw_proto::version::{version, version_line};
 #[test]
 fn test_version_line_and_package_sync() {
     let ver = version();
-    let expected_ver = env!("CARGO_PKG_VERSION");
+    // 以 SW_BUNDLE_VERSION 編譯時版本改採該值；沒有設時必須與套件版本相同。
+    let expected_ver = option_env!("SW_BUNDLE_VERSION")
+        .map(str::trim)
+        .filter(|bundle| !bundle.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
     assert_eq!(ver, expected_ver);
     assert_eq!(version_line(), format!("serialwrap {expected_ver}"));
 }
