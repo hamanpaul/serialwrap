@@ -47,7 +47,7 @@ from bb_l15 import (
     update_bundles,
     wait_pause,
 )
-from bb_harness import ab_label
+from bb_harness import ab_label, record_source_builds
 from mcu_flash_parity import record_observation
 from p8_fixtures import FakeFlasher, HolderSampler
 
@@ -193,6 +193,8 @@ def cross_stage_bundles(tmp_path_factory) -> tuple[Path, Path]:
         expected = "python" if stage is None else "rust"
         assert manifest["components"]["daemon"]["implementation"] == expected, manifest
         bundles.append(out)
+    # Stage 3 S-G：本 fixture 供應的受測元件是 daemon；兩個 bundle 都由同一個 commit 建出，各記一列。
+    record_source_builds("daemon", [bundle_manifest_path(b, v) for b, v in zip(bundles, (OLD, NEW), strict=True)])
     return bundles[0], bundles[1]
 
 
