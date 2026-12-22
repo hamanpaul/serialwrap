@@ -393,8 +393,8 @@ fn recover_not_ready(resp: &PyDict) -> bool {
     }
     matches!(resp.get("recovered"), Some(PyValue::Bool(false)))
         || matches!(resp.get("action"), Some(PyValue::Str(a))
-            // 精確比對全大寫的 reattach 動作碼（避免大寫錯誤碼樣式的字串常值被稽核誤判）
-            if *a == a.to_ascii_uppercase() && a.eq_ignore_ascii_case("reattach"))
+            // 精確比對全大寫的 REATTACH 動作值（稽核允許清單已收錄，非錯誤碼）
+            if a == "REATTACH")
         || matches!(resp.get("released"), Some(PyValue::Bool(true)))
 }
 

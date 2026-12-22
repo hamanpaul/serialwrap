@@ -364,7 +364,16 @@ def _patch_cli(monkeypatch, runner_mod, responses: list[dict]) -> list[list[str]
     def fake_cli(argv, **kwargs):
         calls.append(list(argv))
         idx = min(len(calls), len(responses)) - 1
-        return dict(responses[idx])
+        result = dict(responses[idx])
+        # 比照真實 cli_run：回應解析後、回傳前呼叫 annotate；runner 的輪詢依它判定的 poll.final 離開迴圈
+        # （Stage 3 D-PR2a）。真實 cli_run 會把 annotate 的例外記成該列的 annotate_error，本替身不落盤。
+        annotate = kwargs.get("annotate")
+        if annotate is not None:
+            try:
+                annotate(result)
+            except Exception:
+                pass
+        return result
 
     monkeypatch.setattr(runner_mod, "cli_run", fake_cli)
     return calls

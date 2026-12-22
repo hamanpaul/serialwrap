@@ -976,3 +976,675 @@ def test_func_report_complete_flag_false_midrun_true_only_at_end(tmp_path, monke
     assert seen == [False, False, True], seen
     assert report["complete"] is True
     assert runner.build_summary_report([])["complete"] is False
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 D-PR2a（Stage 3 機制設計 r4 §2.② BR-F1／BR-F2、§3 T-18／T-19／T-19a／T-21a）：
+# func-test 產生端在 cli.ndjson 每列寫下 op 脈絡、輪詢宣告與命令關聯。
+# 替身 CLI 只換掉 lib.cli_client 的子行程層：runner 的 _cli、cli_run 的落盤與 harness 收尾都走真實程式碼，
+# 不啟動任何 daemon；判定一律讀落盤的 cli.ndjson，不看 runner 的記憶體狀態。
+# ---------------------------------------------------------------------------
+
+_FAKE_CLI = "sw-fake-cli"
+_CLI_TIMEOUT = object()  # 替身 CLI 回應此值時，模擬子行程逾時（cli_run 的 CLI_TIMEOUT 分支）
+
+
+class _RawStdout(str):
+    """替身 CLI 原樣輸出的 stdout（走 cli_run 的空輸出或非 JSON 分支）。"""
+_DPR2A_ROW_KEYS = ("op_id", "step_index", "action", "op_kind", "parent_op_id", "poll", "argv_template")
+
+
+class _ScriptedCli:
+    """腳本化回應的替身 CLI：依 runner 層 argv 與該 argv 的呼叫序號（0 起算）回應，並依序記錄每次呼叫。"""
+
+    def __init__(self, respond: Any) -> None:
+        import threading
+
+        self._respond = respond
+        self._lock = threading.Lock()
+        self._seen: dict[tuple[str, ...], int] = {}
+        self.calls: list[list[str]] = []
+
+    def run(self, full_argv: list[str], **kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        assert list(full_argv[:1]) == [_FAKE_CLI] and full_argv[1] in ("--socket", "--endpoint"), full_argv
+        argv = [str(item) for item in full_argv[3:]]
+        with self._lock:
+            self.calls.append(argv)
+            nth = self._seen.get(tuple(argv), 0)
+            self._seen[tuple(argv)] = nth + 1
+        if argv == ["daemon", "status"]:
+            reply: Any = {"ok": True, "pid": 4242}
+        elif argv == ["daemon", "stop"]:
+            reply = {"ok": True}
+        else:
+            reply = self._respond(argv, nth)
+        if reply is _CLI_TIMEOUT:
+            raise subprocess.TimeoutExpired(cmd=list(full_argv), timeout=kwargs.get("timeout"))
+        if isinstance(reply, _RawStdout):
+            return SimpleNamespace(returncode=1, stdout=str(reply), stderr="")
+        assert isinstance(reply, dict), (argv, reply)
+        return SimpleNamespace(
+            returncode=0 if reply.get("ok") else 1,
+            stdout=json.dumps(reply, ensure_ascii=False),
+            stderr="",
+        )
+
+
+class _FakeDaemonProc:
+    """替身 daemon 行程物件（不啟動任何行程）：讓真實的 harness.stop() 走送出 `daemon stop` 的收尾路徑。"""
+
+    pid = 4242
+
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+def _row_cli_argv(row: dict[str, Any]) -> list[str]:
+    """落盤列的 runner 層 argv（去掉替身執行檔與 endpoint 參數；逾時分支現行只寫 runner 層 argv）。"""
+    argv = [str(item) for item in (row.get("argv") or [])]
+    return argv[3:] if argv[:1] == [_FAKE_CLI] else argv
+
+
+def _run_scripted_case(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: list[dict[str, Any]],
+    respond: Any,
+    *,
+    wrap_cli_run: Any = None,
+) -> Any:
+    """以替身 CLI 跑一個 bridge／compare:none 案例，回傳落盤的 cli.ndjson 列、替身 CLI 的呼叫紀錄與步驟結果。"""
+    from types import SimpleNamespace
+
+    import realhw.deployed_content
+    import runner
+    from lib import artifact_identity, cli_client, daemon_harness
+    from lib.yaml_loader import TestCase
+
+    fake = _ScriptedCli(respond)
+    monkeypatch.setattr(cli_client, "resolve_cli_command", lambda: [_FAKE_CLI])
+    monkeypatch.setattr(cli_client, "subprocess", SimpleNamespace(
+        run=fake.run, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    if wrap_cli_run is not None:
+        wrapped = wrap_cli_run(cli_client.cli_run)
+        monkeypatch.setattr(cli_client, "cli_run", wrapped)
+        monkeypatch.setattr(runner, "cli_run", wrapped)
+    monkeypatch.setattr(realhw.deployed_content, "measure", lambda *a, **k: {"bundle_tree_sha256": "a" * 64})
+    monkeypatch.setattr(realhw.deployed_content, "live_daemon", lambda pid, install: {"pid": pid})
+    monkeypatch.setattr(artifact_identity, "collect_artifacts", lambda *a, **k: {})
+    monkeypatch.setattr(runner.TestRunner, "_acceptance_cases_info", lambda self: ("d" * 64, True))
+    monkeypatch.setattr(runner.TestRunner, "_bridge_snapshot", lambda self, *, settle: {"settled": True})
+    monkeypatch.setattr(runner.TestRunner, "_tool_identity", lambda self: {})
+    monkeypatch.setattr(runner.TestRunner, "_write_manifest", lambda self, *a, **k: None)
+    monkeypatch.setattr(daemon_harness, "_REAL_POPEN", _FakeDaemonProc)
+
+    def fake_start(self: Any, before_daemon: Any = None) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="sw-dpr2a-")
+        self._root = pathlib.Path(self._tmpdir.name)
+        self._evidence_dir = pathlib.Path(self.config.evidence_dir)
+        self._evidence_dir.mkdir(parents=True, exist_ok=True)
+        self.endpoint = str(self._root / "sw.sock")
+        self._daemon = _FakeDaemonProc()
+        self._started = True
+
+    monkeypatch.setattr(daemon_harness.DaemonHarness, "start", fake_start)
+
+    case = TestCase(
+        name="dpr2a-probe",
+        category="l15-scenario",
+        severity="critical",
+        target={"platform": "shell"},
+        profile={},
+        env_files={},
+        steps=steps,
+        bridge={"applicable": True, "only": True, "compare": "none"},
+        scenario={"revision": "test"},
+    )
+    tr = runner.TestRunner(case, mode="bridge", report_dir=tmp_path / "reports")
+    returned_ok, message = tr.run()
+    cli_path = tr.run_dir / "cli.ndjson"
+    rows = [json.loads(line) for line in cli_path.read_text(encoding="utf-8").splitlines() if line.strip()] \
+        if cli_path.exists() else []
+    return SimpleNamespace(
+        rows=rows,
+        calls=list(fake.calls),
+        verdict=tr.last_result.get("verdict"),
+        message=message,
+        returned_ok=returned_ok,
+    )
+
+
+def _assert_one_row_per_call(res: Any, *, ordered: bool = True) -> None:
+    """每次呼叫恰好落盤一列：不寫補充列、不漏列。"""
+    row_argvs = [_row_cli_argv(row) for row in res.rows]
+    if ordered:
+        assert row_argvs == res.calls, (row_argvs, res.calls)
+    else:
+        assert sorted(row_argvs) == sorted(res.calls), (row_argvs, res.calls)
+
+
+def _assert_row_context_keys(row: dict[str, Any]) -> None:
+    missing = [key for key in _DPR2A_ROW_KEYS if key not in row]
+    assert missing == [], f"cli.ndjson 列缺少 op 脈絡欄位 {missing}：{row}"
+    assert isinstance(row["op_id"], str) and row["op_id"], row
+
+
+def _poll_rows(rows: list[dict[str, Any]], op_id: str) -> list[dict[str, Any]]:
+    return [row for row in rows if row.get("op_id") == op_id]
+
+
+_T18_SUBMIT = ["cmd", "submit", "--selector", "COM0", "--cmd", "echo probe"]
+
+
+def _t18_scenario(name: str) -> dict[str, Any]:
+    """T-18 的四種情境：輪詢 handler、其 op_id、預期的 final 位置與步驟結果。"""
+    if name == "ready_on_third":
+        def respond(argv: list[str], nth: int) -> Any:
+            if argv == ["session", "list"]:
+                # 前兩次查不到 READY：分別走 cli_run 的空輸出與非 JSON 分支，這兩個分支也要寫入 op 脈絡與 poll.final
+                if nth == 0:
+                    return _RawStdout("")
+                if nth == 1:
+                    return _RawStdout("not-json")
+                return {"ok": True, "sessions": [{"com": "COM0", "state": "READY"}]}
+            if argv == ["wal", "current-seq"]:
+                return {"ok": True, "seq": 7}
+            raise AssertionError(argv)
+
+        return {
+            "steps": [
+                {"action": "wait_ready", "selector": "COM0", "timeout_s": 10.0},
+                {"action": "cli", "argv": ["wal", "current-seq"]},
+            ],
+            "respond": respond,
+            "poll_op": ("s000-wait_ready", 0, "wait_ready"),
+            "finals": [False, False, True],
+            "op_kind": None,
+            "cmd_ref": None,
+            "plain_ops": {"s001-cli": (1, "cli")},
+            "verdict": "PASS",
+            "message": None,
+        }
+    if name == "timeout_no_final":
+        def respond(argv: list[str], nth: int) -> Any:
+            if argv == ["session", "list"]:
+                return {"ok": True, "sessions": [{"com": "COM0", "state": "ATTACHED"}]}
+            raise AssertionError(argv)
+
+        return {
+            "steps": [{"action": "wait_ready", "selector": "COM0", "timeout_s": 0.4}],
+            "respond": respond,
+            "poll_op": ("s000-wait_ready", 0, "wait_ready"),
+            "finals": None,  # 期限到而離開：至少一列，且沒有任何一列為 final
+            "op_kind": None,
+            "cmd_ref": None,
+            "plain_ops": {},
+            "verdict": "FAIL",
+            "message": "wait_ready 逾時",
+        }
+    if name == "error_is_normal_terminal":
+        def respond(argv: list[str], nth: int) -> Any:
+            if argv == _T18_SUBMIT:
+                return {"ok": True, "cmd_id": "c-err-1"}
+            if argv == ["cmd", "status", "--cmd-id", "c-err-1"]:
+                if nth == 0:
+                    return {"ok": True, "command": {"cmd_id": "c-err-1", "status": "running"}}
+                return {"ok": True, "command": {"cmd_id": "c-err-1", "status": "error", "error_code": "PROMPT_TIMEOUT"}}
+            raise AssertionError(argv)
+
+        return {
+            "steps": [
+                {"action": "cli", "argv": list(_T18_SUBMIT), "save_as": "sub"},
+                {"action": "wait_command_done", "cmd_id": "{sub.cmd_id}", "timeout_s": 10.0},
+            ],
+            "respond": respond,
+            "poll_op": ("s001-wait_command_done", 1, "wait_command_done"),
+            "finals": [False, True],
+            "op_kind": "status",
+            "cmd_ref": "c-err-1",
+            "plain_ops": {"s000-cli": (0, "cli")},
+            "verdict": "PASS",
+            "message": None,
+        }
+    if name == "response_failure_exit":
+        def respond(argv: list[str], nth: int) -> Any:
+            if argv == _T18_SUBMIT:
+                return {"ok": True, "cmd_id": "c-res-1"}
+            if argv == ["cmd", "status", "--cmd-id", "c-res-1"]:
+                if nth == 0:
+                    return {"ok": True, "command": {"cmd_id": "c-res-1", "status": "running"}}
+                return {"ok": True, "command": {"cmd_id": "c-res-1"}}  # 缺 command.status
+            raise AssertionError(argv)
+
+        return {
+            "steps": [
+                {"action": "cli", "argv": list(_T18_SUBMIT), "save_as": "sub"},
+                {"action": "assert_command_resolved", "from": "sub", "payload": "echo probe", "timeout_s": 10.0},
+            ],
+            "respond": respond,
+            "poll_op": ("s001-assert_command_resolved", 1, "assert_command_resolved"),
+            "finals": [False, True],
+            "op_kind": "status",
+            "cmd_ref": "c-res-1",
+            "plain_ops": {"s000-cli": (0, "cli")},
+            "verdict": "FAIL",
+            "message": "缺少 command.status",
+        }
+    raise AssertionError(name)
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    "scenario",
+    ["ready_on_third", "timeout_no_final", "error_is_normal_terminal", "response_failure_exit"],
+)
+def test_cli_rows_carry_op_context(tmp_path, monkeypatch, scenario):
+    """T-18（BR-F1）：每列帶 op 脈絡；輪詢列的 poll.final 只標在依回應結束迴圈的那一筆，期限到而離開時沒有 final。"""
+    spec = _t18_scenario(scenario)
+    res = _run_scripted_case(tmp_path, monkeypatch, spec["steps"], spec["respond"])
+
+    _assert_one_row_per_call(res)
+    assert res.rows, "替身 CLI 沒有任何落盤列"
+    for row in res.rows:
+        _assert_row_context_keys(row)
+        assert row["parent_op_id"] is None, row  # 本情境沒有 parallel
+        if row.get("op_kind") != "submit":
+            assert "cmd_origin" not in row, row  # cmd_origin 只出現在 op_kind=submit 的列
+    # 前導 daemon status 與 harness 收尾 daemon stop
+    assert _row_cli_argv(res.rows[0]) == ["daemon", "status"]
+    assert res.rows[0]["op_id"] == "__preamble__", res.rows[0]
+    assert res.rows[0]["poll"] is None and res.rows[0]["op_kind"] is None, res.rows[0]
+    assert _row_cli_argv(res.rows[-1]) == ["daemon", "stop"]
+    assert res.rows[-1]["op_id"] == "__teardown__", res.rows[-1]
+    assert res.rows[-1]["poll"] is None and res.rows[-1]["op_kind"] is None, res.rows[-1]
+
+    # 一般 cli 步驟：非輪詢，poll 為 null
+    for op_id, (step_index, action) in spec["plain_ops"].items():
+        plain = _poll_rows(res.rows, op_id)
+        assert len(plain) == 1, (op_id, res.rows)
+        assert plain[0]["step_index"] == step_index and plain[0]["action"] == action, plain[0]
+        assert plain[0]["poll"] is None, plain[0]
+
+    # 輪詢 handler 的列
+    op_id, step_index, action = spec["poll_op"]
+    polled = _poll_rows(res.rows, op_id)
+    assert polled, f"找不到 {op_id} 的列：{res.rows}"
+    for row in polled:
+        assert row["step_index"] == step_index and row["action"] == action, row
+        assert row["op_kind"] == spec["op_kind"], row
+        assert row.get("cmd_ref") == spec["cmd_ref"], row
+        poll = row["poll"]
+        assert isinstance(poll, dict), row
+        assert isinstance(poll.get("key"), str) and poll["key"], row
+        assert isinstance(poll.get("final"), bool), row
+    assert len({row["poll"]["key"] for row in polled}) == 1, polled
+    assert [row["poll"]["attempt"] for row in polled] == list(range(len(polled))), polled
+    finals = [row["poll"]["final"] for row in polled]
+    if spec["finals"] is None:
+        assert finals and not any(finals), finals
+    else:
+        assert finals == spec["finals"], finals
+
+    assert res.verdict == spec["verdict"], (res.verdict, res.message)
+    if spec["message"] is not None:
+        assert spec["message"] in res.message, res.message
+
+
+@pytest.mark.memory_only
+def test_parallel_rows_tagged_per_substep_thread(tmp_path, monkeypatch):
+    """T-19（BR-F1）：parallel 3 個子步驟以事件同步交錯執行；每列的 op_id 等於自己所屬的子步驟，
+    parent_op_id 等於該 parallel 步驟；parallel 外的列 parent_op_id 為 null。
+
+    交錯的製造：3 個子步驟各自的第 1 次查詢在替身 CLI 內以 Barrier 會合（3 個查詢同時在途），
+    放行後各自再查 1 次。第 2 次查詢的標記在 3 個子步驟都已進入後才取得，所以 op 脈絡若不是執行緒區域就會標錯。
+    """
+    import threading
+
+    lanes = ("lane-0", "lane-1", "lane-2")
+    barrier = threading.Barrier(len(lanes), timeout=10.0)
+    barrier_errors: list[str] = []
+
+    def respond(argv: list[str], nth: int) -> Any:
+        if argv in (["probe", "pre"], ["probe", "post"]):
+            return {"ok": True}
+        if argv[:1] == ["probe"] and argv[1] in lanes:
+            if nth == 0:
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError as exc:
+                    barrier_errors.append(f"{argv[1]}: {type(exc).__name__}")
+                return {"ok": True, "state": "wait"}
+            return {"ok": True, "state": "go"}
+        raise AssertionError(argv)
+
+    steps = [
+        {"action": "cli", "argv": ["probe", "pre"]},
+        {"action": "parallel", "steps": [
+            {"action": "wait_cli_until", "argv": ["probe", lane], "json_path": "state", "equals": "go",
+             "interval_s": 0, "timeout_s": 15.0}
+            for lane in lanes
+        ]},
+        {"action": "cli", "argv": ["probe", "post"]},
+    ]
+    res = _run_scripted_case(tmp_path, monkeypatch, steps, respond)
+
+    assert barrier_errors == [], barrier_errors
+    # 交錯確實發生：3 個子步驟的第 1 次查詢都在任何第 2 次查詢之前進入替身 CLI
+    lane_calls = [argv[1] for argv in res.calls if argv[:1] == ["probe"] and argv[1] in lanes]
+    assert sorted(lane_calls[:3]) == sorted(lanes) and sorted(lane_calls[3:]) == sorted(lanes), lane_calls
+    _assert_one_row_per_call(res, ordered=False)
+
+    expected_outside = {
+        ("daemon", "status"): "__preamble__",
+        ("probe", "pre"): "s000-cli",
+        ("probe", "post"): "s002-cli",
+        ("daemon", "stop"): "__teardown__",
+    }
+    seen_lanes: dict[str, int] = {}
+    for row in res.rows:
+        _assert_row_context_keys(row)
+        argv = tuple(_row_cli_argv(row))
+        if argv in expected_outside:
+            assert row["op_id"] == expected_outside[argv], row
+            assert row["parent_op_id"] is None, row
+            continue
+        lane = argv[1]
+        sub_idx = lanes.index(lane)
+        seen_lanes[lane] = seen_lanes.get(lane, 0) + 1
+        assert row["op_id"] == f"s{100 + sub_idx:03d}-wait_cli_until", row
+        assert row["parent_op_id"] == "s001-parallel", row
+        assert row["step_index"] == 100 + sub_idx and row["action"] == "wait_cli_until", row
+    assert seen_lanes == {lane: 2 for lane in lanes}, seen_lanes
+    assert res.verdict == "PASS", (res.verdict, res.message)
+
+
+_T19A_SUBMIT = ["cmd", "submit", "--selector", "COM0", "--cmd", "echo lineage"]
+
+
+def _only_row(rows: list[dict[str, Any]], argv: list[str]) -> dict[str, Any]:
+    matched = [row for row in rows if _row_cli_argv(row) == argv]
+    assert len(matched) == 1, (argv, rows)
+    return matched[0]
+
+
+def _assert_annotate_raises_rows(res: Any, sabotaged: list[list[str]]) -> None:
+    """T-19a annotate_raises 的落盤判定。
+
+    第 1 次 status 回應已是 `done`，但 annotate 拋例外，落盤為 `poll.final=False`；handler 依回傳的 final
+    離開迴圈、不另算條件（BR-F1），所以必須再查一次，第 2 次才標 final 並正常完成。
+    舊有「看 command.status 就離開」而忽略 final 的實作只會查 1 次，在此轉紅。
+    """
+    assert len(sabotaged) == 2, sabotaged
+    submit_row = _only_row(res.rows, _T19A_SUBMIT)
+    assert submit_row.get("annotate_error"), submit_row
+    assert submit_row["op_kind"] == "submit", submit_row
+    assert "cmd_origin" in submit_row and submit_row["cmd_origin"] is None, submit_row
+
+    status_rows = [row for row in res.rows if _row_cli_argv(row)[:2] == ["cmd", "status"]]
+    assert len(status_rows) == 2, f"annotate 失敗的那筆 final 為假，handler 應再查一次：{res.rows}"
+    first, second = status_rows
+    assert first.get("annotate_error"), first
+    assert "annotate_error" not in second, second
+    for row in status_rows:
+        assert row["op_kind"] == "status" and row.get("cmd_ref") == "c-ann-1", row
+        assert "cmd_origin" not in row, row
+        assert isinstance(row.get("poll"), dict), row
+    assert len({row["poll"].get("key") for row in status_rows}) == 1, status_rows
+    assert [row["poll"].get("attempt") for row in status_rows] == [0, 1], status_rows
+    assert [row["poll"].get("final") for row in status_rows] == [False, True], status_rows
+
+    # 只有被注入的兩筆帶 annotate_error；其餘列（前導、收尾、第 2 次 status）沒有這個欄位
+    flagged = [_row_cli_argv(row) for row in res.rows if "annotate_error" in row]
+    assert flagged == [_T19A_SUBMIT, ["cmd", "status", "--cmd-id", "c-ann-1"]], flagged
+    assert res.verdict == "PASS", (res.verdict, res.message)
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    "scenario",
+    ["accepted_submit", "rejected_submit", "timeout_submit", "status_query", "cancel_linked",
+     "nested_template", "annotate_raises"],
+)
+def test_cli_rows_carry_cmd_lineage(tmp_path, monkeypatch, scenario):
+    """T-19a（BR-F1／BR-F7）：op_kind、cmd_ref、cmd_origin 由產生端寫入落盤列；一律讀 cli.ndjson 判定。"""
+    wrap_cli_run = None
+    if scenario == "accepted_submit":
+        def respond(argv: list[str], nth: int) -> Any:
+            assert argv == _T19A_SUBMIT, argv
+            return {"ok": True, "cmd_id": "c-acc-1"}
+
+        steps = [{"action": "cli", "argv": list(_T19A_SUBMIT)}]
+    elif scenario == "rejected_submit":
+        def respond(argv: list[str], nth: int) -> Any:
+            assert argv == _T19A_SUBMIT, argv
+            return {"ok": False, "error_code": "CMD_CONTAINS_NEWLINE"}
+
+        steps = [{"action": "cli", "argv": list(_T19A_SUBMIT)}]
+    elif scenario == "timeout_submit":
+        def respond(argv: list[str], nth: int) -> Any:
+            assert argv == _T19A_SUBMIT, argv
+            return _CLI_TIMEOUT
+
+        steps = [{"action": "cli", "argv": list(_T19A_SUBMIT)}]
+    elif scenario in ("status_query", "cancel_linked"):
+        sub = "status" if scenario == "status_query" else "cancel"
+        cmd_id = "c-st-1" if scenario == "status_query" else "c-cn-1"
+
+        def respond(argv: list[str], nth: int) -> Any:
+            if argv == _T19A_SUBMIT:
+                return {"ok": True, "cmd_id": cmd_id}
+            if argv == ["cmd", "status", "--cmd-id", cmd_id]:
+                return {"ok": True, "command": {"cmd_id": cmd_id, "status": "done"}}
+            if argv == ["cmd", "cancel", "--cmd-id", cmd_id]:
+                # cancel 的回應也帶 cmd_id，但沒有 command 物件（G1 l15-delayed-reply 的形狀）
+                return {"ok": False, "error_code": "CMD_NOT_CANCELABLE", "cmd_id": cmd_id}
+            raise AssertionError(argv)
+
+        steps = [
+            {"action": "cli", "argv": list(_T19A_SUBMIT), "save_as": "a"},
+            {"action": "cli", "argv": ["cmd", sub, "--cmd-id", "{a.cmd_id}"]},
+        ]
+    elif scenario == "nested_template":
+        def respond(argv: list[str], nth: int) -> Any:
+            if argv == _T19A_SUBMIT:
+                return {"ok": True, "cmd_id": f"c-w-{nth + 1}"}
+            if argv[:3] == ["cmd", "status", "--cmd-id"]:
+                return {"ok": True, "command": {"cmd_id": argv[3], "status": "done"}}
+            raise AssertionError(argv)
+
+        steps = [{"action": "repeat", "count": 2, "steps": [
+            {"action": "cli", "argv": list(_T19A_SUBMIT), "save_as": "w_{repeat.index}"},
+            {"action": "cli", "argv": ["cmd", "status", "--cmd-id", "{w_{repeat.index}.cmd_id}"]},
+        ]}]
+    elif scenario == "annotate_raises":
+        def respond(argv: list[str], nth: int) -> Any:
+            if argv == _T19A_SUBMIT:
+                return {"ok": True, "cmd_id": "c-ann-1"}
+            if argv == ["cmd", "status", "--cmd-id", "c-ann-1"]:
+                return {"ok": True, "command": {"cmd_id": "c-ann-1", "status": "done"}}
+            raise AssertionError(argv)
+
+        sabotaged: list[list[str]] = []
+
+        def wrap_cli_run(real: Any) -> Any:
+            def boom(result: Any) -> dict[str, Any]:
+                raise RuntimeError("annotate 注入失敗")
+
+            def wrapper(argv: list[str], **kwargs: Any) -> Any:
+                # 只對 submit 與第 1 次 status 查詢注入會拋例外的 annotate；其餘呼叫原樣交給 cli_run
+                target = list(argv) == _T19A_SUBMIT or (
+                    list(argv[:2]) == ["cmd", "status"]
+                    and not any(prev[:2] == ["cmd", "status"] for prev in sabotaged)
+                )
+                if target:
+                    sabotaged.append(list(argv))
+                    kwargs["annotate"] = boom
+                return real(argv, **kwargs)
+
+            return wrapper
+
+        steps = [
+            {"action": "cli", "argv": list(_T19A_SUBMIT), "save_as": "a"},
+            {"action": "wait_command_done", "cmd_id": "{a.cmd_id}", "timeout_s": 10.0},
+        ]
+    else:
+        raise AssertionError(scenario)
+
+    res = _run_scripted_case(tmp_path, monkeypatch, steps, respond, wrap_cli_run=wrap_cli_run)
+    _assert_one_row_per_call(res)
+    for row in res.rows:
+        _assert_row_context_keys(row)  # 含逾時分支：呼叫前的欄位一律寫入
+
+    if scenario == "accepted_submit":
+        row = _only_row(res.rows, _T19A_SUBMIT)
+        assert row["op_kind"] == "submit", row
+        assert row.get("cmd_origin") == "c-acc-1", row
+        assert row.get("cmd_ref") is None, row
+    elif scenario in ("rejected_submit", "timeout_submit"):
+        row = _only_row(res.rows, _T19A_SUBMIT)
+        if scenario == "timeout_submit":
+            assert row.get("error_code") == "CLI_TIMEOUT", row
+        assert row["op_kind"] == "submit", row
+        assert "cmd_origin" in row and row["cmd_origin"] is None, row
+    elif scenario == "status_query":
+        submit_row = _only_row(res.rows, _T19A_SUBMIT)
+        assert submit_row["op_kind"] == "submit" and submit_row.get("cmd_origin") == "c-st-1", submit_row
+        row = _only_row(res.rows, ["cmd", "status", "--cmd-id", "c-st-1"])
+        assert row["op_kind"] == "status", row
+        assert row.get("cmd_ref") == "c-st-1", row
+        assert "cmd_origin" not in row, row
+        assert row.get("argv_template") == ["cmd", "status", "--cmd-id", "{a.cmd_id}"], row
+    elif scenario == "cancel_linked":
+        submit_rows = [row for row in res.rows if row.get("op_kind") == "submit"]
+        assert [row.get("cmd_origin") for row in submit_rows] == ["c-cn-1"], submit_rows
+        row = _only_row(res.rows, ["cmd", "cancel", "--cmd-id", "c-cn-1"])
+        assert row["op_kind"] == "linked", row
+        assert row.get("cmd_ref") == "c-cn-1", row
+        assert "cmd_origin" not in row, row  # 回應帶 cmd_id 也不是命令來源
+    elif scenario == "nested_template":
+        submit_rows = [row for row in res.rows if _row_cli_argv(row) == _T19A_SUBMIT]
+        assert [row.get("op_kind") for row in submit_rows] == ["submit", "submit"], submit_rows
+        assert [row.get("cmd_origin") for row in submit_rows] == ["c-w-1", "c-w-2"], submit_rows
+        status_rows = [row for row in res.rows if _row_cli_argv(row)[:2] == ["cmd", "status"]]
+        assert [_row_cli_argv(row)[3] for row in status_rows] == ["c-w-1", "c-w-2"], status_rows
+        for row in status_rows:
+            assert row["op_kind"] == "status", row
+            assert row.get("argv_template") == ["cmd", "status", "--cmd-id", "{w_{repeat.index}.cmd_id}"], row
+            assert "cmd_origin" not in row, row
+        assert [row.get("cmd_ref") for row in status_rows] == ["c-w-1", "c-w-2"], status_rows
+    elif scenario == "annotate_raises":
+        _assert_annotate_raises_rows(res, sabotaged)
+
+
+_P42_POLL_HANDLERS = (
+    "_step_wait_ready",
+    "_step_wait_command_done",
+    "_step_wait_state",
+    "_step_wait_cli_until",
+    "_step_assert_command_resolved",
+    "_step_attach_console",
+)
+
+
+def _collect_step_cli_calls(node: ast.AST, method: str, in_loop: bool, out: list[tuple[str, int, bool, ast.Call]]) -> None:
+    """收集 `self._cli(...)` 呼叫與其是否位於迴圈本體內（for／while 本體、while 條件、comprehension）。
+
+    巢狀 def／lambda 自成範圍，迴圈狀態重新起算；for 的 iter 與迴圈的 else 只執行一次，不算迴圈內。
+    """
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_cli":
+        out.append((method, node.lineno, in_loop, node))
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        _collect_step_cli_calls(node.iter, method, in_loop, out)
+        for child in node.body:
+            _collect_step_cli_calls(child, method, True, out)
+        for child in node.orelse:
+            _collect_step_cli_calls(child, method, in_loop, out)
+        return
+    if isinstance(node, ast.While):
+        _collect_step_cli_calls(node.test, method, True, out)
+        for child in node.body:
+            _collect_step_cli_calls(child, method, True, out)
+        for child in node.orelse:
+            _collect_step_cli_calls(child, method, in_loop, out)
+        return
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        for child in ast.iter_child_nodes(node):
+            _collect_step_cli_calls(child, method, True, out)
+        return
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        for child in ast.iter_child_nodes(node):
+            _collect_step_cli_calls(child, method, False, out)
+        return
+    for child in ast.iter_child_nodes(node):
+        _collect_step_cli_calls(child, method, in_loop, out)
+
+
+def _is_poll_spec_with_until(value: ast.AST) -> bool:
+    if not isinstance(value, ast.Call):
+        return False
+    func = value.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+    if name != "PollSpec":
+        return False
+    until = next((kw.value for kw in value.keywords if kw.arg == "until"), None)
+    if until is None and len(value.args) >= 3:
+        until = value.args[2]
+    return until is not None and not (isinstance(until, ast.Constant) and until.value is None)
+
+
+@pytest.mark.memory_only
+def test_runner_loop_cli_calls_declare_poll():
+    """T-21a（BR-F2）：AST 掃描 runner 的 `_step_*`；迴圈內的 `_cli` 必須帶 `poll=PollSpec(..., until)`，迴圈外的不得帶。"""
+    import inspect
+
+    import runner
+
+    tree = ast.parse((FUNC_TEST_DIR / "runner.py").read_text(encoding="utf-8"))
+    runner_cls = next(
+        (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "TestRunner"), None
+    )
+    assert runner_cls is not None
+    calls: list[tuple[str, int, bool, ast.Call]] = []
+    for fn in runner_cls.body:
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("_step_"):
+            for stmt in fn.body:
+                _collect_step_cli_calls(stmt, fn.name, False, calls)
+
+    # 防止空轉：P-42 的 6 個輪詢 handler 都必須仍有迴圈內的 _cli 呼叫被掃到
+    loop_handlers = {method for method, _line, in_loop, _call in calls if in_loop}
+    assert set(_P42_POLL_HANDLERS) <= loop_handlers, sorted(set(_P42_POLL_HANDLERS) - loop_handlers)
+
+    problems: list[str] = []
+    for method, line, in_loop, call in calls:
+        poll_kw = next((kw for kw in call.keywords if kw.arg == "poll"), None)
+        if in_loop and poll_kw is None:
+            problems.append(f"{method}:{line} 迴圈內的 _cli 未宣告 poll=")
+        elif in_loop and not _is_poll_spec_with_until(poll_kw.value):
+            problems.append(f"{method}:{line} poll= 不是帶 until 的 PollSpec")
+        elif not in_loop and poll_kw is not None:
+            problems.append(f"{method}:{line} 迴圈外的 _cli 不得帶 poll=")
+    poll_spec = getattr(runner, "PollSpec", None)
+    if poll_spec is None:
+        problems.append("runner 沒有 PollSpec")
+    else:
+        params = list(inspect.signature(poll_spec).parameters)
+        if params[:3] != ["key", "attempt", "until"]:
+            problems.append(f"PollSpec 的欄位應為 (key, attempt, until)，實際為 {params}")
+    assert problems == [], "\n".join(problems)
