@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 60
+revision: 61
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -707,6 +707,32 @@ changes:
     compatibility_impact: "Rust 0.5.2 起，登入流程經 wait_regex／wait_regex_from 的每一個等待（初次 probe 的 prompt、login、password、密碼後與無密碼時的 prompt、post_login_cmd 後的 prompt、READY 的 nonce 與 prompt、console unlock 的空行 probe 與送出 secret 後的 prompt），先比同一起點之後的視窗文字經 clean_text 清理（去掉 CR、ANSI、BEL 並套用 backspace）後的結果，再比原文，任一命中即命中；清理不越過起點，原文仍是退路。自訂 profile 以「空白或 tab 字元類，再接 `$`」收尾的 regex 可比到 CRLF／CRCRLF 行尾；以多行模式（`(?m)`）行尾錨定的 regex，在 prompt 或 login 提示後換行接 log 時不再錯過。限制：非多行的 `$`（例如出貨 shell 範本 `.*[$#] $`）只認視窗尾端，prompt 之後只要還有 RX 就比不到；log 接在 prompt 同一行時，任何行尾錨定的 regex 仍會錯過（issue 361 繼續追蹤）。副作用（擁有者已知後決定）：清理後的比對對象是整段等待視窗，行尾錨定的 regex 會命中其中任一完整行；READY probe 前已印出的 prompt 行可滿足 READY 的 prompt 步驟（Python 為 READY_PROMPT_TIMEOUT），送 post_login_cmd 前的 CLI prompt 行（如 bcm 的 `CM> `）可滿足其後的等待（Python 為 PROMPT_UNAVAILABLE）。file transfer 的等待、matches_login_or_password 與 READY prompt 證據的觀察不變；RPC schema 與錯誤碼全集不變。Python 0.4.x 只比原文，不變。"
     approval_conditions: "只修改 Rust sw-core 登入流程的等待（新增只給登入流程用的 RxShared::wait_for_regex_cleaned_first_cancellable，wait_for_regex_cancellable 與 file transfer 不變）；Python 基線與 contracts/golden/p7/login_fsm_scenarios.ndjson 不變（OD-111）。情況表由 crates/sw-core/tests/i356_login_wait_cleaned.rs 的 11 個測試鎖定；與 golden 不同的 login_fsm_scenarios:046（虛擬耗時 15.0 秒變 0.0 秒，結果與 TX 序列不變）由 login_fsm_full.rs 的 BC26_DIVERGENT_ROWS 具名登記，其餘列仍須與 golden 完全一致。"
     related_decisions: ["OD-111", "OD-118"]
+  - id: "BC-27"
+    kind: "BC"
+    title: "人機仲裁閘門：human 行在途時 agent 命令留在佇列等待，到期回 SESSION_BUSY（detail.reason=human_line_in_flight）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-18"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 61
+    spec_refs: ["OD-111", "OD-120", "OD-122", "rulings/v052.md", "docs/command-completion.md"]
+    reconciliation_refs: ["issue-364"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc27-human-gate-queue-wait", "bc27-human-gate-expiry-session-busy", "bc27-human-gate-immediate-busy-entries", "bc27-human-gate-wal-meta"]
+    compatibility_impact: "Rust 0.5.2 起新增人機仲裁閘門。raw owner console（第一個 human console）或其 DeferredBuffer 回放送出含行終止符的 human TX，被 UART 接受時（寫入結果不明視同已接受，fail closed），human 行即「在途」；沒有在途行時，該次 TX 含幾個終止符就開幾條（一次貼上兩行，要等兩個 prompt 候選），已有在途行時，之後 TX 的終止符（vi 裡的 `:q` 加 Enter、程式讀取的輸入、分次 type-ahead）不再加計（OD-122 第 4 點，只算開頭那次輸入）。line-buffer console 送出的整行（HumanLine）不開 human 行，agent 命令、recover 的救援鍵與重新 attach 的登入 TX 也不開；passthrough session 不設閘門。開行 TX 的邊界之後，批 0 prompt 候選分類器每判出一個候選（尾端候選，或其後只有完整行的中間候選）就依序結掉一條，同一個候選不會結掉兩條；prompt 之後同批還有未完成尾行的候選，要等尾行補完才算。BC-22 的 pending_human 也改以同一個分類器、同一個時點結清，取代「尾行從行首完整符合 prompt_regex」。human 行在途期間：所有 agent 命令（`line`、`background`、帶 `completion_regex`、帶 `expect_reboot`）留在佇列（`status=accepted`、`started_at=null`、零 TX），human 的 raw 輸入照常即時送出、不進 DeferredBuffer；human 行結案後依 arbiter 既有排序（priority 小者優先、同 priority 依提交順序）出列；DeferredBuffer 回放開啟 human 行時，停在回放之後的命令同樣等待。命令自己的逾時（`timeout_s`）從它的 TX 完成後才起算，等待時間不計入。等待上限為 min(最後一次 human TX ＋ 10 秒, 該命令第一次被擋 ＋ 60 秒)：任何 human TX（含沒有終止符的單一按鍵）都從頭重算 10 秒，RX（含持續的 log）不會，60 秒總上限不因 human 持續輸入而延長；到期時 human 行仍在途，命令以 `status=error`、`error_code=SESSION_BUSY`、`detail={\"reason\":\"human_line_in_flight\"}`、`started_at=null` 結束，`done_at` 為到期時刻，零 TX、不寫完成 META。等待中取消為 `canceled`，等待中遇到 detach 或 recover 成功則以 `FLUSHED_BY_RECOVERY` 結束，皆零 TX、不寫完成 META。`session.self_test`、`file.push`、`file.pull`、`session.interactive_open` 在 human 行在途時不等待，立即回 `ok=false`、`error_code=SESSION_BUSY` 並附同樣的 `detail`、零 TX；self-test 沿用 BC-13 的被動忙碌形狀（`classification=SESSION_BUSY`、`recommended_action=wait`，不送 probe、不 suspend human、不更新 last_probe_at），interactive_open 不開 lease。每筆等待過的命令在等待結束時寫一筆 WAL META `command_human_arbitration`（欄位 `cmd_id`、`outcome`、`wait_started_mono_ns`、`wait_ended_mono_ns`、`human_client_id`；`outcome` 為 `opened`、`expired`、`canceled`、`epoch_changed`、`recovered`、`shutdown`，`pending` 為保留值、本版不產生；`contracts/wal_meta_events.schema.json` catalog revision 12），沒有等待過的命令不寫。命令紀錄（`contracts/rpc_schema.json` 的 CommandRecord）新增選填欄位 `detail`，本版只在上述到期時出現。已知限制：human 輸出中途出現 prompt 樣式的行（例如 `cat` 印出）會讓閘門提早打開；分次 type-ahead 在第一個 prompt 候選就打開閘門；human 行一直沒有 prompt（`vi`、`top`、human 已離開）時，每筆命令各自等到上限回 `SESSION_BUSY`，可用 `serialwrap session recover` 清除在途行。Python 0.4.x 沒有這個閘門，agent 命令照舊立即送出。SESSION_PENDING（human 已離開時的非錯誤結果）屬 issue 364 的後續 PR，不在本條。"
+    approval_conditions: "只修改 Rust sw-core／sw-daemon；Python 基線不變（OD-111）。情況表由 crates/sw-core/tests/i364_gate.rs 的 34 個測試與 crates/sw-daemon/tests/i364_gate_rpc.rs 的 2 個測試鎖定；contracts/rpc_schema.json 的 CommandRecord `detail` 欄（連同 session.self_test 的 HUMAN_LINE_IN_FLIGHT 分支）與 contracts/wal_meta_events.schema.json 的 command_human_arbitration（catalog revision 12）為本條新增的契約面。"
+    related_decisions: ["OD-111", "OD-120", "OD-122"]
   - id: "BC-29"
     kind: "BC"
     title: "Python daemon 退役 manifest 下 doctor 的 python／pyyaml 改為 advisory 通過"

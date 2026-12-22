@@ -58,6 +58,9 @@ pub use console::ConsoleInputClassificationProbe;
 mod flash;
 /// P6 Task 7：interactive lease 差量（分檔，見 `session_core/lease_p6.rs`）。
 mod lease_p6;
+/// issue 364（BC-27）：人機仲裁閘門（分檔，見 `session_core/human_gate.rs`）。
+mod human_gate;
+pub use human_gate::{HUMAN_GATE_IDLE_WAIT_NS, HUMAN_GATE_TOTAL_CAP_NS};
 
 /// P8 Task 8：flash 認線 probe 的身分（FlashCoordinator 單調遞增配號；`TxPermit.probe_id` 與 `FlashMode::Probe` 共用）。
 pub type ProbeId = u64;
@@ -689,6 +692,8 @@ pub struct SessionCore {
     release_claim: Option<PendingReleaseClaim>,
     /// `TimerEvent::CustodyPoll` 已排程（同時只有一條補收計時鏈）。
     custody_poll_armed: bool,
+    /// issue 364：人機仲裁閘門的等待命令與計時器。
+    human_gate: human_gate::HumanGateState,
     /// 單次事件的帳本觀測值；事件結束即丟棄，不保存第二份生命週期狀態。
     custody_observation: Option<crate::custody::CustodyBarrier>,
     /// 本事件明確發出 AdoptBridge 的 epoch；不能從既有 conn_epoch 推定這次已完成所有權移交。
@@ -1120,6 +1125,7 @@ impl SessionCore {
             release_deadline_seed: None,
             release_claim: None,
             custody_poll_armed: false,
+            human_gate: human_gate::HumanGateState::default(),
             custody_observation: None,
             custody_transfers: Vec::new(),
             custody_attach_replies: Vec::new(),
@@ -1384,7 +1390,9 @@ impl SessionCore {
             panic!("測試注入的 session actor panic");
         }
 
-        self.dispatch_with_handoff(ev, now)
+        let mut effects = self.dispatch_with_handoff(ev, now);
+        effects.0.extend(self.human_gate_after_event(now));
+        effects
     }
 
     /// 測試用（`test-fakes`）：快照 actor 持有的 human TX lane 是否已清空。
@@ -2589,6 +2597,8 @@ impl SessionCore {
         } else {
             "FLUSHED_BY_RECOVERY"
         };
+        // issue 364 R3：連線世代變更（detach／release／flash／停止）時所有在途 human 行歸零。
+        self.clear_human_lines();
         let _ = self.queue.drain_all();
         self.abort_parked_command();
         self.deps
@@ -6881,6 +6891,7 @@ impl SessionCore {
             TimerEvent::ForceRecoverPoll { id, n } => self.force_recover_poll(id, n, now),
             TimerEvent::BindWaitTimeout { id } => self.bind_wait_timeout(id, now),
             TimerEvent::CustodyPoll => self.custody_poll(now),
+            TimerEvent::HumanGateExpiry { at } => self.human_gate_timer(at),
             _ => Vec::new(),
         }
     }
@@ -7362,6 +7373,8 @@ impl SessionCore {
     }
 
     fn confirm_ready(&mut self) {
+        // issue 364 R3：登入／READY 再確認成功時所有在途 human 行歸零。
+        self.clear_human_lines();
         self.quiet.confirm_ready();
         self.deps.fence.with(|f| {
             f.quiet_active = false;
@@ -8067,6 +8080,10 @@ impl SessionCore {
             // ATTACHED 救援 interactive lease 不能在 readiness run 中改變 owner 或排入另一條 UART TX。
             return vec![Effect::Reply(reply, Ok(self.busy_reply()))];
         }
+        // issue 364 R7：human 行在途時不開 agent lease（零 TX）。
+        if self.human_line_in_flight() {
+            return vec![Effect::Reply(reply, Ok(self.human_line_busy_reply()))];
+        }
         // P6 Task 7：READY／ATTACHED 分支（human lease、soft preempt stash、救援、#56）見 `lease_p6.rs`。
         let result = match self.interactive_open_branches(&owner, timeout_s, allow_attached, now) {
             Ok(result) => result,
@@ -8344,9 +8361,25 @@ impl SessionCore {
                     self.settle_parked_terminal(&parked.cmd_id);
                     continue;
                 }
+                // issue 364 R4／R5（審查 F02）：回放本身的 human TX 可能已開啟 human 行（R1）。停放的命令尚未有任何
+                // TX，此時 human 行在途就撤回 running、以原排序鍵放回佇列，交由下一輪的閘門判定登記等待
+                // （accepted、started_at=null），開閘後依 arbiter 既有排序出列。
+                if !parked.req.is_trusted_human()
+                    && self.human_line_in_flight()
+                    && self.deps.registry.revert_running_to_accepted(&parked.cmd_id)
+                {
+                    self.queue.push(parked, &self.deps.registry);
+                    continue;
+                }
                 (parked, true)
             } else {
-                let Some(command) = self.queue.pop() else {
+                // issue 364 R4／R5：human 行在途時 agent 命令留在佇列；可信 human 輸入不受管。
+                let command = if self.human_gate_blocks_start(now) {
+                    self.queue.pop_first_matching(|command| command.req.is_trusted_human())
+                } else {
+                    self.queue.pop()
+                };
+                let Some(command) = command else {
                     return effects;
                 };
                 if matches!(
@@ -8357,6 +8390,7 @@ impl SessionCore {
                 ) {
                     continue;
                 }
+                self.human_gate_dequeued(&command.cmd_id, now, &mut effects);
                 (command, false)
             };
             if command.req.is_trusted_human() {
@@ -9280,6 +9314,7 @@ impl SessionCore {
                     mode == "background",
                     now,
                 );
+                self.human_gate_mark_recovered_flush();
                 self.flush_queue();
                 CmdOutcome::Result(pydict! {
                     "ok" => true,
@@ -9430,6 +9465,8 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         use crate::recover::{plan_recover, plan_resets_progress, RecoverPlan, RecoverRequest};
+        // issue 364 R3：明示 session recover（含 force）時所有在途 human 行歸零。
+        self.clear_human_lines();
         let flash_busy = self.flash_busy();
         let plan = plan_recover(
             self.state.as_str(),
@@ -9559,6 +9596,7 @@ impl SessionCore {
     fn finish_recover(&mut self, reply: Reply, outcome: OpOutcome, now: Mono) -> Vec<Effect> {
         match outcome {
             OpOutcome::Recovered { key, stdout, .. } => {
+                self.human_gate_mark_recovered_flush();
                 self.flush_queue();
                 vec![Effect::Reply(
                     reply,
@@ -10004,6 +10042,10 @@ impl SessionCore {
         reply: Reply,
         now: Mono,
     ) -> Vec<Effect> {
+        // issue 364 R7：human 行在途時立即回被動忙碌（零 probe TX、不 suspend human、不更新 last_probe_at）。
+        if self.human_line_in_flight() {
+            return vec![Effect::Reply(reply, Ok(self.human_line_busy_self_test(now)))];
+        }
         if self.state != SessionState::Released
             && !self.recovering
             && self.state != SessionState::Recovering

@@ -383,6 +383,7 @@ mod observed_tx_submit_tests {
             command_boundary_recorded: Cell::new(false),
             accepted_human_bytes: Cell::new(0),
             human_observation_unknown: Cell::new(false),
+            human_line: None,
         };
 
         assert!(matches!(
@@ -428,6 +429,7 @@ mod observed_tx_submit_tests {
             command_boundary_recorded: Cell::new(false),
             accepted_human_bytes: Cell::new(0),
             human_observation_unknown: Cell::new(false),
+            human_line: None,
         };
 
         assert!(matches!(
@@ -501,6 +503,7 @@ mod observed_tx_submit_tests {
             command_boundary_recorded: Cell::new(false),
             accepted_human_bytes: Cell::new(0),
             human_observation_unknown: Cell::new(false),
+            human_line: None,
         };
         let before_human = rx.human_tx_state();
         let before_watermark = rx.watermark();
@@ -584,6 +587,7 @@ mod observed_tx_submit_tests {
             command_boundary_recorded: Cell::new(false),
             accepted_human_bytes: Cell::new(0),
             human_observation_unknown: Cell::new(false),
+            human_line: None,
         };
         assert!(clock.mono_ns() > deadline, "control submit 在 deadline 後才開始");
         assert!(matches!(
@@ -1035,6 +1039,8 @@ struct ObservedTxSubmitGate<'a, 'b> {
     command_boundary_recorded: Cell<bool>,
     accepted_human_bytes: Cell<usize>,
     human_observation_unknown: Cell<bool>,
+    /// issue 364：human TX 的開行身分。
+    human_line: Option<crate::uart_bridge::HumanLineTx<'b>>,
 }
 
 impl SubmitGate for ObservedTxSubmitGate<'_, '_> {
@@ -1059,6 +1065,7 @@ impl SubmitGate for ObservedTxSubmitGate<'_, '_> {
                 self.command_boundary_recorded.get(),
                 self.inner.permit.epoch,
                 human_payload,
+                self.human_line.filter(|_| human_payload.is_some()),
                 self.clock,
                 os_submit,
             );
@@ -1820,6 +1827,7 @@ impl TxWriter {
                                 command_boundary_recorded: Cell::new(false),
                                 accepted_human_bytes: Cell::new(0),
                                 human_observation_unknown: Cell::new(false),
+                                human_line: human_tx.then(|| human_line_tx(&job.permit)),
                             };
                             self.writer
                                 .write_gated(&job.payload, &self.cancel, &observed_gate)
@@ -1859,8 +1867,12 @@ impl TxWriter {
                     let confirmed = confirmed_bytes(&result.outcome);
                     let unknown = matches!(&result.outcome, TxOutcome::Unknown { .. });
                     if human_tx && is_raw_human_input(job.permit.class) {
-                        self.rx
-                            .finish_human_raw_tx(&job.payload, confirmed, unknown);
+                        self.rx.finish_human_raw_tx(
+                            &job.payload,
+                            confirmed,
+                            unknown,
+                            Some(human_line_tx(&job.permit)),
+                        );
                     }
                     if command_tx {
                         self.rx.finish_command_tx(&job.payload, confirmed);
@@ -2222,6 +2234,15 @@ fn is_trusted_human_tx(class: TxClass) -> bool {
             | TxClass::HumanLine
             | TxClass::HumanInteractiveOpen
     )
+}
+
+/// issue 364 R1：human TX 的開行身分；只有 raw owner console 與回放會開啟 human 行。
+fn human_line_tx(permit: &TxPermit) -> crate::uart_bridge::HumanLineTx<'_> {
+    crate::uart_bridge::HumanLineTx {
+        op_id: permit.op_id.0,
+        client_id: permit.source.strip_prefix("human:"),
+        opens_lines: matches!(permit.class, TxClass::HumanRaw | TxClass::HumanReplay),
+    }
 }
 
 fn is_raw_human_input(class: TxClass) -> bool {

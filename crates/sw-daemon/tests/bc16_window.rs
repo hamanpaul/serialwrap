@@ -1130,7 +1130,20 @@ fn wait_background_tx(rig: &SinkRig, cmd_id: &str, tx_start: usize, command: &[u
 }
 
 /// 提交背景命令 `r2f4-bg`；fake DUT 收到命令後把 `reply` 整段排入 RX。
+/// issue 364（BC-27）R13 調整：human 密碼行（raw owner 或無 owner 時的 line-buffer 送出皆為 HumanRaw）被 UART
+/// 接受後開啟 human 行，依 R5 背景命令會留在佇列等 human 的 prompt 候選；本檔要驗的是 BC-16 遮罩窗口與六出口，
+/// 而 fake UART 只在命令 TX 寫出後才回覆。故在提交命令前把在途 human 行歸零（等同 R3 的歸零事件；不動 BC-16
+/// 窗口、BC-22 pending_human、RX 與 TX），其餘斷言不變。
+fn bc27_zero_human_lines(rig: &SinkRig) {
+    assert!(
+        rig.rx.human_lines_open_for_test() > 0,
+        "human 密碼行應已開啟 human 行（R1）"
+    );
+    rig.rx.zero_human_lines_for_test();
+}
+
 fn submit_background_reply(rig: &SinkRig, reply: &[u8]) -> String {
+    bc27_zero_human_lines(rig);
     rig.device.on_tx_reply(b"r2f4-bg\n", reply);
     let submitted = rig.service.call(
         "command.submit",
