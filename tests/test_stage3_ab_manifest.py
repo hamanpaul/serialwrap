@@ -4422,7 +4422,7 @@ def test_windows_hardware_rules_unchanged(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["endpoint_control", "endpoint_surrogate", "path_dotdot", "path_double_slash",
-                                  "path_directory", "tree_as_file"])
+                                  "path_directory", "tree_as_file", "tree_path_with_file_sha"])
 def test_linux_hardware_rules_cannot_be_sidestepped(tmp_path, case):
     """IN-1、IN-3、IN-5 的繞過寫法：看起來在 by-id 下、或只凍結了單檔，都要拒收。"""
     path = fakes.write_linux_hardware_manifest(tmp_path)
@@ -4444,6 +4444,11 @@ def test_linux_hardware_rules_cannot_be_sidestepped(tmp_path, case):
         doc["tools"] = [item for item in doc["tools"] if item["path"] != "realhw"]
         doc["tools"].append({"path": rel, "sha256": fakes.sha256_file(tmp_path / rel)})
 
+    def tree_path_with_file_sha(doc: dict) -> None:
+        # 路徑正確，但以單檔形式宣告：載入後是 FrozenFile，沒有凍結整棵樹。
+        [entry] = [item for item in doc["tools"] if item["path"] == "realhw"]
+        entry["sha256"] = entry.pop("tree_sha256")
+
     mutate = {
         "endpoint_control": lambda doc: doc.update(endpoint="/tmp/side\n.sock"),
         "path_dotdot": lambda doc: doc["release"].update(
@@ -4452,5 +4457,6 @@ def test_linux_hardware_rules_cannot_be_sidestepped(tmp_path, case):
             device_paths=[second.replace("by-id/", "by-id//"), second]),
         "path_directory": lambda doc: doc["release"].update(device_paths=["/dev/serial/by-id/", second]),
         "tree_as_file": tree_as_file,
+        "tree_path_with_file_sha": tree_path_with_file_sha,
     }[case]
     _rejects(path, mutate, case)
