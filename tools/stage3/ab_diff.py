@@ -707,16 +707,30 @@ def _accepted_cmd_id(rc: int | None, response: Any) -> str | None:
     return cmd_id if _nonempty_string(cmd_id) else None
 
 
-def _argv_lineage(argv: Any) -> tuple[str | None, str | None]:
-    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。
+def _caller_argv(row: Mapping[str, Any]) -> list[str] | None:
+    """還原產生端決定標記時看到的 argv（呼叫者給 ``cli_run`` 的那一份）。落盤只有兩種形狀：
 
-    產生端以注入路由參數之前的 argv 決定標記；落盤的是 ``[啟動器..., --socket|--endpoint, 值, *argv]``，所以只扣掉到
-    第一組路由參數為止的前綴。呼叫者自己帶的全域選項必須保留，否則與產生端的對照結果不同。
+    | 結果分支 | 落盤的 ``argv`` | 還原方式 |
+    |---|---|---|
+    | 逾時（``error_code`` 為 ``CLI_TIMEOUT``，沒有 ``response`` 欄） | 呼叫者的原 argv | 直接使用 |
+    | 其餘（正常、空輸出、非 JSON、非物件） | ``[啟動器..., --socket 或 --endpoint, 值, *原 argv]`` | 扣到第一組路由參數為止 |
+
+    呼叫者自己帶的全域選項一律保留：產生端的對照表只看原 argv 的前兩個 token。
     """
+    argv = row.get("argv")
     if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
-        return None, None
+        return None
+    if row.get("error_code") == "CLI_TIMEOUT" and "response" not in row:
+        return argv
     injected = next((index for index, token in enumerate(argv) if token in _ENDPOINT_PATH_FLAGS), None)
-    tokens = _argv_without_cli_path(argv) if injected is None else argv[injected + 2:]
+    return _argv_without_cli_path(argv) if injected is None else argv[injected + 2:]
+
+
+def _argv_lineage(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。"""
+    tokens = _caller_argv(row)
+    if tokens is None:
+        return None, None
     if tokens[:2] == ["cmd", "submit"]:
         return _OP_SUBMIT, None
     if _CMD_ID_FLAG not in tokens:
@@ -769,7 +783,7 @@ def _op_tag(run: _Run, row: Mapping[str, Any], ref: str, accepted_cmd_id: str | 
         linked = origin is None or _nonempty_string(origin)
     else:
         linked = kind in (_OP_STATUS, _OP_LINKED) and _nonempty_string(cmd_ref)
-    expected_kind, expected_ref = _argv_lineage(argv)
+    expected_kind, expected_ref = _argv_lineage(row)
     if kind != expected_kind or (kind in (_OP_STATUS, _OP_LINKED) and cmd_ref != expected_ref):
         linked = False
     if kind == _OP_SUBMIT and "annotate_error" not in row and origin != accepted_cmd_id:
