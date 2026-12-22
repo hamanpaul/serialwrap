@@ -1589,7 +1589,10 @@ fn i264_quit_key_prompt_before_write_result() {
 }
 
 /// HL31／HL32 的另一種次序：agent 命令在寫入結果回報之前就已在等待。回報之後沒有新的 RX，等待中的命令仍要開始：
-/// Ctrl-C 立即開閘（時鐘不推進）；`q` 從 prompt 發布時刻起滿 200 ms 開閘。
+/// Ctrl-C 立即開閘（時鐘不推進），`q` 從 prompt 發布時刻起滿 200 ms 開閘。
+///
+/// `q` 在 submit 返回之後、登記之前還有一段空窗（human 行已結案、半行未登記），actor 可能剛好在此重新判定；本測試台
+/// 無法停在那一點，由 `uart_bridge` 的單元測試 `i264_gate_stays_closed_until_submit_returns` 固定。
 #[test]
 fn i264_waiting_command_starts_after_late_write_result() {
     let cells = HOLD_POINTS.into_iter().flat_map(|(name, point)| {
@@ -1605,10 +1608,12 @@ fn i264_waiting_command_starts_after_late_write_result() {
         let id = submit(h, "printf X");
         assert_waiting(h, &id, &format!("{what}：回報之前"));
         if ctrl_c {
-            human_with_rx_before_report(&g, point, b"\x03", 1, b"^C\r\nroot@t:/# ", 0, |_| {});
+            let rx = b"^C\r\nroot@t:/# ";
+            human_with_rx_before_report(&g, point, b"\x03", 1, rx, 0, |_| {});
         } else {
             h.inject_rx_reader_processed(b"less f\r\nline1\r\n(END)");
-            let tp = human_with_rx_before_report(&g, point, b"q", 1, b"\r\nroot@t:/# ", 0, |_| {});
+            let rx = b"\r\nroot@t:/# ";
+            let tp = human_with_rx_before_report(&g, point, b"q", 1, rx, 0, |_| {});
             advance_to(h, tp + SETTLE - 1);
             assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
             advance_to(h, tp + SETTLE);

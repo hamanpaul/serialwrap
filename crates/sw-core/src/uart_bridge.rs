@@ -183,8 +183,10 @@ struct RawHumanSubmit {
     boundary: (u64, u64),
     /// 送出當下有 human 行在途（或同一筆 TX 較早的位元組已開行）。
     lines_in_flight: bool,
-    /// 送出之後、回報之前讓在途 human 行全部結案的 prompt。
+    /// 送出之後、回報之前讓在途 human 行全部結案的 prompt。此時這些位元組是否送達、有沒有留下半行都還不知道，閘門
+    /// 視同半行在途，等回報後再判定。
     closed: Option<SettledPrompt>,
+    client: Option<String>,
 }
 
 /// issue 264 H4：interactive_send 送出當下的半行脈絡（見 [`RxShared::lease_tx_submit`]）。
@@ -1214,12 +1216,22 @@ impl RxShared {
             self.wake_all();
             return self.human_line_snapshot(now);
         }
-        let settle_due = human.half_line.settled.as_ref().map(SettledPrompt::due);
+        // 在途 human 行已結案、而當時正在送出的按鍵還沒回報：視同半行在途。
+        let submitting = human
+            .raw_human_submit
+            .as_ref()
+            .and_then(|submit| Some((submit.client.as_ref(), submit.closed.as_ref()?)));
+        let settle_due = human
+            .half_line
+            .settled
+            .as_ref()
+            .or(submitting.map(|(_, closed)| closed))
+            .map(SettledPrompt::due);
         #[cfg(feature = "test-fakes")]
         let gate_ignored = human.half_line_gate_ignored_for_test;
         #[cfg(not(feature = "test-fakes"))]
         let gate_ignored = false;
-        let half_line = human.human_raw_line_open && !gate_ignored;
+        let half_line = (human.human_raw_line_open || submitting.is_some()) && !gate_ignored;
         let settling = half_line && human.human_lines == 0;
         HumanLineSnapshot {
             lines: human.human_lines,
@@ -1227,7 +1239,8 @@ impl RxShared {
             client_id: if human.human_lines > 0 {
                 human.human_line_client.clone()
             } else if half_line {
-                human.half_line.client.clone()
+                let submit_client = submitting.and_then(|(client, _)| client);
+                human.half_line.client.as_ref().or(submit_client).cloned()
             } else {
                 None
             },
@@ -4095,6 +4108,7 @@ impl RxShared {
                     boundary: human_boundary_after_submit(self, &human, writer_epoch),
                     lines_in_flight: human.human_lines > 0,
                     closed: None,
+                    client: line.client_id.map(str::to_string),
                 });
             }
             let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -5971,6 +5985,11 @@ fn clear_human_lines_locked(human: &mut ActorDispatchGateState) {
     human.human_line_adopted.clear();
     human.human_line_client = None;
     human.human_line_job = None;
+    // issue 264 H3(e)：正在送出的按鍵也不再是給先前程式的輸入。
+    if let Some(submit) = human.raw_human_submit.as_mut() {
+        submit.lines_in_flight = false;
+        submit.closed = None;
+    }
 }
 
 /// issue 364 R2：一次 prompt 候選掃描的結果。
@@ -6249,6 +6268,7 @@ fn raw_human_submit_locked(
             boundary: reported,
             lines_in_flight: human.human_lines > 0,
             closed: None,
+            client: None,
         })
 }
 
@@ -8685,6 +8705,50 @@ mod issue264_half_line_tests {
         rig.rx.finish_human_raw_tx(keys, 2, true, Some(line));
         assert_eq!(rig.lines(), 0, "human 行應以邊界之後的 prompt 結案");
         assert!(rig.half_line(), "寫入結果不明時半行保守維持在途");
+    }
+
+    /// UART 已接受 `q`、submit 還沒返回時 prompt 先到：human 行已結案，`q` 的半行要到 submit 返回才登記，這段期間閘門也
+    /// 不得打開。
+    #[test]
+    fn i264_gate_stays_closed_until_submit_returns() {
+        let rig = Rig::new(4096);
+        rig.human(b"less f\r");
+        rig.publish("less f\r\nline1\r\n(END)");
+        let line = HumanLineTx { op_id: 99, client_id: Some("c"), opens_lines: true };
+        let mut submit = || {
+            rig.publish("\r\nroot@t:/# ");
+            let snapshot = rig.rx.human_line_snapshot(rig.clock.mono_ns());
+            assert_eq!(snapshot.lines, 0);
+            assert!(snapshot.half_line, "submit 尚未返回，閘門應維持關閉");
+            assert_eq!(snapshot.client_id.as_deref(), Some("c"));
+            assert_eq!(snapshot.settle_due, Some(rig.clock.mono_ns() + HALF_LINE_SETTLE_NS));
+            SubmitStep::Accepted(1)
+        };
+        let human = Some((&b"q"[..], true, 0));
+        rig.rx
+            .observe_tx_submit(None, false, 1, human, Some(line), &*rig.clock, &mut submit);
+        rig.rx.finish_human_raw_tx(b"q", 1, false, Some(line));
+        assert!(rig.half_line(), "prompt 發布後未滿 200 ms");
+        rig.advance(HALF_LINE_SETTLE_NS);
+        assert!(!rig.half_line(), "prompt 發布後滿 200 ms");
+    }
+
+    /// 同上，但 `q` 最後沒有送出：回報之後閘門照 human 行結案打開，不得卡住。
+    #[test]
+    fn i264_gate_opens_after_unsent_key() {
+        let rig = Rig::new(4096);
+        rig.human(b"less f\r");
+        rig.publish("less f\r\nline1\r\n(END)");
+        let line = HumanLineTx { op_id: 99, client_id: Some("c"), opens_lines: true };
+        let mut submit = || {
+            rig.publish("\r\nroot@t:/# ");
+            SubmitStep::WouldBlock
+        };
+        let human = Some((&b"q"[..], true, 0));
+        rig.rx
+            .observe_tx_submit(None, false, 1, human, Some(line), &*rig.clock, &mut submit);
+        rig.rx.finish_human_raw_tx(b"q", 0, false, Some(line));
+        assert!(!rig.half_line(), "沒有位元組送出，不留半行");
     }
 
     /// BC-22 依狀態事件紀錄回看期限當下的 human 狀態：TX 登記之後才由 RX 結束的半行，寫入完成的回報不得改寫登記當下的
