@@ -453,6 +453,64 @@ def test_disposition_data_matches_rulings():
     assert "暫記" in wal_windows.reason and "NA_BOTH" in wal_windows.reason
 
 
+# ---- D-PR4：coverage_map 多登記的節點須登記在處置列（DP-11；擁有者 12-19 第二批 Q6）
+
+COVERAGE_MAP_PATH = ROOT / "contracts" / "coverage_map.yaml"
+L1_LOCK_PATH = ROOT / "tests" / "acceptance" / "l1_required.lock.json"
+
+# 手寫常數：Linux L1.5 出口中登記節點多於 ``source_ref`` 的 blackbox 案。防止下面的推導算錯時兩邊一起錯。
+_A02_CASES = {
+    "s24-flash-holder-gone", "s24-mcu-rpc-shapes", "s24-sup-systemd-runtime", "s24-upd-guards",
+    "s24-upd-rollback-cross-stage",
+}
+
+
+def _a02_extra_from_coverage_map() -> dict[str, set[str]]:
+    """Linux L1.5 出口的 blackbox 案中，coverage_map 多登記的節點：案 → L1 鎖 Linux 集合裡實際的 nodeid。
+
+    判定器以 L1 結果的 ``nodes`` 鍵逐字比對，因此有參數化的節點要展開成各參數的 nodeid。
+    """
+    required = json.loads(REQUIRED_LOCK_PATH.read_bytes())["exits"][fd.LINUX_L15]["linux"]["case_ids"]
+    cases = {case["case_id"]: case for case in yaml.safe_load(CASES_PATH.read_bytes())["cases"]}
+    entries = yaml.safe_load(COVERAGE_MAP_PATH.read_bytes())["entries"]
+    locked = {
+        node
+        for platforms in json.loads(L1_LOCK_PATH.read_bytes())["sets"].values()
+        for node in platforms.get("linux", {}).get("nodeids", [])
+    }
+    result: dict[str, set[str]] = {}
+    for case_id in required:
+        case = cases[case_id]
+        if case["suite"] != "contract-blackbox":
+            continue
+        for node in entries.get(f"case:{case_id}", {}).get("nodeids", []):
+            if node == case["source_ref"]:
+                continue
+            # 處置表 schema 只收 pytest nodeid；出現其他形式的多出節點不得默默略過。
+            assert not node.startswith("cargo:"), (case_id, node)
+            expanded = {item for item in locked if item == node or item.startswith(f"{node}[")}
+            assert expanded, f"L1 鎖的 Linux 集合沒有這個節點：{case_id} {node}"
+            result.setdefault(case_id, set()).update(expanded)
+    return result
+
+
+def test_disposition_a02_extra_nodes_match_coverage_map():
+    """D-PR4（DP-11）：處置表的 ``a02_extra_nodes`` 與 coverage_map 多登記的節點完全相等。
+
+    漏列時判定器不要求該節點的同候選 PASS 證據，出口可能誤判 PASS；多列則要求 coverage_map 沒有登記的證據。
+    比對涵蓋處置表的全部列：Linux L1.5 出口以外的列不得帶 ``a02_extra_nodes``。
+    """
+    expected = _a02_extra_from_coverage_map()
+    assert set(expected) == _A02_CASES
+
+    table = _load_table(_disposition(), fd.CONTRACT_PATH)
+    actual = {
+        key: set(fd.field(row, "a02_extra_nodes"))
+        for key, row in table.rows.items() if fd.field(row, "a02_extra_nodes")
+    }
+    assert actual == {(*_LINUX_L15_GROUP, case_id): nodes for case_id, nodes in expected.items()}
+
+
 # ---- T-17a：compare: none 情境的靜態守門（同時讀情境檔與處置檔；執行期 loader 不讀情境檔）
 
 
