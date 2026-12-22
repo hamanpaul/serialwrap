@@ -7,6 +7,7 @@ V-6c 改核對處置表 L1.5 出口的非 FULL 列。
 from __future__ import annotations
 
 import ast
+import collections
 import copy
 import importlib
 import json
@@ -333,6 +334,104 @@ def test_disposition_change_requires_revision_advance(tmp_path):
     pinned = {(row["exit"], row["platform"], row["case_id"]): row["disposition"] for row in fd.non_full_rows()}
     actual = {key: fd.code_of(row) for key, row in table.rows.items() if fd.code_of(row) != fd.FULL}
     assert actual == pinned
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR4：處置資料守門（擁有者裁決）
+#
+# 下列常數手寫自裁決（OD-123～OD-125 與 2026-12-19 第二批各項），不由契約檔推導：契約檔有任何一列偏離就失敗。
+# 列鍵為（出口, 平台, 案）。
+
+_LINUX_L15_GROUP = (fd.LINUX_L15, "linux")
+_WINDOWS_L15_GROUP = (fd.WINDOWS_L15, "windows")
+_WINDOWS_L2_GROUP = ("S3-L2-AB-WINDOWS", "windows")
+_WINDOWS_L3_GROUP = (fd.WINDOWS_L3, "windows")
+
+
+def _keys(group: tuple[str, str], *case_ids: str) -> set[tuple[str, str, str]]:
+    return {(*group, case_id) for case_id in case_ids}
+
+
+# OD-123：Windows gap 批次 24 列（L3 14、L2 8、L1.5 2），一律 NA_BOTH。
+_OD123_BATCH = (
+    _keys(_WINDOWS_L15_GROUP, "l15-exclusive-open", "l15-release-inflight")
+    | _keys(
+        _WINDOWS_L2_GROUP,
+        "f10-creds-fixed-then-ready", "f10-release-aborts-inflight-command", "f10-release-drain-receipt",
+        "f10-unresolved-creds-terminal", "f5-console-peer-gone-recycled", "f5-deferred-dropped-after-reboot",
+        "f8-second-daemon-detected", "pt-quiet-ready",
+    )
+    | _keys(
+        _WINDOWS_L3_GROUP,
+        "p0-blog-clean", "p1-con-liveness", "p1-con-orphan", "p1-ho-cycle", "p1-ho-persist", "p1-hp-cycle",
+        "p1-hp-reorder", "rm-live-cycle", "rm-live-orphan", "rm-topo-agent-pull", "rm-topo-direct",
+        "rm-topo-dual-nat", "rm-topo-gwports", "rm-topo-nat-host",
+    )
+)
+# OD-123：逐案 10 列暫記（3 列 NA_A、7 列 NA_BOTH），Windows 第一次實跑後逐列定案。
+_OD123_TEMPORARY = {
+    **dict.fromkeys(
+        _keys(_WINDOWS_L2_GROUP, "f8-tty-holders-reported")
+        | _keys(_WINDOWS_L3_GROUP, "p0-multiopen", "rm-live-e2e"),
+        fd.NA_A,
+    ),
+    **dict.fromkeys(
+        _keys(_WINDOWS_L3_GROUP, "p1-con-busy", "p1-con-softpreempt", "p1-rst-daemon")
+        | _keys(
+            _WINDOWS_L15_GROUP,
+            "bc02-deferred-context-switch-clear", "bc02-normal-replay-53", "sc16-console-line-reject-log",
+            "s24-mcu-rpc-shapes",
+        ),
+        fd.NA_BOTH,
+    ),
+}
+
+
+def test_disposition_data_matches_rulings():
+    """D-PR4：repo 處置檔的資料逐項等於擁有者裁決。
+
+    五種處置的列數；OD-123 批次 24 列與暫記 10 列的集合與處置碼（暫記列的 ``reason`` 須寫明「暫記」）；兩列
+    EXTERNAL 的 ``external_mode``（OD-125）；OD-124 四案的處置、執行地點與受測物。
+    """
+    mod = _disposition()
+    table = _load_table(mod, fd.CONTRACT_PATH)
+    codes = {key: fd.code_of(row) for key, row in table.rows.items()}
+    assert dict(collections.Counter(codes.values())) == {
+        fd.FULL: 216, fd.NA_BOTH: 34, fd.NA_A: 19, fd.VERDICT_ONLY: 9, fd.EXTERNAL: 2}
+    assert len(codes) == 280
+
+    assert len(_OD123_BATCH) == 24 and len(_OD123_TEMPORARY) == 10
+    od123 = {key: row for key, row in table.rows.items() if "OD-123" in (fd.field(row, "decision_ref") or "")}
+    temporary = {key for key, row in od123.items() if "暫記" in (fd.field(row, "reason") or "")}
+    assert temporary == set(_OD123_TEMPORARY)
+    assert set(od123) - temporary == _OD123_BATCH
+    assert {key: codes[key] for key in _OD123_BATCH} == dict.fromkeys(_OD123_BATCH, fd.NA_BOTH)
+    assert {key: codes[key] for key in _OD123_TEMPORARY} == _OD123_TEMPORARY
+
+    external = {key: fd.field(row, "external_mode") for key, row in table.rows.items() if codes[key] == fd.EXTERNAL}
+    assert external == dict.fromkeys(
+        _keys(_WINDOWS_L15_GROUP, "l15-transport-disconnect", "sm-04-device-unplug"), "post_release")
+
+    od124 = {
+        case_id: (codes[(*_LINUX_L15_GROUP, case_id)], table.rows[(*_LINUX_L15_GROUP, case_id)].location)
+        for case_id in (
+            "s24-sup-systemd-runtime", "s24-upd-guards", fd.ROLLBACK_CASE,
+            "p7-latency-noise-control-latency-under-flood-with-events",
+        )
+    }
+    assert od124 == {
+        "s24-sup-systemd-runtime": (fd.VERDICT_ONLY, "EL-3"),
+        "s24-upd-guards": (fd.NA_A, "EL-2"),
+        fd.ROLLBACK_CASE: (fd.NA_A, "EL-2"),
+        "p7-latency-noise-control-latency-under-flood-with-events": (fd.FULL, "EL-4"),
+    }
+    guards = table.rows[(*_LINUX_L15_GROUP, "s24-upd-guards")]
+    assert dict(guards.artifact_under_test) == {"daemon": "release", "cli": "source_commit_build"}
+    assert dict(table.rows[(*_LINUX_L15_GROUP, fd.ROLLBACK_CASE)].artifact_under_test) == {
+        "daemon": "source_commit_build", "cli": "release"}
+    # 另兩筆暫記：#44 等 ID-6 合併後改為 VERDICT_ONLY；wal 案 Windows 列等研究性執行定案。
+    assert "暫記" in guards.reason and "ID-6" in guards.reason
+    wal_windows = table.rows[(*_WINDOWS_L15_GROUP, fd.WAL_CASE)]
+    assert "暫記" in wal_windows.reason and "NA_BOTH" in wal_windows.reason
 
 
 # ---- T-17a：compare: none 情境的靜態守門（同時讀情境檔與處置檔；執行期 loader 不讀情境檔）
