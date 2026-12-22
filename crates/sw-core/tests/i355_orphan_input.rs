@@ -1,0 +1,1029 @@
+//! issue 355 孤兒輸入（0.5.2，OD-120 DEC-10，BC-28）：raw console 在 agent 命令執行期間輸入的內容先放進
+//! DeferredBuffer，等 agent 命令結束再回放。console 在回放之前離線（斷線、`session.console_detach`、reap、prune）時，
+//! 該 client 的 deferred 內容稱為「孤兒輸入」：到最後一個行終止符為止的完整行保留到原本的 replay 點照樣送出；
+//! 終止符之後的殘片、超過 30 秒未送出、或上下文失效時丟棄，並各留下一筆 WARNING 與一筆 `console_input_rejected`
+//! WAL META，不得無聲消失。
+//!
+//! 共同約定（沿用 `i264_half_line.rs`、`i364_gate.rs`）：
+//! - ActorRig 一律使用 `ActorRig::new_with_controlled_clock`，FakeClock 只由測試以 `advance` 加 `ControlEvent::Tick`
+//!   推進；只等明確事件，不以牆鐘 sleep 等待。raw owner console 的按鍵經以 `h.clock` 建立的 hub 送入。
+//! - profile 為 `SHELL_PROFILE`，prompt 為 `root@t:/# `。agent A 為 `sleep 1`：TX `sleep 1\n` 在 t0 完成；t0+1 ms 發布
+//!   `sleep 1\r\n`；human 的輸入在 t0+10 ms 進 DeferredBuffer；td=t0+20 ms 為離線時刻；A 的 prompt 預設在 t0+1 s 發布。
+//!   replay 送出 `echo H\r` 後 1 ms，板子發布 `echo H\r\nH\r\nroot@t:/# `。
+//! - 凡斷言丟棄：恰一筆 WARNING 與恰一筆 META，核對 reason、client_id、bytes，且兩者都不含輸入內容。
+//!   凡斷言送出：該段位元組在 WAL 的 TX 恰好出現一次。
+//! - D07、D08、D14、D16 使用既有的 sans-IO 測試台 `CoreHarness`（離線路徑、lane 在途與 login probe 窗口須逐步控制，
+//!   ActorRig 無法決定性地停在這些狀態）；其 TX 以 `tx_order`／`human_tx` 記錄、WARNING 以 `warns` 記錄。
+//! - ActorRig 沒有讀取 DeferredBuffer 長度的入口；「進 DeferredBuffer」以「actor 已處理該輸入且沒有任何 TX」判定，
+//!   CoreHarness 列則直接斷言 `deferred_len`。
+
+#![cfg(feature = "test-fakes")]
+
+mod common;
+mod support;
+
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use support::*;
+use sw_core::human_console::hub::{spawn_hub_with, HubCmd, HubHandle};
+use sw_core::human_console::ConsoleTransportKind;
+use sw_core::login_fsm::LoginOutcome;
+use sw_core::mailbox::{ControlEvent, DetachReason};
+use sw_core::op_runner::OpOutcome;
+use sw_core::session_core::{Effect, PtyInfo, SessionRequest, SessionState};
+use sw_core::tx_writer::{FenceReject, TxClass};
+use sw_pal::fakes::console::{FakeConsoleFactory, FakeConsoleRef, FakeIo};
+use sw_pal::traits::{Clock, TxOutcome};
+use sw_proto::constants::DEFERRED_INPUT_MAX_BYTES;
+use sw_proto::pycompat::iso_utc_now;
+use sw_proto::pydict;
+use sw_proto::pyjson::{PyDict, PyValue};
+
+const READY_PROMPT: &str = "root@t:/# ";
+/// R6：最後一次 human TX 起算的等待上限。
+const W: Duration = Duration::from_secs(10);
+/// agent 命令 `printf X` 的回應批。
+const R: &[u8] = b"printf X\r\nX\r\nroot@t:/# ";
+const MS: u64 = 1_000_000;
+const SEC: u64 = 1_000_000_000;
+/// O6：孤兒輸入的保留上限（常數）。
+const ORPHAN_AGE: u64 = 30 * SEC;
+const HUMAN: &str = "i355-human";
+const NEW_HUMAN: &str = "i355-new";
+const OBSERVER: &str = "i355-observer";
+const ARBITRATION: &str = "command_human_arbitration";
+const REJECTED: &str = "console_input_rejected";
+const A_ECHO: &[u8] = b"sleep 1\r\n";
+const A_PROMPT: &[u8] = b"\r\nroot@t:/# ";
+const H_LINE: &[u8] = b"echo H\r";
+const H_REPLY: &[u8] = b"echo H\r\nH\r\nroot@t:/# ";
+const PASSWORD_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    password_regex: 'Password:'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}\n";
+
+// ---------------------------------------------------------------------------
+// ActorRig 測試台（複製自 i264_half_line.rs／i364_gate.rs）
+// ---------------------------------------------------------------------------
+
+/// 以 `h.clock` 建立、接在受控時鐘測試台旁的 ConsoleHub（PTY 替身）；drop 時讓 hub thread 結束。
+struct GuardHub {
+    hub: HubHandle,
+    control: crossbeam_channel::Receiver<ControlEvent>,
+}
+
+impl GuardHub {
+    fn spawn(h: &ActorRig, fake: &FakeConsoleFactory) -> GuardHub {
+        let (control_tx, control) = crossbeam_channel::unbounded();
+        let input_epoch = Arc::new(AtomicU64::new(h.fence.with(|f| f.input_epoch)));
+        let hub = spawn_hub_with(
+            "COM0".into(),
+            Arc::new(fake.clone()),
+            control_tx,
+            h.data_sender(),
+            h.clock.clone(),
+            input_epoch,
+        )
+        .expect("ConsoleMux 建立");
+        GuardHub { hub, control }
+    }
+
+    fn forward_control(&self, h: &ActorRig) {
+        for ev in self.control.try_iter() {
+            h.send_control(ev);
+        }
+    }
+}
+
+impl Drop for GuardHub {
+    fn drop(&mut self) {
+        teardown_hub(&self.hub);
+    }
+}
+
+/// 受控時鐘 ActorRig（READY）＋以 `h.clock` 建立的 hub＋一個 raw owner console。
+struct GateRig {
+    hub: GuardHub,
+    h: ActorRig,
+    fake: FakeConsoleFactory,
+    console: FakeConsoleRef,
+    lifetimes: u64,
+}
+
+fn ready_rig(profile: &str) -> ActorRig {
+    let h = ActorRig::new_with_controlled_clock(profile);
+    h.rx.set_line_quiet_override_for_test(None);
+    h.ready_with_prompt(READY_PROMPT.as_bytes())
+}
+
+fn gate_rig() -> GateRig {
+    gate_rig_on(ready_rig(SHELL_PROFILE))
+}
+
+fn gate_rig_on(h: ActorRig) -> GateRig {
+    let fake = FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
+    let hub = GuardHub::spawn(&h, &fake);
+    let mut rig = GateRig {
+        hub,
+        h,
+        fake,
+        console: FakeIo::unbounded().reference(),
+        lifetimes: 0,
+    };
+    let (console, attach) = rig.attach_console(HUMAN);
+    assert_eq!(
+        attach.get("interactive_owner"),
+        Some(&PyValue::Bool(true)),
+        "第一個 console 應為 raw owner：{attach:?}"
+    );
+    rig.console = console;
+    rig
+}
+
+impl GateRig {
+    fn attach_console(&mut self, cid: &str) -> (FakeConsoleRef, PyDict) {
+        let io = FakeIo::unbounded();
+        let console = io.reference();
+        console.set_client_id(cid);
+        let pair = self.fake.pty_pair_from(io);
+        self.lifetimes += 1;
+        let attach = self.h.request(SessionRequest::ConsoleAttach {
+            label: None,
+            pty: Some(PtyInfo {
+                token: self.lifetimes,
+                slave_path: pair.slave_path.clone(),
+                client_id: cid.into(),
+            }),
+        });
+        assert_eq!(attach.get("ok"), Some(&PyValue::Bool(true)), "console attach：{attach:?}");
+        self.hub
+            .hub
+            .cmd
+            .send(HubCmd::AdoptPty {
+                client_id: cid.into(),
+                client_lifetime: self.lifetimes,
+                label: "console".into(),
+                pair,
+                close_generation: self.hub.hub.close_generation(),
+            })
+            .expect("hub 命令佇列可送");
+        self.hub.hub.waker.wake();
+        self.hub.forward_control(&self.h);
+        (console, attach)
+    }
+}
+
+fn tx_count(h: &ActorRig, payload: &[u8]) -> usize {
+    h.wal_tx_payloads().iter().filter(|p| p.as_slice() == payload).count()
+}
+
+fn wait_tx(h: &ActorRig, payload: &[u8]) {
+    h.wait_for("TX 寫出", |h| tx_count(h, payload) > 0);
+}
+
+fn advance_tick(h: &ActorRig, d: Duration) {
+    h.clock.advance(d);
+    h.send_control(ControlEvent::Tick);
+    let _ = h.get_state();
+}
+
+fn advance_to(h: &ActorRig, at: u64) {
+    let now = h.clock.mono_ns();
+    assert!(at >= now, "時鐘不得倒退：now={now} at={at}");
+    if at > now {
+        advance_tick(h, Duration::from_nanos(at - now));
+    } else {
+        h.send_control(ControlEvent::Tick);
+        let _ = h.get_state();
+    }
+}
+
+fn submit(h: &ActorRig, cmd: &str) -> String {
+    h.submit_with(cmd, |req| req.timeout_s = 2.0)
+}
+
+fn is_null(value: Option<&PyValue>) -> bool {
+    value.is_none_or(|v| matches!(v, PyValue::Null))
+}
+
+fn tx_rows(h: &ActorRig) -> Vec<PyDict> {
+    h.wal_all_rows()
+        .into_iter()
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("TX"))
+        .collect()
+}
+
+fn cmd_tx_rows(h: &ActorRig, id: &str) -> Vec<PyDict> {
+    tx_rows(h)
+        .into_iter()
+        .filter(|row| row.get("cmd_id").and_then(PyValue::as_str) == Some(id))
+        .collect()
+}
+
+fn row_payload(row: &PyDict) -> Vec<u8> {
+    let b64 = row.get("payload_b64").and_then(PyValue::as_str).unwrap_or("");
+    sw_proto::pycompat::a2b_base64_lenient(b64.as_bytes()).expect("payload_b64 應為合法 base64")
+}
+
+/// 指定位元組的 TX 列（payload 完全相符）。
+fn tx_rows_of(h: &ActorRig, payload: &[u8]) -> Vec<PyDict> {
+    tx_rows(h)
+        .into_iter()
+        .filter(|row| row_payload(row) == payload)
+        .collect()
+}
+
+/// source 以 `human:` 開頭的 TX 列。
+fn human_tx_rows(h: &ActorRig) -> Vec<PyDict> {
+    tx_rows(h)
+        .into_iter()
+        .filter(|row| {
+            row.get("source")
+                .and_then(PyValue::as_str)
+                .is_some_and(|s| s.starts_with("human:"))
+        })
+        .collect()
+}
+
+fn meta_events_of(h: &ActorRig, id: &str) -> Vec<String> {
+    h.wal_all_rows()
+        .into_iter()
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("META"))
+        .filter_map(|row| {
+            let Some(PyValue::Dict(meta)) = row.get("meta") else {
+                return None;
+            };
+            let matches_cmd = row.get("cmd_id").and_then(PyValue::as_str) == Some(id)
+                || meta.get("cmd_id").and_then(PyValue::as_str) == Some(id);
+            matches_cmd.then(|| {
+                meta.get("event")
+                    .and_then(PyValue::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            })
+        })
+        .collect()
+}
+
+fn assert_waiting(h: &ActorRig, id: &str, what: &str) {
+    let _ = h.get_state();
+    let record = h.command_get(id);
+    assert_eq!(record.get("status"), Some(&PyValue::from("accepted")), "{what}：{record:?}");
+    assert!(is_null(record.get("started_at")), "{what}：started_at 應為 null：{record:?}");
+    assert!(cmd_tx_rows(h, id).is_empty(), "{what}：等待中不得有此命令的 TX");
+}
+
+/// R6 的 BUSY 形狀（與 i264／i364 相同）。
+fn assert_busy(h: &ActorRig, id: &str, what: &str, deadline: u64) {
+    let record = h.wait_done(id);
+    assert_eq!(record.get("status"), Some(&PyValue::from("error")), "{what}：{record:?}");
+    assert_eq!(record.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{what}：{record:?}");
+    let mut detail = PyDict::new();
+    detail.insert("reason", PyValue::from("human_line_in_flight"));
+    assert_eq!(record.get("detail"), Some(&PyValue::Dict(detail)), "{what}：{record:?}");
+    assert!(is_null(record.get("started_at")), "{what}：{record:?}");
+    assert_eq!(h.clock.mono_ns(), deadline, "{what}：BUSY 須在時鐘恰為到期時刻時斷言");
+    let expected_done_at = iso_utc_now(h.clock.wall_unix_us());
+    assert_eq!(
+        record.get("done_at"),
+        Some(&PyValue::from(expected_done_at.as_str())),
+        "{what}：done_at 須精確等於到期時刻：{record:?}"
+    );
+    assert!(cmd_tx_rows(h, id).is_empty(), "{what}：BUSY 命令零 TX");
+    let other: Vec<String> = meta_events_of(h, id)
+        .into_iter()
+        .filter(|event| event != ARBITRATION)
+        .collect();
+    assert!(other.is_empty(), "{what}：BUSY 不寫完成 META：{other:?}");
+}
+
+fn wait_agent_tx(h: &ActorRig, id: &str) {
+    h.wait_for("agent TX 寫出", |h| !cmd_tx_rows(h, id).is_empty());
+}
+
+fn reply_and_finish(h: &ActorRig, id: &str, reply: &[u8]) -> PyDict {
+    advance_tick(h, Duration::from_millis(1));
+    let t_r = h.clock.mono_ns();
+    h.inject_rx_reader_processed(reply);
+    advance_to(h, t_r + 900 * MS);
+    h.wait_done(id)
+}
+
+fn tx_since(h: &ActorRig, n: usize) -> Vec<Vec<u8>> {
+    h.wal_tx_payloads().into_iter().skip(n).collect()
+}
+
+// ---------------------------------------------------------------------------
+// 孤兒輸入共用步驟與斷言
+// ---------------------------------------------------------------------------
+
+/// 送出 A（`sleep 1`），等 TX 寫出且命令執行中；t0+1 ms 發布 `sleep 1\r\n`。回傳（t0，A 的 cmd_id）。
+fn start_a(h: &ActorRig, timeout_s: f64) -> (u64, String) {
+    let a = h.submit_with("sleep 1", |req| req.timeout_s = timeout_s);
+    wait_tx(h, b"sleep 1\n");
+    h.wait_running(&a);
+    let t0 = h.clock.mono_ns();
+    advance_to(h, t0 + MS);
+    h.inject_rx_reader_processed(A_ECHO);
+    (t0, a)
+}
+
+/// t0+10 ms 由 console 輸入 `bytes`；等 hub 取走且 actor 處理完畢，斷言沒有任何 TX（已進 DeferredBuffer）。
+fn defer_input(h: &ActorRig, console: &FakeConsoleRef, t0: u64, bytes: &[u8]) {
+    advance_to(h, t0 + 10 * MS);
+    let tx_before = h.wal_tx_payloads().len();
+    console.push_input(bytes);
+    h.wait_for("hub 已取走 human 輸入且 actor 已處理", |h| {
+        console.input_pending() == 0 && h.data_backlog() == 0
+    });
+    let _ = h.get_state();
+    assert_eq!(
+        h.wal_tx_payloads().len(),
+        tx_before,
+        "A 執行中 human 輸入只進 DeferredBuffer，不得送出"
+    );
+}
+
+fn console_ids(h: &ActorRig) -> Vec<String> {
+    let list = h.request(SessionRequest::ConsoleList);
+    let Some(PyValue::List(rows)) = list.get("consoles") else {
+        panic!("console_list 應含 consoles：{list:?}");
+    };
+    rows.iter()
+        .filter_map(|row| match row {
+            PyValue::Dict(d) => d.get("client_id").and_then(PyValue::as_str).map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+/// td 斷線：hub 偵測 hangup 後送 `ConsoleDisconnected`；等 console_list 不再列出該 client（時鐘不推進）。
+fn hangup_at(h: &ActorRig, console: &FakeConsoleRef, cid: &str, td: u64) {
+    advance_to(h, td);
+    console.hangup();
+    h.wait_for("斷線已由 actor 處理", |h| !console_ids(h).iter().any(|id| id == cid));
+    assert_eq!(h.clock.mono_ns(), td, "離線處理不得推進時鐘");
+}
+
+/// A 的 prompt 在 `at` 發布，推進到其後 900 ms 並等 A 完成（done）。
+fn finish_a(h: &ActorRig, a: &str, at: u64) {
+    advance_to(h, at);
+    h.inject_rx_reader_processed(A_PROMPT);
+    advance_to(h, at + 900 * MS);
+    let record = h.wait_done(a);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "A：{record:?}");
+}
+
+fn rejections(h: &ActorRig, cid: &str) -> Vec<PyDict> {
+    h.wal_meta_events()
+        .into_iter()
+        .filter(|meta| {
+            meta.get("event").and_then(PyValue::as_str) == Some(REJECTED)
+                && meta.get("client_id").and_then(PyValue::as_str) == Some(cid)
+        })
+        .collect()
+}
+
+fn warns_for(lines: &[String], cid: &str) -> Vec<String> {
+    let needle = format!("client_id={cid}");
+    lines.iter().filter(|line| line.contains(&needle)).cloned().collect()
+}
+
+fn int_of(meta: &PyDict, key: &str) -> Option<i64> {
+    meta.get(key).and_then(PyValue::as_i64)
+}
+
+/// 丟棄的共同斷言：恰一筆 META 與恰一筆 WARNING；核對 reason、client_id、bytes；兩者都不含輸入內容。
+fn assert_one_drop(metas: &[PyDict], warns: &[String], cid: &str, reason: &str, bytes: usize, content: &[u8], what: &str) {
+    assert_eq!(metas.len(), 1, "{what}：恰一筆 {REJECTED} META：{metas:?}");
+    let meta = &metas[0];
+    assert_eq!(meta.get("reason").and_then(PyValue::as_str), Some(reason), "{what}：{meta:?}");
+    assert_eq!(meta.get("client_id").and_then(PyValue::as_str), Some(cid), "{what}：{meta:?}");
+    assert_eq!(int_of(meta, "bytes"), Some(bytes as i64), "{what}：{meta:?}");
+    assert_eq!(int_of(meta, "items"), Some(1), "{what}：{meta:?}");
+    assert!(int_of(meta, "client_lifetime").is_some(), "{what}：{meta:?}");
+    assert!(int_of(meta, "input_epoch").is_some(), "{what}：{meta:?}");
+    let content = String::from_utf8_lossy(content).trim_end_matches(['\r', '\n']).to_string();
+    let meta_text = format!("{meta:?}");
+    assert!(!meta_text.contains(&content), "{what}：META 不得含輸入內容：{meta_text}");
+    assert_eq!(warns.len(), 1, "{what}：恰一筆 WARNING：{warns:?}");
+    let warn = &warns[0];
+    assert!(warn.contains(&format!("reason={reason}")), "{what}：{warn}");
+    assert!(warn.contains(&format!("bytes={bytes}")), "{what}：{warn}");
+    assert!(!warn.contains(&content), "{what}：WARNING 不得含輸入內容：{warn}");
+}
+
+fn assert_actor_drop(h: &ActorRig, cid: &str, reason: &str, bytes: usize, content: &[u8], what: &str) {
+    let _ = h.get_state();
+    let metas = rejections(h, cid);
+    let warns = warns_for(&h.stderr_lines(), cid);
+    assert_one_drop(&metas, &warns, cid, reason, bytes, content, what);
+}
+
+fn assert_actor_no_record(h: &ActorRig, cid: &str, what: &str) {
+    let _ = h.get_state();
+    let metas = rejections(h, cid);
+    assert!(metas.is_empty(), "{what}：不得有 {REJECTED} META：{metas:?}");
+    let warns = warns_for(&h.stderr_lines(), cid);
+    assert!(warns.is_empty(), "{what}：不得有 WARNING：{warns:?}");
+}
+
+/// 該段位元組在 WAL 的 TX 恰好一次，source 為 `human:<cid>`。
+fn assert_sent_once(h: &ActorRig, payload: &[u8], cid: &str, what: &str) {
+    let rows = tx_rows_of(h, payload);
+    assert_eq!(rows.len(), 1, "{what}：{:?} 應恰好送出一次：{rows:?}", String::from_utf8_lossy(payload));
+    assert_eq!(
+        rows[0].get("source").and_then(PyValue::as_str),
+        Some(format!("human:{cid}").as_str()),
+        "{what}：{:?}",
+        rows[0]
+    );
+}
+
+/// D01 的後半段（D05～D07 共用斷言的 ActorRig 版本）：td 之後沒有紀錄；A 完成後依序送出 `sleep 1\n`、`echo H\r`，
+/// 第二筆 source 為 `human:<原 client_id>`；接著的 B 在 human 行結案前等待，結案後送出並完成。
+fn assert_line_replayed_after_a(h: &ActorRig, tx0: usize, t0: u64, a: &str, cid: &str, what: &str) {
+    assert_actor_no_record(h, cid, &format!("{what}：td 之後"));
+    finish_a(h, a, t0 + SEC);
+    wait_tx(h, H_LINE);
+    let t_replay = h.clock.mono_ns();
+    assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec(), H_LINE.to_vec()], "{what}：TX 順序");
+    assert_sent_once(h, H_LINE, cid, what);
+    let b = submit(h, "printf X");
+    assert_waiting(h, &b, &format!("{what}：B 在 human 行結案前"));
+    advance_to(h, t_replay + MS);
+    assert_waiting(h, &b, &format!("{what}：B 在板子回 prompt 前"));
+    h.inject_rx_reader_processed(H_REPLY);
+    advance_to(h, t_replay + MS + 900 * MS);
+    wait_agent_tx(h, &b);
+    let record = reply_and_finish(h, &b, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：B：{record:?}");
+    assert_eq!(
+        tx_since(h, tx0),
+        vec![b"sleep 1\n".to_vec(), H_LINE.to_vec(), b"printf X\n".to_vec()],
+        "{what}：TX 順序（含 B）"
+    );
+    assert_actor_no_record(h, cid, &format!("{what}：結束時"));
+}
+
+// ---------------------------------------------------------------------------
+// CoreHarness 共用
+// ---------------------------------------------------------------------------
+
+fn human_txs(effects: &[Effect]) -> Vec<(TxClass, String, Vec<u8>)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::HumanTx { permit, payload, .. } => {
+                Some((permit.class, permit.source.clone(), payload.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn harness_rejections(h: &CoreHarness, cid: &str) -> Vec<PyDict> {
+    h.wal_meta_events()
+        .into_iter()
+        .filter(|meta| {
+            meta.get("event").and_then(PyValue::as_str) == Some(REJECTED)
+                && meta.get("client_id").and_then(PyValue::as_str) == Some(cid)
+        })
+        .collect()
+}
+
+fn assert_harness_no_record(h: &CoreHarness, cid: &str, what: &str) {
+    let metas = harness_rejections(h, cid);
+    assert!(metas.is_empty(), "{what}：不得有 {REJECTED} META：{metas:?}");
+    let warns = warns_for(&h.warns(), cid);
+    assert!(warns.is_empty(), "{what}：不得有 WARNING：{warns:?}");
+}
+
+fn finish_op(h: &mut CoreHarness, op_id: sw_core::tx_writer::OpId) -> Vec<Effect> {
+    let epoch = h.epoch();
+    h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch,
+        outcome: OpOutcome::CommandResult(pydict! { "ok" => true, "stdout" => "" }),
+        after_rx_seq: None,
+    })
+}
+
+fn count_tx(order: &[(TxClass, Vec<u8>)], payload: &[u8]) -> usize {
+    order.iter().filter(|(_, p)| p.as_slice() == payload).count()
+}
+
+fn start_login(effects: &[Effect]) -> Option<(u64, u64)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::StartLogin { epoch, fsm_gen, .. } => Some((*epoch, *fsm_gen)),
+        _ => None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 情況表一
+// ---------------------------------------------------------------------------
+
+/// D01：完整行在斷線後照樣於原 replay 點送出，source 為原 client；之後的 agent 命令照一般 human 行進入閘門。
+#[test]
+fn i355_disconnect_line_replayed() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, H_LINE);
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    assert_line_replayed_after_a(h, tx0, t0, &a, HUMAN, "D01");
+}
+
+/// D02：只有殘片時離線當下立即丟棄並記錄（client_gone_fragment，7 bytes）；A 完成後沒有任何 human TX。
+#[test]
+fn i355_disconnect_fragment_dropped_logged() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, b"echo HA");
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    assert_actor_drop(h, HUMAN, "client_gone_fragment", 7, b"echo HA", "D02：td 當下");
+    finish_a(h, &a, t0 + SEC);
+    advance_to(h, t0 + 3 * SEC);
+    assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec()], "D02：A 完成後沒有 human TX");
+    assert!(human_tx_rows(h).is_empty(), "D02：零 human TX");
+    assert_actor_drop(h, HUMAN, "client_gone_fragment", 7, b"echo HA", "D02：結束時");
+}
+
+/// D03：孤兒完整行在 replay 之前遇到 boot banner（BC-02 失效點）：丟棄並記錄 reason=boot_banner，零 human TX。
+#[test]
+fn i355_orphan_invalidated_by_boot_banner() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (t0, _a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, H_LINE);
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    assert_actor_no_record(h, HUMAN, "D03：banner 之前");
+    advance_to(h, t0 + 30 * MS);
+    h.inject_rx_reader_processed(b"U-Boot 2024.04\r\n");
+    let _ = h.get_state();
+    assert_actor_drop(h, HUMAN, "boot_banner", H_LINE.len(), H_LINE, "D03：banner 之後");
+    advance_to(h, t0 + 5 * SEC);
+    assert_eq!(tx_count(h, H_LINE), 0, "D03：孤兒輸入不得送出");
+    assert!(human_tx_rows(h).is_empty(), "D03：零 human TX");
+    assert_actor_drop(h, HUMAN, "boot_banner", H_LINE.len(), H_LINE, "D03：結束時");
+}
+
+/// D04：從離線時刻起算 30 秒仍未送出：td+30 s−1 ns 仍保留且沒有紀錄；td+30 s 丟棄（client_gone_expired）；
+/// 之後 A 完成時沒有 human TX。
+#[test]
+fn i355_orphan_age_cap() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let (t0, a) = start_a(h, 120.0);
+    defer_input(h, &g.console, t0, H_LINE);
+    let td = t0 + 20 * MS;
+    hangup_at(h, &g.console, HUMAN, td);
+    // A 持續執行：每 10 s 一行輸出，避免 A 的靜默上限（30 s）先觸發。
+    for k in 1..=3u64 {
+        advance_to(h, t0 + k * 10 * SEC);
+        h.inject_rx_reader_processed(format!("tick {k}\r\n").as_bytes());
+    }
+    advance_to(h, td + ORPHAN_AGE - 1);
+    assert_eq!(h.command_get(&a).get("status"), Some(&PyValue::from("running")), "D04：A 仍在執行");
+    assert_actor_no_record(h, HUMAN, "D04：td+30 s−1 ns");
+    advance_to(h, td + ORPHAN_AGE);
+    assert_actor_drop(h, HUMAN, "client_gone_expired", H_LINE.len(), H_LINE, "D04：td+30 s");
+    finish_a(h, &a, td + ORPHAN_AGE + SEC);
+    advance_to(h, td + ORPHAN_AGE + 3 * SEC);
+    assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec()], "D04：A 完成後沒有 human TX");
+    assert!(human_tx_rows(h).is_empty(), "D04：零 human TX");
+    assert_actor_drop(h, HUMAN, "client_gone_expired", H_LINE.len(), H_LINE, "D04：結束時");
+}
+
+// D05 i355_reap_path_same_as_disconnect：已移除（見 commit 1 訊息）。reap_stale_consoles 只回收「非 interactive owner、
+// 非 suspended owner」的 PTY console；agent 命令執行期間 raw 輸入進 DeferredBuffer 的只有 raw owner（此時為 suspended
+// owner，受 reaper 保護），非 owner console 的輸入走 line 路徑、不進 DeferredBuffer，故現有測試台做不出「以 reap 路徑
+// 離線、斷言與 D01 相同」的情況。
+
+/// D06：以 `session.console_detach` 離線，斷言與 D01 相同。
+#[test]
+fn i355_detach_path_same_as_disconnect() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, H_LINE);
+    advance_to(h, t0 + 20 * MS);
+    let detached = h.request(SessionRequest::ConsoleDetach { client_id: HUMAN.into() });
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(true)), "{detached:?}");
+    assert!(!console_ids(h).iter().any(|id| id == HUMAN), "D06：detach 後 console_list 沒有該 client");
+    assert_line_replayed_after_a(h, tx0, t0, &a, HUMAN, "D06");
+}
+
+/// D07：以 prune（`console_list` 的 `_prune_stale_consoles_locked`）離線，斷言與 D01 相同（CoreHarness）。
+///
+/// prune 只回收非 primary 的 console，故以 bridge 哨兵為 primary，使 raw owner console 成為非 primary。
+/// CoreHarness 沒有 BC-27 閘門的 TX 回報，B 的等待由 D01 覆蓋；此列斷言離線當下、回放的位元組與 source。
+#[test]
+fn i355_prune_path_same_as_disconnect() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.attach_device();
+    let mut opened = h.opened_bridge(REAL_PATH);
+    opened.sentinel = Some(PtyInfo {
+        token: 900,
+        slave_path: "/dev/pts/900".into(),
+        client_id: "sentinel0001".into(),
+    });
+    h.feed(ControlEvent::BridgeOpened { epoch_hint: 0, result: Ok(opened) });
+    let (epoch, fsm_gen) = (h.epoch(), h.core.generations().fsm_gen);
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    });
+    assert_eq!(h.core.state(), SessionState::Ready);
+    h.attach_pty_console("c1", false);
+    assert_eq!(h.core.human_console().primary_client_id.as_deref(), Some("sentinel0001"));
+    assert_eq!(
+        h.core.human_console().ownership.interactive_owner.as_deref(),
+        Some("human:c1"),
+        "非 primary 的 c1 為 raw owner"
+    );
+    let a = h.start_foreground_command("sleep 1");
+    let fx = h.input("c1", H_LINE);
+    assert!(human_txs(&fx).is_empty(), "A 執行中不得送出");
+    assert_eq!(h.deferred_len("c1"), H_LINE.len());
+    h.clock.advance(Duration::from_millis(2100));
+    let (list, fx) = h.rpc_full(SessionRequest::ConsoleList);
+    let list = list.expect("console_list");
+    let Some(PyValue::List(rows)) = list.get("consoles") else {
+        panic!("consoles：{list:?}");
+    };
+    assert!(
+        !rows.iter().any(|row| matches!(row, PyValue::Dict(d)
+            if d.get("client_id").and_then(PyValue::as_str) == Some("c1"))),
+        "D07：prune 後 console_list 沒有 c1：{list:?}"
+    );
+    assert!(fx.iter().any(|e| matches!(e, Effect::ConsoleClose { client_id } if client_id == "c1")));
+    assert!(!h.core.human_console().consoles.contains_key("c1"));
+    assert_harness_no_record(&h, "c1", "D07：prune 之後");
+    let fx = finish_op(&mut h, a.op_id);
+    assert_eq!(
+        human_txs(&fx),
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), H_LINE.to_vec())],
+        "D07：A 完成後照樣回放孤兒完整行"
+    );
+    let order = h.tx_order();
+    assert_eq!(
+        order,
+        vec![
+            (TxClass::Command, b"sleep 1\n".to_vec()),
+            (TxClass::HumanReplay, H_LINE.to_vec()),
+        ],
+        "D07：TX 順序"
+    );
+    assert_harness_no_record(&h, "c1", "D07：結束時");
+}
+
+/// D08：lane 有 backlog、deferred 同時有 `echo H\r` 時離線（既有的延後移除）：每段位元組恰好送出一次，backlog 在前
+/// （CoreHarness；deferred 內容以 `seed_deferred` 放入，因 lane 忙碌時同 client 的新輸入一律排進 backlog）。
+#[test]
+fn i355_lane_backlog_and_deferred_sent_once() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    h.set_auto_complete_human_tx(false);
+    h.input("c1", b"echo F\r"); // 在途、不結算
+    h.input("c1", b"echo B\r"); // backlog
+    let a = h.start_foreground_command("sleep 1");
+    h.seed_deferred("c1", H_LINE);
+    assert_eq!(h.deferred_len("c1"), H_LINE.len());
+    h.disconnect("c1");
+    assert_harness_no_record(&h, "c1", "D08：離線之後");
+    finish_op(&mut h, a.op_id);
+    // 依序結算在途 TX（FIFO 與 human_tx 發出順序一致），直到 lane 清空。
+    let mut settled = 0;
+    while settled < h.human_tx().len() {
+        let (_, _, payload) = h.human_tx()[settled].clone();
+        h.complete_human_tx(TxOutcome::Completed(payload.len()), None);
+        settled += 1;
+    }
+    let order = h.tx_order();
+    for payload in [b"echo F\r".as_slice(), b"echo B\r", H_LINE] {
+        assert_eq!(count_tx(&order, payload), 1, "D08：{:?} 恰好送出一次：{order:?}", String::from_utf8_lossy(payload));
+    }
+    let pos = |p: &[u8]| order.iter().position(|(_, x)| x.as_slice() == p).unwrap();
+    assert!(pos(b"echo B\r") < pos(H_LINE), "D08：backlog 在前：{order:?}");
+    assert!(!h.core.human_console().consoles.contains_key("c1"), "D08：lane 清空後完成移除");
+    assert_harness_no_record(&h, "c1", "D08：結束時");
+}
+
+// ---------------------------------------------------------------------------
+// 情況表二
+// ---------------------------------------------------------------------------
+
+/// D09：同 D01，td+1 ms 由新的 client 連線並輸入 `echo N\r`（也進 deferred）；回放依序為 H、N，source 為各自 client。
+#[test]
+fn i355_reconnect_preserves_arrival_order() {
+    let mut g = gate_rig();
+    let tx0 = g.h.wal_tx_payloads().len();
+    let (t0, a) = start_a(&g.h, 2.0);
+    let console = g.console.clone();
+    defer_input(&g.h, &console, t0, H_LINE);
+    hangup_at(&g.h, &console, HUMAN, t0 + 20 * MS);
+    advance_to(&g.h, t0 + 21 * MS);
+    let (newer, _) = g.attach_console(NEW_HUMAN);
+    let h = &g.h;
+    let tx_before = h.wal_tx_payloads().len();
+    newer.push_input(b"echo N\r");
+    h.wait_for("新 client 的輸入已處理", |h| newer.input_pending() == 0 && h.data_backlog() == 0);
+    let _ = h.get_state();
+    assert_eq!(h.wal_tx_payloads().len(), tx_before, "D09：A 執行中新 client 的輸入也進 deferred");
+    assert_actor_no_record(h, HUMAN, "D09：td 之後");
+    finish_a(h, &a, t0 + SEC);
+    h.wait_for("兩段回放寫出", |h| tx_count(h, b"echo N\r") > 0);
+    assert_eq!(
+        tx_since(h, tx0),
+        vec![b"sleep 1\n".to_vec(), H_LINE.to_vec(), b"echo N\r".to_vec()],
+        "D09：回放依首次插入順序"
+    );
+    assert_sent_once(h, H_LINE, HUMAN, "D09");
+    assert_sent_once(h, b"echo N\r", NEW_HUMAN, "D09");
+    assert_actor_no_record(h, HUMAN, "D09：結束時");
+    assert_actor_no_record(h, NEW_HUMAN, "D09：結束時");
+}
+
+/// D10：deferred 含密碼分段與一般分段，離線後送出：WAL、mirror 與 console 只有遮罩，沒有明文；
+/// 另一格密碼分段為殘片時，丟棄紀錄只有 bytes。
+#[test]
+fn i355_orphan_secret_masked() {
+    const SECRET: &[u8] = b"s3cr3tPW";
+    // 完整行：`s3cr3tPW\r` 為密碼分段、`echo P\r` 為一般分段（同一次輸入）。
+    {
+        let mut g = gate_rig_on(ready_rig(PASSWORD_PROFILE));
+        let (observer, _) = g.attach_console(OBSERVER);
+        let h = &g.h;
+        let (t0, a) = start_a(h, 2.0);
+        advance_to(h, t0 + 5 * MS);
+        h.inject_rx_reader_processed(b"Password: ");
+        let mut input = SECRET.to_vec();
+        input.extend_from_slice(b"\recho P\r");
+        defer_input(h, &g.console, t0, &input);
+        hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+        assert_actor_no_record(h, HUMAN, "D10：完整行離線後");
+        finish_a(h, &a, t0 + SEC);
+        h.wait_for("回放寫出", |h| !human_tx_rows(h).is_empty());
+        advance_to(h, t0 + 3 * SEC);
+        let rows = human_tx_rows(h);
+        assert!(!rows.is_empty(), "D10：孤兒完整行照送");
+        let secret_text = String::from_utf8_lossy(SECRET).to_string();
+        let wal_text: String = h
+            .wal_all_rows()
+            .iter()
+            .map(|row| format!("{row:?}") + &String::from_utf8_lossy(&row_payload(row)))
+            .collect();
+        assert!(!wal_text.contains(&secret_text), "D10：WAL 不得含明文");
+        let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
+        assert!(!mirror.contains(&secret_text), "D10：mirror 不得含明文：{mirror:?}");
+        assert!(mirror.contains("echo P"), "D10：一般分段照常出現在 mirror：{mirror:?}");
+        let shown = String::from_utf8_lossy(&observer.written()).into_owned();
+        assert!(!shown.contains(&secret_text), "D10：console 不得含明文：{shown:?}");
+        let sent: Vec<u8> = rows.iter().flat_map(row_payload).collect();
+        assert!(!String::from_utf8_lossy(&sent).contains(&secret_text), "D10：WAL TX payload 只有遮罩");
+        assert_eq!(rows.iter().filter(|r| row_payload(r).ends_with(b"echo P\r")).count(), 1, "D10：一般分段恰好一次");
+    }
+    // 殘片：密碼分段沒有終止符。
+    {
+        let g = gate_rig_on(ready_rig(PASSWORD_PROFILE));
+        let h = &g.h;
+        let (t0, _a) = start_a(h, 2.0);
+        advance_to(h, t0 + 5 * MS);
+        h.inject_rx_reader_processed(b"Password: ");
+        defer_input(h, &g.console, t0, SECRET);
+        hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+        assert_actor_drop(h, HUMAN, "client_gone_fragment", SECRET.len(), SECRET, "D10：密碼殘片");
+    }
+}
+
+/// D11：deferred 超過上限時與現況相同：整段清空並記一次溢位 WARNING，之後離線沒有孤兒紀錄、沒有 human TX。
+#[test]
+fn i355_overflow_unchanged() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, &vec![b'z'; DEFERRED_INPUT_MAX_BYTES]);
+    let overflow = |h: &ActorRig| {
+        h.stderr_lines()
+            .iter()
+            .filter(|line| line.contains("deferred input 超過 262144 bytes") && line.contains(HUMAN))
+            .count()
+    };
+    assert_eq!(overflow(h), 0, "D11：剛好等於上限時不溢位");
+    defer_input(h, &g.console, t0, b"\r");
+    assert_eq!(overflow(h), 1, "D11：超過上限整段清空並記一次 WARNING");
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    let _ = h.get_state();
+    assert!(rejections(h, HUMAN).is_empty(), "D11：溢位清空後沒有孤兒紀錄");
+    finish_a(h, &a, t0 + SEC);
+    advance_to(h, t0 + 3 * SEC);
+    assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec()], "D11：沒有 human TX");
+    assert_eq!(overflow(h), 1, "D11：溢位 WARNING 恰一筆");
+    let warns = warns_for(&h.stderr_lines(), HUMAN);
+    assert_eq!(warns.len(), 1, "D11：只有溢位 WARNING：{warns:?}");
+}
+
+/// D12：孤兒完整行 `vi x\r` 送出後板子不回 prompt：之後的 agent 命令等待，replay TX 後 10 秒回 SESSION_BUSY。
+#[test]
+fn i355_orphan_line_opens_gate_until_expiry() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, b"vi x\r");
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    finish_a(h, &a, t0 + SEC);
+    wait_tx(h, b"vi x\r");
+    let t_replay = h.clock.mono_ns();
+    assert_sent_once(h, b"vi x\r", HUMAN, "D12");
+    let b = submit(h, "printf X");
+    advance_to(h, t_replay + MS);
+    h.inject_rx_reader_processed(b"vi x\r\n");
+    let w = W.as_nanos() as u64;
+    advance_to(h, t_replay + w - 1);
+    assert_waiting(h, &b, "D12：replay TX 後 10 s−1 ns");
+    advance_to(h, t_replay + w);
+    assert_busy(h, &b, "D12：replay TX 後 10 s", t_replay + w);
+}
+
+/// D13：`echo H\recho HA`：離線當下只丟棄 7 位元組殘片；A 完成後只送出 `echo H\r`。
+#[test]
+fn i355_mixed_lines_and_fragment() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, b"echo H\recho HA");
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    assert_actor_drop(h, HUMAN, "client_gone_fragment", 7, b"echo HA", "D13：td 當下");
+    finish_a(h, &a, t0 + SEC);
+    wait_tx(h, H_LINE);
+    advance_to(h, t0 + 3 * SEC);
+    assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec(), H_LINE.to_vec()], "D13：只送出完整行");
+    assert_sent_once(h, H_LINE, HUMAN, "D13");
+    assert_actor_drop(h, HUMAN, "client_gone_fragment", 7, b"echo HA", "D13：結束時");
+}
+
+/// D14：line-buffer console 在登入 probe 窗口內輸入的整行，離線後照送（有無終止符皆視為完整行；CoreHarness）。
+#[test]
+fn i355_line_console_probe_window_line_kept() {
+    for (input, command) in [(b"echo L\r".as_slice(), "echo L"), (b"echo M".as_slice(), "echo M")] {
+        let what = format!("D14 {command:?}");
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_attached(Some("PROMPT_UNAVAILABLE"));
+        h.connect_stream_console("primary", ConsoleTransportKind::TcpTelnet);
+        h.connect_stream_console("line", ConsoleTransportKind::TcpTelnet);
+        let (epoch, fsm_gen) =
+            start_login(&h.advance(Duration::from_secs(4))).expect("應開始原橋自動 probe");
+        let fx = h.input("line", input);
+        assert!(human_txs(&fx).is_empty(), "{what}：probe 期間不得送出");
+        assert_eq!(h.deferred_len("line"), input.len(), "{what}：probe 期間進 deferred");
+        h.disconnect("line");
+        assert!(!h.core.human_console().consoles.contains_key("line"), "{what}：立即離線");
+        assert_harness_no_record(&h, "line", &format!("{what}：離線之後"));
+        let finished = h.feed(ControlEvent::LoginFinished {
+            epoch,
+            fsm_gen,
+            result: LoginOutcome::Ready,
+            after_rx_seq: None,
+        });
+        assert_eq!(h.core.state(), SessionState::Ready);
+        assert!(
+            !finished.iter().any(|e| matches!(e, Effect::HumanTx { tag, .. } if tag.client_id == "line")),
+            "{what}：line console 不變成 raw TX"
+        );
+        let commands: Vec<PyDict> = h
+            .reg
+            .records_for_test()
+            .into_iter()
+            .filter(|r| r.get("source").and_then(PyValue::as_str) == Some("human:line"))
+            .collect();
+        assert_eq!(commands.len(), 1, "{what}：整行照送一次：{commands:?}");
+        assert_eq!(commands[0].get("command"), Some(&PyValue::from(command)), "{what}");
+        assert_harness_no_record(&h, "line", &format!("{what}：結束時"));
+    }
+}
+
+/// D15：離線後連線世代改變（裝置移除再重連）：孤兒輸入丟棄並記錄，之後沒有 human TX。
+/// 實際先觸發的是裝置移除時 drain Phase 1 的 BC-02 失效點，reason 為 `recovery`。
+#[test]
+fn i355_connection_change_drops_orphan() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (t0, _a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, H_LINE);
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    assert_actor_no_record(h, HUMAN, "D15：世代改變之前");
+    advance_to(h, t0 + 30 * MS);
+    h.send_control(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: DetachReason::Removed,
+    });
+    h.wait_state("DETACHED");
+    assert_actor_drop(h, HUMAN, "recovery", H_LINE.len(), H_LINE, "D15：裝置移除");
+    let _ = h.dev.take_tx();
+    h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
+    h.send_control(ControlEvent::DeviceAttached {
+        by_id: DEVICE_BY_ID.into(),
+        real_path: REAL_PATH.into(),
+    });
+    h.wait_state("READY");
+    advance_to(h, t0 + 5 * SEC);
+    assert_eq!(tx_count(h, H_LINE), 0, "D15：孤兒輸入不得送出");
+    assert!(human_tx_rows(h).is_empty(), "D15：零 human TX");
+    assert_actor_drop(h, HUMAN, "recovery", H_LINE.len(), H_LINE, "D15：結束時");
+}
+
+/// D16：回放在送出途中被撤銷並放回前端，期間該 client 離線：之後送出一次，或依 O7 丟棄並記錄一次，不得無聲消失
+/// （CoreHarness）。
+#[test]
+fn i355_restored_replay_of_gone_client_not_lost() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    h.set_auto_complete_human_tx(false);
+    let a = h.start_foreground_command("sleep 1");
+    h.input("c1", H_LINE);
+    let fx = finish_op(&mut h, a.op_id);
+    assert_eq!(
+        human_txs(&fx),
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), H_LINE.to_vec())],
+        "A 完成後回放在途"
+    );
+    h.disconnect("c1");
+    assert!(!h.core.human_console().consoles.contains_key("c1"), "D16：立即離線");
+    let (adm, _) = h.fg_begin(true);
+    let revoked = h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::ReplayRevoked));
+    assert!(human_txs(&revoked).is_empty(), "D16：撤銷期間不得送出");
+    let mut later = human_txs(&h.fg_finish(adm));
+    if !later.is_empty() {
+        let next = h.complete_human_tx(TxOutcome::Completed(H_LINE.len()), None);
+        later.extend(human_txs(&next));
+    }
+    let resent = later
+        .iter()
+        .filter(|(class, source, payload)| {
+            *class == TxClass::HumanReplay && source == "human:c1" && payload.as_slice() == H_LINE
+        })
+        .count();
+    let records = harness_rejections(&h, "c1");
+    assert_eq!(
+        resent + records.len(),
+        1,
+        "D16：撤銷後恰好一個結果（送出一次或丟棄記錄一次）：sent={later:?} records={records:?}"
+    );
+    if resent == 0 {
+        let warns = warns_for(&h.warns(), "c1");
+        assert_one_drop(&records, &warns, "c1", records[0].get("reason").and_then(PyValue::as_str).unwrap_or(""), H_LINE.len(), H_LINE, "D16");
+    } else {
+        assert_harness_no_record(&h, "c1", "D16：送出時");
+    }
+}
+
+/// D17：沒有孤兒輸入時，沒有排計時器、沒有新的紀錄；一般回放的 TX 與 WAL 與現況相同。
+#[test]
+fn i355_no_orphan_no_timer() {
+    let g = gate_rig();
+    let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let metas0 = h.wal_meta_events().len();
+    let timers0 = h.actor_probe().entries("Timer").len();
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, H_LINE);
+    finish_a(h, &a, t0 + SEC);
+    wait_tx(h, H_LINE);
+    let t_replay = h.clock.mono_ns();
+    advance_to(h, t_replay + MS);
+    h.inject_rx_reader_processed(H_REPLY);
+    advance_to(h, t0 + 20 * MS + ORPHAN_AGE + SEC);
+    let _ = h.get_state();
+    let _ = h.get_state();
+    assert_eq!(
+        h.actor_probe().entries("Timer").len(),
+        timers0,
+        "D17：沒有孤兒輸入時不得排任何計時器（越過 30 s 也沒有分派）"
+    );
+    assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec(), H_LINE.to_vec()], "D17：一般回放");
+    assert_sent_once(h, H_LINE, HUMAN, "D17");
+    assert_actor_no_record(h, HUMAN, "D17");
+    let new_metas: Vec<String> = h
+        .wal_meta_events()
+        .into_iter()
+        .skip(metas0)
+        .filter_map(|m| m.get("event").and_then(PyValue::as_str).map(str::to_string))
+        .collect();
+    assert!(
+        !new_metas.iter().any(|e| e == REJECTED),
+        "D17：不得多寫 {REJECTED}：{new_metas:?}"
+    );
+    assert!(console_ids(h).iter().any(|id| id == HUMAN), "D17：console 仍在線");
+}
