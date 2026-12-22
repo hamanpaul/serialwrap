@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -1648,3 +1650,114 @@ def test_runner_loop_cli_calls_declare_poll():
         if params[:3] != ["key", "attempt", "until"]:
             problems.append(f"PollSpec 的欄位應為 (key, attempt, until)，實際為 {params}")
     assert problems == [], "\n".join(problems)
+
+
+class _NonAtomicAppend:
+    """模擬 Windows 的附加寫入：先取檔尾位置、再寫到該位置，兩步之間可被另一個執行緒插入。
+
+    ``barrier`` 讓沒有互斥的兩個寫入者必定停在同一個檔尾位置，後寫的蓋掉先寫的；有互斥時第二個寫入者進不來，
+    第一個等到上限後自行往下寫（只在這個正確情況下才會用到等待上限）。
+    """
+
+    def __init__(self, path: pathlib.Path, barrier: threading.Barrier) -> None:
+        self._path, self._barrier = path, barrier
+
+    def __enter__(self) -> "_NonAtomicAppend":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def write(self, text: str) -> int:
+        end = self._path.stat().st_size
+        try:
+            self._barrier.wait(timeout=0.5)
+        except threading.BrokenBarrierError:
+            pass
+        with io.open(self._path, "r+b") as raw:
+            raw.seek(end)
+            raw.write(text.encode("utf-8"))
+        return len(text)
+
+
+@pytest.mark.parametrize("writer", ["cli", "correlation", "external_control"])
+def test_parallel_evidence_appends_never_lose_rows(tmp_path, monkeypatch, writer):
+    """parallel 子步驟同時落盤時每次呼叫都要留下一列（PR 403 的 pytest-windows 紅燈：`cli.ndjson` 少一列）。
+
+    Windows 的附加寫入不是原子的；三個由子執行緒共用的證據檔都必須在行程內互斥，correlation 的 `seq` 也不得重複。
+    """
+    from types import SimpleNamespace
+
+    import runner
+    from lib import cli_client
+
+    name = {"cli": "cli.ndjson", "correlation": "correlation.ndjson",
+            "external_control": "control.external.ndjson"}[writer]
+    target = tmp_path / name
+    target.touch()
+    barrier = threading.Barrier(2)
+    real_open, real_path_open = io.open, pathlib.Path.open
+
+    def is_append(path: Any, mode: Any) -> bool:
+        return str(mode).startswith("a") and isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == target
+
+    def fake_open(path: Any, mode: Any = "r", *args: Any, **kwargs: Any) -> Any:
+        return _NonAtomicAppend(target, barrier) if is_append(path, mode) else real_open(path, mode, *args, **kwargs)
+
+    def fake_path_open(self: pathlib.Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        return (_NonAtomicAppend(target, barrier) if is_append(self, mode)
+                else real_path_open(self, mode, *args, **kwargs))
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    monkeypatch.setattr(pathlib.Path, "open", fake_path_open)
+    owner = SimpleNamespace(
+        run_id="run-1", tc=SimpleNamespace(name="case-1"), correlation=None, _corr_records=[],
+        _evidence_dir_path=lambda: tmp_path,
+    )
+    append = {
+        "cli": lambda index: cli_client._append_log(target, ["sw", str(index)], {"rc": 0}, index),
+        "correlation": lambda index: runner.TestRunner._record_correlation_op(owner, "op_start", f"s{index}", index, None),
+        "external_control": lambda index: runner.TestRunner._append_external_control(owner, {"kind": f"k{index}"}),
+    }[writer]
+    errors: list[BaseException] = []
+
+    def run(index: int) -> None:
+        try:
+            append(index)
+        except BaseException as exc:  # noqa: BLE001 - 交回主執行緒判定
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(index,)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    rows = [json.loads(line) for line in target.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2, rows
+    if writer == "correlation":
+        assert sorted(row["seq"] for row in rows) == [1, 2]
+
+
+def test_parallel_evidence_files_are_only_appended_through_the_shared_writer():
+    """靜態守門：func-test 的 runner 與 lib 不得自行以附加文字模式開證據檔，一律經 `lib.evidence_log`。
+
+    `bridge_session`、`correlation` 以單一常駐控制代碼加鎖寫入（`"ab"`、不緩衝），不在此限。
+    """
+    root = pathlib.Path(__file__).resolve().parents[1] / "func-test"
+    offenders = []
+    for path in [root / "runner.py", *sorted((root / "lib").glob("*.py"))]:
+        if path.name == "evidence_log.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+            values = [*node.args, *(keyword.value for keyword in node.keywords if keyword.arg == "mode")]
+            if called == "open" and any(isinstance(value, ast.Constant) and value.value == "a" for value in values):
+                offenders.append(f"{path.name}:{node.lineno}")
+    assert offenders == []
