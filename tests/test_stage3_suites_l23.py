@@ -1494,6 +1494,10 @@ def test_l3_subset_runs_only_in_tier_order(tmp_path):
         for record in records:
             assert record.get("rc") == (1 if case_id == failing else 0), (case_id, record)
             assert record.get("started_at_utc") and record.get("finished_at_utc"), (case_id, record)
+    assert [record["case_id"] for record in document["runs"]] == expected
+    assert [record["argv"] for record in document["runs"]] == [[str(token) for token in call["argv"]] for call in calls]
+    assert "argv" not in document
+    assert document["rc"] == 1 and run.rc == 1  # 彙總 rc 取最大值
 
 
 def test_l3_subset_case_outside_tier_is_infra(tmp_path):
@@ -1551,6 +1555,11 @@ def test_l3_subset_one_case_infra_continues(tmp_path, failure):
         for case_id in expected:
             if case_id != bad:
                 assert rows.count([case_id]) == 1, (failing, case_id, rows)
+        document = f23.read_json(Path(run.report_dir) / "realhw-run.json")
+        assert [record["case_id"] for record in document["runs"]] == expected, (failing, document)
+        others = 1 if failing is not None else 0
+        aggregated = {"launch_error": None, "timeout": others, "preflight_refused": 2, "report_invalid": others}
+        assert document["rc"] == aggregated[failure] and run.rc == aggregated[failure], (failing, document)
 
 
 def test_l3_subset_shared_deadline(tmp_path):
@@ -1609,6 +1618,12 @@ def _assert_preserved_and_merged(run: Any, records: Sequence[Mapping[str, Any]],
     assert sorted(originals) == sorted(case_ids)
 
     merged = f23.read_json(root / "report.json")
+    assert set(merged) == {"merged", "results"}  # 頂層不帶任何一案的 meta
+    assert merged["merged"] == {
+        "schema": "stage3-l3-merged.v1",
+        "cases": [{"case_id": case_id, "report": f"cases/{case_id}/report.json",
+                   "report_sha256": digests[case_id]} for case_id in case_ids],
+    }
     assert merged["results"] == [row for case_id in case_ids for row in originals[case_id]["results"]]
     for case_id in case_ids:
         for other in case_ids:
@@ -1651,6 +1666,39 @@ def test_l3_subset_reports_preserved_and_merged(tmp_path):
     assert compared["integrity"] == {"a": True, "b": False}
     assert compared["verdict"] != "PASS"
 
+    # 另一案的報告多帶缺報告案的 PASS 列：不得拿來補滿；處置表規定不跑的案的列照留（R8 的證據）。
+    env.engine.by_case.clear()
+    env.engine.set_case(missing, write_report=False)
+    env.engine.set_case(expected[0], extra_ids=(missing, "p0-cmd-async"))
+
+    run_c, calls = _run_calls(env, "B", round=2, m=m)
+
+    merged_c = f23.read_json(Path(run_c.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged_c["results"]] == [expected[0], "p0-cmd-async", expected[2]]
+    assert [item["case_id"] for item in merged_c["merged"]["cases"]] == present
+    assert run_c.status == "INFRA_ERROR", run_c.notes
+    assert any(UNREQUESTED_NOTE in note and missing in note for note in run_c.notes), run_c.notes
+
+    # 逾時的案即使留下報告檔也不併入（該次執行沒有跑完）。
+    env.engine.by_case.clear()
+    env.engine.set_case(missing, timed_out=True)
+
+    def late_report(record: dict[str, Any]) -> None:
+        if record["only"] == missing:
+            directory = Path(record["report_dir"])
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "report.json").write_text(
+                json.dumps({"meta": {}, "results": [{"id": missing, "verdict": "PASS"}]}), encoding="utf-8")
+
+    env.engine.after_call = late_report
+
+    run_d, calls = _run_calls(env, "A", round=2, m=m)
+
+    merged_d = f23.read_json(Path(run_d.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged_d["results"]] == present
+    assert [item["case_id"] for item in merged_d["merged"]["cases"]] == present
+    assert run_d.status == "INFRA_ERROR", run_d.notes
+
 
 def test_l3_subset_identity_row_per_run(tmp_path):
     """B-10（R7）：每次引擎呼叫一筆身分列（``case_ids`` 只含該案）；任一筆身分不符即違規。"""
@@ -1679,6 +1727,70 @@ def test_l3_subset_identity_row_per_run(tmp_path):
         run, calls = _run_calls(env, "B", round=round_, m=m)
         assert len(_rows(run)) == len(expected), (violation, run.notes)
         assert violation in _verify(env, "B", run, m), violation
+
+    env.engine.by_case.clear()
+    env.engine.set_case(expected[-1], write_report=False)
+    run, calls = _run_calls(env, "B", round=len(mismatches) + 2, m=m)
+    assert sorted(row["case_ids"] for row in _rows(run)) == sorted([case_id] for case_id in expected), run.notes
+    assert "cli not pinned" in _verify(env, "B", run, m)
+
+
+def test_l3_subset_merged_write_failure_is_infra(tmp_path, monkeypatch):
+    """R7：合成檔寫不出來 → 本側 INFRA（已有 FAIL 時仍 FAIL），``report_path`` 不得指向不存在的檔。"""
+    from tools.stage3.suites import l23_common
+
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    original = l23_common.write_json
+
+    def write_json(path: Path, value: Any) -> None:
+        if Path(path).name == "report.json" and Path(path).parent.name == "realhw":
+            raise OSError(28, "No space left on device")
+        original(path, value)
+
+    monkeypatch.setattr(l23_common, "write_json", write_json)
+
+    for round_, failing in enumerate((None, expected[0]), start=1):
+        env.engine.by_case.clear()
+        if failing is not None:
+            env.engine.set_case(failing, verdicts={failing: "FAIL"})
+
+        run, calls = _run_calls(env, "B", round=round_, m=m)
+
+        assert _requested_ids(calls) == expected, run.notes
+        assert run.status == ("INFRA_ERROR" if failing is None else "FAIL"), (failing, run.notes)
+        assert _has(run, "realhw merged report write failed"), run.notes
+        assert run.identity.get("report_path") is None
+        assert (Path(run.report_dir) / "realhw-run.json").is_file()
+
+
+def test_l3_subset_unexpected_error_keeps_fail(tmp_path, monkeypatch):
+    """R7：某一案的判讀拋出非預期例外 → 該案記 note、其餘案照常執行，先前取得的 FAIL 不遺失。"""
+    from tools.stage3.suites import l23_common
+
+    env = _env(tmp_path, "l3")
+    m, _ = _l3_keep(env, L3_SUBSET_3)
+    expected = _tier_order(m, L3_SUBSET_3)
+    failing, broken = expected[0], expected[1]
+    env.engine.set_case(failing, verdicts={failing: "FAIL"})
+    original = l23_common.judge_report
+
+    def judge_report(*args: Any, **kwargs: Any) -> Any:
+        if tuple(kwargs["engine_cases"]) == (broken,):
+            raise RuntimeError("synthetic judge failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(l23_common, "judge_report", judge_report)
+
+    run, calls = _run_calls(env, "B", m=m)
+
+    assert _requested_ids(calls) == expected, run.notes
+    assert run.status == "FAIL", run.notes
+    assert any(broken in note and "RuntimeError" in note for note in run.notes), run.notes
+    assert not any("synthetic judge failure" in note for note in run.notes), run.notes
+    assert sorted(row["case_ids"] for row in _rows(run)) == sorted([case_id] for case_id in expected), run.notes
+    assert "cli not pinned" in _verify(env, "B", run, m)
 
 
 @pytest.mark.parametrize("layer", ["l2", "l3"])
