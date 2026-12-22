@@ -8914,7 +8914,7 @@ mod issue264_half_line_tests {
         assert!(rig.half_line(), "期滿當下 prompt 之後仍有 `ec`");
     }
 
-    /// 重新連線後每個世代各有自己的 RX 視窗；舊 writer 晚到的回報要以新世代的視窗補判，不能等新世代的下一批 RX。
+    /// 重新連線後每個世代各有自己的 RX 視窗；接管新世代時半行歸零，舊 writer 晚到的回報不得再把它打開（規則 E）。
     #[test]
     fn i264_late_report_after_reconnect_uses_new_window() {
         let rig = Rig::new(4096);
