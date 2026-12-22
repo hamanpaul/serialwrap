@@ -10,14 +10,17 @@
 1. bridge run 沿用 P2 的
    ``<report-dir>/<case_id>/bridge/<run_index>/``。必要檔為
    ``manifest.json``（``schema_version: "l15-manifest.v1"``）、
-   ``comparison.json``（``schema_version: "comparison.v1"``）、
    ``bridge-manifest.json``、``wire.ndjson``、``cli.ndjson``、
-   ``daemon.log`` 及 ``wal/``。manifest 的 artifact 身分讀
+   ``daemon.log``、``wal/``，以及 adapter 寫入的 ``release-manifest.json``
+   副本（Stage 3 機制設計 r5 BR-R1）。``comparison.json``
+   （``schema_version: "comparison.v1"``）是否必要依處置與逐案報告而定，見
+   第 9 節。manifest 的 artifact 身分讀
    ``artifacts.cli.sha256``、``artifacts.daemon.implementation``、
    ``artifacts.daemon.sha256``、``artifacts.daemon.package_tree_sha256`` 及
-   ``artifacts.release_manifest_sha256``。Python daemon 必須有 package tree
-   SHA，``sha256`` 可為 null；Rust daemon 必須有 executable SHA，
-   ``package_tree_sha256`` 可為 null。未適用欄位不要求非空。daemon 的
+   ``artifacts.release_manifest_sha256``。``implementation`` 是 func-test 依
+   argv 自報的標籤，只要求非空，不拿它的值做判定；daemon 的 executable SHA 與
+   package tree SHA 至少一個合法即可，都不合法時兩個欄位都記缺（BR-I2）。實際
+   執行的 daemon 由 ``artifacts.deployed_content.daemon_live`` 核對（BR-I1）。
    ``tree_sha256`` 是 T7B 讀取視圖欄名，原始 manifest 位元組不改寫。
    manifest 與 comparison 的 ``case_id``／``run_id`` 必須一致，``case_id``
    必須與目錄名稱一致；目錄 ``run_index`` 是 A/B 配對依據。comparison 的
@@ -25,8 +28,10 @@
    ``PASS`` 或 ``FAIL``；``INSUFFICIENT_EVIDENCE`` 不能成為完整證據。
    P2 comparison schema 的 invariant 欄位實際叫 ``verdict``，T7B 以此讀取；
    若其他 runner 原始格式使用 ``result``，adapter 只在讀取視圖中映射，不產生
-   或偽造 ``comparison.json``。``cli.ndjson`` 每筆保留 argv、整數 rc、stdout；
-   第 i 筆以 rc 及 stdout JSON 進行比較。P2 manifest 必須宣告 ``wire``、
+   或偽造 ``comparison.json``。``cli.ndjson`` 每筆保留 argv、整數 rc、stdout 與
+   op 脈絡（``op_id``、``parent_op_id``、``op_kind``、``poll``、``cmd_ref``、
+   ``cmd_origin``、``argv_template``）；配對依 op 脈絡，不依列序（第 5 節）。
+   P2 manifest 必須宣告 ``wire``、
    ``control``、``correlation``、``dut_stderr``、``cli_log``、``wal_dir``；必要
    路徑分別對應實際檔案／目錄，檔案 SHA 必須與實際位元組相符。comparison 的
    ``integrity.wire_sha256`` 與 ``wire_sha256_expected`` 都必須等於實際
@@ -139,8 +144,9 @@
    核實的 FAIL 線索都保留在 ``unverified_failures``，且該側必須有對應的
    ``integrity_problems``、``integrity=false`` 與 ``ok=false``。資料欄位型別錯誤轉成該 run
    的完整性診斷並繼續掃描；只有呼叫端參數無效才回報 HarnessError。bridge 缺
-   ``manifest.json``、``comparison.json``、``bridge-manifest.json``、
-   ``wire.ndjson``、``cli.ndjson``、``daemon.log`` 或 ``wal/``，逐項使用
+   ``manifest.json``、``bridge-manifest.json``、``wire.ndjson``、
+   ``cli.ndjson``、``daemon.log``、``wal/`` 或依第 9 節必要的
+   ``comparison.json``，逐項使用
    ``missing source file: <relative_path>``；P2 manifest 宣告的任一檔案 SHA 不符
    使用 ``source hash mismatch: <relative_path>``。bridge comparison verdict 為
    ``INSUFFICIENT_EVIDENCE`` 時使用
@@ -173,7 +179,15 @@
    時，寫 tmp 的 BC 檔再走 ``ab_verdict.load_registered_changes``／``ab_verdict.case_changes``
    公開介面，不直接建構 ``CaseChanges``。
 
-5. CLI 呼叫以序號逐筆配對並比較 logical argv。移除 argv[0] 的 CLI 執行檔
+5. 非 bridge 的 CLI 呼叫以序號逐筆配對並比較 logical argv。bridge 依 op 脈絡配對
+   （Stage 3 機制設計 r5 BR-F2～F7、BR-N1）：宣告了 ``poll`` 的呼叫每個
+   ``(op_id, poll.key)`` 只留最後一筆，其餘依 ``op_id`` 與該 op 內的次序配對；argv
+   比的是代入前的 ``argv_template``。差異路徑為 ``op[<op_id>].call[<k>]…``、
+   ``op[<op_id>].poll[<key>]…``、``op[<op_id>].call_count``（每個 op 一筆）、
+   ``op[<op_id>].poll[<key>].presence``（``kind: "poll_presence"``）與
+   ``parallel[<parent>].outcome_multiset``（``kind: "outcome_multiset"``）。
+   以下的 argv 正規化用於非 bridge 的比較，以及兩種 runner 的命令前綴判斷。
+   移除 argv[0] 的 CLI 執行檔
    （Python parser 的 ``prog="serialwrap"`` 定義於 ``sw_core/cli.py:2148-2150``；
    Rust root spec 定義於 ``crates/sw-cli/src/cli_spec.rs:1893``），再只在 root
    parser 的子命令之前移除真正的實例路由選項：``--socket``（
@@ -204,7 +218,7 @@
    清單，移除 CLI 路徑與實例路由選項後仍須有 root 子命令位置參數；否則分別記
    ``missing required observation: cli_observations[<i>].argv (cli.ndjson#L<n>)``
    與 ``missing required observation: cli_observations[<i>].argv``。
-   剩餘每個參數值套用該側 instance root 替換為 ``<ROOT>``。命令不同時新增一筆
+   剩餘每個參數值套用該側 instance root 替換為 ``<ROOT>``。非 bridge 命令不同時新增一筆
    ``{kind: "argv", path:
    "call[<i>].argv", source_refs: {a, b}}`` 差異；呼叫數不同時，每一筆多出或
    缺少的呼叫各新增 ``{kind: "call_count", path: "call[<i>]",
@@ -255,13 +269,25 @@
    對應列與 CLI 原始檔 hash；A/B CLI SHA 不同時這些差異不得核實。同 case 其他未核實
    線索不會單獨降級差異。非 bridge 比較資料與引用一律取自原始
    ``source/cli-observations.ndjson`` 第 i 列；envelope 摘要只核對一致性。
-   ``call_count`` 只有兩側整份 CLI 觀測集合都已核實（檔案 hash 正確、列可解析且無截斷）
-   才能核實；缺少側的 ``source_refs`` 為 null，但仍需核對兩側 run／case 身分與 CLI SHA。
-   ``verdict`` 的 bridge 來源為 ``comparison.json``，依 manifest 與
+   ``call_count`` 與 ``poll_presence`` 只有兩側整份 CLI 觀測集合都已核實（檔案 hash 正確、
+   列可解析且無截斷，bridge 另須每列標記可信）才能核實；缺少側的 ``source_refs`` 為 null，但仍需
+   核對兩側 run／case 身分與 CLI SHA。``outcome_multiset`` 另須命令關聯成立，且 submit／status 列都有
+   可用的 JSON 回應。``verdict`` 的 bridge 來源為 ``comparison.json`` 或逐案報告的結果列（第 9 節）；
+   前者依 manifest 與
    comparison 的 case／run 身分及 artifact 身分核實；不要求 comparison 出現在 manifest
    evidence hash 清單中，但若有該檔的 hash 宣告則必須核對。非 bridge verdict 引用
    ``source/l1-results.json`` 的對應結果列，且只在該列已映射、原始檔 hash、run 與 case
    身分均核實時為 true。
+
+9. bridge 的 PASS／FAIL（Stage 3 機制設計 r5 DP-9、BR-A1、BR-A2）：每個 run 另讀
+   ``<case_id>/`` 下逐案報告中屬於該 run 的那一筆結果，「可核對」的條件只定義在
+   ``tools/stage3/functest_evidence.py``。
+
+   - 可核對的 FAIL：不論有沒有 ``comparison.json`` 都是該側的 FAIL；沒有比較檔時這對 run
+     不再比較呼叫，``source_ref`` 指向報告的結果列。
+   - 可核對的 PASS：FULL 案另須 ``comparison.json`` 為 PASS；VERDICT_ONLY 案另須
+     ``gate_eligible`` 為 true，比較檔可以不存在，存在時必須是 PASS。VERDICT_ONLY 案不比較呼叫。
+   - 其他情形記 ``bridge verdict evidence insufficient``，該側 ``integrity=false``。
 
 這份契約只規範 T7B loader／fixture 與後續 T5B adapter 的讀取介面。它不代表目前
 repo 已有非 bridge adapter，也不宣稱純資料 fixture 是產品執行證據。
@@ -271,6 +297,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -432,6 +459,83 @@ def _release_manifest_value(identity: Mapping[str, Any]) -> dict[str, Any]:
         },
         "pairing": {"rule": "exact", "cli_version": "0.5.1", "daemon_version": "0.5.1"},
     }
+
+
+def _bridge_release_manifest_bytes(identity: Mapping[str, Any], side: str) -> bytes:
+    """bridge run 的 ``release-manifest.json`` 副本（Stage 3 機制設計 r5 BR-R1）。
+
+    A 側的 ``entry`` 指向 runtime（python），B 側指向 launcher（rust），與兩側真實 bundle 的形狀相同；
+    非 bridge runner 的 ``source/release-manifest.json`` 位元組不變。
+    """
+    manifest = _release_manifest_value(identity)
+    if side.lower() == "a":
+        manifest["components"]["daemon"]["entry"] = ["runtime", "-I", "-B", "py/serialwrapd.py"]
+    return _json_bytes(manifest)
+
+
+def _bridge_live_row(manifest: Mapping[str, Any], install_dir: str) -> dict[str, Any]:
+    """與 ``realhw.deployed_content.live_daemon`` 同形的一筆量測：``entry[0]`` 所指的元件與 argv；退役形狀
+    （Stage 3 的 B，沒有 ``entry`` 與 ``runtime``）取 launcher。檔案不必存在。"""
+    daemon = manifest["components"]["daemon"]
+    entry = daemon.get("entry") or [daemon["launcher"]["path"]]
+    runtime = daemon.get("runtime")
+    component = runtime if runtime and entry[0] == runtime["path"] else daemon["launcher"]
+    image = os.path.realpath(os.path.join(install_dir, component["path"]))
+    argv = [image, *(
+        os.path.realpath(os.path.join(install_dir, item)) if item.endswith(".py") else item for item in entry[1:]
+    )]
+    return {"pid": 4242, "image_path": image, "image_sha256": component["sha256"], "argv": argv,
+            "in_install": True, "error": None}
+
+
+def bridge_op_tags(index: int, argv: Iterable[str], stdout: Any) -> dict[str, Any]:
+    """``cli.ndjson`` 一列的 op 脈絡（BR-F1）：每筆呼叫各屬一個頂層 ``cli`` 步驟，不輪詢，模板等於 runner 層 argv。
+
+    輪詢、parallel 與命令關聯的列由 ``fakes_bridge_compare.row`` 以產生端的 ``cli_call_tags`` 組出。
+    """
+    args = list(argv)
+    has_ref = "--cmd-id" in args[:-1]
+    kind = "submit" if args[:2] == ["cmd", "submit"] else None
+    if kind is None and has_ref:
+        kind = "status" if args[:2] == ["cmd", "status"] else "linked"
+    tags: dict[str, Any] = {
+        "op_id": f"s{index:03d}-cli", "parent_op_id": None, "step_index": index, "action": "cli", "op_kind": kind,
+        "cmd_ref": args[args.index("--cmd-id") + 1] if kind in ("status", "linked") else None,
+        "poll": None, "argv_template": args,
+    }
+    if kind == "submit":
+        try:
+            response = json.loads(stdout)
+        except (TypeError, ValueError):
+            response = None
+        accepted = isinstance(response, Mapping) and response.get("ok") is True
+        tags["cmd_origin"] = response.get("cmd_id") if accepted else None
+    return tags
+
+
+def write_functest_result(
+    report_dir: Path, case_id: str, run_dir: Path, *, run_index: int, verdict: str, comparison: str | None,
+) -> Path:
+    """把一個 run 的 result 寫進逐案 ``func-test-report.json``；同一 ``run_index`` 重寫時取代舊列。
+
+    ``gate_eligible`` 只有 PASS 時為真（與產生端一致）；``evidence_dir`` 是該 run 目錄的絕對路徑。
+    """
+    path = Path(report_dir) / case_id / "func-test-report.json"
+    report = read_json(path) if path.is_file() else {
+        "schema_version": "func-test-report.v1", "started_at": "2026-11-27T00:00:00+00:00", "complete": True,
+        "modes": {"bridge": {"runs": 0}}, "independent_cases": 1, "results": [],
+    }
+    row = {
+        "case_id": case_id, "mode": "bridge", "run_index": run_index, "verdict": verdict,
+        "message": "OK" if verdict == "PASS" else "fixture result", "evidence_dir": str(Path(run_dir).resolve()),
+        "comparison_verdict": comparison, "gate_eligible": verdict == "PASS",
+    }
+    report["results"] = sorted(
+        [*(item for item in report["results"] if item["run_index"] != run_index), row],
+        key=lambda item: item["run_index"],
+    )
+    report["modes"]["bridge"]["runs"] = len(report["results"])
+    return _write_json(path, report)
 
 
 def _default_call(side: str) -> dict[str, Any]:
@@ -618,8 +722,15 @@ def write_run(
     source_invariants: Iterable[Mapping[str, Any]] | None = None,
     instance_roots: Iterable[Mapping[str, str] | tuple[str, str]] | None | _DefaultRoots = _DEFAULT_ROOTS,
     release_manifest_overrides: Mapping[str, Any] | None = None,
+    release_manifest_copy: bool = True,
+    functest_report: bool = True,
 ) -> Path:
     """在 report_dir 建立一筆 run；missing 使用 run 內相對路徑。
+
+    bridge run（Stage 3 機制設計 r5 BR-F1、BR-R1、BR-I1、DP-9）：每列帶 op 脈絡（``bridge_op_tags``），run 目錄附
+    ``release-manifest.json`` 副本，``deployed_content`` 的起訖 SHA、``install_dir`` 與 ``daemon_live`` 與它相符，
+    並在 ``<case>/func-test-report.json`` 寫該 run 的 result。``release_manifest_copy=False``：不寫副本（真實 func-test
+    的形狀，副本由 adapter 寫）；``functest_report=False``：不寫逐案報告（由呼叫端自己寫）。
 
     ``instance_roots``（Stage 3 N1a，design-newwork §2.2）：
     - 預設：``contract-blackbox``／``windows-native`` 寫 ``roots: []`` 並列入 ``source_files``，其餘 runner 不寫；
@@ -689,7 +800,15 @@ def write_run(
                 bridge_calls.append({**plain, **_raw_extras(row), "argv": full_argv})
             else:
                 bridge_calls.append(dict(row))
+        for index, (tagged, row) in enumerate(zip(bridge_calls, call_rows, strict=True)):
+            tagged.update(bridge_op_tags(index, row.get("argv", ()), row.get("stdout")))
         cli_bytes = b"".join(_json_bytes(row) for row in bridge_calls)
+        release_copy = _bridge_release_manifest_bytes(identity, side)
+        if "release_manifest_sha256" in identity and "release_manifest_sha256" not in (artifact_overrides or {}):
+            identity["release_manifest_sha256"] = _sha256(release_copy)
+        # 絕對路徑：比較器以它當 bundle 根目錄分類 daemon_live；放在報告目錄外，目錄不必存在。
+        install_dir = str(Path(os.path.realpath(root)).parent / f"fixture-install-{side.lower()}")
+        deployed = {**_deployed_content(identity), "install_dir": install_dir}
         wire_bytes = _json_bytes({"dir": "TX", "dut_generation": 1, "bytes": 0})
         control_bytes = b"{}\n"
         correlation_bytes = b"{}\n"
@@ -744,9 +863,9 @@ def write_run(
                 },
                 "release_manifest_sha256": identity.get("release_manifest_sha256"),
                 "deployed_content": {
-                    "start": _deployed_content(identity),
-                    "end": _deployed_content(identity),
-                    "daemon_live": [],
+                    "start": dict(deployed),
+                    "end": dict(deployed),
+                    "daemon_live": [_bridge_live_row(json.loads(release_copy), install_dir)],
                 },
             },
             "tool": {"name": "fixture", "version": "1", "tree_sha256": "6" * 64, "approved": True},
@@ -771,9 +890,16 @@ def write_run(
             },
         }
         files["manifest.json"] = _json_bytes(manifest)
+        if release_manifest_copy:
+            files["release-manifest.json"] = release_copy
         for rel, data in files.items():
             if rel not in missing_set and not any(rel.startswith(m.rstrip("/") + "/") for m in missing_set):
                 _write_bytes(run_dir / rel, data)
+        if functest_report:
+            write_functest_result(
+                root, case_id, run_dir, run_index=run_index, verdict=verdict,
+                comparison=None if "comparison.json" in missing_set else verdict,
+            )
         return run_dir
 
     run_dir.mkdir(parents=True, exist_ok=True)
