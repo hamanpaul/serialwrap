@@ -27,6 +27,15 @@ _INVARIANTS = ("zero_tx_on_reject", "no_auto_resend", "no_forbidden_interleave",
                "no_stale_context_replay", "no_reopen_before_handoff", "insufficient_evidence_not_pass")
 _STAGES = {"1A", "1B", "2.1", "2.2", "2.3", "2.4", "3"}
 _PLATFORMS = {"linux", "windows"}
+# T6-2 L2／L3 接線設計 §2.5：Linux 硬體層的固定值。Unix socket 路徑上限為 sun_path 108 位元組扣掉結尾 NUL。
+_UNIX_SOCKET_PATH_MAX_BYTES = 107
+_BY_ID_PREFIX = "/dev/serial/by-id/"
+_LINUX_HARDWARE_ACTIVATE = ("{cli_exe}", "--socket", "{endpoint}", "daemon", "start")
+_LINUX_HARDWARE_DEACTIVATE = ("{cli_exe}", "--socket", "{endpoint}", "daemon", "stop")
+_LINUX_HARDWARE_TREES: Mapping[str, tuple[str, ...]] = {
+    "l2": ("regression", "realhw"),
+    "l3": ("realhw", "tools/docker"),
+}
 ReadBytes = Callable[[Path], bytes]
 
 
@@ -731,6 +740,11 @@ def load_manifest(
     if layer == "l3" and (acceptance is None or endpoint is None or suite.realhw_config_template is None
                            or suite.tier is None or failure_retention != "on-demand"):
         raise _invalid("L3 requires acceptance, endpoint, config template, tier, and on-demand failure retention")
+    if platform == "linux" and layer in _LINUX_HARDWARE_TREES:
+        _validate_linux_hardware(
+            layer=layer, endpoint=endpoint, sides=sides, dut=dut, release=release,
+            profile_files=profile_files, tools=tools,
+        )
     if reverify.enabled and reverify.order != ("B", "A"):
         raise _invalid("reverify order must be B then A")
     if stage in {"1A", "1B"}:
@@ -872,6 +886,62 @@ def load_manifest(
             read_bytes=snapshot.read_bytes,
         )
     return manifest
+
+
+def _validate_linux_hardware(
+    *,
+    layer: str,
+    endpoint: Any,
+    sides: Sequence[AbSide],
+    dut: DutSpec,
+    release: ReleaseSpec,
+    profile_files: Sequence[FrozenFile | FrozenTree],
+    tools: Sequence[FrozenFile | FrozenTree],
+) -> None:
+    """Linux L2／L3 的跨欄位規則（T6-2 L2／L3 接線設計 §2.5 IN-1～IN-5）；Windows 規則不變。
+
+    路徑一律以 POSIX 字串判斷，不受執行載入的主機影響。
+    """
+    # IN-1：endpoint 是本側 daemon 的 Unix socket。
+    if not isinstance(endpoint, str) or not endpoint.startswith("/") or "://" in endpoint:
+        raise _invalid("Linux L2/L3 endpoint must be an absolute socket path")
+    if _has_ascii_control(endpoint):
+        raise _invalid("Linux L2/L3 endpoint contains a control character")
+    try:
+        endpoint_size = len(endpoint.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise _invalid("Linux L2/L3 endpoint is not valid UTF-8") from None
+    if endpoint_size > _UNIX_SOCKET_PATH_MAX_BYTES:
+        raise _invalid(f"Linux L2/L3 endpoint exceeds {_UNIX_SOCKET_PATH_MAX_BYTES} bytes")
+
+    # IN-2：argv 寫死，不接受 setup、service、--force-spawn 或任何額外參數。
+    for side in sides:
+        if side.activate_argv != _LINUX_HARDWARE_ACTIVATE:
+            raise _invalid(f"side {side.label} activate_argv must be the fixed Linux L2/L3 daemon start command")
+        if side.deactivate_argv != _LINUX_HARDWARE_DEACTIVATE:
+            raise _invalid(f"side {side.label} deactivate_argv must be the fixed Linux L2/L3 daemon stop command")
+
+    # IN-3：每塊板恰有一個不重複的 by-id 路徑；只接受目錄的直接子項，避免以 ``..`` 或 ``//`` 繞過。
+    for device in release.device_paths:
+        name = device.removeprefix(_BY_ID_PREFIX)
+        if name == device or "/" in name or name in {"", ".", ".."}:
+            raise _invalid("release.device_paths must be entries of /dev/serial/by-id for Linux L2/L3")
+    if len(set(release.device_paths)) != len(release.device_paths):
+        raise _invalid("release.device_paths must not repeat for Linux L2/L3")
+    if len(release.device_paths) != len(dut.boards):
+        raise _invalid("release.device_paths must match dut.boards for Linux L2/L3")
+    if release.device_open_probe is not True:
+        raise _invalid("release.device_open_probe must be true for Linux L2/L3")
+
+    # IN-4：實例的 PROFILE_DIR 只放凍結輸入，案例讀的就是這一份 default.yaml。
+    if sum(PurePosixPath(item.path).name == "default.yaml" for item in profile_files) != 1:
+        raise _invalid("profile_files must contain exactly one default.yaml for Linux L2/L3")
+
+    # IN-5：引擎會執行到的樹都必須凍結。
+    trees = {item.path for item in tools if isinstance(item, FrozenTree)}
+    for required in _LINUX_HARDWARE_TREES[layer]:
+        if required not in trees:
+            raise _invalid(f"tools must include the {required} frozen tree for Linux {layer.upper()}")
 
 
 def _components(manifest: Mapping[str, Any]) -> Mapping[str, Any]:

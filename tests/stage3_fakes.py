@@ -763,8 +763,12 @@ def write_ab_manifest(
     cli_payload: bytes | None = None,
     **overrides: Any,
 ) -> Path:
-    """建立含真實凍結雜湊、逐出口分母與兩側 bundle 的 A/B manifest。"""
+    """建立含真實凍結雜湊、逐出口分母與兩側 bundle 的 A/B manifest。
+
+    Linux 的 L2／L3 預設符合接線設計 IN-1～IN-5（loader 會檢查）；其他層與 Windows 維持原形狀。
+    """
     root = write_fake_repo(root, layer=layer, acceptance_state=acceptance_state)
+    linux_hardware = platform == "linux" and layer in _HW_TOOL_TREES
     examples = {"l1.5": "ab_manifest.l15.example.json", "l2": "ab_manifest.l2.example.json", "l3": "ab_manifest.l3.example.json"}
     if layer not in examples:
         raise ValueError(f"不支援的測試層級：{layer}")
@@ -849,6 +853,11 @@ def write_ab_manifest(
         "l2": ["tools/stage3", "regression"],
         "l3": ["tools/stage3", "realhw"],
     }[layer]
+    if linux_hardware:
+        tree_paths = list(_HW_TOOL_TREES[layer])
+        docker_stub = root / _DOCKER_STUB_PATH
+        docker_stub.parent.mkdir(parents=True, exist_ok=True)
+        docker_stub.write_bytes(_DOCKER_STUB)
     doc["tools"] = [{"path": rel, "tree_sha256": tree_sha256(root / rel)} for rel in tree_paths]
     profile = frozen_file("profiles/default.yaml")
     doc["profile_files"] = [profile]
@@ -895,8 +904,9 @@ def write_ab_manifest(
                 "release_manifest": frozen_file(f"{rel_bundle}/release-manifest.json"),
                 "cli_exe": cli_rel,
                 "daemon_exe": daemon_rel,
-                "activate_argv": [cli_rel, "setup"],
-                "deactivate_argv": [cli_rel, "setup", "--rollback"],
+                "activate_argv": list(LINUX_HW_ACTIVATE) if linux_hardware else [cli_rel, "setup"],
+                "deactivate_argv": (list(LINUX_HW_DEACTIVATE) if linux_hardware
+                                    else [cli_rel, "setup", "--rollback"]),
             }
         )
     doc["sides"] = side_rows
@@ -952,10 +962,18 @@ def write_ab_manifest(
         }
     else:
         doc["authorization"] = {"allow_destructive": False, "decision_ref": None, "boards": []}
-    doc["release"] = {"timeout_s": 120, "poll_s": 1, "endpoints": [], "device_paths": [],
-                      "lock_paths": [], "device_open_probe": layer == "l1.5", "accept_unreadable_holders": False}
-    # L23-3：L2 與 L3 都要求 explicit endpoint；預設值只是佔位字串，實際執行的測試以 override 帶合法路徑。
-    doc["endpoint"] = None if layer == "l1.5" else "explicit-endpoint-placeholder"
+    # IN-3：Linux 硬體層每塊板一個 by-id 路徑；測試只改 dut.boards 時跟著產生，另行指定 device_paths 者以指定值為準。
+    declared_boards = overrides.get("dut.boards", boards)
+    device_paths = ([hw_device_path(f"SN{index:04d}") for index in range(len(declared_boards))]
+                    if linux_hardware else [])
+    doc["release"] = {"timeout_s": 120, "poll_s": 1, "endpoints": [], "device_paths": device_paths,
+                      "lock_paths": [], "device_open_probe": layer == "l1.5" or linux_hardware,
+                      "accept_unreadable_holders": False}
+    # L23-3：L2 與 L3 都要求 explicit endpoint；Windows 的預設值只是佔位字串，實際執行的測試以 override 帶合法路徑。
+    if layer == "l1.5":
+        doc["endpoint"] = None
+    else:
+        doc["endpoint"] = LINUX_HW_ENDPOINT if linux_hardware else "explicit-endpoint-placeholder"
     doc["failure_retention"] = "on-demand" if layer == "l3" else None
     for dotted, value in overrides.items():
         _set_dotted(doc, dotted, value)
@@ -965,8 +983,9 @@ def write_ab_manifest(
 
 
 # ---------------------------------------------------------------- Linux 硬體層（L2／L3）的合法 manifest
-# T6-2 L2／L3 接線設計 §2.2 GT-2、§2.5 IN-1～IN-8。``write_ab_manifest`` 的預設值維持舊形狀，
-# 需要符合新規則的測試改用下面的 builder；板子、序號與路徑全是合成值，不對應任何實機。
+# T6-2 L2／L3 接線設計 §2.2 GT-2、§2.5 IN-1～IN-8。``write_ab_manifest`` 的 Linux L2／L3 預設只符合 loader
+# 檢查的 IN-1～IN-5；還需要板子對照與內嵌 router 的 CLI 時用下面的 builder。Windows 的預設維持舊形狀。
+# 板子、序號與路徑全是合成值，不對應任何實機。
 
 # 只是字串：硬體層的替身測試不建立、不連線這個路徑。
 LINUX_HW_ENDPOINT = "/tmp/sw-stage3-fake/side.sock"
@@ -980,6 +999,7 @@ LINUX_HW_BOARDS: tuple[dict[str, str], ...] = (
 ROUTER_REPO_PATH = "sw_core/assets/tools/minicom_router.sh"
 FAKE_ROUTER = "#!/bin/sh\n# 測試用 router 替身\nexit 0\n".encode("utf-8")
 _DOCKER_STUB_PATH = "tools/docker/stage3_stub.py"
+_DOCKER_STUB = "# tools/docker 測試替身\n".encode("utf-8")
 _HW_TEMPLATE_PATHS = {"l2": "regression/testbed.stage3.yaml", "l3": "realhw/config.stage3.json"}
 _HW_TOOL_TREES = {
     "l2": ("tools/stage3", "regression", "realhw"),
@@ -1041,7 +1061,7 @@ def write_linux_hardware_manifest(
         text = json.dumps(template, ensure_ascii=False, sort_keys=True)
     for rel, contents in (
         (ROUTER_REPO_PATH, router),
-        (_DOCKER_STUB_PATH, "# tools/docker 測試替身\n".encode("utf-8")),
+        (_DOCKER_STUB_PATH, _DOCKER_STUB),
         (template_path, text.encode("utf-8")),
     ):
         target = root / rel

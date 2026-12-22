@@ -4419,3 +4419,38 @@ def test_windows_hardware_rules_unchanged(tmp_path):
         assert loaded.release.device_open_probe is False
         _edit_manifest(path, lambda doc: doc.update(endpoint="tcp://127.0.0.1:48700"))
         assert _load(path).endpoint == "tcp://127.0.0.1:48700"
+
+
+@pytest.mark.parametrize("case", ["endpoint_control", "endpoint_surrogate", "path_dotdot", "path_double_slash",
+                                  "path_directory", "tree_as_file"])
+def test_linux_hardware_rules_cannot_be_sidestepped(tmp_path, case):
+    """IN-1、IN-3、IN-5 的繞過寫法：看起來在 by-id 下、或只凍結了單檔，都要拒收。"""
+    path = fakes.write_linux_hardware_manifest(tmp_path)
+    assert _load(path).layer == "l2"
+    second = fakes.hw_device_path(fakes.LINUX_HW_BOARDS[1]["serial"])
+    if case == "endpoint_surrogate":
+        # 寫檔工具不跳脫非 ASCII；直接放入 JSON 跳脫序列，載入後是無法編成 UTF-8 的字元。
+        text = path.read_text(encoding="utf-8")
+        assert text.count(json.dumps(fakes.LINUX_HW_ENDPOINT)) == 1
+        path.write_text(text.replace(json.dumps(fakes.LINUX_HW_ENDPOINT), '"/tmp/\\ud800.sock"'), encoding="utf-8")
+        assert _read_json(path)["endpoint"] == "/tmp/\ud800.sock"
+        with pytest.raises(HarnessError) as caught:
+            _load(path)
+        assert caught.value.code == "HARNESS_MANIFEST_INVALID"
+        return
+
+    def tree_as_file(doc: dict) -> None:
+        rel = "realhw/runner.py"
+        doc["tools"] = [item for item in doc["tools"] if item["path"] != "realhw"]
+        doc["tools"].append({"path": rel, "sha256": fakes.sha256_file(tmp_path / rel)})
+
+    mutate = {
+        "endpoint_control": lambda doc: doc.update(endpoint="/tmp/side\n.sock"),
+        "path_dotdot": lambda doc: doc["release"].update(
+            device_paths=["/dev/serial/by-id/../../ttyUSB0", second]),
+        "path_double_slash": lambda doc: doc["release"].update(
+            device_paths=[second.replace("by-id/", "by-id//"), second]),
+        "path_directory": lambda doc: doc["release"].update(device_paths=["/dev/serial/by-id/", second]),
+        "tree_as_file": tree_as_file,
+    }[case]
+    _rejects(path, mutate, case)
