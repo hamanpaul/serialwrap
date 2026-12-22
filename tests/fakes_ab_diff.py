@@ -10,14 +10,17 @@
 1. bridge run 沿用 P2 的
    ``<report-dir>/<case_id>/bridge/<run_index>/``。必要檔為
    ``manifest.json``（``schema_version: "l15-manifest.v1"``）、
-   ``comparison.json``（``schema_version: "comparison.v1"``）、
    ``bridge-manifest.json``、``wire.ndjson``、``cli.ndjson``、
-   ``daemon.log`` 及 ``wal/``。manifest 的 artifact 身分讀
+   ``daemon.log``、``wal/``，以及 adapter 寫入的 ``release-manifest.json``
+   副本（Stage 3 機制設計 r5 BR-R1）。``comparison.json``
+   （``schema_version: "comparison.v1"``）是否必要依處置與逐案報告而定，見
+   第 9 節。manifest 的 artifact 身分讀
    ``artifacts.cli.sha256``、``artifacts.daemon.implementation``、
    ``artifacts.daemon.sha256``、``artifacts.daemon.package_tree_sha256`` 及
-   ``artifacts.release_manifest_sha256``。Python daemon 必須有 package tree
-   SHA，``sha256`` 可為 null；Rust daemon 必須有 executable SHA，
-   ``package_tree_sha256`` 可為 null。未適用欄位不要求非空。daemon 的
+   ``artifacts.release_manifest_sha256``。``implementation`` 是 func-test 依
+   argv 自報的標籤，只要求非空，不拿它的值做判定；daemon 的 executable SHA 與
+   package tree SHA 至少一個合法即可，都不合法時兩個欄位都記缺（BR-I2）。實際
+   執行的 daemon 由 ``artifacts.deployed_content.daemon_live`` 核對（BR-I1）。
    ``tree_sha256`` 是 T7B 讀取視圖欄名，原始 manifest 位元組不改寫。
    manifest 與 comparison 的 ``case_id``／``run_id`` 必須一致，``case_id``
    必須與目錄名稱一致；目錄 ``run_index`` 是 A/B 配對依據。comparison 的
@@ -25,8 +28,10 @@
    ``PASS`` 或 ``FAIL``；``INSUFFICIENT_EVIDENCE`` 不能成為完整證據。
    P2 comparison schema 的 invariant 欄位實際叫 ``verdict``，T7B 以此讀取；
    若其他 runner 原始格式使用 ``result``，adapter 只在讀取視圖中映射，不產生
-   或偽造 ``comparison.json``。``cli.ndjson`` 每筆保留 argv、整數 rc、stdout；
-   第 i 筆以 rc 及 stdout JSON 進行比較。P2 manifest 必須宣告 ``wire``、
+   或偽造 ``comparison.json``。``cli.ndjson`` 每筆保留 argv、整數 rc、stdout 與
+   op 脈絡（``op_id``、``parent_op_id``、``op_kind``、``poll``、``cmd_ref``、
+   ``cmd_origin``、``argv_template``）；配對依 op 脈絡，不依列序（第 5 節）。
+   P2 manifest 必須宣告 ``wire``、
    ``control``、``correlation``、``dut_stderr``、``cli_log``、``wal_dir``；必要
    路徑分別對應實際檔案／目錄，檔案 SHA 必須與實際位元組相符。comparison 的
    ``integrity.wire_sha256`` 與 ``wire_sha256_expected`` 都必須等於實際
@@ -139,8 +144,9 @@
    核實的 FAIL 線索都保留在 ``unverified_failures``，且該側必須有對應的
    ``integrity_problems``、``integrity=false`` 與 ``ok=false``。資料欄位型別錯誤轉成該 run
    的完整性診斷並繼續掃描；只有呼叫端參數無效才回報 HarnessError。bridge 缺
-   ``manifest.json``、``comparison.json``、``bridge-manifest.json``、
-   ``wire.ndjson``、``cli.ndjson``、``daemon.log`` 或 ``wal/``，逐項使用
+   ``manifest.json``、``bridge-manifest.json``、``wire.ndjson``、
+   ``cli.ndjson``、``daemon.log``、``wal/`` 或依第 9 節必要的
+   ``comparison.json``，逐項使用
    ``missing source file: <relative_path>``；P2 manifest 宣告的任一檔案 SHA 不符
    使用 ``source hash mismatch: <relative_path>``。bridge comparison verdict 為
    ``INSUFFICIENT_EVIDENCE`` 時使用
@@ -173,7 +179,15 @@
    時，寫 tmp 的 BC 檔再走 ``ab_verdict.load_registered_changes``／``ab_verdict.case_changes``
    公開介面，不直接建構 ``CaseChanges``。
 
-5. CLI 呼叫以序號逐筆配對並比較 logical argv。移除 argv[0] 的 CLI 執行檔
+5. 非 bridge 的 CLI 呼叫以序號逐筆配對並比較 logical argv。bridge 依 op 脈絡配對
+   （Stage 3 機制設計 r5 BR-F2～F7、BR-N1）：宣告了 ``poll`` 的呼叫每個
+   ``(op_id, poll.key)`` 只留最後一筆，其餘依 ``op_id`` 與該 op 內的次序配對；argv
+   比的是代入前的 ``argv_template``。差異路徑為 ``op[<op_id>].call[<k>]…``、
+   ``op[<op_id>].poll[<key>]…``、``op[<op_id>].call_count``（每個 op 一筆）、
+   ``op[<op_id>].poll[<key>].presence``（``kind: "poll_presence"``）與
+   ``parallel[<parent>].outcome_multiset``（``kind: "outcome_multiset"``）。
+   以下的 argv 正規化用於非 bridge 的比較，以及兩種 runner 的命令前綴判斷。
+   移除 argv[0] 的 CLI 執行檔
    （Python parser 的 ``prog="serialwrap"`` 定義於 ``sw_core/cli.py:2148-2150``；
    Rust root spec 定義於 ``crates/sw-cli/src/cli_spec.rs:1893``），再只在 root
    parser 的子命令之前移除真正的實例路由選項：``--socket``（
@@ -204,7 +218,7 @@
    清單，移除 CLI 路徑與實例路由選項後仍須有 root 子命令位置參數；否則分別記
    ``missing required observation: cli_observations[<i>].argv (cli.ndjson#L<n>)``
    與 ``missing required observation: cli_observations[<i>].argv``。
-   剩餘每個參數值套用該側 instance root 替換為 ``<ROOT>``。命令不同時新增一筆
+   剩餘每個參數值套用該側 instance root 替換為 ``<ROOT>``。非 bridge 命令不同時新增一筆
    ``{kind: "argv", path:
    "call[<i>].argv", source_refs: {a, b}}`` 差異；呼叫數不同時，每一筆多出或
    缺少的呼叫各新增 ``{kind: "call_count", path: "call[<i>]",
@@ -255,13 +269,25 @@
    對應列與 CLI 原始檔 hash；A/B CLI SHA 不同時這些差異不得核實。同 case 其他未核實
    線索不會單獨降級差異。非 bridge 比較資料與引用一律取自原始
    ``source/cli-observations.ndjson`` 第 i 列；envelope 摘要只核對一致性。
-   ``call_count`` 只有兩側整份 CLI 觀測集合都已核實（檔案 hash 正確、列可解析且無截斷）
-   才能核實；缺少側的 ``source_refs`` 為 null，但仍需核對兩側 run／case 身分與 CLI SHA。
-   ``verdict`` 的 bridge 來源為 ``comparison.json``，依 manifest 與
+   ``call_count`` 與 ``poll_presence`` 只有兩側整份 CLI 觀測集合都已核實（檔案 hash 正確、
+   列可解析且無截斷，bridge 另須每列標記可信）才能核實；缺少側的 ``source_refs`` 為 null，但仍需
+   核對兩側 run／case 身分與 CLI SHA。``outcome_multiset`` 另須命令關聯成立，且 submit／status 列都有
+   可用的 JSON 回應。``verdict`` 的 bridge 來源為 ``comparison.json`` 或逐案報告的結果列（第 9 節）；
+   前者依 manifest 與
    comparison 的 case／run 身分及 artifact 身分核實；不要求 comparison 出現在 manifest
    evidence hash 清單中，但若有該檔的 hash 宣告則必須核對。非 bridge verdict 引用
    ``source/l1-results.json`` 的對應結果列，且只在該列已映射、原始檔 hash、run 與 case
    身分均核實時為 true。
+
+9. bridge 的 PASS／FAIL（Stage 3 機制設計 r5 DP-9、BR-A1、BR-A2）：每個 run 另讀
+   ``<case_id>/`` 下逐案報告中屬於該 run 的那一筆結果，「可核對」的條件只定義在
+   ``tools/stage3/functest_evidence.py``。
+
+   - 可核對的 FAIL：不論有沒有 ``comparison.json`` 都是該側的 FAIL；沒有比較檔時這對 run
+     不再比較呼叫，``source_ref`` 指向報告的結果列。
+   - 可核對的 PASS：FULL 案另須 ``comparison.json`` 為 PASS；VERDICT_ONLY 案另須
+     ``gate_eligible`` 為 true，比較檔可以不存在，存在時必須是 PASS。VERDICT_ONLY 案不比較呼叫。
+   - 其他情形記 ``bridge verdict evidence insufficient``，該側 ``integrity=false``。
 
 這份契約只規範 T7B loader／fixture 與後續 T5B adapter 的讀取介面。它不代表目前
 repo 已有非 bridge adapter，也不宣稱純資料 fixture 是產品執行證據。

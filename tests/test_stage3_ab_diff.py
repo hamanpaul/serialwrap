@@ -490,7 +490,7 @@ def test_rust_only_without_field_scope_keeps_differences_and_b_failure(tmp_path:
 
     # absolute_only 案的差異不再因 case_ids 而整案吸收（F-6）：每一筆差異都是未登記差異。
     case_differences = [item for item in result["differences"] if item["case"] == case_id]
-    assert [item["path"] for item in case_differences if item["kind"] == "value"] == ["call[0].result"]
+    assert [item["path"] for item in case_differences if item["kind"] == "value"] == ["op[s000-cli].call[0].result"]
     assert all(item["registered_change"] is None for item in case_differences), case_differences
     assert result.get("waivers_applied", {}) == {}
     if b_verdict == "FAIL":
@@ -1712,7 +1712,7 @@ def test_different_logical_commands_are_reported_even_when_output_matches(tmp_pa
     result = _diff(a_dir, b_dir, {case_id})
 
     difference = next(item for item in result["differences"] if item["kind"] == "argv")
-    assert difference["path"] == "call[0].argv"
+    assert difference["path"] == "op[s000-cli].call[0].argv"
     assert difference["source_refs"]["a"].startswith(f"{case_id}/bridge/1/cli.ndjson#L")
     assert difference["source_refs"]["b"].startswith(f"{case_id}/bridge/1/cli.ndjson#L")
 
@@ -1729,7 +1729,7 @@ def test_call_count_difference_has_one_entry_per_missing_call(tmp_path: Path):
     result = _diff(a_dir, b_dir, {case_id})
 
     count_differences = [item for item in result["differences"] if item["kind"] == "call_count"]
-    assert [item["path"] for item in count_differences] == ["call[1]", "call[2]"]
+    assert [item["path"] for item in count_differences] == ["op[s001-cli].call_count", "op[s002-cli].call_count"]
     assert all(item["source_refs"]["a"] is not None and item["source_refs"]["b"] is None
                for item in count_differences)
 
@@ -7345,3 +7345,129 @@ def test_bridge_outcome_multiset_after_ab_fields_mask(tmp_path: Path, case: str)
         "a": {fb.PARALLEL_OP: fb.multiset(*[fb.DONE] * 4)},
         "b": {fb.PARALLEL_OP: fb.multiset(fb.DONE, fb.DONE, fb.DONE, fb.TIMEOUT)},
     }
+
+
+# ---- 實作時補的反例：設計規則的邊界，紅燈表沒有列到
+
+
+def test_bridge_conflicting_tags_integrity_false(tmp_path: Path):
+    """BR-F2、BR-F4：同一輪詢呼叫點的標記互相矛盾（兩筆 ``final``、重複 ``attempt``、``final`` 之後還有嘗試），或同一
+    ``op_id`` 有兩個 parent → 該側證據不完整，不挑一筆當真。"""
+    op_id, key = "s000-wait_ready", "wait_ready"
+
+    def polls(*marks: tuple[int, bool]) -> list[dict]:
+        return [fb.row(op_id, _DPR2B_LIST, _dpr2b_sessions("READY"), poll=(key, attempt, final))
+                for attempt, final in marks]
+
+    def two_parents(second: str) -> list[dict]:
+        return [fb.row(op_id, _DPR2B_LIST, _dpr2b_sessions("READY"), parent=parent) for parent in ("s001-parallel", second)]
+
+    good = polls((0, False), (1, True))
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", good, good))
+    for name, reference, broken in (
+        ("two-finals", good, polls((0, True), (1, True))),
+        ("duplicate-attempt", good, polls((1, False), (1, True))),
+        ("final-not-last", good, polls((0, True), (1, False))),
+        ("two-parents", two_parents("s001-parallel"), two_parents("s002-parallel")),
+    ):
+        result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / name, reference, broken)
+        assert f"bridge cli row tag conflict: {op_id}" in result["integrity_problems"]["b"], name
+        assert result["integrity"] == {"a": True, "b": False}, (name, result["integrity_problems"])
+
+
+def _dpr2b_observed_twice(cmd_id: str, first, second) -> list[dict]:
+    """parallel 內一個被接受的 submit，之後在兩個不同的 op 各查一次狀態（依序回 ``first``、``second``）。"""
+    return [
+        fb.row("s000-cli", fb.submit_argv(1), {"ok": True, "cmd_id": cmd_id}, parent="s000-parallel"),
+        *[fb.row(op, fb.status_argv(cmd_id), reply, template=fb.status_argv("{c1.cmd_id}"))
+          for op, reply in (("s001-cli", first), ("s002-cli", second))],
+    ]
+
+
+def test_bridge_status_reply_without_status_is_compared_in_its_own_op(tmp_path: Path):
+    """BR-F7：回應缺 ``command.status`` 是查詢失敗，不是觀測。即使之後兩側都查到相同終態，差異仍要留在它自己的 op，
+    不得因為終態五欄移出逐 op 比較而消失。"""
+    done = fb.status_reply("cmd-1", "done")
+    outcome_keys = {path.partition(".")[2] for path in fb.DONE}
+    stripped = {**done, "command": {key: value for key, value in done["command"].items() if key not in outcome_keys}}
+    assert set(done["command"]) - set(stripped["command"]) == outcome_keys
+
+    _dpr2b_assert_same(_dpr2b_compare(
+        tmp_path / "same", _dpr2b_observed_twice("cmd-1", done, done), _dpr2b_observed_twice("cmd-1", done, done)))
+    _dpr2b_assert_only_ops(
+        _dpr2b_compare(tmp_path / "stripped", _dpr2b_observed_twice("cmd-1", done, done),
+                       _dpr2b_observed_twice("cmd-1", stripped, done)),
+        ["s001-cli"],
+    )
+
+
+def test_bridge_last_observation_follows_mono_start_ns(tmp_path: Path):
+    """BR-F7：「最後一筆」依 ``mono_start_ns``，不是檔案順序；有多筆可選卻缺這個值時不猜，該側證據不完整。"""
+    done, timeout = fb.status_reply("cmd-1", "done"), fb.status_reply("cmd-1", "timeout")
+    ordered = _dpr2b_observed_twice("cmd-1", timeout, done)
+    swapped = _dpr2b_observed_twice("cmd-1", timeout, done)
+    swapped[1]["mono_start_ns"], swapped[2]["mono_start_ns"] = 9_000_000, 8_000_000  # 先落盤的那筆其實較晚
+    compared = _dpr2b_compare(tmp_path / "swapped", ordered, swapped)
+    assert compared[0]["integrity"] == _DPR2B_CLEAN, compared[0]["integrity_problems"]
+    assert _n1b_paths(compared[0]) == ["parallel[s000-parallel].outcome_multiset"]
+    assert _dpr2b_outcomes(compared, _DPR2B_CASE) == {
+        "a": {"s000-parallel": [fb.DONE]}, "b": {"s000-parallel": [fb.TIMEOUT]}}
+
+    missing = _dpr2b_observed_twice("cmd-1", timeout, done)
+    missing[2]["mono_start_ns"] = None
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / "missing", ordered, missing)
+    assert "bridge command lineage unordered: cmd-1" in result["integrity_problems"]["b"]
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+
+
+def test_bridge_unusable_terminal_reply_is_not_a_verified_difference(tmp_path: Path):
+    """BR-F7：終態那次查詢沒有可用的 JSON 回應（空輸出）時，該側 integrity=false；由它推得的 multiset 差異不得核實，
+    否則 A 側壞掉的證據會被算成 B 的產品失敗。"""
+    done = fb.status_reply("cmd-1", "done")
+    rows = _dpr2b_observed_twice("cmd-1", done, done)[:2]
+    empty = [dict(item) for item in rows]
+    empty[1].update(stdout="", response={"ok": False, "error_code": "EMPTY_STDOUT", "rc": 1})
+    for side, other in (("a", "b"), ("b", "a")):
+        pair = {side: empty, other: rows}
+        result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / side, pair["a"], pair["b"])
+        assert result["integrity"] == {side: False, other: True}, result["integrity_problems"]
+        multisets = [item for item in result["differences"] if item["path"].endswith(".outcome_multiset")]
+        assert [item["verified"] for item in multisets] == [False], side
+        assert _n1b_combine(result)[0] == "INFRA_ERROR", side
+
+
+def test_bridge_broken_lineage_does_not_verify_terminal_fields(tmp_path: Path):
+    """BR-F7：一側命令關聯不成立時，分不出終態五欄的差異是不是 parallel 競態：照報，但不得核實；其他欄位照常核實。"""
+    def rows(state: str, stdout: str) -> list[dict]:
+        reply = fb.status_reply("cmd-1", state)
+        reply["command"]["stdout"] = stdout
+        return _dpr2b_observed_twice("cmd-1", reply, reply)[:2]
+
+    for name, stdout, verified in (("terminal-only", "probe\n", [False]), ("stdout", "other\n", [True])):
+        broken = rows("timeout", stdout)
+        broken[1]["cmd_ref"] = "cmd-ghost"
+        result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / name, rows("done", "probe\n"), broken)
+        assert "bridge command lineage orphan: s001-cli" in result["integrity_problems"]["b"]
+        values = [item for item in result["differences"] if item["kind"] == "value"]
+        assert [item["verified"] for item in values] == verified, (name, values)
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "other_run"])
+def test_bridge_verifiable_fail_not_overturned_by_comparison(tmp_path: Path, damage: str):
+    """BR-A1、DP-9：報告是可核對的 FAIL 時，壞掉或屬於別的 run 的比較檔不得把它降成證據不足。"""
+    packs = fb.packs(tmp_path)
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    fb.write_case(a_dir, _DPR2B_CASE, packs["a"], _dpr2b_plain_rows())
+    run_dir = fb.write_case(b_dir, _DPR2B_CASE, packs["b"], _dpr2b_plain_rows(), verdict="FAIL")
+    if damage == "corrupt":
+        (run_dir / "comparison.json").write_text("{", encoding="utf-8")
+    else:
+        comparison = fakes.read_json(run_dir / "comparison.json")
+        comparison["run_id"] = "other-run"
+        fakes.write_json(run_dir / "comparison.json", comparison)
+
+    result = _n1b_diff(a_dir, b_dir, {_DPR2B_CASE})
+
+    assert [(item["side"], item["case"]) for item in result["product_failures"]] == [("b", _DPR2B_CASE)]
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+    assert _n1b_combine(result, b_status="FAIL")[0] == "FAIL"

@@ -145,7 +145,7 @@ def _env_run(env: fs.AbEnv, label: str, round: int = 1, probe: Any = None) -> tu
 
 
 def _drive_fake(env: fs.AbEnv, label: str) -> Path:
-    """以 adapter 預期的 argv 直接驅動替身（不經被測模組），並模擬 root 報告逐案保存。"""
+    """以 adapter 預期的 argv 直接驅動替身（不經被測模組），並模擬 root 報告逐案保存與逐 run 的 release manifest 副本。"""
     inst = env.instance(label)
     m = env.m
     for case_id in m.case_ids:
@@ -158,6 +158,9 @@ def _drive_fake(env: fs.AbEnv, label: str) -> Path:
         call_env[fs.CONTEXT_ENV] = str((m.repo_root / m.candidate_context.path).resolve())
         env.runner(argv, env=call_env, timeout=60)
         (inst.report_dir / "func-test-report.json").replace(inst.report_dir / case_id / "func-test-report.json")
+        release_manifest = Path(env.side(label).bundle_dir) / "release-manifest.json"
+        for run_manifest in (inst.report_dir / case_id / "bridge").glob("*/manifest.json"):
+            shutil.copyfile(release_manifest, run_manifest.parent / release_manifest.name)
     return inst.report_dir
 
 

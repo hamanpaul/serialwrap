@@ -1223,16 +1223,18 @@ def test_t7b_rust_only_unscoped_difference_fails_even_when_absolute_passes(tmp_p
     passing_diff, failing_diff, registered = _bc06_diffs(tmp_path, bc_path)
 
     difference = next(item for item in passing_diff["differences"] if item["case"] == _BC06_CASE)
-    assert (difference["kind"], difference["path"], difference["registered_change"]) == ("value", "call[0].state", None)
+    assert (difference["kind"], difference["path"], difference["registered_change"]) == (
+        "value", "op[s000-cli].call[0].state", None)
     assert passing_diff.get("waivers_applied", {}) == {}
     verdict, _reason, notes = ab_verdict.combine(
         "l1.5", a_status="PASS", b_status="PASS", diff=passing_diff, registered=registered
     )
     assert verdict == "FAIL"
-    assert f"unregistered difference: {_BC06_CASE} call[0].state" in notes
+    assert f"unregistered difference: {_BC06_CASE} op[s000-cli].call[0].state" in notes
 
     assert all(item["registered_change"] is None for item in failing_diff["differences"] if item["case"] == _BC06_CASE)
-    assert any(item["case"] == _BC06_CASE and item["path"] == "call[0].state" for item in failing_diff["differences"])
+    assert any(item["case"] == _BC06_CASE and item["path"] == "op[s000-cli].call[0].state"
+               for item in failing_diff["differences"])
     assert any(item["case"] == _BC06_CASE and item["side"] == "b" for item in failing_diff["product_failures"])
     assert ab_verdict.combine(
         "l1.5", a_status="PASS", b_status="FAIL", diff=failing_diff, registered=registered
