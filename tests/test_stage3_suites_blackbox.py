@@ -2124,8 +2124,12 @@ def test_source_commit_build_identity_uses_build_dir(make_ctx, tmp_path):
     ctx.bb.set(BB, side="B", daemon_rows=(row(build),), source_builds=(record,))
     inst, result = _pass(ctx, "B")
     assert ctx.calls_for(BB)[-1]["env"].get(fb.SOURCE_BUILD_LOG_ENV), "建置紀錄的路徑由 adapter 指定"
-    assert _json(ctx.run_dir(inst, BB) / "source" / "source-build.json") == {
+    run = ctx.run_dir(inst, BB)
+    assert _json(run / "source" / "source-build.json") == {
         "schema_version": "stage3-source-build.v1", "bundles": [record]}
+    # 比較器只採信列在 envelope ``source_files`` 且 SHA 相符的建置紀錄（DP-12）。
+    listed = {item["path"]: item["sha256"] for item in _json(run / "runner-observation.json")["source_files"]}
+    assert listed.get("source/source-build.json") == _sha256((run / "source" / "source-build.json").read_bytes())
     assert ctx.verify("B", result) == []
 
     ctx.bb.set(BB, side="B", daemon_rows=(row(other),), source_builds=(record,))

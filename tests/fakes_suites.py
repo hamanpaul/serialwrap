@@ -713,7 +713,9 @@ class FunctestFake:
         if deployed is not None:
             if behavior.daemon_live is not AUTO:
                 deployed["daemon_live"] = json.loads(json.dumps(list(behavior.daemon_live)))
-            elif behavior.deployed is AUTO and deployed.get("daemon_live") == []:
+            elif ((behavior.deployed is AUTO or isinstance(behavior.deployed, Path))
+                    and deployed.get("daemon_live") == []):
+                # 旁載安裝（Path）只改變部署樹的量測；行程量測仍是本側 bundle 的 daemon。
                 deployed["daemon_live"] = _live_rows(cli_path)
             artifacts["deployed_content"] = deployed
         manifest["artifacts"] = artifacts
