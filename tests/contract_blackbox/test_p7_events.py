@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from bb_faketarget import FakeTarget
-from bb_harness import is_rust, python_baseline_interpreter, run_cli
+from bb_harness import daemon_is_rust, python_baseline_interpreter, run_cli
 from bb_p7 import wait_state
 from rpc_meta import rpc_body
 
@@ -201,7 +201,7 @@ def test_handler_no_inherited_fds(p7, tmp_path):
 
 
 def test_redos_rejected_no_re2(p7, tmp_path):
-    if not is_rust():
+    if not daemon_is_rust():
         probe = subprocess.run(python_baseline_interpreter() + ["-c", "import re2"], capture_output=True)
         if probe.returncode == 0:
             pytest.skip("baseline_variant_re2")

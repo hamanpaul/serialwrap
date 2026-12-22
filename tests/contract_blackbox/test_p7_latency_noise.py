@@ -30,6 +30,7 @@ from pathlib import Path
 import pytest
 
 from bb_faketarget import FakeTarget
+from bb_harness import daemon_is_rust
 from bb_p7 import P7Rig, _session_row, wait_state
 
 try:
@@ -585,7 +586,7 @@ def test_login_with_delay_and_noise(p7, tmp_path):
         commands={"overrides": {"sh": {"response": "\r\n# "}}},
     )
     p7.start("bcm", [tgt], timeout_s=60)  # OD-81：逾時與否依主機排程，語意由 DF-27 確定性案例驗證。
-    is_rust = ab_env.AB_ENV.get("SERIALWRAP_AB_LABEL", "").startswith("rust")
+    rust_daemon = daemon_is_rust()
     # 此為觀察終態的測試上限；profile 的 timeout_s=60 與 OD-81 判定維持不變。
     t0 = time.monotonic()
     deadline = t0 + 300.0
@@ -614,7 +615,7 @@ def test_login_with_delay_and_noise(p7, tmp_path):
             history.append((round(poll_t0 - t0, 2), round(poll_s, 2), *key))
             last_key = key
         python_timeout = (
-            not is_rust
+            not rust_daemon
             and s is not None
             and s.get("state") == "DETACHED"
             and s.get("last_error") == "POST_LOGIN_CMD_TIMEOUT"
@@ -634,7 +635,7 @@ def test_login_with_delay_and_noise(p7, tmp_path):
     # 通過時也留下走的是 READY 還是逾時路徑（pytest 只在失敗或 -rP／junit 時顯示）。
     print("login_delay_noise_diag", diag)
     assert s is not None, f"期限內完全取不到 session 列：{diag}"
-    if not is_rust:
+    if not rust_daemon:
         # 擁有者裁決（2026-11-21）：Python 輪只觀察。Python 0.4.x 是凍結的基線，雜訊每 50 ms 一行、prompt 取樣也是
         # 50 ms，prompt 停在緩衝尾端的時間不足一個取樣週期，登入 FSM 會回 *_PROMPT_TIMEOUT 並在約 3 秒後自動重探
         # （sw_core/session_manager.py 的 _is_reprobe_prompt_error），可能重探到期限仍未收斂（PR 278 第 1、4、7、10 輪
