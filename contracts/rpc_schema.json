@@ -807,12 +807,53 @@
         "partial",
         "expect_reboot"
       ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "pending_human"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "detail"
+            ],
+            "properties": {
+              "detail": {
+                "$ref": "#/$defs/PendingHumanDetail"
+              }
+            }
+          }
+        }
+      ],
       "additionalProperties": false,
       "x-runtime-appended-fields": {
         "command.get": [
           "source_class"
         ]
       }
+    },
+    "PendingHumanDetail": {
+      "type": "object",
+      "required": [
+        "reason",
+        "idle_s",
+        "recommended_action"
+      ],
+      "properties": {
+        "reason": {
+          "const": "human_line_stuck"
+        },
+        "recommended_action": {
+          "const": "resolve_human_line"
+        }
+      },
+      "x-note": "issue 364（BC-27）：status=pending_human 時 detail 的必要內容；與 CommandRecord.properties.detail 的形狀一起套用"
     },
     "WalRecord": {
       "type": "object",
@@ -1732,6 +1773,37 @@
           "status",
           "session_id",
           "source_class"
+        ],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "pending_human"
+                }
+              },
+              "required": [
+                "status"
+              ]
+            },
+            "then": {
+              "required": [
+                "detail"
+              ],
+              "properties": {
+                "detail": {
+                  "$ref": "#/$defs/PendingHumanDetail"
+                }
+              }
+            },
+            "else": {
+              "not": {
+                "required": [
+                  "detail"
+                ]
+              }
+            }
+          }
         ],
         "errors": [
           "INVALID_COMPLETION_REGEX",
