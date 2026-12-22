@@ -110,6 +110,10 @@ struct ActorDispatchGateState {
     last_human_tx_mono: Option<Mono>,
     /// issue 264（BC-27）：`human_raw_line_open`（半行）的輔助欄位，閘門與 BC-22 共用同一個半行狀態。
     half_line: HalfLineAux,
+    /// issue 264：進行中的 raw human TX 在 OS submit 之前的脈絡；寫入結果回報後清除。
+    raw_human_submit: Option<RawHumanSubmit>,
+    /// issue 264：已套用到半行的 raw human TX 次數；用來判斷 lease TX 送出後 human 是否又送了位元組。
+    raw_human_tx_seq: u64,
     /// 測試用（issue 264 H7）：閘門忽略半行（human 行照常），`human_raw_line_open` 保留給 BC-22。
     #[cfg(feature = "test-fakes")]
     half_line_gate_ignored_for_test: bool,
@@ -136,8 +140,8 @@ struct HalfLineAux {
     ctrl_c: Option<(u64, u64)>,
     /// `ctrl_c` 邊界之後已確認不含 prompt 候選的完整行終點（續掃起點）。
     ctrl_c_scan: Option<u64>,
-    /// H3(d)：在途 human 行全部結案時的 prompt RX 發布時刻；滿 [`HALF_LINE_SETTLE_NS`] 後判定。
-    settle_from: Option<Mono>,
+    /// H3(d)：讓在途 human 行全部結案的 prompt；自其發布時刻起滿 [`HALF_LINE_SETTLE_NS`] 後判定。
+    settled: Option<SettledPrompt>,
     /// H3(d)：最近一次判定為「半行仍在途」的判定時刻（原期限落在判定期間者延到此時）。
     settled_at: Option<Mono>,
     /// 已套用到半行狀態的 human TX 作業與位元組數（TX 結束時不重複套用）。
@@ -146,6 +150,49 @@ struct HalfLineAux {
 
 /// issue 264 H3(d)：human 行結案後判定半行的等待時間（常數，不可設定）。
 pub const HALF_LINE_SETTLE_NS: Mono = 200_000_000;
+
+/// issue 264 H3(d)：讓在途 human 行全部結案的 prompt 候選。200 ms 的判定只看它之後的 RX，不再拿 profile 的 prompt
+/// regex 比對整個尾行（有行尾錨點的 regex 認不得「prompt 加上重新顯示的半行」）。
+#[derive(Clone, Debug)]
+struct SettledPrompt {
+    epoch: u64,
+    /// prompt 字面在 RX 串流中的結束位置（絕對字元偏移）。
+    end: u64,
+    /// prompt 字面顯示在畫面上的文字（見 [`displayed_line`]）。
+    literal: String,
+    /// 該 prompt 的 RX 發布時刻。
+    published_at: Mono,
+    /// 期滿後第一次追加 RX 之前先算好的判定（prompt 之後是否重新顯示了文字）：判定可以延到下一次需要閘門狀態時
+    /// 才取用，但結果只能依期滿當下的 RX。
+    redisplayed: Option<bool>,
+}
+
+impl SettledPrompt {
+    fn due(&self) -> Mono {
+        self.published_at.saturating_add(HALF_LINE_SETTLE_NS)
+    }
+}
+
+/// issue 264：raw human TX 在 OS submit 之前的脈絡。「UART 已接受」與「寫入結果回報」之間可能已有 RX 發布，半行在回報
+/// 時必須以送出當下的狀態套用，不能看回報當下（那時在途 human 行可能已經結案）。human 行的開行與邊界不受影響
+/// （issue 364：以 submit 返回後的位置為準，submit 期間到達的 prompt 可能早於 Enter，不得拿來結案）。
+#[derive(Clone, Debug)]
+struct RawHumanSubmit {
+    op_id: u64,
+    /// 送出前的 RX 邊界（epoch、絕對字元偏移）；送出期間沒有 RX 時等於送出後的邊界。
+    boundary: (u64, u64),
+    /// 送出當下有 human 行在途（或同一筆 TX 較早的位元組已開行）。
+    lines_in_flight: bool,
+    /// 送出之後、回報之前讓在途 human 行全部結案的 prompt。
+    closed: Option<SettledPrompt>,
+}
+
+/// issue 264 H4：interactive_send 送出當下的半行脈絡（見 [`RxShared::lease_tx_submit`]）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LeaseTxSubmit {
+    boundary: (u64, u64),
+    raw_human_tx_seq: u64,
+}
 
 /// issue 364：單一 human TX 作業的開行記帳。
 #[derive(Clone, Copy, Debug)]
@@ -1162,21 +1209,12 @@ impl RxShared {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let settle_due = human
-            .half_line
-            .settle_from
-            .map(|from| from.saturating_add(HALF_LINE_SETTLE_NS));
-        if settle_due.is_some_and(|due| now >= due) {
-            let prompt_regex = self.actor_dispatch_gate.prompt_regex();
-            let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if judge_half_line_settle_locked(&mut human, &window, prompt_regex.as_deref()) {
-                window.revision = window.revision.saturating_add(1);
-                drop(window);
-                drop(human);
-                self.wake_all();
-                return self.human_line_snapshot(now);
-            }
+        if self.judge_half_line_if_due(&mut human, now) {
+            drop(human);
+            self.wake_all();
+            return self.human_line_snapshot(now);
         }
+        let settle_due = human.half_line.settled.as_ref().map(SettledPrompt::due);
         #[cfg(feature = "test-fakes")]
         let gate_ignored = human.half_line_gate_ignored_for_test;
         #[cfg(not(feature = "test-fakes"))]
@@ -1255,44 +1293,115 @@ impl RxShared {
         }
     }
 
-    /// issue 264 H4：interactive_send（`TxClass::LeaseOwner`）送出前的 RX 邊界（Ctrl-C 之後的 prompt 候選由此起算）。
-    pub(crate) fn lease_tx_boundary(&self, writer_epoch: u64) -> (u64, u64) {
+    /// issue 264 H4：interactive_send（`TxClass::LeaseOwner`）送出前的半行脈絡：RX 邊界（Ctrl-C 之後的 prompt 候選由此
+    /// 起算）與 human 位元組的次序。沒有半行在途時為 `None`，之後不必處理。
+    pub(crate) fn lease_tx_submit(&self, writer_epoch: u64) -> Option<LeaseTxSubmit> {
         let human = self
             .actor_dispatch_gate
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        human_boundary_after_submit(self, &human, writer_epoch)
+        human.human_raw_line_open.then(|| LeaseTxSubmit {
+            boundary: human_boundary_after_submit(self, &human, writer_epoch),
+            raw_human_tx_seq: human.raw_human_tx_seq,
+        })
     }
 
     /// issue 264 H4：interactive_send 被接受的位元組只清不開：含 CR、LF 或 Ctrl-U 立即結束半行；含 Ctrl-C 時
-    /// 等 `boundary` 之後的 prompt 候選（H3(c)）。不開 human 行、不開半行、不更新最後一次 human TX。
-    /// 寫入結果不明的位元組不採用（保守維持半行）。
-    pub(crate) fn finish_lease_tx(&self, accepted: &[u8], boundary: Option<(u64, u64)>) {
-        if accepted.is_empty() {
+    /// 等送出前邊界之後的 prompt 候選（H3(c)），回報前已發布者立即採用。不開 human 行、不開半行、不更新最後一次
+    /// human TX。寫入結果不明的位元組不採用（保守維持半行）。送出之後連線世代已變，或 human 又送了位元組時，目前的
+    /// 半行與這筆 TX 無關，不處理。
+    pub(crate) fn finish_lease_tx(&self, accepted: &[u8], submit: Option<LeaseTxSubmit>) {
+        let Some(submit) = submit.filter(|_| !accepted.is_empty()) else {
             return;
-        }
+        };
         let mut human = self
             .actor_dispatch_gate
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !human.human_raw_line_open {
+        if !human.human_raw_line_open
+            || human.raw_human_tx_seq != submit.raw_human_tx_seq
+            || human
+                .active_rx_epoch
+                .is_some_and(|epoch| epoch != submit.boundary.0)
+        {
             return;
         }
         if accepted.iter().any(|byte| is_half_line_clear_byte(*byte)) {
             end_half_line_locked(&mut human);
-        } else if let Some(boundary) = boundary.filter(|_| accepted.contains(&CTRL_C)) {
-            human.half_line.ctrl_c = Some(boundary);
+        } else if accepted.contains(&CTRL_C) {
+            human.half_line.ctrl_c = Some(submit.boundary);
             human.half_line.ctrl_c_scan = None;
         } else {
             return;
         }
-        let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        self.resettle_after_tx_report(human);
+    }
+
+    /// issue 264：寫入結果回報時的補判，三條回報路徑共用（[`Self::observe_tx_submit`]、[`Self::finish_human_raw_tx`]、
+    /// [`Self::finish_lease_tx`]）。
+    ///
+    /// UART 接受位元組之後、結果回報之前發布的 RX，結算時還不知道有這筆 TX；在此以現行連線的視窗補做同一套結算，
+    /// 不等下一批 RX。在途 human 行同樣補看（結果不明的 Enter 到回報時才開行，邊界卻在更早的位置）；此時不知道 prompt
+    /// 的確切發布時刻，以最近一次 RX 的時刻代替，只會多等、不會提早。200 ms 的判定由下一次取用閘門狀態時處理。
+    ///
+    /// 鎖序為 gate state → prompt regex → RX window，呼叫端不得持有 RX window；結束時釋放 gate state 並喚醒等待者。
+    fn resettle_after_tx_report(&self, mut human: MutexGuard<'_, ActorDispatchGateState>) {
+        let prompt_regex = self.actor_dispatch_gate.prompt_regex();
+        let active_rx = human.active_rx.as_ref().and_then(Weak::upgrade);
+        let mut window = active_rx
+            .as_deref()
+            .unwrap_or(self)
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let prompt = prompt_regex.as_deref();
+        let epoch = human.active_rx_epoch.unwrap_or(window.watermark.0);
+        settle_human_lines_locked(&mut human, &window, prompt, epoch, window.last_rx_mono);
+        settle_half_line_ctrl_c_locked(&mut human, &window, prompt, epoch);
         window.revision = window.revision.saturating_add(1);
         drop(window);
         drop(human);
         self.wake_all();
+        if let Some(active_rx) = active_rx {
+            if !std::ptr::eq(Arc::as_ptr(&active_rx), self) {
+                active_rx.wake_all();
+            }
+        }
+    }
+
+    /// issue 264 H3(d)：滿 200 ms 時判定：prompt 之後重新顯示了文字時半行仍在途（之後只由 H3(a)(b)(c)(e) 結束），
+    /// 否則半行結束。沒有到期的判定時不取 RX window。回傳狀態是否改變。
+    fn judge_half_line_if_due(&self, human: &mut ActorDispatchGateState, now: Mono) -> bool {
+        if !human.human_raw_line_open || human.human_lines > 0 {
+            return false;
+        }
+        let Some(settled) = human
+            .half_line
+            .settled
+            .take_if(|settled| now >= settled.due())
+        else {
+            return false;
+        };
+        let active_rx = human.active_rx.as_ref().and_then(Weak::upgrade);
+        let mut window = active_rx
+            .as_deref()
+            .unwrap_or(self)
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if settled
+            .redisplayed
+            .unwrap_or_else(|| half_line_redisplayed(&window, &settled))
+        {
+            human.half_line.program_input = false;
+            human.half_line.settled_at = Some(settled.due());
+        } else {
+            end_half_line_locked(human);
+        }
+        window.revision = window.revision.saturating_add(1);
+        true
     }
 
     #[cfg(feature = "test-fakes")]
@@ -3670,6 +3779,7 @@ impl RxShared {
         }
         window.revision = window.revision.saturating_add(1);
         if !window_data.is_empty() {
+            freeze_due_half_line_judgement_locked(&mut human, &window, now);
             let decoded = decode_utf8_replace(window_data);
             let start_offset = window
                 .trimmed
@@ -3700,16 +3810,8 @@ impl RxShared {
             }
         }
         if !window_data.is_empty() {
-            let lines_before = human.human_lines;
-            settle_human_lines_locked(&mut human, &window, prompt_regex.as_deref(), epoch);
-            settle_half_line_locked(
-                &mut human,
-                &window,
-                prompt_regex.as_deref(),
-                epoch,
-                now,
-                lines_before,
-            );
+            settle_human_lines_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
+            settle_half_line_ctrl_c_locked(&mut human, &window, prompt_regex.as_deref(), epoch);
             settle_pending_human_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
         }
         drop(window);
@@ -3952,7 +4054,8 @@ impl RxShared {
             .saturating_add(window.text.chars().count() as u64);
         record_human_tx_locked(&mut human, rx_offset, epoch, event_mono);
         if !payload.is_empty() {
-            apply_half_line_bytes_locked(&mut human, payload, None, (epoch, rx_offset));
+            let submit = raw_human_submit_locked(&human, None, (epoch, rx_offset));
+            apply_half_line_bytes_locked(&mut human, payload, None, &submit);
         }
         push_human_state_event(&mut human, event_mono, HumanStateEventKind::TxRegistered);
         window.revision = window.revision.saturating_add(1);
@@ -3978,12 +4081,22 @@ impl RxShared {
         // 此處先發布 submit-pending，隨即釋放鎖再呼叫 OS。human guard／submit-pending 使交錯 RX
         // 不能在 write 結果確定前清除 pending；OS write 可能等待 RX reader，因此不可跨 write closure
         // 持有 gate 或 RX mutex。
+        // issue 264：raw human 位元組另記下送出當下的 RX 邊界與在途 human 行，供寫入結果回報時套用。
+        let raw_human_line = human_line.filter(|_| matches!(human_payload, Some((_, true, _))));
         let candidate_boundary = {
-            let human = self
+            let mut human = self
                 .actor_dispatch_gate
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            if let Some(line) = raw_human_line {
+                human.raw_human_submit = Some(RawHumanSubmit {
+                    op_id: line.op_id,
+                    boundary: human_boundary_after_submit(self, &human, writer_epoch),
+                    lines_in_flight: human.human_lines > 0,
+                    closed: None,
+                });
+            }
             let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             let mut boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
                 command_boundary(&human, &window)
@@ -4023,6 +4136,10 @@ impl RxShared {
                 .unwrap_or_else(|error| error.into_inner());
             let human_boundary = human_payload
                 .map(|_| human_boundary_after_submit(self, &human, writer_epoch));
+            if raw_human_line.is_some() {
+                // 前一個半行的 200 ms 判定若已期滿，先判定再套用新的位元組。
+                self.judge_half_line_if_due(&mut human, clock.mono_ns());
+            }
             {
                 let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
                 let event_mono = clock.mono_ns();
@@ -4057,11 +4174,13 @@ impl RxShared {
                                 );
                             }
                             if raw_input {
+                                let submit =
+                                    raw_human_submit_locked(&human, human_line, (epoch, rx_offset));
                                 apply_half_line_bytes_locked(
                                     &mut human,
                                     &payload[start..end],
                                     human_line.and_then(|line| line.client_id),
-                                    (epoch, rx_offset),
+                                    &submit,
                                 );
                                 if let Some(line) = human_line {
                                     human.half_line.observed = Some((line.op_id, end));
@@ -4094,10 +4213,23 @@ impl RxShared {
                                 &payload[start..],
                                 (epoch, rx_offset),
                             );
+                            // 同一筆 TX 自己開了行：其後的位元組是給該行所啟動程式的輸入。
+                            let in_flight = human.human_lines > 0;
+                            if let Some(submit) = human
+                                .raw_human_submit
+                                .as_mut()
+                                .filter(|submit| submit.op_id == line.op_id)
+                            {
+                                submit.lines_in_flight |= in_flight;
+                            }
                         }
                     }
                     _ => {}
                 }
+            }
+            if raw_human_line.is_some() {
+                // 補判在狀態事件之後：BC-22 的事件紀錄保留這筆 TX 登記當下的半行狀態。
+                self.resettle_after_tx_report(human);
             }
         }
 
@@ -4119,6 +4251,10 @@ impl RxShared {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let reported = (
+            human.human_tx_epoch.unwrap_or(window.watermark.0),
+            human.last_human_tx_rx_offset,
+        );
         if unknown {
             if let Some(line) = human_line {
                 // R1：寫入結果不明視同已接受（fail closed）；尚未計入的 payload 終止符全部計入。
@@ -4127,11 +4263,7 @@ impl RxShared {
                     .filter(|job| job.op_id == line.op_id)
                     .map_or(0, |job| job.counted)
                     .min(payload.len());
-                let boundary = (
-                    human.human_tx_epoch.unwrap_or(window.watermark.0),
-                    human.last_human_tx_rx_offset,
-                );
-                note_human_line_bytes_locked(&mut human, line, &payload[counted..], boundary);
+                note_human_line_bytes_locked(&mut human, line, &payload[counted..], reported);
             }
             open_half_line_unknown_locked(&mut human, human_line.and_then(|line| line.client_id));
         } else {
@@ -4147,15 +4279,12 @@ impl RxShared {
                 .map_or(0, |(_, count)| count)
                 .min(accepted);
             if accepted > observed {
-                let boundary = (
-                    human.human_tx_epoch.unwrap_or(window.watermark.0),
-                    human.last_human_tx_rx_offset,
-                );
+                let submit = raw_human_submit_locked(&human, human_line, reported);
                 apply_half_line_bytes_locked(
                     &mut human,
                     &payload[observed..accepted],
                     human_line.and_then(|line| line.client_id),
-                    boundary,
+                    &submit,
                 );
                 if let Some(line) = human_line {
                     human.half_line.observed = Some((line.op_id, accepted));
@@ -4168,10 +4297,15 @@ impl RxShared {
                 event.state = state;
             }
         }
+        if human.raw_human_submit.as_ref().map(|submit| submit.op_id)
+            == human_line.map(|line| line.op_id)
+        {
+            human.raw_human_submit = None;
+        }
         window.revision = window.revision.saturating_add(1);
         drop(window);
-        drop(human);
-        self.wake_all();
+        // 補判在狀態事件之後，理由同 `observe_tx_submit`。
+        self.resettle_after_tx_report(human);
     }
 
     /// agent 命令確實送到換行時，該換行已結束由 human 開啟的板端半行。
@@ -5934,11 +6068,15 @@ fn scan_prompt_candidates(
 }
 
 /// issue 364 R2：RX 發布時依序以 prompt 候選關閉在途 human 行；同一候選不重複關閉。
+///
+/// issue 264 H3(d)：最後一條結案、而目前的半行（或正在送出的 raw human 位元組）是給執行中程式的輸入時，記下採用的
+/// prompt 與發布時刻 `published_at`，200 ms 的判定由此起算。
 fn settle_human_lines_locked(
     human: &mut ActorDispatchGateState,
     window: &RxWindow,
     prompt: Option<&PyRegex>,
     epoch: u64,
+    published_at: Mono,
 ) {
     if human.human_lines == 0 {
         return;
@@ -5960,6 +6098,22 @@ fn settle_human_lines_locked(
     );
     human.human_lines = human.human_lines.saturating_sub(scan.adopted.len());
     if human.human_lines == 0 {
+        let half_line = human.human_raw_line_open && human.half_line.program_input;
+        let submitting = human
+            .raw_human_submit
+            .as_ref()
+            .is_some_and(|submit| submit.lines_in_flight && submit.boundary.0 == epoch);
+        if half_line || submitting {
+            let settled = scan.adopted.last().and_then(|segment_start| {
+                settled_prompt(window, *segment_start, prompt, epoch, published_at)
+            });
+            if let Some(submit) = human.raw_human_submit.as_mut().filter(|_| submitting) {
+                submit.closed = settled.clone();
+            }
+            if half_line {
+                human.half_line.settled = settled;
+            }
+        }
         human.human_line_boundary = None;
         human.human_line_scan = None;
         human.human_line_adopted.clear();
@@ -6062,24 +6216,46 @@ fn open_half_line_unknown_locked(human: &mut ActorDispatchGateState, client_id: 
     human.half_line.program_input = false;
     human.half_line.ctrl_c = None;
     human.half_line.ctrl_c_scan = None;
-    human.half_line.settle_from = None;
+    human.half_line.settled = None;
+}
+
+/// issue 264：raw human TX 回報時使用的送出前脈絡。查無同一筆作業的紀錄，或送出之後連線世代已變時，退回回報當下的
+/// 邊界與狀態（舊世代的候選不得採用）。
+fn raw_human_submit_locked(
+    human: &ActorDispatchGateState,
+    line: Option<HumanLineTx<'_>>,
+    reported: (u64, u64),
+) -> RawHumanSubmit {
+    let op_id = line.map_or(0, |line| line.op_id);
+    human
+        .raw_human_submit
+        .as_ref()
+        .filter(|submit| line.is_some() && submit.op_id == op_id && submit.boundary.0 == reported.0)
+        .cloned()
+        .unwrap_or(RawHumanSubmit {
+            op_id,
+            boundary: reported,
+            lines_in_flight: human.human_lines > 0,
+            closed: None,
+        })
 }
 
 /// issue 264 H1／H3：套用一段被 UART 接受的 raw human（owner console 或回放）位元組。
 ///
 /// 最後一個清行位元組之後沒有其他位元組時半行結束（H3(a)(b)）；否則半行在途：本段含清行位元組或原本沒有半行時
-/// 是新的半行（記下開啟的 client），human 又送出位元組時取消 200 ms 的判定等待（H3(d)）；本段以 Ctrl-C 結尾時
-/// 等 `boundary` 之後的 prompt 候選，其他結尾使先前的 Ctrl-C 作廢（H3(c)）；送出時已有 human 行在途者視為給執行中
-/// 程式的輸入（H3(d)）。須在 human 行記帳之後呼叫。
+/// 是新的半行（記下開啟的 client），human 又送出位元組時取消先前的 200 ms 判定等待（H3(d)）；本段以 Ctrl-C 結尾時
+/// 等送出前邊界之後的 prompt 候選，其他結尾使先前的 Ctrl-C 作廢（H3(c)）；送出當下已有 human 行在途者視為給執行中
+/// 程式的輸入，若那些行在回報之前已經結案，就從結案的 prompt 起算 200 ms（H3(d)）。須在 human 行記帳之後呼叫。
 fn apply_half_line_bytes_locked(
     human: &mut ActorDispatchGateState,
     bytes: &[u8],
     client_id: Option<&str>,
-    boundary: (u64, u64),
+    submit: &RawHumanSubmit,
 ) {
     if bytes.is_empty() {
         return;
     }
+    human.raw_human_tx_seq = human.raw_human_tx_seq.saturating_add(1);
     let last_clear = bytes.iter().rposition(|byte| is_half_line_clear_byte(*byte));
     let tail = last_clear.map_or(bytes, |index| &bytes[index + 1..]);
     if tail.is_empty() {
@@ -6090,82 +6266,260 @@ fn apply_half_line_bytes_locked(
         end_half_line_locked(human);
         human.half_line.client = client_id.map(str::to_string);
     }
+    let closed = submit.closed.clone().filter(|_| human.human_lines == 0);
     human.human_raw_line_open = true;
-    human.half_line.settle_from = None;
-    human.half_line.program_input = human.human_lines > 0;
-    if tail.last() == Some(&CTRL_C) {
-        human.half_line.ctrl_c = Some(boundary);
-    } else {
-        human.half_line.ctrl_c = None;
-    }
+    human.half_line.program_input = human.human_lines > 0 || closed.is_some();
+    human.half_line.settled = closed;
+    human.half_line.ctrl_c = (tail.last() == Some(&CTRL_C)).then_some(submit.boundary);
     human.half_line.ctrl_c_scan = None;
 }
 
-/// issue 264 H3(c)(d)：RX 發布時結算半行。Ctrl-C 邊界之後出現 prompt 候選（與 human 行結案同一個分類器、同一次
-/// 判定）即結束半行；在途 human 行於本次發布全部結案、而半行是給執行中程式的輸入時，自本次發布時刻起等 200 ms。
-fn settle_half_line_locked(
+/// issue 264 H3(c)：Ctrl-C 邊界之後出現 prompt 候選（與 human 行結案同一個分類器）即結束半行。
+fn settle_half_line_ctrl_c_locked(
     human: &mut ActorDispatchGateState,
     window: &RxWindow,
     prompt: Option<&PyRegex>,
     epoch: u64,
-    now: Mono,
-    lines_before: usize,
 ) {
     if !human.human_raw_line_open {
         return;
     }
-    if let (Some((boundary_epoch, boundary)), Some(prompt)) = (human.half_line.ctrl_c, prompt) {
-        if boundary_epoch == epoch && window.watermark.0 == epoch {
-            let scan = scan_prompt_candidates(
-                window,
-                boundary,
-                human.half_line.ctrl_c_scan,
-                &[],
-                prompt,
-                1,
-            );
-            if !scan.adopted.is_empty() {
-                end_half_line_locked(human);
-                return;
-            }
-            human.half_line.ctrl_c_scan = scan.resume;
-        }
-    }
-    if lines_before > 0 && human.human_lines == 0 && human.half_line.program_input {
-        human.half_line.settle_from = Some(now);
-    }
-}
-
-/// issue 264 H3(d)：判定期滿時看 RX 視窗最後一個未換行的行：prompt 之後還有字元（shell 重新顯示了先打好的內容）
-/// 時半行仍在途（之後只由 H3(a)(b)(c)(e) 結束）；其他情況（只有 prompt、空行、不以 prompt 開頭的未完成行）半行
-/// 結束。回傳狀態是否改變。
-fn judge_half_line_settle_locked(
-    human: &mut ActorDispatchGateState,
-    window: &RxWindow,
-    prompt: Option<&PyRegex>,
-) -> bool {
-    let Some(from) = human.half_line.settle_from.take() else {
-        return false;
+    let (Some((boundary_epoch, boundary)), Some(prompt)) = (human.half_line.ctrl_c, prompt) else {
+        return;
     };
-    let due = from.saturating_add(HALF_LINE_SETTLE_NS);
-    if !human.human_raw_line_open || human.human_lines > 0 {
-        return true;
+    if boundary_epoch != epoch || window.watermark.0 != epoch {
+        return;
     }
-    let last_line = window.text.rsplit('\n').next().unwrap_or_default();
-    let last_line = last_line.trim_end_matches('\r');
-    let last_line = last_line.rsplit('\r').next().unwrap_or_default();
-    let redisplayed = prompt.is_some_and(|prompt| {
-        prompt.search(last_line).is_some_and(|matched| {
-            matched.start == 0 && matched.end < last_line.chars().count()
-        })
-    });
-    if redisplayed {
-        human.half_line.program_input = false;
-        human.half_line.settled_at = Some(due);
+    let from = boundary.max(window.epoch_start);
+    let scan = scan_prompt_candidates(window, from, human.half_line.ctrl_c_scan, &[], prompt, 1);
+    if scan.adopted.is_empty() {
+        human.half_line.ctrl_c_scan = scan.resume;
     } else {
         end_half_line_locked(human);
     }
-    true
+}
+
+/// issue 264 H3(d)：追加新 RX 之前，先把已期滿、尚未取用的判定依目前（期滿當下）的 RX 定下來。
+fn freeze_due_half_line_judgement_locked(
+    human: &mut ActorDispatchGateState,
+    window: &RxWindow,
+    now: Mono,
+) {
+    let closed = human
+        .raw_human_submit
+        .as_mut()
+        .and_then(|submit| submit.closed.as_mut());
+    for settled in human.half_line.settled.as_mut().into_iter().chain(closed) {
+        if settled.redisplayed.is_none()
+            && settled.epoch == window.watermark.0
+            && now >= settled.due()
+        {
+            settled.redisplayed = Some(half_line_redisplayed(window, settled));
+        }
+    }
+}
+
+/// issue 264 H3(d)：由讓 human 行結案的候選段取得 prompt 字面。
+///
+/// 候選一律由批 0 分類器認定。同一段的 prompt 之後可能已接著先打好的內容，而且內容本身也以 prompt 符號結尾（例如
+/// `echo # `），使整段都被採用；因此取分類器單獨也會採用的最短前綴。只看段內最後一次 CR 重畫之後的部分。
+fn settled_prompt(
+    window: &RxWindow,
+    segment_start: u64,
+    prompt: &PyRegex,
+    epoch: u64,
+    published_at: Mono,
+) -> Option<SettledPrompt> {
+    let skipped = usize::try_from(segment_start.checked_sub(window.trimmed)?).ok()?;
+    let (start, _) = window.text.char_indices().nth(skipped)?;
+    let segment = window.text[start..]
+        .split('\n')
+        .next()?
+        .trim_end_matches('\r');
+    let redraw = segment.rfind('\r').map_or(0, |index| index + 1);
+    let line = &segment[redraw..];
+    let blank = |ch: char| matches!(ch, ' ' | '\t');
+    let symbol = |ch: char| matches!(ch, '#' | '$' | '>' | '%');
+    let shortest = line
+        .char_indices()
+        // 分類器只採用以 prompt 符號（可再接空白）結尾的片段。
+        .skip_while(|(_, ch)| !symbol(*ch))
+        .filter(|(_, ch)| symbol(*ch) || blank(*ch))
+        .take(PROMPT_CUTS_MAX)
+        .map(|(index, ch)| index + ch.len_utf8())
+        .find(|end| {
+            crate::command_completion::human_line_prompt_candidate(&line[..*end], prompt)
+                && has_visible_text(&displayed_line(&line[..*end]))
+        });
+    let (literal, end) = match shortest {
+        Some(end) => {
+            let end = line.len() - line[end..].trim_start_matches(blank).len();
+            (displayed_line(&line[..end]), redraw + end)
+        }
+        None => (displayed_line(segment), segment.len()),
+    };
+    Some(SettledPrompt {
+        epoch,
+        end: segment_start.saturating_add(segment[..end].chars().count() as u64),
+        literal,
+        published_at,
+        redisplayed: None,
+    })
+}
+
+/// [`settled_prompt`] 試切的次數上限：呼叫端持有 RX window 鎖，沒有換行的長行不得逐一試完。
+const PROMPT_CUTS_MAX: usize = 64;
+
+/// issue 264 H3(d)：prompt 之後的 RX 是否把先打好的內容重新顯示在板子最後一個未換行的行上。
+///
+/// - 候選還在該行上：候選之後有可見文字即是；該行被 CR 重畫時，扣掉重畫的 prompt 再看。
+/// - 已換行（或候選已被視窗裁掉）：該行以同一個 prompt 字面開頭、其後有可見文字才是；雜訊行、空行都不是。
+fn half_line_redisplayed(window: &RxWindow, settled: &SettledPrompt) -> bool {
+    let line_start = window.text.rfind('\n').map_or(0, |index| index + 1);
+    let line = &window.text[line_start..];
+    let shown = displayed_line(line);
+    let line_offset = window
+        .trimmed
+        .saturating_add(window.text[..line_start].chars().count() as u64);
+    if settled.epoch != window.watermark.0 || settled.end < line_offset {
+        return text_after_prompt(&shown, &settled.literal).is_some_and(has_visible_text);
+    }
+    let before: String = line
+        .chars()
+        .take((settled.end - line_offset) as usize)
+        .collect();
+    text_after_prompt(&shown, &displayed_line(&before))
+        .or_else(|| text_after_prompt(&shown, &settled.literal))
+        .map_or_else(|| has_visible_text(&shown), has_visible_text)
+}
+
+/// 畫面上的一行扣掉開頭 prompt 之後的文字；不以該 prompt 開頭時為 `None`。prompt 結尾的空白可以沒有顯示。
+fn text_after_prompt<'a>(shown: &'a str, prompt: &str) -> Option<&'a str> {
+    if !has_visible_text(prompt) {
+        return None;
+    }
+    shown
+        .strip_prefix(prompt)
+        .or_else(|| (shown.trim_end() == prompt.trim_end()).then_some(""))
+}
+
+fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|ch| !ch.is_whitespace())
+}
+
+/// 一個未換行的 RX 行顯示在終端機上的文字。
+///
+/// shell 的行編輯會以 CR 重畫整行、以退格與清除序列刪字，原始位元組的先後不等於畫面。只處理單行內會改變文字的
+/// 控制：CR、退格、TAB、CSI 的游標左右移動與定位（C、D、G、H）、清除（K、J）與刪字（P）；其他控制序列不顯示也不
+/// 影響文字，行尾尚未收完的序列視為不顯示。寬字元佔兩格。
+fn displayed_line(raw: &str) -> String {
+    // `None` 為寬字元的第二格。
+    let mut cells: Vec<Option<char>> = Vec::new();
+    let mut column = 0usize;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => column = 0,
+            '\u{08}' => column = column.saturating_sub(1),
+            '\t' => column = (column / 8 + 1) * 8,
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    let mut params = String::new();
+                    let Some(action) = chars.by_ref().find(|ch| {
+                        params.push(*ch);
+                        ('@'..='~').contains(ch)
+                    }) else {
+                        break;
+                    };
+                    params.pop();
+                    let param = |index: usize| params.split(';').nth(index)?.parse::<usize>().ok();
+                    let count = param(0).unwrap_or(1).max(1);
+                    match action {
+                        'C' => column = column.saturating_add(count).min(DISPLAY_COLUMNS_MAX),
+                        'D' => column = column.saturating_sub(count),
+                        'G' => column = (count - 1).min(DISPLAY_COLUMNS_MAX),
+                        'H' | 'f' => {
+                            let target = param(1).unwrap_or(1).max(1) - 1;
+                            column = target.min(DISPLAY_COLUMNS_MAX);
+                        }
+                        'P' => {
+                            let from = column.min(cells.len());
+                            let to = column.saturating_add(count).min(cells.len());
+                            cells.drain(from..to);
+                        }
+                        'K' | 'J' => match param(0).unwrap_or(0) {
+                            0 => cells.truncate(column),
+                            1 => cells
+                                .iter_mut()
+                                .take(column.saturating_add(1))
+                                .for_each(|cell| *cell = Some(' ')),
+                            _ => cells.clear(),
+                        },
+                        _ => {}
+                    }
+                }
+                // OSC、DCS 等字串：到 BEL 或 ST（ESC \）為止。
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    let mut escaped = false;
+                    if !chars.by_ref().any(|ch| {
+                        let ends = ch == '\u{07}' || (escaped && ch == '\\');
+                        escaped = ch == '\u{1b}';
+                        ends
+                    }) {
+                        break;
+                    }
+                }
+                // 字元集指定等帶中間位元組的序列：到結尾位元組為止。
+                Some(' '..='/') => {
+                    let ended = chars.by_ref().any(|ch| ('0'..='~').contains(&ch));
+                    if !ended {
+                        break;
+                    }
+                }
+                _ => {}
+            },
+            ch if ch.is_control() => {}
+            ch => {
+                let width = if is_wide_char(ch) { 2 } else { 1 };
+                let end = column.saturating_add(width);
+                if cells.len() < end {
+                    cells.resize(end, Some(' '));
+                }
+                // 蓋掉半個寬字元時，另一半變成空白。
+                if column > 0 && cells[column].is_none() {
+                    cells[column - 1] = Some(' ');
+                }
+                if let Some(cell) = cells.get_mut(end).filter(|cell| cell.is_none()) {
+                    *cell = Some(' ');
+                }
+                cells[column] = Some(ch);
+                cells[column + 1..end].fill(None);
+                column = end;
+            }
+        }
+    }
+    cells.into_iter().flatten().collect()
+}
+
+/// [`displayed_line`] 接受的游標位置上限：避免異常的 CSI 參數配置過大的行。
+const DISPLAY_COLUMNS_MAX: usize = 4096;
+
+/// 在終端機上佔兩格的字元（東亞寬字元與常見 emoji）。
+fn is_wide_char(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F64F
+            | 0x1F900..=0x1F9FF
+            | 0x20000..=0x3FFFD
+    )
 }
 
 fn push_human_state_event(
@@ -8274,6 +8628,36 @@ mod issue264_half_line_tests {
             rig.publish("\r\nKDBG:tick:0\r\n");
         });
         assert!(rig.half_line(), "期滿當下 prompt 之後仍有 `ec`");
+    }
+
+    /// 重新連線後每個世代各有自己的 RX 視窗；舊 writer 晚到的回報要以新世代的視窗補判，不能等新世代的下一批 RX。
+    #[test]
+    fn i264_late_report_after_reconnect_uses_new_window() {
+        let rig = Rig::new(4096);
+        let next = RxShared::new_with_actor_dispatch_gate(4096, 0, rig.rx.actor_dispatch_gate());
+        rig.human_pending(b"\x03", |rig| {
+            next.activate_epoch(2);
+            rig.advance(MS);
+            next.append(PROMPT.as_bytes(), rig.clock.mono_ns(), 2, 1);
+        });
+        let snapshot = next.human_line_snapshot(rig.clock.mono_ns());
+        assert!(!snapshot.half_line, "半行應以新世代的 prompt 結束");
+    }
+
+    /// 只有前半確認、其餘結果不明的 Enter：human 行到回報時才開，邊界之後已有 prompt 就要立即結案。
+    #[test]
+    fn i264_unknown_enter_prompt_before_report() {
+        let rig = Rig::new(4096);
+        let keys = b"ls\r";
+        let line = HumanLineTx { op_id: 1, client_id: Some("c"), opens_lines: true };
+        let human = Some((&keys[..], true, 0));
+        let mut submit = || SubmitStep::Accepted(2);
+        rig.rx
+            .observe_tx_submit(None, false, 1, human, Some(line), &*rig.clock, &mut submit);
+        rig.publish("ls\r\nfile1\r\nroot@t:/# ");
+        rig.rx.finish_human_raw_tx(keys, 2, true, Some(line));
+        assert_eq!(rig.lines(), 0, "human 行應以邊界之後的 prompt 結案");
+        assert!(rig.half_line(), "寫入結果不明時半行保守維持在途");
     }
 
     /// 程式執行中按的鍵在 `prompt` 發布後，依序發布 `after`；滿 200 ms 時半行是否仍在途。

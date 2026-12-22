@@ -1589,9 +1589,13 @@ fn i264_quit_key_prompt_before_write_result() {
 }
 
 /// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
+///
+/// 只有「writer 未返回」一格。submit 返回之前到達的 prompt 可能早於 Enter，issue 364 的既有規則不拿它結案（既有測試
+/// `i294_r19_stale_pending_timeout_consumes_after_one_partial` 釘住同一個交錯），本項不改該規則。
 #[test]
 fn i264_enter_prompt_before_write_result() {
-    each_cell(HOLD_POINTS.map(|(name, point)| (name.to_string(), point)), |what, point| {
+    let cells = vec![("writer 未返回".to_string(), HoldPoint::WriterNotReturned)];
+    each_cell(cells, |what, point| {
         let g = gate_rig();
         let h = &g.h;
         let rx = b"ls\r\nfile1\r\nroot@t:/# ";
