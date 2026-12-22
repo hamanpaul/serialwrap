@@ -94,6 +94,7 @@ TERMINAL_COMMAND_STATUSES: frozenset[str] = frozenset({
     "error",
     "canceled",
     "interactive",
+    "pending_human",
 })
 
 
@@ -2486,8 +2487,9 @@ class TestRunner:
         status_template = ["cmd", "status", "--cmd-id", step.get("cmd_id", "")]
 
         def _done(res: dict[str, Any]) -> bool:
-            # done／error／canceled 都是正常終態（error 不是步驟失敗）
-            return (res.get("command") or {}).get("status") in {"done", "error", "canceled"}
+            # done／error／canceled／pending_human 都是正常終態（error 不是步驟失敗；
+            # pending_human 為 human 行卡住時的非錯誤結果，issue 364）
+            return (res.get("command") or {}).get("status") in {"done", "error", "canceled", "pending_human"}
 
         attempt = 0
         while time.monotonic() < deadline:

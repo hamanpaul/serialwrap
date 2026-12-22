@@ -6,6 +6,7 @@ import copy
 import hashlib
 import importlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -7248,6 +7249,171 @@ def test_bridge_cmd_lineage_failures(tmp_path: Path, case: str):
     assert _n1b_combine(result)[0] != "PASS"
 
 
+def _dpr2b_two_submits() -> list[dict[str, Any]]:
+    """兩個都被接受的命令，各有一筆查詢，再加一筆 cancel。"""
+    rows = _dpr2b_lineage_rows()
+    rows.insert(1, fb.row("s101-cli", fb.submit_argv(2), {"ok": True, "cmd_id": "cmd-2"}, parent="s001-parallel"))
+    rows.insert(3, fb.row("s005-cli", fb.status_argv("cmd-2"), fb.status_reply("cmd-2", "done")))
+    return rows
+
+
+@pytest.mark.parametrize("case", [
+    "origin_null_for_accepted", "origin_other_id", "origin_for_rejected", "origin_for_missing_cmd_id",
+    "origin_for_timeout", "status_ref_other_command", "linked_ref_other_command", "status_tagged_linked",
+    "linked_tagged_status", "submit_tagged_null", "plain_tagged_submit",
+])
+def test_bridge_lineage_tag_contradicting_row_is_untagged(tmp_path: Path, case: str):
+    """BR-F7 完整性核對（PR 402 審查意見）：``op_kind``、``cmd_ref``、``cmd_origin`` 有填，但與同一列的 argv 或回應
+    矛盾時，判為未標記、該側 integrity=false；不得當成已核實，也不得改用 argv 推得的值繼續比較。"""
+    rows = _dpr2b_two_submits()
+    submit, _other, query, _query2, cancel, plain = rows
+    if case.startswith("origin_") or case == "submit_tagged_null":
+        # 沒有任何查詢引用這個 submit：不能靠 orphan 檢查擋下
+        rows = [submit, plain]
+    base = json.loads(json.dumps(rows))
+    broken = submit
+    if case == "origin_null_for_accepted":
+        submit["cmd_origin"] = None
+    elif case == "origin_other_id":
+        submit["cmd_origin"] = "cmd-9"
+    elif case == "origin_for_rejected":
+        submit.update(rc=1, stdout='{"cmd_id":"cmd-1","error_code":"SESSION_BUSY","ok":false}')
+    elif case == "origin_for_missing_cmd_id":
+        submit["stdout"] = '{"ok":true}'
+    elif case == "origin_for_timeout":
+        submit["rc"] = None
+    elif case == "status_ref_other_command":
+        broken = query
+        query["cmd_ref"] = "cmd-2"
+    elif case == "linked_ref_other_command":
+        broken = cancel
+        cancel["cmd_ref"] = "cmd-2"
+    elif case == "status_tagged_linked":
+        broken = query
+        query["op_kind"] = "linked"
+    elif case == "linked_tagged_status":
+        broken = cancel
+        cancel["op_kind"] = "status"
+    elif case == "submit_tagged_null":
+        submit["op_kind"] = None
+        del submit["cmd_origin"]
+    else:
+        broken = plain
+        plain.update(op_kind="submit", cmd_origin=None)
+
+    # 前提：未改動的兩側完整且相同
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", base, json.loads(json.dumps(base))))
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / case, base, rows)
+
+    expected = f"bridge command lineage untagged: {broken['op_id']}"
+    assert expected in result["integrity_problems"]["b"], result["integrity_problems"]
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+    assert _n1b_combine(result)[0] != "PASS"
+
+
+@pytest.mark.parametrize("case", ["rejected", "missing_cmd_id", "timeout_with_partial_output", "annotate_error"])
+def test_bridge_lineage_null_origin_is_accepted_when_response_has_none(tmp_path: Path, case: str):
+    """對照：回應沒有接受命令（被拒、缺 ``cmd_id``、逾時）時 ``cmd_origin`` 為 null 是正確標記，不得記成未標記。
+    ``annotate_error`` 的列依 BR-F1 一律為 null，只記 ``annotate error``。"""
+    submit, plain = (rows := _dpr2b_lineage_rows())[0], rows[3]
+    submit["cmd_origin"] = None
+    if case == "rejected":
+        submit.update(rc=1, stdout='{"cmd_id":"cmd-1","error_code":"SESSION_BUSY","ok":false}')
+    elif case == "missing_cmd_id":
+        submit["stdout"] = '{"ok":true}'
+    elif case == "timeout_with_partial_output":
+        submit["rc"] = None
+    else:
+        submit["annotate_error"] = "RuntimeError: 合成"
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / case, [submit, plain], json.loads(json.dumps([submit, plain])))
+    for side in ("a", "b"):
+        problems = result["integrity_problems"][side]
+        assert not any("lineage" in problem for problem in problems), problems
+
+
+@pytest.mark.parametrize("prefix", [
+    ["--socket", "/sandbox/sw.sock"], ["--endpoint=tcp://127.0.0.1:1"], ["--endpoint", "tcp://127.0.0.1:1"],
+    ["--timeout", "5"], ["--timeout=5"], ["-v"],
+], ids=["socket", "endpoint_eq", "endpoint", "timeout", "timeout_eq", "verbose"])
+def test_bridge_lineage_accepts_producer_tags_with_caller_root_options(tmp_path: Path, prefix: list[str]):
+    """astra STAGE3-15a65ca-1：呼叫者自己在子命令前帶全域選項時，產生端依固定對照表把 submit 標成 null、status 標成
+    ``linked``。比較端核對時只扣掉啟動器與測試台注入的路由參數，這些合法標記不得被判成未標記。"""
+    rows = _dpr2b_lineage_rows()
+    rows += [
+        fb.row("s005-cli", [*prefix, *fb.submit_argv(3)], {"ok": True, "cmd_id": "cmd-3"}),
+        fb.row("s006-cli", [*prefix, *fb.status_argv("cmd-1")], fb.status_reply("cmd-1", "done")),
+        fb.row("s007-cli", [*prefix, *fb.cancel_argv("cmd-1")],
+               {"ok": False, "cmd_id": "cmd-1", "error_code": "CMD_NOT_CANCELABLE"}),
+    ]
+    assert [item["op_kind"] for item in rows[-3:]] == [None, "linked", "linked"]
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path, rows, json.loads(json.dumps(rows))))
+
+
+_DPR2B_CALLER_PREFIXES = (
+    [], ["--socket", "/caller/sw.sock"], ["--socket=/caller/sw.sock"], ["--endpoint", "tcp://127.0.0.1:1"],
+    ["--endpoint=tcp://127.0.0.1:1"], ["--timeout", "5"], ["--timeout=5"], ["-v"],
+    ["--timeout", "5", "--socket", "/caller/sw.sock"],
+)
+_DPR2B_OUTCOMES = (
+    "ok", "ok_nonzero_rc", "rejected", "timeout_empty", "timeout_partial", "empty", "bad_json", "non_object",
+)
+
+
+@pytest.mark.parametrize("launcher", [["/opt/sw/bin/serialwrap"], ["/usr/bin/python3", "/repo/serialwrap"]],
+                         ids=["binary", "interpreter_script"])
+def test_bridge_lineage_accepts_every_producer_row(tmp_path: Path, monkeypatch, launcher: list[str]):
+    """astra STAGE3-15a65ca-1、STAGE3-54d285e-1：以真正的產生端（``cli_call_tags``＋``cli_run`` 落盤，只替換子行程）
+    寫出「呼叫者全域選項 × 命令 × 結果分支」的每一種列，比較端都不得判成未標記。逾時列落盤的是沒有啟動器與
+    注入路由參數的原 argv，其餘各分支落盤的是完整啟動命令。"""
+    client = fb._func_test_module("lib.cli_client")
+    runner = fb._func_test_module("runner")
+    log = tmp_path / "cli.ndjson"
+    outcome: dict[str, str] = {}
+
+    def fake_run(argv: list[str], **kwargs: Any) -> Any:
+        kind, cmd_id = outcome["kind"], outcome["cmd_id"]
+        accepted = json.dumps({"ok": True, "cmd_id": cmd_id})
+        if kind.startswith("timeout"):
+            raise subprocess.TimeoutExpired(argv, 1.0, output=accepted if kind == "timeout_partial" else None)
+        stdout = {
+            "ok": accepted, "ok_nonzero_rc": accepted, "empty": "", "bad_json": "{", "non_object": "[1]",
+            "rejected": json.dumps({"ok": False, "cmd_id": cmd_id, "error_code": "SESSION_BUSY"}),
+        }[kind]
+        return subprocess.CompletedProcess(argv, 0 if kind == "ok" else 1, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(client.subprocess, "run", fake_run)
+    monkeypatch.setattr(client, "resolve_cli_command", lambda: list(launcher))
+
+    def call(argv: list[str], kind: str, cmd_id: str) -> None:
+        index = len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+        tags = client.cli_call_tags(argv, op_id=f"s{index:03d}-cli", step_index=index, action="cli")
+        outcome.update(kind=kind, cmd_id=cmd_id)
+        annotate = (lambda result: {"cmd_origin": runner._submit_cmd_origin(result)}) \
+            if tags["op_kind"] == "submit" else (lambda result: {})
+        client.cli_run(argv, socket_path="/run/sw.sock", env={}, log_path=log, tags=tags, annotate=annotate)
+
+    call(fb.submit_argv(0), "ok", "cmd-source")
+    for prefix in _DPR2B_CALLER_PREFIXES:
+        for kind in _DPR2B_OUTCOMES:
+            serial = f"cmd-{len(log.read_text(encoding='utf-8').splitlines())}"
+            call([*prefix, *fb.submit_argv(1)], kind, serial)
+            call([*prefix, *fb.status_argv("cmd-source")], kind, serial)
+            call([*prefix, *fb.cancel_argv("cmd-source")], kind, serial)
+            call([*prefix, "session", "list"], kind, serial)
+
+    ab_diff = importlib.import_module("tools.stage3.ab_diff")
+    run = ab_diff._Run(case_id=_DPR2B_CASE, runner="bridge", path=tmp_path, report_root=tmp_path)
+    ab_diff._parse_bridge_calls(run)
+
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    untagged = {problem.rsplit(" ", 1)[-1] for problem in run.problems if "lineage" in problem}
+    assert not untagged, [(row["op_id"], row["op_kind"], row["argv"]) for row in rows if row["op_id"] in untagged][:6]
+    assert len(rows) == 1 + 4 * len(_DPR2B_CALLER_PREFIXES) * len(_DPR2B_OUTCOMES)
+    assert {row["op_kind"] for row in rows} == {"submit", "status", "linked", None}
+    assert any(row["argv"][:1] != launcher[:1] for row in rows), "逾時列應落盤原 argv"
+    assert run.lineage_verified is True
+
+
 # ---- T-48b：BR-F7 linked 列與查詢失敗都不得取代有效觀測
 
 
@@ -7508,7 +7674,7 @@ def test_bridge_broken_lineage_does_not_verify_terminal_fields(tmp_path: Path):
 
     for name, stdout, verified in (("terminal-only", "probe\n", [False]), ("stdout", "other\n", [True])):
         broken = rows("timeout", stdout)
-        broken[1]["cmd_ref"] = "cmd-ghost"
+        broken[1].update(cmd_ref="cmd-ghost", argv=fb.status_argv("cmd-ghost"))
         result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / name, rows("done", "probe\n"), broken)
         assert "bridge command lineage orphan: s001-cli" in result["integrity_problems"]["b"]
         values = [item for item in result["differences"] if item["kind"] == "value"]
