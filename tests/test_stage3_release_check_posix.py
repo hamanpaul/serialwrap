@@ -1278,6 +1278,20 @@ def test_posix_scan_zombie_leader_with_live_thread_is_unknown(tmp_path: Path, mo
     monkeypatch.setattr(Path, "read_bytes", read_then_spawn)
     assert probe.scan_by_exe(("/expected/daemon",), not_before=None) is None
 
+    # 非主執行緒做 execve 會接手主執行緒的 tid，舊主執行緒改掛在它原本的 tid 下：
+    # 不得把換手前的主執行緒與換手後的舊主執行緒拼成「全部結束」。
+    probe, process = _make_exited_process(tmp_path / "exec-swap", {321: "Z", 322: "R"})
+    other_stat = process / "task" / "322" / "stat"
+
+    def swap_then_read(path: Path) -> bytes:
+        if path == other_stat:
+            _write_stat(process / "task", 321, "daemon", "R", 1)
+            _write_stat(process / "task", 322, "daemon", "X", 1)
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", swap_then_read)
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=None) is None
+
 
 @pytest.mark.parametrize(
     "variant", ["no_task_dir", "empty_task_dir", "stat_missing", "stat_malformed", "stat_denied"]

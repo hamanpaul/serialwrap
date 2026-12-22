@@ -501,7 +501,9 @@ class PosixProbe:
             threads = sorted(os.listdir(task_dir))
             if not threads:
                 return False
-            for tid in threads:
+            # 主執行緒最後讀：非主執行緒做 execve 會接手它的 tid，先讀主執行緒可能拼到換手前的殭屍狀態。
+            leader = os.path.basename(proc_dir)
+            for tid in sorted(threads, key=lambda name: name == leader):
                 raw = Path(task_dir, tid, "stat").read_bytes().decode("utf-8", errors="replace")
                 open_paren = raw.find("(")
                 close_paren = raw.rfind(")")
