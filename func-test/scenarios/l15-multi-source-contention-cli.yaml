@@ -5,7 +5,7 @@ meta:
   severity: critical
   description: "多來源 CLI 同時競爭提交，TX 輸出連續且被拒命令零 TX（§15.7.1）"
   scenario:
-    revision: "2026-10-15.1"
+    revision: "2026-12-22.1"
     seed: 1015
     capabilities: [posix_pty, process_rpc]
     timeout_s: 60
@@ -19,7 +19,7 @@ target:
   boot_banner: "boot done\r\nroot@prplOS:/# "
   noise: {enabled: false}
   commands:
-    default: "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
+    default: "{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
 profile:
   prompt_regex: '(?m)^root@prplOS:.*# '
   ready_probe: 'echo __READY__${nonce}'

@@ -25,7 +25,8 @@ usage() {
   --delegate-sentinel      組成與 dev bundle 相同（扁平佈局於 --out 根目錄），僅將委派入口改為 P4 測試 sentinel
   --target <triple>        指定 Rust target；Windows 正式 bundle 請用 scripts/rust/mkbundle-windows.ps1（OD-78，hosted windows-latest 建置）
   --profile <name>         選擇 debug 或 release，預設為 debug
-  --version-override <v>   以同一編譯輸入覆寫 CLI 與 daemon bundle 版本
+  --version-override <v>   以 <v> 取代 repo 的 VERSION 作為 bundle 版本；CLI 與 Rust daemon 都回報 <v>，
+                           VERSION 檔不變。只供測試與配對用 bundle，正式發布不得使用
   --with-com0com <zip>     驗證上游簽章套件雜湊並抽取 x64 driver payload
   --with-com0com-fixture <zip> 僅供測試：略過上游雜湊驗證，仍檢查完整 x64 payload
   --out <目錄>             指定輸出目錄；非空且非 mkbundle 建立者拒絕（exit 2，不寫入）；mkbundle 建立者每次整個重建

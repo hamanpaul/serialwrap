@@ -12,7 +12,7 @@ target:
   noise:
     enabled: false
   commands:
-    default: "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
+    default: "{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
 
 profile:
   prompt_regex: '(?m)^root@prplOS:.*# '
@@ -58,7 +58,9 @@ steps:
     expect:
       state: "READY"
 
+  # tail-raw 的回應會進 A/B 比較；Rust 側多一筆 BC-22 的 META 會使整串錯位，改為直接讀 WAL 檔
   - action: assert_wal
+    source: file
     expect:
       any_tx_contains_raw: ["echo deferred\r"]
       tx_source_prefix: "human:"

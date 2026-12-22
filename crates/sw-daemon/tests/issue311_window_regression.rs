@@ -21,8 +21,9 @@ use sw_proto::pycompat::a2b_base64_lenient;
 use sw_proto::pyjson::PyValue;
 
 const PREFIX: &str = "abc";
-// 不得全由十六進位字元組成：mirror／event 的隨機 hex 識別碼可能剛好含有它而誤報外洩（issue 368）。
-const SECRET: &str = "xyz";
+// 含 `-`：十六進位與標準 base64 字元集都沒有這個字元，隨機 hex 識別碼與任何 base64 欄位都不可能含有它，各 sink
+// 的子字串搜尋才不會誤報外洩（issue 368）。
+const SECRET: &str = "x-z";
 const RAW_SECRET: &str = "raw-secret-i312";
 
 #[derive(Default)]
