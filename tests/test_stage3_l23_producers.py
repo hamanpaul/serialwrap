@@ -43,7 +43,7 @@ from realhw import preflight as realhw_preflight
 from tools.stage3 import candidate_context
 from tools.stage3.proc import CmdResult
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+# 平台與資源 marker 放在各函式（T6-2 L2／L3 接線 PR A2 在本檔加入 posix_only＋process_rpc 節點；稽核禁止模組層與函式層混用）。
 # testbed／realhw 設定的 human_frontend 與替身 argv 比對含 tmux 字串；子程序全由 ProcTable 攔截、PATH 為空目錄，從不啟動 tmux。
 RESOURCE_AUDIT_WAIVERS = {"interactive_desktop": "只把 tmux 當設定字串與替身 argv 比對；子程序全由替身攔截，從不啟動 tmux"}
 
@@ -206,8 +206,9 @@ class Bench:
     bench_fds: list[int] = field(default_factory=list)
 
 
-@pytest.fixture
-def bench(tmp_path, monkeypatch) -> Bench:
+def _install_bench(tmp_path: Path, monkeypatch: Any, *, real_bench_lock: bool = False) -> Bench:
+    """裝上假安裝與全部外部呼叫的替身。``real_bench_lock`` 保留真正的 ``bench_lock_path``／``acquire_benchlock``
+    （A-8 的子行程用）。"""
     home = tmp_path / "home"
     home.mkdir()
     empty_bin = tmp_path / "empty-bin"
@@ -235,14 +236,15 @@ def bench(tmp_path, monkeypatch) -> Bench:
     monkeypatch.setattr(realhw_preflight, "_other_pytest", lambda: False)
     monkeypatch.setattr(realhw_preflight, "_state_polluted", lambda *a, **k: False)
     monkeypatch.setattr(realhw_preflight, "_external_testpilot", lambda: [])
-    monkeypatch.setattr(realhw_preflight, "bench_lock_path", lambda *a, **k: tmp_path / "bench.lock")
 
     def acquire(path: Path) -> int:
         fd = os.open(os.devnull, os.O_RDONLY)
         state.bench_fds.append(fd)
         return fd
 
-    monkeypatch.setattr(realhw_preflight, "acquire_benchlock", acquire)
+    if not real_bench_lock:
+        monkeypatch.setattr(realhw_preflight, "bench_lock_path", lambda *a, **k: tmp_path / "bench.lock")
+        monkeypatch.setattr(realhw_preflight, "acquire_benchlock", acquire)
     monkeypatch.setattr(realhw_preflight, "platform_missing_caps", lambda *a, **k: dict(MISSING_CAPS))
     monkeypatch.setattr(frontends, "frontend_capability", lambda *a, **k: (True, "stub"))
 
@@ -263,6 +265,11 @@ def bench(tmp_path, monkeypatch) -> Bench:
     monkeypatch.setattr(deployed_content, "measure", measure)
     monkeypatch.setattr(deployed_content, "live_daemon", live_daemon)
     return state
+
+
+@pytest.fixture
+def bench(tmp_path, monkeypatch) -> Bench:
+    return _install_bench(tmp_path, monkeypatch)
 
 
 def _context_file(bench: Bench, doc: dict[str, Any] | None = None, *, name: str = "run-context.json") -> Path:
@@ -474,6 +481,8 @@ def _norm(path: Any) -> str:
 # ---------------------------------------------------------------- P-1 凍結 context
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["valid", "invalid", "unset"])
 def test_plugin_stage3_context(bench, plugin_mod, monkeypatch, variant):
     """PT-01（P-1）：plugin 在選案前驗證 context；合法 → meta.stage3_context；不合法 → PreflightRefused（不 preflight、不寫報告）。"""
@@ -513,6 +522,8 @@ def test_plugin_stage3_context(bench, plugin_mod, monkeypatch, variant):
     assert [(row["id"], row["verdict"], row["reason_code"]) for row in report["results"]] == _REG_BASELINE_RESULTS
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_realhw_stage3_context_invalid_exits_2(bench, monkeypatch):
     """PT-02（P-1）：realhw 的 context 不合法 → rc 2，案例未執行，不寫 report.json。"""
     broken = dict(VALID_CONTEXT)
@@ -530,6 +541,8 @@ def test_realhw_stage3_context_invalid_exits_2(bench, monkeypatch):
 # ---------------------------------------------------------------- P-2 testbed 路徑
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["env_only", "context_without_testbed", "neither"])
 def test_plugin_testbed_env(bench, plugin_mod, monkeypatch, variant):
     """PT-03（P-2）：設了 SW_STAGE3_TESTBED 就只讀該檔；設 context 卻沒設 testbed → PreflightRefused；都沒設照舊。
@@ -561,6 +574,8 @@ def test_plugin_testbed_env(bench, plugin_mod, monkeypatch, variant):
 # ---------------------------------------------------------------- P-3 身分欄位
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_plugin_meta_identity_fields(bench, plugin_mod, monkeypatch):
     """PT-04（P-3）：plugin 保留 resolve 的 cli_identity，補 started_at_utc 與 daemon_identity（version 取 preflight 查到的值）。"""
     resolved = os.path.realpath(bench.cli)
@@ -582,6 +597,8 @@ def test_plugin_meta_identity_fields(bench, plugin_mod, monkeypatch):
 # ---------------------------------------------------------------- P-4 daemon 量測
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("producer", ["regression", "realhw"])
 def test_producers_measure_daemon_launcher(bench, plugin_mod, monkeypatch, producer):
     """PT-05（P-4）：兩次 measure 都收到 ``daemon_argv=[<install>/<launcher>]``，且以同一個解析後的 CLI 路徑為對象。"""
@@ -601,6 +618,8 @@ def test_producers_measure_daemon_launcher(bench, plugin_mod, monkeypatch, produ
         assert _norm(daemon_argv[0]) == _norm(bench.launcher)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["ok", "end_unavailable"])
 def test_producers_daemon_live_start_end(bench, plugin_mod, monkeypatch, variant):
     """PT-06（P-4）：daemon_live 起點、終點各一筆；終點 pid 取當下 daemon status；量不到時終點記 image_unavailable。
@@ -635,6 +654,8 @@ def test_producers_daemon_live_start_end(bench, plugin_mod, monkeypatch, variant
 # ---------------------------------------------------------------- P-5 explicit endpoint
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["set", "unset"])
 def test_swcli_endpoint_prefix(bench, variant):
     """PT-07（P-5）：``SwCli(exe, endpoint=E)`` 每次呼叫 argv 為 ``[exe, "--endpoint", E, *args]``；未給時與現行相同。"""
@@ -647,6 +668,8 @@ def test_swcli_endpoint_prefix(bench, variant):
         assert bench.procs.calls[-1]["argv"] == [exe, "session", "list"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_throwaway_never_gets_side_endpoint(bench, plugin_mod, monkeypatch):
     """PT-08（P-5 已知危險）：設定檔有 endpoint 時 throwaway daemon 的呼叫不帶 ``--endpoint``、env 無 SERIALWRAP_ENDPOINT；只有 ctx.sw 帶。"""
     from serialwrap_regression import core, guards
@@ -825,6 +848,8 @@ def _fake_realhw_registry() -> list[Any]:
     ]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_producers_unset_env_regression_control(bench, plugin_mod, monkeypatch):
     """PT-09（plan:1785-1786）：不設任何 SW_STAGE3_* 時，選案與判定與改動前的基準相同；meta 只多不少。"""
     report = _drive_plugin(plugin_mod, bench)
@@ -846,6 +871,8 @@ def test_producers_unset_env_regression_control(bench, plugin_mod, monkeypatch):
 # ---------------------------------------------------------------- P-6 安全欄位
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_producers_safety_marker(bench, plugin_mod, monkeypatch):
     """PT-10（P-6、D7 (a)）：兩個產生端都在 meta.safety 寫 ``{"checked": false, "source": null}``。"""
     report = _drive_plugin(plugin_mod, bench)
@@ -858,6 +885,8 @@ def test_producers_safety_marker(bench, plugin_mod, monkeypatch):
 # ---------------------------------------------------------------- P-8 本側 daemon 重啟驅動
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["endpoint_set", "endpoint_unset"])
 def test_realhw_restart_driver_selected(bench, monkeypatch, variant):
     """PT-11（P-8）：設定檔有 endpoint → ctx.systemd 是 EndpointDaemon；沒有 → 照舊 drivers.Systemd（argv 不變）。"""
@@ -907,6 +936,8 @@ def _no_supervisor_calls(procs: ProcTable) -> None:
         assert "systemctl" not in call["argv"], call["argv"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("endpoint", ["/run/sw-b.sock", "unix:///run/sw-b.sock"], ids=["unix_path", "unix_url"])
 def test_endpoint_daemon_restart_argv(bench, endpoint):
     """PT-12（P-8）：重啟 argv 為 ``[exe, "--socket", <path>, "daemon", "restart"]``；status 帶 ``--endpoint E``；不碰 sudo／systemctl。"""
@@ -926,6 +957,8 @@ def test_endpoint_daemon_restart_argv(bench, endpoint):
     _no_supervisor_calls(bench.procs)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["tcp_on_posix", "pid_before_missing", "restart_fail", "pid_unchanged",
                                      "pid_after_missing"])
 def test_endpoint_daemon_restart_failures(bench, variant):
@@ -957,6 +990,8 @@ def test_endpoint_daemon_restart_failures(bench, variant):
     _no_supervisor_calls(bench.procs)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(("variant", "status", "expected"), [
     ("ok", _status(321), 321),
     ("status_fail", _status(ok=False, rc=1), 0),
@@ -1091,6 +1126,8 @@ def _has_note(run: Any, text: str) -> bool:
     return any(text in note for note in run.notes)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["frozen", "other_dir", "missing", "same_via_link"])
 def test_l2_real_plugin_report_reaches_adapter(tmp_path, bench, monkeypatch, variant):
     """A-3（EN-3，T6-2 L2／L3 接線設計 §2.8、§3.1）：plugin 在 ``meta.plugin_root`` 記自己所在目錄，L2 adapter
@@ -1193,6 +1230,8 @@ def _profile_lookups() -> dict[str, tuple[Any, list[str]]]:
     return out
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["side", "standalone"])
 def test_side_inputs_and_report_dir(tmp_path, bench, monkeypatch, variant):
     """A-5（EN-5、RS-2，T6-2 L2／L3 接線設計 §2.8、§2.10、§3.1）。
@@ -1263,3 +1302,109 @@ def test_side_inputs_and_report_dir(tmp_path, bench, monkeypatch, variant):
         "untagged_engine_calls": 1,
         "untagged_copied": not side,
     }, (real.tp_names, real.run.notes, untagged.notes)
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線 PR A2：引擎沿用 bench 鎖
+
+
+BENCH_FD_ENV = "SW_STAGE3_BENCH_LOCK_FD"
+# 子行程進入點：以一般的 python（不是巢狀 pytest）import 本檔，呼叫 ``_engine_child``。
+_ENGINE_CHILD = """
+import sys
+sys.path[:0] = sys.argv[1:3]
+import test_stage3_l23_producers as producers
+producers._engine_child(sys.argv[3], sys.argv[4])
+"""
+
+
+def _run_l2_engine(bench: Bench, patch: Any) -> dict[str, Any]:
+    """L2：經真正的 regression plugin（``prepare_run`` → ``run_preflight``）跑一次。"""
+    _stub_testpilot_api(patch)
+    patch.syspath_prepend(str(REPO_ROOT / "regression"))
+    module = _wire_plugin(importlib.import_module(_PLUGIN_MODULE), patch)
+    from serialwrap_regression import core
+
+    executed: list[str] = []
+    stub = core.run_case_blackbox
+    patch.setattr(core, "run_case_blackbox", lambda case_id, ctx: executed.append(case_id) or stub(case_id, ctx))
+    try:
+        _drive_plugin(module, bench)
+    except module.PreflightRefused as exc:
+        return {"refused": True, "lock_refusal": "benchlock" in str(exc), "ran": bool(executed)}
+    return {"refused": False, "lock_refusal": False, "ran": bool(executed)}
+
+
+def _run_l3_engine(bench: Bench, patch: Any) -> dict[str, Any]:
+    """L3：經真正的 ``realhw.__main__.main`` 跑一次。"""
+    run = _run_realhw(bench, patch, ["--tier", "p0"])
+    notes = run.report()["meta"]["preflight_notes"]
+    return {"refused": run.rc == 2, "lock_refusal": any("benchlock" in note for note in notes),
+            "ran": run.run_cases_calls > 0}
+
+
+def _engine_child(layer: str, root: str) -> None:
+    """子行程內執行：除了 bench 鎖，外部呼叫全部用 ``_install_bench`` 的替身；最後一行印出結果 JSON。"""
+    patch = pytest.MonkeyPatch()
+    try:
+        bench = _install_bench(Path(root), patch, real_bench_lock=True)
+        outcome = _run_l2_engine(bench, patch) if layer == "l2" else _run_l3_engine(bench, patch)
+    finally:
+        patch.undo()
+    print(json.dumps(outcome, sort_keys=True))
+
+
+def _engine_in_child(layer: str, root: Path, value: str | None, pass_fds: tuple[int, ...]) -> dict[str, Any]:
+    env = {key: item for key, item in os.environ.items() if not key.startswith("SW_STAGE3_")}
+    if value is not None:
+        env[BENCH_FD_ENV] = value
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    done = subprocess.run(
+        [sys.executable, "-c", _ENGINE_CHILD, str(REPO_ROOT / "tests"), str(REPO_ROOT), layer, str(root)],
+        env=env, cwd=root, pass_fds=pass_fds, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_engines_accept_only_real_lock(tmp_path, layer):
+    """A-8（LK-3、LK-4，T6-2 L2／L3 接線設計 §2.3、§3.1）：父行程持 bench 鎖時，引擎（子行程）只有拿到繼承的描述子
+    才通過；只設變數、或兩者都不設，一律拒跑。引擎結束後父行程仍持鎖。``free_unset``（沒人持鎖、不設變數）是
+    替身接線的對照：它通過，才表示其他案的拒跑來自 bench 鎖。"""
+    import fcntl
+
+    observed: dict[str, Any] = {}
+    for name in ("passed", "env_only", "unset", "free_unset"):
+        root = tmp_path / name
+        root.mkdir()
+        lock = root / "bench.lock"  # testbed 與 realhw 設定的 bench_lock_path
+        holder = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        inherited = fcntl.fcntl(holder, fcntl.F_DUPFD_CLOEXEC, 200)
+        try:
+            if name != "free_unset":
+                fcntl.flock(inherited, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            value = str(inherited) if name in ("passed", "env_only") else None
+            outcome = _engine_in_child(layer, root, value, (inherited,) if name == "passed" else ())
+            if name != "free_unset":
+                probe = os.open(lock, os.O_RDWR)
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    outcome["parent_still_holds"] = False
+                except BlockingIOError:
+                    outcome["parent_still_holds"] = True
+                finally:
+                    os.close(probe)
+            observed[name] = outcome
+        finally:
+            os.close(inherited)
+            os.close(holder)
+
+    accepted = {"refused": False, "lock_refusal": False, "ran": True}
+    refused = {"refused": True, "lock_refusal": True, "ran": False}
+    assert observed == {
+        "passed": {**accepted, "parent_still_holds": True},
+        "env_only": {**refused, "parent_still_holds": True},
+        "unset": {**refused, "parent_still_holds": True},
+        "free_unset": accepted,
+    }

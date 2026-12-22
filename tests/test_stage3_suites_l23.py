@@ -40,7 +40,8 @@ import fakes_suites_l23 as f23
 from tools.stage3 import ab_diff, ab_manifest, daemon_identity, disposition, required_cases
 from tools.stage3.ab_verdict import compare_l2_reports
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+# 平台 marker 放在各函式（T6-2 L2／L3 接線 PR A2 在本檔加入 posix_only 節點；稽核禁止模組層與函式層混用）。
+pytestmark = [pytest.mark.memory_only]
 
 REG_PLAIN = "f1-limits-queryable"
 REG_PLAIN_2 = "f1-near-limit-no-logout"
@@ -136,6 +137,7 @@ def _rc_note(run: Any, rc: int) -> bool:
 # ---------------------------------------------------------------- L2 報告目錄、testbed 與選案
 
 
+@pytest.mark.core_portable
 def test_l2_copies_new_tp_dir(tmp_path):
     """C-01（L2-3、L23-7）：只複製新出現的 tp-*；副本位元組相同、證據子目錄也在；另寫 regression-run.json。"""
     env = _single(tmp_path, "l2")
@@ -169,6 +171,7 @@ def test_l2_copies_new_tp_dir(tmp_path):
     assert run.identity.get("daemon_status_version") == "1.0.0"
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("tp_dirs", [2, 0], ids=["two_new", "none_new"])
 def test_l2_ambiguous_tp_dir(tmp_path, tp_dirs):
     """C-02（L2-3）：新出現的 tp-* 不是恰好一個 → INFRA，notes 含 ``testpilot report dir ambiguous``。"""
@@ -184,6 +187,7 @@ def test_l2_ambiguous_tp_dir(tmp_path, tp_dirs):
     _assert_dispatched(run, env.m)
 
 
+@pytest.mark.core_portable
 def test_l2_testbed_pins_side_exe(tmp_path):
     """C-03（L2-1）：testbed 只覆寫 ``serialwrap_exe``；其他鍵與模板深度相等，``bench_lock_path`` 原值不變。"""
     assert f23.example_testbed_keys() <= set(f23.L2_TEMPLATE_DOC)  # 替身自檢：模板含全部範例鍵
@@ -201,6 +205,7 @@ def test_l2_testbed_pins_side_exe(tmp_path):
     assert written["bench_lock_path"] == f23.BENCH_LOCK
 
 
+@pytest.mark.core_portable
 def test_l2_testbed_by_env_not_plugin_dir(tmp_path):
     """C-04（L2-2）：testbed 以 ``SW_STAGE3_TESTBED`` 傳遞且位於 ``inst.root`` 下；不用 ``--testbed``、不寫 plugin 目錄、不改 ``inst.env``。"""
     env = _single(tmp_path, "l2")
@@ -226,6 +231,7 @@ def test_l2_testbed_by_env_not_plugin_dir(tmp_path):
     assert f23.TESTBED_ENV not in inst.env and f23.CONTEXT_ENV not in inst.env
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("mode", ["subset", "empty"])
 def test_l2_case_selection_exact(tmp_path, mode):
     """C-05（L2-4）：argv 依 ``m.case_ids`` 順序恰含每案一組 ``--case <id>``；子集為空時不呼叫 testpilot。"""
@@ -253,6 +259,7 @@ def test_l2_case_selection_exact(tmp_path, mode):
     assert _testpilot_calls(env) == []
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("variant", ["auth_missing", "forbidden_but_selected", "not_bool"])
 def test_l2_destructive_flag_vs_authorization(tmp_path, variant):
     """C-06（L2-1）：testbed 的 ``allow_destructive`` 與授權、選案不一致時在引擎前 INFRA。"""
@@ -293,6 +300,7 @@ _PRECHECK_NOTES = {
 }
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize(("defect", "layer"),
                          [(defect, layer) for defect in _PRECHECK_DEFECTS for layer in ("l2", "l3")],
                          ids=[f"{defect}-{layer}" for defect in _PRECHECK_DEFECTS for layer in ("l2", "l3")])
@@ -330,6 +338,7 @@ def test_l23_template_prechecks(tmp_path, defect, layer):
 # ---------------------------------------------------------------- L2／L3 報告判讀
 
 
+@pytest.mark.core_portable
 def test_l23_unrequested_case_in_report(tmp_path):
     """C-08（L23-8）：報告出現未要求的案例 id → INFRA，notes 含 ``report contains unrequested case``。"""
     env = _single(tmp_path, "l2")
@@ -343,6 +352,7 @@ def test_l23_unrequested_case_in_report(tmp_path):
     _assert_dispatched(run, env.m)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("variant", ["rc1_no_report", "rc1_with_report"])
 def test_l2_rc_handling(tmp_path, variant):
     """C-09（L23-8）：TestPilot rc≠0 而沒有報告 → INFRA；有報告 → 依報告判定，並在 notes 記 rc。"""
@@ -365,6 +375,7 @@ def test_l2_rc_handling(tmp_path, variant):
     _assert_dispatched(run, env.m)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("tier", ["longrun", "p0,longrun"], ids=["longrun", "p0_longrun"])
 def test_l3_longrun_tier_rejected(tmp_path, tier):
     """C-10（L3-1、裁決第 9 項）：tier 含 longrun → INFRA；監管探測、observer、winexcl、realhw、gate 皆未呼叫。"""
@@ -382,6 +393,7 @@ def test_l3_longrun_tier_rejected(tmp_path, tier):
     _assert_dispatched(run, m)
 
 
+@pytest.mark.core_portable
 def test_l3_unknown_tier_rejected(tmp_path):
     """C-11（L3-1）：tier 含 p0／p1／remote 以外的名稱 → INFRA ``unknown realhw tier``，realhw 未呼叫。"""
     env = _env(tmp_path, "l3")
@@ -395,6 +407,7 @@ def test_l3_unknown_tier_rejected(tmp_path):
     _assert_dispatched(run, m)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("mode", ["subset", "single"])
 def test_l3_tier_selection_equals_frozen_set(tmp_path, mode):
     """C-12（L3-2）：tier 選案須與凍結集合精確相等；只有一案時改用 ``--only``。"""
@@ -486,6 +499,7 @@ def _assert_rpc_calls_use_endpoint(calls: Any, endpoint: str) -> None:
         assert values.get("--endpoint") == [endpoint], argv
 
 
+@pytest.mark.core_portable
 def test_l3_explicit_endpoint_everywhere(tmp_path):
     """C-13（L3-4、P-5，adapter 端）：realhw config 帶 ``endpoint=m.endpoint``；adapter 的 RPC 類 CLI 呼叫都帶 ``--endpoint``。"""
     env = _single(tmp_path, "l3")
@@ -525,6 +539,7 @@ def test_l3_explicit_endpoint_everywhere(tmp_path):
     assert run.identity.get("explicit_endpoint") == endpoint
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("variant", ["mode_systemd_user", "user_enabled", "system_disabled", "system_query_error",
                                      "win_task_present"])
 def test_l3_supervisor_present_refused(tmp_path, variant):
@@ -556,6 +571,7 @@ def test_l3_supervisor_present_refused(tmp_path, variant):
     _assert_dispatched(run, env.m)
 
 
+@pytest.mark.core_portable
 def test_l3_supervisor_absent_proceeds(tmp_path):
     """C-15（L3-3）：on-demand 且兩個 systemd scope 都是 not-found／inactive → realhw 呼叫一次、``supervisor_absent``。"""
     env = _single(tmp_path, "l3")
@@ -572,6 +588,7 @@ def test_l3_supervisor_absent_proceeds(tmp_path):
     assert run.status == "PASS", run.notes
 
 
+@pytest.mark.core_portable
 def test_l3_uart_kind_must_be_native(tmp_path):
     """C-16（L3-4）：config 模板 ``uart_kind: pty-fake`` → INFRA，realhw 未呼叫。"""
     env = _single(tmp_path, "l3")
@@ -586,6 +603,7 @@ def test_l3_uart_kind_must_be_native(tmp_path):
     _assert_dispatched(run, m)
 
 
+@pytest.mark.core_portable
 def test_l3_p0p1_tier_skips_gate(tmp_path):
     """C-17（L3-5、plan）：``tier="p0,p1,remote"`` 以 tier 執行一次 realhw；沒有 observer、gate、winexcl、WAL 複製。"""
     env = _env(tmp_path, "l3")
@@ -608,6 +626,7 @@ def test_l3_p0p1_tier_skips_gate(tmp_path):
     assert run.status == "PASS", run.notes
 
 
+@pytest.mark.core_portable
 def test_l3_preflight_refused_rc2_is_infra(tmp_path):
     """C-18（L23-8）：realhw rc 2（preflight 拒跑，``results: []``）→ INFRA，notes 含 ``realhw preflight refused``。"""
     env = _single(tmp_path, "l3")
@@ -624,6 +643,7 @@ def test_l3_preflight_refused_rc2_is_infra(tmp_path):
 # ---------------------------------------------------------------- 身分列與 verify_run_identity
 
 
+@pytest.mark.core_portable
 def test_l3_unpinned_cli_mismatch(tmp_path):
     """C-19（L23-4）：``meta.cli_identity.pinned=false`` → ``verify_run_identity`` 含 ``cli not pinned``。"""
     env = _single(tmp_path, "l3")
@@ -636,6 +656,7 @@ def test_l3_unpinned_cli_mismatch(tmp_path):
     assert "cli not pinned" in _verify(env, "B", run)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_suite_deployed_tree_sideload_detected(tmp_path, layer):
     """C-20（plan:1958）：替身 activate 把 B 複製到 ``inst.root/versions/v`` 並加寫旁載檔 → 只有 ``deployed tree mismatch``。"""
@@ -662,6 +683,7 @@ def _changed_tree(meta: dict[str, Any]) -> None:
     meta["deployed_content"]["end"]["bundle_tree_sha256"] = "0" * 64
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_suite_deployed_content_missing_or_unstable(tmp_path, layer):
     """C-21（plan）：deployed_content 缺漏、量測錯誤、缺終點 → unmeasured；起訖 tree 不同 → changed during suite。"""
@@ -687,6 +709,7 @@ def _drop_daemon_sha(meta: dict[str, Any]) -> None:
     meta["deployed_content"]["start"]["daemon_sha256"] = None
 
 
+@pytest.mark.core_portable
 def test_l23_identity_never_backfilled(tmp_path):
     """C-22（L23-4）：meta 缺 cli_identity、daemon_sha256、stage3_context 時不得以 manifest 回填（L2、L3 各一次）。"""
     for layer in ("l2", "l3"):
@@ -809,6 +832,7 @@ def _assert_classified(spy: _ClassifySpy,
         assert any(measurement == record for measurement, _ in spy.calls), ("live record not classified", record)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("variant", ["a_runtime", "b_launcher", "b_runtime", "b_start_end_differ", "none",
                                      "a_launcher", "a_none", "a_outside_install"])
 def test_l23_daemon_impl_classified(tmp_path, monkeypatch, variant):
@@ -889,6 +913,7 @@ def test_l23_daemon_impl_classified(tmp_path, monkeypatch, variant):
         assert "deployed daemon outside install" not in violations
 
 
+@pytest.mark.core_portable
 def test_l23_a_side_script_must_match_entry(tmp_path, monkeypatch):
     """C-34（§6.2，L23-5）：A 的 image 是 A 包 runtime、SHA 相符，但 argv 的腳本不在 A 包內 → 分類器回
     ``(None, argv_not_entry)``；A 預期 python → ``daemon implementation mismatch``（一般紅燈，不用 xfail）。
@@ -917,6 +942,7 @@ def test_l23_a_side_script_must_match_entry(tmp_path, monkeypatch):
     assert "daemon implementation mismatch" in violations
 
 
+@pytest.mark.core_portable
 def test_l23_daemon_live_outside_install(tmp_path):
     """C-24（L23-6）：任一 live 量測 ``in_install=false`` 或 ``error="image_unavailable"`` → ``deployed daemon outside install``。"""
     env = _single(tmp_path, "l2")
@@ -932,6 +958,7 @@ def test_l23_daemon_live_outside_install(tmp_path):
         assert "deployed daemon outside install" in _verify(env, "B", run)
 
 
+@pytest.mark.core_portable
 def test_l23_context_mismatch_detects_wrong_report(tmp_path):
     """C-25（L2-3 第二道確認）：新 tp-* 是另一次執行留下的（stage3_context 不同）→ ``run context mismatch``。"""
     env = _single(tmp_path, "l2")
@@ -945,6 +972,7 @@ def test_l23_context_mismatch_detects_wrong_report(tmp_path):
     assert "run context mismatch" in _verify(env, "B", run)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("path", ["precheck_fail", "engine_fail", "ok"])
 def test_l23_endpoints_json_every_path(tmp_path, path):
     """C-26（L23-9）：每條路徑都寫 ``endpoints.json``；持久清單只列 ``m.endpoint``，裝置與鎖為空。"""
@@ -971,6 +999,7 @@ def test_l23_endpoints_json_every_path(tmp_path, path):
         assert isinstance(document.get("ephemeral"), dict), layer
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_l23_safety_not_checked_noted(tmp_path, layer):
     """C-27（L23-10、D7 (a)）：``meta.safety.checked=false`` → notes 記 ``<layer> safety not checked (s3:32)``，不因此 INFRA。"""
@@ -983,6 +1012,7 @@ def test_l23_safety_not_checked_noted(tmp_path, layer):
     assert run.status == "PASS", run.notes
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("variant", ["regression_in_l3", "windows_native_in_l2"])
 def test_l23_runner_layer_mismatch(tmp_path, variant):
     """C-28（L23-1）：regression 只收 l2、realhw 只收 l3；windows-native 仍不支援（5B-4 前 Windows L2 必為 INFRA）。"""
@@ -1005,6 +1035,7 @@ def test_l23_runner_layer_mismatch(tmp_path, variant):
     assert len(_testpilot_calls(env)) == 1
 
 
+@pytest.mark.core_portable
 def test_l23_report_copy_integrity(tmp_path, monkeypatch):
     """C-29（L23-7）：複製後副本被改一個位元組 → INFRA ``report copy differs from the engine output``。"""
     env = _single(tmp_path, "l2")
@@ -1033,6 +1064,7 @@ def test_l23_report_copy_integrity(tmp_path, monkeypatch):
     _assert_dispatched(run, env.m)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"], ids=["l2-linux", "l3-linux"])
 def test_all_runner_reports_match_frozen_required_set(tmp_path, layer):
     """C-30（U13，s3:1613）：T1 鎖的 Linux L2／L3 完整分母；兩側全 PASS、身分無違規、副本報告可直接交 T7 比較。"""
@@ -1087,6 +1119,7 @@ def _assert_remaining_timeout(call: dict[str, Any], expected: float) -> None:
     assert timeout == pytest.approx(expected, abs=1e-6), (timeout, expected)
 
 
+@pytest.mark.core_portable
 def test_l23_timeout_shared_deadline(tmp_path):
     """C-31（L2-4、U11）：共用 deadline 已用光 → INFRA ``case not run after suite timeout``；未用光時引擎 timeout 取剩餘時間。
 
@@ -1126,6 +1159,7 @@ def test_l23_timeout_shared_deadline(tmp_path):
         _assert_remaining_timeout(calls[0], budget - consumed)
 
 
+@pytest.mark.core_portable
 def test_l23_daemon_pid_change_not_violation(tmp_path):
     """C-33（§12.2）：B 側起訖 live 量測 pid 不同，但 image SHA 相同且在安裝內 → 不算任何身分違規。"""
     env = _single(tmp_path, "l3")
@@ -1229,6 +1263,7 @@ def _assert_na_records(run: Any, m: Any, expected: Mapping[str, str], sha256: st
         assert ab_diff._na_record_valid(loaded, code, sha256, case_runners.get(case_id)), (case_id, loaded.problems)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("scenario", ["l2_subset", "l3_subset", "empty_side"])
 def test_l23_adapter_skips_engine_per_disposition(tmp_path, scenario):
     """T-15a（DP-10；R1、R4、R7）：處置規定本側不跑的案不交給引擎。
@@ -1292,6 +1327,7 @@ def test_l23_adapter_skips_engine_per_disposition(tmp_path, scenario):
         _assert_na_records(run, m, skipped[label], sha)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_l23_full_disposition_keeps_5b3_behavior(tmp_path, layer):
     """B-01（R2、R6；守門列）：本出口全 FULL 的凍結處置表，引擎 argv、呼叫次數、報告路徑、身分列與沒有處置表時相同。"""
@@ -1330,6 +1366,7 @@ def test_l23_full_disposition_keeps_5b3_behavior(tmp_path, layer):
         assert with_table == without, label
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize(("layer", "side"), [("l2", "a"), ("l2", "b"), ("l3", "a"), ("l3", "b")],
                          ids=["l2-a", "l2-b", "l3-a", "l3-b"])
 def test_l23_na_record_v2_written(tmp_path, layer, side):
@@ -1373,6 +1410,7 @@ def test_l23_na_record_v2_written(tmp_path, layer, side):
     assert run.status == "PASS", run.notes
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_l23_na_record_write_failure_is_infra(tmp_path, layer):
     """B-03（R3）：NA 紀錄寫不進去 → 本側 INFRA，不得當成已寫。"""
@@ -1396,6 +1434,7 @@ def test_l23_na_record_write_failure_is_infra(tmp_path, layer):
     assert not _has(run, TIER_MISMATCH_NOTE), run.notes
 
 
+@pytest.mark.core_portable
 def test_l23_preflight_ignores_na_cases(tmp_path):
     """B-04（R1、R5）：處置規定本側不跑的破壞性案或需要額外能力（remote 容器）的案，不影響本側的執行前檢查與選案。"""
     env = _env(tmp_path, "l2", case_ids=[REG_PLAIN, REG_DESTRUCTIVE])
@@ -1447,6 +1486,7 @@ def _records_with_argv(node: Any, argv: list[str]) -> list[Mapping[str, Any]]:
     return found
 
 
+@pytest.mark.core_portable
 def test_l3_subset_runs_only_in_tier_order(tmp_path):
     """B-05（R7）：逐案 argv 都是 ``--only <id>``、沒有 ``--tier``／``--skip``，順序等於 tier 凍結選案；
     監管檢查與寫 config 各只做一次且在第一案之前；每次呼叫的 argv、rc、起訖時間都記在 ``realhw-run.json``。"""
@@ -1507,6 +1547,7 @@ def test_l3_subset_runs_only_in_tier_order(tmp_path):
     assert document["rc"] == 1 and run.rc == 1  # 彙總 rc 取最大值
 
 
+@pytest.mark.core_portable
 def test_l3_subset_case_outside_tier_is_infra(tmp_path):
     """B-06（R7）：本側集合小於 tier 選案時，只要有一案不在 tier 的凍結選案內 → INFRA，引擎與監管探測都不呼叫。"""
     env = _env(tmp_path, "l3")
@@ -1532,6 +1573,7 @@ def test_l3_subset_case_outside_tier_is_infra(tmp_path):
     assert _has(run, TIER_MISMATCH_NOTE), run.notes
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("failure", ["launch_error", "timeout", "preflight_refused", "report_invalid"])
 def test_l3_subset_one_case_infra_continues(tmp_path, failure):
     """B-07（R7）：某一案啟動失敗、逾時、preflight 拒跑或報告不可核對 → 本側 INFRA，其餘案照常執行；
@@ -1569,6 +1611,7 @@ def test_l3_subset_one_case_infra_continues(tmp_path, failure):
         assert document["rc"] == aggregated[failure] and run.rc == aggregated[failure], (failing, document)
 
 
+@pytest.mark.core_portable
 def test_l3_subset_shared_deadline(tmp_path):
     """B-08（R7）：整段共用一個 suite 期限；第 2 案後用完，剩下的案不執行並各留一筆說明，本側 INFRA。"""
     env = _env(tmp_path, "l3")
@@ -1639,6 +1682,7 @@ def _assert_preserved_and_merged(run: Any, records: Sequence[Mapping[str, Any]],
     return merged
 
 
+@pytest.mark.core_portable
 def test_l3_subset_reports_preserved_and_merged(tmp_path):
     """B-09（R7）：逐案原始報告位元組相同；合成檔依執行順序串接並帶各原始報告的 SHA256；
     某案缺報告時合成檔不含該案，T7 的 ``compare_l2_reports`` 判缺案。"""
@@ -1707,6 +1751,7 @@ def test_l3_subset_reports_preserved_and_merged(tmp_path):
     assert run_d.status == "INFRA_ERROR", run_d.notes
 
 
+@pytest.mark.core_portable
 def test_l3_subset_merged_keeps_duplicate_of_reported_case(tmp_path):
     """R7：某案的報告多帶另一個「自己也有報告」的案的列 → 合成檔保留重複與其 FAIL，
     T7 的 ``compare_l2_reports`` 看得見（不得濾成乾淨完整的合成檔）。"""
@@ -1736,6 +1781,7 @@ def test_l3_subset_merged_keeps_duplicate_of_reported_case(tmp_path):
     assert compared["verdict"] == "FAIL"
 
 
+@pytest.mark.core_portable
 def test_l3_subset_merged_refused_case_stays_missing(tmp_path):
     """R7：某案 preflight 拒跑（rc 2、``results`` 空）而另一案的報告多帶它的 PASS 列 → 合成檔不得因此補滿。"""
     env = _env(tmp_path, "l3")
@@ -1763,6 +1809,7 @@ def test_l3_subset_merged_refused_case_stays_missing(tmp_path):
     assert compared["verdict"] != "PASS"
 
 
+@pytest.mark.core_portable
 def test_l3_subset_identity_row_per_run(tmp_path):
     """B-10（R7）：每次引擎呼叫一筆身分列（``case_ids`` 只含該案）；任一筆身分不符即違規。"""
     env = _env(tmp_path, "l3")
@@ -1798,6 +1845,7 @@ def test_l3_subset_identity_row_per_run(tmp_path):
     assert "cli not pinned" in _verify(env, "B", run, m)
 
 
+@pytest.mark.core_portable
 def test_l3_subset_merged_write_failure_is_infra(tmp_path, monkeypatch):
     """R7：合成檔寫不出來 → 本側 INFRA（已有 FAIL 時仍 FAIL），``report_path`` 不得指向不存在的檔。"""
     from tools.stage3.suites import l23_common
@@ -1828,6 +1876,7 @@ def test_l3_subset_merged_write_failure_is_infra(tmp_path, monkeypatch):
         assert (Path(run.report_dir) / "realhw-run.json").is_file()
 
 
+@pytest.mark.core_portable
 def test_l3_subset_unexpected_error_keeps_fail(tmp_path, monkeypatch):
     """R7：某一案的判讀拋出非預期例外 → 該案記 note、其餘案照常執行，先前取得的 FAIL 不遺失。"""
     from tools.stage3.suites import l23_common
@@ -1858,6 +1907,7 @@ def test_l3_subset_unexpected_error_keeps_fail(tmp_path, monkeypatch):
     assert [row["id"] for row in merged["results"]] == [expected[0], expected[2]]
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_l23_unrequested_na_case_in_report_is_infra(tmp_path, layer):
     """B-11（R8）：引擎報告出現處置規定本側不跑的案 → INFRA ``report contains unrequested case``。"""
@@ -1881,6 +1931,7 @@ def test_l23_unrequested_na_case_in_report_is_infra(tmp_path, layer):
     assert any(UNREQUESTED_NOTE in note and unrequested in note for note in run.notes), run.notes
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_l23_unreadable_disposition_is_infra(tmp_path, layer):
     """B-12（R1；編排者裁定 2026-12-22 第 3 項）：處置表已凍結但讀不到、格式不合或 SHA 不符 → 本側 INFRA，
@@ -1934,6 +1985,7 @@ def _result_row(case_id: str, verdict: str) -> dict[str, Any]:
     return {"id": case_id, "verdict": verdict}
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("report", ["fail_report", "pass_report", "invalid_report", "no_report"])
 def test_l3_subset_timeout_keeps_verified_fail(tmp_path, report):
     """R9（R7）：逾時判定與報告核對分開。逾時那一案的現存報告照平常方式核對——
@@ -2041,6 +2093,7 @@ def test_l3_subset_timeout_keeps_verified_fail(tmp_path, report):
         assert "cli not pinned" in _verify(env, "B", run, m)
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("layer", ["l2", "l3"])
 def test_l23_tier_timeout_keeps_verified_fail(tmp_path, layer):
     """R9：單次執行的路徑（L2 ``--case``、L3 ``--tier``）也一樣——逾時但已有可核對的 FAIL 時本側 FAIL、
@@ -2113,6 +2166,7 @@ def _systemctl_probes(run: Any) -> dict[tuple[str, str], dict[str, Any]]:
     return found
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("active_rc", [3, 4], ids=["rc3", "rc4"])
 def test_l3_systemd_absent_answers(tmp_path, active_rc):
     """A-1（EN-1，T6-2 L2／L3 接線設計 §2.8、§3.1）：``is-enabled`` rc 4 ``not-found`` 加上 ``is-active`` rc 3 或 4
@@ -2131,6 +2185,7 @@ def test_l3_systemd_absent_answers(tmp_path, active_rc):
     assert {probes[(scope, "is-active")]["rc"] for scope in ("user", "system")} == {active_rc}
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize(
     ("verb", "answer"),
     [
@@ -2187,6 +2242,7 @@ def _after_testpilot(env: f23.L23AbEnv, monkeypatch: Any, hook: Any) -> list[Bas
     return errors
 
 
+@pytest.mark.core_portable
 def test_l2_copy_omits_links_and_credentials(tmp_path, monkeypatch):
     """A-4（EN-4，T6-2 L2／L3 接線設計 §2.8、§3.1）：報告目錄含 by-id 連結、FIFO、``creds.env`` 時，副本都沒有；
     ``regression-run.json`` 的 ``omitted_entries`` 恰好 3 筆（``path`` 為相對路徑、``kind`` 為種類），不含連結目標
@@ -2261,3 +2317,52 @@ def test_l2_copy_omits_links_and_credentials(tmp_path, monkeypatch):
     assert all(isinstance(kind, str) and kind for kind in kinds.values()), omitted
     if hasattr(os, "mkfifo"):
         assert kinds[link_rel] != kinds[fifo_rel], omitted
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線 PR A2：不得動 Windows 端
+
+
+# 參數級平台 marker 放在模組層清單：直接寫在 parametrize 裡，稽核會把兩個平台 marker 併到每一項。
+_WINDOWS_RELEASE_SCOPES = [
+    pytest.param("template", id="template", marks=pytest.mark.core_portable),
+    pytest.param("case", id="case", marks=pytest.mark.posix_only),
+]
+
+
+@pytest.mark.parametrize("scope", _WINDOWS_RELEASE_SCOPES)
+def test_stage3_never_releases_windows_device(tmp_path, monkeypatch, scope):
+    """A-12（UB-4，T6-2 L2／L3 接線設計 §2.9、§3.1）：Stage 3 沒有 Windows 端的自動救援。
+
+    ``template``：L3 模板的 ``win_serialwrap_exe`` 不是空字串 → adapter 拒跑，realhw 未呼叫。
+    ``case``：``win_serialwrap_exe`` 為空而 usbipd attach 一直失敗 → FAIL，Windows 端命令 0 次。"""
+    if scope == "template":
+        env = _single(tmp_path, "l3")
+        doc = _template_doc("l3")
+        doc["win_serialwrap_exe"] = "/nonexistent/win/serialwrap.exe"
+        m = f23.with_template(env.m, doc)
+
+        run = env.run("B", m=m)
+
+        assert run.status == "INFRA_ERROR", run.notes
+        assert _realhw_calls(env) == []
+        _assert_dispatched(run, m)
+        return
+
+    import fakes_usbipd as fu
+    from realhw import drivers
+    from realhw.cases import p1_hotplug
+
+    bench = fu.FakeBench(tmp_path / "bench").install(monkeypatch)
+    bench.attach_rcs = [1, 1, 1]
+    cfg = bench.cfg(stage3=True)
+    assert cfg["win_serialwrap_exe"] == ""
+    windows_calls: list[str] = []
+    for method in ("held_devices", "release", "run"):
+        monkeypatch.setattr(drivers.WinSwCli, method,
+                            lambda _self, *args, _method=method, **_kwargs: windows_calls.append(_method) or {})
+
+    result = p1_hotplug.p1_hp_cycle(bench.ctx(cfg))
+
+    assert (result.verdict, result.category, result.reason_code) == ("FAIL", "environment", "usbipd_device_lost")
+    assert bench.of("attach") == ["8-2"] * 3
+    assert windows_calls == []

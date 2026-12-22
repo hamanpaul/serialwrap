@@ -6,11 +6,13 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import fakes_usbipd as fu
 from realhw import harness
 from realhw.cases import p1_hotplug
 import pytest
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+# 平台 marker 放在各函式（T6-2 L2／L3 接線 PR A2 在本檔加入 posix_only 節點；稽核禁止模組層與函式層混用）。
+pytestmark = [pytest.mark.memory_only]
 
 
 class _Ctx:
@@ -30,6 +32,7 @@ class _Ctx:
         return p.name
 
 
+@pytest.mark.core_portable
 def test_attach_with_rescue_releases_windows_holder_then_succeeds(tmp_path):
     ctx = _Ctx(tmp_path)
     calls = []
@@ -61,6 +64,7 @@ def test_attach_with_rescue_releases_windows_holder_then_succeeds(tmp_path):
     assert ("release", "COM3") in calls
 
 
+@pytest.mark.core_portable
 def test_attach_with_rescue_exhaustion_reports_windows_holder_reason(tmp_path):
     ctx = _Ctx(tmp_path)
 
@@ -84,6 +88,7 @@ def test_attach_with_rescue_exhaustion_reports_windows_holder_reason(tmp_path):
     assert (ok, code) == (False, "windows_daemon_holds_device")
 
 
+@pytest.mark.core_portable
 def test_remote_cases_register_and_rm_live_e2e_is_monkeypatchable(tmp_path, monkeypatch):
     from realhw.cases import remote
 
@@ -100,6 +105,7 @@ def test_remote_cases_register_and_rm_live_e2e_is_monkeypatchable(tmp_path, monk
     assert result.reason_code == "docker_build_failed"
 
 
+@pytest.mark.core_portable
 def test_start_ssh_peer_exports_key_without_absolute_home_literal(tmp_path, monkeypatch):
     from realhw.cases import remote
 
@@ -213,6 +219,7 @@ def _refuse_process(*args, **kwargs):
     raise AssertionError(f"測試不得啟動真實子程序：{args[:1]!r}")
 
 
+@pytest.mark.core_portable
 @pytest.mark.parametrize("variant", ["side", "standalone"])
 def test_remote_resources_use_tag(tmp_path, monkeypatch, variant):
     """A-6（RS-2，T6-2 L2／L3 接線設計 §2.10、§3.1）：有 ``SW_STAGE3_RESOURCE_TAG`` 時，remote 案的容器與網路
@@ -288,3 +295,147 @@ def test_remote_resources_use_tag(tmp_path, monkeypatch, variant):
         ["docker", "cp", f"{peer}:{temp_key}", str(tmp_path / "id_ed25519")],
         ["docker", "exec", "-u", "tester", peer, "rm", "-f", temp_key],
     ]
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線 PR A2：熱插拔的 USB 身分核對
+
+
+_UNCONFIRMED = ("FAIL", "usb_identity_unconfirmed", "environment")
+_HOTPLUG = {"cycle": p1_hotplug.p1_hp_cycle, "reorder": p1_hotplug.p1_hp_reorder}
+
+
+def _hotplug(tmp_path, monkeypatch, name, case, *, stage3=True, arrange=None):
+    """在新的假 bench 上跑一次熱插拔案例；``arrange(bench)`` 安排情境。回傳 (bench, 案例結果)。"""
+    with monkeypatch.context() as patch:
+        bench = fu.FakeBench(tmp_path / name).install(patch)
+        if arrange is not None:
+            arrange(bench)
+        result = _HOTPLUG[case](bench.ctx(bench.cfg(stage3=stage3)))
+    return bench, result
+
+
+def _outcome(result):
+    return (result.verdict, result.reason_code, result.category)
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("case", ["cycle", "reorder"])
+def test_hotplug_confirms_all_boards_first(tmp_path, monkeypatch, case):
+    """A-10（UB-2，T6-2 L2／L3 接線設計 §2.9、§3.1）：第二塊板的 BUSID 被別的裝置占用時，第一次 detach 之前就
+    判 FAIL ``usb_identity_unconfirmed``，detach 0 次。
+
+    「第二塊」取只核對自己要動的板子時抓不到的那一塊：``cycle`` 只動 COM1，壞的是 COM0；``reorder`` 先拔 COM0，
+    壞的是 COM1。``confirmed`` 是對照（身分都對時照常進行）；``state_failed`` 是 ``usbipd state`` 失敗（stdout 仍是
+    完整 JSON），UB-1 規定命令失敗算不成立。"""
+    bystander = {"cycle": "8-1", "reorder": "8-2"}[case]
+
+    def state_failed(bench):
+        bench.state_rc = 1
+
+    scenarios = {"confirmed": None, "second_board_taken": lambda bench: bench.swap(bystander),
+                 "state_failed": state_failed}
+    observed = {}
+    for name, arrange in scenarios.items():
+        bench, result = _hotplug(tmp_path, monkeypatch, name, case, arrange=arrange)
+        observed[name] = {"outcome": _outcome(result), "detach": bench.of("detach"), "attach": bench.of("attach"),
+                          "unguarded": bench.unguarded()}
+
+    moved = {"cycle": (["8-2"], ["8-2"]), "reorder": (["8-1", "8-2"], ["8-2", "8-1"])}[case]
+    refused = {"outcome": _UNCONFIRMED, "detach": [], "attach": [], "unguarded": []}
+    assert observed == {
+        "confirmed": {"outcome": ("PASS", "", ""), "detach": moved[0], "attach": moved[1], "unguarded": []},
+        "second_board_taken": refused,
+        "state_failed": refused,
+    }
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("phase", ["attach", "retry", "restore", "standalone"])
+def test_hotplug_rechecks_before_each_action(tmp_path, monkeypatch, phase):
+    """A-11（UB-3，T6-2 L2／L3 接線設計 §2.9、§3.1）：detach 之後 BUSID 換成別的裝置時，不對它 attach，判 FAIL；
+    重試與 ``_ensure_attached`` 的還原也一樣。Stage 3 的每個 detach／attach 前一個事件必須是 ``usbipd state``。
+    ``standalone``（設定沒有 ``endpoint``）的命令與等待序列和現在相同。"""
+    observed = {}
+
+    def record(name, bench, result, *, count=None, outcome=True):
+        item = {"attach": bench.of("attach"), "unguarded": bench.unguarded()}
+        if count is not None:
+            item["attach"] = bench.of("attach").count(count)
+        item["outcome"] = _outcome(result) if outcome else result.verdict
+        observed[name] = item
+
+    if phase == "attach":
+        swapped = lambda bench: bench.once(("detach", "8-2"), lambda: bench.swap("8-2"))  # noqa: E731
+        record("cycle", *_hotplug(tmp_path, monkeypatch, "cycle", "cycle", arrange=swapped))
+        # reorder 在兩次 detach 之後換掉先回插的 8-2。
+        record("reorder_first", *_hotplug(tmp_path, monkeypatch, "first", "reorder", arrange=swapped), count="8-2")
+        # 8-2 回插當下換掉 8-1：只在兩次 attach 之前核對一次的實作抓不到。
+        between = lambda bench: bench.once(("attach", "8-2"), lambda: bench.swap("8-1"))  # noqa: E731
+        record("reorder_second", *_hotplug(tmp_path, monkeypatch, "second", "reorder", arrange=between), count="8-1")
+        expected = {
+            "cycle": {"attach": [], "unguarded": [], "outcome": _UNCONFIRMED},
+            "reorder_first": {"attach": 0, "unguarded": [], "outcome": _UNCONFIRMED},
+            "reorder_second": {"attach": 0, "unguarded": [], "outcome": _UNCONFIRMED},
+        }
+    elif phase == "retry":
+        def same_device(bench):
+            bench.attach_rcs = [1]
+
+        def other_device(bench):
+            bench.attach_rcs = [1]
+            bench.once(("attach", "8-2"), lambda: bench.swap("8-2"))
+
+        record("same_device", *_hotplug(tmp_path, monkeypatch, "same", "cycle", arrange=same_device))
+        record("other_device", *_hotplug(tmp_path, monkeypatch, "other", "cycle", arrange=other_device))
+        expected = {
+            "same_device": {"attach": ["8-2", "8-2"], "unguarded": [], "outcome": ("PASS", "", "")},
+            "other_device": {"attach": ["8-2"], "unguarded": [], "outcome": _UNCONFIRMED},
+        }
+    elif phase == "restore":
+        # ``_ensure_attached`` 只補 ``usbipd list`` 看不到的 busid，所以情境要讓收尾那次 list 看不到它。
+        # 案例本來會 PASS：回插成功之後換裝置，收尾想 attach 時必須拒絕並改判 FAIL。
+        def cycle_after_attach(bench):
+            bench.once(("attach", "8-2"), lambda: bench.hide_and_swap("8-2"))
+
+        def reorder_after_restart(bench):
+            bench.once(("restart",), lambda: bench.hide_and_swap("8-1"))
+
+        # 案例已經 FAIL（detach 沒被偵測到）：收尾仍不得 attach，判定維持 FAIL（reason_code 見 SPEC-GAPS）。
+        def already_failed(bench):
+            bench.sticky_ready.add("COM1")
+            bench.once(("detach", "8-2"), lambda: bench.hide_and_swap("8-2"))
+
+        record("cycle", *_hotplug(tmp_path, monkeypatch, "cycle", "cycle", arrange=cycle_after_attach))
+        record("reorder", *_hotplug(tmp_path, monkeypatch, "reorder", "reorder", arrange=reorder_after_restart),
+               count="8-1")
+        record("already_failed", *_hotplug(tmp_path, monkeypatch, "failed", "cycle", arrange=already_failed),
+               outcome=False)
+        expected = {
+            "cycle": {"attach": ["8-2"], "unguarded": [], "outcome": _UNCONFIRMED},
+            "reorder": {"attach": 1, "unguarded": [], "outcome": _UNCONFIRMED},
+            "already_failed": {"attach": [], "unguarded": [], "outcome": "FAIL"},
+        }
+    else:
+        def cycle_retry(bench):
+            bench.attach_rcs = [1]
+            bench.once(("detach", "8-2"), lambda: bench.swap("8-2"))
+
+        def cycle_restore(bench):
+            bench.once(("attach", "8-2"), lambda: bench.hide_and_swap("8-2"))
+
+        def reorder_swapped(bench):
+            bench.once(("detach", "8-2"), lambda: bench.swap("8-2"))
+
+        for name, case, arrange in (("cycle_retry", "cycle", cycle_retry),
+                                    ("cycle_restore", "cycle", cycle_restore),
+                                    ("reorder", "reorder", reorder_swapped)):
+            bench, result = _hotplug(tmp_path, monkeypatch, name, case, stage3=False, arrange=arrange)
+            observed[name] = {"events": bench.events, "verdict": result.verdict}
+        start, detach, attach = ("list",), ("detach", "8-2"), ("attach", "8-2")
+        expected = {
+            "cycle_retry": {"events": [start, detach, attach, attach, ("list",)], "verdict": "PASS"},
+            "cycle_restore": {"events": [start, detach, attach, ("list",), attach], "verdict": "PASS"},
+            "reorder": {"events": [start, ("detach", "8-1"), detach, ("sleep", 3), attach, ("sleep", 2),
+                                   ("attach", "8-1"), ("restart",), ("list",)], "verdict": "PASS"},
+        }
+    assert observed == expected
