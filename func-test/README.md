@@ -64,7 +64,7 @@ python func-test/runner.py --mode bridge `
 | `parent_op_id` | 呼叫前 | parallel 子步驟（含其底下巢狀 `repeat`、`assert_any` 等的步驟）為該 parallel 步驟的 op_id，例如 `s001-parallel`；其他為 `null`。由 runner 直接寫入，不由 `step_index` 推算 |
 | `step_index`、`action` | 呼叫前 | 步驟索引與動作；前導與收尾為 `null` |
 | `op_kind` | 呼叫前 | 依注入 socket 參數之前的 argv，以下方固定對照表決定；每列都有這個欄位，值可為 `null` |
-| `cmd_ref` | 呼叫前 | `op_kind` 為 `status` 或 `linked` 時，代入後 argv 中 `--cmd-id` 的值；其他為 `null` |
+| `cmd_ref` | 呼叫前 | `op_kind` 為 `status` 或 `linked` 時，代入後 argv 中 `--cmd-id` 的值（旗標沒有值時為 `null`）；其他為 `null` |
 | `poll` | 呼叫前（`key`、`attempt`）；回應後（`final`） | 只有 runner 宣告為輪詢的呼叫點才是物件 `{key, attempt, final}`，其他為 `null`。`key` 是呼叫點的固定名稱，`attempt` 從 0 起算；`final` 為真表示依這一筆回應離開迴圈，因期限到而離開時沒有任何一列為真 |
 | `argv_template` | 呼叫前 | `_expand` 代入前的 runner 層 argv 模板（BR-N1），例如 `["cmd","status","--cmd-id","{w_{repeat.index}.cmd_id}"]`；沒有模板的呼叫等於 runner 層 argv。`assert_command_resolved` 的 cmd_id 來自 save_as 變數，模板記為 `{<from>.cmd_id}` |
 | `cmd_origin` | 回應解析後、落盤前 | 只有 `op_kind=submit` 的列才有：回應為物件、`ok` 為真且 `cmd_id` 是非空字串時為該 `cmd_id`，否則為 `null`（被拒、`CLI_TIMEOUT`、非 JSON 回應等）。只看 `op_kind`，不看回應有沒有 `cmd_id`（cancel 的回應也帶 `cmd_id`） |
@@ -78,6 +78,8 @@ python func-test/runner.py --mode bridge `
 | `cmd status … --cmd-id <id>` | `status` |
 | 其他帶 `--cmd-id` 的子命令（目前情境只有 `cmd cancel`） | `linked` |
 | 其餘，包括不帶 `--cmd-id` 的 `cmd status` | `null` |
+
+`--cmd-id <id>` 與 `--cmd-id=<id>` 視為相同；`--cmd-id=`（空值）是有旗標、沒有值，`cmd_ref` 為 `null`。重複給旗標時取第一個。比較端核對標記時用同一套規則；沒有值的 `status`、`linked` 列無法關聯到命令，判為未標記。
 
 輪詢由 runner 在呼叫點宣告：`_step_*` 迴圈內的 `_cli` 一律帶 `poll=PollSpec(key, attempt, until)`，迴圈外的不得帶（`tests/test_functest_harness.py::test_runner_loop_cli_calls_declare_poll` 以 AST 守門）。`cli_run` 在逾時、空輸出或非 JSON、正常回應三個分支都先以 `annotate` 補上 `cmd_origin` 與 `poll.final`，併入同一列後才落盤；`_cli` 回傳 `(result, final)`，`wait_ready`、`wait_command_done`、`wait_state`、`wait_cli_until`、`assert_command_resolved` 與 `attach_console` 的 console-list 輪詢只依回傳的 `final` 離開迴圈。各 handler 的成功、失敗與逾時判定不變；`wait_command_done` 查到 `error` 是正常終態，`assert_command_resolved` 收到不 ok 或缺 `command.status` 的回應時在迴圈內失敗離開，該列標 final。
 
