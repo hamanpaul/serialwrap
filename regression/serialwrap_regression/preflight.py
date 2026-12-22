@@ -40,6 +40,20 @@ ensure_realhw_importable()
 from realhw.preflight import version_gate
 
 
+def side_endpoint(cfg: dict[str, Any]) -> str | None:
+    """Stage 3 P-5：testbed 的 ``endpoint`` 鍵（非空字串才算）；未設時回 None，行為與既往相同。
+
+    只有本側 ``ctx.sw`` 與 preflight 的 ``SwCli`` 帶 ``--endpoint``；throwaway daemon 不經此值。
+    """
+    value = cfg.get("endpoint")
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _side_cli(drivers: Any, exe: str, cfg: dict[str, Any]) -> Any:
+    endpoint = side_endpoint(cfg)
+    return drivers.SwCli(exe=exe, endpoint=endpoint) if endpoint else drivers.SwCli(exe=exe)
+
+
 def stale_client_note(path_version: str, pinned_version: str) -> str | None:
     """PATH 上 serialwrap 與 pinned 不一致時的診斷 note（不擋——本 plugin 不用 PATH）。"""
     a = _VERSION_RE.search(path_version or "")
@@ -102,7 +116,7 @@ def _run_preflight_windows(cfg: dict[str, Any]) -> dict[str, Any]:
     if lock_fd is None:
         problems.append("bench.lock 已被其他測試持有")
     try:
-        sw = drivers.SwCli(exe=str(exe))
+        sw = _side_cli(drivers, str(exe), cfg)
         daemon = sw.run("daemon", "status")
         if not daemon.get("ok") or not daemon.get("running"):
             problems.append("serialwrap daemon 未運行")
@@ -121,7 +135,8 @@ def _run_preflight_windows(cfg: dict[str, Any]) -> dict[str, Any]:
         if missing:
             problems.append("板卡未 READY：" + ",".join(missing))
         cli_version = str(sw.run("--version").get("_raw", "")).strip()
-        gate = version_gate(cli_version, daemon_version_probe(sw))
+        daemon_version = daemon_version_probe(sw)
+        gate = version_gate(cli_version, daemon_version)
         if gate:
             problems.append(gate)
         leaked = rp._leaked_daemons()
@@ -147,6 +162,7 @@ def _run_preflight_windows(cfg: dict[str, Any]) -> dict[str, Any]:
             "notes": notes,
             "missing_caps": rp.platform_missing_caps(frontend_ok=frontend_ok, cfg=cfg),
             "deployed_version": cli_version,
+            "daemon_version": daemon_version,
             "daemon_pid": daemon.get("pid"),
             "benchlock_fd": lock_fd,
             "cross_os_guard": cross_os_guard,
@@ -166,7 +182,7 @@ def run_preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     from realhw import drivers, frontends, preflight as rp
 
     exe, _identity = rp.resolve_serialwrap_exe(cfg)
-    sw = drivers.SwCli(exe=exe)
+    sw = _side_cli(drivers, exe, cfg)
     lock_fd = rp.acquire_benchlock(rp.bench_lock_path(cfg))
     try:
         boards_expected = [b["com"] for b in cfg["boards"]]
@@ -193,7 +209,8 @@ def run_preflight(cfg: dict[str, Any]) -> dict[str, Any]:
 
         cli_version = str(sw.run("--version").get("_raw", "")).strip()
         daemon = sw.run("daemon", "status")
-        gate = version_gate(cli_version, daemon_version_probe(sw))
+        daemon_version = daemon_version_probe(sw)
+        gate = version_gate(cli_version, daemon_version)
         if gate is not None:
             ok = False
             problems.append(gate)
@@ -218,6 +235,7 @@ def run_preflight(cfg: dict[str, Any]) -> dict[str, Any]:
                 frontend_ok=frontends.frontend_capability(cfg)[0], cfg=cfg
             ),
             "deployed_version": cli_version,
+            "daemon_version": daemon_version,
             "daemon_pid": daemon.get("pid"),
             "benchlock_fd": lock_fd,
             "cross_os_guard": cross_os_guard,

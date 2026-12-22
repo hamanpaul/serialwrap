@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
+import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -211,3 +214,94 @@ def run_cases(cases: list[Case], ctx: Ctx, *, boards: list[str],
         if not_ready and broken_by is None:
             broken_by = case.id
     return results
+
+
+# ---------------------------------------------------------------- Stage 3 產生端共用輔助（5B-3 P-1、P-4、P-6）
+
+STAGE3_CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
+# P-6（擁有者 12-19 裁決 D7 (a)）：L2／L3 的安全違規來源尚未補上，產生端只誠實標記「未檢查」。
+SAFETY_NOT_CHECKED: dict[str, Any] = {"checked": False, "source": None}
+
+
+class Stage3ContextError(Exception):
+    """``SW_STAGE3_RUN_CONTEXT`` 指向的凍結 context 不可用；``args[0]`` 只含例外型別名（不含訊息與路徑）。"""
+
+
+def load_stage3_context(environ: Any = None) -> dict[str, Any] | None:
+    """P-1：設了 ``SW_STAGE3_RUN_CONTEXT`` 就以 ``tools.stage3.candidate_context`` 驗證七欄位。
+
+    未設（或為空字串）回 None，行為與既往相同；成功回 ``{"sha256", "context"}``；
+    不可讀或格式不符丟 ``Stage3ContextError(<型別名>)``，在 except 區塊外丟出，不串接原例外。
+    """
+    env = os.environ if environ is None else environ
+    raw_path = env.get(STAGE3_CONTEXT_ENV)
+    if not raw_path:
+        return None
+    try:
+        raw = Path(raw_path).read_bytes()
+        # realhw 以 ``python -m realhw`` 或經 regression plugin 載入，repo 根不一定在 sys.path。
+        repo_root = str(Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tools.stage3.candidate_context import load_run_context_bytes
+
+        context = dict(load_run_context_bytes(raw))
+    except Exception as exc:
+        error = type(exc).__name__
+    else:
+        return {"sha256": hashlib.sha256(raw).hexdigest(), "context": context}
+    raise Stage3ContextError(error)
+
+
+def declared_daemon_argv(cli_exe: Any) -> list[str] | None:
+    """P-4：回傳 ``[<install_dir>/<components.daemon.launcher.path>]``；manifest 未宣告 launcher 或該檔不存在時回 None。
+
+    launcher 路徑取 CLI 所屬安裝的 release manifest；雜湊是否屬於宣告的 daemon component 由
+    ``deployed_content.measure`` 自行核對。回 None 時呼叫端照既往不傳 ``daemon_argv``。
+    """
+    from . import deployed_content
+
+    try:
+        install = deployed_content.install_dir(Path(os.fspath(cli_exe)))
+        if install is None:
+            return None
+        manifest = json.loads((install / "release-manifest.json").read_text(encoding="utf-8"))
+        launcher = manifest["components"]["daemon"]["launcher"]["path"]
+        if not isinstance(launcher, str) or not launcher:
+            return None
+        path = install / launcher
+        return [str(path)] if path.is_file() else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def measure_deployed(cli_exe: Any) -> dict[str, Any]:
+    """P-4：以同一個解析後的 CLI 量測部署內容；有宣告 launcher 時補傳 ``daemon_argv``，否則照既往呼叫。"""
+    from . import deployed_content
+
+    daemon_argv = declared_daemon_argv(cli_exe)
+    if daemon_argv is None:
+        return deployed_content.measure(cli_exe)
+    return deployed_content.measure(cli_exe, daemon_argv=daemon_argv)
+
+
+def status_pid(status: Any) -> int | None:
+    """``daemon status`` 回應中大於 0 的 int pid（bool 不算）；沒有時回 None。"""
+    pid = status.get("pid") if isinstance(status, dict) else None
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        return pid
+    return None
+
+
+def end_live_daemon(sw: Any, install: Path | None) -> dict[str, Any]:
+    """P-4：終點 live 量測；pid 取當下的 ``daemon status``。取不到 pid 時記 ``error: "image_unavailable"``。"""
+    from . import deployed_content
+
+    try:
+        pid = status_pid(sw.run("daemon", "status"))
+    except Exception:
+        pid = None
+    if pid is None:
+        return {"pid": None, "image_path": None, "image_sha256": None, "argv": None,
+                "in_install": False, "error": "image_unavailable"}
+    return deployed_content.live_daemon(pid, install)

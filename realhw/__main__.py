@@ -43,6 +43,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args(argv)
 
+    # P-1（Stage 3）：設了 SW_STAGE3_RUN_CONTEXT 就在選案前驗證；不合法 → rc 2，不執行案例、不寫報告。
+    try:
+        stage3_context = harness.load_stage3_context()
+    except harness.Stage3ContextError as exc:
+        error = exc.args[0] if exc.args else "Stage3ContextError"
+        print(f"[preflight] 拒跑：{harness.STAGE3_CONTEXT_ENV} 無效（{error}）")
+        return 2
+
     cfg = harness.load_cfg(args.config)
     uart_kind = cfg.get("uart_kind", "native")
     if uart_kind not in {"native", "pty-fake"}:
@@ -60,13 +68,19 @@ def main(argv: list[str] | None = None) -> int:
     ts = datetime.datetime.now().strftime("%y%m%d-%H%M%S")
     report_dir = Path(args.report_dir or Path.home() / "b-log" / "realhw-reports" / ts)
     resolved, exe_identity = preflight.resolve_serialwrap_exe(cfg)
-    sw = drivers.SwCli(exe=resolved)
+    # P-5／P-8（Stage 3）：設定檔有 endpoint 鍵時，本側 CLI 呼叫一律帶 --endpoint，重啟改用本側 daemon 的
+    # on-demand daemon restart（擁有者 12-19 裁決 D1 (a)）；未設時 SwCli 與 Systemd 照舊。
+    endpoint = cfg.get("endpoint")
+    endpoint = endpoint if isinstance(endpoint, str) and endpoint.strip() else None
+    sw = drivers.SwCli(exe=resolved, endpoint=endpoint) if endpoint else drivers.SwCli(exe=resolved)
+    restart_driver = (drivers.EndpointDaemon(exe=resolved, endpoint=endpoint) if endpoint
+                      else drivers.Systemd())
     win = drivers.WinSwCli(cfg.get("win_serialwrap_exe", ""))
     tmux = drivers.TmuxCtl(cfg["tmux_prefix"])
     human_factory = frontends.make_frontend_factory(cfg, tmux=tmux, sw=sw)
     ctx = harness.Ctx(cfg=cfg, report_dir=report_dir, case_dir=report_dir,
                       sw=sw, tmux=tmux,
-                      usbipd=drivers.Usbipd(cfg["usbipd_exe"]), systemd=drivers.Systemd(),
+                      usbipd=drivers.Usbipd(cfg["usbipd_exe"]), systemd=restart_driver,
                       win=win, human=human_factory)
 
     bench_fd = preflight.acquire_benchlock(preflight.bench_lock_path(cfg))
@@ -105,7 +119,10 @@ def main(argv: list[str] | None = None) -> int:
                 "contract_revision": None,
                 "cases_yaml_sha256": None,
                 "cross_os_guard": cross_os_guard,
+                "safety": dict(harness.SAFETY_NOT_CHECKED),
             }
+            if stage3_context is not None:
+                refused_meta["stage3_context"] = stage3_context
             harness.write_reports(report_dir, refused_meta, [], {})
             return 2
         caps = preflight.collect_capabilities(sw)
@@ -123,7 +140,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg["_version"] = version
         cfg["_git"] = git
         started_at_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        deployed_start = deployed_content.measure(resolved)
+        # P-4：起訖兩次量測都以同一個解析後的 CLI 為對象，有宣告 launcher 時補傳 daemon_argv。
+        deployed_start = harness.measure_deployed(resolved)
         install = Path(deployed_start["install_dir"]) if deployed_start.get("install_dir") else None
         pid = daemon_status.get("pid")
         live = [deployed_content.live_daemon(int(pid), install)] if pid else []
@@ -146,9 +164,16 @@ def main(argv: list[str] | None = None) -> int:
             "capabilities_missing": missing_caps,
             "win_daemon_present": checks.win_daemon_present,
             "win_daemon_holds": list(checks.win_daemon_holds),
+            "safety": dict(harness.SAFETY_NOT_CHECKED),
         }
+        if stage3_context is not None:
+            meta["stage3_context"] = stage3_context
         results = harness.run_cases(selected, ctx, boards=boards, missing_caps=missing_caps)
-        deployed_end = deployed_content.measure(resolved)
+        deployed_end = harness.measure_deployed(resolved)
+        # P-4：終點 live 量測放在第二次 measure 之後、write 之前（test_realhw_pin_gate 釘住的呼叫序）；
+        # 起點量到才量終點，維持「沒有起點 pid 時 daemon_live 為空」的既有行為。
+        if live:
+            live.append(harness.end_live_daemon(sw, install))
         meta["deployed_content"] = deployed_content.bracket(
             deployed_start, deployed_end, live=live)
         hints = {c.id: c.hints for c in selected}
