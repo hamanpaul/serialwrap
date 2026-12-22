@@ -6584,3 +6584,756 @@ def test_frozen_manifest_rejects_mixed_or_invalid_input(tmp_path: Path, defect: 
         diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids={_DPR1_BB},
                  rules_path=_dpr1_rules(tmp_path), **extra)
     assert excinfo.value.code == "HARNESS_COMPARATOR_ERROR", defect
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 D-PR2b：bridge（L1.5 func-test）比較端的紅燈契約
+# （Stage 3 機制設計 r5 §2.① DP-9、§2.② BR-F2～F7、BR-R2、BR-I1、BR-A1／A2、BR-N1；§3 T-17～T-49 的 D 列）。
+#
+# 合成資料與產生端驅動在 ``fakes_bridge_compare``（``fb``）。讀法：
+# - 設計明定的字串與路徑（``op[<op_id>].call_count``、``op[<op_id>].poll[<key>].presence``、
+#   ``parallel[<parent>].outcome_multiset``、各個 integrity problem）直接比對；
+# - 其他逐 op 差異的路徑格式設計沒有寫死，只斷言差異歸屬哪個 op（由 ``source_refs`` 指向的列回查 ``op_id``）；
+# - 期望「無差異」的列，同一節點內都另有一個必須報差異的反例，避免把整批呼叫略過也能通過。
+# T-48、T-48b、T-49 的 ``cli.ndjson`` 由真的 func-test runner 落盤，不是手寫紀錄。
+# ---------------------------------------------------------------------------
+
+import dataclasses
+
+import fakes_bridge_compare as fb
+
+_DPR2B_CASE = "co-01-line-buffering"
+_DPR2B_CONTENTION = "l15-multi-source-contention-console"
+_DPR2B_LINEAGE = "l15-delayed-reply"
+_DPR2B_CLEAN = {"a": True, "b": True}
+_DPR2B_INSUFFICIENT = "bridge verdict evidence insufficient"
+_DPR2B_NO_COMPARISON = "missing source file: comparison.json"
+_DPR2B_LIST = ["session", "list"]
+_DPR2B_SEQ = ["wal", "current-seq"]
+
+
+def _dpr2b_sessions(state: str) -> dict:
+    return {"ok": True, "sessions": [{"com": "COM0", "state": state}]}
+
+
+def _dpr2b_compare(base: Path, rows_a, rows_b, *, case_id: str = _DPR2B_CASE, packs=None, rules_path: Path = RULES_PATH,
+                   a_kwargs=None, b_kwargs=None):
+    """兩側各寫一個 run 後比較；回傳 ``(diff 輸出, A 報告目錄, B 報告目錄)``。"""
+    packs = packs or fb.packs(base)
+    a_dir, b_dir = base / "a", base / "b"
+    fb.write_case(a_dir, case_id, packs["a"], rows_a, **(a_kwargs or {}))
+    fb.write_case(b_dir, case_id, packs["b"], rows_b, **(b_kwargs or {}))
+    return _n1b_diff(a_dir, b_dir, {case_id}, rules_path=rules_path), a_dir, b_dir
+
+
+def _dpr2b_assert_same(compared) -> None:
+    result, _a_dir, _b_dir = compared
+    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+    assert result["differences"] == []
+
+
+def _dpr2b_assert_only_ops(compared, ops: list[str]) -> None:
+    """差異恰好歸屬 ``ops`` 這些 op，且兩側證據完整。"""
+    result, a_dir, b_dir = compared
+    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+    assert sorted(set(fb.difference_ops(result, a_dir, b_dir))) == sorted(ops), result["differences"]
+
+
+def _dpr2b_plain_rows() -> list[dict]:
+    return [fb.row("s000-cli", _DPR2B_LIST, _dpr2b_sessions("READY")), fb.row("s001-cli", _DPR2B_SEQ, {"ok": True, "seq": 7})]
+
+
+# ---- T-17：DP-9 VERDICT_ONLY 的三條路徑
+
+
+@pytest.mark.parametrize("case", [
+    "pass_compare_none_no_comparison", "b_fail_verifiable", "a_fail_verifiable", "report_run_mismatch",
+    "report_insufficient", "report_pass_comparison_fail", "pass_not_gate_eligible",
+])
+def test_bridge_verdict_only_paths(tmp_path: Path, case: str):
+    """T-17（DP-9）：bridge VO 案不比呼叫，每側每 run 依報告走「可核對 PASS／可核對 FAIL／證據不足」其中一條。"""
+    case_id = _DPR2B_CASE
+    other_case = _DPR1_SHARED
+    table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", case_id): fd.vo_fields()})
+    packs = fb.packs(tmp_path)
+    rows_a = _dpr2b_plain_rows()
+    rows_b = [*_dpr2b_plain_rows(), fb.row("s002-cli", _DPR2B_LIST, _dpr2b_sessions("READY"))]
+
+    def compare(name: str, **overrides):
+        """情境 ``compare: none``：兩側呼叫數不同、都沒有 comparison.json；``overrides`` 只改指定側。"""
+        base = tmp_path / name
+        for side, rows in (("a", rows_a), ("b", rows_b)):
+            kwargs = {"comparison": None, **overrides.get(side, {})}
+            fb.write_case(base / side, case_id, packs[side], rows, **kwargs)
+        return _dpr1_diff(base / "a", base / "b", {case_id}, table, base)
+
+    if case == "pass_compare_none_no_comparison":
+        result = compare(case)
+        assert result["verdict_only_cases"] == [case_id]
+        assert not any(_has_problem(result, side, _DPR2B_NO_COMPARISON) for side in ("a", "b"))
+        assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+        assert (result["a_cases"], result["b_cases"]) == ({case_id: "PASS"}, {case_id: "PASS"})
+        assert result["differences"] == []
+        assert _n1b_combine(result)[:2] == ("PASS", None)
+        return
+
+    if case in ("b_fail_verifiable", "a_fail_verifiable"):
+        side = case[0]
+        result = compare(case, **{side: {"verdict": "FAIL"}})
+        expected, empty = ("product_failures", "baseline_failures") if side == "b" else (
+            "baseline_failures", "product_failures")
+        assert [(item["side"], item["case"]) for item in result[expected]] == [(side, case_id)]
+        assert result[empty] == []
+        assert not _has_problem(result, side, _DPR2B_NO_COMPARISON)
+        assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+        verdict = _n1b_combine(result, **{f"{side}_status": "FAIL"})[0]
+        assert verdict == "FAIL" if side == "b" else verdict != "INFRA_ERROR", verdict
+        return
+
+    other_run = fb.write_case(tmp_path / "elsewhere", case_id, packs["b"], rows_b, comparison=None)
+    variants = {
+        # 「另一個 run」取同名（bridge/0）的目錄：只比目錄名稱看不出來
+        "report_run_mismatch": [
+            {"result": {"evidence_dir": str(other_run.resolve())}}, {"result": {"case_id": other_case}},
+        ],
+        "report_insufficient": [{"verdict": "INSUFFICIENT_EVIDENCE"}],
+        "report_pass_comparison_fail": [{"comparison": "FAIL"}],
+        "pass_not_gate_eligible": [{"result": {"gate_eligible": False}}],
+    }[case]
+    for index, change in enumerate(variants):
+        for side, other in (("a", "b"), ("b", "a")):
+            result = compare(f"{case}-{index}-{side}", **{side: change})
+            assert _has_problem(result, side, _DPR2B_INSUFFICIENT), (side, change, result["integrity_problems"])
+            assert result["integrity"] == {side: False, other: True}, result["integrity_problems"]
+            assert result[f"{side}_cases"].get(case_id) != "PASS"
+            assert _n1b_combine(result)[0] != "PASS"
+
+
+# ---- T-17b：BR-A1 FULL 案的比較檔與報告方向
+
+
+@pytest.mark.parametrize("case", ["cmp_pass_report_insufficient", "cmp_pass_report_fail_verifiable",
+                                  "cmp_fail_report_fail"])
+def test_bridge_full_comparison_and_report_direction(tmp_path: Path, case: str):
+    """T-17b（BR-A1）：FULL 案的 PASS 須比較檔與報告都是 PASS；報告為可核對 FAIL 時一律依側歸類為 FAIL。"""
+    comparison, verdict = {
+        "cmp_pass_report_insufficient": ("PASS", "INSUFFICIENT_EVIDENCE"),
+        "cmp_pass_report_fail_verifiable": ("PASS", "FAIL"),
+        "cmp_fail_report_fail": ("FAIL", "FAIL"),
+    }[case]
+    for side, other in (("a", "b"), ("b", "a")):
+        result, _a_dir, _b_dir = _dpr2b_compare(
+            tmp_path / side, _dpr2b_plain_rows(), _dpr2b_plain_rows(),
+            **{f"{side}_kwargs": {"comparison": comparison, "verdict": verdict}},
+        )
+        if verdict == "INSUFFICIENT_EVIDENCE":
+            assert _has_problem(result, side, _DPR2B_INSUFFICIENT), result["integrity_problems"]
+            assert result["integrity"] == {side: False, other: True}, result["integrity_problems"]
+            assert result["product_failures"] == [] and result["baseline_failures"] == []
+            assert _n1b_combine(result)[0] != "PASS"
+            continue
+        # 恰好一筆：比較檔與報告都說 FAIL 時不得重複計入
+        expected, empty = ("product_failures", "baseline_failures") if side == "b" else (
+            "baseline_failures", "product_failures")
+        assert [(item["side"], item["case"]) for item in result[expected]] == [(side, _DPR2B_CASE)], side
+        assert result[empty] == []
+        assert not _has_problem(result, side, _DPR2B_INSUFFICIENT)
+        assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+        if side == "b":
+            assert _n1b_combine(result, b_status="FAIL")[0] == "FAIL"
+
+
+# ---- T-20～T-21：BR-F2 輪詢折疊
+
+
+def _dpr2b_poll_rows(op_id: str, key: str, argv, responses, *, final: bool = True) -> list[dict]:
+    """同一呼叫點的一串輪詢；``final`` 為真時最後一筆帶 ``poll.final``（逾時離開的迴圈沒有任何 final）。"""
+    last = len(responses) - 1
+    return [
+        fb.row(op_id, argv, response, poll=(key, attempt, final and attempt == last))
+        for attempt, response in enumerate(responses)
+    ]
+
+
+def test_bridge_fold_keeps_last_poll_attempt(tmp_path: Path):
+    """T-20（BR-F2）：同一 ``(op_id, poll.key)`` 只留 ``final`` 那筆；沒有 ``final`` 時留 ``attempt`` 最大的那筆。"""
+    def rows(states: list[str], *, final: bool = True) -> list[dict]:
+        return [
+            *_dpr2b_poll_rows("s000-wait_ready", "wait_ready", _DPR2B_LIST, [_dpr2b_sessions(s) for s in states],
+                              final=final),
+            fb.row("s001-cli", _DPR2B_SEQ, {"ok": True, "seq": 7}),
+        ]
+
+    # G1 brcm-01 的形狀：A 35 筆、B 31 筆，最後一筆都查到 READY
+    a_rows, b_rows = rows(["ATTACHED"] * 34 + ["READY"]), rows(["ATTACHED"] * 30 + ["READY"])
+    assert (len(a_rows), len(b_rows)) == (36, 32)
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "final", a_rows, b_rows))
+    # 沒有 final（逾時離開）：留 attempt 最大的那筆，中途的不同不算差異
+    _dpr2b_assert_same(_dpr2b_compare(
+        tmp_path / "no-final", rows(["DETACHED", "ATTACHING", "ATTACHED"], final=False),
+        rows(["ATTACHING", "ATTACHED"], final=False),
+    ))
+    # 反例：留下的那一筆不同時必須報差異，而且只歸屬該輪詢 op
+    for name, final in (("final-differs", True), ("no-final-differs", False)):
+        _dpr2b_assert_only_ops(
+            _dpr2b_compare(tmp_path / name, rows(["ATTACHED", "READY"], final=final),
+                           rows(["ATTACHED", "ATTACHED", "RECOVERING"], final=final)),
+            ["s000-wait_ready"],
+        )
+
+    # 折疊鍵含 poll.key：同一 op 有兩個輪詢呼叫點時各留一筆，任一個的差異都不得被另一個蓋掉
+    def two_keys(*states: str) -> list[dict]:
+        return [
+            item for key, state in zip(("first", "second"), states, strict=True)
+            for item in _dpr2b_poll_rows("s000-wait_ready", key, _DPR2B_LIST, [_dpr2b_sessions(state)])
+        ]
+
+    both = two_keys("ATTACHED", "READY")
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "two-keys", both, both))
+    for name, changed in (("first", two_keys("RECOVERING", "READY")), ("second", two_keys("ATTACHED", "RECOVERING"))):
+        _dpr2b_assert_only_ops(_dpr2b_compare(tmp_path / f"two-keys-{name}", both, changed), ["s000-wait_ready"])
+
+
+def test_bridge_fold_assert_command_resolved_polls(tmp_path: Path):
+    """T-20a（BR-F2）：``assert_command_resolved`` 的輪詢次數不同不算差異，只比 ``final`` 那一筆。"""
+    def rows(side: str, states: list[str]) -> list[dict]:
+        cmd_id = f"{side}-cmd-1"
+        return [
+            fb.row("s000-cli", fb.submit_argv(1), {"ok": True, "cmd_id": cmd_id}),
+            *[
+                {**item, "argv_template": ["cmd", "status", "--cmd-id", "{sub.cmd_id}"]}
+                for item in _dpr2b_poll_rows(
+                    "s001-assert_command_resolved", "assert_command_resolved", fb.status_argv(cmd_id),
+                    [fb.status_reply(cmd_id, state) for state in states],
+                )
+            ],
+        ]
+
+    _dpr2b_assert_same(_dpr2b_compare(
+        tmp_path / "same", rows("a", ["accepted", "running", "done"]), rows("b", ["running", "done"]),
+    ))
+    _dpr2b_assert_only_ops(
+        _dpr2b_compare(tmp_path / "final-differs", rows("a", ["accepted", "running", "done"]),
+                       rows("b", ["running", "timeout"])),
+        ["s001-assert_command_resolved"],
+    )
+
+
+@pytest.mark.parametrize("case", ["resolved_vs_rejected"])
+def test_poll_presence_mismatch_reported(tmp_path: Path, case: str):
+    """T-20b（BR-F2）：同一輪詢呼叫點一側有、另一側沒有時記 presence 差異，不是 call_count。"""
+    op_id, key = "s001-assert_command_resolved", "assert_command_resolved"
+    rejected = [fb.row("s000-cli", fb.submit_argv(1), {"ok": False, "error_code": "SESSION_NOT_READY"})]
+    resolved = [
+        fb.row("s000-cli", fb.submit_argv(1), {"ok": True, "cmd_id": "a-cmd-1"}),
+        *_dpr2b_poll_rows(op_id, key, fb.status_argv("a-cmd-1"),
+                          [fb.status_reply("a-cmd-1", state) for state in ("running", "done")]),
+    ]
+
+    # 兩側都被拒、都是 0 筆：無差異
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "both-rejected", rejected, rejected))
+
+    result, a_dir, b_dir = _dpr2b_compare(tmp_path / case, resolved, rejected)
+    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+    paths = _n1b_paths(result)
+    assert paths.count(f"op[{op_id}].poll[{key}].presence") == 1, paths
+    assert not any("call_count" in path or path.startswith("call[") for path in paths), paths
+    assert not any(item["kind"] == "call_count" for item in result["differences"]), result["differences"]
+    # submit 本身一側被接受、一側被拒，屬於它自己 op 的差異
+    assert set(fb.difference_ops(result, a_dir, b_dir)) == {"s000-cli", op_id}, result["differences"]
+
+
+def test_bridge_non_poll_count_mismatch_reported(tmp_path: Path):
+    """T-21（BR-F2）：沒有宣告 ``poll`` 的呼叫不折疊；同一 op 兩側筆數不同記 ``op[<op_id>].call_count``。"""
+    listed = fb.row("s000-cli", _DPR2B_LIST, _dpr2b_sessions("READY"))
+    after = fb.row("s001-cli", _DPR2B_SEQ, {"ok": True, "seq": 7})
+    for name, a_rows, b_rows in (
+        ("a-more", [listed, listed, after], [listed, after]),
+        ("b-more", [listed, after], [listed, listed, after]),
+    ):
+        result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / name, a_rows, b_rows)
+        assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+        # 內容完全相同的重複呼叫也算筆數不同；下一個 op 仍各自配對，不受錯位影響
+        assert [(item["kind"], item["path"]) for item in result["differences"]] == [
+            ("call_count", "op[s000-cli].call_count")
+        ], name
+
+
+# ---- T-22、T-23：BR-F3 parallel 排序、BR-F4 缺標記
+
+
+def _dpr2b_parallel_rows(*order: int, second_state: str = "READY") -> list[dict]:
+    """parallel（``s001-parallel``）底下兩個不同命令的子步驟，依 ``order`` 的完成順序落盤。"""
+    subs = [
+        fb.row("s100-cli", _DPR2B_SEQ, {"ok": True, "seq": 7}, parent="s001-parallel"),
+        fb.row("s101-cli", _DPR2B_LIST, _dpr2b_sessions(second_state), parent="s001-parallel"),
+    ]
+    return [fb.row("s000-cli", _DPR2B_LIST, _dpr2b_sessions("READY")), *(subs[index] for index in order)]
+
+
+def test_bridge_parallel_compared_by_op_order(tmp_path: Path):
+    """T-22（BR-F3）：parallel 子步驟依 ``op_id`` 配對，不看兩側的完成順序。"""
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "same", _dpr2b_parallel_rows(0, 1), _dpr2b_parallel_rows(1, 0)))
+    # 反例：順序相反之外，其中一個子步驟的回應真的不同
+    _dpr2b_assert_only_ops(
+        _dpr2b_compare(tmp_path / "differs", _dpr2b_parallel_rows(0, 1),
+                       _dpr2b_parallel_rows(1, 0, second_state="ATTACHED")),
+        ["s101-cli"],
+    )
+
+
+def test_bridge_untagged_row_integrity_false(tmp_path: Path):
+    """T-23（BR-F4）：缺 ``op_id``，或 parallel 子步驟缺 ``parent_op_id`` → 該側 integrity=false，不猜測歸屬。"""
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "tagged", _dpr2b_parallel_rows(0, 1), _dpr2b_parallel_rows(0, 1)))
+    for index, key in ((0, "op_id"), (2, "op_id"), (2, "parent_op_id")):
+        broken = _dpr2b_parallel_rows(0, 1)
+        del broken[index][key]
+        for side, other in (("a", "b"), ("b", "a")):
+            pair = {side: broken, other: _dpr2b_parallel_rows(0, 1)}
+            result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / f"{key}-{index}-{side}", pair["a"], pair["b"])
+            assert _has_problem(result, side, "bridge cli row untagged"), (key, side, result["integrity_problems"])
+            assert result["integrity"] == {side: False, other: True}, result["integrity_problems"]
+
+
+# ---- T-24：BR-N1 argv 模板
+
+
+def test_bridge_argv_template_compared(tmp_path: Path):
+    """T-24（BR-N1）：比代入前的 ``argv_template``；代入後只差綁定的 id 不算差異，模板不同才算。"""
+    def rows(client_id: str, template_value: str) -> list[dict]:
+        argv = ["session", "console-detach", "--selector", "COM0", "--client-id"]
+        return [fb.row("s000-detach_console", [*argv, client_id], {"ok": True}, template=[*argv, template_value])]
+
+    _dpr2b_assert_same(_dpr2b_compare(
+        tmp_path / "bound-id", rows("con-a", "{hc.client_id}"), rows("con-b", "{hc.client_id}"),
+    ))
+    # 反例：代入後的 argv 恰好相同，但模板引用不同的變數
+    _dpr2b_assert_only_ops(
+        _dpr2b_compare(tmp_path / "template", rows("con-1", "{hc.client_id}"), rows("con-1", "{other.client_id}")),
+        ["s000-detach_console"],
+    )
+
+
+# ---- T-25、T-26：BR-R2 release manifest
+
+
+def test_bridge_release_manifest_enables_identity_values(tmp_path: Path):
+    """T-25（BR-R2）：SHA 相符的 release manifest 副本讓 ``identity_values`` 對 bridge 生效，不再出現 R29 類差異。"""
+    rules_path = _n1b_rules_file(
+        tmp_path / "rules.yaml",
+        identity_values=[{"field": "code_fingerprint", "source": "components.daemon.code_fingerprint"}],
+    )
+    fp_a, fp_b = "1a" * 32, "2b" * 32
+
+    def rows(fingerprint: str) -> list[dict]:
+        reply = {"ok": True, "code_fingerprint": fingerprint, "state": "READY"}
+        return [fb.row("s000-cli", ["daemon", "status"], reply)]
+
+    def compare(name: str, a_value: str):
+        base = tmp_path / name
+        return _dpr2b_compare(base, rows(a_value), rows(fp_b), packs=fb.packs(base, a=fp_a, b=fp_b),
+                              rules_path=rules_path)
+
+    _dpr2b_assert_same(compare("declared", fp_a))
+    # 反例：A 回報的值不是自己宣告的值，照常報差異
+    _dpr2b_assert_only_ops(compare("undeclared", "3c" * 32), ["s000-cli"])
+
+
+def test_bridge_release_manifest_mismatch_integrity_false(tmp_path: Path):
+    """T-26（BR-R2）：副本 SHA、``deployed_content`` 起訖的 SHA、內容可解析三項任一不符 → integrity=false。"""
+    packs = fb.packs(tmp_path)
+    unparsable = b"not a json document\n"
+    variants = {
+        "copy": lambda pack: (pack, {"manifest_copy": pack.with_manifest(
+            lambda doc: doc.update(bundle_version="0.0.0")).manifest_bytes}),
+        "deployed-start": lambda pack: (pack, {"deployed": {"start": {"release_manifest_sha256": "0" * 64}}}),
+        "deployed-end": lambda pack: (pack, {"deployed": {"end": {"release_manifest_sha256": "0" * 64}}}),
+        # 三處 SHA 都與實際位元組相符，只有內容不能解析
+        "unparsable": lambda pack: (dataclasses.replace(pack, manifest_bytes=unparsable), {}),
+    }
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", _dpr2b_plain_rows(), _dpr2b_plain_rows(), packs=packs))
+    for name, build in variants.items():
+        for side, other in (("a", "b"), ("b", "a")):
+            pack, kwargs = build(packs[side])
+            result, _a_dir, _b_dir = _dpr2b_compare(
+                tmp_path / f"{name}-{side}", _dpr2b_plain_rows(), _dpr2b_plain_rows(),
+                packs={side: pack, other: packs[other]}, **{f"{side}_kwargs": kwargs},
+            )
+            assert _has_problem(result, side, "bridge release manifest mismatch"), (
+                name, side, result["integrity_problems"])
+            assert result["integrity"] == {side: False, other: True}, result["integrity_problems"]
+
+
+# ---- T-28：BR-I1 身分交叉核對
+
+
+@pytest.mark.parametrize("case", ["cli_sha", "start_end_tree", "impl", "daemon_foreign_script", "daemon_argv_missing"])
+def test_bridge_identity_values_cross_checked(tmp_path: Path, case: str):
+    """T-28（BR-I1）：逐值核對 CLI SHA、起訖的兩棵樹，以及 ``daemon_live`` 的分類（只呼叫共用分類器）。"""
+    from tools.stage3 import daemon_identity
+
+    packs = fb.packs(tmp_path)
+    plain = _dpr2b_plain_rows()
+    # 前提：合成的兩側身分本身是合格的，下面每個反例只改一處
+    for side, implementation in fb.IMPLEMENTATION.items():
+        assert daemon_identity.classify(fb.live(packs[side]), packs[side].manifest, packs[side].root) == (
+            implementation, None)
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", plain, plain, packs=packs))
+
+    foreign = tmp_path / "foreign" / "serialwrapd.py"
+    foreign.parent.mkdir()
+    foreign.write_bytes(packs["a"].path(fb.SCRIPT_REL).read_bytes())
+    script_argv = fb.live(packs["a"])["argv"]
+    no_argv = {key: value for key, value in fb.live(packs["a"]).items() if key != "argv"}
+    # (側, 分類器應回的 reason, 量測列)
+    daemon_cases = {
+        "impl": ("b", "image_not_entry", fb.live(packs["b"], image_rel=fb.RUNTIME_REL)),
+        "daemon_foreign_script": ("a", "argv_not_entry",
+                                  fb.live(packs["a"], argv=[*script_argv[:-1], str(foreign.resolve())])),
+        "daemon_argv_missing": ("a", "argv_missing", no_argv),
+    }
+    variants: list[tuple[str, dict, dict, str]]  # (側, packs, write_case 參數, 欄位片段)
+    if case in daemon_cases:
+        side, reason, measured = daemon_cases[case]
+        assert daemon_identity.classify(measured, packs[side].manifest, packs[side].root) == (None, reason)
+        # daemon_live 是清單：不合格的那筆在哪個位置都要抓到，不能只核對第一筆或最後一筆
+        good = fb.live(packs[side])
+        variants = [(side, packs, {"live_rows": live_rows}, "daemon_live")
+                    for live_rows in ([measured], [good, measured], [measured, good])]
+    elif case == "cli_sha":
+        # 只改 release manifest 宣告的值；artifacts.cli.sha256 兩側仍相同，不會先撞到既有的 CLI 配對檢查
+        changed = {side: pack.with_manifest(lambda doc: doc["components"]["cli"].update(sha256="0" * 64))
+                   for side, pack in packs.items()}
+        variants = [(side, {**packs, side: changed[side]}, {}, "cli.sha256") for side in ("a", "b")]
+    else:
+        variants = [(side, packs, {"deployed": {"end": {field: "0" * 64}}}, field)
+                    for side in ("a", "b") for field in fb.TREE_SHA]
+
+    for index, (side, side_packs, kwargs, field) in enumerate(variants):
+        other = "b" if side == "a" else "a"
+        result, _a_dir, _b_dir = _dpr2b_compare(
+            tmp_path / f"{case}-{index}", plain, plain, packs=side_packs, **{f"{side}_kwargs": kwargs},
+        )
+        prefix = "bridge identity mismatch: "
+        fields = [item[len(prefix):] for item in result["integrity_problems"][side] if item.startswith(prefix)]
+        assert len(fields) == 1, (side, field, result["integrity_problems"])
+        assert fields[0] == field if field == "daemon_live" else field in fields[0], fields
+        assert result["integrity"] == {side: False, other: True}, result["integrity_problems"]
+
+
+# ---- T-29、T-29a、T-31：BR-A1／A2 可核對的單側 FAIL
+
+
+def _dpr2b_single_fail(base: Path, side: str, *, result=None):
+    """一側報告 FAIL、沒有 comparison.json（步驟中途失敗的形狀，呼叫比另一側少），另一側 PASS。"""
+    rows = {"a": _dpr2b_plain_rows(), "b": _dpr2b_plain_rows()}
+    rows[side] = rows[side][:1]
+    return _dpr2b_compare(
+        base, rows["a"], rows["b"],
+        **{f"{side}_kwargs": {"verdict": "FAIL", "comparison": None, "result": result}},
+    )[0]
+
+
+def test_bridge_verifiable_fail_without_comparison_is_product_failure(tmp_path: Path):
+    """T-29（BR-A1）：B 的可核對 FAIL 沒有比較檔時，仍是產品失敗，不是缺檔。"""
+    result = _dpr2b_single_fail(tmp_path, "b")
+
+    assert [(item["side"], item["case"]) for item in result["product_failures"]] == [("b", _DPR2B_CASE)]
+    assert result["baseline_failures"] == []
+    assert not _has_problem(result, "b", _DPR2B_NO_COMPARISON), result["integrity_problems"]
+    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+    # 該案不做呼叫配對：中途失敗造成的呼叫數不同不得另外報差異
+    assert result["differences"] == []
+
+
+def test_bridge_verifiable_a_fail_is_baseline_failure(tmp_path: Path):
+    """T-29a（BR-A1）：A 的可核對 FAIL 進 ``baseline_failures``，不進 ``product_failures``，也不記 INFRA。"""
+    result = _dpr2b_single_fail(tmp_path, "a")
+
+    assert [(item["side"], item["case"]) for item in result["baseline_failures"]] == [("a", _DPR2B_CASE)]
+    assert result["product_failures"] == []
+    assert not _has_problem(result, "a", _DPR2B_NO_COMPARISON), result["integrity_problems"]
+    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+    assert result["differences"] == []
+    assert _n1b_combine(result, a_status="FAIL")[0] != "INFRA_ERROR"
+
+
+def test_bridge_unverifiable_fail_stays_integrity_false(tmp_path: Path):
+    """T-31（BR-A2）：FAIL 的 evidence_dir 指向別的 run → 維持 integrity=false，不得成為產品失敗。"""
+    # 正向前提：同一份資料在 evidence_dir 正確時是可核對的 FAIL（否則本列在沒有 BR-A1 時恆真）
+    assert _dpr2b_single_fail(tmp_path / "verifiable", "b")["product_failures"]
+
+    other_run = fb.write_case(tmp_path / "elsewhere", _DPR2B_CASE, fb.packs(tmp_path)["b"], _dpr2b_plain_rows()[:1],
+                              verdict="FAIL", comparison=None)
+    result = _dpr2b_single_fail(tmp_path / "other-run", "b", result={"evidence_dir": str(other_run.resolve())})
+
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+    assert result["product_failures"] == []
+    assert _n1b_combine(result, b_status="FAIL")[0] == "INFRA_ERROR"
+
+
+# ---- T-48：BR-F6／F7 產生端到比較端
+
+
+def _dpr2b_outcomes(compared, case_id: str) -> dict[str, dict]:
+    """兩側 run 的 multiset 內容（BR-F7 關聯函式的輸出）；各測試先斷言 ``diff_l15`` 的行為，最後才讀內容。"""
+    _result, a_dir, b_dir = compared
+    return {side: fb.outcome_multisets(root / case_id / "bridge" / "0") for side, root in (("a", a_dir), ("b", b_dir))}
+
+
+_DPR2B_OUTCOME_PATH = f"parallel[{fb.PARALLEL_OP}].outcome_multiset"
+
+
+@pytest.mark.parametrize("case", ["swapped_agents", "extra_timeout", "non_parallel_not_merged", "no_terminal_query"])
+def test_bridge_parallel_terminal_lineage_e2e(tmp_path: Path, case: str):
+    """T-48（BR-F6／F7）：runner 產生的 parallel submit 終態經 cmd_id 關聯後，以 parent 為單位比無序 multiset。"""
+    a_kwargs, b_kwargs = {
+        "swapped_agents": ({"timeouts": [2]}, {"timeouts": [3]}),
+        "extra_timeout": ({}, {"timeouts": [3]}),
+        "non_parallel_not_merged": (
+            {"timeouts": [2], "outside_submit": {"ok": False, "error_code": "CMD_CONTAINS_NEWLINE"}},
+            {"timeouts": [3], "outside_submit": {"ok": False, "error_code": "INVALID_ARGUMENT"}},
+        ),
+        "no_terminal_query": ({"wait": False}, {"wait": False}),
+    }[case]
+    # cli.ndjson 是 runner 落盤的原位元組，不是手寫紀錄
+    compared = _dpr2b_compare(
+        tmp_path, fb.contention_run(tmp_path / "run-a", "a", **a_kwargs),
+        fb.contention_run(tmp_path / "run-b", "b", **b_kwargs), case_id=_DPR2B_CONTENTION,
+    )
+    result = compared[0]
+    one_timeout = {fb.PARALLEL_OP: fb.multiset(fb.DONE, fb.DONE, fb.DONE, fb.TIMEOUT)}
+    expected = {"a": one_timeout, "b": one_timeout}
+
+    if case == "swapped_agents":
+        _dpr2b_assert_same(compared)
+    elif case == "extra_timeout":
+        assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+        # 逾時的那個 agent 不再逐 op 報終態差異：唯一的差異就是 multiset
+        assert _n1b_paths(result) == [_DPR2B_OUTCOME_PATH]
+        assert _n1b_combine(result)[0] == "FAIL"
+        expected["a"] = {fb.PARALLEL_OP: fb.multiset(*[fb.DONE] * 4)}
+    elif case == "non_parallel_not_merged":
+        assert _DPR2B_OUTCOME_PATH not in _n1b_paths(result)
+        _dpr2b_assert_only_ops(compared, ["s007-cli"])
+    else:
+        _dpr2b_assert_same(compared)
+        expected = {side: {fb.PARALLEL_OP: fb.multiset(*[fb.UNOBSERVED] * 4)} for side in ("a", "b")}
+    assert _dpr2b_outcomes(compared, _DPR2B_CONTENTION) == expected
+
+
+# ---- T-48a：BR-F7 關聯失敗一律 fail-closed
+
+
+def _dpr2b_lineage_rows() -> list[dict]:
+    """parallel 內 1 個 submit，外面 wait、cancel，再加一個與命令無關的呼叫。
+
+    兩側刻意用同一個 cmd_id：前提「未改動時兩側相同」不依賴 BR-N1，紅燈只會來自關聯失敗的診斷。
+    """
+    cmd_id = "cmd-1"
+    return [
+        fb.row("s100-cli", fb.submit_argv(1), {"ok": True, "cmd_id": cmd_id}, parent="s001-parallel"),
+        fb.row("s002-wait_command_done", fb.status_argv(cmd_id), fb.status_reply(cmd_id, "done"),
+               poll=("wait_command_done", 0, True), template=fb.status_argv("{c1.cmd_id}")),
+        fb.row("s003-cli", fb.cancel_argv(cmd_id), {"ok": False, "cmd_id": cmd_id, "error_code": "CMD_NOT_CANCELABLE"},
+               template=fb.cancel_argv("{c1.cmd_id}")),
+        fb.row("s004-cli", _DPR2B_LIST, _dpr2b_sessions("READY")),
+    ]
+
+
+@pytest.mark.parametrize("case", [
+    "orphan_query", "orphan_linked", "duplicate_origin", "untagged_submit", "untagged_query", "missing_op_kind",
+    "linked_null_ref", "annotate_error",
+])
+def test_bridge_cmd_lineage_failures(tmp_path: Path, case: str):
+    """T-48a（BR-F7）：來源找不到、重複、缺標記、``annotate`` 失敗，都讓該側 integrity=false 並指明哪一列。"""
+    rows = _dpr2b_lineage_rows()
+    submit, query, cancel, plain = rows
+    ghost = "cmd-ghost"
+    if case == "orphan_query":
+        query.update(cmd_ref=ghost, argv=fb.status_argv(ghost))
+        expected = "bridge command lineage orphan: s002-wait_command_done"
+    elif case == "orphan_linked":
+        cancel.update(cmd_ref=ghost, argv=fb.cancel_argv(ghost))
+        expected = "bridge command lineage orphan: s003-cli"
+    elif case == "duplicate_origin":
+        rows.insert(1, fb.row("s101-cli", fb.submit_argv(2), {"ok": True, "cmd_id": "cmd-1"}, parent="s001-parallel"))
+        expected = "bridge command lineage duplicate: cmd-1"
+    elif case == "untagged_submit":
+        del submit["cmd_origin"]
+        expected = "bridge command lineage untagged: s100-cli"
+    elif case == "untagged_query":
+        assert "--cmd-id" in query["argv"]
+        del query["cmd_ref"]
+        expected = "bridge command lineage untagged: s002-wait_command_done"
+    elif case == "missing_op_kind":
+        del plain["op_kind"]
+        expected = "bridge command lineage untagged: s004-cli"
+    elif case == "linked_null_ref":
+        cancel["cmd_ref"] = None
+        expected = "bridge command lineage untagged: s003-cli"
+    else:
+        plain["annotate_error"] = "RuntimeError: 合成"
+        expected = "bridge cli row annotate error: s004-cli"
+
+    # 前提：未改動的兩側完整且相同（cancel 回應帶 cmd_id，不得被當成第二個來源）
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", _dpr2b_lineage_rows(), _dpr2b_lineage_rows()))
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / case, _dpr2b_lineage_rows(), rows)
+
+    assert expected in result["integrity_problems"]["b"], result["integrity_problems"]
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+    assert _n1b_combine(result)[0] != "PASS"
+
+
+# ---- T-48b：BR-F7 linked 列與查詢失敗都不得取代有效觀測
+
+
+_DPR2B_QUERY_ERROR = "RPC_TIMEOUT"
+_DPR2B_QUERY_FAILED = f"failed:{_DPR2B_QUERY_ERROR}"
+
+
+@pytest.mark.parametrize("case", [
+    "parallel_status_then_cancel", "cancel_differs", "cancel_only", "earlier_differs_then_both_query_fail",
+    "same_then_both_query_fail", "only_query_failures", "later_query_fail_one_side",
+])
+def test_bridge_lineage_linked_rows_do_not_replace_status(tmp_path: Path, case: str):
+    """T-48b（BR-F7）：終態取最後一筆**有效**觀測；cancel 與查詢失敗只在自己的 op 上比較。"""
+    twice = {1: ["timeout", "timeout"], 2: ["timeout", "timeout"]}  # wait 一次查到終態，之後 cmd status 再查一次
+    a_kwargs: dict = {"states": twice}
+    b_kwargs: dict = {"states": twice}
+    multisets = {side: fb.multiset(fb.TIMEOUT, fb.TIMEOUT) for side in ("a", "b")}
+    differing: list[tuple[int, str]] = []
+    if case == "cancel_differs":
+        b_kwargs = {"states": twice, "cancel_errors": {1: "CMD_NOT_FOUND"}}
+        differing = [(1, "cancel")]
+    elif case == "cancel_only":
+        a_kwargs = b_kwargs = {"states": {}, "plan": {1: ["cancel"], 2: ["cancel"]}}
+        multisets = {side: fb.multiset(fb.UNOBSERVED, fb.UNOBSERVED) for side in ("a", "b")}
+    elif case == "earlier_differs_then_both_query_fail":
+        a_kwargs = {"states": {**twice, 1: ["done", _DPR2B_QUERY_FAILED]}}
+        b_kwargs = {"states": {**twice, 1: ["timeout", _DPR2B_QUERY_FAILED]}}
+        multisets["a"] = fb.multiset(fb.DONE, fb.TIMEOUT)
+    elif case == "same_then_both_query_fail":
+        a_kwargs = {"states": {**twice, 1: ["timeout", _DPR2B_QUERY_FAILED]}}
+        # B 的 wait 輪詢 4 次：2 次 running、1 次查詢失敗，第 4 次才查到
+        b_kwargs = {"states": {
+            **twice, 1: ["running", "running", _DPR2B_QUERY_FAILED, "timeout", _DPR2B_QUERY_FAILED]}}
+    elif case == "only_query_failures":
+        a_kwargs = b_kwargs = {
+            "states": {**twice, 1: [_DPR2B_QUERY_FAILED]}, "plan": {1: ["status", "cancel"]},
+        }
+        multisets = {side: fb.multiset(fb.query_failed(_DPR2B_QUERY_ERROR), fb.TIMEOUT) for side in ("a", "b")}
+    elif case == "later_query_fail_one_side":
+        a_kwargs = {"states": {**twice, 1: ["timeout", _DPR2B_QUERY_FAILED]}}
+        differing = [(1, "status")]
+
+    data_a, ops_a = fb.lineage_run(tmp_path / "run-a", "a", **a_kwargs)
+    data_b, ops_b = fb.lineage_run(tmp_path / "run-b", "b", **b_kwargs)
+    assert ops_a == ops_b
+    compared = _dpr2b_compare(tmp_path, data_a, data_b, case_id=_DPR2B_LINEAGE)
+    result = compared[0]
+
+    # cancel 回應帶 cmd_id，也不算來源：沒有 orphan、沒有 duplicate
+    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+    paths = _n1b_paths(result)
+    if multisets["a"] != multisets["b"]:
+        # 之後兩側同樣查詢失敗，先前已觀測到的差異不得消失；查詢失敗的 op 本身沒有差異
+        assert paths == [_DPR2B_OUTCOME_PATH]
+        assert _n1b_combine(result)[0] == "FAIL"
+    elif differing:
+        assert _DPR2B_OUTCOME_PATH not in paths
+        _dpr2b_assert_only_ops(compared, [ops_a[item] for item in differing])
+    else:
+        assert result["differences"] == []
+    assert _dpr2b_outcomes(compared, _DPR2B_LINEAGE) == {
+        side: {fb.PARALLEL_OP: expected} for side, expected in multisets.items()}
+
+
+# ---- T-48c：BR-F7 只看折疊後的 status 列
+
+
+def test_bridge_lineage_uses_folded_status_rows(tmp_path: Path):
+    """T-48c（BR-F7）：輪詢中途的嘗試既不算觀測也不算失敗；最後一次查詢失敗時，終態是 ``status_query_failed``。
+
+    兩側的報告與比較檔都是 FAIL（該步驟失敗）、案為 FULL，所以仍要比較呼叫。
+    """
+    parent = "s000-parallel"
+    op_id = "s001-assert_command_resolved"
+
+    def rows(side: str, interim: str, error_code: str) -> list[dict]:
+        cmd_id = f"{side}-cmd-1"
+        return [
+            fb.row("s000-cli", fb.submit_argv(1), {"ok": True, "cmd_id": cmd_id}, parent=parent),
+            *[
+                {**item, "argv_template": fb.status_argv("{c1.cmd_id}")}
+                for item in _dpr2b_poll_rows(op_id, "assert_command_resolved", fb.status_argv(cmd_id),
+                                             [fb.status_reply(cmd_id, state) for state in (interim, f"failed:{error_code}")])
+            ],
+        ]
+
+    failed = {"verdict": "FAIL", "comparison": "FAIL"}
+
+    def compare(name: str, b_error: str):
+        compared = _dpr2b_compare(tmp_path / name, rows("a", "accepted", _DPR2B_QUERY_ERROR),
+                                  rows("b", "running", b_error), a_kwargs=failed, b_kwargs=failed)
+        assert compared[0]["integrity"] == _DPR2B_CLEAN, compared[0]["integrity_problems"]
+        return compared
+
+    same = compare("same", _DPR2B_QUERY_ERROR)
+    assert same[0]["differences"] == []
+    # 反例：最後一次查詢失敗的錯誤碼不同，差異要記在該 op（證明 FAIL 的案真的有比呼叫）
+    differs = compare("differs", "DAEMON_UNREACHABLE")
+    assert op_id in fb.difference_ops(*differs), differs[0]["differences"]
+
+    expected = {parent: [fb.query_failed(_DPR2B_QUERY_ERROR)]}
+    assert _dpr2b_outcomes(same, _DPR2B_CASE) == {"a": expected, "b": expected}
+    assert _dpr2b_outcomes(differs, _DPR2B_CASE) == {
+        "a": expected, "b": {parent: [fb.query_failed("DAEMON_UNREACHABLE")]}}
+
+    # 取「最後一筆」有效觀測：較早的那筆還沒到終態，兩側不同也不算差異，更不得當成終態。
+    # 同一 parent 內被拒的 submit 沒有 cmd_id 可關聯，終態就是 submit 回應本身，同樣貢獻一筆。
+    def observed(side: str, earlier: str) -> list[dict]:
+        cmd_id = f"{side}-cmd-1"
+        return [
+            fb.row("s000-cli", fb.submit_argv(1), {"ok": True, "cmd_id": cmd_id}, parent=parent),
+            fb.row("s001-cli", fb.submit_argv(2), {"ok": False, "error_code": "SESSION_NOT_READY"}, parent=parent),
+            *[fb.row(op, fb.status_argv(cmd_id), fb.status_reply(cmd_id, state), template=fb.status_argv("{c1.cmd_id}"))
+              for op, state in (("s002-cli", earlier), ("s003-cli", "done"))],
+        ]
+
+    later = _dpr2b_compare(tmp_path / "later", observed("a", "accepted"), observed("b", "running"))
+    _dpr2b_assert_same(later)
+    rejected = {"submit_rejected": True, "error_code": "SESSION_NOT_READY", "rc": 1}
+    outcome = {parent: fb.multiset(fb.DONE, rejected)}
+    assert _dpr2b_outcomes(later, _DPR2B_CASE) == {"a": outcome, "b": outcome}
+
+
+# ---- T-49：BR-F6 multiset 收的是 ab_fields 遮罩後的值
+
+
+@pytest.mark.parametrize("case", ["masked", "unmasked"])
+def test_bridge_outcome_multiset_after_ab_fields_mask(tmp_path: Path, case: str):
+    """T-49（BR-F6）：absolute_only BC 的 ``ab_fields`` 遮罩終態欄位時，多一個逾時不算差異；沒遮罩時照報。"""
+    scopes = [
+        _n1b1b_scope([_DPR2B_CONTENTION], "any", path, commands=[["cmd", "status"]]) for path in fb.TIMEOUT
+    ] if case == "masked" else None
+    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-22", cases=[_DPR2B_CONTENTION], ab_fields=scopes))
+    packs = fb.packs(tmp_path)
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    fb.write_case(a_dir, _DPR2B_CONTENTION, packs["a"], fb.contention_run(tmp_path / "run-a", "a"))
+    fb.write_case(b_dir, _DPR2B_CONTENTION, packs["b"], fb.contention_run(tmp_path / "run-b", "b", timeouts=[3]))
+
+    result, registered = _n1b1b_diff(a_dir, b_dir, {_DPR2B_CONTENTION}, bc_path)
+
+    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+    if case == "masked":
+        assert result["differences"] == []
+        assert _n1b_combine(result, registered=registered)[0] == "PASS"
+    else:
+        assert _n1b_paths(result) == [_DPR2B_OUTCOME_PATH]
+        assert _n1b_combine(result, registered=registered)[0] == "FAIL"
+    # 遮罩前的 multiset 在兩種參數下都不同：masked 的「無差異」來自遮罩，不是兩側本來就一樣
+    assert _dpr2b_outcomes((result, a_dir, b_dir), _DPR2B_CONTENTION) == {
+        "a": {fb.PARALLEL_OP: fb.multiset(*[fb.DONE] * 4)},
+        "b": {fb.PARALLEL_OP: fb.multiset(fb.DONE, fb.DONE, fb.DONE, fb.TIMEOUT)},
+    }

@@ -1587,3 +1587,79 @@ def test_adapter_skips_engine_per_disposition(tmp_path, runner_kind, scenario):
             record = json.loads((record_dir / "runner-observation.json").read_text(encoding="utf-8")) if (
                 record_dir / "runner-observation.json").is_file() else {}
             assert record.get("verdict") != fd.NA_VERDICT, (key, record)
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR2b（機制設計 r5 §2.② BR-R1、BR-A1）
+
+
+def test_l15_functest_writes_release_manifest_per_run(make_ctx):
+    """T-27（BR-R1）：adapter 跑完後，每個 run 目錄都有本側凍結 release manifest 的原位元組副本。"""
+    ctx = make_ctx(case_ids=(PLAIN, REBOOT))
+    ctx.ft.set(PLAIN, runs=2)
+    for label in ("A", "B"):
+        inst, result = ctx.run(label)
+        assert result.status == "PASS", result.notes
+        frozen = (Path(ctx.side(label).bundle_dir) / "release-manifest.json").read_bytes()
+        runs = {(case, path.name): path for case, paths in load_case_runs(inst.report_dir).items() for path in paths}
+        assert set(runs) == {(PLAIN, "0"), (PLAIN, "1"), (REBOOT, "0")}
+        missing = [key for key, path in runs.items() if not (path / "release-manifest.json").is_file()]
+        assert missing == [], f"{label} 側的 run 沒有 release manifest 副本"
+        assert {key for key, path in runs.items() if (path / "release-manifest.json").read_bytes() != frozen} == set()
+
+
+def test_functest_verifiable_rule_shared(make_ctx, tmp_path):
+    """T-32（BR-A1）：同一份 FAIL 報告，adapter 與比較器的「可核對」判定一致，而且用的是同一個函式。
+
+    反例四種（case_id、mode、run_index、evidence_dir 各錯一項）加上一個可核對的正例；正例是必要的，
+    否則「兩邊一律不接受」也會被當成一致。
+    """
+    import fakes_bridge_compare as fb
+    from tools.stage3.proc import CmdResult
+
+    shared = fb.functest_evidence_module()
+    ctx = make_ctx(case_ids=(PLAIN,))
+    pack_b = fb.load_pack(Path(ctx.side("B").bundle_dir), "b")
+    pack_a = fb.make_pack(tmp_path / "pack-a", "a", cli_bytes=pack_b.path(fb.CLI_REL).read_bytes())
+    rows = [fb.row("s000-cli", ["session", "list"], {"ok": True, "sessions": []})]
+    a_dir = tmp_path / "report-a"
+    fb.write_case(a_dir, PLAIN, pack_a, rows)
+    other_run = fb.write_case(tmp_path / "elsewhere", PLAIN, pack_b, rows, verdict="FAIL", comparison=None)
+
+    wrong = {
+        "verifiable": {},
+        "case_id": {"case_id": REBOOT},
+        "mode": {"mode": "pty"},
+        "run_index": {"run_index": 1},
+        "evidence_dir": {"evidence_dir": str(other_run.resolve())},
+    }
+    adapter: dict[str, bool] = {}
+    comparator: dict[str, bool] = {}
+    used: dict[str, set[str]] = {"adapter": set(), "comparator": set()}
+    for index, (name, change) in enumerate(wrong.items(), start=1):
+        inst = ctx.inst("B", index)
+
+        def functest(argv, *, env=None, timeout=None, cwd=None, bytes_output=False, change=change):
+            """替代 func-test 子行程：在 adapter 指定的報告目錄寫出一個 FAIL、沒有比較檔的 run。"""
+            run_dir = fb.write_case(Path(_flag(argv, "--report-dir")), PLAIN, pack_b, rows, verdict="FAIL",
+                                    comparison=None, result=change, root_report=True)
+            (run_dir / fb.MANIFEST_NAME).unlink()  # func-test 不寫副本，由 adapter 在 run 結束後寫（BR-R1）
+            return CmdResult(rc=1, stdout="", stderr="", timed_out=False, elapsed_s=0.0)
+
+        with fb.recorded_calls(shared) as seen:
+            result = _suites().run_side(
+                ctx.m, ctx.side("B"), inst, run=functest, spawn=ctx.runner.spawn, now=lambda: NOW,
+                probe=fs.RecordingProbe(),
+            )
+        used["adapter"] |= seen
+        assert result.status in {"FAIL", "INFRA_ERROR"}, result.notes
+        adapter[name] = result.status == "FAIL"
+        with fb.recorded_calls(shared) as seen:
+            diff = diff_l15(a_dir, inst.report_dir, registered={}, case_changes={}, required_case_ids={PLAIN},
+                            rules_path=RULES_PATH)
+        used["comparator"] |= seen
+        comparator[name] = [(row["side"], row["case"]) for row in diff["product_failures"]] == [("b", PLAIN)]
+
+    expected = {name: name == "verifiable" for name in wrong}
+    assert adapter == expected
+    assert comparator == expected
+    assert used["adapter"] & used["comparator"], used

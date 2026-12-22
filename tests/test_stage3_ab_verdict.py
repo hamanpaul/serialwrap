@@ -3335,3 +3335,40 @@ def test_l1_results_filtered_by_platform(tmp_path, platform):
     assert f"a02 coverage unproven: {node}" in result["notes"], result["notes"]
     assert any(str(note).startswith(f"na_both alternative coverage unproven: {fd.WAL_CASE}")
                for note in result["notes"]), result["notes"]
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 D-PR2b（Stage 3 機制設計 r5 §2.② BR-A3、§3 T-30）：可核對的單側 FAIL 不得被降成 INFRA。
+# ---------------------------------------------------------------------------
+
+
+def test_combine_bridge_single_side_fail_is_fail(tmp_path: Path):
+    """T-30（BR-A3）：B 的 bridge 案可核對 FAIL、沒有 comparison.json，其他案都乾淨 → 判 FAIL，不是 INFRA。
+
+    以真的 ``diff_l15`` 輸出餵給 ``combine``；判定表本身不改，優先序仍是產品失敗先於完整性。
+    """
+    import fakes_bridge_compare as fb
+
+    failed_case, clean_case = "l15-half-prompt", "co-01-line-buffering"
+    packs = fb.packs(tmp_path)
+    rows = [
+        fb.row("s000-cli", ["session", "list"], {"ok": True, "sessions": [{"com": "COM0", "state": "READY"}]}),
+        fb.row("s001-cli", ["wal", "current-seq"], {"ok": True, "seq": 7}),
+    ]
+    reports = {side: tmp_path / side for side in ("a", "b")}
+    for side, report_dir in reports.items():
+        fb.write_case(report_dir, clean_case, packs[side], rows)
+    fb.write_case(reports["a"], failed_case, packs["a"], rows)
+    fb.write_case(reports["b"], failed_case, packs["b"], rows[:1], verdict="FAIL", comparison=None)
+
+    def judge(required: set[str], b_status: str):
+        diff = diff_l15(reports["a"], reports["b"], registered={}, case_changes={}, required_case_ids=required,
+                        rules_path=RULES_PATH)
+        return diff, ab_verdict.combine("l1.5", a_status="PASS", b_status=b_status, diff=diff, registered={})
+
+    diff, (verdict, reason_code, notes) = judge({failed_case, clean_case}, "FAIL")
+
+    assert (verdict, reason_code) == ("FAIL", None), notes
+    assert [(row["side"], row["case"]) for row in diff["product_failures"]] == [("b", failed_case)]
+    assert diff["b_cases"] == {clean_case: "PASS", failed_case: "FAIL"}
+    assert diff["a_cases"] == {clean_case: "PASS", failed_case: "PASS"}
