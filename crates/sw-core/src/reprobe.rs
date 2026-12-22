@@ -55,8 +55,35 @@ const REPROBE_BACKOFF_S: f64 = 2.0;
 const REPROBE_MAX_INTERVAL_S: f64 = 15.0;
 /// `REPROBE_MAX_ATTEMPTS`。
 pub const REPROBE_MAX_ATTEMPTS: u32 = 10;
+/// R361-4：log 不停時的重探，RX 未曾靜默且持續至少這麼久（`T_busy = max(30 s, timeout_s)` 的下限）。
+pub const REPROBE_BUSY_MIN_S: f64 = 30.0;
+/// R361-4：同一段連續失敗最多幾次不等靜默的重探（`N_busy`，計入 `REPROBE_MAX_ATTEMPTS`）。
+pub const REPROBE_BUSY_MAX_ATTEMPTS: u32 = 3;
 /// `UBOOT_FALLBACK_PROMPTS`。
 pub const UBOOT_FALLBACK_PROMPTS: [&str; 3] = ["^=> $", "^U-Boot> $", "^CFE> $"];
+
+/// R361-4：log 不停時重探的進度（尚未接線：只有介面，行為與 `prepare` 相同）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BusyReprobe {}
+
+impl BusyReprobe {
+    /// 登入或重探失敗。
+    pub fn note_failure(&mut self, _now: Mono) {}
+
+    /// 收到 RX；`last_rx` 為前一次 RX。
+    pub fn on_rx(&mut self, _last_rx: Option<Mono>, _now: Mono) {}
+}
+
+/// 同 `prepare`，另帶 log 不停時的重探進度。
+pub fn prepare_with_busy(
+    r: &mut ReprobeState,
+    q: &mut QuietState,
+    inp: &ReprobeInput,
+    _busy: &mut BusyReprobe,
+    now: Mono,
+) -> Option<ReprobeAction> {
+    prepare(r, q, inp, now)
+}
 
 fn secs_ns(s: f64) -> Mono {
     (s * 1_000_000_000.0).round() as Mono

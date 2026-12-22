@@ -882,3 +882,211 @@ fn wp56_probe_planning_resumes_at_grace_expiry() {
     assert!(!q.failed);
     assert_eq!(q.attempts, 0);
 }
+
+// ── issue 361 R361-4（OD-121 D2 b）：log 不停時，不等 RX 靜默的有界重探（情況表 E1～E6）。
+// E6 由既有的 `prepare_decisions_match_python_golden` 與 `rx_not_idle_for_3s_and_single_flight` 鎖定：
+// 沒有 busy 輸入時（`prepare`）結果不變。
+
+/// `T_busy`：prpl-template 的 `timeout_s` 小於 30 s，取下限。
+const I361_T_BUSY: Mono = 30_000_000_000;
+
+/// ATTACHED、裝置在場、有 bridge；上一筆 RX 在 50 ms 前（log 不停）。
+fn i361_owned(last_error: &str, now: Mono) -> Owned {
+    let mut o = wp56_owned("ATTACHED", Some(last_error), secs(now));
+    o.last_rx_mono = Some(now - 50_000_000);
+    o
+}
+
+/// 失敗時刻為 `failed_at` 的一段。
+fn i361_busy(failed_at: Mono) -> BusyReprobe {
+    let mut busy = BusyReprobe::default();
+    busy.note_failure(failed_at);
+    busy
+}
+
+fn i361_prepare(
+    r: &mut ReprobeState,
+    busy: &mut BusyReprobe,
+    last_error: &str,
+    now: Mono,
+) -> Option<ReprobeAction> {
+    let o = i361_owned(last_error, now);
+    prepare_with_busy(r, &mut QuietState::default(), &o.input(), busy, now)
+}
+
+#[test]
+fn i361_reprobe_busy_rx_eligible_after_t_busy() {
+    let t0 = t(1000.0);
+    let now = t0 + I361_T_BUSY;
+    let mut r = ReprobeState::default();
+    let mut busy = i361_busy(t0);
+    assert_eq!(
+        i361_prepare(&mut r, &mut busy, "READY_PROMPT_TIMEOUT", now),
+        Some(ReprobeAction::Probe)
+    );
+    assert_eq!(
+        r,
+        ReprobeState {
+            attempts: 0,
+            next_reprobe_at: Some(now + t(2.0)),
+            exhausted: false,
+            inflight: true,
+        }
+    );
+
+    // `timeout_s` 大於 30 s 時以它為準。
+    let mut o = i361_owned("READY_PROMPT_TIMEOUT", t0);
+    o.profile.template.timeout_s = 60.0;
+    for (at, want) in [
+        (t0 + t(60.0) - 1, None),
+        (t0 + t(60.0), Some(ReprobeAction::Probe)),
+    ] {
+        o.last_rx_mono = Some(at - 50_000_000);
+        let got = prepare_with_busy(
+            &mut ReprobeState::default(),
+            &mut QuietState::default(),
+            &o.input(),
+            &mut i361_busy(t0),
+            at,
+        );
+        assert_eq!(got, want, "timeout_s=60，失敗後 {} s", secs(at - t0));
+    }
+}
+
+#[test]
+fn i361_reprobe_busy_rx_waits_until_t_busy() {
+    let t0 = t(1000.0);
+    let mut r = ReprobeState::default();
+    let mut busy = i361_busy(t0);
+    assert_eq!(
+        i361_prepare(&mut r, &mut busy, "READY_PROMPT_TIMEOUT", t0 + I361_T_BUSY - 1),
+        None
+    );
+    assert_eq!(r, ReprobeState::default());
+}
+
+#[test]
+fn i361_reprobe_busy_rx_capped_at_n_busy() {
+    let mut failed_at = t(1000.0);
+    let mut r = ReprobeState::default();
+    let mut q = QuietState::default();
+    let mut busy = i361_busy(failed_at);
+    for k in 1..=REPROBE_BUSY_MAX_ATTEMPTS {
+        // 退避（2、4、8 s）都短於 T_busy，所以下一次在「前一次失敗＋T_busy」。
+        let due = failed_at + I361_T_BUSY;
+        // 失敗碼換成集合內的另一個碼，仍算同一段。
+        let code = ["READY_PROMPT_TIMEOUT", "PROMPT_UNAVAILABLE", "LOGIN_PROMPT_TIMEOUT"]
+            [(k - 1) as usize];
+        assert_eq!(i361_prepare(&mut r, &mut busy, code, due - 1), None, "第 {k} 次早 1 ns");
+        assert_eq!(
+            i361_prepare(&mut r, &mut busy, code, due),
+            Some(ReprobeAction::Probe),
+            "第 {k} 次"
+        );
+        failed_at = due + t(2.0);
+        assert!(finish_probe(&mut r, &mut q, false, None, failed_at).is_some());
+        busy.note_failure(failed_at);
+        assert_eq!(r.attempts, k, "計入總預算");
+    }
+    for wait in [30.0, 60.0, 600.0] {
+        assert_eq!(
+            i361_prepare(&mut r, &mut busy, "READY_PROMPT_TIMEOUT", failed_at + t(wait)),
+            None,
+            "第 {} 次不再略過靜默閘",
+            REPROBE_BUSY_MAX_ATTEMPTS + 1
+        );
+    }
+
+    // RX 靜默滿 3 s：原規則照常重探。
+    let now = failed_at + t(700.0);
+    let mut o = i361_owned("READY_PROMPT_TIMEOUT", now);
+    o.last_rx_mono = Some(now - t(3.0));
+    assert_eq!(
+        prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, now),
+        Some(ReprobeAction::Probe)
+    );
+    finish_probe(&mut r, &mut q, false, None, now);
+    busy.note_failure(now);
+
+    // 靜默之後 RX 又不停：另起一段，重新計滿 T_busy，`N_busy` 重新計。
+    let resumed = now + t(1.0);
+    busy.on_rx(Some(now - t(3.0)), resumed);
+    assert_eq!(
+        i361_prepare(&mut r, &mut busy, "READY_PROMPT_TIMEOUT", resumed + I361_T_BUSY - 1),
+        None
+    );
+    assert_eq!(
+        i361_prepare(&mut r, &mut busy, "READY_PROMPT_TIMEOUT", resumed + I361_T_BUSY),
+        Some(ReprobeAction::Probe)
+    );
+}
+
+#[test]
+fn i361_reprobe_busy_rx_respects_guards() {
+    let t0 = t(1000.0);
+    let now = t0 + I361_T_BUSY;
+    type Guard = fn(&mut Owned, &mut ReprobeState, &mut QuietState);
+    let guards: [(&str, Guard); 14] = [
+        ("human_active", |o, _, _| o.human_active = true),
+        ("boot quiet", |_, _, q| q.arm(t(1000.0))),
+        ("boot evidence wait", |_, _, q| {
+            q.begin_boot_evidence_wait(t(1000.0))
+        }),
+        ("exhausted", |_, r, _| r.exhausted = true),
+        ("總預算用盡", |_, r, _| r.attempts = REPROBE_MAX_ATTEMPTS),
+        ("single-flight", |_, r, _| r.inflight = true),
+        ("退避未到", |_, r, _| r.next_reprobe_at = Some(t(1030.5))),
+        ("CREDENTIALS_UNRESOLVED", |o, _, _| {
+            o.last_error = Some("CREDENTIALS_UNRESOLVED".into())
+        }),
+        ("RX_FLOOD", |o, _, _| o.last_error = Some("RX_FLOOD".into())),
+        ("passthrough", |o, _, _| {
+            o.profile.template.platform = "passthrough".into()
+        }),
+        ("無 bridge", |o, _, _| o.has_bridge = false),
+        ("裝置不在場", |o, _, _| o.device_present = false),
+        // R361-4 只適用 ATTACHED。
+        ("DETACHED", |o, _, _| o.state = "DETACHED".into()),
+        // D6 a：console unlock 要求 RX 靜默，在 log 中重探只會落到不可重探的 CONSOLE_UNLOCK_IDLE_TIMEOUT。
+        ("console unlock profile", |o, _, _| {
+            o.profile.template.console_unlock_env = Some("SW_T_UNLOCK".into())
+        }),
+    ];
+    for (name, apply) in guards {
+        let mut o = i361_owned("READY_PROMPT_TIMEOUT", now);
+        let mut r = ReprobeState::default();
+        let mut q = QuietState::default();
+        let mut busy = i361_busy(t0);
+        apply(&mut o, &mut r, &mut q);
+        assert_eq!(
+            prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, now),
+            None,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn i361_reprobe_busy_rx_error_set() {
+    let t0 = t(1000.0);
+    let now = t0 + I361_T_BUSY;
+    for (code, want) in [
+        ("READY_PROMPT_TIMEOUT", true),
+        ("POST_LOGIN_CMD_TIMEOUT", true),
+        ("BCM_PROMPT_TIMEOUT", true),
+        ("SHELL_PROMPT_TIMEOUT", true),
+        ("PRPL_PROMPT_TIMEOUT", true),
+        ("LOGIN_PROMPT_TIMEOUT", true),
+        ("PROMPT_UNAVAILABLE", true),
+        ("READY_NONCE_TIMEOUT", false),
+        ("RX_FLOOD", false),
+        ("TRANSPORT_STALL", false),
+        ("PROMPT_TIMEOUT", false),
+        ("CONSOLE_UNLOCK_PROMPT_TIMEOUT", false),
+        ("LOGIN_REQUIRED", false),
+        ("BOOTLOADER_STUCK", false),
+    ] {
+        let got = i361_prepare(&mut ReprobeState::default(), &mut i361_busy(t0), code, now);
+        assert_eq!(got, want.then_some(ReprobeAction::Probe), "{code}");
+    }
+}

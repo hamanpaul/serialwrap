@@ -7844,6 +7844,11 @@ pub enum WaitMatchOutcome {
 }
 
 impl RxShared {
+    /// 取出並清空登入等待的命中來源（issue 361；尚未接線）。
+    pub fn take_login_matches(&self) -> Vec<crate::login_wait::LoginMatch> {
+        Vec::new()
+    }
+
     /// Python `wait_for_regex`（整窗或自絕對偏移 `from` 起）＋SC-30 取消：先比對、再看期限；未命中時以
     /// `Clock::wait_until_or_cancel` 等到期限或「RX／clear／取消」喚醒（P7 Task 3 先行實作）。
     pub fn wait_for_regex_cancellable(

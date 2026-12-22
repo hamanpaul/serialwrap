@@ -43,12 +43,19 @@ struct Reaction {
     after_s: Option<f64>,
 }
 
+/// 排程事件：RX，或一筆已寫出的 human TX（issue 361：登入等待期間的 human 輸入守門）。
+#[derive(Clone, Debug)]
+enum Due {
+    Rx(String),
+    HumanTx,
+}
+
 /// 時間一律以 `f64` 秒（自 `BASE` 起）累加，與 Python `VirtualClock`（`now += d`）的浮點誤差逐位相同；
 /// `mono_ns` 取 `BASE + floor(now * 1e9)`。
 #[derive(Default)]
 struct ClockState {
     now: f64,
-    pending: Vec<(f64, u64, String)>,
+    pending: Vec<(f64, u64, Due)>,
     seq: u64,
     cancel_at: Option<f64>,
 }
@@ -91,12 +98,12 @@ impl ScriptClock {
         self.rx.append(text.as_bytes(), now, 1, seq);
     }
 
-    fn schedule(&self, after_s: f64, text: String) {
+    fn schedule(&self, after_s: f64, due: Due) {
         let mut st = self.st.lock().unwrap();
         st.seq += 1;
         let at = st.now + after_s;
         let seq = st.seq;
-        st.pending.push((at, seq, text));
+        st.pending.push((at, seq, due));
         st.pending
             .sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     }
@@ -118,8 +125,11 @@ impl ScriptClock {
             }
             (due, cancel_now)
         };
-        for text in due {
-            self.append_now(&text);
+        for item in due {
+            match item {
+                Due::Rx(text) => self.append_now(&text),
+                Due::HumanTx => self.rx.record_human_tx_for_test(b"x", self),
+            }
         }
         if cancel_now {
             if let Some(c) = self.cancel.lock().unwrap().as_ref() {
@@ -207,7 +217,7 @@ impl Inner {
             }
             let rx = r.rx.replace("{nonce}", &self.last_nonce.lock().unwrap());
             match r.after_s.filter(|s| *s != 0.0) {
-                Some(after) => self.clock.schedule(after, rx),
+                Some(after) => self.clock.schedule(after, Due::Rx(rx)),
                 None => self.clock.append_now(&rx),
             }
             return;
@@ -272,7 +282,7 @@ type NonceFn = dyn Fn() -> String + Send + Sync;
 #[derive(Default)]
 pub struct LoginRigBuilder {
     initial_rx: String,
-    scheduled_rx: Vec<(f64, String)>,
+    scheduled: Vec<(f64, Due)>,
     reactions: Vec<Reaction>,
     nonces: Vec<String>,
     rx_bytes_10s: Option<u64>,
@@ -294,7 +304,12 @@ impl LoginRigBuilder {
     }
     /// 從虛擬時鐘起點延遲注入非 TX 觸發的 RX。
     pub fn rx_after(mut self, after_s: f64, text: &str) -> Self {
-        self.scheduled_rx.push((after_s, text.to_string()));
+        self.scheduled.push((after_s, Due::Rx(text.to_string())));
+        self
+    }
+    /// 虛擬時間 `after_s` 秒時登記一筆 human TX（RX 邊界為當下的視窗結尾）；同一時刻依加入順序遞送。
+    pub fn human_tx_after(mut self, after_s: f64) -> Self {
+        self.scheduled.push((after_s, Due::HumanTx));
         self
     }
     fn push(mut self, on: On, m: &str, rx: &str, after_s: Option<f64>) -> Self {
@@ -315,8 +330,14 @@ impl LoginRigBuilder {
     pub fn on_prefix(self, m: &str, rx: &str) -> Self {
         self.push(On::Prefix, m, rx, None)
     }
+    pub fn on_prefix_after(self, m: &str, rx: &str, after_s: f64) -> Self {
+        self.push(On::Prefix, m, rx, Some(after_s))
+    }
     pub fn on_secret(self, rx: &str) -> Self {
         self.push(On::Secret, "", rx, None)
+    }
+    pub fn on_secret_after(self, rx: &str, after_s: f64) -> Self {
+        self.push(On::Secret, "", rx, Some(after_s))
     }
     pub fn on_any(self, rx: &str) -> Self {
         self.push(On::Any, "", rx, None)
@@ -374,8 +395,8 @@ impl LoginRigBuilder {
         if !self.initial_rx.is_empty() {
             clock.append_now(&self.initial_rx);
         }
-        for (after_s, text) in self.scheduled_rx {
-            clock.schedule(after_s, text);
+        for (after_s, due) in self.scheduled {
+            clock.schedule(after_s, due);
         }
         let cancel = RunCancel::new(&rx);
         *clock.cancel.lock().unwrap() = Some(cancel.clone());

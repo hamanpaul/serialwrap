@@ -851,3 +851,108 @@ fn df27_attached_post_login_timeout_reprobes_existing_bridge_to_ready() {
     assert_eq!(p["reprobe_attempts"], PyValue::from(0));
     assert_eq!(p["next_reprobe_at"], PyValue::Null);
 }
+
+// ── issue 361 R361-4（OD-121 D2 b）：log 不停時的有界重探接線（情況表 E7、E8）。
+
+const I361_LOG: &[u8] = b"[    5.0] eth0: link up\r\n";
+/// `T_busy`：PRPL_PROFILE 的 `timeout_s` 為 2 s，取下限 30 s。
+const I361_T_BUSY: Duration = Duration::from_secs(30);
+const I361_STEP: Duration = Duration::from_millis(50);
+
+/// 每推進 50 ms 注入一行 log，直到 `d`；回傳期間的效果。
+fn i361_advance_with_log(h: &mut CoreHarness, d: Duration) -> Vec<Effect> {
+    let mut all = Vec::new();
+    let mut left = d;
+    while left > Duration::ZERO {
+        let step = left.min(I361_STEP);
+        left -= step;
+        all.extend(h.advance(step));
+        all.extend(h.rx(I361_LOG));
+    }
+    all
+}
+
+fn i361_login_count(fx: &[Effect]) -> usize {
+    fx.iter()
+        .filter(|e| matches!(e, Effect::StartLogin { .. }))
+        .count()
+}
+
+fn i361_finish(h: &mut CoreHarness, run: (u64, u64), result: LoginOutcome) {
+    h.feed(ControlEvent::LoginFinished {
+        epoch: run.0,
+        fsm_gen: run.1,
+        result,
+        after_rx_seq: None,
+    });
+}
+
+/// 從失敗起一直有 log：恰好在 `T_busy` 發起一次重探。
+fn i361_next_busy_probe(h: &mut CoreHarness, what: &str) -> (u64, u64) {
+    let fx = i361_advance_with_log(h, I361_T_BUSY - I361_STEP);
+    assert_eq!(i361_login_count(&fx), 0, "{what}：T_busy 之前不得重探");
+    let fx = i361_advance_with_log(h, I361_STEP);
+    assert_eq!(i361_login_count(&fx), 1, "{what}：T_busy 到期恰好一次");
+    start_login(&fx).unwrap()
+}
+
+#[test]
+fn i361_core_busy_rx_auto_reprobe_reaches_ready() {
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    let run = i361_next_busy_probe(&mut h, "第 1 次");
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0), "完成才計次");
+    i361_finish(&mut h, run, LoginOutcome::Ready);
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("READY"));
+    assert_eq!(p["last_error"], PyValue::Null);
+    assert_eq!(p["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(p["next_reprobe_at"], PyValue::Null);
+}
+
+#[test]
+fn i361_core_busy_rx_reprobe_failure_backs_off() {
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    for k in 1..=3i64 {
+        let run = i361_next_busy_probe(&mut h, &format!("第 {k} 次"));
+        i361_finish(&mut h, run, LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()));
+        let p = h.public();
+        assert_eq!(p["state"], PyValue::from("ATTACHED"));
+        assert_eq!(p["last_error"], PyValue::from("READY_PROMPT_TIMEOUT"));
+        assert_eq!(p["reprobe_attempts"], PyValue::from(k));
+    }
+    let fx = i361_advance_with_log(&mut h, Duration::from_secs(120));
+    assert_eq!(i361_login_count(&fx), 0, "N_busy 用完、RX 不靜默：不再重探");
+    assert_eq!(h.public()["reprobe_exhausted"], PyValue::Bool(false));
+
+    // RX 靜默滿 3 s：回到原本的靜默閘；失敗後 log 又不停，另起一段。
+    let fx = advance_collect(&mut h, 3);
+    assert_eq!(i361_login_count(&fx), 1, "靜默後照原規則重探");
+    i361_finish(
+        &mut h,
+        start_login(&fx).unwrap(),
+        LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()),
+    );
+    h.rx(I361_LOG);
+    i361_next_busy_probe(&mut h, "靜默後的新一段");
+}
+
+#[test]
+fn i361_core_busy_rx_probe_skipped_while_manual_attach_does_not_consume_n_busy() {
+    // 手動 attach 占用 probe 期間，重探規劃會被跳過；沒有真的送出的規劃不得消耗 N_busy。
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    let (_reply, fx) = h.rpc_deferred(SessionRequest::SessionAttach);
+    let manual = start_login(&fx).expect("手動 attach 起 probe");
+    let fx = i361_advance_with_log(&mut h, Duration::from_secs(120));
+    assert_eq!(i361_login_count(&fx), 0, "probe 被占用");
+    i361_finish(&mut h, manual, LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()));
+    for k in 1..=3 {
+        let run = i361_next_busy_probe(&mut h, &format!("手動 probe 失敗後第 {k} 次"));
+        i361_finish(&mut h, run, LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()));
+    }
+}
