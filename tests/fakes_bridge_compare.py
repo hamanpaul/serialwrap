@@ -246,6 +246,7 @@ def write_case(
         report_dir, case_id, side=pack.side, runner="bridge", run_index=run_index,
         verdict="PASS" if comparison is None else comparison, calls=[],
         missing=("comparison.json",) if comparison is None else (),
+        functest_report=False,  # 逐案報告由本函式依 ``result``／``root_report`` 自己寫
         artifact_overrides={
             "cli": {"sha256": sha256(pack.path(CLI_REL).read_bytes())},
             "daemon": {

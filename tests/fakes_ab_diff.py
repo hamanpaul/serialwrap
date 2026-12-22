@@ -271,6 +271,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -432,6 +433,83 @@ def _release_manifest_value(identity: Mapping[str, Any]) -> dict[str, Any]:
         },
         "pairing": {"rule": "exact", "cli_version": "0.5.1", "daemon_version": "0.5.1"},
     }
+
+
+def _bridge_release_manifest_bytes(identity: Mapping[str, Any], side: str) -> bytes:
+    """bridge run 的 ``release-manifest.json`` 副本（Stage 3 機制設計 r5 BR-R1）。
+
+    A 側的 ``entry`` 指向 runtime（python），B 側指向 launcher（rust），與兩側真實 bundle 的形狀相同；
+    非 bridge runner 的 ``source/release-manifest.json`` 位元組不變。
+    """
+    manifest = _release_manifest_value(identity)
+    if side.lower() == "a":
+        manifest["components"]["daemon"]["entry"] = ["runtime", "-I", "-B", "py/serialwrapd.py"]
+    return _json_bytes(manifest)
+
+
+def _bridge_live_row(manifest: Mapping[str, Any], install_dir: str) -> dict[str, Any]:
+    """與 ``realhw.deployed_content.live_daemon`` 同形的一筆量測：``entry[0]`` 所指的元件與 argv；退役形狀
+    （Stage 3 的 B，沒有 ``entry`` 與 ``runtime``）取 launcher。檔案不必存在。"""
+    daemon = manifest["components"]["daemon"]
+    entry = daemon.get("entry") or [daemon["launcher"]["path"]]
+    runtime = daemon.get("runtime")
+    component = runtime if runtime and entry[0] == runtime["path"] else daemon["launcher"]
+    image = os.path.realpath(os.path.join(install_dir, component["path"]))
+    argv = [image, *(
+        os.path.realpath(os.path.join(install_dir, item)) if item.endswith(".py") else item for item in entry[1:]
+    )]
+    return {"pid": 4242, "image_path": image, "image_sha256": component["sha256"], "argv": argv,
+            "in_install": True, "error": None}
+
+
+def bridge_op_tags(index: int, argv: Iterable[str], stdout: Any) -> dict[str, Any]:
+    """``cli.ndjson`` 一列的 op 脈絡（BR-F1）：每筆呼叫各屬一個頂層 ``cli`` 步驟，不輪詢，模板等於 runner 層 argv。
+
+    輪詢、parallel 與命令關聯的列由 ``fakes_bridge_compare.row`` 以產生端的 ``cli_call_tags`` 組出。
+    """
+    args = list(argv)
+    has_ref = "--cmd-id" in args[:-1]
+    kind = "submit" if args[:2] == ["cmd", "submit"] else None
+    if kind is None and has_ref:
+        kind = "status" if args[:2] == ["cmd", "status"] else "linked"
+    tags: dict[str, Any] = {
+        "op_id": f"s{index:03d}-cli", "parent_op_id": None, "step_index": index, "action": "cli", "op_kind": kind,
+        "cmd_ref": args[args.index("--cmd-id") + 1] if kind in ("status", "linked") else None,
+        "poll": None, "argv_template": args,
+    }
+    if kind == "submit":
+        try:
+            response = json.loads(stdout)
+        except (TypeError, ValueError):
+            response = None
+        accepted = isinstance(response, Mapping) and response.get("ok") is True
+        tags["cmd_origin"] = response.get("cmd_id") if accepted else None
+    return tags
+
+
+def write_functest_result(
+    report_dir: Path, case_id: str, run_dir: Path, *, run_index: int, verdict: str, comparison: str | None,
+) -> Path:
+    """把一個 run 的 result 寫進逐案 ``func-test-report.json``；同一 ``run_index`` 重寫時取代舊列。
+
+    ``gate_eligible`` 只有 PASS 時為真（與產生端一致）；``evidence_dir`` 是該 run 目錄的絕對路徑。
+    """
+    path = Path(report_dir) / case_id / "func-test-report.json"
+    report = read_json(path) if path.is_file() else {
+        "schema_version": "func-test-report.v1", "started_at": "2026-11-27T00:00:00+00:00", "complete": True,
+        "modes": {"bridge": {"runs": 0}}, "independent_cases": 1, "results": [],
+    }
+    row = {
+        "case_id": case_id, "mode": "bridge", "run_index": run_index, "verdict": verdict,
+        "message": "OK" if verdict == "PASS" else "fixture result", "evidence_dir": str(Path(run_dir).resolve()),
+        "comparison_verdict": comparison, "gate_eligible": verdict == "PASS",
+    }
+    report["results"] = sorted(
+        [*(item for item in report["results"] if item["run_index"] != run_index), row],
+        key=lambda item: item["run_index"],
+    )
+    report["modes"]["bridge"]["runs"] = len(report["results"])
+    return _write_json(path, report)
 
 
 def _default_call(side: str) -> dict[str, Any]:
@@ -618,8 +696,15 @@ def write_run(
     source_invariants: Iterable[Mapping[str, Any]] | None = None,
     instance_roots: Iterable[Mapping[str, str] | tuple[str, str]] | None | _DefaultRoots = _DEFAULT_ROOTS,
     release_manifest_overrides: Mapping[str, Any] | None = None,
+    release_manifest_copy: bool = True,
+    functest_report: bool = True,
 ) -> Path:
     """在 report_dir 建立一筆 run；missing 使用 run 內相對路徑。
+
+    bridge run（Stage 3 機制設計 r5 BR-F1、BR-R1、BR-I1、DP-9）：每列帶 op 脈絡（``bridge_op_tags``），run 目錄附
+    ``release-manifest.json`` 副本，``deployed_content`` 的起訖 SHA、``install_dir`` 與 ``daemon_live`` 與它相符，
+    並在 ``<case>/func-test-report.json`` 寫該 run 的 result。``release_manifest_copy=False``：不寫副本（真實 func-test
+    的形狀，副本由 adapter 寫）；``functest_report=False``：不寫逐案報告（由呼叫端自己寫）。
 
     ``instance_roots``（Stage 3 N1a，design-newwork §2.2）：
     - 預設：``contract-blackbox``／``windows-native`` 寫 ``roots: []`` 並列入 ``source_files``，其餘 runner 不寫；
@@ -689,7 +774,15 @@ def write_run(
                 bridge_calls.append({**plain, **_raw_extras(row), "argv": full_argv})
             else:
                 bridge_calls.append(dict(row))
+        for index, (tagged, row) in enumerate(zip(bridge_calls, call_rows, strict=True)):
+            tagged.update(bridge_op_tags(index, row.get("argv", ()), row.get("stdout")))
         cli_bytes = b"".join(_json_bytes(row) for row in bridge_calls)
+        release_copy = _bridge_release_manifest_bytes(identity, side)
+        if "release_manifest_sha256" in identity and "release_manifest_sha256" not in (artifact_overrides or {}):
+            identity["release_manifest_sha256"] = _sha256(release_copy)
+        # 絕對路徑：比較器以它當 bundle 根目錄分類 daemon_live；放在報告目錄外，目錄不必存在。
+        install_dir = str(Path(os.path.realpath(root)).parent / f"fixture-install-{side.lower()}")
+        deployed = {**_deployed_content(identity), "install_dir": install_dir}
         wire_bytes = _json_bytes({"dir": "TX", "dut_generation": 1, "bytes": 0})
         control_bytes = b"{}\n"
         correlation_bytes = b"{}\n"
@@ -744,9 +837,9 @@ def write_run(
                 },
                 "release_manifest_sha256": identity.get("release_manifest_sha256"),
                 "deployed_content": {
-                    "start": _deployed_content(identity),
-                    "end": _deployed_content(identity),
-                    "daemon_live": [],
+                    "start": dict(deployed),
+                    "end": dict(deployed),
+                    "daemon_live": [_bridge_live_row(json.loads(release_copy), install_dir)],
                 },
             },
             "tool": {"name": "fixture", "version": "1", "tree_sha256": "6" * 64, "approved": True},
@@ -771,9 +864,16 @@ def write_run(
             },
         }
         files["manifest.json"] = _json_bytes(manifest)
+        if release_manifest_copy:
+            files["release-manifest.json"] = release_copy
         for rel, data in files.items():
             if rel not in missing_set and not any(rel.startswith(m.rstrip("/") + "/") for m in missing_set):
                 _write_bytes(run_dir / rel, data)
+        if functest_report:
+            write_functest_result(
+                root, case_id, run_dir, run_index=run_index, verdict=verdict,
+                comparison=None if "comparison.json" in missing_set else verdict,
+            )
         return run_dir
 
     run_dir.mkdir(parents=True, exist_ok=True)

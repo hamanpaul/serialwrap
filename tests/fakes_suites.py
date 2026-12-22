@@ -640,6 +640,7 @@ class FunctestFake:
                     "message": behavior.fail_reason if verdict == "FAIL" else "",
                     "evidence_dir": behavior.reported_evidence_dir or (str(run_dir) if run_dir is not None else None),
                     "comparison_verdict": verdict if verdict in {"PASS", "FAIL"} else None,
+                    "gate_eligible": verdict == "PASS",
                 })
         self._phase("after_run_files_before_root_report", self.after_run_files_before_root_report,
                     argv, env, side, round_, run_indices[-1] if run_indices else None)
@@ -694,6 +695,8 @@ class FunctestFake:
             report_dir, case_id, side=side.lower(), runner="bridge", run_index=run_index,
             verdict=verdict, reason=behavior.fail_reason if verdict == "FAIL" else "fixture result", calls=calls,
             invariants=behavior.invariants,
+            # 真實 func-test 不寫 release manifest 副本（由 adapter 在 run 結束後寫，BR-R1），報告寫在 root。
+            release_manifest_copy=False, functest_report=False,
         )
         manifest = fakes_ab_diff.read_json(run_dir / "manifest.json")
         comparison = fakes_ab_diff.read_json(run_dir / "comparison.json")
@@ -706,6 +709,8 @@ class FunctestFake:
             _merge(artifacts, behavior.artifact_overrides)
         deployed = _deployed(behavior, cli_path, daemon_argv)
         if deployed is not None:
+            if behavior.deployed is AUTO and deployed.get("daemon_live") == []:
+                deployed["daemon_live"] = _live_rows(cli_path)
             artifacts["deployed_content"] = deployed
         manifest["artifacts"] = artifacts
         manifest["run_id"] = run_id
@@ -748,8 +753,9 @@ class FunctestFake:
             record["argv"] = [cli_path, "--socket", sockets[0], *logical]
             rows.append(record)
         for extra in sockets[1:]:
-            rows.append({"argv": [cli_path, "--socket", extra, "daemon", "status"], "rc": 0,
-                         "stdout": json.dumps({"ok": True, "pid": pid, "state": "READY"}), "stderr": ""})
+            stdout = json.dumps({"ok": True, "pid": pid, "state": "READY"})
+            rows.append({"argv": [cli_path, "--socket", extra, "daemon", "status"], "rc": 0, "stdout": stdout,
+                         "stderr": "", **fakes_ab_diff.bridge_op_tags(len(rows), ["daemon", "status"], stdout)})
         cli_bytes = b"".join(fakes_ab_diff._json_bytes(record) for record in rows)
         (run_dir / "cli.ndjson").write_bytes(cli_bytes)
         manifest["evidence"]["cli_log"]["sha256"] = hashlib.sha256(cli_bytes).hexdigest()
@@ -851,6 +857,15 @@ def _deployed(behavior: CaseBehavior, cli_path: str, daemon_argv: list[str]) -> 
         patched = behavior.deployed_patch(value)
         value = value if patched is None else patched
     return value
+
+
+def _live_rows(cli_path: str) -> list[dict[str, Any]]:
+    """本側 bundle 的 daemon 行程量測（真實 func-test 在 harness 啟動後量一次）；沒有 release manifest 時為空。"""
+    install = Path(cli_path).parent.parent
+    release_manifest = install / "release-manifest.json"
+    if not release_manifest.is_file():
+        return []
+    return [fakes_ab_diff._bridge_live_row(fakes_ab_diff.read_json(release_manifest), str(install))]
 
 
 def _merge(target: dict[str, Any], overrides: Mapping[str, Any]) -> None:
