@@ -73,7 +73,11 @@ def _tiers(value: Any) -> list[str] | None:
 
 
 def _config_checks(m: Any, document: Mapping[str, Any], notes: list[str]) -> bool:
-    """L3-4：boards 與 DUT 相等、``uart_kind`` 存在時必須是 native、bench lock 非空。"""
+    """L3-4：boards 與 DUT 相等、``uart_kind`` 存在時必須是 native、bench lock 非空。
+
+    UB-4（T6-2 L2／L3 接線設計 §2.9）：``win_serialwrap_exe`` 必須明寫空字串。有值時 realhw 的熱插拔案會去
+    release Windows 端 serialwrap 持有的裝置。
+    """
     ok = True
     if common.board_coms(document) != set(m.dut.boards):
         notes.append("realhw config boards differ from dut boards")
@@ -83,6 +87,9 @@ def _config_checks(m: Any, document: Mapping[str, Any], notes: list[str]) -> boo
         ok = False
     if not common.bench_lock_configured(document):
         notes.append("bench lock path not configured")
+        ok = False
+    if document.get("win_serialwrap_exe") != "":
+        notes.append("realhw config win_serialwrap_exe is not empty")
         ok = False
     return ok
 

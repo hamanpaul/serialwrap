@@ -165,6 +165,15 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 | `p1-hp-cycle` ⚡ | 同板拔插回原槽 | `usbipd list`（驗 COM1 busid 存在）→`usbipd detach -b <COM1 busid>`→輪詢 COM1 離開 READY→`usbipd attach -w -b <busid>` | ≤30s COM1 轉非 READY、COM0 不受擾；回插後 COM1 自動回原 COM READY、`device_by_id` 含 serial | busid 不在 `usbipd list`＝換線→**SKIP**（非 FAIL）；熱插沿用 DETACHED-rebind（同 by-id 回空槽 #100）；還原：缺席 busid 補 `attach`＋兩板等 READY |
 | `p1-hp-reorder` ⚡ | 反序插拔＋restart COM 不對調（#100） | `usbipd list`（驗兩板 busid）→`detach` 兩板→**反序** `attach`（COM1 busid 先）→兩板回原 COM→`sudo -n systemctl restart serialwrap` | 反序回插後兩板各回原 COM（by-id 認板、非列舉序）；restart 後 startup rank 下仍 COM0=AC01QZT0/COM1=AQ00OAQ7 | real_path 可能翻轉（記 evidence）、by-id 不變；還原：兩 busid 補 `attach`＋restart 後等兩板 READY |
 
+> **realhw 設定有 `endpoint` 鍵時的 USB 身分核對（Stage 3）**：`usbipd` 只認 BUSID，換線後同一個 BUSID 可能是別的裝置，所以動作前先核對。
+> - 板子設定要有 `serial`、`busid`、`device_by_id`。核對內容：`usbipd state` 的 JSON 中恰有一個裝置在該 BUSID、它的 `InstanceId` 最後一段就是該板的 serial（不分大小寫）、沒有別的裝置有相同 serial；detach 前另要求宣告的路徑在 `/dev/serial/by-id/` 下、檔名含 `_<serial>-if`、解析到字元裝置。命令失敗、不是 JSON、欄位缺漏都算不成立。
+> - 第一次 detach 前核對全部板子；之後每次 detach、attach（含重試與收尾還原）前再核對那一塊，通過後立刻執行。
+> - 不成立就不執行該次動作，判 FAIL，`reason_code=usb_identity_unconfirmed`、`category=environment`。案例已經因別的原因 FAIL 時保留原本的 `reason_code`，只在說明補一句。
+> - 不使用 Windows 端救援：attach 失敗只重試，仍失敗就 FAIL（`usbipd_device_lost`）。Stage 3 的 L3 設定範本必須明寫 `"win_serialwrap_exe": ""`，否則不啟動 realhw。板子可能停在 Windows 這側，由操作者核對 BUSID 與 serial 後手動 `usbipd attach`。
+> - 核對擋不住「核對之後才換線」：從第一次核對到收尾完成，不得插拔這台主機的 USB 裝置，也不得執行其他 `usbipd` 操作。
+>
+> 沒有 `endpoint` 鍵時，命令序列、Windows 端救援與判定都照舊。
+
 ---
 
 ## remote 族（tier=remote，7 條，全非破壞性；`--tier remote` 顯式指定）

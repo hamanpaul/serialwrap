@@ -10,5 +10,6 @@ Stage 3 L2／L3 接線前置（T6-2 PR A1、A2），修正引擎與 adapter：
 - 本側資源標記：有 `SW_STAGE3_RESOURCE_TAG` 時，regression 報告目錄與 `remote` 案的容器、網路名稱帶標記，清掃與取報告只認本側的標記；格式不符的標記在啟動引擎前判 INFRA。
 - `f10-*` 案在設了 `SERIALWRAP_PROFILE_DIR` 時只讀該目錄的 `default.yaml`。
 - bench 鎖：`realhw`、`regression` 收到 `SW_STAGE3_BENCH_LOCK_FD` 時，沿用執行器傳入的已上鎖描述子；描述子無效、不是同一個鎖檔、沒有上鎖或由別人持有時拒跑，不退回自行取鎖。
+- 熱插拔案（`p1-hp-cycle`、`p1-hp-reorder`）：設定有 `endpoint` 鍵時，每次 `usbipd detach`／`attach` 前核對 BUSID、serial 與宣告的 by-id 路徑，第一次 detach 前核對全部板子；不成立就不動作，判 FAIL `usb_identity_unconfirmed`。也不再 release Windows 端持有的裝置，L3 設定範本的 `win_serialwrap_exe` 不是空字串就拒跑。
 
-沒有 `SW_STAGE3_RESOURCE_TAG`、`SERIALWRAP_PROFILE_DIR` 與 `SW_STAGE3_BENCH_LOCK_FD` 時，`realhw`、`regression` 的行為照舊。
+沒有 `SW_STAGE3_RESOURCE_TAG`、`SERIALWRAP_PROFILE_DIR` 與 `SW_STAGE3_BENCH_LOCK_FD`，設定也沒有 `endpoint` 鍵時，`realhw`、`regression` 的行為照舊。
