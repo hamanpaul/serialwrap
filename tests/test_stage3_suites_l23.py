@@ -2366,3 +2366,46 @@ def test_stage3_never_releases_windows_device(tmp_path, monkeypatch, scope):
     assert (result.verdict, result.category, result.reason_code) == ("FAIL", "environment", "usbipd_device_lost")
     assert bench.of("attach") == ["8-2"] * 3
     assert windows_calls == []
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線 PR E：引擎呼叫的收尾選項
+
+
+@pytest.mark.core_portable
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_engine_call_options(tmp_path, layer):
+    """E-8（EN-6、LK-3，T6-2 L2／L3 接線設計 §2.8、§2.3、§3.5）。
+
+    引擎（TestPilot、realhw）那一次呼叫帶 ``stop_grace_s=120`` 與 bench 鎖的描述子（取自實例環境
+    ``SW_STAGE3_BENCH_LOCK_FD``）；監管探測、git、docker 等探測命令一律不帶。沒有這個環境變數時只帶寬限，不傳描述子
+    （只有引擎那一次呼叫真的傳入描述子，其他呼叫不得外流）。
+
+    攔截點：替身 runner 記錄每次呼叫收到的 ``stop_grace_s``／``pass_fds``（``fakes_suites.SuitesRunner``）；``no_real_processes``
+    保證 adapter 沒有繞過注入的 ``run`` 去真的啟動程序。"""
+    lock = os.open(tmp_path / "bench.lock", os.O_RDWR | os.O_CREAT)
+    try:
+        env = _single(tmp_path, layer, name="locked")
+        env.add_instance_env("A", {"SW_STAGE3_BENCH_LOCK_FD": str(lock)})
+        env.run("A")
+        engine = env.runner.engine_calls()
+        assert engine, "引擎沒有被呼叫"
+        for call in engine:
+            options = call.get("options") or {}
+            assert options.get("stop_grace_s") == 120, call["argv"]
+            assert tuple(options.get("pass_fds", ())) == (lock,), call["argv"]
+        probes = [call for call in env.runner.calls if call["kind"] not in {"testpilot", "realhw"}]
+        if layer == "l3":
+            assert env.runner.supervisor_calls(), "L3 的監管探測沒有被呼叫"
+        for call in probes:
+            assert not call.get("options"), (call["kind"], call["argv"])
+
+        bare = _single(tmp_path, layer, name="bare")
+        bare.run("A")
+        engine = bare.runner.engine_calls()
+        assert engine, "引擎沒有被呼叫"
+        for call in engine:
+            options = call.get("options") or {}
+            assert options.get("stop_grace_s") == 120, call["argv"]
+            assert not options.get("pass_fds"), call["argv"]
+    finally:
+        os.close(lock)
