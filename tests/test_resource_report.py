@@ -1188,8 +1188,15 @@ def test_workflow_ci_l1_gates() -> None:
     wf = yaml.safe_load(Path(".github/workflows/tests.yml").read_text(encoding="utf-8"))
     jobs = wf["jobs"]
     pytest_job = jobs["pytest"]
-    lock_steps = [st for st in pytest_job["steps"] if 'regen_lock.py --check --base "origin/$GITHUB_BASE_REF"' in str(st.get("run", ""))]
+    # 基準是「這次測的合併提交」的第一個 parent（建立合併時的 base），不是 job 開始時才取的 origin/<base>：排隊期間
+    # 別張 PR 合併並新增節點時，後者會誤報「基準已有、HEAD 已消失」（2026-12-22 PR 400）。
+    lock_steps = [st for st in pytest_job["steps"] if 'regen_lock.py --check --base "HEAD^1"' in str(st.get("run", ""))]
     assert len(lock_steps) == 1, "pytest job 須含 regen_lock --check --base 步驟"
+    checkout = next(st for st in pytest_job["steps"] if "actions/checkout" in str(st.get("uses", "")))
+    assert checkout["with"]["fetch-depth"] == 0, "HEAD^1 需要完整歷史"
+    assert "ref" not in checkout["with"], "HEAD^1 是 base 的前提是簽出 pull_request 的合併提交"
+    command = str(lock_steps[0]["run"])
+    assert "git rev-parse --verify --quiet 'HEAD^2'" in command, "HEAD 不是合併提交時必須失敗，不得拿錯基準"
     assert "pull_request" in str(lock_steps[0].get("if", ""))
     lock_command = str(lock_steps[0].get("run", ""))
     # OD-16／OD-17 逐名核准，加上 OD-23（2026-10-27）補授權的 36 個既有移除三元組、OD-24 的 5 筆 #[ignore] 列與 OD-68 三筆 Linux 列
