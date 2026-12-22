@@ -608,3 +608,209 @@ def test_dut_package_self_contained():
                 mod = node.module or ""
                 ok = mod.split(".")[0] in sys.stdlib_module_names or mod.startswith(package_prefix)
                 assert ok, (path.name, mod)
+
+
+# ---------------------------------------------------------------------------
+# 行尾語意（T6-2 前置）：CR 或 LF 都結束一行，同一次 feed 內相鄰的 CR LF 只算一次。
+# ---------------------------------------------------------------------------
+
+_DEFAULT_RESPONSE = "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
+
+
+def _trace(emits) -> list:
+    return [(e.at_ms, e.kind, e.data) for e in emits]
+
+
+def _response(cmd: str) -> bytes:
+    return _DEFAULT_RESPONSE.replace("{cmd}", cmd).encode("utf-8")
+
+
+def _booted_model(plan: dict | None = None, **cfg):
+    _src_on_path()
+    from uart_stdio_bridge.dut.model import DutModel, ScenarioPlan
+
+    model = DutModel(_quiet_cfg(**cfg), ScenarioPlan.from_json(plan) if plan else None)
+    model.boot(0)
+    return model
+
+
+def test_cr_executes_line():
+    cr = _trace(_booted_model().feed(b"echo X\r", 0))
+    lf = _trace(_booted_model().feed(b"echo X\n", 0))
+    assert lf == [(0, "response", _response("echo X"))]
+    assert cr == lf
+
+
+def test_crlf_in_one_feed_counts_once():
+    m = _booted_model()
+    assert _trace(m.feed(b"echo X\r\n", 0)) == [(0, "response", _response("echo X"))]
+    assert _trace(m.feed(b"a\r\nb\r\n", 0)) == [
+        (0, "response", _response("a")),
+        (0, "response", _response("b")),
+    ]
+
+
+def test_cr_then_lf_in_separate_feeds_count_twice():
+    m = _booted_model()
+    assert _trace(m.feed(b"echo X\r", 0)) == [(0, "response", _response("echo X"))]
+    assert _trace(m.feed(b"\n", 0)) == [(0, "prompt", PROMPT)]
+
+
+def test_multiple_lines_mixed_terminators():
+    m = _booted_model()
+    assert [e.data for e in m.feed(b"a\rb\nc\r\nd", 0)] == [
+        _response("a"),
+        _response("b"),
+        _response("c"),
+    ]
+    assert [e.data for e in m.feed(b"\n", 0)] == [_response("d")]
+
+    # 連續 CR、LF CR、CR CR LF 各是兩次 Enter
+    for data in (b"a\r\r", b"a\n\r", b"a\r\r\n", b"a\r\n\r\n"):
+        assert [e.data for e in _booted_model().feed(data, 0)] == [_response("a"), PROMPT], data
+    # CR 緊接在多位元組 UTF-8 字元之後；字元本身跨兩次 feed
+    split = _booted_model()
+    assert split.feed(b"echo \xe4\xb8", 0) == []
+    assert [e.data for e in split.feed(b"\xad\r", 0)] == [_response("echo 中")]
+
+
+def test_paused_stdin_keeps_terminator_rules():
+    expected = [_response("a"), PROMPT, _response("b")]
+    chunks = (b"a\r", b"\n", b"b\r\n")
+
+    running = _booted_model()
+    assert [e.data for c in chunks for e in running.feed(c, 0)] == expected
+
+    # 控制通道暫停／恢復
+    paused = _booted_model()
+    assert paused.apply_control({"id": "p", "action": "stdin_pause"}, 0)[1]["ok"] is True
+    for chunk in chunks:
+        assert paused.feed(chunk, 0) == []
+    emits, ack = paused.apply_control({"id": "r", "action": "stdin_resume"}, 0)
+    assert ack["ok"] is True
+    assert [e.data for e in emits] == expected
+
+    # 情境觸發暫停、時間到自動恢復；觸發行本身以 CR LF 結尾且後面同一次輸入還有資料
+    plan = _plan(_trigger("stop", "STOP", {"kind": "stop_stdin", "resume_after_ms": 100}))
+    for first, held, resumed in (
+        (b"STOP\r\n", chunks, expected),
+        (b"STOP\r\nls\r\n", (), [_response("ls")]),
+        (b"STOP\rls\r", (b"\n",), [_response("ls"), PROMPT]),
+    ):
+        timed = _booted_model(plan)
+        assert [e.data for e in timed.feed(first, 0)] == [_response("STOP")], first
+        assert timed.stdin_paused is True
+        for chunk in held:
+            assert timed.feed(chunk, 10) == []
+        assert [e.data for e in timed.poll(100)] == resumed, first
+
+
+def test_login_and_triggers_accept_cr():
+    login_steps = [
+        {"expect": "admin", "respond": "\r\nPassword: "},
+        {"expect": "pw", "respond": "\r\nroot@x:/# "},
+    ]
+    plan = _plan(
+        _trigger("quiet", "QUIET", {"kind": "silent"}),
+        _trigger("delay", "DELAY", {"kind": "delay_reply", "delay_ms": 300}),
+    )
+
+    def run(end: bytes) -> list:
+        m = _booted_model(plan, login_steps=login_steps)
+        out = []
+        for line in (b"nobody", b"admin", b"pw", b"QUIET", b"DELAY", b""):
+            out += m.feed(line + end, 0)
+        return _trace(out + m.poll(300))
+
+    lf = run(b"\n")
+    assert [data for _, _, data in lf] == [
+        b"\r\nroot@prplOS:/# ",
+        b"\r\nPassword: ",
+        b"\r\nroot@x:/# ",
+        _response("DELAY"),
+        PROMPT,
+    ]
+    assert run(b"\r") == lf
+    assert run(b"\r\n") == lf
+
+
+def _lf_only_trace() -> list:
+    """只送 LF 的代表性情境：登入、延遲、暫停、各種觸發條件與重開機。"""
+    plan = _plan(
+        _trigger("delay", "DELAY", {"kind": "delay_reply", "delay_ms": 300}),
+        _trigger("half", "HALF", {"kind": "half_prompt", "split_at": 4, "gap_ms": 200, "inject_b64": ""}),
+        _trigger("quiet", "QUIET", {"kind": "silent"}),
+        _trigger("stop", "STOP", {"kind": "stop_stdin", "resume_after_ms": 500}),
+        _trigger("reboot", "REBOOT", {"kind": "logical_reboot", "banner_delay_ms": 100, "pre_text": "BYE\r\n"}),
+    )
+    m = _booted_model(
+        plan,
+        login_steps=[
+            {"expect": "admin", "respond": "\r\nPassword: "},
+            {"expect": "pw", "respond": "\r\nroot@x:/# "},
+        ],
+        commands={
+            "overrides": {"slow": {"response": "S\r\n# ", "delay_ms": 700}, "hang": {"interactive": True}}
+        },
+    )
+    out: list = []
+
+    def step(at_ms: int, data: bytes) -> None:
+        out.extend(_advance(m, at_ms))
+        out.extend(m.feed(data, at_ms))
+
+    step(0, b"nobody\n")
+    step(10, b"admin\n")
+    step(20, b"pw\n")
+    step(30, b"ls\n\n")
+    step(40, b"ec")
+    step(50, b"ho hi\n")
+    step(60, b"slow\nafter\n")
+    step(1000, b"hang\n\n")
+    step(1010, b"\xff\xfe\n")
+    out.extend(_advance(m, 1020))
+    m.pause_responding(1020, 400)
+    step(1020, b"paused\n")
+    step(1500, b"DELAY\n")
+    step(2000, b"HALF\n")
+    step(2300, b"QUIET\n")
+    step(2400, b"STOP\nqueued\n\n")
+    step(2500, b"more\n")
+    step(3000, b"REBOOT\n")
+    step(3200, b"admin\npw\n")
+    step(3300, b"done\n")
+    out.extend(_advance(m, 4000))
+    assert m.generation == 2
+    return _trace(out)
+
+
+# 由修改前的模型（起點 aad3e217）實跑擷取；(at_ms, kind, data)。
+_LF_ONLY_EXPECTED: list = [
+    (0, "login", b"\r\nroot@prplOS:/# "),
+    (10, "login", b"\r\nPassword: "),
+    (20, "login", b"\r\nroot@x:/# "),
+    (30, "response", b"EXEC:ls\r\nRESULT:ls:OK\r\nroot@prplOS:/# "),
+    (30, "prompt", b"root@prplOS:/# "),
+    (50, "response", b"EXEC:echo hi\r\nRESULT:echo hi:OK\r\nroot@prplOS:/# "),
+    (760, "response", b"S\r\n# "),
+    (760, "response", b"EXEC:after\r\nRESULT:after:OK\r\nroot@prplOS:/# "),
+    (1000, "prompt", b"root@prplOS:/# "),
+    (1010, "response", b"EXEC:\xef\xbf\xbd\xef\xbf\xbd\r\nRESULT:\xef\xbf\xbd\xef\xbf\xbd:OK\r\nroot@prplOS:/# "),
+    (1420, "response", b"EXEC:paused\r\nRESULT:paused:OK\r\nroot@prplOS:/# "),
+    (1800, "response", b"EXEC:DELAY\r\nRESULT:DELAY:OK\r\nroot@prplOS:/# "),
+    (2000, "response", b"EXEC:HALF\r\nRESULT:HALF:OK\r\nroot"),
+    (2200, "response", b"@prplOS:/# "),
+    (2400, "response", b"EXEC:STOP\r\nRESULT:STOP:OK\r\nroot@prplOS:/# "),
+    (2900, "response", b"EXEC:queued\r\nRESULT:queued:OK\r\nroot@prplOS:/# "),
+    (2900, "prompt", b"root@prplOS:/# "),
+    (2900, "response", b"EXEC:more\r\nRESULT:more:OK\r\nroot@prplOS:/# "),
+    (3000, "reboot", b"BYE\r\n"),
+    (3100, "banner", b"boot done\r\nroot@prplOS:/# "),
+    (3200, "login", b"\r\nPassword: "),
+    (3200, "login", b"\r\nroot@x:/# "),
+    (3300, "response", b"EXEC:done\r\nRESULT:done:OK\r\nroot@prplOS:/# "),
+]
+
+
+def test_lf_only_behaviour_unchanged():
+    assert _lf_only_trace() == _LF_ONLY_EXPECTED

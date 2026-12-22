@@ -819,3 +819,46 @@ def test_win_com_txrx_bridge_expects_each_payload_exactly_once():
                and (s.get("expect") or {}).get("command.status") == "done" for s in sub)
     assert [i for i, s in enumerate(sub) if s.get("action") == "wait_command_done"] < \
         [i for i, s in enumerate(sub) if _cli_argv_has(s, "cmd", "status")]
+
+
+@pytest.mark.memory_only
+def test_raw_cr_scenarios_expect_execution():
+    """`input_raw` 含 CR 的案：假 DUT 把 CR 當 Enter，human 行會執行；逐案確認斷言與 compare 設定仍成立。"""
+    if str(BRIDGE_SRC) not in sys.path:
+        sys.path.insert(0, str(BRIDGE_SRC))
+    from uart_stdio_bridge.dut.model import DutModel, TargetConfig
+
+    found: dict[str, tuple[dict, list[str]]] = {}
+    for path in sorted(SCEN_DIR.glob("*.yaml")) + sorted((FUNC_TEST / "cases").glob("*.yaml")):
+        doc = _yaml(path)
+        lines = [s["input_raw"] for s in _iter_steps(doc.get("steps")) if "\r" in s.get("input_raw", "")]
+        if lines:
+            found[path.stem] = (doc, lines)
+    # 新增含 CR 的案時必須先在此確認斷言在「human 行會執行」下成立
+    assert set(found) == {
+        "l15-multi-source-contention-console",
+        "hk-03-deferred-input-flush",
+        "win-com-txrx-bridge",
+    }
+
+    for name, (doc, lines) in found.items():
+        steps = list(_iter_steps(doc["steps"]))
+        # full 是 wire↔WAL 雙向位元組比對：human 行的回應兩邊都會記到
+        assert doc["bridge"]["compare"] == "full", name
+        # 只允許看 TX、session 狀態或 wire↔WAL 一致性的斷言；沒有「DUT 不回應」類的斷言
+        asserts = {s["action"] for s in steps if s.get("action", "").startswith("assert_")}
+        assert asserts <= {"assert_wire_contiguous", "assert_compare", "assert_state", "assert_wal"}, name
+        for step in steps:
+            if step.get("action") == "assert_wal":
+                assert set(step["expect"]) <= {"any_tx_contains_raw", "tx_source_prefix"}, name
+            if step.get("action") == "assert_state":
+                assert step["expect"] == {"state": "READY"}, name
+
+        # 以該案的 target 組態實際餵入：human 行被執行，且回應以 prompt 收尾
+        for line in lines:
+            model = DutModel(TargetConfig.from_yaml({**doc["target"], "noise": {"enabled": False}}))
+            model.boot(0)
+            out = b"".join(e.data for e in model.feed(line.encode("latin-1"), 0))
+            command = line.rstrip("\r").strip()
+            assert out.startswith(f"EXEC:{command}\r\n".encode("latin-1")), (name, out)
+            assert out.endswith(b"root@prplOS:/# "), (name, out)
