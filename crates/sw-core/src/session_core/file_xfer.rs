@@ -46,6 +46,10 @@ impl SessionCore {
         if let Err(refused) = self.file_transfer_admit(now) {
             return vec![Effect::Reply(reply, Ok(refused))];
         }
+        // issue 364 R7：human 行在途時立即回 SESSION_BUSY（零 TX）。
+        if self.human_line_in_flight() {
+            return vec![Effect::Reply(reply, Ok(self.human_line_busy_reply()))];
+        }
         let plan = self.file_transfer_plan(&req);
         // `_begin_foreground_operation_locked(kind="file")`＋（agent 遇 human lease）`bridge.suspend_interactive()`；
         // RPC 路徑 `trusted_human=False`，一律比照 agent（DF-02、OD-74）。
