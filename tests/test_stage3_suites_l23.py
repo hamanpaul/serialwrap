@@ -232,7 +232,7 @@ def test_l2_case_selection_exact(tmp_path, mode):
         calls = _testpilot_calls(env)
         assert len(calls) == 1, run.notes
         argv = calls[0]["argv"]
-        assert Path(argv[0]).name in {"testpilot", "testpilot.exe"}
+        assert Path(argv[0]).name.lower() in {"testpilot", "testpilot.exe"}  # Windows 依 PATHEXT 得到 .EXE
         assert Path(argv[0]).parent.resolve() == Path(env.bin_dir).resolve()  # 以子程序 env 的 PATH 解析
         expected = ["run", "serialwrap_regression"]
         for case_id in env.m.case_ids:
@@ -1006,21 +1006,25 @@ def test_l23_report_copy_integrity(tmp_path, monkeypatch):
     """C-29（L23-7）：複製後副本被改一個位元組 → INFRA ``report copy differs from the engine output``。"""
     env = _single(tmp_path, "l2")
     report_dir = Path(env.instance("B").report_dir).resolve()
-    original = shutil.copyfile
+    original = shutil.copytree
+    tampered: list[Path] = []
 
     def tampering(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        # 在 copytree 完成後竄改：Windows 的 copy2 直接用 CopyFile2，不經過 shutil.copyfile。
         result = original(src, dst, *args, **kwargs)
-        target = Path(dst).resolve()
-        if target.name == "report.json" and target.is_relative_to(report_dir):
+        target = Path(dst).resolve() / "report.json"
+        if target.is_file() and target.is_relative_to(report_dir):
             with open(target, "ab") as stream:
                 stream.write(b" ")
+            tampered.append(target)
         return result
 
-    monkeypatch.setattr(shutil, "copyfile", tampering)
+    monkeypatch.setattr(shutil, "copytree", tampering)
 
     run = env.run("B")
 
     assert len(_testpilot_calls(env)) == 1
+    assert len(tampered) == 1, "竄改沒有發生，這支測試就沒有測到東西"
     assert run.status == "INFRA_ERROR"
     assert _has(run, "report copy differs from the engine output"), run.notes
     _assert_dispatched(run, env.m)
