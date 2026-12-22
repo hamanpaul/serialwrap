@@ -455,7 +455,7 @@ def _run_cases(
     safety_flags: list[bool] = []
     versions: list[str | None] = []
     merged_cases: list[dict[str, str]] = []
-    merged_results: list[Mapping[str, Any]] = []
+    collected: list[tuple[str, list[Mapping[str, Any]]]] = []
     for index, case_id in enumerate(order):
         left = common.remaining_s(m, started_at, clock)
         if not left > 0:
@@ -499,8 +499,7 @@ def _run_cases(
             continue
         merged_cases.append({"case_id": case_id, "report": f"{relative}/report.json",
                              "report_sha256": hashlib.sha256(data).hexdigest()})
-        # 別的受測案的列不得拿來補那一案（它有自己的呼叫與報告）；本側不跑的案的列照留，供比較端看見。
-        merged_results.extend(row for row in rows if row["id"] == case_id or row["id"] not in order)
+        collected.append((case_id, rows))
 
     rcs = [entry["rc"] for entry in runs]
     rc_total = None if not rcs or any(value is None for value in rcs) else max(rcs)
@@ -512,6 +511,11 @@ def _run_cases(
     else:
         status = "PASS" if set(outcomes) == {"PASS"} else "INFRA_ERROR"
     if runs:
+        # 受測案自己的報告沒有自己那一列時（拒跑、缺報告、逾時），別案報告裡同 id 的列不得拿來補它；
+        # 其餘列原樣串接，重複與本側不跑的案的列照留，供比較端看見。
+        own = {case_id for case_id, rows in collected if any(row["id"] == case_id for row in rows)}
+        merged_results = [row for case_id, rows in collected for row in rows
+                          if row["id"] == case_id or row["id"] not in order or row["id"] in own]
         document = {"merged": {"schema": MERGED_SCHEMA, "cases": merged_cases}, "results": merged_results}
         try:
             common.write_json(report_dir / REPORT_SUBDIR / "report.json", document)

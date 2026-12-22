@@ -347,7 +347,7 @@ manifest 的 `tools` 凍結了 `contracts/stage3_case_disposition.yaml` 時，ad
 - 監管檢查與寫 config 只做一次；整段共用 suite 期限，每一案的引擎 timeout 是剩餘時間，用完後剩下的案各記 `case not run after suite timeout`。
 - 任一案啟動失敗、逾時、preflight 拒跑或報告不可核對，本側 INFRA，其餘案照常執行；有可核對的 FAIL 時本側仍為 FAIL。前一案弄壞 bench 時，後面的案由各自的 preflight 判定，不會有 `broken_by` 的 SKIP。
 - 各案原始報告與證據在 `<報告>/realhw/cases/<id>/`，內容與引擎輸出相同。
-- `<報告>/realhw/report.json` 是合成檔：`merged` 為 `{"schema": "stage3-l3-merged.v1", "cases": [{"case_id", "report", "report_sha256"}…]}`（順序等於執行順序，`report` 相對於本檔所在目錄），`results` 依執行順序串接各案報告的結果列；沒有 `meta`。缺報告、逾時或判讀失敗的案不併入也不列，別的受測案的列不拿來補它。
+- `<報告>/realhw/report.json` 是合成檔：`merged` 為 `{"schema": "stage3-l3-merged.v1", "cases": [{"case_id", "report", "report_sha256"}…]}`（順序等於執行順序，`report` 相對於本檔所在目錄），`results` 依執行順序串接各案報告的結果列；沒有 `meta`。缺報告、逾時或判讀失敗的案不併入也不列。某案自己的報告沒有自己那一列時（例如 preflight 拒跑），別案報告裡同 id 的列不拿來補它；其餘列原樣保留（含重複與本側不跑的案的列），由比較端判定。
 - `results[].evidence` 的路徑相對於**該案自己的**報告目錄（`merged.cases[].report` 所在目錄），不是相對於合成檔。
 - `realhw-run.json` 的 `runs` 陣列記每一次呼叫的 `case_id`、`argv`、`rc` 與起訖時間；彙總 `rc` 在任一次呼叫沒有 rc 時為 null，否則取最大值（逾時呼叫的負值 rc 因此可能被其他案的 0 蓋過，以各筆 `runs` 為準）。
 
