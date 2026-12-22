@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tools.stage3 import daemon_identity, release_check
+from tools.stage3.ab_verdict import L2_VERDICTS
 from tools.stage3.safe_text import exception_label, token_label
 from . import _finite_clock_value, _suite_budget
 
@@ -27,6 +28,7 @@ from . import _finite_clock_value, _suite_budget
 CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
 TIMEOUT_NOTE = "case not run after suite timeout"
 UNREQUESTED_NOTE = "report contains unrequested case"
+VERDICT_NOTE = "report verdict is missing or unknown"
 _IMPLEMENTATIONS = frozenset({"python", "rust"})
 
 
@@ -264,7 +266,8 @@ def judge_report(
 ) -> tuple[bool, bool]:
     """判讀已複製的報告並填入身分；回傳（報告可核對、含 FAIL）。
 
-    可核對的條件：結果列形狀合法、沒有未要求的案例 id（L23-8）。缺少要求的 id 交給 T7 完整性檢查。
+    可核對的條件：結果列形狀合法、沒有未要求的案例 id（L23-8）、verdict 都在 ``L2_VERDICTS`` 內（有 FAIL 時
+    仍判 FAIL）。缺少要求的 id 交給 T7 完整性檢查。
     """
     rows = report_results(report)
     if rows is None:
@@ -287,6 +290,15 @@ def judge_report(
         notes.append(f"{UNREQUESTED_NOTE}: {ids_label(tuple(dict.fromkeys(extra)))}")
         return False, False
     failed = any(row.get("verdict") == "FAIL" for row in rows)
+    malformed = [
+        row["id"] for row in rows
+        if not isinstance(row.get("verdict"), str) or row["verdict"] not in L2_VERDICTS
+    ]
+    if malformed:
+        notes.append(f"{VERDICT_NOTE}: {ids_label(tuple(dict.fromkeys(malformed)))}")
+        # 證據不足不得當成 PASS；同一份報告裡已有的 FAIL 照常保留，不降成 INFRA。
+        if not failed:
+            return False, False
     return True, failed
 
 
@@ -294,6 +306,7 @@ __all__ = [
     "CONTEXT_ENV",
     "TIMEOUT_NOTE",
     "UNREQUESTED_NOTE",
+    "VERDICT_NOTE",
     "base_identity",
     "bench_lock_configured",
     "board_coms",
