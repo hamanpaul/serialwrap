@@ -7186,6 +7186,88 @@ def test_bridge_cmd_lineage_failures(tmp_path: Path, case: str):
     assert _n1b_combine(result)[0] != "PASS"
 
 
+def _dpr2b_two_submits() -> list[dict[str, Any]]:
+    """兩個都被接受的命令，各有一筆查詢，再加一筆 cancel。"""
+    rows = _dpr2b_lineage_rows()
+    rows.insert(1, fb.row("s101-cli", fb.submit_argv(2), {"ok": True, "cmd_id": "cmd-2"}, parent="s001-parallel"))
+    rows.insert(3, fb.row("s005-cli", fb.status_argv("cmd-2"), fb.status_reply("cmd-2", "done")))
+    return rows
+
+
+@pytest.mark.parametrize("case", [
+    "origin_null_for_accepted", "origin_other_id", "origin_for_rejected", "origin_for_missing_cmd_id",
+    "origin_for_timeout", "status_ref_other_command", "linked_ref_other_command", "status_tagged_linked",
+    "linked_tagged_status", "submit_tagged_null", "plain_tagged_submit",
+])
+def test_bridge_lineage_tag_contradicting_row_is_untagged(tmp_path: Path, case: str):
+    """BR-F7 完整性核對（PR 402 審查意見）：``op_kind``、``cmd_ref``、``cmd_origin`` 有填，但與同一列的 argv 或回應
+    矛盾時，判為未標記、該側 integrity=false；不得當成已核實，也不得改用 argv 推得的值繼續比較。"""
+    rows = _dpr2b_two_submits()
+    submit, _other, query, _query2, cancel, plain = rows
+    if case.startswith("origin_") or case == "submit_tagged_null":
+        # 沒有任何查詢引用這個 submit：不能靠 orphan 檢查擋下
+        rows = [submit, plain]
+    base = json.loads(json.dumps(rows))
+    broken = submit
+    if case == "origin_null_for_accepted":
+        submit["cmd_origin"] = None
+    elif case == "origin_other_id":
+        submit["cmd_origin"] = "cmd-9"
+    elif case == "origin_for_rejected":
+        submit.update(rc=1, stdout='{"cmd_id":"cmd-1","error_code":"SESSION_BUSY","ok":false}')
+    elif case == "origin_for_missing_cmd_id":
+        submit["stdout"] = '{"ok":true}'
+    elif case == "origin_for_timeout":
+        submit["rc"] = None
+    elif case == "status_ref_other_command":
+        broken = query
+        query["cmd_ref"] = "cmd-2"
+    elif case == "linked_ref_other_command":
+        broken = cancel
+        cancel["cmd_ref"] = "cmd-2"
+    elif case == "status_tagged_linked":
+        broken = query
+        query["op_kind"] = "linked"
+    elif case == "linked_tagged_status":
+        broken = cancel
+        cancel["op_kind"] = "status"
+    elif case == "submit_tagged_null":
+        submit["op_kind"] = None
+        del submit["cmd_origin"]
+    else:
+        broken = plain
+        plain.update(op_kind="submit", cmd_origin=None)
+
+    # 前提：未改動的兩側完整且相同
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", base, json.loads(json.dumps(base))))
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / case, base, rows)
+
+    expected = f"bridge command lineage untagged: {broken['op_id']}"
+    assert expected in result["integrity_problems"]["b"], result["integrity_problems"]
+    assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
+    assert _n1b_combine(result)[0] != "PASS"
+
+
+@pytest.mark.parametrize("case", ["rejected", "missing_cmd_id", "timeout_with_partial_output", "annotate_error"])
+def test_bridge_lineage_null_origin_is_accepted_when_response_has_none(tmp_path: Path, case: str):
+    """對照：回應沒有接受命令（被拒、缺 ``cmd_id``、逾時）時 ``cmd_origin`` 為 null 是正確標記，不得記成未標記。
+    ``annotate_error`` 的列依 BR-F1 一律為 null，只記 ``annotate error``。"""
+    submit, plain = (rows := _dpr2b_lineage_rows())[0], rows[3]
+    submit["cmd_origin"] = None
+    if case == "rejected":
+        submit.update(rc=1, stdout='{"cmd_id":"cmd-1","error_code":"SESSION_BUSY","ok":false}')
+    elif case == "missing_cmd_id":
+        submit["stdout"] = '{"ok":true}'
+    elif case == "timeout_with_partial_output":
+        submit["rc"] = None
+    else:
+        submit["annotate_error"] = "RuntimeError: 合成"
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / case, [submit, plain], json.loads(json.dumps([submit, plain])))
+    for side in ("a", "b"):
+        problems = result["integrity_problems"][side]
+        assert not any("lineage" in problem for problem in problems), problems
+
+
 # ---- T-48b：BR-F7 linked 列與查詢失敗都不得取代有效觀測
 
 
