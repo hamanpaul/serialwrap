@@ -47,7 +47,7 @@ impl SessionCore {
             return vec![Effect::Reply(reply, Ok(refused))];
         }
         // issue 364 R7：human 行在途時立即回 SESSION_BUSY（零 TX）。
-        if self.human_line_in_flight() {
+        if self.human_line_in_flight(now) {
             return vec![Effect::Reply(reply, Ok(self.human_line_busy_reply()))];
         }
         let plan = self.file_transfer_plan(&req);

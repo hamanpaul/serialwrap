@@ -1115,7 +1115,8 @@ fn interactive_open_scans_peers_before_refresh() {
     let (_, io) = r.console.as_ref().unwrap().created()[1].clone();
     let dev = r.device(REAL_A);
     let _ = dev.take_tx();
-    io.push_input(b"a"); // human active
+    // human active；issue 264：結尾的 Ctrl-U 結束半行（H3(a)），否則半行在途時 interactive_open 依 H2 回 SESSION_BUSY。
+    io.push_input(b"a\x15");
     let mut seen = Vec::new();
     wait_for("按鍵到 UART", || {
         seen.extend(dev.take_tx());
@@ -1763,7 +1764,9 @@ fn console_attach_rescans_peers_before_refresh() {
         let (_, io) = r.console.as_ref().unwrap().created()[1].clone();
         let dev = r.device(REAL_A);
         let _ = dev.take_tx();
-        io.push_input(b"a"); // human active（agent open 回 BUSY 而非 soft preempt）
+        // human active（agent open 回 BUSY 而非 soft preempt）；issue 264：結尾的 Ctrl-U 結束半行（H3(a)），否則半行
+        // 在途時 interactive_open 依 H2 回 SESSION_BUSY。
+        io.push_input(b"a\x15");
         let mut seen = Vec::new();
         wait_for("按鍵到 UART", || {
             seen.extend(dev.take_tx());

@@ -135,8 +135,10 @@ fn stalled_terminal_console() -> (ServiceRig, FakeConsoleRef) {
     let finish_before = passive_snapshot(&rig)["tx_finish_count"]
         .as_i64()
         .expect("tx finish count");
-    io.push_input(b"x");
-    wait_for_passive_tx_barriers(&rig, finish_before, "eA==");
+    // issue 264：human TX 用不開 human 行、也不開半行的 Ctrl-U（H3(a)）；一般按鍵會開啟半行（H1），之後的
+    // self-test 依 H2 立即回 SESSION_BUSY。
+    io.push_input(b"\x15");
+    wait_for_passive_tx_barriers(&rig, finish_before, "FQ==");
     rig.clock.advance(Duration::from_secs(60));
     rig.mgr.on_tick();
     (rig, io)

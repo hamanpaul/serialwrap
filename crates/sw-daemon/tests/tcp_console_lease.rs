@@ -157,6 +157,9 @@ fn p279_tcp_socket_selftest_and_arbitration() {
     });
     client.write_all(b"k").expect("raw human key");
     wait_for("TCP key 到 FakeSerial", || r.device(REAL_A).tx_since(0).contains(&b'k'));
+    // issue 264：單獨的 `k` 是半行，會關閘；以 Ctrl-U 清行後再驗既有仲裁。
+    client.write_all(b"\x15").expect("raw human Ctrl-U");
+    wait_for("TCP Ctrl-U 到 FakeSerial", || r.device(REAL_A).tx_since(0).contains(&0x15));
 
     let tested = r.call("session.self_test", r#"{"selector":"COM0"}"#);
     assert_eq!(tested.get("human_attached"), Some(&PyValue::Bool(true)), "{tested:?}");
@@ -208,6 +211,9 @@ fn p279_tcp_socket_foreground_refresh_and_replay() {
     greet(&mut client);
     client.write_all(b"k").expect("initial raw key");
     wait_for("initial key 到 UART/WAL", || human_wal_rows(&r, "aw==") == 1);
+    // issue 264：單獨的 `k` 是半行，會關閘；以 Ctrl-U 清行。
+    client.write_all(b"\x15").expect("initial raw Ctrl-U");
+    wait_for("initial Ctrl-U 到 UART/WAL", || human_wal_rows(&r, "FQ==") == 1);
 
     let device = r.device(REAL_A);
     let before = device.tx_since(0).len();
@@ -250,6 +256,9 @@ fn p279_tcp_rpc_source_policy() {
     greet(&mut client);
     client.write_all(b"k").expect("raw human key");
     wait_for("human key 到 UART/WAL", || human_wal_rows(&r, "aw==") == 1);
+    // issue 264：單獨的 `k` 是半行，會關閘；以 Ctrl-U 清行。
+    client.write_all(b"\x15").expect("raw human Ctrl-U");
+    wait_for("human Ctrl-U 到 UART/WAL", || human_wal_rows(&r, "FQ==") == 1);
 
     let device = r.device(REAL_A);
     let writes_before = device.write_calls();
@@ -308,6 +317,10 @@ fn p279_tcp_rpc_source_policy() {
         r.session("COM0")
             .is_some_and(|session| session.get("foreground_busy") == Some(&PyValue::Bool(false)))
     });
+
+    // issue 264：回放的 `x` 是半行，會關閘；以 Ctrl-U 清行後再 pull。
+    client.write_all(b"\x15").expect("replay 後 human Ctrl-U");
+    wait_for("replay 後 Ctrl-U 到 UART/WAL", || human_wal_rows(&r, "FQ==") == 2);
 
     let downloaded = temp.path("download.bin");
     let pulled = r.call(

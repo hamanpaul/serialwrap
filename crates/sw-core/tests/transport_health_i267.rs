@@ -88,7 +88,8 @@ fn stalled_harness(ready: bool, rx: &[u8]) -> CoreHarness {
         h.to_attached(Some("PROMPT_UNAVAILABLE"));
     }
     h.rx.append(rx, h.clock.mono_ns(), h.epoch(), 1);
-    confirmed_human_tx(&h, 451 + u64::from(ready), b"x");
+    // issue 264：不開 human 行、也不開半行的 human 按鍵（Ctrl-U，H3(a)）；一般按鍵開啟半行（H1），self-test 依 H2 立即回 SESSION_BUSY。
+    confirmed_human_tx(&h, 451 + u64::from(ready), b"\x15");
     h.advance(Duration::from_secs(60));
     assert_eq!(
         health(&h.public())["status"],
@@ -564,7 +565,8 @@ fn terminal_errors_do_not_mask_passive_health() {
 #[test]
 fn rx_resumption_clears_health_and_preserves_terminal() {
     let mut h = attached_with_raw_rx("CREDENTIALS_UNRESOLVED");
-    confirmed_human_tx(&h, 301, b"x");
+    // issue 264：不開 human 行、也不開半行的 human 按鍵（Ctrl-U，H3(a)）；一般按鍵開啟半行（H1），self-test 依 H2 立即回 SESSION_BUSY。
+    confirmed_human_tx(&h, 301, b"\x15");
     h.advance(Duration::from_secs(60));
     assert_eq!(
         health(&h.public())["status"],
@@ -609,7 +611,8 @@ fn rx_resumption_clears_health_and_preserves_terminal() {
 #[test]
 fn selftest_transport_priority_and_guards() {
     let mut h = attached_with_raw_rx("CREDENTIALS_UNRESOLVED");
-    confirmed_human_tx(&h, 401, b"x");
+    // issue 264：不開 human 行、也不開半行的 human 按鍵（Ctrl-U，H3(a)）；一般按鍵開啟半行（H1），self-test 依 H2 立即回 SESSION_BUSY。
+    confirmed_human_tx(&h, 401, b"\x15");
     h.advance(Duration::from_secs(60));
     let result = h
         .rpc(SessionRequest::SelfTest {
@@ -663,7 +666,8 @@ fn selftest_transport_priority_and_guards() {
     let mut busy = CoreHarness::new(SHELL_PROFILE);
     busy.to_ready();
     busy.rx.append(b"last RX", busy.clock.mono_ns(), busy.epoch(), 1);
-    confirmed_human_tx(&busy, 402, b"x");
+    // issue 264：不開 human 行、也不開半行的 human 按鍵（Ctrl-U，H3(a)）；一般按鍵開啟半行（H1），self-test 依 H2 立即回 SESSION_BUSY。
+    confirmed_human_tx(&busy, 402, b"\x15");
     let mut req = support::agent_submit("sleep 300");
     req.timeout_s = 300.0;
     let (admitted, effects) = busy.rpc_full(SessionRequest::Submit(req));
@@ -766,7 +770,8 @@ fn ready_stall_classification_skips_probe() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_ready();
     h.rx.append(b"last READY RX", h.clock.mono_ns(), h.epoch(), 1);
-    confirmed_human_tx(&h, 501, b"x");
+    // issue 264：不開 human 行、也不開半行的 human 按鍵（Ctrl-U，H3(a)）；一般按鍵開啟半行（H1），self-test 依 H2 立即回 SESSION_BUSY。
+    confirmed_human_tx(&h, 501, b"\x15");
     h.advance(Duration::from_secs(60));
     assert_eq!(
         health(&h.public())["status"],
