@@ -20,7 +20,9 @@ from typing import Any
 
 import yaml
 
+from tools.stage3 import daemon_identity as _daemon_identity
 from tools.stage3 import disposition as _disposition
+from tools.stage3 import functest_evidence as _functest_evidence
 from tools.stage3.ab_verdict import CaseChanges, FieldScope
 from tools.stage3.jsonio import sha256_file
 from tools.stage3.reason_codes import HarnessError
@@ -29,15 +31,20 @@ from tools.stage3.reason_codes import HarnessError
 DIFF_SCHEMA = "stage3-ab-diff.v1"
 
 _RUNNERS = ("bridge", "contract-blackbox", "windows-native", "rust-l1")
+# ``comparison.json`` 不在這份清單：要不要求它依處置與報告而定（``_judge_bridge_run``，BR-A1、DP-9）。
 _BRIDGE_FILES = (
     "manifest.json",
-    "comparison.json",
     "bridge-manifest.json",
     "wire.ndjson",
     "cli.ndjson",
     "daemon.log",
     "wal",
 )
+_BRIDGE_COMPARISON = "comparison.json"
+# BR-R1：adapter 逐 run 寫入的本側 release manifest 副本。
+_BRIDGE_RELEASE_COPY = "release-manifest.json"
+# BR-I1：``deployed_content`` 起訖必須相同的兩棵樹。
+_DEPLOYED_TREES = ("bundle_tree_sha256", "runtime_tree_sha256")
 _RUNNER_FILES: dict[str, tuple[str, ...]] = {
     "contract-blackbox": (
         "source/release-manifest.json",
@@ -266,8 +273,13 @@ class _Run:
     # V-1／V-2、DP-8：本 run 是否以 verdict-only 載入（VO 案與 NA_A 的 B 側），以及是否帶任何 CLI 觀測。
     verdict_only: bool = False
     observations_present: bool = False
-    # N1b-1a R-M6：已核實的 source/release-manifest.json（未核實時為 None）。
+    # N1b-1a R-M6：已核實的 source/release-manifest.json（未核實時為 None）；bridge 為 BR-R2 核實過的副本。
     release_manifest: dict[str, Any] | None = None
+    # BR-A1：func-test 報告對本 run 的 FAIL 已核對；``report_ref`` 指向該筆 result。
+    report_fail_verified: bool = False
+    report_ref: str = ""
+    # BR-A1：可核對的 FAIL 而且沒有比較檔（步驟中途失敗）；這一對 run 不比較，FAIL 只由逐側紀錄保住。
+    report_only_fail: bool = False
 
     @property
     def run_index(self) -> str:
@@ -359,7 +371,8 @@ def _safe_relative(value: Any) -> str | None:
     return parsed.as_posix()
 
 
-def _ensure_required_files(run: _Run, files: Iterable[str]) -> None:
+def _ensure_required_files(run: _Run, files: Iterable[str]) -> bool:
+    complete = True
     for relative in files:
         candidate = run.path / Path(*PurePosixPath(relative).parts)
         if relative == "wal":
@@ -368,6 +381,8 @@ def _ensure_required_files(run: _Run, files: Iterable[str]) -> None:
             exists = candidate.is_file()
         if not exists:
             _add_problem(run.problems, f"missing source file: {relative}")
+            complete = False
+    return complete
 
 
 def _nonempty_string(value: Any) -> bool:
@@ -409,6 +424,92 @@ def _check_identity_fields(run: _Run) -> bool:
         if not _valid_sha256(daemon_sha):
             _add_problem(run.problems, "missing artifact identity: artifacts.daemon.sha256")
             valid = False
+    return valid
+
+
+def _load_bridge_release_manifest(run: _Run, manifest: Mapping[str, Any]) -> bool:
+    """BR-R2：核對 run 目錄的 release manifest 副本；三項都通過才設 ``run.release_manifest``。
+
+    副本 SHA 等於 ``artifacts.release_manifest_sha256``、等於 ``deployed_content`` 起訖兩筆的
+    ``release_manifest_sha256``，且內容是 JSON 物件。任一項不符（含副本缺檔）記 ``bridge release manifest mismatch``。
+    """
+    artifacts = manifest.get("artifacts")
+    declared = [
+        _nested(artifacts, "release_manifest_sha256"),
+        *(_nested(artifacts, "deployed_content", moment, "release_manifest_sha256") for moment in ("start", "end")),
+    ]
+    try:
+        raw = _read_bytes(run.path / _BRIDGE_RELEASE_COPY)
+        document = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        raw, document = b"", None
+    actual = hashlib.sha256(raw).hexdigest()
+    if not isinstance(document, dict) or any(value != actual for value in declared):
+        _add_problem(run.problems, "bridge release manifest mismatch")
+        return False
+    run.release_manifest = document
+    return True
+
+
+def _check_bridge_identity(run: _Run, manifest: Mapping[str, Any]) -> bool:
+    """BR-I1：逐值核對一個 bridge run 的身分；回傳是否全部成立（含 BR-R2 已通過）。
+
+    - CLI SHA 等於 release manifest 的 ``components.cli.sha256``；
+    - ``deployed_content`` 起訖兩筆的 bundle 樹與 runtime 樹相同；
+    - ``daemon_live`` 每一筆經共用分類器 ``daemon_identity.classify`` 判定後，都等於 release manifest 宣告的
+      ``implementation``；bundle 根目錄取 ``deployed_content.start.install_dir``。沒有任何量測視為不符。
+
+    BR-I2：``artifacts.daemon.implementation`` 是自報標籤，只檢查欄位在不在，不拿它的值做任何判定。daemon 的
+    雜湊欄位適用哪一個，依 release manifest 的宣告決定；沒有可信的宣告時，兩個都不合法才算缺。
+    """
+    valid = run.release_manifest is not None
+
+    def missing(dotted: str) -> None:
+        nonlocal valid
+        _add_problem(run.problems, f"missing artifact identity: artifacts.{dotted}")
+        valid = False
+
+    def mismatch(name: str) -> None:
+        nonlocal valid
+        _add_problem(run.problems, f"bridge identity mismatch: {name}")
+        valid = False
+
+    cli_sha = _nested(run.artifacts, "cli", "sha256")
+    if not _valid_sha256(cli_sha):
+        missing("cli.sha256")
+    if not _valid_sha256(run.artifacts.get("release_manifest_sha256")):
+        missing("release_manifest_sha256")
+    if not _nonempty_string(_nested(run.artifacts, "daemon", "implementation")):
+        missing("daemon.implementation")
+    declared = _nested(run.release_manifest, "components", "daemon", "implementation")
+    hashes = {
+        name: _valid_sha256(_nested(run.artifacts, "daemon", name)) for name in ("tree_sha256", "sha256")
+    }
+    applicable = {_daemon_identity.PYTHON: ("tree_sha256",), _daemon_identity.RUST: ("sha256",)}.get(
+        declared if isinstance(declared, str) else "", () if any(hashes.values()) else tuple(hashes),
+    )
+    for name in applicable:
+        if not hashes[name]:
+            missing(f"daemon.{name}")
+
+    content = _nested(manifest, "artifacts", "deployed_content")
+    for name in _DEPLOYED_TREES:
+        start = _nested(content, "start", name)
+        if not _valid_sha256(start) or start != _nested(content, "end", name):
+            mismatch(f"deployed_content.{name}")
+    if run.release_manifest is None:
+        return False  # 沒有可信的宣告可以比；BR-R2 已記問題
+    if _valid_sha256(cli_sha) and cli_sha != _nested(run.release_manifest, "components", "cli", "sha256"):
+        mismatch("artifacts.cli.sha256")
+    root = _nested(content, "start", "install_dir")
+    rows = _nested(content, "daemon_live")
+    if (
+        not isinstance(declared, str)
+        or not isinstance(root, str) or not _is_absolute_root_path(root)
+        or not isinstance(rows, list) or not rows
+        or any(_daemon_identity.classify(row, run.release_manifest, root) != (declared, None) for row in rows)
+    ):
+        mismatch("daemon_live")
     return valid
 
 
@@ -554,10 +655,22 @@ def _parse_bridge_calls(run: _Run) -> None:
     run.instance_roots = _instance_roots(run)
 
 
-def _manifest_evidence(manifest: Mapping[str, Any], run: _Run) -> None:
+def _manifest_evidence(manifest: Mapping[str, Any], run: _Run) -> bool:
+    """核對 manifest 宣告的來源檔；全部存在且雜湊相符才回傳 ``True``。
+
+    回傳值不能由 ``run.problems`` 的筆數推得：同一則問題可能先由其他檢查記過。
+    """
+    found: list[str] = []
+    _collect_manifest_evidence(manifest, run, found)
+    for problem in found:
+        _add_problem(run.problems, problem)
+    return not found
+
+
+def _collect_manifest_evidence(manifest: Mapping[str, Any], run: _Run, found: list[str]) -> None:
     evidence = manifest.get("evidence")
     if not isinstance(evidence, Mapping):
-        _add_problem(run.problems, "invalid manifest evidence")
+        found.append("invalid manifest evidence")
         return
     required_paths = {
         "wire": "wire.ndjson",
@@ -569,42 +682,42 @@ def _manifest_evidence(manifest: Mapping[str, Any], run: _Run) -> None:
     }
     for key, expected_path in required_paths.items():
         if key not in evidence:
-            _add_problem(run.problems, f"missing manifest evidence: evidence.{key}")
+            found.append(f"missing manifest evidence: evidence.{key}")
             continue
         item = evidence[key]
         declared_path = item if key == "wal_dir" else item.get("path") if isinstance(item, Mapping) else None
         if declared_path != expected_path:
-            _add_problem(run.problems, f"invalid manifest path: evidence.{key}")
+            found.append(f"invalid manifest path: evidence.{key}")
     for key, item in evidence.items():
         if key == "wal_dir":
             relative = _safe_relative(item)
             if relative is None:
-                _add_problem(run.problems, "invalid manifest path: evidence.wal_dir")
+                found.append("invalid manifest path: evidence.wal_dir")
             elif not (run.path / Path(*PurePosixPath(relative).parts)).is_dir():
-                _add_problem(run.problems, f"missing source file: {relative}")
+                found.append(f"missing source file: {relative}")
             else:
                 run.verified_sources.add(relative)
             continue
         if not isinstance(item, Mapping):
-            _add_problem(run.problems, f"invalid manifest evidence: {key}")
+            found.append(f"invalid manifest evidence: {key}")
             continue
         relative = _safe_relative(item.get("path"))
         if relative is None:
-            _add_problem(run.problems, f"invalid manifest path: evidence.{key}.path")
+            found.append(f"invalid manifest path: evidence.{key}.path")
             continue
         run.declared_sources.add(relative)
         candidate = run.path / Path(*PurePosixPath(relative).parts)
         if not candidate.is_file():
-            _add_problem(run.problems, f"missing source file: {relative}")
+            found.append(f"missing source file: {relative}")
             continue
         expected = item.get("sha256")
         try:
             actual = sha256_file(candidate)
         except OSError:
-            _add_problem(run.problems, f"unreadable source file: {relative}")
+            found.append(f"unreadable source file: {relative}")
             continue
         if not _valid_sha256(expected) or actual != expected:
-            _add_problem(run.problems, f"source hash mismatch: {relative}")
+            found.append(f"source hash mismatch: {relative}")
         else:
             run.verified_sources.add(relative)
 
@@ -654,108 +767,207 @@ def _comparison_integrity(comparison: Mapping[str, Any], run: _Run) -> None:
         _add_problem(run.problems, "comparison reports integrity problems")
 
 
-def _load_bridge_run(run: _Run) -> None:
-    _ensure_required_files(run, _BRIDGE_FILES)
-    manifest = _json_object(run.path / "manifest.json", run, "manifest.json")
-    comparison = _json_object(run.path / "comparison.json", run, "comparison.json")
-    bridge_manifest = _json_object(run.path / "bridge-manifest.json", run, "bridge-manifest.json")
-
-    if manifest is not None:
-        if manifest.get("schema_version") != "l15-manifest.v1":
-            _add_problem(run.problems, "invalid manifest schema_version")
-        run.artifacts = _bridge_artifacts(manifest)
-        run.identity_verified = _check_identity_fields(run)
-        _manifest_evidence(manifest, run)
-        expected_bridge_hash = manifest.get("bridge_manifest_sha256")
-        bridge_path = run.path / "bridge-manifest.json"
-        if bridge_path.is_file():
-            try:
-                if not isinstance(expected_bridge_hash, str) or sha256_file(bridge_path) != expected_bridge_hash:
-                    _add_problem(run.problems, "source hash mismatch: bridge-manifest.json")
-            except OSError:
-                _add_problem(run.problems, "unreadable source file: bridge-manifest.json")
-
-    if comparison is not None:
-        run.verdict_ref = run.ref("comparison.json")
-        if comparison.get("schema_version") != "comparison.v1":
-            _add_problem(run.problems, "invalid comparison schema_version")
+def _load_bridge_comparison(run: _Run, comparison: Mapping[str, Any], *, verdict_only: bool) -> None:
+    """讀 ``comparison.json``：verdict、FAIL 線索與 invariants。wire／WAL 完整性只在 FULL 案核對（DP-9）。"""
+    run.verdict_ref = run.ref(_BRIDGE_COMPARISON)
+    if comparison.get("schema_version") != "comparison.v1":
+        _add_problem(run.problems, "invalid comparison schema_version")
+    if not verdict_only:
         _comparison_integrity(comparison, run)
-        verdict = comparison.get("verdict")
-        run.verdict = verdict if isinstance(verdict, str) else None
-        if verdict == _INSUFFICIENT:
-            _add_problem(run.problems, f"invalid comparison verdict: {_INSUFFICIENT}")
-        elif not isinstance(verdict, str) or verdict not in _VALID_VERDICTS:
-            _add_problem(run.problems, f"invalid comparison verdict: {verdict!r}")
-        elif verdict == "FAIL":
-            run.failure_ref = run.verdict_ref
-            reasons = comparison.get("reasons")
-            run.failure_reason = "; ".join(item for item in reasons if isinstance(item, str)) if isinstance(reasons, list) else ""
-            run.failure_records.append({
-                "source_ref": run.verdict_ref,
-                "reason": run.failure_reason or "bridge comparison verdict FAIL",
-                "verified": False,
-            })
-        reasons = comparison.get("reasons")
-        if isinstance(reasons, list):
-            run.reason = "; ".join(str(reason) for reason in reasons if isinstance(reason, str))
-        if not isinstance(comparison.get("invariants"), list):
-            _add_problem(run.problems, "invalid comparison invariants")
-        else:
-            for index, invariant in enumerate(comparison["invariants"]):
-                if not isinstance(invariant, Mapping):
-                    _add_problem(run.problems, f"invalid comparison invariant: {index}")
-                    continue
-                invariant_id = invariant.get("id")
-                invariant_verdict = invariant.get("verdict")
-                if not _nonempty_string(invariant_id) or not isinstance(invariant_verdict, str) or invariant_verdict not in _VALID_VERDICTS:
-                    _add_problem(run.problems, f"invalid comparison invariant: {index}")
-                    if invariant_verdict == "FAIL":
-                        run.unverified_invariant_failures.append({
-                            "id": invariant_id,
-                            "source_ref": run.ref("comparison.json", f"#/invariants/{index}"),
-                            "reason": "invariant FAIL has a missing or invalid id",
-                        })
-                    continue
-                run.invariants.append({"id": invariant_id, "result": invariant_verdict})
+    verdict = comparison.get("verdict")
+    run.verdict = verdict if isinstance(verdict, str) else None
+    reasons = comparison.get("reasons")
+    if isinstance(reasons, list):
+        run.reason = "; ".join(reason for reason in reasons if isinstance(reason, str))
+    if verdict == _INSUFFICIENT:
+        _add_problem(run.problems, f"invalid comparison verdict: {_INSUFFICIENT}")
+    elif not isinstance(verdict, str) or verdict not in _VALID_VERDICTS:
+        _add_problem(run.problems, f"invalid comparison verdict: {verdict!r}")
+    elif verdict == "FAIL":
+        run.failure_ref = run.verdict_ref
+        run.failure_reason = run.reason
+        run.failure_records.append({
+            "source_ref": run.verdict_ref,
+            "reason": run.failure_reason or "bridge comparison verdict FAIL",
+            "verified": False,
+        })
+    if not isinstance(comparison.get("invariants"), list):
+        _add_problem(run.problems, "invalid comparison invariants")
+    else:
+        for index, invariant in enumerate(comparison["invariants"]):
+            if not isinstance(invariant, Mapping):
+                _add_problem(run.problems, f"invalid comparison invariant: {index}")
+                continue
+            invariant_id = invariant.get("id")
+            invariant_verdict = invariant.get("verdict")
+            if not _nonempty_string(invariant_id) or not isinstance(invariant_verdict, str) or invariant_verdict not in _VALID_VERDICTS:
+                _add_problem(run.problems, f"invalid comparison invariant: {index}")
                 if invariant_verdict == "FAIL":
-                    run.invariant_failures.append({
+                    run.unverified_invariant_failures.append({
                         "id": invariant_id,
                         "source_ref": run.ref("comparison.json", f"#/invariants/{index}"),
-                        "reason": f"invariant {invariant_id} FAIL",
+                        "reason": "invariant FAIL has a missing or invalid id",
                     })
+                continue
+            run.invariants.append({"id": invariant_id, "result": invariant_verdict})
+            if invariant_verdict == "FAIL":
+                run.invariant_failures.append({
+                    "id": invariant_id,
+                    "source_ref": run.ref("comparison.json", f"#/invariants/{index}"),
+                    "reason": f"invariant {invariant_id} FAIL",
+                })
 
-    if bridge_manifest is not None:
+
+@dataclass(frozen=True)
+class _FunctestJudgement:
+    """逐案 ``func-test-report.json`` 對一個 run 的判定。
+
+    ``verdict`` 是報告寫的 PASS／FAIL（其他值與缺漏為 ``None``）；``reason`` 為空字串才表示它可核對。
+    """
+
+    verdict: str | None
+    reason: str
+    gate_eligible: bool = False
+
+
+def _functest_judgement(run: _Run, evidence_verified: bool) -> _FunctestJudgement:
+    """BR-A1、DP-9：以共用規則（``functest_evidence``）核對本 run 的 result；PASS 與 FAIL 用同一套條件。
+
+    ``evidence_verified``：manifest、``bridge-manifest.json`` 與來源檔都在且雜湊相符、bridge 乾淨關閉、BR-R2 與 BR-I1 通過。
+    """
+    case_dir = run.path.parent.parent
+    index, result, reason = _functest_evidence.result_for_run(
+        _functest_evidence.json_object(case_dir / _functest_evidence.REPORT_NAME), run.run_index,
+    )
+    if result is None:
+        return _FunctestJudgement(None, reason or "no result for this run")
+    relative = case_dir.relative_to(run.report_root).as_posix()
+    run.report_ref = f"{relative}/{_functest_evidence.REPORT_NAME}#/results/{index}"
+    verdict = result.get("verdict")
+    if not isinstance(verdict, str) or verdict not in _VALID_VERDICTS:
+        return _FunctestJudgement(None, "result verdict is neither PASS nor FAIL")
+    if not _functest_evidence.result_run_is_verifiable(
+        run.report_root, run.case_id, result, run_directories={run.run_index: run.path},
+    ):
+        return _FunctestJudgement(verdict, "result does not match this run")
+    if not evidence_verified:
+        return _FunctestJudgement(verdict, "run evidence is not verified")
+    return _FunctestJudgement(verdict, "", result.get("gate_eligible") is True)
+
+
+def _judge_bridge_run(
+    run: _Run, report: _FunctestJudgement, *, comparison_present: bool, verdict_only: bool,
+) -> None:
+    """BR-A1／A2、DP-9：由報告與比較檔決定本 run 的 verdict、FAIL 來源與證據是否足夠。
+
+    - 可核對 FAIL：不論有沒有比較檔都是本側的 FAIL；比較檔不得推翻它，但比較檔存在時 case／run 身分必須相符。
+    - PASS：報告必須是可核對的 PASS。FULL 另須比較檔為 PASS；VERDICT_ONLY 另須 ``gate_eligible`` 為真，
+      比較檔可以不存在，存在時必須是 PASS。
+    - 其他：``bridge verdict evidence insufficient``，本側 integrity=false。FULL 的比較檔 FAIL 不因此消失（照舊由
+      比較檔歸類）；FAIL 線索一律留在 ``unverified_failures``，不靜默丟掉。
+    """
+    comparison_verdict = run.verdict
+    insufficient = report.reason
+    if report.verdict == "FAIL" and not (comparison_verdict == "FAIL" and not verdict_only):
+        run.report_fail_verified = not insufficient and run.case_identity_verified
+        run.verdict = "FAIL"
+        run.verdict_ref = run.failure_ref = run.report_ref
+        run.reason = run.failure_reason = "func-test report verdict FAIL"
+        run.failure_records = [{
+            "source_ref": run.report_ref, "reason": run.failure_reason, "verified": run.report_fail_verified,
+        }]
+        run.report_only_fail = run.report_fail_verified and not comparison_present
+        if not run.report_fail_verified and not insufficient:
+            insufficient = "comparison identity does not match this run"
+    elif not insufficient and report.verdict == "PASS":
+        if comparison_present and comparison_verdict != "PASS":
+            insufficient = "report is PASS but the comparison is not"
+        elif verdict_only and not report.gate_eligible:
+            insufficient = "PASS is not gate eligible"
+        elif verdict_only:
+            run.verdict = "PASS"
+            run.verdict_ref = run.verdict_ref or run.report_ref
+    if not comparison_present and not verdict_only and not run.report_only_fail:
+        _add_problem(run.problems, f"missing source file: {_BRIDGE_COMPARISON}")
+    if not insufficient:
+        return
+    _add_problem(run.problems, f"bridge verdict evidence insufficient: {insufficient}")
+    if verdict_only:
+        # VERDICT_ONLY 的判定來源是報告：比較檔的 FAIL 只留作未核實的線索。
+        for failure in run.failure_records:
+            failure["verified"] = False
+    if run.verdict != "FAIL" or verdict_only:
+        run.verdict = _INSUFFICIENT
+
+
+def _load_bridge_run(run: _Run, *, verdict_only: bool = False) -> None:
+    run.verdict_only = verdict_only
+    comparison_path = run.path / _BRIDGE_COMPARISON
+    comparison_present = comparison_path.exists() or comparison_path.is_symlink()
+    evidence_verified = _ensure_required_files(run, _BRIDGE_FILES)
+    manifest = _json_object(run.path / "manifest.json", run, "manifest.json")
+    comparison = _json_object(comparison_path, run, _BRIDGE_COMPARISON) if comparison_present else None
+    bridge_manifest = _json_object(run.path / "bridge-manifest.json", run, "bridge-manifest.json")
+
+    if manifest is None:
+        evidence_verified = False
+    else:
+        if manifest.get("schema_version") != "l15-manifest.v1":
+            _add_problem(run.problems, "invalid manifest schema_version")
+            evidence_verified = False
+        run.artifacts = _bridge_artifacts(manifest)
+        _load_bridge_release_manifest(run, manifest)
+        run.identity_verified = _check_bridge_identity(run, manifest)
+        sources_verified = _manifest_evidence(manifest, run)
+        evidence_verified = evidence_verified and run.identity_verified and sources_verified
+        try:
+            bridge_hash = sha256_file(run.path / "bridge-manifest.json")
+        except OSError:
+            evidence_verified = False  # 缺檔或讀不到：上面已記問題
+        else:
+            if bridge_hash != manifest.get("bridge_manifest_sha256"):
+                _add_problem(run.problems, "source hash mismatch: bridge-manifest.json")
+                evidence_verified = False
+
+    if comparison is not None:
+        _load_bridge_comparison(run, comparison, verdict_only=verdict_only)
+
+    if bridge_manifest is None:
+        evidence_verified = False
+    else:
         if bridge_manifest.get("closed_cleanly") is not True:
             _add_problem(run.problems, "bridge not closed cleanly: bridge-manifest.json.closed_cleanly")
             _add_problem(run.problems, "runner incomplete: bridge")
+            evidence_verified = False
         if bridge_manifest.get("failure") is not None:
             _add_problem(run.problems, "bridge failure: bridge-manifest.json.failure")
             _add_problem(run.problems, "bridge-manifest.failure")
             _add_problem(run.problems, "runner incomplete: bridge")
+            evidence_verified = False
 
     _parse_bridge_calls(run)
-    if manifest is not None and comparison is not None:
-        manifest_case = manifest.get("case_id")
-        comparison_case = comparison.get("case_id")
+    report = _functest_judgement(run, evidence_verified)
+    # 沒有比較檔時，case／run 身分改由報告的共用核對承擔；報告不足以判定時維持「身分不可用」，呼叫差異不得核實
+    # （中途結束的 run 呼叫數本來就少，不能當成已核實的產品差異）。
+    if manifest is not None and (comparison is not None or (not comparison_present and not report.reason)):
         manifest_run = manifest.get("run_id")
-        comparison_run = comparison.get("run_id")
         identity_ok = (
-            isinstance(run.run_index, str)
-            and run.run_index.isascii()
-            and re.fullmatch(r"(?:0|[1-9][0-9]*)", run.run_index) is not None
-            and manifest_case == run.case_id
-            and comparison_case == run.case_id
+            re.fullmatch(r"(?:0|[1-9][0-9]*)", run.run_index, re.ASCII) is not None
+            and manifest.get("case_id") == run.case_id
             and _nonempty_string(manifest_run)
-            and comparison_run == manifest_run
+            and (comparison is None or (
+                comparison.get("case_id") == run.case_id and comparison.get("run_id") == manifest_run
+            ))
         )
         if not identity_ok:
             _add_problem(run.problems, "bridge case/run identity mismatch")
-        run.case_identity_verified = bool(identity_ok)
+        run.case_identity_verified = identity_ok
         run.failure_verified = run.identity_verified and run.case_identity_verified
         for failure in run.failure_records:
             failure["verified"] = run.failure_verified
     else:
         _add_problem(run.problems, "bridge case/run identity unavailable")
+    _judge_bridge_run(run, report, comparison_present=comparison_present, verdict_only=verdict_only)
 
 
 def _source_file_map(run: _Run, envelope: Mapping[str, Any]) -> dict[str, str]:
@@ -1648,7 +1860,7 @@ def _load_run(case_id: str, path: Path, report_root: Path, *, verdict_only: bool
             run.na_entries = tuple(sorted(entry.name for entry in path.iterdir()))
             return run
         if runner == "bridge":
-            _load_bridge_run(run)
+            _load_bridge_run(run, verdict_only=verdict_only)
         else:
             _load_runner_run(run, verdict_only=verdict_only)
         _check_tail_raw_records(run)
@@ -3194,13 +3406,18 @@ def _verdict_source_verified(run: _Run, source_ref: str | None) -> bool:
     """核對 verdict 差異實際引用的 comparison 或原始 L1 結果列。"""
     if not isinstance(source_ref, str) or not source_ref:
         return False
+    if run.runner == "bridge":
+        if run.verdict not in _VALID_VERDICTS:
+            return False  # 證據不足不是產品判定，不得成為已核實的 verdict 差異
+        if source_ref == run.report_ref:
+            return run.report_fail_verified
     expected_prefix = run.path.relative_to(run.report_root).as_posix() + "/"
     if not source_ref.startswith(expected_prefix):
         return False
     relative = source_ref[len(expected_prefix):]
     if run.runner == "bridge":
         return (
-            relative == "comparison.json"
+            relative == _BRIDGE_COMPARISON
             and (
                 "comparison.json" not in run.declared_sources
                 or "comparison.json" in run.verified_sources
@@ -3752,7 +3969,8 @@ def diff_l15(
     # V-2：VERDICT_ONLY 案任一側帶 CLI 觀測，表示處置已過時，必須回到擁有者改處置表。
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
         for case_id in sorted(verdict_only_cases):
-            if any(run.observations_present for run in runs_by_case.get(case_id, [])):
+            # DP-9：bridge 案的呼叫紀錄由 func-test 一律落盤，不是處置過時的跡象；它的呼叫本來就不比。
+            if any(run.observations_present and run.runner != "bridge" for run in runs_by_case.get(case_id, [])):
                 _add_problem(problems[side], f"verdict-only case has cli observations: {side} {case_id}")
     # DP-12：受測元件為 source_commit_build 的案，兩側 dev bundle 的 git_revision 都必須等於 B 側已核實
     # release manifest 的 git_revision（編排者 2026-12-21 裁定第 3 點：依設計原文與 B 比，不是與本側自己的比）。
@@ -3817,6 +4035,10 @@ def diff_l15(
             # 不得核實為產品 FAIL，改由完整性問題判 INFRA；獨立差異維持原判（N1a-12）。
             # verdict-only 案（V-4）只比 verdict，不比呼叫。
             compare_calls = case_id not in verdict_only_cases
+            if run_a.runner == "bridge" and (not compare_calls or run_a.report_only_fail or run_b.report_only_fail):
+                # DP-9、BR-A1：bridge 的 VERDICT_ONLY 案每側各自依報告判定；可核對的 FAIL 沒有比較檔時也不做呼叫配對
+                # （中途失敗的 run 呼叫本來就少）。FAIL 已由逐側紀錄保住，不需要 verdict 差異。
+                continue
             pair_differences = _compare_run_pair(
                 run_a, run_b, rules=rules, case_changes=diff_case_changes, compare_calls=compare_calls,
                 scopes=plans, ledger=ledger,
