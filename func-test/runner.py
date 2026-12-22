@@ -165,12 +165,17 @@ def check_wal_tx_contains_raw(
         return False
 
 
+# 歸檔檔名（同 `realhw/wal_oracle.py`）：`<時間戳>`，同一秒再輪替時依序加 `.1`、`.2`…
+_WAL_ARCHIVE_RE = re.compile(r"raw\.wal\.ndjson\.(\d{8}-\d{6})(?:\.(\d+))?")
+
+
 def read_wal_records(wal_dir: pathlib.Path, com: str, *, limit: int = 10000) -> list[dict[str, Any]]:
     """直接讀 WAL 檔，組成與 `log tail-raw --selector <com> --from-seq 0 --limit <limit>` 同義的記錄清單。
 
     取 `com` 相符且 `seq > 0` 的列，超過上限時留最舊的 `limit` 筆。與 `tail-raw` 不同處：
 
-    - 含輪替檔 `raw.wal.ndjson.*`（排在現行檔之前）；`tail-raw` 只讀現行檔。
+    - 含輪替檔，依（時間戳, 碰撞後綴整數）排在現行檔之前；`tail-raw` 只讀現行檔。
+      檔名不符歸檔格式的旁系檔案（`.lock`、`.bak`…）不是證據，不讀。
     - 任何一行解析不了（含寫到一半的最後一行）即拋 `StepError`；`tail-raw` 會跳過。
     - 目錄不存在、沒有 WAL 檔、讀取失敗、沒有該 COM 的記錄也拋 `StepError`。
 
@@ -178,7 +183,12 @@ def read_wal_records(wal_dir: pathlib.Path, com: str, *, limit: int = 10000) -> 
     """
     if not wal_dir.is_dir():
         raise StepError(f"WAL 目錄不存在: {wal_dir}")
-    paths = sorted(wal_dir.glob("raw.wal.ndjson.*"))
+    archives: list[tuple[str, int, pathlib.Path]] = []
+    for path in wal_dir.glob("raw.wal.ndjson.*"):
+        match = _WAL_ARCHIVE_RE.fullmatch(path.name)
+        if match:
+            archives.append((match.group(1), int(match.group(2) or 0), path))
+    paths = [path for _, _, path in sorted(archives)]
     current = wal_dir / "raw.wal.ndjson"
     if current.exists():
         paths.append(current)

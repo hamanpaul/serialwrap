@@ -213,7 +213,7 @@ bridge: {applicable: true, only: true, compare: full}
 - `cli`（預設）：呼叫一次 `log tail-raw --from-seq 0 --limit 10000`，回應落盤於 `cli.ndjson`，因此會進 A/B 比較。
 - `file`：不呼叫 CLI、`cli.ndjson` 沒有對應的列，直接讀本 run 的 WAL 目錄。該案的 `tail-raw` 回應因此不進 A/B 比較，只限擁有者裁決過的兩案（`tests/test_l15_scenarios.py` 守住清單）：`ha-05` 有背景雜訊與並行命令，同一實作跑兩次回應也不同；`hk-03` 的 Rust 側多一筆 BC-22 核准的 META，之後整串錯位。
   - 取 selector 所指 COM 中 `seq > 0` 的最舊 10000 筆；selector 只接受 `COMn`（不呼叫 CLI 就無法解析 alias）。
-  - 讀取範圍比 `tail-raw` 廣：另含輪替檔 `raw.wal.ndjson.*`（`tail-raw` 只讀現行檔）。
+  - 讀取範圍比 `tail-raw` 廣：另含輪替檔 `raw.wal.ndjson.<時間戳>[.n]`（`tail-raw` 只讀現行檔），依時間戳、碰撞後綴的數值排序後接現行檔；其他旁系檔案（`.lock`、`.bak`…）不讀。
   - 判定比 `tail-raw` 嚴格：目錄或 WAL 檔不存在、任何一行解析不了、沒有該 COM 的記錄都使步驟失敗。
   - 寫入可能還在途：讀檔與斷言整體重試到 `timeout_s`（預設 5 秒），到期以最後一次的原因失敗。
 
