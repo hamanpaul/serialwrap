@@ -25395,8 +25395,14 @@ fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
     assert_eq!(tail["last_seq"], PyValue::from(late_rx_seq.as_i64().unwrap()));
     assert_eq!(tail["status"], PyValue::from("active"));
 
-    h.clock.advance(Duration::from_millis(900));
+    // 延長後的截止點是 late RX 接收時間後 1 秒；產品以 >= 判定到期，
+    // 恰在截止點封口是合法結果，所以「截止前仍 active」的斷言必須落在截止點之前
+    // （此處為截止前 100 ms），並先讓 Tick 與延後的收尾結算完，
+    // 使 active 只可能來自 quiet window 尚未到期。
+    h.clock.advance(Duration::from_millis(800));
     h.send_control(ControlEvent::Tick);
+    let _ = h.get_state();
+    settle_pending_capture_finalize(&h);
     let before_extended_deadline = h.request(SessionRequest::ResultTail {
         cmd_id: id.clone(),
         from_chunk: 0,
@@ -25407,7 +25413,7 @@ fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
         PyValue::from("active"),
         "late RX 必須把 quiet window 延長至其接收時間後 1 秒"
     );
-    h.clock.advance(Duration::from_millis(200));
+    h.clock.advance(Duration::from_millis(300));
     h.send_control(ControlEvent::Tick);
     let mut after_extended_deadline = h.request(SessionRequest::ResultTail {
         cmd_id: id.clone(),
