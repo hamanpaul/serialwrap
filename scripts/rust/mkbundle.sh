@@ -15,7 +15,8 @@ usage() {
   --dev                    建立開發 bundle（含 test-fakes）
   --stage <1|2|3>          選擇 daemon 階段；預設 1（Stage 1A），Stage 2 使用 Rust daemon；
                            Stage 3 為退役形狀（manifest stage "3"、retirement 標記、daemon 只有 Rust launcher、
-                           沒有 py/），不可與 --delegate-sentinel 併用；--dev 建置另帶 manifest dev_build: true
+                           沒有 py/），不可與 --delegate-sentinel、--with-com0com、--with-com0com-fixture 併用；
+                           --dev 建置另帶 manifest dev_build: true
   --plan-only              只依 bundle_plan 規則表向 stdout 輸出規劃 JSON 後結束；不呼叫 cargo，
                            也不建立或清除 --out（可搭配任何 --stage）；一般建包也先依同一張規則表檢查，
                            不合法的組合（例如退役後的非 Stage 3 正式建包）exit 2，不呼叫 cargo、不寫 --out
@@ -133,6 +134,12 @@ if [[ "$STAGE" != 1 && "$STAGE" != 2 && "$STAGE" != 3 ]]; then
 fi
 if [[ ( "$STAGE" == 2 || "$STAGE" == 3 ) && "$SENTINEL" -eq 1 ]]; then
   echo "mkbundle.sh: --stage $STAGE 不支援 --delegate-sentinel" >&2
+  exit 2
+fi
+# com0com 是 Windows 選用元件；本腳本只組非 Windows 的包，Stage 3 退役形狀也不含 optional/。
+# 正式 Windows 包由 mkbundle-windows.ps1 附 com0com，不經這裡。
+if [[ "$STAGE" == 3 && -n "$COM0COM_ZIP" ]]; then
+  echo "mkbundle.sh: --stage 3 不支援 --with-com0com／--with-com0com-fixture" >&2
   exit 2
 fi
 if [[ "$PROFILE" != debug && "$PROFILE" != release ]]; then

@@ -120,11 +120,14 @@ def _read_regular(path: Path, what: str) -> bytes:
 
 
 def _check_retired_shape(manifest: Mapping[str, Any]) -> None:
-    """B 必須是退役形狀：``stage == "3"``、帶標記、daemon 為 rust、沒有 python_cli_delegate。"""
+    """B 必須是退役形狀：``stage == "3"``、帶標記、不是 dev 建置、daemon 為 rust、沒有 python_cli_delegate。"""
     if manifest.get("stage") != STAGE3:
         raise HarnessError(_INCONSISTENT, "bundle manifest stage is not 3")
     if manifest.get("retirement") != dict(MANIFEST_MARKER):
         raise HarnessError(_INCONSISTENT, "bundle manifest has no retirement marker")
+    # 與 ab_manifest.load_manifest 同一判準（D11 (b)）：鍵存在即拒收，不看值。
+    if "dev_build" in manifest:
+        raise HarnessError(_INCONSISTENT, "bundle is a dev build")
     components = manifest.get("components")
     if not isinstance(components, Mapping) or "python_cli_delegate" in components:
         raise HarnessError(_INCONSISTENT, "bundle manifest components are not retired")
