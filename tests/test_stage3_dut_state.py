@@ -604,7 +604,9 @@ def test_profiles_copied_into_instance(tmp_path, instances):
 
 
 def test_hardware_requires_endpoint(tmp_path):
-    m = _load(tmp_path, layer="l2", **{key: value for key, value in HW.items() if key != "endpoint"})
+    # L23-3（5B-3、D9 第 1 項）起，T3 載入即拒收沒有 endpoint 的 L2 manifest；這裡改以載入後
+    # 清空 endpoint 的方式，繼續核對 dut_state 建實例時的第二道防線。
+    m = dataclasses.replace(_hw(tmp_path), endpoint=None)
     assert m.endpoint is None
     _raises("HARNESS_MANIFEST_INVALID", lambda: _fresh(m, tmp_path, base_env=_bench_env(tmp_path)), match="endpoint")
 

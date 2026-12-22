@@ -6,6 +6,7 @@ remediation enabled:true 僅作 FailureSnapshot 通道；retry.max_attempts=1。
 from __future__ import annotations
 
 import datetime as dt
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -18,6 +19,11 @@ from serialwrap_regression import core, preflight
 
 class PreflightRefused(RuntimeError):
     """suite-refuse：preflight 缺項（含 #154 版本 gate）時整場拒跑。"""
+
+
+# Stage 3（5B-3）：A/B adapter 傳入的凍結 context 與本側 testbed（P-1、P-2）。
+CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
+TESTBED_ENV = "SW_STAGE3_TESTBED"
 
 
 class Plugin(PluginBase):
@@ -33,6 +39,7 @@ class Plugin(PluginBase):
         self._missing_caps: dict[str, str] = {}
         self._benchlock_fd: int | None = None
         self._broken_by: str | None = None
+        self.resolved_exe: str | None = None
 
     @property
     def name(self) -> str:
@@ -49,14 +56,37 @@ class Plugin(PluginBase):
         return Path(getattr(self, "plugin_root", Path(__file__).resolve().parent))
 
     def _load_cfg(self) -> dict[str, Any]:
+        """P-2：設了 ``SW_STAGE3_TESTBED`` 就只讀該檔；設了 context 卻沒設 testbed → ``PreflightRefused``。
+
+        兩者都沒設時照既往讀 plugin 目錄（A/B 執行不得讀到 repo 內的本機覆寫檔）。
+        """
         if self._cfg is None:
-            self._cfg = core.load_testbed(self._plugin_root() / "testbed.yaml.example")
+            testbed = os.environ.get(TESTBED_ENV)
+            if testbed:
+                self._cfg = core.load_testbed(Path(testbed), exact=True)
+            elif os.environ.get(CONTEXT_ENV):
+                raise PreflightRefused(f"{CONTEXT_ENV} 已設定但缺少 {TESTBED_ENV}")
+            else:
+                self._cfg = core.load_testbed(self._plugin_root() / "testbed.yaml.example")
         return self._cfg
+
+    @staticmethod
+    def _stage3_context() -> dict[str, Any] | None:
+        """P-1：設了 ``SW_STAGE3_RUN_CONTEXT`` 就驗證凍結 context；不合法 → ``PreflightRefused``（訊息只含型別名）。"""
+        core.ensure_realhw_importable()
+        from realhw import harness as realhw_harness
+
+        try:
+            return realhw_harness.load_stage3_context()
+        except realhw_harness.Stage3ContextError as exc:
+            error = exc.args[0] if exc.args else "Stage3ContextError"
+        raise PreflightRefused(f"{CONTEXT_ENV} 無效（{error}）")
 
     def discover_cases(self) -> list[dict[str, Any]]:
         return core.build_case_dicts(core.load_registry(), self._load_cfg())
 
     def prepare_run(self, case_ids: Sequence[str] | None) -> PreparedRun:
+        stage3_context = self._stage3_context()
         cfg = self._load_cfg()
         pf = preflight.run_preflight(cfg)
         self._benchlock_fd = pf["benchlock_fd"]
@@ -71,13 +101,17 @@ class Plugin(PluginBase):
         if missing:
             raise ValueError(f"未知 case id：{','.join(missing)}")
 
-        from realhw import deployed_content, preflight as realhw_preflight
+        from realhw import deployed_content, harness as realhw_harness, preflight as realhw_preflight
 
-        exe, _identity = realhw_preflight.resolve_serialwrap_exe(cfg)
-        deployed_start = deployed_content.measure(exe)
+        # P-3：保留 resolve 的 cli_identity；P-4：起訖量測都以同一個解析後的 CLI 為對象（終點在 reporter）。
+        exe, cli_identity = realhw_preflight.resolve_serialwrap_exe(cfg)
+        self.resolved_exe = exe
+        started_at_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+        deployed_start = realhw_harness.measure_deployed(exe)
         install = Path(str(deployed_start.get("install_dir") or "")) if deployed_start.get("install_dir") else None
         pid = pf.get("daemon_pid")
         live = [deployed_content.live_daemon(int(pid), install)] if pid else []
+        daemon_live = live[0] if live else None
 
         head = subprocess.run(
             ["git", "-C", str(core.REPO_ROOT), "rev-parse", "--short", "HEAD"],
@@ -96,7 +130,18 @@ class Plugin(PluginBase):
             "allow_destructive": bool(cfg.get("allow_destructive")),
             "deployed_content_start": deployed_start,
             "deployed_content_live": live,
+            "deployed_content_install": str(install) if install is not None else None,
             "daemon_pid": pid,
+            "started_at_utc": started_at_utc,
+            "cli_identity": cli_identity,
+            "daemon_identity": {
+                "pid": pid,
+                "version": pf.get("daemon_version"),
+                "image_path": daemon_live.get("image_path") if daemon_live else None,
+                "image_sha256": daemon_live.get("image_sha256") if daemon_live else None,
+            },
+            # P-6（D7 (a)）：L2 安全違規的來源尚未補上，只誠實標記「未檢查」。
+            "safety": dict(realhw_harness.SAFETY_NOT_CHECKED),
             "boards": [
                 {
                     "com": str(b.get("com", "")),
@@ -107,6 +152,8 @@ class Plugin(PluginBase):
                 for b in cfg.get("boards", [])
             ],
         }
+        if stage3_context is not None:
+            self.run_meta["stage3_context"] = stage3_context
         cases = core.filter_for_run(discovered, requested)
         return PreparedRun(
             cases=cases,

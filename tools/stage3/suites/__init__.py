@@ -29,9 +29,16 @@ RUNNER_BY_SUITE: Mapping[str, str] = {
 }
 
 REPORT_ENDPOINTS = "endpoints.json"
-_SUPPORTED_RUNNERS = frozenset({"bridge", "contract-blackbox"})
+_SUPPORTED_RUNNERS = frozenset({"bridge", "contract-blackbox", "regression", "realhw"})
 # 多 runner 的固定執行順序（U11）：與 T7B ``ab_diff._RUNNERS`` 一致，輸出可重現。
-_RUNNER_ORDER = ("bridge", "contract-blackbox")
+_RUNNER_ORDER = ("bridge", "contract-blackbox", "regression", "realhw")
+# L23-1：每個 runner 只接受的層；不符時沿用 ``unsupported layer for <runner> runner``。
+_RUNNER_LAYERS: Mapping[str, str] = {
+    "bridge": "l1.5",
+    "contract-blackbox": "l1.5",
+    "regression": "l2",
+    "realhw": "l3",
+}
 _ENDPOINT_KEYS = ("endpoints", "device_paths", "lock_paths")
 
 
@@ -138,8 +145,8 @@ def _write_json(path: Path, value: Mapping[str, Any]) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
 
-def _endpoint_document(report_dir: Path) -> dict[str, Any]:
-    """由引擎實際記錄的 CLI 呼叫收集每案暫存端點。"""
+def _endpoint_document(report_dir: Path, m: Any = None) -> dict[str, Any]:
+    """由引擎實際記錄的 CLI 呼叫收集每案暫存端點；L2／L3 另把 ``m.endpoint`` 列為持久端點（L23-9）。"""
     ephemeral: dict[str, list[str]] = {key: [] for key in _ENDPOINT_KEYS}
     cli_paths = [
         *report_dir.glob("*/bridge/*/cli.ndjson"),
@@ -170,8 +177,14 @@ def _endpoint_document(report_dir: Path) -> dict[str, Any]:
                     ephemeral["endpoints"].append(value)
     # 5B-1／5B-2 的 Linux local-process、D1 與 contract-blackbox 都沒有跨案例保留的端點、裝置或鎖；
     # contract-blackbox 以 env 指定、不在 argv 的 socket 收不到（SPEC-GAP）。
+    # L23-9：L2／L3 本側 daemon 的 explicit endpoint 在案例結束後仍存在（直到 deactivate），列為持久端點；
+    # 實體板裝置路徑由 manifest 的 release.device_paths 宣告，bench lock 只在引擎執行期間持有，都不列入。
+    persistent: list[str] = []
+    endpoint = getattr(m, "endpoint", None)
+    if getattr(m, "layer", None) in {"l2", "l3"} and release_check._valid_endpoint(endpoint):
+        persistent.append(endpoint)
     return {
-        "endpoints": [],
+        "endpoints": persistent,
         "device_paths": [],
         "lock_paths": [],
         "ephemeral": ephemeral,
@@ -241,7 +254,7 @@ def run_side(
                 runner_cases = cases_by_runner[runner_name]
                 if not runner_cases:
                     continue
-                if m.layer != "l1.5":
+                if m.layer != _RUNNER_LAYERS[runner_name]:
                     outer_notes.append(
                         f"unsupported layer for {runner_name} runner: {m.layer} "
                         f"({', '.join(token_label(value) for value in runner_cases)})"
@@ -249,8 +262,12 @@ def run_side(
                     continue
                 if runner_name == "bridge":
                     from . import l15_functest as adapter
-                else:
+                elif runner_name == "contract-blackbox":
                     from . import contract_blackbox as adapter
+                elif runner_name == "regression":
+                    from . import l2_regression as adapter
+                else:
+                    from . import l3_realhw as adapter
                 finished_runs.append(adapter.run(
                     m, side, inst, run=run, spawn=spawn, now=now, probe=probe,
                     case_ids=tuple(runner_cases), not_before=not_before, clock=clock,
@@ -277,7 +294,7 @@ def run_side(
         )
     finally:
         try:
-            _write_json(report_dir / REPORT_ENDPOINTS, _endpoint_document(report_dir))
+            _write_json(report_dir / REPORT_ENDPOINTS, _endpoint_document(report_dir, m))
         except Exception as exc:
             note = f"endpoints.json write failed: {exception_label(exc)} (cases: {_case_label(m)})"
             status = "FAIL" if result.status == "FAIL" else "INFRA_ERROR"
@@ -391,6 +408,29 @@ def _blackbox_identity_gaps(m: Any, side: Any, rows: Sequence[Mapping[str, Any]]
     ]
 
 
+def _daemon_live_violations(deployed: Any) -> list[str]:
+    """L23-6：L2／L3 的 live daemon 量測必須有起點與終點兩筆，且每筆都在安裝目錄內、沒有量測錯誤。
+
+    pid 改變（例如 D1 (a) 的本側 daemon 重啟）本身不算違規（§12.2 C-33）；image 是否為本側 daemon
+    由 L23-5 的分類結果判定。
+    """
+    live = deployed.get("daemon_live") if isinstance(deployed, Mapping) else None
+    if not isinstance(live, list):
+        return ["deployed daemon unmeasured"]
+    violations: list[str] = []
+    if len(live) < 2:
+        violations.append("deployed daemon unmeasured")
+    for record in live:
+        if not isinstance(record, Mapping):
+            if "deployed daemon unmeasured" not in violations:
+                violations.append("deployed daemon unmeasured")
+            continue
+        if record.get("in_install") is not True or record.get("error") is not None:
+            if "deployed daemon outside install" not in violations:
+                violations.append("deployed daemon outside install")
+    return violations
+
+
 def verify_run_identity(
     m: Any,
     side: Any,
@@ -442,7 +482,14 @@ def verify_run_identity(
         if not isinstance(daemon, Mapping):
             daemon = {}
         actual_impl = daemon.get("implementation")
-        if expected_daemon_impl == "rust" and actual_impl != "rust":
+        if m.layer in {"l2", "l3"}:
+            # L23-5（處置表設計 §6.2）：兩側都依本側 manifest 宣告比對（A 須 python、B 須 rust）；
+            # adapter 由共用分類器得到的 None 一律不符。
+            if (expected_daemon_impl not in {"python", "rust"} or actual_impl is None
+                    or actual_impl != expected_daemon_impl):
+                _append_once(violations, "daemon implementation mismatch")
+        elif expected_daemon_impl == "rust" and actual_impl != "rust":
+            # L1.5 維持「只在預期 rust 時才比」，兩側比對留給 D-PR3（ID-3）。
             _append_once(violations, "daemon implementation mismatch")
         actual_daemon_sha = daemon.get("sha256")
         if not isinstance(expected_daemon_sha, str) or actual_daemon_sha != expected_daemon_sha:
@@ -457,6 +504,8 @@ def verify_run_identity(
             cli_identity = row.get("cli_identity")
             if not isinstance(cli_identity, Mapping) or cli_identity.get("pinned") is not True:
                 _append_once(violations, "cli not pinned")
+            for violation in _daemon_live_violations(row.get("deployed_content")):
+                _append_once(violations, violation)
 
         stage3_context = row.get("stage3_context")
         if stage3_context is None:
