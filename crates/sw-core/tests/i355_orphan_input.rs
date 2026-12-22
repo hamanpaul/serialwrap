@@ -180,6 +180,12 @@ fn wait_tx(h: &ActorRig, payload: &[u8]) {
     h.wait_for("TX 寫出", |h| tx_count(h, payload) > 0);
 }
 
+/// 等 human 回放 TX 寫進 WAL 且 writer 回報完成（WAL 寫入早於回報；回報前推進時鐘等於寫入延遲，見 i264 `human_via`）。
+fn wait_replay_tx(h: &ActorRig, payload: &[u8]) {
+    wait_tx(h, payload);
+    h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
+}
+
 fn advance_tick(h: &ActorRig, d: Duration) {
     h.clock.advance(d);
     h.send_control(ControlEvent::Tick);
@@ -444,7 +450,7 @@ fn assert_sent_once(h: &ActorRig, payload: &[u8], cid: &str, what: &str) {
 fn assert_line_replayed_after_a(h: &ActorRig, tx0: usize, t0: u64, a: &str, cid: &str, what: &str) {
     assert_actor_no_record(h, cid, &format!("{what}：td 之後"));
     finish_a(h, a, t0 + SEC);
-    wait_tx(h, H_LINE);
+    wait_replay_tx(h, H_LINE);
     let t_replay = h.clock.mono_ns();
     assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec(), H_LINE.to_vec()], "{what}：TX 順序");
     assert_sent_once(h, H_LINE, cid, what);
@@ -723,25 +729,44 @@ fn i355_lane_backlog_and_deferred_sent_once() {
 // ---------------------------------------------------------------------------
 
 /// D09：同 D01，td+1 ms 由新的 client 連線並輸入 `echo N\r`（也進 deferred）；回放依序為 H、N，source 為各自 client。
+///
+/// 新 client 以 TCP（stream）console 連入：原 client 的 human lease 在 peer grace 內仍在，此時 attach 的 PTY console
+/// 不是 raw owner、輸入走 line 路徑；stream console 依 `on_stream_accept` 成為 suspended owner，輸入進 deferred。
 #[test]
 fn i355_reconnect_preserves_arrival_order() {
-    let mut g = gate_rig();
-    let tx0 = g.h.wal_tx_payloads().len();
-    let (t0, a) = start_a(&g.h, 2.0);
-    let console = g.console.clone();
-    defer_input(&g.h, &console, t0, H_LINE);
-    hangup_at(&g.h, &console, HUMAN, t0 + 20 * MS);
-    advance_to(&g.h, t0 + 21 * MS);
-    let (newer, _) = g.attach_console(NEW_HUMAN);
+    let g = gate_rig();
     let h = &g.h;
+    let tx0 = h.wal_tx_payloads().len();
+    let (t0, a) = start_a(h, 2.0);
+    defer_input(h, &g.console, t0, H_LINE);
+    hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+    advance_to(h, t0 + 21 * MS);
+    const NEW_LIFETIME: u64 = 100;
+    h.send_control(ControlEvent::ConsoleConnected {
+        client_id: NEW_HUMAN.into(),
+        client_lifetime: NEW_LIFETIME,
+        label: "127.0.0.1:50100".into(),
+        vtty: "127.0.0.1:50100".into(),
+        kind: ConsoleTransportKind::TcpTelnet,
+        close_gen: 0,
+    });
+    h.wait_for("新 client 已登記", |h| console_ids(h).iter().any(|id| id == NEW_HUMAN));
     let tx_before = h.wal_tx_payloads().len();
-    newer.push_input(b"echo N\r");
-    h.wait_for("新 client 的輸入已處理", |h| newer.input_pending() == 0 && h.data_backlog() == 0);
+    h.data_sender()
+        .send(sw_core::mailbox::DataEvent::ConsoleInputBytes {
+            client_id: NEW_HUMAN.into(),
+            client_lifetime: NEW_LIFETIME,
+            input_epoch: h.fence.with(|f| f.input_epoch),
+            bytes: b"echo N\r".to_vec(),
+        })
+        .expect("data lane 可送");
+    h.wait_for("新 client 的輸入已處理", |h| h.data_backlog() == 0);
     let _ = h.get_state();
     assert_eq!(h.wal_tx_payloads().len(), tx_before, "D09：A 執行中新 client 的輸入也進 deferred");
+    assert_eq!(h.clock.mono_ns(), t0 + 21 * MS);
     assert_actor_no_record(h, HUMAN, "D09：td 之後");
     finish_a(h, &a, t0 + SEC);
-    h.wait_for("兩段回放寫出", |h| tx_count(h, b"echo N\r") > 0);
+    wait_replay_tx(h, b"echo N\r");
     assert_eq!(
         tx_since(h, tx0),
         vec![b"sleep 1\n".to_vec(), H_LINE.to_vec(), b"echo N\r".to_vec()],
@@ -773,6 +798,7 @@ fn i355_orphan_secret_masked() {
         assert_actor_no_record(h, HUMAN, "D10：完整行離線後");
         finish_a(h, &a, t0 + SEC);
         h.wait_for("回放寫出", |h| !human_tx_rows(h).is_empty());
+        h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
         advance_to(h, t0 + 3 * SEC);
         let rows = human_tx_rows(h);
         assert!(!rows.is_empty(), "D10：孤兒完整行照送");
@@ -842,7 +868,7 @@ fn i355_orphan_line_opens_gate_until_expiry() {
     defer_input(h, &g.console, t0, b"vi x\r");
     hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
     finish_a(h, &a, t0 + SEC);
-    wait_tx(h, b"vi x\r");
+    wait_replay_tx(h, b"vi x\r");
     let t_replay = h.clock.mono_ns();
     assert_sent_once(h, b"vi x\r", HUMAN, "D12");
     let b = submit(h, "printf X");
@@ -866,7 +892,7 @@ fn i355_mixed_lines_and_fragment() {
     hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
     assert_actor_drop(h, HUMAN, "client_gone_fragment", 7, b"echo HA", "D13：td 當下");
     finish_a(h, &a, t0 + SEC);
-    wait_tx(h, H_LINE);
+    wait_replay_tx(h, H_LINE);
     advance_to(h, t0 + 3 * SEC);
     assert_eq!(tx_since(h, tx0), vec![b"sleep 1\n".to_vec(), H_LINE.to_vec()], "D13：只送出完整行");
     assert_sent_once(h, H_LINE, HUMAN, "D13");
@@ -1000,7 +1026,7 @@ fn i355_no_orphan_no_timer() {
     let (t0, a) = start_a(h, 2.0);
     defer_input(h, &g.console, t0, H_LINE);
     finish_a(h, &a, t0 + SEC);
-    wait_tx(h, H_LINE);
+    wait_replay_tx(h, H_LINE);
     let t_replay = h.clock.mono_ns();
     advance_to(h, t_replay + MS);
     h.inject_rx_reader_processed(H_REPLY);

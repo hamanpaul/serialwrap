@@ -188,13 +188,8 @@ impl SessionCore {
         }
         let mut fx = Vec::new();
         if let Some(cid) = post.dropped_stash_client.as_deref() {
-            let dropped = self.human.deferred_mut().remove_client(cid);
-            if dropped > 0 {
-                fx.push(Effect::Warn(format!(
-                    "deferred input 因 lease 上下文失效清空（com={} client_id={cid} reason=lease_dropped dropped={dropped}）",
-                    self.profile.com
-                )));
-            }
+            // issue 355（O8）：stash 未還原的 client 照離線處理（O2、O5）；其 deferred 來自 raw 擷取。
+            self.orphan_client_input(cid, Some(false), &mut fx);
         }
         let before_hold = self.human.replay_hold.as_ref().map(|h| h.hold_id);
         let mut out = Effects(Vec::new());
@@ -566,13 +561,16 @@ impl SessionCore {
             });
             return true;
         }
+        // issue 355（O2、O3）：與斷線同一套處理。
+        let mut fx = Vec::new();
+        self.orphan_client_input(client_id, None, &mut fx);
+        self.fx_buf.extend(fx);
         let before = self.human.ownership.interactive_owner.clone();
         self.human.ownership.on_detach(client_id);
         self.after_owner_change(before);
         if let Some(lifetime) = lifetime {
             self.forget_tcp_console_mirror_for_client(client_id, lifetime);
         }
-        self.human.deferred_mut().remove_client(client_id);
         let removed = self.human.lane.remove_client(client_id);
         self.settle_removed_replays(&removed);
         self.human.remove_console(client_id);
@@ -1009,10 +1007,13 @@ impl SessionCore {
             .map(|c| c.client_id.clone())
             .collect();
         for cid in stale {
+            // issue 355（O2、O3）：與斷線同一套處理。
+            let mut fx = Vec::new();
+            self.orphan_client_input(&cid, None, &mut fx);
+            self.fx_buf.extend(fx);
             let before = self.human.ownership.interactive_owner.clone();
             self.human.ownership.on_prune(&cid);
             self.after_owner_change(before);
-            self.human.deferred_mut().remove_client(&cid);
             let removed = self.human.lane.remove_client(&cid);
             self.settle_removed_replays(&removed);
             self.human.remove_console(&cid);
