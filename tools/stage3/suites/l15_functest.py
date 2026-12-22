@@ -6,10 +6,15 @@
 不選情境、不啟動 func-test（也就不啟動 daemon），在 EL-1 只寫 ``<case>/bridge/1/runner-observation.json`` 的 v2 NA
 紀錄；登記在其他地點的案在本段什麼都不寫；兩者都不產生 notes、rc、身分列。處置檔凍結了但無法確立時整側 INFRA、
 不啟動任何子行程；``m.tools`` 沒有凍結處置檔時不套任何處置（每案照常執行）。
+
+release manifest 副本（Stage 3 機制設計 r5 BR-R1）：每次 func-test 子行程結束後（含逾時、啟動失敗與中斷），把本側凍結的
+release manifest 原位元組寫進該案每個 ``bridge/<n>/release-manifest.json``，供比較器核對身分（BR-R2、BR-I1）。
+「可核對的 PASS／FAIL」規則在 ``tools.stage3.functest_evidence``，與比較器共用（BR-A1）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -24,6 +29,9 @@ import yaml
 
 from tools.stage3 import disposition as _disposition
 from tools.stage3 import release_check
+from tools.stage3.functest_evidence import REPORT_NAME as _REPORT_NAME
+from tools.stage3.functest_evidence import json_object as _json_object
+from tools.stage3.functest_evidence import result_run_is_verifiable as _result_run_is_verifiable
 from tools.stage3.safe_text import exception_label, name_label, option_label, token_label, value_label
 from . import SuiteRun, _finite_clock_value, _suite_budget, release_match_paths
 
@@ -33,6 +41,7 @@ _FUNCTEST_VERDICTS = frozenset({"PASS", "FAIL", "SKIP", "INSUFFICIENT_EVIDENCE"}
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _RUNNER = "bridge"
 _NA_RUN_INDEX = "1"
+_RELEASE_COPY = "release-manifest.json"
 
 
 def _side_plan(m: Any, side: Any) -> _disposition.ExecutionPlan | None | str:
@@ -99,24 +108,50 @@ def _remaining_timeout(
     return min(budget_s - elapsed_s, deadline - now)
 
 
-def _json_object(path: Path) -> dict[str, Any] | None:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
 def _save_root_report(report_dir: Path, case_id: str) -> Path | None:
-    source = report_dir / "func-test-report.json"
+    source = report_dir / _REPORT_NAME
     if not source.is_file():
         return None
-    destination = report_dir / case_id / "func-test-report.json"
+    destination = report_dir / case_id / _REPORT_NAME
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise FileExistsError(f"per-case func-test report already exists: {case_id}")
     source.replace(destination)
     return destination
+
+
+def _release_bytes(m: Any, side: Any) -> bytes:
+    """本側凍結 release manifest 的原位元組；讀取當下再核對一次凍結的 SHA。"""
+    path = Path(side.release_manifest.path)
+    data = (path if path.is_absolute() else Path(m.repo_root) / path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != side.release_manifest.sha256:
+        raise ValueError("frozen release manifest changed")
+    return data
+
+
+def _write_release_copies(m: Any, side: Any, report_dir: Path, case_id: str, notes: list[str]) -> None:
+    """BR-R1：為該案每個 run 目錄寫入 release manifest 副本；不覆寫既有檔（含連結），失敗只記受控 note。
+
+    run 目錄的列舉規則沿用 ``_run_directories``；它的診斷在這裡丟掉，``_case_verdict`` 會以同一規則再記一次。
+    """
+    try:
+        directories = _run_directories(report_dir, case_id, [])
+        data = _release_bytes(m, side) if directories else b""
+        for run_dir in directories:
+            with open(run_dir / _RELEASE_COPY, "xb") as handle:
+                handle.write(data)
+    except Exception as exc:  # noqa: BLE001 — 讀取、核對或寫入失敗都收斂為受控 note
+        _note_case(notes, case_id, f"cannot write release manifest copy: {exception_label(exc)}")
+
+
+def _source_files(run_dir: Path, case_id: str, notes: list[str]) -> list[dict[str, str]]:
+    """BR-R1：adapter 自己寫進 run 目錄的來源檔與 SHA（目前只有 release manifest 副本）。"""
+    try:
+        digest = hashlib.sha256((run_dir / _RELEASE_COPY).read_bytes()).hexdigest()
+    except OSError as exc:
+        _note_case(notes, case_id, f"release manifest copy unavailable: {exception_label(exc)}")
+        return []
+    return [{"path": _RELEASE_COPY, "sha256": digest}]
 
 
 def _case_verdict(
@@ -276,42 +311,6 @@ def _case_reboot_count(repo_root: Path, case_id: str, rows: Mapping[str, Mapping
     return count
 
 
-def _result_run_is_verifiable(
-    report_dir: Path,
-    case_id: str,
-    result: Mapping[str, Any],
-    *,
-    run_directories: Mapping[str, Path],
-) -> bool:
-    """以單一規則核對 PASS／FAIL result、其 run 路徑與 run manifest。"""
-    run_index = result.get("run_index")
-    if (result.get("case_id") != case_id or result.get("mode") != "bridge"
-            or isinstance(run_index, bool) or not isinstance(run_index, int) or run_index < 0):
-        return False
-    run_name = str(run_index)
-    evidence_dir = result.get("evidence_dir")
-    if not isinstance(evidence_dir, str) or not evidence_dir:
-        return False
-    try:
-        evidence_path = Path(evidence_dir)
-        case_path = report_dir / case_id
-        bridge_path = case_path / "bridge"
-        run_path = bridge_path / run_name
-        manifest_path = run_path / "manifest.json"
-        if evidence_path.name != run_name:
-            return False
-        if case_path.is_symlink() or bridge_path.is_symlink() or run_path.is_symlink() or manifest_path.is_symlink():
-            return False
-        if evidence_path.resolve() != run_path.resolve():
-            return False
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if run_directories.get(run_name) != run_path or not run_path.is_dir() or not manifest_path.is_file():
-        return False
-    manifest = _json_object(manifest_path)
-    return manifest is not None and manifest.get("case_id") == case_id and manifest.get("mode") == "bridge"
-
-
 def _run_directories(report_dir: Path, case_id: str, notes: list[str]) -> list[Path]:
     """以唯一列舉規則讀取 bridge run，並拒絕連結、非正規名稱與非目錄項目。"""
     report_dir = Path(report_dir).resolve()
@@ -396,7 +395,7 @@ def _identity_from_reports(
     run_rows: list[dict[str, Any]] = []
     signatures: list[tuple[str, str]] = []
     for case_id in case_ids:
-        case_report = _json_object(report_dir / case_id / "func-test-report.json")
+        case_report = _json_object(report_dir / case_id / _REPORT_NAME)
         if case_report is None or expected_context is None:
             _note_case(notes, case_id, "run context missing")
         elif case_report.get("stage3_context") is None:
@@ -455,6 +454,7 @@ def _identity_from_reports(
                 "dut": dict(manifest.get("dut")) if isinstance(manifest.get("dut"), Mapping) else {},
                 "stage3_context": context,
                 "deployed_content": artifacts.get("deployed_content"),
+                "source_files": _source_files(run_dir, case_id, notes),
             })
 
             cli_path = run_dir / "cli.ndjson"
@@ -692,6 +692,7 @@ def _run_impl(
                 _save_root_report(report_dir, case_id)
             except Exception as exc:
                 _note_case(notes, case_id, f"cannot preserve interrupted report: {exception_label(exc)}")
+            _write_release_copies(m, side, report_dir, case_id, notes)
             raise
         except Exception as exc:
             launch_error = exc
@@ -700,6 +701,7 @@ def _run_impl(
         except Exception as exc:
             saved_report = None
             _note_case(notes, case_id, f"cannot preserve func-test report: {exception_label(exc)}")
+        _write_release_copies(m, side, report_dir, case_id, notes)
 
         rc = getattr(command_result, "rc", None) if command_result is not None else None
         timed_out = getattr(command_result, "timed_out", None) if command_result is not None else None

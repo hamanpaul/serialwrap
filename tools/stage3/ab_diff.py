@@ -3,6 +3,15 @@
 只讀取兩側報告目錄。正規化依據為 ``contracts/ab_normalization.yaml``；各案的處置（FULL、VERDICT_ONLY、NA_A、
 NA_BOTH、EXTERNAL）依 ``contracts/stage3_case_disposition.yaml``，只經 ``tools.stage3.disposition`` 讀取
 （Stage 3 機制設計 r4 DP-1、DP-7）。不載入 runner、daemon、P2 bridge 或測試模組。
+
+bridge（L1.5 func-test）的呼叫不依落盤順序逐筆對齊，改依產生端寫在 ``cli.ndjson`` 每列的 op 脈絡配對
+（Stage 3 機制設計 r5 §2.②）：
+
+- BR-F2：宣告了 ``poll`` 的呼叫，每個 ``(op_id, poll.key)`` 只留一筆；沒有宣告的呼叫逐筆計數，數量不同就是差異；
+- BR-F3：parallel 子步驟依 ``op_id`` 配對，不看完成順序；BR-F4：缺標記的列不猜歸屬，該側證據不完整；
+- BR-F6、BR-F7：parallel 內每個 submit 的終態經 ``cmd_id`` 關聯後，以 parent 為單位比無序 multiset；
+- BR-N1：比代入前的 ``argv_template``；
+- BR-A1、BR-I1、BR-R2、DP-9：每側 run 的身分與 PASS／FAIL 由逐案報告與 release manifest 副本核對。
 """
 
 from __future__ import annotations
@@ -20,7 +29,9 @@ from typing import Any
 
 import yaml
 
+from tools.stage3 import daemon_identity as _daemon_identity
 from tools.stage3 import disposition as _disposition
+from tools.stage3 import functest_evidence as _functest_evidence
 from tools.stage3.ab_verdict import CaseChanges, FieldScope
 from tools.stage3.jsonio import sha256_file
 from tools.stage3.reason_codes import HarnessError
@@ -29,15 +40,28 @@ from tools.stage3.reason_codes import HarnessError
 DIFF_SCHEMA = "stage3-ab-diff.v1"
 
 _RUNNERS = ("bridge", "contract-blackbox", "windows-native", "rust-l1")
+# ``comparison.json`` 不在這份清單：要不要求它依處置與報告而定（``_judge_bridge_run``，BR-A1、DP-9）。
 _BRIDGE_FILES = (
     "manifest.json",
-    "comparison.json",
     "bridge-manifest.json",
     "wire.ndjson",
     "cli.ndjson",
     "daemon.log",
     "wal",
 )
+_BRIDGE_COMPARISON = "comparison.json"
+# BR-R1：adapter 逐 run 寫入的本側 release manifest 副本。
+_BRIDGE_RELEASE_COPY = "release-manifest.json"
+_BRIDGE_CLI = "cli.ndjson"
+# BR-F1、BR-F7：``op_kind`` 的值（``None`` 表示與命令關聯無關），以及終態五欄。
+_OP_SUBMIT, _OP_STATUS, _OP_LINKED = "submit", "status", "linked"
+_CMD_ID_FLAG = "--cmd-id"
+_OUTCOME_FIELDS = ("status", "error_code", "partial", "recovery_action", "exit_code")
+# 這些差異說的是「整份呼叫紀錄」，不是某一列；來源要整份 ``cli.ndjson`` 都可信才算核實。
+_KIND_CALL_COUNT, _KIND_POLL_PRESENCE, _KIND_OUTCOME_MULTISET = "call_count", "poll_presence", "outcome_multiset"
+_COLLECTION_KINDS = frozenset({_KIND_CALL_COUNT, _KIND_POLL_PRESENCE, _KIND_OUTCOME_MULTISET})
+# BR-I1：``deployed_content`` 起訖必須相同的兩棵樹。
+_DEPLOYED_TREES = ("bundle_tree_sha256", "runtime_tree_sha256")
 _RUNNER_FILES: dict[str, tuple[str, ...]] = {
     "contract-blackbox": (
         "source/release-manifest.json",
@@ -204,6 +228,23 @@ class _Leaf(str):
         return leaf
 
 
+@dataclass(frozen=True)
+class _OpTag:
+    """bridge 一筆呼叫的 op 脈絡（BR-F1）：由產生端寫入，比較端不從 argv 或回應推算。"""
+
+    op_id: str
+    parent: str | None
+    kind: str | None  # submit／status／linked；其他呼叫，或關聯欄位不合格（已記問題）時為 None
+    poll_key: str | None
+    attempt: int
+    final: bool
+    template: tuple[Any, ...]
+    cmd_ref: str | None
+    cmd_origin: str | None
+    order: int | None  # mono_start_ns
+    lineage_valid: bool  # BR-F7：關聯欄位合格，而且沒有 annotate_error
+
+
 @dataclass
 class _Call:
     argv: list[str]
@@ -219,6 +260,9 @@ class _Call:
     tainted_records: set[int] = field(default_factory=set)
     # U-27：log tail-raw 回應中 mono_ts_ns 不是 ≥ 0 整數（或為 bool）的記錄索引。
     mono_format_bad: list[int] = field(default_factory=list)
+    # bridge：本列的 op 脈絡（缺標記時為 None），以及產生端對這次呼叫判定的 error_code（逾時、空輸出、非 JSON 回應）。
+    op: _OpTag | None = None
+    producer_error: str | None = None
 
 
 @dataclass
@@ -266,8 +310,19 @@ class _Run:
     # V-1／V-2、DP-8：本 run 是否以 verdict-only 載入（VO 案與 NA_A 的 B 側），以及是否帶任何 CLI 觀測。
     verdict_only: bool = False
     observations_present: bool = False
-    # N1b-1a R-M6：已核實的 source/release-manifest.json（未核實時為 None）。
+    # N1b-1a R-M6：已核實的 source/release-manifest.json（未核實時為 None）；bridge 為 BR-R2 核實過的副本。
     release_manifest: dict[str, Any] | None = None
+    # BR-A1：func-test 報告對本 run 的 FAIL 已核對；``report_ref`` 指向該筆 result。
+    report_fail_verified: bool = False
+    report_ref: str = ""
+    # BR-A1：可核對的 FAIL 而且沒有比較檔（步驟中途失敗）；這一對 run 不比較，FAIL 只由逐側紀錄保住。
+    report_only_fail: bool = False
+    # BR-F2、BR-F3：折疊並排序後的呼叫；``calls`` 仍是全部原始列（安全檢查、U-27、實例根都看全部列）。
+    op_view: tuple[_Call, ...] = ()
+    # BR-F7：``cmd_id`` → 來源 submit 列、``cmd_id`` → 決定終態的 status 列，以及關聯是否成立。
+    command_sources: dict[str, _Call] = field(default_factory=dict)
+    command_observations: dict[str, _Call] = field(default_factory=dict)
+    lineage_verified: bool = False
 
     @property
     def run_index(self) -> str:
@@ -359,7 +414,8 @@ def _safe_relative(value: Any) -> str | None:
     return parsed.as_posix()
 
 
-def _ensure_required_files(run: _Run, files: Iterable[str]) -> None:
+def _ensure_required_files(run: _Run, files: Iterable[str]) -> bool:
+    complete = True
     for relative in files:
         candidate = run.path / Path(*PurePosixPath(relative).parts)
         if relative == "wal":
@@ -368,6 +424,8 @@ def _ensure_required_files(run: _Run, files: Iterable[str]) -> None:
             exists = candidate.is_file()
         if not exists:
             _add_problem(run.problems, f"missing source file: {relative}")
+            complete = False
+    return complete
 
 
 def _nonempty_string(value: Any) -> bool:
@@ -409,6 +467,88 @@ def _check_identity_fields(run: _Run) -> bool:
         if not _valid_sha256(daemon_sha):
             _add_problem(run.problems, "missing artifact identity: artifacts.daemon.sha256")
             valid = False
+    return valid
+
+
+def _load_bridge_release_manifest(run: _Run, manifest: Mapping[str, Any]) -> bool:
+    """BR-R2：核對 run 目錄的 release manifest 副本；三項都通過才設 ``run.release_manifest``。
+
+    副本 SHA 等於 ``artifacts.release_manifest_sha256``、等於 ``deployed_content`` 起訖兩筆的
+    ``release_manifest_sha256``，且內容是 JSON 物件。任一項不符（含副本缺檔）記 ``bridge release manifest mismatch``。
+    """
+    artifacts = manifest.get("artifacts")
+    declared = [
+        _nested(artifacts, "release_manifest_sha256"),
+        *(_nested(artifacts, "deployed_content", moment, "release_manifest_sha256") for moment in ("start", "end")),
+    ]
+    try:
+        raw = _read_bytes(run.path / _BRIDGE_RELEASE_COPY)
+        document = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        raw, document = b"", None
+    actual = hashlib.sha256(raw).hexdigest()
+    if not isinstance(document, dict) or any(value != actual for value in declared):
+        _add_problem(run.problems, "bridge release manifest mismatch")
+        return False
+    run.release_manifest = document
+    return True
+
+
+def _check_bridge_identity(run: _Run, manifest: Mapping[str, Any]) -> bool:
+    """BR-I1：逐值核對一個 bridge run 的身分；回傳是否全部成立（含 BR-R2 已通過）。
+
+    - CLI SHA 等於 release manifest 的 ``components.cli.sha256``；
+    - ``deployed_content`` 起訖兩筆的 bundle 樹與 runtime 樹相同；
+    - ``daemon_live`` 每一筆經共用分類器 ``daemon_identity.classify`` 判定後，都等於 release manifest 宣告的
+      ``implementation``；bundle 根目錄取 ``deployed_content.start.install_dir``。沒有任何量測視為不符。
+
+    BR-I2：``artifacts.daemon.implementation`` 是 func-test 依 argv 自報的標籤（真實的 A 包會被標成 rust，設計 P-16），
+    只檢查欄位在不在，不拿它的值做任何判定。func-test 依同一個標籤只填 ``sha256`` 或 ``package_tree_sha256`` 其中一個，
+    所以也不能依 release manifest 的宣告要求其中某一個：兩個都不合法才算缺。執行中的 daemon 是誰由 ``daemon_live`` 核對。
+    """
+    valid = run.release_manifest is not None
+
+    def missing(dotted: str) -> None:
+        nonlocal valid
+        _add_problem(run.problems, f"missing artifact identity: artifacts.{dotted}")
+        valid = False
+
+    def mismatch(name: str) -> None:
+        nonlocal valid
+        _add_problem(run.problems, f"bridge identity mismatch: {name}")
+        valid = False
+
+    cli_sha = _nested(run.artifacts, "cli", "sha256")
+    if not _valid_sha256(cli_sha):
+        missing("cli.sha256")
+    if not _valid_sha256(run.artifacts.get("release_manifest_sha256")):
+        missing("release_manifest_sha256")
+    if not _nonempty_string(_nested(run.artifacts, "daemon", "implementation")):
+        missing("daemon.implementation")
+    declared = _nested(run.release_manifest, "components", "daemon", "implementation")
+    daemon_hashes = ("sha256", "tree_sha256")
+    if not any(_valid_sha256(_nested(run.artifacts, "daemon", name)) for name in daemon_hashes):
+        for name in daemon_hashes:
+            missing(f"daemon.{name}")
+
+    content = _nested(manifest, "artifacts", "deployed_content")
+    for name in _DEPLOYED_TREES:
+        start = _nested(content, "start", name)
+        if not _valid_sha256(start) or start != _nested(content, "end", name):
+            mismatch(f"deployed_content.{name}")
+    if run.release_manifest is None:
+        return False  # 沒有可信的宣告可以比；BR-R2 已記問題
+    if _valid_sha256(cli_sha) and cli_sha != _nested(run.release_manifest, "components", "cli", "sha256"):
+        mismatch("artifacts.cli.sha256")
+    root = _nested(content, "start", "install_dir")
+    rows = _nested(content, "daemon_live")
+    if (
+        not isinstance(declared, str)
+        or not isinstance(root, str) or not _is_absolute_root_path(root)
+        or not isinstance(rows, list) or not rows
+        or any(_daemon_identity.classify(row, run.release_manifest, root) != (declared, None) for row in rows)
+    ):
+        mismatch("daemon_live")
     return valid
 
 
@@ -486,7 +626,7 @@ def _parse_stdout(run: _Run, stdout: Any, relative_ref: str) -> tuple[Any, bool]
 
 
 def _parse_bridge_calls(run: _Run) -> None:
-    relative = "cli.ndjson"
+    relative = _BRIDGE_CLI
     cli_path = run.path / relative
     rows = _read_ndjson(cli_path, run, relative)
     try:
@@ -538,6 +678,7 @@ def _parse_bridge_calls(run: _Run) -> None:
         )
         if line_verified:
             run.verified_cli_lines.add(ref)
+        producer_error = _nested(row.get("response"), "error_code")
         run.calls.append(_Call(
             argv=list(argv) if argv_valid else [],
             rc=rc,
@@ -546,18 +687,282 @@ def _parse_bridge_calls(run: _Run) -> None:
             response_valid=response_valid,
             source_ref=ref,
             source_verified=line_verified,
+            op=_op_tag(run, row, ref, _accepted_cmd_id(rc, response if response_valid else None)),
+            producer_error=producer_error if isinstance(producer_error, str) else None,
         ))
     if not rows:
         _add_problem(run.problems, "missing required observation: cli.ndjson")
     run.observations_present = line_count > 0
-    run.cli_collection_verified = complete and all(call.source_verified for call in run.calls)
+    tags_verified = _fold_bridge_calls(run)
+    _link_bridge_commands(run, tags_verified)
+    run.cli_collection_verified = complete and tags_verified and all(call.source_verified for call in run.calls)
     run.instance_roots = _instance_roots(run)
 
 
-def _manifest_evidence(manifest: Mapping[str, Any], run: _Run) -> None:
+def _accepted_cmd_id(rc: int | None, response: Any) -> str | None:
+    """這次呼叫完成（有 rc）、回應 ``ok`` 為真且帶非空 ``cmd_id`` 時回傳它；判準與產生端寫 ``cmd_origin`` 相同。"""
+    if rc is None or not isinstance(response, Mapping) or response.get("ok") is not True:
+        return None
+    cmd_id = response.get("cmd_id")
+    return cmd_id if _nonempty_string(cmd_id) else None
+
+
+def _caller_argv(row: Mapping[str, Any]) -> list[str] | None:
+    """還原產生端決定標記時看到的 argv（呼叫者給 ``cli_run`` 的那一份）。落盤只有兩種形狀：
+
+    | 結果分支 | 落盤的 ``argv`` | 還原方式 |
+    |---|---|---|
+    | 逾時（``error_code`` 為 ``CLI_TIMEOUT``，沒有 ``response`` 欄） | 呼叫者的原 argv | 直接使用 |
+    | 其餘（正常、空輸出、非 JSON、非物件） | ``[啟動器..., --socket 或 --endpoint, 值, *原 argv]`` | 扣到第一組路由參數為止 |
+
+    呼叫者自己帶的全域選項一律保留：產生端的對照表只看原 argv 的前兩個 token。
+    """
+    argv = row.get("argv")
+    if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
+        return None
+    if row.get("error_code") == "CLI_TIMEOUT" and "response" not in row:
+        return argv
+    injected = next((index for index, token in enumerate(argv) if token in _ENDPOINT_PATH_FLAGS), None)
+    return _argv_without_cli_path(argv) if injected is None else argv[injected + 2:]
+
+
+def _argv_lineage(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。"""
+    tokens = _caller_argv(row)
+    if tokens is None:
+        return None, None
+    if tokens[:2] == ["cmd", "submit"]:
+        return _OP_SUBMIT, None
+    if _CMD_ID_FLAG not in tokens:
+        return None, None
+    position = tokens.index(_CMD_ID_FLAG) + 1
+    kind = _OP_STATUS if tokens[:2] == ["cmd", "status"] else _OP_LINKED
+    return kind, tokens[position] if position < len(tokens) else None
+
+
+def _op_tag(run: _Run, row: Mapping[str, Any], ref: str, accepted_cmd_id: str | None) -> _OpTag | None:
+    """BR-F4、BR-F7：讀一列的 op 脈絡；缺欄或形狀不合就記問題，不退回解析 argv 或時間歸屬。
+
+    - 缺 ``op_id``、缺 ``parent_op_id`` 欄位（parallel 子步驟無從辨認）、``poll`` 或 ``argv_template`` 不合格 →
+      ``bridge cli row untagged``，回傳 ``None``；
+    - 關聯欄位不合格 → ``bridge command lineage untagged: <op_id>``，該列不參與命令關聯。argv 與回應只用來核對完整性：
+      帶 ``--cmd-id`` 的列必須有 ``cmd_ref`` 欄位，而且不得宣告成與命令無關；``op_kind``、``cmd_ref`` 必須與 argv
+      一致，``cmd_origin`` 必須等於回應實際接受的 ``cmd_id``（``accepted_cmd_id``，沒有就是 null）。矛盾時不改用
+      推得的值。``annotate_error`` 的列另有專屬問題，且 ``cmd_origin`` 依 BR-F1 固定為 null，不核對。
+    """
+    op_id = row.get("op_id")
+    parent = row.get("parent_op_id", _ABSENT)
+    poll = row.get("poll", _ABSENT)
+    template = row.get("argv_template")
+    poll_valid = poll is None or (
+        isinstance(poll, Mapping)
+        and _nonempty_string(poll.get("key"))
+        and type(poll.get("attempt")) is int and poll["attempt"] >= 0
+        and type(poll.get("final")) is bool
+    )
+    if (
+        not _nonempty_string(op_id)
+        or not (parent is None or _nonempty_string(parent))
+        or not poll_valid
+        or not isinstance(template, list)
+    ):
+        _add_problem(run.problems, f"bridge cli row untagged: {ref}")
+        return None
+    if "annotate_error" in row:
+        _add_problem(run.problems, f"bridge cli row annotate error: {op_id}")
+    kind = row.get("op_kind", _ABSENT)
+    cmd_ref = row.get("cmd_ref")
+    origin = row.get("cmd_origin", _ABSENT)
+    argv = row.get("argv")
+    names_command = isinstance(argv, list) and any(
+        isinstance(token, str) and (token == _CMD_ID_FLAG or token.startswith(f"{_CMD_ID_FLAG}=")) for token in argv
+    )
+    if kind is None:
+        linked = not names_command
+    elif kind == _OP_SUBMIT:
+        linked = origin is None or _nonempty_string(origin)
+    else:
+        linked = kind in (_OP_STATUS, _OP_LINKED) and _nonempty_string(cmd_ref)
+    expected_kind, expected_ref = _argv_lineage(row)
+    if kind != expected_kind or (kind in (_OP_STATUS, _OP_LINKED) and cmd_ref != expected_ref):
+        linked = False
+    if kind == _OP_SUBMIT and "annotate_error" not in row and origin != accepted_cmd_id:
+        linked = False
+    if not linked or (names_command and "cmd_ref" not in row):
+        _add_problem(run.problems, f"bridge command lineage untagged: {op_id}")
+        kind = _ABSENT
+    order = row.get("mono_start_ns")
+    return _OpTag(
+        op_id=op_id,
+        parent=parent,
+        kind=None if kind is _ABSENT else kind,
+        poll_key=None if poll is None else poll["key"],
+        attempt=0 if poll is None else poll["attempt"],
+        final=False if poll is None else poll["final"],
+        template=tuple(template),
+        cmd_ref=cmd_ref if kind in (_OP_STATUS, _OP_LINKED) else None,
+        cmd_origin=origin if kind == _OP_SUBMIT else None,
+        order=order if type(order) is int else None,
+        lineage_valid=kind is not _ABSENT and "annotate_error" not in row,
+    )
+
+
+def _fold_bridge_calls(run: _Run) -> bool:
+    """BR-F2、BR-F3：由全部呼叫算出 ``run.op_view``；回傳每一列的標記是否都可信。
+
+    - 同一 ``(op_id, poll.key)`` 只留 ``final`` 為真的那筆，沒有就留 ``attempt`` 最大的那筆；沒有宣告 ``poll`` 的
+      呼叫一筆都不折疊。只看產生端的宣告，不看命令名稱或回應內容；
+    - 排序：群組（parallel 的 parent，或頂層的 op）依首次出現的順序，群組內依 ``op_id``，同一 op 內依落盤順序。
+      consistent 占位符依這個順序編號，所以 parallel 的完成順序不影響編號；
+    - 同一 ``(op_id, poll.key)`` 有多筆 ``final``、重複的 ``attempt``、``final`` 之後還有嘗試，或同一 ``op_id`` 有兩個
+      parent：標記互相矛盾，記 ``bridge cli row tag conflict: <op_id>``，不判定哪一筆才對。
+    """
+    trusted = all(call.op is not None for call in run.calls)
+    tagged = [(call, call.op) for call in run.calls if call.op is not None]
+    parents: dict[str, str | None] = {}
+    polls: dict[tuple[str, str], list[tuple[_Call, _OpTag]]] = {}
+    conflicts: list[str] = []
+    for call, op in tagged:
+        if parents.setdefault(op.op_id, op.parent) != op.parent:
+            conflicts.append(op.op_id)
+        if op.poll_key is not None:
+            polls.setdefault((op.op_id, op.poll_key), []).append((call, op))
+    kept_polls: set[str] = set()
+    for (op_id, _key), attempts in polls.items():
+        kept, kept_op = max(attempts, key=lambda item: (item[1].final, item[1].attempt))
+        kept_polls.add(kept.source_ref)
+        if (
+            sum(op.final for _call, op in attempts) > 1
+            or len({op.attempt for _call, op in attempts}) != len(attempts)
+            or kept_op.attempt != max(op.attempt for _call, op in attempts)
+        ):
+            conflicts.append(op_id)
+    for op_id in dict.fromkeys(conflicts):
+        _add_problem(run.problems, f"bridge cli row tag conflict: {op_id}")
+    kept_calls = [(call, op) for call, op in tagged if op.poll_key is None or call.source_ref in kept_polls]
+    first: dict[str, int] = {}
+    for position, (_call, op) in enumerate(kept_calls):
+        first.setdefault(op.parent or op.op_id, position)
+    kept_calls.sort(key=lambda item: (first[item[1].parent or item[1].op_id], item[1].op_id))
+    run.op_view = tuple(call for call, _op in kept_calls)
+    return trusted and not conflicts
+
+
+def _usable_response(call: _Call) -> Mapping[str, Any] | None:
+    """這次呼叫有完整結果（有 rc）且回應是 JSON 物件時回傳該回應；逾時、空輸出與非 JSON 回應為 ``None``。"""
+    return call.response if call.rc is not None and call.response_valid and isinstance(call.response, Mapping) else None
+
+
+def _is_command_observation(call: _Call) -> bool:
+    """BR-F7 有效觀測：回應的 ``ok`` 為真，且 ``command`` 是含 ``status`` 鍵的物件。一律以遮罩前的原始回應判定。"""
+    response = _usable_response(call)
+    command = None if response is None else response.get("command")
+    return response is not None and response.get("ok") is True and isinstance(command, Mapping) and "status" in command
+
+
+def _link_bridge_commands(run: _Run, trusted: bool) -> None:
+    """BR-F7：建立 ``cmd_id`` → submit 的來源表，核對每個 status／linked 列，並選出每個命令決定終態的那一列。
+    ``trusted`` 是 ``_fold_bridge_calls`` 的結果；任一列的標記或關聯不成立，``run.lineage_verified`` 就是假。
+
+    終態只看折疊後的 ``status`` 列：有有效觀測就取最後一筆有效觀測，否則取最後一筆查詢失敗；之後的查詢失敗不覆蓋
+    先前的有效觀測。``linked`` 列（例如 cancel）只關聯，不提供終態。「最後」依 ``mono_start_ns``。
+    """
+    failures: list[str] = []
+    for call in run.calls:
+        if call.op is not None and call.op.cmd_origin is not None:
+            if call.op.cmd_origin in run.command_sources:
+                failures.append(f"bridge command lineage duplicate: {call.op.cmd_origin}")
+            run.command_sources.setdefault(call.op.cmd_origin, call)
+    for call in run.calls:
+        if call.op is not None and call.op.cmd_ref is not None and call.op.cmd_ref not in run.command_sources:
+            failures.append(f"bridge command lineage orphan: {call.op.op_id}")
+    kept = {call.source_ref for call in run.op_view}
+    queries: dict[str, list[_Call]] = {}
+    for call in run.calls:
+        if call.source_ref in kept and call.op is not None and call.op.kind == _OP_STATUS:
+            queries.setdefault(call.op.cmd_ref or "", []).append(call)
+    for cmd_id, rows in queries.items():
+        candidates = [call for call in rows if _is_command_observation(call)] or rows
+        orders = [call.op.order if call.op is not None else None for call in candidates]
+        if len(candidates) > 1 and any(order is None for order in orders):
+            failures.append(f"bridge command lineage unordered: {cmd_id}")
+        last = max(range(len(candidates)), key=lambda index: (orders[index] or 0, index))
+        run.command_observations[cmd_id] = candidates[last]
+    for failure in failures:
+        _add_problem(run.problems, failure)
+    run.lineage_verified = (
+        trusted and not failures and bool(run.calls)
+        and all(call.op is not None and call.op.lineage_valid for call in run.calls)
+    )
+
+
+def _parallel_outcomes(run: _Run, tree_of: Callable[[_Call], Any]) -> dict[str, list[dict[str, Any]]]:
+    """BR-F6、BR-F7：``{parent op_id: [parallel 內每個 submit 的終態]}``；清單的順序不具意義。
+
+    ``tree_of`` 提供一列回應的內容（比較時是正規化並套用 ``ab_fields`` 遮罩後的樹）；屬於哪一種終態一律以原始回應
+    判定，遮罩只影響收進來的值。終態是下列之一：有效觀測的五欄（以完整路徑為鍵）、``status_query_failed``、
+    ``unobserved``（沒有任何查詢）、``submit_rejected``（被拒的 submit，終態就是 submit 回應本身）。
+    """
+    def error_code(call: _Call) -> dict[str, Any]:
+        response = _usable_response(call)
+        if response is None:
+            return {"error_code": call.producer_error}
+        tree = tree_of(call)
+        if isinstance(tree, Mapping) and "error_code" in tree:
+            return {"error_code": tree["error_code"]}
+        return {} if "error_code" in response else {"error_code": None}  # 前者：這個欄位已被遮罩
+
+    outcomes: dict[str, list[dict[str, Any]]] = {}
+    for call in run.op_view:
+        op = call.op
+        if op is None or op.kind != _OP_SUBMIT or op.parent is None:
+            continue
+        observed = run.command_observations.get(op.cmd_origin) if op.cmd_origin is not None else None
+        if op.cmd_origin is None:
+            outcome = {"submit_rejected": True, **error_code(call), "rc": call.rc}
+        elif observed is None:
+            outcome = {"unobserved": True}
+        elif _is_command_observation(observed):
+            command = _nested(tree_of(observed), "command")
+            outcome = {
+                f"command.{name}": command[name]
+                for name in _OUTCOME_FIELDS if isinstance(command, Mapping) and name in command
+            }
+        else:
+            outcome = {"status_query_failed": True, **error_code(observed)}
+        outcomes.setdefault(op.parent, []).append(outcome)
+    return outcomes
+
+
+def bridge_outcome_multisets(run_dir: Path) -> dict[str, list[dict[str, Any]]]:
+    """BR-F7 對單一 bridge run 目錄的輸出（未正規化、未遮罩），供診斷與測試；與 ``diff_l15`` 用同一份關聯。
+
+    命令關聯不成立時拋 ``HarnessError``，不回傳猜測的結果。
+    """
+    path = Path(run_dir).resolve()
+    run = _Run(case_id=path.parent.parent.name, runner="bridge", path=path, report_root=path.parents[2])
+    _parse_bridge_calls(run)
+    if not run.lineage_verified:
+        raise _harness("bridge 命令關聯不成立")
+    return _parallel_outcomes(run, lambda call: call.response)
+
+
+def _manifest_evidence(manifest: Mapping[str, Any], run: _Run) -> bool:
+    """核對 manifest 宣告的來源檔；全部存在且雜湊相符才回傳 ``True``。
+
+    回傳值不能由 ``run.problems`` 的筆數推得：同一則問題可能先由其他檢查記過。
+    """
+    found: list[str] = []
+    _collect_manifest_evidence(manifest, run, found)
+    for problem in found:
+        _add_problem(run.problems, problem)
+    return not found
+
+
+def _collect_manifest_evidence(manifest: Mapping[str, Any], run: _Run, found: list[str]) -> None:
     evidence = manifest.get("evidence")
     if not isinstance(evidence, Mapping):
-        _add_problem(run.problems, "invalid manifest evidence")
+        found.append("invalid manifest evidence")
         return
     required_paths = {
         "wire": "wire.ndjson",
@@ -569,42 +974,42 @@ def _manifest_evidence(manifest: Mapping[str, Any], run: _Run) -> None:
     }
     for key, expected_path in required_paths.items():
         if key not in evidence:
-            _add_problem(run.problems, f"missing manifest evidence: evidence.{key}")
+            found.append(f"missing manifest evidence: evidence.{key}")
             continue
         item = evidence[key]
         declared_path = item if key == "wal_dir" else item.get("path") if isinstance(item, Mapping) else None
         if declared_path != expected_path:
-            _add_problem(run.problems, f"invalid manifest path: evidence.{key}")
+            found.append(f"invalid manifest path: evidence.{key}")
     for key, item in evidence.items():
         if key == "wal_dir":
             relative = _safe_relative(item)
             if relative is None:
-                _add_problem(run.problems, "invalid manifest path: evidence.wal_dir")
+                found.append("invalid manifest path: evidence.wal_dir")
             elif not (run.path / Path(*PurePosixPath(relative).parts)).is_dir():
-                _add_problem(run.problems, f"missing source file: {relative}")
+                found.append(f"missing source file: {relative}")
             else:
                 run.verified_sources.add(relative)
             continue
         if not isinstance(item, Mapping):
-            _add_problem(run.problems, f"invalid manifest evidence: {key}")
+            found.append(f"invalid manifest evidence: {key}")
             continue
         relative = _safe_relative(item.get("path"))
         if relative is None:
-            _add_problem(run.problems, f"invalid manifest path: evidence.{key}.path")
+            found.append(f"invalid manifest path: evidence.{key}.path")
             continue
         run.declared_sources.add(relative)
         candidate = run.path / Path(*PurePosixPath(relative).parts)
         if not candidate.is_file():
-            _add_problem(run.problems, f"missing source file: {relative}")
+            found.append(f"missing source file: {relative}")
             continue
         expected = item.get("sha256")
         try:
             actual = sha256_file(candidate)
         except OSError:
-            _add_problem(run.problems, f"unreadable source file: {relative}")
+            found.append(f"unreadable source file: {relative}")
             continue
         if not _valid_sha256(expected) or actual != expected:
-            _add_problem(run.problems, f"source hash mismatch: {relative}")
+            found.append(f"source hash mismatch: {relative}")
         else:
             run.verified_sources.add(relative)
 
@@ -654,108 +1059,213 @@ def _comparison_integrity(comparison: Mapping[str, Any], run: _Run) -> None:
         _add_problem(run.problems, "comparison reports integrity problems")
 
 
-def _load_bridge_run(run: _Run) -> None:
-    _ensure_required_files(run, _BRIDGE_FILES)
-    manifest = _json_object(run.path / "manifest.json", run, "manifest.json")
-    comparison = _json_object(run.path / "comparison.json", run, "comparison.json")
-    bridge_manifest = _json_object(run.path / "bridge-manifest.json", run, "bridge-manifest.json")
-
-    if manifest is not None:
-        if manifest.get("schema_version") != "l15-manifest.v1":
-            _add_problem(run.problems, "invalid manifest schema_version")
-        run.artifacts = _bridge_artifacts(manifest)
-        run.identity_verified = _check_identity_fields(run)
-        _manifest_evidence(manifest, run)
-        expected_bridge_hash = manifest.get("bridge_manifest_sha256")
-        bridge_path = run.path / "bridge-manifest.json"
-        if bridge_path.is_file():
-            try:
-                if not isinstance(expected_bridge_hash, str) or sha256_file(bridge_path) != expected_bridge_hash:
-                    _add_problem(run.problems, "source hash mismatch: bridge-manifest.json")
-            except OSError:
-                _add_problem(run.problems, "unreadable source file: bridge-manifest.json")
-
-    if comparison is not None:
-        run.verdict_ref = run.ref("comparison.json")
-        if comparison.get("schema_version") != "comparison.v1":
-            _add_problem(run.problems, "invalid comparison schema_version")
+def _load_bridge_comparison(run: _Run, comparison: Mapping[str, Any], *, verdict_only: bool) -> None:
+    """讀 ``comparison.json``：verdict、FAIL 線索與 invariants。wire／WAL 完整性只在 FULL 案核對（DP-9）。"""
+    run.verdict_ref = run.ref(_BRIDGE_COMPARISON)
+    if comparison.get("schema_version") != "comparison.v1":
+        _add_problem(run.problems, "invalid comparison schema_version")
+    if not verdict_only:
         _comparison_integrity(comparison, run)
-        verdict = comparison.get("verdict")
-        run.verdict = verdict if isinstance(verdict, str) else None
-        if verdict == _INSUFFICIENT:
-            _add_problem(run.problems, f"invalid comparison verdict: {_INSUFFICIENT}")
-        elif not isinstance(verdict, str) or verdict not in _VALID_VERDICTS:
-            _add_problem(run.problems, f"invalid comparison verdict: {verdict!r}")
-        elif verdict == "FAIL":
-            run.failure_ref = run.verdict_ref
-            reasons = comparison.get("reasons")
-            run.failure_reason = "; ".join(item for item in reasons if isinstance(item, str)) if isinstance(reasons, list) else ""
-            run.failure_records.append({
-                "source_ref": run.verdict_ref,
-                "reason": run.failure_reason or "bridge comparison verdict FAIL",
-                "verified": False,
-            })
-        reasons = comparison.get("reasons")
-        if isinstance(reasons, list):
-            run.reason = "; ".join(str(reason) for reason in reasons if isinstance(reason, str))
-        if not isinstance(comparison.get("invariants"), list):
-            _add_problem(run.problems, "invalid comparison invariants")
-        else:
-            for index, invariant in enumerate(comparison["invariants"]):
-                if not isinstance(invariant, Mapping):
-                    _add_problem(run.problems, f"invalid comparison invariant: {index}")
-                    continue
-                invariant_id = invariant.get("id")
-                invariant_verdict = invariant.get("verdict")
-                if not _nonempty_string(invariant_id) or not isinstance(invariant_verdict, str) or invariant_verdict not in _VALID_VERDICTS:
-                    _add_problem(run.problems, f"invalid comparison invariant: {index}")
-                    if invariant_verdict == "FAIL":
-                        run.unverified_invariant_failures.append({
-                            "id": invariant_id,
-                            "source_ref": run.ref("comparison.json", f"#/invariants/{index}"),
-                            "reason": "invariant FAIL has a missing or invalid id",
-                        })
-                    continue
-                run.invariants.append({"id": invariant_id, "result": invariant_verdict})
+    verdict = comparison.get("verdict")
+    run.verdict = verdict if isinstance(verdict, str) else None
+    reasons = comparison.get("reasons")
+    if isinstance(reasons, list):
+        run.reason = "; ".join(reason for reason in reasons if isinstance(reason, str))
+    if verdict == _INSUFFICIENT:
+        _add_problem(run.problems, f"invalid comparison verdict: {_INSUFFICIENT}")
+    elif not isinstance(verdict, str) or verdict not in _VALID_VERDICTS:
+        _add_problem(run.problems, f"invalid comparison verdict: {verdict!r}")
+    elif verdict == "FAIL":
+        run.failure_ref = run.verdict_ref
+        run.failure_reason = run.reason
+        run.failure_records.append({
+            "source_ref": run.verdict_ref,
+            "reason": run.failure_reason or "bridge comparison verdict FAIL",
+            "verified": False,
+        })
+    if not isinstance(comparison.get("invariants"), list):
+        _add_problem(run.problems, "invalid comparison invariants")
+    else:
+        for index, invariant in enumerate(comparison["invariants"]):
+            if not isinstance(invariant, Mapping):
+                _add_problem(run.problems, f"invalid comparison invariant: {index}")
+                continue
+            invariant_id = invariant.get("id")
+            invariant_verdict = invariant.get("verdict")
+            if not _nonempty_string(invariant_id) or not isinstance(invariant_verdict, str) or invariant_verdict not in _VALID_VERDICTS:
+                _add_problem(run.problems, f"invalid comparison invariant: {index}")
                 if invariant_verdict == "FAIL":
-                    run.invariant_failures.append({
+                    run.unverified_invariant_failures.append({
                         "id": invariant_id,
                         "source_ref": run.ref("comparison.json", f"#/invariants/{index}"),
-                        "reason": f"invariant {invariant_id} FAIL",
+                        "reason": "invariant FAIL has a missing or invalid id",
                     })
+                continue
+            run.invariants.append({"id": invariant_id, "result": invariant_verdict})
+            if invariant_verdict == "FAIL":
+                run.invariant_failures.append({
+                    "id": invariant_id,
+                    "source_ref": run.ref("comparison.json", f"#/invariants/{index}"),
+                    "reason": f"invariant {invariant_id} FAIL",
+                })
 
-    if bridge_manifest is not None:
+
+@dataclass(frozen=True)
+class _FunctestJudgement:
+    """逐案 ``func-test-report.json`` 對一個 run 的判定。
+
+    ``verdict`` 是報告寫的 PASS／FAIL（其他值與缺漏為 ``None``）；``reason`` 為空字串才表示它可核對。
+    """
+
+    verdict: str | None
+    reason: str
+    gate_eligible: bool = False
+
+
+def _functest_judgement(run: _Run, evidence_verified: bool) -> _FunctestJudgement:
+    """BR-A1、DP-9：以共用規則（``functest_evidence``）核對本 run 的 result；PASS 與 FAIL 用同一套條件。
+
+    ``evidence_verified``：manifest（含 ``run_id``）、``bridge-manifest.json`` 與來源檔都在且雜湊相符、bridge 乾淨關閉、
+    BR-R2 與 BR-I1 通過。
+    """
+    case_dir = run.path.parent.parent
+    index, result, reason = _functest_evidence.result_for_run(
+        _functest_evidence.json_object(case_dir / _functest_evidence.REPORT_NAME), run.run_index,
+    )
+    if result is None:
+        return _FunctestJudgement(None, reason or "no result for this run")
+    relative = case_dir.relative_to(run.report_root).as_posix()
+    run.report_ref = f"{relative}/{_functest_evidence.REPORT_NAME}#/results/{index}"
+    verdict = result.get("verdict")
+    if not isinstance(verdict, str) or verdict not in _VALID_VERDICTS:
+        return _FunctestJudgement(None, "result verdict is neither PASS nor FAIL")
+    if not _functest_evidence.result_run_is_verifiable(
+        run.report_root, run.case_id, result, run_directories={run.run_index: run.path},
+    ):
+        return _FunctestJudgement(verdict, "result does not match this run")
+    if not evidence_verified:
+        return _FunctestJudgement(verdict, "run evidence is not verified")
+    return _FunctestJudgement(verdict, "", result.get("gate_eligible") is True)
+
+
+def _judge_bridge_run(
+    run: _Run, report: _FunctestJudgement, *, comparison_present: bool, verdict_only: bool,
+) -> None:
+    """BR-A1／A2、DP-9：由報告與比較檔決定本 run 的 verdict、FAIL 來源與證據是否足夠。
+
+    - 可核對 FAIL：不論有沒有比較檔都是本側的 FAIL，比較檔的內容（PASS、壞檔、身分不符）都不得推翻它。FULL 案的
+      比較檔也是 FAIL 時，兩筆各自核對：比較檔那筆也已核實才去重（只留比較檔）；它的 case／run 身分不符時，報告那筆
+      照樣成立，比較檔那筆留作未核實的線索。
+    - PASS：報告必須是可核對的 PASS。FULL 另須比較檔為 PASS；VERDICT_ONLY 另須 ``gate_eligible`` 為真，
+      比較檔可以不存在，存在時必須是 PASS。
+    - 其他：``bridge verdict evidence insufficient``，本側 integrity=false。FULL 的比較檔 FAIL 不因此消失（照舊由
+      比較檔歸類）；FAIL 線索一律留在 ``unverified_failures``，不靜默丟掉。
+    """
+    comparison_verdict = run.verdict
+    insufficient = report.reason
+    comparison_fail = comparison_verdict == "FAIL" and not verdict_only
+    if report.verdict == "FAIL" and not (comparison_fail and (insufficient or run.failure_verified)):
+        # 走到這裡而 ``comparison_fail`` 為真時，比較檔的 FAIL 必為未核實。
+        comparison_clues = run.failure_records if comparison_fail else []
+        run.report_fail_verified = not insufficient
+        run.verdict = "FAIL"
+        run.verdict_ref = run.failure_ref = run.report_ref
+        run.reason = run.failure_reason = "func-test report verdict FAIL"
+        run.failure_records = [{
+            "source_ref": run.report_ref, "reason": run.failure_reason, "verified": run.report_fail_verified,
+        }, *comparison_clues]
+        run.report_only_fail = run.report_fail_verified and not comparison_present
+    elif not insufficient and report.verdict == "PASS":
+        if comparison_present and comparison_verdict != "PASS":
+            insufficient = "report is PASS but the comparison is not"
+        elif verdict_only and not report.gate_eligible:
+            insufficient = "PASS is not gate eligible"
+        elif verdict_only:
+            run.verdict = "PASS"
+            run.verdict_ref = run.verdict_ref or run.report_ref
+    if not comparison_present and not verdict_only and not run.report_only_fail:
+        _add_problem(run.problems, f"missing source file: {_BRIDGE_COMPARISON}")
+    if not insufficient:
+        return
+    _add_problem(run.problems, f"bridge verdict evidence insufficient: {insufficient}")
+    if verdict_only:
+        # VERDICT_ONLY 的判定來源是報告：比較檔的 FAIL 只留作未核實的線索。
+        for failure in run.failure_records:
+            failure["verified"] = False
+    if run.verdict != "FAIL" or verdict_only:
+        run.verdict = _INSUFFICIENT
+
+
+def _load_bridge_run(run: _Run, *, verdict_only: bool = False) -> None:
+    run.verdict_only = verdict_only
+    comparison_path = run.path / _BRIDGE_COMPARISON
+    comparison_present = comparison_path.exists() or comparison_path.is_symlink()
+    evidence_verified = _ensure_required_files(run, _BRIDGE_FILES)
+    manifest = _json_object(run.path / "manifest.json", run, "manifest.json")
+    comparison = _json_object(comparison_path, run, _BRIDGE_COMPARISON) if comparison_present else None
+    bridge_manifest = _json_object(run.path / "bridge-manifest.json", run, "bridge-manifest.json")
+
+    if manifest is None:
+        evidence_verified = False
+    else:
+        if manifest.get("schema_version") != "l15-manifest.v1":
+            _add_problem(run.problems, "invalid manifest schema_version")
+            evidence_verified = False
+        run.artifacts = _bridge_artifacts(manifest)
+        _load_bridge_release_manifest(run, manifest)
+        run.identity_verified = _check_bridge_identity(run, manifest)
+        sources_verified = _manifest_evidence(manifest, run)
+        evidence_verified = (
+            evidence_verified and run.identity_verified and sources_verified and _nonempty_string(manifest.get("run_id"))
+        )
+        try:
+            bridge_hash = sha256_file(run.path / "bridge-manifest.json")
+        except OSError:
+            evidence_verified = False  # 缺檔或讀不到：上面已記問題
+        else:
+            if bridge_hash != manifest.get("bridge_manifest_sha256"):
+                _add_problem(run.problems, "source hash mismatch: bridge-manifest.json")
+                evidence_verified = False
+
+    if comparison is not None:
+        _load_bridge_comparison(run, comparison, verdict_only=verdict_only)
+
+    if bridge_manifest is None:
+        evidence_verified = False
+    else:
         if bridge_manifest.get("closed_cleanly") is not True:
             _add_problem(run.problems, "bridge not closed cleanly: bridge-manifest.json.closed_cleanly")
             _add_problem(run.problems, "runner incomplete: bridge")
+            evidence_verified = False
         if bridge_manifest.get("failure") is not None:
             _add_problem(run.problems, "bridge failure: bridge-manifest.json.failure")
             _add_problem(run.problems, "bridge-manifest.failure")
             _add_problem(run.problems, "runner incomplete: bridge")
+            evidence_verified = False
 
     _parse_bridge_calls(run)
-    if manifest is not None and comparison is not None:
-        manifest_case = manifest.get("case_id")
-        comparison_case = comparison.get("case_id")
+    report = _functest_judgement(run, evidence_verified)
+    # 沒有比較檔時，case／run 身分改由報告的共用核對承擔；報告不足以判定時維持「身分不可用」，呼叫差異不得核實
+    # （中途結束的 run 呼叫數本來就少，不能當成已核實的產品差異）。
+    if manifest is not None and (comparison is not None or (not comparison_present and not report.reason)):
         manifest_run = manifest.get("run_id")
-        comparison_run = comparison.get("run_id")
         identity_ok = (
-            isinstance(run.run_index, str)
-            and run.run_index.isascii()
-            and re.fullmatch(r"(?:0|[1-9][0-9]*)", run.run_index) is not None
-            and manifest_case == run.case_id
-            and comparison_case == run.case_id
+            re.fullmatch(r"(?:0|[1-9][0-9]*)", run.run_index, re.ASCII) is not None
+            and manifest.get("case_id") == run.case_id
             and _nonempty_string(manifest_run)
-            and comparison_run == manifest_run
+            and (comparison is None or (
+                comparison.get("case_id") == run.case_id and comparison.get("run_id") == manifest_run
+            ))
         )
         if not identity_ok:
             _add_problem(run.problems, "bridge case/run identity mismatch")
-        run.case_identity_verified = bool(identity_ok)
+        run.case_identity_verified = identity_ok
         run.failure_verified = run.identity_verified and run.case_identity_verified
         for failure in run.failure_records:
             failure["verified"] = run.failure_verified
     else:
         _add_problem(run.problems, "bridge case/run identity unavailable")
+    _judge_bridge_run(run, report, comparison_present=comparison_present, verdict_only=verdict_only)
 
 
 def _source_file_map(run: _Run, envelope: Mapping[str, Any]) -> dict[str, str]:
@@ -1648,7 +2158,7 @@ def _load_run(case_id: str, path: Path, report_root: Path, *, verdict_only: bool
             run.na_entries = tuple(sorted(entry.name for entry in path.iterdir()))
             return run
         if runner == "bridge":
-            _load_bridge_run(run)
+            _load_bridge_run(run, verdict_only=verdict_only)
         else:
             _load_runner_run(run, verdict_only=verdict_only)
         _check_tail_raw_records(run)
@@ -2781,15 +3291,15 @@ def _under_any(path: str, prefixes: Iterable[str]) -> bool:
     return any(path == prefix or path.startswith(f"{prefix}.") for prefix in prefixes)
 
 
-def _untrusted_record_paths(call_a: _Call, call_b: _Call, index: int) -> frozenset[str]:
-    """同一呼叫中不可核實的 WAL 記錄路徑。
+def _untrusted_record_paths(call_a: _Call, call_b: _Call, prefix: str) -> frozenset[str]:
+    """同一呼叫中不可核實的 WAL 記錄路徑；``prefix`` 是該呼叫的差異路徑前綴（``call[i]``、``op[<op_id>].…``）。
 
-    - R-M8 (a) 不通過（任一側）：整筆記錄 ``call[i].records.j``（位元組不可信，判 INFRA）；
-    - U-27 違反在 A 側：``call[i].records.j.mono_ts_ns``（A 側壞掉表示基準不可用，判 INFRA）。
+    - R-M8 (a) 不通過（任一側）：整筆記錄 ``<prefix>.records.j``（位元組不可信，判 INFRA）；
+    - U-27 違反在 A 側：``<prefix>.records.j.mono_ts_ns``（A 側壞掉表示基準不可用，判 INFRA）。
       B 側違反直接記產品 FAIL（``_mono_format_findings``），不在此列。
     """
-    prefixes = {f"call[{index}].records.{record}" for record in call_a.tainted_records | call_b.tainted_records}
-    prefixes |= {f"call[{index}].records.{record}.mono_ts_ns" for record in call_a.mono_format_bad}
+    prefixes = {f"{prefix}.records.{record}" for record in call_a.tainted_records | call_b.tainted_records}
+    prefixes |= {f"{prefix}.records.{record}.mono_ts_ns" for record in call_a.mono_format_bad}
     return frozenset(prefixes)
 
 
@@ -3159,9 +3669,9 @@ def _difference(
         cli_a = _nested(run_a.artifacts, "cli", "sha256")
         cli_b = _nested(run_b.artifacts, "cli", "sha256")
         cli_pair_verified = _valid_sha256(cli_a) and _valid_sha256(cli_b) and cli_a == cli_b
-        if kind == "call_count":
-            source_a_verified = run_a.cli_collection_verified
-            source_b_verified = run_b.cli_collection_verified
+        if kind in _COLLECTION_KINDS:
+            source_a_verified = _collection_verified(run_a, kind)
+            source_b_verified = _collection_verified(run_b, kind)
         else:
             source_a_verified = _call_source_verified(run_a, source_a)
             source_b_verified = _call_source_verified(run_b, source_b)
@@ -3183,6 +3693,20 @@ def _difference(
     }
 
 
+def _collection_verified(run: _Run, kind: str) -> bool:
+    """集合級差異的來源是否可信：整份呼叫紀錄都已核實。
+
+    終態 multiset 另須命令關聯成立（BR-F7），而且 submit／status 列都有完整的 JSON 回應：逾時、空輸出或非 JSON 回應的列
+    本來就讓該側 integrity=false，由它推得的終態不能當成已核實的產品差異。
+    """
+    if kind != _KIND_OUTCOME_MULTISET:
+        return run.cli_collection_verified
+    return run.cli_collection_verified and run.lineage_verified and all(
+        _usable_response(call) is not None for call in run.op_view
+        if call.op is not None and call.op.kind in (_OP_SUBMIT, _OP_STATUS)
+    )
+
+
 def _call_source_verified(run: _Run, source_ref: str | None) -> bool:
     """確認差分引用的 CLI 觀測來源已由該 run 的原始 hash 清單核實。"""
     if not isinstance(source_ref, str) or not source_ref:
@@ -3194,13 +3718,18 @@ def _verdict_source_verified(run: _Run, source_ref: str | None) -> bool:
     """核對 verdict 差異實際引用的 comparison 或原始 L1 結果列。"""
     if not isinstance(source_ref, str) or not source_ref:
         return False
+    if run.runner == "bridge":
+        if run.verdict not in _VALID_VERDICTS:
+            return False  # 證據不足不是產品判定，不得成為已核實的 verdict 差異
+        if source_ref == run.report_ref:
+            return run.report_fail_verified
     expected_prefix = run.path.relative_to(run.report_root).as_posix() + "/"
     if not source_ref.startswith(expected_prefix):
         return False
     relative = source_ref[len(expected_prefix):]
     if run.runner == "bridge":
         return (
-            relative == "comparison.json"
+            relative == _BRIDGE_COMPARISON
             and (
                 "comparison.json" not in run.declared_sources
                 or "comparison.json" in run.verified_sources
@@ -3214,10 +3743,12 @@ def _verdict_source_verified(run: _Run, source_ref: str | None) -> bool:
     )
 
 
-def _normalized_calls(run: _Run, normalizer: _SideNormalizer, rules: Mapping[str, Any]) -> list[tuple[tuple[str, ...], Any]]:
-    """依呼叫順序正規化一側的 argv 與回應（尚未套用 G2）；argv 先於同一呼叫的回應，讓 consistent 編號依首次出現順序。"""
+def _normalized_calls(
+    calls: Iterable[_Call], normalizer: _SideNormalizer, rules: Mapping[str, Any],
+) -> list[tuple[tuple[str, ...], Any]]:
+    """依 ``calls`` 的順序正規化一側的 argv 與回應（尚未套用 G2）；argv 先於同一呼叫的回應，讓 consistent 編號依首次出現順序。"""
     normalized: list[tuple[tuple[str, ...], Any]] = []
-    for call in run.calls:
+    for call in calls:
         argv = normalizer.argv(call.argv)
         response = None
         if call.response_valid:
@@ -3226,6 +3757,176 @@ def _normalized_calls(run: _Run, normalizer: _SideNormalizer, rules: Mapping[str
             )
         normalized.append((argv, response))
     return normalized
+
+
+def _masked_pair(
+    left: Any, right: Any, call_a: _Call, call_b: _Call,
+    scopes: Sequence[_ScopePlan], ledger: _ScopeLedger | None, case_id: str,
+) -> tuple[Any, Any]:
+    """F-3 第 3 步：對一對呼叫套用適用的欄位範圍；沒有適用的範圍時原樣回傳。"""
+    if not scopes or ledger is None:
+        return left, right
+    tokens_a, tokens_b = _logical_tokens(call_a.argv), _logical_tokens(call_b.argv)
+    applicable = [
+        plan for plan in scopes if case_id in plan.cases and _scope_command_applies(plan, tokens_a, tokens_b)
+    ]
+    return _apply_field_scopes(left, right, applicable, ledger, case_id) if applicable else (left, right)
+
+
+class _BridgeSide:
+    """一側 bridge run 的比較視圖（BR-F2、BR-F3）：折疊排序後的呼叫、正規化結果，以及遮罩後的回應。"""
+
+    def __init__(self, run: _Run, rules: Mapping[str, Any]) -> None:
+        placeholder = rules.get("instance_root_placeholder", "<ROOT>")
+        self.run = run
+        self._argv_plan = _RootPlan(run.instance_roots, (), placeholder)
+        normalizer = _SideNormalizer(
+            rules, argv_plan=self._argv_plan, value_plan=_RootPlan(run.instance_roots[:1], (), placeholder),
+            release_manifest=run.release_manifest,
+        )
+        self.argv: dict[str, tuple[str, ...]] = {}
+        # 起始為正規化後的回應；每對呼叫比較時換成遮罩後的樹，最後由 ``outcomes`` 收進 multiset。
+        self.trees: dict[str, Any] = {}
+        for call, (argv, tree) in zip(run.op_view, _normalized_calls(run.op_view, normalizer, rules), strict=True):
+            self.argv[call.source_ref] = argv
+            self.trees[call.source_ref] = tree
+        # {op_id: (非輪詢呼叫, {poll.key: 折疊後留下的那筆})}
+        self.ops: dict[str, tuple[list[_Call], dict[str, _Call]]] = {}
+        for call in run.op_view:
+            if call.op is None:
+                continue
+            plain, polls = self.ops.setdefault(call.op.op_id, ([], {}))
+            if call.op.poll_key is None:
+                plain.append(call)
+            else:
+                polls[call.op.poll_key] = call
+
+    def template(self, call: _Call) -> list[Any]:
+        """BR-N1：代入前的 argv 模板，只做實例根替換；不套 ``argv_value_options``，模板引用不同變數就是差異。"""
+        tokens = call.op.template if call.op is not None else ()
+        return [self._argv_plan.value(token) if isinstance(token, str) else token for token in tokens]
+
+    def observes_parallel(self, call: _Call) -> bool:
+        """這一列是 parallel 內某個 submit 的有效狀態觀測（它的終態五欄由 multiset 比較）。"""
+        if call.op is None or call.op.kind != _OP_STATUS or not self.run.lineage_verified:
+            return False
+        source = self.run.command_sources.get(call.op.cmd_ref or "")
+        return source is not None and source.op is not None and source.op.parent is not None and (
+            _is_command_observation(call)
+        )
+
+    def mask_unpaired(
+        self, call: _Call, scopes: Sequence[_ScopePlan], ledger: _ScopeLedger | None, case_id: str,
+    ) -> None:
+        """另一側沒有對應呼叫的列：只套用 ``match: any`` 的範圍（``present_only_*`` 要有另一側的節點才能判斷）。"""
+        ref = call.source_ref
+        scopes = [plan for plan in scopes if plan.match == "any"]
+        self.trees[ref] = _masked_pair(self.trees[ref], None, call, call, scopes, ledger, case_id)[0]
+
+    def outcomes(self) -> dict[str, list[dict[str, Any]]]:
+        return _parallel_outcomes(self.run, lambda call: self.trees.get(call.source_ref))
+
+
+def _compare_bridge_calls(
+    run_a: _Run,
+    run_b: _Run,
+    *,
+    rules: Mapping[str, Any],
+    case_changes: Mapping[str, str],
+    scopes: Sequence[_ScopePlan],
+    ledger: _ScopeLedger | None,
+) -> list[dict[str, Any]]:
+    """BR-F2～F7、BR-N1：依 ``op_id`` 配對兩側折疊後的呼叫；bridge 沒有宣告根，不適用 N1a-12 的根證據規則。
+
+    差異路徑：``op[<op_id>].call[k]…``（非輪詢的第 k 筆）、``op[<op_id>].poll[<key>]…``（輪詢留下的那筆）、
+    ``op[<op_id>].call_count``、``op[<op_id>].poll[<key>].presence``、``parallel[<parent>].outcome_multiset``。
+    """
+    case_id = run_a.case_id
+    side_a, side_b = _BridgeSide(run_a, rules), _BridgeSide(run_b, rules)
+    differences: list[dict[str, Any]] = []
+
+    def report(path: str, kind: str, call_a: _Call | None, call_b: _Call | None) -> dict[str, Any]:
+        row = _difference(
+            run_a, run_b, case_id, path, kind, case_changes,
+            call_a.source_ref if call_a is not None else None, call_b.source_ref if call_b is not None else None,
+        )
+        differences.append(row)
+        return row
+
+    def compare(prefix: str, call_a: _Call, call_b: _Call) -> None:
+        same_template = _canonical(side_a.template(call_a)) == _canonical(side_b.template(call_b))
+        if not same_template:
+            report(f"{prefix}.argv", "argv", call_a, call_b)
+        if call_a.rc != call_b.rc:
+            report(f"{prefix}.rc", "rc", call_a, call_b)
+        if not (call_a.response_valid and call_b.response_valid):
+            return
+        # G2 以模板是否相同取代「兩側 argv 相等」；命令前綴仍看代入後的 argv。
+        call_rules = (
+            _rules_for_calls(rules, side_a.argv[call_a.source_ref], side_b.argv[call_b.source_ref], root_related=True)
+            if same_template else {**rules, "g2_set_paths": []}
+        )
+        left, right = _masked_pair(
+            _apply_g2(side_a.trees[call_a.source_ref], call_rules),
+            _apply_g2(side_b.trees[call_b.source_ref], call_rules),
+            call_a, call_b, scopes, ledger, case_id,
+        )
+        side_a.trees[call_a.source_ref], side_b.trees[call_b.source_ref] = left, right
+        untrusted = _untrusted_record_paths(call_a, call_b, prefix)
+        outcome_paths = [("command", name) for name in _OUTCOME_FIELDS]
+        if side_a.observes_parallel(call_a) and side_b.observes_parallel(call_b):
+            # BR-F7：只有兩側都是有效觀測時，終態五欄才移出逐 op 比較；一側查詢失敗時整筆照比。
+            left, right = _copy_json(left), _copy_json(right)
+            for path in outcome_paths:
+                _delete_path(left, path)
+                _delete_path(right, path)
+        elif not (run_a.lineage_verified and run_b.lineage_verified) and any(
+            op is not None and (op.kind == _OP_STATUS or not op.lineage_valid) for op in (call_a.op, call_b.op)
+        ):
+            # 關聯不成立時分不出終態五欄的差異是不是 parallel 競態：照報，但不得核實。關聯欄位不合格的列（``kind`` 已清成
+            # None）可能就是 status 列；兩側用同一份產生端，漏標通常兩側一起漏，所以不能只看 ``kind``。
+            untrusted |= {f"{prefix}.{'.'.join(path)}" for path in outcome_paths}
+        if not untrusted:
+            for path in _top_level_differences(left, right, prefix):
+                report(path, "value", call_a, call_b)
+            return
+        for path, not_verifiable in _guarded_value_rows(
+            left, right, prefix, lambda path, _pair: _under_any(path, untrusted),
+        ):
+            row = report(path, "value", call_a, call_b)
+            if not_verifiable:
+                row["verified"] = False
+
+    for op_id in dict.fromkeys([*side_a.ops, *side_b.ops]):
+        plain_a, polls_a = side_a.ops.get(op_id, ([], {}))
+        plain_b, polls_b = side_b.ops.get(op_id, ([], {}))
+        shared = min(len(plain_a), len(plain_b))
+        unpaired = [*((side_a, call) for call in plain_a[shared:]), *((side_b, call) for call in plain_b[shared:])]
+        if unpaired:
+            report(
+                f"op[{op_id}].call_count", _KIND_CALL_COUNT,
+                plain_a[shared] if len(plain_a) > shared else None, plain_b[shared] if len(plain_b) > shared else None,
+            )
+        for index in range(shared):
+            compare(f"op[{op_id}].call[{index}]", plain_a[index], plain_b[index])
+        for key in dict.fromkeys([*polls_a, *polls_b]):
+            call_a, call_b = polls_a.get(key), polls_b.get(key)
+            if call_a is not None and call_b is not None:
+                compare(f"op[{op_id}].poll[{key}]", call_a, call_b)
+                continue
+            report(f"op[{op_id}].poll[{key}].presence", _KIND_POLL_PRESENCE, call_a, call_b)
+            unpaired += [(side, call) for side, call in ((side_a, call_a), (side_b, call_b)) if call is not None]
+        for side, call in unpaired:
+            side.mask_unpaired(call, scopes, ledger, case_id)
+
+    outcomes_a, outcomes_b = side_a.outcomes(), side_b.outcomes()
+    for parent in dict.fromkeys([*outcomes_a, *outcomes_b]):
+        if sorted(map(_canonical, outcomes_a.get(parent, ()))) != sorted(map(_canonical, outcomes_b.get(parent, ()))):
+            differences.append(_difference(
+                run_a, run_b, case_id, f"parallel[{parent}].outcome_multiset", _KIND_OUTCOME_MULTISET, case_changes,
+                run_a.ref(_BRIDGE_CLI), run_b.ref(_BRIDGE_CLI),
+            ))
+    return differences
 
 
 def _compare_run_pair(
@@ -3238,7 +3939,7 @@ def _compare_run_pair(
     scopes: Sequence[_ScopePlan] = (),
     ledger: _ScopeLedger | None = None,
 ) -> list[dict[str, Any]]:
-    """逐呼叫比較一對 run。
+    """逐呼叫比較一對 run；bridge 依 op 配對（``_compare_bridge_calls``），其他 runner 依呼叫順序。
 
     兩側 roots 文件都已知、label 集合相同、全部合法時（不可信字面值 U 為空），行為與 N1a 之前的可信路徑完全相同。
     否則（N1a-12）兩側的根占位符不對稱或根證據缺失：``argv``／``value`` 的差異若與根有關（遮罩比較，見
@@ -3263,6 +3964,11 @@ def _compare_run_pair(
         ))
     if not compare_calls:
         return differences
+    if run_a.runner == "bridge":
+        differences.extend(_compare_bridge_calls(
+            run_a, run_b, rules=rules, case_changes=case_changes, scopes=scopes, ledger=ledger,
+        ))
+        return differences
     placeholder = rules.get("instance_root_placeholder", "<ROOT>")
 
     def plans(run: _Run, side: _SideRoots) -> tuple[_RootPlan, _RootPlan]:
@@ -3275,10 +3981,10 @@ def _compare_run_pair(
 
     argv_plan_a, value_plan_a = plans(run_a, side_a)
     argv_plan_b, value_plan_b = plans(run_b, side_b)
-    normalized_a = _normalized_calls(run_a, _SideNormalizer(
+    normalized_a = _normalized_calls(run_a.calls, _SideNormalizer(
         rules, argv_plan=argv_plan_a, value_plan=value_plan_a, release_manifest=run_a.release_manifest, track=guarded,
     ), rules)
-    normalized_b = _normalized_calls(run_b, _SideNormalizer(
+    normalized_b = _normalized_calls(run_b.calls, _SideNormalizer(
         rules, argv_plan=argv_plan_b, value_plan=value_plan_b, release_manifest=run_b.release_manifest, track=guarded,
     ), rules)
     left_logical = [argv for argv, _response in normalized_a]
@@ -3326,15 +4032,8 @@ def _compare_run_pair(
             )
             left = _apply_g2(normalized_a[index][1], call_rules)
             right = _apply_g2(normalized_b[index][1], call_rules)
-            if scopes and ledger is not None:
-                tokens_a, tokens_b = _logical_tokens(call_a.argv), _logical_tokens(call_b.argv)
-                applicable = [
-                    plan for plan in scopes
-                    if case_id in plan.cases and _scope_command_applies(plan, tokens_a, tokens_b)
-                ]
-                if applicable:
-                    left, right = _apply_field_scopes(left, right, applicable, ledger, case_id)
-            untrusted_paths = _untrusted_record_paths(call_a, call_b, index)
+            left, right = _masked_pair(left, right, call_a, call_b, scopes, ledger, case_id)
+            untrusted_paths = _untrusted_record_paths(call_a, call_b, f"call[{index}]")
 
             def dependent(path: str, pair: Any, untrusted_paths: frozenset[str] = untrusted_paths) -> bool:
                 if _under_any(path, untrusted_paths):
@@ -3752,7 +4451,8 @@ def diff_l15(
     # V-2：VERDICT_ONLY 案任一側帶 CLI 觀測，表示處置已過時，必須回到擁有者改處置表。
     for side, runs_by_case in (("a", runs_a), ("b", runs_b)):
         for case_id in sorted(verdict_only_cases):
-            if any(run.observations_present for run in runs_by_case.get(case_id, [])):
+            # DP-9：bridge 案的呼叫紀錄由 func-test 一律落盤，不是處置過時的跡象；它的呼叫本來就不比。
+            if any(run.observations_present and run.runner != "bridge" for run in runs_by_case.get(case_id, [])):
                 _add_problem(problems[side], f"verdict-only case has cli observations: {side} {case_id}")
     # DP-12：受測元件為 source_commit_build 的案，兩側 dev bundle 的 git_revision 都必須等於 B 側已核實
     # release manifest 的 git_revision（編排者 2026-12-21 裁定第 3 點：依設計原文與 B 比，不是與本側自己的比）。
@@ -3817,6 +4517,10 @@ def diff_l15(
             # 不得核實為產品 FAIL，改由完整性問題判 INFRA；獨立差異維持原判（N1a-12）。
             # verdict-only 案（V-4）只比 verdict，不比呼叫。
             compare_calls = case_id not in verdict_only_cases
+            if run_a.runner == "bridge" and (not compare_calls or run_a.report_only_fail or run_b.report_only_fail):
+                # DP-9、BR-A1：bridge 的 VERDICT_ONLY 案每側各自依報告判定；可核對的 FAIL 沒有比較檔時也不做呼叫配對
+                # （中途失敗的 run 呼叫本來就少）。FAIL 已由逐側紀錄保住，不需要 verdict 差異。
+                continue
             pair_differences = _compare_run_pair(
                 run_a, run_b, rules=rules, case_changes=diff_case_changes, compare_calls=compare_calls,
                 scopes=plans, ledger=ledger,
@@ -3977,6 +4681,7 @@ def collect_side_findings(
 
 __all__ = [
     "DIFF_SCHEMA",
+    "bridge_outcome_multisets",
     "collect_side_findings",
     "diff_l15",
     "load_case_runs",
