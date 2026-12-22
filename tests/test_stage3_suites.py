@@ -1666,3 +1666,148 @@ def test_functest_verifiable_rule_shared(make_ctx, tmp_path):
     assert adapter == expected
     assert comparator == expected
     assert used["adapter"] & used["comparator"], used
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR3（機制設計 r4 §2.③ ID-3、ID-4；D-PR1b 裁定第 6 點）
+
+
+def _d3_verify(env: Any, label: str, result: Any) -> list[str]:
+    return _suites().verify_run_identity(env.m, env.side(label), result, expected_trees=env.expected_trees(label))
+
+
+def _d3_foreign_script(tmp_path: Path) -> str:
+    """本側配對包之外的 daemon 腳本（真實存在，不靠路徑不存在而被拒）。"""
+    script = tmp_path / "foreign" / "serialwrapd.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("# 配對包外的腳本\n", encoding="utf-8")
+    return str(script.resolve())
+
+
+@pytest.mark.parametrize("scenario", ["python_ok", "launcher_not_entry", "unmeasured", "foreign_script"])
+def test_verify_run_identity_a_side_classified(tmp_path: Path, scenario: str):
+    """T-35（ID-3）：L1.5 A 側身分列的 daemon 以實測分類判定，並與 A manifest 宣告的 python 比對。
+
+    量測在 runner 產生證據時就給定（不事後改身分列），A manifest 不改（``entry[0]`` 指向 runtime）：
+
+    - ``launcher_not_entry``：image 為 A 包 launcher 的 realpath、SHA 相符、在安裝目錄內、無量測錯誤；
+    - ``foreign_script``：image 為 A runtime，argv 的腳本在 A 包之外；
+    - 兩者分類器都回 None → ``daemon implementation mismatch``；同一 run 另有一筆合格量測也不能抵銷；
+    - ``unmeasured``：零量測 → ``deployed daemon unmeasured``；
+    - ``python_ok``：無違規。只有目標案的量測不同，另一案（與 B 側）維持合格，違規只可能來自目標案。
+    """
+    from tools.stage3 import daemon_identity
+
+    env = _ab_env(tmp_path, "t35")
+    side = env.side("A")
+    assert env.m.layer == "l1.5" and side.role == "baseline"
+    daemon = side.manifest_doc["components"]["daemon"]
+    assert daemon["implementation"] == "python" and daemon["entry"][0] == daemon["runtime"]["path"]
+    good = fs.live_row(side.bundle_dir)
+    runtime, flags, script = good["argv"][0], good["argv"][1:-1], good["argv"][-1]
+    assert script.endswith(".py")
+    bad = {
+        "launcher_not_entry": (fs.launcher_row(side.bundle_dir), daemon_identity.IMAGE_NOT_ENTRY),
+        "foreign_script": (fs.live_row(side.bundle_dir, argv=[runtime, *flags, _d3_foreign_script(tmp_path)]),
+                           daemon_identity.ARGV_NOT_ENTRY),
+    }
+    assert daemon_identity.classify(good, side.manifest_doc, side.bundle_dir) == (daemon_identity.PYTHON, None)
+    if scenario in bad:
+        row, reason = bad[scenario]
+        assert row["in_install"] is True and row["error"] is None
+        assert daemon_identity.classify(row, side.manifest_doc, side.bundle_dir) == (None, reason)
+        variants, expected = [[row], [good, row], [row, good]], "daemon implementation mismatch"
+    elif scenario == "unmeasured":
+        variants, expected = [[]], "deployed daemon unmeasured"
+    else:
+        variants, expected = [[good], [good, good]], None
+
+    for round_, rows in enumerate(variants, start=1):
+        env.functest.set(PLAIN, side="A", daemon_live=rows)
+        _, result = _env_run(env, "A", round=round_)
+        assert result.status == "PASS", result.notes
+        violations = _d3_verify(env, "A", result)
+        if expected is None:
+            assert violations == []
+        else:
+            assert expected in violations, (rows, violations)
+            assert set(violations) <= {expected, "daemon implementation mismatch"}, violations
+    if expected is not None:
+        env.functest.set(PLAIN, side="A", daemon_live=[good])
+        _, restored = _env_run(env, "A", round=len(variants) + 1)
+        assert _d3_verify(env, "A", restored) == []
+
+
+def test_bridge_label_ignored_live_used(tmp_path: Path):
+    """T-36（ID-3、BR-I2）：bridge 身分列的 implementation 取自 live 量測的分類，不取 runner 自報的標籤。
+
+    1. A 標籤 rust、實測 python → 無違規；
+    2. A 標籤 python、實測 image 為 A 包 launcher（在安裝目錄內、無量測錯誤）→ 分類器得
+       ``(None, image_not_entry)`` → ``daemon implementation mismatch``；
+    3. B 標籤 python、實測為 B 包 launcher → 無違規（兩側同一規則）。
+    """
+    from tools.stage3 import daemon_identity
+
+    env = _ab_env(tmp_path, "t36", case_ids=[PLAIN])
+    a, b = env.side("A"), env.side("B")
+
+    def label(side: str, implementation: str, rows: list[dict[str, Any]]) -> None:
+        env.functest.set(PLAIN, side=side, daemon_live=rows,
+                         artifact_overrides={"daemon": {"implementation": implementation}})
+
+    def run(side: str, round_: int, implementation: str) -> list[str]:
+        inst, result = _env_run(env, side, round=round_)
+        assert result.status == "PASS", result.notes
+        labels = [manifest["artifacts"]["daemon"]["implementation"] for manifest in _manifests(inst.report_dir)
+                  if manifest["case_id"] == PLAIN]
+        assert labels == [implementation], "替身寫出的標籤必須是這一組情境指定的值"
+        return _d3_verify(env, side, result)
+
+    label("A", "rust", [fs.live_row(a.bundle_dir)])
+    assert run("A", 1, "rust") == [], "標籤 rust、實測 python 不得判不符"
+
+    launcher = fs.launcher_row(a.bundle_dir)
+    assert launcher["in_install"] is True and launcher["error"] is None
+    assert daemon_identity.classify(launcher, a.manifest_doc, a.bundle_dir) == (None, daemon_identity.IMAGE_NOT_ENTRY)
+    label("A", "python", [launcher])
+    assert run("A", 2, "python") == ["daemon implementation mismatch"]
+
+    label("B", "python", [fs.live_row(b.bundle_dir)])
+    assert daemon_identity.classify(fs.live_row(b.bundle_dir), b.manifest_doc, b.bundle_dir) == (
+        daemon_identity.RUST, None)
+    assert run("B", 1, "python") == [], "標籤 python、實測 rust 的 B 側不得判不符"
+
+
+def test_l23_empty_side_requires_no_identity(tmp_path: Path):
+    """C-1（D-PR1b 裁定第 6 點）：L2／L3 本側沒有任何案例交給引擎、只寫 NA 紀錄時，不記身分違規，也不產生身分列。
+
+    免除依據是處置，不是「身分列是空的」：同一份空身分，配上本側要執行的處置（NA_A 的 B 側、或全部 FULL）時，
+    仍須記身分缺漏。
+    """
+    import fakes_suites_l23 as f23
+
+    missing = {"cli not pinned", "deployed content unmeasured"}
+
+    def violations(env: Any, m: Any, label: str, result: Any) -> list[str]:
+        return _suites().verify_run_identity(m, env.side(label), result, expected_trees=env.expected_trees(label))
+
+    with f23.registered():
+        for layer in ("l2", "l3"):
+            env = fs.ab_env(tmp_path / layer, layer=layer)
+            cases = list(env.m.case_ids)
+            for label, round_, fields in (("A", 1, fd.na_both_fields), ("B", 1, fd.na_both_fields),
+                                          ("A", 2, fd.na_a_fields)):
+                where = (layer, label, round_)
+                m, _ = f23.freeze_disposition(env.m, {case_id: fields() for case_id in cases})
+                result = env.run(label, m=m, round=round_)
+                assert result.status == "PASS", (where, result.notes)
+                records = list(Path(env.instance(label, round_).report_dir).rglob("runner-observation.json"))
+                assert len(records) == len(cases), where
+
+                assert violations(env, m, label, result) == [], where
+                assert not result.identity.get("runs"), (where, result.identity)
+                assert not result.identity.get("deployed_content"), (where, result.identity)
+
+                if fields is fd.na_a_fields:
+                    assert missing <= set(violations(env, m, "B", result)), where
+                executed, _ = f23.freeze_disposition(env.m, {})
+                assert missing <= set(violations(env, executed, label, result)), where

@@ -28,6 +28,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import os
 import pickle
 import re
 import shutil
@@ -513,6 +514,7 @@ class CaseBehavior:
     artifact_overrides: Mapping[str, Any] | None = None
     deployed: Any = AUTO                        # AUTO：量測 env CLI；Path：量測該安裝；None：刪鍵；Mapping：原樣
     deployed_patch: Callable[[dict[str, Any]], Any] | None = None
+    daemon_live: Any = AUTO                     # AUTO：本側 bundle 的一筆正確量測；list：原樣寫入（可為 []，不自動補列）
     sockets: tuple[str, ...] | None = None      # cli.ndjson 的 --socket 值；None：每案暫存 socket
     leave_container: bool = False               # docker：留下 sw-dut-<run_id>-g1
     fail_reason: str = "fixture product failure: prompt not observed"
@@ -709,7 +711,9 @@ class FunctestFake:
             _merge(artifacts, behavior.artifact_overrides)
         deployed = _deployed(behavior, cli_path, daemon_argv)
         if deployed is not None:
-            if behavior.deployed is AUTO and deployed.get("daemon_live") == []:
+            if behavior.daemon_live is not AUTO:
+                deployed["daemon_live"] = json.loads(json.dumps(list(behavior.daemon_live)))
+            elif behavior.deployed is AUTO and deployed.get("daemon_live") == []:
                 deployed["daemon_live"] = _live_rows(cli_path)
             artifacts["deployed_content"] = deployed
         manifest["artifacts"] = artifacts
@@ -866,6 +870,21 @@ def _live_rows(cli_path: str) -> list[dict[str, Any]]:
     if not release_manifest.is_file():
         return []
     return [fakes_ab_diff._bridge_live_row(fakes_ab_diff.read_json(release_manifest), str(install))]
+
+
+def live_row(bundle_dir: Path | str, **overrides: Any) -> dict[str, Any]:
+    """``bundle_dir`` 的 daemon 依其 release manifest 啟動時的一筆行程量測（同 ``_live_rows``）；``overrides`` 逐欄覆寫。"""
+    bundle = Path(bundle_dir)
+    row = fakes_ab_diff._bridge_live_row(fakes_ab_diff.read_json(bundle / "release-manifest.json"), str(bundle))
+    return {**row, **overrides}
+
+
+def launcher_row(bundle_dir: Path | str, **overrides: Any) -> dict[str, Any]:
+    """image 為 ``bundle_dir`` 的 launcher 本身（路徑為 realpath、SHA 相符、在安裝目錄內、無量測錯誤）的一筆量測。"""
+    bundle = Path(bundle_dir)
+    launcher = fakes_ab_diff.read_json(bundle / "release-manifest.json")["components"]["daemon"]["launcher"]
+    image = os.path.realpath(bundle / launcher["path"])
+    return live_row(bundle, **{"image_path": image, "image_sha256": launcher["sha256"], "argv": [image], **overrides})
 
 
 def _merge(target: dict[str, Any], overrides: Mapping[str, Any]) -> None:
@@ -1200,8 +1219,10 @@ __all__ = [
     "cases_with_suite",
     "expected_trees",
     "l15_manifest",
+    "launcher_row",
     "layer_env_builder",
     "layer_manifest",
+    "live_row",
     "make_instance",
     "repo_snapshot",
     "shrink_l15_denominator",

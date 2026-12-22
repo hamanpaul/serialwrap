@@ -16,6 +16,9 @@
   只有設了 env 才寫；``--basetemp <dir>`` 在 argv 中時宣告 ``basetemp`` 一個根，否則 ``roots: []``。
   CLI 觀測列中的字串可含 ``<<BASETEMP>>``，替身會換成該次呼叫的 ``--basetemp``（沒有 ``--basetemp`` 時換成每個
   side／round 各自不同的後備路徑），讓測試描述「觀測內容含各自的暫存根」而不必先知道 adapter 選的目錄。
+- ``SW_STAGE3_DAEMON_ID_LOG`` 指向的 ``source/daemon-identity.ndjson``（Stage 3 機制設計 r4 ID-4、S-E、S-H）：
+  只有設了 env 才寫；預設一列「本側 bundle 的 daemon、role=under_test」。
+- ``SW_STAGE3_SOURCE_BUILD_LOG`` 指向的 dev bundle 建置紀錄（S-G）：只有設了 env 且情境指定時才寫。
 
 ``source/release-manifest.json`` 複本、``source/invariant-evidence.json``、``runner-observation.json``
 envelope 與 identity 列都屬 adapter 的工作，替身不寫。v2 NOT_APPLICABLE 紀錄（Stage 3 機制設計 r4 DP-6、DP-10）
@@ -57,6 +60,13 @@ RUNNER_DIR = "contract-blackbox"
 CLI_LOG_ENV = "SW_STAGE3_CLI_LOG"
 INSTANCE_ROOTS_ENV = "SW_STAGE3_INSTANCE_ROOTS"
 BASETEMP_TOKEN = "<<BASETEMP>>"
+# Stage 3 D-PR3 的接縫名稱只在此定義一份，SB、SBP 共用。
+DAEMON_ID_LOG_ENV = "SW_STAGE3_DAEMON_ID_LOG"          # ID-4（設計定名）
+DAEMON_IDENTITY_REL = "source/daemon-identity.ndjson"  # ID-4（設計定名）
+SIDE_ROLE_ENV = "SW_STAGE3_SIDE_ROLE"                  # ID-7（設計定名）
+SOURCE_BUILD_LOG_ENV = "SW_STAGE3_SOURCE_BUILD_LOG"    # S-G（設計定名；每列一個 bundle 的 NDJSON 為紅燈段假設）
+EXECUTION_EVIDENCE_ENV = "SW_STAGE3_EXECUTION_EVIDENCE"  # S-I 環境佐證檔（名稱與格式為紅燈段假設）
+EXECUTION_EVIDENCE_SCHEMA = "stage3-execution-evidence.v1"
 REPORT_ENV = "SW_RESOURCE_REPORT"
 CONTEXT_ENV = fs.CONTEXT_ENV
 LINUX_EXIT = "S3-L15-RELEASE-AB-LINUX"
@@ -204,6 +214,8 @@ class BlackboxBehavior:
     deployed_patch: Callable[[dict[str, Any]], Any] | None = None
     report_patch: Callable[[dict[str, Any]], Any] | None = None
     side_effect: Callable[[Mapping[str, str]], None] | None = None   # 呼叫時執行（例如竄改檔案）
+    daemon_rows: Any = fs.AUTO                       # AUTO：本側 daemon 一列；序列：原樣寫（空＝0 位元組檔）；None：不寫檔
+    source_builds: tuple[Mapping[str, Any], ...] = ()    # dev bundle 建置紀錄（S-G）；空＝不寫檔
 
 
 _PHASES = {
@@ -327,6 +339,15 @@ class BlackboxFake:
         if roots_path and behavior.write_instance_roots:
             raw = fakes_ab_diff.instance_roots_bytes([("basetemp", basetemp)] if basetemp else [])
             written["roots"] = _write(Path(roots_path), raw)
+        identity_path = env.get(DAEMON_ID_LOG_ENV)
+        if identity_path and behavior.daemon_rows is not None:
+            identity_rows = (daemon_identity_rows(env) if behavior.daemon_rows is fs.AUTO else behavior.daemon_rows)
+            raw = b"".join(fakes_ab_diff._json_bytes(dict(row)) for row in identity_rows)
+            written["daemon_identity"] = _write(Path(identity_path), raw)
+        build_path = env.get(SOURCE_BUILD_LOG_ENV)
+        if build_path and behavior.source_builds:
+            raw = b"".join(fakes_ab_diff._json_bytes(dict(row)) for row in behavior.source_builds)
+            written["source_build"] = _write(Path(build_path), raw)
         self.written[(side, round_, case_id)] = written
         self.last = fs._Outcome(rc=rc, timed_out=False, elapsed_s=behavior.elapsed_s)
 
@@ -409,6 +430,36 @@ class BlackboxFake:
                          "rc": int(call.get("rc", 0)),
                          "stdout": fill_basetemp_stdout(str(call.get("stdout", PASS_STDOUT)), basetemp)})
         return rows
+
+
+def daemon_identity_rows(env: Mapping[str, str]) -> list[dict[str, Any]]:
+    """本側 daemon 正常啟動一次時 harness 寫的身分列：``live_daemon`` 的量測欄位加 ``role``（ID-4、ID-6）。"""
+    return [{**row, "role": "under_test"} for row in fs._live_rows(env.get("SERIALWRAP_CLI_EXE", ""))]
+
+
+def source_build_row(bundle_root: Path, *, component: str) -> dict[str, Any]:
+    """一個 dev bundle 的建置紀錄（S-G）；欄位同 ``stage3-source-build.v1`` 的 ``bundles[]``。"""
+    manifest = Path(bundle_root) / "release-manifest.json"
+    return {
+        "component": component,
+        "manifest_path": str(manifest),
+        "bundle_manifest_sha256": fakes.sha256_file(manifest),
+        "git_revision": fakes_ab_diff.read_json(manifest)["git_revision"],
+    }
+
+
+def write_execution_evidence(path: Path, location: str, **overrides: Any) -> dict[str, Any]:
+    """執行包裝層寫的環境佐證（S-I）：地點、容器映像 ID 與旗標摘要；值為 ``None`` 的欄位略去。"""
+    document = {
+        "schema_version": EXECUTION_EVIDENCE_SCHEMA,
+        "execution_location": location,
+        "image_id": "sha256:" + "e" * 64,
+        "flags_sha256": "f" * 64,
+        **overrides,
+    }
+    document = {key: value for key, value in document.items() if value is not None}
+    _write(Path(path), fakes_ab_diff._json_bytes(document))
+    return document
 
 
 def fill_basetemp_stdout(stdout: str, basetemp: str) -> str:

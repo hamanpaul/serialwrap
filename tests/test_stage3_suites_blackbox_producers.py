@@ -20,6 +20,9 @@
 （``timeout:true``）、錯誤列（``error:"<型別名>"``）與行程結束時的 ``incomplete`` 列；flush 後的晚到完成事件丟棄；
 紀錄檔已存在則結束碼 2；零呼叫寫 0 位元組檔；參數化變體寫進同一份檔；``observe`` 為 keyword-only。
 
+Stage 3 D-PR3（機制設計 r4 ID-4、ID-7）另加兩段：四條 daemon 啟動路徑寫身分列、``daemon_is_rust()`` 的判定來源；
+同樣以子程序執行真正的 harness，daemon 換成只回應 RPC 的替身腳本。
+
 不碰 ``tests/contract_blackbox/**`` 底下的 nodeid（本檔在 ``tests/`` 根層，不進 ``s3_release_contract`` selector）。
 """
 from __future__ import annotations
@@ -36,6 +39,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pytest
+
+import fakes_suites as fs
+import fakes_suites_blackbox as fb
+import stage3_fakes
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
 
@@ -1102,3 +1109,314 @@ def test_cli_observation_observe_keyword_only_on_helpers(tmp_path: Path):
     assert set(polling) == {"bb_p7.wait_state", "Slice21Daemon.wait_state", "Slice21Daemon.wait_command_done"}
     for name, seen in polling.items():
         assert seen and all(value is False for value in seen), f"{name} 內部呼叫必須明確傳 observe=False：{seen!r}"
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 三、Stage 3 D-PR3：daemon 身分列與 daemon 實作分支（機制設計 r4 §2.③ ID-4、ID-6、ID-7，S-E、S-H、S-J）
+# ──────────────────────────────────────────────────────────────────────────
+
+# 替身 daemon：由真正的 harness 啟動路徑以 ``[sys.executable, <bundle>/bin/serialwrapd.py]`` 執行，只回應
+# ``health.ping`` 與 ``daemon.stop``，結束前移除自己的 socket。不是 serialwrap daemon，也不開任何 tty。
+_STUB_DAEMON_SRC = '''\
+import json
+import os
+import socket
+import sys
+
+if os.environ.get("SW_TEST_STUB_EXIT"):
+    sys.exit(7)
+args = sys.argv[1:]
+if "--socket" in args:
+    endpoint = args[args.index("--socket") + 1]
+elif os.environ.get("SERIALWRAP_TCP_PORT"):
+    endpoint = "tcp://127.0.0.1:" + os.environ["SERIALWRAP_TCP_PORT"]
+else:
+    endpoint = os.path.join(os.environ["SERIALWRAP_RUN_DIR"], "serialwrapd.sock")
+if endpoint.startswith("tcp://"):
+    host, port = endpoint[len("tcp://"):].rsplit(":", 1)
+    server = socket.create_server((host, int(port)))
+else:
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(endpoint)
+    server.listen()
+server.settimeout(60)                       # 最後防線：driver 異常結束時不留殘留行程
+stopping = False
+try:
+    while not stopping:
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(10)
+            line = conn.makefile("rb").readline()
+            if not line:
+                continue
+            stopping = json.loads(line).get("method") == "daemon.stop"
+            conn.sendall(json.dumps({"id": 1, "ok": True}).encode("utf-8") + b"\\n")
+finally:
+    server.close()
+    if not endpoint.startswith("tcp://") and os.path.exists(endpoint):
+        os.unlink(endpoint)
+'''
+
+_START_DRIVER_SRC = '''\
+import atexit
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+WORK = Path(os.environ["SW_TEST_WORKDIR"])
+BLACKBOX = ROOT / "tests" / "contract_blackbox"
+sys.path[:0] = [str(BLACKBOX), str(BLACKBOX / "slice21"), str(ROOT / "tests")]
+
+
+class NoPty:
+    """FakeTarget 的替身：不開 PTY 或 COM，只給 by-id 連結路徑。"""
+
+    link_path = None
+
+    def start(self, by_id_dir, name="fake-uart0"):
+        self.link_path = Path(by_id_dir) / name
+        return self.link_path
+
+    def stop(self):
+        return None
+
+
+def pydaemon(root):
+    import bb_daemon
+    import bb_harness
+
+    if os.name == "nt":
+        import harness
+
+        endpoint = f"tcp://127.0.0.1:{harness._free_tcp_port()}"
+    else:
+        short = tempfile.mkdtemp(prefix="swd-")          # AF_UNIX 路徑上限約 108 bytes
+        atexit.register(shutil.rmtree, short, ignore_errors=True)
+        endpoint = str(Path(short) / "d.sock")
+    d = bb_daemon.PyDaemon(bb_harness.isolated_env(root), profile_dir=root / "profiles", socket=endpoint,
+                           lock=root / "daemon" / "serialwrapd.lock")
+    d.start()
+    return d.proc.pid, d.stop
+
+
+def slice21(root, **kwargs):
+    import harness
+
+    harness._make_target = lambda *args, **target_kwargs: NoPty()
+    d = harness.start_daemon(root, **kwargs)
+    return d.proc.pid, d.stop
+
+
+def slice22(root):
+    import harness
+
+    harness._make_target = lambda *args, **target_kwargs: NoPty()
+    module = sys.modules.get("sw_d3_slice22_conftest")
+    if module is None:
+        spec = importlib.util.spec_from_file_location("sw_d3_slice22_conftest", BLACKBOX / "slice22" / "conftest.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    if os.name == "nt":                     # Windows 走 _start_windows：DUT 通道換成替身，不碰 COM 裝置
+        os.environ["SW_TEST_COM_PAIR"] = "COM20:COM21"
+        os.environ["SW_TEST_DUT_WIRE"] = str(root / "wire.ndjson")
+        module._WindowsDutAdapter = lambda wire: NoPty()
+    d = module._start(root)
+    return d.proc.pid, lambda: module._stop(d)
+
+
+def p8_swenv(root):
+    import p8_fixtures
+
+    env = p8_fixtures.SwEnv(root)
+    env.start(targets={})
+    return env.daemon_pid, env.close
+
+
+START = {"pydaemon": pydaemon, "slice21": slice21, "slice22": slice22, "p8_swenv": p8_swenv}[sys.argv[1]]
+LOG = os.environ.get("SW_STAGE3_DAEMON_ID_LOG")
+RESULT = {"starts": [], "live_daemon_calls": None}
+
+
+def row_count():
+    return len(Path(LOG).read_bytes().splitlines()) if LOG and Path(LOG).is_file() else 0
+
+
+def start(name, **kwargs):
+    before = row_count()
+    pid, stop = START(WORK / name, **kwargs)
+    try:
+        RESULT["starts"].append({"name": name, "pid": pid, "rows": row_count() - before})
+    finally:
+        stop()
+
+
+start("plain")
+
+# 第二次啟動另記錄 live_daemon 的 install 參數。第一次啟動之前不碰 realhw，harness 必須自己能 import 它。
+deployed = sys.modules.get("realhw.deployed_content")
+if deployed is not None:
+    real = deployed.live_daemon
+    RESULT["live_daemon_calls"] = []
+
+    def spy(pid, install, **kwargs):
+        RESULT["live_daemon_calls"].append([pid, None if install is None else os.path.realpath(str(install))])
+        return real(pid, install, **kwargs)
+
+    for module in list(sys.modules.values()):
+        if getattr(module, "live_daemon", None) is real:
+            module.live_daemon = spy
+start("spied")
+
+os.environ["SW_TEST_STUB_EXIT"] = "1"
+count = row_count()
+try:
+    START(WORK / "dies")
+except Exception as exc:
+    RESULT["dead_start"] = {"error": type(exc).__name__, "rows": row_count() - count}
+del os.environ["SW_TEST_STUB_EXIT"]
+
+if LOG and sys.argv[1] == "slice21":
+    start("auxiliary", role="auxiliary")
+print(json.dumps(RESULT))
+'''
+
+_IDENTITY_FIELDS = {"pid", "image_path", "image_sha256", "argv", "in_install", "error", "role"}
+
+
+def _d3_clean_env(**extra: str) -> dict[str, str]:
+    return {key: value for key, value in _clean_env(**extra).items()
+            if key in extra or not key.startswith("SW_STAGE3_")}
+
+
+def _d3_starts(root: Path, path: str, bundle: Path, log: Path | None) -> subprocess.CompletedProcess[str]:
+    work = root / "work"
+    work.mkdir(parents=True)
+    driver = root / "driver.py"
+    driver.write_text(_START_DRIVER_SRC, encoding="utf-8")
+    env = _d3_clean_env(
+        SW_TEST_REPO=str(REPO_ROOT), SW_TEST_WORKDIR=str(work), PYTHONDONTWRITEBYTECODE="1",
+        SERIALWRAP_AB_LABEL="rust-stub", SERIALWRAP_CLI_EXE=str(bundle / "bin" / "serialwrap"),
+        SERIALWRAP_DAEMON_EXE=str(bundle / "bin" / "serialwrapd.py"),
+        **({} if log is None else {fb.DAEMON_ID_LOG_ENV: str(log)}),
+    )
+    return subprocess.run([sys.executable, str(driver), path], cwd=str(work), env=env, capture_output=True,
+                          text=True, timeout=300, check=False)
+
+
+@pytest.mark.parametrize("path", ["pydaemon", "slice21", "slice22", "p8_swenv"])
+def test_blackbox_start_paths_write_identity_row(tmp_path: Path, path: str):
+    """T-37（ID-4、S-E、S-H）：設了 ``SW_STAGE3_DAEMON_ID_LOG`` 後，四條啟動路徑每啟動一次恰寫一列身分。
+
+    以子程序執行真正的 harness 啟動與停止程式碼，daemon 是只回應 ``health.ping``／``daemon.stop`` 的替身腳本。
+    - 對照：未設 env 時同樣能啟動、停止，且不建立任何檔（證明 driver 可用，紅燈不是環境問題）；
+    - 列的欄位為 ``live_daemon`` 的量測欄位加 ``role``（未宣告為 under_test）；量測對象是本次啟動的行程，
+      ``install`` 是本側 bundle 根；
+    - 沒通過 ``health.ping`` 的啟動不寫列；slice21 宣告 ``role="auxiliary"`` 的啟動照樣寫列並帶 role。
+    """
+    bundle = stage3_fakes.make_bundle(tmp_path / "bundle").resolve()
+    script = bundle / "bin" / "serialwrapd.py"
+    script.write_text(_STUB_DAEMON_SRC, encoding="utf-8")
+
+    off = _d3_starts(tmp_path / "off", path, bundle, None)
+    assert off.returncode == 0, f"{off.stdout}\n{off.stderr}"
+    control = json.loads(off.stdout.splitlines()[-1])
+    assert [item["name"] for item in control["starts"]] == ["plain", "spied"]
+    assert control["dead_start"]["error"] in {"RuntimeError", "DaemonStartError"}
+    assert [item for item in tmp_path.rglob("*identity*") if item.suffix == ".ndjson"] == []
+
+    log = tmp_path / "source" / "daemon-identity.ndjson"
+    log.parent.mkdir()
+    on = _d3_starts(tmp_path / "on", path, bundle, log)
+    assert log.is_file(), f"設了 {fb.DAEMON_ID_LOG_ENV} 卻沒有身分列：{on.stdout}\n{on.stderr}"
+    assert on.returncode == 0, f"{on.stdout}\n{on.stderr}"
+    result = json.loads(on.stdout.splitlines()[-1])
+    names = ["plain", "spied", *(["auxiliary"] if path == "slice21" else [])]
+    assert [(item["name"], item["rows"]) for item in result["starts"]] == [(name, 1) for name in names]
+    assert result["dead_start"]["rows"] == 0
+
+    raw = log.read_bytes()
+    assert raw.endswith(b"\n") and b"\r" not in raw
+    rows = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+    assert [row["pid"] for row in rows] == [item["pid"] for item in result["starts"]]
+    assert [row["role"] for row in rows] == ["auxiliary" if name == "auxiliary" else "under_test" for name in names]
+    interpreter = Path(sys.executable).resolve()
+    for row in rows:
+        assert _IDENTITY_FIELDS <= set(row), row
+        assert row["error"] is None and row["in_install"] is False, row
+        if os.name == "posix":
+            assert row["image_path"] == str(interpreter)
+            assert row["image_sha256"] == hashlib.sha256(interpreter.read_bytes()).hexdigest()
+            assert row["argv"][:2] == [sys.executable, str(script)]
+    assert result["live_daemon_calls"], "身分列必須由 realhw.deployed_content.live_daemon 量測"
+    assert result["live_daemon_calls"][0] == [rows[1]["pid"], os.path.realpath(bundle)]
+
+
+_ROLE_PROBE_SRC = '''\
+import json
+import os
+import sys
+
+blackbox = os.path.join(os.environ["SW_TEST_REPO"], "tests", "contract_blackbox")
+sys.path[:0] = [blackbox, os.path.dirname(blackbox)]
+import bb_harness
+
+print(json.dumps({"label": bb_harness.ab_label(), "is_rust": bb_harness.is_rust(),
+                  "daemon_is_rust": bb_harness.daemon_is_rust()}))
+'''
+# 子程序不需要、而且會讓 harness 寫檔的 adapter 變數。
+_ROLE_PROBE_DROP = (REPORT_ENV, CONTEXT_ENV, CLI_LOG_ENV, "SW_STAGE3_INSTANCE_ROOTS", fb.DAEMON_ID_LOG_ENV,
+                    fb.SOURCE_BUILD_LOG_ENV)
+
+
+def _role_probe(tmp_path: Path, selected: dict[str, str]) -> dict[str, Any]:
+    env = _d3_clean_env(SW_TEST_REPO=str(REPO_ROOT), PYTHONDONTWRITEBYTECODE="1", **selected)
+    result = subprocess.run([sys.executable, "-c", _ROLE_PROBE_SRC], cwd=str(tmp_path), env=env, capture_output=True,
+                            text=True, timeout=120, check=False)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.splitlines()[-1])
+
+
+@pytest.mark.parametrize("scenario", ["baseline_python", "candidate_rust", "outside_stage3"])
+def test_daemon_is_rust_follows_side_role(tmp_path: Path, scenario: str):
+    """T-47（ID-7、S-J）：``bb_harness.daemon_is_rust()`` 依本側實際的 daemon 實作，``is_rust()`` 仍依 CLI label。
+
+    Stage 3 的兩個情境把 adapter 對 A／B 側 pytest 子程序實際傳出的環境變數餵給真正的 ``bb_harness``（兩端一起驗，
+    不另釘 implementation 變數的名稱）；兩側 label 都是 ``rust-*``。不在 Stage 3 時兩個函式逐一 label 相同。
+    """
+    if scenario == "outside_stage3":
+        for selected in ({}, {"SERIALWRAP_AB_LABEL": "python-baseline"}, {"SERIALWRAP_AB_LABEL": "rust-1b"},
+                         {"SERIALWRAP_AB_LABEL": "rust-x", "SERIALWRAP_DAEMON_EXE": "/nonexistent/serialwrapd.py"},
+                         {"SERIALWRAP_AB_LABEL": "python-x", "SERIALWRAP_DAEMON_EXE": "/nonexistent/serialwrapd"}):
+            seen = _role_probe(tmp_path, selected)
+            assert seen["is_rust"] is selected.get("SERIALWRAP_AB_LABEL", "").startswith("rust"), selected
+            assert seen["daemon_is_rust"] is seen["is_rust"], selected
+        return
+
+    from tools.stage3 import suites
+
+    repo = tmp_path / "repo"
+    _, m = fb.blackbox_manifest(repo, case_ids=[fb.PLAIN_BB], freeze_disposition=True)
+    runner, _blackbox, _functest = fb.combined_runner(repo)
+    role = scenario.split("_")[0]
+    side = next(item for item in m.sides if item.role == role)
+    inst = fs.make_instance(m, side, round=1, base_dir=tmp_path / "out")
+    outcome = suites.run_side(m, side, inst, run=runner, spawn=runner.spawn, now=lambda: "2026-12-22T00:00:00+00:00",
+                              probe=fs.RecordingProbe())
+    assert outcome.status == "PASS", outcome.notes
+    (call,) = runner.pytest_calls()
+    selected = {key: value for key, value in call["env"].items()
+                if key.startswith(("SERIALWRAP_", "SW_STAGE3_")) and key not in _ROLE_PROBE_DROP}
+    assert selected["SERIALWRAP_AB_LABEL"].startswith("rust")
+    assert selected.get(fb.SIDE_ROLE_ENV) == role
+    implementation = side.manifest_doc["components"]["daemon"]["implementation"]
+    assert implementation == scenario.split("_")[1]
+
+    seen = _role_probe(tmp_path, selected)
+    assert seen["is_rust"] is True, "is_rust() 反映 CLI，兩側都是 Rust"
+    assert seen["daemon_is_rust"] is (implementation == "rust")

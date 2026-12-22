@@ -6369,14 +6369,15 @@ def test_na_a_b_side_fail_is_product_failure(tmp_path: Path):
     assert _n1b_combine(results["FAIL"], b_status="FAIL")[0] == "FAIL"
 
 
-@pytest.mark.parametrize("evidence", ["blackbox_result", "bridge_run"])
+@pytest.mark.parametrize("evidence", ["blackbox_result", "bridge_run", "daemon_identity_row"])
 def test_na_side_with_execution_evidence_is_violation(tmp_path: Path, evidence: str):
-    """T-16a（DP-10 反向守門）：NA_A 列的 A 側出現引擎結果／bridge run 目錄 → 不計入；
+    """T-16a（DP-10 反向守門）：NA_A 列的 A 側出現引擎結果／bridge run 目錄／daemon 身分列 → 不計入；
     記 ``disposition violated: a <case> executed``，該側 integrity=false，判 INFRA。
 
-    正向前提：同一案 A 側只有 v2 NA 紀錄時沒有違規。``daemon_identity_row`` 參數由 D-PR3 加入。
+    正向前提：同一案 A 側只有 v2 NA 紀錄時沒有違規。``daemon_identity_row``（D-PR3）：NA 紀錄本身合法，但同一 run
+    目錄有本側啟動 daemon 時寫下的身分列，表示引擎其實跑過這一案。
     """
-    case_id, runner = (_DPR1_BB, "contract-blackbox") if evidence == "blackbox_result" else (_DPR1_BRIDGE, "bridge")
+    case_id, runner = (_DPR1_BRIDGE, "bridge") if evidence == "bridge_run" else (_DPR1_BB, "contract-blackbox")
     table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", case_id): fd.na_a_fields()})
 
     clean = tmp_path / "clean"
@@ -6386,13 +6387,23 @@ def test_na_side_with_execution_evidence_is_violation(tmp_path: Path, evidence: 
     assert accepted["integrity"] == {"a": True, "b": True}, accepted["integrity_problems"]
 
     base = tmp_path / "violated"
-    fakes.write_run(base / "a", case_id, side="a", runner=runner, calls=[_n1b_plain()])
+    if evidence == "daemon_identity_row":
+        run_dir = _dpr1_na(base / "a", case_id, table, fd.NA_A, runner=runner)
+        identity = run_dir / "source" / "daemon-identity.ndjson"
+        identity.parent.mkdir(parents=True)
+        identity.write_text(json.dumps({
+            "role": "under_test", "pid": 4242, "image_path": "/bundle/py/bin/python3", "image_sha256": "a" * 64,
+            "argv": ["/bundle/py/bin/python3", "-I", "-B", "/bundle/py/serialwrapd.py"], "in_install": True,
+            "error": None,
+        }) + "\n", encoding="utf-8")
+    else:
+        fakes.write_run(base / "a", case_id, side="a", runner=runner, calls=[_n1b_plain()])
     fakes.write_run(base / "b", case_id, side="b", runner=runner, calls=[_n1b_plain()])
     result = _dpr1_diff(base / "a", base / "b", {case_id}, table, base)
 
     assert _has_problem(result, "a", f"disposition violated: a {case_id} executed"), result["integrity_problems"]
     assert result["integrity"]["a"] is False
-    assert case_id not in result["a_cases"]
+    assert case_id not in result["a_cases"] and case_id not in result["not_applicable"]["a"]
     assert _n1b_combine(result)[0] == "INFRA_ERROR"
 
 
