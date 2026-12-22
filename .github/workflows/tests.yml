@@ -50,6 +50,8 @@ jobs:
         # `!cancelled()` 只取代預設的 `success()`：失敗步驟的結論不變，job 仍以失敗結束（不是 continue-on-error）。
         # 鎖檢查只放在本 job（無 re2），不在 pytest-re2 重複（擁有者 2026-12-12 裁決）。
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        # 基準是本次測試的合併提交的第一個 parent（建立合併時的 base）。不用 origin/<base>：它在 job 開始時才取，排隊
+        # 期間別張 PR 合併並新增節點時會誤報「基準已有、HEAD 已消失」，測試全過也紅（2026-12-22 PR 400）。
         # 基準 rev 的鎖檔中既有的 (set, platform, nodeid) 三元組消失或 selector 改變即失敗；移除須 --allow-removal set_id:platform:nodeid（逐筆）並於 PR 說明。
         # 核准粒度為三元組（收緊，2026-10-23；sol d82d146）：同名 nodeid 於其他集合／平台的核准不相通。
         # 清單與來源逐列對應真實移除事件（git 歷史 parent diff）：d82d146＝OD-16 (1)(2) RM-01～06（505）；61919dd＝OD-17 RM-01～03（4）；
@@ -63,7 +65,8 @@ jobs:
         # 2026-12-02 編排者裁決（rc.2 修正批次）：p289 的 3 個 rust_only doctor 節點移出兩個 Python pytest-full 集合（6 筆）。
         # 2026-12-02 編排者裁決（rc.2 修正批次）：i294 登記的 18 個 cargo nodeid 少了 crate 段，改為真實 nodeid（三個 linux 集合共 54 筆舊名）。
         run: >-
-          python3 tests/acceptance/regen_lock.py --check --base "origin/$GITHUB_BASE_REF" --allow-removal
+          git rev-parse --verify --quiet 'HEAD^2' >/dev/null || { echo 'HEAD 不是 PR 的合併提交，無法取得基準'; exit 1; };
+          python3 tests/acceptance/regen_lock.py --check --base "HEAD^1" --allow-removal
           'p7_gate:contract-blackbox-p7-a:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close'
           'p7_gate:python3-m-pytest-q-tests:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close'
           's21_gate:pytest_full:linux:tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close'
