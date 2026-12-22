@@ -328,6 +328,26 @@ def test_cli_subprocess_uses_explicit_utf8(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.memory_only
+@pytest.mark.parametrize(("argv", "op_kind", "cmd_ref"), [
+    pytest.param(["cmd", "status", "--cmd-id=c1"], "status", "c1", id="status"),
+    pytest.param(["cmd", "cancel", "--cmd-id=c1"], "linked", "c1", id="cancel"),
+    pytest.param(["cmd", "status", "--cmd-id="], "status", None, id="status_empty_value"),
+    pytest.param(["cmd", "cancel", "--cmd-id="], "linked", None, id="cancel_empty_value"),
+    pytest.param(["cmd", "status", "--cmd-id=a=b"], "status", "a=b", id="value_keeps_equals"),
+    pytest.param(["cmd", "status", "--cmd-id=c1", "--cmd-id", "c2"], "status", "c1", id="first_is_equals_form"),
+    pytest.param(["cmd", "status", "--cmd-id", "c1", "--cmd-id=c2"], "status", "c1", id="first_is_space_form"),
+    pytest.param(["cmd", "submit", "--cmd-id=c1"], "submit", None, id="submit"),
+])
+def test_cli_tags_accept_equals_form(argv: list[str], op_kind: str, cmd_ref: str | None) -> None:
+    """`--cmd-id=值` 與 `--cmd-id 值` 視為相同；`--cmd-id=` 是有旗標、沒有值。重複給旗標時取第一個，不分形式。"""
+    from lib import cli_client
+
+    tags = cli_client.cli_call_tags(argv, op_id="s000-cli")
+
+    assert (tags["op_kind"], tags["cmd_ref"]) == (op_kind, cmd_ref)
+
+
+@pytest.mark.memory_only
 def test_bridge_mode_maps_device_event_to_link_ops(monkeypatch):
     """驗證 bridge 模式下 device_event、target_emit、pause_target 正確映射至 bridge 呼叫。"""
     from lib import daemon_harness
