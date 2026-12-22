@@ -4247,3 +4247,175 @@ def test_l2_manifest_requires_endpoint(tmp_path):
     l3_ok = fakes.write_ab_manifest(tmp_path / "l3-ok", layer="l3", endpoint=endpoint)
     assert _schema_endpoint_errors(_read_json(l3_ok), schema) == []
     assert _load(l3_ok).endpoint == endpoint
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線設計 §3.2 B-1～B-3（IN-1～IN-5）
+# IN-1～IN-5 只適用 Linux 的 L2／L3，由 load_manifest 檢查。每個反例先載入同一份合法 manifest，
+# 再只改一處重載，拒收只能來自那一處。
+
+
+def _rejects(path: Path, mutate, label: str) -> None:
+    original = path.read_bytes()
+    try:
+        _edit_manifest(path, mutate)
+        with pytest.raises(HarnessError) as caught:
+            _load(path)
+        assert caught.value.code == "HARNESS_MANIFEST_INVALID", label
+    except pytest.fail.Exception as exc:
+        raise AssertionError(f"應拒收卻載入了：{label}") from exc
+    finally:
+        path.write_bytes(original)
+
+
+def _absolute_path_of_bytes(size: int) -> str:
+    return "/tmp/" + "a" * (size - len("/tmp/"))
+
+
+_ACTIVATE = list(fakes.LINUX_HW_ACTIVATE)
+_DEACTIVATE = list(fakes.LINUX_HW_DEACTIVATE)
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "tcp", "unix_url", "relative", "too_long", "setup", "rollback", "force_spawn", "service_start",
+    "extra_arg", "swapped",
+])
+def test_linux_hardware_endpoint_and_argv(tmp_path, case):
+    """B-1（IN-1、IN-2）：endpoint 是 107 位元組內的絕對路徑；兩個 argv 逐項固定。"""
+    endpoints = {
+        "tcp": ("tcp://127.0.0.1:48700",),
+        "unix_url": ("unix:///tmp/sw-stage3-fake/side.sock", "/tmp/sw-stage3-fake/a://b.sock"),
+        "relative": ("sw-stage3-fake/side.sock", "./side.sock"),
+        # 長度以位元組計：第二個字元數只有 57，UTF-8 卻是 109 位元組。
+        "too_long": (_absolute_path_of_bytes(108), "/tmp/" + "é" * 52),
+    }
+    argv_cases = {
+        "setup": (("activate_argv", ["{cli_exe}", "setup"]),),
+        "rollback": (("deactivate_argv", ["{cli_exe}", "setup", "--rollback"]),),
+        "force_spawn": (("activate_argv", [*_ACTIVATE, "--force-spawn"]),),
+        "service_start": (("activate_argv", ["{cli_exe}", "--socket", "{endpoint}", "service", "start"]),),
+        "extra_arg": (
+            ("activate_argv", [*_ACTIVATE, "-v"]),
+            ("deactivate_argv", [*_DEACTIVATE, "-v"]),
+        ),
+        "swapped": (("activate_argv", _DEACTIVATE), ("deactivate_argv", _ACTIVATE)),
+    }
+    for layer in ("l2", "l3"):
+        path = fakes.write_linux_hardware_manifest(tmp_path / layer, layer=layer)
+        loaded = _load(path)
+        assert loaded.endpoint == fakes.LINUX_HW_ENDPOINT
+        assert [list(side.activate_argv) for side in loaded.sides] == [_ACTIVATE, _ACTIVATE]
+        assert [list(side.deactivate_argv) for side in loaded.sides] == [_DEACTIVATE, _DEACTIVATE]
+
+        if case == "ok":
+            boundary = _absolute_path_of_bytes(107)
+            assert len(boundary.encode("utf-8")) == 107
+            _edit_manifest(path, lambda doc: doc.update(endpoint=boundary))
+            assert _load(path).endpoint == boundary
+        elif case in endpoints:
+            for value in endpoints[case]:
+                _rejects(path, lambda doc: doc.update(endpoint=value), f"{layer} endpoint={value!r}")
+        elif case == "extra_arg":
+            # 「逐項等於」：多一項，或把模板換成實際路徑，都不算。兩側任一不同即拒收。
+            for index, label in enumerate(("A", "B")):
+                for key, argv in argv_cases[case]:
+                    _rejects(path, lambda doc: doc["sides"][index].update({key: list(argv)}),
+                             f"{layer} side {label} {key}={argv}")
+                _rejects(
+                    path,
+                    lambda doc: doc["sides"][index].update(
+                        activate_argv=[doc["sides"][index]["cli_exe"], *_ACTIVATE[1:]]),
+                    f"{layer} side {label} literal cli path",
+                )
+        else:
+            for index, label in enumerate(("A", "B")):
+                def mutate(doc: dict) -> None:
+                    for key, argv in argv_cases[case]:
+                        doc["sides"][index][key] = list(argv)
+
+                _rejects(path, mutate, f"{layer} side {label} {case}")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "paths_empty", "paths_count", "paths_duplicate", "ttyusb", "by_path", "no_open_probe",
+    "no_default_profile", "l2_no_regression", "l2_no_realhw", "l3_no_realhw", "l3_no_docker",
+])
+def test_linux_hardware_inputs(tmp_path, case):
+    """B-2（IN-3～IN-5）：裝置路徑、實際獨占開啟、唯一的 default.yaml 與引擎樹。"""
+    first, second = (fakes.hw_device_path(board["serial"]) for board in fakes.LINUX_HW_BOARDS)
+
+    def device_paths(*paths: str):
+        return lambda doc: doc["release"].update(device_paths=list(paths))
+
+    def drop_tree(rel: str):
+        def mutate(doc: dict) -> None:
+            kept = [item for item in doc["tools"] if item["path"] != rel]
+            assert len(kept) == len(doc["tools"]) - 1
+            doc["tools"] = kept
+
+        return mutate
+
+    both_layers = {
+        "paths_empty": (device_paths(),),
+        "paths_count": (device_paths(first), device_paths(first, second, fakes.hw_device_path("SN0002"))),
+        "paths_duplicate": (device_paths(first, first),),
+        "ttyusb": (device_paths("/dev/ttyUSB0", "/dev/ttyUSB1"), device_paths(first, "/dev/ttyUSB1")),
+        "by_path": (device_paths("/dev/serial/by-path/pci-0000:00:14.0-usb-0:1:1.0-port0", second),),
+        "no_open_probe": (lambda doc: doc["release"].update(device_open_probe=False),),
+    }
+    one_layer = {
+        "l2_no_regression": ("l2", "regression"),
+        "l2_no_realhw": ("l2", "realhw"),
+        "l3_no_realhw": ("l3", "realhw"),
+        "l3_no_docker": ("l3", "tools/docker"),
+    }
+    layers = (one_layer[case][0],) if case in one_layer else ("l2", "l3")
+    for layer in layers:
+        root = tmp_path / layer
+        path = fakes.write_linux_hardware_manifest(root, layer=layer)
+        loaded = _load(path)
+        assert list(loaded.release.device_paths) == [first, second]
+        assert loaded.release.device_open_probe is True
+
+        if case == "ok":
+            continue
+        if case == "no_default_profile":
+            # 「恰有一個」：沒有，或有兩個同名的，都拒收。
+            other = root / "profiles" / "other.yaml"
+            other.write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+            second_default = root / "profiles" / "extra" / "default.yaml"
+            second_default.parent.mkdir(parents=True, exist_ok=True)
+            second_default.write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+
+            def ref(file: Path) -> dict[str, str]:
+                return {"path": file.relative_to(root).as_posix(), "sha256": fakes.sha256_file(file)}
+
+            _rejects(path, lambda doc: doc.update(profile_files=[ref(other)]), f"{layer} no default.yaml")
+            _rejects(path, lambda doc: doc["profile_files"].append(ref(second_default)),
+                     f"{layer} two default.yaml")
+        elif case in one_layer:
+            rel = one_layer[case][1]
+            _rejects(path, drop_tree(rel), f"{layer} {case}")
+            # 現有 schema 的 contains 子句已要求部分的樹；IN-5 由 loader 檢查，清掉條件分支後仍須拒收。
+            schema_path = root / "tests" / "acceptance" / "ab_manifest.schema.json"
+            weakened = _read_json(schema_path)
+            weakened["allOf"] = []
+            _write_json(schema_path, weakened)
+            assert _load(path).layer == layer
+            _rejects(path, drop_tree(rel), f"{layer} {case}（schema allOf 已清空）")
+        else:
+            for number, mutate in enumerate(both_layers[case]):
+                _rejects(path, mutate, f"{layer} {case}[{number}]")
+
+
+def test_windows_hardware_rules_unchanged(tmp_path):
+    """B-3（守門）：IN-1～IN-5 只適用 Linux；現行 Windows L2／L3 manifest 照舊能載入。"""
+    for layer in ("l2", "l3"):
+        path = fakes.write_ab_manifest(tmp_path / layer, layer=layer, platform="windows", stage="3")
+        loaded = _load(path)
+        # 這些正是 Linux 新規則會拒收的舊形狀。
+        assert loaded.endpoint == "explicit-endpoint-placeholder"
+        assert list(loaded.sides[0].activate_argv)[1:] == ["setup"]
+        assert list(loaded.release.device_paths) == []
+        assert loaded.release.device_open_probe is False
+        _edit_manifest(path, lambda doc: doc.update(endpoint="tcp://127.0.0.1:48700"))
+        assert _load(path).endpoint == "tcp://127.0.0.1:48700"

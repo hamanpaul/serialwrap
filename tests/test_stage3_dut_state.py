@@ -9,29 +9,42 @@
 - fingerprint 以 `proc.run_json` 解析，值須為字串，`re.fullmatch` 加 `re.ASCII`；
 - state.json 讀不到或損壞即違規；AB_LABEL 格式與 CLI 種類一致。
 
-本檔為 core_portable：Linux 與 Windows CI 都會執行。不得 import `sw_core`、不得使用 symlink 或平台條件 skip；
-POSIX 專屬行為（/tmp 暫存 RUN_DIR、權限、symlink）在 `tests/test_stage3_dut_state_posix.py`。
+T5 的行為測試為 core_portable：Linux 與 Windows CI 都會執行。不得 import `sw_core`、不得使用 symlink 或平台條件 skip；
+T5 的 POSIX 專屬行為（/tmp 暫存 RUN_DIR、權限、symlink）在 `tests/test_stage3_dut_state_posix.py`。
+檔尾的 B-4～B-13（T6-2 L2／L3 接線的 Linux 硬體實例）不在上述限制內，標 posix_only。
 `tools.stage3.dut_state` 一律在函式內延遲 import，使紅燈為每個測試各自的 ModuleNotFoundError。
 """
 from __future__ import annotations
 
 import ast
 import dataclasses
+import errno
 import importlib
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
+import stat
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import stage3_fakes as fakes
 from tools.stage3 import ab_manifest, jsonio
+from tools.stage3.proc import CmdResult
 from tools.stage3.reason_codes import HarnessError
 
-# 本檔混合不同平台與資源的測試，依 tests/test_resource_markers.py 的規則，marker 一律放在函式層。
+# 本檔混合 core_portable（T5 行為）與 posix_only（L2／L3 接線的 Linux 硬體實例），
+# 依 tests/test_resource_markers.py 的規則，平台與資源 marker 一律放在函式層。
+RESOURCE_AUDIT_WAIVERS = {
+    "interactive_desktop": "只核對包裝腳本的檔名與參數、從不啟動 tmux（測試自寫的記錄替身）",
+}
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ENDPOINT = "tcp://127.0.0.1:48700"
@@ -1603,3 +1616,563 @@ def test_l15_dev_empty_child_directory_is_not_allowed(tmp_path, instances):
     instances.append(inst)
     (Path(inst.env["SERIALWRAP_RUN_DIR"]) / "dev" / "child").mkdir(parents=True)
     assert _verify(m, inst) == ["run dir not empty"]
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線設計 §3.2 B-4～B-13
+# 硬體層實例只在 Linux 提供（/tmp 短路徑 RUN_DIR、shell 包裝腳本、Unix socket），故標 posix_only。
+# 所有外部命令都走注入的 run 替身或測試自寫的記錄程式；不執行真的 tmux、minicom、testpilot、serialwrap。
+#
+# 設計沒有定名的介面，本檔採下列寫法：
+# - ``cleanup_instance(inst, retain_reason=<受控字串>)``：保留 RUN_DIR，回傳 ["run dir retained: <原因>"]。
+# - ``verify_clean(..., dut_clean=<dict>)``：把 DT-4 的 ``dut_clean`` 紀錄寫進呼叫端給的 dict，
+#   鍵為 stopped_at／reset_rc／reset_timed_out／seconds／budget_s。
+# - DT 四段的段名：binding、reset、ready、fingerprint。
+# - DT-1 的「解析後」以 os.path.realpath（Python 3.12 的 Path.resolve 也走這裡）為準，替身放在這個呼叫點。
+
+_HW_COMMANDS: dict[str, Any] = {key: HW[key] for key in
+                                ("dut.reset_argv", "dut.fingerprint_argv", "dut.expected_fingerprint")}
+# IN-6 放在實例根下的 7 個目錄鍵；第 8 個是 /tmp 短路徑的 RUN_DIR。
+_ROOT_DIR_KEYS = (
+    "SERIALWRAP_STATE_DIR",
+    "SERIALWRAP_WAL_DIR",
+    "SERIALWRAP_CONFIG_DIR",
+    "SERIALWRAP_LOG_DIR",
+    "SERIALWRAP_EVENTS_DIR",
+    "SERIALWRAP_EVENTS_RUNTIME_DIR",
+    "SERIALWRAP_PROFILE_DIR",
+)
+_DEVICE_0 = fakes.hw_device_path(fakes.LINUX_HW_BOARDS[0]["serial"])
+_DEVICE_1 = fakes.hw_device_path(fakes.LINUX_HW_BOARDS[1]["serial"])
+
+
+def _linux_hw(root: Path, *, layer: str = "l2", **overrides: Any) -> Any:
+    path = fakes.write_linux_hardware_manifest(root, layer=layer, **{**_HW_COMMANDS, **overrides})
+    _install_schemas(root)
+    return ab_manifest.load_manifest(path, repo_root=root)
+
+
+def _hw_instance(m: Any, tmp_path: Path, instances: list[Any], *, side: int = 0, round: int = 1,
+                 base_env: dict[str, str] | None = None, out: str = "out") -> Any:
+    if base_env is None:
+        base_env = {**_bench_env(tmp_path), "PATH": str(tmp_path / "no-tools")}
+    inst = _fresh(m, tmp_path, side=side, round=round, base_env=base_env, base_dir=tmp_path / out)
+    instances.append(inst)
+    return inst
+
+
+def _run_dir(inst: Any) -> Path:
+    path = Path(inst.env.get("SERIALWRAP_RUN_DIR", ""))
+    assert path.parent == Path("/tmp") and path.name.startswith("sw-ab-") and path.is_dir(), \
+        f"硬體層沒有本側的 /tmp RUN_DIR（IN-6）：{str(path)!r}"
+    return path
+
+
+def _tool(path: Path, body: str = "exit 0\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+class _FakeBench:
+    """假時鐘上的 reset／session list／fingerprint 替身。
+
+    比照 ``proc.run_cmd``：命令耗時超過呼叫端給的 timeout 時，只走到期限並回 ``timed_out``。
+    reset 成功後，板子要再過 ``ready_after_reset_s`` 秒才回到 READY。其他命令直接失敗。
+    """
+
+    def __init__(
+        self,
+        *,
+        reset_s: float = 0.0,
+        reset_rc: int = 0,
+        reset_stdout: str = "",
+        reset_stderr: str = "",
+        ready_after_reset_s: float = 0.0,
+        bound_at: dict[str, float] | None = None,
+        paths: dict[str, str] | None = None,
+        paths_after_reset: dict[str, str] | None = None,
+    ) -> None:
+        self.clock = fakes.FakeClock()
+        self.started = self.clock.now()
+        self.reset_s = float(reset_s)
+        self.reset_rc = reset_rc
+        self.reset_stdout = reset_stdout
+        self.reset_stderr = reset_stderr
+        self.ready_after_reset_s = float(ready_after_reset_s)
+        self.bound_at = dict(bound_at or {})
+        self.paths = dict(paths or {"COM0": _DEVICE_0, "COM1": _DEVICE_1})
+        self.paths_after_reset = paths_after_reset
+        self.reset_done_at: float | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    def elapsed(self) -> float:
+        return self.clock.now() - self.started
+
+    def kinds(self) -> list[str]:
+        return [call["kind"] for call in self.calls]
+
+    def __call__(self, argv: Any, *, env: Any = None, timeout: Any = None, cwd: Any = None,
+                 bytes_output: bool = False) -> CmdResult:
+        kind = {("rig", "reset"): "reset", ("session", "list"): "session",
+                ("rig", "fingerprint"): "fingerprint"}.get(tuple(argv[-2:]))
+        if kind is None:
+            raise AssertionError(f"未預期的命令：{list(argv)}")
+        assert isinstance(timeout, (int, float)) and 0 < timeout < float("inf")
+        self.calls.append({"kind": kind, "at": self.elapsed(), "timeout": timeout, "env": dict(env or {})})
+        duration = self.reset_s if kind == "reset" else 0.0
+        if duration > timeout:
+            self.clock.sleep(timeout)
+            return CmdResult(rc=-1, stdout=self.reset_stdout, stderr=self.reset_stderr,
+                             elapsed_s=float(timeout), timed_out=True)
+        self.clock.sleep(duration)
+        if kind == "reset":
+            if self.reset_rc == 0:
+                self.reset_done_at = self.elapsed()
+            return CmdResult(rc=self.reset_rc, stdout=self.reset_stdout, stderr=self.reset_stderr,
+                             elapsed_s=duration, timed_out=False)
+        document = {"ok": True, "sessions": self._rows()} if kind == "session" else {"uptime_s": "42"}
+        return CmdResult(rc=0, stdout=json.dumps(document), stderr="", elapsed_s=0.0, timed_out=False)
+
+    def _rows(self) -> list[dict[str, Any]]:
+        now = self.elapsed()
+        after_reset = self.reset_done_at is not None
+        paths = self.paths_after_reset if after_reset and self.paths_after_reset else self.paths
+        ready = not after_reset or now - self.reset_done_at >= self.ready_after_reset_s
+        return [
+            {"com": com, "state": "READY" if ready else "ATTACHED",
+             "device_by_id": path if now >= self.bound_at.get(com, 0.0) else None}
+            for com, path in paths.items()
+        ]
+
+
+@pytest.fixture
+def device_links(monkeypatch):
+    """by-id 路徑到裝置節點的對照表；測試機沒有這些連結，節點名也是假的、不會被開啟。
+
+    只攔 ``/dev/serial/`` 之下的路徑。查不到時比照真的 ``realpath``：strict 拋 OSError，非 strict 原樣回傳。
+    """
+    table = {_DEVICE_0: "/dev/fake-tty0", _DEVICE_1: "/dev/fake-tty1"}
+    real_realpath = os.path.realpath
+
+    def fake_realpath(path: Any, *, strict: bool = False) -> Any:
+        text = os.fspath(path)
+        if isinstance(text, str) and text.startswith("/dev/serial/"):
+            if text in table:
+                return table[text]
+            if strict:
+                raise FileNotFoundError(errno.ENOENT, "no such device link", text)
+            return text
+        return real_realpath(path, strict=strict)
+
+    monkeypatch.setattr(os.path, "realpath", fake_realpath)
+    return table
+
+
+def _verify_bench(m: Any, inst: Any, bench: _FakeBench, **kwargs: Any) -> list[str]:
+    return _dut().verify_clean(m, inst, m.sides[0], run=bench, clock=bench.clock.now,
+                               sleep=bench.clock.sleep, **kwargs)
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_hardware_instance_isolates_env(tmp_path, instances, monkeypatch, layer):
+    """B-4（IN-6、RS-1）：只剩本側的目錄、artifact、標記與映像標籤。"""
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "regression"))
+    from serialwrap_regression import guards
+
+    m = _linux_hw(tmp_path / "repo", layer=layer)
+    outer = {
+        "KEEP_ME": "kept",
+        "PATH": str(tmp_path / "no-tools"),
+        "SERIALWRAP_WAL_DIR": "/bench/wal",
+        "SERIALWRAP_CONFIG": "/bench/config.yaml",
+        "SERIALWRAP_SOCKET": "/bench/serialwrapd.sock",
+        "SERIALWRAP_ENDPOINT": "/bench/serialwrapd.sock",
+        "SERIALWRAP_STATE_DIR": "/bench/state",
+        "SERIALWRAP_BY_ID_DIR": "/bench/by-id",
+        "SERIALWRAP_DAEMON_ENV_FILE": "/bench/daemon.env",
+        "SW_STAGE3_RESOURCE_TAG": "0" * 16,
+        "IMAGE_TAG": "bench:latest",
+        "TMUX": "/tmp/tmux-0/default,123,0",
+        "TMUX_PANE": "%1",
+    }
+    made = [
+        (side, _hw_instance(m, tmp_path, instances, side=side, round=round_, base_env=outer))
+        for round_ in (1, 2) for side in (0, 1)
+    ]
+
+    for side, inst in made:
+        env = inst.env
+        assert env["KEEP_ME"] == "kept"
+        assert "TMUX" not in env and "TMUX_PANE" not in env
+        artifacts = _dut().artifact_env(m, m.sides[side])
+        assert {key for key in env if key.upper().startswith("SERIALWRAP_")} == {
+            *_ROOT_DIR_KEYS, "SERIALWRAP_RUN_DIR", *artifacts, "SERIALWRAP_DAEMON_ENV_FILE",
+        }
+        assert {key: env[key] for key in artifacts} == artifacts
+        assert env["SERIALWRAP_DAEMON_ENV_FILE"] == ""
+        for key in _ROOT_DIR_KEYS:
+            directory = Path(env[key])
+            assert inst.root in directory.parents and directory.is_dir(), key
+        run_dir = _run_dir(inst)
+        assert (inst.root / "run-dir.txt").read_text(encoding="utf-8") == str(run_dir)
+        directory_keys = {key for key in env if key.startswith("SERIALWRAP_") and key.endswith("_DIR")}
+        assert len(directory_keys) == len({env[key] for key in directory_keys}) == 8
+        assert directory_keys <= set(guards._TA_ENV_DIRS)
+        # IN-4 要求恰有一個 default.yaml，EN-5 讓案例只讀本側 PROFILE_DIR 的那一份。
+        assert (Path(env["SERIALWRAP_PROFILE_DIR"]) / "default.yaml").read_bytes() == \
+            (m.repo_root / m.profile_files[0].path).read_bytes()
+        tag = env["SW_STAGE3_RESOURCE_TAG"]
+        assert re.fullmatch(r"[0-9a-f]{16}", tag) and tag != outer["SW_STAGE3_RESOURCE_TAG"]
+        assert (inst.root / "resource-tag.txt").read_text(encoding="utf-8").rstrip("\n") == tag
+        assert env["IMAGE_TAG"] == f"serialwrap:stage3-{m.run_id}"
+    assert len({inst.env["SW_STAGE3_RESOURCE_TAG"] for _, inst in made}) == len(made)
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_hardware_instance_writes_config(tmp_path, instances):
+    """B-5（IN-7）：CONFIG_DIR 的設定檔只有 on-demand 與本側 endpoint 兩鍵。"""
+    for layer in ("l2", "l3"):
+        m = _linux_hw(tmp_path / layer, layer=layer)
+        inst = _hw_instance(m, tmp_path, instances, out=f"out-{layer}")
+        config_dir = Path(inst.env.get("SERIALWRAP_CONFIG_DIR", ""))
+        assert inst.root in config_dir.parents, f"硬體層沒有本側 CONFIG_DIR（IN-6）：{str(config_dir)!r}"
+        config = config_dir / "config.yaml"
+        assert config.is_file() and not config.is_symlink()
+        assert yaml.safe_load(config.read_text(encoding="utf-8")) == {
+            "supervision_mode": "on-demand", "socket_path": m.endpoint,
+        }
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["testpilot", "no_testpilot", "no_tmux"])
+def test_hardware_instance_path(tmp_path, instances, case):
+    """B-6（IN-8）：PATH 順序、拿掉含 ``serialwrap`` 的目錄、包裝腳本依工具有無產生。"""
+    with_serialwrap = tmp_path / "with-serialwrap"
+    lookalike = tmp_path / "lookalike"
+    tools = tmp_path / "tools"
+    _tool(with_serialwrap / "serialwrap")
+    _tool(lookalike / "serialwrap-minicom")  # 名稱相近的不算，該目錄要留下
+    tools.mkdir()
+    if case != "no_testpilot":
+        # testpilot 常與 serialwrap 裝在同一個目錄；該目錄被拿掉後仍要找得到。
+        _tool((with_serialwrap if case == "testpilot" else tools) / "testpilot")
+    if case != "no_tmux":
+        _tool(tools / "tmux")
+    original = os.pathsep.join(map(str, (with_serialwrap, lookalike, tools)))
+    found = {
+        "testpilot": {"serialwrap-minicom", "tmux", "testpilot"},
+        "no_testpilot": {"serialwrap-minicom", "tmux"},
+        "no_tmux": {"serialwrap-minicom", "testpilot"},
+    }[case]
+
+    for layer in ("l2", "l3"):
+        m = _linux_hw(tmp_path / layer, layer=layer)
+        for side in (0, 1):
+            inst = _hw_instance(m, tmp_path, instances, side=side, base_env={"PATH": original},
+                                out=f"out-{layer}")
+            assert inst.env["PATH"].split(os.pathsep) == [
+                str(m.sides[side].bundle_dir / "bin"), str(inst.root / "bin"), str(lookalike), str(tools),
+            ]
+            expected = found - ({"testpilot"} if layer == "l3" else set())  # testpilot 只有 L2
+            bin_dir = inst.root / "bin"
+            assert bin_dir.is_dir()
+            assert {entry.name for entry in bin_dir.iterdir()} == expected
+            for name in expected:
+                wrapper = bin_dir / name
+                assert wrapper.is_file() and not wrapper.is_symlink() and os.access(wrapper, os.X_OK), name
+            assert (inst.root / "lib" / "minicom_router.sh").read_bytes() == fakes.FAKE_ROUTER
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["embedded", "different"])
+def test_hardware_router_must_match_cli(tmp_path, instances, monkeypatch, case):
+    """B-7（IN-8）：凍結 router 的位元組必須出現在本側 CLI；否則拒絕並回收 RUN_DIR。"""
+    m = _linux_hw(tmp_path / "repo")
+    if case == "different":
+        altered = fakes.FAKE_ROUTER.replace(b"exit 0", b"exit 1")
+        assert altered != fakes.FAKE_ROUTER and len(altered) == len(fakes.FAKE_ROUTER)
+        m.sides[1].cli_exe.write_bytes(fakes.cli_with_router(altered))  # 只改 B 側
+        assert fakes.FAKE_ROUTER not in m.sides[1].cli_exe.read_bytes()
+    else:
+        assert fakes.FAKE_ROUTER in m.sides[1].cli_exe.read_bytes()
+
+    # 只記本次建立的 RUN_DIR；/tmp 下可能有其他工作的同前綴目錄，不得用 glob 判定。
+    created: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def recording_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path = real_mkdtemp(*args, **kwargs)
+        if Path(path).name.startswith("sw-ab-"):
+            created.append(Path(path))
+        return path
+
+    monkeypatch.setattr(tempfile, "mkdtemp", recording_mkdtemp)
+
+    if case == "different":
+        _raises("HARNESS_ARTIFACT_MISMATCH",
+                lambda: _hw_instance(m, tmp_path, instances, side=1))
+        assert [str(path) for path in created if path.exists()] == []
+        # 對照：A 側的 CLI 沒改，照常建立。
+        control = _hw_instance(m, tmp_path, instances, side=0)
+        assert _run_dir(control) in created
+    else:
+        inst = _hw_instance(m, tmp_path, instances, side=1)
+        assert _run_dir(inst) in created
+        assert (inst.root / "lib" / "minicom_router.sh").read_bytes() == fakes.FAKE_ROUTER
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_side_wrappers_run_side_tools(tmp_path, instances):
+    """B-8（IN-8）：實際執行三個包裝腳本；後端全是測試自寫的記錄程式。"""
+    record = tmp_path / "record"
+    record.mkdir()
+    out = shlex.quote(str(record))
+    router = (
+        "#!/bin/sh\n"
+        f"printf '%s\\0' \"$@\" > {out}/router.args\n"
+        "printf '%s\\0' \"$SERIALWRAP_SOCKET\" \"$SERIALWRAP_BIN\" \"$SERIALWRAP_AUTO_START_DAEMON\" "
+        f"> {out}/router.env\n"
+    ).encode("utf-8")
+    with_serialwrap = tmp_path / "with-serialwrap"
+    tools = tmp_path / "tools"
+    _tool(with_serialwrap / "serialwrap")
+    fake_testpilot = _tool(with_serialwrap / "testpilot",
+                           f"printf '%s\\0' \"$@\" > {out}/testpilot.args\n: > {out}/testpilot.created\n")
+    fake_tmux = _tool(tools / "tmux", f"printf '%s\\0' \"$@\" > {out}/tmux.args\n")
+    # 包裝腳本的直譯器只從這個目錄找；不把 /usr/bin（可能有真的 tmux、minicom）放進 PATH。
+    shells = tmp_path / "shells"
+    shells.mkdir()
+    for name in ("sh", "bash", "env", "dirname", "readlink"):
+        (shells / name).symlink_to(shutil.which(name))
+
+    m = _linux_hw(tmp_path / "repo", router=router)
+    inst = _hw_instance(m, tmp_path, instances, base_env={
+        "PATH": os.pathsep.join((str(with_serialwrap), str(tools))), "TMUX": "/tmp/elsewhere,1,0",
+    })
+    run_dir = _run_dir(inst)
+
+    def run_wrapper(name: str, *args: str) -> None:
+        env = dict(inst.env)
+        env.update({
+            "PATH": env["PATH"] + os.pathsep + str(shells),
+            "TMUX": "/tmp/elsewhere,1,0",
+            "SERIALWRAP_SOCKET": "/tmp/elsewhere.sock",
+            "SERIALWRAP_BIN": "/elsewhere/serialwrap",
+            "SERIALWRAP_AUTO_START_DAEMON": "1",
+        })
+        completed = subprocess.run([str(inst.root / "bin" / name), *args], env=env, umask=0o022, timeout=30,
+                                   capture_output=True, check=False)
+        assert completed.returncode == 0, (name, completed.returncode, completed.stderr[-500:])
+
+    def recorded(name: str) -> list[str]:
+        return (record / name).read_bytes().decode("utf-8").split("\0")[:-1]
+
+    router_args = ["--selector", "COM 0", "a  b"]
+    run_wrapper("serialwrap-minicom", *router_args)
+    assert recorded("router.args") == router_args
+    assert recorded("router.env") == [m.endpoint, str(m.sides[0].cli_exe), "0"]
+
+    # 沒指向替身就不執行，避免跑到真的工具。
+    assert str(fake_tmux) in (inst.root / "bin" / "tmux").read_text(encoding="utf-8")
+    tmux_args = ["new-session", "-d", "-s", "name with space", "printf 'a  b'"]
+    run_wrapper("tmux", *tmux_args)
+    seen = recorded("tmux.args")
+    assert sorted([seen[0:2], seen[2:4]]) == sorted([
+        ["-f", str(inst.root / "tmux.conf")], ["-S", str(run_dir / "tmux.sock")],
+    ])
+    assert seen[4:] == tmux_args
+    assert (inst.root / "tmux.conf").read_text(encoding="utf-8").splitlines() == ["set -g history-limit 50000"]
+
+    assert str(fake_testpilot) in (inst.root / "bin" / "testpilot").read_text(encoding="utf-8")
+    testpilot_args = ["run", "serialwrap_regression", "--report-dir", "dir with space"]
+    run_wrapper("testpilot", *testpilot_args)
+    assert recorded("testpilot.args") == testpilot_args
+    assert stat.S_IMODE((record / "testpilot.created").stat().st_mode) & 0o077 == 0
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_hardware_instance_files_and_cleanup(tmp_path, instances):
+    """B-9（IN-6、IN-8）：實例根下沒有任何連結；清理後 /tmp 的 RUN_DIR 已刪。"""
+    tools = tmp_path / "tools"
+    _tool(tools / "tmux")
+    _tool(tools / "testpilot")
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances, base_env={"PATH": str(tools)})
+    for relative in ("bin/serialwrap-minicom", "bin/tmux", "bin/testpilot", "lib/minicom_router.sh",
+                     "tmux.conf", "resource-tag.txt", "run-dir.txt"):
+        assert (inst.root / relative).is_file(), relative
+    entries = [Path(directory) / name
+               for directory, directories, files in os.walk(inst.root)
+               for name in (*directories, *files)]
+    assert [str(path) for path in entries if path.is_symlink()] == []
+    assert [str(path) for path in entries if not (path.is_file() or path.is_dir())] == []
+
+    run_dir = _run_dir(inst)
+    assert _dut().cleanup_instance(inst) == []
+    assert not run_dir.exists()
+    assert inst.report_dir.is_dir()  # 實例根保留給報告與附件列冊
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["ok", "swapped", "wrong_path", "wrong_serial", "never_bound",
+                                  "changed_after_reset"])
+def test_boards_confirmed_before_reset(tmp_path, instances, device_links, case):
+    """B-10（DT-1、DT-3）：reset 前先核對每塊板的裝置身分；READY 的那份清單要再符合一次。"""
+    # 另一個連結名，含 COM1 的 serial：ok 時解析到宣告路徑的同一個節點，其餘解析到別的節點。
+    alias = "/dev/serial/by-id/usb-Alias_UART_SN0001-if00-port0"
+    device_links[alias] = "/dev/fake-tty1" if case == "ok" else "/dev/fake-tty9"
+    aliased = {"COM0": _DEVICE_0, "COM1": alias}
+    bench = _FakeBench(
+        paths={"ok": aliased, "swapped": {"COM0": _DEVICE_1, "COM1": _DEVICE_0},
+               "wrong_path": aliased}.get(case),
+        paths_after_reset=aliased if case == "changed_after_reset" else None,
+        bound_at={"COM1": float("inf")} if case == "never_bound" else None,
+    )
+    # wrong_serial：回報路徑等於宣告路徑，但該板模板的 serial 不在路徑裡。
+    m = _linux_hw(tmp_path / "repo", template_serials={"COM1": "SN9999"} if case == "wrong_serial" else None)
+    inst = _hw_instance(m, tmp_path, instances)
+
+    result = _verify_bench(m, inst, bench)
+    kinds = bench.kinds()
+
+    if case == "ok":
+        assert result == []
+        assert kinds.count("reset") == 1 and kinds.count("fingerprint") == 1
+        assert kinds.index("session") < kinds.index("reset")
+        return
+    assert "fingerprint" not in kinds
+    if case == "changed_after_reset":
+        assert "board identity mismatch: COM1" in result
+        assert "board identity mismatch: COM0" not in result
+        assert kinds.count("reset") == 1 and kinds.index("session") < kinds.index("reset")
+        return
+    assert "reset" not in kinds
+    if case == "never_bound":
+        assert "board not bound: COM1" in result
+        assert "board not bound: COM0" not in result
+        assert kinds.count("session") > 1 and bench.elapsed() <= 420
+    else:
+        wrong = ["COM0", "COM1"] if case == "swapped" else ["COM1"]
+        assert [line for line in result if line.startswith("board identity mismatch")] == [
+            f"board identity mismatch: {com}" for com in wrong
+        ]
+    if case == "wrong_path":
+        # 回報路徑與宣告路徑字串相同，但連結解析不了：查不清楚，不得當成已核對。
+        del device_links[_DEVICE_1]
+        unresolved = _FakeBench()
+        result = _verify_bench(m, _hw_instance(m, tmp_path, instances, out="out-unresolved"), unresolved)
+        assert result and "reset" not in unresolved.kinds()
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["boot_250s", "ready_late", "reset_eats_budget", "binding_eats_budget"])
+def test_dut_clean_shares_one_budget(tmp_path, instances, device_links, case):
+    """B-11（DT-2、DT-3）：核對板子、reset、READY 共用 420 秒。"""
+    bench = _FakeBench(**{
+        "boot_250s": {"reset_s": 250, "ready_after_reset_s": 30},
+        "ready_late": {"reset_s": 250, "ready_after_reset_s": 200},
+        "reset_eats_budget": {"reset_s": 500},
+        "binding_eats_budget": {"reset_s": 100, "bound_at": {"COM1": 350}},
+    }[case])
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+
+    result = _verify_bench(m, inst, bench)
+    kinds = bench.kinds()
+
+    if case == "boot_250s":
+        assert result == []
+        assert bench.elapsed() >= 280
+    else:
+        stage = "ready" if case == "ready_late" else "reset"
+        assert f"dut clean budget exhausted ({stage})" in result
+        assert "fingerprint" not in kinds
+    assert _dut().DUT_CLEAN_BUDGET_S == 420
+    assert bench.elapsed() <= 420
+    # 每一個命令的逾時都不得超過當下的剩餘預算。
+    assert [(call["kind"], call["at"], call["timeout"]) for call in bench.calls
+            if call["timeout"] > 420 - call["at"] + 1e-6] == []
+    resets = [call for call in bench.calls if call["kind"] == "reset"]
+    assert len(resets) == 1
+    remaining = 420 - resets[0]["at"]
+    assert resets[0]["timeout"] == pytest.approx(remaining, abs=1.0)
+    assert float(resets[0]["env"].get("SW_STAGE3_DUT_BUDGET_S", "nan")) == pytest.approx(remaining, abs=1.0)
+    if case == "binding_eats_budget":
+        assert resets[0]["at"] >= 350
+    if case == "reset_eats_budget":
+        assert "session" not in kinds[kinds.index("reset") + 1:]
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", ["reset_rc", "reset_timeout", "not_ready"])
+def test_dut_clean_keeps_evidence(tmp_path, instances, device_links, case):
+    """B-12（DT-4）：reset 的輸出留檔；``dut_clean`` 寫明停在哪一段、rc 與秒數。"""
+    bench = _FakeBench(reset_stdout="reset-out-7c1e\n", reset_stderr="reset-err-7c1e\n", **{
+        "reset_rc": {"reset_s": 5, "reset_rc": 3},
+        "reset_timeout": {"reset_s": 10000},
+        "not_ready": {"reset_s": 5, "ready_after_reset_s": float("inf")},
+    }[case])
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+    record: dict[str, Any] = {}
+
+    result = _verify_bench(m, inst, bench, dut_clean=record)
+
+    stdout = inst.report_dir / "dut-reset.stdout.txt"
+    stderr = inst.report_dir / "dut-reset.stderr.txt"
+    assert stdout.is_file() and stderr.is_file()
+    assert stdout.read_text(encoding="utf-8") == "reset-out-7c1e\n"
+    assert stderr.read_text(encoding="utf-8") == "reset-err-7c1e\n"
+    stage = "ready" if case == "not_ready" else "reset"
+    assert record["stopped_at"] == stage
+    assert record["budget_s"] == 420
+    assert record["reset_timed_out"] is (case == "reset_timeout")
+    assert record["seconds"]["binding"] == pytest.approx(0, abs=1.0)
+    assert record["seconds"]["reset"] == pytest.approx(420 if case == "reset_timeout" else 5, abs=1.0)
+    if case == "reset_rc":
+        assert record["reset_rc"] == 3
+        assert "dut reset failed rc=3" in result
+    elif case == "not_ready":
+        assert record["reset_rc"] == 0
+        assert record["seconds"]["ready"] == pytest.approx(415, abs=1.0)
+        assert "dut clean budget exhausted (ready)" in result
+    else:
+        assert "dut clean budget exhausted (reset)" in result
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("case", ["retained", "default"])
+def test_hardware_instance_cleanup_retains_run_dir(tmp_path, instances, case):
+    """B-13（RS-5）：帶保留原因時不刪本側 RUN_DIR（tmux socket 在裡面）；不帶時照舊刪除。"""
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+    run_dir = _run_dir(inst)
+    socket_path = run_dir / "tmux.sock"
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(socket_path))
+    assert stat.S_ISSOCK(os.lstat(socket_path).st_mode)
+
+    if case == "default":
+        assert _dut().cleanup_instance(inst) == []
+        assert not run_dir.exists()
+        return
+    reason = "side resources left behind (process:1)"
+    try:
+        assert _dut().cleanup_instance(inst, retain_reason=reason) == [f"run dir retained: {reason}"]
+        assert stat.S_ISSOCK(os.lstat(socket_path).st_mode)
+        assert (inst.root / "run-dir.txt").read_text(encoding="utf-8") == str(run_dir)
+        assert inst.report_dir.is_dir()
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)  # 只刪本測試這個實例建立的目錄
