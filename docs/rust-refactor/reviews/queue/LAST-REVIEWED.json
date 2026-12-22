@@ -87,5 +87,6 @@
   "feature/264-half-line-gate": "cb3eb80",
   "fix/stage3-ci-timing": "8d04202",
   "fix/stage3-t62-prereq": "b716765",
-  "feature/stage3-l23-engine": "7e14868"
+  "feature/stage3-l23-engine": "7e14868",
+  "feature/stage3-l23-instance": "d8972a9"
 }
