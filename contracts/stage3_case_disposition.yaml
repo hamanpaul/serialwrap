@@ -12,9 +12,12 @@
 # 改動本檔：須有擁有者裁決（decision_ref 點名）、前進 approved_revision、經非實作者審閱，並同步更新
 # tests/test_stage3_ab_contract_scope.py 與 tests/fakes_disposition.py 釘住的非 FULL 列（DP-3）。
 #
-# 本版（approved_revision 1）只登記兩類非 FULL 列：自 contracts/ab_normalization.yaml 的 l15_case_scope 遷移的
-# 16 列，以及已裁決的 l15-wal-interference 兩列與 s24-upd-rollback-cross-stage（OD-124）；其餘列為 FULL。
-approved_revision: 1
+# 本版（approved_revision 2）依裁決寫入全部非 FULL 列：FULL 216、NA_BOTH 34、NA_A 19、VERDICT_ONLY 9、EXTERNAL 2。
+# 依據：rulings/s3.md 的 OD-113、OD-123～OD-125、2026-12-01 T5B 第 10 項、2026-12-11／12-12 的具名清單與 2026-12-19
+# 第二批各項，以及 owner-decisions-2026-10-15.md 的 OD-30 第 (2) 項、OD-31、OD-32、OD-40。
+# 暫記列（reason 寫明「暫記」與定案條件）：OD-123 逐案 10 列、l15-wal-interference 的 Windows 列，以及
+# s24-upd-guards（ID-6 合併後改為 VERDICT_ONLY）。
+approved_revision: 2
 rows:
   # ---- S3-L15-RELEASE-AB-LINUX linux
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: bc02-deferred-context-switch-clear, disposition: FULL}
@@ -84,7 +87,12 @@ rows:
     alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
     provider: "同出口 B 側"
     decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 3 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
-  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-latency-noise-control-latency-under-flood-with-events, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-latency-noise-control-latency-under-flood-with-events
+    disposition: FULL
+    execution_location: "EL-4"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 p7-latency-noise-control-latency-under-flood-with-events 項（維持 FULL，排安靜時段）"
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: p7-latency-noise-login-with-delay-and-noise
@@ -169,8 +177,25 @@ rows:
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-persist-restart, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-second-daemon, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-mcu-rpc-shapes, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-sup-systemd-runtime, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-upd-guards, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-sup-systemd-runtime
+    disposition: VERDICT_ONLY
+    reason: "零 CLI 觀測的產品案：完整比較實際只比得到判定；A、B 在特權隔離環境執行，環境方案經擁有者核可後才建立"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    execution_location: "EL-3"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-sup-systemd-runtime 項（VERDICT_ONLY；特權隔離環境）"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-upd-guards
+    disposition: NA_A
+    reason: "暫記：OD-124 定為 VERDICT_ONLY，前提是 ID-6（harness 只核對受測 daemon、不攔輔助 daemon）；ID-6 合併前 A 側跑不起來，先記 NA_A（B 側絕對判定），ID-6 合併後改為 VERDICT_ONLY"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定（cli=source_commit_build）"}
+    provider: "同出口 B 側（隔離環境）"
+    execution_location: "EL-2"
+    artifact_under_test: {daemon: "release", cli: "source_commit_build"}
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-upd-guards 項（VERDICT_ONLY，前提 ID-6；ID-6 合併前暫記 NA_A）"
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: s24-upd-rollback-cross-stage
@@ -231,15 +256,57 @@ rows:
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: sm-01-attach-to-ready, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: sm-04-device-unplug, disposition: FULL}
   # ---- S3-L15-RELEASE-AB-WINDOWS windows
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: bc02-deferred-context-switch-clear, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: bc02-normal-replay-53, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: bc02-deferred-context-switch-clear
+    disposition: NA_BOTH
+    reason: "暫記：模組 pytestmark=cap_posix_pty，Windows 上推論為 SKIP 或錯誤；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "exit_row", ref: "S3-L15-RELEASE-AB-LINUX:bc02-deferred-context-switch-clear"}
+    provider: "同案 Linux 出口"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: bc02-normal-replay-53
+    disposition: NA_BOTH
+    reason: "暫記：模組 pytestmark=cap_posix_pty，Windows 上推論為 SKIP 或錯誤；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "exit_row", ref: "S3-L15-RELEASE-AB-LINUX:bc02-normal-replay-53"}
+    provider: "同案 Linux 出口"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: brcm-01-login-flow, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cap-windows-com--p7-event-fire, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cap-windows-com--p7-login-ready, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cap-windows-com--p7-quiet-banner-zero-tx, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: cap-windows-com--p7-event-fire
+    disposition: NA_A
+    reason: "cargo 類只當 B 側證據：cargo 在 release 來源 commit 執行，l1-results.v1 記 commit 與 tree；A 側記 NOT_APPLICABLE"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 cargo 結果"}
+    provider: "5B-4 adapter（rust-l1／windows-native）"
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 1 項（cargo 類 5 案只當 B 側證據）"
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: cap-windows-com--p7-login-ready
+    disposition: NA_A
+    reason: "cargo 類只當 B 側證據：cargo 在 release 來源 commit 執行，l1-results.v1 記 commit 與 tree；A 側記 NOT_APPLICABLE"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 cargo 結果"}
+    provider: "5B-4 adapter（rust-l1／windows-native）"
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 1 項（cargo 類 5 案只當 B 側證據）"
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: cap-windows-com--p7-quiet-banner-zero-tx
+    disposition: NA_A
+    reason: "cargo 類只當 B 側證據：cargo 在 release 來源 commit 執行，l1-results.v1 記 commit 與 tree；A 側記 NOT_APPLICABLE"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 cargo 結果"}
+    provider: "5B-4 adapter（rust-l1／windows-native）"
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 1 項（cargo 類 5 案只當 B 側證據）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: co-01-line-buffering, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cowork-01-agent-bad-cmd, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: ev-01-spawn-handler, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: ev-01-spawn-handler
+    disposition: NA_A
+    reason: "Python 基線的 shell handler 固定走 /bin/sh -c，Windows 上必然不觸發；Windows 語意屬 SC-26，由 Rust 承接"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 Windows 絕對判定"}
+    provider: "同出口 B 側（Windows 原生）"
+    decision_ref: "owner-decisions-2026-10-15.md OD-31（ev-01-spawn-handler 的 Windows 列由 Rust daemon 承接）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: ha-01-human-then-agent, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: ha-05-concurrent-submit, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: hk-01-special-keys-raw, disposition: FULL}
@@ -250,34 +317,94 @@ rows:
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-delayed-reply, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-dut-reboot-port-alive, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-dut-silent, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-exclusive-open, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: l15-exclusive-open
+    disposition: NA_BOTH
+    reason: "windows_status=gap：POSIX flock／TIOCEXCL 語意；Windows 由承接案 win-com-open-exclusive 承擔"
+    alt_coverage: {kind: "exit_row", ref: "S3-L15-RELEASE-AB-WINDOWS:win-com-open-exclusive"}
+    provider: "同出口 Windows 承接案（Windows 無本案實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-half-prompt, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-multi-source-contention-cli, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-multi-source-contention-console, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-reboot-min-guard, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-reject-zero-tx, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-release-inflight, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: l15-release-inflight
+    disposition: NA_BOTH
+    reason: "windows_status=gap：Windows L1.5 案例尚未重跑；virtual com0com 啟用 peer_gate 時可提供 peer_state，win-com-cancel-close 仍是既有補充實測"
+    alt_coverage: {kind: "exit_row", ref: "S3-L15-RELEASE-AB-WINDOWS:win-com-cancel-close"}
+    provider: "同出口 Windows 承接案（Windows 無本案實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-slow-reader-backpressure, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-stale-event-delay, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-transport-disconnect, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: l15-transport-disconnect
+    disposition: EXTERNAL
+    reason: "Windows transport disconnect（bridge selftest ST-12 為 NOT_RUN）需要在接有真實 USB 序列硬體的安裝機實際拔線"
+    alt_coverage: {kind: "external", ref: "安裝機實拔（release 後）；另有 Linux 同案"}
+    provider: "擁有者安裝機（release 後）"
+    execution_location: "a250113-windows"
+    scoring: {external_mode: post_release}
+    decision_ref: "owner-decisions-2026-10-15.md OD-30 第 (2) 項（套用 OD-27）；rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-125（post_release）"
   - exit: S3-L15-RELEASE-AB-WINDOWS
     platform: windows
     case_id: l15-wal-interference
     disposition: VERDICT_ONLY
-    reason: "情境為 compare: none（runner 不產 comparison.json）；本平台步驟全可執行，A/B 只比兩側 verdict"
+    reason: "暫記：情境為 compare: none（runner 不產 comparison.json）；本平台步驟全可執行，A/B 只比兩側 verdict。研究性執行 R-01 若顯示 A 側過不了，改為 NA_BOTH"
     alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
     provider: "同出口兩側"
-    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 l15-wal-interference 項（Windows VERDICT_ONLY）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 l15-wal-interference 項（Windows VERDICT_ONLY；R-01 顯示 A 側過不了改為 NA_BOTH）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: rc-01-interactive-mode-switch, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-ho-windows-com, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-mcu-rpc-shapes, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-sup-wintask-runtime, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: s24-mcu-rpc-shapes
+    disposition: NA_BOTH
+    reason: "暫記：模組 pytestmark=posix_only，Windows 上推論為 SKIP 或錯誤；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "exit_row", ref: "S3-L15-RELEASE-AB-LINUX:s24-mcu-rpc-shapes"}
+    provider: "同案 Linux 出口"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: s24-sup-wintask-runtime
+    disposition: NA_A
+    reason: "cargo 類只當 B 側證據：cargo 在 release 來源 commit 執行，l1-results.v1 記 commit 與 tree；A 側記 NOT_APPLICABLE"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 cargo 結果"}
+    provider: "5B-4 adapter（rust-l1／windows-native）"
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 1 項（cargo 類 5 案只當 B 側證據）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-xfer-no-retry-side-effect, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sc13-lease-expiry-tick, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sc16-console-line-reject-log, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sc29-com0com-serial-console, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: sc16-console-line-reject-log
+    disposition: NA_BOTH
+    reason: "暫記：模組 pytestmark=cap_posix_pty，Windows 上推論為 SKIP 或錯誤；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "exit_row", ref: "S3-L15-RELEASE-AB-LINUX:sc16-console-line-reject-log"}
+    provider: "同案 Linux 出口"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: sc29-com0com-serial-console
+    disposition: NA_A
+    reason: "cargo 類只當 B 側證據：cargo 在 release 來源 commit 執行，l1-results.v1 記 commit 與 tree；A 側記 NOT_APPLICABLE"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 cargo 結果"}
+    provider: "5B-4 adapter（rust-l1／windows-native）"
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 1 項（cargo 類 5 案只當 B 側證據）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sm-01-attach-to-ready, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sm-04-device-unplug, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: sm-04-device-unplug
+    disposition: EXTERNAL
+    reason: "Windows 沒有 by-id 連結、com0com 沒有拔除能力；release 後在接有真實 USB 序列硬體的安裝機實際拔線"
+    alt_coverage: {kind: "external", ref: "安裝機實拔（release 後）；另有 Linux 同案"}
+    provider: "擁有者安裝機（release 後，接真實 USB 序列硬體）"
+    execution_location: "a250113-windows"
+    scoring: {external_mode: post_release}
+    decision_ref: "owner-decisions-2026-10-15.md OD-32（比照 OD-30 第 (2) 項套用 OD-27）；rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-125（OD-32 延伸到 Stage 3；post_release）"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-com-cancel-close, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-com-open-exclusive, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-com-txrx-bridge, disposition: FULL}
@@ -294,10 +421,38 @@ rows:
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-near-limit-no-logout, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-newline-rejected, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-too-long-rejected, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-creds-fixed-then-ready, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-release-aborts-inflight-command, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-release-drain-receipt, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-unresolved-creds-terminal, disposition: FULL}
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f10-creds-fixed-then-ready
+    disposition: NA_BOTH
+    reason: "windows_status=gap：ThrowawayDaemon 為 POSIX-only"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:f10-creds-fixed-then-ready"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f10-release-aborts-inflight-command
+    disposition: NA_BOTH
+    reason: "windows_status=gap：ThrowawayDaemon 為 POSIX-only；release 在途命令的 WAL 計數依賴 POSIX 交接流程；Windows 在途中止以 win-com-cancel-close 承接"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:f10-release-aborts-inflight-command"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f10-release-drain-receipt
+    disposition: NA_BOTH
+    reason: "windows_status=gap：ThrowawayDaemon 為 POSIX-only；外部 open(tty) 探測依賴 POSIX TIOCEXCL 語意；Windows 交接以裝置 release 與 win-com-cancel-close 承接"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:f10-release-drain-receipt"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f10-unresolved-creds-terminal
+    disposition: NA_BOTH
+    reason: "windows_status=gap：ThrowawayDaemon 為 POSIX-only"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:f10-unresolved-creds-terminal"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f11-flood-probe-classified, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f11-last-rx-age-sane, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f12-version-reported-consistent, disposition: FULL}
@@ -313,16 +468,51 @@ rows:
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f4-activity-classification, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f4-background-result-tail-consistent, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f4-interactive-line-cmd-defined, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-console-peer-gone-recycled, disposition: FULL}
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f5-console-peer-gone-recycled
+    disposition: NA_BOTH
+    reason: "windows_status=gap：以 SIGKILL minicom 製造 PTY 對端異常消失；Windows Telnet 只有 socket EOF／RST 語意，沒有孤兒 PTY，HumanFrontend.crash() 的 RST 不等價"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:f5-console-peer-gone-recycled"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-deferred-bytes-flushed, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-deferred-dropped-after-reboot, disposition: FULL}
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f5-deferred-dropped-after-reboot
+    disposition: NA_BOTH
+    reason: "windows_status=gap：依賴 tmux 與 minicom（POSIX PTY human console）；Windows Telnet frontend 沒有對應的 reboot 對照實測"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:f5-deferred-dropped-after-reboot"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-raw-ownership-survives-agent-rounds, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-second-console-linebuffer, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f6-ping-during-long-op, disposition: FULL}
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f6-two-boards-no-starvation, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f8-second-daemon-detected, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f8-tty-holders-reported, disposition: FULL}
-  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: pt-quiet-ready, disposition: FULL}
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f8-second-daemon-detected
+    disposition: NA_BOTH
+    reason: "windows_status=gap：ThrowawayDaemon 為 POSIX-only（nohup、/tmp RUN_DIR、unix socket）"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:f8-second-daemon-detected"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: f8-tty-holders-reported
+    disposition: NA_A
+    reason: "暫記：windows_status=gap，但理由指出 Rust 在 Windows 另有實作（Python Windows holder 偵測恆失效，Rust 由 SC-17 回 holder_unknown）；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 Windows 絕對判定（案例能否在 Windows 執行待第一次實跑確認）；另有 Linux 列 S3-L2-FULL-AB-LINUX:f8-tty-holders-reported"}
+    provider: "Windows 實機 bench（B 側）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
+  - exit: S3-L2-AB-WINDOWS
+    platform: windows
+    case_id: pt-quiet-ready
+    disposition: NA_BOTH
+    reason: "windows_status=gap：ThrowawayDaemon 與 /dev/serial/by-id 符號連結沙盒為 POSIX-only；Windows 原生 passthrough 實機安靜升 READY 的 bench 尚未登錄（時間注入由 pytest 覆蓋）"
+    alt_coverage: {kind: "exit_row", ref: "S3-L2-FULL-AB-LINUX:pt-quiet-ready"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: win-wal-f12-progress, disposition: FULL}
   # ---- S3-L2-FULL-AB-LINUX linux
   - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f1-cmdid-survives-timeout, disposition: FULL}
@@ -397,43 +587,182 @@ rows:
   - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-topo-gwports, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-topo-nat-host, disposition: FULL}
   # ---- S3-L3-P0P1-REMOTE-WINDOWS windows
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-blog-clean, disposition: FULL}
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p0-blog-clean
+    disposition: NA_BOTH
+    reason: "windows_status=gap：驗的是 minicom capture 檔，Windows Telnet frontend 沒有對應產物"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p0-blog-clean"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-clear-reattach, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-cmd-async, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-console-raw, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-doctor, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-multiopen, disposition: FULL}
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p0-multiopen
+    disposition: NA_A
+    reason: "暫記：windows_status=gap，但理由指出 Rust 在 Windows 另有實作（Python Windows multi_open 恆失效）；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 Windows 絕對判定（案例能否在 Windows 執行待第一次實跑確認）；另有 Linux 列 S3-L3-P0P1-REMOTE-LINUX:p0-multiopen"}
+    provider: "Windows 實機 bench（B 側）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-selftest, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-wal-live, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-cmd-file, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-cmd-modes, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-cmd-serial, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-busy, disposition: FULL}
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-con-busy
+    disposition: NA_BOTH
+    reason: "暫記：windows_status=gap：Windows TCP console 不建立 human interactive lease，human_active／SESSION_INTERACTIVE_BUSY 行為未移植（OD-85 類，兩側可能都不成立）；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-con-busy"}
+    provider: "同案 Linux 出口"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-defer, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-fanout, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-liveness, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-orphan, disposition: FULL}
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-con-liveness
+    disposition: NA_BOTH
+    reason: "windows_status=gap：以 pgrep minicom 與 kill -9 製造對端異常消失；Windows socket EOF 偵測沒有孤兒語意"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-con-liveness"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-con-orphan
+    disposition: NA_BOTH
+    reason: "windows_status=gap：與 p1-con-liveness 同一缺口（孤兒只來自 SIGKILL／crash；Windows socket EOF 偵測沒有孤兒語意）"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-con-orphan"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-second, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-softpreempt, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-ho-cycle, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-ho-persist, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-hp-cycle, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-hp-reorder, disposition: FULL}
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-con-softpreempt
+    disposition: NA_BOTH
+    reason: "暫記：windows_status=gap：Windows TCP console 不建立 human interactive lease，idle human lease soft preempt 行為未移植（OD-85 類，兩側可能都不成立）；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-con-softpreempt"}
+    provider: "同案 Linux 出口"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-ho-cycle
+    disposition: NA_BOTH
+    reason: "windows_status=gap：外部持有者為 minicom -D、holder 以 /proc 判定"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-ho-cycle"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-ho-persist
+    disposition: NA_BOTH
+    reason: "windows_status=gap：依賴 systemd restart"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-ho-persist"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-hp-cycle
+    disposition: NA_BOTH
+    reason: "windows_status=gap：usbipd 由 WSL 端操作 Linux daemon"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-hp-cycle"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-hp-reorder
+    disposition: NA_BOTH
+    reason: "windows_status=gap：與 p1-hp-cycle 同一缺口（usbipd 由 WSL 端操作 Linux daemon）"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-hp-reorder"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-bootwindow, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-daemon, disposition: FULL}
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: p1-rst-daemon
+    disposition: NA_BOTH
+    reason: "暫記：windows_status=gap 且理由指出 Rust 另有實作，但 realhw preflight 在 Windows 強制缺 supervisor_runtime，B 側同樣無法執行（sudo systemctl restart）；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:p1-rst-daemon"}
+    provider: "同案 Linux 出口"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-reboot, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-recover, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-wal-fullrun, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-wal-reset, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-live-cycle, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-live-e2e, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-live-orphan, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-agent-pull, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-direct, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-dual-nat, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-gwports, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-nat-host, disposition: FULL}
-  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-72h, disposition: FULL}
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-live-cycle
+    disposition: NA_BOTH
+    reason: "windows_status=gap：案例目錄記「同上」，即與 rm-live-e2e 同一缺口理由（Windows remote 承接於 P4，SC-27）"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:rm-live-cycle"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-live-e2e
+    disposition: NA_A
+    reason: "暫記：windows_status=gap，但理由指出 Rust 在 Windows 另有實作（Windows remote 承接於 P4，SC-27）；Windows 第一次實跑（5B-4、R-02）後逐列定案"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 Windows 絕對判定（案例能否在 Windows 執行待第一次實跑確認）；另有 Linux 列 S3-L3-P0P1-REMOTE-LINUX:rm-live-e2e"}
+    provider: "Windows 實機 bench（B 側）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（逐案 10 列暫記；Windows 第一次實跑（5B-4、R-02）後逐列定案）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-live-orphan
+    disposition: NA_BOTH
+    reason: "windows_status=gap：案例目錄記「同上」，即與 rm-live-e2e 同一缺口理由（Windows remote 承接於 P4，SC-27）"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:rm-live-orphan"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-topo-agent-pull
+    disposition: NA_BOTH
+    reason: "windows_status=gap：容器拓樸只在 Linux"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:rm-topo-agent-pull"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-topo-direct
+    disposition: NA_BOTH
+    reason: "windows_status=gap：容器拓樸只在 Linux"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:rm-topo-direct"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-topo-dual-nat
+    disposition: NA_BOTH
+    reason: "windows_status=gap：容器拓樸只在 Linux"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:rm-topo-dual-nat"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-topo-gwports
+    disposition: NA_BOTH
+    reason: "windows_status=gap：容器拓樸只在 Linux"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:rm-topo-gwports"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: rm-topo-nat-host
+    disposition: NA_BOTH
+    reason: "windows_status=gap：容器拓樸只在 Linux"
+    alt_coverage: {kind: "exit_row", ref: "S3-L3-P0P1-REMOTE-LINUX:rm-topo-nat-host"}
+    provider: "同案 Linux 出口（Windows 無實作）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-123（Windows gap 批次；OD-113 A7 的具名例外；案例不刪、分母不變）"
+  - exit: S3-L3-P0P1-REMOTE-WINDOWS
+    platform: windows
+    case_id: win-task-72h
+    disposition: NA_BOTH
+    reason: "不跑長跑（OD-113）：72 小時排程工作監管判為不適用，延到 1.0.0 之後另案"
+    alt_coverage: {kind: "none", ref: "無（延後；1.0.0 後另案）", special_approval: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 3 項：本裁決即為分母鎖例外的擁有者特批（OD-113）"}
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 3 項（win-task-72h 判為不適用並延後）；OD-113"
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-logon-trigger, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-restart-on-failure, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-single-instance, disposition: FULL}

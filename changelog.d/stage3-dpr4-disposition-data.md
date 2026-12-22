@@ -1,0 +1,18 @@
+---
+type: feat
+scope: stage3
+---
+
+案例處置表 `contracts/stage3_case_disposition.yaml` 依擁有者裁決寫入全部非 FULL 列，`approved_revision` 升為 2。280 列的分布：FULL 216、NA_BOTH 34、NA_A 19、VERDICT_ONLY 9、EXTERNAL 2。比較器、判定器與 adapter 的程式未改。
+
+- **Windows gap 批次（OD-123）**：24 列（L1.5 2、L2 8、L3 14）記 NA_BOTH，替代覆蓋指向 Linux 同案或 Windows 承接案；案例不刪、分母不變。
+- **逐案暫記（OD-123）**：10 列（3 列 NA_A、7 列 NA_BOTH）在 `reason` 寫明「暫記」，Windows 第一次實跑後逐列定案。
+- **G1 未量四案（OD-124）**：
+  - `s24-sup-systemd-runtime` 記 VERDICT_ONLY，執行地點 EL-3。
+  - `s24-upd-guards` 在 ID-6 合併前暫記 NA_A（cli 用 `source_commit_build`，EL-2）。
+  - `p7-latency-noise-control-latency-under-flood-with-events` 維持 FULL，改在 EL-4 安靜時段執行。
+- **EXTERNAL（OD-125）**：Windows 的 `l15-transport-disconnect` 與 `sm-04-device-unplug` 記 EXTERNAL、`post_release`。
+- **其他**：cargo 類 5 案與 `ev-01-spawn-handler` 的 Windows 列記 NA_A；`win-task-72h` 記 NA_BOTH（擁有者特批）。
+- **守門測試**：`tests/test_stage3_ab_contract_scope.py` 新增資料守門測試，逐項釘住上列裁決。
+
+已知限制：`ab_verdict` 目前無法核對 `alt_coverage.kind: exit_row`。31 列 NA_BOTH 用這個形式（全在三個 Windows 出口），會記 `NA_UNRESOLVED`，這三個出口因此判 INCOMPLETE。
