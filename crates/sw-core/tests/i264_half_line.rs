@@ -762,6 +762,39 @@ fn i264_agent_ctrl_u_with_shell_echo_then_command_completes() {
     }
 }
 
+/// HL35（H4）：agent 以 interactive_send 送 CR 或 LF，立即結束半行，不必等 RX。
+#[test]
+fn i264_lease_enter_clears_half_line() {
+    for enter in ["\r", "\n"] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"e");
+        advance_to(h, th + w_ns() + 500 * MS);
+        let at = h.clock.mono_ns();
+        let resp = submit_resp(h, "printf X");
+        assert_pending(h, &resp, 10.5, at, "th+W+500 ms");
+        let opened = interactive_open_agent(h);
+        assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "{enter:?}: {opened:?}");
+        let lease = lease_id_of(&opened);
+        interactive_send(h, &lease, enter);
+        interactive_close(h, &lease);
+        submit_not_waiting_done(h, "agent 送 Enter 之後");
+    }
+}
+
+/// HL36（H4）：interactive_send 送出沒有終止符的位元組不開半行；之後的命令不等待、沒有 arbitration META。
+#[test]
+fn i264_lease_send_never_opens_half_line() {
+    let g = gate_rig();
+    let h = &g.h;
+    let opened = interactive_open_agent(h);
+    assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "{opened:?}");
+    let lease = lease_id_of(&opened);
+    interactive_send(h, &lease, "abc");
+    interactive_close(h, &lease);
+    submit_not_waiting_done(h, "agent 送出未終止的字之後");
+}
+
 /// HL07：human 在半行上按 Ctrl-C，之後出現 prompt 時半行立即結束。
 #[test]
 fn i264_ctrl_c_then_prompt_clears_half_line() {

@@ -780,7 +780,7 @@
               "type": "string"
             }
           },
-          "x-note": "選填；只在命令以帶原因的方式結束時出現。issue 364（BC-27）兩種原因：(1) human 行在途等待到期 → status=error、error_code=SESSION_BUSY、started_at=null、detail={reason:human_line_in_flight}；(2) human 行卡住（human 行在途且最後一次 human TX 距提交當下 ≥ W=10 s）時新提交的命令 → status=pending_human、error_code=null、started_at=null、done_at 為提交當下，detail 必有 reason=human_line_stuck、idle_s（距最後一次 human TX 的秒數，取到小數第 3 位）、recommended_action=resolve_human_line"
+          "x-note": "選填；只在命令以帶原因的方式結束時出現。issue 364（BC-27）兩種原因：(1) human 行或尚未按 Enter 的半行（issue 264）在途，等待到期 → status=error、error_code=SESSION_BUSY、started_at=null、detail={reason:human_line_in_flight}；(2) human 行或半行卡住（在途且最後一次 human TX 距提交當下 ≥ W=10 s）時新提交的命令 → status=pending_human、error_code=null、started_at=null、done_at 為提交當下，detail 必有 reason=human_line_stuck、idle_s（距最後一次 human TX 的秒數，取到小數第 3 位）、recommended_action=resolve_human_line"
         },
         "source_class": {
           "type": "string",
@@ -8395,7 +8395,7 @@
               "classification": {
                 "type": "string",
                 "const": "SESSION_BUSY",
-                "x-note": "issue 364（BC-27）R7：human 行在途時的被動忙碌；未執行 probe"
+                "x-note": "issue 364（BC-27）R7：human 行或半行（issue 264）在途時的被動忙碌；未執行 probe"
               },
               "session": {
                 "$ref": "#/$defs/SessionPublic"
@@ -8509,7 +8509,7 @@
       "x-rust-behavior": {
         "busy": "SESSION_BUSY 與 SESSION_INTERACTIVE_BUSY 是 Rust-only 被動回應：recommended_action=wait，不附 probe_ok／probe_evidence，不送 probe TX、不 suspend human、不更新 last_probe_at、不 confirm_ready。前景 busy 包含有效 queue、login／Recover、agent lease、另一個 probe 與進行中的 background capture。",
         "executed_probe": "Rust 以 POSIX shell 框架執行 configured ready_probe，成功後才由 printf 輸出不在 TX 中的 nonce 標記。只有完整 TX、execution_marker、probe_rc_zero、prompt_after_marker 與仍有效的 op／epoch／證據世代全成立時才 probe_ok 並 confirm_ready；執行過 probe 的回應必帶四項 probe_evidence。Python 0.4.x nonce probe 分支與 last_probe_at／confirm 規則維持既有基線。",
-        "human_line_in_flight": "issue 364（BC-27）R7：human 行在途時立即回 ok=false、error_code=SESSION_BUSY、classification=SESSION_BUSY、recommended_action=wait、detail.reason=human_line_in_flight；沿用 busy 的被動形狀（零 probe TX、不 suspend human、不更新 last_probe_at），不寫 command_human_arbitration META。"
+        "human_line_in_flight": "issue 364（BC-27）R7：human 行或半行（issue 264）在途時立即回 ok=false、error_code=SESSION_BUSY、classification=SESSION_BUSY、recommended_action=wait、detail.reason=human_line_in_flight；沿用 busy 的被動形狀（零 probe TX、不 suspend human、不更新 last_probe_at），不寫 command_human_arbitration META。"
       }
     },
     "session.unpin": {
