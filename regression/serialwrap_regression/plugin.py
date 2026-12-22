@@ -154,6 +154,9 @@ class Plugin(PluginBase):
         }
         if stage3_context is not None:
             self.run_meta["stage3_context"] = stage3_context
+            # T6-2 EN-3：記自己所在目錄，L2 adapter 核對它就是凍結樹。取模組檔的位置，不用可被覆寫的
+            # ``plugin_root`` 屬性；只在 Stage 3 執行（有 context）時寫，平常的報告逐欄不變。
+            self.run_meta["plugin_root"] = str(Path(__file__).resolve().parent)
         cases = core.filter_for_run(discovered, requested)
         return PreparedRun(
             cases=cases,

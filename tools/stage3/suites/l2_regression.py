@@ -7,8 +7,10 @@
 2. L23-2 執行前檢查與 L2-1 testbed 檢查（任何外部命令之前；模板的 ``endpoint`` 必須等於 ``m.endpoint``）；
 3. 寫 ``inst.root/testbed.yaml``（只覆寫 ``serialwrap_exe``），以 ``SW_STAGE3_TESTBED`` 傳給 plugin（L2-2）；
 4. 以子程序 env 的 PATH 解析 ``testpilot``，``run serialwrap_regression --case …``（L2-4）；
-5. 取 home 下新出現且唯一的 ``tp-*``，整個複製到 ``report_dir/testpilot`` 並核對 ``report.json`` 位元組（L2-3、L23-7）；
-6. 由副本報告建身分列並判定狀態（L23-4、L23-5、L23-8、L23-10）。
+5. 取 home 下新出現且唯一的 ``tp-*``，複製到 ``report_dir/testpilot`` 並核對 ``report.json`` 位元組（L2-3、L23-7）；
+   只複製一般檔與目錄，略過的項目記在 ``regression-run.json`` 的 ``omitted_entries``（T6-2 EN-4）；
+6. 報告的 ``meta.plugin_root`` 必須解析到凍結 repo 的 plugin 目錄（T6-2 EN-3），
+   再由副本報告建身分列並判定狀態（L23-4、L23-5、L23-8、L23-10）。
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import datetime
 import hashlib
 import os
 import shutil
+import stat
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -35,6 +38,9 @@ TESTBED_ENV = "SW_STAGE3_TESTBED"
 REPORT_SUBDIR = "testpilot"
 RUN_RECORD = "regression-run.json"
 PLUGIN = "serialwrap_regression"
+# EN-4：帳密檔永遠不複製進報告。
+CREDENTIALS_NAME = "creds.env"
+NOT_FROZEN_NOTE = "testpilot plugin is not the frozen tree"
 
 
 def _parse_yaml(data: bytes) -> Any:
@@ -96,6 +102,59 @@ def _tp_dirs(root: Path) -> set[str]:
         return {path.name for path in root.iterdir() if path.name.startswith("tp-") and path.is_dir()}
     except FileNotFoundError:
         return set()
+
+
+def _plugin_is_frozen(repo_root: Any, report: Mapping[str, Any]) -> bool:
+    """EN-3：plugin 自己記的目錄（``meta.plugin_root``）解析後必須就是凍結 repo 的 plugin 目錄。
+
+    缺值、不是絕對路徑或解析失敗都算不符（查不清楚一律不採用報告）。
+    """
+    meta = report.get("meta")
+    recorded = meta.get("plugin_root") if isinstance(meta, Mapping) else None
+    if not isinstance(recorded, str) or not os.path.isabs(recorded):
+        return False
+    try:
+        expected = (Path(repo_root) / "regression" / PLUGIN).resolve(strict=True)
+        return Path(recorded).resolve(strict=True) == expected
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _omitted_kind(path: str, name: str) -> str | None:
+    """EN-4：只複製一般檔與目錄。回傳要略過的種類，照常複製時回 None；``lstat`` 失敗照常拋出（走複製失敗）。"""
+    info = os.lstat(path)
+    mode = info.st_mode
+    if stat.S_ISLNK(mode):
+        return "symlink"
+    if getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1):
+        return "junction"
+    if stat.S_ISDIR(mode):
+        return None
+    if stat.S_ISREG(mode):
+        return "credentials" if name == CREDENTIALS_NAME else None
+    if stat.S_ISFIFO(mode):
+        return "fifo"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
+        return "device"
+    return "other"
+
+
+def _copy_report(source: Path, target: Path, omitted: list[dict[str, str]]) -> None:
+    """EN-4：複製報告目錄；略過的項目只記相對路徑與種類（不記連結目標與內容）。"""
+
+    def ignore(directory: str, names: list[str]) -> list[str]:
+        skipped: list[str] = []
+        for name in names:
+            path = os.path.join(directory, name)
+            kind = _omitted_kind(path, name)
+            if kind is not None:
+                omitted.append({"path": Path(path).relative_to(source).as_posix(), "kind": kind})
+                skipped.append(name)
+        return skipped
+
+    shutil.copytree(source, target, symlinks=True, ignore=ignore)
 
 
 def _utc_now() -> str:
@@ -257,20 +316,35 @@ def _collect(
     record["source_dir"] = str(source)
     target = report_dir / REPORT_SUBDIR
     source_report = source / "report.json"
-    if not source_report.is_file():
-        notes.append("testpilot report.json missing")
+    # EN-4：報告目錄本身與 report.json 都不得是連結（``is_file``／``copytree`` 會跟隨根目錄的連結）。
+    problem: str | None = None
+    if source.is_symlink():
+        problem = "testpilot report dir is not a regular directory"
+    else:
+        try:
+            if not stat.S_ISREG(os.lstat(source_report).st_mode):
+                problem = "testpilot report.json is not a regular file"
+        except OSError:
+            problem = "testpilot report.json missing"
+    if problem is not None:
+        notes.append(problem)
         if rc not in (None, 0):
             notes.append(f"testpilot rc={rc}")
         return "INFRA_ERROR"
+    # 先掛進紀錄再複製：複製到一半失敗時，已略過的項目仍寫進 regression-run.json。
+    omitted: list[dict[str, str]] = []
+    record["omitted_entries"] = omitted
     try:
         if target.exists():
             raise FileExistsError("report copy target already exists")
-        shutil.copytree(source, target, symlinks=True)
+        _copy_report(source, target, omitted)
         source_sha = hashlib.sha256(source_report.read_bytes()).hexdigest()
         copied_sha = common.file_sha256(target / "report.json")
     except (OSError, shutil.Error) as exc:
         notes.append(f"report copy failed: {exception_label(exc)}")
         return "INFRA_ERROR"
+    finally:
+        omitted.sort(key=lambda entry: entry["path"])
     record["report_sha256"] = source_sha
     if copied_sha != source_sha:
         notes.append("report copy differs from the engine output")
@@ -278,6 +352,12 @@ def _collect(
     report = common.read_report(target / "report.json")
     if report is None:
         notes.append("testpilot report.json is not a JSON object")
+        if rc not in (None, 0):
+            notes.append(f"testpilot rc={rc}")
+        return "INFRA_ERROR"
+    # EN-3：不是凍結樹的 plugin 產生的報告一律不採用；逾時的現存報告也一樣，因此放在逾時分支之前。
+    if not _plugin_is_frozen(m.repo_root, report):
+        notes.append(NOT_FROZEN_NOTE)
         if rc not in (None, 0):
             notes.append(f"testpilot rc={rc}")
         return "INFRA_ERROR"
