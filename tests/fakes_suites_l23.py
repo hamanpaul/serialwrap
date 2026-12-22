@@ -14,6 +14,12 @@
 - ``no_real_processes()``：在 ``run_side`` 期間把 ``subprocess`` 的啟動函式換成會丟 ``AssertionError`` 的替身，
   確保 adapter 只經注入的 ``run``／``spawn`` 呼叫外部命令（絕不執行真的 testpilot、realhw、systemctl）。
 
+D-PR1b（L2／L3 依處置表選案）另加：
+- ``freeze_disposition``：依假 repo 的分母鎖寫出合成處置檔，以單檔項目凍結進 ``m.tools``；
+- realhw 替身可依 ``--only`` 的案指定行為（``by_case``），可讓引擎啟動拋例外、寫出任意位元組的 ``report.json``；
+  每次呼叫另存 config 位元組與寫完當下的報告目錄快照，呼叫結束時觸發 ``after_call``。
+以上欄位的預設值都不改變既有測試的行為。
+
 本檔只寫合成資料，不啟動 daemon、testpilot、realhw、systemctl、schtasks 或 git。
 """
 
@@ -35,6 +41,7 @@ from unittest import mock
 
 import yaml
 
+import fakes_disposition as fd
 import fakes_suites as fs
 import stage3_fakes as fakes
 from stage3_fakes import sha256_file
@@ -249,6 +256,27 @@ def realhw_tier_ids(tier: str) -> list[str]:
     return [case.id for case in harness.select_cases(harness.REGISTRY, tiers=tiers, only=None, skip=[])]
 
 
+# ---------------------------------------------------------------- 處置表（D-PR1b）
+
+
+def freeze_disposition(m: Any, fields: Mapping[str, Mapping[str, Any]]) -> tuple[Any, str]:
+    """寫出合成處置檔並以單檔項目凍結進 ``m.tools``，回傳（新的 manifest, 處置檔 SHA256）。
+
+    以假 repo 的分母鎖產生全部三元組（``fakes_disposition.rows_for``）；``fields`` 為
+    ``{case_id: 欄位}``，只套在本出口、本平台的那一列。重複呼叫會改寫同一個檔，舊 manifest 隨之失效。
+    """
+    repo = Path(m.repo_root)
+    lock = json.loads((repo / "tests" / "acceptance" / "stage3_required_cases.lock.json").read_text(encoding="utf-8"))
+    rows = fd.rows_for(lock)
+    for case_id, values in fields.items():
+        rows = fd.replace_row(rows, m.exit_item_id, m.platform, case_id, **values)
+    data = fd.write(repo / fd.CONTRACT_REL, fd.document(rows))
+    digest = fd.sha256(data)
+    kept = tuple(item for item in m.tools if item.path != fd.CONTRACT_REL)
+    frozen = ab_manifest.FrozenFile(path=fd.CONTRACT_REL, sha256=digest)
+    return dataclasses.replace(m, tools=(*kept, frozen)), digest
+
+
 # ---------------------------------------------------------------- 引擎替身
 
 
@@ -269,6 +297,9 @@ class EngineBehavior:
     end_pid: int | None = None
     context: Mapping[str, Any] | None = None
     timed_out: bool = False
+    # 以下只影響 realhw 替身。
+    launch_error: BaseException | None = None
+    raw_report: str | None = None
 
 
 def _flag_value(argv: Sequence[str], flag: str) -> str | None:
@@ -294,6 +325,10 @@ class EngineFake:
         self.pids = dict(pids)
         self.behavior = EngineBehavior()
         self.by_side: dict[str, EngineBehavior] = {}
+        # realhw 逐案呼叫（``--only <id>``）時依案指定的行為；優先於 by_side。
+        self.by_case: dict[str, EngineBehavior] = {}
+        # 每次 realhw 呼叫結束（含啟動失敗）時以該次紀錄呼叫一次。
+        self.after_call: Callable[[dict[str, Any]], None] | None = None
         self.invocations: list[dict[str, Any]] = []
         self.report_paths: list[Path] = []
         self._seq = 0
@@ -306,7 +341,14 @@ class EngineFake:
         self.by_side[side] = dataclasses.replace(current, **values)
         return self.by_side[side]
 
-    def behavior_for(self, side: str | None) -> EngineBehavior:
+    def set_case(self, case_id: str, **values: Any) -> EngineBehavior:
+        """``--only <case_id>`` 那一次 realhw 呼叫改用的行為（以預設行為為底）。"""
+        self.by_case[case_id] = dataclasses.replace(self.by_case.get(case_id, self.behavior), **values)
+        return self.by_case[case_id]
+
+    def behavior_for(self, side: str | None, only: str | None = None) -> EngineBehavior:
+        if only is not None and only in self.by_case:
+            return self.by_case[only]
         return self.by_side.get(side or "", self.behavior)
 
     # -- TestPilot
@@ -345,14 +387,29 @@ class EngineFake:
 
     def realhw(self, argv: list[str], env: Mapping[str, str], *, bytes_output: bool) -> CmdResult:
         side = env.get("SW_STAGE3_SIDE")
-        behavior = self.behavior_for(side)
         config = _flag_value(argv, "--config")
         tier = _flag_value(argv, "--tier")
         only = _flag_value(argv, "--only")
         report_dir = _flag_value(argv, "--report-dir")
+        behavior = self.behavior_for(side, only)
         record: dict[str, Any] = {"engine": "realhw", "argv": list(argv), "side": side, "config": config,
-                                  "tier": tier, "only": only, "report_dir": report_dir}
+                                  "tier": tier, "only": only, "report_dir": report_dir,
+                                  "config_bytes": None, "files": {}}
+        if config is not None and Path(config).is_file():
+            record["config_bytes"] = Path(config).read_bytes()
         self.invocations.append(record)
+        try:
+            return self._realhw_result(behavior, record, env, bytes_output=bytes_output)
+        finally:
+            if self.after_call is not None:
+                self.after_call(record)
+
+    def _realhw_result(self, behavior: EngineBehavior, record: dict[str, Any], env: Mapping[str, str],
+                       *, bytes_output: bool) -> CmdResult:
+        config, tier, only = record["config"], record["tier"], record["only"]
+        report_dir = record["report_dir"]
+        if behavior.launch_error is not None:
+            raise behavior.launch_error
         if behavior.timed_out:
             return _cmd(-9, bytes_output=bytes_output, timed_out=True)
         if config is None or report_dir is None:
@@ -364,7 +421,13 @@ class EngineFake:
         if behavior.results_override is not None:
             report["results"] = copy_doc(behavior.results_override)
         if behavior.write_report:
-            self._write_report(Path(report_dir), report)
+            directory = Path(report_dir)
+            self._write_report(directory, report)
+            if behavior.raw_report is not None:
+                (directory / "report.json").write_text(behavior.raw_report, encoding="utf-8", newline="\n")
+            # 寫完當下的快照：adapter 可能直接指定最終保存位置，事後讀檔無法證明「未被改寫」。
+            record["files"] = {path.relative_to(directory).as_posix(): path.read_bytes()
+                               for path in sorted(directory.rglob("*")) if path.is_file()}
         if behavior.rc is not None:
             rc = behavior.rc
         else:
@@ -696,6 +759,7 @@ __all__ = [
     "copy_doc",
     "destructive_cases",
     "example_testbed_keys",
+    "freeze_disposition",
     "l23_manifest",
     "live_record",
     "no_real_processes",
