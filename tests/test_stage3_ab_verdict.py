@@ -2510,43 +2510,22 @@ def test_r5_02_intact_incomplete_verdict_keeps_suite_infra_mapping(layer: str):
 def test_na_does_not_make_baseline_invalid(tmp_path: Path):
     # NA-11：A 側 suite 狀態只由實際執行的案彙總，NA 案不算未執行或失敗；A 的 suite 為 PASS（NA 已排除）、
     # B 為 PASS 時，combine 為 PASS，不是 BASELINE_INVALID／INFRA。
-    # 走真的 diff_l15＋NA 紀錄（不手造 diff）：現行比較器把 NA 紀錄當成缺檔的 run，會判 INFRA，本列因而在沒有實作時失敗。
-    import yaml
+    # 走真的 diff_l15＋NA 紀錄（不手造 diff）。D-PR1：處置改由 repo 處置表表達（l15_case_scope 已遷移），
+    # NA 紀錄為 v2；原本不在鎖內的替身控制案改用處置表中的 FULL 案（DP-2：required 必須落在該出口的處置子集）。
+    import importlib
 
+    import fakes_disposition as fd
+
+    mod = importlib.import_module("tools.stage3.disposition")
+    table = mod.load_disposition(fd.CONTRACT_PATH, lock=fd.load_lock())
     a_side_case = "p7-invariants-login-bytes-not-interleaved-with-agent-or-human"
-    plain_case = "n1b1a-na-baseline-plain"
-    rules = yaml.safe_load(RULES_PATH.read_bytes())
-    rules["l15_case_scope"] = {
-        "decision_ref": "rulings/s3.md 2026-12-11「5B-2 實測後的四項擁有者裁決」",
-        "verdict_only": [
-            "p7-latency-noise-login-with-delay-and-noise",
-            "s24-flash-baud-mirror",
-            "s24-flash-holder-gone",
-            "s24-flash-silent-unbridged",
-            "s24-flash-sync-replay",
-            "s24-xfer-abort-on-release",
-            "s24-xfer-session-gates",
-        ],
-        "not_applicable": {
-            "a_side": [
-                a_side_case,
-                "p7-invariants-release-during-login-waits-for-handle-close",
-                "p7-selftest-recover-recover-force-on-ready-runs-keys-first",
-                "p7-selftest-recover-recover-force-timeout-attached",
-                "p7-selftest-recover-selftest-classifications",
-                "sc30-quiet-mid-login-aborts",
-                "sc28-console-backend-env",
-                "sc31-console-stale-context-rust",
-            ],
-            "both_sides": ["p7-invariants-evidence-insufficient-is-not-pass"],
-        },
-    }
-    rules_path = tmp_path / "rules.yaml"
-    rules_path.write_bytes(yaml.safe_dump(rules, allow_unicode=True, sort_keys=False).encode("utf-8"))
-    scope_sha = fakes_ab_diff.l15_case_scope_sha256(rules["l15_case_scope"])
+    plain_case = "p7-login-creds-fixed-then-attach-ready"
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", a_side_case)]) == fd.NA_A
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", plain_case)]) == fd.FULL
     call = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
-    fakes_ab_diff.write_not_applicable_run(a_dir, a_side_case, list_name="a_side", scope_sha256=scope_sha)
+    fd.write_na_run_v2(a_dir, a_side_case, runner="contract-blackbox", disposition=fd.NA_A,
+                       disposition_sha256=table.sha256)
     fakes_ab_diff.write_run(a_dir, plain_case, side="a", runner="contract-blackbox", calls=[call])
     for case_id in (a_side_case, plain_case):
         fakes_ab_diff.write_run(b_dir, case_id, side="b", runner="contract-blackbox", calls=[call])
@@ -2557,9 +2536,802 @@ def test_na_does_not_make_baseline_invalid(tmp_path: Path):
         registered={},
         case_changes={},
         required_case_ids={a_side_case, plain_case},
-        rules_path=rules_path,
+        rules_path=RULES_PATH,
+        disposition=table,
+        exit_id=fd.LINUX_L15,
+        platform="linux",
     )
     verdict, reason_code, notes = ab_verdict.combine("l1.5", a_status="PASS", b_status="PASS", diff=diff, registered={})
 
     assert diff["a_cases"] == {plain_case: "PASS"}
     assert (verdict, reason_code) == ("PASS", None), notes
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR1：出口層級計分與分段組合（機制設計 r4 DP-4、DP-11、EL-5、EL-6）
+#
+# 判定器新增 ``assemble_exit(exit_id, platform, *, disposition, segments, l1_results=None, external_evidence=None)``：
+# 依處置表逐列計分（DP-4）並組合各地點的分段（EL-6），回傳 ``{"verdict", "rows", "notes"}``；``rows`` 逐列列出
+# 該出口分母的每個三元組（``case_id``、``disposition``、``status``、``resolved``）。分段的比較輸出依處置表合成
+# （``fakes_disposition.segment``）。被測 loader 在函式內延遲 import，使紅燈為各測試自己的失敗。
+
+import importlib as _importlib
+
+import fakes_disposition as fd
+
+_DPR1_BB = "p7-login-creds-fixed-then-attach-ready"
+_DPR1_SC30 = "sc30-quiet-mid-login-aborts"
+_DPR1_EXTERNAL = "sm-04-device-unplug"
+
+
+def _dpr1_table(tmp_path: Path, overrides: dict | None = None) -> Any:
+    mod = _importlib.import_module("tools.stage3.disposition")
+    lock = fd.load_lock()
+    rows = fd.rows_for(lock)
+    for triple, fields in (overrides or {}).items():
+        rows = fd.replace_row(rows, *triple, **fields)
+    path = tmp_path / "disposition.yaml"
+    fd.write(path, fd.document(rows))
+    return mod.load_disposition(path, lock=lock)
+
+
+def _assemble(table: Any, exit_id: str, platform: str, segments: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+    result = ab_verdict.assemble_exit(exit_id, platform, disposition=table, segments=segments, **kwargs)
+    expected = sorted(fd.exit_rows(table, exit_id, platform))
+    assert sorted(row["case_id"] for row in result["rows"]) == expected, "出口報告必須逐列列出分母（不縮）"
+    return result
+
+
+def _exit_row(result: dict[str, Any], case_id: str) -> dict[str, Any]:
+    rows = [row for row in result["rows"] if row["case_id"] == case_id]
+    assert len(rows) == 1, case_id
+    return rows[0]
+
+
+def _notes_with(result: dict[str, Any], prefix: str) -> list[str]:
+    return [str(note) for note in result["notes"] if str(note).startswith(prefix)]
+
+
+def _linux(table: Any, **kwargs: Any) -> dict[str, Any]:
+    kwargs.setdefault("l1_results", [fd.l1_ok()])
+    segments = kwargs.pop("segments", None) or fd.segments_for(table, fd.LINUX_L15, "linux")
+    return _assemble(table, fd.LINUX_L15, "linux", segments, **kwargs)
+
+
+def _windows(table: Any, **kwargs: Any) -> dict[str, Any]:
+    segments = kwargs.pop("segments", None) or fd.segments_for(table, fd.WINDOWS_L15, "windows")
+    return _assemble(table, fd.WINDOWS_L15, "windows", segments, **kwargs)
+
+
+def test_na_both_unresolved_alt_is_incomplete(tmp_path):
+    """T-12（DP-4）：NA_BOTH 的 ``l1_set`` 證據缺 → 該列 ``na_unresolved``，出口 INCOMPLETE，不是 PASS。
+
+    證據只在同一候選（B release manifest 的 ``git_revision``）上 PASS 才算：缺、別的 commit、FAIL 都不解決。
+    正向前提：同一候選的 L1 集合 PASS 時該列解決、出口 PASS。
+    """
+    table = _dpr1_table(tmp_path)
+    wal = fd.WAL_CASE
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", wal)]) == fd.NA_BOTH
+
+    resolved = _linux(table)
+    assert resolved["verdict"] == ab_verdict.PASS, resolved["notes"]
+    assert _exit_row(resolved, wal)["resolved"] is True
+
+    for label, evidence in {
+        "missing": [],
+        "other_commit": [fd.l1_ok(revision=fd.OTHER_REVISION)],
+        "failed": [fd.l1_results(sets={fd.WAL_L1_REF: "FAIL"})],
+    }.items():
+        result = _linux(table, l1_results=evidence)
+        row = _exit_row(result, wal)
+        assert row["status"] == "na_unresolved", (label, row)
+        assert row["resolved"] is False, label
+        assert result["verdict"] == ab_verdict.INCOMPLETE, (label, result["notes"])
+
+
+def _external_table(tmp_path: Path, mode: str) -> Any:
+    target = (fd.WINDOWS_L15, "windows", _DPR1_EXTERNAL)
+    return _dpr1_table(tmp_path, {target: fd.external_fields(mode=mode, location="bench-windows")})
+
+
+def _external_evidence(result: str = "PASS", location: str = "bench-windows") -> dict[str, Any]:
+    return {_DPR1_EXTERNAL: {
+        "execution_location": location,
+        "bundle_sha256": fd.B_MANIFEST_SHA256,
+        "result": result,
+        "executor": "owner-bench",
+    }}
+
+
+def test_external_pre_release_blocks_pass(tmp_path):
+    """T-13（DP-4）：EXTERNAL ``pre_release`` 尚無外部證據 → 出口 INCOMPLETE；證據入帳後該列解決、出口 PASS。"""
+    table = _external_table(tmp_path, "pre_release")
+    pending = _windows(table)
+    assert pending["verdict"] == ab_verdict.INCOMPLETE, pending["notes"]
+    assert _exit_row(pending, _DPR1_EXTERNAL)["resolved"] is False
+
+    entered = _windows(table, external_evidence=_external_evidence())
+    assert entered["verdict"] == ab_verdict.PASS, entered["notes"]
+    assert _exit_row(entered, _DPR1_EXTERNAL)["resolved"] is True
+
+
+def test_external_post_release_reported_never_pass(tmp_path):
+    """T-14（DP-4、OD-125）：EXTERNAL ``post_release`` 列一律 ``EXTERNAL_PENDING``，任何情況都不是 PASS。
+
+    各參數只核對列狀態；出口 verdict 依擁有者 2026-12-21 裁決的情況表，由
+    ``test_external_post_release_evidence_outcomes`` 逐列釘住（``none``／``passed`` 的出口 PASS 即該表的
+    ``no_evidence``／``valid_pass``，``failed`` 的出口 FAIL 即 ``valid_fail``）。
+    """
+    table = _external_table(tmp_path, "post_release")
+    for label, evidence in {
+        "none": None,
+        "passed": _external_evidence("PASS"),
+        "failed": _external_evidence("FAIL"),
+    }.items():
+        result = _windows(table, external_evidence=evidence)
+        row = _exit_row(result, _DPR1_EXTERNAL)
+        assert row["status"] == "EXTERNAL_PENDING", (label, row)
+        assert row["status"] != ab_verdict.PASS, label
+
+
+def test_external_post_release_fail_evidence_fails_exit(tmp_path):
+    """編排者裁定（2026-12-21 第 2 點）：EXTERNAL ``post_release`` 出現有效的 FAIL 證據（地點與 bundle SHA 都相符）時，
+    出口判 FAIL（事故不能因延後收證而消失，fail closed）；該列仍為 ``EXTERNAL_PENDING``、原因碼為 ``None``。
+
+    對照：同一列的證據為 PASS 時出口 PASS（不以此列為條件）。
+    """
+    table = _external_table(tmp_path, "post_release")
+    failed = _windows(table, external_evidence=_external_evidence("FAIL"))
+    assert (failed["verdict"], failed["reason_code"]) == (ab_verdict.FAIL, None), failed["notes"]
+    assert _exit_row(failed, _DPR1_EXTERNAL)["status"] == "EXTERNAL_PENDING"
+    assert any("external post_release evidence FAIL" in str(note) for note in failed["notes"]), failed["notes"]
+
+    passed = _windows(table, external_evidence=_external_evidence("PASS"))
+    assert passed["verdict"] == ab_verdict.PASS, passed["notes"]
+
+
+def test_na_a_b_side_skip_does_not_resolve_row(tmp_path):
+    """T-16（DP-10）：NA_A 列 B 側 SKIP（任何原因，含與處置列 ``reason`` 相同的原因）或 ERROR → 該列不解決，出口 INCOMPLETE。
+
+    沒有「登記的 SKIP 原因」豁免。合成比較輸出刻意保持 integrity 為 true，證明判定來自逐列計分而不是只看完整性。
+    正向前提：B 側 PASS 時該列解決、出口 PASS。
+    """
+    table = _dpr1_table(tmp_path)
+    triple = (fd.LINUX_L15, "linux", _DPR1_SC30)
+    assert fd.code_of(table.rows[triple]) == fd.NA_A
+    registered_reason = fd.field(table.rows[triple], "reason")
+
+    resolved = _linux(table)
+    assert resolved["verdict"] == ab_verdict.PASS, resolved["notes"]
+    assert _exit_row(resolved, _DPR1_SC30)["resolved"] is True
+
+    for label, verdict, reason in (
+        ("registered-reason-skip", "SKIP", registered_reason),
+        ("other-skip", "SKIP", "pytest skip: capability missing"),
+        ("error", "ERROR", "collection error"),
+    ):
+        segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+        local = next(item for item in segments if item["execution_location"] == fd.DEFAULT_LOCATION)
+        local["diff"]["b_cases"][_DPR1_SC30] = verdict
+        local["diff"]["b_case_reasons"] = {_DPR1_SC30: reason}
+        result = _linux(table, segments=segments)
+        assert _exit_row(result, _DPR1_SC30)["resolved"] is False, label
+        assert result["verdict"] == ab_verdict.INCOMPLETE, (label, result["notes"])
+
+
+@pytest.mark.parametrize("evidence", ["not_in_set", "skipped", "other_commit", "passed"])
+def test_a02_extra_node_requires_pass_on_candidate(tmp_path, evidence):
+    """T-40（DP-11）：A-02 多出的節點須在同一候選的 L1 結果中 PASS 才解決該列。
+
+    不在 L1 結果／同一候選 SKIP／只在別的 commit PASS → 該列不解決，記 ``a02 coverage unproven: <node>``、出口 INCOMPLETE；
+    同一候選 PASS → 通過。以 #45 的真實多出節點登記在處置列 ``a02_extra_nodes``。
+    """
+    node = fd.ROLLBACK_EXTRA_NODE
+    triple = (fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)
+    table = _dpr1_table(tmp_path, {triple: {"a02_extra_nodes": [node]}})
+    l1 = {
+        "not_in_set": [fd.l1_ok()],
+        "skipped": [fd.l1_ok({node: "SKIP"})],
+        "other_commit": [fd.l1_ok(), fd.l1_results(revision=fd.OTHER_REVISION, nodes={node: "PASS"})],
+        "passed": [fd.l1_ok({node: "PASS"})],
+    }[evidence]
+    result = _linux(table, l1_results=l1)
+    row = _exit_row(result, fd.ROLLBACK_CASE)
+    note = f"a02 coverage unproven: {node}"
+    if evidence == "passed":
+        assert row["resolved"] is True
+        assert result["verdict"] == ab_verdict.PASS, result["notes"]
+        assert not any(note in str(item) for item in result["notes"])
+    else:
+        assert row["resolved"] is False
+        assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+        assert any(note in str(item) for item in result["notes"]), result["notes"]
+
+
+def test_external_location_mismatch_unresolved(tmp_path):
+    """T-45（EL-5）：處置登記隔離容器（#45：EL-2），報告記本機 → 該列不解決、出口不為 PASS。
+
+    錯誤形狀：#45 的 B 側結果出現在本機（EL-1）那一段。正向前提：B 側結果在 EL-2 那一段時該列解決、出口 PASS。
+    另涵蓋 EXTERNAL 列：外部證據記錄的執行地點與處置表登記的不符 → 該列不解決。
+    """
+    table = _dpr1_table(tmp_path)
+    assert fd.row_location(table.rows[(fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)]) == "EL-2"
+
+    resolved = _linux(table)
+    assert resolved["verdict"] == ab_verdict.PASS, resolved["notes"]
+    assert _exit_row(resolved, fd.ROLLBACK_CASE)["resolved"] is True
+
+    local_only = [fd.segment(table, fd.LINUX_L15, "linux", fd.DEFAULT_LOCATION,
+                             overrides={("b", fd.ROLLBACK_CASE): "PASS"})]
+    result = _linux(table, segments=local_only)
+    assert _exit_row(result, fd.ROLLBACK_CASE)["resolved"] is False
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+
+    # EXTERNAL 列：外部證據記錄的地點與處置表登記的不符 → 該列不解決；相符則解決（另見 T-13）。
+    external = _external_table(tmp_path / "external", "pre_release")
+    matched = _windows(external, external_evidence=_external_evidence(location="bench-windows"))
+    assert _exit_row(matched, _DPR1_EXTERNAL)["resolved"] is True
+    assert matched["verdict"] == ab_verdict.PASS, matched["notes"]
+    mismatched = _windows(external, external_evidence=_external_evidence(location=fd.DEFAULT_LOCATION))
+    assert _exit_row(mismatched, _DPR1_EXTERNAL)["resolved"] is False
+    assert mismatched["verdict"] == ab_verdict.INCOMPLETE, mismatched["notes"]
+
+
+def _assert_comparator_segments(tmp_path: Path, table: Any) -> None:
+    """EL-6 的比較端（T-51 ``ok``）：真實 ``diff_l15`` 以 ``execution_location`` 只比本段的（列, 側）。
+
+    本機段：A 側有 #45 的 v2 NA 紀錄，兩側都有 FULL 控制案，B 側沒有 #45；EL-2 段：只有 B 側的 #45 run
+    （``daemon=source_commit_build``，附相符的 ``source-build.json``）。兩段都不得把屬於另一段的（列, 側）
+    當成缺證據或違規；``not_in_segment``（與本次 required 取交集）恰為另一段負責的（列, 側）。
+    """
+    plain = {"argv": ["serialwrap", "session", "list"], "rc": 0, "response": {"ok": True, "sessions": []}}
+    required = {_DPR1_BB, fd.ROLLBACK_CASE}
+    local_a, local_b = tmp_path / "el1" / "a", tmp_path / "el1" / "b"
+    fd.write_na_run_v2(local_a, fd.ROLLBACK_CASE, runner="contract-blackbox", disposition=fd.NA_A,
+                       disposition_sha256=table.sha256)
+    fakes_ab_diff.write_run(local_a, _DPR1_BB, side="a", runner="contract-blackbox", calls=[plain])
+    fakes_ab_diff.write_run(local_b, _DPR1_BB, side="b", runner="contract-blackbox", calls=[plain])
+    iso_a, iso_b = tmp_path / "el2" / "a", tmp_path / "el2" / "b"
+    iso_a.mkdir(parents=True)
+    run = fakes_ab_diff.write_run(iso_b, fd.ROLLBACK_CASE, side="b", runner="contract-blackbox", calls=[plain])
+    revision = json.loads((run / "source" / "release-manifest.json").read_text(encoding="utf-8"))["git_revision"]
+    fd.write_source_build(run, revision)
+
+    expected_elsewhere = {
+        "EL-1": {"a": set(), "b": {fd.ROLLBACK_CASE}},
+        "EL-2": {"a": {_DPR1_BB, fd.ROLLBACK_CASE}, "b": {_DPR1_BB}},
+    }
+    for location, (a_dir, b_dir) in {"EL-1": (local_a, local_b), "EL-2": (iso_a, iso_b)}.items():
+        diff = diff_l15(a_dir, b_dir, registered={}, case_changes={}, required_case_ids=required,
+                        rules_path=RULES_PATH, disposition=table, exit_id=fd.LINUX_L15, platform="linux",
+                        execution_location=location)
+        assert diff["integrity"] == {"a": True, "b": True}, (location, diff["integrity_problems"])
+        for side in ("a", "b"):
+            assert set(diff["not_in_segment"][side]) & required == expected_elsewhere[location][side], (location, side)
+        if location == "EL-1":
+            assert diff["not_applicable"] == {"a": {fd.ROLLBACK_CASE: fd.NA_A}, "b": {}}
+            assert diff["a_cases"] == {_DPR1_BB: "PASS"} and diff["b_cases"] == {_DPR1_BB: "PASS"}
+        else:
+            assert diff["not_applicable"] == {"a": {}, "b": {}}
+            assert diff["a_cases"] == {} and diff["b_cases"] == {fd.ROLLBACK_CASE: "PASS"}
+
+
+@pytest.mark.parametrize("defect", [
+    "ok", "duplicate_side_row", "missing_side_row", "candidate_mismatch", "disposition_sha_mismatch",
+    "location_mismatch",
+])
+def test_exit_assembled_from_location_segments(tmp_path, defect):
+    """T-51（EL-6）：Linux L1.5 分成本機段（EL-1）與隔離容器段（EL-2，#45 的 B 側）。
+
+    正常 → 組合成功、出口 PASS；某（列, 側）兩段都有／兩段都沒有／兩段 B manifest SHA 不同／``disposition_sha256``
+    不同／EL-2 段記錄的地點是本機 → 出口 INCOMPLETE，記 ``segment assembly: <原因>``。
+    ``ok`` 另核對：只送單一段（缺另一段）不得算出 PASS；出口 verdict 只由組合後的全部分段決定；
+    比較端（真實 ``diff_l15``）依 ``execution_location`` 只比本段的列，另一段負責的（列, 側）列在 ``not_in_segment``。
+    ``candidate_mismatch`` 另核對同一條件的 A 配對包 manifest SHA 與 ``m.tools`` 樹雜湊。
+    """
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    assert [item["execution_location"] for item in segments] == ["EL-1", "EL-2"]
+    local, isolated = segments
+    assert isolated["diff"]["b_cases"] == {fd.ROLLBACK_CASE: "PASS"}
+    assert local["diff"]["not_applicable"]["a"][fd.ROLLBACK_CASE] == fd.NA_A
+
+    if defect == "ok":
+        result = _linux(table, segments=segments)
+        assert result["verdict"] == ab_verdict.PASS, result["notes"]
+        assert _notes_with(result, "segment assembly: ") == []
+        for single in ([local], [isolated]):
+            partial = _linux(table, segments=single)
+            assert partial["verdict"] == ab_verdict.INCOMPLETE, partial["notes"]
+            assert _notes_with(partial, "segment assembly: "), partial["notes"]
+        _assert_comparator_segments(tmp_path, table)
+        return
+
+    variants: list[list[dict[str, Any]]] = []
+    expect_case = None
+    if defect == "duplicate_side_row":
+        variants.append([local, fd.segment(table, fd.LINUX_L15, "linux", "EL-2",
+                                           overrides={("b", _DPR1_BB): "PASS"})])
+        expect_case = _DPR1_BB
+    elif defect == "missing_side_row":
+        variants.append([fd.segment(table, fd.LINUX_L15, "linux", fd.DEFAULT_LOCATION,
+                                    overrides={("b", _DPR1_SC30): None}), isolated])
+        expect_case = _DPR1_SC30
+    elif defect == "candidate_mismatch":
+        for key in ("b_release_manifest_sha256", "a_pair_manifest_sha256", "tools_sha256"):
+            variants.append([local, {**isolated, key: "c" * 64}])
+    elif defect == "disposition_sha_mismatch":
+        variants.append([local, {**isolated, "disposition_sha256": "d" * 64}])
+    else:
+        variants.append([local, {**isolated, "execution_location": fd.DEFAULT_LOCATION}])
+    for number, variant in enumerate(variants):
+        result = _linux(table, segments=variant)
+        assert result["verdict"] == ab_verdict.INCOMPLETE, (number, result["notes"])
+        notes = _notes_with(result, "segment assembly: ")
+        assert notes, (number, result["notes"])
+        if expect_case is not None:
+            assert any(expect_case in note for note in notes), notes
+
+
+@pytest.mark.parametrize("key", [
+    "b_release_manifest_sha256", "a_pair_manifest_sha256", "tools_sha256", "disposition_sha256", "b_git_revision",
+])
+@pytest.mark.parametrize("bad", [["c" * 64], {"x": 1}], ids=["list", "dict"])
+def test_segment_identity_unhashable_marks_incomplete(tmp_path, key, bad):
+    """T-51（EL-6）延伸：段報告的身分欄位是 list／dict 這類不可雜湊的畸形值時，不得拋 ``TypeError``。
+
+    必須照組合契約把出口記成 INCOMPLETE，並留下 ``segment assembly: `` 開頭的原因；只動其中一段的一個欄位，
+    另一段保持正常。
+    """
+    table = _dpr1_table(tmp_path)
+    local, isolated = fd.segments_for(table, fd.LINUX_L15, "linux")
+    result = _linux(table, segments=[local, {**isolated, key: bad}])
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    notes = _notes_with(result, "segment assembly: ")
+    assert any(key in note for note in notes), result["notes"]
+
+
+@pytest.mark.parametrize("scenario", ["pass_becomes_infra", "fail_keeps_priority", "no_pending_pass"])
+def test_combine_single_segment_cannot_decide_exit(scenario):
+    """EL-6（Stage 3 機制設計 r4）：單段比較輸出有「不屬本段」的（列, 側）時，``combine`` 不判出口 PASS
+    （改 ``INFRA_ERROR``，note 以 ``segment assembly:`` 開頭並列出不屬本段的列）；FAIL 優先序不變（已確認的
+    B 側產品 FAIL 仍為 FAIL，不被降成 INFRA）；沒有不屬本段的列時照舊 PASS。
+
+    待組合不是比較器錯誤（astra 第 1 輪 STAGE3-dab2638-1）：原因碼為 ``HARNESS_CASE_SET_INCOMPLETE``
+    （本段只涵蓋出口的部分案例，出口 verdict 由 ``assemble_exit`` 組合全部分段後算出）。"""
+    pending = {"a": [], "b": ["s24-upd-rollback-cross-stage"]}
+    if scenario == "pass_becomes_infra":
+        diff = _empty_diff(not_in_segment=pending)
+        verdict, code, notes = ab_verdict.combine("l1.5", a_status="PASS", b_status="PASS", diff=diff,
+                                                  registered={})
+        assert (verdict, code) == ("INFRA_ERROR", "HARNESS_CASE_SET_INCOMPLETE")
+        assert code != "HARNESS_COMPARATOR_ERROR"
+        assert any(note.startswith("segment assembly: ") and "s24-upd-rollback-cross-stage" in note
+                   for note in notes), notes
+    elif scenario == "fail_keeps_priority":
+        diff = _empty_diff(not_in_segment=pending, ok=False, product_failures=[_failure()])
+        verdict, _code, notes = ab_verdict.combine("l1.5", a_status="PASS", b_status="FAIL", diff=diff,
+                                                   registered={})
+        assert verdict == "FAIL", notes
+    else:
+        diff = _empty_diff(not_in_segment={"a": [], "b": []})
+        assert ab_verdict.combine("l1.5", a_status="PASS", b_status="PASS", diff=diff, registered={})[:2] == (
+            "PASS", None)
+
+
+def _local_segment(segments: list[dict[str, Any]]) -> dict[str, Any]:
+    return next(item for item in segments if item["execution_location"] == fd.DEFAULT_LOCATION)
+
+
+def _segment_combine(segment: dict[str, Any]) -> tuple[str, str | None]:
+    """單段比較輸出去掉「不屬本段」清單後的 ``combine`` 判表結果（組合器對各段的判定基準）。"""
+    view = {key: value for key, value in segment["diff"].items() if key != "not_in_segment"}
+    verdict, reason_code, _notes = ab_verdict.combine(
+        "l1.5", a_status=segment["a_status"], b_status=segment["b_status"], diff=view, registered={},
+    )
+    return verdict, reason_code
+
+
+def _source_row(side: str, case_id: str, reason: str) -> dict[str, str]:
+    return {
+        "side": side,
+        "case": case_id,
+        "source_ref": f"{case_id}/contract-blackbox/1/source/l1-results.json#results[0]",
+        "reason": reason,
+    }
+
+
+def test_assembled_unverified_b_fail_is_not_exit_fail(tmp_path):
+    """EL-6／DP-4（astra 第 1 輪 STAGE3-dab2638-2）：出口 FAIL 只能來自已核實的失敗來源。
+
+    本機段 FULL 案的 B 側逐案 verdict 是 FAIL，但來源核對失敗：``integrity.b`` 為 false、``product_failures`` 為空、
+    失敗只列在 ``unverified_failures``。``combine`` 對該段判 INFRA；組合後的出口必須保留同一個 INFRA（判定與原因碼），
+    不得從逐案 verdict 字串另造 FAIL；該列不解決、狀態不是 FAIL。
+    """
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": [f"failure source not verified: {_DPR1_BB}"]}
+    diff["unverified_failures"] = [_source_row("b", _DPR1_BB, "failure source not verified")]
+    local["b_status"] = "FAIL"
+    expected = _segment_combine(local)
+    assert expected[0] == ab_verdict.INFRA_ERROR, expected
+
+    result = _linux(table, segments=segments)
+    assert (result["verdict"], result["reason_code"]) == expected, result["notes"]
+    row = _exit_row(result, _DPR1_BB)
+    assert row["status"] != ab_verdict.FAIL and row["resolved"] is False, row
+
+
+def test_assembled_verified_b_fail_with_integrity_problem_is_fail(tmp_path):
+    """EL-6／DP-4（astra 第 1 輪 STAGE3-dab2638-2 的正向對照）：已核實的 B 側產品 FAIL 與完整性問題並存時，
+    ``combine`` 的 FAIL 優先序不變，組合後的出口仍是 FAIL，該列狀態為 FAIL（真 FAIL 不被降成 INFRA）。"""
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": ["artifact identity mismatch: artifacts.cli.sha256"]}
+    diff["product_failures"] = [_source_row("b", _DPR1_BB, "verified product failure")]
+    local["b_status"] = "FAIL"
+    assert _segment_combine(local)[0] == ab_verdict.FAIL
+
+    result = _linux(table, segments=segments)
+    assert result["verdict"] == ab_verdict.FAIL, result["notes"]
+    assert _exit_row(result, _DPR1_BB)["status"] == ab_verdict.FAIL
+
+
+def test_assembled_a_side_fail_is_baseline_invalid_not_fail(tmp_path):
+    """EL-6／DP-4：FULL 列 A 側 FAIL、B 側 PASS 是基線無效，不是產品失敗。``combine`` 對該段判 BASELINE_INVALID；
+    組合後的出口必須是同一個判定，不得因 A 側的逐案 FAIL 判出口 FAIL；該列不解決、狀態不是 FAIL。"""
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    diff["a_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["baseline_failures"] = [_source_row("a", _DPR1_BB, "baseline failure")]
+    local["a_status"] = "FAIL"
+    expected = _segment_combine(local)
+    assert expected[0] == ab_verdict.BASELINE_INVALID, expected
+
+    result = _linux(table, segments=segments)
+    assert (result["verdict"], result["reason_code"]) == expected, result["notes"]
+    row = _exit_row(result, _DPR1_BB)
+    assert row["status"] != ab_verdict.FAIL and row["resolved"] is False, row
+
+
+# ---- D-PR1 第 4 輪：assemble_exit 的選填段輸入 ``run_status``（編排者 2026-12-21 裁定第 1 點：保留並補情況表）
+
+_RUN_STATUS_CODE = "HARNESS_CASE_SET_INCOMPLETE"
+_RUN_STATUS_OTHER_CODE = "HARNESS_RELEASE_UNCONFIRMED"
+_RUN_STATUS_ABSENT = object()
+
+
+def _unverified_b_fail(local: dict[str, Any]) -> None:
+    """本機段 FULL 案 B 側逐案 FAIL、來源未核實（同 ``test_assembled_unverified_b_fail_is_not_exit_fail``）：該段判 INFRA。"""
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": [f"failure source not verified: {_DPR1_BB}"]}
+    diff["unverified_failures"] = [_source_row("b", _DPR1_BB, "failure source not verified")]
+    local["b_status"] = "FAIL"
+
+
+def _verified_b_fail(local: dict[str, Any]) -> None:
+    """本機段 FULL 案 B 側已核實的產品 FAIL（同 ``test_assembled_verified_b_fail_with_integrity_problem_is_fail``）：該段判 FAIL。"""
+    diff = local["diff"]
+    diff["b_cases"][_DPR1_BB] = "FAIL"
+    diff["ok"] = False
+    diff["integrity"] = {"a": True, "b": False}
+    diff["integrity_problems"] = {"a": [], "b": ["artifact identity mismatch: artifacts.cli.sha256"]}
+    diff["product_failures"] = [_source_row("b", _DPR1_BB, "verified product failure")]
+    local["b_status"] = "FAIL"
+
+
+@pytest.mark.parametrize("case", [
+    "absent", "none_value", "infra_over_pass", "aborted_over_pass", "pass_does_not_override",
+    "lighter_does_not_override", "same_level_takes_runner_reason", "invalid_not_mapping", "invalid_verdict",
+    "invalid_reason_type",
+])
+def test_assemble_exit_segment_run_status(tmp_path, case):
+    """編排者 2026-12-21 裁定第 1 點：``run_status`` 為該段 runner 在比較之外的判定，與該段 combine 結果依
+    ``FAIL > BASELINE_INVALID > INFRA_ERROR > ABORTED > PASS`` 取較嚴重者（同級取 runner 的原因碼）；只會讓該段
+    更嚴重，不會轉為 PASS。形狀不合（不是映射、verdict 不在優先序內、reason_code 不是字串或 None）→ 段組合問題，
+    出口不是 PASS。沿用 T-51 的分段建構（``fd.segments_for``），只改本機段。
+    """
+    table = _dpr1_table(tmp_path)
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    if case in ("pass_does_not_override", "same_level_takes_runner_reason"):
+        _unverified_b_fail(local)
+    elif case == "lighter_does_not_override":
+        _verified_b_fail(local)
+    compared = _segment_combine(local)
+    run_status = {
+        "absent": _RUN_STATUS_ABSENT,
+        "none_value": None,
+        "infra_over_pass": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": _RUN_STATUS_CODE},
+        "aborted_over_pass": {"verdict": ab_verdict.ABORTED, "reason_code": None},
+        "pass_does_not_override": {"verdict": ab_verdict.PASS, "reason_code": None},
+        "lighter_does_not_override": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": _RUN_STATUS_CODE},
+        "same_level_takes_runner_reason": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": _RUN_STATUS_OTHER_CODE},
+        "invalid_not_mapping": "INFRA_ERROR",
+        "invalid_verdict": {"verdict": "BOGUS", "reason_code": None},
+        "invalid_reason_type": {"verdict": ab_verdict.INFRA_ERROR, "reason_code": 3},
+    }[case]
+    if run_status is not _RUN_STATUS_ABSENT:
+        local["run_status"] = run_status
+
+    from tools.stage3.reason_codes import load_reason_codes
+
+    registry = load_reason_codes()
+    assert _RUN_STATUS_CODE in registry and _RUN_STATUS_OTHER_CODE in registry
+
+    result = _linux(table, segments=segments)
+    notes = [str(note) for note in result["notes"]]
+    run_notes = [note for note in notes if "segment run verdict: " in note]
+    invalid_notes = [note for note in notes if "segment run status invalid" in note]
+    if case in ("absent", "none_value", "infra_over_pass", "aborted_over_pass"):
+        assert compared == (ab_verdict.PASS, None), compared
+    if case in ("absent", "none_value"):
+        assert (result["verdict"], result["reason_code"]) == (ab_verdict.PASS, None), notes
+        assert run_notes == [] and invalid_notes == [], notes
+    elif case == "infra_over_pass":
+        assert (result["verdict"], result["reason_code"]) == (ab_verdict.INFRA_ERROR, _RUN_STATUS_CODE), notes
+        assert any(f"segment run verdict: INFRA_ERROR {_RUN_STATUS_CODE}" in note for note in notes), notes
+    elif case == "aborted_over_pass":
+        assert result["verdict"] == ab_verdict.ABORTED, notes
+        assert any("segment run verdict: ABORTED None" in note for note in notes), notes
+    elif case == "pass_does_not_override":
+        assert compared[0] in (ab_verdict.INFRA_ERROR, ab_verdict.BASELINE_INVALID), compared
+        assert (result["verdict"], result["reason_code"]) == compared, notes
+        assert run_notes == [] and invalid_notes == [], notes
+    elif case == "lighter_does_not_override":
+        assert compared[0] == ab_verdict.FAIL, compared
+        assert result["verdict"] == ab_verdict.FAIL, notes
+        assert run_notes == [] and invalid_notes == [], notes
+    elif case == "same_level_takes_runner_reason":
+        assert compared[0] == ab_verdict.INFRA_ERROR and compared[1] != _RUN_STATUS_OTHER_CODE, compared
+        assert (result["verdict"], result["reason_code"]) == (ab_verdict.INFRA_ERROR, _RUN_STATUS_OTHER_CODE), notes
+        assert any(f"segment run verdict: INFRA_ERROR {_RUN_STATUS_OTHER_CODE}" in note for note in notes), notes
+    else:
+        assert result["verdict"] != ab_verdict.PASS, notes
+        assert result["verdict"] == ab_verdict.INCOMPLETE, notes
+        assert any("segment run status invalid" in note for note in invalid_notes), notes
+
+
+# ---- D-PR1 第 4 輪：出口組合的 fail-closed 補強（s3 rulings 2026-12-21「D-PR1 出口組合的 fail-closed 補強」）
+
+_POST_FAIL = "external post_release evidence FAIL"
+_POST_LOCATION = "external post_release evidence location mismatch"
+_POST_INVALID = "external post_release evidence invalid"
+_POST_PREFIX = "external post_release evidence"
+
+
+def _post_release_evidence(variant: str) -> Any:
+    """擁有者 2026-12-21 裁決情況表各列的外部證據（``None``＝無證據）。"""
+    if variant == "no_evidence":
+        return None
+    if variant == "not_mapping":
+        return "FAIL"
+    result = "PASS" if variant in ("valid_pass", "location_mismatch_pass", "bundle_mismatch_pass", "bundle_not_hex") \
+        else "FAIL"
+    evidence = dict(_external_evidence(result)[_DPR1_EXTERNAL])
+    if variant.startswith("location_mismatch"):
+        evidence["execution_location"] = fd.DEFAULT_LOCATION
+    elif variant.startswith("bundle_mismatch"):
+        evidence["bundle_sha256"] = "c" * 64
+    elif variant == "extra_key":
+        evidence["executed_at"] = "2026-12-21T00:00:00+00:00"
+    elif variant == "missing_key":
+        del evidence["executor"]
+    elif variant == "executor_blank":
+        evidence["executor"] = "  "
+    elif variant == "result_lowercase":
+        evidence["result"] = "fail"
+    elif variant == "result_none":
+        evidence["result"] = None
+    elif variant == "bundle_not_hex":
+        evidence["bundle_sha256"] = "x" * 64
+    return evidence
+
+
+_POST_RELEASE_TABLE = [
+    ("no_evidence", "PASS", None),
+    ("valid_pass", "PASS", None),
+    ("valid_fail", "FAIL", _POST_FAIL),
+    ("location_mismatch_fail", "INCOMPLETE", _POST_LOCATION),
+    ("location_mismatch_pass", "PASS", _POST_LOCATION),
+    ("bundle_mismatch_fail", "INCOMPLETE", _POST_INVALID),
+    ("bundle_mismatch_pass", "INCOMPLETE", _POST_INVALID),
+    ("extra_key", "INCOMPLETE", _POST_INVALID),
+    ("missing_key", "INCOMPLETE", _POST_INVALID),
+    ("executor_blank", "INCOMPLETE", _POST_INVALID),
+    ("result_lowercase", "INCOMPLETE", _POST_INVALID),
+    ("result_none", "INCOMPLETE", _POST_INVALID),
+    ("bundle_not_hex", "INCOMPLETE", _POST_INVALID),
+    ("not_mapping", "INCOMPLETE", _POST_INVALID),
+]
+
+
+@pytest.mark.parametrize(("variant", "exit_verdict", "note"), [
+    pytest.param(variant, exit_verdict, note, id=variant) for variant, exit_verdict, note in _POST_RELEASE_TABLE
+])
+def test_external_post_release_evidence_outcomes(tmp_path, variant, exit_verdict, note):
+    """擁有者 2026-12-21 裁決（補充 DP-4／T-14／OD-125）：EXTERNAL ``post_release`` 外部證據的出口結果。
+
+    - 地點與 bundle 都相符的有效 FAIL → 出口 FAIL；
+    - 地點不符、bundle 不符、格式不合的 FAIL，或任何格式不合的證據 → 出口 INCOMPLETE，並留 note；
+    - 地點不符的 PASS → 只留 note，不擋出口；無證據、有效且地點相符的 PASS → 不擋出口；
+    - 任何情況下該列都是 ``EXTERNAL_PENDING``、永不 PASS。其餘列皆解決。
+    「有效」：鍵集合恰為四鍵、``result`` 為 PASS／FAIL、``executor`` 非空白、``bundle_sha256`` 為 64 碼小寫 hex
+    且等於 B release manifest SHA。
+    """
+    table = _external_table(tmp_path, "post_release")
+    evidence = _post_release_evidence(variant)
+    result = _windows(table, external_evidence=None if evidence is None else {_DPR1_EXTERNAL: evidence})
+    row = _exit_row(result, _DPR1_EXTERNAL)
+    assert row["status"] == "EXTERNAL_PENDING", row
+    assert row["status"] != ab_verdict.PASS
+    others = [item for item in result["rows"] if item["case_id"] != _DPR1_EXTERNAL]
+    assert others and all(item["resolved"] for item in others), [item for item in others if not item["resolved"]]
+    assert result["verdict"] == exit_verdict, result["notes"]
+    if exit_verdict == ab_verdict.FAIL:
+        assert result["reason_code"] is None
+    if exit_verdict == ab_verdict.INCOMPLETE:
+        assert any(str(item).startswith("unresolved rows: ") and _DPR1_EXTERNAL in str(item)
+                   for item in result["notes"]), result["notes"]
+    post_notes = _notes_with(result, _POST_PREFIX)
+    if note is None:
+        assert post_notes == [], result["notes"]
+    else:
+        assert post_notes and all(item.startswith(note) for item in post_notes), result["notes"]
+        assert all(_DPR1_EXTERNAL in item for item in post_notes), post_notes
+
+
+@pytest.mark.parametrize("key", ["unknown_case", "non_external_case"])
+def test_external_evidence_unknown_case_is_incomplete(tmp_path, key):
+    """編排者 2026-12-21 裁定第 8 點：``external_evidence`` 的鍵不在本出口的 EXTERNAL 列集合內（不在分母的案、或該案
+    在本出口不是 EXTERNAL）→ ``segment assembly: external evidence for non-EXTERNAL case: <case>``，出口 INCOMPLETE。
+
+    正向前提：同一出口只帶 EXTERNAL 列自己的有效證據時出口 PASS。
+    """
+    table = _external_table(tmp_path, "pre_release")
+    rows = fd.exit_rows(table, fd.WINDOWS_L15, "windows")
+    case_id = "no-such-case-in-exit" if key == "unknown_case" else fd.WAL_CASE
+    if key == "unknown_case":
+        assert case_id not in rows
+    else:
+        assert fd.code_of(rows[case_id]) != fd.EXTERNAL
+    baseline = _windows(table, external_evidence=_external_evidence())
+    assert baseline["verdict"] == ab_verdict.PASS, baseline["notes"]
+
+    evidence = {**_external_evidence(), case_id: dict(_external_evidence()[_DPR1_EXTERNAL])}
+    result = _windows(table, external_evidence=evidence)
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert f"segment assembly: external evidence for non-EXTERNAL case: {case_id}" in result["notes"], result["notes"]
+
+
+@pytest.mark.parametrize("defect", ["mismatch", "missing"])
+def test_segment_diff_location_must_match(tmp_path, defect):
+    """編排者 2026-12-21 裁定第 4 點（EL-6）：每段 ``diff`` 自帶的 ``execution_location`` 必須等於外層 segment 宣告的
+    地點；不相等或缺漏 → ``segment assembly: comparison output execution_location differs: <地點>``，出口 INCOMPLETE。"""
+    table = _dpr1_table(tmp_path)
+    assert _linux(table)["verdict"] == ab_verdict.PASS
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    assert local["diff"]["execution_location"] == fd.DEFAULT_LOCATION
+    if defect == "mismatch":
+        local["diff"]["execution_location"] = "EL-2"
+    else:
+        del local["diff"]["execution_location"]
+    result = _linux(table, segments=segments)
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert f"segment assembly: comparison output execution_location differs: {fd.DEFAULT_LOCATION}" \
+        in result["notes"], result["notes"]
+
+
+@pytest.mark.parametrize("defect", [
+    "exit_mismatch", "platform_mismatch", "missing_exit", "verdict_only_extra", "verdict_only_missing",
+    "na_not_granted",
+])
+def test_segment_diff_exit_and_exceptions_must_match(tmp_path, defect):
+    """編排者 2026-12-21 裁定第 7 點（DP-4／DP-7）：每段 ``diff`` 的 ``exit_item_id``、``platform`` 必須與本出口相同；
+    ``verdict_only_cases`` 必須恰等於處置表在本（出口, 平台）該段地點的 VERDICT_ONLY 案集合；``not_applicable`` 的
+    每一案必須是處置表在本出口授予 NA 的案。不符或缺漏 → 段組合問題，出口 INCOMPLETE。"""
+    table = _dpr1_table(tmp_path)
+    assert _linux(table)["verdict"] == ab_verdict.PASS
+    segments = fd.segments_for(table, fd.LINUX_L15, "linux")
+    local = _local_segment(segments)
+    diff = local["diff"]
+    vo_here = sorted(case_id for case_id, row in fd.exit_rows(table, fd.LINUX_L15, "linux").items()
+                     if fd.code_of(row) == fd.VERDICT_ONLY and fd.row_location(row) == fd.DEFAULT_LOCATION)
+    assert vo_here and diff["verdict_only_cases"] == vo_here
+    assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", _DPR1_BB)]) == fd.FULL
+    vo_note = f"segment assembly: comparison output verdict_only_cases differ from the disposition table: " \
+              f"{fd.DEFAULT_LOCATION}"
+    expected = {
+        "exit_mismatch": f"segment assembly: comparison output exit_item_id differs: {fd.DEFAULT_LOCATION}",
+        "platform_mismatch": f"segment assembly: comparison output platform differs: {fd.DEFAULT_LOCATION}",
+        "missing_exit": f"segment assembly: comparison output exit_item_id differs: {fd.DEFAULT_LOCATION}",
+        "verdict_only_extra": vo_note,
+        "verdict_only_missing": vo_note,
+        "na_not_granted": f"segment assembly: not-applicable record does not match disposition: a {_DPR1_BB}",
+    }[defect]
+    if defect == "exit_mismatch":
+        diff["exit_item_id"] = fd.WINDOWS_L15
+    elif defect == "platform_mismatch":
+        diff["platform"] = "windows"
+    elif defect == "missing_exit":
+        del diff["exit_item_id"]
+    elif defect == "verdict_only_extra":
+        diff["verdict_only_cases"] = sorted([*vo_here, _DPR1_BB])
+    elif defect == "verdict_only_missing":
+        diff["verdict_only_cases"] = vo_here[1:]
+    else:
+        # FULL 案在 A 側改記 NA（A 側逐案結果拿掉）：處置表沒有在本出口授予它 NA。
+        del diff["a_cases"][_DPR1_BB]
+        diff["not_applicable"]["a"][_DPR1_BB] = fd.NA_A
+    result = _linux(table, segments=segments)
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert expected in result["notes"], result["notes"]
+
+
+def test_a02_unproven_blocks_even_on_post_release(tmp_path):
+    """編排者 2026-12-21 裁定第 5 點（DP-11）：``a02_extra_nodes`` 未證明時一律擋出口（INCOMPLETE），
+    EXTERNAL ``post_release`` 列也一樣，與外部證據的「不擋」無關。
+
+    現行處置檔沒有帶 ``a02_extra_nodes`` 的 EXTERNAL 列，以合成處置列建構。正向前提：同一候選、同一平台的 L1 結果中
+    該節點 PASS → 出口 PASS。
+    """
+    node = fd.ROLLBACK_EXTRA_NODE
+    target = (fd.WINDOWS_L15, "windows", _DPR1_EXTERNAL)
+    table = _dpr1_table(tmp_path, {target: {
+        **fd.external_fields(mode="post_release", location="bench-windows"), "a02_extra_nodes": [node],
+    }})
+    assert fd.field(table.rows[target], "a02_extra_nodes") == (node,)
+
+    proven = _windows(table, l1_results=[fd.l1_results(platform="windows", nodes={node: "PASS"})])
+    assert proven["verdict"] == ab_verdict.PASS, proven["notes"]
+    assert not any(f"a02 coverage unproven: {node}" in str(item) for item in proven["notes"])
+
+    result = _windows(table)
+    row = _exit_row(result, _DPR1_EXTERNAL)
+    assert row["status"] == "EXTERNAL_PENDING", row
+    assert row["resolved"] is False
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert f"a02 coverage unproven: {node}" in result["notes"], result["notes"]
+    assert any(str(item).startswith("unresolved rows: ") and _DPR1_EXTERNAL in str(item)
+               for item in result["notes"]), result["notes"]
+
+
+@pytest.mark.parametrize("platform", ["same_platform", "other_platform", "missing_platform"])
+def test_l1_results_filtered_by_platform(tmp_path, platform):
+    """編排者 2026-12-21 裁定第 6 點（DP-7／S-K）：``l1_results`` 每項必須帶 ``platform`` 且等於本出口平台才採；
+    缺 ``platform``、平台不同 → 不採（＝該證據不存在），依賴它的 NA_BOTH 列與 a02 節點不解決、出口 INCOMPLETE。"""
+    node = fd.ROLLBACK_EXTRA_NODE
+    triple = (fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)
+    table = _dpr1_table(tmp_path, {triple: {"a02_extra_nodes": [node]}})
+    item = fd.l1_ok({node: "PASS"}, platform="windows" if platform == "other_platform" else "linux")
+    if platform == "missing_platform":
+        del item["platform"]
+    result = _linux(table, l1_results=[item])
+    wal = _exit_row(result, fd.WAL_CASE)
+    rollback = _exit_row(result, fd.ROLLBACK_CASE)
+    if platform == "same_platform":
+        assert result["verdict"] == ab_verdict.PASS, result["notes"]
+        assert wal["status"] == "na_resolved" and rollback["resolved"] is True
+        return
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    assert wal["status"] == "na_unresolved" and wal["resolved"] is False, wal
+    assert rollback["resolved"] is False, rollback
+    assert f"a02 coverage unproven: {node}" in result["notes"], result["notes"]
+    assert any(str(note).startswith(f"na_both alternative coverage unproven: {fd.WAL_CASE}")
+               for note in result["notes"]), result["notes"]

@@ -1680,7 +1680,7 @@ def _compare_round(
                            manifest, repo_root=root)
     if not ok:
         return _round_error_result(progress, state, None)
-    required_case_ids, _cases = required
+    required_case_ids, cases_by_id = required
     changes_path = _input_path(root, manifest.allowed_differences.path)
     ok, registered, _ = call("round.load_registered", "load_registered", ab_verdict.load_registered_changes,
                              changes_path)
@@ -1697,11 +1697,14 @@ def _compare_round(
         progress.diff = value = ab_diff.diff_l15(*args, **kwargs)
         return value
 
+    # Stage 3 D-PR1（機制設計 r4 DP-1、DP-6、DP-7）：處置只取自 m.tools 凍結的處置檔，由比較器在 round.diff_l15
+    # 依賴內經唯一 loader 讀出（runner 不直接呼叫 disposition 模組）；沒有凍結時比較器不授予任何 NA／VERDICT_ONLY 例外。
     ok, diff, _ = call("round.diff_l15", "diff_l15", compare_l15,
                        a_side.report_dir, b_side.report_dir,
                        registered=registered, case_changes=case_change_map,
                        required_case_ids=required_case_ids,
-                       rules_path=root / "contracts" / "ab_normalization.yaml")
+                       rules_path=root / "contracts" / "ab_normalization.yaml",
+                       frozen_manifest=manifest, frozen_cases=cases_by_id)
     if not ok:
         return _round_error_result(progress, state, None)
     progress.diff = diff
@@ -2505,6 +2508,9 @@ def _build_report(
         "run_id": manifest.run_id,
         "layer": manifest.layer,
         "platform": manifest.platform,
+        # EL-6（Stage 3 機制設計 r4）：本段的出口與宣告的執行地點（缺值即 EL-1），供後續的出口組合核對（讀段報告由 T14B 負責）。
+        "exit_item_id": manifest.exit_item_id,
+        "execution_location": manifest.execution_location,
         "stage": manifest.stage,
         "contract_revision": manifest.contract_revision,
         "case_list_sha256": manifest.case_list.sha256,
@@ -2583,6 +2589,8 @@ def _side_report(manifest: AbManifest, result: SideResult, trees: dict[str, str]
         "daemon_exe": daemon_exe,
         "daemon_sha256": daemon_sha256,
         "bundle_version": manifest_doc.get("bundle_version"),
+        # EL-6：各段候選必須相同（B 候選 commit），組合器以此核對並綁定同一候選的 L1 結果。
+        "git_revision": manifest_doc.get("git_revision"),
         "daemon_status_version": daemon_status_version,
         "suite": suite_doc,
         "identity_violations": list(result.identity_violations),

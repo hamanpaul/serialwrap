@@ -1499,3 +1499,91 @@ def test_adapter_reports_follow_t7b_observation_contract(tmp_path: Path):
     wrong.functest.set(PLAIN, side="B", artifact_overrides={"cli": {"sha256": "0" * 64}})
     result = diff(wrong)
     assert result["integrity"]["b"] is False
+
+
+# ---------------------------------------------------------------- Stage 3 D-PR1：處置在選案之前生效（機制設計 r4 DP-10、§3 T-15）
+#
+# adapter 依凍結在 ``m.tools`` 的處置檔（``contracts/stage3_case_disposition.yaml``，單檔項目）呼叫
+# ``execution_plan``：不交給引擎的（側, 案）不呼叫引擎、不選 pytest 節點或 func-test 情境、不起任何子行程，
+# 改寫 v2 NA 紀錄。spy 為替身 runner 的全部子行程紀錄與引擎替身的呼叫紀錄。
+
+import fakes_disposition as fd
+
+_DPR1_SCENARIOS = {
+    "na_a_a_side": (fd.NA_A, {"a"}),
+    "na_both_both": (fd.NA_BOTH, {"a", "b"}),
+    "external_both": (fd.EXTERNAL, {"a", "b"}),
+}
+
+
+def _dpr1_adapter_env(tmp_path: Path, runner_kind: str, code: str) -> dict[str, Any]:
+    """假 repo＋manifest（目標案＋一個 FULL 控制案），處置檔寫進假 repo 並以單檔項目凍結進 ``m.tools``。"""
+    repo = tmp_path / "repo"
+    if runner_kind == "blackbox":
+        import fakes_suites_blackbox as fb
+
+        target, control = fb.PLAIN_BB, fb.SECOND_BB
+        _, m = fb.blackbox_manifest(repo, case_ids=[target, control])
+        runner, engine, _functest = fb.combined_runner(repo)
+        engine_runner = "contract-blackbox"
+        tokens = {target, fb.source_ref_of(target, repo)}
+    else:
+        target, control = fs.PLAIN_CASE, fs.REBOOT_CASE
+        _, m = fs.l15_manifest(repo, case_ids=[target, control])
+        engine = fs.FunctestFake(repo)
+        runner = fs.SuitesRunner(engine)
+        engine_runner = "bridge"
+        tokens = {target}
+    lock = json.loads((repo / "tests" / "acceptance" / "stage3_required_cases.lock.json").read_text(encoding="utf-8"))
+    fields = fd.FIELDS_BY_CODE[code]()
+    rows = fd.replace_row(fd.rows_for(lock), fd.LINUX_L15, "linux", target, **fields)
+    data = fd.write(repo / fd.CONTRACT_REL, fd.document(rows))
+    m = dataclasses.replace(m, tools=(*m.tools, ab_manifest.FrozenFile(path=fd.CONTRACT_REL, sha256=fd.sha256(data))))
+    assert m.exit_item_id == fd.LINUX_L15 and set(m.case_ids) == {target, control}
+    return {"m": m, "runner": runner, "engine": engine, "target": target, "control": control,
+            "engine_runner": engine_runner, "tokens": tokens, "sha256": fd.sha256(data)}
+
+
+def _dpr1_mentions(call: dict[str, Any], tokens: set[str]) -> bool:
+    text = json.dumps({"argv": call.get("argv"), "env": call.get("env")}, ensure_ascii=False, default=str)
+    return any(token in text for token in tokens)
+
+
+@pytest.mark.parametrize("scenario", list(_DPR1_SCENARIOS))
+@pytest.mark.parametrize("runner_kind", ["blackbox", "bridge"])
+def test_adapter_skips_engine_per_disposition(tmp_path, runner_kind, scenario):
+    """T-15（DP-10）：處置規定不跑的（側, 案）引擎呼叫 0 次、不選節點或情境、不起子行程（不啟動 daemon），
+    各寫一筆 v2 NA 紀錄（run 目錄只有該檔）；NA_A 的 B 側照常交給引擎；FULL 控制案兩側各呼叫一次。
+
+    L1.5 adapter 沒有能力 preflight，「preflight 能力需求不含 NA 案」在本層無從觀測（屬 L2／L3，D-PR1b）。
+    """
+    code, na_sides = _DPR1_SCENARIOS[scenario]
+    env = _dpr1_adapter_env(tmp_path, runner_kind, code)
+    m, runner, engine = env["m"], env["runner"], env["engine"]
+    target, control = env["target"], env["control"]
+    suites = _suites()
+    for side in m.sides:
+        inst = fs.make_instance(m, side, round=1, base_dir=tmp_path / "out")
+        result = suites.run_side(m, side, inst, run=runner, spawn=runner.spawn, now=lambda: NOW,
+                                 probe=fs.RecordingProbe())
+        key = "a" if side.role == "baseline" else "b"
+        assert result.status == "PASS", (key, result.notes)
+        invoked = [item["case"] for item in engine.invocations if item["side"] == side.label]
+        assert invoked.count(control) == 1, (key, invoked)
+        mentions = [call for call in runner.calls
+                    if (call.get("side") or (call.get("env") or {}).get("SW_STAGE3_SIDE")) == side.label
+                    and _dpr1_mentions(call, env["tokens"])]
+        record_dir = inst.report_dir / target / env["engine_runner"] / "1"
+        if key in na_sides:
+            assert target not in invoked, (key, invoked)
+            assert mentions == [], (key, mentions)
+            assert sorted(path.name for path in (inst.report_dir / target).iterdir()) == [env["engine_runner"]]
+            assert sorted(path.name for path in record_dir.parent.iterdir()) == ["1"]
+            assert sorted(path.name for path in record_dir.iterdir()) == ["runner-observation.json"]
+            assert json.loads((record_dir / "runner-observation.json").read_text(encoding="utf-8")) == fd.na_record_v2(
+                target, runner=env["engine_runner"], disposition=code, disposition_sha256=env["sha256"])
+        else:
+            assert invoked.count(target) == 1, (key, invoked)
+            record = json.loads((record_dir / "runner-observation.json").read_text(encoding="utf-8")) if (
+                record_dir / "runner-observation.json").is_file() else {}
+            assert record.get("verdict") != fd.NA_VERDICT, (key, record)
