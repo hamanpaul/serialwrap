@@ -20,6 +20,7 @@ use sw_proto::config_types::{ProfileTemplate, SessionProfile};
 use sw_proto::pycompat::clean_text;
 use sw_proto::pyre::{PyFlags, PyRegex, compile, escape};
 
+use crate::login_wait::{LoginMatch, LoginMatchRule, LoginStep, PromptJudge};
 use crate::session_auth::{AuthResolution, SessionAuth, credentials_declared_but_unresolved};
 use crate::tx_writer::{FenceReject, OpId, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{RunCancel, RxShared, SecretEchoGuard, WaitOutcome};
@@ -632,33 +633,98 @@ fn classify_login_secret_tx_failure(report: &TxReport) -> TxFail {
     }
 }
 
-/// `bridge.wait_for_regex(pattern, timeout_s)`：regex 先編譯（失敗 → `Raised`），再以整個 RX 視窗等待。
-fn wait_regex(io: &LoginIo, pattern: &str, timeout: Duration) -> Step<bool> {
-    wait_regex_from(io, pattern, None, timeout)
+/// `bridge.wait_for_regex(pattern, timeout_s)`：regex 先編譯（失敗 → `Raised`），再以整個 RX 視窗等待；只比目前視窗。
+///
+/// READY 的 nonce 與 console unlock 流程（OD-121 D6 a）用這個等待。nonce 不需要補評估發布邊界：它沒有錨點，任一中間
+/// 狀態命中時，目前視窗必然也命中。
+fn wait_regex(io: &LoginIo, name: &'static str, pattern: &str, timeout: Duration) -> Step<bool> {
+    wait_regex_from(io, name, pattern, None, timeout)
 }
 
 fn wait_regex_from(
     io: &LoginIo,
+    name: &'static str,
     pattern: &str,
     from: Option<u64>,
     timeout: Duration,
 ) -> Step<bool> {
     let re = compile_or_raise(pattern)?;
     // issue 356（BC-26）：登入流程的等待先比清理後文字再比原文。
-    match io
+    let outcome = io
         .rx
-        .wait_for_regex_cleaned_first_cancellable(&re, from, timeout, io.clock, io.cancel)
-    {
-        WaitOutcome::Matched => Ok(true),
-        WaitOutcome::TimedOut => Ok(false),
-        WaitOutcome::Cancelled => Err(LoginOutcome::Aborted(LoginAbort::Cancelled)),
+        .wait_for_regex_cleaned_first_cancellable(&re, from, timeout, io.clock, io.cancel);
+    let rule = (outcome == WaitOutcome::Matched).then_some(LoginMatchRule::Window);
+    finish_wait(io, name, outcome, rule, false)
+}
+
+/// 記下等待結果（OD-121 D7 b）並轉成步驟結果。
+fn finish_wait(
+    io: &LoginIo,
+    step: &'static str,
+    outcome: WaitOutcome,
+    rule: Option<LoginMatchRule>,
+    publications_lost: bool,
+) -> Step<bool> {
+    if outcome == WaitOutcome::Cancelled {
+        return Err(LoginOutcome::Aborted(LoginAbort::Cancelled));
     }
+    io.rx.note_login_match(LoginMatch {
+        step,
+        rule,
+        publications_lost,
+    });
+    Ok(outcome == WaitOutcome::Matched)
+}
+
+/// issue 361：登入流程的一個 prompt／login／password 等待。
+struct StepWait<'a> {
+    name: &'static str,
+    pattern: &'a str,
+    /// 目前視窗比對的起點（BC-26，不變）；`None` 為最近一次清空之後的整段視窗。
+    from: Option<u64>,
+    /// 本步邊界（R361-0）；`None` 只比目前視窗（console unlock 流程）。
+    step: Option<LoginStep<'a>>,
+}
+
+/// 目前視窗（BC-26）之外，再逐一評估本步邊界之後每次 RX 發布結束時的視窗狀態（R361-1，BC-31）。
+fn wait_step(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool> {
+    let timeout = secs(p.template.timeout_s);
+    let Some(step) = wait.step else {
+        return wait_regex_from(io, wait.name, wait.pattern, wait.from, timeout);
+    };
+    let re = compile_or_raise(wait.pattern)?;
+    let judge = PromptJudge::new(&re, step, &p.template.bootloader_prompts);
+    let mut rule = None;
+    let mut publications_lost = false;
+    let outcome = io.rx.wait_login_window_cancellable(
+        wait.from,
+        step.boundary,
+        timeout,
+        io.clock,
+        io.cancel,
+        &mut |window| {
+            publications_lost |= window.publications_lost;
+            rule = judge.judge(window);
+            rule.is_some()
+        },
+    );
+    finish_wait(io, wait.name, outcome, rule, publications_lost)
 }
 
 fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<bool> {
     io.rx.clear();
+    let step = LoginStep::begin(io.rx, "");
     send_command(io, "")?;
-    wait_regex(io, &p.template.prompt_regex, secs(p.template.timeout_s))
+    wait_step(
+        io,
+        p,
+        StepWait {
+            name: "probe_prompt",
+            pattern: &p.template.prompt_regex,
+            from: None,
+            step: Some(step),
+        },
+    )
 }
 
 fn classify_non_ready_state(io: &LoginIo, p: &SessionProfile) -> &'static str {
@@ -681,12 +747,21 @@ fn finalize_ready(
 ) -> Step<Option<String>> {
     let t = &p.template;
     let timeout = secs(t.timeout_s);
+    // OD-121 D6 a：console unlock 流程不納入 issue 361 的規則。
+    let unlock = declared(&t.console_unlock_env);
     if !t.post_login_cmd.is_empty() {
         if tail_requires_login(io, p) {
             return Ok(Some("LOGIN_REQUIRED".into()));
         }
+        let step = (!unlock).then(|| LoginStep::begin(io.rx, &t.post_login_cmd));
         send_command(io, &t.post_login_cmd)?;
-        if !wait_regex(io, &t.prompt_regex, timeout)? {
+        let wait = StepWait {
+            name: "post_login_prompt",
+            pattern: &t.prompt_regex,
+            from: None,
+            step,
+        };
+        if !wait_step(io, p, wait)? {
             if tail_requires_login(io, p) {
                 return Ok(Some("LOGIN_REQUIRED".into()));
             }
@@ -695,7 +770,6 @@ fn finalize_ready(
     }
     let nonce = (io.nonce)();
     let probe = t.ready_probe.replace("${nonce}", &nonce);
-    let unlock = declared(&t.console_unlock_env);
     if unlock {
         // 隱藏 lock 的舊 prompt 與 terminal echo 都不能作為解鎖證據。
         io.rx.clear();
@@ -708,20 +782,27 @@ fn finalize_ready(
             current
         }
     };
-    let before_probe_offset = io.rx.snapshot_len();
+    let ready_step = LoginStep::begin(io.rx, &probe);
+    let before_probe_offset = ready_step.boundary;
     send_command(io, &probe)?;
     let nonce_pattern = if unlock && t.ready_probe == DEFAULT_READY_PROBE {
         format!("(?m)^__READY__{}\\r?$", escape(&nonce))
     } else {
         nonce.clone()
     };
-    if !wait_regex(io, &nonce_pattern, timeout)? {
+    if !wait_regex(io, "ready_nonce", &nonce_pattern, timeout)? {
         if tail_requires_login(io, p) {
             return Ok(Some("LOGIN_REQUIRED".into()));
         }
         return Ok(Some("READY_NONCE_TIMEOUT".into()));
     }
-    if !wait_regex(io, &t.prompt_regex, timeout)? {
+    let wait = StepWait {
+        name: "ready_prompt",
+        pattern: &t.prompt_regex,
+        from: None,
+        step: (!unlock).then_some(ready_step),
+    };
+    if !wait_step(io, p, wait)? {
         return Ok(Some("READY_PROMPT_TIMEOUT".into()));
     }
     let prompt = compile_or_raise(&t.prompt_regex)?;
@@ -781,31 +862,60 @@ fn maybe_login(
     env: &dyn SysEnv,
 ) -> Step<(bool, Option<String>, Option<String>)> {
     let t = &p.template;
-    let timeout = secs(t.timeout_s);
     let (user, _unreachable_err) = resolve_login_user(p, auth, env);
     if user.is_none() && !declared(&t.pass_env) {
         return Ok((false, None, None));
     }
-    if !wait_regex(io, &t.login_regex, timeout)? {
+    let wait = StepWait {
+        name: "login",
+        pattern: &t.login_regex,
+        from: None,
+        // 緊接在前沒有本步的 TX：邊界為等待開始時的位置（R361-0）。
+        step: Some(LoginStep::begin(io.rx, "")),
+    };
+    if !wait_step(io, p, wait)? {
         return Ok((false, Some("LOGIN_PROMPT_TIMEOUT".into()), None));
     }
     let Some(user) = user else {
         return Ok((false, Some("LOGIN_USER_REQUIRED".into()), None));
     };
+    let user_step = LoginStep::begin(io.rx, &user);
     send_command(io, &user)?;
     let timeout_code = prompt_timeout_error(&t.platform);
-    if wait_regex(io, &t.password_regex, timeout)? {
+    let wait = StepWait {
+        name: "password",
+        pattern: &t.password_regex,
+        from: None,
+        // R361-0：同 login，邊界為等待開始時的位置。
+        step: Some(LoginStep::begin(io.rx, &user)),
+    };
+    if wait_step(io, p, wait)? {
         let password = match resolve_login_password(p, auth, env) {
             Ok(password) => password,
             Err(code) => return Ok((false, Some(code.into()), None)),
         };
+        let step = LoginStep::begin(io.rx, "");
         let guard = send_secret(io, &password)?;
-        let ok = wait_regex_from(io, &t.prompt_regex, Some(guard.start_from()), timeout)?;
+        let from = guard.start_from();
+        let wait = StepWait {
+            name: "password_prompt",
+            pattern: &t.prompt_regex,
+            from: Some(from),
+            step: Some(step.at(from)),
+        };
+        let ok = wait_step(io, p, wait)?;
         let observed_prompt = ok.then(|| io.rx.tail(RX_TAIL_CHARS));
         io.rx.clear();
         return Ok((ok, (!ok).then(|| timeout_code.into()), observed_prompt));
     }
-    let ok = wait_regex(io, &t.prompt_regex, timeout)?;
+    // 沒有密碼提示：本步的 TX 就是帳號。
+    let wait = StepWait {
+        name: "user_prompt",
+        pattern: &t.prompt_regex,
+        from: None,
+        step: Some(user_step),
+    };
+    let ok = wait_step(io, p, wait)?;
     let observed_prompt = ok.then(|| io.rx.tail(RX_TAIL_CHARS));
     Ok((ok, (!ok).then(|| timeout_code.into()), observed_prompt))
 }
@@ -890,7 +1000,12 @@ fn ensure_console_unlocked(
         io.rx.clear();
         send_command(io, "")?;
         let remaining = Duration::from_nanos(deadline.saturating_sub(io.clock.mono_ns()));
-        prompt = wait_regex(io, &t.prompt_regex, BLANK_LINE_PROBE_MAX.min(remaining))?;
+        prompt = wait_regex(
+            io,
+            "unlock_blank_prompt",
+            &t.prompt_regex,
+            BLANK_LINE_PROBE_MAX.min(remaining),
+        )?;
     }
     if !prompt {
         if !wait_console_idle(io, p, deadline)? {
@@ -908,7 +1023,13 @@ fn ensure_console_unlocked(
         }
         io.rx.clear();
         let guard = send_secret(io, secret)?;
-        let prompt = wait_regex_from(io, &t.prompt_regex, Some(guard.start_from()), timeout)?;
+        let prompt = wait_regex_from(
+            io,
+            "unlock_prompt",
+            &t.prompt_regex,
+            Some(guard.start_from()),
+            timeout,
+        )?;
         if !prompt {
             return Ok(Some("CONSOLE_UNLOCK_PROMPT_TIMEOUT".into()));
         }

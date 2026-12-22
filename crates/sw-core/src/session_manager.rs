@@ -5868,6 +5868,7 @@ impl ManagerExec {
         let profile = lock(&self.io.profile).clone();
         let env = self.shared.env.clone();
         let wal = self.shared.wal.clone();
+        let warn = self.shared.warn.clone();
         let control = control.clone();
         let _ = std::thread::Builder::new()
             .name(format!("serialwrap-login-{}", profile.com))
@@ -5906,8 +5907,15 @@ impl ManagerExec {
                     cancel: &cancel,
                     class: crate::tx_writer::TxClass::LoginProbe,
                 };
-                let Some(result) = crate::login_fsm::run_login_plan(&io, &profile, &plan, &*env)
-                else {
+                let result = crate::login_fsm::run_login_plan(&io, &profile, &plan, &*env);
+                // issue 361（OD-121 D7 b）：命中來源只在 debug 等級輸出，只有步驟與規則名稱。
+                let matches = rx.take_login_matches();
+                if crate::login_wait::login_debug_enabled(env.var("SERIALWRAP_LOG_LEVEL").as_deref()) {
+                    for item in matches {
+                        warn(item.debug_line(&profile.com));
+                    }
+                }
+                let Some(result) = result else {
                     return;
                 };
                 let (wm_epoch, wm_seq) = rx.watermark();
