@@ -154,6 +154,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12.3"
+      - name: Generate release notes from CHANGELOG (fails before any Release is created)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: python3 scripts/rust/release_notes.py --repo . --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"
       - name: Download and revalidate the selected RC assets
         id: verify-rc
         env:
@@ -198,7 +202,7 @@ jobs:
             --rc-tag "$RC_TAG" --rc-commit "$RC_COMMIT" --tag "$TAG_NAME" \
             --version-file VERSION --assets-dir "$assets" \
             --guide docs/rust-refactor/stage2-release-install.md --out-dir "$formal_assets"
-          gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --generate-notes
+          gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
           gh release upload "$TAG_NAME" \
             "$formal_assets/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
             "$formal_assets/serialwrap-${VERSION}-windows-x86_64.zip" \
@@ -328,6 +332,11 @@ jobs:
           fi
           echo "release tag ${TAG_NAME} matches VERSION ${file_version}"
 
+      - name: Generate release notes from CHANGELOG (fails before any Release is created)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: python3 scripts/rust/release_notes.py --repo . --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"
+
       - name: Install build dependencies
         run: python3 -m pip install --disable-pip-version-check setuptools wheel build
 
@@ -343,7 +352,7 @@ jobs:
             echo "Release already exists for $TAG_NAME"
             exit 0
           fi
-          gh release create "$TAG_NAME" --verify-tag --generate-notes --title "$TAG_NAME"
+          gh release create "$TAG_NAME" --verify-tag --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
 
       - name: Upload wheel to release
         env:

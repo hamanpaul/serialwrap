@@ -585,7 +585,8 @@ def test_w2_both_formal_paths_use_the_same_generator_step_before_creating_the_re
     assert '--tag "$TAG_NAME"' in publish_gen["run"] and "--out" in publish_gen["run"]
     assert _find(publish_steps, "release_notes.py") < _find(publish_steps, "gh release create")
     assert _find(promote_steps, "release_notes.py") < _find(promote_steps, "gh release create")
-    assert _find(promote_steps, "release_notes.py") < _find(promote_steps, "gh release view")
+    # 產生步驟也早於下載／驗證 RC 資產：內容不合格時連資產都不必下載
+    assert _find(promote_steps, "release_notes.py") < _find(promote_steps, "release_promote_guard.py")
     # 產生步驟不下載、不建置、不寫入 GitHub
     assert not re.search(r"\bgh\b|pip install|cargo|build", publish_gen["run"])
 
