@@ -1179,3 +1179,504 @@ fn i264_replayed_half_line_gates() {
     advance_to(h, tu + 900 * MS);
     wait_agent_tx(h, &b);
 }
+
+// ---------------------------------------------------------------------------
+// 情況表五：第 1 輪審查（V052-f589abf-1、-2）之後的補列
+// ---------------------------------------------------------------------------
+
+/// 出貨 prompt：（template 名稱, 出貨的 prompt_regex, prompt 字面）。
+const SHIPPED_PROMPTS: [(&str, &str, &str); 4] = [
+    ("prpl-template", "(?m)^root@prplOS:.*# ", "root@prplOS:/# "),
+    ("op3-template", ".*[$#] $", "root@t:/# "),
+    ("brcm-template", "(?m)^(?:[ \\t]*|.*[^>#\\s])[>#][ \\t]*$", " > "),
+    (
+        "smart4R-profile",
+        "(?m)^root@Speedport Smart 4 Typ [AB]:[^\\r\\n#]*#[ \\t]*",
+        "root@Speedport Smart 4 Typ A:/# ",
+    ),
+];
+
+/// 本檔的 regex 必須與出貨的 `default.yaml` 逐字相同：以產品的 profile 載入器解析該檔後比對，檔案改了就轉紅。
+fn assert_shipped_prompt_regexes() {
+    let shipped = std::fs::read_to_string(repo_path("sw_core/assets/profiles/default.yaml"))
+        .expect("出貨 default.yaml 應存在");
+    for (template, regex, _) in SHIPPED_PROMPTS {
+        let yaml = format!(
+            "{shipped}\ntargets:\n  - {{com: COM0, profile: {template}, act_no: 1, alias: a+1, device_by_id: {DEVICE_BY_ID}}}\n"
+        );
+        assert_eq!(
+            profile_from_yaml(&yaml).template.prompt_regex,
+            regex,
+            "{template} 的出貨 prompt_regex 已改變：本檔的常數與情況表須一併更新"
+        );
+    }
+}
+
+/// 以出貨 regex 與 prompt 字面建立的 human 測試台（登入流程沿用 shell 平台）。
+fn shipped_rig(regex: &str, prompt: &str) -> GateRig {
+    let test_regex = "(?m)^root@t:.*# ";
+    assert!(SHELL_PROFILE.contains(test_regex), "SHELL_PROFILE 的 regex 已改變");
+    let h = ActorRig::new_with_controlled_clock(&SHELL_PROFILE.replace(test_regex, regex));
+    h.rx.set_line_quiet_override_for_test(None);
+    gate_rig_on(h.ready_with_prompt(prompt.as_bytes()))
+}
+
+/// 逐格執行並收集失敗的格：每格各自建立測試台，一格失敗不影響其他格；最後一次列出全部失敗的格。
+fn each_cell<C>(cells: impl IntoIterator<Item = (String, C)>, check: impl Fn(&str, C)) {
+    let mut failed = Vec::new();
+    let mut total = 0usize;
+    for (name, cell) in cells {
+        total += 1;
+        let run = std::panic::AssertUnwindSafe(|| check(&name, cell));
+        match std::panic::catch_unwind(run) {
+            Ok(()) => println!("[綠] {name}"),
+            Err(_) => {
+                println!("[紅] {name}");
+                failed.push(name);
+            }
+        }
+    }
+    assert!(total > 0, "情況表不得為空");
+    assert!(failed.is_empty(), "{} 格中有 {} 格失敗：{failed:#?}", total, failed.len());
+}
+
+/// 先打好的內容在 prompt 之後重新顯示的時點。
+#[derive(Clone, Copy, Debug)]
+enum Redisplay {
+    /// prompt 之後 2 ms 另一批。
+    NextBatch,
+    /// 與 prompt 同一批。
+    SameBatch,
+    /// prompt 之後 150 ms。
+    After150Ms,
+}
+
+const REDISPLAYS: [(&str, Redisplay); 3] = [
+    ("分兩批", Redisplay::NextBatch),
+    ("同一批", Redisplay::SameBatch),
+    ("150 ms 後重顯", Redisplay::After150Ms),
+];
+
+/// HL26／HL27 的共同流程：human 送 `sleep 5\r`，1 s 後先打 `typed`，agent 隨即提交；th+5 s 發布 prompt，`typed`
+/// 依 `when` 重新顯示。滿 200 ms 之後仍等待、零 agent TX，直到最後一次 human TX + W 為 BUSY。
+fn assert_type_ahead_kept(what: &str, regex: &str, prompt: &str, typed: &str, when: Redisplay) {
+    let g = shipped_rig(regex, prompt);
+    let h = &g.h;
+    let th = g.human(b"sleep 5\r");
+    advance_to(h, th + SEC);
+    g.human(typed.as_bytes());
+    advance_to(h, th + SEC + MS);
+    let id = submit(h, "printf X");
+    let tp = th + 5 * SEC;
+    advance_to(h, tp);
+    match when {
+        Redisplay::SameBatch => {
+            h.inject_rx_reader_processed(format!("\r\n{prompt}{typed}").as_bytes());
+        }
+        Redisplay::NextBatch | Redisplay::After150Ms => {
+            h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
+            let gap = if matches!(when, Redisplay::NextBatch) { 2 * MS } else { 150 * MS };
+            advance_to(h, tp + gap);
+            h.inject_rx_reader_processed(typed.as_bytes());
+        }
+    }
+    advance_to(h, tp + SETTLE - 1);
+    assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
+    advance_to(h, tp + SETTLE + 900 * MS);
+    assert_waiting(h, &id, &format!("{what}：tp+1100 ms"));
+    let deadline = th + SEC + w_ns();
+    advance_to(h, deadline - 1);
+    assert_waiting(h, &id, &format!("{what}：到期前 1 ns"));
+    advance_to(h, deadline);
+    assert_busy(h, &id, &format!("{what}：到期"), deadline);
+}
+
+/// HL26：命令執行中先打好的 `ec` 在 prompt 之後被重新顯示：四種出貨 prompt、三種重顯時點都仍算半行在途。
+#[test]
+fn i264_redisplayed_type_ahead_kept_for_all_shipped_prompts() {
+    assert_shipped_prompt_regexes();
+    let cells = SHIPPED_PROMPTS.into_iter().flat_map(|(template, regex, prompt)| {
+        REDISPLAYS
+            .into_iter()
+            .map(move |(name, when)| (format!("{template}／{name}"), (regex, prompt, when)))
+    });
+    each_cell(cells, |what, (regex, prompt, when)| {
+        assert_type_ahead_kept(what, regex, prompt, "ec", when);
+    });
+}
+
+/// HL27：先打好的內容本身以 prompt 的結尾符號加空白結尾，看起來像另一個 prompt，仍算半行在途。
+#[test]
+fn i264_type_ahead_ending_like_prompt_is_kept() {
+    assert_shipped_prompt_regexes();
+    let cells = SHIPPED_PROMPTS.into_iter().flat_map(|(template, regex, prompt)| {
+        ["echo # ", "a$ ", "b> "].into_iter().flat_map(move |typed| {
+            REDISPLAYS.into_iter().map(move |(name, when)| {
+                (format!("{template}／{typed:?}／{name}"), (regex, prompt, typed, when))
+            })
+        })
+    });
+    each_cell(cells, |what, (regex, prompt, typed, when)| {
+        assert_type_ahead_kept(what, regex, prompt, typed, when);
+    });
+}
+
+/// HL28：程式執行中按 `q`，回到 prompt 之後沒有重新顯示任何內容：四種出貨 prompt 都在滿 200 ms 時結束半行，
+/// 命令開始並完成；之後的雜訊（控制序列、完整行、未完成行）都不影響。
+#[test]
+fn i264_quit_key_cleared_for_all_shipped_prompts() {
+    assert_shipped_prompt_regexes();
+    // （名稱, 與 prompt 同一批的後綴, 10 ms 後另一批）。未完成的雜訊行必須另一批發布：與 prompt 同一批時，
+    // human 行依 issue 364 R2 暫緩結案，走不到 200 ms 的判定。
+    let tails: [(&str, &str, &str); 4] = [
+        ("只有 prompt", "", ""),
+        ("ESC[6n", "\x1b[6n", ""),
+        ("完整雜訊行", "KDBG:tick:0\r\n", ""),
+        ("換行後未完成的雜訊行", "", "\r\nKDBG:tick:"),
+    ];
+    let cells = SHIPPED_PROMPTS.into_iter().flat_map(|(template, regex, prompt)| {
+        tails
+            .into_iter()
+            .map(move |(name, same, later)| (format!("{template}／{name}"), (regex, prompt, same, later)))
+    });
+    each_cell(cells, |what, (regex, prompt, same, later)| {
+        let g = shipped_rig(regex, prompt);
+        let h = &g.h;
+        let (tq, id) = less_quit_waiting(&g);
+        let tp = tq + MS;
+        h.inject_rx_reader_processed(format!("\r\n{prompt}{same}").as_bytes());
+        if !later.is_empty() {
+            advance_to(h, tp + 10 * MS);
+            h.inject_rx_reader_processed(later.as_bytes());
+        }
+        advance_to(h, tp + SETTLE - 1);
+        assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
+        advance_to(h, tp + SETTLE + 900 * MS);
+        wait_agent_tx(h, &id);
+        // 未完成的雜訊行先補完，再輪到命令的回顯與輸出。
+        let rest = if later.is_empty() { "" } else { "0\r\n" };
+        let reply = format!("{rest}printf X\r\nX\r\n{prompt}");
+        let record = reply_and_finish(h, &id, reply.as_bytes());
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：{record:?}");
+        wait_arbitration(h, &id, "opened");
+    });
+}
+
+/// HL29：prompt 之後換行出現雜訊，再次出現同一個 prompt 並接著重顯的內容：半行仍在途。
+#[test]
+fn i264_noise_then_prompt_reprinted_with_text_is_kept() {
+    assert_shipped_prompt_regexes();
+    let noises = [
+        ("雜訊另起一行", "\r\nKDBG:tick:0\r\n"),
+        ("雜訊黏在 prompt 後", "KDBG:tick:0\r\n"),
+    ];
+    let cells = SHIPPED_PROMPTS.into_iter().flat_map(|(template, regex, prompt)| {
+        noises
+            .into_iter()
+            .map(move |(name, noise)| (format!("{template}／{name}"), (regex, prompt, noise)))
+    });
+    each_cell(cells, |what, (regex, prompt, noise)| {
+        let g = shipped_rig(regex, prompt);
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        advance_to(h, th + SEC);
+        g.human(b"ec");
+        advance_to(h, th + SEC + MS);
+        let id = submit(h, "printf X");
+        let tp = th + 5 * SEC;
+        advance_to(h, tp);
+        h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
+        advance_to(h, tp + 10 * MS);
+        h.inject_rx_reader_processed(noise.as_bytes());
+        advance_to(h, tp + 20 * MS);
+        h.inject_rx_reader_processed(format!("{prompt}ec").as_bytes());
+        advance_to(h, tp + SETTLE + 900 * MS);
+        assert_waiting(h, &id, &format!("{what}：tp+1100 ms"));
+        let deadline = th + SEC + w_ns();
+        advance_to(h, deadline);
+        assert_busy(h, &id, &format!("{what}：到期"), deadline);
+    });
+}
+
+/// 「UART 已接受、寫入結果還沒回報」的兩個同步點。
+#[derive(Clone, Copy, Debug)]
+enum HoldPoint {
+    /// OS submit 已返回，但 writer 還停在整筆寫入之內（`FakeWriteStep::AcceptThenWouldBlock`）。
+    WriterNotReturned,
+    /// OS 已收下位元組，但 submit 本身還沒返回（`on_os_submit_after_write`）；此時 writer 持有 Fence 鎖，放行之前
+    /// 不得送任何 session 請求。
+    SubmitNotReturned,
+}
+
+const HOLD_POINTS: [(&str, HoldPoint); 2] = [
+    ("writer 未返回", HoldPoint::WriterNotReturned),
+    ("submit 未返回", HoldPoint::SubmitNotReturned),
+];
+
+/// 停在 [`HoldPoint`] 的下一筆 TX。
+struct HeldTx {
+    point: HoldPoint,
+    dev: sw_pal::fakes::FakeDevice,
+    accepted: crossbeam_channel::Receiver<()>,
+    release: crossbeam_channel::Sender<()>,
+}
+
+/// 讓下一筆 TX 在 UART 接受 `accept` 個位元組之後、寫入結果回報之前停住（只作用一次）。
+fn hold_next_tx(h: &ActorRig, point: HoldPoint, accept: usize) -> HeldTx {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (accepted_tx, accepted) = crossbeam_channel::bounded(1);
+    let (release, release_rx) = crossbeam_channel::bounded::<()>(1);
+    match point {
+        HoldPoint::WriterNotReturned => {
+            h.dev
+                .script_write(vec![sw_pal::fakes::FakeWriteStep::AcceptThenWouldBlock(accept)]);
+        }
+        HoldPoint::SubmitNotReturned => {
+            let used = AtomicBool::new(false);
+            h.dev.on_os_submit_after_write(Box::new(move || {
+                if used.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                accepted_tx.send(()).expect("測試等待 OS 接受");
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("測試須放行已被 OS 接受的 TX");
+            }));
+        }
+    }
+    HeldTx { point, dev: h.dev.clone(), accepted, release }
+}
+
+impl HeldTx {
+    fn wait_accepted(&self) {
+        match self.point {
+            HoldPoint::WriterNotReturned => {
+                assert!(self.dev.wait_paused(Duration::from_secs(5)), "TX 未停在 writer 返回之前");
+            }
+            HoldPoint::SubmitNotReturned => self
+                .accepted
+                .recv_timeout(Duration::from_secs(5))
+                .expect("TX 未停在 submit 返回之前"),
+        }
+    }
+
+    fn release(self) {
+        match self.point {
+            HoldPoint::WriterNotReturned => self.dev.release_pause(),
+            HoldPoint::SubmitNotReturned => self.release.send(()).expect("TX 仍在等待放行"),
+        }
+    }
+}
+
+/// human 按鍵停在 `point`，期間推進 1 ms 並發布 `rx`，再依序推進 `after`、執行 `before_release` 後放行；等該筆 TX
+/// 寫進 WAL。回傳 `rx` 的發布時刻。放行之前不送任何 session 請求。
+fn human_with_rx_before_report(
+    g: &GateRig,
+    point: HoldPoint,
+    keys: &[u8],
+    accept: usize,
+    rx: &[u8],
+    after: u64,
+    before_release: impl FnOnce(&ActorRig),
+) -> u64 {
+    let h = &g.h;
+    let before = tx_count(h, keys);
+    let held = hold_next_tx(h, point, accept);
+    g.console.push_input(keys);
+    held.wait_accepted();
+    h.clock.advance(Duration::from_millis(1));
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(rx);
+    h.clock.advance(Duration::from_nanos(after));
+    before_release(h);
+    held.release();
+    h.wait_for("放行後 human TX 寫出", |h| tx_count(h, keys) > before);
+    tp
+}
+
+/// 半行卡住後 agent 取得 lease；回傳 lease id。
+fn stuck_half_line_lease(g: &GateRig) -> String {
+    let h = &g.h;
+    let th = g.human(b"e");
+    advance_to(h, th + w_ns() + 500 * MS);
+    let opened = interactive_open_agent(h);
+    assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "卡住後應取得 lease：{opened:?}");
+    lease_id_of(&opened)
+}
+
+/// interactive_send 的 Ctrl-C 停在 `point`，期間發布 `^C` 與 prompt、執行 `before_release`，再放行並等 RPC 回覆。
+fn lease_ctrl_c_with_prompt_before_report(
+    h: &ActorRig,
+    point: HoldPoint,
+    lease: &str,
+    before_release: impl FnOnce(&ActorRig),
+) {
+    let held = hold_next_tx(h, point, 1);
+    let reply = h.request_async(SessionRequest::InteractiveSend {
+        interactive_id: lease.to_string(),
+        data: "\x03".into(),
+        encoding: "plain".into(),
+    });
+    held.wait_accepted();
+    h.inject_rx_reader_processed(b"^C\r\nroot@t:/# ");
+    before_release(h);
+    held.release();
+    let sent = reply
+        .recv_timeout(Duration::from_secs(5))
+        .expect("interactive_send 應回覆")
+        .expect("interactive_send 不應穿越例外");
+    assert_eq!(sent.get("ok"), Some(&PyValue::Bool(true)), "{sent:?}");
+    wait_tx(h, b"\x03");
+}
+
+/// HL30：interactive_send 的 Ctrl-C 已被 UART 接受、寫入結果還沒回報時 prompt 就發布了：回報時立即以現有 RX 結束
+/// 半行，不等下一批 RX；關閉 lease 後的命令不等待並正常完成。
+#[test]
+fn i264_lease_ctrl_c_prompt_before_write_result() {
+    each_cell(HOLD_POINTS.map(|(name, point)| (name.to_string(), point)), |what, point| {
+        let g = gate_rig();
+        let h = &g.h;
+        let lease = stuck_half_line_lease(&g);
+        lease_ctrl_c_with_prompt_before_report(h, point, &lease, |_| {});
+        interactive_close(h, &lease);
+        submit_not_waiting_done(h, what);
+    });
+}
+
+/// HL31：同 HL30，改為 human 在 raw console 按 Ctrl-C。
+#[test]
+fn i264_human_ctrl_c_prompt_before_write_result() {
+    each_cell(HOLD_POINTS.map(|(name, point)| (name.to_string(), point)), |what, point| {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"e");
+        advance_to(h, th + MS);
+        human_with_rx_before_report(&g, point, b"\x03", 1, b"^C\r\nroot@t:/# ", 0, |_| {});
+        submit_not_waiting_done(h, what);
+    });
+}
+
+/// HL32：human 行在途時按 `q`，prompt 在寫入結果回報之前發布：仍是給程式的輸入，200 ms 從 prompt 發布時刻起算；
+/// 回報時已滿 200 ms 則立即結束。
+#[test]
+fn i264_quit_key_prompt_before_write_result() {
+    let cells = HOLD_POINTS.into_iter().flat_map(|(name, point)| {
+        [("回報時未滿 200 ms", 50 * MS), ("回報時已滿 200 ms", SETTLE)]
+            .into_iter()
+            .map(move |(when, after)| (format!("{name}／{when}"), (point, after)))
+    });
+    each_cell(cells, |what, (point, after)| {
+        let g = gate_rig();
+        let h = &g.h;
+        let t0 = g.human(b"less f\r");
+        advance_to(h, t0 + MS);
+        h.inject_rx_reader_processed(b"less f\r\nline1\r\n(END)");
+        advance_to(h, t0 + 2 * SEC);
+        let tp = human_with_rx_before_report(&g, point, b"q", 1, b"\r\nroot@t:/# ", after, |_| {});
+        if after >= SETTLE {
+            submit_not_waiting_done(h, what);
+            return;
+        }
+        let id = submit(h, "printf X");
+        assert_waiting(h, &id, &format!("{what}：回報之後"));
+        advance_to(h, tp + SETTLE - 1);
+        assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
+        advance_to(h, tp + SETTLE + 900 * MS);
+        wait_agent_tx(h, &id);
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：{record:?}");
+    });
+}
+
+/// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
+#[test]
+fn i264_enter_prompt_before_write_result() {
+    each_cell(HOLD_POINTS.map(|(name, point)| (name.to_string(), point)), |what, point| {
+        let g = gate_rig();
+        let h = &g.h;
+        let rx = b"ls\r\nfile1\r\nroot@t:/# ";
+        human_with_rx_before_report(&g, point, b"ls\r", 3, rx, 0, |_| {});
+        assert_eq!(h.rx.human_lines_open_for_test(), 0, "{what}：human 行應已結案");
+        assert!(!h.rx.human_tx_state().raw_line_open, "{what}：Enter 不留半行");
+        submit_not_waiting_done(h, what);
+    });
+}
+
+/// 把 RX 視窗的連線世代往前推一代（模擬接受與回報之間重新連線）。
+fn next_epoch(h: &ActorRig) {
+    let epoch = h.rx.watermark().0;
+    h.rx.activate_epoch_for_test(epoch + 1);
+}
+
+/// HL34：舊的 prompt 候選不得結束半行。(a) 接受與回報之間連線世代改變；(b) Ctrl-C 之後 human 又送了 `l`，兩者都在
+/// 回報之前、prompt 也已發布。兩種情況半行都仍在途，之後的命令等待。
+#[test]
+fn i264_late_write_result_ignores_stale_candidate() {
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        EpochHumanCtrlC,
+        EpochHumanQuitKey,
+        EpochLeaseCtrlC(HoldPoint),
+        KeyAfterHumanCtrlC(HoldPoint),
+        KeyAfterLeaseCtrlC(HoldPoint),
+    }
+    let mut cells = vec![
+        ("(a) human Ctrl-C".to_string(), Case::EpochHumanCtrlC),
+        ("(a) human q".to_string(), Case::EpochHumanQuitKey),
+    ];
+    for (name, point) in HOLD_POINTS {
+        cells.push((format!("(a) lease Ctrl-C／{name}"), Case::EpochLeaseCtrlC(point)));
+        cells.push((format!("(b) human Ctrl-C 後 l／{name}"), Case::KeyAfterHumanCtrlC(point)));
+        cells.push((format!("(b) lease Ctrl-C 後 l／{name}"), Case::KeyAfterLeaseCtrlC(point)));
+    }
+    each_cell(cells, |what, case| {
+        let g = gate_rig();
+        let h = &g.h;
+        let held = HoldPoint::SubmitNotReturned;
+        match case {
+            Case::EpochHumanCtrlC => {
+                let th = g.human(b"e");
+                advance_to(h, th + MS);
+                human_with_rx_before_report(&g, held, b"\x03", 1, b"^C\r\nroot@t:/# ", 0, next_epoch);
+            }
+            Case::EpochHumanQuitKey => {
+                let t0 = g.human(b"less f\r");
+                advance_to(h, t0 + MS);
+                h.inject_rx_reader_processed(b"less f\r\nline1\r\n(END)");
+                advance_to(h, t0 + 2 * SEC);
+                human_with_rx_before_report(&g, held, b"q", 1, b"\r\nroot@t:/# ", 0, next_epoch);
+            }
+            Case::EpochLeaseCtrlC(point) => {
+                let lease = stuck_half_line_lease(&g);
+                lease_ctrl_c_with_prompt_before_report(h, point, &lease, |h| {
+                    next_epoch(h);
+                    // 新世代開始之後 human 又打了半行。
+                    h.rx.record_human_tx_for_test(b"x", &*h.clock);
+                });
+                interactive_close(h, &lease);
+            }
+            Case::KeyAfterHumanCtrlC(point) => {
+                let th = g.human(b"e");
+                advance_to(h, th + MS);
+                let accept = if matches!(point, HoldPoint::WriterNotReturned) { 1 } else { 2 };
+                human_with_rx_before_report(&g, point, b"\x03l", accept, b"^C\r\nroot@t:/# ", 0, |_| {});
+            }
+            Case::KeyAfterLeaseCtrlC(point) => {
+                let lease = stuck_half_line_lease(&g);
+                lease_ctrl_c_with_prompt_before_report(h, point, &lease, |h| {
+                    h.rx.record_human_tx_for_test(b"l", &*h.clock);
+                });
+                interactive_close(h, &lease);
+            }
+        }
+        let resp = submit_resp(h, "printf X");
+        assert_accepted_resp(&resp, what);
+        let id = cmd_id_of(&resp);
+        assert_waiting(h, &id, &format!("{what}：回報之後"));
+        // 重新顯示的 `l` 也是一批新的 RX：舊候選同樣不得在此時結束半行。
+        advance_tick(h, Duration::from_millis(1));
+        h.inject_rx_reader_processed(b"l");
+        advance_tick(h, Duration::from_millis(900));
+        assert_waiting(h, &id, &format!("{what}：推進 900 ms 之後"));
+    });
+}

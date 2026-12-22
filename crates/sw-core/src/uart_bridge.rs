@@ -8124,3 +8124,223 @@ mod issue364_resume_scan_tests {
         assert_eq!(scan.adopted, vec![11]);
     }
 }
+
+#[cfg(test)]
+mod issue264_half_line_tests {
+    //! issue 264：實機端到端測試台（`tests/i264_half_line.rs`）做不出的交錯與板端畫面。
+    //! - Windows 重疊寫入：OS submit 先回 `Pending`，寫入期間 RX 照常發布，最後才回報確認的位元組數。
+    //! - 200 ms 判定只看期滿當下的 RX，期滿之後才到的內容不得改變結果。
+    //! - 最後一個未換行的行以板端畫面判斷（控制序列、CR 重畫、退格、寬字元、視窗裁切）。
+    use super::{ActorDispatchGate, HumanLineTx, RxShared, HALF_LINE_SETTLE_NS};
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use sw_pal::fakes::clock::FakeClock;
+    use sw_pal::traits::{Clock, SubmitStep};
+
+    const SHELL_REGEX: &str = ".*[$#] $";
+    const PROMPT: &str = "root@t:/# ";
+    const MS: u64 = 1_000_000;
+
+    struct Rig {
+        rx: Arc<RxShared>,
+        clock: Arc<FakeClock>,
+        rx_seq: Cell<u64>,
+        op: Cell<u64>,
+    }
+
+    impl Rig {
+        fn new(max_chars: usize) -> Rig {
+            let gate = ActorDispatchGate::new_for_session(SHELL_REGEX);
+            let rig = Rig {
+                rx: RxShared::new_with_actor_dispatch_gate(max_chars, 0, gate),
+                clock: FakeClock::new(),
+                rx_seq: Cell::new(0),
+                op: Cell::new(0),
+            };
+            rig.rx.activate_epoch(1);
+            rig.advance(MS);
+            rig.publish(PROMPT);
+            rig
+        }
+
+        fn advance(&self, ns: u64) {
+            self.clock.advance(Duration::from_nanos(ns));
+        }
+
+        fn publish(&self, text: &str) {
+            self.rx_seq.set(self.rx_seq.get() + 1);
+            self.rx.append(text.as_bytes(), self.clock.mono_ns(), 1, self.rx_seq.get());
+        }
+
+        fn human_with(&self, keys: &[u8], step: SubmitStep, during: impl FnOnce(&Rig)) {
+            self.op.set(self.op.get() + 1);
+            let line = HumanLineTx { op_id: self.op.get(), client_id: Some("c"), opens_lines: true };
+            let human = Some((keys, true, 0));
+            let mut submit = || step.clone();
+            self.rx
+                .observe_tx_submit(None, false, 1, human, Some(line), &*self.clock, &mut submit);
+            during(self);
+            self.rx.finish_human_raw_tx(keys, keys.len(), false, Some(line));
+        }
+
+        /// 一般 human TX：submit 當下即確認。
+        fn human(&self, keys: &[u8]) {
+            self.human_with(keys, SubmitStep::Accepted(keys.len()), |_| {});
+        }
+
+        /// Windows 重疊寫入：submit 回 `Pending`，`during` 期間發布 RX，最後確認全部位元組。
+        fn human_pending(&self, keys: &[u8], during: impl FnOnce(&Rig)) {
+            self.human_with(keys, SubmitStep::Pending, during);
+        }
+
+        /// 閘門此刻看到的半行狀態。
+        fn half_line(&self) -> bool {
+            self.rx.human_line_snapshot(self.clock.mono_ns()).half_line
+        }
+
+        fn lines(&self) -> usize {
+            self.rx.human_line_snapshot(self.clock.mono_ns()).lines
+        }
+    }
+
+    #[test]
+    fn i264_pending_write_ctrl_c_prompt_before_completion() {
+        let rig = Rig::new(4096);
+        rig.human(b"e");
+        rig.publish("e");
+        rig.human_pending(b"\x03", |rig| rig.publish("^C\r\nroot@t:/# "));
+        assert!(!rig.half_line(), "寫入完成回報時 prompt 已在邊界之後，半行應立即結束");
+    }
+
+    #[test]
+    fn i264_pending_write_quit_key_prompt_before_completion() {
+        let rig = Rig::new(4096);
+        rig.human(b"less f\r");
+        rig.publish("less f\r\nline1\r\n(END)");
+        rig.human_pending(b"q", |rig| {
+            rig.publish("\r\nroot@t:/# ");
+            rig.advance(50 * MS);
+        });
+        assert_eq!(rig.lines(), 0);
+        rig.advance(HALF_LINE_SETTLE_NS - 50 * MS - 1);
+        assert!(rig.half_line(), "prompt 發布後未滿 200 ms");
+        rig.advance(1);
+        assert!(!rig.half_line(), "prompt 發布後滿 200 ms");
+    }
+
+    /// 同一次 TX 先以 Enter 啟動程式再送 `q`：`q` 是給程式的輸入，即使整段都在寫入完成之前發生。
+    #[test]
+    fn i264_pending_write_line_and_quit_key_together() {
+        let rig = Rig::new(4096);
+        rig.human_pending(b"less f\rq", |rig| {
+            rig.publish("less f\r\nline1\r\n(END)");
+            rig.advance(MS);
+            rig.publish("\r\nroot@t:/# ");
+        });
+        assert_eq!(rig.lines(), 0, "human 行應以 prompt 結案");
+        rig.advance(HALF_LINE_SETTLE_NS - 1);
+        assert!(rig.half_line(), "prompt 發布後未滿 200 ms");
+        rig.advance(1);
+        assert!(!rig.half_line(), "prompt 發布後滿 200 ms");
+    }
+
+    /// 沒有命令等待時判定延到下一次需要閘門狀態；期滿之後才到的 log 換行不得蓋掉期滿當下還顯示的半行。
+    #[test]
+    fn i264_settle_uses_rx_as_of_due_time() {
+        let rig = Rig::new(4096);
+        rig.human(b"sleep 5\r");
+        rig.publish("sleep 5\r\n");
+        rig.human(b"ec");
+        rig.publish("\r\nroot@t:/# ");
+        rig.advance(2 * MS);
+        rig.publish("ec");
+        rig.advance(HALF_LINE_SETTLE_NS + 30_000 * MS);
+        rig.publish("\r\nKDBG:tick:0\r\n");
+        assert!(rig.half_line(), "期滿當下 prompt 之後仍有 `ec`");
+    }
+
+    /// 同上，但寫入完成的回報晚於期滿，期間也有新的 log。
+    #[test]
+    fn i264_late_report_uses_rx_as_of_due_time() {
+        let rig = Rig::new(4096);
+        rig.human(b"sleep 5\r");
+        rig.publish("sleep 5\r\n");
+        rig.human_pending(b"ec", |rig| {
+            rig.publish("\r\nroot@t:/# ");
+            rig.advance(2 * MS);
+            rig.publish("ec");
+            rig.advance(HALF_LINE_SETTLE_NS);
+            rig.publish("\r\nKDBG:tick:0\r\n");
+        });
+        assert!(rig.half_line(), "期滿當下 prompt 之後仍有 `ec`");
+    }
+
+    /// 程式執行中按的鍵在 `prompt` 發布後，依序發布 `after`；滿 200 ms 時半行是否仍在途。
+    fn kept_after(max_chars: usize, prompt: &str, after: &[&str]) -> bool {
+        let rig = Rig::new(max_chars);
+        rig.human(b"sleep 5\r");
+        rig.human(b"ec");
+        rig.publish(prompt);
+        assert_eq!(rig.lines(), 0, "human 行應以 {prompt:?} 結案");
+        for text in after {
+            rig.advance(MS);
+            rig.publish(text);
+        }
+        rig.advance(HALF_LINE_SETTLE_NS - after.len() as u64 * MS - 1);
+        assert!(rig.half_line(), "滿 200 ms 之前一律在途");
+        rig.advance(1);
+        rig.half_line()
+    }
+
+    #[test]
+    fn i264_settle_reads_last_line_as_displayed() {
+        const COLOR: &str = "\r\n\x1b[1;32mroot@t\x1b[0m:\x1b[34m/\x1b[0m# ";
+        const TITLE: &str = "\r\n\x1b]0;root@t: /\x07root@t:/# ";
+        let plain = "\r\nroot@t:/# ";
+        // （說明, prompt 批, 之後各批, 半行是否仍顯示在板子上）
+        let rows: [(&str, &str, &[&str], bool); 25] = [
+            ("只有空白", plain, &["  "], false),
+            ("未完成的控制序列", plain, &["\x1b["], false),
+            ("色碼 prompt：沒有其他內容", COLOR, &["\x1b[0m"], false),
+            ("色碼 prompt：重新顯示", COLOR, &["ec"], true),
+            ("色碼 prompt：雜訊後再次出現並重顯", COLOR, &["\r\nK:0\r\n", "\x1b[1;32mroot@t\x1b[0m:/# ec"], true),
+            ("視窗標題 prompt：沒有其他內容", TITLE, &[], false),
+            ("視窗標題 prompt：重新顯示", TITLE, &["ec"], true),
+            ("CR 重畫：prompt 加文字", plain, &["\rroot@t:/# ec\x1b[J"], true),
+            ("CR 重畫：只有 prompt", plain, &["\rroot@t:/# \x1b[J"], false),
+            ("重顯後 CR 重畫並清到行尾", plain, &["ec", "\rroot@t:/# \x1b[K"], false),
+            ("重顯後 CR 重畫但沒有清除", plain, &["ec", "\rroot@t:/# "], true),
+            ("重顯後游標回到行首", plain, &["ec", "\r"], true),
+            ("重顯後以退格刪光", plain, &["e", "\x08 \x08"], false),
+            ("重顯後游標左移", plain, &["e", "\x08"], true),
+            ("重顯後以 CSI D 左移再清到行尾", plain, &["ec", "\x1b[2D\x1b[K"], false),
+            ("寬字元：重新顯示", plain, &["中文"], true),
+            ("寬字元：刪掉最後一個字", plain, &["中文", "\x08\x08  \x08\x08"], true),
+            ("寬字元：全部刪光", plain, &["中", "\x08\x08  \x08\x08"], false),
+            ("雜訊行中間出現 prompt 字面", plain, &["\r\nK root@t:/# ec"], false),
+            ("雜訊後 prompt 單獨再次出現", plain, &["\r\nK:0\r\n", "root@t:/# "], false),
+            ("雜訊後 prompt 加文字再次出現", plain, &["\r\nK:0\r\n", "root@t:/# ec"], true),
+            ("雜訊後以 CR 重畫 prompt 加文字", plain, &["\r\nK:0\r\n", "\rroot@t:/# ec"], true),
+            ("prompt 前黏著 tty 回顯：重新顯示", "ecroot@t:/# ", &["ec"], true),
+            ("prompt 前黏著 tty 回顯：沒有重顯", "ecroot@t:/# ", &[], false),
+            ("整行被清空", plain, &["\r\x1b[K"], false),
+        ];
+        let wrong: Vec<&str> = rows
+            .into_iter()
+            .filter(|(_, prompt, after, kept)| kept_after(4096, prompt, after) != *kept)
+            .map(|(name, ..)| name)
+            .collect();
+        assert!(wrong.is_empty(), "判定與板端畫面不符：{wrong:#?}");
+    }
+
+    /// 候選被 RX 視窗裁掉之後，只看最後一個未換行的行。
+    #[test]
+    fn i264_settle_after_candidate_trimmed_from_window() {
+        let flood = "\r\n".to_string() + &"KDBG:tick\r\n".repeat(12);
+        assert!(kept_after(64, "\r\nroot@t:/# ", &[&flood, "root@t:/# ec"]));
+        assert!(!kept_after(64, "\r\nroot@t:/# ", &[&flood, "root@t:/# "]));
+        assert!(!kept_after(64, "\r\nroot@t:/# ", &[&flood]));
+        assert!(!kept_after(64, "\r\nroot@t:/# ", &[&flood, "KDBG:ti"]));
+    }
+}
