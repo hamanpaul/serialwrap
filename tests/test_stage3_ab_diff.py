@@ -7314,24 +7314,32 @@ def test_bridge_lineage_uses_folded_status_rows(tmp_path: Path):
 @pytest.mark.parametrize("case", ["masked", "unmasked"])
 def test_bridge_outcome_multiset_after_ab_fields_mask(tmp_path: Path, case: str):
     """T-49（BR-F6）：absolute_only BC 的 ``ab_fields`` 遮罩終態欄位時，多一個逾時不算差異；沒遮罩時照報。"""
-    scopes = [
-        _n1b1b_scope([_DPR2B_CONTENTION], "any", path, commands=[["cmd", "status"]]) for path in fb.TIMEOUT
-    ] if case == "masked" else None
-    bc_path = _n1b1b_bc_file(tmp_path, _n1b1b_change("BC-22", cases=[_DPR2B_CONTENTION], ab_fields=scopes))
     packs = fb.packs(tmp_path)
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
     fb.write_case(a_dir, _DPR2B_CONTENTION, packs["a"], fb.contention_run(tmp_path / "run-a", "a"))
     fb.write_case(b_dir, _DPR2B_CONTENTION, packs["b"], fb.contention_run(tmp_path / "run-b", "b", timeouts=[3]))
 
-    result, registered = _n1b1b_diff(a_dir, b_dir, {_DPR2B_CONTENTION}, bc_path)
+    def compare(name: str, masked_paths):
+        scopes = [
+            _n1b1b_scope([_DPR2B_CONTENTION], "any", path, commands=[["cmd", "status"]]) for path in masked_paths
+        ] or None
+        bc_path = _n1b1b_bc_file(
+            tmp_path, _n1b1b_change("BC-22", cases=[_DPR2B_CONTENTION], ab_fields=scopes), name=f"{name}.yaml")
+        result, registered = _n1b1b_diff(a_dir, b_dir, {_DPR2B_CONTENTION}, bc_path)
+        assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
+        return result, _n1b_combine(result, registered=registered)[0]
 
-    assert result["integrity"] == _DPR2B_CLEAN, result["integrity_problems"]
     if case == "masked":
+        result, verdict = compare("all-five", fb.TIMEOUT)
         assert result["differences"] == []
-        assert _n1b_combine(result, registered=registered)[0] == "PASS"
+        assert verdict == "PASS"
     else:
-        assert _n1b_paths(result) == [_DPR2B_OUTCOME_PATH]
-        assert _n1b_combine(result, registered=registered)[0] == "FAIL"
+        # 只遮 ``command.status`` 時其餘四欄仍不同，差異照報。有效觀測以遮罩前的列判定（BR-F7 步驟 3）：
+        # 遮罩後才判定的實作會把兩側每一筆都當成查詢失敗，multiset 變成相等而吃掉真差異。
+        for name, paths in (("none", ()), ("status-only", ("command.status",))):
+            result, verdict = compare(name, paths)
+            assert _n1b_paths(result) == [_DPR2B_OUTCOME_PATH], name
+            assert verdict == "FAIL", name
     # 遮罩前的 multiset 在兩種參數下都不同：masked 的「無差異」來自遮罩，不是兩側本來就一樣
     assert _dpr2b_outcomes((result, a_dir, b_dir), _DPR2B_CONTENTION) == {
         "a": {fb.PARALLEL_OP: fb.multiset(*[fb.DONE] * 4)},
