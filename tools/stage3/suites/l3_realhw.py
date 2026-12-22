@@ -446,8 +446,8 @@ def _run_cases(
     """依 tier 順序逐案 ``--only``，回傳（本側 status, 彙總 rc）。
 
     共用 suite 期限：每一案開始前重算剩餘時間，用完就停止。任一案啟動失敗、逾時、preflight 拒跑或報告不可核對
-    只讓本側 INFRA，其餘案照常執行；任一案有可核對的 FAIL 時本側為 FAIL。彙總 rc：任一次呼叫沒有 rc 時為
-    None，否則取最大值。
+    只讓本側 INFRA，其餘案照常執行；任一案有可核對的 FAIL（含逾時前已寫出的報告，R9）時本側為 FAIL。彙總 rc：
+    任一次呼叫沒有 rc 時為 None，否則取最大值。
     """
     runs: list[dict[str, Any]] = []
     record["runs"] = runs
@@ -472,11 +472,11 @@ def _run_cases(
         case_notes: list[str] = []
         status = "INFRA_ERROR"
         data, report = b"", None
+        timed_out = False
         try:
             launched, rc, timed_out = _invoke(run, argv, dict(env), left, Path(m.repo_root), entry, case_notes)
             if launched:
-                if not timed_out:  # 逾時那次沒有跑完，留下的檔案不採用
-                    data, report = _case_report(target / "report.json")
+                data, report = _case_report(target / "report.json")  # 逾時也讀：是否採用由 _judge 決定
                 status = _judge(m, side, report, (case_id,), rc, timed_out, scratch, case_notes,
                                 report_path=f"{REPORT_SUBDIR}/{relative}/report.json")
         except Exception as exc:  # noqa: BLE001 — 單案的非預期例外不得讓其他案不跑、或讓已取得的 FAIL 遺失
@@ -497,6 +497,11 @@ def _run_cases(
         rows = common.report_results(report)
         if rows is None:
             continue
+        if timed_out:
+            # R9：逾時那次只有可核對的 FAIL 能併入；同一份報告的非 FAIL 列不得當成有效結果。
+            if status != "FAIL":
+                continue
+            rows = [row for row in rows if row.get("verdict") == "FAIL"]
         merged_cases.append({"case_id": case_id, "report": f"{relative}/report.json",
                              "report_sha256": hashlib.sha256(data).hexdigest()})
         collected.append((case_id, rows))
@@ -511,7 +516,7 @@ def _run_cases(
     else:
         status = "PASS" if set(outcomes) == {"PASS"} else "INFRA_ERROR"
     if runs:
-        # 受測案自己的報告沒有自己那一列時（拒跑、缺報告、逾時），別案報告裡同 id 的列不得拿來補它；
+        # 受測案自己的報告沒有自己那一列時（拒跑、缺報告、逾時而非 FAIL），別案報告裡同 id 的列不得拿來補它；
         # 其餘列原樣串接，重複與本側不跑的案的列照留，供比較端看見。
         own = {case_id for case_id, rows in collected if any(row["id"] == case_id for row in rows)}
         merged_results = [row for case_id, rows in collected for row in rows
@@ -538,11 +543,19 @@ def _judge(
     *,
     report_path: str,
 ) -> str:
-    """L23-8：rc 0／1 為正常範圍，rc 2 為 preflight 拒跑；rc 與報告的 FAIL 必須一致。"""
+    """L23-8：rc 0／1 為正常範圍，rc 2 為 preflight 拒跑；rc 與報告的 FAIL 必須一致。
+
+    逾時判定與報告核對分開（R9）：逾時那次的 rc 不核對，現存報告照常核對，只有可核對的 FAIL 有效。
+    """
     if timed_out:
         for case_id in engine_cases:
             common.note_case(notes, case_id, common.TIMEOUT_NOTE)
-        return "INFRA_ERROR"
+        if report is None:
+            return "INFRA_ERROR"
+        return common.judge_timed_out_report(
+            m, side, report, layer=LAYER, runner=RUNNER, report_path=report_path,
+            engine_cases=engine_cases, identity=identity, notes=notes,
+        )
     if rc == 2:
         notes.append("realhw preflight refused")
         return "INFRA_ERROR"

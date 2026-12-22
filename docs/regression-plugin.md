@@ -52,6 +52,8 @@ Stage 3 的 L2 adapter（`tools/stage3/suites/l2_regression.py`）以下列方�
 
 `--case` 清單由凍結的案例處置表決定（D-PR1b）：manifest 的 `tools` 凍結了 `contracts/stage3_case_disposition.yaml` 時，adapter 只把本側要跑的案交給 TestPilot；本側不跑的案只在預設地點寫 NA 紀錄 `<報告>/<case_id>/regression/1/runner-observation.json`（`stage3-runner-observation.v2`，帶處置碼與處置檔 SHA256）。執行前檢查（含破壞性案例與 `allow_destructive` 的一致性）只看要跑的案；本側一案都不跑時不呼叫 TestPilot（空的 `--case` 會全跑）。處置表讀不到、SHA 不符或不合規時本側 INFRA，不呼叫任何外部命令。沒有凍結處置表時，清單是 manifest 中的全部 regression 案。
 
+TestPilot 逾時後，adapter 仍照平常方式核對本次新出現的 `tp-*` 報告（複製到 `<報告>/testpilot/`、比對位元組、建身分列）：可核對且含 FAIL → 本側 FAIL，逾時說明照記；其餘本側 INFRA，該報告不列為有效輸入（`report_path` 不填）；沒有唯一的新報告時只記逾時說明。
+
 報告 `meta` 新增或改變的欄位：
 
 - `cli_identity`：`resolve_serialwrap_exe` 的回傳（`configured`、`resolved`、`sha256`、`pinned`）。

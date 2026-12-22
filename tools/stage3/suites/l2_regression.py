@@ -241,11 +241,13 @@ def _collect(
     """辨識新的 tp-* 目錄、複製並判讀報告；回傳本側 status。"""
     if not launched:
         return "INFRA_ERROR"
+    fresh = sorted(_tp_dirs(tp_root) - before)
     if timed_out:
         for case_id in engine_cases:
             common.note_case(notes, case_id, common.TIMEOUT_NOTE)
-        return "INFRA_ERROR"
-    fresh = sorted(_tp_dirs(tp_root) - before)
+        # R9：逾時判定與報告核對分開。沒有唯一的新報告時只留逾時說明；有的話照常複製與核對。
+        if len(fresh) != 1 or not (tp_root / fresh[0] / "report.json").is_file():
+            return "INFRA_ERROR"
     if len(fresh) != 1:
         notes.append(f"testpilot report dir ambiguous ({len(fresh)} new)")
         if rc not in (None, 0):
@@ -279,10 +281,13 @@ def _collect(
         if rc not in (None, 0):
             notes.append(f"testpilot rc={rc}")
         return "INFRA_ERROR"
-    verifiable, failed = common.judge_report(
-        m, side, report, layer=LAYER, runner=RUNNER, report_path=f"{REPORT_SUBDIR}/report.json",
-        engine_cases=engine_cases, identity=identity, notes=notes,
-    )
+    judged: dict[str, Any] = {
+        "layer": LAYER, "runner": RUNNER, "report_path": f"{REPORT_SUBDIR}/report.json",
+        "engine_cases": engine_cases, "identity": identity, "notes": notes,
+    }
+    if timed_out:
+        return common.judge_timed_out_report(m, side, report, **judged)
+    verifiable, failed = common.judge_report(m, side, report, **judged)
     if rc is None:
         notes.append("testpilot rc unavailable")
         return "INFRA_ERROR"

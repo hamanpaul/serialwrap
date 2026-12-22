@@ -4,7 +4,8 @@
 - L23-2：endpoint、凍結模板（只讀一次、核對 SHA、可解析）、``extra_args`` 的執行前檢查；
 - L23-4：身分列只取產生端報告 ``meta`` 的量測，缺值留 None，不從 manifest 或模板回填；
 - L23-5：每筆 live 量測都交給共用分類器 ``daemon_identity.classify``，全部一致才採用；
-- L23-8：報告判讀（未要求的案例 → INFRA）；
+- L23-8：報告判讀（未要求的案例 → INFRA）；引擎逾時不代表沒有報告，現存報告照常核對，只有可核對的 FAIL 有效
+  （``judge_timed_out_report``）；
 - L23-10：``meta.safety`` 不是「已檢查且有來源」時記 ``<layer> safety not checked (s3:32)``。
 
 依處置表選案（處置表設計 DP-6、DP-10、EL-6）：``select_cases`` 是兩個 adapter 共用的唯一入口，在任何檢查、
@@ -388,6 +389,19 @@ def judge_report(
     return True, failed
 
 
+def judge_timed_out_report(m: Any, side: Any, report: Mapping[str, Any], **kwargs: Any) -> str:
+    """引擎逾時後的現存報告：照 ``judge_report`` 核對（參數相同），回傳本側 status。
+
+    可核對且含 FAIL → ``FAIL``；其餘 → ``INFRA_ERROR``，且該報告不列為有效輸入（``report_path`` 清空）。
+    身分欄位保留 ``judge_report`` 由報告 ``meta`` 取得的量測值。
+    """
+    verifiable, failed = judge_report(m, side, report, **kwargs)
+    if verifiable and failed:
+        return "FAIL"
+    kwargs["identity"]["report_path"] = None
+    return "INFRA_ERROR"
+
+
 __all__ = [
     "CONTEXT_ENV",
     "CaseSelection",
@@ -403,6 +417,7 @@ __all__ = [
     "identity_row",
     "ids_label",
     "judge_report",
+    "judge_timed_out_report",
     "note_case",
     "parse_report",
     "precheck",

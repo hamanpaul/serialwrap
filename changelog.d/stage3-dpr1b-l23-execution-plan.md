@@ -9,4 +9,6 @@ Stage 3 D-PR1b：L2（TestPilot `serialwrap_regression`）與 L3（`python -m re
 
 L3 在處置表拿掉部分案、且剩下的集合不等於 tier 選案時（擁有者 2026-12-19 裁決 (a)），依 tier 順序逐案 `--only`：監管檢查與寫 config 只做一次，整段共用 suite 期限；單一案的啟動失敗、逾時、preflight 拒跑或報告不可核對只讓本側 INFRA，其餘案照常執行，可核對的 FAIL 不遺失。各案原始報告保存在 `realhw/cases/<id>/`，`realhw/report.json` 由它們合成（`merged` 記 `stage3-l3-merged.v1` 與各原始報告的 SHA256，缺報告的案不補列）；每次呼叫各一筆身分列，`realhw-run.json` 的 `runs` 陣列記每一次呼叫。
 
+L2 與 L3（含單次執行與逐案執行）的引擎逾時後，現存報告照常核對：可核對的 FAIL 保留並使本側 FAIL，逾時的非 FAIL 不當成有效結果。
+
 比較器讀 L2／L3 的 NA 紀錄與改接合成檔屬 T6-2；本側集合為空時的身分核對屬 D-PR3。
