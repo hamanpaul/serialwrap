@@ -1705,9 +1705,12 @@ def assemble_exit(
     # 條件 1：各段的 B release manifest、A 配對包 manifest、m.tools 樹雜湊、處置檔 SHA（與候選 commit）全部相同。
     identity: dict[str, str | None] = {}
     for key in _SEGMENT_IDENTITY_KEYS:
-        values = {segment.get(key) for _location, segment, _diff in valid_segments}
         pattern = _REVISION_TEXT_RE if key == "b_git_revision" else _SHA256_TEXT_RE
-        if len(values) != 1 or not all(isinstance(value, str) and pattern.fullmatch(value) for value in values):
+        raw_values = [segment.get(key) for _location, segment, _diff in valid_segments]
+        # 先逐值驗格式再建集合：list／dict 等不可雜湊的畸形值不得拋 TypeError，一律記成組合問題。
+        well_formed = all(isinstance(value, str) and pattern.fullmatch(value) for value in raw_values)
+        values = set(raw_values) if well_formed else set()
+        if not well_formed or len(values) != 1:
             identity[key] = None
             if valid_segments:
                 problem(f"segments disagree on {key}")
