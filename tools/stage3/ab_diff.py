@@ -708,10 +708,15 @@ def _accepted_cmd_id(rc: int | None, response: Any) -> str | None:
 
 
 def _argv_lineage(argv: Any) -> tuple[str | None, str | None]:
-    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。"""
+    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。
+
+    產生端以注入路由參數之前的 argv 決定標記；落盤的是 ``[啟動器..., --socket|--endpoint, 值, *argv]``，所以只扣掉到
+    第一組路由參數為止的前綴。呼叫者自己帶的全域選項必須保留，否則與產生端的對照結果不同。
+    """
     if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
         return None, None
-    tokens = _logical_tokens(argv)
+    injected = next((index for index, token in enumerate(argv) if token in _ENDPOINT_PATH_FLAGS), None)
+    tokens = _argv_without_cli_path(argv) if injected is None else argv[injected + 2:]
     if tokens[:2] == ["cmd", "submit"]:
         return _OP_SUBMIT, None
     if _CMD_ID_FLAG not in tokens:
