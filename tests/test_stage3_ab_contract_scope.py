@@ -846,19 +846,45 @@ def _auxiliary_declarations(sources: Mapping[str, str]) -> set[str]:
     """宣告輔助 daemon 的呼叫點 ``<檔>::<函式>``（模組層為 ``<module>``）。
 
     不綁定 role 的傳遞方式（keyword、環境變數、dict 都算）：函式內出現字面 ``"auxiliary"`` 或引用同值常數即為宣告；
-    只有比較運算式（harness 判斷 role 用）與型別註記不算。模組層的字面在測試檔與 conftest 算宣告，在其他模組視為
-    常數定義。``role=`` 帶入既非字面、也不是轉傳 ``role`` 的值同樣算宣告，不能藉間接取值繞過。
+    只有兩處不算：比較運算式中被比較的 role 值本身（harness 判斷 role 用；運算元內的呼叫、keyword 等照常掃描），以及
+    型別註記。模組層的字面在測試檔與 conftest 算宣告，在其他模組視為常數定義；但綁到 keyword、dict 的鍵或下標的值
+    （``role="auxiliary"``、``{"SW_…": "auxiliary"}``）不論層級都算宣告。``role=`` 帶入既非字面、也不是轉傳 ``role``
+    的值同樣算宣告，不能藉間接取值繞過。
     """
     trees = {rel: _parsed(rel, text) for rel, text in sources.items()}
     names = _auxiliary_names(trees)
     found: set[str] = set()
 
+    def is_aux_value(node: ast.AST) -> bool:
+        return (_is_aux_constant(node) or (isinstance(node, ast.Name) and node.id in names)
+                or (isinstance(node, ast.Attribute) and node.attr in names))
+
+    def visit_operand(node: ast.AST, rel: str, owner: str | None) -> None:
+        """比較的運算元：只略過 role 值本身（含列舉的元素），其餘子節點照常掃描。"""
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            for item in node.elts:
+                visit_operand(item, rel, owner)
+        elif not is_aux_value(node):
+            visit(node, rel, owner)
+        elif isinstance(node, ast.Attribute):
+            visit(node.value, rel, owner)
+
     def visit(node: ast.AST, rel: str, owner: str | None) -> None:
         if isinstance(node, ast.Compare):
+            for operand in (node.left, *node.comparators):
+                visit_operand(operand, rel, owner)
             return
         here = f"{rel}::{owner or '<module>'}"
         entry = Path(rel).name.startswith("test_") or Path(rel).name == "conftest.py"
         if _is_aux_constant(node) and (owner is not None or entry):
+            found.add(here)
+        bound: list[ast.AST] = []
+        if isinstance(node, ast.Dict):
+            bound = node.values
+        elif isinstance(node, ast.keyword) or (
+                isinstance(node, ast.Assign) and any(isinstance(target, ast.Subscript) for target in node.targets)):
+            bound = [node.value]
+        if any(is_aux_value(value) for value in bound):
             found.add(here)
         if owner is not None and (
                 (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in names)
@@ -898,13 +924,42 @@ def test_auxiliary_role_call_sites_whitelisted():
         (rollback, "_d3_constant"): ("\n\n_D3_ROLE = \"auxiliary\"\n\n\ndef _d3_constant(root):\n"
                                      "    return start_daemon(root, role=_D3_ROLE)\n"),
         (rollback, "_d3_indirect"): "\n\ndef _d3_indirect(root, kind):\n    return start_daemon(root, role=kind)\n",
+        # 宣告包在比較運算式裡：左側、右側、容器元素與屬性的來源都要掃到。
+        (rollback, "_d3_compared_keyword"): (
+            "\n\ndef _d3_compared_keyword(root):\n    assert start_daemon(root, role=\"auxiliary\") is not None\n"),
+        (rollback, "_d3_compared_right"): (
+            "\n\ndef _d3_compared_right(root):\n    assert None is not start_daemon(root, role=\"auxiliary\")\n"),
+        (rollback, "_d3_compared_element"): (
+            "\n\ndef _d3_compared_element(root, seen):\n"
+            "    assert seen not in (None, start_daemon(root, role=\"auxiliary\"))\n"),
+        (rollback, "_d3_compared_attribute"): (
+            "\n\n_D3_ROLE = \"auxiliary\"\n\n\ndef _d3_compared_attribute(root):\n"
+            "    assert start_daemon(root, role=\"auxiliary\")._D3_ROLE != 0\n"),
+        (fixtures, "_d3_compared_environment"): (
+            "\n\ndef _d3_compared_environment(cmd, env):\n"
+            "    assert subprocess.run(cmd, env={**env, \"SW_D3_ROLE\": \"auxiliary\"}).returncode == 0\n"),
+        (rollback, "_d3_compared_constant"): (
+            "\n\n_D3_ROLE = \"auxiliary\"\n\n\ndef _d3_compared_constant(cmd, env):\n"
+            "    assert subprocess.run(cmd, env={**env, \"SW_D3_ROLE\": _D3_ROLE}).returncode == 0\n"),
+        (rollback, "_d3_compared_indirect"): (
+            "\n\ndef _d3_compared_indirect(root, kind):\n    assert start_daemon(root, role=kind) is not None\n"),
+        # 非測試模組的模組層：宣告不能藉「模組層是常數定義」略過。
+        (fixtures, "<module>"): "\n\n_D3_ENV = {\"SW_D3_ROLE\": \"auxiliary\"}\n",
+        ("tests/contract_blackbox/bb_daemon.py", "<module>"): (
+            "\n\n_D3_DAEMON = start_daemon(None, role=\"auxiliary\")\n"),
+        ("tests/contract_blackbox/bb_l15.py", "<module>"): "\n\nos.environ[\"SW_D3_ROLE\"] = \"auxiliary\"\n",
     }
     baseline = _auxiliary_declarations(sources)
     for (rel, function), text in injected.items():
         declared = _auxiliary_declarations({**sources, rel: sources[rel] + text})
         assert f"{rel}::{function}" in declared - _AUXILIARY_CALL_SITES, function
         assert baseline <= declared
-    harmless = "\n\ndef _d3_compare(role):\n    return role == \"auxiliary\"\n"
+    # harness 判斷 role 的寫法不是宣告：與字面、同值常數或列舉比較，以及模組層的常數與列舉定義。
+    harmless = ("\n\n_D3_AUX = \"auxiliary\"\n_D3_ROLES = (\"under_test\", \"auxiliary\")\n"
+                "\n\ndef _d3_compare(role, row):\n"
+                "    if role not in (\"under_test\", \"auxiliary\") or role not in _D3_ROLES:\n"
+                "        raise ValueError(role)\n"
+                "    return role == \"auxiliary\" or role == _D3_AUX or row[\"role\"] in {_D3_AUX}\n")
     assert _auxiliary_declarations({**sources, fixtures: sources[fixtures] + harmless}) == baseline
 
     assert baseline - _AUXILIARY_CALL_SITES == set(), "白名單外宣告了輔助 daemon"
