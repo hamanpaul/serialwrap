@@ -93,6 +93,47 @@ const DROP_WARN_KEYS_MAX: usize = 1024;
 /// issue 355（O6）：孤兒輸入自離線時刻起的保留上限（常數，不可設定）。
 pub(super) const ORPHAN_INPUT_MAX_AGE_NS: Mono = 30_000_000_000;
 
+/// issue 355：line-buffer console 孤兒整行的組行狀態。`contrib` 為目前這一行各來源段的 secret 判定（保留每段原判定，
+/// 不只看帶終止符的最後一段）；`bytes` 為目前這一行已收下的原始位元組數（丟棄紀錄用，不含內容）。
+struct OrphanLineAssembly {
+    client_id: String,
+    client_lifetime: u64,
+    input_epoch: u64,
+    editor: LineEditor,
+    contrib: Vec<Option<SecretTx>>,
+    bytes: usize,
+    overflow_pending: bool,
+}
+
+impl OrphanLineAssembly {
+    /// 一行的 secret 判定：任一來源段在接收當下處於密碼窗口，整行照 secret 處理（line 命令以整行為遮罩單位，
+    /// 不能只遮一部分）；都不是時沿用最後一段（帶終止符者）的判定，與 live line 路徑相同。
+    fn line_secret(&self) -> Option<SecretTx> {
+        self.contrib
+            .iter()
+            .flatten()
+            .find(|secret| {
+                secret
+                    .window_snapshot
+                    .and_then(|snapshot| snapshot.generation())
+                    .is_some()
+            })
+            .cloned()
+            .or_else(|| self.contrib.last().cloned().flatten())
+    }
+
+    /// 結束目前這一行：回傳其丟棄摘要並清空累計。
+    fn take_drop(&mut self) -> OrphanDrop {
+        self.contrib.clear();
+        OrphanDrop {
+            client_id: self.client_id.clone(),
+            client_lifetime: self.client_lifetime,
+            input_epoch: self.input_epoch,
+            bytes: std::mem::take(&mut self.bytes),
+        }
+    }
+}
+
 /// D-06：arbiter 拒絕時寫 WARNING 的錯誤碼集合。
 const LINE_REJECT_WARN_CODES: [&str; 3] = ["CMD_TOO_LONG", "SESSION_QUEUE_FULL", "SESSION_NOT_READY"];
 
@@ -218,6 +259,7 @@ impl SessionCore {
             class: TxClass::HumanRaw,
             len: first.len(),
             secret_tx: None,
+            orphan: None,
         };
         self.emit_human_tx(first_tag, None, first, &mut effects);
         let backlog_tag = HumanTxTag {
@@ -228,6 +270,7 @@ impl SessionCore {
             class: TxClass::HumanRaw,
             len: backlog.len(),
             secret_tx: None,
+            orphan: None,
         };
         self.push_backlog(
             BacklogItem {
@@ -373,6 +416,23 @@ impl SessionCore {
         ));
     }
 
+    /// 把 lane 中被丟棄的孤兒回放項目併入同一 client（同一 lifetime、同一 input_epoch）的丟棄摘要。
+    fn merge_orphan_drop(drops: &mut Vec<OrphanDrop>, tag: &HumanTxTag, bytes: usize) {
+        match drops.iter_mut().find(|drop| {
+            drop.client_id == tag.client_id
+                && drop.client_lifetime == tag.client_lifetime
+                && drop.input_epoch == tag.input_epoch
+        }) {
+            Some(drop) => drop.bytes = drop.bytes.saturating_add(bytes),
+            None => drops.push(OrphanDrop {
+                client_id: tag.client_id.clone(),
+                client_lifetime: tag.client_lifetime,
+                input_epoch: tag.input_epoch,
+                bytes,
+            }),
+        }
+    }
+
     fn console_input_rejected_meta(
         client_id: &str,
         lifetime: u64,
@@ -411,6 +471,22 @@ impl SessionCore {
             conn_epoch: self.generations.conn_epoch,
             line_console,
         };
+        if let Some(lifetime) = self
+            .human
+            .consoles
+            .get(client_id)
+            .map(|c| c.client_lifetime)
+            .filter(|lifetime| self.human.lane.has_any_for(client_id, *lifetime))
+        {
+            // 該 client 仍有 lane 項目時記住實際離線時刻：延後移除完成時再次呼叫不覆寫；回放撤銷放回前端時據此
+            // 計算保留期限。
+            self.offline_marks
+                .entry((client_id.to_string(), lifetime))
+                .or_insert(OrphanMark {
+                    line_console: false,
+                    ..mark
+                });
+        }
         let Some(split) = self.human.deferred_mut().orphan_client(client_id, mark) else {
             return;
         };
@@ -454,6 +530,21 @@ impl SessionCore {
         if self.human.deferred_has_orphans() {
             self.drop_stale_orphans(now, &mut fx);
         }
+        if !self.offline_marks.is_empty() {
+            let lane = &self.human.lane;
+            let pending = &self.pending_console_removals;
+            self.offline_marks.retain(|(client_id, lifetime), _| {
+                lane.has_any_for(client_id, *lifetime)
+                    || pending.contains_key(&(client_id.clone(), *lifetime))
+            });
+        }
+        if !self.orphan_inflight_reasons.is_empty() {
+            // 在途那筆（或 drain 後的 Phase 1 帳本）已結算者的 reason 不再需要。
+            let in_flight = self.human.lane.in_flight().map(|tag| tag.seq);
+            let phase1 = self.human.lane.phase1_orphan_seq();
+            self.orphan_inflight_reasons
+                .retain(|seq, _| Some(*seq) == in_flight || Some(*seq) == phase1);
+        }
         let at = self
             .human
             .earliest_orphan_at()
@@ -486,21 +577,63 @@ impl SessionCore {
         let Some(first) = items.first() else {
             return;
         };
-        let client_id = first.replay.client_id.clone();
-        let mut editor = LineEditor::new();
-        let mut last_secret = None;
+        let mut asm = OrphanLineAssembly {
+            client_id: first.replay.client_id.clone(),
+            client_lifetime: first.replay.client_lifetime,
+            input_epoch: self.generations.input_epoch,
+            editor: LineEditor::new(),
+            contrib: Vec::new(),
+            bytes: 0,
+            overflow_pending: false,
+        };
         for item in items {
-            let out = editor.consume(&item.replay.bytes);
-            for line in out.lines {
-                let secret = Self::orphan_line_secret(&item.secret_tx, &line);
-                self.submit_console_line(&client_id, line, secret, now, fx);
+            let bytes = item.replay.bytes;
+            let mut start = 0;
+            while start < bytes.len() {
+                let end = console_input_segment_end(&bytes, start);
+                // 同 live line 路徑（`console_line_input`）：一筆輸入的 secret 判定只套用在它的第一段。
+                let secret = (start == 0).then(|| item.secret_tx.clone()).flatten();
+                self.orphan_line_segment(&mut asm, &bytes[start..end], Some(secret), now, fx);
+                start = end;
             }
-            last_secret = item.secret_tx;
         }
-        if editor.buffered_len() > 0 {
-            for line in editor.consume(b"\r").lines {
-                let secret = Self::orphan_line_secret(&last_secret, &line);
-                self.submit_console_line(&client_id, line, secret, now, fx);
+        if asm.editor.buffered_len() > 0 || asm.overflow_pending {
+            // O2：probe 窗口內的整行沒有終止符也視為完整行。
+            self.orphan_line_segment(&mut asm, b"\r", None, now, fx);
+        }
+    }
+
+    /// 孤兒整行的一段：照 line editor 規則組行；完成的行照一般 human 行提交，line editor 或 arbiter 不收的行
+    /// 照 O5 記錄（不含內容）。`secret` 為 `None` 表示補上的終止符（不計 bytes、不參與 secret 判定）。
+    fn orphan_line_segment(
+        &mut self,
+        asm: &mut OrphanLineAssembly,
+        segment: &[u8],
+        secret: Option<Option<SecretTx>>,
+        now: Mono,
+        fx: &mut Vec<Effect>,
+    ) {
+        if let Some(secret) = secret {
+            asm.contrib.push(secret);
+            asm.bytes = asm.bytes.saturating_add(segment.len());
+        }
+        let out = asm.editor.consume(segment);
+        if asm.editor.take_overflow_started() > 0 {
+            asm.overflow_pending = true;
+        }
+        for _ in 0..out.overflowed_lines {
+            asm.overflow_pending = false;
+            let drop = asm.take_drop();
+            self.record_orphan_drop(&drop, "line_overflow", fx);
+        }
+        for line in out.lines {
+            let secret = Self::orphan_line_secret(&asm.line_secret(), &line);
+            let drop = asm.take_drop();
+            if self
+                .admit_console_line(&asm.client_id, line, secret, now, fx)
+                .is_err()
+            {
+                self.record_orphan_drop(&drop, "line_rejected", fx);
             }
         }
     }
@@ -567,7 +700,10 @@ impl SessionCore {
                 .lane
                 .in_flight_job()
                 .filter(|job| {
-                    job.tag.client_id == client_id && job.tag.client_lifetime == lifetime
+                    // issue 355：在途的孤兒輸入回放另由 `orphan_inflight_reasons` 記錄。
+                    job.tag.orphan.is_none()
+                        && job.tag.client_id == client_id
+                        && job.tag.client_lifetime == lifetime
                 })
                 .map(|job| PendingConsoleInputRejection {
                     seq: job.tag.seq,
@@ -706,14 +842,32 @@ impl SessionCore {
         for drop in &orphans {
             self.record_orphan_drop(drop, reason.as_str(), fx);
         }
+        // issue 355（O8）：在途的孤兒回放若因此未送出，結算時照該 reason 記錄一次。
+        if let Some(job) = self
+            .human
+            .lane
+            .in_flight_job()
+            .filter(|job| job.tag.orphan.is_some() && job.tag.input_epoch != epoch)
+        {
+            self.orphan_inflight_reasons.insert(job.tag.seq, reason.as_str());
+        }
         let mut dropped = self.human.deferred_mut().invalidate_all();
         let stale = self.human.lane.drop_stale(epoch);
         let mut replays_dropped = 0usize;
+        let mut lane_orphans: Vec<OrphanDrop> = Vec::new();
         for item in &stale {
-            dropped += item.payload.len();
             if matches!(item.kind, BacklogKind::Replay { .. }) {
                 replays_dropped += 1;
             }
+            if item.tag.orphan.is_some() {
+                // issue 355（O7、O8）：lane 中尚未送出的孤兒回放照該 reason 記錄（同一 client 合併為一筆）。
+                Self::merge_orphan_drop(&mut lane_orphans, &item.tag, item.payload.len());
+                continue;
+            }
+            dropped += item.payload.len();
+        }
+        for drop in &lane_orphans {
+            self.record_orphan_drop(drop, reason.as_str(), fx);
         }
         if replays_dropped > 0 {
             self.hold_settled(replays_dropped);
@@ -781,8 +935,11 @@ impl SessionCore {
         let epoch = self.generations.input_epoch;
         for item in items {
             let ClassifiedReplay {
-                replay, secret_tx, ..
+                replay,
+                secret_tx,
+                orphan,
             } = item;
+            // issue 355（O8）：孤兒身分隨 lane 項目保留到結算。
             self.lane_submit(
                 &replay.client_id,
                 replay.client_lifetime,
@@ -790,6 +947,7 @@ impl SessionCore {
                 TxClass::HumanReplay,
                 Some(hold_id),
                 secret_tx,
+                orphan,
                 replay.bytes,
                 fx,
             );
@@ -845,8 +1003,9 @@ impl SessionCore {
             return;
         }
         let epoch = self.generations.input_epoch;
-        // issue 355（O8）：屬於已離線 client 的項目照孤兒輸入放回（離線時刻以放回當下計），不得無聲消失。
-        let orphan = OrphanMark {
+        // issue 355（O8）：已是孤兒的項目沿用原標記；屬於已離線（含延後移除中）client 的項目照孤兒輸入放回，
+        // 離線時刻取實際離線當下（查無時以放回當下計），不得無聲消失。
+        let now_mark = OrphanMark {
             at: self.now_cache,
             conn_epoch: self.generations.conn_epoch,
             line_console: false,
@@ -854,7 +1013,12 @@ impl SessionCore {
         let restored: Vec<(ClassifiedReplay, u64)> = items
             .into_iter()
             .map(|(tag, bytes)| {
-                let gone = !self.human.is_live(&tag.client_id, tag.client_lifetime);
+                let key = (tag.client_id.clone(), tag.client_lifetime);
+                let gone = !self.human.is_live(&tag.client_id, tag.client_lifetime)
+                    || self.pending_console_removals.contains_key(&key);
+                let orphan = tag.orphan.or_else(|| {
+                    gone.then(|| self.offline_marks.get(&key).copied().unwrap_or(now_mark))
+                });
                 (
                     ClassifiedReplay {
                         replay: Replay {
@@ -864,7 +1028,7 @@ impl SessionCore {
                             bytes,
                         },
                         secret_tx: tag.secret_tx,
-                        orphan: gone.then_some(orphan),
+                        orphan,
                     },
                     tag.input_epoch,
                 )
@@ -888,6 +1052,7 @@ impl SessionCore {
         class: TxClass,
         hold: Option<u64>,
         secret_tx: Option<SecretTx>,
+        orphan: Option<OrphanMark>,
         payload: Vec<u8>,
         fx: &mut Vec<Effect>,
     ) {
@@ -900,6 +1065,7 @@ impl SessionCore {
             class,
             len: payload.len(),
             secret_tx,
+            orphan,
         };
         if self.human.lane.in_flight().is_some() {
             let kind = match hold {
@@ -915,11 +1081,25 @@ impl SessionCore {
     fn push_backlog(&mut self, item: BacklogItem, fx: &mut Vec<Effect>) {
         let cid = item.tag.client_id.clone();
         if let Err(removed) = self.human.lane.push_backlog(item) {
-            let dropped: usize = removed.iter().map(|b| b.payload.len()).sum();
-            fx.push(Effect::Warn(format!(
-                "human TX backlog 超過 262144 bytes，整段清空（com={} client_id={cid} dropped={dropped}）",
-                self.profile.com
-            )));
+            // issue 355（O8）：被清掉的孤兒回放（只可能是本筆）照 O5 另行記錄，不併入一般 WARNING。
+            let mut orphans: Vec<OrphanDrop> = Vec::new();
+            let mut dropped = 0usize;
+            for b in &removed {
+                if b.tag.orphan.is_some() {
+                    Self::merge_orphan_drop(&mut orphans, &b.tag, b.payload.len());
+                } else {
+                    dropped += b.payload.len();
+                }
+            }
+            if dropped > 0 || orphans.is_empty() {
+                fx.push(Effect::Warn(format!(
+                    "human TX backlog 超過 262144 bytes，整段清空（com={} client_id={cid} dropped={dropped}）",
+                    self.profile.com
+                )));
+            }
+            for drop in &orphans {
+                self.record_orphan_drop(drop, "backlog_overflow", fx);
+            }
             self.settle_removed_replays(&removed);
         }
     }
@@ -1000,7 +1180,17 @@ impl SessionCore {
                 if self.generations.conn_epoch == Some(epoch) && report_matches {
                     fx.push(Effect::SettleTx { epoch, op_id });
                 }
-                if report_matches && report.result.outcome == TxOutcome::NotSubmitted {
+                let orphan_reason = self.orphan_inflight_reasons.remove(&tag.seq);
+                if report_matches && report.result.outcome == TxOutcome::NotSubmitted && tag.orphan.is_some() {
+                    // issue 355（O8）：drain 前在途的孤兒回放未送出：照失效 reason 記錄一次。
+                    let drop = OrphanDrop {
+                        client_id: tag.client_id.clone(),
+                        client_lifetime: tag.client_lifetime,
+                        input_epoch: tag.input_epoch,
+                        bytes: tag.len,
+                    };
+                    self.record_orphan_drop(&drop, orphan_reason.unwrap_or("connection_changed"), &mut fx);
+                } else if report_matches && report.result.outcome == TxOutcome::NotSubmitted {
                     if let Some(rejection) = self.pending_console_input_rejections.remove(&tag.seq) {
                         self.record_console_input_rejection(
                             &rejection.client_id,
@@ -1020,6 +1210,7 @@ impl SessionCore {
             return fx;
         };
         let pending_rejection = self.pending_console_input_rejections.remove(&tag.seq);
+        let orphan_reason = self.orphan_inflight_reasons.remove(&tag.seq);
         if self.generations.conn_epoch == Some(report.epoch) {
             fx.push(Effect::SettleTx {
                 epoch: report.epoch,
@@ -1033,7 +1224,16 @@ impl SessionCore {
             TxOutcome::Completed(n) => fx.push(self.tx_incomplete_warn(&cid, "partial", n, len)),
             TxOutcome::Unknown { confirmed } => fx.push(self.tx_incomplete_warn(&cid, "unknown", confirmed, len)),
             TxOutcome::NotSubmitted => {
-                if job.tag.input_epoch != self.generations.input_epoch {
+                if job.tag.input_epoch != self.generations.input_epoch && job.tag.orphan.is_some() {
+                    // issue 355（O8）：在途孤兒回放因 BC-02 失效未送出：照該 reason 記錄一次。
+                    let drop = OrphanDrop {
+                        client_id: cid.clone(),
+                        client_lifetime: job.tag.client_lifetime,
+                        input_epoch: job.tag.input_epoch,
+                        bytes: len,
+                    };
+                    self.record_orphan_drop(&drop, orphan_reason.unwrap_or("connection_changed"), &mut fx);
+                } else if job.tag.input_epoch != self.generations.input_epoch {
                     if let Some(rejection) = pending_rejection {
                         self.record_console_input_rejection(
                             &rejection.client_id,
@@ -1196,6 +1396,7 @@ impl SessionCore {
                 class: TxClass::HumanRaw,
                 len: bytes.len(),
                 secret_tx,
+                orphan: None,
             };
             self.push_backlog(
                 BacklogItem {
@@ -1227,19 +1428,15 @@ impl SessionCore {
         }
         let epoch = self.generations.input_epoch;
         let items = self.human.take_replay(epoch);
-        let (orphans, items): (Vec<ClassifiedReplay>, Vec<ClassifiedReplay>) =
-            items.into_iter().partition(|item| item.orphan.is_some());
-        if !orphans.is_empty() {
-            // issue 355（O4）：孤兒輸入不需 client 存活；raw 孤兒取得 D-22 hold，line 孤兒照 line 規則提交。
-            if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
-                self.human.replay_after_revoked = true;
-                let back = orphans.into_iter().map(|item| (item, epoch)).collect();
-                self.human.deferred_mut().restore_classified_front(back, epoch);
-            } else {
-                self.dispatch_replays(orphans, &mut fx);
-            }
-        }
+        // issue 355（O4）：依原插入順序逐項路由；相鄰的孤兒輸入成批處理（孤兒不需 client 存活：raw 孤兒取得
+        // D-22 hold，line 孤兒照 line 規則提交），在線 client 照既有 raw／line 路由。
+        let mut orphans: Vec<ClassifiedReplay> = Vec::new();
         for item in items {
+            if item.orphan.is_some() {
+                orphans.push(item);
+                continue;
+            }
+            self.route_probe_orphans(std::mem::take(&mut orphans), epoch, &mut fx);
             let ClassifiedReplay {
                 replay, secret_tx, ..
             } = item;
@@ -1283,7 +1480,22 @@ impl SessionCore {
                 ),
             }
         }
+        self.route_probe_orphans(orphans, epoch, &mut fx);
         fx
+    }
+
+    /// probe 收尾的一批相鄰孤兒輸入：回放授權已撤銷時照原樣放回 deferred（等下一個回放點），否則照回放處理。
+    fn route_probe_orphans(&mut self, orphans: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
+        if orphans.is_empty() {
+            return;
+        }
+        if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
+            self.human.replay_after_revoked = true;
+            let back = orphans.into_iter().map(|item| (item, epoch)).collect();
+            self.human.deferred_mut().restore_classified_front(back, epoch);
+        } else {
+            self.dispatch_replays(orphans, fx);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1325,6 +1537,7 @@ impl SessionCore {
                         TxClass::HumanRaw,
                         None,
                         secret_tx,
+                        None,
                         bytes,
                         fx,
                     );
@@ -1445,10 +1658,33 @@ impl SessionCore {
         now: Mono,
         fx: &mut Vec<Effect>,
     ) -> bool {
+        let bytes = line.len();
+        match self.admit_console_line(client_id, line, secret_tx, now, fx) {
+            Ok(()) => true,
+            Err(code) => {
+                if LINE_REJECT_WARN_CODES.contains(&code.as_str()) {
+                    fx.push(Effect::Warn(format!(
+                        "console line 被拒（com={} client_id={client_id} error_code={code} bytes={bytes}）",
+                        self.profile.com
+                    )));
+                }
+                false
+            }
+        }
+    }
+
+    /// 一行 human console 命令進 arbiter；被拒時回 error_code（WARNING 由呼叫端決定）。
+    fn admit_console_line(
+        &mut self,
+        client_id: &str,
+        line: String,
+        secret_tx: Option<SecretTx>,
+        now: Mono,
+        fx: &mut Vec<Effect>,
+    ) -> Result<(), String> {
         let mode = human_console_mode(&line, self.path_flavor)
             .as_str()
             .to_string();
-        let bytes = line.len();
         let req = SubmitReq {
             session_id: self.sid.clone(),
             command: line,
@@ -1475,18 +1711,13 @@ impl SessionCore {
                 self.note_tick_close_interactive(&admitted.queued);
                 self.queue.push(admitted.queued, &self.deps.registry);
                 fx.extend(self.start_next(now));
-                true
+                Ok(())
             }
-            Err(result) => {
-                let code = result.get("error_code").and_then(PyValue::as_str).unwrap_or("");
-                if LINE_REJECT_WARN_CODES.contains(&code) {
-                    fx.push(Effect::Warn(format!(
-                        "console line 被拒（com={} client_id={client_id} error_code={code} bytes={bytes}）",
-                        self.profile.com
-                    )));
-                }
-                false
-            }
+            Err(result) => Err(result
+                .get("error_code")
+                .and_then(PyValue::as_str)
+                .unwrap_or("")
+                .to_string()),
         }
     }
 
@@ -1539,14 +1770,15 @@ impl SessionCore {
         if !self.human.is_live(client_id, lifetime) {
             return Vec::new();
         }
+        // issue 355（O2、O3）：離線當下就切割——完整行留作孤兒輸入、殘片記錄後丟棄（含 lane 仍有 backlog 而延後移除
+        // console 紀錄的情況，離線時刻從此刻起算）；console 照現況立即移除，只有既有的 lane backlog 延後移除維持現狀。
+        self.orphan_client_input(client_id, None, &mut fx);
         if self.start_pending_console_removal(client_id, lifetime, PendingConsoleRemoval::Drop) {
             self.human.peer_present.insert(client_id.to_string(), false);
             self.forget_tcp_console_mirror_for_client(client_id, lifetime);
             self.sync_tcp_console_lease(self.now_cache);
             return fx;
         }
-        // issue 355（O2、O3）：完整行留作孤兒輸入、殘片記錄後丟棄；console 照現況立即移除。
-        self.orphan_client_input(client_id, None, &mut fx);
         let before = self.human.ownership.interactive_owner.clone();
         self.human.ownership.on_drop(client_id);
         self.after_owner_change(before);

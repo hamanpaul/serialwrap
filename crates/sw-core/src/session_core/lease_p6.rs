@@ -545,6 +545,10 @@ impl SessionCore {
             .consoles
             .get(client_id)
             .map(|record| record.client_lifetime);
+        // issue 355（O2、O3）：與斷線同一套處理；延後移除 console 紀錄時也在此刻切割並記住離線時刻。
+        let mut fx = Vec::new();
+        self.orphan_client_input(client_id, None, &mut fx);
+        self.fx_buf.extend(fx);
         if let Some(lifetime) = lifetime.filter(|lifetime| {
             self.start_pending_console_removal(
                 client_id,
@@ -561,10 +565,6 @@ impl SessionCore {
             });
             return true;
         }
-        // issue 355（O2、O3）：與斷線同一套處理。
-        let mut fx = Vec::new();
-        self.orphan_client_input(client_id, None, &mut fx);
-        self.fx_buf.extend(fx);
         let before = self.human.ownership.interactive_owner.clone();
         self.human.ownership.on_detach(client_id);
         self.after_owner_change(before);

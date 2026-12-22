@@ -698,6 +698,10 @@ pub struct SessionCore {
     orphan_timer_at: Option<Mono>,
     /// issue 355：`orphan_timer_at` 自上次取用後已改變。
     orphan_timer_dirty: bool,
+    /// issue 355：已離線 client（同一 lifetime）的離線標記；只在其仍有 lane 項目或延後移除時保留（restore_front 用）。
+    offline_marks: HashMap<(String, u64), crate::deferred::OrphanMark>,
+    /// issue 355（O8）：在途孤兒回放於 BC-02 失效時記下的 reason（以 lane seq 為 key），結算為未送出時據以記錄。
+    orphan_inflight_reasons: HashMap<u64, &'static str>,
     /// 單次事件的帳本觀測值；事件結束即丟棄，不保存第二份生命週期狀態。
     custody_observation: Option<crate::custody::CustodyBarrier>,
     /// 本事件明確發出 AdoptBridge 的 epoch；不能從既有 conn_epoch 推定這次已完成所有權移交。
@@ -1132,6 +1136,8 @@ impl SessionCore {
             human_gate: human_gate::HumanGateState::default(),
             orphan_timer_at: None,
             orphan_timer_dirty: false,
+            offline_marks: HashMap::new(),
+            orphan_inflight_reasons: HashMap::new(),
             custody_observation: None,
             custody_transfers: Vec::new(),
             custody_attach_replies: Vec::new(),

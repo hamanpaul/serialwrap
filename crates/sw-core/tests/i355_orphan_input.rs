@@ -59,6 +59,8 @@ const A_ECHO: &[u8] = b"sleep 1\r\n";
 const A_PROMPT: &[u8] = b"\r\nroot@t:/# ";
 const H_LINE: &[u8] = b"echo H\r";
 const H_REPLY: &[u8] = b"echo H\r\nH\r\nroot@t:/# ";
+/// BC-02 失效點 boot_banner 的觸發 RX。
+const BANNER: &[u8] = b"U-Boot 2024.04\r\n";
 const PASSWORD_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    password_regex: 'Password:'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}\n";
 
 // ---------------------------------------------------------------------------
@@ -569,7 +571,8 @@ fn i355_orphan_invalidated_by_boot_banner() {
     assert_actor_no_record(h, HUMAN, "D03：banner 之前");
     advance_to(h, t0 + 30 * MS);
     h.inject_rx_reader_processed(b"U-Boot 2024.04\r\n");
-    let _ = h.get_state();
+    // reader 的 RX 事件走 data lane，與 get_state 的 control lane 沒有先後保證：等到明確的失效紀錄出現。
+    h.wait_for("banner 已由 actor 處理", |h| !rejections(h, HUMAN).is_empty());
     assert_actor_drop(h, HUMAN, "boot_banner", H_LINE.len(), H_LINE, "D03：banner 之後");
     advance_to(h, t0 + 5 * SEC);
     assert_eq!(tx_count(h, H_LINE), 0, "D03：孤兒輸入不得送出");
@@ -1052,4 +1055,245 @@ fn i355_no_orphan_no_timer() {
         "D17：不得多寫 {REJECTED}：{new_metas:?}"
     );
     assert!(console_ids(h).iter().any(|id| id == HUMAN), "D17：console 仍在線");
+}
+
+// ---------------------------------------------------------------------------
+// 審查補測（F1～F5）
+// ---------------------------------------------------------------------------
+
+/// D08 的配置（lane 有 backlog、console 紀錄延後移除），deferred 為 `echo H\recho HA`，回傳 A。
+fn backlog_rig(deferred: &[u8]) -> (CoreHarness, StartedCmd) {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    h.set_auto_complete_human_tx(false);
+    h.input("c1", b"echo F\r"); // 在途、不結算
+    h.input("c1", b"echo B\r"); // backlog
+    let a = h.start_foreground_command("sleep 1");
+    h.seed_deferred("c1", deferred);
+    (h, a)
+}
+
+/// 依序結算所有在途 human TX，直到 lane 清空。
+fn settle_all(h: &mut CoreHarness) {
+    let mut settled = 0;
+    while settled < h.human_tx().len() {
+        let (_, _, payload) = h.human_tx()[settled].clone();
+        h.complete_human_tx(TxOutcome::Completed(payload.len()), None);
+        settled += 1;
+    }
+}
+
+/// F1：lane 有 backlog 而延後移除 console 紀錄時，仍在實際離線當下切割：殘片立即丟棄並記錄，完整行在 backlog
+/// 之後恰好送出一次。
+#[test]
+fn i355_lane_backlog_fragment_dropped_at_disconnect() {
+    let (mut h, a) = backlog_rig(b"echo H\recho HA");
+    h.disconnect("c1");
+    let warns = warns_for(&h.warns(), "c1");
+    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_fragment", 7, b"echo HA", "F1：離線當下");
+    finish_op(&mut h, a.op_id);
+    settle_all(&mut h);
+    let order = h.tx_order();
+    for payload in [b"echo F\r".as_slice(), b"echo B\r", H_LINE] {
+        assert_eq!(count_tx(&order, payload), 1, "F1：{:?} 恰好送出一次：{order:?}", String::from_utf8_lossy(payload));
+    }
+    assert!(
+        !order.iter().any(|(_, p)| p.windows(7).any(|w| w == b"echo HA")),
+        "F1：殘片不得送出：{order:?}"
+    );
+    let pos = |p: &[u8]| order.iter().position(|(_, x)| x.as_slice() == p).unwrap();
+    assert!(pos(b"echo B\r") < pos(H_LINE), "F1：backlog 在前：{order:?}");
+    assert!(!h.core.human_console().consoles.contains_key("c1"), "F1：lane 清空後完成移除");
+    let warns = warns_for(&h.warns(), "c1");
+    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_fragment", 7, b"echo HA", "F1：結束時");
+}
+
+/// F1：延後移除期間的孤兒完整行同樣自實際離線時刻起算 30 秒：td+30 s−1 ns 仍保留，td+30 s 丟棄並記錄
+/// `client_gone_expired`，之後不送出。
+#[test]
+fn i355_lane_backlog_orphan_expires() {
+    let (mut h, a) = backlog_rig(H_LINE);
+    h.disconnect("c1");
+    assert_harness_no_record(&h, "c1", "F1：離線之後");
+    h.advance(Duration::from_nanos(ORPHAN_AGE - 1));
+    assert_harness_no_record(&h, "c1", "F1：td+30 s−1 ns");
+    h.advance(Duration::from_nanos(1));
+    let warns = warns_for(&h.warns(), "c1");
+    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_expired", H_LINE.len(), H_LINE, "F1：td+30 s");
+    finish_op(&mut h, a.op_id);
+    settle_all(&mut h);
+    let order = h.tx_order();
+    assert_eq!(count_tx(&order, H_LINE), 0, "F1：逾時後不得送出：{order:?}");
+    assert_eq!(count_tx(&order, b"echo B\r"), 1, "F1：backlog 照送：{order:?}");
+    let warns = warns_for(&h.warns(), "c1");
+    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_expired", H_LINE.len(), H_LINE, "F1：結束時");
+}
+
+/// login probe 窗口：primary（raw owner）＋兩個 line-buffer console，回傳 (harness, epoch, fsm_gen)。
+fn probe_rig(profile: &str, lines: &[&str]) -> (CoreHarness, u64, u64) {
+    let mut h = CoreHarness::new(profile);
+    h.to_attached(Some("PROMPT_UNAVAILABLE"));
+    h.connect_stream_console("primary", ConsoleTransportKind::TcpTelnet);
+    for cid in lines {
+        h.connect_stream_console(cid, ConsoleTransportKind::TcpTelnet);
+    }
+    // primary 的 TCP mirror lease 關閉（console 保留），讓 line console 的命令得以實際執行。
+    let interactive_id = h.core.active_lease().expect("TCP raw owner mirror lease").interactive_id.clone();
+    let response = h
+        .rpc(SessionRequest::InteractiveClose { interactive_id })
+        .expect("interactive-close RPC");
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)), "{response:?}");
+    let (epoch, fsm_gen) = start_login(&h.advance(Duration::from_secs(4))).expect("應開始原橋自動 probe");
+    (h, epoch, fsm_gen)
+}
+
+fn login_ready(h: &mut CoreHarness, epoch: u64, fsm_gen: u64) -> Vec<Effect> {
+    let fx = h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    });
+    assert_eq!(h.core.state(), SessionState::Ready);
+    fx
+}
+
+fn human_line_records(h: &CoreHarness, cid: &str) -> Vec<PyDict> {
+    h.reg
+        .records_for_test()
+        .into_iter()
+        .filter(|r| r.get("source").and_then(PyValue::as_str) == Some(format!("human:{cid}").as_str()))
+        .collect()
+}
+
+/// F2：probe 期間在線的 A 先輸入、之後輸入的 B 離線；probe 收尾依首次插入順序：A 的行先於 B 的孤兒行提交。
+#[test]
+fn i355_probe_orphan_keeps_insertion_order() {
+    let (mut h, epoch, fsm_gen) = probe_rig(SHELL_PROFILE, &["la", "lb"]);
+    h.input("la", b"echo A\r");
+    h.input("lb", b"echo B\r");
+    h.disconnect("lb");
+    assert!(!h.core.human_console().consoles.contains_key("lb"), "F2：B 立即離線");
+    let fx = login_ready(&mut h, epoch, fsm_gen);
+    let _ = fx;
+    let order: Vec<String> = h
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter_map(|r| r.get("source").and_then(PyValue::as_str).map(str::to_string))
+        .filter(|s| s == "human:la" || s == "human:lb")
+        .collect();
+    assert_eq!(order, vec!["human:la".to_string(), "human:lb".to_string()], "F2：依首次插入順序提交");
+    assert_harness_no_record(&h, "lb", "F2");
+}
+
+/// F3：line-buffer console 的孤兒整行跨兩個來源分段時，保留各段的 secret 判定：任一段在密碼窗口內收到，整行照
+/// secret 處理（line 命令以整行為遮罩單位）；兩段都不在密碼窗口時照一般行。
+#[test]
+fn i355_orphan_line_secret_across_spans() {
+    // (第一段在密碼窗口, 第二段在密碼窗口, 預期遮罩)
+    for (first_secret, second_secret, masked) in [(true, false, true), (false, true, true), (false, false, false)] {
+        let what = format!("F3 first={first_secret} second={second_secret}");
+        let (mut h, epoch, fsm_gen) = probe_rig(PASSWORD_PROFILE, &["line"]);
+        let window = |h: &mut CoreHarness, on: bool| {
+            h.rx.observe_password_prompt_bytes(if on { b"Password: ".as_slice() } else { b"\r\n" });
+        };
+        window(&mut h, first_secret);
+        h.input("line", b"s3cr");
+        window(&mut h, false);
+        window(&mut h, second_secret);
+        h.input("line", b"etPW\r");
+        window(&mut h, false);
+        h.disconnect("line");
+        assert_harness_no_record(&h, "line", &format!("{what}：離線之後"));
+        let fx = login_ready(&mut h, epoch, fsm_gen);
+        let commands: Vec<_> = fx
+            .iter()
+            .filter_map(|e| match e {
+                Effect::StartOp { spec: sw_core::op_runner::OpSpec::Command(c), .. }
+                    if c.req.source == "human:line" => Some(c.req.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands.len(), 1, "{what}：整行照送一次：{commands:?}");
+        assert_eq!(commands[0].command, "s3cretPW", "{what}");
+        let secret = commands[0].secret_tx.as_ref().is_some_and(|s| s.window_active_for_test());
+        assert_eq!(secret, masked, "{what}：secret 判定");
+        assert_eq!(human_line_records(&h, "line").len(), 1, "{what}");
+        assert_harness_no_record(&h, "line", &format!("{what}：結束時"));
+    }
+}
+
+/// F4：孤兒回放已交給 lane（第一筆在途、孤兒排在 backlog）時遇到 BC-02 失效點（boot banner）：backlog 中的孤兒
+/// 未送出，照該 reason 恰記錄一次；在途的孤兒若因失效未送出，結算時同樣恰記錄一次。
+#[test]
+fn i355_lane_orphan_invalidated_recorded() {
+    // backlog 中的孤兒回放。
+    {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        h.attach_pty_console("c1", true);
+        h.set_auto_complete_human_tx(false);
+        h.input("c1", b"echo F\r"); // 在途、不結算
+        let a = h.start_foreground_command("sleep 1");
+        h.seed_deferred("c1", H_LINE);
+        h.disconnect("c1");
+        assert_harness_no_record(&h, "c1", "F4 backlog：離線之後");
+        finish_op(&mut h, a.op_id);
+        assert_eq!(h.human_tx().len(), 1, "F4 backlog：孤兒回放排在在途的 F 之後");
+        h.rx(BANNER);
+        let warns = warns_for(&h.warns(), "c1");
+        assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "boot_banner", H_LINE.len(), H_LINE, "F4 backlog");
+        settle_all(&mut h);
+        assert_eq!(count_tx(&h.tx_order(), H_LINE), 0, "F4 backlog：不得送出");
+        let warns = warns_for(&h.warns(), "c1");
+        assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "boot_banner", H_LINE.len(), H_LINE, "F4 backlog：結束時");
+    }
+    // 在途的孤兒回放：失效後回報未送出。
+    {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        h.attach_pty_console("c1", true);
+        h.set_auto_complete_human_tx(false);
+        let a = h.start_foreground_command("sleep 1");
+        h.input("c1", H_LINE);
+        assert_eq!(h.deferred_len("c1"), H_LINE.len());
+        h.disconnect("c1");
+        let fx = finish_op(&mut h, a.op_id);
+        assert_eq!(human_txs(&fx).len(), 1, "孤兒回放在途");
+        h.rx(BANNER);
+        assert_harness_no_record(&h, "c1", "F4 在途：結算之前");
+        h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::InputStale));
+        let warns = warns_for(&h.warns(), "c1");
+        assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "boot_banner", H_LINE.len(), H_LINE, "F4 在途");
+        assert_eq!(count_tx(&h.tx_order(), H_LINE), 1, "F4 在途：只有那一次未送出的嘗試");
+    }
+}
+
+/// F5：line-buffer console 的孤兒整行超過 line 上限（未超過 deferred 上限）時，line editor 整行丟棄：照 O5 恰記錄
+/// 一次（`line_overflow`），不送出；剛好等於 line 上限但超過命令上限者被 arbiter 拒絕，同樣恰記錄一次
+/// （`line_rejected`）。
+#[test]
+fn i355_orphan_line_overflow_recorded() {
+    use sw_proto::constants::CONSOLE_LINE_BUFFER_MAX;
+    for (len, reason) in [(CONSOLE_LINE_BUFFER_MAX + 1, "line_overflow"), (CONSOLE_LINE_BUFFER_MAX, "line_rejected")] {
+        let what = format!("F5 len={len}");
+        let (mut h, epoch, fsm_gen) = probe_rig(SHELL_PROFILE, &["line"]);
+        let mut input = vec![b'a'; len];
+        input.push(b'\r');
+        assert!(input.len() <= DEFERRED_INPUT_MAX_BYTES);
+        h.input("line", &input);
+        assert_eq!(h.deferred_len("line"), input.len(), "{what}：進 deferred");
+        h.disconnect("line");
+        assert_harness_no_record(&h, "line", &format!("{what}：離線之後"));
+        login_ready(&mut h, epoch, fsm_gen);
+        let admitted: Vec<PyDict> = human_line_records(&h, "line")
+            .into_iter()
+            .filter(|r| r.get("error_code").is_none_or(|c| matches!(c, PyValue::Null)))
+            .collect();
+        assert!(admitted.is_empty(), "{what}：不得送出：{admitted:?}");
+        let warns = warns_for(&h.warns(), "line");
+        assert_one_drop(&harness_rejections(&h, "line"), &warns, "line", reason, input.len(), &input, &what);
+    }
 }
