@@ -12,14 +12,15 @@
 # 改動本檔：須有擁有者裁決（decision_ref 點名）、前進 approved_revision、經非實作者審閱，並同步更新
 # tests/test_stage3_ab_contract_scope.py 與 tests/fakes_disposition.py 釘住的非 FULL 列（DP-3）。
 #
-# 本版（approved_revision 2）依裁決寫入全部非 FULL 列：FULL 216、NA_BOTH 34、NA_A 19、VERDICT_ONLY 9、EXTERNAL 2。
+# 本版（approved_revision 3）依裁決寫入全部非 FULL 列：FULL 216、NA_BOTH 34、NA_A 18、VERDICT_ONLY 10、EXTERNAL 2。
 # 依據：rulings/s3.md 的 OD-113、OD-123～OD-125、2026-12-01 T5B 第 10 項、2026-12-11／12-12 的具名清單與 2026-12-19
 # 第二批各項，以及 owner-decisions-2026-10-15.md 的 OD-30 第 (2) 項、OD-31、OD-32、OD-40。
-# 暫記列（reason 寫明「暫記」與定案條件）：OD-123 逐案 10 列、l15-wal-interference 的 Windows 列，以及
-# s24-upd-guards（ID-6 合併後改為 VERDICT_ONLY）。
+# 暫記列（reason 寫明「暫記」與定案條件）：OD-123 逐案 10 列與 l15-wal-interference 的 Windows 列。
+# approved_revision 3：s24-upd-guards 的前提 ID-6（只核對受測 daemon、不攔輔助 daemon）已交付，依 OD-124 由 NA_A 改為
+# VERDICT_ONLY；其他列不變。
 # a02_extra_nodes（DP-11；rulings/s3.md 2026-12-19 第二批 Q6，2026-12-22 編排者裁定在本版補登）：coverage_map 對
 # 同一案多登記的 pytest 節點（展開成 L1 鎖的 nodeid，含各參數）。同一候選、同一平台的 L1 結果中逐節點 PASS 才算覆蓋。
-approved_revision: 2
+approved_revision: 3
 rows:
   # ---- S3-L15-RELEASE-AB-LINUX linux
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: bc02-deferred-context-switch-clear, disposition: FULL}
@@ -200,13 +201,13 @@ rows:
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: s24-upd-guards
-    disposition: NA_A
-    reason: "暫記：OD-124 定為 VERDICT_ONLY，前提是 ID-6（harness 只核對受測 daemon、不攔輔助 daemon）；ID-6 合併前 A 側跑不起來，先記 NA_A（B 側絕對判定），ID-6 合併後改為 VERDICT_ONLY"
-    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定（cli=source_commit_build）"}
-    provider: "同出口 B 側（隔離環境）"
+    disposition: VERDICT_ONLY
+    reason: "受測 daemon 是本側 release，執行 setup --rollback 的 CLI 是測試建置的 dev bundle，不逐呼叫比較；A/B 只比兩側 verdict，單側失敗仍判 FAIL。前提 ID-6（harness 只核對受測 daemon、不攔輔助 daemon）已交付"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側（隔離環境）"
     execution_location: "EL-2"
     artifact_under_test: {daemon: "release", cli: "source_commit_build"}
-    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-upd-guards 項（VERDICT_ONLY，前提 ID-6；ID-6 合併前暫記 NA_A）"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-upd-guards 項（VERDICT_ONLY，前提 ID-6）"
     a02_extra_nodes:
       - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_refuses_while_flashing"
       - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_push[rollback-after-probe]"

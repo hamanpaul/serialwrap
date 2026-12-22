@@ -330,7 +330,7 @@ def test_disposition_change_requires_revision_advance(tmp_path):
     mod.check_revision_advance(previous, fd.dump(fd.document(changed, approved_revision=2)))
 
     table = _load_table(mod, fd.CONTRACT_PATH, lock)
-    assert table.approved_revision == 2
+    assert table.approved_revision == 3
     actual = {key: fd.code_of(row) for key, row in table.rows.items() if fd.code_of(row) != fd.FULL}
     assert actual == _PINNED_NON_FULL
 
@@ -383,7 +383,7 @@ _OD123_TEMPORARY = {
         fd.NA_BOTH,
     ),
 }
-# T-05 釘住的 repo 處置檔全部非 FULL 列（DP-3）：D-PR1 的 19 列，加上 D-PR4 依裁決改寫的列。
+# T-05 釘住的 repo 處置檔全部非 FULL 列（DP-3）：D-PR1 的 19 列，加上 D-PR4 依裁決改寫的列與 D-PR3 翻轉的 s24-upd-guards。
 _PINNED_NON_FULL = {
     **{(row["exit"], row["platform"], row["case_id"]): row["disposition"] for row in fd.non_full_rows()},
     **dict.fromkeys(_OD123_BATCH, fd.NA_BOTH),
@@ -401,7 +401,7 @@ _PINNED_NON_FULL = {
     **dict.fromkeys(_keys(_WINDOWS_L15_GROUP, "l15-transport-disconnect", "sm-04-device-unplug"), fd.EXTERNAL),
     (*_WINDOWS_L3_GROUP, fd.WIN_TASK_CASE): fd.NA_BOTH,
     (*_LINUX_L15_GROUP, "s24-sup-systemd-runtime"): fd.VERDICT_ONLY,
-    (*_LINUX_L15_GROUP, "s24-upd-guards"): fd.NA_A,
+    (*_LINUX_L15_GROUP, "s24-upd-guards"): fd.VERDICT_ONLY,
 }
 
 
@@ -415,7 +415,7 @@ def test_disposition_data_matches_rulings():
     table = _load_table(mod, fd.CONTRACT_PATH)
     codes = {key: fd.code_of(row) for key, row in table.rows.items()}
     assert dict(collections.Counter(codes.values())) == {
-        fd.FULL: 216, fd.NA_BOTH: 34, fd.NA_A: 19, fd.VERDICT_ONLY: 9, fd.EXTERNAL: 2}
+        fd.FULL: 216, fd.NA_BOTH: 34, fd.NA_A: 18, fd.VERDICT_ONLY: 10, fd.EXTERNAL: 2}
     assert len(codes) == 280
 
     assert len(_OD123_BATCH) == 24 and len(_OD123_TEMPORARY) == 10
@@ -439,7 +439,7 @@ def test_disposition_data_matches_rulings():
     }
     assert od124 == {
         "s24-sup-systemd-runtime": (fd.VERDICT_ONLY, "EL-3"),
-        "s24-upd-guards": (fd.NA_A, "EL-2"),
+        "s24-upd-guards": (fd.VERDICT_ONLY, "EL-2"),
         fd.ROLLBACK_CASE: (fd.NA_A, "EL-2"),
         "p7-latency-noise-control-latency-under-flood-with-events": (fd.FULL, "EL-4"),
     }
@@ -447,8 +447,8 @@ def test_disposition_data_matches_rulings():
     assert dict(guards.artifact_under_test) == {"daemon": "release", "cli": "source_commit_build"}
     assert dict(table.rows[(*_LINUX_L15_GROUP, fd.ROLLBACK_CASE)].artifact_under_test) == {
         "daemon": "source_commit_build", "cli": "release"}
-    # 另兩筆暫記：#44 等 ID-6 合併後改為 VERDICT_ONLY；wal 案 Windows 列等研究性執行定案。
-    assert "暫記" in guards.reason and "ID-6" in guards.reason
+    # #44 的前提 ID-6 已由 D-PR3 交付，不再是暫記；另一筆暫記是 wal 案的 Windows 列，等研究性執行定案。
+    assert "暫記" not in guards.reason and "ID-6" in guards.reason
     wal_windows = table.rows[(*_WINDOWS_L15_GROUP, fd.WAL_CASE)]
     assert "暫記" in wal_windows.reason and "NA_BOTH" in wal_windows.reason
 
@@ -705,7 +705,8 @@ def test_execution_plan_partitions_by_side_and_location():
 
     - 各地點交給引擎的集合互不相交；聯集等於該側應執行的列（A：FULL＋VO；B：FULL＋VO＋NA_A）；
     - NA 紀錄（``na_rows``：案 → 處置碼）只出現在預設地點 EL-1，恰為該側不交給引擎的列；
-    - 登記 EL-2 的 ``s24-upd-guards``、``s24-upd-rollback-cross-stage`` 只在 EL-2 交給 B 側引擎，A 側 NA 紀錄在 EL-1；
+    - 登記 EL-2 的 ``s24-upd-guards``（VERDICT_ONLY）只在 EL-2 交給兩側引擎；``s24-upd-rollback-cross-stage``（NA_A）
+      只在 EL-2 交給 B 側引擎，A 側 NA 紀錄在 EL-1；
     - 每份 plan 帶整檔 ``disposition_sha256``。
     與 §7.1 筆數的比對屬 D-PR4，本測試只驗上列性質。
     """
@@ -732,8 +733,8 @@ def test_execution_plan_partitions_by_side_and_location():
                         assert dict(plan.na_rows) == expected_na, (exit_id, platform, side)
                     else:
                         assert dict(plan.na_rows) == {}, (exit_id, platform, side, location)
-                    if (exit_id, platform, side, location) == (fd.LINUX_L15, "linux", "b", "EL-2"):
-                        assert run_ids == {fd.ROLLBACK_CASE, "s24-upd-guards"}
+                    if (exit_id, platform, location) == (fd.LINUX_L15, "linux", "EL-2"):
+                        assert run_ids == {"s24-upd-guards"} | ({fd.ROLLBACK_CASE} if side == "b" else set())
                         seen_el2 = True
                     if (exit_id, platform, location) == (fd.LINUX_L15, "linux", fd.DEFAULT_LOCATION):
                         assert fd.ROLLBACK_CASE not in run_ids
