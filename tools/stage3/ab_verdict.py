@@ -9,6 +9,9 @@
   absolute_only 條目的選填 `ab_fields`（欄位層級登記，N1b-1b）由 `case_changes()` 以 `CaseChanges.field_scopes` 帶出。
 
 `combine` 的判定表由上而下第一個符合者勝出；證據不足、缺漏或未知一律不轉為 PASS（§11.3、§11.4）。
+
+Stage 3 D-PR1 的出口組合（EL-6）只到記憶體內的 `assemble_exit` 為止：它只接受呼叫端組好的各地點分段，本模組不讀段報告檔案、不收錄證據。讀段報告、證據索引收錄與 L1 結果帶 commit 的正式轉接由 T14B 負責；
+單段執行永遠不判出口 PASS。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from typing import Any
 
 import yaml
 
+from tools.stage3 import disposition as _disposition
 from tools.stage3.jsonio import parse_iso
 from tools.stage3.reason_codes import HarnessError
 
@@ -41,6 +45,8 @@ _REQUIRED_SKIP_VERDICTS: frozenset[str] = frozenset({"SKIP", "ERROR"})
 _L2_COMPARABLE_VERDICTS: frozenset[str] = L2_VERDICTS - _REQUIRED_SKIP_VERDICTS
 
 _COMPARATOR = "HARNESS_COMPARATOR_ERROR"
+# EL-6：單段只涵蓋出口的部分案例，出口 verdict 待 assemble_exit 組合全部分段（不是比較器錯誤）。
+_SEGMENT_PENDING = "HARNESS_CASE_SET_INCOMPLETE"
 _SUITE = "HARNESS_SUITE_INFRA_ERROR"
 _BASELINE = "HARNESS_BASELINE_INVALID"
 _OD09_NOT_FROZEN = "HARNESS_OD09_NOT_FROZEN"
@@ -356,8 +362,30 @@ def combine(
             return INFRA_ERROR, _SUITE, _unique([*notes, "suite／原始報告不一致：A status=FAIL，缺少逐案來源"])
         if b_status == FAIL and not any(_failure_side(row) == "b" for row in products):
             return INFRA_ERROR, _SUITE, _unique([*notes, "suite／原始報告不一致：B status=FAIL，缺少逐案來源"])
-        return _combine_l15(a_status, b_status, diff, registered, notes)
+        verdict, reason_code, combined = _combine_l15(a_status, b_status, diff, registered, notes)
+        pending = _not_in_segment(diff)
+        if verdict == PASS and pending:
+            # EL-6：單段的比較輸出只列各（列, 側）結果與「不屬本段」清單，不算出口 verdict；
+            # 有不屬本段的列時，出口 verdict 只能由 assemble_exit 組合全部分段後算出。FAIL 優先序不受影響。
+            # 本段仍不判 PASS（runner 的 verdict 詞彙沒有「待組合」），原因碼標明本段只涵蓋部分案例、不是比較器錯誤。
+            return INFRA_ERROR, _SEGMENT_PENDING, _unique([
+                *combined,
+                "segment assembly: single segment cannot decide the exit verdict (rows not in segment: "
+                + "; ".join(f"{side}={','.join(cases)}" for side, cases in pending.items() if cases) + ")",
+            ])
+        return verdict, reason_code, combined
     return _combine_l3(a_status, b_status, diff, notes)
+
+
+def _not_in_segment(diff: Mapping[str, Any] | None) -> dict[str, list[str]]:
+    """EL-6：比較輸出的 ``not_in_segment``（形狀不符時由 ``_other_shape_errors`` 記錄）。"""
+    value = diff.get("not_in_segment") if isinstance(diff, Mapping) else None
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        side: [str(case) for case in value.get(side) or []]
+        for side in ("a", "b") if isinstance(value.get(side), list) and value.get(side)
+    }
 
 
 def _rows(diff: Mapping[str, Any] | None, key: str) -> list[Any]:
@@ -538,6 +566,13 @@ def _other_shape_errors(diff: Mapping[str, Any] | None) -> list[str]:
         rows = diff.get("safety_failure_sources")
         if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
             errors.append("safety_failure_sources 結構不符")
+    if "not_in_segment" in diff:
+        value = diff.get("not_in_segment")
+        if not isinstance(value, Mapping) or any(
+            not isinstance(value.get(side), list) or not all(isinstance(case, str) for case in value.get(side))
+            for side in ("a", "b")
+        ):
+            errors.append("not_in_segment 結構不符")
     for key in ("missing", "duplicates", "unknown_verdicts", "required_skips"):
         if key not in diff:
             continue
@@ -1472,15 +1507,467 @@ def compare_l3(a_gate_path: Path, b_gate_path: Path) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Stage 3 D-PR1：出口層級的逐列計分與分段組合（Stage 3 機制設計 r4 DP-2、DP-4、DP-11、EL-5、EL-6）
+# ---------------------------------------------------------------------------
+
+_SEGMENT_IDENTITY_KEYS = (
+    "b_release_manifest_sha256", "a_pair_manifest_sha256", "tools_sha256", "disposition_sha256", "b_git_revision",
+)
+_SHA256_TEXT_RE = re.compile(r"[0-9a-f]{64}")
+_REVISION_TEXT_RE = re.compile(r"[0-9a-f]{40}")
+_EXTERNAL_EVIDENCE_KEYS = frozenset({"execution_location", "bundle_sha256", "result", "executor"})
+_L1_VERDICTS = frozenset({PASS, FAIL, "SKIP", "ERROR"})
+# 與 ab_runner.VERDICT_PRECEDENCE 相同的嚴重度（左者優先）；出口組合另在 PASS 之前插入 INCOMPLETE。
+ABORTED = "ABORTED"
+_RUN_PRECEDENCE: tuple[str, ...] = (FAIL, BASELINE_INVALID, INFRA_ERROR, ABORTED, PASS)
+_EXIT_PRECEDENCE: tuple[str, ...] = (FAIL, BASELINE_INVALID, INFRA_ERROR, ABORTED, INCOMPLETE, PASS)
+NA_RESOLVED = "na_resolved"
+NA_UNRESOLVED = "na_unresolved"
+EXTERNAL_PENDING = "EXTERNAL_PENDING"
+UNRESOLVED = "unresolved"
+
+
+def _l15_exit(exit_id: str) -> bool:
+    return exit_id.startswith("S3-L15-")
+
+
+def _l1_verdicts(l1_results: Any, candidate: str | None, platform: str, kind: str, key: str) -> list[tuple[str, str]]:
+    """DP-4、DP-7／S-K、DP-11：同一候選（``git_revision`` 等於 B 候選 commit）且同一平台（``platform`` 等於本出口平台）
+    的 L1 結果中，``kind``（sets／nodes）``key`` 的（verdict, 來源）清單；別的 commit、別的平台、缺 ``platform`` 或
+    不是映射的項目一律不採（不採＝該證據不存在）。"""
+    found: list[tuple[str, str]] = []
+    if candidate is None or not isinstance(l1_results, list):
+        return found
+    for index, item in enumerate(l1_results):
+        if (
+            not isinstance(item, Mapping)
+            or item.get("git_revision") != candidate
+            or item.get("platform") != platform
+        ):
+            continue
+        values = item.get(kind)
+        if not isinstance(values, Mapping) or key not in values:
+            continue
+        verdict = values.get(key)
+        source = item.get("source")
+        found.append((
+            verdict if isinstance(verdict, str) and verdict in _L1_VERDICTS else repr(verdict),
+            source if isinstance(source, str) and source else f"l1_results[{index}]",
+        ))
+    return found
+
+
+def _all_pass(verdicts: list[tuple[str, str]]) -> bool:
+    return bool(verdicts) and all(verdict == PASS for verdict, _source in verdicts)
+
+
+def _external_status(row: Any, evidence: Any, b_manifest: str | None) -> tuple[str, bool, bool, bool, str | None]:
+    """DP-4、EL-5：EXTERNAL 列的（狀態, 已解決, 擋出口, 觸發出口 FAIL, note）。
+
+    ``evidence`` 為 ``None`` 表示沒有證據。「有效」：映射、鍵集合恰為
+    ``{execution_location, bundle_sha256, result, executor}``、``result`` 為 PASS／FAIL、``executor`` 為非空白字串、
+    ``bundle_sha256`` 為 64 碼小寫 hex 且等於 B release manifest SHA。
+
+    - ``pre_release``：無證據、無效、地點不符 → 不解決並擋出口；有效且地點相符的 FAIL → FAIL（觸發出口 FAIL）；
+      有效且地點相符的 PASS → 解決。
+    - ``post_release``（擁有者 2026-12-21 裁決）：列永遠 ``EXTERNAL_PENDING``、永遠不是 PASS。無證據、有效且地點相符的
+      PASS → 不擋；有效且地點相符的 FAIL → 觸發出口 FAIL；地點不符的 PASS → 只留 note；地點不符的 FAIL、任何無效
+      證據 → 擋出口（INCOMPLETE）並留 note。
+    """
+    present = evidence is not None
+    bundle = evidence.get("bundle_sha256") if isinstance(evidence, Mapping) else None
+    valid = (
+        isinstance(evidence, Mapping)
+        and set(evidence) == _EXTERNAL_EVIDENCE_KEYS
+        and evidence.get("result") in (PASS, FAIL)
+        and isinstance(evidence.get("executor"), str) and bool(evidence.get("executor").strip())
+        and isinstance(bundle, str) and _SHA256_TEXT_RE.fullmatch(bundle) is not None
+        and b_manifest is not None
+        and bundle == b_manifest
+    )
+    location_ok = valid and evidence.get("execution_location") == row.location
+    failed = valid and evidence.get("result") == FAIL
+    location_note = (
+        f"{row.case_id} recorded {evidence.get('execution_location')!r}, registered {row.location}"
+        if valid else row.case_id
+    )
+    if row.external_mode == "post_release":
+        if not present:
+            return EXTERNAL_PENDING, False, False, False, None
+        if not valid:
+            return EXTERNAL_PENDING, False, True, False, f"external post_release evidence invalid: {row.case_id}"
+        if not location_ok:
+            # 地點不符的 FAIL 擋出口（INCOMPLETE）；地點不符的 PASS 只留 note。
+            return EXTERNAL_PENDING, False, failed, False, (
+                f"external post_release evidence location mismatch: {location_note}"
+            )
+        if failed:
+            return EXTERNAL_PENDING, False, False, True, f"external post_release evidence FAIL: {row.case_id}"
+        return EXTERNAL_PENDING, False, False, False, None
+    if not present:
+        return UNRESOLVED, False, True, False, f"external evidence missing: {row.case_id}"
+    if not valid:
+        return UNRESOLVED, False, True, False, f"external evidence invalid: {row.case_id}"
+    if not location_ok:
+        return UNRESOLVED, False, True, False, f"external evidence location mismatch: {location_note}"
+    if failed:
+        return FAIL, False, True, True, f"external evidence FAIL: {row.case_id}"
+    return PASS, True, True, False, None
+
+
+def assemble_exit(
+    exit_id: str,
+    platform: str,
+    *,
+    disposition: Any,
+    segments: list[Mapping[str, Any]],
+    l1_results: list[Mapping[str, Any]] | None = None,
+    external_evidence: Mapping[str, Mapping[str, Any]] | None = None,
+    registered: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """組合一個（出口, 平台）各地點分段的比較輸出，逐列計分並算出口 verdict（DP-4、EL-6）。
+
+    出口組合只接受呼叫端組好的記憶體內分段：本函式不讀段報告檔案、不收錄證據，也不自行取得身分值；
+    讀段報告、證據索引收錄與 L1 結果帶 commit 的正式轉接由 T14B 負責。單段執行永遠不判出口 PASS
+    （分段不足時組合條件不成立，出口 INCOMPLETE）。
+
+    ``segments``：每段 ``{execution_location, b_release_manifest_sha256, a_pair_manifest_sha256, tools_sha256,
+    disposition_sha256, b_git_revision, a_status, b_status, diff}``，``diff`` 為該段 ``ab_diff.diff_l15`` 的輸出；
+    選填 ``run_status``（``{verdict, reason_code}``）：該段 runner 在比較之外的判定（側別中止、release 未確認、
+    清理違規等，由呼叫端提供），與該段的 combine 結果依 runner 的優先序取較嚴重者；只會讓該段更嚴重，不會轉為 PASS。
+    ``diff`` 必須自帶本段的 ``execution_location``（等於外層宣告的地點）、``exit_item_id`` 與 ``platform``（等於本出口）、
+    ``disposition_sha256``（等於處置表），且 ``verdict_only_cases`` 恰為處置表在本（出口, 平台）該段地點的 VERDICT_ONLY
+    案、``not_applicable`` 每一案都是處置表在本出口授予 NA 的案（DP-4、DP-7、EL-6）；不符即段組合問題。
+    ``l1_results``：L1 執行結果摘要（``{git_revision, platform, source, sets, nodes}``），只採 ``git_revision`` 等於
+    B 候選 commit、且 ``platform`` 等於本出口平台者；缺 ``platform``、平台不同或不是映射的項目不採（DP-7／S-K）。
+    ``external_evidence``：``{case: {execution_location, bundle_sha256, result, executor}}``，鍵只能是本出口的
+    EXTERNAL 列；其他鍵（不在分母、或該案在本出口不是 EXTERNAL）即段組合問題。``post_release`` 列依擁有者
+    2026-12-21 裁決計分（見 ``_external_status``）。``a02_extra_nodes`` 未證明時一律擋出口，不論處置（DP-11）。
+
+    EL-6 的四個條件全部成立才組合，否則記 ``segment assembly: <原因>``、出口 INCOMPLETE；回傳的 ``rows`` 逐列列出
+    該出口分母鎖的每一案（不縮分母，DP-2）。逐列 FAIL 只採該段 combine 核實的 B 側產品失敗；出口 verdict 依
+    ``FAIL > BASELINE_INVALID > INFRA_ERROR > ABORTED > INCOMPLETE > PASS``（與 runner 的優先序相同）：任一段 FAIL
+    或已核實的外部 FAIL → FAIL（真 FAIL 不降級）；否則依序取各段的 BASELINE_INVALID／INFRA_ERROR／ABORTED；
+    否則組合條件不成立或有未解決的列 → INCOMPLETE；否則 PASS。目前只支援 L1.5 出口（L2／L3 的處置計分屬 D-PR1b）。
+    """
+    if not isinstance(disposition, _disposition.DispositionTable):
+        raise HarnessError(_COMPARATOR, "disposition 必須是 tools.stage3.disposition 讀出的處置表")
+    if not isinstance(exit_id, str) or not exit_id or not isinstance(platform, str) or not platform:
+        raise HarnessError(_COMPARATOR, "exit_id 與 platform 必須是非空字串")
+    if not _l15_exit(exit_id):
+        raise HarnessError(_COMPARATOR, f"assemble_exit 目前只支援 L1.5 出口：{exit_id}")
+    rows = disposition.exit_rows(exit_id, platform)
+    if not rows:
+        raise HarnessError(_COMPARATOR, f"處置表沒有這個（出口, 平台）：{exit_id} {platform}")
+    if not isinstance(segments, list):
+        raise HarnessError(_COMPARATOR, "segments 必須是清單")
+    if l1_results is not None and not isinstance(l1_results, list):
+        raise HarnessError(_COMPARATOR, "l1_results 必須是清單")
+    if external_evidence is not None and not isinstance(external_evidence, Mapping):
+        raise HarnessError(_COMPARATOR, "external_evidence 必須是映射")
+    registered = {} if registered is None else registered
+    if not isinstance(registered, Mapping):
+        raise HarnessError(_COMPARATOR, "registered 必須是映射")
+
+    assembly: list[str] = []
+    notes: list[str] = []
+
+    def problem(detail: str) -> None:
+        note = f"segment assembly: {detail}"
+        if note not in assembly:
+            assembly.append(note)
+
+    # 外部證據的鍵只能是本出口的 EXTERNAL 列（編排者 2026-12-21 裁定第 8 點）。
+    external_cases = {case_id for case_id, row in rows.items() if row.disposition == _disposition.EXTERNAL}
+    for key in sorted(external_evidence or {}, key=str):
+        if key not in external_cases:
+            problem(f"external evidence for non-EXTERNAL case: {key}")
+
+    valid_segments: list[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = []
+    if not segments:
+        problem("no segments")
+    seen_locations: set[str] = set()
+    for index, segment in enumerate(segments):
+        diff = segment.get("diff") if isinstance(segment, Mapping) else None
+        location = segment.get("execution_location") if isinstance(segment, Mapping) else None
+        if not isinstance(diff, Mapping):
+            problem(f"segment[{index}] has no comparison output")
+            continue
+        if not isinstance(location, str) or location not in _disposition.ENGINE_LOCATIONS:
+            problem(f"segment[{index}] execution location invalid: {location!r}")
+            continue
+        if location in seen_locations:
+            problem(f"duplicate segment for location {location}")
+        seen_locations.add(location)
+        valid_segments.append((location, segment, diff))
+
+    # 條件 1：各段的 B release manifest、A 配對包 manifest、m.tools 樹雜湊、處置檔 SHA（與候選 commit）全部相同。
+    identity: dict[str, str | None] = {}
+    for key in _SEGMENT_IDENTITY_KEYS:
+        pattern = _REVISION_TEXT_RE if key == "b_git_revision" else _SHA256_TEXT_RE
+        raw_values = [segment.get(key) for _location, segment, _diff in valid_segments]
+        # 先逐值驗格式再建集合：list／dict 等不可雜湊的畸形值不得拋 TypeError，一律記成組合問題。
+        well_formed = all(isinstance(value, str) and pattern.fullmatch(value) for value in raw_values)
+        values = set(raw_values) if well_formed else set()
+        if not well_formed or len(values) != 1:
+            identity[key] = None
+            if valid_segments:
+                problem(f"segments disagree on {key}")
+        else:
+            identity[key] = next(iter(values))
+    if identity.get("disposition_sha256") is not None and identity["disposition_sha256"] != disposition.sha256:
+        problem("disposition_sha256 differs from the disposition table")
+    for location, _segment, diff in valid_segments:
+        if diff.get("disposition_sha256") != disposition.sha256:
+            problem(f"comparison output disposition_sha256 differs from the disposition table: {location}")
+        # EL-6：比較輸出自帶的地點必須是外層宣告的地點；DP-4／DP-7：出口與平台必須是本出口。
+        if diff.get("execution_location") != location:
+            problem(f"comparison output execution_location differs: {location}")
+        if diff.get("exit_item_id") != exit_id:
+            problem(f"comparison output exit_item_id differs: {location}")
+        if diff.get("platform") != platform:
+            problem(f"comparison output platform differs: {location}")
+        # DP-7：比較輸出採用的 VERDICT_ONLY 例外必須恰為處置表在本出口該地點授予的集合。
+        expected_vo = {
+            case_id for case_id, row in rows.items()
+            if row.disposition == _disposition.VERDICT_ONLY and row.location == location
+        }
+        recorded_vo = diff.get("verdict_only_cases")
+        if (
+            not isinstance(recorded_vo, list)
+            or not all(isinstance(case_id, str) for case_id in recorded_vo)
+            or len(set(recorded_vo)) != len(recorded_vo)
+            or set(recorded_vo) != expected_vo
+        ):
+            problem(f"comparison output verdict_only_cases differ from the disposition table: {location}")
+    candidate = identity.get("b_git_revision")
+    b_manifest = identity.get("b_release_manifest_sha256")
+
+    # 各段單獨的判表（不屬本段的清單由組合處理，不再讓單段守門介入）。
+    # 逐列的 FAIL 只採該段 combine 用的同一組已核實 B 側產品失敗（collect_product_failures），
+    # 不從逐案 verdict 字串另造 FAIL：未核實的 FAIL 留給該段的 INFRA，A 側 FAIL 是基線無效（STAGE3-dab2638-2）。
+    segment_verdicts: list[tuple[str, str, str | None, list[str]]] = []
+    verified_b: dict[str, set[str]] = {}
+    for location, segment, diff in valid_segments:
+        view = {key: value for key, value in diff.items() if key != "not_in_segment"}
+        verdict, reason_code, segment_notes = combine(
+            "l1.5", a_status=str(segment.get("a_status")), b_status=str(segment.get("b_status")),
+            diff=view, registered=registered,
+        )
+        verified_b[location] = {
+            str(row.get("case")) for row in collect_product_failures("l1.5", diff=view, registered=registered)
+        } if verdict == FAIL else set()
+        run_status = segment.get("run_status")
+        if run_status is not None:
+            run_verdict = run_status.get("verdict") if isinstance(run_status, Mapping) else None
+            run_reason = run_status.get("reason_code") if isinstance(run_status, Mapping) else None
+            if run_verdict not in _RUN_PRECEDENCE or not (run_reason is None or isinstance(run_reason, str)):
+                problem(f"segment run status invalid: {location}")
+            elif _RUN_PRECEDENCE.index(run_verdict) <= _RUN_PRECEDENCE.index(verdict) and run_verdict != PASS:
+                # runner 在比較之外的判定（同級時以 runner 為準：它依事件發生順序取原因碼）。
+                verdict, reason_code = run_verdict, run_reason
+                segment_notes = [*segment_notes, f"segment run verdict: {run_verdict} {run_reason}"]
+        segment_verdicts.append((location, verdict, reason_code, segment_notes))
+        notes.extend(f"[{location}] {note}" for note in segment_notes)
+    segment_verdict = {location: verdict for location, verdict, _reason, _notes in segment_verdicts}
+
+    # 條件 2～4：逐（列, 側）收集執行結果與 NA 紀錄；結果只在登記地點那一段計入（EL-5），NA 紀錄只在 EL-1 段。
+    results: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    na_seen: dict[tuple[str, str], list[str]] = {}
+    for location, _segment, diff in valid_segments:
+        for side in ("a", "b"):
+            cases = diff.get(f"{side}_cases")
+            for case_id, verdict in (cases.items() if isinstance(cases, Mapping) else ()):
+                row = rows.get(case_id)
+                if row is None:
+                    problem(f"case outside exit: {side} {case_id}")
+                    continue
+                if row.disposition not in _disposition.ENGINE_CODES[side]:
+                    problem(f"disposition violated: {side} {case_id} executed at {location}")
+                    continue
+                if row.location != location:
+                    problem(f"location mismatch: {side} {case_id} executed at {location}, registered {row.location}")
+                results.setdefault((case_id, side), []).append((location, str(verdict)))
+            na = diff.get("not_applicable")
+            na_side = na.get(side) if isinstance(na, Mapping) else None
+            for case_id, code in (na_side.items() if isinstance(na_side, Mapping) else ()):
+                row = rows.get(case_id)
+                if row is None:
+                    problem(f"case outside exit: {side} {case_id}")
+                    continue
+                if location != _disposition.DEFAULT_LOCATION:
+                    problem(f"not-applicable record outside {_disposition.DEFAULT_LOCATION}: {side} {case_id} at {location}")
+                    continue
+                if row.disposition in _disposition.ENGINE_CODES[side] or code != row.disposition:
+                    problem(f"not-applicable record does not match disposition: {side} {case_id}")
+                    continue
+                na_seen.setdefault((case_id, side), []).append(location)
+    for case_id in sorted(rows):
+        for side in ("a", "b"):
+            covered = len(results.get((case_id, side), [])) + len(na_seen.get((case_id, side), []))
+            if covered == 0:
+                problem(f"missing (row, side): {side} {case_id}")
+            elif covered > 1:
+                problem(f"duplicate (row, side): {side} {case_id}")
+
+    def side_result(case_id: str, side: str) -> tuple[str | None, str | None]:
+        """登記地點那一段的唯一結果（verdict, 地點）；位置不符或重複時視為沒有可計入的結果。"""
+        found = [item for item in results.get((case_id, side), []) if item[0] == rows[case_id].location]
+        if len(found) != 1 or len(results.get((case_id, side), [])) != 1:
+            return None, None
+        location, verdict = found[0]
+        return verdict, location
+
+    report_rows: list[dict[str, Any]] = []
+    external_fail = False
+    blocking_unresolved: list[str] = []
+    for case_id in sorted(rows):
+        row = rows[case_id]
+        code = row.disposition
+        executed_at: dict[str, str] = {}
+        verdicts: dict[str, str | None] = {}
+        for side in ("a", "b"):
+            verdict, location = side_result(case_id, side)
+            verdicts[side] = verdict
+            if location is not None:
+                executed_at[side] = location
+        status = UNRESOLVED
+        resolved = False
+        blocks = True
+        if code in (_disposition.FULL, _disposition.VERDICT_ONLY, _disposition.NA_A):
+            sides = ("a", "b") if code != _disposition.NA_A else ("b",)
+            segment_ok = all(
+                segment_verdict.get(executed_at.get(side, "")) == PASS for side in sides
+            )
+            if case_id in verified_b.get(executed_at.get("b", ""), set()):
+                status = FAIL
+            elif all(verdicts[side] == PASS for side in sides) and segment_ok:
+                status, resolved = PASS, True
+            if code == _disposition.NA_A and len(na_seen.get((case_id, "a"), [])) != 1:
+                # A 側必須恰有一筆被接受的 NA 紀錄（DP-6）；B 側 FAIL 仍維持 FAIL。
+                resolved = False
+                if status != FAIL:
+                    status = UNRESOLVED
+        elif code == _disposition.NA_BOTH:
+            alt = row.alt_coverage or {}
+            kind = alt.get("kind")
+            covered = all(len(na_seen.get((case_id, side), [])) == 1 for side in ("a", "b"))
+            if kind == "l1_set":
+                evidence = _l1_verdicts(l1_results, candidate, platform, "sets", str(alt.get("ref")))
+                resolved = covered and _all_pass(evidence)
+                if not resolved:
+                    notes.append(f"na_both alternative coverage unproven: {case_id} {alt.get('ref')}")
+            elif kind == "none" and alt.get("special_approval"):
+                resolved = covered
+            else:
+                # exit_row／external 等替代來源不在本出口的組合輸入內，無法核對（fail closed）。
+                notes.append(f"na_both alternative coverage not assessable here: {case_id} kind={kind}")
+            status = NA_RESOLVED if resolved else NA_UNRESOLVED
+        elif code == _disposition.EXTERNAL:
+            evidence = (external_evidence or {}).get(case_id)
+            # 擋出口與觸發出口 FAIL 由結構化旗標決定（編排者 2026-12-21 裁定第 9 點），不比對 note 文字。
+            status, resolved, blocks, triggers_fail, note = _external_status(row, evidence, b_manifest)
+            if note:
+                notes.append(note)
+            if triggers_fail:
+                external_fail = True
+        a02: list[dict[str, Any]] = []
+        a02_unproven = False
+        for node in row.a02_extra_nodes:
+            evidence = _l1_verdicts(l1_results, candidate, platform, "nodes", node)
+            proven = _all_pass(evidence)
+            a02.append({"node": node, "proven": proven,
+                        "l1": [{"verdict": verdict, "source": source} for verdict, source in evidence]})
+            if not proven:
+                notes.append(f"a02 coverage unproven: {node}")
+                a02_unproven = True
+                if status == PASS:
+                    status = UNRESOLVED
+                resolved = False
+        # DP-11：a02 節點未證明一律擋出口，不論處置（含 EXTERNAL post_release 的「不擋」）。
+        if (blocks and not resolved) or a02_unproven:
+            blocking_unresolved.append(case_id)
+        entry: dict[str, Any] = {
+            "case_id": case_id,
+            "disposition": code,
+            "status": status,
+            "resolved": resolved,
+            "execution_location": row.location,
+            "executed_at": executed_at,
+        }
+        if a02:
+            entry["a02_extra_nodes"] = a02
+        report_rows.append(entry)
+
+    # 出口 verdict：已核實的外部 FAIL 視同一段 FAIL；其餘依 runner 的優先序取各段最嚴重者（同級取先列者的原因碼）。
+    candidates: list[tuple[str, str | None]] = [(item, reason) for _loc, item, reason, _n in segment_verdicts]
+    if external_fail:
+        candidates.append((FAIL, None))
+    if assembly or blocking_unresolved:
+        candidates.append((INCOMPLETE, None))
+    verdict, reason_code = min(candidates, key=lambda item: _EXIT_PRECEDENCE.index(item[0]), default=(PASS, None))
+    if verdict == FAIL:
+        reason_code = None
+    if blocking_unresolved:
+        notes.append(f"unresolved rows: {', '.join(blocking_unresolved)}")
+    return {
+        "exit": exit_id,
+        "platform": platform,
+        "disposition_sha256": disposition.sha256,
+        "verdict": verdict,
+        "reason_code": reason_code,
+        "rows": report_rows,
+        "notes": _unique([*assembly, *notes]),
+        "segments": [
+            {"execution_location": location, "verdict": item, "reason_code": reason}
+            for location, item, reason, _notes in segment_verdicts
+        ],
+    }
+
+
+def validate_exit_report(report: Any, exit_id: str, platform: str, *, disposition: Any) -> list[str]:
+    """DP-2：出口報告必須逐列列出該（出口, 平台）分母的每一案，處置碼與處置表相同；回傳問題清單（空＝合規）。"""
+    if not isinstance(disposition, _disposition.DispositionTable):
+        raise HarnessError(_COMPARATOR, "disposition 必須是 tools.stage3.disposition 讀出的處置表")
+    expected = disposition.exit_rows(exit_id, platform)
+    problems: list[str] = []
+    report_rows = report.get("rows") if isinstance(report, Mapping) else None
+    if not isinstance(report_rows, list):
+        return ["exit report rows missing"]
+    if isinstance(report, Mapping) and report.get("disposition_sha256") != disposition.sha256:
+        problems.append("exit report disposition_sha256 differs from the disposition table")
+    seen: dict[str, int] = {}
+    for index, item in enumerate(report_rows):
+        case_id = item.get("case_id") if isinstance(item, Mapping) else None
+        if not isinstance(case_id, str) or not case_id:
+            problems.append(f"exit report row invalid: rows[{index}]")
+            continue
+        seen[case_id] = seen.get(case_id, 0) + 1
+        if case_id not in expected:
+            problems.append(f"exit report row outside denominator: {case_id}")
+        elif item.get("disposition") != expected[case_id].disposition:
+            problems.append(f"exit report disposition mismatch: {case_id}")
+    problems.extend(f"duplicate exit report row: {case_id}" for case_id, count in sorted(seen.items()) if count > 1)
+    problems.extend(f"missing exit report row: {case_id}" for case_id in sorted(expected) if case_id not in seen)
+    return problems
+
+
 __all__ = [
+    "EXTERNAL_PENDING",
     "L2_VERDICTS",
+    "NA_RESOLVED",
+    "NA_UNRESOLVED",
+    "UNRESOLVED",
     "CaseChanges",
     "FIELD_SCOPE_MATCHES",
     "FieldScope",
+    "assemble_exit",
     "case_changes",
     "combine",
     "collect_product_failures",
     "compare_l2_reports",
     "compare_l3",
     "load_registered_changes",
+    "validate_exit_report",
 ]

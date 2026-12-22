@@ -9,19 +9,22 @@
   ``tests/resource_report_plugin.py::pytest_sessionfinish``，含 ``stage3_context`` 與 ``deployed_content``）；
 - ``--junitxml`` 指向的 ``source/junit.xml``；
 - ``SW_STAGE3_CLI_LOG`` 指向的 ``source/cli-observations.ndjson``（``stage3-cli-observations.v1``）。
-  預設一筆 ``daemon status``；假 repo 規則檔 ``l15_case_scope.verdict_only`` 清單內的零 CLI 案預設零筆，
-  也就是 0 位元組的檔（Stage 3 N3，design-newwork §4.3：真實 pytest 跑這些案不會有任何 CLI 呼叫）。
+  預設一筆 ``daemon status``；假 repo 處置檔複本中 Linux L1.5 的 VERDICT_ONLY 案（零 CLI 案，自 N3 的
+  ``l15_case_scope.verdict_only`` 遷移）預設零筆，也就是 0 位元組的檔（design-newwork §4.3：真實 pytest 跑這些案
+  不會有任何 CLI 呼叫）。
 - ``SW_STAGE3_INSTANCE_ROOTS`` 指向的 ``source/instance-roots.json``（``stage3-instance-roots.v1``，Stage 3 N1a）：
   只有設了 env 才寫；``--basetemp <dir>`` 在 argv 中時宣告 ``basetemp`` 一個根，否則 ``roots: []``。
   CLI 觀測列中的字串可含 ``<<BASETEMP>>``，替身會換成該次呼叫的 ``--basetemp``（沒有 ``--basetemp`` 時換成每個
   side／round 各自不同的後備路徑），讓測試描述「觀測內容含各自的暫存根」而不必先知道 adapter 選的目錄。
 
 ``source/release-manifest.json`` 複本、``source/invariant-evidence.json``、``runner-observation.json``
-envelope 與 identity 列都屬 adapter 的工作，替身不寫。NOT_APPLICABLE 紀錄（Stage 3 N3，design-newwork §4.2
-NA-1、NA-10）同樣由 adapter 寫；本檔只提供期望值 ``not_applicable_record``，以假 repo 凍結的規則檔計算清單 SHA。
+envelope 與 identity 列都屬 adapter 的工作，替身不寫。v2 NOT_APPLICABLE 紀錄（Stage 3 機制設計 r4 DP-6、DP-10）
+同樣由 adapter 寫；本檔只提供期望值 ``not_applicable_record``，以處置檔位元組計算處置檔 SHA。
 
 假 repo 的 ``contracts/ab_normalization.yaml`` 是 repo 規則檔的位元組複本，並以單檔項目凍結在 ``m.tools``
-（design-newwork §4.1 第 3 點：adapter 依這份凍結檔判定 NA 清單，缺少時整側 fail closed）。
+（design-newwork §4.1 第 3 點：缺少時整側 fail closed）。``contracts/stage3_case_disposition.yaml`` 同樣放入 repo
+處置檔的位元組複本，但只有 ``freeze_disposition=True`` 時才以單檔項目凍結在 ``m.tools``（adapter 依這份凍結檔
+決定不跑的案；沒有凍結時不套任何處置）。
 
 路徑一律從 env 與 argv 讀，不自行推算；寫檔前先 ``mkdir(parents=True)``。
 
@@ -43,6 +46,7 @@ from typing import Any, Callable, Mapping, Sequence
 import yaml
 
 import fakes_ab_diff
+import fakes_disposition
 import fakes_suites as fs
 import stage3_fakes as fakes
 from tools.stage3.proc import CmdResult
@@ -72,13 +76,15 @@ OUTSIDE_SELECTOR = (
 )
 DEFAULT_VARIANTS: Mapping[str, tuple[str, ...]] = {MATRIX_BB: ("shell", "bcm", "prpl")}
 
-# Stage 3 N3（design-newwork §4.1）：``contracts/ab_normalization.yaml`` 的 ``l15_case_scope`` 具名清單各取一案。
-# 替身自檢核對這三案確實在 repo 規則檔的對應清單內（清單只能由擁有者裁決改動）。
-A_SIDE_BB = "p7-invariants-login-bytes-not-interleaved-with-agent-or-human"   # not_applicable.a_side（#10）
-BOTH_SIDES_BB = "p7-invariants-evidence-insufficient-is-not-pass"             # not_applicable.both_sides（#9，U2）
-VERDICT_ONLY_BB = "s24-flash-baud-mirror"                                     # verdict_only（零 CLI）
+# Stage 3 處置表（D-PR1，自 N3 的 ``l15_case_scope`` 遷移）Linux L1.5 的非 FULL 列各取一案。
+# 替身自檢核對這三案在 repo 處置檔的處置碼（處置只能由擁有者裁決改動）。
+A_SIDE_BB = "p7-invariants-login-bytes-not-interleaved-with-agent-or-human"   # NA_A（原 not_applicable.a_side，#10）
+BOTH_SIDES_BB = "p7-invariants-evidence-insufficient-is-not-pass"             # NA_BOTH（原 both_sides，#9，U2）
+VERDICT_ONLY_BB = "s24-flash-baud-mirror"                                     # VERDICT_ONLY（零 CLI）
 RULES_REL = "contracts/ab_normalization.yaml"
 REPO_RULES = REPO_ROOT / RULES_REL
+DISPOSITION_REL = fakes_disposition.CONTRACT_REL
+REPO_DISPOSITION = REPO_ROOT / DISPOSITION_REL
 
 # U5：adapter 要求 m.tools 凍結測試碼。凍結清單於紅燈前「未定稿」（design-5b2 U5、s3 2026-12-11 第 2 項），
 # 這裡凍結一個超集：實作只要求其中子集即可通過；若要求超集以外的項目，須同步更新本清單。
@@ -140,12 +146,14 @@ def blackbox_manifest(
     repo: Path,
     *,
     case_ids: Sequence[str] | None = None,
+    freeze_disposition: bool = False,
     **overrides: Any,
 ) -> tuple[Path, Any]:
     """建立假 repo 與 L1.5 Linux manifest；``m.tools`` 額外凍結測試碼超集（U5）與規則檔單檔項目（N3）。
 
     ``case_ids=None`` 保留 T1 鎖的完整 Linux L1.5 出口集合（bridge 28 案＋contract-blackbox 57 案）。
-    規則檔先放入 repo 規則檔的位元組複本再計算 SHA（不可列入 ``BLACKBOX_TOOL_FILES``：那份清單會被寫成單行替身）。
+    規則檔與處置檔先放入 repo 檔的位元組複本再計算 SHA（不可列入 ``BLACKBOX_TOOL_FILES``：那份清單會被寫成單行替身）。
+    ``freeze_disposition=True`` 時處置檔複本另以單檔項目凍結（D-PR1 DP-1）；預設不凍結，讓測試自行附加改寫後的處置檔。
     """
     repo = Path(repo)
     fakes.write_fake_repo(repo, layer="l1.5")
@@ -153,12 +161,17 @@ def blackbox_manifest(
     rules = repo / RULES_REL
     rules.parent.mkdir(parents=True, exist_ok=True)
     rules.write_bytes(REPO_RULES.read_bytes())
+    disposition = repo / DISPOSITION_REL
+    disposition.parent.mkdir(parents=True, exist_ok=True)
+    disposition.write_bytes(REPO_DISPOSITION.read_bytes())
     tools: list[dict[str, str]] = [
         {"path": rel, "tree_sha256": fakes.tree_sha256(repo / rel)}
         for rel in ("tools/stage3", "tools/uart_stdio_bridge", "func-test", *BLACKBOX_TOOL_TREES)
     ]
     tools.extend({"path": rel, "sha256": fakes.sha256_file(repo / rel)} for rel in BLACKBOX_TOOL_FILES)
     tools.append({"path": RULES_REL, "sha256": fakes.sha256_file(rules)})
+    if freeze_disposition:
+        tools.append({"path": DISPOSITION_REL, "sha256": fakes.sha256_file(disposition)})
     values: dict[str, Any] = {"tools": tools}
     values.update(overrides)
     return fs.l15_manifest(repo, case_ids=case_ids, **values)
@@ -185,7 +198,7 @@ class BlackboxBehavior:
     write_cli_log: bool = True
     write_instance_roots: bool = True
     finished: bool = True
-    calls: tuple[Mapping[str, Any], ...] | None = None   # CLI 觀測；None＝一筆 daemon status（verdict_only 清單案為零筆）
+    calls: tuple[Mapping[str, Any], ...] | None = None   # CLI 觀測；None＝一筆 daemon status（VERDICT_ONLY 案為零筆）
     stage3_context: Any = fs.AUTO                    # AUTO：讀 SW_STAGE3_RUN_CONTEXT；None：不寫；dict：原樣寫
     deployed: Any = fs.AUTO                          # 同 fakes_suites.CaseBehavior.deployed
     deployed_patch: Callable[[dict[str, Any]], Any] | None = None
@@ -220,7 +233,7 @@ class BlackboxFake:
         self.last: fs._Outcome | None = None
         self.clock: Any = None   # 具 ``value`` 屬性的可推進時鐘（測試注入）
         self._deployed_memo: dict[tuple[str, str], dict[str, Any] | None] = {}
-        # N3：零 CLI 案（``verdict_only``）預設不產生觀測，與真實 pytest 一致；清單取自假 repo 的規則檔複本。
+        # 零 CLI 案（處置 VERDICT_ONLY）預設不產生觀測，與真實 pytest 一致；取自假 repo 的處置檔複本。
         self.verdict_only = _verdict_only_cases(self.repo_root)
 
     # -- 設定
@@ -507,26 +520,32 @@ def read_envelope(report_dir: Path, case_id: str) -> dict[str, Any]:
     return fakes_ab_diff.read_json(run_dir(report_dir, case_id) / "runner-observation.json")
 
 
-def case_scope(rules_path: Path = REPO_RULES) -> dict[str, Any]:
-    """規則檔的 ``l15_case_scope`` 節（``yaml.safe_load`` 讀出的值）。"""
-    scope = yaml.safe_load(Path(rules_path).read_bytes()).get("l15_case_scope")
-    if not isinstance(scope, dict):
-        raise ValueError(f"規則檔沒有 l15_case_scope：{rules_path}")
-    return scope
+def disposition_codes(path: Path = REPO_DISPOSITION, exit_id: str = LINUX_EXIT,
+                      platform: str = "linux") -> dict[str, str]:
+    """處置檔該（出口, 平台）的 ``{case: 處置碼}``（``yaml.safe_load`` 讀出；替身只讀、不驗證）。"""
+    document = yaml.safe_load(Path(path).read_bytes())
+    rows = document.get("rows") if isinstance(document, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError(f"處置檔沒有 rows：{path}")
+    return {
+        str(row["case_id"]): str(row["disposition"]) for row in rows
+        if isinstance(row, dict) and row.get("exit") == exit_id and row.get("platform") == platform
+    }
 
 
 def _verdict_only_cases(repo_root: Path) -> frozenset[str]:
-    """假 repo 規則檔的 ``l15_case_scope.verdict_only``；沒有規則檔時為空集合（舊形狀的假 repo）。"""
-    rules = Path(repo_root) / RULES_REL
-    if not rules.is_file():
+    """假 repo 處置檔複本中 Linux L1.5 的 VERDICT_ONLY 案；沒有處置檔時為空集合（舊形狀的假 repo）。"""
+    path = Path(repo_root) / DISPOSITION_REL
+    if not path.is_file():
         return frozenset()
-    return frozenset(case_scope(rules).get("verdict_only", ()))
+    return frozenset(case for case, code in disposition_codes(path).items() if code == "VERDICT_ONLY")
 
 
-def not_applicable_record(case_id: str, list_name: str, rules_path: Path = REPO_RULES) -> dict[str, Any]:
-    """design-newwork §4.2 NA-1 的 NA 紀錄期望值；清單 SHA 依 NA-2 只算 ``rules_path`` 的 ``l15_case_scope`` 節。"""
-    return fakes_ab_diff.not_applicable_record(
-        case_id, list_name=list_name, scope_sha256=fakes_ab_diff.l15_case_scope_sha256(case_scope(rules_path)),
+def not_applicable_record(case_id: str, code: str, disposition_path: Path = REPO_DISPOSITION) -> dict[str, Any]:
+    """DP-6 的 v2 NA 紀錄期望值；``disposition_sha256`` 為 ``disposition_path`` 位元組的 SHA256。"""
+    return fakes_disposition.na_record_v2(
+        case_id, runner=RUNNER_DIR, disposition=code,
+        disposition_sha256=fakes_disposition.sha256(Path(disposition_path).read_bytes()),
     )
 
 
@@ -543,6 +562,7 @@ __all__ = [
     "CLI_LOG_ENV",
     "CONTEXT_ENV",
     "DEFAULT_VARIANTS",
+    "DISPOSITION_REL",
     "INSTANCE_ROOTS_ENV",
     "LINUX_EXIT",
     "MATRIX_BB",
@@ -550,6 +570,7 @@ __all__ = [
     "PASS_STDOUT",
     "PLAIN_BB",
     "REPORT_ENV",
+    "REPO_DISPOSITION",
     "REPO_RULES",
     "RULES_REL",
     "RUNNER_DIR",
@@ -560,8 +581,8 @@ __all__ = [
     "basetemp_of",
     "blackbox_case_ids",
     "blackbox_manifest",
-    "case_scope",
     "combined_runner",
+    "disposition_codes",
     "fill_basetemp_stdout",
     "flag_value",
     "lock_case_ids",

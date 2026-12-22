@@ -187,6 +187,8 @@ class AbManifest:
     source_sha256: str
     manifest_schema_sha256: str
     trusted_pair_map_schema_sha256: str | None
+    # Stage 3 D-PR1（機制設計 r4 EL-5、EL-6）：本段的執行地點；None 表示該出口平台的 EL-1。
+    execution_location: str | None = None
 
 
 def _invalid(detail: str) -> HarnessError:
@@ -513,6 +515,10 @@ def load_manifest(
     exit_item_id = root.get("exit_item_id")
     if exit_item_id is not None and not isinstance(exit_item_id, str):
         raise _invalid("exit_item_id must be a string or null")
+    execution_location = root.get("execution_location")
+    if execution_location is not None and (
+            not isinstance(execution_location, str) or not re.fullmatch(r"EL-[1-4]", execution_location)):
+        raise _invalid("execution_location must be EL-1 to EL-4")
     trusted_pair_schema_bytes: bytes | None = None
     trusted_pair_map_schema_sha256: str | None = None
     if exit_item_id == "S3-L15-RELEASE-AB-WINDOWS":
@@ -851,6 +857,7 @@ def load_manifest(
         source_sha256=hashlib.sha256(source_bytes).hexdigest(),
         manifest_schema_sha256=manifest_schema_sha256,
         trusted_pair_map_schema_sha256=trusted_pair_map_schema_sha256,
+        execution_location=execution_location,
     )
     if stage == "3":
         _validate_stage3_identity(manifest, root_path, read_bytes=snapshot.read_bytes)

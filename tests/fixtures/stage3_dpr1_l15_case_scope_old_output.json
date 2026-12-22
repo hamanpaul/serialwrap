@@ -1,0 +1,657 @@
+{
+  "combine": {
+    "notes": [
+      "unregistered difference: p7-events-rule-crud-and-reload call[0].sessions.0.state",
+      "difference source B case=p7-events-rule-crud-and-reload source=p7-events-rule-crud-and-reload/contract-blackbox/1/source/cli-observations.ndjson#L1 reason=unregistered difference: p7-events-rule-crud-and-reload call[0].sessions.0.state",
+      "product failure B case=sc28-console-backend-env source=sc28-console-backend-env/contract-blackbox/1/source/l1-results.json#results[0] reason=fixture case failed",
+      "B integrity: runner exit code nonzero: contract-blackbox",
+      "B integrity: runner source exit code nonzero: contract-blackbox",
+      "B integrity=false",
+      "B suite status: FAIL"
+    ],
+    "reason_code": null,
+    "verdict": "FAIL"
+  },
+  "combine_args": {
+    "a_status": "PASS",
+    "b_status": "FAIL",
+    "layer": "l1.5",
+    "registered": {}
+  },
+  "description": "Stage 3 D-PR1 T-06：l15_case_scope 舊機制在 G1 形狀合成報告上的比較輸出（golden）",
+  "diff": {
+    "a_cases": {
+      "p7-events-rule-crud-and-reload": "PASS",
+      "p7-latency-noise-login-with-delay-and-noise": "PASS",
+      "p7-login-creds-fixed-then-attach-ready": "PASS",
+      "s24-flash-baud-mirror": "PASS",
+      "s24-flash-holder-gone": "PASS",
+      "s24-flash-silent-unbridged": "PASS",
+      "s24-flash-sync-replay": "PASS",
+      "s24-xfer-abort-on-release": "PASS",
+      "s24-xfer-session-gates": "PASS"
+    },
+    "artifact_identity": [
+      {
+        "case": "p7-events-rule-crud-and-reload",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "p7-events-rule-crud-and-reload/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-latency-noise-login-with-delay-and-noise",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "p7-latency-noise-login-with-delay-and-noise/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-login-creds-fixed-then-attach-ready",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "p7-login-creds-fixed-then-attach-ready/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-baud-mirror",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "s24-flash-baud-mirror/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-holder-gone",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "s24-flash-holder-gone/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-silent-unbridged",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "s24-flash-silent-unbridged/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-sync-replay",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "s24-flash-sync-replay/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-xfer-abort-on-release",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "s24-xfer-abort-on-release/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-xfer-session-gates",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "a",
+        "source_ref": "s24-xfer-session-gates/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-events-rule-crud-and-reload",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-events-rule-crud-and-reload/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-invariants-login-bytes-not-interleaved-with-agent-or-human",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-invariants-login-bytes-not-interleaved-with-agent-or-human/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-invariants-release-during-login-waits-for-handle-close",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-invariants-release-during-login-waits-for-handle-close/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-latency-noise-login-with-delay-and-noise",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-latency-noise-login-with-delay-and-noise/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-login-creds-fixed-then-attach-ready",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-login-creds-fixed-then-attach-ready/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-selftest-recover-recover-force-on-ready-runs-keys-first",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-selftest-recover-recover-force-on-ready-runs-keys-first/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-selftest-recover-recover-force-timeout-attached",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-selftest-recover-recover-force-timeout-attached/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "p7-selftest-recover-selftest-classifications",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "p7-selftest-recover-selftest-classifications/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-baud-mirror",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "s24-flash-baud-mirror/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-holder-gone",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "s24-flash-holder-gone/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-silent-unbridged",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "s24-flash-silent-unbridged/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-flash-sync-replay",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "s24-flash-sync-replay/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-xfer-abort-on-release",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "s24-xfer-abort-on-release/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "s24-xfer-session-gates",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "s24-xfer-session-gates/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "sc28-console-backend-env",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "sc28-console-backend-env/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "sc30-quiet-mid-login-aborts",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "sc30-quiet-mid-login-aborts/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      },
+      {
+        "case": "sc31-console-stale-context-rust",
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "side": "b",
+        "source_ref": "sc31-console-stale-context-rust/contract-blackbox/1/source/release-manifest.json",
+        "verified": true
+      }
+    ],
+    "b_cases": {
+      "p7-events-rule-crud-and-reload": "PASS",
+      "p7-invariants-login-bytes-not-interleaved-with-agent-or-human": "PASS",
+      "p7-invariants-release-during-login-waits-for-handle-close": "PASS",
+      "p7-latency-noise-login-with-delay-and-noise": "PASS",
+      "p7-login-creds-fixed-then-attach-ready": "PASS",
+      "p7-selftest-recover-recover-force-on-ready-runs-keys-first": "PASS",
+      "p7-selftest-recover-recover-force-timeout-attached": "PASS",
+      "p7-selftest-recover-selftest-classifications": "PASS",
+      "s24-flash-baud-mirror": "PASS",
+      "s24-flash-holder-gone": "PASS",
+      "s24-flash-silent-unbridged": "PASS",
+      "s24-flash-sync-replay": "PASS",
+      "s24-xfer-abort-on-release": "PASS",
+      "s24-xfer-session-gates": "PASS",
+      "sc28-console-backend-env": "FAIL",
+      "sc30-quiet-mid-login-aborts": "PASS",
+      "sc31-console-stale-context-rust": "PASS"
+    },
+    "baseline_failures": [],
+    "case_maps": [
+      {
+        "case": "p7-events-rule-crud-and-reload",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "p7-latency-noise-login-with-delay-and-noise",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "p7-login-creds-fixed-then-attach-ready",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "s24-flash-baud-mirror",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "s24-flash-holder-gone",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "s24-flash-silent-unbridged",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "s24-flash-sync-replay",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "s24-xfer-abort-on-release",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "s24-xfer-session-gates",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "a"
+      },
+      {
+        "case": "p7-events-rule-crud-and-reload",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "p7-invariants-login-bytes-not-interleaved-with-agent-or-human",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "p7-invariants-release-during-login-waits-for-handle-close",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "p7-latency-noise-login-with-delay-and-noise",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "p7-login-creds-fixed-then-attach-ready",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "p7-selftest-recover-recover-force-on-ready-runs-keys-first",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "p7-selftest-recover-recover-force-timeout-attached",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "p7-selftest-recover-selftest-classifications",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "s24-flash-baud-mirror",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "s24-flash-holder-gone",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "s24-flash-silent-unbridged",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "s24-flash-sync-replay",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "s24-xfer-abort-on-release",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "s24-xfer-session-gates",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "sc28-console-backend-env",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "sc30-quiet-mid-login-aborts",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      },
+      {
+        "case": "sc31-console-stale-context-rust",
+        "path": "tests/acceptance/cases.yaml",
+        "runner": "contract-blackbox",
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "side": "b"
+      }
+    ],
+    "cli_pairing": [
+      {
+        "case": "p7-events-rule-crud-and-reload",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "p7-events-rule-crud-and-reload/contract-blackbox/1/runner-observation.json",
+          "b": "p7-events-rule-crud-and-reload/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "p7-latency-noise-login-with-delay-and-noise",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "p7-latency-noise-login-with-delay-and-noise/contract-blackbox/1/runner-observation.json",
+          "b": "p7-latency-noise-login-with-delay-and-noise/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "p7-login-creds-fixed-then-attach-ready",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "p7-login-creds-fixed-then-attach-ready/contract-blackbox/1/runner-observation.json",
+          "b": "p7-login-creds-fixed-then-attach-ready/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "s24-flash-baud-mirror",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "s24-flash-baud-mirror/contract-blackbox/1/runner-observation.json",
+          "b": "s24-flash-baud-mirror/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "s24-flash-holder-gone",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "s24-flash-holder-gone/contract-blackbox/1/runner-observation.json",
+          "b": "s24-flash-holder-gone/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "s24-flash-silent-unbridged",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "s24-flash-silent-unbridged/contract-blackbox/1/runner-observation.json",
+          "b": "s24-flash-silent-unbridged/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "s24-flash-sync-replay",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "s24-flash-sync-replay/contract-blackbox/1/runner-observation.json",
+          "b": "s24-flash-sync-replay/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "s24-xfer-abort-on-release",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "s24-xfer-abort-on-release/contract-blackbox/1/runner-observation.json",
+          "b": "s24-xfer-abort-on-release/contract-blackbox/1/runner-observation.json"
+        }
+      },
+      {
+        "case": "s24-xfer-session-gates",
+        "matched": true,
+        "run_index": "1",
+        "runner": "contract-blackbox",
+        "source_refs": {
+          "a": "s24-xfer-session-gates/contract-blackbox/1/runner-observation.json",
+          "b": "s24-xfer-session-gates/contract-blackbox/1/runner-observation.json"
+        }
+      }
+    ],
+    "differences": [
+      {
+        "case": "p7-events-rule-crud-and-reload",
+        "kind": "value",
+        "path": "call[0].sessions.0.state",
+        "registered_change": null,
+        "source_refs": {
+          "a": "p7-events-rule-crud-and-reload/contract-blackbox/1/source/cli-observations.ndjson#L1",
+          "b": "p7-events-rule-crud-and-reload/contract-blackbox/1/source/cli-observations.ndjson#L1"
+        },
+        "verified": true
+      }
+    ],
+    "field_scope_notes": [],
+    "integrity": {
+      "a": true,
+      "b": false
+    },
+    "integrity_problems": {
+      "a": [],
+      "b": [
+        "runner exit code nonzero: contract-blackbox",
+        "runner source exit code nonzero: contract-blackbox"
+      ]
+    },
+    "l15_case_scope_sha256": "9b6878ec04d0239a5d861e781849d091cfb9c2fb85ac12beb51ad645612c49b0",
+    "mode": "ab",
+    "not_applicable": {
+      "a": {
+        "p7-invariants-evidence-insufficient-is-not-pass": "both_sides",
+        "p7-invariants-login-bytes-not-interleaved-with-agent-or-human": "a_side",
+        "p7-invariants-release-during-login-waits-for-handle-close": "a_side",
+        "p7-selftest-recover-recover-force-on-ready-runs-keys-first": "a_side",
+        "p7-selftest-recover-recover-force-timeout-attached": "a_side",
+        "p7-selftest-recover-selftest-classifications": "a_side",
+        "sc28-console-backend-env": "a_side",
+        "sc30-quiet-mid-login-aborts": "a_side",
+        "sc31-console-stale-context-rust": "a_side"
+      },
+      "b": {
+        "p7-invariants-evidence-insufficient-is-not-pass": "both_sides"
+      }
+    },
+    "ok": false,
+    "product_failures": [
+      {
+        "case": "sc28-console-backend-env",
+        "reason": "fixture case failed",
+        "side": "b",
+        "source_ref": "sc28-console-backend-env/contract-blackbox/1/source/l1-results.json#results[0]"
+      }
+    ],
+    "rules_sha256": "4a8ad75f0938757f3909093b59edfb60f4a8f0a48541fb90eae29daa069bc2d1",
+    "safety_violations": [],
+    "schema_version": "stage3-ab-diff.v1",
+    "unverified_failures": [],
+    "verdict_only_cases": [
+      "p7-latency-noise-login-with-delay-and-noise",
+      "s24-flash-baud-mirror",
+      "s24-flash-holder-gone",
+      "s24-flash-silent-unbridged",
+      "s24-flash-sync-replay",
+      "s24-xfer-abort-on-release",
+      "s24-xfer-session-gates"
+    ],
+    "waivers_applied": {}
+  },
+  "generated_by": "tests/test_stage3_ab_diff.py 的 _t06_write_reports（v1 NA 紀錄）＋ diff_l15／ab_verdict.combine",
+  "l15_case_scope": {
+    "decision_ref": "rulings/s3.md 2026-12-11「5B-2 實測後的四項擁有者裁決」第 3、4 項；2026-12-12「新工作設計放行後的三項擁有者裁決」第 2 項（a_side 加入 #54、#56）；2026-12-12「零 CLI 具名清單增列一案」",
+    "not_applicable": {
+      "a_side": [
+        "p7-invariants-login-bytes-not-interleaved-with-agent-or-human",
+        "p7-invariants-release-during-login-waits-for-handle-close",
+        "p7-selftest-recover-recover-force-on-ready-runs-keys-first",
+        "p7-selftest-recover-recover-force-timeout-attached",
+        "p7-selftest-recover-selftest-classifications",
+        "sc30-quiet-mid-login-aborts",
+        "sc28-console-backend-env",
+        "sc31-console-stale-context-rust"
+      ],
+      "both_sides": [
+        "p7-invariants-evidence-insufficient-is-not-pass"
+      ]
+    },
+    "verdict_only": [
+      "p7-latency-noise-login-with-delay-and-noise",
+      "s24-flash-baud-mirror",
+      "s24-flash-holder-gone",
+      "s24-flash-silent-unbridged",
+      "s24-flash-sync-replay",
+      "s24-xfer-abort-on-release",
+      "s24-xfer-session-gates"
+    ]
+  },
+  "required_case_ids": [
+    "p7-events-rule-crud-and-reload",
+    "p7-invariants-evidence-insufficient-is-not-pass",
+    "p7-invariants-login-bytes-not-interleaved-with-agent-or-human",
+    "p7-invariants-release-during-login-waits-for-handle-close",
+    "p7-latency-noise-login-with-delay-and-noise",
+    "p7-login-creds-fixed-then-attach-ready",
+    "p7-selftest-recover-recover-force-on-ready-runs-keys-first",
+    "p7-selftest-recover-recover-force-timeout-attached",
+    "p7-selftest-recover-selftest-classifications",
+    "s24-flash-baud-mirror",
+    "s24-flash-holder-gone",
+    "s24-flash-silent-unbridged",
+    "s24-flash-sync-replay",
+    "s24-xfer-abort-on-release",
+    "s24-xfer-session-gates",
+    "sc28-console-backend-env",
+    "sc30-quiet-mid-login-aborts",
+    "sc31-console-stale-context-rust"
+  ],
+  "rules": "contracts/ab_normalization.yaml approved_revision 5（含 l15_case_scope）",
+  "source_commit": "43fd958c"
+}
