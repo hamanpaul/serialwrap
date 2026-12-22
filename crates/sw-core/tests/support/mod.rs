@@ -3,6 +3,7 @@
 //! `CoreHarness` 只透過 `SessionCore::on_event` 驅動，不起任何 thread：
 //! - `Effect::Reply` 由 harness 立即送回（等同 actor executor），其餘效果原樣回傳給測試；
 //! - `Effect::Schedule` 由 harness 內部排程，`advance` 依 FakeClock 推進並投遞到期 timer 與每 1 s 一次 `ControlEvent::Tick`；
+//!   人機仲裁閘門的 `HumanGateExpiry` 比照 actor，於每次事件後以 `SessionCore::take_human_gate_timer_update` 取代；
 //! - `BridgeOpened` 用 `FakeSerialBackend` 開出真的 `IoWorker`（Task 10／12 實作後才有行為）。
 
 #![allow(dead_code)]
@@ -889,6 +890,14 @@ impl CoreHarness {
                 .core
                 .on_event_with_custody(item, self.clock.mono_ns(), self.custody_observation.clone())
                 .0;
+            // issue 364 R9：比照 actor `dispatch`，以 core 目前應排定的閘門到期時刻取代既有的 `HumanGateExpiry`。
+            if let Some(desired) = self.core.take_human_gate_timer_update() {
+                self.scheduled
+                    .retain(|(_, ev)| !matches!(ev, TimerEvent::HumanGateExpiry { .. }));
+                if let Some(at) = desired {
+                    self.scheduled.push((at, TimerEvent::HumanGateExpiry { at }));
+                }
+            }
             for effect in effects {
                 // P6：記錄 console／human TX 效果；auto-complete 的結算排在本批之後投遞。
                 if let Some(ev) = self.record_p6(&effect) {

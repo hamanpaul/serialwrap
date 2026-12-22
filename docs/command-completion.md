@@ -70,6 +70,21 @@ prompt 後的完整非同步行可由上述中間候選保留；未完成的尾�
 - **量測範圍**（靜置機制保留給 0.5.2）：Q 的兩個常數只依據一台 Windows 主機高負載下約 17.6 分鐘的連續輸出，晶片為 115200 的 CP210x 與 38400 的 CH340；CH340 在 115200、FTDI、Linux／WSL usbip 路徑沒有實測。
 - **驗證範圍**：靜置規則以 Linux 的 ActorRig（注入時鐘）與真 Service／RPC 測試在 override 注入公式值下驗證，0.5.1 產品值（Q＝0）以產品 rig 與 e2e 驗證；Windows 原生 COM、實體 UART 與 Stage 3 的真機時序尚未驗證。
 
+## human 行在途時的 agent 命令
+
+本節為 BC-27、issue 364 的人機仲裁閘門，**只適用 Rust 0.5.2 起**；Python 0.4.x 沒有這個閘門，agent 命令照舊立即送出。passthrough session 不設閘門。
+
+- **何時算「human 行在途」**：raw owner console（第一個 human console）或其 DeferredBuffer 回放的 human TX 被 UART 接受時（寫入結果不明也視為已接受，fail closed）開啟 human 行。當下沒有在途行時，該次 TX 有幾個行終止符就開幾條（CR、LF 各算一條，相鄰的 CR LF 只算一條）；已有在途行時，後續 TX 的終止符不再加計。line-buffer console 送出的整行、agent 命令、`interactive_send`、救援鍵與登入 TX 都不開 human 行；沒有終止符的半行也不開，半行的既有處理（BC-22）不變。
+- **何時結束**：開行 TX 的邊界之後，批 0 prompt 候選分類器每找到一個 prompt 候選就依序關閉一條（尾端候選，或之後只跟著完整行的中間候選；prompt 不必是最後一行）；在 RX 發布時判定，同一個候選不會關閉兩條。邊界所在的那一行只有在邊界位於行首，或同一行邊界之前的內容本身就是 prompt 候選時才採候選。連線世代變更（detach、重新 attach、release、flash、reboot 失效）、登入／READY 再確認成功、明示 `session recover`（含 force），以及與 DeferredBuffer 失效（BC-02）同一事件時，所有在途行歸零；console 離線不算結束。BC-22 的 pending_human 也改以同一個分類器、在同一時點結清（取代「尾行從行首完整符合 prompt_regex」）。
+- **agent 命令等待**：所有 agent 命令（`line`、`background`、指定 `completion_regex`、`expect_reboot`）在 human 行在途時留在佇列：`status=accepted`、`started_at=null`、零 TX。等待期間 human 的 raw 輸入照常即時送出，不進 DeferredBuffer。human 行結束後依 arbiter 既有排序（priority 小者優先、同 priority 依提交順序）挑下一筆；執行期限從 agent 命令的 TX 完成後才起算，等待時間不計入。等待中取消、detach、release、非停機的停止、停機或 recover 成功，依既有語意結束（`canceled`、`FLUSHED_BY_RECOVERY`、`FLUSHED_BY_SHUTDOWN`），零 TX、不寫完成 META。可信 human 輸入與 `interactive_send` 不受閘門管理。
+- **等待期限**：`min(最後一次 human TX + W, 第一次被擋 + Cmax)`，W＝10 秒、Cmax＝60 秒（不可設定）。任何 human TX（任一 console、raw 或回放、單一按鍵）都更新「最後一次 human TX」；RX 不更新。到期時 human 行仍在途，命令以 `status=error`、`error_code=SESSION_BUSY`、`detail={"reason":"human_line_in_flight"}`、`started_at=null` 結束，`done_at` 為到期時刻，零 TX、不寫完成 META。
+- **立即回忙碌的入口**：human 行在途時，`session.self_test`、`file.push`、`file.pull` 與 `session.interactive_open` 立即回 `SESSION_BUSY` 並附 `detail={"reason":"human_line_in_flight"}`，零 TX。self-test 沿用 BC-13 的被動忙碌形狀（`ok=false`、`classification=SESSION_BUSY`、`recommended_action=wait`），不送 probe、不 suspend human、不更新 `last_probe_at`。
+- **`SESSION_BUSY`（`reason=human_line_in_flight`）的意思**：human 在 console 上的命令還沒回到 prompt，請稍後重試。human 正在 `vi`、`top` 這類不回 prompt 的全螢幕程式時，閘門要等 human 離開並回到 prompt；需要立即接手時用 `serialwrap session recover` 清除在途行。
+- **WAL 記錄**：每筆實際等待過的命令在等待結束時寫一筆 `command_human_arbitration` META（`contracts/wal_meta_events.schema.json`，catalog revision 12），欄位為 `cmd_id`、`outcome`（`opened`、`expired`、`canceled`、`epoch_changed`、`recovered`、`shutdown`；detach／release／停止的沖刷記為 `epoch_changed`；`pending` 為保留值、本版不產生）、`wait_started_mono_ns`、`wait_ended_mono_ns` 與 `human_client_id`（開行的 console client；回放沿用原 client，不明時為 null）。沒有在途 human 行、也沒有命令等待時不排計時器、不做額外工作。
+- **已知限制**：
+  1. human 輸出中途出現 prompt 樣式的行（例如 `cat` 印出 `root@t:/# ls` 之後還有完整行）時，分類器把它當中間候選，閘門會提早打開，agent 命令可能早於 human 真正的 prompt 送出。
+  2. 分次 type-ahead（已有 human 行在途時又按 Enter 送出另一行）不加計行數，閘門在第一個 prompt 候選就打開；第二行的 prompt 可能在 agent 命令之前或之後才到。
+
 ## WAL 查證
 
 以 `serialwrap log tail-raw --selector COM0 --from-seq 0 --limit 200` 從適當游標分頁，依外層 `cmd_id` 找 `dir=META`、`meta.event=command_prompt_decision`；此記號在一般 agent 命令的 evaluator 採納成功 snapshot 時寫入；`line` 命令在期限出口以「未滿 Q 的合格候選」結算時也寫一筆（`decision_kind=deadline`）。無候選的 timeout、判定失效或身分過期、producer 命令（指定 `completion_regex`）不寫，所以不是所有 timeout 或命令都有。**命令已中止時也沒有決策記號**：`command.get` 為 `canceled`，或為 `error` 且 `error_code=COMMAND_ABORTED_IN_FLIGHT`／`FLUSHED_BY_*` 的命令，其舊等待者之後越過 Q 或期限不會補寫記號（查證時以命令終態為準，不會看到與終態矛盾的 `decision_kind=completed`／`deadline`）；只有判定已採用並寫出記號之後才中止者，記號仍在；停止序只凍結、尚未排空前正常完成的命令（`done`、`PROMPT_TIMEOUT`）不是已中止，照常有記號（`decision_kind` 分別為 `completed`、`deadline`）。以記號的 `meta.wal_after_seq` 與 `meta.wal_through_seq` 查同 COM 的 `(wal_after_seq, wal_through_seq]`，將該範圍 RX 的 `payload_b64` 解碼；RX 本身沒有 `cmd_id`，不可單憑 cmd_id 搜 RX。若 `truncated=true`，依最後 `seq` 翻頁；輪替後也要涵蓋歸檔。META 另有 `method`、`heuristic`、`boundary_proven`、`reasons`、`partial`；`tx_boundary_echo_assumed` 表示實際用了該假設，並帶 `heuristic=true`、`boundary_proven=false`。
