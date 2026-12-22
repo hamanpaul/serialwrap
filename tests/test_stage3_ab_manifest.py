@@ -4335,6 +4335,28 @@ def test_linux_hardware_endpoint_and_argv(tmp_path, case):
                 _rejects(path, mutate, f"{layer} side {label} {case}")
 
 
+@pytest.mark.parametrize("endpoint", [
+    pytest.param("/run/serialwrap/serialwrapd.sock", id="system_unit"),
+    pytest.param("/run/user/1000/serialwrap/serialwrapd.sock", id="user_runtime"),
+    pytest.param("/srv/bench/.local/state/serialwrap/run/serialwrapd.sock", id="state_home"),
+    pytest.param("/tmp/serialwrap/serialwrapd.sock", id="legacy_tmp"),
+    pytest.param("/tmp/sw-stage3-fake/../serialwrap/serialwrapd.sock", id="dotdot"),
+    pytest.param("//run/serialwrap/serialwrapd.sock", id="leading_double_slash"),
+    pytest.param("/tmp//sw-stage3-fake/side.sock", id="double_slash"),
+    pytest.param("/tmp/./sw-stage3-fake/side.sock", id="dot"),
+    pytest.param("/tmp/sw-stage3-fake/side.sock/", id="trailing_slash"),
+])
+def test_linux_hardware_endpoint_rejects_official_locations(tmp_path, endpoint):
+    """IN-1：正式 daemon 的 socket 預設都在名為 serialwrap 的目錄下，本側不得使用；路徑須為正規化寫法。"""
+    for layer in ("l2", "l3"):
+        path = fakes.write_linux_hardware_manifest(tmp_path / layer, layer=layer)
+        _rejects(path, lambda doc: doc.update(endpoint=endpoint), f"{layer}:{endpoint}")
+        # 只比對完整的目錄名：專用目錄名稱含 serialwrap 字樣、或檔名本身相同，都不受影響。
+        for allowed in ("/tmp/serialwrap-t62-1/a.sock", "/tmp/sw-t62-1/serialwrap"):
+            _edit_manifest(path, lambda doc, value=allowed: doc.update(endpoint=value))
+            assert _load(path).endpoint == allowed
+
+
 @pytest.mark.parametrize("case", [
     "ok", "paths_empty", "paths_count", "paths_duplicate", "ttyusb", "by_path", "no_open_probe",
     "no_default_profile", "l2_no_regression", "l2_no_realhw", "l3_no_realhw", "l3_no_docker",
