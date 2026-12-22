@@ -147,20 +147,34 @@ def _task_present(stdout: str) -> bool | None:
     return False
 
 
+class _DeadlineExhausted(Exception):
+    """監管探測期間共用 suite 期限已用完（或時鐘無效）：不再啟動任何外部查詢。"""
+
+
 def _supervision_checks(
     m: Any,
     side: Any,
     inst: Any,
     run: Callable[..., Any],
-    timeout: float,
+    remaining: Callable[[], float],
     record: dict[str, Any],
 ) -> str | None:
-    """L3-3：回傳 None 表示明確沒有監管；否則回傳原因代號（不執行 realhw）。"""
+    """L3-3：回傳 None 表示明確沒有監管；否則回傳原因代號（不執行 realhw）。
+
+    每次探測前以 ``remaining`` 重算共用 suite 期限的剩餘時間，timeout 取 ``min(30, 剩餘)``；用完時丟
+    ``_DeadlineExhausted``，已完成的探測仍留在 ``record``。
+    """
     probes: list[dict[str, Any]] = []
     record["supervision_probes"] = probes
     reasons: list[str] = []
 
-    mode = _probe(run, [str(side.cli_exe), "supervision-mode"], inst.env, timeout)
+    def probe(argv: list[str]) -> dict[str, Any]:
+        left = remaining()
+        if not left > 0:
+            raise _DeadlineExhausted
+        return _probe(run, argv, inst.env, min(_PROBE_TIMEOUT_S, left))
+
+    mode = probe([str(side.cli_exe), "supervision-mode"])
     probes.append({"argv": mode["argv"], "rc": mode["rc"], "timed_out": mode["timed_out"],
                    "answer": _first_line(mode["stdout"])[:64], "error": mode["error"]})
     if (mode["error"] is not None or mode["timed_out"] or mode["rc"] != 0
@@ -168,7 +182,7 @@ def _supervision_checks(
         reasons.append("supervision-mode is not on-demand")
 
     if m.platform == "windows":
-        tasks = _probe(run, ["schtasks", "/Query", "/FO", "CSV", "/NH"], inst.env, timeout)
+        tasks = probe(["schtasks", "/Query", "/FO", "CSV", "/NH"])
         present = (_task_present(tasks["stdout"])
                    if tasks["error"] is None and not tasks["timed_out"] and tasks["rc"] == 0 else None)
         probes.append({"argv": tasks["argv"], "rc": tasks["rc"], "timed_out": tasks["timed_out"],
@@ -181,7 +195,7 @@ def _supervision_checks(
         for scope in ("user", "system"):
             for verb in ("is-enabled", "is-active"):
                 argv = ["systemctl", *(["--user"] if scope == "user" else []), verb, SERVICE_UNIT]
-                answer = _probe(run, argv, inst.env, timeout)
+                answer = probe(argv)
                 absent = _systemd_absent(answer, verb)
                 probes.append({"argv": answer["argv"], "rc": answer["rc"], "timed_out": answer["timed_out"],
                                "answer": _first_line(answer["stdout"])[:64], "absent": absent,
@@ -287,7 +301,13 @@ def run(
 
     def execute() -> tuple[str, int | None]:
         """監管檢查、寫 config、執行 realhw 並判定；只回傳 (status, rc)，紀錄由外層寫完後才建立結果。"""
-        reason = _supervision_checks(m, side, inst, run, min(_PROBE_TIMEOUT_S, remaining), record)
+        try:
+            reason = _supervision_checks(
+                m, side, inst, run, lambda: common.remaining_s(m, started_at, clock), record)
+        except _DeadlineExhausted:
+            for case_id in engine_cases:
+                common.note_case(notes, case_id, common.TIMEOUT_NOTE)
+            return "INFRA_ERROR", None
         if reason is not None:
             notes.append(f"{RETENTION_CODE}: registered supervisor present or unverifiable ({reason})")
             return "INFRA_ERROR", None
