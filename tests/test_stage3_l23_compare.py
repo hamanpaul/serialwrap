@@ -478,12 +478,28 @@ def test_side_findings_match_compare_source(tmp_path: Path):
         assert ab_runner._append_finding(merged, collected[0]) is True
         assert ab_runner._append_finding(merged, {**compared[0], "round": 1}) is False
 
+        # 序號一律是原始報告的序號：前面有規定不跑的案的結果列時，也不得因為剔除它而位移。
+        na_case = _case_ids(layer)[0]
+        bench = _Bench(tmp_path / f"{layer}-na-row", layer, overrides={na_case: fd.na_both_fields()})
+        failed = bench.required[5]
+        bench.run_side("a")
+        rows = [_row(na_case)] + [_row(case_id, "FAIL" if case_id == failed else "PASS")
+                                  for case_id in bench.engine_cases("b")]
+        bench.write_report("b", rows)
+        expected = f"{bench.report_rel}#/results/{[row['id'] for row in rows].index(failed)}"
+
+        compared = _compare(bench)["product_failures"]
+        collected = _collect(bench, "b", "FAIL")["failures"]
+
+        assert [(row["case"], row["source_ref"]) for row in compared] == [(failed, expected)]
+        assert [(row["case"], row["source_ref"]) for row in collected] == [(failed, expected)]
+
 
 # ---------------------------------------------------------------- C-12：L1.5 不受影響
 
 
 def test_l15_diff_unchanged_by_new_runners(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """四種 L1.5 runner 混合 PASS、FAIL、NA_A、NA_BOTH 的報告樹：加入 L2／L3 的 runner 前後逐欄相同。"""
+    """四種 L1.5 runner 混合 PASS、FAIL、NA_A、NA_BOTH 的報告樹：輸出的鍵與值逐欄維持原樣。"""
     lock = fd.load_lock()
     written = tmp_path / "disposition.yaml"
     fd.write(written, fd.document(fd.rows_for(lock)))
@@ -521,6 +537,25 @@ def test_l15_diff_unchanged_by_new_runners(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(ab_diff, "_RUNNERS", ("bridge", "contract-blackbox", "windows-native", "rust-l1"))
     assert diff() == current
 
+    assert set(current) == {
+        "a_cases", "artifact_identity", "b_cases", "baseline_failures", "case_maps", "cli_pairing", "differences",
+        "disposition_sha256", "execution_location", "exit_item_id", "field_scope_notes", "integrity",
+        "integrity_problems", "mode", "not_applicable", "not_in_segment", "ok", "platform", "product_failures",
+        "rules_sha256", "safety_violations", "schema_version", "unverified_failures", "verdict_only_cases",
+        "waivers_applied",
+    }
+    assert current["schema_version"] == "stage3-ab-diff.v1"
+    assert current["mode"] == "ab"
+    assert current["ok"] is False
+    assert current["exit_item_id"] == fd.LINUX_L15
+    assert current["platform"] == "linux"
+    assert current["execution_location"] == "EL-1"
+    assert current["disposition_sha256"] == table.sha256
+    assert current["rules_sha256"] == hashlib.sha256(rules_path.read_bytes()).hexdigest()
+    assert current["not_in_segment"] == {"a": [], "b": []}
+    assert current["verdict_only_cases"] == []
+    assert current["field_scope_notes"] == []
+    assert current["waivers_applied"] == {}
     executed_both = {blackbox: "PASS", windows: "PASS", rust_l1: "PASS"}
     assert current["a_cases"] == {**executed_both, bridge_fail: "PASS"}
     assert current["b_cases"] == {**executed_both, bridge_fail: "FAIL", na_a: "PASS"}
