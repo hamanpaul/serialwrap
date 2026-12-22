@@ -17,6 +17,8 @@
 # 第二批各項，以及 owner-decisions-2026-10-15.md 的 OD-30 第 (2) 項、OD-31、OD-32、OD-40。
 # 暫記列（reason 寫明「暫記」與定案條件）：OD-123 逐案 10 列、l15-wal-interference 的 Windows 列，以及
 # s24-upd-guards（ID-6 合併後改為 VERDICT_ONLY）。
+# a02_extra_nodes（DP-11；rulings/s3.md 2026-12-19 第二批 Q6，2026-12-22 編排者裁定在本版補登）：coverage_map 對
+# 同一案多登記的 pytest 節點（展開成 L1 鎖的 nodeid，含各參數）。同一候選、同一平台的 L1 結果中逐節點 PASS 才算覆蓋。
 approved_revision: 2
 rows:
   # ---- S3-L15-RELEASE-AB-LINUX linux
@@ -157,6 +159,8 @@ rows:
     alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
     provider: "同出口兩側"
     decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+    a02_extra_nodes:
+      - "tests/contract_blackbox/test_s24_flash_endpoint.py::test_sync_replay_pump_and_holder_gone"
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: s24-flash-silent-unbridged
@@ -176,7 +180,12 @@ rows:
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-ext-tool, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-persist-restart, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-second-daemon, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-mcu-rpc-shapes, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-mcu-rpc-shapes
+    disposition: FULL
+    a02_extra_nodes:
+      - "tests/contract_blackbox/test_s24_mcu_rpc.py::test_status_idle_no_sessions"
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: s24-sup-systemd-runtime
@@ -186,6 +195,8 @@ rows:
     provider: "同出口兩側"
     execution_location: "EL-3"
     decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-sup-systemd-runtime 項（VERDICT_ONLY；特權隔離環境）"
+    a02_extra_nodes:
+      - "tests/contract_blackbox/test_s24_supervision_systemd.py::test_restart_on_failure_keeps_released_and_wal_seq"
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: s24-upd-guards
@@ -196,6 +207,14 @@ rows:
     execution_location: "EL-2"
     artifact_under_test: {daemon: "release", cli: "source_commit_build"}
     decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-upd-guards 項（VERDICT_ONLY，前提 ID-6；ID-6 合併前暫記 NA_A）"
+    a02_extra_nodes:
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_refuses_while_flashing"
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_push[rollback-after-probe]"
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_push[rollback]"
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_push[update]"
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_flashing[rollback]"
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_force_refuses_while_flashing[update]"
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_refuses_while_interactive_send"
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: s24-upd-rollback-cross-stage
@@ -206,6 +225,8 @@ rows:
     execution_location: "EL-2"
     artifact_under_test: {daemon: "source_commit_build", cli: "release"}
     decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-upd-rollback-cross-stage 項（NA_A；daemon 記 source_commit_build）"
+    a02_extra_nodes:
+      - "tests/contract_blackbox/test_s24_update_rollback.py::test_rollback_cross_stage_ready_never_double_held"
   - exit: S3-L15-RELEASE-AB-LINUX
     platform: linux
     case_id: s24-xfer-abort-on-release
