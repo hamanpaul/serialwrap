@@ -250,7 +250,12 @@ def _row_problems(row: Any, index: int) -> tuple[list[str], DispositionRow | Non
         if not _nonempty_text(row.get(name)):
             bad(f"缺少或空白的必填欄位 {name}")
     code = row.get("disposition")
-    if isinstance(code, str) and code not in CODES:
+    if not isinstance(code, str):
+        # 先驗型別：list／dict 不可雜湊，直接查集合會洩漏 TypeError。
+        if code is not None:
+            bad(f"disposition 必須是字串：{code!r}")
+        code = None
+    elif code not in CODES:
         bad(f"disposition 不是 {'／'.join(CODES)}：{code!r}")
     non_full = code in NON_FULL_CODES
 
