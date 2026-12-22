@@ -687,7 +687,7 @@ def _parse_bridge_calls(run: _Run) -> None:
             response_valid=response_valid,
             source_ref=ref,
             source_verified=line_verified,
-            op=_op_tag(run, row, ref),
+            op=_op_tag(run, row, ref, _accepted_cmd_id(rc, response if response_valid else None)),
             producer_error=producer_error if isinstance(producer_error, str) else None,
         ))
     if not rows:
@@ -699,13 +699,37 @@ def _parse_bridge_calls(run: _Run) -> None:
     run.instance_roots = _instance_roots(run)
 
 
-def _op_tag(run: _Run, row: Mapping[str, Any], ref: str) -> _OpTag | None:
+def _accepted_cmd_id(rc: int | None, response: Any) -> str | None:
+    """這次呼叫完成（有 rc）、回應 ``ok`` 為真且帶非空 ``cmd_id`` 時回傳它；判準與產生端寫 ``cmd_origin`` 相同。"""
+    if rc is None or not isinstance(response, Mapping) or response.get("ok") is not True:
+        return None
+    cmd_id = response.get("cmd_id")
+    return cmd_id if _nonempty_string(cmd_id) else None
+
+
+def _argv_lineage(argv: Any) -> tuple[str | None, str | None]:
+    """由同一列的 argv 算出應有的 ``(op_kind, cmd_ref)``（BR-F1 的固定對照表）。只供核對標記，不供關聯。"""
+    if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
+        return None, None
+    tokens = _logical_tokens(argv)
+    if tokens[:2] == ["cmd", "submit"]:
+        return _OP_SUBMIT, None
+    if _CMD_ID_FLAG not in tokens:
+        return None, None
+    position = tokens.index(_CMD_ID_FLAG) + 1
+    kind = _OP_STATUS if tokens[:2] == ["cmd", "status"] else _OP_LINKED
+    return kind, tokens[position] if position < len(tokens) else None
+
+
+def _op_tag(run: _Run, row: Mapping[str, Any], ref: str, accepted_cmd_id: str | None) -> _OpTag | None:
     """BR-F4、BR-F7：讀一列的 op 脈絡；缺欄或形狀不合就記問題，不退回解析 argv 或時間歸屬。
 
     - 缺 ``op_id``、缺 ``parent_op_id`` 欄位（parallel 子步驟無從辨認）、``poll`` 或 ``argv_template`` 不合格 →
       ``bridge cli row untagged``，回傳 ``None``；
-    - 關聯欄位不合格 → ``bridge command lineage untagged: <op_id>``，該列不參與命令關聯。argv 只用來核對完整性：
-      帶 ``--cmd-id`` 的列必須有 ``cmd_ref`` 欄位，而且不得宣告成與命令無關。
+    - 關聯欄位不合格 → ``bridge command lineage untagged: <op_id>``，該列不參與命令關聯。argv 與回應只用來核對完整性：
+      帶 ``--cmd-id`` 的列必須有 ``cmd_ref`` 欄位，而且不得宣告成與命令無關；``op_kind``、``cmd_ref`` 必須與 argv
+      一致，``cmd_origin`` 必須等於回應實際接受的 ``cmd_id``（``accepted_cmd_id``，沒有就是 null）。矛盾時不改用
+      推得的值。``annotate_error`` 的列另有專屬問題，且 ``cmd_origin`` 依 BR-F1 固定為 null，不核對。
     """
     op_id = row.get("op_id")
     parent = row.get("parent_op_id", _ABSENT)
@@ -740,6 +764,11 @@ def _op_tag(run: _Run, row: Mapping[str, Any], ref: str) -> _OpTag | None:
         linked = origin is None or _nonempty_string(origin)
     else:
         linked = kind in (_OP_STATUS, _OP_LINKED) and _nonempty_string(cmd_ref)
+    expected_kind, expected_ref = _argv_lineage(argv)
+    if kind != expected_kind or (kind in (_OP_STATUS, _OP_LINKED) and cmd_ref != expected_ref):
+        linked = False
+    if kind == _OP_SUBMIT and "annotate_error" not in row and origin != accepted_cmd_id:
+        linked = False
     if not linked or (names_command and "cmd_ref" not in row):
         _add_problem(run.problems, f"bridge command lineage untagged: {op_id}")
         kind = _ABSENT

@@ -7528,7 +7528,7 @@ def test_bridge_broken_lineage_does_not_verify_terminal_fields(tmp_path: Path):
 
     for name, stdout, verified in (("terminal-only", "probe\n", [False]), ("stdout", "other\n", [True])):
         broken = rows("timeout", stdout)
-        broken[1]["cmd_ref"] = "cmd-ghost"
+        broken[1].update(cmd_ref="cmd-ghost", argv=fb.status_argv("cmd-ghost"))
         result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / name, rows("done", "probe\n"), broken)
         assert "bridge command lineage orphan: s001-cli" in result["integrity_problems"]["b"]
         values = [item for item in result["differences"] if item["kind"] == "value"]
