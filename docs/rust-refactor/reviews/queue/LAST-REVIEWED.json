@@ -84,5 +84,6 @@
   "feature/stage3-dpr1b-l23-execution-plan": "6ab0d38",
   "fix/stage3-assemble-exit-fail-kept": "36d98e5",
   "feature/stage3-dpr3-side-identity": "c520e6f",
-  "feature/264-half-line-gate": "f589abf"
+  "feature/264-half-line-gate": "f589abf",
+  "fix/stage3-ci-timing": "26fdf3c"
 }
