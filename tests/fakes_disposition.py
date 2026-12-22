@@ -450,22 +450,29 @@ def l1_ok(nodes: Mapping[str, str] | None = None, *, revision: str = CANDIDATE_R
 SOURCE_BUILD_REL = "source/source-build.json"
 
 
-def write_source_build(run: Path, revision: str, *, component: str = "daemon") -> Path:
+def source_build_bundle(revision: str, *, component: str = "daemon", name: str = "dev-bundle") -> dict[str, Any]:
+    """``source/source-build.json`` 的一筆 dev bundle 建置紀錄；``name`` 決定 ``manifest_path``。"""
+    return {
+        "component": component,
+        "manifest_path": f"{name}/release-manifest.json",
+        "bundle_manifest_sha256": "c" * 64,
+        "git_revision": revision,
+    }
+
+
+def write_source_build(run: Path, revision: str, *, component: str = "daemon",
+                       bundles: Sequence[Mapping[str, Any]] | None = None) -> Path:
     """在 contract-blackbox run 目錄寫合成的 ``source/source-build.json``，並列入 envelope 的 ``source_files``（含 SHA）。
 
-    ``component``：dev bundle 所屬的受測元件（``daemon`` 或 ``cli``）。
+    ``component``：dev bundle 所屬的受測元件（``daemon`` 或 ``cli``）。``bundles`` 指定時原樣寫入，取代預設的一筆。
     """
     import fakes_ab_diff
 
     run = Path(run)
     document = {
         "schema_version": "stage3-source-build.v1",
-        "bundles": [{
-            "component": component,
-            "manifest_path": "dev-bundle/release-manifest.json",
-            "bundle_manifest_sha256": "c" * 64,
-            "git_revision": revision,
-        }],
+        "bundles": ([source_build_bundle(revision, component=component)] if bundles is None
+                    else [dict(bundle) for bundle in bundles]),
     }
     path = run / SOURCE_BUILD_REL
     fakes_ab_diff.write_json(path, document)

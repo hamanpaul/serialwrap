@@ -6407,6 +6407,57 @@ def test_na_side_with_execution_evidence_is_violation(tmp_path: Path, evidence: 
     assert _n1b_combine(result)[0] == "INFRA_ERROR"
 
 
+@pytest.mark.parametrize("variant", ["all_match", "one_mismatch", "duplicate_manifest_path"])
+def test_source_build_multiple_bundles_per_component(tmp_path: Path, variant: str):
+    """C-4（DP-12；編排者 2026-12-22 裁定第 2 點）：同一 ``component`` 可有多筆建置紀錄（``update_bundles`` 產生新舊兩個
+    bundle），**每一筆**的 ``git_revision`` 都必須等於 B 的 revision；任一筆不符，或 ``manifest_path`` 重複 →
+    ``source commit mismatch: <case>``、該側 integrity=false。
+
+    形狀同 ``s24-upd-guards``（``cli=source_commit_build``，兩側都執行）。每個參數都先證明兩筆都相符時兩側通過，再只破壞
+    B 側的紀錄，所以不符只可能來自那一處；A 側紀錄不變，不得被牽連。
+    """
+    artifact = {"artifact_under_test": {"daemon": "release", "cli": "source_commit_build"}}
+    table = _dpr1_table(tmp_path, {(fd.LINUX_L15, "linux", _DPR1_BB): artifact})
+    problem = f"source commit mismatch: {_DPR1_BB}"
+    good = "0" * 40     # fakes 的 release manifest 預設 git_revision
+    other = "f" * 40
+
+    def bundle(name: str, revision: str = good, component: str = "cli") -> dict[str, Any]:
+        return fd.source_build_bundle(revision, component=component, name=name)
+
+    def compare(name: str, bundles: list[dict[str, Any]]) -> dict[str, Any]:
+        base = tmp_path / name
+        for side, rows in (("a", [bundle("old"), bundle("new")]), ("b", bundles)):
+            run = fakes.write_run(base / side, _DPR1_BB, side=side, runner="contract-blackbox", calls=[_n1b_plain()])
+            manifest = json.loads((run / "source" / "release-manifest.json").read_text(encoding="utf-8"))
+            assert manifest["git_revision"] == good
+            fd.write_source_build(run, good, bundles=rows)
+        return _dpr1_diff(base / "a", base / "b", {_DPR1_BB}, table, base)
+
+    accepted = compare("accepted", [bundle("old"), bundle("new")])
+    assert accepted["integrity"] == {"a": True, "b": True}, accepted["integrity_problems"]
+    assert _n1b_combine(accepted)[:2] == ("PASS", None)
+
+    broken = {
+        "all_match": [],
+        "one_mismatch": [
+            [bundle("old", other), bundle("new")],
+            [bundle("old"), bundle("new", other)],
+            # 每一筆都要相符，不只登記為 source_commit_build 的元件。
+            [bundle("old"), bundle("new"), bundle("third", other, component="daemon")],
+        ],
+        "duplicate_manifest_path": [
+            [bundle("old"), bundle("old")],
+            [bundle("old"), bundle("new"), bundle("old", component="daemon")],
+        ],
+    }[variant]
+    for index, bundles in enumerate(broken):
+        result = compare(f"broken-{index}", bundles)
+        assert _has_problem(result, "b", problem), (index, result["integrity_problems"])
+        assert result["integrity"] == {"a": True, "b": False}, (index, result["integrity_problems"])
+        assert _n1b_combine(result)[0] == "INFRA_ERROR", index
+
+
 # ---- D-PR1 第 3 輪：比較器自行由 run manifest 讀凍結的處置檔（A/B runner 不直接呼叫 disposition 模組，
 # 讀檔計入 round.diff_l15 依賴；比照 L1.5 adapter 在 side.suite 依賴內自行讀處置）
 
