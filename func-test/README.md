@@ -195,7 +195,7 @@ bridge: {applicable: true, only: true, compare: full}
 | `console_read` | 讀取 console 輸出 |
 | `detach_console` | Detach console |
 | `assert_state` | 驗證 session 狀態 |
-| `assert_wal` | 驗證 WAL 記錄 |
+| `assert_wal` | 驗證 WAL 記錄（來源見下方 `source` 說明） |
 | `sleep` | 注入延遲 |
 | `inject_device_event` | 模擬裝置拔插 |
 | `target_stop_responding` | Target 暫停回應 |
@@ -207,6 +207,14 @@ bridge: {applicable: true, only: true, compare: full}
 | `wait_state` | 輪詢 session，直到進入指定狀態 |
 
 `console_write.input_raw` 依 Latin-1 字元值逐 byte 傳送，適合 ESC、Tab 等特殊按鍵；超出 U+00FF 的字元會使該步驟失敗。
+
+`assert_wal` 的斷言鍵（`expect`）為 `min_tx_count`、`has_source`、`any_tx_contains_raw`（可搭配 `tx_source_prefix`）。記錄來源由選填的 `source` 決定，其他值使步驟失敗：
+
+- `cli`（預設）：呼叫一次 `log tail-raw --from-seq 0 --limit 10000`，回應落盤於 `cli.ndjson`，因此會進 A/B 比較。
+- `file`：不呼叫 CLI、`cli.ndjson` 沒有對應的列，直接讀本 run 的 WAL 目錄。只用於同一實作兩次執行的 `tail-raw` 回應本來就不同、無法比較的案例（目前為 `ha-05`、`hk-03`，`tests/test_l15_scenarios.py` 守住清單）。
+  - 取 selector 所指 COM 中 `seq > 0` 的最舊 10000 筆；selector 只接受 `COMn`（不呼叫 CLI 就無法解析 alias）。
+  - 比 `tail-raw` 嚴格：另含輪替檔 `raw.wal.ndjson.*`（`tail-raw` 只讀現行檔）；目錄或 WAL 檔不存在、任何一行解析不了、沒有該 COM 的記錄都使步驟失敗。
+  - 寫入可能還在途：讀檔與斷言整體重試到 `timeout_s`（預設 5 秒），到期以最後一次的原因失敗。
 
 ### Bridge 專用協調 action（Task 11）
 

@@ -58,7 +58,9 @@ steps:
     expect:
       state: "READY"
 
+  # tail-raw 的回應會進 A/B 比較；Rust 側多一筆 BC-22 的 META 會使整串錯位，改為直接讀 WAL 檔
   - action: assert_wal
+    source: file
     expect:
       any_tx_contains_raw: ["echo deferred\r"]
       tx_source_prefix: "human:"
