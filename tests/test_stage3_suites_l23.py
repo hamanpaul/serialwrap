@@ -12,6 +12,8 @@ Stage 3 處置表機制設計 r4 §6.2 改寫 L23-5：daemon implementation 改�
 D-PR1b（檔尾一節）：L2／L3 adapter 依凍結處置表選案（Stage 3 機制設計 r4 DP-6、DP-10 與 T-15a），
 L3 本側集合小於 tier 選案時依 tier 順序逐案 ``--only``（擁有者 2026-12-19 裁決 (a)）。
 
+T6-2 L2／L3 接線（檔尾最後一節）：情況表 A-1、A-2（EN-1 systemctl 判讀）與 A-4（EN-4 複製報告）。
+
 本檔為 core_portable：Linux 與 Windows CI 都會執行；只用替身與暫存檔。
 """
 from __future__ import annotations
@@ -21,6 +23,7 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -2092,3 +2095,169 @@ def test_l23_tier_timeout_keeps_verified_fail(tmp_path, layer):
     assert run.identity.get("report_path") is None
     assert _rows(run) == []
     assert all(SKIPPED_BY_TIMEOUT_NOTE in note for note in run.notes), run.notes  # 沒有報告：只有逾時說明
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線 PR A1：引擎與 adapter 修正
+
+
+SERVICE_UNIT = "serialwrap.service"
+
+
+def _systemctl_probes(run: Any) -> dict[tuple[str, str], dict[str, Any]]:
+    """``realhw-run.json`` 記下的 4 筆 systemctl 探測，鍵為（scope, verb）。"""
+    record = f23.read_json(Path(run.report_dir) / "realhw-run.json")
+    probes = [probe for probe in record["supervision_probes"] if probe["argv"][0] == "systemctl"]
+    found = {("user" if "--user" in probe["argv"] else "system", probe["argv"][-2]): probe for probe in probes}
+    assert len(probes) == len(found) == 4, record["supervision_probes"]
+    assert all(probe["argv"][-1] == SERVICE_UNIT and probe["error"] is None for probe in probes), probes
+    return found
+
+
+@pytest.mark.parametrize("active_rc", [3, 4], ids=["rc3", "rc4"])
+def test_l3_systemd_absent_answers(tmp_path, active_rc):
+    """A-1（EN-1，T6-2 L2／L3 接線設計 §2.8、§3.1）：``is-enabled`` rc 4 ``not-found`` 加上 ``is-active`` rc 3 或 4
+    ``inactive``（systemd 255 對不存在的 unit 回 4）都代表沒有監管：realhw 呼叫 1 次、``supervisor_absent`` 為真。"""
+    env = _single(tmp_path, "l3")
+    for scope in ("user", "system"):
+        env.runner.systemd[(scope, "is-enabled")] = (4, "not-found\n")
+        env.runner.systemd[(scope, "is-active")] = (active_rc, "inactive\n")
+
+    run = env.run("B")
+
+    assert len(_realhw_calls(env)) == 1, run.notes
+    assert run.identity.get("supervisor_absent") is True, run.notes
+    assert run.status == "PASS", run.notes
+    probes = _systemctl_probes(run)
+    assert {probes[(scope, "is-active")]["rc"] for scope in ("user", "system")} == {active_rc}
+
+
+@pytest.mark.parametrize(
+    ("verb", "answer"),
+    [
+        ("is-active", (4, "active\n")),
+        ("is-active", (4, "")),
+        ("is-active", (0, "inactive\n")),
+        ("is-enabled", None),
+    ],
+    ids=["active_rc4", "empty_rc4", "inactive_rc0", "enabled_missing"],
+)
+def test_l3_systemd_other_answers_refused(tmp_path, verb, answer):
+    """A-2（EN-1，T6-2 L2／L3 接線設計 §2.8、§3.1）：其他組合一律拒跑（``HARNESS_FAILURE_RETENTION_UNVERIFIED``）。
+    只改 system scope 的一個查詢，其餘三個維持「unit 不存在」的回應；``enabled_missing`` 是沒有
+    ``is-enabled`` 的 ``not-found`` 證明（替身沒有該鍵時回 rc 1、空輸出），``is-active`` 仍是 ``inactive``。"""
+    env = _single(tmp_path, "l3")
+    if answer is None:
+        del env.runner.systemd[("system", verb)]
+        expected = (env.runner.systemd_default[0], env.runner.systemd_default[1].strip())
+    else:
+        env.runner.systemd[("system", verb)] = answer
+        expected = (answer[0], answer[1].strip())
+
+    run = env.run("B")
+
+    assert run.status == "INFRA_ERROR", run.notes
+    assert any(note.startswith(RETENTION_CODE) for note in run.notes), run.notes
+    assert _realhw_calls(env) == []
+    assert run.identity.get("supervisor_absent") is not True
+    probes = _systemctl_probes(run)
+    assert (probes[("system", verb)]["rc"], probes[("system", verb)]["answer"]) == expected
+    assert [key for key, probe in probes.items() if probe["absent"] is not True] == [("system", verb)], probes
+    _assert_dispatched(run, env.m)
+
+
+def _after_testpilot(env: f23.L23AbEnv, monkeypatch: Any, hook: Any) -> list[BaseException]:
+    """TestPilot 替身寫完報告後，對它建的 ``tp-*`` 目錄再做事。
+
+    adapter 會把引擎呼叫的例外當成啟動失敗，所以 ``hook`` 的例外另外收進回傳清單，由呼叫端核對為空。
+    """
+    original = env.engine.testpilot
+    errors: list[BaseException] = []
+
+    def testpilot(argv: list[str], child_env: Mapping[str, str], *, bytes_output: bool) -> Any:
+        result = original(argv, child_env, bytes_output=bytes_output)
+        try:
+            (tp_dir,) = env.engine.invocations[-1]["tp_dirs"]
+            hook(tp_dir)
+        except BaseException as exc:
+            errors.append(exc)
+            raise
+        return result
+
+    monkeypatch.setattr(env.engine, "testpilot", testpilot)
+    return errors
+
+
+def test_l2_copy_omits_links_and_credentials(tmp_path, monkeypatch):
+    """A-4（EN-4，T6-2 L2／L3 接線設計 §2.8、§3.1）：報告目錄含 by-id 連結、FIFO、``creds.env`` 時，副本都沒有；
+    ``regression-run.json`` 的 ``omitted_entries`` 恰好 3 筆（``path`` 為相對路徑、``kind`` 為種類），不含連結目標
+    與檔案內容；判定不變；複製出來的目錄交給 ``ab_runner._output_files`` 列冊沒有錯誤。
+
+    Windows 沒有 FIFO，以另一個懸空連結代替，仍是 3 筆。
+    """
+    from tools.stage3 import ab_runner
+
+    env = _single(tmp_path, "l2")
+    target_content = "sw-fake-link-target-content-7f3a"
+    password = "sw-fake-password-91c2"
+    device = tmp_path / "sw-fake-tty-target-5b1e"
+    device.write_text(target_content, encoding="utf-8")
+    case_dir = Path(REG_PLAIN)
+    link_rel = (case_dir / "byid" / "usb-Fake_Device-if00").as_posix()
+    fifo_rel = (case_dir / "ta" / "events.fifo").as_posix()
+    creds_rel = (case_dir / "creds.env").as_posix()
+    # 對照：只有這三種要略過；一般檔（含名稱相近的 ``creds-source.txt``）照常複製。
+    kept_rel = ["report.json", (case_dir / "evidence.log").as_posix(), (case_dir / "creds-source.txt").as_posix()]
+
+    def add_entries(tp_dir: Path) -> None:
+        (tp_dir / link_rel).parent.mkdir(parents=True)
+        os.symlink(device, tp_dir / link_rel)
+        (tp_dir / fifo_rel).parent.mkdir(parents=True)
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(tp_dir / fifo_rel)
+        else:
+            os.symlink(tp_dir / "sw-absent", tp_dir / fifo_rel)
+        (tp_dir / creds_rel).write_text(f"SW_USER=fake\nSW_PASS={password}\n", encoding="utf-8")
+        (tp_dir / case_dir / "creds-source.txt").write_text("已取得帳密（脫敏）\n", encoding="utf-8")
+
+    errors = _after_testpilot(env, monkeypatch, add_entries)
+
+    run = env.run("B")
+
+    assert errors == []
+    report_dir = Path(run.report_dir).resolve()
+    copied = report_dir / "testpilot"
+    inventory_notes: list[str] = []
+    files, inventory_error = ab_runner._output_files(report_dir, inventory_notes, required_paths=[])
+    record_text = (report_dir / "regression-run.json").read_text(encoding="utf-8")
+    omitted = json.loads(record_text).get("omitted_entries") or []
+    copied_bytes = b"".join(
+        path.read_bytes() for path in sorted(copied.rglob("*")) if not path.is_symlink() and path.is_file())
+    listed = {item["path"] for item in files}
+    observed = {
+        "status": run.status,
+        "report_path": run.identity.get("report_path"),
+        "present_in_copy": [name for name in (link_rel, fifo_rel, creds_rel) if os.path.lexists(copied / name)],
+        "kept_in_copy": [name for name in kept_rel if (copied / name).is_file()],
+        "omitted_paths": sorted(str(entry.get("path")).replace("\\", "/") for entry in omitted),
+        "leaked_into_record": [text for text in (device.name, target_content, password) if text in record_text],
+        "leaked_into_copy": [text for text in (target_content, password) if text.encode("utf-8") in copied_bytes],
+        "inventory_error": inventory_error,
+        "inventory_notes": inventory_notes,
+        "kept_in_inventory": [name for name in kept_rel if f"testpilot/{name}" in listed],
+    }
+    assert observed == {
+        "status": "PASS",
+        "report_path": "testpilot/report.json",
+        "present_in_copy": [],
+        "kept_in_copy": kept_rel,
+        "omitted_paths": sorted([link_rel, fifo_rel, creds_rel]),
+        "leaked_into_record": [],
+        "leaked_into_copy": [],
+        "inventory_error": False,
+        "inventory_notes": [],
+        "kept_in_inventory": kept_rel,
+    }, run.notes
+    kinds = {str(entry["path"]).replace("\\", "/"): entry.get("kind") for entry in omitted}
+    assert all(isinstance(kind, str) and kind for kind in kinds.values()), omitted
+    if hasattr(os, "mkfifo"):
+        assert kinds[link_rel] != kinds[fifo_rel], omitted

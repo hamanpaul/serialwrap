@@ -516,6 +516,9 @@ class EngineFake:
         }
         if context is not None:
             meta["stage3_context"] = copy_doc(context)
+        if tiers == "regression":
+            # T6-2 L2／L3 接線設計 §2.8 EN-3：regression plugin 記自己所在目錄；替身照「載入凍結樹」的形狀寫。
+            meta["plugin_root"] = str(self.repo / "regression" / "serialwrap_regression")
         for key in behavior.drop_meta:
             meta.pop(key, None)
         if behavior.meta_patch is not None:
@@ -655,6 +658,13 @@ class L23AbEnv(fs.AbEnv):
             self._instances[key] = dut_state.Instance(side=label, round=round, root=root,
                                                       env=MappingProxyType(dict(env)), report_dir=report_dir)
         return self._instances[key]
+
+    def add_instance_env(self, label: str, values: Mapping[str, str], *, round: int = 1) -> dut_state.Instance:
+        """在本側實例環境疊加變數（模擬硬體層 ``fresh_instance`` 另外設定的鍵）。"""
+        inst = self.instance(label, round)
+        updated = dataclasses.replace(inst, env=MappingProxyType({**inst.env, **values}))
+        self._instances[(label, round)] = updated
+        return updated
 
     def run(self, label: str, *, round: int = 1, m: Any = None, clock: Callable[[], float] | None = None,
             probe: Any = None) -> Any:
