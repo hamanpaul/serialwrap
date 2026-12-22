@@ -491,7 +491,7 @@ class PosixProbe:
 
     @staticmethod
     def _all_threads_exited(proc_dir: str) -> bool:
-        """task/ 內每一個執行緒都是 Z 或 X 才回 True；任何一項讀不清楚都回 False。
+        """task/ 內每一個執行緒都是 Z 或 X 才回 True；任何一項讀不清楚或 stat 格式不對都回 False。
 
         只看行程的 stat 不夠：主執行緒先結束、其他執行緒仍在跑時它也顯示 Z。
         讀完後再列一次，清單有變（讀取途中開了新執行緒或執行緒消失）就不算。
@@ -510,7 +510,12 @@ class PosixProbe:
                 if open_paren <= 0 or close_paren <= open_paren or raw[:open_paren].strip() != tid:
                     return False
                 fields = raw[close_paren + 1 :].split()
-                if len(fields) < 2 or fields[0] not in ("Z", "X"):
+                if len(fields) < 2 or fields[0] not in ("Z", "X") or fields[1].startswith("-"):
+                    return False
+                # 狀態之後的欄位核心一律寫十進位整數（部分可為負），ppid 不為負。
+                # 不用 int() 判定：它另外收加號、底線與非 ASCII 數字。
+                numbers = [field.removeprefix("-") for field in fields[1:]]
+                if not all(number.isascii() and number.isdecimal() for number in numbers):
                     return False
             return sorted(os.listdir(task_dir)) == threads
         except OSError:
