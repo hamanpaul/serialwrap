@@ -1,0 +1,439 @@
+# Stage 3 案例處置表（Stage 3 機制設計 r4 §2.① DP-1～DP-12、§4）。
+#
+# 每個（出口, 平台, 案）恰一列、恰一種處置；鍵集合必須與 tests/acceptance/stage3_required_cases.lock.json 的
+# 三元組集合完全相等（DP-2：缺列、鎖外列、重複列一律拒收整個檔，loader 不補 FULL）。FULL 列也逐列明列（DP-1）。
+# 比較器（tools/stage3/ab_diff.py）、判定器（tools/stage3/ab_verdict.py）與各 adapter 只經
+# tools/stage3/disposition.py 讀本檔，不各自解析。
+#
+# 處置碼：FULL（兩側跑、逐呼叫比較）、VERDICT_ONLY（兩側跑、只比 verdict）、NA_A（只跑 B 側絕對判定）、
+# NA_BOTH（兩側都不跑，由 alt_coverage 承擔）、EXTERNAL（兩側都不跑，由外部證據承擔，scoring.external_mode 定計分）。
+# 非 FULL 列必填 reason、decision_ref、alt_coverage；EXTERNAL 另填 execution_location 與 scoring.external_mode；
+# alt_coverage.kind: none 只接受帶 special_approval 的擁有者特批形式（DP-3）。
+# 改動本檔：須有擁有者裁決（decision_ref 點名）、前進 approved_revision、經非實作者審閱，並同步更新
+# tests/test_stage3_ab_contract_scope.py 與 tests/fakes_disposition.py 釘住的非 FULL 列（DP-3）。
+#
+# 本版（approved_revision 1）只登記兩類非 FULL 列：自 contracts/ab_normalization.yaml 的 l15_case_scope 遷移的
+# 16 列，以及已裁決的 l15-wal-interference 兩列與 s24-upd-rollback-cross-stage（OD-124）；其餘列為 FULL。
+approved_revision: 1
+rows:
+  # ---- S3-L15-RELEASE-AB-LINUX linux
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: bc02-deferred-context-switch-clear, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: bc02-normal-replay-53, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: brcm-01-login-flow, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: co-01-line-buffering, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: cowork-01-agent-bad-cmd, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: ev-01-spawn-handler, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: ha-01-human-then-agent, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: ha-05-concurrent-submit, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: hk-01-special-keys-raw, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: hk-02-agent-preempt-human, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: hk-03-deferred-input-flush, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: hk-04-minicom-exit-cleanup, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-context-switch-deferred-input, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-delayed-reply, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-dut-reboot-port-alive, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-dut-silent, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-exclusive-open, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-half-prompt, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-multi-source-contention-cli, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-multi-source-contention-console, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-reboot-min-guard, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-reject-zero-tx, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-release-inflight, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-slow-reader-backpressure, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-stale-event-delay, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: l15-transport-disconnect, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: l15-wal-interference
+    disposition: NA_BOTH
+    reason: "本平台有被排除的平台限定步驟，runner 必判 INSUFFICIENT，兩側都不可能 PASS"
+    alt_coverage: {kind: "l1_set", ref: "p7_gate:python3-m-pytest-q-tests@linux"}
+    provider: "L1 閘門"
+    decision_ref: "OD-40；rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 l15-wal-interference 項（Linux 沿用 OD-40）"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-events-handler-no-inherited-fds, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-events-handler-timeout-kills-group, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-events-redos-rejected-no-re2, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-events-rule-crud-and-reload, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-events-rule-fire-handler-payload, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-events-start-load-order, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-invariants-evidence-insufficient-is-not-pass
+    disposition: NA_BOTH
+    reason: "工具自測案（U2），依契約 5 兩側都不交給引擎"
+    alt_coverage: {kind: "l1_set", ref: "p7_gate:python3-m-pytest-q-tests@linux"}
+    provider: "L1 閘門"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-invariants-login-bytes-not-interleaved-with-agent-or-human
+    disposition: NA_A
+    reason: "測試依 CLI label 走 Rust 分支，Python 基線不具此行為；A 側不交給引擎，B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 3 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-invariants-no-auto-resend-after-partial-or-timeout, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-invariants-recovery-and-reboot-do-not-replay-stale-input, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-invariants-rejected-requests-zero-tx, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-invariants-release-during-login-waits-for-handle-close
+    disposition: NA_A
+    reason: "測試依 CLI label 走 Rust 分支，Python 基線不具此行為；A 側不交給引擎，B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 3 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-latency-noise-control-latency-under-flood-with-events, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-latency-noise-login-with-delay-and-noise
+    disposition: VERDICT_ONLY
+    reason: "唯一的 CLI 呼叫是 observe=False 的 READY 輪詢，零 CLI 觀測；A/B 只比兩側 verdict，單側失敗仍判 FAIL"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-12：零 CLI 具名清單增列一案（擁有者裁決）」；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-log-capture-capture-skips-foreground, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-console-unlock-smart4r-like, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-creds-file-fixed-does-not-auto-probe-until-attach, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-creds-fixed-then-attach-ready, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-passthrough-banner-no-quiet-gate, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-passthrough-others-quiet-ready, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-passthrough-uboot-quiet-ready-no-login, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-platform-matrix, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-login-unresolved-credentials-terminal-zero-empty-secret-tx, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-quiet-reconfirm-attach-during-quiet-zero-tx, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-quiet-reconfirm-attached-bootloader-probe-sets-stuck, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-quiet-reconfirm-ready-bootloader-tail-terminal-d1, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-quiet-reconfirm-spontaneous-reboot-gates-agent, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-selftest-recover-recover-force-on-ready-runs-keys-first
+    disposition: NA_A
+    reason: "測試依 CLI label 走 Rust 分支，Python 基線不具此行為；A 側不交給引擎，B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 3 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-selftest-recover-recover-force-timeout-attached
+    disposition: NA_A
+    reason: "測試依 CLI label 走 Rust 分支，Python 基線不具此行為；A 側不交給引擎，B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 3 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-selftest-recover-recover-ready-ctrl-c, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: p7-selftest-recover-selftest-classifications
+    disposition: NA_A
+    reason: "測試依 CLI label 走 Rust 分支，Python 基線不具此行為；A 側不交給引擎，B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 3 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: p7-stall-transport-stall-flip, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: rc-01-interactive-mode-switch, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-flash-baud-mirror
+    disposition: VERDICT_ONLY
+    reason: "零 CLI 觀測的產品案（自訂觀測不接進比較）；A/B 只比兩側 verdict，單側失敗仍判 FAIL"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-flash-holder-gone
+    disposition: VERDICT_ONLY
+    reason: "零 CLI 觀測的產品案（自訂觀測不接進比較）；A/B 只比兩側 verdict，單側失敗仍判 FAIL"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-flash-silent-unbridged
+    disposition: VERDICT_ONLY
+    reason: "零 CLI 觀測的產品案（自訂觀測不接進比較）；A/B 只比兩側 verdict，單側失敗仍判 FAIL"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-flash-sync-replay
+    disposition: VERDICT_ONLY
+    reason: "零 CLI 觀測的產品案（自訂觀測不接進比較）；A/B 只比兩側 verdict，單側失敗仍判 FAIL"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-ext-tool, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-persist-restart, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-ho-second-daemon, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-mcu-rpc-shapes, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-sup-systemd-runtime, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-upd-guards, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-upd-rollback-cross-stage
+    disposition: NA_A
+    reason: "兩側 label 都是 rust-*，A 側也換成測試自建的 Rust daemon，不是 Python 基線；B 側絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定（daemon=source_commit_build）"}
+    provider: "同出口 B 側（隔離環境）"
+    execution_location: "EL-2"
+    artifact_under_test: {daemon: "source_commit_build", cli: "release"}
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 OD-124 s24-upd-rollback-cross-stage 項（NA_A；daemon 記 source_commit_build）"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-xfer-abort-on-release
+    disposition: VERDICT_ONLY
+    reason: "零 CLI 觀測的產品案（自訂觀測不接進比較）；A/B 只比兩側 verdict，單側失敗仍判 FAIL"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-echo-stall, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-no-retry-side-effect, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-pull-roundtrip, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-push-roundtrip, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-xfer-session-gates
+    disposition: VERDICT_ONLY
+    reason: "零 CLI 觀測的產品案（自訂觀測不接進比較）；A/B 只比兩側 verdict，單側失敗仍判 FAIL"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: sc13-lease-expiry-tick, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: sc16-console-line-reject-log, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: sc28-console-backend-env
+    disposition: NA_A
+    reason: "帶 rust_only 標記的案，A 側一律不交給引擎（O1）；B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-12：新工作設計放行後的三項擁有者裁決」第 2 項（O1）；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: sc30-quiet-mid-login-aborts
+    disposition: NA_A
+    reason: "測試依 CLI label 走 Rust 分支，Python 基線不具此行為；A 側不交給引擎，B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 3 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: sc31-console-stale-context-rust
+    disposition: NA_A
+    reason: "帶 rust_only 標記的案，A 側一律不交給引擎（O1）；B 側照跑絕對判定"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側絕對判定"}
+    provider: "同出口 B 側"
+    decision_ref: "rulings/s3.md「2026-12-12：新工作設計放行後的三項擁有者裁決」第 2 項（O1）；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: sc34-attach-recover-last-error-field, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: sm-01-attach-to-ready, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: sm-04-device-unplug, disposition: FULL}
+  # ---- S3-L15-RELEASE-AB-WINDOWS windows
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: bc02-deferred-context-switch-clear, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: bc02-normal-replay-53, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: brcm-01-login-flow, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cap-windows-com--p7-event-fire, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cap-windows-com--p7-login-ready, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cap-windows-com--p7-quiet-banner-zero-tx, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: co-01-line-buffering, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: cowork-01-agent-bad-cmd, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: ev-01-spawn-handler, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: ha-01-human-then-agent, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: ha-05-concurrent-submit, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: hk-01-special-keys-raw, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: hk-02-agent-preempt-human, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: hk-03-deferred-input-flush, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: hk-04-minicom-exit-cleanup, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-context-switch-deferred-input, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-delayed-reply, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-dut-reboot-port-alive, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-dut-silent, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-exclusive-open, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-half-prompt, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-multi-source-contention-cli, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-multi-source-contention-console, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-reboot-min-guard, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-reject-zero-tx, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-release-inflight, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-slow-reader-backpressure, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-stale-event-delay, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: l15-transport-disconnect, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: l15-wal-interference
+    disposition: VERDICT_ONLY
+    reason: "情境為 compare: none（runner 不產 comparison.json）；本平台步驟全可執行，A/B 只比兩側 verdict"
+    alt_coverage: {kind: "same_row_b_side", ref: "同列兩側 verdict（V-2）"}
+    provider: "同出口兩側"
+    decision_ref: "rulings/s3.md「2026-12-19：Stage 3 機制重設計（處置表、bridge 比較路徑、A 側身分）的擁有者裁決」第二批 l15-wal-interference 項（Windows VERDICT_ONLY）"
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: rc-01-interactive-mode-switch, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-ho-windows-com, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-mcu-rpc-shapes, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-sup-wintask-runtime, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-xfer-no-retry-side-effect, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sc13-lease-expiry-tick, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sc16-console-line-reject-log, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sc29-com0com-serial-console, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sm-01-attach-to-ready, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sm-04-device-unplug, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-com-cancel-close, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-com-open-exclusive, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-com-txrx-bridge, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-telnet-deferred, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-telnet-linebuffer, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-telnet-raw-owner, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-telnet-suspend-resume, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-wal-av-reader-handle, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-wal-av-rotate, disposition: FULL}
+  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: win-wal-av-unlink, disposition: FULL}
+  # ---- S3-L2-AB-WINDOWS windows
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-cmdid-survives-timeout, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-limits-queryable, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-near-limit-no-logout, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-newline-rejected, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f1-too-long-rejected, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-creds-fixed-then-ready, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-release-aborts-inflight-command, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-release-drain-receipt, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f10-unresolved-creds-terminal, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f11-flood-probe-classified, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f11-last-rx-age-sane, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f12-version-reported-consistent, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f12-wal-path-live, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f2-history-bounded-rss, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f2-queue-full-backpressure, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f2-recovery-flushes-queue, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f2-rx-window-crossing-prompt, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f3-cmd-fail-observable, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f3-device-error-names-selector, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f3-fail-error-code, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f3-log-tail-latest, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f4-activity-classification, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f4-background-result-tail-consistent, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f4-interactive-line-cmd-defined, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-console-peer-gone-recycled, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-deferred-bytes-flushed, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-deferred-dropped-after-reboot, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-raw-ownership-survives-agent-rounds, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f5-second-console-linebuffer, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f6-ping-during-long-op, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f6-two-boards-no-starvation, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f8-second-daemon-detected, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: f8-tty-holders-reported, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: pt-quiet-ready, disposition: FULL}
+  - {exit: S3-L2-AB-WINDOWS, platform: windows, case_id: win-wal-f12-progress, disposition: FULL}
+  # ---- S3-L2-FULL-AB-LINUX linux
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f1-cmdid-survives-timeout, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f1-limits-queryable, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f1-near-limit-no-logout, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f1-newline-rejected, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f1-too-long-rejected, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f10-creds-fixed-then-ready, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f10-release-aborts-inflight-command, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f10-release-drain-receipt, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f10-unresolved-creds-terminal, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f11-flood-probe-classified, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f11-last-rx-age-sane, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f12-version-reported-consistent, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f12-wal-path-live, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f2-history-bounded-rss, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f2-queue-full-backpressure, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f2-recovery-flushes-queue, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f2-rx-window-crossing-prompt, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f3-cmd-fail-observable, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f3-device-error-names-selector, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f3-fail-error-code, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f3-log-tail-latest, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f4-activity-classification, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f4-background-result-tail-consistent, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f4-interactive-line-cmd-defined, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f5-console-peer-gone-recycled, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f5-deferred-bytes-flushed, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f5-deferred-dropped-after-reboot, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f5-raw-ownership-survives-agent-rounds, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f5-second-console-linebuffer, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f6-ping-during-long-op, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f6-two-boards-no-starvation, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f8-second-daemon-detected, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: f8-tty-holders-reported, disposition: FULL}
+  - {exit: S3-L2-FULL-AB-LINUX, platform: linux, case_id: pt-quiet-ready, disposition: FULL}
+  # ---- S3-L3-P0P1-REMOTE-LINUX linux
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-blog-clean, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-clear-reattach, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-cmd-async, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-console-raw, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-doctor, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-multiopen, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-selftest, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p0-wal-live, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-cmd-file, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-cmd-modes, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-cmd-serial, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-con-busy, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-con-defer, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-con-fanout, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-con-liveness, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-con-orphan, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-con-second, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-con-softpreempt, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-ho-cycle, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-ho-persist, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-hp-cycle, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-hp-reorder, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-rst-bootwindow, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-rst-daemon, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-rst-reboot, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-rst-recover, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-wal-fullrun, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: p1-wal-reset, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-live-cycle, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-live-e2e, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-live-orphan, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-topo-agent-pull, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-topo-direct, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-topo-dual-nat, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-topo-gwports, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-LINUX, platform: linux, case_id: rm-topo-nat-host, disposition: FULL}
+  # ---- S3-L3-P0P1-REMOTE-WINDOWS windows
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-blog-clean, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-clear-reattach, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-cmd-async, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-console-raw, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-doctor, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-multiopen, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-selftest, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p0-wal-live, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-cmd-file, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-cmd-modes, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-cmd-serial, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-busy, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-defer, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-fanout, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-liveness, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-orphan, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-second, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-con-softpreempt, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-ho-cycle, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-ho-persist, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-hp-cycle, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-hp-reorder, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-bootwindow, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-daemon, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-reboot, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-rst-recover, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-wal-fullrun, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: p1-wal-reset, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-live-cycle, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-live-e2e, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-live-orphan, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-agent-pull, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-direct, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-dual-nat, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-gwports, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: rm-topo-nat-host, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-72h, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-logon-trigger, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-restart-on-failure, disposition: FULL}
+  - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-single-instance, disposition: FULL}
