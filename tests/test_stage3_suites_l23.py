@@ -1702,3 +1702,45 @@ def test_l23_unrequested_na_case_in_report_is_infra(tmp_path, layer):
     assert _requested_ids(calls) == expected, run.notes
     assert run.status == "INFRA_ERROR", run.notes
     assert any(UNREQUESTED_NOTE in note and unrequested in note for note in run.notes), run.notes
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_unreadable_disposition_is_infra(tmp_path, layer):
+    """B-12（R1；編排者裁定 2026-12-22 第 3 項）：處置表已凍結但讀不到、格式不合或 SHA 不符 → 本側 INFRA，
+    引擎、監管探測等外部命令都是 0 次，也不寫 NA 紀錄與引擎設定檔；不得退回「沒有處置表」的行為。"""
+    env = _env(tmp_path, layer)
+    contract = env.repo / fd.CONTRACT_REL
+    config_name = {"l2": "testbed.yaml", "l3": "realhw-config.json"}[layer]
+
+    def unreadable(m: Any) -> Any:
+        contract.unlink()
+        return m
+
+    def malformed(m: Any) -> Any:
+        data = b"approved_revision: 1\nrows: not-a-list\n"
+        contract.write_bytes(data)
+        kept = tuple(item for item in m.tools if item.path != fd.CONTRACT_REL)
+        frozen = ab_manifest.FrozenFile(path=fd.CONTRACT_REL, sha256=hashlib.sha256(data).hexdigest())
+        return dataclasses.replace(m, tools=(*kept, frozen))  # SHA 相符、內容不合法
+
+    def sha_mismatch(m: Any) -> Any:
+        contract.write_bytes(contract.read_bytes() + b"\n")  # 凍結後內容改動
+        return m
+
+    for round_, defect in enumerate((unreadable, malformed, sha_mismatch), start=1):
+        name = defect.__name__
+        m, _ = f23.freeze_disposition(env.m, {})  # 每輪先寫一份完好的處置檔再弄壞
+        m = defect(m)
+        with pytest.raises(disposition.DispositionError):  # fixture 自檢
+            disposition.load_frozen(m)
+        before = len(env.runner.calls)
+
+        run = env.run("B", round=round_, m=m)
+
+        assert env.runner.calls[before:] == [], (name, run.notes)
+        assert run.status == "INFRA_ERROR", (name, run.notes)
+        assert _has(run, "case disposition unavailable"), (name, run.notes)
+        assert _rows(run) == [], name
+        assert _na_files(run) == set(), name
+        assert not (Path(env.instance("B", round_).root) / config_name).exists(), name
+        assert _endpoints(run)["endpoints"] == [m.endpoint], name
