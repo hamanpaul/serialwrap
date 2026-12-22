@@ -192,6 +192,8 @@ struct RawHumanSubmit {
 /// issue 264 H4：interactive_send 送出當下的半行脈絡（見 [`RxShared::lease_tx_submit`]）。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LeaseTxSubmit {
+    /// 送出這筆 TX 的連線世代（規則 E，見 [`tx_from_stale_epoch`]）。
+    writer_epoch: u64,
     boundary: (u64, u64),
     raw_human_tx_seq: u64,
 }
@@ -1315,6 +1317,7 @@ impl RxShared {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         human.human_raw_line_open.then(|| LeaseTxSubmit {
+            writer_epoch,
             boundary: human_boundary_after_submit(self, &human, writer_epoch),
             raw_human_tx_seq: human.raw_human_tx_seq,
         })
@@ -1335,9 +1338,7 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         if !human.human_raw_line_open
             || human.raw_human_tx_seq != submit.raw_human_tx_seq
-            || human
-                .active_rx_epoch
-                .is_some_and(|epoch| epoch != submit.boundary.0)
+            || tx_from_stale_epoch(&human, submit.writer_epoch)
         {
             return;
         }
@@ -4094,6 +4095,9 @@ impl RxShared {
         // 此處先發布 submit-pending，隨即釋放鎖再呼叫 OS。human guard／submit-pending 使交錯 RX
         // 不能在 write 結果確定前清除 pending；OS write 可能等待 RX reader，因此不可跨 write closure
         // 持有 gate 或 RX mutex。
+        // issue 264 規則 E：以下的接受與 Pending 分支不另外判斷世代。本函式全程在 Fence 鎖內執行（tx writer 的
+        // submit gate），而停止舊 bridge 與接手新 bridge 都要先以同一把鎖改掉 `active_epoch`，之後才 `activate_epoch`，
+        // 所以送出與登記期間世代不會改變；只有寫入結果可能跨世代回報，由 `finish_*` 判斷。
         // issue 264：raw human 位元組另記下送出當下的 RX 邊界與在途 human 行，供寫入結果回報時套用。
         let raw_human_line = human_line.filter(|_| matches!(human_payload, Some((_, true, _))));
         let candidate_boundary = {
@@ -4252,8 +4256,12 @@ impl RxShared {
     }
 
     /// TX writer 完成後以確認的 human raw bytes 校正半行；結果不明時保持保守開啟。
+    ///
+    /// issue 264 規則 E：`writer_epoch` 是送出這筆 TX 的連線世代。已經換成新連線時，在途 human 行、半行與最後一次
+    /// human TX 都屬於新連線，這筆回報不改動；BC-22 的事件也保留登記當下的狀態。
     pub(crate) fn finish_human_raw_tx(
         &self,
+        writer_epoch: u64,
         payload: &[u8],
         confirmed: usize,
         unknown: bool,
@@ -4264,6 +4272,10 @@ impl RxShared {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if tx_from_stale_epoch(&human, writer_epoch) {
+            clear_raw_human_submit_locked(&mut human, human_line);
+            return;
+        }
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let reported = (
             human.human_tx_epoch.unwrap_or(window.watermark.0),
@@ -4323,19 +4335,16 @@ impl RxShared {
                 };
             }
         }
-        if human.raw_human_submit.as_ref().map(|submit| submit.op_id)
-            == human_line.map(|line| line.op_id)
-        {
-            human.raw_human_submit = None;
-        }
+        clear_raw_human_submit_locked(&mut human, human_line);
         window.revision = window.revision.saturating_add(1);
         drop(window);
         // 補判在狀態事件之後，理由同 `observe_tx_submit`。
         self.resettle_after_tx_report(human);
     }
 
-    /// agent 命令確實送到換行時，該換行已結束由 human 開啟的板端半行。
-    pub(crate) fn finish_command_tx(&self, payload: &[u8], confirmed: usize) {
+    /// agent 命令確實送到換行時，該換行已結束由 human 開啟的板端半行。`writer_epoch` 之後已換成新連線時，目前的
+    /// 半行是新連線上打的，不清（issue 264 規則 E）。
+    pub(crate) fn finish_command_tx(&self, writer_epoch: u64, payload: &[u8], confirmed: usize) {
         let Some(line_end) = payload
             .iter()
             .position(|byte| matches!(*byte, b'\r' | b'\n'))
@@ -4351,6 +4360,9 @@ impl RxShared {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if tx_from_stale_epoch(&human, writer_epoch) {
+            return;
+        }
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         end_half_line_locked(&mut human);
         window.revision = window.revision.saturating_add(1);
@@ -6248,6 +6260,27 @@ fn open_half_line_unknown_locked(human: &mut ActorDispatchGateState, client_id: 
     human.half_line.ctrl_c = None;
     human.half_line.ctrl_c_scan = None;
     human.half_line.settled = None;
+}
+
+/// issue 264 規則 E：這筆 TX 由目前連線之前的連線送出，寫入回報不得改動目前世代的閘門狀態。所有寫入回報路徑
+/// （[`RxShared::finish_human_raw_tx`]、[`RxShared::finish_command_tx`]、[`RxShared::finish_lease_tx`]）共用。
+///
+/// `writer_epoch` 是送出當下由 Fence 核對過的 permit 世代，隨 TX 帶到回報；不從回報當下的共用欄位推得。世代只增不減，
+/// 而且接管新世代之後才有新 writer 的 TX，因此只需分辨「較舊」，與 [`human_boundary_after_submit`] 相同。
+fn tx_from_stale_epoch(human: &ActorDispatchGateState, writer_epoch: u64) -> bool {
+    human
+        .active_rx_epoch
+        .is_some_and(|active| writer_epoch < active)
+}
+
+/// issue 264：寫入結果已回報，清除該作業的送出前脈絡；其他作業的脈絡不動。
+fn clear_raw_human_submit_locked(
+    human: &mut ActorDispatchGateState,
+    line: Option<HumanLineTx<'_>>,
+) {
+    if human.raw_human_submit.as_ref().map(|submit| submit.op_id) == line.map(|line| line.op_id) {
+        human.raw_human_submit = None;
+    }
 }
 
 /// issue 264：raw human TX 回報時使用的送出前脈絡。查無同一筆作業的紀錄，或送出之後連線世代已變時，退回回報當下的
@@ -8714,12 +8747,12 @@ mod issue264_half_line_tests {
         /// 本連線的 writer 回報 human TX 的寫入結果。
         fn report_human(&self, op: u64, keys: &[u8], confirmed: usize, unknown: bool) {
             self.rx
-                .finish_human_raw_tx(keys, confirmed, unknown, Some(human_line(op)));
+                .finish_human_raw_tx(self.epoch, keys, confirmed, unknown, Some(human_line(op)));
         }
 
         /// 本連線的 writer 回報 agent 命令的寫入結果。
         fn report_command(&self, payload: &[u8], confirmed: usize) {
-            self.rx.finish_command_tx(payload, confirmed);
+            self.rx.finish_command_tx(self.epoch, payload, confirmed);
         }
 
         /// 本連線的 writer 回報 interactive_send 的寫入結果。
@@ -8906,7 +8939,7 @@ mod issue264_half_line_tests {
         rig.rx
             .observe_tx_submit(None, false, 1, human, Some(line), &*rig.clock, &mut submit);
         rig.publish("ls\r\nfile1\r\nroot@t:/# ");
-        rig.rx.finish_human_raw_tx(keys, 2, true, Some(line));
+        rig.rx.finish_human_raw_tx(1, keys, 2, true, Some(line));
         assert_eq!(rig.lines(), 0, "human 行應以邊界之後的 prompt 結案");
         assert!(rig.half_line(), "寫入結果不明時半行保守維持在途");
     }
@@ -8931,7 +8964,7 @@ mod issue264_half_line_tests {
         let human = Some((&b"q"[..], true, 0));
         rig.rx
             .observe_tx_submit(None, false, 1, human, Some(line), &*rig.clock, &mut submit);
-        rig.rx.finish_human_raw_tx(b"q", 1, false, Some(line));
+        rig.rx.finish_human_raw_tx(1, b"q", 1, false, Some(line));
         assert!(rig.half_line(), "prompt 發布後未滿 200 ms");
         rig.advance(HALF_LINE_SETTLE_NS);
         assert!(!rig.half_line(), "prompt 發布後滿 200 ms");
@@ -8951,7 +8984,7 @@ mod issue264_half_line_tests {
         let human = Some((&b"q"[..], true, 0));
         rig.rx
             .observe_tx_submit(None, false, 1, human, Some(line), &*rig.clock, &mut submit);
-        rig.rx.finish_human_raw_tx(b"q", 0, false, Some(line));
+        rig.rx.finish_human_raw_tx(1, b"q", 0, false, Some(line));
         assert!(!rig.half_line(), "沒有位元組送出，不留半行");
     }
 

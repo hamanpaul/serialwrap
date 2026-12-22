@@ -1872,8 +1872,11 @@ impl TxWriter {
                     };
                     let confirmed = confirmed_bytes(&result.outcome);
                     let unknown = matches!(&result.outcome, TxOutcome::Unknown { .. });
+                    // issue 264 規則 E：回報帶著送出當下的連線世代（Fence 核對過的 permit），舊連線的回報不改新連線的
+                    // 閘門狀態。
                     if human_tx && is_raw_human_input(job.permit.class) {
                         self.rx.finish_human_raw_tx(
+                            job.permit.epoch,
                             &job.payload,
                             confirmed,
                             unknown,
@@ -1881,7 +1884,8 @@ impl TxWriter {
                         );
                     }
                     if command_tx {
-                        self.rx.finish_command_tx(&job.payload, confirmed);
+                        self.rx
+                            .finish_command_tx(job.permit.epoch, &job.payload, confirmed);
                     }
                     if lease_tx {
                         // issue 264 H4：只採用確認被接受的位元組（結果不明的尾段不清行，保守維持半行）。
