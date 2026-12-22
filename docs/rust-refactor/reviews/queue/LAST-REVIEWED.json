@@ -85,5 +85,6 @@
   "fix/stage3-assemble-exit-fail-kept": "36d98e5",
   "feature/stage3-dpr3-side-identity": "e24ca63",
   "feature/264-half-line-gate": "df407ce",
-  "fix/stage3-ci-timing": "8d04202"
+  "fix/stage3-ci-timing": "8d04202",
+  "fix/stage3-t62-prereq": "d1e1323"
 }
