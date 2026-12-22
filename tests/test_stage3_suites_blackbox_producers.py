@@ -1469,11 +1469,12 @@ def test_blackbox_identity_write_failure_fails_start(tmp_path: Path, path: str):
     procs = tmp_path / "procs.json"
     env = _d3_clean_env(
         SW_TEST_REPO=str(REPO_ROOT), SW_TEST_WORKDIR=str(work), SW_TEST_PROCS=str(procs), PYTHONDONTWRITEBYTECODE="1",
+        PYTHONIOENCODING="utf-8",       # 下面比對中文訊息，不能隨主機 locale 改變
         SERIALWRAP_AB_LABEL="rust-stub", SERIALWRAP_CLI_EXE=str(bundle / "bin" / "serialwrap"),
         SERIALWRAP_DAEMON_EXE=str(bundle / "bin" / "serialwrapd.py"), **{fb.DAEMON_ID_LOG_ENV: str(unwritable)},
     )
     result = subprocess.run([sys.executable, str(driver), path], cwd=str(work), env=env, capture_output=True,
-                            text=True, timeout=300, check=False)
+                            encoding="utf-8", timeout=300, check=False)
     assert result.returncode != 0, f"身分列寫不出去卻照常啟動：{result.stdout}\n{result.stderr}"
     assert "daemon 身分列" in result.stderr, result.stderr
     message = result.stderr.strip().splitlines()[-1]
@@ -1537,14 +1538,16 @@ def _run_blackbox_child(root: Path, tests: str, nodes: list[str], **selected: st
     (root / "d3_probe.py").write_text(_CHILD_PROBE_PLUGIN, encoding="utf-8")
     (root / "test_child.py").write_text(tests, encoding="utf-8")
     outcomes = root / "outcomes.json"
-    env = _d3_clean_env(SW_TEST_REPO=str(REPO_ROOT), SW_TEST_OUTCOMES=str(outcomes), PYTHONDONTWRITEBYTECODE="1")
+    env = _d3_clean_env(SW_TEST_REPO=str(REPO_ROOT), SW_TEST_OUTCOMES=str(outcomes), PYTHONDONTWRITEBYTECODE="1",
+                        PYTHONIOENCODING="utf-8")
     for key in ("SW_G5_BUNDLE_OLD", "SW_G5_BUNDLE_NEW"):
         env.pop(key, None)
     # HOME 指到暫存目錄，conftest 的 user unit 快照不讀真實使用者目錄；user site 照舊，pytest 才找得到。
     env.update(HOME=str(home), USERPROFILE=str(home), PYTHONUSERBASE=site.getuserbase(), **selected)
     argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "d3_probe",
             f"--basetemp={root / 'basetemp'}", *[f"test_child.py::{node}" for node in nodes]]
-    result = subprocess.run(argv, cwd=str(root), env=env, capture_output=True, text=True, timeout=120, check=False)
+    result = subprocess.run(argv, cwd=str(root), env=env, capture_output=True, encoding="utf-8", timeout=120,
+                            check=False)
     return result, json.loads(outcomes.read_text(encoding="utf-8")) if outcomes.is_file() else {}
 
 

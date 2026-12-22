@@ -11,4 +11,4 @@ Stage 3 D-PR3「A 側身分」的測試台端（Stage 3 機制設計 r4 §2.③ 
 - **以 daemon 實作分支（ID-7）**：`bb_harness` 新增 `daemon_is_rust()`，依 `SW_STAGE3_SIDE_ROLE` 與 `SW_STAGE3_DAEMON_IMPLEMENTATION` 判定；處於 Stage 3 卻缺其中之一或值不認得時直接報錯，不退回 CLI label。P7 的 login 不交錯、SC-30 子情境、re2 探測與 login 延遲雜訊四處改用它；`rust_only` 依 side role，`rust_daemon_only`、`needs_py_daemon` 依 daemon 實作。確實以 CLI exit code 分支的三案登記在 `tests/contract_blackbox/stage3_label_branches.yaml`。
 - **建置紀錄（S-G）**：設了 `SW_STAGE3_SOURCE_BUILD_LOG` 時，`update_bundles`（元件 `cli`）與 `cross_stage_bundles`（元件 `daemon`）對每個 dev bundle 寫一列 manifest 路徑、SHA 與 `git_revision`。
 
-已知差異（ID-2a）：daemon 的 argv 若以相對路徑帶 `.py` 腳本，P-11 原本以檢查者的工作目錄解析後比對，現在一律判為 cmdline 不符（fail-closed）。配對包的 launcher 以絕對路徑啟動 runtime，不受影響。
+已知差異（ID-2a）：daemon 的 argv 若以相對路徑帶 `.py` 腳本，P-11 原本以檢查者的工作目錄解析後比對，現在一律判為 cmdline 不符（fail-closed）。配對包的 launcher 以絕對路徑啟動 runtime，不受影響。另外，配對 manifest 的 `entry` 為空串列時由接受改為拒收。
