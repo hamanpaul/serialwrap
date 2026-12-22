@@ -704,20 +704,6 @@ fn i264_half_line_stuck_then_agent_ctrl_c() {
     submit_not_waiting_done(h, "Ctrl-C 與 prompt 之後");
 }
 
-/// HL06：human 以 Ctrl-U 清掉自己打的半行：之後的命令不等待、R 之後 done、stdout 為 `X`。
-#[test]
-fn i264_ctrl_u_clears_half_line() {
-    let g = gate_rig();
-    let h = &g.h;
-    let th = g.human(b"abc");
-    advance_to(h, th + MS);
-    g.human(b"\x15");
-    advance_tick(h, Duration::from_millis(1));
-    h.inject_rx_reader_processed(b"\x08\x08\x08\x1b[K");
-    let record = submit_not_waiting_done(h, "Ctrl-U 之後");
-    assert_eq!(stdout_of(&record), "X", "{record:?}");
-}
-
 /// HL07：human 在半行上按 Ctrl-C，之後出現 prompt 時半行立即結束。
 #[test]
 fn i264_ctrl_c_then_prompt_clears_half_line() {

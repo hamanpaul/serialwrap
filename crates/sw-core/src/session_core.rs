@@ -8369,7 +8369,7 @@ impl SessionCore {
                 // TX，此時 human 行在途就撤回 running、以原排序鍵放回佇列，交由下一輪的閘門判定登記等待
                 // （accepted、started_at=null），開閘後依 arbiter 既有排序出列。
                 if !parked.req.is_trusted_human()
-                    && self.human_line_in_flight()
+                    && self.human_line_in_flight(now)
                     && self.deps.registry.revert_running_to_accepted(&parked.cmd_id)
                 {
                     self.queue.push(parked, &self.deps.registry);
@@ -10047,7 +10047,7 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         // issue 364 R7：human 行在途時立即回被動忙碌（零 probe TX、不 suspend human、不更新 last_probe_at）。
-        if self.human_line_in_flight() {
+        if self.human_line_in_flight(now) {
             return vec![Effect::Reply(reply, Ok(self.human_line_busy_self_test(now)))];
         }
         if self.state != SessionState::Released
