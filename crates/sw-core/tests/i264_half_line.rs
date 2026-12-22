@@ -1588,6 +1588,75 @@ fn i264_quit_key_prompt_before_write_result() {
     });
 }
 
+/// HL31／HL32 的另一種次序：agent 命令在寫入結果回報之前就已在等待。回報之後沒有新的 RX，等待中的命令仍要開始：
+/// Ctrl-C 立即開閘（時鐘不推進）；`q` 從 prompt 發布時刻起滿 200 ms 開閘。
+#[test]
+fn i264_waiting_command_starts_after_late_write_result() {
+    let cells = HOLD_POINTS.into_iter().flat_map(|(name, point)| {
+        [("Ctrl-C", true), ("q", false)]
+            .into_iter()
+            .map(move |(key, ctrl_c)| (format!("{name}／{key}"), (point, ctrl_c)))
+    });
+    each_cell(cells, |what, (point, ctrl_c)| {
+        let g = gate_rig();
+        let h = &g.h;
+        let t0 = g.human(if ctrl_c { b"e" } else { b"less f\r" });
+        advance_to(h, t0 + MS);
+        let id = submit(h, "printf X");
+        assert_waiting(h, &id, &format!("{what}：回報之前"));
+        if ctrl_c {
+            human_with_rx_before_report(&g, point, b"\x03", 1, b"^C\r\nroot@t:/# ", 0, |_| {});
+        } else {
+            h.inject_rx_reader_processed(b"less f\r\nline1\r\n(END)");
+            let tp = human_with_rx_before_report(&g, point, b"q", 1, b"\r\nroot@t:/# ", 0, |_| {});
+            advance_to(h, tp + SETTLE - 1);
+            assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
+            advance_to(h, tp + SETTLE);
+        }
+        wait_agent_tx(h, &id);
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：{record:?}");
+    });
+}
+
+/// 程式執行中先打的內容由 tty 立刻回顯、黏在 prompt 前面時，雜訊之後再次出現的 prompt 仍認得：後面接著同樣的內容則
+/// 半行在途，只有 prompt 則半行結束。
+#[test]
+fn i264_tty_echo_before_prompt_for_all_shipped_prompts() {
+    let cells = SHIPPED_PROMPTS.into_iter().flat_map(|(name, regex, prompt)| {
+        [("prompt 加重新顯示的文字", true), ("只有 prompt", false)]
+            .into_iter()
+            .map(move |(what, kept)| (format!("{name}／{what}"), (regex, prompt, kept)))
+    });
+    each_cell(cells, |what, (regex, prompt, kept)| {
+        let g = shipped_rig(regex, prompt);
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        h.inject_rx_reader_processed(b"sleep 5\r\n");
+        advance_to(h, th + SEC);
+        g.human(b"ec");
+        h.inject_rx_reader_processed(b"ec");
+        advance_to(h, th + SEC + MS);
+        let id = submit(h, "printf X");
+        let tp = th + 5 * SEC;
+        advance_to(h, tp);
+        h.inject_rx_reader_processed(prompt.as_bytes());
+        advance_to(h, tp + 10 * MS);
+        h.inject_rx_reader_processed(b"\r\nKDBG:tick:0\r\n");
+        advance_to(h, tp + 20 * MS);
+        let last = format!("{prompt}{}", if kept { "ec" } else { "" });
+        h.inject_rx_reader_processed(last.as_bytes());
+        advance_to(h, tp + SETTLE - 1);
+        assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
+        advance_to(h, tp + SETTLE + 900 * MS);
+        if kept {
+            assert_waiting(h, &id, &format!("{what}：tp+1100 ms"));
+        } else {
+            wait_agent_tx(h, &id);
+        }
+    });
+}
+
 /// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
 ///
 /// 只有「writer 未返回」一格。submit 返回之前到達的 prompt 可能早於 Enter，issue 364 的既有規則不拿它結案（既有測試

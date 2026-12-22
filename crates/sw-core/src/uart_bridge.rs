@@ -4255,6 +4255,7 @@ impl RxShared {
             human.human_tx_epoch.unwrap_or(window.watermark.0),
             human.last_human_tx_rx_offset,
         );
+        let mut corrected = false;
         if unknown {
             if let Some(line) = human_line {
                 // R1：寫入結果不明視同已接受（fail closed）；尚未計入的 payload 終止符全部計入。
@@ -4266,6 +4267,7 @@ impl RxShared {
                 note_human_line_bytes_locked(&mut human, line, &payload[counted..], reported);
             }
             open_half_line_unknown_locked(&mut human, human_line.and_then(|line| line.client_id));
+            corrected = true;
         } else {
             // 已於 OS submit 觀察點套用的位元組不重複套用（RX 可能已在其間結束半行，H3）。
             let accepted = confirmed.min(payload.len());
@@ -4289,12 +4291,22 @@ impl RxShared {
                 if let Some(line) = human_line {
                     human.half_line.observed = Some((line.op_id, accepted));
                 }
+                corrected = true;
             }
         }
         let state = human_tx_state(&human, window.watermark.0);
         if let Some(event) = human.human_state_events.back_mut() {
             if event.state.generation == state.generation {
-                event.state = state;
+                // 沒有要更正的位元組時，登記之後才由 RX 結束的半行不改寫登記當下的狀態（BC-22）。
+                let raw_line_open = if corrected {
+                    state.raw_line_open
+                } else {
+                    event.state.raw_line_open
+                };
+                event.state = HumanTxState {
+                    raw_line_open,
+                    ..state
+                };
             }
         }
         if human.raw_human_submit.as_ref().map(|submit| submit.op_id)
@@ -6394,13 +6406,28 @@ fn half_line_redisplayed(window: &RxWindow, settled: &SettledPrompt) -> bool {
 }
 
 /// 畫面上的一行扣掉開頭 prompt 之後的文字；不以該 prompt 開頭時為 `None`。prompt 結尾的空白可以沒有顯示。
+///
+/// `prompt` 取自候選所在的行，前面可能黏著 tty 在程式執行中就回顯的先打內容（`ecroot@t:/# `）。之後單獨再次出現的
+/// prompt 不帶這段回顯，因此也接受 `prompt` 的後半段，條件是其後沒有文字，或接著的正是前半段所回顯的內容。
 fn text_after_prompt<'a>(shown: &'a str, prompt: &str) -> Option<&'a str> {
     if !has_visible_text(prompt) {
         return None;
     }
-    shown
-        .strip_prefix(prompt)
-        .or_else(|| (shown.trim_end() == prompt.trim_end()).then_some(""))
+    if let Some(text) = shown.strip_prefix(prompt) {
+        return Some(text);
+    }
+    prompt.char_indices().find_map(|(index, _)| {
+        let (echo, bare) = prompt.split_at(index);
+        if !has_visible_text(bare) {
+            return None;
+        }
+        if shown.trim_end() == bare.trim_end() {
+            return Some("");
+        }
+        shown
+            .strip_prefix(bare)
+            .filter(|text| has_visible_text(text) && echo.trim_end().ends_with(text.trim_end()))
+    })
 }
 
 fn has_visible_text(text: &str) -> bool {
@@ -8660,6 +8687,26 @@ mod issue264_half_line_tests {
         assert!(rig.half_line(), "寫入結果不明時半行保守維持在途");
     }
 
+    /// BC-22 依狀態事件紀錄回看期限當下的 human 狀態：TX 登記之後才由 RX 結束的半行，寫入完成的回報不得改寫登記當下的
+    /// 紀錄。
+    #[test]
+    fn i264_late_report_keeps_registered_half_line_in_history() {
+        let rig = Rig::new(4096);
+        rig.human(b"e");
+        let gate = rig.rx.actor_dispatch_gate();
+        {
+            // 命令的完成判定正在擷取，而 human 寫入仍在進行（回報之前不結清 pending_human）。
+            let mut state = gate.state.lock().unwrap();
+            state.completion_capture_op_id = Some(1);
+            state.human_in_flight = 1;
+        }
+        rig.human_with(b"\x03", SubmitStep::Accepted(1), |rig| rig.publish("^C\r\nroot@t:/# "));
+        assert!(!rig.half_line(), "prompt 已在 Ctrl-C 邊界之後，半行應結束");
+        let state = gate.state.lock().unwrap();
+        let event = state.human_state_events.back().expect("應有 TX 登記事件");
+        assert!(event.state.raw_line_open, "登記當下半行仍在途");
+    }
+
     /// 程式執行中按的鍵在 `prompt` 發布後，依序發布 `after`；滿 200 ms 時半行是否仍在途。
     fn kept_after(max_chars: usize, prompt: &str, after: &[&str]) -> bool {
         let rig = Rig::new(max_chars);
@@ -8683,7 +8730,8 @@ mod issue264_half_line_tests {
         const TITLE: &str = "\r\n\x1b]0;root@t: /\x07root@t:/# ";
         let plain = "\r\nroot@t:/# ";
         // （說明, prompt 批, 之後各批, 半行是否仍顯示在板子上）
-        let rows: [(&str, &str, &[&str], bool); 25] = [
+        let echoed = "ecroot@t:/# ";
+        let rows: [(&str, &str, &[&str], bool); 30] = [
             ("只有空白", plain, &["  "], false),
             ("未完成的控制序列", plain, &["\x1b["], false),
             ("色碼 prompt：沒有其他內容", COLOR, &["\x1b[0m"], false),
@@ -8706,8 +8754,13 @@ mod issue264_half_line_tests {
             ("雜訊後 prompt 單獨再次出現", plain, &["\r\nK:0\r\n", "root@t:/# "], false),
             ("雜訊後 prompt 加文字再次出現", plain, &["\r\nK:0\r\n", "root@t:/# ec"], true),
             ("雜訊後以 CR 重畫 prompt 加文字", plain, &["\r\nK:0\r\n", "\rroot@t:/# ec"], true),
-            ("prompt 前黏著 tty 回顯：重新顯示", "ecroot@t:/# ", &["ec"], true),
-            ("prompt 前黏著 tty 回顯：沒有重顯", "ecroot@t:/# ", &[], false),
+            ("prompt 前黏著 tty 回顯：重新顯示", echoed, &["ec"], true),
+            ("prompt 前黏著 tty 回顯：沒有重顯", echoed, &[], false),
+            ("prompt 前黏著 tty 回顯：雜訊後 prompt 加文字再次出現", echoed, &["\r\nK:0\r\n", "root@t:/# ec"], true),
+            ("prompt 前黏著 tty 回顯：雜訊後 prompt 單獨再次出現", echoed, &["\r\nK:0\r\n", "root@t:/# "], false),
+            ("prompt 前黏著 tty 回顯：雜訊行以 prompt 符號開頭", echoed, &["\r\n# tick"], false),
+            ("prompt 前黏著 tty 回顯：CR 重畫 prompt 加文字", echoed, &["\rroot@t:/# ec\x1b[J"], true),
+            ("prompt 前黏著 tty 回顯：CR 重畫只有 prompt", echoed, &["\rroot@t:/# \x1b[J"], false),
             ("整行被清空", plain, &["\r\x1b[K"], false),
         ];
         let wrong: Vec<&str> = rows
