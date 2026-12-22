@@ -15,4 +15,7 @@ scope: stage3
 - **其他**：cargo 類 5 案與 `ev-01-spawn-handler` 的 Windows 列記 NA_A；`win-task-72h` 記 NA_BOTH（擁有者特批）。
 - **守門測試**：`tests/test_stage3_ab_contract_scope.py` 新增資料守門測試，逐項釘住上列裁決。
 
-已知限制：`ab_verdict` 目前無法核對 `alt_coverage.kind: exit_row`。31 列 NA_BOTH 用這個形式（全在三個 Windows 出口），會記 `NA_UNRESOLVED`，這三個出口因此判 INCOMPLETE。
+已知限制：目前沒有程式核對 `alt_coverage.kind: exit_row` 的替代覆蓋。31 列 NA_BOTH 用這個形式，全在 Windows 出口：
+
+- **L1.5（6 列）**：`ab_verdict.assemble_exit` 一律記 `NA_UNRESOLVED`，不看被引用列的結果；該出口因此不會判 PASS（其他證據全部通過時為 INCOMPLETE）。
+- **L2（8 列）、L3（17 列）**：`assemble_exit` 目前只支援 L1.5 出口，這兩個出口的處置計分尚未實作；替代覆蓋要在實作時一併處理。
