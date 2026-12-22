@@ -111,13 +111,17 @@ class SwCli:
     """已安裝 serialwrap CLI 的薄包裝；stdout 嘗試 JSON 解析。
 
     exe 可注入絕對路徑以 pin 部署版（#154 防線）；預設 "serialwrap" 走 PATH，行為不變。
+    endpoint（Stage 3 P-5，選填）：有值時每次呼叫的 argv 為 ``[exe, "--endpoint", endpoint, *args]``
+    （``--endpoint`` 是根層選項）；未給時 argv 與既往相同。throwaway daemon 不經這個類別，不受影響。
     """
 
-    def __init__(self, exe: str = "serialwrap") -> None:
+    def __init__(self, exe: str = "serialwrap", endpoint: str | None = None) -> None:
         self._exe = exe
+        self._endpoint = endpoint
 
     def run(self, *args: str, timeout: float = 30.0) -> dict:
-        cp = _run([self._exe, *args], timeout=timeout)
+        prefix = ["--endpoint", self._endpoint] if self._endpoint else []
+        cp = _run([self._exe, *prefix, *args], timeout=timeout)
         out = cp.stdout.strip()
         try:
             data = json.loads(out) if out else {}
@@ -237,6 +241,70 @@ class Systemd:
             return int(out.strip().split("=", 1)[1])
         except (IndexError, ValueError):
             return 0
+
+
+def endpoint_socket_path(endpoint: str) -> str | None:
+    """由 explicit endpoint 求本側 Unix socket 路徑（格式同 ``sw-proto`` 的 ``parse_endpoint``）。
+
+    不含 ``://`` 時就是 socket 路徑本身；``unix:///abs`` 取路徑部分；其他形式（含 ``tcp://``）回 None。
+    """
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        return None
+    if "://" not in endpoint:
+        return endpoint
+    if not endpoint.startswith("unix://"):
+        return None
+    path = endpoint[len("unix://"):]
+    if not path.startswith("/") or "?" in path or "#" in path:
+        return None
+    return path
+
+
+class EndpointDaemon:
+    """本側 daemon 的重啟驅動（Stage 3 P-8；擁有者 12-19 裁決 D1 (a)＋編排者更正）。
+
+    介面與 ``Systemd`` 相同（``restart() -> int``、``main_pid() -> int``），只在 realhw 設定檔有 ``endpoint``
+    鍵時取代 ``Systemd`` 放進 ``ctx.systemd``。重啟改用本側 daemon 的 on-demand ``daemon restart``
+    （CLI 內部 stop → 等舊行程全數退出 → 以同一 socket start），不經 sudo／systemctl。
+    """
+
+    def __init__(self, exe: str, endpoint: str) -> None:
+        self._exe = exe
+        self._endpoint = endpoint
+        self._sw = SwCli(exe, endpoint=endpoint)
+
+    def main_pid(self) -> int:
+        """經帶 ``--endpoint`` 的 ``daemon status`` 取 pid；``ok`` 為真且 pid 是大於 0 的 int（bool 不算）才回傳，否則 0。"""
+        try:
+            doc = self._sw.run("daemon", "status")
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        pid = doc.get("pid")
+        if doc.get("ok") is True and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            return pid
+        return 0
+
+    def restart(self) -> int:
+        """依序：求 socket 路徑 → 起點 pid → ``[exe, "--socket", path, "daemon", "restart"]`` → 終點 pid 必須改變。
+
+        任一步失敗都回非 0；socket 路徑求不到或起點 pid 取不到時不呼叫 restart。不重試、不自行 sleep。
+        """
+        socket_path = endpoint_socket_path(self._endpoint)
+        if socket_path is None:
+            return 2
+        pid0 = self.main_pid()
+        if pid0 <= 0:
+            return 3
+        try:
+            cp = _run([self._exe, "--socket", socket_path, "daemon", "restart"], timeout=60.0)
+        except (OSError, subprocess.SubprocessError):
+            return 4
+        if cp.returncode != 0:
+            return cp.returncode if cp.returncode > 0 else 4
+        pid1 = self.main_pid()
+        if pid1 <= 0 or pid1 == pid0:
+            return 5
+        return 0
 
 
 class WinSwCli:
