@@ -10,12 +10,46 @@ pub const VERSION: &str = resolve(option_env!("SW_BUNDLE_VERSION"), include_str!
 
 const fn resolve(bundle: Option<&'static str>, repo: &'static str) -> &'static str {
     if let Some(bundle) = bundle {
-        let bundle = bundle.trim_ascii();
+        let bundle = trim(bundle);
         if !bundle.is_empty() {
             return bundle;
         }
     }
-    repo.trim_ascii()
+    trim(repo)
+}
+
+/// 與 `str::trim` 相同（去除首尾的 Unicode White_Space）；標準庫的版本不是 const fn，無法在編譯期使用。
+const fn trim(text: &str) -> &str {
+    let (mut start, mut end) = (0, 0);
+    let mut at = 0;
+    while at < text.len() {
+        let (ch, width) = char_at(text.as_bytes(), at);
+        if !ch.is_whitespace() {
+            if end == 0 {
+                start = at;
+            }
+            end = at + width;
+        }
+        at += width;
+    }
+    text.split_at(end).0.split_at(start).1
+}
+
+/// 解出有效 UTF-8 位元組在字元邊界 `at` 的字元與其位元組寬度。
+const fn char_at(bytes: &[u8], at: usize) -> (char, usize) {
+    let lead = bytes[at] as u32;
+    let (mut code, width) = match lead {
+        0x00..=0x7f => (lead, 1),
+        0x80..=0xdf => (lead & 0x1f, 2),
+        0xe0..=0xef => (lead & 0x0f, 3),
+        _ => (lead & 0x07, 4),
+    };
+    let mut offset = 1;
+    while offset < width {
+        code = (code << 6) | (bytes[at + offset] as u32 & 0x3f);
+        offset += 1;
+    }
+    (char::from_u32(code).expect("str 必為有效 UTF-8"), width)
 }
 
 /// 目前版本號，同 [`VERSION`]。
