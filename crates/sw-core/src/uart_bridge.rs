@@ -8795,7 +8795,9 @@ mod issue264_half_line_tests {
         let plain = "\r\nroot@t:/# ";
         // （說明, prompt 批, 之後各批, 半行是否仍顯示在板子上）
         let echoed = "ecroot@t:/# ";
-        let rows: [(&str, &str, &[&str], bool); 30] = [
+        // prompt 之前先查詢終端機大小：儲存游標、移到右下角、查位置、還原。
+        let sized = "\r\n\x1b7\x1b[r\x1b[999;999H\x1b[6n\x1b8root@t:/# ";
+        let rows: [(&str, &str, &[&str], bool); 63] = [
             ("只有空白", plain, &["  "], false),
             ("未完成的控制序列", plain, &["\x1b["], false),
             ("色碼 prompt：沒有其他內容", COLOR, &["\x1b[0m"], false),
@@ -8826,6 +8828,42 @@ mod issue264_half_line_tests {
             ("prompt 前黏著 tty 回顯：CR 重畫 prompt 加文字", echoed, &["\rroot@t:/# ec\x1b[J"], true),
             ("prompt 前黏著 tty 回顯：CR 重畫只有 prompt", echoed, &["\rroot@t:/# \x1b[J"], false),
             ("整行被清空", plain, &["\r\x1b[K"], false),
+            // V052-49c3201-1：清除字元（ECH）原位變空白，游標與後面的字都不動。
+            ("ECH：左移後全部清除", plain, &["ec\x1b[2D\x1b[2X"], false),
+            ("ECH：只清掉一個字", plain, &["ec\x1b[2D\x1b[X"], true),
+            ("ECH：清除長度超過行尾", plain, &["ec\x1b[2D\x1b[999X"], false),
+            ("ECH：清除後原位再寫字", plain, &["ec\x1b[2D\x1b[2Xl"], true),
+            ("ECH：序列分兩批到達", plain, &["ec\x1b[2D\x1b[", "2X"], false),
+            ("ECH：寬字元全部清除", plain, &["中文\x1b[4D\x1b[4X"], false),
+            ("ECH：切到寬字元的一半", plain, &["中\x1b[2D\x1b[X"], false),
+            ("ECH：private 前綴是別的功能", plain, &["ec\x1b[2D\x1b[?2X"], true),
+            // V052-49c3201-1：儲存與還原游標。
+            ("ESC 7/8：還原後清到行尾", plain, &["\x1b7ec\x1b8\x1b[K"], false),
+            ("ESC 7/8：還原後沒有清除", plain, &["\x1b7ec\x1b8"], true),
+            ("ESC 7/8：還原後以空白覆寫", plain, &["\x1b7ec\x1b8  "], false),
+            ("ESC 7/8：同一個位置還原兩次", plain, &["\x1b7ec\x1b8l\x1b8\x1b[K"], false),
+            ("ESC 8：這一行沒有儲存過", plain, &["ec\x1b8\x1b[K"], true),
+            ("CSI s/u：還原後清到行尾", plain, &["\x1b[sec\x1b[u\x1b[K"], false),
+            ("CSI ? u：鍵盤協定查詢不是還原", plain, &["\x1b[sec\x1b[?u\x1b[K"], true),
+            ("查詢終端機大小後沒有重顯", plain, &["\x1b7\x1b[r\x1b[999;999H\x1b[6n\x1b8"], false),
+            ("prompt 前查詢終端機大小：雜訊後 prompt 加文字再次出現", sized, &["\r\nK:0\r\n", "root@t:/# ec"], true),
+            // 同類：其他會改變單行文字或游標欄位的控制。
+            ("ICH：把重顯的文字往右推", plain, &["ec\x1b[2D\x1b[2@  "], true),
+            ("ICH：在重顯的文字前插入 prompt", plain, &["\r\nK:0\r\n", "ec", "\r\x1b[10@root@t:/# "], true),
+            ("插入模式：在重顯的文字前插入 prompt", plain, &["\r\nK:0\r\n", "ec", "\r\x1b[4hroot@t:/# \x1b[4l"], true),
+            ("插入模式：關閉後恢復覆寫", plain, &["ec\x1b[2D\x1b[4h\x1b[4l  "], false),
+            ("REP：重複的字全部清除", plain, &["e\x1b[3b\x1b[4D\x1b[K"], false),
+            ("HPA：定位後清到行尾", plain, &["ec\x1b[11`\x1b[K"], false),
+            ("HPR：右移後以空白覆寫", plain, &["ec\r\x1b[10a  "], false),
+            ("CHT：跳到下一個定位點顯示後清除", plain, &["\x1b[Iec\x1b[17G\x1b[K"], false),
+            ("CBT：退回上一個定位點再清除", plain, &["ec\x1b[Z\x1b[2C\x1b[K"], false),
+            ("CSI 3J：只清捲動緩衝區", plain, &["ec\x1b[3J"], true),
+            ("CSI 1K：只清到游標為止", plain, &["ec\x1b[2D\x1b[1K"], true),
+            ("CSI K：切到寬字元的一半", plain, &["中\x1b[D\x1b[K"], false),
+            ("CSI P：切到寬字元的一半", plain, &["中\x1b[D\x1b[P"], false),
+            ("零寬字元：以退格刪光", plain, &["e\u{301}", "\x08 \x08"], false),
+            ("零寬字元：重新顯示", plain, &["e\u{301}"], true),
+            ("ESC c：整個畫面重設", plain, &["ec\x1bc"], false),
         ];
         let wrong: Vec<&str> = rows
             .into_iter()
@@ -8833,6 +8871,23 @@ mod issue264_half_line_tests {
             .map(|(name, ..)| name)
             .collect();
         assert!(wrong.is_empty(), "判定與板端畫面不符：{wrong:#?}");
+    }
+
+    /// 控制參數來自板端，而判定持有 RX window 鎖：反覆的大參數不得讓一行無限增長。
+    #[test]
+    fn i264_displayed_line_bounds_repeated_large_counts() {
+        for (name, control) in [
+            ("ICH", "\x1b[99999@"),
+            ("REP", "\x1b[99999b"),
+            ("CHT", "\x1b[99999I"),
+            ("HPR", "\x1b[99999a"),
+            ("ECH", "\x1b[99999X"),
+            ("參數溢位", "\x1b[99999999999999999999999@"),
+        ] {
+            let shown = super::displayed_line(&format!("{PROMPT}ec\r{}x", control.repeat(50)));
+            let columns = shown.chars().count();
+            assert!(columns <= super::DISPLAY_COLUMNS_MAX + 1, "{name}：{columns} 欄");
+        }
     }
 
     /// 候選被 RX 視窗裁掉之後，只看最後一個未換行的行。

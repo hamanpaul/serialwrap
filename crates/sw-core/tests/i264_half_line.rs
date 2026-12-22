@@ -1662,6 +1662,54 @@ fn i264_tty_echo_before_prompt_for_all_shipped_prompts() {
     });
 }
 
+/// V052-49c3201-1：先打的 `ec` 在 prompt 之後重新顯示，隨即又被 shell 以清除字元（ECH）或游標儲存／還原擦掉。畫面上
+/// 只剩 prompt 就在滿 200 ms 時結束半行，命令開始並完成；只要還有字留在畫面上，就等到 W 到期。
+#[test]
+fn i264_erased_redisplay_judged_by_screen_for_all_shipped_prompts() {
+    assert_shipped_prompt_regexes();
+    let erasures = [
+        ("左移後以 ECH 全部清除", "ec\x1b[2D\x1b[2X", false),
+        ("還原游標後清到行尾", "\x1b7ec\x1b8\x1b[K", false),
+        ("左移後以 ECH 只清一個字", "ec\x1b[2D\x1b[X", true),
+        ("還原游標但沒有清除", "\x1b7ec\x1b8", true),
+    ];
+    let cells = SHIPPED_PROMPTS.into_iter().flat_map(|(template, regex, prompt)| {
+        erasures
+            .into_iter()
+            .map(move |(name, tail, kept)| (format!("{template}／{name}"), (regex, prompt, tail, kept)))
+    });
+    each_cell(cells, |what, (regex, prompt, tail, kept)| {
+        let g = shipped_rig(regex, prompt);
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        advance_to(h, th + SEC);
+        g.human(b"ec");
+        advance_to(h, th + SEC + MS);
+        let id = submit(h, "printf X");
+        let tp = th + 5 * SEC;
+        advance_to(h, tp);
+        h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
+        advance_to(h, tp + MS);
+        h.inject_rx_reader_processed(tail.as_bytes());
+        advance_to(h, tp + SETTLE - 1);
+        assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
+        advance_to(h, tp + SETTLE + 900 * MS);
+        if kept {
+            assert_waiting(h, &id, &format!("{what}：tp+1100 ms"));
+            let deadline = th + SEC + w_ns();
+            advance_to(h, deadline);
+            assert_busy(h, &id, &format!("{what}：到期"), deadline);
+            return;
+        }
+        wait_agent_tx(h, &id);
+        let reply = format!("printf X\r\nX\r\n{prompt}");
+        let record = reply_and_finish(h, &id, reply.as_bytes());
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：{record:?}");
+        assert_eq!(stdout_of(&record), "X", "{what}");
+        wait_arbitration(h, &id, "opened");
+    });
+}
+
 /// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
 ///
 /// 只有「writer 未返回」一格。submit 返回之前到達的 prompt 可能早於 Enter，issue 364 的既有規則不拿它結案（既有測試
