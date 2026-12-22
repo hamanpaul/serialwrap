@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from .daemon_harness import resolve_cli_command
+from .evidence_log import append_line
 
 # op_kind 對照表的旗標：帶 `--cmd-id` 的子命令都關聯到一個既有命令
 CMD_ID_FLAG = "--cmd-id"
@@ -206,9 +207,7 @@ def _append_log(
         "argv": argv,
         **result,
     }
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
-        stream.flush()
+    append_line(path, json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
 
 __all__ = ["cli_call_tags", "cli_cmd_ref", "cli_op_kind", "cli_run"]

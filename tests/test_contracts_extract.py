@@ -1039,8 +1039,9 @@ def test_many_mutually_recursive_functions_finish_quickly(tmp_path):
     functions.extend(f"def f{i}():\n    return f{i + 1}()" for i in range(1, 39))
     functions.extend(['def f39():\n    return f0()', 'def emit():\n    return {"error_code": f0()}'])
     source = "\n".join(functions)
-    started = time.monotonic()
+    # 量行程 CPU 時間：本測試要抓的是走訪次數爆炸，不是 CI 主機當下的負載（平常約 0.02 s，曾因主機停頓量到 2.2 s）。
+    started = time.process_time()
     res = _run(tmp_path, {"pkg/x.py": source})
-    elapsed = time.monotonic() - started
+    elapsed = time.process_time() - started
     assert res.values("error_code") == {"RECURSIVE_CODE"}
     assert elapsed < 2.0
