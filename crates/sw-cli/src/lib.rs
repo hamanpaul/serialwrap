@@ -53,11 +53,8 @@ use sw_proto::error_codes::ErrorCode;
 use sw_proto::pypath::{HomeLookup, PathFlavor};
 use sw_proto::runtime_paths::{EnvSnapshot, NativeTraits, PathsError, RuntimePaths};
 
-/// CLI 版本；bundle 以同一個編譯輸入配對 CLI 與 daemon。
-pub const CLI_VERSION: &str = match option_env!("SW_BUNDLE_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+/// CLI 版本；與 daemon 共用 sw-proto 的同一個常數，bundle 的版本覆寫對兩者同時生效。
+pub const CLI_VERSION: &str = sw_proto::version::VERSION;
 
 /// `cli.py` `_JSON_BOUNDARY_GLOBAL_OPTIONS`（逐字）。
 const JSON_BOUNDARY_GLOBAL_OPTIONS: [&str; 5] = [
