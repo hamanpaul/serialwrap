@@ -57,7 +57,7 @@ from lib.daemon_harness import (
     resolve_daemon_argv,
 )
 from lib.expect_engine import check_expect
-from lib import scenario_actions
+from lib import evidence_log, scenario_actions
 from lib.target_config import TargetConfig
 from lib.yaml_loader import TestCase, discover_test_cases
 
@@ -949,34 +949,37 @@ class TestRunner:
         evidence_dir = self._evidence_dir_path()
         evidence_dir.mkdir(parents=True, exist_ok=True)
         corr_path = evidence_dir / "correlation.ndjson"
-        seq = len(self._corr_records) + 1
-        rec = {
-            "schema_version": "correlation.v1",
-            "run_id": self.run_id,
-            "case_id": self.tc.name,
-            "seq": seq,
-            "mono_ts_ns": time.monotonic_ns(),
-            "wall_ts": datetime.now(timezone.utc).isoformat(),
-            "clock_id": getattr(self, "clock_id", "local-monotonic"),
-            "op_id": op_id,
-            "step_index": step_idx,
-            "kind": kind,
-            "action": "op",
-            "argv": None,
-            "rc": None,
-            "response_sha256": None,
-            "cmd_id": None,
-            "wal_seq": snap.get("wal_seq", 0) if isinstance(snap, dict) else 0,
-            "settled": snap.get("settled", True) if isinstance(snap, dict) else True,
-            "wire": snap.get("wire") if isinstance(snap, dict) else None,
-            "peer_open": snap.get("peer_open") if isinstance(snap, dict) else None,
-            "marker": None,
-            "marker_dir": None,
-        }
-        self._corr_records.append(rec)
-        if self.correlation is None:
-            with open(corr_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
+        # seq 由既有列數決定，與寫入放在同一個臨界區：parallel 子步驟同時進來時不得重號或漏列。
+        with evidence_log.LOCK:
+            seq = len(self._corr_records) + 1
+            rec = {
+                "schema_version": "correlation.v1",
+                "run_id": self.run_id,
+                "case_id": self.tc.name,
+                "seq": seq,
+                "mono_ts_ns": time.monotonic_ns(),
+                "wall_ts": datetime.now(timezone.utc).isoformat(),
+                "clock_id": getattr(self, "clock_id", "local-monotonic"),
+                "op_id": op_id,
+                "step_index": step_idx,
+                "kind": kind,
+                "action": "op",
+                "argv": None,
+                "rc": None,
+                "response_sha256": None,
+                "cmd_id": None,
+                "wal_seq": snap.get("wal_seq", 0) if isinstance(snap, dict) else 0,
+                "settled": snap.get("settled", True) if isinstance(snap, dict) else True,
+                "wire": snap.get("wire") if isinstance(snap, dict) else None,
+                "peer_open": snap.get("peer_open") if isinstance(snap, dict) else None,
+                "marker": None,
+                "marker_dir": None,
+            }
+            self._corr_records.append(rec)
+            if self.correlation is None:
+                evidence_log.append_line(
+                    corr_path, json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                )
 
     def _release_held_endpoint(self, key: str) -> None:
         info = self._held_endpoints.pop(key, None)
@@ -1884,8 +1887,7 @@ class TestRunner:
             "wall_ts": datetime.now(timezone.utc).isoformat(),
             **record,
         }
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
+        evidence_log.append_line(path, json.dumps(rec, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
     def _external_target_path(self, step: dict[str, Any], idx: int) -> str:
         explicit = step.get("path")
