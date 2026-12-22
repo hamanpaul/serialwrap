@@ -1791,6 +1791,8 @@ def test_l3_subset_unexpected_error_keeps_fail(tmp_path, monkeypatch):
     assert not any("synthetic judge failure" in note for note in run.notes), run.notes
     assert sorted(row["case_ids"] for row in _rows(run)) == sorted([case_id] for case_id in expected), run.notes
     assert "cli not pinned" in _verify(env, "B", run, m)
+    merged = f23.read_json(Path(run.report_dir) / "realhw" / "report.json")
+    assert [row["id"] for row in merged["results"]] == [expected[0], expected[2]]
 
 
 @pytest.mark.parametrize("layer", ["l2", "l3"])

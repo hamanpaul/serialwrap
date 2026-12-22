@@ -324,7 +324,7 @@ Windows 無 PTY，human console 改走 `127.0.0.1` TCP listener（預設 RPC `tc
 
 ## Stage 3 A/B 執行的輸入與報告欄位（5B-3）
 
-Stage 3 的 L3 adapter（`tools/stage3/suites/l3_realhw.py`）以 `python3 -m realhw --config <實例目錄>/realhw-config.json --tier p0,p1,remote --report-dir <報告>/realhw`（單一案改用 `--only <id>`）驅動 realhw；不呼叫 observer、winexcl、gate，也不複製 WAL。**以下輸入都沒設時，選案、判定與 argv 與既往相同**（plan:1785-1786）。
+Stage 3 的 L3 adapter（`tools/stage3/suites/l3_realhw.py`）以 `python3 -m realhw --config <實例目錄>/realhw-config.json --tier p0,p1,remote --report-dir <報告>/realhw`（單一案改用 `--only <id>`；案例處置表拿掉部分案時逐案執行，見下）驅動 realhw；不呼叫 observer、winexcl、gate，也不複製 WAL。**以下輸入都沒設時，選案、判定與 argv 與既往相同**（plan:1785-1786）。
 
 | 輸入 | 說明 |
 |---|---|
@@ -337,6 +337,19 @@ Stage 3 的 L3 adapter（`tools/stage3/suites/l3_realhw.py`）以 `python3 -m re
 - `deployed_content`：manifest 宣告了 daemon launcher 且該檔存在時，起訖量測補傳 `daemon_argv`；`daemon_live` 由只量起點改為起點、終點各一筆（終點 pid 取第二次量測之後的 `daemon status`，量不到時記 `error: "image_unavailable"`）。呼叫序仍為「measure → case → measure → write」。重啟類案例讓 pid 在套件中途改變屬正常，身分核對只看 image 與 `in_install`。
 - `safety`：固定為 `{"checked": false, "source": null}`（擁有者 12-19 裁決 D7 (a)：1.0.0 接受 L2／L3 安全違規「未檢查」，來源另案補）；adapter 據此在 notes 記 `l3 safety not checked (s3:32)`。
 - preflight 拒跑（rc 2）的報告同樣帶 `safety`，以及設了 context 時的 `stage3_context`。
+
+### 依案例處置表選案與逐案執行（D-PR1b）
+
+manifest 的 `tools` 凍結了 `contracts/stage3_case_disposition.yaml` 時，adapter 在任何檢查、寫檔與外部命令之前算出本側要跑的案；沒有凍結處置表時行為同上。本側不跑的案只在預設地點寫 NA 紀錄 `<報告>/<case_id>/realhw/1/runner-observation.json`（`stage3-runner-observation.v2`，帶處置碼與處置檔 SHA256）；寫不進去本側 INFRA。本側一案都不跑時不呼叫 realhw、不做監管檢查。處置表讀不到、SHA 不符或不合規時本側 INFRA，不呼叫任何外部命令。
+
+剩下的案不等於 tier 選案時（只有 Windows L3 會遇到），依 tier 選案順序逐案 `--only <id>`（擁有者 2026-12-19 裁決 (a)），不用 `--skip`：
+
+- 監管檢查與寫 config 只做一次；整段共用 suite 期限，每一案的引擎 timeout 是剩餘時間，用完後剩下的案各記 `case not run after suite timeout`。
+- 任一案啟動失敗、逾時、preflight 拒跑或報告不可核對，本側 INFRA，其餘案照常執行；有可核對的 FAIL 時本側仍為 FAIL。前一案弄壞 bench 時，後面的案由各自的 preflight 判定，不會有 `broken_by` 的 SKIP。
+- 各案原始報告與證據在 `<報告>/realhw/cases/<id>/`，內容與引擎輸出相同。
+- `<報告>/realhw/report.json` 是合成檔：`merged` 為 `{"schema": "stage3-l3-merged.v1", "cases": [{"case_id", "report", "report_sha256"}…]}`（順序等於執行順序，`report` 相對於本檔所在目錄），`results` 依執行順序串接各案報告的結果列；沒有 `meta`。缺報告、逾時或判讀失敗的案不併入也不列，別的受測案的列不拿來補它。
+- `results[].evidence` 的路徑相對於**該案自己的**報告目錄（`merged.cases[].report` 所在目錄），不是相對於合成檔。
+- `realhw-run.json` 的 `runs` 陣列記每一次呼叫的 `case_id`、`argv`、`rc` 與起訖時間；彙總 `rc` 在任一次呼叫沒有 rc 時為 null，否則取最大值（逾時呼叫的負值 rc 因此可能被其他案的 0 蓋過，以各筆 `runs` 為準）。
 
 L3 adapter 在執行 realhw 前另做監管檢查：`serialwrap supervision-mode` 必須是 `on-demand`，且 Linux 上 user 與 system 兩個 scope 的 `systemctl is-enabled`／`is-active serialwrap.service` 都明確回報不存在且未執行（`not-found`／`inactive`），Windows 上 `schtasks /Query /FO CSV /NH` 沒有名稱為 `serialwrap` 或以 `\serialwrap` 開頭的工作；任一項不成立或無法確認 → notes 以 `HARNESS_FAILURE_RETENTION_UNVERIFIED` 開頭、整側 INFRA。各 systemd 版本與 schtasks 的實際輸出屬推論，待實機驗收（HW-02）確認。
 

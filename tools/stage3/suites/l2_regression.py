@@ -1,8 +1,9 @@
 """L2 TestPilot ``serialwrap_regression`` suite adapter（Task 5B-3，design-5b3-t16a §3.1、§3.2）。
 
 流程（全部在本側 ``run_side`` 的共用 deadline 內）：
-1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 §6.2；
-   目前等於 ``m.case_ids`` 中屬於 regression 的子集，D-PR1b 改為 ``execution_plan`` 的結果）；
+1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 DP-10）：
+   沒有凍結處置表時為 ``m.case_ids`` 中屬於 regression 的子集；有處置表時再與 ``execution_plan`` 的
+   ``run_ids`` 取交集，本側不跑的案寫 NA 紀錄。交集為空時到此為止：不做下列任何步驟；
 2. L23-2 執行前檢查與 L2-1 testbed 檢查（任何外部命令之前；模板的 ``endpoint`` 必須等於 ``m.endpoint``）；
 3. 寫 ``inst.root/testbed.yaml``（只覆寫 ``serialwrap_exe``），以 ``SW_STAGE3_TESTBED`` 傳給 plugin（L2-2）；
 4. 以子程序 env 的 PATH 解析 ``testpilot``，``run serialwrap_regression --case …``（L2-4）；
@@ -120,15 +121,20 @@ def run(
     report_dir = Path(inst.report_dir).resolve()
     notes: list[str] = []
     identity = common.base_identity(m)
-    # 本側要交給引擎的案例清單（單一參數；D-PR1b 改為 execution_plan 的結果）。
-    engine_cases: tuple[str, ...] = tuple(case_ids)
+    if not case_ids:
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity, ("no regression cases to run",))
+    # 本側要交給引擎的案例清單（單一參數）：依凍結處置表決定，早於任何檢查、寫檔與外部命令（DP-10）。
+    selection = common.select_cases(m, side, case_ids, runner=RUNNER, report_dir=report_dir, notes=notes)
+    if selection is None:
+        return SuiteRun("INFRA_ERROR", None, report_dir, identity, tuple(dict.fromkeys(notes)))
+    engine_cases = selection.engine_cases
 
     def finish(status: str, rc: int | None) -> SuiteRun:
-        return SuiteRun(status, rc, report_dir, identity, tuple(dict.fromkeys(notes)))
+        return SuiteRun(selection.status(status), rc, report_dir, identity, tuple(dict.fromkeys(notes)))
 
     if not engine_cases:
-        notes.append("no regression cases to run")
-        return finish("INFRA_ERROR", None)
+        # 處置表規定本側一案都不跑：只寫 NA 紀錄，比照 L1.5 adapter「只有 NA」的結果。
+        return finish("PASS", None)
 
     frozen = getattr(m.suite, "testbed_template", None)
     document = common.precheck(m, layer=LAYER, frozen=frozen, label="testbed template", parse=_parse_yaml,
