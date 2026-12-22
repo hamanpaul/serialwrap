@@ -7268,6 +7268,24 @@ def test_bridge_lineage_null_origin_is_accepted_when_response_has_none(tmp_path:
         assert not any("lineage" in problem for problem in problems), problems
 
 
+@pytest.mark.parametrize("prefix", [
+    ["--socket", "/sandbox/sw.sock"], ["--endpoint=tcp://127.0.0.1:1"], ["--endpoint", "tcp://127.0.0.1:1"],
+    ["--timeout", "5"], ["--timeout=5"], ["-v"],
+], ids=["socket", "endpoint_eq", "endpoint", "timeout", "timeout_eq", "verbose"])
+def test_bridge_lineage_accepts_producer_tags_with_caller_root_options(tmp_path: Path, prefix: list[str]):
+    """astra STAGE3-15a65ca-1：呼叫者自己在子命令前帶全域選項時，產生端依固定對照表把 submit 標成 null、status 標成
+    ``linked``。比較端核對時只扣掉啟動器與測試台注入的路由參數，這些合法標記不得被判成未標記。"""
+    rows = _dpr2b_lineage_rows()
+    rows += [
+        fb.row("s005-cli", [*prefix, *fb.submit_argv(3)], {"ok": True, "cmd_id": "cmd-3"}),
+        fb.row("s006-cli", [*prefix, *fb.status_argv("cmd-1")], fb.status_reply("cmd-1", "done")),
+        fb.row("s007-cli", [*prefix, *fb.cancel_argv("cmd-1")],
+               {"ok": False, "cmd_id": "cmd-1", "error_code": "CMD_NOT_CANCELABLE"}),
+    ]
+    assert [item["op_kind"] for item in rows[-3:]] == [None, "linked", "linked"]
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path, rows, json.loads(json.dumps(rows))))
+
+
 # ---- T-48b：BR-F7 linked 列與查詢失敗都不得取代有效觀測
 
 
