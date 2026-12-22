@@ -4116,6 +4116,10 @@ impl SessionCore {
                     return vec![Effect::Reply(reply, Ok(result))];
                 }
             };
+        // issue 364（BC-27）S2：human 行卡住時，受管命令在 admission 之後直接結束為 `pending_human`（不入列、零 TX）。
+        if let Some((meta, response)) = self.human_gate_pending_submit(&admitted, now) {
+            return vec![meta, Effect::Reply(reply, Ok(response))];
+        }
         self.note_tick_close_interactive(&admitted.queued);
         self.queue.push(admitted.queued, &self.deps.registry);
         let mut effects = vec![Effect::Reply(reply, Ok(admitted.response))];
@@ -7779,7 +7783,7 @@ impl SessionCore {
         let terminal = record.get("done_at").is_some_and(|value| !value.is_null())
             || matches!(
                 record.get("status").and_then(PyValue::as_str),
-                Some("done" | "error" | "canceled")
+                Some("done" | "error" | "canceled" | crate::arbiter::PENDING_HUMAN_STATUS)
             );
         if terminal {
             return;
@@ -8080,8 +8084,8 @@ impl SessionCore {
             // ATTACHED 救援 interactive lease 不能在 readiness run 中改變 owner 或排入另一條 UART TX。
             return vec![Effect::Reply(reply, Ok(self.busy_reply()))];
         }
-        // issue 364 R7：human 行在途時不開 agent lease（零 TX）。
-        if self.human_line_in_flight() {
+        // issue 364 R7：human 行在途時不開 agent lease（零 TX）；S5：卡住時放行，照下方既有分支處理。
+        if self.human_gate_refuses_interactive_open(now) {
             return vec![Effect::Reply(reply, Ok(self.human_line_busy_reply()))];
         }
         // P6 Task 7：READY／ATTACHED 分支（human lease、soft preempt stash、救援、#56）見 `lease_p6.rs`。
