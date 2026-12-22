@@ -64,6 +64,7 @@ BASETEMP_TOKEN = "<<BASETEMP>>"
 DAEMON_ID_LOG_ENV = "SW_STAGE3_DAEMON_ID_LOG"          # ID-4（設計定名）
 DAEMON_IDENTITY_REL = "source/daemon-identity.ndjson"  # ID-4（設計定名）
 SIDE_ROLE_ENV = "SW_STAGE3_SIDE_ROLE"                  # ID-7（設計定名）
+DAEMON_IMPLEMENTATION_ENV = "SW_STAGE3_DAEMON_IMPLEMENTATION"  # S-J 本側 daemon implementation（測試台段定名）
 SOURCE_BUILD_LOG_ENV = "SW_STAGE3_SOURCE_BUILD_LOG"    # S-G（設計定名；每列一個 bundle 的 NDJSON 為紅燈段假設）
 EXECUTION_EVIDENCE_ENV = "SW_STAGE3_EXECUTION_EVIDENCE"  # S-I 環境佐證檔（名稱與格式為紅燈段假設）
 EXECUTION_EVIDENCE_SCHEMA = "stage3-execution-evidence.v1"

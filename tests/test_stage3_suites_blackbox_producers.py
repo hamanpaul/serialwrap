@@ -22,6 +22,8 @@
 
 Stage 3 D-PR3（機制設計 r4 ID-4、ID-7）另加兩段：四條 daemon 啟動路徑寫身分列、``daemon_is_rust()`` 的判定來源；
 同樣以子程序執行真正的 harness，daemon 換成只回應 RPC 的替身腳本。
+測試台段再加兩段：建置或載入 dev bundle 的 fixture 寫建置紀錄（S-G）、三個 marker 依本側身分判定（ID-7）；以子程序
+pytest 載入真正的黑箱 conftest，建置器換成替身。
 
 不碰 ``tests/contract_blackbox/**`` 底下的 nodeid（本檔在 ``tests/`` 根層，不進 ``s3_release_contract`` selector）。
 """
@@ -32,6 +34,7 @@ import hashlib
 import json
 import os
 import signal
+import site
 import subprocess
 import sys
 import time
@@ -1420,3 +1423,377 @@ def test_daemon_is_rust_follows_side_role(tmp_path: Path, scenario: str):
     seen = _role_probe(tmp_path, selected)
     assert seen["is_rust"] is True, "is_rust() 反映 CLI，兩側都是 Rust"
     assert seen["daemon_is_rust"] is (implementation == "rust")
+
+
+# 在 driver 之前執行：記下本行程啟動的每個 daemon，結束時寫出各自的 returncode（None 表示仍在執行）。
+_RECORD_PROCS_SRC = '''\
+import atexit
+import json
+import os
+import subprocess
+
+_STARTED = []
+
+
+class _RecordedPopen(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _STARTED.append(self)
+
+
+def _write_started():
+    with open(os.environ["SW_TEST_PROCS"], "w", encoding="utf-8") as stream:
+        json.dump([proc.poll() for proc in _STARTED], stream)
+
+
+subprocess.Popen = _RecordedPopen
+atexit.register(_write_started)
+
+'''
+
+
+@pytest.mark.parametrize("path", ["pydaemon", "slice21", "slice22", "p8_swenv"])
+def test_blackbox_identity_write_failure_fails_start(tmp_path: Path, path: str):
+    """ID-4 的失敗語意：身分列寫不出去時，該次啟動失敗並說明原因，而且不留下 daemon。
+
+    紀錄路徑指到一個目錄，所以寫入必定失敗；同一個 driver 在紀錄可寫時四條路徑都能啟動（見上一個測試）。
+    """
+    bundle = stage3_fakes.make_bundle(tmp_path / "bundle").resolve()
+    (bundle / "bin" / "serialwrapd.py").write_text(_STUB_DAEMON_SRC, encoding="utf-8")
+    unwritable = tmp_path / "identity-log-is-a-directory"
+    unwritable.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    driver = tmp_path / "driver.py"
+    driver.write_text(_RECORD_PROCS_SRC + _START_DRIVER_SRC, encoding="utf-8")
+    procs = tmp_path / "procs.json"
+    env = _d3_clean_env(
+        SW_TEST_REPO=str(REPO_ROOT), SW_TEST_WORKDIR=str(work), SW_TEST_PROCS=str(procs), PYTHONDONTWRITEBYTECODE="1",
+        SERIALWRAP_AB_LABEL="rust-stub", SERIALWRAP_CLI_EXE=str(bundle / "bin" / "serialwrap"),
+        SERIALWRAP_DAEMON_EXE=str(bundle / "bin" / "serialwrapd.py"), **{fb.DAEMON_ID_LOG_ENV: str(unwritable)},
+    )
+    result = subprocess.run([sys.executable, str(driver), path], cwd=str(work), env=env, capture_output=True,
+                            text=True, timeout=300, check=False)
+    assert result.returncode != 0, f"身分列寫不出去卻照常啟動：{result.stdout}\n{result.stderr}"
+    assert "daemon 身分列" in result.stderr, result.stderr
+    message = result.stderr.strip().splitlines()[-1]
+    assert str(unwritable) not in message, f"失敗訊息只准含受控字串：{message!r}"
+    assert json.loads(procs.read_text(encoding="utf-8")) == [0], "第一次啟動就要失敗，而且 daemon 已停止"
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# 四、Stage 3 D-PR3：dev bundle 建置紀錄（S-G）與三個 marker 的規定（ID-7）
+# ──────────────────────────────────────────────────────────────────────────
+
+# 子程序 pytest 的 conftest：依路徑載入真正的 tests/contract_blackbox/conftest.py，把它的 hook 與 fixture 併入。
+# 子程序的 rootdir 是暫存目錄，所以不會收集到任何真正的黑箱案例。
+_CHILD_BLACKBOX_CONFTEST = '''\
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+BLACKBOX = Path(os.environ["SW_TEST_REPO"]) / "tests" / "contract_blackbox"
+sys.path[:0] = [str(BLACKBOX), str(BLACKBOX.parent)]
+spec = importlib.util.spec_from_file_location("sw_d3_blackbox_conftest", BLACKBOX / "conftest.py")
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+globals().update({name: value for name, value in vars(module).items() if not name.startswith("__")})
+'''
+
+# 逐節點記錄結果：deselected 與 skipped 是兩種不同的結論，不能只看計數。
+_CHILD_PROBE_PLUGIN = '''\
+import json
+import os
+
+RESULT = {}
+
+
+def pytest_deselected(items):
+    RESULT.update({item.name: ["deselected", ""] for item in items})
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" or report.outcome != "passed":
+        reason = report.longrepr[2] if report.skipped else ""
+        RESULT[report.nodeid.rsplit("::", 1)[-1]] = [report.outcome, reason]
+
+
+def pytest_sessionfinish(session):
+    with open(os.environ["SW_TEST_OUTCOMES"], "w", encoding="utf-8") as stream:
+        json.dump(RESULT, stream)
+'''
+
+
+def _run_blackbox_child(root: Path, tests: str, nodes: list[str], **selected: str) -> tuple[
+        subprocess.CompletedProcess[str], dict[str, list[str]]]:
+    """在暫存目錄執行一個小型 pytest 專案（載入真正的黑箱 conftest）；回傳行程結果與逐節點 (結論, 原因)。"""
+    root.mkdir(parents=True)
+    home = root / "home"
+    home.mkdir()
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (root / "conftest.py").write_text(_CHILD_BLACKBOX_CONFTEST, encoding="utf-8")
+    (root / "d3_probe.py").write_text(_CHILD_PROBE_PLUGIN, encoding="utf-8")
+    (root / "test_child.py").write_text(tests, encoding="utf-8")
+    outcomes = root / "outcomes.json"
+    env = _d3_clean_env(SW_TEST_REPO=str(REPO_ROOT), SW_TEST_OUTCOMES=str(outcomes), PYTHONDONTWRITEBYTECODE="1")
+    for key in ("SW_G5_BUNDLE_OLD", "SW_G5_BUNDLE_NEW"):
+        env.pop(key, None)
+    # HOME 指到暫存目錄，conftest 的 user unit 快照不讀真實使用者目錄；user site 照舊，pytest 才找得到。
+    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONUSERBASE=site.getuserbase(), **selected)
+    argv = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "d3_probe",
+            f"--basetemp={root / 'basetemp'}", *[f"test_child.py::{node}" for node in nodes]]
+    result = subprocess.run(argv, cwd=str(root), env=env, capture_output=True, text=True, timeout=120, check=False)
+    return result, json.loads(outcomes.read_text(encoding="utf-8")) if outcomes.is_file() else {}
+
+
+# 建置器替身：只認得兩個建置指令，依 mkbundle 的 dev bundle 佈局寫出 manifest；其他外部命令一律拒絕。
+# 每個 bundle 的 git_revision 各不相同，紀錄若不是取自該 bundle 自己的 manifest 就對不上。
+_CHILD_BUNDLE_TESTS = '''\
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import bb_l15
+from test_s24_update_rollback import cross_stage_bundles  # noqa: F401
+
+VERSIONS = (bb_l15.OLD_BUNDLE_VERSION, bb_l15.NEW_BUNDLE_VERSION)
+COMMANDS = []
+
+
+def make_bundle(root, version, implementation, digit):
+    release = Path(root) / "versions" / version
+    release.mkdir(parents=True)
+    (Path(root) / "bin").mkdir()
+    (Path(root) / "bin" / "current-release.json").write_text(json.dumps({"bundle_version": version}), encoding="utf-8")
+    (release / "release-manifest.json").write_text(json.dumps({
+        "bundle_version": version, "git_revision": digit * 40,
+        "components": {"daemon": {"implementation": implementation}}}), encoding="utf-8")
+
+
+def fake_run(argv, **kwargs):
+    argv = [str(item) for item in argv]
+    if len(argv) > 1 and argv[1].endswith("prepare_v051_ci_thin_bundles.py"):
+        COMMANDS.append("prepare")
+        out = Path(argv[argv.index("--out-root") + 1])
+        report = {}
+        for name, version, digit in zip(("old", "new"), VERSIONS, "ab", strict=True):
+            make_bundle(out / name, version, "rust", digit)
+            report[name] = {"bundle": str(out / name)}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(report), stderr="")
+    if argv[0] == "bash" and argv[1].endswith("mkbundle.sh"):
+        COMMANDS.append("mkbundle")
+        implementation, digit = ("rust", "d") if "--stage" in argv else ("python", "c")
+        make_bundle(argv[argv.index("--out") + 1], argv[argv.index("--version-override") + 1], implementation, digit)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    raise AssertionError(f"測試不得執行外部命令：{argv}")
+
+
+def fake_verify(bundle, expected, *, target_dir=None):
+    COMMANDS.append("verify")
+    return {}
+
+
+subprocess.run = fake_run
+bb_l15.verify_bundle = fake_verify
+
+
+def report(bundles):
+    rows = []
+    for bundle, version in zip(bundles, VERSIONS, strict=True):
+        manifest = (Path(bundle) / "versions" / version / "release-manifest.json").resolve()
+        raw = manifest.read_bytes()
+        rows.append({"manifest_path": str(manifest), "bundle_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+                     "git_revision": json.loads(raw)["git_revision"]})
+    Path(os.environ["SW_TEST_RESULT"]).write_text(json.dumps({"rows": rows, "commands": COMMANDS}), encoding="utf-8")
+
+
+def test_update_bundles(update_bundles):
+    assert bb_l15.update_bundles() == update_bundles     # 同一行程第二次取用走記憶，不得再寫紀錄
+    report(update_bundles)
+
+
+def test_cross_stage_bundles(cross_stage_bundles):
+    report(cross_stage_bundles)
+'''
+
+_SOURCE_BUILD_FIELDS = {"component", "manifest_path", "bundle_manifest_sha256", "git_revision"}
+# fixture → (子程序節點, 自己供應的元件, 預期的建置器替身呼叫)
+_SOURCE_BUILD_FIXTURES = {
+    "update_bundles": ("test_update_bundles", "cli", ["prepare"]),
+    "update_bundles_external": ("test_update_bundles", "cli", ["verify", "verify"]),
+    "cross_stage_bundles": ("test_cross_stage_bundles", "daemon", ["mkbundle", "mkbundle"]),
+}
+
+
+def _external_bundles(root: Path) -> dict[str, str]:
+    """預先建好的雙版本 bundle（``SW_G5_BUNDLE_OLD``／``SW_G5_BUNDLE_NEW``）；佈局同 mkbundle 的 dev bundle。"""
+    selected = {}
+    versions = ("0.4.1", (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip())
+    for name, version, digit in zip(("OLD", "NEW"), versions, "ef", strict=True):
+        release = root / name / "versions" / version
+        release.mkdir(parents=True)
+        (release / "release-manifest.json").write_text(
+            json.dumps({"bundle_version": version, "git_revision": digit * 40}), encoding="utf-8")
+        selected[f"SW_G5_BUNDLE_{name}"] = str(root / name)
+    return selected
+
+
+@pytest.mark.parametrize("fixture", list(_SOURCE_BUILD_FIXTURES))
+def test_source_build_fixture_writes_log(tmp_path: Path, fixture: str):
+    """C-5（S-G、DP-12）：建置或載入 dev bundle 的 fixture 對每個 bundle 寫一列建置紀錄，元件為自己供應的那一個。
+
+    執行真正的 fixture，只有建置器與 ``verify_bundle`` 換成替身。
+    - 對照：沒設 ``SW_STAGE3_SOURCE_BUILD_LOG`` 時 fixture 照常供應 bundle，不寫任何紀錄；
+    - ``git_revision`` 與 SHA 取自各 bundle 自己的 manifest（兩個 bundle 的值不同）；
+    - 載入預建 bundle 時，第二個行程（``pidns_rig`` 的巢狀 pytest）接在同一份紀錄後面，不得讓同一個 manifest 出現兩列：
+      消費端拒收重複的 ``manifest_path``。
+    """
+    node, component, commands = _SOURCE_BUILD_FIXTURES[fixture]
+    selected = _external_bundles(tmp_path / "prebuilt") if fixture == "update_bundles_external" else {}
+    log = tmp_path / "source" / "source-build.ndjson"
+    log.parent.mkdir()
+
+    def supply(name: str, **extra: str) -> list[dict[str, str]]:
+        result_path = tmp_path / f"{name}.json"
+        result, outcomes = _run_blackbox_child(tmp_path / name, _CHILD_BUNDLE_TESTS, [node],
+                                               SW_TEST_RESULT=str(result_path), **selected, **extra)
+        assert outcomes == {node: ["passed", ""]}, f"{result.stdout}\n{result.stderr}"
+        assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+        supplied = json.loads(result_path.read_text(encoding="utf-8"))
+        assert supplied["commands"] == commands
+        return supplied["rows"]
+
+    supply("off")
+    assert list(tmp_path.rglob("*.ndjson")) == [], "沒設環境變數時不得寫紀錄"
+
+    expected = [{"component": component, **row} for row in supply("on", **{fb.SOURCE_BUILD_LOG_ENV: str(log)})]
+    assert log.is_file(), f"設了 {fb.SOURCE_BUILD_LOG_ENV} 卻沒有建置紀錄"
+    assert len({row["git_revision"] for row in expected}) == 2
+
+    def rows() -> list[dict[str, Any]]:
+        raw = log.read_bytes()
+        assert raw.endswith(b"\n") and b"\r" not in raw
+        found = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
+        assert all(set(row) == _SOURCE_BUILD_FIELDS for row in found), found
+        return found
+
+    assert rows() == expected
+    if selected:
+        supply("nested", **{fb.SOURCE_BUILD_LOG_ENV: str(log)})
+        assert rows() == expected
+
+
+_CHILD_MARKER_TESTS = '''\
+import pytest
+
+
+@pytest.mark.rust_only
+def test_rust_only():
+    pass
+
+
+@pytest.mark.rust_daemon_only
+def test_rust_daemon_only():
+    pass
+
+
+@pytest.mark.needs_py_daemon
+def test_needs_py_daemon():
+    pass
+
+
+def test_unmarked():
+    pass
+'''
+
+_MARKER_COLUMNS = ("rust_only", "rust_daemon_only", "needs_py_daemon")
+# 不在 Stage 3：CLI label（None 為未設）→ 三個 marker 的現況。
+_MARKERS_OUTSIDE_STAGE3 = {
+    None: ("skipped", "passed", "passed"),
+    "python-baseline": ("skipped", "passed", "passed"),
+    "rust-1b": ("passed", "deselected", "passed"),
+    "rust-x": ("passed", "passed", "passed"),
+}
+# Stage 3：（side role, 本側 daemon implementation）→ 設計 ID-7 的規定；兩側 label 都是 rust-*。後兩列不是正式配置，
+# 用來分辨判定依據是 side role 還是 daemon implementation。
+_MARKERS_IN_STAGE3 = {
+    ("baseline", "python"): ("skipped", "deselected", "passed"),
+    ("candidate", "rust"): ("passed", "passed", "skipped"),
+    ("candidate", "python"): ("passed", "deselected", "passed"),
+    ("baseline", "rust"): ("skipped", "passed", "skipped"),
+}
+
+
+@pytest.fixture(scope="module")
+def marker_run(tmp_path_factory: pytest.TempPathFactory):
+    """以指定的環境變數跑一次子程序 pytest（四個節點）；同一組環境變數在本模組只跑一次。"""
+    root = tmp_path_factory.mktemp("d3-markers")
+    cli = root / "bin" / "serialwrap"
+    cli.parent.mkdir()
+    cli.write_bytes(b"\x7fELF-stub\n")
+    nodes = ["test_unmarked", *[f"test_{marker}" for marker in _MARKER_COLUMNS]]
+    done: dict[tuple[tuple[str, str], ...], Any] = {}
+
+    def run(**selected: str) -> tuple[subprocess.CompletedProcess[str], dict[str, list[str]]]:
+        if selected.get("SERIALWRAP_AB_LABEL", "").startswith("rust"):
+            selected["SERIALWRAP_CLI_EXE"] = str(cli)
+        key = tuple(sorted(selected.items()))
+        if key not in done:
+            done[key] = _run_blackbox_child(root / f"run{len(done)}", _CHILD_MARKER_TESTS, nodes, **selected)
+        return done[key]
+
+    return run
+
+
+@pytest.mark.parametrize("marker", _MARKER_COLUMNS)
+def test_stage3_marker_rules(marker_run: Any, marker: str):
+    """C-6（ID-7）：Stage 3 內 ``rust_only`` 依 side role，另外兩個 marker 依本側 daemon implementation。
+
+    先核對不在 Stage 3 時與現況相同，再核對 Stage 3 的規定。每次執行都有一個不帶 marker 的對照節點必須通過，
+    所以不會把整個 session 沒跑起來當成 deselect 或 skip。
+    """
+    column = _MARKER_COLUMNS.index(marker)
+
+    def seen(**selected: str) -> str:
+        result, outcomes = marker_run(**selected)
+        detail = f"{selected}\n{result.stdout}\n{result.stderr}"
+        assert result.returncode == 0, detail
+        assert outcomes["test_unmarked"] == ["passed", ""], detail
+        outcome, reason = outcomes[f"test_{marker}"]
+        assert bool(reason) == (outcome == "skipped"), detail
+        if outcome == "skipped" and marker == "rust_only":
+            assert reason == "Skipped: rust-only contract"      # A/B 比較器以這個原因辨識合法的 skip
+        return outcome
+
+    for label, expected in _MARKERS_OUTSIDE_STAGE3.items():
+        selected = {} if label is None else {"SERIALWRAP_AB_LABEL": label}
+        assert seen(**selected) == expected[column], f"不在 Stage 3：label={label}"
+    for (role, implementation), expected in _MARKERS_IN_STAGE3.items():
+        selected = {"SERIALWRAP_AB_LABEL": "rust-x", fb.SIDE_ROLE_ENV: role,
+                    fb.DAEMON_IMPLEMENTATION_ENV: implementation}
+        assert seen(**selected) == expected[column], f"Stage 3：{role} {implementation}"
+
+
+@pytest.mark.parametrize("selected", [
+    {fb.SIDE_ROLE_ENV: "baseline"},
+    {fb.DAEMON_IMPLEMENTATION_ENV: "python"},
+    {fb.SIDE_ROLE_ENV: "A", fb.DAEMON_IMPLEMENTATION_ENV: "python"},
+    {fb.SIDE_ROLE_ENV: "candidate", fb.DAEMON_IMPLEMENTATION_ENV: "Rust"},
+    {fb.DAEMON_ID_LOG_ENV: "unused.ndjson"},
+    {"SW_STAGE3_DAEMON_PAIR_MANIFEST": "unused.json"},
+], ids=["role-only", "implementation-only", "unknown-role", "unknown-implementation", "identity-log-only",
+        "pair-manifest-only"])
+def test_stage3_side_incomplete_is_rejected(marker_run: Any, selected: dict[str, str]):
+    """ID-7 的 fail-closed：處於 Stage 3 卻缺 side role 或 daemon implementation（或值不認得）時，不退回 CLI label 猜測。
+
+    兩側 label 都是 ``rust-*``，退回 label 會把 A 側的 Python daemon 當成 Rust，所以整個 session 必須以用法錯誤結束。
+    """
+    result, outcomes = marker_run(SERIALWRAP_AB_LABEL="rust-x", **selected)
+    assert result.returncode == int(pytest.ExitCode.USAGE_ERROR), f"{result.stdout}\n{result.stderr}"
+    assert outcomes == {}, "判定不了本側身分時不得執行任何案例"
+    assert fb.SIDE_ROLE_ENV in result.stderr + result.stdout
