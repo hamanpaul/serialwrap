@@ -4,7 +4,8 @@
 1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 DP-10）：
    沒有凍結處置表時為 ``m.case_ids`` 中屬於 realhw 的子集；有處置表時再與 ``execution_plan`` 的 ``run_ids``
    取交集，本側不跑的案寫 NA 紀錄。交集為空時到此為止：不做下列任何步驟；
-2. L23-2 執行前檢查、L3-1 tier 檢查、L3-4 config 檢查、L3-2 選案核對（任何外部命令之前）；
+2. L23-2 執行前檢查、L3-1 tier 檢查、L3-4 config 檢查、L3-2 選案核對、T6-2 RS-2 資源標記格式
+   （任何外部命令之前）；
 3. L3-3 監管檢查：``supervision-mode`` 必須是 ``on-demand``，且 systemd（Linux）或排程工作（Windows）
    明確不存在；任何一項不成立或無法確認 → ``HARNESS_FAILURE_RETENTION_UNVERIFIED``；
 4. 寫 ``inst.root/realhw-config.json``（覆寫 ``serialwrap_exe`` 與 ``endpoint``），以 tier 或單一 ``--only``
@@ -30,6 +31,7 @@ import importlib.util
 import io
 import itertools
 import json
+import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -49,6 +51,9 @@ MERGED_SCHEMA = "stage3-l3-merged.v1"
 RUN_RECORD = "realhw-run.json"
 RETENTION_CODE = "HARNESS_FAILURE_RETENTION_UNVERIFIED"
 CLI_BUNDLE_ENV = "SERIALWRAP_CLI_BUNDLE_DIR"
+# RS-2：本側的隨機標記（16 個小寫十六進位字元）；realhw 的 remote 案用它命名與清掃容器、網路。
+RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
+_RESOURCE_TAG_RE = re.compile(r"[0-9a-f]{16}")
 KNOWN_TIERS = frozenset({"p0", "p1", "remote"})
 SERVICE_UNIT = "serialwrap.service"
 TASK_NAME = "serialwrap"
@@ -311,6 +316,12 @@ def run(
     context = common.context_path(m)
     if context is None:
         notes.append(f"run context unavailable (cases: {common.ids_label(engine_cases)})")
+        return finish("INFRA_ERROR", None)
+
+    # RS-2：格式不符是 harness 設定錯誤。交給引擎的話 remote 案會回 FAIL，本側就被記成產品 FAIL。
+    tag = inst.env.get(RESOURCE_TAG_ENV)
+    if tag is not None and not _RESOURCE_TAG_RE.fullmatch(tag):
+        notes.append("resource tag is invalid")
         return finish("INFRA_ERROR", None)
 
     remaining = common.remaining_s(m, started_at, clock)
