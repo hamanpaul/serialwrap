@@ -1130,3 +1130,69 @@ def test_pending_fields_absent_while_approved():
         svc = SerialwrapService([])
         status_res = svc._dispatch("health.status", {})
         assert "test_device_allowlist" not in status_res
+
+
+_STUCK_DETAIL = {"reason": "human_line_stuck", "idle_s": 10.5, "recommended_action": "resolve_human_line"}
+_BAD_PENDING_DETAILS = {
+    "missing": None,
+    "no_idle": {"reason": "human_line_stuck", "recommended_action": "resolve_human_line"},
+    "no_action": {"reason": "human_line_stuck", "idle_s": 10.5},
+    "wrong_reason": {**_STUCK_DETAIL, "reason": "human_line_in_flight"},
+    "wrong_action": {**_STUCK_DETAIL, "recommended_action": "wait"},
+}
+
+
+def _pending_human_instances(schema: dict) -> dict[str, tuple[dict, dict]]:
+    """回傳兩處契約（command.submit 結果、CommandRecord）各自的（schema, 合法的 pending_human 實例）。
+
+    只取與 issue 364 有關的欄位，其他必填欄位由測試移除 ``required`` 後不列入，避免與其他欄位的規則糾纏。
+    """
+    submit = {**schema["x-methods"]["command.submit"]["result"], "required": []}
+    record = {**schema["$defs"]["CommandRecord"], "required": []}
+    instance = {"status": "pending_human", "detail": dict(_STUCK_DETAIL)}
+    return {"submit": (submit, instance), "record": (record, instance)}
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("defect", ["valid", *_BAD_PENDING_DETAILS])
+@pytest.mark.parametrize("where", ["submit", "record"])
+def test_pending_human_requires_stuck_detail(where: str, defect: str):
+    """BC-27（issue 364）：``status=pending_human`` 必帶 ``detail``，三個鍵齊全且 reason／recommended_action 為固定值。"""
+    import jsonschema
+
+    schema = _schema()
+    node, instance = _pending_human_instances(schema)[where]
+    if defect != "valid":
+        detail = _BAD_PENDING_DETAILS[defect]
+        instance.pop("detail")
+        if detail is not None:
+            instance["detail"] = detail
+    validator = jsonschema.Draft202012Validator({"$defs": schema["$defs"], **node})
+    assert validator.is_valid(instance) is (defect == "valid"), [e.message for e in validator.iter_errors(instance)]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_submit_detail_only_with_pending_human():
+    """BC-27（issue 364）：``command.submit`` 的 ``detail`` 只在 ``pending_human`` 時出現；``accepted`` 不帶、不需要。"""
+    import jsonschema
+
+    schema = _schema()
+    node, _instance = _pending_human_instances(schema)["submit"]
+    validator = jsonschema.Draft202012Validator({"$defs": schema["$defs"], **node})
+    assert validator.is_valid({"status": "accepted"})
+    assert not validator.is_valid({"status": "accepted", "detail": dict(_STUCK_DETAIL)})
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_command_record_other_status_detail_unchanged():
+    """BC-27（issue 364）：到期的 ``SESSION_BUSY`` 紀錄只帶 reason 仍合法；沒有 ``detail`` 的一般紀錄照舊合法。"""
+    import jsonschema
+
+    schema = _schema()
+    node, _instance = _pending_human_instances(schema)["record"]
+    validator = jsonschema.Draft202012Validator({"$defs": schema["$defs"], **node})
+    assert validator.is_valid({"status": "error", "detail": {"reason": "human_line_in_flight"}})
+    assert validator.is_valid({"status": "done"})
