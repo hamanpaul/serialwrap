@@ -11,7 +11,7 @@ target:
   noise:
     enabled: false
   commands:
-    default: "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
+    default: "{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
 
 profile:
   prompt_regex: '(?m)^root@prplOS:.*# '

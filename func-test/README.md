@@ -128,7 +128,7 @@ target:                  # fake target 行為
   boot_banner: "boot done\r\nroot@prplOS:/# "
   noise: { enabled: true, interval_ms: 50 }
   commands:
-    default: "EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "
+    default: "{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# "   # 首行是回顯，與真實板子一樣是命令原文
 
 profile:                 # serialwrap profile 覆寫
   prompt_regex: '...'
@@ -146,6 +146,8 @@ bridge:                   # 外部 bridge 模式的適用性與證據比較
   run_args: []             # 僅接受 bridge run 的白名單參數
   secrets_from_env: []     # 可選；列出需遮蔽的環境變數名稱
 ```
+
+Stage 3 Linux bridge A/B 會執行的案（出口 `S3-L15-RELEASE-AB-LINUX`）必須明寫 `target.commands.default`，首行為 `{cmd}`。省略時會套用假 DUT 內建的 `EXEC:{cmd}`，而 `tests/test_l15_scenarios.py::test_bridge_cases_echo_like_real_board` 會因此失敗。
 
 ### 情境測試結構（meta.scenario）
 
