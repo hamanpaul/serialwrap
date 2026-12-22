@@ -131,14 +131,16 @@ def _first_line(text: str) -> str:
     return text.strip().splitlines()[0].strip() if text.strip() else ""
 
 
-# systemctl 判讀表（推論，HW-02 實機確認）：只有這兩種回應算「unit 不存在且未執行」。
-_SYSTEMD_ABSENT = {"is-enabled": (4, "not-found"), "is-active": (3, "inactive")}
+# systemctl 判讀表：只有這些回應算「unit 不存在且未執行」，兩個查詢必須同時成立。unit 不存在由
+# ``is-enabled``（rc 4、``not-found``）證明；``is-active`` 只證明沒在跑，文字必須是 ``inactive``。systemd 255
+# 對不存在的 unit 回 rc 4（本機實測），原本要求的 rc 3 一併保留；其他 rc 仍拒跑（T6-2 L2／L3 接線設計 EN-1）。
+_SYSTEMD_ABSENT = {"is-enabled": ((4,), "not-found"), "is-active": ((3, 4), "inactive")}
 
 
 def _systemd_absent(answer: Mapping[str, Any], verb: str) -> bool:
-    expected_rc, expected_text = _SYSTEMD_ABSENT[verb]
+    expected_rcs, expected_text = _SYSTEMD_ABSENT[verb]
     return (answer.get("error") is None and not answer.get("timed_out")
-            and answer.get("rc") == expected_rc and _first_line(answer.get("stdout", "")) == expected_text)
+            and answer.get("rc") in expected_rcs and _first_line(answer.get("stdout", "")) == expected_text)
 
 
 def _task_present(stdout: str) -> bool | None:
