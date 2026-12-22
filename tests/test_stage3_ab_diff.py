@@ -6,6 +6,7 @@ import copy
 import hashlib
 import importlib
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -7284,6 +7285,71 @@ def test_bridge_lineage_accepts_producer_tags_with_caller_root_options(tmp_path:
     ]
     assert [item["op_kind"] for item in rows[-3:]] == [None, "linked", "linked"]
     _dpr2b_assert_same(_dpr2b_compare(tmp_path, rows, json.loads(json.dumps(rows))))
+
+
+_DPR2B_CALLER_PREFIXES = (
+    [], ["--socket", "/caller/sw.sock"], ["--socket=/caller/sw.sock"], ["--endpoint", "tcp://127.0.0.1:1"],
+    ["--endpoint=tcp://127.0.0.1:1"], ["--timeout", "5"], ["--timeout=5"], ["-v"],
+    ["--timeout", "5", "--socket", "/caller/sw.sock"],
+)
+_DPR2B_OUTCOMES = (
+    "ok", "ok_nonzero_rc", "rejected", "timeout_empty", "timeout_partial", "empty", "bad_json", "non_object",
+)
+
+
+@pytest.mark.parametrize("launcher", [["/opt/sw/bin/serialwrap"], ["/usr/bin/python3", "/repo/serialwrap"]],
+                         ids=["binary", "interpreter_script"])
+def test_bridge_lineage_accepts_every_producer_row(tmp_path: Path, monkeypatch, launcher: list[str]):
+    """astra STAGE3-15a65ca-1、STAGE3-54d285e-1：以真正的產生端（``cli_call_tags``＋``cli_run`` 落盤，只替換子行程）
+    寫出「呼叫者全域選項 × 命令 × 結果分支」的每一種列，比較端都不得判成未標記。逾時列落盤的是沒有啟動器與
+    注入路由參數的原 argv，其餘各分支落盤的是完整啟動命令。"""
+    client = fb._func_test_module("lib.cli_client")
+    runner = fb._func_test_module("runner")
+    log = tmp_path / "cli.ndjson"
+    outcome: dict[str, str] = {}
+
+    def fake_run(argv: list[str], **kwargs: Any) -> Any:
+        kind, cmd_id = outcome["kind"], outcome["cmd_id"]
+        accepted = json.dumps({"ok": True, "cmd_id": cmd_id})
+        if kind.startswith("timeout"):
+            raise subprocess.TimeoutExpired(argv, 1.0, output=accepted if kind == "timeout_partial" else None)
+        stdout = {
+            "ok": accepted, "ok_nonzero_rc": accepted, "empty": "", "bad_json": "{", "non_object": "[1]",
+            "rejected": json.dumps({"ok": False, "cmd_id": cmd_id, "error_code": "SESSION_BUSY"}),
+        }[kind]
+        return subprocess.CompletedProcess(argv, 0 if kind == "ok" else 1, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(client.subprocess, "run", fake_run)
+    monkeypatch.setattr(client, "resolve_cli_command", lambda: list(launcher))
+
+    def call(argv: list[str], kind: str, cmd_id: str) -> None:
+        index = len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0
+        tags = client.cli_call_tags(argv, op_id=f"s{index:03d}-cli", step_index=index, action="cli")
+        outcome.update(kind=kind, cmd_id=cmd_id)
+        annotate = (lambda result: {"cmd_origin": runner._submit_cmd_origin(result)}) \
+            if tags["op_kind"] == "submit" else (lambda result: {})
+        client.cli_run(argv, socket_path="/run/sw.sock", env={}, log_path=log, tags=tags, annotate=annotate)
+
+    call(fb.submit_argv(0), "ok", "cmd-source")
+    for prefix in _DPR2B_CALLER_PREFIXES:
+        for kind in _DPR2B_OUTCOMES:
+            serial = f"cmd-{len(log.read_text(encoding='utf-8').splitlines())}"
+            call([*prefix, *fb.submit_argv(1)], kind, serial)
+            call([*prefix, *fb.status_argv("cmd-source")], kind, serial)
+            call([*prefix, *fb.cancel_argv("cmd-source")], kind, serial)
+            call([*prefix, "session", "list"], kind, serial)
+
+    ab_diff = importlib.import_module("tools.stage3.ab_diff")
+    run = ab_diff._Run(case_id=_DPR2B_CASE, runner="bridge", path=tmp_path, report_root=tmp_path)
+    ab_diff._parse_bridge_calls(run)
+
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    untagged = {problem.rsplit(" ", 1)[-1] for problem in run.problems if "lineage" in problem}
+    assert not untagged, [(row["op_id"], row["op_kind"], row["argv"]) for row in rows if row["op_id"] in untagged][:6]
+    assert len(rows) == 1 + 4 * len(_DPR2B_CALLER_PREFIXES) * len(_DPR2B_OUTCOMES)
+    assert {row["op_kind"] for row in rows} == {"submit", "status", "linked", None}
+    assert any(row["argv"][:1] != launcher[:1] for row in rows), "逾時列應落盤原 argv"
+    assert run.lineage_verified is True
 
 
 # ---- T-48b：BR-F7 linked 列與查詢失敗都不得取代有效觀測
