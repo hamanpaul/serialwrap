@@ -13,7 +13,7 @@ use sw_pal::traits::{
     CancelToken, Clock, CloseToken, IoWaker, PalError, PalErrorKind, ReadError, ReadOutcome,
     SerialHandle, SerialReader, SerialWriter, SubmitStep,
 };
-use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges, decode_utf8_replace};
+use sw_proto::pycompat::{clean_text, decode_utf8_replace};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
 use crate::drain::StopId;
@@ -90,6 +90,24 @@ struct ActorDispatchGateState {
     /// 最新已寫出 human TX 的 RX epoch 與絕對 RX 字元邊界。
     pending_human_epoch: Option<u64>,
     pending_human_rx_offset: Option<u64>,
+    /// G-11：pending_human 邊界之後已確認不含 prompt 候選的完整行終點（續掃起點）。
+    pending_human_scan: Option<u64>,
+    /// issue 364（BC-27）：在途 human 行數。raw owner console／回放的 human TX 被 UART 接受時開啟，
+    /// 邊界之後每個 prompt 候選依序關閉一條。
+    human_lines: usize,
+    /// 第一條在途 human 行的 RX 邊界（epoch、絕對字元偏移）；關閉候選時推進到最後一個已結算候選之後，
+    /// 但前方仍有被暫緩的中間候選時不推進（R2，見 [`scan_prompt_candidates`]）。
+    human_line_boundary: Option<(u64, u64)>,
+    /// 邊界之後已確認不含 prompt 候選的完整行終點（續掃起點）；不越過被暫緩的中間候選。
+    human_line_scan: Option<u64>,
+    /// 前方仍有被暫緩的中間候選時，已先採用（已結掉一條）的候選所在行首偏移；重掃時跳過，同一候選不結掉兩條（R2）。
+    human_line_adopted: Vec<u64>,
+    /// 開啟目前在途行的 console client（回放沿用原 client）。
+    human_line_client: Option<String>,
+    /// 目前 human TX 作業的開行記帳（同一作業分多次被接受時沿用）。
+    human_line_job: Option<HumanLineJob>,
+    /// 最近一次被 UART 接受（或結果不明）的 human TX 時刻。
+    last_human_tx_mono: Option<Mono>,
     prompt_revision: u64,
     /// 此 session 當前接管的 RX window；舊 writer 的晚到回報也在這個 window 線性化。
     active_rx: Option<Weak<RxShared>>,
@@ -100,6 +118,27 @@ struct ActorDispatchGateState {
     actor_waits: u64,
     #[cfg(feature = "test-fakes")]
     decision_waits: u64,
+}
+
+/// issue 364：單一 human TX 作業的開行記帳。
+#[derive(Clone, Copy, Debug)]
+struct HumanLineJob {
+    op_id: u64,
+    /// 作業第一次被接受時沒有在途行，此作業的終止符才計入行數（R1）。
+    opens: bool,
+    /// 已計入的 payload 位元組數。
+    counted: usize,
+    /// 上一個計入的位元組為 CR（相鄰 CR LF 只算一條）。
+    last_cr: bool,
+}
+
+/// issue 364：human TX 的開行身分（tx writer 於 OS submit 觀察時提供）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HumanLineTx<'a> {
+    pub(crate) op_id: u64,
+    pub(crate) client_id: Option<&'a str>,
+    /// 只有 raw owner console 與回放（HumanRaw／HumanReplay）會開啟 human 行。
+    pub(crate) opens_lines: bool,
 }
 
 /// actor transition 到實際 HumanTx guard 登記之間的排他區段。
@@ -1086,6 +1125,43 @@ impl RxShared {
         Arc::clone(&self.actor_dispatch_gate)
     }
 
+    /// issue 364：目前在途 human 行數、開行 client 與最近一次 human TX 時刻（session 共用 gate）。
+    pub(crate) fn human_line_snapshot(&self) -> HumanLineSnapshot {
+        let human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        HumanLineSnapshot {
+            lines: human.human_lines,
+            client_id: human.human_line_client.clone(),
+            last_human_tx_mono: human.last_human_tx_mono,
+        }
+    }
+
+    /// 測試用（test-fakes）：目前在途 human 行數（issue 364）。
+    #[cfg(feature = "test-fakes")]
+    pub fn human_lines_open_for_test(&self) -> usize {
+        self.human_line_snapshot().lines
+    }
+
+    /// 測試用（test-fakes）：把在途 human 行歸零而不動 BC-22 的 pending_human（模擬 R3 歸零事件，
+    /// 讓既有 BC-22 測試在 agent 命令開始前保留 human TX 脈絡）。呼叫端須另送事件讓 actor 重新判定。
+    #[cfg(feature = "test-fakes")]
+    pub fn zero_human_lines_for_test(&self) {
+        self.clear_human_lines();
+    }
+
+    /// issue 364 R3：登入／READY 再確認成功、明示 recover、輸入上下文失效時所有在途 human 行歸零。
+    pub(crate) fn clear_human_lines(&self) {
+        let mut human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        clear_human_lines_locked(&mut human);
+    }
+
     #[cfg(feature = "test-fakes")]
     pub fn set_human_prompt_regex_for_test(&self, pattern: &str) {
         self.set_human_prompt_regex(pattern);
@@ -1121,6 +1197,8 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         human.active_rx = Some(Arc::downgrade(self));
         human.active_rx_epoch = Some(epoch);
+        // R3：連線世代變更時所有在途 human 行歸零。
+        clear_human_lines_locked(&mut human);
         if human.pending_human {
             let (boundary_epoch, boundary_offset) =
                 advance_pending_human_boundary(&mut human, epoch, 0);
@@ -3488,6 +3566,7 @@ impl RxShared {
             }
         }
         if !window_data.is_empty() {
+            settle_human_lines_locked(&mut human, &window, prompt_regex.as_deref(), epoch);
             settle_pending_human_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
         }
         drop(window);
@@ -3751,6 +3830,7 @@ impl RxShared {
         command_boundary_recorded: bool,
         writer_epoch: u64,
         human_payload: Option<(&[u8], bool, usize)>,
+        human_line: Option<HumanLineTx<'_>>,
         clock: &dyn Clock,
         submit: &mut dyn FnMut() -> SubmitStep,
     ) -> (SubmitStep, bool) {
@@ -3830,9 +3910,17 @@ impl RxShared {
                                 epoch,
                                 event_mono,
                             );
+                            if let Some(line) = human_line {
+                                note_human_line_bytes_locked(
+                                    &mut human,
+                                    line,
+                                    &payload[start..end],
+                                    (epoch, rx_offset),
+                                );
+                            }
                         }
                     }
-                    (Some((_, raw_input, _)), SubmitStep::Pending) => {
+                    (Some((payload, raw_input, offset)), SubmitStep::Pending) => {
                         let (epoch, rx_offset) = human_boundary
                             .expect("human submit 成功返回後應擷取 RX watermark");
                         record_human_tx_unknown_locked(
@@ -3842,6 +3930,16 @@ impl RxShared {
                             epoch,
                             event_mono,
                         );
+                        if let Some(line) = human_line {
+                            // 結果不明視同已接受（fail closed）：其餘 payload 的終止符全部計入。
+                            let start = offset.min(payload.len());
+                            note_human_line_bytes_locked(
+                                &mut human,
+                                line,
+                                &payload[start..],
+                                (epoch, rx_offset),
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -3853,7 +3951,13 @@ impl RxShared {
     }
 
     /// TX writer 完成後以確認的 human raw bytes 校正半行；結果不明時保持保守開啟。
-    pub(crate) fn finish_human_raw_tx(&self, payload: &[u8], confirmed: usize, unknown: bool) {
+    pub(crate) fn finish_human_raw_tx(
+        &self,
+        payload: &[u8],
+        confirmed: usize,
+        unknown: bool,
+        human_line: Option<HumanLineTx<'_>>,
+    ) {
         let mut human = self
             .actor_dispatch_gate
             .state
@@ -3861,6 +3965,19 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if unknown {
+            if let Some(line) = human_line {
+                // R1：寫入結果不明視同已接受（fail closed）；尚未計入的 payload 終止符全部計入。
+                let counted = human
+                    .human_line_job
+                    .filter(|job| job.op_id == line.op_id)
+                    .map_or(0, |job| job.counted)
+                    .min(payload.len());
+                let boundary = (
+                    human.human_tx_epoch.unwrap_or(window.watermark.0),
+                    human.last_human_tx_rx_offset,
+                );
+                note_human_line_bytes_locked(&mut human, line, &payload[counted..], boundary);
+            }
             human.human_raw_line_open = true;
         } else {
             let accepted = confirmed.min(payload.len());
@@ -5443,6 +5560,9 @@ fn advance_pending_human_boundary(
         .zip(human.pending_human_rx_offset);
     let candidate = (epoch, rx_offset);
     let latest = current.map_or(candidate, |current| current.max(candidate));
+    if current != Some(latest) {
+        human.pending_human_scan = None;
+    }
     human.pending_human_epoch = Some(latest.0);
     human.pending_human_rx_offset = Some(latest.1);
     latest
@@ -5458,6 +5578,7 @@ fn record_human_tx_locked(
 ) {
     human.human_tx_generation = human.human_tx_generation.saturating_add(1);
     human.pending_human = true;
+    human.last_human_tx_mono = Some(mono_ns);
     let (boundary_epoch, boundary_offset) =
         advance_pending_human_boundary(human, epoch, rx_offset);
     human.human_tx_epoch = Some(boundary_epoch);
@@ -5468,52 +5589,220 @@ fn record_human_tx_locked(
     push_human_state_event(human, mono_ns, HumanStateEventKind::TxRegistered);
 }
 
-fn has_prompt_after_offset(
+/// issue 364 R1：計算 human TX 位元組中的行終止符數（CR、LF 各算一條，相鄰 CR LF 只算一條）。
+fn count_line_terminators(bytes: &[u8], last_cr: &mut bool) -> usize {
+    let mut count = 0usize;
+    for byte in bytes {
+        match *byte {
+            b'\r' => {
+                count += 1;
+                *last_cr = true;
+            }
+            b'\n' => {
+                if !*last_cr {
+                    count += 1;
+                }
+                *last_cr = false;
+            }
+            _ => *last_cr = false,
+        }
+    }
+    count
+}
+
+/// issue 364 R1：記錄一段被 UART 接受（或結果不明）的 human TX 位元組；作業第一次被接受時沒有
+/// 在途行者，其終止符才開啟 human 行。
+fn note_human_line_bytes_locked(
+    human: &mut ActorDispatchGateState,
+    line: HumanLineTx<'_>,
+    bytes: &[u8],
+    boundary: (u64, u64),
+) {
+    if !line.opens_lines || bytes.is_empty() {
+        return;
+    }
+    let mut job = match human.human_line_job {
+        Some(job) if job.op_id == line.op_id => job,
+        _ => HumanLineJob {
+            op_id: line.op_id,
+            opens: human.human_lines == 0,
+            counted: 0,
+            last_cr: false,
+        },
+    };
+    if job.opens {
+        let opened = count_line_terminators(bytes, &mut job.last_cr);
+        if opened > 0 {
+            if human.human_lines == 0 {
+                human.human_line_boundary = Some(boundary);
+                human.human_line_scan = None;
+                human.human_line_adopted.clear();
+                human.human_line_client = line.client_id.map(str::to_string);
+            }
+            human.human_lines = human.human_lines.saturating_add(opened);
+        }
+    }
+    job.counted = job.counted.saturating_add(bytes.len());
+    human.human_line_job = Some(job);
+}
+
+fn clear_human_lines_locked(human: &mut ActorDispatchGateState) {
+    human.human_lines = 0;
+    human.human_line_boundary = None;
+    human.human_line_scan = None;
+    human.human_line_adopted.clear();
+    human.human_line_client = None;
+    human.human_line_job = None;
+}
+
+/// issue 364 R2：一次 prompt 候選掃描的結果。
+struct PromptCandidateScan {
+    /// 本次新採用的候選所在段的起點偏移（依序）。
+    adopted: Vec<u64>,
+    /// 是否有被暫緩的中間候選（其後仍有未完成的尾行）。
+    held: bool,
+    /// 沒有暫緩候選時，最後一個已結算候選（本次採用，或先前已採用而跳過）的結束偏移。
+    settled_end: Option<u64>,
+    /// 新的續掃起點：已確認不含候選的完整段終點，不越過被暫緩的中間候選。
+    resume: Option<u64>,
+}
+
+/// issue 364 R2／G-11：自絕對字元偏移 `from` 起依序找出 prompt 候選（最多採用 `limit` 個）。
+///
+/// 邊界之後的 RX 依換行切段：完整段以批 0 分類器的中間候選判定（整行即 prompt，或 prompt 後同一行黏著
+/// log），且只在其後只有完整行（RX 後綴以完整行結尾）時採用，候選結束於該段換行之後；最後的未完段以尾端
+/// 候選判定，候選結束於視窗末端。邊界所在的第一段只在
+/// 邊界位於行首、或同一行邊界之前的內容本身就是 prompt 候選（在閒置 prompt 上送出、板端未另起新行）時才
+/// 採候選；行首已被修剪而無法證明時不採。`resume` 為先前已確認不含候選的完整段終點，可跳過重掃。
+/// `adopted_before` 為先前已採用、但前方仍有暫緩候選而尚未越過的候選所在行首；重掃到這些段時跳過，不再採用。
+fn scan_prompt_candidates(
     window: &RxWindow,
-    epoch: u64,
-    rx_offset: u64,
+    from: u64,
+    resume: Option<u64>,
+    adopted_before: &[u64],
     prompt: &PyRegex,
-) -> bool {
+    limit: usize,
+) -> PromptCandidateScan {
+    let mut scan = PromptCandidateScan {
+        adopted: Vec::new(),
+        held: false,
+        settled_end: None,
+        resume,
+    };
     let end_offset = window
         .trimmed
         .saturating_add(window.text.chars().count() as u64);
-    if window.watermark.0 != epoch || rx_offset > end_offset {
-        return false;
+    let start = resume
+        .filter(|resume| *resume > from)
+        .unwrap_or(from)
+        .max(window.trimmed);
+    if limit == 0 || start > end_offset {
+        return scan;
     }
-    let (cleaned, sources) = clean_text_with_source_ranges(&window.text);
-    let cleaned_chars = cleaned.chars().collect::<Vec<_>>();
-    let Some(line_start) = cleaned_chars
-        .iter()
-        .rposition(|ch| *ch == '\n')
-        .map(|index| index + 1)
-        .or_else(|| (!cleaned_chars.is_empty()).then_some(0))
-    else {
-        return false;
-    };
-    let line_start_absolute = if line_start == 0 {
-        if window.trimmed > 0 {
-            // 修剪後無法證明目前最後一行的真正行首仍在窗口內。
-            return false;
-        }
-        window.trimmed
-    } else {
-        let newline_source_end = sources[line_start - 1].end;
-        window
-            .trimmed
-            .saturating_add(window.text[..newline_source_end].chars().count() as u64)
-    };
-    if line_start_absolute < rx_offset {
-        return false;
-    }
-
-    let line_start_byte = cleaned
+    let relative = (start - window.trimmed) as usize;
+    let byte = window
+        .text
         .char_indices()
-        .nth(line_start)
-        .map_or(cleaned.len(), |(byte, _)| byte);
-    let tail = &cleaned[line_start_byte..];
-    prompt
-        .search(tail)
-        .is_some_and(|matched| matched.start == 0 && matched.end == tail.chars().count())
+        .nth(relative)
+        .map_or(window.text.len(), |(byte, _)| byte);
+    let first_eligible = if start != from {
+        // 續掃起點（resume）一定是完整段之後的行首，即使視窗剛好修剪到這裡（相對偏移 0）也可證明；
+        // 只有被修剪強迫跳到視窗開頭（起點不是 resume）時，才不是可證明的行首。
+        resume == Some(start) || relative > 0 || window.trimmed == 0
+    } else {
+        let before = &window.text[..byte];
+        match before.rfind('\n') {
+            Some(newline) if newline + 1 == before.len() => true,
+            Some(newline) => crate::command_completion::human_line_prompt_candidate(
+                &before[newline + 1..],
+                prompt,
+            ),
+            None if window.trimmed > 0 => false,
+            None if before.is_empty() => true,
+            None => crate::command_completion::human_line_prompt_candidate(before, prompt),
+        }
+    };
+    // R2：中間候選只在「prompt 後只有完整行」時成立，等同批 0 分類器只在 RX 以完整行結尾時才找中間候選。
+    // 逐段分類時每個完整段本身都以換行結尾，故另以整段 RX 後綴判斷：後綴仍有未完成的尾行時，完整段的中間
+    // 候選暫不採用（`held`），續掃起點也不越過它，等尾行補完的那次 RX 發布再重判；尾端候選照常判定。
+    // 暫緩候選之後先被採用的尾端候選，由呼叫端記進 `adopted_before`：結案邊界不因它越過前方的暫緩候選，
+    // 它補成完整行後重掃時也不再算一次（同一個候選不得結掉兩條）。
+    let rx_complete = crate::command_completion::human_line_rx_complete(&window.text[byte..]);
+    let mut position = start;
+    for (index, segment) in window.text[byte..].split_inclusive('\n').enumerate() {
+        let segment_start = position;
+        let segment_end = position.saturating_add(segment.chars().count() as u64);
+        let complete = segment.ends_with('\n');
+        if adopted_before.contains(&segment_start) {
+            if !scan.held {
+                scan.settled_end = Some(segment_end);
+            }
+        } else if (index > 0 || first_eligible)
+            && crate::command_completion::human_line_prompt_candidate(segment, prompt)
+        {
+            if complete && !rx_complete {
+                scan.held = true;
+            } else {
+                scan.adopted.push(segment_start);
+                if !scan.held {
+                    scan.settled_end = Some(segment_end);
+                }
+                if scan.adopted.len() >= limit {
+                    scan.resume = complete.then_some(segment_end);
+                    return scan;
+                }
+            }
+        }
+        if complete && !scan.held {
+            scan.resume = Some(segment_end);
+        }
+        position = segment_end;
+    }
+    scan
+}
+
+/// issue 364 R2：RX 發布時依序以 prompt 候選關閉在途 human 行；同一候選不重複關閉。
+fn settle_human_lines_locked(
+    human: &mut ActorDispatchGateState,
+    window: &RxWindow,
+    prompt: Option<&PyRegex>,
+    epoch: u64,
+) {
+    if human.human_lines == 0 {
+        return;
+    }
+    let (Some((boundary_epoch, boundary)), Some(prompt)) = (human.human_line_boundary, prompt)
+    else {
+        return;
+    };
+    if boundary_epoch != epoch || window.watermark.0 != epoch {
+        return;
+    }
+    let scan = scan_prompt_candidates(
+        window,
+        boundary,
+        human.human_line_scan,
+        &human.human_line_adopted,
+        prompt,
+        human.human_lines,
+    );
+    human.human_lines = human.human_lines.saturating_sub(scan.adopted.len());
+    if human.human_lines == 0 {
+        human.human_line_boundary = None;
+        human.human_line_scan = None;
+        human.human_line_adopted.clear();
+        human.human_line_client = None;
+    } else if scan.held {
+        // 前方仍有被暫緩的中間候選：邊界不動、續掃起點停在它之前，記下其後已採用的候選以免重掃時重算。
+        human.human_line_scan = scan.resume;
+        human.human_line_adopted.extend(scan.adopted);
+    } else if let Some(settled) = scan.settled_end {
+        human.human_line_boundary = Some((boundary_epoch, settled));
+        human.human_line_scan = None;
+        human.human_line_adopted.clear();
+    } else {
+        human.human_line_scan = scan.resume;
+    }
 }
 
 fn settle_pending_human_locked(
@@ -5532,16 +5821,23 @@ fn settle_pending_human_locked(
     let Some(rx_offset) = human.pending_human_rx_offset else {
         return false;
     };
-    if boundary_epoch != epoch
-        || !prompt.is_some_and(|prompt| {
-            has_prompt_after_offset(window, boundary_epoch, rx_offset, prompt)
-        })
-    {
+    let Some(prompt) = prompt else {
+        return false;
+    };
+    if boundary_epoch != epoch || window.watermark.0 != boundary_epoch {
+        return false;
+    }
+    // G-11：與 human 行結案（R2）同一個 prompt 候選分類器、同一個 RX 發布時點。
+    // 只需一個候選即結清（limit=1），不必記錄已採用的候選。
+    let scan = scan_prompt_candidates(window, rx_offset, human.pending_human_scan, &[], prompt, 1);
+    if scan.adopted.is_empty() {
+        human.pending_human_scan = scan.resume;
         return false;
     }
     human.pending_human = false;
     human.pending_human_epoch = None;
     human.pending_human_rx_offset = None;
+    human.pending_human_scan = None;
     push_human_state_event(human, mono_ns, HumanStateEventKind::PromptSettled);
     true
 }
@@ -5555,6 +5851,7 @@ fn record_human_tx_unknown_locked(
 ) {
     human.human_tx_generation = human.human_tx_generation.saturating_add(1);
     human.pending_human = true;
+    human.last_human_tx_mono = Some(mono_ns);
     let (boundary_epoch, boundary_offset) =
         advance_pending_human_boundary(human, epoch, rx_offset);
     human.human_tx_epoch = Some(boundary_epoch);
@@ -5592,6 +5889,14 @@ fn push_human_state_event(
             pending_human: human.pending_human,
         },
     });
+}
+
+/// issue 364：human 行狀態快照（actor 判斷閘門用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HumanLineSnapshot {
+    pub(crate) lines: usize,
+    pub(crate) client_id: Option<String>,
+    pub(crate) last_human_tx_mono: Option<Mono>,
 }
 
 /// reader thread 的依賴（Task 10 Produces）。
@@ -7464,5 +7769,53 @@ mod issue311_window_tests {
         assert_eq!(window.human_rx_newlines_pending, 0);
         assert_eq!(window.human_window_deadline, None);
         assert!(window.human_prompt_candidate.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod issue364_resume_scan_tests {
+    //! issue 364 R2：續掃起點（`resume`）是先前已確認的完整段終點，本身就是可證明的行首。
+    //! 視窗剛好修剪到 `resume`（相對偏移 0）時，該行的 prompt 候選仍須採用；只有被修剪強迫跳到
+    //! 視窗開頭（起點不是 `resume`）時，才因無法證明行首而不採。
+    use super::{scan_prompt_candidates, RxWindow};
+    use sw_proto::pyre::{compile, PyFlags};
+
+    fn window(trimmed: u64, text: &str) -> RxWindow {
+        RxWindow {
+            text: text.to_owned(),
+            trimmed,
+            ..RxWindow::default()
+        }
+    }
+
+    #[test]
+    fn i364_resume_at_trimmed_window_start_is_a_proven_line_start() {
+        let prompt = compile("(?m)^root@t:/# ", PyFlags(0)).expect("shell prompt regex");
+        // 視窗修剪到偏移 10，恰好等於續掃起點：prompt 位於已證明的行首，必須採用。
+        let scan = scan_prompt_candidates(&window(10, "root@t:/# "), 4, Some(10), &[], &prompt, 1);
+        assert_eq!(scan.adopted, vec![10], "resume 恰為視窗開頭時，該行 prompt 仍須採用");
+    }
+
+    #[test]
+    fn i364_trim_forced_window_start_is_not_a_proven_line_start() {
+        let prompt = compile("(?m)^root@t:/# ", PyFlags(0)).expect("shell prompt regex");
+        // 修剪越過續掃起點（12 > 10）：起點被強迫跳到視窗開頭，無法證明行首，不採。
+        let scan = scan_prompt_candidates(&window(12, "root@t:/# "), 4, Some(10), &[], &prompt, 1);
+        assert!(scan.adopted.is_empty(), "修剪強迫的視窗開頭不得當成行首");
+    }
+
+    #[test]
+    fn i364_resume_inside_window_stays_eligible() {
+        let prompt = compile("(?m)^root@t:/# ", PyFlags(0)).expect("shell prompt regex");
+        // 續掃起點在視窗內部（相對偏移 > 0）：照舊採用。
+        let scan = scan_prompt_candidates(
+            &window(6, "abcd\nroot@t:/# "),
+            4,
+            Some(11),
+            &[],
+            &prompt,
+            1,
+        );
+        assert_eq!(scan.adopted, vec![11]);
     }
 }

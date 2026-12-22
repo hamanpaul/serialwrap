@@ -628,6 +628,15 @@ impl WalWriter {
         self.seq.load(Ordering::Acquire)
     }
 
+    /// 過去的單調時刻 `mono` 對應的 wall 時間（與 `wall_ts` 同格式），以本 writer 的時鐘換算：目前 wall 時間減去
+    /// 目前單調時刻與 `mono` 的差；`mono` 晚於現在時取現在。供事後處理的事件記錄其實際發生時刻
+    /// （issue 364 R6：閘門等待到期的 `done_at` 為到期時刻，不是計時器實際被處理的當下）。
+    pub fn wall_iso_at_mono(&self, mono: u64) -> String {
+        let elapsed_us = self.clock.mono_ns().saturating_sub(mono) / 1_000;
+        let elapsed_us = i64::try_from(elapsed_us).unwrap_or(i64::MAX);
+        iso_utc_now(self.clock.wall_unix_us().saturating_sub(elapsed_us))
+    }
+
     /// 不持有 WAL 主鎖，依快照與檔案系統現況回傳健康狀態。
     pub fn health(&self) -> WalHealth {
         let mut health = self

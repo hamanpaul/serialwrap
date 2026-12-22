@@ -545,6 +545,15 @@ fn i294_rpc_human_prompt_before_agent_echo_does_not_complete() {
         observed_tx.extend(dev.take_tx());
         observed_tx.windows(b"echo HUMAN\n".len()).any(|w| w == b"echo HUMAN\n")
     });
+    // issue 364（BC-27）R13 調整：raw owner 的 human 行在途時，依 R5 agent 命令會留在佇列等 human 的 prompt
+    // 候選。本測試驗的是 human TX 先於 agent TX 時舊 prompt 不得提前完成 agent 命令（BC-22），故在提交前把
+    // 在途 human 行歸零（等同 R3 的歸零事件；不動 pending_human、RX 與 TX），其餘斷言不變。
+    {
+        let sid = r.mgr.resolve("COM0").expect("COM0 已建立");
+        let (rx, _data, _probe, _epoch) = r.mgr.actor_snapshot_for_test(&sid).expect("COM0 有 actor");
+        assert!(rx.human_lines_open_for_test() > 0, "human 行應已開啟（R1）");
+        rx.zero_human_lines_for_test();
+    }
 
     let submitted = r.call(
         "command.submit",

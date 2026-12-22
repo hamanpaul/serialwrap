@@ -760,6 +760,27 @@
             "null"
           ]
         },
+        "detail": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reason"
+          ],
+          "properties": {
+            "reason": {
+              "type": "string",
+              "x-note": "拒絕／到期原因；issue 364（BC-27）人機仲裁閘門到期為 human_line_in_flight"
+            },
+            "idle_s": {
+              "type": "number",
+              "x-unit": "s"
+            },
+            "recommended_action": {
+              "type": "string"
+            }
+          },
+          "x-note": "選填；只在命令以帶原因的錯誤結束時出現（issue 364 R6：human 行在途等待到期 → status=error、error_code=SESSION_BUSY、started_at=null、detail.reason=human_line_in_flight）"
+        },
         "source_class": {
           "type": "string",
           "enum": [
@@ -8267,6 +8288,94 @@
               "recovery_mode",
               "command_capable"
             ]
+          },
+          {
+            "type": "object",
+            "x-branch": "HUMAN_LINE_IN_FLIGHT",
+            "x-order": [
+              "ok",
+              "classification",
+              "session",
+              "recommended_action",
+              "interactive_owner",
+              "human_attached",
+              "human_active",
+              "recovery_mode",
+              "command_capable",
+              "error_code",
+              "detail"
+            ],
+            "properties": {
+              "ok": {
+                "type": "boolean",
+                "const": false
+              },
+              "classification": {
+                "type": "string",
+                "const": "SESSION_BUSY",
+                "x-note": "issue 364（BC-27）R7：human 行在途時的被動忙碌；未執行 probe"
+              },
+              "session": {
+                "$ref": "#/$defs/SessionPublic"
+              },
+              "recommended_action": {
+                "type": "string",
+                "const": "wait"
+              },
+              "interactive_owner": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "x-note": "lease 擁有者（human:<client>／agent 等）；無 lease 為 null"
+              },
+              "human_attached": {
+                "type": "boolean",
+                "x-updated-by": "請求當下由 lease.owner 是否以 human: 開頭判定"
+              },
+              "human_active": {
+                "type": "boolean",
+                "x-unit": "s（判定窗 HUMAN_ACTIVE_WINDOW_S=60.0）",
+                "x-updated-by": "請求當下由 bridge.last_human_input_at 與 time.monotonic() 判定"
+              },
+              "recovery_mode": {
+                "type": "boolean"
+              },
+              "command_capable": {
+                "type": "boolean",
+                "x-note": "由 Rust service 在所有分支最外層追加"
+              },
+              "error_code": {
+                "type": "string",
+                "const": "SESSION_BUSY"
+              },
+              "detail": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "const": "human_line_in_flight"
+                  }
+                }
+              }
+            },
+            "required": [
+              "ok",
+              "classification",
+              "session",
+              "recommended_action",
+              "interactive_owner",
+              "human_attached",
+              "human_active",
+              "recovery_mode",
+              "command_capable",
+              "error_code",
+              "detail"
+            ]
           }
         ],
         "x-rust-note": "Rust 0.5.1 執行 probe 的分支另回 probe_evidence；busy 分支與 Python 0.4.x wire 分支保持各自語意"
@@ -8317,7 +8426,8 @@
       },
       "x-rust-behavior": {
         "busy": "SESSION_BUSY 與 SESSION_INTERACTIVE_BUSY 是 Rust-only 被動回應：recommended_action=wait，不附 probe_ok／probe_evidence，不送 probe TX、不 suspend human、不更新 last_probe_at、不 confirm_ready。前景 busy 包含有效 queue、login／Recover、agent lease、另一個 probe 與進行中的 background capture。",
-        "executed_probe": "Rust 以 POSIX shell 框架執行 configured ready_probe，成功後才由 printf 輸出不在 TX 中的 nonce 標記。只有完整 TX、execution_marker、probe_rc_zero、prompt_after_marker 與仍有效的 op／epoch／證據世代全成立時才 probe_ok 並 confirm_ready；執行過 probe 的回應必帶四項 probe_evidence。Python 0.4.x nonce probe 分支與 last_probe_at／confirm 規則維持既有基線。"
+        "executed_probe": "Rust 以 POSIX shell 框架執行 configured ready_probe，成功後才由 printf 輸出不在 TX 中的 nonce 標記。只有完整 TX、execution_marker、probe_rc_zero、prompt_after_marker 與仍有效的 op／epoch／證據世代全成立時才 probe_ok 並 confirm_ready；執行過 probe 的回應必帶四項 probe_evidence。Python 0.4.x nonce probe 分支與 last_probe_at／confirm 規則維持既有基線。",
+        "human_line_in_flight": "issue 364（BC-27）R7：human 行在途時立即回 ok=false、error_code=SESSION_BUSY、classification=SESSION_BUSY、recommended_action=wait、detail.reason=human_line_in_flight；沿用 busy 的被動形狀（零 probe TX、不 suspend human、不更新 last_probe_at），不寫 command_human_arbitration META。"
       }
     },
     "session.unpin": {

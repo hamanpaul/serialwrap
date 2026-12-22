@@ -13,7 +13,7 @@ use crossbeam_channel::Sender;
 #[cfg(feature = "test-fakes")]
 use crossbeam_channel::{bounded, Receiver};
 #[cfg(feature = "test-fakes")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use sw_pal::traits::Clock;
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::PyDict;
@@ -52,6 +52,8 @@ pub struct ActorHandle {
 pub struct ActorLatencyProbe {
     inner: std::sync::Mutex<ProbeInner>,
     human_tx_completed_handled: AtomicU64,
+    /// issue 364（唯讀觀察）：actor 計時器清單中目前排定的 `HumanGateExpiry` 筆數。
+    human_gate_timers_scheduled: AtomicUsize,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -158,6 +160,14 @@ impl ActorLatencyProbe {
     /// 測試用：actor 完成處理的 `HumanTxCompleted` 數，包含該事件產生效果的執行。
     pub fn human_tx_completed_handled(&self) -> u64 {
         self.human_tx_completed_handled.load(Ordering::Acquire)
+    }
+
+    /// 測試用（issue 364，唯讀）：actor 計時器清單中排定的 `HumanGateExpiry` 筆數。
+    ///
+    /// 於 actor 迴圈每一輪開頭（取下一筆事件之前）更新；呼叫端先完成兩次同步請求，即可讀到第一次請求處理後的值。
+    /// 已分派的次數見 `entries("HumanGateExpiry")`。
+    pub fn human_gate_timers_scheduled(&self) -> usize {
+        self.human_gate_timers_scheduled.load(Ordering::Acquire)
     }
 
     /// 指定標籤的紀錄（`Release`、`CancelQueued`、`LeaseExpiry`、`Shutdown`、`WorkerStopped`、`Request`、`Timer`、`Tick`、`Control`）。
@@ -294,6 +304,7 @@ fn probe_pause_label(item: &MailboxItem) -> Option<&'static str> {
 fn timer_label(ev: &TimerEvent) -> &'static str {
     match ev {
         TimerEvent::LeaseExpiry { .. } => "LeaseExpiry",
+        TimerEvent::HumanGateExpiry { .. } => "HumanGateExpiry",
         _ => "Timer",
     }
 }
@@ -608,6 +619,14 @@ pub fn try_spawn_actor_with_reaper(
 
             loop {
                 let now = clock.mono_ns();
+                #[cfg(feature = "test-fakes")]
+                thread_probe.human_gate_timers_scheduled.store(
+                    timers
+                        .iter()
+                        .filter(|(_, ev)| matches!(ev, TimerEvent::HumanGateExpiry { .. }))
+                        .count(),
+                    Ordering::Release,
+                );
 
                 // 立即回饋佇列最高優先級處理
                 if let Some(event) = immediate_feedback.pop_front() {
@@ -1009,7 +1028,8 @@ fn dispatch(
                 | ControlEvent::Timer(
                     TimerEvent::BootQuietExpired { .. }
                     | TimerEvent::LeaseExpiry { .. }
-                    | TimerEvent::ForceRecoverPoll { .. },
+                    | TimerEvent::ForceRecoverPoll { .. }
+                    | TimerEvent::HumanGateExpiry { .. },
                 ),
             ) => false,
             #[cfg(feature = "test-fakes")]
@@ -1079,6 +1099,14 @@ fn dispatch(
             timers.push((at, ev));
         } else {
             exec.execute_with_feedback(effect, control, safety, feedback);
+        }
+    }
+    // issue 364 R9（審查 F03）：人機仲裁閘門的到期計時以 core 目前應排定的時刻取代清單中既有的
+    // `HumanGateExpiry`；期限延後不累積舊計時，最後一筆等待結束（取消、開閘、到期、世代改變、recover、停機）時撤銷。
+    if let Some(desired) = core.take_human_gate_timer_update() {
+        timers.retain(|(_, ev)| !matches!(ev, TimerEvent::HumanGateExpiry { .. }));
+        if let Some(at) = desired {
+            timers.push((at, TimerEvent::HumanGateExpiry { at }));
         }
     }
     #[cfg(feature = "test-fakes")]

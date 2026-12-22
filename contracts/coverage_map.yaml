@@ -944,6 +944,45 @@ entries:
     - cargo:sw-core::i356_login_wait_cleaned::i356_raw_only_pattern_still_matches
     - cargo:sw-core::login_fsm_full::every_python_scenario_produces_identical_tx_and_result
     owner_phase: P7
+  bc:BC-27:
+    nodeids:
+    - cargo:sw-core::i364_gate::i364_adopted_tail_not_recounted_after_held_candidate_settles
+    - cargo:sw-core::i364_gate::i364_agent_waits_for_human_prompt
+    - cargo:sw-core::i364_gate::i364_background_and_expect_reboot_gated
+    - cargo:sw-core::i364_gate::i364_cancel_while_gated_zero_tx
+    - cargo:sw-core::i364_gate::i364_completion_regex_command_gated
+    - cargo:sw-core::i364_gate::i364_detach_while_gated_closes_human_line
+    - cargo:sw-core::i364_gate::i364_file_transfer_busy_while_human_line
+    - cargo:sw-core::i364_gate::i364_followup_terminator_does_not_add_line
+    - cargo:sw-core::i364_gate::i364_gate_expiry_session_busy
+    - cargo:sw-core::i364_gate::i364_gate_ignores_prompt_before_incomplete_tail
+    - cargo:sw-core::i364_gate::i364_gate_timer_ignores_rx_log
+    - cargo:sw-core::i364_gate::i364_gate_timer_lifecycle
+    - cargo:sw-core::i364_gate::i364_gate_timer_resets_on_human_tx
+    - cargo:sw-core::i364_gate::i364_gate_total_cap_cmax
+    - cargo:sw-core::i364_gate::i364_gate_wait_excluded_from_exec_timeout
+    - cargo:sw-core::i364_gate::i364_held_middle_candidate_survives_tail_adoption
+    - cargo:sw-core::i364_gate::i364_human_cat_prompt_like_line_opens_gate_early
+    - cargo:sw-core::i364_gate::i364_human_input_not_deferred_while_agent_waits
+    - cargo:sw-core::i364_gate::i364_human_prompt_alone_then_log
+    - cargo:sw-core::i364_gate::i364_human_prompt_cannot_complete_agent
+    - cargo:sw-core::i364_gate::i364_human_prompt_glued_with_log_opens_gate
+    - cargo:sw-core::i364_gate::i364_interactive_open_busy_while_human_line
+    - cargo:sw-core::i364_gate::i364_line_console_line_not_double_gated
+    - cargo:sw-core::i364_gate::i364_multiline_paste_counts_lines
+    - cargo:sw-core::i364_gate::i364_passthrough_not_gated
+    - cargo:sw-core::i364_gate::i364_pending_human_not_settled_by_prompt_before_incomplete_tail
+    - cargo:sw-core::i364_gate::i364_pending_human_settles_on_glued_prompt
+    - cargo:sw-core::i364_gate::i364_priority_reselect_after_gate_opens
+    - cargo:sw-core::i364_gate::i364_recover_closes_human_line
+    - cargo:sw-core::i364_gate::i364_replay_line_opens_gate
+    - cargo:sw-core::i364_gate::i364_replay_parked_commands_stay_gated_in_order
+    - cargo:sw-core::i364_gate::i364_self_test_while_human_line
+    - cargo:sw-core::i364_gate::i364_split_candidate_closes_single_line
+    - cargo:sw-core::i364_gate::i364_unknown_tx_outcome_fail_closed
+    - cargo:sw-daemon::i364_gate_rpc::i364_expiry_done_at_is_deadline
+    - cargo:sw-daemon::i364_gate_rpc::i364_rpc_shapes_match_schema
+    owner_phase: P7
   bc:BC-29:
     nodeids:
     - cargo:sw-cli::retired_manifest::doctor_retired_manifest_checks
@@ -3593,6 +3632,7 @@ l1_only_approvals:
   "bc:BC-24": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-24 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-25": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-25 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-26": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-26 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-27": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-27 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-29": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-29 的 L1 必要節點只有 Rust Cargo；contract-blackbox 的 test_doctor_ab_version_pairing_in_bundle 以 SERIALWRAP_CLI_EXE 指向退役 artifact 時另驗 Rust 側期望值（凍結的 Python 基線不接受退役 manifest），不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

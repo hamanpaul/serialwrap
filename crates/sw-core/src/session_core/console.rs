@@ -492,6 +492,8 @@ impl SessionCore {
     }
 
     pub(super) fn invalidate_input(&mut self, reason: InvalidateReason, fx: &mut Vec<Effect>) {
+        // issue 364 R3：與 BC-02 DeferredBuffer 失效同一事件，所有在途 human 行歸零。
+        self.clear_human_lines();
         self.report_pending_input_rejections(reason, fx);
         self.generations.input_epoch = self.generations.input_epoch.saturating_add(1);
         let epoch = self.generations.input_epoch;
