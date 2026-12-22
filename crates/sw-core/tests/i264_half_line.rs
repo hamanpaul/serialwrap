@@ -1935,3 +1935,42 @@ fn i264_old_epoch_key_report_does_not_close_new_gate() {
 fn i264_old_epoch_enter_report_does_not_open_human_line() {
     assert_old_report_precedes_new_connection(b"ls\r");
 }
+
+/// HL39：TxWriter 回報 human raw 與 agent 命令的寫入結果時，帶的是送出當下的連線世代。正式路徑到不了這個交錯（見
+/// HL37），所以在接受與回報之間以 `next_epoch` 直接把閘門推到下一個世代。
+///
+/// 不含 interactive_send：這個測試台只能以新的 human 位元組開出新半行，舊回報會先被 human 位元組次序的檢查擋下，分辨
+/// 不出世代；由 `uart_bridge` 的單元測試 E3 涵蓋。
+#[test]
+fn i264_writer_reports_carry_sending_epoch() {
+    use sw_pal::fakes::FakeWriteStep;
+    use sw_pal::PalError;
+    for keys in [&b"e"[..], b"ls\r"] {
+        let what = String::from_utf8_lossy(keys).into_owned();
+        let g = gate_rig();
+        let h = &g.h;
+        h.dev
+            .script_write(vec![FakeWriteStep::UnknownPause { confirmed: 0, error: PalError::cancelled() }]);
+        g.console.push_input(keys);
+        assert!(h.dev.wait_paused(Duration::from_secs(5)), "{what:?}：TX 未停在回報之前");
+        next_epoch(h);
+        h.dev.release_pause();
+        h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
+        assert_eq!(h.rx.human_lines_open_for_test(), 0, "{what:?}：不得在新世代開 human 行");
+        assert!(!h.rx.human_tx_state().raw_line_open, "{what:?}：不得在新世代開半行");
+    }
+
+    let g = gate_rig();
+    let h = &g.h;
+    let command = b"printf X\n";
+    let held = hold_next_tx(h, HoldPoint::WriterNotReturned, command.len());
+    let id = submit(h, "printf X");
+    held.wait_accepted();
+    next_epoch(h);
+    // 新世代開始之後 human 又打了半行。
+    h.rx.record_human_tx_for_test(b"x", &*h.clock);
+    held.release();
+    // WAL 的 TX 列在回報之後才寫。
+    wait_agent_tx(h, &id);
+    assert!(h.rx.human_tx_state().raw_line_open, "舊命令的換行不得清掉新世代的半行");
+}
