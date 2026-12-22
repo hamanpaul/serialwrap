@@ -7891,3 +7891,82 @@ fn wp510r_r6_p8_add3ca0_1_complete_stalled_release_on_released_is_idempotent() {
     assert_eq!(public["released_at"], released_at);
     assert_eq!(public["drain_stalled"], PyValue::Bool(false));
 }
+
+// ---- device attach 成功後立即清除 last_error（Python `attach_device` 於設 ATTACHING 時清除）----
+
+fn release_then_deferred_attach(h: &mut CoreHarness) -> crossbeam_channel::Receiver<Result<PyDict, sw_proto::pycompat::PyErr>> {
+    h.to_ready();
+    let (_release_rx, _) = h.rpc_deferred(release());
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).feed();
+    let (attach_rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+    attach_rx
+}
+
+fn assert_attach_reply_and_attaching_cleared(h: &mut CoreHarness, attach_rx: &crossbeam_channel::Receiver<Result<PyDict, sw_proto::pycompat::PyErr>>) {
+    h.bridge_ok();
+    let response = attach_rx.try_recv().unwrap().unwrap();
+    let PyValue::Dict(session) = &response["session"] else {
+        panic!("device.attach 應帶 session");
+    };
+    assert_eq!(session["state"], PyValue::from("ATTACHING"));
+    assert_eq!(session["last_error"], PyValue::Null, "回應內 last_error");
+    assert_eq!(session["last_error_detail"], PyValue::Null);
+    let listed = h.public();
+    assert_eq!(listed["state"], PyValue::from("ATTACHING"));
+    assert_eq!(listed["last_error"], PyValue::Null, "ATTACHING 期間");
+    assert_eq!(listed["last_error_detail"], PyValue::Null);
+}
+
+#[test]
+fn attach_clears_released_last_error_before_reply() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    let attach_rx = release_then_deferred_attach(&mut h);
+    assert_eq!(h.public()["last_error"], PyValue::from("RELEASED"));
+    assert_attach_reply_and_attaching_cleared(&mut h, &attach_rx);
+    let (epoch, fsm_gen) = (h.epoch(), h.core.generations().fsm_gen);
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    });
+    assert_eq!(h.public()["state"], PyValue::from("READY"));
+    assert_eq!(h.public()["last_error"], PyValue::Null);
+}
+
+#[test]
+fn attach_clears_other_last_error_before_reply() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let (_release_rx, _) = h.rpc_deferred(release());
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).feed();
+    h.core.set_last_error_for_test(Some("LOGIN_REQUIRED"), Some("keep-me"));
+    assert_eq!(h.public()["last_error"], PyValue::from("LOGIN_REQUIRED"));
+    let (attach_rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+    assert_attach_reply_and_attaching_cleared(&mut h, &attach_rx);
+}
+
+#[test]
+fn attach_failure_keeps_last_error_behaviour() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    let attach_rx = release_then_deferred_attach(&mut h);
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::NotFound),
+    });
+    session_error(&attach_rx.try_recv().unwrap().unwrap(), "DEVICE_NOT_PRESENT");
+    assert_eq!(h.public()["state"], PyValue::from("RELEASED"));
+    assert_eq!(h.public()["last_error"], PyValue::from("RELEASED"));
+
+    let mut other = CoreHarness::new(SHELL_PROFILE);
+    let attach_rx = release_then_deferred_attach(&mut other);
+    other.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::Other(PalError::io(5, "open failed"))),
+    });
+    assert_eq!(attach_rx.try_recv().unwrap().unwrap()["ok"], PyValue::Bool(true));
+    assert_eq!(other.public()["state"], PyValue::from("DETACHED"));
+    assert_eq!(other.public()["last_error"], PyValue::from("ATTACH_FAILED:OSError"));
+}

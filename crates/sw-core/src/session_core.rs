@@ -3028,6 +3028,8 @@ impl SessionCore {
                     self.pending_release = None;
                     self.pending_attach = None;
                     // Python `attach_device` 於 `:3599` 設 ATTACHING，setter 寫入當下時間（`:617-620`）後才產生回應（`:3602`）。
+                    // Python 同處清除 last_error（契約：RELEASED 由 device.attach 清除），須早於回應。
+                    self.set_last_error(None, None);
                     self.set_state(SessionState::Attaching, now);
                     let mut effects = self.adopt_opened_bridge(opened, now);
                     let reply = Effect::Reply(reply, Ok(self.ok_session(now)));
