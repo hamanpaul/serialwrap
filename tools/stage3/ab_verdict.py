@@ -1685,6 +1685,8 @@ def assemble_exit(
             problem(f"external evidence for non-EXTERNAL case: {key}")
 
     valid_segments: list[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = []
+    # 地點缺漏或不合法的段：不得解決任何列，但它的比較輸出若核實了 B 側產品 FAIL，仍計入出口（真 FAIL 不降級）。
+    unlocated_segments: list[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = []
     if not segments:
         problem("no segments")
     seen_locations: set[str] = set()
@@ -1696,6 +1698,7 @@ def assemble_exit(
             continue
         if not isinstance(location, str) or location not in _disposition.ENGINE_LOCATIONS:
             problem(f"segment[{index}] execution location invalid: {location!r}")
+            unlocated_segments.append((f"segment[{index}]", segment, diff))
             continue
         if location in seen_locations:
             problem(f"duplicate segment for location {location}")
@@ -1747,29 +1750,40 @@ def assemble_exit(
     # 各段單獨的判表（不屬本段的清單由組合處理，不再讓單段守門介入）。
     # 逐列的 FAIL 只採該段 combine 用的同一組已核實 B 側產品失敗（collect_product_failures），
     # 不從逐案 verdict 字串另造 FAIL：未核實的 FAIL 留給該段的 INFRA，A 側 FAIL 是基線無效（STAGE3-dab2638-2）。
-    segment_verdicts: list[tuple[str, str, str | None, list[str]]] = []
-    verified_b: dict[str, set[str]] = {}
-    for location, segment, diff in valid_segments:
+    segment_verdicts: list[tuple[str | None, str, str | None, list[str]]] = []
+    verified_b: set[str] = set()
+
+    def judge(label: str, segment: Mapping[str, Any], diff: Mapping[str, Any]) -> tuple[str, str | None, list[str]]:
+        """單段判表；FAIL 時把已核實的 B 側失敗案併入 ``verified_b``（同地點重複段不得互相蓋掉）。"""
         view = {key: value for key, value in diff.items() if key != "not_in_segment"}
         verdict, reason_code, segment_notes = combine(
             "l1.5", a_status=str(segment.get("a_status")), b_status=str(segment.get("b_status")),
             diff=view, registered=registered,
         )
-        verified_b[location] = {
-            str(row.get("case")) for row in collect_product_failures("l1.5", diff=view, registered=registered)
-        } if verdict == FAIL else set()
+        if verdict == FAIL:
+            verified_b.update(
+                str(row.get("case")) for row in collect_product_failures("l1.5", diff=view, registered=registered)
+            )
         run_status = segment.get("run_status")
         if run_status is not None:
             run_verdict = run_status.get("verdict") if isinstance(run_status, Mapping) else None
             run_reason = run_status.get("reason_code") if isinstance(run_status, Mapping) else None
             if run_verdict not in _RUN_PRECEDENCE or not (run_reason is None or isinstance(run_reason, str)):
-                problem(f"segment run status invalid: {location}")
+                problem(f"segment run status invalid: {label}")
             elif _RUN_PRECEDENCE.index(run_verdict) <= _RUN_PRECEDENCE.index(verdict) and run_verdict != PASS:
                 # runner 在比較之外的判定（同級時以 runner 為準：它依事件發生順序取原因碼）。
                 verdict, reason_code = run_verdict, run_reason
                 segment_notes = [*segment_notes, f"segment run verdict: {run_verdict} {run_reason}"]
-        segment_verdicts.append((location, verdict, reason_code, segment_notes))
-        notes.extend(f"[{location}] {note}" for note in segment_notes)
+        notes.extend(f"[{label}] {note}" for note in segment_notes)
+        return verdict, reason_code, segment_notes
+
+    for location, segment, diff in valid_segments:
+        segment_verdicts.append((location, *judge(location, segment, diff)))
+    for label, segment, diff in unlocated_segments:
+        # 只採 FAIL；其他判定無法歸到登記地點，由上面的組合問題（INCOMPLETE）代表。
+        judged = judge(label, segment, diff)
+        if judged[0] == FAIL:
+            segment_verdicts.append((None, *judged))
     segment_verdict = {location: verdict for location, verdict, _reason, _notes in segment_verdicts}
 
     # 條件 2～4：逐（列, 側）收集執行結果與 NA 紀錄；結果只在登記地點那一段計入（EL-5），NA 紀錄只在 EL-1 段。
@@ -1840,7 +1854,7 @@ def assemble_exit(
             segment_ok = all(
                 segment_verdict.get(executed_at.get(side, "")) == PASS for side in sides
             )
-            if case_id in verified_b.get(executed_at.get("b", ""), set()):
+            if case_id in verified_b:
                 status = FAIL
             elif all(verdicts[side] == PASS for side in sides) and segment_ok:
                 status, resolved = PASS, True

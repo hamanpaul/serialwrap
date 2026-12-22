@@ -2988,6 +2988,95 @@ def test_assembled_verified_b_fail_with_integrity_problem_is_fail(tmp_path):
     assert _exit_row(result, _DPR1_BB)["status"] == ab_verdict.FAIL
 
 
+_MISSING = object()
+_BAD_LOCATIONS = {
+    "missing": _MISSING, "null": None, "empty": "", "unknown": "somewhere", "bench": "bench-windows",
+    "list": [], "dict": {}, "int": 1,
+}
+
+
+def _with_location(item: dict[str, Any], value: Any) -> dict[str, Any]:
+    changed = dict(item)
+    if value is _MISSING:
+        changed.pop("execution_location")
+    else:
+        changed["execution_location"] = value
+    return changed
+
+
+def _add_verified_b_fail(item: dict[str, Any], case_id: str) -> None:
+    diff = item["diff"]
+    diff["b_cases"][case_id] = "FAIL"
+    diff["ok"] = False
+    diff["product_failures"] = [_source_row("b", case_id, "verified product failure")]
+    item["b_status"] = "FAIL"
+
+
+@pytest.mark.parametrize("bad", list(_BAD_LOCATIONS))
+@pytest.mark.parametrize("which", ["local", "isolated"])
+def test_assembled_invalid_location_keeps_verified_b_fail(tmp_path, which, bad):
+    """EL-6／DP-4（D-PR1 補審 STAGE3-96bf7d7-1）：段的外層 ``execution_location`` 缺漏或不合法時，該段不得解決
+    任何列，但段內已核實的 B 側產品 FAIL 不得消失：出口仍是 FAIL、該列為 FAIL，並留下地點無效的組合問題。"""
+    table = _dpr1_table(tmp_path)
+    local, isolated = fd.segments_for(table, fd.LINUX_L15, "linux")
+    case_id = _DPR1_BB if which == "local" else fd.ROLLBACK_CASE
+    target = local if which == "local" else isolated
+    _add_verified_b_fail(target, case_id)
+    assert _segment_combine(target)[0] == ab_verdict.FAIL
+    broken = _with_location(target, _BAD_LOCATIONS[bad])
+    segments = [broken, isolated] if which == "local" else [local, broken]
+
+    result = _linux(table, segments=segments)
+
+    assert (result["verdict"], result["reason_code"]) == (ab_verdict.FAIL, None), result["notes"]
+    row = _exit_row(result, case_id)
+    assert row["status"] == ab_verdict.FAIL and row["resolved"] is False, row
+    assert any("execution location invalid" in note for note in _notes_with(result, "segment assembly: ")), result["notes"]
+
+
+@pytest.mark.parametrize("bad", list(_BAD_LOCATIONS))
+def test_assembled_invalid_location_without_verified_fail_is_incomplete(tmp_path, bad):
+    """對照：地點無效而段內沒有已核實的 FAIL（全 PASS，或 FAIL 未核實）→ 出口 INCOMPLETE，該段的列都不解決。"""
+    table = _dpr1_table(tmp_path)
+    local, isolated = fd.segments_for(table, fd.LINUX_L15, "linux")
+    result = _linux(table, segments=[local, _with_location(isolated, _BAD_LOCATIONS[bad])])
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+    row = _exit_row(result, fd.ROLLBACK_CASE)
+    assert row["status"] != ab_verdict.FAIL and row["resolved"] is False, row
+
+    unverified = _with_location(isolated, _BAD_LOCATIONS[bad])
+    unverified["diff"] = {**isolated["diff"], "b_cases": {fd.ROLLBACK_CASE: "FAIL"}, "ok": False}
+    result = _linux(table, segments=[local, unverified])
+    assert result["verdict"] != ab_verdict.FAIL and result["verdict"] != ab_verdict.PASS, result["notes"]
+    assert _exit_row(result, fd.ROLLBACK_CASE)["status"] != ab_verdict.FAIL
+
+
+@pytest.mark.parametrize("failed_first", [True, False], ids=["failed_first", "failed_last"])
+def test_assembled_duplicate_location_keeps_verified_b_fail(tmp_path, failed_first):
+    """EL-6／DP-4：同一地點有兩段（組合問題）時，不論先後，任一段已核實的 B 側產品 FAIL 都保留：
+    出口 FAIL、該列為 FAIL，後一段的 PASS 不得蓋掉前一段的 FAIL。"""
+    table = _dpr1_table(tmp_path)
+    local, isolated = fd.segments_for(table, fd.LINUX_L15, "linux")
+    failed = fd.segment(table, fd.LINUX_L15, "linux", "EL-2")
+    _add_verified_b_fail(failed, fd.ROLLBACK_CASE)
+    pair = [failed, isolated] if failed_first else [isolated, failed]
+    result = _linux(table, segments=[local, *pair])
+    assert (result["verdict"], result["reason_code"]) == (ab_verdict.FAIL, None), result["notes"]
+    row = _exit_row(result, fd.ROLLBACK_CASE)
+    assert row["status"] == ab_verdict.FAIL and row["resolved"] is False, row
+
+
+@pytest.mark.parametrize("diff", [{}, {"b_cases": []}, {"product_failures": "x", "integrity": []}],
+                         ids=["empty", "bad_cases", "bad_types"])
+def test_assembled_invalid_location_with_malformed_diff_is_incomplete(tmp_path, diff):
+    """地點無效而比較輸出也不成形：沒有可核實的 FAIL，出口 INCOMPLETE，不得拋未處理例外。"""
+    table = _dpr1_table(tmp_path)
+    local, isolated = fd.segments_for(table, fd.LINUX_L15, "linux")
+    broken = {**isolated, "execution_location": None, "diff": diff}
+    result = _linux(table, segments=[local, broken])
+    assert result["verdict"] == ab_verdict.INCOMPLETE, result["notes"]
+
+
 def test_assembled_a_side_fail_is_baseline_invalid_not_fail(tmp_path):
     """EL-6／DP-4：FULL 列 A 側 FAIL、B 側 PASS 是基線無效，不是產品失敗。``combine`` 對該段判 BASELINE_INVALID；
     組合後的出口必須是同一個判定，不得因 A 側的逐案 FAIL 判出口 FAIL；該列不解決、狀態不是 FAIL。"""
