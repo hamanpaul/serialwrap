@@ -6,6 +6,8 @@
   testbed 建出的 ``SwCli`` 實際 argv 帶 ``--endpoint m.endpoint``。
 - STAGE3-2f0bf34-2（L23-7、L23-8）：``<runner>-run.json`` 寫入失敗時保留錯誤 note；原本非 FAIL 的結果改為
   INFRA_ERROR，FAIL 保持 FAIL。L2 與 L3 兩個 adapter 都要成立（L3 也包含監管拒跑的早退路徑）。
+- PR 審查（L23-8）：報告結果列的 ``verdict`` 缺漏、型別不符或不在 ``ab_verdict.L2_VERDICTS`` 時，報告視為不可核對，
+  不得判 PASS；同一份報告另有 FAIL 列時仍判 FAIL，不得因此降成 INFRA。
 
 全部經正式的 ``tools.stage3.suites.run_side``，引擎、監管探測與 CLI 一律由 ``fakes_suites_l23`` 的替身回應；
 ``no_real_processes`` 確保不會真的執行 testpilot、realhw、systemctl 或 git。plugin 端只 import
@@ -198,3 +200,43 @@ def test_l23_run_record_write_failure(tmp_path, monkeypatch, layer, variant):
         assert run.status == "INFRA_ERROR", run.notes
         assert _has(run, RETENTION_CODE), run.notes
     assert _endpoints(run)["endpoints"] == [env.m.endpoint]
+
+
+# ---------------------------------------------------------------- PR 審查：報告 verdict 不合法
+
+
+VERDICT_NOTE = "report verdict is missing or unknown"
+MIXED_CASES = {"l2": (REG_PLAIN, "f8-tty-holders-reported"), "l3": (REALHW_SINGLE, "p0-multiopen")}
+
+
+@pytest.mark.parametrize("bad", [None, "PASSED", 1], ids=["null", "unknown", "non_string"])
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_report_invalid_verdict_is_not_pass(tmp_path, layer, bad):
+    """rc 0 且報告可解析，但唯一一列的 verdict 不合法 → INFRA_ERROR 並留 note，不得判 PASS。"""
+    env = _single(tmp_path, layer)
+    env.engine.set(rc=0, verdicts={SINGLE_CASE[layer]: bad})
+
+    run = env.run("B")
+
+    assert len(env.runner.engine_calls()) == 1, run.notes
+    assert run.status == "INFRA_ERROR", run.notes
+    assert _has(run, VERDICT_NOTE), run.notes
+    assert _has(run, SINGLE_CASE[layer]), run.notes
+
+
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_l23_report_invalid_verdict_keeps_real_fail(tmp_path, layer):
+    """同一份報告有一列 FAIL、一列 verdict 不合法 → 仍判 FAIL，note 照留。"""
+    failed, malformed = MIXED_CASES[layer]
+    # L3 只接受單案或與 tier 完全相同的凍結集合，所以用預設的完整集合；L2 可取子集。
+    subset = {"case_ids": [failed, malformed]} if layer == "l2" else {}
+    env = fs.ab_env(tmp_path / "env", layer=layer, **subset)
+    assert isinstance(env, f23.L23AbEnv)
+    env.engine.set(rc=1, verdicts={failed: "FAIL", malformed: None})
+
+    run = env.run("B")
+
+    assert len(env.runner.engine_calls()) == 1, run.notes
+    assert run.status == "FAIL", run.notes
+    assert _has(run, VERDICT_NOTE), run.notes
+    assert _has(run, malformed), run.notes
