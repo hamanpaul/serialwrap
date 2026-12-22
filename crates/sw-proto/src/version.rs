@@ -27,3 +27,44 @@ pub fn version() -> &'static str {
 pub fn version_line() -> String {
     format!("serialwrap {}", version())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::resolve;
+
+    const REPO: &str = "0.5.1\n";
+
+    /// 首尾空白的範圍與 `str::trim` 相同（Unicode White_Space），覆寫值與 `VERSION` 內容都適用。
+    #[test]
+    fn resolve_trims_every_unicode_whitespace() {
+        let whitespace: Vec<char> = ('\0'..=char::MAX).filter(|ch| ch.is_whitespace()).collect();
+        assert!(whitespace.contains(&'\u{b}') && whitespace.contains(&'\u{a0}') && whitespace.contains(&'\u{3000}'));
+        for ch in whitespace {
+            let blank: &'static str = format!("{ch}{ch}").leak();
+            let wrapped: &'static str = format!("{ch} 9.8.7 {ch}").leak();
+            assert_eq!(resolve(Some(blank), REPO), "0.5.1", "只有空白的覆寫：{ch:?}");
+            assert_eq!(resolve(Some(wrapped), REPO), "9.8.7", "覆寫值首尾：{ch:?}");
+            assert_eq!(resolve(None, wrapped), "9.8.7", "VERSION 首尾：{ch:?}");
+        }
+    }
+
+    /// 只去除首尾空白；其他字元（各種 UTF-8 寬度、零寬空格、中間的空白）原樣保留。
+    #[test]
+    fn resolve_keeps_everything_but_surrounding_whitespace() {
+        for text in [
+            "9",
+            "é",
+            "版",
+            "🦀",
+            "é9.8.7é",
+            "版9.8.7版",
+            "🦀9.8.7🦀",
+            "\u{200b}9.8.7\u{200b}",
+            "9.8\u{a0}.7",
+            "\u{85}\u{a0}é \u{3000}🦀\u{2028}",
+        ] {
+            assert_eq!(resolve(Some(text), REPO), text.trim(), "{text:?}");
+            assert_eq!(resolve(None, text), text.trim(), "{text:?}");
+        }
+    }
+}

@@ -1163,13 +1163,19 @@ def _compiled_proto_version(target_dir: Path, bundle_version: str | None) -> str
     return result.stdout
 
 
-@pytest.mark.parametrize("bundle_version", ["9.8.7", " 9.8.7 "], ids=["plain", "surrounding-space"])
+@pytest.mark.parametrize(
+    "bundle_version",
+    ["9.8.7", " 9.8.7 ", "\u00a09.8.7\u3000"],
+    ids=["plain", "surrounding-space", "surrounding-unicode-space"],
+)
 def test_version_override_reaches_daemon(version_probe_target: Path, bundle_version: str) -> None:
     """daemon 的 RPC `version` 取自 sw-proto `version()`；編譯時的 SW_BUNDLE_VERSION 必須到達它。"""
     assert _compiled_proto_version(version_probe_target, bundle_version) == "9.8.7\n"
 
 
-@pytest.mark.parametrize("bundle_version", [None, "", "  "], ids=["unset", "empty", "blank"])
+@pytest.mark.parametrize(
+    "bundle_version", [None, "", "  ", "\u00a0"], ids=["unset", "empty", "blank", "unicode-blank"]
+)
 def test_version_defaults_to_repo_version(version_probe_target: Path, bundle_version: str | None) -> None:
     """沒有設、空字串或只有空白都視同沒有覆寫，版本等於 repo 的 VERSION。"""
     assert _compiled_proto_version(version_probe_target, bundle_version) == f"{VERSION}\n"
