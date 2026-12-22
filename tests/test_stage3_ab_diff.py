@@ -7471,3 +7471,52 @@ def test_bridge_verifiable_fail_not_overturned_by_comparison(tmp_path: Path, dam
     assert [(item["side"], item["case"]) for item in result["product_failures"]] == [("b", _DPR2B_CASE)]
     assert result["integrity"] == {"a": True, "b": False}, result["integrity_problems"]
     assert _n1b_combine(result, b_status="FAIL")[0] == "FAIL"
+
+
+@pytest.mark.parametrize("damage", ["missing_op_kind", "null_op_kind"])
+def test_bridge_terminal_fields_unverified_when_both_sides_lose_lineage(tmp_path: Path, damage: str):
+    """BR-F7：兩側用同一份產生端，漏標通常兩側一起漏。兩側的 status 列都不合格時，終態五欄差異同樣不得核實。"""
+    def rows(state: str) -> list[dict]:
+        reply = fb.status_reply("cmd-1", state)
+        out = _dpr2b_observed_twice("cmd-1", reply, reply)[:2]
+        if damage == "missing_op_kind":
+            del out[1]["op_kind"]
+        else:
+            out[1]["op_kind"] = None
+        return out
+
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path, rows("done"), rows("timeout"))
+
+    assert result["integrity"] == {"a": False, "b": False}, result["integrity_problems"]
+    values = [item for item in result["differences"] if item["kind"] == "value"]
+    assert values and not any(item["verified"] for item in values), values
+    assert _n1b_combine(result)[0] == "INFRA_ERROR"
+
+
+@pytest.mark.parametrize("damage", ["untagged", "tag_conflict"])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_bridge_untagged_row_does_not_shift_verified_identity(tmp_path: Path, side: str, damage: str):
+    """BR-F4：一側少了一列可用的標記時，後面各列的 ``cmd_id`` 編號會跟著位移；這種差異來自壞掉的證據，不得核實。"""
+    def rows() -> list[dict]:
+        # 兩個 submit 都在前面：少了第一個，``cmd-2`` 就變成最先出現的編號。
+        return [
+            *[fb.row(f"s00{number}-cli", fb.submit_argv(number), {"ok": True, "cmd_id": f"cmd-{number}"})
+              for number in (1, 2)],
+            *[fb.row(f"s01{number}-cli", fb.status_argv(f"cmd-{number}"), fb.status_reply(f"cmd-{number}", "done"),
+                     template=fb.status_argv(f"{{c{number}.cmd_id}}")) for number in (1, 2)],
+        ]
+
+    _dpr2b_assert_same(_dpr2b_compare(tmp_path / "ok", rows(), rows()))
+    broken = rows()
+    if damage == "untagged":
+        del broken[0]["op_id"]
+    else:
+        broken[0]["poll"] = {"key": "x", "attempt": 0, "final": True}
+        broken.insert(0, json.loads(json.dumps({**broken[0], "cmd_origin": None, "stdout": '{"ok":false}',
+                                                "response": {"ok": False}})))
+    pair = {side: broken, ("b" if side == "a" else "a"): rows()}
+    result, _a_dir, _b_dir = _dpr2b_compare(tmp_path / "broken", pair["a"], pair["b"])
+
+    assert result["integrity"][side] is False, result["integrity_problems"]
+    assert [item for item in result["differences"] if item["verified"]] == []
+    assert _n1b_combine(result)[0] == "INFRA_ERROR"

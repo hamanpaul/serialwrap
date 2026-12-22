@@ -3828,10 +3828,11 @@ def _compare_bridge_calls(
             for path in outcome_paths:
                 _delete_path(left, path)
                 _delete_path(right, path)
-        elif not (run_a.lineage_verified and run_b.lineage_verified) and _OP_STATUS in (
-            call_a.op.kind if call_a.op is not None else None, call_b.op.kind if call_b.op is not None else None,
+        elif not (run_a.lineage_verified and run_b.lineage_verified) and any(
+            op is not None and (op.kind == _OP_STATUS or not op.lineage_valid) for op in (call_a.op, call_b.op)
         ):
-            # 關聯不成立時分不出終態五欄的差異是不是 parallel 競態：照報，但不得核實。
+            # 關聯不成立時分不出終態五欄的差異是不是 parallel 競態：照報，但不得核實。關聯欄位不合格的列（``kind`` 已清成
+            # None）可能就是 status 列；兩側用同一份產生端，漏標通常兩側一起漏，所以不能只看 ``kind``。
             untrusted |= {f"{prefix}.{'.'.join(path)}" for path in outcome_paths}
         if not untrusted:
             for path in _top_level_differences(left, right, prefix):
