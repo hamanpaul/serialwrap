@@ -117,6 +117,9 @@ PRODUCT_DEVICE_FLOCK = True
 # 目前沒有 root 或具 CAP_SYS_ADMIN 的實測環境；只有受控反例，故驗證前該分支不可判 released。
 ROOT_DEVICE_PROBE_VERIFIED = False
 TIOCGEXCL = 0x80045440
+# 掃描不明時的重查間隔與上限：剛好正在結束的行程會讓單次掃描不明，下一刻就消失。
+SCAN_SETTLE_POLL_S = 0.2
+SCAN_SETTLE_TIMEOUT_S = 10.0
 
 
 def _unique(values: Sequence[str]) -> tuple[str, ...]:
@@ -293,6 +296,36 @@ def validate_exe_scan(value: object, *, not_before: int | None) -> ExeScan | Non
     return ExeScan(pids=pids, excluded=tuple(checked_excluded))
 
 
+def settled_exe_scan(
+    probe: ReleaseProbe,
+    match_paths: Sequence[str],
+    *,
+    not_before: int | None,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> ExeScan | None:
+    """給只掃一次的呼叫端：結果不明才重查，逾時仍不明回 None。
+
+    得到有效結果就回傳，不論有沒有殘留；不得為了等殘留消失而重查。
+    """
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    deadline: float | None = None
+    while True:
+        raw_scan = _safe_probe(probe, "scan_by_exe", match_paths, not_before=not_before)
+        scan = validate_exe_scan(raw_scan, not_before=not_before)
+        if scan is not None:
+            return scan
+        now = clock()
+        if deadline is None:
+            deadline = now + SCAN_SETTLE_TIMEOUT_S
+        remaining = deadline - now
+        # 容差吸收浮點累加誤差，避免在期限上多查一次。
+        if remaining <= 1e-9:
+            return None
+        sleep(min(SCAN_SETTLE_POLL_S, remaining))
+
+
 def boot_ticks_now() -> int | None:
     """以 /proc stat 使用的 boot-relative clock ticks 取得目前時間。"""
     try:
@@ -455,6 +488,42 @@ class PosixProbe:
         except ValueError:
             return None
         return raw[open_paren + 1 : close_paren], starttime
+
+    @staticmethod
+    def _all_threads_exited(proc_dir: str) -> bool:
+        """task/ 內每一個執行緒都是 Z 或 X 才回 True；任何一項讀不清楚都回 False。
+
+        只看行程的 stat 不夠：主執行緒先結束、其他執行緒仍在跑時它也顯示 Z。
+        讀完後再列一次，清單有變（讀取途中開了新執行緒或執行緒消失）就不算。
+        """
+        task_dir = os.path.join(proc_dir, "task")
+        try:
+            threads = sorted(os.listdir(task_dir))
+            if not threads:
+                return False
+            for tid in threads:
+                raw = Path(task_dir, tid, "stat").read_bytes().decode("utf-8", errors="replace")
+                open_paren = raw.find("(")
+                close_paren = raw.rfind(")")
+                if open_paren <= 0 or close_paren <= open_paren or raw[:open_paren].strip() != tid:
+                    return False
+                fields = raw[close_paren + 1 :].split()
+                if len(fields) < 2 or fields[0] not in ("Z", "X"):
+                    return False
+            return sorted(os.listdir(task_dir)) == threads
+        except OSError:
+            return False
+
+    @staticmethod
+    def _process_vanished(proc_dir: str) -> bool:
+        """整個行程目錄已經不存在才回 True；權限或其他錯誤不算消失。"""
+        try:
+            os.stat(proc_dir)
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        except OSError:
+            return False
+        return False
 
     def pid_alive(self, pid: int) -> bool | None:
         if pid <= 0:
@@ -621,14 +690,15 @@ class PosixProbe:
                         or any(uid in (current_euid, current_ruid) for uid in process_uids)
                     )
                 if needs_exclusion:
-                    if not_before is None:
+                    # 全部執行緒都結束的行程沒有記憶體與 fd，不是候選。
+                    if self._all_threads_exited(proc_dir):
+                        continue
+                    start = None if not_before is None else self._read_starttime(proc_dir, pid)
+                    if start is not None and start[1] < not_before:
+                        excluded.append(ExcludedProcess(pid=pid, comm=start[0], starttime=start[1]))
+                    elif not self._process_vanished(proc_dir):
+                        # 檢查途中整個行程已經結束的才略過，其餘一律不明。
                         unreadable = True
-                    else:
-                        start = self._read_starttime(proc_dir, pid)
-                        if start is None or start[1] >= not_before:
-                            unreadable = True
-                        else:
-                            excluded.append(ExcludedProcess(pid=pid, comm=start[0], starttime=start[1]))
             elif (
                 (cmdline_unreadable and (exe_missing or self._is_script_interpreter(exe_path)))
                 or script_argument_unresolved

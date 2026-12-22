@@ -781,10 +781,7 @@ def _run_impl(
                        f"docker cleanup inspection failed: {exception_label(exc)}")
 
     match_paths = release_match_paths(m, side)
-    raw_scan = release_check._safe_probe(
-        probe, "scan_by_exe", match_paths, not_before=not_before,
-    )
-    scan = release_check.validate_exe_scan(raw_scan, not_before=not_before)
+    scan = release_check.settled_exe_scan(probe, match_paths, not_before=not_before)
     if scan is None:
         notes.append(f"leaked daemon unknown (cases: {_ids(all_case_ids)})")
     else:
