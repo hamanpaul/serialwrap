@@ -1988,6 +1988,62 @@ def test_assert_wal_file_source_reads_rotated_then_current(tmp_path, monkeypatch
 
 
 @pytest.mark.memory_only
+@pytest.mark.parametrize("effect", ["record_order", "tx_stream", "limit_keeps_oldest"])
+def test_assert_wal_file_source_orders_collision_suffixes_numerically(tmp_path, monkeypatch, effect):
+    """W1／W3：輪替檔依（時間戳, 碰撞後綴整數）排序，無後綴視為 0，現行檔最後。
+
+    同一秒內多次輪替依序得到無後綴、`.1`…`.10`；字典序會把 `.10` 排到 `.2` 前面。
+    """
+    import base64
+
+    wal_dir = tmp_path / "wal"
+    stamp = "raw.wal.ndjson.20260101-000000"
+    # 依建立順序排列
+    names = [stamp, *[f"{stamp}.{n}" for n in range(1, 11)], "raw.wal.ndjson.20260101-000001", "raw.wal.ndjson"]
+    payloads = [b"%d," % index for index in range(len(names) - 1)] + [b"end"]
+    for index, (name, payload) in enumerate(zip(names, payloads)):
+        # 第 7 個檔起 seq 重新起算（`wal reset`）：建立順序不能靠 seq 排回來
+        seq = index + 1 if index < 6 else index - 5
+        _write_wal(wal_dir, _wal_bytes([_wal_row(seq, payload=payload)]), name)
+    runner, tr, calls = _wal_assert_runner(monkeypatch, wal_dir, [])
+
+    def read(**kwargs: Any) -> list[bytes]:
+        return [base64.b64decode(row["payload_b64"]) for row in runner.read_wal_records(wal_dir, "COM0", **kwargs)]
+
+    if effect == "record_order":
+        assert read() == payloads
+    elif effect == "limit_keeps_oldest":
+        assert read(limit=3) == [b"0,", b"1,", b"2,"]
+    else:
+        tr._exec_step(
+            {"action": "assert_wal", "source": "file", "timeout_s": 0,
+             "expect": {"any_tx_contains_raw": ["1,2,", "9,10,11,end"]}},
+            0,
+        )
+    assert calls == []
+
+
+@pytest.mark.memory_only
+def test_assert_wal_file_source_ignores_non_archive_siblings(tmp_path, monkeypatch):
+    """歸檔只認 `<時間戳>[.n]`（同 `realhw/wal_oracle.py`）：旁系檔案的內容不是證據，不得讓斷言通過。"""
+    wal_dir = tmp_path / "wal"
+    stale = _wal_bytes([_wal_row(1, source="agent:stale")])
+    _write_wal(wal_dir, stale, "raw.wal.ndjson.bak")
+    _write_wal(wal_dir, b"not json\n", "raw.wal.ndjson.lock")
+    runner, tr, calls = _wal_assert_runner(monkeypatch, wal_dir, [])
+    step = {"action": "assert_wal", "source": "file", "timeout_s": 0, "expect": {"has_source": ["agent:stale"]}}
+
+    message = _assert_wal_outcome(runner, tr, step)
+    assert message is not None and "沒有 raw.wal.ndjson 檔" in message, message
+
+    _write_wal(wal_dir, _wal_bytes([_wal_row(2)]))
+    assert [row["seq"] for row in runner.read_wal_records(wal_dir, "COM0")] == [2]
+    message = _assert_wal_outcome(runner, tr, step)
+    assert message is not None and "缺少 source 'agent:stale'" in message, message
+    assert calls == []
+
+
+@pytest.mark.memory_only
 def test_assert_wal_file_source_range_matches_tail_raw(tmp_path, monkeypatch):
     """W3：單一現行檔時，取到的記錄與 `tail_raw(from_seq=0, com=..., limit=10000)` 相同。"""
     from sw_core.wal import WalWriter
