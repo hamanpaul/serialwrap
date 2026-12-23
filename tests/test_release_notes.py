@@ -118,6 +118,7 @@ def _notes(repo: Path, tag: str, tmp_path: Path, *extra: str) -> tuple[subproces
 
 # ---------------------------------------------------------------- 正式版 F1-F16
 
+@pytest.mark.process_rpc
 def test_f1_formal_with_dated_section_embeds_section_verbatim(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", SECTION_052), ("0.5.1", "2026-12-10", "### Added\n- 舊")))
     result, out = _notes(repo, "v0.5.2", tmp_path)
@@ -127,6 +128,7 @@ def test_f1_formal_with_dated_section_embeds_section_verbatim(tmp_path: Path) ->
     assert "舊" not in text and "0.5.1" not in text
 
 
+@pytest.mark.process_rpc
 def test_f2_formal_without_section_fails_before_writing(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.1", "2026-12-10", "### Added\n- 舊")))
     result, out = _notes(repo, "v0.5.2", tmp_path)
@@ -135,6 +137,7 @@ def test_f2_formal_without_section_fails_before_writing(tmp_path: Path) -> None:
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_f3_formal_empty_section_fails(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", ""), ("0.5.1", "2026-12-10", "### Added\n- 舊")))
     result, out = _notes(repo, "v0.5.2", tmp_path)
@@ -143,6 +146,7 @@ def test_f3_formal_empty_section_fails(tmp_path: Path) -> None:
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_f4_formal_remaining_fragments_fail_and_are_listed(tmp_path: Path) -> None:
     repo = _formal_repo(
         tmp_path, _changelog(("0.5.2", "2026-12-24", SECTION_052)),
@@ -155,6 +159,7 @@ def test_f4_formal_remaining_fragments_fail_and_are_listed(tmp_path: Path) -> No
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 @pytest.mark.parametrize(
     ("section_version", "tag"),
     [("0.5.20", "v0.5.2"), ("0.5.2", "v0.5.20"), ("0.5.2", "v0.5.21"), ("1.5.2", "v0.5.2")],
@@ -166,6 +171,7 @@ def test_f5_formal_version_must_match_exactly(tmp_path: Path, section_version: s
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_f6_formal_missing_changelog_d_directory_is_fine(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", SECTION_052)), make_dir=False)
     assert not (repo / "changelog.d").exists()
@@ -173,6 +179,7 @@ def test_f6_formal_missing_changelog_d_directory_is_fine(tmp_path: Path) -> None
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.process_rpc
 def test_f7_formal_undated_heading_is_not_a_release_section(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", None, SECTION_052)))
     result, out = _notes(repo, "v0.5.2", tmp_path)
@@ -180,6 +187,7 @@ def test_f7_formal_undated_heading_is_not_a_release_section(tmp_path: Path) -> N
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_f8_formal_special_characters_are_preserved(tmp_path: Path) -> None:
     body = (
         "### Fixed\n"
@@ -199,6 +207,7 @@ def test_f8_formal_special_characters_are_preserved(tmp_path: Path) -> None:
     assert body in out.read_text(encoding="utf-8")
 
 
+@pytest.mark.process_rpc
 def test_f9_formal_page_links_install_guide_at_the_tag(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", SECTION_052)))
     result, out = _notes(repo, "v0.5.2", tmp_path)
@@ -209,6 +218,7 @@ def test_f9_formal_page_links_install_guide_at_the_tag(tmp_path: Path) -> None:
     assert f"{REPO_URL}/blob/v0.5.2/CHANGELOG.md" in text
 
 
+@pytest.mark.process_rpc
 def test_f10_formal_body_over_github_limit_fails_instead_of_truncating(tmp_path: Path) -> None:
     big = "### Added\n" + "".join(f"- 項目 {i}：" + "字" * 90 + "\n" for i in range(1500))
     assert len(big) > GITHUB_BODY_LIMIT
@@ -219,6 +229,7 @@ def test_f10_formal_body_over_github_limit_fails_instead_of_truncating(tmp_path:
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 @pytest.mark.parametrize("tag", ["0.5.2", "v0.5", "v0.5.2-beta.1", "v0.5.2-rc.0", "v0.5.2-rc.1x", "v0.5.2.1", ""])
 def test_f11_invalid_tag_is_rejected(tmp_path: Path, tag: str) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", SECTION_052)))
@@ -227,6 +238,7 @@ def test_f11_invalid_tag_is_rejected(tmp_path: Path, tag: str) -> None:
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_f12_formal_missing_changelog_file_fails(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, None)
     result, out = _notes(repo, "v0.5.2", tmp_path)
@@ -235,6 +247,7 @@ def test_f12_formal_missing_changelog_file_fails(tmp_path: Path) -> None:
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_f13_formal_ignores_entries_that_are_not_fragments(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", SECTION_052)))
     (repo / "changelog.d" / ".gitkeep").write_text("", encoding="utf-8")
@@ -245,6 +258,7 @@ def test_f13_formal_ignores_entries_that_are_not_fragments(tmp_path: Path) -> No
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.process_rpc
 def test_f14_formal_section_equals_policy_engine_extract(tmp_path: Path) -> None:
     changelog_mod = pytest.importorskip("policy_check.changelog")
     text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -264,6 +278,7 @@ def test_f14_formal_section_equals_policy_engine_extract(tmp_path: Path) -> None
         out.unlink()
 
 
+@pytest.mark.process_rpc
 def test_f15_generator_runs_with_standard_library_only(tmp_path: Path) -> None:
     repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", SECTION_052)))
     out = tmp_path / "notes.md"
@@ -274,6 +289,7 @@ def test_f15_generator_runs_with_standard_library_only(tmp_path: Path) -> None:
     assert not re.search(r"(?m)^\s*(import|from)\s+(yaml|policy_check|release_assets)\b", source)
 
 
+@pytest.mark.memory_only
 def test_f16_tag_rule_is_identical_to_release_assets() -> None:
     sys.path.insert(0, str(ROOT / "scripts" / "rust"))
     try:
@@ -330,6 +346,7 @@ PREV_RC_HEADING = "相對上一個 RC"
 PREV_FORMAL_HEADING = "相對上一個正式版"
 
 
+@pytest.mark.process_rpc
 def test_r1_first_rc_says_so_and_lists_all_fragments_against_last_formal(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "357-a.md", "change", "甲變更", "release")
@@ -349,6 +366,7 @@ def test_r1_first_rc_says_so_and_lists_all_fragments_against_last_formal(tmp_pat
         assert needle in summary
 
 
+@pytest.mark.process_rpc
 def test_r2_second_rc_lists_added_and_modified_fragments_since_previous_rc(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-same.md", "feat", "未變動項目")
@@ -371,6 +389,7 @@ def test_r2_second_rc_lists_added_and_modified_fragments_since_previous_rc(tmp_p
     assert "未變動項目" in summary and "修改後內容" in summary and "新增項目" in summary
 
 
+@pytest.mark.process_rpc
 def test_r3_second_rc_without_new_fragments_says_so(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "甲")
@@ -385,6 +404,7 @@ def test_r3_second_rc_without_new_fragments_says_so(tmp_path: Path) -> None:
     assert "甲" not in since
 
 
+@pytest.mark.process_rpc
 def test_r4_rc_n_without_lower_rc_tag_fails_instead_of_claiming_first(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "甲")
@@ -396,6 +416,7 @@ def test_r4_rc_n_without_lower_rc_tag_fails_instead_of_claiming_first(tmp_path: 
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_r5_previous_formal_release_is_named_or_reported_absent(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "甲")
@@ -413,6 +434,7 @@ def test_r5_previous_formal_release_is_named_or_reported_absent(tmp_path: Path) 
     assert f"{PREV_FORMAL_HEADING}（v0.5.1）" in text
 
 
+@pytest.mark.process_rpc
 def test_r6_previous_formal_is_numerically_highest_below_current(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "甲")
@@ -430,6 +452,7 @@ def test_r6_previous_formal_is_numerically_highest_below_current(tmp_path: Path)
     assert "v0.6.0" not in text
 
 
+@pytest.mark.process_rpc
 def test_r7_rc_tags_of_other_versions_are_not_previous_rc(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "甲")
@@ -443,6 +466,7 @@ def test_r7_rc_tags_of_other_versions_are_not_previous_rc(tmp_path: Path) -> Non
     assert "這是本版的第一個 RC" in out.read_text(encoding="utf-8")
 
 
+@pytest.mark.process_rpc
 def test_r8_missing_tag_requires_explicit_ref_for_preview(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "預覽甲")
@@ -456,6 +480,7 @@ def test_r8_missing_tag_requires_explicit_ref_for_preview(tmp_path: Path) -> Non
     assert "預覽甲" in out.read_text(encoding="utf-8")
 
 
+@pytest.mark.process_rpc
 def test_r9_rc_appends_the_install_guide_verbatim_after_the_changes(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "甲")
@@ -471,6 +496,7 @@ def test_r9_rc_appends_the_install_guide_verbatim_after_the_changes(tmp_path: Pa
     assert text.index(PREV_FORMAL_HEADING) < text.index(guide_text)
 
 
+@pytest.mark.process_rpc
 @pytest.mark.parametrize(
     "fragment",
     ["---\ntype: bogus\n---\n\n內容\n", "沒有 front matter 的內容\n", "---\ntype: fix\n---\n\n\n", "---\nscope: x\n---\n\n內容\n"],
@@ -486,6 +512,7 @@ def test_r10_malformed_fragment_fails_like_collate_would(tmp_path: Path, fragmen
     assert not out.exists()
 
 
+@pytest.mark.process_rpc
 def test_r11_rc_does_not_need_a_changelog_section(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     assert "0.5.2" not in (repo / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -496,6 +523,7 @@ def test_r11_rc_does_not_need_a_changelog_section(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.process_rpc
 def test_r12_special_characters_survive_and_truncated_summary_keeps_backticks_paired(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "fix", "含 `反引號`、$HOME、\"引號\"、中文，與 $(whoami) 原樣顯示。\n\n第二段不應出現在摘要")
@@ -515,6 +543,7 @@ def test_r12_special_characters_survive_and_truncated_summary_keeps_backticks_pa
             assert len(line) < 600
 
 
+@pytest.mark.process_rpc
 def test_r13_fragments_deleted_between_rcs_are_not_listed(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-gone.md", "feat", "已收斂的舊項目")
@@ -531,6 +560,7 @@ def test_r13_fragments_deleted_between_rcs_are_not_listed(tmp_path: Path) -> Non
     assert "新項目" in _section(text, PREV_RC_HEADING)
 
 
+@pytest.mark.process_rpc
 def test_r14_rc_reads_git_objects_not_the_working_tree(tmp_path: Path) -> None:
     repo = _rc_repo(tmp_path)
     _put(repo, "100-a.md", "feat", "已提交內容")

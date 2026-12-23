@@ -100,13 +100,16 @@ def formal_notes(repo: Path, tag: str, version: str, repo_url: str) -> str:
             problems.append(str(exc))
     leftovers = _direct_fragment_names(repo / "changelog.d")
     if leftovers:
-        problems.append("changelog.d/ 還有未收斂的 fragment：" + "、".join(leftovers))
+        shown = "、".join(leftovers[:10]) + (f" …等共 {len(leftovers)} 個" if len(leftovers) > 10 else "")
+        problems.append(f"changelog.d/ 還有未收斂的 fragment：{shown}")
     if problems:
         hint = (
-            f"請在 release PR 先執行 `python3 -m policy_check.changelog collate --version {version} "
-            f"--date YYYY-MM-DD` 收斂 fragment 並提交 CHANGELOG.md 與 changelog.d/，再建立 tag {tag}"
+            f"修正：在 release PR 先執行 `python3 -m policy_check.changelog collate --version {version} "
+            f"--date YYYY-MM-DD` 收斂 fragment，提交 CHANGELOG.md 與 changelog.d/ 後，再建立 tag {tag}"
         )
-        raise NotesError("；".join(problems) + "。" + hint)
+        raise NotesError(
+            f"{tag} 不能發布為正式版，Release 尚未建立：\n" + "\n".join(f"  - {p}" for p in problems) + "\n" + hint
+        )
     return (
         f"## 變更內容（CHANGELOG [{version}] - {date}）\n\n"
         f"{body}\n\n"
