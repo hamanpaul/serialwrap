@@ -1174,6 +1174,7 @@ entries:
     - cargo:sw-core::i361_login_prompt_under_log::i361_getty_hostname_login_prompt_still_matches
     - cargo:sw-core::i361_login_prompt_under_log::i361_login_boundary_ignored_when_shell_prompt_follows
     - cargo:sw-core::i361_login_prompt_under_log::i361_login_record_line_is_not_login_prompt
+    - cargo:sw-core::i361_login_prompt_under_log::i361_login_step_adoption_by_content_after_prompt
     - cargo:sw-core::i361_login_prompt_under_log::i361_match_rule_is_observed_per_step
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_after_password_newline_log_same_chunk
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_after_password_newline_log_split_ready
@@ -1184,6 +1185,7 @@ entries:
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_probe_prompt_newline_log_split_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_password_boundary_ignored_when_shell_prompt_follows
     - cargo:sw-core::i361_login_prompt_under_log::i361_password_prompt_right_after_user_echo_and_log_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_step_adoption_by_content_after_prompt
     - cargo:sw-core::i361_login_prompt_under_log::i361_password_step_ignores_prompt_before_user_tx
     - cargo:sw-core::i361_login_prompt_under_log::i361_prpl_same_line_log_ready
     - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_catch_up_checks_cancel_for_every_state
@@ -1195,6 +1197,7 @@ entries:
     - cargo:sw-core::sw_core::login_wait::tests::i361_login_record_needs_standalone_word_before_login
     - cargo:sw-core::sw_core::login_wait::tests::i361_ready_boundary_needs_nonce_even_with_control_bytes_inside
     - cargo:sw-core::sw_core::login_wait::tests::i361_shell_prompt_after_boundary_is_found_without_rescanning
+    - cargo:sw-core::sw_core::login_wait::tests::i361_shell_prompt_is_searched_only_after_hint_line_end
     - cargo:sw-core::sw_core::login_wait::tests::i361_wait_cancelled_during_judgement_is_not_timeout
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_login_match_source_is_logged_only_at_debug_level
     owner_phase: P7

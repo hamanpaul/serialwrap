@@ -354,6 +354,128 @@ fn i361_password_boundary_ignored_when_shell_prompt_follows() {
     assert_eq!(tx(&rig), ["\n", "root\n", READY_TX]);
 }
 
+/// 提示（login 或 password）之後的內容與該步是否採用；`split` 為逐批發布的切法，`joined` 為同樣內容一次發布時的結果。
+struct AfterHint {
+    name: &'static str,
+    split: Vec<String>,
+    adopt: bool,
+    joined: Option<bool>,
+}
+
+/// 裁決的情況表 S1～S4、S6、S7（S5 只有 login 步，另測）。提示所在行的延續一律不算 shell prompt；行終止符（LF）之後
+/// 才找。
+fn after_hint_rows() -> Vec<AfterHint> {
+    let row = |name, split: &[&str], adopt, joined| AfterHint {
+        name,
+        split: split.iter().map(|s| s.to_string()).collect(),
+        adopt,
+        joined,
+    };
+    let mut rows = vec![
+        row("S1 無", &[], true, None),
+        row("S2 同行 log 切在 `# `", &["[ 6.0] eth0: port # ", "3 up\r\n"], true, Some(true)),
+        row("S2 同行 log 切在 `$ `", &["[ 6.0] cost $ ", "5\r\n"], true, Some(true)),
+        row("S2 同行 log 還沒換行", &["[ 6.0] eth0: port # ", "3"], true, Some(true)),
+        row("S2 同行 log 以 `# ` 結尾", &["[ 6.0] ", "port # "], true, Some(true)),
+        row(
+            "S3 同行 log、換行、再一般 log",
+            &["[ 6.0] eth0: port # ", "3 up\r\n", "[ 6.1] eth1: down\r\n"],
+            true,
+            Some(true),
+        ),
+        row("S4 換行後 shell prompt", &["x\r\n", "root@opi:~# "], false, Some(false)),
+        // 同次發布、同一行時，行尾錨定的 prompt_regex 比不到 prompt（D1 a），不在這一列。
+        row("S4 換行後 shell prompt，同行接 log", &["x\r\n", "root@opi:~# ", "LOG\r\n"], false, None),
+        // 已知限制：寬鬆 prompt_regex 剛好在 log 行中段切批，寧可這次不登入；沒有切在那裡就照常。
+        row(
+            "S6 換行後的 log 行切在 `port # `",
+            &["x\r\n", "[ 6.0] eth0: port # ", "3 up\r\n"],
+            false,
+            Some(true),
+        ),
+        row("S7 以 CR 重畫同一行", &["\r[ 6.0] wait # ", "\rretry $ ", "\r"], true, Some(true)),
+    ];
+    // S2：任意切批（逐字）。
+    rows.push(AfterHint {
+        name: "S2 同行 log 逐字發布",
+        split: "[ 6.0] port # 3, cost $ 5 # \r\n".chars().map(String::from).collect(),
+        adopt: true,
+        joined: Some(true),
+    });
+    rows
+}
+
+/// 每一列各跑「逐批發布」與「一次發布」；等待者都在全部到達之後才檢查。
+fn for_each_after_hint(mut check: impl FnMut(&str, &[&str], bool)) {
+    for row in after_hint_rows() {
+        let split: Vec<&str> = row.split.iter().map(String::as_str).collect();
+        check(&format!("{}／逐批", row.name), &split, row.adopt);
+        if let Some(adopt) = row.joined {
+            check(&format!("{}／一次", row.name), &[&row.split.concat()], adopt);
+        }
+    }
+}
+
+fn op3_answers(b: LoginRigBuilder) -> LoginRig {
+    b.on_secret("\r\nroot@opi:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@opi:~# "))
+        .build()
+}
+
+#[test]
+fn i361_login_step_adoption_by_content_after_prompt() {
+    for_each_after_hint(|name, after, adopt| {
+        let mut b = LoginRig::new().rx_after(2.5, "\r\nopi login: ");
+        for piece in after {
+            b = b.rx_after(2.5, piece);
+        }
+        let rig = op3_answers(b.on_eq("root", "root\r\nPassword: "));
+        let got = login(&rig, &op3());
+        if adopt {
+            assert_eq!(got, LoginOutcome::Ready, "{name}");
+            assert_eq!(tx(&rig), T_W, "{name}");
+        } else {
+            assert_eq!(got, failed("LOGIN_PROMPT_TIMEOUT"), "{name}");
+            assert_eq!(tx(&rig), ["\n"], "{name}：零帳號 TX");
+        }
+    });
+    // S5：已登入紀錄本身就不採用，之後有沒有 shell prompt 都一樣。
+    for after in [
+        vec!["Mon Dec 21 12:00:00\r\n", "root@opi:~# "],
+        vec!["Mon Dec 21 12:00:00\r\n", "root@opi:~# ", "LOG\r\n"],
+        vec!["Mon Dec 21 12:00:00\r\nroot@opi:~# LOG\r\n"],
+    ] {
+        let mut b = LoginRig::new().rx_after(2.5, "\r\nLast login: ");
+        for piece in &after {
+            b = b.rx_after(2.5, piece);
+        }
+        let rig = op3_answers(b);
+        assert_eq!(login(&rig, &op3()), failed("LOGIN_PROMPT_TIMEOUT"), "S5 {after:?}");
+        assert_eq!(tx(&rig), ["\n"], "S5 {after:?}：零帳號 TX");
+    }
+}
+
+#[test]
+fn i361_password_step_adoption_by_content_after_prompt() {
+    for_each_after_hint(|name, after, adopt| {
+        let mut chunks = vec!["root\r\nPassword: "];
+        chunks.extend(after);
+        let rig = op3_answers(
+            LoginRig::new()
+                .on_eq("", "\r\nopi login: ")
+                .on_eq_chunks("root", &chunks),
+        );
+        let got = login(&rig, &op3());
+        let sent = tx(&rig);
+        if adopt {
+            assert_eq!(got, LoginOutcome::Ready, "{name}");
+            assert_eq!(sent, T_W, "{name}");
+        } else {
+            assert!(!sent.contains(&"pw\n".to_string()), "{name}：零密碼 TX，{sent:?}");
+        }
+    });
+}
+
 #[test]
 fn i361_password_prompt_right_after_user_echo_and_log_matches() {
     // 帳號回顯、password 提示、同行 log 三次發布都在帳號 TX 返回之前完成。
