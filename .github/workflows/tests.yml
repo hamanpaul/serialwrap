@@ -9,6 +9,11 @@ permissions:
   contents: read
 
 jobs:
+  # concurrency：同一 PR 的新推送取消較舊的一輪，避免舊的一輪繼續占用並行名額（規則由 tests/test_ci_concurrency.py 鎖住）。
+  # - 逐 job 設定，不得放在 workflow 層級：會連帶取消進行中的自架 COM 測試，也會讓新一輪等舊一輪的匯總跑完才開始。
+  # - 只有 pull_request 會取消；其他事件以 run id 各自成組（同組即使不取消進行中的，也會取消排隊中的）。
+  # - labeled 事件只跑 COM job，不得取消進行中的測試，所以也各自成組。
+  # - 匯總 job 不設 concurrency：被取消的舊一輪，其匯總會判失敗，但只屬於舊提交；報告與 artifact 都以 run 區隔，不影響新一輪。
   # 整套 pytest 分批平行（一批一個 job；同名 job 是匯總，結論代表「整套通過」）：
   # - pytest-shard：無 re2 的整套分 8 批；pytest 核對全部批次的報告，每支收集到的測試恰好執行一次才通過。
   # - pytest-re2：安裝 google-re2，只跑可能受 re2 影響的測試檔（範圍由原始碼算出，理由與守門見該 job）。
@@ -19,6 +24,9 @@ jobs:
     # labeled 事件只為 windows-com-selfhosted 而開，其餘 job 不因加標籤而重跑（P2-T13 審查修正）
     if: github.event.action != 'labeled'
     runs-on: ubuntu-24.04  # ubuntu-latest 已是 26.04，setup-python 沒有釘死的 3.12.3
+    concurrency:
+      group: ${{ github.workflow }}-pytest-shard-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false  # 一批紅時其餘照跑，一輪就露出全部失敗（PR #278 同一原則）
@@ -772,6 +780,9 @@ jobs:
     # 證據索引檢查與兩個鎖檢查只放在 pytest job，不在此重複。
     if: github.event.action != 'labeled'
     runs-on: ubuntu-24.04  # ubuntu-latest 已是 26.04，setup-python 沒有釘死的 3.12.3
+    concurrency:
+      group: ${{ github.workflow }}-pytest-re2-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -802,6 +813,9 @@ jobs:
   bridge-tools:
     if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-bridge-tools-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -821,6 +835,9 @@ jobs:
   bridge-tools-windows:
     if: github.event.action != 'labeled'
     runs-on: windows-latest
+    concurrency:
+      group: ${{ github.workflow }}-bridge-tools-windows-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -842,6 +859,9 @@ jobs:
     # 正式 Windows L1 仍由 win-pytest.sh 以原凍結 selector 執行，judge 不變。
     if: github.event.action != 'labeled'
     runs-on: windows-latest
+    concurrency:
+      group: ${{ github.workflow }}-pytest-windows-shard-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     # 每批約 25～33 分鐘（含準備約 3 分鐘；整套合計約 173～190 分鐘，hosted runner 較慢時曾達 224 分鐘）。
     timeout-minutes: 75
     strategy:
