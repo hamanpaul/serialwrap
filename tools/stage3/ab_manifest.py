@@ -1744,6 +1744,10 @@ def _stage3_lock_errors(
     )
 
 
+# 長跑案例的 family 值（cases.yaml）；只做嚴格相等比對，不做大小寫或空白正規化。
+_LONGRUN_FAMILY = "longrun"
+
+
 def verify_case_coverage(
     m: AbManifest, *, repo_root: Path, base_revision: str | None = None, source_reader: Any = None,
     read_bytes: ReadBytes | None = None,
@@ -1755,7 +1759,37 @@ def verify_case_coverage(
     平台專屬案例不會在本平台執行，因此不影響本平台的涵蓋判定；本函式不另行拒收
     不符合 layer 或 platform 的已選案例。destructive 授權則依 plan 欄位表檢查
     case_ids 中所有能在案例目錄找到且標為 destructive 的案例，不受 layer／platform 篩選。
+
+    L3 另有一條放寬（編排者裁決，T6-2 L2／L3 接線設計 §3.4 D-5）：判斷「本層是否有案例引用某不變量」時，
+    `family` 恰為 ``"longrun"`` 且不在本次必要集合內的案例不計入——長跑不在 Stage 3 出口集合內，
+    不能因它而要求其他案例涵蓋該不變量。其餘判斷不變。被略過的不變量由
+    :func:`excluded_longrun_invariants` 取得，呼叫端必須把它寫進報告 notes，不得無聲略過。
     """
+    return _case_coverage(
+        m, repo_root=repo_root, base_revision=base_revision, source_reader=source_reader, read_bytes=read_bytes,
+    )[0]
+
+
+def excluded_longrun_invariants(
+    m: AbManifest, *, repo_root: Path, base_revision: str | None = None, source_reader: Any = None,
+    read_bytes: ReadBytes | None = None,
+) -> list[str]:
+    """回傳 L3 涵蓋核對因「不計入未入選的長跑案」而略過的不變量名稱（依固定的不變量順序）。
+
+    名稱屬於「放寬前本層有案例引用、放寬後沒有」者；也就是只被長跑案（family 為 ``"longrun"``、
+    不在必要集合內）引用的不變量。與有沒有已選案例涵蓋它無關。L1.5、L2 與未宣告的不變量一律不在內，
+    所以沒有長跑案的層回傳空清單。判斷與 :func:`verify_case_coverage` 共用同一段程式，兩者不會分歧。
+    """
+    return _case_coverage(
+        m, repo_root=repo_root, base_revision=base_revision, source_reader=source_reader, read_bytes=read_bytes,
+    )[1]
+
+
+def _case_coverage(
+    m: AbManifest, *, repo_root: Path, base_revision: str | None, source_reader: Any,
+    read_bytes: ReadBytes | None,
+) -> tuple[list[str], list[str]]:
+    """涵蓋核對本體：回傳 (違規清單, 因未入選長跑案而略過的不變量)。"""
     root = Path(repo_root).resolve()
     if root != m.repo_root:
         raise _invalid(f"manifest repo_root mismatch: loaded {m.repo_root} supplied {root}")
@@ -1780,6 +1814,18 @@ def verify_case_coverage(
             and m.platform in platforms
         )
 
+    # 長跑不在 Stage 3 出口集合內（OD-113）：只有 L3 才有長跑案；其他層完全不放寬。
+    relax_longrun = m.layer.casefold() == "l3"
+
+    def excluded_longrun(row: Mapping[str, Any]) -> bool:
+        case_id = row.get("case_id")
+        return (
+            relax_longrun
+            and row.get("family") == _LONGRUN_FAMILY
+            and not (isinstance(case_id, str) and case_id in required)
+        )
+
+    skipped: list[str] = []
     for invariant in _INVARIANTS:
         if invariant not in declared:
             continue
@@ -1789,11 +1835,14 @@ def verify_case_coverage(
             and invariant in (by_id[case_id].get("invariants") or [])
             for case_id in selected
         )
-        exists_for_layer = any(
-            isinstance(row, dict) and applies_to_target(row)
+        referencing = [
+            row for row in rows
+            if isinstance(row, dict) and applies_to_target(row)
             and invariant in (row.get("invariants") or [])
-            for row in rows
-        )
+        ]
+        exists_for_layer = any(not excluded_longrun(row) for row in referencing)
+        if referencing and not exists_for_layer:
+            skipped.append(invariant)
         if exists_for_layer and not covered:
             violations.append(f"invariant not covered: {invariant}")
 
@@ -1811,7 +1860,7 @@ def verify_case_coverage(
         )
     if m.platform == "windows" and m.dut.transport == "com0com-pair" and not m.test_device_allowlist:
         violations.append("windows com0com instance without test_device_allowlist")
-    return violations
+    return violations, skipped
 
 
 def _repo_relative_path(

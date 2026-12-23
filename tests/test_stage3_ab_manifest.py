@@ -4659,8 +4659,8 @@ def test_l3_longrun_case_of_another_layer_is_not_relaxed_and_not_reported(tmp_pa
     assert _skipped_invariants(manifest, tmp_path) == []
 
 
-def test_l3_each_invariant_is_decided_independently_and_listed_in_catalog_order(tmp_path):
-    """多個不變量各自判斷：只被未入選長跑案引用的列入（依 `invariant_ids` 順序），其餘照舊。"""
+def test_l3_each_invariant_is_decided_independently_and_listed_in_fixed_order(tmp_path):
+    """多個不變量各自判斷：只被未入選長跑案引用的列入（依固定的不變量順序），其餘照舊。"""
     manifest = _substitute_catalog(
         tmp_path,
         [_catalog_row("lr-case", family="longrun",

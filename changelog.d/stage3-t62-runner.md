@@ -5,9 +5,8 @@ scope: stage3
 
 A/B 執行器（`python3 -m tools.stage3 ab-run`）接上 Linux 的 L2 與 L3 硬體層，不再一律回「尚未交付」。
 
-**L3 目前還跑不起來**：L3 的案例中只有長跑案登記了 `zero_tx_on_reject` 這項不變量，而長跑不在 Stage 3 的範圍內。
-既有的凍結核對因此一定回報「不變量沒有涵蓋」，在取得 bench 鎖、起 daemon 之前就以 INFRA_ERROR 結束。這條核對規則要不要調整待裁決，
-這次沒有更動。L2 不受影響。
+L3 的凍結核對不再因長跑案而一定失敗：判斷「本層是否有案例引用某不變量」時，L3 中 `family` 為 `longrun` 且不在本次必要集合內的案例不計入
+（長跑不在 Stage 3 範圍內）。其他層、其他案例與「已選案例是否涵蓋」的判斷都沒有改變；長跑案在必要集合內卻沒被選到，仍然違規。
 
 - **開跑前先擋**：平台、執行地點、reset 與指紋命令、板子對照、鎖檔路徑等設定不合時，在取得 bench 鎖、起 daemon、碰板子之前就停下，結果是 INFRA_ERROR。
 - **整場只用一把 bench 鎖**：從第一側建立實例之前取得，到最後一側收尾完成才放開；期間 regression、realhw 等工具不會插進來。引擎沿用同一把鎖。
@@ -15,6 +14,7 @@ A/B 執行器（`python3 -m tools.stage3 ab-run`）接上 Linux 的 L2 與 L3 �
 - **收尾沒有確認就不起下一側**：停止、釋放驗證、殘留清點任何一項不通過或查不清楚，都記為 INFRA_ERROR，並保留該側的執行目錄供人工處理。中途按 Ctrl-C 也會停掉本側 daemon、放開鎖、寫出報告。
 - **B 側的產品失敗不會被收尾問題蓋掉**：整體結果仍是 FAIL。
 - 一側沒有任何案例真的執行時，報告不再宣稱該側身分已核實。
+- **L3 涵蓋核對略過的不變量可查**：`ab_manifest.excluded_longrun_invariants` 回傳因未入選的長跑案而略過的不變量名稱（正式 L3 Linux 必要集合恰為 `zero_tx_on_reject`），`verify_case_coverage` 的回傳型別不變。L1.5、L2 沒有長跑案，結果與放寬前相同。把略過的不變量寫進 A/B 報告 notes 的執行器接線尚未完成，完成前 L3 報告沒有這則 note。
 - L2／L3 的報告多了 `bench_lock`，每側多了 `activation`、`deactivation`、`dut_clean`、`dut_clean_violations`、`resources`。
 
 L1.5 的流程、報告欄位與結束碼都沒有改變。長跑與 Windows 硬體層不在這次範圍內，仍會在開跑前拒絕。
