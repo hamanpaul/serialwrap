@@ -1077,16 +1077,32 @@ entries:
   bc:BC-30:
     nodeids:
     - cargo:sw-core::i363_quiet_starvation::i363_arrow_tail_with_glued_log_not_prompt
+    - cargo:sw-core::i363_quiet_starvation::i363_arrow_veto_then_deadline_keeps_existing_exit
     - cargo:sw-core::i363_quiet_starvation::i363_background_ignores_q_and_cap
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_beyond_one_round_keeps_first_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_five_batches_keeps_first_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_four_batches_keeps_first_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_two_hundred_batches_keeps_first_tc
     - cargo:sw-core::i363_quiet_starvation::i363_cap_expires_mid_log_line
     - cargo:sw-core::i363_quiet_starvation::i363_cap_later_candidate_does_not_reset_tc
     - cargo:sw-core::i363_quiet_starvation::i363_completion_regex_ignores_q_and_cap
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_after_candidate_midline_log_no_rescue_default
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_after_candidate_midline_log_no_rescue_loose_shell
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_newline_led_log_no_rescue
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_overturned_candidate_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_quiet_overturned_output_line_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_single_newline_led_log_no_rescue
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_wins_tie
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_without_candidate_still_rescues
     - cargo:sw-core::i363_quiet_starvation::i363_extra_cap_adopts_tail_candidate
     - cargo:sw-core::i363_quiet_starvation::i363_extra_cap_survives_silence_chunk
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_deadline_probe_covers_unseen_batches
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_epoch_change_invalidates_tc_at_deadline
     - cargo:sw-core::i363_quiet_starvation::i363_extra_human_signal_after_tc_still_vetoes_cap
     - cargo:sw-core::i363_quiet_starvation::i363_extra_low_baud_cap_is_two_q
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_silence_cutoff_after_candidate_no_rescue
     - cargo:sw-core::i363_quiet_starvation::i363_extra_tc_is_publication_time_when_batches_coalesce
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_trimmed_candidate_deadline_rescues
     - cargo:sw-core::i363_quiet_starvation::i363_human_signal_vetoes_middle_candidate
     - cargo:sw-core::i363_quiet_starvation::i363_loose_regex_no_literal_under_log
     - cargo:sw-core::i363_quiet_starvation::i363_midoutput_prompt_like_split_q_commit_first
@@ -1103,13 +1119,21 @@ entries:
     - cargo:sw-core::i363_quiet_starvation::i363_noise_70ms_38400_phase_q_minus_1ns
     - cargo:sw-core::i363_quiet_starvation::i363_noise_70ms_9600
     - cargo:sw-core::i363_quiet_starvation::i363_old_prompt_never_completes_new_command
+    - cargo:sw-core::i363_quiet_starvation::i363_overturned_candidate_restarts_after_quiet_brcm
+    - cargo:sw-core::i363_quiet_starvation::i363_overturned_candidate_restarts_after_quiet_op3
     - cargo:sw-core::i363_quiet_starvation::i363_passthrough_unchanged
     - cargo:sw-core::i363_quiet_starvation::i363_prompt_like_tail_then_pause_known_limit
+    - cargo:sw-core::i363_quiet_starvation::i363_quiet_settled_midline_keeps_tc
     - cargo:sw-core::i363_quiet_starvation::i363_same_write_log_before_prompt
     - cargo:sw-core::i363_quiet_starvation::i363_same_write_newline_led_log
     - cargo:sw-core::i363_quiet_starvation::i363_same_write_prompt_glued_log
     - cargo:sw-core::i363_quiet_starvation::i363_streaming_output_longer_than_cap
     - cargo:sw-core::i363_quiet_starvation::i363_symbol_only_prompt_under_log
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_cost_is_linear_for_single_byte_batches
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_memory_is_bounded
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_midline_denial_keeps_earlier_lines
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_never_misses_an_eligible_batch
+    - cargo:sw-core::sw_core::command_completion::tests::i363_incremental_cleaner_equals_clean_text
     - cargo:sw-core::sw_core::line_quiet::tests::i363_starvation_cap_is_500ms_and_at_least_two_q
     - cargo:sw-core::sw_core::op_runner::tests::i363_quiet_starved_decision_invariants
     - cargo:sw-core::wal_writer::i363_quiet_starved_meta_is_accepted_only_before_quiet_due

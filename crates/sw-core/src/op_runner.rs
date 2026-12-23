@@ -23,7 +23,7 @@ use sw_proto::pyre::{compile, valid_completion_regex, PyFlags, PyRegex};
 
 use crate::arbiter::QueuedCommand;
 use crate::command_completion::{
-    CompletionDecision, CompletionEvaluator, CompletionHumanContext, DecisionKind, DecisionMethod,
+    CandidateScreen, CompletionDecision, CompletionEvaluator, CompletionHumanContext, DecisionKind, DecisionMethod,
     DecisionReason, Evaluation as CompletionEvaluation,
 };
 use crate::file_transfer::{
@@ -970,6 +970,13 @@ impl Drop for CompletionObservationGuard {
     }
 }
 
+/// 期限（或 silence cutoff）快照自己認不出候選、但先前的候選還在（規則 C-1a）。
+struct SurvivingCandidate {
+    stdout: String,
+    /// 該候選的判定；座標以期限快照為準。
+    decision: CompletionDecision,
+}
+
 fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u64) -> OpOutcome {
     let t = &ctx.profile.template;
     let mode = q.req.execution_mode().to_string();
@@ -1116,12 +1123,26 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     let mut completion_timeout_snapshot: Option<RxSnapshot> = None;
     let mut completion_timeout_observation: Option<LineDecisionObservation> = None;
     let mut completion_silence_expired = false;
+    let mut completion_surviving_candidate: Option<SurvivingCandidate> = None;
     let mut timeout_rescue_guard = None;
     #[cfg(feature = "test-fakes")]
     let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
     // t_c 屬於整筆命令，故等待條件建立在 silence chunk 迴圈之外。
-    let line_quiet = (mode == "line" && line_quiet_ns != 0)
-        .then(|| LineQuietWait::new(line_quiet_ns, tx_settled_at, line_activity_before_send, pre_offset));
+    let line_quiet = echo_prompt_re
+        .as_ref()
+        .filter(|_| mode == "line" && line_quiet_ns != 0)
+        .map(|prompt_re| {
+            let line_prefix = command_boundary
+                .as_ref()
+                .and_then(|boundary| boundary.line_prefix_before_from.as_deref());
+            LineQuietWait::new(
+                line_quiet_ns,
+                tx_settled_at,
+                line_activity_before_send,
+                pre_offset,
+                CandidateScreen::new(command, prompt_re, line_prefix, pre_offset),
+            )
+        });
     if let Some(evaluator) = echo_evaluator.as_ref() {
         // 一般命令改用 snapshot evaluator 後，仍讓既有 prompt-wait 屏障看見等待起點。
         #[cfg(feature = "test-fakes")]
@@ -1204,6 +1225,32 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         }
                     }
                 };
+            // C-1a：t_c 仍有效時再判一次候選是否還在。先看截到最後一個完整行的內容（含中間候選），
+            // 再看 t_c 那次的候選所在行是否仍以同一字面開頭；都不成立表示候選已被推翻，照舊走 recovery。
+            let surviving_candidate = |snapshot: &RxSnapshot| {
+                let seen = line_quiet.as_ref().and_then(LineQuietWait::candidate)?;
+                let complete_lines = snapshot.text.rfind('\n').map(|end| RxSnapshot {
+                    text: snapshot.text[..=end].to_string(),
+                    ..snapshot.clone()
+                });
+                complete_lines
+                    .into_iter()
+                    .chain(std::iter::once_with(|| snapshot.as_published_at(&seen)))
+                    .find_map(|earlier| {
+                        let (_, _, decision, _) = evaluate(&earlier)?;
+                        let decision = decision?;
+                        let stdout = evaluator.stdout_with_surviving_candidate(
+                            &snapshot.text,
+                            &earlier.text,
+                            &decision,
+                            snapshot.line_prefix_before_from.as_deref(),
+                            earlier.base == pre_offset
+                                && command_boundary.is_some()
+                                && !earlier.trimmed_before_from,
+                        )?;
+                        Some(SurvivingCandidate { stdout, decision })
+                    })
+            };
             let outcome = ctx.rx.wait_for_command_snapshot_until_from(
                 pre_offset, wait_deadline, human_tx_before, watermark_before,
                 &*ctx.clock, line_quiet.as_ref(), evaluate,
@@ -1246,6 +1293,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     observation,
                 } => {
                     if ctx.clock.mono_ns() >= deadline {
+                        completion_surviving_candidate =
+                            last_snapshot.as_ref().and_then(surviving_candidate);
                         completion_timeout_snapshot = last_snapshot;
                         completion_timeout_observation = observation;
                         break;
@@ -1324,14 +1373,22 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         } else {
                             None
                         };
+                    // C-1a：靜默 cutoff 與期限採同一分流；候選還在者不送救援鍵。
+                    let surviving = matches!(timeout_evaluation, CompletionEvaluation::Pending)
+                        .then(|| surviving_candidate(&snapshot))
+                        .flatten()
+                        .filter(|_| !human_tx_seen && !stale_identity);
                     if human_tx_seen
                         || matches!(
                             timeout_evaluation,
                             CompletionEvaluation::Uncertain { .. }
                         )
                         || stale_proven_candidate_stdout.is_some()
+                        || surviving.is_some()
                     {
-                        let stdout = stale_proven_candidate_stdout.unwrap_or_else(|| {
+                        let stdout = stale_proven_candidate_stdout
+                            .or(surviving.map(|surviving| surviving.stdout))
+                            .unwrap_or_else(|| {
                             evaluator.partial_stdout_with_tx_boundary_assumption(
                                 &snapshot.text,
                                 human,
@@ -1503,6 +1560,14 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             let intermediate_stdout = intermediate_candidate
                 .as_ref()
                 .map(|candidate| candidate.stdout.clone());
+            // C-1a：期限快照自己認不出候選、但先前的候選還在時，在此結算而不送救援鍵。
+            let surviving = completion_surviving_candidate.filter(|_| {
+                !stale_identity
+                    && !human_tx_seen
+                    && matches!(timeout_evaluation, CompletionEvaluation::Pending)
+                    && intermediate_candidate.is_none()
+                    && !evaluator.blocked_intermediate_arrow(&snapshot.text)
+            });
             if human_tx_seen
                 || matches!(
                     timeout_evaluation,
@@ -1515,10 +1580,15 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     || intermediate_stdout.is_some()
                 ))
                 || stale_proven_candidate_stdout.is_some()
+                || surviving.is_some()
             {
                 let has_stale_proven_candidate = stale_proven_candidate_stdout.is_some();
+                let (surviving_stdout, surviving_decision) = surviving
+                    .map(|surviving| (surviving.stdout, surviving.decision))
+                    .unzip();
                 let stdout = stale_proven_candidate_stdout
                     .or(intermediate_stdout)
+                    .or(surviving_stdout)
                     .unwrap_or(stdout);
                 if !stale_identity
                     && !human_tx_seen
@@ -1527,14 +1597,12 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     let mut decision = intermediate_candidate
                         .as_ref()
                         .map(|candidate| candidate.decision(false))
-                        .or(timeout_decision);
+                        .or(timeout_decision)
+                        .or(surviving_decision);
                     if let (Some(observation), Some(decision)) =
                         (completion_timeout_observation, decision.as_mut())
                     {
-                        decision.partial = true;
-                        if !decision.reasons.contains(&DecisionReason::QuietNotReached) {
-                            decision.reasons.insert(0, DecisionReason::QuietNotReached);
-                        }
+                        decision.mark_quiet_not_reached();
                         // 命令已中止（BC-22 h4c9）：期限判定同樣視為過期，不寫決策記號。此處已離開 RX／gate 鎖，
                         // 可阻塞等 fence 鎖；中止與寫入之間的交錯等同「判定已採用之後才中止」，照既有語意保留記號。
                         if !command_op_aborted(ctx, grant, cmd_id) {

@@ -1031,3 +1031,436 @@ fn i363_extra_cap_adopts_tail_candidate() {
     r.assert_meta("completed", "tail", &["quiet_starved"], Q_115200, tp + 495 * MS, cap_at);
     r.assert_tx_only(b"printf X\n");
 }
+
+// ---------------------------------------------------------------------------
+// 規則 C-1a：已記下 t_c、候選還在時，期限到以 U 結算（零救援 TX、session 不降級、佇列不沖）
+// ---------------------------------------------------------------------------
+
+/// 出貨 op3-template 的 prompt_regex：只認視窗尾端。
+const LOOSE_SHELL: &str = r".*[$#] $";
+/// 出貨 brcm-template 的 prompt_regex。
+const BRCM: &str = r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$";
+/// 出貨 prpl-template 的 prompt_regex 與其 prompt。
+const PRPL: &str = "(?m)^root@prplOS:.*# ";
+const PRPL_PROMPT: &str = "root@prplOS:/# ";
+
+fn profile_with_regex(regex: &str) -> String {
+    SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+}
+
+/// 期限前的持續 log：自 `D−255 ms` 起每 45 ms 一筆（tick 0～5），最後在 `D−10 ms` 停在半行 `KDBG:ti`。
+fn noise_then_half_line(r: &mut Rig, deadline: u64) {
+    for k in 0..=5_u64 {
+        r.publish(deadline - 255 * MS + 45 * MS * k, noise(k as usize).as_bytes());
+    }
+    assert!(!r.publish(deadline - 10 * MS, b"KDBG:ti"), "停在半行的快照沒有合格候選");
+}
+
+/// 板子對救援鍵的回應；只有走 recovery 的列會用到。
+fn answer_rescue(h: &ActorRig) {
+    h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+}
+
+/// 期限前先排入另一個 agent 的命令；回傳其 id 與「它的完成等待已開始」的通知。
+fn queue_other_agent(r: &Rig) -> (String, Receiver<()>) {
+    let id = r.h.submit_with("printf Y", |request| {
+        request.source = "agent:other".into();
+        request.timeout_s = 2.0;
+    });
+    assert_eq!(r.h.command_get(&id)["status"], PyValue::from("accepted"), "前一筆還在執行，先排隊");
+    let (entered_tx, entered) = bounded(1);
+    r.h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+    })));
+    (id, entered)
+}
+
+/// U 結算後，排隊中的命令沒有被沖掉，照常送出並完成。
+fn queued_command_completes(r: &mut Rig, queued: (String, Receiver<()>), prompt: &str) {
+    let (id, entered) = queued;
+    r.resume = unbounded().0;
+    entered.recv_timeout(SAFETY).expect("排隊中的命令在前一筆結算後開始");
+    r.h.inject_rx_reader_processed(format!("ck:6\r\nprintf Y\r\nY\r\n{prompt}").as_bytes());
+    advance_to(&r.h, r.h.clock.mono_ns() + Q_115200);
+    let record = r.h.wait_done(&id);
+    assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
+    assert_eq!(record["error_code"], PyValue::Null, "排隊中的命令不得被 recovery 沖掉：{record:?}");
+    r.assert_tx_only(b"printf X\nprintf Y\n");
+}
+
+/// prompt 在 D−300 ms 出現、之後持續 log、期限當下停在半行：U、零救援，排隊中的命令照常執行。
+fn deadline_after_candidate_row(regex: &str, prompt: &str) {
+    let h = product_rig(&profile_with_regex(regex), prompt);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let queued = queue_other_agent(&r);
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"), "prompt 之前沒有候選");
+    assert!(r.publish(deadline - 300 * MS, prompt.as_bytes()));
+    noise_then_half_line(&mut r, deadline);
+    let record = r.times_out_at(deadline);
+    r.assert_uncertain(&record, &format!("X\n{}\nKDBG:ti", noise_lines(0..=5)));
+    r.assert_meta("deadline", "middle", MIDDLE_DEADLINE, Q_115200, deadline - 10 * MS, deadline);
+    queued_command_completes(&mut r, queued, prompt);
+}
+
+#[test]
+fn i363_deadline_after_candidate_midline_log_no_rescue_loose_shell() {
+    deadline_after_candidate_row(LOOSE_SHELL, READY_PROMPT);
+}
+
+#[test]
+fn i363_deadline_after_candidate_midline_log_no_rescue_default() {
+    deadline_after_candidate_row(PRPL, PRPL_PROMPT);
+}
+
+/// log 以換行開頭、行尾不換行：每個快照都停在半行，C 到期後也沒有可採用的快照，期限以 U 結算。
+/// `continuous=false` 時只有一筆、之後完全安靜；停在半行不清除 t_c，結果相同。
+fn newline_led_log_row(continuous: bool) {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let (tp, deadline) = (r.t0 + MS, r.t0 + 2_000 * MS);
+    assert!(r.publish(tp, RESPONSE));
+    let last = if continuous { 43 } else { 0 };
+    for k in 0..=last {
+        let log = format!("\r\nKDBG:tick:{k}");
+        let at = tp + 45 * MS * (k as u64 + 1);
+        if at < tp + CAP {
+            assert!(!r.publish(at, log.as_bytes()), "停在半行（k={k}）");
+            continue;
+        }
+        // 上限已到：不再逐批停住，改由採用路徑判定「沒有可採用的快照」。
+        advance_to(&r.h, at);
+        r.h.inject_rx_reader_processed(log.as_bytes());
+        r.release();
+        r.wait_event(LineQuietEvent::NoCandidate { at_ns: at });
+        r.assert_running("停在半行，上限到期也不採用");
+    }
+    let record = if r.held {
+        r.times_out_at(deadline)
+    } else {
+        advance_to(&r.h, deadline);
+        r.wait_event(LineQuietEvent::DeadlineClassified { at_ns: deadline });
+        r.h.wait_done(&r.id)
+    };
+    r.assert_uncertain(&record, &format!("X\n\n{}", noise_lines(0..=last)));
+    let anchor = tp + 45 * MS * (last as u64 + 1);
+    r.assert_meta("deadline", "middle", MIDDLE_DEADLINE, Q_115200, anchor, deadline);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i363_deadline_newline_led_log_no_rescue() {
+    newline_led_log_row(true);
+}
+
+#[test]
+fn i363_deadline_single_newline_led_log_no_rescue() {
+    newline_led_log_row(false);
+}
+
+/// 候選其實是被切開的命令 echo（`xmldump 2>`＋`/dev/null`），之後命令真的卡住：候選已被推翻，照舊送救援鍵。
+/// `noisy` 時 Q 從未滿過、t_c 沒有作廢（期限 400 ms 早於上限），靠「候選所在行已是命令 echo」判定推翻。
+#[test]
+fn i363_deadline_overturned_candidate_still_rescues() {
+    for noisy in [false, true] {
+        let h = product_rig(&profile_with_regex(BRCM), READY_PROMPT);
+        answer_rescue(&h);
+        let timeout = if noisy { 400 * MS } else { 2_000 * MS };
+        let mut r = Rig::start(h, Q_115200, "xmldump 2>/dev/null", |request| {
+            request.timeout_s = timeout_of(timeout);
+        });
+        let deadline = r.t0 + timeout;
+        assert!(r.publish(r.t0 + MS, b"xmldump 2>"), "echo 切在 `>` 之後，暫時是尾端候選");
+        assert!(!r.publish(r.t0 + 3 * MS, b"/dev/null\r\n"), "補完後是命令 echo，不是候選");
+        if noisy {
+            for k in 0..=7_u64 {
+                assert!(!r.publish(r.t0 + 3 * MS + 45 * MS * (k + 1), noise(k as usize).as_bytes()));
+            }
+        }
+        let record = r.times_out_at(deadline);
+        assert_rescued(&r, &record, b"xmldump 2>/dev/null\n\x03");
+    }
+}
+
+/// 輸出行在 `2>` 之後被切開而短暫像 prompt，補完整行後安靜到期限：Q 已滿、當時沒有候選，t_c 作廢（C-2a），
+/// 即使該行仍以同一段文字開頭，也照舊送救援鍵。
+#[test]
+fn i363_deadline_quiet_overturned_output_line_still_rescues() {
+    let h = product_rig(&profile_with_regex(BRCM), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(r.publish(r.t0 + MS, b"printf X\r\nsh -c a 2>"), "輸出行的前半暫時是尾端候選");
+    assert!(!r.publish(r.t0 + 3 * MS, b"b.log\r\n"), "補完後不是候選");
+    let record = r.times_out_at(deadline);
+    assert_rescued(&r, &record, b"printf X\n\x03");
+}
+
+/// 走既有 recovery：送出設定的救援鍵，板子回 prompt。
+fn assert_rescued(r: &Rig, record: &PyDict, tx: &[u8]) {
+    assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
+    assert_eq!(record["error_code"], PyValue::Null, "{record:?}");
+    assert_eq!(record["partial"], PyValue::Bool(true), "{record:?}");
+    assert_eq!(record["recovery_action"], PyValue::from("CTRL_C"), "{record:?}");
+    assert_eq!(tx_since(&r.h, r.tx_count), tx, "救援鍵恰送一次");
+    assert!(decision_metas(&r.h, &r.id).is_empty(), "沒有候選的期限出口不寫 decision META");
+}
+
+/// 守門：期限前從來沒有合格候選，照舊送救援鍵。
+#[test]
+fn i363_deadline_without_candidate_still_rescues() {
+    for regex in [LOOSE_SHELL, "(?m)^root@t:.*# "] {
+        let h = product_rig(&profile_with_regex(regex), READY_PROMPT);
+        answer_rescue(&h);
+        let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+        let deadline = r.t0 + 2_000 * MS;
+        assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"));
+        noise_then_half_line(&mut r, deadline);
+        let record = r.times_out_at(deadline);
+        assert_rescued(&r, &record, b"printf X\n\x03");
+    }
+}
+
+/// 守門：`=>` 結尾的行被否決、不起算 t_c，期限到時照原本的路徑：
+/// 視窗停在完整行時以否決結算（不救援），停在半行時走 recovery。
+#[test]
+fn i363_arrow_veto_then_deadline_keeps_existing_exit() {
+    const ARROW: &[u8] = b"get X\r\nX.Timeout => 0\r\nX.DNSServer => ";
+    let profile = profile_with_regex(r"(?m)[>#]\s*$");
+    for half_line in [false, true] {
+        let h = product_rig(&profile, READY_PROMPT);
+        answer_rescue(&h);
+        let mut r = Rig::start(h, Q_115200, "get X", |_| {});
+        let deadline = r.t0 + 2_000 * MS;
+        assert!(!r.publish(deadline - 300 * MS, ARROW), "`=>` 尾行不是候選");
+        if half_line {
+            noise_then_half_line(&mut r, deadline);
+            let record = r.times_out_at(deadline);
+            assert_rescued(&r, &record, b"get X\n\x03");
+        } else {
+            for k in 0..=5_u64 {
+                assert!(!r.publish(deadline - 255 * MS + 45 * MS * k, noise(k as usize).as_bytes()));
+            }
+            let record = r.times_out_at(deadline);
+            r.assert_uncertain(
+                &record,
+                &format!("X.Timeout => 0\nX.DNSServer => {}", noise_lines(0..=5)),
+            );
+            assert!(decision_metas(&r.h, &r.id).is_empty(), "否決的期限出口不寫 decision META");
+            r.assert_tx_only(b"get X\n");
+        }
+    }
+}
+
+/// 候選與半行 log 都在等待者來得及檢查之前發布、期限已到：期限結算仍認得這個候選。
+/// 這一列的 prompt 所在行自己就是半行（`root@t:/# KDBG:ti`），靠「該行仍以同一個候選字面開頭」成立。
+#[test]
+fn i363_extra_deadline_probe_covers_unseen_batches() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(deadline - 30 * MS, b"printf X\r\nX\r\n"));
+    // 等待者仍停在 echo 批；以下兩批它都還沒看過。
+    for (at, bytes) in [(deadline - 20 * MS, &b"root@t:/# "[..]), (deadline - 10 * MS, b"KDBG:ti")] {
+        advance_to(&r.h, at);
+        r.h.inject_rx_reader_processed(bytes);
+    }
+    let record = r.times_out_at(deadline);
+    r.assert_uncertain(&record, "X\nKDBG:ti");
+    r.assert_meta("deadline", "tail", &["quiet_not_reached"], Q_115200, deadline - 10 * MS, deadline);
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 靜默 cutoff（`min(timeout_s, 30 s)`，早於絕對期限）與期限採同一分流：已有 t_c 就不送救援鍵。
+#[test]
+fn i363_extra_silence_cutoff_after_candidate_no_rescue() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |request| {
+        request.timeout_s = 0.2;
+        request.expected_duration_s = Some(2.0);
+    });
+    let tp = r.t0 + MS;
+    assert!(r.publish(tp, RESPONSE));
+    assert!(!r.publish(tp + 45 * MS, b"KDBG:ti"));
+    // 之後完全沒有 RX：第一個 200 ms 內有新 RX 而重入續等，第二個 200 ms 全程靜默而結束。
+    let (entered_tx, entered) = bounded(1);
+    r.h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+    })));
+    advance_to(&r.h, r.t0 + 200 * MS);
+    r.release();
+    entered.recv_timeout(SAFETY).expect("第一個 silence chunk 到期後重入等待");
+    r.resume = unbounded().0;
+    r.assert_running("第二個 silence chunk 期間");
+    advance_to(&r.h, r.t0 + 400 * MS);
+    let record = r.h.wait_done(&r.id);
+    r.assert_uncertain(&record, "X\nKDBG:ti");
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// t_c 的候選已被 RX 視窗裁掉，視窗內也沒有其他候選：無法確認候選還在，照舊走 recovery。
+#[test]
+fn i363_extra_trimmed_candidate_deadline_rescues() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"));
+    assert!(r.publish(deadline - 100 * MS, b"root@t:/# "));
+    // 超過 131072 字元的 log，結尾停在半行。
+    let flood = format!("{}KDBG:ti", "KDBG:flood:0123456789012345678901234567890123456789\r\n".repeat(2_600));
+    advance_to(&r.h, deadline - 50 * MS);
+    r.h.inject_rx_reader_processed(flood.as_bytes());
+    r.release();
+    assert!(!r.wait_batch(b"KDBG:ti"));
+    assert!(!r.h.rx.snapshot_from(0).text.contains(READY_PROMPT), "候選必須已被視窗裁掉");
+    let record = r.times_out_at(deadline);
+    assert_rescued(&r, &record, b"printf X\n\x03");
+}
+
+/// 記下 t_c 之後連線世代改變：t_c 失效，期限照原本的路徑（recovery）。
+#[test]
+fn i363_extra_epoch_change_invalidates_tc_at_deadline() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"));
+    assert!(r.publish(deadline - 300 * MS, b"root@t:/# "));
+    noise_then_half_line(&mut r, deadline);
+    let epoch = r.h.rx.watermark().0;
+    r.h.rx.set_watermark_epoch_only_for_test(epoch + 1);
+    let record = r.times_out_at(deadline);
+    assert_rescued(&r, &record, b"printf X\n\x03");
+}
+
+// ---------------------------------------------------------------------------
+// 積壓：t_c 與等待者被排程的早晚無關
+// ---------------------------------------------------------------------------
+
+/// 等待者停在 echo 批（t0＋1 ms）時，先發布 `before` 批 `y`，prompt 在 t0＋2 ms 發布，其後 3～6 ms 之間再發布
+/// `extra` 批 `x`（停在半行）才放行；7 ms 補換行，之後每 45 ms 一行完整 log。期限 504 ms 介於正確的上限（2＋500 ms）與
+/// 「從補換行那批起算」的錯誤上限（7＋500 ms）之間，所以只有 t_c＝2 ms 才會完成。
+fn backlog_row(before: usize, extra: usize) {
+    let mut r = Rig::start(product_rig(SHELL_PROFILE, READY_PROMPT), Q_115200, "printf X", |request| {
+        request.timeout_s = timeout_of(504 * MS);
+    });
+    let t0 = r.t0;
+    assert!(!r.publish(t0 + MS, b"printf X\r\n"), "只有 echo，沒有候選");
+    let tc = t0 + 2 * MS;
+    for k in 1..=before as u64 {
+        advance_to(&r.h, t0 + MS + MS * k / (before as u64 + 1));
+        r.h.inject_rx_reader_processed(b"y");
+    }
+    advance_to(&r.h, tc);
+    r.h.inject_rx_reader_processed(b"X\r\nroot@t:/# ");
+    for k in 1..=extra as u64 {
+        advance_to(&r.h, tc + 4 * MS * k / extra as u64);
+        r.h.inject_rx_reader_processed(b"x");
+    }
+    r.release();
+    assert!(!r.wait_batch(b"x"), "最新快照停在半行，本身沒有合格候選");
+    assert!(r.publish(t0 + 7 * MS, b"\r\n"));
+    assert_eq!(r.noise_until(0, t0 + 53 * MS, 45 * MS, tc + CAP), 10);
+    let record = r.commits_at(tc + CAP);
+    r.assert_done(&record, &format!("{}X\n{}\n{}", "y".repeat(before), "x".repeat(extra), noise_lines(0..=9)), true);
+    r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, t0 + 458 * MS, tc + CAP);
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 對照：連 prompt 共四批積壓。
+#[test]
+fn i363_backlog_four_batches_keeps_first_tc() {
+    backlog_row(0, 3);
+}
+
+/// 連 prompt 共五批積壓：不得因批數而漏記第一個 t_c。
+#[test]
+fn i363_backlog_five_batches_keeps_first_tc() {
+    backlog_row(0, 4);
+}
+
+/// 大量積壓（連 prompt 共 201 批）。
+#[test]
+fn i363_backlog_two_hundred_batches_keeps_first_tc() {
+    backlog_row(0, 200);
+}
+
+/// 積壓超過一輪檢查的批數上限：沒處理完的批次與游標保留，接著做完才會睡眠。
+#[test]
+fn i363_backlog_beyond_one_round_keeps_first_tc() {
+    backlog_row(1_500, 4);
+}
+
+// ---------------------------------------------------------------------------
+// 規則 C-2a：Q 已滿過、當時沒有候選且停在完整行時，t_c 作廢，之後的候選重新起算
+// ---------------------------------------------------------------------------
+
+/// 命令 echo 被切開而短暫命中 regex（t_c）；補完後安靜超過 Q；`t0＋1000 ms` 起才有輸出，真 prompt 5 ms 後到。
+/// `late` 時等待者從頭停住，三批積壓後才放行：結果必須相同。
+fn overturned_then_output_row(regex: &str, echo: [&str; 2], output: &str, rest: &str, late: bool) {
+    let command = format!("{}{}", echo[0], echo[1].trim_end());
+    let mut r = Rig::start(product_rig(&profile_with_regex(regex), READY_PROMPT), Q_115200, &command, |_| {});
+    let t0 = r.t0;
+    if late {
+        assert!(!r.wait_batch(b""), "停在任何回應之前");
+        for (at, bytes) in [(t0 + MS, echo[0]), (t0 + 3 * MS, echo[1])] {
+            advance_to(&r.h, at);
+            r.h.inject_rx_reader_processed(bytes.as_bytes());
+        }
+    } else {
+        assert!(r.publish(t0 + MS, echo[0].as_bytes()), "echo 的前半暫時是尾端候選");
+        assert!(!r.publish(t0 + 3 * MS, echo[1].as_bytes()), "補完後不是候選");
+        let settled = t0 + 3 * MS + Q_115200;
+        advance_to(&r.h, settled);
+        r.release();
+        r.wait_event(LineQuietEvent::NoCandidate { at_ns: settled });
+    }
+    // 已超過「短暫候選＋C」：若 t_c 沒有作廢，這一批當下就會被採用，後續輸出遺失。
+    assert!(r.publish(t0 + 1_000 * MS, output.as_bytes()), "輸出含 prompt 樣式行");
+    let rest_at = t0 + 1_005 * MS;
+    assert!(r.publish(rest_at, format!("{rest}root@t:/# ").as_bytes()));
+    let record = r.commits_at(rest_at + Q_115200);
+    r.assert_done(&record, format!("{output}{rest}").replace("\r\n", "\n").trim_end_matches('\n'), false);
+    r.assert_meta("completed", "tail", &[], Q_115200, rest_at, rest_at + Q_115200);
+    r.assert_tx_only(format!("{command}\n").as_bytes());
+}
+
+#[test]
+fn i363_overturned_candidate_restarts_after_quiet_brcm() {
+    for late in [false, true] {
+        overturned_then_output_row(BRCM, ["xmldump 2>", "/dev/null\r\n"], "<a>\r\n<b>\r\n", "</a>\r\n", late);
+    }
+}
+
+#[test]
+fn i363_overturned_candidate_restarts_after_quiet_op3() {
+    for late in [false, true] {
+        overturned_then_output_row(LOOSE_SHELL, ["grep '# ", "' cfg\r\n"], "# a\r\n# b\r\n", "# c\r\n", late);
+    }
+}
+
+/// Q 滿時停在半行：不作廢。該行在 t_c＋C 之後才補完，當下即以飢餓上限採用（A13 的安靜版）。
+#[test]
+fn i363_quiet_settled_midline_keeps_tc() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(r.publish(tp, RESPONSE));
+    let half_at = tp + 45 * MS;
+    assert!(!r.publish(half_at, b"KDBG:ti"));
+    advance_to(&r.h, half_at + Q_115200);
+    r.release();
+    r.wait_event(LineQuietEvent::NoCandidate { at_ns: half_at + Q_115200 });
+    let done_at = tp + 600 * MS;
+    advance_to(&r.h, done_at);
+    r.h.inject_rx_reader_processed(b"ck:0\r\n");
+    r.wait_event(LineQuietEvent::Committed { at_ns: done_at });
+    let record = r.h.wait_done(&r.id);
+    r.assert_done(&record, "X\nKDBG:tick:0", true);
+    r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, done_at, done_at);
+    r.assert_tx_only(b"printf X\n");
+}
