@@ -560,8 +560,9 @@ class L23Runner(fs.SuitesRunner):
         timeout: float | None = None,
         cwd: Path | None = None,
         bytes_output: bool = False,
+        **options: Any,
     ) -> CmdResult:
-        result = super().__call__(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
+        result = super().__call__(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output, **options)
         kind = self.calls[-1]["kind"]
         call_argv = [str(token) for token in argv]
         call_env = dict(env or {})

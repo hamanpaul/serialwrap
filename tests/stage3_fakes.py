@@ -1209,6 +1209,8 @@ class FakeProbe:
         self.calls: list[tuple[str, object]] = []
         # scan_by_exe 每次收到的 not_before，依呼叫順序。
         self.scan_not_before: list[int | None] = []
+        # scan_by_exe 每次收到的映像檢查結果（2026-12-23 裁決）；沒傳時為 False。
+        self.scan_image_checked: list[object] = []
 
     def _next(self, method: str, key: object, default: T) -> T:
         self.calls.append((method, key))
@@ -1230,13 +1232,14 @@ class FakeProbe:
         key = match_paths[0] if match_paths else ""
         return self._next("by_exe", key, ())
 
-    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> Any:
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None, image_checked: bool = False) -> Any:
         # 2026-12-01 編排者裁決「5B-1 開工時的兩項」第 3 項：scan 序列直接給 ExeScan（或任意值、None）；
         # 該鍵沒有 scan 序列時由 by_exe 序列導出、excluded 為空，既有以 by_exe 驅動的測試不受影響。
         from tools.stage3.release_check import ExeScan
 
         key = match_paths[0] if match_paths else ""
         self.scan_not_before.append(not_before)
+        self.scan_image_checked.append(image_checked)
         if key in self._sequences["scan"]:
             return self._next("scan", key, None)
         pids = self._next("by_exe", key, ())

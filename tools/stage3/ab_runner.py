@@ -1,8 +1,9 @@
-"""依序執行 Stage 3 L1.5 凍結 manifest 指定的 A/B 案例。"""
+"""依序執行 Stage 3 凍結 manifest 指定的 A/B 案例：L1.5，以及 Linux 的 L2／L3 硬體層。"""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import platform
@@ -16,7 +17,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
-from tools.stage3 import ab_diff, ab_manifest, ab_verdict, dut_state, jsonio, proc, reason_codes, release_check, suites
+from tools.stage3 import (
+    ab_diff, ab_manifest, ab_verdict, bench_guard, dut_state, jsonio, l23_compare, proc, reason_codes, release_check,
+    side_daemon, side_resources, suites,
+)
 from tools.stage3.ab_manifest import AbManifest, AbSide
 from tools.stage3.proc import Runner, Spawner, run_cmd
 from tools.stage3.reason_codes import HarnessError
@@ -25,6 +29,8 @@ from tools.stage3.suites import SuiteRun
 
 
 VERDICT_PRECEDENCE: tuple[str, ...] = ("FAIL", "BASELINE_INVALID", "INFRA_ERROR", "ABORTED", "PASS")
+# 需要實體板的層：多了守門、bench 鎖、起停本側 daemon 與殘留清點（T6-2 L2／L3 接線設計 §2.1）。
+_HARDWARE_LAYERS = ("l2", "l3")
 _CAP_SYS_ADMIN = 1 << 21
 _CASE_SET_PREFIXES = (
     "required case missing:",
@@ -58,6 +64,8 @@ class SideResult:
     abort_code: str | None
     notes: tuple[str, ...] = ()
     release_error: str | None = None
+    # 硬體層多出的事實（RN-4 的報告欄位由它投影）；L1.5 為 None，報告不會多出鍵。
+    hardware: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -273,6 +281,26 @@ class _SideProgress:
     finish_owned: Callable[..., None] | None = None
     # 本側凍結案例；身分未通過時用來判斷哪些來源不受單案級違規影響。預設為空，等於全部列未核實。
     case_ids: tuple[str, ...] = ()
+    # 以下只有硬體層使用（T6-2 L2／L3 接線設計 §2.6、§2.10）。旗標與結果的保存規則同上：
+    # 進入外部函式前一刻才設「已進入」，結果在返回的同一敘述保存。
+    layer: str = "l1.5"
+    # 本側開始的 boot-relative ticks（裁決：每側在起 daemon 之前各取一次）；L1.5 沿用整場的值。
+    started_ticks: int | None = None
+    dut_clean: dict[str, Any] | None = None
+    activate_entered: bool = False
+    activate_failed: bool = False
+    ownership: side_daemon.Ownership | None = None
+    deactivation: side_daemon.Deactivation | None = None
+    deactivate_attempts: int = 0
+    deactivate_failure: str | None = None
+    deactivate_recorded: bool = False
+    stop_calls: int = 0
+    listener_wait_s: float = 0.0
+    survey: side_resources.Survey | None = None
+    survey_attempts: int = 0
+    resources_recorded: bool = False
+    # 要不要保留 RUN_DIR：沒有決定過（None）就不刪；決定要刪時為空字串，要保留時為原因。
+    retain_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.identity_violations is None:
@@ -299,6 +327,53 @@ class _SideProgress:
             assert self.notes is not None
             self.notes.append(note)
 
+    @property
+    def activation_outcome(self) -> str:
+        """AC-4 判定表的「起 daemon 的結果」；被中斷或沒存下所有權都是「沒返回」。"""
+        if not self.activate_entered:
+            return side_daemon.NOT_ENTERED
+        if self.ownership is not None:
+            return side_daemon.STARTED
+        return side_daemon.START_FAILED if self.activate_failed else side_daemon.NO_RETURN
+
+    def deactivate_problems(self) -> list[str]:
+        """停止結果的問題；空的才表示本側 daemon 已確認停止，或根本沒有起過。"""
+        ended = self.deactivation
+        problems: list[str] = []
+        # 結果沒存下的那幾次 stop：daemon 可能正在停。重試看到「沒有人監聽」不能當成它自己結束。
+        if self.stop_calls > (1 if ended is not None and ended.row == 2 else 0):
+            problems += ["stop 已送出但等待被中斷，釋放未確認（其後的核對結果是重試時的狀態）"]
+        if ended is None:
+            problems += [f"deactivate result unavailable: {self.deactivate_failure or 'not attempted'}"]
+        else:
+            problems += [*ended.problems]
+        return problems
+
+    def resource_problems(self) -> list[str]:
+        """殘留清點的問題；沒有清點結果就是查不清楚。"""
+        if self.survey is None:
+            return ["side resource scan unavailable (survey)"]
+        return [*self.survey.problems]
+
+    def hardware_facts(self) -> dict[str, Any] | None:
+        """硬體層每側多出的事實，只取已保存的值；報告欄位由 ``_hardware_report`` 投影。L1.5 回 None。"""
+        if self.layer not in _HARDWARE_LAYERS:
+            return None
+        return {
+            "dut_clean": self.dut_clean,
+            "activation_outcome": self.activation_outcome,
+            "ownership": self.ownership,
+            "deactivation": self.deactivation,
+            "deactivate_recorded": self.deactivate_recorded,
+            "deactivate_problems": self.deactivate_problems(),
+            "listener_wait_s": self.listener_wait_s,
+            "survey": self.survey,
+            "resources_recorded": self.resources_recorded,
+            "resource_problems": self.resource_problems(),
+            "cleanup_returned": self.cleanup_returned,
+            "retain_reason": self.retain_reason,
+        }
+
     def result(self) -> SideResult:
         return SideResult(
             label=self.label,
@@ -317,6 +392,7 @@ class _SideProgress:
             abort_code=self.abort_code,
             notes=tuple(_unique(self.notes or ())),
             release_error=self.release_error,
+            hardware=self.hardware_facts(),
         )
 
 
@@ -331,6 +407,7 @@ class _RoundProgress:
     t7_rows: Any = None
     report_refs: dict[str, str] | None = None
     both_verified: bool = False
+    started_at: str | None = None    # 本次執行的開始時間；硬體層逐案比較用它判斷登記豁免是否到期（CP-8）
 
     def __post_init__(self) -> None:
         if self.notes is None:
@@ -514,6 +591,11 @@ def _emit_candidate(
 
 
 _POST_TREE_POINTS = ("side.post_bundle_tree", "side.post_runtime_tree")
+# 硬體層多出的收尾接點；結果沒存下時，衍生事件以它們為成因。不寫進 ``release_error``：那是釋放驗證自己的欄位。
+_HARDWARE_FINISH_POINTS = ("side.deactivate", "side.resources")
+# DT 的判定限制：reset 可能要透過受測 daemon 下命令，daemon 壞掉時會停在這裡，不能直接當成環境問題。
+_DUT_CLEAN_LIMIT_NOTE = ("dut readiness depends on the daemon under test; read dut_clean before treating this as an "
+                         "environment problem")
 
 
 def _journal_count(
@@ -708,8 +790,10 @@ def _raised_in(exc: BaseException, code: Any) -> bool:
     return False
 
 
-def _cleanup_entries(state: _RunState, round_number: int, label: str, callee_code: Any) -> int:
-    """本輪、本側外部 cleanup「已進入」的次數（純讀 journal）。
+def _cleanup_entries(
+    state: _RunState, round_number: int, label: str, callee_code: Any, point: str = "side.cleanup",
+) -> int:
+    """本輪、本側外部 cleanup「已進入」的次數（純讀 journal）。硬體層的停止與清點以 ``point`` 共用同一算法。
 
     已進入外部：觀察到返回、一般例外（Exception），或 K／S 的 traceback 經過外部被呼叫者
     （`dut_state.cleanup_instance`，`callee_code` 為它的 code object）的 frame。
@@ -718,7 +802,7 @@ def _cleanup_entries(state: _RunState, round_number: int, label: str, callee_cod
     """
     entered = 0
     for row in state.journal.events:
-        if row["point"] != "side.cleanup" or row["round"] != round_number or row["side"] != label:
+        if row["point"] != point or row["round"] != round_number or row["side"] != label:
             continue
         if row["kind"] == "observation":
             entered += 1
@@ -787,6 +871,10 @@ def run_ab(
     report_attempt = 0
     exit_done: set[str] = set()
     exit_reentries = 0
+    # 硬體層才會用到的執行狀態。bench_lock 的 "file" 鍵存在就表示鎖檔開過，由共同出口負責放開。
+    hardware = manifest.layer in _HARDWARE_LAYERS
+    bench_settings: suites.BenchSettings | None = None
+    bench_lock: dict[str, Any] = {}
 
     def secure_output() -> bool:
         """預安全階段：建立並證明輸出目錄。由驅動迴圈呼叫；其中逸出的例外由驅動迴圈的外層保護處理。"""
@@ -884,6 +972,66 @@ def run_ab(
             raise HarnessError("HARNESS_MANIFEST_INVALID", f"out_dir not secured: {_safe_type_name(cause)}") from cause
         return output_secured
 
+    def acquire_bench_lock(lock_path: str) -> str | None:
+        """LK-1：與引擎相同的鎖檔與做法。取得時回 None；別人持有時回受控原因，其他錯誤照常拋出。"""
+        import fcntl  # 只有 POSIX 的硬體層會走到；Windows 也要能載入本模組
+
+        bench_lock["path"] = lock_path
+        Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+        # 開檔的同一敘述就存下檔案物件：之後任何時刻被打斷，共同出口都看得到、放得開。
+        # 有沒有關掉由檔案物件自己記住，重複關檔沒有作用，也不會關到已被重用的編號。
+        bench_lock["file"] = io.FileIO(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+")
+        lock_file: io.FileIO = bench_lock["file"]
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # 先關檔再放棄所有權：關檔之前被打斷，仍由共同出口關掉。
+            lock_file.close()
+            del bench_lock["file"]
+            return "bench lock held by another process"
+        descriptor = lock_file.fileno()
+        opened = os.fstat(descriptor)
+        bench_lock["device"] = opened.st_dev
+        bench_lock["inode"] = opened.st_ino
+        acquired_at = _timestamp(now)
+        bench_lock["acquired_at"] = acquired_at
+        return None
+
+    def prepare_bench() -> None:
+        """GT-2 與 LK-1：靜態預檢通過後才取鎖；兩者都在建立任何實例之前，不通過就停止全部側別。"""
+        nonlocal bench_settings
+        if state.journal.block_sides or state.journal.stop_run:
+            return
+        ok, prechecked, _ = _call_dependency(
+            state, "run.hardware_precheck", _hardware_precheck, manifest,
+            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+        )
+        if not ok:
+            return
+        problems, settings = prechecked
+        if problems or settings is None:
+            _emit_candidate(state, "run.hardware_precheck", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                            stop="block_sides")
+            state.notes.extend(problems)
+            return
+        bench_settings = settings
+        ok, refused, _ = _call_dependency(
+            state, "run.bench_lock", acquire_bench_lock, settings.lock_path,
+            general_reason="HARNESS_SUITE_INFRA_ERROR", general_stop="block_sides",
+        )
+        if not ok:
+            refused_label = _exception_label(refused)
+            state.notes.append(f"bench lock unavailable: {refused_label}")
+            return
+        if refused is not None:
+            _emit_candidate(state, "run.bench_lock", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+                            stop="block_sides")
+            state.notes.append(refused)
+            return
+        # LK-3：只寫編號；真的把描述子交出去的只有引擎那一次呼叫（``proc.engine_run_options``）。
+        descriptor = bench_lock["file"].fileno()
+        base_env[proc.BENCH_LOCK_FD_ENV] = str(descriptor)
+
     def main_flow() -> None:
         """主流程。逸出的例外由驅動迴圈以 run.unhandled 入冊後轉進共同出口。"""
         nonlocal base_env, started_at, tool_revision, not_before, identity_doc, trees, stage3_context
@@ -924,9 +1072,9 @@ def run_ab(
 
         if state.journal.stop_run:
             pass
-        elif manifest.layer in {"l2", "l3"}:
-            state.notes.append(f"layer {manifest.layer} runner not delivered (5B-3)")
-            _emit_candidate(state, "run.layer_guard", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
+        elif hardware and _hardware_gate_problems(manifest):
+            state.notes.extend(_hardware_gate_problems(manifest))
+            _emit_candidate(state, "run.hardware_gate", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR",
                             stop="block_sides")
         else:
             ok, identity, _ = _call_dependency(
@@ -1007,7 +1155,8 @@ def run_ab(
                         trees[side.label] = {"bundle_tree_sha256": bundle, "runtime_tree_sha256": runtime}
 
                 if not state.journal.block_sides:
-                    state.notes.append("daemon_status_version not observed by bridge runner")
+                    if not hardware:
+                        state.notes.append("daemon_status_version not observed by bridge runner")
                     if selected_probe is None:
                         ok, selected, _ = _call_dependency(
                             state, "run.default_probe", release_check.default_probe,
@@ -1015,10 +1164,12 @@ def run_ab(
                         )
                         if ok:
                             selected_probe = selected
+                if hardware:
+                    prepare_bench()
 
         if not state.journal.block_sides and not state.journal.stop_run:
             for round_number, order in enumerate(orders, start=1):
-                round_progress = _RoundProgress(round_number, order)
+                round_progress = _RoundProgress(round_number, order, started_at=started_at)
                 state.rounds.append(round_progress)
                 for label in order:
                     if state.journal.block_sides or state.journal.stop_run:
@@ -1030,7 +1181,7 @@ def run_ab(
                                 state=state, base_env=base_env, required_case_ids=set(manifest.case_ids),
                                 run=run, spawn=spawn, probe=selected_probe, clock=clock, sleep=sleep,
                                 now=now, not_before=not_before, tool_revision=tool_revision,
-                                trusted_pair_map=trusted_pair_map,
+                                trusted_pair_map=trusted_pair_map, bench=bench_settings,
                             )
                         except BaseException as exc:
                             _record_interrupt(state, exc, "runner.run_side_call", round_number, label)
@@ -1139,6 +1290,31 @@ def run_ab(
                                 side=progress.label, general_reason="HARNESS_SUITE_INFRA_ERROR",
                                 general_stop="block_sides", reason_use="round_abort")
 
+
+    def release_bench_lock() -> None:
+        """LK-2：放開 bench 鎖；每一步都可重做。先解鎖再關檔，兩步之間被打斷也不會留下鎖。"""
+        import fcntl
+
+        lock_file: io.FileIO = bench_lock["file"]
+        if not lock_file.closed:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            lock_file.close()
+        released_at = _timestamp(now)
+        bench_lock["released_at"] = released_at
+
+    def bench_lock_pending() -> bool:
+        return "file" in bench_lock and bench_lock.get("released_at") is None \
+            and bench_lock.get("release_attempts", 0) < _REDO_ATTEMPT_LIMIT
+
+    def call_bench_lock_release() -> None:
+        while bench_lock_pending():
+            attempt = bench_lock.get("release_attempts", 0) + 1
+            bench_lock["release_attempts"] = attempt
+            _call_dependency(
+                state, "run.bench_lock_release", release_bench_lock,
+                attempt=attempt,
+                general_reason="HARNESS_RELEASE_UNCONFIRMED", general_stop="none",
+            )
 
     def seal_incomplete_rounds() -> None:
         if state.journal.block_sides or state.journal.stop_run:
@@ -1331,6 +1507,9 @@ def run_ab(
         if "backfill" not in exit_done:
             guard("run.common_exit", lambda: _backfill_interrupts(state))
             exit_done.add("backfill")
+        if bench_lock_pending():
+            # 補做未完成的收尾之後才放開：那之前還可能要停本側 daemon。
+            guard("run.common_exit", call_bench_lock_release, retry_if=bench_lock_pending)
         if "seal" not in exit_done:
             guard("run.common_exit", seal_incomplete_rounds)
             exit_done.add("seal")
@@ -1472,6 +1651,7 @@ def run_ab(
                     not_before=not_before,
                     harness_identity=identity_doc,
                     notes=state.notes,
+                    bench_lock=_bench_lock_report(bench_lock),
                 )
                 with _event_scope(None, None, "run.report_build", report_attempt):
                     report = _build_report(
@@ -1699,14 +1879,26 @@ def _compare_round(
         progress.diff = value = ab_diff.diff_l15(*args, **kwargs)
         return value
 
+    def compare_cases(*args: Any, **kwargs: Any) -> Any:
+        progress.diff = value = l23_compare.compare_cases(*args, **kwargs)
+        return value
+
     # Stage 3 D-PR1（機制設計 r4 DP-1、DP-6、DP-7）：處置只取自 m.tools 凍結的處置檔，由比較器在 round.diff_l15
     # 依賴內經唯一 loader 讀出（runner 不直接呼叫 disposition 模組）；沒有凍結時比較器不授予任何 NA／VERDICT_ONLY 例外。
-    ok, diff, _ = call("round.diff_l15", "diff_l15", compare_l15,
-                       a_side.report_dir, b_side.report_dir,
-                       registered=registered, case_changes=case_change_map,
-                       required_case_ids=required_case_ids,
-                       rules_path=root / "contracts" / "ab_normalization.yaml",
-                       frozen_manifest=manifest, frozen_cases=cases_by_id)
+    if manifest.layer in _HARDWARE_LAYERS:
+        # RN-2：L2／L3 逐案比較；之後的 collect_product_failures 與 combine 與 L1.5 共用。
+        # 登記豁免的到期日以本次執行的開始時間判斷，兩輪一致（CP-8）。
+        ok, diff, _ = call("round.compare_cases", "compare_cases", compare_cases,
+                           a_side.report_dir, b_side.report_dir,
+                           required_case_ids=required_case_ids, frozen_manifest=manifest,
+                           frozen_cases=cases_by_id, registered_case_changes=case_change_map, now=progress.started_at)
+    else:
+        ok, diff, _ = call("round.diff_l15", "diff_l15", compare_l15,
+                           a_side.report_dir, b_side.report_dir,
+                           registered=registered, case_changes=case_change_map,
+                           required_case_ids=required_case_ids,
+                           rules_path=root / "contracts" / "ab_normalization.yaml",
+                           frozen_manifest=manifest, frozen_cases=cases_by_id)
     if not ok:
         return _round_error_result(progress, state, None)
     progress.diff = diff
@@ -1824,10 +2016,12 @@ def _run_side(
     not_before: int | None,
     tool_revision: str | None,
     trusted_pair_map: Mapping[str, Any] | None,
+    bench: suites.BenchSettings | None = None,
 ) -> SideResult:
     side = _side(manifest, label)
+    hardware = manifest.layer in _HARDWARE_LAYERS
     progress = _SideProgress(label, side.role, round_number, out_dir / f"r{round_number}-{label}" / "report",
-                             case_ids=tuple(manifest.case_ids))
+                             case_ids=tuple(manifest.case_ids), layer=manifest.layer, started_ticks=not_before)
     state.add_side(progress)
     release_points = {
         "side.release_match_paths", "side.snapshot", "side.verify_released", "side.cleanup",
@@ -1845,7 +2039,7 @@ def _run_side(
             reason_use="round_abort" if stop in {"block_sides", "stop_run"} else "run_only",
             harness_reason=harness_reason, side_progress=progress, kwargs=kwargs,
         )
-        if point in release_points and event is not None:
+        if event is not None and (point in release_points or point in _HARDWARE_FINISH_POINTS):
             progress.release_cause_seq = event["seq"]
         if not ok and point in release_points:
             # 只記接點與例外型別／受控原因碼；HarnessError.detail 也不寫入報告（2026-12-03 裁決）。
@@ -2090,6 +2284,209 @@ def _run_side(
 
             return (stage_call, abandon_call), (stage_record, abandon_record)
 
+        def hardware_stages() -> list[tuple[Callable[[], None], Callable[[], None]]]:
+            """硬體層的收尾段：快照、停止、釋放驗證、殘留清點、清理（設計 §2.1 第 9 列）。
+
+            沒有進入 ``side_daemon.activate`` 的側不碰 UART：守門沒過就沒有取得保護，而釋放驗證會實際開啟裝置。
+            那時只做停止判定（列 1，不送 stop）、清點與清理。段名用 ``hw_`` 開頭，與 L1.5 的 ``stage_`` 段分開稽核。
+            """
+
+            def may_enter(point: str, attempts: int, callee_code: Any) -> bool:
+                """與 ``stage_cleanup`` 同一規則：包裝嘗試最多 3 次、外部呼叫最多 2 次，次數由 journal 推導。"""
+                if attempts >= _REDO_ATTEMPT_LIMIT:
+                    return False
+                entered = _cleanup_entries(state, round_number, label, callee_code, point=point)
+                return entered < _CLEANUP_CALL_LIMIT
+
+            def hw_capture() -> None:
+                if not progress.activate_entered or progress.match_paths is None or progress.snapshot_entered:
+                    return
+                match_paths = progress.match_paths
+
+                def capture_snapshot() -> PreStopSnapshot:
+                    progress.snapshot_entered = True
+                    progress.pre_stop = snapshot = release_check.capture_pre_stop(
+                        side.cli_exe, instance.env, manifest.release, daemon_exe=match_paths[0],
+                        entry_scripts=match_paths[1:], endpoint=manifest.endpoint, run=run, probe=probe,
+                        clock=clock, not_before=progress.started_ticks,
+                    )
+                    return snapshot
+
+                dependency("side.snapshot", "snapshot", capture_snapshot, reason="HARNESS_RELEASE_UNCONFIRMED")
+
+            def hw_deactivate() -> None:
+                def watched_run(*args: Any, **kwargs: Any) -> Any:
+                    # ``deactivate`` 只用 run 送 stop；送出前先記，送出後被打斷才看得出來。
+                    progress.stop_calls += 1
+                    return run(*args, **kwargs)
+
+                def watched_sleep(seconds: float) -> None:
+                    began = clock()
+                    sleep(seconds)
+                    ended_at = clock()
+                    progress.listener_wait_s += max(ended_at - began, 0.0)
+
+                def deactivate_daemon() -> side_daemon.Deactivation:
+                    argv = ab_manifest.render_argv(side.deactivate_argv, daemon_values)
+                    progress.deactivation = ended = side_daemon.deactivate(
+                        progress.activation_outcome, argv=argv, env=instance.env, endpoint=manifest.endpoint,
+                        not_before=progress.started_ticks, listener=side_listener, probe=probe,
+                        match_paths=progress.match_paths or (), run=watched_run, clock=clock, sleep=watched_sleep,
+                    )
+                    return ended
+
+                while progress.deactivation is None and may_enter(
+                    "side.deactivate", progress.deactivate_attempts, getattr(side_daemon.deactivate, "__code__", None),
+                ):
+                    progress.deactivate_attempts += 1
+                    stop_ok, stop_value = dependency(
+                        "side.deactivate", "deactivate", deactivate_daemon, reason="HARNESS_RELEASE_UNCONFIRMED",
+                        attempt=progress.deactivate_attempts,
+                    )
+                    if stop_ok:
+                        break
+                    stop_failure = _exception_label(stop_value)
+                    progress.deactivate_failure = stop_failure
+                    if isinstance(stop_value, Exception):
+                        break
+
+            def abandon_deactivate() -> None:
+                progress.deactivate_failure = progress.deactivate_failure or "not attempted"
+
+            def hw_deactivate_result() -> None:
+                if progress.deactivate_recorded:
+                    return
+                problems = progress.deactivate_problems()
+                if problems:
+                    committed = _journal_count(state, ("side.deactivate_result",), round_number, label,
+                                               ("value", "derived"))
+                    if committed == 0:
+                        _emit_candidate(
+                            state, "side.deactivate_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                            round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                            side_progress=progress, kind="value" if progress.deactivation is not None else "derived",
+                            cause_seq=None if progress.deactivation is not None else progress.release_cause_seq,
+                        )
+                    owed = _journal_count(state, ("side.deactivate_result",), round_number, label,
+                                          ("value", "derived"))
+                    _abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", "; ".join(problems), owed)
+                progress.deactivate_recorded = True
+
+            def abandon_deactivate_result() -> None:
+                progress.deactivate_recorded = True
+
+            def hw_release_result() -> None:
+                if progress.activate_entered:
+                    stage_release_result()
+                elif not progress.release_result_recorded:
+                    progress.abort(None, "release not verified: the side daemon was never started")
+                    progress.release_result_recorded = True
+
+            def hw_resources() -> None:
+                def survey_resources() -> side_resources.Survey:
+                    progress.survey = found = side_resources.survey(
+                        resource_tag, not_before=progress.started_ticks, clock=clock, sleep=sleep,
+                        containers=manifest.layer == "l3", run=run, tmux_sockets=tmux_sockets,
+                        report_roots=report_roots,
+                    )
+                    return found
+
+                side_env = dict(instance.env)
+                resource_tag = side_env.get("SW_STAGE3_RESOURCE_TAG")
+                run_dir = side_env.get("SERIALWRAP_RUN_DIR")
+                tmux_sockets = [f"{run_dir}/tmux.sock"] if run_dir else []
+                home = side_env.get("HOME")
+                # 只有 L2 的 TestPilot 把來源報告寫在 HOME 下；沒有 HOME 時 adapter 不會啟動引擎。
+                report_roots = [f"{home}/b-log/regression-reports"] if home and manifest.layer == "l2" else []
+                # 清點只讀，被打斷就再做一次。
+                while progress.survey is None and may_enter(
+                    "side.resources", progress.survey_attempts, getattr(side_resources.survey, "__code__", None),
+                ):
+                    progress.survey_attempts += 1
+                    survey_ok, survey_value = dependency(
+                        "side.resources", "resources", survey_resources, reason="HARNESS_RELEASE_UNCONFIRMED",
+                        attempt=progress.survey_attempts,
+                    )
+                    if survey_ok or isinstance(survey_value, Exception):
+                        break
+
+            def abandon_resources() -> None:
+                progress.survey_attempts = _REDO_ATTEMPT_LIMIT
+
+            def hw_resources_result() -> None:
+                if progress.resources_recorded:
+                    return
+                problems = progress.resource_problems()
+                # RS-5：先決定要不要保留，再入冊；入冊被打斷時，清理段也已經看得到決定。
+                reasons = list(problems)
+                if progress.deactivate_problems():
+                    reasons += ["side daemon stop not confirmed"]
+                if progress.activate_entered and (progress.release is None or not progress.release.released):
+                    reasons += ["release not confirmed"]
+                retain_reason = "; ".join(reasons)
+                progress.retain_reason = retain_reason
+                if problems:
+                    committed = _journal_count(state, ("side.resources_result",), round_number, label,
+                                               ("value", "derived"))
+                    if committed == 0:
+                        _emit_candidate(
+                            state, "side.resources_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED",
+                            round=round_number, side=label, stop="block_sides", reason_use="round_abort",
+                            side_progress=progress, kind="value" if progress.survey is not None else "derived",
+                            cause_seq=None if progress.survey is not None else progress.release_cause_seq,
+                        )
+                    owed = _journal_count(state, ("side.resources_result",), round_number, label,
+                                          ("value", "derived"))
+                    _abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", "; ".join(problems), owed)
+                progress.resources_recorded = True
+
+            def abandon_resources_result() -> None:
+                progress.resources_recorded = True
+
+            def hw_cleanup() -> None:
+                if progress.retain_reason == "":
+                    stage_cleanup()
+                    return
+                # 有殘留、釋放未確認，或清點段沒有走到決定：保留 RUN_DIR，裡面的 socket 是人工清理的入口。
+                reason = progress.retain_reason or "side resources not accounted for"
+
+                def retain_run_dir() -> list[str]:
+                    progress.cleanup_entered = True
+                    progress.cleanup_returned = [
+                        _text(item) for item in dut_state.cleanup_instance(instance, retain_reason=reason)]
+                    return progress.cleanup_returned
+
+                # 這個呼叫只查詢、不刪除，被打斷就再做一次。
+                while progress.cleanup_returned is None and may_enter(
+                    "side.cleanup", progress.cleanup_attempts, getattr(dut_state.cleanup_instance, "__code__", None),
+                ):
+                    progress.cleanup_attempts += 1
+                    kept_ok, kept_value = dependency(
+                        "side.cleanup", "cleanup", retain_run_dir, reason="HARNESS_RELEASE_UNCONFIRMED",
+                        attempt=progress.cleanup_attempts,
+                    )
+                    if kept_ok:
+                        break
+                    kept_failure = _exception_label(kept_value)
+                    progress.cleanup_failure = kept_failure
+                    if isinstance(kept_value, Exception):
+                        break
+
+            return [
+                (stage_match_paths, abandon_match_paths),
+                (hw_capture, abandon_snapshot),
+                (hw_deactivate, abandon_deactivate),
+                (hw_deactivate_result, abandon_deactivate_result),
+                (stage_verify, abandon_verify),
+                (hw_release_result, abandon_release_result),
+                (hw_resources, abandon_resources),
+                (hw_resources_result, abandon_resources_result),
+                (hw_cleanup, abandon_cleanup),
+                (stage_cleanup_result, abandon_cleanup_result),
+                *tree_stages("side.post_bundle_tree", ab_manifest.bundle_tree_sha256, "bundle_tree_sha256"),
+                *tree_stages("side.post_runtime_tree", ab_manifest.runtime_tree_sha256, "runtime_tree_sha256"),
+            ]
+
         stages = [
             (stage_match_paths, abandon_match_paths),
             (stage_snapshot, abandon_snapshot),
@@ -2100,6 +2497,8 @@ def _run_side(
             *tree_stages("side.post_bundle_tree", ab_manifest.bundle_tree_sha256, "bundle_tree_sha256"),
             *tree_stages("side.post_runtime_tree", ab_manifest.runtime_tree_sha256, "runtime_tree_sha256"),
         ]
+        if hardware:
+            stages = hardware_stages()
         for stage, abandon in stages:
             for stage_attempt in range(1, _REDO_ATTEMPT_LIMIT + 1):
                 try:
@@ -2118,6 +2517,13 @@ def _run_side(
         progress.finalized = True
 
     progress.finish_owned = finish_owned
+
+    daemon_values = {"cli_exe": str(side.cli_exe), "endpoint": manifest.endpoint}
+
+    def side_listener(endpoint: str, *, not_before: int | None) -> side_daemon.Listener:
+        """AC-2：以本側宣告的實作核對監聽者；``side_daemon`` 只給 endpoint 與本側開始時間。"""
+        return side_daemon.listener(endpoint, manifest=side.manifest_doc, bundle_root=side.bundle_dir,
+                                    not_before=not_before)
 
     def collect_findings_once() -> None:
         """身分驗證完成（或 suite 已進入）後、釋放前的單側純讀取保全；只做一次。"""
@@ -2183,6 +2589,19 @@ def _run_side(
                                 reason_use="round_abort", side_progress=progress)
                 progress.abort("HARNESS_MANIFEST_DRIFT", "bundle tree changed before side")
 
+        if hardware and not state.journal.block_sides and not state.journal.stop_run:
+            # 監聽者核對與殘留清點都要知道本側何時開始：每側各取一次，不沿用整場起點，否則前一側的行程會被當成本側。
+            # 取不到就證明不了監聽者是本側的（起得來也停不掉），所以不建實例、不起 daemon。
+            def side_start_ticks() -> int:
+                ticks = release_check.boot_ticks_now()
+                if ticks is None:
+                    raise HarnessError("HARNESS_RELEASE_UNCONFIRMED", "side start time unavailable")
+                progress.started_ticks = ticks
+                return ticks
+
+            dependency("side.boot_ticks", "boot_ticks", side_start_ticks, reason="HARNESS_RELEASE_UNCONFIRMED",
+                       harness_reason=True)
+
         if not state.journal.block_sides and not state.journal.stop_run:
             def acquire_instance() -> dut_state.Instance:
                 # 設計 §3.3：取得 instance 的同一個受保護呼叫內先登記所有權，之後任何 T6 觀測
@@ -2198,11 +2617,48 @@ def _run_side(
                        reason="HARNESS_DUT_NOT_CLEAN", harness_reason=True)
 
         instance = progress.instance
+        if hardware and instance is not None and not state.journal.block_sides and not state.journal.stop_run:
+            assert bench is not None
+            guard_ok, clearance = dependency(
+                "side.bench_guard", "bench_guard", bench_guard.check, manifest.layer,
+                reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
+                kwargs={"endpoint": manifest.endpoint, "device_paths": manifest.release.device_paths,
+                        "boards": bench.boards, "cross_os_probe_argv": bench.cross_os_probe_argv,
+                        "usbipd_exe": bench.usbipd_exe, "probe": probe, "run": run},
+            )
+            if guard_ok:
+                progress.notes.extend(clearance.notes)
+
+        if hardware and instance is not None and not state.journal.block_sides and not state.journal.stop_run:
+            directory_notes: list[str] = []
+
+            def activate_daemon() -> side_daemon.Ownership:
+                found_notes = _endpoint_directory_notes(manifest.endpoint)
+                directory_notes.extend(found_notes)
+                argv = ab_manifest.render_argv(side.activate_argv, daemon_values)
+                progress.activate_entered = True
+                progress.ownership = owned = side_daemon.activate(
+                    argv, env=instance.env, endpoint=manifest.endpoint, not_before=progress.started_ticks,
+                    listener=side_listener, run=run,
+                )
+                return owned
+
+            started_daemon, activate_value = dependency(
+                "side.activate", "activate", activate_daemon, reason="HARNESS_SUITE_INFRA_ERROR", harness_reason=True,
+            )
+            progress.activate_failed = not started_daemon and isinstance(activate_value, Exception)
+            progress.notes.extend(directory_notes)
+
         if instance is not None and not state.journal.block_sides and not state.journal.stop_run:
+            clean_options: dict[str, Any] = {}
+            if hardware:
+                # 由 verify_clean 逐段填入；中途被打斷或失敗時，報告仍看得到停在哪一段。
+                progress.dut_clean = {}
+                clean_options["dut_clean"] = progress.dut_clean
             ok, violations = dependency(
                 "side.verify_clean", "verify_clean", dut_state.verify_clean,
                 manifest, instance, side, reason="HARNESS_DUT_NOT_CLEAN",
-                harness_reason=True, kwargs={"run": run, "clock": clock, "sleep": sleep},
+                harness_reason=True, kwargs={"run": run, "clock": clock, "sleep": sleep, **clean_options},
             )
             if ok:
                 progress.clean_violations = list(violations)
@@ -2211,12 +2667,14 @@ def _run_side(
                                     round=round_number, side=label, stop="block_sides",
                                     reason_use="round_abort", side_progress=progress)
                     progress.abort("HARNESS_DUT_NOT_CLEAN", "; ".join(_text(item) for item in violations))
+                    if hardware:
+                        progress.abort(None, _DUT_CLEAN_LIMIT_NOTE)
 
         if instance is not None and not state.journal.block_sides and not state.journal.stop_run:
             def run_suite() -> SuiteRun:
                 progress.suite_entered = True
                 return suites.run_side(manifest, side, instance, run=run, spawn=spawn, now=now,
-                                       probe=probe, not_before=not_before, clock=clock)
+                                       probe=probe, not_before=progress.started_ticks, clock=clock)
 
             suite_run: SuiteRun
             ok, suite_run = dependency(
@@ -2245,9 +2703,19 @@ def _run_side(
                         manifest, side, suite_run, reason="HARNESS_ARTIFACT_MISMATCH",
                         kwargs={"expected_trees": trees[label]},
                     )
+                    checked = True
+                    if hardware and identity_ok:
+                        # RN-3：一案都沒跑時核對函式回空清單，那不是「核對通過」。
+                        checked_ok, checked = dependency(
+                            "side.identity_checked", "identity_checked", suites.identity_checked,
+                            manifest, side, suite_run, reason="HARNESS_ARTIFACT_MISMATCH",
+                        )
+                        if checked_ok and checked is not True:
+                            progress.abort(None, "identity not checked: no case was executed on this side")
+                        checked = checked_ok and checked is True
                     if identity_ok:
                         progress.identity_violations = list(identity_violations)
-                        progress.identity_verified = not identity_violations
+                        progress.identity_verified = not identity_violations and checked
                         if identity_violations:
                             _emit_candidate(state, "side.verify_identity", "INFRA_ERROR", "HARNESS_ARTIFACT_MISMATCH",
                                             round=round_number, side=label, stop="block_sides",
@@ -2302,10 +2770,17 @@ def _collect_findings(state: _RunState, progress: _SideProgress, required_case_i
                 # 可信來源先保存，入冊若被打斷，持有期修補可由此補上 FAIL，不重跑外部呼叫（R11-01）。
                 # 報告位置在呼叫前先記下；依賴結果與 progress.found 同敘述保存（R12-04）。
                 progress.findings_report_ref = report_ref
-                progress.found = found = ab_diff.collect_side_findings(
-                    progress.report_dir, side=progress.label.lower(), required_case_ids=required_case_ids,
-                    round=progress.round, report_ref=report_ref,
-                )
+                if progress.layer in _HARDWARE_LAYERS:
+                    progress.found = found = l23_compare.collect_side_findings(
+                        progress.report_dir, layer=progress.layer, side=progress.label.lower(),
+                        suite_status=_suite_status(progress.suite), required_case_ids=required_case_ids,
+                        round=progress.round, report_ref=report_ref,
+                    )
+                else:
+                    progress.found = found = ab_diff.collect_side_findings(
+                        progress.report_dir, side=progress.label.lower(), required_case_ids=required_case_ids,
+                        round=progress.round, report_ref=report_ref,
+                    )
             except BaseException as exc:
                 _record_interrupt(state, exc, "side.collect_findings", progress.round, progress.label, attempt)
                 non_general = not isinstance(exc, Exception)
@@ -2480,6 +2955,7 @@ def _build_report(
     notes: list[str],
     events: list[dict[str, Any]],
     decision: dict[str, Any],
+    bench_lock: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     tool_rows: list[dict[str, Any]] = []
     for frozen in manifest.tools:
@@ -2496,6 +2972,13 @@ def _build_report(
     )
     host_name: str = socket.gethostname()
     report_notes = _unique(notes)
+    # 裁決 2026-12-23：L3 涵蓋核對略過的不變量要寫進 notes，不得無聲略過。清單隨 manifest 載入時凍結，
+    # 這裡只做投影（不是事件期間的寫入，每次報告嘗試重算的結果相同）。
+    skips = manifest.longrun_coverage_skips
+    coverage_notes = (
+        ["longrun coverage skip list unavailable"] if skips is None
+        else [f"invariant only referenced by excluded longrun cases: {name}" for name in skips]
+    )
     dut_com_pair = _jsonable(manifest.dut.com_pair)
     host_platform = platform.platform()
     host_machine = platform.machine()
@@ -2508,7 +2991,10 @@ def _build_report(
     for item in rounds:
         round_row = _round_report(item)
         round_rows.append(round_row)
+    # 硬體層才有的頂層欄位（RN-4）；L1.5 的報告鍵不變。
+    layer_fields: dict[str, Any] = {"bench_lock": bench_lock} if manifest.layer in _HARDWARE_LAYERS else {}
     return {
+        **layer_fields,
         "schema_version": 2,
         "events": events,
         "decision": dict(decision),
@@ -2559,7 +3045,7 @@ def _build_report(
         "reason_code": reason_code,
         "started_at": started_at,
         "finished_at": finished_at,
-        "notes": report_notes,
+        "notes": [*report_notes, *coverage_notes],
     }
 
 
@@ -2579,10 +3065,20 @@ def _side_report(manifest: AbManifest, result: SideResult, trees: dict[str, str]
             "rc": result.suite.rc,
             "identity": _jsonable(result.suite.identity),
         }
+        if result.hardware is not None:
+            suite_identity = dict(result.suite.identity)
+            daemon_status_version = suite_identity.get("daemon_status_version")
     release_doc = _release_report(result.release)
     if release_doc is not None and result.release_error is not None:
         release_doc["error"] = result.release_error
+    # L1.5 只做實例新鮮度自檢；硬體層是真的核對過板子，另有起停與清點欄位（RN-4）。
+    if result.hardware is None:
+        layer_fields: dict[str, Any] = {"instance_fresh_violations": list(result.clean_violations)}
+    else:
+        layer_fields = _hardware_report(result.hardware)
+        layer_fields["dut_clean_violations"] = list(result.clean_violations)
     return {
+        **layer_fields,
         "label": result.label,
         "role": result.role,
         "round": result.round,
@@ -2603,7 +3099,6 @@ def _side_report(manifest: AbManifest, result: SideResult, trees: dict[str, str]
         "suite": suite_doc,
         "identity_violations": list(result.identity_violations),
         "identity_verified": result.identity_verified,
-        "instance_fresh_violations": list(result.clean_violations),
         "pre_stop": _pre_stop_report(result.pre_stop),
         "release": release_doc,
         "cleanup_violations": list(result.cleanup_violations),
@@ -2668,6 +3163,9 @@ def _required_output_paths(manifest: AbManifest, sides: list[SideResult], out_di
     if manifest.candidate_context is not None:
         required.append(out_dir / "stage3-context.json")
     for side in sides:
+        if side.hardware is not None and side.suite is None:
+            # 硬體層的停止前快照直接問 daemon，不讀端點檔；沒跑 suite 就不會有這個檔，也不可能判 PASS。
+            continue
         if side.suite is not None or side.pre_stop is not None or side.report_dir.is_dir():
             required.append(side.report_dir / suites.REPORT_ENDPOINTS)
     return required
@@ -2803,6 +3301,89 @@ def _tool_revision(run: Runner, repo_root: Path) -> str | None:
             or re.fullmatch(r"[0-9a-f]{40}", value) is None):
         return None
     return value
+
+
+def _hardware_gate_problems(manifest: AbManifest) -> list[str]:
+    """GT-1（T6-2 L2／L3 接線設計 §2.2）：只看 manifest，不執行任何命令；有任何一項就不碰硬體。"""
+    problems: list[str] = []
+    if manifest.platform != "linux":
+        problems += [f"hardware layer not delivered on {manifest.platform} (5B-4)"]
+    if manifest.execution_location not in {None, "EL-1"}:
+        problems += ["hardware layer supports EL-1 only"]
+    if manifest.candidate_context is None or manifest.candidate_context_doc is None:
+        problems += ["run context unavailable"]
+    if not manifest.dut.reset_argv:
+        problems += ["dut reset not configured"]
+    if not manifest.dut.fingerprint_argv:
+        problems += ["dut fingerprint not configured"]
+    return problems
+
+
+def _endpoint_directory_notes(endpoint: str) -> list[str]:
+    """endpoint 上層目錄已存在而且別人進得去時留一則說明；不改權限（目錄不是本次建立的）。"""
+    parent = os.path.dirname(endpoint)
+    if not os.path.isdir(parent):
+        return []  # 還沒建立：``side_daemon.activate`` 以 0700 建立，建不成就是起 daemon 失敗
+    mode = stat.S_IMODE(os.stat(parent).st_mode)
+    if mode & 0o077:
+        return [f"endpoint directory already exists with mode {mode:04o}; permissions left unchanged"]
+    return []
+
+
+def _hardware_precheck(manifest: AbManifest) -> tuple[list[str], suites.BenchSettings | None]:
+    """GT-2：兩側各查一次靜態條件；全部成立才取出 bench 設定。"""
+    problems: list[str] = []
+    for side in manifest.sides:
+        problems += suites.static_problems(manifest, side)
+    if problems:
+        return _unique(problems), None
+    return [], suites.bench_settings(manifest)
+
+
+def _bench_lock_report(bench_lock: dict[str, Any]) -> dict[str, Any] | None:
+    """報告頂層的 ``bench_lock``；沒走到取鎖時為 None，取不到時只有路徑。"""
+    if not bench_lock:
+        return None
+    return {key: bench_lock.get(key) for key in ("path", "device", "inode", "acquired_at", "released_at")}
+
+
+def _hardware_report(facts: Mapping[str, Any]) -> dict[str, Any]:
+    """RN-4：硬體層每側的報告欄位；只投影 ``_SideProgress.hardware_facts`` 保存的事實。"""
+    ownership = facts["ownership"]
+    deactivation: dict[str, Any] | None = None
+    if facts["deactivate_recorded"]:
+        ended = facts["deactivation"]
+        waited_s = facts["listener_wait_s"]
+        deactivation = {
+            "row": ended.row if ended is not None else None,
+            "listener": ended.listener if ended is not None else None,
+            "listener_pid": ended.listener_pid if ended is not None else None,
+            "rc": ended.rc if ended is not None else None,
+            "problems": facts["deactivate_problems"],
+            "waited": waited_s > 0,
+            "waited_s": round(waited_s, 3),
+        }
+    resources: dict[str, Any] | None = None
+    if facts["resources_recorded"]:
+        survey = facts["survey"]
+        resources = {} if survey is None else survey.document()
+        resources["problems"] = facts["resource_problems"]
+        # 以清理函式實際回報的為準：確認不了目錄還在時，不宣稱已保留。
+        retained = False
+        for item in facts["cleanup_returned"] or ():
+            if item.startswith("run dir retained: "):
+                retained = True
+        resources["run_dir_retained"] = retained
+        resources["run_dir_retain_reason"] = facts["retain_reason"] or None
+    return {
+        "dut_clean": facts["dut_clean"],
+        "activation": {
+            "outcome": facts["activation_outcome"],
+            "ownership": asdict(ownership) if ownership is not None else None,
+        },
+        "deactivation": deactivation,
+        "resources": resources,
+    }
 
 
 def _harness_is_allowed(identity: HarnessIdentity) -> bool:

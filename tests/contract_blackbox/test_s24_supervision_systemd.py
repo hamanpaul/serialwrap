@@ -33,7 +33,7 @@ import pytest
 
 from pathlib import Path
 
-from bb_harness import is_rust
+from bb_harness import is_rust, record_daemon_identity
 from p8_fixtures import FakeFlasher
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.supervisor_runtime, pytest.mark.posix_pty]
@@ -79,6 +79,9 @@ def transient_unit(sw_env, tmp_path):
         sw_env.lock.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(cmd, check=True, capture_output=True)
         sw_env.wait_until(lambda: sw_env.rpc_ok("health.ping"), timeout=20)
+        # Stage 3 ID-4：本案以 systemd-run 起真的 daemon，不走 PyDaemon／harness 入口，要自己記一列受測 daemon 的身分。
+        # 沒設 SW_STAGE3_DAEMON_ID_LOG（一般 L1 執行）時不動作。
+        record_daemon_identity(_main_pid(name))
 
     def stop() -> float:
         t0 = time.monotonic()

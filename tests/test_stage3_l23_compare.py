@@ -88,7 +88,12 @@ class _Bench:
         (repo / fd.CONTRACT_REL).parent.mkdir(parents=True)
         (repo / fd.CONTRACT_REL).write_bytes(data)
         self.sha256 = fd.sha256(data)
+        # 正式表有 daemonless 列，loader 以凍結的案例清單確認該案的 runner（正式 manifest 一定有 case_list）。
+        case_bytes = fd.CASES_PATH.read_bytes()
+        case_list_rel = fd.CASES_PATH.relative_to(fd.REPO_ROOT).as_posix()
+        (repo / case_list_rel).write_bytes(case_bytes)
         self.manifest = SimpleNamespace(
+            case_list=ab_manifest.FrozenFile(path=case_list_rel, sha256=fd.sha256(case_bytes)),
             layer=layer,
             repo_root=repo.resolve(),
             tools=(ab_manifest.FrozenFile(path=fd.CONTRACT_REL, sha256=self.sha256),) if freeze else (),
@@ -97,7 +102,8 @@ class _Bench:
             platform="linux",
             execution_location=None,
         )
-        table = disposition.load_disposition(repo / fd.CONTRACT_REL, lock=fd.load_lock())
+        table = disposition.load_disposition(
+            repo / fd.CONTRACT_REL, lock=fd.load_lock(), case_runners=fd.case_runners())
         self.required = sorted(table.exit_rows(self.exit_id, "linux"))
         assert self.required, f"處置表沒有 {self.exit_id} 的列"
         self.cases = {case_id: _case_rows()[case_id] for case_id in self.required}
@@ -627,7 +633,7 @@ def test_l15_diff_unchanged_by_new_runners(tmp_path: Path, monkeypatch: pytest.M
     lock = fd.load_lock()
     written = tmp_path / "disposition.yaml"
     fd.write(written, fd.document(fd.rows_for(lock)))
-    table = disposition.load_disposition(written, lock=lock)
+    table = disposition.load_disposition(written, lock=lock, case_runners=fd.case_runners())
     rules = yaml.safe_load((fd.REPO_ROOT / "contracts" / "ab_normalization.yaml").read_bytes())
     rules.pop("l15_case_scope", None)
     rules_path = tmp_path / "rules.yaml"

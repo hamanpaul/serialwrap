@@ -391,7 +391,7 @@ def test_peer_loss_grace_then_teardown(console_daemon) -> None:
     d, target = console_daemon
     a1 = d.sw("session", "console-attach", "--selector", "COM0", "--label", "h1")
     fd1 = open_vtty(a1["vtty"])
-    os.write(fd1, b"a")  # human active
+    os.write(fd1, b"a\x15")  # human active；Ctrl-U 結束半行，只驗 lease 保護，不觸發人機仲裁（issue 264）
     time.sleep(0.3)
     os.close(fd1)
     before = len(target.written(0.2))

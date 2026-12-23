@@ -975,6 +975,7 @@ def _exception_text_reads(tree: ast.AST) -> list[tuple[str, int, str]]:
 
 
 # 回傳文字（notes、envelope reason）的產生處；5B-2 起含 contract-blackbox adapter（CB 列）。
+# T6-2 L2／L3 接線起含硬體層的守門與起停模組（它們的字串直接進 A/B 報告）。
 GUARDED_PRODUCTS = (
     "tools/stage3/suites/__init__.py",
     "tools/stage3/suites/l15_functest.py",
@@ -983,6 +984,8 @@ GUARDED_PRODUCTS = (
     "tools/stage3/suites/l2_regression.py",
     "tools/stage3/suites/l3_realhw.py",
     "tools/stage3/ab_manifest.py",
+    "tools/stage3/bench_guard.py",
+    "tools/stage3/side_daemon.py",
 )
 
 

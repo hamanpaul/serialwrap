@@ -221,9 +221,9 @@ def test_missing_manifest(tmp_path, env):
     manifest = source.parent.parent / "release-manifest.json"
     if (
         manifest.is_file()
-        and json.loads(manifest.read_text(encoding="utf-8")).get("stage") == "rust-2"
+        and json.loads(manifest.read_text(encoding="utf-8")).get("stage") in {"rust-2", "3"}
     ):
-        # 正式 Stage 2 不編入 test-fakes；測試專用委派環境變數必須被忽略。
+        # 正式 Stage 2、Stage 3 都不編入 test-fakes；測試專用委派環境變數必須被忽略。
         assert r.returncode == 0
         assert r.stderr == b""
         out = _parse(r.stdout, r.stderr, r.returncode)

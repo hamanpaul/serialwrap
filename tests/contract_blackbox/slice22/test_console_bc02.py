@@ -12,6 +12,11 @@ pytestmark = pytest.mark.cap_posix_pty
 
 
 def test_normal_suspend_loses_no_keystroke(console_daemon) -> None:
+    """命令期間的按鍵 defer 到命令結束後回放，一個都不少。
+
+    每輪以 Ctrl-U 收尾：Rust 0.5.2 起，沒有 Enter 的按鍵會成為在途半行（issue 264），下一筆 agent 命令要等它結束；
+    Ctrl-U 結束半行，使本測試在兩種 daemon 上都只驗按鍵的保存與順序。
+    """
     import time
 
     d, target = console_daemon
@@ -29,13 +34,13 @@ def test_normal_suspend_loses_no_keystroke(console_daemon) -> None:
             assert wait_for(
                 lambda: any(r.get("dir") == "TX" and r.get("cmd_id") == cid for r in d.wal_records()), 3.0, 0.02
             ), f"命令 {cid} 未開始送出"
-            os.write(fd1, str(n).encode())
+            os.write(fd1, str(n).encode() + b"\x15")
             d.wait_command_done(cid)
             time.sleep(0.05)
         assert wait_rx_contains(target, b"9", 3.0)
         recs = sorted((r for r in d.wal_records() if r["dir"] == "TX"), key=lambda r: r["seq"])
         human = b"".join(b64_payload(r) for r in recs if r["source"] == human_src)
-        assert human == b"0123456789", human
+        assert human == b"".join(str(n).encode() + b"\x15" for n in range(10)), human
         # 每筆 human TX 的 seq 都不落在任何 agent 命令 TX 的 (min_seq, max_seq) 開區間內（逐筆 WAL TX 不交錯）
         spans = []
         for cid in cmd_ids:
