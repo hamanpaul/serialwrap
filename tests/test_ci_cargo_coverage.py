@@ -1,6 +1,7 @@
-"""`scripts/ci/cargo_coverage.py`：以 libtest 輸出核對每支 cargo 測試恰好執行一次。"""
+"""`scripts/ci/cargo_coverage.py`：以 libtest 輸出核對每支 cargo 測試恰好執行一次，且 ignored 的測試逐支列在清單裡。"""
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -16,14 +17,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.ci import cargo_coverage as cc  # noqa: E402
+from scripts.ci import exclusions  # noqa: E402
 
 EXPECTED = {
-    "target/debug/deps/sw_core-aa": ["mod_a::one", "mod_a::two", "slow::ignored_case"],
-    "target/debug/deps/wal-bb": ["rotates", "panics"],
-    "target/debug/deps/empty-cc": [],
-    "doc:sw_core": [f"crates/sw-core/src/lib.rs - parse (line {n})" for n in (12, 20, 31)],
-    "doc:sw_proto": [],
+    "target/debug/deps/sw_core-aa": cc.Target("sw-core::sw_core", ["mod_a::one", "mod_a::two", "slow::ignored_case"]),
+    "target/debug/deps/wal-bb": cc.Target("sw-core::wal", ["rotates", "panics"]),
+    "target/debug/deps/empty-cc": cc.Target("sw-core::empty", []),
+    "doc:sw_core": cc.Target("sw_core::doc", [f"crates/sw-core/src/lib.rs - parse (line {n})" for n in (12, 20, 31)]),
+    "doc:sw_proto": cc.Target("sw_proto::doc", []),
 }
+IGNORED = {"cargo:sw-core::sw_core::slow::ignored_case"}
 # 真實輸出的形狀：cargo 的 Running 行帶 ANSI 色碼、should panic 註記、ignored 附理由、doc-tests、與測試無關的雜訊。
 LOG = """\
 \x1b[1m\x1b[92m    Finished\x1b[0m `test` profile [unoptimized + debuginfo] target(s) in 1.0s
@@ -70,7 +73,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 @pytest.mark.memory_only
 def test_complete_output_is_accepted():
-    problems, checked = cc.verify(cc.parse_log(LOG), EXPECTED)
+    problems, checked = cc.verify(cc.parse_log(LOG), EXPECTED, IGNORED)
     assert problems == []
     assert checked == 8
 
@@ -98,12 +101,52 @@ MUTATIONS = {
 def test_incomplete_or_repeated_output_is_rejected(name):
     text = MUTATIONS[name]()
     assert text != LOG
-    assert cc.verify(cc.parse_log(text), EXPECTED)[0]
+    assert cc.verify(cc.parse_log(text), EXPECTED, IGNORED)[0]
 
 
 @pytest.mark.memory_only
 def test_no_expected_binaries_is_rejected():
-    assert cc.verify([], {})[0]
+    assert cc.verify([], {}, set())[0]
+
+
+@pytest.mark.memory_only
+def test_ignored_tests_must_match_the_reviewed_list_exactly():
+    """已登記的測試被加上 #[ignore] 時 cargo 照樣成功；不在清單內就必須失敗，清單過期也必須失敗。"""
+    newly_ignored = LOG.replace("test rotates ... ok", "test rotates ... ignored, 暫時停用").replace(
+        "2 passed; 0 failed; 0 ignored", "1 passed; 0 failed; 1 ignored")
+    problems, _checked = cc.verify(cc.parse_log(newly_ignored), EXPECTED, IGNORED)
+    assert len(problems) == 1 and "cargo:sw-core::wal::rotates" in problems[0]
+    listed = IGNORED | {"cargo:sw-core::wal::rotates"}
+    assert cc.verify(cc.parse_log(newly_ignored), EXPECTED, listed)[0] == []
+    problems, _checked = cc.verify(cc.parse_log(LOG), EXPECTED, listed)
+    assert len(problems) == 1 and "cargo:sw-core::wal::rotates" in problems[0] and "更新清單" in problems[0]
+
+
+@pytest.mark.memory_only
+def test_committed_ignored_list_is_wellformed():
+    tests = exclusions.load(ROOT / "scripts/ci/cargo_ignored.json")
+    assert tests and all(name.startswith("cargo:sw-") and name.count("::") >= 2 for name in tests)
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    ("package_id", "name"),
+    [
+        ("path+file:///repo/crates/sw-core#0.5.2", "sw-core"),
+        ("path+file:///repo/crates/dir#sw-core@0.5.2", "sw-core"),
+        ("sw-core 0.5.2 (path+file:///repo/crates/sw-core)", "sw-core"),
+    ],
+)
+def test_package_name_matches_the_l1_collector(package_id, name):
+    """清單的 nodeid 與 L1 鎖同格式，套件名規則不得與既有收集器分岔。"""
+    spec = importlib.util.spec_from_file_location("ci_cov_l1", ROOT / "scripts/rust/cargo_l1_results.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        assert cc._package_name(package_id) == module._package_name(package_id) == name
+    finally:
+        sys.modules.pop(spec.name, None)
 
 
 @pytest.mark.process_rpc
@@ -118,7 +161,8 @@ def test_expected_set_comes_from_cargo_and_each_binary(tmp_path, monkeypatch):
         if argv[0] == "cargo":
             argv_log.write_text(json.dumps(argv), encoding="utf-8")
             rows = [
-                {"reason": "compiler-artifact", "executable": str(repo / "target/x-1"), "profile": {"test": True}, "manifest_path": str(repo / "Cargo.toml")},
+                {"reason": "compiler-artifact", "executable": str(repo / "target/x-1"), "profile": {"test": True}, "manifest_path": str(repo / "Cargo.toml"),
+                 "package_id": "path+file:///r/crates/sw-core#0.5.2", "target": {"name": "wal"}},
                 {"reason": "compiler-artifact", "executable": str(repo / "target/bin"), "profile": {"test": False}, "manifest_path": str(repo / "Cargo.toml")},
                 {"reason": "compiler-artifact", "executable": None, "profile": {"test": True}, "manifest_path": str(repo / "Cargo.toml")},
                 {"reason": "build-finished", "success": True},
@@ -128,7 +172,7 @@ def test_expected_set_comes_from_cargo_and_each_binary(tmp_path, monkeypatch):
         return listing
 
     monkeypatch.setattr(cc, "_run", fake_run)
-    assert cc.expected_tests(["--workspace", "--all-features"], repo) == {"target/x-1": ["a::one", "a: b"]}
+    assert cc.expected_tests(["--workspace", "--all-features"], repo) == {"target/x-1": cc.Target("sw-core::wal", ["a::one", "a: b"])}
     assert json.loads(argv_log.read_text(encoding="utf-8")) == ["cargo", "test", "--no-run", "--message-format=json", "--workspace", "--all-features"]
 
     def fake_doc_run(argv, cwd, *, merge_stderr=False):
@@ -136,7 +180,8 @@ def test_expected_set_comes_from_cargo_and_each_binary(tmp_path, monkeypatch):
         return "\x1b[1m\x1b[92m   Doc-tests\x1b[0m sw_core\nsrc/lib.rs - a::b (line 3): test\n   Doc-tests sw_proto\n"
 
     monkeypatch.setattr(cc, "_run", fake_doc_run)
-    assert cc.expected_doctests(["--workspace"], repo) == {"doc:sw_core": ["src/lib.rs - a::b (line 3)"], "doc:sw_proto": []}
+    assert cc.expected_doctests(["--workspace"], repo) == {
+        "doc:sw_core": cc.Target("sw_core::doc", ["src/lib.rs - a::b (line 3)"]), "doc:sw_proto": cc.Target("sw_proto::doc", [])}
     monkeypatch.undo()
     with pytest.raises(cc.CoverageError):
         cc._run([sys.executable, "-c", "raise SystemExit(3)"], tmp_path)
@@ -149,7 +194,8 @@ def test_cli_fails_when_cargo_is_unavailable(tmp_path):
     empty = tmp_path / "bin"
     empty.mkdir()
     run = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/ci/cargo_coverage.py"), "--log", str(log), "--", "--workspace"],
+        [sys.executable, str(ROOT / "scripts/ci/cargo_coverage.py"), "--log", str(log),
+         "--expect-ignored", str(ROOT / "scripts/ci/cargo_ignored.json"), "--", "--workspace"],
         env={**os.environ, "PATH": str(empty), "PYTHONUTF8": "1"}, capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
     assert run.returncode == 1 and "核對失敗" in run.stdout, run.stdout + run.stderr
