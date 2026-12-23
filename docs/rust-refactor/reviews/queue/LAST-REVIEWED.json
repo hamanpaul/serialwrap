@@ -98,5 +98,6 @@
   "feature/v052-release-052": "b8d07a0",
   "feature/stage3-n03-fixes": "cab83e9",
   "review/stage3-l23-compare-r2": "f2d86ad",
-  "feature/stage3-l23-runner": "3028dda"
+  "feature/stage3-l23-runner": "3028dda",
+  "fix/420-yaml-target-authority": "18d962e"
 }
