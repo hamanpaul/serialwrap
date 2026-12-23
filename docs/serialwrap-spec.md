@@ -583,7 +583,7 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 **效果**：視窗內（`BOOT_QUIET_WINDOW_S=180s`）gate 所有 `source=system` 的自動 probe TX——這裡的「自動」指呼叫端不需人為觸發 UART 寫入本身，**手動觸發的 RPC（`session attach`／`session recover`）一樣受 gate**，因為它們最終都會走到下列同一批共用 probe/按鍵函式（#130 review 收斂前，這幾條路徑各自遺漏過 gate，現已逐一補上）：
 
 - reboot recovery 迴圈（`_spawn_reboot_recovery`）：純被動等 RX；deadline 延伸至「視窗結束 + 一輪 `hard_timeout_s`」，上限為「一個完整視窗 + 一輪 probe 預算」（防 boot-loop 板反覆吐 banner 使執行緒無限延命）。
-- readiness reprobe（`_prepare_reprobe_locked` 與 worker 寫入前的最終驗證 `_reprobe_target_still_valid_locked`）：不 fire、不累加 attempts、不排 backoff。（#162：兩函式另放行「READY＋`ready_reconfirm_pending` 且 quiet 已結束」的**確認 probe**——沿用既有 RX-idle／backoff／human-active／single-flight 守衛，見下方 #162 段。非同步 reboot 後另受「開機證據等待」約束：banner 出現（或寬限過期）前同樣不 fire、不累加 attempts、不排 backoff，見下方「#162 非同步 reboot 的開機證據等待」段。）
+- readiness reprobe（`_prepare_reprobe_locked` 與 worker 寫入前的最終驗證 `_reprobe_target_still_valid_locked`）：不 fire、不累加 attempts、不排 backoff。（#162：兩函式另放行「READY＋`ready_reconfirm_pending` 且 quiet 已結束」的**確認 probe**——沿用既有 RX-idle／backoff／human-active／single-flight 守衛，見下方 #162 段。非同步 reboot 後另受「開機證據等待」約束：banner 出現（或寬限過期）前同樣不 fire、不累加 attempts、不排 backoff，見下方「#162 非同步 reboot 的開機證據等待」段。Rust 0.5.2 起，log 不停時另有不等 RX 靜默的有界重探，同樣受本視窗 gate，見 §13.3 的 BC-33。）
 - attach probe（`_probe_existing_bridge`）：`session attach`（`attach_session` 的 ATTACHED 分支、無 human lease 時）與 `session recover`（`recover_session` 的 ATTACHED 分支重探）共用同一個 probe 入口，於此單點 gate 同時涵蓋兩條呼叫路徑；掛 bridge 純收 RX，以 `PROMPT_UNAVAILABLE` 停在 `ATTACHED`。
 - 初次 attach（`_attach_by_id`）：掛 bridge 純收 RX，以 `PROMPT_UNAVAILABLE` 停在 `ATTACHED`，視窗解除後由 reprobe／recovery 接手（涵蓋 reboot 期間序列裝置 re-enumerate 的 re-attach）。
 - 命令逾時後的強制按鍵迴圈（`_recover_after_failure` 的 CTRL_C/CTRL_D）：跳過強制按鍵，直接落到既有 timeout 收尾（session 轉 `ATTACHED`）——這是最容易觸發的路徑，agent 正常送命令途中 target 自發重開機、逾時即進入本函式。
@@ -922,7 +922,7 @@ targets:
 關鍵欄位：
 
 - `platform`：`shell` / `prpl` / `bcm` / `passthrough`
-- `prompt_regex`
+- `prompt_regex`：寫得太寬會把 log 行誤認成 prompt，log 多的 console 尤其明顯；見 §13.3 的 #174 與 BC-31 已知限制
 - `login_regex`
 - `password_regex`
 - `username`
@@ -958,7 +958,22 @@ targets:
 
 **Rust 0.5.1 差異（BC-11）**：Python 0.4.x 的 `PROMPT_UNAVAILABLE` 仍為 `last_error_detail=null`。Rust 0.5.1 僅在真正 probe 已送出且失敗、probe 前後 raw RX 計數皆為零，且 session 自 attach 起沒有 RX 歷史時附方向提示；取消或 TX 拒絕不附提示。這是 detail 差異，不改 `last_error`、狀態或自動重探資格。提示把收發方向與可能原因分開，零 RX 不足以判定接線、鮑率或 USB 原因，也不證明 DUT 收到了 host TX。
 
-**Rust 0.5.2 差異（BC-26）**：Python 0.4.x 的登入流程等待 prompt／login／password 只比 RX 視窗原文；原文保留 CR，所以自訂 profile 常見的 `(?m)^host login:[ \t]*$` 遇到 `host login: \r\n` 或 `\r\r\n` 比不到而逾時，prompt 後面換行再接一行 log 時行尾錨定的 `prompt_regex` 也比不到（issue 356、issue 361）。Rust 0.5.2 起，登入流程經 `wait_regex`／`wait_regex_from` 的每一個等待（初次 probe 的 prompt、login、password、密碼後與無密碼時的 prompt、`post_login_cmd` 後的 prompt、READY 的 nonce 與 prompt、console unlock 的空行 probe 與送出 secret 後的 prompt），先比「同一起點之後的視窗文字經 `clean_text` 清理後」的結果，再比原文，任一命中即命中；清理不越過起點，原文仍是退路（明寫 `\r` 的 regex 照常命中）。範圍只限登入流程的等待，file transfer 的等待、`matches_login_or_password`、READY prompt 證據的觀察不變。影響：自訂 profile 用 `[ \t]*$` 收尾也能比到 CRLF 行尾；以多行模式（`(?m)`）行尾錨定的 regex，在 prompt 或 login 提示後換行接 log 時不再錯過。**限制**：非多行的 `$`（例如出貨 shell 範本的 `.*[$#] $`）只認視窗尾端，prompt 之後只要還有 RX 就比不到；log 接在 prompt 同一行時，任何行尾錨定的 regex 仍會錯過。這兩種情況由 issue 361 繼續追蹤。**副作用**：清理後的比對對象是整段等待視窗（自最後一次清空或指定起點起），行尾錨定的 regex 會命中其中任一完整行，不再只認最後一行；因此 READY probe 前已印出的 prompt 行可滿足 READY 的 prompt 步驟（probe 收到兩次 prompt、送出 READY probe 後只收到 nonce，Rust 進入 READY，Python 為 `READY_PROMPT_TIMEOUT`），送 `post_login_cmd` 前的 CLI prompt 行（如 bcm 的 `CM> `）可滿足其後的等待（Rust 接著送 READY probe，Python 為 `PROMPT_UNAVAILABLE`）。此為擁有者在已知上述副作用下的決定。
+**Rust 0.5.2 差異（BC-26）**：Python 0.4.x 的登入流程等待 prompt／login／password 只比 RX 視窗原文；原文保留 CR，所以自訂 profile 常見的 `(?m)^host login:[ \t]*$` 遇到 `host login: \r\n` 或 `\r\r\n` 比不到而逾時，prompt 後面換行再接一行 log 時行尾錨定的 `prompt_regex` 也比不到（issue 356、issue 361）。Rust 0.5.2 起，登入流程經 `wait_regex`／`wait_regex_from` 的每一個等待（初次 probe 的 prompt、login、password、密碼後與無密碼時的 prompt、`post_login_cmd` 後的 prompt、READY 的 nonce 與 prompt、console unlock 的空行 probe 與送出 secret 後的 prompt），先比「同一起點之後的視窗文字經 `clean_text` 清理後」的結果，再比原文，任一命中即命中；清理不越過起點，原文仍是退路（明寫 `\r` 的 regex 照常命中）。範圍只限登入流程的等待，file transfer 的等待、`matches_login_or_password`、READY prompt 證據的觀察不變。影響：自訂 profile 用 `[ \t]*$` 收尾也能比到 CRLF 行尾；以多行模式（`(?m)`）行尾錨定的 regex，在 prompt 或 login 提示後換行接 log 時不再錯過。**限制**：非多行的 `$`（例如出貨 shell 範本的 `.*[$#] $`）只認視窗尾端，prompt 之後只要還有 RX 就比不到；log 接在 prompt 同一行時，任何行尾錨定的 regex 仍會錯過。這兩種情況見下方 BC-31～BC-33。**副作用**：清理後的比對對象是整段等待視窗（自最後一次清空或指定起點起），行尾錨定的 regex 會命中其中任一完整行，不再只認最後一行；因此 READY probe 前已印出的 prompt 行可滿足 READY 的 prompt 步驟（probe 收到兩次 prompt、送出 READY probe 後只收到 nonce，Rust 進入 READY，Python 為 `READY_PROMPT_TIMEOUT`），送 `post_login_cmd` 前的 CLI prompt 行（如 bcm 的 `CM> `）可滿足其後的等待（Rust 接著送 READY probe，Python 為 `PROMPT_UNAVAILABLE`）。此為擁有者在已知上述副作用下的決定。
+
+**Rust 0.5.2 差異（BC-31、BC-32、BC-33，issue 361）：console 持續印 log 時的登入**：Python 0.4.x 與 BC-26 都只看「等待者醒來那一刻」的視窗，prompt 被緊接的 log 蓋過就逾時；自動重探又要求 RX 靜默 3 秒，log 不停時永遠不觸發。Rust 0.5.2 起加上三條規則，都不改 nonce 判定、BC-26 的比對、file transfer 與命令完成判定：
+
+- **發布邊界（BC-31）**：prompt、login、password 的等待，除了目前視窗，也逐一評估「每次 RX 發布結束時的視窗狀態」，比對方式與 BC-26 相同，任一狀態命中即命中。所以 prompt 與 log 分兩次收到時（同行或換行都算），即使兩筆都已進視窗也不會錯過；所有範本適用，包括只認視窗尾端的 `.*[$#] $`。只看這一步開始之後的內容：初次 probe 從清空視窗起算，login 與 password 從等待開始起算，其餘從這一步的 TX 送出前起算。這一步 TX 的回顯行、符合 `bootloader_prompts`（未設定時用內建清單）的行、human 輸入那一行的剩餘文字都不採用。最多保留最近 1024 次發布。
+- **READY 的 nonce 輸出行（BC-32）**：只用於預設的 `ready_probe`（`echo __READY__${nonce}`）。送出 probe 之後，出現一個內容恰好等於 `__READY__<nonce>` 的完整行，而且緊接的下一行以符合 `prompt_regex` 的文字開頭時，READY 的 prompt 步驟成立，後面可以在同一行接著 log。下一行帶 nonce、以 bootloader prompt 開頭，或 probe 之後有 human 輸入時不適用。
+- **log 不停時的自動重探（BC-33）**：session 停在 `ATTACHED`，`last_error` 為 `READY_PROMPT_TIMEOUT`、`POST_LOGIN_CMD_TIMEOUT`、`BCM_PROMPT_TIMEOUT`、`SHELL_PROMPT_TIMEOUT`、`PRPL_PROMPT_TIMEOUT`、`LOGIN_PROMPT_TIMEOUT` 或 `PROMPT_UNAVAILABLE`，而且失敗之後 RX 一直沒有 3 秒的空檔時，滿 `max(30 秒, timeout_s)` 就不等靜默直接重探。每次失敗都重新計時，同一段連續失敗最多 3 次，計入 10 次總預算；到 `READY` 或 RX 靜默滿 3 秒才算另起一段。用完後回到原本的「RX 靜默 3 秒才重探」。human 最近有輸入、boot quiet、開機證據等待、`reprobe_exhausted`、`CREDENTIALS_UNRESOLVED` 與 passthrough 的既有限制全部保留；`RX_FLOOD` 仍要等靜默，`READY_NONCE_TIMEOUT` 仍不重探。
+- **console unlock profile 不適用**這三條規則：解鎖流程本來就要求 RX 靜默。動態偵測選範本的那一次 probe 也不變。
+
+已知限制：
+
+- prompt 與 log 在**同一次收到、同一行**時，初次 probe、密碼後與 `post_login_cmd` 後三步仍會逾時；出貨 shell 範本的 `.*[$#] $` 在同一次收到的「換行接 log」也一樣（READY 步除外，見 BC-32）。這時靠 BC-33 恢復，但重探可能再遇到同樣的情況，3 次都失敗後就要等 RX 靜默，或人工執行 `session recover`。
+- **寬鬆的 `prompt_regex` 可能提早命中**：發布邊界可能落在 log 行的中段。`brcm-template` 會把停在 `[ 6.0] a->` 的半行當成 prompt，`op3-template` 會把停在 `port # ` 的半行當成 prompt，`post_login_cmd` 或 READY probe 因此可能提早送出；後面的 nonce 與 READY 步仍會把關。自訂 profile 應從行首錨定並寫出主機名稱等可辨識的文字，可用 `serialwrap profile test` 離線驗證。
+- **READY 可能略早於真正的 prompt**：nonce 輸出行與 prompt 之間插進一行 log，而這行 log 的開頭剛好符合寬鬆的 `prompt_regex` 時，READY 會比 prompt 早一點成立。此時 shell 已經執行過 `echo`，影響是第一筆命令可能比 prompt 早送出。
+
+要查每個登入步驟是哪條規則命中，以 `SERIALWRAP_LOG_LEVEL=DEBUG` 啟動 daemon；stderr 會對每個等待輸出一行 `DEBUG session COM0 login_prompt_match step=ready_prompt rule=after_nonce_prefix publications_lost=false`。`rule` 為 `window`（目前視窗）、`boundary`（BC-31）、`after_nonce_prefix`（BC-32）或 `none`（逾時）；`publications_lost=true` 表示發布次數超過保留上限，有狀態沒有評估到。這些行不含 console 內容，預設不輸出。
 
 **`platform=prpl`**：prplOS 平台。`prompt_regex` 可匹配 prompt prefix，例如 `(?m)^root@prplOS:.*# `。未知 prefix 只有在最後一行以 `[#$>%][ \t]*` 結尾且 regex 實際 match 範圍不含 `=>` 時才依固定啟發式完成；其他候選保留輸出並回 partial，human pending 規則不變。`ready_probe` 保持最小 `echo __READY__${nonce}`。
 
