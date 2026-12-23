@@ -492,3 +492,62 @@ def test_p5_windows_root_bin_is_still_read_by_release_tools():
         assert needle in (ROOT / rel).read_text(encoding="utf-8"), rel
     ps1 = (ROOT / "scripts" / "rust" / "mkbundle-windows.ps1").read_text(encoding="utf-8")
     assert "$RootBin = Join-Path $Out 'bin'" in ps1, "mkbundle-windows.ps1 仍須建立 zip 根 bin\\"
+
+
+# ---------------------------------------------------------------- P7：Windows zip 可重現
+
+
+def _windows_tree(root: Path, version: str = "9.9.9", created_at: str = "2026-12-20T01:02:04Z") -> Path:
+    """仿 Windows bundle 根：版本根 manifest（只放 created_at 等打包需要的欄位）、版本根與 zip 根 bin\\ 的 exe。"""
+    top = root / f"serialwrap-{version}-windows-x86_64"
+    (top / "versions" / version / "bin").mkdir(parents=True)
+    (top / "bin").mkdir()
+    (top / "versions" / version / "release-manifest.json").write_text(
+        json.dumps({"bundle_version": version, "created_at": created_at}), encoding="utf-8")
+    (top / "versions" / version / "bin" / "serialwrap.exe").write_bytes(b"MZ cli")
+    (top / "bin" / "serialwrap.exe").write_bytes(b"MZ cli")
+    return top
+
+
+def _stamp(top: Path, when: int) -> None:
+    for path in [top, *top.rglob("*")]:
+        os.utime(path, (when, when))
+
+
+@pytest.mark.process_rpc
+def test_p7_windows_zip_from_rebuilt_tree_is_byte_identical(tmp_path):
+    """P7：tag 路徑的 Windows zip（mkbundle_windows.py zip）在重組後的樹（檔案時間不同）上位元組相同，條目時間取 manifest。"""
+    import zipfile
+
+    helper = ROOT / "scripts" / "rust" / "mkbundle_windows.py"
+    zips = []
+    for n, when in enumerate((1_700_000_000, 1_800_000_000)):
+        top = _windows_tree(tmp_path / f"tree{n}")
+        _stamp(top, when)
+        out = tmp_path / f"out{n}.zip"
+        result = subprocess.run([sys.executable, "-I", "-B", str(helper), "zip", "--bundle-root", str(top),
+                                 "--output", str(out)], capture_output=True, text=True, timeout=60, check=False)
+        assert result.returncode == 0, result.stdout + result.stderr
+        zips.append(out)
+    assert zips[0].read_bytes() == zips[1].read_bytes()
+    with zipfile.ZipFile(zips[0]) as archive:
+        assert {info.date_time for info in archive.infolist()} == {(2026, 12, 20, 1, 2, 4)}
+
+
+@pytest.mark.memory_only
+def test_p7_windows_rc_repackaging_from_rebuilt_tree_is_byte_identical(tmp_path):
+    """P7：RC 路徑重新封裝 Windows bundle（release_assets）同樣不受檔案時間影響。"""
+    import zipfile
+
+    sys.path.insert(0, str(ROOT / "scripts" / "rust"))
+    release_assets = importlib.import_module("release_assets")
+    zips = []
+    for n, when in enumerate((1_700_000_000, 1_800_000_000)):
+        top = _windows_tree(tmp_path / f"tree{n}")
+        _stamp(top, when)
+        out = tmp_path / f"out{n}.zip"
+        release_assets._package_windows_bundle(top, out)
+        zips.append(out)
+    assert zips[0].read_bytes() == zips[1].read_bytes()
+    with zipfile.ZipFile(zips[0]) as archive:
+        assert {info.date_time for info in archive.infolist()} == {(2026, 12, 20, 1, 2, 4)}
