@@ -551,7 +551,8 @@ def test_windows_bundle_scripts_enforce_release_invariants():
         assert needle in code, f"mkbundle-windows.ps1 缺少 com0com release 支援 {needle!r}"
     assert '"py/python.exe"' in helper and "bin/serialwrapd.exe" in helper
     assert "x86_64-pc-windows-gnu" in helper
-    for needle in ("--version", "--help", "validate", "isolation", "setup --on-demand", "daemon start", "daemon stop", "COM999", "doctor"):
+    for needle in ("--version", "--help", "validate", "isolation", "setup --on-demand", "daemon start", "daemon stop", "COM999", "doctor",
+                   "components.daemon.implementation"):
         assert needle in smoke, f"smoke-windows-bundle.ps1 缺少 {needle!r}"
     assert "pyyaml==6.0.3" in requirements and "pyserial==" in requirements
     assert requirements.count("--hash=sha256:") == 2
