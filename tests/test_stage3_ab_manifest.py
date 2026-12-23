@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import threading
 from collections import Counter
 from dataclasses import FrozenInstanceError, is_dataclass, replace
@@ -4780,3 +4781,22 @@ def test_load_manifest_stays_loadable_when_the_skip_list_cannot_be_computed(tmp_
     manifest = _load(path)
 
     assert manifest.longrun_coverage_skips is None
+
+
+def test_load_manifest_computes_the_l3_skip_list_without_running_any_command(tmp_path, monkeypatch):
+    """載入端不得執行任何命令（含 git）：硬體閘門與 harness 身分的拒絕路徑只看 manifest（plan 10）。"""
+    path = fakes.write_ab_manifest(tmp_path, platform="linux", layer="l3", stage="3")
+    commands: list[object] = []
+
+    def refuse(*args, **kwargs):
+        commands.append(args)
+        raise AssertionError("load_manifest 不得執行命令")
+
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    monkeypatch.setattr(subprocess, "run", refuse)
+    monkeypatch.setattr(ab_manifest.required_cases_module, "_git_show", refuse)
+
+    manifest = _load(path)
+
+    assert commands == []
+    assert manifest.longrun_coverage_skips == (_LONGRUN_NOTE_INVARIANT,)

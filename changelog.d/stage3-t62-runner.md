@@ -14,7 +14,7 @@ L3 的凍結核對不再因長跑案而一定失敗：判斷「本層是否有�
 - **收尾沒有確認就不起下一側**：停止、釋放驗證、殘留清點任何一項不通過或查不清楚，都記為 INFRA_ERROR，並保留該側的執行目錄供人工處理。中途按 Ctrl-C 也會停掉本側 daemon、放開鎖、寫出報告。
 - **B 側的產品失敗不會被收尾問題蓋掉**：整體結果仍是 FAIL。
 - 一側沒有任何案例真的執行時，報告不再宣稱該側身分已核實。
-- **L3 涵蓋核對略過的不變量可查**：`ab_manifest.excluded_longrun_invariants` 回傳因未入選的長跑案而略過的不變量名稱（正式 L3 Linux 必要集合恰為 `zero_tx_on_reject`），`verify_case_coverage` 的回傳型別不變。L1.5、L2 沒有長跑案，結果與放寬前相同。把略過的不變量寫進 A/B 報告 notes 的執行器接線尚未完成，完成前 L3 報告沒有這則 note。
+- **L3 涵蓋核對略過的不變量寫進報告**：A/B 報告頂層 notes 對每個因未入選的長跑案而略過的不變量各寫一則 `invariant only referenced by excluded longrun cases: <名稱>`（正式 L3 Linux 必要集合恰為 `zero_tx_on_reject`）；清單由 `load_manifest` 凍結在 `AbManifest.longrun_coverage_skips`，算不出來時 notes 明寫 `longrun coverage skip list unavailable`。`verify_case_coverage` 的回傳型別不變；L1.5、L2 沒有長跑案，結果與報告內容都和放寬前相同。
 - L2／L3 的報告多了 `bench_lock`，每側多了 `activation`、`deactivation`、`dut_clean`、`dut_clean_violations`、`resources`。
 
 L1.5 的流程、報告欄位與結束碼都沒有改變。長跑與 Windows 硬體層不在這次範圍內，仍會在開跑前拒絕。

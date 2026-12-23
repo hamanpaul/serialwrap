@@ -2972,6 +2972,13 @@ def _build_report(
     )
     host_name: str = socket.gethostname()
     report_notes = _unique(notes)
+    # 裁決 2026-12-23：L3 涵蓋核對略過的不變量要寫進 notes，不得無聲略過。清單隨 manifest 載入時凍結，
+    # 這裡只做投影（不是事件期間的寫入，每次報告嘗試重算的結果相同）。
+    skips = manifest.longrun_coverage_skips
+    coverage_notes = (
+        ["longrun coverage skip list unavailable"] if skips is None
+        else [f"invariant only referenced by excluded longrun cases: {name}" for name in skips]
+    )
     dut_com_pair = _jsonable(manifest.dut.com_pair)
     host_platform = platform.platform()
     host_machine = platform.machine()
@@ -3038,7 +3045,7 @@ def _build_report(
         "reason_code": reason_code,
         "started_at": started_at,
         "finished_at": finished_at,
-        "notes": report_notes,
+        "notes": [*report_notes, *coverage_notes],
     }
 
 
