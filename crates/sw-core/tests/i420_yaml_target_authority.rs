@@ -16,7 +16,7 @@ use sw_pal::device_source::windows_model::{RegistryView, SERIALCOMM_KEY};
 use sw_pal::device_source::WindowsDeviceSource;
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::traits::{DeviceInfo, DeviceSource, PalResult};
-use sw_proto::pyjson::{PyDict, PyValue};
+use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
 const A: &str = "/s/by-id/usb-A";
 const B: &str = "/s/by-id/usb-B";
@@ -150,28 +150,38 @@ fn custom_alias_row(sid: &str) -> PyDict {
 // ───────────────────────────── Y1／Y2：不變的既有規則 ─────────────────────────────
 
 /// Y1：插入的裝置已有 session → 回原 session（不變）。
+///
+/// 測試台的 shell 應答是一次性的，重新插入後不會再回 prompt，所以只等 session 離開 DETACHED 並重新開埠。
 #[test]
 fn i420_y1_known_device_returns_to_its_session() {
     let m = ManagerRig::single_target(&yaml_a()).ready();
+    let opens = m.serial.open_attempts("/dev/ttyOLD");
     only(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     m.mgr.update_devices(&m.snapshot());
-    m.wait_state("COM0", "READY");
+    wait_until("COM0 重新開埠", || m.serial.open_attempts("/dev/ttyOLD") > opens);
+    wait_until("COM0 離開 DETACHED", || m.state_of("COM0").as_deref() != Some("DETACHED"));
+    assert_eq!(s_of(&m.session("COM0"), "session_id").as_deref(), Some("t:COM0"));
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(A));
+    assert_eq!(m.com_by_id().get(A).map(String::as_str), Some("COM0"));
     assert_eq!(m.mgr.counts().0, 1, "不得另建 session：{:?}", sessions_view(&m));
 }
 
 /// Y2：未知裝置，只有離線的動態 session → 繼承編號最小者（不變，issue 100）。
+///
+/// 動態 session 的 act_no 依建立順序配發；兩塊板依序插入，使 COM0 的 act_no 為 1、COM1 為 2（同時插入時建立順序
+/// 不固定）。
 #[test]
 fn i420_y2_unknown_board_inherits_smallest_dynamic_slot() {
     let m = ManagerRig::templates_only();
     m.devices(&[A, B]);
     m.mgr.prepare_dynamic_rank(&m.device_keys());
-    m.mgr.update_devices(&m.snapshot());
-    m.mgr.bootstrap_attach();
-    m.wait_sessions(2);
-    assert_eq!(m.com_by_id()[A], "COM0");
-    assert_eq!(m.com_by_id()[B], "COM1");
+    only(&m, &[A]);
+    assert_eq!(wait_com(&m, A), "COM0");
+    only(&m, &[A, B]);
+    assert_eq!(wait_com(&m, B), "COM1");
+    assert_eq!(m.session("COM0").get("act_no"), Some(&PyValue::Int(PyInt::Small(1))));
+    assert_eq!(m.session("COM1").get("act_no"), Some(&PyValue::Int(PyInt::Small(2))));
     only(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     m.wait_state("COM1", "DETACHED");
@@ -268,8 +278,8 @@ fn i420_y4_unknown_board_picks_dynamic_slot_not_yaml_target() {
     let m = ManagerRig::single_target(&yaml_a()).ready();
     plug_shell(&m, D, "/dev/ttyD");
     m.mgr.update_devices(&m.snapshot());
+    // 動態偵測會用掉一次性的 shell 應答，usb-D 的 session 不一定到 READY；取得 COM1 即可。
     assert_eq!(wait_com(&m, D), "COM1");
-    m.wait_state("COM1", "READY");
     only(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     m.wait_state("COM1", "DETACHED");
