@@ -5019,7 +5019,12 @@ impl SessionCore {
                 if matches!(failure, OpenFailure::CloseBlocked) && self.pending_open_stop.is_none()
                 {
                     self.open_real_path = None;
-                    if self.close_unconfirmed() {
+                    // issue 384（BC-40）：只有 ATTACHING（停在這裡就是 issue 384 的卡住起點）與 DETACHED 上等開埠結果的
+                    // attach RPC 改為收斂；bind 等待逾時後的 RECOVERING、RELEASED 上的 device.attach 等其他狀態照 0.5.2
+                    // （審查 P8-7bb9935-1 的 bind 逾時 RECOVERING 由 recover 接手）。
+                    if self.close_unconfirmed()
+                        || !matches!(self.state, SessionState::Attaching | SessionState::Detached)
+                    {
                         // wp510 第 13 項：開埠 gate 於執行時發現 by_id 的關閉未確認（actor 發出 `OpenBridge` 之後才登記），
                         // 未開埠。比照 actor 端各入口的阻擋結果收尾。
                         return self.open_blocked_by_unconfirmed_close(now);
@@ -5174,8 +5179,9 @@ impl SessionCore {
         self.rebound_absorb_attach = false;
     }
 
-    /// issue 384（BC-40）：開埠被取消（`CloseBlocked`）而 by_id 沒有未確認關閉。取消者（改指、拔除等）已關閉保管紀錄或
-    /// 正在關閉其他紀錄，本 session 沒有任何在途工作，立即收斂為 DETACHED，不停在 ATTACHING。等待中的 attach RPC 照
+    /// issue 384（BC-40）：開埠被取消（`CloseBlocked`）而 by_id 沒有未確認關閉，session 為 ATTACHING 或 DETACHED（呼叫端
+    /// 已排除其他狀態）。取消者（改指、拔除等）已關閉保管紀錄或正在關閉其他紀錄，本 session 沒有任何在途工作，立即收斂為
+    /// DETACHED，不停在 ATTACHING。等待中的 attach RPC 照
     /// 0.5.2 回覆（`session.attach` 成功、`device.attach` SESSION_RECOVERING，與 `open_blocked_by_unconfirmed_close` 相同）；
     /// 取消原因的 `DeviceDetached` 之後到時由 `device_detached` 寫入 `last_error`。
     fn open_cancelled_without_stop(&mut self, now: Mono) -> Vec<Effect> {

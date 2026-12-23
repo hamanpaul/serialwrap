@@ -155,7 +155,7 @@ sequenceDiagram
 **開埠交接被取消之後的收斂（Rust 0.5.3，BC-40，issue 384）**：
 
 - 停止流程（改指、拔除、clear、release、shutdown）只在有**明確的在途標記**時才等開埠終態，不由 `ATTACHING` 推定。在途標記為：開埠工作在途（已送出開埠、尚未收到結果）、等開埠結果的 attach RPC、本 session 持有的保管紀錄（外部 attach 或接受保管）、落盤中的 attach；release／shutdown 另等退休 bridge 的關閉回條。被未確認關閉擋下的 `ATTACHING` 照 0.5.2 等待。clear 之後等 manager 再解析、單次在途的等待與已被取消的開埠都不是開埠在途。
-- 開埠工作發現保管紀錄已被改指關閉（by_id 沒有未確認關閉）時，session 立即收斂為 `DETACHED`，等待中的 attach RPC 照 0.5.2 回覆（`session.attach` 回成功、`device.attach` 回 `SESSION_RECOVERING`）。取消原因的裝置事件之後才到時寫入原因：改指為 `DEVICE_REBOUND_REQUIRED`，拔除為 `DEVICE_REMOVED`。
+- 開埠工作發現保管紀錄已被改指關閉（by_id 沒有未確認關閉）時，`ATTACHING` 的 session（或 `DETACHED` 上等開埠結果的 attach RPC）立即收斂為 `DETACHED`（bind 等待逾時後的 `RECOVERING`、`RELEASED` 上的 `device.attach` 等其他狀態照 0.5.2），等待中的 attach RPC 照 0.5.2 回覆（`session.attach` 回成功、`device.attach` 回 `SESSION_RECOVERING`）。取消原因的裝置事件之後才到時寫入原因：改指為 `DEVICE_REBOUND_REQUIRED`，拔除為 `DEVICE_REMOVED`。
 - 改指取消了在途的 attach 時，不論 `CloseBlocked` 與改指事件先後，都收斂為 `DETACHED`＋`DEVICE_REBOUND_REQUIRED`（`contracts/session_last_errors.yaml`），同一次改指隨後送來的新路徑只更新裝置事實、不自動開埠。之後 `session.attach` 開新路徑一次；原路徑回來時以原路徑接回；拔除後重插照常接回。任何後續的拔除、改指、attach／recover／bind 請求或接受保管都結束這個「不自動開埠」的狀態。
 - `DETACHED` 上的 attach RPC 仍在等開埠結果時收到改指：照 Python `_detach_by_id` 以一般停止等該開埠的終態（`RECOVERING`），等待中的 attach RPC 回 `SESSION_RECOVERING`，開埠終態後收斂為 `DETACHED`＋`DEVICE_REBOUND_REQUIRED`；停止期間不另開新路徑。拔除照 0.5.2（在途 attach 期間的 `device.attach` 回 `DEVICE_NOT_PRESENT`）。
 - 開埠仍在途時（開埠工作已取走保管紀錄）照 0.5.2：session 停在 `RECOVERING` 等開埠結果，期限到則 `drain_stalled`，期間操作回 `SESSION_RECOVERING`；開埠結果到達後依上兩點收斂。
