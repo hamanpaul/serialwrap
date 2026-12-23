@@ -20,7 +20,7 @@ use sw_proto::config_types::{ProfileTemplate, SessionProfile};
 use sw_proto::pycompat::clean_text;
 use sw_proto::pyre::{PyFlags, PyRegex, compile, escape};
 
-use crate::login_wait::{LoginMatch, LoginMatchRule, LoginStep, PromptJudge};
+use crate::login_wait::{LoginMatch, LoginMatchRule, LoginStep, PromptJudge, ReadyStep};
 use crate::session_auth::{AuthResolution, SessionAuth, credentials_declared_but_unresolved};
 use crate::tx_writer::{FenceReject, OpId, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{RunCancel, RxShared, SecretEchoGuard, WaitOutcome};
@@ -705,8 +705,7 @@ struct StepWait<'a> {
     from: Option<u64>,
     /// 本步邊界（R361-0）；`None` 只比目前視窗（console unlock 流程）。
     step: Option<LoginStep<'a>>,
-    /// READY 步且為預設 ready probe 時的 nonce（R361-2）。
-    ready_nonce: Option<&'a str>,
+    ready: Option<ReadyStep<'a>>,
 }
 
 /// 目前視窗（BC-26）之外，再逐一評估本步邊界之後每次 RX 發布結束時的視窗狀態（R361-1，BC-31）；READY 步另接受
@@ -717,8 +716,13 @@ fn wait_step(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool>
         return wait_regex_from(io, wait.name, wait.pattern, wait.from, timeout);
     };
     let re = compile_or_raise(wait.pattern)?;
-    let judge = PromptJudge::new(&re, step, &p.template.bootloader_prompts)
-        .with_ready_nonce(wait.ready_nonce);
+    let mut judge = PromptJudge::new(
+        wait.pattern,
+        &re,
+        step,
+        &p.template.bootloader_prompts,
+        wait.ready,
+    );
     let mut rule = None;
     let mut publications_lost = false;
     let outcome = io.rx.wait_login_window_cancellable(
@@ -729,7 +733,7 @@ fn wait_step(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool>
         io.cancel,
         &mut |window| {
             publications_lost |= window.publications_lost;
-            rule = judge.judge(window);
+            rule = judge.judge(window, &|| io.cancel.is_triggered());
             rule.is_some()
         },
     );
@@ -749,7 +753,7 @@ fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<(bool, LoginStep<'stat
             pattern: &p.template.prompt_regex,
             from: None,
             step: Some(step),
-            ready_nonce: None,
+            ready: None,
         },
     )?;
     Ok((ok, step))
@@ -788,7 +792,7 @@ fn finalize_ready(
             pattern: &t.prompt_regex,
             from: None,
             step,
-            ready_nonce: None,
+            ready: None,
         };
         if !wait_step(io, p, wait)? {
             if tail_requires_login(io, p) {
@@ -830,7 +834,10 @@ fn finalize_ready(
         pattern: &t.prompt_regex,
         from: None,
         step: (!unlock).then_some(ready_step),
-        ready_nonce: (t.ready_probe == DEFAULT_READY_PROBE).then_some(nonce.as_str()),
+        ready: Some(ReadyStep {
+            nonce: &nonce,
+            default_probe: t.ready_probe == DEFAULT_READY_PROBE,
+        }),
     };
     if !wait_step(io, p, wait)? {
         return Ok(Some("READY_PROMPT_TIMEOUT".into()));
@@ -904,7 +911,7 @@ fn maybe_login(
         // 沿用 probe 的本步邊界（R361-0 補充）：login 提示通常在 probe 等 prompt 的期間就出現；兩步之間沒有清空視窗，
         // 也沒有其他 TX，邊界之後的內容都是這一輪 `\n` 的回應。
         step: Some(probe_step),
-        ready_nonce: None,
+        ready: None,
     };
     if !wait_step(io, p, wait)? {
         return Ok((false, Some("LOGIN_PROMPT_TIMEOUT".into()), None));
@@ -921,7 +928,7 @@ fn maybe_login(
         from: None,
         // 邊界在送出帳號之前（R361-0 補充）：提示可能在帳號 TX 返回之前就到。
         step: Some(user_step),
-        ready_nonce: None,
+        ready: None,
     };
     if wait_step(io, p, wait)? {
         let password = match resolve_login_password(p, auth, env) {
@@ -936,7 +943,7 @@ fn maybe_login(
             pattern: &t.prompt_regex,
             from: Some(from),
             step: Some(step.at(from)),
-            ready_nonce: None,
+            ready: None,
         };
         let ok = wait_step(io, p, wait)?;
         let observed_prompt = ok.then(|| io.rx.tail(RX_TAIL_CHARS));
@@ -949,7 +956,7 @@ fn maybe_login(
         pattern: &t.prompt_regex,
         from: None,
         step: Some(user_step),
-        ready_nonce: None,
+        ready: None,
     };
     let ok = wait_step(io, p, wait)?;
     let observed_prompt = ok.then(|| io.rx.tail(RX_TAIL_CHARS));

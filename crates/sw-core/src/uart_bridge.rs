@@ -7949,7 +7949,8 @@ impl RxShared {
     }
 
     /// 登入等待的共用迴圈（issue 361）：每次醒來把起點之後的視窗文字，與結束偏移大於 `boundary`、尚未交出過的 RX
-    /// 發布邊界複製出來，放開所有鎖之後才交給 `judge`；`judge` 回 `true` 即命中。先判定、再看期限。
+    /// 發布邊界複製出來，放開所有鎖之後才交給 `judge`；`judge` 回 `true` 即命中。先判定、再看期限；到期時以同一份視窗、
+    /// `expired` 為真再問一次，讓平常延後評估的內容有最後一次機會。
     pub(crate) fn wait_login_window_cancellable(
         &self,
         from: Option<u64>,
@@ -7972,13 +7973,22 @@ impl RxShared {
                 return WaitOutcome::Cancelled;
             }
             let secret_revision = self.secret_echo_revision.load(Ordering::Acquire);
-            let (window, revision) = self.login_window(from.unwrap_or(0), seen);
+            let (mut window, revision) = self.login_window(from.unwrap_or(0), seen);
             seen = window.publications.last().copied().unwrap_or(seen);
             if judge(&window) {
                 return WaitOutcome::Matched;
             }
+            if cancel.is_triggered() {
+                // 評估途中取消時沒有看完所有發布邊界，不能當成逾時。
+                return WaitOutcome::Cancelled;
+            }
             if clock.mono_ns() >= deadline {
-                return WaitOutcome::TimedOut;
+                window.expired = true;
+                return if judge(&window) {
+                    WaitOutcome::Matched
+                } else {
+                    WaitOutcome::TimedOut
+                };
             }
             while wake_rx.try_recv().is_ok() {}
             let changed = self
@@ -8011,6 +8021,8 @@ impl RxShared {
             LoginWindow {
                 text: window.text_from(from).to_string(),
                 base: from.max(window.trimmed),
+                end: ends.back().copied().unwrap_or(window.trimmed),
+                expired: false,
                 publications: ends.iter().skip(unseen).copied().collect(),
                 publications_lost: window.login_publications_lost_to > seen,
                 human: human_tx_state(&human, window.watermark.0),

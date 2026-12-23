@@ -85,3 +85,20 @@ fn residuals_file_hygiene() {
         );
     }
 }
+
+/// issue 361：`compile_open_ended` 的 `$`、`\Z` 一律成立，其餘與 `compile` 相同。
+#[test]
+fn i361_open_ended_form_ignores_only_end_anchors() {
+    let search = |pat: &str, hay: &str| {
+        let open = pyre::compile_open_ended(pat, PyFlags(0)).unwrap();
+        open.search(hay).map(|m| (m.start, m.end))
+    };
+    assert_eq!(search(r"(?m)^root@t:~# $", "root@t:~# LOG"), Some((0, 10)));
+    assert_eq!(search(r".*[$#] $", "a# LOG"), Some((0, 3)), "字元類裡的 `$` 仍是字面");
+    assert_eq!(search(r"^=> \Z", "=> LOG"), Some((0, 3)));
+    assert_eq!(search(r"^x\$$", "x$y"), Some((0, 2)), "跳脫的 `$` 仍是字面");
+    assert_eq!(search(r"^(?i:CM> $)", "cm> LOG"), Some((0, 4)), "範圍旗標內同樣成立");
+    assert_eq!(search(r"^root# $", "x root# "), None, "行首錨點不變");
+    let plain = pyre::compile(r"^root# $", PyFlags(0)).unwrap();
+    assert!(plain.search("root# LOG").is_none(), "一般編譯不受影響");
+}

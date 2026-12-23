@@ -239,37 +239,50 @@ pub fn escape(pattern: &str) -> String {
 
 /// 以 Python re 語法接受集合編譯 pattern。
 pub fn compile(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileError> {
-    compile_mode(pat, flags, false)
+    compile_mode(pat, flags, CompileMode::Plain)
+}
+
+/// issue 361：同 [`compile`]，但行尾與文字結尾錨點（`$`、`\Z`）一律成立。用來在「prompt 後面還接著其他文字」的一行裡
+/// 找出候選的結尾；候選要再以原本的 regex 單獨驗證，不能直接當成命中。
+pub fn compile_open_ended(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileError> {
+    compile_mode(pat, flags, CompileMode::OpenEnded)
 }
 
 /// UP-P7-02：同 [`compile`]，但保留全部擷取群組（`PyRegex::search_groups` 需要；成本較高，只供 event matcher）。
 pub fn compile_capturing(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileError> {
-    compile_mode(pat, flags, true)
+    compile_mode(pat, flags, CompileMode::Capturing)
 }
 
-fn compile_mode(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, CompileError> {
+#[derive(Clone, Copy)]
+enum CompileMode {
+    Plain,
+    Capturing,
+    OpenEnded,
+}
+
+fn compile_mode(pat: &str, flags: PyFlags, mode: CompileMode) -> Result<PyRegex, CompileError> {
     if estimated_group_depth(pat) > 64 {
         let pattern = pat.to_string();
         let worker = std::thread::Builder::new()
             .name("sw-proto-pyre-deep-parse".to_string())
             .stack_size(16 * 1024 * 1024)
-            .spawn(move || compile_inner(&pattern, flags, capturing))
+            .spawn(move || compile_inner(&pattern, flags, mode))
             .unwrap_or_else(|error| panic!("無法啟動 pyre parser 執行緒：{error}"));
         return match worker.join() {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
         };
     }
-    compile_inner(pat, flags, capturing)
+    compile_inner(pat, flags, mode)
 }
 
-fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, CompileError> {
+fn compile_inner(pat: &str, flags: PyFlags, mode: CompileMode) -> Result<PyRegex, CompileError> {
     let parsed = parse::parse(pat, flags)?;
     if let parse::Expr::Repeat {
         body,
         min,
         max,
-        mode,
+        mode: repeat_mode,
     } = &parsed.expression
     {
         if let parse::Expr::Literal(literal) = **body {
@@ -281,7 +294,7 @@ fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, 
                         literal,
                         min: *min,
                         max: *max,
-                        mode: mode.clone(),
+                        mode: repeat_mode.clone(),
                         ignore_case: parsed.global_flags & PyFlags::I != 0,
                         ascii: parsed.global_flags & PyFlags::A != 0,
                     }),
@@ -289,10 +302,10 @@ fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, 
             }
         }
     }
-    let translated = if capturing {
-        translate::translate_capturing(&parsed)
-    } else {
-        translate::translate(&parsed)
+    let translated = match mode {
+        CompileMode::Plain => translate::translate(&parsed),
+        CompileMode::Capturing => translate::translate_capturing(&parsed),
+        CompileMode::OpenEnded => translate::translate_open_ended(&parsed),
     }
     .map_err(CompileError::Untranslatable)?;
     let mut builder = RegexBuilder::new(&translated);
