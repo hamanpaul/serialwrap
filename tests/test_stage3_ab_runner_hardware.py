@@ -1531,7 +1531,7 @@ def test_report_notes_say_when_the_skip_list_could_not_be_computed(make_rig, mon
     def broken(*args: Any, **kwargs: Any) -> list[str]:
         raise OSError("synthetic")
 
-    monkeypatch.setattr(ab_manifest, "excluded_longrun_invariants", broken)
+    monkeypatch.setattr(ab_manifest, "excluded_longrun_invariants", broken)  # 只影響載入端；凍結核對照常
     rig = make_rig(layer="l3")
     report = rig.run_report()
 
