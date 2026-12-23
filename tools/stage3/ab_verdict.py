@@ -767,8 +767,11 @@ def _verdict_of(item: Mapping[str, Any] | None) -> str | None:
     return verdict if isinstance(verdict, str) else None
 
 
-def _summarize_side(report: Any, required: set[str], label: str) -> dict[str, Any]:
-    """完整性檢查（每側獨立）：空報告、缺案、重複、未知 verdict、必要案例 SKIP／ERROR 皆不完整。"""
+def _summarize_side(report: Any, required: set[str], label: str, *, requested: set[str] | None = None) -> dict[str, Any]:
+    """完整性檢查（每側獨立）：空報告、缺案、重複、未知 verdict、必要案例 SKIP／ERROR 皆不完整。
+
+    給 ``requested``（本次全部必要案例）時，報告多出其他案也不完整；``required`` 另扣掉本側依處置不執行的案。
+    """
     results = report.get("results") if isinstance(report, Mapping) else None
     problems: list[str] = []
     if not isinstance(report, Mapping):
@@ -803,8 +806,10 @@ def _summarize_side(report: Any, required: set[str], label: str) -> dict[str, An
         for case_id in required
         if case_id in by_id and _verdict_of(by_id[case_id]) in _REQUIRED_SKIP_VERDICTS
     }
+    unrequested = set() if requested is None else set(by_id) - requested
     if not required:
         problems.append(f"{label} required_case_ids 為空")
+    problems.extend(f"{label} 報告含未要求的案例：{case_id}" for case_id in sorted(unrequested))
     problems.extend(f"{label} 缺少必要案例：{case_id}" for case_id in sorted(missing))
     problems.extend(f"{label} 案例重複：{case_id}" for case_id in sorted(duplicates))
     problems.extend(f"{label} verdict 未知：{case_id}" for case_id in sorted(unknown))
@@ -968,6 +973,7 @@ def compare_l2_reports(
     a_report_ref: str,
     b_report_ref: str,
     not_applicable: Mapping[str, Any] | None = None,
+    reject_unrequested: bool = False,
 ) -> dict[str, Any]:
     """逐案比較兩側 L2 報告；先完整性、後判定。
 
@@ -978,6 +984,9 @@ def compare_l2_reports(
     ``not_applicable``（``{"a": 集合, "b": 集合}``；T6-2 L2／L3 接線設計 CP-2、CP-4）：各側依處置不執行的案。
     這些案不列入該側的必要集合；A 側的這些案沒有可比的結果，只看 B。結果列本身不剔除，``source_ref`` 的序號
     仍是原始報告的序號，B 側的 FAIL 照常計入。是否接受 NA 紀錄、有沒有違反處置由呼叫端判定。
+
+    ``reject_unrequested``（L2／L3 正式比較用）：報告多出不在 ``required_case_ids`` 的案時，該側不完整；B 側這些案的
+    FAIL 只列在 ``unverified_failures``，不成為產品 FAIL。預設不檢查，非必要案例照樣參與比較。
     """
     if not isinstance(required_case_ids, (set, frozenset)) or not all(isinstance(item, str) for item in required_case_ids):
         raise HarnessError(_COMPARATOR, "required_case_ids 必須是字串集合")
@@ -998,8 +1007,9 @@ def compare_l2_reports(
         now_dt = parse_iso(now)
     except (TypeError, ValueError) as exc:
         raise HarnessError(_COMPARATOR, f"now 不是有效的 aware ISO 時間：{exc}") from exc
-    a_side = _summarize_side(a_report, required - skipped["a"], "A")
-    b_side = _summarize_side(b_report, required - skipped["b"], "B")
+    requested = required if reject_unrequested else None
+    a_side = _summarize_side(a_report, required - skipped["a"], "A", requested=requested)
+    b_side = _summarize_side(b_report, required - skipped["b"], "B", requested=requested)
 
     b_failures: list[str] = []
     xfail_accepted: list[str] = []
@@ -1007,10 +1017,18 @@ def compare_l2_reports(
     needs_review: list[dict[str, str]] = []
     safety_violations: list[str] = []
     product_failures: list[dict[str, Any]] = []
+    unverified_failures: list[dict[str, Any]] = []
     b_result_index: dict[str, tuple[Mapping[str, Any], int]] = {}
     for case_id, b_item, index in sorted(b_side["rows"], key=lambda row: (row[0], row[2])):
         b_result_index.setdefault(case_id, (b_item, index))
         b_verdict = _verdict_of(b_item)
+        if requested is not None and case_id not in requested:
+            # 未要求的案沒有經過處置與案例契約核實：該側已判不完整，FAIL 只留作未核實線索（CP-7）。
+            if b_verdict == FAIL:
+                unverified_failures.append(_l2_failure(
+                    case_id, b_item, index, str(b_item.get("reason") or b_verdict), b_report_ref,
+                ))
+            continue
         a_verdict = None if case_id in skipped["a"] else _verdict_of(a_side["by_id"].get(case_id))
         case = _case_of(cases, case_id)
         if b_verdict in (FAIL, _XFAIL):
@@ -1059,6 +1077,7 @@ def compare_l2_reports(
         "needs_review": needs_review,
         "safety_violations": safety_violations,
         "product_failures": product_failures,
+        "unverified_failures": unverified_failures,
         "integrity_problems": {"a": a_side["problems"], "b": b_side["problems"]},
         "integrity": integrity,
     }

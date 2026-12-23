@@ -202,6 +202,7 @@ def compare_cases(
         a_report_ref=relative,
         b_report_ref=relative,
         not_applicable=skipped,
+        reject_unrequested=True,
     )
     for side in _SIDES:
         for problem in problems[side]:
