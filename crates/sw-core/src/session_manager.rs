@@ -914,6 +914,9 @@ struct Shared {
     /// （重現 bind 等待已取走的交接列逾時、之後開埠才成功的交錯；wp510 第十次整包審查 High P8-14fe592-1）。
     #[cfg(feature = "test-fakes")]
     open_bridge_post_take_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 只供測試（test-fakes）：BC-34 Y12d 照宣告值改綁的一次嘗試結束後呼叫一次（引數為改綁是否成功）。
+    #[cfg(feature = "test-fakes")]
+    legacy_normalize_attempt_hook: Mutex<Option<Box<dyn FnOnce(bool) + Send>>>,
     /// 只供測試（test-fakes）：指定 by_id 的下一次 `finish_attach_op` 取得 manager 鎖之前的一次性暫停點（重現 attach
     /// worker 收尾與 `open_bridge` 的 `retain_unconfirmed_close` 交錯；wp510 P8-fdc1413-1）。
     #[cfg(feature = "test-fakes")]
@@ -3249,7 +3252,15 @@ impl Shared {
             Some(e) => (e.profile.com.clone(), e.profile.device_by_id.clone()),
             None => return,
         };
-        if self.rebind_detached_with(sid, by_id, op, None) {
+        let bound = self.rebind_detached_with(sid, by_id, op, None);
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = lock(&self.legacy_normalize_attempt_hook).take();
+            if let Some(hook) = hook {
+                hook(bound);
+            }
+        }
+        if bound {
             lock(&self.legacy_overrides).remove(sid);
             self.warn(format!(
                 "YAML target {com}（session={sid}）的 binding override {old} 與宣告 {by_id} 是同一塊板的另一個路徑（同一次裝置掃描解析到同一個實體裝置），已清掉 override、照宣告值接上"
@@ -7956,6 +7967,8 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             open_bridge_post_take_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            legacy_normalize_attempt_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             finish_attach_op_pre_lock_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             custody_close_pre_notify_hook: Mutex::new(None),
@@ -9994,6 +10007,19 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_open_bridge_post_take_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         *lock(&self.shared.open_bridge_post_take_hook) = Some(hook);
+    }
+
+    /// 只供測試（test-fakes）：下一個經 manager 開啟的 handle 關閉、計數結算（`DeviceHandlesClosed` 已送出）之後，關閉
+    /// 回條交回呼叫端之前執行一次 `hook`（重現通知早於 actor 收到關閉回條的交錯）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_after_handle_close_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        self.shared.holds.set_after_close_hook(hook);
+    }
+
+    /// 只供測試（test-fakes）：BC-34 Y12d 照宣告值改綁的下一次嘗試結束後呼叫一次 `hook`（引數為改綁是否成功）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_legacy_normalize_attempt_hook_for_test(&self, hook: Box<dyn FnOnce(bool) + Send>) {
+        *lock(&self.shared.legacy_normalize_attempt_hook) = Some(hook);
     }
 
     /// 只供測試（test-fakes）：查詢 by_id 的保管帳本紀錄快照。

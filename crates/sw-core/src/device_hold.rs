@@ -39,6 +39,9 @@ struct HoldState {
 pub(crate) struct HoldTracker {
     state: Mutex<HoldState>,
     notify: Sender<ManagerNote>,
+    /// 只供測試（test-fakes）：handle 關閉、計數結算（通知已送出）之後，關閉回條交回呼叫端之前的一次性暫停點。
+    #[cfg(feature = "test-fakes")]
+    after_close_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl HoldTracker {
@@ -46,7 +49,18 @@ impl HoldTracker {
         Arc::new(HoldTracker {
             state: Mutex::new(HoldState::default()),
             notify,
+            #[cfg(feature = "test-fakes")]
+            after_close_hook: Mutex::new(None),
         })
+    }
+
+    /// 只供測試（test-fakes）：設定 `after_close_hook`。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn set_after_close_hook(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self
+            .after_close_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
     fn state(&self) -> MutexGuard<'_, HoldState> {
@@ -239,8 +253,22 @@ impl CloseImpl for TrackedClose {
 
     fn close(self: Box<Self>) -> CloseReceipt {
         let TrackedClose { inner, guard } = *self;
+        #[cfg(feature = "test-fakes")]
+        let tracker = guard.tracker.clone();
         let receipt = inner.close();
         guard.settle(&receipt);
+        #[cfg(feature = "test-fakes")]
+        {
+            // 先取出再呼叫：鉤子執行期間不持鎖。
+            let hook = tracker
+                .after_close_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         receipt
     }
 }
