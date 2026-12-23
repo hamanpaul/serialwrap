@@ -558,14 +558,22 @@ def test_merged_windows_artifacts_equal_one_full_run(tmp_path):
     for doc in docs:
         (base / f"linux-shard-{doc['index']}" / "resource-report-windows.json").write_text(
             json.dumps(_resource(doc)), encoding="utf-8")
+    # 每一批都收集整套，所以模組層 importorskip 的收集紀錄每批各一列；整套跑一次只有一列。
+    for doc in docs:
+        junit = base / f"linux-shard-{doc['index']}" / "junit.xml"
+        tree = ET.fromstring(junit.read_bytes())
+        tree[0].set("tests", str(len(doc["results"]) + 1))
+        tree[0].set("skipped", "1")
+        ET.SubElement(ET.SubElement(tree[0], "testcase", classname="", name="tests.test_opt", time="0"), "skipped", message="collection skipped")
+        junit.write_bytes(ET.tostring(tree))
     inputs = st.load_shard_inputs(base)
     st.write_merged_junit(inputs, tmp_path / "junit-windows.xml")
     st.write_merged_resource_report(inputs, tmp_path / "resource-report-windows.json")
 
     suite = ET.parse(tmp_path / "junit-windows.xml").getroot()[0]
     cases = [(c.get("classname"), c.get("name")) for c in suite.iter("testcase")]
-    assert cases == [st.junit_key(n) for n in SUITE]
-    assert suite.get("tests") == str(len(SUITE))
+    assert cases == [*(st.junit_key(n) for n in SUITE), ("", "tests.test_opt")]
+    assert (suite.get("tests"), suite.get("skipped")) == (str(len(SUITE) + 1), "1")
 
     merged = json.loads((tmp_path / "resource-report-windows.json").read_text(encoding="utf-8"))
     assert merged["collected"] == SUITE
@@ -603,19 +611,24 @@ def test_merge_rejects_missing_shard_files(tmp_path):
 
 @pytest.mark.memory_only
 def test_weights_are_regenerated_from_shard_reports(tmp_path):
-    docs = _shard_docs()
-    for doc in docs:
-        for row in doc["results"]:
-            row["duration"] = 100.0 if row["nodeid"].startswith("tests/test_f03.py") else 0.5
-    base = _write(tmp_path, docs)
+    """多次執行取平均；其他環境的權重不動；只有大檔記到函式層級；新測試只平均有出現的那幾次。"""
+    def run(name: str, big: float, extra: list[str]) -> Path:
+        docs = _shard_docs(suite=SUITE + extra)
+        for doc in docs:
+            for row in doc["results"]:
+                row["duration"] = big if row["nodeid"].startswith("tests/test_f03.py") else 0.5
+        return _write(tmp_path / name, docs)
+
+    first, second = run("first", 100.0, []), run("second", 140.0, ["tests/test_new.py::test_x"])
     out = tmp_path / "w.json"
     out.write_text(json.dumps({"schema": "ci-test-weights.v1", "environments": {
         "windows": {"source": "keep", "default_test_s": 3.0, "files": {"tests/x.py": 1.0}, "units": {}}}}), encoding="utf-8")
-    st.update_weights(out, "linux", st.load_shard_inputs(base), source="測試", unit_detail_s=300.0)
+    st.update_weights(out, "linux", [st.load_shard_inputs(first), st.load_shard_inputs(second)], source="測試", unit_detail_s=300.0)
     weights = st.load_weights(out, "linux")
-    assert weights.files["tests/test_f03.py"] == pytest.approx(400.0)
+    assert weights.files["tests/test_f03.py"] == pytest.approx(480.0)
     assert weights.files["tests/test_f00.py"] == pytest.approx(2.0)
-    assert weights.units == {f"tests/test_f03.py::test_{i}": 100.0 for i in range(4)}
+    assert weights.files["tests/test_new.py"] == pytest.approx(0.5)
+    assert weights.units == {f"tests/test_f03.py::test_{i}": 120.0 for i in range(4)}
     assert st.load_weights(out, "windows").files == {"tests/x.py": 1.0}
 
 

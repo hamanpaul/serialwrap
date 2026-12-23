@@ -842,7 +842,7 @@ jobs:
     # 正式 Windows L1 仍由 win-pytest.sh 以原凍結 selector 執行，judge 不變。
     if: github.event.action != 'labeled'
     runs-on: windows-latest
-    # 每批預估約 25 分鐘（整套約 173 分鐘；hosted runner 較慢時曾達 224 分鐘）。
+    # 每批約 25～33 分鐘（含準備約 3 分鐘；整套合計約 173～190 分鐘，hosted runner 較慢時曾達 224 分鐘）。
     timeout-minutes: 75
     strategy:
       fail-fast: false

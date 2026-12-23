@@ -11,8 +11,8 @@
 用法：
 
   python3 scripts/ci/shard_tests.py verify --env linux --shards 9 --needs-result success --reports <目錄> ...
-  # 依某次 CI 的實測耗時重產權重（先把該次各批 artifact 下載到 <目錄>/<artifact 名稱>/）：
-  python3 scripts/ci/shard_tests.py weights --env linux --reports <目錄> --source "<run 連結或說明>"
+  # 依 CI 的實測耗時重產權重（先把各批 artifact 下載到 <目錄>/<artifact 名稱>/；一次 run 一個目錄，給多個時取平均）：
+  python3 scripts/ci/shard_tests.py weights --env linux --reports <目錄>... --source "<run 編號或說明>"
 
 權重檔（`scripts/ci/test_weights.json`）過期只影響各批是否平均，不影響涵蓋：不在檔內的測試用預設權重照樣分到；已刪除的條目略過。
 同一檔案原則上放同一批；只有單檔超過一批的平均負載時才依收集順序切成連續幾段，且只在頂層類別或函式之間切
@@ -506,6 +506,7 @@ def write_merged_junit(inputs: list[ShardInput], out: Path) -> None:
     totals: Counter[str] = Counter()
     elapsed = 0.0
     cases: list[ET.Element] = []
+    modules: set[str] = set()
     stamps: list[str] = []
     for item in inputs:
         if item.junit is None:
@@ -515,7 +516,14 @@ def write_merged_junit(inputs: list[ShardInput], out: Path) -> None:
                 totals[name] += int(suite.get(name) or 0)
             elapsed += float(suite.get("time") or 0)
             stamps.extend(filter(None, [suite.get("timestamp")]))
-            cases.extend(suite.iter("testcase"))
+            for case in suite.iter("testcase"):
+                # 模組層略過（classname 為空）是收集階段的紀錄，每一批都有一列；合併後只留一列。
+                if not case.get("classname"):
+                    if case.get("name") in modules:
+                        totals.subtract({"tests": 1, "skipped": 1 if case.find("skipped") is not None else 0})
+                        continue
+                    modules.add(case.get("name") or "")
+                cases.append(case)
     cases.sort(key=lambda case: order.get((case.get("classname") or "", case.get("name") or ""), len(order)))
     root = ET.Element("testsuites", name="pytest tests")
     attributes = {"name": "pytest", **{name: str(totals[name]) for name in ("errors", "failures", "skipped", "tests")}, "time": f"{elapsed:.3f}"}
@@ -569,24 +577,41 @@ def write_merged_resource_report(inputs: list[ShardInput], out: Path) -> None:
     _write_text(Path(out), json.dumps(merged, indent=2, sort_keys=True) + "\n")
 
 
-def update_weights(path: Path, env: str, inputs: list[ShardInput], *, source: str, unit_detail_s: float) -> None:
-    """以各批實測耗時重寫一個環境的權重；其他環境不動。只有可能需要拆開的大檔才記到類別／函式層級。"""
-    rows = [row for item in inputs if item.report is not None for row in item.report["results"]]
-    if not rows:
-        raise ShardError("報告裡沒有任何執行結果")
-    files: Counter[str] = Counter()
-    units: Counter[str] = Counter()
-    for row in rows:
-        files[nodeid_file(row["nodeid"])] += row["duration"]
-        units[nodeid_unit(row["nodeid"])] += row["duration"]
+def _mean(samples: list[Counter[str]]) -> dict[str, float]:
+    """逐項取平均；某次執行沒有的項目（新增或已刪除的測試）只平均有出現的那幾次。"""
+    return {
+        name: sum(sample[name] for sample in samples if name in sample) / sum(name in sample for sample in samples)
+        for name in sorted(set().union(*samples))
+    }
+
+
+def update_weights(path: Path, env: str, runs: Sequence[list[ShardInput]], *, source: str, unit_detail_s: float) -> None:
+    """以一次或多次 CI 的實測耗時（取平均，抵銷各 runner 快慢不同）重寫一個環境的權重；其他環境不動。
+
+    只有可能需要拆開的大檔才記到類別／函式層級。
+    """
+    file_samples: list[Counter[str]] = []
+    unit_samples: list[Counter[str]] = []
+    count_samples: list[int] = []
+    for inputs in runs:
+        rows = [row for item in inputs if item.report is not None for row in item.report["results"]]
+        if not rows:
+            raise ShardError("報告裡沒有任何執行結果")
+        file_samples.append(Counter())
+        unit_samples.append(Counter())
+        count_samples.append(len(rows))
+        for row in rows:
+            file_samples[-1][nodeid_file(row["nodeid"])] += row["duration"]
+            unit_samples[-1][nodeid_unit(row["nodeid"])] += row["duration"]
+    files, units = _mean(file_samples), _mean(unit_samples)
     path = Path(path)
     payload = _read_json(path) if path.exists() else {"schema": WEIGHTS_SCHEMA, "environments": {}}
     payload["environments"][env] = {
         "source": source,
-        "default_test_s": max(round(sum(files.values()) / len(rows), 2), 0.01),
-        "files": {name: round(value, 1) for name, value in sorted(files.items())},
+        "default_test_s": max(round(sum(files.values()) * len(count_samples) / sum(count_samples), 2), 0.01),
+        "files": {name: round(value, 1) for name, value in files.items()},
         # 不到 1 秒的單元不記：拆檔時由「檔案剩餘權重依測試數分攤」涵蓋。
-        "units": {name: round(value, 1) for name, value in sorted(units.items())
+        "units": {name: round(value, 1) for name, value in units.items()
                   if value >= 1.0 and files[nodeid_file(name)] >= unit_detail_s},
     }
     _write_text(path, json.dumps(payload, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
@@ -655,7 +680,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 
 def _cmd_weights(args: argparse.Namespace) -> int:
-    update_weights(args.weights, args.env, load_shard_inputs(args.reports), source=args.source, unit_detail_s=args.unit_detail_s)
+    runs = [load_shard_inputs(directory) for directory in args.reports]
+    update_weights(args.weights, args.env, runs, source=args.source, unit_detail_s=args.unit_detail_s)
     return 0
 
 
@@ -671,14 +697,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--check-re2-scope", action="store_true", help="核對實測走到 re2 接縫的測試都在 re2 輪範圍內")
     check.add_argument("--merged-junit", type=Path)
     check.add_argument("--merged-resource-report", type=Path)
+    check.add_argument("--reports", type=Path, required=True, help="各批報告所在目錄（每批一個子目錄）")
     check.set_defaults(run=_cmd_verify)
     weigh = commands.add_parser("weights", help="以各批實測耗時重產權重檔的一個環境")
     weigh.add_argument("--source", required=True, help="實測來源（run 編號與提交）")
     weigh.add_argument("--unit-detail-s", type=float, default=600.0, help="檔案耗時達此秒數才記到類別／函式層級")
+    weigh.add_argument("--reports", type=Path, nargs="+", required=True, help="一次 CI 一個目錄（其下每批一個子目錄）；給多個時取平均")
     weigh.set_defaults(run=_cmd_weights)
     for command in (check, weigh):
         command.add_argument("--env", required=True)
-        command.add_argument("--reports", type=Path, required=True)
         command.add_argument("--weights", type=Path, default=DEFAULT_WEIGHTS)
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
