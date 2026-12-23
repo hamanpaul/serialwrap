@@ -120,6 +120,8 @@ BLACKBOX_TOOL_FILES = (
     "scripts/rust/check_test_hook_markers.py",
     "scripts/rust/extract_com0com.py",
     "scripts/rust/com0com_digest.py",
+    # v053 S3：mkbundle.sh --release-bundle 以 python3 執行的符號目錄工具。
+    "scripts/rust/release_symbols.py",
 )
 
 PASS_STDOUT = '{"ok":true,"state":"READY"}'

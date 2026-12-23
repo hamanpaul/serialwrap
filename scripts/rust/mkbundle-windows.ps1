@@ -13,6 +13,8 @@
   - 依賴以 win-bundle-requirements.txt 的 --require-hashes 安裝 wheel。
   - 正式發佈可選擇夾帶 com0com 元件；不含 test-fakes、不簽署。
   - 程式碼指紋比照 mkbundle.sh：cargo 期間改寫 crates\sw-cli\src\embedded_code_fingerprint.bin，結束或失敗都還原。
+  - 執行檔一律剝除符號（v053 S3，MinGW objcopy）：除錯資訊另存成 <SymbolsOut>\<名稱>.exe.debug 與 SYMBOLS.json
+    （PE 沒有 build-id，以 SHA-256 配對），不放進 bundle；Stage 2 的指紋取剝除後的 serialwrapd.exe。
 
 .PARAMETER Out
   輸出 bundle 根目錄（非空且無 .mkbundle-owner 者拒絕覆寫）。
@@ -20,6 +22,7 @@
   原始碼根目錄（預設為本腳本所在 repo）。
 .PARAMETER PrebuiltBinDir
   已編好的 serialwrap.exe／serialwrapd.exe 目錄（略過 cargo；必須已蓋章程式碼指紋，腳本會以 --version 核對）。
+  執行檔必須已剝除符號，並在同目錄附上同一次建置的 <名稱>.exe.debug（validate 與 SYMBOLS.json 會核對）。
   僅供無法在本機編譯時使用；release workflow 不使用。
 .PARAMETER Com0comZip
   com0com 3.0.0.0 上游簽章 zip；提供時驗證來源雜湊並夾帶選用元件。
@@ -37,6 +40,11 @@
   略過乾淨工作樹檢查（僅開發試建）。
 .PARAMETER ZipPath
   指定則於驗證後輸出 zip。
+.PARAMETER SymbolsOut
+  剝除出的符號目錄（<名稱>.exe.debug＋SYMBOLS.json），預設 <Out>-debug；不得位於 Out 之內。
+  非空且無 .mkbundle-owner 者拒絕覆寫。發布時目錄名請用 serialwrap-<VERSION>-windows-x86_64-debug（zip 頂層即此名）。
+.PARAMETER SymbolsZipPath
+  指定則把符號目錄另外輸出成 zip（獨立發布資產，不含 .mkbundle-owner）。
 #>
 [CmdletBinding()]
 param(
@@ -52,7 +60,9 @@ param(
     [string]$GitRevision,
     [string]$ContractRevision,
     [switch]$AllowDirty,
-    [string]$ZipPath
+    [string]$ZipPath,
+    [string]$SymbolsOut,
+    [string]$SymbolsZipPath
 )
 
 Set-StrictMode -Version Latest
@@ -119,6 +129,28 @@ if (Test-Path -LiteralPath $Out) {
 }
 $null = New-Item -ItemType Directory -Path $Out -Force
 Set-Content -LiteralPath (Join-Path $Out $OwnerMarker) -Value 'mkbundle-windows.ps1 建立的輸出目錄' -Encoding UTF8
+
+# ---- 符號目錄所有權（v053 S3：符號另存，不放進 bundle）----
+if (-not $SymbolsOut) { $SymbolsOut = "$Out-debug" }
+$SymbolsOut = [System.IO.Path]::GetFullPath($SymbolsOut)
+$outPrefix = $Out.TrimEnd('\') + '\'
+$symbolsPrefix = $SymbolsOut.TrimEnd('\') + '\'
+if ($symbolsPrefix.StartsWith($outPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $outPrefix.StartsWith($symbolsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Fail "SymbolsOut 不得與 Out 相同或互相包含（bundle 不得含符號檔）：$SymbolsOut"
+}
+if (Test-Path -LiteralPath $SymbolsOut) {
+    $existing = @(Get-ChildItem -LiteralPath $SymbolsOut -Force)
+    if ($existing.Count -gt 0) {
+        if (-not (Test-Path -LiteralPath (Join-Path $SymbolsOut $OwnerMarker))) { Fail "符號目錄非空且不是 mkbundle 建立：$SymbolsOut" }
+        $existing | Remove-Item -Recurse -Force
+    }
+}
+$null = New-Item -ItemType Directory -Path $SymbolsOut -Force
+Set-Content -LiteralPath (Join-Path $SymbolsOut $OwnerMarker) -Value 'mkbundle-windows.ps1 建立的符號目錄' -Encoding UTF8
+# 剝除後的執行檔與 .debug 先放在符號目錄下的暫存子目錄，寫出 SYMBOLS.json 前移除。
+$SymbolStage = Join-Path $SymbolsOut 'stage.tmp'
+$null = New-Item -ItemType Directory -Path $SymbolStage -Force
 
 $VersionDir = Join-Path $Out "versions\$Version"
 $PyDir = Join-Path $VersionDir 'py'
@@ -214,12 +246,28 @@ if ($Stage -eq 1) {
     $fingerprint = ([string](Invoke-Native $PyExe @('-I', '-B', $Helper, 'fingerprint', '--version-dir', $VersionDir) 'fingerprint' | Select-Object -Last 1)).Trim()
 }
 
-if ($PrebuiltBinDir) {
-    $builtDir = (Resolve-Path -LiteralPath $PrebuiltBinDir).Path
-    if ($Stage -eq 2) {
-        $fingerprint = (Get-Sha256 (Join-Path $builtDir 'serialwrapd.exe')).Substring(0, 12)
+$releaseBinaries = @('serialwrap.exe', 'serialwrapd.exe')
+if ($Com0comZip) { $releaseBinaries += 'sw-com0com-helper.exe' }
+$builtDir = $null
+$Objcopy = $null
+if (-not $PrebuiltBinDir) {
+    foreach ($candidate in 'x86_64-w64-mingw32-objcopy', 'objcopy') {
+        $command = Get-Command $candidate -ErrorAction SilentlyContinue
+        if ($command) { $Objcopy = $command.Source; break }
     }
-} else {
+    if (-not $Objcopy) { Fail '找不到 MinGW objcopy（x86_64-w64-mingw32-objcopy 或 objcopy）；剝除並另存符號需要 binutils' }
+}
+
+# 剝除 $builtDir\<名稱> 的符號：除錯資訊另存成 $SymbolStage\<名稱>.debug，剝除後的執行檔寫到 $SymbolStage\<名稱>。
+# cargo 產物原地不動。PE 沒有 build-id，配對由 SYMBOLS.json 記錄的 SHA-256 負責。
+function Split-ReleaseSymbols([string]$Name) {
+    $source = Join-Path $builtDir $Name
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { Fail "找不到 $source" }
+    Invoke-Native $Objcopy @('--only-keep-debug', $source, (Join-Path $SymbolStage "$Name.debug")) "objcopy --only-keep-debug $Name" | Out-Host
+    Invoke-Native $Objcopy @('--strip-all', $source, (Join-Path $SymbolStage $Name)) "objcopy --strip-all $Name" | Out-Host
+}
+
+if (-not $PrebuiltBinDir) {
     $stampFile = Join-Path $SourceRoot 'crates\sw-cli\src\embedded_code_fingerprint.bin'
     $placeholder = 'SWFP1:000000000000'
     $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $SourceRoot 'target' }
@@ -232,7 +280,9 @@ if ($PrebuiltBinDir) {
                 & cargo build --release --locked -p sw-daemon
                 if ($LASTEXITCODE -ne 0) { Fail "Rust daemon cargo build 失敗 (exit $LASTEXITCODE)" }
                 $builtDir = Join-Path $targetRoot 'release'
-                $fingerprint = (Get-Sha256 (Join-Path $builtDir 'serialwrapd.exe')).Substring(0, 12)
+                # 指紋取剝除後、實際放進 bundle 的 daemon：剝除必須在計算指紋之前。
+                Split-ReleaseSymbols 'serialwrapd.exe'
+                $fingerprint = (Get-Sha256 (Join-Path $SymbolStage 'serialwrapd.exe')).Substring(0, 12)
             }
             if ($fingerprint -notmatch '^[0-9a-f]{12}$') { Fail "程式碼指紋格式不符：$fingerprint" }
             [System.IO.File]::WriteAllText($stampFile, "SWFP1:$fingerprint", [System.Text.UTF8Encoding]::new($false))
@@ -247,17 +297,33 @@ if ($PrebuiltBinDir) {
         [System.IO.File]::WriteAllText($stampFile, $placeholder, [System.Text.UTF8Encoding]::new($false))
     }
     if (-not $builtDir) { $builtDir = Join-Path $targetRoot 'release' }
+    Split-ReleaseSymbols 'serialwrap.exe'
+    if ($Stage -eq 1) { Split-ReleaseSymbols 'serialwrapd.exe' }
+    if ($Com0comZip) { Split-ReleaseSymbols 'sw-com0com-helper.exe' }
+} else {
+    # 預編執行檔必須已剝除，並附同一次建置的 <名稱>.debug；validate 與 SYMBOLS.json 會核對殘留與雜湊。
+    $builtDir = (Resolve-Path -LiteralPath $PrebuiltBinDir).Path
+    foreach ($name in $releaseBinaries) {
+        foreach ($file in $name, "$name.debug") {
+            $source = Join-Path $builtDir $file
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { Fail "PrebuiltBinDir 缺少 $file" }
+            Copy-Item -LiteralPath $source -Destination (Join-Path $SymbolStage $file) -Force
+        }
+    }
+    if ($Stage -eq 2) {
+        $fingerprint = (Get-Sha256 (Join-Path $SymbolStage 'serialwrapd.exe')).Substring(0, 12)
+    }
 }
 if ($fingerprint -notmatch '^[0-9a-f]{12}$') { Fail "程式碼指紋格式不符：$fingerprint" }
 foreach ($name in 'serialwrap.exe', 'serialwrapd.exe') {
-    if (-not (Test-Path -LiteralPath (Join-Path $builtDir $name))) { Fail "找不到 $builtDir\$name" }
-    Copy-Item -LiteralPath (Join-Path $builtDir $name) -Destination (Join-Path $VBin $name) -Force
-    Copy-Item -LiteralPath (Join-Path $builtDir $name) -Destination (Join-Path $RootBin $name) -Force
+    if (-not (Test-Path -LiteralPath (Join-Path $SymbolStage $name))) { Fail "找不到 $SymbolStage\$name" }
+    Copy-Item -LiteralPath (Join-Path $SymbolStage $name) -Destination (Join-Path $VBin $name) -Force
+    Copy-Item -LiteralPath (Join-Path $SymbolStage $name) -Destination (Join-Path $RootBin $name) -Force
 }
 
 $Com0comHelper = $null
 if ($Com0comZip) {
-    $helperSource = Join-Path $builtDir 'sw-com0com-helper.exe'
+    $helperSource = Join-Path $SymbolStage 'sw-com0com-helper.exe'
     if (-not (Test-Path -LiteralPath $helperSource -PathType Leaf)) {
         Fail "找不到 com0com helper：$helperSource"
     }
@@ -297,5 +363,20 @@ Invoke-Native $HostPython $validateArgs 'validate' | Out-Host
 
 if ($ZipPath) {
     Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $Out, '--output', $ZipPath) 'zip' | Out-Host
+}
+
+# ---- 符號目錄：版本根 bin\ 每個執行檔的 .debug 與 SYMBOLS.json（v053 S3）----
+foreach ($exe in Get-ChildItem -LiteralPath $VBin -File) {
+    $debug = Join-Path $SymbolStage "$($exe.Name).debug"
+    if (-not (Test-Path -LiteralPath $debug -PathType Leaf)) { Fail "缺少 $($exe.Name) 的符號檔" }
+    Copy-Item -LiteralPath $debug -Destination (Join-Path $SymbolsOut "$($exe.Name).debug") -Force
+}
+Remove-Item -LiteralPath $SymbolStage -Recurse -Force
+# write-manifest 寫出 SYMBOLS.json 後立即核對雜湊、殘留與檔案集合；配對方式固定為 sha256。
+$symbolArgs = @('-I', '-B', (Join-Path $ScriptRoot 'release_symbols.py'), 'write-manifest', '--platform', 'windows',
+    '--version', $Version, '--bin-dir', $VBin, '--symbols-dir', $SymbolsOut)
+Invoke-Native $HostPython $symbolArgs 'SYMBOLS.json' | Out-Host
+if ($SymbolsZipPath) {
+    Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $SymbolsOut, '--output', $SymbolsZipPath) 'symbols zip' | Out-Host
 }
 Write-Output $Out

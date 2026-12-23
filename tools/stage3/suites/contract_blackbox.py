@@ -118,10 +118,11 @@ FROZEN_TEST_FILES = (
     "scripts/rust/probe_daemon_version.py",    # bb_l15 → prepare_v051_ci_thin_bundles 執行
     # s24-upd-rollback-cross-stage 的 fixture 直接執行；s24-upd-guards 經 bb_l15 → prepare_v051_ci_thin_bundles 執行。
     "scripts/rust/mkbundle.sh",
-    # 以下三支由 mkbundle.sh 以 python3 執行（--release-bundle／--with-com0com 分支；靜態閉包不評估旗標，一併凍結）。
+    # 以下四支由 mkbundle.sh 以 python3 執行（--release-bundle／--with-com0com 分支；靜態閉包不評估旗標，一併凍結）。
     "scripts/rust/check_test_hook_markers.py",
     "scripts/rust/extract_com0com.py",
     "scripts/rust/com0com_digest.py",
+    "scripts/rust/release_symbols.py",          # --release-bundle 寫出並驗證符號目錄（v053 S3）
 )
 
 # Stage 3 N3（design-newwork §4.1 第 3 點）：正規化規則檔必須以單檔項目 ``{path, sha256}`` 凍結在 ``m.tools``；

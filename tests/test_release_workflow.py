@@ -604,6 +604,7 @@ def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool
     (work / "dist").mkdir(parents=True)
     linux_name = f"serialwrap-{version}-linux-x86_64.tar.gz"
     zip_name = f"serialwrap-{version}-windows-x86_64.zip"
+    symbols_name = f"serialwrap-{version}-windows-x86_64-debug.zip"
     linux_bytes = b"linux-bundle"
     (release / linux_name).write_bytes(linux_bytes)
     rows = []
@@ -612,9 +613,12 @@ def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool
     rows.append(f"{'0' * 64}  serialwrap-{version}-py3-none-any.whl\n")
     if stale_windows_row:
         rows.append(f"{'f' * 64}  {zip_name}\n")
+        rows.append(f"{'e' * 64}  {symbols_name}\n")
     (release / "SHA256SUMS").write_text("".join(rows), encoding="utf-8")
     zip_bytes = b"windows-bundle-bytes"
     (work / "dist" / zip_name).write_bytes(zip_bytes)
+    # v053 S3：Windows job 同時上傳獨立的符號資產，並把它列進同一份 SHA256SUMS。
+    (work / "dist" / symbols_name).write_bytes(b"windows-symbols-bytes")
     log = tmp_path / "gh.log"
     _fake_gh(tmp_path / "fakebin", release, log)
     script = _win_step("upload")["run"]
@@ -649,6 +653,10 @@ def test_windows_upload_step_merges_sha256sums_and_keeps_linux_row(tmp_path, sta
     assert f"{hashlib.sha256(b'linux-bundle').hexdigest()}  {linux_name}" in lines, "Linux 列必須保留"
     assert any(line.endswith("-py3-none-any.whl") for line in lines), "其他既有列不得遺失"
     assert (release / zip_name).read_bytes() == b"windows-bundle-bytes"
+    symbols_name = f"serialwrap-{FAKE_VERSION}-windows-x86_64-debug.zip"
+    assert sum(line.endswith(f"  {symbols_name}") for line in lines) == 1, "符號資產列必須恰有一列（舊列被取代）"
+    assert f"{hashlib.sha256(b'windows-symbols-bytes').hexdigest()}  {symbols_name}" in lines
+    assert (release / symbols_name).read_bytes() == b"windows-symbols-bytes"
     assert "--clobber" in log.read_text(encoding="utf-8")
 
 
@@ -658,6 +666,7 @@ def test_windows_upload_step_refuses_when_linux_row_missing(tmp_path):
     assert res.returncode != 0
     assert "::error::" in res.stdout + res.stderr
     assert not (release / f"serialwrap-{FAKE_VERSION}-windows-x86_64.zip").exists(), "缺 Linux 列時不得上傳"
+    assert not (release / f"serialwrap-{FAKE_VERSION}-windows-x86_64-debug.zip").exists(), "缺 Linux 列時不得上傳符號資產"
     assert "release upload" not in log.read_text(encoding="utf-8")
 
 
