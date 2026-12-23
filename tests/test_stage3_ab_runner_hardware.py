@@ -391,14 +391,12 @@ def test_refused_start_touches_nothing(make_rig, cell: str) -> None:
         _noted(report, "bench lock held by another process")
         assert rig.instances == {} and rig.guard_calls == []
     elif cell == "bench_guard":
+        # 守門與起停的失敗說明在 HarnessError.detail，報告不得寫入（2026-12-03 裁決），這裡只核對接點。
         _infra(report, "side.bench_guard", side="A")
-        _noted(report, "another testpilot run is in progress")
         assert [call["side"] for call in rig.guard_calls] == ["A"]
         assert ("guard", "A", 1, True) in rig.lock_checks               # 守門時已持有 bench 鎖
     else:
         _infra(report, "side.activate", side="A")
-        _noted(report, "activate failed")
-        _noted(report, "DAEMON_ALREADY_RUNNING_ELSEWHERE")
         assert rig.count("stop") == 0
         assert fh.side_row(report, "A")["deactivation"]["row"] == 7      # 起失敗、沒人監聽、沒有行程
 
@@ -703,7 +701,11 @@ def test_unconfirmed_stop_blocks_next_side(make_rig, cell: str) -> None:
     _infra(report, "side.deactivate", reason=reason, side="A")
     assert rig.count("stop") == (1 if cell == "stop_failed" else 0), rig.log
     assert rig.count("start") == 1 and ("B", 1) not in rig.instances
-    assert fh.events(report, "side.verify_released", side="A")          # 釋放驗證不因停止失敗略過
+    assert fh.side_row(report, "A")["release"]["released"] is False
+    if cell == "snapshot_failed_and_other_listener":
+        _infra(report, "side.release_result", reason=reason, side="A")  # 快照失敗：釋放結果是未確認
+    else:
+        assert fh.events(report, "side.verify_released", side="A")      # 釋放驗證不因停止失敗略過
     deactivation = fh.side_row(report, "A")["deactivation"]
     if cell == "stop_failed":
         assert (deactivation["row"], deactivation["rc"]) == (2, 1)
@@ -856,14 +858,18 @@ def test_stage3_nonlongrun_never_registers_longrun_l3(make_rig, monkeypatch: pyt
     acceptance_root = rig.repo / "realhw" / "acceptance"
     watched = {os.path.realpath(str(acceptance_root / name)) for name in ledger_names}
     watched.add(os.path.realpath(str(od09_freeze.LEDGER_PATH)))
-    opened: list[str] = []
+    written: list[str] = []
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
     def spy(original: Callable[..., Any]) -> Callable[..., Any]:
+        # 凍結核對會讀整個 realhw 工具樹（帳本檔也在裡面），所以只記帶寫入或建立意圖的開檔。
         def wrapper(file: Any, *args: Any, **kwargs: Any) -> Any:
-            if not isinstance(file, int):
+            mode = args[0] if args else kwargs.get("mode", kwargs.get("flags", "r"))
+            writing = bool(mode & write_flags) if isinstance(mode, int) else bool(set(mode) & set("wax+"))
+            if writing and not isinstance(file, int):
                 resolved = os.path.realpath(os.fsdecode(os.fspath(file)))
                 if resolved in watched or resolved.endswith(od09_freeze.CHECKPOINT_SUFFIX):
-                    opened.append(resolved)
+                    written.append(resolved)
             return original(file, *args, **kwargs)
 
         return wrapper
@@ -885,7 +891,7 @@ def test_stage3_nonlongrun_never_registers_longrun_l3(make_rig, monkeypatch: pyt
     report = rig.report()
 
     _verdict(report, "PASS")
-    assert recorded == [] and opened == [], (recorded, opened)
+    assert recorded == [] and written == [], (recorded, written)
     assert not list(rig.out.rglob(od09_freeze.LEDGER_PATH.name))
     assert not list(rig.out.rglob("*" + od09_freeze.CHECKPOINT_SUFFIX))
     assert (acceptance.read_bytes(), tree(), fakes.tree_sha256(rig.repo / "tools" / "stage3"),
