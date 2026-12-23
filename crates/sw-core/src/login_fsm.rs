@@ -315,7 +315,7 @@ pub fn probe_ready(io: &LoginIo, p: &SessionProfile) -> LoginOutcome {
 }
 
 fn probe_ready_inner(io: &LoginIo, p: &SessionProfile) -> Step<Option<String>> {
-    if !probe_prompt(io, p)? {
+    if !probe_prompt(io, p)?.0 {
         let code = classify_non_ready_state(io, p).to_string();
         return Ok(maybe_reclassify_flood(io, Some(code)));
     }
@@ -353,8 +353,9 @@ fn ensure_ready_inner(
         return ensure_console_unlocked(io, p, auth, None);
     }
     let mut login_prompt = None;
-    if !probe_prompt(io, p)? {
-        let (ok, err, observed_prompt) = maybe_login(io, p, auth, env)?;
+    let (at_prompt, probe_step) = probe_prompt(io, p)?;
+    if !at_prompt {
+        let (ok, err, observed_prompt) = maybe_login(io, p, auth, env, probe_step)?;
         login_prompt = observed_prompt;
         if err.is_some() {
             return Ok(maybe_reclassify_flood(io, err));
@@ -735,11 +736,12 @@ fn wait_step(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool>
     finish_wait(io, wait.name, outcome, rule, publications_lost)
 }
 
-fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<bool> {
+/// 送 `\n` 並等 prompt；另回傳本步邊界，供緊接著的 login 等待沿用。
+fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<(bool, LoginStep<'static>)> {
     io.rx.clear();
     let step = LoginStep::begin(io.rx, "");
     send_command(io, "")?;
-    wait_step(
+    let ok = wait_step(
         io,
         p,
         StepWait {
@@ -749,7 +751,8 @@ fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<bool> {
             step: Some(step),
             ready_nonce: None,
         },
-    )
+    )?;
+    Ok((ok, step))
 }
 
 fn classify_non_ready_state(io: &LoginIo, p: &SessionProfile) -> &'static str {
@@ -881,12 +884,13 @@ fn resolve_login_password(
         .ok_or("PASS_ENV_MISSING")
 }
 
-/// `_maybe_login`：回傳 `(ok, err, observed_prompt)`；`USER_ENV_MISSING` 照 Python 被後續等待覆寫而不外傳（X3）。
+/// `_maybe_login`：`probe_step` 為緊接在前的 `probe_prompt` 的本步邊界；回傳 `(ok, err, observed_prompt)`；`USER_ENV_MISSING` 照 Python 被後續等待覆寫而不外傳（X3）。
 fn maybe_login(
     io: &LoginIo,
     p: &SessionProfile,
     auth: &SessionAuth,
     env: &dyn SysEnv,
+    probe_step: LoginStep<'_>,
 ) -> Step<(bool, Option<String>, Option<String>)> {
     let t = &p.template;
     let (user, _unreachable_err) = resolve_login_user(p, auth, env);
@@ -897,8 +901,9 @@ fn maybe_login(
         name: "login",
         pattern: &t.login_regex,
         from: None,
-        // 緊接在前沒有本步的 TX：邊界為等待開始時的位置（R361-0）。
-        step: Some(LoginStep::begin(io.rx, "")),
+        // 沿用 probe 的本步邊界（R361-0 補充）：login 提示通常在 probe 等 prompt 的期間就出現；兩步之間沒有清空視窗，
+        // 也沒有其他 TX，邊界之後的內容都是這一輪 `\n` 的回應。
+        step: Some(probe_step),
         ready_nonce: None,
     };
     if !wait_step(io, p, wait)? {
@@ -914,8 +919,8 @@ fn maybe_login(
         name: "password",
         pattern: &t.password_regex,
         from: None,
-        // R361-0：同 login，邊界為等待開始時的位置。
-        step: Some(LoginStep::begin(io.rx, &user)),
+        // 邊界在送出帳號之前（R361-0 補充）：提示可能在帳號 TX 返回之前就到。
+        step: Some(user_step),
         ready_nonce: None,
     };
     if wait_step(io, p, wait)? {
