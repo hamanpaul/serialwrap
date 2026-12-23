@@ -362,7 +362,7 @@ values:
     reason_forms: []
     reachable: true
     meaning: "attach 後 prompt 不可用（開機窗或 probe 未見 prompt）"
-    agent_action: "attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探；逾期未恢復時以 console attach 觀察；Rust 0.5.1 若真正 probe 失敗且自 attach 起零 RX、raw RX 計數前後皆為零，last_error_detail 會提供分收發方向提示；Python 0.4.x 維持 null"
+    agent_action: "attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探（Rust 0.5.2 起，BC-33：log 不停時，滿 max(30 秒, timeout_s) 就不等閒置重探，同一段連續失敗最多 3 次）；逾期未恢復時以 console attach 觀察；Rust 0.5.1 若真正 probe 失敗且自 attach 起零 RX、raw RX 計數前後皆為零，last_error_detail 會提供分收發方向提示；Python 0.4.x 維持 null"
     manual_recovery: "通常由 daemon 於 ATTACHED 狀態自動重探；逾期未恢復時以 session attach 手動重試"
     logging: "無"
     detail: "Python 0.4.x 為 null；Rust 0.5.1（BC-11）僅在真正 probe 已送出且失敗、probe 前後 raw RX 計數均為零，並且 session 自 attach 起無 RX 歷史（last_rx_mono 為 0）時，回傳 never_rx_hint(real_path) 繁中文字；取消或 TX 拒絕、任一計數非零或未知、曾有 RX 歷史時為 null"

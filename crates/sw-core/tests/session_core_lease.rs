@@ -637,7 +637,7 @@ fn stash_dropped_when_peer_gone_sc31() {
     h.rpc(close_req(&id)).unwrap();
     assert_eq!(h.public().get("interactive_session_id"), Some(&PyValue::Null));
     assert!(!h.human_tx().iter().any(|(_, _, p)| p == b"Q"));
-    assert!(h.warns().iter().any(|w| w.contains("client_id=c1") && w.contains("reason=lease_dropped")));
+    assert!(h.warns().iter().any(|w| w.contains("client_id=c1") && w.contains("reason=client_gone_fragment bytes=1")));
     assert_eq!(h.core.human_console().ownership.interactive_owner, None);
 }
 
@@ -652,7 +652,7 @@ fn stash_dropped_when_expired_sc31() {
     h.rpc(close_req(&id)).unwrap();
     assert_eq!(h.public().get("interactive_session_id"), Some(&PyValue::Null));
     assert!(!h.human_tx().iter().any(|(_, _, p)| p == b"Q"));
-    assert!(h.warns().iter().any(|w| w.contains("reason=lease_dropped")));
+    assert!(h.warns().iter().any(|w| w.contains("client_id=c1 reason=client_gone_fragment bytes=1")));
     assert_eq!(h.core.human_console().ownership.interactive_owner, None);
 }
 

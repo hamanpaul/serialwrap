@@ -398,7 +398,17 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
         assert forbidden not in mkbundle, f"正式 Windows bundle 不得使用 {forbidden}"
     provenance = _win_step("download-com0com")
     assert "PROVENANCE.json" in provenance["run"] and "upstream_url" in provenance["run"]
-    assert "Invoke-WebRequest" in provenance["run"] or "curl.exe" in provenance["run"]
+    # SourceForge 對 PowerShell 的 user agent 回傳 HTML 下載頁（HTTP 200），雜湊驗證必定失敗；只能用 curl.exe。
+    download = provenance["run"]
+    assert "Invoke-WebRequest" not in download and "Invoke-RestMethod" not in download
+    curl_line = next(line for line in download.splitlines() if line.strip().startswith("curl.exe "))
+    for flag in ("--fail", "--location", "--retry"):
+        assert flag in curl_line, f"com0com 下載缺少 {flag}"
+    after = download[download.index(curl_line) + len(curl_line):]
+    assert "$LASTEXITCODE" in after.splitlines()[1], "curl.exe 失敗必須立即中止（原生程式不受 ErrorActionPreference 影響）"
+    # 先確認是 zip，再交給 mkbundle 驗雜湊；網頁或截斷的檔案要在這一步就說清楚。
+    assert "0x50" in after and "0x4B" in after
+    assert after.index("0x50") < after.index("COM0COM_ZIP=")
     legacy_provenance = json.loads(
         (REPO_ROOT / "tests/fixtures/com0com/provenance-v0.5.0.json").read_text(encoding="utf-8")
     )

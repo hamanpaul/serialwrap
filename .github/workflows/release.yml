@@ -154,6 +154,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12.3"
+      - name: Generate release notes from CHANGELOG (fails before any Release is created)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: python3 scripts/rust/release_notes.py --repo . --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"
       - name: Download and revalidate the selected RC assets
         id: verify-rc
         env:
@@ -198,7 +202,7 @@ jobs:
             --rc-tag "$RC_TAG" --rc-commit "$RC_COMMIT" --tag "$TAG_NAME" \
             --version-file VERSION --assets-dir "$assets" \
             --guide docs/rust-refactor/stage2-release-install.md --out-dir "$formal_assets"
-          gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --generate-notes
+          gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
           gh release upload "$TAG_NAME" \
             "$formal_assets/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
             "$formal_assets/serialwrap-${VERSION}-windows-x86_64.zip" \
@@ -328,6 +332,11 @@ jobs:
           fi
           echo "release tag ${TAG_NAME} matches VERSION ${file_version}"
 
+      - name: Generate release notes from CHANGELOG (fails before any Release is created)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: python3 scripts/rust/release_notes.py --repo . --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"
+
       - name: Install build dependencies
         run: python3 -m pip install --disable-pip-version-check setuptools wheel build
 
@@ -343,7 +352,7 @@ jobs:
             echo "Release already exists for $TAG_NAME"
             exit 0
           fi
-          gh release create "$TAG_NAME" --verify-tag --generate-notes --title "$TAG_NAME"
+          gh release create "$TAG_NAME" --verify-tag --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
 
       - name: Upload wheel to release
         env:
@@ -735,8 +744,11 @@ jobs:
             throw "PROVENANCE.json 的上游網址不是核准的 SourceForge 下載頁"
           }
           $archive = Join-Path $env:RUNNER_TEMP $provenance.upstream_file
-          Invoke-WebRequest -Uri $upstreamUrl -OutFile $archive
-          if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "com0com 上游 zip 下載失敗" }
+          # SourceForge 對 PowerShell 的 user agent 回傳 HTML 下載頁（HTTP 200），不是 zip；改用 curl.exe。
+          curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 --output $archive $upstreamUrl
+          if ($LASTEXITCODE -ne 0) { throw "com0com 上游 zip 下載失敗（curl exit $LASTEXITCODE）" }
+          $head = [System.IO.File]::ReadAllBytes($archive) | Select-Object -First 2
+          if (@($head).Count -ne 2 -or $head[0] -ne 0x50 -or $head[1] -ne 0x4B) { throw "com0com 上游回應不是 zip（可能是下載頁）" }
           "COM0COM_ZIP=$archive" | Add-Content -LiteralPath $env:GITHUB_ENV
 
       - name: Probe MinGW-w64 tools preinstalled on the image

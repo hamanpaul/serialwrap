@@ -81,7 +81,7 @@ impl SessionCore {
 
     /// H2：human 行在途或半行在途任一成立，閘門就關閉。
     fn gate_closed(snapshot: &crate::uart_bridge::HumanLineSnapshot) -> bool {
-        snapshot.lines > 0 || snapshot.half_line
+        snapshot.in_flight()
     }
 
     /// S1：human 行是否卡住（非 passthrough、human 行在途、最後一次 human TX 已知且距今 `≥ W`）。卡住時回傳

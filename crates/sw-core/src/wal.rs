@@ -1870,6 +1870,7 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
     let mut has_middle_prompt = false;
     let mut has_post_prompt_lines = false;
     let mut has_quiet_not_reached = false;
+    let mut has_quiet_starved = false;
     for item in reasons_list {
         let reason = item
             .as_str()
@@ -1887,6 +1888,7 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
                 | "middle_prompt"
                 | "post_prompt_lines"
                 | "quiet_not_reached"
+                | "quiet_starved"
         ) {
             return Err(format!("command_prompt_decision 非法 reason={reason:?}"));
         }
@@ -1903,6 +1905,7 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
         has_middle_prompt |= reason == "middle_prompt";
         has_post_prompt_lines |= reason == "post_prompt_lines";
         has_quiet_not_reached |= reason == "quiet_not_reached";
+        has_quiet_starved |= reason == "quiet_starved";
     }
 
     let _epoch = meta_nonneg_u64(meta, "epoch")?;
@@ -1990,6 +1993,7 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
         item.as_str().is_some_and(|reason| !matches!(
             reason,
             "quiet_settled" | "middle_prompt" | "post_prompt_lines" | "quiet_not_reached"
+                | "quiet_starved"
         ))
     });
     if boundary_proven
@@ -2018,8 +2022,17 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
                     .to_string(),
         );
     }
-    let has_observation_reason =
-        has_quiet_settled || has_middle_prompt || has_post_prompt_lines || has_quiet_not_reached;
+    if has_quiet_starved && (has_quiet_settled || has_quiet_not_reached) {
+        return Err(
+            "command_prompt_decision 規則違規：quiet_starved 不得與 quiet_settled／quiet_not_reached 並存"
+                .to_string(),
+        );
+    }
+    let has_observation_reason = has_quiet_settled
+        || has_middle_prompt
+        || has_post_prompt_lines
+        || has_quiet_not_reached
+        || has_quiet_starved;
     if observation_fields == 0 {
         if has_observation_reason {
             return Err(
@@ -2077,16 +2090,21 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
         );
     }
     if candidate_position == "middle"
-        && ((decision_kind == "completed" && !has_quiet_settled)
+        && ((decision_kind == "completed" && !has_quiet_settled && !has_quiet_starved)
                 || (decision_kind == "deadline" && !has_quiet_not_reached))
     {
         return Err(
             "command_prompt_decision 規則違規：middle 候選必須符合結算點的靜置原因".to_string(),
         );
     }
-    if decision_kind == "completed"
-        && decision_mono_ns < quiet_anchor_mono_ns.saturating_add(quiet_required_ns)
-    {
+    let quiet_settled = decision_mono_ns >= quiet_anchor_mono_ns.saturating_add(quiet_required_ns);
+    if has_quiet_starved && (decision_kind != "completed" || quiet_settled) {
+        return Err(
+            "command_prompt_decision 跨欄位不變式違規：quiet_starved 只用於 completed 且早於靜置期限"
+                .to_string(),
+        );
+    }
+    if decision_kind == "completed" && !has_quiet_starved && !quiet_settled {
         return Err(
             "command_prompt_decision 跨欄位不變式違規：completed 不得早於靜置期限".to_string(),
         );
