@@ -851,6 +851,45 @@ fn i419_op_panic_interactive_command_closes_its_lease() {
     assert_eq!(session_field(&r, "foreground_busy"), PyValue::Bool(false));
 }
 
+/// B5 soft preempt 之後 interactive 命令的 op 執行緒 panic：命令以 `EXCEPTION` 結束、本命令的 lease 關閉；被
+/// stash 的 human 還原 raw，lease 期間按的鍵不遺失也不重複（不論它是進延後緩衝再回放，還是還原後才直通），
+/// 之後 human 打的字照常到達 UART。
+#[test]
+fn i419_op_panic_after_soft_preempt_restores_human() {
+    let (r, dev, human_lease, _client, io) = human_rig();
+    human_runs_ls(&r, &dev, &io);
+    advance_ticks(&r, 61);
+    let mark = dev.tx_len();
+    // op 執行緒送完 `top` 後、回報前：human 按 q（此時 lease 仍是 agent 的），等 console hub 讀走再 panic。
+    let typing = io.clone();
+    current_rx(&r).set_before_op_finished_watermark_hook_for_test(Some(Arc::new(move |_| {
+        typing.push_input(b"q");
+        wait_until("panic 前 human 的 q 已被 console hub 讀走", || {
+            typing.input_pending() == 0
+        });
+        panic!("issue 419 測試注入：soft preempt 期間 op 執行緒 panic");
+    })));
+    let rec = interactive_done(&r, "top", "agent:b");
+    assert_eq!(text(&rec, "status"), "error", "{}", j(&rec));
+    assert_eq!(text(&rec, "error_code"), "EXCEPTION", "{}", j(&rec));
+    let agent_lease = text(&rec, "interactive_session_id");
+    wait_until("COM0 轉 ATTACHED", || state(&r, "COM0") == "ATTACHED");
+    assert_ne!(agent_lease, human_lease, "{}", j(&rec));
+    if !agent_lease.is_empty() {
+        assert_eq!(
+            r.mgr.interactive_com(&agent_lease),
+            None,
+            "本命令的 lease 已關閉"
+        );
+    }
+    assert_eq!(session_field(&r, "foreground_busy"), PyValue::Bool(false));
+    wait_until("lease 期間按的 q 到達 UART", || {
+        uart(&dev, mark) == "top\nq"
+    });
+    human_key_reaches_uart(&dev, &io, b"Z", "panic 之後 human 按 Z 直通 UART");
+    assert_eq!(uart(&dev, mark), "top\nqZ", "q 恰好一次");
+}
+
 /// 回 RPC 的 op（`session.interactive_send`）panic：RPC 回 framing 例外（`EXCEPTION`）、session 轉 `ATTACHED`。
 #[test]
 fn i419_op_panic_interactive_send_replies_exception() {
