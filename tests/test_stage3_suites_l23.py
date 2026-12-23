@@ -2319,6 +2319,28 @@ def test_l2_copy_omits_links_and_credentials(tmp_path, monkeypatch):
         assert kinds[link_rel] != kinds[fifo_rel], omitted
 
 
+@pytest.mark.core_portable
+@pytest.mark.parametrize("name", ["creds.env", "CREDS.ENV", "Creds.Env"])
+def test_l2_copy_omits_credentials_regardless_of_case(tmp_path, name):
+    """EN-4：Windows 的檔名不分大小寫，``CREDS.ENV`` 與 ``creds.env`` 是同一個檔，任何大小寫的帳密檔都不得複製。
+
+    對照：名稱只是相近的一般檔（``creds.env.txt``）照常複製。
+    """
+    from tools.stage3.suites import l2_regression
+
+    source = tmp_path / "source"
+    (source / "case").mkdir(parents=True)
+    (source / "case" / name).write_text("SW_PASS=sw-fake-password-91c2\n", encoding="utf-8")
+    (source / "case" / "creds.env.txt").write_text("脫敏\n", encoding="utf-8")
+    omitted: list[dict[str, str]] = []
+
+    l2_regression._copy_report(source, tmp_path / "copy", omitted)
+
+    copied = sorted(path.name for path in (tmp_path / "copy").rglob("*") if path.is_file())
+    assert copied == ["creds.env.txt"]
+    assert [(entry["path"].replace("\\", "/"), entry["kind"]) for entry in omitted] == [(f"case/{name}", "credentials")]
+
+
 # ---------------------------------------------------------------- T6-2 L2／L3 接線 PR A2：不得動 Windows 端
 
 
