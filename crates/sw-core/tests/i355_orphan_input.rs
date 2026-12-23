@@ -1795,3 +1795,45 @@ fn i355_online_queued_line_unaffected() {
         assert_harness_no_record(&rig.h, "line", &what);
     }
 }
+
+/// O10：READY 再確認 probe 期間，agent lease 在命令出列時才惰性結束而走到回放點：line-buffer 孤兒整行在出列途中交給
+/// 命令佇列。命令啟動鎖不可重入，actor 不得卡死；整行留在佇列由同一輪出列處理，恰好一個結果，之後照常可執行命令。
+/// 測試台在另一個執行緒建立並逾時判定，回歸時是失敗而不是整套卡住。
+#[test]
+fn i355_orphan_line_replayed_during_dequeue_no_deadlock() {
+    let (done, finished) = crossbeam_channel::bounded(1);
+    let worker = std::thread::spawn(move || {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        h.attach_pty_console("c1", true);
+        h.attach_pty_console("line", true);
+        h.rx(BANNER);
+        let (epoch, fsm_gen) = (0..400)
+            .find_map(|_| start_login(&h.advance(Duration::from_millis(500))))
+            .expect("quiet 結束後應開始 READY 再確認 probe");
+        assert_eq!(h.core.state(), SessionState::Ready);
+        let lease = h.rpc(open_req("agent:a", 1.0, "", false)).unwrap();
+        assert_eq!(lease.get("soft_preempted"), Some(&PyValue::Bool(true)), "{lease:?}");
+        h.input("line", QUEUED_LINE);
+        assert_eq!(h.deferred_len("line"), QUEUED_LINE.len(), "probe 期間進 deferred");
+        h.disconnect("line");
+        h.clock.advance(Duration::from_millis(1500)); // lease 過期，尚未投遞 Tick
+        let mut req = agent_submit("echo T");
+        req.trusted_human = true;
+        req.source = "human:cli".into();
+        let resp = h.rpc(SessionRequest::Submit(req)).unwrap();
+        assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+        // 還原後的 human lease（c1）仍在，line console 的整行照既有規則被拒。
+        let record = line_record(&h, "line", "echo B");
+        assert_eq!(record.get("error_code"), Some(&PyValue::from("SESSION_INTERACTIVE_BUSY")), "{record:?}");
+        let warns = warns_for(&h.warns(), "line");
+        assert_one_drop(&harness_rejections(&h, "line"), &warns, "line", "line_rejected", QUEUED_LINE.len(), QUEUED_LINE, "O10 重入");
+        login_ready(&mut h, epoch, fsm_gen);
+        h.start_foreground_command("echo C");
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(Duration::from_secs(30)) {
+        Err(crossbeam_channel::RecvTimeoutError::Timeout) => panic!("O10 重入：actor 卡死"),
+        _ => worker.join().expect("O10 重入"),
+    }
+}
