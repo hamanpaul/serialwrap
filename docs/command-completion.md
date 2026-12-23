@@ -152,6 +152,25 @@ WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、�
 
 若 reader 已依 profile prompt regex 接受完成 prompt，原文只留在內部 RxWindow 供完成判定；WAL、mirror、event、human console、agent log 與 background capture 仍使用遮罩 bytes。有效讀空只結算狀態，不重播 RX 或新增外部資料。
 
+## 取消執行中的命令（issue 418）
+
+`command.cancel`（CLI `cmd cancel`）只撤銷命令本身尚未送出的部分，不會讓板子上已經在跑的程式停下來，也不提前釋放前景槽。命令紀錄在下列每種情況都維持 `canceled`：
+
+| 取消時點／條件 | 效果 |
+|---|---|
+| 還在佇列 | 零 TX |
+| 已出列、尚未交 OS | 零 TX |
+| 命令送到一半 | 尾段不送，WAL 記一筆 `command_aborted_in_flight` META（`COMMAND_ABORTED_IN_FLIGHT`） |
+| 已送完，期限前自己回到 prompt | 正常釋放，佇列中的下一筆照常送出 |
+| 已送完，期限到仍在跑 | 與沒有取消時相同：依 `timeout_recovery_keys` 送救援鍵。救回則留 `READY` 並沖刷佇列（排隊的命令回 `FLUSHED_BY_RECOVERY`）；救不回則轉 `ATTACHED`，之後的命令回 `SESSION_NOT_READY` |
+| 第一個救援鍵之後才取消 | 後續的救援鍵照送 |
+| `timeout_recovery_keys: []` | 不送鍵，轉 `ATTACHED` |
+| 開機靜默窗期間到期 | 不送鍵，轉 `ATTACHED` |
+| 期限前 detach、`device.release` 或停機 | 命令中止，不送救援鍵 |
+| passthrough | 不送救援鍵 |
+
+救援鍵使用自己的 TX 授權，不受命令取消影響，所以取消後下一筆命令不會被送進仍在執行的程式；救援鍵仍受連線世代、凍結、交接、開機靜默與 WAL 健康狀態的檢查，與沒有取消時相同。這是 Python 0.4.x 的行為；Rust 0.5.0～0.5.2 取消後不送救援鍵、session 留在 `READY` 並直接送出下一筆，屬於迴歸，0.5.3 修正。取消當下立即送 Ctrl-C 不在本規則內：要中斷正在跑的程式，請用 `session recover` 或 `interactive-send` 送按鍵。
+
 ## CLI／RPC／結果契約
 
 - CLI：`cmd submit --completion-regex <pattern>`。
