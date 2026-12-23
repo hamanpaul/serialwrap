@@ -434,7 +434,7 @@ def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
     print(f"建置完成（{meta['build_seconds']} 秒）：{len(plan.tests)} 個測試 binary、{len(plan.bins)} 個執行檔", flush=True)
     # ---- 執行 ----
     base_env = dict(os.environ)
-    run_env = base_env if args.no_isolate else isolated_env(base_env, out / "iso")
+    run_env = base_env if (args.no_isolate or platform == "windows") else isolated_env(base_env, out / "iso")
     run_env.update(profile_env(pool, platform))
     prefixes = args.ignored_prefix if args.ignored_prefix is not None else (["cap_posix_pty__"] if platform == "linux" else [])
     prefixes = [x for x in prefixes if x]

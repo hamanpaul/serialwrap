@@ -1,0 +1,11 @@
+---
+type: chore
+scope: tests
+---
+
+0.5.3 A4 覆蓋率量測工具、豁免檢查器與 CI（規則 K1～K7）：新增 `scripts/rust/coverage_v053/`（僅用 Python 標準庫）、`.github/workflows/coverage.yml` 與 `docs/rust-coverage-v053.md`；不改產品碼。
+
+- **分母**：以詞法掃描＋`cfg` 三值求值＋括號平衡，結構式扣除 `src/` 內的測試模組、`fakes/`、`conformance/` 與 `test-fakes` 掛鉤（含 `[[bin]] required-features`），不看檔名；`cfg(windows)`／`cfg(unix)` 行取兩平台聯集。
+- **判定**：缺平台、commit 不同、原始碼對不上、量測失敗一律「證據不足」；逐行豁免（檔案、函式、行內容雜湊、第幾次出現、三種分類）、過期／失效豁免失敗、豁免上限分母的 0.25%；`gate` 以逐 crate 未覆蓋數棘輪（只能往下調）當 CI 門檻，永遠印出未扣豁免與扣除後的百分比、各平台數字與豁免數，未達 100% 不印「達標」。
+- **執行**：插樁建置、逐一執行測試 binary、連續模式計數檔（被 abort／SIGKILL 的子行程計數仍保留，`selfcheck` 實證）、合併 `--failure-mode=any`；任何測試紅燈即量測失敗，不重跑。
+- **CI**：`coverage-linux`、`coverage-windows`（`x86_64-pc-windows-msvc`，尚待 CI 實跑驗證）、`coverage-merge`。
