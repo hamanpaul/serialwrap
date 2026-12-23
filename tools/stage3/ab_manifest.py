@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import stat
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ _STAGES = {"1A", "1B", "2.1", "2.2", "2.3", "2.4", "3"}
 _PLATFORMS = {"linux", "windows"}
 # T6-2 L2／L3 接線設計 §2.5：Linux 硬體層的固定值。Unix socket 路徑上限為 sun_path 108 位元組扣掉結尾 NUL。
 _UNIX_SOCKET_PATH_MAX_BYTES = 107
+_OFFICIAL_SOCKET_DIR_NAME = "serialwrap"
 _BY_ID_PREFIX = "/dev/serial/by-id/"
 _LINUX_HARDWARE_ACTIVATE = ("{cli_exe}", "--socket", "{endpoint}", "daemon", "start")
 _LINUX_HARDWARE_DEACTIVATE = ("{cli_exe}", "--socket", "{endpoint}", "daemon", "stop")
@@ -913,6 +915,12 @@ def _validate_linux_hardware(
         raise _invalid("Linux L2/L3 endpoint is not valid UTF-8") from None
     if endpoint_size > _UNIX_SOCKET_PATH_MAX_BYTES:
         raise _invalid(f"Linux L2/L3 endpoint exceeds {_UNIX_SOCKET_PATH_MAX_BYTES} bytes")
+    # 正式 daemon 的 socket 預設都在名為 serialwrap 的目錄下（/run/serialwrap、執行期目錄、狀態目錄、舊版 /tmp）。
+    # 正式 daemon 停止時，本側若用同一路徑，使用者的 CLI 會連到受測 daemon；載入時就拒收，不等執行前的守門。
+    if endpoint.startswith("//") or posixpath.normpath(endpoint) != endpoint:
+        raise _invalid("Linux L2/L3 endpoint must be a normalized path")
+    if _OFFICIAL_SOCKET_DIR_NAME in endpoint.split("/")[:-1]:
+        raise _invalid("Linux L2/L3 endpoint must not use an official serialwrap directory")
 
     # IN-2：argv 寫死，不接受 setup、service、--force-spawn 或任何額外參數。
     for side in sides:

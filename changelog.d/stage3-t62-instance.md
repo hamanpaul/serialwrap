@@ -6,7 +6,7 @@ scope: stage3
 Stage 3 T6-2 前置：Linux L2／L3 的 A/B 實例改為完全隔離，並收緊 manifest 規則與板子就緒檢查。A/B runner 目前仍不執行 L2／L3，接線在後續項目；L1.5 與 Windows 的行為不變。
 
 - **manifest（只限 Linux L2／L3）**：不符下列任一項即以 `HARNESS_MANIFEST_INVALID` 拒收。
-  - `endpoint` 必須是 107 位元組以內的絕對路徑。
+  - `endpoint` 必須是 107 位元組以內、正規化寫法的絕對路徑，而且上層沒有任何名為 `serialwrap` 的目錄（正式 daemon 的預設位置）。
   - 起停命令固定為本側 CLI 的 `--socket <endpoint> daemon start`／`daemon stop`。不再接受 `setup`：它會停掉機器上的正式 daemon 並切換安裝入口。
   - 每塊板恰有一個 `/dev/serial/by-id/` 路徑，並開啟實際獨占開啟的檢查。
   - 恰有一個 `default.yaml`；引擎樹必須凍結（L2 為 `regression`、`realhw`，L3 為 `realhw`、`tools/docker`）。
