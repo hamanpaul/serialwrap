@@ -467,7 +467,8 @@ fn stale_recovery_start_does_not_invalidate_new_connection_input() {
         std::thread::sleep(Duration::from_millis(2));
     }
     pause.resume.send(()).unwrap();
-    assert!(!ack.recv_timeout(Duration::from_secs(5)).unwrap());
+    // 過期的 RecoveryStart 不配發救援 op（issue 418 起回覆由 bool 改為 Option<OpId>；語意不變）。
+    assert_eq!(ack.recv_timeout(Duration::from_secs(5)).unwrap(), None);
     h.wait_for("新連線 human input TX", |h| {
         h.dev
             .tx_since(0)
