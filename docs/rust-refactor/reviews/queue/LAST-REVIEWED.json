@@ -91,5 +91,6 @@
   "feature/stage3-l23-instance": "3020178",
   "feature/stage3-l23-compare": "e4b4700",
   "feature/357-release-notes": "5c21035",
-  "feature/361-login-under-log": "be1b939"
+  "feature/361-login-under-log": "be1b939",
+  "feature/stage3-l23-launch": "99b39e3"
 }
