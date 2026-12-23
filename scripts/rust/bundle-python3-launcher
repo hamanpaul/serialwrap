@@ -1,0 +1,10 @@
+#!/bin/bash -p
+# serialwrap bundle 的 py/bin/python3 啟動檔（v053 E3 P1）：內容固定，不隨建置主機改變。
+# 執行主機的 /usr/bin/python3.12（與 0.5.2 的 venv 複本綁定的對象相同）；exec 取代本行程，pid 與訊號直接屬於 Python。
+# exec -a "$0" 讓 Python 的 argv[0] 仍是本檔路徑，因此 sys.executable／sys.prefix 指向 bundle 的 py/（讀同層上一層的 pyvenv.cfg）。
+# bash -p：不讀 BASH_ENV／ENV、不繼承環境中的 shell 函式。
+if [ ! -x /usr/bin/python3.12 ]; then
+  echo "serialwrap: 找不到 /usr/bin/python3.12（Python 3.12 not found）；請執行 sudo apt install python3.12 後重試" >&2
+  exit 127
+fi
+exec -a "$0" /usr/bin/python3.12 "$@"

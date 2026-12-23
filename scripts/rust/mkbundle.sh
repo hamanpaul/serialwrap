@@ -445,68 +445,16 @@ sha256_file() {
   sha256sum -- "$1" | awk '{print $1}'
 }
 
-# Stage 1／2 的版本根組裝：建 py/ venv、複製 sw_core 與 PyYAML，並以 bundle 內的 Python 計算 golden、package tree、指紋與各項雜湊。
-# 原樣自 assemble_bundle 搬出（T16-a2 為了讓 Stage 3 走獨立分支）；變數皆為全域，語意與先前相同。
+# Stage 1／2 的版本根組裝：以 bundle_python_runtime.py 組 py/（啟動檔＋PyYAML＋兩份 sw_core），並以 bundle 內的 Python
+# 計算 golden、package tree、指紋與各項雜湊。變數皆為全域。
+# v053 E3：py/bin/python3 是內容固定的啟動檔（scripts/rust/bundle-python3-launcher），執行主機的 /usr/bin/python3.12；
+# py/ 不再建 venv，因此沒有 pip、activate、include、直譯器複本與 __pycache__（P1、P2）。
 compute_python_layout() {
   PY_DIR="$VERSION_DIR/py"
-  python3 -m venv --copies "$PY_DIR"
-  if [[ -L "$PY_DIR/lib64" ]]; then
-    rm -- "$PY_DIR/lib64"
-  fi
+  # PyYAML（含 C 擴充）取自 PATH 上的 python3：必須是 Python 3.12（正式建置為 /usr/bin/python3.12 的 build venv）。
+  python3 "$REPO_ROOT/scripts/rust/bundle_python_runtime.py" --py-dir "$PY_DIR" --repo "$REPO_ROOT" --version "$VERSION"
   PYTHON="$PY_DIR/bin/python3"
-  PY_SITE="$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
-  mkdir -p "$PY_SITE"
-
-  # PyYAML 是 daemon 的執行期依賴；不可仰賴目標主機的 system site-packages。
-  # 複製與 runtime 同版 Python、同平台的已安裝模組及 dist-info，正式 bundle 因而可離線啟動。
-  python3 - "$PY_SITE" <<'PY'
-import importlib.metadata
-import pathlib
-import shutil
-import sys
-import yaml
-
-site = pathlib.Path(sys.argv[1])
-source = pathlib.Path(yaml.__file__).resolve().parent
-shutil.copytree(source, site / "yaml")
-dist = importlib.metadata.distribution("PyYAML")
-dist_path = pathlib.Path(dist._path)
-shutil.copytree(dist_path, site / dist_path.name)
-PY
-  "$PYTHON" -I -B - "$PY_SITE" <<'PY'
-import pathlib
-import sys
-import yaml
-
-site = pathlib.Path(sys.argv[1]).resolve()
-module = pathlib.Path(yaml.__file__).resolve()
-if not module.is_relative_to(site):
-    raise SystemExit(f"PyYAML 未由 bundle runtime 載入：{module}")
-PY
-
-  python3 - "$REPO_ROOT/sw_core" "$PY_DIR/sw_core" "$PY_SITE/sw_core" \
-    "$REPO_ROOT/serialwrapd.py" "$PY_DIR/serialwrapd.py" "$VERSION" \
-    "$PY_DIR/VERSION" "$PY_SITE/VERSION" <<'PY'
-import os
-import pathlib
-import shutil
-import sys
-
-source, bundled_package, installed_package, daemon_source, daemon_target, version, *version_paths = sys.argv[1:]
-source_path = pathlib.Path(source)
-for root, dirs, files in os.walk(source_path, followlinks=False):
-    for name in dirs + files:
-        path = pathlib.Path(root) / name
-        if path.is_symlink():
-            raise SystemExit(f"sw_core 含 symlink，無法建立自含 bundle：{path}")
-
-ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
-shutil.copytree(source_path, bundled_package, ignore=ignore)
-shutil.copytree(source_path, installed_package, ignore=ignore)
-shutil.copy2(daemon_source, daemon_target)
-for path in map(pathlib.Path, version_paths):
-    path.write_text(version + "\n", encoding="utf-8")
-PY
+  PY_SITE="$("$PYTHON" -I -B -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
 
   PYTHON_VERSION="$("$PYTHON" -I -B -c 'import platform; print(platform.python_version())')"
   EXPECTED_PYTHON_VERSION="$(python3 - "$REPO_ROOT/contracts/cli_help/_meta.json" <<'PY'
@@ -753,14 +701,17 @@ PY
   GIT_REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD)"
   CONTRACT_REVISION="$(git -C "$REPO_ROOT" rev-parse HEAD:contracts)"
   MANIFEST="$VERSION_DIR/release-manifest.json"
+  # v053 E3 P7：created_at 取 HEAD 的 commit 時間（UTC），同一組執行檔重組時 manifest 位元組不變。
+  BUNDLE_CREATED_EPOCH="$(git -C "$REPO_ROOT" log -1 --format=%ct HEAD)"
 
-  python3 - "$MANIFEST" "$VERSION" "$TARGET" "$GIT_REVISION" "$CONTRACT_REVISION" \
+  BUNDLE_CREATED_EPOCH="$BUNDLE_CREATED_EPOCH" python3 - "$MANIFEST" "$VERSION" "$TARGET" "$GIT_REVISION" "$CONTRACT_REVISION" \
     "$CLI_NAME" "$CLI_SHA" "$PACKAGE_TREE_SHA" "$PYTHON_VERSION" "$LAUNCHER_SHA" \
     "$RUNTIME_SHA" "$SKILL_SHA" "$SKILL_WINDOWS_SHA" "$PROFILE_TREE_SHA" "$SUPERVISOR_SHA" \
     "$TASK_XML_TEMPLATE_SHA" "$COM0COM_SHA" "$HELPER_MANIFEST_PATH" "${COM0COM_HELPER_SHA:-}" "$SENTINEL_ENTRY" \
     "$CODE_FINGERPRINT" "$STAGE" "$DEV" <<'PY'
 import datetime
 import json
+import os
 import sys
 
 (
@@ -793,7 +744,8 @@ manifest = {
     "schema_version": 1,
     "bundle_version": version,
     "stage": "rust-2-dev" if stage == "2" else "1A",
-    "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    "created_at": datetime.datetime.fromtimestamp(int(os.environ["BUNDLE_CREATED_EPOCH"]), datetime.timezone.utc)
+    .isoformat(timespec="seconds").replace("+00:00", "Z"),
     "target": target,
     "git_revision": revision,
     "contract_revision": contract_revision,

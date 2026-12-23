@@ -54,6 +54,22 @@ def _missing_com0com_payload(component_dir: pathlib.Path) -> tuple[str, ...]:
     return _load_adjacent_module("extract_com0com").missing_bundle_payload(component_dir)
 
 
+def _created_at(source: pathlib.Path, revision: str) -> str:
+    """v053 E3 P7：manifest 的 created_at 取該 revision 的 commit 時間（UTC），同一組執行檔重組時 manifest 不變。
+
+    來源不是 git checkout（測試替身等）時才退回目前時間。
+    """
+    try:
+        epoch = subprocess.run(
+            ["git", "-C", str(source), "log", "-1", "--format=%ct", revision],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        moment = datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        moment = datetime.datetime.now(datetime.timezone.utc)
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def sha256_file(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -280,7 +296,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         "schema_version": 1,
         "bundle_version": version,
         "stage": "rust-2" if is_stage2 else "1A",
-        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "created_at": _created_at(source, args.git_revision),
         "target": TARGET,
         "git_revision": args.git_revision,
         "contract_revision": args.contract_revision,

@@ -1484,7 +1484,7 @@ def test_bundle_py_is_self_contained(tmp_path):
     assert not pths, f"自含式 bundle 的 py/ 不得含 .pth（指向 repo）：{pths}"
 
     py = py_dir / "bin" / "python3"
-    assert not py.is_symlink(), "py/bin/python3 必須為一般檔（venv --copies）"
+    assert not py.is_symlink(), "py/bin/python3 必須為一般檔（v053 起為啟動檔）"
     r = subprocess.run(
         [str(py), "-I", "-c", "import sw_core, os; print(os.path.dirname(os.path.abspath(sw_core.__file__)))"],
         capture_output=True,
