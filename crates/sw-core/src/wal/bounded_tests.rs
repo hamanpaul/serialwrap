@@ -568,6 +568,11 @@ fn check_content(seed: u64, content: &[u8], tuning: WalReadTuning, rng: &mut Rng
     );
 }
 
+/// 本執行緒範圍查詢走過的路徑：`[索引定位, 索引驗證失敗, 無可用索引]`。
+fn range_paths() -> [u64; 3] {
+    super::read::RANGE_PATHS.with(|paths| paths.get())
+}
+
 #[test]
 fn i272_equivalence_generated_contents_match_052() {
     let seeds = env_u64("SW_WAL_EQ_SEEDS", DEFAULT_SEEDS);
@@ -578,6 +583,13 @@ fn i272_equivalence_generated_contents_match_052() {
         let tuning = random_tuning(&mut rng, small || content.len() < 2048);
         check_content(seed, &content, tuning, &mut rng, 24);
     }
+    // 等價比對必須同時涵蓋索引定位與由檔頭掃描兩條路徑。
+    let [indexed, rejected, unindexed] = range_paths();
+    assert!(
+        indexed > 0 && unindexed > 0,
+        "範圍查詢路徑涵蓋不足：{:?}",
+        [indexed, rejected, unindexed]
+    );
 }
 
 /// 固定的邊界內容：空檔、只有換行、只有一列（有無換行）、CRLF、長列跨塊、結尾半列、全是壞列。
@@ -904,16 +916,27 @@ fn i272_range_queries_read_bounded_bytes_independent_of_file_size() {
     assert!(observed.iter().all(|bytes| *bytes <= READ_BOUND));
 }
 
+/// W3：`available_from_seq` 由寫入端記住第一列（seq、長度與內容雜湊），查詢只讀第一列比對：讀取量是第一列長度，
+/// 不隨檔案大小成長。只讀不比對無法察覺同一檔案被外部截斷後又長回（W5），故不能完全不讀檔。
 #[test]
-fn i272_available_from_seq_is_o1_when_tracked() {
-    let (content, _) = canonical_wal(1 << 20);
-    let (fs, writer) = production_writer(&content);
-    let (available, stats) = measure(&fs, || writer.available_from_seq());
-    assert_eq!(available, Some(1));
-    assert_eq!(stats.read_all_calls, 0);
-    assert_eq!(stats.bytes, 0, "W3：寫入端記住現行檔第一筆 seq，不讀檔");
+fn i272_available_from_seq_reads_only_first_line() {
+    let mut first_line_reads = Vec::new();
+    for size in [1usize << 20, 6 << 20] {
+        let (content, _) = canonical_wal(size);
+        let first_line = content.iter().position(|byte| *byte == b'\n').unwrap() as u64 + 1;
+        let (fs, writer) = production_writer(&content);
+        let (available, stats) = measure(&fs, || writer.available_from_seq());
+        assert_eq!(available, Some(1));
+        assert_eq!(stats.read_all_calls, 0);
+        assert_eq!(stats.bytes, first_line, "W3：只讀第一列比對");
+        first_line_reads.push(stats.bytes);
+    }
+    assert_eq!(
+        first_line_reads[0], first_line_reads[1],
+        "讀取量不得隨檔案大小成長"
+    );
 
-    // 輪替後：新檔第一筆 seq 由寫入端更新，仍不讀檔。
+    // 輪替後：新檔第一列由寫入端記住，仍只讀第一列。
     let fs = FakeWalFs::new();
     let writer = open_writer(&fs, tuning(65_536, 4096, 4096), 2_000);
     let mut last_ok = 0;
@@ -921,19 +944,23 @@ fn i272_available_from_seq_is_o1_when_tracked() {
         last_ok = append(&writer, "COM0", &[b'r'; 90]).seq;
     }
     assert!(fs.list_dir(Path::new(WAL_DIR)).len() > 2, "應已輪替");
+    let first_line_of = |fs: &FakeWalFs| {
+        let content = fs.contents(&wal_path()).unwrap();
+        content.iter().position(|byte| *byte == b'\n').unwrap() as u64 + 1
+    };
     let content = fs.contents(&wal_path()).unwrap();
     let expected = reference::available_from_seq(Some(&content));
     assert!(expected.is_some_and(|first| first > 1 && first <= i128::from(last_ok)));
     let (available, stats) = measure(&fs, || writer.available_from_seq());
     assert_eq!(available, expected);
-    assert_eq!(stats.bytes, 0, "輪替後仍為 O(1)");
+    assert_eq!(stats.bytes, first_line_of(&fs), "輪替後只讀第一列");
 
     // reset 後：第一筆是 reset 後的第一筆。
     writer.reset().unwrap();
     let first_after_reset = append(&writer, "COM1", b"x").seq;
     let (available, stats) = measure(&fs, || writer.available_from_seq());
     assert_eq!(available, Some(i128::from(first_after_reset)));
-    assert_eq!(stats.bytes, 0, "reset 後仍為 O(1)");
+    assert_eq!(stats.bytes, first_line_of(&fs), "reset 後只讀第一列");
 
     // 外部刪檔重建：第一筆是重建 META。
     fs.external_unlink(&wal_path());
@@ -941,7 +968,7 @@ fn i272_available_from_seq_is_o1_when_tracked() {
     let content = fs.contents(&wal_path()).unwrap();
     let (available, stats) = measure(&fs, || writer.available_from_seq());
     assert_eq!(available, reference::available_from_seq(Some(&content)));
-    assert_eq!(stats.bytes, 0, "重建後仍為 O(1)");
+    assert_eq!(stats.bytes, first_line_of(&fs), "重建後只讀第一列");
 }
 
 #[test]
@@ -1079,4 +1106,259 @@ fn i272_w7_append_not_blocked_while_query_reads() {
         }
         assert_eq!(reader.join().unwrap(), Some(1));
     }
+}
+
+// ---------------------------------------------------------------------------
+// 快速分類器與索引記憶體上限（issue 272 實作細節）。
+// ---------------------------------------------------------------------------
+
+/// 0.5.2 對單一列的判定：`for_each_wal_row` 會走訪時回傳 seq。
+fn reference_row_seq(line: &[u8], com: Option<&str>) -> Option<i128> {
+    let (rows, _) = reference::tail_raw_with_meta(Some(line), None, com, 1);
+    rows.first().and_then(|row| match row.get("seq") {
+        Some(PyValue::Int(PyInt::Small(seq))) => Some(*seq),
+        _ => None,
+    })
+}
+
+/// 隨機變異一列：插入、刪除、替換 JSON 結構字元與高位元 byte。
+fn mutate(rng: &mut Rng, line: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8] =
+        b"{}[],:\"\\ \t\r-+.0123456789eEntfuNIa\x01\x0b\x1f\x7f\x80\xc3\xa9\xff/";
+    let mut out = line.to_vec();
+    for _ in 0..=rng.below(3) {
+        let byte = *rng.pick(ALPHABET);
+        let at = if out.is_empty() {
+            0
+        } else {
+            rng.below(out.len() as u64 + 1) as usize
+        };
+        match rng.below(3) {
+            0 => out.insert(at, byte),
+            1 if at < out.len() => {
+                out.remove(at);
+            }
+            _ if at < out.len() => out[at] = byte,
+            _ => out.push(byte),
+        }
+    }
+    out.retain(|byte| *byte != b'\n');
+    out
+}
+
+/// 快速分類器對大量常規列、非常規列與隨機變異列的判定都與 0.5.2 完整解析相同（測試建置下 `classify`
+/// 也會逐次交叉驗證）；寫入端格式的列一定走快速路徑。
+#[test]
+fn i272_classifier_matches_full_parse_on_mutations() {
+    let seeds = env_u64("SW_WAL_EQ_SEEDS", DEFAULT_SEEDS) * 25;
+    let base = env_u64("SW_WAL_EQ_SEED_BASE", 1);
+    let coms = [
+        None,
+        Some(""),
+        Some("COM0"),
+        Some("COM1"),
+        Some("COM中"),
+        Some("C\u{fffd}M0"),
+        Some("WAL"),
+    ];
+    let mut fast = 0u64;
+    for seed in base..base + seeds {
+        let mut rng = Rng::new(seed ^ 0x5eed_c1a5);
+        let seq = rng.below(1_000_000) + 1;
+        let canonical = random_canonical(&mut rng, seq);
+        assert!(
+            matches!(
+                super::read::classify(&canonical),
+                super::read::Class::Dict { .. }
+            ),
+            "seed={seed}：寫入端格式的列必須走快速路徑"
+        );
+        let mut lines = vec![canonical.clone(), odd_line(&mut rng, seq)];
+        for _ in 0..4 {
+            let source = if rng.chance(500) {
+                &lines[0]
+            } else {
+                &lines[1]
+            };
+            let mutated = mutate(&mut rng, source);
+            lines.push(mutated);
+        }
+        for line in &lines {
+            if matches!(super::read::classify(line), super::read::Class::Dict { .. }) {
+                fast += 1;
+            }
+            for com in coms {
+                assert_eq!(
+                    super::read::row_seq(line, com),
+                    reference_row_seq(line, com),
+                    "seed={seed} com={com:?} line={:?}",
+                    String::from_utf8_lossy(line)
+                );
+            }
+        }
+    }
+    assert!(fast >= seeds, "快速路徑命中次數過少：{fast}");
+}
+
+/// 索引筆數與配置容量不超過 4096 筆（每筆 16 bytes，合計 64 KiB）；隔筆丟棄後範圍查詢仍與 0.5.2 相同。
+#[test]
+fn i272_index_memory_bounded_to_64k() {
+    let (content, last) = canonical_wal(6 << 20);
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), &content);
+    let writer = open_writer(&fs, tuning(65_536, 1, 4096), u64::MAX);
+    let (entries, capacity) = writer.index_stats();
+    assert!(entries > 1_000, "應已建立索引：{entries}");
+    assert!(
+        entries <= 4096 && capacity <= 4096,
+        "索引超過 64 KiB：entries={entries} capacity={capacity}"
+    );
+    for _ in 0..3_000 {
+        assert!(append(&writer, "COM1", b"after-startup").ok);
+    }
+    let (entries, capacity) = writer.index_stats();
+    assert!(
+        entries <= 4096 && capacity <= 4096,
+        "寫入後索引超過 64 KiB：entries={entries} capacity={capacity}"
+    );
+    let mut rng = Rng::new(272);
+    for _ in 0..40 {
+        let from_seq = i128::from(rng.below(last + 3_000 + 2));
+        let limit = *rng.pick(&[1i128, 10, 50]);
+        let com = pick_com(&mut rng);
+        assert_query(&writer, &fs, Some(from_seq), com, limit, "隔筆丟棄後");
+    }
+    assert_available(&writer, &fs, "隔筆丟棄後");
+    // 預設參數：同一份 6 MiB 內容的索引也不超過上限。
+    let (_, production) = production_writer(&content);
+    let (entries, capacity) = production.index_stats();
+    assert!(entries <= 4096 && capacity <= 4096);
+}
+
+// ---------------------------------------------------------------------------
+// W5：同一檔案被外部截斷後又長回（身分不變、長度回到索引記錄的長度以上），期間沒有寫入端 append。
+// ---------------------------------------------------------------------------
+
+/// 寫入端寫出 `n` 筆（COM 輪流），回傳 writer 與每列的起點位移。
+fn writer_with_rows(n: u64, tuning: WalReadTuning) -> (Arc<FakeWalFs>, WalWriter, Vec<usize>) {
+    let fs = FakeWalFs::new();
+    let writer = open_writer(&fs, tuning, u64::MAX);
+    for index in 0..n {
+        assert!(
+            append(
+                &writer,
+                COMS[(index % 4) as usize],
+                format!("row-{index}").as_bytes()
+            )
+            .ok
+        );
+    }
+    let content = fs.contents(&wal_path()).unwrap();
+    let mut starts = vec![0usize];
+    starts.extend(
+        content
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .map(|(at, _)| at + 1)
+            .filter(|at| *at < content.len()),
+    );
+    (fs, writer, starts)
+}
+
+fn regrow_variants(original_len: usize, cut: usize) -> Vec<(String, Vec<u8>)> {
+    let mut low = canonical_line(2, "COM1", "RX", b"regrown-low", PyDict::new());
+    low.push(b'\n');
+    let mut variants = vec![
+        ("無".to_string(), Vec::new()),
+        ("低 seq 一列".to_string(), low.clone()),
+    ];
+    // 補到剛好原長度（索引記錄的長度）。
+    let pad = original_len.saturating_sub(cut);
+    variants.push(("補到原長度".to_string(), vec![b'x'; pad]));
+    let mut padded_row = low;
+    if padded_row.len() < pad {
+        padded_row.extend(std::iter::repeat_n(b' ', pad - padded_row.len()));
+    }
+    variants.push(("一列加空白補到原長度以上".to_string(), padded_row));
+    variants
+}
+
+/// 截在第一列中間、第一列結尾、後面某列中間，再以多種內容長回：`available_from_seq` 與查詢都必須等於 0.5.2。
+#[test]
+fn i272_available_after_external_truncate_and_regrow_matches_052() {
+    for tuning in [tuning(65_536, 4096, 4096), tuning(7, 1, 3)] {
+        let probe = writer_with_rows(12, tuning);
+        let content = probe.0.contents(&wal_path()).unwrap();
+        let starts = probe.2;
+        let cuts = [
+            starts[1] / 2,
+            starts[1] - 1,
+            starts[1],
+            starts[5] + 9,
+            content.len() - 3,
+        ];
+        for cut in cuts {
+            for (name, regrow) in regrow_variants(content.len(), cut) {
+                let (fs, writer, _) = writer_with_rows(12, tuning);
+                // 先讓索引在原內容上被查詢使用過。
+                assert_available(&writer, &fs, "截斷前");
+                fs.external_truncate(&wal_path(), cut);
+                fs.external_append(&wal_path(), &regrow);
+                let context = format!("tuning={tuning:?} cut={cut} 長回={name}");
+                assert_available(&writer, &fs, &context);
+                for from_seq in [
+                    None,
+                    Some(0i128),
+                    Some(1),
+                    Some(3),
+                    Some(6),
+                    Some(11),
+                    Some(12),
+                ] {
+                    for com in [None, Some("COM1")] {
+                        assert_query(&writer, &fs, from_seq, com, 50, &context);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 截斷點在某個索引項之前，長回的內容在該索引項之前插入一列大 seq、並讓索引位置那一列的 seq 與原本相同：
+/// 範圍查詢不得漏掉插入的列（W5「索引與檔案不符」）。
+#[test]
+fn i272_range_after_external_truncate_and_regrow_keeps_inserted_rows() {
+    let (fs, writer, starts) = writer_with_rows(20, tuning(4096, 1, 4096));
+    let content = fs.contents(&wal_path()).unwrap();
+    // 第 10 筆（seq 10）的位移是索引項；截到第 5 筆起點。
+    let target = starts[9];
+    let cut = starts[4];
+    let mut regrow = canonical_line(999, "COM1", "RX", b"inserted", PyDict::new());
+    regrow.push(b'\n');
+    let filler = target - cut - regrow.len() - 1;
+    regrow.extend(std::iter::repeat_n(b'x', filler));
+    regrow.push(b'\n');
+    assert_eq!(cut + regrow.len(), target, "索引位置必須對齊");
+    // 索引位置那一列原封不動，之後接不同的新列，長度超過原長度。
+    regrow.extend_from_slice(&content[target..starts[10]]);
+    while cut + regrow.len() < content.len() + 64 {
+        regrow.extend_from_slice(&canonical_line(30, "COM2", "RX", b"after", PyDict::new()));
+        regrow.push(b'\n');
+    }
+    fs.external_truncate(&wal_path(), cut);
+    fs.external_append(&wal_path(), &regrow);
+    for from_seq in [5i128, 8, 10, 15, 19] {
+        for com in [None, Some("COM1")] {
+            assert_query(
+                &writer,
+                &fs,
+                Some(from_seq),
+                com,
+                100,
+                "截斷後於索引項前插入大 seq",
+            );
+        }
+    }
+    assert_available(&writer, &fs, "截斷後於索引項前插入大 seq");
 }
