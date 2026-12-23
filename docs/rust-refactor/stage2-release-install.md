@@ -58,7 +58,7 @@
 
 ## 已知問題
 
-第 1～6 項是 0.5.0 已確認的問題，各項標註 0.5.1 的狀態；第 7 項起是 0.5.1 的已知問題，其中第 7、8 項已在 0.5.2 改善或加入，各項標註 0.5.2 的狀態（括號內為 GitHub issue 編號）。
+第 1～6 項是 0.5.0 已確認的問題，各項標註 0.5.1 的狀態；第 7 項起是 0.5.1 的已知問題，其中第 7、8、9 項已在 0.5.2 改善或加入，各項標註 0.5.2 的狀態（括號內為 GitHub issue 編號）。
 
 1. **檔案推送進行中停止或重啟 daemon**（#282、#296；0.5.1 已修）
    - 0.5.1：停機時，進行中的傳輸會先完成行尾或清除半行再結束；進行中的 `file push`／`file pull` 回 `COMMAND_ABORTED_IN_FLIGHT`（已寫出資料時附 `chunks_sent`／`chunks_total`）或 `FLUSHED_BY_RECOVERY`。以下為 0.5.0 的行為：
@@ -91,7 +91,7 @@
    - 與「0.5.1 不啟用 line 命令靜置觀察期」（0.5.2 已恢復並加上限，見第 3 項）同屬非同步 log 的處理，排入 0.5.2。
    - 0.5.2 已改善：登入等待逐一評估每次 RX 發布結束時的視窗狀態（BC-31）；預設 `ready_probe` 的 READY 步以 nonce 輸出行為錨（BC-32）；log 不停時，session 停在 `ATTACHED` 且失敗碼屬 prompt／login 類逾時或 `PROMPT_UNAVAILABLE`，滿 `max(30 秒, timeout_s)` 就自動重探，同一段連續失敗最多 3 次（BC-33）。0.5.2 仍存在的限制：`prompt_regex` 有行尾錨點的範本（出貨 brcm、op3 與自訂 `…$`），prompt 與 log 在同一次收到、同一行時，READY 以外的步驟仍會逾時，靠自動重探恢復；寬鬆的 `prompt_regex` 可能在 log 行中段提早命中。詳見規格書第 13.3 節。
 8. **人機仲裁閘門**（0.5.2 已加入，BC-27，issue 364）：0.5.1 沒有這項規則，human 正在輸入時 agent 命令不會排隊等待；0.5.2 起 human 行或半行在途時，agent 命令留在佇列等待，到期回 `SESSION_BUSY`（`detail.reason=human_line_in_flight`）。已知限制：閘門結案維持 RX 發布當下，不套用 Q 與 C（見[完成規則](../command-completion.md)）。
-9. **detach 時延後的 human 輸入**（#355）：排在 0.5.2。
+9. **console 離線時延後的 human 輸入**（#355；0.5.2 已改善，BC-28）：agent 命令執行期間 human 打的完整行（到最後一個 CR 或 LF 為止），console 斷線或 detach 後仍會在命令結束後送出；殘片、30 秒內送不出去或已失效的輸入會丟棄，並留下 WARNING 與 `console_input_rejected` WAL 紀錄（不含內容）。0.5.1 會無聲丟棄。
 10. **console 在被接管前就關閉時的競態**（#354）。
     - **0.5.2 已修正**：PTY console 在 ConsoleHub 收養前就被 detach 或 close-all（例如 `device release` 緊接在 attach 之後）時，hub 現在會丟棄該 console 並釋放 PTY，不再事後收養；行為與 Python 基線一致。
 11. **YAML 設定的 alias**：YAML target 上用 `alias.set` 改名後，改成動態再釘選會失去名稱。

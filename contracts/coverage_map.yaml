@@ -1043,6 +1043,33 @@ entries:
     - cargo:sw-daemon::i364_gate_rpc::i364_rpc_shapes_match_schema
     - cargo:sw-daemon::i364_pending_rpc::i364p_rpc_shapes_match_schema
     owner_phase: P7
+  bc:BC-28:
+    nodeids:
+    - cargo:sw-core::i355_orphan_input::i355_connection_change_drops_orphan
+    - cargo:sw-core::i355_orphan_input::i355_detach_path_same_as_disconnect
+    - cargo:sw-core::i355_orphan_input::i355_disconnect_fragment_dropped_logged
+    - cargo:sw-core::i355_orphan_input::i355_disconnect_line_replayed
+    - cargo:sw-core::i355_orphan_input::i355_inflight_replay_then_disconnect_invalidated
+    - cargo:sw-core::i355_orphan_input::i355_lane_backlog_and_deferred_sent_once
+    - cargo:sw-core::i355_orphan_input::i355_lane_backlog_fragment_dropped_at_disconnect
+    - cargo:sw-core::i355_orphan_input::i355_lane_backlog_orphan_expires
+    - cargo:sw-core::i355_orphan_input::i355_lane_orphan_invalidated_recorded
+    - cargo:sw-core::i355_orphan_input::i355_line_console_probe_window_line_kept
+    - cargo:sw-core::i355_orphan_input::i355_mixed_lines_and_fragment
+    - cargo:sw-core::i355_orphan_input::i355_no_orphan_no_timer
+    - cargo:sw-core::i355_orphan_input::i355_orphan_age_cap
+    - cargo:sw-core::i355_orphan_input::i355_orphan_invalidated_by_boot_banner
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_opens_gate_until_expiry
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_overflow_recorded
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_secret_across_spans
+    - cargo:sw-core::i355_orphan_input::i355_orphan_secret_masked
+    - cargo:sw-core::i355_orphan_input::i355_overflow_unchanged
+    - cargo:sw-core::i355_orphan_input::i355_probe_orphan_keeps_insertion_order
+    - cargo:sw-core::i355_orphan_input::i355_prune_path_same_as_disconnect
+    - cargo:sw-core::i355_orphan_input::i355_reconnect_preserves_arrival_order
+    - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_fragment_split
+    - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_not_lost
+    owner_phase: P7
   bc:BC-29:
     nodeids:
     - cargo:sw-cli::retired_manifest::doctor_retired_manifest_checks
@@ -3797,6 +3824,7 @@ l1_only_approvals:
   "bc:BC-25": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-25 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-26": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-26 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-27": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-27 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-28": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-28 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-29": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-29 的 L1 必要節點只有 Rust Cargo；contract-blackbox 的 test_doctor_ab_version_pairing_in_bundle 以 SERIALWRAP_CLI_EXE 指向退役 artifact 時另驗 Rust 側期望值（凍結的 Python 基線不接受退役 manifest），不宣稱 Python 等價。"}
   "bc:BC-30": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-30 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-31": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-31 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
