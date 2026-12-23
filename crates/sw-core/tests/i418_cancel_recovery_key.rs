@@ -570,6 +570,71 @@ fn i418_a10_stop_before_deadline_aborts_without_keys() {
     }
 }
 
+/// 第一鍵之後 detach（clear 後自動 reattach）：取消與不取消相同（第二鍵不送、佇列結果相同）；
+/// 重新 READY 之後 TX 帳本沒有殘留 op（救援 op 沒有卡在舊世代）。
+fn run_detach_after_first_key(cut: Cut) -> Run {
+    let h = ActorRig::new(&profile(Some("[CTRL_C, CTRL_D]"))).ready();
+    let reg: Arc<CommandRegistry> = h.op_ctx_for_test().registry.clone();
+    let id = h.submit_with("cat", |r| r.timeout_s = 1.0);
+    h.wait_for("命令 TX 寫出", |h| wal_tx_has(h, b"cat\n"));
+    let mark = h.dev.tx_len();
+    let next = h.submit_with("echo NEXT", |r| r.timeout_s = 1.0);
+    step_until_first_key(&h);
+    if cut == Cut::AfterFirstKey {
+        cancel(&h, &reg, &id);
+    }
+    // reattach 的登入探測 `\n` 接在第一鍵之後成為同一行，以累積 TX 觸發 prompt 回應。
+    h.dev.on_tx_reply(b"\x03\n", b"root@t:/# ");
+    let resp = h.request(SessionRequest::Clear);
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    // 先取消再 clear 時，登錄表的在途指標不會清除（既有行為：clear 的中止收尾遇到已 canceled 的紀錄即返回；
+    // 期限前取消再 clear、不經救援鍵時亦同），故這裡不等 `is_outstanding`，改等下一筆結束與 reattach 回到 READY。
+    advance_until(&h, "下一筆命令結束", |h| is_done(h, &next));
+    advance_until(&h, "clear 後重新 READY", |h| state_of(h) == "READY");
+    // 越過第二鍵原本的送出時點（第一鍵之後 1 s）。
+    for _ in 0..20 {
+        h.advance(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let keys = recovery_keys_sent(&h);
+    let uart = h.dev.tx_since(mark);
+    let state = state_of(&h);
+    let next_rec = h.command_get(&next);
+    let rec = h.command_get(&id);
+    eprintln!(
+        "[418 detach cut={cut:?}] uart={:?} keys={keys:?} state={state} next={}/{} rec={}/{}",
+        String::from_utf8_lossy(&uart),
+        text(&next_rec, "status"),
+        text(&next_rec, "error_code"),
+        text(&rec, "status"),
+        text(&rec, "error_code"),
+    );
+    Run {
+        uart,
+        keys,
+        state,
+        next: (text(&next_rec, "status"), text(&next_rec, "error_code")),
+        rec: (text(&rec, "status"), text(&rec, "error_code")),
+        h,
+    }
+}
+
+/// A7＋A10：第一鍵之後取消、再 detach → 與不取消相同（clear 中止救援，第二鍵不送）；reattach 回到 READY
+/// 後 TX 帳本沒有殘留 op、沒有遺失 settle。
+#[test]
+fn i418_a10_cancel_after_first_key_then_detach_leaves_no_rescue_op() {
+    let control = run_detach_after_first_key(Cut::Never);
+    let cancelled = run_detach_after_first_key(Cut::AfterFirstKey);
+    assert_eq!(control.keys, vec![0x03], "對照：clear 中止救援，第二鍵不送");
+    assert_eq!(control.state, "READY", "對照：clear 後 reattach 回到 READY");
+    assert!(!control.next_text_sent(), "對照：clear 沖刷佇列");
+    assert_same_as_control("A7＋A10 detach", &cancelled, &control);
+    for (row, run) in [("對照", &control), ("取消", &cancelled)] {
+        assert_ledger_settled(row, run);
+        assert!(!run.h.tx_ledger_gauge().saturated, "{row}：TX 帳本不得飽和");
+    }
+}
+
 /// A11：passthrough → 不送鍵（不變）。
 #[test]
 fn i418_a11_passthrough_sends_no_keys() {
