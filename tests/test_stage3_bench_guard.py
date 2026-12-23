@@ -501,6 +501,8 @@ def test_bench_guard_refuses(tmp_path, monkeypatch, cell):
     for name in ("busid_is_other_device", "command_failed", "not_json", "timed_out"):
         world = fresh("l3", f"-{name}")
         argv = world.usbipd_state_argv
+        by_control = len(world.runner.called(Path(world.usbipd_exe).name))
+        assert by_control >= 1, "對照（全部正常）在 L3 必須真的以 usbipd state 核對過 USB 身分"
         answers = {
             "busid_is_other_device": _cmd(0, world.usbipd_json(swapped=True)),
             "command_failed": _cmd(1, ""),
@@ -509,7 +511,8 @@ def test_bench_guard_refuses(tmp_path, monkeypatch, cell):
         }
         world.runner.set(argv, answers[name])
         _assert_refused(world, _call(world, monkeypatch), f"usb_identity/{name}")
-        assert world.runner.called(Path(world.usbipd_exe).name), "L3 必須以 usbipd state 核對 USB 身分"
+        assert len(world.runner.called(Path(world.usbipd_exe).name)) > by_control, \
+            "拒絕那一次也必須真的執行了 usbipd state（不能只靠對照組的那次呼叫）"
     # L2 不拔 USB：不呼叫 usbipd，即使它的答案不成立也照樣通過。
     world = fresh("l2", "-l2")
     world.runner.set(world.usbipd_state_argv, _cmd(0, world.usbipd_json(swapped=True)))
