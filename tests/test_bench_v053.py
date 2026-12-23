@@ -718,12 +718,12 @@ def test_cli_idle_with_stand_in_runner_end_to_end(tmp_path):
     rows = _report_rows(tmp_path)
     assert len(rows) == 10  # 4×(cpu＋喚醒)＋console1＋conn4
     assert {r["verdict"] for r in rows.values()} == {judge.VERDICT_ACHIEVED}
-    assert all(r["rounds_base"] == r["rounds_cand"] == 3 for r in rows.values())
+    assert all(r["rounds_base"] == r["rounds_cand"] == cli.DEFAULT_ROUNDS == 4 for r in rows.values())
     scenarios = [c[2] for c in log if not c[4]]
-    assert scenarios[:6] == ["idle_s0"] * 6  # 一個 scenario 做完 6 次（3 輪×2 側）再換下一個
+    assert scenarios[:8] == ["idle_s0"] * 8  # 一個 scenario 做完 8 次（4 輪×2 側）再換下一個
     first = [c for c in log if c[2] == "idle_s0"]
     assert not any(c[4] for c in first)  # --long：25 分鐘的量測不再多做整輪暖機
-    assert [c[0] for c in first] == ["base", "cand", "cand", "base", "base", "cand"]  # ABBA 交錯
+    assert [c[0] for c in first] == ["base", "cand", "cand", "base", "base", "cand", "cand", "base"]  # 兩組 ABBA
 
 
 def test_cli_all_runs_every_scenario_and_covers_every_metric(tmp_path):
@@ -735,9 +735,9 @@ def test_cli_all_runs_every_scenario_and_covers_every_metric(tmp_path):
     assert {i for (i, _v) in rows} == set(SPECS), "all 必須讓每個登記的指標都有一列（沒資料的列也要在，判證據不足）"
     measured = {s.scenario for s in SPECS.values() if s.subcommand != "size"}
     assert {c[2] for c in log} == measured
-    for scenario in measured:  # 每個 scenario 恰好 2 次暖機＋3 輪×2 側
+    for scenario in measured:  # 每個 scenario 恰好 2 次暖機＋4 輪×2 側
         runs = [c for c in log if c[2] == scenario]
-        assert sum(1 for c in runs if c[4]) == 2 and sum(1 for c in runs if not c[4]) == 6, scenario
+        assert sum(1 for c in runs if c[4]) == 2 and sum(1 for c in runs if not c[4]) == 8, scenario
     win = [r for (i, _v), r in rows.items() if i.startswith("size.win_")]
     assert win and {r["verdict"] for r in win} == {judge.VERDICT_INSUFFICIENT}  # 沒給 Windows 產物就是證據不足
     assert all(r["ratio"] is None for r in win)
@@ -867,6 +867,30 @@ def test_commit_is_recorded_at_start_and_end_and_a_change_is_flagged(tmp_path, m
     assert meta["commit_changed"] is True
     md = (tmp_path / "out" / "t.md").read_text(encoding="utf-8")
     assert "量測期間 commit 變動" in md and "a" * 12 in md and "b" * 12 in md
+
+
+def test_default_rounds_keep_first_and_second_position_balanced():
+    """校準實測：同一對裡後跑的一側系統性較慢；奇數輪的 ABBA 讓某一側多先跑一次，倍數會因此偏離 1.0。"""
+    assert cli.DEFAULT_ROUNDS >= judge.PLAN_LIMITS.min_rounds
+    assert cli.DEFAULT_ROUNDS % 2 == 0
+    args = cli.build_parser().parse_args(["wal", "--base-bin", "a", "--cand-bin", "b"])
+    assert args.rounds == cli.DEFAULT_ROUNDS
+    firsts = [schedule.round_order(i)[0] for i in range(cli.DEFAULT_ROUNDS)]
+    assert firsts.count("base") == firsts.count("cand")
+    odd = [schedule.round_order(i)[0] for i in range(3)]
+    assert odd.count("base") != odd.count("cand")  # 這就是預設不用 3 輪的原因
+
+
+def test_odd_round_count_is_flagged_as_not_position_balanced(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    assert cli.main(_wal_argv(tmp_path, base, cand, "--rounds", "3"), _deps(_fake_runner()), out=lambda m: None) == 0
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert data["meta"]["order_balanced"] is False
+    assert "輪數為奇數" in (tmp_path / "out" / "t.md").read_text(encoding="utf-8")
+    assert cli.main(_wal_argv(tmp_path, base, cand), _deps(_fake_runner()), out=lambda m: None) == 0
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert data["meta"]["order_balanced"] is True
+    assert "輪數為奇數" not in (tmp_path / "out" / "t.md").read_text(encoding="utf-8")
 
 
 def test_cli_two_rounds_yield_insufficient_evidence(tmp_path):

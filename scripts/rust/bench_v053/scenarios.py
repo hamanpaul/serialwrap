@@ -423,6 +423,7 @@ def wal_main(ctx: Ctx) -> dict[str, float | None]:
         shutil.copyfile(tpl / f, wal_dir / f)
         if (tpl / f).stat().st_size != (wal_dir / f).stat().st_size:
             raise RuntimeError("WAL 樣板複製後大小不符")
+    os.sync()  # 複製出的 63 MiB 先寫回，啟動量測不與自己的寫回搶 I/O
     boards = ctx.boards(4)
     d = ctx.daemon(4, boards, ready=False)
     startup_ms = (d.t_connect - d.t_spawn) / 1e6

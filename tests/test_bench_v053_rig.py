@@ -407,3 +407,14 @@ def test_runner_timeout_with_graceful_worker_lets_it_stop_its_own_daemon(tmp_pat
         time.sleep(0.1)
     assert _procs_mentioning(str(b)) == []
     assert all(not os.path.exists(p) for p in spy_sandboxes)
+
+
+def test_runner_flushes_dirty_pages_before_each_worker(tmp_path, monkeypatch, bench_root):
+    """前一次 worker 的寫回（WAL 樣板複製、刪沙箱）不得拖累下一次的量測：兩側每次開跑前都先 sync。"""
+    calls = []
+    monkeypatch.setattr(runner.os, "sync", lambda: calls.append(time.monotonic()))
+    b = _make_bin(tmp_path)
+    run = runner.WorkerRunner(b, b, _params(), bench_root)
+    for side in ("base", "cand"):
+        assert run(side, "host", "startup_s1", 0, False).errors == []
+    assert len(calls) >= 2

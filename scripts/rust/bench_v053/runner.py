@@ -84,6 +84,7 @@ class WorkerRunner:
             shutil.rmtree(root, ignore_errors=True)
             return RunResult(errors=["無法建立空的 user＋pid＋mount＋net namespace，不以未隔離方式替代"])
         result_path = root / "result.json"
+        os.sync()  # 前一次 worker 的寫回（WAL 樣板複製、刪沙箱）不得拖累這次量測；兩側每次都做，所以對稱
         argv = [sys.executable, "-u", "-m", "scripts.rust.bench_v053", "_worker", "--scenario", scenario,
                 "--bin-dir", str(self.bins[side]), "--root", str(root), "--result", str(result_path), "--side", side,
                 "--params", json.dumps(params), "--bench-root", str(self.bench_root)]

@@ -38,6 +38,7 @@ PARAMS_QUICK: dict[str, Any] = {
     "mixed_duration": 30, "settle_s": 2,
 }
 LONG_IDLE_S = 1500
+DEFAULT_ROUNDS = 4  # 兩組 ABBA：每側各先跑 2 次。實測同一對裡後跑的一側較慢，奇數輪會讓倍數偏離 1.0
 
 
 _UNSET: Any = object()
@@ -70,7 +71,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--cand-sha256", action="append", metavar="NAME=HEX", help="候選期望雜湊（可重複；給了就核對）")
         p.add_argument("--out", help="輸出目錄（預設 /tmp 底下新建；不得放進版本庫）")
         p.add_argument("--stem", help="輸出檔名主幹")
-        p.add_argument("--rounds", type=int, default=3, help="輪數（少於 3 輪一律證據不足）")
+        p.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS,
+                       help=f"輪數（預設 {DEFAULT_ROUNDS}＝兩組 ABBA，先後次序對稱；少於 3 輪一律證據不足；奇數輪次序無法完全對稱，報告會標註）")
         p.add_argument("--quick", action="store_true", help="最短設定（只確認可用，通常達不到判定條件）")
         p.add_argument("--long", action="store_true", help="idle 改為 25 分鐘連續量（閒置列要有這份資料才能判定）")
         p.add_argument("--only", metavar="SCENARIO[,SCENARIO]",
@@ -243,7 +245,8 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
 
     commit_end = identity.commit_info(REPO_ROOT)
     raw["meta"] = {
-        "host": identity.host_info(), "commit": commit_start, "commit_end": commit_end,
+        "host": identity.host_info(), "order_balanced": args.rounds % 2 == 0,
+        "commit": commit_start, "commit_end": commit_end,
         "commit_changed": commit_start != commit_end, "subcommands": subs, "only": only,
         "artifacts": {"base": base_info, "cand": cand_info}, "params": params, "rounds": args.rounds,
         "pidns_requested": args.pidns, "pidns_available": pidns_ok, "collect_logs": logs,

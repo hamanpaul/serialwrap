@@ -86,6 +86,9 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"- 主機：{host.get('hostname', '?')}（{host.get('system', '?')} {host.get('release', '?')}，"
             f"{host.get('cpu_count', '?')} 執行緒）",
             f"- commit：{(meta.get('commit') or {}).get('commit')}（dirty={ (meta.get('commit') or {}).get('dirty')}）"]
+    if meta.get("order_balanced") is False:
+        out.append(f"- **輪數為奇數**（{meta.get('rounds')} 輪）：基準與候選先跑的次數不同，同一對裡後跑的一側較慢的"
+                   "系統性差異無法完全抵銷；產品結論請用偶數輪")
     if meta.get("commit_changed"):
         end = (meta.get("commit_end") or {})
         out.append(f"- **量測期間 commit 變動**：起 `{str((meta.get('commit') or {}).get('commit'))[:12]}`"
