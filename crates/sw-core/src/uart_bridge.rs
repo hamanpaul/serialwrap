@@ -17,6 +17,7 @@ use sw_proto::pycompat::{clean_text, decode_utf8_replace};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
 use crate::drain::StopId;
+use crate::login_wait::{LoginMatch, LoginWindow};
 use crate::mailbox::{ControlEvent, DataEvent};
 use crate::tx_writer::{
     spawn_tx_writer_observed, EvidenceGap, Fence, HumanSecretRange, HumanTxWindowSnapshot,
@@ -527,6 +528,10 @@ const RX_RATE_WINDOW_NS: u64 = 10_000_000_000;
 const RX_RATE_WINDOW_MAX: usize = 4096;
 const RX_WAIT_CLOCK_SLICE: Duration = Duration::from_millis(50);
 const DATA_SEND_POLL: Duration = Duration::from_millis(50);
+/// issue 361（R361-1）：保留的發布邊界上限。
+const LOGIN_PUBLICATIONS_MAX: usize = 1024;
+/// 尚未取走的登入等待結果上限；一次登入最多約 10 個等待。
+const LOGIN_MATCHES_MAX: usize = 32;
 
 #[derive(Clone)]
 struct RxEvent {
@@ -601,6 +606,10 @@ struct RxWindow {
     completion_tx_submit_crossed_deadline: bool,
     /// 已讀到非空 raw RX、尚未完成視窗發布的筆數（不含一般阻塞中的 read）。
     raw_publication_pending: usize,
+    /// issue 361（R361-1）：最近 [`LOGIN_PUBLICATIONS_MAX`] 次發布的視窗結束偏移，由舊到新，供登入等待補評估。
+    login_publications: VecDeque<u64>,
+    /// 因上限被淘汰的最新一筆發布邊界。
+    login_publications_lost_to: u64,
 }
 
 /// 一筆已讀到非空 raw RX、尚未完成視窗發布的工作（設計 r2f2d6 §2.2）。
@@ -760,6 +769,16 @@ impl RxWindow {
         }
     }
 
+    /// issue 361（R361-1）：記下一次發布的視窗結束偏移；超過上限時只保留最新的。
+    fn push_login_publication(&mut self, end: u64) {
+        if self.login_publications.len() >= LOGIN_PUBLICATIONS_MAX {
+            if let Some(lost) = self.login_publications.pop_front() {
+                self.login_publications_lost_to = lost;
+            }
+        }
+        self.login_publications.push_back(end);
+    }
+
     fn clear_rx_events(&mut self) {
         self.rx_events.clear();
         self.rx_event_chars = 0;
@@ -845,6 +864,8 @@ pub struct RxShared {
     secret_echo: Mutex<SecretEchoWindow>,
     /// secret 暫存改變時也喚醒 prompt waiter；RX 視窗不含尚未判定的前綴。
     secret_echo_revision: AtomicU64,
+    /// issue 361：登入等待的命中來源（步驟與規則名稱），由登入執行緒寫入、取走。
+    login_matches: Mutex<Vec<LoginMatch>>,
     /// 密碼提示狀態追蹤器；reader 在推給 console 前即更新，不依賴 actor 佇列時序。
     password_prompt: Mutex<PasswordPromptTracker>,
     /// TX writer 開啟手動密碼窗口前，要求唯一 RX reader 排空已到達的 bytes。
@@ -1231,6 +1252,7 @@ impl RxShared {
             after_line_publication_hook: Mutex::new(None),
             secret_echo: Mutex::new(SecretEchoWindow::default()),
             secret_echo_revision: AtomicU64::new(0),
+            login_matches: Mutex::new(Vec::new()),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
             reader_drain: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -3917,6 +3939,7 @@ impl RxShared {
                 window.epoch_start = start_offset;
             }
             window.text.push_str(&decoded);
+            window.push_login_publication(start_offset.saturating_add(decoded.chars().count() as u64));
             window.trim_to_limit();
             if record_passive_rx {
                 Self::record_passive_rx_locked(&mut window, now, epoch);
@@ -4001,6 +4024,7 @@ impl RxShared {
             .trimmed
             .saturating_add(window.text.chars().count() as u64);
         window.text.clear();
+        window.login_publications.clear();
         window.prompt_evidence = None;
         window.prompt_evidence_barrier_offset = window.trimmed;
         window.clear_rx_events();
@@ -5956,7 +5980,7 @@ pub(crate) fn prompt_evidence_literal_is_identifiable(literal: &str) -> bool {
         && literal.chars().any(char::is_alphanumeric)
 }
 
-fn prompt_full_literal_matches(literal: &str, prompt: &PyRegex) -> bool {
+pub(crate) fn prompt_full_literal_matches(literal: &str, prompt: &PyRegex) -> bool {
     if prompt.search(literal).is_some_and(|matched| {
         matched.start == 0 && matched.end == literal.chars().count()
     }) {
@@ -8054,6 +8078,22 @@ impl RxShared {
         clock: &dyn Clock,
         cancel: &RunCancel,
     ) -> WaitOutcome {
+        self.wait_login_window_cancellable(from, u64::MAX, timeout, clock, cancel, &mut |window| {
+            crate::login_wait::window_matches(re, &window.text)
+        })
+    }
+
+    /// 登入等待的共用迴圈（issue 361）：每次醒來把起點之後的視窗文字，與結束偏移大於 `boundary`、尚未交出過的 RX
+    /// 發布邊界複製出來，放開所有鎖之後才交給 `judge`；`judge` 回 `true` 即命中。先判定、再看期限。
+    pub(crate) fn wait_login_window_cancellable(
+        &self,
+        from: Option<u64>,
+        boundary: u64,
+        timeout: Duration,
+        clock: &dyn Clock,
+        cancel: &RunCancel,
+        judge: &mut dyn FnMut(&LoginWindow) -> bool,
+    ) -> WaitOutcome {
         let timeout_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
         let deadline = clock.mono_ns().saturating_add(timeout_ns);
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
@@ -8061,20 +8101,15 @@ impl RxShared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(wake_tx);
+        let mut seen = boundary;
         loop {
             if cancel.is_triggered() {
                 return WaitOutcome::Cancelled;
             }
             let secret_revision = self.secret_echo_revision.load(Ordering::Acquire);
-            let effective_from = from.unwrap_or(0);
-            let (snapshot, revision) = {
-                let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-                (
-                    window.text_from(effective_from).to_string(),
-                    window.revision,
-                )
-            };
-            if re.search(&clean_text(&snapshot)).is_some() || re.search(&snapshot).is_some() {
+            let (window, revision) = self.login_window(from.unwrap_or(0), seen);
+            seen = window.publications.last().copied().unwrap_or(seen);
+            if judge(&window) {
                 return WaitOutcome::Matched;
             }
             if clock.mono_ns() >= deadline {
@@ -8095,6 +8130,50 @@ impl RxShared {
             }
             clock.wait_until_or_cancel(deadline, &wake_rx);
         }
+    }
+
+    /// 起點之後的視窗文字、`seen` 之後的發布邊界與 human TX 狀態的同一時點副本，以及視窗 revision。
+    fn login_window(&self, from: u64, seen: u64) -> (LoginWindow, u64) {
+        let human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let ends = &window.login_publications;
+        let unseen = ends.partition_point(|end| *end <= seen);
+        (
+            LoginWindow {
+                text: window.text_from(from).to_string(),
+                base: from.max(window.trimmed),
+                publications: ends.iter().skip(unseen).copied().collect(),
+                publications_lost: window.login_publications_lost_to > seen,
+                human: human_tx_state(&human, window.watermark.0),
+            },
+            window.revision,
+        )
+    }
+
+    /// 記下一個登入等待的結果（issue 361，OD-121 D7 b）；只有步驟與規則名稱。
+    pub(crate) fn note_login_match(&self, result: LoginMatch) {
+        let mut matches = self
+            .login_matches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if matches.len() >= LOGIN_MATCHES_MAX {
+            matches.remove(0);
+        }
+        matches.push(result);
+    }
+
+    /// 取出並清空登入等待的結果，由舊到新。
+    pub fn take_login_matches(&self) -> Vec<LoginMatch> {
+        std::mem::take(
+            &mut *self
+                .login_matches
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
     }
 
     /// 從絕對偏移等待 regex，並只監看本 bridge 的單向 Shutdown 取消狀態。

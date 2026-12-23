@@ -494,6 +494,8 @@ pub struct ServiceRig {
     pub devices: BTreeMap<String, FakeDevice>,
     pub version: String,
     pub env: Arc<FakeEnv>,
+    /// daemon stderr 的輸出行（`ManagerDeps::warn`；`with_flash` 不收集）。
+    pub stderr_lines: Arc<Mutex<Vec<String>>>,
     /// P6 Task 10：`with_console_backend` 的 console 替身工廠（其餘建構子為 `None`）。
     pub console: Option<Arc<RigPtyFactory>>,
     /// P8 Task 10：`with_flash` 的 flash 端點組件（其餘建構子為 `None`）。
@@ -1247,6 +1249,7 @@ impl ServiceRig {
         caps.com0com_console = console
             .as_ref()
             .is_some_and(|factory| factory.serial_console.is_some());
+        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
         let mgr = SessionManager::new(ManagerDeps {
             serial: manager_serial,
             uart_excl: excl.clone(),
@@ -1266,7 +1269,10 @@ impl ServiceRig {
             clock: clock.clone(),
             env: env.clone(),
             fs: fs.clone(),
-            warn: Arc::new(|_msg: String| {}),
+            warn: {
+                let lines = stderr_lines.clone();
+                Arc::new(move |line: String| lines.lock().unwrap_or_else(|e| e.into_inner()).push(line))
+            },
         });
         let procs = FakeProcScan::new(Vec::new());
         for observer in observers {
@@ -1306,6 +1312,7 @@ impl ServiceRig {
             devices,
             version: RIG_VERSION.to_string(),
             env,
+            stderr_lines,
             console,
             flash: None,
         };
@@ -1849,6 +1856,7 @@ impl ServiceRig {
             devices,
             version: RIG_VERSION.to_string(),
             env: Arc::new(FakeEnv::default()),
+            stderr_lines: Arc::default(),
             console: None,
             flash: Some(FlashParts {
                 state,
