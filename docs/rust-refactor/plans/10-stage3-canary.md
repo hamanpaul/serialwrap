@@ -2369,7 +2369,7 @@ T6-1 另加（2026-12-02 裁決，括號內為項次）：
 | `test_root_harness_refused_before_any_side`（2026-12-01 T5B 裁決第 1 項） | 注入 euid=0、CapEff 第 21 位、euid 讀不到、CapEff 讀不到 | INFRA_ERROR、`HARNESS_RELEASE_UNCONFIRMED`；沒有任何命令（含 git）、未取 not_before、未建立實例；報告 `harness_identity.checked` 為 true |
 | `test_harness_identity_allowed_cases_run`（第 10 項） | POSIX 非 root 且只有其他 capability；Windows（`platform="nt"`） | PASS；`harness_identity.checked` 依序為 true、false |
 | `test_not_before_taken_once_and_propagated` | `boot_ticks_now` 回固定值或 None | 只呼叫一次；`suites.run_side` 與 `snapshot_from_endpoints` 每次收到同一值；probe 的每次掃描同值；報告頂層記錄 |
-| `test_l2_l3_fail_closed_before_any_command`（第 1 項；T6-2 已由 `test_hardware_gates_before_lock` 取代） | `layer_manifest` 建 l2、l3 | INFRA_ERROR、`HARNESS_SUITE_INFRA_ERROR`；runner 與 probe 零呼叫；未呼叫 `_harness_identity`；未建立實例；notes 含 runner not delivered |
+| `test_hardware_gates_before_lock`（第 1 項；T6-2 起取代 T6-1 的「L2／L3 一律拒跑」測試） | `layer_manifest` 建 l2、l3 | INFRA_ERROR、`HARNESS_SUITE_INFRA_ERROR`；runner 與 probe 零呼叫；未呼叫 `_harness_identity`；未建立實例；notes 含 runner not delivered |
 | `test_out_dir_inside_repo_refused`、`test_out_dir_created_owner_only`（第 15 項） | out_dir 位於 repo_root 內；正常執行 | 前者拋 `HARNESS_MANIFEST_INVALID`、不建立目錄、零命令；後者在 POSIX 上 out_dir 沒有 group／other 權限 |
 | `test_release_harness_error_synthesizes_unreleased`（第 7 項） | `snapshot_from_endpoints` 或 `verify_released` 拋 HarnessError | INFRA_ERROR、`HARNESS_RELEASE_UNCONFIRMED`；A 的 release 為 released=False 且報告有 `error`；cleanup 照常；無 B functest |
 | `test_verify_frozen_violation_classification`（第 8 項） | 參數化第 2 步的違規清單，含前後順序互換 | 依第一筆前綴分類；無 functest、無實例 |

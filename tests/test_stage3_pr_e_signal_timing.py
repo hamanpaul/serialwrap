@@ -25,7 +25,9 @@ import pytest
 
 from tools.stage3 import ab_runner
 
-WATCHED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Windows 沒有 SIGHUP。本檔只在 POSIX 執行，Windows 只需要能收集，以 SIGTERM 占位。
+SIGHUP = getattr(signal, "SIGHUP", signal.SIGTERM)
+WATCHED = (signal.SIGINT, signal.SIGTERM, SIGHUP)
 SHA = "a" * 64
 LINE_BUDGET = 400      # 逐行掃描的上限：__main__ 在一次執行內的行事件遠少於此，超過代表掃描沒有收斂
 
@@ -131,7 +133,7 @@ def _target_file() -> str:
 @pytest.mark.posix_only
 @pytest.mark.memory_only
 @pytest.mark.parametrize("raising_sigint", [False, True], ids=["original-records", "original-is-default-int-handler"])
-@pytest.mark.parametrize("second", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=lambda s: signal.Signals(s).name)
+@pytest.mark.parametrize("second", [signal.SIGINT, signal.SIGTERM, SIGHUP], ids=lambda s: signal.Signals(s).name)
 def test_second_signal_anywhere_still_restores(monkeypatch, tmp_path, second, raising_sigint):
     """替身 ``run_ab`` 收到第一個訊號（SIGINT）後，第二個訊號落在 ``__main__`` 的第 k 個事件之前，逐個 k 掃過去。
 
@@ -177,7 +179,7 @@ def test_second_signal_anywhere_still_restores(monkeypatch, tmp_path, second, ra
 
 @pytest.mark.posix_only
 @pytest.mark.memory_only
-@pytest.mark.parametrize("first", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP], ids=lambda s: signal.Signals(s).name)
+@pytest.mark.parametrize("first", [signal.SIGINT, signal.SIGTERM, SIGHUP], ids=lambda s: signal.Signals(s).name)
 def test_first_signal_anywhere_still_restores(monkeypatch, tmp_path, first):
     """第一個訊號落在 ``__main__`` 的第 k 個事件之前（安裝前、安裝途中、執行中、收尾空隙、還原途中）。
 
