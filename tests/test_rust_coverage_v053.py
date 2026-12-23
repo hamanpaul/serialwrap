@@ -1275,6 +1275,32 @@ def test_k6_selfcheck_source_calls_abort_in_the_child_to_prove_counters_survive(
     assert "Command" in src
 
 
+def _run_stub(env, name, *args):
+    import subprocess
+
+    return subprocess.run([name, *args], env=env, capture_output=True, text=True, timeout=20)
+
+
+def test_k6_isolated_systemctl_stub_reports_an_inactive_unit_for_read_only_show_and_fails_mutations(tmp_path):
+    """handoff_stop 會在 CLI 前後以 `systemctl --user show` 比對監管項狀態；拋棄式環境須像「單元未啟動」而不是失敗。
+
+    變更類子命令（start／stop／enable…）仍一律失敗並記錄，確保量測不會動到主機的監管項。
+    """
+    runner = _sub("runner")
+    env = runner.isolated_env({"PATH": "/usr/bin:/bin"}, tmp_path / "iso")
+    shown = _run_stub(env, "systemctl", "--user", "show", "serialwrap.service", "-p", "MainPID", "-p", "ActiveEnterTimestamp")
+    assert shown.returncode == 0, shown.stderr
+    assert "MainPID=0" in shown.stdout.splitlines()
+    assert "ActiveEnterTimestamp=" in shown.stdout.splitlines()
+    assert shown.stdout == _run_stub(env, "systemctl", "--user", "show", "serialwrap.service").stdout, "前後兩次查詢必須相同"
+    for args in (("--user", "stop", "serialwrap.service"), ("--user", "restart", "serialwrap.service"), ("--user", "enable", "serialwrap.service")):
+        assert _run_stub(env, "systemctl", *args).returncode != 0, args
+    for other in ("loginctl", "sudo", "systemd-run", "docker"):
+        assert _run_stub(env, other, "show", "x").returncode != 0, other
+    calls = (tmp_path / "iso" / "stub-calls.log").read_text(encoding="utf-8")
+    assert "systemctl --user stop serialwrap.service" in calls, "替身呼叫要記錄，供量測後稽核"
+
+
 # --------------------------------------------------------------------------------------
 # K7：CI workflow 結構
 # --------------------------------------------------------------------------------------

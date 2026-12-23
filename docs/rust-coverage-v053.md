@@ -30,7 +30,7 @@ python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-
 ```
 
 - 輸出目錄必須不存在或為空：`lcov.info`、`meta.json`、`run.tsv`（每個 binary 的結果）、`logs/`、`profraw/`、`merged.profdata`。
-- `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（一律失敗並記錄），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
+- `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（呼叫一律記錄；除 `systemctl … show` 回應「單元未啟動」〔`MainPID=0`、`ActiveEnterTimestamp=` 為空，供 `handoff_stop` 前後比對〕外一律失敗），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
 - 一次只執行一個測試 binary。耗資源的建置與測試請自行包在工作站的資源佇列命令之下，例如 `heavy-slot <名稱> nice -n 10 python3 -m scripts.rust.coverage_v053 run …`。
 - 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（缺 Windows 時 `judge` 回「證據不足」，數字標註為僅供參考）。
 - Python 端的 `--ignored-prefix`（預設 Linux 為 `cap_posix_pty__`）會對每個測試 binary 再以 `--ignored <前綴>` 單執行緒跑一輪。

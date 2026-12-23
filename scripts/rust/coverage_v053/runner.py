@@ -219,7 +219,7 @@ STUBS = ("systemctl", "loginctl", "sudo", "systemd-run", "docker")
 
 
 def isolated_env(base: dict[str, str], iso: Path) -> dict[str, str]:
-    """拋棄式 HOME／XDG 與替身（systemctl、loginctl、sudo、systemd-run、docker 一律失敗並記錄），PATH 去掉 /mnt/*。"""
+    """拋棄式 HOME／XDG 與替身（systemctl 只回應唯讀 show；其餘替身一律失敗並記錄），PATH 去掉 /mnt/*。"""
     env = dict(base)
     cargo_home = env.get("CARGO_HOME") or str(Path.home() / ".cargo")
     rustup_home = env.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
@@ -229,7 +229,19 @@ def isolated_env(base: dict[str, str], iso: Path) -> dict[str, str]:
     log = iso / "stub-calls.log"
     for name in STUBS:
         p = stubs / name
-        p.write_text(f'#!/bin/sh\necho "$(date +%s) {name} $*" >> "{log}"\necho "stub: {name} unavailable" >&2\nexit 1\n', encoding="utf-8")
+        if name == "systemctl":
+            # 唯讀 `show` 回「單元未啟動」（MainPID=0、ActiveEnterTimestamp 為空），與實際查無此單元的 systemctl 輸出一致；
+            # handoff_stop 以前後兩次 `show` 比對監管項狀態，替身失敗會讓它在量測環境必紅。其餘子命令（start／stop／enable…）一律失敗。
+            p.write_text(
+                f'#!/bin/sh\necho "$(date +%s) {name} $*" >> "{log}"\n'
+                'for a in "$@"; do\n'
+                '  if [ "$a" = "show" ]; then printf "MainPID=0\\nActiveEnterTimestamp=\\n"; exit 0; fi\n'
+                'done\n'
+                f'echo "stub: {name} unavailable" >&2\nexit 1\n',
+                encoding="utf-8",
+            )
+        else:
+            p.write_text(f'#!/bin/sh\necho "$(date +%s) {name} $*" >> "{log}"\necho "stub: {name} unavailable" >&2\nexit 1\n', encoding="utf-8")
         p.chmod(0o755)
     for d in ("h", "xr", "xc", "xd", "xs", "xk"):
         (iso / d).mkdir(exist_ok=True)
