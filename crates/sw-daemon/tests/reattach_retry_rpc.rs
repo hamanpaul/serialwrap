@@ -166,17 +166,21 @@ fn advance_until_open_attempts(
     max_ticks: usize,
 ) {
     for _ in 0..max_ticks {
-        if device.open_attempts() >= desired_attempts {
+        let before = device.open_attempts();
+        if before >= desired_attempts {
             return;
         }
         rig.clock.advance(Duration::from_secs(1));
         rig.mgr.on_tick();
-        wait_until("FakeClock tick 後 session 或 FakeDevice 前進", || {
-            device.open_attempts() >= desired_attempts
-                || session_from_list(rig)
+        // 本輪推進的完成事件是「這次重試的開埠已執行並已結算」：開埠次數增加、而且 session 已離開 ATTACHING。
+        // 只看到 ATTACHING 不夠——進入 ATTACHING 後開埠工作者可能還沒跑到 open，下一輪推進就被白白用掉，
+        // 最後在開埠尚未發生時斷言（issue 358）。
+        wait_until("FakeClock tick 後本輪重試開埠已執行並離開 ATTACHING", || {
+            device.open_attempts() > before
+                && session_from_list(rig)
                     .get("state")
                     .and_then(PyValue::as_str)
-                    == Some("ATTACHING")
+                    != Some("ATTACHING")
         });
     }
     assert!(
