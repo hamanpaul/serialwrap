@@ -696,3 +696,45 @@ def test_bench_guard_half_dead_process_of_any_name(tmp_path, monkeypatch, layer)
     _thread(world.proc_root, 7030, 7030, "Z")
     _thread(world.proc_root, 7030, 7031, "S")
     _assert_refused(world, _call(world, monkeypatch), f"{layer}/一個執行緒還活著", detail="serialwrapd scan unavailable")
+
+
+_DETACHED = [{"com": "COM7", "state": "DETACHED", "device_by_id": "unrelated"}]
+_HOLDER = [{"com": "COM7", "state": "READY", "device_by_id": f"/dev/serial/by-id/usb-FTDI_{SERIAL0}-if00-port0"}]
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("layer", LAYERS)
+@pytest.mark.parametrize(("payload", "refused"), [
+    pytest.param({"ok": False, "error_code": "PROBE_FAILED", "sessions": []}, "unknown", id="failed_empty"),
+    pytest.param({"ok": False, "sessions": _DETACHED}, "unknown", id="failed_detached"),
+    pytest.param({"ok": None, "sessions": []}, "unknown", id="ok_null"),
+    pytest.param({"ok": 1, "sessions": []}, "unknown", id="ok_number"),
+    pytest.param({"ok": "true", "sessions": []}, "unknown", id="ok_text"),
+    pytest.param([{"ok": True, "sessions": []}], "unknown", id="not_object"),
+    pytest.param({"ok": True}, "unknown", id="ok_without_sessions"),
+    pytest.param({"ok": True, "sessions": _HOLDER}, "held", id="ok_holder"),
+    pytest.param({"ok": True, "sessions": []}, None, id="ok_empty"),
+    pytest.param({"ok": True, "sessions": _DETACHED}, None, id="ok_detached"),
+    pytest.param({"sessions": []}, None, id="bare_empty"),
+    pytest.param({"sessions": _DETACHED}, None, id="bare_detached"),
+])
+def test_bench_guard_cross_os_declared_failure(tmp_path, monkeypatch, layer, payload, refused):
+    """BG-4：探測命令 rc 0，但輸出自己說失敗（有 ``ok`` 而不是 ``true``）時，空的 sessions 不代表沒有人持有。
+
+    沒有 ``ok``、只有 sessions 的形狀照舊有效。
+    """
+    world = _world(tmp_path, layer)
+    world.runner.set(tuple(world.cross_os_argv), _cmd(0, json.dumps(payload)))
+    outcome = _call(world, monkeypatch)
+    if refused is None:
+        _assert_clear(outcome, layer)
+        return
+    _assert_refused(world, outcome, layer, detail={
+        "unknown": "cross-os holder state unknown",
+        "held": "bench device held by the other operating system",
+    }[refused])
+    # 拒絕就停在這一步：之前只有唯讀查詢，之後的 endpoint 探測與 usbipd 都不得執行。
+    supervision = [world.systemctl(scope, verb) for scope in ("user", "system") for verb in ("is-enabled", "is-active")]
+    assert world.runner.calls == [*(supervision if layer == "l3" else []), tuple(world.cross_os_argv)]
+    assert world.probe.calls == []

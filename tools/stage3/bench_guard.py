@@ -8,7 +8,7 @@ is-enabled``／``is-active``、``usbipd state``、manifest 指定的跨 OS 探�
 - BG-1 沒有其他 pytest、testpilot run；
 - BG-2 沒有任何 serialwrapd；
 - BG-3 沒有 systemd 監管（只有 L3），判讀沿用 L3 adapter（EN-1）；
-- BG-4 另一個作業系統沒有持有板子，沿用 ``realhw.preflight.cross_os_holder_check``；
+- BG-4 另一個作業系統沒有持有板子，沿用 ``realhw.preflight.cross_os_holder_check``，探測輸出自己說失敗也算查不清楚；
 - BG-5 endpoint 沒人用、主機上的序列裝置恰好是宣告的那幾個；L3 另核對 USB 身分（UB-1）。
 
 任一項不成立就拋 ``HarnessError``：BG-3 是 ``HARNESS_FAILURE_RETENTION_UNVERIFIED``，其餘是
@@ -19,6 +19,7 @@ is-enabled``／``is-active``、``usbipd state``、manifest 指定的跨 OS 探�
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -166,13 +167,22 @@ def _require_no_supervisor(run: Callable[..., Any]) -> None:
 # ---------------------------------------------------------------- BG-4：另一個作業系統
 
 
+def _declares_failure(stdout: str) -> bool:
+    """探測輸出是否自己說失敗：有 ``ok`` 而不是 ``true``。``cross_os_holder_check`` 不看 ``ok``，會把失敗時的空 sessions
+    當成沒有人持有。沒有 ``ok``、只有 sessions 的形狀照舊有效。不是 JSON 時例外往外傳，由呼叫端算成查不清楚。
+    """
+    document = json.loads(stdout)
+    return not isinstance(document, dict) or document.get("ok", True) is not True
+
+
 def _cross_os_state(argv: Sequence[str], boards: Sequence[Mapping[str, Any]], run: Callable[..., Any]) -> str:
     """``clear``／``held``／``unconfigured``／``unknown``；它附帶的說明含原始輸出，一律丟掉。"""
 
     def bridged(command: Sequence[str], *, timeout: float | None = None, **_options: Any) -> Any:
         result = run(list(command), timeout=timeout)
-        succeeded = not result.timed_out and result.rc == 0
-        return SimpleNamespace(returncode=0 if succeeded else 1, stdout=proc._text(result.stdout), stderr="")
+        stdout = proc._text(result.stdout)
+        succeeded = not result.timed_out and result.rc == 0 and not _declares_failure(stdout)
+        return SimpleNamespace(returncode=0 if succeeded else 1, stdout=stdout, stderr="")
 
     try:
         from realhw.preflight import cross_os_holder_check
