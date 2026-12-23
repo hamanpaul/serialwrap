@@ -31,12 +31,6 @@ fn has_byte(v: u64, b: u8) -> bool {
     has_zero(v ^ (ONES * u64::from(b)))
 }
 
-/// 8 個 byte 中是否有小於 `n` 的值（`n <= 128`）。
-#[inline]
-fn has_less(v: u64, n: u8) -> bool {
-    v.wrapping_sub(ONES * u64::from(n)) & !v & HIGHS != 0
-}
-
 #[inline]
 fn word(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().expect("切片長度為 8"))
@@ -46,8 +40,11 @@ fn word(b: &[u8], i: usize) -> u64 {
 pub(super) fn find_newline(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
     while i + 8 <= bytes.len() {
-        if has_byte(word(bytes, i), b'\n') {
-            break;
+        let x = word(bytes, i) ^ (ONES * u64::from(b'\n'));
+        // 最低的 set bit 精確對應第一個 `\n`（借位只往高位傳）。
+        let mask = x.wrapping_sub(ONES) & !x & HIGHS;
+        if mask != 0 {
+            return Some(i + (mask.trailing_zeros() / 8) as usize);
         }
         i += 8;
     }
@@ -100,9 +97,23 @@ pub(super) enum Class<'a> {
     /// 只有 ASCII 空白 ` \t\r` 的列（`py_strip` 後為空）。
     Empty,
     /// 確定可由 `loads` 解析為 dict 的列。
-    Dict { seq: SeqTok, com: ComTok<'a> },
+    Dict { seq: SeqTok, com: ComRaw<'a> },
     /// 快速路徑不判定，交給完整解析。
     Fallback,
+}
+
+/// 第一層 `com` 值的原始 token（文法已由快速路徑驗證）。需要比對 COM 時才以 [`ComRaw::tok`] 判定，
+/// 啟動掃描等不看 COM 的路徑不付 UTF-8 驗證的成本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ComRaw<'a>(Option<&'a [u8]>);
+
+impl<'a> ComRaw<'a> {
+    pub(super) fn tok(self) -> ComTok<'a> {
+        match self.0 {
+            None => ComTok::Missing,
+            Some(token) => com_token(token),
+        }
+    }
 }
 
 /// 巢狀深度超過此值即退回完整解析（pyjson 上限 2900）。
@@ -110,10 +121,24 @@ const FAST_MAX_DEPTH: usize = 64;
 
 #[inline]
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+    // 寫入端輸出緊湊 JSON：大於空白的 byte 先判掉，絕大多數呼叫只比一次。
+    while let Some(&c) = b.get(i) {
+        if c > b' ' || !matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+            break;
+        }
         i += 1;
     }
     i
+}
+
+/// 8 個 byte 中 `"`、`\`、控制字元（< 0x20）的位置遮罩。最低的 set bit 精確對應第一個這類 byte
+///（借位只會在真正命中的 byte 之上產生誤判）；>= 0x80 的 byte 一律不命中。
+#[inline]
+fn string_special_mask(v: u64) -> u64 {
+    let quote = v ^ (ONES * u64::from(b'"'));
+    let backslash = v ^ (ONES * u64::from(b'\\'));
+    let zero = |x: u64| x.wrapping_sub(ONES) & !x;
+    (zero(quote) | zero(backslash) | (v.wrapping_sub(ONES * 0x20) & !v)) & HIGHS
 }
 
 /// 掃過字串內容（`i` 指向開頭引號之後），回傳 `(結束引號之後, 是否含跳脫)`；不合 `loads` 嚴格語法回 `None`。
@@ -121,9 +146,11 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
 fn scan_string(b: &[u8], mut i: usize) -> Option<(usize, bool)> {
     let mut escaped = false;
     loop {
+        // 以 8 byte 為單位前進；命中時直接跳到第一個特殊 byte，不逐 byte 重算。
         while i + 8 <= b.len() {
-            let v = word(b, i);
-            if has_byte(v, b'"') || has_byte(v, b'\\') || has_less(v, 0x20) {
+            let mask = string_special_mask(word(b, i));
+            if mask != 0 {
+                i += (mask.trailing_zeros() / 8) as usize;
                 break;
             }
             i += 8;
@@ -272,6 +299,13 @@ fn skip_value(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {
 }
 
 fn seq_token(token: &[u8]) -> SeqTok {
+    // 常見情形：19 位以內的非負整數，必落在 u64 內，直接累加（scan_number 已驗證文法）。
+    if token.len() <= 19 && token.iter().all(u8::is_ascii_digit) {
+        let value = token
+            .iter()
+            .fold(0u64, |acc, digit| acc * 10 + u64::from(digit - b'0'));
+        return SeqTok::Small(i128::from(value));
+    }
     let first = token[0];
     if !(first == b'-' || first.is_ascii_digit())
         || token.iter().any(|c| matches!(c, b'.' | b'e' | b'E'))
@@ -303,12 +337,12 @@ fn com_token(token: &[u8]) -> ComTok<'_> {
     }
 }
 
-fn classify_object(b: &[u8], start: usize) -> Option<(SeqTok, ComTok<'_>)> {
+fn classify_object(b: &[u8], start: usize) -> Option<(SeqTok, ComRaw<'_>)> {
     if b[start] != b'{' {
         return None;
     }
     let mut seq = SeqTok::Missing;
-    let mut com = ComTok::Missing;
+    let mut com = ComRaw(None);
     let mut i = skip_ws(b, start + 1);
     if b.get(i) == Some(&b'}') {
         i += 1;
@@ -332,7 +366,7 @@ fn classify_object(b: &[u8], start: usize) -> Option<(SeqTok, ComTok<'_>)> {
             // 重複鍵以最後一次為準（同 `json.loads`）。
             match key {
                 b"seq" => seq = seq_token(&b[value_start..i]),
-                b"com" => com = com_token(&b[value_start..i]),
+                b"com" => com = ComRaw(Some(&b[value_start..i])),
                 _ => {}
             }
             i = skip_ws(b, i);
@@ -399,7 +433,7 @@ fn verify_against_slow(line: &[u8], class: Class<'_>) {
                 "快速分類的 seq 與完整解析不同：{}",
                 context()
             );
-            match (com, row.get("com")) {
+            match (com.tok(), row.get("com")) {
                 (ComTok::Missing, None) => {}
                 (ComTok::NotStr, Some(value)) if value.as_str().is_none() => {}
                 (ComTok::Plain(text), Some(PyValue::Str(slow))) if text == slow => {}
@@ -490,7 +524,7 @@ pub(super) fn row_seq(raw: &[u8], com: Option<&str>) -> Option<i128> {
             let Some(wanted) = wanted_com(com) else {
                 return Some(seq);
             };
-            match found {
+            match found.tok() {
                 ComTok::Plain(text) => (text == wanted).then_some(seq),
                 ComTok::Missing | ComTok::NotStr => None,
                 ComTok::Complex => slow(),
@@ -522,7 +556,9 @@ pub(super) struct Forward<'a> {
     block: usize,
     pos: u64,
     end: u64,
+    /// 重複使用的緩衝；只有 `buf[..filled]` 是有效資料（避免每塊重新填零）。
     buf: Vec<u8>,
+    filled: usize,
     /// `buf[0]` 對應的檔案位移。
     buf_start: u64,
     head: usize,
@@ -540,6 +576,7 @@ impl<'a> Forward<'a> {
             pos: start,
             end,
             buf: Vec::new(),
+            filled: 0,
             buf_start: start,
             head: 0,
             scanned: 0,
@@ -560,7 +597,8 @@ impl<'a> Forward<'a> {
 
     pub(super) fn next_line(&mut self) -> PalResult<Option<(u64, &[u8], bool)>> {
         loop {
-            if let Some(newline) = find_newline(&self.buf, self.scanned.max(self.head)) {
+            let data = &self.buf[..self.filled];
+            if let Some(newline) = find_newline(data, self.scanned.max(self.head)) {
                 let start = self.head;
                 self.head = newline + 1;
                 self.scanned = self.head;
@@ -570,22 +608,23 @@ impl<'a> Forward<'a> {
                     true,
                 )));
             }
-            self.scanned = self.buf.len();
+            self.scanned = self.filled;
             if self.eof {
-                if self.head < self.buf.len() {
+                if self.head < self.filled {
                     let start = self.head;
-                    self.head = self.buf.len();
+                    self.head = self.filled;
                     self.scanned = self.head;
                     return Ok(Some((
                         self.buf_start + start as u64,
-                        &self.buf[start..],
+                        &self.buf[start..self.filled],
                         false,
                     )));
                 }
                 return Ok(None);
             }
             if self.head > 0 {
-                self.buf.drain(..self.head);
+                self.buf.copy_within(self.head..self.filled, 0);
+                self.filled -= self.head;
                 self.buf_start += self.head as u64;
                 self.scanned -= self.head;
                 self.head = 0;
@@ -593,16 +632,15 @@ impl<'a> Forward<'a> {
             let want = usize::try_from(self.end - self.pos)
                 .unwrap_or(usize::MAX)
                 .min(self.block);
-            let old = self.buf.len();
-            self.buf.resize(old + want, 0);
-            let count = match self.file.read_at(self.pos, &mut self.buf[old..]) {
-                Ok(count) => count,
-                Err(error) => {
-                    self.buf.truncate(old);
-                    return Err(error);
-                }
-            };
-            self.buf.truncate(old + count);
+            let old = self.filled;
+            if self.buf.len() < old + want {
+                // 只在需要更大空間（第一塊或跨塊的長列）時才擴充並填零。
+                self.buf.resize(old + want, 0);
+            }
+            let count = self
+                .file
+                .read_at(self.pos, &mut self.buf[old..old + want])?;
+            self.filled = old + count;
             self.pos += count as u64;
             push_tail(&mut self.tail, &self.buf[old..old + count]);
             if count == 0 || self.pos >= self.end {
@@ -729,6 +767,7 @@ pub(super) fn tail_latest(
 
 /// W2：由 `start`（索引位置或檔頭）往後循序讀，`limit` 滿後再遇到一筆即停。
 /// `expect` 為索引記錄的「`start` 那一列的 seq」：該列不是可見列或 seq 不同時回 `None`，由呼叫端改從檔頭重讀。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tail_range(
     file: &dyn WalReadFile,
     len: u64,
@@ -1110,7 +1149,7 @@ impl WalIndex {
                     if self.entries.len() >= self.max_entries {
                         let mut position = 0usize;
                         self.entries.retain(|_| {
-                            let keep = position % 2 == 0;
+                            let keep = position.is_multiple_of(2);
                             position += 1;
                             keep
                         });

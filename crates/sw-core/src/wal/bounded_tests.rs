@@ -1200,6 +1200,69 @@ fn i272_classifier_matches_full_parse_on_mutations() {
     assert!(fast >= seeds, "快速路徑命中次數過少：{fast}");
 }
 
+/// 8 byte 一組的 SWAR 掃描（找換行、字串內的 `"`／`\`／控制字元）在每個位置、各種鄰近 byte 下
+/// 都與逐 byte 判定相同；字串部分以快速分類（cfg(test) 下與完整解析交叉驗證）與完整解析的結果比對。
+#[test]
+fn i272_swar_scanners_match_bytewise_reference() {
+    // 邊界值：控制字元上緣、空白、引號／反斜線的鄰值、DEL、高位元 byte。
+    let fillers: [u8; 12] = [
+        b'a',
+        0x1e,
+        0x1f,
+        0x20,
+        0x21,
+        0x22 ^ 0x80,
+        0x5b,
+        0x5d,
+        0x7f,
+        0x80,
+        0xa2,
+        0xff,
+    ];
+    let specials: [u8; 6] = [b'\n', b'"', b'\\', 0x00, 0x1f, 0x0a ^ 0x80];
+    for &filler in &fillers {
+        for &special in &specials {
+            for len in 0..24usize {
+                for at in 0..=len {
+                    let mut bytes = vec![filler; len];
+                    if at < len {
+                        bytes[at] = special;
+                    }
+                    for start in 0..=len {
+                        let expected = bytes[start..]
+                            .iter()
+                            .position(|&c| c == b'\n')
+                            .map(|p| start + p);
+                        assert_eq!(
+                            super::read::find_newline(&bytes, start),
+                            expected,
+                            "find_newline：{bytes:?} start={start}"
+                        );
+                    }
+                    if special == b'\n' || filler == b'\n' {
+                        continue;
+                    }
+                    // 字串內容：分類必須與完整解析相同（不同即 panic），且合法時取得同一個 com 值。
+                    let mut line = b"{\"seq\":1,\"com\":\"".to_vec();
+                    line.extend_from_slice(&bytes);
+                    line.extend_from_slice(b"\",\"x\":1}");
+                    let class = super::read::classify(&line);
+                    let slow = super::read::slow_line(&line);
+                    match (class, slow) {
+                        (super::read::Class::Fallback, _) => {}
+                        (super::read::Class::Dict { .. }, super::read::SlowLine::Dict(_)) => {}
+                        (super::read::Class::Empty, super::read::SlowLine::Empty) => {}
+                        (_, super::read::SlowLine::NotDict) => {
+                            panic!("快速分類接受了完整解析拒絕的列：{line:?}")
+                        }
+                        (_, _) => panic!("分類結果與完整解析不同：{line:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 索引筆數與配置容量不超過 4096 筆（每筆 16 bytes，合計 64 KiB）；隔筆丟棄後範圍查詢仍與 0.5.2 相同。
 #[test]
 fn i272_index_memory_bounded_to_64k() {
