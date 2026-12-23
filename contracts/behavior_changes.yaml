@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 63
+revision: 64
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -585,7 +585,7 @@ changes:
     case_ids: ["l15-half-prompt", "brcm-01-login-flow", "cap-windows-com--p7-login-ready", "f1-prompt-cwd-change-completes"]
     compatibility_impact: >-
       Rust 0.5.1 i294 的一般 agent line／background 命令（未指定 completion_regex、非 passthrough）將完成判定、stdout 裁切與 prompt evidence 學習分離。命令 echo 只在清理後行尾錨定找到時接受；單一 BusyBox 的 CR CR LF 或 readline 的空白加 CR 折行僅在插入點有局部原始串流證據時接受，多次折行、混合折行、無局部證據或被非同步輸出打斷的 echo 一律不得重組並按無 echo 處理。echo 剝除分開「已證明真實行首來源的 echo」與「TX 邊界 echo 假設」兩種資格：前者直接由 `echo.after_line` 擷取 stdout（並維持狹義重複 echo 相容規則：僅在 echo 後第一行恰好等於命令且後面還有輸出時刪除，唯一一行恰等於命令時保留），且已用真實行首剝除時不得再套用 TX 邊界假設二次剝除；後者僅在四條件同時成立——(1) 完整命令文字緊接換行（`\n` 或 `\r\n`）、(2) 原始起點座標恰好等於本命令 TX 邊界 `from`（不以清理後 index 0 代替，ANSI／CR 清理不製造命中）、(3) post-TX RX 未遺失（`base == from` 且 `!trimmed_before_from`）、(4) 起點與命令窗口均無 human 訊號（pending、submit 在途、in-flight、raw 半行，且 raw 半行跨 `clear()` 保留）——時假定剝除，並於成功與逾時兩個 stdout 出口一致套用。TX 邊界 echo 假設僅作 stdout 剝除的啟發式，不建立真實行首證據、不互證、不學 evidence，且候選分類與 recovery 分流均不得看見此假設。已知限制：不回顯裝置輸出第一行恰好等於完整命令，或 TX 之後到達的非同步輸出恰好等於命令時，會因滿足四條件而被誤剝（與 Python 0.4.x 及 `f611abed` 相同；原始串流仍可於 raw WAL 查證）。
-      OD-112 的 r2f2 靜置規則（h4，已實作並驗證）：未指定 completion_regex、非 passthrough 且非 reboot 的一般 agent line 命令，prompt 完成只是候選，須在命令 TX 完整送出或最後一次非空 raw RX／資料發布（取較晚者）之後靜置 Q 才採用。Q_ns＝50,000,000＋floor(64×每字元位元數×1,000,000,000／鮑率)，飽和運算；每字元位元數＝1（起始）＋資料位元＋同位位元（無為 0、有為 1）＋整數停止位元；鮑率為 0 或不可得時第二項為 0。8N1 於 115200／38400／9600 分別為 55,555,555／66,666,666／116,666,666 ns。Q 於 session 每個連線世代（bridge epoch）建立命令執行器時依當時的 UartProfile 計算一次並沿用至該世代結束；profile 只能在沒有連線世代時套用（SetProfile 於有連線世代、排空或開埠中回 SESSION_RECOVERING），重新 attach 或換 profile 都經新世代重算。50 ms 與 64 為擁有者同意試行的產品常數，不是 profile、CLI、RPC 或環境變數設定；現有 profile 的 stop_bits 為整數、YAML 的 1.5 於載入時已截斷，故無法表示 1.5 stop bits（已知限制，不改設定格式與載入行為）。新的 raw 活動或資料發布使先前的靜置與判定失效；採用前在同一臨界區重驗 RX 活動世代、視窗 revision、epoch、profile revision、human 狀態、raw 發布在途狀態與期限，任一改變則舊判定不提交、不寫 META、不學 prompt evidence，並依新狀態重新判定；第八項重驗為這筆命令是否已中止（`command.cancel` 撤銷其 op、detach／release／stop 的排空使連線世代失效、或命令紀錄已是終態；沿用 TX fence 的授權失效訊號 active_epoch 失效與 op 已撤銷，不另建機制；單純的停機凍結不算中止——停止序 begin_shutdown 只凍結 fence、不終止前景命令）：命令已中止時，舊的等待者越過 Q 或期限都視為過期、不寫 command_prompt_decision META、不學 prompt evidence、不改命令紀錄，等待者照原時機結束、前景槽釋放時機不變；判定已採用並寫出記號之後才中止者，記號保留、終態沿用既有 canceled／COMMAND_ABORTED_IN_FLIGHT 語意；停止序凍結之後、排空之前正常完成（done 或 PROMPT_TIMEOUT）的命令照常寫記號（done 採用者並學 evidence，PROMPT_TIMEOUT 期限出口不學 evidence，與未中止相同）；已讀到但尚未發布的 raw RX 不以舊快照採用，發布後依發布時間重新起算。期限優先：deadline 與 Q 同時到達算期限到，期限當下只分類與擷取 partial、不補成正常成功；未滿 Q 但已有合格候選時回 PROMPT_TIMEOUT、partial=true、recovery_action=NONE、零救援且 session 維持 READY（decision_kind＝deadline，含 quiet_not_reached），完全沒有候選仍走原 recovery；小於 Q 的 silence cutoff 不得提前結束觀察。無 human 訊號時，靜置後可採用「prompt 之後只有完整行」的中間候選：有相等的已知完整字面時只移除該字面、保留其後各行；只有 regex 時整個候選行與其後內容都保留；中間成功一律 done＋partial=true、不學 evidence。human 輸入、detach、release、stop、list、cancel 不被靜置等待阻塞（經真 Service／RPC 驗證）。background、completion_regex、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加此等待。command_prompt_decision META（catalog revision 11）對一般 line 命令追加 observation_mode＝line_quiet、quiet_required_ns、quiet_anchor_mono_ns、decision_mono_ns、rx_activity_generation、candidate_position（tail／middle）、decision_kind（completed／deadline）七欄（全缺或成套），reasons 增 quiet_settled、quiet_not_reached、middle_prompt、post_prompt_lines。殘餘限制：prompt 樣式輸出後停頓超過 Q（例如 cat）仍可能提早完成為 done（partial 視候選種類：中間候選與保留整個尾行的 regex 候選為 true，已知字面或行首 regex 裁切者為 false；但 TX 之後的 RX 有遺失，或保留了未證明的命令樣式前綴時仍為 true），後續輸出不回填，以 decision META 與 raw log 查證；Q 的常數依據僅為一台 Windows 主機高負載下約 17.6 分鐘連續輸出（CP210x 於 115200、CH340 於 38400），CH340 於 115200、FTDI 與 Linux／WSL usbip 路徑未實測；Windows 原生 COM 與實體 UART 證據維持 BLOCKED-OWNER。
+      OD-112 的 r2f2 靜置規則（h4，已實作並驗證；0.5.1 產品值 Q 為 0、不啟用靜置，0.5.2 起恢復並加飢餓上限 C，見 BC-30）：未指定 completion_regex、非 passthrough 且非 reboot 的一般 agent line 命令，prompt 完成只是候選，須在命令 TX 完整送出或最後一次非空 raw RX／資料發布（取較晚者）之後靜置 Q 才採用。Q_ns＝50,000,000＋floor(64×每字元位元數×1,000,000,000／鮑率)，飽和運算；每字元位元數＝1（起始）＋資料位元＋同位位元（無為 0、有為 1）＋整數停止位元；鮑率為 0 或不可得時第二項為 0。8N1 於 115200／38400／9600 分別為 55,555,555／66,666,666／116,666,666 ns。Q 於 session 每個連線世代（bridge epoch）建立命令執行器時依當時的 UartProfile 計算一次並沿用至該世代結束；profile 只能在沒有連線世代時套用（SetProfile 於有連線世代、排空或開埠中回 SESSION_RECOVERING），重新 attach 或換 profile 都經新世代重算。50 ms 與 64 為擁有者同意試行的產品常數，不是 profile、CLI、RPC 或環境變數設定；現有 profile 的 stop_bits 為整數、YAML 的 1.5 於載入時已截斷，故無法表示 1.5 stop bits（已知限制，不改設定格式與載入行為）。新的 raw 活動或資料發布使先前的靜置與判定失效；採用前在同一臨界區重驗 RX 活動世代、視窗 revision、epoch、profile revision、human 狀態、raw 發布在途狀態與期限，任一改變則舊判定不提交、不寫 META、不學 prompt evidence，並依新狀態重新判定；第八項重驗為這筆命令是否已中止（`command.cancel` 撤銷其 op、detach／release／stop 的排空使連線世代失效、或命令紀錄已是終態；沿用 TX fence 的授權失效訊號 active_epoch 失效與 op 已撤銷，不另建機制；單純的停機凍結不算中止——停止序 begin_shutdown 只凍結 fence、不終止前景命令）：命令已中止時，舊的等待者越過 Q 或期限都視為過期、不寫 command_prompt_decision META、不學 prompt evidence、不改命令紀錄，等待者照原時機結束、前景槽釋放時機不變；判定已採用並寫出記號之後才中止者，記號保留、終態沿用既有 canceled／COMMAND_ABORTED_IN_FLIGHT 語意；停止序凍結之後、排空之前正常完成（done 或 PROMPT_TIMEOUT）的命令照常寫記號（done 採用者並學 evidence，PROMPT_TIMEOUT 期限出口不學 evidence，與未中止相同）；已讀到但尚未發布的 raw RX 不以舊快照採用，發布後依發布時間重新起算。期限優先：deadline 與 Q 同時到達算期限到，期限當下只分類與擷取 partial、不補成正常成功；未滿 Q 但已有合格候選時回 PROMPT_TIMEOUT、partial=true、recovery_action=NONE、零救援且 session 維持 READY（decision_kind＝deadline，含 quiet_not_reached），完全沒有候選仍走原 recovery；小於 Q 的 silence cutoff 不得提前結束觀察。無 human 訊號時，靜置後可採用「prompt 之後只有完整行」的中間候選：有相等的已知完整字面時只移除該字面、保留其後各行；只有 regex 時整個候選行與其後內容都保留；中間成功一律 done＋partial=true、不學 evidence。human 輸入、detach、release、stop、list、cancel 不被靜置等待阻塞（經真 Service／RPC 驗證）。background、completion_regex、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加此等待。command_prompt_decision META（catalog revision 11）對一般 line 命令追加 observation_mode＝line_quiet、quiet_required_ns、quiet_anchor_mono_ns、decision_mono_ns、rx_activity_generation、candidate_position（tail／middle）、decision_kind（completed／deadline）七欄（全缺或成套），reasons 增 quiet_settled、quiet_not_reached、middle_prompt、post_prompt_lines。殘餘限制：prompt 樣式輸出後停頓超過 Q（例如 cat）仍可能提早完成為 done（partial 視候選種類：中間候選與保留整個尾行的 regex 候選為 true，已知字面或行首 regex 裁切者為 false；但 TX 之後的 RX 有遺失，或保留了未證明的命令樣式前綴時仍為 true），後續輸出不回填，以 decision META 與 raw log 查證；Q 的常數依據僅為一台 Windows 主機高負載下約 17.6 分鐘連續輸出（CP210x 於 115200、CH340 於 38400），CH340 於 115200、FTDI 與 Linux／WSL usbip 路徑未實測；Windows 原生 COM 與實體 UART 證據維持 BLOCKED-OWNER。
       stdout 開頭保留了無法依真實行首或 TX 邊界假設剝除的命令樣式內容（包括清理後才落於 index 0、clear／修剪後未證明行首之帶前綴命令行、多次或混合折行、echo 被打斷而首行為命令真前綴）時，echo 與 stdout 無法分離，無論尾 prompt 是否為已知字面，成功結果一律 `partial=true`（內容原樣保留、不學 evidence）。兩種修剪分開處理：僅遺失 TX 之前的前綴行首（`window_start <= from`）時，不得藉窗頭學習 evidence，但符合 TX 邊界假設四條件者仍可假定剝除且不單獨設 `partial=true`；必要 post-TX RX 已遺失（`from < window_start`）時，TX 邊界假設不成立，保留內容且 `partial=true`。
       同一 session 的 bridge epoch 共用 ActorDispatchGate 與 human 計數域；submit 開始計數、human TX generation、human_in_flight、completion snapshot 與 stale recheck 共讀此域。pending_human 獨立於累計計數，保存最新 human TX `(epoch, 絕對 RX 字元位置)` 邊界。human job 的 OS `submit()` 成功返回後，才以該 writer permit 的 epoch 及 active RX watermark 登錄邊界，不跨 write 持有會阻塞 reader 的 gate／RX 鎖；只對 Accepted／Pending 登錄，WouldBlock、NotSubmitted 與拒絕不建界。tuple `(epoch, offset)` 字典序只增不減；舊 epoch 晚登錄映射至 `(active_epoch, 0)`，接管也把未結案 pending 推進至 `(new_epoch, 0)`。正式 close fence 是 writer／reader join、舊 handle close、WorkerStopped 回報，再允許新 handle 開啟。
       Human pending 結案只看完整清理視窗真正最後一行：該行必須由可證明的真實行首開始，完整匹配目前 profile regex 並終止於 snapshot 尾端，且該行所有原始來源位元組均在最新 TX 邊界之後。視窗曾修剪（trimmed > 0）且最後一行從保留視窗開頭起算時，行首無法證明，不得結案；只有 trimmed == 0 且窗口起點就是該 epoch 串流起點時，才可把窗口開頭視為行首。CR／重繪依 clean_text 語意；分包 prompt 不完整時不結案。SetProfile／rematerialize 更新 gate regex 並保留 pending；確認 recover 後的 prompt 依同一規則結案。
@@ -759,6 +759,110 @@ changes:
     compatibility_impact: "Rust doctor 在 release manifest 帶 Python daemon 退役標記（stage \"3\"、retirement {python_daemon: removed}，且通過 validate_retirement）時，python 與 pyyaml 兩項不再以 manifest 的 daemon runtime 執行版本與模組查詢，改為 ok:true、advisory:true、detail「python daemon retired」、fix 空字串。檢查項目的名稱、數量、順序不變（Linux 20 項加 version_pairing；contract-blackbox 的 19＋1／20＋1 計數不受影響），doctor 整體 ok 與 exit code 判準不變。同一前提下 version_pairing 不比對 runtime、package tree 與 delegate tree，資產改核對版本根 assets/skill/…（D4 (a)）。未退役 manifest（Stage 1／2）、找不到 manifest、manifest 無效（含 stage 3 帶 python_cli_delegate 等不一致的退役形狀）時行為不變：python／pyyaml 照舊查 runtime，無法定位時 ok:false、advisory:false。Windows 的 pyserial 不在本項（D6 (b)：Windows Stage 3 bundle 留 T16-b）。凍結的 Python 0.4.x 基線不接受退役 manifest（design-5b3-t16a T16A-4），不變。"
     approval_conditions: "只修改 Rust CLI（crates/sw-cli 的 doctor_cmd.rs、pairing.rs、install_layout.rs）；未退役 manifest 的 doctor 輸出逐位元組不變（既有 cargo 節點與 contract-blackbox 的未退役 artifact 分支照舊全綠）。退役判定只認通過解析與 validate_retirement 的 manifest，不一致的退役形狀一律為 invalid release manifest，不得降級為 advisory。情況表由 crates/sw-cli/tests/retired_manifest.rs 的 doctor_retired_manifest_checks 鎖定；contract-blackbox 的 test_doctor_ab_version_pairing_in_bundle 以 SERIALWRAP_CLI_EXE 指向退役 artifact 時驗證 Rust 側期望值，nodeid 不變（D9 第 5 項）。"
     related_decisions: ["OD-111"]
+  - id: "BC-30"
+    kind: "BC"
+    title: "一般 agent line 命令恢復靜置觀察期 Q 並加飢餓上限 C（持續 log 下不再等到期限）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-18"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 64
+    spec_refs: ["OD-111", "OD-119", "rulings/v052.md", "docs/command-completion.md"]
+    reconciliation_refs: ["issue-363"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc30-line-quiet-formula", "bc30-starvation-cap-continuous-log", "bc30-deadline-after-candidate-settles-u", "bc30-decision-meta-quiet-starved"]
+    compatibility_impact: "Rust 0.5.2 起，一般 agent `line` 命令（未指定 completion_regex、非 passthrough、非 reboot）恢復靜置觀察期 Q（0.5.1 產品值為 0，不等待；crates/sw-core/src/line_quiet.rs 的 product_quiet_ns_for_uart 改回公式值），並加上飢餓上限 C。(1) 平時每筆 line 命令多等一個 Q：prompt 只是候選，須在命令 TX 完整送出，或最後一次非空 raw RX／資料發布（取較晚者）之後再靜置 Q 才完成，期間新的 RX 或發布使靜置重新起算。Q_ns＝50,000,000＋floor(64×每字元位元數×1,000,000,000／鮑率)，每字元位元數＝1（起始）＋資料位元＋同位位元（無為 0、有為 1）＋整數停止位元，鮑率為 0 或不可得時第二項為 0；8N1 於 115200／38400／9600 分別為 55,555,555／66,666,666／116,666,666 ns（約 55.6／66.7／116.7 ms）。Q 於每個連線世代依當時 UART profile 計算一次，不可由 profile、CLI、RPC 或環境變數設定。(2) console 持續印 log、間隔短於 Q（靜置永遠不滿）時：命令 TX 邊界之後第一個合格 prompt 候選出現在已發布批次的時刻記為 t_c（每筆命令只記一次，之後出現的候選不重設），t_c＋C 之後第一個可採用的快照照 Q＝0 的分類採用，取當下最新的候選；那一刻視窗若停在尚未換行的半行 log，就等下一個可採用的快照。C 固定為 500 ms 且不小於 2Q（8N1 鮑率約 3200 以下由 2Q 決定），同樣不可設定。因此持續 log 下每筆命令約多等 C，而不是等到命令期限才回 PROMPT_TIMEOUT；結果多為 status=done、partial=true，stdout 夾帶 prompt 之後到達的 log 行（中間候選保留候選行與其後內容）。純符號 prompt（例如 `~ # `）與沒有學到字面的寬鬆 regex，和其他 prompt 用同一套規則。(3) 期限優先：命令期限與 Q 或 t_c＋C 同時到達算期限到；期限早於 t_c＋C 時不以上限完成。本命令已記下 t_c（TX 邊界後出現過合格 prompt 候選，且未被既有規則判定失效）時，期限到一律以 PROMPT_TIMEOUT、partial=true、recovery_action=NONE 結算，不送救援鍵、不降級 session（維持 READY）；從未記過 t_c 的命令照舊（完全沒有候選時走原本的 recovery）。持續印 log 的 console 上，timeout_s 要大於命令本身所需時間加 C。(4) 已知代價（擁有者已知，OD-119）：輸出持續超過 C 且中途有 prompt 樣式的行時仍會提早完成；`quiet_starved` 只表示以上限採用，不能分辨「命令已正確結束但夾帶 log」或「輸出仍在進行就提早完成」，須看 raw log，或改用 completion_regex 搭配唯一 nonce。(5) WAL META command_prompt_decision：line 命令恢復帶七個靜置觀測欄位（observation_mode、quiet_required_ns、quiet_anchor_mono_ns、decision_mono_ns、rx_activity_generation、candidate_position、decision_kind，共 24 欄），以中間候選完成者也會寫（0.5.1 不寫）；reasons 新增 quiet_starved（以上限採用，只用於 decision_kind=completed，不與 quiet_settled、quiet_not_reached 並存），decision_mono_ns 的不變式改為「completed 時，含 quiet_starved 若且唯若早於 quiet_anchor_mono_ns＋quiet_required_ns」，contracts/wal_meta_events.schema.json 的 catalog revision 由 12 前進到 13。(6) 不變：completion_regex、background、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加任何等待；human 否決、`=>` 結尾否決、舊 prompt 不得完成新命令、stdout 裁切與 prompt evidence 學習規則不變；RPC schema 與錯誤碼全集不變。Python 0.4.x 沒有靜置觀察期，不變。"
+    approval_conditions: "只修改 Rust sw-core（line_quiet、uart_bridge 的 LineQuietWait、op_runner、command_completion、wal）；Python 基線不變（OD-111）。情況表（A 組公式 Q 與上限、B 組中間候選與已知限制、C 組期限與不加等待的路徑，以及補充列）由 crates/sw-core/tests/i363_quiet_starvation.rs 鎖定，decision META 的寫入檢查由 crates/sw-core/tests/wal_writer.rs 的 i363_quiet_starved_meta_is_accepted_only_before_quiet_due、sw-core 單元測試 op_runner::tests::i363_quiet_starved_decision_invariants 與 line_quiet::tests::i363_starvation_cap_is_500ms_and_at_least_two_q 鎖定；contracts/wal_meta_events.schema.json（catalog revision 13）與 tests/test_contracts_wal_state_schema.py 為本條新增的契約面。補充定案 C-1a（issue 363）：本命令已記下 t_c 且未被既有規則判定失效時，期限到一律以 U（PROMPT_TIMEOUT、partial=true、recovery_action=NONE、零救援、session 維持 READY）結算；從未記過 t_c 的命令照舊。"
+    related_decisions: ["OD-111", "OD-119"]
+  - id: "BC-31"
+    kind: "BC"
+    title: "登入流程的 prompt、login、password 等待逐一評估每次 RX 發布結束時的視窗狀態（issue 361 R361-1）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-18"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 64
+    spec_refs: ["OD-111", "OD-121", "rulings/v052.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-361"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc31-login-publication-boundary-eval", "bc31-login-boundary-guards", "bc31-login-same-chunk-known-limit", "bc31-login-match-source-debug-log"]
+    compatibility_impact: "Rust 0.5.2 起，登入流程中 prompt、login、password 的等待（初次 probe 的 prompt、login、password、密碼後與無密碼時的 prompt、post_login_cmd 後的 prompt、READY 的 prompt 步），除了 BC-26 的目前視窗比對（先比清理後文字、再比原文），也逐一評估本步邊界之後「每次 RX 發布結束時的視窗狀態」，比對方式相同，任一狀態命中即命中。本步邊界：初次 probe 為清空視窗後、送空行前的位置；login 與 password 為等待開始時的位置；其餘為本步 TX 送出前的位置（密碼後為武裝回顯遮罩的位置）。效果：prompt 與緊接的 log 分兩次發布（同行或換行），等待者醒來時兩筆都已進視窗的情形，不再因視窗尾端不是 prompt 而逾時；所有範本適用，包括只認視窗尾端的 `.*[$#] $`。最多保留最近 1024 次發布，超過時淘汰最舊的。新路徑共同限制：只看本步邊界之後的內容；本步 TX 的回顯行、符合 bootloader_prompts（未設定時用內建 `^=> $`、`^U-Boot> $`、`^CFE> $`）的行、本步期間 human TX 那一行的剩餘文字都不採用；舊 prompt 不因這條規則被當成目前的 prompt。已知限制（擁有者已知，OD-121 D1 a、D8 a）：prompt 與 log 在同一次發布、同一行時，非 READY 步（初次 probe、密碼後、post_login_cmd 後）仍會逾時，靠 BC-33 的自動重探恢復；出貨 shell 範本 `.*[$#] $` 遇到同一次發布的「換行接 log」也一樣（READY 步見 BC-32）；brcm 與 op3 範本的寬鬆 prompt_regex 在 log 行中段的發布邊界必然誤判（brcm 把停在 `[ 6.0] a->` 的半行當 prompt，op3 把停在 `port # ` 的半行當 prompt），該步提早命中，post_login_cmd 或 READY probe 可能提早送出，後面的 nonce 與 READY 步仍把關。不納入（D6 a）：READY 的 nonce 步、console unlock 流程、detect_template。觀測（D7 b）：SERIALWRAP_LOG_LEVEL 為 DEBUG（不分大小寫）或 10 時，daemon 對每個登入等待輸出一行 `DEBUG session <COM> login_prompt_match step=<步驟> rule=window|boundary|after_nonce_prefix|none publications_lost=<true|false>`，只有步驟與規則名稱，不含 console 內容，預設不輸出。nonce 判定、last_error 碼集合、出貨 profile、WAL 契約、RPC schema 與錯誤碼全集不變。Python 0.4.x 只比目前視窗，不變。"
+    approval_conditions: "只修改 Rust sw-core 登入流程的等待（新增 login_wait 模組與 RxShared 的發布邊界紀錄、命中來源紀錄）；Python 基線與 contracts/golden/p7/login_fsm_scenarios.ndjson 不變（OD-111）。情況表由 crates/sw-core/tests/i361_login_prompt_under_log.rs 的 A 組（BC-26 已解決的守門列）、B 組（發布邊界評估與其守門）、D 組（同次發布的已知限制）與命中來源觀測、console unlock 不納入的測試，以及 crates/sw-daemon/tests/i361_busy_reprobe_e2e.rs 的 i361_login_match_source_is_logged_only_at_debug_level 鎖定；login_fsm_full 的 Python golden 列仍須與 golden 完全一致。"
+    related_decisions: ["OD-111", "OD-121"]
+  - id: "BC-32"
+    kind: "BC"
+    title: "預設 ready_probe 的 READY prompt 步以 nonce 輸出行為錨，prompt 之後可同行接 log（issue 361 R361-2）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-18"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 64
+    spec_refs: ["OD-111", "OD-121", "rulings/v052.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-361"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc32-ready-nonce-output-line-anchor", "bc32-ready-anchor-guards"]
+    compatibility_impact: "Rust 0.5.2 起，預設 ready_probe（`echo __READY__${nonce}`）的 READY prompt 步新增一條成立路徑：本步邊界（送出 probe 前）之後，出現一個清理後內容恰好等於 `__READY__<nonce>` 的完整輸出行，而且緊接的下一行有一段前綴（最多取前 256 個字元），單獨以 prompt_regex 比對時從頭到尾都命中，即成立；前綴之後可以在同一行接著 log。回顯行前面一定帶 `echo `，不符合。不適用的情形：下一行含 nonce；下一行任一前綴命中 bootloader prompt（未設定 bootloader_prompts 時用內建清單）；送出 probe 之後有 human TX；自訂（非預設值）的 ready_probe；console unlock profile。效果：prompt 與 log 在同一次發布、同一行（例如 `root@t:~# [ 12.3] eth0: link up`），或 shell 範本的換行接 log 時，READY 不再回 READY_PROMPT_TIMEOUT。已知限制（擁有者已知，OD-121 D5 a）：nonce 輸出行與真正的 prompt 之間若插進一行 log，而這行 log 的開頭剛好符合寬鬆的 prompt_regex，READY 會比 prompt 早一點成立；此時 shell 已執行過 echo，影響是首筆命令可能比 prompt 早送出。nonce 本身的判定（READY_NONCE_TIMEOUT 與未錨定的 nonce 比對）、issue 326 的 U-Boot 轉錄結果（READY 的既有缺陷，另案）、RPC schema、錯誤碼全集與 WAL 契約不變。Python 0.4.x 沒有這條路徑，不變。"
+    approval_conditions: "只修改 Rust sw-core 登入流程的等待（login_wait 的 after_nonce 規則）；Python 基線與 contracts/golden/p7/login_fsm_scenarios.ndjson 不變（OD-111）。情況表由 crates/sw-core/tests/i361_login_prompt_under_log.rs 的 C 組（READY 的 nonce 輸出行錨點與其守門，含 issue 326 轉錄不受 361 規則影響）鎖定。"
+    related_decisions: ["OD-111", "OD-121"]
+  - id: "BC-33"
+    kind: "BC"
+    title: "登入失敗後在 log 不停時略過 RX 靜默閘的有界自動重探（issue 361 R361-4）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-18"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 64
+    spec_refs: ["OD-111", "OD-121", "rulings/v052.md", "docs/serialwrap-spec.md", "docs/login-failure-console-recovery.md"]
+    reconciliation_refs: ["issue-361"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc33-busy-reprobe-after-t-busy", "bc33-busy-reprobe-cap-and-guards", "bc33-busy-reprobe-e2e"]
+    compatibility_impact: "Rust 0.5.2 起，登入失敗後的自動重探新增「log 不停時略過 RX 靜默閘」的路徑（OD-121 D2 b）。原本重探要求最近一次 RX 距今至少 3 秒（REPROBE_RX_IDLE_S），console 持續印 log 時永遠不觸發。新規則：session 為 ATTACHED，last_error 屬 READY_PROMPT_TIMEOUT、POST_LOGIN_CMD_TIMEOUT、BCM_PROMPT_TIMEOUT、SHELL_PROMPT_TIMEOUT、PRPL_PROMPT_TIMEOUT、LOGIN_PROMPT_TIMEOUT、PROMPT_UNAVAILABLE，且自最近一次失敗起 RX 一直沒有出現 3 秒空檔、已持續 T_busy＝max(30 秒, timeout_s)，就不等靜默發起重探。每次登入或重探失敗（落在 ATTACHED）都重新計滿 T_busy；同一段連續失敗最多 N_busy＝3 次不等靜默的重探，計入既有 10 次總預算（REPROBE_MAX_ATTEMPTS）；失敗碼換成集合內的另一個碼仍算同一段，不重新給次數；RX 靜默滿 3 秒後再恢復，或 session 到 READY，才另起一段並歸零；用完後回到原本的「RX 靜默 3 秒才重探」。重探的送出被擋下（probe 忙碌、手動 attach 搶先或目標已失效）時不消耗次數。其餘守門全部保留：human 最近有輸入、boot quiet、開機證據等待、reprobe_exhausted、single-flight、CREDENTIALS_UNRESOLVED、passthrough；RX_FLOOD 仍要等靜默，READY_NONCE_TIMEOUT 仍不重探；console unlock profile 不適用（D6 a）。重探本身照原流程再跑一次登入探測（送空行；bcm 另再送 sh），在持續 log 中可能遇到同樣的競態，3 次都失敗後要等 RX 靜默，或手動執行 session recover。RX 已靜默的缺省情形，重探決策與 Python golden 不變；RPC schema、錯誤碼全集與 WAL 契約不變。Python 0.4.x 只有靜默閘，不變。"
+    approval_conditions: "只修改 Rust sw-core 的重探與 SessionCore（reprobe 的 BusyReprobe、session_core 的進度欄位）；Python 基線與 reprobe_decisions golden 不變（OD-111）。情況表由 crates/sw-core/tests/reprobe.rs 的 i361_reprobe_busy_rx_ 系列、session_core_reprobe_p7.rs 的 i361_core_busy_rx_ 系列與 crates/sw-daemon/tests/i361_busy_reprobe_e2e.rs 的 i361_service_same_chunk_failure_busy_reprobe_reaches_ready 鎖定。"
+    related_decisions: ["OD-111", "OD-121"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
