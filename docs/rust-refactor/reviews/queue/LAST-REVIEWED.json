@@ -93,6 +93,6 @@
   "feature/357-release-notes": "5c21035",
   "feature/361-login-under-log": "f5d0be1",
   "feature/stage3-l23-launch": "0496884",
-  "feature/363-quiet-starvation": "89a9e1a",
+  "feature/363-quiet-starvation": "e90bccc",
   "feature/355-orphan-input": "0bc3a88"
 }
