@@ -1005,6 +1005,22 @@ impl ServiceRig {
         Self::build_formula_line_quiet_with_console(spec, Some(console))
     }
 
+    /// 時鐘只由測試推進（threaded FakeClock，起點 0），靜置覆寫維持既有測試台的 0。
+    /// 供「產品期限不得被實時排程吃掉」的測試使用：等待者不會自行推進假時間，期限只隨測試的 `clock.advance` 到期
+    ///（非 threaded 時鐘的等待者每約 5 ms 實時自行推進 10 ms，主機忙時期限會在證據到齊前耗盡，issue 358）。
+    pub fn build_controlled_clock(spec: RigSpec) -> ServiceRig {
+        let mut options = ServiceRigBuildOptions::legacy(
+            None,
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+        );
+        options.controlled_clock = true;
+        Self::build_with_code_identity_and_state_fs(spec, options, Arc::new(RigFs::default()))
+    }
+
     fn build_formula_line_quiet_with_console(
         spec: RigSpec,
         console: Option<Arc<RigPtyFactory>>,
