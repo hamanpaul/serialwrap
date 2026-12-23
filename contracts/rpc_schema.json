@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
-  "x-catalog-revision": 22,
+  "x-catalog-revision": 23,
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -3933,7 +3933,9 @@
           "current_seq",
           "truncated",
           "wal_path",
-          "wal_file_exists"
+          "wal_file_exists",
+          "available_from_seq",
+          "rotated_out"
         ],
         "properties": {
           "ok": {
@@ -3973,8 +3975,20 @@
           },
           "wal_file_exists": {
             "type": "boolean"
+          },
+          "available_from_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-conditional": "僅範圍模式（from_seq 非 null）且只在 Rust 0.5.3 起出現（BC-36，issue 272）；語意同 wal.range：現行 WAL 檔第一筆可見記錄的 seq，檔案為空或沒有可見記錄時為 null；與 records 取自同一份檔案快照。latest 模式與 Python 0.4.x 不含此欄位"
+          },
+          "rotated_out": {
+            "type": "boolean",
+            "x-conditional": "僅範圍模式（from_seq 非 null）且只在 Rust 0.5.3 起出現（BC-36，issue 272）；語意同 wal.range：from_seq+1 小於 available_from_seq 時為 true，表示 from_seq 之後有記錄已輪替到歸檔檔 raw.wal.ndjson.<ts>、不在本次結果內（需要時直接讀歸檔檔）；available_from_seq 為 null 時為 false。latest 模式與 Python 0.4.x 不含此欄位"
           }
         },
+        "x-conditional-order": "available_from_seq 與 rotated_out 僅範圍模式（Rust，BC-36）出現，依序接在 wal_file_exists 之後；latest 模式維持原九個欄位",
         "required": [
           "ok",
           "records",
@@ -4046,7 +4060,9 @@
           "current_seq",
           "truncated",
           "wal_path",
-          "wal_file_exists"
+          "wal_file_exists",
+          "available_from_seq",
+          "rotated_out"
         ],
         "properties": {
           "ok": {
@@ -4086,8 +4102,20 @@
           },
           "wal_file_exists": {
             "type": "boolean"
+          },
+          "available_from_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "x-conditional": "僅範圍模式（from_seq 非 null）且只在 Rust 0.5.3 起出現（BC-36，issue 272）；語意同 wal.range：現行 WAL 檔第一筆可見記錄的 seq，檔案為空或沒有可見記錄時為 null；與 lines 取自同一份檔案快照。latest 模式與 Python 0.4.x 不含此欄位"
+          },
+          "rotated_out": {
+            "type": "boolean",
+            "x-conditional": "僅範圍模式（from_seq 非 null）且只在 Rust 0.5.3 起出現（BC-36，issue 272）；語意同 wal.range：from_seq+1 小於 available_from_seq 時為 true，表示 from_seq 之後有記錄已輪替到歸檔檔 raw.wal.ndjson.<ts>、不在本次結果內（需要時直接讀歸檔檔）；available_from_seq 為 null 時為 false。latest 模式與 Python 0.4.x 不含此欄位"
           }
         },
+        "x-conditional-order": "available_from_seq 與 rotated_out 僅範圍模式（Rust，BC-36）出現，依序接在 wal_file_exists 之後；latest 模式維持原九個欄位",
         "required": [
           "ok",
           "lines",
