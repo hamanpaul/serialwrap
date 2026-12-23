@@ -45,6 +45,11 @@ Rust 0.5.1（BC-20）在初次 attach 的 readiness 流程失敗時，會依精�
 ## 重試與相容範圍
 
 - 保留 bridge 不重設或重複記次；自動重探仍只遵守原錯誤資格、RX idle、human-active 閒置判斷、退避與共同預算。遇到 `READY_NONCE_TIMEOUT`、帳密終態或 bootloader 終態，不會只因 bridge 被保留就新增自動重試。
+- Rust 0.5.2 起（BC-33，issue 361），console 持續印 log、RX 一直不靜默時，prompt／login 類的逾時會在 `max(30 秒, timeout_s)` 後不等靜默自動重探，同一段連續失敗最多 3 次；其他限制（human-active、boot quiet、共同預算等）不變。用完後要等 RX 靜默，或手動執行 `session recover`。下列情況不適用這個自動重試，仍要等 RX 靜默 3 秒，或執行 `session recover`：
+  - `last_error` 為 `RX_FLOOD`（10 秒內收到 20,000 bytes 以上）。
+  - human 行在途、有尚未按 Enter 的半行，或 agent 的 interactive lease 未到期。人手動登入之後，prompt 若被同一行的 log 蓋住，human 行不會結案，自動重試就不會發生。
+
+  規則與已知限制見 `docs/serialwrap-spec.md` §13.3。
 - human-active 時不啟動自動 probe，也不扣 retry 次數。若 probe 已開始才接入 console，RX 可繼續送達，human 輸入暫存在既有有界 deferred buffer，不與登入 TX 交錯。
 - Python 0.4.x 基線凍結，仍依原行為處理；BC-20 是 Rust-only 行為差異，不宣稱兩者等價。
 - 本文件涵蓋 Rust bridge 生命週期與 broker recovery。`minicom_router.sh` wrapper 的等待失敗處理屬 issue 227 的另一工作項，不由本項宣稱修正。

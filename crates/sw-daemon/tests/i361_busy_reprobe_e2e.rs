@@ -1,0 +1,323 @@
+//! issue 361 R361-4（情況表 E9）：prompt 與 log 在同一次發布、同一行（D1 的已知限制）使第一次登入失敗，之後 log 一直
+//! 不停；`T_busy` 到期後 daemon 自動重探，不需人工 RPC 就回到 READY。
+//! 另驗證命中來源的 debug 輸出（D7 b）。
+//! 路徑：真 `Service`／`SessionManager`／actor／RX reader，配 FakeDevice 與 FakeClock；測試只送唯讀的 `session.get_state`。
+#![cfg(feature = "test-fakes")]
+
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use support::*;
+use sw_pal::fakes::env::FakeEnv;
+use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
+use sw_pal::traits::{Clock, SerialBackend};
+use sw_proto::pycompat::a2b_base64_lenient;
+use sw_proto::pyjson::PyValue;
+
+const LOG: &str = "[    5.0] eth0: link up\r\n";
+const STEP: Duration = Duration::from_millis(50);
+/// `T_busy`：`timeout_s` 為 2 s，取下限 30 s。
+const T_BUSY_NS: u64 = 30_000_000_000;
+
+/// 第一次被問 `\n` 時 prompt 與 log 同一次發布、同一行；之後回乾淨的 prompt。
+fn install_replies(dev: &FakeDevice) {
+    let asked = AtomicUsize::new(0);
+    dev.on_tx_match(
+        "^$",
+        Box::new(move |_| {
+            if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                format!("\r\nroot@t:~# {LOG}").into_bytes()
+            } else {
+                b"\r\nroot@t:~# ".to_vec()
+            }
+        }),
+    );
+    dev.on_tx_match(
+        r"__READY__[0-9a-f]+",
+        Box::new(|line: &[u8]| {
+            let line = String::from_utf8_lossy(line).trim_end().to_string();
+            let marker = &line[line.find("__READY__").expect("READY probe")..];
+            format!("{line}\r\n{marker}\r\nroot@t:~# ").into_bytes()
+        }),
+    );
+}
+
+const PROBE_PROFILE: &str = "prompt_regex: '(?m)^root@t:~# $'\n    timeout_s: 2.0";
+const LOGIN_PROFILE: &str = "prompt_regex: '(?m)^root@t:~# $'\n    login_regex: '(?mi)^login:\\s*$'\n    password_regex: '(?mi)^password:\\s*$'\n    user_env: SW_I361_USER\n    pass_env: SW_I361_PASS\n    timeout_s: 2.0";
+
+fn rig(env: FakeEnv, install: fn(&FakeDevice)) -> (ServiceRig, FakeDevice) {
+    rig_with_profile(PROBE_PROFILE, env, install)
+}
+
+fn rig_with_profile(
+    profile: &str,
+    env: FakeEnv,
+    install: fn(&FakeDevice),
+) -> (ServiceRig, FakeDevice) {
+    let serial = FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    install(&dev);
+    let backend: Arc<dyn SerialBackend> = serial;
+    let spec = RigSpec {
+        yaml: format!(
+            "profiles:\n  t:\n    platform: shell\n    {profile}\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n"
+        ),
+        devices: vec![(BY_ID_A.to_string(), REAL_A.to_string())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: Vec::new(),
+    };
+    let rig = ServiceRig::build_with_env_serial_console_observers(
+        spec,
+        Arc::new(env),
+        backend,
+        Vec::new(),
+    );
+    (rig, dev)
+}
+
+/// 送一行 log，等 actor 處理完這一行，再推進 50 ms。先送再推進：重探由推進時鐘後的 Tick 發起，這一行 log 因此不會
+/// 和假裝置對重探的回應落在同一次讀取。
+fn push_log(rig: &ServiceRig, dev: &FakeDevice) {
+    let rx = rig
+        .mgr
+        .actor_snapshot_for_test(&rig.mgr.session_ids()[0])
+        .expect("COM0 actor")
+        .0;
+    let want = rx.total_bytes() + LOG.len() as u64;
+    dev.push_rx(LOG.as_bytes());
+    wait_until("log 進入 RX 視窗", || rx.total_bytes() >= want);
+    assert!(
+        rig.mgr
+            .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(10)),
+        "actor 須處理完這一行 log"
+    );
+    rig.clock.advance(STEP);
+}
+
+/// 已規劃重探（`next_reprobe_at` 有值）。連續讀兩次：第二次一定晚於推進時鐘後的那個 Tick。
+fn reprobe_planned(rig: &ServiceRig) -> bool {
+    rig.session("COM0").expect("COM0");
+    rig.session("COM0").expect("COM0")["next_reprobe_at"] != PyValue::Null
+}
+
+#[test]
+fn i361_service_same_chunk_failure_busy_reprobe_reaches_ready() {
+    let (rig, dev) = rig(FakeEnv::default(), install_replies);
+    rig.wait_state("COM0", "ATTACHED");
+    let first = rig.session("COM0").expect("COM0");
+    assert_eq!(first["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
+    assert_eq!(dev.tx_since(0), b"\n", "第一次登入只送出 probe");
+
+    // 失敗時刻不晚於此刻；到期前 2 s 為止都不得重探。
+    let observed = rig.clock.mono_ns();
+    while rig.clock.mono_ns() < observed + T_BUSY_NS - 2_000_000_000 {
+        push_log(&rig, &dev);
+    }
+    assert!(!reprobe_planned(&rig), "T_busy 之前不得規劃重探");
+    assert_eq!(dev.tx_len(), 1, "T_busy 之前不得送出任何 TX");
+
+    while !reprobe_planned(&rig) {
+        assert!(
+            rig.clock.mono_ns() <= observed + T_BUSY_NS + 2_000_000_000,
+            "log 不停時未自動重探：{:?}",
+            rig.session("COM0")
+        );
+        push_log(&rig, &dev);
+    }
+    rig.wait_state("COM0", "READY");
+    let ready = rig.session("COM0").expect("COM0");
+    assert_eq!(ready["last_error"], PyValue::Null);
+    assert_eq!(ready["reprobe_attempts"], PyValue::from(0));
+    assert_eq!(dev.open_count(), 1, "沿用同一個 bridge");
+
+    // WAL 的 TX 是兩輪登入：第一輪停在 probe，第二輪走完。
+    rig.settle();
+    let sent: Vec<String> = rig
+        .wal
+        .tail_raw_with_meta(Some(0), Some("COM0"), 10_000)
+        .expect("讀 WAL")
+        .0
+        .iter()
+        .filter(|row| row.get("dir").and_then(PyValue::as_str) == Some("TX"))
+        .map(|row| {
+            let b64 = row["payload_b64"].as_str().expect("payload_b64");
+            let raw = a2b_base64_lenient(b64.as_bytes()).expect("base64");
+            String::from_utf8(raw).expect("UTF-8")
+        })
+        .collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(&sent[..2], ["\n", "\n"]);
+    let nonce = sent[2]
+        .strip_prefix("echo __READY__")
+        .and_then(|s| s.strip_suffix('\n'))
+        .expect("READY probe");
+    assert_eq!(nonce.len(), 8, "{sent:?}");
+}
+
+/// 每次都乾淨回應，只有 READY 的 prompt 後面同行接 log。
+fn install_ready_same_line_log(dev: &FakeDevice) {
+    dev.on_tx_match("^$", Box::new(|_| b"\r\nroot@t:~# ".to_vec()));
+    dev.on_tx_match(
+        r"__READY__[0-9a-f]+",
+        Box::new(|line: &[u8]| {
+            let line = String::from_utf8_lossy(line).trim_end().to_string();
+            let marker = &line[line.find("__READY__").expect("READY probe")..];
+            format!("{line}\r\n{marker}\r\nroot@t:~# {LOG}").into_bytes()
+        }),
+    );
+}
+
+#[test]
+fn i361_login_match_source_is_logged_only_at_debug_level() {
+    for (level, want) in [
+        (None, Vec::new()),
+        (
+            Some("DEBUG"),
+            vec![
+                "DEBUG session COM0 login_prompt_match step=probe_prompt rule=window publications_lost=false",
+                "DEBUG session COM0 login_prompt_match step=ready_nonce rule=window publications_lost=false",
+                "DEBUG session COM0 login_prompt_match step=ready_prompt rule=after_nonce_prefix publications_lost=false",
+            ],
+        ),
+    ] {
+        let env = FakeEnv::default();
+        if let Some(level) = level {
+            env.vars
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("SERIALWRAP_LOG_LEVEL".into(), level.into());
+        }
+        let (rig, _dev) = rig(env, install_ready_same_line_log);
+        rig.wait_state("COM0", "READY");
+        let lines: Vec<String> = rig
+            .stderr_lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|line| line.contains("login_prompt_match"))
+            .cloned()
+            .collect();
+        assert_eq!(lines, want, "SERIALWRAP_LOG_LEVEL={level:?}");
+    }
+}
+
+#[test]
+fn i361_service_busy_reprobe_cancelled_when_half_line_appears_after_planning() {
+    let (rig, dev) = rig(FakeEnv::default(), install_replies);
+    rig.wait_state("COM0", "ATTACHED");
+    let rx = rig
+        .mgr
+        .actor_snapshot_for_test(&rig.mgr.session_ids()[0])
+        .expect("COM0 actor")
+        .0;
+    // 規劃已完成、登入執行緒送出第一個 TX 之前：human 打了半行。
+    let reached = Arc::new(AtomicUsize::new(0));
+    rx.set_before_busy_login_hook_for_test(Some(Arc::new({
+        let (rx, clock, reached) = (rx.clone(), rig.clock.clone(), reached.clone());
+        move || {
+            rx.record_human_tx_for_test(b"echo unfinished", &*clock);
+            reached.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let observed = rig.clock.mono_ns();
+    while !reprobe_planned(&rig) && reached.load(Ordering::SeqCst) == 0 {
+        assert!(
+            rig.clock.mono_ns() <= observed + T_BUSY_NS + 2_000_000_000,
+            "log 不停時未自動重探：{:?}",
+            rig.session("COM0")
+        );
+        push_log(&rig, &dev);
+    }
+    wait_until("登入執行緒到達 human 行檢查", || reached.load(Ordering::SeqCst) == 1);
+    wait_until("取消後不排退避", || !reprobe_planned(&rig));
+    for _ in 0..60 {
+        push_log(&rig, &dev);
+    }
+    let blocked = rig.session("COM0").expect("COM0");
+    assert_eq!(dev.tx_len(), 1, "取消與等待期間零 TX");
+    assert_eq!(blocked["state"], PyValue::from("ATTACHED"));
+    assert_eq!(blocked["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
+    assert_eq!(blocked["reprobe_attempts"], PyValue::from(0));
+
+    // 守門：RX 靜默滿 3 s 後，既有重探照原行為進行，不看半行。
+    for _ in 0..5 {
+        rig.clock.advance(Duration::from_secs(1));
+        rig.session("COM0").expect("COM0");
+    }
+    rig.wait_state("COM0", "READY");
+}
+
+/// getty 停在 login：第一次提示與 log 同一次發布、同一行；之後提示先自成一次發布（log 由測試接著送）。
+fn install_getty(dev: &FakeDevice) {
+    let asked = AtomicUsize::new(0);
+    dev.on_tx_match(
+        "^$",
+        Box::new(move |_| {
+            if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                format!("\r\nlogin: {LOG}").into_bytes()
+            } else {
+                b"\r\nlogin: ".to_vec()
+            }
+        }),
+    );
+    dev.on_tx_match("^root$", Box::new(|_| b"root\r\nPassword: ".to_vec()));
+    dev.on_tx_match("^pw-i361$", Box::new(|_| b"\r\nroot@t:~# ".to_vec()));
+    dev.on_tx_match(
+        r"__READY__[0-9a-f]+",
+        Box::new(|line: &[u8]| {
+            let line = String::from_utf8_lossy(line).trim_end().to_string();
+            let marker = &line[line.find("__READY__").expect("READY probe")..];
+            format!("{line}\r\n{marker}\r\nroot@t:~# ").into_bytes()
+        }),
+    );
+}
+
+#[test]
+fn i361_service_getty_login_prompt_busy_reprobe_reaches_ready() {
+    // 板子停在 getty、log 不停：第一次登入為 LOGIN_PROMPT_TIMEOUT；自動重探時 login 提示同樣在初次 probe 期間出現，
+    // 同一行接著 log，但分兩次發布，要能登入成功。
+    let env = FakeEnv::default();
+    {
+        let mut vars = env.vars.lock().unwrap_or_else(|e| e.into_inner());
+        vars.insert("SW_I361_USER".into(), "root".into());
+        vars.insert("SW_I361_PASS".into(), "pw-i361".into());
+    }
+    let (rig, dev) = rig_with_profile(LOGIN_PROFILE, env, install_getty);
+    rig.wait_state("COM0", "ATTACHED");
+    assert_eq!(
+        rig.session("COM0").expect("COM0")["last_error"],
+        PyValue::from("LOGIN_PROMPT_TIMEOUT")
+    );
+    let rx = rig
+        .mgr
+        .actor_snapshot_for_test(&rig.mgr.session_ids()[0])
+        .expect("COM0 actor")
+        .0;
+    let observed = rig.clock.mono_ns();
+    let mut published = rx.total_bytes();
+    while !reprobe_planned(&rig) {
+        assert!(
+            rig.clock.mono_ns() <= observed + T_BUSY_NS + 2_000_000_000,
+            "log 不停時未自動重探：{:?}",
+            rig.session("COM0")
+        );
+        push_log(&rig, &dev);
+        published += LOG.len() as u64;
+    }
+    // 重探的 login 提示已進視窗之後，log 才接在同一行。
+    let prompt = published + b"\r\nlogin: ".len() as u64;
+    wait_until("重探的 login 提示已發布", || {
+        rx.total_bytes() >= prompt && rx.raw_publication_pending_for_test() == 0
+    });
+    dev.push_rx(LOG.as_bytes());
+    rig.wait_state("COM0", "READY");
+    let sent = String::from_utf8(dev.tx_since(0)).expect("UTF-8");
+    assert!(
+        sent.starts_with("\n\nroot\npw-i361\necho __READY__"),
+        "兩輪登入：{sent:?}"
+    );
+}

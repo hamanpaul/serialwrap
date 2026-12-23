@@ -3,10 +3,11 @@
 //! producer completion、passthrough、human 命令與其他 op 保留既有路徑。此 evaluator 只把同一份 RX snapshot
 //! 中的完整 command echo 與 epoch 內 prompt 字面證據作為完成邊界，並以同一邊界裁切無換行 stdout。
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges};
-use sw_proto::pyre::PyRegex;
+use sw_proto::pyre::{LineMatcher, PyRegex};
 
 use crate::op_runner::{
     match_wrapped_echo_ending_at, WrapEvidence, WrappedEchoCandidate, WrappedEchoMatchMetrics,
@@ -54,6 +55,8 @@ pub(crate) enum DecisionReason {
     MiddlePrompt,
     PostPromptLines,
     QuietNotReached,
+    /// BC-30：靜置一直被持續 log 重置，在第一個合格候選出現後滿飢餓上限 C 才採用。
+    QuietStarved,
 }
 
 impl DecisionReason {
@@ -70,6 +73,7 @@ impl DecisionReason {
             Self::MiddlePrompt => "middle_prompt",
             Self::PostPromptLines => "post_prompt_lines",
             Self::QuietNotReached => "quiet_not_reached",
+            Self::QuietStarved => "quiet_starved",
         }
     }
 }
@@ -121,6 +125,36 @@ pub(crate) struct CompletionDecision {
     pub(crate) cut_start: Option<usize>,
     pub(crate) partial: bool,
     pub(crate) candidate_position: CandidatePosition,
+}
+
+impl CompletionDecision {
+    /// 靜置未滿、以飢餓上限採用（BC-30）：中間候選的 `quiet_settled` 改記 `quiet_starved`，尾端候選補記於最前。
+    pub(crate) fn mark_quiet_starved(&mut self) {
+        match self
+            .reasons
+            .iter_mut()
+            .find(|reason| **reason == DecisionReason::QuietSettled)
+        {
+            Some(reason) => *reason = DecisionReason::QuietStarved,
+            None => self.reasons.insert(0, DecisionReason::QuietStarved),
+        }
+    }
+
+    /// 期限先到（C-1）：改記為「有合格候選但靜置未達」；中間候選的 `quiet_settled` 改記，其餘補記於最前。
+    pub(crate) fn mark_quiet_not_reached(&mut self) {
+        self.partial = true;
+        if self.reasons.contains(&DecisionReason::QuietNotReached) {
+            return;
+        }
+        match self
+            .reasons
+            .iter_mut()
+            .find(|reason| **reason == DecisionReason::QuietSettled)
+        {
+            Some(reason) => *reason = DecisionReason::QuietNotReached,
+            None => self.reasons.insert(0, DecisionReason::QuietNotReached),
+        }
+    }
 }
 
 /// 中間候選在清理後文字中的座標與實際裁切範圍。
@@ -374,20 +408,7 @@ impl<'a> CompletionEvaluator<'a> {
         if !cleaned.ends_with('\n') {
             return None;
         }
-        let wraps = WrapEvidence::from_raw(raw, &cleaned, &source_ranges);
-        let echo = find_command_echo(&cleaned, self.command, self.prompt, &wraps,
-            &mut EchoSearchMetrics::default());
-        let echo_proven = echo.as_ref().is_some_and(|e| e.line_start > 0)
-            || echo.as_ref().is_some_and(|e| e.line_start == 0)
-                && line_prefix_before_from.is_some_and(|prefix| {
-                    let combined = format!("{prefix}{raw}");
-                    let (text, ranges) = clean_text_with_source_ranges(&combined);
-                    let wraps = WrapEvidence::from_raw(&combined, &text, &ranges);
-                    find_command_echo(&text, self.command, self.prompt, &wraps,
-                        &mut EchoSearchMetrics::default()).is_some_and(|e| e.line_start == 0)
-                });
-        let output_start = if echo_proven { echo.as_ref().map_or(0, |e| e.after_line) } else { 0 };
-        let chars: Vec<char> = cleaned.chars().collect();
+        let output_start = self.proven_output_start(raw, &cleaned, &source_ranges, line_prefix_before_from);
         let classification = classify_prompt_candidates(&PromptClassifierInput {
             raw,
             prompt: self.prompt,
@@ -395,36 +416,105 @@ impl<'a> CompletionEvaluator<'a> {
             observed_prompt: None,
             human,
             raw_half_line,
-            from: output_start,
+            from: output_start.unwrap_or(0),
             line_scan: PromptLineScan::Full,
         });
         let middle = classification.middle?;
         let (candidate, exact_literal) = (middle.range, middle.exact_literal);
-        let mut literal_range = exact_literal.then(|| candidate.clone());
-        let assumed_echo = !echo_proven && tx_boundary_echo_eligible
-            && raw_command_starts_complete_line(raw, self.command)
-            && strip_assumed_tx_echo_text(cleaned.clone(), self.command, true).1;
-        // 候選仍用來分類，但若字面落在可剝除的 echo 內，不可先裁壞該 echo。
-        if assumed_echo && literal_range.as_ref().is_some_and(|range| {
-            range.start < self.command.chars().count()
-        }) {
-            literal_range = None;
-        }
-        let mut body: String = chars.iter().enumerate().filter_map(|(i, ch)| {
-            (i >= output_start && !literal_range.as_ref().is_some_and(|r| r.contains(&i))).then_some(*ch)
-        }).collect();
-        body = body.trim_matches('\n').to_string();
-        if echo_proven { body = strip_repeated_echo_compat(&body, self.command); }
-        else if assumed_echo {
-            body = strip_assumed_tx_echo_text(body, self.command, true).0;
-        }
+        let (stdout, cut, assumed_echo) = self.stdout_without_range(
+            raw, &cleaned, output_start, exact_literal.then(|| candidate.clone()), tx_boundary_echo_eligible,
+        );
         Some(IntermediateCandidate {
-            stdout: body,
+            stdout,
             candidate,
-            cut: literal_range,
+            cut,
             exact_literal,
             tx_boundary_echo_assumed: assumed_echo,
         })
+    }
+
+    /// 可證明行首的命令 echo 之後第一個字元；echo 不存在或行首不可證明時為 `None`。
+    fn proven_output_start(
+        &self,
+        raw: &str,
+        cleaned: &str,
+        source_ranges: &[Range<usize>],
+        line_prefix_before_from: Option<&str>,
+    ) -> Option<usize> {
+        let wraps = WrapEvidence::from_raw(raw, cleaned, source_ranges);
+        let echo = find_command_echo(cleaned, self.command, self.prompt, &wraps,
+            &mut EchoSearchMetrics::default())?;
+        let proven = echo.line_start > 0
+            || line_prefix_before_from.is_some_and(|prefix| {
+                let combined = format!("{prefix}{raw}");
+                let (text, ranges) = clean_text_with_source_ranges(&combined);
+                let wraps = WrapEvidence::from_raw(&combined, &text, &ranges);
+                find_command_echo(&text, self.command, self.prompt, &wraps,
+                    &mut EchoSearchMetrics::default()).is_some_and(|e| e.line_start == 0)
+            });
+        proven.then_some(echo.after_line)
+    }
+
+    /// 剝除命令 echo、移除 `cut` 之後的 stdout，其餘已到達內容全部保留；
+    /// 另回傳實際移除的範圍與是否採用 TX 邊界 echo 假設。
+    fn stdout_without_range(
+        &self,
+        raw: &str,
+        cleaned: &str,
+        output_start: Option<usize>,
+        mut cut: Option<Range<usize>>,
+        tx_boundary_echo_eligible: bool,
+    ) -> (String, Option<Range<usize>>, bool) {
+        let assumed_echo = output_start.is_none() && tx_boundary_echo_eligible
+            && raw_command_starts_complete_line(raw, self.command)
+            && strip_assumed_tx_echo_text(cleaned.to_string(), self.command, true).1;
+        // 候選仍用來分類，但若字面落在可剝除的 echo 內，不可先裁壞該 echo。
+        if assumed_echo && cut.as_ref().is_some_and(|range| {
+            range.start < self.command.chars().count()
+        }) {
+            cut = None;
+        }
+        let from = output_start.unwrap_or(0);
+        let body: String = cleaned.chars().enumerate().filter_map(|(i, ch)| {
+            (i >= from && !cut.as_ref().is_some_and(|r| r.contains(&i))).then_some(ch)
+        }).collect();
+        let mut body = body.trim_matches('\n').to_string();
+        if output_start.is_some() { body = strip_repeated_echo_compat(&body, self.command); }
+        else if assumed_echo {
+            body = strip_assumed_tx_echo_text(body, self.command, true).0;
+        }
+        (body, cut, assumed_echo)
+    }
+
+    /// C-1a：期限快照自己認不出候選時，確認先前判定的候選是否還在，並依其位置裁切 stdout（保留其後已到達的內容）。
+    ///
+    /// `raw_at_candidate` 是同一快照的前段文字，`decision` 是對它的判定。候選的字面在目前快照的同一位置仍然存在，
+    /// 而且所在行不是命令 echo，才算還在；否則回 `None`（候選已被推翻）。
+    pub(crate) fn stdout_with_surviving_candidate(
+        &self,
+        raw: &str,
+        raw_at_candidate: &str,
+        decision: &CompletionDecision,
+        line_prefix_before_from: Option<&str>,
+        tx_boundary_echo_eligible: bool,
+    ) -> Option<String> {
+        let (cleaned, source_ranges) = clean_text_with_source_ranges(raw);
+        let candidate = decision.candidate_start..decision.candidate_end;
+        if char_slice(&cleaned, candidate.clone())
+            != char_slice(&clean_text(raw_at_candidate), candidate.clone())
+        {
+            return None;
+        }
+        let output_start = self.proven_output_start(raw, &cleaned, &source_ranges, line_prefix_before_from);
+        let echo_end = output_start.unwrap_or_else(|| {
+            let assumed = tx_boundary_echo_eligible && raw_command_starts_complete_line(raw, self.command);
+            if assumed { self.command.chars().count() } else { 0 }
+        });
+        if candidate.start < echo_end {
+            return None;
+        }
+        let cut = decision.cut_start.map(|start| start..candidate.end);
+        Some(self.stdout_without_range(raw, &cleaned, output_start, cut, tx_boundary_echo_eligible).0)
     }
 
     /// 已結束的文字箭頭雖符合 regex，仍不得完成；期限時須保留輸出並禁止救援。
@@ -1865,6 +1955,460 @@ pub(crate) fn classify_prompt_candidates(input: &PromptClassifierInput<'_>) -> P
     }
 }
 
+/// `clean_text` 控制序列的解析進度；序列完成之前，已收到的部分仍是可見文字。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscapeProgress {
+    None,
+    /// 前一個字元是 ESC（在 `text` 中的起點）。
+    Escape(usize),
+    /// `ESC [` 之後的參數（序列在 `text` 中的起點）。
+    Csi(usize),
+}
+
+/// 尚未以 BEL 結束的 OSC（`ESC ]`）。結束時（BEL 或 `ESC \`）自起點以後全部消失，期間被退格刪掉的
+/// 起點之前的字元也要復原。
+struct OpenOsc {
+    start: usize,
+    /// 起點之前被期間的退格刪掉的字元，由後往前。
+    erased: Vec<char>,
+}
+
+/// 逐字元增量版的 [`clean_text`]：任何時刻的 `text` 都等於對目前為止全部原文做 `clean_text`。
+struct IncrementalCleaner {
+    text: String,
+    escape: EscapeProgress,
+    osc: Option<OpenOsc>,
+}
+
+impl IncrementalCleaner {
+    fn new() -> Self {
+        Self { text: String::new(), escape: EscapeProgress::None, osc: None }
+    }
+
+    /// 丟棄前 `cut` 個位元組；起點已被丟棄的控制序列不再追蹤。
+    fn discard_front(&mut self, cut: usize) {
+        self.text.drain(..cut);
+        self.escape = match self.escape {
+            EscapeProgress::Escape(start) if start >= cut => EscapeProgress::Escape(start - cut),
+            EscapeProgress::Csi(start) if start >= cut => EscapeProgress::Csi(start - cut),
+            _ => EscapeProgress::None,
+        };
+        self.osc = self.osc.take().filter(|osc| osc.start >= cut).map(|osc| OpenOsc {
+            start: osc.start - cut,
+            erased: osc.erased,
+        });
+    }
+
+    /// 吃進一個字元；回傳文字最短曾縮到的長度（沒有刪除時為推入前的長度）。
+    fn push(&mut self, ch: char) -> usize {
+        // `clean_text` 先移除 CR 才解析控制序列。
+        if ch == '\r' {
+            return self.text.len();
+        }
+        let before = self.text.len();
+        let escape = std::mem::replace(&mut self.escape, EscapeProgress::None);
+        if let Some(osc) = self.osc.as_ref() {
+            let terminated = ch == '\u{07}' || (ch == '\\' && matches!(escape, EscapeProgress::Escape(_)));
+            if terminated {
+                self.text.truncate(osc.start);
+                let kept = self.text.len();
+                // `ESC \` 可能不是最後一個，起點續留；BEL 則就此結束。
+                let osc = self.osc.as_mut().expect("上面已確認");
+                while let Some(erased) = osc.erased.pop() {
+                    self.text.push(erased);
+                }
+                osc.start = self.text.len();
+                if ch == '\u{07}' {
+                    self.osc = None;
+                }
+                return kept;
+            }
+        }
+        match (escape, ch) {
+            (_, '\u{1b}') => {
+                self.escape = EscapeProgress::Escape(before);
+                self.text.push(ch);
+            }
+            (EscapeProgress::Escape(start), '[') => {
+                self.escape = EscapeProgress::Csi(start);
+                self.text.push(ch);
+            }
+            (EscapeProgress::Csi(start), '0'..='9' | ';' | '?') => {
+                self.escape = EscapeProgress::Csi(start);
+                self.text.push(ch);
+            }
+            (EscapeProgress::Csi(start), ch) if ch.is_ascii_alphabetic() => {
+                self.text.truncate(start);
+                return start;
+            }
+            (EscapeProgress::Escape(start), ']') => {
+                if self.osc.is_none() {
+                    self.osc = Some(OpenOsc { start, erased: Vec::new() });
+                }
+                self.text.push(ch);
+            }
+            (_, '\u{08}' | '\u{7f}') => {
+                let popped = self.text.pop();
+                if let (Some(osc), Some(popped)) = (self.osc.as_mut(), popped) {
+                    if self.text.len() < osc.start {
+                        osc.erased.push(popped);
+                        osc.start = self.text.len();
+                    }
+                }
+            }
+            (_, '\u{07}') => {}
+            (_, ch) => self.text.push(ch),
+        }
+        before.min(self.text.len())
+    }
+}
+
+/// 逐批篩選「這一批發布後可能第一次出現合格候選」（BC-30 的 t_c）。
+///
+/// 對整個視窗做完成判定的成本與視窗大小成正比，不能每批都做。本篩選器依發布順序吃進每一批的原文，只回答
+/// 必要條件：回 `false` 的批次一定不合格，回 `true` 者才需要對整個視窗判定（被否決時呼叫 [`deny`](Self::deny)）。
+/// 必要條件與 [`classify_prompt_candidates`]、echo 互證逐項對應：
+/// - 尾端候選只看清理後的最後一行，而且只有四種：以已知字面結尾；整行等於與命令 echo 互證的字面；整行沒有英數
+///   字元（純符號 prompt）；以 `#`、`$`、`>`、`%` 加可選空白結尾且 regex 有比對。都不符合就不必碰整行。
+/// - 中間候選只在清理後文字以換行結尾時成立，而且取決於各完整行自己的內容；整個視窗否決過的行之後不會再成立
+///   （命令 echo 之後的起點只會往後移），除非退格或控制序列改動了較早的行。
+///
+/// 成本隨資料量線性成長：清理逐字元進行；每個完整行只檢查一次；尾行短時直接搜尋，長時以可延續的比對狀態
+/// （[`LineMatcher`]）逐字元推進，不重跑整行。例外是含 lookaround、反向參照或 `\b` 的自訂 regex 遇上長尾行，
+/// 只能每次重跑，由呼叫端以 [`work`](Self::work) 設上限。
+pub(crate) struct CandidateScreen<'a> {
+    command: &'a str,
+    prompt: &'a PyRegex,
+    cleaner: IncrementalCleaner,
+    /// 尾行在清理後文字中的起點，與最後一個非空白字元之後的位置。
+    tail_start: usize,
+    ink_end: usize,
+    /// 在此之前的完整行已確認不是中間候選、已看過是否為命令 echo。
+    checked: usize,
+    learned: usize,
+    /// 逐行看來是候選、卻被整個視窗否決的最早一行（例如在命令 echo 之前）；echo 行若之後被退格改掉，要重新判定。
+    denied: Option<usize>,
+    /// 尾行最後一個英數字元之後的位置。
+    alnum_end: usize,
+    /// 出現過終端折行，命令 echo 可能被拆開。
+    wrapped: bool,
+    previous_raw: char,
+    /// 可與命令 echo 互證的 prompt 字面，依位元組長度分組。
+    literals: HashMap<usize, Vec<String>>,
+    /// 第一行接在 TX 邊界前同一行的內容之後；第一個換行之前以合併後的文字找命令 echo。
+    first_line: Option<IncrementalCleaner>,
+    /// 退格或控制序列改動過較早的行，已學到的字面不再可靠。
+    rewritten: bool,
+    /// 長尾行的可延續比對：未建立、不支援，或可用。
+    matcher: LongTailMatcher,
+    /// 累計工作量：清理與檢查過的字元數，加上可延續比對拜訪過的狀態數。
+    work: u64,
+}
+
+/// 尾行超過這個長度才改用可延續比對；較短時直接搜尋的成本本來就有界。
+const LONG_TAIL_BYTES: usize = if cfg!(test) { 32 } else { 256 };
+
+enum LongTailMatcher {
+    Unbuilt,
+    Unsupported,
+    Ready(Box<LineMatcher>),
+}
+
+/// 清理後文字至少保留的位元組數：一定涵蓋整個 RX 視窗（每字元最多 4 bytes）；累積到兩倍時丟棄較早的內容。
+const SCREEN_KEEP_BYTES: usize = 4 * crate::resources::RX_WINDOW_MAX_CHARS;
+
+impl<'a> CandidateScreen<'a> {
+    /// 由命令 TX 邊界開始；`line_prefix_before_from` 為邊界前同一行已印出的內容。
+    pub(crate) fn new(command: &'a str, prompt: &'a PyRegex, line_prefix_before_from: Option<&str>) -> Self {
+        let mut screen = Self {
+            command,
+            prompt,
+            cleaner: IncrementalCleaner::new(),
+            tail_start: 0,
+            ink_end: 0,
+            checked: 0,
+            learned: 0,
+            denied: None,
+            alnum_end: 0,
+            wrapped: false,
+            previous_raw: '\n',
+            literals: HashMap::new(),
+            first_line: None,
+            rewritten: false,
+            matcher: LongTailMatcher::Unbuilt,
+            work: 0,
+        };
+        if let Some(prefix) = line_prefix_before_from {
+            let mut first_line = IncrementalCleaner::new();
+            for ch in prefix.chars() {
+                first_line.push(ch);
+            }
+            screen.first_line = Some(first_line);
+        }
+        screen
+    }
+
+    /// 前面的批次已被 RX 視窗裁掉、接不上：重新開始；已學到的字面保留。
+    pub(crate) fn restart(&mut self) {
+        self.cleaner = IncrementalCleaner::new();
+        (self.tail_start, self.ink_end, self.checked, self.learned) = (0, 0, 0, 0);
+        self.alnum_end = 0;
+        self.denied = None;
+        self.first_line = None;
+        self.rewritten = true;
+        self.restart_matcher();
+        self.previous_raw = '\n';
+    }
+
+    /// 到目前為止的累計工作量。
+    pub(crate) fn work(&self) -> u64 {
+        self.work
+    }
+
+    /// human 或 profile 狀態改變：先前被否決的完整行可能不再受否決，下次停在完整行時重新判定。
+    pub(crate) fn recheck_denied(&mut self) {
+        if let Some(denied) = self.denied.take() {
+            self.checked = self.checked.min(denied);
+        }
+    }
+
+    fn restart_matcher(&mut self) {
+        if let LongTailMatcher::Ready(matcher) = &mut self.matcher {
+            matcher.reset();
+        }
+    }
+
+    /// 整個視窗的判定否決了目前這一批。停在完整行時，到此為止的完整行都不是候選；停在半行時中間候選
+    /// 根本沒有被判定，較早的完整行要留到下次停在完整行時再看。
+    pub(crate) fn deny(&mut self) {
+        if self.cleaner.text.len() == self.tail_start && self.checked < self.tail_start {
+            self.denied = Some(self.denied.map_or(self.checked, |denied| denied.min(self.checked)));
+            self.checked = self.tail_start;
+        }
+    }
+
+    /// 只吃進一批原文，不判斷（t_c 已有時）。
+    pub(crate) fn absorb(&mut self, text: &str) {
+        self.discard_old_lines();
+        for ch in text.chars() {
+            self.work += 1;
+            self.wrapped |= ch == '\r' && matches!(self.previous_raw, '\r' | ' ');
+            self.previous_raw = ch;
+            if let Some(first_line) = self.first_line.as_mut() {
+                first_line.push(ch);
+                if ch == '\n' {
+                    let line = self.first_line.take().map(|cleaner| cleaner.text).unwrap_or_default();
+                    let line = line.trim_end_matches('\n');
+                    self.learn_echo_line(line.rsplit('\n').next().unwrap_or(line).to_string());
+                } else if first_line.text.len() > SCREEN_KEEP_BYTES {
+                    self.first_line = None;
+                }
+            }
+            let shortest = self.cleaner.push(ch);
+            self.follow_text(shortest);
+        }
+    }
+
+    /// 吃進一批原文，回傳這批之後是否可能有合格候選。
+    pub(crate) fn push(&mut self, text: &str, evidence: Option<&str>) -> bool {
+        self.absorb(text);
+        if self.cleaner.text.len() == self.tail_start {
+            return self.complete_line_may_be_candidate(evidence);
+        }
+        if self.ink_end <= self.tail_start {
+            return false;
+        }
+        self.learn_echo_lines();
+        self.tail_may_complete(evidence)
+    }
+
+    /// 清理後文字改變後更新各個位置；`shortest` 為期間最短的長度。
+    fn follow_text(&mut self, shortest: usize) {
+        let text = &self.cleaner.text;
+        let crossed = shortest < self.tail_start;
+        if crossed {
+            // 控制序列或退格刪過行首：較早的行重新成為尾行，其內容可能不同，須重新檢查。
+            self.tail_start = text.rfind('\n').map_or(0, |at| at + 1);
+            let intact = text[..shortest].rfind('\n').map_or(0, |at| at + 1);
+            self.checked = self.checked.min(intact).min(self.denied.take().unwrap_or(usize::MAX));
+            self.learned = self.learned.min(intact);
+            self.rewritten = true;
+        }
+        if shortest < self.ink_end {
+            self.ink_end = text[..shortest].trim_end_matches([' ', '\t']).len();
+        }
+        if shortest < self.alnum_end {
+            self.alnum_end = alphanumeric_end(&text[..shortest]);
+        }
+        let grown = &text[shortest..];
+        let ink = grown.trim_end_matches([' ', '\t']).len();
+        if ink > 0 {
+            self.ink_end = shortest + ink;
+        }
+        let alnum = alphanumeric_end(grown);
+        if alnum > 0 {
+            self.alnum_end = shortest + alnum;
+        }
+        let new_line = text.len() > shortest && text.ends_with('\n');
+        if new_line {
+            self.tail_start = text.len();
+        }
+        let rewound = match &self.matcher {
+            LongTailMatcher::Ready(matcher) => shortest < self.tail_start + matcher.position(),
+            _ => false,
+        };
+        if crossed || new_line || rewound {
+            self.restart_matcher();
+        }
+    }
+
+    /// 丟棄 RX 視窗早已裁掉的較早內容，避免長時間輸出時無限累積。
+    fn discard_old_lines(&mut self) {
+        let text = &self.cleaner.text;
+        if text.len() <= 2 * SCREEN_KEEP_BYTES {
+            return;
+        }
+        let mut limit = text.len() - SCREEN_KEEP_BYTES;
+        while !text.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let cut = text[..limit].rfind('\n').map_or(limit, |at| at + 1);
+        self.cleaner.discard_front(cut);
+        if cut > self.tail_start {
+            self.restart_matcher();
+        }
+        for position in
+            [&mut self.tail_start, &mut self.ink_end, &mut self.alnum_end, &mut self.checked, &mut self.learned]
+        {
+            *position = position.saturating_sub(cut);
+        }
+        self.denied = self.denied.filter(|denied| *denied >= cut).map(|denied| denied - cut);
+    }
+
+    /// 尚未檢查的完整行中是否有中間候選；已確認不是的行不再重看。
+    fn complete_line_may_be_candidate(&mut self, evidence: Option<&str>) -> bool {
+        while self.checked < self.tail_start {
+            let rest = &self.cleaner.text[self.checked..self.tail_start];
+            let line = rest.split('\n').next().unwrap_or(rest);
+            self.work += line.len() as u64;
+            if line_has_middle_candidate(line, self.prompt, evidence) {
+                return true;
+            }
+            self.checked += line.len() + 1;
+        }
+        false
+    }
+
+    fn learn_echo_lines(&mut self) {
+        while self.learned < self.tail_start {
+            let rest = &self.cleaner.text[self.learned..self.tail_start];
+            let line = rest.split('\n').next().unwrap_or(rest).to_string();
+            self.learned += line.len() + 1;
+            self.learn_echo_line(line);
+        }
+    }
+
+    /// 命令 echo 行：命令之前的內容若是完整符合 regex 的 prompt，之後重現同一字面即可互證。
+    /// 命令折行或本身跨行時，起點所在行只含命令的前半，逐一試所有可能的切法。
+    fn learn_echo_line(&mut self, line: String) {
+        self.work += line.len() as u64;
+        let command = self.command;
+        let first = command.split('\n').next().unwrap_or(command);
+        let mut prefixes: Vec<&str> = Vec::new();
+        for echoed in [command, first] {
+            prefixes.extend(line.strip_suffix(echoed));
+            if self.wrapped {
+                let cuts = echoed.char_indices().map(|(at, _)| at).chain([echoed.len()]).filter(|at| *at > 0);
+                for at in cuts {
+                    let (head, tail) = echoed.split_at(at);
+                    prefixes.extend(line.strip_suffix(head));
+                    prefixes.extend(
+                        line.strip_suffix(tail)
+                            .and_then(|rest| rest.strip_suffix(' '))
+                            .and_then(|rest| rest.strip_suffix(head)),
+                    );
+                }
+            }
+        }
+        for literal in prefixes {
+            let known = self.literals.entry(literal.len()).or_default();
+            if known.iter().all(|known| known != literal)
+                && validate_echo_prompt_prefix(literal.to_string(), self.prompt).is_some()
+            {
+                known.push(literal.to_string());
+            }
+        }
+    }
+
+    /// 尾行可能構成尾端候選。
+    fn tail_may_complete(&mut self, evidence: Option<&str>) -> bool {
+        let tail = &self.cleaner.text[self.tail_start..];
+        if evidence.is_some_and(|literal| !literal.is_empty() && tail.ends_with(literal))
+            || self.literals.get(&tail.len()).is_some_and(|known| known.iter().any(|literal| literal == tail))
+        {
+            return true;
+        }
+        let ink = &self.cleaner.text[self.tail_start..self.ink_end];
+        let symbols_only = self.alnum_end <= self.tail_start;
+        // `=>` 結尾只有整行恰為 `=>` 時才算（見 `prefix_prompt_is_complete`）。
+        let prompt_ending = ink.ends_with(['#', '$', '>', '%']) && (ink == "=>" || !ink.ends_with("=>"));
+        if !symbols_only && !prompt_ending && !self.rewritten {
+            return false;
+        }
+        if tail.len() > LONG_TAIL_BYTES {
+            if matches!(self.matcher, LongTailMatcher::Unbuilt) {
+                self.matcher = self
+                    .prompt
+                    .line_matcher()
+                    .map_or(LongTailMatcher::Unsupported, |matcher| LongTailMatcher::Ready(Box::new(matcher)));
+            }
+            if let LongTailMatcher::Ready(matcher) = &mut self.matcher {
+                let before = matcher.work();
+                let found = matcher.extend(tail);
+                self.work += matcher.work() - before;
+                if !(prompt_ending && found.any || found.at_end) {
+                    return false;
+                }
+            }
+        }
+        self.work += tail.len() as u64;
+        let Some(matched) = self.prompt.search(tail) else {
+            return false;
+        };
+        let ends_here = matched.end == tail.chars().count();
+        (prompt_ending && matched.end > matched.start)
+            || (symbols_only && ends_here)
+            || (self.rewritten && matched.start == 0 && ends_here)
+    }
+}
+
+/// 最後一個英數字元之後的位置；沒有時為 0。
+fn alphanumeric_end(text: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_alphanumeric())
+        .map_or(0, |(at, ch)| at + ch.len_utf8())
+}
+
+/// 單一完整行（清理後、不含換行）是否為中間候選；與 [`classify_prompt_candidates`] 的逐行判斷相同。
+fn line_has_middle_candidate(line: &str, prompt: &PyRegex, evidence: Option<&str>) -> bool {
+    if evidence.is_some_and(|literal| !literal.is_empty() && line.contains(literal)) {
+        return true;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let split = prompt_symbol_split(&chars);
+    std::iter::once(chars.len()).chain(split).any(|end| {
+        let fragment: String = chars[..end].iter().collect();
+        prompt.search(&fragment).is_some_and(|matched| {
+            matched.end > matched.start
+                && prefix_prompt_is_complete(
+                    &fragment,
+                    &RegexTailPromptPrefix { line: 0..end, matched: matched.start..matched.end },
+                )
+        })
+    })
+}
+
 /// issue 364（BC-27）／G-11：以批 0 prompt 候選分類器判斷單一 RX 片段是否為 prompt 候選。
 ///
 /// `raw_line` 以換行結尾時視為完整行，只採中間候選（prompt 後同一行黏著 log，或整行即 prompt）；
@@ -2965,5 +3509,287 @@ mod tests {
         assert!(c.middle.is_none());
         assert!(!c.arrow_line_vetoed);
         assert!(!c.tail.prompt_like);
+    }
+
+    /// 固定種子的 xorshift，讓隨機列可重現。
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+    }
+
+    /// 與 `run_command` 的完成判定相同：先尾端、再中間候選。
+    fn eligible(
+        evaluator: &CompletionEvaluator<'_>,
+        raw: &str,
+        human: CompletionHumanContext,
+        evidence: Option<&str>,
+        prefix: Option<&str>,
+        tx_boundary_echo_eligible: bool,
+    ) -> bool {
+        let (evaluation, _) = evaluator.evaluate_snapshot_with_tx_boundary_assumption(
+            raw, human, false, evidence, false, prefix, true, tx_boundary_echo_eligible,
+        );
+        matches!(evaluation, Evaluation::Complete { .. } | Evaluation::Partial { .. })
+            || evaluator
+                .intermediate_candidate(raw, human, false, evidence, prefix, tx_boundary_echo_eligible)
+                .is_some()
+    }
+
+    /// BC-30：逐批篩選不得漏掉任何合格批次。以隨機切割的輸出（prompt、命令 echo 與折行、控制序列、退格、OSC、
+    /// CRLF 拆批、`=>`、多種 regex 與字面來源）逐批對照「每批都對整個視窗判定」的結果；中途也模擬 t_c 作廢後重新起算。
+    fn screen_matches_full_evaluation(seed: u64, cases: usize) -> (usize, usize) {
+        const COMMAND: &str = "xmldump 2>/dev/null";
+        const TOKENS: &[&str] = &[
+            "root@t:/# ", "root@t:/tmp# ", "root@prplOS:/# ", "root@prplOS", "login", "~ # ", "=> ", "> ", "CMD>",
+            "xmldump 2>/dev/null", "xmldump 2>", "/dev/null", "xmldump \r2>/dev/null", "xmldump 2>/de\r\r\nv/null",
+            "\r\n", "\r\n", "\r\n", "\n", "\r", " ", "\t", "#", "$", "%", ">", "=", "x", "7", "é", "KDBG:tick:1",
+            "Path => 0", "<a>", "# note", "\u{08}", "\u{7f}", "\u{07}", "\u{1b}[0m", "\u{1b}[", "31", "m", "\u{1b}",
+            "\u{1b}]0;title\u{07}", "\u{1b}]0;t\u{1b}\\", "\u{1b}]", "\u{1b}\\",
+        ];
+        // 不換行的長尾：各種結尾字元、不換行重畫的進度列、長空白。
+        let long_tails: Vec<String> = [
+            ".", "#", ">", "-", " ", "a#", "# ", "x > ", "\r 10%", "KDBG:tick:1 ", "root@prplOS ", "é#", "=> ",
+        ]
+        .iter()
+        .map(|unit| unit.chars().cycle().take(120).collect())
+        .collect();
+        let regexes: Vec<PyRegex> = [
+            r"(?m)^root@t:.*# ", r".*[$#] $", r"(?m)[>#]\s*$", r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", r"(?m)^~ # ",
+            r"root@prplOS", r"(?mi)^(=>|cmd>) $", r"(?m)^login$",
+        ]
+        .iter()
+        .map(|pattern| compile(pattern, PyFlags(0)).expect("測試 regex"))
+        .collect();
+        let mut dice = Dice(seed);
+        let (mut found, mut skipped) = (0, 0);
+        for case in 0..cases {
+            let regex = &regexes[dice.next(regexes.len())];
+            let command = if dice.next(8) == 0 { "x" } else { COMMAND };
+            let evidence = [None, Some("root@t:/# "), Some("root@prplOS"), Some("~ # ")][dice.next(4)];
+            let prefix = [None, Some("root@t:/# "), Some("root@prplOS"), Some("login"), Some("\u{1b}[1m=> ")][dice.next(5)];
+            let human = [
+                CompletionHumanContext::new(false, 0, false),
+                CompletionHumanContext::new(false, 0, false),
+                CompletionHumanContext::new(true, 0, false),
+            ][dice.next(3)];
+            let assumed = dice.next(2) == 0;
+            let mut raw = String::new();
+            for _ in 0..=dice.next(16) {
+                raw.push_str(TOKENS[dice.next(TOKENS.len())]);
+                if dice.next(150) == 0 {
+                    raw.push_str(&long_tails[dice.next(long_tails.len())]);
+                }
+            }
+            let chars: Vec<char> = raw.chars().collect();
+            let evaluator = CompletionEvaluator::new(command, regex);
+            let mut screen = CandidateScreen::new(command, regex, prefix);
+            let (mut seen, mut end) = (String::new(), 0);
+            let mut candidate = false;
+            while end < chars.len() {
+                let longest = [2, 12][dice.next(2)];
+                let size = 1 + dice.next(longest);
+                let batch: String = chars[end..chars.len().min(end + size)].iter().collect();
+                // t_c 已存在、靜置滿過且停在沒有候選的完整行：作廢後重新起算（C-2a）。
+                if candidate
+                    && dice.next(3) == 0
+                    && clean_text(&seen).ends_with('\n')
+                    && !eligible(&evaluator, &seen, human, evidence, prefix, assumed)
+                {
+                    candidate = false;
+                    screen.deny();
+                }
+                end += batch.chars().count();
+                seen.push_str(&batch);
+                let possible = screen.push(&batch, evidence);
+                if candidate {
+                    continue;
+                }
+                if eligible(&evaluator, &seen, human, evidence, prefix, assumed) {
+                    assert!(
+                        possible,
+                        "第 {case} 例漏掉合格批次：command={command:?} evidence={evidence:?} prefix={prefix:?} \
+                         batch={batch:?} seen={seen:?}"
+                    );
+                    candidate = true;
+                    found += 1;
+                } else if possible {
+                    screen.deny();
+                } else {
+                    skipped += 1;
+                }
+            }
+        }
+        (found, skipped)
+    }
+
+    /// 增量清理在每個字元之後都與整段 `clean_text` 相同。
+    #[test]
+    fn i363_incremental_cleaner_equals_clean_text() {
+        const TOKENS: &[&str] = &[
+            "a", "7", ";", "?", " ", "é", "\n", "\r", "\r\n", "\u{08}", "\u{08}\u{08}\u{08}", "\u{7f}", "\u{07}", "\u{1b}",
+            "[", "]", "\\", "m", "\u{1b}[31m", "\u{1b}[", "\u{1b}]", "\u{1b}]0;t\u{07}", "\u{1b}]0;t\u{1b}\\", "\u{1b}\\",
+        ];
+        let mut dice = Dice(0x1234_5678_9abc_def1);
+        for case in 0..40_000 {
+            let mut cleaner = IncrementalCleaner::new();
+            let mut raw = String::new();
+            for _ in 0..=dice.next(14) {
+                for ch in TOKENS[dice.next(TOKENS.len())].chars() {
+                    raw.push(ch);
+                    let before = cleaner.text.clone();
+                    let shortest = cleaner.push(ch);
+                    assert_eq!(cleaner.text, clean_text(&raw), "第 {case} 例：{raw:?}");
+                    assert!(
+                        shortest <= before.len() && cleaner.text[..shortest] == before[..shortest],
+                        "回報的長度之前必須沒有改變：{raw:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i363_candidate_screen_never_misses_an_eligible_batch() {
+        let (found, skipped) = screen_matches_full_evaluation(0x9e37_79b9_7f4a_7c15, 8_000);
+        assert!(found > 1_000, "隨機列必須涵蓋足夠多的合格批次：{found}");
+        assert!(skipped > 5_000, "篩選必須真的省下整個視窗的判定：{skipped}");
+    }
+
+    /// 半行批次被否決，不得連帶把前面還沒判定過的完整行當成已否決。
+    #[test]
+    fn i363_candidate_screen_midline_denial_keeps_earlier_lines() {
+        let regex = compile(r"(?m)[>#]\s*$", PyFlags(0)).expect("測試 regex");
+        let mut screen = CandidateScreen::new("cat log", &regex, None);
+        // prompt 行與下一行的前半同一批到達：這一批停在半行，尾行又像 prompt。
+        assert!(screen.push("root@t:/# KDBG\r\n=> x >", None));
+        screen.deny();
+        assert!(screen.push("y\r\n", None), "補完整行後，前一行的 prompt 仍是候選");
+    }
+
+    /// 被否決的完整行，在 human 或 profile 狀態改變後要重新判定；沒有改變時不再重看。
+    #[test]
+    fn i363_candidate_screen_rechecks_denied_lines_after_gate_change() {
+        let regex = compile(r"(?m)^root@t:.*# ", PyFlags(0)).expect("測試 regex");
+        let mut screen = CandidateScreen::new("cat log", &regex, None);
+        assert!(screen.push("root@t:/# KDBG:1\r\n", None));
+        screen.deny();
+        assert!(!screen.push("KDBG:2\r\n", None));
+        assert!(!screen.push("KDBG:", None));
+        screen.recheck_denied();
+        assert!(!screen.push("3", None), "停在半行時不判定中間候選");
+        assert!(screen.push("\r\n", None));
+    }
+
+    /// 長時間輸出時保留的文字有上限，而且丟棄之後仍認得新的候選。
+    #[test]
+    fn i363_candidate_screen_memory_is_bounded() {
+        let regex = compile(r"(?m)^root@t:.*# ", PyFlags(0)).expect("測試 regex");
+        let mut screen = CandidateScreen::new("cat log", &regex, None);
+        let chunk = "KDBG:0123456789 abcdefghijklmnopqrstuvwxyz\r\n".repeat(1_000);
+        for _ in 0..80 {
+            assert!(!screen.push(&chunk, None));
+            assert!(screen.cleaner.text.len() <= 2 * SCREEN_KEEP_BYTES + chunk.len());
+        }
+        assert!(screen.push("root@t:/# ", None));
+    }
+
+    /// 每批 1 個字元餵完 `output`；回傳（判為可能合格的批數, 篩選工作量）。每次可能合格都當成被否決。
+    fn screen_single_characters(pattern: &str, prefix: &str, output: &str) -> (usize, u64) {
+        const LITERAL: &str = "root@t:/# ";
+        let regex = compile(pattern, PyFlags(0)).expect("測試 regex");
+        let mut screen = CandidateScreen::new("cat log", &regex, Some(LITERAL));
+        let mut possible = 0;
+        if !prefix.is_empty() && screen.push(prefix, Some(LITERAL)) {
+            possible += 1;
+            screen.deny();
+        }
+        let mut buffer = [0_u8; 4];
+        for ch in output.chars() {
+            if screen.push(ch.encode_utf8(&mut buffer), Some(LITERAL)) {
+                possible += 1;
+                screen.deny();
+            }
+        }
+        (possible, screen.work())
+    }
+
+    /// 篩選成本隨資料量線性成長：四倍的輸出最多約四倍的工作量，與有沒有換行無關。
+    /// 每批 1 個字元；只數工作量，不看牆鐘。
+    #[test]
+    fn i363_candidate_screen_work_is_linear() {
+        const RI: &str = r"(?m)^root@t:.*# ";
+        const OP3: &str = r".*[$#] $";
+        const BRCM: &str = r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$";
+        // (說明, regex, 先到的內容, 重複的輸出, 每字元工作量上限)
+        let rows = [
+            ("一般 log", OP3, "", "[  123.456789] wlan0: rx=1234, tx=5678 (rssi -40) <ok> 50%\r\n", 8),
+            ("已命中 prompt 前綴的不換行長尾", RI, "root@t:", ".", 2),
+            ("整行都是 prompt 符號", RI, "", "#", 40),
+            ("整行都是 prompt 符號", OP3, "", "#", 40),
+            ("整行都是 prompt 符號", BRCM, "x", "#", 60),
+            ("不換行重畫的進度列", RI, "", "\r 10% [####      ]", 40),
+            ("長空白", OP3, "", " ", 2),
+        ];
+        for (what, pattern, prefix, unit, per_char) in rows {
+            let mut previous = None;
+            for size in [16 * 1024_usize, 64 * 1024] {
+                let output: String = unit.chars().cycle().take(size).collect();
+                let (_, work) = screen_single_characters(pattern, prefix, &output);
+                assert!(work <= (size * per_char) as u64, "{what}（{pattern}）：{size} 字元用了 {work}");
+                if let Some(previous) = previous.replace(work) {
+                    assert!(work <= previous * 5, "{what}（{pattern}）：四倍輸出，工作量 {previous} → {work}");
+                }
+            }
+        }
+    }
+
+    /// 守門：短行、已知字面、互證字面（含英數或冒號結尾的自訂 prompt）、長尾上的真 prompt 都認得。
+    #[test]
+    fn i363_candidate_screen_recognizes_short_lines_and_custom_literals() {
+        let dots = ".".repeat(4_000);
+        for (pattern, evidence, prefix, output, expected) in [
+            (r"(?m)^root@t:.*# ", None, None, "root@t:/# ".to_string(), true),
+            (r"(?m)^root@t:.*# ", None, None, "root@t:/etc".to_string(), false),
+            (r"(?mi)^(=>|cmd>) $", None, None, "=> ".to_string(), true),
+            (r"(?m)^~ # ", None, None, "~ # ".to_string(), true),
+            // 結尾不是 prompt 符號的自訂字面：已知字面，或與命令 echo 互證。
+            (r"(?m)^\[board\]:", Some("[board]:"), None, "X\r\n[board]:".to_string(), true),
+            (r"(?m)^\[board\]:", None, Some("[board]:"), "cat log\r\nX\r\n[board]:".to_string(), true),
+            (r"(?m)^\[board\]:", None, None, "\r\n[board]:cat log\r\nX\r\n[board]:".to_string(), true),
+            (r"(?m)^\[board\]:", None, None, "X\r\n[board]:".to_string(), false),
+            (r"(?m)^login$", None, None, "login".to_string(), false),
+            (r"(?m)^login$", None, Some("login"), "cat log\r\nlogin".to_string(), true),
+            // 第一行 echo 換行後又被退格改寫成完整命令：互證字面在邊界前的同一行內容裡。
+            (r"(?m)^login$", None, Some("login"), "cat lox\n\u{08}\u{08}g\nX\nlogin".to_string(), true),
+            // 純符號 prompt 不必以 `#`、`$`、`>`、`%` 結尾。
+            (r"(?m)^~: ", None, None, "cat log\r\nX\r\n~: ".to_string(), true),
+            (r"(?m)^~: ", None, None, "cat log\r\nX\r\n~- ".to_string(), false),
+            // 不換行的長尾之後才出現 prompt。
+            (r".*[$#] $", None, None, format!("{dots}# "), true),
+            (r"(?m)^root@t:.*# ", None, None, format!("root@t:{dots}# "), true),
+            (r"(?m)^root@t:.*# ", None, None, format!("{dots}root@t:/# "), false),
+            (r"(?m)^root@t:.*# ", Some("root@t:/# "), None, format!("{dots}root@t:/# "), true),
+        ] {
+            let regex = compile(pattern, PyFlags(0)).expect("測試 regex");
+            let mut screen = CandidateScreen::new("cat log", &regex, prefix);
+            let (mut buffer, mut last) = ([0_u8; 4], false);
+            for ch in output.chars() {
+                last = screen.push(ch.encode_utf8(&mut buffer), evidence);
+            }
+            let human = CompletionHumanContext::new(false, 0, false);
+            let evaluator = CompletionEvaluator::new("cat log", &regex);
+            let full = eligible(&evaluator, &output, human, evidence, prefix, true);
+            let ending: String = output.chars().skip(output.chars().count().saturating_sub(24)).collect();
+            assert_eq!(
+                (full, last), (expected, expected),
+                "（整個視窗判定, 篩選）：{pattern} evidence={evidence:?} prefix={prefix:?} 結尾={ending:?}"
+            );
+        }
     }
 }

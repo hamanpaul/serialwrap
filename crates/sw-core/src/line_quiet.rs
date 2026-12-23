@@ -1,6 +1,7 @@
-//! 一般 agent line 命令的靜置觀察時間。
+//! 一般 agent line 命令的靜置觀察時間 Q 與飢餓上限 C。
 //!
-//! 0.5.1 產品不啟用靜置（擁有者決定 2026-12-08）：公式與機制保留給 0.5.2，與人機仲裁閘門一起重新設計。
+//! 0.5.1 產品不啟用靜置（擁有者決定 2026-12-08）；0.5.2 起恢復公式 Q，並加上飢餓上限（BC-30，issue 363，OD-119）：
+//! console 持續印 log、間隔短於 Q 時，靜置永遠不滿，改在第一個合格候選出現後 C 照 Q=0 的分類採用。
 
 use sw_proto::config_types::UartProfile;
 use sw_proto::pyjson::PyInt;
@@ -18,19 +19,20 @@ pub fn quiet_ns(baud: u64, data_bits: u64, parity: bool, stop_bits: u64) -> u64 
     50_000_000_u64.saturating_add(serial_ns)
 }
 
-/// 0.5.1 產品的 line 靜置值（ns）：一律為 0（所有鮑率）＝不啟用靜置觀察期。
-///
-/// 擁有者 2026-12-08 決定「0.5.1 關掉靜置期」：公式 Q（115200 約 55.6 ms）在 console 持續印 log、間隔短於 Q 時，
-/// 會讓每筆 line 命令等滿期限並回 `PROMPT_TIMEOUT`＋partial。靜置與非同步 log 的處理移到 0.5.2，
-/// 公式（[`quiet_ns`]／[`quiet_ns_for_uart`]）與整套等待機制保留，測試以 override 注入公式值驗證。
-pub const PRODUCT_LINE_QUIET_NS_0_5_1: u64 = 0;
+/// 飢餓上限 C 的固定值（ns，OD-119 DEC-02 乙）；不可由 profile、CLI、RPC 或環境變數設定。
+const STARVATION_CAP_NS: u64 = 500_000_000;
 
-/// 產品實際採用的 line 靜置值：0.5.1 不啟用，與 UART 設定無關（保留給 0.5.2 重新決定）。
-pub(crate) fn product_quiet_ns_for_uart(_uart: &UartProfile) -> u64 {
-    PRODUCT_LINE_QUIET_NS_0_5_1
+/// 飢餓上限 C：固定 500 ms，且不小於 2Q（低鮑率時由 2Q 決定），否則上限會搶在靜置之前觸發。
+pub fn starvation_cap_ns(quiet_ns: u64) -> u64 {
+    STARVATION_CAP_NS.max(quiet_ns.saturating_mul(2))
 }
 
-/// 使用 session 已定案的 UART 資料以公式計算觀察時間（0.5.1 產品不採用；測試以 override 注入、0.5.2 重新啟用時使用）。
+/// 產品實際採用的 line 靜置值：0.5.2 起為公式值（0.5.1 為 0，不啟用）。
+pub(crate) fn product_quiet_ns_for_uart(uart: &UartProfile) -> u64 {
+    quiet_ns_for_uart(uart)
+}
+
+/// 使用 session 已定案的 UART 資料以公式計算觀察時間。
 pub fn quiet_ns_for_uart(uart: &UartProfile) -> u64 {
     fn number(value: &PyInt) -> Option<u64> {
         match value {
@@ -48,7 +50,7 @@ pub fn quiet_ns_for_uart(uart: &UartProfile) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{product_quiet_ns_for_uart, quiet_ns, quiet_ns_for_uart};
+    use super::{product_quiet_ns_for_uart, quiet_ns, quiet_ns_for_uart, starvation_cap_ns};
     use sw_proto::config_types::UartProfile;
     use sw_proto::pyjson::PyInt;
 
@@ -73,19 +75,37 @@ mod tests {
         assert_eq!(quiet_ns_for_uart(&uart), 50_000_000);
     }
 
-    /// 0.5.1 產品值：不論鮑率與框格式一律為 0；公式本身（上一個測試）不受影響。
+    /// 0.5.1 的產品值一律為 0；0.5.2 起（BC-30，issue 363，OD-119）產品值恢復為公式值。測試名稱沿用登記名。
     #[test]
     fn bc22_product_line_quiet_is_off_in_0_5_1() {
         let mut uart = UartProfile::default();
-        assert_eq!(product_quiet_ns_for_uart(&uart), 0);
+        assert_eq!(product_quiet_ns_for_uart(&uart), 55_555_555);
         for baud in [0, 1, 9_600, 38_400, 115_200, 921_600] {
             uart.baud = PyInt::Small(baud);
-            assert_eq!(product_quiet_ns_for_uart(&uart), 0, "baud={baud}");
-            assert_ne!(quiet_ns_for_uart(&uart), 0, "公式保留：baud={baud}");
+            let product = product_quiet_ns_for_uart(&uart);
+            assert_ne!(product, 0, "產品啟用靜置：baud={baud}");
+            assert_eq!(product, quiet_ns_for_uart(&uart), "產品值等於公式值：baud={baud}");
         }
+        uart.baud = PyInt::Small(9_600);
         uart.data_bits = PyInt::Small(7);
         uart.parity = "E".to_string();
         uart.stop_bits = PyInt::Small(2);
-        assert_eq!(product_quiet_ns_for_uart(&uart), 0);
+        assert_eq!(product_quiet_ns_for_uart(&uart), 123_333_333);
+    }
+
+    /// 飢餓上限：固定 500 ms，且不小於 2Q。
+    #[test]
+    fn i363_starvation_cap_is_500ms_and_at_least_two_q() {
+        for (quiet, cap) in [
+            (0, 500_000_000),
+            (55_555_555, 500_000_000),
+            (116_666_666, 500_000_000),
+            (250_000_000, 500_000_000),
+            (250_000_001, 500_000_002),
+            (583_333_333, 1_166_666_666),
+            (u64::MAX, u64::MAX),
+        ] {
+            assert_eq!(starvation_cap_ns(quiet), cap, "quiet={quiet}");
+        }
     }
 }

@@ -10,6 +10,8 @@ const FLAG_I: u32 = PyFlags::I;
 const FLAG_M: u32 = PyFlags::M;
 const FLAG_S: u32 = PyFlags::S;
 const FLAG_A: u32 = PyFlags::A;
+/// 內部旗標（不與 Python 旗標重疊）：文字是不含換行的單行，`$` 一律等同文字結尾。
+const FLAG_SINGLE_LINE_TEXT: u32 = 1 << 31;
 
 pub(super) fn translate(parsed: &ParsedPattern) -> Result<String, String> {
     translate_inner(parsed, false)
@@ -18,6 +20,19 @@ pub(super) fn translate(parsed: &ParsedPattern) -> Result<String, String> {
 /// UP-P7-02：保留全部擷取群組（engine 群組序號＝Python 群組序號），供 `PyRegex::search_groups`。
 pub(super) fn translate_capturing(parsed: &ParsedPattern) -> Result<String, String> {
     translate_inner(parsed, true)
+}
+
+/// 供單行可延續比對：對不含換行的文字與 [`translate`] 同義，但 `$` 不用 lookahead 表示。
+pub(super) fn translate_single_line(parsed: &ParsedPattern) -> Result<String, String> {
+    let group_map = BTreeMap::new();
+    let mut out = global_flag_prefix(parsed.global_flags);
+    write_expr(
+        &parsed.expression,
+        &group_map,
+        parsed.global_flags | FLAG_SINGLE_LINE_TEXT,
+        &mut out,
+    )?;
+    Ok(out)
 }
 
 fn translate_inner(parsed: &ParsedPattern, keep_all_groups: bool) -> Result<String, String> {
@@ -84,6 +99,7 @@ fn write_expr(
         }
         Expr::Anchor(anchor) => match anchor {
             Anchor::Start => out.push('^'),
+            Anchor::End { .. } if flags & FLAG_SINGLE_LINE_TEXT != 0 => out.push_str("\\z"),
             Anchor::End { multiline: true } => out.push_str("(?=\\n|\\z)"),
             Anchor::End { multiline: false } => out.push_str("(?=\\n?\\z)"),
             Anchor::AbsoluteStart => out.push_str("\\A"),

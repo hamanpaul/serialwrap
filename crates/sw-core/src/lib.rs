@@ -23,6 +23,7 @@ pub mod human_console;
 pub mod lease;
 pub mod login_fsm;
 pub mod login_run;
+pub mod login_wait;
 pub mod mailbox;
 pub mod mcu_patterns;
 pub mod mono;

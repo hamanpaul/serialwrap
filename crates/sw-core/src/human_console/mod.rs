@@ -144,6 +144,16 @@ impl HumanConsoleState {
         self.deferred.len_for(client_id)
     }
 
+    /// issue 355：是否有孤兒輸入。
+    pub(crate) fn deferred_has_orphans(&self) -> bool {
+        self.deferred.earliest_orphan_at().is_some()
+    }
+
+    /// issue 355：最早的孤兒離線時刻。
+    pub(crate) fn earliest_orphan_at(&self) -> Option<crate::Mono> {
+        self.deferred.earliest_orphan_at()
+    }
+
     pub(crate) fn deferred_summary_for(&self, client_id: &str) -> Option<(u64, u64, usize)> {
         self.deferred.entry_summary_for(client_id)
     }

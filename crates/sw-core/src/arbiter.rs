@@ -585,6 +585,28 @@ impl CommandRegistry {
         true
     }
 
+    /// issue 355（BC-28，O10）：孤兒整行的命令在開始之前被丟棄（仍在佇列，或已出列但停放在回放 hold 之後、零 TX）。
+    /// 尚未結束的紀錄改為 `error`／`error_code`，`started_at` 維持（或回到）null；已由沖刷或取消結束的紀錄不改寫。
+    /// 一併移除指向它的在途指標（停放者）。
+    pub fn finish_unstarted(&self, cmd_id: &str, error_code: &str, now_iso: &str) {
+        let mut inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
+        if let Some(record) = inner.records.get_mut(cmd_id) {
+            let has_done_at = record
+                .get("done_at")
+                .is_some_and(|value| !matches!(value, PyValue::Null));
+            if !has_done_at {
+                record.insert("status", PyValue::from("error"));
+                record.insert("error_code", PyValue::from(error_code));
+                record.insert("started_at", PyValue::Null);
+                record.insert("done_at", PyValue::from(now_iso));
+            }
+        }
+        inner
+            .in_flight
+            .retain(|_, active_cmd_id| active_cmd_id != cmd_id);
+        evict_history_locked(&mut inner);
+    }
+
     /// issue 364（BC-27）R5：停放在回放 hold 之後、尚未有任何 TX 的命令重新受閘門管理時，撤回 `mark_running`：
     /// status 回到 `accepted`、`started_at` 回到 null，並移除指向它的在途指標。只改寫仍為 running 且尚未結束的
     /// 紀錄；回傳是否實際改寫。

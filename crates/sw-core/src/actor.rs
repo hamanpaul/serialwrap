@@ -1029,7 +1029,8 @@ fn dispatch(
                     TimerEvent::BootQuietExpired { .. }
                     | TimerEvent::LeaseExpiry { .. }
                     | TimerEvent::ForceRecoverPoll { .. }
-                    | TimerEvent::HumanGateExpiry { .. },
+                    | TimerEvent::HumanGateExpiry { .. }
+                    | TimerEvent::OrphanInputExpiry { .. },
                 ),
             ) => false,
             #[cfg(feature = "test-fakes")]
@@ -1107,6 +1108,13 @@ fn dispatch(
         timers.retain(|(_, ev)| !matches!(ev, TimerEvent::HumanGateExpiry { .. }));
         if let Some(at) = desired {
             timers.push((at, TimerEvent::HumanGateExpiry { at }));
+        }
+    }
+    // issue 355（O6、O9）：孤兒輸入的到期計時同樣以取代方式維護；沒有孤兒輸入時清單中不會有 `OrphanInputExpiry`。
+    if let Some(desired) = core.take_orphan_input_timer_update() {
+        timers.retain(|(_, ev)| !matches!(ev, TimerEvent::OrphanInputExpiry { .. }));
+        if let Some(at) = desired {
+            timers.push((at, TimerEvent::OrphanInputExpiry { at }));
         }
     }
     #[cfg(feature = "test-fakes")]

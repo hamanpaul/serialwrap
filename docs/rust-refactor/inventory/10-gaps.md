@@ -148,7 +148,7 @@
   3. `publish` 的 `needs` 含上述兩個測試 job 且不用狀態函式（隱含 `success()`），任一測試 job 失敗就不發布，下游 job 也不執行；
   4. `publish` job 內檢查 tag 與 `VERSION` 一致；
   5. `python -m build --wheel`；
-  6. `gh release create --generate-notes`；
+  6. 以 `scripts/rust/release_notes.py` 由 `CHANGELOG.md` 的 dated 段落產生內容後，`gh release create --notes-file`（issue 357；缺段落、空段落或 `changelog.d/` 未收斂時於建立 Release 之前失敗；見 `docs/rust-refactor/procedures/release-notes.md`）；
   7. 上傳 `dist/*.whl`。
   - 沒有 sdist，沒有 hash 檔。
 - **本機 Windows 建置**：`scripts/build_windows.ps1`（`-Clean` 選項）。流程為 `pip install pyinstaller>=6` → `PyInstaller serialwrap.spec` → 列出 exe 大小 → 兩支 exe 跑 `--help` smoke test。

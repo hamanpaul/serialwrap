@@ -46,8 +46,8 @@ def test_three_stage2_gates_and_preflight_match_ci_deselects():
         "--deselect", DESELECT[0], "--deselect", DESELECT[1],
         "--deselect", DESELECT[2],
     ]
-    # 全套實測 6449.73 秒，另加 15% 餘裕並進位至 7500 秒。
-    assert tests_step["timeout_seconds"] == 7500
+    # 全套 13463 支，hosted runner 實測 15937.86 秒，含約 35% 餘裕取 21600 秒。
+    assert tests_step["timeout_seconds"] == 21600
     release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     for nodeid in DESELECT:
         assert f"--deselect {nodeid}" in release, f"release workflow 未排除 {nodeid}"

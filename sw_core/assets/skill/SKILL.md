@@ -106,7 +106,7 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
 
 ## FAQ：開機窗連不到 / broker not ready（#69）
 - 先跑 `serialwrap session self-test --selector COM0` 與 `serialwrap session list`，看 `classification`、`state`、`last_error`、`reprobe_attempts`、`reprobe_exhausted`。
-- `ATTACHED_NOT_READY` + `last_error=PROMPT_UNAVAILABLE` / `PROMPT_TIMEOUT`：通常是 attach 撞 DUT 開機窗、prompt 尚未出現；daemon 會等 RX 閒置後自動重探，成功會回 `READY`。
+- `ATTACHED_NOT_READY` + `last_error=PROMPT_UNAVAILABLE` / `PROMPT_TIMEOUT`：通常是 attach 撞 DUT 開機窗、prompt 尚未出現；daemon 會等 RX 閒置後自動重探，成功會回 `READY`（Rust 0.5.2 起，log 不停時滿 max(30 秒, timeout_s) 就不等閒置重探，同一段連續失敗最多 3 次）。
 - `BRIDGE_DOWN` + `DETACHED` + `*_PROMPT_TIMEOUT`：若 device 還在位，daemon 會重新走 attach/probe 路徑。
 - `last_error=RX_FLOOD`（#153）：console 正被大量輸出灌爆（session 的 `rx_bytes_last_10s` 超閾 ≥20000B/10s），probe 被洪水淹沒——**不是 console 死了**。self-test 亦回 `classification: "RX_FLOOD"`＋`recommended_action: "wait"`。**等排空勿重建 session**：洪水停止、RX 閒置 3s 後 daemon 自動重探升 `READY`；反覆 recover/attach 只會白等。以 `session list` 的 `rx_bytes_last_10s`／`rx_rate_bps` 觀測排空進度。
 - `last_error=TRANSPORT_STALL`（#150）：TX 通、RX 凍——probe 全程連 echo 都沒收到、且 `last_rx_age_s` 已逾 30s。疑似 USB/usbip read-endpoint stall（host `dmesg` 常見 `urb stopped: -32`）。**serialwrap 的 recover／release+attach 無法自復**，需 host 層 USB re-enumeration（`last_error_detail` 附可複製的 authorized 0→1 toggle 指令或 usbipd detach/attach）。**勿先 power-cycle DUT**：也可能是 DUT 斷電/當機，先以 `dmesg` 佐證再動作。
@@ -511,7 +511,7 @@ PY
 | `PASS_ENV_REQUIRED` | 終態 | 不自動重探 | profile 設定了 user_env 但缺 pass_env，login 與 password 提示皆出現 | 在 profile 補上 pass_env 設定後，以 session attach 重試 |
 | `POST_LOGIN_CMD_TIMEOUT` | 終態 | 不自動重探 | 登入成功後執行 post_login_cmd 逾時 | 檢查 profile 的 post_login_cmd 與 timeout_s（bcm 切換 shell 的情境建議加大）後，以 session attach 重試 |
 | `PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | Rust 0.5.1：命令逾時未達完成條件，設定的 timeout_recovery_keys 未恢復 prompt、清單為空，或 boot quiet 期間略過救援鍵時，session 轉為 ATTACHED；passthrough 仍維持 READY | 依 profile 的 timeout_recovery_keys 檢查救援鍵設定；逾期未恢復時以 session recover 或 console attach 檢查 target 狀態 |
-| `PROMPT_UNAVAILABLE` | 非終態 | 僅 ATTACHED 自動重探 | attach 後 prompt 不可用（開機窗或 probe 未見 prompt） | attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探；逾期未恢復時以 console attach 觀察；Rust 0.5.1 若真正 probe 失敗且自 attach 起零 RX、raw RX 計數前後皆為零，last_error_detail 會提供分收發方向提示；Python 0.4.x 維持 null |
+| `PROMPT_UNAVAILABLE` | 非終態 | 僅 ATTACHED 自動重探 | attach 後 prompt 不可用（開機窗或 probe 未見 prompt） | attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探（Rust 0.5.2 起，BC-33：log 不停時，滿 max(30 秒, timeout_s) 就不等閒置重探，同一段連續失敗最多 3 次）；逾期未恢復時以 console attach 觀察；Rust 0.5.1 若真正 probe 失敗且自 attach 起零 RX、raw RX 計數前後皆為零，last_error_detail 會提供分收發方向提示；Python 0.4.x 維持 null |
 | `PRPL_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | platform 為 prpl（其餘未指定者一律歸此）時等待 prompt 逾時 | 此值具自動重探資格；逾期未恢復時檢查 profile 的 prompt_regex 與 timeout_s，並以 session attach 重試 |
 | `READY_NONCE_TIMEOUT` | 終態 | 不自動重探 | READY 確認 nonce 逾時（ready_probe 的回聲未出現） | 檢查 profile 的 ready_probe 設定與 target 是否可執行命令，修正後以 session attach 重試 |
 | `READY_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | ready_probe 之後等不到 prompt（逾時） | 此值具自動重探資格；逾期未恢復時檢查 profile 的 ready_probe 與 prompt_regex，並以 session attach 重試 |
