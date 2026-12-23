@@ -368,7 +368,7 @@ def add_run_arguments(p) -> None:
     p.add_argument("--package", action="append", dest="packages", help="只建置與量測這些 package（預設整個 workspace）")
     p.add_argument("--crate", action="append", dest="crates", help="納入 lcov 的 crate（預設 K1 的五個）")
     p.add_argument("--ignored-prefix", action="append", default=None, help="另以 `--ignored <前綴>` 再跑一輪（預設 Linux 為 cap_posix_pty__；給空字串關閉）")
-    p.add_argument("--threads", default="6", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）")
+    p.add_argument("--threads", default="4", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）。預設 4＝GitHub 託管 runner 的核心數；實時計時的測試在插樁後遇到高並行度與主機負載會逾時")
     p.add_argument("--bin-timeout", type=int, default=900, help="單一 binary 逾時秒數")
     p.add_argument("--no-isolate", action="store_true", help="不建立拋棄式 HOME／XDG 與替身（不建議）")
     p.add_argument("--skip-selfcheck", action="store_true")

@@ -33,6 +33,7 @@ python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-
 - `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（呼叫一律記錄；除 `systemctl … show` 回應「單元未啟動」〔`MainPID=0`、`ActiveEnterTimestamp=` 為空，供 `handoff_stop` 前後比對〕外一律失敗），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
 - 一次只執行一個測試 binary。耗資源的建置與測試請自行包在工作站的資源佇列命令之下，例如 `heavy-slot <名稱> nice -n 10 python3 -m scripts.rust.coverage_v053 run …`。
 - 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（缺 Windows 時 `judge` 回「證據不足」，數字標註為僅供參考）。
+- 一般輪的 `RUST_TEST_THREADS` 預設 4（`--threads` 可改）：`sw-core` 的 `command_exec`、`i363_quiet_starvation` 內有以實時（10 秒上限）推進的測試，插樁後在高並行度＋主機高負載下會逾時紅燈（首次實跑 6 條執行緒、負載約 21／24 核時 3 項紅；單獨執行同一批測試全過）。紅燈一律視為量測失敗、不重跑掩蓋，本預設只是量測環境的並行度。
 - Python 端的 `--ignored-prefix`（預設 Linux 為 `cap_posix_pty__`）會對每個測試 binary 再以 `--ignored <前綴>` 單執行緒跑一輪。
 - 黑箱（`tests/contract_blackbox`）目前不在預設範圍：手工量測顯示它對聯集只多約 0.17%。要納入時，讓 pytest 的環境帶 `LLVM_PROFILE_FILE`（`run` 的計數池樣式）並用插樁過的 `serialwrap`／`serialwrapd`，其子行程計數即會寫進同一個池。
 
