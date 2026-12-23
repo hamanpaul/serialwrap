@@ -767,7 +767,9 @@ def test_real_pytest_rejects_unusable_shard_options(tmp_path):
 # ---------------------------------------------------------------- 6. 提交的權重檔與 workflow 批數
 
 
-SHARD_JOBS = {"linux": "pytest-shard", "windows": "pytest-windows-shard"}
+SHARD_JOBS = {
+    "linux": ("tests.yml", "pytest-shard"), "windows": ("tests.yml", "pytest-windows-shard"), "rust-blackbox": ("rust.yml", "rust-linux-blackbox"),
+}
 SHARD_LIMIT_S = 35 * 60
 
 
@@ -779,8 +781,9 @@ def test_committed_weights_keep_every_shard_under_the_limit(env):
     detailed = {st.nodeid_file(unit) for unit in weights.units}
     assert detailed <= set(weights.files)
     nodeids = [f"{f}::test_x" for f in weights.files] + list(weights.units)
-    workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8"))
-    shards = workflow["jobs"][SHARD_JOBS[env]]["strategy"]["matrix"]["shard"]
+    name, job = SHARD_JOBS[env]
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+    shards = workflow["jobs"][job]["strategy"]["matrix"]["shard"]
     plan = st.build_plan(nodeids, weights, len(shards))
     assert max(plan.planned_s) <= SHARD_LIMIT_S, [round(s) for s in plan.planned_s]
 

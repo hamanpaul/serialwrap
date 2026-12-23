@@ -26,12 +26,16 @@ RUST_YML = REPO_ROOT / ".github" / "workflows" / "rust.yml"
 TESTS_YML = REPO_ROOT / ".github" / "workflows" / "tests.yml"
 RELEASE_YML = REPO_ROOT / ".github" / "workflows" / "release.yml"
 
-# rust-linux job 中必須依序出現的命令字串
-RUST_LINUX_REQUIRED_COMMANDS = [
+# rust-linux 拆成 rust-linux-cargo 與 rust-linux-blackbox（分批），由 rust-linux 匯總；以下為各 job 中必須依序出現的命令字串。
+RUST_LINUX_CARGO_COMMANDS = [
     "python3 scripts/rust/check_cfg_boundary.py",
     "python3 scripts/rust/check_dep_direction.py",
     "cargo check --workspace --all-targets",
-    "cargo test --workspace --all-features --no-fail-fast",
+    "source scripts/rust/gate_prereqs.sh --ci",
+    # 命令不變，只把輸出另存一份；pipefail 必須先開，cargo 的結束碼才是步驟的結束碼。
+    "set -o pipefail",
+    "cargo test --workspace --all-features --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test.log",
+    "python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log -- --workspace --all-features",
     "python3 scripts/rust/gen_error_codes.py --check",
     "SW_REQUIRE_CARGO=1 python3 -m pytest -q tests/test_rust_*.py",
     "scripts/rust/mkbundle.sh --dev --out target/dev-bundle",
@@ -45,7 +49,16 @@ RUST_LINUX_REQUIRED_COMMANDS = [
         "--confcutdir=tests/contract_blackbox -p no:cacheprovider --basetemp=/mnt/sw-tmp/pt/stage1a "
         "--junitxml=target/ci-blackbox/junit-stage1a.xml"
     ),
+    (
+        "SERIALWRAP_CLI_EXE=$PWD/target/dev-bundle/bin/serialwrap "
+        "python3 func-test/runner.py --mode pty --case sm-01-attach-to-ready"
+    ),
+]
+RUST_LINUX_BLACKBOX_COMMANDS = [
+    "/usr/bin/python3.12 -m venv target/ci-system-python",
+    "mkdir -p /mnt/sw-tmp/pt",
     "scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out target/s24-bundle",
+    "set -euo pipefail",
     "source scripts/rust/gate_prereqs.sh --ci",
     (
         "SW_RESOURCE_REPORT=$PWD/target/ci-blackbox/resource-report.json "
@@ -55,11 +68,9 @@ RUST_LINUX_REQUIRED_COMMANDS = [
         "python3 -m pytest -q tests/contract_blackbox "
         '-m "core_portable or posix_only" '
         "--confcutdir=tests/contract_blackbox -p no:cacheprovider --basetemp=/mnt/sw-tmp/pt/stage2 -o tmp_path_retention_policy=failed "
-        "--junitxml=target/ci-blackbox/junit.xml"
-    ),
-    (
-        "SERIALWRAP_CLI_EXE=$PWD/target/dev-bundle/bin/serialwrap "
-        "python3 func-test/runner.py --mode pty --case sm-01-attach-to-ready"
+        "--junitxml=target/ci-blackbox/junit.xml "
+        "-p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} "
+        "--ci-shard-env rust-blackbox --ci-shard-out target/ci-blackbox"
     ),
 ]
 
@@ -265,51 +276,36 @@ def test_rust_workflow_exists_and_triggers_on_pull_request():
 
 
 def test_rust_linux_job_toolchain_and_python():
-    """驗證 rust-linux job 之 toolchain 釘為 1.96.1（含 Windows target 與 mingw）且 Python 釘為 3.12.3。"""
-    doc = _load_yaml(RUST_YML)
-    jobs = doc.get("jobs", {})
+    """驗證 rust-linux 的兩個執行 job 之 toolchain 釘為 1.96.1（含 Windows target 與 mingw）且 Python 釘為 3.12.3。"""
+    jobs = _load_yaml(RUST_YML).get("jobs", {})
     assert "rust-linux" in jobs, "rust.yml 缺少 'rust-linux' job"
-    job = jobs["rust-linux"]
-    assert job.get("runs-on") == "ubuntu-24.04", f"rust-linux runs-on 必須為 ubuntu-24.04（setup-python 3.12.3）: {job.get('runs-on')}"
+    for name in ("rust-linux-cargo", "rust-linux-blackbox"):
+        assert name in jobs, f"rust.yml 缺少 {name!r} job"
+        job = jobs[name]
+        assert job.get("runs-on") == "ubuntu-24.04", f"{name} runs-on 必須為 ubuntu-24.04（setup-python 3.12.3）: {job.get('runs-on')}"
+        assert job.get("steps"), f"{name} job 缺少 steps"
 
-    steps = job.get("steps", [])
-    assert steps, "rust-linux job 缺少 steps"
+        job_str = yaml.dump(job)
+        # toolchain 1.96.1
+        assert "1.96.1" in job_str, f"{name} 必須安裝/指定 toolchain 1.96.1"
+        assert "x86_64-pc-windows-gnu" in job_str, f"{name} 必須含 x86_64-pc-windows-gnu target"
+        assert "gcc-mingw-w64-x86-64" in job_str, f"{name} 必須安裝 gcc-mingw-w64-x86-64"
 
-    job_str = yaml.dump(job)
-    # toolchain 1.96.1
-    assert "1.96.1" in job_str, "rust-linux 必須安裝/指定 toolchain 1.96.1"
-    assert "x86_64-pc-windows-gnu" in job_str, "rust-linux 必須含 x86_64-pc-windows-gnu target"
-    assert "gcc-mingw-w64-x86-64" in job_str, "rust-linux 必須安裝 gcc-mingw-w64-x86-64"
-
-    # Python 3.12.3
-    assert "3.12.3" in job_str, "rust-linux 必須指定 Python 3.12.3"
-    assert "pyyaml" in job_str.lower(), "rust-linux 必須安裝 PyYAML"
-    assert "pytest" in job_str.lower(), "rust-linux 必須安裝 pytest"
-    assert "jsonschema" in job_str.lower(), "rust-linux 必須安裝 jsonschema"
+        # Python 3.12.3
+        assert "3.12.3" in job_str, f"{name} 必須指定 Python 3.12.3"
+        assert "pyyaml" in job_str.lower(), f"{name} 必須安裝 PyYAML"
+        assert "pytest" in job_str.lower(), f"{name} 必須安裝 pytest"
+        assert "jsonschema" in job_str.lower(), f"{name} 必須安裝 jsonschema"
 
 
-def test_rust_linux_job_ordered_commands():
-    """驗證 rust-linux 的步驟依序含指定命令字串（逐項 in 斷言）。"""
-    doc = _load_yaml(RUST_YML)
-    job = doc.get("jobs", {}).get("rust-linux", {})
-    steps = job.get("steps", [])
-    assert steps, "rust-linux job 缺少 steps"
-
-    # 驗證 Windows target linker 注入
-    job_str = yaml.dump(job)
-    assert "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER" in job_str, (
-        "rust-linux 必須注入 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"
-    )
-
-    step_runs = [step.get("run", "") for step in steps if isinstance(step, dict) and "run" in step]
-
-    # 逐項 in 斷言與順序檢查
+def _assert_ordered_commands(job: dict[str, Any], commands: list[str], where: str) -> None:
+    """命令逐項出現在 job 的步驟中，且依序。"""
+    step_runs = [step.get("run", "") for step in job.get("steps", []) if isinstance(step, dict) and "run" in step]
     current_step_idx = 0
     current_char_offset = 0
-
-    for cmd in RUST_LINUX_REQUIRED_COMMANDS:
+    for cmd in commands:
         # 逐項 in 斷言：命令必須出現在某個步驟中
-        assert any(cmd in r for r in step_runs), f"命令 {cmd!r} 未在 rust-linux steps 中出現"
+        assert any(cmd in r for r in step_runs), f"命令 {cmd!r} 未在 {where} steps 中出現"
 
         # 順序檢查：命令必須依序出現
         found = False
@@ -322,21 +318,170 @@ def test_rust_linux_job_ordered_commands():
                 current_char_offset = pos + len(cmd)
                 found = True
                 break
-        assert found, f"命令 {cmd!r} 未在 rust-linux steps 中依序找到"
+        assert found, f"命令 {cmd!r} 未在 {where} steps 中依序找到"
 
-    # 一輪露出全部（PR #278）：第一個檢查步驟之後的每個 run 步驟，在前面步驟失敗時仍須執行。
-    first_check = next(i for i, step in enumerate(steps) if "check_cfg_boundary.py" in str(step.get("run", "")))
-    later_runs = [step for step in steps[first_check + 1:] if isinstance(step, dict) and "run" in step]
-    assert len(later_runs) >= 13, f"rust-linux 檢查步驟數量異常：{len(later_runs)}"
-    for step in later_runs:
-        _assert_runs_after_earlier_failure(step, "rust-linux")
-    cargo_test = next(r for r in step_runs if "cargo test --workspace" in r)
-    assert "--no-fail-fast" in cargo_test, "Linux cargo test 必須帶 --no-fail-fast（一個 test binary 紅時仍跑完其餘）"
+
+def _assert_rust_linux_split(doc: dict[str, Any]) -> None:
+    """rust.yml 的 rust-linux-cargo／rust-linux-blackbox → rust-linux 的結構不變式。
+
+    1. 兩個執行 job 沒有 `needs`（平行）；rust-linux 是匯總，`always()` 讓任何一個失敗／取消時仍會執行並判失敗。
+    2. 兩個執行 job 合起來含原本 rust-linux 的全部命令；cargo test 不拆、命令不變，事後核對每支恰好執行一次。
+    3. 黑箱 harness 分批，批號連續、fail-fast 關閉，匯總核對的批數等於 matrix。
+    4. 第一個檢查步驟之後的 run 步驟在前面步驟失敗時仍須執行（PR #278）；任何 job／步驟都沒有 continue-on-error。
+    """
+    jobs = doc.get("jobs", {})
+    cargo, blackbox, summary = jobs["rust-linux-cargo"], jobs["rust-linux-blackbox"], jobs["rust-linux"]
+    common = {"if", "runs-on", "timeout-minutes", "concurrency", "env", "steps"}
+    for name, job, keys in (
+        ("rust-linux-cargo", cargo, common),
+        ("rust-linux-blackbox", blackbox, common | {"strategy"}),
+        ("rust-linux", summary, {"if", "needs", "runs-on", "steps"}),
+    ):
+        assert set(job) == keys, f"{name} 的 job 層只允許 {sorted(keys)}：{sorted(job)}"
+        for step in job["steps"]:
+            assert "continue-on-error" not in step, f"{name} 的步驟 {step.get('name', step.get('uses'))!r} 不得設定 continue-on-error"
+    for name, job in (("rust-linux-cargo", cargo), ("rust-linux-blackbox", blackbox)):
+        assert job["if"] == "github.event_name != 'schedule'", (name, job["if"])
+        # 驗證 Windows target linker 注入
+        assert job["env"] == {"CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER": "x86_64-w64-mingw32-gcc"}, (name, job["env"])
+        assert job["concurrency"]["cancel-in-progress"] is True
+    # matrix 各批共用一個 concurrency group 會互相取消。
+    assert "${{ matrix.shard }}" in blackbox["concurrency"]["group"], blackbox["concurrency"]
+    assert cargo["concurrency"]["group"] != blackbox["concurrency"]["group"]
+
+    _assert_ordered_commands(cargo, RUST_LINUX_CARGO_COMMANDS, "rust-linux-cargo")
+    _assert_ordered_commands(blackbox, RUST_LINUX_BLACKBOX_COMMANDS, "rust-linux-blackbox")
+
+    # 一輪露出全部（PR #278）：第一個檢查／準備步驟之後的每個 run 步驟，在前面步驟失敗時仍須執行。
+    for name, job, needle, minimum in (
+        ("rust-linux-cargo", cargo, "check_cfg_boundary.py", 11),
+        ("rust-linux-blackbox", blackbox, "target/ci-system-python", 3),
+    ):
+        steps = job["steps"]
+        first_check = next(i for i, step in enumerate(steps) if needle in str(step.get("run", "")))
+        later_runs = [step for step in steps[first_check + 1:] if isinstance(step, dict) and "run" in step]
+        assert len(later_runs) >= minimum, f"{name} 檢查步驟數量異常：{len(later_runs)}"
+        for step in later_runs:
+            _assert_runs_after_earlier_failure(step, name)
+    cargo_tests = [step["run"] for step in cargo["steps"] if "cargo test --workspace" in str(step.get("run", ""))]
+    assert len(cargo_tests) == 1 and "--no-fail-fast" in cargo_tests[0], "Linux cargo test 必須只跑一次並帶 --no-fail-fast（一個 test binary 紅時仍跑完其餘）"
+
+    shards = _assert_matrix(blackbox, "rust-linux-blackbox")
+    upload = next(step for step in blackbox["steps"] if str(step.get("with", {}).get("name", "")).startswith("rust-blackbox-shard-"))
+    assert upload["if"] == NOT_CANCELLED and upload["with"] == {
+        "name": "rust-blackbox-shard-${{ matrix.shard }}",
+        "path": "target/ci-blackbox/shard.json\ntarget/ci-blackbox/junit.xml\n",
+        "if-no-files-found": "error", "overwrite": True, "retention-days": 14,
+    }, upload
+
+    assert summary["if"] == "${{ always() && github.event_name != 'schedule' }}", summary["if"]
+    assert summary["needs"] == ["rust-linux-cargo", "rust-linux-blackbox"] and summary["runs-on"] == "ubuntu-24.04"
+    assert _nameless(summary["steps"])[2:] == [
+        {"env": {"CARGO_RESULT": "${{ needs.rust-linux-cargo.result }}"}, "run": 'test "$CARGO_RESULT" = success'},
+        {
+            "if": NOT_CANCELLED, "uses": "actions/download-artifact@v4",
+            "with": {"pattern": "rust-blackbox-shard-*", "path": "${{ runner.temp }}/shards"},
+        },
+        {
+            "if": NOT_CANCELLED,
+            "env": {"SHARD_RESULT": "${{ needs.rust-linux-blackbox.result }}"},
+            "run": (
+                f'{VERIFY_TOOL} --env rust-blackbox --shards {shards} --needs-result "$SHARD_RESULT" '
+                '--reports "$RUNNER_TEMP/shards" --expect-re2 absent'
+            ),
+        },
+    ], "rust-linux 匯總的步驟必須恰為：checkout、setup-python、核對 cargo job 結果、下載報告、核對黑箱涵蓋"
+
+
+def test_rust_linux_job_ordered_commands():
+    """驗證 rust-linux 的執行 job 依序含指定命令字串，並由 rust-linux 匯總（不變式見 `_assert_rust_linux_split`）。"""
+    _assert_rust_linux_split(_load_yaml(RUST_YML))
 
     # systemd stop 後須等 DUT PTY relay 排空停機前已送出的 TX，才能建立重啟前基線（黑箱步驟所跑測試的同步點）。
     _assert_supervision_restart_sync_points(
         (REPO_ROOT / "tests/contract_blackbox/test_s24_supervision_systemd.py").read_text(encoding="utf-8")
     )
+
+
+def _rust_step(doc, job, needle):
+    return next(step for step in doc["jobs"][job]["steps"] if needle in str(step.get("run", "")))
+
+
+def _lmut_summary_not_always(doc):
+    doc["jobs"]["rust-linux"]["if"] = "github.event_name != 'schedule'"
+
+
+def _lmut_summary_drops_cargo_job(doc):
+    doc["jobs"]["rust-linux"]["needs"].remove("rust-linux-cargo")
+
+
+def _lmut_cargo_result_ignored(doc):
+    doc["jobs"]["rust-linux"]["steps"].remove(_rust_step(doc, "rust-linux", "CARGO_RESULT"))
+
+
+def _lmut_blackbox_result_ignored(doc):
+    step = _rust_step(doc, "rust-linux", VERIFY_TOOL)
+    step["run"] = step["run"].replace('--needs-result "$SHARD_RESULT" ', "")
+
+
+def _lmut_matrix_and_count_differ(doc):
+    doc["jobs"]["rust-linux-blackbox"]["strategy"]["matrix"]["shard"].pop()
+
+
+def _lmut_fail_fast(doc):
+    doc["jobs"]["rust-linux-blackbox"]["strategy"]["fail-fast"] = True
+
+
+def _lmut_shards_cancel_each_other(doc):
+    concurrency = doc["jobs"]["rust-linux-blackbox"]["concurrency"]
+    concurrency["group"] = concurrency["group"].replace("${{ matrix.shard }}-", "")
+
+
+def _lmut_cargo_pipefail_dropped(doc):
+    step = _rust_step(doc, "rust-linux-cargo", "cargo test --workspace")
+    step["run"] = step["run"].replace("set -o pipefail\n", "")
+
+
+def _lmut_cargo_selection_narrowed(doc):
+    step = _rust_step(doc, "rust-linux-cargo", "cargo test --workspace")
+    step["run"] = step["run"].replace("cargo test --workspace", "cargo test -p sw-core")
+
+
+def _lmut_cargo_coverage_removed(doc):
+    doc["jobs"]["rust-linux-cargo"]["steps"].remove(_rust_step(doc, "rust-linux-cargo", "cargo_coverage.py"))
+
+
+def _lmut_blackbox_selection_narrowed(doc):
+    step = _rust_step(doc, "rust-linux-blackbox", "scripts.ci.pytest_shard")
+    step["run"] = step["run"].replace('-m "core_portable or posix_only"', '-m "core_portable"')
+
+
+def _lmut_blackbox_step_skipped_after_failure(doc):
+    del _rust_step(doc, "rust-linux-blackbox", "scripts.ci.pytest_shard")["if"]
+
+
+def _lmut_continue_on_error(doc):
+    _rust_step(doc, "rust-linux-blackbox", "scripts.ci.pytest_shard")["continue-on-error"] = True
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        _lmut_summary_not_always, _lmut_summary_drops_cargo_job, _lmut_cargo_result_ignored, _lmut_blackbox_result_ignored,
+        _lmut_matrix_and_count_differ, _lmut_fail_fast, _lmut_shards_cancel_each_other, _lmut_cargo_pipefail_dropped,
+        _lmut_cargo_selection_narrowed, _lmut_cargo_coverage_removed, _lmut_blackbox_selection_narrowed,
+        _lmut_blackbox_step_skipped_after_failure, _lmut_continue_on_error,
+    ],
+    ids=lambda fn: fn.__name__.removeprefix("_lmut_"),
+)
+def test_rust_linux_split_invariants_reject_mutation(mutation):
+    original = _load_yaml(RUST_YML)
+    _assert_rust_linux_split(original)
+    mutated = copy.deepcopy(original)
+    mutation(mutated)
+    assert mutated != original, f"{mutation.__name__} 沒有實際改動 workflow，破壞無效"
+    with pytest.raises(AssertionError):
+        _assert_rust_linux_split(mutated)
 
 
 def test_rust_windows_hosted_job():
