@@ -3,7 +3,11 @@ type: feat
 scope: stage3
 ---
 
-A/B 執行器（`python3 -m tools.stage3 ab-run`）現在可以執行 Linux 的 L2 與 L3 硬體層，不再一律回「尚未交付」。
+A/B 執行器（`python3 -m tools.stage3 ab-run`）接上 Linux 的 L2 與 L3 硬體層，不再一律回「尚未交付」。
+
+**L3 目前還跑不起來**：L3 的案例中只有長跑案登記了 `zero_tx_on_reject` 這項不變量，而長跑不在 Stage 3 的範圍內。
+既有的凍結核對因此一定回報「不變量沒有涵蓋」，在取得 bench 鎖、起 daemon 之前就以 INFRA_ERROR 結束。這條核對規則要不要調整待裁決，
+這次沒有更動。L2 不受影響。
 
 - **開跑前先擋**：平台、執行地點、reset 與指紋命令、板子對照、鎖檔路徑等設定不合時，在取得 bench 鎖、起 daemon、碰板子之前就停下，結果是 INFRA_ERROR。
 - **整場只用一把 bench 鎖**：從第一側建立實例之前取得，到最後一側收尾完成才放開；期間 regression、realhw 等工具不會插進來。引擎沿用同一把鎖。
