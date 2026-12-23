@@ -859,7 +859,7 @@ mod tests {
         // bootloader prompt 不能去掉結尾錨點時，整行也走逐一試前綴，排除仍有效。
         let pattern = r".*[>#] $";
         let re = compile(pattern, PyFlags(0)).unwrap();
-        for (line, want) in [("=> LOG\r\n", false), ("root# LOG\r\n", true)] {
+        for (line, want) in [("=> LOG\r\n", false), ("=> \r\n", false), ("root# LOG\r\n", true)] {
             let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &[r"^=> (?!.)$"]);
             assert!(anchor.open.is_none());
             let text = format!("__READY__ab12\r\n{line}");
