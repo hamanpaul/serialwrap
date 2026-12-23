@@ -672,6 +672,35 @@ line mode 的 `stdout` 會剝掉命令本身的回顯。回顯打到終端寬度
 
 background mode 的 `command.result_tail` 在 capture 尚未建立時，會回傳 `from_seq=0, last_seq=0` sentinel（詳見 6.2 fallback 說明）。
 
+### 10.6 daemon 控制平面記錄（issue 171）
+
+daemon 的啟停、endpoint、取鎖、session 狀態轉移、閘門與裝置變動等控制平面事件寫到 stderr 與記錄檔；
+完整記錄清單與欄位以 `contracts/daemon_logging.yaml` 的 `rust_records` 為準。
+
+**設定**
+
+| 項目 | 值 |
+| --- | --- |
+| 等級 | `SERIALWRAP_LOG_LEVEL`＝`ERROR`／`WARNING`（預設）／`INFO`／`DEBUG`，不分大小寫；空值視同未設定；其他值退回 `WARNING` 並記一筆 `log_level_invalid`（不轉述原值） |
+| 記錄檔 | `<STATE_DIR>/serialwrapd.log`（預設 `~/.local/state/serialwrap/serialwrapd.log`），權限 0600，超過 4 MiB 改名為 `serialwrapd.log.1`，只留一代 |
+| stderr 行 | 新增記錄為 `<LEVEL> <id> key=value ...`；既有訊息原樣不變 |
+| 記錄檔行 | `<本地時間（毫秒、含時區）> <LEVEL> <內容>` |
+| on-demand | `serialwrap -v daemon start` 以 `INFO`、`-vv` 以 `DEBUG` 啟動 daemon；背景 daemon 的 stderr 丟棄，記錄改看記錄檔 |
+| systemd | stderr 進 journal（`journalctl --user -u serialwrap`），記錄檔照寫；等級改由 unit 的 `Environment=SERIALWRAP_LOG_LEVEL=...` 設定 |
+
+預設等級下 stderr 與改版前逐位元組相同；等級只控制新增記錄，既有警告與錯誤訊息不受等級過濾。
+INFO 記錄啟停（`daemon_start`／`daemon_lock`／`daemon_listening`／`daemon_stopping`／`daemon_stop`）、
+`session_state`（含觸發事件與 last_error 代碼）、`session_gate`（quiet、boot_evidence、reconfirm、bootloader 進出）
+與 `device_added`／`device_removed`／`device_changed`；DEBUG 另記每個 RPC 的 method、耗時、結果與 error_code、
+連線開關與 reprobe 排程。記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值。
+
+**排查**
+
+- 背景 daemon 沒有輸出：看 `<STATE_DIR>/serialwrapd.log`；要看 session 狀態轉移，以 `SERIALWRAP_LOG_LEVEL=INFO` 重新啟動（on-demand 用 `serialwrap -v daemon start`）。
+- stderr 出現一次 `serialwrapd: 無法寫入記錄檔 …`：記錄檔或 state 目錄不可寫（唯讀、磁碟滿、路徑是目錄）。服務不受影響、記錄仍寫 stderr，修好後約 5 秒內自動恢復寫檔。
+- CLI 連不到 daemon：`serialwrap -v ...` 在錯誤行之後多印一行 `serialwrap: 連線失敗 endpoint=... transport=... source=... errno=...`，顯示實際連線的 endpoint（家目錄以 `~` 表示，TCP 為 `host:port`）、來源與 errno。
+- 記錄檔安裝前的錯誤（參數錯誤、allowlist 拒絕、執行期目錄建立失敗）與 Rust runtime 的 abort 訊息只在 stderr；on-demand 背景啟動時改以 `serialwrap daemon start --foreground` 重現。
+
 ## 10.5 檔案傳輸（file.push / file.pull）
 
 內建的 UART 檔案傳輸 primitive，透過 base64 分段傳輸與 md5 校驗，取代不可靠的 inline base64 / heredoc workaround。

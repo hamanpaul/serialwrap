@@ -104,6 +104,13 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
 - bootloader recovery（#44）：板子掉進 bootloader 時 session 為 `ATTACHED`，可用 `serialwrap session interactive-open --selector COM0 --allow-attached`（需通過 bootloader prompt 比對）開 recovery lease；READY 下此 flag 無作用。
 - bootloader recovery 於 **autoboot 倒數窗**（#114）：`--allow-attached` 的授予條件已擴充——除板子已停在 bootloader prompt（`=> `／`U-Boot> `）外，session 為 `ATTACHED` 且 RX tail 命中 boot banner（`Hit any key to stop autoboot` 倒數行／`U-Boot` 版本行）時也授予 lease，回應多帶 `boot_interrupt: true`。**用途（agent 自救壞 fw）**：燒壞 fw 後若板子會 autoboot 載入壞 image，在倒數窗 `interactive-open --allow-attached` 搶開 lease → 以 `interactive-send` 連打按鍵（如 space）中斷 autoboot 停在 `=> ` → 再逐字驅動 U-Boot 重燒。lease TX 不受 #130 boot quiet window gate，倒數窗內連打按鍵有效。
 
+## daemon 記錄（issue 171）
+- daemon 的啟停、endpoint、取鎖、session 狀態轉移（含原因代碼）、quiet／reconfirm／bootloader 閘門與裝置出現／消失，寫到 stderr 與 `~/.local/state/serialwrap/serialwrapd.log`（`SERIALWRAP_STATE_DIR` 下的 `serialwrapd.log`；0600、超過 4 MiB 改名為 `.log.1`、只留一代）。
+- 等級 `SERIALWRAP_LOG_LEVEL`＝`ERROR`／`WARNING`（預設）／`INFO`／`DEBUG`。預設等級下 stderr 與舊版相同；`INFO` 看狀態轉移，`DEBUG` 另記每個 RPC 的 method、耗時、結果與 error_code。
+- on-demand：`serialwrap -v daemon start`（`-vv` 為 DEBUG）啟動時帶等級；背景 daemon 的 stderr 丟棄，**排查時看記錄檔**。systemd 模式的 stderr 進 journal（`journalctl --user -u serialwrap`），等級改在 unit 環境設定。
+- 記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值；要看 console 內容仍用 WAL／mirror 或 `session log-start`。
+- CLI 連不到 daemon 時加 `-v`：錯誤行之後會多一行 `serialwrap: 連線失敗 endpoint=... source=... errno=...`，顯示實際連的 endpoint 與其來源。
+
 ## FAQ：開機窗連不到 / broker not ready（#69）
 - 先跑 `serialwrap session self-test --selector COM0` 與 `serialwrap session list`，看 `classification`、`state`、`last_error`、`reprobe_attempts`、`reprobe_exhausted`。
 - `ATTACHED_NOT_READY` + `last_error=PROMPT_UNAVAILABLE` / `PROMPT_TIMEOUT`：通常是 attach 撞 DUT 開機窗、prompt 尚未出現；daemon 會等 RX 閒置後自動重探，成功會回 `READY`（Rust 0.5.2 起，log 不停時滿 max(30 秒, timeout_s) 就不等閒置重探，同一段連續失敗最多 3 次）。
