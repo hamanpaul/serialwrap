@@ -101,5 +101,6 @@
   "feature/stage3-l23-runner": "3028dda",
   "fix/420-yaml-target-authority": "a315d74",
   "fix/418-cancel-recovery-key": "a10d92a",
-  "feature/ci-parallel-tests": "d574a98"
+  "feature/ci-parallel-tests": "d574a98",
+  "feature/v053-binary-size": "7d36fec"
 }
