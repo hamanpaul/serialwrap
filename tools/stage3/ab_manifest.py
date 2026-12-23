@@ -893,10 +893,14 @@ def load_manifest(
     if layer == "l3":
         # 只供報告 notes，不決定能否載入：案例目錄或必要集合的問題仍由 verify_frozen 以違規回報。載入端不得
         # 執行任何命令（含 git；硬體閘門與 harness 身分的拒絕路徑只看 manifest），所以不重跑鎖的完整驗證。
+        # 只用 manifest 宣告的那份輸入算清單：讀到別的內容而之後又還原，報告會寫錯或漏寫。
+        skips: tuple[str, ...] | None = None
         try:
-            skips: tuple[str, ...] | None = tuple(excluded_longrun_invariants(
-                manifest, repo_root=root_path, read_bytes=snapshot.read_bytes, validate_lock=False,
-            ))
+            if all(item is None or snapshot.sha256(_path(root_path, item.path)) == item.sha256
+                   for item in (case_list, case_lock, required_cases_lock)):
+                skips = tuple(excluded_longrun_invariants(
+                    manifest, repo_root=root_path, read_bytes=snapshot.read_bytes, validate_lock=False,
+                ))
         except Exception:  # noqa: BLE001 - 算不出清單時由報告明說，不在載入端新增失敗
             skips = None
         manifest = replace(manifest, longrun_coverage_skips=skips)

@@ -4800,3 +4800,19 @@ def test_load_manifest_computes_the_l3_skip_list_without_running_any_command(tmp
 
     assert commands == []
     assert manifest.longrun_coverage_skips == (_LONGRUN_NOTE_INVARIANT,)
+
+
+def test_load_manifest_does_not_derive_the_skip_list_from_inputs_that_differ_from_the_frozen_sha(tmp_path):
+    """載入時的案例目錄與宣告的 SHA 不符（之後還原即可通過凍結核對）：清單記為無法判定，不得算出別的內容。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case"],
+    )
+    cases_path = tmp_path / "tests" / "acceptance" / "cases.yaml"
+    document = yaml.safe_load(cases_path.read_text(encoding="utf-8"))
+    document["cases"][0]["invariants"] = []
+    cases_path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8", newline="\n")
+
+    assert _load(manifest.source_path).longrun_coverage_skips is None
