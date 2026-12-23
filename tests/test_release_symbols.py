@@ -1,0 +1,463 @@
+"""v053 體積 S3：發布執行檔剝除符號、符號檔以 build-id／SHA-256 配對另存成獨立資產。
+
+守門範圍：
+- mkbundle（Linux `mkbundle.sh`、Windows `mkbundle-windows.ps1`）在計算程式碼指紋之前剝除符號；
+- 符號檔與執行檔的配對（Linux GNU build-id、Windows SHA-256）可驗證，安裝包不含符號檔；
+- release.yml 的 tag、RC（promote）、補傳（workflow_dispatch）三條路徑都上傳符號資產並列進 SHA256SUMS，
+  而且與 `release_assets.py` 的 RC 資產白名單同名。
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts" / "rust"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from release_symbol_fakes import (  # noqa: E402
+    build_id_for,
+    fake_elf,
+    fake_pe,
+    write_linux_pair,
+    write_windows_pair,
+)
+
+pytestmark = [pytest.mark.posix_only]
+
+VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+MKBUNDLE = ROOT / "scripts" / "rust" / "mkbundle.sh"
+MKBUNDLE_WINDOWS = ROOT / "scripts" / "rust" / "mkbundle-windows.ps1"
+RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
+LINUX_BINARIES = ("serialwrap", "serialwrapd")
+WINDOWS_BINARIES = ("serialwrap.exe", "serialwrapd.exe", "sw-com0com-helper.exe")
+
+
+def _symbols():
+    return importlib.import_module("release_symbols")
+
+
+def _assets():
+    return importlib.import_module("release_assets")
+
+
+def _jobs() -> dict:
+    return yaml.safe_load(RELEASE_YML.read_text(encoding="utf-8"))["jobs"]
+
+
+def _job_step(job: str, step_id: str) -> dict:
+    for step in _jobs()[job]["steps"]:
+        if step.get("id") == step_id:
+            return step
+    pytest.fail(f"{job} 缺少 id={step_id!r} 的步驟")
+
+
+def _code(text: str) -> str:
+    """去掉 shell／PowerShell 註解行與 PowerShell 區塊註解，只留程式碼。"""
+    text = re.sub(r"<#.*?#>", "", text, flags=re.S)
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+# ---- mkbundle 的順序守門 ----
+
+
+@pytest.mark.memory_only
+def test_mkbundle_splits_symbols_before_the_code_fingerprint() -> None:
+    code = _code(MKBUNDLE.read_text(encoding="utf-8"))
+    assert "--symbols-out" in code, "mkbundle.sh 必須提供 --symbols-out（符號檔另存位置）"
+    split = re.search(r"^split_release_symbols\(\) \{\n(?P<body>.*?)^\}", code, re.M | re.S)
+    assert split is not None, "mkbundle.sh 缺少 split_release_symbols()"
+    body = split.group("body")
+    for needle in ("--only-keep-debug", "--strip-all", "--add-gnu-debuglink"):
+        assert needle in body, f"split_release_symbols 缺少 {needle}"
+    assert body.index("--only-keep-debug") < body.index("--strip-all") < body.index("--add-gnu-debuglink")
+    # Stage 2／3：daemon 建好後先剝除，指紋取剝除後的檔案；剝除只在 --release-bundle。
+    early_fp = code.index('EARLY_FP="$(sha256sum -- "$DAEMON_SRC"')
+    daemon_split = code.index('split_release_symbols "$DAEMON_SRC"')
+    assert daemon_split < early_fp, "daemon 必須在計算 EARLY_FP 之前剝除符號"
+    guard = code.rfind('if [[ "$RELEASE_BUNDLE" -eq 1 ]]', 0, daemon_split)
+    assert guard != -1 and code.rfind("fi\n", guard, daemon_split) == -1, "剝除只能在 --release-bundle 執行"
+    assert re.search(r'DAEMON_SRC="\$SYMBOL_STAGE/serialwrapd"', code[daemon_split:early_fp])
+    # CLI 在建置後剝除，Stage 1 的 daemon 也在這裡剝除；兩者都要在測試鉤子檢查與組裝之前。
+    cli_split = code.index('split_release_symbols "$BIN_SRC"')
+    assert cli_split < code.index('check_test_hook_markers.py"') < code.index("assemble_bundle\n")
+    # 符號檔與 SYMBOLS.json 由共用工具寫出並驗證 build-id；不得寫進版本根（安裝包）。
+    assert "release_symbols.py\" write-manifest" in code
+    assert "release_symbols.py\" verify-dir" in code
+
+
+@pytest.mark.memory_only
+def test_mkbundle_windows_splits_symbols_before_the_code_fingerprint() -> None:
+    code = _code(MKBUNDLE_WINDOWS.read_text(encoding="utf-8-sig"))
+    for parameter in ("[string]$SymbolsOut", "[string]$SymbolsZipPath"):
+        assert parameter in code, f"mkbundle-windows.ps1 缺少參數 {parameter}"
+    split = re.search(r"function Split-ReleaseSymbols\b.*?\n\}", code, re.S)
+    assert split is not None, "mkbundle-windows.ps1 缺少 Split-ReleaseSymbols"
+    body = split.group(0)
+    assert "--only-keep-debug" in body and "--strip-all" in body
+    assert body.index("--only-keep-debug") < body.index("--strip-all")
+    daemon_split = code.index("Split-ReleaseSymbols 'serialwrapd.exe'")
+    fingerprint = code.index("$fingerprint = (Get-Sha256 (Join-Path $SymbolStage 'serialwrapd.exe'))")
+    assert daemon_split < fingerprint, "Stage 2 daemon 必須在計算指紋之前剝除符號"
+    assert "Split-ReleaseSymbols 'serialwrap.exe'" in code
+    assert "Split-ReleaseSymbols 'sw-com0com-helper.exe'" in code
+    assert "release_symbols.py') 'write-manifest'" in code or "release_symbols.py'), 'write-manifest'" in code
+    assert "--pairing" not in code, "配對方式由平台決定，不得由呼叫端覆寫"
+
+
+@pytest.mark.memory_only
+def test_mkbundle_windows_validator_rejects_symbol_residue() -> None:
+    helper = (ROOT / "scripts" / "rust" / "mkbundle_windows.py").read_text(encoding="utf-8")
+    assert "debug_residue" in helper, "Windows bundle 驗證必須拒收含除錯區段或符號表的執行檔"
+
+
+# ---- 配對與殘留檢查（release_symbols） ----
+
+
+@pytest.mark.memory_only
+def test_elf_build_id_and_residue_are_parsed() -> None:
+    symbols = _symbols()
+    build_id = build_id_for("x")
+    assert symbols.elf_build_id(fake_elf(build_id=build_id)) == build_id.hex()
+    assert symbols.elf_build_id(fake_elf(build_id=None)) is None
+    assert symbols.debug_residue(fake_elf(build_id=build_id)) == []
+    assert ".debug_info" in symbols.debug_residue(fake_elf(build_id=build_id, debug=True))
+    assert ".symtab" in symbols.debug_residue(fake_elf(build_id=build_id, symtab=True))
+    assert symbols.debug_residue(fake_pe()) == []
+    assert ".debug_info" in symbols.debug_residue(fake_pe(debug=True))
+    assert symbols.debug_residue(fake_pe(symtab=True)), "COFF 符號表也算殘留"
+
+
+def _pair(tmp_path: Path, platform: str) -> tuple[dict[str, bytes], dict[str, bytes]]:
+    version_root = tmp_path / "v"
+    symbols_dir = tmp_path / "s"
+    if platform == "linux":
+        write_linux_pair(version_root, symbols_dir, LINUX_BINARIES, VERSION)
+    else:
+        write_windows_pair(version_root, symbols_dir, WINDOWS_BINARIES, VERSION)
+    binaries = {f"bin/{path.name}": path.read_bytes() for path in (version_root / "bin").iterdir()}
+    files = {path.name: path.read_bytes() for path in symbols_dir.iterdir()}
+    return binaries, files
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_matching_symbols_are_accepted(tmp_path: Path, platform: str) -> None:
+    binaries, files = _pair(tmp_path, platform)
+    _symbols().verify_pairing(platform=platform, version=VERSION, binaries=binaries, symbols=files)
+
+
+def _mutations(platform: str):
+    other_id = build_id_for("other")
+    name = LINUX_BINARIES[1] if platform == "linux" else WINDOWS_BINARIES[1]
+
+    def replace_binary(binaries, files, data):
+        binaries[f"bin/{name}"] = data
+
+    def rebuilt_binary(binaries, files):
+        # 重建後的執行檔：build-id／雜湊與符號檔不同。
+        data = fake_elf(build_id=other_id, payload=b"rebuilt") if platform == "linux" else fake_pe(payload=b"rebuilt")
+        replace_binary(binaries, files, data)
+
+    def unstripped_binary(binaries, files):
+        build_id = build_id_for(f"{VERSION}:{name}")
+        data = fake_elf(build_id=build_id, debug=True) if platform == "linux" else fake_pe(debug=True)
+        replace_binary(binaries, files, data)
+
+    def missing_debug_file(binaries, files):
+        del files[f"{name}.debug"]
+
+    def extra_symbol_file(binaries, files):
+        files[".mkbundle-owner"] = b"owner\n"
+
+    def unlisted_binary(binaries, files):
+        binaries["bin/extra-tool" + (".exe" if platform == "windows" else "")] = (
+            fake_elf(build_id=other_id) if platform == "linux" else fake_pe(payload=b"extra")
+        )
+
+    def wrong_version(binaries, files):
+        manifest = json.loads(files["SYMBOLS.json"])
+        manifest["bundle_version"] = "0.0.1"
+        files["SYMBOLS.json"] = json.dumps(manifest).encode()
+
+    def tampered_debug(binaries, files):
+        files[f"{name}.debug"] = files[f"{name}.debug"] + b"\0"
+
+    cases = {
+        "rebuilt_binary": rebuilt_binary,
+        "unstripped_binary": unstripped_binary,
+        "missing_debug_file": missing_debug_file,
+        "extra_symbol_file": extra_symbol_file,
+        "unlisted_binary": unlisted_binary,
+        "wrong_version": wrong_version,
+        "tampered_debug": tampered_debug,
+    }
+    if platform == "linux":
+        def debug_build_id_mismatch(binaries, files):
+            debug = fake_elf(build_id=other_id, debug=True)
+            files[f"{name}.debug"] = debug
+            manifest = json.loads(files["SYMBOLS.json"])
+            for entry in manifest["files"]:
+                if entry["debug_file"] == f"{name}.debug":
+                    entry["debug_sha256"] = hashlib.sha256(debug).hexdigest()
+            files["SYMBOLS.json"] = json.dumps(manifest).encode()
+
+        def missing_build_id(binaries, files):
+            data = fake_elf(build_id=None)
+            binaries[f"bin/{name}"] = data
+            manifest = json.loads(files["SYMBOLS.json"])
+            for entry in manifest["files"]:
+                if entry["binary"] == f"bin/{name}":
+                    entry["binary_sha256"] = hashlib.sha256(data).hexdigest()
+            files["SYMBOLS.json"] = json.dumps(manifest).encode()
+
+        cases["debug_build_id_mismatch"] = debug_build_id_mismatch
+        cases["missing_build_id"] = missing_build_id
+    return cases
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    ("platform", "mutation"),
+    [("linux", name) for name in sorted(_mutations("linux"))] + [("windows", name) for name in sorted(_mutations("windows"))],
+)
+def test_mismatched_symbols_are_rejected(tmp_path: Path, platform: str, mutation: str) -> None:
+    binaries, files = _pair(tmp_path, platform)
+    _mutations(platform)[mutation](binaries, files)
+    with pytest.raises(_symbols().SymbolError):
+        _symbols().verify_pairing(platform=platform, version=VERSION, binaries=binaries, symbols=files)
+
+
+# ---- 發布資產（release_assets）：tag、RC、補傳共用的名稱與驗證 ----
+
+
+def _linux_tar(path: Path, version_root: Path, *, extra: dict[str, bytes] | None = None) -> None:
+    prefix = f"serialwrap-{VERSION}-linux-x86_64"
+    with tarfile.open(path, "w:gz") as tar:
+        for file in sorted((version_root / "bin").iterdir()):
+            tar.add(file, arcname=f"{prefix}/versions/{VERSION}/bin/{file.name}")
+        for name, data in (extra or {}).items():
+            info = tarfile.TarInfo(f"{prefix}/{name}")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+
+def _windows_zip(path: Path, version_root: Path, *, extra: dict[str, bytes] | None = None) -> None:
+    prefix = f"serialwrap-{VERSION}-windows-x86_64"
+    with zipfile.ZipFile(path, "w") as zipped:
+        for file in sorted((version_root / "bin").iterdir()):
+            zipped.write(file, f"{prefix}/versions/{VERSION}/bin/{file.name}")
+            if file.name != "sw-com0com-helper.exe":
+                zipped.write(file, f"{prefix}/bin/{file.name}")
+        for name, data in (extra or {}).items():
+            zipped.writestr(f"{prefix}/{name}", data)
+
+
+def _symbol_archive(path: Path, symbols_dir: Path, platform: str) -> None:
+    top = f"serialwrap-{VERSION}-{platform}-x86_64-debug"
+    if platform == "linux":
+        with tarfile.open(path, "w:gz") as tar:
+            for file in sorted(symbols_dir.iterdir()):
+                tar.add(file, arcname=f"{top}/{file.name}")
+    else:
+        with zipfile.ZipFile(path, "w") as zipped:
+            for file in sorted(symbols_dir.iterdir()):
+                zipped.write(file, f"{top}/{file.name}")
+
+
+def _archives(tmp_path: Path, platform: str, *, bundle_extra: dict[str, bytes] | None = None) -> tuple[Path, Path]:
+    version_root = tmp_path / "v"
+    symbols_dir = tmp_path / "s"
+    if platform == "linux":
+        write_linux_pair(version_root, symbols_dir, LINUX_BINARIES, VERSION)
+        bundle = tmp_path / f"serialwrap-{VERSION}-linux-x86_64.tar.gz"
+        _linux_tar(bundle, version_root, extra=bundle_extra)
+        symbols = tmp_path / f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz"
+    else:
+        write_windows_pair(version_root, symbols_dir, WINDOWS_BINARIES, VERSION)
+        bundle = tmp_path / f"serialwrap-{VERSION}-windows-x86_64.zip"
+        _windows_zip(bundle, version_root, extra=bundle_extra)
+        symbols = tmp_path / f"serialwrap-{VERSION}-windows-x86_64-debug.zip"
+    _symbol_archive(symbols, symbols_dir, platform)
+    return bundle, symbols
+
+
+@pytest.mark.memory_only
+def test_symbol_asset_names_are_whitelisted() -> None:
+    assets = _assets()
+    assert assets.symbol_asset_name(VERSION, "linux") == f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz"
+    assert assets.symbol_asset_name(VERSION, "windows") == f"serialwrap-{VERSION}-windows-x86_64-debug.zip"
+    for kind, guide in (("rc", "RC-INSTALL.md"), ("release", "RELEASE-INSTALL.md")):
+        assert assets.expected_asset_names(VERSION, kind) == {
+            f"serialwrap-{VERSION}-linux-x86_64.tar.gz",
+            f"serialwrap-{VERSION}-windows-x86_64.zip",
+            f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
+            f"serialwrap-{VERSION}-windows-x86_64-debug.zip",
+            guide,
+            "SHA256SUMS",
+        }
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_symbol_assets_verify_against_the_bundle_archive(tmp_path: Path, platform: str) -> None:
+    bundle, symbols = _archives(tmp_path, platform)
+    _assets().verify_symbol_assets(version=VERSION, platform=platform, bundle_archive=bundle, symbols_archive=symbols)
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_bundle_archive_must_not_ship_symbol_files(tmp_path: Path, platform: str) -> None:
+    bundle, symbols = _archives(tmp_path, platform, bundle_extra={f"versions/{VERSION}/bin/serialwrapd.debug": b"x"})
+    with pytest.raises(_assets().ReleaseValidationError, match="符號"):
+        _assets().verify_symbol_assets(version=VERSION, platform=platform, bundle_archive=bundle, symbols_archive=symbols)
+
+
+@pytest.mark.process_rpc
+def test_verify_symbols_cli_reports_mismatch(tmp_path: Path) -> None:
+    bundle, symbols = _archives(tmp_path / "a", "linux")
+    other_bundle, _ = _archives(tmp_path / "b", "windows")
+    command = [sys.executable, str(ROOT / "scripts/rust/release_assets.py"), "verify-symbols", "--platform", "linux",
+               "--version", VERSION, "--bundle", str(bundle), "--symbols", str(symbols)]
+    ok = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    bad = subprocess.run(command[:-4] + ["--bundle", str(other_bundle), "--symbols", str(symbols)],
+                         capture_output=True, text=True, timeout=60, check=False)
+    assert bad.returncode != 0
+
+
+# ---- release.yml：tag、RC、補傳 ----
+
+
+@pytest.mark.memory_only
+def test_linux_tag_job_packages_verifies_and_uploads_symbols() -> None:
+    mkbundle = _job_step("publish-linux-bundle", "mkbundle")["run"]
+    assert '--symbols-out "$RUNNER_TEMP/symbols/serialwrap-${VERSION}-linux-x86_64-debug"' in mkbundle
+    symbols = _job_step("publish-linux-bundle", "symbols")["run"]
+    for needle in (
+        'symbols_name="serialwrap-${VERSION}-linux-x86_64-debug"',
+        "--exclude=.mkbundle-owner",
+        '>> SHA256SUMS',
+        "sha256sum -c SHA256SUMS",
+        "release_assets.py verify-symbols --platform linux",
+    ):
+        assert needle in symbols, f"symbols 步驟缺少 {needle!r}"
+    steps = [step.get("id") for step in _jobs()["publish-linux-bundle"]["steps"]]
+    assert steps.index("package") < steps.index("symbols") < steps.index("upload")
+    upload = _job_step("publish-linux-bundle", "upload")["run"]
+    assert '"dist/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz"' in upload
+
+
+@pytest.mark.memory_only
+def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols() -> None:
+    job = "publish-windows-bundle"
+    mkbundle = _job_step(job, "mkbundle")["run"]
+    assert '-SymbolsOut "$out-debug"' in mkbundle and '-SymbolsZipPath "dist\\$name-debug.zip"' in mkbundle
+    assert "release_assets.py verify-symbols --platform windows" in mkbundle
+    guard = _job_step(job, "refuse-dispatch-overwrite")["run"]
+    assert 'symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"' in guard
+    upload = _job_step(job, "upload")["run"]
+    for needle in (
+        'symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"',
+        'sed -i "/  ${symbols_name}$/d"',
+        '"dist/${symbols_name}"',
+        '--pattern "${symbols_name}"',
+    ):
+        assert needle in upload, f"upload 步驟缺少 {needle!r}"
+    probe = _job_step(job, "mingw-probe")["run"]
+    assert "objcopy" in probe, "MinGW 探測必須確認 objcopy（剝除與另存符號）"
+
+
+@pytest.mark.memory_only
+def test_rc_promotion_uploads_symbol_assets() -> None:
+    create = next(
+        step["run"] for step in _jobs()["promote-rc-assets"]["steps"] if step["name"].startswith("Create formal draft")
+    )
+    for platform, suffix in (("linux", "tar.gz"), ("windows", "zip")):
+        assert f'"$formal_assets/serialwrap-${{VERSION}}-{platform}-x86_64-debug.{suffix}"' in create
+    tool = (ROOT / "scripts" / "rust" / "publish_rc_assets.sh").read_text(encoding="utf-8")
+    for needle in ("--linux-symbols", "--windows-symbols", "-debug.tar.gz", "-debug.zip"):
+        assert needle in tool, f"publish_rc_assets.sh 缺少 {needle!r}"
+
+
+@pytest.mark.memory_only
+def test_backfill_and_rc_whitelists_use_the_same_asset_names() -> None:
+    assets = _assets()
+    version = "9.8.7"
+    guard = _job_step("publish-windows-bundle", "refuse-dispatch-overwrite")["run"]
+    upload = _job_step("publish-windows-bundle", "upload")["run"]
+    rendered = (guard + upload).replace("${VERSION}", version)
+    for platform in ("windows",):
+        assert assets.symbol_asset_name(version, platform) in rendered
+    linux_upload = _job_step("publish-linux-bundle", "upload")["run"].replace("${VERSION}", version)
+    assert assets.symbol_asset_name(version, "linux") in linux_upload
+    whitelist = assets.expected_asset_names(version, "release")
+    uploaded = set(re.findall(r"serialwrap-9\.8\.7-[a-z0-9_.-]+", rendered + linux_upload))
+    assert uploaded <= whitelist, f"補傳／tag 路徑上傳了白名單外的資產：{sorted(uploaded - whitelist)}"
+
+
+# ---- RC 路徑：prepare-rc-assets／validate-assets／prepare-formal-assets ----
+
+
+def _rc_assets(tmp_path: Path) -> Path:
+    rc = importlib.import_module("test_release_rc_workflow")
+    return rc._assets(tmp_path)
+
+
+def _rewrite_sums(assets: Path) -> None:
+    names = sorted(path.name for path in assets.iterdir() if path.name != "SHA256SUMS")
+    (assets / "SHA256SUMS").write_text(
+        "".join(f"{hashlib.sha256((assets / name).read_bytes()).hexdigest()}  {name}\n" for name in names),
+        encoding="ascii",
+    )
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_rc_assets_require_the_symbol_asset(tmp_path: Path, platform: str) -> None:
+    assets = _rc_assets(tmp_path)
+    (assets / _assets().symbol_asset_name(VERSION, platform)).unlink()
+    _rewrite_sums(assets)
+    with pytest.raises(_assets().ReleaseValidationError, match="debug"):
+        _assets().validate_assets(
+            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit="a" * 40, assets_dir=assets
+        )
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_rc_assets_reject_symbols_from_another_build(tmp_path: Path, platform: str) -> None:
+    assets = _rc_assets(tmp_path / "a")
+    other = _rc_assets(tmp_path / "b")
+    name = _assets().symbol_asset_name(VERSION, platform)
+    # 另一次建置（同版本）的符號檔：把其中一個執行檔換成不同內容後重新產生，雜湊與 build-id 都不同。
+    rc = importlib.import_module("test_release_rc_workflow")
+    bundle = rc._bundle(tmp_path / "c", platform)
+    version_root = bundle / "versions" / VERSION
+    symbols_dir = rc._symbols_dir(bundle)
+    for path in symbols_dir.iterdir():
+        path.unlink()
+    if platform == "linux":
+        write_linux_pair(version_root, symbols_dir, ("serialwrap", "serialwrapd-other"), VERSION)
+    else:
+        write_windows_pair(version_root, symbols_dir, ("serialwrap.exe", "serialwrapd-other.exe"), VERSION)
+    (assets / name).unlink()
+    _symbol_archive(assets / name, symbols_dir, platform)
+    _rewrite_sums(assets)
+    assert (other / name).is_file()
+    with pytest.raises(_assets().ReleaseValidationError):
+        _assets().validate_assets(
+            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit="a" * 40, assets_dir=assets
+        )

@@ -1,0 +1,339 @@
+//! v053 體積 S1：`\N{名稱}` 查表的逐一等價、正規化、拒收與「執行檔不內嵌 .tsv」守門。
+//!
+//! 對照來源是 repo 的 `unicode_names.tsv`，一律在執行期讀檔；本檔不得以 `include_str!`／`include_bytes!`
+//! 內嵌它，否則「執行檔不含 .tsv 內容」的位元組特徵檢查會被測試自己污染。
+
+use std::collections::HashSet;
+
+use super::unicode_tables::unicode_name;
+
+/// 名稱表允許的字元（大寫英文字母、數字、空白、連字號）。
+const NAME_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -";
+
+fn tsv_text() -> String {
+    std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/pyre/unicode_names.tsv"
+    ))
+    .expect("讀取 unicode_names.tsv")
+}
+
+fn tsv_rows(text: &str) -> Vec<(&str, char)> {
+    text.lines()
+        .map(|line| {
+            let (name, hex) = line.split_once('\t').expect("名稱與碼位以 TAB 分隔");
+            let codepoint = u32::from_str_radix(hex, 16).expect("十六進位碼位");
+            (name, char::from_u32(codepoint).expect("合法碼位"))
+        })
+        .collect()
+}
+
+/// 固定種子的 xorshift64*，讓拒收測試每次產生同一組名稱（可重現）。
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+#[test]
+fn every_tsv_name_resolves_to_its_codepoint() {
+    let text = tsv_text();
+    let rows = tsv_rows(&text);
+    assert_eq!(rows.len(), 143_514, "名稱表列數");
+    let mismatches: Vec<String> = rows
+        .iter()
+        .filter(|(name, expected)| unicode_name(name) != Some(*expected))
+        .take(20)
+        .map(|(name, expected)| {
+            format!(
+                "{name} → {:?}（預期 U+{:04X}）",
+                unicode_name(name),
+                *expected as u32
+            )
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "名稱解析與 .tsv 不同：{mismatches:?}"
+    );
+}
+
+#[test]
+fn ascii_case_is_folded_like_the_current_table() {
+    // 現行實作只做 ASCII 大寫化（含 CJK／韓文等推導名稱）；大小寫混用的名稱必須解析到同一碼位。
+    let text = tsv_text();
+    let mut rng = Rng(0x5eed_0001);
+    for (name, expected) in tsv_rows(&text) {
+        let lower = name.to_ascii_lowercase();
+        assert_eq!(unicode_name(&lower), Some(expected), "{lower}");
+        let mixed: String = name
+            .chars()
+            .map(|ch| {
+                if rng.below(2) == 0 {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        assert_eq!(unicode_name(&mixed), Some(expected), "{mixed}");
+    }
+}
+
+#[test]
+fn aliases_resolve_like_the_current_table() {
+    // `pyre_unicode_aliases.tsv` 的別名已併入名稱表；抽查控制字元、縮寫與更正名。
+    for (name, codepoint) in [
+        ("LINE FEED", 0x0a),
+        ("LF", 0x0a),
+        ("NEW LINE", 0x0a),
+        ("BYTE ORDER MARK", 0xfeff),
+        ("NBSP", 0xa0),
+        ("ZWJ", 0x200d),
+        ("NULL", 0x00),
+        ("DELETE", 0x7f),
+        (
+            "PRESENTATION FORM FOR VERTICAL RIGHT WHITE LENTICULAR BRACKET",
+            0xfe18,
+        ),
+    ] {
+        assert_eq!(unicode_name(name), char::from_u32(codepoint), "{name}");
+        assert_eq!(
+            unicode_name(&name.to_ascii_lowercase()),
+            char::from_u32(codepoint),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn whitespace_and_underscore_variants_are_rejected() {
+    // 現行實作不做空白或底線正規化：只要與表內名稱不逐字相同（忽略 ASCII 大小寫）就拒絕。
+    let text = tsv_text();
+    let rows = tsv_rows(&text);
+    let known: HashSet<&str> = rows.iter().map(|(name, _)| *name).collect();
+    for (name, _) in &rows {
+        let mut variants = vec![
+            format!(" {name}"),
+            format!("{name} "),
+            format!("{name}\t"),
+            format!("{name}\n"),
+            format!("\u{a0}{name}"),
+            name.replace(' ', "_"),
+            name.replace(' ', "  "),
+            name.replace(' ', "\t"),
+            name.replace(' ', ""),
+            name.replace('-', " "),
+            name.replace('-', "_"),
+        ];
+        variants.retain(|variant| variant != name && !known.contains(variant.as_str()));
+        for variant in variants {
+            assert_eq!(unicode_name(&variant), None, "{variant:?}");
+        }
+    }
+}
+
+#[test]
+fn non_ascii_lookalikes_are_rejected() {
+    // ASCII 大寫化不會把這些字元變成表內名稱。
+    for name in [
+        "ＡＢＡＣＵＳ",
+        "ABACUſ",
+        "\u{212a}EYBOARD",
+        "LATİN SMALL LETTER A",
+        "LATIN SMALL LETTER A\u{0301}",
+        "CJK UNIFIED IDEOGRAPH-４E00",
+        "HANGUL SYLLABLE ＧＡ",
+        "",
+        "\u{0}",
+        "ABACUS\u{0}",
+    ] {
+        assert_eq!(unicode_name(name), None, "{name:?}");
+    }
+}
+
+#[test]
+fn random_names_are_rejected() {
+    let text = tsv_text();
+    let known: HashSet<String> = tsv_rows(&text)
+        .into_iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let mut rng = Rng(0x5eed_0002);
+    let mut checked = 0usize;
+    while checked < 200_000 {
+        let length = 1 + rng.below(48);
+        let name: String = (0..length)
+            .map(|_| NAME_ALPHABET[rng.below(NAME_ALPHABET.len())] as char)
+            .collect();
+        if known.contains(&name) {
+            continue;
+        }
+        assert_eq!(unicode_name(&name), None, "{name:?}");
+        checked += 1;
+    }
+}
+
+#[test]
+fn single_character_edits_are_rejected() {
+    // 每個表內名稱各做一次「改一字元」「刪一字元」「插一字元」；結果若不在表內就必須拒絕。
+    let text = tsv_text();
+    let rows = tsv_rows(&text);
+    let known: HashSet<&str> = rows.iter().map(|(name, _)| *name).collect();
+    let mut rng = Rng(0x5eed_0003);
+    let mut rejected = 0usize;
+    for (name, _) in &rows {
+        let bytes = name.as_bytes();
+        let position = rng.below(bytes.len());
+        let mut index = rng.below(NAME_ALPHABET.len());
+        if NAME_ALPHABET[index] == bytes[position] {
+            index = (index + 1) % NAME_ALPHABET.len();
+        }
+        let mut substituted = bytes.to_vec();
+        substituted[position] = NAME_ALPHABET[index];
+        let mut deleted = bytes.to_vec();
+        deleted.remove(position);
+        let mut inserted = bytes.to_vec();
+        inserted.insert(
+            rng.below(bytes.len() + 1),
+            NAME_ALPHABET[rng.below(NAME_ALPHABET.len())],
+        );
+        for edited in [substituted, deleted, inserted] {
+            let edited = String::from_utf8(edited).expect("ASCII");
+            if known.contains(edited.as_str()) {
+                continue;
+            }
+            assert_eq!(unicode_name(&edited), None, "{name} → {edited:?}");
+            rejected += 1;
+        }
+    }
+    assert!(rejected > 400_000, "實際檢查的變造名稱太少：{rejected}");
+}
+
+#[test]
+fn cjk_names_outside_the_unified_ranges_are_rejected() {
+    let text = tsv_text();
+    let rows = tsv_rows(&text);
+    let cjk: HashSet<u32> = rows
+        .iter()
+        .filter(|(name, _)| name.starts_with("CJK UNIFIED IDEOGRAPH-"))
+        .map(|(_, ch)| *ch as u32)
+        .collect();
+    assert_eq!(cjk.len(), 97_046, "CJK 統一漢字筆數");
+    // 每一段的前一碼與後一碼（不在表內者）都要拒絕；另含 0、BMP 尾、平面上限與超出 Unicode 的值。
+    let mut probes: Vec<u32> = vec![0, 0x41, 0x33ff, 0xffff, 0x10ffff, 0x110000, 0xffff_ffff];
+    for &codepoint in &cjk {
+        for neighbour in [codepoint.wrapping_sub(1), codepoint + 1] {
+            if !cjk.contains(&neighbour) {
+                probes.push(neighbour);
+            }
+        }
+    }
+    for codepoint in probes {
+        let name = format!("CJK UNIFIED IDEOGRAPH-{codepoint:X}");
+        assert_eq!(unicode_name(&name), None, "{name}");
+    }
+    for name in [
+        "CJK UNIFIED IDEOGRAPH-",
+        "CJK UNIFIED IDEOGRAPH-04E00",
+        "CJK UNIFIED IDEOGRAPH-+4E00",
+        "CJK UNIFIED IDEOGRAPH- 4E00",
+        "CJK UNIFIED IDEOGRAPH-4E00 ",
+        "CJK UNIFIED IDEOGRAPH-4E0G",
+        "CJK UNIFIED IDEOGRAPH-0X4E00",
+        "CJK UNIFIED IDEOGRAPH--4E00",
+        "CJK UNIFIED IDEOGRAPH-4E00-",
+        "CJK UNIFIED IDEOGRAPH 4E00",
+        "CJK UNIFIED IDEOGRAPH-100000000",
+        "CJK UNIFIED IDEOGRAPH-1000000004E00",
+    ] {
+        assert_eq!(unicode_name(name), None, "{name:?}");
+    }
+}
+
+#[test]
+fn invalid_hangul_syllable_names_are_rejected() {
+    let text = tsv_text();
+    let known: HashSet<String> = tsv_rows(&text)
+        .into_iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    assert_eq!(
+        known
+            .iter()
+            .filter(|name| name.starts_with("HANGUL SYLLABLE "))
+            .count(),
+        11_172
+    );
+    for name in [
+        "HANGUL SYLLABLE ",
+        "HANGUL SYLLABLE G",
+        "HANGUL SYLLABLE KKA",
+        "HANGUL SYLLABLE NGA",
+        "HANGUL SYLLABLE GGGA",
+        "HANGUL SYLLABLE GAX",
+        "HANGUL SYLLABLE GAGGG",
+        "HANGUL SYLLABLE GA ",
+        "HANGUL SYLLABLE  GA",
+        "HANGUL SYLLABLE GA-",
+        "HANGUL SYLLABLE 1",
+        "HANGUL SYLLABLEGA",
+        "HANGUL SYLLABLE-GA",
+    ] {
+        assert!(!known.contains(name), "{name:?} 不應在表內");
+        assert_eq!(unicode_name(name), None, "{name:?}");
+    }
+    // 由韓文字母拼出的隨機字串：不在表內者一律拒絕。
+    let letters = b"ABCDEGHIJKLMNOPRSTUWY";
+    let mut rng = Rng(0x5eed_0004);
+    for _ in 0..100_000 {
+        let length = 1 + rng.below(8);
+        let tail: String = (0..length)
+            .map(|_| letters[rng.below(letters.len())] as char)
+            .collect();
+        let name = format!("HANGUL SYLLABLE {tail}");
+        if !known.contains(&name) {
+            assert_eq!(unicode_name(&name), None, "{name:?}");
+        }
+    }
+}
+
+#[test]
+fn test_binary_does_not_embed_the_name_table_text() {
+    // 以 .tsv 開頭三列與中段三列為位元組特徵（執行期由檔案組出，不是字面常數）；
+    // 本測試執行檔連結了 sw-proto 的 `unicode_name`，若名稱表仍以 .tsv 原文內嵌，特徵就會出現。
+    let text = tsv_text();
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let head = lines[..3].concat();
+    let middle = lines[70_000..70_003].concat();
+    let executable = std::env::current_exe().expect("目前測試執行檔路徑");
+    let bytes = std::fs::read(&executable).expect("讀取測試執行檔");
+    assert_eq!(
+        unicode_name("ABACUS"),
+        Some('\u{1f9ee}'),
+        "確認查表函式確實被連結"
+    );
+    for signature in [head, middle] {
+        assert!(
+            !contains_subslice(&bytes, signature.as_bytes()),
+            "{} 內含 unicode_names.tsv 原文：{signature:?}",
+            executable.display()
+        );
+    }
+}

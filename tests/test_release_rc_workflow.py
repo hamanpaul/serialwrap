@@ -20,6 +20,9 @@ import release_assets  # noqa: E402
 import com0com_digest  # noqa: E402
 import extract_com0com  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_symbol_fakes import write_linux_pair, write_windows_pair  # noqa: E402
+
 pytestmark = [pytest.mark.posix_only]
 # 目前版本取自 repo 的 VERSION；release_assets 以同一檔核對 tag，升版時不必改本檔。
 VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -27,10 +30,22 @@ COMMIT = "a" * 40
 COM0COM_FIXTURE = ROOT / "crates" / "sw-cli" / "tests" / "fixtures" / "com0com-component" / "optional" / "com0com"
 
 
+def _symbols_dir(bundle: Path) -> Path:
+    """`_bundle` 把剝除後執行檔的符號檔放在 bundle 旁的 `<bundle>-debug`（與 mkbundle 的預設位置相同）。"""
+    return bundle.with_name(bundle.name + "-debug")
+
+
 def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str = COMMIT) -> Path:
     name = f"serialwrap-{VERSION}-{platform}-x86_64"
     version_root = root / name / "versions" / VERSION
     (version_root / "bin").mkdir(parents=True)
+    # v053 S3：版本根的執行檔是剝除後的假 ELF／PE，符號檔與 SYMBOLS.json 另放在 bundle 旁。
+    if platform == "linux":
+        write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd"), VERSION)
+    else:
+        write_windows_pair(
+            version_root, root / f"{name}-debug", ("serialwrap.exe", "serialwrapd.exe", "sw-com0com-helper.exe"), VERSION
+        )
     manifest = {
         "bundle_version": VERSION,
         "stage": stage,
@@ -46,7 +61,6 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
         for payload_name in extract_com0com.REQUIRED_FILES:
             (component_dir / payload_name).write_bytes(f"fixture-payload:{payload_name}".encode("ascii"))
         helper = version_root / "bin" / "sw-com0com-helper.exe"
-        helper.write_bytes(b"fixture-helper")
         manifest["components"]["com0com"] = {
             "optional": True,
             "default_selected": False,
@@ -59,20 +73,18 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
             "license_file": "optional/com0com/LICENSE-GPLv2.txt",
             "source_offer_file": "optional/com0com/SOURCE.md",
             "provenance_file": "optional/com0com/PROVENANCE.json",
-            "helper": {"path": "bin/sw-com0com-helper.exe", "sha256": hashlib.sha256(b"fixture-helper").hexdigest()},
+            "helper": {"path": "bin/sw-com0com-helper.exe", "sha256": hashlib.sha256(helper.read_bytes()).hexdigest()},
             "default_pair": ["COM20", "COM21"],
         }
     (version_root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (version_root / "bin" / "serialwrap").write_bytes(b"cli")
-    (version_root / "bin" / "serialwrapd").write_bytes(b"daemon")
     root_bin = root / name / "bin"
     root_bin.mkdir()
     if platform == "linux":
         (root_bin / "serialwrap").symlink_to(f"../versions/{VERSION}/bin/serialwrap")
         (root_bin / "serialwrapd").symlink_to(f"../versions/{VERSION}/bin/serialwrapd")
     else:
-        (root_bin / "serialwrap.exe").write_bytes(b"stable-cli")
-        (root_bin / "serialwrapd.exe").write_bytes(b"stable-daemon")
+        shutil.copyfile(version_root / "bin" / "serialwrap.exe", root_bin / "serialwrap.exe")
+        shutil.copyfile(version_root / "bin" / "serialwrapd.exe", root_bin / "serialwrapd.exe")
         (root_bin / "current-release.json").write_text(
             json.dumps({"bundle_version": VERSION, "dir": f"versions/{VERSION}"}), encoding="utf-8"
         )
@@ -91,6 +103,8 @@ def _assets(tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT) ->
         tag_commit=COMMIT,
         linux_bundle=linux,
         windows_bundle=windows,
+        linux_symbols=_symbols_dir(linux),
+        windows_symbols=_symbols_dir(windows),
         guide=guide,
         out_dir=out,
     )
@@ -154,6 +168,8 @@ def test_prepared_rc_assets_include_stage2_bundles_guide_and_matching_sums(tmp_p
     assert set(report["assets"]) == {
         f"serialwrap-{VERSION}-linux-x86_64.tar.gz",
         f"serialwrap-{VERSION}-windows-x86_64.zip",
+        f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
+        f"serialwrap-{VERSION}-windows-x86_64-debug.zip",
         "RC-INSTALL.md",
     }
 
@@ -267,6 +283,8 @@ def test_rc_asset_with_non_stage2_manifest_is_rejected(tmp_path: Path) -> None:
             tag_commit=COMMIT,
             linux_bundle=linux,
             windows_bundle=windows,
+            linux_symbols=_symbols_dir(linux),
+            windows_symbols=_symbols_dir(windows),
             guide=guide,
             out_dir=tmp_path / "assets",
         )
@@ -285,6 +303,8 @@ def test_rc_bundle_manifest_must_match_tag_commit(tmp_path: Path) -> None:
             tag_commit=COMMIT,
             linux_bundle=linux,
             windows_bundle=windows,
+            linux_symbols=_symbols_dir(linux),
+            windows_symbols=_symbols_dir(windows),
             guide=guide,
             out_dir=tmp_path / "assets",
         )
@@ -314,6 +334,8 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
     bundle_names = {
         f"serialwrap-{VERSION}-linux-x86_64.tar.gz",
         f"serialwrap-{VERSION}-windows-x86_64.zip",
+        f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
+        f"serialwrap-{VERSION}-windows-x86_64-debug.zip",
     }
     bundle_bytes = {name: (assets / name).read_bytes() for name in bundle_names}
     guide = tmp_path / "release-install.md"
