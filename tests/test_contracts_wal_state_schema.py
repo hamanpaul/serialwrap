@@ -157,7 +157,7 @@ def _command_prompt_decision_cross_field_violations(meta: dict[str, Any]) -> lis
     - wal_after_seq <= wal_through_seq
     - candidate_start <= candidate_end
     - cut_start is None or cut_start == candidate_start
-    - completed 的 decision_mono_ns 不早於 quiet_anchor_mono_ns + quiet_required_ns
+    - completed 的 decision_mono_ns 早於 quiet_anchor_mono_ns + quiet_required_ns，若且唯若 reasons 含 quiet_starved（BC-30）
     """
     violations: list[str] = []
 
@@ -193,7 +193,10 @@ def _command_prompt_decision_cross_field_violations(meta: dict[str, Any]) -> lis
         decision_mono = _non_bool_int("decision_mono_ns")
         if all(value is not None for value in (quiet_anchor, quiet_required, decision_mono)):
             due = quiet_anchor + quiet_required
-            if decision_mono < due:
+            starved = "quiet_starved" in (meta.get("reasons") or [])
+            if starved and decision_mono >= due:
+                violations.append(f"quiet_starved 但 decision_mono_ns({decision_mono}) >= 靜置期限({due})")
+            if not starved and decision_mono < due:
                 violations.append(
                     f"decision_mono_ns({decision_mono}) < quiet_anchor_mono_ns + "
                     f"quiet_required_ns({due})"
@@ -564,6 +567,35 @@ def test_wal_command_prompt_decision_validates() -> None:
             candidate_position="tail",
             decision_kind="deadline",
         ),
+        # BC-30（issue 363）：以飢餓上限採用，decision 早於 anchor＋Q（100＋55＝155）。
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["quiet_starved", "middle_prompt", "post_prompt_lines"],
+            partial=True,
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=154,
+            rx_activity_generation=5,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_starved"],
+            partial=True,
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=154,
+            rx_activity_generation=5,
+            candidate_position="tail",
+            decision_kind="completed",
+        ),
     ]
     for meta in valid_metas:
         validator.validate({**base, "meta": meta})
@@ -699,6 +731,52 @@ def test_wal_command_prompt_decision_invalid_rejected() -> None:
             candidate_position="middle",
             decision_kind="deadline",
         ),
+        # quiet_starved（BC-30）：不得與 quiet_settled／quiet_not_reached 並存、只用於 completed、須帶完整觀測欄位。
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["quiet_settled", "quiet_starved", "middle_prompt", "post_prompt_lines"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=154,
+            rx_activity_generation=5,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_not_reached", "quiet_starved"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=154,
+            rx_activity_generation=5,
+            candidate_position="tail",
+            decision_kind="deadline",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_starved"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=154,
+            rx_activity_generation=5,
+            candidate_position="tail",
+            decision_kind="deadline",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_starved"],
+        ),
         # boundary_proven 與 heuristic / reasons 矛盾
         _sample_command_prompt_decision(method="regex_tail", heuristic=True, boundary_proven=True),
         _sample_command_prompt_decision(
@@ -753,7 +831,8 @@ def test_wal_command_prompt_decision_cross_field_invariants() -> None:
     assert props["cut_start"].get("x-constraint") == "cut_start == null || cut_start == candidate_start"
     assert (
         props["decision_mono_ns"].get("x-constraint")
-        == "decision_kind == completed implies decision_mono_ns >= quiet_anchor_mono_ns + quiet_required_ns"
+        == "decision_kind == completed implies (reasons contains quiet_starved) == "
+        "(decision_mono_ns < quiet_anchor_mono_ns + quiet_required_ns)"
     )
 
     base = {
@@ -789,6 +868,32 @@ def test_wal_command_prompt_decision_cross_field_invariants() -> None:
             quiet_required_ns=55,
             quiet_anchor_mono_ns=100,
             decision_mono_ns=155,
+            rx_activity_generation=4,
+            candidate_position="tail",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=True,
+            boundary_proven=True,
+            reasons=["quiet_starved", "middle_prompt", "post_prompt_lines"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=154,
+            rx_activity_generation=4,
+            candidate_position="middle",
+            decision_kind="completed",
+        ),
+        _sample_command_prompt_decision(
+            method="exact_literal",
+            heuristic=False,
+            boundary_proven=True,
+            reasons=["quiet_starved"],
+            observation_mode="line_quiet",
+            quiet_required_ns=55,
+            quiet_anchor_mono_ns=100,
+            decision_mono_ns=154,
             rx_activity_generation=4,
             candidate_position="tail",
             decision_kind="completed",
@@ -837,6 +942,23 @@ def test_wal_command_prompt_decision_cross_field_invariants() -> None:
                 decision_kind="completed",
             ),
             "decision_mono_ns(154) < quiet_anchor_mono_ns + quiet_required_ns(155)",
+        ),
+        (
+            "quiet_starved 但已滿 Q",
+            _sample_command_prompt_decision(
+                method="exact_literal",
+                heuristic=False,
+                boundary_proven=True,
+                reasons=["quiet_starved"],
+                observation_mode="line_quiet",
+                quiet_required_ns=55,
+                quiet_anchor_mono_ns=100,
+                decision_mono_ns=155,
+                rx_activity_generation=4,
+                candidate_position="tail",
+                decision_kind="completed",
+            ),
+            "quiet_starved 但 decision_mono_ns(155) >= 靜置期限(155)",
         ),
     ]
     for label, meta, expected_err in negative_cases:

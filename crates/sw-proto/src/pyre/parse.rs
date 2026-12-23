@@ -116,6 +116,52 @@ pub(super) struct ParsedPattern {
     pub global_flags: u32,
 }
 
+impl ParsedPattern {
+    /// 去掉式子最後的結尾錨點；剩下的部分不是「只看左側內容」時回 `None`（條件見 `super::compile_open_ended`）。
+    pub fn without_final_anchor(&self) -> Option<ParsedPattern> {
+        let mut open = self.clone();
+        if let Expr::Sequence(items) = &mut open.expression {
+            while matches!(
+                items.last(),
+                Some(Expr::Anchor(Anchor::End { .. } | Anchor::AbsoluteEnd))
+            ) {
+                items.pop();
+            }
+        }
+        open.expression.depends_only_on_left().then_some(open)
+    }
+}
+
+impl Expr {
+    /// 在某個位置能否成立，只由該位置左側與已消耗的內容決定。
+    fn depends_only_on_left(&self) -> bool {
+        match self {
+            Expr::Empty
+            | Expr::Literal(_)
+            | Expr::Dot
+            | Expr::Category(_)
+            | Expr::CharacterClass { .. }
+            | Expr::Anchor(Anchor::Start | Anchor::AbsoluteStart) => true,
+            Expr::Sequence(items) | Expr::Alternation(items) => {
+                items.iter().all(Expr::depends_only_on_left)
+            }
+            Expr::NonCapture(body)
+            | Expr::Capture { body, .. }
+            | Expr::ScopedFlags { body, .. } => body.depends_only_on_left(),
+            Expr::Repeat { body, mode, .. } => {
+                !matches!(mode, RepeatMode::Possessive) && body.depends_only_on_left()
+            }
+            Expr::Anchor(Anchor::End { .. } | Anchor::AbsoluteEnd)
+            | Expr::WordBoundary { .. }
+            | Expr::Backreference { .. }
+            | Expr::Conditional { .. }
+            | Expr::LookAhead { .. }
+            | Expr::LookBehind { .. }
+            | Expr::Atomic(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Width {
     min: usize,

@@ -2405,6 +2405,54 @@ fn command_prompt_decision_meta_matches_contract_schema() {
     );
 }
 
+/// BC-30（issue 363）：WAL 寫出前的檢查接受 `quiet_starved`，只限 `completed`、早於靜置期限，且不與
+/// `quiet_settled`／`quiet_not_reached` 並存；沒有 `quiet_starved` 的 `completed` 仍不得早於靜置期限。
+#[test]
+fn i363_quiet_starved_meta_is_accepted_only_before_quiet_due() {
+    let middle = |quiet: &[&'static str]| -> Vec<&'static str> {
+        quiet.iter().copied().chain(["middle_prompt", "post_prompt_lines"]).collect()
+    };
+    // (說明, reasons, candidate_position, decision_kind, decision_mono_ns, 是否接受)；anchor=100、Q=55。
+    let cases = [
+        ("中間候選以上限採用", middle(&["quiet_starved"]), "middle", "completed", 154, true),
+        ("尾端候選以上限採用", vec!["quiet_starved"], "tail", "completed", 154, true),
+        ("滿 Q 採用", middle(&["quiet_settled"]), "middle", "completed", 155, true),
+        ("未滿 Q 而沒有 quiet_starved", middle(&["quiet_settled"]), "middle", "completed", 154, false),
+        ("已滿 Q 卻記 quiet_starved", middle(&["quiet_starved"]), "middle", "completed", 155, false),
+        ("期限結算記 quiet_starved", middle(&["quiet_starved"]), "middle", "deadline", 154, false),
+        ("與 quiet_settled 並存", middle(&["quiet_settled", "quiet_starved"]), "middle", "completed", 154, false),
+        ("與 quiet_not_reached 並存", vec!["quiet_not_reached", "quiet_starved"], "tail", "deadline", 154, false),
+    ];
+    for (what, reasons, position, kind, decided_at, accepted) in cases {
+        let (w, _fs, _clock) = writer(DEFAULT_ROTATE);
+        let is_middle = position == "middle";
+        let mut meta = build_command_prompt_decision_meta(
+            "exact_literal", is_middle, true, &reasons, 1, 2, 3, 0, 20, 0, 1, 9, 19, Some(9), is_middle,
+        );
+        meta.insert("observation_mode", PyValue::from("line_quiet"));
+        for (key, value) in [
+            ("quiet_required_ns", 55),
+            ("quiet_anchor_mono_ns", 100),
+            ("decision_mono_ns", decided_at),
+            ("rx_activity_generation", 7),
+        ] {
+            meta.insert(key, PyValue::Int(PyInt::Small(value)));
+        }
+        meta.insert("candidate_position", PyValue::from(position));
+        meta.insert("decision_kind", PyValue::from(kind));
+        let appended = w.append(WalAppendReq {
+            com: "COM0",
+            dir: "META",
+            source: "system",
+            payload: b"",
+            cmd_id: Some("cmd-starved"),
+            loss_flag: false,
+            meta: Some(meta),
+        });
+        assert_eq!(appended.ok, accepted, "{what}：{appended:?} error={:?}", w.health().last_write_error);
+    }
+}
+
 #[test]
 fn command_prompt_decision_meta_cross_rotation_and_paged_range() {
     let (w, fs, clock) = writer(400);

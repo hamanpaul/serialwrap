@@ -694,6 +694,20 @@ pub struct SessionCore {
     custody_poll_armed: bool,
     /// issue 364：人機仲裁閘門的等待命令與計時器。
     human_gate: human_gate::HumanGateState,
+    /// issue 355：孤兒輸入到期計時應排定的時刻（`None`＝不應有任何 `OrphanInputExpiry`）。
+    orphan_timer_at: Option<Mono>,
+    /// issue 355：`orphan_timer_at` 自上次取用後已改變。
+    orphan_timer_dirty: bool,
+    /// issue 355：已離線 client（同一 lifetime）的離線標記；只在其仍有 lane 項目或延後移除時保留（restore_front 用）。
+    offline_marks: HashMap<(String, u64), crate::deferred::OrphanMark>,
+    /// issue 355（O8）：在途孤兒回放於 BC-02 失效時記下的 reason（以 lane seq 為 key），結算為未送出時據以記錄。
+    orphan_inflight_reasons: HashMap<u64, &'static str>,
+    /// issue 355（O10）：已交給命令佇列、尚未開始執行的孤兒整行；開始、丟棄或離開佇列時移除。
+    orphan_lines: Vec<console::QueuedOrphanLine>,
+    /// issue 355：正在 `start_next` 內（命令啟動鎖不可重入）；每個事件開頭歸零，處理中 panic 也不會殘留。
+    start_next_active: bool,
+    /// issue 355（O5）：沒有 effect 出口的路徑（撤銷回放授權時放回前端）產生的孤兒丟棄紀錄，於事件結尾送出。
+    orphan_pending_fx: Vec<Effect>,
     /// 單次事件的帳本觀測值；事件結束即丟棄，不保存第二份生命週期狀態。
     custody_observation: Option<crate::custody::CustodyBarrier>,
     /// 本事件明確發出 AdoptBridge 的 epoch；不能從既有 conn_epoch 推定這次已完成所有權移交。
@@ -719,6 +733,8 @@ pub struct SessionCore {
     device_present: bool,
     /// P7 Task 5：readiness reprobe 進度（`reprobe_attempts`／`next_reprobe_at`／`reprobe_exhausted`、single-flight）。
     reprobe: crate::reprobe::ReprobeState,
+    /// issue 361（R361-4）：log 不停時重探的進度；READY 時歸零。
+    busy_reprobe: crate::reprobe::BusyReprobe,
     /// i300 使用共用 reprobe 預算後，release／clear 取消等待但不得重置該預算。
     i300_retry_budget_active: bool,
     /// i300 的開埠在途標記；延遲完成仍受既有世代與生命週期屏障約束。
@@ -1126,6 +1142,13 @@ impl SessionCore {
             release_claim: None,
             custody_poll_armed: false,
             human_gate: human_gate::HumanGateState::default(),
+            orphan_timer_at: None,
+            orphan_timer_dirty: false,
+            offline_marks: HashMap::new(),
+            orphan_inflight_reasons: HashMap::new(),
+            orphan_lines: Vec::new(),
+            start_next_active: false,
+            orphan_pending_fx: Vec::new(),
             custody_observation: None,
             custody_transfers: Vec::new(),
             custody_attach_replies: Vec::new(),
@@ -1138,6 +1161,7 @@ impl SessionCore {
             device_delivery_validator: None,
             device_present: false,
             reprobe: crate::reprobe::ReprobeState::default(),
+            busy_reprobe: crate::reprobe::BusyReprobe::default(),
             i300_retry_budget_active: false,
             pending_not_found_retry: None,
             login_rx_before: None,
@@ -1390,8 +1414,10 @@ impl SessionCore {
             panic!("測試注入的 session actor panic");
         }
 
+        self.start_next_active = false;
         let mut effects = self.dispatch_with_handoff(ev, now);
         effects.0.extend(self.human_gate_after_event(now));
+        effects.0.extend(self.orphan_input_after_event(now));
         effects
     }
 
@@ -3149,6 +3175,12 @@ impl SessionCore {
             self.quiet_since = None;
         }
         self.state = state;
+        // R361-4：登入、重探與 reboot recovery 的失敗都經此落在 ATTACHED，每次都重新計滿 `T_busy`；READY 結束這一段。
+        match state {
+            SessionState::Ready => self.busy_reprobe = crate::reprobe::BusyReprobe::default(),
+            SessionState::Attached => self.busy_reprobe.note_failure(now),
+            _ => {}
+        }
         if !self.is_passthrough()
             && matches!(self.state, SessionState::Attached | SessionState::Ready)
         {
@@ -6696,6 +6728,8 @@ impl SessionCore {
             }
             return Vec::new();
         }
+        self.busy_reprobe
+            .on_rx((self.last_rx_mono != 0).then_some(self.last_rx_mono), now);
         self.last_rx_mono = now;
         self.last_rx_at = Some(self.wall_iso());
         // RX 恢復即重臂 transport stall 一次性告警（#150，Python `_mark_session_rx`）。
@@ -6898,6 +6932,7 @@ impl SessionCore {
             TimerEvent::BindWaitTimeout { id } => self.bind_wait_timeout(id, now),
             TimerEvent::CustodyPoll => self.custody_poll(now),
             TimerEvent::HumanGateExpiry { at } => self.human_gate_timer(at),
+            TimerEvent::OrphanInputExpiry { at } => self.orphan_input_timer(at),
             _ => Vec::new(),
         }
     }
@@ -7091,11 +7126,27 @@ impl SessionCore {
             profile: &self.profile,
         };
         let was_failed = self.quiet.failed;
-        let action = crate::reprobe::prepare(&mut self.reprobe, &mut self.quiet, &input, now);
+        // R361-4：log 不停的路徑另要求 console 沒有人在用——human 行或半行在途（與人機仲裁閘門同一個判斷），或 agent 的
+        // interactive lease 未到期。lease 只在這裡查：run 起跑後 `interactive_open` 會拒絕，不會再出現新的 lease。
+        let agent_lease = self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| !lease.is_human() && !lease.expired(now));
+        let rx = &self.deps.rx;
+        let action = crate::reprobe::prepare_with_busy(
+            &mut self.reprobe,
+            &mut self.quiet,
+            &input,
+            &mut self.busy_reprobe,
+            &|| agent_lease || rx.human_line_snapshot(now).in_flight(),
+            now,
+        );
         if !was_failed && self.quiet.failed {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
         }
         if probe_busy && action.is_some() {
+            // 規劃後沒有真的送出：不消耗 log 不停時的重探次數（下方最終驗證不通過亦同）。
+            self.busy_reprobe.cancel_planned();
             self.reprobe.inflight = false;
             return Vec::new();
         }
@@ -7173,6 +7224,7 @@ impl SessionCore {
                     self.deps.fence.with(|f| f.reconfirm_pending = false);
                 }
                 if !valid {
+                    self.busy_reprobe.cancel_planned();
                     self.reprobe.inflight = false;
                     return Vec::new();
                 }
@@ -7206,7 +7258,14 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
-                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
+                let fsm_gen = self.generations.fsm_gen;
+                self.begin_login_probe_guard(epoch, fsm_gen);
+                if self.busy_reprobe.planned() {
+                    // R361-4：log 不停時的重探在第一個 TX 之前再查一次 human 行與半行。
+                    self.deps
+                        .fence
+                        .with(|f| f.login_yields_to_human_line = Some((epoch, fsm_gen)));
+                }
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::AutoReprobe,
@@ -7254,7 +7313,18 @@ impl SessionCore {
             .take()
             .map(|run| run.waiters)
             .unwrap_or_default();
-        let mut effects = self.auto_reprobe_converge(result, now, probe_failed_after_tx);
+        let mut effects = if result
+            == crate::login_fsm::LoginOutcome::Aborted(crate::login_fsm::LoginAbort::HumanLine)
+        {
+            // R361-4：第一個 TX 之前發現 human 行或半行而取消。零 TX，所以不是一次失敗：狀態、錯誤碼與次數都不變，
+            // 也不排退避；human 行結束後的下一個 tick 照一般條件再規劃。
+            self.reprobe.inflight = false;
+            self.reprobe.next_reprobe_at = None;
+            self.busy_reprobe.cancel_planned();
+            Vec::new()
+        } else {
+            self.auto_reprobe_converge(result, now, probe_failed_after_tx)
+        };
         // 等在 auto run 上的手動 attach／recover：以新世代重新 probe（第一個起 run，其餘加入等待）。
         for (reply, kind) in deferred {
             effects.extend(self.reprobe_existing_bridge(reply, kind, now));
@@ -8338,7 +8408,18 @@ impl SessionCore {
         None
     }
 
+    /// 出列並啟動下一筆命令。issue 355：出列時惰性結束過期 lease 會走到回放點，孤兒整行由此提交而重入；命令啟動鎖
+    /// 不可重入，內層只留在佇列，由外層同一輪（或下一次出列）處理。
     fn start_next(&mut self, now: Mono) -> Vec<Effect> {
+        if std::mem::replace(&mut self.start_next_active, true) {
+            return Vec::new();
+        }
+        let effects = self.start_next_locked(now);
+        self.start_next_active = false;
+        effects
+    }
+
+    fn start_next_locked(&mut self, now: Mono) -> Vec<Effect> {
         let fence = self.deps.fence.clone();
         let _start_gate = fence.lock_command_start();
         let mut effects = Vec::new();
@@ -8359,6 +8440,8 @@ impl SessionCore {
         if self.fg_slot_busy() || self.state != SessionState::Ready {
             return effects;
         }
+        // issue 355（O10）：出列之前先丟棄已逾時的孤兒整行；到期計時還沒處理時也絕不執行過期的整行。
+        self.drop_stale_orphan_lines(now, &mut effects);
         loop {
             let (mut command, was_parked) = if let Some(parked) = self.replay_parked.take() {
                 if self.parked_terminal(&parked.cmd_id) {
@@ -8450,6 +8533,8 @@ impl SessionCore {
                 );
                 continue;
             }
+            // issue 355（O10）：從這裡起視為開始執行，之後照一般 human 命令處理，不再有孤兒紀錄。
+            self.orphan_line_started(&command.cmd_id);
             if mode == "interactive" {
                 // Python 先 `_begin_foreground_operation_locked`（關 admission）再 `_open_interactive_locked`：
                 // admission 已關時 human owner 只記為 pending，不會搶走現有 raw owner。

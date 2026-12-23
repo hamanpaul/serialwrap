@@ -17,6 +17,7 @@ usage() {
 
 只有在擁有者確認建立該 RC tag 與 GitHub prerelease 後才可執行。
 本工具只封裝 gate 已驗證的 Linux／Windows 候選 bundle，不會建置或修改執行檔；輸出目錄不得已存在。
+Release 頁面內容由 scripts/rust/release_notes.py 依 changelog.d/ 產生（含相對上一個 RC 的變更）；上一個 RC 的 tag 須在本機（git fetch --tags）。
 EOF
 }
 
@@ -66,6 +67,14 @@ if [[ -e "$OUT" ]]; then
 fi
 
 TAG_COMMIT="$(git -C "$ROOT" rev-parse --verify "refs/tags/${TAG}^{commit}")"
+# Release 頁面內容由 release_notes.py 產生（issue 357）：相對上一個 RC／上一個正式版的 fragment 變更，再接試裝說明。
+# 先於封裝與任何 gh 呼叫執行，失敗（例如找不到上一個 RC 的 tag）時不留下輸出目錄；內容檔不屬於資產，放在暫存檔。
+NOTES="$(mktemp --suffix=.md)"
+trap 'rm -f "$NOTES"' EXIT
+NOTES_ARGS=()
+if [[ -n "$REPO" ]]; then NOTES_ARGS+=(--repo-url "https://github.com/${REPO}"); fi
+python3 "$ROOT/scripts/rust/release_notes.py" --repo "$ROOT" --tag "$TAG" \
+  --append-file "$ROOT/docs/rust-refactor/stage2-rc-install.md" --out "$NOTES" "${NOTES_ARGS[@]}"
 # 以共用證據的候選身分記錄驗證 Linux bundle 位元組，拒絕同 HEAD 重建但非 gate 實測的 bundle。
 python3 "$ROOT/scripts/rust/gate_shared_evidence.py" check-candidate-bundle \
   --shared-evidence "$SHARED_EVIDENCE" --candidate-bundle "$LINUX_BUNDLE"
@@ -140,7 +149,7 @@ fi
 VERSION="$(tr -d ' \n' < "$ROOT/VERSION")"
 gh release create "$TAG" "${GH_ARGS[@]}" \
   --verify-tag --prerelease --title "$TAG" \
-  --notes-file "$OUT/RC-INSTALL.md" \
+  --notes-file "$NOTES" \
   "$OUT/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
   "$OUT/serialwrap-${VERSION}-windows-x86_64.zip" \
   "$OUT/SHA256SUMS" "$OUT/RC-INSTALL.md"

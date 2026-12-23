@@ -1,6 +1,8 @@
 # r2f2d6 情況表對照（h4 全部節點已交付；最終驗收與 L1 登記見末節 h4d3）
 
 > **0.5.1 產品 Q＝0（擁有者決定，2026-12-08）**：0.5.1 產品不啟用 line 靜置觀察期（`OpRunner::spawn` 取 `line_quiet::product_quiet_ns_for_uart`，值為 0），公式與機制保留給 0.5.2。本表的「Q」列因此改由 override 明確注入公式值驗證機制本身，預期行為不變：sw-core 測試台 `ActorRig::formula_line_quiet`／`formula_line_quiet_controlled` 與 sw-daemon 測試台 `ServiceRig::build_formula_line_quiet*`（以 `set_line_quiet_formula_for_test` 各 session 依自己的 UART 設定注入）。下文出現的 `production_line_quiet*`、`build_product_line_quiet*` 為改名前的名稱，現在分別是 `formula_line_quiet*`、`build_formula_line_quiet*`；「產品值」「產品 Q」一律指該注入的公式值。0.5.1 的產品值（Q＝0）另由 `bc22_q_off_product_noisy_console_completes_without_q`、`bc22_q_off_product_plain_command_completes_at_prompt_batch`（產品 rig，不設 override）與 `line_quiet::tests::bc22_product_line_quiet_is_off_in_0_5_1` 驗證。
+>
+> **0.5.2 起（BC-30，issue 363）**：產品 Q 恢復為公式值，並加上飢餓上限 C（500 ms，且不小於 2Q）。上述三個 0.5.1 產品值測試沿用原名，預期改為 0.5.2 產品值；「公式 Q」與產品值相同，本表各列的等待不超過 C，預期不變。上限的情況表見 `crates/sw-core/tests/i363_quiet_starvation.rs`。
 
 **範圍狀態：**列 151～187 的既有向量與列 169 已逐子例列出；列 188～224 為 h4b 子例（均已交付；各列「紅綠」欄記錄修前紅燈，最終綠燈見末節 h4d3），列 004、123、124、144 已由 h4c 完成。列 169 的批次 hook 自 h4c6b 起在靜置未滿分支先做一次純分類（只在 test-fakes hook 安裝時執行，不寫 evidence、不觸發 decision／evaluated hook），於「該批分類完成、尚未提交」時發出，三子例逐批斷言已分類出候選且仍 running；Q override 為 55,555,555 ns。
 
