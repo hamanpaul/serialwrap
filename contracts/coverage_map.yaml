@@ -1151,6 +1151,7 @@ entries:
     - cargo:sw-core::wal_writer::i363_quiet_starved_meta_is_accepted_only_before_quiet_due
     - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_equals_search_at_every_position
     - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_is_unavailable_for_lookaround_and_references
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_is_unavailable_for_open_ended_form
     - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_work_is_linear
     owner_phase: P7
   bc:BC-31:

@@ -144,7 +144,7 @@ impl LineMatcher {
 
 #[cfg(test)]
 mod tests {
-    use crate::pyre::{compile, PyFlags};
+    use crate::pyre::{compile, compile_open_ended, PyFlags};
 
     /// 固定種子的 xorshift。
     fn next(state: &mut u64, bound: usize) -> usize {
@@ -216,5 +216,13 @@ mod tests {
             let regex = compile(pattern, PyFlags(0)).expect("測試 regex");
             assert!(regex.line_matcher().is_none(), "{pattern}");
         }
+    }
+
+    /// issue 361 去掉結尾錨點的式子不等於原 pattern，不得拿原 pattern 重新解析成逐字比對。
+    #[test]
+    fn i363_line_matcher_is_unavailable_for_open_ended_form() {
+        let open = compile_open_ended(r".*[$#] $", PyFlags(0)).expect("測試 regex").expect("可去掉錨點");
+        assert!(open.line_matcher().is_none());
+        assert!(compile(r".*[$#] $", PyFlags(0)).expect("測試 regex").line_matcher().is_some());
     }
 }

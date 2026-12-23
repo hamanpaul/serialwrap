@@ -71,7 +71,8 @@ pub enum CompileError {
 #[derive(Clone)]
 pub struct PyRegex {
     pattern: String,
-    flags: PyFlags,
+    /// 重新解析 `pattern` 用；`compile_open_ended` 的式子已去掉結尾錨點、不等於 `pattern`，記為 `None`。
+    flags: Option<PyFlags>,
     regex: Option<Regex>,
     large_literal_repeat: Option<LargeLiteralRepeat>,
 }
@@ -114,13 +115,15 @@ pub enum CompletionCheck {
 }
 
 impl PyRegex {
-    /// 對同一個 pattern 的單行可延續比對；pattern 含 lookaround、反向參照等無法延續的語法時為 `None`。
+    /// 對同一個 pattern 的單行可延續比對；pattern 含 lookaround、反向參照等無法延續的語法，或本身是
+    /// [`compile_open_ended`] 的結果時為 `None`。
     pub fn line_matcher(&self) -> Option<LineMatcher> {
+        let flags = self.flags?;
         // 深層巢狀的 pattern 要在大堆疊的執行緒上解析，不值得為此支援。
         if self.regex.is_none() || estimated_group_depth(&self.pattern) > 64 {
             return None;
         }
-        let parsed = parse::parse(&self.pattern, self.flags).ok()?;
+        let parsed = parse::parse(&self.pattern, flags).ok()?;
         LineMatcher::new(&translate::translate_single_line(&parsed).ok()?)
     }
 
@@ -269,7 +272,7 @@ pub fn compile_open_ended(pat: &str, flags: PyFlags) -> Result<Option<PyRegex>, 
     let Some(open) = parse::parse(pat, flags)?.without_final_anchor() else {
         return Ok(None);
     };
-    let regex = build(pat, &open, false)?;
+    let regex = build(pat, &open, None, false)?;
     Ok(regex.search("").is_none().then_some(regex))
 }
 
@@ -295,12 +298,13 @@ fn compile_mode(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, C
 }
 
 fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, CompileError> {
-    build(pat, &parse::parse(pat, flags)?, capturing)
+    build(pat, &parse::parse(pat, flags)?, Some(flags), capturing)
 }
 
 fn build(
     pat: &str,
     parsed: &parse::ParsedPattern,
+    flags: Option<PyFlags>,
     capturing: bool,
 ) -> Result<PyRegex, CompileError> {
     if let parse::Expr::Repeat {
