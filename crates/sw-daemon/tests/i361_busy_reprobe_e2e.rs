@@ -43,9 +43,9 @@ fn install_replies(dev: &FakeDevice) {
     );
 }
 
-/// 推進 50 ms 並送一行 log，等 actor 處理完這一行（RX 靜默不得超過 3 s 的虛擬時間）。
+/// 送一行 log，等 actor 處理完這一行，再推進 50 ms。先送再推進：重探由推進時鐘後的 Tick 發起，這一行 log 因此不會
+/// 和假裝置對重探的回應落在同一次讀取。
 fn push_log(rig: &ServiceRig, dev: &FakeDevice) {
-    rig.clock.advance(STEP);
     let rx = rig
         .mgr
         .actor_snapshot_for_test(&rig.mgr.session_ids()[0])
@@ -59,6 +59,7 @@ fn push_log(rig: &ServiceRig, dev: &FakeDevice) {
             .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(10)),
         "actor 須處理完這一行 log"
     );
+    rig.clock.advance(STEP);
 }
 
 /// 已規劃重探（`next_reprobe_at` 有值）。連續讀兩次：第二次一定晚於推進時鐘後的那個 Tick。
@@ -90,7 +91,7 @@ fn i361_service_same_chunk_failure_busy_reprobe_reaches_ready() {
     assert_eq!(first["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
     assert_eq!(dev.tx_since(0), b"\n", "第一次登入只送出 probe");
 
-    // 失敗時刻不晚於此刻；`T_busy` 前 1 s 之前都不得重探。
+    // 失敗時刻不晚於此刻；到期前 2 s 為止都不得重探。
     let observed = rig.clock.mono_ns();
     while rig.clock.mono_ns() < observed + T_BUSY_NS - 2_000_000_000 {
         push_log(&rig, &dev);

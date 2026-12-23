@@ -719,6 +719,8 @@ pub struct SessionCore {
     device_present: bool,
     /// P7 Task 5：readiness reprobe 進度（`reprobe_attempts`／`next_reprobe_at`／`reprobe_exhausted`、single-flight）。
     reprobe: crate::reprobe::ReprobeState,
+    /// issue 361（R361-4）：log 不停時重探的進度；READY 時歸零。
+    busy_reprobe: crate::reprobe::BusyReprobe,
     /// i300 使用共用 reprobe 預算後，release／clear 取消等待但不得重置該預算。
     i300_retry_budget_active: bool,
     /// i300 的開埠在途標記；延遲完成仍受既有世代與生命週期屏障約束。
@@ -1138,6 +1140,7 @@ impl SessionCore {
             device_delivery_validator: None,
             device_present: false,
             reprobe: crate::reprobe::ReprobeState::default(),
+            busy_reprobe: crate::reprobe::BusyReprobe::default(),
             i300_retry_budget_active: false,
             pending_not_found_retry: None,
             login_rx_before: None,
@@ -3149,6 +3152,12 @@ impl SessionCore {
             self.quiet_since = None;
         }
         self.state = state;
+        // R361-4：登入、重探與 reboot recovery 的失敗都經此落在 ATTACHED，每次都重新計滿 `T_busy`；READY 結束這一段。
+        match state {
+            SessionState::Ready => self.busy_reprobe = crate::reprobe::BusyReprobe::default(),
+            SessionState::Attached => self.busy_reprobe.note_failure(now),
+            _ => {}
+        }
         if !self.is_passthrough()
             && matches!(self.state, SessionState::Attached | SessionState::Ready)
         {
@@ -6696,6 +6705,8 @@ impl SessionCore {
             }
             return Vec::new();
         }
+        self.busy_reprobe
+            .on_rx((self.last_rx_mono != 0).then_some(self.last_rx_mono), now);
         self.last_rx_mono = now;
         self.last_rx_at = Some(self.wall_iso());
         // RX 恢復即重臂 transport stall 一次性告警（#150，Python `_mark_session_rx`）。
@@ -7091,11 +7102,20 @@ impl SessionCore {
             profile: &self.profile,
         };
         let was_failed = self.quiet.failed;
-        let action = crate::reprobe::prepare(&mut self.reprobe, &mut self.quiet, &input, now);
+        // 規劃後沒有真的送出時（下方兩個提早返回），不消耗 log 不停時的重探次數。
+        let busy_before = self.busy_reprobe.clone();
+        let action = crate::reprobe::prepare_with_busy(
+            &mut self.reprobe,
+            &mut self.quiet,
+            &input,
+            &mut self.busy_reprobe,
+            now,
+        );
         if !was_failed && self.quiet.failed {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
         }
         if probe_busy && action.is_some() {
+            self.busy_reprobe = busy_before;
             self.reprobe.inflight = false;
             return Vec::new();
         }
@@ -7173,6 +7193,7 @@ impl SessionCore {
                     self.deps.fence.with(|f| f.reconfirm_pending = false);
                 }
                 if !valid {
+                    self.busy_reprobe = busy_before;
                     self.reprobe.inflight = false;
                     return Vec::new();
                 }

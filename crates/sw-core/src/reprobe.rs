@@ -55,34 +55,67 @@ const REPROBE_BACKOFF_S: f64 = 2.0;
 const REPROBE_MAX_INTERVAL_S: f64 = 15.0;
 /// `REPROBE_MAX_ATTEMPTS`。
 pub const REPROBE_MAX_ATTEMPTS: u32 = 10;
-/// R361-4：log 不停時的重探，RX 未曾靜默且持續至少這麼久（`T_busy = max(30 s, timeout_s)` 的下限）。
+/// R361-4（BC-33）：log 不停時的重探，RX 未曾靜默且持續至少這麼久（`T_busy = max(30 s, timeout_s)` 的下限）。
 pub const REPROBE_BUSY_MIN_S: f64 = 30.0;
 /// R361-4：同一段連續失敗最多幾次不等靜默的重探（`N_busy`，計入 `REPROBE_MAX_ATTEMPTS`）。
 pub const REPROBE_BUSY_MAX_ATTEMPTS: u32 = 3;
 /// `UBOOT_FALLBACK_PROMPTS`。
 pub const UBOOT_FALLBACK_PROMPTS: [&str; 3] = ["^=> $", "^U-Boot> $", "^CFE> $"];
 
-/// R361-4：log 不停時重探的進度（尚未接線：只有介面，行為與 `prepare` 相同）。
+/// R361-4（issue 361，BC-33）：log 不停時重探的進度。
+///
+/// 一段連續失敗從第一次失敗起算，到 READY 或 RX 靜默滿 3 s 為止；失敗碼換成集合內的另一個碼仍算同一段。
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct BusyReprobe {}
-
-impl BusyReprobe {
-    /// 登入或重探失敗。
-    pub fn note_failure(&mut self, _now: Mono) {}
-
-    /// 收到 RX；`last_rx` 為前一次 RX。
-    pub fn on_rx(&mut self, _last_rx: Option<Mono>, _now: Mono) {}
+pub struct BusyReprobe {
+    /// `T_busy` 的起點：最近一次失敗，或失敗之後 RX 靜默滿 3 s 再恢復的時刻。
+    since: Option<Mono>,
+    /// 本段已經用掉的非靜默重探次數。
+    used: u32,
 }
 
-/// 同 `prepare`，另帶 log 不停時的重探進度。
-pub fn prepare_with_busy(
-    r: &mut ReprobeState,
-    q: &mut QuietState,
-    inp: &ReprobeInput,
-    _busy: &mut BusyReprobe,
-    now: Mono,
-) -> Option<ReprobeAction> {
-    prepare(r, q, inp, now)
+impl BusyReprobe {
+    /// 登入或重探失敗：重新計滿 `T_busy`，次數不重給。
+    pub fn note_failure(&mut self, now: Mono) {
+        self.since = Some(now);
+    }
+
+    /// 收到 RX；`last_rx` 為前一次 RX。兩次相隔滿 3 s 即結束這一段，之後另起一段。
+    pub fn on_rx(&mut self, last_rx: Option<Mono>, now: Mono) {
+        if rx_idle_enough(last_rx, now) {
+            self.used = 0;
+            self.since = self.since.map(|_| now);
+        }
+    }
+
+    /// 可略過靜默閘：ATTACHED、失敗碼在集合內、本段還有次數，且 RX 未曾靜默已滿 `T_busy`。
+    ///
+    /// console unlock profile 不適用（OD-121 D6 a）：解鎖流程要求 RX 靜默，在 log 中重探只會落到不可重探的
+    /// `CONSOLE_UNLOCK_IDLE_TIMEOUT`，反而失去原本靜默後的自動恢復。
+    fn eligible(&self, inp: &ReprobeInput, now: Mono) -> bool {
+        let template = &inp.profile.template;
+        let t_busy = secs_ns(template.timeout_s.max(REPROBE_BUSY_MIN_S));
+        busy_candidate(inp)
+            && template.console_unlock_env.as_deref().is_none_or(str::is_empty)
+            && self.used < REPROBE_BUSY_MAX_ATTEMPTS
+            && self.since.is_some_and(|since| now.saturating_sub(since) >= t_busy)
+    }
+}
+
+/// R361-4 的適用狀態與失敗碼（OD-121 D2 b）。`RX_FLOOD` 保留靜默閘；`READY_NONCE_TIMEOUT` 本來就不可重探。
+fn busy_candidate(inp: &ReprobeInput) -> bool {
+    inp.state == "ATTACHED"
+        && matches!(
+            inp.last_error,
+            Some(
+                "READY_PROMPT_TIMEOUT"
+                    | "POST_LOGIN_CMD_TIMEOUT"
+                    | "BCM_PROMPT_TIMEOUT"
+                    | "SHELL_PROMPT_TIMEOUT"
+                    | "PRPL_PROMPT_TIMEOUT"
+                    | "LOGIN_PROMPT_TIMEOUT"
+                    | "PROMPT_UNAVAILABLE"
+            )
+        )
 }
 
 fn secs_ns(s: f64) -> Mono {
@@ -124,12 +157,24 @@ fn rx_idle_enough(last_rx_mono: Option<Mono>, now: Mono) -> bool {
     }
 }
 
-/// `_prepare_reprobe_locked` 13 步。`Attach` 時呼叫端負責 `state=ATTACHING`、`last_error=None`（本函式已記一次 attempt）；
-/// `Probe` 時設 `inflight`（single-flight）與下次時間。
+/// `_prepare_reprobe_locked` 13 步，不含 log 不停時的重探（Python 基線）。
 pub fn prepare(
     r: &mut ReprobeState,
     q: &mut QuietState,
     inp: &ReprobeInput,
+    now: Mono,
+) -> Option<ReprobeAction> {
+    prepare_with_busy(r, q, inp, &mut BusyReprobe::default(), now)
+}
+
+/// `_prepare_reprobe_locked` 13 步，另帶 log 不停時的重探進度（R361-4：只略過 RX 靜默這一道，其餘守門不變）。
+/// `Attach` 時呼叫端負責 `state=ATTACHING`、`last_error=None`（本函式已記一次 attempt）；`Probe` 時設 `inflight`
+/// （single-flight）與下次時間。
+pub fn prepare_with_busy(
+    r: &mut ReprobeState,
+    q: &mut QuietState,
+    inp: &ReprobeInput,
+    busy: &mut BusyReprobe,
     now: Mono,
 ) -> Option<ReprobeAction> {
     if inp.by_id.is_empty() || inp.released || !inp.device_present {
@@ -177,7 +222,8 @@ pub fn prepare(
     if !ready_reconfirm && !is_reprobe_prompt_error(inp.state, inp.last_error) {
         return None;
     }
-    if !rx_idle_enough(inp.last_rx_mono, now) {
+    let via_busy = !rx_idle_enough(inp.last_rx_mono, now);
+    if via_busy && !busy.eligible(inp, now) {
         return None;
     }
     if inp.human_active {
@@ -190,6 +236,9 @@ pub fn prepare(
             }
             r.next_reprobe_at = Some(now.saturating_add(backoff(r.attempts)));
             r.inflight = true;
+            if via_busy {
+                busy.used += 1;
+            }
             Some(ReprobeAction::Probe)
         }
         "DETACHED" => {

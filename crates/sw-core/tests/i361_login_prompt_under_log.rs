@@ -318,6 +318,19 @@ fn i361_boundary_midline_log_fragment_op3() {
 // B 組補充：R361-5 第 2 項的守門與邊界紀錄上限（情況表沒有列，屬同一規則）。
 
 #[test]
+fn i361_boundary_ignores_old_prompt_followed_by_control_bytes() {
+    // bash 收到 Enter 後先送 `ESC[?2004l CR`：清理後的視窗尾端仍是 TX 之前的舊 prompt。狀態雖然在本步邊界之後，
+    // 內容卻是邊界之前的，不得命中。
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nroot@opi:~# ")
+        .rx_after(0.5, "\x1b[?2004l\r")
+        .rx_after(0.5, "echo __READY__deadbeef\r\n__READY__deadbeef\r\n")
+        .build();
+    assert_eq!(probe(&rig, &op3()), not_ready("READY_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), T_P);
+}
+
+#[test]
 fn i361_boundary_rejects_bootloader_prompt() {
     // U-Boot 的 `=> ` 之後才印文字：邊界狀態命中 brcm 的寬鬆 regex，但屬 bootloader prompt，不得採用。
     let rig = LoginRig::new()
