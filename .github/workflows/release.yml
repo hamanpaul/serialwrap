@@ -251,7 +251,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
 
     steps:
       - name: Check out repository
@@ -317,7 +317,7 @@ jobs:
       - name: Verify every collected test ran exactly once
         env:
           SHARD_RESULT: ${{ needs.publish-pytest-shard.result }}
-        run: python3 scripts/ci/shard_tests.py verify --env linux --shards 9 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+        run: python3 scripts/ci/shard_tests.py verify --env linux --shards 8 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
 
   publish-pytest-re2:
     # 有 google-re2 的一輪（#91 re2 線性引擎路徑），與 publish-pytest-shard 平行執行、互不等待（不得 needs 其他測試 job）。

@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   # 整套 pytest 分批平行（一批一個 job；同名 job 是匯總，結論代表「整套通過」）：
-  # - pytest-shard：無 re2 的整套分 9 批；pytest 核對全部批次的報告，每支收集到的測試恰好執行一次才通過。
+  # - pytest-shard：無 re2 的整套分 8 批；pytest 核對全部批次的報告，每支收集到的測試恰好執行一次才通過。
   # - pytest-re2：安裝 google-re2，只跑可能受 re2 影響的測試檔（範圍由原始碼算出，理由與守門見該 job）。
   # - pytest-windows-shard：hosted Windows 免驅動 L1 分 7 批；pytest-windows 核對並合併成原本的 artifact。
   # 分批規則、權重檔與重產方式見 scripts/ci/shard_tests.py；改批數時 matrix 與匯總的 --shards 必須一起改（tests/test_rust_ci_workflow.py 會核對）。
@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false  # 一批紅時其餘照跑，一輪就露出全部失敗（PR #278 同一原則）
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,7 +98,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           SHARD_RESULT: ${{ needs.pytest-shard.result }}
-        run: python3 scripts/ci/shard_tests.py verify --env linux --shards 9 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+        run: python3 scripts/ci/shard_tests.py verify --env linux --shards 8 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
       - name: L1 必要集合鎖只增檢查（對 PR base，P2-T13 R5-F3）
         # PR #278：十輪內鎖檢查 0 次執行，一輪只露一層；測試步驟紅時仍須執行本步驟。
         # `!cancelled()` 只取代預設的 `success()`：失敗步驟的結論不變，job 仍以失敗結束（不是 continue-on-error）。
