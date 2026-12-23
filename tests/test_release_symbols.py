@@ -460,6 +460,7 @@ def test_symbol_asset_names_are_whitelisted() -> None:
     for kind, guide in (("rc", "RC-INSTALL.md"), ("release", "RELEASE-INSTALL.md")):
         assert assets.expected_asset_names(VERSION, kind) == {
             f"serialwrap-{VERSION}-linux-x86_64.tar.gz",
+            f"serialwrap-{VERSION}-linux-x86_64.tar.xz",
             f"serialwrap-{VERSION}-windows-x86_64.zip",
             f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
             f"serialwrap-{VERSION}-windows-x86_64-debug.zip",

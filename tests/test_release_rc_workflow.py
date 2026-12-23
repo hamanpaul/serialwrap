@@ -769,7 +769,7 @@ def test_v053_validate_rejects_xz_whose_content_differs_from_gzip(tmp_path: Path
                 target.addfile(member, source.extractfile(member) if member.isfile() else None)
     (assets / LINUX_XZ).write_bytes(lzma.compress(raw.getvalue()))
     _rewrite_sums(assets)
-    with pytest.raises(release_assets.ReleaseValidationError, match="xz"):
+    with pytest.raises(release_assets.ReleaseValidationError, match=r"tar\.xz 與 \S+\.tar\.gz 的內容不同"):
         release_assets.validate_assets(
             tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
         )
