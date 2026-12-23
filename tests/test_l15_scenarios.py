@@ -882,9 +882,9 @@ def _bridge_ab_cases() -> list[tuple[str, str, pathlib.Path]]:
     lock = json.loads(
         (REPO_ROOT / "tests" / "acceptance" / "stage3_required_cases.lock.json").read_text(encoding="utf-8")
     )
-    table = disposition.load_disposition(REPO_ROOT / disposition.CONTRACT_FILE, lock=lock)
     cases_yaml = REPO_ROOT / "tests" / "acceptance" / "cases.yaml"
     runners = disposition.runner_by_case(cases_yaml)
+    table = disposition.load_disposition(REPO_ROOT / disposition.CONTRACT_FILE, lock=lock, case_runners=runners)
     catalog = {row["case_id"]: row for row in _yaml(cases_yaml)["cases"]}
     return [
         (case_id, catalog[case_id]["suite"], REPO_ROOT / catalog[case_id]["source_ref"])

@@ -2530,7 +2530,7 @@ def test_na_does_not_make_baseline_invalid(tmp_path: Path):
     import fakes_disposition as fd
 
     mod = importlib.import_module("tools.stage3.disposition")
-    table = mod.load_disposition(fd.CONTRACT_PATH, lock=fd.load_lock())
+    table = mod.load_disposition(fd.CONTRACT_PATH, lock=fd.load_lock(), case_runners=fd.case_runners())
     a_side_case = "p7-invariants-login-bytes-not-interleaved-with-agent-or-human"
     plain_case = "p7-login-creds-fixed-then-attach-ready"
     assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", a_side_case)]) == fd.NA_A
@@ -2584,7 +2584,7 @@ def _dpr1_table(tmp_path: Path, overrides: dict | None = None) -> Any:
         rows = fd.replace_row(rows, *triple, **fields)
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    return mod.load_disposition(path, lock=lock)
+    return mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
 
 
 def _assemble(table: Any, exit_id: str, platform: str, segments: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:

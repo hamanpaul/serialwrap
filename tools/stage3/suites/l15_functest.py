@@ -781,7 +781,11 @@ def _run_impl(
                        f"docker cleanup inspection failed: {exception_label(exc)}")
 
     match_paths = release_match_paths(m, side)
-    scan = release_check.settled_exe_scan(probe, match_paths, not_before=not_before)
+    # 2026-12-23 編排者裁決：映像檢查結果交給掃描；沒有確認時 setuid 執行中的程序不得排除。
+    scan = release_check.settled_exe_scan(
+        probe, match_paths, not_before=not_before,
+        image_checked=release_check.launch_images_verified(match_paths),
+    )
     if scan is None:
         notes.append(f"leaked daemon unknown (cases: {_ids(all_case_ids)})")
     else:
@@ -790,6 +794,7 @@ def _run_impl(
             notes.append(f"leaked daemon: {leaked!r} (cases: {_ids(all_case_ids)})")
         audit_notes.extend(
             f"leaked daemon scan excluded: pid={item.pid} comm={name_label(item.comm)} starttime={item.starttime}"
+            f"{release_check.excluded_audit_suffix(item)}"
             for item in scan.excluded
         )
 

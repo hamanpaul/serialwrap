@@ -194,7 +194,8 @@ def _repo_disposition() -> Any:
     """repo 處置檔經唯一 loader 讀出（D-PR1 DP-7：比較器以 (exit, platform) 取處置子集，取代 l15_case_scope）。"""
     if not _REPO_DISPOSITION:
         mod = importlib.import_module("tools.stage3.disposition")
-        _REPO_DISPOSITION.append(mod.load_disposition(fb.REPO_DISPOSITION, lock=fd.load_lock()))
+        _REPO_DISPOSITION.append(
+            mod.load_disposition(fb.REPO_DISPOSITION, lock=fd.load_lock(), case_runners=fd.case_runners()))
     return _REPO_DISPOSITION[0]
 
 
@@ -1479,6 +1480,58 @@ def test_blackbox_excluded_process_comm_is_sanitized(make_ctx):
     )
 
 
+def test_blackbox_leaked_daemon_scan_passes_image_check_and_records_uid_evidence(
+    make_ctx, monkeypatch: pytest.MonkeyPatch
+):
+    """2026-12-23 裁決：contract-blackbox 收尾掃描同樣先做映像檢查並把結果交給 probe，setuid 排除項留四個 UID 與理由。"""
+    from tools.stage3 import release_check
+
+    ctx = make_ctx(case_ids=(BB,))
+    side = ctx.side("A")
+    seen: list[tuple[str, ...]] = []
+
+    def verified(paths: Any) -> bool:
+        seen.append(tuple(paths))
+        return True
+
+    monkeypatch.setattr(release_check, "launch_images_verified", verified)
+    excluded = (
+        release_check.ExcludedProcess(
+            501, "sudo", 13000, uids=(1000, 0, 0, 0), reason=release_check.EXCLUDE_UID_SWITCHED,
+        ),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _inst, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "PASS", result.notes
+    assert seen == [probe.match_paths[0]]
+    assert probe.scan_image_checked == [True]
+    assert result.notes == (
+        "leaked daemon scan excluded: pid=501 comm=sudo starttime=13000 "
+        "uids=1000,0,0,0 reason=uid_switched_image_verified",
+    )
+
+
+def test_blackbox_leaked_daemon_scan_without_image_check_does_not_accept_uid_exclusion(
+    make_ctx, monkeypatch: pytest.MonkeyPatch
+):
+    from tools.stage3 import release_check
+
+    ctx = make_ctx(case_ids=(BB,))
+    side = ctx.side("A")
+    monkeypatch.setattr(release_check, "launch_images_verified", lambda paths: False)
+    excluded = (
+        release_check.ExcludedProcess(
+            501, "sudo", 13000, uids=(1000, 0, 0, 0), reason=release_check.EXCLUDE_UID_SWITCHED,
+        ),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _inst, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "INFRA_ERROR"
+    assert set(probe.scan_image_checked) == {False}
+    assert _has_note(result, "leaked daemon unknown")
+    assert not _has_note(result, "leaked daemon scan excluded")
+
+
 @pytest.mark.parametrize("adapter", ["l15", "blackbox"])
 def test_adapter_uses_settled_leak_scan(make_ctx, monkeypatch: pytest.MonkeyPatch, adapter: str):
     """兩個 adapter 收尾掃描遇到短暫不明要再查；查到上限仍不明才記 leaked daemon unknown。"""
@@ -1904,7 +1957,7 @@ def test_source_commit_build_requires_matching_revision(tmp_path, variant):
                           artifact_under_test={"daemon": "source_commit_build", "cli": "release"})
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
 
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
     fd.write_na_run_v2(a_dir, BB, runner="contract-blackbox", disposition=fd.NA_A, disposition_sha256=table.sha256)
@@ -1952,7 +2005,7 @@ def test_source_commit_build_compares_b_revision(tmp_path, variant):
                           artifact_under_test={"daemon": "release", "cli": "source_commit_build"})
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
     assert fd.code_of(table.rows[target]) == fd.FULL
     assert table.rows[target].source_built_components() == ("cli",)
 
@@ -2007,7 +2060,7 @@ def test_source_commit_build_malformed_b_revision_is_mismatch(tmp_path, variant)
                           artifact_under_test={"daemon": "release", "cli": "source_commit_build"})
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
     assert table.rows[target].source_built_components() == ("cli",)
 
     malformed = _MALFORMED_REVISIONS[variant]
@@ -2040,7 +2093,7 @@ def test_malformed_b_revision_without_source_build_does_not_raise(tmp_path, vari
     target = (fd.LINUX_L15, "linux", BB)
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(fd.rows_for(lock)))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
     assert table.rows[target].source_built_components() == ()
 
     malformed = _MALFORMED_REVISIONS[variant]
@@ -2389,3 +2442,134 @@ def test_execution_environment_evidence_covers_bridge_runner(make_ctx, tmp_path,
     assert result.identity["execution_environment"] == {
         "execution_location": "EL-2", "image_id": document["image_id"], "flags_sha256": document["flags_sha256"],
         "evidence_sha256": _sha256(evidence.read_bytes())}
+
+
+# ---------------------------------------------------------------- Stage 3 N-03：``daemonless``（案例處置設計 §ID-4）
+#
+# 已執行的案零列 → ``daemon identity missing``；例外是處置表標 ``daemonless: true`` 的案（零列不記違規、案結果註記
+# ``daemonless``）。有列時照常核對；沒有登記的零列只記 missing，不再多記同一原因的 mismatch。
+# 處置檔一律用合成的替身（``_d3_freeze``），不碰 repo 的正式處置檔。
+
+_DAEMONLESS_FIELDS = {"daemonless": True, "reason": "測試不啟動 daemon（合成列）", "decision_ref": "合成裁決（紅燈測試）"}
+_MISSING_BB = f"daemon identity missing: {BB}"
+_MISMATCH_BB = f"daemon implementation mismatch: {BB}"
+
+
+def _daemonless_shapes(ctx: Ctx, label: str) -> dict[str, Any]:
+    """本側 BB 案身分檔的各種形狀；``wrong`` 是另一側 bundle 的受測 daemon 量測（實作與本側宣告不同）。"""
+    other = ctx.side("A" if label == "B" else "B")
+    wrong = {**fs.live_row(other.bundle_dir), "role": "under_test"}
+    return {
+        "zero_file": (),
+        "zero_absent": None,
+        "correct": fs.AUTO,
+        "wrong": (wrong,),
+        "missing_fields": ({"role": "under_test"},),
+        "auxiliary_only": ({**wrong, "role": "auxiliary"},),
+    }
+
+
+@pytest.mark.parametrize("registered", [True, False], ids=["registered", "unregistered"])
+@pytest.mark.parametrize("label", ["A", "B"])
+def test_daemonless_exempts_only_zero_identity_rows(make_ctx, label, registered):
+    """N-03（ID-4）：登記 × 身分檔形狀，A、B 兩側各一。
+
+    | 形狀 | 已登記 | 未登記 |
+    |---|---|---|
+    | 零列（0 位元組檔、沒有檔） | 無違規，案結果註記 ``daemonless`` | 只記 missing，不再多記 mismatch |
+    | 一列正確 | 無違規，不註記 | 無違規 |
+    | 一列錯誤實作／缺欄位 | 照常記 mismatch（不記 missing） | 同左 |
+    | 只有 auxiliary 列 | 照常記 missing（有列，不屬零列） | 同左 |
+
+    另一個 contract-blackbox 案（BB2）不受影響：它不登記，也不得被點名。
+    """
+    ctx = make_ctx(case_ids=(BB, BB2))
+    if registered:
+        _d3_freeze(ctx, {BB: _DAEMONLESS_FIELDS})
+    zero = {"zero_file", "zero_absent"}
+    expected = {
+        "zero_file": ([] if registered else [_MISSING_BB]),
+        "zero_absent": ([] if registered else [_MISSING_BB]),
+        "correct": [],
+        "wrong": [_MISMATCH_BB],
+        "missing_fields": [_MISMATCH_BB],
+        "auxiliary_only": [_MISSING_BB],
+    }
+    for round_, (shape, rows) in enumerate(_daemonless_shapes(ctx, label).items(), start=1):
+        ctx.bb.set(BB, side=label, daemon_rows=rows)
+        inst, result = ctx.run(label, round=round_)
+        violations = [item for item in ctx.verify(label, result) if BB in item]
+        assert sorted(set(violations)) == sorted(expected[shape]), (label, registered, shape, violations)
+        assert not any(BB2 in item for item in ctx.verify(label, result)), (shape, ctx.verify(label, result))
+        row = next(item for item in result.identity["runs"] if item["case_id"] == BB)
+        assert (row.get("daemonless") is True) == (registered and shape in zero), (label, registered, shape, row)
+        assert "daemonless" not in next(item for item in result.identity["runs"] if item["case_id"] == BB2)
+        if registered and shape == "zero_file":
+            assert result.status == "PASS", result.notes
+            assert ctx.verify(label, result) == [], "已登記的零列案整側不得有任何身分違規"
+
+
+@pytest.mark.parametrize("label", ["A", "B"])
+def test_daemonless_registration_is_not_taken_from_run_evidence(make_ctx, label):
+    """N-03：豁免只依凍結處置；run 身分列上自行帶的 ``daemonless`` 註記不算數（證據是被驗的對象，不是授權來源）。"""
+    ctx = make_ctx(case_ids=(BB, BB2))
+    ctx.bb.set(BB, side=label, daemon_rows=())
+    _, result = ctx.run(label)
+    assert ctx.verify(label, result) == [_MISSING_BB]
+    for row in result.identity["runs"]:
+        row["daemonless"] = True
+    assert ctx.verify(label, result) == [_MISSING_BB]
+
+
+def test_zero_identity_rows_do_not_double_count_with_source_build(make_ctx):
+    """N-03：零列且該案受測 daemon 登記為 ``source_commit_build``（走建置目錄核對）時，同一原因也只記 missing。"""
+    ctx = make_ctx(case_ids=(BB, BB2))
+    _d3_freeze(ctx, {BB: {**fd.na_a_fields(),
+                          "artifact_under_test": {"daemon": "source_commit_build", "cli": "release"}}})
+    ctx.bb.set(BB, side="B", daemon_rows=())
+    _, result = ctx.run("B")
+    assert ctx.verify("B", result) == [_MISSING_BB]
+
+
+def test_daemonless_frozen_row_is_loaded_through_frozen_case_list(make_ctx):
+    """N-03：adapter 讀凍結處置時，以 manifest 凍結的案例清單判定 runner，所以 ``load_frozen`` 讀得到 ``daemonless``。
+
+    反例：案例清單與凍結 SHA 不符 → 拒收（不採用任何 daemonless 登記）；沒有登記時不需要案例清單，行為不變。
+    """
+    disposition = importlib.import_module("tools.stage3.disposition")
+    ctx = make_ctx(case_ids=(BB, BB2))
+    _d3_freeze(ctx, {})  # 正式表本身有登記列；這裡改用沒有任何登記的合成表。
+    without_cases = dataclasses.replace(ctx.m, case_list=None)
+    plain = disposition.load_frozen(without_cases)
+    assert all(row.daemonless is False for row in plain.rows.values())
+    _d3_freeze(ctx, {BB: _DAEMONLESS_FIELDS})
+    table = disposition.load_frozen(ctx.m)
+    assert [key[2] for key, row in table.rows.items() if row.daemonless is True] == [BB]
+    with pytest.raises(disposition.DispositionError):
+        disposition.load_frozen(dataclasses.replace(ctx.m, case_list=None))
+
+    cases = Path(ctx.m.repo_root) / ctx.m.case_list.path
+    cases.write_bytes(cases.read_bytes() + b"\n# changed\n")
+    with pytest.raises(disposition.DispositionError) as excinfo:
+        disposition.load_frozen(ctx.m)
+    assert "case_list" in str(excinfo.value) or "案例清單" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("label", ["A", "B"])
+def test_daemonless_on_non_blackbox_case_makes_side_infra(make_ctx, label):
+    """N-03：處置表把 ``daemonless`` 標在非 contract-blackbox 的案（bridge 的 func-test 案）→ 處置檔無效，整側 INFRA。
+
+    不得靜默忽略該標記後照常執行：處置檔不合規屬契約錯誤。正向前提：同一份替身去掉該標記時本側 PASS。
+    """
+    ctx = make_ctx(case_ids=(PLAIN, BB))
+    _d3_freeze(ctx, {PLAIN: _DAEMONLESS_FIELDS})
+    disposition = importlib.import_module("tools.stage3.disposition")
+    with pytest.raises(disposition.DispositionError) as excinfo:
+        disposition.load_frozen(ctx.m)
+    # 拒收原因必須是「不是 contract-blackbox 的案」，不是「未知欄位」。
+    assert "contract-blackbox" in str(excinfo.value) and "未知欄位" not in str(excinfo.value), str(excinfo.value)
+    inst, result = ctx.run(label)
+    assert result.status == "INFRA_ERROR" and _has_note(result, "case disposition unavailable"), result.notes
+    assert ctx.runner.calls == [], "處置檔無效時不得啟動任何子行程"
+    _d3_freeze(ctx, {PLAIN: {"daemonless": None, "reason": None, "decision_ref": None}})
+    _pass(ctx, label, round=2)

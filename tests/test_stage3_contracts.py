@@ -71,7 +71,8 @@ def test_case_disposition_contract_validates_schema_and_equals_lock():
     data = (ROOT / disposition.CONTRACT_FILE).read_bytes()
     jsonschema.validate(yaml.safe_load(data.decode("utf-8")), _load(ACC / "stage3_case_disposition.schema.json"))
     lock = _load(ACC / "stage3_required_cases.lock.json")
-    table = disposition.parse_disposition(data, lock=lock)
+    table = disposition.parse_disposition(
+        data, lock=lock, case_runners=disposition.runner_by_case(ACC / "cases.yaml"))
     triples = disposition.lock_triples(lock)
     assert len(triples) == len(set(triples))
     assert set(table.rows) == set(triples)
@@ -1591,7 +1592,7 @@ def test_disposition_cannot_remove_lock_triple_from_report(tmp_path):
     lock = fd.load_lock()
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(lock=lock))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
     exit_id, platform = fd.LINUX_L15, "linux"
     denominator = sorted(lock["exits"][exit_id][platform]["case_ids"])
 
