@@ -483,33 +483,6 @@ fn wait_console_contains_from(
     }
 }
 
-/// issue 353 第 2 項：等 matcher 處理完回顯行——`rule_ids` 任一規則出現 `match_recorded` 即可（明文或遮罩規則都算），
-/// 不預設回顯是否已遮罩；呼叫端之後照舊斷言 event 內容。10 秒是安全網，不是判定依據。
-fn wait_event_any_rule_recorded(rig: &WindowRig, rule_ids: &[&str], label: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
-        let recorded = matches!(
-            tail.get("entries"),
-            Some(PyValue::List(rows)) if rows.iter().any(|row| {
-                row.get("type").and_then(PyValue::as_str) == Some("match_recorded")
-                    && row
-                        .get("rule_id")
-                        .and_then(PyValue::as_str)
-                        .is_some_and(|rule_id| rule_ids.contains(&rule_id))
-            })
-        );
-        if recorded {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "等待逾時（10s）：{label}；event sink 未記錄 {rule_ids:?} 任一筆 match：{tail:?}"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
-}
-
 fn wait_console_contains(
     console: &sw_pal::fakes::console::FakeConsoleRef,
     needle: &[u8],
@@ -1137,18 +1110,15 @@ fn issue312_line_buffer_loopback_masks_each_secret_echo_byte() {
     // 再推給 hub 執行緒寫 console，matcher 與 hub 都是非同步的。CI（run 50968690094 attempt 1，job 157348484683）
     // 在這裡讀 event.tail 只看到兩筆 rule_loaded，沒有 match_recorded，也沒有 dropped。斷言前先等兩個與遮罩結果無關的
     // 明確事件：(1) console 收到 DUT 回顯結尾的 `\n`（hub 依序寫入，代表整段回顯已送達 console，reader 也已處理完，
-    // WAL 已寫入）；(2) matcher 已處理回顯行（明文或遮罩規則任一命中）。下面照舊斷言遮罩存在、明文不存在。
+    // WAL 已寫入）；(2) matcher 已處理回顯行（既有的 wait_for_mask_or_plain_event：遮罩或明文規則任一命中）。
+    // 下面照舊斷言遮罩存在、明文不存在。
     wait_console_contains_from(
         &line_console,
         console_after_prompt,
         b"\n",
         "line console 收到 DUT 回顯結尾",
     );
-    wait_event_any_rule_recorded(
-        &rig,
-        &["o.line-secret-plain", "o.line-secret-masked"],
-        "matcher 處理 line-buffer 回顯行",
-    );
+    wait_for_mask_or_plain_event(&rig, "line-secret-masked", 1, &["line-secret-plain"]);
     let wal = read_wal(&rig);
     assert!(
         decode_wal(&wal).windows(3).any(|part| part == b"***"),
