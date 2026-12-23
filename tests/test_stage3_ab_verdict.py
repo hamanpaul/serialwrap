@@ -824,6 +824,17 @@ def test_l2_baseline_red_case_not_run_level_fail():
     assert ab_verdict.combine("l2", a_status="FAIL", b_status="PASS", diff=registered, registered={})[0] == "PASS"
 
 
+def test_l2_compare_default_output_shape_is_unchanged():
+    """沒有給 ``reject_unrequested`` 時不多出欄位，非必要案例也不影響完整性。"""
+    report = _l2_report(_l2_result("required-id"), _l2_result("optional"))
+    compared = _compare_l2(report, report, {"required-id"})
+    assert set(compared) == {
+        "verdict", "missing", "duplicates", "unknown_verdicts", "required_skips", "b_failures", "xfail_accepted",
+        "expired_sentinels", "needs_review", "safety_violations", "product_failures", "integrity_problems", "integrity",
+    }
+    assert compared["verdict"] == "PASS" and compared["integrity"] == {"a": True, "b": True}
+
+
 def test_l2_xfail_requires_sentinel_and_signature():
     xfail_id = "xfail-case"
     xfail_case = {
