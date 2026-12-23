@@ -399,6 +399,167 @@ def run_side(
     return result
 
 
+# ---------------------------------------------------------------- 硬體層的靜態預檢（T6-2 L2／L3 接線設計 GT-2）
+
+# regression、reliability、wifi_llapi 等工具共用的鎖檔；模板寫別的路徑就和它們互斥不了。
+SHARED_BENCH_LOCK = "~/.local/state/serialwrap/bench.lock"
+
+
+@dataclass(frozen=True)
+class BenchSettings:
+    """執行器從凍結模板取得的 bench 設定；內容已經過 ``static_problems`` 的檢查。"""
+
+    lock_path: str
+    boards: tuple[Mapping[str, Any], ...]
+    cross_os_probe_argv: tuple[str, ...]
+    usbipd_exe: str | None
+
+
+def _hardware_adapter(m: Any) -> Any:
+    if m.layer == _RUNNER_LAYERS["regression"]:
+        from . import l2_regression as adapter
+    elif m.layer == _RUNNER_LAYERS["realhw"]:
+        from . import l3_realhw as adapter
+    else:
+        raise ValueError("static precheck is only defined for l2 and l3")
+    return adapter
+
+
+def _planned_cases(m: Any, side: Any, case_ids: Sequence[str], notes: list[str]) -> tuple[str, ...] | None:
+    """本側依凍結處置表會交給引擎的案；與 ``l23_common.select_cases`` 同一規則，但不寫 NA 紀錄。"""
+    from .l15_functest import _side_plan
+
+    plan = _side_plan(m, side)
+    if plan is None:
+        return tuple(case_ids)
+    if isinstance(plan, str):
+        notes.append(plan)
+        return None
+    known = {*plan.run_ids, *plan.na_rows, *plan.not_in_segment}
+    undisposed = [case_id for case_id in case_ids if case_id not in known]
+    if undisposed:
+        notes.append(f"case has no disposition row: {', '.join(token_label(value) for value in undisposed)}")
+        return None
+    run_ids = set(plan.run_ids)
+    return tuple(case_id for case_id in case_ids if case_id in run_ids)
+
+
+def _argv_list(value: Any) -> tuple[str, ...] | None:
+    """命令列設定；沒有設定時為空，形狀不合時回 None（字串不得被拆成單字元）。"""
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) and item for item in value):
+        return None
+    return tuple(value)
+
+
+def _board_problems(m: Any, document: Mapping[str, Any]) -> list[str]:
+    """板子對照：模板的每塊板都要能和 manifest 宣告的裝置路徑互相核對；com 集合由 adapter 檢查。"""
+    rows = document.get("boards")
+    boards = {row.get("com"): row for row in rows if isinstance(row, Mapping)} if isinstance(rows, list) else {}
+    problems: list[str] = []
+    serials: list[str] = []
+    busids: list[str] = []
+    for index, com in enumerate(m.dut.boards):
+        label = token_label(com)
+        row = boards.get(com)
+        if row is None:
+            problems.append(f"board not in template: {label}")
+            continue
+        serial, device = row.get("serial"), row.get("device_by_id")
+        if not isinstance(serial, str) or not serial or not isinstance(device, str) or not device:
+            problems.append(f"board serial or device path not configured: {label}")
+            continue
+        serials.append(serial)
+        declared = m.release.device_paths[index] if index < len(m.release.device_paths) else None
+        if device != declared:
+            problems.append(f"board device path differs from release device paths: {label}")
+        if f"_{serial}-if" not in os.path.basename(device):
+            problems.append(f"board serial does not match its device path: {label}")
+        if m.layer == _RUNNER_LAYERS["realhw"]:
+            busid = row.get("busid")
+            if not isinstance(busid, str) or not busid:
+                problems.append(f"board busid not configured: {label}")
+            else:
+                busids.append(busid)
+    if len(set(serials)) != len(serials):
+        problems.append("board serials are not unique")
+    if len(set(busids)) != len(busids):
+        problems.append("board busids are not unique")
+    return problems
+
+
+def _shared_lock_path(document: Mapping[str, Any]) -> str | None:
+    """展開後等於共用鎖檔才回傳；只核對、不改值（鎖不同檔就擋不住其他 bench 工具）。"""
+    configured = document.get("bench_lock_path")
+    if not isinstance(configured, str):
+        return None
+    expected = os.path.expanduser(SHARED_BENCH_LOCK)
+    return expected if os.path.isabs(expected) and os.path.expanduser(configured.strip()) == expected else None
+
+
+def _static_document(m: Any, side: Any, notes: list[str]) -> dict[str, Any] | None:
+    """選案與 adapter 的靜態檢查；全部成立才回傳凍結模板。"""
+    adapter = _hardware_adapter(m)
+    if not m.case_ids:
+        notes.append("empty case set")
+        return None
+    rows = _read_case_rows(m)
+    foreign = [case_id for case_id in m.case_ids
+               if RUNNER_BY_SUITE.get(str(rows.get(case_id, {}).get("suite"))) != adapter.RUNNER]
+    if foreign:
+        # 交給引擎也只會整側 INFRA（``run_side`` 不分派），不必先動到硬體。
+        notes.append(f"cases not runnable in this layer: {', '.join(token_label(value) for value in foreign)}")
+        return None
+    planned = _planned_cases(m, side, m.case_ids, notes)
+    if planned is None:
+        return None
+    return adapter.static_checks(m, m.case_ids, planned, notes)
+
+
+def static_problems(m: Any, side: Any) -> tuple[str, ...]:
+    """GT-2：取得 bench 鎖之前查得出來的問題；空的才可以繼續。不執行外部命令、不寫檔。
+
+    adapter 執行前照常再查一次。讀取失敗也是問題，不拋例外；文字只放受控字串與型別名。
+    """
+    notes: list[str] = []
+    try:
+        document = _static_document(m, side, notes)
+        if document is not None:
+            notes.extend(_board_problems(m, document))
+            if _shared_lock_path(document) is None:
+                notes.append("bench lock path is not the shared bench lock")
+            probe_argv = _argv_list(document.get("cross_os_probe_argv"))
+            if probe_argv is None:
+                notes.append("cross-os holder check argv is invalid")
+            elif not probe_argv and m.layer == _RUNNER_LAYERS["realhw"]:
+                notes.append("cross-os holder check not configured")
+        elif not notes:
+            notes.append("static precheck returned no template")
+    except Exception as exc:
+        notes.append(f"static precheck failed: {exception_label(exc)}")
+    return _unique_notes(notes)
+
+
+def bench_settings(m: Any) -> BenchSettings:
+    """``static_problems`` 兩側都通過後才呼叫：取出執行器自己要用的 bench 設定。
+
+    模板再讀一次並核對凍結的 SHA，因此與檢查過的是同一份內容；不符時拋例外，由呼叫端判 INFRA。
+    """
+    document = _static_document(m, m.sides[0], [])
+    lock_path = _shared_lock_path(document) if document is not None else None
+    probe_argv = _argv_list(document.get("cross_os_probe_argv")) if document is not None else None
+    if document is None or lock_path is None or probe_argv is None:
+        raise ValueError("bench settings are not available")
+    usbipd_exe = document.get("usbipd_exe")
+    return BenchSettings(
+        lock_path=lock_path,
+        boards=tuple(dict(board) for board in document["boards"]),
+        cross_os_probe_argv=probe_argv,
+        usbipd_exe=usbipd_exe if isinstance(usbipd_exe, str) and usbipd_exe else None,
+    )
+
+
 def release_match_paths(m: Any, side: Any) -> tuple[str, ...]:
     """列出側別 daemon、CLI 與 bundle 內宣告的 daemon entry 映像。"""
     paths = [str(side.daemon_exe), os.path.realpath(side.cli_exe)]
@@ -664,6 +825,14 @@ def _no_case_executed(m: Any, side: Any, identity: Mapping[str, Any]) -> bool:
     return bool(case_ids) and bool(skipped) and all(case_id in skipped for case_id in case_ids)
 
 
+def identity_checked(m: Any, side: Any, run: SuiteRun) -> bool:
+    """RN-3：本側有沒有案交給引擎、因而有身分可以核對。
+
+    ``verify_run_identity`` 對「一案都沒跑」回空清單，那只表示沒有違規，不表示核對過；呼叫端兩者都成立才能宣稱已核實。
+    """
+    return not _no_case_executed(m, side, run.identity)
+
+
 def _daemon_live_violations(deployed: Any) -> list[str]:
     """L23-6：L2／L3 的 live daemon 量測必須有起點與終點兩筆，且每筆都在安裝目錄內、沒有量測錯誤。
 
@@ -826,6 +995,7 @@ def verify_run_identity(
     return violations
 
 
-__all__ = ["EXECUTION_EVIDENCE_ENV", "EXECUTION_EVIDENCE_SCHEMA", "REPORT_ENDPOINTS", "RUNNER_BY_SUITE", "SuiteRun",
-           "execution_environment", "measured_implementation", "partition_side_findings", "release_match_paths",
-           "run_side", "under_test_rows", "verify_run_identity"]
+__all__ = ["BenchSettings", "EXECUTION_EVIDENCE_ENV", "EXECUTION_EVIDENCE_SCHEMA", "REPORT_ENDPOINTS",
+           "RUNNER_BY_SUITE", "SHARED_BENCH_LOCK", "SuiteRun", "bench_settings", "execution_environment",
+           "identity_checked", "measured_implementation", "partition_side_findings", "release_match_paths",
+           "run_side", "static_problems", "under_test_rows", "verify_run_identity"]
