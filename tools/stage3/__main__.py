@@ -118,13 +118,15 @@ def _watched_signals() -> list[int]:
 
 
 def _install(gate: _SignalGate, saved: list[tuple[int, Any]]) -> None:
-    """裝處理器並逐一記下原本的；中途被打斷時，已記下的仍由呼叫端還原。"""
-    for number in _watched_signals():
+    """先記下原本的處理器、再逐一裝上；記錄在裝之前完成，裝的途中被打斷時也一定能還原。"""
+    numbers = _watched_signals()
+    saved.extend((number, signal.getsignal(number)) for number in numbers)
+    for number in numbers:
         try:
-            previous = signal.signal(number, gate)
+            signal.signal(number, gate)
         except ValueError:
-            return        # 不在主執行緒：訊號本來就不會送到這裡，沒有東西要保護
-        saved.append((number, previous))
+            saved.clear()     # 不在主執行緒：訊號本來就不會送到這裡，沒有東西要保護，也沒有東西要還原
+            return
 
 
 def _restore(saved: list[tuple[int, Any]]) -> None:
