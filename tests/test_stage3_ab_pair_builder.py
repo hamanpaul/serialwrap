@@ -916,3 +916,55 @@ def test_pair_stdlib_tree_hash_covers_symlinks(tmp_path, capfd, variant):
     else:
         listed = fp.string_values(pair)
         assert str(external.resolve()) in listed, "目標在標準函式庫樹外時，ab-pair.json 必須另列該目標的路徑"
+
+
+# ---------------------------------------------------------------- v053 E3 P8：A 側 runtime 改為啟動檔
+
+
+LAUNCHER_SRC = Path(__file__).resolve().parents[1] / "scripts" / "rust" / "bundle-python3-launcher"
+
+
+def _to_launcher_shape(world: fp.World) -> bytes:
+    """把 A 側 Python bundle 改成 v053 的 py/ 形狀：py/bin 只有啟動檔、沒有 pip，pyvenv.cfg 綁定 /usr/bin/python3.12。"""
+    launcher = LAUNCHER_SRC.read_bytes()
+    root = world.py_bundle
+    for path in sorted((root / "py" / "bin").iterdir()):
+        if path.name != "python3":
+            world.py.remove(path.relative_to(root).as_posix())
+    for path in sorted((root / SITE).iterdir()):
+        if path.name == "pip" or path.name.startswith("pip-"):
+            world.py.remove(path.relative_to(root).as_posix())
+    world.py.write_file("py/bin/python3", launcher, mode=0o755)
+    world.py.write_file("py/pyvenv.cfg", (
+        "home = /usr/bin\n"
+        "include-system-site-packages = false\n"
+        f"version = {fp.HOST_VERSION}\n"
+        "executable = /usr/bin/python3.12\n"
+        "command = scripts/rust/bundle_python_runtime.py\n"))
+    world.py.refresh()
+    return launcher
+
+
+def test_v053_pair_accepts_launcher_runtime_and_a_daemon_keeps_identity(tmp_path, capfd):
+    """v053 P8：A 側 runtime 由直譯器複本改為啟動檔後，配對包仍可建立；A 包以啟動檔啟動的 daemon 通過共用身分分類器。"""
+    if not os.access("/usr/bin/python3.12", os.X_OK):
+        pytest.skip("cap_missing:python3.12：主機沒有 /usr/bin/python3.12（證據不足，非 PASS）")
+    world = _world(tmp_path, interpreter="real")
+    launcher = _to_launcher_shape(world)
+    fp.build_ok(world, capfd)
+    manifest = fp.manifest_of(world.out)
+    runtime = manifest["components"]["daemon"]["runtime"]
+    assert runtime["path"] == "py/bin/python3"
+    assert runtime["sha256"] == hashlib.sha256(launcher).hexdigest()
+    assert (world.out / "py" / "bin" / "python3").read_bytes() == launcher
+    assert sorted(os.listdir(world.out / "py" / "bin")) == ["python3"]
+    identity = importlib.import_module("tools.stage3.daemon_identity")
+    row = {
+        "pid": 4242,
+        "image_path": os.path.realpath("/usr/bin/python3.12"),
+        "image_sha256": "2" * 64,
+        "argv": [str(world.out / "py" / "bin" / "python3"), "-I", "-B", str(world.out / "py" / "serialwrapd.py")],
+        "in_install": False,
+        "error": None,
+    }
+    assert identity.classify(row, manifest, str(world.out)) == (identity.PYTHON, None)

@@ -1767,3 +1767,45 @@ def test_setup_on_demand_from_sentinel_bundle_isolated_home(sentinel_bundle, tmp
         f"sentinel bundle 的 setup --on-demand 失敗（rc={res.returncode}）：{res.stdout}{res.stderr}"
     )
     assert (Path(env["SERIALWRAP_CONFIG_DIR"]) / "config.yaml").is_file()
+
+
+# ---------------------------------------------------------------- v053 E3：py/ 瘦身與可重現
+
+
+LAUNCHER_SRC = REPO / "scripts" / "rust" / "bundle-python3-launcher"
+
+
+def test_v053_dev_bundle_runtime_is_launcher_without_pip_or_copies(bundle):
+    """P1／P2：mkbundle 產生的 py/bin 只有啟動檔；沒有 pip、直譯器複本、__pycache__；manifest 的 runtime 指向啟動檔。"""
+    out = bundle.out()
+    py_dir = _vdir(out) / "py"
+    assert sorted(os.listdir(py_dir / "bin")) == ["python3"]
+    assert (py_dir / "bin" / "python3").read_bytes() == LAUNCHER_SRC.read_bytes()
+    rels = [p.relative_to(py_dir).as_posix() for p in py_dir.rglob("*")]
+    assert not [rel for rel in rels if any(part == "pip" or part.startswith("pip-") for part in rel.split("/"))]
+    assert not [rel for rel in rels if _is_bytecode(rel)]
+    assert (py_dir / "sw_core").is_dir() and (py_dir / "lib" / "python3.12" / "site-packages" / "sw_core").is_dir()
+    runtime = _manifest(out)["components"]["daemon"]["runtime"]
+    assert runtime == {
+        "path": "py/bin/python3",
+        "python_version": _meta_python_version(),
+        "sha256": _sha256(LAUNCHER_SRC),
+    }
+
+
+def test_v053_manifest_created_at_is_head_commit_time(bundle):
+    """P7：created_at 取 HEAD commit 時間（UTC），同一組執行檔重組不因建置時刻而改變 manifest。"""
+    out = bundle.out()
+    epoch = subprocess.run(["git", "-C", str(REPO), "log", "-1", "--format=%ct", "HEAD"],
+                           capture_output=True, text=True, check=True).stdout.strip()
+    import datetime
+
+    expected = datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc).isoformat(timespec="seconds")
+    assert _manifest(out)["created_at"] == expected.replace("+00:00", "Z")
+
+
+def test_v053_rebuilding_bundle_from_same_binaries_is_identical(bundle, tmp_path):
+    """P7：同一組已建好的執行檔再組一次 bundle，版本根的內容清單與雜湊（含 manifest）完全相同。"""
+    first = bundle.out()
+    second = _build_bundle(tmp_path / "second bundle")
+    assert _full_listing(_vdir(first)) == _full_listing(_vdir(second))
