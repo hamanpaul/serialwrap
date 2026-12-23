@@ -9,9 +9,11 @@ drivers.classify_topology_run 分桶。image 建置延遲到第一個 rm-topo ca
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import random
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -24,11 +26,38 @@ _TOPO_TIMEOUT_S = 1800
 _IMAGE_TAG = os.environ.get("IMAGE_TAG", "serialwrap:remote-tunnel-test")
 _LIVE_PREFIX = "rhwlive"
 _LIVE_PORT = 7777
+# T6-2 RS-2：A/B 本側的隨機標記（16 個小寫十六進位字元）。有標記時容器與網路名稱帶標記、清掃只比對標記；
+# 沒設時名稱與 docker 呼叫照舊。
+_RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
+_RESOURCE_TAG_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def _resource_tag() -> str | None:
+    """沒設回 None；設了但格式不符丟 ``ValueError``。
+
+    標記是 ``docker ps --filter name=`` 的比對字串：空值或過短的值會比對到別人的容器，接著被 ``rm -f``。
+    """
+    raw = os.environ.get(_RESOURCE_TAG_ENV)
+    if raw is None:
+        return None
+    if not _RESOURCE_TAG_RE.fullmatch(raw):
+        raise ValueError(f"{_RESOURCE_TAG_ENV} 必須是 16 個小寫十六進位字元")
+    return raw
 
 
 def _case(id, title, hints=(), requires=(), destructive=False):
     def deco(fn):
-        register(Case(id=id, tier="remote", title=title, run=fn,
+        @functools.wraps(fn)
+        def run(ctx):
+            try:
+                _resource_tag()
+            except ValueError as exc:
+                # 在任何 docker 或 CLI 呼叫之前拒絕；這是環境問題，不是產品失敗。
+                return CaseResult("FAIL", reason=str(exc), category="environment",
+                                  reason_code="resource_tag_invalid")
+            return fn(ctx)
+
+        register(Case(id=id, tier="remote", title=title, run=run,
                       destructive=destructive, requires=requires, hints=tuple(hints)))
         return fn
     return deco
@@ -48,7 +77,8 @@ def _sweep_docker(needle: str) -> None:
 
 
 def _run_topology(ctx, topo: str) -> CaseResult:
-    suffix = f"rhw{os.getpid()}"
+    tag = _resource_tag()
+    suffix = f"rhw{os.getpid()}" if tag is None else f"rhw{os.getpid()}-{tag}"
     env = dict(os.environ, SUFFIX=suffix)
     try:
         try:
@@ -60,7 +90,7 @@ def _run_topology(ctx, topo: str) -> CaseResult:
             rc = -1
             out = f"{exc.stdout or ''}\n--- stderr ---\n{exc.stderr or ''}\n（逾時 {_TOPO_TIMEOUT_S}s 遭終止）"
     finally:
-        _sweep_docker(suffix)
+        _sweep_docker(suffix if tag is None else tag)
     log_rel = ctx.note(f"{topo}.log", out)
     verdict, category, code, reason = drivers.classify_topology_run(rc, out[-8000:])
     return CaseResult(verdict, reason=reason or f"{topo} 拓樸驗收通過",
@@ -127,7 +157,8 @@ def _ensure_image(ctx) -> str | None:
 
 
 def _start_ssh_peer(ctx, tag: str) -> tuple[str, str, Path | None]:
-    name = f"{_LIVE_PREFIX}-{tag}-{os.getpid()}"
+    resource_tag = _resource_tag()
+    name = f"{_LIVE_PREFIX}-{tag}-{os.getpid()}" + ("" if resource_tag is None else f"-{resource_tag}")
     subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True)
     run = subprocess.run(["docker", "run", "-d", "--init", "--name", name, _IMAGE_TAG,
                           "sleep", "infinity"], capture_output=True, text=True)

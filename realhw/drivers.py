@@ -4,9 +4,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 from pathlib import Path
+
+# udev 依 USB serial 建立的連結目錄；呼叫端每次取用時才讀這個名稱。
+BY_ID_DIR = Path("/dev/serial/by-id")
 
 _ANSI = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\([A-Za-z]|[=>])")
 
@@ -34,6 +38,71 @@ def parse_usbipd_list(output: str) -> list[str]:
             if m:
                 busids.append(m.group(1))
     return busids
+
+
+def _usbipd_devices(state: str | None) -> list[tuple[str | None, str]] | None:
+    """``usbipd state`` 的 JSON → 每個裝置的 (BUSID, 小寫 USB serial)；沒接上的裝置 BUSID 為 None。
+
+    任一筆缺欄位或型別不對就整份回 None：少看一筆，就不能排除 serial 重複。欄位名與 ``InstanceId`` 最後一段是
+    USB serial 屬推論（T6-2 L2／L3 接線設計 P37），待實機盤點；格式不同時結果是核對不成立，不會誤動裝置。
+    """
+    if not isinstance(state, str):
+        return None
+    try:
+        document = json.loads(state)
+    except (ValueError, RecursionError):
+        return None
+    entries = document.get("Devices") if isinstance(document, dict) else None
+    if not isinstance(entries, list):
+        return None
+    devices: list[tuple[str | None, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "BusId" not in entry:
+            return None
+        busid, instance = entry["BusId"], entry.get("InstanceId")
+        if not (busid is None or isinstance(busid, str)) or not isinstance(instance, str):
+            return None
+        devices.append((busid, instance.rsplit("\\", 1)[-1].casefold()))
+    return devices
+
+
+def _declared_link_ok(board: dict, by_id_dir: Path, serial: str) -> bool:
+    """宣告的路徑在 by-id 目錄下、檔名含 ``_<serial>-if``，而且解析到存在的字元裝置。只查檔案屬性，不開裝置。"""
+    declared = board.get("device_by_id")
+    if not isinstance(declared, str):
+        return False
+    path = Path(declared)
+    if path.parent != Path(by_id_dir) or f"_{serial}-if" not in path.name:
+        return False
+    try:
+        return stat.S_ISCHR(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def usb_identity_confirmed(state: str | None, by_id_dir: Path, boards: list[dict], *,
+                           require_link: bool) -> bool:
+    """``boards`` 每塊板的 BUSID、serial 與宣告路徑是否逐項相符（T6-2 L2／L3 接線設計 UB-1）。
+
+    Windows 端：恰有一個裝置在該 BUSID，它的 serial 就是該板的，而且沒有別的裝置有相同 serial。
+    Linux 端（``require_link``）：宣告的 by-id 路徑成立；attach 之前板子不在這一側，傳 False。
+    查不清楚（命令失敗、不是 JSON、欄位缺漏、沒有板子）一律回 False。不啟動任何程序。
+    """
+    devices = _usbipd_devices(state)
+    if devices is None or not boards:
+        return False
+    for board in boards:
+        busid, serial = board.get("busid"), board.get("serial")
+        if not (isinstance(busid, str) and busid and isinstance(serial, str) and serial):
+            return False
+        wanted = serial.casefold()
+        if [found for bus, found in devices if bus == busid] != [wanted]:
+            return False
+        if [bus for bus, found in devices if found == wanted] != [busid]:
+            return False
+        if require_link and not _declared_link_ok(board, by_id_dir, serial):
+            return False
+    return True
 
 
 def parse_win_held(payload: dict) -> list[dict]:
@@ -221,6 +290,14 @@ class Usbipd:
 
     def list_busids(self) -> list[str]:
         return parse_usbipd_list(_run([self._exe, "list"]).stdout)
+
+    def state(self) -> str | None:
+        """``usbipd state`` 的 stdout（唯讀查詢）；命令失敗、逾時或無法啟動都回 None。"""
+        try:
+            cp = _run([self._exe, "state"])
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return cp.stdout if cp.returncode == 0 else None
 
     def detach(self, busid: str) -> None:
         _run([self._exe, "detach", "-b", busid])

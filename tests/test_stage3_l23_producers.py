@@ -10,31 +10,40 @@
 - 「未設 env」的對照列（P-1～P-6 受 plan:1785-1786 約束）在現行碼上即為綠燈，用來釘住行為不變。
 
 本檔為 core_portable：Linux 與 Windows CI 都會執行（安裝版型依 ``os.name`` 建 POSIX 或 Windows 形狀）。
+
+T6-2 L2／L3 接線（檔尾最後一節）：情況表 A-3（EN-3 plugin 來源）與 A-5（EN-5 profile 來源、RS-2 報告目錄標記），
+以真正的 regression plugin 與 reporter 在 TestPilot 替身呼叫當下產生報告，再交給真正的 L2 adapter。
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import importlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import types
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from unittest import mock
 
 import pytest
 import yaml
 
+import fakes_suites_l23 as f23
 from realhw import __main__ as realhw_main
 from realhw import deployed_content, drivers, frontends, harness
 from realhw import preflight as realhw_preflight
 from tools.stage3 import candidate_context
+from tools.stage3.proc import CmdResult
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+# 平台與資源 marker 放在各函式（T6-2 L2／L3 接線 PR A2 在本檔加入 posix_only＋process_rpc 節點；稽核禁止模組層與函式層混用）。
 # testbed／realhw 設定的 human_frontend 與替身 argv 比對含 tmux 字串；子程序全由 ProcTable 攔截、PATH 為空目錄，從不啟動 tmux。
 RESOURCE_AUDIT_WAIVERS = {"interactive_desktop": "只把 tmux 當設定字串與替身 argv 比對；子程序全由替身攔截，從不啟動 tmux"}
 
@@ -197,8 +206,9 @@ class Bench:
     bench_fds: list[int] = field(default_factory=list)
 
 
-@pytest.fixture
-def bench(tmp_path, monkeypatch) -> Bench:
+def _install_bench(tmp_path: Path, monkeypatch: Any, *, real_bench_lock: bool = False) -> Bench:
+    """裝上假安裝與全部外部呼叫的替身。``real_bench_lock`` 保留真正的 ``bench_lock_path``／``acquire_benchlock``
+    （A-8 的子行程用）。"""
     home = tmp_path / "home"
     home.mkdir()
     empty_bin = tmp_path / "empty-bin"
@@ -226,14 +236,15 @@ def bench(tmp_path, monkeypatch) -> Bench:
     monkeypatch.setattr(realhw_preflight, "_other_pytest", lambda: False)
     monkeypatch.setattr(realhw_preflight, "_state_polluted", lambda *a, **k: False)
     monkeypatch.setattr(realhw_preflight, "_external_testpilot", lambda: [])
-    monkeypatch.setattr(realhw_preflight, "bench_lock_path", lambda *a, **k: tmp_path / "bench.lock")
 
     def acquire(path: Path) -> int:
         fd = os.open(os.devnull, os.O_RDONLY)
         state.bench_fds.append(fd)
         return fd
 
-    monkeypatch.setattr(realhw_preflight, "acquire_benchlock", acquire)
+    if not real_bench_lock:
+        monkeypatch.setattr(realhw_preflight, "bench_lock_path", lambda *a, **k: tmp_path / "bench.lock")
+        monkeypatch.setattr(realhw_preflight, "acquire_benchlock", acquire)
     monkeypatch.setattr(realhw_preflight, "platform_missing_caps", lambda *a, **k: dict(MISSING_CAPS))
     monkeypatch.setattr(frontends, "frontend_capability", lambda *a, **k: (True, "stub"))
 
@@ -256,6 +267,11 @@ def bench(tmp_path, monkeypatch) -> Bench:
     return state
 
 
+@pytest.fixture
+def bench(tmp_path, monkeypatch) -> Bench:
+    return _install_bench(tmp_path, monkeypatch)
+
+
 def _context_file(bench: Bench, doc: dict[str, Any] | None = None, *, name: str = "run-context.json") -> Path:
     path = bench.root / name
     path.write_text(json.dumps(VALID_CONTEXT if doc is None else doc, sort_keys=True), encoding="utf-8")
@@ -274,13 +290,8 @@ _PLUGIN_MODULE = "serialwrap_regression.plugin"
 _MISSING = object()
 
 
-@pytest.fixture
-def plugin_mod(monkeypatch, bench) -> Any:
-    """以最小 ``testpilot.api`` 替身 import regression plugin。
-
-    結束時把 ``sys.modules["serialwrap_regression.plugin"]`` 與套件屬性 ``serialwrap_regression.plugin``
-    還原成進入前的狀態（原本沒有就移除），避免同一行程後續測試拿到綁著替身 ``testpilot.api`` 的模組。
-    """
+def _stub_testpilot_api(monkeypatch: Any) -> None:
+    """``sys.modules`` 放最小的 ``testpilot.api``（``PluginBase``、``PreparedRun``）；monkeypatch 會還原。"""
     api = types.ModuleType("testpilot.api")
 
     class PluginBase:  # noqa: D401 - 替身
@@ -298,6 +309,16 @@ def plugin_mod(monkeypatch, bench) -> Any:
     package.api = api  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "testpilot", package)
     monkeypatch.setitem(sys.modules, "testpilot.api", api)
+
+
+@pytest.fixture
+def plugin_mod(monkeypatch, bench) -> Any:
+    """以最小 ``testpilot.api`` 替身 import regression plugin。
+
+    結束時把 ``sys.modules["serialwrap_regression.plugin"]`` 與套件屬性 ``serialwrap_regression.plugin``
+    還原成進入前的狀態（原本沒有就移除），避免同一行程後續測試拿到綁著替身 ``testpilot.api`` 的模組。
+    """
+    _stub_testpilot_api(monkeypatch)
     monkeypatch.syspath_prepend(str(REPO_ROOT / "regression"))
     package_mod = importlib.import_module("serialwrap_regression")
     prev_module = sys.modules.pop(_PLUGIN_MODULE, _MISSING)
@@ -460,6 +481,8 @@ def _norm(path: Any) -> str:
 # ---------------------------------------------------------------- P-1 凍結 context
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["valid", "invalid", "unset"])
 def test_plugin_stage3_context(bench, plugin_mod, monkeypatch, variant):
     """PT-01（P-1）：plugin 在選案前驗證 context；合法 → meta.stage3_context；不合法 → PreflightRefused（不 preflight、不寫報告）。"""
@@ -499,6 +522,8 @@ def test_plugin_stage3_context(bench, plugin_mod, monkeypatch, variant):
     assert [(row["id"], row["verdict"], row["reason_code"]) for row in report["results"]] == _REG_BASELINE_RESULTS
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_realhw_stage3_context_invalid_exits_2(bench, monkeypatch):
     """PT-02（P-1）：realhw 的 context 不合法 → rc 2，案例未執行，不寫 report.json。"""
     broken = dict(VALID_CONTEXT)
@@ -516,6 +541,8 @@ def test_realhw_stage3_context_invalid_exits_2(bench, monkeypatch):
 # ---------------------------------------------------------------- P-2 testbed 路徑
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["env_only", "context_without_testbed", "neither"])
 def test_plugin_testbed_env(bench, plugin_mod, monkeypatch, variant):
     """PT-03（P-2）：設了 SW_STAGE3_TESTBED 就只讀該檔；設 context 卻沒設 testbed → PreflightRefused；都沒設照舊。
@@ -547,6 +574,8 @@ def test_plugin_testbed_env(bench, plugin_mod, monkeypatch, variant):
 # ---------------------------------------------------------------- P-3 身分欄位
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_plugin_meta_identity_fields(bench, plugin_mod, monkeypatch):
     """PT-04（P-3）：plugin 保留 resolve 的 cli_identity，補 started_at_utc 與 daemon_identity（version 取 preflight 查到的值）。"""
     resolved = os.path.realpath(bench.cli)
@@ -568,6 +597,8 @@ def test_plugin_meta_identity_fields(bench, plugin_mod, monkeypatch):
 # ---------------------------------------------------------------- P-4 daemon 量測
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("producer", ["regression", "realhw"])
 def test_producers_measure_daemon_launcher(bench, plugin_mod, monkeypatch, producer):
     """PT-05（P-4）：兩次 measure 都收到 ``daemon_argv=[<install>/<launcher>]``，且以同一個解析後的 CLI 路徑為對象。"""
@@ -587,6 +618,8 @@ def test_producers_measure_daemon_launcher(bench, plugin_mod, monkeypatch, produ
         assert _norm(daemon_argv[0]) == _norm(bench.launcher)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["ok", "end_unavailable"])
 def test_producers_daemon_live_start_end(bench, plugin_mod, monkeypatch, variant):
     """PT-06（P-4）：daemon_live 起點、終點各一筆；終點 pid 取當下 daemon status；量不到時終點記 image_unavailable。
@@ -621,6 +654,8 @@ def test_producers_daemon_live_start_end(bench, plugin_mod, monkeypatch, variant
 # ---------------------------------------------------------------- P-5 explicit endpoint
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["set", "unset"])
 def test_swcli_endpoint_prefix(bench, variant):
     """PT-07（P-5）：``SwCli(exe, endpoint=E)`` 每次呼叫 argv 為 ``[exe, "--endpoint", E, *args]``；未給時與現行相同。"""
@@ -633,6 +668,8 @@ def test_swcli_endpoint_prefix(bench, variant):
         assert bench.procs.calls[-1]["argv"] == [exe, "session", "list"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_throwaway_never_gets_side_endpoint(bench, plugin_mod, monkeypatch):
     """PT-08（P-5 已知危險）：設定檔有 endpoint 時 throwaway daemon 的呼叫不帶 ``--endpoint``、env 無 SERIALWRAP_ENDPOINT；只有 ctx.sw 帶。"""
     from serialwrap_regression import core, guards
@@ -811,6 +848,8 @@ def _fake_realhw_registry() -> list[Any]:
     ]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_producers_unset_env_regression_control(bench, plugin_mod, monkeypatch):
     """PT-09（plan:1785-1786）：不設任何 SW_STAGE3_* 時，選案與判定與改動前的基準相同；meta 只多不少。"""
     report = _drive_plugin(plugin_mod, bench)
@@ -832,6 +871,8 @@ def test_producers_unset_env_regression_control(bench, plugin_mod, monkeypatch):
 # ---------------------------------------------------------------- P-6 安全欄位
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_producers_safety_marker(bench, plugin_mod, monkeypatch):
     """PT-10（P-6、D7 (a)）：兩個產生端都在 meta.safety 寫 ``{"checked": false, "source": null}``。"""
     report = _drive_plugin(plugin_mod, bench)
@@ -844,6 +885,8 @@ def test_producers_safety_marker(bench, plugin_mod, monkeypatch):
 # ---------------------------------------------------------------- P-8 本側 daemon 重啟驅動
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["endpoint_set", "endpoint_unset"])
 def test_realhw_restart_driver_selected(bench, monkeypatch, variant):
     """PT-11（P-8）：設定檔有 endpoint → ctx.systemd 是 EndpointDaemon；沒有 → 照舊 drivers.Systemd（argv 不變）。"""
@@ -893,6 +936,8 @@ def _no_supervisor_calls(procs: ProcTable) -> None:
         assert "systemctl" not in call["argv"], call["argv"]
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("endpoint", ["/run/sw-b.sock", "unix:///run/sw-b.sock"], ids=["unix_path", "unix_url"])
 def test_endpoint_daemon_restart_argv(bench, endpoint):
     """PT-12（P-8）：重啟 argv 為 ``[exe, "--socket", <path>, "daemon", "restart"]``；status 帶 ``--endpoint E``；不碰 sudo／systemctl。"""
@@ -912,6 +957,8 @@ def test_endpoint_daemon_restart_argv(bench, endpoint):
     _no_supervisor_calls(bench.procs)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["tcp_on_posix", "pid_before_missing", "restart_fail", "pid_unchanged",
                                      "pid_after_missing"])
 def test_endpoint_daemon_restart_failures(bench, variant):
@@ -943,6 +990,8 @@ def test_endpoint_daemon_restart_failures(bench, variant):
     _no_supervisor_calls(bench.procs)
 
 
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 @pytest.mark.parametrize(("variant", "status", "expected"), [
     ("ok", _status(321), 321),
     ("status_fail", _status(ok=False, rc=1), 0),
@@ -961,3 +1010,401 @@ def test_endpoint_daemon_main_pid(bench, variant, status, expected):
     assert type(pid) is int
     statuses = bench.procs.matching("daemon", "status")
     assert [call["argv"] for call in statuses] == [[exe, "--endpoint", "/run/sw-b.sock", "daemon", "status"]]
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線 PR A1：真 plugin 接真 adapter
+
+
+L2_CASE = "f1-limits-queryable"
+NOT_FROZEN_NOTE = "testpilot plugin is not the frozen tree"
+PROFILE_DIR_ENV = "SERIALWRAP_PROFILE_DIR"
+TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
+RESOURCE_TAG = "0123456789abcdef"
+ETC_PROFILES = "/etc/serialwrap/"
+
+
+class _TwoBoardProcs(ProcTable):
+    """L2 模板有兩塊板：``session list`` 兩塊都回 READY，其餘照 ``ProcTable``。"""
+
+    def answer(self, argv: list[str]) -> tuple[int, str]:
+        if self.cli_words(argv)[:2] == ["session", "list"]:
+            sessions = [{"com": board["com"], "state": "READY"} for board in f23.BOARDS]
+            return 0, json.dumps({"ok": True, "sessions": sessions})
+        return super().answer(argv)
+
+
+@contextlib.contextmanager
+def _plugin_tree(monkeypatch: Any, regression_dir: Path) -> Iterator[Any]:
+    """從指定的 ``regression/`` 目錄載入一份 ``serialwrap_regression.plugin``；離開時還原 ``sys.modules`` 與
+    ``sys.path``。``realhw`` 仍是本行程已載入的模組，``bench`` 的替身照常有效。"""
+
+    def ours() -> list[str]:
+        return [name for name in sys.modules
+                if name == "serialwrap_regression" or name.startswith("serialwrap_regression.")]
+
+    _stub_testpilot_api(monkeypatch)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    saved_path = list(sys.path)
+    saved = {name: sys.modules.pop(name) for name in ours()}
+    try:
+        sys.path.insert(0, str(regression_dir))
+        module = importlib.import_module(_PLUGIN_MODULE)
+        assert Path(module.__file__).parent == regression_dir / "serialwrap_regression"
+        yield _wire_plugin(module, monkeypatch)
+    finally:
+        for name in ours():
+            sys.modules.pop(name)
+        sys.modules.update(saved)
+        sys.path[:] = saved_path
+
+
+def _run_plugin(module: Any, case_ids: list[str], artifact_dir: Path) -> None:
+    """依 TestPilot run_loop 的順序驅動 plugin。``plugin_root`` 留給 plugin 自己決定，不由測試指定。"""
+    plugin = module.Plugin()
+    try:
+        prepared = plugin.prepare_run(case_ids)
+        for case in prepared.cases:
+            plugin.setup_env(case, None)
+            step = plugin.execute_step(case, case["steps"][0], None)
+            plugin.evaluate(case, {"steps": {"exec": step}})
+            plugin.teardown(case, None)
+        plugin.create_reporter().build_reports(SimpleNamespace(
+            artifacts=prepared.artifacts, artifact_dir=artifact_dir, fw_ver="", run_id="pd-run", cases=[]))
+    finally:
+        fd = getattr(plugin, "_benchlock_fd", None)
+        if fd is not None:
+            os.close(fd)
+
+
+@dataclass
+class PluginRun:
+    run: Any
+    tp_names: list[str]
+    metas: list[dict[str, Any]]
+
+
+def _run_l2_with_real_plugin(env: Any, monkeypatch: Any, module: Any,
+                             rewrite: Callable[[dict[str, Any]], None] | None = None) -> PluginRun:
+    """經真正的 L2 adapter 執行本側：TestPilot 替身在被呼叫的當下，以 adapter 傳來的子程序 env 驅動真 plugin。
+
+    ``metas`` 是 plugin 寫出的原始 ``meta``；``rewrite`` 在 adapter 複製報告之前改寫它。
+    """
+    procs = _TwoBoardProcs()
+    errors: list[BaseException] = []
+    tp_names: list[str] = []
+    metas: list[dict[str, Any]] = []
+
+    def testpilot(argv: list[str], child_env: Any, *, bytes_output: bool) -> CmdResult:
+        try:
+            case_ids = [argv[index + 1] for index, token in enumerate(argv) if token == "--case"]
+            root = env.tp_root()
+            before = set(os.listdir(root)) if root.is_dir() else set()
+            # ``env.run`` 內禁止真實子程序的替身蓋掉了 ``bench`` 的 ProcTable，這裡重新裝上。
+            with mock.patch.dict(os.environ, dict(child_env)), mock.patch.object(subprocess, "run", procs):
+                _run_plugin(module, case_ids, env.root / "artifacts")
+            for name in sorted(set(os.listdir(root)) - before):
+                tp_names.append(name)
+                path = root / name / "report.json"
+                document = json.loads(path.read_text(encoding="utf-8"))
+                metas.append(dict(document["meta"]))
+                if rewrite is not None:
+                    rewrite(document["meta"])
+                    path.write_text(json.dumps(document, ensure_ascii=False, indent=1), encoding="utf-8")
+        except BaseException as exc:
+            # adapter 會把引擎呼叫的例外當成啟動失敗（INFRA）；另外收起來，避免替身壞掉被當成拒收。
+            errors.append(exc)
+            raise
+        return CmdResult(rc=0, stdout=b"", stderr=b"", elapsed_s=1.0, timed_out=False)
+
+    monkeypatch.setattr(env.engine, "testpilot", testpilot)
+    run = env.run("B")
+    assert errors == [], errors
+    return PluginRun(run=run, tp_names=tp_names, metas=metas)
+
+
+def _has_note(run: Any, text: str) -> bool:
+    return any(text in note for note in run.notes)
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("variant", ["frozen", "other_dir", "missing", "same_via_link"])
+def test_l2_real_plugin_report_reaches_adapter(tmp_path, bench, monkeypatch, variant):
+    """A-3（EN-3，T6-2 L2／L3 接線設計 §2.8、§3.1）：plugin 在 ``meta.plugin_root`` 記自己所在目錄，L2 adapter
+    要求它解析後等於 ``<凍結 repo>/regression/serialwrap_regression``；``frozen``、``same_via_link`` 通過，
+    ``other_dir``、``missing`` 判 INFRA ``testpilot plugin is not the frozen tree``。"""
+    env = f23.build_env(tmp_path / "ab", layer="l2", case_ids=[L2_CASE])
+    frozen = env.repo / "regression"
+    loaded_from = frozen
+    rewrite: Callable[[dict[str, Any]], None] | None = None
+    if variant == "other_dir":
+        loaded_from = tmp_path / "other" / "regression"
+        for name in ("regression", "realhw"):
+            shutil.copytree(env.repo / name, tmp_path / "other" / name)
+    elif variant == "same_via_link":
+        os.symlink(env.repo, tmp_path / "linked-repo", target_is_directory=True)
+        loaded_from = tmp_path / "linked-repo" / "regression"
+        link_value = str(loaded_from / "serialwrap_regression")
+        rewrite = lambda meta: meta.update(plugin_root=link_value)  # noqa: E731
+    elif variant == "missing":
+        rewrite = lambda meta: meta.pop("plugin_root", None)  # noqa: E731
+
+    with _plugin_tree(monkeypatch, loaded_from) as module:
+        result = _run_l2_with_real_plugin(env, monkeypatch, module, rewrite)
+
+    run = result.run
+    assert len(result.metas) == 1, run.notes
+    recorded = result.metas[0].get("plugin_root")
+    accepted = variant in ("frozen", "same_via_link")
+    observed = {
+        "recorded": os.path.realpath(recorded) if isinstance(recorded, str) else recorded,
+        "status": run.status,
+        "refused": _has_note(run, NOT_FROZEN_NOTE),
+    }
+    assert observed == {
+        "recorded": os.path.realpath(loaded_from / "serialwrap_regression"),
+        "status": "PASS" if accepted else "INFRA_ERROR",
+        "refused": not accepted,
+    }, run.notes
+
+
+@contextlib.contextmanager
+def _profile_access_log() -> Iterator[list[str]]:
+    """記錄對任何 ``default.yaml`` 的存在查詢與開檔；``/etc/serialwrap`` 底下一律回不存在、拒絕開檔，
+    測試因此不會讀到本機的正式設定。"""
+    seen: list[str] = []
+    real_is_file, real_exists, real_path_open, real_open = Path.is_file, Path.exists, Path.open, open
+    real_isfile, real_os_exists = os.path.isfile, os.path.exists
+
+    def note(value: Any) -> str:
+        if not isinstance(value, (str, os.PathLike)):
+            return ""
+        text = os.fspath(value).replace("\\", "/")
+        if text.endswith("/default.yaml"):
+            seen.append(text)
+        return text
+
+    def is_file(self: Path, *args: Any, **kwargs: Any) -> bool:
+        return False if note(self).startswith(ETC_PROFILES) else real_is_file(self, *args, **kwargs)
+
+    def exists(self: Path, *args: Any, **kwargs: Any) -> bool:
+        return False if note(self).startswith(ETC_PROFILES) else real_exists(self, *args, **kwargs)
+
+    def isfile(path: Any) -> bool:
+        return False if note(path).startswith(ETC_PROFILES) else real_isfile(path)
+
+    def os_exists(path: Any) -> bool:
+        return False if note(path).startswith(ETC_PROFILES) else real_os_exists(path)
+
+    def path_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if note(self).startswith(ETC_PROFILES):
+            raise AssertionError("測試不得開啟 /etc/serialwrap 底下的檔")
+        return real_path_open(self, *args, **kwargs)
+
+    def builtin_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if note(file).startswith(ETC_PROFILES):
+            raise AssertionError("測試不得開啟 /etc/serialwrap 底下的檔")
+        return real_open(file, *args, **kwargs)
+
+    with mock.patch.object(Path, "is_file", is_file), mock.patch.object(Path, "exists", exists), \
+            mock.patch.object(Path, "open", path_open), mock.patch("builtins.open", builtin_open), \
+            mock.patch.object(os.path, "isfile", isfile), mock.patch.object(os.path, "exists", os_exists):
+        yield seen
+
+
+def _bcm_profile(path: Path, origin: str, *, platform: str = "bcm") -> None:
+    _write_yaml(path, {"profiles": {f"{platform}-{origin}": {"platform": platform, "origin": origin}}})
+
+
+def _profile_lookups() -> dict[str, tuple[Any, list[str]]]:
+    """f10 兩個檔各查一次 bcm template：回傳 ``{名稱: (取到的 origin 或 None, 依序碰過的 default.yaml)}``。"""
+    from serialwrap_regression.cases import f10_device_handoff, f10_login_creds
+
+    out: dict[str, tuple[Any, list[str]]] = {}
+    with _profile_access_log() as seen:
+        found = f10_login_creds._find_prod_bcm_template()
+        out["login"] = (None if found is None else found[1]["origin"], list(dict.fromkeys(seen)))
+    with _profile_access_log() as seen:
+        template = f10_device_handoff._prod_template_for("bcm")
+        out["handoff"] = (None if template is None else template["origin"], list(dict.fromkeys(seen)))
+    return out
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("variant", ["side", "standalone"])
+def test_side_inputs_and_report_dir(tmp_path, bench, monkeypatch, variant):
+    """A-5（EN-5、RS-2，T6-2 L2／L3 接線設計 §2.8、§2.10、§3.1）。
+
+    - ``side``（設了 ``SERIALWRAP_PROFILE_DIR`` 與本側標記）：f10 兩個檔只看該目錄的 ``default.yaml``，該目錄
+      沒有 bcm template 時也不退回 ``/etc`` 或家目錄；plugin 的報告目錄叫 ``tp-<時間>-<標記>``，adapter 拒收
+      不帶標記的新目錄。
+    - ``standalone``（兩者都沒設）：候選清單、報告目錄名與 adapter 行為和現在相同。
+    """
+    side = variant == "side"
+    for key in (PROFILE_DIR_ENV, TAG_ENV):
+        monkeypatch.delenv(key, raising=False)
+    home_profile = bench.home / ".config" / "serialwrap" / "profiles" / "default.yaml"
+    _bcm_profile(home_profile, "home")
+    side_dir = tmp_path / "side-profiles"
+    side_profile = side_dir / "default.yaml"
+    _bcm_profile(side_profile, "side")
+    instance_env: dict[str, str] = {}
+    if side:
+        instance_env = {PROFILE_DIR_ENV: str(side_dir), TAG_ENV: RESOURCE_TAG}
+        for key, value in instance_env.items():
+            monkeypatch.setenv(key, value)
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "regression"))
+
+    # profile 來源
+    lookups = _profile_lookups()
+    # 本側目錄沒有 bcm template：不得退回家目錄的那一份。
+    _bcm_profile(side_profile, "side", platform="shell")
+    without_bcm = _profile_lookups()
+
+    # 真 plugin 的報告目錄名，經真正的 adapter
+    env = f23.build_env(tmp_path / "ab", layer="l2", case_ids=[L2_CASE])
+    env.add_instance_env("B", instance_env)
+    with _plugin_tree(monkeypatch, env.repo / "regression") as module:
+        real = _run_l2_with_real_plugin(env, monkeypatch, module)
+
+    # adapter 面對一個不帶標記的新目錄（引擎替身照舊命名 ``tp-261219-<序號>``）
+    other = f23.build_env(tmp_path / "untagged", layer="l2", case_ids=[L2_CASE])
+    other.add_instance_env("B", instance_env)
+    untagged = other.run("B")
+
+    etc_profile = f"{ETC_PROFILES}profiles/default.yaml"
+    standalone_order = [etc_profile, home_profile.as_posix()]
+    expected_lookup = ("side", [side_profile.as_posix()]) if side else ("home", standalone_order)
+    expected_without_bcm = (None, [side_profile.as_posix()]) if side else ("home", standalone_order)
+    name_pattern = rf"tp-\d{{6}}-\d{{6}}-{RESOURCE_TAG}" if side else r"tp-\d{6}-\d{6}"
+    observed = {
+        "login": lookups["login"],
+        "handoff": lookups["handoff"],
+        "login_without_bcm": without_bcm["login"],
+        "handoff_without_bcm": without_bcm["handoff"],
+        "report_dirs": len(real.tp_names),
+        "report_dir_name_ok": [bool(re.fullmatch(name_pattern, name)) for name in real.tp_names],
+        "real_plugin_status": real.run.status,
+        "untagged_status": untagged.status,
+        "untagged_engine_calls": len(other.engine.invocations),
+        "untagged_copied": (Path(untagged.report_dir) / "testpilot").exists(),
+    }
+    assert observed == {
+        "login": expected_lookup,
+        "handoff": expected_lookup,
+        "login_without_bcm": expected_without_bcm,
+        "handoff_without_bcm": expected_without_bcm,
+        "report_dirs": 1,
+        "report_dir_name_ok": [True],
+        "real_plugin_status": "PASS",
+        "untagged_status": "INFRA_ERROR" if side else "PASS",
+        "untagged_engine_calls": 1,
+        "untagged_copied": not side,
+    }, (real.tp_names, real.run.notes, untagged.notes)
+
+
+# ---------------------------------------------------------------- T6-2 L2／L3 接線 PR A2：引擎沿用 bench 鎖
+
+
+BENCH_FD_ENV = "SW_STAGE3_BENCH_LOCK_FD"
+# 子行程進入點：以一般的 python（不是巢狀 pytest）import 本檔，呼叫 ``_engine_child``。
+_ENGINE_CHILD = """
+import sys
+sys.path[:0] = sys.argv[1:3]
+import test_stage3_l23_producers as producers
+producers._engine_child(sys.argv[3], sys.argv[4])
+"""
+
+
+def _run_l2_engine(bench: Bench, patch: Any) -> dict[str, Any]:
+    """L2：經真正的 regression plugin（``prepare_run`` → ``run_preflight``）跑一次。"""
+    _stub_testpilot_api(patch)
+    patch.syspath_prepend(str(REPO_ROOT / "regression"))
+    module = _wire_plugin(importlib.import_module(_PLUGIN_MODULE), patch)
+    from serialwrap_regression import core
+
+    executed: list[str] = []
+    stub = core.run_case_blackbox
+    patch.setattr(core, "run_case_blackbox", lambda case_id, ctx: executed.append(case_id) or stub(case_id, ctx))
+    try:
+        _drive_plugin(module, bench)
+    except module.PreflightRefused as exc:
+        return {"refused": True, "lock_refusal": "benchlock" in str(exc), "ran": bool(executed)}
+    return {"refused": False, "lock_refusal": False, "ran": bool(executed)}
+
+
+def _run_l3_engine(bench: Bench, patch: Any) -> dict[str, Any]:
+    """L3：經真正的 ``realhw.__main__.main`` 跑一次。"""
+    run = _run_realhw(bench, patch, ["--tier", "p0"])
+    notes = run.report()["meta"]["preflight_notes"]
+    return {"refused": run.rc == 2, "lock_refusal": any("benchlock" in note for note in notes),
+            "ran": run.run_cases_calls > 0}
+
+
+def _engine_child(layer: str, root: str) -> None:
+    """子行程內執行：除了 bench 鎖，外部呼叫全部用 ``_install_bench`` 的替身；最後一行印出結果 JSON。"""
+    patch = pytest.MonkeyPatch()
+    try:
+        bench = _install_bench(Path(root), patch, real_bench_lock=True)
+        outcome = _run_l2_engine(bench, patch) if layer == "l2" else _run_l3_engine(bench, patch)
+    finally:
+        patch.undo()
+    print(json.dumps(outcome, sort_keys=True))
+
+
+def _engine_in_child(layer: str, root: Path, value: str | None, pass_fds: tuple[int, ...]) -> dict[str, Any]:
+    env = {key: item for key, item in os.environ.items() if not key.startswith("SW_STAGE3_")}
+    if value is not None:
+        env[BENCH_FD_ENV] = value
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    done = subprocess.run(
+        [sys.executable, "-c", _ENGINE_CHILD, str(REPO_ROOT / "tests"), str(REPO_ROOT), layer, str(root)],
+        env=env, cwd=root, pass_fds=pass_fds, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("layer", ["l2", "l3"])
+def test_engines_accept_only_real_lock(tmp_path, layer):
+    """A-8（LK-3、LK-4，T6-2 L2／L3 接線設計 §2.3、§3.1）：父行程持 bench 鎖時，引擎（子行程）只有拿到繼承的描述子
+    才通過；只設變數、或兩者都不設，一律拒跑。引擎結束後父行程仍持鎖。``free_unset``（沒人持鎖、不設變數）是
+    替身接線的對照：它通過，才表示其他案的拒跑來自 bench 鎖。"""
+    import fcntl
+
+    observed: dict[str, Any] = {}
+    for name in ("passed", "env_only", "unset", "free_unset"):
+        root = tmp_path / name
+        root.mkdir()
+        lock = root / "bench.lock"  # testbed 與 realhw 設定的 bench_lock_path
+        holder = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        inherited = fcntl.fcntl(holder, fcntl.F_DUPFD_CLOEXEC, 200)
+        try:
+            if name != "free_unset":
+                fcntl.flock(inherited, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            value = str(inherited) if name in ("passed", "env_only") else None
+            outcome = _engine_in_child(layer, root, value, (inherited,) if name == "passed" else ())
+            if name != "free_unset":
+                probe = os.open(lock, os.O_RDWR)
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    outcome["parent_still_holds"] = False
+                except BlockingIOError:
+                    outcome["parent_still_holds"] = True
+                finally:
+                    os.close(probe)
+            observed[name] = outcome
+        finally:
+            os.close(inherited)
+            os.close(holder)
+
+    accepted = {"refused": False, "lock_refusal": False, "ran": True}
+    refused = {"refused": True, "lock_refusal": True, "ran": False}
+    assert observed == {
+        "passed": {**accepted, "parent_still_holds": True},
+        "env_only": {**refused, "parent_still_holds": True},
+        "unset": {**refused, "parent_still_holds": True},
+        "free_unset": accepted,
+    }
