@@ -19995,7 +19995,13 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
             }
             decision_attempt_rx
                 .recv_timeout(Duration::from_secs(5))
-                .expect("timeout 已嘗試在 actor dispatch 中間讀訊號");
+                .unwrap_or_else(|error| {
+                    // issue 351：附上假時鐘與 actor 進度，區分「timeout 未觸發」與「actor 未被排程」。
+                    panic!(
+                        "timeout 已嘗試在 actor dispatch 中間讀訊號: {error:?}；{}",
+                        h.progress_diag("timeout rescue attempt")
+                    )
+                });
             let gate_event = gate_event_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("timeout 等待中的 gate event");
