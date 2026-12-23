@@ -228,7 +228,7 @@ impl<'a> LineQuietWait<'a> {
                     screen.deny();
                 }
             }
-            let possible = screen.push(&pending.text, pending.batch.end_offset, trimmed, evidence);
+            let possible = screen.push(&pending.text, pending.batch.end_offset, evidence);
             self.cursor.set(pending.batch.end_offset);
             self.screened.set(Some(pending.batch));
             if possible && self.candidate.get().is_none() {
@@ -991,6 +991,9 @@ pub struct RxShared {
     /// 測試同步：未滿 Q 時一批發布資料已完成純分類、尚未提交。
     #[cfg(feature = "test-fakes")]
     line_quiet_batch_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
+    /// 最近一次期限（或 silence cutoff）結算前，補檢查積壓批次所用的工作量。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_deadline_work: AtomicU64,
     /// 測試交錯：snapshot 已通過 revision／human 狀態檢查，等待器尚未採取結果時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_accepted_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -1265,6 +1268,12 @@ impl RxShared {
         *self.after_line_publication_hook.lock().unwrap() = hook;
     }
 
+    /// 最近一次期限結算前補檢查積壓批次所用的工作量（單位見 `CandidateScreen::work`）。
+    #[cfg(feature = "test-fakes")]
+    pub fn line_quiet_deadline_work_for_test(&self) -> u64 {
+        self.line_quiet_deadline_work.load(Ordering::Acquire)
+    }
+
     /// 設定單一 session 的靜置測試事件觀察者。
     #[cfg(feature = "test-fakes")]
     pub fn set_line_quiet_hook_for_test(&self, hook: Option<LineQuietHook>) {
@@ -1359,6 +1368,8 @@ impl RxShared {
             snapshot_wait_decision_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             line_quiet_batch_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_deadline_work: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_accepted_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -5356,6 +5367,8 @@ impl RxShared {
         };
         // 期限前已收到、等待者還沒檢查的批次在此補完，C-1a 才看得到它們的 t_c；期限前最後一段靜置也適用 C-2a。
         if let Some((wait, batches, evidence, trimmed)) = unscreened {
+            #[cfg(feature = "test-fakes")]
+            let work_before = wait.screen.borrow().work();
             wait.screen_batches(
                 &batches,
                 trimmed,
@@ -5364,6 +5377,9 @@ impl RxShared {
                 || deadline_snapshot.clone(),
                 &mut matches,
             );
+            #[cfg(feature = "test-fakes")]
+            self.line_quiet_deadline_work
+                .store(wait.screen.borrow().work() - work_before, Ordering::Release);
             let quiet_since = wait.tx_at.max(deadline_snapshot.line_activity_mono);
             if wait.candidate().is_some() && deadline.saturating_sub(quiet_since) >= wait.quiet_ns {
                 wait.void_if_settled(&deadline_snapshot, &mut matches);

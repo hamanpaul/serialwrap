@@ -2092,9 +2092,8 @@ pub(crate) struct CandidateScreen<'a> {
     previous_raw: char,
     /// 可能互證的 prompt 字面若以英數字元結尾，其結尾字元。
     literal_ends: Vec<char>,
-    /// 尾行檢查的次數與字元數（成本測試用）。
-    #[cfg(test)]
-    tail_checks: (usize, usize),
+    /// 累計工作量：清理與檢查過的字元數。
+    work: u64,
 }
 
 /// 清理後文字至少保留的位元組數：一定涵蓋整個 RX 視窗（每字元最多 4 bytes）；累積到兩倍時丟棄較早的內容。
@@ -2121,8 +2120,7 @@ impl<'a> CandidateScreen<'a> {
             wrapped: false,
             previous_raw: '\n',
             literal_ends: Vec::new(),
-            #[cfg(test)]
-            tail_checks: (0, 0),
+            work: 0,
         };
         if let Some(prefix) = line_prefix_before_from {
             learn_literal_end(&mut screen.literal_ends, &clean_text(prefix));
@@ -2139,6 +2137,11 @@ impl<'a> CandidateScreen<'a> {
         self.previous_raw = '\n';
     }
 
+    /// 到目前為止的累計工作量。
+    pub(crate) fn work(&self) -> u64 {
+        self.work
+    }
+
     /// 整個視窗的判定否決了目前這一批。停在完整行時，到此為止的完整行都不是候選；停在半行時中間候選
     /// 根本沒有被判定，較早的完整行要留到下次停在完整行時再看。
     pub(crate) fn deny(&mut self) {
@@ -2148,10 +2151,11 @@ impl<'a> CandidateScreen<'a> {
         }
     }
 
-    /// 吃進一批原文（`end` 為該批結尾的 RX 絕對字元位置，`trimmed` 為視窗起點），回傳這批之後是否可能有合格候選。
-    pub(crate) fn push(&mut self, text: &str, end: u64, trimmed: u64, evidence: Option<&str>) -> bool {
+    /// 吃進一批原文（`end` 為該批結尾的 RX 絕對字元位置），回傳這批之後是否可能有合格候選。
+    pub(crate) fn push(&mut self, text: &str, end: u64, evidence: Option<&str>) -> bool {
         self.discard_old_lines();
         let mut remaining = text.chars().count() as u64;
+        self.work += remaining;
         for ch in text.chars() {
             remaining -= 1;
             self.wrapped |= ch == '\r' && matches!(self.previous_raw, '\r' | ' ');
@@ -2175,8 +2179,7 @@ impl<'a> CandidateScreen<'a> {
         }) {
             return false;
         }
-        // 尾行比視窗還長：視窗內只剩後半行，整行的判斷不適用。
-        trimmed > self.tail_offset || self.tail_may_complete(evidence)
+        self.tail_may_complete(evidence)
     }
 
     /// 清理後文字改變後更新各個位置；`shortest` 為期間最短的長度，`offset` 為目前字元之後的 RX 位置。
@@ -2253,11 +2256,7 @@ impl<'a> CandidateScreen<'a> {
     /// 尾行可能構成尾端候選。
     fn tail_may_complete(&mut self, evidence: Option<&str>) -> bool {
         let tail = &self.cleaner.text[self.tail_start..];
-        #[cfg(test)]
-        {
-            self.tail_checks.0 += 1;
-            self.tail_checks.1 += tail.len();
-        }
+        self.work += tail.len() as u64;
         if evidence.is_some_and(|literal| !literal.is_empty() && tail.ends_with(literal)) {
             return true;
         }
@@ -3443,6 +3442,13 @@ mod tests {
             "Path => 0", "<a>", "# note", "\u{08}", "\u{7f}", "\u{07}", "\u{1b}[0m", "\u{1b}[", "31", "m", "\u{1b}",
             "\u{1b}]0;title\u{07}", "\u{1b}]0;t\u{1b}\\", "\u{1b}]", "\u{1b}\\",
         ];
+        // 不換行的長尾：各種結尾字元、不換行重畫的進度列、長空白。
+        let long_tails: Vec<String> = [
+            ".", "#", ">", "-", " ", "a#", "# ", "x > ", "\r 10%", "KDBG:tick:1 ", "root@prplOS ", "é#", "=> ",
+        ]
+        .iter()
+        .map(|unit| unit.chars().cycle().take(120).collect())
+        .collect();
         let regexes: Vec<PyRegex> = [
             r"(?m)^root@t:.*# ", r".*[$#] $", r"(?m)[>#]\s*$", r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", r"(?m)^~ # ",
             r"root@prplOS", r"(?mi)^(=>|cmd>) $", r"(?m)^login$",
@@ -3466,6 +3472,9 @@ mod tests {
             let mut raw = String::new();
             for _ in 0..=dice.next(16) {
                 raw.push_str(TOKENS[dice.next(TOKENS.len())]);
+                if dice.next(150) == 0 {
+                    raw.push_str(&long_tails[dice.next(long_tails.len())]);
+                }
             }
             let chars: Vec<char> = raw.chars().collect();
             let evaluator = CompletionEvaluator::new(command, regex);
@@ -3487,7 +3496,7 @@ mod tests {
                 }
                 end += batch.chars().count();
                 seen.push_str(&batch);
-                let possible = screen.push(&batch, end as u64, 0, evidence);
+                let possible = screen.push(&batch, end as u64, evidence);
                 if candidate {
                     continue;
                 }
@@ -3548,9 +3557,9 @@ mod tests {
         let regex = compile(r"(?m)[>#]\s*$", PyFlags(0)).expect("測試 regex");
         let mut screen = CandidateScreen::new("cat log", &regex, None, 0);
         // prompt 行與下一行的前半同一批到達：這一批停在半行，尾行又像 prompt。
-        assert!(screen.push("root@t:/# KDBG\r\n=> x >", 24, 0, None));
+        assert!(screen.push("root@t:/# KDBG\r\n=> x >", 24, None));
         screen.deny();
-        assert!(screen.push("y\r\n", 27, 0, None), "補完整行後，前一行的 prompt 仍是候選");
+        assert!(screen.push("y\r\n", 27, None), "補完整行後，前一行的 prompt 仍是候選");
     }
 
     /// 長時間輸出時保留的文字有上限，而且丟棄之後仍認得新的候選。
@@ -3562,28 +3571,101 @@ mod tests {
         let mut end = 0;
         for _ in 0..80 {
             end += chunk.chars().count() as u64;
-            assert!(!screen.push(&chunk, end, end.saturating_sub(131_072), None));
+            assert!(!screen.push(&chunk, end, None));
             assert!(screen.cleaner.text.len() <= 2 * SCREEN_KEEP_BYTES + chunk.len());
         }
-        assert!(screen.push("root@t:/# ", end + 10, end + 10 - 131_072, None));
+        assert!(screen.push("root@t:/# ", end + 10, None));
     }
 
-    /// 每批 1 個字元的一般輸出：不觸發整個視窗的判定，尾行檢查的總字元數與輸出量成正比（不隨視窗大小成長）。
-    #[test]
-    fn i363_candidate_screen_cost_is_linear_for_single_byte_batches() {
-        let regex = compile(r".*[$#] $", PyFlags(0)).expect("測試 regex");
-        let line = "[  123.456789] wlan0: rx=1234, tx=5678 (rssi -40) <ok> 50%\r\n";
-        for size in [16 * 1024, 64 * 1024] {
-            let output: String = line.chars().cycle().take(size).collect();
-            let mut screen = CandidateScreen::new("cat log", &regex, Some("root@t:/# "), 0);
-            let mut possible = 0;
-            for (index, ch) in output.chars().enumerate() {
-                possible += usize::from(screen.push(&ch.to_string(), index as u64 + 1, 0, Some("root@t:/# ")));
+    /// 每批 1 個字元餵完 `output`；回傳（判為可能合格的批數, 篩選工作量）。每次可能合格都當成被否決。
+    fn screen_single_characters(pattern: &str, prefix: &str, output: &str) -> (usize, u64) {
+        const LITERAL: &str = "root@t:/# ";
+        let regex = compile(pattern, PyFlags(0)).expect("測試 regex");
+        let mut screen = CandidateScreen::new("cat log", &regex, Some(LITERAL), 0);
+        let mut end = prefix.chars().count() as u64;
+        let mut possible = 0;
+        if !prefix.is_empty() && screen.push(prefix, end, Some(LITERAL)) {
+            possible += 1;
+            screen.deny();
+        }
+        let mut buffer = [0_u8; 4];
+        for ch in output.chars() {
+            end += 1;
+            if screen.push(ch.encode_utf8(&mut buffer), end, Some(LITERAL)) {
+                possible += 1;
+                screen.deny();
             }
-            assert_eq!(possible, 0, "沒有任何批次需要對整個視窗判定");
-            let (checks, chars) = screen.tail_checks;
-            assert!(checks < size / 2, "只有非英數結尾才檢查尾行：{checks}/{size}");
-            assert!(chars < size * line.len() / 2, "每次檢查只看目前這一行：{chars}/{size}");
+        }
+        (possible, screen.work())
+    }
+
+    /// 篩選成本隨資料量線性成長：四倍的輸出最多約四倍的工作量，與有沒有換行無關。
+    /// 每批 1 個字元；只數工作量，不看牆鐘。
+    #[test]
+    fn i363_candidate_screen_work_is_linear() {
+        const RI: &str = r"(?m)^root@t:.*# ";
+        const OP3: &str = r".*[$#] $";
+        const BRCM: &str = r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$";
+        // (說明, regex, 先到的內容, 重複的輸出, 每字元工作量上限)
+        let rows = [
+            ("一般 log", OP3, "", "[  123.456789] wlan0: rx=1234, tx=5678 (rssi -40) <ok> 50%\r\n", 8),
+            ("已命中 prompt 前綴的不換行長尾", RI, "root@t:", ".", 2),
+            ("整行都是 prompt 符號", RI, "", "#", 40),
+            ("整行都是 prompt 符號", OP3, "", "#", 40),
+            ("整行都是 prompt 符號", BRCM, "x", "#", 60),
+            ("不換行重畫的進度列", RI, "", "\r 10% [####      ]", 40),
+            ("長空白", OP3, "", " ", 2),
+        ];
+        for (what, pattern, prefix, unit, per_char) in rows {
+            let mut previous = None;
+            for size in [16 * 1024_usize, 64 * 1024] {
+                let output: String = unit.chars().cycle().take(size).collect();
+                let (_, work) = screen_single_characters(pattern, prefix, &output);
+                assert!(work <= (size * per_char) as u64, "{what}（{pattern}）：{size} 字元用了 {work}");
+                if let Some(previous) = previous.replace(work) {
+                    assert!(work <= previous * 5, "{what}（{pattern}）：四倍輸出，工作量 {previous} → {work}");
+                }
+            }
+        }
+    }
+
+    /// 守門：短行、已知字面、互證字面（含英數或冒號結尾的自訂 prompt）、長尾上的真 prompt 都認得。
+    #[test]
+    fn i363_candidate_screen_recognizes_short_lines_and_custom_literals() {
+        let dots = ".".repeat(4_000);
+        for (pattern, evidence, prefix, output, expected) in [
+            (r"(?m)^root@t:.*# ", None, None, "root@t:/# ".to_string(), true),
+            (r"(?m)^root@t:.*# ", None, None, "root@t:/etc".to_string(), false),
+            (r"(?mi)^(=>|cmd>) $", None, None, "=> ".to_string(), true),
+            (r"(?m)^~ # ", None, None, "~ # ".to_string(), true),
+            // 結尾不是 prompt 符號的自訂字面：已知字面，或與命令 echo 互證。
+            (r"(?m)^\[board\]:", Some("[board]:"), None, "X\r\n[board]:".to_string(), true),
+            (r"(?m)^\[board\]:", None, Some("[board]:"), "cat log\r\nX\r\n[board]:".to_string(), true),
+            (r"(?m)^\[board\]:", None, None, "\r\n[board]:cat log\r\nX\r\n[board]:".to_string(), true),
+            (r"(?m)^\[board\]:", None, None, "X\r\n[board]:".to_string(), false),
+            (r"(?m)^login$", None, None, "login".to_string(), false),
+            (r"(?m)^login$", None, Some("login"), "cat log\r\nlogin".to_string(), true),
+            // 不換行的長尾之後才出現 prompt。
+            (r".*[$#] $", None, None, format!("{dots}# "), true),
+            (r"(?m)^root@t:.*# ", None, None, format!("root@t:{dots}# "), true),
+            (r"(?m)^root@t:.*# ", None, None, format!("{dots}root@t:/# "), false),
+            (r"(?m)^root@t:.*# ", Some("root@t:/# "), None, format!("{dots}root@t:/# "), true),
+        ] {
+            let regex = compile(pattern, PyFlags(0)).expect("測試 regex");
+            let mut screen = CandidateScreen::new("cat log", &regex, prefix, 0);
+            let (mut end, mut buffer, mut last) = (0, [0_u8; 4], false);
+            for ch in output.chars() {
+                end += 1;
+                last = screen.push(ch.encode_utf8(&mut buffer), end, evidence);
+            }
+            let human = CompletionHumanContext::new(false, 0, false);
+            let evaluator = CompletionEvaluator::new("cat log", &regex);
+            let full = eligible(&evaluator, &output, human, evidence, prefix, true);
+            let ending: String = output.chars().skip(output.chars().count().saturating_sub(24)).collect();
+            assert_eq!(
+                (full, last), (expected, expected),
+                "（整個視窗判定, 篩選）：{pattern} evidence={evidence:?} prefix={prefix:?} 結尾={ending:?}"
+            );
         }
     }
 }
