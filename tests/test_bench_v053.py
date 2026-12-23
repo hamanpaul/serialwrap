@@ -239,6 +239,33 @@ def test_calibration_reports_bias_and_never_claims_a_product_verdict():
     assert relaxed.verdict == judge.VERDICT_CALIBRATION and relaxed.ratio == 1.0
 
 
+def test_calibration_marks_cross_format_rows_as_not_applicable_instead_of_biased():
+    """基準是 gzip 原包、候選是 xz 重壓的列，本來就不是 1.0：不得被當成量測台偏差。"""
+    assert SPECS["size.linux_archive_xz_bytes"].cross_format is True
+    r = run3("size.linux_archive_xz_bytes", [38_538_611], [20_670_396], calibration=True)
+    assert r.verdict == judge.VERDICT_CALIBRATION
+    assert r.calibration["bias_ok"] is None and r.calibration.get("applicable") is False
+    same_format = run3("size.linux_archive_gzip_same_bytes", [38_538_611], [38_538_611], calibration=True)
+    assert same_format.calibration["bias_ok"] is True and SPECS["size.linux_archive_gzip_same_bytes"].cross_format is False
+
+
+def test_calibration_markdown_summarises_bias_and_names_rows_outside_tolerance():
+    ids = ("wal.tail50_p50_ms", "wal.range_tail_p50_ms", "size.linux_archive_xz_bytes")
+    raw = {"expect": list(ids), "variants": ["host"], "limits": {}, "calibration": True,
+           "metrics": [
+               {"id": ids[0], "variant": "host", "base": [S(600.0).to_dict()] * 3, "cand": [S(602.0).to_dict()] * 3},
+               {"id": ids[1], "variant": "host", "base": [S(600.0).to_dict()] * 3, "cand": [S(800.0).to_dict()] * 3},
+               {"id": ids[2], "variant": "host", "base": [S(38_538_611.0).to_dict()],
+                "cand": [S(20_670_396.0).to_dict()]}]}
+    md = report.render_markdown(report.build_report(raw, judge.rejudge(raw, SPECS)))
+    section = md.split("## 校準偏差")[1].split("\n## ")[0]
+    assert "在 ±10% 內 1 列" in section and "超出 1 列" in section and "不適用 1 列" in section
+    assert "wal.range_tail_p50_ms" in section and "wal.tail50_p50_ms" not in section
+    assert "size.linux_archive_xz_bytes" not in section
+    non_cal = {**raw, "calibration": False}
+    assert "## 校準偏差" not in report.render_markdown(report.build_report(non_cal, judge.rejudge(non_cal, SPECS)))
+
+
 # ------------------------------------------------------------------ 不變式、重算與報告
 
 def _raw(base, cand, spec_id="idle.cpu_ms_60s.s1", **extra):
@@ -506,7 +533,7 @@ def test_build_env_is_hermetic(tmp_path, monkeypatch):
 def test_assert_inside_refuses_paths_outside_the_sandbox():
     root = Path("/tmp/sw.testroot")
     env = isolation.build_env(root)
-    for k, v in (("SERIALWRAP_WAL_DIR", "/var/lib/real"), ("HOME", "/home/someone"), ("XDG_STATE_HOME", "/tmp/sw.testrootx/xs")):
+    for k, v in (("SERIALWRAP_WAL_DIR", "/var/lib/real"), ("HOME", "/srv/someone"), ("XDG_STATE_HOME", "/tmp/sw.testrootx/xs")):
         with pytest.raises(RuntimeError):
             isolation.assert_inside(root, {**env, k: v})
     with pytest.raises(RuntimeError):
@@ -514,7 +541,7 @@ def test_assert_inside_refuses_paths_outside_the_sandbox():
     with pytest.raises(RuntimeError):
         isolation.assert_inside(root, env, extra_paths=["/run/user/1000/serialwrap.sock"])
     with pytest.raises(RuntimeError):
-        isolation.assert_inside(Path("/home/x/sw.root"), env)
+        isolation.assert_inside(Path("/srv/x/sw.root"), env)
     assert not isolation.is_sandbox_root("/tmp/other")
     assert not isolation.is_sandbox_root("/tmp/sw.")
 
@@ -535,7 +562,7 @@ def test_find_leftovers_matches_only_this_sandbox(tmp_path):
 
     mk(10, f"python3\0-m\0worker\0--root\0{root}/w1\0".encode())
     mk(11, b"serialwrapd\0--socket\0x\0", environ=f"HOME={root}/h\0".encode(), exe_target=str(exe))
-    mk(12, b"serialwrapd\0--socket\0x\0", environ=b"HOME=/home/other\0", exe_target=str(exe))  # 別人的 daemon
+    mk(12, b"serialwrapd\0--socket\0x\0", environ=b"HOME=/srv/other\0", exe_target=str(exe))  # 別人的 daemon
     mk(13, b"bash\0")
     hits = isolation.find_leftovers(root, [str(exe)], proc_root=str(proc))
     assert sorted(hits) == [10, 11]
