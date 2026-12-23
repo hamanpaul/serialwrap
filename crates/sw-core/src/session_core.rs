@@ -702,6 +702,10 @@ pub struct SessionCore {
     offline_marks: HashMap<(String, u64), crate::deferred::OrphanMark>,
     /// issue 355（O8）：在途孤兒回放於 BC-02 失效時記下的 reason（以 lane seq 為 key），結算為未送出時據以記錄。
     orphan_inflight_reasons: HashMap<u64, &'static str>,
+    /// issue 355（O10）：已交給命令佇列、尚未開始執行的孤兒整行；開始、丟棄或離開佇列時移除。
+    orphan_lines: Vec<console::QueuedOrphanLine>,
+    /// issue 355：正在 `start_next` 內（命令啟動鎖不可重入）；每個事件開頭歸零，處理中 panic 也不會殘留。
+    start_next_active: bool,
     /// issue 355（O5）：沒有 effect 出口的路徑（撤銷回放授權時放回前端）產生的孤兒丟棄紀錄，於事件結尾送出。
     orphan_pending_fx: Vec<Effect>,
     /// 單次事件的帳本觀測值；事件結束即丟棄，不保存第二份生命週期狀態。
@@ -1142,6 +1146,8 @@ impl SessionCore {
             orphan_timer_dirty: false,
             offline_marks: HashMap::new(),
             orphan_inflight_reasons: HashMap::new(),
+            orphan_lines: Vec::new(),
+            start_next_active: false,
             orphan_pending_fx: Vec::new(),
             custody_observation: None,
             custody_transfers: Vec::new(),
@@ -1408,6 +1414,7 @@ impl SessionCore {
             panic!("測試注入的 session actor panic");
         }
 
+        self.start_next_active = false;
         let mut effects = self.dispatch_with_handoff(ev, now);
         effects.0.extend(self.human_gate_after_event(now));
         effects.0.extend(self.orphan_input_after_event(now));
@@ -8401,7 +8408,18 @@ impl SessionCore {
         None
     }
 
+    /// 出列並啟動下一筆命令。issue 355：出列時惰性結束過期 lease 會走到回放點，孤兒整行由此提交而重入；命令啟動鎖
+    /// 不可重入，內層只留在佇列，由外層同一輪（或下一次出列）處理。
     fn start_next(&mut self, now: Mono) -> Vec<Effect> {
+        if std::mem::replace(&mut self.start_next_active, true) {
+            return Vec::new();
+        }
+        let effects = self.start_next_locked(now);
+        self.start_next_active = false;
+        effects
+    }
+
+    fn start_next_locked(&mut self, now: Mono) -> Vec<Effect> {
         let fence = self.deps.fence.clone();
         let _start_gate = fence.lock_command_start();
         let mut effects = Vec::new();
@@ -8422,6 +8440,8 @@ impl SessionCore {
         if self.fg_slot_busy() || self.state != SessionState::Ready {
             return effects;
         }
+        // issue 355（O10）：出列之前先丟棄已逾時的孤兒整行；到期計時還沒處理時也絕不執行過期的整行。
+        self.drop_stale_orphan_lines(now, &mut effects);
         loop {
             let (mut command, was_parked) = if let Some(parked) = self.replay_parked.take() {
                 if self.parked_terminal(&parked.cmd_id) {
@@ -8513,6 +8533,8 @@ impl SessionCore {
                 );
                 continue;
             }
+            // issue 355（O10）：從這裡起視為開始執行，之後照一般 human 命令處理，不再有孤兒紀錄。
+            self.orphan_line_started(&command.cmd_id);
             if mode == "interactive" {
                 // Python 先 `_begin_foreground_operation_locked`（關 admission）再 `_open_interactive_locked`：
                 // admission 已關時 human owner 只記為 pending，不會搶走現有 raw owner。

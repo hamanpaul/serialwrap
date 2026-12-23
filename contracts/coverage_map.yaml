@@ -1057,15 +1057,23 @@ entries:
     - cargo:sw-core::i355_orphan_input::i355_line_console_probe_window_line_kept
     - cargo:sw-core::i355_orphan_input::i355_mixed_lines_and_fragment
     - cargo:sw-core::i355_orphan_input::i355_no_orphan_no_timer
+    - cargo:sw-core::i355_orphan_input::i355_online_queued_line_unaffected
     - cargo:sw-core::i355_orphan_input::i355_orphan_age_cap
     - cargo:sw-core::i355_orphan_input::i355_orphan_invalidated_by_boot_banner
     - cargo:sw-core::i355_orphan_input::i355_orphan_line_opens_gate_until_expiry
     - cargo:sw-core::i355_orphan_input::i355_orphan_line_overflow_recorded
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_replayed_during_dequeue_no_deadlock
     - cargo:sw-core::i355_orphan_input::i355_orphan_line_secret_across_spans
     - cargo:sw-core::i355_orphan_input::i355_orphan_secret_masked
     - cargo:sw-core::i355_orphan_input::i355_overflow_unchanged
     - cargo:sw-core::i355_orphan_input::i355_probe_orphan_keeps_insertion_order
     - cargo:sw-core::i355_orphan_input::i355_prune_path_same_as_disconnect
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_age_checked_at_dequeue
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_behind_reboot_dropped
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_expires
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_invalidated
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_rejected_recorded
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_runs_before_deadline
     - cargo:sw-core::i355_orphan_input::i355_reconnect_preserves_arrival_order
     - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_fragment_split
     - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_not_lost
