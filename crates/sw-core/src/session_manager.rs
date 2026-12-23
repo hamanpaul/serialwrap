@@ -667,6 +667,9 @@ struct Inner {
     /// BC-34 Y12：同一塊板在掃描中改名後的待辦交接（新名稱 → 交接）。新名稱在舊名稱下開啟的 handle 全部確認關閉前不
     /// 開埠（`Shared::alias_handoff_wait_locked`）；裝置離線或改指即撤銷。
     alias_handoffs: HashMap<String, AliasHandoff>,
+    /// BC-34 Y12d：照宣告值改綁進行中、actor 離開過渡狀態後要重試的 session（sid → 宣告值）。改綁送出前登記、成功即
+    /// 撤銷；`ManagerNote::SessionSettled` 取出並重排 attach（改綁在 stop 收尾或開埠在途期間被拒時由此接續）。
+    legacy_rebind_retry: HashMap<String, String>,
     /// startup 預配 COM（#100）：by_id → COM。
     pending_com: HashMap<String, String>,
     /// by_id → 進行中的 attach 作業（Python `_attach_ops`／`_preopened_ports`（`parked`）／`_active_attach_ops`）。
@@ -729,6 +732,7 @@ impl Inner {
             devices: BTreeMap::new(),
             raw_devices: Vec::new(),
             alias_handoffs: HashMap::new(),
+            legacy_rebind_retry: HashMap::new(),
             pending_com: HashMap::new(),
             inflight: HashMap::new(),
             stopping: false,
@@ -3248,9 +3252,18 @@ impl Shared {
 
     /// BC-34 Y12d：0.5.2 留下的 override 與宣告值是同一塊板的路徑 → 照宣告值改綁、清掉 override，然後 attach。
     fn normalize_legacy_override(self: &Arc<Self>, sid: &str, by_id: &str, op: &AttachOp) {
-        let (com, old) = match lock(&self.inner).sessions.get(sid) {
-            Some(e) => (e.profile.com.clone(), e.profile.device_by_id.clone()),
-            None => return,
+        let (com, old) = {
+            let mut inner = lock(&self.inner);
+            let Some(e) = inner.sessions.get(sid) else {
+                return;
+            };
+            let found = (e.profile.com.clone(), e.profile.device_by_id.clone());
+            // 同一 session 改名時，舊名稱的 handle 關閉通知可能早於 actor 處理關閉回條或開埠結果，改綁在過渡期間被拒
+            // （SESSION_RECOVERING）。送出前登記，actor 離開過渡狀態（`SessionSettled`）時重試；登記早於送出，通知不會漏接。
+            inner
+                .legacy_rebind_retry
+                .insert(sid.to_string(), by_id.to_string());
+            found
         };
         let bound = self.rebind_detached_with(sid, by_id, op, None);
         #[cfg(feature = "test-fakes")]
@@ -3261,6 +3274,12 @@ impl Shared {
             }
         }
         if bound {
+            {
+                let mut inner = lock(&self.inner);
+                if inner.legacy_rebind_retry.get(sid).map(String::as_str) == Some(by_id) {
+                    inner.legacy_rebind_retry.remove(sid);
+                }
+            }
             lock(&self.legacy_overrides).remove(sid);
             self.warn(format!(
                 "YAML target {com}（session={sid}）的 binding override {old} 與宣告 {by_id} 是同一塊板的另一個路徑（同一次裝置掃描解析到同一個實體裝置），已清掉 override、照宣告值接上"
@@ -5098,6 +5117,20 @@ impl Shared {
             ManagerNote::RequestAttach { .. } => {}
             ManagerNote::DeviceHandlesClosed { real_path, .. } => {
                 self.resume_alias_handoffs(&real_path);
+            }
+            ManagerNote::SessionSettled { sid } => {
+                // BC-34 Y12d：改綁在過渡期間被拒者，於 actor 離開過渡狀態後重排（裝置仍在線才排；再次評估由 attach worker
+                // 進行）。
+                let retry = {
+                    let mut inner = lock(&self.inner);
+                    inner
+                        .legacy_rebind_retry
+                        .remove(&sid)
+                        .filter(|by_id| inner.devices.contains_key(by_id))
+                };
+                if let Some(by_id) = retry {
+                    self.spawn_attach(&by_id);
+                }
             }
         }
     }

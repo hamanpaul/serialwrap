@@ -150,6 +150,12 @@ pub enum ManagerNote {
         real_path: String,
         close_failed: bool,
     },
+    /// BC-34 Y12d：session 離開會讓 `Bind` 回 SESSION_RECOVERING 的過渡狀態（`SessionCore::bind_settling()` 由 true 轉為
+    /// false：stop 收尾、開埠在途或 attach／改綁提交待決結束，不論哪一條路徑）。由 actor 在處理完該事件後送出；manager
+    /// 據此重試過渡期間被拒的改綁（`DeviceHandlesClosed` 早於 actor 處理關閉回條或開埠結果）。
+    SessionSettled {
+        sid: String,
+    },
 }
 
 /// session 狀態（02 §6.1 `state` 欄位）。
@@ -2845,6 +2851,20 @@ impl SessionCore {
         self.stop.is_some() || self.pending_open_stop.is_some()
     }
 
+    /// 開埠在途或 attach／改綁提交待決：`Bind` 回 SESSION_RECOVERING（`bind_request`）。
+    fn bind_commit_pending(&self) -> bool {
+        self.open_real_path.is_some()
+            || self.pending_attach.is_some()
+            || self.pending_bind_commit.is_some()
+            || matches!(&self.pending_commit, Some(PendingCommit::Attach { .. }))
+    }
+
+    /// BC-34 Y12d：`Bind` 目前會因過渡狀態回 SESSION_RECOVERING（stop 收尾中，或 `bind_commit_pending`）。actor 在此值由
+    /// true 轉為 false 時送 `ManagerNote::SessionSettled`。
+    pub fn bind_settling(&self) -> bool {
+        self.drain_in_progress() || self.bind_commit_pending()
+    }
+
     /// 只供測試（test-fakes）：session 的 `background_cmd_ids`（#45 D-94 淘汰同步）。
     #[cfg(feature = "test-fakes")]
     pub fn background_cmd_ids_for_test(&self) -> Vec<String> {
@@ -4473,11 +4493,7 @@ impl SessionCore {
             effects.extend(self.push_bind_wait(by_id, reply, persist, now));
             return effects;
         }
-        if self.open_real_path.is_some()
-            || self.pending_attach.is_some()
-            || self.pending_bind_commit.is_some()
-            || matches!(&self.pending_commit, Some(PendingCommit::Attach { .. }))
-        {
+        if self.bind_commit_pending() {
             return vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))];
         }
         if !self.retired_drains.is_empty() {
