@@ -660,6 +660,9 @@ struct Inner {
     devices: BTreeMap<String, DeviceInfo>,
     /// 最近一次 `update_devices` 收到的掃描結果（未改名）；`session bind` 綁到線上裝置的別名時據此重新命名（Y12）。
     raw_devices: Vec<(String, DeviceInfo)>,
+    /// BC-34 Y12：同一塊板在掃描中改名後的待辦交接（新名稱 → 交接）。新名稱在舊名稱下開啟的 handle 全部確認關閉前不
+    /// 開埠（`Shared::alias_handoff_wait_locked`）；裝置離線或改指即撤銷。
+    alias_handoffs: HashMap<String, AliasHandoff>,
     /// startup 預配 COM（#100）：by_id → COM。
     pending_com: HashMap<String, String>,
     /// by_id → 進行中的 attach 作業（Python `_attach_ops`／`_preopened_ports`（`parked`）／`_active_attach_ops`）。
@@ -721,6 +724,7 @@ impl Inner {
             sessions: IndexMap::new(),
             devices: BTreeMap::new(),
             raw_devices: Vec::new(),
+            alias_handoffs: HashMap::new(),
             pending_com: HashMap::new(),
             inflight: HashMap::new(),
             stopping: false,
@@ -803,7 +807,10 @@ struct Shared {
     /// 測試台專用的每個 manager 覆寫；產品與 daemon 建構預設為 None。
     #[cfg(feature = "test-fakes")]
     line_quiet_override_ns: Mutex<LineQuietTestMode>,
+    /// 序列埠後端，已包上 `device_hold::TrackedSerial`：所有開埠依實體路徑計入 `holds`。
     serial: Arc<dyn SerialBackend>,
+    /// BC-34 Y12：依實體路徑計數的 handle 帳（同一塊板改名時，新名稱等舊名稱下的 handle 全部確認關閉才開埠）。
+    holds: Arc<crate::device_hold::HoldTracker>,
     uart_excl: Arc<dyn UartExclusive>,
     /// console 後端：哨兵 PTY 工廠（審查 F43）與 P6 Task 9／10 的 PTY 建立、ConsoleHub 的 mux。
     console: Arc<dyn ConsoleTransportFactory>,
@@ -1198,6 +1205,15 @@ fn stale_override_warning(com: &str, sid: &str, declared: &str, current: &str) -
     format!(
         "YAML target {com}（session={sid}）宣告 {declared}，state.json 的 binding override 是 {current}：可能是 0.5.2 以前別的裝置占用了這個 COM，也可能是手動 session bind，兩者無法區分，沿用 override{alias_note}；要改回 YAML 宣告，執行 serialwrap session bind --selector {com} --device-by-id {declared}"
     )
+}
+
+/// BC-34 Y12：同一塊板改名後的待辦交接（`Inner::alias_handoffs` 的值）。
+struct AliasHandoff {
+    /// 上一份裝置表中這塊板的名稱。
+    from: String,
+    real_path: String,
+    /// 已就舊 handle 關閉失敗告警過（每筆交接只告警一次）。
+    warned: bool,
 }
 
 /// BC-34 Y9 的 released 列搬移結果（`Shared::migrate_released_rows`）。
@@ -2837,6 +2853,9 @@ impl Shared {
                 }
                 return;
             }
+            // BC-34 Y12：同一塊板在本次掃描改名 → 登記交接。登記在送出舊名稱的 detach 之前、於同一臨界區完成，舊 handle
+            // 的關閉通知不會早於登記。
+            self.register_alias_handoffs_locked(&mut inner, &new);
             let prev = std::mem::replace(&mut inner.devices, new);
             // 裝置離線／改指時，同一臨界區撤銷舊路徑的送達義務；逾時後才登記者另於登記點重驗。
             let Inner {
@@ -2986,13 +3005,117 @@ impl Shared {
         out
     }
 
+    /// BC-34 Y12：比對上一份裝置表（`inner.devices`）與改名後的新表 `new`。新名稱的實體路徑在上一份表以另一個名稱出現、
+    /// 而該名稱不在新表（同一塊板改名，例如別名晚出現、板子由動態 session 回到宣告它的 YAML target）→ 登記交接，新名稱
+    /// 的開埠等舊名稱下開啟的 handle（開埠在途、預開、正式與退休 bridge）全部確認關閉。新表中已不在、或實體路徑改變的
+    /// 待辦交接撤銷。
+    fn register_alias_handoffs_locked(
+        &self,
+        inner: &mut Inner,
+        new: &BTreeMap<String, DeviceInfo>,
+    ) {
+        let Inner {
+            devices,
+            alias_handoffs,
+            ..
+        } = inner;
+        let holds = &self.holds;
+        alias_handoffs.retain(|key, h| {
+            let keep = new.get(key).is_some_and(|d| d.real_path == h.real_path);
+            if !keep {
+                holds.unwatch(&h.real_path);
+            }
+            keep
+        });
+        for (key, info) in new {
+            if info.real_path.is_empty()
+                || devices.contains_key(key)
+                || alias_handoffs.contains_key(key)
+            {
+                continue;
+            }
+            let Some(from) = devices
+                .iter()
+                .find(|(k, d)| d.real_path == info.real_path && !new.contains_key(*k))
+                .map(|(k, _)| k.clone())
+            else {
+                continue;
+            };
+            holds.watch(&info.real_path);
+            alias_handoffs.insert(
+                key.clone(),
+                AliasHandoff {
+                    from,
+                    real_path: info.real_path.clone(),
+                    warned: false,
+                },
+            );
+        }
+    }
+
+    /// BC-34 Y12：`by_id` 有待辦交接、且舊名稱下的 handle 尚未全部確認關閉 → `Some(告警)`（延後開埠；舊 handle 關閉
+    /// 失敗時附一次告警）。沒有交接，或舊 handle 已全部關閉（同時移除交接）→ `None`。
+    fn alias_handoff_wait_locked(&self, inner: &mut Inner, by_id: &str) -> Option<Option<String>> {
+        let h = inner.alias_handoffs.get_mut(by_id)?;
+        if self.holds.is_held(&h.real_path) {
+            if h.warned || !self.holds.close_failed(&h.real_path) {
+                return Some(None);
+            }
+            h.warned = true;
+            return Some(Some(format!(
+                "裝置 {real} 在掃描中改以 {by_id} 稱呼（同一塊板的另一個路徑），但先前以 {from} 開啟的 handle 關閉失敗、狀態不明，不對 {by_id} 開埠；拔插該板或重啟 daemon 後恢復",
+                real = h.real_path,
+                from = h.from,
+            )));
+        }
+        if let Some(h) = inner.alias_handoffs.remove(by_id) {
+            self.holds.unwatch(&h.real_path);
+        }
+        None
+    }
+
+    /// BC-34 Y12：`real_path` 上的 handle 全部確認關閉或有 handle 關閉失敗（`ManagerNote::DeviceHandlesClosed`）→ 重新
+    /// 評估該路徑的待辦交接；舊 handle 已全部關閉者補排 attach。
+    fn resume_alias_handoffs(self: &Arc<Self>, real_path: &str) {
+        let mut ready = Vec::new();
+        let mut warns = Vec::new();
+        {
+            let mut inner = lock(&self.inner);
+            let keys: Vec<String> = inner
+                .alias_handoffs
+                .iter()
+                .filter(|(_, h)| h.real_path == real_path)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                match self.alias_handoff_wait_locked(&mut inner, &key) {
+                    Some(warn) => warns.extend(warn),
+                    None if inner.devices.get(&key).map(|d| d.real_path.as_str())
+                        == Some(real_path) =>
+                    {
+                        ready.push(key)
+                    }
+                    None => {}
+                }
+            }
+        }
+        for warn in warns {
+            self.warn(warn);
+        }
+        for key in ready {
+            self.spawn_attach(&key);
+        }
+    }
+
     /// BC-34 Y12（rulings v053）：manager 稱呼這個裝置的名稱（`Inner::devices` 的鍵）與是否已有 session 認領。只比對
     /// 同一次掃描中解析到同一個實體裝置的名稱（`device_names`），字串相等，不做前綴或檔名推斷；別塊板的路徑永遠不會被
     /// 當成宣告的板。依序：
     /// 1. 有 released 列的名稱（掃描來源保留的名稱優先）：裝置維持 released，不經別名被其他 session 開埠。
-    /// 2. 黏著：裝置表（上一份快照）已用這塊板的某個名稱、且該名稱已有 session 認領時沿用。裝置在線期間不改名、不在線上
-    ///    把板子轉給別的 session（換手須先關閉原 session 的 bridge，兩個 session 以不同名稱同時開同一實體裝置會互搶；
-    ///    與 `session bind` 對已綁裝置回 DEVICE_ALREADY_BOUND 的既有政策一致）。拔插或重啟後依下列規則重新命名。
+    /// 2. 黏著：裝置表（上一份快照）已用這塊板的某個名稱、且該名稱已有 session 認領時沿用，**但讓位給第 3 步的 YAML
+    ///    target**：該 target 取得這塊板時使用的名稱與現名不同，且現名不是由另一個 YAML target 認領（兩個 target 宣告同一
+    ///    塊板的不同路徑屬 Y11，不在 target 之間來回轉手）。讓位即改名，例如別名晚出現時由動態 session 回到宣告它的
+    ///    target；新名稱的開埠由 `update_devices` 登記的交接把關，等舊名稱下開啟的 handle 全部確認關閉才開埠
+    ///    （`device_hold::HoldTracker`），兩個 session 不會同時開同一實體裝置。
     /// 3. YAML target（建立順序＝YAML 順序）：目前 `device_by_id` 等於掃描來源保留的名稱者優先，其次是等於其他名稱者；
     ///    其 override 是啟動時沿用的 Y7 override、且宣告值也是這塊板的名稱時，改用宣告值，由 attach 照宣告值接上並
     ///    清掉 override（Y12d）。兩個 target 分別宣告同一塊板的不同路徑時只有一個取得（Y11）。
@@ -3017,15 +3140,6 @@ impl Shared {
         if let Some(name) = names.iter().find(|n| released.contains(**n)) {
             return (name.to_string(), true);
         }
-        if let Some(name) = names.iter().find(|n| {
-            inner.devices.contains_key(**n)
-                && inner
-                    .sessions
-                    .values()
-                    .any(|e| e.profile.device_by_id == **n)
-        }) {
-            return (name.to_string(), true);
-        }
         // 同一群（YAML target 或其他 session）內，等於掃描來源保留的名稱者優先，其次是等於其他名稱者（建立順序）。
         let pick = |yaml: bool| -> Option<&Entry> {
             let group = || {
@@ -3038,17 +3152,43 @@ impl Shared {
                 .find(|e| e.profile.device_by_id == by_id)
                 .or_else(|| group().find(|e| names.contains(&e.profile.device_by_id.as_str())))
         };
-        if let Some(e) = pick(true) {
-            if let Some(declared) = self.yaml_declared.get(&e.sid) {
-                if *declared != e.profile.device_by_id
-                    && names.contains(&declared.as_str())
-                    && !e.released_placeholder
-                    && lock(&self.legacy_overrides).contains(&e.sid)
+        // 第 3 步的 YAML target 與其取得這塊板時使用的名稱（Y12d 的舊 override 改用宣告值）。
+        let yaml = pick(true).map(|e| {
+            let key = match self.yaml_declared.get(&e.sid) {
+                Some(declared)
+                    if *declared != e.profile.device_by_id
+                        && names.contains(&declared.as_str())
+                        && !e.released_placeholder
+                        && lock(&self.legacy_overrides).contains(&e.sid) =>
                 {
-                    return (declared.clone(), true);
+                    declared.clone()
                 }
+                _ => e.profile.device_by_id.clone(),
+            };
+            (e.sid.clone(), key)
+        });
+        let owned_by = |name: &str, pred: &dyn Fn(&Entry) -> bool| {
+            inner
+                .sessions
+                .values()
+                .any(|e| e.profile.device_by_id == name && pred(e))
+        };
+        if let Some(name) = names
+            .iter()
+            .find(|n| inner.devices.contains_key(**n) && owned_by(n, &|_| true))
+        {
+            let yields = yaml.as_ref().is_some_and(|(sid, key)| {
+                key.as_str() != *name
+                    && !owned_by(name, &|e| {
+                        e.sid != *sid && self.yaml_declared.contains_key(&e.sid)
+                    })
+            });
+            if !yields {
+                return (name.to_string(), true);
             }
-            return (e.profile.device_by_id.clone(), true);
+        }
+        if let Some((_, key)) = yaml {
+            return (key, true);
         }
         if let Some(e) = pick(false) {
             return (e.profile.device_by_id.clone(), true);
@@ -3166,6 +3306,22 @@ impl Shared {
         // `origin/main:sw_core/session_manager.py:4113-4114`）。
         if self.unconfirmed_closes.contains(by_id) {
             drop(inner);
+            if let Some(pre) = preopened {
+                self.enqueue_custody_job(crate::custody::ActorExitedJob::CloseHeld {
+                    token: pre.custody.unwrap_or(unused_handle_token),
+                    by_id: by_id.to_string(),
+                    parts: Some(pre.parts),
+                });
+            }
+            return;
+        }
+        // BC-34 Y12：同一塊板改名後，舊名稱下開啟的 handle 尚未全部確認關閉 → 不開埠；全部關閉時由
+        // `DeviceHandlesClosed` 通知補排（`resume_alias_handoffs`），關閉失敗則維持不開埠並告警。
+        if let Some(warn) = self.alias_handoff_wait_locked(&mut inner, by_id) {
+            drop(inner);
+            if let Some(warn) = warn {
+                self.warn(warn);
+            }
             if let Some(pre) = preopened {
                 self.enqueue_custody_job(crate::custody::ActorExitedJob::CloseHeld {
                     token: pre.custody.unwrap_or(unused_handle_token),
@@ -4827,7 +4983,7 @@ impl Shared {
     // 通知
     // -----------------------------------------------------------------------
 
-    fn handle_note(&self, note: ManagerNote) {
+    fn handle_note(self: &Arc<Self>, note: ManagerNote) {
         match note {
             ManagerNote::SessionReady { sid, via_attach } => {
                 if via_attach {
@@ -4864,6 +5020,9 @@ impl Shared {
             ManagerNote::StickyCandidate { .. } => {}
             // merge P7：P7 Task 0 宣告、Task 9（recover）才發出；接線隨 Task 9。
             ManagerNote::RequestAttach { .. } => {}
+            ManagerNote::DeviceHandlesClosed { real_path, .. } => {
+                self.resume_alias_handoffs(&real_path);
+            }
         }
     }
 
@@ -7612,6 +7771,12 @@ impl SessionManager {
         let fanout = WalHealthFanout::new();
         wal.set_health_sink(fanout.clone());
         let (note_tx, note_rx) = crossbeam_channel::unbounded();
+        // BC-34 Y12：所有開埠經實體路徑計數；計數歸零或關閉失敗時對關注的路徑送 `DeviceHandlesClosed`。
+        let holds = crate::device_hold::HoldTracker::new(note_tx.clone());
+        let serial: Arc<dyn SerialBackend> = Arc::new(crate::device_hold::TrackedSerial::new(
+            serial,
+            holds.clone(),
+        ));
         let (watcher_tx, watcher_rx) = crossbeam_channel::unbounded();
         let (reaper_cmd_tx, reaper_cmd_rx) = crossbeam_channel::unbounded();
         let (reaper_event_tx, reaper_event_rx) = crossbeam_channel::unbounded();
@@ -7631,6 +7796,7 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
             serial,
+            holds,
             uart_excl,
             console: console.clone(),
             windows_serial_console,

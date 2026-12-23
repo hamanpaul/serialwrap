@@ -846,6 +846,11 @@ impl CloseToken {
         drop(w);
         self.inner.close()
     }
+
+    /// 取出底層關閉實作，不關閉（包裝 handle 的後端以外層 `CloseImpl` 轉交後重建 `CloseToken`）。
+    pub fn into_impl(self) -> Box<dyn CloseImpl> {
+        self.inner
+    }
 }
 
 /// `excl_cleared`：POSIX 關 fd 前 TIOCNXCL 是否成功（arch §4.2，R0-F3）；Windows／fake 恆等於 `closed`。

@@ -144,6 +144,12 @@ pub enum ManagerNote {
     RequestAttach {
         by_id: String,
     },
+    /// BC-34 Y12：manager 關注的實體路徑上，開埠在途與已開啟的 handle 全部確認關閉（`close_failed:false`），或有一個
+    /// handle 關閉失敗（`close_failed:true`，計數不扣回）。由 `device_hold::HoldTracker` 送出，不經 actor。
+    DeviceHandlesClosed {
+        real_path: String,
+        close_failed: bool,
+    },
 }
 
 /// session 狀態（02 §6.1 `state` 欄位）。
