@@ -252,7 +252,65 @@ fn i361_op3_after_password_newline_log_split_ready() {
 
 #[test]
 fn i361_custom_login_prompt_same_line_log_split_matches() {
-    // R361-0：login 等待的邊界是「等待開始時」的位置（t=2.0，初次 probe 逾時之後），兩次 append 都在其後。
+    // 正常時序：login 提示在初次 probe 的等待期間（送 `\n` 後 20 ms）就出現，同一行接著 log。probe 等滿 2 s 才輪到
+    // login 步，它的邊界要沿用 probe 的本步邊界，否則提示早已在邊界之前。
+    let mut sp = custom();
+    sp.template.login_regex = r"(?m)^test-host login:[ \t]*$".into();
+    let rig = LoginRig::new()
+        .rx_after(0.02, "\r\ntest-host login: ")
+        .rx_after(0.02, &format!("{LOG}\r\n"))
+        .rx_after(1.0, &format!("{LOG}\r\n"))
+        .on_eq("root", "root\r\nPassword: ")
+        .on_secret("\r\nroot@t:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@t:~# "))
+        .build();
+    assert_eq!(login(&rig, &sp), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_W);
+    assert_eq!(rig.virtual_elapsed_s(), 2.0, "probe 逾時後立即送出帳號");
+}
+
+#[test]
+fn i361_op3_login_prompt_during_probe_newline_log_matches() {
+    // 提示在 probe 期間出現，log 先換行。
+    let rig = LoginRig::new()
+        .rx_after(0.02, "\r\n(none) login: ")
+        .rx_after(0.02, &format!("\r\n{LOG}\r\n"))
+        .on_eq("root", "root\r\nPassword: ")
+        .on_secret("\r\nroot@opi:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@opi:~# "))
+        .build();
+    assert_eq!(login(&rig, &op3()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_W);
+}
+
+#[test]
+fn i361_password_prompt_right_after_user_echo_and_log_matches() {
+    // 帳號回顯、password 提示、同行 log 三次發布都在帳號 TX 返回之前完成。
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nlogin: ")
+        .on_eq_chunks("root", &["root\r\n", "Password: ", &format!("{LOG}\r\n")])
+        .on_secret("\r\nroot@t:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@t:~# "))
+        .build();
+    assert_eq!(login(&rig, &custom()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_W);
+}
+
+#[test]
+fn i361_password_step_ignores_prompt_before_user_tx() {
+    // 帳號 TX 之前就有的 `Password: ` 狀態不得滿足 password 步。
+    let rig = LoginRig::new()
+        .rx_after(0.02, "\r\nPassword: ")
+        .rx_after(0.02, &format!("{LOG}\r\nlogin: "))
+        .on_eq("root", "root\r\n")
+        .build();
+    assert_eq!(login(&rig, &custom()), failed("PRPL_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), ["\n", "root\n"]);
+}
+
+#[test]
+fn i361_custom_login_prompt_after_probe_timeout_split_matches() {
+    // 提示在初次 probe 逾時之後才出現（t=2.5 s）。
     let mut sp = custom();
     sp.template.login_regex = r"(?m)^test-host login:[ \t]*$".into();
     let rig = LoginRig::new()
@@ -289,6 +347,19 @@ fn i361_boundary_ignores_old_prompt_at_tx_time() {
         .build();
     assert_eq!(probe(&rig, &op3()), not_ready("READY_PROMPT_TIMEOUT"));
     assert_eq!(tx(&rig), T_P);
+}
+
+#[test]
+fn i361_ready_prompt_ignores_boundary_before_nonce() {
+    // brcm probe 路徑：post_login 等待先被舊的 `CM> ` 滿足，READY probe 送出後才收到 `sh` 的回應。`# ` 自成一次發布，
+    // 但那時 nonce 還沒出現，shell 還沒處理 READY probe；之後沒有新 prompt。
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nCM> ")
+        .rx_after(0.5, "sh\r\n# ")
+        .rx_after(0.5, "echo __READY__deadbeef")
+        .build();
+    assert_eq!(probe(&rig, &brcm()), not_ready("READY_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), T_PB);
 }
 
 #[test]
