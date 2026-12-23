@@ -9,10 +9,61 @@ permissions:
   contents: read
 
 jobs:
-  pytest:
+  # 整套 pytest 分批平行（一批一個 job；同名 job 是匯總，結論代表「整套通過」）：
+  # - pytest-shard：無 re2 的整套分 9 批；pytest 核對全部批次的報告，每支收集到的測試恰好執行一次才通過。
+  # - pytest-re2：安裝 google-re2，只跑可能受 re2 影響的測試檔（範圍由原始碼算出，理由與守門見該 job）。
+  # - pytest-windows-shard：hosted Windows 免驅動 L1 分 7 批；pytest-windows 核對並合併成原本的 artifact。
+  # 分批規則、權重檔與重產方式見 scripts/ci/shard_tests.py；改批數時 matrix 與匯總的 --shards 必須一起改（tests/test_rust_ci_workflow.py 會核對）。
+  # 同一次 run 的各 job 都簽出觸發當下的同一個合併提交（GITHUB_SHA），報告記下提交，匯總再核對一次。
+  pytest-shard:
     # labeled 事件只為 windows-com-selfhosted 而開，其餘 job 不因加標籤而重跑（P2-T13 審查修正）
     if: github.event.action != 'labeled'
     runs-on: ubuntu-24.04  # ubuntu-latest 已是 26.04，setup-python 沒有釘死的 3.12.3
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false  # 一批紅時其餘照跑，一輪就露出全部失敗（PR #278 同一原則）
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          # 釘 CPython 3.12.3：Stage 1A argparse 相容層的方言基準（arch §7.2、plan §0.7）。
+          python-version: "3.12.3"
+      - name: 安裝測試相依（預設安裝，不含 [redos] extra）
+        # pyserial：讓 #84 PORT-1 的 pyserial 後端單元測試（_PySerialPort read/write/例外轉譯）
+        # 在 Linux CI 亦可執行（生產 Linux 預設走 termios 後端，但 CI 需覆蓋 Windows 後端邏輯）。
+        # jsonschema：contracts/ 契約測試（tests/test_contracts_*.py）以 Draft 2020-12 驗證 schema，僅 tests/ 使用。
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+      - name: 建置 Rust CLI／daemon（部分黑箱測試的前置）
+        # tests/contract_blackbox/test_p7_latency_noise.py 等要用 target/debug 的 Rust 執行檔。整套序列跑時是由更早的測試順便建好；
+        # 分批後不能依賴別批的副作用，每批都先建。工具鏈由 rust-toolchain.toml 釘版。
+        run: cargo build --locked -p sw-daemon -p sw-cli
+      - name: 執行測試套件的一批（預設安裝，無 re2 → fail-closed 拒絕 ReDoS 類）
+        # 覆蓋 #91 預設安裝路徑（無 google-re2）：matcher 走標準 re、schema 對指數＋多項式
+        # fail-closed 拒絕；re2 專屬測試以 importorskip 自動跳過，由 pytest-re2 job 執行。本 job 從頭到尾不安裝 google-re2。
+        # 每一批都收集整套 tests/，由外掛選出自己那批；`--deselect` 三支與 pytest-re2 逐字相同。
+        # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制
+        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
+      - name: 上傳本批報告
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard
+          if-no-files-found: error
+          overwrite: true  # 重跑失敗的一批時取代上一次的報告
+          retention-days: 14
+
+  pytest:
+    # 匯總：always() 讓任何一批失敗、取消或逾時時本 job 仍會執行並判失敗（預設的 success() 會變成「略過」，看起來像沒有失敗）。
+    if: ${{ always() && github.event.action != 'labeled' }}
+    needs: [pytest-shard]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,23 +83,26 @@ jobs:
           python3 -m tools.stage3.evidence_index --repo .
           --check-pr-history "$BASE_REF" "$HEAD_REF"
       - name: 安裝測試相依（預設安裝，不含 [redos] extra）
+        # 鎖檢查需要 PyYAML；安裝內容與 pytest-shard 逐字相同。
         # pyserial：讓 #84 PORT-1 的 pyserial 後端單元測試（_PySerialPort read/write/例外轉譯）
         # 在 Linux CI 亦可執行（生產 Linux 預設走 termios 後端，但 CI 需覆蓋 Windows 後端邏輯）。
         # jsonschema：contracts/ 契約測試（tests/test_contracts_*.py）以 Draft 2020-12 驗證 schema，僅 tests/ 使用。
         run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
-      - name: 執行測試套件（預設安裝，無 re2 → fail-closed 拒絕 ReDoS 類）
-        # 覆蓋 #91 預設安裝路徑（無 google-re2）：matcher 走標準 re、schema 對指數＋多項式
-        # fail-closed 拒絕；re2 專屬測試以 importorskip 自動跳過。
-        # 有 re2 的另一遍在平行的 pytest-re2 job（pytest 命令列須與該 job 逐字相同；本 job 從頭到尾不安裝 google-re2）。
-        # 拆成兩個平行 job 的原因：GitHub hosted job 上限 6 小時，兩遍串在同一 job 已實際超時被中止
-        # （擁有者 2026-12-12 裁決）。兩個 job 互不阻擋（無 needs），因此 PR #278 要求的
-        # 「第一遍紅時第二遍仍要跑」自然成立：本步驟紅時 pytest-re2 照跑，下方鎖檢查仍以 `!cancelled()` 執行。
-        # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制
-        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+      - name: 下載各批報告
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: 核對整套涵蓋（每支收集到的測試恰好執行一次）
+        if: ${{ !cancelled() }}
+        env:
+          SHARD_RESULT: ${{ needs.pytest-shard.result }}
+        run: python3 scripts/ci/shard_tests.py verify --env linux --shards 9 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
       - name: L1 必要集合鎖只增檢查（對 PR base，P2-T13 R5-F3）
         # PR #278：十輪內鎖檢查 0 次執行，一輪只露一層；測試步驟紅時仍須執行本步驟。
         # `!cancelled()` 只取代預設的 `success()`：失敗步驟的結論不變，job 仍以失敗結束（不是 continue-on-error）。
-        # 鎖檢查只放在本 job（無 re2），不在 pytest-re2 重複（擁有者 2026-12-12 裁決）。
+        # 鎖檢查只放在本 job（匯總），不在各批或 pytest-re2 重複（擁有者 2026-12-12 裁決）。
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         # 基準是本次測試的合併提交的第一個 parent（建立合併時的 base）。不用 origin/<base>：它在 job 開始時才取，排隊
         # 期間別張 PR 合併並新增節點時會誤報「基準已有、HEAD 已消失」，測試全過也紅（2026-12-22 PR 400）。
@@ -708,13 +762,17 @@ jobs:
         run: python3 -m tools.stage3.required_cases --check --base "${{ github.event.pull_request.base.sha }}"
 
   pytest-re2:
-    # 有 google-re2 的整套 pytest（#91 re2 線性引擎路徑），與 pytest job 平行執行、互不等待（不得有 needs）。
-    # 原本與 pytest 串在同一 job 跑兩遍；GitHub hosted job 上限 6 小時，兩遍已實際超時被中止，
-    # 故拆成兩個平行 job（擁有者 2026-12-12 裁決）。覆蓋不變：本 job 與 pytest 的 pytest 命令列逐字相同，只差有無 re2。
-    # 兩個 job 互不阻擋，PR #278 要求的「第一遍紅時第二遍仍要跑」因而自然成立（不是 continue-on-error）。
+    # 有 google-re2 的一輪（#91 re2 線性引擎路徑），與 pytest-shard 平行、互不等待（不得有 needs）。
+    # 只跑可能受 re2 影響的測試檔，理由：產品碼只有 sw_core/event_engine/schema.py::_re2_compile 一個 re2 接縫，且只有
+    # 載入事件規則時會走到；2026-12-23 同一提交的有／無 re2 兩輪整套結果逐支比對，13,409 支中只有 5 支結果不同，全在範圍內。
+    # 三道守門（任一不成立就紅）：
+    # 1. tests/test_ci_re2_scope.py 釘住「只有一個接縫、只有載入規則會走到」；
+    # 2. 範圍由 scripts/ci/re2_scope.py 依原始碼計算，不是手寫名單，新測試匯入 re2／事件引擎或寫出事件規則就會自動列入；
+    # 3. pytest 匯總核對無 re2 整套在 pytest 行程內實測走到接縫的測試都在範圍內（--check-re2-scope）。
     # 證據索引檢查與兩個鎖檢查只放在 pytest job，不在此重複。
     if: github.event.action != 'labeled'
     runs-on: ubuntu-24.04  # ubuntu-latest 已是 26.04，setup-python 沒有釘死的 3.12.3
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -726,14 +784,20 @@ jobs:
           # 釘 CPython 3.12.3：Stage 1A argparse 相容層的方言基準（arch §7.2、plan §0.7）。
           python-version: "3.12.3"
       - name: 安裝測試相依（預設安裝，不含 [redos] extra）
-        # 與 pytest job 的測試相依逐字相同（pyserial、jsonschema 的理由見該 job）；google-re2 於下一步另裝。
+        # 與 pytest-shard job 的測試相依逐字相同（pyserial、jsonschema 的理由見該 job）；google-re2 於下一步另裝。
         run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: 安裝 google-re2（[redos] 可選依賴）
         run: python3 -m pip install --disable-pip-version-check google-re2
-      - name: 執行測試套件（含 re2 線性引擎）
+      - name: 建置 Rust CLI／daemon（部分黑箱測試的前置）
+        # 理由見 pytest-shard。
+        run: cargo build --locked -p sw-daemon -p sw-cli
+      - name: 執行 re2 相關測試（含 re2 線性引擎）
         # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
-        # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制
-        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+        # 仍收集整套 tests/（安裝 re2 後收集不得出錯），由外掛選出相關檔案。
+        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard 1/1 --ci-shard-env linux --ci-shard-scope re2 --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
+      - name: 核對涵蓋（相關測試恰好各執行一次）
+        if: ${{ !cancelled() }}
+        run: python3 scripts/ci/shard_tests.py verify --env linux --scope re2 --shards 1 --reports "$RUNNER_TEMP/shard" --expect-re2 present --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
 
   bridge-tools:
     if: github.event.action != 'labeled'
@@ -771,16 +835,19 @@ jobs:
       - name: 執行 uart_stdio_bridge 免驅動 Windows L1 自測
         run: python -m pytest -q tools/uart_stdio_bridge/tests -m "not posix_pty and not docker and not windows_com"
 
-  pytest-windows:
+  pytest-windows-shard:
     # §11.5「每個 PR 雙平台 L1」：hosted Windows 免驅動 L1（core_portable 與 windows_native）。
     # 只證明免驅動 Windows L1，不得計為 windows_com（原生 COM 證據見 windows-com-selfhosted）。
-    # 本 job 排除出口整合檢查，報告不作凍結 s0_win_pytest selector 的出口證據。
+    # 分批平行，pytest-windows 匯總。本 job 排除出口整合檢查，報告不作凍結 s0_win_pytest selector 的出口證據。
     # 正式 Windows L1 仍由 win-pytest.sh 以原凍結 selector 執行，judge 不變。
     if: github.event.action != 'labeled'
     runs-on: windows-latest
-    # 2026-12-15 擁有者核可由 150 提高到 240：近期本 job 約 111～133 分鐘，離 150 只剩約 20 分鐘，
-    # runner 較慢時（同日實測慢 25～35%）連續兩次在 150 分鐘被取消，期間沒有任何測試失敗。
-    timeout-minutes: 240
+    # 每批約 25～33 分鐘（含準備約 3 分鐘；整套合計約 173～190 分鐘，hosted runner 較慢時曾達 224 分鐘）。
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7]
     env:
       # 臨時測試 workspace 位於 repo 外，不會繼承 rust-toolchain.toml。
       RUSTUP_TOOLCHAIN: "1.96.1"
@@ -799,19 +866,59 @@ jobs:
           targets: x86_64-unknown-linux-gnu,x86_64-pc-windows-gnu
       - name: 安裝免驅動 Windows L1 相依
         run: python -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 jsonschema==4.10.3 pyserial==3.5 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
-      - name: 執行免驅動 Windows L1（含資源報告與 junit）
+      - name: 執行免驅動 Windows L1 的一批（含資源報告與 junit）
         env:
-          SW_RESOURCE_REPORT: resource-report-windows.json
+          SW_RESOURCE_REPORT: ${{ runner.temp }}/shard/resource-report-windows.json
           PYTHONUTF8: "1"  # hosted runner 預設 cp1252，測試讀 UTF-8 檔會失敗
         # 前兩支證據檢查需出口 driver 生產 target/p4-evidence；第三支跨平台收集需 POSIX 宿主。
         # 三支均不在 Windows 凍結必要節點中，出口 driver 的 pytest_full_junit 照常強制。
         run: >-
-          python -m pytest -q tests -m "core_portable or windows_native" --junitxml=junit-windows.xml
+          python -m pytest -q tests -m "core_portable or windows_native"
           --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native
           --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence
           --deselect tests/test_rust_bench_tools.py::test_ab_selection_follows_frozen_selector_per_platform
+          -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env windows
+          --ci-shard-out "${{ runner.temp }}/shard" --junitxml="${{ runner.temp }}/shard/junit.xml"
+      - name: 上傳本批報告
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  pytest-windows:
+    # 匯總 pytest-windows-shard：核對涵蓋，並把各批 junit／資源報告合併成原本的 artifact `l1-windows`（檔名不變）。
+    # 只讀報告、不執行測試，用 Linux runner（nodeid 一律以 `/` 分隔）。always() 的理由同 pytest job。
+    if: ${{ always() && github.event.action != 'labeled' }}
+    needs: [pytest-windows-shard]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+      - name: 下載各批報告
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: windows-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: 核對整套涵蓋並合併報告
+        if: ${{ !cancelled() }}
+        env:
+          SHARD_RESULT: ${{ needs.pytest-windows-shard.result }}
+        run: >-
+          python3 scripts/ci/shard_tests.py verify --env windows --shards 7 --needs-result "$SHARD_RESULT"
+          --reports "$RUNNER_TEMP/shards" --expect-re2 absent
+          --merged-junit junit-windows.xml --merged-resource-report resource-report-windows.json
       - name: 上傳資源報告與 junit
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: l1-windows
@@ -819,6 +926,7 @@ jobs:
             resource-report-windows.json
             junit-windows.xml
           if-no-files-found: warn
+          overwrite: true
 
   windows-com-selfhosted:
     # OD-08／OD-15：自架 Windows COM runner（label serialwrap-com）。runner 未註冊時 job 排隊不執行；

@@ -421,7 +421,7 @@ def test_rc_tag_does_not_enter_any_build_or_fallback_job() -> None:
     with (ROOT / ".github/workflows/release.yml").open(encoding="utf-8") as handle:
         jobs = yaml.safe_load(handle)["jobs"]
     for name in (
-        "project-policy", "find-rc-assets", "publish-pytest", "publish-pytest-re2", "publish",
+        "project-policy", "find-rc-assets", "publish-pytest-shard", "publish-pytest", "publish-pytest-re2", "publish",
         "publish-windows-exe", "publish-linux-bundle",
     ):
         condition = str(jobs[name].get("if", ""))

@@ -108,7 +108,18 @@ try {
     $doctorText = & $installed doctor 2>&1 | Out-String
     Write-Output $doctorText.Trim()
     $doctor = $doctorText | ConvertFrom-Json
-    foreach ($name in 'python', 'pyyaml', 'pyserial', 'supervision_mode', 'daemon_code_current', 'version_pairing') {
+    # pyserial 是 Python daemon 的 Windows 序列埠後端；Rust daemon 不需要，doctor 刻意不列。依 manifest 記載的實作判斷，不明就失敗。
+    $manifest = Get-Content -LiteralPath (Join-Path $vdir 'release-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $implementation = [string]$manifest.components.daemon.implementation
+    $expected = @('python', 'pyyaml', 'supervision_mode', 'daemon_code_current', 'version_pairing')
+    if ($implementation -eq 'python') {
+        $expected += 'pyserial'
+    } elseif ($implementation -ne 'rust') {
+        Fail "release-manifest.json 的 daemon implementation 不明：'$implementation'"
+    } elseif (@($doctor.checks | Where-Object { $_.check -eq 'pyserial' }).Count -ne 0) {
+        Fail 'Rust daemon 的 doctor 不應列 pyserial'
+    }
+    foreach ($name in $expected) {
         $check = @($doctor.checks | Where-Object { $_.check -eq $name })
         if ($check.Count -ne 1) { Fail "doctor 缺少檢查 $name" }
         if ($check[0].ok -eq $true) { continue }
