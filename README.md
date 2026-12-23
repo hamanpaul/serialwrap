@@ -272,6 +272,8 @@ The canonical version is in [`VERSION`](./VERSION), and release history is in
 `serialwrapd` on both Linux and Windows. The 24-hour long-run comparison with the
 Python 0.4.1 baseline is in the [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#rust-refactor-baseline-comparison-and-benefits-050).
 
+The GitHub Release page text is generated from the dated `CHANGELOG.md` section (RC pages from `changelog.d/`); a formal tag without that section is not published. See [release notes procedure](docs/rust-refactor/procedures/release-notes.md).
+
 ---
 
 ## 繁體中文
@@ -476,6 +478,8 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 ## 版本
 
 目前版本見 [`VERSION`](./VERSION)，版本歷程見 [`CHANGELOG.md`](./CHANGELOG.md)。0.5.0 起 Linux 與 Windows 的 daemon 都是 Rust 的 `serialwrapd`。與 Python 0.4.1 基線的 24 小時長跑比較見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#rust-重構基線比較與效益050)。
+
+GitHub Release 頁面內容由 `CHANGELOG.md` 對應版本的 dated 段落產生（RC 頁面取自 `changelog.d/`）；正式 tag 缺段落時不會發布。見[發布內容程序](docs/rust-refactor/procedures/release-notes.md)。
 
 ---
 
