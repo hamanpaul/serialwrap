@@ -1044,3 +1044,26 @@ def test_deactivate_records_listener_and_rc(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         _deactivate(c, "ok", monkeypatch)
     assert _stops(c) == 0
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_activate_refuses_what_it_could_never_stop(tmp_path, monkeypatch):
+    """AC-1：起動之後注定核對不出本側的輸入（開始時間不明、endpoint 不是絕對路徑），要在任何副作用之前拒絕。
+
+    先起再發現核對不了，``deactivate`` 會走列 3 不送 stop，自己起的 daemon 就留在機器上占住 UART。
+    """
+    from tools.stage3 import side_daemon
+
+    monkeypatch.chdir(tmp_path)  # 相對路徑若真的被建立，只會落在 tmp_path
+    absolute = str(tmp_path / "run" / "a.sock")
+    cases = [(absolute, value) for value in (None, True, -1, "1000")] + [("run/a.sock", NOT_BEFORE), ("", NOT_BEFORE)]
+    for index, (endpoint, not_before) in enumerate(cases):
+        act = _act(tmp_path / f"c{index}", answer=_cmd(0, _start_json()))
+        with _tripwires(monkeypatch) as hits, pytest.raises(HarnessError) as caught:
+            side_daemon.activate(act.argv, env=act.env, endpoint=endpoint, not_before=not_before,
+                                 listener=act.listener, run=act.runner)
+        label = f"{endpoint!r}/{not_before!r}"
+        _assert_activate_failed(caught.value, label)
+        assert hits == [] and act.runner.calls == [] and act.listener.calls == [], label
+        assert not (tmp_path / "run").exists(), f"{label}：不得建立上層目錄"

@@ -72,9 +72,10 @@ def _is_serialwrapd_argv(argv: Sequence[str]) -> bool:
 
 
 def _exited(probe: release_check.PosixProbe, proc_dir: str, pid: int) -> bool | None:
-    """行程是否已經結束；查不清楚回 None。
+    """沒有命令列的行程是否已經結束；查不清楚回 None。
 
-    只看行程自己的狀態不夠：主執行緒先結束、其他執行緒還在跑時，它也顯示 ``Z``。
+    只看行程自己的狀態不夠：主執行緒先結束、其他執行緒還在跑時，它也顯示 ``Z``，而且命令列同樣是空的。這種行程認不出
+    是什麼（Python 實作的 daemon 名稱只是 ``python3``），所以也算查不清楚。
     """
     try:
         status = probe._read_stat(pid)
@@ -90,7 +91,9 @@ def _exited(probe: release_check.PosixProbe, proc_dir: str, pid: int) -> bool | 
         return True                               # 執行緒清單已經不在：整個行程都結束了
     except OSError:
         return None
-    return probe._all_threads_exited(proc_dir)
+    if probe._all_threads_exited(proc_dir) or probe._process_vanished(proc_dir):
+        return True
+    return None
 
 
 def _conflicting_process(proc_root: str) -> str | None:
@@ -136,11 +139,11 @@ def _conflicting_process(proc_root: str) -> str | None:
                 found = "another pytest process is running"
             elif _TESTPILOT_NAME.fullmatch(named[0]):
                 found = "another testpilot run is in progress"
-            elif named[0] == _DAEMON_NAME:
+            else:
                 exited = _exited(probe, proc_dir, pid)
                 if exited is None:
                     raise _refuse(_SCAN_UNAVAILABLE)
-                if not exited:
+                if not exited and named[0] == _DAEMON_NAME:
                     found = "a serialwrapd process is running"
         if found is not None:
             return f"{found} (pid={pid})"

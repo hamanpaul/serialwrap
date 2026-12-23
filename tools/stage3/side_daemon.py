@@ -86,6 +86,16 @@ class Deactivation:
 # ---------------------------------------------------------------- AC-2：監聽者核對
 
 
+def _known_start(not_before: Any) -> bool:
+    """本側開始時間是否明確。別處的 None 是「不篩選」，這裡不能照用：不知道何時開始，就證明不了是本側起的。"""
+    return type(not_before) is int and not_before >= 0
+
+
+def _socket_path(endpoint: Any) -> bool:
+    """endpoint 是否為 socket 的絕對路徑；其他寫法連不上只代表寫法不合，不代表沒有人在聽。"""
+    return isinstance(endpoint, str) and os.path.isabs(endpoint)
+
+
 def _identify(client: socket.socket, *, manifest: Any, bundle_root: Any, not_before: Any, proc_root: str) -> Listener:
     """已經連上：每一項都明確成立才是本側，任何一項不成立或讀不到都是別人。"""
     try:
@@ -96,8 +106,7 @@ def _identify(client: socket.socket, *, manifest: Any, bundle_root: Any, not_bef
     if pid <= 0:
         return Listener(OTHER)
     other = Listener(OTHER, pid=pid)
-    # 不知道本側何時開始，就證明不了是本側起的（別處的 None 是「不篩選」，這裡不能照用）。
-    if uid != os.geteuid() or type(not_before) is not int or not_before < 0:
+    if uid != os.geteuid() or not _known_start(not_before):
         return other
     proc_dir = os.path.join(proc_root, str(pid))
     started = release_check.PosixProbe._read_starttime(proc_dir, pid)
@@ -134,8 +143,7 @@ def listener(
     ``none``：連線被拒或 socket 檔不存在；``ours``：uid、啟動時間、映像與命令列都是本側；``other``：連得上但不能證明是
     本側；``unknown``：其他連線錯誤。
     """
-    # 不是絕對路徑的 endpoint 連不上只代表寫法不合，不代表沒有人在聽。
-    if not isinstance(endpoint, str) or not os.path.isabs(endpoint) or not hasattr(socket, "AF_UNIX"):
+    if not _socket_path(endpoint) or not hasattr(socket, "AF_UNIX"):
         return Listener(UNKNOWN)
     try:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -214,6 +222,11 @@ def activate(
     run: Callable[..., Any] = proc.run_cmd,
 ) -> Ownership:
     """起本側 daemon 並回傳所有權紀錄；任何一項不成立都拋 ``HarnessError``，不重試、不停止（AC-1）。"""
+    # 這兩項不成立時，起動之後一定核對不出本側，``deactivate`` 也就不會送 stop：必須在任何副作用之前拒絕。
+    if not _known_start(not_before):
+        raise _activate_failed("side start time unknown")
+    if not _socket_path(endpoint):
+        raise _activate_failed("endpoint is not an absolute path")
     try:
         os.makedirs(os.path.dirname(endpoint), mode=0o700, exist_ok=True)
     except OSError as exc:

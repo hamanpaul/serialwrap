@@ -679,3 +679,20 @@ def test_bench_guard_interrupt_is_not_swallowed(tmp_path, monkeypatch):
         with pytest.raises(KeyboardInterrupt):
             _call(world, monkeypatch)
         assert world.runner.calls[-1] == argv
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("layer", LAYERS)
+def test_bench_guard_half_dead_process_of_any_name(tmp_path, monkeypatch, layer):
+    """BG-2：主執行緒已死的行程命令列是空的。Python 實作的 daemon 名稱是 ``python3``，只看名稱認不出來，要算查不清楚。"""
+    world = _world(tmp_path / "all-exited", layer)
+    _proc_entry(world.proc_root, 7030, argv=[], comm="python3", state="Z")
+    _thread(world.proc_root, 7030, 7030, "Z")
+    _assert_clear(_call(world, monkeypatch), f"{layer}/全部執行緒都結束")
+
+    world = _world(tmp_path / "one-alive", layer)
+    _proc_entry(world.proc_root, 7030, argv=[], comm="python3", state="Z")
+    _thread(world.proc_root, 7030, 7030, "Z")
+    _thread(world.proc_root, 7030, 7031, "S")
+    _assert_refused(world, _call(world, monkeypatch), f"{layer}/一個執行緒還活著", detail="serialwrapd scan unavailable")
