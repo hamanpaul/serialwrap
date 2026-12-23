@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Mapping, Protocol, Sequence
 from urllib.parse import urlsplit
 
+from . import python_launcher
 from .proc import Runner, run_cmd
 from .reason_codes import HarnessError
 
@@ -727,16 +728,27 @@ class PosixProbe:
         except OSError:
             return None
         images = [os.path.realpath(_strip_deleted(exe))]
-        script_args = [
-            os.fsdecode(argument)
-            for argument in raw_cmdline.split(b"\0")
-            if argument and os.fsdecode(argument).casefold().endswith(".py")
-        ]
-        if script_args:
+        arguments = [os.fsdecode(argument) for argument in raw_cmdline.split(b"\0") if argument]
+        script_args = [argument for argument in arguments if argument.casefold().endswith(".py")]
+        # v053 E3 P3：bundle 的 py/bin/python3 是啟動檔，exec 主機的 /usr/bin/python3.12；這類行程的 exe 是主機直譯器，
+        # 放進比對集合會把主機上所有 python3.12 行程都當成殘留 daemon。argv[0] 是內容等於啟動檔的檔案時，改報 argv[0]；
+        # 判不了（argv[0] 不是啟動檔）時維持回報 exe。
+        relative_launcher = False
+        if images[0] == python_launcher.interpreter_realpath() and arguments:
+            head = arguments[0]
+            # 不含 "/" 的裸名（例如 python3）是依 PATH 找到的，不能以 cwd 解析；啟動檔經 PATH 執行時 argv[0] 已是絕對路徑。
+            relative_launcher = "/" in head and not posixpath.isabs(head)
+            if not relative_launcher and python_launcher.is_launcher_file(head):
+                images = [os.path.realpath(head)]
+        if script_args or relative_launcher:
             try:
                 cwd = os.readlink(os.path.join(proc_dir, "cwd"))
             except OSError:
                 return None
+            if relative_launcher:
+                candidate = os.path.join(cwd, arguments[0])
+                if python_launcher.is_launcher_file(candidate):
+                    images = [os.path.realpath(candidate)]
             for candidate in script_args:
                 path = candidate if posixpath.isabs(candidate) else os.path.join(cwd, candidate)
                 images.append(os.path.realpath(path))
