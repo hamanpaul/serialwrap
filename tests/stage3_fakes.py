@@ -317,6 +317,7 @@ def make_bundle(
     daemon_impl: str = "rust",
     retirement_marker: bool | None = None,
     target: str = "x86_64-unknown-linux-gnu",
+    cli_payload: bytes | None = None,
 ) -> Path:
     """建立摘要可重算的合成 bundle；不執行其中的 CLI 或 daemon。
 
@@ -333,6 +334,8 @@ def make_bundle(
     daemon = bin_dir / ("serialwrapd.exe" if "windows" in target or "win32" in target else "serialwrapd")
     cli.write_text("#!/usr/bin/env python3\n# 測試用 CLI stub\n", encoding="utf-8", newline="\n")
     daemon.write_text("#!/usr/bin/env python3\n# 測試用 daemon stub\n", encoding="utf-8", newline="\n")
+    if cli_payload is not None:
+        cli.write_bytes(cli_payload)
     if os.name != "nt":
         cli.chmod(0o755)
         daemon.chmod(0o755)
@@ -757,10 +760,15 @@ def write_ab_manifest(
     stage: str = "3",
     acceptance_state: str = "current",
     candidate_round_id: str = "00000000000000000000000000000001",
+    cli_payload: bytes | None = None,
     **overrides: Any,
 ) -> Path:
-    """建立含真實凍結雜湊、逐出口分母與兩側 bundle 的 A/B manifest。"""
+    """建立含真實凍結雜湊、逐出口分母與兩側 bundle 的 A/B manifest。
+
+    Linux 的 L2／L3 預設符合接線設計 IN-1～IN-5（loader 會檢查）；其他層與 Windows 維持原形狀。
+    """
     root = write_fake_repo(root, layer=layer, acceptance_state=acceptance_state)
+    linux_hardware = platform == "linux" and layer in _HW_TOOL_TREES
     examples = {"l1.5": "ab_manifest.l15.example.json", "l2": "ab_manifest.l2.example.json", "l3": "ab_manifest.l3.example.json"}
     if layer not in examples:
         raise ValueError(f"不支援的測試層級：{layer}")
@@ -845,6 +853,11 @@ def write_ab_manifest(
         "l2": ["tools/stage3", "regression"],
         "l3": ["tools/stage3", "realhw"],
     }[layer]
+    if linux_hardware:
+        tree_paths = list(_HW_TOOL_TREES[layer])
+        docker_stub = root / _DOCKER_STUB_PATH
+        docker_stub.parent.mkdir(parents=True, exist_ok=True)
+        docker_stub.write_bytes(_DOCKER_STUB)
     doc["tools"] = [{"path": rel, "tree_sha256": tree_sha256(root / rel)} for rel in tree_paths]
     profile = frozen_file("profiles/default.yaml")
     doc["profile_files"] = [profile]
@@ -867,7 +880,8 @@ def write_ab_manifest(
         bundle = make_bundle(root / "bundles" / label, version=bundle_version, stage=side_stage,
                              cli_impl=cli_impl,
                              daemon_impl=daemon_impl,
-                             target=("x86_64-pc-windows-gnu" if platform == "windows" else "x86_64-unknown-linux-gnu"))
+                             target=("x86_64-pc-windows-gnu" if platform == "windows" else "x86_64-unknown-linux-gnu"),
+                             cli_payload=cli_payload)
         if label == "B" and cli_sha_override is not None:
             release_manifest_path = bundle / "release-manifest.json"
             release_doc = json.loads(release_manifest_path.read_text(encoding="utf-8"))
@@ -890,8 +904,9 @@ def write_ab_manifest(
                 "release_manifest": frozen_file(f"{rel_bundle}/release-manifest.json"),
                 "cli_exe": cli_rel,
                 "daemon_exe": daemon_rel,
-                "activate_argv": [cli_rel, "setup"],
-                "deactivate_argv": [cli_rel, "setup", "--rollback"],
+                "activate_argv": list(LINUX_HW_ACTIVATE) if linux_hardware else [cli_rel, "setup"],
+                "deactivate_argv": (list(LINUX_HW_DEACTIVATE) if linux_hardware
+                                    else [cli_rel, "setup", "--rollback"]),
             }
         )
     doc["sides"] = side_rows
@@ -947,16 +962,131 @@ def write_ab_manifest(
         }
     else:
         doc["authorization"] = {"allow_destructive": False, "decision_ref": None, "boards": []}
-    doc["release"] = {"timeout_s": 120, "poll_s": 1, "endpoints": [], "device_paths": [],
-                      "lock_paths": [], "device_open_probe": layer == "l1.5", "accept_unreadable_holders": False}
-    # L23-3：L2 與 L3 都要求 explicit endpoint；預設值只是佔位字串，實際執行的測試以 override 帶合法路徑。
-    doc["endpoint"] = None if layer == "l1.5" else "explicit-endpoint-placeholder"
+    # IN-3：Linux 硬體層每塊板一個 by-id 路徑；測試只改 dut.boards 時跟著產生，另行指定 device_paths 者以指定值為準。
+    declared_boards = overrides.get("dut.boards", boards)
+    device_paths = ([hw_device_path(f"SN{index:04d}") for index in range(len(declared_boards))]
+                    if linux_hardware else [])
+    doc["release"] = {"timeout_s": 120, "poll_s": 1, "endpoints": [], "device_paths": device_paths,
+                      "lock_paths": [], "device_open_probe": layer == "l1.5" or linux_hardware,
+                      "accept_unreadable_holders": False}
+    # L23-3：L2 與 L3 都要求 explicit endpoint；Windows 的預設值只是佔位字串，實際執行的測試以 override 帶合法路徑。
+    if layer == "l1.5":
+        doc["endpoint"] = None
+    else:
+        doc["endpoint"] = LINUX_HW_ENDPOINT if linux_hardware else "explicit-endpoint-placeholder"
     doc["failure_retention"] = "on-demand" if layer == "l3" else None
     for dotted, value in overrides.items():
         _set_dotted(doc, dotted, value)
     out = root / "ab-manifest.json"
     _write_json(out, doc)
     return out
+
+
+# ---------------------------------------------------------------- Linux 硬體層（L2／L3）的合法 manifest
+# T6-2 L2／L3 接線設計 §2.2 GT-2、§2.5 IN-1～IN-8。``write_ab_manifest`` 的 Linux L2／L3 預設只符合 loader
+# 檢查的 IN-1～IN-5；還需要板子對照與內嵌 router 的 CLI 時用下面的 builder。Windows 的預設維持舊形狀。
+# 板子、序號與路徑全是合成值，不對應任何實機。
+
+# 只是字串：硬體層的替身測試不建立、不連線這個路徑。
+LINUX_HW_ENDPOINT = "/tmp/sw-stage3-fake/side.sock"
+LINUX_HW_ACTIVATE = ("{cli_exe}", "--socket", "{endpoint}", "daemon", "start")
+LINUX_HW_DEACTIVATE = ("{cli_exe}", "--socket", "{endpoint}", "daemon", "stop")
+LINUX_HW_BOARDS: tuple[dict[str, str], ...] = (
+    {"com": "COM0", "serial": "SN0000", "busid": "1-1"},
+    {"com": "COM1", "serial": "SN0001", "busid": "1-2"},
+)
+# Rust CLI 內嵌 router 的來源路徑（crates/sw-cli/src/assets.rs）；假 repo 放在同一個相對位置。
+ROUTER_REPO_PATH = "sw_core/assets/tools/minicom_router.sh"
+FAKE_ROUTER = "#!/bin/sh\n# 測試用 router 替身\nexit 0\n".encode("utf-8")
+_DOCKER_STUB_PATH = "tools/docker/stage3_stub.py"
+_DOCKER_STUB = "# tools/docker 測試替身\n".encode("utf-8")
+_HW_TEMPLATE_PATHS = {"l2": "regression/testbed.stage3.yaml", "l3": "realhw/config.stage3.json"}
+_HW_TOOL_TREES = {
+    "l2": ("tools/stage3", "regression", "realhw"),
+    "l3": ("tools/stage3", "realhw", "tools/docker"),
+}
+
+
+def hw_device_path(serial: str) -> str:
+    """合成的 by-id 路徑；檔名含 ``_<serial>-if``。"""
+    return f"/dev/serial/by-id/usb-Fake_UART_{serial}-if00-port0"
+
+
+def cli_with_router(router: bytes) -> bytes:
+    """回傳逐位元組內嵌 ``router`` 的合成 CLI；本身不做任何事。"""
+    return "#!/bin/sh\n# 測試用 CLI 替身\nexit 0\n# --- embedded asset ---\n".encode("utf-8") + router + b"\n"
+
+
+def write_linux_hardware_manifest(
+    root: Path,
+    *,
+    layer: str = "l2",
+    endpoint: str = LINUX_HW_ENDPOINT,
+    router: bytes = FAKE_ROUTER,
+    template_serials: Mapping[str, str] | None = None,
+    **overrides: Any,
+) -> Path:
+    """建立符合接線設計 IN-1～IN-5 與 GT-2 板子對照的 Linux L2／L3 manifest。
+
+    ``template_serials`` 只改模板裡的 serial（宣告路徑不變），供板子身分反例使用；
+    ``overrides`` 最後套用，寫法與 ``write_ab_manifest`` 相同。
+    """
+    if layer not in _HW_TEMPLATE_PATHS:
+        raise ValueError(f"不支援的硬體層級：{layer}")
+    root = Path(root)
+    serials = dict(template_serials or {})
+    boards = [
+        {
+            "com": board["com"],
+            "alias": f"fake-dut-{index}",
+            "serial": serials.get(board["com"], board["serial"]),
+            "device_by_id": hw_device_path(board["serial"]),
+            "busid": board["busid"],
+            "platform": "shell",
+        }
+        for index, board in enumerate(LINUX_HW_BOARDS)
+    ]
+    template_path = _HW_TEMPLATE_PATHS[layer]
+    template: dict[str, Any] = {
+        "serialwrap_exe": "serialwrap",
+        "bench_lock_path": "~/.local/state/serialwrap/bench.lock",
+        "endpoint": endpoint,
+        "boards": boards,
+    }
+    if layer == "l2":
+        template.update({"allow_destructive": False, "authorized_boards": [], "timeouts": {"ready_wait_s": 1}})
+        text = yaml.safe_dump(template, sort_keys=True, allow_unicode=True)
+    else:
+        template.update({"human_frontend": "tmux", "timeouts": {}, "longrun": {}, "win_serialwrap_exe": ""})
+        text = json.dumps(template, ensure_ascii=False, sort_keys=True)
+    for rel, contents in (
+        (ROUTER_REPO_PATH, router),
+        (_DOCKER_STUB_PATH, _DOCKER_STUB),
+        (template_path, text.encode("utf-8")),
+    ):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(contents)
+
+    path = write_ab_manifest(root, layer=layer, cli_payload=cli_with_router(router))
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    coms = [board["com"] for board in boards]
+    doc["endpoint"] = endpoint
+    for side in doc["sides"]:
+        side["activate_argv"] = list(LINUX_HW_ACTIVATE)
+        side["deactivate_argv"] = list(LINUX_HW_DEACTIVATE)
+    doc["dut"]["boards"] = coms
+    if doc["authorization"]["allow_destructive"]:
+        doc["authorization"]["boards"] = coms[:1]
+    doc["release"]["device_paths"] = [board["device_by_id"] for board in boards]
+    doc["release"]["device_open_probe"] = True
+    doc["tools"] = [{"path": rel, "tree_sha256": tree_sha256(root / rel)} for rel in _HW_TOOL_TREES[layer]]
+    suite_key = "testbed_template" if layer == "l2" else "realhw_config_template"
+    doc["suite"][suite_key] = {"path": template_path, "sha256": sha256_file(root / template_path)}
+    for dotted, value in overrides.items():
+        _set_dotted(doc, dotted, value)
+    _write_json(path, doc)
+    return path
 
 
 def make_stub_cli(dir: Path, scenario: Mapping[str, list[dict[str, Any]]], *, name: str = "serialwrap") -> Path:
