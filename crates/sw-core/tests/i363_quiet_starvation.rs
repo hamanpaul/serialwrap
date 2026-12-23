@@ -1031,3 +1031,185 @@ fn i363_extra_cap_adopts_tail_candidate() {
     r.assert_meta("completed", "tail", &["quiet_starved"], Q_115200, tp + 495 * MS, cap_at);
     r.assert_tx_only(b"printf X\n");
 }
+
+// ---------------------------------------------------------------------------
+// 規則 C-1a：已記下 t_c 的命令，期限到一律以 U 結算（零救援 TX、session 不降級）
+// ---------------------------------------------------------------------------
+
+const LOOSE_SHELL: &str = r".*[$#] $";
+
+fn profile_with_regex(regex: &str) -> String {
+    SHELL_PROFILE.replace("(?m)^root@t:.*# ", regex)
+}
+
+/// 期限前的持續 log：自 `D−255 ms` 起每 45 ms 一筆（tick 0～5），最後在 `D−10 ms` 停在半行 `KDBG:ti`。
+fn noise_then_half_line(r: &mut Rig, deadline: u64) {
+    for k in 0..=5_u64 {
+        r.publish(deadline - 255 * MS + 45 * MS * k, noise(k as usize).as_bytes());
+    }
+    assert!(!r.publish(deadline - 10 * MS, b"KDBG:ti"), "停在半行的快照沒有合格候選");
+}
+
+/// 板子對救援鍵的回應；只有走 recovery 的列會用到。
+fn answer_rescue(h: &ActorRig) {
+    h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+}
+
+/// U 結算後同一 session 的下一筆命令可正常執行。
+fn next_command_completes(r: &mut Rig) {
+    r.resume = unbounded().0;
+    r.h.inject_rx_reader_processed(b"ck:6\r\nroot@t:/# ");
+    let tx_count = r.h.wal_tx_payloads().len();
+    let id = r.h.submit_with("printf Y", |request| request.timeout_s = 2.0);
+    wait_tx(&r.h, b"printf Y\n");
+    r.h.inject_rx_reader_processed(b"printf Y\r\nY\r\nroot@t:/# ");
+    advance_to(&r.h, r.h.clock.mono_ns() + Q_115200);
+    let record = r.h.wait_done(&id);
+    r.assert_done(&record, "Y", false);
+    assert_eq!(tx_since(&r.h, tx_count), b"printf Y\n");
+}
+
+/// prompt 在 D−300 ms 出現、之後持續 log、期限當下停在半行：U、零救援，下一筆命令照常。
+fn deadline_after_candidate_row(regex: &str) {
+    let h = product_rig(&profile_with_regex(regex), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"), "prompt 之前沒有候選");
+    assert!(r.publish(deadline - 300 * MS, b"root@t:/# "));
+    noise_then_half_line(&mut r, deadline);
+    let record = r.times_out_at(deadline);
+    r.assert_uncertain(&record, &format!("X\n{}\nKDBG:ti", noise_lines(0..=5)));
+    r.assert_tx_only(b"printf X\n");
+    r.assert_meta("deadline", "tail", &["quiet_not_reached"], Q_115200, deadline - 10 * MS, deadline);
+    next_command_completes(&mut r);
+}
+
+#[test]
+fn i363_deadline_after_candidate_midline_log_no_rescue_loose_shell() {
+    deadline_after_candidate_row(LOOSE_SHELL);
+}
+
+#[test]
+fn i363_deadline_after_candidate_midline_log_no_rescue_default() {
+    deadline_after_candidate_row("(?m)^root@t:.*# ");
+}
+
+/// 走既有 recovery：送出設定的救援鍵，板子回 prompt。
+fn assert_rescued(r: &Rig, record: &PyDict, tx: &[u8]) {
+    assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
+    assert_eq!(record["error_code"], PyValue::Null, "{record:?}");
+    assert_eq!(record["partial"], PyValue::Bool(true), "{record:?}");
+    assert_eq!(record["recovery_action"], PyValue::from("CTRL_C"), "{record:?}");
+    assert_eq!(tx_since(&r.h, r.tx_count), tx, "救援鍵恰送一次");
+    assert!(decision_metas(&r.h, &r.id).is_empty(), "沒有候選的期限出口不寫 decision META");
+}
+
+/// 守門：期限前從來沒有合格候選，照舊送救援鍵。
+#[test]
+fn i363_deadline_without_candidate_still_rescues() {
+    for regex in [LOOSE_SHELL, "(?m)^root@t:.*# "] {
+        let h = product_rig(&profile_with_regex(regex), READY_PROMPT);
+        answer_rescue(&h);
+        let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+        let deadline = r.t0 + 2_000 * MS;
+        assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"));
+        noise_then_half_line(&mut r, deadline);
+        let record = r.times_out_at(deadline);
+        assert_rescued(&r, &record, b"printf X\n\x03");
+    }
+}
+
+/// 守門：`=>` 結尾的行被否決、不起算 t_c，期限到時照原本的路徑：
+/// 視窗停在完整行時以否決結算（不救援），停在半行時走 recovery。
+#[test]
+fn i363_arrow_veto_then_deadline_keeps_existing_exit() {
+    const ARROW: &[u8] = b"get X\r\nX.Timeout => 0\r\nX.DNSServer => ";
+    let profile = profile_with_regex(r"(?m)[>#]\s*$");
+    for half_line in [false, true] {
+        let h = product_rig(&profile, READY_PROMPT);
+        answer_rescue(&h);
+        let mut r = Rig::start(h, Q_115200, "get X", |_| {});
+        let deadline = r.t0 + 2_000 * MS;
+        assert!(!r.publish(deadline - 300 * MS, ARROW), "`=>` 尾行不是候選");
+        if half_line {
+            noise_then_half_line(&mut r, deadline);
+            let record = r.times_out_at(deadline);
+            assert_rescued(&r, &record, b"get X\n\x03");
+        } else {
+            for k in 0..=5_u64 {
+                assert!(!r.publish(deadline - 255 * MS + 45 * MS * k, noise(k as usize).as_bytes()));
+            }
+            let record = r.times_out_at(deadline);
+            r.assert_uncertain(
+                &record,
+                &format!("X.Timeout => 0\nX.DNSServer => {}", noise_lines(0..=5)),
+            );
+            assert!(decision_metas(&r.h, &r.id).is_empty(), "否決的期限出口不寫 decision META");
+            r.assert_tx_only(b"get X\n");
+        }
+    }
+}
+
+/// 候選與半行 log 都在等待者來得及檢查之前發布、期限已到：期限結算仍認得這個候選。
+#[test]
+fn i363_extra_deadline_probe_covers_unseen_batches() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(deadline - 30 * MS, b"printf X\r\nX\r\n"));
+    // 等待者仍停在 echo 批；以下兩批它都還沒看過。
+    for (at, bytes) in [(deadline - 20 * MS, &b"root@t:/# "[..]), (deadline - 10 * MS, b"KDBG:ti")] {
+        advance_to(&r.h, at);
+        r.h.inject_rx_reader_processed(bytes);
+    }
+    let record = r.times_out_at(deadline);
+    r.assert_uncertain(&record, "X\nKDBG:ti");
+    r.assert_meta("deadline", "tail", &["quiet_not_reached"], Q_115200, deadline - 10 * MS, deadline);
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 靜默 cutoff（`min(timeout_s, 30 s)`，早於絕對期限）與期限採同一分流：已有 t_c 就不送救援鍵。
+#[test]
+fn i363_extra_silence_cutoff_after_candidate_no_rescue() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |request| {
+        request.timeout_s = 0.2;
+        request.expected_duration_s = Some(2.0);
+    });
+    let tp = r.t0 + MS;
+    assert!(r.publish(tp, RESPONSE));
+    assert!(!r.publish(tp + 45 * MS, b"KDBG:ti"));
+    // 之後完全沒有 RX：第一個 200 ms 內有新 RX 而重入續等，第二個 200 ms 全程靜默而結束。
+    let (entered_tx, entered) = bounded(1);
+    r.h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+    })));
+    advance_to(&r.h, r.t0 + 200 * MS);
+    r.release();
+    entered.recv_timeout(SAFETY).expect("第一個 silence chunk 到期後重入等待");
+    r.resume = unbounded().0;
+    r.assert_running("第二個 silence chunk 期間");
+    advance_to(&r.h, r.t0 + 400 * MS);
+    let record = r.h.wait_done(&r.id);
+    r.assert_uncertain(&record, "X\nKDBG:ti");
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 記下 t_c 之後連線世代改變：t_c 失效，期限照原本的路徑（recovery）。
+#[test]
+fn i363_extra_epoch_change_invalidates_tc_at_deadline() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"));
+    assert!(r.publish(deadline - 300 * MS, b"root@t:/# "));
+    noise_then_half_line(&mut r, deadline);
+    let epoch = r.h.rx.watermark().0;
+    r.h.rx.set_watermark_epoch_only_for_test(epoch + 1);
+    let record = r.times_out_at(deadline);
+    assert_rescued(&r, &record, b"printf X\n\x03");
+}
