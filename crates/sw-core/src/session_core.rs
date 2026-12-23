@@ -7203,6 +7203,12 @@ impl SessionCore {
             // 尚有人類 TX／回放未結算時，不排入自動 probe，也不提前移動退避期限。
             return Vec::new();
         }
+        if self.ready_recover_in_flight() {
+            // issue 353 第 1 項（BC-41）：READY recover（side op）還在送救援鍵、等 prompt：自動重探不起跑，不送換行、
+            // 不清 RX 視窗，也不移動退避期限、不計次數（`prepare_with_busy` 不執行）。recover 的 OpFinished 移除 side op
+            // 之後（或停止、關機清掉 side op），下一個 tick 照原本的條件重新評估。
+            return Vec::new();
+        }
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
         // `next_reprobe_at`），worker 取不到 probe 鎖才跳過（審查 c11aa89_92e0223 L-3）。
         let probe_busy = self.login_run.is_some() || self.foreground.is_some();
@@ -8793,6 +8799,14 @@ impl SessionCore {
             });
             return effects;
         }
+    }
+
+    /// issue 353 第 1 項（BC-41）：READY recover 的 side op 已啟動、OpFinished 尚未到。只看 side op 是否存在：fence 撤銷後
+    /// op 執行緒仍可能在等 prompt，要等它回報結束（OpFinished、停止或關機都會移除 side op，不會永久抑制重探）。
+    fn ready_recover_in_flight(&self) -> bool {
+        self.side_ops
+            .keys()
+            .any(|op_id| matches!(self.pending_ops.get(op_id), Some(PendingOp::Recover { .. })))
     }
 
     /// 有效 READY Recover 會延後 start_next，避免佇列命令搶在 Recover 結算前送出。

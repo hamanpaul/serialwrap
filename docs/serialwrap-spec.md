@@ -578,6 +578,8 @@ Rust 0.5.1 的 BC-21 另以目前 bridge 世代的非空原始 RX 與已確認 `
 3. 失敗則送 `Ctrl-D`
 4. 再失敗則把 session 降級成 `ATTACHED`
 
+Rust 0.5.3（BC-41，issue 353 第 1 項）：READY recover 進行中（送出第一個救援鍵到回報結束），自動重探不起跑：不送換行、不清 RX 視窗、不推進退避期限與次數。recover 結束後，下一個 tick 照原本的條件重新評估（例如 `boot_done_regex` 命中留下的 READY 再確認照常起跑）。
+
 若 session 已無 bridge 但裝置還在：
 
 - 直接走 reattach
