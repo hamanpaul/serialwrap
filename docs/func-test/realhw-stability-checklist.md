@@ -29,6 +29,7 @@ suite 於 `realhw/preflight.py` 自動執行以下六項；手動跑時亦逐項
 
 **suite-refuse 追加**：
 - `benchlock`：取得 `~/.local/state/serialwrap/bench.lock` flock 且 `pgrep -af 'testpilot ru[n]'` 無進行中的外部 testpilot run——reliability 與 wifi_llapi 不可同跑，拿不到即整場拒跑。
+  - Stage 3 A/B 執行時鎖由執行器全程持有，並把已上鎖的檔案描述子傳給引擎，編號寫在 `SW_STAGE3_BENCH_LOCK_FD`。有這個變數（含空字串）時，套件只核對傳入的描述子：描述子有效、與鎖檔是同一個檔、另外開檔上不了鎖、對傳入的描述子上鎖成功，四項都成立才沿用；任一項不成立就整場拒跑，不會自行取鎖。沒有這個變數時照舊自行取鎖。
 - `windows_daemon` 診斷：`WinSwCli` 探測 Windows 端 serialwrapd（存在＋持有清單烙進 run meta）；Windows 端持有目標裝置時，「兩板 READY」缺項訊息歸因 `windows_daemon_holds_device`。
 
 **family-gate（capabilities，缺項不擋整場、對應 case 執行期 SKIP＝FailEnv）**：
@@ -163,6 +164,15 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 |---|---|---|---|---|
 | `p1-hp-cycle` ⚡ | 同板拔插回原槽 | `usbipd list`（驗 COM1 busid 存在）→`usbipd detach -b <COM1 busid>`→輪詢 COM1 離開 READY→`usbipd attach -w -b <busid>` | ≤30s COM1 轉非 READY、COM0 不受擾；回插後 COM1 自動回原 COM READY、`device_by_id` 含 serial | busid 不在 `usbipd list`＝換線→**SKIP**（非 FAIL）；熱插沿用 DETACHED-rebind（同 by-id 回空槽 #100）；還原：缺席 busid 補 `attach`＋兩板等 READY |
 | `p1-hp-reorder` ⚡ | 反序插拔＋restart COM 不對調（#100） | `usbipd list`（驗兩板 busid）→`detach` 兩板→**反序** `attach`（COM1 busid 先）→兩板回原 COM→`sudo -n systemctl restart serialwrap` | 反序回插後兩板各回原 COM（by-id 認板、非列舉序）；restart 後 startup rank 下仍 COM0=AC01QZT0/COM1=AQ00OAQ7 | real_path 可能翻轉（記 evidence）、by-id 不變；還原：兩 busid 補 `attach`＋restart 後等兩板 READY |
+
+> **realhw 設定有 `endpoint` 鍵時的 USB 身分核對（Stage 3）**：`usbipd` 只認 BUSID，換線後同一個 BUSID 可能是別的裝置，所以動作前先核對。
+> - 板子設定要有 `serial`、`busid`、`device_by_id`。核對內容：`usbipd state` 的 JSON 中恰有一個裝置在該 BUSID、它的 `InstanceId` 最後一段就是該板的 serial（不分大小寫）、沒有別的裝置有相同 serial；detach 前另要求宣告的路徑在 `/dev/serial/by-id/` 下、檔名含 `_<serial>-if`、解析到字元裝置。命令失敗、不是 JSON、欄位缺漏都算不成立。
+> - 第一次 detach 前核對全部板子；之後每次 detach、attach（含重試與收尾還原）前再核對那一塊，通過後立刻執行。
+> - 不成立就不執行該次動作，判 FAIL，`reason_code=usb_identity_unconfirmed`、`category=environment`。案例已經因別的原因 FAIL 時保留原本的 `reason_code`，只在說明補一句。
+> - 不使用 Windows 端救援：attach 失敗只重試，仍失敗就 FAIL（`usbipd_device_lost`）。Stage 3 的 L3 設定範本必須明寫 `"win_serialwrap_exe": ""`，否則不啟動 realhw。板子可能停在 Windows 這側，由操作者核對 BUSID 與 serial 後手動 `usbipd attach`。
+> - 核對擋不住「核對之後才換線」：從第一次核對到收尾完成，不得插拔這台主機的 USB 裝置，也不得執行其他 `usbipd` 操作。
+>
+> 沒有 `endpoint` 鍵時，命令序列、Windows 端救援與判定都照舊。
 
 ---
 

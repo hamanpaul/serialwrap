@@ -1206,3 +1206,192 @@ def test_posix_boot_ticks_now_without_boottime_is_none(monkeypatch: pytest.Monke
     rc = _rc()
     monkeypatch.delattr(rc.time, "CLOCK_BOOTTIME")
     assert rc.boot_ticks_now() is None
+
+
+# ---------------------------------------------------------------- 已結束的行程（殭屍、掃描中消失）不算不明
+
+
+def _make_exited_process(
+    tmp_path: Path,
+    threads: dict[int, str],
+    *,
+    pid: int = 321,
+    cmdline: bytes = b"",
+    comm: str = "daemon",
+) -> tuple[Any, Path]:
+    """合成一個映像不可讀（沒有 exe 連結）、與本工具同 UID、啟動於 tick 200 的行程。
+
+    threads 是 task/ 內各執行緒的狀態；主執行緒的狀態同時寫進行程的 stat。
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    probe = _fake_probe(tmp_path)
+    process = Path(probe._PROC_ROOT) / str(pid)
+    process.mkdir(parents=True)
+    (process / "cmdline").write_bytes(cmdline)
+    euid = os.geteuid()
+    (process / "status").write_text(f"Name:\tdaemon\nUid:\t{euid} {euid} {euid} {euid}\n", encoding="utf-8")
+    fields_3_to_21 = f"{threads[pid]} 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0"
+    (process / "stat").write_text(f"{pid} ({comm}) {fields_3_to_21} 200 1000000 100\n", encoding="utf-8")
+    (process / "task").mkdir()
+    for tid, state in threads.items():
+        # 欄位沿用核心的實際格式，含 tpgid -1 這類負值。
+        thread = process / "task" / str(tid)
+        thread.mkdir()
+        line = f"{tid} ({comm}) {state} 1 {pid} {pid} 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 200 0 0\n"
+        (thread / "stat").write_text(line, encoding="utf-8")
+    return probe, process
+
+
+@pytest.mark.parametrize("not_before", [0, None], ids=["with_not_before", "without_not_before"])
+def test_posix_scan_ignores_real_zombie_child(tmp_path: Path, not_before: int | None):
+    """父行程還沒回收的子行程沒有記憶體與 fd：不算殘留、不算不明，也不列進 excluded。"""
+    rc = _rc()
+    probe = rc.PosixProbe()
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-c", "pass"], os.environ)
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)  # 等到子行程結束但不回收
+        assert Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()[0] == "Z"
+        _proc_view(probe, tmp_path, (pid,))
+        # 0：啟動時間不早於本次執行；極大值：啟動時間早於本次執行，原本會列進 excluded。
+        bounds = (None,) if not_before is None else (not_before, 2**62)
+        for bound in bounds:
+            assert probe.scan_by_exe(("/expected/daemon",), not_before=bound) == rc.ExeScan(pids=(), excluded=())
+    finally:
+        os.waitpid(pid, 0)
+
+
+def test_posix_scan_zombie_leader_with_live_thread_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """主執行緒先結束、其他執行緒仍在跑的行程還可能握著裝置與鎖，不得只看主執行緒就放行。"""
+    for index, state in enumerate(("S", "R", "D", "T", "t", "I", "z", "x")):
+        probe, process = _make_exited_process(tmp_path / str(index), {321: "Z"})
+        _write_stat(process / "task", 322, "a) Z (b", state, 1)
+        for not_before in (None, 101):
+            assert probe.scan_by_exe(("/expected/daemon",), not_before=not_before) is None, state
+
+    # 列出執行緒之後、讀完之前才出現的新執行緒，也不得漏看。
+    probe, process = _make_exited_process(tmp_path / "late-thread", {321: "Z"})
+    leader_stat = process / "task" / "321" / "stat"
+    original_read_bytes = Path.read_bytes
+
+    def read_then_spawn(path: Path) -> bytes:
+        raw = original_read_bytes(path)
+        if path == leader_stat:
+            _write_stat(process / "task", 322, "daemon", "S", 1)
+        return raw
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_spawn)
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=None) is None
+
+    # 非主執行緒做 execve 會接手主執行緒的 tid，舊主執行緒改掛在它原本的 tid 下：
+    # 不得把換手前的主執行緒與換手後的舊主執行緒拼成「全部結束」。
+    probe, process = _make_exited_process(tmp_path / "exec-swap", {321: "Z", 322: "R"})
+    other_stat = process / "task" / "322" / "stat"
+
+    def swap_then_read(path: Path) -> bytes:
+        if path == other_stat:
+            _write_stat(process / "task", 321, "daemon", "R", 1)
+            _write_stat(process / "task", 322, "daemon", "X", 1)
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", swap_then_read)
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=None) is None
+
+
+@pytest.mark.parametrize(
+    "variant", ["no_task_dir", "empty_task_dir", "stat_missing", "stat_malformed", "stat_denied"]
+)
+def test_posix_scan_zombie_with_unreadable_threads_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+):
+    probe, process = _make_exited_process(tmp_path, {321: "Z", 322: "Z"})
+    task = process / "task"
+    broken = task / "322" / "stat"
+    contents: tuple[str | None, ...] = (None,)
+    if variant == "no_task_dir":
+        shutil.rmtree(task)
+    elif variant == "empty_task_dir":
+        shutil.rmtree(task)
+        task.mkdir()
+    elif variant == "stat_missing":
+        broken.unlink()
+    elif variant == "stat_malformed":
+        contents = (
+            "",
+            "322 daemon Z 1 0 0 0\n",  # 沒有括號
+            "322 (daemon)\n",  # 沒有狀態
+            "322 (daemon) Z\n",  # 只有狀態
+            "999 (daemon) Z 1 0 0 0\n",  # tid 與目錄名不符
+            "322 (daemon) Zombie 1 0 0 0\n",
+            "322 (daemon) Z not-a-ppid\n",  # ppid 不是整數
+            "322 (daemon) Z -1 0 0 0\n",  # ppid 是負值
+            "322 (daemon) Z +1 0 0 0\n",  # 以下三列：int() 收得下、核心不會這樣寫
+            "322 (daemon) Z 1_0 0 0 0\n",
+            "322 (daemon) Z \u0661 0 0 0\n",
+            "322 (daemon) Z 1 garbage 0 0\n",  # 後段欄位不是整數
+            "322 (daemon) Z 1 0 - 0\n",
+            "322 (daemon) Z 1 0 --1 0\n",
+        )
+    elif variant == "stat_denied":
+        original_read_bytes = Path.read_bytes
+
+        def denied(path: Path) -> bytes:
+            if path == broken:
+                raise PermissionError(errno.EACCES, "permission denied", str(path))
+            return original_read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", denied)
+    for content in contents:
+        if content is not None:
+            broken.write_text(content, encoding="utf-8")
+        for not_before in (None, 101):
+            assert probe.scan_by_exe(("/expected/daemon",), not_before=not_before) is None, content
+
+
+def test_posix_scan_skips_process_that_vanishes_during_check(tmp_path: Path):
+    """讀到 exe 不可讀之後整個行程目錄消失：行程剛結束，略過，不得讓整次掃描不明。"""
+    rc = _rc()
+    empty = rc.ExeScan(pids=(), excluded=())
+    # 讀完 cmdline 之後、查執行緒之前結束。
+    for index, not_before in enumerate((None, 101)):
+        probe, process = _make_exited_process(tmp_path / f"early{index}", {321: "R"})
+
+        def vanish_then_euid(process: Path = process) -> int:
+            shutil.rmtree(process, ignore_errors=True)
+            return os.geteuid()
+
+        probe._geteuid = vanish_then_euid
+        assert probe.scan_by_exe(("/expected/daemon",), not_before=not_before) == empty
+        assert not process.exists()
+
+    # 查執行緒時還活著、讀啟動時間時才結束。
+    probe, process = _make_exited_process(tmp_path / "late", {321: "R"})
+    read_starttime = probe._read_starttime
+
+    def vanish_then_read(proc_dir: str, pid: int) -> tuple[str, int] | None:
+        shutil.rmtree(proc_dir)
+        return read_starttime(proc_dir, pid)
+
+    probe._read_starttime = vanish_then_read
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=101) == empty
+    assert not process.exists()
+
+
+@pytest.mark.parametrize(
+    "threads",
+    [{321: "Z"}, {321: "Z", 322: "Z", 323: "Z"}, {321: "Z", 322: "X"}],
+    ids=["single", "multi", "dead_X"],
+)
+def test_posix_scan_ignores_synthetic_zombie_all_threads(tmp_path: Path, threads: dict[int, str]):
+    rc = _rc()
+    # comm 內含右括號與看起來像狀態欄的字元；解析必須以最後一個右括號為界。
+    probe, _ = _make_exited_process(tmp_path, threads, comm="a) R (b c")
+    for not_before in (None, 101, 10**9):
+        assert probe.scan_by_exe(("/expected/daemon",), not_before=not_before) == rc.ExeScan(pids=(), excluded=())
+
+
+def test_posix_scan_zombie_state_does_not_hide_match(tmp_path: Path):
+    """命令列對得上本側 daemon 的行程仍列為殘留，不因執行緒全部結束而放行。"""
+    probe, _ = _make_exited_process(tmp_path, {321: "Z"}, cmdline=b"/opt/daemon\0")
+    for not_before in (None, 101):
+        scan = probe.scan_by_exe(("/opt/daemon",), not_before=not_before)
+        assert scan is not None and scan.pids == (321,) and scan.excluded == ()

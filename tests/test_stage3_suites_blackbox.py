@@ -36,6 +36,7 @@ import json
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1476,6 +1477,31 @@ def test_blackbox_excluded_process_comm_is_sanitized(make_ctx):
         "leaked daemon scan excluded: pid=501 comm=<withheld> starttime=7000",
         "leaked daemon scan excluded: pid=502 comm=(sd-pam) starttime=6000",
     )
+
+
+@pytest.mark.parametrize("adapter", ["l15", "blackbox"])
+def test_adapter_uses_settled_leak_scan(make_ctx, monkeypatch: pytest.MonkeyPatch, adapter: str):
+    """兩個 adapter 收尾掃描遇到短暫不明要再查；查到上限仍不明才記 leaked daemon unknown。"""
+    from tools.stage3 import release_check
+
+    ctx = make_ctx(case_ids=(PLAIN if adapter == "l15" else BB,))
+    clock = stage3_fakes.FakeClock()
+    monkeypatch.setattr(release_check, "time", SimpleNamespace(monotonic=clock.now, sleep=clock.sleep))
+
+    ok = release_check.ExeScan(pids=(), excluded=())
+    probe = fs.RecordingProbe(scan={str(ctx.side("B").daemon_exe): [None, ok]})
+    _inst, result = ctx.run("B", probe=probe)
+    assert result.status == "PASS", result.notes
+    assert not _has_note(result, "leaked daemon unknown")
+    assert len(probe.scan_not_before) == 2
+
+    probe = fs.RecordingProbe(scan={str(ctx.side("A").daemon_exe): [None]})
+    started = clock.now()
+    _inst, result = ctx.run("A", probe=probe)
+    assert result.status == "INFRA_ERROR", result.notes
+    assert _has_note(result, "leaked daemon unknown")
+    assert len(probe.scan_not_before) == 51
+    assert clock.now() - started == pytest.approx(10.0)
 
 
 def _cb_direct(ctx: Ctx, m: Any, case_ids: tuple[str, ...]) -> Any:

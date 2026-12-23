@@ -4,7 +4,8 @@
 1. 本側要交給引擎的案例清單集中成單一參數 ``engine_cases``，在任何檢查之前決定（處置表設計 DP-10）：
    沒有凍結處置表時為 ``m.case_ids`` 中屬於 realhw 的子集；有處置表時再與 ``execution_plan`` 的 ``run_ids``
    取交集，本側不跑的案寫 NA 紀錄。交集為空時到此為止：不做下列任何步驟；
-2. L23-2 執行前檢查、L3-1 tier 檢查、L3-4 config 檢查、L3-2 選案核對（任何外部命令之前）；
+2. L23-2 執行前檢查、L3-1 tier 檢查、L3-4 config 檢查、L3-2 選案核對、T6-2 RS-2 資源標記格式
+   （任何外部命令之前）；
 3. L3-3 監管檢查：``supervision-mode`` 必須是 ``on-demand``，且 systemd（Linux）或排程工作（Windows）
    明確不存在；任何一項不成立或無法確認 → ``HARNESS_FAILURE_RETENTION_UNVERIFIED``；
 4. 寫 ``inst.root/realhw-config.json``（覆寫 ``serialwrap_exe`` 與 ``endpoint``），以 tier 或單一 ``--only``
@@ -30,6 +31,7 @@ import importlib.util
 import io
 import itertools
 import json
+import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -49,6 +51,9 @@ MERGED_SCHEMA = "stage3-l3-merged.v1"
 RUN_RECORD = "realhw-run.json"
 RETENTION_CODE = "HARNESS_FAILURE_RETENTION_UNVERIFIED"
 CLI_BUNDLE_ENV = "SERIALWRAP_CLI_BUNDLE_DIR"
+# RS-2：本側的隨機標記（16 個小寫十六進位字元）；realhw 的 remote 案用它命名與清掃容器、網路。
+RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
+_RESOURCE_TAG_RE = re.compile(r"[0-9a-f]{16}")
 KNOWN_TIERS = frozenset({"p0", "p1", "remote"})
 SERVICE_UNIT = "serialwrap.service"
 TASK_NAME = "serialwrap"
@@ -68,7 +73,11 @@ def _tiers(value: Any) -> list[str] | None:
 
 
 def _config_checks(m: Any, document: Mapping[str, Any], notes: list[str]) -> bool:
-    """L3-4：boards 與 DUT 相等、``uart_kind`` 存在時必須是 native、bench lock 非空。"""
+    """L3-4：boards 與 DUT 相等、``uart_kind`` 存在時必須是 native、bench lock 非空。
+
+    UB-4（T6-2 L2／L3 接線設計 §2.9）：``win_serialwrap_exe`` 必須明寫空字串。有值時 realhw 的熱插拔案會去
+    release Windows 端 serialwrap 持有的裝置。
+    """
     ok = True
     if common.board_coms(document) != set(m.dut.boards):
         notes.append("realhw config boards differ from dut boards")
@@ -78,6 +87,9 @@ def _config_checks(m: Any, document: Mapping[str, Any], notes: list[str]) -> boo
         ok = False
     if not common.bench_lock_configured(document):
         notes.append("bench lock path not configured")
+        ok = False
+    if document.get("win_serialwrap_exe") != "":
+        notes.append("realhw config win_serialwrap_exe is not empty")
         ok = False
     return ok
 
@@ -131,14 +143,16 @@ def _first_line(text: str) -> str:
     return text.strip().splitlines()[0].strip() if text.strip() else ""
 
 
-# systemctl 判讀表（推論，HW-02 實機確認）：只有這兩種回應算「unit 不存在且未執行」。
-_SYSTEMD_ABSENT = {"is-enabled": (4, "not-found"), "is-active": (3, "inactive")}
+# systemctl 判讀表：只有這些回應算「unit 不存在且未執行」，兩個查詢必須同時成立。unit 不存在由
+# ``is-enabled``（rc 4、``not-found``）證明；``is-active`` 只證明沒在跑，文字必須是 ``inactive``。systemd 255
+# 對不存在的 unit 回 rc 4（本機實測），原本要求的 rc 3 一併保留；其他 rc 仍拒跑（T6-2 L2／L3 接線設計 EN-1）。
+_SYSTEMD_ABSENT = {"is-enabled": ((4,), "not-found"), "is-active": ((3, 4), "inactive")}
 
 
 def _systemd_absent(answer: Mapping[str, Any], verb: str) -> bool:
-    expected_rc, expected_text = _SYSTEMD_ABSENT[verb]
+    expected_rcs, expected_text = _SYSTEMD_ABSENT[verb]
     return (answer.get("error") is None and not answer.get("timed_out")
-            and answer.get("rc") == expected_rc and _first_line(answer.get("stdout", "")) == expected_text)
+            and answer.get("rc") in expected_rcs and _first_line(answer.get("stdout", "")) == expected_text)
 
 
 def _task_present(stdout: str) -> bool | None:
@@ -309,6 +323,12 @@ def run(
     context = common.context_path(m)
     if context is None:
         notes.append(f"run context unavailable (cases: {common.ids_label(engine_cases)})")
+        return finish("INFRA_ERROR", None)
+
+    # RS-2：格式不符是 harness 設定錯誤。交給引擎的話 remote 案會回 FAIL，本側就被記成產品 FAIL。
+    tag = inst.env.get(RESOURCE_TAG_ENV)
+    if tag is not None and not _RESOURCE_TAG_RE.fullmatch(tag):
+        notes.append("resource tag is invalid")
         return finish("INFRA_ERROR", None)
 
     remaining = common.remaining_s(m, started_at, clock)

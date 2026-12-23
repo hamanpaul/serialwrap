@@ -294,7 +294,52 @@ def bench_lock_path(cfg: dict[str, Any] | None = None, *, os_name: str | None = 
     return Path.home() / ".local/state/serialwrap/bench.lock"
 
 
+# Stage 3 A/B 執行器全程持有 bench 鎖，並以繼承的檔案描述子交給引擎；這個變數只寫描述子編號，本身不是證明。
+BENCH_LOCK_FD_ENV = "SW_STAGE3_BENCH_LOCK_FD"
+
+
+def _inherited_benchlock(lock_path: Path, value: str) -> int | None:
+    """核對繼承的描述子確實持有 bench 鎖；成立才回傳該描述子（T6-2 L2／L3 接線設計 LK-3）。
+
+    依序：描述子有效 → 與鎖檔是同一個檔 → 另外開檔上鎖必須失敗（現在有人持有）→ 對繼承的描述子上鎖必須成功
+    （持有者就是傳入者）。任一項不成立或查不清楚都回 None；不建立鎖檔，也不關閉傳入的編號（它可能是別的檔）。
+    順序不可對調：先對繼承的描述子上鎖，會把沒人持有的鎖留在父行程的描述子上。
+    """
+    if fcntl is None or not re.fullmatch(r"[0-9]+", value):
+        return None
+    try:
+        fd = int(value)
+        inherited = os.fstat(fd)
+        probe = os.open(lock_path, os.O_RDWR)
+    except (OSError, OverflowError, ValueError):
+        return None
+    try:
+        opened = os.fstat(probe)
+        if (inherited.st_dev, inherited.st_ino) != (opened.st_dev, opened.st_ino):
+            return None
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            return None
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    finally:
+        os.close(probe)
+    return fd
+
+
 def acquire_benchlock(lock_path: Path) -> int | None:
+    """取得 bench 鎖並回傳描述子；取不到回 None。
+
+    有 ``SW_STAGE3_BENCH_LOCK_FD``（含空字串）時只核對繼承的描述子，不成立就回 None，不退回自行取鎖。呼叫端
+    關閉回傳的描述子不會放開父行程的鎖；不得改用 ``LOCK_UN``，那會連父行程的鎖一起放開。
+    """
+    inherited = os.environ.get(BENCH_LOCK_FD_ENV)
+    if inherited is not None:
+        return _inherited_benchlock(lock_path, inherited)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
     fd = os.open(lock_path, flags, 0o600)

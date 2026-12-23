@@ -38,6 +38,19 @@ _PROD_PROFILE_CANDIDATES: tuple[str, ...] = (
     "/etc/serialwrap/profiles/default.yaml",
     "~/.config/serialwrap/profiles/default.yaml",
 )
+_PROFILE_DIR_ENV = "SERIALWRAP_PROFILE_DIR"
+
+
+def _profile_candidates() -> tuple[str, ...]:
+    """T6-2 EN-5：設了 ``SERIALWRAP_PROFILE_DIR`` 只看該目錄的 ``default.yaml``（``/etc`` 與家目錄都不讀，
+    受測 daemon 也是從該目錄讀 profile）；沒設時照舊。空白值比照 ``sw_core.constants`` 視為沒設。
+    """
+    profile_dir = os.environ.get(_PROFILE_DIR_ENV)
+    if profile_dir and profile_dir.strip():
+        return (os.path.join(profile_dir, "default.yaml"),)
+    return _PROD_PROFILE_CANDIDATES
+
+
 # 20s 觀察窗內若累計 >= 此門檻的空 TX payload，視為疑似連續空帳密敲擊（寬鬆判定，防單筆誤判）。
 _EMPTY_LOGIN_SPAM_THRESHOLD = 3
 
@@ -57,7 +70,7 @@ def _find_prod_bcm_template() -> tuple[Path, dict[str, Any]] | None:
     ——env_file 內容留給 :func:`_resolve_prod_bcm_credentials` 在需要時才讀取，且絕不落 evidence。
     找不到符合條件的 profile 檔或 bcm template → None（case 轉 SKIP）。
     """
-    for cand in _PROD_PROFILE_CANDIDATES:
+    for cand in _profile_candidates():
         path = Path(cand).expanduser()
         if not path.is_file():
             continue

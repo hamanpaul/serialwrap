@@ -31,7 +31,7 @@ from realhw.harness import CaseResult
 from .. import guards
 from ..harness import Case, register
 from .f10_login_creds import (
-    _PROD_PROFILE_CANDIDATES,
+    _profile_candidates,
     _reclaim_and_ensure_ready,
     _render_profile_yaml,
     _sandbox_symlink_for_board,
@@ -120,7 +120,7 @@ def evaluate_inflight_abort(ctx: Any) -> CaseResult:
 
 def _prod_template_for(platform: str) -> dict[str, Any] | None:
     """唯讀掃描 prod profile 候選，取指定 platform 的 template dict（只讀結構，不讀帳密值）。"""
-    for cand in _PROD_PROFILE_CANDIDATES:
+    for cand in _profile_candidates():
         path = Path(cand).expanduser()
         if not path.is_file():
             continue

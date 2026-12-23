@@ -1356,3 +1356,44 @@ def test_boot_ticks_now_is_portable():
     """非 POSIX 或時鐘不可用時回 None，不拋例外；可用時回非負整數。"""
     value = _rc().boot_ticks_now()
     assert value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+
+
+# ---------------------------------------------------------------- 短暫不明要再查（adapter 收尾掃描）
+
+
+def _settle(probe: Any, clock: Any) -> Any:
+    return _rc().settled_exe_scan(probe, (DAEMON_EXE,), not_before=123, clock=clock.now, sleep=clock.sleep)
+
+
+@pytest.mark.parametrize(
+    "unknown", [None, SimpleNamespace(pids=(), excluded=None)], ids=["none_then_ok", "malformed_then_ok"]
+)
+def test_scan_settles_after_transient_unknown(unknown: Any):
+    ok = _rc().ExeScan(pids=(), excluded=())
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [unknown, unknown, ok]})
+    clock = _fakes().FakeClock()
+    started = clock.now()
+    assert _settle(probe, clock) == ok
+    assert probe.scan_not_before == [123, 123, 123]
+    assert clock.now() - started == pytest.approx(0.4)
+
+
+def test_scan_stays_unknown_after_budget():
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [None]})
+    clock = _fakes().FakeClock()
+    started = clock.now()
+    assert _settle(probe, clock) is None
+    # 第一次查詢後每 0.2 秒查一次，第 10 秒那次仍不明就停。
+    assert len(probe.scan_not_before) == 51
+    assert clock.now() - started == pytest.approx(10.0)
+
+
+def test_scan_does_not_retry_when_leak_found():
+    rc = _rc()
+    leak = rc.ExeScan(pids=(77,), excluded=())
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [leak, rc.ExeScan(pids=(), excluded=())]})
+    clock = _fakes().FakeClock()
+    started = clock.now()
+    assert _settle(probe, clock) == leak
+    assert len(probe.scan_not_before) == 1
+    assert clock.now() == started

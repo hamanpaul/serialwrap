@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -24,6 +25,9 @@ class PreflightRefused(RuntimeError):
 # Stage 3（5B-3）：A/B adapter 傳入的凍結 context 與本側 testbed（P-1、P-2）。
 CONTEXT_ENV = "SW_STAGE3_RUN_CONTEXT"
 TESTBED_ENV = "SW_STAGE3_TESTBED"
+# T6-2 RS-2：A/B 本側的隨機標記（16 個小寫十六進位字元）。
+RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
+_RESOURCE_TAG_RE = re.compile(r"[0-9a-f]{16}")
 
 
 class Plugin(PluginBase):
@@ -71,6 +75,16 @@ class Plugin(PluginBase):
         return self._cfg
 
     @staticmethod
+    def _resource_tag() -> str | None:
+        """RS-2：本側的資源標記；沒設回 None（名稱照舊）。設了但格式不符 → ``PreflightRefused``。"""
+        raw = os.environ.get(RESOURCE_TAG_ENV)
+        if raw is None:
+            return None
+        if not _RESOURCE_TAG_RE.fullmatch(raw):
+            raise PreflightRefused(f"{RESOURCE_TAG_ENV} 格式無效")
+        return raw
+
+    @staticmethod
     def _stage3_context() -> dict[str, Any] | None:
         """P-1：設了 ``SW_STAGE3_RUN_CONTEXT`` 就驗證凍結 context；不合法 → ``PreflightRefused``（訊息只含型別名）。"""
         core.ensure_realhw_importable()
@@ -86,6 +100,7 @@ class Plugin(PluginBase):
         return core.build_case_dicts(core.load_registry(), self._load_cfg())
 
     def prepare_run(self, case_ids: Sequence[str] | None) -> PreparedRun:
+        self._resource_tag()  # RS-2：格式不符時在取 bench lock 之前就拒跑
         stage3_context = self._stage3_context()
         cfg = self._load_cfg()
         pf = preflight.run_preflight(cfg)
@@ -154,6 +169,9 @@ class Plugin(PluginBase):
         }
         if stage3_context is not None:
             self.run_meta["stage3_context"] = stage3_context
+            # T6-2 EN-3：記自己所在目錄，L2 adapter 核對它就是凍結樹。取模組檔的位置，不用可被覆寫的
+            # ``plugin_root`` 屬性；只在 Stage 3 執行（有 context）時寫，平常的報告逐欄不變。
+            self.run_meta["plugin_root"] = str(Path(__file__).resolve().parent)
         cases = core.filter_for_run(discovered, requested)
         return PreparedRun(
             cases=cases,
@@ -166,7 +184,9 @@ class Plugin(PluginBase):
     def setup_env(self, case: dict[str, Any], topology: Any) -> bool:
         if self.ctx is None:
             ts = self.run_meta.get("started_at") or dt.datetime.now().strftime("%y%m%d-%H%M%S")
-            report_dir = Path.home() / "b-log" / "regression-reports" / f"tp-{ts}"
+            tag = self._resource_tag()
+            name = f"tp-{ts}" if tag is None else f"tp-{ts}-{tag}"
+            report_dir = Path.home() / "b-log" / "regression-reports" / name
             self.ctx = core.build_ctx(self._load_cfg(), report_dir)
         return True
 

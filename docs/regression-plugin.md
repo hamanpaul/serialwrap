@@ -16,7 +16,7 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case
 ```
 
 - **何時跑**：改動 sw_core／daemon 行為後（非破壞集，分鐘級）；發版前（含 destructive 全跑）。
-- **報告**：`~/b-log/regression-reports/tp-<ts>/report.md`／`report.json`，每條列 family、對應 issues、分類與 evidence 連結。
+- **報告**：`~/b-log/regression-reports/tp-<ts>/report.md`／`report.json`，每條列 family、對應 issues、分類與 evidence 連結。Stage 3 A/B 執行時目錄名另以本側資源標記結尾（`tp-<ts>-<標記>`，見下節）。
 - **bench 互斥**：regression、reliability 與 wifi_llapi 共用 `bench_lock_path`。Linux 未設定時使用 `~/.local/state/serialwrap/bench.lock`；Windows 必須設定可由所有測試套件共同開啟的 lock 路徑。若測試跨越 WSL 與 Windows，兩邊檔案鎖互不相通；請在 regression 根組態或 reliability 的 `serialwrap_reliability` 區段設定 `cross_os_probe_argv` 執行另一側唯讀 `serialwrap session list`。probe 回報裝置被持有時 preflight 拒跑；無法確認時記錄 `unknown`，由擁有者排程避免重疊（OD-10）。
 - **Windows 能力式執行**：Windows preflight 檢查 pinned CLI、daemon／doctor／WAL／板卡 READY、版本及 bench lock。缺少 `tmux`、`usbipd`、systemd、POSIX throwaway daemon 或 POSIX PTY 孤兒回收能力，會讓相依 case 以 `cap_missing:<capability>` 記為 SKIP；不相依的 case 照常執行。`human_frontend: auto` 在 Windows 選 loopback Telnet frontend，因此一般 F5 console、U-Boot、realhw console 與長跑 human 輸入可使用 Telnet；POSIX PTY 孤兒語意案例會能力式 SKIP。#224 的 WAL range 模式 `truncated=true` 代表**還有下一頁**，不是紀錄遺失。
 - **背景啟動注意**：preflight 以平台行程快照掃描 pytest、serialwrapd 與 testpilot；Windows 使用 ToolHelp 與 CIM／WMIC 命令列資料。相關行程的命令列無法取得時會回報證據不足並拒跑；`testpilot.exe run` 也會辨識為進行中的測試。
@@ -49,13 +49,18 @@ Stage 3 的 L2 adapter（`tools/stage3/suites/l2_regression.py`）以下列方�
 | `SW_STAGE3_RUN_CONTEXT` | 凍結 run-context 檔路徑。設了就在 preflight 與選案之前以 `tools.stage3.candidate_context` 驗證七欄位，通過時報告 `meta.stage3_context` 記 `{"sha256","context"}`；不可讀或格式不符 → `PreflightRefused`（訊息只含例外型別名），不寫報告 |
 | `SW_STAGE3_TESTBED` | 本側 testbed 檔的絕對路徑（adapter 寫在 A/B 實例目錄下，只覆寫 `serialwrap_exe`）。設了就只讀這個檔，不退回 plugin 目錄的 `testbed.yaml` 或 example；設了 `SW_STAGE3_RUN_CONTEXT` 卻沒設它 → `PreflightRefused`（A/B 執行不得讀到 repo 內的本機覆寫檔） |
 | testbed 鍵 `endpoint` | 本側 daemon 的 explicit endpoint。有值時只有本側 `ctx.sw` 與 preflight 的 CLI 呼叫帶 `--endpoint`；throwaway daemon 仍自行呼叫 CLI 並移除 `SERIALWRAP_ENDPOINT`，不受影響（`--endpoint` 會壓過 `--socket`，不得改成全域 env）。Stage 3 的凍結 testbed 模板**必須自帶**這個鍵，值與 A/B manifest 的 `endpoint` 逐字相同（不做 `unix://` 等形式的正規化）：adapter 只覆寫 `serialwrap_exe`、不覆寫 endpoint，缺值、空白或不符時在啟動 TestPilot 之前判 INFRA（notes 記 `testbed endpoint not configured`／`testbed endpoint differs from the manifest endpoint`） |
+| `SW_STAGE3_RESOURCE_TAG` | 本側本輪的隨機標記，16 個小寫十六進位字元（T6-2 RS-2）。有值時報告目錄叫 `tp-<ts>-<標記>`；realhw `remote` 層的容器與網路名稱帶標記、清掃只用標記比對。沒設時名稱與 docker 呼叫照舊。格式不符時不建任何資源：L2／L3 adapter 在任何外部命令之前判 INFRA（`resource tag is invalid`）、plugin `PreflightRefused`、`remote` 各案回 FAIL（`environment`／`resource_tag_invalid`） |
+| `SERIALWRAP_PROFILE_DIR` | 有值時 `f10-*` 案只看 `<該目錄>/default.yaml` 找 prod template，`/etc/serialwrap/profiles` 與家目錄都不讀（T6-2 EN-5；受測 daemon 也從這個目錄讀 profile）。空白值視為沒設。**這是一般的 serialwrap 目錄變數，平常就 export 它的環境，f10 的 template 來源也會跟著改** |
 
 `--case` 清單由凍結的案例處置表決定（D-PR1b）：manifest 的 `tools` 凍結了 `contracts/stage3_case_disposition.yaml` 時，adapter 只把本側要跑的案交給 TestPilot；本側不跑的案只在預設地點寫 NA 紀錄 `<報告>/<case_id>/regression/1/runner-observation.json`（`stage3-runner-observation.v2`，帶處置碼與處置檔 SHA256）。執行前檢查（含破壞性案例與 `allow_destructive` 的一致性）只看要跑的案；本側一案都不跑時不呼叫 TestPilot（空的 `--case` 會全跑）。處置表讀不到、SHA 不符或不合規時本側 INFRA，不呼叫任何外部命令。沒有凍結處置表時，清單是 manifest 中的全部 regression 案。
+
+adapter 只收本次唯一新出現的 `tp-*`（本側有資源標記時，目錄名必須以該標記結尾），複製到 `<報告>/testpilot/` 時只帶一般檔與目錄：連結、FIFO、socket、裝置檔與名為 `creds.env` 的檔不複製，逐筆記在 `regression-run.json` 的 `omitted_entries`（`path` 相對路徑、`kind` 種類，不記連結目標；不影響判定）。報告目錄與 `report.json` 本身是連結時判 INFRA。報告的 `meta.plugin_root` 必須解析到凍結 repo 的 `regression/serialwrap_regression`，否則判 INFRA（`testpilot plugin is not the frozen tree`）。
 
 TestPilot 逾時後，adapter 仍照平常方式核對本次新出現的 `tp-*` 報告（複製到 `<報告>/testpilot/`、比對位元組、建身分列）：可核對且含 FAIL → 本側 FAIL，逾時說明照記；其餘本側 INFRA，該報告不列為有效輸入（`report_path` 不填）；沒有唯一的新報告時只記逾時說明。
 
 報告 `meta` 新增或改變的欄位：
 
+- `plugin_root`：plugin 自己所在的目錄（模組檔位置），只在設了 `SW_STAGE3_RUN_CONTEXT` 時寫。
 - `cli_identity`：`resolve_serialwrap_exe` 的回傳（`configured`、`resolved`、`sha256`、`pinned`）。
 - `started_at_utc`：UTC ISO 8601 開始時間。
 - `daemon_identity`：`{pid, version, image_path, image_sha256}`；`version` 取 preflight 已查到的 daemon 版本，取不到時為 null。
