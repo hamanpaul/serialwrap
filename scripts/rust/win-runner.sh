@@ -160,6 +160,25 @@ if [[ "$list_only" == "0" ]]; then
   done
 fi
 
+# v053 體積測試在執行期讀取的資料，只搬給需要的測試執行檔（避免每支都複製數十 MB 到 Windows 磁碟）：
+# - regex_no_unicode_classes 掃描資料根下全部 crates/**/*.rs（略過 target 與點開頭的目錄，與該測試的走訪相同）；
+# - sw-proto lib 測試（pyre::unicode_name_tests）讀 unicode_names.tsv（不得內嵌於測試執行檔）。
+# 測試本身在缺檔或掃描結果過少時失敗；改名後只會轉紅，不會默默通過。
+copy_rust_sources() {
+  if ! (cd "$ROOT" && find crates -type d \( -name target -o -name '.*' \) -prune -o -type f -name '*.rs' -print0 \
+      | xargs -0 -r cp --parents -t "$staging/data" --); then
+    echo "win-runner.sh: Windows 測試資料 staging 失敗：crates/**/*.rs" >&2
+    rm -rf -- "$staging"
+    exit 2
+  fi
+}
+if [[ "$list_only" == "0" && "$exe_name" == regex_no_unicode_classes-* ]]; then
+  copy_rust_sources
+fi
+if [[ "$list_only" == "0" && "$exe_name" == sw_proto-* ]]; then
+  copy_data crates/sw-proto/src/pyre/unicode_names.tsv
+fi
+
 extra_files_raw="${SW_WIN_EXTRA_FILES:-}"
 if [[ "$list_only" == "0" && "$exe_name" == lock-* && -n "${SW_WIN_SIGNAL_FILES:-}" ]]; then
   # signal_wait_harness 只供 sw-pal lock 測試的獨立子行程使用，避免複製到每個 Windows target。

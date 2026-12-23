@@ -1,21 +1,30 @@
 //! v053 體積 S1：`\N{名稱}` 查表的逐一等價、正規化、拒收與「執行檔不內嵌 .tsv」守門。
 //!
 //! 對照來源是 repo 的 `unicode_names.tsv`，一律在執行期讀檔；本檔不得以 `include_str!`／`include_bytes!`
-//! 內嵌它，否則「執行檔不含 .tsv 內容」的位元組特徵檢查會被測試自己污染。
+//! 內嵌它，否則「執行檔不含 .tsv 內容」的位元組特徵檢查會被測試自己污染。檔案位於執行期資料根之下：
+//! 與 `tests/common::data_root()` 相同，`SW_TEST_DATA_DIR`（Windows 交叉執行時是 win-runner 的 staging）優先，
+//! 未設定時才退回編譯期的 repo 根；資料根缺檔時直接失敗。
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use super::unicode_tables::unicode_name;
 
 /// 名稱表允許的字元（大寫英文字母、數字、空白、連字號）。
 const NAME_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -";
 
+fn tsv_path() -> PathBuf {
+    let root = match std::env::var_os("SW_TEST_DATA_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    };
+    root.join("crates/sw-proto/src/pyre/unicode_names.tsv")
+}
+
 fn tsv_text() -> String {
-    std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/pyre/unicode_names.tsv"
-    ))
-    .expect("讀取 unicode_names.tsv")
+    let path = tsv_path();
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("讀取 {}：{error}", path.display()))
 }
 
 fn tsv_rows(text: &str) -> Vec<(&str, char)> {
