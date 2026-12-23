@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import statistics
@@ -126,9 +127,27 @@ class MetricSpec:
     cross_format: bool = False  # 基準與候選本來就是不同格式（例如 gzip 對 xz）：校準時不檢查 1.0 偏差
 
 
-def load_specs(path: Path | str | None = None) -> dict[str, MetricSpec]:
-    data = json.loads(Path(path or METRICS_PATH).read_text(encoding="utf-8"))
-    specs: dict[str, MetricSpec] = {}
+class SpecTable(dict):
+    """指標表（id → MetricSpec）。canonical＝內容與版本庫內的 metrics.json 逐位元組相同。
+
+    `--metrics` 換成別份表（調低擁有者目標、放寬門檻）就能讓同一份資料變成「達標」，所以非 canonical 的表
+    只允許校準使用，產品判定一律證據不足。
+    """
+
+    canonical: bool = True
+    sha256: str = ""
+
+
+def _file_sha256(path: Path | str) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def load_specs(path: Path | str | None = None) -> SpecTable:
+    raw_bytes = Path(path or METRICS_PATH).read_bytes()
+    data = json.loads(raw_bytes.decode("utf-8"))
+    specs = SpecTable()
+    specs.sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    specs.canonical = specs.sha256 == _file_sha256(METRICS_PATH)
     for m in data["metrics"]:
         thr = m["threshold"]
         spec = MetricSpec(
@@ -223,9 +242,31 @@ def _row(spec: MetricSpec, variant: str, verdict: str, status: str, reasons: lis
                note=spec.note, **kw)
 
 
+PROFILE_QUICK, PROFILE_FULL, PROFILE_LONG = "quick", "full", "long"
+PROFILES = (PROFILE_QUICK, PROFILE_FULL, PROFILE_LONG)
+
+
+def profile_block(spec: MetricSpec, profile: str | None) -> str | None:
+    """量測設定檔不足以支持產品判定時回傳原因，否則 None。
+
+    - quick：資料量被縮小（例如 8 MiB 的 WAL 套在 64 MiB 的列上），不得判任何產品判定。
+    - 閒置列：計畫要求閒置要有一次連續量 25 分鐘（idle --long）；60 秒資料只作診斷。
+    - profile 缺省（None）：只出現在手寫的原始資料；命令列產生的資料一定帶設定檔。決定性量測（大小）不適用。
+    """
+    if spec.deterministic or profile is None:
+        return None
+    if profile not in PROFILES:
+        return f"未知的量測設定 {profile!r}，不作產品判定"
+    if profile == PROFILE_QUICK:
+        return "最短設定（--quick）只確認可用，資料量不足以支持產品判定"
+    if spec.subcommand == "idle" and profile != PROFILE_LONG:
+        return "計畫要求閒置要有一次連續量 25 分鐘（idle --long）；60 秒資料只作診斷，不作產品判定"
+    return None
+
+
 def judge_metric(spec: MetricSpec, base: Sequence[RoundSample], cand: Sequence[RoundSample], *,
                  limits: Limits = PLAN_LIMITS, calibration: bool = False,
-                 variant: str = VARIANT_HOST) -> Row:
+                 variant: str = VARIANT_HOST, profile: str | None = None) -> Row:
     """判定單一指標。判定順序：證據不足（缺輪／錯誤／缺紀錄）→ 作廢 → 量到 0 → 放寬限值 → 校準 → 門檻階梯。"""
     need = 1 if spec.deterministic else limits.min_rounds
 
@@ -300,6 +341,11 @@ def judge_metric(spec: MetricSpec, base: Sequence[RoundSample], cand: Sequence[R
                     reasons + ([] if not is_relaxed(limits) else ["限值已放寬（僅校準）"]),
                     base, cand, base=bm, cand=cm, ratio=ratio, calibration=cal, **extra)
 
+    why = profile_block(spec, profile)
+    if why:
+        return _row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT, [why], base, cand,
+                    base=bm, cand=cm, diagnostic_ratio=ratio, **extra)
+
     thr = spec.threshold
     if thr.kind == "abs_max":
         thr_ok: bool | None = cm <= float(thr.value)  # type: ignore[arg-type]
@@ -344,6 +390,12 @@ def rejudge(raw: dict[str, Any], specs: dict[str, MetricSpec] | None = None, *,
         lim = PLAN_LIMITS
     data = {(m["id"], m.get("variant", VARIANT_HOST)): m for m in raw.get("metrics", [])}
     void = raw.get("void_reason")
+    table_why = None
+    if not calibration:
+        if not getattr(specs, "canonical", True):
+            table_why = "指標表不是版本庫內的 metrics.json（被 --metrics 覆寫），不得作產品判定"
+        elif raw.get("metrics_sha256") and getattr(specs, "sha256", "") and raw["metrics_sha256"] != specs.sha256:
+            table_why = "原始資料是用另一份指標表量的（與目前判定用的 metrics.json 不同），不得作產品判定"
     variants = list(raw.get("variants") or [VARIANT_HOST])
     rows: list[Row] = []
     for mid in raw.get("expect") or [m["id"] for m in raw.get("metrics", [])]:
@@ -361,8 +413,13 @@ def rejudge(raw: dict[str, Any], specs: dict[str, MetricSpec] | None = None, *,
                 rows.append(_row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT,
                                  ["本次未量測（或該環境無法建立）"], [], []))
                 continue
+            if table_why:
+                rows.append(_row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT, [table_why],
+                                 _samples(entry.get("base")), _samples(entry.get("cand"))))
+                continue
             rows.append(judge_metric(spec, _samples(entry.get("base")), _samples(entry.get("cand")),
-                                     limits=lim, calibration=calibration, variant=variant))
+                                     limits=lim, calibration=calibration, variant=variant,
+                                     profile=entry.get("profile")))
     check_invariants(rows)
     return rows
 

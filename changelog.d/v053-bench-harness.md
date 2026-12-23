@@ -10,5 +10,7 @@ scope: tools
 - **作廢與判定**：load、行程數差、基準三輪差距超過計畫限值時標 INVALID 且不輸出倍數；缺輪、出錯、中位數為 0 一律證據不足。每列輸出擁有者目標、本版門檻與判定（達標／只過本版門檻／未達／證據不足），未達 10×／100× 的列不會寫成達標。倍數只截尾不進位。
 - **隔離**：`HOME`、`XDG_*` 與所有 `SERIALWRAP_*_DIR` 指到 `/tmp/sw.*`，結束後以 `/proc/<pid>/exe` 掃殘留行程，有殘留整次作廢。
 - **校準**：基準與候選為同一檔案時只輸出「校準」判定（倍數應約 1.0），並且是唯一允許放寬 load 限值的情況；放寬的資料以 `report --plan-limits` 重算會回到 INVALID。報告另有「校準偏差」小節，跨格式列標不適用、不計入偏差。
-- **輸出**：JSON（含主機資訊、commit、雜湊、load 紀錄、每輪原始值）與 Markdown 兩份，預設寫在 `/tmp/sw.bench-out.*`，不進版本庫。
+- **不得被資料量或表格騙到**：`--quick` 的資料、非 `--long` 的閒置列（計畫要求連續量 25 分鐘）、以及用 `--metrics` 換掉版本庫內指標表的資料，一律不作產品判定（證據不足）；`--only` 可把 25 分鐘的閒置量測限縮在少數 scenario。
+- **被終止時收乾淨**：量測台收到 SIGTERM／SIGINT／SIGHUP 會先終止 worker 與拋棄式 daemon、刪掉沙箱，結束碼 130，不輸出報告。
+- **輸出**：JSON（含主機資訊、開跑與結束時的 commit、雜湊、指標表雜湊、load 紀錄、每輪原始值）與 Markdown 兩份，預設寫在 `/tmp/sw.bench-out.*`，不進版本庫。
 - **CI 體積上限**：`rust.yml` 在建置 Stage 2 bundle 後新增一步，對剝符號後的複本檢查大小；門檻與模式放在 `scripts/rust/bench_v053/size_limits.json`，目前 `mode` 為 `warn`（超限只警告），E4 定案後改為 `fail`。

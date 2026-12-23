@@ -23,6 +23,8 @@ def build_report(raw: dict[str, Any], rows: list[Row]) -> dict[str, Any]:
         "limits": raw.get("limits", {}),
         "limits_overridden": bool(raw.get("limits_overridden")),
         "calibration": bool(raw.get("calibration")),
+        "metrics_sha256": raw.get("metrics_sha256"),
+        "metrics_canonical": raw.get("metrics_canonical"),
         "variants": raw.get("variants", ["host"]),
         "expect": raw.get("expect", []),
         "metrics": raw.get("metrics", []),
@@ -39,6 +41,10 @@ def merge_raw(parts: Iterable[dict[str, Any]]) -> dict[str, Any]:
         merged["limits"] = p.get("limits") or merged["limits"]
         merged["calibration"] = bool(merged.get("calibration") or p.get("calibration"))
         merged["limits_overridden"] = bool(merged.get("limits_overridden") or p.get("limits_overridden"))
+        if p.get("metrics_sha256"):  # 各份用的指標表不同時標成 mixed，重算時一律證據不足
+            prev = merged.get("metrics_sha256")
+            merged["metrics_sha256"] = p["metrics_sha256"] if prev in (None, p["metrics_sha256"]) else "mixed"
+            merged["metrics_canonical"] = bool(merged.get("metrics_canonical", True)) and bool(p.get("metrics_canonical", True))
         for v in p.get("variants", ["host"]):
             if v not in merged["variants"]:
                 merged["variants"].append(v)
@@ -80,6 +86,11 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"- 主機：{host.get('hostname', '?')}（{host.get('system', '?')} {host.get('release', '?')}，"
             f"{host.get('cpu_count', '?')} 執行緒）",
             f"- commit：{(meta.get('commit') or {}).get('commit')}（dirty={ (meta.get('commit') or {}).get('dirty')}）"]
+    if meta.get("commit_changed"):
+        end = (meta.get("commit_end") or {})
+        out.append(f"- **量測期間 commit 變動**：起 `{str((meta.get('commit') or {}).get('commit'))[:12]}`"
+                   f"（dirty={(meta.get('commit') or {}).get('dirty')}）→ 訖 `{str(end.get('commit'))[:12]}`"
+                   f"（dirty={end.get('dirty')}）；受測執行檔雜湊另行核對，不受影響，但量測台程式碼曾改變")
     for side in ("base", "cand"):
         art = (meta.get("artifacts") or {}).get(side) or {}
         for name, rec in sorted(art.items()):

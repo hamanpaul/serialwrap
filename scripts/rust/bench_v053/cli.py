@@ -51,6 +51,7 @@ class Deps:
     stripper: Callable[[Path], int] | None = _UNSET  # None＝不量剝符號後大小
     sleep_fn: Callable[[float], None] = time.sleep
     pidns_ok: Callable[[], bool] | None = None
+    metrics_trusted: bool = False  # 只給測試：把 --metrics 的自訂表視為版本庫內那份
 
 
 def _split_pairs(items: list[str] | None) -> dict[str, str]:
@@ -71,7 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--stem", help="輸出檔名主幹")
         p.add_argument("--rounds", type=int, default=3, help="輪數（少於 3 輪一律證據不足）")
         p.add_argument("--quick", action="store_true", help="最短設定（只確認可用，通常達不到判定條件）")
-        p.add_argument("--long", action="store_true", help="idle 改為 25 分鐘連續量")
+        p.add_argument("--long", action="store_true", help="idle 改為 25 分鐘連續量（閒置列要有這份資料才能判定）")
+        p.add_argument("--only", metavar="SCENARIO[,SCENARIO]",
+                       help="只量這些 scenario（例如 idle_s8）；其餘列照實標「本次未量測」＝證據不足")
         p.add_argument("--pidns", choices=("both", "host", "only"), default="both",
                        help="閒置與掃描類是否另在空 PID namespace 量一次（預設 both）")
         p.add_argument("--load-limit", type=float, help="只允許用於校準（基準與候選 SHA-256 相同）")
@@ -141,6 +144,15 @@ def _size_raw(args: argparse.Namespace, specs: dict[str, judge.MetricSpec], stri
 
 def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None], err: Callable[[str], None]) -> int:
     specs = judge.load_specs(args.metrics)
+    if deps.metrics_trusted:
+        specs.canonical = True
+    if args.quick and args.long:
+        return _fail("--quick 與 --long 不能同時使用", RC_USAGE, err)
+    only = [x for x in (args.only or "").split(",") if x]
+    unknown = sorted(set(only) - {s.scenario for s in specs.values() if s.scenario})
+    if unknown:
+        return _fail(f"--only 含未知 scenario：{', '.join(unknown)}", RC_USAGE, err)
+    commit_start = identity.commit_info(REPO_ROOT)
     expected_base = identity.pinned(args.base_label)
     try:
         expected_base.update(_split_pairs(args.base_sha256))
@@ -182,7 +194,8 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
         runner = runner_ctx
 
     raw: dict[str, Any] = {"expect": [], "metrics": [], "variants": [], "calibration": calibration,
-                           "limits": asdict(limits), "limits_overridden": judge.is_relaxed(limits)}
+                           "limits": asdict(limits), "limits_overridden": judge.is_relaxed(limits),
+                           "metrics_sha256": specs.sha256, "metrics_canonical": specs.canonical}
     logs: list[dict[str, Any]] = []
     try:
         for sub in subs:
@@ -193,8 +206,12 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
                 _add_variant(raw, judge.VARIANT_HOST)
                 continue
             assert runner is not None
+            profile = (judge.PROFILE_QUICK if args.quick
+                       else judge.PROFILE_LONG if (args.long and sub == "idle") else judge.PROFILE_FULL)
             for scenario, ids in judge.scenarios_of(specs, sub).items():
                 raw["expect"] += ids
+                if only and scenario not in only:
+                    continue
                 for variant in variants_wanted:
                     ids_v = [i for i in ids if variant == judge.VARIANT_HOST or specs[i].pidns]
                     if variant == judge.VARIANT_PIDNS and not ids_v:
@@ -207,7 +224,10 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
                         quiet = lambda: schedule.wait_for_quiet(limits.load_max, args.wait_quiet,  # noqa: E731
                                                                 load_fn=deps.load_fn, sleep_fn=deps.sleep_fn)
                     entries, log = schedule.collect(scenario, ids_v, variant, args.rounds, runner,
-                                                    load_fn=deps.load_fn, before_round=quiet)
+                                                    load_fn=deps.load_fn, before_round=quiet,
+                                                    warmup=profile != judge.PROFILE_LONG)  # 25 分鐘不再多做整輪暖機
+                    for e in entries:
+                        e["profile"] = profile
                     raw["metrics"] += entries
                     logs.append(log)
         raw["expect"] = list(dict.fromkeys(raw["expect"]))
@@ -221,8 +241,10 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
         if bench_root is not None and not args.keep:
             shutil.rmtree(bench_root, ignore_errors=True)
 
+    commit_end = identity.commit_info(REPO_ROOT)
     raw["meta"] = {
-        "host": identity.host_info(), "commit": identity.commit_info(REPO_ROOT), "subcommands": subs,
+        "host": identity.host_info(), "commit": commit_start, "commit_end": commit_end,
+        "commit_changed": commit_start != commit_end, "subcommands": subs, "only": only,
         "artifacts": {"base": base_info, "cand": cand_info}, "params": params, "rounds": args.rounds,
         "pidns_requested": args.pidns, "pidns_available": pidns_ok, "collect_logs": logs,
         "base_label": args.base_label,

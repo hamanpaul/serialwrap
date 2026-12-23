@@ -34,8 +34,9 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 常用選項：
 
 - `--rounds N`：輪數，預設 3；少於 3 輪一律「證據不足」。
-- `--quick`：最短設定，只用來確認子命令可用，通常湊不齊判定條件。
-- `--long`：`idle` 改為 25 分鐘連續量（預設 60 秒）。
+- `--quick`：最短設定，只用來確認子命令可用。**quick 資料（例如 8 MiB 的 WAL 套在「64 MiB WAL」的列上）一律不得作產品判定**：非校準列判「證據不足」，`report` 重算也一樣。
+- `--long`：`idle` 改為 25 分鐘連續量（預設 60 秒）。計畫要求閒置要有一次連續量 25 分鐘，所以**閒置列只有 `--long` 的資料能判定**；60 秒資料的閒置列判「證據不足」（只作診斷，不輸出倍數）。`--long` 不再多做整輪暖機（worker 內仍有暖機秒數），也不影響其他子命令。
+- `--only SCENARIO[,SCENARIO]`：只量指定的 scenario（名稱見 `metrics.json` 的 `scenario` 欄，例如 `idle_s8`），其餘列照實標「本次未量測」＝證據不足；用於把 25 分鐘的閒置量測限縮在少數 scenario。
 - `--pidns {both,host,only}`：閒置與掃描類指標另在**空 PID namespace** 量一次（用 `unshare`）。做不到就不產生資料，該列判「證據不足」，不會退回有雜訊的主機環境冒充。
 - `--wait-quiet SEC`：每輪前最多等 SEC 秒讓 load 降下來；等不到就照實量，最後判 INVALID。
 - `--out DIR`：輸出目錄，預設在 `/tmp` 底下新建。**輸出含主機名稱，不得放進版本庫、也不得提交**。
@@ -49,6 +50,8 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 - **隔離**：`HOME`、`XDG_*` 與所有 `SERIALWRAP_*_DIR` 都指到 `/tmp/sw.*` 底下的沙箱，環境從空字典建起；服務管理指令換成一律失敗的替身。結束後以 `/proc/<pid>/exe` 與沙箱路徑掃殘留行程，有殘留就整次結果作廢。不會連到常駐 daemon，也不碰任何實體序列埠。主程序收到 SIGTERM、SIGINT 或 SIGHUP 時會先終止 worker 與拋棄式 daemon、刪掉沙箱，再以結束碼 130 離開，**不輸出報告**（不留下看似完整的半套資料）；worker 被 SIGKILL 時由殘留掃描補上。
 - **作廢規則（INVALID）**：任一項成立，該列標 INVALID 且**不輸出倍數**——主機 1 分鐘 load 超過 4、基準三輪差距超過 10%、兩版行程數差超過 10%。
 - **證據不足**：缺輪、輪數不足 3、任一輪出錯、中位數為 0 或非有限值、沒有 load 或行程數紀錄，一律判證據不足，同樣不輸出倍數。出錯的輪次不會被丟掉。
+- **量測設定檔**：每筆原始資料帶 `profile`（`quick`／`full`／`long`）。quick 與「非 `--long` 的閒置列」不得作產品判定（見上）。
+- **指標表**：判定只認版本庫內的 `scripts/rust/bench_v053/metrics.json`。用 `--metrics` 換別份表（例如調低擁有者目標）的資料，非校準列一律判「證據不足」；原始資料記錄的指標表雜湊與判定時不同也一樣。
 
 ## 判定欄位
 
@@ -77,7 +80,9 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 
 ## 輸出
 
-每次量測寫兩份：`<stem>.json` 與 `<stem>.md`。JSON 帶主機資訊、commit、兩版執行檔雜湊、每輪原始值、load 與行程數紀錄、放寬標記與作廢原因；Markdown 是同一份資料的判定表。
+每次量測寫兩份：`<stem>.json` 與 `<stem>.md`。JSON 帶主機資訊、commit、兩版執行檔雜湊、每輪原始值、load 與行程數紀錄、放寬標記、量測設定檔、指標表雜湊與作廢原因；Markdown 是同一份資料的判定表。
+
+commit 在開跑時與結束時各記一次（`meta.commit`、`meta.commit_end`）；兩者不同（例如量測途中提交了新程式碼）時，Markdown 會標出「量測期間 commit 變動」。受測執行檔的雜湊另外核對，不受影響。
 
 ```bash
 # 重新判定（以計畫限值）

@@ -617,12 +617,14 @@ def _report_rows(tmp_path):
 def test_cli_size_product_verdict_from_real_file_sizes(tmp_path):
     base = _bins(tmp_path, "base", b"x" * 999)   # serialwrapd = 1000 bytes
     cand = _bins(tmp_path, "cand", b"y" * 89)    # serialwrapd = 90 bytes → 11.1 倍
-    rc = cli.main(_measure_args(tmp_path, base, cand), cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
+    rc = cli.main(_measure_args(tmp_path, base, cand), cli.Deps(runner=_boom_runner, stripper=None, metrics_trusted=True),
+                  out=lambda m: None)
     assert rc == 0
     row = _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]
     assert row["verdict"] == judge.VERDICT_ACHIEVED and row["ratio"] == pytest.approx(1000 / 90)
     cand2 = _bins(tmp_path, "cand2", b"y" * 100)  # 101 bytes > 100
-    cli.main(_measure_args(tmp_path, base, cand2), cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
+    cli.main(_measure_args(tmp_path, base, cand2), cli.Deps(runner=_boom_runner, stripper=None, metrics_trusted=True),
+             out=lambda m: None)
     assert _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]["verdict"] == judge.VERDICT_MISSED
 
 
@@ -644,7 +646,8 @@ def test_cli_size_stripper_rows_and_missing_artifacts(tmp_path):
                             "threshold": {"kind": "publish", "value": None, "text": "僅公布"}})
     data["metrics"].append({**data["metrics"][0], "id": "size.win_daemon_bytes"})
     mf.write_text(json.dumps(data), encoding="utf-8")
-    cli.main(_measure_args(tmp_path, base, cand), cli.Deps(runner=_boom_runner, stripper=lambda p: p.stat().st_size // 2),
+    cli.main(_measure_args(tmp_path, base, cand),
+             cli.Deps(runner=_boom_runner, stripper=lambda p: p.stat().st_size // 2, metrics_trusted=True),
              out=lambda m: None)
     rows = _report_rows(tmp_path)
     assert rows[("size.linux_daemon_stripped_bytes", "host")]["ratio"] == pytest.approx(1000 / 90)
@@ -697,7 +700,8 @@ def _fake_runner(log=None, *, cand_factor=150.0, load=1.0, procs=600.0, mutate=N
 
 
 def _idle_argv(tmp_path, base, cand, *extra):
-    return _measure_args(tmp_path, base, cand, "--pidns", "host", *extra, sub="idle")
+    # 閒置列要有 25 分鐘連續量（--long）才能判定；假 runner 不真的等，所以測試可以直接用
+    return _measure_args(tmp_path, base, cand, "--pidns", "host", "--long", *extra, sub="idle")
 
 
 def _use_real_metrics(argv):
@@ -718,8 +722,8 @@ def test_cli_idle_with_stand_in_runner_end_to_end(tmp_path):
     scenarios = [c[2] for c in log if not c[4]]
     assert scenarios[:6] == ["idle_s0"] * 6  # 一個 scenario 做完 6 次（3 輪×2 側）再換下一個
     first = [c for c in log if c[2] == "idle_s0"]
-    assert [c[0] for c in first[:2]] == ["base", "cand"] and first[0][4] and first[1][4]  # 暖機
-    assert [c[0] for c in first[2:6]] == ["base", "cand", "cand", "base"]
+    assert not any(c[4] for c in first)  # --long：25 分鐘的量測不再多做整輪暖機
+    assert [c[0] for c in first] == ["base", "cand", "cand", "base", "base", "cand"]  # ABBA 交錯
 
 
 def test_cli_all_runs_every_scenario_and_covers_every_metric(tmp_path):
@@ -737,6 +741,132 @@ def test_cli_all_runs_every_scenario_and_covers_every_metric(tmp_path):
     win = [r for (i, _v), r in rows.items() if i.startswith("size.win_")]
     assert win and {r["verdict"] for r in win} == {judge.VERDICT_INSUFFICIENT}  # 沒給 Windows 產物就是證據不足
     assert all(r["ratio"] is None for r in win)
+
+
+def _wal_argv(tmp_path, base, cand, *extra):
+    return _use_real_metrics(_measure_args(tmp_path, base, cand, "--pidns", "host", *extra, sub="wal"))
+
+
+def test_quick_profile_data_never_yields_a_product_verdict(tmp_path):
+    """--quick 的 WAL 只有 8 MiB，卻要套在「64 MiB WAL」的列上：再快也不得判達標／未達。"""
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    assert cli.main(_wal_argv(tmp_path, base, cand, "--quick"), _deps(_fake_runner(cand_factor=500.0)),
+                    out=lambda m: None) == 0
+    rows = _report_rows(tmp_path).values()
+    assert {r["verdict"] for r in rows} == {judge.VERDICT_INSUFFICIENT}
+    assert all(r["ratio"] is None and any("最短設定" in x for x in r["reasons"]) for r in rows)
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert {m["profile"] for m in data["metrics"]} == {"quick"}
+    # 重新判定（report）同樣不採信：換成 plan 限值也一樣
+    assert cli.main(["report", str(tmp_path / "out" / "t.json"), "--plan-limits", "--out", str(tmp_path / "o2"),
+                     "--stem", "r"], out=lambda m: None) == 0
+    again = json.loads((tmp_path / "o2" / "r.json").read_text(encoding="utf-8"))["rows"]
+    assert {r["verdict"] for r in again} == {judge.VERDICT_INSUFFICIENT}
+
+
+def test_full_profile_wal_data_can_reach_a_verdict_and_quick_is_the_only_difference(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    assert cli.main(_wal_argv(tmp_path, base, cand), _deps(_fake_runner(cand_factor=500.0)), out=lambda m: None) == 0
+    assert {r["verdict"] for r in _report_rows(tmp_path).values()} == {judge.VERDICT_ACHIEVED}
+
+
+def test_quick_calibration_still_reports_bias_but_claims_no_product_verdict(tmp_path):
+    base = _bins(tmp_path, "base")
+    argv = _wal_argv(tmp_path, base, base, "--quick", "--load-limit", "30")
+    assert cli.main(argv, _deps(_fake_runner(cand_factor=1.0, load=12.0), load_fn=lambda: 12.0), out=lambda m: None) == 0
+    assert {r["verdict"] for r in _report_rows(tmp_path).values()} == {judge.VERDICT_CALIBRATION}
+
+
+def test_idle_rows_need_the_25_minute_run_before_any_product_verdict(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _use_real_metrics(_measure_args(tmp_path, base, cand, "--pidns", "host", sub="idle"))  # 60 秒設定
+    assert cli.main(argv, _deps(_fake_runner(cand_factor=500.0)), out=lambda m: None) == 0
+    rows = _report_rows(tmp_path).values()
+    assert {r["verdict"] for r in rows} == {judge.VERDICT_INSUFFICIENT}
+    assert all(r["ratio"] is None and any("25 分鐘" in x for x in r["reasons"]) for r in rows)
+    long_argv = _use_real_metrics(_measure_args(tmp_path, base, cand, "--pidns", "host", "--long", sub="idle"))
+    log = []
+    assert cli.main(long_argv, _deps(_fake_runner(log, cand_factor=500.0)), out=lambda m: None) == 0
+    assert {r["verdict"] for r in _report_rows(tmp_path).values()} == {judge.VERDICT_ACHIEVED}
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert data["meta"]["params"]["idle_duration"] == cli.LONG_IDLE_S == 1500
+    assert not any(c[4] for c in log), "25 分鐘的量測不再多做整輪暖機（worker 內仍有暖機秒數）"
+
+
+def test_long_flag_only_lengthens_idle_and_does_not_upgrade_other_subcommands(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _wal_argv(tmp_path, base, cand, "--long")
+    assert cli.main(argv, _deps(_fake_runner(cand_factor=500.0)), out=lambda m: None) == 0
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert {m["profile"] for m in data["metrics"]} == {"full"}
+
+
+def test_quick_and_long_together_are_refused(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    errs = []
+    argv = _use_real_metrics(_measure_args(tmp_path, base, cand, "--quick", "--long", sub="idle"))
+    assert cli.main(argv, _deps(_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_USAGE and errs
+
+
+def test_custom_metrics_table_cannot_produce_a_product_verdict(tmp_path):
+    base = _bins(tmp_path, "base", b"x" * 999)
+    cand = _bins(tmp_path, "cand", b"y" * 500)  # 只有 2 倍；自訂表把擁有者目標調成 1 倍、門檻放寬
+    _metrics_file(tmp_path, thr=10_000)
+    data = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
+    data["metrics"][0]["owner_target"] = 1
+    (tmp_path / "metrics.json").write_text(json.dumps(data), encoding="utf-8")
+    assert cli.main(_measure_args(tmp_path, base, cand), cli.Deps(runner=_boom_runner, stripper=None),
+                    out=lambda m: None) == 0
+    row = _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]
+    assert row["verdict"] == judge.VERDICT_INSUFFICIENT and row["ratio"] is None
+    assert any("指標表" in x for x in row["reasons"])
+    raw = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert raw["metrics_canonical"] is False and len(raw["metrics_sha256"]) == 64
+    # 校準不產生產品判定，所以自訂表不影響
+    assert judge.load_specs().canonical is True
+
+
+def test_metrics_table_hash_mismatch_between_data_and_judge_is_insufficient():
+    raw = _raw([1440.0] * 3, [14.0] * 3, metrics_sha256="0" * 64)
+    raw["metrics"][0]["profile"] = "long"
+    rows = judge.rejudge(raw, SPECS)
+    assert rows[0].verdict == judge.VERDICT_INSUFFICIENT and any("指標表" in x for x in rows[0].reasons)
+    raw["metrics_sha256"] = SPECS.sha256
+    assert judge.rejudge(raw, SPECS)[0].verdict == judge.VERDICT_ACHIEVED
+
+
+def test_only_limits_the_scenarios_and_reports_the_rest_as_not_measured(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    log = []
+    argv = _use_real_metrics(_measure_args(tmp_path, base, cand, "--pidns", "host", "--long", "--only", "idle_s8,idle_s1",
+                                           sub="idle"))
+    assert cli.main(argv, _deps(_fake_runner(log, cand_factor=500.0)), out=lambda m: None) == 0
+    assert {c[2] for c in log} == {"idle_s8", "idle_s1"}
+    rows = _report_rows(tmp_path)
+    assert rows[("idle.cpu_ms_60s.s8", "host")]["verdict"] == judge.VERDICT_ACHIEVED
+    skipped = rows[("idle.cpu_ms_60s.s0", "host")]
+    assert skipped["verdict"] == judge.VERDICT_INSUFFICIENT and any("未量測" in x for x in skipped["reasons"])
+    errs = []
+    bad = _use_real_metrics(_measure_args(tmp_path, base, cand, "--only", "idle_s99", sub="idle"))
+    assert cli.main(bad, _deps(_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_USAGE and errs
+
+
+def test_commit_is_recorded_at_start_and_end_and_a_change_is_flagged(tmp_path, monkeypatch):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    calls = []
+
+    def fake_commit(_root):
+        calls.append(1)
+        return {"commit": "a" * 40 if len(calls) == 1 else "b" * 40, "dirty": len(calls) == 1}
+
+    monkeypatch.setattr(cli.identity, "commit_info", fake_commit)
+    assert cli.main(_wal_argv(tmp_path, base, cand), _deps(_fake_runner()), out=lambda m: None) == 0
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    meta = data["meta"]
+    assert meta["commit"]["commit"] == "a" * 40 and meta["commit_end"]["commit"] == "b" * 40
+    assert meta["commit_changed"] is True
+    md = (tmp_path / "out" / "t.md").read_text(encoding="utf-8")
+    assert "量測期間 commit 變動" in md and "a" * 12 in md and "b" * 12 in md
 
 
 def test_cli_two_rounds_yield_insufficient_evidence(tmp_path):
