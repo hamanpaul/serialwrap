@@ -122,3 +122,10 @@ fn false_positive_bound_is_within_the_ruling() {
         "每筆 8 位元組"
     );
 }
+
+#[test]
+fn max_name_len_is_the_longest_tsv_name() {
+    // `unicode_name` 先以長度預檢拒絕；上限必須恰為表內最長名稱，否則合法名稱會被誤拒。
+    let longest = tsv_rows().iter().map(|(name, _)| name.len()).max().unwrap();
+    assert_eq!(MAX_NAME_LEN, longest);
+}

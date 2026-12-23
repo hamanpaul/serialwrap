@@ -334,3 +334,24 @@ fn pyre_still_expands_python_unicode_classes() {
         assert_eq!(py_search(pattern, hay), *expected, "{pattern:?} 於 {hay:?}");
     }
 }
+
+#[test]
+fn explicit_timestamp_rejects_non_ascii_digits_like_pyyaml() {
+    // PyYAML SafeConstructor 的 timestamp regex 只認 `[0-9]`；非 ASCII 數字讓 match 為 None，
+    // `None.groupdict()` 拋 AttributeError（daemon 依 "invalid timestamp format" 對應）。CPython 3.12.3＋PyYAML 實測。
+    for text in [
+        "!!timestamp ٢٠٢٤-01-01",
+        "!!timestamp 2024-01-0١",
+        "!!timestamp 2024-01-01 1٢:00:00",
+    ] {
+        let err = sw_proto::yaml11::safe_load(text).expect_err(text);
+        assert!(
+            err.message.contains("invalid timestamp format"),
+            "{text:?} → {:?}",
+            err.message
+        );
+    }
+    // 隱式解析本來就只認 ASCII 數字：維持字串。
+    let plain = sw_proto::yaml11::safe_load("٢٠٢٤-01-01").unwrap();
+    assert_eq!(sw_proto::yaml11::py_str_of(&plain), "٢٠٢٤-01-01");
+}

@@ -14,7 +14,7 @@ contracts/golden/profiles_fixtures/** -text
 crates/*/tests/golden/** text eol=lf
 # Rust 與 Python 共用的 com0com 摘要 fixture 以位元組計算，Windows checkout 固定 LF。
 crates/sw-cli/tests/fixtures/com0com-component/** text eol=lf
-# Rust 以原始位元組內嵌名稱表與安裝資產；CRLF 會破壞十六進位解析及 stdout 換行契約
+# 名稱表 .tsv 是 `\N{名稱}` 查表的產生來源與測試對照（v053 起不再內嵌）；安裝資產以原始位元組內嵌。CRLF 會破壞十六進位解析及 stdout 換行契約
 crates/sw-proto/src/pyre/unicode_names.tsv text eol=lf
 sw_core/assets/** text eol=lf
 # 位元組雜湊驗證用的舊版 profiles fixture，跨平台檢出必須維持 LF。
