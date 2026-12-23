@@ -12,15 +12,16 @@
 # 改動本檔：須有擁有者裁決（decision_ref 點名）、前進 approved_revision、經非實作者審閱，並同步更新
 # tests/test_stage3_ab_contract_scope.py 與 tests/fakes_disposition.py 釘住的非 FULL 列（DP-3）。
 #
-# 本版（approved_revision 3）依裁決寫入全部非 FULL 列：FULL 216、NA_BOTH 34、NA_A 18、VERDICT_ONLY 10、EXTERNAL 2。
+# 本版（approved_revision 4）依裁決寫入全部非 FULL 列：FULL 216、NA_BOTH 34、NA_A 18、VERDICT_ONLY 10、EXTERNAL 2。
 # 依據：rulings/s3.md 的 OD-113、OD-123～OD-125、2026-12-01 T5B 第 10 項、2026-12-11／12-12 的具名清單與 2026-12-19
 # 第二批各項，以及 owner-decisions-2026-10-15.md 的 OD-30 第 (2) 項、OD-31、OD-32、OD-40。
 # 暫記列（reason 寫明「暫記」與定案條件）：OD-123 逐案 10 列與 l15-wal-interference 的 Windows 列。
 # approved_revision 3：s24-upd-guards 的前提 ID-6（只核對受測 daemon、不攔輔助 daemon）已交付，依 OD-124 由 NA_A 改為
 # VERDICT_ONLY；其他列不變。
+# approved_revision 4：s24-xfer-no-retry-side-effect 兩列登記 daemonless（擁有者 2026-12-23 裁決），處置與其他列不變。
 # a02_extra_nodes（DP-11；rulings/s3.md 2026-12-19 第二批 Q6，2026-12-22 編排者裁定在本版補登）：coverage_map 對
 # 同一案多登記的 pytest 節點（展開成 L1 鎖的 nodeid，含各參數）。同一候選、同一平台的 L1 結果中逐節點 PASS 才算覆蓋。
-approved_revision: 3
+approved_revision: 4
 rows:
   # ---- S3-L15-RELEASE-AB-LINUX linux
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: bc02-deferred-context-switch-clear, disposition: FULL}
@@ -237,7 +238,13 @@ rows:
     provider: "同出口兩側"
     decision_ref: "rulings/s3.md「2026-12-11：5B-2 實測後的四項擁有者裁決」第 4 項；自 ab_normalization.yaml approved_revision 5 的 l15_case_scope 遷移"
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-echo-stall, disposition: FULL}
-  - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-no-retry-side-effect, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-LINUX
+    platform: linux
+    case_id: s24-xfer-no-retry-side-effect
+    disposition: FULL
+    daemonless: true
+    reason: "本案驗 CLI 的 --retries 不重試有副作用的方法，連的是測試行程內的替身 daemon，全程不啟動受測 daemon，沒有身分列可記"
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-23）：daemonless 登記與實機破壞性操作授權」第 1 項"
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-pull-roundtrip, disposition: FULL}
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: s24-xfer-push-roundtrip, disposition: FULL}
   - exit: S3-L15-RELEASE-AB-LINUX
@@ -398,7 +405,13 @@ rows:
     alt_coverage: {kind: "same_row_b_side", ref: "同列 B 側 cargo 結果"}
     provider: "5B-4 adapter（rust-l1／windows-native）"
     decision_ref: "rulings/s3.md「擁有者裁決（2026-12-01）：T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」第 1 項（cargo 類 5 案只當 B 側證據）"
-  - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: s24-xfer-no-retry-side-effect, disposition: FULL}
+  - exit: S3-L15-RELEASE-AB-WINDOWS
+    platform: windows
+    case_id: s24-xfer-no-retry-side-effect
+    disposition: FULL
+    daemonless: true
+    reason: "本案驗 CLI 的 --retries 不重試有副作用的方法，連的是測試行程內的替身 daemon，全程不啟動受測 daemon，沒有身分列可記"
+    decision_ref: "rulings/s3.md「擁有者裁決（2026-12-23）：daemonless 登記與實機破壞性操作授權」第 1 項"
   - {exit: S3-L15-RELEASE-AB-WINDOWS, platform: windows, case_id: sc13-lease-expiry-tick, disposition: FULL}
   - exit: S3-L15-RELEASE-AB-WINDOWS
     platform: windows

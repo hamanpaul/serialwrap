@@ -159,7 +159,7 @@ def _disposition() -> Any:
 
 
 def _load_table(mod: Any, path: Path, lock: Mapping[str, Any] | None = None) -> Any:
-    return mod.load_disposition(path, lock=fd.load_lock() if lock is None else lock)
+    return mod.load_disposition(path, lock=fd.load_lock() if lock is None else lock, case_runners=fd.case_runners())
 
 
 def _write_doc(tmp_path: Path, doc: Mapping[str, Any], name: str) -> Path:
@@ -330,7 +330,7 @@ def test_disposition_change_requires_revision_advance(tmp_path):
     mod.check_revision_advance(previous, fd.dump(fd.document(changed, approved_revision=2)))
 
     table = _load_table(mod, fd.CONTRACT_PATH, lock)
-    assert table.approved_revision == 3
+    assert table.approved_revision == 4
     actual = {key: fd.code_of(row) for key, row in table.rows.items() if fd.code_of(row) != fd.FULL}
     assert actual == _PINNED_NON_FULL
 
@@ -790,7 +790,7 @@ def test_disposition_upd_guards_flipped_to_verdict_only():
     assert row.location == "EL-2"
     assert dict(row.artifact_under_test) == {"daemon": "release", "cli": "source_commit_build"}
     assert "OD-124" in row.decision_ref and "暫記" not in row.reason
-    assert table.approved_revision == 3
+    assert table.approved_revision == 4
     assert dict(collections.Counter(fd.code_of(item) for item in table.rows.values())) == {
         fd.FULL: 216, fd.NA_BOTH: 34, fd.NA_A: 18, fd.VERDICT_ONLY: 10, fd.EXTERNAL: 2}
 
@@ -1290,24 +1290,37 @@ def test_daemonless_rejected_outside_contract_blackbox():
     assert _parse_daemonless(_daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS)), runners=runners)
 
 
-def test_official_disposition_unchanged_by_daemonless_support():
-    """N-03 守門：正式處置表的載入結果與 ``approved_revision`` 不因支援 ``daemonless`` 而改變。
+# 擁有者 2026-12-23 裁決登記的 daemonless 列；手寫，不由契約檔推導。
+_OFFICIAL_DAEMONLESS = {
+    ("S3-L15-RELEASE-AB-LINUX", "linux", "s24-xfer-no-retry-side-effect"),
+    ("S3-L15-RELEASE-AB-WINDOWS", "windows", "s24-xfer-no-retry-side-effect"),
+}
 
-    - 正式表（approved_revision 3）沒有任何列登記 ``daemonless``：登記由編排者依擁有者裁決另行處理，不屬本項；
-    - 沒有 ``daemonless`` 時載入不需要 runner 對應（``case_runners`` 省略即可），所以既有呼叫端不受影響；
+
+def test_official_disposition_registers_only_ruled_daemonless_rows():
+    """N-03 守門：正式處置表的 ``daemonless`` 列恰為擁有者裁決的兩列，處置仍是完整比較。
+
+    - 多登記或少登記任何一列都失敗：這個標記會免除「必須有身分列」，不得隨案自行增加；
+    - 沒有帶 runner 對應（``case_runners``）時拒收整個檔（fail closed）；
     - 各列處置碼與原始 YAML 逐列相等。
     """
     mod = _disposition()
     lock = fd.load_lock()
     raw = DISPOSITION_PATH.read_bytes()
     document = yaml.safe_load(raw)
-    table = mod.load_disposition(DISPOSITION_PATH, lock=lock)
-    assert table.approved_revision == document["approved_revision"] == 3
-    assert not any("daemonless" in row for row in document["rows"]), "正式表登記 daemonless 屬編排者的後續處置"
-    assert all(row.daemonless is False for row in table.rows.values())
+    with pytest.raises(mod.DispositionError) as excinfo:
+        mod.load_disposition(DISPOSITION_PATH, lock=lock)
+    assert "case_runners" in str(excinfo.value)
+    table = mod.load_disposition(DISPOSITION_PATH, lock=lock, case_runners=_runners())
+    assert table.approved_revision == document["approved_revision"] == 4
+    assert {key for key, row in table.rows.items() if row.daemonless} == _OFFICIAL_DAEMONLESS
+    assert {(row["exit"], row["platform"], row["case_id"]) for row in document["rows"] if "daemonless" in row} == (
+        _OFFICIAL_DAEMONLESS)
+    for key in _OFFICIAL_DAEMONLESS:
+        row = table.rows[key]
+        assert fd.code_of(row) == fd.FULL and row.reason and "2026-12-23" in row.decision_ref
     assert {key: row.disposition for key, row in table.rows.items()} == {
         (row["exit"], row["platform"], row["case_id"]): row["disposition"] for row in document["rows"]}
-    # 帶 runner 對應載入（adapter 的路徑）結果相同。
     with_runners = mod.parse_disposition(raw, lock=lock, case_runners=_runners())
     assert dict(with_runners.rows) == dict(table.rows) and with_runners.sha256 == table.sha256
 
