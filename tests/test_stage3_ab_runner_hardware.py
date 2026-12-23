@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import contextlib
 import dataclasses
@@ -39,12 +40,19 @@ import fakes_hardware as fh
 import fakes_suites as fs
 import fakes_suites_l23 as f23
 import stage3_fakes as fakes
-from tools.stage3 import ab_manifest, ab_runner, dut_state, release_check, side_daemon, suites
+from tools.stage3 import ab_manifest, ab_runner, dut_state, release_check, side_daemon, side_resources, suites
 
 pytestmark = [pytest.mark.posix_only]
 
 # 參數 id 與說明含 "tmux" 字樣；本檔只用替身，從不啟動 tmux。
 RESOURCE_AUDIT_WAIVERS = {"interactive_desktop": "tmux 只出現在參數 id 與替身回應，從不啟動 tmux"}
+
+
+@pytest.fixture(autouse=True)
+def _yaml_parse_cache() -> Iterator[None]:
+    """相同內容的 YAML 只解析一次（純測試加速，語意見 ``fakes_suites.yaml_parse_cache``）。"""
+    with fs.yaml_parse_cache():
+        yield
 
 
 @pytest.fixture
@@ -1096,3 +1104,310 @@ def test_leftover_resources_block_next_side(make_rig, cell: str) -> None:
     for label in "AB":
         assert not control.run_dir(label).exists()
         assert not fh.side_row(control_report, label)["resources"].get("run_dir_retained")
+
+
+# ---------------------------------------------------------------- 實作段補的回歸：硬體收尾段
+
+
+# 硬體層收尾段的順序（設計 §2.1 第 9 列）；手寫固定，不由產品碼推導。
+_HARDWARE_STAGES = [
+    "stage_match_paths", "hw_capture", "hw_deactivate", "hw_deactivate_result", "stage_verify", "hw_release_result",
+    "hw_resources", "hw_resources_result", "hw_cleanup", "stage_cleanup_result",
+]
+# 硬體層才會執行的函式：守門、bench 鎖、起停、清點。``test_interrupt_at_every_hardware_line`` 對它們逐行注入。
+_HARDWARE_FUNCTIONS = {
+    "prepare_bench", "acquire_bench_lock", "release_bench_lock", "call_bench_lock_release", "bench_lock_pending",
+    "side_start_ticks", "activate_daemon", "side_listener", "hardware_stages", "may_enter", "hw_capture",
+    "capture_snapshot", "hw_deactivate", "watched_run", "watched_sleep", "deactivate_daemon", "hw_deactivate_result",
+    "hw_release_result", "hw_resources", "survey_resources", "hw_resources_result", "hw_cleanup", "retain_run_dir",
+}
+
+
+def _runner_function(name: str) -> ast.FunctionDef:
+    tree = ast.parse(Path(ab_runner.__file__).read_text(encoding="utf-8"))
+    found = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name]
+    assert len(found) == 1, (name, len(found))
+    return found[0]
+
+
+@pytest.mark.memory_only
+def test_hardware_finish_stages_are_listed() -> None:
+    """硬體收尾段的順序與本檔的清單一致，而且每個 ``hw_`` 段都在逐行中斷測試的範圍內。
+
+    ``test_stage3_ab_runner.py`` 的段落稽核只收 L1.5 的 ``stage_`` 段；硬體段由這裡與逐行中斷測試把關。
+    """
+    function = _runner_function("hardware_stages")
+    returned = [node for node in function.body if isinstance(node, ast.Return)]
+    assert len(returned) == 1 and isinstance(returned[0].value, ast.List)
+    stages = [item.elts[0].id for item in returned[0].value.elts if isinstance(item, ast.Tuple)]
+    assert stages == _HARDWARE_STAGES
+    assert len([item for item in returned[0].value.elts if isinstance(item, ast.Starred)]) == 2     # 兩組樹核對
+    nested = {node.name for node in ast.walk(function) if isinstance(node, ast.FunctionDef)}
+    skipped = {name for name in nested if name.startswith("abandon_")}        # 只有連續三次中斷才會走到（已知限制）
+    assert nested - skipped <= _HARDWARE_FUNCTIONS, nested - skipped - _HARDWARE_FUNCTIONS
+
+
+class _LineTrace:
+    """記錄產品碼指定函式經過的行；給了 ``target`` 就在第一次走到那一行時送一個 ``KeyboardInterrupt``。"""
+
+    def __init__(self, names: set[str], target: tuple[str, int] | None = None) -> None:
+        self.names, self.target = names, target
+        self.lines: list[tuple[str, int]] = []
+        self.raised: KeyboardInterrupt | None = None
+
+    def _global(self, frame: Any, event: str, _arg: Any) -> Any:
+        code = frame.f_code
+        return self._local if code.co_filename == ab_runner.__file__ and code.co_name in self.names else None
+
+    def _local(self, frame: Any, event: str, _arg: Any) -> Any:
+        if event == "line" and self.raised is None:
+            key = (frame.f_code.co_name, frame.f_lineno)
+            if key not in self.lines:
+                self.lines.append(key)
+            if key == self.target:
+                self.raised = KeyboardInterrupt(f"injected at {key}")
+                raise self.raised
+        return self._local
+
+    def run(self, function: Callable[[], Any]) -> None:
+        previous = sys.gettrace()
+        sys.settrace(self._global)
+        try:
+            function()
+        finally:
+            sys.settrace(previous)
+
+
+def _leave_process(rig: fh.Rig) -> None:
+    """A 側結束引擎後留下一個帶本側標記的行程。"""
+    def leave(env: Any, record: Any) -> None:
+        if env.get("SW_STAGE3_SIDE") == "A" and not (rig.resource_proc / str(fh.RESIDUE_PID)).exists():
+            rig.add_resource_process(env["SW_STAGE3_RESOURCE_TAG"])
+
+    rig.hooks["engine_done"] = leave
+
+
+@pytest.mark.memory_only
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="逐行注入需要 CPython 的 sys.settrace")
+@pytest.mark.parametrize("scenario", ["clean", "left"], ids=["clean", "left"])
+def test_interrupt_at_every_hardware_line(make_rig, scenario: str) -> None:
+    """硬體層函式的每一行各送一個中斷：daemon、bench 鎖與報告都有交代，不會起下一側，也不會判 PASS。"""
+    def build() -> fh.Rig:
+        rig = make_rig()
+        if scenario == "left":
+            _leave_process(rig)
+        return rig
+
+    control = _LineTrace(_HARDWARE_FUNCTIONS)
+    rig = build()
+    control.run(rig.run)
+    rig.clean()
+    names = {name for name, _line in control.lines}
+    # 等監聽者的 sleep 只有判定表第 6 列會走到（D-21 ``activate-calling`` 涵蓋）；保留目錄只有有殘留時才走到。
+    unreached = {"watched_sleep"} | ({"retain_run_dir"} if scenario == "clean" else set())
+    assert names == _HARDWARE_FUNCTIONS - unreached, (names, _HARDWARE_FUNCTIONS - unreached)
+    targets = control.lines
+    if scenario == "left":
+        targets = [key for key in targets if key[0] in {"hw_cleanup", "retain_run_dir", "hw_resources_result"}]
+
+    lock_exit = {"release_bench_lock", "call_bench_lock_release", "bench_lock_pending"}
+    for target in targets:
+        rig = build()
+        trace = _LineTrace(_HARDWARE_FUNCTIONS, target)
+        with pytest.raises(KeyboardInterrupt) as raised:
+            trace.run(rig.run)
+        assert raised.value is trace.raised, target
+        rig.clean()
+        report = rig.report()
+        where = f"{target} {_trace(report)}"
+        assert report["verdict"] in {"ABORTED", "INFRA_ERROR"}, where
+        # bench 鎖：拿到過就一定放開
+        assert not rig.lock_held(), where
+        if (report["bench_lock"] or {}).get("acquired_at"):
+            assert report["bench_lock"]["released_at"], where
+        # 本側 daemon：起過就停掉，而且只送 1～2 次 stop
+        assert not rig.daemon.alive, where
+        assert ("B", 1) not in rig.instances or target[0] in lock_exit, where
+        if rig.count("start") == 0:
+            assert rig.count("stop") == 0, where
+        elif target[0] not in lock_exit:
+            assert 1 <= rig.count("stop") <= 2, where
+        if ("A", 1) not in rig.instances:
+            continue
+        row = fh.side_row(report, "A")
+        assert row["deactivation"] is not None and row["resources"] is not None, where
+        # RUN_DIR：報告怎麼寫，實際就是怎樣
+        assert rig.run_dir("A").is_dir() is row["resources"]["run_dir_retained"], where
+        if row["activation"]["outcome"] == side_daemon.NOT_ENTERED:
+            assert row["release"] is None and rig.count("start") == 0, where
+        elif report["verdict"] == "ABORTED":
+            assert row["release"]["released"] is True and row["deactivation"]["problems"] == [], where
+        else:
+            assert report["reason_code"] == "HARNESS_RELEASE_UNCONFIRMED", where
+            # 說得出是哪一項沒確認：停止、清點，或釋放驗證（快照、驗證被打斷就不能算已釋放）
+            assert row["deactivation"]["problems"] or row["resources"]["problems"] \
+                or row["release"]["released"] is False, where
+
+
+@pytest.mark.memory_only
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="逐行注入需要 CPython 的 sys.settrace")
+@pytest.mark.parametrize("stage", [name for name in _HARDWARE_STAGES if name.startswith("hw_")])
+def test_two_interrupts_in_one_hardware_stage(make_rig, stage: str) -> None:
+    """同一收尾段連續被打斷兩次（故障模型上限）：該段仍會做完，結果與沒被打斷相同。"""
+    rig = make_rig()
+    fired: list[KeyboardInterrupt] = []
+
+    def trace(frame: Any, event: str, _arg: Any) -> Any:
+        code = frame.f_code
+        return local if code.co_filename == ab_runner.__file__ and code.co_name == stage else None
+
+    def local(frame: Any, event: str, _arg: Any) -> Any:
+        if event == "line" and len(fired) < 2:
+            fired.append(KeyboardInterrupt(f"{stage} {len(fired)}"))
+            raise fired[-1]
+        return local
+
+    real = ab_runner._record_interrupt
+
+    def rearm(*args: Any, **kwargs: Any) -> Any:
+        result = real(*args, **kwargs)
+        if len(fired) < 2:
+            sys.settrace(trace)                          # 追蹤函式拋例外之後，直譯器會關掉追蹤
+        return result
+
+    previous = sys.gettrace()
+    rig.monkeypatch.setattr(ab_runner, "_record_interrupt", rearm)
+    sys.settrace(trace)
+    try:
+        with pytest.raises(KeyboardInterrupt) as raised:
+            rig.run()
+    finally:
+        sys.settrace(previous)
+    rig.clean()
+
+    assert len(fired) == 2 and raised.value is fired[0]
+    report = rig.report()
+    _verdict(report, "ABORTED", "HARNESS_ABORTED")
+    row = fh.side_row(report, "A")
+    assert (rig.count("start"), rig.count("stop"), rig.count("survey")) == (1, 1, 1), rig.log
+    assert row["release"]["released"] is True and row["deactivation"]["row"] == 2
+    assert row["resources"]["problems"] == [] and not rig.run_dir("A").exists()
+    assert not rig.lock_held()
+
+
+@pytest.mark.memory_only
+def test_interrupt_after_stop_returned_before_saved(make_rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """裁決第 4 項的另一個窗口：stop 已完成、``deactivate`` 的結果還沒存下就中斷 → 仍記釋放未確認。
+
+    重做時已經沒有人監聽，不能因此當成 daemon 自己結束，也不能當成乾淨。
+    """
+    rig = make_rig()
+    real = side_daemon.deactivate
+    calls: list[Any] = []
+
+    def deactivate(*args: Any, **kwargs: Any) -> Any:
+        calls.append(real(*args, **kwargs))
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return calls[-1]
+
+    monkeypatch.setattr(side_daemon, "deactivate", deactivate)
+
+    report = _run_interrupted(rig)
+
+    assert [ended.row for ended in calls] == [2, 4] and rig.count("stop") == 1
+    _verdict(report, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    _infra(report, "side.deactivate_result", reason="HARNESS_RELEASE_UNCONFIRMED", side="A")
+    row = fh.side_row(report, "A")
+    assert any(_STOP_INTERRUPTED.search(text) for text in row["deactivation"]["problems"]), row["deactivation"]
+    assert row["resources"]["run_dir_retained"] is True and rig.run_dir("A").is_dir()
+    assert ("B", 1) not in rig.instances and not rig.lock_held()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("target", ["deactivate", "survey"], ids=["deactivate", "survey"])
+def test_finish_helper_failure_is_not_clean(make_rig, monkeypatch: pytest.MonkeyPatch, target: str) -> None:
+    """停止或清點本身出錯：查不清楚就不算通過；不重試、保留 RUN_DIR、沒有下一側，例外文字不進報告。"""
+    rig = make_rig()
+    calls: list[int] = []
+
+    def explode(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        raise RuntimeError("secret-detail")
+
+    monkeypatch.setattr(side_daemon if target == "deactivate" else side_resources, target, explode)
+
+    report = rig.run_report()
+
+    assert calls == [1]
+    _verdict(report, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    row = fh.side_row(report, "A")
+    if target == "deactivate":
+        _infra(report, "side.deactivate_result", reason="HARNESS_RELEASE_UNCONFIRMED", side="A")
+        assert row["deactivation"]["row"] is None
+        assert row["deactivation"]["problems"] == ["deactivate result unavailable: RuntimeError"]
+    else:
+        _infra(report, "side.resources_result", reason="HARNESS_RELEASE_UNCONFIRMED", side="A")
+        assert row["resources"]["problems"] == ["side resource scan unavailable (survey)"]
+    assert row["resources"]["run_dir_retained"] is True and rig.run_dir("A").is_dir()
+    assert ("B", 1) not in rig.instances and not rig.lock_held()
+    assert "secret-detail" not in json.dumps(report, ensure_ascii=False)
+
+
+@pytest.mark.memory_only
+def test_refused_guard_never_opens_the_device(make_rig) -> None:
+    """守門沒過就沒有取得保護：不做停止前快照與釋放驗證（後者會實際開啟裝置），報告也不宣稱已釋放。"""
+    rig = make_rig()
+    rig.add_guard_process(4321, ["/usr/bin/python3", "/usr/local/bin/testpilot", "run", "other"], "python3")
+
+    report = rig.run_report()
+
+    _infra(report, "side.bench_guard", side="A")
+    assert not [call for call in rig.probe.calls if call[0] == "exclusive"], rig.probe.calls
+    for point in ("side.snapshot", "side.verify_released", "side.release_result"):
+        assert fh.events(report, point) == [], point
+    row = fh.side_row(report, "A")
+    assert row["release"] is None and row["activation"] == {"outcome": side_daemon.NOT_ENTERED, "ownership": None}
+    assert "release not verified: the side daemon was never started" in row["notes"]
+    assert (row["deactivation"]["row"], row["deactivation"]["problems"]) == (1, [])
+    assert row["resources"]["problems"] == [] and not rig.run_dir("A").exists()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("label", ["A", "B"], ids=["A", "B"])
+def test_unknown_side_start_time_refused(make_rig, monkeypatch: pytest.MonkeyPatch, label: str) -> None:
+    """裁決第 3 項的前提：取不到本側開始時間就證明不了監聽者是本側的，所以不建實例、不起 daemon。"""
+    rig = make_rig()
+    real = release_check.boot_ticks_now
+    skip = {"A": 1, "B": 2}[label]                       # 第一次是整場的，之後每側一次
+    calls: list[int] = []
+
+    def boot_ticks() -> int | None:
+        calls.append(1)
+        return None if len(calls) > skip else real()
+
+    monkeypatch.setattr(release_check, "boot_ticks_now", boot_ticks)
+
+    report = rig.run_report()
+
+    _verdict(report, "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED")
+    _infra(report, "side.boot_ticks", reason="HARNESS_RELEASE_UNCONFIRMED", side=label)
+    started = [] if label == "A" else ["A"]
+    assert [side for side in "AB" if (side, 1) in rig.instances] == started
+    assert [side for side in "AB" if rig.count("start", side)] == started
+    assert not rig.daemon.alive and not rig.lock_held()
+
+
+@pytest.mark.memory_only
+def test_listener_checks_use_the_declared_side(make_rig) -> None:
+    """AC-2：監聽者核對拿到的是**這一側**的 bundle manifest 與目錄；給錯側，分類器會把本側當成別人。"""
+    rig = make_rig()
+    _verdict(rig.run_report(), "PASS")
+
+    sides = {side.label: side for side in rig.m.sides}
+    assert {call["side"] for call in rig.listener_calls} == {"A", "B"}
+    for call in rig.listener_calls:
+        side = sides[call["side"]]
+        assert call["manifest"] == side.manifest_doc and call["bundle_root"] == str(side.bundle_dir)
+        assert call["manifest"]["components"]["daemon"]["implementation"] == (
+            "python" if call["side"] == "A" else "rust")
