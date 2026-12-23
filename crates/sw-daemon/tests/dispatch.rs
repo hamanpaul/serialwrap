@@ -4371,6 +4371,9 @@ fn issue281_by_id_alias_is_live_and_survives_pin_template_restart() {
     wait_until("重啟後動態 COM0 session", || {
         restarted.session("COM0").is_some()
     });
+    // 重啟後要送 command.submit，契約上只有 READY 接受 agent 命令：session 存在不等於已登入完成，
+    // 先等 READY 這個明確狀態，否則 ATTACHING 時送出的 submit 會被拒絕。
+    restarted.wait_state("COM0", "READY");
     let listed = restarted.call("session.list", "{}");
     let session = i281_session_from_list(&listed, "a-current-by-id");
     let after_state =

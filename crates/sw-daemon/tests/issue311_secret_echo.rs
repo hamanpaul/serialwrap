@@ -304,6 +304,43 @@ fn event_rig() -> EventRig {
     EventRig { engine, _dir: dir }
 }
 
+// issue 353 第 2 項：fake DUT 扣住 secret 回顯的位置。
+//
+// 舊寫法在 secret 行的 `on_tx_match` 回覆閉包裡等測試放行；該閉包在 fake OS 提交步驟內同步執行，而 OS 提交全程持有
+// session 的 TX Fence 鎖。扣住期間 actor 只要碰到 Fence 就卡住，測試若同時在等 actor 回覆（例如 `session.log_start`）
+// 就互等到閉包的 30 秒上限。正式序列埠以 O_NONBLOCK 開啟，OS 提交不會在 Fence 鎖內阻塞，所以這是測試替身的問題。
+//
+// 改法：在 secret 前一筆寫入的回覆閉包裡，把下一筆寫入（secret）排成 `FakeWriteStep::BlockForever`——位元組照常經
+// Fence 提交，提交返回後才在 Fence 外阻塞；secret 閉包只通知「已提交」。放行執行緒收到回顯後先放入 RX，再解除阻塞，
+// 所以回顯仍早於 secret 寫入返回，與舊寫法相同。登入執行緒停在 secret 寫入、不會自行推進假時間，扣住期間登入期限不動。
+
+/// 回傳「只排一次 BlockForever」的動作，供 secret 前一筆寫入的回覆閉包呼叫（之後同樣內容的寫入不再排）。
+fn arm_secret_block_once(device: &sw_pal::fakes::serial::FakeDevice) -> impl Fn() + Send + Sync {
+    let device = device.clone();
+    let armed = AtomicBool::new(false);
+    move || {
+        if !armed.swap(true, Ordering::SeqCst) {
+            device.script_write(vec![FakeWriteStep::BlockForever]);
+        }
+    }
+}
+
+/// 放行執行緒：收到測試送來的回顯（可為空）後先放入 fake RX，再解除 secret 寫入的阻塞。測試沒有放行就結束時
+/// （傳送端被丟棄），或 30 秒安全網到期，也解除阻塞，讓登入執行緒與 rig 能收尾；安全網不是判定依據。
+fn spawn_secret_echo_release(
+    device: sw_pal::fakes::serial::FakeDevice,
+    release: crossbeam_channel::Receiver<Vec<u8>>,
+) {
+    std::thread::spawn(move || {
+        if let Ok(echo) = release.recv_timeout(Duration::from_secs(30)) {
+            if !echo.is_empty() {
+                device.push_rx(&echo);
+            }
+        }
+        device.release_block();
+    });
+}
+
 struct LoginRig {
     service: ServiceRig,
     device: sw_pal::fakes::serial::FakeDevice,
@@ -338,24 +375,38 @@ fn build_login_rig(console_unlock: bool) -> LoginRig {
 
     let serial = FakeSerialBackend::new();
     let device = serial.add_device(REAL_A);
+    let arm_secret_block = arm_secret_block_once(&device);
     if console_unlock {
         device.push_rx(b"locked console\r\n");
+        // console unlock 在 secret 前只送一次空行辨識；該空行之後的寫入就是 secret。
+        device.on_tx_match(
+            "^$",
+            Box::new(move |_| {
+                arm_secret_block();
+                Vec::new()
+            }),
+        );
     } else {
         // ensure_ready 會先清除 attach 前的 RX，再以空行 probe 取得 login prompt。
         device.on_tx_match("^$", Box::new(|_| b"\r\nlogin: ".to_vec()));
-        device.on_tx_match("^root$", Box::new(|_| b"\r\nPassword: ".to_vec()));
+        device.on_tx_match(
+            "^root$",
+            Box::new(move |_| {
+                arm_secret_block();
+                b"\r\nPassword: ".to_vec()
+            }),
+        );
     }
     let (secret_seen_tx, secret_seen) = crossbeam_channel::bounded(1);
     let (echo_release, echo_release_rx) = crossbeam_channel::bounded(1);
     device.on_tx_match(
         SECRET,
         Box::new(move |_line| {
-            let _ = secret_seen_tx.send(());
-            echo_release_rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("測試釋放 fake DUT 的 echo_secret")
+            let _ = secret_seen_tx.try_send(());
+            Vec::new()
         }),
     );
+    spawn_secret_echo_release(device.clone(), echo_release_rx);
     if !console_unlock {
         device.on_tx_match(
             r"__READY__[0-9a-f]+",
@@ -427,23 +478,37 @@ fn build_prompt_prefix_overlap_rig(console_unlock: bool) -> LoginRig {
 
     let serial = FakeSerialBackend::new();
     let device = serial.add_device(REAL_A);
+    let arm_secret_block = arm_secret_block_once(&device);
     if console_unlock {
         device.push_rx(b"locked console\r\n");
+        // console unlock 在 secret 前只送一次空行辨識；該空行之後的寫入就是 secret。
+        device.on_tx_match(
+            "^$",
+            Box::new(move |_| {
+                arm_secret_block();
+                Vec::new()
+            }),
+        );
     } else {
         device.on_tx_match("^$", Box::new(|_| b"\r\nlogin: ".to_vec()));
-        device.on_tx_match("^root$", Box::new(|_| b"\r\nPassword: ".to_vec()));
+        device.on_tx_match(
+            "^root$",
+            Box::new(move |_| {
+                arm_secret_block();
+                b"\r\nPassword: ".to_vec()
+            }),
+        );
     }
     let (secret_seen_tx, secret_seen) = crossbeam_channel::bounded(1);
     let (echo_release, echo_release_rx) = crossbeam_channel::bounded(1);
     device.on_tx_match(
         OVERLAP_SECRET,
         Box::new(move |_line| {
-            let _ = secret_seen_tx.send(());
-            echo_release_rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("測試釋放 prompt 前綴回覆")
+            let _ = secret_seen_tx.try_send(());
+            Vec::new()
         }),
     );
+    spawn_secret_echo_release(device.clone(), echo_release_rx);
     device.on_tx_match(
         r"__READY__[0-9a-f]+",
         Box::new(|line: &[u8]| {
@@ -560,6 +625,7 @@ fn build_controlled_login_rig_with_step(
     }));
     let secret_tx_step_for_password_prompt = secret_tx_step.clone();
     let submit_secret_crlf_on_next_tx = Arc::clone(&submit_secret_crlf);
+    let arm_secret_block = arm_secret_block_once(&device);
     device.on_tx_match(
         "^root$",
         Box::new(move |_| {
@@ -568,26 +634,35 @@ fn build_controlled_login_rig_with_step(
                 if pause_after_secret_tx {
                     submit_secret_crlf_on_next_tx.store(true, Ordering::SeqCst);
                 }
+            } else {
+                arm_secret_block();
             }
             b"\r\nPassword: ".to_vec()
         }),
     );
     let (secret_seen_tx, secret_seen) = crossbeam_channel::bounded(1);
     let (echo_release, echo_release_rx) = crossbeam_channel::bounded(1);
+    // secret 寫入已排了 PauseBeforeSubmit 時無法再排 BlockForever，仍在回覆閉包裡扣住回顯；
+    // 這類測試在扣住期間只操作 fake 裝置，不呼叫需要 actor 回覆的 RPC。
+    let hold_echo_in_submit = secret_tx_step.is_some() && !pause_after_secret_tx;
+    let echo_release_in_submit = echo_release_rx.clone();
     let secret_pattern = format!("^{secret}$");
     device.on_tx_match(
         &secret_pattern,
         Box::new(move |_| {
-            let _ = secret_seen_tx.send(());
-            if pause_after_secret_tx {
-                Vec::new()
-            } else {
-                echo_release_rx
+            let _ = secret_seen_tx.try_send(());
+            if hold_echo_in_submit {
+                echo_release_in_submit
                     .recv_timeout(Duration::from_secs(30))
                     .expect("測試釋放分段登入 secret 回顯")
+            } else {
+                Vec::new()
             }
         }),
     );
+    if secret_tx_step.is_none() {
+        spawn_secret_echo_release(device.clone(), echo_release_rx);
+    }
     let (ready_probe_seen_tx, ready_probe_seen) = crossbeam_channel::bounded(1);
     let prompt = prompt.to_string();
     device.on_tx_match(
@@ -723,25 +798,38 @@ fn build_controlled_console_unlock_rig_with_pause(
     device.clear_replies();
     device.on_tx_match("^reboot$", Box::new(|_| b"rebooting\r\n".to_vec()));
     let locked_prompt_device = device.clone();
+    let arm_secret_block = arm_secret_block_once(&device);
     device.on_tx_match(
         "^$",
         Box::new(move |_| {
             if pause_secret_tx {
                 locked_prompt_device.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+            } else {
+                arm_secret_block();
             }
             b"locked console\r\n".to_vec()
         }),
     );
+    // secret 寫入已排了 PauseBeforeSubmit 時無法再排 BlockForever，仍在回覆閉包裡扣住回顯；
+    // 這類測試在扣住期間只操作 fake 裝置，不呼叫需要 actor 回覆的 RPC。
+    let echo_release_in_submit = echo_release_rx.clone();
     let secret_pattern = format!("^{secret}$");
     device.on_tx_match(
         &secret_pattern,
         Box::new(move |_| {
-            let _ = secret_seen_tx.send(());
-            echo_release_rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("測試釋放分段 console unlock 回顯")
+            let _ = secret_seen_tx.try_send(());
+            if pause_secret_tx {
+                echo_release_in_submit
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("測試釋放分段 console unlock 回顯")
+            } else {
+                Vec::new()
+            }
         }),
     );
+    if !pause_secret_tx {
+        spawn_secret_echo_release(device.clone(), echo_release_rx);
+    }
     let prompt = prompt.to_string();
     device.on_tx_match(
         r"__READY__[0-9a-f]+",
@@ -816,16 +904,22 @@ fn build_console_unlock_recovery_rig() -> ConsoleUnlockRig {
     let (echo_release, echo_release_rx) = crossbeam_channel::bounded(1);
     device.clear_replies();
     device.on_tx_match("^reboot$", Box::new(|_| b"rebooting\r\n".to_vec()));
-    device.on_tx_match("^$", Box::new(|_| b"locked console\r\n".to_vec()));
+    let arm_secret_block = arm_secret_block_once(&device);
+    device.on_tx_match(
+        "^$",
+        Box::new(move |_| {
+            arm_secret_block();
+            b"locked console\r\n".to_vec()
+        }),
+    );
     device.on_tx_match(
         SECRET,
         Box::new(move |_line| {
-            let _ = secret_seen_tx.send(());
-            echo_release_rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("測試釋放 console unlock 的 fake DUT echo")
+            let _ = secret_seen_tx.try_send(());
+            Vec::new()
         }),
     );
+    spawn_secret_echo_release(device.clone(), echo_release_rx);
     ConsoleUnlockRig {
         service,
         device,
@@ -857,6 +951,29 @@ fn start_log(rig: &ServiceRig) -> String {
         .and_then(PyValue::as_str)
         .expect("log_path")
         .to_string()
+}
+
+/// issue 353 第 2 項：等 human console 收到 `marker` 至少 `count` 次。console 由 hub 執行緒非同步寫入，裝置 RX、
+/// reader 與 hub 都依序處理；呼叫端選一個在受測回顯之後才出現的標記，收到它就代表回顯已送達 console。
+/// 10 秒是安全網，不是判定依據。
+fn wait_console_marker_count(
+    console: &sw_pal::fakes::console::FakeConsoleRef,
+    marker: &str,
+    count: usize,
+    label: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = String::from_utf8_lossy(&console.written()).into_owned();
+        if text.matches(marker).count() >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待逾時（10s）：{label}；console={text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn register_secret_echo(rig: &ServiceRig, secret: &str) -> Vec<PyValue> {
@@ -1297,6 +1414,13 @@ fn assert_controlled_outputs(
     .expect("mirror UTF-8");
     let agent_log = std::fs::read_to_string(Path::new(log_path)).expect("agent log");
     let console_text = String::from_utf8_lossy(&console.written()).into_owned();
+    if echo_expected {
+        // issue 353 第 2 項：reader 對同一段 RX 先同步交給 EventEngine 的 `feed_rx`（推入 matcher 佇列）與 agent log，
+        // 之後才寫 human console；`match_recorded` 由 matcher 執行緒非同步產生。console 已出現遮罩時 matcher 可能還沒
+        // 處理到該行，直接讀 `event.tail` 會只看到 `rule_loaded`。先等「matcher 已處理回顯行」這個明確事件（明文或遮罩
+        // 規則任一命中都算），下面再照舊斷言 event 不得含明文且必須有等長遮罩。
+        let _ = register_secret_echo(service, secret);
+    }
     let tail = service.call("event.tail", r#"{"n":-1}"#);
     let rows = match tail.get("entries") {
         Some(PyValue::List(rows)) => rows,
@@ -2116,6 +2240,47 @@ fn issue311_login_echo_is_masked_at_rpc_and_every_rx_exit() {
         .any(|window| window == SECRET.as_bytes()));
 }
 
+/// issue 353 第 2 項回歸：fake DUT 扣住 secret 回顯期間，secret 寫入不得持有 session 的 TX Fence 鎖，扣住期間
+/// 假時間不前進，`session.log_start` 照常回覆。舊寫法在 Fence 鎖內的回覆閉包等放行，第一個等待必然逾時。
+#[test]
+fn issue353_secret_echo_hold_is_outside_tx_fence() {
+    let rig = build_login_rig(false);
+    let fence = rig
+        .service
+        .mgr
+        .fence_for_test("COM0")
+        .expect("COM0 的 TX Fence");
+    // 其他執行緒可能短暫持有 Fence，所以用安全網等待；扣住若在 Fence 鎖內，鎖會一直被占用到放行為止。
+    support::wait_until("扣住 secret 回顯期間可取得 TX Fence 鎖", || {
+        fence.try_with(|_| ()).is_some()
+    });
+    rig.device.wait_blocked();
+    // 上面那次可能早於阻塞開始；secret 寫入確定停在 Fence 外之後再確認一次，證明「扣住期間」Fence 可取得。
+    support::wait_until("secret 寫入阻塞期間可取得 TX Fence 鎖", || {
+        fence.try_with(|_| ()).is_some()
+    });
+    let frozen_at = rig.service.clock.mono_ns();
+    let log_path = start_log(&rig.service);
+    assert_eq!(
+        rig.service.clock.mono_ns(),
+        frozen_at,
+        "扣住 secret 回顯期間假時間不得前進（登入期限必須停住）"
+    );
+    let state = rig.service.session("COM0").expect("登入中的 session");
+    assert_eq!(
+        state.get("state").and_then(PyValue::as_str),
+        Some("ATTACHING"),
+        "log_start 回覆時 secret 寫入仍被扣住，登入尚未結束：{state:?}"
+    );
+    set_event_rules(&rig.service);
+
+    rig.echo_release
+        .send(format!("{SECRET}\r\n{PROMPT}").into_bytes())
+        .expect("釋放 secret 回顯");
+    rig.service.wait_state("COM0", "READY");
+    assert_echo_outputs_masked(&rig, &log_path, None);
+}
+
 #[test]
 fn issue311_console_unlock_echo_is_masked_in_last_error_detail() {
     let rig = build_login_rig(true);
@@ -2273,6 +2438,17 @@ fn issue311_console_unlock_echo_is_masked_in_human_console() {
         .send(format!("{SECRET}\r\nlocked console\r\n").into_bytes())
         .expect("釋放 human console unlock echo");
 
+    // issue 353 第 2 項：human console 由 hub 執行緒非同步寫入（reader：WAL → observer → RX 視窗 → hub 佇列），下面等到
+    // event 記錄回顯時 console 可能還沒收到（v0.5.1 加壓紀錄：console 只有 "rebooting\r\nlocked console\r\n"）。
+    // secret 之前 DUT 只對空行辨識回過 1 行 `locked console`，回顯之後緊接第 2 行；裝置 RX、reader 與 hub 都依序處理，
+    // console 收到第 2 行就代表回顯本身已送達 console，reader 也已處理完回顯（WAL、mirror、agent log 已寫入）。
+    // 這個條件不看回顯是否遮罩，下面照舊逐一斷言。
+    wait_console_marker_count(
+        &console,
+        "locked console\r\n",
+        2,
+        "human console 收到回顯之後的 locked console",
+    );
     let mut rows = Vec::new();
     support::wait_until("console unlock event 記錄回顯", || {
         let tail = rig.service.call("event.tail", r#"{"n":-1}"#);

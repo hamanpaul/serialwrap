@@ -1360,6 +1360,68 @@ def test_blackbox_start_paths_write_identity_row(tmp_path: Path, path: str):
     assert result["live_daemon_calls"][0] == [rows[1]["pid"], os.path.realpath(bundle)]
 
 
+# 啟動即以未捕捉例外結束（rc=1）的替身 daemon：先寫一段超過尾段上限的填充，最後一行是可辨識的例外訊息。
+_DIES_WITH_STDERR_SRC = '''\
+import sys
+
+sys.stderr.write("填充" * 3000 + "\\n")
+sys.stderr.flush()
+raise OSError(10048, "替身綁定失敗-v053")
+'''
+
+_DEAD_START_DRIVER_SRC = '''\
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ["SW_TEST_REPO"])
+WORK = Path(os.environ["SW_TEST_WORKDIR"])
+sys.path[:0] = [str(ROOT / "tests" / "contract_blackbox")]
+import bb_daemon
+
+lock = WORK / "daemon" / "serialwrapd.lock"
+lock.parent.mkdir(parents=True)
+(lock.parent / "daemon.stderr").write_text("前一個行程留下的輸出-v053\\n", encoding="utf-8")
+endpoint = "tcp://127.0.0.1:9" if os.name == "nt" else str(WORK / "none.sock")
+d = bb_daemon.PyDaemon(dict(os.environ), profile_dir=WORK / "profiles", socket=endpoint, lock=lock,
+                       daemon_command=[sys.executable, os.environ["SW_TEST_DIES"]])
+try:
+    d.start()
+except Exception as exc:
+    print(json.dumps({"error": type(exc).__name__, "message": str(exc)}, ensure_ascii=False))
+else:
+    d.stop()
+    print(json.dumps({"error": None}))
+'''
+
+
+def test_bb_daemon_dead_start_reports_stderr_tail(tmp_path: Path):
+    """hosted Windows 偶發：``PyDaemon.start()`` 在 daemon 提早結束時只回報 rc，無從判斷死因。
+
+    例外仍須是 ``RuntimeError``（T-37 的 dead_start 斷言依此），訊息帶本次啟動寫入 ``daemon.stderr`` 的結尾：
+    含最後的例外行，不含同一檔案裡前一個行程的輸出，長度有上限。
+    """
+    work = tmp_path / "work"
+    work.mkdir()
+    dies = tmp_path / "dies.py"
+    dies.write_text(_DIES_WITH_STDERR_SRC, encoding="utf-8")
+    driver = tmp_path / "driver.py"
+    driver.write_text(_DEAD_START_DRIVER_SRC, encoding="utf-8")
+    env = _d3_clean_env(SW_TEST_REPO=str(REPO_ROOT), SW_TEST_WORKDIR=str(work), SW_TEST_DIES=str(dies),
+                        PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+    proc = subprocess.run([sys.executable, str(driver)], cwd=str(work), env=env, capture_output=True,
+                          text=True, encoding="utf-8", timeout=300, check=False)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    result = json.loads(proc.stdout.splitlines()[-1])
+    assert result["error"] == "RuntimeError", result
+    message = result["message"]
+    assert "rc=1" in message, message
+    assert "OSError" in message and "替身綁定失敗-v053" in message, message
+    assert "前一個行程留下的輸出-v053" not in message, message
+    assert "填充" * 3000 not in message, "stderr 尾段必須有上限"
+
+
 _ROLE_PROBE_SRC = '''\
 import json
 import os

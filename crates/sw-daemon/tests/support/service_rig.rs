@@ -1005,6 +1005,22 @@ impl ServiceRig {
         Self::build_formula_line_quiet_with_console(spec, Some(console))
     }
 
+    /// 時鐘只由測試推進（threaded FakeClock，起點 0），靜置覆寫維持既有測試台的 0。
+    /// 供「產品期限不得被實時排程吃掉」的測試使用：等待者不會自行推進假時間，期限只隨測試的 `clock.advance` 到期
+    ///（非 threaded 時鐘的等待者每約 5 ms 實時自行推進 10 ms，主機忙時期限會在證據到齊前耗盡，issue 358）。
+    pub fn build_controlled_clock(spec: RigSpec) -> ServiceRig {
+        let mut options = ServiceRigBuildOptions::legacy(
+            None,
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+        );
+        options.controlled_clock = true;
+        Self::build_with_code_identity_and_state_fs(spec, options, Arc::new(RigFs::default()))
+    }
+
     fn build_formula_line_quiet_with_console(
         spec: RigSpec,
         console: Option<Arc<RigPtyFactory>>,
@@ -1510,12 +1526,32 @@ impl ServiceRig {
     }
 
     pub fn wait_state(&self, sel: &str, state: &str) {
-        wait_until(&format!("{sel} state={state}"), || {
-            self.session(sel)
-                .and_then(|s| s.get("state").and_then(PyValue::as_str).map(str::to_string))
-                .as_deref()
+        // 上限與 `wait_until` 相同（10 s 實時安全網）；逾時時附上 session 列（state、last_error、重探欄位）、
+        // 假時鐘與 daemon stderr 尾段，供定位「卡在哪個狀態、假時間是否已耗盡登入期限」（issue 352）。
+        let limit = Duration::from_secs(10);
+        let deadline = Instant::now() + limit;
+        loop {
+            let row = self.session(sel);
+            if row
+                .as_ref()
+                .and_then(|s| s.get("state").and_then(PyValue::as_str))
                 == Some(state)
-        });
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let row = row.map(|s| sw_proto::pyjson::dumps_dict(&s, &sw_proto::pyjson::RPC_WIRE));
+                let stderr_tail = {
+                    let lines = self.stderr_lines.lock().unwrap_or_else(|e| e.into_inner());
+                    lines[lines.len().saturating_sub(10)..].to_vec()
+                };
+                panic!(
+                    "等待逾時（{limit:?}）：{sel} state={state}；clock_ns={}；session={row:?}；stderr 尾段={stderr_tail:?}",
+                    sw_pal::traits::Clock::mono_ns(&*self.clock),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     pub fn device(&self, real_path: &str) -> &FakeDevice {

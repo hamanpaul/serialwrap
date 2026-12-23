@@ -144,6 +144,27 @@ def _proc_active(pid: int) -> bool:
     return state not in {"Z", "X"}
 
 
+# daemon 提早結束時附在例外訊息裡的 stderr 尾段上限（bytes）。
+_STDERR_TAIL_BYTES = 4096
+
+
+def _stderr_tail(path: Path, start: int, limit: int = _STDERR_TAIL_BYTES) -> str:
+    """`path` 自 `start`（本次啟動前的檔尾）起寫入內容的最後 `limit` bytes，以 UTF-8 replace 解碼。
+
+    `daemon.stderr` 以附加模式跨次啟動共用，只取本次啟動寫入的部分；讀取失敗時回說明字串，不另拋例外。
+    """
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            end = f.tell()
+            f.seek(max(start, end - limit))
+            data = f.read()
+    except OSError as exc:
+        return f"<無法讀取 {path}：{exc}>"
+    text = data.decode("utf-8", errors="replace")
+    return text if text.strip() else "<空>"
+
+
 def _stoplog(record: dict[str, Any]) -> None:
     """`$SW_AB_STOPLOG` 有設定時，以 NDJSON 附加一筆 stop 紀錄（各階段耗時與結果）。"""
     path = os.environ.get("SW_AB_STOPLOG")
@@ -183,6 +204,7 @@ class PyDaemon:
         self.workdir.mkdir(parents=True, exist_ok=True)
         stderr_path = self.workdir / "daemon.stderr"
         with open(stderr_path, "ab") as stderr_file:
+            stderr_start = stderr_file.tell()
             cmd = list(self.daemon_command or daemon_prefix()) + [
                 "--profile-dir",
                 str(self.profile_dir),
@@ -218,7 +240,11 @@ class PyDaemon:
         ready = False
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"Daemon process died prematurely with rc={self.proc.returncode}")
+                # 只報 rc 無從判斷死因（hosted Windows 偶發）：附上本次啟動寫入 daemon.stderr 的結尾。
+                raise RuntimeError(
+                    f"Daemon process died prematurely with rc={self.proc.returncode}；"
+                    f"{stderr_path} 尾段：\n{_stderr_tail(stderr_path, stderr_start)}"
+                )
             res = _send_rpc(self.socket, "health.ping", {}, timeout_s=0.5)
             if res and res.get("ok"):
                 ready = True
