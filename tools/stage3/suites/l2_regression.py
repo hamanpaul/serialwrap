@@ -152,7 +152,8 @@ def _omitted_kind(path: str, name: str) -> str | None:
     if stat.S_ISDIR(mode):
         return None
     if stat.S_ISREG(mode):
-        return "credentials" if name == CREDENTIALS_NAME else None
+        # Windows 檔名不分大小寫，任何大小寫的帳密檔都不得帶出。
+        return "credentials" if name.casefold() == CREDENTIALS_NAME else None
     if stat.S_ISFIFO(mode):
         return "fifo"
     if stat.S_ISSOCK(mode):

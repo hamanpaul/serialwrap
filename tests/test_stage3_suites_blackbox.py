@@ -194,7 +194,8 @@ def _repo_disposition() -> Any:
     """repo 處置檔經唯一 loader 讀出（D-PR1 DP-7：比較器以 (exit, platform) 取處置子集，取代 l15_case_scope）。"""
     if not _REPO_DISPOSITION:
         mod = importlib.import_module("tools.stage3.disposition")
-        _REPO_DISPOSITION.append(mod.load_disposition(fb.REPO_DISPOSITION, lock=fd.load_lock()))
+        _REPO_DISPOSITION.append(
+            mod.load_disposition(fb.REPO_DISPOSITION, lock=fd.load_lock(), case_runners=fd.case_runners()))
     return _REPO_DISPOSITION[0]
 
 
@@ -1956,7 +1957,7 @@ def test_source_commit_build_requires_matching_revision(tmp_path, variant):
                           artifact_under_test={"daemon": "source_commit_build", "cli": "release"})
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
 
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
     fd.write_na_run_v2(a_dir, BB, runner="contract-blackbox", disposition=fd.NA_A, disposition_sha256=table.sha256)
@@ -2004,7 +2005,7 @@ def test_source_commit_build_compares_b_revision(tmp_path, variant):
                           artifact_under_test={"daemon": "release", "cli": "source_commit_build"})
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
     assert fd.code_of(table.rows[target]) == fd.FULL
     assert table.rows[target].source_built_components() == ("cli",)
 
@@ -2059,7 +2060,7 @@ def test_source_commit_build_malformed_b_revision_is_mismatch(tmp_path, variant)
                           artifact_under_test={"daemon": "release", "cli": "source_commit_build"})
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
     assert table.rows[target].source_built_components() == ("cli",)
 
     malformed = _MALFORMED_REVISIONS[variant]
@@ -2092,7 +2093,7 @@ def test_malformed_b_revision_without_source_build_does_not_raise(tmp_path, vari
     target = (fd.LINUX_L15, "linux", BB)
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(fd.rows_for(lock)))
-    table = mod.load_disposition(path, lock=lock)
+    table = mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
     assert table.rows[target].source_built_components() == ()
 
     malformed = _MALFORMED_REVISIONS[variant]
@@ -2537,11 +2538,15 @@ def test_daemonless_frozen_row_is_loaded_through_frozen_case_list(make_ctx):
     """
     disposition = importlib.import_module("tools.stage3.disposition")
     ctx = make_ctx(case_ids=(BB, BB2))
-    plain = disposition.load_frozen(ctx.m)
+    _d3_freeze(ctx, {})  # 正式表本身有登記列；這裡改用沒有任何登記的合成表。
+    without_cases = dataclasses.replace(ctx.m, case_list=None)
+    plain = disposition.load_frozen(without_cases)
     assert all(row.daemonless is False for row in plain.rows.values())
     _d3_freeze(ctx, {BB: _DAEMONLESS_FIELDS})
     table = disposition.load_frozen(ctx.m)
     assert [key[2] for key, row in table.rows.items() if row.daemonless is True] == [BB]
+    with pytest.raises(disposition.DispositionError):
+        disposition.load_frozen(dataclasses.replace(ctx.m, case_list=None))
 
     cases = Path(ctx.m.repo_root) / ctx.m.case_list.path
     cases.write_bytes(cases.read_bytes() + b"\n# changed\n")

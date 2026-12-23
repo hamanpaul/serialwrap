@@ -4972,7 +4972,7 @@ def test_case_scope_lists_validated(tmp_path: Path, defect: str):
         path = tmp_path / f"bad-{index}.yaml"
         fd.write(path, fd.document(doc_rows))
         with pytest.raises(mod.DispositionError):
-            mod.load_disposition(path, lock=lock)
+            mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
 
 
 @pytest.mark.parametrize(
@@ -4990,13 +4990,13 @@ def test_case_scope_ignores_cases_outside_required(tmp_path: Path, runner: str, 
     mod = _dpr1_module()
     lock = fd.load_lock()
     exit_id, platform = (fd.WINDOWS_L15, "windows") if runner == "windows-native" else (fd.LINUX_L15, "linux")
-    repo = mod.load_disposition(fd.CONTRACT_PATH, lock=lock)
+    repo = mod.load_disposition(fd.CONTRACT_PATH, lock=lock, case_runners=fd.case_runners())
     listed = {case_id for case_id, row in fd.exit_rows(repo, exit_id, platform).items() if fd.code_of(row) != fd.FULL}
     assert listed, "repo 處置檔該出口必須有非 FULL 列"
     assert not listed & set(cases)
     full_path = tmp_path / "all-full.yaml"
     fd.write(full_path, fd.document([fd.full_row(*triple) for triple in fd.lock_triples(lock)]))
-    all_full = mod.load_disposition(full_path, lock=lock)
+    all_full = mod.load_disposition(full_path, lock=lock, case_runners=fd.case_runners())
     a_dir = tmp_path / "a"
     b_dir = tmp_path / "b"
     for case_id in cases:
@@ -5272,7 +5272,7 @@ def test_na_record_invalid_after_scope_change(tmp_path: Path):
     draft_rows = fd.replace_row(fd.rows_for(lock), fd.LINUX_L15, "linux", _N1B_FULL_CASE, **fd.na_a_fields())
     draft_path = tmp_path / "draft-disposition.yaml"
     fd.write(draft_path, fd.document(draft_rows, approved_revision=2))
-    draft = _dpr1_module().load_disposition(draft_path, lock=lock)
+    draft = _dpr1_module().load_disposition(draft_path, lock=lock, case_runners=fd.case_runners())
     assert draft.sha256 != table.sha256
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
     _n1b_na2(a_dir, _N1B_A_SIDE_CASE, table, "a_side")
@@ -6109,7 +6109,7 @@ def _dpr1_table(tmp_path: Path, overrides=None):
         rows = fd.replace_row(rows, *triple, **fields)
     path = tmp_path / "disposition.yaml"
     fd.write(path, fd.document(rows))
-    return mod.load_disposition(path, lock=lock)
+    return mod.load_disposition(path, lock=lock, case_runners=fd.case_runners())
 
 
 def _dpr1_rules(tmp_path: Path) -> Path:
@@ -6214,7 +6214,7 @@ def test_l15_case_scope_migration_equivalent(tmp_path: Path):
 
     mod = _dpr1_module()
     lock = fd.load_lock()
-    table = mod.load_disposition(fd.CONTRACT_PATH, lock=lock)
+    table = mod.load_disposition(fd.CONTRACT_PATH, lock=lock, case_runners=fd.case_runners())
     for case_id, code in fd.MIGRATED_CODES.items():
         assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", case_id)]) == code, case_id
 
@@ -6515,7 +6515,7 @@ def test_frozen_manifest_supplies_disposition(tmp_path: Path):
     """``frozen_manifest``：比較器經唯一 loader 讀 ``m.tools`` 凍結的處置檔，出口、平台、地點取自 manifest，
     NA 紀錄的 runner 依 ``frozen_cases``（凍結的 case 列）核對；輸出與明確傳入同一處置表時逐欄相等。"""
     m = _dpr1_manifest(tmp_path)
-    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock(), case_runners=fd.case_runners())
     assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", _DPR1_SC30)]) == fd.NA_A
     assert fd.code_of(table.rows[(fd.LINUX_L15, "linux", _N1B_VO_CASE)]) == fd.VERDICT_ONLY
     cases = _dpr1_cases(_DPR1_MANIFEST_CASES)
@@ -6545,7 +6545,7 @@ def test_unfrozen_manifest_grants_no_disposition_exceptions(tmp_path: Path):
     處置表本身（凍結時）會接受同一組報告，見 ``test_frozen_manifest_supplies_disposition``。
     """
     m = _dpr1_manifest(tmp_path, freeze=False, execution_location="EL-2")
-    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock(), case_runners=fd.case_runners())
     cases = _dpr1_cases(_DPR1_MANIFEST_CASES)
     a_dir, b_dir = _dpr1_reports(tmp_path / "reports", table)
 
@@ -6571,7 +6571,7 @@ def test_frozen_manifest_supplies_execution_location(tmp_path: Path):
     本機（EL-1）的 FULL 控制案列在 ``not_in_segment``，且與明確傳入同一處置表與地點時逐欄相等。
     """
     m = _dpr1_manifest(tmp_path, execution_location="EL-2")
-    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock(), case_runners=fd.case_runners())
     assert fd.row_location(table.rows[(fd.LINUX_L15, "linux", fd.ROLLBACK_CASE)]) == "EL-2"
     assert fd.row_location(table.rows[(fd.LINUX_L15, "linux", _DPR1_BB)]) == fd.DEFAULT_LOCATION
     cases = _dpr1_cases((_DPR1_BB, fd.ROLLBACK_CASE))
@@ -6603,7 +6603,7 @@ def test_diff_l15_reports_exit_and_platform(tmp_path: Path, mode: str):
     參數（凍結時取自 run manifest，與明確傳入同一處置表時相同）；未凍結的嚴格模式（沒有處置表）兩者皆為 ``None``。
     ``assemble_exit`` 以這兩欄核對每段比較輸出屬於本出口。"""
     m = _dpr1_manifest(tmp_path, freeze=mode == "frozen")
-    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock(), case_runners=fd.case_runners())
     cases = _dpr1_cases(_DPR1_MANIFEST_CASES)
     a_dir, b_dir = _dpr1_reports(tmp_path / "reports", table)
     rules = _dpr1_rules(tmp_path)
@@ -6630,7 +6630,7 @@ def test_frozen_manifest_rejects_mixed_or_invalid_input(tmp_path: Path, defect: 
     """``frozen_manifest`` 與明確的處置參數互斥；``frozen_cases`` 只能與它一起使用；凍結值與處置檔不符時
     比較器錯誤（``HARNESS_COMPARATOR_ERROR``），不退回嚴格模式繼續比較。"""
     m = _dpr1_manifest(tmp_path, data=b"other" if defect == "sha_mismatch" else None)
-    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock())
+    table = _dpr1_module().load_disposition(m.repo_root / fd.CONTRACT_REL, lock=fd.load_lock(), case_runners=fd.case_runners())
     cases = _dpr1_cases((_DPR1_BB,))
     a_dir, b_dir = tmp_path / "a", tmp_path / "b"
     _n1b_run(a_dir, _DPR1_BB, "a", calls=[_n1b_plain()])

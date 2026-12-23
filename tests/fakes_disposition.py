@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -98,6 +99,14 @@ RUST_ONLY_CASES = (
 
 def load_lock(path: Path = LOCK_PATH) -> dict[str, Any]:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+@functools.lru_cache(maxsize=1)
+def case_runners() -> Mapping[str, str]:
+    """``cases.yaml`` 的 ``{case_id: runner}``。正式表有 ``daemonless`` 列，直接呼叫 loader 時必須帶上（ID-4）。"""
+    from tools.stage3 import disposition
+
+    return disposition.runner_by_case(CASES_PATH)
 
 
 def lock_triples(lock: Mapping[str, Any]) -> list[tuple[str, str, str]]:
