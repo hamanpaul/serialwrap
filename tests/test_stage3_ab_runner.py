@@ -21013,7 +21013,8 @@ def test_case_scoped_identity_violation_keeps_other_verified_failures(tmp_path, 
             violations = [f"run identity missing: {violating}"]
         else:
             blackbox.set(violating, side=label, outcomes=("failed",), daemon_rows=())
-            violations = [f"daemon identity missing: {violating}", f"daemon implementation mismatch: {violating}"]
+            # 零列只記缺身分；同一原因不再重複記實作不符。
+            violations = [f"daemon identity missing: {violating}"]
 
     res = _run(tmp_path, env)
     report = _report(res)
