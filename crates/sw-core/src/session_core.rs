@@ -8084,7 +8084,13 @@ impl SessionCore {
             recovery_mode,
         );
         lease.mirror_client_lifetime = mirror_client_lifetime;
-        self.lease = Some(lease);
+        // issue 419：以新 lease 取代仍存在的舊 lease（可信 human 的 interactive 命令，B7／B8）時，一併移除舊 id
+        // 的全域索引（不留 tombstone，舊 id 之後回 INTERACTIVE_NOT_FOUND）。
+        if let Some(replaced) = self.lease.replace(lease) {
+            self.lease_index(LeaseIndexOp::Remove {
+                interactive_id: replaced.interactive_id,
+            });
+        }
         self.bump_owner_gen();
         // P6：`_open_interactive_locked` → `bridge.set_interactive_owner(owner)`；全域 LeaseIndex 先於 Reply（07 Task 7）。
         self.human_set_owner(Some(owner));
@@ -8543,6 +8549,32 @@ impl SessionCore {
                 }
             }
             let mode = command.req.execution_mode().to_string();
+            // issue 419（BC-35）：interactive 命令不得搶走既有 lease。判斷放在停放與非停放合流之後（停放者跳過了
+            // execute-time 判斷）、終結 background capture 與開始前景之前（被拒的命令零 TX、不動其他狀態）。tick
+            // 到期還原期間提交者（#56）照舊由下方既有判斷回 busy。
+            let mut opened_lease = None;
+            if mode == "interactive" && !self.tick_close_interactive.contains(&command.cmd_id) {
+                let timeout = command
+                    .req
+                    .timeout_s
+                    .max(self.profile.template.hard_timeout_s);
+                match self.interactive_command_lease(&command.req, timeout, now) {
+                    InteractiveCommandLease::Opened(id) => opened_lease = Some(id),
+                    InteractiveCommandLease::HumanOpen => {}
+                    InteractiveCommandLease::Refused(refused) => {
+                        self.deps.registry.complete(
+                            &command.cmd_id,
+                            CmdOutcome::Result(refused),
+                            &self.wall_iso(),
+                        );
+                        continue;
+                    }
+                    InteractiveCommandLease::Park => {
+                        self.replay_parked = Some(command);
+                        return effects;
+                    }
+                }
+            }
             if mode != "interactive" {
                 self.tick_close_interactive.remove(&command.cmd_id);
             }
@@ -8578,7 +8610,11 @@ impl SessionCore {
                     .req
                     .timeout_s
                     .max(self.profile.template.hard_timeout_s);
-                let lease_id = self.open_lease(&command.req.source, timeout, false, now);
+                // agent 的 lease 已由 `interactive_command_lease` 開好（issue 419）；可信 human 照舊在此換開。
+                let lease_id = match opened_lease.take() {
+                    Some(id) => id,
+                    None => self.open_lease(&command.req.source, timeout, false, now),
+                };
                 effects.push(Effect::Notify(ManagerNote::InteractiveOpened {
                     sid: self.sid.clone(),
                     interactive_id: lease_id.clone(),
@@ -10670,6 +10706,18 @@ impl SessionCore {
             "quiet-suspicious"
         }
     }
+}
+
+/// issue 419（BC-35）：`mode=interactive` 命令出列時的 lease 判斷結果（`interactive_command_lease`）。
+enum InteractiveCommandLease {
+    /// agent：lease 已依 `interactive_open_branches` 開好（含 soft preempt）。
+    Opened(String),
+    /// 可信 human：照舊換開新 lease（B1、B7、B8）。
+    HumanOpen,
+    /// 被拒：命令以此結果終結（`SESSION_INTERACTIVE_BUSY` 等），零 TX。
+    Refused(PyDict),
+    /// refresh 建立了回放 hold：命令重新停放，hold 結算後再判斷。
+    Park,
 }
 
 /// 前景 op 的待辦（`pending_ops`；`OpFinished` 時依種類結算）。

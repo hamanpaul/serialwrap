@@ -834,6 +834,40 @@ impl SessionCore {
         Ok(result)
     }
 
+    /// issue 419（BC-35，裁決 v053 表 B1～B10）：`command.submit mode=interactive` 出列時的 lease 判斷。
+    ///
+    /// - agent：與 `session.interactive_open` 共用 [`Self::interactive_open_branches`]（B1 開 lease、B3／B4 回
+    ///   `SESSION_INTERACTIVE_BUSY`、B5 soft preempt、B10 tick 還原中回 busy）；成功時 lease 已開好。
+    /// - 可信 human：B9 遇 agent lease 回 busy（與 `line` 一致）、B10 tick 還原中回 busy；其餘（B1、B7、B8）照舊由
+    ///   呼叫端在關閉 admission 之後換開新 lease，raw owner 的處理不變。
+    ///
+    /// 停放在回放 hold 之後再出列的命令跳過了 execute-time 判斷，這裡先以最新狀態 refresh；refresh 惰性結束過期
+    /// lease 而建立回放 hold 時，比照既有做法重新停放（不以 `SESSION_BUSY` 結算佇列中的命令）。
+    pub(super) fn interactive_command_lease(
+        &mut self,
+        req: &SubmitReq,
+        timeout_s: f64,
+        now: Mono,
+    ) -> InteractiveCommandLease {
+        self.refresh_lease_p6(now);
+        if self.fg_slot_busy() {
+            return InteractiveCommandLease::Park;
+        }
+        if req.is_trusted_human() {
+            if self.tick_close_hold.is_some() || self.lease.as_ref().is_some_and(|l| !l.is_human()) {
+                return InteractiveCommandLease::Refused(self.busy_reply());
+            }
+            return InteractiveCommandLease::HumanOpen;
+        }
+        match self.interactive_open_branches(&req.source, timeout_s, false, now) {
+            Ok(_) => match self.lease.as_ref() {
+                Some(lease) => InteractiveCommandLease::Opened(lease.interactive_id.clone()),
+                None => InteractiveCommandLease::Refused(self.busy_reply()),
+            },
+            Err(refused) => InteractiveCommandLease::Refused(refused),
+        }
+    }
+
     // ---------------- retained human、human reboot ----------------
 
     /// `_restore_retained_human_console_locked`：新 epoch 進 READY 或 ATTACHED 時重開 human lease（`session_manager.py:2728`）。
