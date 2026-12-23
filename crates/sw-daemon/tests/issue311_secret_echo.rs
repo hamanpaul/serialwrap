@@ -2232,6 +2232,10 @@ fn issue353_secret_echo_hold_is_outside_tx_fence() {
         fence.try_with(|_| ()).is_some()
     });
     rig.device.wait_blocked();
+    // 上面那次可能早於阻塞開始；secret 寫入確定停在 Fence 外之後再確認一次，證明「扣住期間」Fence 可取得。
+    support::wait_until("secret 寫入阻塞期間可取得 TX Fence 鎖", || {
+        fence.try_with(|_| ()).is_some()
+    });
     let frozen_at = rig.service.clock.mono_ns();
     let log_path = start_log(&rig.service);
     assert_eq!(
