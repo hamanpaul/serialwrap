@@ -549,7 +549,8 @@ def test_single_hook_definitions() -> None:
 def test_workflow_has_windows_jobs() -> None:
     """解析 .github/workflows/tests.yml：
 
-    有 pytest-windows（runs-on: windows-latest、指令含 -m "core_portable or windows_native" 與 SW_RESOURCE_REPORT）
+    有 pytest-windows-shard（runs-on: windows-latest、指令含 -m "core_portable or windows_native" 與 SW_RESOURCE_REPORT）
+    由 pytest-windows 匯總，
     與 windows-com-selfhosted（runs-on 含 self-hosted 與 serialwrap-com、有 label 條件）。
     """
     wf_path = Path(".github/workflows/tests.yml")
@@ -558,7 +559,8 @@ def test_workflow_has_windows_jobs() -> None:
     jobs = data.get("jobs", {})
 
     assert "pytest-windows" in jobs, "Missing pytest-windows job in workflow"
-    pw_job = jobs["pytest-windows"]
+    assert jobs["pytest-windows"]["needs"] == ["pytest-windows-shard"], "pytest-windows 匯總 Windows 各批"
+    pw_job = jobs["pytest-windows-shard"]
     assert pw_job.get("runs-on") == "windows-latest"
     pw_steps_text = yaml.dump(pw_job.get("steps", []))
     assert "core_portable or windows_native" in pw_steps_text
@@ -1848,7 +1850,7 @@ def test_workflow_ci_l1_gates() -> None:
     lock_tokens = shlex.split(lock_command)
     allow_index = lock_tokens.index("--allow-removal")
     assert tuple(lock_tokens[allow_index + 1 :]) == allowed_removals
-    for name in ("pytest", "pytest-re2", "bridge-tools", "bridge-tools-windows", "pytest-windows"):
+    for name in ("pytest-shard", "pytest", "pytest-re2", "bridge-tools", "bridge-tools-windows", "pytest-windows-shard", "pytest-windows"):
         assert "labeled" in str(jobs[name].get("if", "")), f"{name} 須排除 labeled 事件"
     com = jobs["windows-com-selfhosted"]
     assert "head.repo.full_name == github.repository" in str(com.get("if", ""))
@@ -1858,7 +1860,7 @@ def test_workflow_ci_l1_gates() -> None:
     for case in ("win-com-txrx-bridge", "win-com-open-exclusive", "win-com-cancel-close"):
         assert case in com_text, f"windows-com-selfhosted 須執行 {case}"
     assert '--case "win-com-*"' not in com_text  # --case 為完全相符的 stem，不支援 glob
-    pw_text = yaml.dump(jobs["pytest-windows"]["steps"])
+    pw_text = yaml.dump(jobs["pytest-windows-shard"]["steps"])
     assert "--junitxml" in pw_text
 
 
