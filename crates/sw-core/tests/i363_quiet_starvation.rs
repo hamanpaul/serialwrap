@@ -1198,6 +1198,35 @@ fn i363_extra_silence_cutoff_after_candidate_no_rescue() {
     r.assert_tx_only(b"printf X\n");
 }
 
+/// t_c 的候選已被 RX 視窗裁掉：仍不送救援鍵，但沒有可裁切的位置，stdout 保留視窗內全部內容、不寫 decision META。
+#[test]
+fn i363_extra_trimmed_candidate_deadline_keeps_uncut_stdout() {
+    let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(r.t0 + MS, b"printf X\r\nX\r\n"));
+    assert!(r.publish(deadline - 100 * MS, b"root@t:/# "));
+    // 超過 131072 字元的 log，結尾停在半行。
+    let flood = format!("{}KDBG:ti", "KDBG:flood:0123456789012345678901234567890123456789\r\n".repeat(2_600));
+    advance_to(&r.h, deadline - 50 * MS);
+    r.h.inject_rx_reader_processed(flood.as_bytes());
+    r.release();
+    assert!(!r.wait_batch(b"KDBG:ti"));
+    let window = r.h.rx.snapshot_from(0).text;
+    assert!(!window.contains(READY_PROMPT), "候選必須已被視窗裁掉");
+    let record = r.times_out_at(deadline);
+    assert_eq!(record["status"], PyValue::from("error"), "{:?}", record["status"]);
+    assert_eq!(record["error_code"], PyValue::from("PROMPT_TIMEOUT"));
+    assert_eq!(record["recovery_action"], PyValue::from("NONE"));
+    assert_eq!(record["partial"], PyValue::Bool(true));
+    let expected = window.replace("\r\n", "\n");
+    assert!(record["stdout"] == PyValue::from(expected.trim_matches('\n')), "stdout 應為視窗內全部內容");
+    assert!(decision_metas(&r.h, &r.id).is_empty(), "沒有可用座標時不寫 decision META");
+    assert_eq!(r.h.get_state()["state"], PyValue::from("READY"));
+    r.assert_tx_only(b"printf X\n");
+}
+
 /// 記下 t_c 之後連線世代改變：t_c 失效，期限照原本的路徑（recovery）。
 #[test]
 fn i363_extra_epoch_change_invalidates_tc_at_deadline() {

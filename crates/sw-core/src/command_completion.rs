@@ -138,6 +138,22 @@ impl CompletionDecision {
             None => self.reasons.insert(0, DecisionReason::QuietStarved),
         }
     }
+
+    /// 期限先到（C-1）：改記為「有合格候選但靜置未達」；中間候選的 `quiet_settled` 改記，其餘補記於最前。
+    pub(crate) fn mark_quiet_not_reached(&mut self) {
+        self.partial = true;
+        if self.reasons.contains(&DecisionReason::QuietNotReached) {
+            return;
+        }
+        match self
+            .reasons
+            .iter_mut()
+            .find(|reason| **reason == DecisionReason::QuietSettled)
+        {
+            Some(reason) => *reason = DecisionReason::QuietNotReached,
+            None => self.reasons.insert(0, DecisionReason::QuietNotReached),
+        }
+    }
 }
 
 /// 中間候選在清理後文字中的座標與實際裁切範圍。
@@ -391,20 +407,7 @@ impl<'a> CompletionEvaluator<'a> {
         if !cleaned.ends_with('\n') {
             return None;
         }
-        let wraps = WrapEvidence::from_raw(raw, &cleaned, &source_ranges);
-        let echo = find_command_echo(&cleaned, self.command, self.prompt, &wraps,
-            &mut EchoSearchMetrics::default());
-        let echo_proven = echo.as_ref().is_some_and(|e| e.line_start > 0)
-            || echo.as_ref().is_some_and(|e| e.line_start == 0)
-                && line_prefix_before_from.is_some_and(|prefix| {
-                    let combined = format!("{prefix}{raw}");
-                    let (text, ranges) = clean_text_with_source_ranges(&combined);
-                    let wraps = WrapEvidence::from_raw(&combined, &text, &ranges);
-                    find_command_echo(&text, self.command, self.prompt, &wraps,
-                        &mut EchoSearchMetrics::default()).is_some_and(|e| e.line_start == 0)
-                });
-        let output_start = if echo_proven { echo.as_ref().map_or(0, |e| e.after_line) } else { 0 };
-        let chars: Vec<char> = cleaned.chars().collect();
+        let output_start = self.proven_output_start(raw, &cleaned, &source_ranges, line_prefix_before_from);
         let classification = classify_prompt_candidates(&PromptClassifierInput {
             raw,
             prompt: self.prompt,
@@ -412,36 +415,94 @@ impl<'a> CompletionEvaluator<'a> {
             observed_prompt: None,
             human,
             raw_half_line,
-            from: output_start,
+            from: output_start.unwrap_or(0),
             line_scan: PromptLineScan::Full,
         });
         let middle = classification.middle?;
         let (candidate, exact_literal) = (middle.range, middle.exact_literal);
-        let mut literal_range = exact_literal.then(|| candidate.clone());
-        let assumed_echo = !echo_proven && tx_boundary_echo_eligible
-            && raw_command_starts_complete_line(raw, self.command)
-            && strip_assumed_tx_echo_text(cleaned.clone(), self.command, true).1;
-        // 候選仍用來分類，但若字面落在可剝除的 echo 內，不可先裁壞該 echo。
-        if assumed_echo && literal_range.as_ref().is_some_and(|range| {
-            range.start < self.command.chars().count()
-        }) {
-            literal_range = None;
-        }
-        let mut body: String = chars.iter().enumerate().filter_map(|(i, ch)| {
-            (i >= output_start && !literal_range.as_ref().is_some_and(|r| r.contains(&i))).then_some(*ch)
-        }).collect();
-        body = body.trim_matches('\n').to_string();
-        if echo_proven { body = strip_repeated_echo_compat(&body, self.command); }
-        else if assumed_echo {
-            body = strip_assumed_tx_echo_text(body, self.command, true).0;
-        }
+        let (stdout, cut, assumed_echo) = self.stdout_without_range(
+            raw, &cleaned, output_start, exact_literal.then(|| candidate.clone()), tx_boundary_echo_eligible,
+        );
         Some(IntermediateCandidate {
-            stdout: body,
+            stdout,
             candidate,
-            cut: literal_range,
+            cut,
             exact_literal,
             tx_boundary_echo_assumed: assumed_echo,
         })
+    }
+
+    /// 可證明行首的命令 echo 之後第一個字元；echo 不存在或行首不可證明時為 `None`。
+    fn proven_output_start(
+        &self,
+        raw: &str,
+        cleaned: &str,
+        source_ranges: &[Range<usize>],
+        line_prefix_before_from: Option<&str>,
+    ) -> Option<usize> {
+        let wraps = WrapEvidence::from_raw(raw, cleaned, source_ranges);
+        let echo = find_command_echo(cleaned, self.command, self.prompt, &wraps,
+            &mut EchoSearchMetrics::default())?;
+        let proven = echo.line_start > 0
+            || line_prefix_before_from.is_some_and(|prefix| {
+                let combined = format!("{prefix}{raw}");
+                let (text, ranges) = clean_text_with_source_ranges(&combined);
+                let wraps = WrapEvidence::from_raw(&combined, &text, &ranges);
+                find_command_echo(&text, self.command, self.prompt, &wraps,
+                    &mut EchoSearchMetrics::default()).is_some_and(|e| e.line_start == 0)
+            });
+        proven.then_some(echo.after_line)
+    }
+
+    /// 剝除命令 echo、移除 `cut` 之後的 stdout，其餘已到達內容全部保留；
+    /// 另回傳實際移除的範圍與是否採用 TX 邊界 echo 假設。
+    fn stdout_without_range(
+        &self,
+        raw: &str,
+        cleaned: &str,
+        output_start: Option<usize>,
+        mut cut: Option<Range<usize>>,
+        tx_boundary_echo_eligible: bool,
+    ) -> (String, Option<Range<usize>>, bool) {
+        let assumed_echo = output_start.is_none() && tx_boundary_echo_eligible
+            && raw_command_starts_complete_line(raw, self.command)
+            && strip_assumed_tx_echo_text(cleaned.to_string(), self.command, true).1;
+        // 候選仍用來分類，但若字面落在可剝除的 echo 內，不可先裁壞該 echo。
+        if assumed_echo && cut.as_ref().is_some_and(|range| {
+            range.start < self.command.chars().count()
+        }) {
+            cut = None;
+        }
+        let from = output_start.unwrap_or(0);
+        let body: String = cleaned.chars().enumerate().filter_map(|(i, ch)| {
+            (i >= from && !cut.as_ref().is_some_and(|r| r.contains(&i))).then_some(ch)
+        }).collect();
+        let mut body = body.trim_matches('\n').to_string();
+        if output_start.is_some() { body = strip_repeated_echo_compat(&body, self.command); }
+        else if assumed_echo {
+            body = strip_assumed_tx_echo_text(body, self.command, true).0;
+        }
+        (body, cut, assumed_echo)
+    }
+
+    /// C-1a：期限快照認不出候選時，依先前（t_c）那次的候選位置裁切。`raw_at_candidate` 是同一快照截到該批
+    /// 為止的文字，`decision` 是對它的判定；保留候選之後已到達的內容。兩份清理後文字對不上時回 `None`，
+    /// 由呼叫端沿用既有的不裁切 stdout。
+    pub(crate) fn stdout_cut_at_candidate(
+        &self,
+        raw: &str,
+        raw_at_candidate: &str,
+        decision: &CompletionDecision,
+        line_prefix_before_from: Option<&str>,
+        tx_boundary_echo_eligible: bool,
+    ) -> Option<String> {
+        let (cleaned, source_ranges) = clean_text_with_source_ranges(raw);
+        if !cleaned.starts_with(&clean_text(raw_at_candidate)) {
+            return None;
+        }
+        let output_start = self.proven_output_start(raw, &cleaned, &source_ranges, line_prefix_before_from);
+        let cut = decision.cut_start.map(|start| start..decision.candidate_end);
+        Some(self.stdout_without_range(raw, &cleaned, output_start, cut, tx_boundary_echo_eligible).0)
     }
 
     /// 已結束的文字箭頭雖符合 regex，仍不得完成；期限時須保留輸出並禁止救援。

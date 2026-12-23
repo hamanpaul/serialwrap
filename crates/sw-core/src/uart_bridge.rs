@@ -84,7 +84,8 @@ pub(crate) struct LineQuietWait {
     /// 命令送出前的活動世代；測試事件據此略過命令之前的活動。
     #[cfg_attr(not(feature = "test-fakes"), allow(dead_code))]
     initial_generation: u64,
-    candidate_since: std::cell::Cell<Option<Mono>>,
+    /// t_c：第一個合格候選所在的發布批次。
+    candidate: std::cell::Cell<Option<PublishedBatch>>,
     /// 已為 t_c 檢查過的 RX 絕對字元位置；其後發布的批次才需要回溯。
     probed_end: std::cell::Cell<u64>,
 }
@@ -92,8 +93,9 @@ pub(crate) struct LineQuietWait {
 /// 等待者一次讀到多批、而最新快照沒有合格候選時，最多逐批回溯幾批找 t_c；洪水輸出時不讓分類成本隨積壓放大。
 const STARVATION_BACKTRACK_BATCHES: usize = 4;
 
-/// 等待者尚未逐批檢查過的一次視窗發布。
-struct PublishedBatch {
+/// 一次視窗發布：該批結尾的 RX 絕對字元位置、水位與發布時刻。
+#[derive(Clone, Copy)]
+pub(crate) struct PublishedBatch {
     end_offset: u64,
     watermark: (u64, u64),
     published_at: Mono,
@@ -112,7 +114,7 @@ impl LineQuietWait {
             starvation_cap_ns: crate::line_quiet::starvation_cap_ns(quiet_ns),
             tx_at,
             initial_generation,
-            candidate_since: std::cell::Cell::new(None),
+            candidate: std::cell::Cell::new(None),
             probed_end: std::cell::Cell::new(from),
         }
     }
@@ -121,12 +123,17 @@ impl LineQuietWait {
         self.quiet_ns
     }
 
-    /// 上次檢查之後發布的批次，依發布順序（呼叫端持有視窗鎖）。
-    fn unprobed_batches(&self, window: &RxWindow) -> Vec<PublishedBatch> {
+    /// 本命令第一個合格候選（t_c）所在的批次。連線世代或 profile 已變時由呼叫端判定失效。
+    pub(crate) fn candidate(&self) -> Option<PublishedBatch> {
+        self.candidate.get()
+    }
+
+    /// 上次檢查之後、`until` 以前收到的批次，依發布順序（呼叫端持有視窗鎖）。
+    fn unprobed_batches(&self, window: &RxWindow, until: Mono) -> Vec<PublishedBatch> {
         window
             .rx_events
             .iter()
-            .filter(|event| event.end_offset > self.probed_end.get())
+            .filter(|event| event.mono_ns <= until && event.end_offset > self.probed_end.get())
             .map(|event| PublishedBatch {
                 end_offset: event.end_offset,
                 watermark: event.watermark,
@@ -137,11 +144,13 @@ impl LineQuietWait {
 
     /// 以與採用相同的純分類找 t_c。t_c 是候選「發布」的時刻，不是等待者讀到的時刻：等待者一次讀到多批時，
     /// 依序以各批發布當下的內容回溯，取第一個合格的批次。`published_at` 為 `snapshot` 最後一批的發布時刻。
+    /// `max_backtrack`：最新快照沒有合格候選時，積壓不超過此批數才回溯。
     fn probe_candidate<T>(
         &self,
         snapshot: &RxSnapshot,
         batches: &[PublishedBatch],
         published_at: Mono,
+        max_backtrack: usize,
         matches: &mut impl FnMut(&RxSnapshot) -> Option<T>,
     ) {
         let end = snapshot
@@ -149,24 +158,29 @@ impl LineQuietWait {
             .saturating_add(snapshot.text.chars().count() as u64);
         self.probed_end.set(self.probed_end.get().max(end));
         let latest = matches(snapshot).is_some();
-        let earlier = batches.iter().filter(|batch| batch.end_offset < end);
-        let first = if latest || batches.len() <= STARVATION_BACKTRACK_BATCHES {
+        let mut earlier = batches.iter().filter(|batch| batch.end_offset < end);
+        let first = if latest || batches.len() <= max_backtrack {
             earlier
-                .map(|batch| (batch.published_at, snapshot.as_published_at(batch)))
-                .find_map(|(at, snapshot)| matches(&snapshot).map(|_| at))
+                .find(|batch| matches(&snapshot.as_published_at(batch)).is_some())
+                .copied()
         } else {
             None
         };
-        if let Some(since) = first.or(latest.then_some(published_at)) {
-            self.candidate_since.set(Some(since));
+        let found = first.or(latest.then_some(PublishedBatch {
+            end_offset: end,
+            watermark: snapshot.watermark,
+            published_at,
+        }));
+        if found.is_some() {
+            self.candidate.set(found);
         }
     }
 
     /// 飢餓上限到期時刻 t_c＋C；還沒有合格候選時為 `None`。
     fn starvation_due(&self) -> Option<Mono> {
-        self.candidate_since
+        self.candidate
             .get()
-            .map(|since| since.saturating_add(self.starvation_cap_ns))
+            .map(|batch| batch.published_at.saturating_add(self.starvation_cap_ns))
     }
 }
 
@@ -4923,11 +4937,17 @@ impl RxShared {
                     {
                         probed_revision = Some(window.revision);
                         let published_at = window.line_published_mono;
-                        let batches = wait.unprobed_batches(&window);
+                        let batches = wait.unprobed_batches(&window, Mono::MAX);
                         let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex);
                         drop(window);
                         drop(human);
-                        wait.probe_candidate(&snapshot, &batches, published_at, &mut matches);
+                        wait.probe_candidate(
+                            &snapshot,
+                            &batches,
+                            published_at,
+                            STARVATION_BACKTRACK_BATCHES,
+                            &mut matches,
+                        );
                         continue;
                     }
                     #[cfg(feature = "test-fakes")]
@@ -5196,7 +5216,7 @@ impl RxShared {
         {
             hook();
         }
-        let deadline_snapshot = {
+        let (deadline_snapshot, unprobed) = {
             let human = self
                 .actor_dispatch_gate
                 .state
@@ -5204,7 +5224,10 @@ impl RxShared {
                 .unwrap_or_else(|error| error.into_inner());
             let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
             let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            snapshot_from_window_at(
+            let unprobed = quiet
+                .filter(|wait| wait.quiet_ns != 0 && wait.candidate().is_none())
+                .map(|wait| (wait, wait.unprobed_batches(&window, deadline), window.line_published_mono));
+            let snapshot = snapshot_from_window_at(
                 &window,
                 from,
                 deadline,
@@ -5212,8 +5235,13 @@ impl RxShared {
                 watermark_before,
                 &human,
                 active_prompt_regex,
-            )
+            );
+            (snapshot, unprobed)
         };
+        // C-1a：期限前已發布、等待者還沒看過的批次也要找 t_c；只在期限做一次，積壓全部回溯。
+        if let Some((wait, batches, published_at)) = unprobed.filter(|(_, batches, _)| !batches.is_empty()) {
+            wait.probe_candidate(&deadline_snapshot, &batches, published_at, usize::MAX, &mut matches);
+        }
         let observation = quiet.map(|wait| LineDecisionObservation {
             quiet_required_ns: wait.quiet_ns,
             quiet_anchor_mono_ns: wait.tx_at.max(deadline_snapshot.line_activity_mono),
@@ -5443,7 +5471,7 @@ pub struct RxSnapshot {
 
 impl RxSnapshot {
     /// 同一快照在較早一批發布當下的內容：只保留到該批為止的文字與其水位。
-    fn as_published_at(&self, batch: &PublishedBatch) -> RxSnapshot {
+    pub(crate) fn as_published_at(&self, batch: &PublishedBatch) -> RxSnapshot {
         let chars = usize::try_from(batch.end_offset.saturating_sub(self.base)).unwrap_or(usize::MAX);
         RxSnapshot {
             text: self.text.chars().take(chars).collect(),
