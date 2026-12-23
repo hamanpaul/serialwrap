@@ -29,6 +29,8 @@ pub struct HumanTxTag {
     pub len: usize,
     /// actor 接收當下的判定；回放與 backlog 只沿用，不重拍。
     pub(crate) secret_tx: Option<SecretTx>,
+    /// issue 355（BC-28）：已離線 client 的孤兒輸入回放；身分保留到 lane 結算（送出或丟棄並記錄恰一次）。
+    pub(crate) orphan: Option<crate::deferred::OrphanMark>,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -50,6 +52,7 @@ impl HumanTxTag {
             class,
             len,
             secret_tx: None,
+            orphan: None,
         }
     }
 }
@@ -102,22 +105,36 @@ impl HumanLane {
             || self.backlog.iter().any(|b| b.tag.client_id == client_id)
     }
 
-    /// 該 console 尚有已受理、未出列的 Human TX backlog。
+    /// 該 console 尚有已受理、未出列的 Human TX backlog（issue 355：孤兒輸入回放不屬於 console，不計入）。
     pub fn has_backlogged_for(&self, client_id: &str, lifetime: u64) -> bool {
         self.backlog.iter().any(|item| {
-            item.tag.client_id == client_id
+            item.tag.orphan.is_none()
+                && item.tag.client_id == client_id
                 && item.tag.client_lifetime == lifetime
         })
     }
 
-    /// 該 console 是否仍有在途、排隊或 Phase 1 orphan 工作。
+    /// 該 console 是否仍有在途、排隊或 Phase 1 orphan 工作（issue 355：孤兒輸入回放不計入，不延後 console 移除）。
     pub fn has_outstanding_for(&self, client_id: &str, lifetime: u64) -> bool {
+        self.in_flight.as_ref().is_some_and(|job| {
+            job.tag.orphan.is_none()
+                && job.tag.client_id == client_id
+                && job.tag.client_lifetime == lifetime
+        }) || self.backlog.iter().any(|item| {
+            item.tag.orphan.is_none()
+                && item.tag.client_id == client_id
+                && item.tag.client_lifetime == lifetime
+        }) || self.orphan_client.as_ref().is_some_and(|(id, life)| {
+            id == client_id && *life == lifetime
+        })
+    }
+
+    /// issue 355：該 client（同一 lifetime）在 lane 中是否還有任何項目（含孤兒輸入回放）。
+    pub(crate) fn has_any_for(&self, client_id: &str, lifetime: u64) -> bool {
         self.in_flight.as_ref().is_some_and(|job| {
             job.tag.client_id == client_id && job.tag.client_lifetime == lifetime
         }) || self.backlog.iter().any(|item| {
             item.tag.client_id == client_id && item.tag.client_lifetime == lifetime
-        }) || self.orphan_client.as_ref().is_some_and(|(id, life)| {
-            id == client_id && *life == lifetime
         })
     }
 
@@ -177,6 +194,11 @@ impl HumanLane {
         }
     }
 
+    /// issue 355：drain Phase 1 後仍待晚到結算的那筆 seq。
+    pub(crate) fn phase1_orphan_seq(&self) -> Option<u64> {
+        self.orphan.map(|(seq, _, _)| seq)
+    }
+
     pub fn pop_front(&mut self) -> Option<BacklogItem> {
         let item = self.backlog.pop_front()?;
         self.backlog_bytes -= item.payload.len();
@@ -224,11 +246,12 @@ impl HumanLane {
     }
 
     /// 清掉該 client 的 backlog（detach／drop／溢位）；回傳被丟棄的項目（依原順序）。
+    /// issue 355：孤兒輸入回放不依附 console，不在此移除（由 lane 照常送出，或於失效點丟棄並記錄）。
     pub fn remove_client(&mut self, client_id: &str) -> Vec<BacklogItem> {
         let mut out = Vec::new();
         let mut keep = VecDeque::with_capacity(self.backlog.len());
         for item in self.backlog.drain(..) {
-            if item.tag.client_id == client_id {
+            if item.tag.client_id == client_id && item.tag.orphan.is_none() {
                 self.backlog_bytes -= item.payload.len();
                 out.push(item);
             } else {
@@ -264,7 +287,9 @@ impl HumanLane {
         self.backlog
             .iter()
             .filter(|item| {
-                item.tag.client_id == client_id
+                // issue 355：孤兒輸入回放由失效點另行記錄，不併入延後移除的拒絕紀錄。
+                item.tag.orphan.is_none()
+                    && item.tag.client_id == client_id
                     && item.tag.client_lifetime == lifetime
             })
             .fold((0usize, 0usize, None), |(bytes, count, epoch), item| {
@@ -476,6 +501,7 @@ mod tests {
             class: TxClass::HumanRaw,
             len: 1,
             secret_tx: None,
+            orphan: None,
         }
     }
 

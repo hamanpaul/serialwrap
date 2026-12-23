@@ -694,6 +694,16 @@ pub struct SessionCore {
     custody_poll_armed: bool,
     /// issue 364：人機仲裁閘門的等待命令與計時器。
     human_gate: human_gate::HumanGateState,
+    /// issue 355：孤兒輸入到期計時應排定的時刻（`None`＝不應有任何 `OrphanInputExpiry`）。
+    orphan_timer_at: Option<Mono>,
+    /// issue 355：`orphan_timer_at` 自上次取用後已改變。
+    orphan_timer_dirty: bool,
+    /// issue 355：已離線 client（同一 lifetime）的離線標記；只在其仍有 lane 項目或延後移除時保留（restore_front 用）。
+    offline_marks: HashMap<(String, u64), crate::deferred::OrphanMark>,
+    /// issue 355（O8）：在途孤兒回放於 BC-02 失效時記下的 reason（以 lane seq 為 key），結算為未送出時據以記錄。
+    orphan_inflight_reasons: HashMap<u64, &'static str>,
+    /// issue 355（O5）：沒有 effect 出口的路徑（撤銷回放授權時放回前端）產生的孤兒丟棄紀錄，於事件結尾送出。
+    orphan_pending_fx: Vec<Effect>,
     /// 單次事件的帳本觀測值；事件結束即丟棄，不保存第二份生命週期狀態。
     custody_observation: Option<crate::custody::CustodyBarrier>,
     /// 本事件明確發出 AdoptBridge 的 epoch；不能從既有 conn_epoch 推定這次已完成所有權移交。
@@ -1128,6 +1138,11 @@ impl SessionCore {
             release_claim: None,
             custody_poll_armed: false,
             human_gate: human_gate::HumanGateState::default(),
+            orphan_timer_at: None,
+            orphan_timer_dirty: false,
+            offline_marks: HashMap::new(),
+            orphan_inflight_reasons: HashMap::new(),
+            orphan_pending_fx: Vec::new(),
             custody_observation: None,
             custody_transfers: Vec::new(),
             custody_attach_replies: Vec::new(),
@@ -1395,6 +1410,7 @@ impl SessionCore {
 
         let mut effects = self.dispatch_with_handoff(ev, now);
         effects.0.extend(self.human_gate_after_event(now));
+        effects.0.extend(self.orphan_input_after_event(now));
         effects
     }
 
@@ -6909,6 +6925,7 @@ impl SessionCore {
             TimerEvent::BindWaitTimeout { id } => self.bind_wait_timeout(id, now),
             TimerEvent::CustodyPoll => self.custody_poll(now),
             TimerEvent::HumanGateExpiry { at } => self.human_gate_timer(at),
+            TimerEvent::OrphanInputExpiry { at } => self.orphan_input_timer(at),
             _ => Vec::new(),
         }
     }

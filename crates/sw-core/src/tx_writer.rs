@@ -126,6 +126,14 @@ impl SecretTx {
             ..Self::default()
         }
     }
+
+    /// `test-fakes`：接收當下是否處於 human 密碼窗口（line 命令據此整行遮罩）。
+    #[cfg(feature = "test-fakes")]
+    pub fn window_active_for_test(&self) -> bool {
+        self.window_snapshot
+            .and_then(|snapshot| snapshot.generation())
+            .is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

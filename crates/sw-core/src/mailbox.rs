@@ -285,6 +285,8 @@ pub enum TimerEvent {
     BindWaitTimeout { id: u64 },
     /// issue 364（BC-27）：人機仲裁閘門的等待到期檢查（`at` 為排程時刻）；只在有命令等待 human 行時排程。
     HumanGateExpiry { at: crate::Mono },
+    /// issue 355（BC-28）：孤兒輸入的保留期限到期檢查（`at` 為排程時刻）；只在有孤兒輸入時排程。
+    OrphanInputExpiry { at: crate::Mono },
 }
 
 /// `DeviceDetached` 原因（→ `DEVICE_REMOVED`／`DEVICE_REBOUND_REQUIRED`）。
