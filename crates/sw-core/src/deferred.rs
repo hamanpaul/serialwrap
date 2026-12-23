@@ -60,6 +60,18 @@ fn orphan_key(client_id: &str, client_lifetime: u64) -> String {
     format!("{client_id}\u{0}{client_lifetime}")
 }
 
+/// 截到前 `kept` 位元組；分段跨過切點時保留段沿用該分段的 secret 判定。
+fn truncate_entry(e: &mut DeferredEntry, kept: usize) {
+    e.bytes.truncate(kept);
+    e.spans.retain_mut(|span| {
+        if span.start >= kept {
+            return false;
+        }
+        span.len = span.len.min(kept - span.start);
+        true
+    });
+}
+
 fn new_entry(client_id: &str, client_lifetime: u64, input_epoch: u64) -> DeferredEntry {
     DeferredEntry {
         client_lifetime,
@@ -294,20 +306,45 @@ impl DeferredBuffer {
             fragment: total - kept,
         };
         if kept > 0 {
-            e.bytes.truncate(kept);
-            e.spans.retain_mut(|span| {
-                if span.start >= kept {
-                    return false;
-                }
-                span.len = span.len.min(kept - span.start);
-                true
-            });
+            truncate_entry(&mut e, kept);
             e.orphan = Some(mark);
             let key = orphan_key(client_id, e.client_lifetime);
             let index = index.min(self.entries.len());
             self.entries.shift_insert(index, key, e);
         }
         Some(split)
+    }
+
+    /// issue 355（O2、O8）：回放放回前端後，已離線 client（同一 lifetime）的孤兒 entry 依合併後內容重新切割：
+    /// 最後一個行終止符之後的殘片截去並回傳其摘要（不含內容）；沒有完整行時整筆移除。line-buffer console 的孤兒
+    /// 整行一律視為完整行。切點落在分段中間時，保留段沿用該分段的 secret 判定。沒有殘片時回 `None`。
+    pub(crate) fn resplit_orphan(&mut self, client_id: &str, client_lifetime: u64) -> Option<OrphanDrop> {
+        let key = orphan_key(client_id, client_lifetime);
+        let e = self.entries.get_mut(&key)?;
+        if e.orphan.is_none_or(|mark| mark.line_console) {
+            return None;
+        }
+        let total = e.bytes.len();
+        let kept = e
+            .bytes
+            .iter()
+            .rposition(|byte| matches!(byte, b'\r' | b'\n'))
+            .map_or(0, |last| last + 1);
+        if kept == total {
+            return None;
+        }
+        let drop = OrphanDrop {
+            client_id: e.client_id.clone(),
+            client_lifetime: e.client_lifetime,
+            input_epoch: e.input_epoch,
+            bytes: total - kept,
+        };
+        if kept == 0 {
+            self.entries.shift_remove(&key);
+        } else {
+            truncate_entry(e, kept);
+        }
+        Some(drop)
     }
 
     /// issue 355：取出符合條件的孤兒輸入（其他 entry 順序不變），回傳丟棄紀錄所需的摘要。

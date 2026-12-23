@@ -702,6 +702,8 @@ pub struct SessionCore {
     offline_marks: HashMap<(String, u64), crate::deferred::OrphanMark>,
     /// issue 355（O8）：在途孤兒回放於 BC-02 失效時記下的 reason（以 lane seq 為 key），結算為未送出時據以記錄。
     orphan_inflight_reasons: HashMap<u64, &'static str>,
+    /// issue 355（O5）：沒有 effect 出口的路徑（撤銷回放授權時放回前端）產生的孤兒丟棄紀錄，於事件結尾送出。
+    orphan_pending_fx: Vec<Effect>,
     /// 單次事件的帳本觀測值；事件結束即丟棄，不保存第二份生命週期狀態。
     custody_observation: Option<crate::custody::CustodyBarrier>,
     /// 本事件明確發出 AdoptBridge 的 epoch；不能從既有 conn_epoch 推定這次已完成所有權移交。
@@ -1138,6 +1140,7 @@ impl SessionCore {
             orphan_timer_dirty: false,
             offline_marks: HashMap::new(),
             orphan_inflight_reasons: HashMap::new(),
+            orphan_pending_fx: Vec::new(),
             custody_observation: None,
             custody_transfers: Vec::new(),
             custody_attach_replies: Vec::new(),

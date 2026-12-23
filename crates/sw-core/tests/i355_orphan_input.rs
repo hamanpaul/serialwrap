@@ -781,45 +781,94 @@ fn i355_reconnect_preserves_arrival_order() {
     assert_actor_no_record(h, NEW_HUMAN, "D09：結束時");
 }
 
-/// D10：deferred 含密碼分段與一般分段，離線後送出：WAL、mirror 與 console 只有遮罩，沒有明文；
-/// 另一格密碼分段為殘片時，丟棄紀錄只有 bytes。
+/// D10：deferred 含密碼分段與一般分段，離線後送出（機密分段恰送出一次）；板子回顯密碼與一般輸出後，WAL、mirror、
+/// 觀察 console 與 agent log 都只有等長遮罩，沒有明文；另一格密碼分段為殘片時，丟棄紀錄只有 bytes。
 #[test]
 fn i355_orphan_secret_masked() {
     const SECRET: &[u8] = b"s3cr3tPW";
     // 完整行：`s3cr3tPW\r` 為密碼分段、`echo P\r` 為一般分段（同一次輸入）。
     {
-        let mut g = gate_rig_on(ready_rig(PASSWORD_PROFILE));
-        let (observer, _) = g.attach_console(OBSERVER);
-        let h = &g.h;
+        let log_tmp = tempfile::tempdir().expect("agent log 目錄");
+        let log_dir = log_tmp.path().join("logs").to_string_lossy().into_owned();
+        let profile = PASSWORD_PROFILE.replace("    timeout_s: 2.0\n", &format!("    timeout_s: 2.0\n    log_dir: {log_dir}\n"));
+        // 觀察 console 須收到 reader 經 hub 扇出的 RX，改用內建 hub 的受控時鐘測試台（GateRig 的 hub 未接 reader）。
+        let rig = ActorRig::new_with_hub_controlled_clock(&profile);
+        rig.rx.set_line_quiet_override_for_test(None);
+        let rig = rig.ready_with_prompt(READY_PROMPT.as_bytes());
+        let h = &rig;
+        let human = h.attach_pty_console(HUMAN);
+        let observer = h.attach_pty_console(OBSERVER);
+        let start = h.request(SessionRequest::LogStart);
+        assert_eq!(start.get("ok"), Some(&PyValue::Bool(true)), "D10：agent log capture 啟動：{start:?}");
+        let log_path = start
+            .get("log_path")
+            .and_then(PyValue::as_str)
+            .expect("log_start 應回 log_path")
+            .to_string();
         let (t0, a) = start_a(h, 2.0);
         advance_to(h, t0 + 5 * MS);
         h.inject_rx_reader_processed(b"Password: ");
         let mut input = SECRET.to_vec();
         input.extend_from_slice(b"\recho P\r");
-        defer_input(h, &g.console, t0, &input);
-        hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
+        defer_input(h, &human, t0, &input);
+        hangup_at(h, &human, HUMAN, t0 + 20 * MS);
         assert_actor_no_record(h, HUMAN, "D10：完整行離線後");
         finish_a(h, &a, t0 + SEC);
-        h.wait_for("回放寫出", |h| !human_tx_rows(h).is_empty());
+        h.wait_for("一般分段回放寫出", |h| {
+            human_tx_rows(h).iter().any(|r| row_payload(r).ends_with(b"echo P\r"))
+        });
         h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
-        advance_to(h, t0 + 3 * SEC);
+        // 板子回顯密碼（明文）與一般輸出；等 RX 已處理且 human 行結案（明確事件）。
+        let mut echo = SECRET.to_vec();
+        echo.extend_from_slice(b"\r\nroot@t:/# echo P\r\nP\r\nroot@t:/# ");
+        h.inject_rx_reader_processed(&echo);
+        h.wait_for("human 行結案", |h| !h.rx.human_tx_state().pending_human);
+        h.wait_for("觀察 console 已收到回顯", |_| observer.written().ends_with(b"P\r\nroot@t:/# "));
+        let _ = h.get_state();
+        let stop = h.request(SessionRequest::LogStop);
+        assert_eq!(stop.get("ok"), Some(&PyValue::Bool(true)), "D10：agent log capture 停止：{stop:?}");
         let rows = human_tx_rows(h);
-        assert!(!rows.is_empty(), "D10：孤兒完整行照送");
-        let secret_text = String::from_utf8_lossy(SECRET).to_string();
         let wal_text: String = h
             .wal_all_rows()
             .iter()
             .map(|row| format!("{row:?}") + &String::from_utf8_lossy(&row_payload(row)))
             .collect();
-        assert!(!wal_text.contains(&secret_text), "D10：WAL 不得含明文");
         let mirror = String::from_utf8_lossy(&h.wal_mirror_bytes()).into_owned();
-        assert!(!mirror.contains(&secret_text), "D10：mirror 不得含明文：{mirror:?}");
-        assert!(mirror.contains("echo P"), "D10：一般分段照常出現在 mirror：{mirror:?}");
         let shown = String::from_utf8_lossy(&observer.written()).into_owned();
-        assert!(!shown.contains(&secret_text), "D10：console 不得含明文：{shown:?}");
-        let sent: Vec<u8> = rows.iter().flat_map(row_payload).collect();
-        assert!(!String::from_utf8_lossy(&sent).contains(&secret_text), "D10：WAL TX payload 只有遮罩");
-        assert_eq!(rows.iter().filter(|r| row_payload(r).ends_with(b"echo P\r")).count(), 1, "D10：一般分段恰好一次");
+        let agent_log = String::from_utf8_lossy(&std::fs::read(&log_path).expect("agent log 檔")).into_owned();
+        let secret_text = String::from_utf8_lossy(SECRET).to_string();
+        let mask = "*".repeat(SECRET.len());
+        // 機密分段成功送出恰一次（UART 實際寫出；WAL 不記其 TX payload，只留一筆 secret_tx META）。
+        let uart = h.dev.tx_since(0);
+        let mut secret_line = SECRET.to_vec();
+        secret_line.push(b'\r');
+        let count = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).filter(|w| *w == needle).count();
+        assert_eq!(count(&uart, &secret_line), 1, "D10：機密分段恰好送出一次");
+        assert_eq!(count(&uart, b"echo P\r"), 1, "D10：一般分段恰好送出一次");
+        assert!(
+            uart.windows(secret_line.len()).position(|w| w == secret_line.as_slice())
+                < uart.windows(7).position(|w| w == b"echo P\r"),
+            "D10：依原輸入順序送出"
+        );
+        let secret_metas: Vec<PyDict> = h
+            .wal_meta_events()
+            .into_iter()
+            .filter(|m| m.get("event").and_then(PyValue::as_str) == Some("secret_tx"))
+            .collect();
+        assert_eq!(secret_metas.len(), 1, "D10：機密分段恰一筆 secret_tx META：{secret_metas:?}");
+        assert_sent_once(h, b"echo P\r", HUMAN, "D10：一般分段");
+        assert!(
+            rows.iter().all(|r| !String::from_utf8_lossy(&row_payload(r)).contains(&secret_text)),
+            "D10：WAL TX payload 不得含明文"
+        );
+        assert!(!wal_text.contains(&secret_text), "D10：WAL 不得含明文");
+        assert!(wal_text.contains(&mask), "D10：WAL RX 應有等長遮罩");
+        for (name, text) in [("mirror", &mirror), ("console", &shown), ("agent log", &agent_log)] {
+            assert!(!text.contains(&secret_text), "D10：{name} 不得含明文：{text:?}");
+            assert!(text.contains(&mask), "D10：{name} 應有等長遮罩：{text:?}");
+            assert!(text.contains("echo P"), "D10：{name} 照常出現一般分段：{text:?}");
+        }
+        assert_actor_no_record(h, HUMAN, "D10：完整行送出後");
     }
     // 殘片：密碼分段沒有終止符。
     {
@@ -850,6 +899,9 @@ fn i355_overflow_unchanged() {
     };
     assert_eq!(overflow(h), 0, "D11：剛好等於上限時不溢位");
     defer_input(h, &g.console, t0, b"\r");
+    // 溢位 WARNING 可能晚於 defer_input 的屏障（hub 分批交付大量輸入）；等明確事件後再斷言恰一次。
+    h.wait_for("溢位 WARNING 已寫出", |h| overflow(h) > 0);
+    let _ = h.get_state();
     assert_eq!(overflow(h), 1, "D11：超過上限整段清空並記一次 WARNING");
     hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
     let _ = h.get_state();
@@ -872,10 +924,16 @@ fn i355_orphan_line_opens_gate_until_expiry() {
     hangup_at(h, &g.console, HUMAN, t0 + 20 * MS);
     finish_a(h, &a, t0 + SEC);
     wait_replay_tx(h, b"vi x\r");
-    let t_replay = h.clock.mono_ns();
     assert_sent_once(h, b"vi x\r", HUMAN, "D12");
+    // replay TX 的實際時刻取 WAL TX 列的 mono_ts_ns：A 的 prompt 可能在 finish_a 推進 900 ms 之前就已判定完成，
+    // 回放因此早於推進後的時鐘寫出，不能以推進後的時鐘當作 replay TX 時刻。
+    let t_replay = tx_rows_of(h, b"vi x\r")[0]
+        .get("mono_ts_ns")
+        .and_then(PyValue::as_i64)
+        .expect("TX 列應有 mono_ts_ns") as u64;
+    assert!(t_replay <= h.clock.mono_ns(), "D12：replay TX 不晚於目前時鐘");
     let b = submit(h, "printf X");
-    advance_to(h, t_replay + MS);
+    advance_to(h, (t_replay + MS).max(h.clock.mono_ns()));
     h.inject_rx_reader_processed(b"vi x\r\n");
     let w = W.as_nanos() as u64;
     advance_to(h, t_replay + w - 1);
@@ -1295,5 +1353,114 @@ fn i355_orphan_line_overflow_recorded() {
         assert!(admitted.is_empty(), "{what}：不得送出：{admitted:?}");
         let warns = warns_for(&h.warns(), "line");
         assert_one_drop(&harness_rejections(&h, "line"), &warns, "line", reason, input.len(), &input, &what);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 第二輪審查補測（G1、G2）
+// ---------------------------------------------------------------------------
+
+/// G1：回放先出列成為在途（client 仍在線、沒有 backlog），client 才離線，接著遇到 BC-02 失效點（boot banner），
+/// 在途那筆回報 `NotSubmitted`／`InputStale`：照實際失效 reason（boot_banner）恰記錄一次 WARNING 與 META，
+/// 沒有成功送出的 human TX。
+#[test]
+fn i355_inflight_replay_then_disconnect_invalidated() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    h.set_auto_complete_human_tx(false);
+    let a = h.start_foreground_command("sleep 1");
+    h.input("c1", H_LINE);
+    assert_eq!(h.deferred_len("c1"), H_LINE.len(), "G1：進 deferred");
+    let fx = finish_op(&mut h, a.op_id);
+    assert_eq!(
+        human_txs(&fx),
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), H_LINE.to_vec())],
+        "G1：回放在途（client 仍在線）"
+    );
+    h.disconnect("c1");
+    assert!(!h.core.human_console().consoles.contains_key("c1"), "G1：立即離線");
+    assert_harness_no_record(&h, "c1", "G1：離線之後");
+    h.rx(BANNER);
+    assert_harness_no_record(&h, "c1", "G1：結算之前");
+    let settled = h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::InputStale));
+    assert!(human_txs(&settled).is_empty(), "G1：結算後不得重送");
+    let warns = warns_for(&h.warns(), "c1");
+    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "boot_banner", H_LINE.len(), H_LINE, "G1");
+    assert!(
+        !h.warns().iter().any(|w| w.contains("client_id=c1") && w.contains("stale_epoch")),
+        "G1：不得改記 stale_epoch：{:?}",
+        h.warns()
+    );
+    assert_eq!(count_tx(&h.tx_order(), H_LINE), 1, "G1：只有那一次未送出的嘗試");
+}
+
+/// G2：回放已出列但尚未寫入，client 離線後因 ReplayRevoked 回報 `NotSubmitted` 而放回前端：放回時照 O2 切割，
+/// 殘片以 `client_gone_fragment` 恰記錄一次並丟棄，完整行（若有）在下一個 replay 點恰好送出一次。
+#[test]
+fn i355_restored_replay_of_gone_client_fragment_split() {
+    const FRAGMENT: &[u8] = b"echo HA";
+    for (input, kept) in [(FRAGMENT.to_vec(), None), ([H_LINE, FRAGMENT].concat(), Some(H_LINE))] {
+        let what = format!("G2 input={:?}", String::from_utf8_lossy(&input));
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        h.attach_pty_console("c1", true);
+        h.set_auto_complete_human_tx(false);
+        let a = h.start_foreground_command("sleep 1");
+        h.input("c1", &input);
+        assert_eq!(h.deferred_len("c1"), input.len(), "{what}：進 deferred");
+        let fx = finish_op(&mut h, a.op_id);
+        assert_eq!(
+            human_txs(&fx),
+            vec![(TxClass::HumanReplay, "human:c1".to_string(), input.clone())],
+            "{what}：回放在途（client 仍在線，尚未切割）"
+        );
+        h.disconnect("c1");
+        assert_harness_no_record(&h, "c1", &format!("{what}：離線之後"));
+        let (adm, _) = h.fg_begin(true);
+        let revoked = h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::ReplayRevoked));
+        assert!(human_txs(&revoked).is_empty(), "{what}：撤銷期間不得送出");
+        let warns = warns_for(&h.warns(), "c1");
+        assert_one_drop(
+            &harness_rejections(&h, "c1"),
+            &warns,
+            "c1",
+            "client_gone_fragment",
+            FRAGMENT.len(),
+            FRAGMENT,
+            &format!("{what}：放回當下"),
+        );
+        let mut later = human_txs(&h.fg_finish(adm));
+        if !later.is_empty() {
+            let (_, _, payload) = later[0].clone();
+            later.extend(human_txs(&h.complete_human_tx(TxOutcome::Completed(payload.len()), None)));
+        }
+        let sent: Vec<Vec<u8>> = later.iter().map(|(_, _, p)| p.clone()).collect();
+        match kept {
+            Some(line) => {
+                assert_eq!(sent, vec![line.to_vec()], "{what}：只送出完整行，且恰好一次");
+                assert_eq!(later[0].0, TxClass::HumanReplay, "{what}");
+                assert_eq!(later[0].1, "human:c1", "{what}：source 為原 client");
+            }
+            None => assert!(sent.is_empty(), "{what}：純殘片不得送出：{sent:?}"),
+        }
+        assert!(
+            !h.tx_order()
+                .iter()
+                .skip(2) // A 的命令與放回前那一次未送出的嘗試
+                .any(|(_, p)| p.windows(FRAGMENT.len()).any(|w| w == FRAGMENT)),
+            "{what}：殘片不得在放回後送出：{:?}",
+            h.tx_order()
+        );
+        let warns = warns_for(&h.warns(), "c1");
+        assert_one_drop(
+            &harness_rejections(&h, "c1"),
+            &warns,
+            "c1",
+            "client_gone_fragment",
+            FRAGMENT.len(),
+            FRAGMENT,
+            &format!("{what}：結束時"),
+        );
     }
 }

@@ -1795,6 +1795,18 @@ impl ActorRig {
         )
     }
 
+    /// issue 355 D10：附 ConsoleHub（reader 的 RX 經 hub 送到 console）且時鐘只由測試推進的 actor rig。
+    pub fn new_with_hub_controlled_clock(profile_yaml: &str) -> ActorRig {
+        Self::new_inner_with_clock(
+            profile_yaml,
+            |_| {},
+            true,
+            sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
+            FakeClock::at(0, 0),
+        )
+    }
+
     /// BC-22 h2：自訂 WAL 輪替門檻的 actor rig，用於測試跨輪替與多頁查證範圍重建。
     pub fn new_with_wal_rotate(profile_yaml: &str, rotate_bytes: u64) -> ActorRig {
         ActorRig::new_inner(

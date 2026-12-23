@@ -526,7 +526,7 @@ impl SessionCore {
 
     /// 每個事件結尾：先處理逾時與世代改變，再依最早的孤兒離線時刻更新到期計時（O9：沒有孤兒輸入時不排計時器）。
     pub(super) fn orphan_input_after_event(&mut self, now: Mono) -> Vec<Effect> {
-        let mut fx = Vec::new();
+        let mut fx = std::mem::take(&mut self.orphan_pending_fx);
         if self.human.deferred_has_orphans() {
             self.drop_stale_orphans(now, &mut fx);
         }
@@ -843,13 +843,15 @@ impl SessionCore {
             self.record_orphan_drop(drop, reason.as_str(), fx);
         }
         // issue 355（O8）：在途的孤兒回放若因此未送出，結算時照該 reason 記錄一次。
-        if let Some(job) = self
+        if let Some(seq) = self
             .human
             .lane
             .in_flight_job()
-            .filter(|job| job.tag.orphan.is_some() && job.tag.input_epoch != epoch)
+            .filter(|job| self.replay_tag_is_orphan(&job.tag) && job.tag.input_epoch != epoch)
+            .map(|job| job.tag.seq)
         {
-            self.orphan_inflight_reasons.insert(job.tag.seq, reason.as_str());
+            // 含「回放先出列、client 才離線」者（tag 未帶孤兒標記，但 client 已離線）。
+            self.orphan_inflight_reasons.insert(seq, reason.as_str());
         }
         let mut dropped = self.human.deferred_mut().invalidate_all();
         let stale = self.human.lane.drop_stale(epoch);
@@ -1034,10 +1036,33 @@ impl SessionCore {
                 )
             })
             .collect();
+        let mut orphan_keys: Vec<(String, u64)> = Vec::new();
+        for (item, _) in &restored {
+            let key = (item.replay.client_id.clone(), item.replay.client_lifetime);
+            if item.orphan.is_some() && !orphan_keys.contains(&key) {
+                orphan_keys.push(key);
+            }
+        }
         let _ = self
             .human
             .deferred_mut()
             .restore_classified_front(restored, epoch);
+        // issue 355（O2、O5）：放回的孤兒輸入依同一 lifetime 合併後的內容重新切割；殘片照 O5 記錄後丟棄。紀錄於
+        // 本事件結尾（`orphan_input_after_event`）送出，因部分呼叫端（撤銷回放授權）沒有 effect 出口。
+        let mut fx = std::mem::take(&mut self.orphan_pending_fx);
+        for (client_id, lifetime) in orphan_keys {
+            if let Some(drop) = self.human.deferred_mut().resplit_orphan(&client_id, lifetime) {
+                self.record_orphan_drop(&drop, "client_gone_fragment", &mut fx);
+            }
+        }
+        self.orphan_pending_fx = fx;
+    }
+
+    /// issue 355（O8）：lane 的回放項目是否屬於孤兒輸入——已帶孤兒標記，或是回放（`HumanReplay`）而其 client
+    /// （同一 lifetime）已離線。延後移除中的 client 仍視為在線，其輸入由 `pending_console_input_rejections` 記錄。
+    fn replay_tag_is_orphan(&self, tag: &HumanTxTag) -> bool {
+        tag.orphan.is_some()
+            || (tag.class == TxClass::HumanReplay && !self.human.is_live(&tag.client_id, tag.client_lifetime))
     }
 
     // ---------------- human TX lane（D-15） ----------------
@@ -1181,7 +1206,10 @@ impl SessionCore {
                     fx.push(Effect::SettleTx { epoch, op_id });
                 }
                 let orphan_reason = self.orphan_inflight_reasons.remove(&tag.seq);
-                if report_matches && report.result.outcome == TxOutcome::NotSubmitted && tag.orphan.is_some() {
+                let orphan_unrecorded = tag.orphan.is_some()
+                    || (self.replay_tag_is_orphan(&tag)
+                        && !self.pending_console_input_rejections.contains_key(&tag.seq));
+                if report_matches && report.result.outcome == TxOutcome::NotSubmitted && orphan_unrecorded {
                     // issue 355（O8）：drain 前在途的孤兒回放未送出：照失效 reason 記錄一次。
                     let drop = OrphanDrop {
                         client_id: tag.client_id.clone(),
@@ -1224,8 +1252,10 @@ impl SessionCore {
             TxOutcome::Completed(n) => fx.push(self.tx_incomplete_warn(&cid, "partial", n, len)),
             TxOutcome::Unknown { confirmed } => fx.push(self.tx_incomplete_warn(&cid, "unknown", confirmed, len)),
             TxOutcome::NotSubmitted => {
-                if job.tag.input_epoch != self.generations.input_epoch && job.tag.orphan.is_some() {
-                    // issue 355（O8）：在途孤兒回放因 BC-02 失效未送出：照該 reason 記錄一次。
+                let stale = job.tag.input_epoch != self.generations.input_epoch;
+                if stale && pending_rejection.is_none() && self.replay_tag_is_orphan(&job.tag) {
+                    // issue 355（O8）：在途孤兒回放（含回放出列後 client 才離線者）因 BC-02 失效未送出：照實際失效
+                    // reason 記錄一次。延後移除中的 client 已由 pending rejection 記錄，不重複。
                     let drop = OrphanDrop {
                         client_id: cid.clone(),
                         client_lifetime: job.tag.client_lifetime,
@@ -1233,7 +1263,7 @@ impl SessionCore {
                         bytes: len,
                     };
                     self.record_orphan_drop(&drop, orphan_reason.unwrap_or("connection_changed"), &mut fx);
-                } else if job.tag.input_epoch != self.generations.input_epoch {
+                } else if stale {
                     if let Some(rejection) = pending_rejection {
                         self.record_console_input_rejection(
                             &rejection.client_id,
