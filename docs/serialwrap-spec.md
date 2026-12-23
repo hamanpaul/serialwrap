@@ -636,6 +636,12 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 - `loss_flag`
 - `meta`
 
+查詢（`log.tail_raw`、`log.tail_text`、`wal.range`）只讀現行 WAL 檔，輪替歸檔 `raw.wal.ndjson.<ts>` 不列入：
+
+- latest 模式（`log.tail_*` 不帶 `from_seq` 或為 null）回最新 N 筆；範圍模式（帶 `from_seq`）回 seq 大於 `from_seq` 的記錄，`limit` 滿時 `truncated=true`。
+- **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272）**：`log.tail_raw`／`log.tail_text` 的範圍模式回應在 `wal_file_exists` 之後多 `available_from_seq`（現行檔第一筆可見記錄的 seq，沒有記錄時為 null）與 `rotated_out`（`from_seq+1` 小於 `available_from_seq` 時為 true，表示 `from_seq` 之後有記錄已輪替到歸檔檔、本次結果不含，需要時直接讀歸檔檔），語意同 `wal.range`；兩欄與記錄取自同一份檔案快照。latest 模式不加這兩欄。Python 0.4.x 沒有這兩欄。
+- **讀法（Rust 0.5.3 起，issue 272）**：latest 模式由檔尾往前分塊讀，湊滿 N 筆即停；範圍模式由寫入端維護的稀疏位移索引（上限 64 KiB）定位後循序讀；`available_from_seq` 只讀現行檔第一列驗證；daemon 啟動以固定緩衝串流掃描取 seq 範圍。檔案被外部截斷、替換或與索引不符時放棄索引、從檔頭掃描。查詢只讀到開始時的檔案長度，讀檔期間不持有 WAL 寫入鎖。對外結果與 0.5.2 相同（上述 BC-36 兩欄除外）。
+
 ### 10.2 Mirror
 
 檔案：
