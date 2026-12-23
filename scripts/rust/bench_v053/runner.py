@@ -94,39 +94,49 @@ class WorkerRunner:
         (root / "tmp").mkdir(exist_ok=True)
         log_path = root / "worker.log"
         errors: list[str] = []
-        with open(log_path, "wb") as log:
-            p = subprocess.Popen(argv, env=env, cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                p.wait(scenario_timeout(scenario, params))
-            except subprocess.TimeoutExpired:
-                errors.append(f"worker 逾時（{scenario_timeout(scenario, params):.0f} s），已終止行程群組")
+        p: subprocess.Popen | None = None
+        res = RunResult()
+        left: list[int] = []
+        try:
+            with open(log_path, "wb") as log:
+                p = subprocess.Popen(argv, env=env, cwd=REPO_ROOT, stdin=subprocess.DEVNULL, stdout=log,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    p.wait(scenario_timeout(scenario, params))
+                except subprocess.TimeoutExpired:
+                    errors.append(f"worker 逾時（{scenario_timeout(scenario, params):.0f} s），已終止行程群組")
+                    rig.kill_group(p.pid)
+                    p.wait()
+            res = RunResult(errors=errors)
+            if result_path.exists():
+                data = json.loads(result_path.read_text(encoding="utf-8"))
+                res.values = data.get("values") or {}
+                res.errors += data.get("errors") or []
+                res.load = [float(x) for x in data.get("load") or []]
+                res.procs = data.get("procs")
+                res.extras = data.get("extras") or {}
+            else:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-600:]
+                res.errors.append(f"worker 沒有回報結果（rc={p.returncode}）：{tail}")
+            if self.keep:
+                res.extras["kept_root"] = str(root)
+        finally:
+            # 不論正常、逾時或主程序被中斷（KeyboardInterrupt／SystemExit）都要收乾淨：worker 與 daemon 各自成 session，
+            # 不會跟著主程序的行程群組一起死。
+            if p is not None and p.poll() is None:
                 rig.kill_group(p.pid)
                 p.wait()
-        res = RunResult(errors=errors)
-        if result_path.exists():
-            data = json.loads(result_path.read_text(encoding="utf-8"))
-            res.values = data.get("values") or {}
-            res.errors += data.get("errors") or []
-            res.load = [float(x) for x in data.get("load") or []]
-            res.procs = data.get("procs")
-            res.extras = data.get("extras") or {}
-        else:
-            tail = log_path.read_text(encoding="utf-8", errors="replace")[-600:]
-            res.errors.append(f"worker 沒有回報結果（rc={p.returncode}）：{tail}")
-        left = isolation.find_leftovers(root, self.exes, self_pids=[p.pid])
-        if left:
-            self.leftovers += left
-            res.errors.append(f"殘留行程 {left}")
+            left = isolation.find_leftovers(root, self.exes, self_pids=[p.pid] if p is not None else [])
             for pid in left:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
-        if self.keep:
-            res.extras["kept_root"] = str(root)
-        else:
-            shutil.rmtree(root, ignore_errors=True)
+            if not self.keep:
+                shutil.rmtree(root, ignore_errors=True)
+        if left:
+            self.leftovers += left
+            res.errors.append(f"殘留行程 {left}")
         return res
 
 

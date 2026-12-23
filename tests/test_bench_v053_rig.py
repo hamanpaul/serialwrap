@@ -5,10 +5,13 @@ daemon 一律用替身（純 Python 腳本，只回 session.list／wal.current_s
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import select
+import signal
 import stat
+import subprocess
 import sys
 import time
 import zlib
@@ -17,6 +20,8 @@ from pathlib import Path
 import pytest
 
 from scripts.rust.bench_v053 import cli, isolation, rig, runner
+
+ROOT = Path(__file__).resolve().parents[1]
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty, pytest.mark.process_rpc]
 
@@ -303,8 +308,10 @@ def test_runner_detects_and_kills_leaked_process_then_flags_the_run(tmp_path, sp
     assert all(not os.path.exists(p) for p in spy_sandboxes)
 
 
-def test_runner_timeout_kills_worker_and_its_daemon(tmp_path, monkeypatch, spy_sandboxes, bench_root):
+def test_runner_timeout_with_hard_killed_worker_still_sweeps_its_daemon(tmp_path, monkeypatch, spy_sandboxes, bench_root):
+    """worker 被 SIGKILL（例如 OOM）時不會有機會自己收 daemon；殘留掃描必須補上。"""
     monkeypatch.setattr(runner, "scenario_timeout", lambda scenario, params: 4.0)
+    monkeypatch.setattr(runner.rig, "kill_group", lambda pid: os.killpg(pid, signal.SIGKILL))
     b = _make_bin(tmp_path, "hang")
     run = runner.WorkerRunner(b, b, _params(), bench_root)
     t0 = time.monotonic()
@@ -334,3 +341,69 @@ def test_every_registered_scenario_has_a_timeout_and_a_known_metric():
     assert used <= set(scenarios.SCENARIOS), used - set(scenarios.SCENARIOS)
     for name in scenarios.SCENARIOS:
         assert runner.scenario_timeout(name, dict(cli.PARAMS_FULL)) > 0
+
+
+# ------------------------------------------------------------------ 主程序被終止時不得留下行程或沙箱
+
+def _procs_mentioning(token: str) -> list[tuple[int, str]]:
+    hits = []
+    for n in os.listdir("/proc"):
+        if not n.isdigit() or int(n) == os.getpid():
+            continue
+        try:
+            cmd = Path(f"/proc/{n}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if token in cmd:
+            hits.append((int(n), cmd))
+    return hits
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_terminating_the_driver_kills_worker_daemon_and_removes_sandbox(tmp_path, sig):
+    b = _make_bin(tmp_path, "hang")
+    sha = {n: hashlib.sha256((b / n).read_bytes()).hexdigest() for n in ("serialwrapd", "serialwrap")}
+    argv = [sys.executable, "-m", "scripts.rust.bench_v053", "startup", "--base-bin", str(b), "--cand-bin", str(b),
+            "--base-sha256", f"serialwrapd={sha['serialwrapd']}", "--base-sha256", f"serialwrap={sha['serialwrap']}",
+            "--quick", "--pidns", "host", "--rounds", "3", "--load-limit", "99", "--out", str(tmp_path / "out")]
+    drv = subprocess.Popen(argv, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           start_new_session=True)
+    try:
+        roots: list[str] = []
+        end = time.monotonic() + 40
+        while time.monotonic() < end and not (roots and _procs_mentioning(f"{b}/serialwrapd")):
+            roots = [c.split("--root ")[1].split(" ")[0] for _pid, c in _procs_mentioning("_worker --scenario") if str(b) in c]
+            time.sleep(0.1)
+        assert roots, "worker 沒有啟動"
+        assert _procs_mentioning(f"{b}/serialwrapd"), "替身 daemon 沒有啟動"
+        drv.send_signal(sig)
+        drv.wait(30)
+        assert drv.returncode != 0
+        end = time.monotonic() + 10
+        while time.monotonic() < end and _procs_mentioning(str(b)):
+            time.sleep(0.1)
+        assert _procs_mentioning(str(b)) == [], "主程序被終止後仍有 worker 或 daemon 殘留"
+        assert all(not os.path.exists(r) for r in roots), "沙箱目錄沒有清掉"
+        assert not list((tmp_path / "out").glob("*.json")), "被中斷的量測不得留下看似完整的報告"
+    finally:
+        if drv.poll() is None:
+            os.killpg(drv.pid, signal.SIGKILL)
+        for pid, _cmd in _procs_mentioning(str(b)):  # 測試失敗時也不留行程
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_runner_timeout_with_graceful_worker_lets_it_stop_its_own_daemon(tmp_path, monkeypatch, spy_sandboxes, bench_root):
+    """一般逾時走 SIGTERM：worker 先收自己的 daemon；不論誰收，結束後都不得有任何殘留。"""
+    monkeypatch.setattr(runner, "scenario_timeout", lambda scenario, params: 4.0)
+    b = _make_bin(tmp_path, "hang")
+    run = runner.WorkerRunner(b, b, _params(), bench_root)
+    res = run("base", "host", "startup_s1", 0, False)
+    assert any("逾時" in e for e in res.errors) and res.values == {}
+    end = time.monotonic() + 10
+    while time.monotonic() < end and _procs_mentioning(str(b)):
+        time.sleep(0.1)
+    assert _procs_mentioning(str(b)) == []
+    assert all(not os.path.exists(p) for p in spy_sandboxes)

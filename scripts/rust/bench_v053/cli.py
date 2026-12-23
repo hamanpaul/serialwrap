@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -268,6 +269,26 @@ def do_report(args: argparse.Namespace, out: Callable[[str], None]) -> int:
     out(f"JSON：{jp}")
     out(f"Markdown：{mp}")
     return RC_OK
+
+
+def _raise_interrupt(signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt(f"收到訊號 {signum}")
+
+
+def entry() -> int:
+    """命令列入口：把 SIGTERM／SIGHUP 轉成 KeyboardInterrupt，讓 finally 區塊有機會終止 worker 與拋棄式 daemon。
+
+    被中斷的量測不輸出報告（不留下看似完整的半套資料），結束碼 130。
+    """
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            signal.signal(sig, _raise_interrupt)
+    try:
+        return main()
+    except KeyboardInterrupt as e:
+        print(f"量測被中斷（{e}）：已終止 worker 與拋棄式 daemon，未輸出報告", file=sys.stderr)
+        return 130
 
 
 def main(argv: list[str] | None = None, deps: Deps | None = None, *, out: Callable[[str], None] = print,

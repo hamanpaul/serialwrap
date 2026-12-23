@@ -722,6 +722,23 @@ def test_cli_idle_with_stand_in_runner_end_to_end(tmp_path):
     assert [c[0] for c in first[2:6]] == ["base", "cand", "cand", "base"]
 
 
+def test_cli_all_runs_every_scenario_and_covers_every_metric(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    log = []
+    argv = _use_real_metrics(_measure_args(tmp_path, base, cand, "--pidns", "host", sub="all"))
+    assert cli.main(argv, _deps(_fake_runner(log), stripper=None), out=lambda m: None) == 0
+    rows = _report_rows(tmp_path)
+    assert {i for (i, _v) in rows} == set(SPECS), "all 必須讓每個登記的指標都有一列（沒資料的列也要在，判證據不足）"
+    measured = {s.scenario for s in SPECS.values() if s.subcommand != "size"}
+    assert {c[2] for c in log} == measured
+    for scenario in measured:  # 每個 scenario 恰好 2 次暖機＋3 輪×2 側
+        runs = [c for c in log if c[2] == scenario]
+        assert sum(1 for c in runs if c[4]) == 2 and sum(1 for c in runs if not c[4]) == 6, scenario
+    win = [r for (i, _v), r in rows.items() if i.startswith("size.win_")]
+    assert win and {r["verdict"] for r in win} == {judge.VERDICT_INSUFFICIENT}  # 沒給 Windows 產物就是證據不足
+    assert all(r["ratio"] is None for r in win)
+
+
 def test_cli_two_rounds_yield_insufficient_evidence(tmp_path):
     base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
     argv = _use_real_metrics(_idle_argv(tmp_path, base, cand, "--rounds", "2"))
