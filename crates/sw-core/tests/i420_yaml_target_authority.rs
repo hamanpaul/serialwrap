@@ -1240,6 +1240,36 @@ mod y12 {
         assert!(m.load_state_now().bindings.is_empty(), "{}", m.state_text());
     }
 
+    /// Y11 × Y12 × 別名晚出現：COM0 宣告 by-path、COM1 宣告同一塊板的 by-id；第一次掃描只看到 by-path（COM0 接上），之後
+    /// by-id 連結出現 → 黏著名稱不讓位給另一個 YAML target（不在 target 之間轉手）：COM0 維持 READY、COM1 維持
+    /// DETACHED，沒有重新開埠。
+    #[test]
+    fn i420_y12_late_alias_is_not_handed_between_yaml_targets() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let by_id = s.by_id.join("usb-A").display().to_string();
+        let yaml = manager_yaml(&[
+            &format!("{{com: COM0, profile: t, act_no: 1, alias: one, device_by_id: '{by_path}'}}"),
+            &format!("{{com: COM1, profile: t, act_no: 2, alias: two, device_by_id: '{by_id}'}}"),
+        ]);
+        let m = ManagerRig::with_dirs(&yaml, LoadedState::default(), s.dirs());
+        let first = s.scan();
+        let real = first[0].1.real_path.clone();
+        plug_scanned(&m, &first);
+        start_scanned(&m, &first);
+        m.wait_state("COM0", "READY");
+        let opens = m.serial.device(&real).open_count();
+        s.by_id_link("usb-A", &node);
+        m.mgr.update_devices(&s.scan());
+        // `update_devices` 先處理已排入的通知，之後才看裝置表。
+        m.mgr.update_devices(&s.scan());
+        assert_eq!(m.state_of("COM0").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
+        assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
+        assert_eq!(m.serial.device(&real).open_count(), opens, "不得重新開埠");
+        assert!(m.load_state_now().bindings.is_empty(), "{}", m.state_text());
+    }
+
     /// Y12（`session bind` 綁到線上板的另一個路徑）：COM0 以 by-path 宣告的板子接上後，以 `session bind` 改綁到同一塊板
     /// 的 by-id 路徑 → 裝置改以新名稱出現，COM0 重新接上同一塊板，不因 manager 內部的改名而停在 DETACHED。
     #[test]
