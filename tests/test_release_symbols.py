@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -120,8 +121,10 @@ def test_mkbundle_windows_splits_symbols_before_the_code_fingerprint() -> None:
     split = re.search(r"function Split-ReleaseSymbols\b.*?\n\}", code, re.S)
     assert split is not None, "mkbundle-windows.ps1 缺少 Split-ReleaseSymbols"
     body = split.group(0)
-    assert "--only-keep-debug" in body and "--strip-all" in body
-    assert body.index("--only-keep-debug") < body.index("--strip-all")
+    for needle in ("--only-keep-debug", "--strip-all", "--add-gnu-debuglink"):
+        assert needle in body, f"Split-ReleaseSymbols 缺少 {needle}"
+    # PE 沒有 build-id：剝除後的執行檔以 .gnu_debuglink 記錄 .debug 的檔名與 CRC32，作為不靠 SYMBOLS.json 的內在配對。
+    assert body.index("--only-keep-debug") < body.index("--strip-all") < body.index("--add-gnu-debuglink")
     # 測試鉤子檢查不得因剝除而變弱：validate 只看得到剝除後的 bundle，剝除前先掃 cargo 原檔。
     assert "check_test_hook_markers.py" in body, "Split-ReleaseSymbols 剝除前必須先以共用檢查器掃 cargo 原檔"
     assert body.index("check_test_hook_markers.py") < body.index("--only-keep-debug")
@@ -176,6 +179,20 @@ def test_elf_build_id_and_residue_are_parsed() -> None:
     assert symbols.debug_residue(fake_pe()) == []
     assert ".debug_info" in symbols.debug_residue(fake_pe(debug=True))
     assert symbols.debug_residue(fake_pe(symtab=True)), "COFF 符號表也算殘留"
+
+
+@pytest.mark.memory_only
+def test_pe_debuglink_is_parsed() -> None:
+    symbols = _symbols()
+    assert symbols.pe_debuglink(fake_pe(debuglink=("serialwrapd.exe.debug", 0x1234ABCD))) == (
+        "serialwrapd.exe.debug",
+        0x1234ABCD,
+    )
+    # 檔名長度剛好是 4 的倍數減 1、是 4 的倍數：補齊位元組數不同，CRC 位置都要正確。
+    for name in ("abc", "abcd", "a.exe.debug", "ab.exe.debug"):
+        assert symbols.pe_debuglink(fake_pe(debuglink=(name, 7))) == (name, 7)
+    assert symbols.pe_debuglink(fake_pe()) is None
+    assert symbols.debug_residue(fake_pe(debuglink=("x.exe.debug", 1))) == [], ".gnu_debuglink 不是除錯殘留"
 
 
 def _pair(tmp_path: Path, platform: str) -> tuple[dict[str, bytes], dict[str, bytes]]:
@@ -263,7 +280,66 @@ def _mutations(platform: str):
 
         cases["debug_build_id_mismatch"] = debug_build_id_mismatch
         cases["missing_build_id"] = missing_build_id
+
+        def pe_debug_file(binaries, files):
+            # 跨平台的符號檔：Linux 執行檔配 PE 的 .debug（雜湊已同步更新，只剩格式不符）。
+            _set_debug(files, name, fake_pe(debug=True, payload=b"windows"))
+
+        cases["pe_debug_file"] = pe_debug_file
+    else:
+        debug_name = f"{name}.debug"
+
+        def elf_debug_file(binaries, files):
+            # 跨平台的符號檔：Windows 執行檔配 ELF 的 .debug，連 .gnu_debuglink 的 CRC 都配好，只剩格式不符。
+            debug = fake_elf(build_id=other_id, debug=True)
+            _set_debug(files, name, debug)
+            _set_binary(binaries, files, name, fake_pe(payload=name.encode(), debuglink=(debug_name, zlib.crc32(debug))))
+
+        def elf_binary(binaries, files):
+            # 執行檔不是 PE（剝除乾淨的 ELF）；雜湊已同步更新。
+            _set_binary(binaries, files, name, fake_elf(build_id=other_id))
+
+        def missing_debuglink(binaries, files):
+            # 剝除後沒有加 .gnu_debuglink：沒有內在配對，不能只憑 SYMBOLS.json 的雜湊放行。
+            _set_binary(binaries, files, name, fake_pe(payload=name.encode()))
+
+        def debuglink_wrong_crc(binaries, files):
+            crc = zlib.crc32(files[debug_name]) ^ 1
+            _set_binary(binaries, files, name, fake_pe(payload=name.encode(), debuglink=(debug_name, crc)))
+
+        def debuglink_wrong_name(binaries, files):
+            crc = zlib.crc32(files[debug_name])
+            _set_binary(binaries, files, name, fake_pe(payload=name.encode(), debuglink=("serialwrap.exe.debug", crc)))
+
+        def debug_from_another_build(binaries, files):
+            # 另一次建置的同名 .debug：SYMBOLS.json 的雜湊同步改寫，只剩 .gnu_debuglink 的 CRC 不符。
+            _set_debug(files, name, fake_pe(debug=True, payload=b"another build"))
+
+        cases["elf_debug_file"] = elf_debug_file
+        cases["elf_binary"] = elf_binary
+        cases["missing_debuglink"] = missing_debuglink
+        cases["debuglink_wrong_crc"] = debuglink_wrong_crc
+        cases["debuglink_wrong_name"] = debuglink_wrong_name
+        cases["debug_from_another_build"] = debug_from_another_build
     return cases
+
+
+def _rewrite_entry(files, key: str, value: str, field: str, data: bytes) -> None:
+    manifest = json.loads(files["SYMBOLS.json"])
+    for entry in manifest["files"]:
+        if entry[key] == value:
+            entry[field] = hashlib.sha256(data).hexdigest()
+    files["SYMBOLS.json"] = json.dumps(manifest).encode()
+
+
+def _set_binary(binaries, files, name: str, data: bytes) -> None:
+    binaries[f"bin/{name}"] = data
+    _rewrite_entry(files, "binary", f"bin/{name}", "binary_sha256", data)
+
+
+def _set_debug(files, name: str, data: bytes) -> None:
+    files[f"{name}.debug"] = data
+    _rewrite_entry(files, "debug_file", f"{name}.debug", "debug_sha256", data)
 
 
 @pytest.mark.memory_only
@@ -276,6 +352,50 @@ def test_mismatched_symbols_are_rejected(tmp_path: Path, platform: str, mutation
     _mutations(platform)[mutation](binaries, files)
     with pytest.raises(_symbols().SymbolError):
         _symbols().verify_pairing(platform=platform, version=VERSION, binaries=binaries, symbols=files)
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_regenerated_manifest_does_not_certify_mismatched_symbols(tmp_path: Path, platform: str) -> None:
+    """mkbundle-windows.ps1 的 -PrebuiltBinDir 路徑會依複製進來的檔案重新寫 SYMBOLS.json。
+
+    建置 A 的剝除後執行檔配上建置 B 的同名 .debug，再以正式的 write_manifest 重新產生 SYMBOLS.json：
+    manifest 的雜湊必然與檔案一致，所以拒收必須來自執行檔本身的內在配對（Linux build-id、Windows .gnu_debuglink）。
+    """
+    symbols = _symbols()
+    version_root = tmp_path / "v"
+    symbols_dir = tmp_path / "s"
+    if platform == "linux":
+        write_linux_pair(version_root, symbols_dir, LINUX_BINARIES, VERSION)
+        name = "serialwrapd"
+        other = fake_elf(build_id=build_id_for("build B"), debug=True, payload=name.encode())
+    else:
+        write_windows_pair(version_root, symbols_dir, WINDOWS_BINARIES, VERSION)
+        name = "serialwrapd.exe"
+        other = fake_pe(debug=True, payload=b"build B")
+    symbols.verify_dir(platform=platform, version=VERSION, bin_dir=version_root / "bin", symbols_dir=symbols_dir)
+    (symbols_dir / f"{name}.debug").write_bytes(other)
+    symbols.write_manifest(platform=platform, version=VERSION, bin_dir=version_root / "bin", symbols_dir=symbols_dir)
+    with pytest.raises(symbols.SymbolError):
+        symbols.verify_dir(platform=platform, version=VERSION, bin_dir=version_root / "bin", symbols_dir=symbols_dir)
+    # 子命令同樣拒收（mkbundle-windows.ps1 呼叫的是 write-manifest 子命令）。
+    rc = symbols.main([
+        "write-manifest", "--platform", platform, "--version", VERSION,
+        "--bin-dir", str(version_root / "bin"), "--symbols-dir", str(symbols_dir),
+    ])
+    assert rc != 0
+
+
+@pytest.mark.memory_only
+def test_mkbundle_windows_prebuilt_path_requires_the_debuglink() -> None:
+    """-PrebuiltBinDir 的說明必須要求執行檔帶 .gnu_debuglink，且符號配對在 validate 與 zip 之前核對。"""
+    text = MKBUNDLE_WINDOWS.read_text(encoding="utf-8-sig")
+    doc = text[text.index(".PARAMETER PrebuiltBinDir"):text.index(".PARAMETER Com0comZip")]
+    assert ".gnu_debuglink" in doc, "PrebuiltBinDir 說明必須寫明執行檔要以 .gnu_debuglink 指向同一次建置的 .debug"
+    code = _code(text)
+    manifest = code.index("'write-manifest'")
+    validate = code.index("Invoke-Native $HostPython $validateArgs 'validate'")
+    assert manifest < validate, "符號配對（write-manifest＋驗證）必須在 bundle validate／zip 之前，錯配不得先產出 zip"
 
 
 # ---- 發布資產（release_assets）：tag、RC、補傳共用的名稱與驗證 ----

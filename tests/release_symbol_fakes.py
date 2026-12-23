@@ -1,13 +1,14 @@
 """測試用的最小 ELF／PE 位元組與符號檔目錄（v053 S3）。
 
 只產生 `scripts/rust/release_symbols.py` 會讀到的結構：ELF 的 section header 與 `.note.gnu.build-id`，
-PE 的 COFF header、section table 與長名稱字串表。產物不能執行，只供配對與殘留檢查使用。
+PE 的 COFF header、section table、長名稱字串表與 `.gnu_debuglink`。產物不能執行，只供配對與殘留檢查使用。
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import struct
+import zlib
 from pathlib import Path
 
 
@@ -49,31 +50,53 @@ def fake_elf(*, build_id: bytes | None, debug: bool = False, symtab: bool = Fals
     return bytes(body + headers)
 
 
-def fake_pe(*, debug: bool = False, symtab: bool = False, payload: bytes = b"") -> bytes:
-    """回傳 PE32+ 檔案位元組；`debug` 加長名稱 `.debug_info`（經 COFF 字串表），`symtab` 只設 COFF 符號表。"""
-    names = [b".text", b".rdata"]
-    strings = b""
+def debuglink_content(debug_file: str, crc: int) -> bytes:
+    """`.gnu_debuglink` 區段內容：檔名、NUL、補齊到 4 位元組邊界、CRC32（little-endian）。"""
+    name = debug_file.encode("utf-8") + b"\0"
+    name += b"\0" * (-len(name) % 4)
+    return name + struct.pack("<I", crc)
+
+
+def fake_pe(
+    *, debug: bool = False, symtab: bool = False, payload: bytes = b"", debuglink: tuple[str, int] | None = None
+) -> bytes:
+    """回傳 PE32+ 檔案位元組。
+
+    `debug` 加長名稱 `.debug_info`，`symtab` 只設 COFF 符號表；`debuglink=(檔名, CRC32)` 加長名稱 `.gnu_debuglink`。
+    長名稱經 COFF 字串表解析；只有長名稱、沒有符號時與 MinGW objcopy 的輸出相同：符號表指標非 0、符號數為 0。
+    """
+    sections: list[tuple[bytes, bytes]] = [(b".text", b"\x90" * 32 + payload), (b".rdata", b"")]
+    long_names: list[tuple[str, bytes]] = []
     if debug:
-        strings = b".debug_info\0"
-        names.append(b"/4")
+        long_names.append((".debug_info", b"\x01debug-info" + payload))
+    if debuglink is not None:
+        long_names.append((".gnu_debuglink", debuglink_content(*debuglink)))
+    strings = b""
+    for name, content in long_names:
+        sections.append((f"/{4 + len(strings)}".encode("ascii"), content))
+        strings += name.encode("ascii") + b"\0"
     optional_size = 240
     pe_offset = 0x80
     section_table = pe_offset + 24 + optional_size
-    data_start = section_table + 40 * len(names)
-    data = b"\x90" * 32 + payload
+    data_start = section_table + 40 * len(sections)
+    data = b""
+    placed: list[tuple[bytes, int, int]] = []
+    for name, content in sections:
+        placed.append((name, data_start + len(data), len(content)))
+        data += content
     symbol_pointer = 0
     symbol_count = 0
     tail = b""
-    if debug or symtab:
+    if strings or symtab:
         symbol_pointer = data_start + len(data)
-        symbol_count = 1
-        tail = b"\0" * 18 + struct.pack("<I", 4 + len(strings)) + strings
+        symbol_count = 1 if (symtab or debug) else 0
+        tail = b"\0" * (18 * symbol_count) + struct.pack("<I", 4 + len(strings)) + strings
     out = bytearray(b"MZ" + b"\0" * (pe_offset - 2))
     struct.pack_into("<I", out, 0x3C, pe_offset)
-    out += b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, len(names), 0, symbol_pointer, symbol_count, optional_size, 0x22)
+    out += b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664, len(sections), 0, symbol_pointer, symbol_count, optional_size, 0x22)
     out += struct.pack("<H", 0x20B) + b"\0" * (optional_size - 2)
-    for name in names:
-        out += name.ljust(8, b"\0") + struct.pack("<IIIIIIHHI", len(data), 0x1000, len(data), data_start, 0, 0, 0, 0, 0)
+    for name, offset, size in placed:
+        out += name.ljust(8, b"\0") + struct.pack("<IIIIIIHHI", size, 0x1000, size, offset, 0, 0, 0, 0, 0)
     out += data + tail
     return bytes(out)
 
@@ -109,8 +132,9 @@ def write_windows_pair(version_root: Path, symbols_dir: Path, names: tuple[str, 
     symbols_dir.mkdir(parents=True, exist_ok=True)
     files = []
     for name in names:
-        binary = fake_pe(payload=name.encode())
+        # 比照 mkbundle-windows.ps1：剝除後的執行檔以 `.gnu_debuglink` 記錄 `.debug` 的檔名與 CRC32。
         debug = fake_pe(debug=True, payload=name.encode())
+        binary = fake_pe(payload=name.encode(), debuglink=(f"{name}.debug", zlib.crc32(debug)))
         (version_root / "bin" / name).write_bytes(binary)
         (symbols_dir / f"{name}.debug").write_bytes(debug)
         files.append({
