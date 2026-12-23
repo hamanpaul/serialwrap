@@ -27,13 +27,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::*;
+use sw_core::deferred::InvalidateReason;
 use sw_core::human_console::hub::{spawn_hub_with, HubCmd, HubHandle};
 use sw_core::human_console::ConsoleTransportKind;
 use sw_core::login_fsm::LoginOutcome;
 use sw_core::mailbox::{ControlEvent, DetachReason};
-use sw_core::op_runner::OpOutcome;
+use sw_core::op_runner::{OpOutcome, OpSpec};
 use sw_core::session_core::{Effect, PtyInfo, SessionRequest, SessionState};
-use sw_core::tx_writer::{FenceReject, TxClass};
+use sw_core::tx_writer::{FenceReject, OpId, TxClass};
 use sw_pal::fakes::console::{FakeConsoleFactory, FakeConsoleRef, FakeIo};
 use sw_pal::traits::{Clock, TxOutcome};
 use sw_proto::constants::DEFERRED_INPUT_MAX_BYTES;
@@ -965,12 +966,7 @@ fn i355_mixed_lines_and_fragment() {
 fn i355_line_console_probe_window_line_kept() {
     for (input, command) in [(b"echo L\r".as_slice(), "echo L"), (b"echo M".as_slice(), "echo M")] {
         let what = format!("D14 {command:?}");
-        let mut h = CoreHarness::new(SHELL_PROFILE);
-        h.to_attached(Some("PROMPT_UNAVAILABLE"));
-        h.connect_stream_console("primary", ConsoleTransportKind::TcpTelnet);
-        h.connect_stream_console("line", ConsoleTransportKind::TcpTelnet);
-        let (epoch, fsm_gen) =
-            start_login(&h.advance(Duration::from_secs(4))).expect("應開始原橋自動 probe");
+        let (mut h, epoch, fsm_gen) = probe_rig(SHELL_PROFILE, &["line"]);
         let fx = h.input("line", input);
         assert!(human_txs(&fx).is_empty(), "{what}：probe 期間不得送出");
         assert_eq!(h.deferred_len("line"), input.len(), "{what}：probe 期間進 deferred");
@@ -996,6 +992,8 @@ fn i355_line_console_probe_window_line_kept() {
             .collect();
         assert_eq!(commands.len(), 1, "{what}：整行照送一次：{commands:?}");
         assert_eq!(commands[0].get("command"), Some(&PyValue::from(command)), "{what}");
+        let started: Vec<String> = started_commands(&finished).into_iter().map(|(_, c)| c).collect();
+        assert_eq!(started, vec![command.to_string()], "{what}：整行實際開始執行一次");
         assert_harness_no_record(&h, "line", &format!("{what}：結束時"));
     }
 }
@@ -1462,5 +1460,338 @@ fn i355_restored_replay_of_gone_client_fragment_split() {
             FRAGMENT,
             &format!("{what}：結束時"),
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// O10：已交給命令佇列、尚未開始的孤兒整行（CoreHarness）
+// ---------------------------------------------------------------------------
+
+/// 第一行執行 5 秒，第二行排隊。
+const QUEUED_INPUT: &[u8] = b"sleep 5\recho B\r";
+const QUEUED_LINE: &[u8] = b"echo B\r";
+/// probe 在離線後 29 秒完成。
+const PROBE_DONE: u64 = 29 * SEC;
+
+/// 效果中開始執行的 line 命令（op_id，命令文字）。
+fn started_commands(effects: &[Effect]) -> Vec<(OpId, String)> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::StartOp { grant, spec: OpSpec::Command(c) } => Some((grant.op_id, c.req.command.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `cid` 送出、文字為 `command` 的命令紀錄（恰一筆）。
+fn line_record(h: &CoreHarness, cid: &str, command: &str) -> PyDict {
+    let mut records: Vec<PyDict> = human_line_records(h, cid)
+        .into_iter()
+        .filter(|r| r.get("command").and_then(PyValue::as_str) == Some(command))
+        .collect();
+    assert_eq!(records.len(), 1, "{cid} 的 {command:?} 恰一筆紀錄：{records:?}");
+    records.remove(0)
+}
+
+struct QueuedRig {
+    h: CoreHarness,
+    /// console 離線（或對照組的同一時刻）。
+    td: u64,
+    /// 第一行 `sleep 5` 的 op。
+    first: OpId,
+    /// 第二行 `echo B` 的 cmd_id。
+    second: String,
+}
+
+/// line-buffer console 在登入 probe 期間送出 `sleep 5\recho B\r`（`offline` 時隨即離線），29 秒後 probe 完成：
+/// 第一行開始執行，第二行排隊（accepted、`started_at` 為 null）。
+fn queued_rig(offline: bool) -> QueuedRig {
+    let (mut h, epoch, fsm_gen) = probe_rig(SHELL_PROFILE, &["line"]);
+    h.input("line", QUEUED_INPUT);
+    assert_eq!(h.deferred_len("line"), QUEUED_INPUT.len(), "O10：probe 期間進 deferred");
+    let td = h.clock.mono_ns();
+    if offline {
+        h.disconnect("line");
+        assert!(!h.core.human_console().consoles.contains_key("line"), "O10：立即離線");
+    }
+    h.advance(Duration::from_nanos(PROBE_DONE));
+    let fx = login_ready(&mut h, epoch, fsm_gen);
+    let started = started_commands(&fx);
+    assert_eq!(started.len(), 1, "O10：只有第一行開始：{started:?}");
+    assert_eq!(started[0].1, "sleep 5");
+    let record = line_record(&h, "line", "echo B");
+    assert_eq!(record.get("status"), Some(&PyValue::from("accepted")), "O10：第二行排隊：{record:?}");
+    assert!(is_null(record.get("started_at")), "O10：第二行尚未開始：{record:?}");
+    assert_harness_no_record(&h, "line", "O10：排隊當下");
+    let second = record.get("cmd_id").and_then(PyValue::as_str).unwrap().to_string();
+    QueuedRig { h, td, first: started[0].0, second }
+}
+
+/// 排隊的第二行被丟棄：恰一筆 WARNING 與 META、零執行；`error_code` 為 `None` 表示紀錄應為 canceled。
+fn assert_queued_dropped(rig: &QueuedRig, reason: &str, error_code: Option<&str>, what: &str) {
+    let h = &rig.h;
+    let warns = warns_for(&h.warns(), "line");
+    assert_one_drop(&harness_rejections(h, "line"), &warns, "line", reason, QUEUED_LINE.len(), QUEUED_LINE, what);
+    let record = h.reg.get(&rig.second).expect("第二行的命令紀錄");
+    let status = if error_code.is_some() { "error" } else { "canceled" };
+    assert_eq!(record.get("status"), Some(&PyValue::from(status)), "{what}：{record:?}");
+    assert_eq!(record.get("error_code").and_then(PyValue::as_str), error_code, "{what}：{record:?}");
+    assert!(!is_null(record.get("done_at")), "{what}：{record:?}");
+    assert_eq!(count_tx(&h.tx_order(), b"echo B\n"), 0, "{what}：零執行：{:?}", h.tx_order());
+}
+
+/// 第一行（若仍在執行）完成，再越過 35 秒；回傳期間開始執行的命令文字。
+fn drain_first(rig: &mut QueuedRig) -> Vec<String> {
+    let mut fx = Vec::new();
+    if rig.h.core.generations().conn_epoch.is_some() {
+        fx.extend(finish_op(&mut rig.h, rig.first));
+    }
+    fx.extend(rig.h.advance(Duration::from_secs(35)));
+    started_commands(&fx).into_iter().map(|(_, c)| c).collect()
+}
+
+/// O10（審查反例）：孤兒整行排隊滿離線起 30 秒仍未開始：第 30 秒當下丟棄並恰記一筆 `client_gone_expired`；第 34 秒
+/// 第一行完成後沒有 `echo B` 的 StartOp。到期計時器由排隊中的命令維持，丟棄後撤銷。
+#[test]
+fn i355_queued_orphan_line_expires() {
+    let mut rig = queued_rig(true);
+    assert_eq!(
+        rig.h.core.take_orphan_input_timer_update(),
+        Some(Some(rig.td + ORPHAN_AGE)),
+        "O10：排隊中的孤兒整行仍有到期計時"
+    );
+    rig.h.advance(Duration::from_nanos(ORPHAN_AGE - PROBE_DONE - 1));
+    assert_harness_no_record(&rig.h, "line", "O10：td+30 s−1 ns");
+    assert_eq!(rig.h.reg.get(&rig.second).unwrap().get("status"), Some(&PyValue::from("accepted")));
+    rig.h.advance(Duration::from_nanos(1));
+    assert_eq!(rig.h.clock.mono_ns(), rig.td + ORPHAN_AGE);
+    assert_queued_dropped(&rig, "client_gone_expired", Some("SESSION_BUSY"), "O10：td+30 s");
+    assert!(is_null(rig.h.reg.get(&rig.second).unwrap().get("started_at")), "O10：從未開始");
+    assert_eq!(rig.h.core.take_orphan_input_timer_update(), Some(None), "O10：丟棄後撤銷計時");
+    rig.h.advance(Duration::from_secs(4));
+    let started = drain_first(&mut rig);
+    assert!(started.is_empty(), "O10：逾時後不得執行：{started:?}");
+    assert_queued_dropped(&rig, "client_gone_expired", Some("SESSION_BUSY"), "O10：結束時");
+}
+
+/// O10：到期的計時或 Tick 尚未處理、第一行就先完成時，出列啟動前先檢查年齡：過期絕不執行。
+#[test]
+fn i355_queued_orphan_line_age_checked_at_dequeue() {
+    let mut rig = queued_rig(true);
+    rig.h.clock.advance(Duration::from_nanos(ORPHAN_AGE - PROBE_DONE));
+    let started = started_commands(&finish_op(&mut rig.h, rig.first));
+    assert!(started.is_empty(), "O10：過期的整行不得啟動：{started:?}");
+    assert_queued_dropped(&rig, "client_gone_expired", Some("SESSION_BUSY"), "O10：出列時");
+    assert!(is_null(rig.h.reg.get(&rig.second).unwrap().get("started_at")), "O10：從未開始");
+}
+
+/// O10：30 秒前輪到的孤兒整行照常執行；開始之後就是一般 human 命令，越過 30 秒或遇到失效點都沒有孤兒紀錄。
+#[test]
+fn i355_queued_orphan_line_runs_before_deadline() {
+    let mut rig = queued_rig(true);
+    rig.h.clock.advance(Duration::from_nanos(ORPHAN_AGE - PROBE_DONE - 1));
+    let started = started_commands(&finish_op(&mut rig.h, rig.first));
+    assert_eq!(started.len(), 1, "O10：期限前輪到就執行：{started:?}");
+    assert_eq!(started[0].1, "echo B");
+    assert_eq!(rig.h.core.take_orphan_input_timer_update(), Some(None), "O10：開始後撤銷計時");
+    rig.h.advance(Duration::from_secs(1));
+    rig.h.rx(BANNER);
+    finish_op(&mut rig.h, started[0].0);
+    let record = rig.h.reg.get(&rig.second).unwrap();
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "O10：{record:?}");
+    assert_eq!(count_tx(&rig.h.tx_order(), b"echo B\n"), 1, "O10：恰執行一次");
+    assert_harness_no_record(&rig.h, "line", "O10：開始後沒有孤兒紀錄");
+}
+
+/// O10：排隊期間遇到失效點、佇列沖刷、連線世代改變、release、停機：照實際 reason 恰一筆紀錄、零執行；命令紀錄維持
+/// 既有的沖刷終態。
+#[test]
+fn i355_queued_orphan_line_invalidated() {
+    type Trigger = fn(&mut QueuedRig);
+    let cases: [(&str, Trigger, &str, &str); 7] = [
+        ("boot banner", |r| { r.h.rx(BANNER); }, "boot_banner", "FLUSHED_BY_RECOVERY"),
+        (
+            "救援鍵送出前的失效點",
+            |r| {
+                let (reply, _keep) = crossbeam_channel::bounded(1);
+                let epoch = r.h.epoch();
+                r.h.feed(ControlEvent::RecoveryStart { op_id: r.first, epoch, reply });
+            },
+            "recovery",
+            "FLUSHED_BY_RECOVERY",
+        ),
+        (
+            "recovery 沖刷佇列",
+            |r| {
+                let epoch = r.h.epoch();
+                r.h.feed(ControlEvent::OpFinished {
+                    op_id: r.first,
+                    epoch,
+                    outcome: OpOutcome::Recovered { key: "CTRL_C".into(), stdout: String::new(), last_rx_wal_seq: None },
+                    after_rx_seq: None,
+                });
+            },
+            "recovery",
+            "FLUSHED_BY_RECOVERY",
+        ),
+        (
+            "連線世代改變",
+            |r| {
+                r.h.feed(ControlEvent::DeviceDetached { by_id: DEVICE_BY_ID.into(), reason: DetachReason::Removed });
+            },
+            "recovery",
+            "FLUSHED_BY_RECOVERY",
+        ),
+        (
+            "release",
+            |r| {
+                let _ = r.h.rpc_deferred(SessionRequest::Release { source: "agent".into(), reason: PyValue::from("t") });
+            },
+            "release",
+            "FLUSHED_BY_RECOVERY",
+        ),
+        (
+            "停機 gate",
+            |r| {
+                let (reply, _keep) = crossbeam_channel::bounded(1);
+                r.h.feed(ControlEvent::ShutdownGate { reply });
+            },
+            "recovery",
+            "FLUSHED_BY_SHUTDOWN",
+        ),
+        (
+            "停機",
+            |r| {
+                let (reply, _keep) = crossbeam_channel::bounded(1);
+                r.h.feed(ControlEvent::Shutdown { reply });
+            },
+            "recovery",
+            "FLUSHED_BY_SHUTDOWN",
+        ),
+    ];
+    for (name, trigger, reason, code) in cases {
+        let what = format!("O10 {name}");
+        let mut rig = queued_rig(true);
+        trigger(&mut rig);
+        assert_queued_dropped(&rig, reason, Some(code), &format!("{what}：當下"));
+        assert!(is_null(rig.h.reg.get(&rig.second).unwrap().get("started_at")), "{what}：從未開始");
+        let started = drain_first(&mut rig);
+        assert!(started.is_empty(), "{what}：不得執行：{started:?}");
+        assert_queued_dropped(&rig, reason, Some(code), &format!("{what}：結束時"));
+    }
+    // 其餘 BC-02 失效點直接呼叫唯一入口 `invalidate_human_input`（測試台不寫入這條路徑的 META，改由效果核對）。
+    for reason in [InvalidateReason::QuietRearm, InvalidateReason::Flash] {
+        let what = format!("O10 {}", reason.as_str());
+        let mut rig = queued_rig(true);
+        let metas: Vec<PyDict> = rig
+            .h
+            .invalidate(reason)
+            .into_iter()
+            .filter_map(|e| match e {
+                Effect::WalMeta { meta, .. } => Some(meta),
+                _ => None,
+            })
+            .collect();
+        let warns = warns_for(&rig.h.warns(), "line");
+        assert_one_drop(&metas, &warns, "line", reason.as_str(), QUEUED_LINE.len(), QUEUED_LINE, &what);
+        let started = drain_first(&mut rig);
+        assert!(started.is_empty(), "{what}：不得執行：{started:?}");
+        assert_harness_unchanged(&rig, &what);
+    }
+}
+
+/// 直接失效之後：不再有任何紀錄（META 已由效果核對，WARNING 仍為一筆），命令紀錄為既有的沖刷終態。
+fn assert_harness_unchanged(rig: &QueuedRig, what: &str) {
+    assert!(harness_rejections(&rig.h, "line").is_empty(), "{what}：不得重複記錄");
+    assert_eq!(warns_for(&rig.h.warns(), "line").len(), 1, "{what}：不得重複記錄");
+    let record = rig.h.reg.get(&rig.second).unwrap();
+    assert_eq!(record.get("error_code"), Some(&PyValue::from("FLUSHED_BY_RECOVERY")), "{what}：{record:?}");
+}
+
+/// O10：排隊的孤兒整行被取消，或出列時被 execute-time 檢查拒絕（human lease 占用、第一行逾時後升格的 lease）：同樣
+/// 沒有開始，恰記一筆 `line_rejected`；命令紀錄維持既有終態。
+#[test]
+fn i355_queued_orphan_line_rejected_recorded() {
+    {
+        let mut rig = queued_rig(true);
+        assert_eq!(rig.h.reg.cancel(&rig.second, "wall")["ok"], PyValue::from(true));
+        let cmd_id = rig.second.clone();
+        rig.h.rpc(SessionRequest::CancelQueued { cmd_id }).unwrap();
+        assert_queued_dropped(&rig, "line_rejected", None, "O10 取消：當下");
+        assert!(drain_first(&mut rig).is_empty(), "O10 取消：不得執行");
+        assert_queued_dropped(&rig, "line_rejected", None, "O10 取消：結束時");
+    }
+    {
+        let mut rig = queued_rig(true);
+        let epoch = rig.h.epoch();
+        let fx = rig.h.feed(ControlEvent::OpFinished {
+            op_id: rig.first,
+            epoch,
+            outcome: OpOutcome::PromptTimeout { stdout: String::new(), last_rx_wal_seq: None },
+            after_rx_seq: None,
+        });
+        assert!(started_commands(&fx).is_empty(), "O10 lease 升格：不得執行");
+        assert_queued_dropped(&rig, "line_rejected", Some("SESSION_INTERACTIVE_BUSY"), "O10 lease 升格");
+    }
+    // raw owner 的 mirror lease 仍在：整行一出列就被拒，不得無聲消失。
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_attached(Some("PROMPT_UNAVAILABLE"));
+    h.connect_stream_console("primary", ConsoleTransportKind::TcpTelnet);
+    h.connect_stream_console("line", ConsoleTransportKind::TcpTelnet);
+    let (epoch, fsm_gen) = start_login(&h.advance(Duration::from_secs(4))).expect("應開始原橋自動 probe");
+    h.input("line", QUEUED_LINE);
+    h.disconnect("line");
+    let fx = login_ready(&mut h, epoch, fsm_gen);
+    assert!(started_commands(&fx).is_empty(), "O10 mirror lease：不得執行");
+    let record = line_record(&h, "line", "echo B");
+    assert_eq!(record.get("error_code"), Some(&PyValue::from("SESSION_INTERACTIVE_BUSY")), "{record:?}");
+    let warns = warns_for(&h.warns(), "line");
+    assert_one_drop(&harness_rejections(&h, "line"), &warns, "line", "line_rejected", QUEUED_LINE.len(), QUEUED_LINE, "O10 mirror lease");
+}
+
+/// O10：同一批孤兒整行中，前一行啟動了 reboot 命令（BC-02 失效點）：後面還沒開始的整行照 `reboot_command` 恰記一筆、
+/// 零執行；同一 client 與另一個離線 client 都一樣。
+#[test]
+fn i355_queued_orphan_line_behind_reboot_dropped() {
+    for (first_input, dropped_cid) in [(b"reboot\recho B\r".as_slice(), "la"), (b"reboot\r", "lb")] {
+        let what = format!("O10 reboot {dropped_cid}");
+        let (mut h, epoch, fsm_gen) = probe_rig(SHELL_PROFILE, &["la", "lb"]);
+        h.input("la", first_input);
+        if dropped_cid == "lb" {
+            h.input("lb", QUEUED_LINE);
+        }
+        h.disconnect("la");
+        h.disconnect("lb");
+        let fx = login_ready(&mut h, epoch, fsm_gen);
+        let started = started_commands(&fx);
+        assert_eq!(started.len(), 1, "{what}：{started:?}");
+        assert_eq!(started[0].1, "reboot", "{what}");
+        let warns = warns_for(&h.warns(), dropped_cid);
+        assert_one_drop(&harness_rejections(&h, dropped_cid), &warns, dropped_cid, "reboot_command", QUEUED_LINE.len(), QUEUED_LINE, &what);
+        let mut later = finish_op(&mut h, started[0].0);
+        later.extend(h.advance(Duration::from_secs(35)));
+        assert!(started_commands(&later).is_empty(), "{what}：不得執行");
+        assert_eq!(count_tx(&h.tx_order(), b"echo B\n"), 0, "{what}：零執行");
+        assert_eq!(harness_rejections(&h, dropped_cid).len(), 1, "{what}：恰一筆");
+    }
+}
+
+/// O9 守門：在線 console 排隊的整行、離線前就已入列的整行，30 秒後照常執行；沒有計時器、沒有紀錄。
+#[test]
+fn i355_online_queued_line_unaffected() {
+    for disconnect_after_queued in [false, true] {
+        let what = format!("O9 disconnect_after_queued={disconnect_after_queued}");
+        let mut rig = queued_rig(false);
+        if disconnect_after_queued {
+            rig.h.disconnect("line");
+        }
+        rig.h.advance(Duration::from_nanos(ORPHAN_AGE + SEC));
+        assert_eq!(rig.h.reg.get(&rig.second).unwrap().get("status"), Some(&PyValue::from("accepted")), "{what}");
+        let started = started_commands(&finish_op(&mut rig.h, rig.first));
+        assert_eq!(started.len(), 1, "{what}：排隊的整行照常執行：{started:?}");
+        assert_eq!(started[0].1, "echo B", "{what}");
+        assert_eq!(rig.h.core.take_orphan_input_timer_update(), None, "{what}：從未排計時器");
+        assert_harness_no_record(&rig.h, "line", &what);
     }
 }
