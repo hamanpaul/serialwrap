@@ -1,0 +1,901 @@
+"""0.5.3 量測台（`scripts/rust/bench_v053`）：判定、作廢、雜湊、排程、隔離與 CI 體積門檻。
+
+只測純邏輯與以替身注入的 runner：不啟動 daemon、不開 socket、不碰 PTY。
+真正會起行程的替身測試在 `tests/test_bench_v053_rig.py`。
+"""
+from __future__ import annotations
+
+import ast
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.rust.bench_v053 import (  # noqa: E402
+    cli, identity, isolation, judge, report, schedule, size_gate, sizing)
+
+PKG = ROOT / "scripts" / "rust" / "bench_v053"
+SPECS = judge.load_specs()
+
+
+def S(v, load=1.0, procs=600.0, err=None):
+    return judge.RoundSample(v, (load,) if load is not None else (), procs, err)
+
+
+def samples(vals, **kw):
+    return [S(v, **kw) for v in vals]
+
+
+def run3(spec_id, base, cand, *, limits=judge.PLAN_LIMITS, calibration=False, **kw):
+    return judge.judge_metric(SPECS[spec_id], samples(base, **kw), samples(cand, **kw), limits=limits,
+                              calibration=calibration)
+
+
+# ------------------------------------------------------------------ 統計
+
+def test_statistics_basics():
+    assert judge.median([3, 1, 2]) == 2
+    assert judge.median([1, 2, 3, 4]) == 2.5
+    assert judge.percentile([5, 1, 3, 2, 4], 0.5) == 3
+    assert judge.percentile(list(range(1, 101)), 0.99) == 99
+    assert judge.percentile([7], 0.99) == 7
+    assert judge.spread([100, 110, 100]) == pytest.approx(0.10)
+    assert judge.spread([5, 5, 5]) == 0.0
+    assert judge.spread([0, 0, 1]) == math.inf
+    for fn in (judge.median, judge.spread):
+        with pytest.raises(ValueError):
+            fn([])
+    with pytest.raises(ValueError):
+        judge.percentile([1], 1.5)
+
+
+def test_fmt_ratio_truncates_never_rounds_up():
+    assert judge.fmt_ratio(9.99999803) == "9.99×"
+    assert judge.fmt_ratio(10.0) == "10.00×"
+    assert judge.fmt_ratio(99.999) == "99.99×"
+    assert judge.fmt_ratio(None) == "—"
+
+
+# ------------------------------------------------------------------ 判定階梯
+
+def test_size_exact_ten_times_is_achieved_and_one_byte_over_is_not():
+    ok = run3("size.linux_daemon_bytes", [50_675_264], [5_067_526])
+    assert ok.verdict == judge.VERDICT_ACHIEVED and ok.ratio >= 10
+    over = run3("size.linux_daemon_bytes", [50_675_264], [5_067_527])
+    assert over.verdict == judge.VERDICT_MISSED and over.ratio < 10
+    assert judge.fmt_ratio(over.ratio) == "9.99×"  # 顯示不得四捨五入成 10
+
+
+def test_below_owner_target_but_within_release_threshold_is_release_only():
+    # Windows 解開後：本版門檻 24,000,000 B 比 10 倍線 20,181,368 B 寬
+    r = run3("size.win_unpacked_bytes", [201_813_682], [22_000_000])
+    assert r.verdict == judge.VERDICT_RELEASE and r.ratio < 10
+    edge = run3("size.win_unpacked_bytes", [201_813_682], [20_181_368])
+    assert edge.verdict == judge.VERDICT_ACHIEVED  # 201,813,682 ÷ 20,181,368 ≥ 10
+    miss = run3("size.win_unpacked_bytes", [201_813_682], [24_000_001])
+    assert miss.verdict == judge.VERDICT_MISSED
+
+
+def test_achieved_requires_both_owner_target_and_release_threshold():
+    # 倍數 ≥100 但絕對值超過本版門檻 3 ms：仍是未達，並寫明原因
+    r = run3("wal.tail50_p50_ms", [1000.0] * 3, [4.0] * 3)
+    assert r.ratio == 250 and r.verdict == judge.VERDICT_MISSED
+    assert any("本版門檻" in x for x in r.reasons)
+    ok = run3("wal.tail50_p50_ms", [585.0] * 3, [2.9] * 3)
+    assert ok.verdict == judge.VERDICT_ACHIEVED
+
+
+def test_never_achieved_below_owner_target_property():
+    spec = SPECS["idle.cpu_ms_60s.s1"]
+    assert spec.owner_target == 100
+    for cand in [1440 / r for r in (1.0, 1.5, 2, 5, 10, 50, 99, 99.99, 99.999999)]:
+        row = run3("idle.cpu_ms_60s.s1", [1440.0] * 3, [cand] * 3)
+        assert row.ratio < 100
+        assert row.verdict != judge.VERDICT_ACHIEVED
+    for cand in (14.4, 10.0, 1.0):
+        assert run3("idle.cpu_ms_60s.s1", [1440.0] * 3, [cand] * 3).verdict == judge.VERDICT_ACHIEVED
+
+
+def test_guard_rows_have_no_owner_target_and_cap_at_release_threshold():
+    spec = SPECS["guard.rpc_ping_p50_us"]
+    assert spec.owner_target is None and spec.threshold.kind == "rel_max"
+    assert run3("guard.rpc_ping_p50_us", [76.0] * 3, [0.001] * 3).verdict == judge.VERDICT_RELEASE
+    assert run3("guard.rpc_ping_p50_us", [100.0] * 3, [110.0] * 3).verdict == judge.VERDICT_RELEASE  # 剛好 1.1 倍
+    assert run3("guard.rpc_ping_p50_us", [100.0] * 3, [110.5] * 3).verdict == judge.VERDICT_MISSED
+    assert run3("command.total_p50_ms", [57.7] * 3, [57.8] * 3).verdict == judge.VERDICT_MISSED  # 不得變慢
+    assert run3("command.total_p50_ms", [57.7] * 3, [57.7] * 3).verdict == judge.VERDICT_RELEASE
+
+
+def test_publish_only_rows_never_claim_release_threshold():
+    spec = SPECS["memory.rss_kb.capture5"]
+    assert spec.threshold.kind == "publish"
+    assert run3("memory.rss_kb.capture5", [38_100] * 3, [20_000] * 3).verdict == judge.VERDICT_MISSED
+    assert run3("memory.rss_kb.capture5", [38_100] * 3, [3_800] * 3).verdict == judge.VERDICT_ACHIEVED
+
+
+def test_memory_rows_apply_same_validity_rules():
+    # 記憶體也套用共同規則：基準各輪差距超過 10% 作廢
+    r = run3("memory.anon_kb.ready8", [13_000.0, 13_532.0, 17_000.0], [900.0] * 3)
+    assert r.verdict == judge.VERDICT_INVALID and r.ratio is None
+
+
+# ------------------------------------------------------------------ 作廢與證據不足
+
+def test_load_over_four_voids_and_hides_ratio():
+    r = judge.judge_metric(SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 3),
+                           [S(14.0), S(14.0, load=4.5), S(14.0)])
+    assert r.verdict == judge.VERDICT_INVALID and r.status == judge.STATUS_INVALID
+    assert r.ratio is None and r.diagnostic_ratio is None
+    assert any("load" in x for x in r.reasons)
+    assert run3("idle.cpu_ms_60s.s1", [1440.0] * 3, [14.0] * 3, load=4.0).verdict == judge.VERDICT_ACHIEVED  # 剛好 4
+
+
+def test_baseline_spread_limit_applies_to_baseline_only():
+    spec = "idle.cpu_ms_60s.s1"
+    assert run3(spec, [1000.0, 1100.0, 1000.0], [10.0] * 3).status == judge.STATUS_VALID  # 恰好 10%
+    bad = run3(spec, [1000.0, 1101.0, 1000.0], [10.0] * 3)
+    assert bad.verdict == judge.VERDICT_INVALID and bad.ratio is None
+    # 候選各輪差距大不構成作廢（只記錄）
+    assert run3(spec, [1000.0] * 3, [5.0, 14.0, 9.0]).status == judge.STATUS_VALID
+
+
+def test_process_count_difference_limit():
+    spec, b = SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 3, procs=600.0)
+    edge = judge.judge_metric(spec, b, samples([14.0] * 3, procs=660.0))
+    assert edge.status == judge.STATUS_VALID
+    far = judge.judge_metric(spec, b, samples([14.0] * 3, procs=661.0))
+    assert far.verdict == judge.VERDICT_INVALID and any("行程數" in x for x in far.reasons)
+    gone = judge.judge_metric(spec, b, samples([14.0] * 3, procs=None))
+    assert gone.verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_missing_round_is_insufficient_not_invalid_and_hides_ratio():
+    spec = SPECS["idle.cpu_ms_60s.s1"]
+    r = judge.judge_metric(spec, samples([1440.0] * 2), samples([14.0] * 3))
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None
+    r = judge.judge_metric(spec, samples([1440.0] * 3), samples([14.0] * 2))
+    assert r.verdict == judge.VERDICT_INSUFFICIENT
+    r = judge.judge_metric(spec, samples([1440.0] * 4), samples([14.0] * 3))  # 不對稱
+    assert r.verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_errored_round_is_not_dropped():
+    spec = SPECS["idle.cpu_ms_60s.s1"]
+    cand = [S(14.0), S(None, err="逾時"), S(14.0)]
+    r = judge.judge_metric(spec, samples([1440.0] * 3), cand)
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and any("逾時" in x for x in r.reasons)
+    # 即使多跑了一輪可湊滿 3 個有效值，也不得剔除壞輪次
+    r = judge.judge_metric(spec, samples([1440.0] * 4), [*cand, S(14.0)])
+    assert r.verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_zero_nan_negative_values_are_insufficient():
+    for bad in (0.0, float("nan"), -1.0, float("inf")):
+        r = run3("idle.cpu_ms_60s.s1", [1440.0] * 3, [bad] * 3)
+        assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None
+    assert run3("idle.cpu_ms_60s.s1", [0.0] * 3, [14.0] * 3).verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_missing_load_record_is_insufficient():
+    r = judge.judge_metric(SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 3, load=None), samples([14.0] * 3, load=None))
+    assert r.verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_deterministic_rows_ignore_load_but_require_equal_rounds():
+    r = judge.judge_metric(SPECS["size.linux_daemon_bytes"], [S(50_675_264, load=99)], [S(5_000_000, load=99)])
+    assert r.verdict == judge.VERDICT_ACHIEVED
+    ok = judge.judge_metric(SPECS["size.linux_daemon_bytes"], samples([100.0] * 3), samples([100.0] * 3))
+    assert ok.status == judge.STATUS_VALID
+    drift = judge.judge_metric(SPECS["size.linux_daemon_bytes"], samples([100.0, 101.0, 100.0]), samples([5.0] * 3))
+    assert drift.verdict == judge.VERDICT_INVALID
+
+
+def test_invalid_precedence_below_missing_rounds():
+    # 缺輪時不評估 load：先判證據不足
+    r = judge.judge_metric(SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 2, load=50), samples([14.0] * 3, load=50))
+    assert r.verdict == judge.VERDICT_INSUFFICIENT
+
+
+# ------------------------------------------------------------------ 限值與校準
+
+def test_relaxed_limits_only_for_calibration():
+    with pytest.raises(ValueError):
+        judge.resolve_limits(load_max=20.0, calibration=False)
+    with pytest.raises(ValueError):
+        judge.resolve_limits(rounds=1, calibration=False)
+    lim = judge.resolve_limits(load_max=20.0, rounds=1, calibration=True)
+    assert judge.is_relaxed(lim) and lim.load_max == 20.0
+    assert judge.resolve_limits(load_max=2.0) == judge.Limits(load_max=2.0)  # 更嚴格可以
+    assert not judge.is_relaxed(judge.resolve_limits())
+
+
+def test_relaxed_limits_without_calibration_cannot_produce_a_verdict():
+    lim = judge.Limits(load_max=50.0)
+    r = judge.judge_metric(SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 3, load=12), samples([14.0] * 3, load=12), limits=lim)
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None and r.diagnostic_ratio is not None
+
+
+def test_calibration_reports_bias_and_never_claims_a_product_verdict():
+    same = run3("wal.tail50_p50_ms", [600.0, 610.0, 605.0], [602.0, 608.0, 606.0], calibration=True)
+    assert same.verdict == judge.VERDICT_CALIBRATION and same.calibration["bias_ok"] is True
+    assert abs(same.ratio - 1.0) < 0.05
+    biased = run3("wal.tail50_p50_ms", [600.0] * 3, [800.0] * 3, calibration=True)
+    assert biased.verdict == judge.VERDICT_CALIBRATION and biased.calibration["bias_ok"] is False
+    # 校準若遇作廢條件仍然作廢，且不輸出倍數
+    busy = run3("wal.tail50_p50_ms", [600.0] * 3, [600.0] * 3, calibration=True, load=12)
+    assert busy.verdict == judge.VERDICT_INVALID and busy.ratio is None
+    relaxed = run3("wal.tail50_p50_ms", [600.0] * 3, [600.0] * 3, calibration=True, load=12,
+                   limits=judge.resolve_limits(load_max=30.0, calibration=True))
+    assert relaxed.verdict == judge.VERDICT_CALIBRATION and relaxed.ratio == 1.0
+
+
+# ------------------------------------------------------------------ 不變式、重算與報告
+
+def _raw(base, cand, spec_id="idle.cpu_ms_60s.s1", **extra):
+    raw = {"expect": [spec_id], "variants": ["host"], "limits": {},
+           "metrics": [{"id": spec_id, "variant": "host", "base": [S(v).to_dict() for v in base],
+                        "cand": [S(v).to_dict() for v in cand]}]}
+    raw.update(extra)
+    return raw
+
+
+def test_invariants_catch_forged_rows():
+    good = judge.rejudge(_raw([1440.0] * 3, [14.0] * 3), SPECS)
+    assert judge.invariant_violations(good) == []
+    forged = good[0].to_dict() | {"verdict": judge.VERDICT_ACHIEVED, "ratio": 5.0}
+    assert judge.invariant_violations([forged])
+    voided = good[0].to_dict() | {"verdict": judge.VERDICT_INVALID, "ratio": 3.0}
+    assert judge.invariant_violations([voided])
+    with pytest.raises(AssertionError):
+        judge.check_invariants([forged])
+
+
+def test_rejudge_ignores_hand_edited_verdicts():
+    raw = _raw([1440.0] * 3, [1000.0] * 3)  # 實際只有 1.44 倍
+    raw["rows"] = [{"id": "idle.cpu_ms_60s.s1", "verdict": judge.VERDICT_ACHIEVED, "ratio": 500.0}]
+    raw["metrics"][0]["verdict"] = judge.VERDICT_ACHIEVED
+    rows = judge.rejudge(raw, SPECS)
+    assert [r.verdict for r in rows] == [judge.VERDICT_MISSED]
+    assert rows[0].ratio == pytest.approx(1.44)
+
+
+def test_rejudge_resets_hand_relaxed_limits_for_product_runs():
+    raw = _raw([1440.0] * 3, [14.0] * 3)
+    raw["limits"] = {"load_max": 99.0}
+    for m in raw["metrics"][0]["base"] + raw["metrics"][0]["cand"]:
+        m["load"] = [12.0]
+    assert judge.rejudge(raw, SPECS)[0].verdict == judge.VERDICT_INVALID
+
+
+def test_rejudge_marks_expected_but_missing_rows_insufficient():
+    raw = {"expect": ["idle.cpu_ms_60s.s1", "idle.cpu_ms_60s.s4"], "variants": ["host", "pidns"], "metrics": [
+        {"id": "idle.cpu_ms_60s.s1", "variant": "host", "base": [S(1440.0).to_dict()] * 3, "cand": [S(14.0).to_dict()] * 3}]}
+    rows = {(r.id, r.variant): r for r in judge.rejudge(raw, SPECS)}
+    assert rows[("idle.cpu_ms_60s.s1", "host")].verdict == judge.VERDICT_ACHIEVED
+    assert rows[("idle.cpu_ms_60s.s1", "pidns")].verdict == judge.VERDICT_INSUFFICIENT
+    assert rows[("idle.cpu_ms_60s.s4", "host")].verdict == judge.VERDICT_INSUFFICIENT
+    assert all(r.ratio is None for k, r in rows.items() if k != ("idle.cpu_ms_60s.s1", "host"))
+
+
+def test_void_reason_voids_every_row():
+    rows = judge.rejudge(_raw([1440.0] * 3, [14.0] * 3, void_reason="量測期間受測執行檔被改動"), SPECS)
+    assert [r.verdict for r in rows] == [judge.VERDICT_INVALID] and rows[0].ratio is None
+
+
+def test_report_json_and_markdown_contract(tmp_path):
+    raw = _raw([1440.0] * 3, [14.0] * 3)
+    raw["meta"] = {"host": {"hostname": "h", "system": "Linux", "release": "r", "cpu_count": 4},
+                   "commit": {"commit": "abc", "dirty": False},
+                   "artifacts": {"base": {"serialwrapd": {"sha256": "a" * 64, "verified": True}},
+                                 "cand": {"serialwrapd": {"sha256": "b" * 64, "verified": False}}}}
+    raw["limits"] = {"load_max": 4.0, "baseline_spread_max": 0.1, "proc_diff_max": 0.1, "min_rounds": 3}
+    rep = report.build_report(raw, judge.rejudge(raw, SPECS))
+    jp, mp = report.write_report(tmp_path, "t", rep)
+    data = json.loads(jp.read_text(encoding="utf-8"))
+    assert data["meta"]["host"]["hostname"] == "h" and data["meta"]["commit"]["commit"] == "abc"
+    assert data["meta"]["artifacts"]["base"]["serialwrapd"]["sha256"] == "a" * 64
+    assert data["metrics"][0]["base"][0]["load"] == [1.0]  # load 紀錄隨原始輪次輸出
+    md = mp.read_text(encoding="utf-8")
+    header = [l for l in md.splitlines() if l.startswith("| 指標")][0]
+    for col in ("基準", "候選", "倍數", "擁有者目標", "本版門檻", "判定"):
+        assert col in header
+    assert "僅記錄，未核對期望值" in md and "已核對期望值" in md
+
+
+def test_markdown_never_shows_multiple_for_invalid_or_insufficient():
+    raw = _raw([1440.0] * 3, [14.0] * 3)
+    raw["metrics"][0]["cand"][1]["load"] = [9.0]
+    rep = report.build_report(raw, judge.rejudge(raw, SPECS))
+    md = report.render_markdown(rep)
+    line = [l for l in md.splitlines() if "idle.cpu_ms_60s.s1" in l and l.startswith("|")][0]
+    assert "INVALID" in line and "×" not in line.split("|")[5]
+    assert "達標" not in md.split("## 量測結果")[1].split("## 規則")[0].replace("達標＝", "")
+
+
+def test_report_refuses_to_write_forged_rows(tmp_path):
+    rows = judge.rejudge(_raw([1440.0] * 3, [1000.0] * 3), SPECS)
+    rep = report.build_report(_raw([1440.0] * 3, [1000.0] * 3), rows)
+    rep["rows"][0]["verdict"] = judge.VERDICT_ACHIEVED
+    with pytest.raises(AssertionError):
+        report.write_report(tmp_path, "bad", rep)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_merge_raw_later_part_overrides():
+    a, b = _raw([1440.0] * 3, [14.0] * 3), _raw([1440.0] * 3, [28.0] * 3)
+    merged = report.merge_raw([a, b])
+    assert len(merged["metrics"]) == 1 and merged["metrics"][0]["cand"][0]["value"] == 28.0
+
+
+# ------------------------------------------------------------------ 指標表
+
+def test_metrics_table_is_consistent_with_plan():
+    assert len(SPECS) >= 55
+    for s in SPECS.values():
+        assert s.owner_target in (10, 100, None), s.id
+        assert s.threshold.text and s.scenario and s.subcommand, s.id
+        if s.id.startswith("guard.") or s.id == "command.total_p50_ms":
+            assert s.owner_target is None, s.id
+        elif s.subcommand in ("size",) or s.id.startswith("memory."):
+            assert s.owner_target == 10, s.id
+        else:
+            assert s.owner_target == 100, s.id
+        assert (s.threshold.kind == "publish") == (s.threshold.value is None), s.id
+    spot = {"size.linux_daemon_bytes": 5_067_526, "size.linux_cli_bytes": 3_610_910, "size.win_daemon_bytes": 5_068_700,
+            "size.win_cli_bytes": 3_623_257, "idle.cpu_ms_60s.s1": 14.4, "wal.tail50_p50_ms": 3, "wal.startup_ms": 50,
+            "memory.wal_range_peak_delta_kb": 2048, "memory.anon_kb.ready8": 4950, "mixed.cpu_ms_per_min": 200}
+    for k, v in spot.items():
+        assert SPECS[k].threshold.value == v, k
+    assert SPECS["guard.rx_fullspeed_cpu_ms_per_mb"].threshold.value == 1.1
+
+
+def test_scenarios_cover_every_metric_and_exist_in_worker_source():
+    names = {s.scenario for s in SPECS.values()}
+    assert "size" in names
+    src = (PKG / "scenarios.py").read_text(encoding="utf-8")
+    registered = set(re.findall(r'^@scenario\("([a-z0-9_]+)"\)', src, re.M))
+    assert names - {"size"} <= registered, sorted(names - {"size"} - registered)
+    produced = set(re.findall(r'\bmid\("([a-z0-9_.]+)"\)', src))
+    assert produced <= set(SPECS), sorted(produced - set(SPECS))
+    assert {s.id for s in SPECS.values() if s.subcommand != "size"} <= produced
+
+
+def test_pidns_rows_are_exactly_the_idle_and_scan_family():
+    pid = {s.id for s in SPECS.values() if s.pidns}
+    assert all(i.startswith(("idle.", "rpc.session_list", "rpc.health_status", "cli.daemon_status", "startup.ready")) for i in pid)
+    assert {"idle.cpu_ms_60s.s8", "rpc.health_status_p50_ms.s8", "cli.daemon_status_p50_ms.s8"} <= pid
+    assert "wal.tail50_p50_ms" not in pid
+
+
+# ------------------------------------------------------------------ 雜湊
+
+def _bins(tmp_path, name, payload=b"x"):
+    d = tmp_path / name
+    d.mkdir()
+    for n, extra in (("serialwrapd", b"d"), ("serialwrap", b"c")):
+        p = d / n
+        p.write_bytes(payload + extra)
+        p.chmod(0o755)
+    return d
+
+
+def _sha(d, n):
+    return identity.sha256_file(d / n)
+
+
+def test_pinned_052_hashes_present_and_well_formed():
+    pin = identity.pinned("0.5.2")
+    assert set(pin) == {"serialwrapd", "serialwrap"}
+    assert pin["serialwrapd"].startswith("aec89de8") and pin["serialwrap"].startswith("f10bce55")
+    assert all(re.fullmatch(r"[0-9a-f]{64}", v) for v in pin.values())
+    with pytest.raises(identity.HashMismatch):
+        identity.pinned("9.9.9")
+
+
+def test_verify_dir_rejects_mismatch_missing_and_bad_expect(tmp_path):
+    d = _bins(tmp_path, "b")
+    info = identity.verify_dir("基準", d, {"serialwrapd": _sha(d, "serialwrapd")})
+    assert info["serialwrapd"]["verified"] is True and info["serialwrap"]["verified"] is False
+    with pytest.raises(identity.HashMismatch, match="雜湊不符"):
+        identity.verify_dir("基準", d, {"serialwrap": "0" * 64})
+    (d / "serialwrap").unlink()
+    with pytest.raises(identity.HashMismatch, match="找不到"):
+        identity.verify_dir("基準", d, None)
+    with pytest.raises(identity.HashMismatch):
+        identity.parse_expect(["serialwrapd=xyz"])
+    with pytest.raises(identity.HashMismatch):
+        identity.parse_expect(["other=" + "0" * 64])
+
+
+def test_recheck_detects_modified_binary(tmp_path):
+    d = _bins(tmp_path, "b")
+    info = identity.verify_dir("基準", d, None)
+    assert identity.recheck(info) == []
+    (d / "serialwrapd").write_bytes(b"changed")
+    assert identity.recheck(info) == ["serialwrapd"]
+
+
+# ------------------------------------------------------------------ 排程
+
+def test_round_order_is_abba_interleaved():
+    assert [schedule.round_order(i) for i in range(4)] == [
+        ("base", "cand"), ("cand", "base"), ("base", "cand"), ("cand", "base")]
+
+
+def _result(**kw):
+    return schedule.RunResult(values=kw.pop("values", {"idle.cpu_ms_60s.s1": 10.0}), load=kw.pop("load", [1.0]),
+                              procs=kw.pop("procs", 600.0), **kw)
+
+
+def test_collect_warms_up_both_sides_then_interleaves():
+    calls = []
+
+    def runner(side, variant, scenario, rnd, warm):
+        calls.append((side, rnd, warm))
+        return _result()
+
+    entries, log = schedule.collect("idle_s1", ["idle.cpu_ms_60s.s1"], "host", 3, runner, load_fn=lambda: 1.0)
+    assert calls[:2] == [("base", -1, True), ("cand", -1, True)]
+    assert [c[:2] for c in calls[2:]] == [("base", 0), ("cand", 0), ("cand", 1), ("base", 1), ("base", 2), ("cand", 2)]
+    assert len(entries[0]["base"]) == len(entries[0]["cand"]) == 3
+    assert all(s["load"] == [1.0, 1.0, 1.0] for s in entries[0]["base"])  # 前後主機 load 併入
+    assert log["order"][0] == "0:base"
+
+
+def test_collect_turns_worker_exceptions_into_missing_rounds():
+    def runner(side, variant, scenario, rnd, warm):
+        if side == "cand" and rnd == 1:
+            raise RuntimeError("daemon 起不來")
+        return _result()
+
+    entries, log = schedule.collect("idle_s1", ["idle.cpu_ms_60s.s1"], "host", 3, runner, load_fn=lambda: 1.0, warmup=False)
+    cand = entries[0]["cand"]
+    assert cand[1]["error"] and "daemon 起不來" in cand[1]["error"] and cand[1]["value"] is None
+    raw = {"expect": ["idle.cpu_ms_60s.s1"], "variants": ["host"], "metrics": entries}
+    assert judge.rejudge(raw, SPECS)[0].verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_collect_flags_metric_not_reported_by_worker():
+    def runner(side, variant, scenario, rnd, warm):
+        return _result(values={})
+
+    entries, _ = schedule.collect("s", ["idle.cpu_ms_60s.s1"], "host", 3, runner, load_fn=lambda: 1.0, warmup=False)
+    assert all(s["error"] for s in entries[0]["base"])
+
+
+def test_wait_for_quiet_is_bounded_and_honest():
+    clock = {"t": 0.0}
+    loads = iter([9.0, 9.0, 3.0])
+
+    def sleep(s):
+        clock["t"] += s
+
+    ok, cur = schedule.wait_for_quiet(4.0, 100, load_fn=lambda: next(loads), sleep_fn=sleep, now_fn=lambda: clock["t"], poll_s=5)
+    assert ok and cur == 3.0 and clock["t"] == 10
+    clock["t"] = 0.0
+    ok, cur = schedule.wait_for_quiet(4.0, 12, load_fn=lambda: 9.0, sleep_fn=sleep, now_fn=lambda: clock["t"], poll_s=5)
+    assert not ok and cur == 9.0 and clock["t"] == 12  # 等不到就停，不放寬
+    assert schedule.wait_for_quiet(4.0, 10, load_fn=lambda: None, sleep_fn=sleep)[0] is False
+
+
+# ------------------------------------------------------------------ 隔離
+
+def test_build_env_is_hermetic(tmp_path, monkeypatch):
+    monkeypatch.setenv("SERIALWRAP_CONFIG_DIR", "/real/config")
+    monkeypatch.setenv("HOME", "/real/home")
+    root = Path("/tmp/sw.testroot")
+    env = isolation.build_env(root)
+    assert "SERIALWRAP_ENDPOINT" not in env and env["SERIALWRAP_CONFIG_DIR"] == f"{root}/cfg"
+    for k, v in env.items():
+        if k.startswith(("SERIALWRAP_", "XDG_")) or k in ("HOME", "TMPDIR"):
+            assert v.startswith(str(root) + "/"), k
+    assert env["PATH"].split(":")[0] == f"{root}/stub" and "/mnt" not in env["PATH"]
+    isolation.assert_inside(root, env)
+
+
+def test_assert_inside_refuses_paths_outside_the_sandbox():
+    root = Path("/tmp/sw.testroot")
+    env = isolation.build_env(root)
+    for k, v in (("SERIALWRAP_WAL_DIR", "/var/lib/real"), ("HOME", "/home/someone"), ("XDG_STATE_HOME", "/tmp/sw.testrootx/xs")):
+        with pytest.raises(RuntimeError):
+            isolation.assert_inside(root, {**env, k: v})
+    with pytest.raises(RuntimeError):
+        isolation.assert_inside(root, {**env, "PATH": "/mnt/c/Windows:" + env["PATH"]})
+    with pytest.raises(RuntimeError):
+        isolation.assert_inside(root, env, extra_paths=["/run/user/1000/serialwrap.sock"])
+    with pytest.raises(RuntimeError):
+        isolation.assert_inside(Path("/home/x/sw.root"), env)
+    assert not isolation.is_sandbox_root("/tmp/other")
+    assert not isolation.is_sandbox_root("/tmp/sw.")
+
+
+def test_find_leftovers_matches_only_this_sandbox(tmp_path):
+    proc = tmp_path / "proc"
+    exe = tmp_path / "serialwrapd"
+    exe.write_bytes(b"")
+    root = "/tmp/sw.abc123"
+
+    def mk(pid, cmd, environ=b"", exe_target=None):
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "cmdline").write_bytes(cmd)
+        (d / "environ").write_bytes(environ)
+        if exe_target:
+            os.symlink(exe_target, d / "exe")
+
+    mk(10, f"python3\0-m\0worker\0--root\0{root}/w1\0".encode())
+    mk(11, b"serialwrapd\0--socket\0x\0", environ=f"HOME={root}/h\0".encode(), exe_target=str(exe))
+    mk(12, b"serialwrapd\0--socket\0x\0", environ=b"HOME=/home/other\0", exe_target=str(exe))  # 別人的 daemon
+    mk(13, b"bash\0")
+    hits = isolation.find_leftovers(root, [str(exe)], proc_root=str(proc))
+    assert sorted(hits) == [10, 11]
+    assert isolation.find_leftovers("/tmp/sw.zzz", [str(exe)], proc_root=str(proc)) == []
+
+
+# ------------------------------------------------------------------ size 子命令與 size-gate
+
+def test_sizing_tree_pack_and_counter(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "f").write_bytes(b"a" * 1000)
+    (tmp_path / "g").write_bytes(b"b" * 500)
+    os.symlink(tmp_path / "g", tmp_path / "ln")
+    assert sizing.tree_bytes(tmp_path) == 1500  # 連結不重複計算
+    gz1, gz2 = sizing.pack_size(tmp_path, "gzip"), sizing.pack_size(tmp_path, "gzip")
+    assert gz1 == gz2 and 0 < gz1 < 1500  # 決定性
+    assert sizing.pack_size(tmp_path, "xz") > 0 and sizing.zip_size(tmp_path) > 0
+    with pytest.raises(ValueError):
+        sizing.pack_size(tmp_path, "zstd")
+
+
+def _metrics_file(tmp_path, thr=100, ref=1000):
+    p = tmp_path / "metrics.json"
+    p.write_text(json.dumps({"schema": 1, "metrics": [{
+        "id": "size.linux_daemon_bytes", "title": "d", "unit": "bytes", "subcommand": "size", "scenario": "size",
+        "owner_target": 10, "threshold": {"kind": "abs_max", "value": thr, "text": f"≤{thr}"}, "ref_base": ref,
+        "deterministic": True, "pidns": False}]}), encoding="utf-8")
+    return p
+
+
+def _measure_args(tmp_path, base, cand, *extra, sub="size"):
+    if not (tmp_path / "metrics.json").exists():
+        _metrics_file(tmp_path)
+    return [sub, "--base-bin", str(base), "--cand-bin", str(cand), "--out", str(tmp_path / "out"),
+            "--base-sha256", f"serialwrapd={_sha(base, 'serialwrapd')}", "--base-sha256", f"serialwrap={_sha(base, 'serialwrap')}",
+            "--metrics", str(tmp_path / "metrics.json"), "--stem", "t", *extra]
+
+
+def _deps(runner, **kw):
+    kw.setdefault("load_fn", lambda: 1.0)  # 不讀真實主機 load：本機可能很忙
+    return cli.Deps(runner=runner, **kw)
+
+
+def _boom_runner(*a, **k):
+    raise AssertionError("runner 不該被呼叫")
+
+
+def _report_rows(tmp_path):
+    return {(r["id"], r["variant"]): r for r in json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))["rows"]}
+
+
+def test_cli_size_product_verdict_from_real_file_sizes(tmp_path):
+    base = _bins(tmp_path, "base", b"x" * 999)   # serialwrapd = 1000 bytes
+    cand = _bins(tmp_path, "cand", b"y" * 89)    # serialwrapd = 90 bytes → 11.1 倍
+    rc = cli.main(_measure_args(tmp_path, base, cand), cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
+    assert rc == 0
+    row = _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]
+    assert row["verdict"] == judge.VERDICT_ACHIEVED and row["ratio"] == pytest.approx(1000 / 90)
+    cand2 = _bins(tmp_path, "cand2", b"y" * 100)  # 101 bytes > 100
+    cli.main(_measure_args(tmp_path, base, cand2), cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
+    assert _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]["verdict"] == judge.VERDICT_MISSED
+
+
+def test_cli_size_self_comparison_is_calibration_with_ratio_one(tmp_path):
+    base = _bins(tmp_path, "base", b"x" * 999)
+    rc = cli.main(_measure_args(tmp_path, base, base), cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
+    assert rc == 0
+    row = _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]
+    assert row["verdict"] == judge.VERDICT_CALIBRATION and row["ratio"] == 1.0 and row["calibration"]["bias_ok"]
+    assert json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))["calibration"] is True
+
+
+def test_cli_size_stripper_rows_and_missing_artifacts(tmp_path):
+    base = _bins(tmp_path, "base", b"x" * 999)
+    cand = _bins(tmp_path, "cand", b"y" * 89)
+    mf = tmp_path / "metrics.json"
+    data = json.loads(_metrics_file(tmp_path).read_text(encoding="utf-8"))
+    data["metrics"].append({**data["metrics"][0], "id": "size.linux_daemon_stripped_bytes",
+                            "threshold": {"kind": "publish", "value": None, "text": "僅公布"}})
+    data["metrics"].append({**data["metrics"][0], "id": "size.win_daemon_bytes"})
+    mf.write_text(json.dumps(data), encoding="utf-8")
+    cli.main(_measure_args(tmp_path, base, cand), cli.Deps(runner=_boom_runner, stripper=lambda p: p.stat().st_size // 2),
+             out=lambda m: None)
+    rows = _report_rows(tmp_path)
+    assert rows[("size.linux_daemon_stripped_bytes", "host")]["ratio"] == pytest.approx(1000 / 90)
+    miss = rows[("size.win_daemon_bytes", "host")]  # 沒給 Windows 產物：證據不足，不是省略
+    assert miss["verdict"] == judge.VERDICT_INSUFFICIENT and miss["ratio"] is None
+
+
+def test_cli_refuses_hash_mismatch_without_running_or_writing(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _measure_args(tmp_path, base, cand, sub="idle")
+    argv[argv.index("--base-sha256") + 1] = "serialwrapd=" + "0" * 64
+    errs = []
+    rc = cli.main(argv, cli.Deps(runner=_boom_runner), out=lambda m: None, err=errs.append)
+    assert rc == cli.RC_HASH and "雜湊不符" in errs[0]
+    assert not (tmp_path / "out").exists()
+    # 候選給了期望值也同樣核對
+    argv = _measure_args(tmp_path, base, cand, "--cand-sha256", "serialwrap=" + "1" * 64, sub="idle")
+    assert cli.main(argv, cli.Deps(runner=_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_HASH
+    # 預設基準是內建 0.5.2 雜湊：任意檔案拒跑
+    argv = ["idle", "--base-bin", str(base), "--cand-bin", str(cand), "--out", str(tmp_path / "out2")]
+    assert cli.main(argv, cli.Deps(runner=_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_HASH
+
+
+def test_cli_relaxed_limits_refused_for_product_comparison(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    errs = []
+    rc = cli.main(_measure_args(tmp_path, base, cand, "--load-limit", "20", sub="idle"), cli.Deps(runner=_boom_runner),
+                  out=lambda m: None, err=errs.append)
+    assert rc == cli.RC_USAGE and "校準" in errs[0]
+    assert not (tmp_path / "out").exists()
+
+
+def _fake_runner(log=None, *, cand_factor=150.0, load=1.0, procs=600.0, mutate=None):
+    by_scn: dict[str, list[str]] = {}
+    for s in SPECS.values():
+        by_scn.setdefault(s.scenario, []).append(s.id)
+
+    def runner(side, variant, scenario, rnd, warm):
+        if log is not None:
+            log.append((side, variant, scenario, rnd, warm))
+        if mutate and not warm:
+            mutate(side, rnd)
+        vals = {}
+        for mid in by_scn[scenario]:
+            ref = SPECS[mid].ref_base or 100.0
+            vals[mid] = ref if side == "base" else ref / cand_factor
+        return schedule.RunResult(values=vals, load=[load], procs=procs)
+
+    return runner
+
+
+def _idle_argv(tmp_path, base, cand, *extra):
+    return _measure_args(tmp_path, base, cand, "--pidns", "host", *extra, sub="idle")
+
+
+def _use_real_metrics(argv):
+    i = argv.index("--metrics")
+    return argv[:i] + argv[i + 2:]
+
+
+def test_cli_idle_with_stand_in_runner_end_to_end(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    log = []
+    argv = _use_real_metrics(_idle_argv(tmp_path, base, cand))
+    rc = cli.main(argv, _deps(_fake_runner(log)), out=lambda m: None)
+    assert rc == 0
+    rows = _report_rows(tmp_path)
+    assert len(rows) == 10  # 4×(cpu＋喚醒)＋console1＋conn4
+    assert {r["verdict"] for r in rows.values()} == {judge.VERDICT_ACHIEVED}
+    assert all(r["rounds_base"] == r["rounds_cand"] == 3 for r in rows.values())
+    scenarios = [c[2] for c in log if not c[4]]
+    assert scenarios[:6] == ["idle_s0"] * 6  # 一個 scenario 做完 6 次（3 輪×2 側）再換下一個
+    first = [c for c in log if c[2] == "idle_s0"]
+    assert [c[0] for c in first[:2]] == ["base", "cand"] and first[0][4] and first[1][4]  # 暖機
+    assert [c[0] for c in first[2:6]] == ["base", "cand", "cand", "base"]
+
+
+def test_cli_two_rounds_yield_insufficient_evidence(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _use_real_metrics(_idle_argv(tmp_path, base, cand, "--rounds", "2"))
+    assert cli.main(argv, _deps(_fake_runner()), out=lambda m: None) == 0
+    rows = _report_rows(tmp_path).values()
+    assert {r["verdict"] for r in rows} == {judge.VERDICT_INSUFFICIENT} and all(r["ratio"] is None for r in rows)
+
+
+def test_cli_high_load_on_this_host_is_invalid_not_achieved(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _use_real_metrics(_idle_argv(tmp_path, base, cand))
+    cli.main(argv, _deps(_fake_runner(load=12.0), load_fn=lambda: 12.0), out=lambda m: None)
+    rows = _report_rows(tmp_path).values()
+    assert {r["verdict"] for r in rows} == {judge.VERDICT_INVALID} and all(r["ratio"] is None for r in rows)
+
+
+def test_cli_calibration_allows_relaxed_limits_and_report_replays_plan_limits(tmp_path):
+    base = _bins(tmp_path, "base")
+    argv = _use_real_metrics(_idle_argv(tmp_path, base, base, "--load-limit", "30"))
+    rc = cli.main(argv, _deps(_fake_runner(cand_factor=1.0, load=12.0), load_fn=lambda: 12.0), out=lambda m: None)
+    assert rc == 0
+    rows = _report_rows(tmp_path).values()
+    assert {r["verdict"] for r in rows} == {judge.VERDICT_CALIBRATION}
+    assert all(r["ratio"] == 1.0 and r["calibration"]["bias_ok"] for r in rows)
+    out = []
+    assert cli.main(["report", str(tmp_path / "out" / "t.json"), "--plan-limits", "--out", str(tmp_path / "out2"),
+                     "--stem", "plan"], out=out.append) == 0
+    plan = json.loads((tmp_path / "out2" / "plan.json").read_text(encoding="utf-8"))["rows"]
+    assert {r["verdict"] for r in plan} == {judge.VERDICT_INVALID} and all(r["ratio"] is None for r in plan)
+
+
+def test_cli_binary_modified_during_run_voids_everything(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+
+    def mutate(side, rnd):
+        if side == "cand" and rnd == 1:
+            (cand / "serialwrapd").write_bytes(b"swapped-while-running")
+
+    argv = _use_real_metrics(_idle_argv(tmp_path, base, cand))
+    cli.main(argv, _deps(_fake_runner(mutate=mutate)), out=lambda m: None)
+    rows = _report_rows(tmp_path).values()
+    assert {r["verdict"] for r in rows} == {judge.VERDICT_INVALID}
+    assert any("被改動" in x for r in rows for x in r["reasons"])
+
+
+def test_cli_pidns_unavailable_yields_insufficient_pidns_rows(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = [a for a in _use_real_metrics(_idle_argv(tmp_path, base, cand)) if a not in ("--pidns", "host")] + ["--pidns", "both"]
+    cli.main(argv, _deps(_fake_runner(), pidns_ok=lambda: False), out=lambda m: None)
+    rows = _report_rows(tmp_path)
+    assert rows[("idle.cpu_ms_60s.s1", "host")]["verdict"] == judge.VERDICT_ACHIEVED
+    assert rows[("idle.cpu_ms_60s.s1", "pidns")]["verdict"] == judge.VERDICT_INSUFFICIENT
+    assert ("idle.cpu_ms_60s.console1", "pidns") in rows
+
+
+def test_cli_report_recomputes_from_raw_even_if_file_was_edited(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _use_real_metrics(_idle_argv(tmp_path, base, cand))
+    cli.main(argv, _deps(_fake_runner(cand_factor=1.2)), out=lambda m: None)
+    path = tmp_path / "out" / "t.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert {r["verdict"] for r in data["rows"]} == {judge.VERDICT_MISSED}
+    for r in data["rows"]:
+        r["verdict"], r["ratio"] = judge.VERDICT_ACHIEVED, 500.0
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert cli.main(["report", str(path), "--out", str(tmp_path / "out3"), "--stem", "r"], out=lambda m: None) == 0
+    again = json.loads((tmp_path / "out3" / "r.json").read_text(encoding="utf-8"))["rows"]
+    assert {r["verdict"] for r in again} == {judge.VERDICT_MISSED}
+    assert "達標" not in (tmp_path / "out3" / "r.md").read_text(encoding="utf-8").split("## 量測結果")[1].split("## 規則")[0]
+
+
+# ------------------------------------------------------------------ CI 體積上限
+
+def _gate_bin(tmp_path, d, daemon=6000, cli_=3000):
+    b = tmp_path / d
+    b.mkdir()
+    (b / "serialwrapd").write_bytes(b"d" * daemon)
+    (b / "serialwrap").write_bytes(b"c" * cli_)
+    return b
+
+
+def _gate_cfg(tmp_path, mode):
+    p = tmp_path / f"limits-{mode}.json"
+    p.write_text(json.dumps({"schema": 1, "mode": mode, "strip_cmd": ["strip"],
+                             "limits": {"linux": {"serialwrapd": 5000, "serialwrap": 4000}}}), encoding="utf-8")
+    return p
+
+
+def _sizer(p, cmd):
+    return p.stat().st_size
+
+
+def test_size_gate_config_is_warn_only_for_now_and_has_plan_limits():
+    cfg = size_gate.load_config()
+    assert cfg["mode"] == "warn"  # E4 定案後才改 fail；改之前須同步更新本測試與文件
+    assert cfg["limits"]["linux"] == {"serialwrapd": 5_067_526, "serialwrap": 3_610_910}
+    assert cfg["limits"]["windows"] == {"serialwrapd.exe": 5_068_700, "serialwrap.exe": 3_623_257}
+
+
+def test_size_gate_warn_mode_warns_and_exits_zero(tmp_path):
+    lines = []
+    rc = size_gate.run(_gate_bin(tmp_path, "b"), config_path=_gate_cfg(tmp_path, "warn"), sizer=_sizer, out=lines.append)
+    assert rc == size_gate.EXIT_OK
+    warn = [l for l in lines if l.startswith("::warning")]
+    assert len(warn) == 1 and "serialwrapd" in warn[0] and "E4 定案前只警告" in warn[0]
+    assert any("serialwrap：" in l and "未超限" in l for l in lines)
+
+
+def test_size_gate_fail_mode_exits_nonzero_only_when_over(tmp_path):
+    cfg = _gate_cfg(tmp_path, "fail")
+    lines = []
+    assert size_gate.run(_gate_bin(tmp_path, "b"), config_path=cfg, sizer=_sizer, out=lines.append) == size_gate.EXIT_OVER_LIMIT
+    assert any(l.startswith("::error") for l in lines)
+    assert size_gate.run(_gate_bin(tmp_path, "ok", 4000, 3000), config_path=cfg, sizer=_sizer, out=lambda m: None) == size_gate.EXIT_OK
+
+
+def test_size_gate_infrastructure_errors_fail_in_every_mode(tmp_path):
+    for mode in ("warn", "fail"):
+        cfg = _gate_cfg(tmp_path, mode)
+        empty = tmp_path / f"empty-{mode}"
+        empty.mkdir()
+        assert size_gate.run(empty, config_path=cfg, sizer=_sizer, out=lambda m: None) == size_gate.EXIT_ERROR
+
+        def boom(p, cmd):
+            raise OSError("strip 不存在")
+
+        assert size_gate.run(_gate_bin(tmp_path, f"b-{mode}"), config_path=cfg, sizer=boom, out=lambda m: None) == size_gate.EXIT_ERROR
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"mode": "off", "strip_cmd": ["strip"], "limits": {}}))
+    with pytest.raises(ValueError):
+        size_gate.load_config(bad)
+
+
+def test_size_gate_strips_a_copy_never_the_bundle(tmp_path):
+    seen = []
+
+    def sizer(p, cmd):
+        seen.append(p)
+        return 1
+
+    b = _gate_bin(tmp_path, "b")
+    before = {n: (b / n).read_bytes() for n in ("serialwrapd", "serialwrap")}
+    size_gate.run(b, config_path=_gate_cfg(tmp_path, "warn"), sizer=sizer, out=lambda m: None)
+    assert seen and {n: (b / n).read_bytes() for n in before} == before
+    src = (PKG / "size_gate.py").read_text(encoding="utf-8")
+    assert "copyfile(src, dst)" in src and "TemporaryDirectory" in src
+
+
+def test_cli_size_gate_subcommand_wires_to_gate(tmp_path):
+    cfg = _gate_cfg(tmp_path, "warn")
+    out = []
+    # 經由 cli.main：超限只警告、結束碼 0（strip 以本機實際可用為前提，所以改用小檔＋預設 strip 不可靠 → 只驗缺檔路徑）
+    empty = tmp_path / "none"
+    empty.mkdir()
+    assert cli.main(["size-gate", "--bin-dir", str(empty), "--config", str(cfg)], out=out.append) == size_gate.EXIT_ERROR
+
+
+def test_ci_workflow_runs_size_gate_after_release_bundle_build():
+    text = (ROOT / ".github" / "workflows" / "rust.yml").read_text(encoding="utf-8")
+    build = text.index("建置 Stage 2 正式候選 bundle")
+    gate = text.index("scripts.rust.bench_v053 size-gate")
+    assert gate > build
+    step = text[text.rfind("- name:", 0, gate):]
+    step = step[: step.find("- name:", 10) if "- name:" in step[10:] else None]
+    assert "target/s24-bundle" in step and "continue-on-error" not in step
+    assert "size_limits.json" in step or "體積上限" in step
+    # 閘門只量複本：步驟本身不得直接對 bundle 內檔案執行 strip
+    assert not re.search(r"^\s*strip\b", step, re.M)
+
+
+def test_size_limits_file_only_changes_mode_when_e4_lands():
+    raw = json.loads((PKG / "size_limits.json").read_text(encoding="utf-8"))
+    assert set(raw) >= {"mode", "mode_note", "limits", "strip_cmd"} and "E4" in raw["mode_note"]
+
+
+# ------------------------------------------------------------------ 套件結構與文件
+
+def test_pure_modules_do_not_import_posix_only_modules():
+    banned = {"pty", "termios", "fcntl", "select", "resource", "tty"}
+    for name in ("judge", "identity", "schedule", "report", "size_gate", "sizing", "isolation", "cli", "__init__"):
+        tree = ast.parse((PKG / f"{name}.py").read_text(encoding="utf-8"))
+        top = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                top |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                top.add(node.module.split(".")[0])
+        assert not (top & banned), (name, top & banned)
+    judge_src = (PKG / "judge.py").read_text(encoding="utf-8")
+    assert "subprocess" not in judge_src and "socket" not in judge_src
+
+
+def test_entry_points_exist_and_no_namespace_init_files_added():
+    assert (PKG / "__main__.py").is_file() and (PKG / "run.py").is_file()
+    assert not (ROOT / "scripts" / "__init__.py").exists() and not (ROOT / "scripts" / "rust" / "__init__.py").exists()
+
+
+def test_usage_doc_mentions_every_subcommand_and_the_honesty_rules():
+    doc = (ROOT / "docs" / "bench-v053.md").read_text(encoding="utf-8")
+    for sub in (*cli.MEASURE_SUBS, "all", "report", "size-gate"):
+        assert f"`{sub}`" in doc, sub
+    for phrase in ("INVALID", "證據不足", "只過本版門檻", "校準", "擁有者目標", "本版門檻"):
+        assert phrase in doc, phrase
+    assert "/home/" not in doc and "b-log" not in doc
