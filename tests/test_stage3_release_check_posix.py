@@ -317,13 +317,21 @@ def test_posix_pids_by_exe_unreadable_exe_different_uid_is_excluded(tmp_path: Pa
 def test_posix_pids_by_exe_does_not_exclude_setuid_process_with_matching_real_uid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    """2026-12-23 編排者裁決翻轉：映像檢查未確認時不排除（pids_by_exe 不帶映像檢查結果，等同未確認）。
+
+    四欄 UID 為 `1000 0 0 0` 且 real 等於本工具 UID 的程序，只有在受測映像已確認沒有 setuid／capability 時才可排除
+    （情況表 R1）；沒有確認時一律不明（R2）。
+    """
     probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch)
     (process / "status").write_text(
         "Name:\tdaemon\nUid:\t1000 0 0 0\n", encoding="utf-8"
     )
+    _write_proc_starttime(process, 150, comm="sudo")
     probe._geteuid = lambda: 1000
     probe._getuid = lambda: 1000
     assert probe.pids_by_exe(("/expected/daemon",)) is None
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=101) is None
+    assert probe.scan_by_exe(("/expected/daemon",), not_before=101, image_checked=False) is None
 
 
 def test_posix_pids_by_exe_root_harness_cannot_exclude_different_uid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1395,3 +1403,391 @@ def test_posix_scan_zombie_state_does_not_hide_match(tmp_path: Path):
     for not_before in (None, 101):
         scan = probe.scan_by_exe(("/opt/daemon",), not_before=not_before)
         assert scan is not None and scan.pids == (321,) and scan.excluded == ()
+
+
+# ---------------------------------------------------------------- 2026-12-23 裁決：殘留掃描排除執行中的 setuid 程式
+#
+# 情況表（exe 讀不到、啟動時間不早於 not_before；本工具 UID 為 1000）：
+#   R1 real＝本工具 UID、其餘三欄都不同，映像檢查已通過 → 排除並留證據（pid、comm、starttime、四個 UID、理由）
+#   R2 同 R1，映像檢查沒做或結果不明 → unknown
+#   R3 四欄都等於本工具 UID → unknown
+#   R4 real 與 effective 都等於本工具 UID，saved 或 fs 不同 → unknown
+#   R5 status 讀不到、欄位不足或格式錯 → unknown
+#   R6 同 R1，但 exe 讀得到且是受測映像 → 照舊列為殘留
+#   R7 掃描途中 UID 改變（兩次讀取不一致）→ unknown
+
+_SETUID_NOT_BEFORE = 101
+_SETUID_MATCH = ("/expected/daemon",)
+
+
+def _setuid_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    uids: str = "1000 0 0 0",
+    starttime: object = 150,
+    comm: str = "sudo",
+) -> tuple[Any, Path]:
+    """exe 讀不到、cmdline 不相符、啟動於 not_before 之後的候選程序；本工具的 real／effective UID 都是 1000。"""
+    probe, process = _make_unreadable_exe_process(tmp_path, monkeypatch, cmdline=b"/usr/bin/sudo\0-n\0")
+    (process / "status").write_text(f"Name:\t{comm}\nUid:\t{uids}\n", encoding="utf-8")
+    if starttime is not None:
+        _write_proc_starttime(process, starttime, comm=comm)
+    probe._geteuid = lambda: 1000
+    probe._getuid = lambda: 1000
+    return probe, process
+
+
+@pytest.mark.parametrize("not_before", [_SETUID_NOT_BEFORE, None], ids=["with-not-before", "without-not-before"])
+@pytest.mark.parametrize(
+    "uids",
+    [(1000, 0, 0, 0), (1000, 2000, 2001, 2002), (1000, 0, 1, 2)],
+    ids=["sudo-shape", "all-distinct", "mixed"],
+)
+def test_posix_scan_excludes_uid_switched_process_when_image_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uids: tuple[int, int, int, int], not_before: int | None
+):
+    """R1：映像檢查已通過時排除，並把 pid、comm、starttime、四個 UID 與理由留在掃描結果。"""
+    rc = _rc()
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch, uids=" ".join(str(uid) for uid in uids))
+    scan = probe.scan_by_exe(_SETUID_MATCH, not_before=not_before, image_checked=True)
+    assert scan == rc.ExeScan(
+        pids=(),
+        excluded=(rc.ExcludedProcess(321, "sudo", 150, uids=uids, reason=rc.EXCLUDE_UID_SWITCHED),),
+    )
+
+
+def test_posix_scan_uid_switched_comm_with_parentheses_is_kept_verbatim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    rc = _rc()
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch, comm="x) 9 9 (y")
+    scan = probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True)
+    assert scan is not None and [item.comm for item in scan.excluded] == ["x) 9 9 (y"]
+    assert scan.excluded[0].reason == rc.EXCLUDE_UID_SWITCHED
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"image_checked": False}], ids=["not-passed", "false"])
+def test_posix_scan_uid_switched_process_is_unknown_without_image_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+):
+    """R2：映像檢查沒做（沒有傳）或結果不明（False）時不得排除。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch)
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, **kwargs) is None
+    assert probe.pids_by_exe(_SETUID_MATCH) is None
+
+
+@pytest.mark.parametrize("image_checked", [None, 1, "yes", 0], ids=["none", "int-one", "string", "int-zero"])
+def test_posix_scan_image_checked_must_be_boolean_true(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image_checked: object
+):
+    """只有布林 True 才算映像檢查已通過；其他真值或 None 一律當成沒確認。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch)
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=image_checked) is None
+
+
+def test_posix_scan_all_four_uids_equal_to_harness_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R3：四欄都等於本工具 UID 的程序可能就是本次 run 的 daemon，照舊不明。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch, uids="1000 1000 1000 1000")
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+@pytest.mark.parametrize(
+    "uids",
+    ["1000 1000 0 1000", "1000 1000 1000 0", "1000 1000 0 0"],
+    ids=["saved-differs", "fs-differs", "saved-and-fs-differ"],
+)
+def test_posix_scan_real_and_effective_equal_harness_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uids: str
+):
+    """R4：real 與 effective 都等於本工具 UID，saved 或 fs 不同，仍不明。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch, uids=uids)
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+@pytest.mark.parametrize(
+    "uids",
+    ["1000 0 1000 0", "1000 0 0 1000", "0 1000 0 0", "0 0 1000 0", "0 0 0 1000"],
+    ids=["saved-equals", "fs-equals", "real-differs-effective-equals", "real-differs-saved-equals",
+         "real-differs-fs-equals"],
+)
+def test_posix_scan_any_other_uid_field_equal_to_harness_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uids: str
+):
+    """排除條件是「real 等於本工具 UID，且其餘三欄全都不同」；少一項都不排除。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch, uids=uids)
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["unreadable", "malformed", "three-fields", "five-fields", "negative", "missing-line", "duplicate-line", "non-decimal"],
+)
+def test_posix_scan_uid_switched_status_unusable_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+):
+    """R5：status 讀不到、欄位不足或格式錯，都不得排除。"""
+    probe, process = _setuid_candidate(tmp_path, monkeypatch)
+    status = process / "status"
+    if variant == "unreadable":
+        original_read_text = Path.read_text
+
+        def denied(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path == status:
+                raise PermissionError(errno.EACCES, "permission denied", str(path))
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied)
+    else:
+        contents = {
+            "malformed": "Name:\tsudo\nUid:\tmalformed\n",
+            "three-fields": "Name:\tsudo\nUid:\t1000 0 0\n",
+            "five-fields": "Name:\tsudo\nUid:\t1000 0 0 0 0\n",
+            "negative": "Name:\tsudo\nUid:\t1000 -1 0 0\n",
+            "missing-line": "Name:\tsudo\n",
+            "duplicate-line": "Name:\tsudo\nUid:\t1000 0 0 0\nUid:\t1000 0 0 0\n",
+            "non-decimal": "Name:\tsudo\nUid:\t1000 0x0 0 0\n",
+        }
+        status.write_text(contents[variant], encoding="utf-8")
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+def test_posix_scan_uid_switched_process_with_readable_matching_exe_is_still_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R6：exe 讀得到且是受測映像的程序，即使四欄 UID 呈 setuid 狀態也照舊列為殘留，不因此被排除。"""
+    rc = _rc()
+    probe = _fake_probe(tmp_path)
+    image = tmp_path / "daemon-image"
+    image.write_text("fixture", encoding="utf-8")
+    process = Path(probe._PROC_ROOT) / "321"
+    process.mkdir(parents=True)
+    (process / "exe").symlink_to(image)
+    (process / "cmdline").write_bytes(b"/unrelated\0")
+    (process / "status").write_text("Name:\tdaemon\nUid:\t1000 0 0 0\n", encoding="utf-8")
+    _write_proc_starttime(process, 150)
+    probe._geteuid = lambda: 1000
+    probe._getuid = lambda: 1000
+    for image_checked in (True, False):
+        scan = probe.scan_by_exe((str(image),), not_before=_SETUID_NOT_BEFORE, image_checked=image_checked)
+        assert scan == rc.ExeScan(pids=(321,), excluded=()), image_checked
+
+
+def test_posix_scan_uid_change_during_scan_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R7：掃描途中該程序的 UID 改變（兩次讀取不一致）就不明，不得依第一次讀到的值排除。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch)
+    reads = [(1000, 0, 0, 0), (1000, 1000, 1000, 1000)]
+    calls: list[str] = []
+
+    def changing(proc_dir: str) -> tuple[int, int, int, int]:
+        calls.append(proc_dir)
+        return reads[min(len(calls), len(reads)) - 1]
+
+    probe._status_uids = changing
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+    assert len(calls) >= 2, "排除前必須再讀一次 UID 確認沒有改變"
+
+
+def test_posix_scan_uid_second_read_unreadable_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch)
+    answers: list[tuple[int, int, int, int] | None] = [(1000, 0, 0, 0), None]
+    probe._status_uids = lambda proc_dir: answers.pop(0) if len(answers) > 1 else answers[0]
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+def test_posix_scan_uid_stable_reads_still_exclude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """R7 的反面：兩次讀取一致（多讀幾次也一樣）才排除。"""
+    rc = _rc()
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch)
+    calls: list[str] = []
+
+    def stable(proc_dir: str) -> tuple[int, int, int, int]:
+        calls.append(proc_dir)
+        return (1000, 0, 0, 0)
+
+    probe._status_uids = stable
+    scan = probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True)
+    assert scan is not None and [item.pid for item in scan.excluded] == [321]
+    assert scan.excluded[0].reason == rc.EXCLUDE_UID_SWITCHED
+    assert len(calls) >= 2
+
+
+@pytest.mark.parametrize("starttime", [None, "abc", -5], ids=["missing", "non-integer", "negative"])
+def test_posix_scan_uid_switched_without_starttime_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, starttime: object
+):
+    """證據要有 starttime；讀不到或格式錯就不能排除。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch, starttime=starttime)
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+@pytest.mark.parametrize(
+    ("euid", "ruid"),
+    [(0, 0), (1000, 1001), (1001, 1000)],
+    ids=["root-harness", "euid-differs-from-ruid", "ruid-differs-from-euid"],
+)
+def test_posix_scan_uid_rule_requires_plain_nonroot_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, euid: int, ruid: int
+):
+    """本工具是 root，或 effective 與 real UID 不同時，沒有單一「本工具 UID」可比，維持不明。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch)
+    probe._geteuid = lambda: euid
+    probe._getuid = lambda: ruid
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+def test_posix_scan_uid_switched_started_before_run_keeps_old_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """啟動於 not_before 之前的程序照 2026-12-01 規則排除，不需要映像檢查，證據格式不變。"""
+    rc = _rc()
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch, starttime=100)
+    for kwargs in ({}, {"image_checked": False}, {"image_checked": True}):
+        scan = probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, **kwargs)
+        assert scan == rc.ExeScan(pids=(), excluded=(rc.ExcludedProcess(321, "sudo", 100),)), kwargs
+        assert scan.excluded[0].uids is None
+
+
+def test_posix_scan_uid_switched_process_does_not_hide_other_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """同一次掃描另有無法排除的候選時，整體仍不明；被排除的 setuid 程序不能掩蓋它。"""
+    probe, _ = _setuid_candidate(tmp_path, monkeypatch)
+    other = Path(probe._PROC_ROOT) / "322"
+    other.mkdir()
+    (other / "cmdline").write_bytes(b"/usr/bin/other\0")
+    (other / "status").write_text("Name:\tother\nUid:\t1000 1000 1000 1000\n", encoding="utf-8")
+    _write_proc_starttime(other, 150, comm="other")
+    original_readlink = os.readlink
+
+    def denied(path: Any, *args: Any, **kwargs: Any) -> str:
+        if os.fspath(path) == str(other / "exe"):
+            raise PermissionError(errno.EACCES, "permission denied", str(path))
+        return original_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", denied)
+    assert probe.scan_by_exe(_SETUID_MATCH, not_before=_SETUID_NOT_BEFORE, image_checked=True) is None
+
+
+# ---------------------------------------------------------------- 映像檢查結果（launch_images_verified）與快照旗標
+
+
+def _plain_image(tmp_path: Path, name: str = "daemon-image") -> Path:
+    target = tmp_path / name
+    target.write_text("fixture", encoding="utf-8")
+    target.chmod(0o755)
+    return target
+
+
+def _no_capability(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tmp 檔案系統可能沒有 xattr 支援；固定成「確認沒有 security.capability」，讓測試不依賴 runner 的檔案系統。"""
+
+    def absent(path: Any, name: str, *args: Any, **kwargs: Any) -> bytes:
+        raise OSError(errno.ENODATA, "no data")
+
+    monkeypatch.setattr(os, "getxattr", absent, raising=False)
+
+
+def test_posix_launch_images_verified_true_for_plain_existing_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _no_capability(monkeypatch)
+    first, second = _plain_image(tmp_path, "a"), _plain_image(tmp_path, "b")
+    assert _rc().launch_images_verified((str(first), str(second))) is True
+
+
+def test_posix_launch_images_verified_false_without_images(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _no_capability(monkeypatch)
+    assert _rc().launch_images_verified(()) is False
+
+
+def test_posix_launch_images_verified_false_when_an_image_is_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """映像不存在時無法確認它沒有 setuid 或 capability；既有啟動鏈檢查會略過它，這裡必須回 False。"""
+    _no_capability(monkeypatch)
+    present = _plain_image(tmp_path)
+    assert _rc().launch_images_verified((str(present), str(tmp_path / "missing"))) is False
+
+
+@pytest.mark.parametrize(
+    ("mode", "special_bit"),
+    [(0o4755, stat.S_ISUID), (0o2755, stat.S_ISGID)],
+    ids=["setuid", "setgid"],
+)
+def test_posix_launch_images_verified_false_for_privilege_bits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: int, special_bit: int
+):
+    _no_capability(monkeypatch)
+    target = _plain_image(tmp_path)
+    try:
+        target.chmod(mode)
+    except OSError as exc:
+        pytest.skip(f"檔案系統不支援特殊權限位元：{exc}")
+    if not target.stat().st_mode & special_bit:
+        pytest.skip("檔案系統沒有保留特殊權限位元")
+    assert _rc().launch_images_verified((str(target),)) is False
+
+
+def test_posix_launch_images_verified_false_for_file_capability(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    target = _plain_image(tmp_path)
+    monkeypatch.setattr(os, "getxattr", lambda path, name, *a, **k: b"\x01\x00", raising=False)
+    assert _rc().launch_images_verified((str(target),)) is False
+
+
+@pytest.mark.parametrize("err", [errno.EIO, errno.EACCES], ids=["eio", "eacces"])
+def test_posix_launch_images_verified_false_when_xattr_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err: int
+):
+    target = _plain_image(tmp_path)
+
+    def broken(path: Any, name: str, *args: Any, **kwargs: Any) -> bytes:
+        raise OSError(err, "xattr failed")
+
+    monkeypatch.setattr(os, "getxattr", broken, raising=False)
+    assert _rc().launch_images_verified((str(target),)) is False
+
+
+@pytest.mark.parametrize("err", [errno.ENODATA, errno.ENOTSUP], ids=["enodata", "enotsup"])
+def test_posix_launch_images_verified_true_when_capability_absent_or_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err: int
+):
+    """ENODATA 是沒有屬性；ENOTSUP 是檔案系統不支援 xattr，capability 不可能存在，與啟動鏈檢查同一判斷。"""
+    target = _plain_image(tmp_path)
+
+    def absent(path: Any, name: str, *args: Any, **kwargs: Any) -> bytes:
+        raise OSError(err, "no capability")
+
+    monkeypatch.setattr(os, "getxattr", absent, raising=False)
+    assert _rc().launch_images_verified((str(target),)) is True
+
+
+def test_posix_launch_images_verified_false_without_getxattr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """沒有 os.getxattr 就做不了 capability 檢查；啟動鏈檢查會略過，新規則必須當成沒確認。"""
+    target = _plain_image(tmp_path)
+    monkeypatch.delattr(os, "getxattr", raising=False)
+    assert _rc().launch_images_verified((str(target),)) is False
+
+
+def test_posix_snapshot_from_endpoints_records_image_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A→B 釋放檢查：快照把映像檢查結果交給後續掃描；映像不存在時不拒絕快照，但旗標為 False。"""
+    _no_capability(monkeypatch)
+    assert _l15_snapshot_for_match_path(_plain_image(tmp_path)).image_checked is True
+    assert _l15_snapshot_for_match_path(tmp_path / "missing").image_checked is False
+
+
+def test_posix_capture_pre_stop_records_image_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _no_capability(monkeypatch)
+    daemon_exe = _plain_image(tmp_path, "serialwrapd")
+    endpoint = "tcp://127.0.0.1:48700"
+    fake_probe = importlib.import_module("stage3_fakes").FakeProbe(
+        endpoint={endpoint: [True]}, descendants={55: [()]}, images={55: [(str(daemon_exe),)]}
+    )
+
+    def runner(argv: Any, **_kwargs: Any) -> Any:
+        return SimpleNamespace(rc=0, stdout='{"ok":true,"pid":55,"running":true}', stderr="", timed_out=False)
+
+    spec = importlib.import_module("tools.stage3.ab_manifest").ReleaseSpec(
+        timeout_s=1.0, poll_s=0.1, endpoints=(endpoint,), device_paths=(), lock_paths=(),
+        device_open_probe=False, accept_unreadable_holders=False,
+    )
+    snapshot = _rc().capture_pre_stop(
+        Path("/bundle/bin/serialwrap"), {}, spec, daemon_exe=daemon_exe, probe=fake_probe, run=runner,
+    )
+    assert snapshot.image_checked is True

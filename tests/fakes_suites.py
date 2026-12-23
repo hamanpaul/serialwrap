@@ -1014,9 +1014,9 @@ class RecordingProbe(fakes.FakeProbe):
         self.match_paths.append(tuple(match_paths))
         return super().pids_by_exe(match_paths)
 
-    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> Any:
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None, image_checked: bool = False) -> Any:
         self.match_paths.append(tuple(match_paths))
-        return super().scan_by_exe(match_paths, not_before=not_before)
+        return super().scan_by_exe(match_paths, not_before=not_before, image_checked=image_checked)
 
 
 # ---------------------------------------------------------------- Task 6 用的整體環境

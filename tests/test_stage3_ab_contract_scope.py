@@ -1166,3 +1166,183 @@ def test_stage3_scope_is_rust_branches_registered(via):
     whitelist = _branch_whitelist()
     assert _label_branch_violations(refs, codes, scan, whitelist) == []
     assert {entry["case_id"]: entry["sites"] for entry in whitelist} == _CLI_BRANCH_CASES
+
+
+# ---------------------------------------------------------------- Stage 3 N-03：處置列 ``daemonless``（案例處置設計 §ID-4）
+#
+# 設計 ID-4：已執行的案若沒有任何 daemon 身分列就記 ``daemon identity missing``；例外只有處置表標 ``daemonless: true``
+# 的案。欄位只收布林 true、必須同時有 reason 與 decision_ref，只限會執行的處置（FULL／VERDICT_ONLY）與 contract-blackbox
+# 產生端的案。本段只驗載入器；哪些案登記由擁有者裁決，不屬本段，所以一律用合成處置檔。
+#
+# 新屬性（``row.daemonless``、``case_runners`` 參數）一律在測試函式內才存取，這樣實作前只有各測試各自紅燈。
+
+_DAEMONLESS_BB = (fd.LINUX_L15, "linux", "p7-login-creds-fixed-then-attach-ready")        # contract-blackbox、FULL
+_DAEMONLESS_VO = (fd.LINUX_L15, "linux", "s24-flash-baud-mirror")                         # contract-blackbox、VERDICT_ONLY
+_DAEMONLESS_BRIDGE = (fd.LINUX_L15, "linux", "co-01-line-buffering")                      # func-test（bridge）
+_DAEMONLESS_FIELDS = {"daemonless": True, "reason": "測試不啟動 daemon（合成列）", "decision_ref": "合成裁決（紅燈測試）"}
+
+
+def _runners() -> dict[str, str]:
+    return _disposition().runner_by_case(CASES_PATH)
+
+
+def _daemonless_rows(*changes: tuple[tuple[str, str, str], Mapping[str, Any]]) -> list[dict[str, Any]]:
+    rows = fd.rows_for(fd.load_lock())
+    for triple, fields in changes:
+        rows = fd.replace_row(rows, *triple, **fields)
+    return rows
+
+
+def _parse_daemonless(rows: list[dict[str, Any]], *, runners: Mapping[str, str] | None = None) -> Any:
+    mod = _disposition()
+    return mod.parse_disposition(fd.dump(fd.document(rows)), lock=fd.load_lock(), case_runners=runners)
+
+
+def test_daemonless_accepted_on_executed_blackbox_rows():
+    """N-03：FULL 與 VERDICT_ONLY 的 contract-blackbox 列可標 ``daemonless: true``；讀出為 ``row.daemonless``。
+
+    其餘列（含沒有這個欄位的 FULL 列）一律為 False；標記不改變處置碼。
+    """
+    vo = {**fd.vo_fields(), **_DAEMONLESS_FIELDS}
+    table = _parse_daemonless(
+        _daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS), (_DAEMONLESS_VO, vo)), runners=_runners())
+    flagged = {key for key, row in table.rows.items() if row.daemonless is True}
+    assert flagged == {_DAEMONLESS_BB, _DAEMONLESS_VO}
+    assert fd.code_of(table.rows[_DAEMONLESS_BB]) == fd.FULL
+    assert fd.code_of(table.rows[_DAEMONLESS_VO]) == fd.VERDICT_ONLY
+    assert all(row.daemonless is False for key, row in table.rows.items() if key not in flagged)
+
+
+@pytest.mark.parametrize("value", [False, "true", "yes", "", 1, 0, 1.0, None, [], {}, [True]],
+                         ids=["false", "str-true", "str-yes", "empty", "int-1", "int-0", "float", "null", "list",
+                              "dict", "list-true"])
+def test_daemonless_rejects_anything_but_boolean_true(value):
+    """N-03：``daemonless`` 只收布林 ``true``；``false``、字串、``1``、空值與容器一律拒收整個檔，訊息點名欄位與案。"""
+    mod = _disposition()
+    rows = _daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS))
+    # replace_row 會把值為 None 的鍵刪掉，所以直接寫入（null 要真的出現在檔裡）。
+    rows[fd.find(rows, *_DAEMONLESS_BB)]["daemonless"] = value
+    with pytest.raises(mod.DispositionError) as excinfo:
+        _parse_daemonless(rows, runners=_runners())
+    message = str(excinfo.value)
+    assert "daemonless" in message and _DAEMONLESS_BB[2] in message, message
+
+
+@pytest.mark.parametrize("missing", [("reason",), ("decision_ref",), ("reason", "decision_ref")],
+                         ids=["no-reason", "no-decision-ref", "neither"])
+@pytest.mark.parametrize("blank", [False, True], ids=["absent", "blank"])
+def test_daemonless_requires_reason_and_decision_ref(missing, blank):
+    """N-03：``daemonless`` 必須同時有非空的 ``reason`` 與 ``decision_ref``；缺一或空白都拒收。
+
+    FULL 列平常不必填這兩欄，所以守門不能只靠既有的「非 FULL 列必填」。
+    """
+    mod = _disposition()
+    fields = dict(_DAEMONLESS_FIELDS)
+    for name in missing:
+        if blank:
+            fields[name] = "  "
+        else:
+            fields.pop(name)
+    rows = _daemonless_rows((_DAEMONLESS_BB, fields))
+    assert rows[fd.find(rows, *_DAEMONLESS_BB)]["disposition"] == fd.FULL
+    with pytest.raises(mod.DispositionError) as excinfo:
+        _parse_daemonless(rows, runners=_runners())
+    message = str(excinfo.value)
+    assert _DAEMONLESS_BB[2] in message and any(name in message for name in missing), message
+
+
+@pytest.mark.parametrize("code", [fd.NA_A, fd.NA_BOTH, fd.EXTERNAL])
+def test_daemonless_rejected_on_dispositions_that_do_not_run(code):
+    """N-03：只允許會執行的處置（FULL＝完整比較、VERDICT_ONLY＝只比通過與否）；NA_A、NA_BOTH、EXTERNAL 拒收。
+
+    同一列不帶 ``daemonless`` 時處置本身合法（正向前提），所以拒收只能來自 ``daemonless``。
+    """
+    mod = _disposition()
+    triple = _DAEMONLESS_VO
+    fields = (fd.external_fields(mode="post_release") if code == fd.EXTERNAL else fd.FIELDS_BY_CODE[code]())
+    _parse_daemonless(_daemonless_rows((triple, fields)), runners=_runners())
+    with pytest.raises(mod.DispositionError) as excinfo:
+        _parse_daemonless(_daemonless_rows((triple, {**fields, **_DAEMONLESS_FIELDS})), runners=_runners())
+    message = str(excinfo.value)
+    assert "daemonless" in message and triple[2] in message, message
+
+
+def test_daemonless_rejected_outside_contract_blackbox():
+    """N-03：只限 contract-blackbox 產生端的案。bridge 案、查不到 runner 的案、沒有提供 runner 對應時一律拒收。"""
+    mod = _disposition()
+    rows = _daemonless_rows((_DAEMONLESS_BRIDGE, _DAEMONLESS_FIELDS))
+    runners = _runners()
+    assert runners[_DAEMONLESS_BRIDGE[2]] == "bridge" and runners[_DAEMONLESS_BB[2]] == "contract-blackbox"
+    unknown = {key: value for key, value in runners.items() if key != _DAEMONLESS_BB[2]}
+    variants = (
+        ("bridge", rows, runners),
+        ("unknown-case", _daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS)), unknown),
+        ("no-runner-map", _daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS)), None),
+        ("regression", _daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS)),
+         {**runners, _DAEMONLESS_BB[2]: "regression"}),
+    )
+    for label, variant_rows, variant_runners in variants:
+        with pytest.raises(mod.DispositionError) as excinfo:
+            _parse_daemonless(variant_rows, runners=variant_runners)
+        message = str(excinfo.value)
+        assert "daemonless" in message and "contract-blackbox" in message, (label, message)
+    # 正向前提：同一份處置檔、contract-blackbox 案 + 完整 runner 對應 → 接受。
+    assert _parse_daemonless(_daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS)), runners=runners)
+
+
+def test_official_disposition_unchanged_by_daemonless_support():
+    """N-03 守門：正式處置表的載入結果與 ``approved_revision`` 不因支援 ``daemonless`` 而改變。
+
+    - 正式表（approved_revision 3）沒有任何列登記 ``daemonless``：登記由編排者依擁有者裁決另行處理，不屬本項；
+    - 沒有 ``daemonless`` 時載入不需要 runner 對應（``case_runners`` 省略即可），所以既有呼叫端不受影響；
+    - 各列處置碼與原始 YAML 逐列相等。
+    """
+    mod = _disposition()
+    lock = fd.load_lock()
+    raw = DISPOSITION_PATH.read_bytes()
+    document = yaml.safe_load(raw)
+    table = mod.load_disposition(DISPOSITION_PATH, lock=lock)
+    assert table.approved_revision == document["approved_revision"] == 3
+    assert not any("daemonless" in row for row in document["rows"]), "正式表登記 daemonless 屬編排者的後續處置"
+    assert all(row.daemonless is False for row in table.rows.values())
+    assert {key: row.disposition for key, row in table.rows.items()} == {
+        (row["exit"], row["platform"], row["case_id"]): row["disposition"] for row in document["rows"]}
+    # 帶 runner 對應載入（adapter 的路徑）結果相同。
+    with_runners = mod.parse_disposition(raw, lock=lock, case_runners=_runners())
+    assert dict(with_runners.rows) == dict(table.rows) and with_runners.sha256 == table.sha256
+
+
+SYSTEMD_TEST = ROOT / "tests" / "contract_blackbox" / "test_s24_supervision_systemd.py"
+
+
+def _called_names(node: ast.AST) -> list[str]:
+    names = []
+    for item in ast.walk(node):
+        if isinstance(item, ast.Call):
+            func = item.func
+            names.append(func.id if isinstance(func, ast.Name) else getattr(func, "attr", ""))
+    return names
+
+
+def test_systemd_supervision_case_records_daemon_identity():
+    """N-03：``s24-sup-systemd-runtime`` 以 ``systemd-run`` 起真的 daemon，必須像其他啟動入口一樣記一列身分。
+
+    靜態核對（此測試本身不得實跑，只讀原始碼）：fixture ``transient_unit`` 的 ``start()`` 在
+    ``wait_until(... health.ping ...)`` 之後呼叫 ``record_daemon_identity(_main_pid(name))``，且該函式取自 ``bb_harness``。
+    不標 ``daemonless``：這一案確實有 daemon，缺的是身分列。
+    """
+    tree = ast.parse(SYSTEMD_TEST.read_text(encoding="utf-8"))
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "bb_harness"
+                for alias in node.names}
+    assert "record_daemon_identity" in imported
+    fixture = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "transient_unit")
+    start = next(node for node in ast.walk(fixture) if isinstance(node, ast.FunctionDef) and node.name == "start")
+    order = [name for stmt in start.body for name in _called_names(stmt)]
+    assert "wait_until" in order and "record_daemon_identity" in order, order
+    assert order.index("record_daemon_identity") > order.index("wait_until"), "身分列要在 health.ping 通過之後才記"
+    calls = [node for node in ast.walk(start) if isinstance(node, ast.Call)
+             and getattr(node.func, "id", None) == "record_daemon_identity"]
+    assert len(calls) == 1
+    (argument,) = calls[0].args
+    assert isinstance(argument, ast.Call) and getattr(argument.func, "id", None) == "_main_pid"
+    assert [getattr(item, "id", None) for item in argument.args] == ["name"]
