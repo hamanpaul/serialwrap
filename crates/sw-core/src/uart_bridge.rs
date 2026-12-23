@@ -79,7 +79,7 @@ const SCREEN_BATCHES_PER_ROUND: usize = 1024;
 /// 一輪的工作量上限；單位為檢查過的字元（或比對狀態）數，見 [`CandidateScreen::work`]。
 const SCREEN_WORK_PER_ROUND: u64 = 1_000_000;
 /// 期限（或 silence cutoff）結算前補檢查積壓的工作量上限。一般輸出的整個 RX 視窗遠低於此值；
-/// 用完就改以當下快照直接分類，不拖住期限。
+/// 用完就停，不拖住期限；此時無法確定有沒有候選，以 U 結算、不救援（C-1b）。
 const SCREEN_WORK_AT_DEADLINE: u64 = 4_000_000;
 /// 對整個視窗做一次完成判定，以每字元多少工作量計。
 const EVALUATION_WORK_PER_CHAR: u64 = 8;
@@ -131,8 +131,8 @@ pub(crate) struct LineQuietWait<'a> {
     /// 已檢查到的 RX 絕對字元位置，與最後檢查的批次。
     cursor: Cell<u64>,
     screened: Cell<Option<PublishedBatch>>,
-    /// 期限補檢查沒做完、還不知道有沒有 t_c 時的替代值：期限當下的最後一批。只供 C-1a，不起算上限。
-    unresolved: Cell<Option<PublishedBatch>>,
+    /// 最近一次到期（期限或 silence cutoff）的補檢查用完工作量上限而沒做完（C-1b）：候選可能在還沒檢查的批次裡。
+    scan_unfinished: Cell<bool>,
     screen: RefCell<CandidateScreen<'a>>,
     gate_key: Cell<Option<CompletionGateKey>>,
 }
@@ -154,7 +154,7 @@ impl<'a> LineQuietWait<'a> {
             candidate: Cell::new(None),
             cursor: Cell::new(from),
             screened: Cell::new(None),
-            unresolved: Cell::new(None),
+            scan_unfinished: Cell::new(false),
             screen: RefCell::new(screen),
             gate_key: Cell::new(None),
         }
@@ -165,13 +165,13 @@ impl<'a> LineQuietWait<'a> {
     }
 
     /// 仍有效的 t_c 所在批次。連線世代或 profile 已變時由呼叫端判定失效。
-    fn candidate(&self) -> Option<PublishedBatch> {
+    pub(crate) fn candidate(&self) -> Option<PublishedBatch> {
         self.candidate.get()
     }
 
-    /// 期限或 silence cutoff 出口（C-1a）要確認的候選批次；補檢查沒做完時為當下的最後一批，直接以快照判定。
-    pub(crate) fn candidate_at_exit(&self) -> Option<PublishedBatch> {
-        self.candidate.get().or(self.unresolved.get())
+    /// 到期時補檢查沒做完，無法確定候選是否存在（C-1b）。
+    pub(crate) fn scan_unfinished(&self) -> bool {
+        self.scan_unfinished.get()
     }
 
     /// 飢餓上限到期時刻 t_c＋C；沒有有效的 t_c 時為 `None`。
@@ -5396,11 +5396,12 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             self.line_quiet_deadline_work
                 .store(wait.screen.borrow().work() - work_before, Ordering::Release);
-            // 沒補完就不再逐批找 t_c，改以期限快照直接判定候選還在不在（C-1a）。
-            let last = batches.last().map(|pending| pending.batch);
-            wait.unresolved.set(last.filter(|_| !finished));
+            wait.scan_unfinished.set(!finished);
             let quiet_since = wait.tx_at.max(deadline_snapshot.line_activity_mono);
-            if wait.candidate().is_some() && deadline.saturating_sub(quiet_since) >= wait.quiet_ns {
+            if finished
+                && wait.candidate().is_some()
+                && deadline.saturating_sub(quiet_since) >= wait.quiet_ns
+            {
                 wait.void_if_settled(&deadline_snapshot, &mut matches);
             }
         }

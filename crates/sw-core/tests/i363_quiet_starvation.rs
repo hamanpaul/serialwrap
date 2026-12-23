@@ -1500,7 +1500,9 @@ fn bounded_deadline_row(prompt_first: bool) {
     let record = r.times_out_at(deadline);
     let work = r.h.rx.line_quiet_deadline_work_for_test();
     assert!(work <= DEADLINE_WORK_LIMIT + 200_000, "補檢查必須在固定工作量內結束：{work}");
-    let head = if prompt_first { "X\nKDBG:tick:0\n" } else { "X\n" };
+    // 沒有候選證據，stdout 完整保留，不去掉 prompt。
+    assert!(decision_metas(&r.h, &r.id).is_empty(), "沒有候選證據，不寫 decision META");
+    let head = if prompt_first { "X\nroot@t:/# KDBG:tick:0\n" } else { "X\n" };
     r.assert_uncertain(&record, &format!("{head}{}", "ab#".repeat(20_600)));
     r.assert_tx_only(b"printf X\n");
 }
@@ -1553,8 +1555,8 @@ fn i363_deadline_finished_scan_late_candidate_no_rescue() {
     late_candidate_row(0);
 }
 
-/// 60,000 字元的長行之後，每批都要重看整行；第 65 批開始時還沒到上限，第 66 批開始前已用完。
-const LAST_FINISHED_BATCHES: usize = 65;
+/// 60,000 字元的長行之後，每批都要重看整行：第 64 批開始前還沒到上限，做完第 64 批就用完。
+const LAST_FINISHED_BATCHES: usize = 64;
 
 /// 沒有候選的長行，補檢查剛好在上限內做完：照舊救援；再多一批就做不完，以 U 結算。
 #[test]
@@ -1595,7 +1597,7 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     let h = product_rig(&profile_with_regex(LOOKAHEAD_SHELL), READY_PROMPT);
     answer_rescue(&h);
     let mut r = Rig::start(h, Q_115200, "printf X", |request| {
-        request.timeout_s = 0.2;
+        request.timeout_s = 0.7;
         request.expected_duration_s = Some(2.0);
     });
     let t0 = r.t0;
@@ -1614,7 +1616,7 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
         }
     });
     r.h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::clone(&hold)));
-    advance_to(&r.h, t0 + 200 * MS);
+    advance_to(&r.h, t0 + 700 * MS);
     r.release();
     r.resume = unbounded().0;
     entered.recv_timeout(SAFETY).expect("第一段期間有新 RX，續等");
@@ -1623,7 +1625,7 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     r.h.rx.set_snapshot_wait_before_deadline_snapshot_hook_for_test(Some(Arc::new(move || {
         rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::clone(&hold)));
     })));
-    advance_to(&r.h, t0 + 400 * MS);
+    advance_to(&r.h, t0 + 1_400 * MS);
     go.send(()).expect("放行第二段等待");
     entered.recv_timeout(SAFETY).expect("第二段全程靜默而到期，但補檢查沒做完：不結案，續等");
     r.assert_running("靜默 cutoff 之後");

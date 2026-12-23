@@ -1228,7 +1228,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             // C-1a：t_c 仍有效時再判一次候選是否還在。先看截到最後一個完整行的內容（含中間候選），
             // 再看 t_c 那次的候選所在行是否仍以同一字面開頭；都不成立表示候選已被推翻，照舊走 recovery。
             let surviving_candidate = |snapshot: &RxSnapshot| {
-                let seen = line_quiet.as_ref().and_then(LineQuietWait::candidate_at_exit)?;
+                let seen = line_quiet.as_ref().and_then(LineQuietWait::candidate)?;
                 let complete_lines = snapshot.text.rfind('\n').map(|end| RxSnapshot {
                     text: snapshot.text[..=end].to_string(),
                     ..snapshot.clone()
@@ -1303,6 +1303,10 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         break;
                     };
                     if ctx.rx.snapshot_len() != pre_rx {
+                        continue;
+                    }
+                    // C-1b：補檢查沒做完就不在靜默 cutoff 結案，續等並繼續檢查，最晚由絕對期限處理。
+                    if line_quiet.as_ref().is_some_and(LineQuietWait::scan_unfinished) {
                         continue;
                     }
 
@@ -1568,6 +1572,10 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     && intermediate_candidate.is_none()
                     && !evaluator.blocked_intermediate_arrow(&snapshot.text)
             });
+            // C-1b：補檢查沒做完，無法確定候選不存在；連線世代未變就以 U 結算，stdout 完整保留，不救援。
+            // human 訊號與 `=>` 否決本來就以 U 結算。
+            let scan_unfinished = !stale_identity
+                && line_quiet.as_ref().is_some_and(LineQuietWait::scan_unfinished);
             if human_tx_seen
                 || matches!(
                     timeout_evaluation,
@@ -1581,6 +1589,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 ))
                 || stale_proven_candidate_stdout.is_some()
                 || surviving.is_some()
+                || scan_unfinished
             {
                 let has_stale_proven_candidate = stale_proven_candidate_stdout.is_some();
                 let (surviving_stdout, surviving_decision) = surviving
