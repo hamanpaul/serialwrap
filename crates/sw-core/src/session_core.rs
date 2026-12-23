@@ -60,6 +60,8 @@ mod flash;
 mod lease_p6;
 /// issue 364（BC-27）：人機仲裁閘門（分檔，見 `session_core/human_gate.rs`）。
 mod human_gate;
+/// issue 171：狀態與閘門的記錄視圖（分檔，見 `session_core/log_view.rs`）。
+mod log_view;
 pub use human_gate::{HUMAN_GATE_IDLE_WAIT_NS, HUMAN_GATE_TOTAL_CAP_NS};
 
 /// P8 Task 8：flash 認線 probe 的身分（FlashCoordinator 單調遞增配號；`TxPermit.probe_id` 與 `FlashMode::Probe` 共用）。

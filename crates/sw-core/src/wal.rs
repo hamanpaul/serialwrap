@@ -432,7 +432,9 @@ impl WalWriter {
                 unhealthy_reason,
             }),
             health_sink: OnceLock::new(),
-            warn_sink: RwLock::new(Arc::new(|message| eprintln!("{message}"))),
+            warn_sink: RwLock::new(Arc::new(|message| {
+                crate::daemon_log::line(crate::daemon_log::Level::Warning, &message)
+            })),
         };
         {
             let inner = writer.inner.lock().unwrap_or_else(|e| e.into_inner());

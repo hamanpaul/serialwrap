@@ -59,7 +59,7 @@ fn wait_for_stop_signal(signals: libc::sigset_t, sender: Sender<()>) {
         let rc = unsafe { libc::sigwait(&signals, &mut received) };
         (rc == 0).then_some(received)
     };
-    stop_signal_loop(next, &sender, &mut |line| eprintln!("{line}"));
+    stop_signal_loop(next, &sender, &mut |line| crate::diag::warn_line(&line));
 }
 
 /// 停止訊號迴圈（P8 Task 12）：第一次由 `next()` 取得的訊號送出停止通知；停止序進行中的後續訊號只以 `log`

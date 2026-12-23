@@ -1,7 +1,7 @@
 # contracts/daemon_logging.yaml — daemon logging 基線契約（GAP-G-01）
 # 凍結 daemon 端的 logging 去向、等級門檻、輸出格式與全部 logger 呼叫模板。
 schema_version: 1
-revision: 1
+revision: 2
 sink:
   stream: stderr
   mechanism: "logging.lastResort（daemon 端未呼叫 basicConfig／addHandler／setLevel）"
@@ -399,3 +399,83 @@ messages:
     template: "SERIALWRAP_TEST_PAUSE_BEFORE_RELEASE_SAVE 已忽略：%s（非隔離實例不得暫停）"
     args: [reason]
     source: "sw_core/session_manager.py:8523"
+
+# issue 171（0.5.3，revision 2）：Rust daemon 的控制平面記錄（規則 rulings v053「issue 171」表 L1～L9）。
+# 上方 sink／messages 為 Python 基線（tests/test_contracts_keep_baseline.py 逐項比對），不因本段改變。
+rust_records:
+  level_env: SERIALWRAP_LOG_LEVEL
+  levels: [ERROR, WARNING, INFO, DEBUG]
+  default_level: WARNING
+  parse: "不分大小寫、去頭尾空白；空字串或只有空白視同未設定"
+  invalid_value: "退回 WARNING，並記一筆 log_level_invalid（不轉述原值）"
+  level_scope: "等級只決定本段 records 是否寫出；既有 stderr 訊息（legacy_lines）不受等級過濾"
+  runtime_switch: false
+  cli: "serialwrap -v／-vv 只提高 CLI trace；`serialwrap -v daemon start`（-vv）在 on-demand 啟動時以 SERIALWRAP_LOG_LEVEL=info（debug）傳給 daemon；systemd 模式由 unit 環境設定"
+  stderr_line: "<LEVEL> <id>[ <key>=<value> ...]"
+  values: "路徑、by-id 等字串以雙引號包住並跳脫控制字元（上限 256 字元）；method、錯誤碼只保留 [A-Za-z0-9_.:/-]（上限 64 字元），空值為 -"
+  file:
+    path: "<STATE_DIR>/serialwrapd.log"
+    mode: "0600；既有檔案開啟時收緊，非一般檔案（目錄、symlink）拒寫"
+    line: "<YYYY-MM-DDTHH:MM:SS.mmm±HH:MM> <LEVEL> <內容>；多行訊息逐行加前綴"
+    max_bytes: 4194304
+    rotation: "寫入後將超過上限時改名為 serialwrapd.log.1（覆蓋舊的 .1，只保留一代）；取得實例鎖之前不輪替"
+    record_max_bytes: 8192
+    failure: "開檔、收緊權限、輪替或寫入失敗不影響服務與呼叫端；stderr 只提示一次（serialwrapd: 無法寫入記錄檔 <path>：<原因>…），5 秒後再試"
+    concurrency: "每筆記錄一次寫入、互斥保護，多執行緒同時寫不交錯"
+    installed_after: "執行期目錄建立之後（ensure_runtime_dirs）；之前的參數、allowlist 與目錄錯誤只寫 stderr"
+  legacy_lines: "既有 stderr 訊息（上方 messages 的 Rust 對應、traceback、panic 等）stderr 逐位元組不變；記錄檔另存一份（WARNING 或 ERROR）"
+  destinations:
+    - launch: "systemd-user／systemd-system unit"
+      stderr: "journal（unit 未覆寫 StandardError）；記錄檔照寫"
+    - launch: "serialwrap daemon start（on-demand 背景啟動；POSIX setsid＋/dev/null，Windows DETACHED_PROCESS＋NUL）"
+      stderr: "丟棄；WARNING 以上（與已啟用的 INFO／DEBUG）由記錄檔保留。記錄檔安裝前的錯誤與 Rust runtime 的 abort 訊息仍只在 stderr"
+    - launch: "serialwrap daemon start --foreground／直接執行 serialwrapd"
+      stderr: "繼承啟動者終端；記錄檔照寫"
+  redaction: "不記錄帳密、命令內容（cmd）、completion_regex 等命令參數、UART 資料（含錯誤訊息轉述）與環境變數值；允許 COM、by-id、裝置路徑、session id、cmd_id、method 名稱與錯誤碼"
+  records:
+    - id: log_level_invalid
+      level: WARNING
+      fields: [env, fallback]
+    - id: daemon_start
+      level: INFO
+      fields: [pid, version, supervision]
+    - id: daemon_lock
+      level: INFO
+      fields: [lock]
+    - id: daemon_listening
+      level: INFO
+      fields: [endpoint]
+    - id: daemon_stopping
+      level: INFO
+      fields: []
+    - id: daemon_stop
+      level: INFO
+      fields: [rc]
+    - id: session_state
+      level: INFO
+      fields: [com, sid, from, to, event, reason]
+    - id: session_gate
+      level: INFO
+      fields: [com, gate, action, event]
+      gates: [quiet, boot_evidence, reconfirm, bootloader]
+    - id: device_added
+      level: INFO
+      fields: [by_id, path]
+    - id: device_removed
+      level: INFO
+      fields: [by_id]
+    - id: device_changed
+      level: INFO
+      fields: [by_id, path]
+    - id: rpc
+      level: DEBUG
+      fields: [method, elapsed_ms, ok, error_code]
+    - id: rpc_conn_open
+      level: DEBUG
+      fields: [conn]
+    - id: rpc_conn_close
+      level: DEBUG
+      fields: [conn]
+    - id: reprobe_scheduled
+      level: DEBUG
+      fields: [com, attempt, in_ms]

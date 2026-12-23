@@ -460,7 +460,10 @@ impl HumanTxPump {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    eprintln!("WARN HumanTx guard RX 與 pump RX 不同，使用 pump RX 後備 guard");
+                    crate::daemon_log::line(
+                        crate::daemon_log::Level::Warning,
+                        "WARN HumanTx guard RX 與 pump RX 不同，使用 pump RX 後備 guard",
+                    );
                 }
                 drop(in_flight);
                 self.rx.begin_human_tx_effect()

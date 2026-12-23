@@ -15,6 +15,7 @@ pub mod console_pty;
 pub mod console_tcp;
 pub mod device_source;
 pub mod device_watcher;
+pub mod diag;
 #[cfg(feature = "test-fakes")]
 pub mod fakes;
 pub mod fs_ops;

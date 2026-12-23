@@ -59,10 +59,10 @@ impl DeviceWatcher {
                     match result {
                         Ok(true) => {}
                         Ok(false) => break,
-                        Err(error) => eprintln!(
+                        Err(error) => crate::diag::warn_line(&format!(
                             "WARNING device watcher tick 例外，略過本輪：{}",
                             panic_message(error.as_ref())
-                        ),
+                        )),
                     }
 
                     let poll_ns = poll.as_nanos().min(u64::MAX as u128) as u64;
@@ -136,10 +136,10 @@ impl DeviceWatcher {
         let current = match src.scan() {
             Ok(current) => current,
             Err(error) => {
-                eprintln!(
+                crate::diag::warn_line(&format!(
                     "WARNING device watcher tick 失敗，略過本輪：{}",
                     error.py_message
-                );
+                ));
                 return send_or_stop(tx, stop_rx, WatcherEvent::ScanFailed(error));
             }
         };
@@ -203,7 +203,7 @@ impl WatcherHandle {
                     let _ = thread.join();
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    eprintln!("WARNING device watcher 未於 2s 內結束");
+                    crate::diag::warn_line("WARNING device watcher 未於 2s 內結束");
                     drop(thread);
                 }
             }

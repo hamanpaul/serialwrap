@@ -7161,7 +7161,7 @@ pub fn spawn_reader_observed(
         ctx,
         stop,
         None,
-        Arc::new(|line| eprintln!("{line}")),
+        Arc::new(|line| crate::daemon_log::line(crate::daemon_log::Level::Warning, &line)),
         observers,
     )
 }
@@ -7199,7 +7199,7 @@ pub fn spawn_reader_with_r2f4_pre_mask_hook(
         ctx,
         stop,
         None,
-        Arc::new(|line| eprintln!("{line}")),
+        Arc::new(|line| crate::daemon_log::line(crate::daemon_log::Level::Warning, &line)),
         Vec::new(),
     )
 }

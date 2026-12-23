@@ -130,7 +130,7 @@ pub fn resolve_session_auth(
     read: &dyn Fn(&str) -> Option<std::io::Result<String>>,
 ) -> (SessionAuth, AuthResolution) {
     resolve_session_auth_with_warnings(p, env, read, &mut |message| {
-        eprintln!("WARNING {message}");
+        crate::daemon_log::line(crate::daemon_log::Level::Warning, &format!("WARNING {message}"));
     })
 }
 
