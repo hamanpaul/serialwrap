@@ -105,5 +105,6 @@
   "feature/v053-binary-size": "747bdaa",
   "fix/v053-test-determinism": "60b97f7",
   "fix/419-interactive-lease": "41f57e5",
-  "feature/272-wal-bounded-read": "6e755ae"
+  "feature/272-wal-bounded-read": "6e755ae",
+  "feature/ci-parallel-rust": "1974469"
 }
