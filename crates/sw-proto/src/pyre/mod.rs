@@ -2,6 +2,8 @@
 //!
 //! 語法接受集合、re.error 訊息與 code point 位置依 CPython 3.12.3；執行引擎為 fancy-regex（ADR-01）。
 
+#[cfg(any(test, feature = "test-fakes"))]
+pub mod compile_stats;
 mod line;
 mod parse;
 pub mod redos;
@@ -123,6 +125,8 @@ impl PyRegex {
         if self.regex.is_none() || estimated_group_depth(&self.pattern) > 64 {
             return None;
         }
+        #[cfg(any(test, feature = "test-fakes"))]
+        compile_stats::record(compile_stats::LINE_MATCHER, &self.pattern);
         let parsed = parse::parse(&self.pattern, flags).ok()?;
         LineMatcher::new(&translate::translate_single_line(&parsed).ok()?)
     }
@@ -269,6 +273,8 @@ pub fn compile(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileError> {
 ///
 /// 其餘情況回 `None`，呼叫端須逐一比對前綴。
 pub fn compile_open_ended(pat: &str, flags: PyFlags) -> Result<Option<PyRegex>, CompileError> {
+    #[cfg(any(test, feature = "test-fakes"))]
+    compile_stats::record(compile_stats::OPEN_ENDED, pat);
     let Some(open) = parse::parse(pat, flags)?.without_final_anchor() else {
         return Ok(None);
     };
@@ -282,6 +288,16 @@ pub fn compile_capturing(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileEr
 }
 
 fn compile_mode(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, CompileError> {
+    // 計數放在 parse 之前：語法錯誤的樣式到不了 `build`，但每次重試同樣是重新編譯。
+    #[cfg(any(test, feature = "test-fakes"))]
+    compile_stats::record(
+        if capturing {
+            compile_stats::CAPTURING
+        } else {
+            compile_stats::COMPILE
+        },
+        pat,
+    );
     if estimated_group_depth(pat) > 64 {
         let pattern = pat.to_string();
         let worker = std::thread::Builder::new()
