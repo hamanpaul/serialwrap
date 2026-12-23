@@ -1,4 +1,4 @@
-//! issue 363（BC-29）：一般 agent `line` 命令恢復靜置觀察期 Q，並加上飢餓上限 C。
+//! issue 363（BC-30）：一般 agent `line` 命令恢復靜置觀察期 Q，並加上飢餓上限 C。
 //!
 //! 規則來源：擁有者裁決 OD-119（DEC-01 丙、DEC-02 乙、DEC-03 甲、DEC-04 甲）與 363／364 聯合設計的情況表。
 //! 本檔一列對應一個測試，函式名沿用情況表名稱：
@@ -929,6 +929,36 @@ fn i363_extra_cap_survives_silence_chunk() {
     r.assert_done(&record, &format!("X\n{}", noise_lines(0..=10)), true);
     r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, tp + 495 * MS, cap_at);
     r.assert_tx_only(b"printf X\n");
+}
+
+/// t_c 是候選「發布」的時刻，不是等待者讀到的時刻：等待者停在 echo 批時連續發布多批，放行後一次讀到，
+/// t_c 仍是第一個合格批次。`half_line` 時最新快照停在半行 log（本身沒有合格候選），也要回溯得到。
+fn coalesced_batches_row(half_line: bool) {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + 2 * MS;
+    assert!(!r.publish(r.t0 + MS, b"printf X\r\n"), "只有 echo，沒有候選");
+    advance_to(&r.h, tp);
+    r.h.inject_rx_reader_processed(b"X\r\nroot@t:/# ");
+    advance_to(&r.h, tp + 45 * MS);
+    let first = if half_line { "KDBG:ti" } else { "KDBG:tick:0\r\n" };
+    r.h.inject_rx_reader_processed(first.as_bytes());
+    r.release();
+    assert_eq!(r.wait_batch(first.as_bytes()), !half_line, "放行後一次讀到兩批");
+    if half_line {
+        assert!(r.publish(tp + 46 * MS, b"ck:0\r\n"));
+    }
+    let cap_at = tp + CAP;
+    assert_eq!(r.noise_until(1, tp + 90 * MS, 45 * MS, cap_at), 11);
+    let record = r.commits_at(cap_at);
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=10)), true);
+    r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, tp + 495 * MS, cap_at);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i363_extra_tc_is_publication_time_when_batches_coalesce() {
+    coalesced_batches_row(false);
+    coalesced_batches_row(true);
 }
 
 /// 低鮑率（1200）的 2Q 大於 500 ms：C＝2Q。

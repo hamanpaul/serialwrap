@@ -54,6 +54,8 @@ pub(crate) enum DecisionReason {
     MiddlePrompt,
     PostPromptLines,
     QuietNotReached,
+    /// BC-30：靜置一直被持續 log 重置，在第一個合格候選出現後滿飢餓上限 C 才採用。
+    QuietStarved,
 }
 
 impl DecisionReason {
@@ -70,6 +72,7 @@ impl DecisionReason {
             Self::MiddlePrompt => "middle_prompt",
             Self::PostPromptLines => "post_prompt_lines",
             Self::QuietNotReached => "quiet_not_reached",
+            Self::QuietStarved => "quiet_starved",
         }
     }
 }
@@ -121,6 +124,20 @@ pub(crate) struct CompletionDecision {
     pub(crate) cut_start: Option<usize>,
     pub(crate) partial: bool,
     pub(crate) candidate_position: CandidatePosition,
+}
+
+impl CompletionDecision {
+    /// 靜置未滿、以飢餓上限採用（BC-30）：中間候選的 `quiet_settled` 改記 `quiet_starved`，尾端候選補記於最前。
+    pub(crate) fn mark_quiet_starved(&mut self) {
+        match self
+            .reasons
+            .iter_mut()
+            .find(|reason| **reason == DecisionReason::QuietSettled)
+        {
+            Some(reason) => *reason = DecisionReason::QuietStarved,
+            None => self.reasons.insert(0, DecisionReason::QuietStarved),
+        }
+    }
 }
 
 /// 中間候選在清理後文字中的座標與實際裁切範圍。

@@ -1756,8 +1756,8 @@ impl ActorRig {
     }
 
     /// 以公式 Q 驗證靜置機制的測試台：以 override 明確注入該 profile 的公式值
-    /// （`line_quiet::quiet_ns_for_uart`）。0.5.1 產品值為 0（擁有者 2026-12-08 決定），
-    /// 產品值請用 [`ActorRig::product_line_quiet_controlled`]。
+    /// （`line_quiet::quiet_ns_for_uart`；0.5.2 起與產品值相同）。
+    /// 取自產品碼的值請用 [`ActorRig::product_line_quiet_controlled`]。
     pub fn formula_line_quiet(profile_yaml: &str) -> ActorRig {
         let rig = Self::new(profile_yaml);
         rig.rx.set_line_quiet_override_for_test(Some(formula_line_quiet_ns(profile_yaml)));
@@ -1776,7 +1776,7 @@ impl ActorRig {
         rig
     }
 
-    /// 0.5.1 產品值測試台（擁有者 2026-12-08 決定）：不設任何靜置覆寫，Q 取自產品碼（0.5.1 為 0），
+    /// 產品值測試台：不設任何靜置覆寫，Q 取自產品碼（0.5.1 為 0；0.5.2 起為公式值，BC-30），
     /// 時鐘只由測試明確推進（threaded FakeClock，起點 0）。
     pub fn product_line_quiet_controlled(profile_yaml: &str) -> ActorRig {
         let rig = Self::new_with_controlled_clock(profile_yaml);
