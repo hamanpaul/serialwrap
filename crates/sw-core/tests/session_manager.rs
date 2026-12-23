@@ -1616,6 +1616,7 @@ fn begin_shutdown_blocks_hotplug_open() {
         added: vec![DeviceInfo {
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
+            aliases: Vec::new(),
         }],
         removed: Vec::new(),
         snapshot: snap,
@@ -1663,6 +1664,7 @@ fn begin_shutdown_blocks_hotplug_open() {
         added: vec![DeviceInfo {
             by_id: "/s/by-id/usb-A".to_string(),
             real_path: real2.to_string(),
+            aliases: Vec::new(),
         }],
         removed: Vec::new(),
         snapshot: m2.snapshot(),
@@ -1686,6 +1688,7 @@ fn shutdown_includes_inflight_attach() {
         added: vec![DeviceInfo {
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
+            aliases: Vec::new(),
         }],
         removed: Vec::new(),
         snapshot: m.snapshot(),
@@ -3093,6 +3096,7 @@ fn wp510_lifecycle_device_path_change_cancel_fail_close_keeps_placeholder_blocke
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
+            aliases: Vec::new(),
         },
     )]);
     device.fail_close(PalError::io(5, "[Errno 5] Input/output error"));
@@ -3158,6 +3162,7 @@ fn wp510_review4_failed_preopened_close_warns_with_by_id_and_error() {
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
+            aliases: Vec::new(),
         },
     )];
 
@@ -3238,6 +3243,7 @@ fn wp510_review4_failed_late_handle_close_before_retirement_warns() {
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
+            aliases: Vec::new(),
         },
     )]);
     device.fail_close(PalError::io(5, "[Errno 5] Input/output error"));
@@ -3456,6 +3462,7 @@ fn wp510_tx_device_path_change_before_hotplug_probe_submit_sends_zero_tx() {
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: format!("{real}-rebound"),
+            aliases: Vec::new(),
         },
     )];
 
@@ -4120,6 +4127,7 @@ fn wp510_b_handoff_invalidated_during_open_closes_handle() {
                     DeviceInfo {
                         by_id: BY_ID.to_string(),
                         real_path: CHANGED.to_string(),
+                        aliases: Vec::new(),
                     },
                 )]);
             }

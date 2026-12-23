@@ -42,7 +42,7 @@ pub fn is_real_device_declaration(value: &str, dirs: &DeviceDirs) -> bool {
 }
 
 /// `COM<數字>`（至少一位數字，不分大小寫）。
-fn is_com_name(value: &str) -> bool {
+pub fn is_com_name(value: &str) -> bool {
     match (value.get(..3), value.get(3..)) {
         (Some(prefix), Some(digits)) => {
             prefix.eq_ignore_ascii_case("COM")

@@ -1,24 +1,22 @@
 //! issue 412、420：YAML `targets` 的裝置宣告是 COM 的權威（rulings v053「issue 412、420」表 Y1～Y11）。
 //!
 //! 測試台的 by-id／by-path 目錄為 `/s/by-id`、`/s/by-path`，所以 `/s/by-id/usb-*` 是真實裝置宣告；
-//! `placeholder` 是佔位值。每列的情況與規則見各測試的說明。Y12（同一塊板的其他路徑）改用暫存目錄下的真 symlink 與
-//! 正式 POSIX 掃描器 `posix_scan`，manager 的 by-id／by-path 目錄指向該暫存目錄。
+//! `placeholder` 是佔位值。每列的情況與規則見各測試的說明。Y12（同一塊板的其他路徑）在模組 `y12`：改用暫存目錄下的真
+//! symlink 與正式 POSIX 掃描器 `posix_scan`，manager 的 by-id／by-path 目錄指向該暫存目錄（POSIX-only，OD-95）。
 #![cfg(feature = "test-fakes")]
 mod common;
 mod support;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::repo_path;
 use support::*;
-use sw_core::device_declaration::DeviceDirs;
 use sw_core::session_core::SessionRequest;
 use sw_core::state_store::{LoadedState, ReleasedRow};
 use sw_pal::device_source::windows_model::{RegistryView, SERIALCOMM_KEY};
-use sw_pal::device_source::{posix_scan, WindowsDeviceSource};
+use sw_pal::device_source::WindowsDeviceSource;
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::traits::{DeviceInfo, DeviceSource, PalResult};
 use sw_proto::pyjson::{loads, PyDict, PyInt, PyValue};
@@ -758,401 +756,465 @@ fn i420_y11_released_row_with_two_declarers_is_not_migrated() {
 
 // ───────────────────────────── Y12：同一塊板的其他路徑 ─────────────────────────────
 
-/// 暫存目錄下的裝置掃描目錄：`by-id/`、`by-path/` 放真 symlink，`dev/` 放代替裝置節點的一般檔案。
-struct ScanDirs {
-    _tmp: tempfile::TempDir,
-    by_id: PathBuf,
-    by_path: PathBuf,
-    dev: PathBuf,
-}
+/// Y12：正式 POSIX 掃描器（先 by-id、再 by-path，以實體路徑去重）與暫存目錄下的真 symlink（POSIX-only，OD-95）。
+#[cfg(all(test, unix))]
+mod y12 {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use sw_core::device_declaration::DeviceDirs;
+    use sw_pal::device_source::posix_scan;
+    use sw_pal::fakes::realfs::RealFs;
+    use sw_pal::fs_ops::FsOps;
 
-impl ScanDirs {
-    fn new() -> ScanDirs {
-        let tmp = tempfile::tempdir().expect("建立暫存目錄");
-        let root = tmp.path().to_path_buf();
-        let (by_id, by_path, dev) = (root.join("by-id"), root.join("by-path"), root.join("dev"));
-        for d in [&by_id, &by_path, &dev] {
-            std::fs::create_dir_all(d).expect("建立掃描目錄");
+    /// 暫存目錄下的裝置掃描目錄：`by-id/`、`by-path/` 放真 symlink，`dev/` 放代替裝置節點的一般檔案。
+    struct ScanDirs {
+        _tmp: tempfile::TempDir,
+        by_id: PathBuf,
+        by_path: PathBuf,
+        dev: PathBuf,
+    }
+
+    impl ScanDirs {
+        fn new() -> ScanDirs {
+            let tmp = tempfile::tempdir().expect("建立暫存目錄");
+            let root = tmp.path().to_path_buf();
+            let (by_id, by_path, dev) = (root.join("by-id"), root.join("by-path"), root.join("dev"));
+            for d in [&by_id, &by_path, &dev] {
+                std::fs::create_dir_all(d).expect("建立掃描目錄");
+            }
+            ScanDirs {
+                _tmp: tmp,
+                by_id,
+                by_path,
+                dev,
+            }
         }
-        ScanDirs {
-            _tmp: tmp,
-            by_id,
-            by_path,
-            dev,
+
+        /// manager 使用的 by-id／by-path 目錄（與掃描目錄相同的字串）。
+        fn dirs(&self) -> DeviceDirs {
+            DeviceDirs {
+                by_id_dir: self.by_id.display().to_string(),
+                by_path_dir: self.by_path.display().to_string(),
+            }
+        }
+
+        /// 在 `dev/` 建立代替裝置節點的一般檔案。
+        fn node(&self, name: &str) -> PathBuf {
+            let p = self.dev.join(name);
+            std::fs::write(&p, b"").expect("建立節點檔");
+            p
+        }
+
+        fn link(dir: &Path, name: &str, target: &Path) -> String {
+            let p = dir.join(name);
+            RealFs.symlink_file(&p, target).expect("建立 symlink");
+            p.display().to_string()
+        }
+
+        /// `by-id/<name>` → `target`，回傳連結路徑。
+        fn by_id_link(&self, name: &str, target: &Path) -> String {
+            ScanDirs::link(&self.by_id, name, target)
+        }
+
+        /// `by-path/<name>` → `target`，回傳連結路徑。
+        fn by_path_link(&self, name: &str, target: &Path) -> String {
+            ScanDirs::link(&self.by_path, name, target)
+        }
+
+        /// 正式 POSIX 掃描器的結果（目錄順序與 daemon 相同：先 by-id、再 by-path）。
+        fn scan(&self) -> Vec<(String, DeviceInfo)> {
+            posix_scan(&[self.by_id.clone(), self.by_path.clone()], None).expect("posix_scan")
         }
     }
 
-    /// manager 使用的 by-id／by-path 目錄（與掃描目錄相同的字串）。
-    fn dirs(&self) -> DeviceDirs {
-        DeviceDirs {
-            by_id_dir: self.by_id.display().to_string(),
-            by_path_dir: self.by_path.display().to_string(),
+    /// YAML target `t:COM0` 宣告 `declared`。
+    fn yaml_declaring(declared: &str) -> String {
+        manager_yaml(&[&format!(
+            "{{com: COM0, profile: t, act_no: 1, alias: lab, device_by_id: '{declared}'}}"
+        )])
+    }
+
+    /// 為掃描結果中每個實體路徑登錄停在 shell prompt 的裝置替身（已登錄者略過）。
+    fn plug_scanned(m: &ManagerRig, scan: &[(String, DeviceInfo)]) {
+        for (_, info) in scan {
+            if m.serial.has_device(&info.real_path) {
+                continue;
+            }
+            let dev = m.serial.add_device(&info.real_path);
+            install_shell_replies(&dev);
+            keep_prompt(&dev);
         }
     }
 
-    /// 在 `dev/` 建立代替裝置節點的一般檔案。
-    fn node(&self, name: &str) -> PathBuf {
-        let p = self.dev.join(name);
-        std::fs::write(&p, b"").expect("建立節點檔");
-        p
+    /// daemon 的啟動順序：rank（以含別名的掃描結果，`prepare_dynamic_rank_devices`）→ `update_devices` →
+    /// `bootstrap_attach`（掃描結果直接來自 `posix_scan`）。
+    fn start_scanned(m: &ManagerRig, scan: &[(String, DeviceInfo)]) {
+        m.mgr.prepare_dynamic_rank_devices(scan);
+        m.mgr.update_devices(scan);
+        m.mgr.bootstrap_attach();
     }
 
-    fn link(dir: &Path, name: &str, target: &Path) -> String {
-        let p = dir.join(name);
-        std::os::unix::fs::symlink(target, &p).expect("建立 symlink");
-        p.display().to_string()
+    /// 停止目前 manager 後以同一 state.json 重啟，並以 `scan` 走 daemon 的啟動順序。
+    fn restart_scanned(m: &ManagerRig, scan: &[(String, DeviceInfo)]) -> ManagerRig {
+        m.mgr.begin_shutdown();
+        let _ = m.mgr.shutdown(Duration::from_secs(2));
+        let r = m.restart();
+        start_scanned(&r, scan);
+        r
     }
 
-    /// `by-id/<name>` → `target`，回傳連結路徑。
-    fn by_id_link(&self, name: &str, target: &Path) -> String {
-        ScanDirs::link(&self.by_id, name, target)
+    /// Y12 的期望：宣告 `declared` 的 COM0 接上同一塊板（READY，用 YAML target 的 profile），沒有新的動態 session、
+    /// 沒有 binding override、沒有警告。
+    fn assert_declared_board_on_com0(m: &ManagerRig, declared: &str, real: &str) {
+        m.wait_state("COM0", "READY");
+        let s = m.session("COM0");
+        assert_eq!(s_of(&s, "session_id").as_deref(), Some("t:COM0"), "{:?}", sessions_view(m));
+        assert_eq!(s_of(&s, "profile").as_deref(), Some("t"));
+        assert_eq!(s_of(&s, "profile_source").as_deref(), Some("yaml-target"));
+        assert_eq!(s_of(&s, "device_by_id").as_deref(), Some(declared), "照宣告值接上");
+        assert!(m.serial.open_attempts(real) > 0, "COM0 要開同一塊板的實體裝置");
+        assert_eq!(m.mgr.counts().0, 1, "不得另建動態 session：{:?}", sessions_view(m));
+        assert!(
+            !m.load_state_now().bindings.contains_key("t:COM0"),
+            "不得寫入 binding override：{}",
+            m.state_text()
+        );
+        assert!(m.warnings().is_empty(), "不得有警告：{:?}", m.warnings());
     }
 
-    /// `by-path/<name>` → `target`，回傳連結路徑。
-    fn by_path_link(&self, name: &str, target: &Path) -> String {
-        ScanDirs::link(&self.by_path, name, target)
+    /// Y12a（啟動時已插）：COM0 宣告 by-path，正式 POSIX 掃描器同時看到同一塊板的 by-id 與 by-path 連結（以實體路徑
+    /// 去重後只留下 by-id）→ COM0 接上這塊板。
+    #[test]
+    fn i420_y12a_by_path_declaration_same_board_at_startup() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        s.by_id_link("usb-A", &node);
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        assert_eq!(scan.len(), 1, "掃描器以實體路徑去重：{scan:?}");
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        assert_declared_board_on_com0(&m, &by_path, &scan[0].1.real_path);
     }
 
-    /// 正式 POSIX 掃描器的結果（目錄順序與 daemon 相同：先 by-id、再 by-path）。
-    fn scan(&self) -> Vec<(String, DeviceInfo)> {
-        posix_scan(&[self.by_id.clone(), self.by_path.clone()], None).expect("posix_scan")
+    /// Y12a（熱插）：啟動時沒有裝置，之後插入同一塊板（by-id 與 by-path 連結同時出現）→ COM0 接上。
+    #[test]
+    fn i420_y12a_by_path_declaration_same_board_hotplug() {
+        let s = ScanDirs::new();
+        let by_path = s.by_path.join("pci-0:1.1").display().to_string();
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        start_scanned(&m, &s.scan());
+        m.wait_state("COM0", "DETACHED");
+        let node = s.node("ttyUSB0");
+        s.by_id_link("usb-A", &node);
+        s.by_path_link("pci-0:1.1", &node);
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        m.mgr.update_devices(&scan);
+        assert_declared_board_on_com0(&m, &by_path, &scan[0].1.real_path);
     }
-}
 
-/// YAML target `t:COM0` 宣告 `declared`。
-fn yaml_declaring(declared: &str) -> String {
-    manager_yaml(&[&format!(
-        "{{com: COM0, profile: t, act_no: 1, alias: lab, device_by_id: '{declared}'}}"
-    )])
-}
+    /// Y12a（同一塊板三個連結）：by-id 目錄有兩個連結（`usb-A`、`usb-A-if00`）、by-path 一個，COM0 宣告排序在後、被
+    /// 掃描器略過的 `usb-A-if00` → COM0 接上。
+    #[test]
+    fn i420_y12a_three_links_declaring_skipped_by_id() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        s.by_id_link("usb-A", &node);
+        let second = s.by_id_link("usb-A-if00", &node);
+        s.by_path_link("pci-0:1.1", &node);
+        let m = ManagerRig::with_dirs(&yaml_declaring(&second), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        assert_eq!(scan.len(), 1, "{scan:?}");
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        assert_declared_board_on_com0(&m, &second, &scan[0].1.real_path);
+    }
 
-/// 為掃描結果中每個實體路徑登錄停在 shell prompt 的裝置替身（已登錄者略過）。
-fn plug_scanned(m: &ManagerRig, scan: &[(String, DeviceInfo)]) {
-    for (_, info) in scan {
-        if m.serial.has_device(&info.real_path) {
-            continue;
+    /// Y12a（別名在之後的掃描才出現）：udev 先建 by-id、稍後才建 by-path；第一次掃描只看到 by-id，板子先走動態偵測、
+    /// 由動態 session 接上。by-path 連結出現後，板子在線期間不在線上轉給 COM0（兩個 session 以不同名稱同時開同一塊板會
+    /// 互搶；與 `session bind` 對已綁裝置回 DEVICE_ALREADY_BOUND 的既有政策一致），維持在動態 session；拔插後（同時看到
+    /// 兩個連結）回到宣告它的 COM0。
+    #[test]
+    fn i420_y12a_late_by_path_link_returns_to_declared_com_after_replug() {
+        let s = ScanDirs::new();
+        let by_path = s.by_path.join("pci-0:1.1").display().to_string();
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        start_scanned(&m, &s.scan());
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let first = s.scan();
+        plug_scanned(&m, &first);
+        m.mgr.update_devices(&first);
+        assert_eq!(wait_com(&m, &by_id), "COM1", "{:?}", sessions_view(&m));
+        m.wait_state("COM1", "READY");
+        s.by_path_link("pci-0:1.1", &node);
+        let both = s.scan();
+        m.mgr.update_devices(&both);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(m.state_of("COM1").as_deref(), Some("READY"), "在線期間不轉手：{:?}", sessions_view(&m));
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
+        m.mgr.update_devices(&[]);
+        m.wait_state("COM1", "DETACHED");
+        m.mgr.update_devices(&both);
+        m.wait_state("COM0", "READY");
+        assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"));
+        let c0 = m.session("COM0");
+        assert_eq!(s_of(&c0, "session_id").as_deref(), Some("t:COM0"));
+        assert_eq!(s_of(&c0, "device_by_id").as_deref(), Some(by_path.as_str()));
+        assert!(!m.load_state_now().bindings.contains_key("t:COM0"), "{}", m.state_text());
+    }
+
+    /// Y12b（啟動時已插）：COM0 宣告 `/dev/…` 實體路徑，掃描器看到同一塊板的 by-id 與 by-path 連結 → COM0 接上。
+    ///
+    /// 暫存目錄無法在 `/dev` 下建立節點，因此連結指向 `/dev/null`（不是 tty；掃描器只做 canonicalize、不開檔，測試台的
+    /// 序列埠也是替身），宣告值即其實體路徑 `/dev/null`。
+    #[test]
+    fn i420_y12b_dev_path_declaration_same_board_at_startup() {
+        let s = ScanDirs::new();
+        let node = Path::new("/dev/null");
+        s.by_id_link("usb-A", node);
+        s.by_path_link("pci-0:1.1", node);
+        let m = ManagerRig::with_dirs(&yaml_declaring("/dev/null"), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        assert_eq!(scan.len(), 1, "{scan:?}");
+        assert_eq!(scan[0].1.real_path, "/dev/null");
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        assert_declared_board_on_com0(&m, "/dev/null", "/dev/null");
+    }
+
+    /// Y12b（熱插）：同上，啟動時沒有裝置、之後插入。
+    #[test]
+    fn i420_y12b_dev_path_declaration_same_board_hotplug() {
+        let s = ScanDirs::new();
+        let m = ManagerRig::with_dirs(&yaml_declaring("/dev/null"), LoadedState::default(), s.dirs());
+        start_scanned(&m, &s.scan());
+        m.wait_state("COM0", "DETACHED");
+        let node = Path::new("/dev/null");
+        s.by_id_link("usb-A", node);
+        s.by_path_link("pci-0:1.1", node);
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        m.mgr.update_devices(&scan);
+        assert_declared_board_on_com0(&m, "/dev/null", "/dev/null");
+    }
+
+    /// Y12c（熱插）：COM0 以 by-path 宣告的板子接上後，再插入另一塊板 → 另一塊板取下一個 COM（動態偵測），COM0 不受
+    /// 影響。
+    #[test]
+    fn i420_y12c_other_board_hotplug_gets_next_com() {
+        let s = ScanDirs::new();
+        let a = s.node("ttyUSB0");
+        s.by_id_link("usb-A", &a);
+        let by_path = s.by_path_link("pci-0:1.1", &a);
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        m.wait_state("COM0", "READY");
+        let real_a = scan[0].1.real_path.clone();
+        let b = s.node("ttyUSB1");
+        let by_id_b = s.by_id_link("usb-B", &b);
+        s.by_path_link("pci-0:1.2", &b);
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        m.mgr.update_devices(&scan);
+        assert_eq!(wait_com(&m, &by_id_b), "COM1", "{:?}", sessions_view(&m));
+        m.wait_state("COM1", "READY");
+        assert_ne!(
+            s_of(&session_at(&m, "COM1"), "profile_source").as_deref(),
+            Some("yaml-target")
+        );
+        assert_eq!(m.state_of("COM0").as_deref(), Some("READY"));
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
+        assert!(m.serial.open_attempts(&real_a) > 0);
+        assert_eq!(m.mgr.counts().0, 2, "{:?}", sessions_view(&m));
+    }
+
+    /// Y12c（啟動時兩塊都已插）：COM0 以 by-path 宣告其中一塊 → 該板接 COM0，另一塊板取 COM1（rank 不得把宣告板的
+    /// by-id 算成動態裝置而占掉 COM1）。
+    #[test]
+    fn i420_y12c_other_board_at_startup_gets_com1() {
+        let s = ScanDirs::new();
+        let a = s.node("ttyUSB0");
+        s.by_id_link("usb-B-declared", &a);
+        let by_path = s.by_path_link("pci-0:1.1", &a);
+        let b = s.node("ttyUSB1");
+        let by_id_b = s.by_id_link("usb-C-other", &b);
+        s.by_path_link("pci-0:1.2", &b);
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        assert_eq!(scan.len(), 2, "{scan:?}");
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        m.wait_state("COM0", "READY");
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
+        assert_eq!(wait_com(&m, &by_id_b), "COM1", "{:?}", sessions_view(&m));
+        assert_eq!(m.mgr.counts().0, 2, "{:?}", sessions_view(&m));
+    }
+
+    /// Y12c（集線器上不同的埠，帳密隔離）：COM0 以 by-path 宣告集線器的第 1 埠；另一塊板插在第 2 埠（by-path 不同、實體
+    /// 路徑不同）→ 不是宣告的板，走動態偵測取 COM1，COM0 維持 DETACHED、不對它開埠。
+    #[test]
+    fn i420_y12c_board_on_other_hub_port_is_not_declared_board() {
+        let s = ScanDirs::new();
+        let declared = s.by_path.join("pci-0:1.1").display().to_string();
+        let other = s.node("ttyUSB1");
+        let by_id_other = s.by_id_link("usb-A", &other);
+        s.by_path_link("pci-0:1.2", &other);
+        let m = ManagerRig::with_dirs(&yaml_declaring(&declared), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        assert_eq!(wait_com(&m, &by_id_other), "COM1", "{:?}", sessions_view(&m));
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(declared.as_str()));
+        assert!(!m.load_state_now().bindings.contains_key("t:COM0"), "{}", m.state_text());
+    }
+
+    /// Y11 × Y12：兩個 YAML target 分別宣告同一塊板的 by-path（COM0）與 by-id（COM1）→ 既有的設定錯誤處理不變：只有一個
+    /// target 取得這塊板（宣告值與掃描器保留的路徑相同的 COM1），另一個留在 DETACHED，不建立動態 session。
+    #[test]
+    fn i420_y12_two_targets_declaring_aliases_of_same_board() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let yaml = manager_yaml(&[
+            &format!("{{com: COM0, profile: t, act_no: 1, alias: one, device_by_id: '{by_path}'}}"),
+            &format!("{{com: COM1, profile: t, act_no: 2, alias: two, device_by_id: '{by_id}'}}"),
+        ]);
+        let m = ManagerRig::with_dirs(&yaml, LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        m.wait_state("COM1", "READY");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
+        assert_eq!(m.mgr.counts().0, 2, "{:?}", sessions_view(&m));
+        assert!(m.load_state_now().bindings.is_empty(), "{}", m.state_text());
+    }
+
+    /// Y12（`session bind` 綁到線上板的另一個路徑）：COM0 以 by-path 宣告的板子接上後，以 `session bind` 改綁到同一塊板
+    /// 的 by-id 路徑 → 裝置改以新名稱出現，COM0 重新接上同一塊板，不因 manager 內部的改名而停在 DETACHED。
+    #[test]
+    fn i420_y12_session_bind_to_alias_of_online_board_reattaches() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        let real = scan[0].1.real_path.clone();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        m.wait_state("COM0", "READY");
+        let opens = m.serial.open_attempts(&real);
+        let r = m.mgr.bind("COM0", &by_id).expect("bind 不應回 Err");
+        assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
+        wait_until("COM0 以新名稱重新開埠", || m.serial.open_attempts(&real) > opens);
+        m.wait_state("COM0", "READY");
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_id.as_str()));
+        assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
+    }
+
+    /// Y12：manager 內部以宣告值稱呼這塊板，`device.list`（`list_devices`）照舊列出掃描來源保留的名稱與實體路徑。
+    #[test]
+    fn i420_y12_device_list_keeps_scanner_name() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        m.wait_state("COM0", "READY");
+        let listed: Vec<(Option<String>, Option<String>)> = m
+            .mgr
+            .list_devices()
+            .iter()
+            .map(|d| (s_of(d, "by_id"), s_of(d, "real_path")))
+            .collect();
+        assert_eq!(listed, vec![(Some(by_id), Some(scan[0].1.real_path.clone()))]);
+    }
+
+    /// Y12d：state.json 有 0.5.2 寫下的 override，指向同一塊板的 by-id 路徑（YAML 宣告 by-path）→ 照宣告值接上，override
+    /// 清掉；連續重啟兩次結果相同，且重啟時不再有 Y7 WARNING。
+    #[test]
+    fn i420_y12d_legacy_override_to_same_board_alias_is_cleared() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), by_id.clone());
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), loaded, s.dirs());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        m.wait_state("COM0", "READY");
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
+        wait_until("override 清掉並落盤", || {
+            !m.load_state_now().bindings.contains_key("t:COM0")
+        });
+        assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
+
+        let r1 = restart_scanned(&m, &scan);
+        r1.wait_state("COM0", "READY");
+        let (state1, view1) = (r1.state_text(), sessions_view(&r1));
+        assert!(!r1.load_state_now().bindings.contains_key("t:COM0"), "{state1}");
+        assert_eq!(s_of(&r1.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
+        assert!(
+            !r1.warnings().iter().any(|w| w.contains("--device-by-id")),
+            "{:?}",
+            r1.warnings()
+        );
+        let r2 = restart_scanned(&r1, &scan);
+        r2.wait_state("COM0", "READY");
+        assert_eq!(r2.state_text(), state1, "第二次重啟的 state.json 必須與第一次相同");
+        assert_eq!(sessions_view(&r2), view1, "第二次重啟的 session 列表必須與第一次相同");
+        assert!(
+            !r2.warnings().iter().any(|w| w.contains("--device-by-id")),
+            "{:?}",
+            r2.warnings()
+        );
+    }
+
+    /// Y12e：同 Y12d，但裝置不在線、無法判斷 → 沿用 override，Y7 的 WARNING 寫明「可能是同一塊板的另一個路徑」。
+    #[test]
+    fn i420_y12e_legacy_override_with_device_offline_is_kept_and_warned() {
+        let s = ScanDirs::new();
+        let by_id = s.by_id.join("usb-A").display().to_string();
+        let by_path = s.by_path.join("pci-0:1.1").display().to_string();
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), by_id.clone());
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), loaded, s.dirs());
+        start_scanned(&m, &s.scan());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_id.as_str()), "沿用 override");
+        assert_eq!(
+            m.load_state_now().bindings.get("t:COM0").map(String::as_str),
+            Some(by_id.as_str()),
+            "不得改寫 override：{}",
+            m.state_text()
+        );
+        let hits: Vec<String> = m
+            .warnings()
+            .into_iter()
+            .filter(|w| w.contains("--device-by-id"))
+            .collect();
+        assert_eq!(hits.len(), 1, "warnings={:?}", m.warnings());
+        for needle in [
+            "COM0",
+            by_path.as_str(),
+            by_id.as_str(),
+            "可能是同一塊板的另一個路徑",
+        ] {
+            assert!(hits[0].contains(needle), "WARNING 缺少 {needle:?}：{}", hits[0]);
         }
-        let dev = m.serial.add_device(&info.real_path);
-        install_shell_replies(&dev);
-        keep_prompt(&dev);
-    }
-}
-
-/// daemon 的啟動順序：rank → `update_devices` → `bootstrap_attach`（掃描結果直接來自 `posix_scan`）。
-fn start_scanned(m: &ManagerRig, scan: &[(String, DeviceInfo)]) {
-    m.mgr
-        .prepare_dynamic_rank(&scan.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
-    m.mgr.update_devices(scan);
-    m.mgr.bootstrap_attach();
-}
-
-/// 停止目前 manager 後以同一 state.json 重啟，並以 `scan` 走 daemon 的啟動順序。
-fn restart_scanned(m: &ManagerRig, scan: &[(String, DeviceInfo)]) -> ManagerRig {
-    m.mgr.begin_shutdown();
-    let _ = m.mgr.shutdown(Duration::from_secs(2));
-    let r = m.restart();
-    start_scanned(&r, scan);
-    r
-}
-
-/// Y12 的期望：宣告 `declared` 的 COM0 接上同一塊板（READY，用 YAML target 的 profile），沒有新的動態 session、
-/// 沒有 binding override、沒有警告。
-fn assert_declared_board_on_com0(m: &ManagerRig, declared: &str, real: &str) {
-    m.wait_state("COM0", "READY");
-    let s = m.session("COM0");
-    assert_eq!(s_of(&s, "session_id").as_deref(), Some("t:COM0"), "{:?}", sessions_view(m));
-    assert_eq!(s_of(&s, "profile").as_deref(), Some("t"));
-    assert_eq!(s_of(&s, "profile_source").as_deref(), Some("yaml-target"));
-    assert_eq!(s_of(&s, "device_by_id").as_deref(), Some(declared), "照宣告值接上");
-    assert!(m.serial.open_attempts(real) > 0, "COM0 要開同一塊板的實體裝置");
-    assert_eq!(m.mgr.counts().0, 1, "不得另建動態 session：{:?}", sessions_view(m));
-    assert!(
-        !m.load_state_now().bindings.contains_key("t:COM0"),
-        "不得寫入 binding override：{}",
-        m.state_text()
-    );
-    assert!(m.warnings().is_empty(), "不得有警告：{:?}", m.warnings());
-}
-
-/// Y12a（啟動時已插）：COM0 宣告 by-path，正式 POSIX 掃描器同時看到同一塊板的 by-id 與 by-path 連結（以實體路徑
-/// 去重後只留下 by-id）→ COM0 接上這塊板。
-#[test]
-fn i420_y12a_by_path_declaration_same_board_at_startup() {
-    let s = ScanDirs::new();
-    let node = s.node("ttyUSB0");
-    s.by_id_link("usb-A", &node);
-    let by_path = s.by_path_link("pci-0:1.1", &node);
-    let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
-    let scan = s.scan();
-    assert_eq!(scan.len(), 1, "掃描器以實體路徑去重：{scan:?}");
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    assert_declared_board_on_com0(&m, &by_path, &scan[0].1.real_path);
-}
-
-/// Y12a（熱插）：啟動時沒有裝置，之後插入同一塊板（by-id 與 by-path 連結同時出現）→ COM0 接上。
-#[test]
-fn i420_y12a_by_path_declaration_same_board_hotplug() {
-    let s = ScanDirs::new();
-    let by_path = s.by_path.join("pci-0:1.1").display().to_string();
-    let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
-    start_scanned(&m, &s.scan());
-    m.wait_state("COM0", "DETACHED");
-    let node = s.node("ttyUSB0");
-    s.by_id_link("usb-A", &node);
-    s.by_path_link("pci-0:1.1", &node);
-    let scan = s.scan();
-    plug_scanned(&m, &scan);
-    m.mgr.update_devices(&scan);
-    assert_declared_board_on_com0(&m, &by_path, &scan[0].1.real_path);
-}
-
-/// Y12a（同一塊板三個連結）：by-id 目錄有兩個連結（`usb-A`、`usb-A-if00`）、by-path 一個，COM0 宣告排序在後、被
-/// 掃描器略過的 `usb-A-if00` → COM0 接上。
-#[test]
-fn i420_y12a_three_links_declaring_skipped_by_id() {
-    let s = ScanDirs::new();
-    let node = s.node("ttyUSB0");
-    s.by_id_link("usb-A", &node);
-    let second = s.by_id_link("usb-A-if00", &node);
-    s.by_path_link("pci-0:1.1", &node);
-    let m = ManagerRig::with_dirs(&yaml_declaring(&second), LoadedState::default(), s.dirs());
-    let scan = s.scan();
-    assert_eq!(scan.len(), 1, "{scan:?}");
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    assert_declared_board_on_com0(&m, &second, &scan[0].1.real_path);
-}
-
-/// Y12a（別名在之後的掃描才出現）：udev 先建 by-id、稍後才建 by-path；第一次掃描只看到 by-id，板子先走動態偵測；
-/// by-path 連結出現後的掃描 → 板子回到宣告它的 COM0，先前的動態 session 離線。
-#[test]
-fn i420_y12a_late_by_path_link_moves_board_to_declared_com() {
-    let s = ScanDirs::new();
-    let by_path = s.by_path.join("pci-0:1.1").display().to_string();
-    let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
-    start_scanned(&m, &s.scan());
-    let node = s.node("ttyUSB0");
-    let by_id = s.by_id_link("usb-A", &node);
-    let first = s.scan();
-    plug_scanned(&m, &first);
-    m.mgr.update_devices(&first);
-    assert_eq!(wait_com(&m, &by_id), "COM1", "{:?}", sessions_view(&m));
-    m.wait_state("COM1", "READY");
-    s.by_path_link("pci-0:1.1", &node);
-    m.mgr.update_devices(&s.scan());
-    m.wait_state("COM0", "READY");
-    m.wait_state("COM1", "DETACHED");
-    let c0 = m.session("COM0");
-    assert_eq!(s_of(&c0, "session_id").as_deref(), Some("t:COM0"));
-    assert_eq!(s_of(&c0, "device_by_id").as_deref(), Some(by_path.as_str()));
-    assert!(!m.load_state_now().bindings.contains_key("t:COM0"), "{}", m.state_text());
-}
-
-/// Y12b（啟動時已插）：COM0 宣告 `/dev/…` 實體路徑，掃描器看到同一塊板的 by-id 與 by-path 連結 → COM0 接上。
-///
-/// 暫存目錄無法在 `/dev` 下建立節點，因此連結指向 `/dev/null`（不是 tty；掃描器只做 canonicalize、不開檔，測試台的
-/// 序列埠也是替身），宣告值即其實體路徑 `/dev/null`。
-#[test]
-fn i420_y12b_dev_path_declaration_same_board_at_startup() {
-    let s = ScanDirs::new();
-    let node = Path::new("/dev/null");
-    s.by_id_link("usb-A", node);
-    s.by_path_link("pci-0:1.1", node);
-    let m = ManagerRig::with_dirs(&yaml_declaring("/dev/null"), LoadedState::default(), s.dirs());
-    let scan = s.scan();
-    assert_eq!(scan.len(), 1, "{scan:?}");
-    assert_eq!(scan[0].1.real_path, "/dev/null");
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    assert_declared_board_on_com0(&m, "/dev/null", "/dev/null");
-}
-
-/// Y12b（熱插）：同上，啟動時沒有裝置、之後插入。
-#[test]
-fn i420_y12b_dev_path_declaration_same_board_hotplug() {
-    let s = ScanDirs::new();
-    let m = ManagerRig::with_dirs(&yaml_declaring("/dev/null"), LoadedState::default(), s.dirs());
-    start_scanned(&m, &s.scan());
-    m.wait_state("COM0", "DETACHED");
-    let node = Path::new("/dev/null");
-    s.by_id_link("usb-A", node);
-    s.by_path_link("pci-0:1.1", node);
-    let scan = s.scan();
-    plug_scanned(&m, &scan);
-    m.mgr.update_devices(&scan);
-    assert_declared_board_on_com0(&m, "/dev/null", "/dev/null");
-}
-
-/// Y12c（熱插）：COM0 以 by-path 宣告的板子接上後，再插入另一塊板 → 另一塊板取下一個 COM（動態偵測），COM0 不受
-/// 影響。
-#[test]
-fn i420_y12c_other_board_hotplug_gets_next_com() {
-    let s = ScanDirs::new();
-    let a = s.node("ttyUSB0");
-    s.by_id_link("usb-A", &a);
-    let by_path = s.by_path_link("pci-0:1.1", &a);
-    let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
-    let scan = s.scan();
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    m.wait_state("COM0", "READY");
-    let real_a = scan[0].1.real_path.clone();
-    let b = s.node("ttyUSB1");
-    let by_id_b = s.by_id_link("usb-B", &b);
-    s.by_path_link("pci-0:1.2", &b);
-    let scan = s.scan();
-    plug_scanned(&m, &scan);
-    m.mgr.update_devices(&scan);
-    assert_eq!(wait_com(&m, &by_id_b), "COM1", "{:?}", sessions_view(&m));
-    m.wait_state("COM1", "READY");
-    assert_ne!(
-        s_of(&session_at(&m, "COM1"), "profile_source").as_deref(),
-        Some("yaml-target")
-    );
-    assert_eq!(m.state_of("COM0").as_deref(), Some("READY"));
-    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
-    assert!(m.serial.open_attempts(&real_a) > 0);
-    assert_eq!(m.mgr.counts().0, 2, "{:?}", sessions_view(&m));
-}
-
-/// Y12c（啟動時兩塊都已插）：COM0 以 by-path 宣告其中一塊 → 該板接 COM0，另一塊板取 COM1（rank 不得把宣告板的
-/// by-id 算成動態裝置而占掉 COM1）。
-#[test]
-fn i420_y12c_other_board_at_startup_gets_com1() {
-    let s = ScanDirs::new();
-    let a = s.node("ttyUSB0");
-    s.by_id_link("usb-B-declared", &a);
-    let by_path = s.by_path_link("pci-0:1.1", &a);
-    let b = s.node("ttyUSB1");
-    let by_id_b = s.by_id_link("usb-C-other", &b);
-    s.by_path_link("pci-0:1.2", &b);
-    let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
-    let scan = s.scan();
-    assert_eq!(scan.len(), 2, "{scan:?}");
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    m.wait_state("COM0", "READY");
-    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
-    assert_eq!(wait_com(&m, &by_id_b), "COM1", "{:?}", sessions_view(&m));
-    assert_eq!(m.mgr.counts().0, 2, "{:?}", sessions_view(&m));
-}
-
-/// Y12c（集線器上不同的埠，帳密隔離）：COM0 以 by-path 宣告集線器的第 1 埠；另一塊板插在第 2 埠（by-path 不同、實體
-/// 路徑不同）→ 不是宣告的板，走動態偵測取 COM1，COM0 維持 DETACHED、不對它開埠。
-#[test]
-fn i420_y12c_board_on_other_hub_port_is_not_declared_board() {
-    let s = ScanDirs::new();
-    let declared = s.by_path.join("pci-0:1.1").display().to_string();
-    let other = s.node("ttyUSB1");
-    let by_id_other = s.by_id_link("usb-A", &other);
-    s.by_path_link("pci-0:1.2", &other);
-    let m = ManagerRig::with_dirs(&yaml_declaring(&declared), LoadedState::default(), s.dirs());
-    let scan = s.scan();
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    assert_eq!(wait_com(&m, &by_id_other), "COM1", "{:?}", sessions_view(&m));
-    assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
-    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(declared.as_str()));
-    assert!(!m.load_state_now().bindings.contains_key("t:COM0"), "{}", m.state_text());
-}
-
-/// Y11 × Y12：兩個 YAML target 分別宣告同一塊板的 by-path（COM0）與 by-id（COM1）→ 既有的設定錯誤處理不變：只有一個
-/// target 取得這塊板（宣告值與掃描器保留的路徑相同的 COM1），另一個留在 DETACHED，不建立動態 session。
-#[test]
-fn i420_y12_two_targets_declaring_aliases_of_same_board() {
-    let s = ScanDirs::new();
-    let node = s.node("ttyUSB0");
-    let by_id = s.by_id_link("usb-A", &node);
-    let by_path = s.by_path_link("pci-0:1.1", &node);
-    let yaml = manager_yaml(&[
-        &format!("{{com: COM0, profile: t, act_no: 1, alias: one, device_by_id: '{by_path}'}}"),
-        &format!("{{com: COM1, profile: t, act_no: 2, alias: two, device_by_id: '{by_id}'}}"),
-    ]);
-    let m = ManagerRig::with_dirs(&yaml, LoadedState::default(), s.dirs());
-    let scan = s.scan();
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    m.wait_state("COM1", "READY");
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
-    assert_eq!(m.mgr.counts().0, 2, "{:?}", sessions_view(&m));
-    assert!(m.load_state_now().bindings.is_empty(), "{}", m.state_text());
-}
-
-/// Y12d：state.json 有 0.5.2 寫下的 override，指向同一塊板的 by-id 路徑（YAML 宣告 by-path）→ 照宣告值接上，override
-/// 清掉；連續重啟兩次結果相同，且重啟時不再有 Y7 WARNING。
-#[test]
-fn i420_y12d_legacy_override_to_same_board_alias_is_cleared() {
-    let s = ScanDirs::new();
-    let node = s.node("ttyUSB0");
-    let by_id = s.by_id_link("usb-A", &node);
-    let by_path = s.by_path_link("pci-0:1.1", &node);
-    let mut loaded = LoadedState::default();
-    loaded.bindings.insert("t:COM0".into(), by_id.clone());
-    let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), loaded, s.dirs());
-    let scan = s.scan();
-    plug_scanned(&m, &scan);
-    start_scanned(&m, &scan);
-    m.wait_state("COM0", "READY");
-    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
-    wait_until("override 清掉並落盤", || {
-        !m.load_state_now().bindings.contains_key("t:COM0")
-    });
-    assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
-
-    let r1 = restart_scanned(&m, &scan);
-    r1.wait_state("COM0", "READY");
-    let (state1, view1) = (r1.state_text(), sessions_view(&r1));
-    assert!(!r1.load_state_now().bindings.contains_key("t:COM0"), "{state1}");
-    assert_eq!(s_of(&r1.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
-    assert!(
-        !r1.warnings().iter().any(|w| w.contains("--device-by-id")),
-        "{:?}",
-        r1.warnings()
-    );
-    let r2 = restart_scanned(&r1, &scan);
-    r2.wait_state("COM0", "READY");
-    assert_eq!(r2.state_text(), state1, "第二次重啟的 state.json 必須與第一次相同");
-    assert_eq!(sessions_view(&r2), view1, "第二次重啟的 session 列表必須與第一次相同");
-    assert!(
-        !r2.warnings().iter().any(|w| w.contains("--device-by-id")),
-        "{:?}",
-        r2.warnings()
-    );
-}
-
-/// Y12e：同 Y12d，但裝置不在線、無法判斷 → 沿用 override，Y7 的 WARNING 寫明「可能是同一塊板的另一個路徑」。
-#[test]
-fn i420_y12e_legacy_override_with_device_offline_is_kept_and_warned() {
-    let s = ScanDirs::new();
-    let by_id = s.by_id.join("usb-A").display().to_string();
-    let by_path = s.by_path.join("pci-0:1.1").display().to_string();
-    let mut loaded = LoadedState::default();
-    loaded.bindings.insert("t:COM0".into(), by_id.clone());
-    let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), loaded, s.dirs());
-    start_scanned(&m, &s.scan());
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_id.as_str()), "沿用 override");
-    assert_eq!(
-        m.load_state_now().bindings.get("t:COM0").map(String::as_str),
-        Some(by_id.as_str()),
-        "不得改寫 override：{}",
-        m.state_text()
-    );
-    let hits: Vec<String> = m
-        .warnings()
-        .into_iter()
-        .filter(|w| w.contains("--device-by-id"))
-        .collect();
-    assert_eq!(hits.len(), 1, "warnings={:?}", m.warnings());
-    for needle in [
-        "COM0",
-        by_path.as_str(),
-        by_id.as_str(),
-        "可能是同一塊板的另一個路徑",
-    ] {
-        assert!(hits[0].contains(needle), "WARNING 缺少 {needle:?}：{}", hits[0]);
     }
 }
 

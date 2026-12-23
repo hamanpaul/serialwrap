@@ -1427,7 +1427,8 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     hooks.trace(Stage::InitialScan);
     let initial = DeviceWatcher::initial_scan(&mut *src).unwrap_or_default(); // DF-14：先掃描
     hooks.trace(Stage::Rank);
-    manager.prepare_dynamic_rank(&initial.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+    // BC-34 Y12：以掃描結果（含別名）排序，YAML target 經別名宣告的板不占動態 COM。
+    manager.prepare_dynamic_rank_devices(&initial);
     hooks.trace(Stage::UpdateDevices);
     manager.update_devices(&initial);
     hooks.trace(Stage::BootstrapAttach);

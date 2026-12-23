@@ -252,6 +252,7 @@ fn i300_rpc_returned_device_not_found_then_recovers() {
     let returned = [(BY_ID_A.to_string(), DeviceInfo {
         by_id: BY_ID_A.to_string(),
         real_path: REAL_A.to_string(),
+        aliases: Vec::new(),
     })];
     rig.mgr.update_devices(&returned);
     wait_until("回插事件後第二次開埠仍回 NotFound", || {

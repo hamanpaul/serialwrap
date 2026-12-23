@@ -3323,6 +3323,7 @@ impl ManagerRig {
                         DeviceInfo {
                             by_id: by_id.to_string(),
                             real_path: real.to_string(),
+                            aliases: Vec::new(),
                         },
                     ));
                 dev
@@ -3438,6 +3439,7 @@ impl ManagerRig {
                 DeviceInfo {
                     by_id: by_id.to_string(),
                     real_path: real_path.to_string(),
+                    aliases: Vec::new(),
                 },
             ));
         dev

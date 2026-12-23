@@ -1220,6 +1220,7 @@ impl ServiceRig {
                 DeviceInfo {
                     by_id: by_id.clone(),
                     real_path: real.clone(),
+                    aliases: Vec::new(),
                 },
             ));
         }
@@ -1759,6 +1760,7 @@ impl ServiceRig {
                 DeviceInfo {
                     by_id: by_id.clone(),
                     real_path: real.clone(),
+                    aliases: Vec::new(),
                 },
             ));
         }

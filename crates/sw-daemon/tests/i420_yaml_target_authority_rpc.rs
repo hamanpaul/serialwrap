@@ -53,6 +53,7 @@ fn other_info() -> (String, DeviceInfo) {
         DeviceInfo {
             by_id: OTHER_BY_ID.into(),
             real_path: OTHER_REAL.into(),
+            aliases: Vec::new(),
         },
     )
 }
@@ -159,6 +160,7 @@ fn i420_rpc_startup_other_board_gets_no_target_credentials() {
             DeviceInfo {
                 by_id: BY_ID_A.into(),
                 real_path: REAL_A.into(),
+                aliases: Vec::new(),
             },
         ),
     ]);
