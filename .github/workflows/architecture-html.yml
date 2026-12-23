@@ -14,6 +14,10 @@ on:
       - '.github/workflows/architecture-html.yml'
 permissions:
   contents: read
+# 同一 PR 的新一輪取消較舊的一輪；其他事件以 run id 各自成組，不可被取消（tests/test_ci_concurrency.py）。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   native-html:
     # ubuntu-latest 的新版 Chrome 曾讓 archify（2.17 開發版）的 CDP 呼叫逾時；升到 v3.2.0 後尚未在 ubuntu-latest 重驗，維持此釘選。
