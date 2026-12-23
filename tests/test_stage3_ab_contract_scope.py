@@ -1219,7 +1219,9 @@ def test_daemonless_accepted_on_executed_blackbox_rows():
 def test_daemonless_rejects_anything_but_boolean_true(value):
     """N-03：``daemonless`` 只收布林 ``true``；``false``、字串、``1``、空值與容器一律拒收整個檔，訊息點名欄位與案。"""
     mod = _disposition()
-    rows = _daemonless_rows((_DAEMONLESS_BB, {**_DAEMONLESS_FIELDS, "daemonless": value}))
+    rows = _daemonless_rows((_DAEMONLESS_BB, _DAEMONLESS_FIELDS))
+    # replace_row 會把值為 None 的鍵刪掉，所以直接寫入（null 要真的出現在檔裡）。
+    rows[fd.find(rows, *_DAEMONLESS_BB)]["daemonless"] = value
     with pytest.raises(mod.DispositionError) as excinfo:
         _parse_daemonless(rows, runners=_runners())
     message = str(excinfo.value)

@@ -592,17 +592,27 @@ def _in_source_build(row: Any, source_builds: Any) -> bool:
     return False
 
 
-def _l15_daemon_violations(side: Any, row: Mapping[str, Any], declared: Any, *, source_built: bool) -> list[str]:
+def _l15_daemon_violations(side: Any, row: Mapping[str, Any], declared: Any, *, source_built: bool,
+                           daemonless: bool = False) -> list[str]:
     """ID-3、ID-4、DP-12：一筆 L1.5 身分列的 daemon 實測核對；兩側同一規則，不看 runner 自報的標籤。
 
     contract-blackbox 讀 harness 每次啟動 daemon 寫的身分列，bridge 讀 func-test 的 ``deployed_content.daemon_live``。
     沒有任何受測量測時分別記 ``daemon identity missing: <case>``、``deployed daemon unmeasured: <case>``。每一筆受測
     量測都要分類為本側 manifest 宣告的實作，否則記 ``daemon implementation mismatch: <case>``；處置登記 daemon 為
     ``source_commit_build`` 的案（``source_built``）不是本側 artifact，改為每一筆都要位於本次建置目錄內。
+
+    contract-blackbox 的零列（ID-4）：沒有任何受測列時只記 missing，不再為同一原因多記 mismatch；凍結處置標
+    ``daemonless``（``daemonless``）且身分檔確實一列都沒有（含 auxiliary 列：有列就是有啟動 daemon）時不記違規。
+    有列時一律照常核對，登記與否不影響。
     """
     case_id = row.get("case_id")
     if row.get("runner") == "contract-blackbox":
-        rows = under_test_rows(row.get("daemon_identity"))
+        recorded = row.get("daemon_identity")
+        rows = under_test_rows(recorded)
+        if not rows:
+            if daemonless and isinstance(recorded, (list, tuple)) and not recorded:
+                return []
+            return [_case_violation(_DAEMON_IDENTITY_MISSING, case_id)]
         missing = _DAEMON_IDENTITY_MISSING
     else:
         rows = under_test_rows(_nested(row, "deployed_content", "daemon_live"))
@@ -625,6 +635,18 @@ def _source_built_daemon_cases(m: Any, side: Any, rows: Sequence[Mapping[str, An
     from . import contract_blackbox
 
     return contract_blackbox.source_built_daemon_cases(m, side)
+
+
+def _daemonless_daemon_cases(m: Any, side: Any, rows: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """ID-4：凍結處置標 ``daemonless`` 的案；沒有 contract-blackbox 身分列、處置沒有凍結或無法確立時為空集合。
+
+    空集合的結果是零列照記 missing（fail closed）；授權只來自凍結處置，不採信 run 身分列自己帶的註記。
+    """
+    if not any(row.get("runner") == "contract-blackbox" for row in rows):
+        return frozenset()
+    from . import contract_blackbox
+
+    return contract_blackbox.daemonless_cases(m, side)
 
 
 def _no_case_executed(m: Any, side: Any, identity: Mapping[str, Any]) -> bool:
@@ -688,6 +710,7 @@ def verify_run_identity(
         return violations
     rows = _run_rows(identity)
     source_built = _source_built_daemon_cases(m, side, rows) if m.layer == "l1.5" else frozenset()
+    daemonless = _daemonless_daemon_cases(m, side, rows) if m.layer == "l1.5" else frozenset()
     components = side.manifest_doc.get("components") if isinstance(side.manifest_doc, Mapping) else None
     expected_cli = _nested(components, "cli", "sha256")
     expected_daemon_impl = _nested(components, "daemon", "implementation")
@@ -733,7 +756,8 @@ def verify_run_identity(
         else:
             # ID-3：L1.5 兩側都以實測分類核對；身分列的 implementation 只供報告，不參與判定。
             for violation in _l15_daemon_violations(side, row, expected_daemon_impl,
-                                                    source_built=row.get("case_id") in source_built):
+                                                    source_built=row.get("case_id") in source_built,
+                                                    daemonless=row.get("case_id") in daemonless):
                 _append_once(violations, violation)
         actual_daemon_sha = daemon.get("sha256")
         if not isinstance(expected_daemon_sha, str) or actual_daemon_sha != expected_daemon_sha:
