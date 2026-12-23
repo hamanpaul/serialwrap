@@ -18,6 +18,7 @@ use sw_core::arbiter::CommandRegistry;
 use sw_core::mailbox::ControlEvent;
 use sw_core::session_core::SessionRequest;
 use sw_pal::fakes::serial::FakeWriteStep;
+use sw_pal::traits::Clock;
 use sw_proto::pyjson::{PyDict, PyValue};
 
 const PROMPT_REPLY: &[u8] = b"^C\r\nroot@t:/# ";
@@ -320,6 +321,100 @@ fn i418_a4_cancel_then_prompt_before_deadline_releases_normally() {
     }
     assert_eq!(control.rec.0, "done");
     assert_same_as_control("A4", &cancelled, &control);
+}
+
+/// 只推進受控時鐘到 `at` 並送一次 Tick。
+fn advance_to(h: &ActorRig, at: u64) {
+    let now = h.clock.mono_ns();
+    assert!(at >= now, "時鐘不得倒退：now={now}、at={at}");
+    h.clock.advance(Duration::from_nanos(at - now));
+    h.send_control(ControlEvent::Tick);
+}
+
+/// 產品 Q（115200 約 55.6 ms）、時鐘只由測試推進：命令送完後於期限前 10 ms 回到 prompt，
+/// 推進到期限 D 當下候選仍未滿 Q（期限優先）。`cut` 為 `AfterTx` 時於回到 prompt 之前取消。
+fn run_candidate_under_q_at_deadline(cut: Cut) -> Run {
+    const MS: u64 = 1_000_000;
+    let h = ActorRig::product_line_quiet_controlled(&profile(None)).ready_with_prompt(b"root@t:/# ");
+    assert_eq!(h.rx.line_quiet_override_for_test(), None, "本列使用產品 Q");
+    let reg: Arc<CommandRegistry> = h.op_ctx_for_test().registry.clone();
+    let (entered_tx, entered) = bounded(1);
+    h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+    })));
+    let id = h.submit_with("printf X", |r| r.timeout_s = 1.0);
+    entered.recv_timeout(Duration::from_secs(10)).expect("命令已送出、完成等待已開始");
+    h.rx.set_snapshot_wait_enter_hook_for_test(None);
+    // 時鐘不會自行前進：期限 D＝完成等待開始的時刻＋1 s。
+    let t0 = h.clock.mono_ns();
+    let deadline = t0 + 1_000 * MS;
+    let mark = h.dev.tx_len();
+    let next = h.submit_with("echo NEXT", |r| r.timeout_s = 1.0);
+    if cut == Cut::AfterTx {
+        cancel(&h, &reg, &id);
+    }
+    advance_to(&h, deadline - 10 * MS);
+    // RX 時間戳取注入當下的受控時鐘（D−10 ms）；再送一次 Tick 讓等待者在未滿 Q 時評估過。
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    h.send_control(ControlEvent::Tick);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(reg.is_outstanding(&id), "未滿 Q 前命令不得結束：{:?}", h.command_get(&id));
+    advance_to(&h, deadline);
+    advance_until(&h, "被觀察命令的前景 op 收尾", |_| !reg.is_outstanding(&id));
+    advance_until(&h, "下一筆命令結束或已送出", |h| {
+        is_done(h, &next) || contains(&h.dev.tx_since(mark), b"echo NEXT")
+    });
+    let uart = h.dev.tx_since(mark);
+    let keys = recovery_keys_sent(&h);
+    let state = state_of(&h);
+    let next_rec = h.command_get(&next);
+    let rec = h.command_get(&id);
+    eprintln!(
+        "[418 under-Q cut={cut:?}] uart={:?} keys={keys:?} state={state} next={}/{} rec={}/{}/{}",
+        String::from_utf8_lossy(&uart),
+        text(&next_rec, "status"),
+        text(&next_rec, "error_code"),
+        text(&rec, "status"),
+        text(&rec, "error_code"),
+        text(&rec, "recovery_action"),
+    );
+    Run {
+        uart,
+        keys,
+        state,
+        next: (text(&next_rec, "status"), text(&next_rec, "error_code")),
+        rec: (text(&rec, "status"), text(&rec, "error_code")),
+        h,
+    }
+}
+
+/// A4 邊界：已送完、期限前回到 prompt，但期限到時候選仍未滿 Q。不取消時以期限結算
+/// （`PROMPT_TIMEOUT`、`recovery_action=NONE`、不送救援鍵、留 READY、佇列不沖刷）；
+/// 取消只影響決策記號，結果須與不取消相同，不得因救援鍵改用新 op 而改走救援路徑。
+#[test]
+fn i418_a4_candidate_under_q_at_deadline_same_as_uncancelled() {
+    let control = run_candidate_under_q_at_deadline(Cut::Never);
+    let cancelled = run_candidate_under_q_at_deadline(Cut::AfterTx);
+    assert_eq!(control.rec, ("error".into(), "PROMPT_TIMEOUT".into()), "A4 邊界對照");
+    assert!(control.keys.is_empty(), "A4 邊界對照：期限優先，不送救援鍵");
+    assert_eq!(control.state, "READY", "A4 邊界對照：留 READY");
+    assert!(control.next_text_sent(), "A4 邊界對照：佇列不沖刷，下一筆照常送出");
+    assert!(cancelled.keys.is_empty(), "A4 邊界：取消後仍不送救援鍵");
+    assert_same_as_control("A4 邊界", &cancelled, &control);
+    // 下一筆仍在執行（它的 op 尚未結算）；讓它完成後再查帳本沒有殘留。
+    let h = &cancelled.h;
+    let next = h
+        .op_ctx_for_test()
+        .registry
+        .records_for_test()
+        .into_iter()
+        .find(|r| text(r, "command") == "echo NEXT")
+        .map(|r| text(&r, "cmd_id"))
+        .expect("下一筆的命令紀錄");
+    h.inject_rx_reader_processed(b"echo NEXT\r\nNEXT\r\nroot@t:/# ");
+    advance_until(h, "下一筆完成", |h| is_done(h, &next));
+    assert_eq!(text(&h.command_get(&next), "status"), "done", "{:?}", h.command_get(&next));
+    assert_ledger_settled("A4 邊界", &cancelled);
 }
 
 // ───────────────────────────── A5～A7 ─────────────────────────────
