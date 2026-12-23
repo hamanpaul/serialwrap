@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 64
+revision: 65
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -889,6 +889,32 @@ changes:
     compatibility_impact: "Rust 0.5.2 起，登入失敗後的自動重探新增「log 不停時略過 RX 靜默閘」的路徑（OD-121 D2 b）。原本重探要求最近一次 RX 距今至少 3 秒（REPROBE_RX_IDLE_S），console 持續印 log 時永遠不觸發。新規則：session 為 ATTACHED，last_error 屬 READY_PROMPT_TIMEOUT、POST_LOGIN_CMD_TIMEOUT、BCM_PROMPT_TIMEOUT、SHELL_PROMPT_TIMEOUT、PRPL_PROMPT_TIMEOUT、LOGIN_PROMPT_TIMEOUT、PROMPT_UNAVAILABLE，且自最近一次失敗起 RX 一直沒有出現 3 秒空檔、已持續 T_busy＝max(30 秒, timeout_s)，就不等靜默發起重探。每次登入或重探失敗（落在 ATTACHED）都重新計滿 T_busy；同一段連續失敗最多 N_busy＝3 次不等靜默的重探，計入既有 10 次總預算（REPROBE_MAX_ATTEMPTS）；失敗碼換成集合內的另一個碼仍算同一段，不重新給次數；RX 靜默滿 3 秒後再恢復，或 session 到 READY，才另起一段並歸零；用完後回到原本的「RX 靜默 3 秒才重探」。重探的送出被擋下（probe 忙碌、手動 attach 搶先或目標已失效）時不消耗次數；human 行或半行在途、或有未過期的 agent interactive lease 時，這條路徑不規劃；規劃之後、第一個 TX 送出之前再查一次 human 行與半行（console 已離線也算），在途就取消。兩種情形都是零 TX、不消耗次數（範圍只限此路徑；RX 靜默滿 3 秒的既有重探不看這個條件，為已知限制，與 Python 相同）。其餘守門全部保留：human 最近有輸入、human 行或半行在途與未過期的 agent interactive lease（見上）、boot quiet、開機證據等待、reprobe_exhausted、single-flight、CREDENTIALS_UNRESOLVED、passthrough；RX_FLOOD 仍要等靜默，READY_NONCE_TIMEOUT 仍不重探；console unlock profile 不適用（D6 a）。重探本身照原流程再跑一次登入探測（送空行；板子停在登入提示時會再送帳號與密碼；有 post_login_cmd 時再送一次，例如 bcm 的 sh；最後送 READY probe），在持續 log 中可能遇到同樣的競態，3 次都失敗後要等 RX 靜默，或手動執行 session recover。RX 已靜默的缺省情形，重探決策與 Python golden 不變；RPC schema、錯誤碼全集與 WAL 契約不變。Python 0.4.x 只有靜默閘，不變。"
     approval_conditions: "只修改 Rust sw-core 的重探與 SessionCore（reprobe 的 BusyReprobe、session_core 的進度欄位）；Python 基線與 reprobe_decisions golden 不變（OD-111）。情況表由 crates/sw-core/tests/reprobe.rs 的 i361_reprobe_busy_rx_ 系列、session_core_reprobe_p7.rs 的 i361_core_busy_rx_ 系列與 crates/sw-daemon/tests/i361_busy_reprobe_e2e.rs 的三支服務層測試（同次發布失敗後重探、getty 停在 login 的重探、規劃後才出現半行的取消），以及 i361_login_prompt_under_log.rs 的 i361_busy_login_yields_to_human_line_with_zero_tx 鎖定。"
     related_decisions: ["OD-111", "OD-121"]
+  - id: "BC-34"
+    kind: "BC"
+    title: "YAML target 的真實裝置宣告是 COM 的權威：離線時不被其他裝置改綁，舊 session id 的 RELEASED 列改歸宣告同一裝置的 target（issue 412、420）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-23"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 65
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-412", "issue-420"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc34-real-device-declaration", "bc34-yaml-target-not-rebound", "bc34-stale-override-warning", "bc34-released-row-migration", "bc34-target-credentials-isolation"]
+    compatibility_impact: "Rust 0.5.3 起，YAML targets 的 device_by_id（Windows 為 COM 名稱）若是真實裝置宣告——位於 by-id／by-path 目錄之下（daemon 的 SERIALWRAP_BY_ID_DIR／SERIALWRAP_BY_PATH_DIR，預設 /dev/serial/by-id、/dev/serial/by-path，以路徑元件比對）、以 /dev/ 開頭，或形如 COM<數字>（不分大小寫）——判斷一律用 YAML 原始宣告值，不用 state.json binding override 的值。熱插與啟動時 attach 的 DETACHED 改綁候選：未知裝置只從動態 session（profile_source 不是 yaml-target）與從未綁定過的佔位 YAML target（宣告是佔位值、目前 device_by_id 仍等於宣告值）中取 act_no 最小者；真實宣告的 YAML target（Y3、Y4），以及已有 binding override 的 YAML target（Y6；自動綁定與 session bind 寫入的 override 無法區分，一律視為使用者的綁定）不再是候選，新裝置改走動態偵測取下一個空 COM；session 數已達 max_sessions 時照舊忽略並寫既有的 max_sessions WARNING，不改用 YAML target 的空槽（Y8）。效果：YAML target 的 prompt、鮑率與帳密不會再用到宣告以外的板子上，原板插回仍是 YAML 指定的 COM。佔位值 target 的第一次自動綁定不變（Y5）；已綁定的佔位 target 之後換板要用 session bind。啟動時 state.json 的 binding override 與真實宣告不同（Y7，無法與手動 session bind 區分）：沿用，寫一筆 WARNING，內容含 COM、session id、宣告值、現值與還原命令 serialwrap session bind --selector <COM> --device-by-id <宣告值>；#186 的過期 override 清理不變。啟動時的 RELEASED 列搬移（Y9，缺陷修正）：未實體化的 released 列，其 by_id 恰由一個 sid 不同的 YAML target 以真實宣告值宣告，且該 target 沒有 override 或 override（套用 #186 清理後）也等於該裝置時，列改歸該 target：target 以 RELEASED 建立（保留 released_by、released_at、reason，之後 device attach 用 YAML 的 profile），舊 sid 不再建立 session，移除舊 sid 的 released、bindings 與自動 alias（自訂 alias 與 profile_pins 不動），寫一筆 WARNING 與一筆 WAL META released_row_migrated（action=moved）；target 已有自己的 released 列時保留目標的、丟棄舊列（action=discarded，同樣移除舊 sid 的 binding 與自動 alias）。override 指到別的裝置，或同一裝置被兩個以上 target 宣告（Y11）時不搬移，照舊由 released 列重建（Y10），前者另有 Y7 WARNING。連續重啟結果相同。已知限制：POSIX 裝置掃描先掃 by-id 再掃 by-path、以實體路徑去重，同時有 by-id 與 by-path 連結的板子只以 by-id 路徑出現；YAML 宣告該板的 by-path 或 /dev/ 路徑時比對不到（0.5.2 與 Python 相同，過去靠 DETACHED 改綁碰巧接上，也可能接到錯的 target），0.5.3 起該板走動態偵測、target 維持 DETACHED；以實體路徑對應宣告需要裝置來源提供 by-path 別名（spec §8.4 by-path tiebreak TODO），不在本項範圍。state.json 格式不變，0.5.2 可讀回；Python 0.4.x 不變。"
+    approval_conditions: "只修改 Rust sw-core 的 session_manager（DETACHED 改綁候選、bootstrap_sessions 的 Y7 WARNING 與 Y9 搬移）與新增 device_declaration 模組，ManagerDeps 新增 device_dirs（daemon 傳入與裝置來源相同的 by-id／by-path 目錄）；Python 基線與 golden 不變（OD-111）。情況表由 crates/sw-core/tests/i420_yaml_target_authority.rs（Y1～Y11 逐列、啟動時就已插著與熱插兩種路徑、重啟兩次相同、Windows COM 名稱宣告）、crates/sw-core/tests/i420_device_declaration.rs（真實宣告判斷）與 crates/sw-daemon/tests/i420_yaml_target_authority_rpc.rs（經 Service::rpc：另一塊板收不到 target 帳密、改名 target 的 device.attach 零 TX）鎖定；舊行為測試 detached_rebind_fallback_smallest_act_no 改用動態 session，nodeid 不變。"
+    related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"

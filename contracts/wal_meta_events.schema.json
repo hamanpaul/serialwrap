@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap WAL META events contract",
-  "x-catalog-revision": 13,
+  "x-catalog-revision": 14,
   "type": "object",
   "oneOf": [
     {
@@ -1229,6 +1229,58 @@
             "null"
           ],
           "description": "開啟在途 human 行的 console client ID（回放沿用原 client）；無法得知時為 null"
+        }
+      }
+    },
+    {
+      "title": "released_row_migrated",
+      "description": "BC-34（Rust-only，issue 412）：daemon 啟動時，state.json 中舊 session id 的 RELEASED 列，其裝置恰由一個 session id 不同的 YAML target 以真實裝置宣告值宣告（target 沒有 binding override，或 override 也等於該裝置），該列改歸這個 target。每筆被處理的舊列寫一次；舊 id 的 released、bindings 與自動 alias 一併移除，profile_pins 不動。之後重啟不再寫入",
+      "x-status": "IMPLEMENTED",
+      "x-behavior-change": "BC-34",
+      "x-outer-record": {
+        "dir": "META",
+        "source": "system",
+        "com": "接手的 YAML target 的 com",
+        "cmd_id": null,
+        "payload_b64": "",
+        "len": 0,
+        "loss_flag": false
+      },
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action",
+        "device_by_id",
+        "event",
+        "from_session_id",
+        "to_session_id"
+      ],
+      "properties": {
+        "event": {
+          "const": "released_row_migrated"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "moved",
+            "discarded"
+          ],
+          "description": "moved：舊列搬到 to_session_id（保留 released_by、released_at、reason）；discarded：to_session_id 已有自己的 RELEASED 列，保留目標的、丟棄舊列"
+        },
+        "from_session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "舊 session id（state.json released 列的鍵）"
+        },
+        "to_session_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "宣告同一裝置的 YAML target 的 session id"
+        },
+        "device_by_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "released 列的 by_id，等於該 YAML target 的原始宣告值"
         }
       }
     }

@@ -1262,6 +1262,42 @@ entries:
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_getty_login_prompt_busy_reprobe_reaches_ready
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_same_chunk_failure_busy_reprobe_reaches_ready
     owner_phase: P7
+  bc:BC-34:
+    nodeids:
+    - cargo:sw-core::i420_device_declaration::i420_declaration_by_id_and_by_path_are_real
+    - cargo:sw-core::i420_device_declaration::i420_declaration_custom_dirs_compare_path_components
+    - cargo:sw-core::i420_device_declaration::i420_declaration_default_dirs_match_daemon_defaults
+    - cargo:sw-core::i420_device_declaration::i420_declaration_dev_paths_are_real
+    - cargo:sw-core::i420_device_declaration::i420_declaration_dirs_follow_serialwrap_by_id_dir
+    - cargo:sw-core::i420_device_declaration::i420_declaration_placeholder_and_empty_are_not_real
+    - cargo:sw-core::i420_device_declaration::i420_declaration_windows_com_names_are_real
+    - cargo:sw-core::i420_device_declaration::i420_declaration_windows_dir_accepts_both_separators
+    - cargo:sw-core::i420_yaml_target_authority::i420_windows_com_declaration_is_not_taken
+    - cargo:sw-core::i420_yaml_target_authority::i420_y10_undeclared_released_row_is_rebuilt
+    - cargo:sw-core::i420_yaml_target_authority::i420_y11_device_declared_by_two_targets_is_unchanged
+    - cargo:sw-core::i420_yaml_target_authority::i420_y11_released_row_with_two_declarers_is_not_migrated
+    - cargo:sw-core::i420_yaml_target_authority::i420_y1_known_device_returns_to_its_session
+    - cargo:sw-core::i420_yaml_target_authority::i420_y2_unknown_board_inherits_smallest_dynamic_slot
+    - cargo:sw-core::i420_yaml_target_authority::i420_y3_by_path_declaration_is_not_taken
+    - cargo:sw-core::i420_yaml_target_authority::i420_y3_hotplug_other_board_gets_next_free_com_and_original_returns
+    - cargo:sw-core::i420_yaml_target_authority::i420_y3_startup_with_only_other_board_then_restart_twice_is_stable
+    - cargo:sw-core::i420_yaml_target_authority::i420_y4_unknown_board_picks_dynamic_slot_not_yaml_target
+    - cargo:sw-core::i420_yaml_target_authority::i420_y5_placeholder_target_still_auto_binds
+    - cargo:sw-core::i420_yaml_target_authority::i420_y6_auto_bound_placeholder_target_keeps_its_board
+    - cargo:sw-core::i420_yaml_target_authority::i420_y6_placeholder_target_bound_by_session_bind_is_not_taken
+    - cargo:sw-core::i420_yaml_target_authority::i420_y6_session_bound_target_offline_is_not_taken
+    - cargo:sw-core::i420_yaml_target_authority::i420_y7_no_warning_for_matching_override_or_placeholder_target
+    - cargo:sw-core::i420_yaml_target_authority::i420_y7_stale_override_is_kept_with_startup_warning
+    - cargo:sw-core::i420_yaml_target_authority::i420_y8_max_sessions_full_ignores_board_instead_of_yaml_slot
+    - cargo:sw-core::i420_yaml_target_authority::i420_y9_migration_meta_matches_contract_schema
+    - cargo:sw-core::i420_yaml_target_authority::i420_y9_override_elsewhere_is_not_migrated
+    - cargo:sw-core::i420_yaml_target_authority::i420_y9_renamed_target_takes_over_released_row
+    - cargo:sw-core::i420_yaml_target_authority::i420_y9_restart_twice_after_migration_is_stable
+    - cargo:sw-core::i420_yaml_target_authority::i420_y9_target_keeps_its_own_released_row
+    - cargo:sw-daemon::i420_yaml_target_authority_rpc::i420_rpc_hotplugged_other_board_gets_no_target_credentials
+    - cargo:sw-daemon::i420_yaml_target_authority_rpc::i420_rpc_renamed_target_released_row_attach_uses_yaml_profile
+    - cargo:sw-daemon::i420_yaml_target_authority_rpc::i420_rpc_startup_other_board_gets_no_target_credentials
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -3914,6 +3950,7 @@ l1_only_approvals:
   "bc:BC-31": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-31 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-32": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-32 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-33": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-33 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-34": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-34 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

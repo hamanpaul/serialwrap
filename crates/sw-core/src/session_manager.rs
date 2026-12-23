@@ -47,6 +47,7 @@ use crate::alias_registry::{
     is_reserved_selector_name, AliasRegistry,
 };
 use crate::arbiter::CommandRegistry;
+use crate::device_declaration::{is_real_device_declaration, DeviceDirs};
 use crate::generations::EpochAllocator;
 use crate::mailbox::{ControlEvent, DataEvent, DetachReason, Mailbox, OpenFailure, OpenedBridge};
 use crate::op_runner::{OpCtx, OpOutcome, OpRunner, OpSpec};
@@ -116,6 +117,9 @@ pub struct ManagerDeps {
     pub env: Arc<dyn SysEnv>,
     pub fs: Arc<dyn FsOps>,
     pub warn: Arc<dyn Fn(String) + Send + Sync>,
+    /// 裝置來源掃描的 by-id／by-path 目錄；BC-34 以此判斷 YAML target 是否為真實裝置宣告（daemon 傳入與裝置來源
+    /// 相同的 `SERIALWRAP_BY_ID_DIR`／`SERIALWRAP_BY_PATH_DIR` 解析結果）。
+    pub device_dirs: DeviceDirs,
 }
 
 /// 動態 COM 排序鍵（#100）：`(by_id, by_path 或空字串)`。`DeviceInfo` 無 by_path，故第二欄恆空（與 Python 同）。
@@ -811,6 +815,10 @@ struct Shared {
     epochs: Arc<EpochAllocator>,
     templates: Vec<ProfileTemplate>,
     max_sessions: usize,
+    /// BC-34：真實裝置宣告的判斷目錄。
+    device_dirs: DeviceDirs,
+    /// BC-34：YAML target 的原始宣告值（sid → YAML `device_by_id`，不含 state.json override）；建構後不變。
+    yaml_declared: HashMap<String, String>,
     inner: Mutex<Inner>,
     cv: Condvar,
     note_tx: Sender<ManagerNote>,
@@ -1149,6 +1157,20 @@ fn minimal_passthrough_template(name: &str) -> ProfileTemplate {
         max_console_line_chars: None,
         timeout_recovery_keys: DEFAULT_TIMEOUT_RECOVERY_KEYS.to_vec(),
     }
+}
+
+/// YAML target 的 session id（`{profile}:{COM}`）。
+fn target_sid(p: &SessionProfile) -> String {
+    format!("{}:{}", p.template.profile_name, p.com)
+}
+
+/// BC-34 Y9 的 released 列搬移結果（`Shared::migrate_released_rows`）。
+#[derive(Default)]
+struct ReleasedMigration {
+    /// 目標 YAML target sid → 搬來的 released 列（目標已有自己的列時不在此）。
+    adopted: HashMap<String, ReleasedRow>,
+    /// 已搬移或丟棄的舊 sid；第二段迴圈不再由它們建立 session。
+    retired: HashSet<String>,
 }
 
 /// `AliasRegistry.set_for_session` 產生的自動 alias 列。
@@ -3245,7 +3267,8 @@ impl Shared {
             return;
         }
         if !op.dynamic_only {
-            // DETACHED-rebind fallback：DETACHED 且其 by_id 離線的 session，取 act_no 最小者。
+            // DETACHED-rebind fallback：DETACHED 且其 by_id 離線的 session，取 act_no 最小者；受 YAML 宣告保護的
+            // target 不在候選內（BC-34，見 `yaml_target_reserved`）。
             let candidates: Vec<(String, i128)> = {
                 let inner = lock(&self.inner);
                 inner
@@ -3254,6 +3277,7 @@ impl Shared {
                     .filter(|e| {
                         !e.released_placeholder
                             && !inner.devices.contains_key(&e.profile.device_by_id)
+                            && !self.yaml_target_reserved(e)
                     })
                     .map(|e| (e.sid.clone(), pyint_i128(&e.profile.act_no)))
                     .collect()
@@ -3283,6 +3307,22 @@ impl Shared {
             return;
         }
         self.attach_dynamic(by_id, op);
+    }
+
+    /// BC-34（rulings v053 Y3～Y6）：DETACHED 改綁候選是否排除此 session。YAML target 的原始宣告是真實裝置宣告，
+    /// 或目前的 `device_by_id` 已與原始宣告值不同（有 binding override；自動綁定與 `session bind` 寫入的 override
+    /// 無法區分，一律視為使用者的綁定）時不得被未知裝置占用。動態 session 與從未綁定過的佔位 target 照舊是候選。
+    fn yaml_target_reserved(&self, e: &Entry) -> bool {
+        if e.profile_source != "yaml-target" {
+            return false;
+        }
+        match self.yaml_declared.get(&e.sid) {
+            Some(declared) => {
+                is_real_device_declaration(declared, &self.device_dirs)
+                    || e.profile.device_by_id != *declared
+            }
+            None => true,
+        }
     }
 
     /// DETACHED-rebind：改綁 session 到新 by_id，寫 binding override，然後 attach。作業帶有預開 handle（接手的未消費
@@ -4662,7 +4702,99 @@ impl Shared {
         }
     }
 
-    /// `SessionManager.__init__`：YAML targets（#186 override 清理）、RELEASED 實體化（含動態 session）、啟動存檔。
+    /// BC-34（rulings v053 Y9～Y11）：未實體化的 released 列，其 by_id 恰由一個 sid 不同的 YAML target 以真實宣告值
+    /// 宣告（比對 YAML 原始宣告值），且該 target 沒有 override 或 override（#186 清理後）也等於該裝置時，改歸該
+    /// target：目標沒有自己的列時搬移（保留 released_by／released_at／reason），已有時保留目標的、丟棄舊列。兩者都
+    /// 移除舊 sid 的 released、bindings 與自動 alias（自訂 alias 與 profile_pins 不動），並記一筆 WARNING 與一筆 WAL
+    /// META `released_row_migrated`。沒有宣告者、宣告者不只一個或 override 指到別的裝置時不動（照舊由舊列重建）。
+    fn migrate_released_rows(
+        &self,
+        profiles: &[SessionProfile],
+        unmaterialized: &IndexMap<String, ReleasedRow>,
+        live_override: &dyn Fn(&str, &SessionProfile) -> Option<String>,
+    ) -> ReleasedMigration {
+        let target_sids: HashSet<String> = profiles.iter().map(target_sid).collect();
+        let mut out = ReleasedMigration::default();
+        for (old_sid, row) in unmaterialized {
+            if target_sids.contains(old_sid) {
+                continue;
+            }
+            let Some(by_id) = row.by_id_str() else {
+                continue;
+            };
+            let mut declarers: Vec<(String, &SessionProfile)> = Vec::new();
+            for p in profiles {
+                let sid = target_sid(p);
+                if p.device_by_id == by_id
+                    && is_real_device_declaration(&p.device_by_id, &self.device_dirs)
+                    && !declarers.iter().any(|(s, _)| *s == sid)
+                {
+                    declarers.push((sid, p));
+                }
+            }
+            let [(to_sid, target)] = declarers.as_slice() else {
+                continue;
+            };
+            if live_override(to_sid, target).is_some_and(|o| o != by_id) {
+                continue;
+            }
+            let action = if unmaterialized.contains_key(to_sid) || out.adopted.contains_key(to_sid) {
+                "discarded"
+            } else {
+                out.adopted.insert(to_sid.clone(), row.clone());
+                "moved"
+            };
+            out.retired.insert(old_sid.clone());
+            self.model_apply(StateDelta::Unreleased {
+                sid: old_sid.clone(),
+            });
+            self.model_apply(StateDelta::Binding {
+                sid: old_sid.clone(),
+                by_id: None,
+            });
+            let old_aliases: Vec<String> = self
+                .model_snapshot()
+                .aliases
+                .into_iter()
+                .filter(|(alias, alias_row)| {
+                    alias_row.get("session_id").and_then(PyValue::as_str) == Some(old_sid.as_str())
+                        && is_automatic_session_alias(alias, alias_row)
+                })
+                .map(|(alias, _)| alias)
+                .collect();
+            for alias in old_aliases {
+                self.model_apply(StateDelta::AliasSet { alias, row: None });
+            }
+            self.warn(if action == "moved" {
+                format!(
+                    "released 列改歸 YAML target：session {old_sid} 的 RELEASED 列（by_id={by_id}）由宣告同一裝置的 {to_sid} 接手並維持 RELEASED，已移除 {old_sid} 的 binding 與自動 alias"
+                )
+            } else {
+                format!(
+                    "released 列改歸 YAML target：{to_sid} 已有自己的 RELEASED 列，丟棄 session {old_sid} 的舊列（by_id={by_id}），已移除 {old_sid} 的 binding 與自動 alias"
+                )
+            });
+            let mut meta = PyDict::new();
+            meta.insert("event", PyValue::from("released_row_migrated"));
+            meta.insert("action", PyValue::from(action));
+            meta.insert("from_session_id", PyValue::from(old_sid.clone()));
+            meta.insert("to_session_id", PyValue::from(to_sid.clone()));
+            meta.insert("device_by_id", PyValue::from(by_id.to_string()));
+            let _ = self.wal.append(WalAppendReq {
+                com: &target.com,
+                dir: "META",
+                source: "system",
+                payload: &[],
+                cmd_id: None,
+                loss_flag: false,
+                meta: Some(meta),
+            });
+        }
+        out
+    }
+
+    /// `SessionManager.__init__`：YAML targets（#186 override 清理、BC-34 的占用紀錄 WARNING）、BC-34 的 released 列
+    /// 搬移、RELEASED 實體化（含動態 session）、啟動存檔。
     fn bootstrap_sessions(self: &Arc<Self>, profiles: &[SessionProfile]) {
         let snap = self.model_snapshot();
         let unmaterialized: IndexMap<String, ReleasedRow> =
@@ -4672,10 +4804,18 @@ impl Shared {
             .map(|p| p.device_by_id.as_str())
             .filter(|b| !b.is_empty())
             .collect();
+        // #186：override 指向另一 target 宣告的 by_id → 過期（第一段迴圈刪除並改用自己的宣告值）；此處回傳清理後的 override。
+        let live_override = |sid: &str, p: &SessionProfile| -> Option<String> {
+            snap.bindings
+                .get(sid)
+                .filter(|o| !(**o != p.device_by_id && declared.contains(o.as_str())))
+                .cloned()
+        };
+        let migration = self.migrate_released_rows(profiles, &unmaterialized, &live_override);
         let now = self.now_iso();
         let mut inner = lock(&self.inner);
         for p in profiles {
-            let sid = format!("{}:{}", p.template.profile_name, p.com);
+            let sid = target_sid(p);
             let mut override_by = snap.bindings.get(&sid).cloned();
             if let Some(o) = &override_by {
                 // #186：override 指向另一 target 宣告的 by_id → 過期，刪除並改用自己的宣告值。
@@ -4687,6 +4827,17 @@ impl Shared {
                     override_by = None;
                 }
             }
+            if let Some(o) = &override_by {
+                // BC-34 Y7：override 與真實宣告不同時無法區分 0.5.2 以前的占用與手動 session bind，沿用並提示還原方式。
+                if *o != p.device_by_id && is_real_device_declaration(&p.device_by_id, &self.device_dirs)
+                {
+                    self.warn(format!(
+                        "YAML target {com}（session={sid}）宣告 {declared}，state.json 的 binding override 是 {o}：可能是 0.5.2 以前別的裝置占用了這個 COM，也可能是手動 session bind，兩者無法區分，沿用 override；要改回 YAML 宣告，執行 serialwrap session bind --selector {com} --device-by-id {declared}",
+                        com = p.com,
+                        declared = p.device_by_id,
+                    ));
+                }
+            }
             let by_id = override_by.unwrap_or_else(|| p.device_by_id.clone());
             if by_id.is_empty() {
                 continue;
@@ -4694,7 +4845,9 @@ impl Shared {
             let mut profile = p.clone();
             profile.device_by_id = by_id;
             if !inner.sessions.contains_key(&sid) {
-                let released = unmaterialized.get(&sid);
+                let released = unmaterialized
+                    .get(&sid)
+                    .or_else(|| migration.adopted.get(&sid));
                 self.create_session_locked(
                     &mut inner,
                     profile.clone(),
@@ -4718,7 +4871,7 @@ impl Shared {
             });
         }
         for (sid, row) in &unmaterialized {
-            if inner.sessions.contains_key(sid) {
+            if inner.sessions.contains_key(sid) || migration.retired.contains(sid) {
                 continue;
             }
             let Some(by_id) = row.by_id_str().map(str::to_string) else {
@@ -7234,6 +7387,7 @@ impl SessionManager {
             env,
             fs,
             warn,
+            device_dirs,
         } = deps;
         let mut loaded = loaded;
         let mut aliases = AliasRegistry::load(std::mem::take(&mut loaded.aliases));
@@ -7255,6 +7409,13 @@ impl SessionManager {
         // 送達者的凍結狀態取自正式的交接 admission 邊界（命令登錄表的 gate；`Service::handoff_stop` 與 session actor 的
         // 交接延後共用同一物件），正式交接凍結即暫停送達、凍結區間不計入 30 s 總時限（設計 §3.1.7、C4）。
         let admission = registry.admission_gate();
+        // BC-34：同 sid 以第一個 target 為準（與 `bootstrap_sessions` 建立 session 的順序相同）。
+        let mut yaml_declared: HashMap<String, String> = HashMap::new();
+        for p in &load.profiles {
+            yaml_declared
+                .entry(target_sid(p))
+                .or_insert_with(|| p.device_by_id.clone());
+        }
         let shared = Arc::new(Shared {
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
@@ -7276,6 +7437,8 @@ impl SessionManager {
             epochs: EpochAllocator::new(),
             templates: load.templates.clone(),
             max_sessions,
+            device_dirs,
+            yaml_declared,
             inner: Mutex::new(Inner::new(unconfirmed_closes.clone(), admission)),
             cv: Condvar::new(),
             note_tx: note_tx.clone(),

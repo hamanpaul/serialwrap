@@ -912,6 +912,10 @@ impl FlashRig {
             env: Arc::new(FakeEnv::default()),
             fs,
             warn: Arc::new(move |msg: String| lock(&sink).push(msg)),
+            device_dirs: sw_core::device_declaration::DeviceDirs {
+                by_id_dir: "/s/by-id".to_string(),
+                by_path_dir: "/s/by-path".to_string(),
+            },
         });
         let shutdown = EndpointShutdown::new(Arc::new(NoopWaker));
         let coord = FlashCoordinator::new(

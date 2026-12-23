@@ -3,12 +3,14 @@
 //! 測試台的 by-id／by-path 目錄為 `/s/by-id`、`/s/by-path`，所以 `/s/by-id/usb-*` 是真實裝置宣告；
 //! `placeholder` 是佔位值。每列的情況與規則見各測試的說明。
 #![cfg(feature = "test-fakes")]
+mod common;
 mod support;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::repo_path;
 use support::*;
 use sw_core::session_core::SessionRequest;
 use sw_core::state_store::{LoadedState, ReleasedRow};
@@ -16,7 +18,7 @@ use sw_pal::device_source::windows_model::{RegistryView, SERIALCOMM_KEY};
 use sw_pal::device_source::WindowsDeviceSource;
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::traits::{DeviceInfo, DeviceSource, PalResult};
-use sw_proto::pyjson::{PyDict, PyInt, PyValue};
+use sw_proto::pyjson::{loads, PyDict, PyInt, PyValue};
 
 const A: &str = "/s/by-id/usb-A";
 const B: &str = "/s/by-id/usb-B";
@@ -42,6 +44,12 @@ fn yaml_placeholder() -> String {
 fn plug_shell(m: &ManagerRig, by_id: &str, real: &str) {
     let dev = m.add_device_at(by_id, real);
     install_shell_replies(&dev);
+}
+
+/// 讓裝置每收到一個空行都回 shell prompt（`install_shell_replies` 的 prompt 應答是一次性的；重新插入或動態偵測
+/// 用掉之後，登入要靠這個常駐應答才能到 READY）。
+fn keep_prompt(dev: &sw_pal::fakes::serial::FakeDevice) {
+    dev.on_tx_match("^$", Box::new(|_: &[u8]| b"\r\nroot@t:/# ".to_vec()));
 }
 
 /// 只保留 `keep` 中的 by_id，送出 `update_devices`（拔除其他裝置）。
@@ -151,16 +159,17 @@ fn custom_alias_row(sid: &str) -> PyDict {
 
 /// Y1：插入的裝置已有 session → 回原 session（不變）。
 ///
-/// 測試台的 shell 應答是一次性的，重新插入後不會再回 prompt，所以只等 session 離開 DETACHED 並重新開埠。
+/// 測試台的 shell prompt 應答是一次性的，重新插入前改掛常駐應答，使重新登入能到 READY。
 #[test]
 fn i420_y1_known_device_returns_to_its_session() {
     let m = ManagerRig::single_target(&yaml_a()).ready();
     let opens = m.serial.open_attempts("/dev/ttyOLD");
     only(&m, &[]);
     m.wait_state("COM0", "DETACHED");
+    keep_prompt(&m.device("/dev/ttyOLD"));
     m.mgr.update_devices(&m.snapshot());
-    wait_until("COM0 重新開埠", || m.serial.open_attempts("/dev/ttyOLD") > opens);
-    wait_until("COM0 離開 DETACHED", || m.state_of("COM0").as_deref() != Some("DETACHED"));
+    m.wait_state("COM0", "READY");
+    assert!(m.serial.open_attempts("/dev/ttyOLD") > opens, "回原 session 要重新開埠");
     assert_eq!(s_of(&m.session("COM0"), "session_id").as_deref(), Some("t:COM0"));
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(A));
     assert_eq!(m.com_by_id().get(A).map(String::as_str), Some("COM0"));
@@ -277,9 +286,11 @@ fn i420_y3_by_path_declaration_is_not_taken() {
 fn i420_y4_unknown_board_picks_dynamic_slot_not_yaml_target() {
     let m = ManagerRig::single_target(&yaml_a()).ready();
     plug_shell(&m, D, "/dev/ttyD");
+    // 動態偵測會用掉一次性的 prompt 應答，登入靠常駐應答到 READY。
+    keep_prompt(&m.device("/dev/ttyD"));
     m.mgr.update_devices(&m.snapshot());
-    // 動態偵測會用掉一次性的 shell 應答，usb-D 的 session 不一定到 READY；取得 COM1 即可。
     assert_eq!(wait_com(&m, D), "COM1");
+    m.wait_state("COM1", "READY");
     only(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     m.wait_state("COM1", "DETACHED");
@@ -563,6 +574,88 @@ fn i420_y9_target_keeps_its_own_released_row() {
     assert_eq!(metas.len(), 1, "{metas:?}");
     assert_eq!(s_of(&metas[0], "action").as_deref(), Some("discarded"));
     assert_unique_coms(&m);
+}
+
+/// Y9 的 WAL META（moved 與 discarded 兩種）符合 `contracts/wal_meta_events.schema.json` 的 `released_row_migrated`
+/// 分支：外層紀錄（x-outer-record）、required、additionalProperties:false、event const、action enum 與各欄型別。
+#[test]
+fn i420_y9_migration_meta_matches_contract_schema() {
+    let text = std::fs::read_to_string(repo_path("contracts/wal_meta_events.schema.json"))
+        .expect("契約 wal_meta_events.schema.json 應存在");
+    let PyValue::Dict(schema) = loads(&text).expect("schema 應為合法 JSON") else {
+        panic!("schema 應為 object");
+    };
+    let Some(PyValue::List(entries)) = schema.get("oneOf") else {
+        panic!("oneOf 應為陣列");
+    };
+    let entry = entries
+        .iter()
+        .filter_map(|e| match e {
+            PyValue::Dict(d) => Some(d),
+            _ => None,
+        })
+        .find(|e| e.get("title").and_then(PyValue::as_str) == Some("released_row_migrated"))
+        .expect("schema 必須含 released_row_migrated 分支");
+    assert_eq!(entry.get("x-behavior-change").and_then(PyValue::as_str), Some("BC-34"));
+    let Some(PyValue::Dict(outer)) = entry.get("x-outer-record") else {
+        panic!("分支應有 x-outer-record");
+    };
+    let Some(PyValue::Dict(props)) = entry.get("properties") else {
+        panic!("分支應有 properties");
+    };
+    let Some(PyValue::List(required)) = entry.get("required") else {
+        panic!("分支應有 required");
+    };
+    assert_eq!(entry.get("additionalProperties"), Some(&PyValue::Bool(false)));
+
+    let mut own = renamed_loaded();
+    own.released.insert(NEW_SID.into(), released_row(X, "own"));
+    for (loaded, action) in [(renamed_loaded(), "moved"), (own, "discarded")] {
+        let m = renamed_rig(RENAMED_YAML, loaded);
+        let rows: Vec<PyDict> = m
+            .wal_rows()
+            .into_iter()
+            .filter(|row| match row.get("meta") {
+                Some(PyValue::Dict(meta)) => {
+                    s_of(meta, "event").as_deref() == Some("released_row_migrated")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "{action}：{rows:?}");
+        let row = &rows[0];
+        for key in ["dir", "source", "payload_b64"] {
+            assert_eq!(row.get(key), outer.get(key), "{action}：外層 {key}");
+        }
+        for key in ["cmd_id", "len", "loss_flag"] {
+            assert_eq!(row.get(key), outer.get(key), "{action}：外層 {key}");
+        }
+        assert_eq!(s_of(row, "com").as_deref(), Some("COM2"), "{action}：外層 com 為接手 target 的 com");
+        let Some(PyValue::Dict(meta)) = row.get("meta") else {
+            panic!("META 紀錄應有 meta");
+        };
+        for key in required.iter().filter_map(PyValue::as_str) {
+            assert!(meta.get(key).is_some(), "{action}：缺 required 鍵 {key}：{meta:?}");
+        }
+        for (key, value) in meta.0.iter() {
+            let Some(PyValue::Dict(prop)) = props.get(key) else {
+                panic!("{action}：額外鍵 {key} 違反 additionalProperties:false：{meta:?}");
+            };
+            if let Some(constant) = prop.get("const") {
+                assert_eq!(value, constant, "{action}：{key} 應為 const");
+            }
+            if let Some(PyValue::List(allowed)) = prop.get("enum") {
+                assert!(allowed.contains(value), "{action}：{key}={value:?} 不在 enum {allowed:?}");
+            }
+            if prop.get("type").and_then(PyValue::as_str) == Some("string") {
+                let PyValue::Str(s) = value else {
+                    panic!("{action}：{key}={value:?} 應為字串");
+                };
+                assert!(!s.is_empty(), "{action}：{key} 不得為空字串");
+            }
+        }
+        assert_eq!(s_of(meta, "action").as_deref(), Some(action));
+    }
 }
 
 /// Y9 搬移條件：target 的 override 指到別的裝置 → 不搬移，照 Y10 由舊列重建，並記 Y7 的 WARNING。

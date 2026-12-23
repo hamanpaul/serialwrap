@@ -477,7 +477,8 @@ dynamic 自動偵測 session 的 COM 編號**依裝置 by-id 字典序確定性�
 - daemon startup 在 spawn 並發 attach threads 之前（`SerialwrapService.start()` 於 `update_devices` / `bootstrap_attach` 之前呼叫 `prepare_dynamic_rank`），對「當下在線的 dynamic 裝置」一次排序配好 COM rank，因此 restart 後 COM↔板對應穩定不變。
 - rank 作用域**只限 dynamic**：explicit YAML `targets`、`session.bind` / `_binding_overrides`、RELEASED 裝置排除在 pool 外，COM 由其權威來源決定。
 - startup 預配（`_pending_com`）的 lifecycle：對應裝置離線時，`update_devices` 會 prune 其 pending，COM 號隨即可被回收（`_next_dynamic_com` 純掃描最低空號）。
-- runtime hotplug：不同 by-id 繼承空出的 DETACHED 槽；同 by-id 重接拿回原槽；active session 的 COM 名在 daemon 存活期間不變。
+- runtime hotplug：不同 by-id 繼承空出的 DETACHED **動態** session 槽；同 by-id 重接拿回原槽；active session 的 COM 名在 daemon 存活期間不變。
+- **YAML target 不被占用（Rust 0.5.3 起，BC-34；issue 412、420）**：YAML `targets` 的 `device_by_id`（Windows 為 COM 名稱）是**真實裝置宣告**——位於 by-id／by-path 目錄之下（`SERIALWRAP_BY_ID_DIR`／`SERIALWRAP_BY_PATH_DIR`，預設 `/dev/serial/by-id`、`/dev/serial/by-path`）、以 `/dev/` 開頭，或形如 `COM<數字>`——時，該 target 離線也不會被別的裝置改綁：新裝置只繼承動態 session 的空槽，沒有就走動態偵測取下一個空 COM，已達 `max_sessions` 時忽略並警告；原板插回仍是 YAML 指定的 COM，YAML target 的帳密不會送到宣告以外的板子。判斷一律用 YAML 原始宣告值，不用 state.json override 的值。寫佔位值（例如 `placeholder`）的 target 照舊由第一塊插入的裝置自動綁定；之後該 target 有了 binding override（自動綁定或 `session bind` 寫入，兩者無法區分），離線時同樣不被占用。state.json 留下的 override 若與真實宣告不同，啟動時沿用並記一筆 WARNING，寫明 COM、宣告值、現值與還原命令 `serialwrap session bind --selector <COM> --device-by-id <宣告值>`。啟動時 state.json 若有舊 session id 的 RELEASED 列、其裝置正好由另一個 YAML target 宣告（例如 target 改了 profile 名稱），該列改歸現在的 target（維持 RELEASED，之後 `device attach` 用 YAML 的 profile），移除舊 id 的 released、binding 與自動 alias，並記 WARNING 與 WAL META `released_row_migrated`；target 已有自己的 RELEASED 列時保留目標的、丟棄舊列；target 的 override 指到別的裝置，或同一裝置被兩個 target 宣告時不搬移。已知限制：裝置掃描先掃 by-id、以實體路徑去重，同時有 by-id 與 by-path 連結的板子只以 by-id 路徑出現，宣告其 by-path 或 `/dev/` 路徑的 target 比對不到它（0.5.2 以前靠改綁碰巧接上），該板改走動態偵測；需等下方 by-path tiebreak TODO 接上 by-path 資料來源。Python 0.4.x 不變。
 
 **by-path tiebreak（TODO）**：`device_sort_key` 已接受 by-path 參數作為同 by-id（如同款 CH340）的次序 tiebreak，但 end-to-end 完整支援為 **TODO**——需 `DeviceInfo.by_path` 欄位接上資料來源，在此之前 `_by_path_for` 一律回 None、rank 僅依 by-id。
 
@@ -1002,7 +1003,7 @@ targets:
 
 **觸發條件**：
 - 裝置的 `by_id` 路徑不在任何已建立 session 的 `device_by_id` 中
-- 也沒有 DETACHED session 可重新綁定
+- 也沒有 DETACHED session 可重新綁定（Rust 0.5.3 起只計動態 session 與從未綁定過的佔位 YAML target；真實裝置宣告的 YAML target、已有 binding override 的 YAML target 離線時不被占用，見 §8.4，BC-34）
 - `templates` 列表非空（由 `load_profiles()` 從 YAML `profiles` 區段載入）
 - 現有 session 總數未達 `max_sessions`
 

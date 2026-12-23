@@ -3121,6 +3121,11 @@ fn assemble_manager(
                 .unwrap_or_else(|e| e.into_inner())
                 .push(msg)
         }),
+        // 測試台的裝置 by-id／by-path 目錄（BC-34 真實裝置宣告的判斷依據）。
+        device_dirs: sw_core::device_declaration::DeviceDirs {
+            by_id_dir: "/s/by-id".to_string(),
+            by_path_dir: "/s/by-path".to_string(),
+        },
     };
     let manager = SessionManager::new(deps);
     manager.set_line_quiet_override_for_test(Some(0));
