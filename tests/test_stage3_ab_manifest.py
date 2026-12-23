@@ -4484,7 +4484,7 @@ def test_linux_hardware_rules_cannot_be_sidestepped(tmp_path, case):
     _rejects(path, mutate, case)
 
 
-# ---------------------------------------------------------------- L3 不變量涵蓋核對與長跑案例（T6-2 L2／L3 接線設計 §3.4 D-5）
+# ---------------------------------------------------------------- L3 不變量涵蓋核對與長跑案例（編排者裁決 2026-12-23；T6-2 L2／L3 接線設計 §2.2）
 #
 # 裁決：判斷「本層是否有案例引用某不變量」時，只有 L3 的 `family == "longrun"` 且不在本次必要集合內的案例不計入。
 # 其他案例、其他層與「已選案例是否涵蓋」的判斷都不變。以下以替身案例目錄（只放本測試要的列）逐列驗證，
@@ -4620,6 +4620,37 @@ def test_l3_only_exact_longrun_family_string_is_excluded(tmp_path, family):
 
     assert f"invariant not covered: {_LONGRUN_NOTE_INVARIANT}" in _coverage(manifest, tmp_path)
     assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_l3_two_longrun_cases_one_required_but_unselected_still_violates(tmp_path):
+    """同一不變量被兩個長跑案引用：其中一個在必要集合內但沒被選到 → 仍計入引用，照舊違規；略過清單為空。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-required", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("lr-excluded", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case", "lr-required"],
+    )
+
+    violations = _coverage(manifest, tmp_path)
+
+    assert "required case missing: lr-required" in violations
+    assert f"invariant not covered: {_LONGRUN_NOTE_INVARIANT}" in violations
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_l3_two_excluded_longrun_cases_list_the_invariant_once(tmp_path):
+    """同一不變量被兩個都不在必要集合內的長跑案引用：沒有違規，略過清單只列一次。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-one", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("lr-two", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT, "no_auto_resend"]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == [_LONGRUN_NOTE_INVARIANT, "no_auto_resend"]
 
 
 def test_l3_longrun_row_without_family_key_still_counts(tmp_path):

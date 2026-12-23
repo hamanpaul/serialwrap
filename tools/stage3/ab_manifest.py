@@ -1760,7 +1760,7 @@ def verify_case_coverage(
     不符合 layer 或 platform 的已選案例。destructive 授權則依 plan 欄位表檢查
     case_ids 中所有能在案例目錄找到且標為 destructive 的案例，不受 layer／platform 篩選。
 
-    L3 另有一條放寬（編排者裁決，T6-2 L2／L3 接線設計 §3.4 D-5）：判斷「本層是否有案例引用某不變量」時，
+    L3 另有一條放寬（編排者裁決 2026-12-23，T6-2 L2／L3 接線設計 §2.2 的 L3 不變量涵蓋核對）：判斷「本層是否有案例引用某不變量」時，
     `family` 恰為 ``"longrun"`` 且不在本次必要集合內的案例不計入——長跑不在 Stage 3 出口集合內，
     不能因它而要求其他案例涵蓋該不變量。其餘判斷不變。被略過的不變量由
     :func:`excluded_longrun_invariants` 取得，呼叫端必須把它寫進報告 notes，不得無聲略過。
