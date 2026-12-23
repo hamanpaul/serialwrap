@@ -21,6 +21,8 @@ EXPECTED = {
     "target/debug/deps/sw_core-aa": ["mod_a::one", "mod_a::two", "slow::ignored_case"],
     "target/debug/deps/wal-bb": ["rotates", "panics"],
     "target/debug/deps/empty-cc": [],
+    "doc:sw_core": [f"crates/sw-core/src/lib.rs - parse (line {n})" for n in (12, 20, 31)],
+    "doc:sw_proto": [],
 }
 # 真實輸出的形狀：cargo 的 Running 行帶 ANSI 色碼、should panic 註記、ignored 附理由、doc-tests、與測試無關的雜訊。
 LOG = """\
@@ -51,6 +53,15 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
    Doc-tests sw_core
 
+running 3 tests
+test crates/sw-core/src/lib.rs - parse (line 31) - compile fail ... ok
+test crates/sw-core/src/lib.rs - parse (line 20) - compile ... ok
+test crates/sw-core/src/lib.rs - parse (line 12) ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+   Doc-tests sw_proto
+
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -61,7 +72,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 def test_complete_output_is_accepted():
     problems, checked = cc.verify(cc.parse_log(LOG), EXPECTED)
     assert problems == []
-    assert checked == 5
+    assert checked == 8
 
 
 WAL = LOG[LOG.index("     Running tests/wal.rs"):LOG.index("     Running tests/empty.rs")]
@@ -76,6 +87,8 @@ MUTATIONS = {
     "binary-twice": lambda: LOG.replace(WAL, WAL + WAL),
     "binary-unexpected": lambda: LOG.replace(WAL, WAL + WAL.replace("wal-bb", "wal-old")),
     "binary-died": lambda: LOG.replace(WAL, WAL[:WAL.index("test result:")]),
+    "doctest-renamed": lambda: LOG.replace("parse (line 12) ... ok", "parse (line 99) ... ok"),
+    "doctests-missing": lambda: LOG[:LOG.index("   Doc-tests sw_core")],
     "empty-log": lambda: "",
 }
 
@@ -101,7 +114,7 @@ def test_expected_set_comes_from_cargo_and_each_binary(tmp_path, monkeypatch):
     listing = "a::one: test\na: b: test\nbench_x: benchmark\n\n2 tests, 1 benchmark\n"
     argv_log = tmp_path / "argv.txt"
 
-    def fake_run(argv, cwd):
+    def fake_run(argv, cwd, *, merge_stderr=False):
         if argv[0] == "cargo":
             argv_log.write_text(json.dumps(argv), encoding="utf-8")
             rows = [
@@ -117,6 +130,13 @@ def test_expected_set_comes_from_cargo_and_each_binary(tmp_path, monkeypatch):
     monkeypatch.setattr(cc, "_run", fake_run)
     assert cc.expected_tests(["--workspace", "--all-features"], repo) == {"target/x-1": ["a::one", "a: b"]}
     assert json.loads(argv_log.read_text(encoding="utf-8")) == ["cargo", "test", "--no-run", "--message-format=json", "--workspace", "--all-features"]
+
+    def fake_doc_run(argv, cwd, *, merge_stderr=False):
+        assert argv == ["cargo", "test", "--doc", "--workspace", "--", "--list", "--format", "terse"] and merge_stderr
+        return "\x1b[1m\x1b[92m   Doc-tests\x1b[0m sw_core\nsrc/lib.rs - a::b (line 3): test\n   Doc-tests sw_proto\n"
+
+    monkeypatch.setattr(cc, "_run", fake_doc_run)
+    assert cc.expected_doctests(["--workspace"], repo) == {"doc:sw_core": ["src/lib.rs - a::b (line 3)"], "doc:sw_proto": []}
     monkeypatch.undo()
     with pytest.raises(cc.CoverageError):
         cc._run([sys.executable, "-c", "raise SystemExit(3)"], tmp_path)

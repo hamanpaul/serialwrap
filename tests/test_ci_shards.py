@@ -611,7 +611,7 @@ def test_merge_rejects_missing_shard_files(tmp_path):
 
 @pytest.mark.memory_only
 def test_weights_are_regenerated_from_shard_reports(tmp_path):
-    """多次執行取平均；其他環境的權重不動；只有大檔記到函式層級；新測試只平均有出現的那幾次。"""
+    """多次執行逐檔取最慢的一次；其他環境的權重不動；只有大檔記到函式層級；只在部分執行出現的新測試照樣計入。"""
     def run(name: str, big: float, extra: list[str]) -> Path:
         docs = _shard_docs(suite=SUITE + extra)
         for doc in docs:
@@ -625,10 +625,10 @@ def test_weights_are_regenerated_from_shard_reports(tmp_path):
         "windows": {"source": "keep", "default_test_s": 3.0, "files": {"tests/x.py": 1.0}, "units": {}}}}), encoding="utf-8")
     st.update_weights(out, "linux", [st.load_shard_inputs(first), st.load_shard_inputs(second)], source="測試", unit_detail_s=300.0)
     weights = st.load_weights(out, "linux")
-    assert weights.files["tests/test_f03.py"] == pytest.approx(480.0)
+    assert weights.files["tests/test_f03.py"] == pytest.approx(560.0)
     assert weights.files["tests/test_f00.py"] == pytest.approx(2.0)
     assert weights.files["tests/test_new.py"] == pytest.approx(0.5)
-    assert weights.units == {f"tests/test_f03.py::test_{i}": 120.0 for i in range(4)}
+    assert weights.units == {f"tests/test_f03.py::test_{i}": 140.0 for i in range(4)}
     assert st.load_weights(out, "windows").files == {"tests/x.py": 1.0}
 
 
