@@ -26,6 +26,9 @@ from tools.stage3 import ab_runner
 from tools.stage3.proc import CmdResult
 from tools.stage3.reason_codes import HarnessError
 
+# tmux 只當 argv 字串與替身比對；tmux 伺服器以自建的 Unix socket 監聽器代替，從不啟動 tmux。
+RESOURCE_AUDIT_WAIVERS = {"interactive_desktop": "只把 tmux 當 argv 字串與替身比對；伺服器以自建的 Unix socket 代替，從不啟動 tmux"}
+
 TAG = "0123456789abcdef"
 OTHER = "fedcba9876543210"
 
