@@ -344,10 +344,6 @@ def _assert_rust_linux_split(doc: dict[str, Any]) -> None:
         assert job["if"] == "github.event_name != 'schedule'", (name, job["if"])
         # 驗證 Windows target linker 注入
         assert job["env"] == {"CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER": "x86_64-w64-mingw32-gcc"}, (name, job["env"])
-        assert job["concurrency"]["cancel-in-progress"] is True
-    # matrix 各批共用一個 concurrency group 會互相取消。
-    assert "${{ matrix.shard }}" in blackbox["concurrency"]["group"], blackbox["concurrency"]
-    assert cargo["concurrency"]["group"] != blackbox["concurrency"]["group"]
 
     _assert_ordered_commands(cargo, RUST_LINUX_CARGO_COMMANDS, "rust-linux-cargo")
     _assert_ordered_commands(blackbox, RUST_LINUX_BLACKBOX_COMMANDS, "rust-linux-blackbox")
@@ -432,9 +428,8 @@ def _lmut_fail_fast(doc):
     doc["jobs"]["rust-linux-blackbox"]["strategy"]["fail-fast"] = True
 
 
-def _lmut_shards_cancel_each_other(doc):
-    concurrency = doc["jobs"]["rust-linux-blackbox"]["concurrency"]
-    concurrency["group"] = concurrency["group"].replace("${{ matrix.shard }}-", "")
+def _lmut_summary_joins_concurrency(doc):
+    doc["jobs"]["rust-linux"]["concurrency"] = copy.deepcopy(doc["jobs"]["rust-linux-cargo"]["concurrency"])
 
 
 def _lmut_cargo_pipefail_dropped(doc):
@@ -468,7 +463,7 @@ def _lmut_continue_on_error(doc):
     "mutation",
     [
         _lmut_summary_not_always, _lmut_summary_drops_cargo_job, _lmut_cargo_result_ignored, _lmut_blackbox_result_ignored,
-        _lmut_matrix_and_count_differ, _lmut_fail_fast, _lmut_shards_cancel_each_other, _lmut_cargo_pipefail_dropped,
+        _lmut_matrix_and_count_differ, _lmut_fail_fast, _lmut_summary_joins_concurrency, _lmut_cargo_pipefail_dropped,
         _lmut_cargo_selection_narrowed, _lmut_cargo_coverage_removed, _lmut_blackbox_selection_narrowed,
         _lmut_blackbox_step_skipped_after_failure, _lmut_continue_on_error,
     ],
@@ -622,9 +617,10 @@ def _assert_tests_pytest_split(doc: dict[str, Any]) -> None:
 
     # 1／6. job 層：鍵集合、needs、if、runner；沒有 continue-on-error。
     for name, job, keys in (
-        ("pytest-shard", shard, {"if", "runs-on", "timeout-minutes", "strategy", "steps"}),
+        # concurrency 的規則（只在 pull_request 取消同一 PR 的舊執行）由 tests/test_ci_concurrency.py 鎖住。
+        ("pytest-shard", shard, {"if", "runs-on", "concurrency", "timeout-minutes", "strategy", "steps"}),
         ("pytest", summary, {"if", "needs", "runs-on", "steps"}),
-        ("pytest-re2", re2, {"if", "runs-on", "timeout-minutes", "steps"}),
+        ("pytest-re2", re2, {"if", "runs-on", "concurrency", "timeout-minutes", "steps"}),
     ):
         assert set(job) == keys, f"{name} 的 job 層只允許 {sorted(keys)}：{sorted(job)}"
         assert job["runs-on"] == "ubuntu-24.04", (name, job["runs-on"])
@@ -690,7 +686,7 @@ def _assert_windows_pytest_split(doc: dict[str, Any]) -> None:
     """pytest-windows-shard → pytest-windows：分批、匯總與合併 artifact 的結構不變式。"""
     jobs = doc.get("jobs", {})
     shard, summary = jobs["pytest-windows-shard"], jobs["pytest-windows"]
-    assert set(shard) == {"if", "runs-on", "timeout-minutes", "strategy", "env", "steps"}, sorted(shard)
+    assert set(shard) == {"if", "runs-on", "concurrency", "timeout-minutes", "strategy", "env", "steps"}, sorted(shard)
     assert set(summary) == {"if", "needs", "runs-on", "steps"}, sorted(summary)
     assert shard["if"] == NOT_LABELED and shard["runs-on"] == "windows-latest"
     assert summary["if"] == f"${{{{ always() && {NOT_LABELED} }}}}" and summary["needs"] == ["pytest-windows-shard"]
