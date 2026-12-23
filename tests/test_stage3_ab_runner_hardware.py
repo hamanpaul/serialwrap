@@ -1485,3 +1485,55 @@ def test_listener_checks_use_the_declared_side(make_rig) -> None:
         assert call["manifest"] == side.manifest_doc and call["bundle_root"] == str(side.bundle_dir)
         assert call["manifest"]["components"]["daemon"]["implementation"] == (
             "python" if call["side"] == "A" else "rust")
+
+
+# ---------------------------------------------------------------- V7：L3 涵蓋核對略過的不變量寫進報告 notes
+
+
+def _coverage_skip_notes(report: dict[str, Any]) -> list[str]:
+    """頂層 notes 中與長跑案涵蓋略過有關的項目（含算不出清單時的說明）。"""
+    return [note for note in report["notes"] if "excluded longrun" in note or "longrun coverage" in note]
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("layer", ["l2", "l3"], ids=["l2", "l3"])
+def test_report_notes_name_invariants_skipped_for_excluded_longrun_cases(make_rig, layer: str) -> None:
+    """V7（編排者裁決 2026-12-23）：正式必要集合的 L3 報告恰有一則略過說明；L2 沒有長跑案，沒有這類 note。"""
+    rig = make_rig(layer=layer)
+    report = rig.run_report()
+
+    _verdict(report, "PASS")
+    expected = ["invariant only referenced by excluded longrun cases: zero_tx_on_reject"] if layer == "l3" else []
+    assert _coverage_skip_notes(report) == expected, report["notes"]
+
+
+@pytest.mark.memory_only
+def test_l15_report_notes_have_no_longrun_coverage_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """V7：L1.5 的報告沒有這類 note（事件接點序列仍與接線前逐筆相同）。"""
+    short = Path(tempfile.mkdtemp(prefix="l15n-", dir=os.environ.get("TMPDIR") or "/tmp"))
+    monkeypatch.setattr(dut_state, "_SHORT_TMP", short)
+    monkeypatch.setattr(dut_state, "tempfile", fh.ShortRunDirs(short))
+    monkeypatch.setattr(ab_runner, "_harness_identity",
+                        lambda: ab_runner.HarnessIdentity(platform="posix", euid=1000, cap_eff=0))
+    monkeypatch.setattr(release_check, "boot_ticks_now", lambda: 123456)
+    try:
+        root = tmp_path / "base"
+        assert _l15_points(root) == _L15_POINTS
+        report = json.loads((root / "out" / "ab-report.json").read_text(encoding="utf-8"))
+        assert _coverage_skip_notes(report) == [], report["notes"]
+    finally:
+        shutil.rmtree(short, ignore_errors=True)
+
+
+@pytest.mark.memory_only
+def test_report_notes_say_when_the_skip_list_could_not_be_computed(make_rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """不得無聲略過：略過清單算不出來時，L3 報告明說，且不因此改變判定（違規仍由凍結核對回報）。"""
+    def broken(*args: Any, **kwargs: Any) -> list[str]:
+        raise OSError("synthetic")
+
+    monkeypatch.setattr(ab_manifest, "excluded_longrun_invariants", broken)
+    rig = make_rig(layer="l3")
+    report = rig.run_report()
+
+    _verdict(report, "PASS")
+    assert _coverage_skip_notes(report) == ["longrun coverage skip list unavailable"], report["notes"]

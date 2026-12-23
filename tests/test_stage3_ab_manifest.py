@@ -4753,3 +4753,30 @@ def test_v6_formal_l3_linux_required_set_passes_and_skips_exactly_zero_tx_on_rej
 
     assert _coverage(manifest, tmp_path) == []
     assert _skipped_invariants(manifest, tmp_path) == ["zero_tx_on_reject"]
+
+
+def test_load_manifest_freezes_the_longrun_coverage_skips_for_l3_only(tmp_path):
+    """V7 的資料來源：L3 載入時把略過清單凍結在 manifest 上；L1.5、L2 恆為空。"""
+    rows = [_catalog_row("lr-case", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+            _catalog_row("plain-case")]
+    manifest = _substitute_catalog(tmp_path / "l3", rows, selected=["plain-case"], required=["plain-case"])
+
+    assert manifest.longrun_coverage_skips == (_LONGRUN_NOTE_INVARIANT,)
+    for layer in ("l1.5", "l2"):
+        other = _substitute_catalog(
+            tmp_path / layer,
+            [_catalog_row("lr-case", family="longrun", layer=layer.upper(), invariants=[_LONGRUN_NOTE_INVARIANT]),
+             _catalog_row("plain-case", layer=layer.upper())],
+            selected=["plain-case"], required=["plain-case"], layer=layer, stage="2.1",
+        )
+        assert other.longrun_coverage_skips == (), layer
+
+
+def test_load_manifest_stays_loadable_when_the_skip_list_cannot_be_computed(tmp_path):
+    """案例目錄壞掉仍由 verify_frozen 回報：載入不得因算不出略過清單而新增失敗，欄位記為 None。"""
+    path = fakes.write_ab_manifest(tmp_path, platform="linux", layer="l3", stage="2.4")
+    (tmp_path / "tests" / "acceptance" / "cases.yaml").write_text(": not a mapping\n", encoding="utf-8")
+
+    manifest = _load(path)
+
+    assert manifest.longrun_coverage_skips is None
