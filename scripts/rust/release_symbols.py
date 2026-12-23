@@ -6,11 +6,14 @@
 
 - Linux（``gnu-build-id``）：剝除後的執行檔與 ``.debug`` 必須帶同一個非空 GNU build-id，且等於 ``SYMBOLS.json``
   記錄的值；``.debug`` 由 ``objcopy --only-keep-debug`` 產生，執行檔另以 ``--add-gnu-debuglink`` 指向它。
-- Windows（``sha256``）：MinGW 連結的 PE 沒有 build-id，改以 ``SYMBOLS.json`` 記錄剝除後執行檔與 ``.debug``
-  的 SHA-256 配對。
+- Windows（``sha256``）：MinGW 連結的 PE 沒有 build-id，``SYMBOLS.json`` 記錄剝除後執行檔與 ``.debug`` 的
+  SHA-256。``SYMBOLS.json`` 是依當下檔案寫出的，本身不能證明兩者來自同一次建置（錯配後重新產生一樣會相符），
+  所以內在配對改由執行檔的 ``.gnu_debuglink`` 負責：剝除時以 ``objcopy --add-gnu-debuglink`` 寫入 ``.debug`` 的
+  檔名與 CRC32（gdb 找符號檔用的同一機制），驗證時要求檔名等於 ``debug_file``、CRC32 等於 ``.debug`` 的實際值。
 
 兩個平台都另外核對：``SYMBOLS.json`` 的版本與平台、列出的執行檔恰為版本根 ``bin/`` 的全部檔案、每個雜湊相符、
-符號目錄只含 ``SYMBOLS.json`` 與列出的 ``.debug``、執行檔沒有除錯區段或符號表殘留、``.debug`` 確實含除錯區段。
+執行檔與 ``.debug`` 都是該平台的格式（Linux ELF、Windows PE）、符號目錄只含 ``SYMBOLS.json`` 與列出的 ``.debug``、
+執行檔沒有除錯區段或符號表殘留、``.debug`` 確實含除錯區段。
 
 子命令（mkbundle 使用）::
 
@@ -24,6 +27,7 @@ import hashlib
 import json
 import struct
 import sys
+import zlib
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -33,6 +37,9 @@ DEBUG_SUFFIX = ".debug"
 # mkbundle 的輸出目錄所有權標記；不屬於符號資產內容，讀目錄與打包時一律略過。
 OWNER_MARKER = ".mkbundle-owner"
 PAIRING = {"linux": "gnu-build-id", "windows": "sha256"}
+# 各平台的執行檔與符號檔格式（`_format` 的回傳值）；跨平台的符號檔一律拒收。
+FORMAT = {"linux": "elf", "windows": "pe"}
+DEBUGLINK_SECTION = ".gnu_debuglink"
 _ENTRY_KEYS = {"binary", "binary_sha256", "build_id", "debug_file", "debug_sha256"}
 
 _SHT_NOTE = 7
@@ -107,8 +114,11 @@ def elf_build_id(data: bytes) -> str | None:
 # ---- PE／COFF ----
 
 
-def _pe_layout(data: bytes) -> tuple[list[str], int]:
-    """回傳 PE 的 section 名稱（長名稱經 COFF 字串表解析）與 COFF 符號數。"""
+def _pe_sections(data: bytes) -> tuple[list[tuple[str, int, int, int]], int]:
+    """回傳 PE 的 section（名稱、VirtualSize、SizeOfRawData、PointerToRawData）與 COFF 符號數。
+
+    長名稱（``/<offset>``）經 COFF 字串表解析；解析不了時名稱帶「無法解析的長名稱」，由 ``debug_residue`` 拒收。
+    """
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise SymbolError("不是 PE 檔案")
     pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
@@ -126,16 +136,53 @@ def _pe_layout(data: bytes) -> tuple[list[str], int]:
         if start + 4 <= len(data):
             size = struct.unpack_from("<I", data, start)[0]
             strings = data[start:start + max(size, 4)]
-    names = []
+    sections = []
     for index in range(count):
-        raw = data[table + index * 40:table + index * 40 + 8].rstrip(b"\0")
+        header = table + index * 40
+        raw = data[header:header + 8].rstrip(b"\0")
+        virtual_size, _address, raw_size, raw_pointer = struct.unpack_from("<IIII", data, header + 8)
         name = raw.decode("ascii", "replace")
         if name.startswith("/") and name[1:].isdigit():
             offset = int(name[1:])
             end = strings.find(b"\0", offset) if offset < len(strings) else -1
             name = strings[offset:end].decode("ascii", "replace") if offset >= 4 and end != -1 else f"{name}（無法解析的長名稱）"
-        names.append(name)
-    return names, symbol_count if symbol_pointer else 0
+        sections.append((name, virtual_size, raw_size, raw_pointer))
+    return sections, symbol_count if symbol_pointer else 0
+
+
+def _pe_layout(data: bytes) -> tuple[list[str], int]:
+    """回傳 PE 的 section 名稱（長名稱經 COFF 字串表解析）與 COFF 符號數。"""
+    sections, symbol_count = _pe_sections(data)
+    return [name for name, _virtual, _raw, _pointer in sections], symbol_count
+
+
+def pe_debuglink(data: bytes) -> tuple[str, int] | None:
+    """回傳 PE ``.gnu_debuglink`` 記錄的（符號檔名、CRC32）；沒有此區段時回傳 ``None``。
+
+    內容格式：檔名、NUL、補齊到 4 位元組邊界、CRC32（little-endian）。VirtualSize 是實際長度，
+    SizeOfRawData 是補齊到檔案對齊後的長度。
+    """
+    found = [section for section in _pe_sections(data)[0] if section[0] == DEBUGLINK_SECTION]
+    if not found:
+        return None
+    if len(found) > 1:
+        raise SymbolError(f"PE 有 {len(found)} 個 {DEBUGLINK_SECTION}")
+    _name, virtual_size, raw_size, raw_pointer = found[0]
+    size = virtual_size if 0 < virtual_size <= raw_size else raw_size
+    if raw_pointer + size > len(data):
+        raise SymbolError(f"PE {DEBUGLINK_SECTION} 超出檔案")
+    content = data[raw_pointer:raw_pointer + size]
+    end = content.find(b"\0")
+    if end <= 0:
+        raise SymbolError(f"PE {DEBUGLINK_SECTION} 沒有符號檔名")
+    crc_offset = (end + 1 + 3) & ~3
+    if crc_offset + 4 > len(content):
+        raise SymbolError(f"PE {DEBUGLINK_SECTION} 缺少 CRC32")
+    try:
+        debug_file = content[:end].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SymbolError(f"PE {DEBUGLINK_SECTION} 的符號檔名不是 UTF-8：{exc}") from exc
+    return debug_file, struct.unpack_from("<I", content, crc_offset)[0]
 
 
 def _format(data: bytes) -> str:
@@ -236,6 +283,9 @@ def verify_pairing(
             raise SymbolError(f"{entry['binary']} 的 SHA-256 與 {MANIFEST_NAME} 不符（執行檔與符號檔不是同一次建置）")
         if _sha256(debug) != entry["debug_sha256"]:
             raise SymbolError(f"{entry['debug_file']} 的 SHA-256 與 {MANIFEST_NAME} 不符")
+        for label, data in ((entry["binary"], binary), (entry["debug_file"], debug)):
+            if _format(data) != FORMAT[platform]:
+                raise SymbolError(f"{label} 不是 {platform} 的 {FORMAT[platform].upper()} 檔案")
         residue = debug_residue(binary)
         if residue:
             raise SymbolError(f"{entry['binary']} 未剝除乾淨：{residue}")
@@ -253,9 +303,20 @@ def verify_pairing(
                     f"{MANIFEST_NAME}={entry['build_id']}"
                 )
         else:
-            _format(debug)
             if entry["build_id"] is not None:
                 raise SymbolError(f"{MANIFEST_NAME} Windows 項目的 build_id 必須為 null（以 SHA-256 配對）")
+            # SYMBOLS.json 的雜湊是依當下檔案寫出的；同一次建置的證明來自剝除時寫進執行檔的 .gnu_debuglink。
+            link = pe_debuglink(binary)
+            if link is None:
+                raise SymbolError(f"{entry['binary']} 沒有 {DEBUGLINK_SECTION}（剝除後須以 objcopy --add-gnu-debuglink 指向符號檔）")
+            link_name, link_crc = link
+            if link_name != entry["debug_file"]:
+                raise SymbolError(f"{entry['binary']} 的 {DEBUGLINK_SECTION} 指向 {link_name!r}，預期 {entry['debug_file']!r}")
+            if link_crc != zlib.crc32(debug):
+                raise SymbolError(
+                    f"{entry['binary']} 的 {DEBUGLINK_SECTION} CRC32={link_crc:08x}，{entry['debug_file']} 實際為 "
+                    f"{zlib.crc32(debug):08x}（執行檔與符號檔不是同一次建置）"
+                )
         report.append({"binary": entry["binary"], "build_id": build_id, "debug_file": entry["debug_file"]})
     return {"platform": platform, "pairing": PAIRING[platform], "bundle_version": version, "files": report}
 

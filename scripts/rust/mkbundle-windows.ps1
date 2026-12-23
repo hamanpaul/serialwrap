@@ -13,8 +13,9 @@
   - 依賴以 win-bundle-requirements.txt 的 --require-hashes 安裝 wheel。
   - 正式發佈可選擇夾帶 com0com 元件；不含 test-fakes、不簽署。
   - 程式碼指紋比照 mkbundle.sh：cargo 期間改寫 crates\sw-cli\src\embedded_code_fingerprint.bin，結束或失敗都還原。
-  - 執行檔一律剝除符號（v053 S3，MinGW objcopy）：除錯資訊另存成 <SymbolsOut>\<名稱>.exe.debug 與 SYMBOLS.json
-    （PE 沒有 build-id，以 SHA-256 配對），不放進 bundle；Stage 2 的指紋取剝除後的 serialwrapd.exe。
+  - 執行檔一律剝除符號（v053 S3，MinGW objcopy）：除錯資訊另存成 <SymbolsOut>\<名稱>.exe.debug 與 SYMBOLS.json，
+    不放進 bundle；Stage 2 的指紋取剝除後的 serialwrapd.exe。PE 沒有 build-id：剝除後的執行檔以 .gnu_debuglink
+    記錄 .debug 的檔名與 CRC32（內在配對），SYMBOLS.json 另記兩者的 SHA-256。
 
 .PARAMETER Out
   輸出 bundle 根目錄（非空且無 .mkbundle-owner 者拒絕覆寫）。
@@ -22,7 +23,8 @@
   原始碼根目錄（預設為本腳本所在 repo）。
 .PARAMETER PrebuiltBinDir
   已編好的 serialwrap.exe／serialwrapd.exe 目錄（略過 cargo；必須已蓋章程式碼指紋，腳本會以 --version 核對）。
-  執行檔必須已剝除符號，並在同目錄附上同一次建置的 <名稱>.exe.debug（validate 與 SYMBOLS.json 會核對）。
+  執行檔必須已剝除符號，並以 objcopy --add-gnu-debuglink 指向同目錄、同一次建置的 <名稱>.exe.debug
+  （.gnu_debuglink 記錄檔名與 CRC32）；缺 .gnu_debuglink 或 CRC32 不符即拒收，不會依複製進來的檔案重新認證配對。
   僅供無法在本機編譯時使用；release workflow 不使用。
 .PARAMETER Com0comZip
   com0com 3.0.0.0 上游簽章 zip；提供時驗證來源雜湊並夾帶選用元件。
@@ -258,15 +260,19 @@ if (-not $PrebuiltBinDir) {
     if (-not $Objcopy) { Fail '找不到 MinGW objcopy（x86_64-w64-mingw32-objcopy 或 objcopy）；剝除並另存符號需要 binutils' }
 }
 
-# 剝除 $builtDir\<名稱> 的符號：除錯資訊另存成 $SymbolStage\<名稱>.debug，剝除後的執行檔寫到 $SymbolStage\<名稱>。
-# cargo 產物原地不動。PE 沒有 build-id，配對由 SYMBOLS.json 記錄的 SHA-256 負責。
+# 剝除 $builtDir\<名稱> 的符號：除錯資訊另存成 $SymbolStage\<名稱>.debug，剝除後的執行檔寫到 $SymbolStage\<名稱>
+# 並以 .gnu_debuglink 指回 .debug（檔名＋CRC32）。cargo 產物原地不動。PE 沒有 build-id，同一次建置由 .gnu_debuglink
+# 證明；SYMBOLS.json 的 SHA-256 是依當下檔案寫出的，不能單獨當作配對證明。
 # validate 只看得到剝除後的 bundle；剝除前先以共用檢查器掃 cargo 原檔（含符號表與除錯字串），測試鉤子檢查不因剝除而變弱。
 function Split-ReleaseSymbols([string]$Name) {
     $source = Join-Path $builtDir $Name
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { Fail "找不到 $source" }
     Invoke-Native $HostPython @('-I', '-B', (Join-Path $ScriptRoot 'check_test_hook_markers.py'), '--binary', $source) "測試鉤子檢查（剝除前）$Name" | Out-Host
     Invoke-Native $Objcopy @('--only-keep-debug', $source, (Join-Path $SymbolStage "$Name.debug")) "objcopy --only-keep-debug $Name" | Out-Host
-    Invoke-Native $Objcopy @('--strip-all', $source, (Join-Path $SymbolStage $Name)) "objcopy --strip-all $Name" | Out-Host
+    $stripped = Join-Path $SymbolStage "$Name.stripped"
+    Invoke-Native $Objcopy @('--strip-all', $source, $stripped) "objcopy --strip-all $Name" | Out-Host
+    Invoke-Native $Objcopy @("--add-gnu-debuglink=$(Join-Path $SymbolStage "$Name.debug")", $stripped, (Join-Path $SymbolStage $Name)) "objcopy --add-gnu-debuglink $Name" | Out-Host
+    Remove-Item -LiteralPath $stripped -Force
 }
 
 if (-not $PrebuiltBinDir) {
@@ -303,7 +309,8 @@ if (-not $PrebuiltBinDir) {
     if ($Stage -eq 1) { Split-ReleaseSymbols 'serialwrapd.exe' }
     if ($Com0comZip) { Split-ReleaseSymbols 'sw-com0com-helper.exe' }
 } else {
-    # 預編執行檔必須已剝除，並附同一次建置的 <名稱>.debug；validate 與 SYMBOLS.json 會核對殘留與雜湊。
+    # 預編執行檔必須已剝除並以 .gnu_debuglink 指向同一次建置的 <名稱>.debug；write-manifest 之後的驗證核對
+    # 殘留、格式與 .gnu_debuglink 的 CRC32，錯配在 validate／zip 之前就失敗。
     # 這條路徑拿不到剝除前的原檔，validate 的測試鉤子檢查只涵蓋剝除後的執行檔；呼叫端須自行對原檔跑 check_test_hook_markers.py。
     $builtDir = (Resolve-Path -LiteralPath $PrebuiltBinDir).Path
     foreach ($name in $releaseBinaries) {
@@ -333,6 +340,19 @@ if ($Com0comZip) {
     $Com0comHelper = Join-Path $VBin 'sw-com0com-helper.exe'
     Copy-Item -LiteralPath $helperSource -Destination $Com0comHelper -Force
 }
+
+# ---- 符號目錄：版本根 bin\ 每個執行檔的 .debug 與 SYMBOLS.json（v053 S3）----
+# 版本根 bin\ 至此已定案；配對在跑執行檔、validate 與 zip 之前核對，錯配（含 -PrebuiltBinDir 帶進來的）不會先產出 zip。
+foreach ($exe in Get-ChildItem -LiteralPath $VBin -File) {
+    $debug = Join-Path $SymbolStage "$($exe.Name).debug"
+    if (-not (Test-Path -LiteralPath $debug -PathType Leaf)) { Fail "缺少 $($exe.Name) 的符號檔" }
+    Copy-Item -LiteralPath $debug -Destination (Join-Path $SymbolsOut "$($exe.Name).debug") -Force
+}
+Remove-Item -LiteralPath $SymbolStage -Recurse -Force
+# write-manifest 寫出 SYMBOLS.json 後立即核對雜湊、格式、殘留、檔案集合與 .gnu_debuglink；配對方式固定為 sha256。
+$symbolArgs = @('-I', '-B', (Join-Path $ScriptRoot 'release_symbols.py'), 'write-manifest', '--platform', 'windows',
+    '--version', $Version, '--bin-dir', $VBin, '--symbols-dir', $SymbolsOut)
+Invoke-Native $HostPython $symbolArgs 'SYMBOLS.json' | Out-Host
 
 # 離開 manifest 的 CLI 仍須回報同一份指紋（複製到沒有 manifest 的目錄再問）。
 $verifyDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sw-fp-" + [Guid]::NewGuid().ToString('N'))
@@ -368,17 +388,6 @@ if ($ZipPath) {
     Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $Out, '--output', $ZipPath) 'zip' | Out-Host
 }
 
-# ---- 符號目錄：版本根 bin\ 每個執行檔的 .debug 與 SYMBOLS.json（v053 S3）----
-foreach ($exe in Get-ChildItem -LiteralPath $VBin -File) {
-    $debug = Join-Path $SymbolStage "$($exe.Name).debug"
-    if (-not (Test-Path -LiteralPath $debug -PathType Leaf)) { Fail "缺少 $($exe.Name) 的符號檔" }
-    Copy-Item -LiteralPath $debug -Destination (Join-Path $SymbolsOut "$($exe.Name).debug") -Force
-}
-Remove-Item -LiteralPath $SymbolStage -Recurse -Force
-# write-manifest 寫出 SYMBOLS.json 後立即核對雜湊、殘留與檔案集合；配對方式固定為 sha256。
-$symbolArgs = @('-I', '-B', (Join-Path $ScriptRoot 'release_symbols.py'), 'write-manifest', '--platform', 'windows',
-    '--version', $Version, '--bin-dir', $VBin, '--symbols-dir', $SymbolsOut)
-Invoke-Native $HostPython $symbolArgs 'SYMBOLS.json' | Out-Host
 if ($SymbolsZipPath) {
     Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $SymbolsOut, '--output', $SymbolsZipPath) 'symbols zip' | Out-Host
 }
