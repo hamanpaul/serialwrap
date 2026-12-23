@@ -4482,3 +4482,243 @@ def test_linux_hardware_rules_cannot_be_sidestepped(tmp_path, case):
         "tree_path_with_file_sha": tree_path_with_file_sha,
     }[case]
     _rejects(path, mutate, case)
+
+
+# ---------------------------------------------------------------- L3 不變量涵蓋核對與長跑案例（T6-2 L2／L3 接線設計 §3.4 D-5）
+#
+# 裁決：判斷「本層是否有案例引用某不變量」時，只有 L3 的 `family == "longrun"` 且不在本次必要集合內的案例不計入。
+# 其他案例、其他層與「已選案例是否涵蓋」的判斷都不變。以下以替身案例目錄（只放本測試要的列）逐列驗證，
+# 最後以正式 cases.yaml 對照 V6。
+
+_ALL_INVARIANTS = [
+    "zero_tx_on_reject", "no_forbidden_interleave", "no_stale_context_replay",
+    "no_reopen_before_handoff", "no_auto_resend", "insufficient_evidence_not_pass",
+]
+_LONGRUN_NOTE_INVARIANT = "zero_tx_on_reject"
+
+
+def _catalog_row(
+    case_id: str, *, family="F1", layer="L3", platforms=("linux", "windows"), invariants=(),
+) -> dict:
+    return {
+        "case_id": case_id, "family": family, "layer": layer, "platforms": list(platforms),
+        "invariants": list(invariants), "destructive": False,
+    }
+
+
+def _substitute_catalog(
+    tmp_path: Path, rows: list[dict], *, selected: list[str], required: list[str],
+    layer: str = "l3", stage: str = "2.4", platform: str = "linux",
+):
+    """以替身案例目錄與替身必要集合建立沿用舊式分母的 manifest（必要集合 = 鎖內該 set 的列）。"""
+    path = fakes.write_ab_manifest(tmp_path, platform=platform, layer=layer, stage=stage)
+    doc = _read_json(path)
+    cases_path = tmp_path / "tests" / "acceptance" / "cases.yaml"
+    cases_path.write_text(
+        yaml.safe_dump({"invariant_ids": list(_ALL_INVARIANTS), "cases": rows}, allow_unicode=True, sort_keys=False),
+        encoding="utf-8", newline="\n",
+    )
+    lock_path = tmp_path / "tests" / "acceptance" / "cases.lock.json"
+    lock = _read_json(lock_path)
+    lock["sets"][doc["required_case_set"]] = list(required)
+    _write_json(lock_path, lock)
+    doc["case_list"]["sha256"] = fakes.sha256_file(cases_path)
+    doc["case_lock"]["sha256"] = fakes.sha256_file(lock_path)
+    doc["case_ids"] = list(selected)
+    _write_json(path, doc)
+    return _load(path)
+
+
+def _skipped_invariants(manifest, repo_root: Path) -> list[str]:
+    return list(ab_manifest.excluded_longrun_invariants(
+        manifest, repo_root=repo_root, base_revision="t3-trusted-base",
+        source_reader=_trusted_source_reader(repo_root),
+    ))
+
+
+def test_v1_l3_invariant_only_referenced_by_unselected_longrun_case_is_skipped_and_reported(tmp_path):
+    """V1：只有未入選的長跑案引用該不變量 → 沒有違規；略過清單含該不變量。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == [_LONGRUN_NOTE_INVARIANT]
+
+
+def test_v2_l3_longrun_case_in_required_set_but_not_selected_still_violates(tmp_path):
+    """V2：長跑案在必要集合內但沒被選到 → 照舊違規（必要案例缺漏＋不變量沒有涵蓋）。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case", "lr-case"],
+    )
+
+    violations = _coverage(manifest, tmp_path)
+
+    assert "required case missing: lr-case" in violations
+    assert f"invariant not covered: {_LONGRUN_NOTE_INVARIANT}" in violations
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_v3_l3_non_longrun_reference_without_selected_cover_still_violates(tmp_path):
+    """V3：非長跑案引用、但沒有已選案例涵蓋 → 照舊違規；同時有長跑案引用也不改變結論。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("ref-case", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert f"invariant not covered: {_LONGRUN_NOTE_INVARIANT}" in _coverage(manifest, tmp_path)
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_v4_l3_longrun_and_selected_non_longrun_both_reference_is_covered_without_skip(tmp_path):
+    """V4：長跑案與已選的非長跑案都引用 → 沒有違規；沒有「只被長跑案引用」的不變量，略過清單為空。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("ref-case", invariants=[_LONGRUN_NOTE_INVARIANT])],
+        selected=["ref-case"], required=["ref-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_l3_selected_but_not_required_longrun_case_still_covers_and_is_reported(tmp_path):
+    """長跑案被額外選進來但不在必要集合內：涵蓋側不變（它仍涵蓋），引用側不計入，所以仍列入略過清單。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case", "lr-case"], required=["plain-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == [_LONGRUN_NOTE_INVARIANT]
+
+
+@pytest.mark.parametrize(
+    "family",
+    ["LongRun", "LONGRUN", " longrun", "longrun ", None, ["longrun"], {"longrun": True}, 0, "remote"],
+    ids=["mixed-case", "upper-case", "leading-space", "trailing-space", "null", "list", "mapping", "int", "other-family"],
+)
+def test_l3_only_exact_longrun_family_string_is_excluded(tmp_path, family):
+    """排除條件嚴格比對 `family == "longrun"`：大小寫、空白、型別不符者仍計入引用，照舊違規。"""
+    row = _catalog_row("lr-case", invariants=[_LONGRUN_NOTE_INVARIANT])
+    row["family"] = family
+    manifest = _substitute_catalog(
+        tmp_path, [row, _catalog_row("plain-case")], selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert f"invariant not covered: {_LONGRUN_NOTE_INVARIANT}" in _coverage(manifest, tmp_path)
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_l3_longrun_row_without_family_key_still_counts(tmp_path):
+    row = _catalog_row("lr-case", invariants=[_LONGRUN_NOTE_INVARIANT])
+    del row["family"]
+    manifest = _substitute_catalog(
+        tmp_path, [row, _catalog_row("plain-case")], selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert f"invariant not covered: {_LONGRUN_NOTE_INVARIANT}" in _coverage(manifest, tmp_path)
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_l3_longrun_case_for_another_platform_is_neither_counted_nor_reported(tmp_path):
+    """平台不符的長跑案本來就不計入（放寬前後相同）：不是這次略過的，所以不列入略過清單。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", platforms=["windows"], invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_l3_longrun_case_of_another_layer_is_not_relaxed_and_not_reported(tmp_path):
+    """層級不符的長跑案原本就不引用本層：行為不變，也不列入略過清單。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", layer="L2", invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_l3_each_invariant_is_decided_independently_and_listed_in_catalog_order(tmp_path):
+    """多個不變量各自判斷：只被未入選長跑案引用的列入（依 `invariant_ids` 順序），其餘照舊。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun",
+                      invariants=["no_auto_resend", "zero_tx_on_reject", "no_forbidden_interleave"]),
+         _catalog_row("plain-case", invariants=["no_forbidden_interleave"])],
+        selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == ["zero_tx_on_reject", "no_auto_resend"]
+
+
+def test_l3_longrun_case_with_undeclared_invariant_is_not_reported(tmp_path):
+    """目錄沒宣告的不變量不核對（放寬前後相同），也不列入略過清單。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", invariants=["not_a_known_invariant"]),
+         _catalog_row("plain-case")],
+        selected=["plain-case"], required=["plain-case"],
+    )
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+@pytest.mark.parametrize(("layer", "stage"), [("l1.5", "2.1"), ("l2", "2.1")], ids=["l1.5", "l2"])
+def test_v5_other_layers_keep_longrun_references_and_report_nothing(tmp_path, layer, stage):
+    """V5：L1.5、L2 不放寬——同樣的長跑案列仍計入引用而違規；略過清單為空。"""
+    manifest = _substitute_catalog(
+        tmp_path,
+        [_catalog_row("lr-case", family="longrun", layer=layer.upper(), invariants=[_LONGRUN_NOTE_INVARIANT]),
+         _catalog_row("plain-case", layer=layer.upper())],
+        selected=["plain-case"], required=["plain-case"], layer=layer, stage=stage,
+    )
+
+    assert f"invariant not covered: {_LONGRUN_NOTE_INVARIANT}" in _coverage(manifest, tmp_path)
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("layer", "stage"), [("l1.5", "3"), ("l2", "3")], ids=["l1.5-formal", "l2-formal"],
+)
+def test_v5_formal_other_layers_have_no_coverage_violation_and_no_skip(tmp_path, layer, stage):
+    """V5：正式 cases.yaml 的 L1.5、L2 必要集合——結果與放寬前相同（沒有違規）且略過清單為空。"""
+    path = fakes.write_ab_manifest(tmp_path, platform="linux", layer=layer, stage=stage)
+    manifest = _load(path)
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == []
+
+
+def test_v6_formal_l3_linux_required_set_passes_and_skips_exactly_zero_tx_on_reject(tmp_path):
+    """V6：正式 cases.yaml、L3 Linux 必要集合——沒有違規；略過清單恰為 `zero_tx_on_reject`。"""
+    path = fakes.write_ab_manifest(tmp_path, platform="linux", layer="l3")
+    manifest = _load(path)
+    cases, _ = _case_catalog(tmp_path)
+    longrun_ids = {row["case_id"] for row in cases["cases"] if row.get("family") == "longrun"}
+    assert longrun_ids and not longrun_ids & set(manifest.case_ids)
+
+    assert _coverage(manifest, tmp_path) == []
+    assert _skipped_invariants(manifest, tmp_path) == ["zero_tx_on_reject"]
