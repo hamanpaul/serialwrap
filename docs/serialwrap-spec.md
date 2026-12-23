@@ -330,6 +330,22 @@ Agent 收到 sentinel 後應短暫 sleep 後重試，而非視為錯誤。
 5. `session.interactive_status` 讀畫面
 6. `session.interactive_close` 釋放 lease
 
+**Rust 0.5.3 差異（BC-35，issue 419；Python 0.4.x 沒有）：`command.submit mode=interactive` 遇既有 lease**。命令出列時與 `session.interactive_open` 共用同一套判斷，不再直接以新 lease 取代既有 lease：
+
+| 請求者 | 既有 lease | 結果 |
+|---|---|---|
+| 任何 | 無，或已過期 | 開 lease（不變） |
+| agent | agent（含同一 owner） | 命令以 `error`／`SESSION_INTERACTIVE_BUSY` 結束，附 `interactive_session_id`，零 TX |
+| agent | human，60 秒內有鍵入、無行在途 | 同上，零 TX；human 之後打的字照常送到 UART |
+| agent | human，閒置超過 60 秒 | soft preempt：human 鍵入進延後緩衝；命令結束關閉 lease 後還原 human 並回放 |
+| agent | human，行在途 | 留在佇列（BC-27，不變） |
+| 可信 human | 自己的 human lease | 換新 interactive id（不變） |
+| 可信 human（第二個 console） | 別的 human | 命令出列，raw owner 暫不變（不變） |
+| 可信 human | agent | `SESSION_INTERACTIVE_BUSY`（與 line mode 一致） |
+| 任何 | tick 到期還原中 | `SESSION_INTERACTIVE_BUSY`（不變） |
+
+可信 human 指 bare RPC `source=human` 與 daemon 內部 human console 路徑；明寫 `source=human:<x>` 依 DF-02 按 agent。以新 lease 取代舊 lease 時一併移除舊 id 的索引。同一變更併修兩個既有缺陷：命令被 `command.cancel` 後，不論以 clear、detach、release、daemon 停止或正常結束收尾，命令登錄表的在途指標都會結算，`pending` 不再多算，下一批命令的佇列上限不受影響；op 執行緒 panic 時前景槽釋放，命令以 `error`／`EXCEPTION` 結束（interactive 命令同時關閉自己的 lease），session 轉 `ATTACHED`，daemon 與其他 session 不受影響（Python 基線的 worker 例外為 `SEND_FAILED`）。
+
 若 daemon 內部 human console 路徑送出的 line command（WAL `source=human:*`）未回 prompt，daemon 會優先把該 console 升級成 human interactive，再觸發 recover。這條可信保護只適用於明確標記的內部 console 路徑。RPC 的明寫 `source=human:<x>`（含 `human:cli`）依 DF-02 按 agent 處理；bare RPC `source=human` 則依 OD-74 以原始輸入身分走 human 行為。agent foreground command 仍保留既有 prompt timeout / recover 路徑。
 
 > bootloader recovery lease（`allow_attached=True`）、recovery lease 的 stash/restore、`MAX_RECOVERY_LEASE_S` clamp、`recovery_mode` 欄位語意、idle human lease soft-preempt 與 orphan console liveness 等逐項行為，canonical 規格見 [`openspec/specs/session-interactive/spec.md`](../openspec/specs/session-interactive/spec.md)（#53）。本概覽不再追蹤這些細節。
