@@ -1837,3 +1837,600 @@ fn i355_orphan_line_replayed_during_dequeue_no_deadlock() {
         _ => worker.join().expect("O10 重入"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// issue 416：清理程序移除 console 時的 lane 佇列（擴充 BC-28，rulings v053 的 P1～P4）
+// ---------------------------------------------------------------------------
+//
+// console 不是正常斷線，而是由 `session.console_list` 順便清理（prune）或 hub 掃描回收（reap）時，該 client 已收進
+// human TX lane、尚未處理的佇列項目比照正常斷線：先結算佇列，再移除 client。每格以同一套配置跑兩次（正常斷線的
+// 對照組與清理路徑），斷言兩者的 TX、WARNING 與 `console_input_rejected` META 相同；另斷言絕對結果：每段輸入恰好
+// 送出一次，或丟棄並恰記一筆 WARNING 與一筆 META（不含輸入內容）。
+//
+// 配置（CoreHarness）：bridge 哨兵為 primary（prune 不清 primary）；c1 為 PTY raw owner（attach 時自動開 human
+// lease）、peer 不在；先送 `echo F\r`（在途、不結算），之後的輸入排進 lane backlog，再推進 2.1 s（過 grace）。
+// - Raw：清理當下 c1 仍是 raw owner（console_list 會清 owner；reap 保護 owner）。佇列結算時照 raw 送出。
+// - Line：輸入之後 c1 的 human lease 被關閉而失去 ownership（reap 只清非 owner）。佇列結算時改走 line 路由：
+//   完整行交給命令佇列執行，留在 line editor 的半行於移除時丟棄並記錄（`client_gone_fragment`）。
+// 「送不出去」：清理之後、佇列結算之前發生 BC-02 失效（recovery）。
+// `invalidate`／`begin_stop` 走 harness 的直接呼叫，其 WAL META 不進 `wal_meta_events`；本節一律以每次呼叫回傳的
+// 效果統計 META、ConsoleClose 與 StartOp。
+
+const I416_F: &str = "echo F\r";
+const I416_FULL: &[&str] = &["echo B\r"];
+const I416_HALF: &[&str] = &["echo HA"];
+const I416_MULTI: &[&str] = &["echo AB\r", "echo CD\r"];
+const I416_BY_ID: &str = "/s/by-id/usb-A";
+
+/// 離線方式；`Disconnect` 為對照組（正常斷線）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cleanup {
+    Disconnect,
+    ConsoleList,
+    Reap,
+}
+
+/// 清理當下 c1 的路由（見本節開頭）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Raw,
+    Line,
+}
+
+/// 收集每次呼叫回傳效果的 CoreHarness。
+struct I416Rig {
+    h: CoreHarness,
+    metas: Vec<PyDict>,
+    closes: Vec<String>,
+    ops: Vec<(OpId, String)>,
+    settled: usize,
+    /// 清理那一次呼叫送出的 ConsoleClose。
+    closes_at_cleanup: Vec<String>,
+    /// 清理後 c1 是否仍在 console 紀錄（延後移除中）。
+    kept_at_cleanup: bool,
+    /// 經 console_list 清理時的回應。
+    list_reply: Option<PyDict>,
+}
+
+impl I416Rig {
+    fn new() -> I416Rig {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.attach_device();
+        let mut opened = h.opened_bridge(REAL_PATH);
+        opened.sentinel = Some(PtyInfo {
+            token: 900,
+            slave_path: "/dev/pts/900".into(),
+            client_id: "sentinel0001".into(),
+        });
+        h.feed(ControlEvent::BridgeOpened { epoch_hint: 0, result: Ok(opened) });
+        let (epoch, fsm_gen) = (h.epoch(), h.core.generations().fsm_gen);
+        h.feed(ControlEvent::LoginFinished {
+            epoch,
+            fsm_gen,
+            result: LoginOutcome::Ready,
+            after_rx_seq: None,
+        });
+        assert_eq!(h.core.state(), SessionState::Ready);
+        h.set_auto_complete_human_tx(false);
+        I416Rig {
+            h,
+            metas: Vec::new(),
+            closes: Vec::new(),
+            ops: Vec::new(),
+            settled: 0,
+            closes_at_cleanup: Vec::new(),
+            kept_at_cleanup: false,
+            list_reply: None,
+        }
+    }
+
+    fn eat(&mut self, fx: Vec<Effect>) -> Vec<Effect> {
+        for effect in &fx {
+            match effect {
+                Effect::WalMeta { meta, .. } if meta.get("event").and_then(PyValue::as_str) == Some(REJECTED) => {
+                    self.metas.push(meta.clone());
+                }
+                Effect::ConsoleClose { client_id } => self.closes.push(client_id.clone()),
+                _ => {}
+            }
+        }
+        self.ops.extend(started_commands(&fx));
+        fx
+    }
+
+    fn owner(&self) -> Option<String> {
+        self.h.core.human_console().ownership.interactive_owner.clone()
+    }
+
+    /// `cid` 以 raw owner 身分 attach（peer 不在）並送出 `inputs`；第一筆在 lane 空閒時成為在途，其餘排進 backlog。
+    /// Line 時之後關閉其 human lease，使其失去 ownership。
+    fn owner_with_backlog(&mut self, cid: &str, route: Route, inputs: &[&str]) {
+        let token = 100 + self.h.core.human_console().consoles.len() as u64;
+        let fx = self.h.rpc_full(SessionRequest::ConsoleAttach {
+            label: None,
+            pty: Some(PtyInfo {
+                token,
+                slave_path: format!("/dev/pts/{cid}"),
+                client_id: cid.into(),
+            }),
+        });
+        let attach = fx.0.expect("console attach");
+        self.eat(fx.1);
+        assert_eq!(attach.get("ok"), Some(&PyValue::Bool(true)), "{cid} attach：{attach:?}");
+        let fx = self.h.scan(Some(&[]));
+        self.eat(fx);
+        assert_eq!(self.owner().as_deref(), Some(format!("human:{cid}").as_str()), "{cid} 為 raw owner");
+        for bytes in inputs {
+            let fx = self.h.input(cid, bytes.as_bytes());
+            self.eat(fx);
+        }
+        if route == Route::Line {
+            let id = self.h.core.active_lease().expect("human lease").interactive_id.clone();
+            let (closed, fx) = self.h.rpc_full(close_req(&id));
+            self.eat(fx);
+            assert_eq!(closed.expect("close").get("ok"), Some(&PyValue::Bool(true)));
+            assert_eq!(self.owner(), None, "Line：{cid} 已失去 ownership");
+        }
+    }
+
+    fn has_backlog(&self, cid: &str) -> bool {
+        let lifetime = self.h.lifetime(cid);
+        self.h.core.human_console().lane.has_backlogged_for(cid, lifetime)
+    }
+
+    /// 以 `via` 讓 c1（及同時符合條件者）離線。
+    fn cleanup(&mut self, via: Cleanup) {
+        let before = self.closes.len();
+        match via {
+            Cleanup::Disconnect => {
+                let fx = self.h.disconnect("c1");
+                self.eat(fx);
+            }
+            Cleanup::ConsoleList => {
+                let (list, fx) = self.h.rpc_full(SessionRequest::ConsoleList);
+                self.eat(fx);
+                self.list_reply = Some(list.expect("console_list"));
+            }
+            Cleanup::Reap => {
+                let fx = self.h.scan(Some(&[]));
+                self.eat(fx);
+            }
+        }
+        self.closes_at_cleanup = self.closes[before..].to_vec();
+        self.kept_at_cleanup = self.h.core.human_console().consoles.contains_key("c1");
+    }
+
+    fn invalidate(&mut self) {
+        let fx = self.h.invalidate(InvalidateReason::Recovery);
+        self.eat(fx);
+    }
+
+    /// 依序結算所有 human TX（Completed）並完成啟動的命令，直到沒有在途者。
+    fn drive(&mut self) {
+        loop {
+            if self.settled < self.h.human_tx().len() {
+                let (_, _, payload) = self.h.human_tx()[self.settled].clone();
+                self.settled += 1;
+                let fx = self.h.complete_human_tx(TxOutcome::Completed(payload.len()), None);
+                self.eat(fx);
+                continue;
+            }
+            if !self.ops.is_empty() {
+                let (op, _) = self.ops.remove(0);
+                let fx = finish_op(&mut self.h, op);
+                self.eat(fx);
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn metas_of(&self, cid: &str) -> Vec<PyDict> {
+        self.metas
+            .iter()
+            .filter(|meta| meta.get("client_id").and_then(PyValue::as_str) == Some(cid))
+            .cloned()
+            .collect()
+    }
+
+    /// 比對用：(reason, bytes, items)。
+    fn record_keys(&self, cid: &str) -> Vec<(String, i64, i64)> {
+        self.metas_of(cid)
+            .iter()
+            .map(|meta| {
+                (
+                    meta.get("reason").and_then(PyValue::as_str).unwrap_or_default().to_string(),
+                    int_of(meta, "bytes").unwrap_or(-1),
+                    int_of(meta, "items").unwrap_or(-1),
+                )
+            })
+            .collect()
+    }
+
+    fn listed(&mut self) -> Vec<String> {
+        let (list, fx) = self.h.rpc_full(SessionRequest::ConsoleList);
+        self.eat(fx);
+        list_ids(&list.expect("console_list"))
+    }
+}
+
+fn list_ids(list: &PyDict) -> Vec<String> {
+    let Some(PyValue::List(rows)) = list.get("consoles") else {
+        panic!("console_list 應含 consoles：{list:?}");
+    };
+    rows.iter()
+        .filter_map(|row| match row {
+            PyValue::Dict(d) => d.get("client_id").and_then(PyValue::as_str).map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
+fn list_console_count(list: &PyDict) -> Option<i64> {
+    let Some(PyValue::Dict(session)) = list.get("session") else {
+        panic!("console_list 應含 session：{list:?}");
+    };
+    session.get("console_count").and_then(PyValue::as_i64)
+}
+
+/// 單一 c1 的配置：送 `echo F\r`（在途）與 `backlog`，推進 2.1 s，以 `via` 離線。
+fn i416_rig(via: Cleanup, route: Route, backlog: &[&str]) -> I416Rig {
+    let mut rig = I416Rig::new();
+    let mut inputs: Vec<&str> = vec![I416_F];
+    inputs.extend_from_slice(backlog);
+    rig.owner_with_backlog("c1", route, &inputs);
+    assert_eq!(rig.h.human_tx().len(), 1, "只有 echo F 在途，其餘在 backlog");
+    assert_eq!(rig.has_backlog("c1"), !backlog.is_empty(), "backlog 配置");
+    rig.h.clock.advance(Duration::from_millis(2100));
+    rig.cleanup(via);
+    rig
+}
+
+/// 依序的 TX：`echo F\r` 之後接 `expect`。
+fn i416_tx(expect: &[(TxClass, &str)]) -> Vec<(TxClass, Vec<u8>)> {
+    let mut want = vec![(TxClass::HumanRaw, I416_F.as_bytes().to_vec())];
+    want.extend(expect.iter().map(|(class, payload)| (*class, payload.as_bytes().to_vec())));
+    want
+}
+
+/// `expect`：恰一筆紀錄 (reason, bytes, items)；`None`＝沒有任何紀錄。兩者都不得含輸入內容。
+fn assert_i416_record(rig: &I416Rig, cid: &str, expect: Option<(&str, usize, usize)>, contents: &[&str], what: &str) {
+    let metas = rig.metas_of(cid);
+    let warns = warns_for(&rig.h.warns(), cid);
+    let Some((reason, bytes, items)) = expect else {
+        assert!(metas.is_empty(), "{what}：不得有 {REJECTED} META：{metas:?}");
+        assert!(warns.is_empty(), "{what}：不得有 WARNING：{warns:?}");
+        return;
+    };
+    assert_eq!(metas.len(), 1, "{what}：恰一筆 {REJECTED} META：{metas:?}");
+    let meta = &metas[0];
+    assert_eq!(meta.get("reason").and_then(PyValue::as_str), Some(reason), "{what}：{meta:?}");
+    assert_eq!(int_of(meta, "bytes"), Some(bytes as i64), "{what}：{meta:?}");
+    assert_eq!(int_of(meta, "items"), Some(items as i64), "{what}：{meta:?}");
+    assert!(int_of(meta, "client_lifetime").is_some(), "{what}：{meta:?}");
+    assert!(int_of(meta, "input_epoch").is_some(), "{what}：{meta:?}");
+    assert_eq!(warns.len(), 1, "{what}：恰一筆 WARNING：{warns:?}");
+    assert!(warns[0].contains(&format!("reason={reason}")), "{what}：{}", warns[0]);
+    assert!(warns[0].contains(&format!("bytes={bytes}")), "{what}：{}", warns[0]);
+    let meta_text = format!("{meta:?}");
+    for content in contents {
+        let content = content.trim_end_matches(['\r', '\n']);
+        assert!(!meta_text.contains(content), "{what}：META 不得含輸入內容：{meta_text}");
+        assert!(!warns[0].contains(content), "{what}：WARNING 不得含輸入內容：{}", warns[0]);
+    }
+}
+
+/// P1 一格：清理路徑與正常斷線對照組各跑一次。
+fn i416_p1_cell(
+    via: Cleanup,
+    route: Route,
+    backlog: &[&str],
+    sendable: bool,
+    expect_tx: &[(TxClass, &str)],
+    expect_record: Option<(&str, usize, usize)>,
+) {
+    let what = format!(
+        "P1 {via:?}/{route:?} backlog={backlog:?} sendable={sendable}"
+    );
+    let mut runs = Vec::new();
+    for path in [Cleanup::Disconnect, via] {
+        let mut rig = i416_rig(path, route, backlog);
+        if !sendable {
+            rig.invalidate();
+        }
+        rig.drive();
+        let what = format!("{what} [{path:?}]");
+        assert_eq!(rig.h.tx_order(), i416_tx(expect_tx), "{what}：TX（每段恰好送出一次）");
+        assert_i416_record(&rig, "c1", expect_record, backlog, &what);
+        assert!(!rig.h.core.human_console().consoles.contains_key("c1"), "{what}：佇列結算後移除 client");
+        assert!(!rig.listed().iter().any(|id| id == "c1"), "{what}：console_list 不列 c1");
+        runs.push(rig);
+    }
+    let (control, rig) = (&runs[0], &runs[1]);
+    assert_eq!(rig.h.tx_order(), control.h.tx_order(), "{what}：TX 與正常斷線相同");
+    assert_eq!(rig.record_keys("c1"), control.record_keys("c1"), "{what}：紀錄與正常斷線相同");
+    assert_eq!(
+        warns_for(&rig.h.warns(), "c1"),
+        warns_for(&control.h.warns(), "c1"),
+        "{what}：WARNING 與正常斷線相同"
+    );
+    assert!(rig.kept_at_cleanup, "{what}：佇列有項目時延後移除 client");
+    assert_eq!(rig.closes_at_cleanup, vec!["c1".to_string()], "{what}：清理當下即送 ConsoleClose");
+    assert_eq!(
+        rig.closes.iter().filter(|cid| cid.as_str() == "c1").count(),
+        1,
+        "{what}：ConsoleClose 恰一次：{:?}",
+        rig.closes
+    );
+    if let Some(list) = &rig.list_reply {
+        assert_eq!(list_ids(list), vec!["sentinel0001".to_string()], "{what}：清理的回應不列 c1：{list:?}");
+        assert_eq!(list_console_count(list), Some(1), "{what}：console_count 不計入 c1：{list:?}");
+    }
+}
+
+/// P1：console_list 清理 raw owner，佇列一筆完整行，結算後照 raw 送出一次。
+#[test]
+fn i416_p1_list_full_sent() {
+    i416_p1_cell(Cleanup::ConsoleList, Route::Raw, I416_FULL, true, &[(TxClass::HumanRaw, "echo B\r")], None);
+}
+
+/// P1：console_list 清理，佇列一筆完整行，結算前 BC-02 失效：恰一筆 WARNING 與一筆 META，不送出。
+#[test]
+fn i416_p1_list_full_rejected() {
+    i416_p1_cell(Cleanup::ConsoleList, Route::Raw, I416_FULL, false, &[], Some(("recovery", 7, 1)));
+}
+
+/// P1：console_list 清理，佇列一筆半行（raw 按鍵沒有行的概念），結算後照 raw 送出一次。
+#[test]
+fn i416_p1_list_half_sent() {
+    i416_p1_cell(Cleanup::ConsoleList, Route::Raw, I416_HALF, true, &[(TxClass::HumanRaw, "echo HA")], None);
+}
+
+/// P1：console_list 清理，佇列一筆半行，結算前失效：恰一筆紀錄。
+#[test]
+fn i416_p1_list_half_rejected() {
+    i416_p1_cell(Cleanup::ConsoleList, Route::Raw, I416_HALF, false, &[], Some(("recovery", 7, 1)));
+}
+
+/// P1：console_list 清理，佇列兩筆完整行，依序各送出一次。
+#[test]
+fn i416_p1_list_multi_sent() {
+    i416_p1_cell(
+        Cleanup::ConsoleList,
+        Route::Raw,
+        I416_MULTI,
+        true,
+        &[(TxClass::HumanRaw, "echo AB\r"), (TxClass::HumanRaw, "echo CD\r")],
+        None,
+    );
+}
+
+/// P1：console_list 清理，佇列兩筆，結算前失效：合併為恰一筆紀錄（items=2）。
+#[test]
+fn i416_p1_list_multi_rejected() {
+    i416_p1_cell(Cleanup::ConsoleList, Route::Raw, I416_MULTI, false, &[], Some(("recovery", 16, 2)));
+}
+
+/// P1：reap 清理失去 ownership 的 console，佇列一筆完整行，結算時走 line 路由，命令執行一次。
+#[test]
+fn i416_p1_reap_full_sent() {
+    i416_p1_cell(Cleanup::Reap, Route::Line, I416_FULL, true, &[(TxClass::Command, "echo B\n")], None);
+}
+
+/// P1：reap 清理，佇列一筆完整行，結算前失效：恰一筆紀錄，不執行。
+#[test]
+fn i416_p1_reap_full_rejected() {
+    i416_p1_cell(Cleanup::Reap, Route::Line, I416_FULL, false, &[], Some(("recovery", 7, 1)));
+}
+
+/// P1：reap 清理，佇列一筆半行：結算時留在 line editor，移除時丟棄並記錄一次（`client_gone_fragment`）。
+#[test]
+fn i416_p1_reap_half_fragment_recorded() {
+    i416_p1_cell(Cleanup::Reap, Route::Line, I416_HALF, true, &[], Some(("client_gone_fragment", 7, 1)));
+}
+
+/// P1：reap 清理，佇列一筆半行，結算前失效：恰一筆 recovery 紀錄，移除時不再另記殘片。
+#[test]
+fn i416_p1_reap_half_rejected() {
+    i416_p1_cell(Cleanup::Reap, Route::Line, I416_HALF, false, &[], Some(("recovery", 7, 1)));
+}
+
+/// P1：reap 清理，佇列兩筆完整行，依序各執行一次（client 移除後仍在命令佇列的那行照常執行）。
+#[test]
+fn i416_p1_reap_multi_sent() {
+    i416_p1_cell(
+        Cleanup::Reap,
+        Route::Line,
+        I416_MULTI,
+        true,
+        &[(TxClass::Command, "echo AB\n"), (TxClass::Command, "echo CD\n")],
+        None,
+    );
+}
+
+/// P1：reap 清理，佇列兩筆，結算前失效：合併為恰一筆紀錄（items=2）。
+#[test]
+fn i416_p1_reap_multi_rejected() {
+    i416_p1_cell(Cleanup::Reap, Route::Line, I416_MULTI, false, &[], Some(("recovery", 16, 2)));
+}
+
+/// P2：佇列沒有項目（只有在途的 `echo F\r`）時立即移除：清理當下就沒有 console 紀錄、ConsoleClose 同一事件送出、
+/// 沒有紀錄；console_list 的回應與佇列有項目時逐欄相同（延後移除不改變回應內容）。
+#[test]
+fn i416_p2_no_backlog_removed_immediately() {
+    for (via, route) in [(Cleanup::ConsoleList, Route::Raw), (Cleanup::Reap, Route::Line)] {
+        let what = format!("P2 {via:?}/{route:?}");
+        let mut rig = i416_rig(via, route, &[]);
+        assert!(!rig.kept_at_cleanup, "{what}：清理當下即移除");
+        assert_eq!(rig.closes_at_cleanup, vec!["c1".to_string()], "{what}：ConsoleClose 同一事件送出");
+        assert!(!rig.listed().iter().any(|id| id == "c1"), "{what}");
+        rig.drive();
+        assert_eq!(rig.h.tx_order(), i416_tx(&[]), "{what}：TX");
+        assert_i416_record(&rig, "c1", None, &[], &what);
+        if via == Cleanup::ConsoleList {
+            let with_backlog = i416_rig(via, route, I416_MULTI);
+            assert_eq!(
+                with_backlog.list_reply, rig.list_reply,
+                "{what}：佇列有項目時 console_list 的回應與沒有時相同"
+            );
+        }
+    }
+}
+
+/// P3：延後移除期間同一 client 再被清理（console_list、reap 各再一次）以及 hub 的斷線事件：不重複送出、不重複記錄、
+/// ConsoleClose 不重送。
+#[test]
+fn i416_p3_cleaned_again_no_duplicate() {
+    for (via, route) in [(Cleanup::ConsoleList, Route::Raw), (Cleanup::Reap, Route::Line)] {
+        for sendable in [true, false] {
+            let what = format!("P3 {via:?}/{route:?} sendable={sendable}");
+            let mut rig = i416_rig(via, route, I416_MULTI);
+            assert!(rig.kept_at_cleanup, "{what}：延後移除");
+            for again in [Cleanup::ConsoleList, Cleanup::Reap, Cleanup::Disconnect] {
+                rig.cleanup(again);
+                assert!(rig.closes_at_cleanup.is_empty(), "{what}：再清理 {again:?} 不重送 ConsoleClose");
+            }
+            if !sendable {
+                rig.invalidate();
+            }
+            rig.drive();
+            let (tx, record): (Vec<(TxClass, &str)>, _) = match (route, sendable) {
+                (_, false) => (vec![], Some(("recovery", 16, 2))),
+                (Route::Raw, true) => (vec![(TxClass::HumanRaw, "echo AB\r"), (TxClass::HumanRaw, "echo CD\r")], None),
+                (Route::Line, true) => (vec![(TxClass::Command, "echo AB\n"), (TxClass::Command, "echo CD\n")], None),
+            };
+            assert_eq!(rig.h.tx_order(), i416_tx(&tx), "{what}：TX");
+            assert_i416_record(&rig, "c1", record, I416_MULTI, &what);
+            assert_eq!(rig.closes, vec!["c1".to_string()], "{what}：ConsoleClose 恰一次");
+            assert!(!rig.h.core.human_console().consoles.contains_key("c1"), "{what}：結算後移除");
+        }
+    }
+}
+
+/// P4：延後移除期間 session 離線（裝置移除）、release 或關機：依各自既有規則（BC-02 失效點，reason 為
+/// recovery／release），佇列恰記一筆，不送出；與正常斷線相同。
+#[test]
+fn i416_p4_stop_during_settlement() {
+    for (via, route) in [(Cleanup::ConsoleList, Route::Raw), (Cleanup::Reap, Route::Line)] {
+        for stop in ["removed", "release", "shutdown"] {
+            let what = format!("P4 {via:?}/{route:?} {stop}");
+            let mut keys = Vec::new();
+            for path in [Cleanup::Disconnect, via] {
+                let what = format!("{what} [{path:?}]");
+                let mut rig = i416_rig(path, route, I416_MULTI);
+                let fx = match stop {
+                    "removed" => rig.h.feed(ControlEvent::DeviceDetached {
+                        by_id: I416_BY_ID.into(),
+                        reason: DetachReason::Removed,
+                    }),
+                    "release" => rig.h.begin_stop(sw_core::drain::StopKind::Release),
+                    _ => rig.h.begin_stop(sw_core::drain::StopKind::Shutdown),
+                };
+                rig.eat(fx);
+                rig.drive();
+                let reason = if stop == "release" { "release" } else { "recovery" };
+                assert_eq!(rig.h.tx_order(), i416_tx(&[]), "{what}：TX");
+                assert_i416_record(&rig, "c1", Some((reason, 16, 2)), I416_MULTI, &what);
+                assert!(!rig.h.core.human_console().consoles.contains_key("c1"), "{what}：client 已移除");
+                keys.push(rig.record_keys("c1"));
+            }
+            assert_eq!(keys[0], keys[1], "{what}：與正常斷線相同");
+        }
+    }
+}
+
+/// 審查反例：兩個 console 在同一次清理被移除（各自佇列一筆完整行）：各自結算、各執行一次、各一次 ConsoleClose。
+#[test]
+fn i416_two_consoles_cleaned_together() {
+    for via in [Cleanup::ConsoleList, Cleanup::Reap] {
+        let what = format!("兩個 console {via:?}");
+        let mut rig = I416Rig::new();
+        rig.owner_with_backlog("c1", Route::Line, &[I416_F, "echo B\r"]);
+        rig.owner_with_backlog("c2", Route::Line, &["echo C\r"]);
+        assert!(rig.has_backlog("c1") && rig.has_backlog("c2"), "{what}：兩者都有 backlog");
+        rig.h.clock.advance(Duration::from_millis(2100));
+        rig.cleanup(via);
+        let mut closed = rig.closes_at_cleanup.clone();
+        closed.sort();
+        assert_eq!(closed, vec!["c1".to_string(), "c2".to_string()], "{what}：同一次清理");
+        let listed = rig.listed();
+        assert!(!listed.iter().any(|id| id == "c1" || id == "c2"), "{what}：{listed:?}");
+        rig.drive();
+        assert_eq!(
+            rig.h.tx_order(),
+            i416_tx(&[(TxClass::Command, "echo B\n"), (TxClass::Command, "echo C\n")]),
+            "{what}：TX"
+        );
+        assert_i416_record(&rig, "c1", None, &[], &what);
+        assert_i416_record(&rig, "c2", None, &[], &what);
+        assert_eq!(rig.closes.len(), 2, "{what}：ConsoleClose 各一次：{:?}", rig.closes);
+        let consoles = &rig.h.core.human_console().consoles;
+        assert!(!consoles.contains_key("c1") && !consoles.contains_key("c2"), "{what}：都已移除");
+    }
+}
+
+/// 審查反例：清理之後、佇列結算之前 agent 命令開始：佇列項目進 deferred，命令結束後照回放送出一次，再移除 client；
+/// 與正常斷線相同。
+#[test]
+fn i416_command_starts_during_settlement() {
+    let mut orders = Vec::new();
+    for path in [Cleanup::Disconnect, Cleanup::ConsoleList] {
+        let what = format!("命令交錯 [{path:?}]");
+        let mut rig = i416_rig(path, Route::Raw, I416_FULL);
+        let (resp, fx) = rig.h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+        rig.eat(fx);
+        assert_eq!(resp.expect("submit").get("ok"), Some(&PyValue::Bool(true)), "{what}");
+        assert_eq!(rig.ops.len(), 1, "{what}：agent 命令已開始：{:?}", rig.ops);
+        rig.drive();
+        assert_eq!(
+            rig.h.tx_order(),
+            vec![
+                (TxClass::HumanRaw, I416_F.as_bytes().to_vec()),
+                (TxClass::Command, b"sleep 1\n".to_vec()),
+                (TxClass::HumanReplay, b"echo B\r".to_vec()),
+            ],
+            "{what}：TX"
+        );
+        assert_i416_record(&rig, "c1", None, &[], &what);
+        assert!(!rig.h.core.human_console().consoles.contains_key("c1"), "{what}：結算後移除");
+        orders.push(rig.h.tx_order());
+    }
+    assert_eq!(orders[0], orders[1], "命令交錯：與正常斷線相同");
+}
+
+/// 延後移除期間的對外視圖：console_list 不列、console_count 不計、`session.console_detach` 回 CONSOLE_NOT_FOUND
+/// （與清理後立即移除時相同），且不影響佇列結算。
+#[test]
+fn i416_hidden_while_settling() {
+    for (via, route) in [(Cleanup::ConsoleList, Route::Raw), (Cleanup::Reap, Route::Line)] {
+        let what = format!("延後移除期間 {via:?}");
+        let mut rig = i416_rig(via, route, I416_FULL);
+        assert!(rig.kept_at_cleanup, "{what}：延後移除");
+        let (list, fx) = rig.h.rpc_full(SessionRequest::ConsoleList);
+        rig.eat(fx);
+        let list = list.expect("console_list");
+        assert_eq!(list_ids(&list), vec!["sentinel0001".to_string()], "{what}：{list:?}");
+        assert_eq!(list_console_count(&list), Some(1), "{what}：{list:?}");
+        let state = rig.h.rpc(SessionRequest::GetState).expect("get_state");
+        let Some(PyValue::Dict(session)) = state.get("session") else {
+            panic!("{what}：get_state 應含 session：{state:?}");
+        };
+        assert_eq!(session.get("console_count").and_then(PyValue::as_i64), Some(1), "{what}：{session:?}");
+        let (detached, fx) = rig.h.rpc_full(SessionRequest::ConsoleDetach { client_id: "c1".into() });
+        rig.eat(fx);
+        let detached = detached.expect("console_detach");
+        assert_eq!(
+            detached.get("error_code").and_then(PyValue::as_str),
+            Some("CONSOLE_NOT_FOUND"),
+            "{what}：{detached:?}"
+        );
+        rig.drive();
+        let tx: &[(TxClass, &str)] = match route {
+            Route::Raw => &[(TxClass::HumanRaw, "echo B\r")],
+            Route::Line => &[(TxClass::Command, "echo B\n")],
+        };
+        assert_eq!(rig.h.tx_order(), i416_tx(tx), "{what}：TX");
+        assert_i416_record(&rig, "c1", None, &[], &what);
+        assert_eq!(rig.closes, vec!["c1".to_string()], "{what}：ConsoleClose 恰一次");
+    }
+}
