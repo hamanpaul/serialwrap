@@ -5030,7 +5030,9 @@ impl RxShared {
                 .unwrap_or_else(|error| error.into_inner());
             let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
             let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if clock.mono_ns() >= deadline {
+            // 同一輪的期限與靜置以同一次時鐘讀數判斷，期限已到就不會再判成「靜置未滿」。
+            let now = clock.mono_ns();
+            if now >= deadline {
                 drop(window);
                 drop(human);
                 break;
@@ -5074,7 +5076,6 @@ impl RxShared {
             }
             if let Some(wait) = quiet {
                 let quiet_ns = wait.quiet_ns;
-                let now = clock.mono_ns();
                 let activity = wait.tx_at.max(window.line_activity_mono);
                 let due = activity.saturating_add(quiet_ns);
                 #[cfg(feature = "test-fakes")]
