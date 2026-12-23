@@ -270,7 +270,8 @@ def run(
     }
     rc: int | None = None
     try:
-        result = run(argv, env=child_env, timeout=remaining, bytes_output=True)
+        result = run(argv, env=child_env, timeout=remaining, bytes_output=True,
+                     **common.engine_run_options(child_env))
         rc = result.rc if isinstance(result.rc, int) and not isinstance(result.rc, bool) else None
         timed_out = bool(result.timed_out)
     except Exception as exc:

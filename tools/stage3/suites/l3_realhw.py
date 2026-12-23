@@ -429,7 +429,8 @@ def _invoke(
     """執行一次 realhw，把起訖時間、rc 與逾時寫進 ``entry``；回傳（已啟動, rc, 逾時）。"""
     entry["started_at_utc"] = _utc_now()
     try:
-        result = run(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=True)
+        result = run(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=True,
+                     **common.engine_run_options(env))
     except Exception as exc:
         entry["finished_at_utc"] = _utc_now()
         notes.append(f"realhw launch failed: {exception_label(exc)}")
