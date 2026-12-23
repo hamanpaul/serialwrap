@@ -12483,8 +12483,14 @@ fn bc22_q_off_product_noisy_console_completes_without_q() {
 #[test]
 fn bc22_q_off_product_plain_command_completes_at_prompt_batch() {
     let h = ActorRig::product_line_quiet_controlled(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
+    // 靜置起算點含 TX 完整送出的時刻：等完成等待者就位後才推進時鐘。
+    let (entered_tx, entered) = bounded(1);
+    h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
+        let _ = entered_tx.send(());
+    })));
     let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
     wait_tx(&h, b"printf X\n");
+    entered.recv_timeout(Duration::from_secs(5)).expect("完成等待已開始");
     h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
     h.clock.advance(Duration::from_nanos(55_555_554));
     h.send_control(ControlEvent::Tick);
