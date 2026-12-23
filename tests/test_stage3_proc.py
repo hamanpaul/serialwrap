@@ -179,9 +179,10 @@ def _wait_dead(pid: int, budget_s: float = 15.0) -> bool:
     return not _alive(pid)
 
 
-def _kill_tagged(pids: list[int], tag: str) -> None:
-    """測試收尾：只對環境帶本次標記的行程送 SIGKILL（標記是隨機值，避免誤殺被重複使用的 pid）。"""
+def _kill_tagged(pids: list[int], tag: str) -> list[int]:
+    """測試收尾：只對環境帶本次標記的行程送 SIGKILL（標記是隨機值，避免誤殺被重複使用的 pid）。回傳實際送出 SIGKILL 的 pid。"""
     want = f"{RESOURCE_TAG_ENV}={tag}".encode()
+    killed: list[int] = []
     for pid in pids:
         try:
             environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
@@ -190,8 +191,24 @@ def _kill_tagged(pids: list[int], tag: str) -> None:
         if want in environ:
             try:
                 os.kill(pid, signal.SIGKILL)
+                killed.append(pid)
             except OSError:
                 pass
+    return killed
+
+
+def _reap_tagged(pids: list[int], tag: str, budget_s: float = 15.0) -> None:
+    """殺掉標記相符的存活子行程並 waitpid 回收（只回收自己剛殺的：標記相符才送 SIGKILL，不碰其他 pid）。"""
+    deadline = time.monotonic() + budget_s
+    for pid in _kill_tagged(pids, tag):
+        while time.monotonic() < deadline:
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if done == pid:
+                break
+            time.sleep(0.01)
 
 
 def _ints(path: Path) -> list[int]:
@@ -295,29 +312,60 @@ def test_run_cmd_default_unchanged(tmp_path):
     assert os.path.realpath(marker) not in info["fds"], "描述子不得外流到子行程"
 
     # 被中斷：與現在一樣殺掉子行程並重拋，不對它送 SIGINT、不另設寬限。
-    work = tmp_path / "interrupt"
+    _check_default_interrupt(tmp_path / "interrupt", run_cmd, tag=secrets.token_hex(8))
+
+
+INTERRUPT_CODE = (
+    "import os,signal,sys,time\n"
+    "work,parent=sys.argv[1],int(sys.argv[2])\n"
+    "def on_int(*_):\n"
+    "    open(os.path.join(work,'sigint.log'),'a').write('1')\n"
+    "signal.signal(signal.SIGINT,on_int)\n"
+    "open(os.path.join(work,'pid.txt'),'w').write(str(os.getpid()))\n"
+    "if os.getppid()==parent: os.kill(parent,signal.SIGINT)\n"
+    "while True: time.sleep(1)\n"
+)
+
+
+def _check_default_interrupt(work: Path, run, *, tag: str, dead_budget_s: float = 15.0) -> None:
+    """E-7 的「被中斷」段：預設行為殺掉子行程並重拋，不對它送 SIGINT。
+
+    ``run`` 是受測的 ``run_cmd``（單元測試可換成模擬回歸的替身）。子行程帶隨機標記；本函式自己負責收尾，
+    不得依賴受測的 ``run`` 清理子行程（它回歸時，子行程會是個永久存活的無限迴圈）。
+    """
     work.mkdir()
-    code = (
-        "import os,signal,sys,time\n"
-        "work,parent=sys.argv[1],int(sys.argv[2])\n"
-        "def on_int(*_):\n"
-        "    open(os.path.join(work,'sigint.log'),'a').write('1')\n"
-        "signal.signal(signal.SIGINT,on_int)\n"
-        "open(os.path.join(work,'pid.txt'),'w').write(str(os.getpid()))\n"
-        "if os.getppid()==parent: os.kill(parent,signal.SIGINT)\n"
-        "while True: time.sleep(1)\n"
-    )
+    env = {**os.environ, RESOURCE_TAG_ENV: tag}
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    interrupted = False
     try:
+        interrupted = False
         try:
-            run_cmd([sys.executable, "-c", code, str(work), str(os.getpid())], timeout=120)
+            run([sys.executable, "-c", INTERRUPT_CODE, str(work), str(os.getpid())], env=env, timeout=120)
         except KeyboardInterrupt:
             interrupted = True
+        assert interrupted
+        pid = _ints(work / "pid.txt")[0]
+        assert _wait_dead(pid, dead_budget_s), "預設行為：KeyboardInterrupt 傳出後子行程已被殺掉（標準庫不會在中斷時回收，殭屍不算活著）"
+        assert not (work / "sigint.log").exists(), "預設不得對子行程送 SIGINT"
     finally:
         signal.signal(signal.SIGINT, previous)
-    assert interrupted
-    pid = _ints(work / "pid.txt")[0]
-    assert _wait_dead(pid), "預設行為：KeyboardInterrupt 傳出後子行程已被殺掉（標準庫不會在中斷時回收，殭屍不算活著）"
-    assert not (work / "sigint.log").exists(), "預設不得對子行程送 SIGINT"
+        _reap_tagged(_ints(work / "pid.txt"), tag)
+
+
+@pytest.mark.posix_only
+def test_default_interrupt_probe_leaves_no_child_when_run_cmd_regresses(tmp_path):
+    # 審查 STAGE3-99b39e3-1：受測的 run_cmd 回歸成「被中斷卻不殺子行程」時，E-7 要紅，但不得留下永久存活的子行程。
+    tag = secrets.token_hex(8)
+    work = tmp_path / "interrupt"
+
+    def regressed_run_cmd(argv, *, env=None, timeout=None):
+        process = subprocess.Popen(argv, env=env)
+        process.wait()                       # 被中斷時 KeyboardInterrupt 直接往上傳，子行程沒人管
+
+    try:
+        with pytest.raises(AssertionError):
+            _check_default_interrupt(work, regressed_run_cmd, tag=tag, dead_budget_s=1.0)
+        alive = [pid for pid in _ints(work / "pid.txt") if _alive(pid)]
+        assert alive == [], f"E-7 失敗後仍有存活的子行程：{alive}"
+    finally:
+        _reap_tagged(_ints(work / "pid.txt"), tag)   # 這個回歸測試自己不得留下行程（即使它轉紅）
