@@ -21,6 +21,8 @@ usage() {
 本工具只封裝 gate 已驗證的 Linux／Windows 候選 bundle，不會建置或修改執行檔；輸出目錄不得已存在。
 符號目錄是 mkbundle（--symbols-out／-SymbolsOut）與同一次建置一起產生的除錯資訊，另封裝成
 serialwrap-<版本>-linux-x86_64-debug.tar.gz 與 serialwrap-<版本>-windows-x86_64-debug.zip；與 bundle 不配對即拒絕。
+gate_shared.sh 的 Linux 候選符號在 target/s2-par/gpz/gate-shared/<run-id>/candidate-bundle-debug（不在共用證據目錄內），
+須以 --linux-symbols 明確指定。
 Release 頁面內容由 scripts/rust/release_notes.py 依 changelog.d/ 產生（含相對上一個 RC 的變更）；上一個 RC 的 tag 須在本機（git fetch --tags）。
 EOF
 }

@@ -25,7 +25,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   echo "gate_shared.sh dry-run：候選 artifact 與共用證據目錄 $RUN_DIR"
   echo "執行：source scripts/rust/gate_prereqs.sh --gate；失敗原因記錄到 $RUN_DIR/logs/gate-prereqs.log，driver.tsv 保留原始結束碼，driver 以結束碼 4 停止。"
   echo "執行：cargo build --workspace --bins；cargo build --workspace --bins --release --target x86_64-unknown-linux-gnu。"
-  echo "執行：scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out $RUN_DIR/candidate-bundle；以同 HEAD Stage 2 bundle 綁定 s24_ab，並在 pytest 設 SERIALWRAP_CLI_EXE、SERIALWRAP_DAEMON_EXE、SW_BUNDLE。"
+  echo "執行：scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out $RUN_DIR/candidate-bundle --symbols-out <LOG_DIR>/candidate-bundle-debug；以同 HEAD Stage 2 bundle 綁定 s24_ab，並在 pytest 設 SERIALWRAP_CLI_EXE、SERIALWRAP_DAEMON_EXE、SW_BUNDLE。"
   echo "執行：env SW_RESOURCE_REPORT=<L1> SERIALWRAP_COVERAGE_RUN_DIR=<COVERAGE> SERIALWRAP_COVERAGE_LABEL=python-linux python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close --junitxml=<JUNIT>。"
   echo "執行：cargo test --workspace；python3 scripts/rust/cargo_l1_results.py --platform linux --out <L1> -- --workspace --features test-fakes -- --skip cap_。"
   echo "執行：python3 scripts/rust/cargo_l1_results.py --platform linux --out <L1> -- --workspace --features test-fakes；python3 scripts/rust/import_cargo_results.py --label rust-linux --platform linux --include-cap posix_pty --include-cap process_rpc -- --workspace --features test-fakes。"
@@ -91,8 +91,10 @@ run_capture "$LOG_DIR/build-release.log" cargo build --workspace --bins --releas
 [[ "$LAST_RC" == 0 ]] || exit "$LAST_RC"
 mkdir -p "$RUN_DIR"
 S24_BUNDLE="$RUN_DIR/candidate-bundle"
+# v053 S3：正式候選的符號另存。共用證據目錄只允許候選 bundle，符號目錄改放本次 LOG_DIR（持久、不是 gate 證據）；
+# publish_rc_assets.sh 以 --linux-symbols 指向這裡，與候選 bundle 不配對即拒絕。
 run_capture "$LOG_DIR/build-s24-release-bundle.log" bash scripts/rust/mkbundle.sh \
-  --release-bundle --stage 2 --profile release --out "$S24_BUNDLE"
+  --release-bundle --stage 2 --profile release --out "$S24_BUNDLE" --symbols-out "$LOG_DIR/candidate-bundle-debug"
 [[ "$LAST_RC" == 0 ]] || exit "$LAST_RC"
 S24_BUNDLE_CLI="$(realpath -e "$S24_BUNDLE/bin/serialwrap")"
 S24_BUNDLE_DAEMON="$(realpath -e "$S24_BUNDLE/bin/serialwrapd")"

@@ -260,9 +260,11 @@ if (-not $PrebuiltBinDir) {
 
 # 剝除 $builtDir\<名稱> 的符號：除錯資訊另存成 $SymbolStage\<名稱>.debug，剝除後的執行檔寫到 $SymbolStage\<名稱>。
 # cargo 產物原地不動。PE 沒有 build-id，配對由 SYMBOLS.json 記錄的 SHA-256 負責。
+# validate 只看得到剝除後的 bundle；剝除前先以共用檢查器掃 cargo 原檔（含符號表與除錯字串），測試鉤子檢查不因剝除而變弱。
 function Split-ReleaseSymbols([string]$Name) {
     $source = Join-Path $builtDir $Name
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { Fail "找不到 $source" }
+    Invoke-Native $HostPython @('-I', '-B', (Join-Path $ScriptRoot 'check_test_hook_markers.py'), '--binary', $source) "測試鉤子檢查（剝除前）$Name" | Out-Host
     Invoke-Native $Objcopy @('--only-keep-debug', $source, (Join-Path $SymbolStage "$Name.debug")) "objcopy --only-keep-debug $Name" | Out-Host
     Invoke-Native $Objcopy @('--strip-all', $source, (Join-Path $SymbolStage $Name)) "objcopy --strip-all $Name" | Out-Host
 }
@@ -302,6 +304,7 @@ if (-not $PrebuiltBinDir) {
     if ($Com0comZip) { Split-ReleaseSymbols 'sw-com0com-helper.exe' }
 } else {
     # 預編執行檔必須已剝除，並附同一次建置的 <名稱>.debug；validate 與 SYMBOLS.json 會核對殘留與雜湊。
+    # 這條路徑拿不到剝除前的原檔，validate 的測試鉤子檢查只涵蓋剝除後的執行檔；呼叫端須自行對原檔跑 check_test_hook_markers.py。
     $builtDir = (Resolve-Path -LiteralPath $PrebuiltBinDir).Path
     foreach ($name in $releaseBinaries) {
         foreach ($file in $name, "$name.debug") {

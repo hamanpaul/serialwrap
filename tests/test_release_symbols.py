@@ -92,7 +92,21 @@ def test_mkbundle_splits_symbols_before_the_code_fingerprint() -> None:
     assert re.search(r'DAEMON_SRC="\$SYMBOL_STAGE/serialwrapd"', code[daemon_split:early_fp])
     # CLI 在建置後剝除，Stage 1 的 daemon 也在這裡剝除；兩者都要在測試鉤子檢查與組裝之前。
     cli_split = code.index('split_release_symbols "$BIN_SRC"')
-    assert cli_split < code.index('check_test_hook_markers.py"') < code.index("assemble_bundle\n")
+    hook_checks = [m.start() for m in re.finditer(r'check_test_hook_markers\.py"', code)]
+    assert any(cli_split < pos < code.index("assemble_bundle\n") for pos in hook_checks), (
+        "剝除後、組裝前必須再以測試鉤子檢查器掃實際放進 bundle 的執行檔"
+    )
+    # 測試鉤子檢查不得因剝除而變弱：剝除前先掃 cargo 原檔（含符號表與除錯字串，與剝除前同強度）。
+    raw_check = re.search(
+        r'check_test_hook_markers\.py" \\\n\s*--binary "\$BIN_SRC" --binary "\$DAEMON_SRC"\n',
+        code[code.index('DAEMON_SRC="$BUILD_DIR/serialwrapd"\nCLI_NAME=') : cli_split],
+    )
+    assert raw_check is not None, "CLI 剝除前必須先以測試鉤子檢查器掃 cargo 原檔"
+    stage23_early = code.index('if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then\n  (cd "$REPO_ROOT"')
+    assert re.search(
+        r'check_test_hook_markers\.py" --binary "\$DAEMON_SRC"\n\s*split_release_symbols "\$DAEMON_SRC"',
+        code[stage23_early:early_fp],
+    ), "Stage 2／3 的 daemon 在指紋前剝除，剝除前也必須先掃 cargo 原檔"
     # 符號檔與 SYMBOLS.json 由共用工具寫出並驗證 build-id；不得寫進版本根（安裝包）。
     assert "release_symbols.py\" write-manifest" in code
     assert "release_symbols.py\" verify-dir" in code
@@ -108,6 +122,9 @@ def test_mkbundle_windows_splits_symbols_before_the_code_fingerprint() -> None:
     body = split.group(0)
     assert "--only-keep-debug" in body and "--strip-all" in body
     assert body.index("--only-keep-debug") < body.index("--strip-all")
+    # 測試鉤子檢查不得因剝除而變弱：validate 只看得到剝除後的 bundle，剝除前先掃 cargo 原檔。
+    assert "check_test_hook_markers.py" in body, "Split-ReleaseSymbols 剝除前必須先以共用檢查器掃 cargo 原檔"
+    assert body.index("check_test_hook_markers.py") < body.index("--only-keep-debug")
     daemon_split = code.index("Split-ReleaseSymbols 'serialwrapd.exe'")
     fingerprint = code.index("$fingerprint = (Get-Sha256 (Join-Path $SymbolStage 'serialwrapd.exe'))")
     assert daemon_split < fingerprint, "Stage 2 daemon 必須在計算指紋之前剝除符號"
@@ -115,6 +132,27 @@ def test_mkbundle_windows_splits_symbols_before_the_code_fingerprint() -> None:
     assert "Split-ReleaseSymbols 'sw-com0com-helper.exe'" in code
     assert "release_symbols.py') 'write-manifest'" in code or "release_symbols.py'), 'write-manifest'" in code
     assert "--pairing" not in code, "配對方式由平台決定，不得由呼叫端覆寫"
+
+
+@pytest.mark.memory_only
+def test_gate_shared_keeps_symbols_outside_the_shared_evidence_dir() -> None:
+    """gate_shared.sh 的候選 bundle 位於共用證據目錄；gate_shared_evidence init 拒絕候選 bundle 以外的內容。
+
+    mkbundle 預設把符號寫到 <--out>-debug（與候選 bundle 同層），所以 gate 必須明確把符號目錄指到共用證據目錄之外。
+    """
+    code = _code((ROOT / "scripts" / "rust" / "gate_shared.sh").read_text(encoding="utf-8"))
+    call = re.search(
+        r'bash scripts/rust/mkbundle\.sh \\\n  --release-bundle --stage 2 --profile release --out "\$S24_BUNDLE"(?P<rest>[^\n]*)\n',
+        code,
+    )
+    assert call is not None, "gate_shared.sh 找不到候選 bundle 的 mkbundle 呼叫"
+    symbols = re.search(r'--symbols-out "(?P<path>[^"]+)"', call.group("rest"))
+    assert symbols is not None, "gate_shared.sh 必須以 --symbols-out 指定符號目錄，不得落在預設的 <--out>-debug"
+    path = symbols.group("path")
+    assert not path.startswith(("$RUN_DIR", "$S24_BUNDLE", "$OUT_ROOT")), path
+    # RC 封裝（publish_rc_assets.sh --linux-symbols）要用同一次建置的符號，符號目錄必須持久，不能放 TMPDIR。
+    assert path.startswith("$LOG_DIR/"), path
+    assert re.search(r'^LOG_DIR="\$ROOT/target/', code, re.M), "LOG_DIR 必須是 repo target/ 下的持久目錄"
 
 
 @pytest.mark.memory_only

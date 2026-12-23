@@ -351,6 +351,8 @@ if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
   fi
   if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
     # 指紋取剝除後、實際放進 bundle 的 daemon：剝除必須在計算指紋之前（v053 S3）。
+    # 剝除前先掃 cargo 原檔（含符號表與除錯字串），測試鉤子檢查不因剝除而變弱。
+    python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$DAEMON_SRC"
     split_release_symbols "$DAEMON_SRC"
     DAEMON_SRC="$SYMBOL_STAGE/serialwrapd"
   fi
@@ -399,6 +401,9 @@ if [[ ! -x "$BIN_SRC" || ! -x "$DAEMON_SRC" ]]; then
   exit 1
 fi
 if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  # 測試鉤子檢查先掃剝除前的 cargo 原檔（含符號表與除錯字串，與剝除前同強度），剝除後再掃實際放進 bundle 的檔案。
+  python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
+    --binary "$BIN_SRC" --binary "$DAEMON_SRC"
   # 剝除 CLI（Stage 1 的 daemon 也在這裡剝除；Stage 2／3 的 daemon 已在計算指紋前剝除），檢查與組裝都用剝除後的檔案。
   split_release_symbols "$BIN_SRC"
   BIN_SRC="$SYMBOL_STAGE/$CLI_NAME"
