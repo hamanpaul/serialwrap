@@ -5869,6 +5869,9 @@ impl ManagerExec {
         let env = self.shared.env.clone();
         let wal = self.shared.wal.clone();
         let warn = self.shared.warn.clone();
+        let yields_to_human_line = self
+            .fence
+            .with(|f| f.login_yields_to_human_line == Some((epoch, fsm_gen)));
         let control = control.clone();
         let _ = std::thread::Builder::new()
             .name(format!("serialwrap-login-{}", profile.com))
@@ -5907,7 +5910,12 @@ impl ManagerExec {
                     cancel: &cancel,
                     class: crate::tx_writer::TxClass::LoginProbe,
                 };
-                let result = crate::login_fsm::run_login_plan(&io, &profile, &plan, &*env);
+                let run = if yields_to_human_line {
+                    crate::login_fsm::run_login_plan_unless_human_line
+                } else {
+                    crate::login_fsm::run_login_plan
+                };
+                let result = run(&io, &profile, &plan, &*env);
                 // issue 361（OD-121 D7 b）：命中來源只在 debug 等級輸出，只有步驟與規則名稱。
                 let matches = rx.take_login_matches();
                 if crate::login_wait::login_debug_enabled(env.var("SERIALWRAP_LOG_LEVEL").as_deref()) {

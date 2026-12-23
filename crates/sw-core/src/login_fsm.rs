@@ -223,13 +223,21 @@ pub fn run_login_plan(
     }
 }
 
-/// issue 361（R361-4）：log 不停時的重探專用入口（尚未接線：行為與 `run_login_plan` 相同）。
+/// issue 361（R361-4）：log 不停時的重探專用入口。第一個 TX 之前再查一次 human 行與半行（與人機仲裁閘門同一個判斷），
+/// 在途就取消且零 TX——登入先送的空行會替人按下 Enter。
+///
+/// 檢查之後到第一個 TX 之間不會再出現 human 行：呼叫端在這個 run 起跑前已設 `login_probe_guard`，human TX 被 fence 擋下。
 pub fn run_login_plan_unless_human_line(
     io: &LoginIo,
     p: &SessionProfile,
     plan: &LoginPlan,
     env: &dyn SysEnv,
 ) -> Option<LoginOutcome> {
+    #[cfg(feature = "test-fakes")]
+    io.rx.run_before_busy_login_hook_for_test();
+    if io.rx.human_line_snapshot(io.clock.mono_ns()).in_flight() {
+        return Some(LoginOutcome::Aborted(LoginAbort::HumanLine));
+    }
     run_login_plan(io, p, plan, env)
 }
 

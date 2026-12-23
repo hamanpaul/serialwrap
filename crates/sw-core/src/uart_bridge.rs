@@ -6770,6 +6770,13 @@ pub(crate) struct HumanLineSnapshot {
     pub(crate) settled_at: Option<Mono>,
 }
 
+impl HumanLineSnapshot {
+    /// issue 364／264 H2：human 行在途或半行在途任一成立。
+    pub(crate) fn in_flight(&self) -> bool {
+        self.lines > 0 || self.half_line
+    }
+}
+
 /// reader thread 的依賴（Task 10 Produces）。
 pub struct ReaderCtx {
     pub com: String,
