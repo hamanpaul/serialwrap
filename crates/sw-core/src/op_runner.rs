@@ -34,7 +34,7 @@ use crate::login_fsm::LoginOutcome;
 use crate::mailbox::ControlEvent;
 use crate::quiet_gate::is_reboot_command;
 use crate::session_core::OpGrant;
-use crate::tx_writer::{FenceReject, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
+use crate::tx_writer::{FenceReject, OpId, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{
     LineDecisionObservation, LineQuietWait, OpAuthority, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult,
     WaitMatchOutcome,
@@ -1803,12 +1803,18 @@ fn recover_after_failure(
             last_rx_wal_seq,
         };
     }
-    if !begin_general_recovery(ctx, grant) {
+    let Some(rescue_op) = begin_general_recovery(ctx, grant) else {
         drop(timeout_rescue_guard.take());
         return OpOutcome::CommandResult(
             pydict! { "ok" => false, "error_code" => "FLUSHED_BY_RECOVERY" },
         );
-    }
+    };
+    // issue 418：救援鍵以 actor 配發的專用 op id 送出（Python 固定以 `system:recover` 送出，與命令的撤銷無關）。
+    // `command.cancel` 只撤銷命令 op，救援鍵照送；epoch、凍結、交接、quiet、WAL 等查核仍由 fence 以同一世代套用。
+    let rescue_grant = OpGrant {
+        op_id: rescue_op,
+        ..grant.clone()
+    };
     let prompt_re = compile_or_never(prompt_regex);
     for (index, recovery_key) in ctx.profile.template.timeout_recovery_keys.iter().enumerate() {
         let name = recovery_key.name();
@@ -1816,7 +1822,7 @@ fn recover_after_failure(
         let report = if index == 0 {
             send_with_enqueue_hook(
                 ctx,
-                grant,
+                &rescue_grant,
                 recovery_key.payload(),
                 SendMeta {
                     class: TxClass::SystemRecoverKey,
@@ -1830,7 +1836,7 @@ fn recover_after_failure(
         } else {
             send(
                 ctx,
-                grant,
+                &rescue_grant,
                 recovery_key.payload(),
                 TxClass::SystemRecoverKey,
                 "system:recover",
@@ -1923,10 +1929,11 @@ fn recover_after_failure(
     }
 }
 
-/// 讓 actor 先公布 recovery input epoch、清掉 deferred 與已排隊的舊 human input。
+/// 讓 actor 先公布 recovery input epoch、清掉 deferred 與已排隊的舊 human input，並取得救援鍵專用的 op id。
 ///
-/// actor 以 `op_id`／bridge epoch 驗證仍在途；取消、drain、shutdown 或 actor 結束時不等待無限期 ACK。
-fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> bool {
+/// actor 以 `op_id`／bridge epoch 驗證仍在途；drain、shutdown 或 actor 結束時不等待無限期 ACK。命令已被
+/// `command.cancel` 撤銷不是放棄的理由（issue 418：救援鍵不受命令取消影響）。
+fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> Option<OpId> {
     let (reply, ack) = bounded(1);
     if ctx
         .control
@@ -1937,7 +1944,7 @@ fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> bool {
         })
         .is_err()
     {
-        return false;
+        return None;
     }
     let permit = TxPermit {
         op_id: grant.op_id,
@@ -1955,14 +1962,15 @@ fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> bool {
     };
     loop {
         match ack.recv_timeout(Duration::from_millis(20)) {
-            Ok(valid) => return valid,
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return false,
+            Ok(rescue_op) => return rescue_op,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return None,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                // 命令 op 已撤銷（`Cancelled`）仍等 actor 的 ACK；只有凍結或連線世代失效才放棄。
                 if matches!(
                     ctx.tx.fence_verdict(&permit),
-                    Err(FenceReject::Frozen | FenceReject::Cancelled | FenceReject::StaleEpoch)
+                    Err(FenceReject::Frozen | FenceReject::StaleEpoch)
                 ) {
-                    return false;
+                    return None;
                 }
             }
         }

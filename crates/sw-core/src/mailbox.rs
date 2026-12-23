@@ -112,10 +112,11 @@ pub enum ControlEvent {
         after_rx_seq: Option<u64>,
     },
     /// 一般逾時恢復的開始屏障：actor 先依 op／bridge 世代驗證並使 deferred human 輸入失效，再允許 OpRunner 送鍵。
+    /// 仍在途時回覆救援鍵專用的新 op id（issue 418：不受命令取消撤銷命令 op 的影響），否則回 `None`。
     RecoveryStart {
         op_id: OpId,
         epoch: u64,
-        reply: Sender<bool>,
+        reply: Sender<Option<OpId>>,
     },
     LoginFinished {
         epoch: u64,
