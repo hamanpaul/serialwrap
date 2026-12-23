@@ -953,6 +953,29 @@ fn start_log(rig: &ServiceRig) -> String {
         .to_string()
 }
 
+/// issue 353 第 2 項：等 human console 收到 `marker` 至少 `count` 次。console 由 hub 執行緒非同步寫入，裝置 RX、
+/// reader 與 hub 都依序處理；呼叫端選一個在受測回顯之後才出現的標記，收到它就代表回顯已送達 console。
+/// 10 秒是安全網，不是判定依據。
+fn wait_console_marker_count(
+    console: &sw_pal::fakes::console::FakeConsoleRef,
+    marker: &str,
+    count: usize,
+    label: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = String::from_utf8_lossy(&console.written()).into_owned();
+        if text.matches(marker).count() >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "等待逾時（10s）：{label}；console={text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn register_secret_echo(rig: &ServiceRig, secret: &str) -> Vec<PyValue> {
     let mut rows = Vec::new();
     support::wait_until("event observer 記錄 secret 回顯", || {
@@ -2415,6 +2438,17 @@ fn issue311_console_unlock_echo_is_masked_in_human_console() {
         .send(format!("{SECRET}\r\nlocked console\r\n").into_bytes())
         .expect("釋放 human console unlock echo");
 
+    // issue 353 第 2 項：human console 由 hub 執行緒非同步寫入（reader：WAL → observer → RX 視窗 → hub 佇列），下面等到
+    // event 記錄回顯時 console 可能還沒收到（v0.5.1 加壓紀錄：console 只有 "rebooting\r\nlocked console\r\n"）。
+    // secret 之前 DUT 只對空行辨識回過 1 行 `locked console`，回顯之後緊接第 2 行；裝置 RX、reader 與 hub 都依序處理，
+    // console 收到第 2 行就代表回顯本身已送達 console，reader 也已處理完回顯（WAL、mirror、agent log 已寫入）。
+    // 這個條件不看回顯是否遮罩，下面照舊逐一斷言。
+    wait_console_marker_count(
+        &console,
+        "locked console\r\n",
+        2,
+        "human console 收到回顯之後的 locked console",
+    );
     let mut rows = Vec::new();
     support::wait_until("console unlock event 記錄回顯", || {
         let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
