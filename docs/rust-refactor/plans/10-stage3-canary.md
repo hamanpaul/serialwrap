@@ -1293,7 +1293,7 @@ R12-01 另加下表（主檔 `core_portable` 的合成資料驗 manifest／凍�
 
 **測試責任：** gb10 的 Claude session（先提交紅燈測試）
 **實作責任：** gb10 的 Claude session；terra 獨立審查一至兩輪，重型／原生執行交編排者或 a250113
-**Changelog fragment:** `changelog.d/rust-p9-04-release-check.md`
+**Changelog fragment:** rust-p9-04-release-check.md（已收斂進 `CHANGELOG.md` 0.5.2 段落）
 **BLOCKED-OWNER:** BO-P9-15（`WindowsProbe.device_exclusive_open` 在真實 COM 上的實測）；BO-P9-01 的前置。
 
 規格 §15.9.1 第 3 步：「停止 A 的 daemon，確認程序、handle、鎖及相關子程序釋放；釋放不明時立即停止，不開始 B」。
@@ -1595,7 +1595,7 @@ def test_posix_probe_sees_pty_holder_then_release():
 
 **測試責任：** gb10 的 Claude session（先提交紅燈測試）
 **實作責任：** gb10 的 Claude session；terra 獨立審查一至兩輪，重型／原生執行交編排者或 a250113
-**Changelog fragment:** `changelog.d/rust-p9-05-dut-state.md`
+**Changelog fragment:** rust-p9-05-dut-state.md（已收斂進 `CHANGELOG.md` 0.5.2 段落）
 **BLOCKED-OWNER:** BO-P9-02、BO-P9-03（實機 `dut.reset_argv`／`fingerprint_argv` 由擁有者依 bench 提供並實跑）。
 
 L1.5 的 DUT 與 daemon 由 func-test runner 每個 case 自行啟停（P2 Task 10），本模組**不**啟動模擬器；只負責每側的全新實例目錄、artifact 選定 env，以及 L2／L3 bench 的乾淨狀態檢查。
@@ -1759,7 +1759,7 @@ def test_b_instance_never_reuses_a_root(tmp_path):
 
 - runner 由 5B 內部依案例在 `tests/acceptance/cases.yaml` 的 `suite` 分派，T3 manifest 格式不變，一層仍只指定一個 `suite.adapter`。
 - 尚未交付的 runner 一律 fail closed：該側 `INFRA_ERROR`，notes 記 `"unsupported runner: <suite> (<n> cases)"`。已支援部分的成功不能代表整個出口。
-- 每個子 PR 各有一份 changelog fragment：`changelog.d/rust-p9-05b1-suite-core-functest.md`、rust-p9-05b2-contract-blackbox.md、rust-p9-05b3-l2-l3.md、rust-p9-05b4-windows.md（後三份隨各子 PR 新增）。
+- 每個子 PR 各有一份 changelog fragment：rust-p9-05b1-suite-core-functest.md（已收斂進 `CHANGELOG.md` 0.5.2 段落）、rust-p9-05b2-contract-blackbox.md、rust-p9-05b3-l2-l3.md、rust-p9-05b4-windows.md（後三份隨各子 PR 新增）。
 
 **2026-12-01 裁決的落實**（編排者裁決「T5B（suite adapter）設計對照」13 項，以及擁有者裁決「T5B 第 10 項：Windows 出口的 BLOCKED-OWNER 案例」）。本段與下方舊文字衝突時，以本段為準：
 
@@ -1982,7 +1982,7 @@ def run(m, side, inst, *, run, spawn, now, probe, case_ids) -> SuiteRun
 
 **測試責任：** gb10 的 Claude session（先提交紅燈測試）
 **實作責任：** gb10 的 Claude session；terra 獨立審查一至兩輪，重型／原生執行交編排者或 a250113
-**Changelog fragment:** `changelog.d/rust-p9-06-ab-runner.md`
+**Changelog fragment:** rust-p9-06-ab-runner.md（已收斂進 `CHANGELOG.md` 0.5.2 段落）
 **BLOCKED-OWNER:** BO-P9-01／02／03／15／16；需實機者整案由 a250113 執行，Linux 軟體 L1.5 由編排者安排。BO-P9-04／05 已撤銷，不安排長跑。
 
 **拆分（2026-12-02 編排者裁決「T6（ab_runner）設計對照」第 1 項；依 OD-112，擁有者可推翻）**：比照 5B，本 Task 拆成兩個子 PR。
