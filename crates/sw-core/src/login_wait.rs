@@ -9,7 +9,7 @@
 //! 新路徑共同遵守 R361-5：只看本步邊界之後的內容；本步 TX 的回顯行、bootloader prompt、human TX 那一行的剩餘文字
 //! 都不得當成 prompt。所有 regex 都在 [`LoginWindow`] 的副本上執行，不持有 RX 視窗鎖。
 
-use sw_proto::pycompat::clean_text;
+use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges};
 use sw_proto::pyre::{compile, compile_open_ended, PyFlags, PyMatch, PyRegex};
 
 use crate::reprobe::UBOOT_FALLBACK_PROMPTS;
@@ -151,7 +151,7 @@ pub(crate) struct PromptJudge<'a> {
     anchor: Option<ReadyAnchor<'a>>,
     /// login 步：已登入紀錄（`Last login: `）不是登入提示。
     skip_login_records: bool,
-    /// login 與 password 步的 prompt_regex：發布邊界之後已出現 shell prompt 就不採用，以免把帳密送進 shell。
+    /// login 與 password 步的 prompt_regex：提示之後已出現 shell prompt 就不採用，以免把帳密送進 shell。
     shell_prompt: Option<&'a PyRegex>,
 }
 
@@ -245,11 +245,13 @@ impl<'a> PromptJudge<'a> {
             let state = &w.text[..end];
             // 本步邊界之後的內容本身要命中；而且必須是「夠快的等待者」在原視窗就看得到的命中，避免邊界落在行中間時
             // 把後半行當成一整行。
-            if self.fresh_state_matches(&state[fresh..])
-                && (fresh == 0 || window_matches(self.re, state))
+            let Some(hint_end) = self.fresh_state_match(&state[fresh..]) else {
+                continue;
+            };
+            if (fresh == 0 || window_matches(self.re, state))
                 && !self.shell_prompt_after(
                     w,
-                    end,
+                    fresh + hint_end,
                     &w.publications[index + 1..],
                     cursor.clone(),
                     &mut shell_prompt_end,
@@ -262,12 +264,15 @@ impl<'a> PromptJudge<'a> {
         false
     }
 
-    /// `end` 之後的內容，在之後任一發布邊界或目前視窗已出現符合 prompt_regex 的行：板子在 shell，較早的 login／password
-    /// 提示不算數。`found` 記下上次找到的位置，連續否決很多邊界時不必每次重找。
+    /// 提示之後已出現 shell prompt：提示所在行的行終止符（LF）之後，有某一行符合 prompt_regex，看目前視窗與之後任一發布
+    /// 邊界的狀態。板子在 shell，這個 login／password 提示不算數。
+    ///
+    /// 提示所在行本身的延續一律不算，不論分幾批、含不含 `# `／`$ `，也包括只以 CR 重畫的內容：那是同一行的 log。
+    /// `hint_end` 為提示文字的結尾；`found` 記下上次找到的位置，連續否決很多邊界時不必每次重找。
     fn shell_prompt_after(
         &self,
         w: &LoginWindow,
-        end: usize,
+        hint_end: usize,
         later: &[u64],
         mut cursor: CharCursor<'_>,
         found: &mut usize,
@@ -276,8 +281,17 @@ impl<'a> PromptJudge<'a> {
         let Some(prompt) = self.shell_prompt else {
             return false;
         };
-        let prompt_in =
-            |state_end: usize| state_end > end && window_matches(prompt, &w.text[end..state_end]);
+        let Some(next_line) = w.text[hint_end..].find('\n').map(|n| hint_end + n + 1) else {
+            return false;
+        };
+        let is_prompt = |line: &str| !self.excluded(line);
+        let prompt_in = |state_end: usize| {
+            state_end > next_line && {
+                let text = &w.text[next_line..state_end];
+                first_match(prompt, &clean_text(text), is_prompt).is_some()
+                    || first_match(prompt, text, is_prompt).is_some()
+            }
+        };
         if prompt_in(*found) || prompt_in(w.text.len()) {
             return true;
         }
@@ -304,33 +318,25 @@ impl<'a> PromptJudge<'a> {
         w.text[from..].find('\n').map(|n| from + n + 1)
     }
 
-    fn fresh_state_matches(&self, text: &str) -> bool {
-        self.accepts(&clean_text(text)) || self.accepts(text)
-    }
-
-    /// `text` 有命中，且命中的行不在排除清單（R361-5 第 2 項）。
-    fn accepts(&self, text: &str) -> bool {
-        let mut pos = 0;
-        for _ in 0..EXCLUDED_MATCHES_MAX {
-            let Some(found) = self.re.search_from(text, pos) else {
-                return false;
-            };
-            let (start, end) = touched_lines(text, found);
-            if !text[start..end].split('\n').any(|line| self.excluded(line)) {
-                return true;
-            }
-            if end == text.len() {
-                return false;
-            }
-            pos = text[..=end].chars().count();
+    /// `text`（一個狀態中本步邊界之後的內容）有命中，且命中的行不在排除清單；回傳命中文字結尾在 `text` 的位元組偏移。
+    fn fresh_state_match(&self, text: &str) -> Option<usize> {
+        let usable = |line: &str| {
+            !self.excluded(line) && !(self.skip_login_records && is_login_record(&clean_text(line)))
+        };
+        if first_match(self.re, &clean_text(text), usable).is_some() {
+            let (cleaned, sources) = clean_text_with_source_ranges(text);
+            let end = first_match(self.re, &cleaned, usable)?;
+            // 命中文字的最後一個字元在原文的位置。
+            let last = cleaned[..end].chars().count().checked_sub(1);
+            return Some(last.map_or(0, |last| sources[last].end));
         }
-        false
+        first_match(self.re, text, usable)
     }
 
+    /// R361-5 第 2 項：本步 TX 的回顯行與 bootloader prompt 都不是提示，也不是 shell prompt。
     fn excluded(&self, line: &str) -> bool {
         let line = clean_text(line);
         has_tx_echo(&line, self.step.payload)
-            || (self.skip_login_records && is_login_record(&line))
             || self.bootloader.iter().any(|re| re.search(&line).is_some())
     }
 }
@@ -550,6 +556,22 @@ impl<'a> ReadyAnchor<'a> {
         }
         tried.prompt && !tried.bootloader
     }
+}
+
+/// `re` 在 `text` 的第一個「觸及的行都合用」的命中；回傳命中文字（去掉尾端空白與換行）結尾的位元組偏移。
+fn first_match(re: &PyRegex, text: &str, usable: impl Fn(&str) -> bool) -> Option<usize> {
+    let mut pos = 0;
+    for _ in 0..EXCLUDED_MATCHES_MAX {
+        let (start, end) = touched_lines(text, re.search_from(text, pos)?);
+        if text[start..end].split('\n').all(&usable) {
+            return Some(start + text[start..end].trim_end().len());
+        }
+        if end == text.len() {
+            return None;
+        }
+        pos = text[..=end].chars().count();
+    }
+    None
 }
 
 /// 絕對字元偏移換算成 `text` 的位元組偏移；偏移遞增時整段文字只走一次。
@@ -930,6 +952,28 @@ mod tests {
         ] {
             assert_eq!(is_login_record(line), want, "{line:?}");
         }
+    }
+
+    #[test]
+    fn i361_shell_prompt_is_searched_only_after_hint_line_end() {
+        // 行終止符從提示文字本身往後找：可能就在提示那一次發布裡，中間也可能夾控制序列。
+        let login = compile(r"login: ?$", PyFlags(0)).unwrap();
+        let prompt = compile(r".*[#>] $", PyFlags(0)).unwrap();
+        let judge = |pieces: &[&str]| {
+            let ends: Vec<u64> = (1..=pieces.len())
+                .map(|n| pieces[..n].concat().chars().count() as u64)
+                .collect();
+            PromptJudge::new("", &login, step(0, ""), &[], StepKind::Login, &prompt)
+                .judge(&window(&pieces.concat(), &ends), &|| false)
+        };
+        let adopted = Some(LoginMatchRule::Boundary);
+        let hint = "\r\nopi \x1b[1mlogin: \x1b[0m";
+        let hint_line = format!("{hint}\r\n");
+        assert_eq!(judge(&[&hint_line, "root@t:~# ", "LOG"]), None);
+        assert_eq!(judge(&[hint, "\r\nroot@t:~# ", "LOG"]), None);
+        assert_eq!(judge(&[hint, "[ 6.0] port # ", "3"]), adopted, "同一行的延續");
+        assert_eq!(judge(&[hint, "\r\x1b[K[ 6.0] port # ", "3"]), adopted, "CR 重畫仍是同一行");
+        assert_eq!(judge(&[&hint_line, "=> ", "LOG"]), adopted, "bootloader prompt 不是 shell prompt");
     }
 
     #[test]
