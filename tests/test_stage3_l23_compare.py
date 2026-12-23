@@ -460,6 +460,46 @@ def test_side_findings(tmp_path: Path, side: str, suite_status: str, unrequired:
                 assert row["report_ref"] == f"r1-{side.upper()}/report"
 
 
+@pytest.mark.parametrize(("side", "verdict"), [
+    pytest.param("a", "PASS", id="a_pass"),
+    pytest.param("a", "FAIL", id="a_fail"),
+    pytest.param("b", "PASS", id="b_pass"),
+    pytest.param("b", "FAIL", id="b_fail"),
+])
+def test_unrequired_row_breaks_integrity(tmp_path: Path, side: str, verdict: str):
+    """不在必要集合的結果列（CP-7、L23-8）：該側不完整；FAIL 只列為未核實，不得成為產品 FAIL。"""
+    for layer in LAYERS:
+        bench = _Bench(tmp_path / layer, layer)
+        for name in ("a", "b"):
+            bench.run_side(name, extra=[_row("not-a-required-case", verdict)] if name == side else [])
+
+        result = _compare(bench)
+
+        assert result["integrity"] == {"a": side != "a", "b": side != "b"}, (layer, result["integrity_problems"])
+        assert any("not-a-required-case" in problem for problem in result["integrity_problems"][side])
+        assert result["product_failures"] == [] and result["b_failures"] == []
+        assert result["verdict"] == "INCOMPLETE", (layer, result)
+        unverified = [(row["case"], row["source_ref"]) for row in result["unverified_failures"]]
+        index = len(bench.required)
+        expected = [("not-a-required-case", f"{bench.report_rel}#/results/{index}")] if (side, verdict) == ("b", "FAIL") else []
+        assert unverified == expected
+
+
+def test_unrequired_row_does_not_hide_required_failure(tmp_path: Path):
+    """必要案例的產品 FAIL 照常保留，不因同一份報告多出一列而降級。"""
+    for layer in LAYERS:
+        bench = _Bench(tmp_path / layer, layer)
+        failed = bench.required[3]
+        bench.run_side("a")
+        bench.run_side("b", {failed: "FAIL"}, extra=[_row("not-a-required-case", "FAIL")])
+
+        result = _compare(bench)
+
+        assert result["verdict"] == "FAIL" and result["b_failures"] == [failed]
+        assert [row["case"] for row in result["product_failures"]] == [failed]
+        assert [row["case"] for row in result["unverified_failures"]] == ["not-a-required-case"]
+
+
 def test_side_findings_match_compare_source(tmp_path: Path):
     for layer in LAYERS:
         bench = _Bench(tmp_path / layer, layer)
