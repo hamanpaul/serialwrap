@@ -11,7 +11,7 @@
 用法：
 
   python3 scripts/ci/shard_tests.py verify --env linux --shards 9 --needs-result success --reports <目錄> ...
-  # 依 CI 的實測耗時重產權重（先把各批 artifact 下載到 <目錄>/<artifact 名稱>/；一次 run 一個目錄，給多個時取平均）：
+  # 依 CI 的實測耗時重產權重（先把各批 artifact 下載到 <目錄>/<artifact 名稱>/；一次 run 一個目錄，給多個時逐檔取最慢的一次）：
   python3 scripts/ci/shard_tests.py weights --env linux --reports <目錄>... --source "<run 編號或說明>"
 
 權重檔（`scripts/ci/test_weights.json`）過期只影響各批是否平均，不影響涵蓋：不在檔內的測試用預設權重照樣分到；已刪除的條目略過。
@@ -577,16 +577,17 @@ def write_merged_resource_report(inputs: list[ShardInput], out: Path) -> None:
     _write_text(Path(out), json.dumps(merged, indent=2, sort_keys=True) + "\n")
 
 
-def _mean(samples: list[Counter[str]]) -> dict[str, float]:
-    """逐項取平均；某次執行沒有的項目（新增或已刪除的測試）只平均有出現的那幾次。"""
-    return {
-        name: sum(sample[name] for sample in samples if name in sample) / sum(name in sample for sample in samples)
-        for name in sorted(set().union(*samples))
-    }
+def _slowest(samples: list[Counter[str]]) -> dict[str, float]:
+    """逐項取各次執行中最慢的一次。
+
+    hosted runner 的 CPU 快慢差異大：吃 CPU 的測試在慢機器上實測慢到 1.6 倍以上，等待型的測試幾乎不變。取平均會把吃 CPU 的測試
+    湊在同一批，碰上慢機器時整批超時；以最慢值平衡，各批的最壞情況才會接近。
+    """
+    return {name: max(sample[name] for sample in samples) for name in sorted(set().union(*samples))}
 
 
 def update_weights(path: Path, env: str, runs: Sequence[list[ShardInput]], *, source: str, unit_detail_s: float) -> None:
-    """以一次或多次 CI 的實測耗時（取平均，抵銷各 runner 快慢不同）重寫一個環境的權重；其他環境不動。
+    """以一次或多次 CI 的實測耗時（逐檔取最慢的一次）重寫一個環境的權重；其他環境不動。
 
     只有可能需要拆開的大檔才記到類別／函式層級。
     """
@@ -603,7 +604,7 @@ def update_weights(path: Path, env: str, runs: Sequence[list[ShardInput]], *, so
         for row in rows:
             file_samples[-1][nodeid_file(row["nodeid"])] += row["duration"]
             unit_samples[-1][nodeid_unit(row["nodeid"])] += row["duration"]
-    files, units = _mean(file_samples), _mean(unit_samples)
+    files, units = _slowest(file_samples), _slowest(unit_samples)
     path = Path(path)
     payload = _read_json(path) if path.exists() else {"schema": WEIGHTS_SCHEMA, "environments": {}}
     payload["environments"][env] = {
@@ -702,7 +703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     weigh = commands.add_parser("weights", help="以各批實測耗時重產權重檔的一個環境")
     weigh.add_argument("--source", required=True, help="實測來源（run 編號與提交）")
     weigh.add_argument("--unit-detail-s", type=float, default=600.0, help="檔案耗時達此秒數才記到類別／函式層級")
-    weigh.add_argument("--reports", type=Path, nargs="+", required=True, help="一次 CI 一個目錄（其下每批一個子目錄）；給多個時取平均")
+    weigh.add_argument("--reports", type=Path, nargs="+", required=True, help="一次 CI 一個目錄（其下每批一個子目錄）；給多個時逐檔取最慢的一次")
     weigh.set_defaults(run=_cmd_weights)
     for command in (check, weigh):
         command.add_argument("--env", required=True)

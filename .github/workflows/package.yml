@@ -5,6 +5,11 @@ on: [pull_request]
 permissions:
   contents: read
 
+# 同一 PR 的新一輪取消較舊的一輪；其他事件以 run id 各自成組，不可被取消（tests/test_ci_concurrency.py）。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   package-smoke:
     runs-on: ubuntu-latest
