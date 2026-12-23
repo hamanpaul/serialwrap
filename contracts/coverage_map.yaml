@@ -1098,10 +1098,14 @@ entries:
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_after_candidate_midline_log_no_rescue_loose_shell
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_backlog_work_is_bounded_with_prompt
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_backlog_work_is_bounded_without_prompt
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_finished_scan_late_candidate_no_rescue
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_newline_led_log_no_rescue
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_overturned_candidate_still_rescues
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_quiet_overturned_output_line_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_scan_finished_just_within_limit_still_rescues
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_single_newline_led_log_no_rescue
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_unfinished_scan_after_epoch_change_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_unfinished_scan_late_candidate_no_rescue
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_wins_tie
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_without_candidate_still_rescues
     - cargo:sw-core::i363_quiet_starvation::i363_extra_cap_adopts_tail_candidate
@@ -1137,6 +1141,7 @@ entries:
     - cargo:sw-core::i363_quiet_starvation::i363_same_write_log_before_prompt
     - cargo:sw-core::i363_quiet_starvation::i363_same_write_newline_led_log
     - cargo:sw-core::i363_quiet_starvation::i363_same_write_prompt_glued_log
+    - cargo:sw-core::i363_quiet_starvation::i363_silence_cutoff_with_unfinished_scan_waits_for_deadline
     - cargo:sw-core::i363_quiet_starvation::i363_streaming_output_longer_than_cap
     - cargo:sw-core::i363_quiet_starvation::i363_symbol_only_prompt_under_log
     - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_memory_is_bounded

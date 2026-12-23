@@ -667,6 +667,7 @@ fn i364_gate_wait_excluded_from_exec_timeout() {
     advance_to(h, th + MS);
     h.inject_rx_reader_processed(b"sleep 1\r\n");
     advance_to(h, th + 2 * MS);
+    let waits_before = h.rx.regex_wait_starts_for_test();
     let id = submit_with(h, "printf X", |req| req.timeout_s = 0.2);
     advance_to(h, th + SEC - 1);
     assert_waiting(h, &id, "th+1 s−1 ns");
@@ -684,6 +685,8 @@ fn i364_gate_wait_excluded_from_exec_timeout() {
     }
     assert!(started, "human prompt 後 900 ms 內命令應已開始");
     wait_agent_tx(h, &id);
+    // 靜置觀察期自 op 讀到 TX 結算的時刻起算（issue 363）。TX 的 WAL 列比這次讀取早可見，要等完成等待開始才推進時鐘。
+    h.wait_for("完成等待已開始", |h| h.rx.regex_wait_starts_for_test() > waits_before);
     // TX 在目前時刻寫出；執行期限從 TX 起算 timeout_s=0.2（OpRunner 於 TX 後取時鐘計算，只可能更晚）。
     let t_tx = h.clock.mono_ns();
     advance_tick(h, Duration::from_millis(100));

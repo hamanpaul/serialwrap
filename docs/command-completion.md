@@ -86,6 +86,7 @@ prompt 後的完整非同步行可由上述中間候選保留；未完成的尾�
 ### 已知限制與量測範圍
 
 - **提早完成**：命令輸出中途出現符合 prompt 的內容（`cat` 之類印出 prompt 樣式內容）時，可能提早完成（`done`；`partial` 視候選種類：中間候選與保留整個尾行的 regex 候選為 `true`，已知字面或行首 regex 裁切者為 `false`（但 TX 之後的 RX 有遺失，或保留了未證明的命令樣式前綴時仍為 `true`）），後續輸出不回填。這與 0.4.x、rc.1 同類，但範圍略大：rc.2 起有中間候選，prompt 樣式行之後全是完整行時，即使該行不是尾行，也可能以 `done`、`partial=true` 完成（rc.1 只在該行恰為尾行時完成）。0.5.2 起須在該行之後停頓滿 Q，或輸出在該行之後持續超過飢餓上限 C，才會提早完成；0.5.1 沒有 Q，在該次判定即完成。decision META 與 raw log 可查證。要避開請改用 `--completion-regex` 與唯一 nonce。
+- **輸出極端時不救援（0.5.2 起，C-1b）**：期限結算前補檢查積壓輸出的工作量有固定上限。一般輸出都檢查得完；可能檢查不完的是很長、不換行、每次讀取都停在 prompt 符號附近，或不斷以 `\r` 改寫的行，尤其 `prompt_regex` 含 lookaround、反向參照、條件式或 `\b` 時。此時無法確定有沒有合格候選，只要連線沒有重建，一律回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，stdout 完整保留，不送救援鍵、不沖佇列；命令若真的卡住，這次不會自動救援，需自行送 Ctrl-C 或 `session recover`。檢查得完的輸出不受影響。
 - **1.5 stop bits**：`UartProfile.stop_bits` 是整數，YAML 的 `1.5` 在載入時已被截斷；Q 照載入後的整數值計算，不改設定格式與載入行為。1.5 stop bits 只出現在 5 data bits 的少見設定，此情形 Q 的字元時間略有低估。
 - **量測範圍**：Q 的兩個常數只依據一台 Windows 主機高負載下約 17.6 分鐘的連續輸出，晶片為 115200 的 CP210x 與 38400 的 CH340；CH340 在 115200、FTDI、Linux／WSL usbip 路徑沒有實測。
 - **驗證範圍**：靜置與飢餓上限以 Linux 的 ActorRig（注入時鐘）與真 Service／RPC 測試驗證，產品值以產品 rig 與 e2e 驗證；Windows 原生 COM、實體 UART 與 Stage 3 的真機時序尚未驗證。

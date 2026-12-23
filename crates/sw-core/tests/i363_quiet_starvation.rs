@@ -45,7 +45,7 @@ const Q_1200: u64 = 583_333_333;
 const CAP: u64 = 500 * MS;
 const READY_PROMPT: &str = "root@t:/# ";
 /// 等待明確事件的安全網（不是判定依據）。
-const SAFETY: Duration = Duration::from_secs(5);
+const SAFETY: Duration = Duration::from_secs(30);
 
 /// 每一批分類事件的 hook 型別：（是否有合格候選, 快照）。
 type BatchHook = Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>;
@@ -1472,31 +1472,39 @@ fn i363_quiet_settled_midline_keeps_tc() {
 /// 期限結算前補檢查積壓的工作量上限（產品常數的對照值），外加最後一批的零頭。
 const DEADLINE_WORK_LIMIT: u64 = 4_000_000;
 
-/// 自訂 prompt_regex 含 lookahead（無法逐字元延續比對），又積壓一條不換行、每批都停在 prompt 符號的長行：
-/// 補檢查用完固定工作量就停，改以期限當下的快照直接分類，不會拖住期限。
-/// `prompt_first`：長行之前的完整行有 prompt → 照樣認得，不救援；否則沒有候選 → 照舊救援。兩者都不會判成 done。
-fn bounded_deadline_row(prompt_first: bool) {
-    let h = product_rig(&profile_with_regex(r"(?m)^root@t:.*# (?!x)"), READY_PROMPT);
+/// 含 lookahead、無法逐字元延續比對的 prompt_regex。
+const LOOKAHEAD_SHELL: &str = r"(?m)^root@t:.*# (?!x)";
+
+/// 等待者停在期限前 40 ms 的命令 echo 批，之後才積壓 `batches`；回傳操作台與期限。
+fn backlog_before_deadline(regex: &str, batches: &[&str]) -> (Rig, u64) {
+    let h = product_rig(&profile_with_regex(regex), READY_PROMPT);
     answer_rescue(&h);
     let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
     let deadline = r.t0 + 2_000 * MS;
-    let start = deadline - 40 * MS;
-    assert!(!r.publish(start, b"printf X\r\n"));
+    assert!(!r.publish(deadline - 40 * MS, b"printf X\r\n"));
+    for batch in batches {
+        r.h.inject_rx_reader_processed(batch.as_bytes());
+    }
+    (r, deadline)
+}
+
+/// 自訂 prompt_regex 含 lookahead，又積壓一條不換行、每批都停在 prompt 符號的長行：補檢查用完固定工作量就停，
+/// 不會拖住期限；沒做完一律以 U 結算、不救援（C-1b），也不會判成 done。
+/// `prompt_first`：長行之前的完整行有 prompt；否則沒有候選。
+fn bounded_deadline_row(prompt_first: bool) {
     let head = if prompt_first { "X\r\nroot@t:/# KDBG:tick:0\r\n" } else { "X\r\n" };
     let long = format!("{head}{}", "ab#".repeat(20_000));
-    r.h.inject_rx_reader_processed(long.as_bytes());
-    for _ in 0..600 {
-        r.h.inject_rx_reader_processed(b"ab#");
-    }
+    let mut batches = vec!["ab#"; 601];
+    batches[0] = &long;
+    let (mut r, deadline) = backlog_before_deadline(LOOKAHEAD_SHELL, &batches);
     let record = r.times_out_at(deadline);
     let work = r.h.rx.line_quiet_deadline_work_for_test();
     assert!(work <= DEADLINE_WORK_LIMIT + 200_000, "補檢查必須在固定工作量內結束：{work}");
-    if prompt_first {
-        r.assert_uncertain(&record, &format!("X\nKDBG:tick:0\n{}", "ab#".repeat(20_600)));
-        r.assert_tx_only(b"printf X\n");
-    } else {
-        assert_rescued(&r, &record, b"printf X\n\x03");
-    }
+    // 沒有候選證據，stdout 完整保留，不去掉 prompt。
+    assert!(decision_metas(&r.h, &r.id).is_empty(), "沒有候選證據，不寫 decision META");
+    let head = if prompt_first { "X\nroot@t:/# KDBG:tick:0\n" } else { "X\n" };
+    r.assert_uncertain(&record, &format!("{head}{}", "ab#".repeat(20_600)));
+    r.assert_tx_only(b"printf X\n");
 }
 
 #[test]
@@ -1507,4 +1515,124 @@ fn i363_deadline_backlog_work_is_bounded_with_prompt() {
 #[test]
 fn i363_deadline_backlog_work_is_bounded_without_prompt() {
     bounded_deadline_row(false);
+}
+
+/// 審查反例：候選 `sh -c a 2>` 出現在補檢查沒做到的批次，之後同一行又接上 `b.log`。
+/// `flood`：候選之前有沒有積壓 600 批 `###`；沒有的對照組補得完，走 C-1a。兩者都以 U 結算、不救援、不沖佇列。
+fn late_candidate_row(flood: usize) {
+    let hashes = "#".repeat(60_000);
+    let mut batches = vec!["###"; flood + 1];
+    batches[0] = &hashes;
+    batches.extend(["\r\nsh -c a 2>", "b.log"]);
+    let regex = format!("{BRCM}(?!x)");
+    let h = product_rig(&profile_with_regex(&regex), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let queued = queue_other_agent(&r);
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(deadline - 40 * MS, b"printf X\r\n"));
+    for batch in &batches {
+        r.h.inject_rx_reader_processed(batch.as_bytes());
+    }
+    let record = r.times_out_at(deadline);
+    let work = r.h.rx.line_quiet_deadline_work_for_test();
+    assert_eq!(work >= DEADLINE_WORK_LIMIT, flood > 0, "只有加上積壓的一列會用完工作量：{work}");
+    // 補得完時照 C-1a 去掉候選字面；沒做完時沒有候選證據，stdout 完整保留。
+    let last_line = if flood > 0 { "sh -c a 2>b.log" } else { "b.log" };
+    r.assert_uncertain(&record, &format!("{}\n{last_line}", "#".repeat(60_000 + 3 * flood)));
+    r.assert_tx_only(b"printf X\n");
+    queued_command_completes(&mut r, queued, READY_PROMPT);
+}
+
+#[test]
+fn i363_deadline_unfinished_scan_late_candidate_no_rescue() {
+    late_candidate_row(600);
+}
+
+/// 對照：補檢查做得完，結果不變。
+#[test]
+fn i363_deadline_finished_scan_late_candidate_no_rescue() {
+    late_candidate_row(0);
+}
+
+/// 60,000 字元的長行之後，每批都要重看整行：第 64 批開始前還沒到上限，做完第 64 批就用完。
+const LAST_FINISHED_BATCHES: usize = 64;
+
+/// 沒有候選的長行，補檢查剛好在上限內做完：照舊救援；再多一批就做不完，以 U 結算。
+#[test]
+fn i363_deadline_scan_finished_just_within_limit_still_rescues() {
+    let long = format!("X\r\n{}", "ab#".repeat(20_000));
+    for (extra, finished) in [(LAST_FINISHED_BATCHES, true), (LAST_FINISHED_BATCHES + 1, false)] {
+        let mut batches = vec!["ab#"; extra + 1];
+        batches[0] = &long;
+        let (mut r, deadline) = backlog_before_deadline(LOOKAHEAD_SHELL, &batches);
+        let record = r.times_out_at(deadline);
+        let work = r.h.rx.line_quiet_deadline_work_for_test();
+        assert!(work >= DEADLINE_WORK_LIMIT, "這兩列要剛好落在上限兩側：extra={extra} work={work}");
+        if finished {
+            assert_rescued(&r, &record, b"printf X\n\x03");
+        } else {
+            r.assert_uncertain(&record, &format!("X\n{}", "ab#".repeat(20_000 + extra)));
+            r.assert_tx_only(b"printf X\n");
+        }
+    }
+}
+
+/// 補檢查沒做完，但連線世代已改變：C-1b 不適用，照原本的路徑（recovery）。
+#[test]
+fn i363_deadline_unfinished_scan_after_epoch_change_still_rescues() {
+    let long = format!("X\r\n{}", "ab#".repeat(20_000));
+    let mut batches = vec!["ab#"; 601];
+    batches[0] = &long;
+    let (mut r, deadline) = backlog_before_deadline(LOOKAHEAD_SHELL, &batches);
+    let epoch = r.h.rx.watermark().0;
+    r.h.rx.set_watermark_epoch_only_for_test(epoch + 1);
+    let record = r.times_out_at(deadline);
+    assert_rescued(&r, &record, b"printf X\n\x03");
+}
+
+/// 靜默 cutoff 到期時補檢查沒做完：不在 cutoff 結案，續等到絕對期限才以 U 結算。
+#[test]
+fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
+    let h = product_rig(&profile_with_regex(LOOKAHEAD_SHELL), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |request| {
+        request.timeout_s = 0.7;
+        request.expected_duration_s = Some(2.0);
+    });
+    let t0 = r.t0;
+    assert!(!r.publish(t0 + MS, b"printf X\r\n"));
+    let long = format!("X\r\n{}", "ab#".repeat(20_000));
+    r.h.inject_rx_reader_processed(long.as_bytes());
+    for _ in 0..600 {
+        r.h.inject_rx_reader_processed(b"ab#");
+    }
+    // 每段等待開始時都停住，讓下一個到期時刻先到，等待者在一般輪次裡來不及把積壓檢查完。
+    let (entered_tx, entered) = unbounded();
+    let (go, go_rx) = unbounded::<()>();
+    let hold: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if entered_tx.send(()).is_ok() {
+            let _ = go_rx.recv();
+        }
+    });
+    r.h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::clone(&hold)));
+    advance_to(&r.h, t0 + 700 * MS);
+    r.release();
+    r.resume = unbounded().0;
+    entered.recv_timeout(SAFETY).expect("第一段期間有新 RX，續等");
+    // 鉤子執行期間不能重設自己，改在第二段到期時掛上第三段的停點。
+    let rx = Arc::clone(&r.h.rx);
+    r.h.rx.set_snapshot_wait_before_deadline_snapshot_hook_for_test(Some(Arc::new(move || {
+        rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::clone(&hold)));
+    })));
+    advance_to(&r.h, t0 + 1_400 * MS);
+    go.send(()).expect("放行第二段等待");
+    entered.recv_timeout(SAFETY).expect("第二段全程靜默而到期，但補檢查沒做完：不結案，續等");
+    r.assert_running("靜默 cutoff 之後");
+    advance_to(&r.h, t0 + 2_000 * MS);
+    go.send(()).expect("放行第三段等待");
+    r.wait_event(LineQuietEvent::DeadlineClassified { at_ns: t0 + 2_000 * MS });
+    let record = r.h.wait_done(&r.id);
+    r.assert_uncertain(&record, &format!("X\n{}", "ab#".repeat(20_600)));
+    r.assert_tx_only(b"printf X\n");
 }
