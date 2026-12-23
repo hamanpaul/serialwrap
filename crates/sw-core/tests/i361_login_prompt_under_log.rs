@@ -283,6 +283,77 @@ fn i361_op3_login_prompt_during_probe_newline_log_matches() {
     assert_eq!(tx(&rig), T_W);
 }
 
+/// 空行 probe 的回應在 TX 返回之前分批到達，板子其實已在 shell；prompt 後同行接 log，probe 比不到。
+fn logged_in_banner(first: &str) -> LoginRig {
+    LoginRig::new()
+        .on_eq_chunks(
+            "",
+            &[first, "Mon Dec 21 12:00:00\r\nroot@opi:~# LOG\r\n"],
+        )
+        .build()
+}
+
+#[test]
+fn i361_login_record_line_is_not_login_prompt() {
+    // `Last login: ` 剛好切在發布邊界：是已登入的紀錄，不得把帳號送進 shell。
+    for first in [
+        "\r\nLast login: ",
+        "\r\nLast failed login: ",
+        "\r\nLast unsuccessful login: ",
+        "\r\n3 failed login: ",
+        "\r\nLAST LOGIN: ",
+    ] {
+        for (name, sp) in [("op3", op3()), ("brcm", brcm())] {
+            let rig = logged_in_banner(first);
+            assert_eq!(login(&rig, &sp), failed("LOGIN_PROMPT_TIMEOUT"), "{name} {first:?}");
+            assert_eq!(tx(&rig), ["\n"], "{name} {first:?}：零帳號 TX");
+        }
+    }
+}
+
+#[test]
+fn i361_getty_hostname_login_prompt_still_matches() {
+    // 真正的 getty 提示；主機名稱含 last、failed 但不是獨立單字時照樣成功。
+    for host in ["(none)", "opi", "last01", "last-node", "failed_over", "blast"] {
+        let rig = LoginRig::new()
+            .on_eq_chunks("", &[&format!("\r\n{host} login: "), &format!("{LOG}\r\n")])
+            .on_eq("root", "root\r\nPassword: ")
+            .on_secret("\r\nroot@opi:~# ")
+            .on_prefix("echo __READY__", &ready_rx("root@opi:~# "))
+            .build();
+        assert_eq!(login(&rig, &op3()), LoginOutcome::Ready, "{host}");
+        assert_eq!(tx(&rig), T_W, "{host}");
+    }
+}
+
+#[test]
+fn i361_login_boundary_ignored_when_shell_prompt_follows() {
+    // login 樣式之後已出現 shell prompt（自成一次發布）：板子在 shell，不採用較早的 login 邊界。
+    let rig = LoginRig::new()
+        .rx_after(2.5, "\r\nwelcome, console login: ")
+        .rx_after(2.5, "ok\r\nroot@opi:~# ")
+        .rx_after(2.5, "LOG\r\n")
+        .build();
+    assert_eq!(login(&rig, &op3()), failed("LOGIN_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), ["\n"]);
+}
+
+#[test]
+fn i361_password_boundary_ignored_when_shell_prompt_follows() {
+    // 帳號 TX 之後的 `Password: ` 樣式後面已出現 shell prompt：不得把密碼送進 shell。
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nlogin: ")
+        .on_eq_chunks(
+            "root",
+            &["root\r\nPassword: ", "not required\r\nroot@opi:~# ", "LOG\r\n"],
+        )
+        .on_prefix("echo __READY__", &ready_rx("root@opi:~# "))
+        .build();
+    // 等滿 password 之後，user_prompt 步以發布邊界認出 prompt。
+    assert_eq!(login(&rig, &op3()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), ["\n", "root\n", READY_TX]);
+}
+
 #[test]
 fn i361_password_prompt_right_after_user_echo_and_log_matches() {
     // 帳號回顯、password 提示、同行 log 三次發布都在帳號 TX 返回之前完成。
@@ -520,6 +591,19 @@ fn i361_op3_ready_long_prompt_same_line_log_ready() {
         .on_prefix("echo __READY__", &ready_rx(&format!("{prompt}{LOG}\r\n")))
         .build();
     assert_eq!(probe(&rig, &op3()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_P);
+}
+
+#[test]
+fn i361_custom_lookaround_prompt_same_line_log_ready() {
+    // 自訂 prompt_regex 含環視：單獨比對 prompt 成立，整行（後面有 LOG）則不成立。
+    let mut sp = op3();
+    sp.template.prompt_regex = r"(?m)^root@opi:~# (?!.)$".into();
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nroot@opi:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@opi:~# LOG\r\n"))
+        .build();
+    assert_eq!(probe(&rig, &sp), LoginOutcome::Ready);
     assert_eq!(tx(&rig), T_P);
 }
 
