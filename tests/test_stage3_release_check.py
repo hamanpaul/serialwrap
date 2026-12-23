@@ -156,7 +156,7 @@ class _BareProbe:
     def pids_by_exe(self, paths: Any) -> Any:
         return self.values.get("by_exe", ())
 
-    def scan_by_exe(self, paths: Any, *, not_before: Any) -> Any:
+    def scan_by_exe(self, paths: Any, *, not_before: Any, image_checked: bool = False) -> Any:
         if "scan" in self.values:
             return self.values["scan"]
         pids = self.values.get("by_exe", ())
@@ -1397,3 +1397,175 @@ def test_scan_does_not_retry_when_leak_found():
     assert _settle(probe, clock) == leak
     assert len(probe.scan_not_before) == 1
     assert clock.now() == started
+
+
+# ---------------------------------------------------------------- 2026-12-23 裁決：排除執行中的 setuid 程式（映像檢查結果的傳遞與證據）
+
+SETUID_UIDS = (1000, 0, 0, 0)
+
+
+def _uid_switched(pid: int = 501, comm: str = "sudo", starttime: int = 9000, uids: Any = SETUID_UIDS) -> Any:
+    rc = _rc()
+    return rc.ExcludedProcess(pid, comm, starttime, uids=uids, reason=rc.EXCLUDE_UID_SWITCHED)
+
+
+def test_pre_stop_snapshot_image_check_defaults_to_unconfirmed():
+    """沒有傳映像檢查結果的快照等同未確認（情況表 R2）。"""
+    assert _snap().image_checked is False
+    assert _snap(image_checked=True).image_checked is True
+
+
+def test_snapshot_builders_without_existing_images_do_not_confirm_image_check(tmp_path: Path):
+    """映像不存在時無法確認沒有 setuid／capability：快照仍可建立（行為不變），但旗標為 False。"""
+    path = _endpoints_json(tmp_path, {"endpoints": [], "device_paths": [], "lock_paths": []})
+    rc = _rc()
+    assert rc.snapshot_from_endpoints(path, _spec(), match_paths=(DAEMON_EXE,)).image_checked is False
+    down = {"rc": 2, "stdout": SOCKET_ERROR_ENOENT + "\n", "stderr": ""}
+    assert _capture(_runner(down), probe=_fakes().FakeProbe()).image_checked is False
+
+
+@pytest.mark.parametrize("checked", [False, True])
+def test_verify_released_passes_snapshot_image_check_to_scan(checked: bool):
+    """A→B 釋放檢查：快照的映像檢查結果原樣交給 probe 的掃描。"""
+    probe = _fakes().FakeProbe(by_exe={DAEMON_EXE: [()]})
+    r = _verify(_snap(not_before=12345, image_checked=checked), _spec(), probe)
+    assert r.released is True
+    assert probe.scan_image_checked == [checked]
+
+
+def test_verify_released_records_uid_switched_exclusion_evidence():
+    """R1：被排除的 setuid 程序寫進釋放證據：pid、comm、starttime、四個 UID、理由；舊式排除的證據格式不變。"""
+    rc = _rc()
+    excluded = (rc.ExcludedProcess(502, "(sd-pam)", 6000), _uid_switched())
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [rc.ExeScan(pids=(), excluded=excluded)]})
+    r = _verify(_snap(not_before=12345, image_checked=True), _spec(), probe)
+    assert r.released is True
+    check = _leaked_daemon_check(r)
+    assert check.status == "released"
+    assert json.loads(check.detail) == {
+        "pids": [],
+        "excluded": [
+            {"pid": 502, "comm": "(sd-pam)", "starttime": 6000},
+            {
+                "pid": 501, "comm": "sudo", "starttime": 9000, "uids": [1000, 0, 0, 0],
+                "reason": rc.EXCLUDE_UID_SWITCHED,
+            },
+        ],
+        "not_before": 12345,
+    }
+    assert probe.scan_image_checked == [True]
+
+
+def test_verify_released_uid_switched_exclusion_without_image_check_is_unknown():
+    """R2：映像檢查沒做時，即使 probe 回報了排除項，驗證端也不接受。"""
+    rc = _rc()
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [rc.ExeScan(pids=(), excluded=(_uid_switched(),))]})
+    r = _verify(_snap(not_before=12345), _spec(), probe)
+    assert r.released is False
+    assert _leaked_daemon_check(r).status == "unknown"
+
+
+def test_verify_released_uid_switched_exclusion_does_not_hide_leak():
+    rc = _rc()
+    scan = rc.ExeScan(pids=(77,), excluded=(_uid_switched(),))
+    r = _verify(_snap(not_before=12345, image_checked=True), _spec(), _fakes().FakeProbe(scan={DAEMON_EXE: [scan]}))
+    check = _leaked_daemon_check(r)
+    assert check.status == "held"
+    assert json.loads(check.detail)["pids"] == [77]
+
+
+@pytest.mark.parametrize("not_before", [None, 0, 9000, 12345], ids=["none", "zero", "equal", "after"])
+def test_validate_exe_scan_accepts_uid_switched_entry_started_after_run(not_before: int | None):
+    """setuid 排除項是啟動於 not_before 之後的程序，驗證不得套用「須早於 not_before」的舊規則。"""
+    rc = _rc()
+    scan = rc.ExeScan(pids=(), excluded=(_uid_switched(),))
+    assert rc.validate_exe_scan(scan, not_before=not_before, image_checked=True) == scan
+    assert rc.validate_exe_scan(scan, not_before=not_before, image_checked=False) is None
+    assert rc.validate_exe_scan(scan, not_before=not_before) is None
+
+
+@pytest.mark.parametrize(
+    "entry_kwargs",
+    [
+        dict(uids=None),
+        dict(uids=(1000, 0, 0)),
+        dict(uids=(1000, 0, 0, 0, 0)),
+        dict(uids=[1000, 0, 0, 0]),
+        dict(uids=(1000, 0, 0, True)),
+        dict(uids=(1000, 0, 0, 1.5)),
+        dict(uids=(1000, 0, 0, "0")),
+        dict(uids=(1000, -1, 0, 0)),
+        dict(uids=(1000, 1000, 0, 0)),
+        dict(uids=(1000, 0, 1000, 0)),
+        dict(uids=(1000, 0, 0, 1000)),
+        dict(starttime=-1),
+        dict(starttime=True),
+        dict(pid=0),
+        dict(comm=None),
+        dict(reason="other"),
+    ],
+    ids=[
+        "uids-none", "uids-short", "uids-long", "uids-list", "uids-bool", "uids-float", "uids-str", "uids-negative",
+        "effective-equals-real", "saved-equals-real", "fs-equals-real", "starttime-negative", "starttime-bool",
+        "pid-zero", "comm-none", "reason-unknown",
+    ],
+)
+def test_validate_exe_scan_rejects_malformed_uid_switched_entry(entry_kwargs: dict[str, Any]):
+    rc = _rc()
+    fields: dict[str, Any] = dict(pid=501, comm="sudo", starttime=9000, uids=SETUID_UIDS, reason=rc.EXCLUDE_UID_SWITCHED)
+    fields.update(entry_kwargs)
+    scan = rc.ExeScan(pids=(), excluded=(rc.ExcludedProcess(**fields),))
+    assert rc.validate_exe_scan(scan, not_before=12345, image_checked=True) is None
+
+
+def test_validate_exe_scan_rejects_uids_on_started_before_run_entry():
+    """舊式（啟動早於 not_before）排除項不帶 UID；帶了就是格式不符。"""
+    rc = _rc()
+    entry = rc.ExcludedProcess(501, "gpg-agent", 7000, uids=SETUID_UIDS)
+    assert rc.validate_exe_scan(rc.ExeScan(pids=(), excluded=(entry,)), not_before=12345, image_checked=True) is None
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"image_checked": True}], ids=["default", "true"])
+def test_settled_exe_scan_passes_image_check_to_each_scan(kwargs: dict[str, Any]):
+    ok = _rc().ExeScan(pids=(), excluded=())
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [None, ok]})
+    clock = _fakes().FakeClock()
+    result = _rc().settled_exe_scan(
+        probe, (DAEMON_EXE,), not_before=123, clock=clock.now, sleep=clock.sleep, **kwargs,
+    )
+    assert result == ok
+    assert probe.scan_image_checked == [kwargs.get("image_checked", False)] * 2
+
+
+def test_settled_exe_scan_accepts_uid_switched_exclusion_only_with_image_check():
+    rc = _rc()
+    scan = rc.ExeScan(pids=(), excluded=(_uid_switched(),))
+    clock = _fakes().FakeClock()
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [scan]})
+    assert rc.settled_exe_scan(
+        probe, (DAEMON_EXE,), not_before=123, clock=clock.now, sleep=clock.sleep, image_checked=True,
+    ) == scan
+    clock = _fakes().FakeClock()
+    probe = _fakes().FakeProbe(scan={DAEMON_EXE: [scan]})
+    assert rc.settled_exe_scan(
+        probe, (DAEMON_EXE,), not_before=123, clock=clock.now, sleep=clock.sleep,
+    ) is None
+
+
+def test_scan_by_exe_that_ignores_image_check_argument_fails_closed():
+    """舊式 probe 不收 image_checked 引數時，呼叫失敗要當成不明，不得改成「沒有殘留」。"""
+
+    class LegacyProbe(_BareProbe):
+        def scan_by_exe(self, paths: Any, *, not_before: Any) -> Any:  # type: ignore[override]
+            return _rc().ExeScan(pids=(), excluded=())
+
+    r = _verify(_snap(not_before=12345, image_checked=True), _spec(), LegacyProbe())
+    assert r.released is False
+    assert _leaked_daemon_check(r).status == "unknown"
+
+
+def test_excluded_audit_suffix_only_for_uid_switched_entries():
+    """suite 稽核紀錄用：舊式排除項沒有後綴，setuid 排除項帶四個 UID 與理由。"""
+    rc = _rc()
+    assert rc.excluded_audit_suffix(rc.ExcludedProcess(501, "gpg-agent", 7000)) == ""
+    assert rc.excluded_audit_suffix(_uid_switched()) == f" uids=1000,0,0,0 reason={rc.EXCLUDE_UID_SWITCHED}"

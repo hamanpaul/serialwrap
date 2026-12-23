@@ -1221,6 +1221,55 @@ def test_l15_leaked_daemon_scan_uses_not_before(make_ctx):
     assert not _has_note(result, "leaked daemon scan excluded")
 
 
+def test_l15_leaked_daemon_scan_passes_image_check_and_records_uid_evidence(make_ctx, monkeypatch: pytest.MonkeyPatch):
+    """2026-12-23 裁決：收尾掃描先對比對路徑做映像檢查，把結果交給 probe；setuid 排除項的四個 UID 與理由記入 notes。"""
+    ctx = make_ctx()
+    side = ctx.side("A")
+    seen: list[tuple[str, ...]] = []
+
+    def verified(paths: Any) -> bool:
+        seen.append(tuple(paths))
+        return True
+
+    monkeypatch.setattr(release_check, "launch_images_verified", verified)
+    excluded = (
+        release_check.ExcludedProcess(
+            501, "sudo", 13000, uids=(1000, 0, 0, 0), reason=release_check.EXCLUDE_UID_SWITCHED,
+        ),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "PASS", result.notes
+    assert seen == [tuple(_suites().release_match_paths(ctx.m, side))]
+    assert probe.scan_image_checked == [True]
+    assert _has_note(
+        result,
+        "leaked daemon scan excluded: pid=501 comm=sudo starttime=13000 "
+        "uids=1000,0,0,0 reason=uid_switched_image_verified",
+    )
+    assert not _has_note(result, "leaked daemon unknown")
+
+
+def test_l15_leaked_daemon_scan_without_image_check_does_not_accept_uid_exclusion(
+    make_ctx, monkeypatch: pytest.MonkeyPatch
+):
+    """映像檢查沒有確認時，收尾掃描傳 False，probe 回報的 setuid 排除項也不被接受（R2）。"""
+    ctx = make_ctx()
+    side = ctx.side("A")
+    monkeypatch.setattr(release_check, "launch_images_verified", lambda paths: False)
+    excluded = (
+        release_check.ExcludedProcess(
+            501, "sudo", 13000, uids=(1000, 0, 0, 0), reason=release_check.EXCLUDE_UID_SWITCHED,
+        ),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "INFRA_ERROR"
+    assert set(probe.scan_image_checked) == {False}
+    assert _has_note(result, "leaked daemon unknown")
+    assert not _has_note(result, "leaked daemon scan excluded")
+
+
 def test_l15_leaked_daemon_is_infra_release_match_paths(make_ctx):
     ctx = make_ctx()
     suites = _suites()

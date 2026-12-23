@@ -1479,6 +1479,58 @@ def test_blackbox_excluded_process_comm_is_sanitized(make_ctx):
     )
 
 
+def test_blackbox_leaked_daemon_scan_passes_image_check_and_records_uid_evidence(
+    make_ctx, monkeypatch: pytest.MonkeyPatch
+):
+    """2026-12-23 裁決：contract-blackbox 收尾掃描同樣先做映像檢查並把結果交給 probe，setuid 排除項留四個 UID 與理由。"""
+    from tools.stage3 import release_check
+
+    ctx = make_ctx(case_ids=(BB,))
+    side = ctx.side("A")
+    seen: list[tuple[str, ...]] = []
+
+    def verified(paths: Any) -> bool:
+        seen.append(tuple(paths))
+        return True
+
+    monkeypatch.setattr(release_check, "launch_images_verified", verified)
+    excluded = (
+        release_check.ExcludedProcess(
+            501, "sudo", 13000, uids=(1000, 0, 0, 0), reason=release_check.EXCLUDE_UID_SWITCHED,
+        ),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _inst, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "PASS", result.notes
+    assert seen == [probe.match_paths[0]]
+    assert probe.scan_image_checked == [True]
+    assert result.notes == (
+        "leaked daemon scan excluded: pid=501 comm=sudo starttime=13000 "
+        "uids=1000,0,0,0 reason=uid_switched_image_verified",
+    )
+
+
+def test_blackbox_leaked_daemon_scan_without_image_check_does_not_accept_uid_exclusion(
+    make_ctx, monkeypatch: pytest.MonkeyPatch
+):
+    from tools.stage3 import release_check
+
+    ctx = make_ctx(case_ids=(BB,))
+    side = ctx.side("A")
+    monkeypatch.setattr(release_check, "launch_images_verified", lambda paths: False)
+    excluded = (
+        release_check.ExcludedProcess(
+            501, "sudo", 13000, uids=(1000, 0, 0, 0), reason=release_check.EXCLUDE_UID_SWITCHED,
+        ),
+    )
+    probe = fs.RecordingProbe(scan={str(side.daemon_exe): [release_check.ExeScan(pids=(), excluded=excluded)]})
+    _inst, result = ctx.run("A", probe=probe, not_before=12345)
+    assert result.status == "INFRA_ERROR"
+    assert set(probe.scan_image_checked) == {False}
+    assert _has_note(result, "leaked daemon unknown")
+    assert not _has_note(result, "leaked daemon scan excluded")
+
+
 @pytest.mark.parametrize("adapter", ["l15", "blackbox"])
 def test_adapter_uses_settled_leak_scan(make_ctx, monkeypatch: pytest.MonkeyPatch, adapter: str):
     """兩個 adapter 收尾掃描遇到短暫不明要再查；查到上限仍不明才記 leaked daemon unknown。"""
