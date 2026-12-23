@@ -21206,3 +21206,34 @@ def test_case_scoped_identity_backfill_same_rule(tmp_path, monkeypatch):
     assert {row["unverified_reason"] for row in report["unverified_failures"]} == {_WHY_SIDE}
     assert {row["case"] for row in report["unverified_failures"]} == {violating, kept, safe}
     assert report["verdict"] == "INFRA_ERROR"
+
+
+# T6-2 L2／L3 接線設計 §2.12 RN-1、RN-5：硬體層的新接點要由依賴包裝呼叫，並進呼叫上限表。
+_HARDWARE_DEPENDENCY_POINTS = (
+    "run.hardware_precheck", "run.bench_lock", "run.bench_lock_release", "side.bench_guard", "side.activate",
+    "side.deactivate", "side.resources", "round.compare_cases",
+)
+
+
+def test_stage3_hardware_points_registered_in_audit_tables():
+    """D-22：產品碼以 ``_call_dependency``／``dependency``／``call`` 呼叫每個新接點，且上限表有對應列。
+
+    既有稽核表的列不在這裡改；實作時只加列，``test_r13_09_dependency_limit_table_covers_code_and_scanner_calls``
+    會一併核對表與產品碼一致。GT-1 是候選接點（不經依賴包裝），只核對名稱在產品碼中。
+    """
+    tree = ast.parse(Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8"))
+    point_position = {"_call_dependency": 1, "dependency": 0, "call": 0}
+    wrapped: set[str] = set()
+    constants: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            constants.add(node.value)
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id not in point_position:
+            continue
+        position = point_position[node.func.id]
+        if len(node.args) > position and isinstance(node.args[position], ast.Constant):
+            wrapped.add(node.args[position].value)
+
+    assert "run.hardware_gate" in constants, "產品碼沒有接點 run.hardware_gate"
+    assert [point for point in _HARDWARE_DEPENDENCY_POINTS if point not in wrapped] == []
+    assert [point for point in _HARDWARE_DEPENDENCY_POINTS if point not in _DEPENDENCY_CALL_LIMITS] == []
