@@ -2,8 +2,8 @@
 //!
 //! 全部經真 `Service::rpc`（`command.submit`／`command.get`／`session.list`／`device.release`…）、真
 //! `SessionManager` actor、真 reader 發布與 WAL（`wal.range`）。時鐘是只由測試推進的 threaded FakeClock
-//! （起點 0）。0.5.1 產品不啟用靜置（Q=0，擁有者 2026-12-08 決定）；本檔以 override 明確注入各 session 的
-//! `UartProfile` 公式值（見 `ServiceRig::build_formula_line_quiet`）驗證 Q 機制，機制與公式保留給 0.5.2。
+//! （起點 0）。0.5.1 產品不啟用靜置（Q=0），0.5.2 起產品值為公式值（BC-30，issue 363）；本檔以 override 明確注入
+//! 各 session 的 `UartProfile` 公式值（見 `ServiceRig::build_formula_line_quiet`）驗證 Q 機制。
 //!
 //! 同步只等明確事件：`LineQuietEvent`（Armed／Deferred／Committed）、產品狀態（`wait_state`、
 //! `command.get`、`foreground_busy`）與 RPC 回覆；10 秒實時上限只是安全網，不是判定依據。
@@ -73,7 +73,7 @@ fn attach_quiet_events(rig: &ServiceRig) -> Receiver<LineQuietEvent> {
     events
 }
 
-/// COM0 現行 bridge 的 RX 測試覆寫值（`None`＝產品值，0.5.1 為 0）。
+/// COM0 現行 bridge 的 RX 測試覆寫值（`None`＝產品值）。
 fn quiet_override(rig: &ServiceRig) -> Option<u64> {
     let sid = rig.mgr.resolve("COM0").expect("COM0 已建立");
     let (rx, _data, _probe, _epoch) = rig.mgr.actor_snapshot_for_test(&sid).expect("COM0 有 actor");

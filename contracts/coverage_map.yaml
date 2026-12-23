@@ -1043,10 +1043,225 @@ entries:
     - cargo:sw-daemon::i364_gate_rpc::i364_rpc_shapes_match_schema
     - cargo:sw-daemon::i364_pending_rpc::i364p_rpc_shapes_match_schema
     owner_phase: P7
+  bc:BC-28:
+    nodeids:
+    - cargo:sw-core::i355_orphan_input::i355_connection_change_drops_orphan
+    - cargo:sw-core::i355_orphan_input::i355_detach_path_same_as_disconnect
+    - cargo:sw-core::i355_orphan_input::i355_disconnect_fragment_dropped_logged
+    - cargo:sw-core::i355_orphan_input::i355_disconnect_line_replayed
+    - cargo:sw-core::i355_orphan_input::i355_inflight_replay_then_disconnect_invalidated
+    - cargo:sw-core::i355_orphan_input::i355_lane_backlog_and_deferred_sent_once
+    - cargo:sw-core::i355_orphan_input::i355_lane_backlog_fragment_dropped_at_disconnect
+    - cargo:sw-core::i355_orphan_input::i355_lane_backlog_orphan_expires
+    - cargo:sw-core::i355_orphan_input::i355_lane_orphan_invalidated_recorded
+    - cargo:sw-core::i355_orphan_input::i355_line_console_probe_window_line_kept
+    - cargo:sw-core::i355_orphan_input::i355_mixed_lines_and_fragment
+    - cargo:sw-core::i355_orphan_input::i355_no_orphan_no_timer
+    - cargo:sw-core::i355_orphan_input::i355_online_queued_line_unaffected
+    - cargo:sw-core::i355_orphan_input::i355_orphan_age_cap
+    - cargo:sw-core::i355_orphan_input::i355_orphan_invalidated_by_boot_banner
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_opens_gate_until_expiry
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_overflow_recorded
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_replayed_during_dequeue_no_deadlock
+    - cargo:sw-core::i355_orphan_input::i355_orphan_line_secret_across_spans
+    - cargo:sw-core::i355_orphan_input::i355_orphan_secret_masked
+    - cargo:sw-core::i355_orphan_input::i355_overflow_unchanged
+    - cargo:sw-core::i355_orphan_input::i355_probe_orphan_keeps_insertion_order
+    - cargo:sw-core::i355_orphan_input::i355_prune_path_same_as_disconnect
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_age_checked_at_dequeue
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_behind_reboot_dropped
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_expires
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_invalidated
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_rejected_recorded
+    - cargo:sw-core::i355_orphan_input::i355_queued_orphan_line_runs_before_deadline
+    - cargo:sw-core::i355_orphan_input::i355_reconnect_preserves_arrival_order
+    - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_fragment_split
+    - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_not_lost
+    owner_phase: P7
   bc:BC-29:
     nodeids:
     - cargo:sw-cli::retired_manifest::doctor_retired_manifest_checks
     owner_phase: P9
+  bc:BC-30:
+    nodeids:
+    - cargo:sw-core::i363_quiet_starvation::i363_arrow_tail_with_glued_log_not_prompt
+    - cargo:sw-core::i363_quiet_starvation::i363_arrow_veto_then_deadline_keeps_existing_exit
+    - cargo:sw-core::i363_quiet_starvation::i363_background_ignores_q_and_cap
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_beyond_one_round_keeps_first_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_five_batches_keeps_first_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_four_batches_keeps_first_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_backlog_two_hundred_batches_keeps_first_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_cap_expires_mid_log_line
+    - cargo:sw-core::i363_quiet_starvation::i363_cap_later_candidate_does_not_reset_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_completion_regex_ignores_q_and_cap
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_after_candidate_midline_log_no_rescue_default
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_after_candidate_midline_log_no_rescue_loose_shell
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_backlog_work_is_bounded_with_prompt
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_backlog_work_is_bounded_without_prompt
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_finished_scan_late_candidate_no_rescue
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_newline_led_log_no_rescue
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_overturned_candidate_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_quiet_overturned_output_line_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_scan_finished_just_within_limit_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_single_newline_led_log_no_rescue
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_unfinished_scan_after_epoch_change_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_unfinished_scan_late_candidate_no_rescue
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_wins_tie
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_without_candidate_still_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_cap_adopts_tail_candidate
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_cap_survives_silence_chunk
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_deadline_probe_covers_unseen_batches
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_epoch_change_invalidates_tc_at_deadline
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_human_signal_after_tc_still_vetoes_cap
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_low_baud_cap_is_two_q
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_silence_cutoff_after_candidate_no_rescue
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_tc_is_publication_time_when_batches_coalesce
+    - cargo:sw-core::i363_quiet_starvation::i363_extra_trimmed_candidate_deadline_rescues
+    - cargo:sw-core::i363_quiet_starvation::i363_human_signal_vetoes_middle_candidate
+    - cargo:sw-core::i363_quiet_starvation::i363_loose_regex_no_literal_under_log
+    - cargo:sw-core::i363_quiet_starvation::i363_midoutput_prompt_like_split_q_commit_first
+    - cargo:sw-core::i363_quiet_starvation::i363_midoutput_prompt_like_split_q_minus_1ns
+    - cargo:sw-core::i363_quiet_starvation::i363_midoutput_prompt_like_split_q_publish_first
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_200ms_115200_phase_q_commit_first
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_200ms_115200_phase_q_minus_1ns
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_200ms_9600_phase_q_commit_first
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_45ms_115200
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_50ms_115200
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_70ms_115200_phase_q_commit_first
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_70ms_115200_phase_q_minus_1ns
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_70ms_115200_phase_q_publish_first
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_70ms_38400_phase_q_minus_1ns
+    - cargo:sw-core::i363_quiet_starvation::i363_noise_70ms_9600
+    - cargo:sw-core::i363_quiet_starvation::i363_old_prompt_never_completes_new_command
+    - cargo:sw-core::i363_quiet_starvation::i363_overturned_candidate_restarts_after_quiet_brcm
+    - cargo:sw-core::i363_quiet_starvation::i363_overturned_candidate_restarts_after_quiet_op3
+    - cargo:sw-core::i363_quiet_starvation::i363_passthrough_unchanged
+    - cargo:sw-core::i363_quiet_starvation::i363_prompt_like_tail_then_pause_known_limit
+    - cargo:sw-core::i363_quiet_starvation::i363_quiet_settled_midline_keeps_tc
+    - cargo:sw-core::i363_quiet_starvation::i363_same_write_log_before_prompt
+    - cargo:sw-core::i363_quiet_starvation::i363_same_write_newline_led_log
+    - cargo:sw-core::i363_quiet_starvation::i363_same_write_prompt_glued_log
+    - cargo:sw-core::i363_quiet_starvation::i363_silence_cutoff_with_unfinished_scan_waits_for_deadline
+    - cargo:sw-core::i363_quiet_starvation::i363_streaming_output_longer_than_cap
+    - cargo:sw-core::i363_quiet_starvation::i363_symbol_only_prompt_under_log
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_memory_is_bounded
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_midline_denial_keeps_earlier_lines
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_never_misses_an_eligible_batch
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_rechecks_denied_lines_after_gate_change
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_recognizes_short_lines_and_custom_literals
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_work_is_linear
+    - cargo:sw-core::sw_core::command_completion::tests::i363_incremental_cleaner_equals_clean_text
+    - cargo:sw-core::sw_core::line_quiet::tests::i363_starvation_cap_is_500ms_and_at_least_two_q
+    - cargo:sw-core::sw_core::op_runner::tests::i363_quiet_starved_decision_invariants
+    - cargo:sw-core::wal_writer::i363_quiet_starved_meta_is_accepted_only_before_quiet_due
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_equals_search_at_every_position
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_is_unavailable_for_lookaround_and_references
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_is_unavailable_for_open_ended_form
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_work_is_linear
+    owner_phase: P7
+  bc:BC-31:
+    nodeids:
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_after_password_same_line_log_same_chunk
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_after_password_same_line_log_split_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_post_login_newline_log_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_post_login_same_line_log_same_chunk
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_post_login_same_line_log_split_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_probe_same_line_log_same_chunk
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_uboot_prompt_same_line_text_not_prompt
+    - cargo:sw-core::i361_login_prompt_under_log::i361_blackbox_delay_noise_bytes_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_accepts_prompt_after_human_line
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_ignores_old_prompt_at_tx_time
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_ignores_old_prompt_followed_by_control_bytes
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_ignores_states_before_step_start
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_midline_log_fragment_brcm
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_midline_log_fragment_op3
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_record_keeps_newest_1024
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_rejects_bootloader_prompt
+    - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_rejects_text_on_human_line
+    - cargo:sw-core::i361_login_prompt_under_log::i361_console_unlock_flow_is_not_covered
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_login_prompt_after_probe_timeout_split_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_login_prompt_same_line_log_split_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_probe_same_line_log_same_chunk
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_newline_log_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_prompt_same_line_log_split_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_getty_hostname_login_prompt_still_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_login_boundary_ignored_when_shell_prompt_follows
+    - cargo:sw-core::i361_login_prompt_under_log::i361_login_record_line_is_not_login_prompt
+    - cargo:sw-core::i361_login_prompt_under_log::i361_login_step_adoption_by_content_after_prompt
+    - cargo:sw-core::i361_login_prompt_under_log::i361_match_rule_is_observed_per_step
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_after_password_newline_log_same_chunk
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_after_password_newline_log_split_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ensure_newline_log_same_chunk
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_fast_waiter_control_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_login_prompt_during_probe_newline_log_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_probe_newline_log_same_chunk
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_probe_prompt_newline_log_split_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_boundary_ignored_when_shell_prompt_follows
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_prompt_right_after_user_echo_and_log_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_step_adoption_by_content_after_prompt
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_step_ignores_prompt_before_user_tx
+    - cargo:sw-core::i361_login_prompt_under_log::i361_prpl_same_line_log_ready
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_catch_up_checks_cancel_for_every_state
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_in_middle_of_line_is_not_line_start
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_offsets_are_characters_and_window_may_be_trimmed
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_skips_echo_line_for_unanchored_prompt
+    - cargo:sw-core::sw_core::login_wait::tests::i361_debug_line_has_no_window_content
+    - cargo:sw-core::sw_core::login_wait::tests::i361_echo_line_requires_word_edges
+    - cargo:sw-core::sw_core::login_wait::tests::i361_login_record_needs_standalone_word_before_login
+    - cargo:sw-core::sw_core::login_wait::tests::i361_ready_boundary_needs_nonce_even_with_control_bytes_inside
+    - cargo:sw-core::sw_core::login_wait::tests::i361_shell_prompt_after_boundary_is_found_without_rescanning
+    - cargo:sw-core::sw_core::login_wait::tests::i361_shell_prompt_is_searched_only_after_hint_line_end
+    - cargo:sw-core::sw_core::login_wait::tests::i361_wait_cancelled_during_judgement_is_not_timeout
+    - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_login_match_source_is_logged_only_at_debug_level
+    owner_phase: P7
+  bc:BC-32:
+    nodeids:
+    - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_ready_same_line_log_after_nonce_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_lookaround_prompt_same_line_log_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_same_line_log_after_nonce_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_same_line_log_probe_path_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ready_long_line_without_prompt_not_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ready_long_prompt_same_line_log_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ready_newline_log_same_chunk_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_not_applied_to_custom_probe
+    - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_rejected_after_human_tx
+    - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_rejects_bootloader_prompt
+    - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_requires_exact_nonce_output_line
+    - cargo:sw-core::i361_login_prompt_under_log::i361_ready_prompt_ignores_boundary_before_nonce
+    - cargo:sw-core::i361_login_prompt_under_log::i361_shipped_profiles_use_bounded_ready_prefix_match
+    - cargo:sw-core::i361_login_prompt_under_log::i361_uboot_hush_326_transcript_not_changed_by_361
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_agrees_with_trying_every_prefix
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_cost_is_linear_for_64k_line_in_one_byte_publications
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_each_prefix_cost_is_bounded_and_cancellable
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_finds_long_prompt_in_any_split
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_lookaround_prompt_tries_each_prefix_once
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_requires_complete_exact_line_from_step_start
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_skips_line_whose_start_left_the_window
+    - cargo:sw-proto::pyre_golden::i361_open_ended_form_drops_only_the_final_anchor
+    owner_phase: P7
+  bc:BC-33:
+    nodeids:
+    - cargo:sw-core::i361_login_prompt_under_log::i361_busy_login_yields_to_human_line_with_zero_tx
+    - cargo:sw-core::reprobe::i361_reprobe_busy_rx_blocked_by_human_line_keeps_progress
+    - cargo:sw-core::reprobe::i361_reprobe_busy_rx_capped_at_n_busy
+    - cargo:sw-core::reprobe::i361_reprobe_busy_rx_eligible_after_t_busy
+    - cargo:sw-core::reprobe::i361_reprobe_busy_rx_error_set
+    - cargo:sw-core::reprobe::i361_reprobe_busy_rx_respects_guards
+    - cargo:sw-core::reprobe::i361_reprobe_busy_rx_waits_until_t_busy
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_auto_reprobe_reaches_ready
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_cancelled_by_human_line_consumes_nothing
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_probe_skipped_while_manual_attach_does_not_consume_n_busy
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_reprobe_failure_backs_off
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_agent_interactive_lease
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_half_line_after_console_left
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_half_line_after_human_active_window
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_human_line_in_flight
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_idle_rx_reprobe_ignores_agent_lease_as_before
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_idle_rx_reprobe_ignores_half_line_as_before
+    - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_busy_reprobe_cancelled_when_half_line_appears_after_planning
+    - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_getty_login_prompt_busy_reprobe_reaches_ready
+    - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_same_chunk_failure_busy_reprobe_reaches_ready
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -3693,7 +3908,12 @@ l1_only_approvals:
   "bc:BC-25": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-25 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-26": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-26 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-27": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-27 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-28": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-28 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-29": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-29 的 L1 必要節點只有 Rust Cargo；contract-blackbox 的 test_doctor_ab_version_pairing_in_bundle 以 SERIALWRAP_CLI_EXE 指向退役 artifact 時另驗 Rust 側期望值（凍結的 Python 基線不接受退役 manifest），不宣稱 Python 等價。"}
+  "bc:BC-30": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-30 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-31": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-31 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-32": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-32 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-33": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-33 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

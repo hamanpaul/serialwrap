@@ -465,8 +465,9 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
     dev.push_rx(format!("__TCP_READY__{nonce}\r\nroot@t:/# ").as_bytes());
 
     rig.wait_state("COM0", "READY");
-    wait_until("只有仍連線的 B deferred bytes 回放", || {
-        dev.tx_since(tx_mark).windows(B_MARK.len()).any(|w| w == B_MARK)
+    wait_until("B deferred bytes 與 A 的孤兒完整行都已回放", || {
+        let tx = dev.tx_since(tx_mark);
+        tx.windows(B_MARK.len()).any(|w| w == B_MARK) && tx.windows(A_MARK.len()).any(|w| w == A_MARK)
     });
     let after_probe = dev.tx_since(tx_mark);
     let nonce_at = after_probe
@@ -478,7 +479,17 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
         .position(|w| w == B_MARK)
         .expect("B 的 deferred payload 回放到 UART");
     assert!(nonce_at < b_at, "B bytes 必須在 nonce probe 完成後回放");
-    assert!(!after_probe.windows(A_MARK.len()).any(|w| w == A_MARK), "A EOF 後 deferred bytes 必須丟棄");
+    // issue 355（BC-28，O2／O4／O8）：A EOF 前已收下的完整行屬孤兒輸入，依 DeferredBuffer 的既有順序回放恰一次。
+    // B 的輸入在 probe 中曾被取出回放、因 probe fence 未送出而依 D-15(3) 放回所有 entry 之前，故排在 A 之前。
+    let a_hits: Vec<usize> = after_probe
+        .windows(A_MARK.len())
+        .enumerate()
+        .filter(|(_, w)| *w == A_MARK)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(a_hits.len(), 1, "A EOF 前收下的完整行必須恰好回放一次");
+    assert!(nonce_at < a_hits[0], "A 的孤兒完整行必須在 nonce probe 完成後回放");
+    assert!(b_at < a_hits[0], "依 DeferredBuffer 既有順序：放回前端的 B 在 A 的孤兒行之前");
 
     let ready = rig.session("COM0").expect("READY session");
     assert_eq!(ready["bridge_generation"], initial["bridge_generation"]);
