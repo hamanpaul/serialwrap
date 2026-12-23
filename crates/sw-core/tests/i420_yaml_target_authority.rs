@@ -1389,6 +1389,144 @@ mod y12 {
             assert!(hits[0].contains(needle), "WARNING 缺少 {needle:?}：{}", hits[0]);
         }
     }
+
+    /// Y7 的 WARNING（含還原命令 `--device-by-id`）。
+    fn y7_hits(m: &ManagerRig) -> Vec<String> {
+        m.warnings()
+            .into_iter()
+            .filter(|w| w.contains("--device-by-id"))
+            .collect()
+    }
+
+    /// Y12d（daemon 啟動順序，審查 V053-a315d74-2）：manager 建構後緊接初次掃描與 `update_devices`
+    /// （`ManagerDeps::defer_override_warnings_to_first_scan`）。state.json 的 0.5.2 override 指向同一塊板的 by-id、YAML
+    /// 宣告 by-path，初次掃描兩者同在 → 從建構起就沒有 Y7 WARNING；照宣告值接上、override 清掉並另記清除通知；連續重啟
+    /// 兩次結果相同。
+    #[test]
+    fn i420_y12d_first_boot_same_board_override_has_no_y7_warning() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), by_id.clone());
+        let m = ManagerRig::with_dirs_daemon_order(&yaml_declaring(&by_path), loaded, s.dirs());
+        assert!(y7_hits(&m).is_empty(), "建構後、初次掃描前不得發 Y7：{:?}", m.warnings());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        m.wait_state("COM0", "READY");
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
+        wait_until("override 清掉並落盤", || {
+            !m.load_state_now().bindings.contains_key("t:COM0")
+        });
+        assert!(y7_hits(&m).is_empty(), "同一塊板的舊 override 不得發 Y7：{:?}", m.warnings());
+        assert!(
+            m.warnings()
+                .iter()
+                .any(|w| w.contains("已清掉 override") && w.contains(by_id.as_str())),
+            "{:?}",
+            m.warnings()
+        );
+        assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
+
+        let r1 = restart_scanned(&m, &scan);
+        r1.wait_state("COM0", "READY");
+        let (state1, view1) = (r1.state_text(), sessions_view(&r1));
+        assert!(!r1.load_state_now().bindings.contains_key("t:COM0"), "{state1}");
+        assert!(y7_hits(&r1).is_empty(), "{:?}", r1.warnings());
+        let r2 = restart_scanned(&r1, &scan);
+        r2.wait_state("COM0", "READY");
+        assert_eq!(r2.state_text(), state1, "第二次重啟的 state.json 必須與第一次相同");
+        assert_eq!(sessions_view(&r2), view1, "第二次重啟的 session 列表必須與第一次相同");
+        assert!(y7_hits(&r2).is_empty(), "{:?}", r2.warnings());
+    }
+
+    /// Y12e（daemon 啟動順序）：裝置不在線、初次掃描無法判斷 → 初次掃描後才發 Y7 WARNING（恰一筆，寫明「可能是同一塊板
+    /// 的另一個路徑」），沿用 override；初次掃描前不發。
+    #[test]
+    fn i420_y12e_first_boot_offline_override_warns_after_first_scan() {
+        let s = ScanDirs::new();
+        let by_id = s.by_id.join("usb-A").display().to_string();
+        let by_path = s.by_path.join("pci-0:1.1").display().to_string();
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), by_id.clone());
+        let m = ManagerRig::with_dirs_daemon_order(&yaml_declaring(&by_path), loaded, s.dirs());
+        assert!(y7_hits(&m).is_empty(), "建構後、初次掃描前不得發 Y7：{:?}", m.warnings());
+        start_scanned(&m, &s.scan());
+        let hits = y7_hits(&m);
+        assert_eq!(hits.len(), 1, "warnings={:?}", m.warnings());
+        for needle in [
+            "COM0",
+            "t:COM0",
+            by_path.as_str(),
+            by_id.as_str(),
+            "可能是同一塊板的另一個路徑",
+        ] {
+            assert!(hits[0].contains(needle), "WARNING 缺少 {needle:?}：{}", hits[0]);
+        }
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_id.as_str()), "沿用 override");
+        assert_eq!(
+            m.load_state_now().bindings.get("t:COM0").map(String::as_str),
+            Some(by_id.as_str()),
+            "不得改寫 override：{}",
+            m.state_text()
+        );
+    }
+
+    /// Y7（daemon 啟動順序）：override 指向在線的另一塊板（該板的名稱不含宣告值）→ 初次掃描後照發 Y7 WARNING（恰一筆，
+    /// 含還原命令），沿用 override、接上該板；初次掃描前不發。
+    #[test]
+    fn i420_y7_first_boot_override_to_other_online_board_warns_after_first_scan() {
+        let s = ScanDirs::new();
+        let declared = s.by_id.join("usb-X").display().to_string();
+        let node = s.node("ttyUSB1");
+        let other = s.by_id_link("usb-B", &node);
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), other.clone());
+        let m = ManagerRig::with_dirs_daemon_order(&yaml_declaring(&declared), loaded, s.dirs());
+        assert!(y7_hits(&m).is_empty(), "建構後、初次掃描前不得發 Y7：{:?}", m.warnings());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        let hits = y7_hits(&m);
+        assert_eq!(hits.len(), 1, "warnings={:?}", m.warnings());
+        let restore = format!("serialwrap session bind --selector COM0 --device-by-id {declared}");
+        for needle in ["t:COM0", declared.as_str(), other.as_str(), restore.as_str()] {
+            assert!(hits[0].contains(needle), "WARNING 缺少 {needle:?}：{}", hits[0]);
+        }
+        m.wait_state("COM0", "READY");
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(other.as_str()), "沿用 override");
+        assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
+    }
+
+    /// Y7（daemon 啟動順序）：target 有自己的 RELEASED 列（佔位 session，不做 Y12d 的改綁）→ 同一塊板在線也照發 Y7
+    /// WARNING（初次掃描後、恰一筆），沿用 override、維持 RELEASED。
+    #[test]
+    fn i420_y7_first_boot_released_target_still_warns_after_first_scan() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let by_path = s.by_path_link("pci-0:1.1", &node);
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), by_id.clone());
+        loaded.released.insert("t:COM0".into(), released_row(&by_id, "flash"));
+        let m = ManagerRig::with_dirs_daemon_order(&yaml_declaring(&by_path), loaded, s.dirs());
+        assert!(y7_hits(&m).is_empty(), "建構後、初次掃描前不得發 Y7：{:?}", m.warnings());
+        let scan = s.scan();
+        plug_scanned(&m, &scan);
+        start_scanned(&m, &scan);
+        let hits = y7_hits(&m);
+        assert_eq!(hits.len(), 1, "warnings={:?}", m.warnings());
+        assert!(hits[0].contains(by_path.as_str()) && hits[0].contains(by_id.as_str()), "{}", hits[0]);
+        assert_eq!(s_of(&m.session("COM0"), "state").as_deref(), Some("RELEASED"), "{:?}", sessions_view(&m));
+        assert_eq!(
+            m.load_state_now().bindings.get("t:COM0").map(String::as_str),
+            Some(by_id.as_str()),
+            "不得改寫 override：{}",
+            m.state_text()
+        );
+    }
 }
 
 // ───────────────────────────── Windows：COM 名稱宣告 ─────────────────────────────

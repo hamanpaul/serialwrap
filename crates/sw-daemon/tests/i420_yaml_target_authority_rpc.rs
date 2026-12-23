@@ -227,3 +227,70 @@ fn i420_rpc_renamed_target_released_row_attach_uses_yaml_profile() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(r.device(X_REAL).tx_since(0).len(), 0, "passthrough attach 零 TX");
 }
+
+/// BC-34 Y12d（daemon 接線，審查 V053-a315d74-2）：經 daemon 的真實啟動順序（`run_with_hooks`：建 manager → 初次掃描 →
+/// rank → `update_devices` → bootstrap attach）。state.json 的 0.5.2 override 指向同一塊板的 by-id、YAML 宣告 by-path，
+/// 初次掃描兩者同在（裝置來源以 `DeviceInfo.aliases` 帶出 by-path）→ COM0 照宣告值 READY；daemon 的 stderr 沒有 Y7
+/// WARNING（含還原命令 `--device-by-id` 的那則），只有清掉 override 的通知。
+#[cfg(unix)]
+#[test]
+fn i420_rpc_daemon_startup_same_board_legacy_override_has_no_y7_warning() {
+    const MODE: &str = "i420-y12d-startup";
+    if std::env::var("S21_CHILD").as_deref() == Ok(MODE) {
+        let vars = process_vars();
+        let by_id = format!("{}/usb-A", vars["SERIALWRAP_BY_ID_DIR"]);
+        let by_path = format!("{}/pci-0:1.1", vars["SERIALWRAP_BY_PATH_DIR"]);
+        let info = DeviceInfo {
+            by_id: by_id.clone(),
+            real_path: "/fake/serialwrap-i420-y12d".into(),
+            aliases: vec![by_path.clone()],
+        };
+        let platform = in_process_platform(&vars, vec![(by_id.clone(), info)], Fixture::ReadyShell);
+        // `in_process_platform` 的 target 宣告第一個裝置的鍵（by-id）；改寫成宣告同一塊板的 by-path。
+        let profile = std::path::Path::new(&vars["SERIALWRAP_CONFIG_DIR"]).join("profiles").join("inproc.yaml");
+        std::fs::write(
+            &profile,
+            format!(
+                "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {{com: COM0, profile: t, device_by_id: '{by_path}'}}\n"
+            ),
+        )
+        .expect("改寫 in-process profile");
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), by_id.clone());
+        std::fs::write(
+            std::path::Path::new(&vars["SERIALWRAP_STATE_DIR"]).join("state.json"),
+            sw_core::state_store::serialize_state(&loaded),
+        )
+        .expect("寫入 0.5.2 的 state.json");
+        let endpoint = endpoint_from_vars(&vars);
+        let client = spawn_stop_guarded_client(endpoint.clone(), move || {
+            let deadline = Instant::now() + LONG;
+            loop {
+                let s = get_state(&endpoint, "COM0");
+                if s["state"] == "READY" {
+                    assert!(s["device_by_id"] == by_path.as_str(), "COM0 應照宣告值接上：{s:?}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "COM0 未在時限內 READY：{s:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            rpc_once(&endpoint, STOP);
+        });
+        let code = run_with_hooks(vec!["serialwrapd".to_string()], platform, DaemonHooks::default());
+        let client_ok = client.join().is_ok();
+        std::process::exit(if client_ok { code } else { 101 });
+    }
+    let env = isolated_env();
+    let out = run_child_test(
+        "i420_rpc_daemon_startup_same_board_legacy_override_has_no_y7_warning",
+        MODE,
+        &env,
+    );
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(
+        !out.stderr.contains("--device-by-id"),
+        "daemon 啟動時同一塊板的舊 override 不得發 Y7：{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("已清掉 override、照宣告值接上"), "{}", out.stderr);
+}

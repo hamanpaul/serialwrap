@@ -3096,6 +3096,7 @@ fn assemble_manager(
     console: Arc<dyn ConsoleTransportFactory>,
     admission: Option<Arc<sw_core::admission::AdmissionGate>>,
     device_dirs: sw_core::device_declaration::DeviceDirs,
+    defer_override_warnings: bool,
 ) -> (Arc<SessionManager>, Arc<WalWriter>, Arc<CommandRegistry>) {
     let load = load_profiles(
         PROFILE_DIR,
@@ -3140,7 +3141,7 @@ fn assemble_manager(
         }),
         // 測試台的裝置 by-id／by-path 目錄（BC-34 真實裝置宣告的判斷依據）。
         device_dirs,
-        defer_override_warnings_to_first_scan: false,
+        defer_override_warnings_to_first_scan: defer_override_warnings,
     };
     let manager = SessionManager::new(deps);
     manager.set_line_quiet_override_for_test(Some(0));
@@ -3166,6 +3167,8 @@ pub struct ManagerRig {
     console: Arc<dyn ConsoleTransportFactory>,
     /// manager 的裝置 by-id／by-path 目錄（`restart` 沿用）。
     device_dirs: sw_core::device_declaration::DeviceDirs,
+    /// `ManagerDeps::defer_override_warnings_to_first_scan`（`restart` 沿用）。
+    defer_override_warnings: bool,
 }
 
 impl Drop for ManagerRig {
@@ -3301,6 +3304,17 @@ impl ManagerRig {
         ManagerRig::assemble(yaml, loaded, None, Arc::new(RigConsole), None, dirs)
     }
 
+    /// 同 [`ManagerRig::with_dirs`]，但 manager 依 daemon 的啟動順序建構（建構後緊接初次掃描與 `update_devices`）：
+    /// `ManagerDeps::defer_override_warnings_to_first_scan = true`，BC-34 Y7 的 WARNING 延到第一次 `update_devices`
+    /// 依掃描結果分類。
+    pub fn with_dirs_daemon_order(
+        yaml: &str,
+        loaded: LoadedState,
+        dirs: sw_core::device_declaration::DeviceDirs,
+    ) -> ManagerRig {
+        ManagerRig::assemble_with(yaml, loaded, None, Arc::new(RigConsole), None, dirs, true)
+    }
+
     fn assemble(
         yaml: &str,
         loaded: LoadedState,
@@ -3308,6 +3322,18 @@ impl ManagerRig {
         console: Arc<dyn ConsoleTransportFactory>,
         admission: Option<Arc<sw_core::admission::AdmissionGate>>,
         device_dirs: sw_core::device_declaration::DeviceDirs,
+    ) -> ManagerRig {
+        ManagerRig::assemble_with(yaml, loaded, primary, console, admission, device_dirs, false)
+    }
+
+    fn assemble_with(
+        yaml: &str,
+        loaded: LoadedState,
+        primary: Option<(&str, &str)>,
+        console: Arc<dyn ConsoleTransportFactory>,
+        admission: Option<Arc<sw_core::admission::AdmissionGate>>,
+        device_dirs: sw_core::device_declaration::DeviceDirs,
+        defer_override_warnings: bool,
     ) -> ManagerRig {
         let serial = RigSerial::new();
         let shared = Arc::new(RigShared::default());
@@ -3346,6 +3372,7 @@ impl ManagerRig {
             console.clone(),
             admission,
             device_dirs.clone(),
+            defer_override_warnings,
         );
         ManagerRig {
             mgr,
@@ -3362,6 +3389,7 @@ impl ManagerRig {
             shared,
             console,
             device_dirs,
+            defer_override_warnings,
         }
     }
 
@@ -3385,6 +3413,7 @@ impl ManagerRig {
             Arc::new(RigConsole),
             None,
             rig_device_dirs(),
+            false,
         );
         (mgr, serial)
     }
@@ -3637,6 +3666,7 @@ impl ManagerRig {
             self.console.clone(),
             None,
             self.device_dirs.clone(),
+            self.defer_override_warnings,
         );
         ManagerRig {
             mgr,
@@ -3653,6 +3683,7 @@ impl ManagerRig {
             shared: self.shared.clone(),
             console: self.console.clone(),
             device_dirs: self.device_dirs.clone(),
+            defer_override_warnings: self.defer_override_warnings,
         }
     }
 }
