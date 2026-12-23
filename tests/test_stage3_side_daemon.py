@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import struct
@@ -868,3 +869,178 @@ def test_deactivate_table(tmp_path, monkeypatch, cell):
         _assert_no_leak(problems[0], label)
         assert result.reason_code == UNCONFIRMED, (label, result.reason_code)
         _assert_stop_follows_listener(c, label)
+
+
+# ---------------------------------------------------------------- 補充：情況表沒列到的反例（實作段新增，不改上面的格）
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("implementation", ["rust", "python"])
+def test_listener_needs_every_proof(tmp_path, monkeypatch, implementation):
+    """AC-2：連得上之後，任何一項證明不了都是 ``other``。每格都只改一處，對照格是 ``ours``。"""
+    from realhw import deployed_content
+
+    own = os.getpid()
+    manifest, bundle = _pack(tmp_path / "b", implementation)
+    proc_root = tmp_path / "proc"
+
+    def fresh(starttime: int = NEW) -> None:
+        shutil.rmtree(proc_root, ignore_errors=True)
+        _proc_for(proc_root, own, exe=_image_of(implementation, bundle), argv=_argv_of(implementation, bundle),
+                  starttime=starttime)
+
+    real_measure = deployed_content.live_daemon
+
+    def pid_reused(pid: int, *args: Any, **kwargs: Any) -> Any:  # 量測後同一個 pid 換了行程
+        measured = real_measure(pid, *args, **kwargs)
+        fresh(starttime=NEW + 1)
+        return measured
+
+    def unreadable(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError(LEAK_PATH)
+
+    declared = manifest["components"]["daemon"]
+    wrong = "python" if implementation == "rust" else "rust"
+    wrong_manifest = {"components": {"daemon": {**declared, "implementation": wrong}}}
+    silent_manifest = {"components": {"daemon": {key: value for key, value in declared.items()
+                                                 if key != "implementation"}}}
+
+    def state(used: dict[str, Any] = manifest, **kwargs: Any) -> str:
+        with _socket_dir() as sock:  # 每次用新的 socket：替身不 accept，同一個連太多次會塞滿 backlog
+            sock.listen()
+            result = _listen_once(used, bundle, sock.path, proc_root, monkeypatch, **kwargs)
+        assert (result.starttime is None and result.image is None) or result.state == "ours"
+        return result.state
+
+    fresh()
+    assert state() == "ours"
+    for not_before in (None, True, -1, "0"):  # 不知道本側何時開始，就證明不了是本側起的
+        assert state(not_before=not_before) == "other", not_before
+    assert state(wrong_manifest) == "other"  # 分類器分得出來，但不是本側宣告的實作
+    assert state(silent_manifest) == "other"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "geteuid", lambda real=os.geteuid(): real + 1)
+        assert state() == "other"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(deployed_content, "live_daemon", unreadable)
+        assert state() == "other"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(deployed_content, "live_daemon", pid_reused)
+        assert state() == "other"
+    fresh()
+    assert state() == "ours"
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_listener_unusable_endpoint_is_unknown(tmp_path, monkeypatch):
+    """AC-2：endpoint 寫法不合時連不上，不代表沒有人在聽，一律 ``unknown``（不是 ``none``）。"""
+    manifest, bundle = _pack(tmp_path / "b", "rust")
+    for endpoint in ("tcp://127.0.0.1:1", "unix:///no-such-dir/a.sock", "no-such-dir/a.sock", "", "/" + "x" * 200):
+        result = _listen_once(manifest, bundle, endpoint, tmp_path / "no-proc", monkeypatch)
+        assert result.state == "unknown" and result.pid is None, endpoint
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_activate_edges(tmp_path, monkeypatch):
+    """AC-1：上層目錄建不起來時不執行命令；最後一行含特殊分行字元仍是一行；監聽者核對拋例外算查不清楚；中斷往外傳。"""
+    (tmp_path / "blocked").mkdir()
+    (tmp_path / "blocked" / "run").write_bytes(b"not a directory\n")
+    act = _act(tmp_path / "blocked", answer=_cmd(0, _start_json()))
+    _assert_activate_failed(_activate(act, monkeypatch), "上層目錄是一般檔")
+    assert act.runner.calls == [] and act.listener.calls == []
+
+    line = json.dumps({"ok": True, "pid": REPORTED_PID, "warnings": ["a\u2028b\u0085c"]}, ensure_ascii=False)
+    act = _act(tmp_path / "separators", answer=_cmd(0, f"starting\n{line}\n"))
+    owner = _activate(act, monkeypatch)
+    assert not isinstance(owner, HarnessError) and owner.pid == REPORTED_PID
+
+    act = _act(tmp_path / "raises", answer=_cmd(0, _start_json()))
+
+    def broken(endpoint: str, *, not_before: Any = None) -> Any:
+        raise RuntimeError(f"{SECRET} {LEAK_PATH}")
+
+    act.listener = broken  # type: ignore[assignment]
+    _assert_activate_failed(_activate(act, monkeypatch), "監聽者核對拋例外")
+
+    act = _act(tmp_path / "interrupted", answer=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        _activate(act, monkeypatch)
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_deactivate_uncertain_answers_never_stop(tmp_path, monkeypatch):
+    """AC-4：監聽者或行程查不清楚時不送 stop，也不得當成乾淨。"""
+    n = 0
+
+    def case(states: Sequence[Any], scan: str, **overrides: Any) -> _Deact:
+        nonlocal n
+        n += 1
+        c = _deact(tmp_path / f"c{n}", listener_states=states, scan=scan)
+        c.kwargs.update(overrides)
+        return c
+
+    def broken(endpoint: str, *, not_before: Any = None) -> Any:
+        raise RuntimeError(f"{SECRET} {LEAK_PATH}")
+
+    class _BrokenProbe:
+        def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> Any:
+            raise RuntimeError(f"{SECRET} {LEAK_PATH}")
+
+    for outcome in OUTCOMES_AFTER_ENTRY:
+        for label, c in {
+            "listener_raises": case(["none"], "present", listener=broken),
+            "listener_bad_state": case(["OURS"], "present"),
+        }.items():
+            _assert_row(_deactivate(c, outcome, monkeypatch), f"{label}/{outcome}", row=3, problems=[ROW3_PROBLEM])
+            assert _stops(c) == 0 and c.sleeps == []
+        for label, c in {
+            "scan_raises": case(["none"], "none", probe=_BrokenProbe()),
+            "scan_bad_shape": case(["none"], "none", probe=SimpleNamespace(scan_by_exe=lambda *a, **k: ())),
+            "no_match_paths": case(["none"], "none", match_paths=()),  # 沒有比對路徑：掃不到不代表沒有
+        }.items():
+            row, problem = (5, ROW5_PROBLEM) if outcome == "ok" else (8, ROW8_PROBLEM)
+            _assert_row(_deactivate(c, outcome, monkeypatch), f"{label}/{outcome}", row=row, problems=[problem])
+            assert _stops(c) == 0 and c.sleeps == []
+
+    for outcome in ("failed", "no_return"):  # 列 6 等待中變成查不清楚：照列 3
+        c = case(["none"] * 3 + ["unknown"], "present")
+        _assert_row(_deactivate(c, outcome, monkeypatch), f"late_unknown/{outcome}", row=3, problems=[ROW3_PROBLEM])
+        assert _stops(c) == 0 and c.sleeps == [0.5] * 3
+
+    for outcome in ("success", "", None):  # 不認得的結果：沒有人監聽時一定留下問題
+        for scan, row, problem in (("none", 4, ROW4_PROBLEM), ("present", 5, ROW5_PROBLEM), ("failed", 5, ROW5_PROBLEM)):
+            c = case(["none"], scan)
+            _assert_row(_deactivate(c, outcome, monkeypatch), f"outcome/{outcome!r}/{scan}", row=row, problems=[problem])
+            assert _stops(c) == 0
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_deactivate_records_listener_and_rc(tmp_path, monkeypatch):
+    """報告要寫得出當時的監聽者與 stop 的 rc；stop 執行中或核對中被中斷時原樣往外傳。"""
+    c = _deact(tmp_path / "ok", listener_states=_states("ours", pid=5555), scan="present")
+    result = _deactivate(c, "ok", monkeypatch)
+    assert (result.listener, result.listener_pid, result.rc) == ("ours", 5555, 0)
+    c = _deact(tmp_path / "rc2", listener_states=_states("ours", pid=5555), scan="present", stop=_cmd(2, "{}\n"))
+    assert _deactivate(c, "ok", monkeypatch).rc == 2
+    c = _deact(tmp_path / "other", listener_states=_states("other", pid=9999), scan="present")
+    result = _deactivate(c, "ok", monkeypatch)
+    assert (result.listener, result.listener_pid, result.rc) == ("other", 9999, None)
+
+    c = _deact(tmp_path / "stop", listener_states=_states("ours", pid=5555), scan="present", stop=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        _deactivate(c, "ok", monkeypatch)
+    assert _stops(c) == 1
+
+    def interrupted(endpoint: str, *, not_before: Any = None) -> Any:
+        raise KeyboardInterrupt
+
+    c = _deact(tmp_path / "listener", listener_states=["none"], scan="present")
+    c.kwargs["listener"] = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        _deactivate(c, "ok", monkeypatch)
+    assert _stops(c) == 0
