@@ -35,6 +35,7 @@ import json
 import os
 import re
 import socket
+import stat
 import struct
 import sys
 import time
@@ -249,15 +250,48 @@ def _docker_items(run: Callable[..., Any], argv: list[str], tag: str) -> list[di
 # ---------------------------------------------------------------- 來源報告目錄與帳密檔
 
 
+def _find_credentials(top: str) -> tuple[list[str], bool]:
+    """列出 ``top`` 底下所有名為 ``creds.env`` 的項；回傳（路徑, 是否有查不清楚）。
+
+    不跟隨連結（符號連結一律不當目錄往下走）。每一項都要分得出是不是目錄：``DirEntry.is_dir`` 拋 ``OSError``（d_type
+    未知又 stat 失敗、權限不足）、列不出子項，都記成查不清楚，不能像 ``os.walk`` 那樣悄悄當成「不是目錄」略過。
+    只有確認消失（``FileNotFoundError``）的項目才略過。
+    """
+    found: list[str] = []
+    unknown = False
+    pending = [top]
+    while pending:
+        here = pending.pop()
+        try:
+            with os.scandir(here) as entries:
+                for entry in entries:
+                    try:
+                        is_directory = entry.is_dir(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue                  # 列出後消失：沒有東西可查
+                    except OSError:
+                        unknown = True
+                        continue
+                    if is_directory:
+                        pending.append(entry.path)
+                    elif entry.name == CREDENTIALS_NAME:
+                        found.append(entry.path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unknown = True
+    return sorted(found), unknown
+
+
 def _scan_reports(roots: Sequence[str | os.PathLike[str]], tag: str) -> tuple[list[str], list[str], bool]:
-    """回傳（來源報告目錄, 帳密檔, 是否有查不清楚）；目錄名只認 ``tp-*-<標記>``，不跟隨連結。"""
+    """回傳（來源報告目錄, 帳密檔, 是否有查不清楚）；目錄名只認 ``tp-*-<標記>``，不跟隨連結。
+
+    報告目錄要以 ``lstat`` 確認：只有「確認是連結或一般檔」與「確認已消失」才略過；權限不足或其他 I/O 錯誤都是
+    查不清楚（``os.path.islink``／``isdir`` 會把這些錯誤折成 ``False``，帳密檔就被當成不存在）。
+    """
     dirs: list[str] = []
     creds: list[str] = []
     unknown = False
-
-    def walk_failed(_error: OSError) -> None:
-        nonlocal unknown
-        unknown = True
 
     for item in roots:
         root = os.fspath(item)
@@ -272,11 +306,19 @@ def _scan_reports(roots: Sequence[str | os.PathLike[str]], tag: str) -> tuple[li
             if not (name.startswith("tp-") and name.endswith(f"-{tag}")):
                 continue
             path = os.path.join(root, name)
-            if os.path.islink(path) or not os.path.isdir(path):
+            try:
+                mode = os.lstat(path).st_mode
+            except FileNotFoundError:
+                continue                          # 列出後消失
+            except OSError:
+                unknown = True                    # 權限不足、I/O 錯誤：分不出是不是報告目錄
                 continue
+            if not stat.S_ISDIR(mode):
+                continue                          # 確認是連結（lstat 不跟隨）或一般檔：不是來源報告目錄
             dirs.append(path)
-            for here, _subdirs, files in os.walk(path, followlinks=False, onerror=walk_failed):
-                creds.extend(os.path.join(here, entry) for entry in sorted(files) if entry == CREDENTIALS_NAME)
+            found, walk_unknown = _find_credentials(path)
+            creds.extend(found)
+            unknown = unknown or walk_unknown
     return dirs, creds, unknown
 
 
