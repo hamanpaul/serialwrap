@@ -100,11 +100,12 @@ RUNTIME_DEPENDENCIES = (
     # s24-upd-rollback-cross-stage（test_s24_update_rollback.py:171）與 s24-upd-guards（update_bundles →
     # bb_l15.py:112 → prepare_v051_ci_thin_bundles.py:177／:283）以子行程執行。
     "scripts/rust/mkbundle.sh",
-    # mkbundle.sh 以 ``python3 "$REPO_ROOT/…"`` 呼叫：--release-bundle（:294）與 --with-com0com（:370、:374）分支。
-    # 靜態閉包不評估執行期旗標，分支內呼叫的 repo 內工具一律納入。
+    # mkbundle.sh 以 ``python3 "$REPO_ROOT/…"`` 呼叫：--release-bundle（測試鉤子檢查、v053 S3 符號目錄）與
+    # --with-com0com 分支。靜態閉包不評估執行期旗標，分支內呼叫的 repo 內工具一律納入。
     "scripts/rust/check_test_hook_markers.py",
     "scripts/rust/extract_com0com.py",
     "scripts/rust/com0com_digest.py",
+    "scripts/rust/release_symbols.py",
     "tools/uart_stdio_bridge",
     "tools/stage3",
 )
@@ -352,6 +353,7 @@ def test_blackbox_runtime_closure_includes_subprocess_bundle_script_chain():
         "scripts/rust/check_test_hook_markers.py",
         "scripts/rust/extract_com0com.py",
         "scripts/rust/com0com_digest.py",
+        "scripts/rust/release_symbols.py",
     ):
         assert rel in closure, f"{rel} 應由選定案的 fixture 以子行程（遞移）執行"
     # 只被雜湊的路徑不算執行：blackbox_sandbox.sh 只出現在 _source_fingerprints；run-systemd.sh 只由
@@ -593,6 +595,7 @@ _SUBPROCESS_SCRIPTS = (
     "scripts/rust/check_test_hook_markers.py",
     "scripts/rust/extract_com0com.py",
     "scripts/rust/com0com_digest.py",
+    "scripts/rust/release_symbols.py",
 )
 
 

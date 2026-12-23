@@ -457,6 +457,25 @@ def cmd_validate(args: argparse.Namespace) -> int:
         if checked.returncode != 0:
             messages = [line for line in checked.stderr.splitlines() if line]
             errors.extend(messages or [f"共用測試鉤子檢查器失敗 (exit {checked.returncode})"])
+    # v053 S3：發布執行檔必須剝除符號，符號檔另存成獨立資產，bundle 內不得出現。
+    # 只檢查真的 PE（MZ 開頭）；驗證器自身的測試替身不是 PE，不在剝除守門範圍。
+    release_symbols = _load_adjacent_module("release_symbols")
+    for exe in executables:
+        data = exe.read_bytes()
+        if data[:2] != b"MZ":
+            continue
+        try:
+            residue = release_symbols.debug_residue(data)
+        except release_symbols.SymbolError as exc:
+            errors.append(f"{exe} 無法解析 PE：{exc}")
+            continue
+        if residue:
+            errors.append(f"{exe} 未剝除符號（debug_residue）：{residue}")
+    for path in root.rglob("*"):
+        if path.is_file() and (
+            path.name == release_symbols.MANIFEST_NAME or path.name.lower().endswith((".debug", ".dbg", ".pdb"))
+        ):
+            errors.append(f"bundle 不得含符號檔：{path}")
     for path in root.rglob("delegate_sentinel*"):
         errors.append(f"bundle 含 delegate sentinel：{path}")
     for name in ("serialwrap.exe", "serialwrapd.exe"):
