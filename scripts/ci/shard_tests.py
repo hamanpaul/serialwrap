@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -307,6 +308,7 @@ class Expectation:
     re2_installed: bool
     excluded: tuple[str, ...] | None
     re2_files: frozenset[str] | None
+    forbid_skips: bool = False
 
 
 @dataclass
@@ -369,6 +371,10 @@ def _shard_problems(label: str, item: ShardInput, expect: Expectation) -> list[s
     if not report["assigned"]:
         problems.append(f"{label}沒有分到任何測試")
     executed = [row["nodeid"] for row in report["results"]]
+    if expect.forbid_skips:
+        skipped = [row["nodeid"] for row in report["results"] if row["outcome"] == "skipped"]
+        if skipped:
+            problems.append(f"{label}有測試在執行時被 skip（不得悄悄不跑；確有必要時由命令列排除並列入清單、寫明理由）：{_some(skipped)}")
     for row in report["results"]:
         if row["outcome"] not in _GOOD_OUTCOMES:
             problems.append(f"{label}的測試結果是 {row['outcome']}：{row['nodeid']}")
@@ -630,12 +636,23 @@ def git_head(repo: Path) -> str | None:
     return run.stdout.strip() or None
 
 
-def _related_files() -> frozenset[str]:
-    # 以腳本執行時 sys.path[0] 是 scripts/ci；re2_scope 與本檔同目錄。
+def _sibling(name: str) -> Any:
+    """同目錄的模組：以腳本執行時 `scripts.ci` 不是套件，改由檔案所在目錄匯入。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import re2_scope
+    try:
+        return importlib.import_module(name)
+    finally:
+        sys.path.pop(0)
 
-    return frozenset(re2_scope.related_test_files(REPO))
+
+def _related_files() -> frozenset[str]:
+    return frozenset(_sibling("re2_scope").related_test_files(REPO))
+
+
+def _expected_exclusions(args: argparse.Namespace) -> tuple[str, ...] | None:
+    if args.expect_excluded_file is not None:
+        return tuple(_sibling("exclusions").load(args.expect_excluded_file))
+    return None if args.expect_excluded is None else tuple(args.expect_excluded)
 
 
 def _summary(args: argparse.Namespace, outcome: Outcome) -> str:
@@ -660,8 +677,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     expect = Expectation(
         env=args.env, scope=args.scope, shards=args.shards, needs_result=args.needs_result, commit=git_head(Path.cwd()),
         weights=load_weights(args.weights, args.env), re2_installed=args.expect_re2 == "present",
-        excluded=None if args.expect_excluded is None else tuple(args.expect_excluded),
+        excluded=_expected_exclusions(args),
         re2_files=_related_files() if args.scope == "re2" or args.check_re2_scope else None,
+        forbid_skips=args.forbid_skips,
     )
     outcome = verify(inputs, expect)
     # 合併檔在有問題時也盡量寫出（供診斷）；寫不出來本身就是問題。
@@ -694,7 +712,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--shards", type=int, required=True, help="預期批數（不採報告自報的數字）")
     check.add_argument("--needs-result", help="分批 job 的 needs.<job>.result；不是 success 就失敗")
     check.add_argument("--expect-re2", choices=("present", "absent"), required=True)
-    check.add_argument("--expect-excluded", nargs="+", metavar="NODEID", help="命令列 --deselect 排除的 nodeid，必須完全相符")
+    exclusions = check.add_mutually_exclusive_group()
+    exclusions.add_argument("--expect-excluded", nargs="+", metavar="NODEID", help="命令列排除（-m、--deselect）的 nodeid，必須完全相符")
+    exclusions.add_argument("--expect-excluded-file", type=Path, metavar="PATH", help="同上，改由附理由的清單檔提供（格式見 exclusions.py）")
+    check.add_argument("--forbid-skips", action="store_true", help="執行時被 skip 的測試也算失敗（不執行的測試只能由清單列出）")
     check.add_argument("--check-re2-scope", action="store_true", help="核對實測走到 re2 接縫的測試都在 re2 輪範圍內")
     check.add_argument("--merged-junit", type=Path)
     check.add_argument("--merged-resource-report", type=Path)
@@ -713,7 +734,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         return args.run(args)
-    except ShardError as exc:
+    except ValueError as exc:  # ShardError、ExclusionError、ScopeError
         print(f"::error::{exc}")
         return 1
 
