@@ -36,6 +36,7 @@
 |---|---|---|---|
 | `indexmap` | `=2.11.4` | sw-proto、sw-cli | `PyDict` 需要保留插入序（Python dict 語意）；sw-cli 的 argparse `Namespace` 同樣需要插入序（P3-T10 Produces）。MSRV 1.63 |
 | `fancy-regex` | `=0.16.2`（`default-features=false, features=["std","unicode","perf"]`） | sw-proto | Python `re` 方言的**執行**引擎：支援 lookaround、backreference、atomic group，並以 `backtrack_limit` 限制回溯（ADR-01）。語法**接受與否**由自製 `pyre` 決定（§3.6） |
+| `regex-automata` | `=0.4.18`（`default-features=false, features=["std","syntax","unicode","nfa-thompson"]`） | sw-proto | 只取 Thompson NFA 編譯，供單行文字的可延續比對（`pyre/line.rs`，issue 363）；與 `fancy-regex` 內部所用為同一版，不增加編譯單元。一般搜尋仍一律走 `fancy-regex` |
 | `yaml-rust2` | `=0.10.4`（`default-features=false`） | sw-proto | 只用低階事件解析器：它保留 scalar style，plain 與 quoted 才能分辨，再由自製 resolver 重現 PyYAML `SafeLoader` 的 YAML 1.1 解析（§3.7）。serde_yaml 走 YAML 1.2 且丟失 style，不採用 |
 | `crc32fast` | `=1.5.0` | sw-proto | IEEE CRC-32（zlib 相同 poly／init／xorout） |
 | `sha2` | `=0.10.9` | sw-proto | `cli_trace` 的 `endpoint_id`、remote `identity`、release manifest digest |
@@ -316,6 +317,7 @@ macro_rules! pydict { ($($k:expr => $v:expr),* $(,)?) => { ... } }  // 回應依
   - `\s` 擴成 Python 集合 `[\t\n\x0b\x0c\r\x1c-\x1f \x85\p{White_Space}]`。
   - `(?x)` 展開處理；字元類交集等語法另行轉寫。
   - 無法轉譯的構造回傳 `Untranslatable`。CLI 相容入口 `completion_regex_check` 依 Task 5 契約將其視為可交由 Python daemon 檢查；daemon 入口必須呼叫 `completion_regex_check_strict`，將 `Untranslatable` 視為不合法，避免證據不足時放行。其他 daemon 驗證路徑亦須採 fail-closed。殘餘差異清單由契約測試列舉並登記。
+- `line.rs`（0.5.2，issue 363）：不含換行的單行文字逐字元增長時，以 NFA 狀態延續比對，只回答有沒有比對、有沒有結束在行尾的比對。含 lookaround、反向參照、條件式或 `\b` 者不提供，呼叫端改用一般搜尋。
 - API：
 
   ```rust

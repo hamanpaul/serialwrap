@@ -77,8 +77,13 @@ impl LineDecisionObservation {
 
 /// 一輪最多吃進幾批 RX。沒處理完的批次留到下一輪，期間不睡眠，但每輪都會重新檢查期限與 human 狀態。
 const SCREEN_BATCHES_PER_ROUND: usize = 1024;
-/// 一輪最多做幾次整個視窗的完成判定。
-const SCREEN_EVALUATIONS_PER_ROUND: usize = 4;
+/// 一輪的工作量上限；單位為檢查過的字元（或比對狀態）數，見 [`CandidateScreen::work`]。
+const SCREEN_WORK_PER_ROUND: u64 = 1_000_000;
+/// 期限（或 silence cutoff）結算前補檢查積壓的工作量上限。一般輸出的整個 RX 視窗遠低於此值；
+/// 用完就改以當下快照直接分類，不拖住期限。
+const SCREEN_WORK_AT_DEADLINE: u64 = 4_000_000;
+/// 對整個視窗做一次完成判定，以每字元多少工作量計。
+const EVALUATION_WORK_PER_CHAR: u64 = 8;
 
 /// 一次視窗發布：該批結尾的 RX 絕對字元位置、水位與發布時刻。
 #[derive(Clone, Copy)]
@@ -127,6 +132,8 @@ pub(crate) struct LineQuietWait<'a> {
     /// 已檢查到的 RX 絕對字元位置，與最後檢查的批次。
     cursor: Cell<u64>,
     screened: Cell<Option<PublishedBatch>>,
+    /// 期限補檢查沒做完、還不知道有沒有 t_c 時的替代值：期限當下的最後一批。只供 C-1a，不起算上限。
+    unresolved: Cell<Option<PublishedBatch>>,
     screen: RefCell<CandidateScreen<'a>>,
     gate_key: Cell<Option<CompletionGateKey>>,
 }
@@ -148,6 +155,7 @@ impl<'a> LineQuietWait<'a> {
             candidate: Cell::new(None),
             cursor: Cell::new(from),
             screened: Cell::new(None),
+            unresolved: Cell::new(None),
             screen: RefCell::new(screen),
             gate_key: Cell::new(None),
         }
@@ -158,8 +166,13 @@ impl<'a> LineQuietWait<'a> {
     }
 
     /// 仍有效的 t_c 所在批次。連線世代或 profile 已變時由呼叫端判定失效。
-    pub(crate) fn candidate(&self) -> Option<PublishedBatch> {
+    fn candidate(&self) -> Option<PublishedBatch> {
         self.candidate.get()
+    }
+
+    /// 期限或 silence cutoff 出口（C-1a）要確認的候選批次；補檢查沒做完時為當下的最後一批，直接以快照判定。
+    pub(crate) fn candidate_at_exit(&self) -> Option<PublishedBatch> {
+        self.candidate.get().or(self.unresolved.get())
     }
 
     /// 飢餓上限到期時刻 t_c＋C；沒有有效的 t_c 時為 `None`。
@@ -194,31 +207,31 @@ impl<'a> LineQuietWait<'a> {
             .collect()
     }
 
-    /// 依發布順序檢查批次並維護 t_c。`snapshot` 提供涵蓋這些批次的視窗內容，只在需要整個視窗的判定時取一次；
-    /// 判定次數達 `max_evaluations` 就停，其餘批次留給下一輪。
-    #[allow(clippy::too_many_arguments)]
+    /// 依發布順序檢查批次並維護 t_c。`snapshot` 提供涵蓋這些批次的視窗內容，只在需要整個視窗的判定時取一次。
+    /// 工作量達 `work_limit` 就停，其餘批次留在原處；回傳是否全部檢查完。
     fn screen_batches<T>(
         &self,
         batches: &[PendingBatch],
-        trimmed: u64,
         evidence: Option<&str>,
-        max_evaluations: usize,
+        work_limit: u64,
         mut snapshot: impl FnMut() -> RxSnapshot,
         matches: &mut impl FnMut(&RxSnapshot) -> Option<T>,
-    ) {
+    ) -> bool {
         let mut screen = self.screen.borrow_mut();
         let mut view: Option<RxSnapshot> = None;
-        let mut evaluations = 0;
+        let work_before = screen.work();
+        let mut evaluation_work = 0;
         for pending in batches {
-            if evaluations >= max_evaluations {
-                break;
+            if screen.work() - work_before + evaluation_work >= work_limit {
+                return false;
             }
             let mut published = |batch: &PublishedBatch| {
-                evaluations += 1;
-                view.get_or_insert_with(&mut snapshot).as_published_at(batch)
+                let snapshot = view.get_or_insert_with(&mut snapshot).as_published_at(batch);
+                evaluation_work += EVALUATION_WORK_PER_CHAR * snapshot.text.len() as u64;
+                snapshot
             };
             if pending.start_offset > self.cursor.get() {
-                screen.restart(pending.start_offset);
+                screen.restart();
             }
             let quiet_settled = pending
                 .quiet_before
@@ -229,10 +242,11 @@ impl<'a> LineQuietWait<'a> {
                     screen.deny();
                 }
             }
-            let possible = screen.push(&pending.text, pending.batch.end_offset, trimmed, evidence);
             self.cursor.set(pending.batch.end_offset);
             self.screened.set(Some(pending.batch));
-            if possible && self.candidate.get().is_none() {
+            if self.candidate.get().is_some() {
+                screen.absorb(&pending.text);
+            } else if screen.push(&pending.text, evidence) {
                 if matches(&published(&pending.batch)).is_some() {
                     self.candidate.set(Some(pending.batch));
                 } else {
@@ -240,6 +254,7 @@ impl<'a> LineQuietWait<'a> {
                 }
             }
         }
+        true
     }
 
     /// C-2a：`settled` 是滿 Q 當時的快照。沒有合格候選且以完整行結尾時 t_c 作廢，回傳是否作廢；停在半行不作廢。
@@ -1015,6 +1030,9 @@ pub struct RxShared {
     /// 測試同步：未滿 Q 時一批發布資料已完成純分類、尚未提交。
     #[cfg(feature = "test-fakes")]
     line_quiet_batch_hook: Mutex<Option<SnapshotWaitDecisionHook>>,
+    /// 最近一次期限（或 silence cutoff）結算前，補檢查積壓批次所用的工作量。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_deadline_work: AtomicU64,
     /// 測試交錯：snapshot 已通過 revision／human 狀態檢查，等待器尚未採取結果時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_accepted_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -1289,6 +1307,12 @@ impl RxShared {
         *self.after_line_publication_hook.lock().unwrap() = hook;
     }
 
+    /// 最近一次期限結算前補檢查積壓批次所用的工作量（單位見 `CandidateScreen::work`）。
+    #[cfg(feature = "test-fakes")]
+    pub fn line_quiet_deadline_work_for_test(&self) -> u64 {
+        self.line_quiet_deadline_work.load(Ordering::Acquire)
+    }
+
     /// 設定單一 session 的靜置測試事件觀察者。
     #[cfg(feature = "test-fakes")]
     pub fn set_line_quiet_hook_for_test(&self, hook: Option<LineQuietHook>) {
@@ -1386,6 +1410,8 @@ impl RxShared {
             snapshot_wait_decision_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             line_quiet_batch_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            line_quiet_deadline_work: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_accepted_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -5044,14 +5070,12 @@ impl RxShared {
                 if !batches.is_empty() {
                     let evidence = snapshot_prompt_evidence(&window, window.watermark, human.prompt_revision)
                         .map(|evidence| evidence.literal);
-                    let trimmed = window.trimmed;
                     drop(window);
                     drop(human);
                     wait.screen_batches(
                         &batches,
-                        trimmed,
                         evidence.as_deref(),
-                        SCREEN_EVALUATIONS_PER_ROUND,
+                        SCREEN_WORK_PER_ROUND,
                         || self.current_snapshot(from),
                         &mut matches,
                     );
@@ -5064,6 +5088,9 @@ impl RxShared {
                     prompt_revision: human.prompt_revision,
                 };
                 let changed = wait.gate_key.replace(Some(key)).is_some_and(|before| before != key);
+                if changed {
+                    wait.screen.borrow_mut().recheck_denied();
+                }
                 if let Some(latest) = wait.screened.get().filter(|_| changed && wait.candidate().is_none()) {
                     let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex);
                     drop(window);
@@ -5370,7 +5397,7 @@ impl RxShared {
             let unscreened = quiet.filter(|wait| wait.quiet_ns != 0).map(|wait| {
                 let evidence = snapshot_prompt_evidence(&window, window.watermark, human.prompt_revision)
                     .map(|evidence| evidence.literal);
-                (wait, wait.pending_batches(&window, deadline, usize::MAX), evidence, window.trimmed)
+                (wait, wait.pending_batches(&window, deadline, usize::MAX), evidence)
             });
             let snapshot = snapshot_from_window_at(
                 &window,
@@ -5384,15 +5411,22 @@ impl RxShared {
             (snapshot, unscreened)
         };
         // 期限前已收到、等待者還沒檢查的批次在此補完，C-1a 才看得到它們的 t_c；期限前最後一段靜置也適用 C-2a。
-        if let Some((wait, batches, evidence, trimmed)) = unscreened {
-            wait.screen_batches(
+        if let Some((wait, batches, evidence)) = unscreened {
+            #[cfg(feature = "test-fakes")]
+            let work_before = wait.screen.borrow().work();
+            let finished = wait.screen_batches(
                 &batches,
-                trimmed,
                 evidence.as_deref(),
-                usize::MAX,
+                SCREEN_WORK_AT_DEADLINE,
                 || deadline_snapshot.clone(),
                 &mut matches,
             );
+            #[cfg(feature = "test-fakes")]
+            self.line_quiet_deadline_work
+                .store(wait.screen.borrow().work() - work_before, Ordering::Release);
+            // 沒補完就不再逐批找 t_c，改以期限快照直接判定候選還在不在（C-1a）。
+            let last = batches.last().map(|pending| pending.batch);
+            wait.unresolved.set(last.filter(|_| !finished));
             let quiet_since = wait.tx_at.max(deadline_snapshot.line_activity_mono);
             if wait.candidate().is_some() && deadline.saturating_sub(quiet_since) >= wait.quiet_ns {
                 wait.void_if_settled(&deadline_snapshot, &mut matches);

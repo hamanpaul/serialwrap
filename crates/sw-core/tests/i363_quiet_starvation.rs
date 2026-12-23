@@ -1464,3 +1464,47 @@ fn i363_quiet_settled_midline_keeps_tc() {
     r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, done_at, done_at);
     r.assert_tx_only(b"printf X\n");
 }
+
+// ---------------------------------------------------------------------------
+// 期限結算的補檢查有固定工作量上限
+// ---------------------------------------------------------------------------
+
+/// 期限結算前補檢查積壓的工作量上限（產品常數的對照值），外加最後一批的零頭。
+const DEADLINE_WORK_LIMIT: u64 = 4_000_000;
+
+/// 自訂 prompt_regex 含 lookahead（無法逐字元延續比對），又積壓一條不換行、每批都停在 prompt 符號的長行：
+/// 補檢查用完固定工作量就停，改以期限當下的快照直接分類，不會拖住期限。
+/// `prompt_first`：長行之前的完整行有 prompt → 照樣認得，不救援；否則沒有候選 → 照舊救援。兩者都不會判成 done。
+fn bounded_deadline_row(prompt_first: bool) {
+    let h = product_rig(&profile_with_regex(r"(?m)^root@t:.*# (?!x)"), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    let start = deadline - 40 * MS;
+    assert!(!r.publish(start, b"printf X\r\n"));
+    let head = if prompt_first { "X\r\nroot@t:/# KDBG:tick:0\r\n" } else { "X\r\n" };
+    let long = format!("{head}{}", "ab#".repeat(20_000));
+    r.h.inject_rx_reader_processed(long.as_bytes());
+    for _ in 0..600 {
+        r.h.inject_rx_reader_processed(b"ab#");
+    }
+    let record = r.times_out_at(deadline);
+    let work = r.h.rx.line_quiet_deadline_work_for_test();
+    assert!(work <= DEADLINE_WORK_LIMIT + 200_000, "補檢查必須在固定工作量內結束：{work}");
+    if prompt_first {
+        r.assert_uncertain(&record, &format!("X\nKDBG:tick:0\n{}", "ab#".repeat(20_600)));
+        r.assert_tx_only(b"printf X\n");
+    } else {
+        assert_rescued(&r, &record, b"printf X\n\x03");
+    }
+}
+
+#[test]
+fn i363_deadline_backlog_work_is_bounded_with_prompt() {
+    bounded_deadline_row(true);
+}
+
+#[test]
+fn i363_deadline_backlog_work_is_bounded_without_prompt() {
+    bounded_deadline_row(false);
+}

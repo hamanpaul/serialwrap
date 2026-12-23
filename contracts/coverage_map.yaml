@@ -1096,6 +1096,8 @@ entries:
     - cargo:sw-core::i363_quiet_starvation::i363_completion_regex_ignores_q_and_cap
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_after_candidate_midline_log_no_rescue_default
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_after_candidate_midline_log_no_rescue_loose_shell
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_backlog_work_is_bounded_with_prompt
+    - cargo:sw-core::i363_quiet_starvation::i363_deadline_backlog_work_is_bounded_without_prompt
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_newline_led_log_no_rescue
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_overturned_candidate_still_rescues
     - cargo:sw-core::i363_quiet_starvation::i363_deadline_quiet_overturned_output_line_still_rescues
@@ -1137,14 +1139,19 @@ entries:
     - cargo:sw-core::i363_quiet_starvation::i363_same_write_prompt_glued_log
     - cargo:sw-core::i363_quiet_starvation::i363_streaming_output_longer_than_cap
     - cargo:sw-core::i363_quiet_starvation::i363_symbol_only_prompt_under_log
-    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_cost_is_linear_for_single_byte_batches
     - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_memory_is_bounded
     - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_midline_denial_keeps_earlier_lines
     - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_never_misses_an_eligible_batch
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_rechecks_denied_lines_after_gate_change
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_recognizes_short_lines_and_custom_literals
+    - cargo:sw-core::sw_core::command_completion::tests::i363_candidate_screen_work_is_linear
     - cargo:sw-core::sw_core::command_completion::tests::i363_incremental_cleaner_equals_clean_text
     - cargo:sw-core::sw_core::line_quiet::tests::i363_starvation_cap_is_500ms_and_at_least_two_q
     - cargo:sw-core::sw_core::op_runner::tests::i363_quiet_starved_decision_invariants
     - cargo:sw-core::wal_writer::i363_quiet_starved_meta_is_accepted_only_before_quiet_due
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_equals_search_at_every_position
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_is_unavailable_for_lookaround_and_references
+    - cargo:sw-proto::sw_proto::pyre::line::tests::i363_line_matcher_work_is_linear
     owner_phase: P7
   bc:BC-31:
     nodeids:

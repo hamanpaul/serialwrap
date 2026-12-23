@@ -1140,7 +1140,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 tx_settled_at,
                 line_activity_before_send,
                 pre_offset,
-                CandidateScreen::new(command, prompt_re, line_prefix, pre_offset),
+                CandidateScreen::new(command, prompt_re, line_prefix),
             )
         });
     if let Some(evaluator) = echo_evaluator.as_ref() {
@@ -1228,7 +1228,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             // C-1a：t_c 仍有效時再判一次候選是否還在。先看截到最後一個完整行的內容（含中間候選），
             // 再看 t_c 那次的候選所在行是否仍以同一字面開頭；都不成立表示候選已被推翻，照舊走 recovery。
             let surviving_candidate = |snapshot: &RxSnapshot| {
-                let seen = line_quiet.as_ref().and_then(LineQuietWait::candidate)?;
+                let seen = line_quiet.as_ref().and_then(LineQuietWait::candidate_at_exit)?;
                 let complete_lines = snapshot.text.rfind('\n').map(|end| RxSnapshot {
                     text: snapshot.text[..=end].to_string(),
                     ..snapshot.clone()
