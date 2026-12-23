@@ -29,6 +29,15 @@
 
 **重複的 OS 訊號只送達一次（CL-3）。** 處理器在呼叫 ``run_ab`` 之前就裝好：SIGINT、SIGTERM、SIGHUP 的第一個轉成
 ``KeyboardInterrupt``，之後的只計數、不再中斷收尾；返回前還原處理器。啟動時 SIGHUP 已被忽略（``nohup``）就維持忽略。
+
+- 「第一個」由一次不可分割的領號決定（``itertools.count`` 的 ``next`` 是單一 C 呼叫，訊號處理器無法從中間插入）：
+  領到第 0 號者拋出中斷，其餘一律只計數；第二個訊號重入在處理器的任何位置，都吞不掉第一個中斷。
+- 安裝、執行、解除武裝放在**同一個**受保護區間：區間結束時，處理器不是已解除武裝、就是已發出（唯一那一次）中斷，
+  之後不會再有訊號從處理器拋出；因此第一個訊號落在安裝前以外的任何位置（含收尾的空隙）都只會讓流程進入還原，
+  不會跳過還原，也不會讓例外逸出。
+- 還原在區間之外、逐項冪等、被中斷就重做同一項（原處理器是會拋 ``KeyboardInterrupt`` 的預設值時，還原後立刻被
+  打斷也要把剩下的做完）；SIGINT 最後還原，所以還原其他訊號期間到達的第二個 SIGINT 仍由還在位的處理器吃掉。
+- 結束碼：區間內接到任何 ``KeyboardInterrupt`` 一律 130（被中斷的執行不會是 PASS），否則取 ``run_ab`` 的結果。
 保證的範圍只有「經過這個命令列的執行、而且只有重複的 OS 訊號」；直接呼叫 ``run_ab``、其他來源的非同步例外、第一個
 中斷落在哪個時刻，都不在保證內。被中斷的執行不會是 PASS，但**不代表硬體已收回**，要看報告的 ``release``、
 ``deactivation``、``resources``。代價：收尾期間 Ctrl-C 無效；真要強停可用 SIGKILL，再依清理程序處理。
@@ -37,6 +46,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import re
 import signal
@@ -89,15 +99,19 @@ def _compact(document: object) -> str:
 
 
 class _SignalGate:
-    """CL-3：第一個到達的訊號（不論種類）轉成 ``KeyboardInterrupt``，之後的只計數；``disarm`` 後一律只計數。"""
+    """CL-3：第一個到達的訊號（不論種類）轉成 ``KeyboardInterrupt``，之後的只計數；``disarm`` 後一律只計數。
+
+    「第一個」以一次不可分割的領號決定：``next(itertools.count)`` 是單一 C 呼叫，Python 層的訊號處理器不會在它
+    中間重入；領號結果放在區域變數，之後再有訊號重入也不會改變「本次是不是第一個」的判斷（不再重讀共用計數）。
+    """
 
     def __init__(self) -> None:
-        self.count = 0
+        self._tickets = itertools.count()
         self.armed = True
 
     def __call__(self, signum: int, frame: Any) -> None:
-        self.count += 1
-        if self.armed and self.count == 1:
+        first = next(self._tickets) == 0
+        if first and self.armed:
             raise KeyboardInterrupt
 
     def disarm(self) -> None:
@@ -130,11 +144,22 @@ def _install(gate: _SignalGate, saved: list[tuple[int, Any]]) -> None:
 
 
 def _restore(saved: list[tuple[int, Any]]) -> None:
-    for number, previous in saved:
+    """逐項還原並從清單移除；冪等，被中斷就重做同一項。
+
+    SIGINT 最後還原：它的原處理器通常是會拋 ``KeyboardInterrupt`` 的預設值，一還原，還原途中到達的第二個 SIGINT
+    就會直接中斷剩下的動作；放最後則其他訊號還原時 SIGINT 仍由（已解除武裝的）處理器只計數。最後一項還原後若
+    立刻被原處理器打斷，還原已經生效，重做同一項無害，直到不再被打斷為止。
+    """
+    saved.sort(key=lambda item: item[0] == signal.SIGINT)      # False 排前面，SIGINT 排最後；穩定排序保留其餘順序
+    while saved:
+        number, previous = saved[0]
         try:
             signal.signal(number, previous if previous is not None else signal.SIG_DFL)
+        except KeyboardInterrupt:
+            continue
         except (ValueError, OSError):
-            pass
+            pass                                                # 不在主執行緒等：沒有東西可還原
+        saved.pop(0)
 
 
 def _controlled(detail: object) -> str:
@@ -167,19 +192,24 @@ def _ab_run(args: argparse.Namespace) -> int:
             print(f"internal failure: {exception_label(failure)}", file=sys.stderr)
             return EXIT_FAILURE
 
+    # 受保護區間（安裝、執行、解除武裝）：處理器最多只會發出一次中斷（領到第 0 號者），而它只可能在區間內拋出——
+    # 安裝之前處理器還沒裝，區間結束時處理器已解除武裝或已發出中斷。所以第一個訊號落在哪一行都被下面的
+    # ``except`` 接住，之後的收尾不會再被處理器打斷。
     gate = _SignalGate()
     saved: list[tuple[int, Any]] = []
     code = EXIT_FAILURE
+    interrupted = False
     try:
         try:
             _install(gate, saved)
             code = execute()
-        finally:
-            gate.disarm()          # 還原期間到達的訊號只計數，不再拋出
-            _restore(saved)
-    except KeyboardInterrupt:      # 第一個訊號落在 execute 之外（安裝、收尾的空隙）
-        code = EXIT_INTERRUPTED
-    return code
+            gate.disarm()              # 還原期間到達的訊號只計數，不再拋出
+        except KeyboardInterrupt:
+            interrupted = True         # 區間內接到的任何中斷（含處理器裝上之前、原處理器拋出的）：收尾後回 130
+    finally:
+        gate.disarm()                  # 未預期的例外離開區間時也要解除武裝並還原（冪等）
+        _restore(saved)
+    return EXIT_INTERRUPTED if interrupted else code
 
 
 def _run(args: argparse.Namespace) -> int:
