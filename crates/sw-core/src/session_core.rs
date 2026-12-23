@@ -628,6 +628,9 @@ pub struct PublicCtx {
 pub(super) enum PendingConsoleRemoval {
     Drop,
     Detach,
+    /// issue 416：`console_list` 的 prune 或 hub 掃描的 reap。結算後比照斷線（`on_drop`）移除；延後期間對外視為已移除
+    /// （console_list 不列、console_count 不計、`console_detach` 回 CONSOLE_NOT_FOUND）。
+    Cleanup,
 }
 
 /// 延後結算的 console TX 只有在 writer 回報 NotSubmitted 後才記拒絕。
@@ -7996,7 +7999,8 @@ impl SessionCore {
     /// `console_endpoint` 只在 TCP console 後端或有端點時輸出（PTY 後端不輸出）。
     fn public_ctx(&self) -> PublicCtx {
         // Python `len(bridge.list_consoles())` 含 internal 哨兵；`console_count` 為 06 測試替身的哨兵計數。
-        let consoles = self.human.consoles.len();
+        // issue 416：清理程序移除、仍在結算佇列的 console 不計入（與立即移除時相同）。
+        let consoles = self.human.consoles.len() - self.hidden_console_count();
         let console_count = if self.generations.conn_epoch.is_some() {
             self.console_count + consoles
         } else {

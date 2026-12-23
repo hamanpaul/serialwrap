@@ -537,7 +537,8 @@ impl SessionCore {
 
     /// `bridge.detach_console`（#78）＋關閉該 console。
     pub(super) fn detach_console_p6(&mut self, client_id: &str) -> bool {
-        if !self.human.consoles.contains_key(client_id) {
+        // issue 416：清理程序已移除、仍在結算佇列者視同不存在（與立即移除時相同），不改變其結算。
+        if !self.human.consoles.contains_key(client_id) || self.is_console_hidden(client_id) {
             return false;
         }
         let lifetime = self
@@ -1041,10 +1042,20 @@ impl SessionCore {
             .map(|c| c.client_id.clone())
             .collect();
         for cid in stale {
-            // issue 355（O2、O3）：與斷線同一套處理。
+            // issue 355（O2、O3）、issue 416：與斷線同一套處理；lane 仍有佇列項目時先結算再移除（回應照樣不列）。
+            let lifetime = self
+                .human
+                .consoles
+                .get(&cid)
+                .map(|console| console.client_lifetime)
+                .unwrap_or_default();
             let mut fx = Vec::new();
-            self.orphan_client_input(&cid, None, &mut fx);
+            let deferred =
+                self.begin_offline_removal(&cid, lifetime, super::PendingConsoleRemoval::Cleanup, &mut fx);
             self.fx_buf.extend(fx);
+            if deferred {
+                continue;
+            }
             let before = self.human.ownership.interactive_owner.clone();
             self.human.ownership.on_prune(&cid);
             self.after_owner_change(before);
@@ -1055,7 +1066,12 @@ impl SessionCore {
             self.fx_buf.push(Effect::ConsoleClose { client_id: cid });
         }
         let owner = self.human.ownership.interactive_owner.clone();
-        let mut rows: Vec<&crate::human_console::ConsoleRecord> = self.human.consoles.values().collect();
+        let mut rows: Vec<&crate::human_console::ConsoleRecord> = self
+            .human
+            .consoles
+            .values()
+            .filter(|c| !self.is_console_hidden(&c.client_id))
+            .collect();
         rows.sort_by(|a, b| (a.label.as_str(), a.client_id.as_str()).cmp(&(b.label.as_str(), b.client_id.as_str())));
         let list: Vec<PyValue> = rows
             .into_iter()
