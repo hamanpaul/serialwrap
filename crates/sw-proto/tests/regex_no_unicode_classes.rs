@@ -3,16 +3,15 @@
 //! 使用者輸入（profile 的 prompt／login regex、event 規則、`--completion-regex` 等）一律經 `pyre` 轉成
 //! 明確的碼位範圍再交給 fancy-regex；本檔掃描所有直接建立 regex 的呼叫點，非字面樣式只允許逐點核准的來源。
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use sw_proto::pyre::{compile, PyFlags, PyMatch};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("repo 根目錄")
+    common::data_root().canonicalize().expect("repo 根目錄")
 }
 
 /// 會把字串交給 regex crate 編譯的呼叫。

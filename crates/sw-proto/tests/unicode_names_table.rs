@@ -3,10 +3,7 @@
 //! 直接 `include!` 產生檔（與 `sw-proto` 編進執行檔的是同一份資料），再以 repo 的 `unicode_names.tsv`
 //! 重新計算一次，確認逐筆相同、表內 44 位元鍵沒有碰撞，並核對誤認機率上限。
 
-include!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/src/pyre/unicode_names_table.rs"
-));
+include!("../src/pyre/unicode_names_table.rs");
 
 use sha2::{Digest, Sha256};
 
@@ -15,13 +12,12 @@ const CODEPOINT_BITS: u32 = 20;
 const CJK_PREFIX: &str = "CJK UNIFIED IDEOGRAPH-";
 const HANGUL_PREFIX: &str = "HANGUL SYLLABLE ";
 
+/// 對照用名稱表；以 `include_str!` 內嵌於測試執行檔（不用 `CARGO_MANIFEST_DIR`，見 `check_cfg_boundary` 的
+/// test-data-path 規則），產品執行檔不含此檔。
+const TSV: &str = include_str!("../src/pyre/unicode_names.tsv");
+
 fn tsv_rows() -> Vec<(String, u32)> {
-    let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/pyre/unicode_names.tsv"
-    ))
-    .expect("讀取 unicode_names.tsv");
-    text.lines()
+    TSV.lines()
         .map(|line| {
             let (name, hex) = line.split_once('\t').expect("名稱與碼位以 TAB 分隔");
             (
