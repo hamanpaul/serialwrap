@@ -246,6 +246,13 @@ pub fn wal_fs_suite(fs: Arc<dyn WalFs>, dir: &Path, external: &dyn ExternalFsOps
         "就地覆寫不得改變檔案身分"
     );
     let rewritten = stamp_reader.stamp().unwrap();
+    // 由路徑取的戳記（若平台支援）與 handle 上取的相同；長度與 `size` 相同。
+    let (path_len, path_stamp) = fs.size_stamp(&stamp_path).unwrap().unwrap();
+    assert_eq!(Some(path_len), fs.size(&stamp_path).unwrap());
+    if let Some(path_stamp) = path_stamp {
+        assert_eq!(path_stamp, rewritten, "路徑與 handle 的戳記必須可比");
+    }
+    assert!(fs.size_stamp(&dir.join("missing.wal")).unwrap().is_none());
     assert_eq!(rewritten.len, appended.len, "就地覆寫後長度相同");
     assert_ne!(
         rewritten, appended,

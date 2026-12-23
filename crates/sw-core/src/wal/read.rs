@@ -1158,6 +1158,25 @@ impl WalIndex {
         }
     }
 
+    /// append 寫入前由路徑 `stat` 取得的戳記（`None` = 平台無法提供，不判斷）：與記錄不同 → 放棄索引；相同 → 回傳
+    /// 已確認的戳記，供寫入時省去常駐 handle 上的檢查（見 [`WalIndex::confirms`]）。
+    pub(super) fn check_observed_stamp(&mut self, stamp: Option<FileStamp>) -> Option<FileStamp> {
+        let stamp = stamp?;
+        if !self.valid {
+            return None;
+        }
+        if Some(stamp) != self.stamp {
+            self.invalidate();
+            return None;
+        }
+        Some(stamp)
+    }
+
+    /// 寫入前確認過的戳記仍等於目前記錄（確認之後沒有寫入、重設或放棄）。
+    pub(super) fn confirms(&self, prechecked: Option<FileStamp>) -> bool {
+        prechecked.is_some() && prechecked == self.stamp
+    }
+
     /// 寫入前觀察到的現行檔長度與索引不符（外部截斷、追加或替換）→ 放棄索引。
     pub(super) fn check_observed_size(&mut self, size: Option<u64>) {
         if self.valid && size != Some(self.end) {

@@ -295,6 +295,9 @@ struct WalInner {
     unhealthy_reason: Option<&'static str>,
     dir_exists: bool,
     closed: bool,
+    /// issue 272 W5：本筆 append 寫入前已由路徑 `stat` 確認、與索引記錄相同的戳記。只在 append 寫出該列的那一次
+    /// 呼叫期間設定；寫入時索引戳記仍等於它（期間沒有其他寫入或重設），才省去在常駐 handle 上的寫入前檢查。
+    wal_prechecked: Option<FileStamp>,
 }
 
 impl WalInner {
@@ -346,6 +349,8 @@ struct SizeSnapshot {
     mirror: Option<u64>,
     wal_error: bool,
     mirror_error: bool,
+    /// 與 `wal` 同一次 `stat` 取得的內容世代戳記；平台無法提供時為 `None`（issue 272 W5）。
+    wal_stamp: Option<FileStamp>,
 }
 
 impl SizeSnapshot {
@@ -464,6 +469,7 @@ impl WalWriter {
                 unhealthy_reason,
                 dir_exists,
                 closed: false,
+                wal_prechecked: None,
             }),
             seq: AtomicU64::new(seq),
             health_snapshot: RwLock::new(WalHealth {
@@ -615,11 +621,14 @@ impl WalWriter {
 
         let now = self.clock.mono_ns();
         let mut rotation_failed = false;
+        let mut prechecked = None;
         if inner.pending_recreate.is_none() {
             let sizes = self.observe_sizes();
             if !sizes.wal_error {
-                // W5：寫入前觀察到的長度與索引不符（外部截斷、追加或替換）→ 放棄索引。
-                self.index_lock().check_observed_size(sizes.wal);
+                // W5：寫入前觀察到的長度或戳記與索引不符（外部截斷、改寫、追加或替換）→ 放棄索引。
+                let mut index = self.index_lock();
+                index.check_observed_size(sizes.wal);
+                prechecked = index.check_observed_stamp(sizes.wal_stamp);
             }
             let rotation_due = [Target::Wal, Target::Mirror]
                 .into_iter()
@@ -672,7 +681,9 @@ impl WalWriter {
 
         let mut line = record.to_line().into_bytes();
         line.push(b'\n');
+        inner.wal_prechecked = prechecked;
         let wal_result = self.write_target_locked(&mut inner, Target::Wal, &line);
+        inner.wal_prechecked = None;
         let wal_ok = wal_result.is_ok();
         self.note_wal_row(seq, &line, wal_ok);
         if wal_ok && inner.file_first_seq_pending {
@@ -1058,9 +1069,11 @@ impl WalWriter {
     }
 
     fn observe_sizes(&self) -> SizeSnapshot {
-        let (wal, wal_error) = match self.fs.size(&self.wal_path) {
-            Ok(size) => (size, false),
-            Err(_) => (None, true),
+        // 與 `size` 同一次 `stat`（同一套錯誤），另外帶回內容世代戳記（issue 272 W5）。
+        let (wal, wal_stamp, wal_error) = match self.fs.size_stamp(&self.wal_path) {
+            Ok(Some((size, stamp))) => (Some(size), stamp, false),
+            Ok(None) => (None, None, false),
+            Err(_) => (None, None, true),
         };
         let (mirror, mirror_error) = match self.fs.size(&self.mirror_path) {
             Ok(size) => (size, false),
@@ -1071,6 +1084,7 @@ impl WalWriter {
             mirror,
             wal_error,
             mirror_error,
+            wal_stamp,
         }
     }
 
@@ -1599,9 +1613,23 @@ impl WalWriter {
         if let Err(error) = self.open_handle_locked(inner, target) {
             return Err(WalWriteError { sent: 0, error });
         }
-        // W5：索引仍在追蹤時，寫入前確認檔案自上次確認後沒被外部改過，寫入後記錄新戳記（issue 272）。
-        let tracked = target == Target::Wal && self.index_lock().is_valid();
-        if tracked {
+        // W5：索引仍在追蹤時，寫入前確認檔案自上次確認後沒被外部改過，寫入後記錄新戳記（issue 272）。append 已在
+        // 本次寫入前由路徑 `stat` 確認、且索引戳記至今未變時，省去在常駐 handle 上的寫入前檢查。
+        let prechecked = if target == Target::Wal {
+            inner.wal_prechecked.take()
+        } else {
+            None
+        };
+        let (tracked, verified) = if target == Target::Wal {
+            let index = self.index_lock();
+            (
+                index.is_valid(),
+                index.is_valid() && index.confirms(prechecked),
+            )
+        } else {
+            (false, false)
+        };
+        if tracked && !verified {
             let before = wal_handle_stamp(inner);
             self.index_lock().before_write(before);
         }

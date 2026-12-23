@@ -710,6 +710,14 @@ impl WalFs for FakeWalFs {
         }))
     }
 
+    fn size_stamp(&self, path: &Path) -> PalResult<Option<(u64, Option<FileStamp>)>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(inner.files.get(path).map(|node| {
+            let stamp = node.stamp();
+            (stamp.len, Some(stamp))
+        }))
+    }
+
     fn tail_needs_termination(&self, path: &Path) -> PalResult<bool> {
         Ok(FakeWalFs::tail_needs_termination(self, path))
     }

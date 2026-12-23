@@ -987,6 +987,12 @@ pub trait WalFs: Send + Sync {
     /// `None` = 路徑不存在；Windows classic DeletePending 的 `ERROR_ACCESS_DENIED` 以 `(0, 0)` identity 哨兵回報。
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>>;
     fn size(&self, path: &Path) -> PalResult<Option<u64>>;
+    /// [`WalFs::size`] 加上同一次 `stat` 取得的內容世代戳記（issue 272 W5），寫入端用來在寫入前確認檔案沒被外部改過、
+    /// 不必另外在常駐 handle 上取。長度與錯誤必須與 `size` 相同；戳記必須與同一檔案的 [`WalFile::stamp`] 可比，
+    /// 無法保證時為 `None`（預設實作；Windows 由路徑取不到 `ChangeTime`），寫入端改在常駐 handle 上取。
+    fn size_stamp(&self, path: &Path) -> PalResult<Option<(u64, Option<FileStamp>)>> {
+        Ok(self.size(path)?.map(|len| (len, None)))
+    }
     fn tail_needs_termination(&self, path: &Path) -> PalResult<bool>;
     /// 讀取整檔（Task 0 修訂 arch §4.5；Task 7 讀取 API 使用）。`None` = 路徑不存在。
     fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>>;

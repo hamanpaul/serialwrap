@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::wal_fs::FakeWalFs;
-use sw_pal::PalError;
+use sw_pal::{PalError, WalFs};
 use sw_proto::pycompat::b2a_base64;
 use sw_proto::pyjson::{dumps_dict, loads, PyDict, PyInt, PyValue, RPC_WIRE};
 use sw_proto::wal_types::{crc32_hex, WalRecord};
@@ -1674,4 +1674,88 @@ fn i272_interleaved_appends_keep_index_usable() {
         1,
         "寫入端完成後應恢復由索引定位"
     );
+}
+
+/// 不提供路徑戳記的檔案系統（`WalFs::size_stamp` 用預設實作，同 Windows）：寫入端只能在常駐 handle 上做寫入前檢查。
+struct NoPathStampFs(Arc<FakeWalFs>);
+
+impl WalFs for NoPathStampFs {
+    fn open_append(&self, path: &Path) -> sw_pal::PalResult<Box<dyn sw_pal::WalFile>> {
+        self.0.open_append(path)
+    }
+    fn path_identity(&self, path: &Path) -> sw_pal::PalResult<Option<sw_pal::FileIdentity>> {
+        self.0.path_identity(path)
+    }
+    fn size(&self, path: &Path) -> sw_pal::PalResult<Option<u64>> {
+        self.0.size(path)
+    }
+    fn tail_needs_termination(&self, path: &Path) -> sw_pal::PalResult<bool> {
+        WalFs::tail_needs_termination(&*self.0, path)
+    }
+    fn read_all(&self, path: &Path) -> sw_pal::PalResult<Option<Vec<u8>>> {
+        self.0.read_all(path)
+    }
+    fn open_read(&self, path: &Path) -> sw_pal::PalResult<Option<Box<dyn sw_pal::WalReadFile>>> {
+        self.0.open_read(path)
+    }
+    fn rename_noreplace_or_suffix(&self, from: &Path, to: &Path) -> sw_pal::PalResult<PathBuf> {
+        self.0.rename_noreplace_or_suffix(from, to)
+    }
+    fn sync_dir(&self, dir: &Path) -> sw_pal::PalResult<()> {
+        self.0.sync_dir(dir)
+    }
+    fn ensure_dir(&self, dir: &Path) -> sw_pal::PalResult<()> {
+        self.0.ensure_dir(dir)
+    }
+    fn dir_writable(&self, dir: &Path) -> bool {
+        self.0.dir_writable(dir)
+    }
+}
+
+/// 路徑取不到戳記時（同 Windows），寫入端在常駐 handle 上做寫入前檢查：寫入端追加的列被保留取樣點地改寫後再追加，
+/// 範圍查詢仍等於 0.5.2；沒有外部改動時，寫入與查詢交錯仍由索引定位。
+#[test]
+fn i272_rewrite_then_append_detected_without_path_stamp() {
+    let fs = FakeWalFs::new();
+    let writer = WalWriter::open_tuned(
+        WalConfig {
+            dir: PathBuf::from(WAL_DIR),
+            rotate_bytes: u64::MAX,
+        },
+        Arc::new(NoPathStampFs(fs.clone())),
+        FakeClock::at(1_000_000_000, 1_766_534_400_000_000),
+        tuning(64, 1024, 4096),
+    );
+    writer.set_warn_sink(Arc::new(|_| {}));
+    for index in 0..600u64 {
+        assert!(append(&writer, COMS[(index % 4) as usize], b"writer-row").ok);
+    }
+    let before = range_paths();
+    for round in 0..20 {
+        assert!(append(&writer, "COM2", b"interleaved").ok);
+        assert_query(&writer, &fs, Some(550), None, 3, &format!("round={round}"));
+    }
+    assert_eq!(
+        range_paths()[0] - before[0],
+        20,
+        "沒有外部改動時應由索引定位"
+    );
+
+    let original = fs.contents(&wal_path()).unwrap();
+    let entries = writer.index_entry_offsets();
+    let spans = row_spans(&original);
+    let row = (100..spans.len())
+        .find(|row| !entries.contains(&(spans[*row].0 as u64)))
+        .unwrap();
+    let (rewritten, bumped) = bump_row_seq(&original, row);
+    assert_eq!(bumped, 999);
+    assert_rewrite_preserves_anchors(&writer, &original, &rewritten, row);
+    rewrite_same_inode(&fs, &rewritten);
+    assert!(append(&writer, "COM1", b"after-rewrite").ok);
+    for from_seq in [0i128, 300, 550, 619, 620] {
+        for limit in [1i128, 2, 50] {
+            assert_query(&writer, &fs, Some(from_seq), None, limit, "改寫後再追加");
+        }
+    }
+    assert_available(&writer, &fs, "改寫後再追加");
 }

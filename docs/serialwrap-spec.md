@@ -640,7 +640,7 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 
 - latest 模式（`log.tail_*` 不帶 `from_seq` 或為 null）回最新 N 筆；範圍模式（帶 `from_seq`）回 seq 大於 `from_seq` 的記錄，`limit` 滿時 `truncated=true`。
 - **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272）**：`log.tail_raw`／`log.tail_text` 的範圍模式回應在 `wal_file_exists` 之後多 `available_from_seq`（現行檔第一筆可見記錄的 seq，沒有記錄時為 null）與 `rotated_out`（`from_seq+1` 小於 `available_from_seq` 時為 true，表示 `from_seq` 之後有記錄已輪替到歸檔檔、本次結果不含，需要時直接讀歸檔檔），語意同 `wal.range`；兩欄與記錄取自同一份檔案快照。latest 模式不加這兩欄。Python 0.4.x 沒有這兩欄。
-- **讀法（Rust 0.5.3 起，issue 272）**：latest 模式由檔尾往前分塊讀，湊滿 N 筆即停；範圍模式由寫入端維護的稀疏位移索引（上限 64 KiB）定位後循序讀；`available_from_seq` 由寫入端記住現行檔第一列，檔案沒被外部改過時不讀檔；daemon 啟動以固定緩衝串流掃描取 seq 範圍。寫入端每次寫入前後在自己的 handle 上記錄檔案長度與內容變更時間（POSIX `st_mtime`／`st_ctime`，Windows `LastWriteTime`／`ChangeTime`），查詢端比對相同才使用索引；檔案被外部截斷、改寫、替換或與索引不符時放棄索引、從檔頭掃描。時間戳只有檔案系統的更新粒度：不支援細粒度時間戳的核心上，與寫入端最後一次寫入落在同一時間刻度內的等長外部改寫可能察覺不到，此時另以尾端 64 bytes 與索引位置那一列的內容把關。查詢只讀到開始時的檔案長度，讀檔期間不持有 WAL 寫入鎖。對外結果與 0.5.2 相同（上述 BC-36 兩欄除外）。
+- **讀法（Rust 0.5.3 起，issue 272）**：latest 模式由檔尾往前分塊讀，湊滿 N 筆即停；範圍模式由寫入端維護的稀疏位移索引（上限 64 KiB）定位後循序讀；`available_from_seq` 由寫入端記住現行檔第一列，檔案沒被外部改過時不讀檔；daemon 啟動以固定緩衝串流掃描取 seq 範圍。寫入端每次寫入前確認、寫入後在自己的 handle 上記錄檔案長度與內容變更時間（POSIX `st_mtime`／`st_ctime`，寫入前的確認沿用既有的路徑 `stat`；Windows `LastWriteTime`／`ChangeTime`，寫入前後都在 handle 上取），查詢端比對相同才使用索引；檔案被外部截斷、改寫、替換或與索引不符時放棄索引、從檔頭掃描。時間戳只有檔案系統的更新粒度：不支援細粒度時間戳的核心上，與寫入端最後一次寫入落在同一時間刻度內的等長外部改寫可能察覺不到，此時另以尾端 64 bytes 與索引位置那一列的內容把關。查詢只讀到開始時的檔案長度，讀檔期間不持有 WAL 寫入鎖。對外結果與 0.5.2 相同（上述 BC-36 兩欄除外）。
 
 ### 10.2 Mirror
 
