@@ -84,11 +84,11 @@ fn l2_windows_v_daemon_start_passes_info() {
 #[test]
 fn l8_unix_home_prefix_shown_as_tilde() {
     assert_eq!(
-        describe_connect_failure("/home/u/run/x.sock", "--socket", Some("/home/u"), Some(2), Some("ENOENT")),
+        describe_connect_failure("/var/hu/run/x.sock", "--socket", Some("/var/hu"), Some(2), Some("ENOENT")),
         "serialwrap: 連線失敗 endpoint=\"~/run/x.sock\" transport=unix source=\"--socket\" errno=2 errno_name=ENOENT"
     );
     assert_eq!(
-        describe_connect_failure("unix:///home/u/x.sock", "config.yaml -> canonical fallback", Some("/home/u/"), Some(111), Some("ECONNREFUSED")),
+        describe_connect_failure("unix:///var/hu/x.sock", "config.yaml -> canonical fallback", Some("/var/hu/"), Some(111), Some("ECONNREFUSED")),
         "serialwrap: 連線失敗 endpoint=\"~/x.sock\" transport=unix source=\"config.yaml -> canonical fallback\" errno=111 errno_name=ECONNREFUSED"
     );
 }
@@ -96,8 +96,8 @@ fn l8_unix_home_prefix_shown_as_tilde() {
 #[test]
 fn l8_unix_outside_home_and_sibling_prefix_kept_verbatim() {
     assert_eq!(
-        describe_connect_failure("/home/u2/x.sock", "default", Some("/home/u"), None, None),
-        "serialwrap: 連線失敗 endpoint=\"/home/u2/x.sock\" transport=unix source=\"default\" errno=- errno_name=-"
+        describe_connect_failure("/var/hu2/x.sock", "default", Some("/var/hu"), None, None),
+        "serialwrap: 連線失敗 endpoint=\"/var/hu2/x.sock\" transport=unix source=\"default\" errno=- errno_name=-"
     );
     assert_eq!(
         describe_connect_failure("/run/x\n.sock", "default", None, None, None),
@@ -108,7 +108,7 @@ fn l8_unix_outside_home_and_sibling_prefix_kept_verbatim() {
 #[test]
 fn l8_tcp_shows_host_port_including_ipv6_brackets() {
     assert_eq!(
-        describe_connect_failure("tcp://127.0.0.1:48700", "--endpoint", Some("/home/u"), Some(10061), Some("WSAECONNREFUSED")),
+        describe_connect_failure("tcp://127.0.0.1:48700", "--endpoint", Some("/var/hu"), Some(10061), Some("WSAECONNREFUSED")),
         "serialwrap: 連線失敗 endpoint=\"127.0.0.1:48700\" transport=tcp source=\"--endpoint\" errno=10061 errno_name=WSAECONNREFUSED"
     );
     assert_eq!(
