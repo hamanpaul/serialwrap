@@ -812,7 +812,9 @@ fn i419_op_panic_command_ends_exception_and_isolated() {
     let b_id = text(&b, "cmd_id");
     wait_until("COM1 命令結案", || done(&r, &b_id));
     assert_eq!(text(&record(&r, &b_id), "status"), "done");
-    // COM0 經 recover 回 READY 後，同一條 op lane 照常執行。
+    // COM0 經 recover 回 READY 後，同一條 op lane 照常執行。recover 的登入探測（空行）常駐回 prompt（`on_tx_reply`
+    // 為一次性，開機時已用掉）。
+    dev.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
     let rec_resp = r.call("session.recover", r#"{"selector":"COM0"}"#);
     assert_eq!(
         rec_resp.get("ok"),

@@ -7865,6 +7865,15 @@ impl SessionCore {
                 Some("done" | "error" | "canceled" | crate::arbiter::PENDING_HUMAN_STATUS)
             );
         if terminal {
+            // issue 419：已取消的命令由 worker 收尾登記終結，照樣結算在途指標（`complete` 不改寫 canceled 紀錄，
+            // 只移除指向它的指標；重複結算無副作用），否則 pending 永久多算 1。其他終態已由其完成者結算。
+            if record.get("status").and_then(PyValue::as_str) == Some("canceled") {
+                self.deps.registry.complete(
+                    cmd_id,
+                    CmdOutcome::Aborted(crate::arbiter::AbortClass::NotSubmitted),
+                    &self.wall_iso(),
+                );
+            }
             return;
         }
         let op_ledger = receipt.ledger.ops.get(op_id);
@@ -9145,6 +9154,11 @@ impl SessionCore {
     ) -> Vec<Effect> {
         // issue 418：救援 op 隨命令 op 結束；提早返回與過期路徑同命令 op 一樣不結算（舊 worker 的帳本隨回條交出）。
         let rescue_op = self.recovery_ops.remove(&op_id);
+        // issue 419：op 執行緒 panic。各種 op 的結算照下方原路徑（明確的 `Panicked` 分支），收尾時 session 轉 ATTACHED。
+        let panicked = match &outcome {
+            OpOutcome::Panicked { message } => Some(message.clone()),
+            _ => None,
+        };
         if self.stop.as_ref().is_some_and(|stop| {
             stop.epoch == epoch
                 && stop
@@ -9192,6 +9206,7 @@ impl SessionCore {
                 evidence_is_current,
             );
             self.self_test_suspend_end(suspended, &mut effects);
+            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -9212,6 +9227,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
+            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -9262,6 +9278,9 @@ impl SessionCore {
                         "ok" => false,
                         "error_code" => lease_refused_command_code(reject),
                     }),
+                    OpOutcome::Panicked { message } => {
+                        CmdOutcome::Result(op_panic_command_result(&message))
+                    }
                     _ => CmdOutcome::SendFailed,
                 };
                 self.deps
@@ -9300,6 +9319,9 @@ impl SessionCore {
                             CmdOutcome::Result(result)
                         }
                         OpOutcome::SendFailed => CmdOutcome::SendFailed,
+                        OpOutcome::Panicked { message } => {
+                            CmdOutcome::Result(op_panic_command_result(&message))
+                        }
                         _ => CmdOutcome::Aborted(crate::arbiter::AbortClass::Unknown),
                     };
                     self.deps
@@ -9311,9 +9333,36 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
+        self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
+    }
+
+    /// issue 419：op 執行緒 panic 後（`panicked` 為 panic 訊息）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
+    /// 命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有對應值）。停止流程進行中、
+    /// FLASHING／RELEASED 時只記警告。
+    fn attach_after_op_panic(&mut self, panicked: Option<&str>, effects: &mut Vec<Effect>, now: Mono) {
+        let Some(message) = panicked else {
+            return;
+        };
+        effects.push(Effect::Warn(format!(
+            "WARNING session {} {message}；session 轉 ATTACHED",
+            self.profile.com
+        )));
+        if self.stop.is_some() || self.pending_open_stop.is_some() {
+            return;
+        }
+        if matches!(self.state, SessionState::Flashing | SessionState::Released) {
+            return;
+        }
+        let was_ready = self.state == SessionState::Ready;
+        self.set_state(SessionState::Attached, now);
+        self.recovering = false;
+        self.pending_auto_login = false;
+        if was_ready {
+            self.on_detached_flush();
+        }
     }
 
     fn answer_stale_op(
@@ -9335,6 +9384,7 @@ impl SessionCore {
                     }),
                     OpOutcome::CommandResult(result) => Ok(result),
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Ok(prompt_timeout_none()),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -9377,6 +9427,7 @@ impl SessionCore {
                         ))),
                     },
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Err(PyErr::value_error("interactive send 未完成")),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -9392,6 +9443,7 @@ impl SessionCore {
                         reject_reason(reject)
                     ))),
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Err(PyErr::value_error("interactive open 命令未完成")),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -9423,6 +9475,7 @@ impl SessionCore {
                         ))
                     }
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Err(PyErr::value_error("self-test probe 未完成")),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -9564,6 +9617,8 @@ impl SessionCore {
             OpOutcome::Error(_) => {
                 CmdOutcome::Result(pydict! { "ok" => false, "error_code" => "SEND_FAILED" })
             }
+            // issue 419：op 執行緒 panic → 命令 `error`／`EXCEPTION`（結果不明；session 由 `op_finished` 轉 ATTACHED）。
+            OpOutcome::Panicked { message } => CmdOutcome::Result(op_panic_command_result(&message)),
             _ => CmdOutcome::SendFailed,
         };
         if mode == "background" {
@@ -9785,6 +9840,12 @@ impl SessionCore {
                     self.reject_deferred_file_transfer_commands(now);
                 }
                 vec![Effect::Reply(reply, Err(error))]
+            }
+            OpOutcome::Panicked { message } => {
+                if !self.ready_recover_queue_barrier_active() {
+                    self.reject_deferred_file_transfer_commands(now);
+                }
+                vec![Effect::Reply(reply, Err(PyErr::value_error(message)))]
             }
             _ => vec![Effect::Reply(reply, Ok(prompt_timeout_none()))],
         }
@@ -10880,6 +10941,11 @@ fn lease_refused_send_code(reject: FenceReject) -> Option<&'static str> {
         | FenceReject::Flash => Some("SESSION_BUSY"),
         _ => None,
     }
+}
+
+/// issue 419：op 執行緒 panic 時命令紀錄的結果（`error`／`EXCEPTION`；`message` 不寫進紀錄，只隨警告記錄）。
+fn op_panic_command_result(message: &str) -> PyDict {
+    pydict! { "ok" => false, "error_code" => "EXCEPTION", "message" => message }
 }
 
 /// interactive 模式命令的 TX 被拒：`execute_command` 的 `_map_aborted_result` 映射。
