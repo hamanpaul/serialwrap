@@ -38,6 +38,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable
 
+from tools.stage3 import proc
 from tools.stage3.safe_text import exception_label, token_label
 from . import SuiteRun
 from . import l23_common as common
@@ -430,7 +431,7 @@ def _invoke(
     entry["started_at_utc"] = _utc_now()
     try:
         result = run(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=True,
-                     **common.engine_run_options(env))
+                     **proc.engine_run_options(env))
     except Exception as exc:
         entry["finished_at_utc"] = _utc_now()
         notes.append(f"realhw launch failed: {exception_label(exc)}")

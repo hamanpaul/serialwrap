@@ -182,6 +182,25 @@ def run_cmd(argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeou
                      elapsed_s=time.monotonic() - start, timed_out=False)
 
 
+# L2／L3 引擎那一次呼叫的收尾寬限（秒）與 runner 傳入的 bench 鎖描述子（實例環境的 SW_STAGE3_BENCH_LOCK_FD）。
+ENGINE_STOP_GRACE_S = 120
+BENCH_LOCK_FD_ENV = "SW_STAGE3_BENCH_LOCK_FD"
+_MAX_FD = 0x7FFFFFFF
+
+
+def engine_run_options(env: Mapping[str, str]) -> dict[str, Any]:
+    """引擎（TestPilot、realhw）那一次 ``run_cmd`` 呼叫的選項（EN-6、LK-3）：收尾寬限 120 秒，以及實例環境指定的 bench 鎖描述子。
+
+    只有引擎呼叫使用；監管探測、git、docker 等探測命令一律不帶（不得把鎖外流給它們）。環境值不是十進位整數時
+    不傳描述子：引擎會因繼承不到鎖而拒跑（LK-3、LK-4），不會退回自行取鎖。
+    """
+    options: dict[str, Any] = {"stop_grace_s": ENGINE_STOP_GRACE_S}
+    raw = env.get(BENCH_LOCK_FD_ENV)
+    if isinstance(raw, str) and raw.isascii() and raw.isdecimal() and int(raw) <= _MAX_FD:
+        options["pass_fds"] = (int(raw),)
+    return options
+
+
 def run_json(run: Runner, argv: Sequence[str], **kw: Any) -> tuple[CmdResult, dict | None]:
     """執行命令並把 stdout 解析為 JSON object；非 object 或解析失敗回傳 `None`。"""
     res = run(argv, **kw)

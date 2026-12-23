@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 import yaml
 
+from tools.stage3 import proc
 from tools.stage3.safe_text import exception_label
 from . import SuiteRun, _read_case_rows
 from . import l23_common as common
@@ -271,7 +272,7 @@ def run(
     rc: int | None = None
     try:
         result = run(argv, env=child_env, timeout=remaining, bytes_output=True,
-                     **common.engine_run_options(child_env))
+                     **proc.engine_run_options(child_env))
         rc = result.rc if isinstance(result.rc, int) and not isinstance(result.rc, bool) else None
         timed_out = bool(result.timed_out)
     except Exception as exc:
