@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import math
 import os
 import re
+import secrets
+import shlex
 import shutil
 import stat
 import tempfile
@@ -14,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from . import ab_manifest, jsonio, proc
 from .ab_manifest import AbManifest, AbSide
@@ -50,11 +53,32 @@ POPPED_KEYS: tuple[str, ...] = (
     "SERIALWRAP_TEST_DEVICE_ALLOWLIST",
 )
 
+# T6-2 L2／L3 接線設計 §2.5 IN-6：Linux 硬體層只設 8 個目錄鍵。前 7 個在實例根下，RUN_DIR 另用 /tmp 短路徑。
+# 不得多設：regression 的拋棄式 daemon 只會覆寫這些鍵，多出來的會漏進去。
+HARDWARE_ROOT_DIRS: Mapping[str, str] = MappingProxyType({
+    "SERIALWRAP_STATE_DIR": "state",
+    "SERIALWRAP_WAL_DIR": "wal",
+    "SERIALWRAP_CONFIG_DIR": "config",
+    "SERIALWRAP_LOG_DIR": "log",
+    "SERIALWRAP_EVENTS_DIR": "events",
+    "SERIALWRAP_EVENTS_RUNTIME_DIR": "events-run",
+    "SERIALWRAP_PROFILE_DIR": "profiles",
+})
+RESOURCE_TAG_KEY = "SW_STAGE3_RESOURCE_TAG"
+DUT_BUDGET_KEY = "SW_STAGE3_DUT_BUDGET_S"
+
+# Windows 硬體層（屬 5B-4）沿用的 READY 期限；Linux 硬體層改用 DUT_CLEAN_BUDGET_S。
 READY_TIMEOUT_S = 120
 READY_POLL_S = 1
+# 接線設計 §2.7：核對板子、reset、READY、指紋四段共用，從進入 verify_clean 起算。
+DUT_CLEAN_BUDGET_S = 420
 
 _RUN_DIR_PREFIX = "sw-ab-"
 _RUN_DIR_RECORD = "run-dir.txt"
+_RESOURCE_TAG_RECORD = "resource-tag.txt"
+# CLI 執行檔內嵌的同一份來源（crates/sw-cli/src/assets.rs）。
+_ROUTER_SOURCE = "sw_core/assets/tools/minicom_router.sh"
+_TMUX_CONF = "set -g history-limit 50000\n"
 _SHORT_TMP = Path("/tmp")
 _STATE_JSON_MAX_BYTES = 16 * 1024 * 1024
 _TREE_PATH_LIMIT = 2048
@@ -149,6 +173,10 @@ def fresh_instance(
     if m.layer in {"l2", "l3"} and not _valid_endpoint(m.endpoint):
         raise HarnessError("HARNESS_MANIFEST_INVALID", "endpoint is required for hardware verification")
 
+    linux_hardware = _is_linux_hardware(m)
+    if linux_hardware and os.name != "posix":
+        raise HarnessError("HARNESS_MANIFEST_INVALID", "Linux hardware instance requires a POSIX host")
+
     allowlist_value = _windows_allowlist(m) if m.layer == "l1.5" and m.platform == "windows" else None
     try:
         base = Path(base_dir).resolve()
@@ -170,6 +198,10 @@ def fresh_instance(
 
     if m.layer == "l1.5":
         env_base = {key: value for key, value in inherited.items() if not key.upper().startswith("SERIALWRAP_")}
+    elif linux_hardware:
+        if any(os.pathsep in str(path) for path in (root, side.bundle_dir)):
+            raise HarnessError("HARNESS_MANIFEST_INVALID", "instance or bundle path cannot be placed in PATH")
+        env_base = {key: value for key, value in inherited.items() if not _is_bench_owned_key(key)}
     else:
         popped = {key.upper() for key in POPPED_KEYS}
         env_base = {key: value for key, value in inherited.items() if key.upper() not in popped}
@@ -220,6 +252,20 @@ def fresh_instance(
             if allowlist_value is not None:
                 _set_env(env, {"SERIALWRAP_TEST_DEVICE_ALLOWLIST": allowlist_value})
             _copy_profiles(m, root / "profiles")
+        elif linux_hardware:
+            _prepare_hardware_root(m, side, root, env)
+            created = tempfile.mkdtemp(prefix=_RUN_DIR_PREFIX, dir=str(_SHORT_TMP))
+            run_dir = Path(created)
+            metadata = os.lstat(created)
+            run_dir_identity = (metadata.st_dev, metadata.st_ino)
+            os.chmod(str(run_dir), 0o700)
+            (root / _RUN_DIR_RECORD).write_text(str(run_dir), encoding="utf-8")
+            _set_env(env, {"SERIALWRAP_RUN_DIR": str(run_dir)})
+            original_path = inherited.get("PATH", "")
+            _write_side_tools(m, side, root, run_dir, original_path)
+            env["PATH"] = os.pathsep.join(
+                [str(side.bundle_dir / "bin"), str(root / "bin"), *_path_without_serialwrap(original_path)]
+            )
     except HarnessError as exc:
         if run_dir is not None and os.name != "nt":
             if not _remove_created_run_dir(run_dir, run_dir_identity):
@@ -264,8 +310,13 @@ def verify_clean(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     state_dir: Path | str | None = None,
+    dut_clean: dict[str, Any] | None = None,
 ) -> list[str]:
-    """回傳實例新鮮度或硬體狀態違規；空清單表示目前檢查通過。"""
+    """回傳實例新鮮度或硬體狀態違規；空清單表示目前檢查通過。
+
+    ``dut_clean`` 只供 Linux 硬體層使用：邊執行邊寫入停在哪一段、reset 的 rc、各段秒數與總預算，
+    被中斷時呼叫端仍讀得到已寫入的部分。
+    """
     _side_position(m, side)
     if inst.side != side.label:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "instance side does not match manifest side")
@@ -273,17 +324,51 @@ def verify_clean(
         return _verify_l15(inst)
     if m.layer not in {"l2", "l3"}:
         raise HarnessError("HARNESS_MANIFEST_INVALID", "unsupported A/B layer")
+    if _is_linux_hardware(m):
+        return _verify_linux_hardware(m, inst, side, run=run, clock=clock, sleep=sleep, state_dir=state_dir,
+                                      record={} if dut_clean is None else dut_clean)
     return _verify_hardware(m, inst, side, run=run, clock=clock, sleep=sleep, state_dir=state_dir)
 
 
-def cleanup_instance(inst: Instance) -> list[str]:
-    """只刪除記錄檔與 env 完全相符的 POSIX 暫存 RUN_DIR。"""
+def cleanup_instance(inst: Instance, *, retain_reason: str | None = None) -> list[str]:
+    """只刪除記錄檔與 env 完全相符的 POSIX 暫存 RUN_DIR。
+
+    ``retain_reason`` 不為 None 時（接線設計 RS-5：本側有殘留或查不清楚）不刪 RUN_DIR，回傳值寫明保留與
+    原因；其中的 tmux socket 是人工清理的入口。原因字串須由呼叫端受控。
+    """
+    if retain_reason is not None:
+        return [_retained_run_dir(inst, retain_reason)]
     if os.name == "nt":
         return []
     try:
         return _cleanup_run_dir(inst.root, inst.env, inst.run_dir_identity)
     except Exception:
         return ["run dir cleanup failed"]
+
+
+def _retained_run_dir(inst: Instance, reason: str) -> str:
+    """只查詢、不刪除；確認不了目錄仍是本實例建立的那一個時，不宣稱已保留。"""
+    try:
+        configured = inst.env["SERIALWRAP_RUN_DIR"]
+        metadata = os.lstat(configured)
+        retained = stat.S_ISDIR(metadata.st_mode) and (
+            (metadata.st_dev, metadata.st_ino) == inst.run_dir_identity
+            if inst.run_dir_identity is not None else configured == str(inst.root / "run")
+        )
+    except Exception:
+        retained = False
+    return f"run dir retained: {reason}" if retained else f"run dir retention unconfirmed: {reason}"
+
+
+def _is_linux_hardware(m: AbManifest) -> bool:
+    """T6-2 L2／L3 接線設計只涵蓋 Linux 硬體層；Windows 硬體層屬 5B-4，沿用原行為。"""
+    return m.layer in {"l2", "l3"} and m.platform == "linux"
+
+
+def _is_bench_owned_key(key: str) -> bool:
+    """bench 或正式安裝的 serialwrap 設定，以及外層 tmux 的指向，都不得帶進本側。"""
+    folded = key.upper()
+    return folded.startswith(("SERIALWRAP_", "TMUX_")) or folded == "TMUX"
 
 
 def _side_position(m: AbManifest, side: AbSide) -> int:
@@ -340,6 +425,103 @@ def _isolated_paths(root: Path) -> dict[str, str]:
         "SERIALWRAP_BY_ID_DIR": str(root / "by-id"),
         "SERIALWRAP_BY_PATH_DIR": str(root / "by-path"),
     }
+
+
+def _prepare_hardware_root(m: AbManifest, side: AbSide, root: Path, env: dict[str, str]) -> None:
+    """建立 Linux 硬體層實例根下的目錄、設定檔、標記與 router（接線設計 IN-6～IN-8、RS-1）。
+
+    實例根下只放一般檔與目錄，不用連結，否則附件列冊會判錯。
+    """
+    router = _side_router(m, side)
+    for name in (*HARDWARE_ROOT_DIRS.values(), "bin", "lib"):
+        (root / name).mkdir()
+    tag = secrets.token_hex(8)
+    # 先寫檔再放進 env：runner 被 SIGKILL 時仍查得到本側標記。
+    (root / _RESOURCE_TAG_RECORD).write_text(tag + "\n", encoding="utf-8")
+    _set_env(env, {key: str(root / name) for key, name in HARDWARE_ROOT_DIRS.items()})
+    _set_env(env, {
+        # 空字串：daemon start 不讀家目錄的帳密檔，也不經登入 shell。
+        "SERIALWRAP_DAEMON_ENV_FILE": "",
+        RESOURCE_TAG_KEY: tag,
+        "IMAGE_TAG": f"serialwrap:stage3-{m.run_id}",
+    })
+    _copy_profiles(m, root / "profiles")
+    _write_hardware_config(root / "config" / "config.yaml", m.endpoint)
+    _write_executable(root / "lib" / "minicom_router.sh", router)
+
+
+def _side_router(m: AbManifest, side: AbSide) -> bytes:
+    """讀凍結 repo 的 router，並確認它逐位元組內嵌在本側 CLI（IN-8）；讀不到或是空檔都視為不符。"""
+    try:
+        router = (Path(m.repo_root) / _ROUTER_SOURCE).read_bytes()
+        embedded = bool(router) and router in side.cli_exe.read_bytes()
+    except OSError as exc:
+        raise HarnessError("HARNESS_ARTIFACT_MISMATCH", "minicom router could not be compared with the CLI") from exc
+    if not embedded:
+        raise HarnessError("HARNESS_ARTIFACT_MISMATCH", "minicom router is not embedded in the side CLI")
+    return router
+
+
+def _write_hardware_config(path: Path, endpoint: str | None) -> None:
+    """IN-7：只有監管模式與本側 endpoint；``width`` 放大，避免含空白的路徑被折行。"""
+    import yaml
+
+    text = yaml.safe_dump({"supervision_mode": "on-demand", "socket_path": endpoint},
+                          sort_keys=False, allow_unicode=True, width=1_000_000)
+    path.write_text(text, encoding="utf-8")
+
+
+def _write_side_tools(m: AbManifest, side: AbSide, root: Path, run_dir: Path, original_path: str) -> None:
+    """IN-8 的包裝腳本；找不到 tmux、testpilot 就不寫，由引擎或 adapter 報缺工具。"""
+    _write_wrapper(root / "bin" / "serialwrap-minicom", [
+        f"SERIALWRAP_SOCKET={shlex.quote(str(m.endpoint))}",
+        f"SERIALWRAP_BIN={shlex.quote(str(side.cli_exe))}",
+        "SERIALWRAP_AUTO_START_DAEMON=0",
+        "export SERIALWRAP_SOCKET SERIALWRAP_BIN SERIALWRAP_AUTO_START_DAEMON",
+    ], [str(root / "lib" / "minicom_router.sh")])
+
+    conf = root / "tmux.conf"
+    conf.write_text(_TMUX_CONF, encoding="utf-8")
+    tmux = _find_tool("tmux", original_path)
+    if tmux is not None:
+        _write_wrapper(root / "bin" / "tmux", [], [tmux, "-f", str(conf), "-S", str(run_dir / "tmux.sock")])
+    if m.layer == "l2":
+        testpilot = _find_tool("testpilot", original_path)
+        if testpilot is not None:
+            # 報告目錄可能留下帳密檔；引擎被殺時也只有自己讀得到。
+            _write_wrapper(root / "bin" / "testpilot", ["umask 077"], [testpilot])
+
+
+def _write_wrapper(path: Path, setup: list[str], command: list[str]) -> None:
+    lines = ["#!/bin/sh", *setup, "exec " + " ".join(shlex.quote(item) for item in command) + ' "$@"']
+    _write_executable(path, os.fsencode("\n".join(lines) + "\n"))
+
+
+def _write_executable(path: Path, data: bytes) -> None:
+    path.write_bytes(data)
+    os.chmod(str(path), 0o700)
+
+
+def _find_tool(name: str, original_path: str) -> str | None:
+    """在原 PATH（含後面會移除的目錄）找工具；相對項目取決於子行程的工作目錄，不採用。"""
+    entries = [entry for entry in original_path.split(os.pathsep) if os.path.isabs(entry)]
+    # 明確傳字串：傳 None 會改用本行程的 PATH。
+    return shutil.which(name, path=os.pathsep.join(entries))
+
+
+def _path_without_serialwrap(original_path: str) -> list[str]:
+    """保留確定沒有 ``serialwrap`` 的絕對目錄；相對或空項目，以及查不清楚的目錄，都不保留。"""
+    kept: list[str] = []
+    for entry in original_path.split(os.pathsep):
+        if not os.path.isabs(entry):
+            continue
+        try:
+            os.lstat(os.path.join(entry, "serialwrap"))
+        except (FileNotFoundError, NotADirectoryError):
+            kept.append(entry)
+        except (OSError, ValueError):
+            continue
+    return kept
 
 
 def _copy_profiles(m: AbManifest, destination: Path) -> None:
@@ -602,16 +784,18 @@ def _run_dir_violation(directory: Path) -> str | None:
     return "run dir not empty" if run_not_empty else None
 
 
-def _verify_hardware(
-    m: AbManifest,
-    inst: Instance,
-    side: AbSide,
-    *,
-    run: Runner,
-    clock: Callable[[], float],
-    sleep: Callable[[float], None],
-    state_dir: Path | str | None,
-) -> list[str]:
+@dataclass(frozen=True)
+class _HardwareCommands:
+    boards: tuple[str, ...]
+    reset_argv: list[str]
+    fingerprint_argv: list[str]
+    session_argv: list[str]
+    expected: Mapping[str, re.Pattern[str]]
+    missing: list[str]
+
+
+def _hardware_commands(m: AbManifest, inst: Instance, side: AbSide) -> _HardwareCommands:
+    """在執行任何命令之前算出並核對全部 argv 與指紋樣式；``missing`` 非空時不得執行。"""
     if not _valid_endpoint(m.endpoint):
         raise HarnessError("HARNESS_MANIFEST_INVALID", "endpoint is required for hardware verification")
     boards = tuple(m.dut.boards)
@@ -634,12 +818,27 @@ def _verify_hardware(
         missing.append("dut reset not configured")
     if not fingerprint_argv or not expected:
         missing.append("dut fingerprint not configured")
-    if missing:
-        return missing
+    return _HardwareCommands(boards, reset_argv, fingerprint_argv, session_argv, expected, missing)
+
+
+def _verify_hardware(
+    m: AbManifest,
+    inst: Instance,
+    side: AbSide,
+    *,
+    run: Runner,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    state_dir: Path | str | None,
+) -> list[str]:
+    """Windows 硬體層（屬 5B-4）沿用的檢查；Linux 走 ``_verify_linux_hardware``。"""
+    commands = _hardware_commands(m, inst, side)
+    if commands.missing:
+        return commands.missing
 
     env = dict(inst.env)
     try:
-        reset_result = run(reset_argv, env=env, timeout=_RESET_TIMEOUT_S)
+        reset_result = run(commands.reset_argv, env=env, timeout=_RESET_TIMEOUT_S)
     except OSError as exc:
         return [f"dut reset failed: {type(exc).__name__}"]
     if reset_result.timed_out:
@@ -649,37 +848,344 @@ def _verify_hardware(
 
     not_ready = _wait_for_ready(
         run,
-        session_argv,
+        commands.session_argv,
         env=env,
-        boards=boards,
+        boards=commands.boards,
         clock=clock,
         sleep=sleep,
     )
     if not_ready:
         return [*(f"board not READY: {board}" for board in not_ready), "dut not ready after reset"]
 
-    violations: list[str] = []
-    try:
-        fingerprint_result, fingerprint_doc = proc.run_json(
-            run,
-            fingerprint_argv,
-            env=env,
-            timeout=_QUERY_TIMEOUT_S,
-        )
-    except OSError:
-        fingerprint_result, fingerprint_doc = None, None
-    if (fingerprint_result is None or fingerprint_result.timed_out or fingerprint_result.rc != 0
-            or fingerprint_doc is None):
-        violations.append("fingerprint unavailable")
-    else:
-        for key, pattern in expected.items():
-            value = fingerprint_doc.get(key)
-            if not isinstance(value, str) or pattern.fullmatch(value) is None:
-                violations.append(f"fingerprint mismatch: {key}")
-
+    fingerprint_result, fingerprint_doc = _query_json(
+        run, commands.fingerprint_argv, env=env, timeout=_QUERY_TIMEOUT_S,
+    )
+    violations = _fingerprint_violations(fingerprint_result, fingerprint_doc, commands.expected)
     state_violation = _state_violation(inst.env, state_dir)
     if state_violation is not None:
         violations.append(state_violation)
+    return violations
+
+
+def _query_json(
+    run: Runner, argv: list[str], *, env: Mapping[str, str], timeout: float,
+) -> tuple[proc.CmdResult | None, dict | None]:
+    """執行查詢命令；無法啟動時兩者都回 None。"""
+    try:
+        return proc.run_json(run, argv, env=env, timeout=timeout)
+    except OSError:
+        return None, None
+
+
+def _fingerprint_violations(
+    result: proc.CmdResult | None, document: Mapping[str, Any] | None, expected: Mapping[str, re.Pattern[str]],
+) -> list[str]:
+    if result is None or result.timed_out or result.rc != 0 or document is None:
+        return ["fingerprint unavailable"]
+    violations: list[str] = []
+    for key, pattern in expected.items():
+        value = document.get(key)
+        if not isinstance(value, str) or pattern.fullmatch(value) is None:
+            violations.append(f"fingerprint mismatch: {key}")
+    return violations
+
+
+# ---------------------------------------------------------------- Linux 硬體層的 DUT 就緒（接線設計 §2.7 DT-1～DT-4）
+
+
+@dataclass(frozen=True)
+class _Board:
+    com: str
+    device_path: str
+    serial: str
+
+
+class _Budget:
+    """四段共用的期限。剩餘為正才可啟動命令；期限當下送達的回應仍採用，之後的丟棄。"""
+
+    def __init__(self, clock: Callable[[], float], total_s: float) -> None:
+        self._clock = clock
+        self._deadline = clock() + total_s
+
+    def remaining(self) -> float:
+        value = self._deadline - self._clock()
+        return value if math.isfinite(value) else -1.0
+
+
+@contextlib.contextmanager
+def _stage(record: dict[str, Any], name: str, clock: Callable[[], float]) -> Iterator[None]:
+    """進入時先記下段名，離開（含失敗與中斷）時記秒數。"""
+    record["stopped_at"] = name
+    started = clock()
+    try:
+        yield
+    finally:
+        record["seconds"][name] = round(clock() - started, 3)
+
+
+def _exhausted(stage: str) -> str:
+    return f"dut clean budget exhausted ({stage})"
+
+
+def _verify_linux_hardware(
+    m: AbManifest,
+    inst: Instance,
+    side: AbSide,
+    *,
+    run: Runner,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+    state_dir: Path | str | None,
+    record: dict[str, Any],
+) -> list[str]:
+    """依序核對板子、reset、READY、指紋；每一段都用同一個期限的剩餘時間。"""
+    budget = _Budget(clock, DUT_CLEAN_BUDGET_S)
+    record.update({
+        "stopped_at": "configuration",
+        "reset_rc": None,
+        "reset_timed_out": None,
+        "seconds": {},
+        "budget_s": DUT_CLEAN_BUDGET_S,
+    })
+    commands = _hardware_commands(m, inst, side)
+    if commands.missing:
+        return commands.missing
+    boards = _declared_boards(m)
+    env = dict(inst.env)
+
+    with _stage(record, "binding", clock):
+        violations = _confirm_binding(run, commands.session_argv, env=env, boards=boards, budget=budget, sleep=sleep)
+        if violations:
+            return violations
+    with _stage(record, "reset", clock):
+        violations = _reset_dut(run, commands.reset_argv, env=env, budget=budget, report_dir=inst.report_dir,
+                                record=record)
+        if violations:
+            return violations
+    with _stage(record, "ready", clock):
+        violations = _confirm_ready(run, commands.session_argv, env=env, boards=boards, budget=budget, sleep=sleep)
+        if violations:
+            return violations
+    with _stage(record, "fingerprint", clock):
+        remaining = budget.remaining()
+        if remaining <= 0:
+            return [_exhausted("fingerprint")]
+        result, document = _query_json(run, commands.fingerprint_argv, env=env,
+                                       timeout=min(_QUERY_TIMEOUT_S, remaining))
+        remaining = budget.remaining()
+        if remaining < 0 or (remaining == 0 and result is not None and result.timed_out):
+            return [_exhausted("fingerprint")]
+        violations = _fingerprint_violations(result, document, commands.expected)
+
+    state_violation = _state_violation(inst.env, state_dir)
+    if not violations:
+        record["stopped_at"] = None if state_violation is None else "state"
+    if state_violation is not None:
+        violations.append(state_violation)
+    return violations
+
+
+def _declared_boards(m: AbManifest) -> tuple[_Board, ...]:
+    """把 ``dut.boards``、宣告的 by-id 路徑與凍結模板的 serial 逐塊對起來；對不起來就不執行任何命令。"""
+    coms = tuple(m.dut.boards)
+    paths = tuple(m.release.device_paths)
+    if len(paths) != len(coms):
+        raise HarnessError("HARNESS_MANIFEST_INVALID", "device paths do not match DUT boards")
+    rows = _template_boards(m)
+    boards: list[_Board] = []
+    for com, path in zip(coms, paths):
+        serials = [row.get("serial") for row in rows if isinstance(row, dict) and row.get("com") == com]
+        if len(serials) != 1 or not isinstance(serials[0], str) or not serials[0].strip():
+            raise HarnessError("HARNESS_MANIFEST_INVALID", f"board serial is not declared exactly once: {com}")
+        boards.append(_Board(com, path, serials[0]))
+    return tuple(boards)
+
+
+def _template_boards(m: AbManifest) -> list[Any]:
+    frozen = m.suite.testbed_template if m.layer == "l2" else m.suite.realhw_config_template
+    if frozen is None:
+        raise HarnessError("HARNESS_MANIFEST_INVALID", "board template is not configured")
+    source = Path(frozen.path)
+    if not source.is_absolute():
+        source = Path(m.repo_root) / source
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise HarnessError("HARNESS_MANIFEST_DRIFT", "board template is missing") from exc
+    if jsonio.sha256_bytes(data) != frozen.sha256:
+        raise HarnessError("HARNESS_MANIFEST_DRIFT", "board template sha256 mismatch")
+    try:
+        document = _parse_template(m.layer, data)
+    except (ValueError, RecursionError) as exc:  # UnicodeError、JSONDecodeError 都是 ValueError
+        raise HarnessError("HARNESS_MANIFEST_INVALID", "board template is unreadable") from exc
+    rows = document.get("boards") if isinstance(document, dict) else None
+    if not isinstance(rows, list):
+        raise HarnessError("HARNESS_MANIFEST_INVALID", "board template has no board list")
+    return rows
+
+
+def _parse_template(layer: str, data: bytes) -> Any:
+    if layer == "l3":
+        return json.loads(data.decode("utf-8"))
+    import yaml
+
+    try:
+        return yaml.safe_load(data.decode("utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError("template is not valid YAML") from exc
+
+
+def _poll_sessions(
+    run: Runner,
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    budget: _Budget,
+    sleep: Callable[[float], None],
+    judge: Callable[[Mapping[str, Any]], list[str] | None],
+) -> list[str] | None:
+    """輪詢 ``session list`` 直到 ``judge`` 有結論；期限內沒有結論回 None。
+
+    查詢失敗時交給 ``judge`` 的是空物件，等同沒有任何 session。
+    """
+    for _ in range(int(DUT_CLEAN_BUDGET_S / READY_POLL_S) + 1):
+        remaining = budget.remaining()
+        if remaining <= 0:
+            return None
+        result, document = _query_json(run, argv, env=env, timeout=min(_QUERY_TIMEOUT_S, remaining))
+        remaining = budget.remaining()
+        if remaining < 0:
+            return None
+        usable = (result is not None and not result.timed_out and result.rc == 0 and document is not None
+                  and document.get("ok") is True)
+        outcome = judge(document if usable and document is not None else {})
+        if outcome is not None:
+            return outcome
+        if remaining <= 0:
+            return None
+        sleep(min(READY_POLL_S, remaining))
+    return None
+
+
+def _confirm_binding(
+    run: Runner,
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    boards: tuple[_Board, ...],
+    budget: _Budget,
+    sleep: Callable[[float], None],
+) -> list[str]:
+    """DT-1：每塊板都綁定後逐塊核對身分；通過之前不得 reset。"""
+    unbound = [board.com for board in boards]
+
+    def judge(document: Mapping[str, Any]) -> list[str] | None:
+        nonlocal unbound
+        devices = _bound_devices(document, boards)
+        unbound = [board.com for board in boards if board.com not in devices]
+        return None if unbound else _identity_violations(boards, devices)
+
+    outcome = _poll_sessions(run, argv, env=env, budget=budget, sleep=sleep, judge=judge)
+    if outcome is not None:
+        return outcome
+    return [*(f"board not bound: {com}" for com in unbound), _exhausted("binding")]
+
+
+def _reset_dut(
+    run: Runner,
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    budget: _Budget,
+    report_dir: Path,
+    record: dict[str, Any],
+) -> list[str]:
+    """DT-2：把剩餘預算同時當成逾時與命令的預算；輸出一律先留檔再判定。"""
+    remaining = budget.remaining()
+    if remaining <= 0:
+        return [_exhausted("reset")]
+    reset_env = dict(env)
+    # 取整數秒且只捨不入：命令自己分配的時間不會超過實際剩餘。
+    _set_env(reset_env, {DUT_BUDGET_KEY: str(math.floor(remaining))})
+    try:
+        result = run(argv, env=reset_env, timeout=remaining)
+    except OSError as exc:
+        return [f"dut reset failed: {type(exc).__name__}"]
+    record["reset_rc"] = result.rc
+    record["reset_timed_out"] = bool(result.timed_out)
+    evidence = _store_reset_output(report_dir, result)
+    if result.timed_out or budget.remaining() < 0:
+        return [_exhausted("reset"), *evidence]
+    if result.rc != 0:
+        return [f"dut reset failed rc={result.rc}", *evidence]
+    return evidence
+
+
+def _store_reset_output(report_dir: Path, result: proc.CmdResult) -> list[str]:
+    violations: list[str] = []
+    for name, value in (("stdout", result.stdout), ("stderr", result.stderr)):
+        data = value if isinstance(value, bytes) else value.encode("utf-8", errors="replace")
+        try:
+            (report_dir / f"dut-reset.{name}.txt").write_bytes(data)
+        except OSError as exc:
+            violations.append(f"dut reset {name} not stored: {type(exc).__name__}")
+    return violations
+
+
+def _confirm_ready(
+    run: Runner,
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    boards: tuple[_Board, ...],
+    budget: _Budget,
+    sleep: Callable[[float], None],
+) -> list[str]:
+    """DT-3：全部 READY 的那一份 ``session list`` 必須再通過一次板子核對。"""
+    coms = tuple(board.com for board in boards)
+    not_ready = list(coms)
+
+    def judge(document: Mapping[str, Any]) -> list[str] | None:
+        nonlocal not_ready
+        not_ready = _not_ready_boards(document, coms)
+        if not_ready:
+            return None
+        devices = _bound_devices(document, boards)
+        unbound = [f"board not bound: {com}" for com in coms if com not in devices]
+        return unbound or _identity_violations(boards, devices)
+
+    outcome = _poll_sessions(run, argv, env=env, budget=budget, sleep=sleep, judge=judge)
+    if outcome is not None:
+        return outcome
+    return [*(f"board not READY: {com}" for com in not_ready), "dut not ready after reset", _exhausted("ready")]
+
+
+def _bound_devices(document: Mapping[str, Any], boards: tuple[_Board, ...]) -> dict[str, str]:
+    """COM → ``device_by_id``；同一 COM 不是恰好一列，或沒有裝置路徑，都不算已綁定。"""
+    rows = document.get("sessions")
+    if not isinstance(rows, list):
+        return {}
+    devices: dict[str, str] = {}
+    for board in boards:
+        found = [row.get("device_by_id") for row in rows if isinstance(row, dict) and row.get("com") == board.com]
+        if len(found) == 1 and isinstance(found[0], str) and found[0]:
+            devices[board.com] = found[0]
+    return devices
+
+
+def _identity_violations(boards: tuple[_Board, ...], devices: Mapping[str, str]) -> list[str]:
+    """回報的裝置必須解析到宣告的同一個節點，且檔名帶該板 serial；解析不了是「查不清楚」，同樣不通過。"""
+    violations: list[str] = []
+    for board in boards:
+        reported = devices[board.com]
+        try:
+            same_node = os.path.realpath(reported, strict=True) == os.path.realpath(board.device_path, strict=True)
+        except (OSError, ValueError):
+            violations.append(f"board identity unconfirmed: {board.com}")
+            continue
+        # 帶分隔字元比對，避免一塊板的 serial 是另一塊的前綴。
+        if not same_node or f"_{board.serial}-if" not in os.path.basename(reported):
+            violations.append(f"board identity mismatch: {board.com}")
     return violations
 
 
@@ -929,7 +1435,7 @@ def _cleanup_run_dir(
     try:
         record_metadata = os.lstat(str(record))
     except FileNotFoundError:
-        # l2／l3 沿用 bench 的 RUN_DIR，沒有 T5 的 profile 目錄或記錄檔，不由此處清理。
+        # Windows 硬體層沿用 bench 的 RUN_DIR，沒有實例的 profile 目錄或記錄檔，不由此處清理。
         isolated = env.get("SERIALWRAP_PROFILE_DIR") == str(root / "profiles")
         if not isolated:
             return []
