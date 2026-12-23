@@ -1221,6 +1221,12 @@ impl WalIndex {
     pub(super) fn entry_capacity(&self) -> usize {
         self.entries.capacity()
     }
+
+    /// 測試用：目前索引項的列首位移（索引失效時為空）。
+    #[cfg(test)]
+    pub(super) fn entry_offsets(&self) -> Vec<u64> {
+        self.entries.iter().map(|&(offset, _)| offset).collect()
+    }
 }
 
 /// 讀滿 `buf`（遇檔尾提早結束），回傳讀到的長度。

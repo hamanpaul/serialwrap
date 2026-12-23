@@ -532,6 +532,12 @@ impl WalWriter {
         (index.entry_count(), index.entry_capacity())
     }
 
+    /// 測試用：目前索引項的列首位移（issue 272 W5：構造保留索引項那幾列的外部改寫）。
+    #[cfg(test)]
+    pub(crate) fn index_entry_offsets(&self) -> Vec<u64> {
+        self.index_lock().entry_offsets()
+    }
+
     /// 設定唯一的 session health fanout。
     pub fn set_health_sink(&self, sink: Arc<WalHealthFanout>) {
         if self.health_sink.set(sink).is_err() {

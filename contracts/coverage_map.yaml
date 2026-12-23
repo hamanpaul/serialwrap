@@ -1265,7 +1265,7 @@ entries:
   bc:BC-36:
     nodeids:
     - cargo:sw-core::sw_core::wal::bounded_tests::i272_available_after_external_truncate_and_regrow_matches_052
-    - cargo:sw-core::sw_core::wal::bounded_tests::i272_available_from_seq_reads_only_first_line
+    - cargo:sw-core::sw_core::wal::bounded_tests::i272_available_from_seq_is_o1_when_tracked
     - cargo:sw-core::sw_core::wal::bounded_tests::i272_partial_first_row_after_reset_matches_052
     - cargo:sw-daemon::dispatch::i272_log_tail_latest_mode_has_no_rotation_fields
     - cargo:sw-daemon::dispatch::i272_log_tail_range_missing_wal_keeps_wal_missing
