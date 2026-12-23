@@ -35,6 +35,9 @@ enum On {
     Any,
 }
 
+/// 一個 reaction 分成多次發布的分隔字元（`on_eq_chunks`）。
+const CHUNK: char = '\u{1e}';
+
 #[derive(Clone, Debug)]
 struct Reaction {
     on: On,
@@ -218,7 +221,7 @@ impl Inner {
             let rx = r.rx.replace("{nonce}", &self.last_nonce.lock().unwrap());
             match r.after_s.filter(|s| *s != 0.0) {
                 Some(after) => self.clock.schedule(after, Due::Rx(rx)),
-                None => self.clock.append_now(&rx),
+                None => rx.split(CHUNK).for_each(|part| self.clock.append_now(part)),
             }
             return;
         }
@@ -326,6 +329,10 @@ impl LoginRigBuilder {
     }
     pub fn on_eq_after(self, m: &str, rx: &str, after_s: f64) -> Self {
         self.push(On::Eq, m, rx, Some(after_s))
+    }
+    /// TX 返回之前就分多次發布（每個元素一次 append）。
+    pub fn on_eq_chunks(self, m: &str, chunks: &[&str]) -> Self {
+        self.push(On::Eq, m, &chunks.join(&CHUNK.to_string()), None)
     }
     pub fn on_prefix(self, m: &str, rx: &str) -> Self {
         self.push(On::Prefix, m, rx, None)

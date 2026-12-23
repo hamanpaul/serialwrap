@@ -242,6 +242,23 @@ pub fn compile(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileError> {
     compile_mode(pat, flags, false)
 }
 
+/// issue 361：去掉結尾錨點的版本，用來在「prompt 後面還接著其他文字」的一行（不含換行）裡，一次找出候選前綴的結尾。
+///
+/// 只在能證明與「逐一比對每個前綴」等價時回 `Some`：錨點（`$`、`\Z`）只出現在整個式子的最後（或沒有），其餘不含環視、
+/// `\b`／`\B`、反向參照、條件式、原子群組與佔有量詞，也不匹配空字串。這樣剩下的式子只看左側內容，某個前綴 `P` 能否從頭
+/// 比到尾，不受 `P` 之後的文字影響：
+/// - 有結尾錨點：存在這樣的前綴，等同去掉錨點後從行首比得到；比到的那一段就是一個。
+/// - 沒有結尾錨點：在整行上優先順序最高的比對，截到它的結尾時仍是優先順序最高的比對。
+///
+/// 其餘情況回 `None`，呼叫端須逐一比對前綴。
+pub fn compile_open_ended(pat: &str, flags: PyFlags) -> Result<Option<PyRegex>, CompileError> {
+    let Some(open) = parse::parse(pat, flags)?.without_final_anchor() else {
+        return Ok(None);
+    };
+    let regex = build(pat, &open, false)?;
+    Ok(regex.search("").is_none().then_some(regex))
+}
+
 /// UP-P7-02：同 [`compile`]，但保留全部擷取群組（`PyRegex::search_groups` 需要；成本較高，只供 event matcher）。
 pub fn compile_capturing(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileError> {
     compile_mode(pat, flags, true)
@@ -264,7 +281,14 @@ fn compile_mode(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, C
 }
 
 fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, CompileError> {
-    let parsed = parse::parse(pat, flags)?;
+    build(pat, &parse::parse(pat, flags)?, capturing)
+}
+
+fn build(
+    pat: &str,
+    parsed: &parse::ParsedPattern,
+    capturing: bool,
+) -> Result<PyRegex, CompileError> {
     if let parse::Expr::Repeat {
         body,
         min,
@@ -290,9 +314,9 @@ fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, 
         }
     }
     let translated = if capturing {
-        translate::translate_capturing(&parsed)
+        translate::translate_capturing(parsed)
     } else {
-        translate::translate(&parsed)
+        translate::translate(parsed)
     }
     .map_err(CompileError::Untranslatable)?;
     let mut builder = RegexBuilder::new(&translated);

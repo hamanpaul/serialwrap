@@ -1158,48 +1158,84 @@ entries:
     - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_rejects_bootloader_prompt
     - cargo:sw-core::i361_login_prompt_under_log::i361_boundary_rejects_text_on_human_line
     - cargo:sw-core::i361_login_prompt_under_log::i361_console_unlock_flow_is_not_covered
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_login_prompt_after_probe_timeout_split_matches
     - cargo:sw-core::i361_login_prompt_under_log::i361_custom_login_prompt_same_line_log_split_matches
     - cargo:sw-core::i361_login_prompt_under_log::i361_custom_probe_same_line_log_same_chunk
     - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_newline_log_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_prompt_same_line_log_split_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_getty_hostname_login_prompt_still_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_login_boundary_ignored_when_shell_prompt_follows
+    - cargo:sw-core::i361_login_prompt_under_log::i361_login_record_line_is_not_login_prompt
     - cargo:sw-core::i361_login_prompt_under_log::i361_match_rule_is_observed_per_step
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_after_password_newline_log_same_chunk
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_after_password_newline_log_split_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ensure_newline_log_same_chunk
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_fast_waiter_control_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_login_prompt_during_probe_newline_log_matches
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_probe_newline_log_same_chunk
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_probe_prompt_newline_log_split_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_boundary_ignored_when_shell_prompt_follows
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_prompt_right_after_user_echo_and_log_matches
+    - cargo:sw-core::i361_login_prompt_under_log::i361_password_step_ignores_prompt_before_user_tx
     - cargo:sw-core::i361_login_prompt_under_log::i361_prpl_same_line_log_ready
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_catch_up_checks_cancel_for_every_state
     - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_in_middle_of_line_is_not_line_start
     - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_offsets_are_characters_and_window_may_be_trimmed
     - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_skips_echo_line_for_unanchored_prompt
     - cargo:sw-core::sw_core::login_wait::tests::i361_debug_line_has_no_window_content
     - cargo:sw-core::sw_core::login_wait::tests::i361_echo_line_requires_word_edges
+    - cargo:sw-core::sw_core::login_wait::tests::i361_login_record_needs_standalone_word_before_login
+    - cargo:sw-core::sw_core::login_wait::tests::i361_ready_boundary_needs_nonce_even_with_control_bytes_inside
+    - cargo:sw-core::sw_core::login_wait::tests::i361_shell_prompt_after_boundary_is_found_without_rescanning
+    - cargo:sw-core::sw_core::login_wait::tests::i361_wait_cancelled_during_judgement_is_not_timeout
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_login_match_source_is_logged_only_at_debug_level
     owner_phase: P7
   bc:BC-32:
     nodeids:
     - cargo:sw-core::i361_login_prompt_under_log::i361_bcm_ready_same_line_log_after_nonce_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_custom_lookaround_prompt_same_line_log_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_same_line_log_after_nonce_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_custom_ready_same_line_log_probe_path_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ready_long_line_without_prompt_not_ready
+    - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ready_long_prompt_same_line_log_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_ready_newline_log_same_chunk_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_not_applied_to_custom_probe
     - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_rejected_after_human_tx
     - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_rejects_bootloader_prompt
     - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_requires_exact_nonce_output_line
+    - cargo:sw-core::i361_login_prompt_under_log::i361_ready_prompt_ignores_boundary_before_nonce
+    - cargo:sw-core::i361_login_prompt_under_log::i361_shipped_profiles_use_bounded_ready_prefix_match
     - cargo:sw-core::i361_login_prompt_under_log::i361_uboot_hush_326_transcript_not_changed_by_361
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_agrees_with_trying_every_prefix
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_cost_is_linear_for_64k_line_in_one_byte_publications
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_each_prefix_cost_is_bounded_and_cancellable
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_finds_long_prompt_in_any_split
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_lookaround_prompt_tries_each_prefix_once
     - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_requires_complete_exact_line_from_step_start
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_skips_line_whose_start_left_the_window
+    - cargo:sw-proto::pyre_golden::i361_open_ended_form_drops_only_the_final_anchor
     owner_phase: P7
   bc:BC-33:
     nodeids:
+    - cargo:sw-core::i361_login_prompt_under_log::i361_busy_login_yields_to_human_line_with_zero_tx
+    - cargo:sw-core::reprobe::i361_reprobe_busy_rx_blocked_by_human_line_keeps_progress
     - cargo:sw-core::reprobe::i361_reprobe_busy_rx_capped_at_n_busy
     - cargo:sw-core::reprobe::i361_reprobe_busy_rx_eligible_after_t_busy
     - cargo:sw-core::reprobe::i361_reprobe_busy_rx_error_set
     - cargo:sw-core::reprobe::i361_reprobe_busy_rx_respects_guards
     - cargo:sw-core::reprobe::i361_reprobe_busy_rx_waits_until_t_busy
     - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_auto_reprobe_reaches_ready
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_cancelled_by_human_line_consumes_nothing
     - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_probe_skipped_while_manual_attach_does_not_consume_n_busy
     - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_reprobe_failure_backs_off
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_agent_interactive_lease
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_half_line_after_console_left
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_half_line_after_human_active_window
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_busy_rx_waits_for_human_line_in_flight
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_idle_rx_reprobe_ignores_agent_lease_as_before
+    - cargo:sw-core::session_core_reprobe_p7::i361_core_idle_rx_reprobe_ignores_half_line_as_before
+    - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_busy_reprobe_cancelled_when_half_line_appears_after_planning
+    - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_getty_login_prompt_busy_reprobe_reaches_ready
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_same_chunk_failure_busy_reprobe_reaches_ready
     owner_phase: P7
   bc:DF-01:

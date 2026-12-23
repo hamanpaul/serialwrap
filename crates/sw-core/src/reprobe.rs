@@ -71,12 +71,27 @@ pub struct BusyReprobe {
     since: Option<Mono>,
     /// 本段已經用掉的非靜默重探次數。
     used: u32,
+    /// 最近一次規劃走的是這條路徑，且還沒有結果。
+    planned: bool,
 }
 
 impl BusyReprobe {
     /// 登入或重探失敗：重新計滿 `T_busy`，次數不重給。
     pub fn note_failure(&mut self, now: Mono) {
         self.since = Some(now);
+        self.planned = false;
+    }
+
+    /// 目前規劃中的重探略過了 RX 靜默閘。
+    pub fn planned(&self) -> bool {
+        self.planned
+    }
+
+    /// 規劃之後沒有送出任何 TX 就取消：退回次數，`T_busy` 不重新計滿。
+    pub fn cancel_planned(&mut self) {
+        if std::mem::take(&mut self.planned) {
+            self.used = self.used.saturating_sub(1);
+        }
     }
 
     /// 收到 RX；`last_rx` 為前一次 RX。兩次相隔滿 3 s 即結束這一段，之後另起一段。
@@ -164,10 +179,13 @@ pub fn prepare(
     inp: &ReprobeInput,
     now: Mono,
 ) -> Option<ReprobeAction> {
-    prepare_with_busy(r, q, inp, &mut BusyReprobe::default(), now)
+    prepare_with_busy(r, q, inp, &mut BusyReprobe::default(), &|| false, now)
 }
 
 /// `_prepare_reprobe_locked` 13 步，另帶 log 不停時的重探進度（R361-4：只略過 RX 靜默這一道，其餘守門不變）。
+/// `console_in_use` 回報 console 是否有人在用（human 行或半行在途、agent 的 interactive lease 未到期）：只有 log 不停的
+/// 路徑會問，成立就不規劃，也不留任何進度痕跡。RX 靜默後的既有重探不看它（半行在 ATTACHED 期間可能一直清不掉，看了會讓
+/// session 到不了 READY）。
 /// `Attach` 時呼叫端負責 `state=ATTACHING`、`last_error=None`（本函式已記一次 attempt）；`Probe` 時設 `inflight`
 /// （single-flight）與下次時間。
 pub fn prepare_with_busy(
@@ -175,6 +193,7 @@ pub fn prepare_with_busy(
     q: &mut QuietState,
     inp: &ReprobeInput,
     busy: &mut BusyReprobe,
+    console_in_use: &dyn Fn() -> bool,
     now: Mono,
 ) -> Option<ReprobeAction> {
     if inp.by_id.is_empty() || inp.released || !inp.device_present {
@@ -234,11 +253,13 @@ pub fn prepare_with_busy(
             if !inp.has_bridge || r.inflight {
                 return None;
             }
+            if via_busy && console_in_use() {
+                return None;
+            }
             r.next_reprobe_at = Some(now.saturating_add(backoff(r.attempts)));
             r.inflight = true;
-            if via_busy {
-                busy.used += 1;
-            }
+            busy.planned = via_busy;
+            busy.used += u32::from(via_busy);
             Some(ReprobeAction::Probe)
         }
         "DETACHED" => {

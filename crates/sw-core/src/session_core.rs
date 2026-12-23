@@ -7119,20 +7119,27 @@ impl SessionCore {
             profile: &self.profile,
         };
         let was_failed = self.quiet.failed;
-        // 規劃後沒有真的送出時（下方兩個提早返回），不消耗 log 不停時的重探次數。
-        let busy_before = self.busy_reprobe.clone();
+        // R361-4：log 不停的路徑另要求 console 沒有人在用——human 行或半行在途（與人機仲裁閘門同一個判斷），或 agent 的
+        // interactive lease 未到期。lease 只在這裡查：run 起跑後 `interactive_open` 會拒絕，不會再出現新的 lease。
+        let agent_lease = self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| !lease.is_human() && !lease.expired(now));
+        let rx = &self.deps.rx;
         let action = crate::reprobe::prepare_with_busy(
             &mut self.reprobe,
             &mut self.quiet,
             &input,
             &mut self.busy_reprobe,
+            &|| agent_lease || rx.human_line_snapshot(now).in_flight(),
             now,
         );
         if !was_failed && self.quiet.failed {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
         }
         if probe_busy && action.is_some() {
-            self.busy_reprobe = busy_before;
+            // 規劃後沒有真的送出：不消耗 log 不停時的重探次數（下方最終驗證不通過亦同）。
+            self.busy_reprobe.cancel_planned();
             self.reprobe.inflight = false;
             return Vec::new();
         }
@@ -7210,7 +7217,7 @@ impl SessionCore {
                     self.deps.fence.with(|f| f.reconfirm_pending = false);
                 }
                 if !valid {
-                    self.busy_reprobe = busy_before;
+                    self.busy_reprobe.cancel_planned();
                     self.reprobe.inflight = false;
                     return Vec::new();
                 }
@@ -7244,7 +7251,14 @@ impl SessionCore {
             }
             plan => {
                 self.login_rx_before = Some(self.deps.rx.total_bytes());
-                self.begin_login_probe_guard(epoch, self.generations.fsm_gen);
+                let fsm_gen = self.generations.fsm_gen;
+                self.begin_login_probe_guard(epoch, fsm_gen);
+                if self.busy_reprobe.planned() {
+                    // R361-4：log 不停時的重探在第一個 TX 之前再查一次 human 行與半行。
+                    self.deps
+                        .fence
+                        .with(|f| f.login_yields_to_human_line = Some((epoch, fsm_gen)));
+                }
                 self.login_run = Some(LoginRun {
                     epoch,
                     kind: LoginRunKind::AutoReprobe,
@@ -7292,7 +7306,18 @@ impl SessionCore {
             .take()
             .map(|run| run.waiters)
             .unwrap_or_default();
-        let mut effects = self.auto_reprobe_converge(result, now, probe_failed_after_tx);
+        let mut effects = if result
+            == crate::login_fsm::LoginOutcome::Aborted(crate::login_fsm::LoginAbort::HumanLine)
+        {
+            // R361-4：第一個 TX 之前發現 human 行或半行而取消。零 TX，所以不是一次失敗：狀態、錯誤碼與次數都不變，
+            // 也不排退避；human 行結束後的下一個 tick 照一般條件再規劃。
+            self.reprobe.inflight = false;
+            self.reprobe.next_reprobe_at = None;
+            self.busy_reprobe.cancel_planned();
+            Vec::new()
+        } else {
+            self.auto_reprobe_converge(result, now, probe_failed_after_tx)
+        };
         // 等在 auto run 上的手動 attach／recover：以新世代重新 probe（第一個起 run，其餘加入等待）。
         for (reply, kind) in deferred {
             effects.extend(self.reprobe_existing_bridge(reply, kind, now));

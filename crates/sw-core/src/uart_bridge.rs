@@ -959,6 +959,9 @@ pub struct RxShared {
     secret_echo: Mutex<SecretEchoWindow>,
     /// secret 暫存改變時也喚醒 prompt waiter；RX 視窗不含尚未判定的前綴。
     secret_echo_revision: AtomicU64,
+    /// 測試交錯（issue 361）：log 不停時的重探已開始、第一個 TX 之前的 human 行檢查之前執行一次。
+    #[cfg(feature = "test-fakes")]
+    before_busy_login_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// issue 361：登入等待的命中來源（步驟與規則名稱），由登入執行緒寫入、取走。
     login_matches: Mutex<Vec<LoginMatch>>,
     /// 密碼提示狀態追蹤器；reader 在推給 console 前即更新，不依賴 actor 佇列時序。
@@ -1347,6 +1350,8 @@ impl RxShared {
             after_line_publication_hook: Mutex::new(None),
             secret_echo: Mutex::new(SecretEchoWindow::default()),
             secret_echo_revision: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            before_busy_login_hook: Mutex::new(None),
             login_matches: Mutex::new(Vec::new()),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
             reader_drain: Mutex::new(None),
@@ -7067,6 +7072,13 @@ pub(crate) struct HumanLineSnapshot {
     pub(crate) settled_at: Option<Mono>,
 }
 
+impl HumanLineSnapshot {
+    /// issue 364／264 H2：human 行在途或半行在途任一成立。
+    pub(crate) fn in_flight(&self) -> bool {
+        self.lines > 0 || self.half_line
+    }
+}
+
 /// reader thread 的依賴（Task 10 Produces）。
 pub struct ReaderCtx {
     pub com: String,
@@ -8239,7 +8251,8 @@ impl RxShared {
     }
 
     /// 登入等待的共用迴圈（issue 361）：每次醒來把起點之後的視窗文字，與結束偏移大於 `boundary`、尚未交出過的 RX
-    /// 發布邊界複製出來，放開所有鎖之後才交給 `judge`；`judge` 回 `true` 即命中。先判定、再看期限。
+    /// 發布邊界複製出來，放開所有鎖之後才交給 `judge`；`judge` 回 `true` 即命中。先判定、再看期限；到期時以同一份視窗、
+    /// `expired` 為真再問一次，讓平常延後評估的內容有最後一次機會。
     pub(crate) fn wait_login_window_cancellable(
         &self,
         from: Option<u64>,
@@ -8262,13 +8275,22 @@ impl RxShared {
                 return WaitOutcome::Cancelled;
             }
             let secret_revision = self.secret_echo_revision.load(Ordering::Acquire);
-            let (window, revision) = self.login_window(from.unwrap_or(0), seen);
+            let (mut window, revision) = self.login_window(from.unwrap_or(0), seen);
             seen = window.publications.last().copied().unwrap_or(seen);
             if judge(&window) {
                 return WaitOutcome::Matched;
             }
+            if cancel.is_triggered() {
+                // 評估途中取消時沒有看完所有發布邊界，不能當成逾時。
+                return WaitOutcome::Cancelled;
+            }
             if clock.mono_ns() >= deadline {
-                return WaitOutcome::TimedOut;
+                window.expired = true;
+                return if judge(&window) {
+                    WaitOutcome::Matched
+                } else {
+                    WaitOutcome::TimedOut
+                };
             }
             while wake_rx.try_recv().is_ok() {}
             let changed = self
@@ -8301,12 +8323,44 @@ impl RxShared {
             LoginWindow {
                 text: window.text_from(from).to_string(),
                 base: from.max(window.trimmed),
+                end: ends.back().copied().unwrap_or(window.trimmed),
+                expired: false,
                 publications: ends.iter().skip(unseen).copied().collect(),
                 publications_lost: window.login_publications_lost_to > seen,
                 human: human_tx_state(&human, window.watermark.0),
             },
             window.revision,
         )
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_before_busy_login_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.before_busy_login_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn run_before_busy_login_hook_for_test(&self) {
+        let hook = self
+            .before_busy_login_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// 測試用：開啟一條在途 human 行（已送出行終止符、邊界之後還沒有 prompt），等同真實 writer 接受 Enter 之後的狀態。
+    #[cfg(feature = "test-fakes")]
+    pub fn open_human_line_for_test(self: &Arc<Self>, clock: &dyn Clock) {
+        self.record_human_tx_for_test(b"\r", clock);
+        let mut human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        human.human_line_boundary = human.human_tx_epoch.map(|epoch| (epoch, human.last_human_tx_rx_offset));
+        human.human_lines = 1;
     }
 
     /// 記下一個登入等待的結果（issue 361，OD-121 D7 b）；只有步驟與規則名稱。

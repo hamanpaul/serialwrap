@@ -252,7 +252,136 @@ fn i361_op3_after_password_newline_log_split_ready() {
 
 #[test]
 fn i361_custom_login_prompt_same_line_log_split_matches() {
-    // R361-0：login 等待的邊界是「等待開始時」的位置（t=2.0，初次 probe 逾時之後），兩次 append 都在其後。
+    // 正常時序：login 提示在初次 probe 的等待期間（送 `\n` 後 20 ms）就出現，同一行接著 log。probe 等滿 2 s 才輪到
+    // login 步，它的邊界要沿用 probe 的本步邊界，否則提示早已在邊界之前。
+    let mut sp = custom();
+    sp.template.login_regex = r"(?m)^test-host login:[ \t]*$".into();
+    let rig = LoginRig::new()
+        .rx_after(0.02, "\r\ntest-host login: ")
+        .rx_after(0.02, &format!("{LOG}\r\n"))
+        .rx_after(1.0, &format!("{LOG}\r\n"))
+        .on_eq("root", "root\r\nPassword: ")
+        .on_secret("\r\nroot@t:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@t:~# "))
+        .build();
+    assert_eq!(login(&rig, &sp), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_W);
+    assert_eq!(rig.virtual_elapsed_s(), 2.0, "probe 逾時後立即送出帳號");
+}
+
+#[test]
+fn i361_op3_login_prompt_during_probe_newline_log_matches() {
+    // 提示在 probe 期間出現，log 先換行。
+    let rig = LoginRig::new()
+        .rx_after(0.02, "\r\n(none) login: ")
+        .rx_after(0.02, &format!("\r\n{LOG}\r\n"))
+        .on_eq("root", "root\r\nPassword: ")
+        .on_secret("\r\nroot@opi:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@opi:~# "))
+        .build();
+    assert_eq!(login(&rig, &op3()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_W);
+}
+
+/// 空行 probe 的回應在 TX 返回之前分批到達，板子其實已在 shell；prompt 後同行接 log，probe 比不到。
+fn logged_in_banner(first: &str) -> LoginRig {
+    LoginRig::new()
+        .on_eq_chunks(
+            "",
+            &[first, "Mon Dec 21 12:00:00\r\nroot@opi:~# LOG\r\n"],
+        )
+        .build()
+}
+
+#[test]
+fn i361_login_record_line_is_not_login_prompt() {
+    // `Last login: ` 剛好切在發布邊界：是已登入的紀錄，不得把帳號送進 shell。
+    for first in [
+        "\r\nLast login: ",
+        "\r\nLast failed login: ",
+        "\r\nLast unsuccessful login: ",
+        "\r\n3 failed login: ",
+        "\r\nLAST LOGIN: ",
+    ] {
+        for (name, sp) in [("op3", op3()), ("brcm", brcm())] {
+            let rig = logged_in_banner(first);
+            assert_eq!(login(&rig, &sp), failed("LOGIN_PROMPT_TIMEOUT"), "{name} {first:?}");
+            assert_eq!(tx(&rig), ["\n"], "{name} {first:?}：零帳號 TX");
+        }
+    }
+}
+
+#[test]
+fn i361_getty_hostname_login_prompt_still_matches() {
+    // 真正的 getty 提示；主機名稱含 last、failed 但不是獨立單字時照樣成功。
+    for host in ["(none)", "opi", "last01", "last-node", "failed_over", "blast"] {
+        let rig = LoginRig::new()
+            .on_eq_chunks("", &[&format!("\r\n{host} login: "), &format!("{LOG}\r\n")])
+            .on_eq("root", "root\r\nPassword: ")
+            .on_secret("\r\nroot@opi:~# ")
+            .on_prefix("echo __READY__", &ready_rx("root@opi:~# "))
+            .build();
+        assert_eq!(login(&rig, &op3()), LoginOutcome::Ready, "{host}");
+        assert_eq!(tx(&rig), T_W, "{host}");
+    }
+}
+
+#[test]
+fn i361_login_boundary_ignored_when_shell_prompt_follows() {
+    // login 樣式之後已出現 shell prompt（自成一次發布）：板子在 shell，不採用較早的 login 邊界。
+    let rig = LoginRig::new()
+        .rx_after(2.5, "\r\nwelcome, console login: ")
+        .rx_after(2.5, "ok\r\nroot@opi:~# ")
+        .rx_after(2.5, "LOG\r\n")
+        .build();
+    assert_eq!(login(&rig, &op3()), failed("LOGIN_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), ["\n"]);
+}
+
+#[test]
+fn i361_password_boundary_ignored_when_shell_prompt_follows() {
+    // 帳號 TX 之後的 `Password: ` 樣式後面已出現 shell prompt：不得把密碼送進 shell。
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nlogin: ")
+        .on_eq_chunks(
+            "root",
+            &["root\r\nPassword: ", "not required\r\nroot@opi:~# ", "LOG\r\n"],
+        )
+        .on_prefix("echo __READY__", &ready_rx("root@opi:~# "))
+        .build();
+    // 等滿 password 之後，user_prompt 步以發布邊界認出 prompt。
+    assert_eq!(login(&rig, &op3()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), ["\n", "root\n", READY_TX]);
+}
+
+#[test]
+fn i361_password_prompt_right_after_user_echo_and_log_matches() {
+    // 帳號回顯、password 提示、同行 log 三次發布都在帳號 TX 返回之前完成。
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nlogin: ")
+        .on_eq_chunks("root", &["root\r\n", "Password: ", &format!("{LOG}\r\n")])
+        .on_secret("\r\nroot@t:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@t:~# "))
+        .build();
+    assert_eq!(login(&rig, &custom()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_W);
+}
+
+#[test]
+fn i361_password_step_ignores_prompt_before_user_tx() {
+    // 帳號 TX 之前就有的 `Password: ` 狀態不得滿足 password 步。
+    let rig = LoginRig::new()
+        .rx_after(0.02, "\r\nPassword: ")
+        .rx_after(0.02, &format!("{LOG}\r\nlogin: "))
+        .on_eq("root", "root\r\n")
+        .build();
+    assert_eq!(login(&rig, &custom()), failed("PRPL_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), ["\n", "root\n"]);
+}
+
+#[test]
+fn i361_custom_login_prompt_after_probe_timeout_split_matches() {
+    // 提示在初次 probe 逾時之後才出現（t=2.5 s）。
     let mut sp = custom();
     sp.template.login_regex = r"(?m)^test-host login:[ \t]*$".into();
     let rig = LoginRig::new()
@@ -289,6 +418,19 @@ fn i361_boundary_ignores_old_prompt_at_tx_time() {
         .build();
     assert_eq!(probe(&rig, &op3()), not_ready("READY_PROMPT_TIMEOUT"));
     assert_eq!(tx(&rig), T_P);
+}
+
+#[test]
+fn i361_ready_prompt_ignores_boundary_before_nonce() {
+    // brcm probe 路徑：post_login 等待先被舊的 `CM> ` 滿足，READY probe 送出後才收到 `sh` 的回應。`# ` 自成一次發布，
+    // 但那時 nonce 還沒出現，shell 還沒處理 READY probe；之後沒有新 prompt。
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nCM> ")
+        .rx_after(0.5, "sh\r\n# ")
+        .rx_after(0.5, "echo __READY__deadbeef")
+        .build();
+    assert_eq!(probe(&rig, &brcm()), not_ready("READY_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), T_PB);
 }
 
 #[test]
@@ -434,6 +576,63 @@ fn i361_op3_ready_newline_log_same_chunk_ready() {
         .build();
     assert_eq!(login(&rig, &op3()), LoginOutcome::Ready);
     assert_eq!(tx(&rig), T_W);
+}
+
+/// `root@opi:/` 加 260 個 `a`：prompt 結尾在第 272 個字元。
+fn long_path() -> String {
+    format!("root@opi:/{}", "a".repeat(260))
+}
+
+#[test]
+fn i361_op3_ready_long_prompt_same_line_log_ready() {
+    let prompt = format!("{}# ", long_path());
+    let rig = LoginRig::new()
+        .on_eq("", &format!("\r\n{prompt}"))
+        .on_prefix("echo __READY__", &ready_rx(&format!("{prompt}{LOG}\r\n")))
+        .build();
+    assert_eq!(probe(&rig, &op3()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_P);
+}
+
+#[test]
+fn i361_custom_lookaround_prompt_same_line_log_ready() {
+    // 自訂 prompt_regex 含環視：單獨比對 prompt 成立，整行（後面有 LOG）則不成立。
+    let mut sp = op3();
+    sp.template.prompt_regex = r"(?m)^root@opi:~# (?!.)$".into();
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nroot@opi:~# ")
+        .on_prefix("echo __READY__", &ready_rx("root@opi:~# LOG\r\n"))
+        .build();
+    assert_eq!(probe(&rig, &sp), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_P);
+}
+
+#[test]
+fn i361_shipped_profiles_use_bounded_ready_prefix_match() {
+    // 出貨範本的 prompt_regex 與 bootloader_prompts 都要走「每行固定次數 regex」的路徑。`others-template`（`.*`）是
+    // passthrough，不登入。
+    for name in ["prpl-template", "op3-template", "brcm-template", "smart4R-profile", "uboot-template"] {
+        let t = session_profile_for(name).template;
+        assert!(
+            sw_core::login_wait::ready_prefix_is_linear_for_test(&t.prompt_regex, &t.bootloader_prompts),
+            "{name}"
+        );
+    }
+    assert!(!sw_core::login_wait::ready_prefix_is_linear_for_test(r"^# (?!.)$", &[]));
+}
+
+#[test]
+fn i361_op3_ready_long_line_without_prompt_not_ready() {
+    // 同樣長度、結尾不是 prompt。
+    let rig = LoginRig::new()
+        .on_eq("", &format!("\r\n{}# ", long_path()))
+        .on_prefix(
+            "echo __READY__",
+            &ready_rx(&format!("{}: {LOG}\r\n", long_path())),
+        )
+        .build();
+    assert_eq!(probe(&rig, &op3()), not_ready("READY_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), T_P);
 }
 
 #[test]
@@ -637,4 +836,42 @@ fn i361_console_unlock_flow_is_not_covered() {
     assert_eq!(got, failed("READY_PROMPT_TIMEOUT"));
     assert_eq!(tx(&rig), [READY_TX]);
     assert_no_361_rule(&rig);
+}
+
+// ---------------------------------------------------------------------------
+// R361-4：log 不停時的重探在第一個 TX 之前再查一次 human 行與半行
+// ---------------------------------------------------------------------------
+
+#[test]
+fn i361_busy_login_yields_to_human_line_with_zero_tx() {
+    let run = |rig: &LoginRig| {
+        run_login_plan_unless_human_line(
+            &rig.io(),
+            &custom(),
+            &LoginPlan::Probe,
+            &FakeEnv::default(),
+        )
+    };
+    let rig = || {
+        LoginRig::new()
+            .on_eq("", "\r\nroot@t:~# ")
+            .on_prefix("echo __READY__", &ready_rx("root@t:~# "))
+            .build()
+    };
+    let half_line = rig();
+    half_line
+        .rx
+        .record_human_tx_for_test(b"echo unfinished", &*half_line.clock);
+    assert_eq!(run(&half_line), Some(LoginOutcome::Aborted(LoginAbort::HumanLine)));
+    assert_eq!(half_line.tx_attempts(), 0, "半行在途：零 TX");
+
+    let line = rig();
+    line.rx.open_human_line_for_test(&*line.clock);
+    assert_eq!(run(&line), Some(LoginOutcome::Aborted(LoginAbort::HumanLine)));
+    assert_eq!(line.tx_attempts(), 0, "human 行在途：零 TX");
+
+    // 沒有 human 行時與一般登入相同。
+    let clear = rig();
+    assert_eq!(run(&clear), Some(LoginOutcome::Ready));
+    assert_eq!(tx(&clear), T_P);
 }

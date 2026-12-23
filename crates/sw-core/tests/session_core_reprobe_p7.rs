@@ -9,7 +9,7 @@ mod support;
 use std::time::Duration;
 
 use support::*;
-use sw_core::login_fsm::LoginOutcome;
+use sw_core::login_fsm::{LoginAbort, LoginOutcome};
 use sw_core::mailbox::ControlEvent;
 use sw_core::session_core::{Effect, SessionRequest, SessionState};
 use sw_pal::traits::Clock;
@@ -955,4 +955,158 @@ fn i361_core_busy_rx_probe_skipped_while_manual_attach_does_not_consume_n_busy()
         let run = i361_next_busy_probe(&mut h, &format!("手動 probe 失敗後第 {k} 次"));
         i361_finish(&mut h, run, LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()));
     }
+}
+
+/// 半行／在途 human 行期間 log 不停：零 StartLogin，計數不變。
+fn i361_assert_no_busy_probe(h: &mut CoreHarness, d: Duration, what: &str) {
+    let before = h.public();
+    let fx = i361_advance_with_log(h, d);
+    assert_eq!(i361_login_count(&fx), 0, "{what}：不得重探");
+    let after = h.public();
+    for key in ["state", "last_error", "reprobe_attempts", "next_reprobe_at", "reprobe_exhausted"] {
+        assert_eq!(after[key], before[key], "{what}：{key} 不得變動");
+    }
+}
+
+#[test]
+fn i361_core_busy_rx_waits_for_half_line_after_human_active_window() {
+    // human 打了 `echo unfinished` 沒按 Enter，停手超過 60 s（human_active 已過）：半行仍在途，重探等於替人按 Enter。
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    h.attach_pty_console("c1", true);
+    h.input("c1", b"echo unfinished");
+    let clock = h.clock.clone();
+    h.rx.record_human_tx_for_test(b"echo unfinished", &*clock);
+    i361_assert_no_busy_probe(&mut h, Duration::from_secs(120), "半行在途");
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(0));
+
+    // 半行結束：T_busy 早已計滿，下一個 tick 就重探；N_busy 沒有被消耗（仍可連續 3 次）。
+    h.rx.record_human_tx_for_test(b"\x15", &*clock);
+    let fx = i361_advance_with_log(&mut h, I361_STEP);
+    assert_eq!(i361_login_count(&fx), 1, "半行清掉後照一般條件重探");
+    let run = start_login(&fx).unwrap();
+    i361_finish(&mut h, run, LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()));
+    for k in 2..=3 {
+        let run = i361_next_busy_probe(&mut h, &format!("第 {k} 次"));
+        i361_finish(&mut h, run, LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()));
+    }
+}
+
+#[test]
+fn i361_core_busy_rx_waits_for_human_line_in_flight() {
+    // 已按 Enter、還沒看到 prompt：human 行在途。
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    let clock = h.clock.clone();
+    h.rx.open_human_line_for_test(&*clock);
+    assert!(!h.rx.human_tx_state().raw_line_open, "前置：不是半行");
+    i361_assert_no_busy_probe(&mut h, Duration::from_secs(90), "human 行在途");
+    h.rx.zero_human_lines_for_test();
+    let fx = i361_advance_with_log(&mut h, I361_STEP);
+    assert_eq!(i361_login_count(&fx), 1, "human 行結束後照一般條件重探");
+}
+
+#[test]
+fn i361_core_busy_rx_cancelled_by_human_line_consumes_nothing() {
+    // 規劃之後、第一個 TX 之前才出現 human 行：登入執行緒取消（零 TX），不計次、不重新計滿 T_busy。
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    let run = i361_next_busy_probe(&mut h, "第 1 次");
+    let clock = h.clock.clone();
+    h.rx.record_human_tx_for_test(b"x", &*clock);
+    i361_finish(&mut h, run, LoginOutcome::Aborted(LoginAbort::HumanLine));
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("ATTACHED"));
+    assert_eq!(p["last_error"], PyValue::from("READY_PROMPT_TIMEOUT"), "錯誤碼不變");
+    assert_eq!(p["reprobe_attempts"], PyValue::from(0), "不消耗總預算");
+    assert_eq!(p["next_reprobe_at"], PyValue::Null, "不排退避");
+    i361_assert_no_busy_probe(&mut h, Duration::from_secs(40), "半行在途");
+
+    h.rx.record_human_tx_for_test(b"\x15", &*clock);
+    let fx = i361_advance_with_log(&mut h, I361_STEP);
+    assert_eq!(i361_login_count(&fx), 1, "不必重新計滿 T_busy");
+    i361_finish(
+        &mut h,
+        start_login(&fx).unwrap(),
+        LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()),
+    );
+    for k in 2..=3 {
+        let run = i361_next_busy_probe(&mut h, &format!("取消的那次不算，第 {k} 次"));
+        i361_finish(&mut h, run, LoginOutcome::Failed("READY_PROMPT_TIMEOUT".into()));
+    }
+}
+
+#[test]
+fn i361_core_idle_rx_reprobe_ignores_half_line_as_before() {
+    // 守門：RX 靜默滿 3 s 的既有重探不看半行（human_active 過後），行為不變。
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    let clock = h.clock.clone();
+    h.rx.record_human_tx_for_test(b"echo unfinished", &*clock);
+    assert!(h.rx.human_tx_state().raw_line_open);
+    let fx = advance_collect(&mut h, 3);
+    assert_eq!(i361_login_count(&fx), 1);
+}
+
+#[test]
+fn i361_core_busy_rx_waits_for_half_line_after_console_left() {
+    // 打了半行就關掉 minicom：peer 不在線，human_active 立即不成立，半行仍留在板子上。
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("READY_PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    h.attach_pty_console("c1", true);
+    h.input("c1", b"echo unfinished");
+    let clock = h.clock.clone();
+    h.rx.record_human_tx_for_test(b"echo unfinished", &*clock);
+    h.disconnect("c1");
+    i361_assert_no_busy_probe(&mut h, Duration::from_secs(45), "console 已離線、半行仍在");
+    assert!(h.rx.human_tx_state().raw_line_open);
+}
+
+const I361_LOGIN_PROFILE: &str = "profiles:\n  r:\n    platform: prpl\n    prompt_regex: '(?m)^root@prplOS:.*# '\n    login_regex: '(?mi)^login:\\s*$'\n    password_regex: '(?mi)^password:\\s*$'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: r, act_no: 1, alias: r+1, device_by_id: /s/by-id/usb-A}\n";
+
+fn i361_open_agent_lease(h: &mut CoreHarness) {
+    let now = h.clock.mono_ns();
+    let epoch = h.epoch();
+    h.rx.append(b"\r\nlogin: ", now, epoch, 9_999);
+    h.rx(b"\r\nlogin: ");
+    let opened = h
+        .rpc(SessionRequest::InteractiveOpen {
+            owner: "agent:a".into(),
+            timeout_s: 40.0,
+            command: String::new(),
+            allow_attached: true,
+        })
+        .expect("interactive_open");
+    assert_eq!(opened["ok"], PyValue::Bool(true), "{opened:?}");
+}
+
+#[test]
+fn i361_core_busy_rx_waits_for_agent_interactive_lease() {
+    // agent 以 ATTACHED 救援 lease 手動登入中：log 不停的重探不得插進來送 TX。lease 到期後照一般條件重探。
+    let mut h = CoreHarness::new(I361_LOGIN_PROFILE);
+    h.to_attached(Some("LOGIN_PROMPT_TIMEOUT"));
+    i361_open_agent_lease(&mut h);
+    i361_assert_no_busy_probe(&mut h, Duration::from_secs(39), "agent lease 有效");
+    let fx = i361_advance_with_log(&mut h, Duration::from_secs(2));
+    assert_eq!(i361_login_count(&fx), 1, "lease 到期後重探");
+    i361_finish(
+        &mut h,
+        start_login(&fx).unwrap(),
+        LoginOutcome::Failed("LOGIN_PROMPT_TIMEOUT".into()),
+    );
+    assert_eq!(h.public()["reprobe_attempts"], PyValue::from(1), "只計實際送出的一次");
+}
+
+#[test]
+fn i361_core_idle_rx_reprobe_ignores_agent_lease_as_before() {
+    // 守門：RX 靜默的既有重探不看 agent lease，行為不變。
+    let mut h = CoreHarness::new(I361_LOGIN_PROFILE);
+    h.to_attached(Some("LOGIN_PROMPT_TIMEOUT"));
+    i361_open_agent_lease(&mut h);
+    assert_eq!(i361_login_count(&advance_collect(&mut h, 3)), 1);
 }

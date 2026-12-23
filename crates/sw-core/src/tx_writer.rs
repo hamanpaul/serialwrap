@@ -201,6 +201,9 @@ pub struct FenceState {
     pub shutdown_freeze_pending: bool,
     /// BC-20：目前登入／readiness probe 的身分；與 bridge epoch、FSM 世代綁定。
     pub login_probe_guard: Option<(u64, u64)>,
+    /// issue 361（R361-4）：log 不停時的重探所屬的 `(epoch, fsm_gen)`；這個 run 在第一個 TX 之前要再查一次 human 行與
+    /// 半行。不影響 `admit`。
+    pub login_yields_to_human_line: Option<(u64, u64)>,
 }
 
 /// P8 Task 14：[`Fence::freeze_for_handoff`] 的結果。
@@ -651,6 +654,7 @@ impl Fence {
                 transfer_line: None,
                 shutdown_freeze_pending: false,
                 login_probe_guard: None,
+                login_yields_to_human_line: None,
             }),
             AtomicBool::new(false),
             AtomicBool::new(false),

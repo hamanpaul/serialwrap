@@ -10,7 +10,7 @@
 //! 都不得當成 prompt。所有 regex 都在 [`LoginWindow`] 的副本上執行，不持有 RX 視窗鎖。
 
 use sw_proto::pycompat::clean_text;
-use sw_proto::pyre::{compile, PyFlags, PyMatch, PyRegex};
+use sw_proto::pyre::{compile, compile_open_ended, PyFlags, PyMatch, PyRegex};
 
 use crate::reprobe::UBOOT_FALLBACK_PROMPTS;
 use crate::uart_bridge::{prompt_full_literal_matches, HumanTxState, RxShared};
@@ -71,6 +71,10 @@ pub(crate) struct LoginWindow {
     pub text: String,
     /// `text` 第一個字元的絕對偏移（視窗修剪過時大於等待起點）。
     pub base: u64,
+    /// `text` 結尾的絕對偏移。
+    pub end: u64,
+    /// 期限已到，這是最後一次判定。
+    pub expired: bool,
     /// 等待者尚未看過的 RX 發布結束偏移，由舊到新。
     pub publications: Vec<u64>,
     /// 有尚未看過的發布邊界已因紀錄上限被淘汰。
@@ -115,112 +119,127 @@ pub(crate) fn window_matches(re: &PyRegex, text: &str) -> bool {
 
 /// 一個狀態最多略過幾處被排除的命中；超過時視為不命中。
 const EXCLUDED_MATCHES_MAX: usize = 32;
-/// R361-2：prompt 前綴最多試幾個字元。
-const PROMPT_PREFIX_MAX: usize = 256;
+
+/// READY 的 prompt 步所需的脈絡。
+#[derive(Clone, Copy)]
+pub(crate) struct ReadyStep<'a> {
+    pub nonce: &'a str,
+    /// 使用預設 ready probe（`echo __READY__${nonce}`）；R361-2 只用於它。
+    pub default_probe: bool,
+}
+
+/// 這個等待在等什麼。
+#[derive(Clone, Copy)]
+pub(crate) enum StepKind<'a> {
+    /// prompt。
+    Prompt,
+    /// login 提示；命中後會送出帳號。
+    Login,
+    /// password 提示；命中後會送出密碼。
+    Password,
+    /// READY 的 prompt。
+    Ready(ReadyStep<'a>),
+}
 
 /// 一個登入等待的判定。
 pub(crate) struct PromptJudge<'a> {
     re: &'a PyRegex,
     step: LoginStep<'a>,
     bootloader: Vec<PyRegex>,
-    /// READY 步且為預設 ready probe 時的 nonce（R361-2）。
-    ready_nonce: Option<&'a str>,
+    /// READY 步的 nonce：它出現之後的發布邊界才評估。
+    nonce: Option<&'a str>,
+    anchor: Option<ReadyAnchor<'a>>,
+    /// login 步：已登入紀錄（`Last login: `）不是登入提示。
+    skip_login_records: bool,
+    /// login 與 password 步的 prompt_regex：發布邊界之後已出現 shell prompt 就不採用，以免把帳密送進 shell。
+    shell_prompt: Option<&'a PyRegex>,
 }
 
 impl<'a> PromptJudge<'a> {
+    /// `re` 為 `pattern` 編譯的結果；`shell_prompt` 為 prompt_regex，只有 login 與 password 步會用。
     pub(crate) fn new(
+        pattern: &str,
         re: &'a PyRegex,
         step: LoginStep<'a>,
         bootloader_prompts: &[String],
+        kind: StepKind<'a>,
+        shell_prompt: &'a PyRegex,
     ) -> PromptJudge<'a> {
-        let compiled = |p: &str| compile(p, PyFlags(0)).ok();
-        let bootloader = if bootloader_prompts.is_empty() {
-            UBOOT_FALLBACK_PROMPTS.iter().filter_map(|p| compiled(p)).collect()
+        let ready = match kind {
+            StepKind::Ready(ready) => Some(ready),
+            _ => None,
+        };
+        let prompts: Vec<&str> = if bootloader_prompts.is_empty() {
+            UBOOT_FALLBACK_PROMPTS.to_vec()
         } else {
-            bootloader_prompts.iter().filter_map(|p| compiled(p)).collect()
+            bootloader_prompts.iter().map(String::as_str).collect()
         };
         PromptJudge {
             re,
             step,
-            bootloader,
-            ready_nonce: None,
+            bootloader: prompts
+                .iter()
+                .filter_map(|p| compile(p, PyFlags(0)).ok())
+                .collect(),
+            nonce: ready.map(|r| r.nonce),
+            anchor: ready
+                .filter(|r| r.default_probe)
+                .map(|r| ReadyAnchor::new(pattern, re, step.boundary, r.nonce, &prompts)),
+            skip_login_records: matches!(kind, StepKind::Login),
+            shell_prompt: matches!(kind, StepKind::Login | StepKind::Password).then_some(shell_prompt),
         }
     }
 
-    pub(crate) fn with_ready_nonce(self, ready_nonce: Option<&'a str>) -> PromptJudge<'a> {
-        PromptJudge { ready_nonce, ..self }
-    }
-
-    /// 依序比目前視窗、發布邊界與 nonce 輸出行之後的前綴；回傳命中的規則。
-    pub(crate) fn judge(&self, w: &LoginWindow) -> Option<LoginMatchRule> {
-        if window_matches(self.re, &w.text) {
-            return Some(LoginMatchRule::Window);
+    /// 依序比目前視窗、發布邊界與 nonce 輸出行之後的前綴；回傳命中的規則。`cancelled` 成立時提早結束，回傳 `None`。
+    pub(crate) fn judge(
+        &mut self,
+        w: &LoginWindow,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<LoginMatchRule> {
+        if !w.expired {
+            if window_matches(self.re, &w.text) {
+                return Some(LoginMatchRule::Window);
+            }
+            if self.boundary_matches(w, cancelled) {
+                return Some(LoginMatchRule::Boundary);
+            }
         }
-        if self.boundary_matches(w) {
-            return Some(LoginMatchRule::Boundary);
-        }
-        if self.after_nonce_matches(w) {
-            return Some(LoginMatchRule::AfterNonce);
-        }
-        None
-    }
-
-    /// R361-2：本步邊界之後有一個完整行恰好等於 `__READY__<nonce>`（命令真的執行過；回顯行前面一定帶 `echo `），
-    /// 且緊接的下一行以 prompt 開頭。本步期間有 human TX 時不適用。
-    fn after_nonce_matches(&self, w: &LoginWindow) -> bool {
-        let Some(nonce) = self.ready_nonce else {
-            return false;
-        };
         if self.step.human_tx_since_start(w) {
-            return false;
+            return None;
         }
-        let mut text = &w.text[CharCursor::new(w).byte_at(self.step.boundary)..];
-        if w.base > self.step.boundary {
-            // 視窗已修剪到本步邊界之後：第一行不完整，可能是被切掉 `echo ` 的回顯行。
-            text = text.split_once('\n').map_or("", |(_, rest)| rest);
-        }
-        let marker = format!("__READY__{nonce}\n");
-        let cleaned = clean_text(text);
-        let mut lines = cleaned.split_inclusive('\n').peekable();
-        while let Some(line) = lines.next() {
-            if line == marker
-                && lines
-                    .peek()
-                    .is_some_and(|next| self.starts_with_prompt(next.trim_end_matches('\n'), nonce))
-            {
-                return true;
-            }
-        }
-        false
+        self.anchor
+            .as_mut()
+            .is_some_and(|anchor| anchor.feed(w, cancelled))
+            .then_some(LoginMatchRule::AfterNonce)
     }
 
-    /// 行首有一段前綴，單獨比對時從頭到尾都符合 prompt。任一前綴命中 bootloader prompt 就整行不採用：寬鬆的
-    /// prompt_regex 也接受少了尾端空白的 `=>`，只看命中的那一段會漏掉 U-Boot 的 `=> `。
-    fn starts_with_prompt(&self, line: &str, nonce: &str) -> bool {
-        if line.contains(nonce) {
-            return false;
-        }
-        let mut found = false;
-        for (at, ch) in line.char_indices().take(PROMPT_PREFIX_MAX) {
-            let prefix = &line[..at + ch.len_utf8()];
-            if self.bootloader.iter().any(|re| re.search(prefix).is_some()) {
-                return false;
-            }
-            found = found || prompt_full_literal_matches(prefix, self.re);
-        }
-        found
-    }
-
-    /// R361-1：逐一評估尚未看過的發布邊界。
-    fn boundary_matches(&self, w: &LoginWindow) -> bool {
+    /// R361-1：逐一評估尚未看過的發布邊界；每個邊界都要重看整段視窗，所以每評估一個就查一次取消。
+    fn boundary_matches(&self, w: &LoginWindow, cancelled: &dyn Fn() -> bool) -> bool {
         let mut cursor = CharCursor::new(w);
+        let step_start = cursor.byte_at(self.step.boundary);
         let Some(fresh) = self.fresh_start(w, &mut cursor) else {
             return false;
         };
-        for end in &w.publications {
+        // READY 步：nonce 出現之前的狀態不評估。等待者那時還在等 nonce，看到的 prompt 早於 READY probe 的執行。
+        let nonce_end = self.nonce.map(|nonce| {
+            w.text[step_start..]
+                .find(nonce)
+                .map(|at| step_start + at + nonce.len())
+        });
+        let nonce_seen = |end: usize| match (self.nonce, nonce_end) {
+            (Some(_), Some(Some(seen))) => end >= seen,
+            // 原文找不到（中間夾了控制序列）：nonce 等待是以清理後的文字命中的，改逐一比清理後的文字。
+            (Some(nonce), _) => clean_text(&w.text[step_start..end]).contains(nonce),
+            (None, _) => true,
+        };
+        let mut shell_prompt_end = 0;
+        for (index, end) in w.publications.iter().enumerate() {
+            if cancelled() {
+                return false;
+            }
             let end = cursor.byte_at(*end);
             // 等於整個視窗的狀態就是目前視窗，已由 BC-26 的比對判過。
-            if end <= fresh || end == w.text.len() {
+            if end <= fresh || end == w.text.len() || !nonce_seen(end) {
                 continue;
             }
             let state = &w.text[..end];
@@ -228,7 +247,48 @@ impl<'a> PromptJudge<'a> {
             // 把後半行當成一整行。
             if self.fresh_state_matches(&state[fresh..])
                 && (fresh == 0 || window_matches(self.re, state))
+                && !self.shell_prompt_after(
+                    w,
+                    end,
+                    &w.publications[index + 1..],
+                    cursor.clone(),
+                    &mut shell_prompt_end,
+                    cancelled,
+                )
             {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `end` 之後的內容，在之後任一發布邊界或目前視窗已出現符合 prompt_regex 的行：板子在 shell，較早的 login／password
+    /// 提示不算數。`found` 記下上次找到的位置，連續否決很多邊界時不必每次重找。
+    fn shell_prompt_after(
+        &self,
+        w: &LoginWindow,
+        end: usize,
+        later: &[u64],
+        mut cursor: CharCursor<'_>,
+        found: &mut usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        let Some(prompt) = self.shell_prompt else {
+            return false;
+        };
+        let prompt_in =
+            |state_end: usize| state_end > end && window_matches(prompt, &w.text[end..state_end]);
+        if prompt_in(*found) || prompt_in(w.text.len()) {
+            return true;
+        }
+        for state_end in later {
+            if cancelled() {
+                // 寧可不採用；等待會回 `Cancelled`。
+                return true;
+            }
+            let state_end = cursor.byte_at(*state_end);
+            if prompt_in(state_end) {
+                *found = state_end;
                 return true;
             }
         }
@@ -270,11 +330,230 @@ impl<'a> PromptJudge<'a> {
     fn excluded(&self, line: &str) -> bool {
         let line = clean_text(line);
         has_tx_echo(&line, self.step.payload)
+            || (self.skip_login_records && is_login_record(&line))
             || self.bootloader.iter().any(|re| re.search(&line).is_some())
     }
 }
 
+/// R361-2：本步邊界之後有一個完整行恰好等於 `__READY__<nonce>`（命令真的執行過；回顯行前面一定帶 `echo `），且緊接的
+/// 下一行以 prompt 開頭。
+///
+/// 逐段讀入：每個字元只讀一次。緊接的那一行收到換行時評估一次；還沒收完時，長度比上次多八分之一才再評估，等待到期時
+/// 再補一次。prompt 剛好停在發布結尾的情況由發布邊界即時命中，不靠這裡。成本不隨發布次數平方成長：
+/// - prompt_regex 與 bootloader prompt 都能去掉結尾錨點時（出貨範本全部如此）走 [`OpenForms`]，每次評估只做固定次數的
+///   regex；一行長到 n 個位元組，最多評估約 `8 + log(n)/log(9/8)` 次，累計評估長度與 n 成正比。
+/// - 其餘（含環視等構造的自訂 regex）逐一試前綴，每個前綴在一行裡只試一次，且只看前 [`EACH_PREFIX_MAX`] 個字元。
+struct ReadyAnchor<'a> {
+    nonce: &'a str,
+    marker: String,
+    prompt: &'a PyRegex,
+    bootloader: Vec<PyRegex>,
+    open: Option<OpenForms>,
+    /// 已讀到的絕對偏移。
+    consumed: u64,
+    /// 目前這一行已讀到的原文。
+    line: String,
+    /// 這一行的開頭已被視窗修剪掉，不評估。
+    truncated: bool,
+    /// 上一行就是 nonce 輸出行。
+    anchored: bool,
+    /// 未收完的行要長到這個長度才再評估。
+    next_len: usize,
+    evaluated_len: usize,
+    /// 逐一試前綴時，這一行已試過的部分與每行上限（[`EACH_PREFIX_MAX`]；測試會縮小）。
+    tried: TriedPrefixes,
+    each_prefix_max: usize,
+    #[cfg(test)]
+    evaluations: Vec<usize>,
+}
+
+/// 逐一試前綴時，每行最多看幾個字元。
+const EACH_PREFIX_MAX: usize = 4096;
+
+#[derive(Default)]
+struct TriedPrefixes {
+    text: String,
+    chars: usize,
+    /// 已有前綴從頭到尾符合 prompt。
+    prompt: bool,
+    /// 已有前綴命中 bootloader prompt，整行不採用。
+    bootloader: bool,
+}
+
+/// prompt_regex 與 bootloader prompt 去掉結尾錨點的版本（見 `compile_open_ended`）。
+struct OpenForms {
+    prompt: PyRegex,
+    bootloader: Vec<PyRegex>,
+}
+
+impl OpenForms {
+    /// 任何一個不能證明等價就回 `None`。
+    fn new(pattern: &str, bootloader_prompts: &[&str]) -> Option<OpenForms> {
+        let open = |p: &str| compile_open_ended(p, PyFlags(0)).ok().flatten();
+        Some(OpenForms {
+            prompt: open(pattern)?,
+            bootloader: bootloader_prompts
+                .iter()
+                .filter(|p| compile(p, PyFlags(0)).is_ok())
+                .map(|p| open(p))
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    fn line_starts_with_prompt(&self, line: &str, prompt: &PyRegex) -> bool {
+        if self.bootloader.iter().any(|re| re.search(line).is_some()) {
+            return false;
+        }
+        // 前面補一個換行再比一次：與 `prompt_full_literal_matches` 相同，regex 可能以換行開頭。
+        let with_newline = format!("\n{line}");
+        for (hay, lead) in [(line, 0), (with_newline.as_str(), 1)] {
+            let Some(found) = self.prompt.search(hay) else {
+                continue;
+            };
+            if found.start != 0 || found.end <= lead {
+                continue;
+            }
+            let prefix: String = hay.chars().take(found.end).skip(lead).collect();
+            if prompt_full_literal_matches(&prefix, prompt) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 測試用：這組範本的 READY 前綴判定走固定次數 regex 的路徑。
+#[cfg(feature = "test-fakes")]
+pub fn ready_prefix_is_linear_for_test(pattern: &str, bootloader_prompts: &[String]) -> bool {
+    let prompts: Vec<&str> = bootloader_prompts.iter().map(String::as_str).collect();
+    OpenForms::new(pattern, &prompts).is_some()
+}
+
+impl<'a> ReadyAnchor<'a> {
+    fn new(
+        pattern: &str,
+        prompt: &'a PyRegex,
+        boundary: u64,
+        nonce: &'a str,
+        bootloader_prompts: &[&str],
+    ) -> ReadyAnchor<'a> {
+        ReadyAnchor {
+            nonce,
+            marker: format!("__READY__{nonce}\n"),
+            prompt,
+            bootloader: bootloader_prompts
+                .iter()
+                .filter_map(|p| compile(p, PyFlags(0)).ok())
+                .collect(),
+            open: OpenForms::new(pattern, bootloader_prompts),
+            consumed: boundary,
+            line: String::new(),
+            truncated: false,
+            anchored: false,
+            next_len: 0,
+            evaluated_len: 0,
+            tried: TriedPrefixes::default(),
+            each_prefix_max: EACH_PREFIX_MAX,
+            #[cfg(test)]
+            evaluations: Vec::new(),
+        }
+    }
+
+    /// 讀入上次之後的新內容；成立時回 `true`。
+    fn feed(&mut self, w: &LoginWindow, cancelled: &dyn Fn() -> bool) -> bool {
+        if w.base > self.consumed {
+            // 有內容還沒讀到就被修剪：這一行不完整，可能是被切掉 `echo ` 的回顯行。
+            self.start_line(false);
+            self.truncated = true;
+            self.consumed = w.base;
+        }
+        let unread = usize::try_from(w.end.saturating_sub(self.consumed)).unwrap_or(usize::MAX);
+        let start = match unread.checked_sub(1) {
+            Some(last) => w.text.char_indices().rev().nth(last).map_or(0, |(at, _)| at),
+            None => w.text.len(),
+        };
+        self.consumed = self.consumed.max(w.end);
+        for piece in w.text[start..].split_inclusive('\n') {
+            self.line.push_str(piece);
+            if piece.ends_with('\n') {
+                if self.anchored && !self.truncated && self.line_starts_with_prompt(cancelled) {
+                    return true;
+                }
+                let is_marker = !self.truncated && clean_text(&self.line) == self.marker;
+                self.start_line(is_marker);
+            }
+        }
+        if self.line.len() > w.text.len() {
+            // 這一行的開頭已不在視窗內；同時讓暫存不超過視窗大小。
+            self.line.clear();
+            self.truncated = true;
+        }
+        let due = self.line.len() >= self.next_len
+            || (w.expired && self.line.len() != self.evaluated_len);
+        self.anchored
+            && !self.truncated
+            && !self.line.is_empty()
+            && due
+            && self.line_starts_with_prompt(cancelled)
+    }
+
+    fn start_line(&mut self, anchored: bool) {
+        self.line.clear();
+        self.truncated = false;
+        self.anchored = anchored;
+        self.next_len = 0;
+        self.evaluated_len = 0;
+        self.tried = TriedPrefixes::default();
+    }
+
+    /// 行首有一段前綴，單獨比對時從頭到尾都符合 prompt。
+    ///
+    /// 任一前綴命中 bootloader prompt 就整行不採用：寬鬆的 prompt_regex 也接受少了尾端空白的 `=>`，只看命中的那一段會
+    /// 漏掉 U-Boot 的 `=> `。
+    fn line_starts_with_prompt(&mut self, cancelled: &dyn Fn() -> bool) -> bool {
+        self.evaluated_len = self.line.len();
+        self.next_len = self.line.len() + self.line.len() / 8 + 1;
+        #[cfg(test)]
+        self.evaluations.push(self.line.len());
+        let cleaned = clean_text(&self.line);
+        let line = cleaned.trim_end_matches('\n');
+        if line.contains(self.nonce) {
+            return false;
+        }
+        match &self.open {
+            Some(open) => open.line_starts_with_prompt(line, self.prompt),
+            None => self.try_each_prefix(line, cancelled),
+        }
+    }
+
+    /// 逐一試這一行還沒試過的前綴；每個前綴檢查一次取消。
+    fn try_each_prefix(&mut self, line: &str, cancelled: &dyn Fn() -> bool) -> bool {
+        if !line.starts_with(&self.tried.text) {
+            // 新收到的倒退字元改掉了前面的內容。
+            self.tried = TriedPrefixes::default();
+        }
+        let tried = &mut self.tried;
+        for ch in line[tried.text.len()..]
+            .chars()
+            .take(self.each_prefix_max - tried.chars)
+        {
+            if tried.bootloader || cancelled() {
+                return false;
+            }
+            tried.text.push(ch);
+            tried.chars += 1;
+            tried.bootloader = self
+                .bootloader
+                .iter()
+                .any(|re| re.search(&tried.text).is_some());
+            tried.prompt = tried.prompt || prompt_full_literal_matches(&tried.text, self.prompt);
+        }
+        tried.prompt && !tried.bootloader
+    }
+}
+
 /// 絕對字元偏移換算成 `text` 的位元組偏移；偏移遞增時整段文字只走一次。
+#[derive(Clone)]
 struct CharCursor<'a> {
     text: &'a str,
     base: u64,
@@ -324,6 +603,19 @@ fn touched_lines(text: &str, found: PyMatch) -> (usize, usize) {
     (line_start, line_end)
 }
 
+/// 已登入或登入失敗的紀錄，不是登入提示：同一行的 `login:` 之前有獨立單字 `last` 或 `failed`（不分大小寫），例如
+/// `Last login:`、`Last failed login:`、`Last unsuccessful login:`。主機名稱可用的 `-`、`_`、`.` 算單字的一部分，
+/// `last01 login:`、`last-node login:` 不受影響。
+fn is_login_record(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    let Some(at) = lower.rfind("login:") else {
+        return false;
+    };
+    lower[..at]
+        .split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)))
+        .any(|word| word == "last" || word == "failed")
+}
+
 /// 行內是否有本步 TX 的回顯。payload 前後都要是詞的邊界：帳號 `root` 不得排除 `root@host:~# `，`sh` 不得排除
 /// `sh-5.1# `；回顯之後緊接的 log（`sh[ 5.0] …`）仍算回顯行。
 fn has_tx_echo(line: &str, payload: &str) -> bool {
@@ -344,6 +636,8 @@ mod tests {
         LoginWindow {
             text: text.into(),
             base: 0,
+            end: text.chars().count() as u64,
+            expired: false,
             publications: publications.to_vec(),
             publications_lost: false,
             human: HumanTxState::default(),
@@ -359,9 +653,14 @@ mod tests {
     }
 
     fn judge(re: &str, step: LoginStep<'_>, w: &LoginWindow) -> Option<LoginMatchRule> {
-        let re = compile(re, PyFlags(0)).unwrap();
-        PromptJudge::new(&re, step, &[]).judge(w)
+        let compiled = compile(re, PyFlags(0)).unwrap();
+        PromptJudge::new(re, &compiled, step, &[], StepKind::Prompt, &compiled).judge(w, &|| false)
     }
+
+    const READY: StepKind<'static> = StepKind::Ready(ReadyStep {
+        nonce: "ab12",
+        default_probe: true,
+    });
 
     #[test]
     fn i361_boundary_in_middle_of_line_is_not_line_start() {
@@ -378,6 +677,7 @@ mod tests {
         // 偏移以字元計；視窗已修剪到絕對偏移 100，早於它的邊界不再評估。
         let mut w = window("溫度 °C\r\nroot@t:~# LOG\r\n", &[90, 117, 122]);
         w.base = 100;
+        w.end = 122;
         let re = r"(?m)^root@t:~# $";
         assert_eq!(judge(re, step(95, ""), &w), Some(LoginMatchRule::Boundary));
         assert_eq!(judge(re, step(117, ""), &w), None, "邊界之前的狀態不評估");
@@ -407,8 +707,9 @@ mod tests {
         let text = format!("{echo}\r\nx");
         let end = echo.chars().count() as u64;
         let judge_only_boundary = |text: &str, ends: &[u64]| {
-            let re = compile(re, PyFlags(0)).unwrap();
-            PromptJudge::new(&re, step(0, "sh"), &[]).boundary_matches(&window(text, ends))
+            let compiled = compile(re, PyFlags(0)).unwrap();
+            PromptJudge::new(re, &compiled, step(0, "sh"), &[], StepKind::Prompt, &compiled)
+                .boundary_matches(&window(text, ends), &|| false)
         };
         assert!(!judge_only_boundary(&text, &[end]));
         let text = format!("{echo}\r\nroot@t:~# x");
@@ -417,11 +718,11 @@ mod tests {
 
     #[test]
     fn i361_after_nonce_requires_complete_exact_line_from_step_start() {
-        let re = compile(r"(?m)^root@t:~# $", PyFlags(0)).unwrap();
+        let pattern = r"(?m)^root@t:~# $";
+        let re = compile(pattern, PyFlags(0)).unwrap();
         let hit = |w: &LoginWindow, boundary: u64| {
-            PromptJudge::new(&re, step(boundary, "echo __READY__ab12"), &[])
-                .with_ready_nonce(Some("ab12"))
-                .judge(w)
+            let step = step(boundary, "echo __READY__ab12");
+            PromptJudge::new(pattern, &re, step, &[], READY, &re).judge(w, &|| false)
                 == Some(LoginMatchRule::AfterNonce)
         };
         let ok = "__READY__ab12\r\nroot@t:~# LOG\r\n";
@@ -442,8 +743,322 @@ mod tests {
         // 視窗修剪到本步邊界之後，開頭的不完整行不可信。
         let mut trimmed = window(ok, &[]);
         trimmed.base = 5;
+        trimmed.end += 5;
         assert!(!hit(&trimmed, 0));
         assert!(hit(&trimmed, 5));
+    }
+
+    /// 緊接 nonce 輸出行的一行，每次發布 `chunk` 個位元組；回傳每次評估時的行長與是否命中。
+    fn feed_line(pattern: &str, line: &str, chunk: usize) -> (Vec<usize>, bool) {
+        let re = compile(pattern, PyFlags(0)).unwrap();
+        let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &UBOOT_FALLBACK_PROMPTS);
+        let mut w = window("__READY__ab12\r\n", &[]);
+        assert!(!anchor.feed(&w, &|| false));
+        for piece in line.as_bytes().chunks(chunk) {
+            w.text.push_str(std::str::from_utf8(piece).unwrap());
+            w.end += piece.len() as u64;
+            if anchor.feed(&w, &|| false) {
+                return (anchor.evaluations, true);
+            }
+        }
+        w.expired = true;
+        let hit = anchor.feed(&w, &|| false);
+        (anchor.evaluations, hit)
+    }
+
+    #[test]
+    fn i361_after_nonce_cost_is_linear_for_64k_line_in_one_byte_publications() {
+        // 64 KiB 單行、每批 1 byte：評估次數與累計評估長度都有上限，不隨發布次數平方成長。
+        const N: usize = 64 * 1024;
+        let line = "x".repeat(N);
+        for pattern in [
+            r".*[$#] $",
+            r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
+            r"(?m)^root@t:~# $",
+        ] {
+            let (evaluations, hit) = feed_line(pattern, &line, 1);
+            assert!(!hit, "{pattern}");
+            assert!(evaluations.len() <= 90, "{pattern}：{} 次", evaluations.len());
+            let total: usize = evaluations.iter().sum();
+            assert!(total <= 11 * N, "{pattern}：累計 {total} 位元組");
+        }
+    }
+
+    #[test]
+    fn i361_after_nonce_finds_long_prompt_in_any_split() {
+        let pattern = r".*[$#] $";
+        let prompt = format!("root@opi:/{}# ", "a".repeat(5000));
+        for chunk in [1, 7, 4096, usize::MAX] {
+            let line = format!("{prompt}LOG without newline");
+            assert!(feed_line(pattern, &line, chunk).1, "每批 {chunk} bytes");
+            let line = format!("{}LOG\r\n", &prompt[..prompt.len() - 2]);
+            assert!(!feed_line(pattern, &line, chunk).1, "結尾不是 prompt，每批 {chunk} bytes");
+        }
+    }
+
+    #[test]
+    fn i361_after_nonce_agrees_with_trying_every_prefix() {
+        // 固定次數的比對要與「逐一試每個前綴」的定義一致：出貨範本與自訂 prompt × 以線性同餘產生的固定樣本。
+        const PIECES: [&str; 16] = [
+            "root@t:~# ", "root@prplOS:/# ", "root@opi:~$ ", "CM> ", "# ", "#", "> ", ">", "=> ", "=>",
+            "U-Boot> ", "a->b", " ", "\t", "x", "[ 5.0]",
+        ];
+        let prompts = UBOOT_FALLBACK_PROMPTS;
+        let mut seed = 1u64;
+        let mut lines = Vec::new();
+        for _ in 0..500 {
+            let mut line = String::new();
+            for _ in 0..4 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                line.push_str(PIECES[(seed >> 33) as usize % PIECES.len()]);
+            }
+            lines.push(line);
+        }
+        let mut hits = 0;
+        for pattern in [
+            r".*[$#] $",
+            r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
+            r"(?m)^root@prplOS:.*# ",
+            r"(?m)^root@t:~# $",
+            r"(?m)^root@[^\r\n#]*#[ \t]*",
+            r"\nroot@t:~# $",
+            r"^(?:CM> |root@\w+:~[$#] )$",
+        ] {
+            let re = compile(pattern, PyFlags(0)).unwrap();
+            let boot: Vec<PyRegex> = prompts
+                .iter()
+                .map(|p| compile(p, PyFlags(0)).unwrap())
+                .collect();
+            let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &prompts);
+            for line in &lines {
+                let prefixes: Vec<&str> = (1..=line.len()).map(|n| &line[..n]).collect();
+                let want = !prefixes
+                    .iter()
+                    .any(|p| boot.iter().any(|b| b.search(p).is_some()))
+                    && prefixes.iter().any(|p| prompt_full_literal_matches(p, &re));
+                anchor.line.clone_from(line);
+                assert_eq!(anchor.line_starts_with_prompt(&|| false), want, "{pattern} {line:?}");
+                hits += usize::from(want);
+            }
+        }
+        assert!(hits > 500, "樣本要有足夠的命中：{hits}");
+    }
+
+    const LOOKAROUND: &str = r"(?m)^root@t:~# (?!.)$";
+
+    #[test]
+    fn i361_after_nonce_lookaround_prompt_tries_each_prefix_once() {
+        // 不能去掉結尾錨點的自訂 regex：逐一試前綴，切法不影響結果。
+        let re = compile(LOOKAROUND, PyFlags(0)).unwrap();
+        assert!(ReadyAnchor::new(LOOKAROUND, &re, 0, "ab12", &[]).open.is_none());
+        for chunk in [1, 3, usize::MAX] {
+            assert!(feed_line(LOOKAROUND, "root@t:~# LOG\r\n", chunk).1, "每批 {chunk} bytes");
+            assert!(!feed_line(LOOKAROUND, "=> root@t:~# LOG\r\n", chunk).1);
+            assert!(!feed_line(LOOKAROUND, "root@t:~$ LOG\r\n", chunk).1);
+        }
+        // bootloader prompt 不能去掉結尾錨點時，整行也走逐一試前綴，排除仍有效。
+        let pattern = r".*[>#] $";
+        let re = compile(pattern, PyFlags(0)).unwrap();
+        for (line, want) in [("=> LOG\r\n", false), ("=> \r\n", false), ("root# LOG\r\n", true)] {
+            let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &[r"^=> (?!.)$"]);
+            assert!(anchor.open.is_none());
+            let text = format!("__READY__ab12\r\n{line}");
+            assert_eq!(anchor.feed(&window(&text, &[]), &|| false), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn i361_after_nonce_each_prefix_cost_is_bounded_and_cancellable() {
+        // 64 KiB 單行、每批 1 byte：每個前綴只試一次，且只試到上限；次數與發布次數無關。測試把上限縮成 200。
+        const MAX: usize = 200;
+        let re = compile(LOOKAROUND, PyFlags(0)).unwrap();
+        assert_eq!(
+            ReadyAnchor::new(LOOKAROUND, &re, 0, "ab12", &[]).each_prefix_max,
+            4096
+        );
+        let line = "x".repeat(64 * 1024);
+        let run = |chunk: usize, cancel_at: usize| {
+            let asked = std::cell::Cell::new(0);
+            let cancelled = || {
+                asked.set(asked.get() + 1);
+                asked.get() >= cancel_at
+            };
+            let mut anchor = ReadyAnchor::new(LOOKAROUND, &re, 0, "ab12", &[]);
+            anchor.each_prefix_max = MAX;
+            let mut w = window("__READY__ab12\r\n", &[]);
+            assert!(!anchor.feed(&w, &cancelled));
+            for piece in line.as_bytes().chunks(chunk) {
+                w.text.push_str(std::str::from_utf8(piece).unwrap());
+                w.end += piece.len() as u64;
+                assert!(!anchor.feed(&w, &cancelled));
+                if asked.get() >= cancel_at {
+                    break;
+                }
+            }
+            (asked.get(), anchor.tried.chars)
+        };
+        assert_eq!(run(1, usize::MAX), (MAX, MAX));
+        assert_eq!(run(usize::MAX, usize::MAX), (MAX, MAX));
+        assert_eq!(run(usize::MAX, 10), (10, 9), "取消後不再試下一個前綴");
+
+        // 上限之內的 prompt 找得到，超過就不看。
+        let pattern = r"(?m)^x*# (?!.)$";
+        let re = compile(pattern, PyFlags(0)).unwrap();
+        for (len, want) in [(MAX, true), (MAX + 1, false)] {
+            let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &[]);
+            anchor.each_prefix_max = MAX;
+            let text = format!("__READY__ab12\r\n{}# LOG\r\n", "x".repeat(len - 2));
+            assert_eq!(anchor.feed(&window(&text, &[]), &|| false), want, "prompt 長 {len}");
+        }
+    }
+
+    #[test]
+    fn i361_login_record_needs_standalone_word_before_login() {
+        for (line, want) in [
+            ("Last login: ", true),
+            ("LAST LOGIN: ", true),
+            ("Last failed login: ", true),
+            ("Last unsuccessful login: ", true),
+            ("[ 5.0] 3 failed login: ", true),
+            ("(none) login: ", false),
+            ("opi login: ", false),
+            ("last01 login: ", false),
+            ("last-node login: ", false),
+            ("failed_over login: ", false),
+            ("login: last", false),
+            ("Password: ", false),
+        ] {
+            assert_eq!(is_login_record(line), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn i361_shell_prompt_after_boundary_is_found_without_rescanning() {
+        // 很多 login 樣式的邊界都在同一個 shell prompt 之前：全部否決，且比對次數與邊界數成正比。
+        let login = compile(r"(?m)login: $", PyFlags(0)).unwrap();
+        let prompt = compile(r"(?m)^root@t:~# $", PyFlags(0)).unwrap();
+        let mut text = String::new();
+        let mut ends = Vec::new();
+        for _ in 0..300 {
+            text.push_str("\r\nx login: ");
+            ends.push(text.len() as u64);
+            text.push('y');
+            ends.push(text.len() as u64);
+        }
+        text.push_str("\r\nroot@t:~# ");
+        let at_prompt = text.len() as u64;
+        text.push_str("LOG\r\n");
+        let asked = std::cell::Cell::new(0);
+        let run = |text: &str, ends: &[u64]| {
+            asked.set(0);
+            PromptJudge::new("", &login, step(0, ""), &[], StepKind::Login, &prompt)
+                .judge(&window(text, ends), &|| {
+                    asked.set(asked.get() + 1);
+                    false
+                })
+        };
+        ends.extend([at_prompt, text.len() as u64]);
+        assert_eq!(run(&text, &ends), None);
+        assert!(asked.get() <= 3 * ends.len(), "查了 {} 次", asked.get());
+        // 之後又回到 login 提示：最後那個邊界照常採用。
+        text.push_str("logout\r\nx login: ");
+        ends.push(text.len() as u64);
+        text.push_str("LOG\r\n");
+        ends.push(text.len() as u64);
+        assert_eq!(run(&text, &ends), Some(LoginMatchRule::Boundary));
+    }
+
+    #[test]
+    fn i361_after_nonce_skips_line_whose_start_left_the_window() {
+        // 行首已被視窗修剪掉：不評估，暫存也不超過視窗。下一個 nonce 輸出行之後照常。
+        let pattern = r".*[$#] $";
+        let re = compile(pattern, PyFlags(0)).unwrap();
+        let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &[]);
+        assert!(!anchor.feed(&window("__READY__ab12\r\nroot@opi", &[]), &|| false));
+        let mut w = window("i:~", &[]);
+        w.base = 23;
+        w.end = 26;
+        assert!(!anchor.feed(&w, &|| false));
+        assert!(anchor.line.is_empty() && anchor.truncated);
+        w.text.push_str("# LOG\r\n");
+        w.end += 7;
+        assert!(!anchor.feed(&w, &|| false));
+        w.text.push_str("__READY__ab12\r\nroot@opi:~# LOG");
+        w.end += 30;
+        assert!(anchor.feed(&w, &|| false));
+    }
+
+    #[test]
+    fn i361_ready_boundary_needs_nonce_even_with_control_bytes_inside() {
+        let pattern = r"(?m)^root@t:~# $";
+        let re = compile(pattern, PyFlags(0)).unwrap();
+        let judge = |text: &str, ends: &[u64]| {
+            let ready = ReadyStep {
+                nonce: "ab12",
+                default_probe: false,
+            };
+            let kind = StepKind::Ready(ready);
+            PromptJudge::new(pattern, &re, step(0, "echo OK_ab12"), &[], kind, &re)
+                .judge(&window(text, ends), &|| false)
+        };
+        let prompt = "\r\nroot@t:~# ";
+        let end = |s: &str| s.chars().count() as u64;
+        // prompt 早於 nonce：不採用；晚於 nonce：採用，nonce 中間夾控制序列也認得。
+        let early = format!("{prompt}echo OK_ab12\r\n");
+        assert_eq!(judge(&early, &[end(prompt), end(&early)]), None);
+        for nonce in ["ab12", "ab\x1b[0m12"] {
+            let at_prompt = format!("OK_{nonce}{prompt}");
+            let text = format!("{at_prompt}LOG\r\n");
+            assert_eq!(
+                judge(&text, &[end(&at_prompt), end(&text)]),
+                Some(LoginMatchRule::Boundary),
+                "{nonce:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn i361_boundary_catch_up_checks_cancel_for_every_state() {
+        // 一次補評估很多邊界時，每評估一個就查一次取消；取消後不再評估，等待回 Cancelled 而不是逾時。
+        let pattern = r"(?m)^root@t:~# $";
+        let re = compile(pattern, PyFlags(0)).unwrap();
+        let text = format!("{}\r\nroot@t:~# LOG\r\n", "x".repeat(1000));
+        let mut ends: Vec<u64> = (1..=1000).collect();
+        ends.extend([1012, 1017]);
+        let asked = std::cell::Cell::new(0);
+        let mut judge = PromptJudge::new(pattern, &re, step(0, ""), &[], StepKind::Prompt, &re);
+        let cancel_at = |n: usize| {
+            asked.set(asked.get() + 1);
+            asked.get() >= n
+        };
+        assert_eq!(judge.judge(&window(&text, &ends), &|| cancel_at(3)), None);
+        assert_eq!(asked.get(), 3);
+        asked.set(0);
+        assert_eq!(
+            judge.judge(&window(&text, &ends), &|| cancel_at(usize::MAX)),
+            Some(LoginMatchRule::Boundary)
+        );
+        assert_eq!(asked.get(), 1001);
+    }
+
+    #[test]
+    fn i361_wait_cancelled_during_judgement_is_not_timeout() {
+        use crate::uart_bridge::{RunCancel, WaitOutcome};
+        let clock = sw_pal::fakes::FakeClock::new();
+        let rx = RxShared::new(1024, 0);
+        let cancel = RunCancel::new(&rx);
+        let outcome = rx.wait_login_window_cancellable(
+            None,
+            0,
+            std::time::Duration::ZERO,
+            &*clock,
+            &cancel,
+            &mut |_| {
+                cancel.trigger();
+                false
+            },
+        );
+        assert_eq!(outcome, WaitOutcome::Cancelled);
     }
 
     #[test]

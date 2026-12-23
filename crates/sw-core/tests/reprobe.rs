@@ -911,7 +911,7 @@ fn i361_prepare(
     now: Mono,
 ) -> Option<ReprobeAction> {
     let o = i361_owned(last_error, now);
-    prepare_with_busy(r, &mut QuietState::default(), &o.input(), busy, now)
+    prepare_with_busy(r, &mut QuietState::default(), &o.input(), busy, &|| false, now)
 }
 
 #[test]
@@ -947,6 +947,7 @@ fn i361_reprobe_busy_rx_eligible_after_t_busy() {
             &mut QuietState::default(),
             &o.input(),
             &mut i361_busy(t0),
+            &|| false,
             at,
         );
         assert_eq!(got, want, "timeout_s=60，失敗後 {} s", secs(at - t0));
@@ -1002,7 +1003,7 @@ fn i361_reprobe_busy_rx_capped_at_n_busy() {
     let mut o = i361_owned("READY_PROMPT_TIMEOUT", now);
     o.last_rx_mono = Some(now - t(3.0));
     assert_eq!(
-        prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, now),
+        prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, &|| false, now),
         Some(ReprobeAction::Probe)
     );
     finish_probe(&mut r, &mut q, false, None, now);
@@ -1059,7 +1060,7 @@ fn i361_reprobe_busy_rx_respects_guards() {
         let mut busy = i361_busy(t0);
         apply(&mut o, &mut r, &mut q);
         assert_eq!(
-            prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, now),
+            prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, &|| false, now),
             None,
             "{name}"
         );
@@ -1088,5 +1089,49 @@ fn i361_reprobe_busy_rx_error_set() {
     ] {
         let got = i361_prepare(&mut ReprobeState::default(), &mut i361_busy(t0), code, now);
         assert_eq!(got, want.then_some(ReprobeAction::Probe), "{code}");
+    }
+}
+
+#[test]
+fn i361_reprobe_busy_rx_blocked_by_human_line_keeps_progress() {
+    // human 行或半行在途：log 不停的路徑不規劃、不留進度痕跡；RX 靜默的既有路徑不問。
+    let t0 = t(1000.0);
+    let mut r = ReprobeState::default();
+    let mut q = QuietState::default();
+    let mut busy = i361_busy(t0);
+    let asked = std::cell::Cell::new(0);
+    let in_flight = || {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let now = t0 + I361_T_BUSY + t(100.0);
+    let mut o = i361_owned("READY_PROMPT_TIMEOUT", now);
+    let before = busy.clone();
+    assert_eq!(prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, &in_flight, now), None);
+    assert_eq!((&r, &busy, asked.get()), (&ReprobeState::default(), &before, 1));
+
+    o.last_rx_mono = Some(now - t(3.0));
+    assert_eq!(
+        prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, &in_flight, now),
+        Some(ReprobeAction::Probe),
+        "RX 靜默滿 3 s 的既有重探不變"
+    );
+    assert_eq!(asked.get(), 1, "靜默路徑不查 human 行");
+    assert!(!busy.planned());
+
+    // 規劃後取消：退回次數，下一次照樣可規劃。
+    let mut r = ReprobeState::default();
+    let mut busy = i361_busy(t0);
+    let o = i361_owned("READY_PROMPT_TIMEOUT", now);
+    for _ in 0..5 {
+        assert_eq!(
+            prepare_with_busy(&mut r, &mut q, &o.input(), &mut busy, &|| false, now),
+            Some(ReprobeAction::Probe)
+        );
+        assert!(busy.planned());
+        busy.cancel_planned();
+        busy.cancel_planned();
+        assert_eq!(busy, i361_busy(t0), "取消後與規劃前相同，重複取消無作用");
+        r = ReprobeState::default();
     }
 }
