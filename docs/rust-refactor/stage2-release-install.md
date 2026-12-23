@@ -70,8 +70,8 @@
    - 0.5.0 可能讓 human 的舊 prompt 或 `Path => ` 命令輸出提前完成 agent 命令，也可能從 regex match 起點裁掉 `printf abc` 與 NUL 尾端檔案的同行 stdout。
    - 0.5.1 的 Rust 一般 agent 命令將完成、stdout 裁切與 evidence 學習分開：新 prompt 符合 regex 時，即使與舊 echo 前綴不同仍可啟發式完成；只匹配結尾符號則保留尾行並回 `done`／partial。human 在途保護、真實行首互證與 stale／deadline 防線維持。詳細優先序見[完成規則](../command-completion.md)。
    - TX 邊界 echo 假設可能誤剝不回顯裝置的首行同名輸出，或 TX 後同名非同步資料；新 prompt 不符合 regex 時仍可能逾時。用 cmd_id 查 raw WAL 的 `command_prompt_decision` 與其記錄的 RX 序號區間；寫入失敗及秘密遮罩下不能保證資料完整。
-   - 靜置觀察期（0.5.1 產品不啟用，Q = 0；擁有者決定，2026-12-08；機制與公式保留，0.5.2 與人機仲裁閘門一起重新設計）。以下為保留機制的說明，僅在啟用靜置時適用（測試以 override 注入公式值）：一般 profile-prompt `line` 命令的 prompt 只是候選，須在命令 TX 送完或最後一次非空 RX／資料發布（取較晚者）之後靜置 Q 才完成；`background`、`--completion-regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不等待。期限先到而未滿 Q、已有合格候選時回 `PROMPT_TIMEOUT`／`partial=true`／`recovery_action=NONE` 且不送救援鍵；沒有候選仍走原 recovery。無 human 訊號時，prompt 後只有完整行的中間候選可完成為 `done`／`partial=true`。啟用靜置時 `line` 命令的 decision META 另記 Q、起算與決策時間、候選位置（`tail`／`middle`）與結算點（`completed`／`deadline`）。
-   - Q 的公式以 50 ms 加 64 個字元時間計算（0.5.1 產品值為 0），詳細公式見[完成規則](../command-completion.md)；在每個連線世代依 session 的 UART profile 計算一次。50 ms 依主機晚讀、64 依 USB 最大封包大小選定，兩者是擁有者同意試行的常數，不可設定。0.5.1 已知限制：命令輸出中途出現符合 prompt 的內容時，可能提早完成（與 0.4.x、rc.1 相同；`partial` 視候選種類），持續印 log 不再讓命令等到期限；現有 profile 無法表示 1.5 stop bits（YAML 載入時截斷，Q 使用整數 stop bits）；常數僅依據一台 Windows 主機高負載下約 17.6 分鐘的連續輸出（CP210x 115200、CH340 38400），CH340 115200、FTDI、Linux／WSL usbip 未量測，Windows 原生 COM 與實體 UART 時序待驗證。
+   - 靜置觀察期：0.5.1 產品不啟用（Q = 0；擁有者決定，2026-12-08）；**0.5.2 起恢復公式 Q，並加上飢餓上限 C（BC-30，issue 363）**。console 持續印 log、靜置一直被重置時，第一個合格候選出現後 C（500 ms，且不小於 2Q）之後的第一個可採用快照照 Q = 0 的分類採用，decision META 的 `reasons` 帶 `quiet_starved`。代價：平時每筆命令多等 Q；持續 log 下約多 C，且結果多為 `partial=true` 並夾帶 log。以下說明適用 0.5.2 起：一般 profile-prompt `line` 命令的 prompt 只是候選，須在命令 TX 送完或最後一次非空 RX／資料發布（取較晚者）之後靜置 Q 才完成；`background`、`--completion-regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不等待。期限先到而未滿 Q、已有合格候選時回 `PROMPT_TIMEOUT`／`partial=true`／`recovery_action=NONE` 且不送救援鍵；沒有候選仍走原 recovery。無 human 訊號時，prompt 後只有完整行的中間候選可完成為 `done`／`partial=true`。`line` 命令的 decision META 另記 Q、起算與決策時間、候選位置（`tail`／`middle`）與結算點（`completed`／`deadline`）。
+   - Q 的公式以 50 ms 加 64 個字元時間計算（0.5.1 產品值為 0，0.5.2 起為公式值），詳細公式見[完成規則](../command-completion.md)；在每個連線世代依 session 的 UART profile 計算一次。50 ms 依主機晚讀、64 依 USB 最大封包大小選定，兩者是擁有者同意試行的常數，不可設定。已知限制：命令輸出中途出現符合 prompt 的內容時，可能提早完成（與 0.4.x、rc.1 相同；`partial` 視候選種類；0.5.2 起須在該內容之後停頓滿 Q，或輸出持續超過 C）；現有 profile 無法表示 1.5 stop bits（YAML 載入時截斷，Q 使用整數 stop bits）；常數僅依據一台 Windows 主機高負載下約 17.6 分鐘的連續輸出（CP210x 115200、CH340 38400），CH340 115200、FTDI、Linux／WSL usbip 未量測，Windows 原生 COM 與實體 UART 時序待驗證。
    - Windows 原生 peer 不回顯命令；Linux ActorRig 或等價測試只能提供實作對照，不能證明 Windows 原生 COM、實體 UART 或 Windows L1 驗收。原生與實機證據維持 BLOCKED-OWNER，待編排者／擁有者安排。
 
 4. **USB 序列埠短暫斷線又回來後，不會自動接回**（#300；0.5.1 已改善）
@@ -88,7 +88,7 @@
 7. **持續印 log 的 console 上，登入偶爾會停在 `ATTACHED`**
    - 使用以行尾錨定的 prompt 設定（如 `brcm-template`、`op3-template`）時，登入流程某一步的 prompt 若在數毫秒內就被板子的 log 接上，該步會等滿 `timeout_s` 後回報 `*_PROMPT_TIMEOUT`／`POST_LOGIN_CMD_TIMEOUT`／`READY_PROMPT_TIMEOUT`，session 停在 `ATTACHED`（human console 仍可接手）；log 持續時不會自動重探。rc.1 即有此行為（0.5.0 未驗證）。
    - 處理方式：`serialwrap session recover --selector COMx`，以回傳的 `recovered:true` 與 `session list` 的 `state=READY` 確認；若回 `recovered:false`／`SESSION_NOT_READY`，表示這次重探又被 log 蓋掉、session 仍在 `ATTACHED`，此時結束碼在 0.5.1 仍為 0，0.5.2 起回 2，請再執行一次。或讓 console 安靜 3 秒以上，之後會自動重探並在數秒內回到 `READY`。`session self-test` 只做診斷，不會恢復。
-   - 與「0.5.1 不啟用 line 命令靜置觀察期」同屬非同步 log 的處理，排入 0.5.2。
+   - 與「0.5.1 不啟用 line 命令靜置觀察期」（0.5.2 已恢復並加上限，見第 3 項）同屬非同步 log 的處理，排入 0.5.2。
 8. **人機仲裁閘門排在 0.5.2**：human 正在輸入時 agent 命令的排隊規則尚未加入。
 9. **detach 時延後的 human 輸入**（#355）：排在 0.5.2。
 10. **console 在被接管前就關閉時的競態**（#354）。

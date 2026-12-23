@@ -62,6 +62,114 @@ pub struct LineDecisionObservation {
     pub rx_activity_generation: u64,
 }
 
+impl LineDecisionObservation {
+    /// 決策時刻是否已滿靜置；`completed` 而未滿者即為飢餓上限採用（`quiet_starved`）。
+    pub(crate) fn quiet_settled(&self) -> bool {
+        self.decision_mono_ns
+            >= self
+                .quiet_anchor_mono_ns
+                .saturating_add(self.quiet_required_ns)
+    }
+}
+
+/// 一筆 line 命令的靜置等待條件（BC-30，issue 363，OD-119）：靜置 Q 加上飢餓上限 C。
+///
+/// t_c 是命令 TX 邊界之後第一個合格候選出現在已發布批次的時刻，屬於整筆命令：之後出現的候選、
+/// silence chunk 到期重入等待都不重設。Q 一直被新 RX 重置時，t_c＋C 之後第一個可採用的快照照 Q=0 的分類採用。
+pub(crate) struct LineQuietWait {
+    quiet_ns: u64,
+    starvation_cap_ns: u64,
+    /// 命令 TX 完整送出的時刻（靜置起算點的下限）。
+    tx_at: Mono,
+    /// 命令送出前的活動世代；測試事件據此略過命令之前的活動。
+    #[cfg_attr(not(feature = "test-fakes"), allow(dead_code))]
+    initial_generation: u64,
+    candidate_since: std::cell::Cell<Option<Mono>>,
+    /// 已為 t_c 檢查過的 RX 絕對字元位置；其後發布的批次才需要回溯。
+    probed_end: std::cell::Cell<u64>,
+}
+
+/// 等待者一次讀到多批、而最新快照沒有合格候選時，最多逐批回溯幾批找 t_c；洪水輸出時不讓分類成本隨積壓放大。
+const STARVATION_BACKTRACK_BATCHES: usize = 4;
+
+/// 等待者尚未逐批檢查過的一次視窗發布。
+struct PublishedBatch {
+    end_offset: u64,
+    watermark: (u64, u64),
+    published_at: Mono,
+}
+
+impl LineQuietWait {
+    /// `from`：本命令 TX 邊界的 RX 絕對字元位置。
+    pub(crate) fn new(
+        quiet_ns: u64,
+        tx_at: Mono,
+        initial_generation: u64,
+        from: u64,
+    ) -> LineQuietWait {
+        LineQuietWait {
+            quiet_ns,
+            starvation_cap_ns: crate::line_quiet::starvation_cap_ns(quiet_ns),
+            tx_at,
+            initial_generation,
+            candidate_since: std::cell::Cell::new(None),
+            probed_end: std::cell::Cell::new(from),
+        }
+    }
+
+    pub(crate) fn quiet_ns(&self) -> u64 {
+        self.quiet_ns
+    }
+
+    /// 上次檢查之後發布的批次，依發布順序（呼叫端持有視窗鎖）。
+    fn unprobed_batches(&self, window: &RxWindow) -> Vec<PublishedBatch> {
+        window
+            .rx_events
+            .iter()
+            .filter(|event| event.end_offset > self.probed_end.get())
+            .map(|event| PublishedBatch {
+                end_offset: event.end_offset,
+                watermark: event.watermark,
+                published_at: event.published_at,
+            })
+            .collect()
+    }
+
+    /// 以與採用相同的純分類找 t_c。t_c 是候選「發布」的時刻，不是等待者讀到的時刻：等待者一次讀到多批時，
+    /// 依序以各批發布當下的內容回溯，取第一個合格的批次。`published_at` 為 `snapshot` 最後一批的發布時刻。
+    fn probe_candidate<T>(
+        &self,
+        snapshot: &RxSnapshot,
+        batches: &[PublishedBatch],
+        published_at: Mono,
+        matches: &mut impl FnMut(&RxSnapshot) -> Option<T>,
+    ) {
+        let end = snapshot
+            .base
+            .saturating_add(snapshot.text.chars().count() as u64);
+        self.probed_end.set(self.probed_end.get().max(end));
+        let latest = matches(snapshot).is_some();
+        let earlier = batches.iter().filter(|batch| batch.end_offset < end);
+        let first = if latest || batches.len() <= STARVATION_BACKTRACK_BATCHES {
+            earlier
+                .map(|batch| (batch.published_at, snapshot.as_published_at(batch)))
+                .find_map(|(at, snapshot)| matches(&snapshot).map(|_| at))
+        } else {
+            None
+        };
+        if let Some(since) = first.or(latest.then_some(published_at)) {
+            self.candidate_since.set(Some(since));
+        }
+    }
+
+    /// 飢餓上限到期時刻 t_c＋C；還沒有合格候選時為 `None`。
+    fn starvation_due(&self) -> Option<Mono> {
+        self.candidate_since
+            .get()
+            .map(|since| since.saturating_add(self.starvation_cap_ns))
+    }
+}
+
 /// actor dispatch 與 timeout 救援判讀之間的線性化事件（測試觀察）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActorDispatchGateEvent {
@@ -424,7 +532,10 @@ const DATA_SEND_POLL: Duration = Duration::from_millis(50);
 struct RxEvent {
     start_offset: u64,
     end_offset: u64,
+    /// 收到時刻。
     mono_ns: Mono,
+    /// 發布到視窗的時刻。
+    published_at: Mono,
     watermark: (u64, u64),
     wal_seq: Option<u64>,
     text: String,
@@ -461,6 +572,8 @@ struct RxWindow {
     /// line 完成判定用的最近 raw RX 或資料發布時間與世代。
     line_activity_mono: Mono,
     line_activity_generation: u64,
+    /// 最近一批資料發布到視窗的時刻；飢餓上限的 t_c 取自發布時刻（BC-30）。
+    line_published_mono: Mono,
     watermark: (u64, u64),
     /// 最近一次重設 prompt evidence 時的絕對 RX 字元 offset。
     prompt_evidence_barrier_offset: u64,
@@ -2488,7 +2601,8 @@ impl RxShared {
     }
 
     /// 未滿 Q 的每一批：該批已完成純分類（hook 第一個參數為是否有候選）、尚未提交時呼叫。
-    /// 分類只在 hook 安裝時執行，不觸發 decision／evaluated hook、不寫 evidence；產品未滿 Q 不分類。
+    /// 不觸發 decision／evaluated hook、不寫 evidence。產品未滿 Q 時只為 t_c 分類到第一個合格候選為止（BC-30），
+    /// 且在本 hook 之前完成；hook 安裝時每批另行分類，只供觀察。
     #[cfg(feature = "test-fakes")]
     pub fn set_line_quiet_batch_hook_for_test(&self, hook: Option<SnapshotWaitDecisionHook>) {
         *self.line_quiet_batch_hook.lock().unwrap_or_else(|error| error.into_inner()) = hook;
@@ -3774,6 +3888,7 @@ impl RxShared {
         if !data.is_empty() || !window_data.is_empty() {
             let published_at = publication_time();
             window.advance_line_activity(published_at);
+            window.line_published_mono = published_at;
         }
         // 新資料與在途結清在同一視窗鎖內可見，等待者不會看到「已進視窗但仍在途」或反之。
         if let Some(publication) = publication {
@@ -3813,10 +3928,12 @@ impl RxShared {
             {
                 let end_offset = start_offset.saturating_add(decoded.chars().count() as u64);
                 let watermark = window.watermark;
+                let published_at = window.line_published_mono;
                 window.push_rx_event(RxEvent {
                     start_offset,
                     end_offset,
                     mono_ns: now,
+                    published_at,
                     watermark,
                     wal_seq,
                     text: decoded,
@@ -4710,7 +4827,7 @@ impl RxShared {
     }
 
     /// agent 命令完成等待：`quiet` 為一般 line 命令的靜置邊界（以完整 TX 後的時間及後續 RX／發布時間
-    /// 計算），其餘入口為 `None`。`matches` 只做純分類；`evidence_of` 取出該判定提議學習的 prompt
+    /// 計算）與飢餓上限（見 [`LineQuietWait`]），其餘入口為 `None`。`matches` 只做純分類；`evidence_of` 取出該判定提議學習的 prompt
     /// 字面，只在採用重驗通過的同一臨界區內寫入，失效判定不學 evidence。`authority` 是採用重驗的第八欄：
     /// 在採用臨界區內（持有 gate／RX 鎖）呼叫，必須非阻塞（見 [`OpAuthority`]）。
     #[allow(clippy::too_many_arguments)]
@@ -4721,7 +4838,7 @@ impl RxShared {
         human_tx_before: HumanTxState,
         watermark_before: (u64, u64),
         clock: &dyn Clock,
-        quiet: Option<(u64, u64, u64)>,
+        quiet: Option<&LineQuietWait>,
         matches: impl FnMut(&RxSnapshot) -> Option<T>,
         evidence_of: impl Fn(&T) -> Option<&str>,
         authority: impl Fn() -> OpAuthority,
@@ -4740,7 +4857,7 @@ impl RxShared {
         human_tx_before: HumanTxState,
         watermark_before: (u64, u64),
         clock: &dyn Clock,
-        quiet: Option<(u64, u64, u64)>,
+        quiet: Option<&LineQuietWait>,
         mut matches: impl FnMut(&RxSnapshot) -> Option<T>,
         evidence_of: impl Fn(&T) -> Option<&str>,
         authority: impl Fn() -> OpAuthority,
@@ -4765,6 +4882,8 @@ impl RxShared {
         let mut observed_batch = None;
         #[cfg(feature = "test-fakes")]
         let mut publication_pending_at = None;
+        // 已為 t_c 分類過的視窗 revision（同一快照不重複分類）。
+        let mut probed_revision = None;
         loop {
             let human = self
                 .actor_dispatch_gate
@@ -4778,13 +4897,14 @@ impl RxShared {
                 drop(human);
                 break;
             }
-            if let Some((quiet_ns, tx_at, initial_generation)) = quiet {
+            if let Some(wait) = quiet {
+                let quiet_ns = wait.quiet_ns;
                 let now = clock.mono_ns();
-                let activity = tx_at.max(window.line_activity_mono);
+                let activity = wait.tx_at.max(window.line_activity_mono);
                 let due = activity.saturating_add(quiet_ns);
                 #[cfg(feature = "test-fakes")]
                 if quiet_ns != 0
-                    && window.line_activity_generation != initial_generation
+                    && window.line_activity_generation != wait.initial_generation
                     && armed_due != Some(due)
                 {
                     armed_due = Some(due);
@@ -4793,9 +4913,23 @@ impl RxShared {
                     self.emit_line_quiet_event_for_test(LineQuietEvent::Armed { at_ns: activity, due_ns: due });
                     continue;
                 }
-                #[cfg(not(feature = "test-fakes"))]
-                let _ = initial_generation;
-                if quiet_ns != 0 && now < due {
+                let cap_at = wait.starvation_due();
+                // 靜置未滿時不採用；但第一個合格候選出現後已滿飢餓上限 C 者，改走下方與 Q=0 相同的分類與採用。
+                if quiet_ns != 0 && now < due && cap_at.is_none_or(|cap_at| now < cap_at) {
+                    // t_c：只找到第一個合格候選為止；之後出現的候選不重設。
+                    if cap_at.is_none()
+                        && !window.tx_submit_pending
+                        && probed_revision != Some(window.revision)
+                    {
+                        probed_revision = Some(window.revision);
+                        let published_at = window.line_published_mono;
+                        let batches = wait.unprobed_batches(&window);
+                        let snapshot = snapshot_from_window(&window, from, &human, active_prompt_regex);
+                        drop(window);
+                        drop(human);
+                        wait.probe_candidate(&snapshot, &batches, published_at, &mut matches);
+                        continue;
+                    }
                     #[cfg(feature = "test-fakes")]
                     if observed_batch != Some((window.revision, window.line_activity_generation)) {
                         let hook = self.line_quiet_batch_hook.lock()
@@ -4820,7 +4954,8 @@ impl RxShared {
                         self.emit_line_quiet_event_for_test(LineQuietEvent::Deferred { at_ns: now });
                         continue;
                     }
-                    let wait_for = Duration::from_nanos(deadline.min(due).saturating_sub(now))
+                    let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX));
+                    let wait_for = Duration::from_nanos(wake_at.saturating_sub(now))
                         .min(RX_WAIT_CLOCK_SLICE);
                     drop(human);
                     let (next, _) = self.changed.wait_timeout(window, wait_for)
@@ -4981,9 +5116,9 @@ impl RxShared {
                     }
                 }
                 let committed_at = clock.mono_ns();
-                let observation = quiet.map(|(quiet_ns, tx_at, _)| LineDecisionObservation {
-                    quiet_required_ns: quiet_ns,
-                    quiet_anchor_mono_ns: tx_at.max(snapshot.line_activity_mono),
+                let observation = quiet.map(|wait| LineDecisionObservation {
+                    quiet_required_ns: wait.quiet_ns,
+                    quiet_anchor_mono_ns: wait.tx_at.max(snapshot.line_activity_mono),
                     decision_mono_ns: committed_at,
                     rx_activity_generation: snapshot.line_activity_generation,
                 });
@@ -4991,7 +5126,7 @@ impl RxShared {
                 drop(human);
                 // 測試事件與 hook 只描述「已採用」：已中止的 op 沒有採用，不發 Committed、不呼叫採用 hook。
                 #[cfg(feature = "test-fakes")]
-                if authorized && quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0) {
+                if authorized && quiet.is_some_and(|wait| wait.quiet_ns != 0) {
                     let hook = self.line_quiet_before_commit_event.lock().unwrap().take();
                     if let Some(hook) = hook { hook(); }
                     self.emit_line_quiet_event_for_test(LineQuietEvent::Committed { at_ns: committed_at });
@@ -5021,7 +5156,7 @@ impl RxShared {
                 };
             }
             #[cfg(feature = "test-fakes")]
-            if quiet.is_some_and(|(quiet_ns, _, _)| quiet_ns != 0)
+            if quiet.is_some_and(|wait| wait.quiet_ns != 0)
                 && no_candidate_revision != Some((revision, line_activity_generation))
             {
                 no_candidate_revision = Some((revision, line_activity_generation));
@@ -5079,9 +5214,9 @@ impl RxShared {
                 active_prompt_regex,
             )
         };
-        let observation = quiet.map(|(quiet_ns, tx_at, _)| LineDecisionObservation {
-            quiet_required_ns: quiet_ns,
-            quiet_anchor_mono_ns: tx_at.max(deadline_snapshot.line_activity_mono),
+        let observation = quiet.map(|wait| LineDecisionObservation {
+            quiet_required_ns: wait.quiet_ns,
+            quiet_anchor_mono_ns: wait.tx_at.max(deadline_snapshot.line_activity_mono),
             decision_mono_ns: deadline,
             rx_activity_generation: deadline_snapshot.line_activity_generation,
         });
@@ -5304,6 +5439,18 @@ pub struct RxSnapshot {
     pub revision: u64,
     pub prompt_revision: u64,
     pub prompt_evidence: Option<PromptEvidence>,
+}
+
+impl RxSnapshot {
+    /// 同一快照在較早一批發布當下的內容：只保留到該批為止的文字與其水位。
+    fn as_published_at(&self, batch: &PublishedBatch) -> RxSnapshot {
+        let chars = usize::try_from(batch.end_offset.saturating_sub(self.base)).unwrap_or(usize::MAX);
+        RxSnapshot {
+            text: self.text.chars().take(chars).collect(),
+            watermark: batch.watermark,
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

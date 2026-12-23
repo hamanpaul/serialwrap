@@ -36,7 +36,7 @@ use crate::quiet_gate::is_reboot_command;
 use crate::session_core::OpGrant;
 use crate::tx_writer::{FenceReject, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{
-    LineDecisionObservation, OpAuthority, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult,
+    LineDecisionObservation, LineQuietWait, OpAuthority, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult,
     WaitMatchOutcome,
     WaitOutcome,
 };
@@ -189,8 +189,7 @@ impl OpRunner {
     /// 前景 lane（命令、interactive、self-test）與並行 lane（[`OpSpec::runs_beside_foreground`]）各一條 thread；
     /// 兩者的 TX 一律經同一 epoch 的 TxWriter（單一寫入者不變）。
     pub fn spawn(ctx: OpCtx) -> OpRunner {
-        // 每次連線世代建立 runner 時取一次。0.5.1 產品不啟用靜置（值為 0，擁有者決定 2026-12-08）：
-        // 公式 `quiet_ns_for_uart` 與等待機制保留給 0.5.2，測試以 override 注入公式值。
+        // 每次連線世代建立 runner 時取一次。0.5.2 起為公式值（BC-30，issue 363；0.5.1 為 0，不啟用靜置）。
         let line_quiet_ns = crate::line_quiet::product_quiet_ns_for_uart(&ctx.profile.template.uart);
         let side = spawn_lane(ctx.clone(), "-side", line_quiet_ns);
         let jobs = spawn_lane(ctx, "", line_quiet_ns);
@@ -1120,8 +1119,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     let mut timeout_rescue_guard = None;
     #[cfg(feature = "test-fakes")]
     let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
+    // t_c 屬於整筆命令，故等待條件建立在 silence chunk 迴圈之外。
     let line_quiet = (mode == "line" && line_quiet_ns != 0)
-        .then_some((line_quiet_ns, tx_settled_at, line_activity_before_send));
+        .then(|| LineQuietWait::new(line_quiet_ns, tx_settled_at, line_activity_before_send, pre_offset));
     if let Some(evaluator) = echo_evaluator.as_ref() {
         // 一般命令改用 snapshot evaluator 後，仍讓既有 prompt-wait 屏障看見等待起點。
         #[cfg(feature = "test-fakes")]
@@ -1135,7 +1135,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 .as_nanos()
                 .min(u64::MAX as u128) as u64;
             // 靜默 cutoff 不得在觀察期尚未結束時觸發救援；絕對期限仍優先。
-            let chunk_ns = line_quiet.map_or(chunk_ns, |quiet| chunk_ns.max(quiet.0.saturating_add(1)));
+            let chunk_ns = line_quiet
+                .as_ref()
+                .map_or(chunk_ns, |quiet| chunk_ns.max(quiet.quiet_ns().saturating_add(1)));
             let wait_deadline = deadline.min(now.saturating_add(chunk_ns));
             let pre_rx = ctx.rx.snapshot_len();
             let evaluate = |snapshot: &RxSnapshot| {
@@ -1194,7 +1196,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                                     snapshot.line_prefix_before_from.as_deref(),
                                     tx_boundary_echo_eligible,
                                 ).map(|candidate| {
-                                    let decision = line_quiet.map(|_| candidate.decision(true));
+                                    let decision = line_quiet.as_ref().map(|_| candidate.decision(true));
                                     // 中間候選不學 evidence（設計 r2f2d6 不變式 15）。
                                     (candidate.stdout, true, decision, None)
                                 })
@@ -1204,7 +1206,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 };
             let outcome = ctx.rx.wait_for_command_snapshot_until_from(
                 pre_offset, wait_deadline, human_tx_before, watermark_before,
-                &*ctx.clock, line_quiet, evaluate,
+                &*ctx.clock, line_quiet.as_ref(), evaluate,
                 |value: &(String, bool, Option<CompletionDecision>, Option<String>)| value.3.as_deref(),
                 || command_op_authority(ctx, grant, cmd_id),
             );
@@ -1217,7 +1219,11 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 } => {
                     // 設計 §3.11：有效判定已線性化採用且離開 gate／RX 鎖，於發布結果前寫一次 META。
                     // 命令已中止（`authorized=false`，BC-22 h4c9）：判定已過期，不寫決策記號；結果照原時機返回。
-                    if let Some(decision) = decision.filter(|_| authorized) {
+                    if let Some(mut decision) = decision.filter(|_| authorized) {
+                        // 採用時靜置未滿＝以飢餓上限採用（BC-30），另記 reason 供查證。
+                        if observation.is_some_and(|observation| !observation.quiet_settled()) {
+                            decision.mark_quiet_starved();
+                        }
                         append_command_prompt_decision_meta(
                             ctx,
                             cmd_id,
@@ -2133,6 +2139,7 @@ fn validate_command_prompt_decision_invariants(
             | DecisionReason::MiddlePrompt
             | DecisionReason::PostPromptLines
             | DecisionReason::QuietNotReached
+            | DecisionReason::QuietStarved
     ));
     if decision.boundary_proven
         && ((!has_middle_prompt && decision.heuristic) || has_boundary_uncertainty)
@@ -2155,6 +2162,7 @@ fn validate_command_prompt_decision_invariants(
     let has_quiet_not_reached = decision
         .reasons
         .contains(&DecisionReason::QuietNotReached);
+    let has_quiet_starved = decision.reasons.contains(&DecisionReason::QuietStarved);
     if has_middle_prompt != has_post_prompt_lines {
         return Err(
             "command_prompt_decision 規則違規：middle_prompt 與 post_prompt_lines 必須同時出現"
@@ -2181,15 +2189,27 @@ fn validate_command_prompt_decision_invariants(
                 .to_string(),
         );
     }
+    if has_quiet_starved && (has_quiet_settled || has_quiet_not_reached) {
+        return Err(
+            "command_prompt_decision 規則違規：quiet_starved 不得與 quiet_settled／quiet_not_reached 並存"
+                .to_string(),
+        );
+    }
     if let Some(observation) = observation {
         if decision_kind == DecisionKind::Completed
-            && observation.decision_mono_ns
-                < observation
-                    .quiet_anchor_mono_ns
-                    .saturating_add(observation.quiet_required_ns)
+            && !has_quiet_starved
+            && !observation.quiet_settled()
         {
             return Err(
                 "command_prompt_decision 跨欄位不變式違規：completed 不得早於靜置期限".to_string(),
+            );
+        }
+        if has_quiet_starved
+            && (decision_kind != DecisionKind::Completed || observation.quiet_settled())
+        {
+            return Err(
+                "command_prompt_decision 跨欄位不變式違規：quiet_starved 只用於 completed 且早於靜置期限"
+                    .to_string(),
             );
         }
         if decision_kind == DecisionKind::Deadline && !has_quiet_not_reached {
@@ -2203,7 +2223,7 @@ fn validate_command_prompt_decision_invariants(
             );
         }
         if has_middle_prompt
-            && ((decision_kind == DecisionKind::Completed && !has_quiet_settled)
+            && ((decision_kind == DecisionKind::Completed && !has_quiet_settled && !has_quiet_starved)
                 || (decision_kind == DecisionKind::Deadline && !has_quiet_not_reached))
         {
             return Err(
@@ -2216,6 +2236,7 @@ fn validate_command_prompt_decision_invariants(
         || has_post_prompt_lines
         || has_quiet_settled
         || has_quiet_not_reached
+        || has_quiet_starved
     {
         return Err(
             "command_prompt_decision 規則違規：靜置觀測欄位缺少 line 決策觀測".to_string(),
@@ -2472,5 +2493,57 @@ mod tests {
         );
         assert!(written.ok && !written.loss_flag, "{written:?}");
         assert_eq!(wal.current_seq(), seq_before + 1);
+    }
+
+    /// BC-30：`quiet_starved` 只用於靜置未滿的 `completed`，且不與另兩個靜置原因並存；
+    /// 沒有 `quiet_starved` 的 `completed` 仍不得早於靜置期限。
+    #[test]
+    fn i363_quiet_starved_decision_invariants() {
+        use crate::command_completion::CandidatePosition;
+        let decision = |position: CandidatePosition, reasons: &[DecisionReason]| CompletionDecision {
+            method: DecisionMethod::ExactLiteral,
+            heuristic: position == CandidatePosition::Middle,
+            boundary_proven: true,
+            reasons: reasons.to_vec(),
+            candidate_start: 3,
+            candidate_end: 13,
+            cut_start: Some(3),
+            partial: position == CandidatePosition::Middle,
+            candidate_position: position,
+        };
+        let check = |decision: &CompletionDecision, decided_at: u64, kind: DecisionKind| {
+            validate_command_prompt_decision_invariants(
+                0, 20, 1, 2, decision,
+                Some(LineDecisionObservation {
+                    quiet_required_ns: 55,
+                    quiet_anchor_mono_ns: 100,
+                    decision_mono_ns: decided_at,
+                    rx_activity_generation: 7,
+                }),
+                kind,
+            )
+        };
+        let mut middle = decision(CandidatePosition::Middle, &[
+            DecisionReason::QuietSettled, DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines,
+        ]);
+        assert!(check(&middle, 155, DecisionKind::Completed).is_ok(), "滿 Q 採用");
+        assert!(check(&middle, 154, DecisionKind::Completed).is_err(), "未滿 Q 而沒有 quiet_starved");
+        middle.mark_quiet_starved();
+        assert_eq!(middle.reasons, [
+            DecisionReason::QuietStarved, DecisionReason::MiddlePrompt, DecisionReason::PostPromptLines,
+        ]);
+        assert!(check(&middle, 154, DecisionKind::Completed).is_ok(), "中間候選以上限採用");
+        assert!(check(&middle, 155, DecisionKind::Completed).is_err(), "已滿 Q 不得記 quiet_starved");
+        assert!(check(&middle, 154, DecisionKind::Deadline).is_err(), "期限結算不得記 quiet_starved");
+
+        let mut tail = decision(CandidatePosition::Tail, &[]);
+        assert!(check(&tail, 154, DecisionKind::Completed).is_err(), "尾端候選未滿 Q 而沒有 quiet_starved");
+        tail.mark_quiet_starved();
+        assert_eq!(tail.reasons, [DecisionReason::QuietStarved]);
+        assert!(check(&tail, 154, DecisionKind::Completed).is_ok(), "尾端候選以上限採用");
+        for other in [DecisionReason::QuietSettled, DecisionReason::QuietNotReached] {
+            let both = decision(CandidatePosition::Tail, &[DecisionReason::QuietStarved, other]);
+            assert!(check(&both, 154, DecisionKind::Completed).is_err(), "不得與 {other:?} 並存");
+        }
     }
 }

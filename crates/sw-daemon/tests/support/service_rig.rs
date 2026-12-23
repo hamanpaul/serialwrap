@@ -604,7 +604,7 @@ fn teardown_manager_inner(mgr: &SessionManager, test: &str) {
 enum RigLineQuiet {
     /// 固定覆寫：既有測試台一律 `Fixed(0)`（只消除時間資格）。
     Fixed(u64),
-    /// 每個 session 以自己的 UART 設定注入公式 Q，用於驗證 Q 機制本身（0.5.1 產品值為 0）。
+    /// 每個 session 以自己的 UART 設定注入公式 Q，用於驗證 Q 機制本身（0.5.2 起與產品值相同）。
     Formula,
 }
 
@@ -982,8 +982,8 @@ impl ServiceRig {
         )
     }
 
-    /// 公式 Q 測試台（BC-22 h4c6c）：0.5.1 產品值為 0（擁有者 2026-12-08 決定），本測試台以 manager 的
-    /// `set_line_quiet_formula_for_test` 明確注入各 session 的 `UartProfile` 公式值驗證 Q 機制；
+    /// 公式 Q 測試台（BC-22 h4c6c）：既有測試台預設為 0，本測試台以 manager 的
+    /// `set_line_quiet_formula_for_test` 明確注入各 session 的 `UartProfile` 公式值驗證 Q 機制（0.5.2 起與產品值相同）；
     /// 時鐘只由測試推進（threaded FakeClock，起點 0）。供「等待中的控制事件」與
     /// §5.3 Service／RPC 接線測試使用；既有測試台不受影響。
     pub fn build_formula_line_quiet(spec: RigSpec) -> ServiceRig {

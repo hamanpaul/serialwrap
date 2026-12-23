@@ -12442,13 +12442,13 @@ fn bc22_h4_product_quiet_is_not_polluted_by_zero_rig() {
     assert_eq!(product.wait_done(&product_id)["status"], PyValue::from("done"));
 }
 
-/// 0.5.1 產品值（Q=0）：console 持續印 log、間隔短於公式 Q（115200 為 55.6 ms）時，line 命令仍以 done 完成。
+/// 產品值：console 持續印 log、間隔短於公式 Q（115200 為 55.6 ms）時，line 命令仍以 done 完成。
+/// 這正是 e2e 假板子每 50 ms 印一行造成 PROMPT_TIMEOUT 的情境。測試名稱沿用 0.5.1（Q=0）的登記名。
 ///
 /// 產品 rig（不設覆寫、時鐘只由測試推進）：prompt 之前每 10 ms 夾一行 log；prompt 到達後 console 仍每 10 ms 印一行
-/// log，共 10 行（總長 100 ms，超過一個公式 Q，而每個間隔都短於 Q）。公式 Q 下 prompt 只是候選，每筆新 RX 都使
-/// 靜置期重新起算（Deferred），時鐘又只由測試推進，命令永遠等不到靜置、`wait_done` 逾時；產品值為 0 時命令在
-/// prompt 到達那一批就完成，其後的 log 不影響結果。這正是 e2e 假板子每 50 ms 印一行造成 PROMPT_TIMEOUT 的情境。
-/// prompt 前後的雜訊是否被收進 stdout 取決於 actor 處理時序（中間候選規則），故只斷言 status=done。
+/// log。0.5.1 產品值為 0，命令在 prompt 到達那一批就完成；0.5.2 起（BC-30，issue 363）Q 為公式值，每筆新 RX 都使
+/// 靜置重新起算：log 印了 100 ms 時命令仍在執行，prompt 發布後滿飢餓上限 C（500 ms）才完成，不等到 2 s 期限。
+/// 採用的快照含幾行 log 取決於等待者與下一筆 log 的先後，故只斷言 status=done（精確列見 i363_quiet_starvation.rs）。
 #[test]
 fn bc22_q_off_product_noisy_console_completes_without_q() {
     let h = ActorRig::product_line_quiet_controlled(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
@@ -12468,21 +12468,33 @@ fn bc22_q_off_product_noisy_console_completes_without_q() {
         h.inject_rx_reader_processed(b"[log] tick\r\n");
     }
     assert!(h.clock.mono_ns() > 55_555_555, "雜訊總長超過一個公式 Q，每個間隔皆短於 Q");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "未滿 Q 也未滿 C，不得完成");
+    // 再印 400 ms，總長達到飢餓上限 C（500 ms）。
+    for _ in 0..40 {
+        h.clock.advance(Duration::from_millis(10));
+        h.inject_rx_reader_processed(b"[log] tick\r\n");
+    }
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
 }
 
-/// 0.5.1 產品值（Q=0）：無雜訊的一般命令在 prompt 到達那一批完成，不加 Q。
+/// 產品值：無雜訊的一般命令在 prompt 發布後滿 Q 完成。0.5.1（Q=0）在 prompt 到達那一批完成；
+/// 0.5.2 起（BC-30，issue 363）為公式 Q。測試名稱沿用 0.5.1 的登記名。
 #[test]
 fn bc22_q_off_product_plain_command_completes_at_prompt_batch() {
     let h = ActorRig::product_line_quiet_controlled(SHELL_PROFILE).ready_with_prompt(b"root@t:/# ");
     let id = h.submit_with("printf X", |request| request.timeout_s = 2.0);
     wait_tx(&h, b"printf X\n");
     h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
-    let prompt_at = h.clock.mono_ns();
+    h.clock.advance(Duration::from_nanos(55_555_554));
+    h.send_control(ControlEvent::Tick);
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("running"), "未滿 Q 不得完成");
+    h.clock.advance(Duration::from_nanos(1));
+    h.send_control(ControlEvent::Tick);
     let result = h.wait_done(&id);
     assert_eq!(result["status"], PyValue::from("done"), "{result:?}");
-    assert_eq!(h.clock.mono_ns(), prompt_at, "完成不得消耗任何時間（沒有 Q）");
+    assert_eq!(result["stdout"], PyValue::from("X"), "{result:?}");
+    assert_eq!(result["partial"], PyValue::Bool(false), "{result:?}");
 }
 
 /// 完整登入及 ready nonce 回覆均到達時，產品 Q 不影響登入。
