@@ -103,7 +103,7 @@
   "fix/418-cancel-recovery-key": "a10d92a",
   "feature/ci-parallel-tests": "d574a98",
   "feature/v053-binary-size": "747bdaa",
-  "fix/v053-test-determinism": "15fb75f",
+  "fix/v053-test-determinism": "60b97f7",
   "fix/419-interactive-lease": "41f57e5",
   "feature/272-wal-bounded-read": "6e755ae"
 }
