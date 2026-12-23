@@ -120,6 +120,11 @@ def _assert_concurrency(docs: dict[str, dict[str, Any]]) -> None:
             older = _context("pull_request", run=1, pr=5, action="synchronize")
             labeled = _context("pull_request", run=2, pr=5, action="labeled")
             assert not _cancels(concurrency, older, labeled), f"{label}：加標籤不得取消進行中的測試"
+        # rust.yml 加標籤會以同一個提交重跑全部 job（讓維護者能事後觸發 COM bench）：新的一輪取代舊的，不重複占用名額。
+        elif label.startswith("rust.yml:"):
+            older = _context("pull_request", run=1, pr=5, action="synchronize")
+            labeled = _context("pull_request", run=2, pr=5, action="labeled")
+            assert _cancels(concurrency, older, labeled), f"{label}：加標籤觸發的重跑必須取代舊的一輪"
     # 不同 job／workflow 的群組不得相同，否則同一輪的 job 會互相取消。
     context = _context("pull_request", run=1, pr=5, action="synchronize")
     groups = []
