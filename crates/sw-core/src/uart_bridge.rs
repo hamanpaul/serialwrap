@@ -751,6 +751,9 @@ pub struct RxShared {
     secret_echo: Mutex<SecretEchoWindow>,
     /// secret 暫存改變時也喚醒 prompt waiter；RX 視窗不含尚未判定的前綴。
     secret_echo_revision: AtomicU64,
+    /// 測試交錯（issue 361）：log 不停時的重探已開始、第一個 TX 之前的 human 行檢查之前執行一次。
+    #[cfg(feature = "test-fakes")]
+    before_busy_login_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// issue 361：登入等待的命中來源（步驟與規則名稱），由登入執行緒寫入、取走。
     login_matches: Mutex<Vec<LoginMatch>>,
     /// 密碼提示狀態追蹤器；reader 在推給 console 前即更新，不依賴 actor 佇列時序。
@@ -1139,6 +1142,8 @@ impl RxShared {
             after_line_publication_hook: Mutex::new(None),
             secret_echo: Mutex::new(SecretEchoWindow::default()),
             secret_echo_revision: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            before_busy_login_hook: Mutex::new(None),
             login_matches: Mutex::new(Vec::new()),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
             reader_drain: Mutex::new(None),
@@ -8005,6 +8010,36 @@ impl RxShared {
             },
             window.revision,
         )
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_before_busy_login_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.before_busy_login_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn run_before_busy_login_hook_for_test(&self) {
+        let hook = self
+            .before_busy_login_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// 測試用：開啟一條在途 human 行（已送出行終止符、邊界之後還沒有 prompt），等同真實 writer 接受 Enter 之後的狀態。
+    #[cfg(feature = "test-fakes")]
+    pub fn open_human_line_for_test(self: &Arc<Self>, clock: &dyn Clock) {
+        self.record_human_tx_for_test(b"\r", clock);
+        let mut human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        human.human_line_boundary = human.human_tx_epoch.map(|epoch| (epoch, human.last_human_tx_rx_offset));
+        human.human_lines = 1;
     }
 
     /// 記下一個登入等待的結果（issue 361，OD-121 D7 b）；只有步驟與規則名稱。

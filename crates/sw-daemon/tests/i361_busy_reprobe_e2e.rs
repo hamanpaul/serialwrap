@@ -193,3 +193,49 @@ fn i361_login_match_source_is_logged_only_at_debug_level() {
         assert_eq!(lines, want, "SERIALWRAP_LOG_LEVEL={level:?}");
     }
 }
+
+#[test]
+fn i361_service_busy_reprobe_cancelled_when_half_line_appears_after_planning() {
+    let (rig, dev) = rig(FakeEnv::default(), install_replies);
+    rig.wait_state("COM0", "ATTACHED");
+    let rx = rig
+        .mgr
+        .actor_snapshot_for_test(&rig.mgr.session_ids()[0])
+        .expect("COM0 actor")
+        .0;
+    // 規劃已完成、登入執行緒送出第一個 TX 之前：human 打了半行。
+    let reached = Arc::new(AtomicUsize::new(0));
+    rx.set_before_busy_login_hook_for_test(Some(Arc::new({
+        let (rx, clock, reached) = (rx.clone(), rig.clock.clone(), reached.clone());
+        move || {
+            rx.record_human_tx_for_test(b"echo unfinished", &*clock);
+            reached.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let observed = rig.clock.mono_ns();
+    while !reprobe_planned(&rig) && reached.load(Ordering::SeqCst) == 0 {
+        assert!(
+            rig.clock.mono_ns() <= observed + T_BUSY_NS + 2_000_000_000,
+            "log 不停時未自動重探：{:?}",
+            rig.session("COM0")
+        );
+        push_log(&rig, &dev);
+    }
+    wait_until("登入執行緒到達 human 行檢查", || reached.load(Ordering::SeqCst) == 1);
+    wait_until("取消後不排退避", || !reprobe_planned(&rig));
+    for _ in 0..60 {
+        push_log(&rig, &dev);
+    }
+    let blocked = rig.session("COM0").expect("COM0");
+    assert_eq!(dev.tx_len(), 1, "取消與等待期間零 TX");
+    assert_eq!(blocked["state"], PyValue::from("ATTACHED"));
+    assert_eq!(blocked["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
+    assert_eq!(blocked["reprobe_attempts"], PyValue::from(0));
+
+    // 守門：RX 靜默滿 3 s 後，既有重探照原行為進行，不看半行。
+    for _ in 0..5 {
+        rig.clock.advance(Duration::from_secs(1));
+        rig.session("COM0").expect("COM0");
+    }
+    rig.wait_state("COM0", "READY");
+}

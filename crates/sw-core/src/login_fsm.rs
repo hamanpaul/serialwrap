@@ -77,6 +77,8 @@ pub enum LoginAbort {
     Cancelled,
     /// 保留給收斂表（08 Task 7）；merge P5 F16 後 login FSM 對部分寫出／結果不明改回 `Raised`（帶 `str(exc)`）。
     TxIncomplete,
+    /// issue 361（R361-4）：log 不停時的重探在第一個 TX 之前發現 human 行或半行在途，取消且零 TX。
+    HumanLine,
 }
 
 /// BC-20：初次 attach 的這些 readiness 終態保留已開啟的 bridge，讓 human console 能手動處理。
@@ -219,6 +221,16 @@ pub fn run_login_plan(
         )),
         LoginPlan::None | LoginPlan::CredentialsUnresolved { .. } => None,
     }
+}
+
+/// issue 361（R361-4）：log 不停時的重探專用入口（尚未接線：行為與 `run_login_plan` 相同）。
+pub fn run_login_plan_unless_human_line(
+    io: &LoginIo,
+    p: &SessionProfile,
+    plan: &LoginPlan,
+    env: &dyn SysEnv,
+) -> Option<LoginOutcome> {
+    run_login_plan(io, p, plan, env)
 }
 
 /// `err.endswith("_PROMPT_TIMEOUT")`（`login_fsm.py:57`）。

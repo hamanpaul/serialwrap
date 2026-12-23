@@ -436,6 +436,36 @@ fn i361_op3_ready_newline_log_same_chunk_ready() {
     assert_eq!(tx(&rig), T_W);
 }
 
+/// `root@opi:/` 加 260 個 `a`：prompt 結尾在第 272 個字元。
+fn long_path() -> String {
+    format!("root@opi:/{}", "a".repeat(260))
+}
+
+#[test]
+fn i361_op3_ready_long_prompt_same_line_log_ready() {
+    let prompt = format!("{}# ", long_path());
+    let rig = LoginRig::new()
+        .on_eq("", &format!("\r\n{prompt}"))
+        .on_prefix("echo __READY__", &ready_rx(&format!("{prompt}{LOG}\r\n")))
+        .build();
+    assert_eq!(probe(&rig, &op3()), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), T_P);
+}
+
+#[test]
+fn i361_op3_ready_long_line_without_prompt_not_ready() {
+    // 同樣長度、結尾不是 prompt。
+    let rig = LoginRig::new()
+        .on_eq("", &format!("\r\n{}# ", long_path()))
+        .on_prefix(
+            "echo __READY__",
+            &ready_rx(&format!("{}: {LOG}\r\n", long_path())),
+        )
+        .build();
+    assert_eq!(probe(&rig, &op3()), not_ready("READY_PROMPT_TIMEOUT"));
+    assert_eq!(tx(&rig), T_P);
+}
+
 #[test]
 fn i361_ready_anchor_requires_exact_nonce_output_line() {
     // nonce 只出現在回顯行：命令沒有真的執行，不得成立。
@@ -637,4 +667,42 @@ fn i361_console_unlock_flow_is_not_covered() {
     assert_eq!(got, failed("READY_PROMPT_TIMEOUT"));
     assert_eq!(tx(&rig), [READY_TX]);
     assert_no_361_rule(&rig);
+}
+
+// ---------------------------------------------------------------------------
+// R361-4：log 不停時的重探在第一個 TX 之前再查一次 human 行與半行
+// ---------------------------------------------------------------------------
+
+#[test]
+fn i361_busy_login_yields_to_human_line_with_zero_tx() {
+    let run = |rig: &LoginRig| {
+        run_login_plan_unless_human_line(
+            &rig.io(),
+            &custom(),
+            &LoginPlan::Probe,
+            &FakeEnv::default(),
+        )
+    };
+    let rig = || {
+        LoginRig::new()
+            .on_eq("", "\r\nroot@t:~# ")
+            .on_prefix("echo __READY__", &ready_rx("root@t:~# "))
+            .build()
+    };
+    let half_line = rig();
+    half_line
+        .rx
+        .record_human_tx_for_test(b"echo unfinished", &*half_line.clock);
+    assert_eq!(run(&half_line), Some(LoginOutcome::Aborted(LoginAbort::HumanLine)));
+    assert_eq!(half_line.tx_attempts(), 0, "半行在途：零 TX");
+
+    let line = rig();
+    line.rx.open_human_line_for_test(&*line.clock);
+    assert_eq!(run(&line), Some(LoginOutcome::Aborted(LoginAbort::HumanLine)));
+    assert_eq!(line.tx_attempts(), 0, "human 行在途：零 TX");
+
+    // 沒有 human 行時與一般登入相同。
+    let clear = rig();
+    assert_eq!(run(&clear), Some(LoginOutcome::Ready));
+    assert_eq!(tx(&clear), T_P);
 }
