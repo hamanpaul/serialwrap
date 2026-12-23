@@ -1526,12 +1526,32 @@ impl ServiceRig {
     }
 
     pub fn wait_state(&self, sel: &str, state: &str) {
-        wait_until(&format!("{sel} state={state}"), || {
-            self.session(sel)
-                .and_then(|s| s.get("state").and_then(PyValue::as_str).map(str::to_string))
-                .as_deref()
+        // 上限與 `wait_until` 相同（10 s 實時安全網）；逾時時附上 session 列（state、last_error、重探欄位）、
+        // 假時鐘與 daemon stderr 尾段，供定位「卡在哪個狀態、假時間是否已耗盡登入期限」（issue 352）。
+        let limit = Duration::from_secs(10);
+        let deadline = Instant::now() + limit;
+        loop {
+            let row = self.session(sel);
+            if row
+                .as_ref()
+                .and_then(|s| s.get("state").and_then(PyValue::as_str))
                 == Some(state)
-        });
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let row = row.map(|s| sw_proto::pyjson::dumps_dict(&s, &sw_proto::pyjson::RPC_WIRE));
+                let stderr_tail = {
+                    let lines = self.stderr_lines.lock().unwrap_or_else(|e| e.into_inner());
+                    lines[lines.len().saturating_sub(10)..].to_vec()
+                };
+                panic!(
+                    "等待逾時（{limit:?}）：{sel} state={state}；clock_ns={}；session={row:?}；stderr 尾段={stderr_tail:?}",
+                    sw_pal::traits::Clock::mono_ns(&*self.clock),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     pub fn device(&self, real_path: &str) -> &FakeDevice {
