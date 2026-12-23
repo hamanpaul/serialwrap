@@ -1025,6 +1025,56 @@ mod y12 {
         assert_eq!(dev.open_attempts(), attempts + 1, "重新插入後 COM0 只開一次埠");
     }
 
+    /// Y12a 受控交接（舊 bridge 關閉失敗）：COM1 的 handle 關閉回 `closed:false`（狀態不明）→ 交接維持阻擋，COM0 不開埠、
+    /// 維持 DETACHED，並記一則寫明關閉失敗的告警。
+    #[test]
+    fn i420_y12a_late_alias_handoff_blocked_when_old_close_fails() {
+        let (m, s, by_path, real) = late_alias_on_dynamic_com1();
+        let dev = m.serial.device(&real);
+        let attempts = dev.open_attempts();
+        dev.fail_close(sw_pal::traits::PalError::io(5, "[Errno 5] Input/output error"));
+        m.mgr.update_devices(&s.scan());
+        wait_until("交接因舊 handle 關閉失敗而告警", || {
+            m.warnings().iter().any(|w| w.contains("關閉失敗、狀態不明") && w.contains(&by_path))
+        });
+        // `update_devices` 先處理已排入的通知，之後才看裝置表。
+        m.mgr.update_devices(&s.scan());
+        assert_eq!(dev.open_attempts(), attempts, "舊 handle 狀態不明時 COM0 不得開埠");
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
+        assert!(!m.load_state_now().bindings.contains_key("t:COM0"), "{}", m.state_text());
+    }
+
+    /// Y12d × 別名晚出現：state.json 有 0.5.2 寫下、指向同一塊板 by-id 的 override，啟動時只看到 by-id（COM0 沿用
+    /// override 接上）；by-path 連結出現後 → 不需拔插，COM0 照宣告值接上、override 清掉，交接期間只有一個 reader。
+    #[test]
+    fn i420_y12d_late_alias_normalizes_legacy_override_online() {
+        let s = ScanDirs::new();
+        let node = s.node("ttyUSB0");
+        let by_id = s.by_id_link("usb-A", &node);
+        let by_path = s.by_path.join("pci-0:1.1").display().to_string();
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), by_id.clone());
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), loaded, s.dirs());
+        let first = s.scan();
+        let real = first[0].1.real_path.clone();
+        plug_scanned(&m, &first);
+        start_scanned(&m, &first);
+        m.wait_state("COM0", "READY");
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_id.as_str()));
+        s.by_path_link("pci-0:1.1", &node);
+        let opens = m.serial.device(&real).open_count();
+        m.mgr.update_devices(&s.scan());
+        wait_until("COM0 照宣告值重新開埠", || m.serial.device(&real).open_count() > opens);
+        m.wait_state("COM0", "READY");
+        assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(by_path.as_str()));
+        wait_until("override 清掉並落盤", || {
+            !m.load_state_now().bindings.contains_key("t:COM0")
+        });
+        assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
+        let dev = m.serial.device(&real);
+        assert_eq!(dev.open_attempts(), dev.open_count(), "交接期間只有一個 reader");
+    }
+
     /// Y12a 受控交接（舊名稱的開埠在途）：第一次掃描只看到 by-id，動態偵測的開埠卡在後端；by-path 連結出現後 → COM0
     /// 不得在在途的開埠結束、handle 關閉之前開埠；放行後 COM0 接上，同一實體裝置的開埠嘗試次數等於成功次數。
     #[test]
