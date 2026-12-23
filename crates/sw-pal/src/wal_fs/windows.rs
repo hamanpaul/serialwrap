@@ -10,9 +10,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileAttributesW,
+    CreateFileW, FileBasicInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileAttributesW,
     GetFileInformationByHandleEx, MoveFileExW, ReadFile, SetFilePointerEx, WriteFile,
-    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_BEGIN,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_STANDARD_INFO, OPEN_ALWAYS, OPEN_EXISTING,
 };
@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::traits::{
     windows_crt_errno, windows_crt_error, windows_win32_error, PalError, PalErrorKind, PalResult,
 };
-use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
+use crate::wal_fs::{FileIdentity, FileStamp, WalFile, WalFs, WalReadFile, WalWriteError};
 
 /// Windows WAL 檔案系統。
 pub struct WindowsWalFs;
@@ -100,6 +100,10 @@ impl WalFile for WindowsWalFile {
             Ok(())
         }
     }
+
+    fn stamp(&self) -> PalResult<FileStamp> {
+        handle_stamp(self.handle())
+    }
 }
 
 impl Drop for WindowsWalFile {
@@ -137,6 +141,11 @@ impl WalReadFile for WindowsWalReadFile {
                 Err(error) => return Err(file_error(error)),
             }
         }
+    }
+
+    fn stamp(&self) -> PalResult<FileStamp> {
+        use std::os::windows::io::AsRawHandle;
+        handle_stamp(self.file.as_raw_handle() as HANDLE)
     }
 }
 
@@ -327,6 +336,28 @@ fn file_identity(handle: HANDLE) -> PalResult<FileIdentity> {
         info.VolumeSerialNumber as u128,
         u128::from_le_bytes(info.FileId.Identifier),
     ))
+}
+
+/// 內容世代戳記（issue 272 W5）：`EndOfFile` 與 `LastWriteTime`、`ChangeTime`（100 ns 單位）。
+fn handle_stamp(handle: HANDLE) -> PalResult<FileStamp> {
+    let len = standard_info(handle)?.EndOfFile;
+    let mut info = FILE_BASIC_INFO::default();
+    // 安全性：輸出緩衝區大小符合 FILE_BASIC_INFO，handle 由呼叫端保持有效。
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    Ok(FileStamp {
+        len: u64::try_from(len).unwrap_or(0),
+        change: [info.LastWriteTime, info.ChangeTime, 0, 0],
+    })
 }
 
 fn standard_info(handle: HANDLE) -> PalResult<FILE_STANDARD_INFO> {

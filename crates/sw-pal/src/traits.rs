@@ -1010,6 +1010,8 @@ pub trait WalFile: Send {
     /// POSIX `st_nlink==0`；Windows `DeletePending`。
     fn unlinked(&self) -> PalResult<bool>;
     fn close(self: Box<Self>) -> PalResult<()>;
+    /// 呼叫當下的內容世代戳記（issue 272 W5），與 [`WalReadFile::stamp`] 同一套定義。
+    fn stamp(&self) -> PalResult<FileStamp>;
 }
 
 /// WAL 唯讀 handle（issue 272）。一次查詢只開一次檔：長度、身分與內容都取自同一個檔案，
@@ -1021,10 +1023,27 @@ pub trait WalReadFile: Send {
     fn len(&self) -> PalResult<u64>;
     /// 由 `offset` 讀入 `buf`，回傳讀到的 bytes；`0` = 已到檔尾。不移動其他 handle 的位置。
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize>;
+    /// 呼叫當下的內容世代戳記（issue 272 W5）。
+    fn stamp(&self) -> PalResult<FileStamp>;
 }
 
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct FileIdentity(pub u128, pub u128);
+
+/// 檔案內容世代戳記（issue 272 W5）：長度加上平台記錄的內容變更時間。
+///
+/// 對同一個檔案寫入或截斷都會改變它，因此兩次觀察的戳記完全相同，表示期間檔案內容沒有被改過；只比相等、不比先後。
+/// - POSIX：`st_size` 與 `st_mtime`、`st_ctime` 的秒與奈秒。
+/// - Windows：`FILE_STANDARD_INFO.EndOfFile` 與 `FILE_BASIC_INFO` 的 `LastWriteTime`、`ChangeTime`。
+/// - 替身：長度與每次改動內容就遞增的世代計數。
+///
+/// 限制：時間戳只有檔案系統的更新粒度。不支援細粒度時間戳的核心或檔案系統上，與上一次寫入落在同一個時間刻度內、
+/// 長度又相同的外部改寫可能得到相同戳記（使用端另以內容錨點把關）。
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct FileStamp {
+    pub len: u64,
+    pub change: [i64; 4],
+}
 
 /// WAL／mirror 寫入錯誤：`sent` 為失敗前已交 OS 且確認的 bytes。
 #[derive(Debug, Clone)]
