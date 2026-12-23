@@ -1119,6 +1119,11 @@ entries:
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_probe_newline_log_same_chunk
     - cargo:sw-core::i361_login_prompt_under_log::i361_op3_probe_prompt_newline_log_split_ready
     - cargo:sw-core::i361_login_prompt_under_log::i361_prpl_same_line_log_ready
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_in_middle_of_line_is_not_line_start
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_offsets_are_characters_and_window_may_be_trimmed
+    - cargo:sw-core::sw_core::login_wait::tests::i361_boundary_skips_echo_line_for_unanchored_prompt
+    - cargo:sw-core::sw_core::login_wait::tests::i361_debug_line_has_no_window_content
+    - cargo:sw-core::sw_core::login_wait::tests::i361_echo_line_requires_word_edges
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_login_match_source_is_logged_only_at_debug_level
     owner_phase: P7
   bc:BC-32:
@@ -1132,6 +1137,7 @@ entries:
     - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_rejects_bootloader_prompt
     - cargo:sw-core::i361_login_prompt_under_log::i361_ready_anchor_requires_exact_nonce_output_line
     - cargo:sw-core::i361_login_prompt_under_log::i361_uboot_hush_326_transcript_not_changed_by_361
+    - cargo:sw-core::sw_core::login_wait::tests::i361_after_nonce_requires_complete_exact_line_from_step_start
     owner_phase: P7
   bc:BC-33:
     nodeids:

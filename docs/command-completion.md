@@ -35,7 +35,7 @@ Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)
 
 **飢餓上限 C**：固定 500 ms，且不小於 2Q（鮑率約 3200 以下時由 2Q 決定），同樣不可設定。
 
-- 本命令 TX 邊界之後，第一個合格候選出現在已發布批次的時刻記為 t_c。每筆命令只記一次，之後出現的候選不重設。
+- 本命令 TX 邊界之後，第一個合格候選出現在已發布批次的時刻記為 t_c（依發布順序決定，找候選時不跳過尚未分類的批次）。之後出現的候選不重設 t_c，採用時取最新的候選。例外（C-2a）：Q 已滿、當時分類為沒有合格候選，且快照以完整行結尾時，t_c 作廢，之後出現的候選重新起算；停在半行、或 Q 未曾滿足時不作廢。
 - 靜置一直被新的 RX 重置時，t_c＋C 之後第一個可採用的快照照 Q＝0 的分類採用，取當下最新的候選。那一刻視窗若停在還沒換行的半行 log，就等下一個可採用的快照。
 - 以上限採用時，decision META 的 `reasons` 帶 `quiet_starved`；滿 Q 採用者不帶。
 - 所有 prompt 形狀同一套規則，包括純符號 prompt（例如 `~ # `）與沒有學到字面的寬鬆 regex。
@@ -48,6 +48,8 @@ Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)
 - 這時 prompt 後面已累積了 log，結果多為 `done`、`partial=true`，stdout 夾帶 prompt 之後到達的 log 行。META 的 `quiet_starved` 只表示「以上限採用」，不能分辨命令已正確結束但夾帶 log，還是輸出仍在進行就提早完成；要確認請看 raw log，或改用 `--completion-regex` 與唯一 nonce。
 - 輸出持續超過 C、且中途有 prompt 樣式的行時，仍會提早完成。
 - 期限早於 t_c＋C 時不會以上限完成，仍照期限結算；在持續印 log 的 console 上，`timeout_s` 要大於命令本身的時間加 C。
+- 期限到時（C-1a）：本命令記過 t_c 且仍有效、快照本身認不出可採用的候選、沒有 human 訊號，則再判一次候選是否還在：(a) 快照截到最後一個完整行後仍有合格候選，或 (b) t_c 那次候選所在的行仍以同一候選字面開頭。任一成立就回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`（零救援、不降級、不沖佇列，session 維持 `READY`）；都不成立才走原本的 recovery。從未記過 t_c 的命令照舊。
+- **已知限制（閘門時機）**：issue 364 的 human 行與 `pending_human` 結案維持「RX 發布當下」，不套用 Q 與 C（核可設計的 G-4、G-11 要求套用，0.5.2 未做，後續版本再處理）。human 的輸出中出現 prompt 樣式行時，閘門可能提早打開；0.5.1 沒有閘門，這不是退步。
 
 - **適用範圍**（Q 與 C 相同）：未指定 `completion_regex`、非 passthrough、非 reboot 的一般 agent `line` 命令。`background`、指定 `completion_regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加這項等待，維持各自既有的完成出口。
 - **期限優先**：命令期限與 Q 或 t_c＋C 同時到達時算期限到。期限當下只分類並擷取 partial，不補成正常成功：已有合格候選但未滿 Q 時回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不送救援鍵，session 維持 `READY`；完全沒有候選時沿用原本的 recovery。短於 Q 的 silence cutoff 不得提前結束觀察（絕對期限仍優先）。

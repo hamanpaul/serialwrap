@@ -70,5 +70,5 @@
 
 - 依 OD-96，COM6 Orange Pi 3 smoke 已知有 `session list` 欄位差異：ATTACHING 時 `attached_real_path`、`console_endpoint`、`last_tx_at`、`last_tx_age_s`、`rx_bytes_last_10s`、`rx_rate_bps`；READY 時 `last_probe_at`、`last_tx_at`、`last_tx_age_s`；dev build 的 Rust `daemon status.code_fingerprint` 為 null。這些只限 OD-96 指定 smoke 的欄位差異，並非其他平台或契約的豁免。
 - Windows Task Scheduler 在 daemon action 以非零結束時不會依 `RestartOnFailure` 自動重啟（OD-83）。需要自動重啟能力時，這仍是待改善限制；試裝時請記錄監管模式與恢復步驟。
-- 本 RC（rc.2）取代 rc.1：rc.1 在 release gate 發現回歸，依擁有者 2026-12-01 的決定修正後改發 rc.2，沒有替換 rc.1 的資產。rc.2 的 release gate 全部通過後，正式 `v0.5.1` 直接沿用本 RC 的同一份資產（SHA-256 不變）。試裝／短測結果不可標示為長跑 PASS。
+- 試裝／短測結果不可標示為長跑 PASS。
 - com0com 選用元件預設不安裝；serialwrap 不會自動開啟序列埠。若回報問題，請附作業系統、tag、bundle SHA-256、監管模式、重現步驟及脫敏後的錯誤輸出；不得附密碼或 token。

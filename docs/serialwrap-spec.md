@@ -965,14 +965,14 @@ targets:
 
 **Rust 0.5.2 差異（BC-31、BC-32、BC-33，issue 361）：console 持續印 log 時的登入**：Python 0.4.x 與 BC-26 都只看「等待者醒來那一刻」的視窗，prompt 被緊接的 log 蓋過就逾時；自動重探又要求 RX 靜默 3 秒，log 不停時永遠不觸發。Rust 0.5.2 起加上三條規則，都不改 nonce 判定、BC-26 的比對、file transfer 與命令完成判定：
 
-- **發布邊界（BC-31）**：prompt、login、password 的等待，除了目前視窗，也逐一評估「每次 RX 發布結束時的視窗狀態」，比對方式與 BC-26 相同，任一狀態命中即命中。所以 prompt 與 log 分兩次收到時（同行或換行都算），即使兩筆都已進視窗也不會錯過；所有範本適用，包括只認視窗尾端的 `.*[$#] $`。只看這一步開始之後的內容：初次 probe 從清空視窗起算，login 與 password 從等待開始起算，其餘從這一步的 TX 送出前起算。這一步 TX 的回顯行、符合 `bootloader_prompts`（未設定時用內建清單）的行、human 輸入那一行的剩餘文字都不採用。最多保留最近 1024 次發布。
-- **READY 的 nonce 輸出行（BC-32）**：只用於預設的 `ready_probe`（`echo __READY__${nonce}`）。送出 probe 之後，出現一個內容恰好等於 `__READY__<nonce>` 的完整行，而且緊接的下一行以符合 `prompt_regex` 的文字開頭時，READY 的 prompt 步驟成立，後面可以在同一行接著 log。下一行帶 nonce、以 bootloader prompt 開頭，或 probe 之後有 human 輸入時不適用。
-- **log 不停時的自動重探（BC-33）**：session 停在 `ATTACHED`，`last_error` 為 `READY_PROMPT_TIMEOUT`、`POST_LOGIN_CMD_TIMEOUT`、`BCM_PROMPT_TIMEOUT`、`SHELL_PROMPT_TIMEOUT`、`PRPL_PROMPT_TIMEOUT`、`LOGIN_PROMPT_TIMEOUT` 或 `PROMPT_UNAVAILABLE`，而且失敗之後 RX 一直沒有 3 秒的空檔時，滿 `max(30 秒, timeout_s)` 就不等靜默直接重探。每次失敗都重新計時，同一段連續失敗最多 3 次，計入 10 次總預算；到 `READY` 或 RX 靜默滿 3 秒才算另起一段。用完後回到原本的「RX 靜默 3 秒才重探」。human 最近有輸入、boot quiet、開機證據等待、`reprobe_exhausted`、`CREDENTIALS_UNRESOLVED` 與 passthrough 的既有限制全部保留；`RX_FLOOD` 仍要等靜默，`READY_NONCE_TIMEOUT` 仍不重探。
+- **發布邊界（BC-31）**：prompt、login、password 的等待，除了目前視窗，也逐一評估「每次 RX 發布結束時的視窗狀態」，比對方式與 BC-26 相同，任一狀態命中即命中。所以 prompt 與 log 分兩次收到時（同行或換行都算），即使兩筆都已進視窗也不會錯過；所有範本適用，包括只認視窗尾端的 `.*[$#] $`。只看這一步開始之後的內容：初次 probe 從清空視窗起算，login 沿用同一輪初次 probe 的邊界（前提是中間沒有清空視窗、沒有其他 TX），password 從送出帳號那一步的 TX 送出前起算，其餘從這一步的 TX 送出前起算。READY 的 prompt 步只評估內容已含本次 nonce 的發布邊界。這一步 TX 的回顯行、符合 `bootloader_prompts`（未設定時用內建清單）的行、human 輸入那一行的剩餘文字都不採用。最多保留最近 1024 次發布。
+- **READY 的 nonce 輸出行（BC-32）**：只用於預設的 `ready_probe`（`echo __READY__${nonce}`）。送出 probe 之後，出現一個內容恰好等於 `__READY__<nonce>` 的完整行，而且緊接的下一行有一段前綴（不設字元數上限）單獨以 `prompt_regex` 比對時從頭到尾都命中時，READY 的 prompt 步驟成立，前綴後面可以在同一行接著 log。下一行帶 nonce、以 bootloader prompt 開頭，或 probe 之後有 human 輸入時不適用。
+- **log 不停時的自動重探（BC-33）**：session 停在 `ATTACHED`，`last_error` 為 `READY_PROMPT_TIMEOUT`、`POST_LOGIN_CMD_TIMEOUT`、`BCM_PROMPT_TIMEOUT`、`SHELL_PROMPT_TIMEOUT`、`PRPL_PROMPT_TIMEOUT`、`LOGIN_PROMPT_TIMEOUT` 或 `PROMPT_UNAVAILABLE`，而且失敗之後 RX 一直沒有 3 秒的空檔時，滿 `max(30 秒, timeout_s)` 就不等靜默直接重探。每次失敗都重新計時，同一段連續失敗最多 3 次，計入 10 次總預算；到 `READY` 或 RX 靜默滿 3 秒才算另起一段。用完後回到原本的「RX 靜默 3 秒才重探」。human 最近有輸入、boot quiet、開機證據等待、`reprobe_exhausted`、`CREDENTIALS_UNRESOLVED` 與 passthrough 的既有限制全部保留；另外 human 行或半行在途、或有未過期的 agent interactive lease 時，這條路徑不規劃也不送出，不消耗次數（RX 靜默滿 3 秒的既有重探不看這個條件，為已知限制，與 Python 相同）；重探本身照原流程再跑一次登入探測，可能再送空行、帳號與密碼、`post_login_cmd` 與 READY probe；`RX_FLOOD` 仍要等靜默，`READY_NONCE_TIMEOUT` 仍不重探。
 - **console unlock profile 不適用**這三條規則：解鎖流程本來就要求 RX 靜默。動態偵測選範本的那一次 probe 也不變。
 
 已知限制：
 
-- prompt 與 log 在**同一次收到、同一行**時，初次 probe、密碼後與 `post_login_cmd` 後三步仍會逾時；出貨 shell 範本的 `.*[$#] $` 在同一次收到的「換行接 log」也一樣（READY 步除外，見 BC-32）。這時靠 BC-33 恢復，但重探可能再遇到同樣的情況，3 次都失敗後就要等 RX 靜默，或人工執行 `session recover`。
+- `prompt_regex` 有行尾錨點的範本（出貨 brcm、op3 與自訂 `…$`），prompt 與 log 在**同一次收到、同一行**時，初次 probe、密碼後與 `post_login_cmd` 後三步仍會逾時；prpl、Speedport 這類沒有行尾錨點的範本不受影響。出貨 op3 範本的 `.*[$#] $` 在同一次收到的「換行接 log」也一樣（READY 步除外，見 BC-32）。這時靠 BC-33 恢復，但重探可能再遇到同樣的情況，3 次都失敗後就要等 RX 靜默，或人工執行 `session recover`。
 - **寬鬆的 `prompt_regex` 可能提早命中**：發布邊界可能落在 log 行的中段。`brcm-template` 會把停在 `[ 6.0] a->` 的半行當成 prompt，`op3-template` 會把停在 `port # ` 的半行當成 prompt，`post_login_cmd` 或 READY probe 因此可能提早送出；後面的 nonce 與 READY 步仍會把關。自訂 profile 應從行首錨定並寫出主機名稱等可辨識的文字，可用 `serialwrap profile test` 離線驗證。
 - **READY 可能略早於真正的 prompt**：nonce 輸出行與 prompt 之間插進一行 log，而這行 log 的開頭剛好符合寬鬆的 `prompt_regex` 時，READY 會比 prompt 早一點成立。此時 shell 已經執行過 `echo`，影響是第一筆命令可能比 prompt 早送出。
 
