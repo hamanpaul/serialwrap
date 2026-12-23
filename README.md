@@ -47,9 +47,15 @@ and rebuild notes in [docs/architecture/README.md](docs/architecture/README.md).
 
 Requirements: x86_64, glibc >= 2.39 (Ubuntu 24.04 or later), and
 `/usr/bin/python3.12`. The daemon is the Rust `serialwrapd`, but the current
-bundle still ships a Python runtime tied to this interpreter, so `install.sh`
-checks it. You also need `curl` or `wget` to download the release, plus `jq`
-and `minicom` for human consoles. PyYAML is in the bundle.
+bundle still ships a Python runtime that runs this interpreter, so `install.sh`
+checks it. Since 0.5.3 the bundle's `py/bin/python3` is a small launcher script
+for the host's `/usr/bin/python3.12` instead of a copy of the interpreter; if
+that interpreter is missing, the launcher prints one line telling you to install
+`python3.12` and exits non-zero. You also need `curl` or `wget` to download the
+release, plus `jq` and `minicom` for human consoles. PyYAML is in the bundle.
+Since 0.5.3 each Linux release ships both `.tar.xz` and `.tar.gz` with the same
+files: `install.sh` downloads the `.tar.xz` when `xz` is installed and the
+`.tar.gz` otherwise, and checks either one against `SHA256SUMS`.
 
 ```bash
 git clone https://github.com/hamanpaul/serialwrap && cd serialwrap
@@ -60,7 +66,7 @@ sudo usermod -aG dialout "$USER" # serial device access (log in again afterwards
 ```
 
 - Arguments after `--`, and unknown options such as `--user` or `--on-demand`, are passed to `serialwrap setup`. Setup picks systemd supervision when systemd is available and on-demand otherwise. On WSL, enable systemd in `/etc/wsl.conf` and run `wsl --shutdown`.
-- Offline: `./install.sh --bundle serialwrap-<version>-linux-x86_64.tar.gz` (an unpacked bundle directory also works). `--bundle` does not check `SHA256SUMS`, so verify the file yourself.
+- Offline: `./install.sh --bundle serialwrap-<version>-linux-x86_64.tar.xz` (or `.tar.gz`; an unpacked bundle directory also works). A `.tar.xz` needs `xz`. `--bundle` does not check `SHA256SUMS`, so verify the file yourself.
 - From a checkout: `scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`. A bare `./install.sh` installs the published release, not the checkout.
 - Configuration is read from `SERIALWRAP_CONFIG`, then `~/.config/serialwrap/config.yaml`, then `/etc/serialwrap/config.yaml`. Unix sockets use mode `0660`; set `SERIALWRAP_SOCKET_GROUP` to choose the socket group.
 - Lifecycle: `serialwrap daemon restart` restarts without two readers (`service restart` under systemd). `serialwrap supervision-mode set <MODE>` switches between `on-demand`, `systemd-user`, `systemd-system`, `windows-task`, and `windows-service`. `serialwrap setup --rollback` restores the previous bundle.
@@ -302,7 +308,7 @@ The GitHub Release page text is generated from the dated `CHANGELOG.md` section 
 
 ### Linux
 
-系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但目前的 bundle 仍內附綁定此直譯器的 Python runtime，所以 `install.sh` 會檢查它。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。
+系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但目前的 bundle 仍內附執行此直譯器的 Python runtime，所以 `install.sh` 會檢查它。自 0.5.3 起，bundle 的 `py/bin/python3` 是執行主機 `/usr/bin/python3.12` 的小型啟動檔，不再內附直譯器複本；主機沒有這個直譯器時，啟動檔會印一行說明請你安裝 `python3.12`，並以非 0 結束。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。自 0.5.3 起，每個 Linux release 同時提供內容相同的 `.tar.xz` 與 `.tar.gz`：主機有 `xz` 時 `install.sh` 下載 `.tar.xz`，沒有時下載 `.tar.gz`，兩者都以 `SHA256SUMS` 核對。
 
 ```bash
 git clone https://github.com/hamanpaul/serialwrap && cd serialwrap
@@ -313,7 +319,7 @@ sudo usermod -aG dialout "$USER" # 取得序列埠權限（之後重新登入）
 ```
 
 - `--` 之後的參數，以及 `--user`、`--on-demand` 等未知選項，原樣轉給 `serialwrap setup`。有 systemd 時 setup 選 systemd 監管，否則用 on-demand。WSL 要先在 `/etc/wsl.conf` 啟用 systemd，再執行 `wsl --shutdown`。
-- 離線安裝：`./install.sh --bundle serialwrap-<版本>-linux-x86_64.tar.gz`（也接受已解開的 bundle 目錄）。`--bundle` 不檢查 `SHA256SUMS`，請自行驗證。
+- 離線安裝：`./install.sh --bundle serialwrap-<版本>-linux-x86_64.tar.xz`（或 `.tar.gz`；也接受已解開的 bundle 目錄）。`.tar.xz` 需要 `xz`。`--bundle` 不檢查 `SHA256SUMS`，請自行驗證。
 - 從 checkout 安裝：`scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`。單純 `./install.sh` 裝的是已發佈的 release，不是 checkout。
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → `/etc/serialwrap/config.yaml`。Unix socket 權限為 `0660`，可設定 `SERIALWRAP_SOCKET_GROUP` 指定 socket 群組。
 - 生命週期：`serialwrap daemon restart` 重啟時不會出現兩個 reader（systemd 模式等同 `service restart`）。`serialwrap supervision-mode set <MODE>` 在 `on-demand`、`systemd-user`、`systemd-system`、`windows-task`、`windows-service` 之間切換。`serialwrap setup --rollback` 還原上一版 bundle。

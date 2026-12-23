@@ -14,6 +14,8 @@
 
    必須看到 Linux bundle 的 `OK`；雜湊不符時不要解壓或安裝。
 
+   自 0.5.3 起，Linux 另提供內容相同的 `serialwrap-<版本>-linux-x86_64.tar.xz`，也列在 `SHA256SUMS`；主機有 `xz` 時可改取 `.tar.xz`，`install.sh --bundle` 兩種格式都接受。0.5.2 只有 `.tar.gz`。
+
 2. `install.sh` 不在 RC 資產內；請從本 RC tag 取得同版安裝器，再由 bundle 安裝／升級。將 tag 換成實際版本，例如 `v0.5.2-rc.1`；以下以 systemd-user 為例：
 
    ```bash

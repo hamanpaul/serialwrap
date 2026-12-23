@@ -12,6 +12,8 @@
 
    必須看到 Linux bundle 的 `OK`；雜湊不符時停止安裝。
 
+   自 0.5.3 起，Linux 另提供內容相同的 `serialwrap-<版本>-linux-x86_64.tar.xz`，也列在 `SHA256SUMS`；主機有 `xz` 時可改取 `.tar.xz`，`install.sh --bundle` 兩種格式都接受。0.5.2 只有 `.tar.gz`。
+
 2. `install.sh` 不在 bundle 資產內；請從正式版 tag 取得同版安裝器，再由 bundle 安裝或升級。以下以 systemd-user 為例：
 
    ```bash
