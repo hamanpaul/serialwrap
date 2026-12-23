@@ -1224,6 +1224,12 @@ impl sw_pal::traits::WalFs for SyncFailWalFs {
     fn read_all(&self, path: &Path) -> sw_pal::traits::PalResult<Option<Vec<u8>>> {
         self.0.read_all(path)
     }
+    fn open_read(
+        &self,
+        path: &Path,
+    ) -> sw_pal::traits::PalResult<Option<Box<dyn sw_pal::traits::WalReadFile>>> {
+        self.0.open_read(path)
+    }
     fn rename_noreplace_or_suffix(
         &self,
         from: &Path,

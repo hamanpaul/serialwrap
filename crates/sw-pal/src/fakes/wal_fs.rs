@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::traits::{FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalWriteError};
+use crate::traits::{
+    FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalReadFile, WalWriteError,
+};
 
 #[derive(Clone)]
 enum WriteFailure {
@@ -551,7 +553,50 @@ impl WalFile for FakeWalFile {
     }
 }
 
+/// 唯讀 handle 替身（issue 272）：綁定開檔當下的檔案節點，外部替換或改名後仍讀原檔。
+struct FakeWalReadFile {
+    path: PathBuf,
+    node: FileNode,
+    fs: Arc<Mutex<FsInner>>,
+}
+
+impl WalReadFile for FakeWalReadFile {
+    fn identity(&self) -> PalResult<FileIdentity> {
+        Ok(self.node.identity.clone())
+    }
+
+    fn len(&self) -> PalResult<u64> {
+        Ok(self.node.bytes.lock().unwrap_or_else(|e| e.into_inner()).len() as u64)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize> {
+        if let Some(pause) = begin_read(&self.fs, &self.path, false) {
+            pause.notify_paused_and_wait_release();
+        }
+        let delivered = {
+            let data = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner());
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+            let count = buf.len().min(data.len() - start);
+            buf[..count].copy_from_slice(&data[start..start + count]);
+            count
+        };
+        finish_read(&self.fs, &self.path, delivered, buf.len());
+        Ok(delivered)
+    }
+}
+
 impl WalFs for FakeWalFs {
+    fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(inner.files.get(path).map(|node| {
+            Box::new(FakeWalReadFile {
+                path: path.to_path_buf(),
+                node: node.clone(),
+                fs: Arc::clone(&self.inner),
+            }) as Box<dyn WalReadFile>
+        }))
+    }
+
     fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>> {
         if let Some(pause) = begin_read(&self.inner, path, true) {
             pause.notify_paused_and_wait_release();

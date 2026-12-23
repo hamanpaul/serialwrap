@@ -97,6 +97,13 @@ impl WalFs for TransientDirIdentityFs {
         self.inner.read_all(path)
     }
 
+    fn open_read(&self, path: &Path) -> sw_pal::PalResult<Option<Box<dyn sw_pal::WalReadFile>>> {
+        if self.fail_next_read.swap(0, Ordering::SeqCst) != 0 {
+            return Err(PalError::io(5, "[Errno 5] Input/output error"));
+        }
+        self.inner.open_read(path)
+    }
+
     fn rename_noreplace_or_suffix(
         &self,
         from: &Path,
