@@ -42,7 +42,8 @@ import pytest
 
 import fakes_suites
 import stage3_fakes as fakes
-from tools.stage3 import ab_diff, ab_manifest, ab_verdict, release_check, suites
+from tools.stage3 import ab_diff, ab_manifest, ab_verdict, bench_guard, l23_compare, release_check, side_daemon, suites
+from tools.stage3 import side_resources
 from tools.stage3 import ab_runner
 from tools.stage3.reason_codes import HarnessError
 
@@ -1069,28 +1070,6 @@ def test_not_before_taken_once_and_propagated(tmp_path, monkeypatch, value):
     assert [kwargs["not_before"] for kwargs in snapshot_kwargs] == [value, value]
     assert probe.scan_not_before and set(probe.scan_not_before) == {value}
     assert _report(res)["not_before"] == value
-
-
-@pytest.mark.parametrize("layer", ["l2", "l3"])
-def test_l2_l3_fail_closed_before_any_command(tmp_path, monkeypatch, layer):
-    """第 1 項：T6-1 對 l2／l3 在第 1 步之後、harness 身分檢查之前 fail closed，不執行任何命令。"""
-    identity_calls: list[int] = []
-    monkeypatch.setattr(ab_runner, "_harness_identity", lambda: identity_calls.append(1) or NON_ROOT)
-    repo = tmp_path / "repo"
-    path, _m = fakes_suites.layer_manifest(repo, layer=layer)
-    runner = fakes_suites.SuitesRunner()
-    probe = fakes_suites.RecordingProbe()
-    clock = fakes.FakeClock()
-    res = ab_runner.run_ab(path, out_dir=tmp_path / "out", repo_root=repo, run=runner, spawn=runner.spawn,
-                           probe=probe, clock=clock.now, sleep=clock.sleep, now=clock.iso)
-    assert (res.verdict, res.reason_code) == ("INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR")
-    assert runner.calls == []
-    assert probe.calls == []
-    assert identity_calls == []
-    assert _instance_roots(tmp_path / "out") == []
-    report = _report(res)
-    assert report["verdict"] == "INFRA_ERROR"
-    assert any("runner not delivered" in note for note in report["notes"])
 
 
 def test_out_dir_inside_repo_refused(tmp_path):
@@ -9323,6 +9302,8 @@ def _dependency_limit(limit, negative, basis, *, rounds=(None,), sides=(None,), 
             "per_argument": per_argument, "retry_on_interrupt": retry_on_interrupt}
 
 
+# 判定表列 6 最多核對幾次監聽者：動作前一次，加上等待期間每個間隔一次（餘數另算一次）。
+_LISTENER_CHECKS_PER_CALL = 1 + math.ceil(side_daemon.LISTENER_WAIT_S / side_daemon.LISTENER_POLL_S) + 1
 _DEPENDENCY_CALL_LIMITS = {
     "run.manifest_load": _dependency_limit(1, (None, None, 1, 2), "§5：manifest 在 run 前載入"),
     "run.boot_ticks": _dependency_limit(1, (None, None, 1, 2), "設計 §5：啟動觀測每次 run 一次"),
@@ -9439,6 +9420,35 @@ _DEPENDENCY_CALL_LIMITS = {
     ),
     "side.release_outcome": _dependency_limit(1, (1, "A", 1, 2), "設計 §3.4：每側 release outcome 一次",
                                                rounds=(1, 2), sides=("A", "B")),
+    # 以下只有硬體層（L2／L3）會走到；依據皆為 T6-2 L2／L3 接線設計。
+    "run.hardware_precheck": _dependency_limit(3, (None, None, 1, 4), "§2.2 GT-2：兩側各一次靜態檢查，加取 bench 設定一次"),
+    "run.bench_lock": _dependency_limit(1, (None, None, 1, 2), "§2.3 LK-1：每次 run 取鎖一次，取不到就停止，不重試"),
+    "run.bench_lock_release": _dependency_limit(
+        1, (None, None, 1, 2), "§2.3 LK-2：每次收尾嘗試放開一次；嘗試序號為 1 加故障模型的兩個中斷",
+        attempts=(1, 2, 3), per_attempt=True),
+    "side.boot_ticks": _dependency_limit(1, (1, "A", 1, 2), "s3.md 2026-12-22 第 3 條：每側起 daemon 之前取一次",
+                                          rounds=(1, 2), sides=("A", "B")),
+    "side.bench_guard": _dependency_limit(1, (1, "A", 1, 2), "§2.4 BG-1：每側起 daemon 之前核對一次",
+                                           rounds=(1, 2), sides=("A", "B")),
+    "side.activate": _dependency_limit(1, (1, "A", 1, 2), "§2.6 AC-1：每側起一次，不重試",
+                                        rounds=(1, 2), sides=("A", "B")),
+    "side.deactivate": _dependency_limit(
+        2, (1, "A", 1, 2), "§2.6 AC-4：每側停止一次；只有前一次被 K／S 打斷才再做一次，包裝嘗試最多 3 次（同 side.cleanup）",
+        rounds=(1, 2), sides=("A", "B"), attempts=(1, 2, 3), retry_on_interrupt=True),
+    "side.resources": _dependency_limit(
+        2, (1, "A", 1, 2), "§2.10 RS-1：每側清點一次；只有前一次被 K／S 打斷才再做一次，包裝嘗試最多 3 次（同 side.cleanup）",
+        rounds=(1, 2), sides=("A", "B"), attempts=(1, 2, 3), retry_on_interrupt=True),
+    "side.identity_checked": _dependency_limit(1, (1, "A", 1, 2), "§2.12 RN-3：每側核對有沒有案交給引擎一次",
+                                                rounds=(1, 2), sides=("A", "B")),
+    "round.compare_cases": _dependency_limit(1, (1, None, 1, 2), "§2.12 RN-2：每輪逐案比較一次", rounds=(1, 2)),
+    # 由掃描器計數的兩個（產品不以依賴包裝呼叫）：命令列代入與監聽者核對的 callback。
+    "side.daemon_argv": _dependency_limit(
+        1, (1, "A", 1, 2, "side.activate"), "§2.6：起、停命令每次嘗試各代入一次（純值）",
+        rounds=(1, 2), sides=("A", "B"), attempts=(1, 2, 3), per_attempt=True, per_argument=True),
+    "side.listener": _dependency_limit(
+        _LISTENER_CHECKS_PER_CALL, (1, "A", 1, _LISTENER_CHECKS_PER_CALL + 1, "side.deactivate"),
+        "§2.6 AC-2、AC-4：起之後核對一次；停止時先核對一次，判定表列 6 再依等待上限與間隔輪詢",
+        rounds=(1, 2), sides=("A", "B"), attempts=(1, 2, 3), per_attempt=True, per_argument=True),
 }
 
 _EXTERNAL_CALL_SITE_POINTS = {
@@ -9453,7 +9463,7 @@ _EXTERNAL_CALL_SITE_POINTS = {
     "ab_verdict.collect_product_failures": ("round.collect_product_failures",),
     "ab_verdict.combine": ("round.combine",),
     "release_check.CheckOutcome": ("side.release_outcome",),
-    "release_check.boot_ticks_now": ("run.boot_ticks",),
+    "release_check.boot_ticks_now": ("run.boot_ticks", "side.boot_ticks"),
     "release_check.default_probe": ("run.default_probe",),
     "release_check.snapshot_from_endpoints": ("side.snapshot",),
     "release_check.verify_released": ("side.verify_released",),
@@ -9472,6 +9482,18 @@ _EXTERNAL_CALL_SITE_POINTS = {
     "dut_state.verify_clean": ("side.verify_clean",),
     "ab_diff.diff_l15": ("round.diff_l15",),
     "ab_diff.collect_side_findings": ("side.collect_findings",),
+    "suites.static_problems": ("run.hardware_precheck",),
+    "suites.bench_settings": ("run.hardware_precheck",),
+    "suites.identity_checked": ("side.identity_checked",),
+    "bench_guard.check": ("side.bench_guard",),
+    "ab_manifest.render_argv": ("side.daemon_argv",),
+    "side_daemon.activate": ("side.activate",),
+    "side_daemon.deactivate": ("side.deactivate",),
+    "side_daemon.listener": ("side.listener",),
+    "side_resources.survey": ("side.resources",),
+    "release_check.capture_pre_stop": ("side.snapshot",),
+    "l23_compare.compare_cases": ("round.compare_cases",),
+    "l23_compare.collect_side_findings": ("side.collect_findings",),
 }
 _PASSED_CALLABLE_ARGUMENT_POINTS = {
     ("ab_manifest.verify_frozen", "run"): ("run.verify_frozen", "side.verify_frozen"),
@@ -9487,6 +9509,19 @@ _PASSED_CALLABLE_ARGUMENT_POINTS = {
     ("suites.run_side", "now"): ("side.suite",),
     ("suites.run_side", "probe"): ("side.suite",),
     ("suites.run_side", "clock"): ("side.suite",),
+    ("bench_guard.check", "probe"): ("side.bench_guard",),
+    ("bench_guard.check", "run"): ("side.bench_guard",),
+    ("side_daemon.activate", "run"): ("side.activate",),
+    ("side_daemon.deactivate", "probe"): ("side.deactivate",),
+    ("side_daemon.deactivate", "run"): ("side.deactivate",),
+    ("side_daemon.deactivate", "clock"): ("side.deactivate",),
+    ("side_daemon.deactivate", "sleep"): ("side.deactivate",),
+    ("side_resources.survey", "run"): ("side.resources",),
+    ("side_resources.survey", "clock"): ("side.resources",),
+    ("side_resources.survey", "sleep"): ("side.resources",),
+    ("release_check.capture_pre_stop", "run"): ("side.snapshot",),
+    ("release_check.capture_pre_stop", "probe"): ("side.snapshot",),
+    ("release_check.capture_pre_stop", "clock"): ("side.snapshot",),
 }
 _SCANNER_GENERATED_DEPENDENCY_POINTS = {
     "run.report_attempt", "run.result_reduce", "run.result_reduce_fallback", "run.report_build",
@@ -9549,6 +9584,8 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
         "ab_diff": ab_diff, "ab_manifest": ab_manifest, "ab_verdict": ab_verdict,
         "dut_state": dut_state, "jsonio": jsonio, "reason_codes": reason_codes,
         "release_check": release_check, "suites": suites,
+        "bench_guard": bench_guard, "l23_compare": l23_compare, "side_daemon": side_daemon,
+        "side_resources": side_resources,
     }
     directly_counted = {
         "ab_diff.collect_side_findings", "jsonio.dumps_report", "jsonio.atomic_write_text",
@@ -9576,6 +9613,8 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
             return "side.release_outcome"
         if name == "ab_diff.collect_side_findings":
             return "side.collect_findings"
+        if name in {"ab_manifest.render_argv", "side_daemon.listener"}:
+            return _EXTERNAL_CALL_SITE_POINTS[name][0]
         if context_point in _DEPENDENCY_CALL_LIMITS:
             return context_point
         return _EXTERNAL_CALL_SITE_POINTS[name][0]
@@ -9630,6 +9669,8 @@ def _scan_prepare(tmp_path, monkeypatch, scenario):
                     extra = (context[2] if context else None, caller.f_locals.get("code"))
                 elif name == "ab_manifest.runtime_digest":
                     extra = side_label
+                elif name in {"ab_manifest.render_argv", "side_daemon.listener"}:
+                    extra = context[2] if context is not None else None
                 direct_t6_entry = (caller.f_code.co_filename == _AB_RUNNER_CODE_FILE
                                    or caller.f_code.co_qualname.endswith(".counted"))
                 if point in wrapped_points and direct_t6_entry:
@@ -11287,6 +11328,9 @@ _EXCEPTION_HANDLER_AUDIT = (
      "轉換後拋出", "同 out_dir.lstat 第 1 次", ""),
     ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.rmdir")', 1,
      "轉換後拋出", "清理失敗只登記；接著重拋最早原物件或轉成 HarnessError(HARNESS_MANIFEST_INVALID)", ""),
+    ("run_ab.<locals>.acquire_bench_lock", "BlockingIOError", 'del bench_lock["fd"]', 1,
+     "入冊事件", "別的 bench 工具持有鎖：關檔後回傳受控原因，由 prepare_bench 入冊 run.bench_lock "
+     "INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides", ""),
     ("run_ab.<locals>.main_flow", "BaseException",
      '_record_interrupt(state, exc, "runner.run_side_call", round_number, label)', 1,
      "入冊事件", "runner.run_side_call；G：INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides、round_abort；"
@@ -12903,6 +12947,16 @@ _EXTERNAL_NON_DEPENDENCY_NAMES = {
     "suites.SuiteRun": "suite 結果資料型別，只用於註記與型別判斷。",
     "suites.REPORT_ENDPOINTS": "常數（報告端點檔名），不是 callable；只組成路徑。",
     "ab_manifest.FrozenTree": "凍結樹資料型別，只出現在 isinstance 型別判斷。",
+    "proc.BENCH_LOCK_FD_ENV": "常數（交給引擎的鎖編號變數名），不是 callable；只當成環境字典的鍵。",
+    "suites.BenchSettings": "bench 設定資料型別，只用於註記。",
+    "side_daemon.NOT_ENTERED": "常數（起 daemon 的結果字串），不是 callable。",
+    "side_daemon.STARTED": "常數（起 daemon 的結果字串），不是 callable。",
+    "side_daemon.START_FAILED": "常數（起 daemon 的結果字串），不是 callable。",
+    "side_daemon.NO_RETURN": "常數（起 daemon 的結果字串），不是 callable。",
+    "side_daemon.Ownership": "所有權資料型別，只用於註記。",
+    "side_daemon.Deactivation": "停止結果資料型別，只用於註記。",
+    "side_daemon.Listener": "監聽者核對結果資料型別，只用於註記。",
+    "side_resources.Survey": "清點結果資料型別，只用於註記。",
 }
 # 傳給本地函式的外部 callable：(本地函式, 位置引數索引) -> 理由；被傳的 callable 仍須在依賴上限表中有項目。
 _EXTERNAL_PASS_SITES = {
@@ -12914,6 +12968,10 @@ _EXTERNAL_PASS_SITES = {
 _EXTERNAL_REFERENCE_SITES = {
     ("getattr", "dut_state.cleanup_instance"):
         "只讀 `__code__` 供 traceback 比對（stage_cleanup 的 may_call_cleanup），不呼叫；實際呼叫仍只有區域包裝內的一處並計入 side.cleanup。",
+    ("getattr", "side_daemon.deactivate"):
+        "只讀 `__code__` 供 traceback 比對（硬體收尾段的 may_enter），不呼叫；實際呼叫只有 deactivate_daemon 內的一處並計入 side.deactivate。",
+    ("getattr", "side_resources.survey"):
+        "只讀 `__code__` 供 traceback 比對（硬體收尾段的 may_enter），不呼叫；實際呼叫只有 survey_resources 內的一處並計入 side.resources。",
 }
 # 傳給本地函式的 callback 參數：(本地函式, 位置引數索引) -> 理由。
 _CALLBACK_PASS_TARGETS = {
@@ -13080,6 +13138,7 @@ def test_r13_09_dependency_limit_table_covers_code_and_scanner_calls(tmp_path, m
         function_name = dotted(node.func)
         if function_name.split(".", 1)[0] in {
             "suites", "dut_state", "ab_diff", "ab_verdict", "release_check", "ab_manifest", "reason_codes", "jsonio",
+            "bench_guard", "l23_compare", "side_daemon", "side_resources",
         }:
             external_references.add(function_name)
             for keyword in node.keywords:
@@ -13096,6 +13155,7 @@ def test_r13_09_dependency_limit_table_covers_code_and_scanner_calls(tmp_path, m
             )
             if function_arg is not None and dotted(function_arg).split(".", 1)[0] in {
                 "suites", "dut_state", "ab_diff", "ab_verdict", "release_check", "ab_manifest", "reason_codes", "jsonio",
+                "bench_guard", "l23_compare", "side_daemon", "side_resources",
             }:
                 external_references.add(dotted(function_arg))
                 function_name = dotted(function_arg)
@@ -13259,6 +13319,11 @@ _SINGLE_STATE_CHANGE_REGISTRY = {
         (_C_R12_04, "依賴 cleanup_instance 返回後同一敘述投影成字串清單並保存（R12-04）；依賴只呼叫一次"),
     ("_run_side.<locals>.finish_owned.<locals>.stage_cleanup", "progress.cleanup_failure = _exception_label(cleanup_value)"):
         (_C_SINGLE_PURE, "格式化型別名稱與受控碼後保存一個欄位"),
+    ("run_ab.<locals>.acquire_bench_lock", 'bench_lock["fd"] = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)'):
+        (_C_R12_04, "開檔返回的描述子在同一敘述保存（R12-04）：拆成兩步時，中間被打斷共同出口就看不到要放開的鎖檔"),
+    ("_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_cleanup.<locals>.retain_run_dir",
+     "progress.cleanup_returned = [ _text(item) for item in dut_state.cleanup_instance(instance, retain_reason=reason)]"):
+        (_C_R12_04, "與 stage_cleanup 的 cleanup_instance 同形；保留目錄時依賴只查詢、不刪除，只呼叫一次"),
 }
 
 
@@ -13346,6 +13411,7 @@ _PURE_CALL_REASONS = {
 _PURE_METHOD_RECEIVER_REASONS = {
     ("get", receiver): reason for receiver, reason in {
         "_EVENT_CONTEXT": "ContextVar.get 只讀取目前事件 scope。",
+        "bench_lock": "bench_lock 是本次執行的鎖狀態 dict。",
         "chosen": "chosen 是本地判定 dict。",
         "diff": "diff 是已保存的比較結果 Mapping。",
         "event": "event 是 journal 事件 dict。",
@@ -13360,7 +13426,9 @@ _PURE_METHOD_RECEIVER_REASONS = {
         "report_refs": "report_refs 是本地 report reference dict。",
         "row": "row 是已保存的 finding dict。",
         "manifest_doc": "manifest_doc 是由 side.manifest_doc 複製出的本地 dict。",
+        "side_env": "side_env 是由 instance.env 複製出的本地 dict。",
         "state.sides": "sides 是本地 SessionProgress dict。",
+        "suite_identity": "suite_identity 是由 suite 身分文件複製出的本地 dict。",
         "trees": "trees 是本地 tree digest dict。",
         "trees.get(label, {})": "get 回傳本地 tree digest dict。",
         "winner": "winner 是已保存的 reducer 決定 dict。",
@@ -13396,6 +13464,7 @@ _MUTATING_METHOD_NAMES = {
 }
 _EXTERNAL_CALL_ROOTS = {
     "ab_diff", "ab_manifest", "ab_verdict", "dut_state", "jsonio", "reason_codes", "release_check", "suites",
+    "bench_guard", "l23_compare", "side_daemon", "side_resources",
 }
 
 
@@ -18157,11 +18226,11 @@ def test_r18_04_registered_statement_still_gets_the_comprehension_multiplicity_c
 
 
 def test_r18_04_single_state_registry_matches_the_product_ast():
-    """R18-04：登錄表固定 11 列（新增列必須改這個數字）；每列在產品中恰好出現一次，單一 Assign、恰一個狀態位置，
+    """R18-04：登錄表固定 13 列（新增列必須改這個數字）；每列在產品中恰好出現一次，單一 Assign、恰一個狀態位置，
     值內沒有入冊或狀態原語；反向樣本：值內含入冊原語、命中 0 次、多於一個狀態位置都必須被抓到。"""
     source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
     tree = ast.parse(source)
-    assert len(_SINGLE_STATE_CHANGE_REGISTRY) == 11
+    assert len(_SINGLE_STATE_CHANGE_REGISTRY) == 13
     assert _single_state_registry_problems(_SINGLE_STATE_CHANGE_REGISTRY, tree, source) == []
     row = (_C_SINGLE_PURE, "x")
     bad = 'def f(state, x):\n    x["a"] = _emit_exception(state)\n'
@@ -19023,6 +19092,17 @@ _R20_LOOP_AUDIT = {
         "排除", "外部：單側只讀收集（無副作用）", "設計 §3.3：最多兩次；失敗只記診斷，不影響外部收尾"),
     "驅動迴圈": (
         "排除", "外部：無", "每個逸出例外各處理一次（caught.pop），不是以次數為上限的重做"),
+    "hw_deactivate 停止嘗試（硬體層）": (
+        "排除", "外部：side_daemon.deactivate（送出 stop；一般例外不逸出）",
+        "與 stage_cleanup 相同：包裝嘗試 3 次、已進入外部 2 次，由 journal 與 traceback 推導。逐點中斷由 "
+        "tests/test_stage3_ab_runner_hardware.py 涵蓋；送出 stop 之後被打斷一律記釋放未確認"),
+    "hw_resources 清點嘗試（硬體層）": (
+        "排除", "外部：side_resources.survey（唯讀）", "上限同上一列；沒有清點結果時保留 RUN_DIR 並記 INFRA"),
+    "hw_cleanup 保留目錄查詢嘗試（硬體層）": (
+        "排除", "外部：dut_state.cleanup_instance 帶 retain_reason（只查詢，不刪除）", "上限同上一列，並與 side.cleanup 共用計數"),
+    "call_bench_lock_release 放開 bench 鎖（硬體層）": (
+        "排除", "外部：放開並關閉本次開的鎖檔（每一步都可重做；先解除所有權再關檔）",
+        "嘗試上限 3（1＋故障模型中斷數）；共同出口重新進入時依 released_at 判斷是否還要做"),
 }
 
 def _r20_dut_state_file():
@@ -19659,8 +19739,8 @@ _R20_POINT_AUDIT = {
     ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.started_at_fallback", jsonio.utc_now_iso, general_reason="HARNESS_SUIT', 1): ('C', 'once'),
     ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.context_copy", _copy_and_verify_candidate_context, manifest, output, s', 1): ('C', 'once'),
     ('run_ab.<locals>.main_flow', '_emit_candidate(state, "run.context_copy", "INFRA_ERROR", "HARNESS_MANIFEST_DRIFT", stop="block_side', 1): ('C', 'once'),
-    ('run_ab.<locals>.main_flow', 'state.notes.append(f"layer {manifest.layer} runner not delivered (5B-3)")', 1): ('C', 'once'),
-    ('run_ab.<locals>.main_flow', '_emit_candidate(state, "run.layer_guard", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="block_si', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', 'state.notes.extend(_hardware_gate_problems(manifest))', 1): ('C', 'once'),
+    ('run_ab.<locals>.main_flow', '_emit_candidate(state, "run.hardware_gate", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="block_', 1): ('C', 'once'),
     ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.harness_identity", _harness_identity, general_reason="HARNESS_RELEASE_', 1): ('C', 'once'),
     ('run_ab.<locals>.main_flow', '_call_dependency( state, "run.identity_projection", _project_harness_identity, identity, general_rea', 1): ('C', 'once'),
     ('run_ab.<locals>.main_flow', 'state.notes.append("harness identity is root, privileged, or unavailable")', 1): ('C', 'once'),
@@ -19855,6 +19935,37 @@ _R20_POINT_AUDIT = {
     ('_output_files', 'notes.append(f"required output file unavailable: {relative}")', 1): ('E', 'run_note'),
     # _copy_candidate_context
     ('_copy_candidate_context', 'notes.append("candidate context changed after manifest load")', 1): ('C', 'once'),
+    # 硬體層：守門、bench 鎖
+    ('run_ab.<locals>.prepare_bench', '_call_dependency( state, "run.hardware_precheck", _hardware_precheck, manifest, general_reason="HARN', 1): ('C', 'once'),
+    ('run_ab.<locals>.prepare_bench', '_emit_candidate(state, "run.hardware_precheck", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="bl', 1): ('C', 'once'),
+    ('run_ab.<locals>.prepare_bench', 'state.notes.extend(problems)', 1): ('C', 'once'),
+    ('run_ab.<locals>.prepare_bench', '_call_dependency( state, "run.bench_lock", acquire_bench_lock, settings.lock_path, general_reason="H', 1): ('C', 'once'),
+    ('run_ab.<locals>.prepare_bench', 'state.notes.append(f"bench lock unavailable: {refused_label}")', 1): ('C', 'once'),
+    ('run_ab.<locals>.prepare_bench', '_emit_candidate(state, "run.bench_lock", "INFRA_ERROR", "HARNESS_SUITE_INFRA_ERROR", stop="block_sid', 1): ('C', 'once'),
+    ('run_ab.<locals>.prepare_bench', 'state.notes.append(refused)', 1): ('C', 'once'),
+    ('run_ab.<locals>.call_bench_lock_release', '_call_dependency( state, "run.bench_lock_release", release_bench_lock, attempt=attempt, general_reas', 1): ('F', 'attempt'),
+    ('run_ab.<locals>.common_exit', 'guard("run.common_exit", call_bench_lock_release, retry_if=bench_lock_pending)', 1): ('F', 'attempt'),
+    # 硬體層：收尾段
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_capture', 'dependency("side.snapshot", "snapshot", capture_snapshot, reason="HARNESS_RELEASE_UNCONFIRMED")', 1): ('B', 'flag'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_deactivate', 'dependency( "side.deactivate", "deactivate", deactivate_daemon, reason="HARNESS_RELEASE_UNCONFIRMED"', 1): ('D', 'cleanup'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_deactivate_result', '_emit_candidate( state, "side.deactivate_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", roun', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_deactivate_result', '_abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", "; ".join(problems), owed)', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_release_result', 'progress.abort(None, "release not verified: the side daemon was never started")', 1): ('E', 'side_note'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_resources', 'dependency( "side.resources", "resources", survey_resources, reason="HARNESS_RELEASE_UNCONFIRMED", a', 1): ('D', 'cleanup'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_resources_result', '_emit_candidate( state, "side.resources_result", "INFRA_ERROR", "HARNESS_RELEASE_UNCONFIRMED", round', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_resources_result', '_abort_owed_note(progress, "HARNESS_RELEASE_UNCONFIRMED", "; ".join(problems), owed)', 1): ('A', 'count'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_cleanup.<locals>.retain_run_dir', 'dut_state.cleanup_instance(instance, retain_reason=reason)', 1): ('X', 'cleanup'),
+    ('_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_cleanup', 'dependency( "side.cleanup", "cleanup", retain_run_dir, reason="HARNESS_RELEASE_UNCONFIRMED", attempt', 1): ('D', 'cleanup'),
+    # 硬體層：起動與核對
+    ('_run_side', 'dependency("side.boot_ticks", "boot_ticks", side_start_ticks, reason="HARNESS_RELEASE_UNCONFIRMED", ', 1): ('C', 'once'),
+    ('_run_side', 'dependency( "side.bench_guard", "bench_guard", bench_guard.check, manifest.layer, reason="HARNESS_SU', 1): ('C', 'once'),
+    ('_run_side', 'progress.notes.extend(clearance.notes)', 1): ('C', 'once'),
+    ('_run_side.<locals>.activate_daemon', 'directory_notes.extend(found_notes)', 1): ('C', 'once'),
+    ('_run_side', 'dependency( "side.activate", "activate", activate_daemon, reason="HARNESS_SUITE_INFRA_ERROR", harnes', 1): ('C', 'once'),
+    ('_run_side', 'progress.notes.extend(directory_notes)', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort(None, _DUT_CLEAN_LIMIT_NOTE)', 1): ('C', 'once'),
+    ('_run_side', 'dependency( "side.identity_checked", "identity_checked", suites.identity_checked, manifest, side, su', 1): ('C', 'once'),
+    ('_run_side', 'progress.abort(None, "identity not checked: no case was executed on this side")', 1): ('C', 'once'),
 }
 
 
@@ -19949,11 +20060,11 @@ def test_r20_point_audit_table_matches_the_product_ast():
     by_kind = {}
     for kind, _line in points.values():
         by_kind[kind] = by_kind.get(kind, 0) + 1
-    assert by_kind == {"primitive": 156, "note": 29, "external": 3}, by_kind
+    assert by_kind == {"primitive": 177, "note": 35, "external": 4}, by_kind
     by_class = {}
     for category, _reason in _R20_POINT_AUDIT.values():
         by_class[category] = by_class.get(category, 0) + 1
-    assert by_class == {"A": 25, "B": 12, "C": 71, "D": 5, "E": 13, "F": 50, "G": 1, "P": 8, "X": 3}, by_class
+    assert by_class == {"A": 29, "B": 13, "C": 87, "D": 8, "E": 14, "F": 52, "G": 1, "P": 8, "X": 4}, by_class
 
 
 def test_r20_point_audit_rejects_an_unregistered_commit_point_and_a_dropped_row():
@@ -19987,11 +20098,12 @@ def test_r21_point_audit_rules_for_external_effects_and_note_writes_have_negativ
 
 
 def test_r20_external_closing_effects_are_listed_in_class_x():
-    """外部收尾效果：cleanup_instance、報告寫入、rmdir 各一個點，且都歸 X（遺漏會留下殘骸或缺報告）。"""
+    """外部收尾效果：cleanup_instance（清理與硬體層的保留查詢）、報告寫入、rmdir，且都歸 X（遺漏會留下殘骸或缺報告）。"""
     source = Path(_AB_RUNNER_CODE_FILE).read_text(encoding="utf-8")
     externals = {key: value for key, value in _r20_audit_points(source).items() if value[0] == "external"}
     assert sorted(key[1] for key in externals) == [
-        "dut_state.cleanup_instance(instance)", "jsonio.atomic_write_text(report_path, serialized)", "output.rmdir()"]
+        "dut_state.cleanup_instance(instance)", "dut_state.cleanup_instance(instance, retain_reason=reason)",
+        "jsonio.atomic_write_text(report_path, serialized)", "output.rmdir()"]
     assert all(_R20_POINT_AUDIT[key][0] == "X" for key in externals)
 
 
