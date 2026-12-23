@@ -1363,7 +1363,7 @@ def test_two_interrupts_while_releasing_lock(make_rig) -> None:
         fired, raised = _run_with_two_interrupts(rig, "release_bench_lock", line)
         report = rig.report()
         where = f"{line} {_trace(report)}"
-        assert fired and raised is fired[0], where
+        assert len(fired) == 2 and raised is fired[0], where
         _verdict(report, "ABORTED", "HARNESS_ABORTED")
         assert not rig.lock_held() and rig.lock_descriptors() == [], where
         assert report["bench_lock"]["acquired_at"] and report["bench_lock"]["released_at"], where
