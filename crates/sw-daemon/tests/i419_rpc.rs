@@ -10,10 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use support::{rx_baseline, wait_reply_published, wait_until, ServiceRig, REAL_A};
+use support::{rx_baseline, wait_reply_published, wait_until, ServiceRig, BY_ID_A, REAL_A, REAL_B};
 use sw_core::uart_bridge::RxShared;
 use sw_pal::fakes::console::FakeConsoleRef;
 use sw_pal::fakes::FakeDevice;
+use sw_pal::traits::DeviceInfo;
+use sw_proto::constants::CMD_PENDING_MAX;
 use sw_proto::pyjson::{dumps, PyDict, PyValue, RPC_WIRE};
 
 // ───────────────────────────── 共用 ─────────────────────────────
@@ -48,6 +50,12 @@ fn session_field(r: &ServiceRig, k: &str) -> PyValue {
     r.session("COM0")
         .and_then(|s| s.get(k).cloned())
         .unwrap_or(PyValue::Null)
+}
+
+fn state(r: &ServiceRig, sel: &str) -> String {
+    r.session(sel)
+        .map(|s| text(&s, "state"))
+        .unwrap_or_default()
 }
 
 fn open(r: &ServiceRig, owner: &str, timeout_s: f64) -> PyDict {
@@ -597,4 +605,262 @@ fn i419_queued_interactive_opens_lease_after_existing_lease_closed() {
     let rec = record(&r, &id);
     assert_eq!(text(&rec, "status"), "interactive", "{}", j(&rec));
     wait_until("top 送上 UART", || uart(&dev, mark) == "cat\ntop\n");
+}
+
+// ───────────────────── 既有缺陷 1：取消後的收尾清除在途指標 ─────────────────────
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Clear,
+    Detach,
+    Release,
+    Shutdown,
+    Normal,
+}
+
+/// 送一筆不會回 prompt 的命令、等它上 UART 後取消；回傳 cmd_id。
+fn cancel_running_cat(r: &ServiceRig, dev: &FakeDevice) -> String {
+    let mark = dev.tx_len();
+    let resp = r.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"cat","timeout_s":60}"#,
+    );
+    let id = text(&resp, "cmd_id");
+    assert!(!id.is_empty(), "{}", j(&resp));
+    wait_until("cat 送上 UART", || uart(dev, mark) == "cat\n");
+    let c = r.call("command.cancel", &format!(r#"{{"cmd_id":"{id}"}}"#));
+    assert_eq!(c.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&c));
+    assert_eq!(text(&record(r, &id), "status"), "canceled");
+    id
+}
+
+/// 佇列上限：第一筆卡在前景（不回 prompt），其餘入列，直到 `SESSION_QUEUE_FULL`。回傳（受理筆數, 滿額回應）。
+fn fill_queue(r: &ServiceRig, dev: &FakeDevice) -> (usize, PyDict) {
+    let mark = dev.tx_len();
+    let first = r.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"sleep 99","timeout_s":60}"#,
+    );
+    assert_eq!(first.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&first));
+    wait_until("sleep 送上 UART", || {
+        uart(dev, mark).ends_with("sleep 99\n")
+    });
+    let mut accepted = 1usize;
+    for n in 0..=CMD_PENDING_MAX {
+        let resp = r.call(
+            "command.submit",
+            &format!(r#"{{"selector":"COM0","cmd":"echo {n}","timeout_s":60}}"#),
+        );
+        if resp.get("ok") == Some(&PyValue::Bool(true)) {
+            accepted += 1;
+            continue;
+        }
+        return (accepted, resp);
+    }
+    panic!("送出超過 CMD_PENDING_MAX 筆仍未 SESSION_QUEUE_FULL");
+}
+
+fn run_cancel_then(end: End) {
+    let r = ServiceRig::ready_shell();
+    r.settle();
+    let dev = r.device(REAL_A).clone();
+    let sid = r.mgr.resolve("COM0").expect("COM0");
+    let id = cancel_running_cat(&r, &dev);
+    // 重新 attach 的登入探測（空行）常駐回 prompt（`on_tx_reply` 為一次性，開機時已用掉）。
+    dev.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
+    match end {
+        End::Clear => {
+            let resp = r.call("session.clear", r#"{"selector":"COM0"}"#);
+            assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&resp));
+            r.wait_state("COM0", "READY");
+        }
+        End::Detach => {
+            r.mgr.update_devices(&[]);
+            r.wait_state("COM0", "DETACHED");
+            r.mgr.update_devices(&[(
+                BY_ID_A.into(),
+                DeviceInfo {
+                    by_id: BY_ID_A.into(),
+                    real_path: REAL_A.into(),
+                },
+            )]);
+            r.wait_state("COM0", "READY");
+        }
+        End::Release => {
+            let rel = r.call("device.release", r#"{"selector":"COM0"}"#);
+            assert_eq!(rel.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&rel));
+            r.wait_state("COM0", "RELEASED");
+            let att = r.call("device.attach", r#"{"selector":"COM0"}"#);
+            assert_eq!(att.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&att));
+            r.wait_state("COM0", "READY");
+        }
+        End::Shutdown => {
+            r.mgr.shutdown(Duration::from_secs(5));
+        }
+        End::Normal => {
+            dev.push_rx(b"cat\r\nroot@t:/# ");
+            wait_until("worker 正常收尾", || !r.registry.is_outstanding(&id));
+        }
+    }
+    assert_eq!(
+        text(&record(&r, &id), "status"),
+        "canceled",
+        "{end:?}：命令紀錄維持 canceled"
+    );
+    assert!(
+        !r.registry.is_outstanding(&id),
+        "{end:?}：收尾後命令不得仍算在途"
+    );
+    assert_eq!(r.registry.pending(&sid), 0, "{end:?}：pending 不得多算");
+    if matches!(end, End::Shutdown) {
+        return;
+    }
+    let (accepted, full) = fill_queue(&r, &dev);
+    assert_eq!(
+        text(&full, "error_code"),
+        "SESSION_QUEUE_FULL",
+        "{end:?}：{}",
+        j(&full)
+    );
+    assert_eq!(
+        full.get("pending"),
+        Some(&PyValue::from(CMD_PENDING_MAX as i64)),
+        "{end:?}：{}",
+        j(&full)
+    );
+    assert_eq!(
+        full.get("limit"),
+        Some(&PyValue::from(CMD_PENDING_MAX as i64)),
+        "{end:?}：{}",
+        j(&full)
+    );
+    assert_eq!(
+        accepted, CMD_PENDING_MAX,
+        "{end:?}：下一批命令可用滿 CMD_PENDING_MAX"
+    );
+}
+
+#[test]
+fn i419_cancel_then_clear_releases_in_flight() {
+    run_cancel_then(End::Clear);
+}
+
+#[test]
+fn i419_cancel_then_detach_releases_in_flight() {
+    run_cancel_then(End::Detach);
+}
+
+#[test]
+fn i419_cancel_then_release_releases_in_flight() {
+    run_cancel_then(End::Release);
+}
+
+#[test]
+fn i419_cancel_then_shutdown_releases_in_flight() {
+    run_cancel_then(End::Shutdown);
+}
+
+#[test]
+fn i419_cancel_then_normal_end_releases_in_flight() {
+    run_cancel_then(End::Normal);
+}
+
+// ───────────────────── 既有缺陷 2：op 執行緒 panic ─────────────────────
+
+/// 在 COM0 的 op lane 掛一次性 panic（既有 test-fakes 掛鉤 `before_op_finished_watermark`：op 執行完、回報前）。
+fn arm_op_panic(r: &ServiceRig) {
+    current_rx(r).set_before_op_finished_watermark_hook_for_test(Some(Arc::new(|_| {
+        panic!("issue 419 測試注入：op 執行緒 panic");
+    })));
+}
+
+/// 前景命令的 op 執行緒 panic：前景槽釋放、命令以 `error`／`EXCEPTION` 結束、session 轉 `ATTACHED`；daemon 與
+/// 另一個 session 不受影響；`session recover` 之後同一條 op lane 照常執行命令。
+#[test]
+fn i419_op_panic_command_ends_exception_and_isolated() {
+    let r = ServiceRig::two_shells();
+    r.settle();
+    let dev = r.device(REAL_A).clone();
+    let dev_b = r.device(REAL_B).clone();
+    dev.on_tx_reply(b"echo hi\n", b"echo hi\r\nhi\r\nroot@t:/# ");
+    arm_op_panic(&r);
+    let resp = r.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"echo hi","timeout_s":60}"#,
+    );
+    let id = text(&resp, "cmd_id");
+    wait_until("panic 的命令結案", || done(&r, &id));
+    let rec = record(&r, &id);
+    assert_eq!(text(&rec, "status"), "error", "{}", j(&rec));
+    assert_eq!(text(&rec, "error_code"), "EXCEPTION", "{}", j(&rec));
+    wait_until("COM0 轉 ATTACHED", || state(&r, "COM0") == "ATTACHED");
+    assert_eq!(
+        session_field(&r, "foreground_busy"),
+        PyValue::Bool(false),
+        "前景槽已釋放"
+    );
+    assert_eq!(r.registry.pending(&r.mgr.resolve("COM0").unwrap()), 0);
+    // daemon 與另一個 session 不受影響。
+    let ping = r.call("health.ping", "{}");
+    assert_eq!(ping.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&ping));
+    assert_eq!(state(&r, "COM1"), "READY");
+    dev_b.on_tx_reply(b"echo b\n", b"echo b\r\nb\r\nroot@t:/# ");
+    let b = r.call(
+        "command.submit",
+        r#"{"selector":"COM1","cmd":"echo b","timeout_s":60}"#,
+    );
+    let b_id = text(&b, "cmd_id");
+    wait_until("COM1 命令結案", || done(&r, &b_id));
+    assert_eq!(text(&record(&r, &b_id), "status"), "done");
+    // COM0 經 recover 回 READY 後，同一條 op lane 照常執行。
+    let rec_resp = r.call("session.recover", r#"{"selector":"COM0"}"#);
+    assert_eq!(
+        rec_resp.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{}",
+        j(&rec_resp)
+    );
+    r.wait_state("COM0", "READY");
+    dev.on_tx_reply(b"echo again\n", b"echo again\r\nagain\r\nroot@t:/# ");
+    let again = r.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"echo again","timeout_s":60}"#,
+    );
+    let again_id = text(&again, "cmd_id");
+    wait_until("COM0 下一筆命令結案", || done(&r, &again_id));
+    assert_eq!(text(&record(&r, &again_id), "status"), "done");
+}
+
+/// interactive 命令的 op 執行緒 panic：命令 `error`／`EXCEPTION`、本命令開的 lease 關閉、session 轉 `ATTACHED`。
+#[test]
+fn i419_op_panic_interactive_command_closes_its_lease() {
+    let r = ServiceRig::ready_shell();
+    r.settle();
+    arm_op_panic(&r);
+    let rec = interactive_done(&r, "top", "agent:b");
+    assert_eq!(text(&rec, "status"), "error", "{}", j(&rec));
+    assert_eq!(text(&rec, "error_code"), "EXCEPTION", "{}", j(&rec));
+    wait_until("COM0 轉 ATTACHED", || state(&r, "COM0") == "ATTACHED");
+    assert_eq!(
+        session_field(&r, "interactive_session_id"),
+        PyValue::Null,
+        "本命令的 lease 已關閉"
+    );
+    assert_eq!(session_field(&r, "foreground_busy"), PyValue::Bool(false));
+}
+
+/// 回 RPC 的 op（`session.interactive_send`）panic：RPC 回 framing 例外（`EXCEPTION`）、session 轉 `ATTACHED`。
+#[test]
+fn i419_op_panic_interactive_send_replies_exception() {
+    let r = ServiceRig::ready_shell();
+    r.settle();
+    let a = open_ok(&r, "agent:a", 60.0);
+    arm_op_panic(&r);
+    let err = r.call_err(
+        "session.interactive_send",
+        &format!(r#"{{"interactive_id":"{a}","data":"q","encoding":"plain"}}"#),
+    );
+    assert!(err.message.contains("panic"), "{}", err.message);
+    wait_until("COM0 轉 ATTACHED", || state(&r, "COM0") == "ATTACHED");
+    assert_eq!(session_field(&r, "foreground_busy"), PyValue::Bool(false));
 }
