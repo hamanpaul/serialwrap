@@ -1161,24 +1161,41 @@ fn i363_deadline_single_newline_led_log_no_rescue() {
 }
 
 /// 候選其實是被切開的命令 echo（`xmldump 2>`＋`/dev/null`），之後命令真的卡住：候選已被推翻，照舊送救援鍵。
-/// `noisy` 時 Q 從未滿過、t_c 沒有被清除，靠「候選所在行已是命令 echo」判定推翻。
+/// `noisy` 時 Q 從未滿過、t_c 沒有作廢（期限 400 ms 早於上限），靠「候選所在行已是命令 echo」判定推翻。
 #[test]
 fn i363_deadline_overturned_candidate_still_rescues() {
     for noisy in [false, true] {
         let h = product_rig(&profile_with_regex(BRCM), READY_PROMPT);
         answer_rescue(&h);
-        let mut r = Rig::start(h, Q_115200, "xmldump 2>/dev/null", |_| {});
-        let deadline = r.t0 + 2_000 * MS;
+        let timeout = if noisy { 400 * MS } else { 2_000 * MS };
+        let mut r = Rig::start(h, Q_115200, "xmldump 2>/dev/null", |request| {
+            request.timeout_s = timeout_of(timeout);
+        });
+        let deadline = r.t0 + timeout;
         assert!(r.publish(r.t0 + MS, b"xmldump 2>"), "echo 切在 `>` 之後，暫時是尾端候選");
         assert!(!r.publish(r.t0 + 3 * MS, b"/dev/null\r\n"), "補完後是命令 echo，不是候選");
         if noisy {
-            for k in 0..=43_u64 {
+            for k in 0..=7_u64 {
                 assert!(!r.publish(r.t0 + 3 * MS + 45 * MS * (k + 1), noise(k as usize).as_bytes()));
             }
         }
         let record = r.times_out_at(deadline);
         assert_rescued(&r, &record, b"xmldump 2>/dev/null\n\x03");
     }
+}
+
+/// 輸出行在 `2>` 之後被切開而短暫像 prompt，補完整行後安靜到期限：Q 已滿、當時沒有候選，t_c 作廢（C-2a），
+/// 即使該行仍以同一段文字開頭，也照舊送救援鍵。
+#[test]
+fn i363_deadline_quiet_overturned_output_line_still_rescues() {
+    let h = product_rig(&profile_with_regex(BRCM), READY_PROMPT);
+    answer_rescue(&h);
+    let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(r.publish(r.t0 + MS, b"printf X\r\nsh -c a 2>"), "輸出行的前半暫時是尾端候選");
+    assert!(!r.publish(r.t0 + 3 * MS, b"b.log\r\n"), "補完後不是候選");
+    let record = r.times_out_at(deadline);
+    assert_rescued(&r, &record, b"printf X\n\x03");
 }
 
 /// 走既有 recovery：送出設定的救援鍵，板子回 prompt。
@@ -1325,16 +1342,20 @@ fn i363_extra_epoch_change_invalidates_tc_at_deadline() {
 // 積壓：t_c 與等待者被排程的早晚無關
 // ---------------------------------------------------------------------------
 
-/// 等待者停在 echo 批（t0＋1 ms）時，prompt 在 t0＋2 ms 發布，其後 3～6 ms 之間再發布 `extra` 批 `x`（停在半行）
-/// 才放行；7 ms 補換行，之後每 45 ms 一行完整 log。期限 504 ms 介於正確的上限（2＋500 ms）與
+/// 等待者停在 echo 批（t0＋1 ms）時，先發布 `before` 批 `y`，prompt 在 t0＋2 ms 發布，其後 3～6 ms 之間再發布
+/// `extra` 批 `x`（停在半行）才放行；7 ms 補換行，之後每 45 ms 一行完整 log。期限 504 ms 介於正確的上限（2＋500 ms）與
 /// 「從補換行那批起算」的錯誤上限（7＋500 ms）之間，所以只有 t_c＝2 ms 才會完成。
-fn backlog_row(extra: usize) {
+fn backlog_row(before: usize, extra: usize) {
     let mut r = Rig::start(product_rig(SHELL_PROFILE, READY_PROMPT), Q_115200, "printf X", |request| {
         request.timeout_s = timeout_of(504 * MS);
     });
     let t0 = r.t0;
     assert!(!r.publish(t0 + MS, b"printf X\r\n"), "只有 echo，沒有候選");
     let tc = t0 + 2 * MS;
+    for k in 1..=before as u64 {
+        advance_to(&r.h, t0 + MS + MS * k / (before as u64 + 1));
+        r.h.inject_rx_reader_processed(b"y");
+    }
     advance_to(&r.h, tc);
     r.h.inject_rx_reader_processed(b"X\r\nroot@t:/# ");
     for k in 1..=extra as u64 {
@@ -1346,7 +1367,7 @@ fn backlog_row(extra: usize) {
     assert!(r.publish(t0 + 7 * MS, b"\r\n"));
     assert_eq!(r.noise_until(0, t0 + 53 * MS, 45 * MS, tc + CAP), 10);
     let record = r.commits_at(tc + CAP);
-    r.assert_done(&record, &format!("X\n{}\n{}", "x".repeat(extra), noise_lines(0..=9)), true);
+    r.assert_done(&record, &format!("{}X\n{}\n{}", "y".repeat(before), "x".repeat(extra), noise_lines(0..=9)), true);
     r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, t0 + 458 * MS, tc + CAP);
     r.assert_tx_only(b"printf X\n");
 }
@@ -1354,19 +1375,25 @@ fn backlog_row(extra: usize) {
 /// 對照：連 prompt 共四批積壓。
 #[test]
 fn i363_backlog_four_batches_keeps_first_tc() {
-    backlog_row(3);
+    backlog_row(0, 3);
 }
 
 /// 連 prompt 共五批積壓：不得因批數而漏記第一個 t_c。
 #[test]
 fn i363_backlog_five_batches_keeps_first_tc() {
-    backlog_row(4);
+    backlog_row(0, 4);
 }
 
 /// 大量積壓（連 prompt 共 201 批）。
 #[test]
 fn i363_backlog_two_hundred_batches_keeps_first_tc() {
-    backlog_row(200);
+    backlog_row(0, 200);
+}
+
+/// 積壓超過一輪檢查的批數上限：沒處理完的批次與游標保留，接著做完才會睡眠。
+#[test]
+fn i363_backlog_beyond_one_round_keeps_first_tc() {
+    backlog_row(1_500, 4);
 }
 
 // ---------------------------------------------------------------------------
