@@ -232,7 +232,7 @@ fn i420_rpc_renamed_target_released_row_attach_uses_yaml_profile() {
 /// rank → `update_devices` → bootstrap attach）。state.json 的 0.5.2 override 指向同一塊板的 by-id、YAML 宣告 by-path，
 /// 初次掃描兩者同在（裝置來源以 `DeviceInfo.aliases` 帶出 by-path）→ COM0 照宣告值 READY；daemon 的 stderr 沒有 Y7
 /// WARNING（含還原命令 `--device-by-id` 的那則），只有清掉 override 的通知。
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[test]
 fn i420_rpc_daemon_startup_same_board_legacy_override_has_no_y7_warning() {
     const MODE: &str = "i420-y12d-startup";
