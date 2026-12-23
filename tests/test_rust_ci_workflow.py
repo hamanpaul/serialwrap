@@ -2,8 +2,9 @@
 
 以 PyYAML 解析 .github/workflows/rust.yml 與 .github/workflows/tests.yml，
 驗證 CI workflow 結構、雙平台 job 定義、依序步驟、固定版本與安全限制（無 continue-on-error）。
-另以 .github/workflows/release.yml 驗證發布前的測試 gate 與 tests.yml 同樣拆成兩個平行 job，且 publish 在任一測試 job
-失敗時不執行（擁有者 2026-12-13 裁決，見 `_assert_release_publish_split`）。
+tests.yml 的整套 pytest 分批平行、由同名 job 匯總（見 `_assert_tests_pytest_split`、`_assert_windows_pytest_split`）。
+另以 .github/workflows/release.yml 驗證發布前的測試 gate 是相同的分批結構，且 publish 在任何一批失敗時不執行
+（擁有者 2026-12-13 裁決，見 `_assert_release_publish_split`）。
 """
 
 from __future__ import annotations
@@ -384,9 +385,33 @@ def test_rust_windows_com_job():
     )
 
 
-# tests.yml 兩個平行的全套 pytest job（擁有者 2026-12-12 裁決：兩遍串在同一 job 會超過 GitHub hosted 的 6 小時上限）。
+# tests.yml 的 pytest 分批平行結構：無 re2 的整套由 pytest-shard 分批、pytest 匯總；re2 相關測試在 pytest-re2；Windows 同樣分批＋匯總。
+# 命令列釘成 literal：分批選項或 --deselect 任何一處被改動都要在這裡看得到。
 PYTEST_FULL = "python3 -m pytest -q tests/"
 RE2_MARKERS = ("re2", "redos")
+LINUX_DESELECT = (
+    "tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native",
+    "tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence",
+    "tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close",
+)
+PYTEST_PREFIX = " ".join([PYTEST_FULL, *(f"--deselect {nodeid}" for nodeid in LINUX_DESELECT), "-p scripts.ci.pytest_shard"])
+SHARD_OUTPUT = '--ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"'
+SHARD_COMMAND = f"{PYTEST_PREFIX} --ci-shard ${{{{ matrix.shard }}}}/${{{{ strategy.job-total }}}} --ci-shard-env linux {SHARD_OUTPUT}"
+RE2_COMMAND = f"{PYTEST_PREFIX} --ci-shard 1/1 --ci-shard-env linux --ci-shard-scope re2 {SHARD_OUTPUT}"
+# 部分黑箱測試需要 target/debug 的 Rust 執行檔；分批後不能依賴別批的測試順便建好。
+RUST_BUILD = "cargo build --locked -p sw-daemon -p sw-cli"
+VERIFY_TOOL = "python3 scripts/ci/shard_tests.py verify"
+EXPECT_EXCLUDED = "--expect-excluded " + " ".join(LINUX_DESELECT)
+RE2_VERIFY = f'{VERIFY_TOOL} --env linux --scope re2 --shards 1 --reports "$RUNNER_TEMP/shard" --expect-re2 present {EXPECT_EXCLUDED}'
+NOT_LABELED = "github.event.action != 'labeled'"
+NOT_CANCELLED = "${{ !cancelled() }}"
+
+
+def _shard_verify(shards: int) -> str:
+    return (
+        f'{VERIFY_TOOL} --env linux --shards {shards} --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" '
+        f"--expect-re2 absent --check-re2-scope {EXPECT_EXCLUDED}"
+    )
 
 
 def _full_pytest_steps(job: dict[str, Any]) -> list[int]:
@@ -398,135 +423,200 @@ def _step_text_without_name(step: dict[str, Any]) -> str:
     return json.dumps({k: v for k, v in step.items() if k != "name"}, ensure_ascii=False, sort_keys=True)
 
 
-def _assert_tests_pytest_split(doc: dict[str, Any]) -> None:
-    """tests.yml 的 pytest／pytest-re2 兩個平行 job 的結構不變式（拆分前由單一 job 內兩遍保證）。
+def _nameless(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in step.items() if k != "name"} for step in steps]
 
-    1. 兩個 job 都存在，彼此沒有 `needs`（平行、互不阻擋，PR #278「第一遍紅時第二遍仍跑」自然成立）。
-    2. 兩個 job 的 pytest 命令列逐字相同（覆蓋不變）；每個 job 恰好一個全套步驟、不帶條件。
-    3. google-re2 只在 pytest-re2 於 pytest 前安裝；pytest 從頭到尾不出現 re2／redos。
-    4. 證據索引檢查與兩個鎖檢查只在 pytest、都排在全套 pytest 之後並維持 `!cancelled()`（PR #278）。
-    5. 兩個 job 的 job／步驟都沒有 continue-on-error。
+
+def _assert_matrix(job: dict[str, Any], where: str) -> int:
+    """分批 matrix：批號必須是連續的 1～N（命令列以 matrix.shard/strategy.job-total 組成），且一批紅不得取消其他批。回傳 N。"""
+    strategy = job.get("strategy")
+    assert isinstance(strategy, dict) and set(strategy) == {"fail-fast", "matrix"}, f"{where} 的 strategy 只允許 fail-fast／matrix：{strategy!r}"
+    assert strategy["fail-fast"] is False, f"{where} 必須 fail-fast: false（一批紅時其餘照跑，PR #278）"
+    assert set(strategy["matrix"]) == {"shard"}, f"{where} 的 matrix 只允許 shard：{strategy['matrix']!r}"
+    shards = strategy["matrix"]["shard"]
+    assert isinstance(shards, list) and len(shards) >= 2 and shards == list(range(1, len(shards) + 1)), (
+        f"{where} 的批號必須是連續的 1～N：{shards!r}"
+    )
+    return len(shards)
+
+
+def _upload_step(platform: str) -> dict[str, Any]:
+    return {
+        "if": NOT_CANCELLED,
+        "uses": "actions/upload-artifact@v4",
+        "with": {
+            "name": f"{platform}-shard-${{{{ matrix.shard }}}}", "path": "${{ runner.temp }}/shard",
+            "if-no-files-found": "error", "overwrite": True, "retention-days": 14,
+        },
+    }
+
+
+def _download_step(platform: str) -> dict[str, Any]:
+    return {
+        "uses": "actions/download-artifact@v4",
+        "with": {"pattern": f"{platform}-shard-*", "path": "${{ runner.temp }}/shards"},
+    }
+
+
+def _assert_tests_pytest_split(doc: dict[str, Any]) -> None:
+    """tests.yml 的 pytest-shard → pytest 與 pytest-re2 的結構不變式。
+
+    1. pytest-shard、pytest-re2 沒有 `needs`（平行、互不阻擋，PR #278「第一遍紅時第二遍仍跑」）；pytest 只等 pytest-shard。
+    2. pytest 是匯總：`always()` 讓任何一批失敗／取消時仍會執行並判失敗；核對命令的批數等於 matrix 的批數，
+       並以 `needs.pytest-shard.result` 判定；本身不執行測試。
+    3. 命令列釘成 literal：兩個執行測試的 job 都收集整套 `tests/`、`--deselect` 相同，只差分批與 `--ci-shard-scope re2`。
+    4. google-re2 只在 pytest-re2 於 pytest 前安裝；pytest-shard 從頭到尾不出現 re2／redos。
+    5. 證據索引檢查與兩個鎖檢查只在 pytest、排在核對之後並維持 `!cancelled()`（PR #278）。
+    6. job 層鍵集合與步驟序列釘死；任何 job／步驟都沒有 continue-on-error，執行測試的步驟不帶 `if`／`env`。
     """
     jobs = doc.get("jobs", {})
-    assert "pytest" in jobs, "tests.yml 缺少無 re2 的 pytest job"
-    assert "pytest-re2" in jobs, "tests.yml 缺少有 re2 的 pytest-re2 job（兩遍不得再串在同一 job）"
-    base, re2 = jobs["pytest"], jobs["pytest-re2"]
-    base_steps, re2_steps = base["steps"], re2["steps"]
+    for name in ("pytest-shard", "pytest", "pytest-re2"):
+        assert name in jobs, f"tests.yml 缺少 {name} job"
+    shard, summary, re2 = jobs["pytest-shard"], jobs["pytest"], jobs["pytest-re2"]
+    assert not {"env", "defaults"} & set(doc), f"tests.yml 頂層不得有 env／defaults（例如 PYTEST_ADDOPTS 會改變選集）：{list(doc)}"
 
-    # 1. 平行：任一方向都不得有 needs。
-    for name, job in (("pytest", base), ("pytest-re2", re2)):
-        assert "needs" not in job, f"{name} 不得有 needs（兩個 job 必須平行、互不阻擋）：{job.get('needs')!r}"
-
-    # 5. 沒有 continue-on-error（job 層與步驟層）。
-    for name, job in (("pytest", base), ("pytest-re2", re2)):
-        assert "continue-on-error" not in job, f"{name} 不得設定 continue-on-error"
+    # 1／6. job 層：鍵集合、needs、if、runner；沒有 continue-on-error。
+    for name, job, keys in (
+        ("pytest-shard", shard, {"if", "runs-on", "timeout-minutes", "strategy", "steps"}),
+        ("pytest", summary, {"if", "needs", "runs-on", "steps"}),
+        ("pytest-re2", re2, {"if", "runs-on", "timeout-minutes", "steps"}),
+    ):
+        assert set(job) == keys, f"{name} 的 job 層只允許 {sorted(keys)}：{sorted(job)}"
+        assert job["runs-on"] == "ubuntu-24.04", (name, job["runs-on"])
         for step in job["steps"]:
             assert "continue-on-error" not in step, f"{name} 的步驟 {step.get('name', step.get('uses'))!r} 不得設定 continue-on-error"
-
-    # 兩個 job 的觸發條件、runner 與其餘 job 層設定（env／timeout-minutes／strategy…）、checkout、setup-python、測試相依逐字相同。
-    assert base.get("if") == re2.get("if") == "github.event.action != 'labeled'", (base.get("if"), re2.get("if"))
-    assert base.get("runs-on") == re2.get("runs-on") == "ubuntu-24.04", (base.get("runs-on"), re2.get("runs-on"))
-    assert {k: v for k, v in base.items() if k != "steps"} == {k: v for k, v in re2.items() if k != "steps"}, (
-        "pytest-re2 與 pytest 的 job 層設定（steps 以外）必須相同，不得以 env／timeout 等造成兩遍差異"
+    assert summary["needs"] == ["pytest-shard"], f"pytest 必須只等 pytest-shard：{summary['needs']!r}"
+    assert shard["if"] == re2["if"] == NOT_LABELED, (shard["if"], re2["if"])
+    assert summary["if"] == f"${{{{ always() && {NOT_LABELED} }}}}", (
+        f"pytest 匯總必須以 always() 執行（否則一批失敗時變成「略過」）：{summary['if']!r}"
     )
-    for uses in ("actions/checkout@", "actions/setup-python@"):
-        base_step = next(s for s in base_steps if str(s.get("uses", "")).startswith(uses))
-        re2_step = next((s for s in re2_steps if str(s.get("uses", "")).startswith(uses)), None)
-        assert re2_step == base_step, f"pytest-re2 的 {uses} 步驟必須與 pytest 相同：{re2_step!r} != {base_step!r}"
-    base_deps = next(s for s in base_steps if "pip install" in str(s.get("run", "")))
-    re2_deps = next((s for s in re2_steps if "pip install" in str(s.get("run", ""))), None)
-    assert re2_deps is not None and re2_deps["run"] == base_deps["run"], "pytest-re2 的測試相依安裝必須與 pytest 逐字相同"
-    assert {k: v for k, v in re2_deps.items() if k != "name"} == {k: v for k, v in base_deps.items() if k != "name"}, (
-        "pytest-re2 的測試相依安裝步驟（run 以外的 if／env 等）必須與 pytest 相同"
+    shards = _assert_matrix(shard, "pytest-shard")
+
+    # checkout、setup-python、測試相依三個 job 完全相同。
+    checkout, setup, deps = shard["steps"][:3]
+    assert str(checkout.get("uses", "")).startswith("actions/checkout@") and checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}
+    assert str(setup.get("uses", "")).startswith("actions/setup-python@") and setup["with"] == {"python-version": "3.12.3"}
+    assert set(deps) == {"name", "run"} and str(deps["run"]).startswith("python3 -m pip install "), deps
+    assert not any(marker in deps["run"] for marker in RE2_MARKERS), "測試相依不得含 re2／redos（預設安裝路徑，#91）"
+
+    # 3／4／6. 執行測試的 job：步驟序列與命令列釘死。
+    assert _nameless(shard["steps"]) == _nameless([checkout, setup, deps, {"run": RUST_BUILD}, {"run": SHARD_COMMAND}, _upload_step("linux")]), (
+        "pytest-shard 的步驟必須恰為：checkout、setup-python、測試相依、建置 Rust 執行檔、一批 pytest、上傳報告"
     )
-
-    # 2. 命令列逐字相同；每個 job 恰好一個全套 pytest、不得帶條件。
-    base_runs, re2_runs = _full_pytest_steps(base), _full_pytest_steps(re2)
-    assert len(base_runs) == 1, f"pytest 必須恰有一個全套 pytest 步驟（兩遍已拆成平行 job）：{base_runs}"
-    assert len(re2_runs) == 1, f"pytest-re2 必須恰有一個全套 pytest 步驟：{re2_runs}"
-    base_pytest, re2_pytest = base_steps[base_runs[0]], re2_steps[re2_runs[0]]
-    assert base_pytest["run"].count(PYTEST_FULL) == 1 and re2_pytest["run"].count(PYTEST_FULL) == 1
-    assert base_pytest["run"] == re2_pytest["run"], "兩個 job 的 pytest 命令列（含 --deselect）必須逐字相同"
-    for name, step in (("pytest", base_pytest), ("pytest-re2", re2_pytest)):
-        assert "if" not in step, f"{name} 的全套 pytest 步驟不得帶條件：{step.get('if')!r}"
-    assert "env" not in base_pytest and "env" not in re2_pytest, "全套 pytest 步驟不得以 env 造成兩遍差異"
-
-    # 3. re2：pytest 從頭到尾不裝，pytest-re2 在 pytest 前安裝。
-    for step in base_steps:
-        text = _step_text_without_name(step)
-        if "regen_lock.py --check --base" in text:
-            # L1 鎖步驟的 --allow-removal 清單是逐名核准的 nodeid，日後可能含 redos／re2 字樣：只掃命令本體與其餘欄位。
-            text = text.split("--allow-removal")[0]
-        assert not any(marker in text for marker in RE2_MARKERS), (
-            f"pytest（無 re2）不得出現 re2／redos：{step.get('name', step.get('uses'))!r}"
+    for step in shard["steps"]:
+        assert not any(marker in _step_text_without_name(step) for marker in RE2_MARKERS), (
+            f"pytest-shard（無 re2）不得出現 re2／redos：{step.get('name', step.get('uses'))!r}"
         )
-    assert not any(marker in json.dumps(base.get("env", {})) for marker in RE2_MARKERS), "pytest job env 不得含 re2"
-    re2_installs = [
-        i for i, step in enumerate(re2_steps)
-        if "pip install" in str(step.get("run", "")) and "google-re2" in str(step.get("run", ""))
-    ]
-    assert len(re2_installs) == 1, f"pytest-re2 必須恰有一個安裝 google-re2 的步驟：{re2_installs}"
-    assert re2_installs[0] < re2_runs[0], "pytest-re2 必須在跑 pytest 之前安裝 google-re2"
-    assert "if" not in re2_steps[re2_installs[0]], "google-re2 安裝步驟不得帶條件"
-    for index in range(re2_installs[0]):
-        assert "google-re2" not in str(re2_steps[index].get("run", "")), "google-re2 只能由專屬步驟安裝"
+    re2_install = {"run": "python3 -m pip install --disable-pip-version-check google-re2"}
+    assert _nameless(re2["steps"]) == _nameless(
+        [checkout, setup, deps, re2_install, {"run": RUST_BUILD}, {"run": RE2_COMMAND}, {"if": NOT_CANCELLED, "run": RE2_VERIFY}]
+    ), "pytest-re2 的步驟必須恰為：checkout、setup-python、測試相依、安裝 google-re2、建置 Rust 執行檔、re2 相關測試、核對"
 
-    # 4. 證據索引檢查與兩個鎖檢查：只在 pytest、排在全套 pytest 之後、維持 !cancelled()。
+    # 2／5. 匯總：不執行測試，依序為證據索引、測試相依（鎖檢查用）、下載、核對、兩個鎖檢查。
+    assert not _full_pytest_steps(summary), "pytest 是匯總，不得執行測試"
     guards = {
+        "證據索引": "tools.stage3.evidence_index",
         "L1 鎖": "regen_lock.py --check --base",
         "Stage 3 分母鎖": "tools.stage3.required_cases --check",
     }
+    found = {}
     for label, needle in guards.items():
-        in_base = [i for i, step in enumerate(base_steps) if needle in str(step.get("run", ""))]
-        assert len(in_base) == 1, f"pytest 必須恰有一個{label}檢查步驟：{in_base}"
-        assert in_base[0] > base_runs[0], f"{label}檢查必須排在全套 pytest 之後"
-        _assert_runs_after_earlier_failure(base_steps[in_base[0]], f"tests.yml pytest（{label}）")
-        assert "github.event_name == 'pull_request'" in str(base_steps[in_base[0]]["if"]), (
-            f"{label}檢查仍只在 pull_request 事件執行（需要 PR base）"
-        )
-    for needle in (*guards.values(), "tools.stage3.evidence_index"):
-        assert not any(needle in str(step.get("run", "")) for step in re2_steps), (
-            f"pytest-re2 不得重複放 {needle!r}（鎖與證據索引檢查只留在 pytest）"
-        )
-    assert any("tools.stage3.evidence_index" in str(step.get("run", "")) for step in base_steps), (
-        "Stage 3 證據索引逐提交檢查必須留在 pytest job"
-    )
+        matches = [step for step in summary["steps"] if needle in str(step.get("run", ""))]
+        assert len(matches) == 1, f"pytest 必須恰有一個{label}檢查步驟：{len(matches)}"
+        found[label] = matches[0]
+        for name, job in (("pytest-shard", shard), ("pytest-re2", re2)):
+            assert not any(needle in str(step.get("run", "")) for step in job["steps"]), f"{name} 不得重複放{label}檢查"
+    for label in ("L1 鎖", "Stage 3 分母鎖"):
+        _assert_runs_after_earlier_failure(found[label], f"tests.yml pytest（{label}）")
+        assert "github.event_name == 'pull_request'" in str(found[label]["if"]), f"{label}檢查仍只在 pull_request 事件執行（需要 PR base）"
+    lock_command = str(found["L1 鎖"]["run"]).split("--allow-removal")[0]
+    assert "pip install" not in lock_command, "鎖檢查步驟不得夾帶安裝"
+    verify = {
+        "if": NOT_CANCELLED,
+        "env": {"SHARD_RESULT": "${{ needs.pytest-shard.result }}"},
+        "run": _shard_verify(shards),
+    }
+    assert _nameless(summary["steps"]) == _nameless([
+        checkout, setup, found["證據索引"], deps, {"if": NOT_CANCELLED, **_download_step("linux")}, verify, found["L1 鎖"], found["Stage 3 分母鎖"],
+    ]), "pytest 的步驟必須恰為：checkout、setup-python、證據索引、測試相依、下載報告、核對（批數等於 matrix）、L1 鎖、Stage 3 分母鎖"
 
-    # pytest 只允許這七步（依原順序）：checkout、setup-python、證據索引、測試相依、全套 pytest、L1 鎖、Stage 3 分母鎖；
-    # 不得夾帶會改變測試環境或選集的額外步驟（與 pytest-re2 對稱）。
-    base_checkout = next(s for s in base_steps if str(s.get("uses", "")).startswith("actions/checkout@"))
-    base_setup = next(s for s in base_steps if str(s.get("uses", "")).startswith("actions/setup-python@"))
-    base_evidence = next(s for s in base_steps if "tools.stage3.evidence_index" in str(s.get("run", "")))
-    base_l1 = next(s for s in base_steps if "regen_lock.py --check --base" in str(s.get("run", "")))
-    base_denominator = next(s for s in base_steps if "tools.stage3.required_cases --check" in str(s.get("run", "")))
-    assert base_steps == [base_checkout, base_setup, base_evidence, base_deps, base_pytest, base_l1, base_denominator], (
-        "pytest 的步驟必須恰為：checkout、setup-python、證據索引、測試相依、全套 pytest、L1 鎖、Stage 3 分母鎖"
-    )
 
-    # pytest-re2 只允許這五步（依序）：checkout、setup-python、測試相依、安裝 google-re2、全套 pytest；
-    # 不得夾帶會改變測試環境或選集的額外步驟（刪檔、改 env、改 conftest…）。
-    re2_checkout = next(s for s in re2_steps if str(s.get("uses", "")).startswith("actions/checkout@"))
-    re2_setup = next(s for s in re2_steps if str(s.get("uses", "")).startswith("actions/setup-python@"))
-    assert re2_steps == [re2_checkout, re2_setup, re2_deps, re2_steps[re2_installs[0]], re2_pytest], (
-        "pytest-re2 的步驟必須恰為：checkout、setup-python、測試相依、安裝 google-re2、全套 pytest"
+def _assert_windows_pytest_split(doc: dict[str, Any]) -> None:
+    """pytest-windows-shard → pytest-windows：分批、匯總與合併 artifact 的結構不變式。"""
+    jobs = doc.get("jobs", {})
+    shard, summary = jobs["pytest-windows-shard"], jobs["pytest-windows"]
+    assert set(shard) == {"if", "runs-on", "timeout-minutes", "strategy", "env", "steps"}, sorted(shard)
+    assert set(summary) == {"if", "needs", "runs-on", "steps"}, sorted(summary)
+    assert shard["if"] == NOT_LABELED and shard["runs-on"] == "windows-latest"
+    assert summary["if"] == f"${{{{ always() && {NOT_LABELED} }}}}" and summary["needs"] == ["pytest-windows-shard"]
+    shards = _assert_matrix(shard, "pytest-windows-shard")
+    for name, job in (("pytest-windows-shard", shard), ("pytest-windows", summary)):
+        for step in job["steps"]:
+            assert "continue-on-error" not in step, f"{name} 的步驟不得設定 continue-on-error"
+    pytest_steps = [step for step in shard["steps"] if "python -m pytest" in str(step.get("run", ""))]
+    assert len(pytest_steps) == 1 and "if" not in pytest_steps[0]
+    command = " ".join(str(pytest_steps[0]["run"]).split())
+    assert command.startswith('python -m pytest -q tests -m "core_portable or windows_native" --deselect ')
+    assert command.endswith(
+        "-p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env windows "
+        '--ci-shard-out "${{ runner.temp }}/shard" --junitxml="${{ runner.temp }}/shard/junit.xml"'
     )
+    assert pytest_steps[0]["env"] == {"SW_RESOURCE_REPORT": "${{ runner.temp }}/shard/resource-report-windows.json", "PYTHONUTF8": "1"}
+    assert _nameless(shard["steps"])[-1] == _upload_step("windows")
+    steps = _nameless(summary["steps"])
+    assert not any("pytest -q" in str(step.get("run", "")) for step in steps), "pytest-windows 是匯總，不得執行測試"
+    assert steps[2] == {"if": NOT_CANCELLED, **_download_step("windows")}
+    assert steps[3] == {
+        "if": NOT_CANCELLED,
+        "env": {"SHARD_RESULT": "${{ needs.pytest-windows-shard.result }}"},
+        "run": (
+            f'{VERIFY_TOOL} --env windows --shards {shards} --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" '
+            "--expect-re2 absent --merged-junit junit-windows.xml --merged-resource-report resource-report-windows.json"
+        ),
+    }
+    # 既有 artifact 的名稱與檔名不變。
+    assert steps[4]["uses"] == "actions/upload-artifact@v4" and steps[4]["with"]["name"] == "l1-windows"
+    assert steps[4]["with"]["path"].split() == ["resource-report-windows.json", "junit-windows.xml"]
+    assert len(steps) == 5
 
 
 def test_tests_workflow_pytest_split_into_parallel_jobs():
-    """tests.yml 的無 re2／有 re2 兩遍已拆成平行的 pytest／pytest-re2 job，結構不變式見 `_assert_tests_pytest_split`。"""
-    _assert_tests_pytest_split(_load_yaml(TESTS_YML))
+    """tests.yml 的整套 pytest 已分批平行，結構不變式見 `_assert_tests_pytest_split`、`_assert_windows_pytest_split`。"""
+    doc = _load_yaml(TESTS_YML)
+    _assert_tests_pytest_split(doc)
+    _assert_windows_pytest_split(doc)
+
+
+def _test_step(doc, job="pytest-shard"):
+    return doc["jobs"][job]["steps"][_full_pytest_steps(doc["jobs"][job])[0]]
 
 
 def _mutate_re2_needs_pytest(doc):
     doc["jobs"]["pytest-re2"]["needs"] = "pytest"
 
 
-def _mutate_pytest_needs_re2(doc):
-    doc["jobs"]["pytest"]["needs"] = ["pytest-re2"]
+def _mutate_shard_needs_re2(doc):
+    doc["jobs"]["pytest-shard"]["needs"] = ["pytest-re2"]
+
+
+def _mutate_summary_needs_dropped(doc):
+    del doc["jobs"]["pytest"]["needs"]
+
+
+def _mutate_summary_skipped_when_a_shard_fails(doc):
+    doc["jobs"]["pytest"]["if"] = NOT_LABELED
+
+
+def _mutate_summary_not_cancelled_instead_of_always(doc):
+    doc["jobs"]["pytest"]["if"] = f"${{{{ !cancelled() && {NOT_LABELED} }}}}"
 
 
 def _mutate_drop_re2_job(doc):
     del doc["jobs"]["pytest-re2"]
+
+
+def _mutate_drop_summary_job(doc):
+    del doc["jobs"]["pytest"]
 
 
 def _mutate_re2_missing_labeled_guard(doc):
@@ -547,46 +637,113 @@ def _mutate_re2_deps_differ(doc):
     step["run"] = step["run"].replace("pyserial==3.5 ", "")
 
 
+def _mutate_matrix_shard_dropped(doc):
+    doc["jobs"]["pytest-shard"]["strategy"]["matrix"]["shard"].pop()
+
+
+def _mutate_matrix_shard_repeated(doc):
+    doc["jobs"]["pytest-shard"]["strategy"]["matrix"]["shard"][-1] = 1
+
+
+def _mutate_matrix_excludes_a_shard(doc):
+    doc["jobs"]["pytest-shard"]["strategy"]["matrix"]["exclude"] = [{"shard": 2}]
+
+
+def _mutate_fail_fast(doc):
+    doc["jobs"]["pytest-shard"]["strategy"]["fail-fast"] = True
+
+
+def _mutate_verify_expects_fewer_shards(doc):
+    step = _guard_step(doc, VERIFY_TOOL)
+    step["run"] = step["run"].replace(f"--shards {len(doc['jobs']['pytest-shard']['strategy']['matrix']['shard'])} ", "--shards 2 ")
+
+
+def _mutate_verify_ignores_shard_result(doc):
+    step = _guard_step(doc, VERIFY_TOOL)
+    step["run"] = step["run"].replace('--needs-result "$SHARD_RESULT" ', "")
+
+
+def _mutate_verify_reads_other_result(doc):
+    _guard_step(doc, VERIFY_TOOL)["env"]["SHARD_RESULT"] = "success"
+
+
+def _mutate_verify_drops_re2_scope_check(doc):
+    step = _guard_step(doc, VERIFY_TOOL)
+    step["run"] = step["run"].replace("--check-re2-scope ", "")
+
+
+def _mutate_verify_removed(doc):
+    doc["jobs"]["pytest"]["steps"].remove(_guard_step(doc, VERIFY_TOOL))
+
+
+def _mutate_verify_swallows_failure(doc):
+    _guard_step(doc, VERIFY_TOOL)["run"] += " || true"
+
+
+def _mutate_re2_verify_removed(doc):
+    doc["jobs"]["pytest-re2"]["steps"].remove(_guard_step(doc, VERIFY_TOOL, "pytest-re2"))
+
+
+def _mutate_shard_rust_build_removed(doc):
+    doc["jobs"]["pytest-shard"]["steps"].remove(_guard_step(doc, RUST_BUILD, "pytest-shard"))
+
+
+def _mutate_shard_upload_removed(doc):
+    doc["jobs"]["pytest-shard"]["steps"].pop()
+
+
+def _mutate_shard_upload_shares_one_name(doc):
+    doc["jobs"]["pytest-shard"]["steps"][-1]["with"]["name"] = "linux-shard"
+
+
 def _mutate_re2_command_drops_deselect(doc):
-    step = doc["jobs"]["pytest-re2"]["steps"][_full_pytest_steps(doc["jobs"]["pytest-re2"])[0]]
-    step["run"] = step["run"].replace(
-        " --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close", "")
+    step = _test_step(doc, "pytest-re2")
+    step["run"] = step["run"].replace(f" --deselect {LINUX_DESELECT[2]}", "")
 
 
 def _mutate_base_command_adds_flag(doc):
-    step = doc["jobs"]["pytest"]["steps"][_full_pytest_steps(doc["jobs"]["pytest"])[0]]
-    step["run"] += " -x"
+    _test_step(doc)["run"] += " -x"
+
+
+def _mutate_base_command_narrows_selection(doc):
+    step = _test_step(doc)
+    step["run"] = step["run"].replace("python3 -m pytest -q tests/ ", "python3 -m pytest -q tests/ --ignore=tests/test_wal.py ")
+
+
+def _mutate_base_scope_reduced_to_re2(doc):
+    step = _test_step(doc)
+    step["run"] = step["run"].replace("--ci-shard-env linux ", "--ci-shard-env linux --ci-shard-scope re2 ")
 
 
 def _mutate_re2_command_narrows_selection(doc):
-    step = doc["jobs"]["pytest-re2"]["steps"][_full_pytest_steps(doc["jobs"]["pytest-re2"])[0]]
-    step["run"] = step["run"].replace("python3 -m pytest -q tests/ ", "python3 -m pytest -q tests/test_wal.py ")
+    step = _test_step(doc, "pytest-re2")
+    step["run"] = step["run"].replace("python3 -m pytest -q tests/ ", "python3 -m pytest -q tests/ -k matcher ")
 
 
 def _mutate_re2_pytest_step_conditional(doc):
-    step = doc["jobs"]["pytest-re2"]["steps"][_full_pytest_steps(doc["jobs"]["pytest-re2"])[0]]
-    step["if"] = "${{ github.event_name == 'pull_request' }}"
+    _test_step(doc, "pytest-re2")["if"] = "${{ github.event_name == 'pull_request' }}"
 
 
-def _mutate_second_full_pass_back_in_pytest(doc):
-    steps = doc["jobs"]["pytest"]["steps"]
-    index = _full_pytest_steps(doc["jobs"]["pytest"])[0]
-    steps.insert(index + 1, copy.deepcopy(steps[index]))
+def _mutate_shard_pytest_step_conditional(doc):
+    _test_step(doc)["if"] = "${{ matrix.shard != 3 }}"
 
 
-def _mutate_re2_install_inside_pytest(doc):
-    steps = doc["jobs"]["pytest"]["steps"]
-    index = _full_pytest_steps(doc["jobs"]["pytest"])[0]
-    steps.insert(index, {"name": "安裝 google-re2", "run": "python3 -m pip install --disable-pip-version-check google-re2"})
+def _mutate_full_pass_back_in_summary(doc):
+    doc["jobs"]["pytest"]["steps"].insert(4, {"name": "整套", "run": PYTEST_FULL})
 
 
-def _mutate_re2_in_pytest_dependency_install(doc):
-    step = next(s for s in doc["jobs"]["pytest"]["steps"] if "pip install" in str(s.get("run", "")))
+def _mutate_re2_install_inside_shard(doc):
+    steps = doc["jobs"]["pytest-shard"]["steps"]
+    steps.insert(3, {"name": "安裝 google-re2", "run": "python3 -m pip install --disable-pip-version-check google-re2"})
+
+
+def _mutate_re2_in_shard_dependency_install(doc):
+    step = next(s for s in doc["jobs"]["pytest-shard"]["steps"] if "pip install" in str(s.get("run", "")))
     step["run"] += " google-re2"
 
 
-def _mutate_redos_extra_in_pytest(doc):
-    step = next(s for s in doc["jobs"]["pytest"]["steps"] if "pip install" in str(s.get("run", "")))
+def _mutate_redos_extra_in_shard(doc):
+    step = next(s for s in doc["jobs"]["pytest-shard"]["steps"] if "pip install" in str(s.get("run", "")))
     step["run"] += " 'serialwrap[redos]'"
 
 
@@ -628,16 +785,18 @@ def _mutate_denominator_lock_loses_pull_request(doc):
     _guard_step(doc, "tools.stage3.required_cases --check")["if"] = "${{ !cancelled() }}"
 
 
-def _mutate_l1_lock_before_pytest(doc):
+def _move_before_verify(doc, needle):
     steps = doc["jobs"]["pytest"]["steps"]
-    lock = steps.pop(next(i for i, s in enumerate(steps) if "regen_lock.py --check --base" in str(s.get("run", ""))))
-    steps.insert(_full_pytest_steps(doc["jobs"]["pytest"])[0], lock)
+    step = steps.pop(next(i for i, s in enumerate(steps) if needle in str(s.get("run", ""))))
+    steps.insert(next(i for i, s in enumerate(steps) if VERIFY_TOOL in str(s.get("run", ""))), step)
 
 
-def _mutate_denominator_lock_before_pytest(doc):
-    steps = doc["jobs"]["pytest"]["steps"]
-    lock = steps.pop(next(i for i, s in enumerate(steps) if "tools.stage3.required_cases --check" in str(s.get("run", ""))))
-    steps.insert(_full_pytest_steps(doc["jobs"]["pytest"])[0], lock)
+def _mutate_l1_lock_before_verify(doc):
+    _move_before_verify(doc, "regen_lock.py --check --base")
+
+
+def _mutate_denominator_lock_before_verify(doc):
+    _move_before_verify(doc, "tools.stage3.required_cases --check")
 
 
 def _mutate_lock_moved_to_re2_job(doc):
@@ -650,16 +809,16 @@ def _mutate_lock_duplicated_in_re2_job(doc):
     doc["jobs"]["pytest-re2"]["steps"].append(copy.deepcopy(_guard_step(doc, "tools.stage3.required_cases --check")))
 
 
-def _mutate_evidence_index_duplicated_in_re2_job(doc):
-    doc["jobs"]["pytest-re2"]["steps"].append(copy.deepcopy(_guard_step(doc, "tools.stage3.evidence_index")))
+def _mutate_evidence_index_duplicated_in_shard_job(doc):
+    doc["jobs"]["pytest-shard"]["steps"].append(copy.deepcopy(_guard_step(doc, "tools.stage3.evidence_index")))
 
 
 def _mutate_re2_job_env_changes_selection(doc):
     doc["jobs"]["pytest-re2"]["env"] = {"PYTEST_ADDOPTS": "-k not test_wal"}
 
 
-def _mutate_re2_job_timeout_differs(doc):
-    doc["jobs"]["pytest-re2"]["timeout-minutes"] = 30
+def _mutate_workflow_env_changes_selection(doc):
+    doc["env"] = {"PYTEST_ADDOPTS": "-k not test_wal"}
 
 
 def _mutate_re2_deps_step_conditional(doc):
@@ -671,9 +830,9 @@ def _mutate_re2_extra_step_before_pytest(doc):
     steps.insert(_full_pytest_steps(doc["jobs"]["pytest-re2"])[0], {"name": "清掉測試", "run": "rm -rf tests/contract_blackbox"})
 
 
-def _mutate_pytest_extra_step_before_pytest(doc):
-    steps = doc["jobs"]["pytest"]["steps"]
-    steps.insert(_full_pytest_steps(doc["jobs"]["pytest"])[0], {"name": "清掉測試", "run": "rm -rf tests/contract_blackbox"})
+def _mutate_shard_extra_step_before_pytest(doc):
+    steps = doc["jobs"]["pytest-shard"]["steps"]
+    steps.insert(_full_pytest_steps(doc["jobs"]["pytest-shard"])[0], {"name": "清掉測試", "run": "rm -rf tests/contract_blackbox"})
 
 
 def _mutate_pytest_extra_step_at_end(doc):
@@ -686,7 +845,7 @@ def _mutate_pytest_steps_reordered(doc):
 
 
 def _mutate_re2_in_both_dependency_installs(doc):
-    for name in ("pytest", "pytest-re2"):
+    for name in ("pytest-shard", "pytest", "pytest-re2"):
         next(s for s in doc["jobs"][name]["steps"] if "pip install" in str(s.get("run", "")))["run"] += " google-re2"
 
 
@@ -700,12 +859,20 @@ def _mutate_job_continue_on_error(doc):
     doc["jobs"]["pytest-re2"]["continue-on-error"] = True
 
 
+def _mutate_shard_job_continue_on_error(doc):
+    doc["jobs"]["pytest-shard"]["continue-on-error"] = True
+
+
 def _mutate_pytest_step_continue_on_error(doc):
-    doc["jobs"]["pytest"]["steps"][_full_pytest_steps(doc["jobs"]["pytest"])[0]]["continue-on-error"] = True
+    _test_step(doc)["continue-on-error"] = True
 
 
 def _mutate_re2_pytest_step_continue_on_error(doc):
-    doc["jobs"]["pytest-re2"]["steps"][_full_pytest_steps(doc["jobs"]["pytest-re2"])[0]]["continue-on-error"] = "true"
+    _test_step(doc, "pytest-re2")["continue-on-error"] = "true"
+
+
+def _mutate_verify_step_continue_on_error(doc):
+    _guard_step(doc, VERIFY_TOOL)["continue-on-error"] = True
 
 
 def _mutate_lock_step_continue_on_error(doc):
@@ -714,20 +881,41 @@ def _mutate_lock_step_continue_on_error(doc):
 
 TESTS_SPLIT_MUTATIONS = [
     _mutate_re2_needs_pytest,
-    _mutate_pytest_needs_re2,
+    _mutate_shard_needs_re2,
+    _mutate_summary_needs_dropped,
+    _mutate_summary_skipped_when_a_shard_fails,
+    _mutate_summary_not_cancelled_instead_of_always,
     _mutate_drop_re2_job,
+    _mutate_drop_summary_job,
     _mutate_re2_missing_labeled_guard,
     _mutate_runner_differs,
     _mutate_re2_setup_python_differs,
     _mutate_re2_deps_differ,
+    _mutate_matrix_shard_dropped,
+    _mutate_matrix_shard_repeated,
+    _mutate_matrix_excludes_a_shard,
+    _mutate_fail_fast,
+    _mutate_verify_expects_fewer_shards,
+    _mutate_verify_ignores_shard_result,
+    _mutate_verify_reads_other_result,
+    _mutate_verify_drops_re2_scope_check,
+    _mutate_verify_removed,
+    _mutate_verify_swallows_failure,
+    _mutate_re2_verify_removed,
+    _mutate_shard_rust_build_removed,
+    _mutate_shard_upload_removed,
+    _mutate_shard_upload_shares_one_name,
     _mutate_re2_command_drops_deselect,
     _mutate_base_command_adds_flag,
+    _mutate_base_command_narrows_selection,
+    _mutate_base_scope_reduced_to_re2,
     _mutate_re2_command_narrows_selection,
     _mutate_re2_pytest_step_conditional,
-    _mutate_second_full_pass_back_in_pytest,
-    _mutate_re2_install_inside_pytest,
-    _mutate_re2_in_pytest_dependency_install,
-    _mutate_redos_extra_in_pytest,
+    _mutate_shard_pytest_step_conditional,
+    _mutate_full_pass_back_in_summary,
+    _mutate_re2_install_inside_shard,
+    _mutate_re2_in_shard_dependency_install,
+    _mutate_redos_extra_in_shard,
     _mutate_re2_installed_after_pytest,
     _mutate_re2_never_installed,
     _mutate_re2_installed_with_the_dependencies,
@@ -735,23 +923,25 @@ TESTS_SPLIT_MUTATIONS = [
     _mutate_denominator_lock_loses_cancelled,
     _mutate_l1_lock_uses_always,
     _mutate_denominator_lock_loses_pull_request,
-    _mutate_l1_lock_before_pytest,
-    _mutate_denominator_lock_before_pytest,
+    _mutate_l1_lock_before_verify,
+    _mutate_denominator_lock_before_verify,
     _mutate_lock_moved_to_re2_job,
     _mutate_lock_duplicated_in_re2_job,
-    _mutate_evidence_index_duplicated_in_re2_job,
-    _mutate_pytest_extra_step_before_pytest,
+    _mutate_evidence_index_duplicated_in_shard_job,
+    _mutate_shard_extra_step_before_pytest,
     _mutate_pytest_extra_step_at_end,
     _mutate_pytest_steps_reordered,
     _mutate_re2_in_both_dependency_installs,
     _mutate_re2_install_hidden_in_lock_command,
     _mutate_re2_job_env_changes_selection,
-    _mutate_re2_job_timeout_differs,
+    _mutate_workflow_env_changes_selection,
     _mutate_re2_deps_step_conditional,
     _mutate_re2_extra_step_before_pytest,
     _mutate_job_continue_on_error,
+    _mutate_shard_job_continue_on_error,
     _mutate_pytest_step_continue_on_error,
     _mutate_re2_pytest_step_continue_on_error,
+    _mutate_verify_step_continue_on_error,
     _mutate_lock_step_continue_on_error,
 ]
 
@@ -776,9 +966,51 @@ def test_tests_workflow_split_invariants_ignore_re2_words_in_allow_removal_list(
     _assert_tests_pytest_split(doc)
 
 
-# ---- release.yml 的 publish 測試 gate（擁有者 2026-12-13 裁決：比照 tests.yml 拆成兩個平行 job） ----
-# 原本 publish 一個 job 內串兩遍整套 pytest 再 build／發布，同樣有 GitHub hosted 6 小時上限的風險。
+def _wmut_summary_not_always(doc):
+    doc["jobs"]["pytest-windows"]["if"] = NOT_LABELED
+
+
+def _wmut_matrix_and_count_differ(doc):
+    doc["jobs"]["pytest-windows-shard"]["strategy"]["matrix"]["shard"].append(
+        len(doc["jobs"]["pytest-windows-shard"]["strategy"]["matrix"]["shard"]) + 1)
+
+
+def _wmut_marker_narrowed(doc):
+    step = next(s for s in doc["jobs"]["pytest-windows-shard"]["steps"] if "python -m pytest" in str(s.get("run", "")))
+    step["run"] = step["run"].replace("core_portable or windows_native", "windows_native")
+
+
+def _wmut_result_not_checked(doc):
+    step = _guard_step(doc, VERIFY_TOOL, "pytest-windows")
+    step["run"] = step["run"].replace('--needs-result "$SHARD_RESULT" ', "")
+
+
+def _wmut_artifact_renamed(doc):
+    doc["jobs"]["pytest-windows"]["steps"][-1]["with"]["name"] = "l1-windows-merged"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [_wmut_summary_not_always, _wmut_matrix_and_count_differ, _wmut_marker_narrowed, _wmut_result_not_checked, _wmut_artifact_renamed],
+    ids=lambda fn: fn.__name__.removeprefix("_wmut_"),
+)
+def test_windows_workflow_split_invariants_reject_mutation(mutation):
+    original = _load_yaml(TESTS_YML)
+    _assert_windows_pytest_split(original)
+    mutated = copy.deepcopy(original)
+    mutation(mutated)
+    assert mutated != original, f"{mutation.__name__} 沒有實際改動 workflow，破壞無效"
+    with pytest.raises(AssertionError):
+        _assert_windows_pytest_split(mutated)
+
+
+# ---- release.yml 的 publish 測試 gate（擁有者 2026-12-13 裁決拆成獨立 job；分批結構與 tests.yml 相同） ----
+RELEASE_SHARD_JOB = "publish-pytest-shard"
+# publish 直接等待的兩個測試 gate：publish-pytest 是各批的匯總，publish-pytest-re2 自行核對。
 RELEASE_TEST_JOBS = ("publish-pytest", "publish-pytest-re2")
+# 實際執行 pytest 的 job。
+RELEASE_RUN_JOBS = (RELEASE_SHARD_JOB, "publish-pytest-re2")
+RELEASE_ALL_TEST_JOBS = (RELEASE_SHARD_JOB, *RELEASE_TEST_JOBS)
 # 發布鏈上的 job 共同的前置：policy check、tag 分類、RC 探測。
 RELEASE_GATE_NEEDS = {"project-policy", "classify-tag", "find-rc-assets"}
 # GitHub 的狀態函式不分大小寫；`needs.x.result == 'success'` 不是函式呼叫，不在此列。
@@ -796,12 +1028,6 @@ def _needs(job: dict[str, Any]) -> set[str]:
     return {needs} if isinstance(needs, str) else set(needs)
 
 
-def _single_full_pytest(job: dict[str, Any], where: str) -> dict[str, Any]:
-    indexes = _full_pytest_steps(job)
-    assert len(indexes) == 1, f"{where} 必須恰有一個全套 pytest 步驟：{indexes}"
-    return job["steps"][indexes[0]]
-
-
 def _first_step(steps: list[dict[str, Any]], predicate, where: str) -> dict[str, Any]:
     step = next((s for s in steps if predicate(s)), None)
     assert step is not None, f"{where} 缺少必要步驟"
@@ -809,37 +1035,34 @@ def _first_step(steps: list[dict[str, Any]], predicate, where: str) -> dict[str,
 
 
 def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[str, Any]) -> None:
-    """release.yml 的 publish 測試 gate 結構不變式（拆分前由 publish 同一 job 內兩遍保證）。
+    """release.yml 的 publish 測試 gate 結構不變式。
 
-    1. publish-pytest／publish-pytest-re2 兩個 job 存在，彼此沒有 `needs`（平行、互不阻擋）；`needs` 精確等於
-       發布鏈共同前置；publish 的 `needs` 為該前置加上兩個測試 job；下游 job 對 publish 的 `needs` 不變。
-    2. 兩個測試 job 的 `if` 與 publish 逐字相同，且 publish 的 `if` 釘成原條件 literal（tag push／kind=release／has_rc=false，
-       workflow_dispatch 補件路徑與 RC 都不觸發；下游 exe／Linux bundle 同一條件）；publish、兩個測試 job 與其下游 job 的 `if` 都不得出現狀態函式（保持隱含 success()，
-       任一測試 job 失敗或被略過就不發布）。
-    3. 兩個測試 job 的 job 層鍵集合、runner、權限逐字釘死；步驟序列釘死為
-       publish-pytest＝checkout、setup-python、測試相依、pytest；publish-pytest-re2＝checkout、setup-python、測試相依、
-       安裝 google-re2、pytest；不得夾帶改變測試環境或選集的額外步驟。
-    4. 兩個 job 的 pytest 命令列（含全部 `--deselect`）與測試相依安裝、google-re2 安裝，逐字等於 tests.yml 對應 job
-       （跨檔比對：兩邊同時被改成同一個錯誤也要被抓到）；每個步驟只允許 name／run，不得帶 `if`／`env`／`shell`。
-    5. google-re2 只在 publish-pytest-re2 於 pytest 前安裝；publish-pytest 與 publish 從頭到尾不出現 re2／redos。
+    1. `needs`：publish-pytest-shard、publish-pytest-re2 只等發布鏈共同前置（彼此平行）；publish-pytest 另等 publish-pytest-shard；
+       publish 為前置加上 publish-pytest 與 publish-pytest-re2；下游 job 對 publish 的 `needs` 不變。
+    2. 三個測試 job 的 `if` 與 publish 逐字相同，且 publish 的 `if` 釘成原條件 literal（tag push／kind=release／has_rc=false，
+       workflow_dispatch 補件路徑與 RC 都不觸發；下游 exe／Linux bundle 同一條件）；這些 `if` 都不得出現狀態函式（保持隱含 success()，
+       任何一批失敗、取消或被略過就不發布）。
+    3. 測試 job 的 job 層鍵集合、runner、權限逐字釘死；步驟序列釘死，不得夾帶改變測試環境或選集的額外步驟。
+    4. 批數、測試相依、google-re2 安裝、pytest 命令列（含全部 `--deselect`）、上傳／下載與核對命令，逐字等於 tests.yml 對應步驟
+       （跨檔比對：兩邊同時被改成同一個錯誤也要被抓到）；執行測試的步驟只允許 name／run。
+    5. google-re2 只在 publish-pytest-re2 於 pytest 前安裝；publish-pytest-shard 與 publish 從頭到尾不出現 re2／redos。
     6. publish 不再出現 pytest；其餘步驟維持：verify tag、安裝 build 相依、build wheel、建 Release、上傳。
     7. 發布鏈上沒有任何 job 或步驟設定 continue-on-error。
     """
     assert not {"env", "defaults"} & set(release_doc), (
-        f"release.yml 頂層不得有 env／defaults（會讓兩個測試 job 的環境與 tests.yml 不同，例如 PYTEST_ADDOPTS）：{list(release_doc)}"
+        f"release.yml 頂層不得有 env／defaults（會讓測試 job 的環境與 tests.yml 不同，例如 PYTEST_ADDOPTS）：{list(release_doc)}"
     )
     jobs = release_doc.get("jobs", {})
-    for name in (*RELEASE_TEST_JOBS, "publish"):
-        assert name in jobs, f"release.yml 缺少 {name} job（發布前的測試 gate 必須拆成兩個平行 job）"
-    base, re2, publish = jobs["publish-pytest"], jobs["publish-pytest-re2"], jobs["publish"]
-    base_steps, re2_steps = base["steps"], re2["steps"]
-    test_jobs = (("publish-pytest", base), ("publish-pytest-re2", re2))
+    for name in (*RELEASE_ALL_TEST_JOBS, "publish"):
+        assert name in jobs, f"release.yml 缺少 {name} job"
+    shard, summary, re2, publish = (jobs[name] for name in (*RELEASE_ALL_TEST_JOBS, "publish"))
 
-    # 1. needs：精確集合，兩個測試 job 互不等待，publish 等兩者，下游 job 對 publish 的 needs 不變。
-    for name, job in test_jobs:
-        assert _needs(job) == RELEASE_GATE_NEEDS, (
-            f"{name} 的 needs 必須恰為 {sorted(RELEASE_GATE_NEEDS)}（兩個測試 job 必須平行、互不阻擋）：{job.get('needs')!r}"
+    # 1. needs：精確集合。
+    for name in RELEASE_RUN_JOBS:
+        assert _needs(jobs[name]) == RELEASE_GATE_NEEDS, (
+            f"{name} 的 needs 必須恰為 {sorted(RELEASE_GATE_NEEDS)}（執行測試的 job 必須平行、互不阻擋）：{jobs[name].get('needs')!r}"
         )
+    assert _needs(summary) == RELEASE_GATE_NEEDS | {RELEASE_SHARD_JOB}, f"publish-pytest 必須等全部批次：{summary.get('needs')!r}"
     assert _needs(publish) == RELEASE_GATE_NEEDS | set(RELEASE_TEST_JOBS), (
         f"publish 的 needs 必須恰為 {sorted(RELEASE_GATE_NEEDS)} 加上 publish-pytest 與 publish-pytest-re2（任一測試 job 失敗就不發布）：{publish.get('needs')!r}"
     )
@@ -848,9 +1071,9 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
             f"{name} 對 publish 的 needs 不得改變：{jobs[name].get('needs')!r}"
         )
 
-    # 2. if：發布鏈上的 if 都不得有狀態函式；publish 釘成原條件 literal，兩個測試 job 與下游 job 的 if 與其逐字相同。
+    # 2. if：發布鏈上的 if 都不得有狀態函式；publish 釘成原條件 literal，測試 job 與下游 job 的 if 與其逐字相同。
     # 先查狀態函式，錯誤訊息才會指出是 always()／!cancelled() 這類放行失敗測試的寫法；再釘 literal 擋其他放寬（如 `||`）。
-    for name in ("publish", *RELEASE_TEST_JOBS, "publish-windows-exe", "publish-linux-bundle"):
+    for name in ("publish", *RELEASE_ALL_TEST_JOBS, "publish-windows-exe", "publish-linux-bundle"):
         condition = str(jobs[name].get("if", ""))
         assert not STATUS_FUNCTION.search(condition), (
             f"{name} 的 if 不得使用狀態函式（always()／!cancelled() 等會讓測試 job 失敗時仍發布；須保持隱含 success()）：{condition!r}"
@@ -858,82 +1081,56 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
     assert publish.get("if") == RELEASE_PUBLISH_IF, (
         f"publish 的 if 必須維持原條件（只在 tag push、正式版、無有效 RC 時執行；補件與 RC 路徑不得發布）：{publish.get('if')!r}"
     )
-    for name, job in test_jobs:
-        assert job.get("if") == publish.get("if"), f"{name} 的 if 必須與 publish 逐字相同：{job.get('if')!r} != {publish.get('if')!r}"
+    for name in RELEASE_ALL_TEST_JOBS:
+        assert jobs[name].get("if") == RELEASE_PUBLISH_IF, f"{name} 的 if 必須與 publish 逐字相同：{jobs[name].get('if')!r}"
     for name in ("publish-windows-exe", "publish-linux-bundle"):
         assert jobs[name].get("if") == RELEASE_PUBLISH_IF, f"{name} 的 if 不得改變（與 publish 同一條件）：{jobs[name].get('if')!r}"
 
-    # 3. job 層：鍵集合、runner、權限；步驟序列。
-    for name, job in test_jobs:
-        assert set(job) == {"if", "runs-on", "needs", "permissions", "steps"}, (
-            f"{name} 的 job 層只允許 if／runs-on／needs／permissions／steps（不得以 env／timeout／strategy／continue-on-error 造成兩遍差異）：{sorted(job)}"
-        )
+    # 3. job 層：鍵集合、runner、權限、批數。
+    common = {"if", "runs-on", "needs", "permissions", "steps"}
+    for name, keys in (
+        (RELEASE_SHARD_JOB, common | {"timeout-minutes", "strategy"}),
+        ("publish-pytest", common),
+        ("publish-pytest-re2", common | {"timeout-minutes"}),
+    ):
+        job = jobs[name]
+        assert set(job) == keys, f"{name} 的 job 層只允許 {sorted(keys)}（不得以 env／continue-on-error 等改變測試）：{sorted(job)}"
         assert job["runs-on"] == "ubuntu-24.04", f"{name} 必須 runs-on: ubuntu-24.04：{job['runs-on']!r}"
         assert job["permissions"] == {"contents": "read"}, f"{name} 的權限必須只有 contents: read：{job['permissions']!r}"
+    tests_jobs = tests_doc["jobs"]
+    _assert_matrix(shard, RELEASE_SHARD_JOB)
+    assert shard["strategy"] == tests_jobs["pytest-shard"]["strategy"], "publish-pytest-shard 的分批必須與 tests.yml 的 pytest-shard 相同"
+    for name, reference in ((RELEASE_SHARD_JOB, "pytest-shard"), ("publish-pytest-re2", "pytest-re2")):
+        assert jobs[name]["timeout-minutes"] == tests_jobs[reference]["timeout-minutes"], f"{name} 的 timeout-minutes 必須與 tests.yml 相同"
 
-    base_checkout = _first_step(base_steps, lambda s: str(s.get("uses", "")).startswith("actions/checkout@"), "publish-pytest checkout")
-    base_setup = _first_step(base_steps, lambda s: str(s.get("uses", "")).startswith("actions/setup-python@"), "publish-pytest setup-python")
-    assert set(base_checkout) == {"name", "uses", "with"} and base_checkout["with"] == {"fetch-depth": 0, "persist-credentials": False}, (
-        f"checkout 必須完整歷史（fetch-depth: 0，架構證據綁定歷史 revision）且不保留憑證：{base_checkout!r}"
-    )
-    assert set(base_setup) == {"name", "uses", "with"} and base_setup["with"] == {"python-version": "3.12.3"}, (
-        f"setup-python 必須釘 CPython 3.12.3：{base_setup!r}"
-    )
-    re2_checkout = _first_step(re2_steps, lambda s: str(s.get("uses", "")).startswith("actions/checkout@"), "publish-pytest-re2 checkout")
-    re2_setup = _first_step(re2_steps, lambda s: str(s.get("uses", "")).startswith("actions/setup-python@"), "publish-pytest-re2 setup-python")
-    assert _step_text_without_name(re2_checkout) == _step_text_without_name(base_checkout), (
-        f"兩個測試 job 的 checkout 必須相同：{re2_checkout!r} != {base_checkout!r}"
-    )
-    assert _step_text_without_name(re2_setup) == _step_text_without_name(base_setup), (
-        f"兩個測試 job 的 setup-python 必須相同：{re2_setup!r} != {base_setup!r}"
-    )
-
-    # （第 5 點先於逐字比對檢查，錯誤訊息才會指出 re2 位置不對）re2 只在 publish-pytest-re2：publish-pytest 與 publish 從頭到尾不出現 re2／redos（step name 不在此限）。
-    for name, steps in (("publish-pytest", base_steps), ("publish", publish["steps"])):
-        for step in steps:
-            text = _step_text_without_name(step)
-            assert not any(marker in text for marker in RE2_MARKERS), (
+    # 5. re2 只在 publish-pytest-re2（先於逐字比對檢查，錯誤訊息才會指出 re2 位置不對；step name 不在此限）。
+    for name in (RELEASE_SHARD_JOB, "publish"):
+        for step in jobs[name]["steps"]:
+            assert not any(marker in _step_text_without_name(step) for marker in RE2_MARKERS), (
                 f"{name} 不得出現 re2／redos：{step.get('name', step.get('uses'))!r}"
             )
-
-    # tests.yml 的對照步驟（跨檔基準）。
-    tests_jobs = tests_doc["jobs"]
-    ref_base_pytest = _single_full_pytest(tests_jobs["pytest"], "tests.yml pytest")
-    ref_re2_pytest = _single_full_pytest(tests_jobs["pytest-re2"], "tests.yml pytest-re2")
-    ref_deps = _first_step(tests_jobs["pytest"]["steps"], lambda s: "pip install" in str(s.get("run", "")), "tests.yml pytest 測試相依")
-    ref_re2_install = _first_step(
-        tests_jobs["pytest-re2"]["steps"], lambda s: "google-re2" in str(s.get("run", "")), "tests.yml pytest-re2 google-re2 安裝"
-    )
-
-    base_deps = _first_step(base_steps, lambda s: "pip install" in str(s.get("run", "")), "publish-pytest 測試相依")
-    re2_deps = _first_step(re2_steps, lambda s: "pip install" in str(s.get("run", "")), "publish-pytest-re2 測試相依")
-    base_pytest = _single_full_pytest(base, "publish-pytest")
-    re2_pytest = _single_full_pytest(re2, "publish-pytest-re2")
-    re2_installs = [i for i, s in enumerate(re2_steps) if "google-re2" in str(s.get("run", ""))]
+    re2_installs = [i for i, s in enumerate(re2["steps"]) if "google-re2" in str(s.get("run", ""))]
     assert len(re2_installs) == 1, f"publish-pytest-re2 必須恰有一個安裝 google-re2 的步驟：{re2_installs}"
-    re2_install = re2_steps[re2_installs[0]]
-    re2_pytest_index = _full_pytest_steps(re2)[0]
-    assert re2_installs[0] < re2_pytest_index, "publish-pytest-re2 必須在跑 pytest 之前安裝 google-re2"
+    re2_pytests = _full_pytest_steps(re2)
+    assert len(re2_pytests) == 1 and re2_installs[0] < re2_pytests[0], "publish-pytest-re2 必須在跑 pytest 之前安裝 google-re2"
 
-    # 4. 與 tests.yml 逐字相同；步驟只允許 name／run。
-    for where, step, reference in (
-        ("publish-pytest 測試相依", base_deps, ref_deps),
-        ("publish-pytest-re2 測試相依", re2_deps, ref_deps),
-        ("publish-pytest 的 pytest", base_pytest, ref_base_pytest),
-        ("publish-pytest-re2 的 pytest", re2_pytest, ref_re2_pytest),
-        ("publish-pytest-re2 的 google-re2 安裝", re2_install, ref_re2_install),
-    ):
-        assert step["run"] == reference["run"], f"{where} 必須與 tests.yml 對應步驟逐字相同：{step['run']!r} != {reference['run']!r}"
-        assert set(step) == {"name", "run"}, f"{where} 只允許 name／run，不得帶 if／env／shell 等欄位：{sorted(step)}"
-    assert base_pytest["run"] == re2_pytest["run"], "兩個測試 job 的 pytest 命令列（含 --deselect）必須逐字相同"
-    assert base_pytest["run"].count(PYTEST_FULL) == 1 and re2_pytest["run"].count(PYTEST_FULL) == 1
-
-    assert base_steps == [base_checkout, base_setup, base_deps, base_pytest], (
-        "publish-pytest 的步驟必須恰為：checkout、setup-python、測試相依、全套 pytest"
+    # 3／4. 步驟序列逐字等於 tests.yml 對應 job（name 可不同）；匯總去掉只屬於 PR 的證據索引、鎖檢查與其相依安裝。
+    assert _nameless(shard["steps"]) == _nameless(tests_jobs["pytest-shard"]["steps"]), (
+        "publish-pytest-shard 的步驟必須與 tests.yml 的 pytest-shard 逐字相同"
     )
-    assert re2_steps == [re2_checkout, re2_setup, re2_deps, re2_install, re2_pytest], (
-        "publish-pytest-re2 的步驟必須恰為：checkout、setup-python、測試相依、安裝 google-re2、全套 pytest"
+    # 發布鏈以隱含 success() 前進：核對步驟不帶 if。
+    assert _nameless(re2["steps"]) == [{k: v for k, v in step.items() if k != "if"} for step in _nameless(tests_jobs["pytest-re2"]["steps"])], (
+        "publish-pytest-re2 的步驟必須與 tests.yml 的 pytest-re2 逐字相同（核對步驟不帶 if）"
     )
+    verify = _first_step(tests_jobs["pytest"]["steps"], lambda s: VERIFY_TOOL in str(s.get("run", "")), "tests.yml pytest 核對")
+    assert _nameless(summary["steps"]) == _nameless([
+        *tests_jobs["pytest-shard"]["steps"][:2],
+        _download_step("linux"),
+        {"env": {"SHARD_RESULT": f"${{{{ needs.{RELEASE_SHARD_JOB}.result }}}}"}, "run": verify["run"]},
+    ]), "publish-pytest 的步驟必須恰為：checkout、setup-python、下載報告、核對（命令與 tests.yml 逐字相同）"
+    for name in RELEASE_RUN_JOBS:
+        step = jobs[name]["steps"][_full_pytest_steps(jobs[name])[0]]
+        assert set(step) == {"name", "run"}, f"{name} 的 pytest 步驟只允許 name／run，不得帶 if／env／shell 等欄位：{sorted(step)}"
 
     # 6. publish 不再跑 pytest；其餘步驟維持原順序。
     for step in publish["steps"]:
@@ -961,14 +1158,14 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
     assert "build" in build_deps and "wheel" in build_deps, "publish 的 build 相依安裝必須含 build 與 wheel"
 
     # 7. 發布鏈上沒有 continue-on-error（job 層與步驟層）。
-    for name in ("publish", *RELEASE_TEST_JOBS, "publish-windows-exe", "publish-linux-bundle"):
+    for name in ("publish", *RELEASE_ALL_TEST_JOBS, "publish-windows-exe", "publish-linux-bundle"):
         assert "continue-on-error" not in jobs[name], f"{name} 不得設定 continue-on-error"
         for step in jobs[name]["steps"]:
             assert "continue-on-error" not in step, f"{name} 的步驟 {step.get('name', step.get('uses'))!r} 不得設定 continue-on-error"
 
 
 def test_release_workflow_publish_tests_split_into_parallel_jobs():
-    """release.yml 的 publish 已把無 re2／有 re2 兩遍 pytest 拆成平行的 publish-pytest／publish-pytest-re2 job，
+    """release.yml 的 publish 測試 gate 與 tests.yml 相同地分批平行（publish-pytest-shard → publish-pytest、publish-pytest-re2），
     結構不變式見 `_assert_release_publish_split`。"""
     _assert_release_publish_split(_load_yaml(RELEASE_YML), _load_yaml(TESTS_YML))
 
@@ -998,12 +1195,12 @@ def _rmut_publish_if_failure_or(doc):
 
 
 def _rmut_all_three_ifs_always(doc):
-    for name in ("publish", *RELEASE_TEST_JOBS):
+    for name in ("publish", *RELEASE_ALL_TEST_JOBS):
         _rjob(doc, name)["if"] = _rjob(doc, name)["if"].replace("${{ ", "${{ always() && ", 1)
 
 
 def _rmut_all_three_ifs_uppercase_status_function(doc):
-    for name in ("publish", *RELEASE_TEST_JOBS):
+    for name in ("publish", *RELEASE_ALL_TEST_JOBS):
         _rjob(doc, name)["if"] = _rjob(doc, name)["if"].replace("${{ ", "${{ Always() && ", 1)
 
 
@@ -1021,7 +1218,7 @@ def _rmut_linux_bundle_if_not_cancelled(doc):
 
 def _rmut_all_three_ifs_widened_with_or(doc):
     # 三者仍逐字相同、關鍵字仍在、也沒有狀態函式，但有效 RC 的正式 tag 會讓 legacy wheel 發布與 promote 同時執行（違反 OD-104）。
-    for name in ("publish", *RELEASE_TEST_JOBS):
+    for name in ("publish", *RELEASE_ALL_TEST_JOBS):
         condition = _rjob(doc, name)["if"]
         _rjob(doc, name)["if"] = condition.replace(" }}", " || needs.find-rc-assets.outputs.has_rc == 'true' }}", 1)
 
@@ -1090,7 +1287,7 @@ def _rmut_re2_if_drops_has_rc(doc):
 
 def _rmut_all_three_ifs_drop_push(doc):
     # 三者仍逐字相同，但 workflow_dispatch 補件路徑會重發 wheel：必須由「含 push」的斷言抓到。
-    for name in ("publish", *RELEASE_TEST_JOBS):
+    for name in ("publish", *RELEASE_ALL_TEST_JOBS):
         _rjob(doc, name)["if"] = _rjob(doc, name)["if"].replace("github.event_name == 'push' && ", "", 1)
 
 
@@ -1100,13 +1297,13 @@ def _rmut_re2_command_drops_deselect(doc):
 
 
 def _rmut_pytest_command_adds_flag(doc):
-    step = _rpytest(doc, "publish-pytest")
+    step = _rpytest(doc, RELEASE_SHARD_JOB)
     step["run"] = step["run"].replace(PYTEST_FULL, PYTEST_FULL + " -x", 1)
 
 
 def _rmut_both_commands_drop_same_deselect(doc):
     # 兩邊仍彼此相同；只有與 tests.yml 的跨檔比對抓得到。
-    for name in RELEASE_TEST_JOBS:
+    for name in RELEASE_RUN_JOBS:
         step = _rpytest(doc, name)
         step["run"] = step["run"].replace(
             " --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence", "", 1
@@ -1114,18 +1311,18 @@ def _rmut_both_commands_drop_same_deselect(doc):
 
 
 def _rmut_both_commands_narrow_selection(doc):
-    for name in RELEASE_TEST_JOBS:
+    for name in RELEASE_RUN_JOBS:
         step = _rpytest(doc, name)
         step["run"] = step["run"].replace(PYTEST_FULL, "python3 -m pytest -q tests/test_release_workflow.py", 1)
 
 
 def _rmut_pytest_command_swallows_failure(doc):
-    step = _rpytest(doc, "publish-pytest")
+    step = _rpytest(doc, RELEASE_SHARD_JOB)
     step["run"] += " || true"
 
 
 def _rmut_pytest_step_conditional(doc):
-    _rpytest(doc, "publish-pytest")["if"] = "${{ false }}"
+    _rpytest(doc, RELEASE_SHARD_JOB)["if"] = "${{ false }}"
 
 
 def _rmut_re2_pytest_step_env(doc):
@@ -1133,7 +1330,7 @@ def _rmut_re2_pytest_step_env(doc):
 
 
 def _rmut_pytest_step_continue_on_error(doc):
-    _rpytest(doc, "publish-pytest")["continue-on-error"] = True
+    _rpytest(doc, RELEASE_SHARD_JOB)["continue-on-error"] = True
 
 
 def _rmut_re2_pytest_step_continue_on_error(doc):
@@ -1141,7 +1338,7 @@ def _rmut_re2_pytest_step_continue_on_error(doc):
 
 
 def _rmut_test_job_continue_on_error(doc):
-    _rjob(doc, "publish-pytest")["continue-on-error"] = True
+    _rjob(doc, RELEASE_SHARD_JOB)["continue-on-error"] = True
 
 
 def _rmut_publish_continue_on_error(doc):
@@ -1149,18 +1346,18 @@ def _rmut_publish_continue_on_error(doc):
 
 
 def _rmut_re2_install_moved_into_pytest_job(doc):
-    base = _rjob(doc, "publish-pytest")
+    base = _rjob(doc, RELEASE_SHARD_JOB)
     install = copy.deepcopy(_rjob(doc, "publish-pytest-re2")["steps"][_rstep_index(doc, "publish-pytest-re2", "google-re2")])
-    base["steps"].insert(_rstep_index(doc, "publish-pytest", PYTEST_FULL), install)
+    base["steps"].insert(_rstep_index(doc, RELEASE_SHARD_JOB, PYTEST_FULL), install)
 
 
 def _rmut_re2_in_pytest_dependency_install(doc):
-    step = _rjob(doc, "publish-pytest")["steps"][_rstep_index(doc, "publish-pytest", "pip install")]
+    step = _rjob(doc, RELEASE_SHARD_JOB)["steps"][_rstep_index(doc, RELEASE_SHARD_JOB, "pip install")]
     step["run"] += " google-re2"
 
 
 def _rmut_re2_in_both_dependency_installs(doc):
-    for name in RELEASE_TEST_JOBS:
+    for name in RELEASE_RUN_JOBS:
         step = _rjob(doc, name)["steps"][_rstep_index(doc, name, "pip install")]
         step["run"] += " google-re2"
 
@@ -1182,13 +1379,13 @@ def _rmut_re2_installed_in_publish(doc):
 
 
 def _rmut_re2_install_prefixed_in_pytest_run(doc):
-    step = _rpytest(doc, "publish-pytest")
+    step = _rpytest(doc, RELEASE_SHARD_JOB)
     step["run"] = "python3 -m pip install google-re2 && " + step["run"]
 
 
 def _rmut_publish_runs_pytest_again(doc):
     steps = _rjob(doc, "publish")["steps"]
-    steps.insert(_rstep_index(doc, "publish", "python3 -m build --wheel"), {"name": "Run test suite", "run": _rpytest(doc, "publish-pytest")["run"]})
+    steps.insert(_rstep_index(doc, "publish", "python3 -m build --wheel"), {"name": "Run test suite", "run": _rpytest(doc, RELEASE_SHARD_JOB)["run"]})
 
 
 def _rmut_publish_installs_pytest(doc):
@@ -1198,9 +1395,9 @@ def _rmut_publish_installs_pytest(doc):
 
 def _rmut_legacy_single_job_two_passes(doc):
     """拆分前的舊結構：兩個測試 job 不存在，publish 同一 job 內先裝相依、跑 pytest、再裝 re2 重跑。"""
-    command = _rpytest(doc, "publish-pytest")["run"]
-    deps = _rjob(doc, "publish-pytest")["steps"][_rstep_index(doc, "publish-pytest", "pip install")]["run"]
-    for name in RELEASE_TEST_JOBS:
+    command = _rpytest(doc, RELEASE_SHARD_JOB)["run"]
+    deps = _rjob(doc, RELEASE_SHARD_JOB)["steps"][_rstep_index(doc, RELEASE_SHARD_JOB, "pip install")]["run"]
+    for name in RELEASE_ALL_TEST_JOBS:
         del doc["jobs"][name]
     publish = _rjob(doc, "publish")
     publish["needs"] = ["project-policy", "classify-tag", "find-rc-assets"]
@@ -1235,7 +1432,7 @@ def _rmut_workflow_level_env_pytest_addopts(doc):
 
 
 def _rmut_test_job_env(doc):
-    _rjob(doc, "publish-pytest")["env"] = {"PYTHONHASHSEED": "0"}
+    _rjob(doc, RELEASE_SHARD_JOB)["env"] = {"PYTHONHASHSEED": "0"}
 
 
 def _rmut_test_job_timeout(doc):
@@ -1243,7 +1440,7 @@ def _rmut_test_job_timeout(doc):
 
 
 def _rmut_runner_differs(doc):
-    _rjob(doc, "publish-pytest")["runs-on"] = "ubuntu-latest"
+    _rjob(doc, RELEASE_SHARD_JOB)["runs-on"] = "ubuntu-latest"
 
 
 def _rmut_test_job_permissions_write(doc):
@@ -1251,7 +1448,7 @@ def _rmut_test_job_permissions_write(doc):
 
 
 def _rmut_test_job_drops_permissions(doc):
-    del _rjob(doc, "publish-pytest")["permissions"]
+    del _rjob(doc, RELEASE_SHARD_JOB)["permissions"]
 
 
 def _rmut_checkout_shallow(doc):
@@ -1260,7 +1457,7 @@ def _rmut_checkout_shallow(doc):
 
 
 def _rmut_checkout_persists_credentials(doc):
-    _rjob(doc, "publish-pytest")["steps"][0]["with"]["persist-credentials"] = True
+    _rjob(doc, RELEASE_SHARD_JOB)["steps"][0]["with"]["persist-credentials"] = True
 
 
 def _rmut_setup_python_differs(doc):
@@ -1269,7 +1466,7 @@ def _rmut_setup_python_differs(doc):
 
 def _rmut_both_dependency_installs_drop_pyserial(doc):
     # 兩邊仍彼此相同；只有與 tests.yml 的跨檔比對抓得到。
-    for name in RELEASE_TEST_JOBS:
+    for name in RELEASE_RUN_JOBS:
         step = _rjob(doc, name)["steps"][_rstep_index(doc, name, "pip install")]
         step["run"] = step["run"].replace(" pyserial==3.5", "", 1)
 
@@ -1280,8 +1477,8 @@ def _rmut_re2_dependency_install_differs(doc):
 
 
 def _rmut_pytest_extra_step_before_pytest(doc):
-    steps = _rjob(doc, "publish-pytest")["steps"]
-    steps.insert(_rstep_index(doc, "publish-pytest", PYTEST_FULL), {"name": "Prune", "run": "rm -f tests/conftest.py"})
+    steps = _rjob(doc, RELEASE_SHARD_JOB)["steps"]
+    steps.insert(_rstep_index(doc, RELEASE_SHARD_JOB, PYTEST_FULL), {"name": "Prune", "run": "rm -f tests/conftest.py"})
 
 
 def _rmut_re2_extra_step_before_pytest(doc):
@@ -1290,15 +1487,68 @@ def _rmut_re2_extra_step_before_pytest(doc):
 
 
 def _rmut_pytest_extra_step_at_end(doc):
-    _rjob(doc, "publish-pytest")["steps"].append({"name": "Extra", "run": "echo done"})
+    _rjob(doc, RELEASE_SHARD_JOB)["steps"].append({"name": "Extra", "run": "echo done"})
 
 
 def _rmut_pytest_steps_reordered(doc):
-    steps = _rjob(doc, "publish-pytest")["steps"]
+    steps = _rjob(doc, RELEASE_SHARD_JOB)["steps"]
     steps[1], steps[2] = steps[2], steps[1]
 
 
+def _rmut_summary_does_not_wait_for_shards(doc):
+    _rjob(doc, "publish-pytest")["needs"].remove(RELEASE_SHARD_JOB)
+
+
+def _rmut_shard_job_dropped(doc):
+    del doc["jobs"][RELEASE_SHARD_JOB]
+    _rjob(doc, "publish-pytest")["needs"].remove(RELEASE_SHARD_JOB)
+
+
+def _rmut_shard_matrix_differs_from_tests(doc):
+    _rjob(doc, RELEASE_SHARD_JOB)["strategy"]["matrix"]["shard"].pop()
+
+
+def _rmut_shard_fail_fast(doc):
+    _rjob(doc, RELEASE_SHARD_JOB)["strategy"]["fail-fast"] = True
+
+
+def _rmut_summary_verify_removed(doc):
+    _rjob(doc, "publish-pytest")["steps"].pop()
+
+
+def _rmut_summary_verify_ignores_result(doc):
+    _rjob(doc, "publish-pytest")["steps"][-1]["env"]["SHARD_RESULT"] = "success"
+
+
+def _rmut_summary_verify_command_differs(doc):
+    step = _rjob(doc, "publish-pytest")["steps"][-1]
+    step["run"] = step["run"].replace("--expect-re2 absent ", "--expect-re2 present ", 1)
+
+
+def _rmut_summary_verify_swallows_failure(doc):
+    _rjob(doc, "publish-pytest")["steps"][-1]["continue-on-error"] = True
+
+
+def _rmut_re2_verify_removed(doc):
+    _rjob(doc, "publish-pytest-re2")["steps"].pop()
+
+
+def _rmut_re2_scope_differs_from_tests(doc):
+    step = _rpytest(doc, "publish-pytest-re2")
+    step["run"] = step["run"].replace("--ci-shard-scope re2", "--ci-shard-scope all", 1)
+
+
 RELEASE_SPLIT_MUTATIONS = [
+    _rmut_summary_does_not_wait_for_shards,
+    _rmut_shard_job_dropped,
+    _rmut_shard_matrix_differs_from_tests,
+    _rmut_shard_fail_fast,
+    _rmut_summary_verify_removed,
+    _rmut_summary_verify_ignores_result,
+    _rmut_summary_verify_command_differs,
+    _rmut_summary_verify_swallows_failure,
+    _rmut_re2_verify_removed,
+    _rmut_re2_scope_differs_from_tests,
     _rmut_publish_if_always,
     _rmut_publish_if_not_cancelled,
     _rmut_publish_if_failure_or,
@@ -1381,20 +1631,21 @@ def test_release_workflow_split_invariants_reject_mutation(mutation):
 def test_release_workflow_split_invariants_ignore_re2_and_pytest_words_in_step_names():
     """反向對照：step name 允許寫「no re2」「Run test suite」這類說明文字（真實 workflow 即如此），不得誤判成安裝了 re2。"""
     doc = _load_yaml(RELEASE_YML)
-    for step in doc["jobs"]["publish-pytest"]["steps"] + doc["jobs"]["publish"]["steps"]:
+    for step in [*doc["jobs"][RELEASE_SHARD_JOB]["steps"], *doc["jobs"]["publish-pytest"]["steps"], *doc["jobs"]["publish"]["steps"]]:
         step["name"] = f"{step.get('name', 'step')}（no re2；redos；pytest）"
     _assert_release_publish_split(doc, _load_yaml(TESTS_YML))
 
 
 def test_no_continue_on_error():
     """驗證 rust.yml 中任何 job 或 step 皆未設定 continue-on-error: true；
-    tests.yml 的 pytest／pytest-re2 兩個平行 job 同樣不得以 continue-on-error 放行（逐項不變式見 `_assert_tests_pytest_split`）。"""
+    tests.yml 的整套 pytest 各 job（分批、匯總、re2、Windows）同樣不得以 continue-on-error 放行（逐項不變式見 `_assert_tests_pytest_split`）。"""
     tests_doc = _load_yaml(TESTS_YML)
     # 凍結鎖登記的 nodeid 不得變弱：原本在此斷言的「兩遍＋鎖檢查 !cancelled()」改由結構不變式一併檢查。
     _assert_tests_pytest_split(tests_doc)
-    # release.yml 的 publish 測試 gate 同樣拆成兩個平行 job：發布鏈上的 job 與步驟都不得以 continue-on-error 放行。
+    _assert_windows_pytest_split(tests_doc)
+    # release.yml 的 publish 測試 gate 是相同的分批結構：發布鏈上的 job 與步驟都不得以 continue-on-error 放行。
     _assert_release_publish_split(_load_yaml(RELEASE_YML), tests_doc)
-    for job_name in ("pytest", "pytest-re2"):
+    for job_name in ("pytest-shard", "pytest", "pytest-re2", "pytest-windows-shard", "pytest-windows"):
         job = tests_doc["jobs"][job_name]
         assert "continue-on-error" not in job, f"tests.yml 的 {job_name} job 不得設定 continue-on-error"
         assert all("continue-on-error" not in step for step in job["steps"]), (
@@ -1423,10 +1674,10 @@ def test_no_continue_on_error():
 
 
 def test_tests_workflow_python_version():
-    """驗證 tests.yml 的 pytest／pytest-re2 兩個 job 的 python-version 都釘為 '3.12.3'（§0.7 argparse 方言基準）。"""
+    """驗證 tests.yml 執行整套 pytest 與匯總的 job 的 python-version 都釘為 '3.12.3'（§0.7 argparse 方言基準）。"""
     doc = _load_yaml(TESTS_YML)
     jobs = doc.get("jobs", {})
-    for job_name in ("pytest", "pytest-re2"):
+    for job_name in ("pytest-shard", "pytest", "pytest-re2", "pytest-windows-shard", "pytest-windows"):
         assert job_name in jobs, f"tests.yml 缺少 {job_name!r} job"
         steps = jobs[job_name].get("steps", [])
 
@@ -1446,7 +1697,7 @@ def test_tests_workflow_python_version():
 
 def test_pytest_windows_provisions_pinned_cargo():
     """臨時 workspace 不會繼承 repo override，hosted job 必須明確指定工具鏈並強制 cargo。"""
-    job = _load_yaml(TESTS_YML)["jobs"]["pytest-windows"]
+    job = _load_yaml(TESTS_YML)["jobs"]["pytest-windows-shard"]
     assert job["env"]["RUSTUP_TOOLCHAIN"] == "1.96.1"
     assert job["env"]["SW_REQUIRE_CARGO"] == "1"
     steps = job["steps"]
@@ -1465,7 +1716,7 @@ def test_pytest_windows_excludes_only_exit_driver_integrations():
     import json
     import shlex
 
-    job = _load_yaml(TESTS_YML)["jobs"]["pytest-windows"]
+    job = _load_yaml(TESTS_YML)["jobs"]["pytest-windows-shard"]
     command = next(step["run"] for step in job["steps"] if "python -m pytest" in step.get("run", ""))
     tokens = shlex.split(command)
     excluded = [tokens[i + 1] for i, token in enumerate(tokens) if token == "--deselect"]
