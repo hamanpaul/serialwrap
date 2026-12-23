@@ -675,15 +675,28 @@ def package_linux_bundle(bundle: Path, out_dir: Path, *, name: str | None = None
     return gz_path, xz_path
 
 
+def _zip_date_time(epoch: int) -> tuple[int, int, int, int, int, int]:
+    """zip 條目時間（UTC）；zip 無法表示 1980 年以前，取不到 manifest 時間（epoch 0）時用 1980-01-01。"""
+    moment = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
+    if moment.year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
+
+
 def _package_windows_bundle(bundle: Path, destination: Path) -> None:
     root = bundle.resolve()
     entries = _ensure_bundle_paths_in_root(root, root, "windows")
+    # v053 E3 P7：條目時間取 manifest 的 created_at，不取檔案 mtime；同內容的樹重組後再打包，zip 位元組相同。
+    date_time = _zip_date_time(_bundle_epoch(root))
     with zipfile.ZipFile(destination, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
         for entry in entries[1:]:
             if entry == root / ".mkbundle-owner" or entry.is_dir():
                 continue
             arcname = f"{root.name}/{entry.relative_to(root).as_posix()}"
-            zipped.write(entry, arcname)
+            info = zipfile.ZipInfo.from_file(entry, arcname)
+            info.date_time = date_time
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zipped.writestr(info, entry.read_bytes(), compresslevel=9)
 
 
 def _symbols_source(symbols: Path, *, version: str, platform: str) -> list[Path]:

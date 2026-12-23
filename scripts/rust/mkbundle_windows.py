@@ -518,6 +518,25 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _zip_date_time(root: pathlib.Path) -> tuple[int, int, int, int, int, int]:
+    """v053 E3 P7：zip 條目時間取版本根 manifest 的 created_at（UTC），不取檔案 mtime；同內容的樹重組後 zip 位元組相同。
+
+    符號目錄等沒有唯一 manifest 的根，以及 1980 年以前（zip 無法表示）的時間，一律用 1980-01-01。
+    """
+    manifests = sorted(root.glob("versions/*/release-manifest.json"))
+    if len(manifests) == 1 and not manifests[0].is_symlink():
+        try:
+            created = json.loads(manifests[0].read_text(encoding="utf-8")).get("created_at")
+            moment = datetime.datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+        except (OSError, ValueError, AttributeError, TypeError):
+            moment = None
+        if moment is not None and moment.tzinfo is not None:
+            moment = moment.astimezone(datetime.timezone.utc)
+            if moment.year >= 1980:
+                return (moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
+    return (1980, 1, 1, 0, 0, 0)
+
+
 def cmd_zip(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.bundle_root).resolve()
     out = pathlib.Path(args.output).resolve()
@@ -535,9 +554,11 @@ def cmd_zip(args: argparse.Namespace) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
+    date_time = _zip_date_time(root)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path, arcname in entries:
             info = zipfile.ZipInfo.from_file(path, arcname)
+            info.date_time = date_time
             info.compress_type = zipfile.ZIP_DEFLATED
             with path.open("rb") as handle:
                 archive.writestr(info, handle.read(), compresslevel=9)
