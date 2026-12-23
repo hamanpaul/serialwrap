@@ -537,7 +537,8 @@ impl SessionCore {
 
     /// `bridge.detach_console`（#78）＋關閉該 console。
     pub(super) fn detach_console_p6(&mut self, client_id: &str) -> bool {
-        // issue 416：清理程序已移除、仍在結算佇列者視同不存在（與立即移除時相同），不改變其結算。
+        // issue 416：清理程序已移除、仍在結算佇列者回 CONSOLE_NOT_FOUND，不改變其結算；human lease 不在此關閉
+        // （呼叫端見 pending 即略過），由結算完成後的 lease 刷新收尾。
         if !self.human.consoles.contains_key(client_id) || self.is_console_hidden(client_id) {
             return false;
         }

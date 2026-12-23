@@ -7,5 +7,5 @@ console 由清理程序移除時，佇列中已收下的按鍵不再無記錄消
 
 - 改與正常斷線相同：佇列有項目時先結算再移除 client。仍是 raw owner 的照 raw 送出；已失去 ownership 的改走 line 路由，完整行交給命令佇列執行。每段只送出一次。
 - 送不出去的（結算前遇到 BC-02 失效、裝置移除、release 或關機）記一筆 WARNING 與一筆 `console_input_rejected` WAL META，同一 client 的多筆合併為一筆。佇列結算後仍留在 line editor 的半行，移除時記一筆 `client_gone_fragment`；正常斷線與 `session.console_detach` 的延後移除同樣適用。
-- 清理當下照常送出關閉 console 的指令；結算期間該 console 不出現在 `session.console_list`、不計入 `console_count`，`session.console_detach` 回 `CONSOLE_NOT_FOUND`，與立即移除時相同。再次清理不會重複送出或重複記錄。
+- 清理當下照常送出關閉 console 的指令；結算期間該 console 不出現在 `session.console_list`、不計入 `console_count`，`session.console_detach` 回 `CONSOLE_NOT_FOUND`（不因此關閉該 client 的 human lease，由結算完成後的 lease 刷新收尾）。再次清理不會重複送出或重複記錄。
 - 佇列沒有項目時照原本立即移除，輸出與時序不變。

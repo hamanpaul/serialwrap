@@ -7999,7 +7999,7 @@ impl SessionCore {
     /// `console_endpoint` 只在 TCP console 後端或有端點時輸出（PTY 後端不輸出）。
     fn public_ctx(&self) -> PublicCtx {
         // Python `len(bridge.list_consoles())` 含 internal 哨兵；`console_count` 為 06 測試替身的哨兵計數。
-        // issue 416：清理程序移除、仍在結算佇列的 console 不計入（與立即移除時相同）。
+        // issue 416：清理程序移除、仍在結算佇列的 console 不計入 console_count。
         let consoles = self.human.consoles.len() - self.hidden_console_count();
         let console_count = if self.generations.conn_epoch.is_some() {
             self.console_count + consoles
