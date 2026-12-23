@@ -88,8 +88,8 @@ def main() -> int:
     def suite_ready(phase, argv, call_env, side, round_, run_index) -> None:
         if side != "A" or round_ != 1 or state["delivered"]:
             return
-        notify("suite-ready")
         try:
+            notify("suite-ready")   # 放在 try 內：父行程一收到就送訊號，可能落在通知返回之前
             os.read(go_fd, 1)       # 父行程送第一個 OS 訊號：處理器在這裡拋出 KeyboardInterrupt
         except KeyboardInterrupt:
             state["delivered"] = True
@@ -115,9 +115,11 @@ def main() -> int:
             self._gate()
             return super().pids_by_exe(match_paths)
 
-        def scan_by_exe(self, match_paths, *, not_before):
+        def scan_by_exe(self, match_paths, *, not_before, image_checked=False):
+            # 簽章要和 release_check 的探測介面一致：少一個參數時呼叫端會把 TypeError 吞成「查不清楚」，
+            # 這個函式本體不會執行，子行程也就永遠送不出 cleanup。
             self._gate()
-            return super().scan_by_exe(match_paths, not_before=not_before)
+            return super().scan_by_exe(match_paths, not_before=not_before, image_checked=image_checked)
 
     probe = HandshakeProbe()
     clock = fakes.FakeClock()
