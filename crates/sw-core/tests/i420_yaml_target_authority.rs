@@ -932,12 +932,10 @@ mod y12 {
         assert_declared_board_on_com0(&m, &second, &scan[0].1.real_path);
     }
 
-    /// Y12a（別名在之後的掃描才出現）：udev 先建 by-id、稍後才建 by-path；第一次掃描只看到 by-id，板子先走動態偵測、
-    /// 由動態 session 接上。by-path 連結出現後，板子在線期間不在線上轉給 COM0（兩個 session 以不同名稱同時開同一塊板會
-    /// 互搶；與 `session bind` 對已綁裝置回 DEVICE_ALREADY_BOUND 的既有政策一致），維持在動態 session；拔插後（同時看到
-    /// 兩個連結）回到宣告它的 COM0。
-    #[test]
-    fn i420_y12a_late_by_path_link_returns_to_declared_com_after_replug() {
+    /// Y12a 別名晚出現的共同前置：COM0 宣告 by-path（`by-path/pci-0:1.1`），udev 先建 by-id、稍後才建 by-path。第一次
+    /// 掃描只看到 by-id，板子先走動態偵測由 COM1 接上（READY）；之後補上 by-path 連結。回傳（rig、掃描目錄、宣告值、
+    /// 實體路徑）。
+    fn late_alias_on_dynamic_com1() -> (ManagerRig, ScanDirs, String, String) {
         let s = ScanDirs::new();
         let by_path = s.by_path.join("pci-0:1.1").display().to_string();
         let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
@@ -950,20 +948,115 @@ mod y12 {
         assert_eq!(wait_com(&m, &by_id), "COM1", "{:?}", sessions_view(&m));
         m.wait_state("COM1", "READY");
         s.by_path_link("pci-0:1.1", &node);
+        let real = first[0].1.real_path.clone();
+        (m, s, by_path, real)
+    }
+
+    /// 交接完成後的期望：COM0（宣告的 YAML target）以宣告值接上這塊板、READY；先前的動態 session COM1 離線；沒有
+    /// binding override。同一實體裝置的開埠嘗試次數等於成功次數（fake 在已開啟時回 `Held` 但照計嘗試次數），證明交接
+    /// 期間沒有第二個 reader 嘗試開埠。
+    fn assert_handed_to_com0(m: &ManagerRig, by_path: &str, real: &str) {
+        m.wait_state("COM0", "READY");
+        m.wait_state("COM1", "DETACHED");
+        let c0 = m.session("COM0");
+        assert_eq!(s_of(&c0, "session_id").as_deref(), Some("t:COM0"), "{:?}", sessions_view(m));
+        assert_eq!(s_of(&c0, "profile_source").as_deref(), Some("yaml-target"));
+        assert_eq!(s_of(&c0, "device_by_id").as_deref(), Some(by_path));
+        assert!(!m.load_state_now().bindings.contains_key("t:COM0"), "{}", m.state_text());
+        let dev = m.serial.device(real);
+        assert_eq!(
+            dev.open_attempts(),
+            dev.open_count(),
+            "交接期間不得有第二個 reader 嘗試開同一實體裝置（嘗試 {}、成功 {}）",
+            dev.open_attempts(),
+            dev.open_count()
+        );
+    }
+
+    /// Y12a（別名在之後的掃描才出現）：板子先由動態 session COM1 接上；by-path 連結出現後的掃描 → 不需拔插，板子回到
+    /// 宣告它的 COM0，COM1 離線，交接期間只有一個 reader。
+    #[test]
+    fn i420_y12a_late_by_path_link_moves_board_to_declared_com() {
+        let (m, s, by_path, real) = late_alias_on_dynamic_com1();
+        m.mgr.update_devices(&s.scan());
+        assert_handed_to_com0(&m, &by_path, &real);
+    }
+
+    /// Y12a 受控交接：COM1 的 bridge 關閉停在暫停點（關閉回條未到）期間，COM0 不得開埠、維持 DETACHED；關閉完成後
+    /// COM0 才接上。
+    #[test]
+    fn i420_y12a_late_alias_handoff_waits_for_old_bridge_close() {
+        let (m, s, by_path, real) = late_alias_on_dynamic_com1();
+        let dev = m.serial.device(&real);
+        let attempts = dev.open_attempts();
+        dev.pause_next_close();
+        m.mgr.update_devices(&s.scan());
+        assert!(
+            dev.wait_paused(Duration::from_secs(10)),
+            "COM1 的 bridge 要開始關閉：{:?}",
+            sessions_view(&m)
+        );
+        assert_eq!(dev.open_attempts(), attempts, "舊 bridge 關閉前 COM0 不得開埠");
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
+        dev.release_pause();
+        assert_handed_to_com0(&m, &by_path, &real);
+    }
+
+    /// Y12a 受控交接撤銷：交接等待中（COM1 的關閉停在暫停點）板子被拔掉 → 交接撤銷，關閉完成後 COM0 不開埠、維持
+    /// DETACHED；之後重新插入（同時看到兩個連結）COM0 照常接上，只開一次埠。
+    #[test]
+    fn i420_y12a_late_alias_handoff_cancelled_when_board_removed() {
+        let (m, s, by_path, real) = late_alias_on_dynamic_com1();
+        let dev = m.serial.device(&real);
+        dev.pause_next_close();
         let both = s.scan();
         m.mgr.update_devices(&both);
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(m.state_of("COM1").as_deref(), Some("READY"), "在線期間不轉手：{:?}", sessions_view(&m));
-        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
+        assert!(dev.wait_paused(Duration::from_secs(10)), "{:?}", sessions_view(&m));
         m.mgr.update_devices(&[]);
+        let attempts = dev.open_attempts();
+        dev.release_pause();
         m.wait_state("COM1", "DETACHED");
+        // `update_devices` 先處理已排入的通知（含 handle 關閉通知），之後才看裝置表。
+        m.mgr.update_devices(&[]);
+        assert_eq!(dev.open_attempts(), attempts, "板子已拔掉，COM0 不得開埠");
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
         m.mgr.update_devices(&both);
+        assert_handed_to_com0(&m, &by_path, &real);
+        assert_eq!(dev.open_attempts(), attempts + 1, "重新插入後 COM0 只開一次埠");
+    }
+
+    /// Y12a 受控交接（舊名稱的開埠在途）：第一次掃描只看到 by-id，動態偵測的開埠卡在後端；by-path 連結出現後 → COM0
+    /// 不得在在途的開埠結束、handle 關閉之前開埠；放行後 COM0 接上，同一實體裝置的開埠嘗試次數等於成功次數。
+    #[test]
+    fn i420_y12a_late_alias_handoff_waits_for_inflight_open() {
+        let s = ScanDirs::new();
+        let by_path = s.by_path.join("pci-0:1.1").display().to_string();
+        let m = ManagerRig::with_dirs(&yaml_declaring(&by_path), LoadedState::default(), s.dirs());
+        start_scanned(&m, &s.scan());
+        let node = s.node("ttyUSB0");
+        s.by_id_link("usb-A", &node);
+        let first = s.scan();
+        let real = first[0].1.real_path.clone();
+        plug_scanned(&m, &first);
+        m.serial.block_open(&real);
+        m.mgr.update_devices(&first);
+        wait_until("動態偵測的開埠卡在後端", || m.serial.open_attempts(&real) >= 1);
+        s.by_path_link("pci-0:1.1", &node);
+        m.mgr.update_devices(&s.scan());
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
+        m.serial.release_open(&real);
         m.wait_state("COM0", "READY");
-        assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"));
         let c0 = m.session("COM0");
-        assert_eq!(s_of(&c0, "session_id").as_deref(), Some("t:COM0"));
         assert_eq!(s_of(&c0, "device_by_id").as_deref(), Some(by_path.as_str()));
         assert!(!m.load_state_now().bindings.contains_key("t:COM0"), "{}", m.state_text());
+        let dev = m.serial.device(&real);
+        assert_eq!(
+            dev.open_attempts(),
+            dev.open_count(),
+            "在途開埠與 COM0 不得同時開同一實體裝置（嘗試 {}、成功 {}）",
+            dev.open_attempts(),
+            dev.open_count()
+        );
     }
 
     /// Y12b（啟動時已插）：COM0 宣告 `/dev/…` 實體路徑，掃描器看到同一塊板的 by-id 與 by-path 連結 → COM0 接上。
