@@ -8834,6 +8834,21 @@ fn wp510_b_placeholder_rig() -> ServiceRig {
     )
 }
 
+/// `wp510_b_placeholder_rig` 的變體：COM0／COM1 的 YAML target 寫佔位值、從未綁定過（只插 usb-G），兩者維持
+/// DETACHED。BC-34 起宣告真實裝置的 YAML target 不再被別的裝置改綁，只有這類 target 與動態 session 是改綁候選。
+fn wp510_b_unbound_placeholder_targets_rig() -> ServiceRig {
+    ServiceRig::build_with_loaded_state(
+        RigSpec {
+            yaml: "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, device_by_id: placeholder-0}\n  - {com: COM1, profile: t, device_by_id: placeholder-1}\n".to_string(),
+            devices: vec![(WP510_PLACEHOLDER_BY_ID.to_string(), WP510_REAL_G.to_string())],
+            explicit_target_count: 2,
+            allowlist: None,
+            wait_ready: Vec::new(),
+        },
+        wp510_b_placeholder_loaded_state(),
+    )
+}
+
 fn wp510_b_assert_placeholder_bind_is_early_and_side_effect_free(r: &ServiceRig, by_id: &str) {
     assert_eq!(
         r.mgr.released_placeholder(WP510_PLACEHOLDER_SID),
@@ -14854,9 +14869,10 @@ fn wp510r_i20_rpc_query_and_release_while_reaper_held_close_paused() {
 }
 
 /// P8-849e605-1：正式 RPC 在未接受交接的 close 回條前不得成功；回條後逐位元組比對完整回應。
+/// BC-34：續行改綁的對象改為從未綁定過的佔位 target COM0（宣告真實裝置的 target 不再被改綁）。
 #[test]
 fn wp510r_i20_r2_rpc_release_waits_for_unoffered_close_receipt() {
-    let r = Arc::new(wp510_b_placeholder_rig());
+    let r = Arc::new(wp510_b_unbound_placeholder_targets_rig());
     let dev = r.device(WP510_REAL_G);
     r.fs.fail_next_atomic_write(PalError::io(28, "[Errno 28] No space left on device"));
     let error = r.call_err("device.attach", &format!(r#"{{"selector":"{WP510_PLACEHOLDER_SID}"}}"#));

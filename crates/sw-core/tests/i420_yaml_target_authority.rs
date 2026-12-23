@@ -40,10 +40,12 @@ fn yaml_placeholder() -> String {
     manager_yaml(&["{com: COM0, profile: t, act_no: 1, alias: lab, device_by_id: placeholder}"])
 }
 
-/// 登錄一個停在 shell prompt 的裝置（偵測會選中模板 `t`、登入後 READY）。
+/// 登錄一個停在 shell prompt 的裝置（偵測會選中模板 `t`、登入後 READY）。另掛常駐 prompt 應答，動態偵測、
+/// 重新插入與重啟後的登入都能到 READY。
 fn plug_shell(m: &ManagerRig, by_id: &str, real: &str) {
     let dev = m.add_device_at(by_id, real);
     install_shell_replies(&dev);
+    keep_prompt(&dev);
 }
 
 /// 讓裝置每收到一個空行都回 shell prompt（`install_shell_replies` 的 prompt 應答是一次性的；重新插入或動態偵測
@@ -222,7 +224,8 @@ fn i420_y3_hotplug_other_board_gets_next_free_com_and_original_returns() {
         "不得寫入占用的 binding override：{}",
         m.state_text()
     );
-    // 原板插回：仍是 COM0。
+    // 原板插回：仍是 COM0（測試台主裝置的 prompt 應答是一次性的，插回前改掛常駐應答）。
+    keep_prompt(&m.device("/dev/ttyOLD"));
     m.mgr.update_devices(&m.snapshot());
     wait_until("usb-A 回到 COM0 READY", || {
         m.com_by_id().get(A).map(String::as_str) == Some("COM0")
@@ -286,8 +289,6 @@ fn i420_y3_by_path_declaration_is_not_taken() {
 fn i420_y4_unknown_board_picks_dynamic_slot_not_yaml_target() {
     let m = ManagerRig::single_target(&yaml_a()).ready();
     plug_shell(&m, D, "/dev/ttyD");
-    // 動態偵測會用掉一次性的 prompt 應答，登入靠常駐應答到 READY。
-    keep_prompt(&m.device("/dev/ttyD"));
     m.mgr.update_devices(&m.snapshot());
     assert_eq!(wait_com(&m, D), "COM1");
     m.wait_state("COM1", "READY");
