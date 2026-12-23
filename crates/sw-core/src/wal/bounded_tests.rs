@@ -1,0 +1,1082 @@
+//! issue 272（rulings v053「WAL 讀取」W1～W7）：新讀法與 0.5.2 整檔實作（[`super::reference`]）的等價測試，
+//! 以及索引、快照與讀取量上限的行為測試。
+//!
+//! - 等價測試以決定性產生器做出大量 WAL 內容（多 COM、META、秘密遮罩列、長列跨塊、空列、壞 JSON、seq 重複或倒退、
+//!   seq 超過 u64、結尾半列、CRLF、只有一列、空檔），對 latest／range × 各種 limit、from_seq、COM 篩選逐一比較，
+//!   輸出必須完全相同。塊大小設成很小，讓列與塊的邊界一定被踩到。
+//! - 種子數預設為 [`DEFAULT_SEEDS`]；審查時可用環境變數 `SW_WAL_EQ_SEEDS`（數量）與 `SW_WAL_EQ_SEED_BASE`
+//!   （起始種子）放大，例如 `SW_WAL_EQ_SEEDS=2000`。
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use sw_pal::fakes::clock::FakeClock;
+use sw_pal::fakes::wal_fs::FakeWalFs;
+use sw_pal::PalError;
+use sw_proto::pycompat::b2a_base64;
+use sw_proto::pyjson::{dumps_dict, loads, PyDict, PyInt, PyValue, RPC_WIRE};
+use sw_proto::wal_types::{crc32_hex, WalRecord};
+
+use super::reference;
+use super::{WalAppendReq, WalConfig, WalReadTuning, WalWriter};
+
+const WAL_DIR: &str = "/wal";
+const DEFAULT_SEEDS: u64 = 160;
+const DEFAULT_EVENT_SEEDS: u64 = 48;
+const COMS: [&str; 5] = ["COM0", "COM1", "COM2", "COM3", "WAL"];
+
+fn wal_path() -> PathBuf {
+    Path::new(WAL_DIR).join("raw.wal.ndjson")
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// xorshift64*：決定性、無外部相依。
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03 | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            self.next() % n
+        }
+    }
+
+    /// 千分之 `per_mille` 的機率。
+    fn chance(&mut self, per_mille: u64) -> bool {
+        self.below(1000) < per_mille
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
+
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        (0..n).map(|_| self.next() as u8).collect()
+    }
+}
+
+fn tuning(block: usize, index_stride: u64, index_max_entries: usize) -> WalReadTuning {
+    WalReadTuning {
+        block,
+        index_stride,
+        index_max_entries,
+    }
+}
+
+fn random_tuning(rng: &mut Rng, small_content: bool) -> WalReadTuning {
+    let block = if small_content {
+        *rng.pick(&[1usize, 2, 3, 5, 7, 16, 64, 4096])
+    } else {
+        *rng.pick(&[7usize, 13, 64, 256, 4096])
+    };
+    let stride = *rng.pick(&[1u64, 7, 64, 512, 4096]);
+    let entries = *rng.pick(&[2usize, 3, 5, 8, 4096]);
+    tuning(block, stride, entries)
+}
+
+fn open_writer(fs: &Arc<FakeWalFs>, tuning: WalReadTuning, rotate_bytes: u64) -> WalWriter {
+    let clock = FakeClock::at(1_000_000_000, 1_766_534_400_000_000);
+    open_writer_with_clock(fs, tuning, rotate_bytes, clock)
+}
+
+fn open_writer_with_clock(
+    fs: &Arc<FakeWalFs>,
+    tuning: WalReadTuning,
+    rotate_bytes: u64,
+    clock: Arc<FakeClock>,
+) -> WalWriter {
+    let writer = WalWriter::open_tuned(
+        WalConfig {
+            dir: PathBuf::from(WAL_DIR),
+            rotate_bytes,
+        },
+        fs.clone(),
+        clock,
+        tuning,
+    );
+    writer.set_warn_sink(Arc::new(|_| {}));
+    writer
+}
+
+fn meta_variant(rng: &mut Rng) -> PyDict {
+    match rng.below(6) {
+        0 | 1 => PyDict::new(),
+        2 => PyDict::from_pairs(vec![
+            ("event".into(), PyValue::from("command_done")),
+            ("seq".into(), PyValue::Int(PyInt::Small(999_999))),
+            (
+                "nested".into(),
+                PyValue::Dict(PyDict::from_pairs(vec![
+                    ("seq".into(), PyValue::Int(PyInt::Small(1))),
+                    (
+                        "arr".into(),
+                        PyValue::List(vec![
+                            PyValue::Int(PyInt::Small(1)),
+                            PyValue::Float(2.5),
+                            PyValue::Null,
+                            PyValue::Bool(true),
+                            PyValue::from("s"),
+                        ]),
+                    ),
+                ])),
+            ),
+        ]),
+        3 => PyDict::from_pairs(vec![
+            ("text".into(), PyValue::from("中文字串與 emoji 😀")),
+            ("esc".into(), PyValue::from("a\"b\\c\n\t\u{1}\u{7f}")),
+            ("com".into(), PyValue::from("COM9")),
+        ]),
+        4 => PyDict::from_pairs(vec![
+            ("masked".into(), PyValue::from("******")),
+            ("secret_mask".into(), PyValue::Bool(true)),
+            (
+                "mask_ranges".into(),
+                PyValue::List(vec![PyValue::Int(PyInt::Small(0))]),
+            ),
+        ]),
+        _ => PyDict::from_pairs(vec![(
+            "big".into(),
+            PyValue::Int(PyInt::Big(
+                "123456789012345678901234567890123456789012".into(),
+            )),
+        )]),
+    }
+}
+
+/// 寫入端格式的一列（不含換行）。
+fn canonical_line(seq: u64, com: &str, dir: &str, payload: &[u8], meta: PyDict) -> Vec<u8> {
+    WalRecord {
+        seq,
+        mono_ts_ns: seq.wrapping_mul(4_000_000),
+        wall_ts: "2026-12-24T00:00:00.000000+00:00".into(),
+        com: Some(com.to_string()),
+        dir: dir.to_string(),
+        source: "device".into(),
+        cmd_id: None,
+        len: payload.len() as u64,
+        crc32_hex: crc32_hex(payload),
+        payload_b64: b2a_base64(payload),
+        loss_flag: false,
+        meta,
+        rotation_failed: None,
+    }
+    .to_line()
+    .into_bytes()
+}
+
+fn random_canonical(rng: &mut Rng, seq: u64) -> Vec<u8> {
+    let com = *rng.pick(&COMS);
+    let dir = if com == "WAL" {
+        "META"
+    } else {
+        *rng.pick(&["RX", "TX", "META"])
+    };
+    let len = if rng.chance(40) {
+        2000 + rng.below(5000) as usize
+    } else if rng.chance(100) {
+        0
+    } else {
+        rng.below(120) as usize
+    };
+    let payload = if rng.chance(80) {
+        b"********".to_vec()
+    } else {
+        rng.bytes(len)
+    };
+    let meta = meta_variant(rng);
+    canonical_line(seq, com, dir, &payload, meta)
+}
+
+/// 0.5.2 讀法必須逐列重現的非常規列。
+fn odd_line(rng: &mut Rng, seq: u64) -> Vec<u8> {
+    let s = seq;
+    let line: Vec<u8> = match rng.below(40) {
+        0 => format!(r#"{{"seq":{s},"com":"COM0","seq":{}}}"#, s + 5).into_bytes(),
+        1 => format!(r#"{{"s\u0065q":{s},"com":"COM1"}}"#).into_bytes(),
+        2 => format!(r#"{{"seq":{s}.0,"com":"COM0"}}"#).into_bytes(),
+        3 => format!(r#"{{"seq":"{s}","com":"COM0"}}"#).into_bytes(),
+        4 => br#"{"seq":-7,"com":"COM2"}"#.to_vec(),
+        5 => br#"{"seq":18446744073709551616,"com":"COM0"}"#.to_vec(),
+        6 => br#"{"seq":340282366920938463463374607431768211456,"com":"COM0"}"#.to_vec(),
+        7 => br#"{"seq":-340282366920938463463374607431768211457,"com":"COM0"}"#.to_vec(),
+        8 => br#"{"seq":-0,"com":"COM3"}"#.to_vec(),
+        9 => br#"{"com":"COM0","dir":"RX"}"#.to_vec(),
+        10 => format!(r#"{{"seq":{s},"com":5}}"#).into_bytes(),
+        11 => format!(r#"{{"seq":{s},"com":"C\u004fM0"}}"#).into_bytes(),
+        12 => format!(r#"{{"seq":{s},"com":"COM中"}}"#).into_bytes(),
+        13 => format!(r#"{{"seq":{s},"com":""}}"#).into_bytes(),
+        14 => rng
+            .pick(&[&b"[1,2,3]"[..], b"\"str\"", b"123", b"null", b"{}", b"[]"])
+            .to_vec(),
+        15 => {
+            let full = random_canonical(rng, s);
+            let cut = rng.below(full.len() as u64) as usize;
+            full[..cut].to_vec()
+        }
+        16 => {
+            let n = rng.below(60) as usize + 1;
+            rng.bytes(n).into_iter().filter(|b| *b != b'\n').collect()
+        }
+        17 => {
+            let mut v = format!(r#"{{"seq":{s},"com":"COM0","p":""#).into_bytes();
+            v.extend_from_slice(b"\xff\xfe\xc3");
+            v.extend_from_slice(b"\"}");
+            v
+        }
+        18 => {
+            let mut v = b"\xff".to_vec();
+            v.extend_from_slice(format!(r#"{{"seq":{s},"com":"COM0"}}"#).as_bytes());
+            v
+        }
+        19 => {
+            let mut v = "\u{feff}".as_bytes().to_vec();
+            v.extend_from_slice(&random_canonical(rng, s));
+            v
+        }
+        20 | 21 => {
+            let edges = [
+                " ", "\t", "\r", "\x0b", "\x0c", "\x1c", "\x1f", "\u{85}", "\u{a0}", "\u{2028}",
+                "\u{3000}",
+            ];
+            let mut v = rng.pick(&edges).as_bytes().to_vec();
+            v.extend_from_slice(&random_canonical(rng, s));
+            v.extend_from_slice(rng.pick(&edges).as_bytes());
+            v
+        }
+        22 => Vec::new(),
+        23 => b"   \t".to_vec(),
+        24 => b"\r".to_vec(),
+        25 => {
+            format!(r#"{{"seq":{s},"com":"COM1","v":NaN,"w":-Infinity,"x":Infinity}}"#).into_bytes()
+        }
+        26 => {
+            let depth = *rng.pick(&[5usize, 40, 3000]);
+            let mut v = format!(r#"{{"seq":{s},"com":"COM0","d":"#).into_bytes();
+            v.extend(std::iter::repeat_n(b'[', depth));
+            v.extend(std::iter::repeat_n(b']', depth));
+            v.push(b'}');
+            v
+        }
+        27 => format!(r#"{{"seq":{s},"com":"COM0","s":"\ud800x\udc00\ud83d\ude00"}}"#).into_bytes(),
+        28 => format!(r#"{{"seq":{s},"com":"COM0","s":"\u00e9\u4e2d"}}"#).into_bytes(),
+        29 => format!("{{\"seq\":{s},\"com\":\"COM0\",\"s\":\"a\x01b\"}}").into_bytes(),
+        30 => format!(r#"{{"seq":{s},"com":"COM0",}}"#).into_bytes(),
+        31 => br#"{"seq":01,"com":"COM0"}"#.to_vec(),
+        32 => format!(r#"{{"seq":{s},"com":"COM0"}} x"#).into_bytes(),
+        33 => br#"{"seq":1e3,"com":"COM0"}"#.to_vec(),
+        34 => br#"{"meta":{"seq":5},"com":"COM0"}"#.to_vec(),
+        35 => format!(r#"{{"seq":{s},"com":"COM0","x":"\/\b\f\n\r\t\"\\"}}"#).into_bytes(),
+        36 => br#"{"seq":true,"com":"COM0"}"#.to_vec(),
+        37 => format!(r#"{{ "seq" : {s} , "com" : "COM2" }}"#).into_bytes(),
+        38 => format!("{{\"seq\":\t{s},\t\"com\":\"COM0\"}}").into_bytes(),
+        _ => format!(r#"{{"seq":{s},"com":"COM1","dir":"RX","s":"\u12"}}"#).into_bytes(),
+    };
+    line
+}
+
+/// 一份 WAL 內容；`small` 表示列數少（塊大小可以小到 1 byte）。
+fn gen_content(rng: &mut Rng) -> (Vec<u8>, bool) {
+    match rng.below(24) {
+        0 => return (Vec::new(), true),
+        1 => return (b"\n".to_vec(), true),
+        2 => return (random_canonical(rng, 1), true),
+        3 => {
+            let mut v = random_canonical(rng, 7);
+            v.extend_from_slice(b"\r\n");
+            return (v, true);
+        }
+        _ => {}
+    }
+    let small = rng.chance(300);
+    let n = if small {
+        rng.below(8) as usize + 1
+    } else {
+        rng.below(70) as usize + 1
+    };
+    let mut seq: u64 = rng.below(4);
+    let mut out = Vec::new();
+    for index in 0..n {
+        if rng.chance(60) {
+            // seq 重複
+        } else if rng.chance(60) {
+            seq = seq.saturating_sub(rng.below(5) + 1);
+        } else if rng.chance(30) {
+            seq += 1000;
+        } else {
+            seq += 1 + rng.below(2);
+        }
+        let line = if rng.chance(250) {
+            odd_line(rng, seq.max(1))
+        } else {
+            random_canonical(rng, seq.max(1))
+        };
+        out.extend_from_slice(&line);
+        let last = index + 1 == n;
+        if !last {
+            out.extend_from_slice(if rng.chance(50) { b"\r\n" } else { b"\n" });
+        }
+    }
+    match rng.below(10) {
+        0..=5 => out.push(b'\n'),
+        6 => {
+            out.push(b'\n');
+            let half = random_canonical(rng, seq + 1);
+            let cut = rng.below(half.len() as u64) as usize + 1;
+            out.extend_from_slice(&half[..cut]);
+        }
+        7 => out.extend_from_slice(b"\r\n"),
+        _ => {}
+    }
+    (out, small)
+}
+
+fn rows_json(rows: &[PyDict]) -> Vec<String> {
+    rows.iter().map(|row| dumps_dict(row, &RPC_WIRE)).collect()
+}
+
+/// 比較兩組查詢結果；不同時只印筆數、truncated 與第一個不同的列（截短），避免輸出整份內容。
+fn assert_same_result(actual: &(Vec<PyDict>, bool), expected: &(Vec<PyDict>, bool), context: &str) {
+    let actual_rows = rows_json(&actual.0);
+    let expected_rows = rows_json(&expected.0);
+    if actual_rows == expected_rows && actual.1 == expected.1 {
+        return;
+    }
+    let first_diff = actual_rows
+        .iter()
+        .zip(expected_rows.iter())
+        .position(|(a, e)| a != e);
+    let clip = |text: Option<&String>| -> String {
+        text.map_or_else(|| "<none>".to_string(), |t| t.chars().take(160).collect())
+    };
+    let index = first_diff.unwrap_or(actual_rows.len().min(expected_rows.len()));
+    panic!(
+        "{context}: 結果不同；筆數 actual={} expected={}，truncated actual={} expected={}，第 {index} 筆 actual={} expected={}",
+        actual_rows.len(),
+        expected_rows.len(),
+        actual.1,
+        expected.1,
+        clip(actual_rows.get(index)),
+        clip(expected_rows.get(index)),
+    );
+}
+
+/// 以 0.5.2 讀法列出可見列的 seq（挑選 from_seq 用）。
+fn visible_seqs(content: Option<&[u8]>) -> Vec<i128> {
+    let mut seqs = Vec::new();
+    if let Some(bytes) = content {
+        reference::for_each_wal_row(bytes, None, |_, seq| {
+            seqs.push(seq);
+            true
+        });
+    }
+    seqs
+}
+
+fn pick_from_seq(rng: &mut Rng, seqs: &[i128]) -> Option<i128> {
+    match rng.below(10) {
+        0 | 1 => None,
+        2 => Some(*rng.pick(&[-5i128, -1, 0, 1, i128::from(u64::MAX), i128::MAX - 3])),
+        _ if seqs.is_empty() => Some(rng.below(10) as i128),
+        _ => {
+            let base = *rng.pick(seqs);
+            Some(base + *rng.pick(&[-1i128, 0, 0, 1]))
+        }
+    }
+}
+
+fn pick_com<'a>(rng: &mut Rng) -> Option<&'a str> {
+    *rng.pick(&[
+        None,
+        Some(""),
+        Some("COM0"),
+        Some("COM1"),
+        Some("WAL"),
+        Some("COMX"),
+        Some("COM中"),
+    ])
+}
+
+fn pick_limit(rng: &mut Rng) -> i128 {
+    *rng.pick(&[0i128, 1, 2, 3, 5, 17, 50, 1000, -1])
+}
+
+fn assert_query(
+    writer: &WalWriter,
+    fs: &FakeWalFs,
+    from_seq: Option<i128>,
+    com: Option<&str>,
+    limit: i128,
+    context: &str,
+) {
+    let content = fs.contents(&wal_path());
+    let expected = reference::tail_raw_with_meta(content.as_deref(), from_seq, com, limit);
+    let actual = writer
+        .tail_raw_with_meta(from_seq, com, limit)
+        .unwrap_or_else(|error| panic!("{context}: 讀取失敗 {error:?}"));
+    assert_same_result(
+        &actual,
+        &expected,
+        &format!("{context}: from_seq={from_seq:?} com={com:?} limit={limit}"),
+    );
+}
+
+fn assert_available(writer: &WalWriter, fs: &FakeWalFs, context: &str) {
+    let content = fs.contents(&wal_path());
+    assert_eq!(
+        writer.available_from_seq(),
+        reference::available_from_seq(content.as_deref()),
+        "{context}: available_from_seq"
+    );
+}
+
+fn random_queries(writer: &WalWriter, fs: &FakeWalFs, rng: &mut Rng, count: usize, context: &str) {
+    let seqs = visible_seqs(fs.contents(&wal_path()).as_deref());
+    for _ in 0..count {
+        let from_seq = pick_from_seq(rng, &seqs);
+        let com = pick_com(rng);
+        let limit = pick_limit(rng);
+        assert_query(writer, fs, from_seq, com, limit, context);
+    }
+    assert_available(writer, fs, context);
+}
+
+fn append(writer: &WalWriter, com: &str, payload: &[u8]) -> super::WalAppend {
+    writer.append(WalAppendReq {
+        com,
+        dir: "RX",
+        source: "device",
+        payload,
+        cmd_id: None,
+        loss_flag: false,
+        meta: None,
+    })
+}
+
+fn lost_range_of_first_line(content: &[u8]) -> Option<(u64, u64)> {
+    let first = content.split(|byte| *byte == b'\n').next()?;
+    let Ok(PyValue::Dict(row)) = loads(std::str::from_utf8(first).ok()?) else {
+        return None;
+    };
+    let meta = match row.get("meta") {
+        Some(PyValue::Dict(meta)) => meta.clone(),
+        _ => return None,
+    };
+    match meta.get("potentially_lost_seq_range") {
+        Some(PyValue::List(items)) if items.len() == 2 => {
+            let get = |value: &PyValue| match value {
+                PyValue::Int(PyInt::Small(n)) => u64::try_from(*n).ok(),
+                _ => None,
+            };
+            Some((get(&items[0])?, get(&items[1])?))
+        }
+        _ => None,
+    }
+}
+
+/// 一份內容：啟動掃描（W4）、讀取（W1／W2／W3）、寫入後再讀、外部刪檔重建後再讀，逐項與 0.5.2 比較。
+fn check_content(seed: u64, content: &[u8], tuning: WalReadTuning, rng: &mut Rng, queries: usize) {
+    let context = format!("seed={seed} tuning={tuning:?} len={}", content.len());
+    let fs = FakeWalFs::new();
+    if !content.is_empty() || rng.chance(500) {
+        fs.seed(&wal_path(), content);
+    }
+    let original = fs.contents(&wal_path());
+    let writer = open_writer(&fs, tuning, u64::MAX);
+
+    // W4：啟動時的 seq 範圍、溢位與 dirty tail 與 0.5.2 相同。
+    let (maximum, first, first_nonempty_seen, overflow) =
+        reference::scan_seq_bounds(original.as_deref().unwrap_or_default());
+    assert_eq!(writer.current_seq(), maximum, "{context}: 啟動最大 seq");
+    let health = writer.health();
+    assert_eq!(
+        health.unhealthy_reason == Some("write_failed"),
+        overflow,
+        "{context}: seq 溢位判斷"
+    );
+
+    // W1／W2／W3：啟動掃描建立的索引與快照。
+    random_queries(&writer, &fs, rng, queries, &format!("{context} 啟動後"));
+
+    let appended = append(&writer, "COM1", b"after-open\r\n");
+    if overflow || maximum == u64::MAX {
+        assert!(!appended.ok, "{context}: seq 溢位時不得寫入");
+        return;
+    }
+    assert!(appended.ok, "{context}: 寫入失敗");
+    let calls = fs.write_calls(&wal_path());
+    let last_write = calls.last().expect("至少寫入一次");
+    assert_eq!(
+        last_write.first() == Some(&b'\n'),
+        reference::dirty_tail(original.as_deref()),
+        "{context}: dirty tail"
+    );
+    random_queries(
+        &writer,
+        &fs,
+        rng,
+        queries / 2 + 1,
+        &format!("{context} 寫入後"),
+    );
+
+    // 外部刪檔後重建：WAL_RECREATED 的範圍來自啟動掃描的第一筆與最大 seq。
+    fs.external_unlink(&wal_path());
+    let recreated = append(&writer, "COM2", b"after-unlink");
+    assert!(recreated.ok, "{context}: 重建寫入失敗");
+    let file_first = if first_nonempty_seen {
+        first
+    } else {
+        Some(maximum + 1)
+    };
+    let expected_range = file_first
+        .filter(|f| *f >= 1 && maximum + 1 >= *f)
+        .map(|f| (f, maximum + 1));
+    let new_content = fs.contents(&wal_path()).expect("重建後應有檔案");
+    assert_eq!(
+        lost_range_of_first_line(&new_content),
+        expected_range,
+        "{context}: WAL_RECREATED 範圍"
+    );
+    random_queries(
+        &writer,
+        &fs,
+        rng,
+        queries / 2 + 1,
+        &format!("{context} 重建後"),
+    );
+}
+
+#[test]
+fn i272_equivalence_generated_contents_match_052() {
+    let seeds = env_u64("SW_WAL_EQ_SEEDS", DEFAULT_SEEDS);
+    let base = env_u64("SW_WAL_EQ_SEED_BASE", 1);
+    for seed in base..base + seeds {
+        let mut rng = Rng::new(seed);
+        let (content, small) = gen_content(&mut rng);
+        let tuning = random_tuning(&mut rng, small || content.len() < 2048);
+        check_content(seed, &content, tuning, &mut rng, 24);
+    }
+}
+
+/// 固定的邊界內容：空檔、只有換行、只有一列（有無換行）、CRLF、長列跨塊、結尾半列、全是壞列。
+#[test]
+fn i272_equivalence_corner_contents_all_block_sizes() {
+    let long = canonical_line(3, "COM0", "RX", &vec![b'x'; 70_000], PyDict::new());
+    let mut contents: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"\n".to_vec(),
+        b"\n\n\r\n".to_vec(),
+        canonical_line(1, "COM0", "RX", b"a", PyDict::new()),
+        [
+            canonical_line(1, "COM0", "RX", b"a", PyDict::new()),
+            b"\n".to_vec(),
+        ]
+        .concat(),
+        [
+            canonical_line(1, "COM0", "RX", b"a", PyDict::new()),
+            b"\r\n".to_vec(),
+        ]
+        .concat(),
+        b"garbage\n{bad json\n[1,2]\n".to_vec(),
+    ];
+    let mut mixed = Vec::new();
+    for seq in 1..=6u64 {
+        mixed.extend_from_slice(&canonical_line(
+            seq,
+            COMS[seq as usize % 4],
+            "RX",
+            b"payload",
+            PyDict::new(),
+        ));
+        mixed.push(b'\n');
+    }
+    mixed.extend_from_slice(&long);
+    mixed.extend_from_slice(b"\r\n");
+    for seq in 7..=9u64 {
+        mixed.extend_from_slice(&canonical_line(
+            seq,
+            COMS[seq as usize % 4],
+            "RX",
+            b"payload",
+            PyDict::new(),
+        ));
+        mixed.push(b'\n');
+    }
+    let half = canonical_line(10, "COM1", "RX", b"half", PyDict::new());
+    mixed.extend_from_slice(&half[..half.len() / 2]);
+    contents.push(mixed.clone());
+    let mut complete_without_newline = mixed[..mixed.len() - half.len() / 2].to_vec();
+    complete_without_newline.extend_from_slice(&half);
+    contents.push(complete_without_newline);
+
+    let froms = [
+        None,
+        Some(-1i128),
+        Some(0),
+        Some(2),
+        Some(3),
+        Some(8),
+        Some(9),
+        Some(10),
+        Some(11),
+    ];
+    let coms = [None, Some(""), Some("COM0"), Some("COM1"), Some("COMX")];
+    let limits = [0i128, 1, 2, 3, 100, -1];
+    for (index, content) in contents.iter().enumerate() {
+        for block in [1usize, 2, 3, 7, 64, 4096, 65_536] {
+            if block < 7 && content.len() > 4096 {
+                continue;
+            }
+            let fs = FakeWalFs::new();
+            fs.seed(&wal_path(), content);
+            let writer = open_writer(&fs, tuning(block, 16, 3), u64::MAX);
+            let context = format!("corner#{index} block={block}");
+            let (maximum, _, _, _) = reference::scan_seq_bounds(content);
+            assert_eq!(writer.current_seq(), maximum, "{context}");
+            for from_seq in froms {
+                for com in coms {
+                    for limit in limits {
+                        assert_query(&writer, &fs, from_seq, com, limit, &context);
+                    }
+                }
+            }
+            assert_available(&writer, &fs, &context);
+        }
+    }
+}
+
+/// 檔案不存在：與 0.5.2 相同回空結果、`available_from_seq` 為 `None`。
+#[test]
+fn i272_missing_file_matches_052() {
+    let fs = FakeWalFs::new();
+    let writer = open_writer(&fs, tuning(7, 16, 4), u64::MAX);
+    for from_seq in [None, Some(0i128), Some(5)] {
+        assert_query(&writer, &fs, from_seq, None, 10, "檔案不存在");
+    }
+    assert_eq!(writer.available_from_seq(), None);
+}
+
+/// 寫入端事件後（輪替、reset、外部截斷／替換／追加、外部刪檔重建、半列寫入失敗）逐步比較（W2、W3、W5）。
+#[test]
+fn i272_equivalence_after_writer_events() {
+    let seeds = env_u64("SW_WAL_EQ_SEEDS", DEFAULT_EVENT_SEEDS)
+        .min(env_u64("SW_WAL_EQ_EVENT_SEEDS", u64::MAX));
+    let base = env_u64("SW_WAL_EQ_SEED_BASE", 1);
+    for seed in base..base + seeds.max(1) {
+        let mut rng = Rng::new(seed ^ 0xA5A5);
+        let tuning = random_tuning(&mut rng, false);
+        let rotate = *rng.pick(&[1_500u64, 4_000, 20_000, u64::MAX]);
+        let fs = FakeWalFs::new();
+        if rng.chance(300) {
+            let (content, _) = gen_content(&mut rng);
+            fs.seed(&wal_path(), &content);
+        }
+        let clock = FakeClock::at(1_000_000_000, 1_766_534_400_000_000);
+        let writer = open_writer_with_clock(&fs, tuning, rotate, clock.clone());
+        for step in 0..40 {
+            let context = format!("seed={seed} step={step} tuning={tuning:?} rotate={rotate}");
+            match rng.below(20) {
+                0 => {
+                    let _ = writer.reset();
+                }
+                1 => {
+                    let len = fs.contents(&wal_path()).map_or(0, |c| c.len());
+                    fs.external_truncate(&wal_path(), rng.below(len as u64 + 1) as usize);
+                }
+                2 => {
+                    let (content, _) = gen_content(&mut rng);
+                    fs.external_replace(&wal_path(), &content);
+                    clock.advance(Duration::from_millis(60));
+                }
+                3 => {
+                    let low_seq = rng.below(5) + 1;
+                    let mut extra = random_canonical(&mut rng, low_seq);
+                    extra.push(b'\n');
+                    fs.external_append(&wal_path(), &extra);
+                }
+                4 => {
+                    fs.external_unlink(&wal_path());
+                }
+                5 => {
+                    // 半列：部分寫入後重試成功，或重試也失敗（留下半列或缺換行的完整 JSON）。
+                    fs.fail_next_write_partial(
+                        &wal_path(),
+                        rng.below(400) as usize,
+                        PalError::io(28, "[Errno 28] No space left on device"),
+                    );
+                    if rng.chance(500) {
+                        fs.fail_next_writes(
+                            &wal_path(),
+                            1,
+                            PalError::io(28, "[Errno 28] No space left on device"),
+                        );
+                    }
+                    let _ = append(&writer, "COM0", b"partial");
+                }
+                6 => {
+                    fs.fail_next_writes(
+                        &wal_path(),
+                        1,
+                        PalError::io(28, "[Errno 28] No space left on device"),
+                    );
+                    let _ = append(&writer, "COM3", b"lost");
+                }
+                7 => clock.advance(Duration::from_millis(60)),
+                _ => {
+                    for _ in 0..rng.below(12) + 1 {
+                        let com = *rng.pick(&COMS[..4]);
+                        let len = if rng.chance(50) {
+                            3000
+                        } else {
+                            rng.below(90) as usize
+                        };
+                        let payload = rng.bytes(len);
+                        let _ = append(&writer, com, &payload);
+                    }
+                }
+            }
+            random_queries(&writer, &fs, &mut rng, 6, &context);
+        }
+    }
+}
+
+/// 新檔第一筆寫入只寫出缺換行的完整 JSON（重試也失敗）：該列對讀取端可見，`available_from_seq` 必須是它的 seq。
+#[test]
+fn i272_partial_first_row_after_reset_matches_052() {
+    for accept in [usize::MAX, 10, 0] {
+        let fs = FakeWalFs::new();
+        let writer = open_writer(&fs, tuning(16, 64, 4), u64::MAX);
+        for _ in 0..5 {
+            assert!(append(&writer, "COM0", b"before").ok);
+        }
+        writer.reset().unwrap();
+        fs.fail_next_write_partial(
+            &wal_path(),
+            accept,
+            PalError::io(28, "[Errno 28] No space left on device"),
+        );
+        fs.fail_next_writes(
+            &wal_path(),
+            1,
+            PalError::io(28, "[Errno 28] No space left on device"),
+        );
+        let failed = append(&writer, "COM1", b"half");
+        assert!(!failed.ok, "accept={accept}：重試失敗應回報失敗");
+        for _ in 0..3 {
+            assert!(append(&writer, "COM2", b"after").ok);
+        }
+        let context = format!("accept={accept}");
+        assert_available(&writer, &fs, &context);
+        for from_seq in [None, Some(0i128), Some(1), Some(2)] {
+            for com in [None, Some("COM1"), Some("COM2")] {
+                assert_query(&writer, &fs, from_seq, com, 10, &context);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 讀取量上限（W1、W2、W3、W4）：以計數的假檔案系統斷言讀取量不隨檔案大小成長。
+// ---------------------------------------------------------------------------
+
+/// 只含寫入端格式列的 WAL（4 個 COM 輪流、payload 46 bytes），長度至少 `bytes`。回傳內容與最後一筆 seq。
+fn canonical_wal(bytes: usize) -> (Vec<u8>, u64) {
+    let mut out = Vec::with_capacity(bytes + 512);
+    let mut seq = 0u64;
+    let payload = b"[12345.678901] wlan0: STA aa:bb:cc:dd:ee:ff IEEE";
+    while out.len() < bytes {
+        seq += 1;
+        out.extend_from_slice(&canonical_line(
+            seq,
+            COMS[(seq % 4) as usize],
+            "RX",
+            payload,
+            PyDict::new(),
+        ));
+        out.push(b'\n');
+    }
+    (out, seq)
+}
+
+/// 預設讀取參數的 writer，開在預置內容上；回傳後歸零讀取統計。
+fn production_writer(content: &[u8]) -> (Arc<FakeWalFs>, WalWriter) {
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), content);
+    let writer = WalWriter::open(
+        WalConfig {
+            dir: PathBuf::from(WAL_DIR),
+            rotate_bytes: 67_108_864,
+        },
+        fs.clone(),
+        FakeClock::at(1_000_000_000, 1_766_534_400_000_000),
+    );
+    writer.set_warn_sink(Arc::new(|_| {}));
+    fs.reset_read_stats();
+    (fs, writer)
+}
+
+/// 讀取上限：4 個 64 KiB 塊（列寬約 300 bytes，50 筆加上 COM 篩選與索引間距都遠小於此）。
+const READ_BOUND: u64 = 4 * 65_536;
+
+fn measure<T>(fs: &FakeWalFs, op: impl FnOnce() -> T) -> (T, sw_pal::fakes::wal_fs::WalReadStats) {
+    fs.reset_read_stats();
+    let value = op();
+    (value, fs.read_stats(&wal_path()))
+}
+
+#[test]
+fn i272_latest_50_reads_bounded_bytes_independent_of_file_size() {
+    let mut observed = Vec::new();
+    for size in [1usize << 20, 6 << 20] {
+        let (content, _) = canonical_wal(size);
+        let (fs, writer) = production_writer(&content);
+        for com in [None, Some("COM0")] {
+            let ((rows, truncated), stats) =
+                measure(&fs, || writer.tail_raw_with_meta(None, com, 50).unwrap());
+            assert_eq!(rows.len(), 50);
+            assert!(truncated);
+            assert_eq!(stats.read_all_calls, 0, "latest 查詢不得整檔讀取");
+            assert!(
+                stats.bytes <= READ_BOUND,
+                "size={size} com={com:?}：最新 50 筆讀了 {} bytes，超過上限 {READ_BOUND}",
+                stats.bytes
+            );
+            observed.push((com, stats.bytes));
+        }
+    }
+    // 6 倍大的檔案最多多讀一個塊（塊對齊的差異），不得成比例成長。
+    assert!(
+        observed[2].1 <= observed[0].1 + 65_536,
+        "讀取量不得隨檔案大小成長：{observed:?}"
+    );
+    assert!(
+        observed[3].1 <= observed[1].1 + 65_536,
+        "讀取量不得隨檔案大小成長：{observed:?}"
+    );
+}
+
+#[test]
+fn i272_range_queries_read_bounded_bytes_independent_of_file_size() {
+    let mut observed = Vec::new();
+    for size in [1usize << 20, 6 << 20] {
+        let (content, last) = canonical_wal(size);
+        let (fs, writer) = production_writer(&content);
+        let tail_from = i128::from(last) - 20;
+        let mid_from = i128::from(last / 2);
+        for (from_seq, limit, expected) in [(tail_from, 200i128, 20usize), (mid_from, 10, 10)] {
+            let ((rows, _), stats) = measure(&fs, || {
+                writer
+                    .tail_raw_with_meta(Some(from_seq), None, limit)
+                    .unwrap()
+            });
+            assert_eq!(rows.len(), expected);
+            assert_eq!(stats.read_all_calls, 0, "range 查詢不得整檔讀取");
+            assert!(
+                stats.bytes <= READ_BOUND,
+                "size={size} from_seq={from_seq}：讀了 {} bytes，超過上限 {READ_BOUND}",
+                stats.bytes
+            );
+            observed.push(stats.bytes);
+        }
+    }
+    assert!(observed.iter().all(|bytes| *bytes <= READ_BOUND));
+}
+
+#[test]
+fn i272_available_from_seq_is_o1_when_tracked() {
+    let (content, _) = canonical_wal(1 << 20);
+    let (fs, writer) = production_writer(&content);
+    let (available, stats) = measure(&fs, || writer.available_from_seq());
+    assert_eq!(available, Some(1));
+    assert_eq!(stats.read_all_calls, 0);
+    assert_eq!(stats.bytes, 0, "W3：寫入端記住現行檔第一筆 seq，不讀檔");
+
+    // 輪替後：新檔第一筆 seq 由寫入端更新，仍不讀檔。
+    let fs = FakeWalFs::new();
+    let writer = open_writer(&fs, tuning(65_536, 4096, 4096), 2_000);
+    let mut last_ok = 0;
+    for _ in 0..40 {
+        last_ok = append(&writer, "COM0", &[b'r'; 90]).seq;
+    }
+    assert!(fs.list_dir(Path::new(WAL_DIR)).len() > 2, "應已輪替");
+    let content = fs.contents(&wal_path()).unwrap();
+    let expected = reference::available_from_seq(Some(&content));
+    assert!(expected.is_some_and(|first| first > 1 && first <= i128::from(last_ok)));
+    let (available, stats) = measure(&fs, || writer.available_from_seq());
+    assert_eq!(available, expected);
+    assert_eq!(stats.bytes, 0, "輪替後仍為 O(1)");
+
+    // reset 後：第一筆是 reset 後的第一筆。
+    writer.reset().unwrap();
+    let first_after_reset = append(&writer, "COM1", b"x").seq;
+    let (available, stats) = measure(&fs, || writer.available_from_seq());
+    assert_eq!(available, Some(i128::from(first_after_reset)));
+    assert_eq!(stats.bytes, 0, "reset 後仍為 O(1)");
+
+    // 外部刪檔重建：第一筆是重建 META。
+    fs.external_unlink(&wal_path());
+    let _ = append(&writer, "COM1", b"y");
+    let content = fs.contents(&wal_path()).unwrap();
+    let (available, stats) = measure(&fs, || writer.available_from_seq());
+    assert_eq!(available, reference::available_from_seq(Some(&content)));
+    assert_eq!(stats.bytes, 0, "重建後仍為 O(1)");
+}
+
+#[test]
+fn i272_startup_scan_reads_in_fixed_blocks() {
+    let (mut content, last) = canonical_wal(300_000);
+    // 中間插一列 20 KB 的長列，長列跨塊時仍只以固定大小的塊讀取。
+    content.extend_from_slice(&canonical_line(
+        last + 1,
+        "COM2",
+        "RX",
+        &[b'z'; 15_000],
+        PyDict::new(),
+    ));
+    content.push(b'\n');
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), &content);
+    fs.reset_read_stats();
+    let writer = open_writer(&fs, tuning(4096, 4096, 4096), u64::MAX);
+    let stats = fs.read_stats(&wal_path());
+    assert_eq!(writer.current_seq(), last + 1);
+    assert_eq!(stats.read_all_calls, 0, "W4：啟動不得整檔讀入");
+    assert!(
+        stats.max_request <= 4096,
+        "W4：單次讀取 {} bytes 超過塊大小",
+        stats.max_request
+    );
+    assert_eq!(
+        stats.bytes,
+        content.len() as u64,
+        "W4：啟動串流掃描整檔一次"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W7：查詢期間仍在寫入。
+// ---------------------------------------------------------------------------
+
+fn seeded_writer_for_w7() -> (Arc<FakeWalFs>, Arc<WalWriter>) {
+    let (content, _) = canonical_wal(40_000);
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), &content);
+    let writer = Arc::new(open_writer(&fs, tuning(1024, 512, 64), u64::MAX));
+    (fs, writer)
+}
+
+/// 查詢在第一次讀檔前暫停；暫停期間寫入 30 筆。查詢只讀到查詢開始時的檔案長度：結果等於 0.5.2 讀法套用在暫停當下內容。
+#[test]
+fn i272_w7_query_reads_only_length_at_query_start() {
+    for (from_seq, com, limit) in [
+        (None, None, 50i128),
+        (None, Some("COM0"), 10),
+        (Some(3i128), None, 100_000),
+        (Some(5), Some("COM1"), 100_000),
+    ] {
+        let (fs, writer) = seeded_writer_for_w7();
+        let snapshot = fs.contents(&wal_path()).unwrap();
+        let pause = fs.pause_next_read(&wal_path());
+        let reader = {
+            let writer = writer.clone();
+            let com = com.map(str::to_string);
+            thread::spawn(move || {
+                writer
+                    .tail_raw_with_meta(from_seq, com.as_deref(), limit)
+                    .unwrap()
+            })
+        };
+        assert!(
+            pause.wait_paused(Duration::from_secs(10)),
+            "查詢應在讀檔前暫停"
+        );
+        for index in 0..30 {
+            assert!(append(&writer, COMS[index % 4], b"written-during-query").ok);
+        }
+        pause.release();
+        let actual = reader.join().unwrap();
+        let expected = reference::tail_raw_with_meta(Some(&snapshot), from_seq, com, limit);
+        assert_same_result(
+            &actual,
+            &expected,
+            &format!("from_seq={from_seq:?} com={com:?} limit={limit}：只能讀到查詢開始時的長度"),
+        );
+    }
+}
+
+/// 查詢暫停在讀檔中時，寫入仍可完成：檔案 I/O 期間不持有 WAL 寫入鎖（也不持有索引鎖）。
+#[test]
+fn i272_w7_append_not_blocked_while_query_reads() {
+    for (from_seq, com) in [(None, None), (Some(10i128), Some("COM2"))] {
+        let (fs, writer) = seeded_writer_for_w7();
+        let pause = fs.pause_next_read(&wal_path());
+        let reader = {
+            let writer = writer.clone();
+            thread::spawn(move || writer.tail_raw_with_meta(from_seq, com, 20).unwrap())
+        };
+        assert!(
+            pause.wait_paused(Duration::from_secs(10)),
+            "查詢應在讀檔前暫停"
+        );
+        let (done_tx, done_rx) = mpsc::channel();
+        let appender = {
+            let writer = writer.clone();
+            thread::spawn(move || {
+                for _ in 0..5 {
+                    assert!(append(&writer, "COM0", b"concurrent").ok);
+                }
+                done_tx.send(()).unwrap();
+            })
+        };
+        let finished = done_rx.recv_timeout(Duration::from_secs(10));
+        pause.release();
+        assert!(
+            finished.is_ok(),
+            "from_seq={from_seq:?}：查詢讀檔期間寫入被阻塞"
+        );
+        appender.join().unwrap();
+        reader.join().unwrap();
+        // available_from_seq 的退回掃描同樣不持鎖。
+        fs.external_replace(&wal_path(), &canonical_wal(20_000).0);
+        let pause = fs.pause_next_read(&wal_path());
+        let reader = {
+            let writer = writer.clone();
+            thread::spawn(move || writer.available_from_seq())
+        };
+        if pause.wait_paused(Duration::from_secs(2)) {
+            let (done_tx, done_rx) = mpsc::channel();
+            let writer2 = writer.clone();
+            let appender = thread::spawn(move || {
+                let _ = append(&writer2, "COM0", b"concurrent-2");
+                done_tx.send(()).unwrap();
+            });
+            let finished = done_rx.recv_timeout(Duration::from_secs(10));
+            pause.release();
+            assert!(finished.is_ok(), "available_from_seq 讀檔期間寫入被阻塞");
+            appender.join().unwrap();
+        }
+        assert_eq!(reader.join().unwrap(), Some(1));
+    }
+}

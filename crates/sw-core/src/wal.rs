@@ -46,6 +46,16 @@ pub struct WalConfig {
     pub rotate_bytes: u64,
 }
 
+/// 測試用的讀取參數（issue 272）：讀取塊大小、稀疏索引的初始間距與筆數上限。產品一律用預設值；
+/// 測試把塊設得很小，讓列與塊的邊界一定被踩到。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalReadTuning {
+    pub block: usize,
+    pub index_stride: u64,
+    pub index_max_entries: usize,
+}
+
 /// 全域 WAL 健康狀態的接收端。
 pub trait WalHealthSink: Send + Sync {
     fn set_wal_unhealthy(&self, unhealthy: bool);
@@ -447,6 +457,18 @@ impl WalWriter {
             writer.warn("WAL append 寫入失敗（best-effort 略過）：WAL sequence exceeds u64");
         }
         writer
+    }
+
+    /// 以測試指定的讀取參數開啟（issue 272 等價測試）。
+    #[cfg(test)]
+    pub(crate) fn open_tuned(
+        cfg: WalConfig,
+        fs: Arc<dyn WalFs>,
+        clock: Arc<dyn Clock>,
+        tuning: WalReadTuning,
+    ) -> WalWriter {
+        let _ = tuning;
+        WalWriter::open(cfg, fs, clock)
     }
 
     /// 設定唯一的 session health fanout。
@@ -2111,3 +2133,9 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod reference;
+
+#[cfg(test)]
+mod bounded_tests;

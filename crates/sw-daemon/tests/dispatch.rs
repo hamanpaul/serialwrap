@@ -3806,6 +3806,119 @@ fn wal_range_keys_without_truncated() {
     );
 }
 
+/// issue 272（BC-36，rulings v053 W6）：range 模式的 `log.tail_raw`／`log.tail_text` 附 `available_from_seq`、
+/// `rotated_out`（緊接 `wal_file_exists` 之後），語意同 `wal.range`：`rotated_out = from_seq + 1 < available_from_seq`。
+#[test]
+fn i272_log_tail_range_mode_keys_include_rotation_fields() {
+    let r = ServiceRig::ready_shell();
+    for (method, body_key) in [("log.tail_raw", "records"), ("log.tail_text", "lines")] {
+        let resp = r.call(method, r#"{"com":"COM0","from_seq":0}"#);
+        assert_eq!(
+            keys(&resp),
+            [
+                "ok",
+                body_key,
+                "returned",
+                "from_seq",
+                "last_seq",
+                "current_seq",
+                "truncated",
+                "wal_path",
+                "wal_file_exists",
+                "available_from_seq",
+                "rotated_out",
+                "version"
+            ],
+            "{method}"
+        );
+        assert_eq!(resp.get("available_from_seq"), Some(&PyValue::from(1i64)), "{method}");
+        assert_eq!(resp.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+        // 與 wal.range 對同一起點的判斷一致（含負數與超過現行檔的起點）。
+        for from_seq in [-5i64, 0, 1, 3, 99_999_999_999] {
+            let tail = r.call(method, &format!(r#"{{"com":"COM0","from_seq":{from_seq}}}"#));
+            let range = r.call("wal.range", &format!(r#"{{"from_seq":{from_seq},"limit":1}}"#));
+            assert_eq!(
+                (tail.get("available_from_seq"), tail.get("rotated_out")),
+                (range.get("available_from_seq"), range.get("rotated_out")),
+                "{method} from_seq={from_seq}"
+            );
+        }
+    }
+}
+
+/// issue 272（W6）：latest 模式不加這兩個欄位（未帶 from_seq 或帶 null）。
+#[test]
+fn i272_log_tail_latest_mode_has_no_rotation_fields() {
+    let r = ServiceRig::ready_shell();
+    for method in ["log.tail_raw", "log.tail_text"] {
+        for params in [r#"{"com":"COM0"}"#, r#"{"com":"COM0","from_seq":null}"#] {
+            let resp = r.call(method, params);
+            assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{method} {params}");
+            assert!(
+                resp.get("available_from_seq").is_none() && resp.get("rotated_out").is_none(),
+                "{method} {params}：latest 模式不得帶輪替欄位"
+            );
+        }
+    }
+}
+
+/// issue 272（W6）：請求起點早於現行檔第一筆時 `rotated_out=true`，`available_from_seq` 為現行檔第一筆。
+#[test]
+fn i272_log_tail_range_reports_rotated_out_when_from_seq_precedes_current_file() {
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    // 以外部替換模擬輪替後的現行檔：第一筆 seq 為 100。
+    let mut content = String::new();
+    for seq in 100..=105 {
+        content.push_str(&format!(
+            "{{\"seq\":{seq},\"com\":\"COM0\",\"dir\":\"RX\",\"payload_b64\":\"YQ==\"}}\n"
+        ));
+    }
+    r.wfs.external_replace(&path, content.as_bytes());
+    for method in ["log.tail_raw", "log.tail_text"] {
+        let before = r.call(method, r#"{"com":"COM0","from_seq":5,"limit":2}"#);
+        assert_eq!(before.get("available_from_seq"), Some(&PyValue::from(100i64)), "{method}");
+        assert_eq!(before.get("rotated_out"), Some(&PyValue::Bool(true)), "{method}");
+        assert_eq!(before.get("truncated"), Some(&PyValue::Bool(true)), "{method}");
+        // from_seq + 1 == available：起點正好是現行檔第一筆，沒有被輪替掉。
+        let at = r.call(method, r#"{"com":"COM0","from_seq":99}"#);
+        assert_eq!(at.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+        let inside = r.call(method, r#"{"com":"COM0","from_seq":102}"#);
+        assert_eq!(inside.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+        assert_eq!(inside.get("available_from_seq"), Some(&PyValue::from(100i64)), "{method}");
+    }
+    let range = r.call("wal.range", r#"{"from_seq":5,"limit":1}"#);
+    assert_eq!(range.get("rotated_out"), Some(&PyValue::Bool(true)));
+    assert_eq!(range.get("available_from_seq"), Some(&PyValue::from(100i64)));
+}
+
+/// issue 272（W6）：現行檔存在但沒有可解析的列：`available_from_seq` 為 null、`rotated_out=false`。
+#[test]
+fn i272_log_tail_range_without_rows_reports_null_available() {
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    r.wfs.external_replace(&path, b"not json\n");
+    for method in ["log.tail_raw", "log.tail_text"] {
+        let resp = r.call(method, r#"{"com":"COM0","from_seq":0}"#);
+        assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{method}");
+        assert_eq!(resp.get("available_from_seq"), Some(&PyValue::Null), "{method}");
+        assert_eq!(resp.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+    }
+}
+
+/// issue 272（W6）：WAL 檔不存在時維持 issue 189 的 `WAL_MISSING`，不帶輪替欄位。
+#[test]
+fn i272_log_tail_range_missing_wal_keeps_wal_missing() {
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    r.wfs.external_unlink(&path);
+    for method in ["log.tail_raw", "log.tail_text"] {
+        let resp = r.call(method, r#"{"com":"COM0","from_seq":0}"#);
+        assert_eq!(resp.get("error_code"), Some(&PyValue::from("WAL_MISSING")), "{method}");
+        assert!(resp.get("rotated_out").is_none(), "{method}");
+    }
+}
+
 #[test]
 fn wal_current_seq_shape() {
     let r = ServiceRig::ready_shell();
