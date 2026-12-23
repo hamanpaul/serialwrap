@@ -1305,10 +1305,23 @@ impl Service {
                 if let Some(missing) = wal_missing_response(&wal_health) {
                     return Ok(missing);
                 }
-                let (rows, truncated) = self
-                    .wal
-                    .tail_raw_with_meta(from_seq, com.as_deref(), limit)
-                    .map_err(pal_err)?;
+                // 範圍模式（issue 272 W6）：列與 available_from_seq 取自同一份檔案快照。
+                let (rows, truncated, available) = match from_seq {
+                    Some(from) => {
+                        let report = self
+                            .wal
+                            .tail_range_report(from, com.as_deref(), limit)
+                            .map_err(pal_err)?;
+                        (report.rows, report.truncated, Some(report.available_from_seq))
+                    }
+                    None => {
+                        let (rows, truncated) = self
+                            .wal
+                            .tail_raw_with_meta(None, com.as_deref(), limit)
+                            .map_err(pal_err)?;
+                        (rows, truncated, None)
+                    }
+                };
                 let last_seq = rows
                     .last()
                     .and_then(|r| r.get("seq").cloned())
@@ -1331,6 +1344,16 @@ impl Service {
                 out.insert("truncated", PyValue::Bool(truncated));
                 out.insert("wal_path", PyValue::Str(wal_health.wal_path.clone()));
                 out.insert("wal_file_exists", PyValue::Bool(wal_health.wal_file_exists));
+                // BC-36：語意同 wal.range；latest 模式不加。
+                if let (Some(from), Some(available)) = (from_seq, available) {
+                    let rotated_out = available
+                        .is_some_and(|a| from.checked_add(1).is_some_and(|next| next < a));
+                    out.insert(
+                        "available_from_seq",
+                        available.map(int).unwrap_or(PyValue::Null),
+                    );
+                    out.insert("rotated_out", PyValue::Bool(rotated_out));
+                }
                 Ok(out)
             }
             "wal.range" => {
@@ -1342,10 +1365,11 @@ impl Service {
                 if let Some(missing) = wal_missing_response(&wal_health) {
                     return Ok(missing);
                 }
-                let (mut rows, _) = self
+                let report = self
                     .wal
-                    .tail_raw_with_meta(Some(from_seq), None, limit)
+                    .tail_range_report(from_seq, None, limit)
                     .map_err(pal_err)?;
+                let mut rows = report.rows;
                 if to_seq > 0 {
                     rows.retain(|r| {
                         r.get("seq")
@@ -1353,7 +1377,7 @@ impl Service {
                             .is_some_and(|s| i128::from(s) <= to_seq)
                     });
                 }
-                let available = self.wal.available_from_seq();
+                let available = report.available_from_seq;
                 let rotated_out = available.is_some_and(|a| from_seq + 1 < a);
                 Ok(pydict! {
                     "ok" => true,
