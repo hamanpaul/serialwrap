@@ -1340,7 +1340,9 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         fs: p.fs.clone(),
         warn: warn.clone(),
         device_dirs: sw_core::device_declaration::DeviceDirs::from(&dirs),
-        defer_override_warnings_to_first_scan: false,
+        // BC-34 Y7／Y12d：建構後緊接初次掃描與 `update_devices`（見下方 `Stage::InitialScan`～`Stage::UpdateDevices`），
+        // Y7 WARNING 延到初次掃描分類。
+        defer_override_warnings_to_first_scan: true,
     });
     if let Some(hook) = &hooks.on_manager {
         hook(manager.clone());

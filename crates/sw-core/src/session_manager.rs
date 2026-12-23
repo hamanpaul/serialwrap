@@ -838,6 +838,10 @@ struct Shared {
     /// BC-34 Y12d：啟動時沿用、與真實宣告不同的 binding override（Y7）的 YAML target sid。之後某次掃描顯示 override
     /// 與宣告值是同一塊板的路徑時，照宣告值接上、清掉 override 並移出。
     legacy_overrides: Mutex<HashSet<String>>,
+    /// BC-34 Y7／Y12d：`ManagerDeps::defer_override_warnings_to_first_scan` 時，待第一次 `update_devices` 依掃描結果分類
+    /// 的 Y7 WARNING；`None` 表示建構時已直接發出（未延後）或已分類。葉鎖：持有期間不取其他鎖（bootstrap 在 `inner`
+    /// 鎖內取用，`update_devices` 先取出再鎖 `inner`）。
+    pending_override_warnings: Mutex<Option<Vec<PendingOverrideWarning>>>,
     inner: Mutex<Inner>,
     cv: Condvar,
     note_tx: Sender<ManagerNote>,
@@ -1199,16 +1203,32 @@ fn device_names(info: &DeviceInfo) -> Vec<&str> {
 }
 
 /// BC-34 Y7 的啟動 WARNING：COM、session id、宣告值、現值與還原命令。宣告不是 COM 名稱時另寫明 override 也可能是
-/// 同一塊板的另一個路徑（啟動時尚未掃描裝置，無法判斷；Y12e）。
-fn stale_override_warning(com: &str, sid: &str, declared: &str, current: &str) -> String {
-    let alias_note = if is_com_name(declared) {
-        ""
-    } else {
-        "；也可能是同一塊板的另一個路徑（啟動時尚未掃描裝置，無法判斷；裝置上線後若確認是同一塊板，會照宣告值接上並清掉 override）"
+/// 同一塊板的另一個路徑（Y12e）：`scanned` 為 `false` 時尚未掃描裝置；`true` 時初次掃描無法確認兩者是同一塊板。
+fn stale_override_warning(
+    com: &str,
+    sid: &str,
+    declared: &str,
+    current: &str,
+    scanned: bool,
+) -> String {
+    let alias_note = match (is_com_name(declared), scanned) {
+        (true, _) => "",
+        (false, false) => "；也可能是同一塊板的另一個路徑（啟動時尚未掃描裝置，無法判斷；裝置上線後若確認是同一塊板，會照宣告值接上並清掉 override）",
+        (false, true) => "；也可能是同一塊板的另一個路徑（初次裝置掃描無法確認兩者是同一塊板，例如裝置不在線；之後的掃描若確認是同一塊板，會照宣告值接上並清掉 override）",
     };
     format!(
         "YAML target {com}（session={sid}）宣告 {declared}，state.json 的 binding override 是 {current}：可能是 0.5.2 以前別的裝置占用了這個 COM，也可能是手動 session bind，兩者無法區分，沿用 override{alias_note}；要改回 YAML 宣告，執行 serialwrap session bind --selector {com} --device-by-id {declared}"
     )
+}
+
+/// BC-34 Y7：延到初次掃描分類的啟動 WARNING（`Shared::pending_override_warnings` 的元素）。
+struct PendingOverrideWarning {
+    sid: String,
+    com: String,
+    /// YAML 原始宣告值。
+    declared: String,
+    /// state.json 沿用的 binding override。
+    current: String,
 }
 
 /// BC-34 Y12：同一塊板改名後的待辦交接（`Inner::alias_handoffs` 的值）。
@@ -2836,6 +2856,10 @@ impl Shared {
     }
 
     fn update_devices(self: &Arc<Self>, snapshot: &[(String, DeviceInfo)]) {
+        let pending = lock(&self.pending_override_warnings).take();
+        if let Some(pending) = pending {
+            self.classify_override_warnings(pending, snapshot);
+        }
         let released = self.released_by_ids();
         let mut unconsumed: Vec<(String, AttachOp, Option<Preopened>)> = Vec::new();
         let prev = {
@@ -3230,6 +3254,43 @@ impl Shared {
             self.warn(format!(
                 "YAML target {com}（session={sid}）的 binding override {old} 與宣告 {by_id} 是同一塊板的另一個路徑（同一次裝置掃描解析到同一個實體裝置），已清掉 override、照宣告值接上"
             ));
+        }
+    }
+
+    /// BC-34 Y7／Y12d：以初次掃描分類延後的 Y7 WARNING。依與 `update_devices` 相同的裝置命名（`named_devices_locked`）：
+    /// 這塊板以宣告值命名、override 也是它的名稱，且 target 仍沿用該 override、不是 OD-63 佔位（之後由
+    /// `legacy_alias_target`／`normalize_legacy_override` 照宣告值接上並清掉 override）→ 不發；其餘（裝置不在線、override
+    /// 指向另一塊板、target 有自己的 RELEASED 列而沿用 released 名稱）照發 Y7（Y12e）。
+    fn classify_override_warnings(
+        &self,
+        pending: Vec<PendingOverrideWarning>,
+        snapshot: &[(String, DeviceInfo)],
+    ) {
+        let released = self.released_by_ids();
+        let mut warns = Vec::new();
+        {
+            let inner = lock(&self.inner);
+            let named = self.named_devices_locked(&inner, snapshot, &released);
+            for w in pending {
+                let normalizes = named
+                    .get(&w.declared)
+                    .is_some_and(|info| device_names(info).contains(&w.current.as_str()))
+                    && inner.sessions.get(&w.sid).is_some_and(|e| {
+                        !e.released_placeholder && e.profile.device_by_id == w.current
+                    });
+                if !normalizes {
+                    warns.push(stale_override_warning(
+                        &w.com,
+                        &w.sid,
+                        &w.declared,
+                        &w.current,
+                        true,
+                    ));
+                }
+            }
+        }
+        for warn in warns {
+            self.warn(warn);
         }
     }
 
@@ -5199,8 +5260,25 @@ impl Shared {
             {
                 if override_by.is_some() {
                     // BC-34 Y7：override 與真實宣告不同時無法區分 0.5.2 以前的占用與手動 session bind，沿用並提示還原
-                    // 方式；之後的掃描若顯示兩者是同一塊板的路徑，照宣告值接上並清掉 override（Y12d）。
-                    self.warn(stale_override_warning(&p.com, &sid, &p.device_by_id, o));
+                    // 方式；之後的掃描若顯示兩者是同一塊板的路徑，照宣告值接上並清掉 override（Y12d）。daemon 啟動
+                    // 順序（建構後緊接初次掃描）下，WARNING 延到初次掃描分類：同一塊板者不發（Y12d）。
+                    let mut pending = lock(&self.pending_override_warnings);
+                    match pending.as_mut() {
+                        Some(list) => list.push(PendingOverrideWarning {
+                            sid: sid.clone(),
+                            com: p.com.clone(),
+                            declared: p.device_by_id.clone(),
+                            current: o.clone(),
+                        }),
+                        None => self.warn(stale_override_warning(
+                            &p.com,
+                            &sid,
+                            &p.device_by_id,
+                            o,
+                            false,
+                        )),
+                    }
+                    drop(pending);
                     lock(&self.legacy_overrides).insert(sid.clone());
                 } else if let Some(old_sid) = migration.blocked.get(&sid) {
                     // Y9 的「原始 bindings」：override 已由 #186 清掉、改用宣告值，但原本的 override 擋下了 released 列
@@ -7762,7 +7840,7 @@ impl SessionManager {
             fs,
             warn,
             device_dirs,
-            defer_override_warnings_to_first_scan: _,
+            defer_override_warnings_to_first_scan,
         } = deps;
         let mut loaded = loaded;
         let mut aliases = AliasRegistry::load(std::mem::take(&mut loaded.aliases));
@@ -7822,6 +7900,9 @@ impl SessionManager {
             device_dirs,
             yaml_declared,
             legacy_overrides: Mutex::new(HashSet::new()),
+            pending_override_warnings: Mutex::new(
+                defer_override_warnings_to_first_scan.then(Vec::new),
+            ),
             inner: Mutex::new(Inner::new(unconfirmed_closes.clone(), admission)),
             cv: Condvar::new(),
             note_tx: note_tx.clone(),

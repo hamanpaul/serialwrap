@@ -3323,7 +3323,15 @@ impl ManagerRig {
         admission: Option<Arc<sw_core::admission::AdmissionGate>>,
         device_dirs: sw_core::device_declaration::DeviceDirs,
     ) -> ManagerRig {
-        ManagerRig::assemble_with(yaml, loaded, primary, console, admission, device_dirs, false)
+        ManagerRig::assemble_with(
+            yaml,
+            loaded,
+            primary,
+            console,
+            admission,
+            device_dirs,
+            false,
+        )
     }
 
     fn assemble_with(
