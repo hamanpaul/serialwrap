@@ -1340,6 +1340,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         fs: p.fs.clone(),
         warn: warn.clone(),
         device_dirs: sw_core::device_declaration::DeviceDirs::from(&dirs),
+        defer_override_warnings_to_first_scan: false,
     });
     if let Some(hook) = &hooks.on_manager {
         hook(manager.clone());

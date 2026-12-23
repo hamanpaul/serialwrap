@@ -3140,6 +3140,7 @@ fn assemble_manager(
         }),
         // 測試台的裝置 by-id／by-path 目錄（BC-34 真實裝置宣告的判斷依據）。
         device_dirs,
+        defer_override_warnings_to_first_scan: false,
     };
     let manager = SessionManager::new(deps);
     manager.set_line_quiet_override_for_test(Some(0));

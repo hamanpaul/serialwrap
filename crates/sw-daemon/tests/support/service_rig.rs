@@ -1278,6 +1278,7 @@ impl ServiceRig {
                 by_id_dir: "/s/by-id".to_string(),
                 by_path_dir: "/s/by-path".to_string(),
             },
+            defer_override_warnings_to_first_scan: false,
         });
         let procs = FakeProcScan::new(Vec::new());
         for observer in observers {
@@ -1799,6 +1800,7 @@ impl ServiceRig {
                 by_id_dir: "/s/by-id".to_string(),
                 by_path_dir: "/s/by-path".to_string(),
             },
+            defer_override_warnings_to_first_scan: false,
         });
         let console = RigFlashConsole::new();
         let coord = FlashCoordinator::new(

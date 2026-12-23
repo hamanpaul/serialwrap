@@ -120,6 +120,10 @@ pub struct ManagerDeps {
     /// 裝置來源掃描的 by-id／by-path 目錄；BC-34 以此判斷 YAML target 是否為真實裝置宣告（daemon 傳入與裝置來源
     /// 相同的 `SERIALWRAP_BY_ID_DIR`／`SERIALWRAP_BY_PATH_DIR` 解析結果）。
     pub device_dirs: DeviceDirs,
+    /// BC-34 Y7／Y12d：建構後緊接著以初次裝置掃描呼叫 `update_devices`（daemon 的啟動順序）時設 `true`：啟動沿用的
+    /// binding override 的 Y7 WARNING 延到第一次 `update_devices`，依該次掃描分類（override 與宣告值是同一塊板的
+    /// 路徑 → 不發 Y7、照宣告值接上並清掉 override；其餘照發）。`false`：建構時立即發（沒有掃描資訊，Y12e）。
+    pub defer_override_warnings_to_first_scan: bool,
 }
 
 /// 動態 COM 排序鍵（#100）：`(by_id, by_path 或空字串)`。`DeviceInfo` 無 by_path，故第二欄恆空（與 Python 同）。
@@ -7758,6 +7762,7 @@ impl SessionManager {
             fs,
             warn,
             device_dirs,
+            defer_override_warnings_to_first_scan: _,
         } = deps;
         let mut loaded = loaded;
         let mut aliases = AliasRegistry::load(std::mem::take(&mut loaded.aliases));
