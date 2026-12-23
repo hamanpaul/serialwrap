@@ -99,6 +99,7 @@ struct OrphanLineAssembly {
     client_id: String,
     client_lifetime: u64,
     input_epoch: u64,
+    mark: OrphanMark,
     editor: LineEditor,
     contrib: Vec<Option<SecretTx>>,
     bytes: usize,
@@ -132,6 +133,13 @@ impl OrphanLineAssembly {
             bytes: std::mem::take(&mut self.bytes),
         }
     }
+}
+
+/// issue 355（O10）：已交給命令佇列、尚未開始執行（StartOp）的孤兒整行；`drop` 為丟棄紀錄所需的摘要（不含內容）。
+pub(super) struct QueuedOrphanLine {
+    cmd_id: String,
+    mark: OrphanMark,
+    drop: OrphanDrop,
 }
 
 /// D-06：arbiter 拒絕時寫 WARNING 的錯誤碼集合。
@@ -530,6 +538,8 @@ impl SessionCore {
         if self.human.deferred_has_orphans() {
             self.drop_stale_orphans(now, &mut fx);
         }
+        self.settle_orphan_lines(&mut fx);
+        self.drop_stale_orphan_lines(now, &mut fx);
         if !self.offline_marks.is_empty() {
             let lane = &self.human.lane;
             let pending = &self.pending_console_removals;
@@ -545,15 +555,105 @@ impl SessionCore {
             self.orphan_inflight_reasons
                 .retain(|seq, _| Some(*seq) == in_flight || Some(*seq) == phase1);
         }
+        // O10：交給命令佇列但還沒開始的孤兒整行與 deferred 中的共用同一筆計時。
         let at = self
             .human
             .earliest_orphan_at()
+            .into_iter()
+            .chain(self.orphan_lines.iter().map(|line| line.mark.at))
+            .min()
             .map(|at| at.saturating_add(ORPHAN_INPUT_MAX_AGE_NS));
         if self.orphan_timer_at != at {
             self.orphan_timer_at = at;
             self.orphan_timer_dirty = true;
         }
         fx
+    }
+
+    /// O10：排隊中的孤兒整行開始執行（StartOp）；之後照一般 human 命令處理。
+    pub(super) fn orphan_line_started(&mut self, cmd_id: &str) {
+        self.orphan_lines.retain(|line| line.cmd_id != cmd_id);
+    }
+
+    /// O10：丟棄一筆尚未開始的孤兒整行：移出佇列（或停放位置），以 `error_code` 結束仍未結束的命令紀錄，並照
+    /// `reason` 恰記錄一次。
+    fn discard_orphan_line(
+        &mut self,
+        line: QueuedOrphanLine,
+        reason: &'static str,
+        error_code: &str,
+        ended_iso: &str,
+        fx: &mut Vec<Effect>,
+    ) {
+        self.queue.remove(&line.cmd_id);
+        if self.replay_parked.as_ref().is_some_and(|parked| parked.cmd_id == line.cmd_id) {
+            self.replay_parked = None;
+        }
+        self.tick_close_interactive.remove(&line.cmd_id);
+        self.deps
+            .registry
+            .finish_unstarted(&line.cmd_id, error_code, ended_iso);
+        self.record_orphan_drop(&line.drop, reason, fx);
+    }
+
+    /// O10：上下文失效（BC-02 失效點、drain Phase 1）：丟棄全部排隊中的孤兒整行。
+    fn discard_orphan_lines(&mut self, reason: &'static str, error_code: &str, fx: &mut Vec<Effect>) {
+        for line in std::mem::take(&mut self.orphan_lines) {
+            let ended_iso = self.wall_iso();
+            self.discard_orphan_line(line, reason, error_code, &ended_iso, fx);
+        }
+    }
+
+    /// O10：丟棄離線滿 30 秒（`client_gone_expired`）或連線世代已改變（`connection_changed`）而仍未開始的孤兒整行。
+    /// 逾時的命令紀錄以 `SESSION_BUSY` 結束，與 issue 364 R6「在佇列等到期限仍輪不到、零 TX」同一個終態；結束時刻為
+    /// 到期時刻。
+    pub(super) fn drop_stale_orphan_lines(&mut self, now: Mono, fx: &mut Vec<Effect>) {
+        if self.orphan_lines.is_empty() {
+            return;
+        }
+        let conn_epoch = self.generations.conn_epoch;
+        for line in std::mem::take(&mut self.orphan_lines) {
+            let deadline = line.mark.at.saturating_add(ORPHAN_INPUT_MAX_AGE_NS);
+            if line.mark.conn_epoch != conn_epoch {
+                let ended_iso = self.wall_iso();
+                self.discard_orphan_line(line, "connection_changed", "FLUSHED_BY_RECOVERY", &ended_iso, fx);
+            } else if now >= deadline {
+                let ended_iso = self.deps.wal.wall_iso_at_mono(deadline);
+                self.discard_orphan_line(line, "client_gone_expired", "SESSION_BUSY", &ended_iso, fx);
+            } else {
+                self.orphan_lines.push(line);
+            }
+        }
+    }
+
+    /// O10：沒有開始就離開佇列的孤兒整行恰記錄一次：佇列沖刷記 `recovery`；取消或出列時被 execute-time 檢查拒絕
+    /// 記 `line_rejected`。命令紀錄已由該路徑結束，不改寫。
+    fn settle_orphan_lines(&mut self, fx: &mut Vec<Effect>) {
+        if self.orphan_lines.is_empty() {
+            return;
+        }
+        for line in std::mem::take(&mut self.orphan_lines) {
+            if self.queue.contains(&line.cmd_id)
+                || self.replay_parked.as_ref().is_some_and(|parked| parked.cmd_id == line.cmd_id)
+            {
+                self.orphan_lines.push(line);
+                continue;
+            }
+            let flushed = self.deps.registry.get(&line.cmd_id).is_some_and(|record| {
+                record
+                    .get("error_code")
+                    .and_then(PyValue::as_str)
+                    .is_some_and(|code| code.starts_with("FLUSHED_BY_"))
+            });
+            let reason = if line.mark.conn_epoch != self.generations.conn_epoch {
+                "connection_changed"
+            } else if flushed {
+                InvalidateReason::Recovery.as_str()
+            } else {
+                "line_rejected"
+            };
+            self.record_orphan_drop(&line.drop, reason, fx);
+        }
     }
 
     /// 驅動端（actor）於每次事件後取用：`Some(at)` 表示以 `at` 取代計時器清單中既有的 `OrphanInputExpiry`
@@ -572,15 +672,22 @@ impl SessionCore {
     }
 
     /// O4：line-buffer console 的孤兒整行經 line editor 規則逐行提交（同 `route_console_input` 的 Line 路徑；
-    /// 結尾沒有終止符者亦視為完整行）。`items` 為同一 client（同一 lifetime）的連續分段。
-    fn submit_orphan_lines(&mut self, items: Vec<ClassifiedReplay>, now: Mono, fx: &mut Vec<Effect>) {
-        let Some(first) = items.first() else {
+    /// 結尾沒有終止符者亦視為完整行）。`items` 為同一 client（同一 lifetime）的連續分段，`input_epoch` 為取出當下的值。
+    fn submit_orphan_lines(
+        &mut self,
+        items: Vec<ClassifiedReplay>,
+        input_epoch: u64,
+        now: Mono,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some((first, mark)) = items.first().and_then(|first| Some((first, first.orphan?))) else {
             return;
         };
         let mut asm = OrphanLineAssembly {
             client_id: first.replay.client_id.clone(),
             client_lifetime: first.replay.client_lifetime,
-            input_epoch: self.generations.input_epoch,
+            input_epoch,
+            mark,
             editor: LineEditor::new(),
             contrib: Vec::new(),
             bytes: 0,
@@ -629,8 +736,14 @@ impl SessionCore {
         for line in out.lines {
             let secret = Self::orphan_line_secret(&asm.line_secret(), &line);
             let drop = asm.take_drop();
+            if asm.input_epoch != self.generations.input_epoch {
+                // O10：同一批較早的整行剛啟動 reboot 命令（`start_next` 內唯一的 BC-02 失效點），本行隨之失效。
+                self.record_orphan_drop(&drop, InvalidateReason::RebootCommand.as_str(), fx);
+                continue;
+            }
+            let orphan = Some((asm.mark, drop.clone()));
             if self
-                .admit_console_line(&asm.client_id, line, secret, now, fx)
+                .admit_console_line(&asm.client_id, line, secret, orphan, now, fx)
                 .is_err()
             {
                 self.record_orphan_drop(&drop, "line_rejected", fx);
@@ -657,7 +770,8 @@ impl SessionCore {
     }
 
     /// 依序把回放項目中的 line-buffer 孤兒整行改走 line 提交，其餘照既有 raw 回放（建立／併入 D-22 hold）。
-    fn dispatch_replays(&mut self, items: Vec<ClassifiedReplay>, fx: &mut Vec<Effect>) {
+    /// `epoch` 為取出這批項目當下的 `input_epoch`。
+    fn dispatch_replays(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
         let now = self.now_cache;
         let mut raw: Vec<ClassifiedReplay> = Vec::new();
         let mut lines: Vec<ClassifiedReplay> = Vec::new();
@@ -665,7 +779,7 @@ impl SessionCore {
             let is_line = item.orphan.is_some_and(|mark| mark.line_console);
             if !is_line {
                 if !lines.is_empty() {
-                    self.submit_orphan_lines(std::mem::take(&mut lines), now, fx);
+                    self.submit_orphan_lines(std::mem::take(&mut lines), epoch, now, fx);
                 }
                 raw.push(item);
                 continue;
@@ -678,12 +792,12 @@ impl SessionCore {
                     && first.replay.client_lifetime == item.replay.client_lifetime
             });
             if !same && !lines.is_empty() {
-                self.submit_orphan_lines(std::mem::take(&mut lines), now, fx);
+                self.submit_orphan_lines(std::mem::take(&mut lines), epoch, now, fx);
             }
             lines.push(item);
         }
         if !lines.is_empty() {
-            self.submit_orphan_lines(lines, now, fx);
+            self.submit_orphan_lines(lines, epoch, now, fx);
         }
         self.submit_replays(raw, fx);
     }
@@ -842,6 +956,8 @@ impl SessionCore {
         for drop in &orphans {
             self.record_orphan_drop(drop, reason.as_str(), fx);
         }
+        // issue 355（O10）：已交給命令佇列、尚未開始的孤兒整行同樣失效。
+        self.discard_orphan_lines(reason.as_str(), "FLUSHED_BY_RECOVERY", fx);
         // issue 355（O8）：在途的孤兒回放若因此未送出，結算時照該 reason 記錄一次。
         if let Some(seq) = self
             .human
@@ -899,7 +1015,7 @@ impl SessionCore {
         }
         let epoch = self.generations.input_epoch;
         let items = self.human.take_replay(epoch);
-        self.dispatch_replays(items, fx);
+        self.dispatch_replays(items, epoch, fx);
     }
 
     /// 07 D-15(4)：只回放某 client（context 允許時）。
@@ -1524,7 +1640,7 @@ impl SessionCore {
             let back = orphans.into_iter().map(|item| (item, epoch)).collect();
             self.human.deferred_mut().restore_classified_front(back, epoch);
         } else {
-            self.dispatch_replays(orphans, fx);
+            self.dispatch_replays(orphans, epoch, fx);
         }
     }
 
@@ -1689,7 +1805,7 @@ impl SessionCore {
         fx: &mut Vec<Effect>,
     ) -> bool {
         let bytes = line.len();
-        match self.admit_console_line(client_id, line, secret_tx, now, fx) {
+        match self.admit_console_line(client_id, line, secret_tx, None, now, fx) {
             Ok(()) => true,
             Err(code) => {
                 if LINE_REJECT_WARN_CODES.contains(&code.as_str()) {
@@ -1703,12 +1819,14 @@ impl SessionCore {
         }
     }
 
-    /// 一行 human console 命令進 arbiter；被拒時回 error_code（WARNING 由呼叫端決定）。
+    /// 一行 human console 命令進 arbiter；被拒時回 error_code（WARNING 由呼叫端決定）。`orphan` 為孤兒整行的離線標記與
+    /// 丟棄摘要：入列後保留到開始執行為止（issue 355 O10）。
     fn admit_console_line(
         &mut self,
         client_id: &str,
         line: String,
         secret_tx: Option<SecretTx>,
+        orphan: Option<(OrphanMark, OrphanDrop)>,
         now: Mono,
         fx: &mut Vec<Effect>,
     ) -> Result<(), String> {
@@ -1738,6 +1856,13 @@ impl SessionCore {
             .admit(req, self.queue_registered, cmd_id, &self.wall_iso())
         {
             Ok(admitted) => {
+                if let Some((mark, drop)) = orphan {
+                    self.orphan_lines.push(QueuedOrphanLine {
+                        cmd_id: admitted.queued.cmd_id.clone(),
+                        mark,
+                        drop,
+                    });
+                }
                 self.note_tick_close_interactive(&admitted.queued);
                 self.queue.push(admitted.queued, &self.deps.registry);
                 fx.extend(self.start_next(now));
@@ -2053,6 +2178,13 @@ impl SessionCore {
         } else {
             InvalidateReason::Recovery
         };
+        // issue 355（O10）：排隊中的孤兒整行照本次 reason 記錄；命令紀錄的錯誤碼與隨後的佇列沖刷一致。
+        let code = if *kind == StopKind::Shutdown {
+            "FLUSHED_BY_SHUTDOWN"
+        } else {
+            "FLUSHED_BY_RECOVERY"
+        };
+        self.discard_orphan_lines(reason.as_str(), code, fx);
         self.invalidate_input(reason, fx);
         self.human.lane.reset();
         // `uart_io.py:1113-1115`：bridge 停止時關閉 listener、端點清為 None（executor 於 BeginDrain 停 hub listener）。
