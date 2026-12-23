@@ -157,7 +157,7 @@ def _command_prompt_decision_cross_field_violations(meta: dict[str, Any]) -> lis
     - wal_after_seq <= wal_through_seq
     - candidate_start <= candidate_end
     - cut_start is None or cut_start == candidate_start
-    - completed 的 decision_mono_ns 不早於 quiet_anchor_mono_ns + quiet_required_ns
+    - completed 的 decision_mono_ns 早於 quiet_anchor_mono_ns + quiet_required_ns，若且唯若 reasons 含 quiet_starved（BC-30）
     """
     violations: list[str] = []
 
@@ -193,7 +193,10 @@ def _command_prompt_decision_cross_field_violations(meta: dict[str, Any]) -> lis
         decision_mono = _non_bool_int("decision_mono_ns")
         if all(value is not None for value in (quiet_anchor, quiet_required, decision_mono)):
             due = quiet_anchor + quiet_required
-            if decision_mono < due:
+            starved = "quiet_starved" in (meta.get("reasons") or [])
+            if starved and decision_mono >= due:
+                violations.append(f"quiet_starved 但 decision_mono_ns({decision_mono}) >= 靜置期限({due})")
+            if not starved and decision_mono < due:
                 violations.append(
                     f"decision_mono_ns({decision_mono}) < quiet_anchor_mono_ns + "
                     f"quiet_required_ns({due})"
@@ -753,7 +756,8 @@ def test_wal_command_prompt_decision_cross_field_invariants() -> None:
     assert props["cut_start"].get("x-constraint") == "cut_start == null || cut_start == candidate_start"
     assert (
         props["decision_mono_ns"].get("x-constraint")
-        == "decision_kind == completed implies decision_mono_ns >= quiet_anchor_mono_ns + quiet_required_ns"
+        == "decision_kind == completed implies (reasons contains quiet_starved) == "
+        "(decision_mono_ns < quiet_anchor_mono_ns + quiet_required_ns)"
     )
 
     base = {

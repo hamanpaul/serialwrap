@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap WAL META events contract",
-  "x-catalog-revision": 12,
+  "x-catalog-revision": 13,
   "type": "object",
   "oneOf": [
     {
@@ -480,10 +480,11 @@
               "quiet_settled",
               "middle_prompt",
               "post_prompt_lines",
-              "quiet_not_reached"
+              "quiet_not_reached",
+              "quiet_starved"
             ]
           },
-          "description": "啟發式、邊界未證明、靜置或中間候選原因列舉（不重複）；無靜置觀測時沿用舊規則，實際採用 TX 邊界 echo 假設剝除首行時記 tx_boundary_echo_assumed，與 mutual_echo 及 unknown_origin 互斥"
+          "description": "啟發式、邊界未證明、靜置或中間候選原因列舉（不重複）；quiet_starved（BC-30，issue 363）表示靜置一直被持續 log 重置、滿飢餓上限 C 才採用，只用於 completed，不與 quiet_settled／quiet_not_reached 並存；無靜置觀測時沿用舊規則，實際採用 TX 邊界 echo 假設剝除首行時記 tx_boundary_echo_assumed，與 mutual_echo 及 unknown_origin 互斥"
         },
         "epoch": {
           "type": "integer",
@@ -563,7 +564,7 @@
         "decision_mono_ns": {
           "type": "integer",
           "minimum": 0,
-          "x-constraint": "decision_kind == completed implies decision_mono_ns >= quiet_anchor_mono_ns + quiet_required_ns",
+          "x-constraint": "decision_kind == completed implies (reasons contains quiet_starved) == (decision_mono_ns < quiet_anchor_mono_ns + quiet_required_ns)",
           "description": "完成採用線性化點或命令期限的 monotonic ns"
         },
         "rx_activity_generation": {
@@ -585,7 +586,7 @@
             "completed",
             "deadline"
           ],
-          "description": "正常靜置後完成採用或期限優先分類"
+          "description": "完成採用（靜置滿 Q，或 reasons 含 quiet_starved 的飢餓上限採用）或期限優先分類"
         }
       },
       "allOf": [
@@ -650,7 +651,8 @@
                     "quiet_settled",
                     "middle_prompt",
                     "post_prompt_lines",
-                    "quiet_not_reached"
+                    "quiet_not_reached",
+                    "quiet_starved"
                   ]
                 }
               }
@@ -836,7 +838,8 @@
                           "quiet_settled",
                           "middle_prompt",
                           "post_prompt_lines",
-                          "quiet_not_reached"
+                          "quiet_not_reached",
+                          "quiet_starved"
                         ]
                       }
                     }
@@ -1023,7 +1026,10 @@
               "properties": {
                 "reasons": {
                   "contains": {
-                    "const": "quiet_settled"
+                    "enum": [
+                      "quiet_settled",
+                      "quiet_starved"
+                    ]
                   }
                 }
               },
@@ -1088,7 +1094,10 @@
             "properties": {
               "reasons": {
                 "contains": {
-                  "const": "quiet_settled"
+                  "enum": [
+                    "quiet_settled",
+                    "quiet_starved"
+                  ]
                 }
               }
             }
@@ -1114,6 +1123,39 @@
                   "reasons": {
                     "contains": {
                       "const": "quiet_not_reached"
+                    }
+                  }
+                },
+                "required": [
+                  "reasons"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "not": {
+            "allOf": [
+              {
+                "properties": {
+                  "reasons": {
+                    "contains": {
+                      "const": "quiet_starved"
+                    }
+                  }
+                },
+                "required": [
+                  "reasons"
+                ]
+              },
+              {
+                "properties": {
+                  "reasons": {
+                    "contains": {
+                      "enum": [
+                        "quiet_not_reached",
+                        "quiet_settled"
+                      ]
                     }
                   }
                 },
