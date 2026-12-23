@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use sw_pal::{
-    Clock, FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalWriteError,
+    Clock, FileIdentity, FileStamp, PalError, PalErrorKind, PalResult, WalFile, WalFs,
+    WalWriteError,
 };
 use sw_proto::pycompat::{
     a2b_base64_lenient, b2a_base64, iso_utc_now, splitlines, strftime_utc, to_printable,
@@ -885,8 +886,6 @@ impl WalWriter {
         limit: usize,
         with_available: bool,
     ) -> PalResult<WalTailReport> {
-        // 先在索引鎖內複製提示再開檔：之後的追加只會讓檔案變長，輪替或替換則由身分比對排除。
-        let hint = self.index_lock().hint(Some(from));
         let Some(file) = self.fs.open_read(&self.wal_path)? else {
             return Ok(WalTailReport {
                 rows: Vec::new(),
@@ -894,14 +893,22 @@ impl WalWriter {
                 available_from_seq: None,
             });
         };
-        let len = file.len()?;
         let identity = file.identity().ok();
-        let entry = hint.as_ref().and_then(|hint| hint.entry);
+        // W5／W7：先取唯讀 handle 的戳記與查詢長度，再在索引鎖內複製快照比對；檔案 I/O 期間不持任何鎖。
+        let resolved = read::resolve_hint(&*file, identity.as_ref(), || {
+            self.index_lock().hint(Some(from))
+        })?;
+        let len = resolved.len;
+        let entry = resolved
+            .hint
+            .as_ref()
+            .filter(|_| resolved.current)
+            .and_then(|hint| hint.entry);
         let mut result = None;
-        if let (Some(hint), Some((offset, seq))) = (hint.as_ref(), entry) {
-            // W5：同一檔案、未被截短、尾端錨點相同、索引位置是列首且該列 seq 相符，才由索引位置開始讀。
+        if let (Some(hint), Some((offset, seq))) = (resolved.hint.as_ref(), entry) {
+            // 第二層防線：尾端錨點相同、索引位置是列首且該列 seq 相符，才由索引位置開始讀。
             if offset < len
-                && read::hint_usable(&*file, len, identity.as_ref(), hint)?
+                && read::tail_anchor_matches(&*file, hint)?
                 && read::is_line_start(&*file, offset)?
             {
                 result = read::tail_range(
@@ -929,7 +936,7 @@ impl WalWriter {
                 .expect("由檔頭掃描不驗證索引"),
         };
         let available_from_seq = if with_available {
-            read::available_with(&*file, len, identity.as_ref(), hint.as_ref(), self.read_block)
+            read::available_with(&*file, &resolved, self.read_block)
         } else {
             None
         };
@@ -940,14 +947,15 @@ impl WalWriter {
         })
     }
 
-    /// 現行檔第一個會被讀取 API 走訪的列的 seq（W3）。寫入端記住第一列的 seq、長度與內容雜湊；查詢時只讀第一列
-    /// 比對（O(1)，同一檔案被外部截斷後又長回也能察覺），不符或未記錄時由檔頭掃描。路徑不存在或讀取錯誤回 `None`。
+    /// 現行檔第一個會被讀取 API 走訪的列的 seq（W3）。寫入端記住第一列的 seq、長度與內容雜湊；檔案內容世代戳記與
+    /// 寫入端最後確認的相同時直接回傳、不讀檔（O(1)）。戳記不符（例如同一檔案被外部截斷後又長回）時只讀第一列比對
+    /// 雜湊，仍不符或未記錄時由檔頭掃描。路徑不存在或讀取錯誤回 `None`。
     pub fn available_from_seq(&self) -> Option<i128> {
-        let hint = self.index_lock().hint(None);
         let file = self.fs.open_read(&self.wal_path).ok().flatten()?;
-        let len = file.len().ok()?;
         let identity = file.identity().ok();
-        read::available_with(&*file, len, identity.as_ref(), hint.as_ref(), self.read_block)
+        let resolved =
+            read::resolve_hint(&*file, identity.as_ref(), || self.index_lock().hint(None)).ok()?;
+        read::available_with(&*file, &resolved, self.read_block)
     }
 
     pub fn wal_path(&self) -> PathBuf {
@@ -1554,7 +1562,9 @@ impl WalWriter {
         *inner.file_mut(target) = Some(handle);
         inner.set_size(target, Some(size));
         if target == Target::Wal {
-            self.index_lock().sync_open(identity.as_ref(), observed_size);
+            let stamp = wal_handle_stamp(inner);
+            self.index_lock()
+                .sync_open(identity.as_ref(), observed_size, stamp);
             inner.wal_path_expected = true;
             inner.wal_identity = identity;
             inner.last_identity_check_ns = Some(self.clock.mono_ns());
@@ -1589,28 +1599,31 @@ impl WalWriter {
         if let Err(error) = self.open_handle_locked(inner, target) {
             return Err(WalWriteError { sent: 0, error });
         }
+        // W5：索引仍在追蹤時，寫入前確認檔案自上次確認後沒被外部改過，寫入後記錄新戳記（issue 272）。
+        let tracked = target == Target::Wal && self.index_lock().is_valid();
+        if tracked {
+            let before = wal_handle_stamp(inner);
+            self.index_lock().before_write(before);
+        }
         let result = inner
             .file_mut(target)
             .as_mut()
             .expect("open_handle_locked 已建立 handle")
             .write_all_flush(bytes);
-        match result {
-            Ok(()) => {
-                self.add_size(inner, target, bytes.len());
-                if target == Target::Wal {
-                    self.index_lock().add_written(bytes);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                let sent = error.sent.min(bytes.len());
-                self.add_size(inner, target, sent);
-                if target == Target::Wal {
-                    self.index_lock().add_written(&bytes[..sent]);
-                }
-                Err(error)
-            }
+        let sent = match &result {
+            Ok(()) => bytes.len(),
+            Err(error) => error.sent.min(bytes.len()),
+        };
+        self.add_size(inner, target, sent);
+        if target == Target::Wal {
+            let after = if tracked {
+                wal_handle_stamp(inner)
+            } else {
+                None
+            };
+            self.index_lock().add_written(&bytes[..sent], after);
         }
+        result
     }
 
     fn add_size(&self, inner: &mut WalInner, target: Target, count: usize) {
@@ -1810,6 +1823,14 @@ impl From<Target> for TargetKey {
             Target::Mirror => TargetKey::Mirror,
         }
     }
+}
+
+/// WAL 常駐 handle 的內容世代戳記；沒有 handle 或取不到時回 `None`（issue 272 W5）。
+fn wal_handle_stamp(inner: &WalInner) -> Option<FileStamp> {
+    inner
+        .wal_file
+        .as_ref()
+        .and_then(|handle| handle.stamp().ok())
 }
 
 fn identity_text(identity: FileIdentity) -> String {

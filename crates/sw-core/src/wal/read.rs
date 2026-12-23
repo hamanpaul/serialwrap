@@ -4,10 +4,10 @@
 //! - 單行快速分類器：只接受嚴格的 JSON 子集，其餘一律退回 0.5.2 的完整解析（`decode_utf8_replace`＋`py_strip`＋`loads`）。
 //!   快速路徑只用來「排除」不相關的列與取得 seq；凡是會被選入結果、或決定 `truncated` 的列，一律再以完整解析確認。
 //! - 往前／往後的固定大小分塊讀取器（W1、W2、W4）。
-//! - 寫入端維護的稀疏位移索引（W2、W3）。索引只是提示：查詢端以檔案身分、長度與索引位置那一列的內容驗證，
-//!   不符就從檔頭串流掃描（W5）。
+//! - 寫入端維護的稀疏位移索引（W2、W3）。索引只是提示：查詢端先比對檔案身分與內容世代戳記（長度與內容變更時間，
+//!   確認檔案內容正是寫入端最後確認的內容），再以尾端錨點與索引位置那一列的內容驗證；任何一項不符就從檔頭串流掃描（W5）。
 
-use sw_pal::{FileIdentity, PalResult, WalFs, WalReadFile};
+use sw_pal::{FileIdentity, FileStamp, PalResult, WalFs, WalReadFile};
 use sw_proto::pycompat::{decode_utf8_replace, py_strip};
 use sw_proto::pyjson::{loads, PyDict, PyInt, PyValue};
 
@@ -902,9 +902,11 @@ pub(super) fn startup_scan(
     let Some(file) = fs.open_read(path)? else {
         return Ok(None);
     };
+    // 掃描前後各取一次內容世代戳記：相同才表示掃到的正是同一份內容，索引才可用（W5）。
+    let before = file.stamp().ok();
     let len = file.len()?;
     if let Ok(identity) = file.identity() {
-        index.reset_fresh(identity);
+        index.reset_fresh(identity, None);
     }
     let mut scan = StartupScan {
         max_seq: 0,
@@ -947,7 +949,7 @@ pub(super) fn startup_scan(
             }
         }
     }
-    index.set_end(fwd.position(), fwd.tail());
+    index.finish_scan(fwd.position(), fwd.tail(), before, file.stamp().ok());
     scan.dirty_tail = fwd.tail().last().is_some_and(|byte| *byte != b'\n');
     Ok(Some(scan))
 }
@@ -956,8 +958,10 @@ pub(super) fn startup_scan(
 // 稀疏位移索引（寫入端維護；W2、W3、W5）。
 // ---------------------------------------------------------------------------
 
-/// 尾端錨點長度：索引記住 `[0, end)` 最後這麼多 byte，查詢時比對，偵測同一檔案被外部截斷後又長回。
+/// 尾端錨點長度：索引記住 `[0, end)` 最後這麼多 byte，查詢時比對（內容世代戳記之外的第二層防線）。
 pub(super) const TAIL_ANCHOR_BYTES: usize = 64;
+/// 查詢端比對內容世代戳記的嘗試次數上限：寫入端可能剛寫完還沒記錄，或在查詢取快照前又寫了一筆。
+const HINT_ATTEMPTS: usize = 8;
 /// 第一列錨點的長度上限：超過時不記錄，`available_from_seq` 改由檔頭掃描。
 const FIRST_ANCHOR_MAX_BYTES: usize = 64 * 1024;
 
@@ -987,7 +991,8 @@ fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
 }
 
 /// 第一列錨點：現行檔第一個可見列位於位移 0、以 `\n` 結尾時，記住它的 seq、長度（含 `\n`）與內容雜湊。
-/// 查詢時 `[0, len)` 的內容雜湊相同 → 第一列逐位元組相同 → `available_from_seq` 必與 0.5.2 相同。
+/// 內容世代戳記相符時直接回傳 seq、不讀檔（W3）；不符但 `[0, len)` 的內容雜湊相同 → 第一列逐位元組相同
+/// → `available_from_seq` 仍與 0.5.2 相同。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FirstAnchor {
     pub seq: i128,
@@ -999,6 +1004,8 @@ pub(super) struct FirstAnchor {
 #[derive(Clone, Debug)]
 pub(super) struct IndexHint {
     pub identity: FileIdentity,
+    /// 寫入端最後確認的內容世代戳記（`len == end`）；沒有確認過時為 `None`，索引不可用。
+    pub stamp: Option<FileStamp>,
     pub end: u64,
     /// `[0, end)` 最後至多 [`TAIL_ANCHOR_BYTES`] 個 byte。
     pub tail: Vec<u8>,
@@ -1013,10 +1020,14 @@ pub(super) struct IndexHint {
 /// 「`o` 是列首、該列 seq 為 `s`，且 `[0, o)` 內每個可見列的 seq 都小於 `s`」。因此由 `o` 開始掃描、以 `from >= s`
 /// 篩選，與由檔頭掃描的結果完全相同；seq 不遞增時只是不再新增索引項，不影響正確性。
 ///
-/// 索引只是提示：查詢端比對檔案身分、長度、尾端錨點與索引位置那一列，任何一項不符就由檔頭掃描（W5）。
+/// 內容世代戳記（W5）：`stamp` 是寫入端最後一次確認「檔案內容正是本索引觀察過的內容」時取得的戳記——啟動掃描
+/// 前後戳記相同、開檔時與既有戳記相同，或寫入端每次寫入前戳記與記錄相同、寫入後長度與預期相同。寫入前戳記不符
+/// （外部截斷、改寫、追加）就放棄索引，直到下一個新檔；查詢端只有在讀取 handle 的身分與戳記都與 `stamp` 相同時
+/// 才使用索引，再以尾端錨點與索引位置那一列驗證，任何一項不符就由檔頭掃描。
 pub(super) struct WalIndex {
     identity: Option<FileIdentity>,
     valid: bool,
+    stamp: Option<FileStamp>,
     end: u64,
     tail: Vec<u8>,
     /// `[0, end)` 內可見列 seq 的最大值。
@@ -1035,6 +1046,7 @@ impl WalIndex {
         Self {
             identity: None,
             valid: false,
+            stamp: None,
             end: 0,
             tail: Vec::new(),
             running_max: None,
@@ -1052,10 +1064,11 @@ impl WalIndex {
         Self::new(self.initial_stride, self.max_entries)
     }
 
-    /// 新的空檔：從頭開始追蹤。
-    pub(super) fn reset_fresh(&mut self, identity: FileIdentity) {
+    /// 新的空檔：從頭開始追蹤；`stamp` 為開檔時的戳記（啟動掃描在掃完時才記錄）。
+    pub(super) fn reset_fresh(&mut self, identity: FileIdentity, stamp: Option<FileStamp>) {
         self.identity = Some(identity);
         self.valid = true;
+        self.stamp = stamp;
         self.end = 0;
         self.tail.clear();
         self.running_max = None;
@@ -1068,6 +1081,7 @@ impl WalIndex {
     /// 內容與索引可能不符：放棄索引（W5），直到下一個新檔。
     pub(super) fn invalidate(&mut self) {
         self.valid = false;
+        self.stamp = None;
         self.end = 0;
         self.tail = Vec::new();
         self.running_max = None;
@@ -1082,30 +1096,66 @@ impl WalIndex {
         self.identity = None;
     }
 
-    /// 啟動掃描結束：記錄掃到的長度與最後的 byte。
-    pub(super) fn set_end(&mut self, end: u64, tail: &[u8]) {
-        if self.valid {
-            self.end = end;
-            self.tail.clear();
-            self.tail.extend_from_slice(tail);
+    /// 啟動掃描結束：記錄掃到的長度與最後的 byte。掃描前後的戳記相同且長度等於掃到的長度，才記錄戳記；
+    /// 否則（掃描期間被改動、取不到戳記）放棄索引。
+    pub(super) fn finish_scan(
+        &mut self,
+        end: u64,
+        tail: &[u8],
+        before: Option<FileStamp>,
+        after: Option<FileStamp>,
+    ) {
+        if !self.valid {
+            return;
+        }
+        match before {
+            Some(stamp) if after == before && stamp.len == end => {
+                self.end = end;
+                self.tail.clear();
+                self.tail.extend_from_slice(tail);
+                self.stamp = Some(stamp);
+            }
+            _ => self.invalidate(),
         }
     }
 
-    /// 寫入端開啟常駐 handle 後同步：同一檔且長度與索引相符 → 沿用；空檔 → 重新追蹤；其餘 → 放棄。
-    pub(super) fn sync_open(&mut self, identity: Option<&FileIdentity>, size: Option<u64>) {
+    /// 寫入端開啟常駐 handle 後同步：同一檔、長度與戳記都與索引相符 → 沿用；空檔 → 重新追蹤；其餘 → 放棄。
+    pub(super) fn sync_open(
+        &mut self,
+        identity: Option<&FileIdentity>,
+        size: Option<u64>,
+        stamp: Option<FileStamp>,
+    ) {
         let Some(identity) = identity else {
             self.detach();
             return;
         };
-        if self.valid && self.identity.as_ref() == Some(identity) && size == Some(self.end) {
+        if self.valid
+            && self.identity.as_ref() == Some(identity)
+            && size == Some(self.end)
+            && stamp.is_some()
+            && stamp == self.stamp
+        {
             return;
         }
-        if size == Some(0) {
-            self.reset_fresh(identity.clone());
+        if size == Some(0) && stamp.is_some_and(|stamp| stamp.len == 0) {
+            self.reset_fresh(identity.clone(), stamp);
             return;
         }
         self.invalidate();
         self.identity = Some(identity.clone());
+    }
+
+    /// 索引是否仍在追蹤（寫入端據此決定要不要為索引取戳記）。
+    pub(super) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    /// 寫入端寫入前在常駐 handle 上取得的戳記：與記錄不同（自上次確認後被外部截斷、改寫或追加）→ 放棄索引。
+    pub(super) fn before_write(&mut self, stamp: Option<FileStamp>) {
+        if self.valid && (stamp.is_none() || stamp != self.stamp) {
+            self.invalidate();
+        }
     }
 
     /// 寫入前觀察到的現行檔長度與索引不符（外部截斷、追加或替換）→ 放棄索引。
@@ -1115,11 +1165,17 @@ impl WalIndex {
         }
     }
 
-    /// 寫入端確認寫出的 bytes（含部分寫入、補換行）。
-    pub(super) fn add_written(&mut self, bytes: &[u8]) {
-        if self.valid {
-            self.end = self.end.saturating_add(bytes.len() as u64);
-            push_tail(&mut self.tail, bytes);
+    /// 寫入端確認寫出的 bytes（含部分寫入、補換行）與寫入後在常駐 handle 上取得的戳記：戳記的長度等於預期長度
+    /// 才記錄，否則（寫入期間被外部改動、取不到戳記）放棄索引。
+    pub(super) fn add_written(&mut self, bytes: &[u8], stamp: Option<FileStamp>) {
+        if !self.valid {
+            return;
+        }
+        self.end = self.end.saturating_add(bytes.len() as u64);
+        push_tail(&mut self.tail, bytes);
+        match stamp {
+            Some(stamp) if stamp.len == self.end => self.stamp = Some(stamp),
+            _ => self.invalidate(),
         }
     }
 
@@ -1205,6 +1261,7 @@ impl WalIndex {
         });
         Some(IndexHint {
             identity,
+            stamp: self.stamp,
             end: self.end,
             tail: self.tail.clone(),
             entry,
@@ -1242,16 +1299,68 @@ fn read_full(file: &dyn WalReadFile, offset: u64, buf: &mut [u8]) -> PalResult<u
     Ok(filled)
 }
 
-/// 範圍查詢能否使用索引：同一檔案、長度未短於索引、尾端錨點逐位元組相同（偵測外部截斷後又長回）。
-pub(super) fn hint_usable(
+/// 查詢端與索引比對後的結果（W5、W7）。
+pub(super) struct Resolved {
+    /// 查詢長度：最後一次取戳記時的檔案長度，在讀任何內容之前決定（W7）。
+    pub len: u64,
+    /// 最後一份檔案身分相同的索引快照（內容不一定相符，只供第一列錨點的內容比對）。
+    pub hint: Option<IndexHint>,
+    /// 檔案身分與內容世代戳記都與 `hint` 相同：檔案內容正是寫入端最後確認的內容，索引可用。
+    pub current: bool,
+}
+
+/// W5：先在唯讀 handle 上取戳記，再取索引快照比對。寫入端可能剛寫完還沒記錄（檔案較長）或在取快照前又寫了一筆
+/// （快照較長），因此最多嘗試 [`HINT_ATTEMPTS`] 次：快照較長時重取戳記，檔案較長時讓出 CPU 後重取快照。同長度卻
+/// 不同戳記（外部改寫）、身分不同（輪替、替換）或索引已失效即停。取不到戳記時以 `len()` 決定查詢長度，索引不可用。
+pub(super) fn resolve_hint(
     file: &dyn WalReadFile,
-    len: u64,
     identity: Option<&FileIdentity>,
-    hint: &IndexHint,
-) -> PalResult<bool> {
-    if identity != Some(&hint.identity) || len < hint.end {
-        return Ok(false);
+    mut snapshot: impl FnMut() -> Option<IndexHint>,
+) -> PalResult<Resolved> {
+    let Ok(mut stamp) = file.stamp() else {
+        return Ok(Resolved {
+            len: file.len()?,
+            hint: None,
+            current: false,
+        });
+    };
+    let mut matched = None;
+    for _ in 0..HINT_ATTEMPTS {
+        let Some(hint) = snapshot().filter(|hint| identity == Some(&hint.identity)) else {
+            break;
+        };
+        let Some(recorded) = hint.stamp else {
+            matched = Some(hint);
+            break;
+        };
+        if recorded == stamp {
+            return Ok(Resolved {
+                len: stamp.len,
+                hint: Some(hint),
+                current: true,
+            });
+        }
+        matched = Some(hint);
+        if recorded.len > stamp.len {
+            match file.stamp() {
+                Ok(now) => stamp = now,
+                Err(_) => break,
+            }
+        } else if recorded.len < stamp.len {
+            std::thread::yield_now();
+        } else {
+            break;
+        }
     }
+    Ok(Resolved {
+        len: stamp.len,
+        hint: matched,
+        current: false,
+    })
+}
+
+/// 第二層防線：尾端錨點逐位元組相同（`current` 時查詢長度等於 `hint.end`）。
+pub(super) fn tail_anchor_matches(file: &dyn WalReadFile, hint: &IndexHint) -> PalResult<bool> {
     if hint.tail.len() as u64 != hint.end.min(TAIL_ANCHOR_BYTES as u64) {
         return Ok(false);
     }
@@ -1260,7 +1369,7 @@ pub(super) fn hint_usable(
     Ok(read_full(file, start, &mut window)? == window.len() && window == hint.tail)
 }
 
-// 範圍查詢實際走的路徑（測試觀測用）：`[索引定位成功, 索引驗證失敗改由檔頭, 無可用索引由檔頭]`。
+// 範圍查詢實際走的路徑（測試觀測用）：`[索引定位成功, 索引內容驗證失敗改由檔頭, 無可用索引（失效、戳記不符或無索引項）由檔頭]`。
 #[cfg(test)]
 thread_local! {
     pub(super) static RANGE_PATHS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
@@ -1275,22 +1384,26 @@ pub(super) fn count_range_path(kind: usize) {
     });
 }
 
-/// `available_from_seq`（W3）：第一列錨點的內容仍相同時只讀第一列（O(1)），否則由檔頭掃描；讀取錯誤回 `None`。
+/// `available_from_seq`（W3）：戳記相符且記有第一列錨點 → 直接回傳，不讀檔；戳記不符但檔案身分相同 → 第一列內容
+/// 雜湊相同時只讀第一列；其餘由檔頭掃描。讀取錯誤回 `None`。
 pub(super) fn available_with(
     file: &dyn WalReadFile,
-    len: u64,
-    identity: Option<&FileIdentity>,
-    hint: Option<&IndexHint>,
+    resolved: &Resolved,
     block: usize,
 ) -> Option<i128> {
+    let len = resolved.len;
     if len == 0 {
         return None;
     }
-    let anchor = hint
-        .filter(|hint| identity == Some(&hint.identity))
+    let anchor = resolved
+        .hint
+        .as_ref()
         .and_then(|hint| hint.first)
         .filter(|anchor| anchor.len <= len);
     if let Some(anchor) = anchor {
+        if resolved.current {
+            return Some(anchor.seq);
+        }
         let mut head = vec![0u8; anchor.len as usize];
         if read_full(file, 0, &mut head).ok()? == head.len()
             && fnv1a(FNV_OFFSET, &head) == anchor.hash
