@@ -561,6 +561,8 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
 
 Rust 0.5.1 的 BC-21 另以目前 bridge 世代的非空原始 RX 與已確認 `Completed(n>0)` TX 建立條件式 `session.transport_health`。RX 靜默至少 60 秒與第一筆未獲 RX 的有效 TX 完成觀測至少 10 秒是兩個獨立條件；兩者同時成立才為 `stall_suspected`，TX 不必發生在 60 秒之後。只有安全、busy、quiet、passthrough、LOGIN_REQUIRED、REBOOTING、BOOTLOADER、RX_FLOOD 等較高優先分類均未成立時，self-test 才在不送 probe、不改 `last_error`／state 的情況下回 `TRANSPORT_STALL`／`check_host_transport`。`corroboration=not_collected` 表示僅疑似；RX 恢復、世代更換或離開監測狀態立即清除，重新進入後由新證據開始，Windows 提示不含 Linux sysfs 復原命令。無有效 TX 的長靜默僅加標記，不改分類。
 
+Rust 0.5.3（BC-42）：self-test probe 的 execution marker 與 marker 之後的 prompt 兩段等待，在等待途中期限到時，先以當下 RX 視窗內容再判一次，命中即照常判定，沒有命中才回報逾時；回應已在期限前進入視窗、判斷執行緒還沒看到就到期時不再誤判逾時。開始時期限已過（`timeout_s` 為 0 或負值）照舊立即逾時；shutdown 取消優先。
+
 > self_test 的完整輸出分類、欄位定義、判斷順序、collaborative monitoring（預設 `strict_human_lock=false` 與 probe 期間 suspend/resume）、`BOOTLOADER`/`command_capable`/RELEASED handoff 等逐項行為，canonical 規格見 [`openspec/specs/session-selftest/spec.md`](../openspec/specs/session-selftest/spec.md)（#51 / #54 / #55）。本概覽不再追蹤這些細節。
 
 ### 9.2 `session.recover`

@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -940,6 +940,32 @@ changes:
     case_ids: ["bc41-ready-recover-suppresses-reprobe-then-resumes"]
     compatibility_impact: "Rust 0.5.3 起，READY 的 session recover（送救援鍵 Ctrl-C／Ctrl-D、等 prompt）進行中，自動重探不起跑。0.5.2 的重探只把 login run 與前景命令視為忙碌，READY recover 是並行的 side op，recover 等 Ctrl-D 的 prompt 時（例如 Ctrl-C 引出開機 banner、boot_done 之後 READY 再確認待辦、RX 靜默滿 3 秒），重探照樣送出空行並清空 RX 視窗，recover 因此等不到 prompt 而誤報失敗、落到 force recover。新規則：READY recover 的 side op 啟動到回報結束之間，每個 tick 都不規劃重探：不送換行、不清 RX 視窗、不移動退避期限、不計次數；recover 結束（OpFinished）或被停止、關機清掉之後，下一個 tick 照原本的條件重新評估（同一個 READY 再確認待辦照常起跑重探）。RPC schema、錯誤碼全集、WAL 契約與 reprobe_decisions golden 不變。Python 0.4.x 不變。"
     approval_conditions: "只修改 Rust sw-core 的 SessionCore（reprobe_tick 的守門）；Python 基線與 reprobe_decisions golden 不變（OD-111）。情況由 crates/sw-core/tests/i353_recover_reprobe.rs 鎖定。"
+    related_decisions: ["OD-111"]
+  - id: "BC-42"
+    kind: "BC"
+    title: "self-test 期限到時先以目前視窗內容補判一次再回報逾時"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-24"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 65
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-358"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc42-reply-in-window-at-deadline-passes", "bc42-no-reply-times-out"]
+    compatibility_impact: "Rust 0.5.3 起，session.self_test 的兩段等待（execution marker 行、marker 之後的 prompt）在等待途中期限到時，先以當下 RX 視窗內容再判一次，沒有命中才回報逾時。0.5.2 每一輪先查期限再看視窗：回應已在期限前進入視窗、判斷執行緒還沒看到就到期時判為逾時（probe_ok=false、execution_marker=false），與實際回應不符（issue 358 第 2 支暴露）。開始時期限已過者（timeout_s 為 0 或負值）照舊立即逾時、不補判；shutdown 取消仍優先；真的沒有回應照舊逾時。範圍只限 self-test，recover 救援鍵的 prompt 等待、登入流程與命令完成判定不變。RPC schema、錯誤碼全集、WAL 契約不變。Python 0.4.x 不變。"
+    approval_conditions: "只修改 Rust sw-core 的 RxShared（新增 self-test 專用的補判等待）與 op_runner 的 self-test probe；Python 基線與 golden 不變（OD-111）。情況由 crates/sw-core/tests/self_test_deadline_recheck.rs 鎖定；既有以期限已過之 RX 判逾時的測試（shutdown_wait_times_out_before_matching_expired_buffered_rx、shutdown_wait_match_reports_timeout_and_cancellation、self_test_negative_timeout_ignores_immediate_nonce_reply）維持原判定。"
     related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
