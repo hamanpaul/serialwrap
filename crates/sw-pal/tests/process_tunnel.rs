@@ -257,17 +257,33 @@ fn supports_control_master_by_platform() {
     );
 }
 
-/// Toolhelp32 快照輔助（僅 Windows 測試使用；屬測試程式，不是受測實作）。
+/// Toolhelp32 快照與行程身分輔助（僅 Windows 測試使用；屬測試程式，不是受測實作）。
 #[cfg(windows)]
 mod win32_tree {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
-    /// 以 Toolhelp32 列出目前所有行程的 `(pid, parent_pid)`。
-    pub fn snapshot() -> Vec<(u32, u32)> {
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+
+    /// Toolhelp32 的一列：pid、parent pid、image 名稱。
+    #[derive(Clone, Debug)]
+    pub struct Row {
+        pub pid: u32,
+        pub ppid: u32,
+        pub image: String,
+    }
+
+    /// 以 Toolhelp32 列出目前所有行程。
+    pub fn snapshot() -> Vec<Row> {
         // SAFETY: 快照句柄於回傳前關閉；PROCESSENTRY32W 以 dwSize 初始化後才交給系統填寫。
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -279,7 +295,16 @@ mod win32_tree {
             let mut rows = Vec::new();
             if Process32FirstW(snap, &mut entry) != 0 {
                 loop {
-                    rows.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    rows.push(Row {
+                        pid: entry.th32ProcessID,
+                        ppid: entry.th32ParentProcessID,
+                        image: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                    });
                     if Process32NextW(snap, &mut entry) == 0 {
                         break;
                     }
@@ -290,16 +315,105 @@ mod win32_tree {
         }
     }
 
-    /// `root` 的所有子孫 pid（沿父子關係 BFS）。
-    pub fn descendants(root: u32) -> Vec<u32> {
+    /// 測試持有的行程 handle（SYNCHRONIZE＋QUERY_LIMITED）；持有期間該 pid 不會被重用。
+    pub struct Proc {
+        pub pid: u32,
+        pub ppid: u32,
+        pub image: String,
+        pub created: u64,
+        handle: HANDLE,
+    }
+
+    impl Proc {
+        /// 開啟 `pid` 並讀 CreationTime；行程已不存在或無權限開啟時回 `None`。
+        pub fn open(pid: u32, ppid: u32, image: &str) -> Option<Proc> {
+            // SAFETY: OpenProcess 回傳本行程擁有的新 handle（不繼承）；失敗時為 null。
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                return None;
+            }
+            let mut times = [FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            }; 4];
+            let [creation, exit, kernel, user] = &mut times;
+            // SAFETY: handle 有效；四個 FILETIME 均為可寫輸出欄位。
+            if unsafe { GetProcessTimes(handle, creation, exit, kernel, user) } == 0 {
+                // SAFETY: handle 由上方 OpenProcess 取得，只關閉一次。
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            let created = ((times[0].dwHighDateTime as u64) << 32) | times[0].dwLowDateTime as u64;
+            Some(Proc {
+                pid,
+                ppid,
+                image: image.to_string(),
+                created,
+                handle,
+            })
+        }
+
+        /// 這個行程實例是否已結束（handle 已 signalled）。
+        pub fn exited(&self) -> bool {
+            // SAFETY: handle 在 Proc 存活期間有效。
+            unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
+        }
+
+        /// exit code（仍在執行時為 STILL_ACTIVE）；讀取失敗回 `None`。
+        pub fn exit_code(&self) -> Option<u32> {
+            let mut code = 0;
+            // SAFETY: handle 有效；code 為可寫輸出。
+            (unsafe { GetExitCodeProcess(self.handle, &mut code) } != 0).then_some(code)
+        }
+
+        pub fn describe(&self, root_created: u64) -> String {
+            format!(
+                "pid={} image={} ppid={} created={} root_created={} exited={} exit_code={:?}（STILL_ACTIVE={}）",
+                self.pid,
+                self.image,
+                self.ppid,
+                self.created,
+                root_created,
+                self.exited(),
+                self.exit_code(),
+                STILL_ACTIVE,
+            )
+        }
+    }
+
+    impl Drop for Proc {
+        fn drop(&mut self) {
+            // SAFETY: handle 由 Proc::open 取得，只在此關閉一次。
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    /// `root` 的子孫，判定與產品相同：沿 parent pid 鏈，且子行程 CreationTime 不早於父行程
+    /// （排除 parent pid 被重用後掛在新根底下的無關行程）；開不了的候選不算。
+    pub fn descendants(root: &Proc) -> Vec<Proc> {
         let rows = snapshot();
-        let mut found = Vec::new();
-        let mut frontier = vec![root];
-        while let Some(parent) = frontier.pop() {
-            for &(pid, ppid) in &rows {
-                if ppid == parent && pid != parent && !found.contains(&pid) {
-                    found.push(pid);
-                    frontier.push(pid);
+        let mut found: Vec<Proc> = Vec::new();
+        let mut frontier = vec![(root.pid, root.created)];
+        while let Some((parent, parent_created)) = frontier.pop() {
+            for row in &rows {
+                if row.ppid != parent || row.pid == parent || row.pid == root.pid {
+                    continue;
+                }
+                if found.iter().any(|p| p.pid == row.pid) {
+                    continue;
+                }
+                let Some(child) = Proc::open(row.pid, row.ppid, &row.image) else {
+                    continue;
+                };
+                if child.created >= parent_created {
+                    frontier.push((child.pid, child.created));
+                    found.push(child);
                 }
             }
         }
@@ -310,7 +424,7 @@ mod win32_tree {
 #[cfg(windows)]
 #[test]
 fn windows_terminate_tree_kills_child_and_grandchild() {
-    use win32_tree::{descendants, snapshot};
+    use win32_tree::{descendants, Proc};
 
     let tmp = tempfile::tempdir().unwrap();
     let t = sw_pal::native().tunnel;
@@ -324,15 +438,49 @@ fn windows_terminate_tree_kills_child_and_grandchild() {
             &tmp.path().join("tree.log"),
         )
         .unwrap();
-    // 前置條件：cmd 下方已形成兩個 ping 子孫（start /b 與前景 ping）。
-    let formed = wait_until(Duration::from_secs(5), || descendants(p.pid).len() >= 2);
-    assert!(formed, "前置條件不成立：cmd 未產生兩個子孫行程");
-    let kids = descendants(p.pid);
+    let root = Proc::open(p.pid, 0, "cmd.exe").expect("開啟根行程");
+    assert_eq!(
+        Some(root.created),
+        p.start_ticks,
+        "根行程身分須與 spawn 回報一致"
+    );
+    // 前置條件：cmd 下方已形成兩個 ping 子孫（start /b 與前景 ping）。以 image 名稱計數，
+    // 不以子孫數量計：conhost 也是 cmd 的子行程，「conhost＋一個 ping」不代表 cmd 已啟動完兩個 ping。
+    let ping_count = |kids: &[Proc]| {
+        kids.iter()
+            .filter(|kid| kid.image.eq_ignore_ascii_case("ping.exe"))
+            .count()
+    };
+    let formed = wait_until(Duration::from_secs(5), || {
+        ping_count(&descendants(&root)) >= 2
+    });
+    assert!(formed, "前置條件不成立：cmd 未產生兩個 ping 子孫行程");
+    // 在 terminate 前持有每個子孫的 handle：之後以「這個行程實例已結束」判定，
+    // 不以「pid 不在 Toolhelp32 快照」判定——已結束但仍被他人（例如系統服務）持有 handle 的行程
+    // 物件會短暫留在快照裡，pid 被重用時也會誤認；兩者都不是同一個行程實例仍在執行。
+    let kids = descendants(&root);
+    assert!(
+        ping_count(&kids) >= 2,
+        "前置條件不成立：terminate 前的子孫：{}",
+        {
+            kids.iter()
+                .map(|k| k.describe(root.created))
+                .collect::<Vec<_>>()
+                .join("；")
+        }
+    );
     t.terminate(&p, Duration::from_secs(5)).unwrap();
-    let alive_pids: Vec<u32> = snapshot().iter().map(|(pid, _)| *pid).collect();
-    assert!(!alive_pids.contains(&p.pid), "根行程不得殘留");
-    for kid in kids {
-        assert!(!alive_pids.contains(&kid), "子孫行程 {kid} 不得殘留");
+    assert!(
+        root.exited(),
+        "根行程不得殘留：{}",
+        root.describe(root.created)
+    );
+    for kid in &kids {
+        assert!(
+            kid.exited(),
+            "子孫行程不得殘留：{}",
+            kid.describe(root.created)
+        );
     }
 }
 
