@@ -165,3 +165,16 @@ pub fn format_trace_line(
     ]);
     dumps(&PyValue::Dict(payload), &RPC_WIRE)
 }
+
+/// issue 171 L8：`-v` 下連線失敗時補充的一行（endpoint、來源、errno）。紅燈骨架：尚未實作。
+///
+/// Unix 路徑的家目錄前綴顯示為 `~`；TCP 顯示 `host:port`。
+pub fn describe_connect_failure(
+    _endpoint: &str,
+    _source: &str,
+    _home: Option<&str>,
+    _errno: Option<i64>,
+    _errno_name: Option<&str>,
+) -> String {
+    String::new()
+}
