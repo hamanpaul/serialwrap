@@ -214,17 +214,19 @@ def _world(base: Path, layer: str) -> _World:
     proc_root = root / "proc"
     proc_root.mkdir(parents=True)
     # 一般主機一定有的雜訊：init、kernel thread（cmdline 讀得到但為空）、殭屍（已結束的 serialwrapd）。
-    _proc_entry(proc_root, 1, argv=["/sbin/init"], comm="init", ppid=0)
-    _proc_entry(proc_root, 2, argv=[], comm="kthreadd", ppid=0)
-    _proc_entry(proc_root, 9, argv=[], comm="serialwrapd", state="Z")
+    # 其他行程的編號一律大於 Linux 的 pid 上限（2**22），不會與執行測試的行程相同；在容器內本行程可能就是 1 號。
+    if os.getpid() != 1:
+        _proc_entry(proc_root, 1, argv=["/sbin/init"], comm="init", ppid=0)
+    _proc_entry(proc_root, 90000002, argv=[], comm="kthreadd", ppid=0)
+    _proc_entry(proc_root, 90000009, argv=[], comm="serialwrapd", state="Z")
     # 守門自己所在的行程：命令列含 pytest，但必須排除自己（同 realhw 對 os.getpid() 的做法）。
     _proc_entry(proc_root, os.getpid(), argv=["python3", "-m", "pytest", "tests/test_stage3_bench_guard.py"],
                 comm="python3")
     # 長得像、但不是目標的行程：只有精確規則才不會誤擋。
-    _proc_entry(proc_root, 4100, argv=["/venv/bin/python", "/venv/bin/testpilot", "list"], comm="testpilot")
-    _proc_entry(proc_root, 4101, argv=["vim", "serialwrapd-notes.txt"], comm="vim")
-    _proc_entry(proc_root, 4102, argv=["tail", "-f", "/var/log/serialwrapd.log"], comm="tail")
-    _proc_entry(proc_root, 4103, argv=["grep", "serialwrapd"], comm="grep")
+    _proc_entry(proc_root, 90004100, argv=["/venv/bin/python", "/venv/bin/testpilot", "list"], comm="testpilot")
+    _proc_entry(proc_root, 90004101, argv=["vim", "serialwrapd-notes.txt"], comm="vim")
+    _proc_entry(proc_root, 90004102, argv=["tail", "-f", "/var/log/serialwrapd.log"], comm="tail")
+    _proc_entry(proc_root, 90004103, argv=["grep", "serialwrapd"], comm="grep")
 
     devices = root / "dev"
     by_id, by_path = devices / "by-id", devices / "by-path"
@@ -260,8 +262,8 @@ def _world(base: Path, layer: str) -> _World:
     # 自檢（import 新模組之前）：合成 /proc 的 stat 與 cmdline 讀得回來、by-id 連結成立。
     own = (proc_root / str(os.getpid()) / "cmdline").read_bytes().split(b"\0")
     assert own[:3] == [b"python3", b"-m", b"pytest"]
-    assert (proc_root / "2" / "cmdline").read_bytes() == b""
-    assert (proc_root / "9" / "stat").read_text(encoding="utf-8").split(") ")[1].startswith("Z ")
+    assert (proc_root / "90000002" / "cmdline").read_bytes() == b""
+    assert (proc_root / "90000009" / "stat").read_text(encoding="utf-8").split(") ")[1].startswith("Z ")
     return world
 
 
@@ -346,7 +348,7 @@ def test_bench_guard_refuses(tmp_path, monkeypatch, cell):
         }
         for layer in LAYERS:
             world = fresh(layer)
-            _proc_entry(world.proc_root, 7001, argv=forms[cell], comm="python3")
+            _proc_entry(world.proc_root, 90007001, argv=forms[cell], comm="python3")
             _assert_refused(world, _call(world, monkeypatch), f"{cell}/{layer}")
         return
 
@@ -362,7 +364,7 @@ def test_bench_guard_refuses(tmp_path, monkeypatch, cell):
         for layer in LAYERS:
             for index, argv in enumerate(forms):
                 world = fresh(layer, f"-{index}")
-                _proc_entry(world.proc_root, 7002, argv=argv, comm="serialwrapd")
+                _proc_entry(world.proc_root, 90007002, argv=argv, comm="serialwrapd")
                 _assert_refused(world, _call(world, monkeypatch), f"serialwrapd/{layer}/form{index}")
         return
 
@@ -376,7 +378,7 @@ def test_bench_guard_refuses(tmp_path, monkeypatch, cell):
             # (b) 讀不到某個存活行程的命令列（loop、dir 兩種造法，不依賴 root／非 root）：BG-2 的原字串。
             for mode in ("loop", "dir"):
                 world = fresh(layer, f"-b-{mode}")
-                _proc_entry(world.proc_root, 7003, argv=None, comm="python3", cmdline_mode=mode)
+                _proc_entry(world.proc_root, 90007003, argv=None, comm="python3", cmdline_mode=mode)
                 _assert_refused(world, _call(world, monkeypatch), f"scan_failed/{layer}/b-{mode}",
                                 detail="serialwrapd scan unavailable")
         return
@@ -535,21 +537,21 @@ def _thread(root: Path, pid: int, tid: int, state: str) -> None:
 def test_bench_guard_zombie_daemon_with_live_threads(tmp_path, monkeypatch, layer):
     """BG-2：殭屍要全部執行緒都結束才略過。主執行緒已死、其他執行緒還在跑的 daemon 仍握著裝置；執行緒清單讀不到就是不明。"""
     world = _world(tmp_path / "all-exited", layer)
-    _proc_entry(world.proc_root, 7010, argv=[], comm="serialwrapd", state="Z")
-    _thread(world.proc_root, 7010, 7010, "Z")
-    _thread(world.proc_root, 7010, 7011, "X")
+    _proc_entry(world.proc_root, 90007010, argv=[], comm="serialwrapd", state="Z")
+    _thread(world.proc_root, 90007010, 90007010, "Z")
+    _thread(world.proc_root, 90007010, 90007011, "X")
     _assert_clear(_call(world, monkeypatch), f"{layer}/全部執行緒都結束")
 
     world = _world(tmp_path / "one-alive", layer)
-    _proc_entry(world.proc_root, 7010, argv=[], comm="serialwrapd", state="Z")
-    _thread(world.proc_root, 7010, 7010, "Z")
-    _thread(world.proc_root, 7010, 7011, "S")
+    _proc_entry(world.proc_root, 90007010, argv=[], comm="serialwrapd", state="Z")
+    _thread(world.proc_root, 90007010, 90007010, "Z")
+    _thread(world.proc_root, 90007010, 90007011, "S")
     text = _assert_refused(world, _call(world, monkeypatch), f"{layer}/一個執行緒還活著")
     assert "serialwrapd" in text
 
     world = _world(tmp_path / "unreadable", layer)
-    _proc_entry(world.proc_root, 7010, argv=[], comm="serialwrapd", state="Z")
-    os.symlink("task", world.proc_root / "7010" / "task")  # stat 時 ELOOP：不是「不存在」
+    _proc_entry(world.proc_root, 90007010, argv=[], comm="serialwrapd", state="Z")
+    os.symlink("task", world.proc_root / "90007010" / "task")  # stat 時 ELOOP：不是「不存在」
     _assert_refused(world, _call(world, monkeypatch), f"{layer}/執行緒清單讀不到", detail="serialwrapd scan unavailable")
 
 
@@ -597,8 +599,8 @@ def test_bench_guard_process_rules_match_realhw(tmp_path, monkeypatch):
     answers = set()
     for index, (comm, argv) in enumerate(table):
         world = _world(tmp_path / str(index), "l2")
-        _proc_entry(world.proc_root, 7020, argv=argv, comm=comm)
-        rows = [{"pid": 7020, "name": comm, "cmdline": " ".join(argv) or None}]
+        _proc_entry(world.proc_root, 90007020, argv=argv, comm=comm)
+        rows = [{"pid": 90007020, "name": comm, "cmdline": " ".join(argv) or None}]
         with monkeypatch.context() as scoped:
             scoped.setattr(preflight.procobs, "list_processes", lambda rows=rows: rows)
             wanted = preflight._other_pytest() or bool(preflight._external_testpilot())
@@ -687,14 +689,14 @@ def test_bench_guard_interrupt_is_not_swallowed(tmp_path, monkeypatch):
 def test_bench_guard_half_dead_process_of_any_name(tmp_path, monkeypatch, layer):
     """BG-2：主執行緒已死的行程命令列是空的。Python 實作的 daemon 名稱是 ``python3``，只看名稱認不出來，要算查不清楚。"""
     world = _world(tmp_path / "all-exited", layer)
-    _proc_entry(world.proc_root, 7030, argv=[], comm="python3", state="Z")
-    _thread(world.proc_root, 7030, 7030, "Z")
+    _proc_entry(world.proc_root, 90007030, argv=[], comm="python3", state="Z")
+    _thread(world.proc_root, 90007030, 90007030, "Z")
     _assert_clear(_call(world, monkeypatch), f"{layer}/全部執行緒都結束")
 
     world = _world(tmp_path / "one-alive", layer)
-    _proc_entry(world.proc_root, 7030, argv=[], comm="python3", state="Z")
-    _thread(world.proc_root, 7030, 7030, "Z")
-    _thread(world.proc_root, 7030, 7031, "S")
+    _proc_entry(world.proc_root, 90007030, argv=[], comm="python3", state="Z")
+    _thread(world.proc_root, 90007030, 90007030, "Z")
+    _thread(world.proc_root, 90007030, 90007031, "S")
     _assert_refused(world, _call(world, monkeypatch), f"{layer}/一個執行緒還活著", detail="serialwrapd scan unavailable")
 
 
