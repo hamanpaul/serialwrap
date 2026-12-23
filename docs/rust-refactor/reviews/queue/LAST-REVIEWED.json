@@ -89,5 +89,6 @@
   "fix/stage3-t62-prereq": "b716765",
   "feature/stage3-l23-engine": "91d905d",
   "feature/stage3-l23-instance": "3020178",
-  "feature/stage3-l23-compare": "e4b4700"
+  "feature/stage3-l23-compare": "e4b4700",
+  "feature/357-release-notes": "5c21035"
 }
