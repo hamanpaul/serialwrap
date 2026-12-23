@@ -608,6 +608,20 @@ fn i361_custom_lookaround_prompt_same_line_log_ready() {
 }
 
 #[test]
+fn i361_shipped_profiles_use_bounded_ready_prefix_match() {
+    // 出貨範本的 prompt_regex 與 bootloader_prompts 都要走「每行固定次數 regex」的路徑。`others-template`（`.*`）是
+    // passthrough，不登入。
+    for name in ["prpl-template", "op3-template", "brcm-template", "smart4R-profile", "uboot-template"] {
+        let t = session_profile_for(name).template;
+        assert!(
+            sw_core::login_wait::ready_prefix_is_linear_for_test(&t.prompt_regex, &t.bootloader_prompts),
+            "{name}"
+        );
+    }
+    assert!(!sw_core::login_wait::ready_prefix_is_linear_for_test(r"^# (?!.)$", &[]));
+}
+
+#[test]
 fn i361_op3_ready_long_line_without_prompt_not_ready() {
     // 同樣長度、結尾不是 prompt。
     let rig = LoginRig::new()

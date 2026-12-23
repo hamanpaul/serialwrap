@@ -86,19 +86,42 @@ fn residuals_file_hygiene() {
     }
 }
 
-/// issue 361：`compile_open_ended` 的 `$`、`\Z` 一律成立，其餘與 `compile` 相同。
+/// issue 361：`compile_open_ended` 只去掉最後的結尾錨點；不能證明等價的式子回 `None`。
 #[test]
-fn i361_open_ended_form_ignores_only_end_anchors() {
+fn i361_open_ended_form_drops_only_the_final_anchor() {
+    let open = |pat: &str| pyre::compile_open_ended(pat, PyFlags(0)).unwrap();
     let search = |pat: &str, hay: &str| {
-        let open = pyre::compile_open_ended(pat, PyFlags(0)).unwrap();
-        open.search(hay).map(|m| (m.start, m.end))
+        open(pat)
+            .unwrap_or_else(|| panic!("{pat} 應可去掉結尾錨點"))
+            .search(hay)
+            .map(|m| (m.start, m.end))
     };
     assert_eq!(search(r"(?m)^root@t:~# $", "root@t:~# LOG"), Some((0, 10)));
     assert_eq!(search(r".*[$#] $", "a# LOG"), Some((0, 3)), "字元類裡的 `$` 仍是字面");
     assert_eq!(search(r"^=> \Z", "=> LOG"), Some((0, 3)));
     assert_eq!(search(r"^x\$$", "x$y"), Some((0, 2)), "跳脫的 `$` 仍是字面");
-    assert_eq!(search(r"^(?i:CM> $)", "cm> LOG"), Some((0, 4)), "範圍旗標內同樣成立");
     assert_eq!(search(r"^root# $", "x root# "), None, "行首錨點不變");
+    assert_eq!(search(r"(?m)^(=>|cfe>) ", "=> LOG"), Some((0, 3)), "沒有結尾錨點也可用");
     let plain = pyre::compile(r"^root# $", PyFlags(0)).unwrap();
     assert!(plain.search("root# LOG").is_none(), "一般編譯不受影響");
+
+    for pat in [
+        r"^# (?!.)$",
+        r"^# (?=$)",
+        r"^(?<!x)# $",
+        r"^\w+\b# $",
+        r"^#\B $",
+        r"^(a)\1# $",
+        r"^(a)?(?(1)b|c)# $",
+        r"^(?>.*)# $",
+        r"^a*+# $",
+        r"^(?:# $|> $)",
+        r"^(?i:cm> $)",
+        r"^#$ ?$",
+        r".*",
+        r"^[ \t]*$",
+    ] {
+        assert!(open(pat).is_none(), "{pat} 不能證明等價");
+    }
+    assert!(pyre::compile_open_ended("(", PyFlags(0)).is_err());
 }

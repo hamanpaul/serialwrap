@@ -10,28 +10,17 @@ const FLAG_I: u32 = PyFlags::I;
 const FLAG_M: u32 = PyFlags::M;
 const FLAG_S: u32 = PyFlags::S;
 const FLAG_A: u32 = PyFlags::A;
-/// 內部旗標（不是 Python flag）：行尾與文字結尾錨點一律成立，見 [`translate_open_ended`]。
-const OPEN_ENDED: u32 = 1 << 31;
 
 pub(super) fn translate(parsed: &ParsedPattern) -> Result<String, String> {
-    translate_inner(parsed, false, 0)
-}
-
-/// issue 361：`$` 與 `\Z` 一律成立的版本，供 `super::compile_open_ended`。
-pub(super) fn translate_open_ended(parsed: &ParsedPattern) -> Result<String, String> {
-    translate_inner(parsed, false, OPEN_ENDED)
+    translate_inner(parsed, false)
 }
 
 /// UP-P7-02：保留全部擷取群組（engine 群組序號＝Python 群組序號），供 `PyRegex::search_groups`。
 pub(super) fn translate_capturing(parsed: &ParsedPattern) -> Result<String, String> {
-    translate_inner(parsed, true, 0)
+    translate_inner(parsed, true)
 }
 
-fn translate_inner(
-    parsed: &ParsedPattern,
-    keep_all_groups: bool,
-    internal_flags: u32,
-) -> Result<String, String> {
+fn translate_inner(parsed: &ParsedPattern, keep_all_groups: bool) -> Result<String, String> {
     let mut used_groups = BTreeSet::new();
     collect_references(&parsed.expression, &mut used_groups);
     if keep_all_groups {
@@ -46,7 +35,7 @@ fn translate_inner(
     write_expr(
         &parsed.expression,
         &group_map,
-        parsed.global_flags | internal_flags,
+        parsed.global_flags,
         &mut out,
     )?;
     Ok(out)
@@ -95,9 +84,6 @@ fn write_expr(
         }
         Expr::Anchor(anchor) => match anchor {
             Anchor::Start => out.push('^'),
-            Anchor::End { .. } | Anchor::AbsoluteEnd if flags & OPEN_ENDED != 0 => {
-                out.push_str("(?:)")
-            }
             Anchor::End { multiline: true } => out.push_str("(?=\\n|\\z)"),
             Anchor::End { multiline: false } => out.push_str("(?=\\n?\\z)"),
             Anchor::AbsoluteStart => out.push_str("\\A"),
