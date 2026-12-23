@@ -1077,7 +1077,7 @@ def compare_l2_reports(
         "needs_review": needs_review,
         "safety_violations": safety_violations,
         "product_failures": product_failures,
-        "unverified_failures": unverified_failures,
+        **({"unverified_failures": unverified_failures} if reject_unrequested else {}),
         "integrity_problems": {"a": a_side["problems"], "b": b_side["problems"]},
         "integrity": integrity,
     }
