@@ -518,3 +518,164 @@ def test_bench_guard_refuses(tmp_path, monkeypatch, cell):
     world.runner.set(world.usbipd_state_argv, _cmd(0, world.usbipd_json(swapped=True)))
     _assert_clear(_call(world, monkeypatch), "usb_identity/l2")
     assert world.runner.called(Path(world.usbipd_exe).name) == [], "L2 不得執行 usbipd"
+
+
+# ---------------------------------------------------------------- 補充：D-1 沒列到的反例（實作段新增，不改上面的格）
+
+
+def _thread(root: Path, pid: int, tid: int, state: str) -> None:
+    task = root / str(pid) / "task" / str(tid)
+    task.mkdir(parents=True)
+    (task / "stat").write_text(f"{tid} (serialwrapd) {state} 1 {pid} {pid} 0 -1 4194560 100 0\n", encoding="utf-8")
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("layer", LAYERS)
+def test_bench_guard_zombie_daemon_with_live_threads(tmp_path, monkeypatch, layer):
+    """BG-2：殭屍要全部執行緒都結束才略過。主執行緒已死、其他執行緒還在跑的 daemon 仍握著裝置；執行緒清單讀不到就是不明。"""
+    world = _world(tmp_path / "all-exited", layer)
+    _proc_entry(world.proc_root, 7010, argv=[], comm="serialwrapd", state="Z")
+    _thread(world.proc_root, 7010, 7010, "Z")
+    _thread(world.proc_root, 7010, 7011, "X")
+    _assert_clear(_call(world, monkeypatch), f"{layer}/全部執行緒都結束")
+
+    world = _world(tmp_path / "one-alive", layer)
+    _proc_entry(world.proc_root, 7010, argv=[], comm="serialwrapd", state="Z")
+    _thread(world.proc_root, 7010, 7010, "Z")
+    _thread(world.proc_root, 7010, 7011, "S")
+    text = _assert_refused(world, _call(world, monkeypatch), f"{layer}/一個執行緒還活著")
+    assert "serialwrapd" in text
+
+    world = _world(tmp_path / "unreadable", layer)
+    _proc_entry(world.proc_root, 7010, argv=[], comm="serialwrapd", state="Z")
+    os.symlink("task", world.proc_root / "7010" / "task")  # stat 時 ELOOP：不是「不存在」
+    _assert_refused(world, _call(world, monkeypatch), f"{layer}/執行緒清單讀不到", detail="serialwrapd scan unavailable")
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("layer", LAYERS)
+def test_bench_guard_hidden_processes_are_not_absence(tmp_path, monkeypatch, layer):
+    """BG-1、BG-2：/proc 以 hidepid 掛載時別人的行程整個看不見，列舉成功也不能當成沒有。"""
+    from tools.stage3 import release_check
+
+    world = _world(tmp_path, layer)
+    mountinfo = tmp_path / "mountinfo"
+    monkeypatch.setattr(release_check.PosixProbe, "_MOUNTINFO", str(mountinfo))
+    line = "22 28 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw{}\n"
+    mountinfo.write_text(line.format(""), encoding="utf-8")
+    _assert_clear(_call(world, monkeypatch), f"{layer}/一般掛載")
+    before = len(world.runner.calls)
+    mountinfo.write_text(line.format(",hidepid=2"), encoding="utf-8")
+    _assert_refused(world, _call(world, monkeypatch), f"{layer}/hidepid", detail="serialwrapd scan unavailable")
+    assert len(world.runner.calls) == before, "行程查不清楚時，不得再執行任何外部命令"
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_bench_guard_process_rules_match_realhw(tmp_path, monkeypatch):
+    """BG-1 沿用 realhw 的判斷：同一份行程表，守門與 ``realhw.preflight`` 對「有沒有其他 pytest／testpilot」的答案必須相同。"""
+    from realhw import preflight
+
+    table: list[tuple[str, list[str]]] = [
+        ("python3", ["python3", "-m", "pytest", "-q"]),
+        ("python3", ["/venv/bin/python", "/venv/bin/PyTest"]),
+        ("bash", ["bash", "-c", "cd /x && pytest tests"]),
+        ("pytest", []),
+        ("pytest.exe", []),
+        ("mypytest", []),
+        ("testpilot", ["/venv/bin/python", "/venv/bin/testpilot", "run"]),
+        ("testpilot", ["testpilot", "ru"]),
+        ("testpilot", ["TESTPILOT.EXE", "run", "--case", "x"]),
+        ("testpilot", ["/venv/bin/testpilot", "running"]),
+        ("testpilot", ["/venv/bin/testpilot", "list"]),
+        ("testpilot", []),
+        ("vim", ["vim", "testpilot.md"]),
+        ("kworker/0:1", []),
+    ]
+    answers = set()
+    for index, (comm, argv) in enumerate(table):
+        world = _world(tmp_path / str(index), "l2")
+        _proc_entry(world.proc_root, 7020, argv=argv, comm=comm)
+        rows = [{"pid": 7020, "name": comm, "cmdline": " ".join(argv) or None}]
+        with monkeypatch.context() as scoped:
+            scoped.setattr(preflight.procobs, "list_processes", lambda rows=rows: rows)
+            wanted = preflight._other_pytest() or bool(preflight._external_testpilot())
+        refused = isinstance(_call(world, monkeypatch), HarnessError)
+        assert refused == wanted, (comm, argv)
+        answers.add(wanted)
+    assert answers == {True, False}, "表內兩種答案都要有"
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("layer", LAYERS)
+def test_bench_guard_device_set_counterexamples(tmp_path, monkeypatch, layer):
+    """BG-5：兩個宣告路徑指到同一個裝置時實際少一塊板；目錄列不出來是查不清楚，目錄不存在才是沒有。"""
+    world = _world(tmp_path / "alias", layer)
+    os.unlink(world.device_paths[1])
+    os.unlink(world.by_path / "pci-0000:00:14.0-usb-0:2:1.0-port0")
+    _link(world.by_id, Path(world.device_paths[1]).name, "/dev/null")
+    _assert_refused(world, _call(world, monkeypatch), f"{layer}/兩個宣告同一裝置",
+                    detail="declared serial device missing (1)")
+
+    world = _world(tmp_path / "unlistable", layer)
+    blocker = world.root / "plain-file"
+    blocker.write_bytes(b"")
+    _assert_refused(world, _call(world, monkeypatch, by_path_dir=blocker), f"{layer}/目錄列不出來",
+                    detail="serial device listing unavailable")
+    _assert_clear(_call(world, monkeypatch, by_path_dir=world.root / "no-by-path"), f"{layer}/by-path 目錄不存在")
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_bench_guard_unusable_answers_are_unknown(tmp_path, monkeypatch):
+    """逾時但輸出看起來正常、過深的 JSON、探測器自己拋例外、沒設 usbipd 或板子、不認得的層：全部拒絕。"""
+    world = _world(tmp_path / "layer", "l3")
+    for layer in ("l1.5", "L3", ""):
+        _assert_refused(world, _call(world, monkeypatch, layer=layer), f"layer/{layer!r}")
+    assert world.runner.calls == [] and world.probe.calls == []
+
+    for layer in LAYERS:
+        clear = _world(tmp_path / f"cross-{layer}", layer)
+        clear_json = clear.cross_os_json([])
+        for name, answer in {
+            "late": CmdResult(rc=0, stdout=clear_json, stderr="", elapsed_s=10.0, timed_out=True),
+            "deep": _cmd(0, "[" * 200_000),
+        }.items():
+            clear.runner.set(tuple(clear.cross_os_argv), answer)
+            _assert_refused(clear, _call(clear, monkeypatch), f"cross-os/{layer}/{name}")
+        clear.runner.set(tuple(clear.cross_os_argv), _cmd(0, clear_json))
+        _assert_clear(_call(clear, monkeypatch), f"cross-os/{layer}/對照")
+
+        world = _world(tmp_path / f"probe-{layer}", layer)
+
+        def broken(endpoint: str) -> bool | None:
+            raise RuntimeError(f"{SECRET} {endpoint}")
+
+        monkeypatch.setattr(world.probe, "endpoint_connectable", broken)
+        _assert_refused(world, _call(world, monkeypatch), f"probe/{layer}", detail="side endpoint state unknown")
+
+    world = _world(tmp_path / "usb", "l3")
+    world.runner.set(world.usbipd_state_argv,
+                     CmdResult(rc=0, stdout=world.usbipd_json(), stderr="", elapsed_s=30.0, timed_out=True))
+    _assert_refused(world, _call(world, monkeypatch), "usb/逾時但輸出完整", detail="usb identity not confirmed")
+    for name, overrides in {"no_exe": {"usbipd_exe": None}, "empty_exe": {"usbipd_exe": ""},
+                            "no_boards": {"boards": ()}}.items():
+        world = _world(tmp_path / f"usb-{name}", "l3")
+        _assert_refused(world, _call(world, monkeypatch, **overrides), f"usb/{name}", detail="usb identity not confirmed")
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+def test_bench_guard_interrupt_is_not_swallowed(tmp_path, monkeypatch):
+    """三類外部命令執行中被中斷都要原樣往外傳，不得被折成「不通過」或「通過」。"""
+    for name in ("systemctl", "cross_os", "usbipd"):
+        world = _world(tmp_path / name, "l3")
+        argv = {"systemctl": world.systemctl("user", "is-enabled"), "cross_os": tuple(world.cross_os_argv),
+                "usbipd": world.usbipd_state_argv}[name]
+        world.runner.set(argv, KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            _call(world, monkeypatch)
+        assert world.runner.calls[-1] == argv
