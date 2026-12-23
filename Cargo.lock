@@ -340,6 +340,7 @@ dependencies = [
  "crc32fast",
  "fancy-regex",
  "indexmap",
+ "regex-automata",
  "sha2",
  "tempfile",
  "yaml-rust2",

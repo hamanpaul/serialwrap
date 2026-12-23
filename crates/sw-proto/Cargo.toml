@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 indexmap = { workspace = true }
 fancy-regex = { workspace = true }
+regex-automata = { workspace = true }
 yaml-rust2 = { workspace = true }
 sha2 = { workspace = true }
 crc32fast = { workspace = true }

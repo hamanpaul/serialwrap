@@ -2,12 +2,15 @@
 //!
 //! 語法接受集合、re.error 訊息與 code point 位置依 CPython 3.12.3；執行引擎為 fancy-regex（ADR-01）。
 
+mod line;
 mod parse;
 pub mod redos;
 mod translate;
 mod unicode_tables;
 
 use fancy_regex::{Regex, RegexBuilder};
+
+pub use line::{LineMatch, LineMatcher};
 
 use crate::pycompat::{byte_index_to_char, char_index_to_byte, py_len_chars};
 use crate::pyjson::PyValue;
@@ -67,7 +70,8 @@ pub enum CompileError {
 /// 已編譯的 Python re pattern。
 #[derive(Clone)]
 pub struct PyRegex {
-    _pattern: String,
+    pattern: String,
+    flags: PyFlags,
     regex: Option<Regex>,
     large_literal_repeat: Option<LargeLiteralRepeat>,
 }
@@ -110,6 +114,16 @@ pub enum CompletionCheck {
 }
 
 impl PyRegex {
+    /// 對同一個 pattern 的單行可延續比對；pattern 含 lookaround、反向參照等無法延續的語法時為 `None`。
+    pub fn line_matcher(&self) -> Option<LineMatcher> {
+        // 深層巢狀的 pattern 要在大堆疊的執行緒上解析，不值得為此支援。
+        if self.regex.is_none() || estimated_group_depth(&self.pattern) > 64 {
+            return None;
+        }
+        let parsed = parse::parse(&self.pattern, self.flags).ok()?;
+        LineMatcher::new(&translate::translate_single_line(&parsed).ok()?)
+    }
+
     /// 自字串起點搜尋並回傳 code point 索引。
     pub fn search(&self, hay: &str) -> Option<PyMatch> {
         if let Some(repeat) = &self.large_literal_repeat {
@@ -275,7 +289,8 @@ fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, 
         if let parse::Expr::Literal(literal) = **body {
             if *min > ENGINE_REPEAT_LIMIT || max.is_some_and(|count| count > ENGINE_REPEAT_LIMIT) {
                 return Ok(PyRegex {
-                    _pattern: pat.to_string(),
+                    pattern: pat.to_string(),
+                    flags,
                     regex: None,
                     large_literal_repeat: Some(LargeLiteralRepeat {
                         literal,
@@ -301,7 +316,8 @@ fn compile_inner(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, 
         .build()
         .map_err(|error| CompileError::Untranslatable(format!("fancy-regex:{error}")))?;
     Ok(PyRegex {
-        _pattern: pat.to_string(),
+        pattern: pat.to_string(),
+        flags,
         regex: Some(regex),
         large_literal_repeat: None,
     })
