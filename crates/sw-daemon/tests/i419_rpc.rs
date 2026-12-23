@@ -607,6 +607,56 @@ fn i419_queued_interactive_opens_lease_after_existing_lease_closed() {
     wait_until("top 送上 UART", || uart(&dev, mark) == "cat\ntop\n");
 }
 
+// ───────────────────────────── 反例：background capture 進行中 ─────────────────────────────
+
+fn capture_status(r: &ServiceRig, id: &str) -> String {
+    let tail = r.call(
+        "command.result_tail",
+        &format!(r#"{{"cmd_id":"{id}","from_chunk":0,"limit":10}}"#),
+    );
+    text(&tail, "status")
+}
+
+/// background capture 進行中，agent 的 interactive 命令遇既有 agent lease 被拒（B3）：零 TX，capture 不被終結；
+/// 對照：lease 關閉後同一命令依 B1 開 lease，照既有 D-44 終結 capture。
+#[test]
+fn i419_refused_interactive_keeps_background_capture() {
+    let r = ServiceRig::ready_shell();
+    r.settle();
+    let dev = r.device(REAL_A).clone();
+    dev.on_tx_reply(b"bgcmd\n", b"bgcmd\r\nx\r\nroot@t:/# ");
+    let bg = r.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"bgcmd","mode":"background","source":"agent:bg","timeout_s":30}"#,
+    );
+    let bg_id = text(&bg, "cmd_id");
+    wait_until("background 命令結案", || done(&r, &bg_id));
+    assert_eq!(capture_status(&r, &bg_id), "active", "前置：capture 進行中");
+    let a = open_ok(&r, "agent:a", 60.0);
+    assert_eq!(
+        capture_status(&r, &bg_id),
+        "active",
+        "前置：開 lease 不終結 capture"
+    );
+    let mark = dev.tx_len();
+    let rec = interactive_done(&r, "top", "agent:b");
+    assert_busy(&rec, &a, "background 進行中遇 agent lease");
+    assert_eq!(uart(&dev, mark), "", "被拒的 interactive 命令零 TX");
+    assert_eq!(
+        capture_status(&r, &bg_id),
+        "active",
+        "被拒的 interactive 命令不終結 background capture"
+    );
+    close_ok(&r, &a);
+    let rec = interactive_done(&r, "top", "agent:b");
+    assert_eq!(text(&rec, "status"), "interactive", "{}", j(&rec));
+    assert_eq!(
+        capture_status(&r, &bg_id),
+        "done",
+        "對照：開 lease 的 interactive 命令照既有 D-44 終結 capture"
+    );
+}
+
 // ───────────────────── 既有缺陷 1：取消後的收尾清除在途指標 ─────────────────────
 
 #[derive(Clone, Copy, Debug)]
