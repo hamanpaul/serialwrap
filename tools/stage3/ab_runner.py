@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import platform
@@ -870,7 +871,7 @@ def run_ab(
     report_attempt = 0
     exit_done: set[str] = set()
     exit_reentries = 0
-    # 硬體層才會用到的執行狀態。bench_lock 的 "fd" 鍵存在就表示鎖檔開過，由共同出口負責放開。
+    # 硬體層才會用到的執行狀態。bench_lock 的 "file" 鍵存在就表示鎖檔開過，由共同出口負責放開。
     hardware = manifest.layer in _HARDWARE_LAYERS
     bench_settings: suites.BenchSettings | None = None
     bench_lock: dict[str, Any] = {}
@@ -977,15 +978,18 @@ def run_ab(
 
         bench_lock["path"] = lock_path
         Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
-        # 開檔的同一敘述就存下描述子：之後任何時刻被打斷，共同出口都看得到、放得開。
-        bench_lock["fd"] = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        descriptor: int = bench_lock["fd"]
+        # 開檔的同一敘述就存下檔案物件：之後任何時刻被打斷，共同出口都看得到、放得開。
+        # 有沒有關掉由檔案物件自己記住，重複關檔沒有作用，也不會關到已被重用的編號。
+        bench_lock["file"] = io.FileIO(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+")
+        lock_file: io.FileIO = bench_lock["file"]
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            del bench_lock["fd"]
-            os.close(descriptor)
+            # 先關檔再放棄所有權：關檔之前被打斷，仍由共同出口關掉。
+            lock_file.close()
+            del bench_lock["file"]
             return "bench lock held by another process"
+        descriptor = lock_file.fileno()
         opened = os.fstat(descriptor)
         bench_lock["device"] = opened.st_dev
         bench_lock["inode"] = opened.st_ino
@@ -1025,7 +1029,8 @@ def run_ab(
             state.notes.append(refused)
             return
         # LK-3：只寫編號；真的把描述子交出去的只有引擎那一次呼叫（``proc.engine_run_options``）。
-        base_env[proc.BENCH_LOCK_FD_ENV] = str(bench_lock["fd"])
+        descriptor = bench_lock["file"].fileno()
+        base_env[proc.BENCH_LOCK_FD_ENV] = str(descriptor)
 
     def main_flow() -> None:
         """主流程。逸出的例外由驅動迴圈以 run.unhandled 入冊後轉進共同出口。"""
@@ -1290,17 +1295,15 @@ def run_ab(
         """LK-2：放開 bench 鎖；每一步都可重做。先解鎖再關檔，兩步之間被打斷也不會留下鎖。"""
         import fcntl
 
-        descriptor = bench_lock.get("fd")
-        if descriptor is not None:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            # 先解除所有權再關檔：重做時不會關到已被重用的編號。
-            bench_lock["fd"] = None
-            os.close(descriptor)
+        lock_file: io.FileIO = bench_lock["file"]
+        if not lock_file.closed:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+            lock_file.close()
         released_at = _timestamp(now)
         bench_lock["released_at"] = released_at
 
     def bench_lock_pending() -> bool:
-        return "fd" in bench_lock and bench_lock.get("released_at") is None \
+        return "file" in bench_lock and bench_lock.get("released_at") is None \
             and bench_lock.get("release_attempts", 0) < _REDO_ATTEMPT_LIMIT
 
     def call_bench_lock_release() -> None:

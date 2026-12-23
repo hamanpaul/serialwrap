@@ -474,6 +474,22 @@ class Rig:
         finally:
             os.close(fd_)
 
+    def lock_descriptors(self) -> list[int]:
+        """本行程中仍指向 bench 鎖檔的描述子；以裝置與 inode 比對，不受編號重用影響。"""
+        try:
+            target = os.stat(self.lock_path)
+        except FileNotFoundError:
+            return []
+        found = []
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                opened = os.fstat(int(name))
+            except OSError:                 # 列目錄本身用掉的描述子，列完就關了
+                continue
+            if (opened.st_dev, opened.st_ino) == (target.st_dev, target.st_ino):
+                found.append(int(name))
+        return sorted(found)
+
     def check_engine_lock_fd(self) -> None:
         """LK-3：引擎那一次呼叫要以 ``pass_fds`` 帶著同一個 bench 鎖檔的描述子。"""
         options = self.runner.calls[-1].get("options") or {}

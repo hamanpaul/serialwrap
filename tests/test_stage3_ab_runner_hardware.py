@@ -20,6 +20,7 @@ import ast
 import builtins
 import contextlib
 import dataclasses
+import fcntl
 import inspect
 import io
 import json
@@ -1221,8 +1222,9 @@ def test_interrupt_at_every_hardware_line(make_rig, scenario: str) -> None:
         report = rig.report()
         where = f"{target} {_trace(report)}"
         assert report["verdict"] in {"ABORTED", "INFRA_ERROR"}, where
-        # bench 鎖：拿到過就一定放開
+        # bench 鎖：拿到過就一定放開，鎖檔的描述子也不留在本行程（例外還留著參照，不會被回收順手關掉）
         assert not rig.lock_held(), where
+        assert rig.lock_descriptors() == [], where
         if (report["bench_lock"] or {}).get("acquired_at"):
             assert report["bench_lock"]["released_at"], where
         # 本側 daemon：起過就停掉，而且只送 1～2 次 stop
@@ -1249,21 +1251,19 @@ def test_interrupt_at_every_hardware_line(make_rig, scenario: str) -> None:
                 or row["release"]["released"] is False, where
 
 
-@pytest.mark.memory_only
-@pytest.mark.skipif(sys.implementation.name != "cpython", reason="逐行注入需要 CPython 的 sys.settrace")
-@pytest.mark.parametrize("stage", [name for name in _HARDWARE_STAGES if name.startswith("hw_")])
-def test_two_interrupts_in_one_hardware_stage(make_rig, stage: str) -> None:
-    """同一收尾段連續被打斷兩次（故障模型上限）：該段仍會做完，結果與沒被打斷相同。"""
-    rig = make_rig()
+def _run_with_two_interrupts(
+    rig: fh.Rig, name: str, line: int | None = None,
+) -> tuple[list[KeyboardInterrupt], BaseException]:
+    """執行一次，並在產品函式 ``name`` 送兩個中斷：給了 ``line`` 就都送在那一行，否則送在最先走到的行。"""
     fired: list[KeyboardInterrupt] = []
 
     def trace(frame: Any, event: str, _arg: Any) -> Any:
         code = frame.f_code
-        return local if code.co_filename == ab_runner.__file__ and code.co_name == stage else None
+        return local if code.co_filename == ab_runner.__file__ and code.co_name == name else None
 
     def local(frame: Any, event: str, _arg: Any) -> Any:
-        if event == "line" and len(fired) < 2:
-            fired.append(KeyboardInterrupt(f"{stage} {len(fired)}"))
+        if event == "line" and len(fired) < 2 and line in (None, frame.f_lineno):
+            fired.append(KeyboardInterrupt(f"{name} {len(fired)}"))
             raise fired[-1]
         return local
 
@@ -1283,9 +1283,20 @@ def test_two_interrupts_in_one_hardware_stage(make_rig, stage: str) -> None:
             rig.run()
     finally:
         sys.settrace(previous)
+        rig.monkeypatch.setattr(ab_runner, "_record_interrupt", real)
     rig.clean()
+    return fired, raised.value
 
-    assert len(fired) == 2 and raised.value is fired[0]
+
+@pytest.mark.memory_only
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="逐行注入需要 CPython 的 sys.settrace")
+@pytest.mark.parametrize("stage", [name for name in _HARDWARE_STAGES if name.startswith("hw_")])
+def test_two_interrupts_in_one_hardware_stage(make_rig, stage: str) -> None:
+    """同一收尾段連續被打斷兩次（故障模型上限）：該段仍會做完，結果與沒被打斷相同。"""
+    rig = make_rig()
+    fired, raised = _run_with_two_interrupts(rig, stage)
+
+    assert len(fired) == 2 and raised is fired[0]
     report = rig.report()
     _verdict(report, "ABORTED", "HARNESS_ABORTED")
     row = fh.side_row(report, "A")
@@ -1293,6 +1304,69 @@ def test_two_interrupts_in_one_hardware_stage(make_rig, stage: str) -> None:
     assert row["release"]["released"] is True and row["deactivation"]["row"] == 2
     assert row["resources"]["problems"] == [] and not rig.run_dir("A").exists()
     assert not rig.lock_held()
+
+
+@contextlib.contextmanager
+def _lock_held_here(path: Path) -> Iterator[int]:
+    """以本行程另一次開檔持有 bench 鎖；flock 以開檔為單位，對產品碼等同別人持有。"""
+    descriptor = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.memory_only
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="逐行注入需要 CPython 的 sys.settrace")
+def test_interrupt_at_every_line_of_refused_lock(make_rig) -> None:
+    """LK-1：別人持鎖時，取鎖的每一行各送一個中斷：自己開的描述子都關掉，別人的鎖不受影響，什麼都沒起。"""
+    names = {"acquire_bench_lock", "bench_lock_pending"}
+    control = _LineTrace(names)
+    rig = make_rig()
+    with _lock_held_here(rig.lock_path) as holder:
+        control.run(rig.run)
+        rig.clean()
+        assert rig.lock_descriptors() == [holder] and rig.lock_held()
+    assert fh.events(rig.report(), "run.bench_lock_release") == []       # 沒取得就沒有東西要放
+    assert {name for name, _line in control.lines} == names
+
+    for target in control.lines:
+        rig = make_rig()
+        trace = _LineTrace(names, target)
+        with _lock_held_here(rig.lock_path) as holder:
+            with pytest.raises(KeyboardInterrupt) as raised:
+                trace.run(rig.run)
+            assert raised.value is trace.raised, target
+            rig.clean()
+            report = rig.report()
+            where = f"{target} {_trace(report)}"
+            assert rig.lock_descriptors() == [holder], where
+            assert rig.lock_held(), where
+        assert report["verdict"] in {"ABORTED", "INFRA_ERROR"}, where
+        assert (report["bench_lock"] or {}).get("acquired_at") is None, where
+        assert rig.instances == {} and rig.guard_calls == [] and rig.count("start") == 0, where
+
+
+@pytest.mark.memory_only
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="逐行注入需要 CPython 的 sys.settrace")
+def test_two_interrupts_while_releasing_lock(make_rig) -> None:
+    """LK-2：放鎖的同一行連續被打斷兩次（故障模型上限）：鎖放開、描述子關掉、報告寫得出放開時間。"""
+    control = _LineTrace({"release_bench_lock"})
+    rig = make_rig()
+    control.run(rig.run)
+    rig.clean()
+    assert control.lines and rig.lock_descriptors() == []
+
+    for _name, line in control.lines:
+        rig = make_rig()
+        fired, raised = _run_with_two_interrupts(rig, "release_bench_lock", line)
+        report = rig.report()
+        where = f"{line} {_trace(report)}"
+        assert fired and raised is fired[0], where
+        _verdict(report, "ABORTED", "HARNESS_ABORTED")
+        assert not rig.lock_held() and rig.lock_descriptors() == [], where
+        assert report["bench_lock"]["acquired_at"] and report["bench_lock"]["released_at"], where
 
 
 @pytest.mark.memory_only

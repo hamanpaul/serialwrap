@@ -11328,7 +11328,7 @@ _EXCEPTION_HANDLER_AUDIT = (
      "轉換後拋出", "同 out_dir.lstat 第 1 次", ""),
     ("run_ab.<locals>.secure_output", "BaseException", '_record_interrupt(state, exc, "out_dir.rmdir")', 1,
      "轉換後拋出", "清理失敗只登記；接著重拋最早原物件或轉成 HarnessError(HARNESS_MANIFEST_INVALID)", ""),
-    ("run_ab.<locals>.acquire_bench_lock", "BlockingIOError", 'del bench_lock["fd"]', 1,
+    ("run_ab.<locals>.acquire_bench_lock", "BlockingIOError", "lock_file.close()", 1,
      "入冊事件", "別的 bench 工具持有鎖：關檔後回傳受控原因，由 prepare_bench 入冊 run.bench_lock "
      "INFRA_ERROR／HARNESS_SUITE_INFRA_ERROR、block_sides", ""),
     ("run_ab.<locals>.main_flow", "BaseException",
@@ -13319,8 +13319,9 @@ _SINGLE_STATE_CHANGE_REGISTRY = {
         (_C_R12_04, "依賴 cleanup_instance 返回後同一敘述投影成字串清單並保存（R12-04）；依賴只呼叫一次"),
     ("_run_side.<locals>.finish_owned.<locals>.stage_cleanup", "progress.cleanup_failure = _exception_label(cleanup_value)"):
         (_C_SINGLE_PURE, "格式化型別名稱與受控碼後保存一個欄位"),
-    ("run_ab.<locals>.acquire_bench_lock", 'bench_lock["fd"] = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)'):
-        (_C_R12_04, "開檔返回的描述子在同一敘述保存（R12-04）：拆成兩步時，中間被打斷共同出口就看不到要放開的鎖檔"),
+    ("run_ab.<locals>.acquire_bench_lock",
+     'bench_lock["file"] = io.FileIO(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600), "r+")'):
+        (_C_R12_04, "開檔返回的描述子在同一敘述包成檔案物件並保存（R12-04）：拆成兩步時，中間被打斷共同出口就看不到要放開的鎖檔"),
     ("_run_side.<locals>.finish_owned.<locals>.hardware_stages.<locals>.hw_cleanup.<locals>.retain_run_dir",
      "progress.cleanup_returned = [ _text(item) for item in dut_state.cleanup_instance(instance, retain_reason=reason)]"):
         (_C_R12_04, "與 stage_cleanup 的 cleanup_instance 同形；保留目錄時依賴只查詢、不刪除，只呼叫一次"),
@@ -19101,7 +19102,7 @@ _R20_LOOP_AUDIT = {
     "hw_cleanup 保留目錄查詢嘗試（硬體層）": (
         "排除", "外部：dut_state.cleanup_instance 帶 retain_reason（只查詢，不刪除）", "上限同上一列，並與 side.cleanup 共用計數"),
     "call_bench_lock_release 放開 bench 鎖（硬體層）": (
-        "排除", "外部：放開並關閉本次開的鎖檔（每一步都可重做；先解除所有權再關檔）",
+        "排除", "外部：放開並關閉本次開的鎖檔（每一步都可重做；關過沒有由檔案物件記住，不會關到別人的描述子）",
         "嘗試上限 3（1＋故障模型中斷數）；共同出口重新進入時依 released_at 判斷是否還要做"),
 }
 
