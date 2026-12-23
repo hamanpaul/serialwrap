@@ -744,8 +744,11 @@ jobs:
             throw "PROVENANCE.json 的上游網址不是核准的 SourceForge 下載頁"
           }
           $archive = Join-Path $env:RUNNER_TEMP $provenance.upstream_file
-          Invoke-WebRequest -Uri $upstreamUrl -OutFile $archive
-          if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "com0com 上游 zip 下載失敗" }
+          # SourceForge 對 PowerShell 的 user agent 回傳 HTML 下載頁（HTTP 200），不是 zip；改用 curl.exe。
+          curl.exe --fail --silent --show-error --location --retry 5 --retry-all-errors --connect-timeout 30 --max-time 300 --output $archive $upstreamUrl
+          if ($LASTEXITCODE -ne 0) { throw "com0com 上游 zip 下載失敗（curl exit $LASTEXITCODE）" }
+          $head = [System.IO.File]::ReadAllBytes($archive) | Select-Object -First 2
+          if (@($head).Count -ne 2 -or $head[0] -ne 0x50 -or $head[1] -ne 0x4B) { throw "com0com 上游回應不是 zip（可能是下載頁）" }
           "COM0COM_ZIP=$archive" | Add-Content -LiteralPath $env:GITHUB_ENV
 
       - name: Probe MinGW-w64 tools preinstalled on the image
