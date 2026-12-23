@@ -252,7 +252,10 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
 2. 送出原始 command + newline
 3. 記錄 RX 起點 offset
 4. 未指定 `completion_regex` 時，搜尋完整命令 echo；完成判定與 stdout 擷取
-   共用同一份 RX snapshot，echo 前的文字不進入一般 stdout
+   共用同一份 RX snapshot，echo 前的文字不進入一般 stdout。Rust 0.5.2 起
+   （BC-30），prompt 候選須再靜置 Q 才完成；持續印 log 使靜置一直被重置時，
+   第一個候選出現後滿飢餓上限 C（500 ms，且不小於 2Q）改照 Q＝0 的分類採用。
+   Q、C 與已知代價見 `docs/command-completion.md`
 5. epoch 內既有 prompt evidence 只取自可辨識 READY 結果；evidence 遺失或
    與 echo 前綴不同時，前綴固定為 echo 行真實行首到 echo 起點的完整字面，
    同 epoch、未修剪、行首可證明時可跨 TX 前延伸。不得剝舊 evidence 或取後段
