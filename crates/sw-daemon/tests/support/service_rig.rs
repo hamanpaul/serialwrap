@@ -494,6 +494,8 @@ pub struct ServiceRig {
     pub devices: BTreeMap<String, FakeDevice>,
     pub version: String,
     pub env: Arc<FakeEnv>,
+    /// daemon stderr 的輸出行（`ManagerDeps::warn`；`with_flash` 不收集）。
+    pub stderr_lines: Arc<Mutex<Vec<String>>>,
     /// P6 Task 10：`with_console_backend` 的 console 替身工廠（其餘建構子為 `None`）。
     pub console: Option<Arc<RigPtyFactory>>,
     /// P8 Task 10：`with_flash` 的 flash 端點組件（其餘建構子為 `None`）。
@@ -604,7 +606,7 @@ fn teardown_manager_inner(mgr: &SessionManager, test: &str) {
 enum RigLineQuiet {
     /// 固定覆寫：既有測試台一律 `Fixed(0)`（只消除時間資格）。
     Fixed(u64),
-    /// 每個 session 以自己的 UART 設定注入公式 Q，用於驗證 Q 機制本身（0.5.1 產品值為 0）。
+    /// 每個 session 以自己的 UART 設定注入公式 Q，用於驗證 Q 機制本身（0.5.2 起與產品值相同）。
     Formula,
 }
 
@@ -982,8 +984,8 @@ impl ServiceRig {
         )
     }
 
-    /// 公式 Q 測試台（BC-22 h4c6c）：0.5.1 產品值為 0（擁有者 2026-12-08 決定），本測試台以 manager 的
-    /// `set_line_quiet_formula_for_test` 明確注入各 session 的 `UartProfile` 公式值驗證 Q 機制；
+    /// 公式 Q 測試台（BC-22 h4c6c）：既有測試台預設為 0，本測試台以 manager 的
+    /// `set_line_quiet_formula_for_test` 明確注入各 session 的 `UartProfile` 公式值驗證 Q 機制（0.5.2 起與產品值相同）；
     /// 時鐘只由測試推進（threaded FakeClock，起點 0）。供「等待中的控制事件」與
     /// §5.3 Service／RPC 接線測試使用；既有測試台不受影響。
     pub fn build_formula_line_quiet(spec: RigSpec) -> ServiceRig {
@@ -1247,6 +1249,7 @@ impl ServiceRig {
         caps.com0com_console = console
             .as_ref()
             .is_some_and(|factory| factory.serial_console.is_some());
+        let stderr_lines = Arc::new(Mutex::new(Vec::new()));
         let mgr = SessionManager::new(ManagerDeps {
             serial: manager_serial,
             uart_excl: excl.clone(),
@@ -1266,7 +1269,10 @@ impl ServiceRig {
             clock: clock.clone(),
             env: env.clone(),
             fs: fs.clone(),
-            warn: Arc::new(|_msg: String| {}),
+            warn: {
+                let lines = stderr_lines.clone();
+                Arc::new(move |line: String| lines.lock().unwrap_or_else(|e| e.into_inner()).push(line))
+            },
         });
         let procs = FakeProcScan::new(Vec::new());
         for observer in observers {
@@ -1306,6 +1312,7 @@ impl ServiceRig {
             devices,
             version: RIG_VERSION.to_string(),
             env,
+            stderr_lines,
             console,
             flash: None,
         };
@@ -1849,6 +1856,7 @@ impl ServiceRig {
             devices,
             version: RIG_VERSION.to_string(),
             env: Arc::new(FakeEnv::default()),
+            stderr_lines: Arc::default(),
             console: None,
             flash: Some(FlashParts {
                 state,

@@ -1274,7 +1274,7 @@ fn tcp_mirror_invalid_stash_replacement_drops_deferred_before_resume() {
     assert_eq!(h.core.human_console().ownership.interactive_owner.as_deref(), Some("human:a"), "close 仍經既有 resume 路徑恢復 live raw owner");
     assert_eq!(h.deferred_len("a"), 0, "即使 mirror 受 guard 延後，失效 stash deferred 也須立即清除");
     assert!(
-        h.warns().iter().any(|warning| warning.contains("client_id=a reason=lease_dropped dropped=17")),
+        h.warns().iter().any(|warning| warning.contains("client_id=a reason=client_gone_fragment bytes=17")),
         "清除有內容的失效 stash 時須保留 PostClose Warn 效果：{:?}",
         h.warns(),
     );

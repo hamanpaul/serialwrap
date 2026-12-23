@@ -770,7 +770,7 @@ impl Inner {
 #[cfg(feature = "test-fakes")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LineQuietTestMode {
-    /// 不覆寫：Q 取自產品碼（0.5.1 為 0）。
+    /// 不覆寫：Q 取自產品碼（0.5.2 起為公式值，BC-30）。
     Product,
     /// 固定覆寫（`Some(0)` 為既有測試台預設）。
     Fixed(u64),
@@ -5868,6 +5868,10 @@ impl ManagerExec {
         let profile = lock(&self.io.profile).clone();
         let env = self.shared.env.clone();
         let wal = self.shared.wal.clone();
+        let warn = self.shared.warn.clone();
+        let yields_to_human_line = self
+            .fence
+            .with(|f| f.login_yields_to_human_line == Some((epoch, fsm_gen)));
         let control = control.clone();
         let _ = std::thread::Builder::new()
             .name(format!("serialwrap-login-{}", profile.com))
@@ -5906,8 +5910,20 @@ impl ManagerExec {
                     cancel: &cancel,
                     class: crate::tx_writer::TxClass::LoginProbe,
                 };
-                let Some(result) = crate::login_fsm::run_login_plan(&io, &profile, &plan, &*env)
-                else {
+                let run = if yields_to_human_line {
+                    crate::login_fsm::run_login_plan_unless_human_line
+                } else {
+                    crate::login_fsm::run_login_plan
+                };
+                let result = run(&io, &profile, &plan, &*env);
+                // issue 361（OD-121 D7 b）：命中來源只在 debug 等級輸出，只有步驟與規則名稱。
+                let matches = rx.take_login_matches();
+                if crate::login_wait::login_debug_enabled(env.var("SERIALWRAP_LOG_LEVEL").as_deref()) {
+                    for item in matches {
+                        warn(item.debug_line(&profile.com));
+                    }
+                }
+                let Some(result) = result else {
                     return;
                 };
                 let (wm_epoch, wm_seq) = rx.watermark();
@@ -9394,7 +9410,7 @@ impl SessionManager {
     }
 
     /// 只供測試：此 manager 之後建立的 bridge 各自以該 session 的 UART 設定套用公式 Q
-    /// （0.5.1 產品值為 0；用本設定才能驗證 Q 機制本身）。
+    /// （0.5.2 起與產品值相同；既有測試台預設為 0，用本設定驗證 Q 機制）。
     #[cfg(feature = "test-fakes")]
     pub fn set_line_quiet_formula_for_test(&self) {
         *lock(&self.shared.line_quiet_override_ns) = LineQuietTestMode::Formula;
