@@ -3200,6 +3200,79 @@ fn v053_clear_during_retarget_close_opens_new_path_once() {
     }
 }
 
+/// `reattach_existing` 先向 actor 取狀態快照，再歸零作業上的再解析要求（`AttachOp::reattach_waiting`）。兩者之間才到的要求會被
+/// 歸零，但不得遺失：歸零之後的每一條路徑都會再通知 actor（`DeviceAttached` 或外部 attach），由這次作業一併回應。
+///
+/// 固定空窗：attach worker 的狀態查詢已由 actor 回覆、還沒取回時，讓 clear 的再解析要求到達。
+/// - 快照是 `DETACHED`（熱插的 fallback session）：之後走外部 attach。
+/// - 快照是 `RECOVERING`（排空期間插回，期間排空結束）：之後只送 `DeviceAttached`。
+#[test]
+fn v053_reattach_request_between_snapshot_and_consume_is_answered() {
+    // actor 還不知道裝置在線：clear 回 `DETACHED`，manager 把再解析要求記在在途的作業上。
+    let request_by_clear = |m: &ManagerRig| {
+        let sid = m.mgr.resolve("COM0").expect("COM0");
+        let cleared = m
+            .mgr
+            .route(&sid, SessionRequest::Clear, RPC)
+            .expect("clear 回覆");
+        assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
+        assert!(m.mgr.has_inflight_attach_for_test(RIG_BY_ID));
+    };
+    // 快照 DETACHED，期間 clear。
+    let m = detached_fallback();
+    let dev = m.device(RIG_OLD);
+    let opened = dev.open_count();
+    let (queried, resume) = m
+        .mgr
+        .pause_after_next_request_send_for_test("COM0")
+        .expect("COM0");
+    let mut online = m.snapshot();
+    online.retain(|(by_id, _)| by_id == RIG_BY_ID);
+    m.mgr.update_devices(&online);
+    queried.recv_timeout(RPC).expect("attach worker 的狀態查詢");
+    assert!(m.mgr.has_inflight_attach_for_test(RIG_BY_ID));
+    request_by_clear(&m);
+    assert!(!dev.is_open(), "前置：clear 之後還沒開埠");
+    resume.send(()).expect("放行 worker");
+    wait_until("clear 之後接上並靜止", || {
+        m.mgr.background_idle_for_test()
+            && !m.mgr.has_inflight_attach_for_test(RIG_BY_ID)
+            && m.mgr.custody_for_test(RIG_BY_ID).is_none()
+            && matches!(m.state_of("COM0").as_deref(), Some("ATTACHED" | "READY"))
+    });
+    assert!(dev.is_open());
+    assert_eq!(dev.open_count(), opened + 1, "只開一次");
+
+    // 快照 RECOVERING，期間排空結束，再 clear。
+    let _release_close = ReleaseClose(dev.clone());
+    let opened = dev.open_count();
+    dev.pause_next_close();
+    m.mgr.update_devices(&[]);
+    assert!(dev.wait_paused(RPC), "舊 handle 停在關閉途中");
+    m.wait_state("COM0", "RECOVERING");
+    let (queried, resume) = m
+        .mgr
+        .pause_after_next_request_send_for_test("COM0")
+        .expect("COM0");
+    m.mgr.update_devices(&online);
+    queried.recv_timeout(RPC).expect("attach worker 的狀態查詢");
+    dev.release_pause();
+    // 插回要由這個 worker 通知 actor，排空結束時 actor 還不知道裝置回來。
+    m.wait_state("COM0", "DETACHED");
+    request_by_clear(&m);
+    assert_eq!(dev.open_count(), opened, "前置：還沒重開");
+    resume.send(()).expect("放行 worker");
+    wait_until("插回後接上並靜止", || {
+        m.mgr.background_idle_for_test()
+            && !m.mgr.has_inflight_attach_for_test(RIG_BY_ID)
+            && m.mgr.custody_for_test(RIG_BY_ID).is_none()
+            && matches!(m.state_of("COM0").as_deref(), Some("ATTACHED" | "READY"))
+    });
+    assert!(dev.is_open());
+    assert_eq!(dev.open_count(), opened + 1, "插回後只重開一次");
+}
+
 /// `session.clear` 先由 manager 查一次狀態、再送進 actor；其間另一個用戶端的 `device.release` 已完成時，clear 不得把剛釋出的
 /// 裝置重新打開（釋出者可能正要燒錄，會變成兩個讀者）。照 Python `clear_session` 在同一把鎖內的檢查：維持 RELEASED，回
 /// `released:true`（`origin/main:sw_core/session_manager.py` 的 `clear_session`）。
