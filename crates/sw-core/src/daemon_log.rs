@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Write as _};
-use std::io::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -222,7 +221,18 @@ pub fn fatal(stderr_text: &str, file_text: &str) {
 }
 
 /// 一次寫入 stderr（持鎖，與其他 Rust 寫入者不交錯）；寫失敗不影響呼叫端。
+///
+/// 測試建置改走 `eprint!`：libtest 只攔得到它，直接寫 stderr 的訊息會插進測試結果行。寫到真正 stderr 的位元組相同；
+/// `eprint!` 寫失敗會 panic，這裡一樣不影響呼叫端。
+#[cfg(any(test, feature = "test-fakes"))]
 fn write_stderr(bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    let _ = std::panic::catch_unwind(|| eprint!("{text}"));
+}
+
+#[cfg(not(any(test, feature = "test-fakes")))]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write as _;
     let mut err = std::io::stderr().lock();
     let _ = err.write_all(bytes);
     let _ = err.flush();

@@ -37,6 +37,8 @@ _DOC = re.compile(r"^\s+Doc-tests (\S+)$")
 # libtest 在結果行的名稱後面附上模式（should panic；文件測試的 compile／compile fail），`--list` 不附，比對前去掉。
 _TEST = re.compile(r"^test (.*?)(?: - (?:should panic|compile fail|compile))? \.\.\. (ok|FAILED|ignored)(?:,.*)?$")
 # libtest 先印「test 名稱 ... 」、再印結果；其他執行緒直接寫 stderr 的訊息可能插在中間，結果因此單獨落在後面的一行。
+# 訊息也可能緊接在結果後面（`... okWAL 目錄…`）；判錯會被每個執行檔的 `test result:` 計數核對抓到。
+_TEST_GLUED = re.compile(r"^test (.*?)(?: - (?:should panic|compile fail|compile))? \.\.\. (ok|FAILED|ignored)(?![a-z])")
 _TEST_SPLIT = re.compile(r"^test (.*?)(?: - (?:should panic|compile fail|compile))? \.\.\.(?: |$)")
 _BARE_RESULT = re.compile(r"^(ok|FAILED|ignored)(?:,.*)?$")
 _RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out")
@@ -78,7 +80,7 @@ def parse_log(text: str) -> list[Segment]:
             segments.append(Segment(f"doc:{match.group(1)}"))
         elif not segments:
             continue
-        elif match := _TEST.match(line):
+        elif match := _TEST.match(line) or _TEST_GLUED.match(line):
             segments[-1].tests.append((match.group(1), match.group(2)))
             pending = None
         elif match := _TEST_SPLIT.match(line):

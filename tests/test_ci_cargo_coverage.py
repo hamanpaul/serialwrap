@@ -154,7 +154,9 @@ def test_result_split_by_stderr_output_still_counts():
     """libtest 先印名稱、再印結果；其他執行緒直接寫 stderr 的訊息會插在中間，把結果擠到下一行。"""
     split = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... WAL append 寫入失敗：[Errno 28] No space\nWAL append 第二行\nok\n")
     newline = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... \n訊息以換行開頭\nok\n")
-    assert split != LOG != newline
+    glued = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... okWAL 目錄 /w 消失，已重建並續寫\n\n")
+    assert split != LOG != newline and glued != LOG
+    assert cc.parse_log(glued) == cc.parse_log(LOG)
     assert cc.parse_log(split) == cc.parse_log(newline) == cc.parse_log(LOG)
 
 
