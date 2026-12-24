@@ -813,8 +813,9 @@ fn i361_ready_anchor_not_applied_to_custom_probe() {
 
 #[test]
 fn i361_uboot_hush_326_transcript_not_changed_by_361() {
-    // issue 326 的轉錄：READY 是既有缺陷（nonce 只在回顯裡、prompt 是 U-Boot 的 `=> `），本列只鎖定
-    // 「361 的規則不得成為命中來源」。issue 326 修正時，結果的期望改依 326。
+    // issue 326 的轉錄（nonce 只在回顯裡、prompt 是 U-Boot 的 `=> `）。本列鎖定「361 的規則不得成為命中來源」；
+    // 結果依 issue 326（BC-37）U1／U2：第一個 probe 的命中尾行就是 bootloader 尾行，不採用、立即收斂，
+    // 不再送 post_login_cmd 與 ready probe。
     let rig = LoginRig::new()
         .on_eq("", "\r\n=> ")
         .on_prefix(
@@ -822,8 +823,8 @@ fn i361_uboot_hush_326_transcript_not_changed_by_361() {
             "echo __READY__{nonce}\r\nsh\r\nHUSH_VERSION=0.01\r\n=> cho __READY__{nonce}\r\nUnknown command 'cho' - try 'help'\r\n=> ",
         )
         .build();
-    assert_eq!(probe(&rig, &brcm()), LoginOutcome::Ready);
-    assert_eq!(tx(&rig), T_PB);
+    assert_eq!(probe(&rig, &brcm()), not_ready("BOOTLOADER_STUCK"));
+    assert_eq!(tx(&rig), ["\n"]);
     assert_no_361_rule(&rig);
 }
 

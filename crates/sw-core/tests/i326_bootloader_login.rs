@@ -1,0 +1,511 @@
+//! issue 326（BC-37）：板子停在 bootloader 時不得判為 READY——登入狀態機層的情況表。
+//!
+//! 規則：rulings v053「issue 326」U1～U8。「bootloader 尾行」＝目前視窗最後一個非空行符合該 profile 的
+//! `bootloader_prompts`；沒有設定時用 `UBOOT_FALLBACK_PROMPTS`（`^=> $`、`^U-Boot> $`、`^CFE> $`）。
+//! 出貨清單：brcm＝`^CFE> $`、`^=> $`、`^BCM\d+>> $`；prpl＝`^=> $`、`^U-Boot> $`；op3 未設定（用預設清單）。
+//!
+//! 全部用 `LoginRig` 的虛擬時鐘，不等實際時間；`{nonce}` 由測試台換成本次 nonce（預設 `deadbeef`）。
+#![cfg(feature = "test-fakes")]
+
+mod common;
+#[path = "common/login_rig.rs"]
+mod login_rig;
+
+use common::p7::{default_templates, session_profile_for};
+use login_rig::{LoginRig, LoginRigBuilder};
+use sw_core::login_fsm::*;
+use sw_core::session_auth::{AuthResolution, SessionAuth};
+use sw_pal::fakes::FakeEnv;
+use sw_proto::config_types::SessionProfile;
+
+const STUCK: &str = "BOOTLOADER_STUCK";
+const TIMEOUT_S: f64 = 2.0;
+const READY_TX: &str = "echo __READY__deadbeef\n";
+
+fn prof(name: &str) -> SessionProfile {
+    let mut sp = session_profile_for(name);
+    sp.template.timeout_s = TIMEOUT_S;
+    sp
+}
+
+fn auth() -> SessionAuth {
+    SessionAuth {
+        username: Some("root".into()),
+        password: Some("pw".into()),
+        console_unlock: None,
+    }
+}
+
+fn probe(rig: &LoginRig, sp: &SessionProfile) -> LoginOutcome {
+    probe_ready(&rig.io(), sp)
+}
+
+fn login(rig: &LoginRig, sp: &SessionProfile) -> LoginOutcome {
+    ensure_ready(&rig.io(), sp, &auth(), &FakeEnv::default())
+}
+
+fn tx(rig: &LoginRig) -> Vec<String> {
+    rig.sent_payloads()
+        .into_iter()
+        .map(|p| String::from_utf8(p).expect("測試 TX 為 UTF-8"))
+        .collect()
+}
+
+fn stuck_probe() -> LoginOutcome {
+    LoginOutcome::NotReady(STUCK.into())
+}
+
+fn stuck_login() -> LoginOutcome {
+    LoginOutcome::Failed(STUCK.into())
+}
+
+/// 一種 bootloader 畫面：初次 probe 的回應、`sh` 的回應、ready probe 的回應。
+struct Screen {
+    name: &'static str,
+    /// 畫面的 bootloader prompt（`=> `、`U-Boot> `、`CFE> `）。
+    prompt: &'static str,
+    probe: &'static str,
+    sh: &'static str,
+    ready: &'static str,
+}
+
+/// 五種 bootloader 畫面（brief 指定的變體）。
+fn screens() -> Vec<Screen> {
+    vec![
+        // issue 326 的轉錄：U-Boot old hush 把 type-ahead 的 `echo` 吃掉一段，nonce 只在回顯裡。
+        Screen {
+            name: "cho（issue 原始轉錄）",
+            prompt: "=> ",
+            probe: "\r\n=> ",
+            sh: "sh\r\nHUSH_VERSION=0.01\r\n=> ",
+            ready: "echo __READY__{nonce}\r\n=> cho __READY__{nonce}\r\nUnknown command 'cho' - try 'help'\r\n=> ",
+        },
+        // U3：U-Boot 自己有 `echo`，nonce 完整行真的印出。
+        Screen {
+            name: "echo 正常執行並印出 nonce",
+            prompt: "=> ",
+            probe: "\r\n=> ",
+            sh: "sh\r\nUnknown command 'sh' - try 'help'\r\n=> ",
+            ready: "echo __READY__{nonce}\r\n__READY__{nonce}\r\n=> ",
+        },
+        Screen {
+            name: "多行歷史後 `=> `",
+            prompt: "=> ",
+            probe: "\r\n=> printenv bootdelay\r\nbootdelay=3\r\n=> md 0x0 1\r\n00000000: deadbeef    ....\r\n=> ",
+            sh: "sh\r\nUnknown command 'sh' - try 'help'\r\n=> ",
+            ready: "echo __READY__{nonce}\r\n__READY__{nonce}\r\n=> ",
+        },
+        Screen {
+            name: "`U-Boot> `",
+            prompt: "U-Boot> ",
+            probe: "\r\nU-Boot> ",
+            sh: "sh\r\nUnknown command 'sh' - try 'help'\r\nU-Boot> ",
+            ready: "echo __READY__{nonce}\r\n__READY__{nonce}\r\nU-Boot> ",
+        },
+        Screen {
+            name: "`CFE> `",
+            prompt: "CFE> ",
+            probe: "\r\nCFE> ",
+            sh: "sh\r\nInvalid command: sh\r\nCFE> ",
+            ready: "echo __READY__{nonce}\r\n__READY__{nonce}\r\nCFE> ",
+        },
+    ]
+}
+
+fn screen_rig(s: &Screen) -> LoginRigBuilder {
+    LoginRig::new()
+        .on_eq("", s.probe)
+        .on_eq("sh", s.sh)
+        .on_eq(
+            "root",
+            &format!(
+                "root\r\nUnknown command 'root' - try 'help'\r\n{}",
+                s.prompt
+            ),
+        )
+        .on_prefix("echo __READY__", s.ready)
+}
+
+/// 該 profile 的 bootloader 清單是否涵蓋這個畫面的 prompt（依出貨 `default.yaml`）。
+fn listed(profile: &str, prompt: &str) -> bool {
+    match profile {
+        "brcm-template" => matches!(prompt, "=> " | "CFE> "),
+        "prpl-template" => matches!(prompt, "=> " | "U-Boot> "),
+        // 未設定 bootloader_prompts：用預設清單。
+        "op3-template" => true,
+        other => panic!("未列入的 profile {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// U1／U2／U3：三種出貨 profile × 五種 bootloader 畫面 × probe／完整登入兩條路
+// ---------------------------------------------------------------------------
+
+/// U2：第一個 probe 就看到 bootloader 尾行 → BOOTLOADER_STUCK，之後零 TX（不送 `sh`、帳號、ready probe）。
+///
+/// brcm 的寬鬆 prompt_regex 會命中 `=> `／`CFE> `（U1：不採用該次命中、立即收斂，不等滿逾時）；op3、prpl 的
+/// prompt_regex 不命中，probe 等到逾時後依尾行收斂（U5：與自動重探同一個 last_error）。
+///
+/// 不在該 profile 清單內的畫面依規則不是 bootloader 尾行：brcm×`U-Boot> ` 與 prpl×`CFE> ` 的結果另見
+/// [`i326_screen_outside_profile_list_follows_profile`]。
+#[test]
+fn i326_u2_first_probe_at_bootloader_sends_nothing_more() {
+    for profile in ["brcm-template", "op3-template", "prpl-template"] {
+        for s in screens() {
+            if !listed(profile, s.prompt) {
+                continue;
+            }
+            let sp = prof(profile);
+            let rig = screen_rig(&s).build();
+            assert_eq!(
+                probe(&rig, &sp),
+                stuck_probe(),
+                "probe {profile} × {}",
+                s.name
+            );
+            assert_eq!(
+                tx(&rig),
+                ["\n"],
+                "probe {profile} × {}：U2 之後不得再送任何 TX",
+                s.name
+            );
+            if profile == "brcm-template" {
+                assert!(
+                    rig.virtual_elapsed_s() < TIMEOUT_S,
+                    "brcm × {}：prompt 命中即收斂，不等滿逾時（經過 {} s）",
+                    s.name,
+                    rig.virtual_elapsed_s()
+                );
+            }
+
+            let rig = screen_rig(&s).build();
+            assert_eq!(
+                login(&rig, &sp),
+                stuck_login(),
+                "登入 {profile} × {}",
+                s.name
+            );
+            assert_eq!(
+                tx(&rig),
+                ["\n"],
+                "登入 {profile} × {}：帳號、post_login_cmd、ready probe 都不得送進 bootloader",
+                s.name
+            );
+        }
+    }
+}
+
+/// 不在 profile 清單內的畫面：依規則（清單由 profile 決定，未設定才用預設清單）不是 bootloader 尾行，結果照舊。
+/// brcm 出貨清單沒有 `^U-Boot> $`、prpl 出貨清單沒有 `^CFE> $`（SPEC-GAP：是否補進出貨 profile 由擁有者決定）。
+/// 同一畫面在 profile 自訂清單含該 prompt 時即收斂（清單是唯一依據）。
+#[test]
+fn i326_screen_outside_profile_list_follows_profile() {
+    let screens = screens();
+    let uboot = screens.iter().find(|s| s.prompt == "U-Boot> ").unwrap();
+    let cfe = screens.iter().find(|s| s.prompt == "CFE> ").unwrap();
+
+    // prpl×`CFE> `：prompt_regex 不命中，尾行不在清單 → PROMPT_UNAVAILABLE（不變）。
+    let rig = screen_rig(cfe).build();
+    assert_eq!(
+        probe(&rig, &prof("prpl-template")),
+        LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into())
+    );
+    assert_eq!(tx(&rig), ["\n"]);
+
+    // brcm×`U-Boot> `：清單內沒有這個 prompt，依規則照舊走完 READY 驗證。
+    let rig = screen_rig(uboot).build();
+    assert_eq!(probe(&rig, &prof("brcm-template")), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), ["\n", "sh\n", READY_TX]);
+
+    // 清單補上 `^U-Boot> $` 之後同一畫面即收斂。
+    let mut sp = prof("brcm-template");
+    sp.template.bootloader_prompts.push("^U-Boot> $".into());
+    let rig = screen_rig(uboot).build();
+    assert_eq!(probe(&rig, &sp), stuck_probe());
+    assert_eq!(tx(&rig), ["\n"]);
+}
+
+// ---------------------------------------------------------------------------
+// U1：每一步的 prompt 命中都要看尾行
+// ---------------------------------------------------------------------------
+
+/// U1（post_login 步）：probe 看到 shell，`sh` 之後落到 `=> `。命中不採用，不送 ready probe。
+#[test]
+fn i326_u1_post_login_prompt_at_bootloader() {
+    let rig = LoginRig::new()
+        .on_eq("", "\r\n# ")
+        .on_eq("sh", "sh\r\n=> ")
+        .on_prefix(
+            "echo __READY__",
+            "echo __READY__{nonce}\r\n__READY__{nonce}\r\n# ",
+        )
+        .build();
+    assert_eq!(probe(&rig, &prof("brcm-template")), stuck_probe());
+    assert_eq!(tx(&rig), ["\n", "sh\n"]);
+    assert!(rig.virtual_elapsed_s() < TIMEOUT_S, "不等滿逾時");
+}
+
+/// U1（nonce 步）／U3：nonce 完整行與 `=> ` 在同一次發布；nonce 命中當下尾行就是 bootloader 尾行。
+#[test]
+fn i326_u1_u3_nonce_step_at_bootloader() {
+    let rig = LoginRig::new()
+        .on_eq("", "\r\n# ")
+        .on_eq("sh", "sh\r\n# ")
+        .on_prefix(
+            "echo __READY__",
+            "echo __READY__{nonce}\r\n__READY__{nonce}\r\n=> ",
+        )
+        .build();
+    assert_eq!(probe(&rig, &prof("brcm-template")), stuck_probe());
+    assert_eq!(tx(&rig), ["\n", "sh\n", READY_TX]);
+    assert!(rig.virtual_elapsed_s() < TIMEOUT_S, "不等滿逾時");
+    let steps: Vec<&str> = rig.rx.take_login_matches().iter().map(|m| m.step).collect();
+    assert!(
+        !steps.contains(&"ready_prompt"),
+        "nonce 步命中時就收斂，不得再進 READY 的 prompt 步：{steps:?}"
+    );
+}
+
+/// U1（READY 步）／U3：nonce 先以回顯命中（尾行是回顯），之後 U-Boot 的 `echo` 印出 nonce 行並回 `=> `。
+///
+/// prpl 不列入：其 prompt_regex 沒有行尾錨點，READY 步在 `=> ` 到達前就以回顯所在的 prompt 行命中（BC-26 既有副作用），
+/// 命中當下尾行不是 bootloader 尾行。
+#[test]
+fn i326_u1_u3_ready_prompt_step_at_bootloader() {
+    for profile in ["brcm-template", "op3-template"] {
+        let sp = prof(profile);
+        let shell = match profile {
+            "brcm-template" => "# ",
+            _ => "root@op3:~# ",
+        };
+        let rig = LoginRig::new()
+            .on_eq("", &format!("\r\n{shell}"))
+            .on_eq("sh", &format!("sh\r\n{shell}"))
+            .on_prefix("echo __READY__", "echo __READY__{nonce}\r\n")
+            .rx_after(0.5, "__READY__deadbeef\r\n=> ")
+            .build();
+        assert_eq!(probe(&rig, &sp), stuck_probe(), "{profile}");
+        let expected: &[&str] = if sp.template.post_login_cmd.is_empty() {
+            &["\n", READY_TX]
+        } else {
+            &["\n", "sh\n", READY_TX]
+        };
+        assert_eq!(tx(&rig), expected, "{profile}");
+        if profile == "brcm-template" {
+            assert!(
+                rig.virtual_elapsed_s() < TIMEOUT_S,
+                "brcm 命中 `=> ` 即收斂"
+            );
+        }
+    }
+}
+
+/// U1（登入等待）：password 提示與 `=> ` 同一次發布——不送密碼。
+#[test]
+fn i326_u1_login_wait_at_bootloader_does_not_send_secret() {
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nlogin: ")
+        .on_eq("root", "root\r\nPassword: \r\n=> ")
+        .on_secret("\r\n# ")
+        .build();
+    assert_eq!(login(&rig, &prof("brcm-template")), stuck_login());
+    assert_eq!(tx(&rig), ["\n", "root\n"], "密碼不得送進 bootloader");
+}
+
+/// 視窗尾行是半行：`=>` 已到、尾端空白還沒到。寬鬆的 brcm prompt_regex 已命中 `=>`，不得當成 shell prompt。
+#[test]
+fn i326_half_line_bootloader_prompt_not_taken_as_shell() {
+    let rig = LoginRig::new()
+        .on_eq("", "\r\n=>")
+        .rx_after(0.5, " ")
+        .on_eq("sh", "sh\r\nUnknown command 'sh' - try 'help'\r\n=> ")
+        .on_prefix(
+            "echo __READY__",
+            "echo __READY__{nonce}\r\n__READY__{nonce}\r\n=> ",
+        )
+        .build();
+    assert_eq!(probe(&rig, &prof("brcm-template")), stuck_probe());
+    assert_eq!(tx(&rig), ["\n"]);
+}
+
+// ---------------------------------------------------------------------------
+// U6 與正常尾行守門：沒有 bootloader 輸出時結果不變
+// ---------------------------------------------------------------------------
+
+fn normal_rig(prompt: &str, history: &str) -> LoginRig {
+    LoginRig::new()
+        .on_eq("", &format!("\r\n{history}{prompt}"))
+        .on_eq("sh", &format!("sh\r\n{prompt}"))
+        .on_prefix(
+            "echo __READY__",
+            &format!("echo __READY__{{nonce}}\r\n__READY__{{nonce}}\r\n{prompt}"),
+        )
+        .build()
+}
+
+fn normal_tx(sp: &SessionProfile) -> Vec<String> {
+    let mut out = vec!["\n".to_string()];
+    if !sp.template.post_login_cmd.is_empty() {
+        out.push(format!("{}\n", sp.template.post_login_cmd));
+    }
+    out.push(READY_TX.to_string());
+    out
+}
+
+/// 每種出貨 profile 至少 5 個正常尾行：照舊 READY、TX 不變。
+#[test]
+fn i326_normal_shell_tails_still_ready() {
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "brcm-template",
+            &[
+                "# ",
+                "> ",
+                "CM> ",
+                " > ",
+                "root@bcm:~# ",
+                "bcm# ",
+                "BusyBox:/# ",
+            ],
+        ),
+        (
+            "op3-template",
+            &[
+                "root@orangepi3:~# ",
+                "orangepi@orangepi3:~$ ",
+                "$ ",
+                "# ",
+                "root@op3:/tmp# ",
+                "user@host:/srv/a=>b$ ",
+            ],
+        ),
+        (
+            "prpl-template",
+            &[
+                "root@prplOS:~# ",
+                "root@prplOS:/# ",
+                "root@prplOS:/tmp# ",
+                "root@prplOS:/etc/config# ",
+                "root@prplOS:/a=>b# ",
+            ],
+        ),
+    ];
+    for (profile, prompts) in cases {
+        let sp = prof(profile);
+        for prompt in prompts {
+            let rig = normal_rig(prompt, "");
+            assert_eq!(
+                probe(&rig, &sp),
+                LoginOutcome::Ready,
+                "{profile} 尾行 {prompt:?}"
+            );
+            assert_eq!(tx(&rig), normal_tx(&sp), "{profile} 尾行 {prompt:?}");
+        }
+    }
+}
+
+/// U6：shell 輸出中間曾出現 `=> `（含 MOTD、檔名），尾行是正常 prompt → 照舊 READY。
+#[test]
+fn i326_u6_bootloader_text_in_middle_tail_normal_prompt_ready() {
+    let histories = [
+        "=> \r\n",
+        "=> boot\r\nStarting kernel ...\r\n",
+        "MOTD: use => to select\r\n",
+        "ls\r\na=>b.txt  CFE> notes\r\n",
+        "U-Boot> \r\nCFE> \r\n=> \r\n",
+    ];
+    for (profile, prompt) in [
+        ("brcm-template", "# "),
+        ("op3-template", "root@op3:~# "),
+        ("prpl-template", "root@prplOS:~# "),
+    ] {
+        let sp = prof(profile);
+        for history in histories {
+            let rig = normal_rig(prompt, history);
+            assert_eq!(
+                probe(&rig, &sp),
+                LoginOutcome::Ready,
+                "{profile} 歷史 {history:?} 後尾行 {prompt:?}"
+            );
+            assert_eq!(tx(&rig), normal_tx(&sp), "{profile} 歷史 {history:?}");
+        }
+    }
+}
+
+/// prompt 後立刻接 log 的行（尾行是 log）不是 bootloader 尾行：失敗碼照舊，不改成 BOOTLOADER_STUCK。
+#[test]
+fn i326_prompt_followed_by_log_is_not_bootloader() {
+    let rig = LoginRig::new()
+        .on_eq("", "\r\n=> [    5.0] eth0: link up\r\n")
+        .build();
+    assert_eq!(
+        probe(&rig, &prof("brcm-template")),
+        LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into())
+    );
+    assert_eq!(tx(&rig), ["\n"]);
+}
+
+/// 自訂 `bootloader_prompts` 與 shell prompt 重疊：清單是唯一依據，重疊的尾行一律當 bootloader 尾行（profile 設定錯誤；
+/// 文件已註明清單不得涵蓋 shell prompt）。
+#[test]
+fn i326_custom_bootloader_list_overlapping_shell_prompt_follows_list() {
+    let mut sp = prof("prpl-template");
+    sp.template.bootloader_prompts = vec!["# $".into()];
+    let rig = normal_rig("root@prplOS:~# ", "");
+    assert_eq!(probe(&rig, &sp), stuck_probe());
+    assert_eq!(tx(&rig), ["\n"]);
+}
+
+// ---------------------------------------------------------------------------
+// U4：detect_template
+// ---------------------------------------------------------------------------
+
+/// U4：`detect_template` 時尾行是 bootloader 尾行 → 不選任何 template。
+#[test]
+fn i326_u4_detect_template_at_bootloader_selects_none() {
+    let tpls = default_templates();
+    for screen in [
+        "\r\n=> ",
+        "\r\nU-Boot> ",
+        "\r\nCFE> ",
+        "\r\nbootdelay=3\r\n=> ",
+    ] {
+        let rig = LoginRig::new().on_eq("", screen).build();
+        let got = detect_template(&rig.io(), &tpls, 3.0).expect("detect 不應中止");
+        assert!(
+            got.is_none(),
+            "{screen:?}：不得選到 {:?}",
+            got.map(|t| t.profile_name.clone())
+        );
+    }
+    // 守門：正常 prompt 照舊選到 template。
+    let rig = LoginRig::new().on_eq("", "\r\nroot@prplOS:/# ").build();
+    let got = detect_template(&rig.io(), &tpls, 3.0).expect("detect 不應中止");
+    assert_eq!(got.map(|t| t.profile_name.as_str()), Some("prpl-template"));
+}
+
+// ---------------------------------------------------------------------------
+// U8：passthrough 不變
+// ---------------------------------------------------------------------------
+
+/// U8：passthrough（含出貨 others-template、uboot-template）不登入、不 probe，計畫不變。
+#[test]
+fn i326_u8_passthrough_plan_unchanged() {
+    for name in ["others-template", "uboot-template"] {
+        let sp = session_profile_for(name);
+        let (plan, err) = choose_login_plan(
+            &sp,
+            true,
+            (
+                SessionAuth::default(),
+                AuthResolution {
+                    reason: "not_configured",
+                    env_file_path: None,
+                },
+            ),
+            false,
+        );
+        assert!(matches!(plan, LoginPlan::None), "{name}");
+        assert_eq!(err, None, "{name}");
+    }
+}

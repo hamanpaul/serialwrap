@@ -283,6 +283,23 @@ pub fn isolated_env_with_pty_target_password(password: &str) -> IsolatedEnv {
     env
 }
 
+/// issue 326：隔離環境＋COM0 的 PTY 假 U-Boot（不登入、prompt `=> `；空 Enter 回 `=> `、`echo` 真的執行）。
+/// `profile_yaml` 為 `profiles/target.yaml` 的完整內容，`{device}` 換成假板的 by-id 路徑。
+pub fn isolated_env_with_pty_uboot(profile_yaml: &str) -> IsolatedEnv {
+    let mut env = isolated_env();
+    let device = env.by_id_dir.join(TARGET_BY_ID);
+    fs::write(
+        env.profile_dir.join("target.yaml"),
+        profile_yaml.replace("{device}", &device.display().to_string()),
+    )
+    .expect("寫入 profiles/target.yaml");
+    let (target, slave) =
+        FakeTargetProc::start_with(&env.root, &env.by_id_dir, TARGET_BY_ID, "pw", "=> ", false);
+    env.pty_slave = slave;
+    env.target = Some(target);
+    env
+}
+
 /// 寫入 `<CONFIG_DIR>/profiles/target.yaml`：一個 shell profile（`shell-test`）與 COM0 target（device_by_id 指向隔離 by-id 目錄）。
 pub fn write_target_config(config_dir: &Path, by_id_dir: &Path) {
     let device = by_id_dir.join(TARGET_BY_ID);
@@ -378,7 +395,12 @@ class _Attachable(FakeTarget):
             super()._run_loop()
             if self._stop.wait(0.05):
                 break
-ft = _Attachable(Path(sys.argv[2]), password=sys.argv[5] if len(sys.argv) > 5 else "pw")
+ft = _Attachable(
+    Path(sys.argv[2]),
+    password=sys.argv[5] if len(sys.argv) > 5 else "pw",
+    prompt=sys.argv[6] if len(sys.argv) > 6 else "root@fake:~# ",
+    login=(sys.argv[7] != "0") if len(sys.argv) > 7 else True,
+)
 ft.start(Path(sys.argv[3]), sys.argv[4])
 if ft.slave_fd is not None:
     os.close(ft.slave_fd)
@@ -412,6 +434,18 @@ impl FakeTargetProc {
         name: &str,
         password: &str,
     ) -> (FakeTargetProc, PathBuf) {
+        Self::start_with(workdir, by_id_dir, name, password, "root@fake:~# ", true)
+    }
+
+    /// 指定 prompt 與是否先要求登入（issue 326：`prompt="=> "`、`login=false` 即停在 U-Boot 的假板）。
+    fn start_with(
+        workdir: &Path,
+        by_id_dir: &Path,
+        name: &str,
+        password: &str,
+        prompt: &str,
+        login: bool,
+    ) -> (FakeTargetProc, PathBuf) {
         // 以 repo 根目錄定位（不依賴 cwd：`cargo_l1_results.py` 等 runner 不在 crate 目錄執行測試 binary）。
         let lib = data_root().join("tests/contract_blackbox");
         let mut child = Command::new("python3")
@@ -423,6 +457,8 @@ impl FakeTargetProc {
             .arg(by_id_dir)
             .arg(name)
             .arg(password)
+            .arg(prompt)
+            .arg(if login { "1" } else { "0" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
