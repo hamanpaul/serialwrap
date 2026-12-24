@@ -3003,7 +3003,8 @@ impl Shared {
                 !done
             });
             // BC-34 H6：沿用同板 override 的 target，照宣告值改綁尚未完成（target 當時未 DETACHED 或改綁未被受理）：
-            // 裝置表仍以宣告值為鍵、沒有 session 持有 → 每次掃描後再排一次（同 by_id 的作業去重）。
+            // 裝置表仍以宣告值為鍵、沒有 session 持有 → 每次掃描後再排一次（同 by_id 的作業去重）。override 指向另一塊板
+            // （Y7）時沒有改綁可補：不得重排，否則會對沒有 session 的宣告板每次掃描都開埠並送探測（BC-12）。
             let legacy = lock(&self.legacy_overrides);
             for e in inner.sessions.values() {
                 let Some(declared) = self.yaml_declared.get(&e.sid) else {
@@ -3012,7 +3013,9 @@ impl Shared {
                 if legacy.contains(&e.sid)
                     && !e.released_placeholder
                     && e.profile.device_by_id != *declared
-                    && inner.devices.contains_key(declared)
+                    && inner.devices.get(declared).is_some_and(|info| {
+                        device_names(info).contains(&e.profile.device_by_id.as_str())
+                    })
                     && inner.session_by_id(declared).is_none()
                     && !ready.contains(declared)
                 {
