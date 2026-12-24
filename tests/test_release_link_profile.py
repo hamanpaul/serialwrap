@@ -12,7 +12,7 @@ R8：同一 commit 建兩次位元組相同。
 2. 核對器面：`scripts/rust/check_link_profile.py` 的純函式（符號版本不高於 0.5.2、RELR、unwind、建置路徑外洩），
    以及兩支建包腳本在組裝之前呼叫核對器；
 3. 實際建出的執行檔由 `mkbundle.sh`／`mkbundle-windows.ps1` 呼叫核對器（上一點），
-   可重現性由 `scripts/rust/check_reproducible_build.sh` 以兩個不同目錄各建一次實測。
+   可重現性由 `scripts/rust/check_reproducible_build.sh` 以兩個不同目錄各建一次實測（腳本本身的行為見 tests/test_release_link_profile_tools.py）。
 """
 from __future__ import annotations
 
@@ -204,11 +204,15 @@ def test_mkbundle_scripts_call_the_link_checker_on_the_packaged_binaries():
 
 
 def test_reproducible_build_script_builds_in_two_directories_and_compares_bytes():
+    """文字面的最低要求；腳本能不能真的跑通由 tests/test_release_link_profile_tools.py 在小型 Git 儲存庫上實跑。"""
     script = ROOT / "scripts/rust/check_reproducible_build.sh"
     assert script.is_file()
     text = script.read_text(encoding="utf-8")
-    assert "git archive" in text and "cmp" in text
-    assert "CARGO_TARGET_DIR" in text
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert "cmp" in code and "CARGO_TARGET_DIR" in code
+    # mkbundle.sh --release-bundle 需要可核對的 Git 工作樹（require_clean_release_source）；`git archive` 展開的目錄沒有 .git，
+    # 每次都會以 exit 3 停在建置之前（V053-16bb798-3），所以來源必須是帶 .git 的乾淨工作樹。
+    assert not re.search(r"\bgit\b[^\n]*\barchive\b", code), "git archive 展開的目錄沒有 .git"
 
 
 def test_mkbundle_scripts_also_check_the_split_debug_files_for_build_paths():
