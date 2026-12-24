@@ -41,6 +41,8 @@ RUST_LINUX_CARGO_COMMANDS = [
     ),
     # v053 R4：同一套 pyre_*、redos、golden 在 PikeVM 引擎下再跑一次（上一輪的 --all-features 是 lazy DFA）。
     "cargo test --locked -p sw-proto --features test-fakes --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test-pikevm.log",
+    # V053-60e79db-2：session 收斂的 manager 窮舉另以放慢的 actor 跑一次（預設時序撞不到「actor 晚一步處理」的順序）。
+    "SERIALWRAP_TEST_SETTLE_DELAY_MS=actor=10 cargo test --locked -p sw-core --features test-fakes --test v053_single_handle -- v053_convergence_manager_exhaustive",
     "python3 scripts/rust/gen_error_codes.py --check",
     "SW_REQUIRE_CARGO=1 python3 -m pytest -q tests/test_rust_*.py",
     "scripts/rust/mkbundle.sh --dev --out target/dev-bundle",

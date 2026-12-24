@@ -95,6 +95,11 @@ jobs:
           mkdir -p target/ci-cargo
           set -o pipefail
           cargo test --locked -p sw-proto --features test-fakes --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test-pikevm.log
+      - name: "cargo test（Linux，放慢 actor：session 收斂的 manager 窮舉）"
+        if: ${{ !cancelled() }}
+        # V053-60e79db-2：每格放慢 actor 10 ms。「裝置事件已由 manager 處理、actor 晚一步才輪到」的順序在預設時序下撞不到，只在忙碌
+        # 主機偶發；這裡固定跑一次。不併入「每支恰好執行一次」的核對（那一步只看 --workspace 那一輪）。CI 時間增加約 7～10 分鐘。
+        run: SERIALWRAP_TEST_SETTLE_DELAY_MS=actor=10 cargo test --locked -p sw-core --features test-fakes --test v053_single_handle -- v053_convergence_manager_exhaustive
       - name: "錯誤碼生成檔與 contracts 一致性"
         if: ${{ !cancelled() }}
         run: python3 scripts/rust/gen_error_codes.py --check
