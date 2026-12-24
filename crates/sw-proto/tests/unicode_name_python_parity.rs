@@ -11,6 +11,9 @@
 //!
 //! 以 `#[path]` 引入產品的 `unicode_tables.rs`，測的是與 `sw-proto` 相同的原始碼與內嵌資料。
 
+#[path = "../src/pyre/unicode_names.rs"]
+#[allow(dead_code)]
+mod unicode_names;
 #[path = "../src/pyre/unicode_tables.rs"]
 #[allow(dead_code)]
 mod unicode_tables;

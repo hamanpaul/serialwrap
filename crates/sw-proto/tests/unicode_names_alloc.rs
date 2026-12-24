@@ -4,12 +4,16 @@
 //! 加一筆名稱。本檔是獨立的測試執行檔、只有一個測試，配置計數不會混入其他測試執行緒的配置；以 `#[path]`
 //! 引入產品的 `unicode_tables.rs`，量的是與 `sw-proto` 相同的 `unicode_name` 入口與內嵌資料。
 //!
-//! 峰值必須「至少」有一塊解壓緩衝區，證明量測區間確實走過解壓路徑（只比雜湊鍵或查表的實作不會配置它），
-//! 且「至多」一個視窗加一筆名稱與固定雜項。
+//! 峰值必須「至少」有探測名稱所在那一塊的解壓緩衝區（塊長取自內嵌索引），證明量測區間確實走過解壓路徑
+//! （只比雜湊鍵或查表的實作不會配置它），且「至多」一個視窗加一筆名稱與固定雜項；另外核對峰值不超過
+//! 「該塊長度＋一筆名稱＋固定雜項」，確認沒有多解或多留其他塊。
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "../src/pyre/unicode_names.rs"]
+#[allow(dead_code)]
+mod unicode_names;
 #[path = "../src/pyre/unicode_tables.rs"]
 #[allow(dead_code)]
 mod unicode_tables;
@@ -20,7 +24,7 @@ const TSV: &str = include_str!("../src/pyre/unicode_names.tsv");
 const WINDOW: usize = 32 * 1024;
 /// 固定雜項的餘量（位元組）。
 const FIXED: usize = 256;
-/// 精確名稱資料至少要解壓一段（多筆名稱）才能比對；低於此值代表量測區間沒有走過解壓路徑。
+/// 每塊至少數百筆名稱；解壓緩衝區低於此值代表量測區間沒有走過解壓路徑。
 const MIN_DECOMPRESSION_BUFFER: usize = 1024;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -81,6 +85,21 @@ fn peak_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (value, PEAK.load(Ordering::SeqCst) - base)
 }
 
+/// 名稱所在塊（第一個名稱不大於它的最後一塊）的解壓後長度；在量測區間外由內嵌索引求得。
+fn chunk_len_for(name: &str) -> usize {
+    let firsts = unicode_names::NAME_DATA
+        .first_names
+        .strip_suffix(b"\n")
+        .expect("索引以換行結尾");
+    let index = firsts
+        .split(|byte| *byte == b'\n')
+        .take_while(|first| *first <= name.as_bytes())
+        .count()
+        .checked_sub(1)
+        .expect("探測名稱不小於第一塊的第一個名稱");
+    usize::from(unicode_names::NAME_DATA.chunks[index].len)
+}
+
 #[test]
 fn name_lookup_heap_peak_is_one_window_and_one_name_at_most() {
     let longest = TSV
@@ -89,6 +108,7 @@ fn name_lookup_heap_peak_is_one_window_and_one_name_at_most() {
         .max()
         .expect("名稱表非空");
     let ceiling = WINDOW + longest + FIXED;
+    assert_eq!(unicode_names::WINDOW, WINDOW, "產品端的視窗上限");
     // 不存在的名稱（含與表內名稱雜湊鍵碰撞者）、表內名稱、別名與其小寫。
     let probes: [(&str, Option<char>); 6] = [
         ("ZQAATAGFQB", None),
@@ -99,11 +119,20 @@ fn name_lookup_heap_peak_is_one_window_and_one_name_at_most() {
         ("ZWJ", Some('\u{200d}')),
     ];
     for (name, expected) in probes {
+        let buffer = chunk_len_for(&name.to_ascii_uppercase());
+        assert!(
+            buffer >= MIN_DECOMPRESSION_BUFFER,
+            "{name}：所在塊只有 {buffer} 位元組"
+        );
         let (resolved, peak) = peak_during(|| unicode_tables::unicode_name(name));
         assert_eq!(resolved, expected, "{name}");
         assert!(
-            peak >= MIN_DECOMPRESSION_BUFFER,
-            "{name}：查詢期間只配置 {peak} 位元組，量測區間沒有走過名稱資料的解壓路徑"
+            peak >= buffer,
+            "{name}：查詢期間只配置 {peak} 位元組，少於所在塊的解壓後長度 {buffer}，量測區間沒有走過解壓路徑"
+        );
+        assert!(
+            peak <= buffer + name.len() + FIXED,
+            "{name}：查詢期間 heap 峰值 {peak} 位元組，超過所在塊 {buffer} 加一筆名稱與固定雜項"
         );
         assert!(
             peak <= ceiling,
