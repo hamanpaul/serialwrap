@@ -6,6 +6,9 @@ human_frontend: auto  # auto|tmux|telnet；Windows 使用 loopback Telnet consol
 cross_os_probe_argv: []                  # 另一 OS 的唯讀 session-list 命令；未設定時由擁有者排程避免重疊
 allow_destructive: false                 # true 才跑破壞性 F4（com0com）／F9（reboot）／F10（throwaway 交接）
 # com0com_control_argv: ["/absolute/path/to/owner-com0com-control"]  # F4 issue 300；只控制 COM20:COM21，保留 COM22:COM23
+# endpoint: /path/to/side/serialwrapd.sock   # 受測 daemon 不是部署中的預設 daemon 時才設定
+# candidate_bundle: /path/to/bundle          # 指定候選安裝包；受測 daemon 的實作、版本、指紋或執行檔不同就整場拒跑
+# reboot_cmd: reboot                         # 板端重開指令；第一個字不是 reboot 時，daemon 不會預先開啟 boot quiet window
 tmux_prefix: swreg
 boards:
   - com: COM0

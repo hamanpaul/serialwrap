@@ -48,6 +48,22 @@ if [[ -n "${SERIALWRAP_CLI_BUNDLE_DIR:-}" ]]; then
   CLI_BUNDLE_MOUNT=(--mount "type=bind,source=$CLI_BUNDLE_SOURCE,target=/opt/sw-bundle,readonly")
 fi
 
+# SERIALWRAP_BUNDLE_DAEMON=1（realhw 的 rm-topo 案例使用）：uart 容器的 daemon 也換成同一個安裝包的執行檔，並在
+# 第一個拓樸斷言之前核對容器裡真正在跑的就是它。沒設時 daemon 照舊用映像內建的那一支。
+UART_DAEMON_ENV=()
+BUNDLE_DAEMON="" BUNDLE_DAEMON_VERSION="" BUNDLE_DAEMON_FINGERPRINT="" BUNDLE_DAEMON_SHA256=""
+if [[ "${SERIALWRAP_BUNDLE_DAEMON:-}" == "1" ]]; then
+  [[ ${#CLI_BUNDLE_MOUNT[@]} -gt 0 ]] || fail "SERIALWRAP_BUNDLE_DAEMON=1 需要同時設定 SERIALWRAP_CLI_BUNDLE_DIR"
+  read -r BUNDLE_DAEMON BUNDLE_DAEMON_VERSION BUNDLE_DAEMON_FINGERPRINT BUNDLE_DAEMON_SHA256 < <(python3 -c '
+import json, sys
+daemon = json.load(open(sys.argv[1], encoding="utf-8"))["components"]["daemon"]
+launcher = daemon["launcher"]
+print("/opt/sw-bundle/" + launcher["path"], daemon["version"],
+      daemon.get("code_fingerprint") or launcher["sha256"][:12], launcher["sha256"])
+' "$CLI_BUNDLE_SOURCE/release-manifest.json") || fail "候選安裝包的 release-manifest.json 讀不到或格式不符"
+  UART_DAEMON_ENV=(-e "SERIALWRAP_DAEMON_EXE=$BUNDLE_DAEMON" -e "SERIALWRAP_CLI_EXE=$CLI_PATH")
+fi
+
 CONTAINERS=()
 NETWORKS=()
 
@@ -128,7 +144,8 @@ start_plain() {  # start_plain <name> <network>
 
 start_uart() {  # start_uart <name> <network> — 容器主行程即 uart_harness.py（fake target + serialwrapd）
   docker rm -f "$1" >/dev/null 2>&1 || true
-  docker run -d --init --name "$1" --network "$2" -u tester ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} "${IMAGE_TAG}" \
+  docker run -d --init --name "$1" --network "$2" -u tester ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} \
+    ${UART_DAEMON_ENV[@]+"${UART_DAEMON_ENV[@]}"} "${IMAGE_TAG}" \
     python3 /opt/serialwrap/tools/docker/uart_harness.py >/dev/null
   CONTAINERS+=("$1")
 }
@@ -150,6 +167,7 @@ wait_uart_ready() {  # wait_uart_ready <container> [timeout_s]
   local c=$1 timeout=${2:-30} waited=0
   while (( waited < timeout )); do
     if docker exec -u tester "$c" test -f /home/tester/sw-uart.env 2>/dev/null; then
+      assert_bundle_daemon "$c"
       return 0
     fi
     sleep 1; waited=$((waited + 1))
@@ -193,6 +211,20 @@ uart_open() { local c=$1; shift; uart_exec "$c" remote "$@"; }
 uart_close_all() { uart_exec "$1" remote close all; }
 uart_status() { uart_exec "$1" remote status; }
 uart_daemon_pid() { jpath "$(uart_exec "$1" daemon status)" pid; }
+assert_bundle_daemon() {  # assert_bundle_daemon <container> — 沒設 SERIALWRAP_BUNDLE_DAEMON 時不核對
+  [[ -n "$BUNDLE_DAEMON" ]] || return 0
+  local c=$1 st pid image sha
+  st=$(uart_exec "$c" daemon status)
+  pid=$(jpath "$st" pid)
+  [[ "$pid" =~ ^[0-9]+$ ]] || fail "候選核對：$c 取不到 daemon pid：$st"
+  image=$(docker exec -u tester "$c" readlink "/proc/$pid/exe") || image=""
+  [[ "$image" == "$BUNDLE_DAEMON" ]] || fail "候選核對：$c 執行中的 daemon 是 '$image'，不是候選安裝包的 $BUNDLE_DAEMON"
+  assert_field_eq "$st" version "$BUNDLE_DAEMON_VERSION" "候選核對：$c 的 daemon 版本"
+  assert_field_eq "$st" code_fingerprint "$BUNDLE_DAEMON_FINGERPRINT" "候選核對：$c 的 daemon 程式碼指紋"
+  sha=$(docker exec -u tester "$c" sha256sum "/proc/$pid/exe" | cut -d' ' -f1) || sha=""
+  [[ "$sha" == "$BUNDLE_DAEMON_SHA256" ]] || fail "候選核對：$c 執行中的 daemon 內容與候選安裝包不同"
+  log "  候選核對 PASS：$c 執行 $BUNDLE_DAEMON_VERSION（指紋 $BUNDLE_DAEMON_FINGERPRINT）"
+}
 uart_state_files() {
   uart_load_env "$1"
   docker exec -u tester "${UART_ENV_ARGS[@]}" "$1" bash -c 'ls "$SERIALWRAP_RUN_DIR"/remote/*.json 2>/dev/null'

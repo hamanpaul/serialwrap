@@ -212,6 +212,9 @@ def _tools_missing(cfg: dict, *, os_name: str | None = None) -> list[str]:
         return missing
     if not Path(cfg["usbipd_exe"]).exists():
         missing.append("usbipd")
+    # 設了受測端點時重啟走該 daemon 自己的 ``daemon restart``，不需要也不得呼叫 sudo。
+    if drivers.cfg_endpoint(cfg) is not None:
+        return missing
     try:
         if _run(["sudo", "-n", "true"]).returncode != 0:
             missing.append("sudo-nopasswd")
@@ -460,7 +463,8 @@ def platform_missing_caps(*, os_name: str | None = None, frontend_ok: bool,
             usbipd_available = bool(which("usbipd"))
         if not usbipd_available:
             missing["usbipd"] = "cap_missing:usbipd"
-        if not which("systemctl"):
+        # 設了受測端點時由 ``EndpointDaemon`` 重啟，不靠 systemd。
+        if drivers.cfg_endpoint(settings) is None and not which("systemctl"):
             missing["supervisor_runtime"] = "cap_missing:supervisor_runtime"
         try:
             frontend_kind = frontends.select_frontend_kind(settings, os_name=platform_name)
@@ -470,6 +474,9 @@ def platform_missing_caps(*, os_name: str | None = None, frontend_ok: bool,
             missing["posix_orphan_semantics"] = "cap_missing:posix_orphan_semantics"
     if not frontend_ok:
         missing["human_frontend"] = "cap_missing:human_frontend"
+    boards = (cfg or {}).get("boards")
+    if isinstance(boards, list) and len(boards) < 2:
+        missing["second_board"] = "env_unsupported:second_board"
     return missing
 
 

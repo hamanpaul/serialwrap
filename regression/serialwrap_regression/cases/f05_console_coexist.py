@@ -15,7 +15,9 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
+from realhw import reboot_proof
 from realhw.drivers import strip_ansi
+from realhw.frontends import minicom_command
 from realhw.harness import CaseResult
 
 from ..harness import Case, register
@@ -349,11 +351,11 @@ def evaluate_stale_replay(ctx: Any) -> CaseResult:
     - 可選 ``test_wal_stale`` / ``control_wal_stale``：WAL 中含 STALE 的 TX 紀錄筆數（None＝未取得證據）；
     - 可選 ``test_in_flight`` / ``control_in_flight``：送出按鍵當下 agent 命令仍在途（False＝證據不足）；
     - 可選 ``test_incomplete`` / ``control_incomplete``：擷取或 WAL 有缺口（True＝不得 PASS）；
-    - 可選 ``reboot_proven``：boot ID 是否確實改變（False＝reboot 未被證明，不得 PASS）。
+    - 可選 ``reboot_proven``：板端 boot_id／uptime 是否證明重開過（False＝FAIL ``reboot_unproven``）。
 
     判定：測試臂（reboot）出現 STALE（畫面或 WAL）→ FAIL（舊 owner_gen 的 deferred 按鍵被回放，BC-02 回歸）；
     對照組未見 STALE → SKIP ``insufficient_evidence``（無法區分「丟棄」與「未回放」）；
-    在途未確認、擷取不完整、reboot 未被證明 → SKIP；其餘 → PASS。
+    沒有證明重開過 → FAIL；在途未確認、擷取不完整 → SKIP；其餘 → PASS。
     """
     test_cap = strip_ansi(str(getattr(ctx, "test_capture", "") or ""))
     ctrl_cap = strip_ansi(str(getattr(ctx, "control_capture", "") or ""))
@@ -365,15 +367,14 @@ def evaluate_stale_replay(ctx: Any) -> CaseResult:
             reason="reboot 後 console（畫面或 WAL TX）出現 STALE 回放，舊 owner_gen 的 deferred 按鍵未被丟棄（BC-02 回歸）",
             category="test", reason_code="stale_replayed_after_reboot",
         )
+    if getattr(ctx, "reboot_proven", True) is False:
+        return reboot_proof.unproven("板端 boot_id／uptime 沒有改變，不能說重開後沒有回放")
     if getattr(ctx, "test_in_flight", True) is False or getattr(ctx, "control_in_flight", True) is False:
         return CaseResult("SKIP", reason="鍵入按鍵時 agent 命令已非在途，無法驗證 deferred 行為",
                           category="environment", reason_code="in_flight_not_confirmed")
     if getattr(ctx, "test_incomplete", False) or getattr(ctx, "control_incomplete", False):
         return CaseResult("SKIP", reason="console 擷取或 WAL 證據有缺口（scrollback 可能被截斷），不判 PASS",
                           category="environment", reason_code="capture_incomplete")
-    if getattr(ctx, "reboot_proven", True) is False:
-        return CaseResult("SKIP", reason="boot ID 未改變，reboot 未被證明，不判 PASS",
-                          category="environment", reason_code="reboot_unproven")
     if _STALE_MARK not in ctrl_cap and not bool(ctrl_wal):
         return CaseResult(
             "SKIP",
@@ -417,13 +418,6 @@ def _wal_stale_tx(cursor: Any) -> tuple[int, bool]:
     return hits, bool(problems)
 
 
-def _boot_id_matches(ctx: Any, com: str, before: str) -> tuple[bool, str]:
-    from .f09_brcm_reboot_login import _read_boot_id
-
-    current, detail = _read_boot_id(ctx, com)
-    return bool(current and current != before), detail
-
-
 def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[str, Any] | CaseResult:
     """單臂：agent 命令在途時 human 鍵入 ``echo STALE``；reboot 臂的在途命令為 ``sleep 5; sync; reboot``。
 
@@ -434,7 +428,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
 
     tag = "rb" if reboot else "ctl"
     ses = ctx.tmux.name(f"f5stale{tag}")
-    ctx.tmux.new(ses, f"serialwrap-minicom {com}")
+    ctx.tmux.new(ses, minicom_command(ctx.cfg, com))
     try:
         time.sleep(6)  # 等 console-attach＋minicom 起來
         if not _has_owner(_console_list(ctx, com)):
@@ -443,19 +437,16 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
                 reason=f"{tag} 臂 console 未拿到 raw interactive ownership，無法驗證 deferred 行為",
                 category="environment", reason_code="raw_ownership_not_granted",
             )
-        boot_before = None
+        proof = None
         if reboot:
-            from .f09_brcm_reboot_login import _read_boot_id
-
-            boot_before, boot_detail = _read_boot_id(ctx, com)
-            if not boot_before:
-                return CaseResult("SKIP", reason=f"reboot 前無法取得 boot ID（{boot_detail}），reboot 無法被證明",
-                                  category="environment", reason_code="boot_id_unavailable")
+            proof = reboot_proof.RebootProof.take(ctx, com)
+            if isinstance(proof, CaseResult):
+                return proof
         cursor = _open_wal_cursor(ctx)
         if cursor is None:
             return CaseResult("SKIP", reason="無法取得 daemon wal_path 游標，WAL 證據不可用",
                               category="environment", reason_code="wal_unavailable")
-        cmd = "sleep 5; sync; reboot" if reboot else "sleep 5"
+        cmd = f"sleep 5; sync; {reboot_proof.reboot_cmd(ctx.cfg)}" if reboot else "sleep 5"
         sub = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", cmd, "--cmd-timeout", "8")
         ctx.note(f"stale-{tag}-submit.json", str(sub))
         cmd_id = sub.get("cmd_id")
@@ -473,8 +464,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             boot_changed = False
             while time.monotonic() < deadline:
                 time.sleep(3)
-                changed, _detail = _boot_id_matches(ctx, com, boot_before)
-                if changed:
+                if proof.check():
                     boot_changed = True
                     break
             if boot_changed:

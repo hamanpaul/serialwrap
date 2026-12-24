@@ -91,6 +91,15 @@ def load_cfg(config_path: Path | None = None, *,
     return cfg
 
 
+def _subject_line(subject: Any) -> list[str]:
+    """C8：受測 daemon 的實作、版本、程式碼指紋；沒有量測時不輸出。"""
+    if not isinstance(subject, dict):
+        return []
+    reason = f"；實作無法判定：{subject['reason']}" if subject.get("reason") else ""
+    return [f"- 受測 daemon：{subject.get('implementation')} {subject.get('version')}"
+            f"（程式碼指紋 {subject.get('code_fingerprint')}{reason}）"]
+
+
 def render_report_md(meta: dict[str, Any], results: list[tuple[str, CaseResult]],
                      hints: dict[str, tuple[str, ...]]) -> str:
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
@@ -100,6 +109,7 @@ def render_report_md(meta: dict[str, Any], results: list[tuple[str, CaseResult]]
         "# realhw 實機穩定性報告",
         "",
         f"- 版本：{meta.get('version')}（git {meta.get('git')}）",
+        *_subject_line(meta.get("subject")),
         f"- tiers：{meta.get('tiers')}；開始：{meta.get('started_at')}",
         f"- 結果：PASS: {counts['PASS']}／FAIL: {counts['FAIL']}／SKIP: {counts['SKIP']}",
         "",
@@ -157,6 +167,15 @@ class Ctx:
         return str(p.relative_to(self.report_dir))
 
 
+# C5：bench 本身缺的條件（不是工具或版本缺項）。鍵為能力名稱，值為三個入口共用的說明。
+UNSUPPORTED_CAPS = {"second_board": "環境不支援：需要兩塊板"}
+
+
+def capability_note(req: str) -> str:
+    """能力缺項的說明；bench 不支援的條件用專屬文字。"""
+    return UNSUPPORTED_CAPS.get(req, f"能力缺項：{req}")
+
+
 def recovery_command(state: str | None) -> tuple[str, ...]:
     """依 session 狀態選語意正確的恢復動詞（對齊 CLI help，勿一律 device attach）：
 
@@ -188,9 +207,11 @@ def run_cases(cases: list[Case], ctx: Ctx, *, boards: list[str],
             continue
         lacking = [req for req in case.requires if req in caps_missing]
         if lacking:
+            unsupported = [capability_note(r) for r in lacking if r in UNSUPPORTED_CAPS]
             results.append((case.id, CaseResult(
                 "SKIP",
-                reason=f"能力缺項（family-gate）：{','.join(caps_missing[r] for r in lacking)}",
+                reason="；".join(unsupported)
+                or f"能力缺項（family-gate）：{','.join(caps_missing[r] for r in lacking)}",
                 category="environment", reason_code=caps_missing[lacking[0]])))
             continue
         t0 = time.monotonic()

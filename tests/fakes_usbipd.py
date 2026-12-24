@@ -71,6 +71,8 @@ class FakeBench:
         self.attach_rcs: list[int] = []      # 依序給 attach 的 rc；用完回 0
         self.state_rc = 0
         self.now = 0.0
+        self.daemon_pid = 4321               # ``ctx.systemd.main_pid()``；restart 生效時改變
+        self.restart_effective = True        # False 模擬 restart 回 0 但行程沒有換
         self._hooks: list[tuple[tuple[Any, ...], Callable[[], None]]] = []
         for board in BOARDS:
             self._link(board["serial"])
@@ -178,7 +180,12 @@ class FakeBench:
 
     def restart(self) -> int:
         self._record("restart")
+        if self.restart_effective and self.daemon_pid:
+            self.daemon_pid += 1
         return 0
+
+    def main_pid(self) -> int:
+        return self.daemon_pid
 
     # -- 接線
 

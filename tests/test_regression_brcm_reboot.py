@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ class _Sw:
         self.spaced = spaced
         self.rebooted = False
         self.boot_reads = 0
+        self.nonce = ""
 
     def session(self, com: str) -> dict:
         assert com == "COM1"
@@ -36,12 +38,13 @@ class _Sw:
             if "sync; reboot" in args:
                 self.rebooted = True
                 return {"cmd_id": "reboot-1"}
+            self.nonce = re.search(r"n=([0-9a-f]+);", args[args.index("--cmd") + 1]).group(1)
             return {"cmd_id": "boot-id-1"}
         if args[:2] == ("cmd", "status"):
             self.boot_reads += 1
             boot_id = ("34193e57-d2f4-4a74-839a-00666b7d27be" if self.rebooted
                        else "9e046aec-575d-46c5-b80a-be109a83ce81")
-            return {"command": {"status": "done", "stdout": boot_id}}
+            return {"command": {"status": "done", "stdout": f"SW<{self.nonce}\r\n{boot_id}\r\nSW>{self.nonce}\r\n"}}
         if args[:2] == ("wal", "current-seq"):
             return {"ok": True, "seq": 10}
         if args[:2] == ("log", "tail-raw"):

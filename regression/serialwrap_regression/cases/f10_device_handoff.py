@@ -10,6 +10,7 @@ rollback: 任一步失敗時 case 的 finally 會以 prod ``device attach`` 收�
   ``serialwrap device attach --selector <COM>`` 並以 ``serialwrap session list`` 確認 state 為 READY。
 
 全程在 ``guards.ThrowawayDaemon`` sandbox 內操作（獨立 XDG／socket／by-id），prod 端只做 device release／attach 交接，組態零接觸。
+throwaway 的 WAL 與 daemon.log 會有登入內容：workdir 一律放在報告目錄外、只有本人可讀的暫存目錄，用完即刪（不看 template 宣告了什麼）。
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import errno
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -118,8 +120,20 @@ def evaluate_inflight_abort(ctx: Any) -> CaseResult:
     return CaseResult("PASS", reason=f"cmd_id={cmd_id} 的 TX 僅出現一次，未重送")
 
 
+def _absolute_env_file(template: dict[str, Any], profile_dir: Path) -> dict[str, Any]:
+    """``env_file`` 改寫成絕對路徑（規則同 daemon 載入 profile：展開 ``~``，相對路徑以 profile 所在目錄為準）。
+
+    sandbox 的 profile 在另一個目錄，照抄相對路徑會找不到檔、登入不了。只處理路徑，不開檔。
+    """
+    declared = str(template.get("env_file") or "").strip()
+    if not declared:
+        return template
+    joined = os.path.join(os.path.abspath(profile_dir), os.path.expanduser(declared))
+    return {**template, "env_file": os.path.normpath(joined)}
+
+
 def _prod_template_for(platform: str) -> dict[str, Any] | None:
-    """唯讀掃描 prod profile 候選，取指定 platform 的 template dict（只讀結構，不讀帳密值）。"""
+    """唯讀掃描 prod profile 候選，取指定 platform 的 template dict（只讀結構，不讀帳密值；``env_file`` 為絕對路徑）。"""
     for cand in _profile_candidates():
         path = Path(cand).expanduser()
         if not path.is_file():
@@ -133,7 +147,7 @@ def _prod_template_for(platform: str) -> dict[str, Any] | None:
             continue
         for tpl in profiles.values():
             if isinstance(tpl, dict) and str(tpl.get("platform", "")).strip().lower() == platform.lower():
-                return tpl
+                return _absolute_env_file(tpl, path.parent)
     return None
 
 
@@ -254,9 +268,12 @@ def _run_with_handoff(ctx: Any, case_id: str, body) -> CaseResult:
     result: CaseResult | None = None
     try:
         try:
-            with _start_throwaway(ctx, board, ctx.case_dir / "byid", template, ctx.case_dir / "ta") as ta:
-                ta_com, skip = _bring_up_ready(ctx, ta, board)
-                result = skip if skip is not None else body(ctx, ta, ta_com, board)
+            ctx.note(f"{case_id}-workdir.txt", "throwaway 的 WAL 與 daemon.log 會有登入內容，不留在報告裡，用完即刪\n")
+            # 帳密可以用別名鍵、字面帳號或執行環境提供，依鍵名判斷會漏，所以一律不放報告目錄。
+            with tempfile.TemporaryDirectory(prefix="swreg-ta-work-") as private:  # 權限 0700
+                with _start_throwaway(ctx, board, ctx.case_dir / "byid", template, Path(private)) as ta:
+                    ta_com, skip = _bring_up_ready(ctx, ta, board)
+                    result = skip if skip is not None else body(ctx, ta, ta_com, board)
         except RuntimeError as exc:
             result = CaseResult("SKIP", reason=f"throwaway daemon 未在時限內就緒：{exc}",
                                 category="environment", reason_code="throwaway_start_failed")

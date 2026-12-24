@@ -89,7 +89,7 @@ def f6_ping_during_long_op(ctx: Any) -> CaseResult:
 
 
 @_case("f6-two-boards-no-starvation", "COM0 長操作不得餓死 COM1 命令（雙板互不干擾）",
-       issues=("#80", "#52"))
+       issues=("#80", "#52"), requires=("second_board",))
 def f6_two_boards_no_starvation(ctx: Any) -> CaseResult:
     """執行緒 A 對 COM0 送 5 秒長命令；主執行緒延遲 1s 後對 COM1 送短命令。
 

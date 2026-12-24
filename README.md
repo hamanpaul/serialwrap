@@ -244,6 +244,11 @@ Bugs that only reproduce on real hardware are kept as cases in the TestPilot
 plugin `serialwrap_regression` (`regression/`). Run it with
 `testpilot run serialwrap_regression`; setup, the destructive-case gate, and the
 case↔issue table are in [docs/regression-plugin.md](docs/regression-plugin.md).
+Every report states which daemon was tested (implementation, version, code
+fingerprint); set `candidate_bundle` in the testbed to refuse the whole run when
+it is not that bundle. Cases that reboot a board pass only if the board's
+`boot_id` (or uptime) proves the reboot, and cases that need two boards are
+reported as unsupported when the testbed has only one.
 
 ## Documentation
 
@@ -461,7 +466,7 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 
 #### TestPilot 回歸測試（#155）
 
-只有實機才重現得出來的已修 bug，固化為 TestPilot plugin `serialwrap_regression`（`regression/`）的 case。以 `testpilot run serialwrap_regression` 執行；安裝、破壞性 case 的 gate 與 case↔issue 對照見 [docs/regression-plugin.md](docs/regression-plugin.md)。
+只有實機才重現得出來的已修 bug，固化為 TestPilot plugin `serialwrap_regression`（`regression/`）的 case。以 `testpilot run serialwrap_regression` 執行；安裝、破壞性 case 的 gate 與 case↔issue 對照見 [docs/regression-plugin.md](docs/regression-plugin.md)。每份報告都寫明受測 daemon 的實作、版本與程式碼指紋；testbed 設了 `candidate_bundle` 時，受測 daemon 不是那個安裝包就整場拒跑。會重開板子的案例必須由板端 `boot_id`（或 uptime）證明真的重開過才算通過；testbed 只有一塊板時，需要兩塊板的案例列為環境不支援。
 
 ## 文件索引
 

@@ -4,6 +4,9 @@
 秒）；COM1（bcm）的 U-Boot 具備性未確認，#224 BRCM 登入回歸另見
 ``f09_brcm_reboot_login.py``。每個 case 的收尾都必須呼叫
 ``guards.ensure_ready``——任何路徑都不得把板子留在 U-Boot 或非 READY 狀態就結束。
+
+重開機的證明一律用 ``realhw.reboot_proof``（板端 boot_id，沒有時用 uptime）：回到 READY、看到 banner 或
+``=> `` 都不算重開過。取不到重開前的基準就 FAIL，不送重開指令。
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from realhw import reboot_proof
 from realhw.harness import CaseResult
 
 from ..harness import Case, register
@@ -25,7 +29,6 @@ from .f10_login_creds import (
     _session_by_com,
     _wait_state,
 )
-from .f09_brcm_reboot_login import _read_boot_id
 
 
 def _case(id, title, issues, hints=(), requires=(), destructive=True, pending_issue=False):
@@ -55,16 +58,25 @@ def f9_reboot_autoboot_unmolested(ctx):
     """
     com = ctx.cfg["boards"][0]["com"]
     boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
 
     try:
-        reboot_resp = ctx.sw.submit_and_wait(com, "reboot", cmd_timeout=8.0)
+        reboot_resp = ctx.sw.submit_and_wait(com, reboot_proof.reboot_cmd(ctx.cfg), cmd_timeout=8.0)
         ctx.note("reboot-submit.json", str(reboot_resp))  # 板子重開，回應可能不完整，容忍
 
         time.sleep(5)  # 讓板子確實開始重開機（避免立刻輪詢撞到 reboot 命令本身的 in-flight 視窗）
+        deadline = time.monotonic() + boot_wait_s
         ready = ctx.sw.wait_state(com, "READY", timeout_s=boot_wait_s)
         ctx.note("wait-state-result.txt", f"ready={ready} boot_wait_s={boot_wait_s}")
         if ready:
-            return CaseResult("PASS", reason=f"reboot 後 {boot_wait_s:.0f}s 內自動回 READY（quiet window 未被誤觸發）")
+            unproven = proof.wait(deadline)
+            if unproven is None:
+                return CaseResult("PASS", reason=f"reboot 後 {boot_wait_s:.0f}s 內自動回 READY（quiet window 未被誤觸發）")
+            if ctx.sw.session(com).get("state") == "READY":
+                return unproven
+            # 太早回來的 READY 又掉了：板子卡在開機途中，往下看 log 分辨是不是停在 U-Boot。
 
         tail = ctx.sw.run("log", "tail-text", "--selector", com)
         tail_text = "\n".join(tail.get("lines") or [])
@@ -108,12 +120,17 @@ def f9_quiet_window_agent_passthrough(ctx):
     （取代舊行為：bytes 落入 boot 窗、10s 後 PROMPT_TIMEOUT 吞掉）。此為撞上 stale-READY
     窗的訊號——sleep 2s 重回 wait_state 再試（boot_wait 預算內有界重試）；oracle 本體
     「（真）READY 後命令必須成功」不變（由 READY ⇒ clear_boot_quiet 保證）。
+
+    命令成功後立刻讀板端 boot_id：還是重開前的系統，代表那次命令落在還沒關機的舊系統，作廢並等下一次 READY 重送。
     """
     com = ctx.cfg["boards"][0]["com"]
     boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
 
     try:
-        reboot_resp = ctx.sw.submit_and_wait(com, "reboot", cmd_timeout=8.0)
+        reboot_resp = ctx.sw.submit_and_wait(com, reboot_proof.reboot_cmd(ctx.cfg), cmd_timeout=8.0)
         ctx.note("reboot-submit.json", str(reboot_resp))
 
         time.sleep(5)
@@ -133,7 +150,12 @@ def f9_quiet_window_agent_passthrough(ctx):
             marker = f"AFTER_BOOT_{random.randint(10000, 99999)}"
             follow = ctx.sw.submit_and_wait(com, f"echo {marker}", cmd_timeout=10.0)
             attempts.append(str(follow))
-            if follow.get("error_code") == "AUTOBOOT_QUIET" and time.monotonic() < deadline:
+            answered = follow.get("status") == "done" and marker in (follow.get("stdout") or "")
+            on_old_system = answered and not proof.check()
+            if on_old_system:
+                attempts.append(f"^ 作廢：{proof.failure().reason}")
+            if ((on_old_system or follow.get("error_code") == "AUTOBOOT_QUIET")
+                    and time.monotonic() < deadline):
                 time.sleep(2.0)
                 ctx.sw.wait_state(com, "READY",
                                   timeout_s=max(deadline - time.monotonic(), 1.0))
@@ -159,7 +181,11 @@ def f9_quiet_window_agent_passthrough(ctx):
                 category="test", reason_code="ready_unconfirmed",
                 evidence={"after-boot-echo": follow_path},
             )
-        if follow.get("status") != "done" or marker not in (follow.get("stdout") or ""):
+        if on_old_system:
+            unproven = proof.failure()
+            unproven.evidence["after-boot-echo"] = follow_path
+            return unproven
+        if not answered:
             return CaseResult(
                 "FAIL",
                 reason=f"READY 剛回、quiet window 內送出的顯式命令未能正常完成"
@@ -198,19 +224,20 @@ def f9_reboot_stale_ready(ctx):
     - 被 `AUTOBOOT_QUIET`／`READY_UNCONFIRMED` 擋下：預期（零 UART 副作用）；
     - 被接受且讀到 reboot 前的 boot_id（或通過 gate 卻沒讀到）：FAIL（stale-READY）；
     - 讀到新的 boot_id：板子已重開並回（真）READY，PASS。
+
+    沒有 boot_id 檔的板子改看 uptime 是否變小，判讀相同。
     """
     com = ctx.cfg["boards"][0]["com"]
     boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
     if ctx.sw.session(com).get("state") != "READY":
         return CaseResult("SKIP", reason=f"{com} 尚非 READY", category="environment", reason_code="board_not_ready")
-    before, before_cmd = _read_boot_id(ctx, com)
-    if not before:
-        return CaseResult("SKIP", reason=f"無法取得 reboot 前 boot ID（{before_cmd}）",
-                          category="environment", reason_code="boot_id_unavailable")
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
     submitted = False
     try:
         t0 = time.monotonic()
-        reboot_resp = ctx.sw.submit_and_wait(com, "reboot", cmd_timeout=8.0)
+        reboot_resp = ctx.sw.submit_and_wait(com, reboot_proof.reboot_cmd(ctx.cfg), cmd_timeout=8.0)
         submitted = True
         ctx.note("reboot-submit.json", str(reboot_resp))
 
@@ -220,27 +247,27 @@ def f9_reboot_stale_ready(ctx):
         stale_at: float | None = None
         stale_info = ""
         while time.monotonic() - t0 < boot_wait_s:
-            current, info = _read_boot_id(ctx, com)
+            rebooted, info = proof.check(), proof.after.info
             elapsed = time.monotonic() - t0
-            accepted = not info.startswith("submit:")  # _read_boot_id：被 gate 拒絕時 info 以 "submit:" 開頭
-            if current is None and not accepted:
+            accepted = not info.startswith("submit:")  # 被 gate 拒絕時 info 以 "submit:" 開頭
+            if not proof.after.ok and not accepted:
                 timeline.append(f"+{elapsed:.1f}s rejected {info}")
                 if info.startswith("submit:AUTOBOOT_QUIET"):
                     blocked += 1
                 elif info.startswith("submit:READY_UNCONFIRMED"):
                     break  # 有界化終態，等下去也不會好
-            elif current is None:
+            elif not proof.after.ok:
                 # 命令通過 gate 卻沒讀到 boot_id：被關機中的系統吃掉（逾時／被打斷）。
                 timeline.append(f"+{elapsed:.1f}s accepted_but_lost {info}")
                 stale_at, stale_info = elapsed, f"命令通過 gate 但沒有讀到 boot_id（{info}）"
                 break
-            elif current == before:
+            elif not rebooted:
                 timeline.append(f"+{elapsed:.1f}s accepted old_boot_id {info}")
                 stale_at, stale_info = elapsed, "讀到 reboot 前的 boot_id"
                 break
             else:
                 timeline.append(f"+{elapsed:.1f}s accepted new_boot_id {info}")
-                new_boot_id = current
+                new_boot_id = proof.after.value
                 break
             time.sleep(1.0)
         timeline_path = ctx.note("stale-ready-timeline.txt", "\n".join(timeline))
@@ -289,6 +316,19 @@ def f9_reboot_stale_ready(ctx):
             _wait_quiet_cleared(ctx, com, timeout_s=boot_wait_s)
 
 
+def _wait_dispatched(ctx, cmd_id: Any, *, timeout_s: float = 10.0) -> None:
+    """等命令離開佇列（arbiter 開始執行）再多等半秒讓位元組送上 UART；期限到也照樣往下走，由證明步驟判定。"""
+    if not cmd_id:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        command = ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id)).get("command") or {}
+        if command.get("status") not in ("accepted", "queued"):
+            break
+        time.sleep(0.2)
+    time.sleep(0.5)
+
+
 @_case(
     "f9-attach-during-boot-reprobes",
     "開機窗期間人為撞擊 clear+attach 後，daemon 須自動 reprobe 回 READY",
@@ -306,12 +346,17 @@ def f9_attach_during_boot_reprobes(ctx):
     com = ctx.cfg["boards"][0]["com"]
     boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
     poll_deadline_s = boot_wait_s + 60.0
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
 
     try:
         # 送出 reboot 但不等終態（cmd submit 本身即為非同步 fire-and-forget）。
-        reboot_resp = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", "reboot",
-                                 "--cmd-timeout", "8")
+        reboot_resp = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd",
+                                 reboot_proof.reboot_cmd(ctx.cfg), "--cmd-timeout", "8")
         ctx.note("reboot-submit.json", str(reboot_resp))
+        # clear 會取消還在排隊的命令；先等它送上 UART，否則板子根本沒收到重開指令。
+        _wait_dispatched(ctx, reboot_resp.get("cmd_id"))
 
         # 立即（不等 reboot 命令收斂）撞開機窗：clear 後在窗內 attach，預期先失敗或 TIMEOUT。
         clear_resp = ctx.sw.run("session", "clear", "--selector", com)
@@ -337,6 +382,10 @@ def f9_attach_during_boot_reprobes(ctx):
         transitions_path = ctx.note("state-transitions.txt", "\n".join(transitions))
 
         if final_state == "READY":
+            unproven = proof.wait(deadline)
+            if unproven is not None:
+                unproven.evidence["state-transitions"] = transitions_path
+                return unproven
             return CaseResult(
                 "PASS",
                 reason="clear+attach 撞開機窗先失敗屬預期；之後未介入，daemon 自動 reprobe 回 READY",
@@ -369,6 +418,9 @@ def f9_uboot_readonly_and_console_kept(ctx):
     """
     com = ctx.cfg["boards"][0]["com"]
     boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
     human = ctx.human("f9uboot", "minicom")
     human.open(com)
     ub: guards.UBootConsole | None = None
@@ -383,7 +435,7 @@ def f9_uboot_readonly_and_console_kept(ctx):
 
         ub = guards.UBootConsole(ctx, com, human)
         # 經 human console 送 reboot（非 agent submit），才能無縫接著 interrupt_autoboot。
-        human.send_line("reboot")
+        human.send_line(reboot_proof.reboot_cmd(ctx.cfg))
 
         # 60s 窗：Linux shutdown → U-Boot banner 可能吃掉 20s 以上，窗太短會假 FAIL；
         # interrupt_autoboot 以 0.3s 週期送鍵，3 秒 autoboot 窗一到即可攔住。
@@ -428,6 +480,11 @@ def f9_uboot_readonly_and_console_kept(ctx):
                 category="test", reason_code="board_left_in_uboot",
                 evidence={"printenv": printenv_path},
             )
+        # 畫面上的 `=> ` 可能是前一次開機留下的；板子真的停過 U-Boot 再重開，boot_id 一定變了。
+        unproven = proof.wait(time.monotonic() + boot_wait_s)
+        if unproven is not None:
+            unproven.evidence["printenv"] = printenv_path
+            return unproven
         return CaseResult("PASS", reason="U-Boot 唯讀互動正常、console 全程未被踢、離開後自動回 READY",
                           evidence={"printenv": printenv_path})
     finally:
@@ -500,13 +557,16 @@ def f9_spontaneous_reboot_agent_gated(ctx):
     """
     com = ctx.cfg["boards"][0]["com"]
     boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
     human = ctx.human("f9spon", "minicom")
     human.open(com)
 
     try:
         time.sleep(6)  # 等 console frontend attach 並取得 raw ownership
         # 經 human console 送 reboot——daemon 視角為自發重開機，session 停 READY。
-        human.send_line("reboot")
+        human.send_line(reboot_proof.reboot_cmd(ctx.cfg))
 
         # 以 0.5s 週期輪詢，等「state==READY 且 boot_quiet_remaining_s 非 null」的
         # 受測窗口；逐拍存時序作 evidence（順帶佐證 round-3 抖動歸因）。
@@ -525,6 +585,11 @@ def f9_spontaneous_reboot_agent_gated(ctx):
         timeline_path = ctx.note("state-quiet-timeline.txt", "\n".join(timeline))
 
         if not window_seen:
+            # 「時序未現形」只在板子真的重開過時成立；沒重開就是案例的動作沒有發生。
+            unproven = proof.wait(time.monotonic() + boot_wait_s)
+            if unproven is not None:
+                unproven.evidence["state-quiet-timeline"] = timeline_path
+                return unproven
             return CaseResult(
                 "SKIP",
                 reason="90s 內未觀測到『state=READY 且 quiet armed』受測窗口"
@@ -605,6 +670,10 @@ def f9_spontaneous_reboot_agent_gated(ctx):
                 category="test", reason_code="quiet_window_blocks_agent",
                 evidence={"after-ready-echo": follow_path, "state-quiet-timeline": timeline_path},
             )
+        unproven = proof.wait(time.monotonic() + boot_wait_s)
+        if unproven is not None:
+            unproven.evidence["state-quiet-timeline"] = timeline_path
+            return unproven
         return CaseResult(
             "PASS",
             reason="自發重開機過渡態 agent 命令被 AUTOBOOT_QUIET 攔下（零 UART 副作用），READY 後重送成功",
@@ -933,10 +1002,9 @@ def f9_expect_reboot_chained(ctx):
     boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
     if ctx.sw.session(com).get("state") != "READY":
         return CaseResult("SKIP", reason=f"{com} 尚非 READY", category="environment", reason_code="board_not_ready")
-    before, before_cmd = _read_boot_id(ctx, com)
-    if not before:
-        return CaseResult("SKIP", reason=f"無法取得 reboot 前 boot ID（{before_cmd}）",
-                          category="environment", reason_code="boot_id_unavailable")
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
     wal = ctx.sw.run("wal", "current-seq")
     if not wal.get("ok") or not isinstance(wal.get("seq"), int):
         return CaseResult("SKIP", reason="無法取得 reboot 前 WAL seq", category="environment",
@@ -944,7 +1012,8 @@ def f9_expect_reboot_chained(ctx):
     start_seq = int(wal["seq"])
     submitted = False
     try:
-        sub = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", "sync && reboot",
+        sub = ctx.sw.run("cmd", "submit", "--selector", com,
+                         "--cmd", f"sync && {reboot_proof.reboot_cmd(ctx.cfg)}",
                          "--source", "agent:serialwrap-regression", "--mode", "line",
                          "--cmd-timeout", "20", "--expect-reboot")
         sub_path = ctx.note("expect-reboot-submit.json", str(sub))
@@ -969,11 +1038,11 @@ def f9_expect_reboot_chained(ctx):
                               category="test", reason_code="boot_not_ready",
                               evidence={"boot-log-tail": tail_path})
 
-        after, after_cmd = _read_boot_id(ctx, com)
+        rebooted = proof.check()
         record = (ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id)).get("command") or {})
         ctrl, wal_error = _tx_control_bytes(ctx, com, start_seq)
         ctx.note("expect-reboot-result.json", str({
-            "boot_id_changed": bool(after and after != before), "after_cmd": after_cmd,
+            "boot_id_changed": rebooted, "after_cmd": proof.after.info,
             "record_expect_reboot": record.get("expect_reboot"), "record_status": record.get("status"),
             "tx_ctrl_seqs": ctrl, "wal_error": wal_error,
         }))
@@ -983,7 +1052,7 @@ def f9_expect_reboot_chained(ctx):
         if wal_error:
             return CaseResult("SKIP", reason=f"WAL 證據不完整：{wal_error}", category="environment",
                               reason_code=wal_error)
-        if not after or after == before:
+        if not rebooted:
             # 讀到舊 boot ID 有兩種成因：板子真的沒重開，或 daemon 在非同步 reboot 的關機期間
             # 就確認了 READY（舊 shell 回應 nonce 探測，stale-READY），讀 boot ID 的命令落在
             # 重開之前。2026-10-28 IB8 實機首跑屬後者：TX reboot 後 +3.9 s nonce 被舊 shell

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import time
 
+from .. import reboot_proof
 from ..harness import Case, CaseResult, register
 
 
@@ -26,6 +27,14 @@ def _restore_ready(ctx, com: str, timeout_s: float) -> None:
     if ctx.sw.session(com).get("state") != "READY":
         ctx.sw.run("session", "attach", "--selector", com)
     ctx.sw.wait_state(com, "READY", timeout_s=timeout_s)
+
+
+def restart_unproven(pid0: int, pid1: int) -> CaseResult | None:
+    """daemon 重啟的證明：前後都取得到 MainPID 而且不同，成立回 None。重啟命令回 0 不算證明。"""
+    if pid0 > 0 and pid1 > 0 and pid0 != pid1:
+        return None
+    return CaseResult("FAIL", reason=f"MainPID 未變更或取不到（{pid0}->{pid1}），無法證明 restart 生效",
+                      category="environment", reason_code="systemd_restart_ineffective")
 
 
 @_case("p1-rst-daemon", "systemd restart 後映射／profile 逐板不變（#100/#95）",
@@ -59,9 +68,9 @@ def p1_rst_daemon(ctx):
                               category="test", reason_code="restart_ready_timeout")
     pid1 = ctx.systemd.main_pid()
     ctx.note("pids.txt", f"before={pid0} after={pid1}")
-    if pid1 == 0 or pid1 == pid0:
-        return CaseResult("FAIL", reason=f"MainPID 未變更（{pid0}->{pid1}），restart 未生效",
-                          category="environment", reason_code="systemd_restart_ineffective")
+    unproven = restart_unproven(pid0, pid1)
+    if unproven is not None:
+        return unproven
     for b in boards:
         now, was = ctx.sw.session(b["com"]), before[b["com"]]
         if now.get("device_by_id") != was.get("device_by_id"):
@@ -76,9 +85,13 @@ def p1_rst_daemon(ctx):
 
 @_case("p1-rst-reboot", "target reboot 後自動恢復 READY＋console 存活＋WAL 連續",
        hints=("reboot status 可能 timeout（prplOS 回 prompt 後才斷）——容忍",
-              "console client 應跨 reboot 存活（daemon 保 bridge，走 RECOVERING）"),
+              "console client 應跨 reboot 存活（daemon 保 bridge，走 RECOVERING）",
+              "reboot_unproven＝板端 boot_id（沒有時用 uptime）前後沒變；回到 READY 不算重開過"),
        requires=("two_boards", "deployed_recent", "human_frontend"))
 def p1_rst_reboot(ctx):
+    proof = reboot_proof.RebootProof.take(ctx, "COM0")
+    if isinstance(proof, CaseResult):
+        return proof
     human = ctx.human("rstreboot", "reader")
     try:
         human.open("COM0")
@@ -89,7 +102,7 @@ def p1_rst_reboot(ctx):
     cid = human.client_id()
     try:
         start_seq = ctx.sw.run("wal", "current-seq").get("seq") or 0
-        rc = ctx.sw.submit_and_wait("COM0", "reboot", cmd_timeout=10)
+        rc = ctx.sw.submit_and_wait("COM0", reboot_proof.reboot_cmd(ctx.cfg), cmd_timeout=10)
         ctx.note("reboot-cmd.json", str(rc))
         seen, saw_transition = [], False
         deadline = time.monotonic() + 60
@@ -101,12 +114,17 @@ def p1_rst_reboot(ctx):
                 saw_transition = True
                 break
             time.sleep(1)
+        ready_deadline = time.monotonic() + ctx.cfg["timeouts"]["reboot_wait_s"]
         ok_ready = ctx.sw.wait_state("COM0", "READY", timeout_s=ctx.cfg["timeouts"]["reboot_wait_s"])
         end_seq = ctx.sw.run("wal", "current-seq").get("seq") or 0
         ctx.note("state-seq.txt", f"seq={seen} saw_transition={saw_transition} wal {start_seq}->{end_seq}")
         if not ok_ready:
             return CaseResult("FAIL", reason=f"reboot 後未在時限內自動回 READY（狀態序列={seen}）",
                               category="test", reason_code="reboot_ready_timeout")
+        # end_seq 已在上面取好：證明用的命令也會寫 WAL，不得拿來湊「跨 reboot 連續記錄」。
+        unproven = proof.wait(ready_deadline)
+        if unproven is not None:
+            return unproven
         cl = ctx.sw.run("session", "console-list", "--selector", "COM0")
         ctx.note("console-list.json", str(cl))
         consoles = cl.get("consoles") or []
@@ -124,21 +142,29 @@ def p1_rst_reboot(ctx):
 
 @_case("p1-rst-bootwindow", "開機窗 clear+attach 不卡死、最終自動 READY（#69/#94）",
        hints=("attach 回應非致命 error_code 或 ok 皆可；降級斷言＝最終自動 READY 即 PASS",
-              "reprobe_attempts 實況記進 evidence"),
+              "reprobe_attempts 實況記進 evidence",
+              "reboot_unproven＝板端 boot_id（沒有時用 uptime）前後沒變；回到 READY 不算重開過"),
        requires=("two_boards", "deployed_recent"))
 def p1_rst_bootwindow(ctx):
+    proof = reboot_proof.RebootProof.take(ctx, "COM0")
+    if isinstance(proof, CaseResult):
+        return proof
     try:
-        rc = ctx.sw.submit_and_wait("COM0", "reboot", cmd_timeout=10)
+        rc = ctx.sw.submit_and_wait("COM0", reboot_proof.reboot_cmd(ctx.cfg), cmd_timeout=10)
         ctx.note("reboot-cmd.json", str(rc))
         time.sleep(8)  # 開機窗
         ctx.sw.run("session", "clear", "--selector", "COM0")
         att = ctx.sw.run("session", "attach", "--selector", "COM0")
         ctx.note("attach.json", str(att))  # 非致命 error_code 或 ok 皆記錄
+        ready_deadline = time.monotonic() + ctx.cfg["timeouts"]["reboot_wait_s"]
         if not ctx.sw.wait_state("COM0", "READY", timeout_s=ctx.cfg["timeouts"]["reboot_wait_s"]):
             return CaseResult("FAIL", reason="開機窗 attach 後未在時限內自動回 READY",
                               category="test", reason_code="bootwindow_ready_timeout")
         s = ctx.sw.session("COM0")
         ctx.note("final-session.json", str(s))  # 含 reprobe_attempts / reprobe_exhausted
+        unproven = proof.wait(ready_deadline)
+        if unproven is not None:
+            return unproven
         return CaseResult("PASS")
     finally:
         _restore_ready(ctx, "COM0", ctx.cfg["timeouts"]["reboot_wait_s"])

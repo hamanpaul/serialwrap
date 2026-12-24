@@ -116,17 +116,21 @@ class Plugin(PluginBase):
         if missing:
             raise ValueError(f"未知 case id：{','.join(missing)}")
 
-        from realhw import deployed_content, harness as realhw_harness, preflight as realhw_preflight
+        from realhw import harness as realhw_harness, preflight as realhw_preflight, subject
 
         # P-3：保留 resolve 的 cli_identity；P-4：起訖量測都以同一個解析後的 CLI 為對象（終點在 reporter）。
         exe, cli_identity = realhw_preflight.resolve_serialwrap_exe(cfg)
         self.resolved_exe = exe
+        # C8：受測 daemon 的身分；設了 candidate_bundle 而與它不同時整場拒跑。
+        daemon_subject, refusals, daemon_live = subject.inspect(cfg, exe, pf.get("daemon_status"))
+        if refusals:
+            self._release_benchlock()
+            raise PreflightRefused("preflight 拒跑：" + "；".join(refusals))
         started_at_utc = dt.datetime.now(dt.timezone.utc).isoformat()
         deployed_start = realhw_harness.measure_deployed(exe)
         install = Path(str(deployed_start.get("install_dir") or "")) if deployed_start.get("install_dir") else None
         pid = pf.get("daemon_pid")
-        live = [deployed_content.live_daemon(int(pid), install)] if pid else []
-        daemon_live = live[0] if live else None
+        live = [daemon_live] if daemon_live else []
 
         head = subprocess.run(
             ["git", "-C", str(core.REPO_ROOT), "rev-parse", "--short", "HEAD"],
@@ -155,6 +159,7 @@ class Plugin(PluginBase):
                 "image_path": daemon_live.get("image_path") if daemon_live else None,
                 "image_sha256": daemon_live.get("image_sha256") if daemon_live else None,
             },
+            "subject": daemon_subject,
             # P-6（D7 (a)）：L2 安全違規的來源尚未補上，只誠實標記「未檢查」。
             "safety": dict(realhw_harness.SAFETY_NOT_CHECKED),
             "boards": [
@@ -180,6 +185,12 @@ class Plugin(PluginBase):
                 "missing_caps": dict(self._missing_caps),
             },
         )
+
+    def _release_benchlock(self) -> None:
+        """拒跑時放掉 bench 鎖；之後 TestPilot 不會再呼叫任何收尾。"""
+        if self._benchlock_fd is not None:
+            os.close(self._benchlock_fd)
+            self._benchlock_fd = None
 
     def setup_env(self, case: dict[str, Any], topology: Any) -> bool:
         if self.ctx is None:

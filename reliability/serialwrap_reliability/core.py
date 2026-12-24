@@ -142,9 +142,12 @@ def runtime_skip(
     requires = [str(req) for req in (case_meta.get("requires") or [])]
     if broken_by and ("two_boards" in requires or case_meta.get("destructive")):
         return (f"broken_by:{broken_by}", f"前置不滿足（{broken_by} 後板卡未恢復）")
+    ensure_realhw_importable()
+    from realhw.harness import capability_note
+
     for req in requires:
         if req in missing_caps:
-            return (missing_caps[req], f"能力缺項：{req}")
+            return (missing_caps[req], capability_note(req))
     return None
 
 
@@ -158,6 +161,38 @@ def make_skip_result(reason_code: str, comment: str) -> Any:
     )
 
 
+def resolved_exe(cfg: dict[str, Any]) -> str:
+    """本次執行使用的 serialwrap CLI；testbed 沒設 ``serialwrap_exe`` 時取 PATH 上的。"""
+    ensure_realhw_importable()
+    from realhw import preflight
+
+    return preflight.resolve_serialwrap_exe(cfg)[0]
+
+
+def inspect_subject(cfg: dict[str, Any], daemon_status: Any) -> tuple[dict[str, Any], list[str]]:
+    """受測 daemon 的身分與拒跑理由（與 ``candidate_bundle`` 不同時才有理由）。"""
+    ensure_realhw_importable()
+    from realhw import subject
+
+    identity, refusals, _live = subject.inspect(cfg, resolved_exe(cfg), daemon_status)
+    return identity, refusals
+
+
+def side_cli(exe: str, endpoint: str | None) -> Any:
+    """受測 daemon 的 CLI；設了 ``endpoint`` 時每次呼叫都帶 ``--endpoint``，不會連到預設 socket。"""
+    from realhw import drivers
+
+    return drivers.SwCli(exe=exe, endpoint=endpoint) if endpoint else drivers.SwCli(exe=exe)
+
+
+def win_cli(cfg: dict[str, Any]) -> Any:
+    """Windows 端 CLI。設了 ``endpoint`` 時停用：它只會連 Windows 端的預設 daemon，那不是受測物。"""
+    from realhw import drivers
+
+    exe = "" if drivers.cfg_endpoint(cfg) else str(cfg.get("win_serialwrap_exe") or "")
+    return drivers.WinSwCli(os.path.expanduser(exe))
+
+
 def build_ctx(cfg: dict[str, Any], report_dir: Path) -> Any:
     """建 realhw Ctx。"""
     ensure_realhw_importable()
@@ -166,7 +201,8 @@ def build_ctx(cfg: dict[str, Any], report_dir: Path) -> Any:
     from realhw import preflight
 
     serialwrap_exe, _identity = preflight.resolve_serialwrap_exe(cfg)
-    sw = drivers.SwCli(exe=serialwrap_exe)
+    endpoint = drivers.cfg_endpoint(cfg)
+    sw = side_cli(serialwrap_exe, endpoint)
     tmux = drivers.TmuxCtl(str(cfg.get("tmux_prefix") or "realhw"))
     human = frontends.make_frontend_factory(cfg, tmux=tmux, sw=sw)
 
@@ -177,8 +213,9 @@ def build_ctx(cfg: dict[str, Any], report_dir: Path) -> Any:
         sw=sw,
         tmux=tmux,
         usbipd=drivers.Usbipd(str(cfg.get("usbipd_exe") or "")),
-        systemd=drivers.Systemd(),
-        win=drivers.WinSwCli(os.path.expanduser(str(cfg.get("win_serialwrap_exe") or ""))),
+        systemd=(drivers.EndpointDaemon(exe=serialwrap_exe, endpoint=endpoint) if endpoint
+                 else drivers.Systemd()),
+        win=win_cli(cfg),
         human=human,
     )
 
@@ -307,8 +344,8 @@ def run_preflight(cfg: dict[str, Any]) -> dict[str, Any]:
     from realhw import drivers, frontends, preflight
 
     serialwrap_exe, _identity = preflight.resolve_serialwrap_exe(cfg)
-    sw = drivers.SwCli(exe=serialwrap_exe)
-    win = drivers.WinSwCli(os.path.expanduser(str(cfg.get("win_serialwrap_exe") or "")))
+    sw = side_cli(serialwrap_exe, drivers.cfg_endpoint(cfg))
+    win = win_cli(cfg)
     lock_fd = preflight.acquire_benchlock(preflight.bench_lock_path(cfg))
     try:
         checks = preflight.collect(cfg, sw, REPO_ROOT, benchlock_ok=lock_fd is not None, win=win)
@@ -362,6 +399,7 @@ def run_preflight(cfg: dict[str, Any]) -> dict[str, Any]:
             "missing_caps": missing_caps,
             "deployed_version": deployed_version,
             "daemon_pid": daemon_status.get("pid"),
+            "daemon_status": daemon_status,
             "benchlock_fd": lock_fd,
             "cross_os_guard": cross_os_guard,
             "cross_os_detail": cross_os_detail,

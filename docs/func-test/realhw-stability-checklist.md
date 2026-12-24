@@ -2,7 +2,7 @@
 
 > 本清單是 `python3 -m realhw` 套件的**權威描述與手動 fallback**。suite 是它的可執行形式；本文件是它的可讀對照與 P2 手動索引。
 > 每次重大更新**部署到本機系統後**執行——用已安裝的 `serialwrap` CLI 操作 live daemon 與兩塊真板（部署驗收），**不是**在沙箱裡跑 repo 程式碼（那是開發期驗證，見 P2 前置的 throwaway 隔離法）。
-> case id 與 `python3 -m realhw --list` 完全一致（P0×8＋P1×20＋remote×7＋longrun×1，共 36 條）。
+> case id 與 `python3 -m realhw --list` 完全一致（P0×8＋P1×20＋remote×8＋longrun×1，共 37 條）。
 > 路徑一律以 `~` / `$HOME` 表示，不寫絕對 home 字面。
 
 ## 本機環境基準
@@ -36,6 +36,11 @@ suite 於 `realhw/preflight.py` 自動執行以下六項；手動跑時亦逐項
 - `remote_capability`：部署 CLI 有 `remote` 子命令（`serialwrap remote status` 回 ok）→ 缺＝rm-live 族 SKIP（`remote_capability_missing`）。
 - `deployed_recent`：部署版本 ≥0.2.3（`serialwrap --version`）→ 缺＝宣告該 requires 的 case SKIP（`deployed_daemon_stale`）。
 - `docker`：docker CLI＋daemon 可達 → 缺＝remote 族 SKIP（`docker_unavailable`）。image 建置延遲到第一個 rm-topo case。
+- `second_board`：設定的板子少於兩塊 → `p1-ho-cycle`、`p1-ho-persist`、`p1-hp-cycle`、`p1-hp-reorder`、`lr-mixed` 不進案例，理由寫「環境不支援：需要兩塊板」（`env_unsupported:second_board`）。報告的 verdict 仍是 SKIP，不算通過。
+
+**受測物（每次執行）**：報告 `meta.subject` 與 `report.md` 的「受測 daemon」行記 `implementation`（由執行中行程的映像與安裝內的 release manifest 判定，不採信宣告）、`version`、`code_fingerprint`、`image_sha256`；量不出來寫 `unknown` 並附原因。設定檔鍵 `candidate_bundle` 指定候選安裝包目錄時，四項都要與候選的 `release-manifest.json` 相同，任一項不同或量不到就整場拒跑（suite-refuse）。沒設時只記錄、不拒跑。
+
+**宣稱重開的案例怎麼算重開過**：`p1-rst-reboot`、`p1-rst-bootwindow` 在重開前後各讀一次板端 `/proc/sys/kernel/random/boot_id`，值不同才算；沒有這個檔的板子改看 `/proc/uptime` 是否變小。每次讀取帶新的隨機標記，緩衝裡的舊輸出不採用。任一次取不到、前後不是同一種證據、或值沒變 → FAIL `reboot_unproven`「無法證明重開」；session 回到 READY 不算證據。設定檔鍵 `reboot_cmd` 可換掉重開指令（預設 `reboot`）；第一個字不是 `reboot` 時，daemon 不會預先開啟 boot quiet window。
 
 ### A. 部署新鮮度
 
@@ -97,7 +102,7 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 
 | case id | 驗什麼 | 手動等效命令 | 判定 | 坑 |
 |---|---|---|---|---|
-| `p0-doctor` | daemon 與環境健康 | `serialwrap doctor`；`serialwrap session list`；`serialwrap-minicom --help` | doctor `checks[].ok` 全綠（含新 `serialwrap_minicom_on_path`／`jq_on_path`／`minicom_on_path`，#149）；兩板 `state==READY`；`device_by_id` 含各板 serial（COM0/AC01QZT0、COM1/AQ00OAQ7）；`serialwrap-minicom --help` 印出 minicom usage 且結束碼 0 | 名稱鍵是 `check`；同款晶片 by-id 相同須靠 serial 區辨；`--help` 會對某個 READY session 做一次短暫 console-attach/detach（非破壞性、wrapper 收尾自動 detach），避免與正在進行的其他 human console 操作同時執行以免混淆歸因 |
+| `p0-doctor` | daemon 與環境健康 | `serialwrap doctor`；`serialwrap session list`；`serialwrap-minicom --help` | doctor 非 advisory 的 `checks[].ok` 全綠（含新 `serialwrap_minicom_on_path`／`jq_on_path`／`minicom_on_path`，#149），`advisory: true` 的項目為 false 時不判失敗、但列在結果的理由裡；兩板 `state==READY`；`device_by_id` 含各板 serial（COM0/AC01QZT0、COM1/AQ00OAQ7）；`serialwrap-minicom --help` 印出 minicom usage 且結束碼 0 | 名稱鍵是 `check`；同款晶片 by-id 相同須靠 serial 區辨；`--help` 會對某個 READY session 做一次短暫 console-attach/detach（非破壞性、wrapper 收尾自動 detach），避免與正在進行的其他 human console 操作同時執行以免混淆歸因 |
 | `p0-cmd-async` | agent 命令端到端 | `serialwrap cmd submit --selector COM0 --cmd 'echo P0_$RANDOM' --cmd-timeout 12`→隔一拍`serialwrap cmd status --cmd-id <id>` | status `done`、stdout 含 marker（雙板逐板序列化） | submit 後立刻讀 status 有 line race，要隔拍輪詢；雙板 back-to-back 會撞 foreground busy |
 | `p0-console-raw` | minicom 連線＋raw ownership | tmux 起 `serialwrap-minicom COM0`；`serialwrap session console-list --selector COM0`；send-keys 半個 `ec`+`Tab`；capture-pane | 至少一個 `interactive_owner:true`；Tab 補完出現 `echo` | 方向鍵/Tab 失效＝掉回 line-buffer（orphan lease #76/#99）；minicom 顯示 Offline（DCD 未拉）不影響輸入 |
 | `p0-clear-reattach` | session clear 自動恢復 | `serialwrap session clear --selector COM0`；輪詢 `session list` | `ready_wait_s`（180s）內回 READY | clear 沿用舊 profile，不會改偵測 |
@@ -129,7 +134,7 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 
 | case id | 驗什麼 | 手動等效命令 | 判定 | 坑 |
 |---|---|---|---|---|
-| `p1-cmd-modes` | 三模式＋錯誤碼 | line：`cmd submit --cmd 'echo MODE_LINE'`；background：`cmd submit --mode background --cmd 'for i in 1 2 3; do echo BG_$i; sleep 1; done'`→`cmd result-tail --cmd-id <id> --from-chunk N`；interactive：`session interactive-open --owner agent:realhw --timeout 20`→`interactive-send --data 'echo IA_OK' --encoding plain`＋`--data enter --encoding key`→`interactive-status`→`interactive-close`；錯誤面：`cmd submit --selector COM9 ...` | 三模式各自輸出正確；`interactive-status.screen` 含 `IA_OK`；不存在 selector 回 `SESSION_NOT_FOUND` | `interactive-send` 有效 encoding＝`plain`/`base64`/`key`（**無 `text`**）；background 收齊用 `result-tail` 的 `chunks`（list），非 `status.stdout` |
+| `p1-cmd-modes` | 三模式＋錯誤碼 | line：`cmd submit --cmd 'echo MODE_LINE'`；background：`cmd submit --mode background --cmd 'for i in 1 2 3; do echo BG_$i; sleep 1; done'`→`cmd result-tail --cmd-id <id> --from-chunk N`→`cmd status` 等到終態；interactive：`session interactive-open --owner agent:realhw --timeout 20`→`interactive-send --data 'echo IA_OK' --encoding plain`＋`--data enter --encoding key`→`interactive-status`→`interactive-close`；錯誤面：`cmd submit --selector COM9 ...` | 三模式各自輸出正確；`interactive-status.screen` 含 `IA_OK`；不存在 selector 回 `SESSION_NOT_FOUND` | `interactive-send` 有效 encoding＝`plain`/`base64`/`key`（**無 `text`**）；background 收齊用 `result-tail` 的 `chunks`（list），非 `status.stdout`；輸出收齊不等於命令結束，還沒到終態就開 interactive 會撞前景忙碌 |
 | `p1-cmd-serial` | 多來源序列化 | 5 條並發 thread 各 `cmd submit --selector COM0 --source agent:rhwN --cmd 'echo A{n}_R{r}_MARK'` 三輪→`wal export --from-seq <start>` | 每筆 `done` 且 stdout 無 cross-talk；各 source WAL TX 計數＝提交數 | arbiter per-session PriorityQueue 序列化並發 submit；`SESSION_QUEUE_FULL` 退避重試（非 foreground busy）；cross-talk＝某 source stdout 混入他 source marker |
 | `p1-cmd-file` | 檔案傳輸＋RPC 不凍結 | 256KB 隨機檔 `file push --selector COM0 --local <f> --remote /tmp/rhw.bin`→背景每 0.5s `daemon status` 量延遲→`file pull ... --local <out>`→md5 比對→板上 `rm /tmp/rhw.bin` | round-trip md5 一致；探針最大延遲 <3s | **無 `health ping` 子命令**：以 `daemon status` 當輕量 RPC 探針（#52 歷史病灶 file.* 期間阻塞 19.8s） |
 
@@ -144,9 +149,9 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 
 | case id | 驗什麼 | 手動等效命令 | 判定 | 坑／還原 |
 |---|---|---|---|---|
-| `p1-rst-daemon` ⚡ | restart 不變式（#100/#95） | 記兩板 `device_by_id`/`profile`＋`systemctl show -p MainPID serialwrap`→`log-start`/等 3s/`log-stop` 驗兩板 0 byte→`sudo -n systemctl restart serialwrap`→等兩板 READY | MainPID 變更；兩板 `device_by_id`/`profile` 逐板不變 | 板不安靜（byte_count>0）→**SKIP**（避免打斷 log）；MainPID 未變＝restart 未生效（NOPASSWD sudo？）；by-id 對調＝#100 rank 退化；profile 漂移＝#95。**還原＝無**（restart 即狀態） |
-| `p1-rst-reboot` ⚡ | RECOVERING 自動恢復 | console-attach＋`cat vtty`→記 `wal current-seq`→`cmd submit 'reboot' --cmd-timeout 10`（status 可能 timeout，容忍）→輪詢見 `RECOVERING`/`DETACHED`/`ATTACHING`→等 READY | `reboot_wait_s`（300s）內自動回 READY；console client 跨 reboot 存活；WAL `end_seq>start_seq` | prplOS reboot 立刻回 prompt、1-3s 後才真斷；還原：console-detach＋clear+attach 等 READY |
-| `p1-rst-bootwindow`（#69/#94） ⚡ | 開機窗自動重探 | `cmd submit 'reboot'`→等 8s 開機窗→`session clear --selector COM0`＋`session attach --selector COM0`（非致命 error_code 或 ok 皆記）→輪詢 `reprobe_attempts`／狀態 | 降級斷言：無人工介入下最終自動 READY 即 PASS；`reprobe_attempts` 記進 evidence | live profile timeout_s=10s 可能卡不住板 boot 窗——採降級斷言不視為 FAIL；還原：clear+attach 等 READY |
+| `p1-rst-daemon` ⚡ | restart 不變式（#100/#95） | 記兩板 `device_by_id`/`profile`＋`systemctl show -p MainPID serialwrap`→`log-start`/等 3s/`log-stop` 驗兩板 0 byte→`sudo -n systemctl restart serialwrap`→等兩板 READY | MainPID 變更；兩板 `device_by_id`/`profile` 逐板不變 | 板不安靜（byte_count>0）→**SKIP**（避免打斷 log）；MainPID 未變或前後任一次取不到＝無法證明 restart 生效，FAIL（NOPASSWD sudo？）；by-id 對調＝#100 rank 退化；profile 漂移＝#95。**還原＝無**（restart 即狀態） |
+| `p1-rst-reboot` ⚡ | RECOVERING 自動恢復 | `cmd submit 'cat /proc/sys/kernel/random/boot_id'` 記基準→console-attach＋`cat vtty`→記 `wal current-seq`→`cmd submit 'reboot' --cmd-timeout 10`（status 可能 timeout，容忍）→輪詢見 `RECOVERING`/`DETACHED`/`ATTACHING`→等 READY→再讀一次 `boot_id` | `boot_id` 前後不同；`reboot_wait_s`（300s）內自動回 READY；console client 跨 reboot 存活；WAL `end_seq>start_seq` | prplOS reboot 立刻回 prompt、1-3s 後才真斷；還原：console-detach＋clear+attach 等 READY |
+| `p1-rst-bootwindow`（#69/#94） ⚡ | 開機窗自動重探 | 記 `boot_id` 基準→`cmd submit 'reboot'`→等 8s 開機窗→`session clear --selector COM0`＋`session attach --selector COM0`（非致命 error_code 或 ok 皆記）→輪詢 `reprobe_attempts`／狀態→再讀一次 `boot_id` | `boot_id` 前後不同，且無人工介入下最終自動 READY（降級斷言）才 PASS；`reprobe_attempts` 記進 evidence | live profile timeout_s=10s 可能卡不住板 boot 窗——採降級斷言不視為 FAIL；還原：clear+attach 等 READY |
 | `p1-rst-recover` ⚡ | recover TIMEOUT 複檢 | `session recover --selector COM0`（TIMEOUT/ok:false 都接受）→立刻 `session self-test --selector COM0` | self-test `probe_ok=true`＋`classification==OK`＝實已成功 | recover 回 TIMEOUT 常其實已成功（契約行為，非失敗）；`bridge_generation` 記進 evidence |
 
 > **realhw 設定有 `endpoint` 鍵時的重啟方式（Stage 3 P-8；擁有者 12-19 裁決 D1 (a)）**：`p1-rst-daemon`、`p1-ho-persist`、`p1-hp-reorder` 這 3 案的 `ctx.systemd` 改為 `drivers.EndpointDaemon`，重啟改用本側 daemon 的 on-demand `daemon restart`：argv 為 `serialwrap --socket <path> daemon restart`（不帶 `--endpoint`、`--force-spawn`；CLI 內部 stop → 等舊行程全數退出（最多 10 s）→ 以同一 socket start），`MainPID` 改由帶 `--endpoint` 的 `daemon status` 取 pid。重啟前後 pid 必須改變；POSIX 上非 Unix endpoint（如 `tcp://`）或起點 pid 取不到時不呼叫重啟、直接回非 0。不經 sudo／systemctl，所以 Stage 3 bench 上不得有已註冊的 serialwrap systemd unit（L3 監管檢查）。案例程式碼、標題與 reason_code 一律不改，這是裁決第 5 項「不得改變判定語意」的例外。**已知差異**：`p1-rst-daemon` 在「restart 回 0 但 pid 未變」時，原本由案例自己的 pid 比對報 `systemd_restart_ineffective`，改由驅動先擋後會報 `systemd_restart_failed`；兩者都是 FAIL、category 都是 environment，判定不變。未設 `endpoint` 鍵時照舊使用 `drivers.Systemd`（`sudo -n systemctl restart serialwrap`），argv 與行為不變。Windows 上這 3 案因 `supervisor_runtime` 缺少而 SKIP，維持不變。
@@ -156,14 +161,14 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 | case id | 驗什麼 | 手動等效命令 | 判定 | 坑／還原 |
 |---|---|---|---|---|
 | `p1-ho-cycle` ⚡ | release→外部佔用→收回 | 記 COM1 `attached_real_path`→`device release --selector COM1 --source agent:realhw --reason 'realhw p1-ho-cycle'`→tmux `minicom -D <real_path> -b 115200`（外部持有者）→`daemon status`（`foreign_holders` 供參）→`device attach --selector COM1`（回 `DEVICE_STILL_HELD`）→kill 外部 minicom→`device attach --selector COM1` | release 後 COM1 `RELEASED`；外部持有時 attach 回 `DEVICE_STILL_HELD`；kill 後收回 READY；COM0（prpl）全程不受擾 | `foreign_holders` 只掃 serialwrapd fd，外部 minicom 不列入（僅供參考）；`DEVICE_STILL_HELD` 靠 `_probe_external_holder` 掃 `/proc`；還原：kill 外部 minicom＋`device attach --selector COM1 --force` 等 READY |
-| `p1-ho-persist` ⚡ | RELEASED 跨 restart | `device release --selector COM1 ...`→`sudo -n systemctl restart serialwrap`→等 COM0 READY→驗 COM1 仍 `RELEASED`→`device attach --selector COM1` | restart 後 COM1 保持 `RELEASED`（不被搶回）、COM0 照常 READY；attach 後 COM1 回 READY | released map 自 `state.json` 還原；還原：`device attach --selector COM1 --force` |
+| `p1-ho-persist` ⚡ | RELEASED 跨 restart | `device release --selector COM1 ...`→`sudo -n systemctl restart serialwrap`→等 COM0 READY→驗 COM1 仍 `RELEASED`→`device attach --selector COM1` | MainPID 變更（沒換代表 daemon 沒重啟，RELEASED 還在不代表持久 → FAIL `systemd_restart_ineffective`）；restart 後 COM1 保持 `RELEASED`（不被搶回）、COM0 照常 READY；attach 後 COM1 回 READY | released map 自 `state.json` 還原；還原：`device attach --selector COM1 --force` |
 
 ### P1 usbipd 插拔（2 條，全 ⚡；busid 換線會變）
 
 | case id | 驗什麼 | 手動等效命令 | 判定 | 坑／還原 |
 |---|---|---|---|---|
 | `p1-hp-cycle` ⚡ | 同板拔插回原槽 | `usbipd list`（驗 COM1 busid 存在）→`usbipd detach -b <COM1 busid>`→輪詢 COM1 離開 READY→`usbipd attach -w -b <busid>` | ≤30s COM1 轉非 READY、COM0 不受擾；回插後 COM1 自動回原 COM READY、`device_by_id` 含 serial | busid 不在 `usbipd list`＝換線→**SKIP**（非 FAIL）；熱插沿用 DETACHED-rebind（同 by-id 回空槽 #100）；還原：缺席 busid 補 `attach`＋兩板等 READY |
-| `p1-hp-reorder` ⚡ | 反序插拔＋restart COM 不對調（#100） | `usbipd list`（驗兩板 busid）→`detach` 兩板→**反序** `attach`（COM1 busid 先）→兩板回原 COM→`sudo -n systemctl restart serialwrap` | 反序回插後兩板各回原 COM（by-id 認板、非列舉序）；restart 後 startup rank 下仍 COM0=AC01QZT0/COM1=AQ00OAQ7 | real_path 可能翻轉（記 evidence）、by-id 不變；還原：兩 busid 補 `attach`＋restart 後等兩板 READY |
+| `p1-hp-reorder` ⚡ | 反序插拔＋restart COM 不對調（#100） | `usbipd list`（驗兩板 busid）→`detach` 兩板→**反序** `attach`（COM1 busid 先）→兩板回原 COM→`sudo -n systemctl restart serialwrap` | detach 後兩板都在 30s 內離開 READY（否則 FAIL `hotunplug_not_detected`）；反序回插後兩板各回原 COM（by-id 認板、非列舉序）；MainPID 變更；restart 後 startup rank 下仍 COM0=AC01QZT0/COM1=AQ00OAQ7 | real_path 可能翻轉（記 evidence）、by-id 不變；還原：兩 busid 補 `attach`＋restart 後等兩板 READY |
 
 > **realhw 設定有 `endpoint` 鍵時的 USB 身分核對（Stage 3）**：`usbipd` 只認 BUSID，換線後同一個 BUSID 可能是別的裝置，所以動作前先核對。
 > - 板子設定要有 `serial`、`busid`、`device_by_id`。核對內容：`usbipd state` 的 JSON 中恰有一個裝置在該 BUSID、它的 `InstanceId` 最後一段就是該板的 serial（不分大小寫）、沒有別的裝置有相同 serial；detach 前另要求宣告的路徑在 `/dev/serial/by-id/` 下、檔名含 `_<serial>-if`、解析到字元裝置。命令失敗、不是 JSON、欄位缺漏都算不成立。
@@ -176,7 +181,7 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 
 ---
 
-## remote 族（tier=remote，7 條，全非破壞性；`--tier remote` 顯式指定）
+## remote 族（tier=remote，8 條，全非破壞性；`--tier remote` 顯式指定）
 
 驗 `serialwrap remote` 的部署後實機面。第一層 rm-topo 包裝 `tools/docker/remote_tunnel_test.sh`（容器封閉世界＋假 UART，驗工具鏈）；第二層 rm-live 對部署 daemon＋真板（容器只當 ssh 對端）。
 
@@ -185,12 +190,15 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 | rm-topo-direct | direct：-R expose＋-L connect＋close/prune 全流程 | `bash tools/docker/remote_tunnel_test.sh direct` |
 | rm-topo-nat-host | NAT→host relay＋攻擊者容器隔離 | `bash tools/docker/remote_tunnel_test.sh nat_host` |
 | rm-topo-dual-nat | 雙 NAT relay＋兩側繞行隔離 | `bash tools/docker/remote_tunnel_test.sh dual_nat` |
+| rm-topo-agent-pull | 方向反轉：agent 端 `-L` 拉 uart 的 `serialwrapd.sock`（無 `-R`、無 relay） | `bash tools/docker/remote_tunnel_test.sh agent_pull` |
 | rm-topo-gwports | GatewayPorts/--remote-socket fail-closed | `bash tools/docker/remote_tunnel_test.sh gwports` |
 | rm-live-e2e | host `-R` expose 至容器→容器內 `--endpoint tcp://127.0.0.1:7777` session list＋`cmd submit COM0 echo <marker>`→真板回 marker、WAL source=`agent:rhwremote`→close 後 registry/log 淨空、無孤兒 ssh、daemon pid 全程不變 | `serialwrap remote tester@<容器IP>:7777` 後於容器內操作 |
 | rm-live-orphan | `kill -9` 隧道 ssh→`remote status` prune 自癒→重開成功 | `kill -9 <ssh pid>; serialwrap remote status` |
 | rm-live-cycle | open/close ×5 registry 不累積、daemon 零觸碰 | 迴圈 `serialwrap remote ...` / `remote close all` |
 
 requires：rm-topo→docker；rm-live→docker＋two_boards＋remote_capability（缺項執行期 SKIP＝FailEnv）。容器前綴：rm-topo＝`sw-rt-*`、rm-live＝`rhwlive-*`，各自 teardown。
+
+**rm-topo 的 CLI 與 daemon 都是候選安裝包**：案例把候選掛進容器（`SERIALWRAP_CLI_BUNDLE_DIR=<候選>`、`SERIALWRAP_BUNDLE_DAEMON=1`；手動執行時自行設這兩個變數）。候選取設定檔鍵 `candidate_bundle`，沒設時取 `serialwrap_exe` 所屬的安裝。執行前核對候選的 daemon 是 Rust、執行檔與自己的 manifest 相符，不符 → FAIL `candidate_unusable`，不啟動容器；容器起來後、第一個拓樸斷言之前，再核對容器內執行中的 daemon 映像、版本、程式碼指紋與內容雜湊，不符 → FAIL，理由含「候選核對」。沒設 `SERIALWRAP_BUNDLE_DAEMON` 時，腳本照舊用映像內建的 daemon。
 
 報表 `report.md` / `report.json` 會帶 `分類`（category/reason_code）欄：case 內斷言失敗預設 `test`，明確外因為 `environment`，組態錯為 `configuration`，未捕捉例外留空分類對應 Inconclusive。
 
@@ -339,8 +347,8 @@ Stage 3 的 L3 adapter（`tools/stage3/suites/l3_realhw.py`）以 `python3 -m re
 | 輸入 | 說明 |
 |---|---|
 | `SW_STAGE3_RUN_CONTEXT` | 凍結 run-context 檔路徑。設了就在選案前以 `tools.stage3.candidate_context` 驗證七欄位，通過時 `meta.stage3_context` 記 `{"sha256","context"}`；不可讀或格式不符 → rc 2，不執行案例、不寫報告（訊息只含例外型別名） |
-| 設定檔鍵 `endpoint` | 本側 daemon 的 explicit endpoint（adapter 寫入 `m.endpoint`，並覆寫 `serialwrap_exe` 為本側 CLI）。有值時 realhw 本側 CLI 的每一筆呼叫都帶 `--endpoint`，且 3 個重啟案改用 `EndpointDaemon`（見 P1 重啟恢復一節的說明） |
-| `SERIALWRAP_CLI_BUNDLE_DIR` | adapter 設為本側 CLI 所在的版本根（`<dir>/bin/serialwrap`），讓 rm-topo 系列的容器掛載本側 bundle 的 CLI（擁有者 12-19 裁決 D8 (b)）。rm-live 的容器端仍使用容器內建的 `serialwrap`，屬已知缺口（SPEC-GAP） |
+| 設定檔鍵 `endpoint` | 本側 daemon 的 explicit endpoint（adapter 寫入 `m.endpoint`，並覆寫 `serialwrap_exe` 為本側 CLI）。有值時不呼叫 `sudo`／`systemctl`，minicom 也只連這個 socket； realhw 本側 CLI 的每一筆呼叫都帶 `--endpoint`，且 3 個重啟案改用 `EndpointDaemon`（見 P1 重啟恢復一節的說明） |
+| `SERIALWRAP_CLI_BUNDLE_DIR` | adapter 設為本側 CLI 所在的版本根（`<dir>/bin/serialwrap`），讓 rm-topo 系列的容器掛載本側 bundle 的 CLI（擁有者 12-19 裁決 D8 (b)）。由 realhw 執行 rm-topo 時，案例會以同一個候選安裝包覆寫這個值，並連同 daemon 一起換掉（見 remote 族一節）。rm-live 的容器端仍使用容器內建的 `serialwrap`，屬已知缺口（SPEC-GAP） |
 
 報告 `meta` 新增或改變的欄位：
 
@@ -371,6 +379,7 @@ realhw 的第二個前端；引擎與 case 完全同一套，選擇/分診/trace
 
 - 安裝（僅 editable；永不 release）：`cd ~/prj_arc/testpilot && uv pip install -e ~/prj_pri/serialwrap/reliability`
 - bench 事實正本：`reliability/serialwrap_reliability/testbed.yaml.example`（testpilot 每次 run 會把它覆蓋到 `configs/testbed.yaml`——改正本，勿改 staged 副本）；與 `realhw/config.json` 的等價性由 `tests/test_reliability_pluginfiles.py` 釘死。
+- 本機 testbed：環境變數 `SW_STAGE3_TESTBED` 指定的檔 → 同目錄的 `testbed.yaml`（不入版控）→ example，取第一個有的。`serialwrap_reliability` 區段讀 `serialwrap_exe`、`bench_lock_path`、`endpoint`、`candidate_bundle`、`reboot_cmd`。設了 `endpoint` 就只連那個 socket：不呼叫 `sudo`／`systemctl`、不探測 Windows 端，重啟改用該 socket 的 on-demand `daemon restart`；熱插拔案例另需各板的 `device_by_id`。
 - 常用命令：`testpilot list-plugins`／`testpilot list-cases serialwrap_reliability`／`testpilot run serialwrap_reliability --case p0-doctor`。
 - 分診契約：PASS→Pass；FAIL 依 `CaseResult.category` 落 FailTest/FailEnv/FailConfig；執行期 SKIP→FailEnv；未捕捉例外→Inconclusive。破壞性 case 預設不進 run，`--case` 顯式點名才執行。
 - 長跑：`lr-mixed` 於 discover 依 testbed `longrun.duration`/`snapshot_interval_s` 合成 N 個 checkpoint step；進度看 realhw 的 `snapshots.ndjson`，判決集中收尾。
