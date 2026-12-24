@@ -612,8 +612,9 @@ fn i326_u8_passthrough_profile_login_fsm_unchanged() {
 /// （行首，可先有時間戳）、login／boot_done 尾行、`名稱@名稱` 的 shell prompt——都要解除。另驗一行被切成多塊時以累積的
 /// 文字判斷（呼叫端傳入的是自上一行開頭起的文字）。
 ///
-/// 改壞 `bootloader_exit_evidence` 的任一分支即紅：kernel 行首錨點、(b)、(c) 的 `名稱@名稱`、命令回顯的排除（出貨 profile
-/// 下 bootloader 尾行的排除被命令回顯的排除涵蓋，單獨拿掉前者仍綠；兩者都拿掉即紅）。
+/// 改壞 `bootloader_exit_evidence` 的任一分支即紅：kernel 行首錨點、(b)、(c) 的 `名稱@名稱`、命令回顯的排除、bootloader
+/// 尾行的排除（單獨拿掉時由 op3 的半行 `=>` 列轉紅：沒有尾端空白，命令回顯的排除接不住），以及兩者排在 kernel 訊息判斷
+/// 之前的順序（移回之後即紅，V053-6705151-1 的五列）。
 #[test]
 fn i326_l3_exit_evidence_shipped_profiles() {
     use sw_core::quiet_gate::{bootloader_exit_evidence, BootloaderExit};

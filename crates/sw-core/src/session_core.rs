@@ -7921,6 +7921,11 @@ impl SessionCore {
             if self.capture_finalize_pending {
                 self.finalize_due_background_captures(received_at);
             }
+            // issue 326（BC-37 L4）：這塊單獨清理後是空的（例如 U-Boot 的退格回顯 `\x08 \x08`），視窗的尾行仍可能因此
+            // 變回 bootloader 尾行；同樣只在 ATTACHED 判斷。
+            if self.state == SessionState::Attached {
+                self.bootloader_lock_on_rx(now);
+            }
             return Vec::new();
         }
         let transition = self
@@ -11359,7 +11364,8 @@ impl SessionCore {
             self.bootloader_lock = None;
             self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
             self.reset_reprobe_progress();
-            return;
+            // 不提前返回：L4「含剛解除者」——同一塊 RX 處理完尾行若是 bootloader 尾行，下面立即再鎖定。解除判斷已先排除
+            // 這種尾行，這裡只在兩處讀到的視窗範圍不同時才會再鎖定。
         }
         if !self.shutdown_requested
             && self.stop.is_none()

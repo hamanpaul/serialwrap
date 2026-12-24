@@ -360,8 +360,11 @@ fn tail_matches(pattern: &SharedRegex, line: &str) -> bool {
 /// - (b) 尾行符合 `login_regex` 或 `boot_done`；
 /// - (c) 尾行符合 `prompt_regex` 且含 `名稱@名稱`。
 ///
-/// (b)(c) 要求尾行不是 bootloader 尾行（[`bootloader_tail`]），也不是 bootloader prompt 之後的命令回顯。banner、autoboot
-/// 倒數、prompt 重畫、命令回顯／輸出／進度，以及只以 `#`、`$`、`>` 結尾而沒有 `名稱@名稱` 的尾行都不是證據。
+/// 三者都先要求尾行不是 bootloader 尾行（[`bootloader_tail`]），也不是 bootloader prompt 之後的命令回顯：尾行如此表示
+/// 板子此刻仍在 bootloader，同一段文字裡較早的 kernel 訊息（U-Boot 的 `echo` 印出的、開到一半又重開機的）不採用——
+/// 等同 (a) 解除之後 L4 在同一塊 RX 內立即再鎖定，但 `last_error` 不在兩個值之間來回（L2）。命令回顯也排除，是因為
+/// 負載高時 human 的第一個按鍵可能已在視窗內（尾行 `=> n`），L4 的「bootloader 尾行」接不住。banner、autoboot 倒數、
+/// prompt 重畫、命令回顯／輸出／進度，以及只以 `#`、`$`、`>` 結尾而沒有 `名稱@名稱` 的尾行都不是證據。
 pub fn bootloader_exit_evidence(
     text: &str,
     patterns: &TemplatePatterns,
@@ -371,15 +374,15 @@ pub fn bootloader_exit_evidence(
         return None;
     }
     let cleaned = sw_proto::pycompat::clean_text(text);
+    let last = last_nonempty_line(&cleaned)?;
+    if bootloader_tail(text, bootloader).is_some() || bootloader_command_echo(last, bootloader) {
+        return None;
+    }
     if KERNEL_MESSAGE
         .as_ref()
         .is_some_and(|re| re.search(&cleaned).is_some())
     {
         return Some(BootloaderExit::KernelMessage);
-    }
-    let last = last_nonempty_line(&cleaned)?;
-    if bootloader_tail(text, bootloader).is_some() || bootloader_command_echo(last, bootloader) {
-        return None;
     }
     if tail_matches(&patterns.login, last) {
         return Some(BootloaderExit::LoginPrompt);

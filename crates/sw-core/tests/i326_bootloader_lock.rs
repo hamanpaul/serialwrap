@@ -867,7 +867,7 @@ fn i326_l4_presend_check_after_manual_probe_result() {
 /// 後在同一塊 RX 內立即再鎖定），`last_error` 不在兩個值之間來回；之後打到一半的命令零 TX。
 ///
 /// 改壞 `quiet_gate::bootloader_exit_evidence`（把「尾行是 bootloader 尾行就不算證據」移回 kernel 訊息判斷之後）即紅：
-/// 解除為 PROMPT_UNAVAILABLE，`nand erase.chip` 之後的自動重探送出 `\n`。
+/// 同一塊 RX 內先解除為 PROMPT_UNAVAILABLE、再由 L4 鎖回，`last_error` 來回一次（觀察者記到兩次變更）。
 #[test]
 fn i326_l4_single_chunk_kernel_message_then_bootloader_tail_stays_locked() {
     type Cell = (fn() -> Stuck, &'static [u8]);
@@ -997,7 +997,11 @@ fn i326_l3_kernel_message_then_prompt_with_keystroke_in_window_stays_locked() {
     };
     rx(&mut h, 9_001, b"\r\n=> ");
     let p = h.public();
-    assert_eq!(p["last_error"], PyValue::from(STUCK), "前置（L4 鎖定）：{p:?}");
+    assert_eq!(
+        p["last_error"],
+        PyValue::from(STUCK),
+        "前置（L4 鎖定）：{p:?}"
+    );
     // 兩塊先後進視窗，之後才依序交給 core。
     let first: &[u8] = b"echo Starting kernel\r\nStarting kernel\r\n=> ";
     let now = h.clock.mono_ns();
