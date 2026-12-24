@@ -336,7 +336,7 @@ decd40e-4 的格子（W6 外部 attach × 開啟中停住 × [改指] × 成功 
 |---|---|---|---|---|---|
 | actor | 3（預設） | 未修（23 個起點） | 42,371 節點 | 38.4 秒 | 21 類、159 條 |
 | actor | 3（預設） | 修正後（24 個起點） | 49,658 節點 | 43.2 秒 | 0 |
-| actor | 4（`SW_V053_CONV_DEPTH=4`） | 修正後（24 個起點） | 264,095 節點（第 4 層 214,437） | 315.9 秒 | 0 |
+| actor | 4（`SW_V053_CONV_DEPTH=4`） | 修正後（24 個起點） | 264,095 節點（第 4 層 214,437） | 304.3 秒 | 0 |
 | manager | 2（預設） | 未修（只有第一個乘積） | 551 格 | 216.0 秒 | 4 類、77 格 |
 | manager | 2（預設） | 修正後（兩個乘積） | 906 格 | 29.9 秒 | 0 |
 | manager | 3（`SW_V053_MGR_DEPTH=3`） | 修正後（兩個乘積） | 3,571 格 | 118.5 秒 | 0 |
@@ -381,3 +381,9 @@ manager 層：拿掉 `close_parked_for_bind` 的 token 比對會轉紅（Q7）�
 6. manager 的 clear 在 `DEVICE_REBOUND_REQUIRED` 時不再解析；被取消開埠的結算中改指寫 `DEVICE_REBOUND_REQUIRED`（Python `_detach_by_id` 對沒有 bridge 的 session 寫原因）。
 7. BC-34 H9：板子改歸宣告的 target 後，原動態 session 依 O4 寫 `DEVICE_REMOVED`（編排者核准改寫三支 `i420_h9_*` 的預期）。
 8. 改指後 handle 還在佔位退休的交接作業手上時，收斂為 `DETACHED`＋`DEVICE_REBOUND_REQUIRED`，不自動開新路徑（與 W6 外部 attach 途中改指相同）。parked handle 改指則照 DR-2(a) 以新路徑接回。規則沒有逐字區分這兩種情況，窮舉兩種結果都接受。
+9. 兩支窮舉的判定約定（規則沒有逐字寫明）：
+   - 被拒絕的 clear、`session.attach`、`device.attach`（`ok:false`）與因另一個停止待決而被拒絕的 release 不是已生效的操作，不產生 Q5 的義務，也不解除 Q6 的保護。
+   - Q5 的「恰好一次」指事件之後才發出的開埠；其中失敗的可以再補一次（issue 300 的重試、`Direct` 重開）。
+   - 仍持有 bridge 時（例如只有裝置清單判定消失又出現）不需要重開。
+   - 改指之後使用者明確要求連線（clear、attach、recover、bind 被受理）或裝置再次插回，Q6 的保護結束。
+10. BC-45 讓「斷線後馬上插回」不再停在 `DETACHED`，`i264_half_line.rs` 的 `i264_old_epoch_key_report_does_not_close_new_gate` 與 `i264_old_epoch_enter_report_does_not_open_human_line` 原本以那個停留為中間步驟，改為等自動重連後的 `READY`。「舊 writer 回報前不得開新連線」「舊連線只關閉一次」「只開一條新連線」三項斷言保留。
