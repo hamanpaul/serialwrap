@@ -1,7 +1,7 @@
 # 發布執行檔的連結選項（v053 裁決「執行檔瘦身」R7）：ICF（折疊相同的程式碼）與 RELR（壓縮的相對重定位）。
 #
 # - 只給 Linux 目標：Windows（x86_64-pc-windows-gnu）不吃這兩個旗標。
-# - 連結器是 lld：rustc 1.96 在 x86_64 Linux 預設用隨工具鏈附的 `rust-lld`，本機與 hosted runner 相同，不依賴系統的 `ld`。
+# - 連結器是 lld：rustc 1.96 在 x86_64 Linux 預設用隨工具鏈附的 `rust-lld`，本機與雲端 CI 主機相同，不依賴系統的 `ld`。
 # - `--icf=all` 而非 `--icf=safe`：rustc 不輸出 `.llvm_addrsig`，`safe` 一個都折疊不了（實測大小與不開相同）。
 #   程式碼沒有以函式位址判斷身分的地方（`Arc::ptr_eq`／`ptr::eq` 比的是堆積物件；函式指標只存放與呼叫，不比較）。
 # - RELR 需要 glibc 2.36 以上的動態載入器；安裝包本來就要求 glibc 2.39 以上（`install.sh` 的 `MIN_GLIBC`），
