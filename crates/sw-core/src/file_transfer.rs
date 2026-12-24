@@ -17,7 +17,7 @@ use rx_match as m;
 use sw_proto::pycompat::{a2b_base64_lenient, PyOsError};
 use sw_proto::pyjson::{PyDict, PyValue};
 use sw_proto::pypath::{basename, PathFlavor};
-use sw_proto::pyre::{compile, PyFlags, PyRegex};
+use sw_proto::pyre::{PyRegex, SharedRegex};
 use templates as t;
 
 /// echo-ACK 節流結果。
@@ -135,7 +135,8 @@ pub struct PushParams {
     pub remote_path: String,
     pub chunk_size: i128,
     pub timeout: Duration,
-    pub prompt_regex: String,
+    /// profile 的 prompt（計畫 C2：與 template 共用同一份編譯結果）。
+    pub prompt_regex: SharedRegex,
     pub source: String,
     pub ack_mode: String,
     pub echo_slice_size: usize,
@@ -148,7 +149,8 @@ pub struct PullParams {
     pub remote_path: String,
     pub local_path: Option<String>,
     pub timeout: Duration,
-    pub prompt_regex: String,
+    /// profile 的 prompt（計畫 C2：與 template 共用同一份編譯結果）。
+    pub prompt_regex: SharedRegex,
     pub source: String,
     pub max_console_line_chars: Option<i128>,
     pub path_flavor: PathFlavor,
@@ -213,26 +215,21 @@ impl Tag<'_> {
     }
 }
 
-fn compile_prompt(pattern: &str) -> Res<PyRegex> {
-    compile(pattern, PyFlags(0)).map_err(|e| TransferAbort::BadPromptRegex(format!("{e:?}")))
-}
-
 /// 一次「送出、等 prompt、回 RX 文字」。逾時回 `Ok(None)`。
 struct Session<'a> {
     port: &'a mut dyn TransferPort,
     tag: Tag<'a>,
     source: &'a str,
     timeout: Duration,
-    prompt_regex: &'a str,
-    re: Option<PyRegex>,
+    prompt_regex: &'a SharedRegex,
 }
 
-impl Session<'_> {
-    fn re(&mut self) -> Res<&PyRegex> {
-        if self.re.is_none() {
-            self.re = Some(compile_prompt(self.prompt_regex)?);
+impl<'a> Session<'a> {
+    fn re(&self) -> Res<&'a PyRegex> {
+        match self.prompt_regex.compiled() {
+            Ok(re) => Ok(re),
+            Err(e) => Err(TransferAbort::BadPromptRegex(format!("{e:?}"))),
         }
-        Ok(self.re.as_ref().unwrap())
     }
 
     fn send(&mut self, cmd: &str, cmd_id: &str, chunks: Option<(usize, usize)>) -> Res<()> {
@@ -241,10 +238,8 @@ impl Session<'_> {
 
     fn wait(&mut self, from: u64, chunks: Option<(usize, usize)>) -> Res<bool> {
         let timeout = self.timeout;
-        self.re()?;
-        let re = self.re.take().unwrap();
-        let r = self.port.wait_for_regex_from(&re, from, timeout);
-        self.re = Some(re);
+        let re = self.re()?;
+        let r = self.port.wait_for_regex_from(re, from, timeout);
         r.map_err(|e| self.tag.with(e, chunks))
     }
 
@@ -374,7 +369,6 @@ pub fn push_file(
         source: &p.source,
         timeout: p.timeout,
         prompt_regex: &p.prompt_regex,
-        re: None,
     };
 
     let decoder = match sess.probe(true, &prefix)? {
@@ -483,12 +477,10 @@ fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>>
     let mut acc = String::new();
     let mut offset = pre;
     let mut remaining = sess.timeout;
-    sess.re()?;
+    let re = sess.re()?;
     loop {
         let slice = remaining.min(PULL_POLL_SLICE);
-        let re = sess.re.take().unwrap();
-        let hit = sess.port.wait_for_regex_from(&re, offset, slice);
-        sess.re = Some(re);
+        let hit = sess.port.wait_for_regex_from(re, offset, slice);
         let hit = hit.map_err(|e| sess.tag.with(e, None))?;
         let text = sess.port.rx_text_from(offset);
         if hit {
@@ -546,7 +538,6 @@ pub fn pull_file(
         source: &p.source,
         timeout: p.timeout,
         prompt_regex: &p.prompt_regex,
-        re: None,
     };
 
     let encoder = match sess.probe(false, &prefix)? {
