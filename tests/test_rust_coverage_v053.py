@@ -1706,6 +1706,11 @@ CONTRADICTIONS = {
     "failed_binaries_listed_but_run_ok": lambda d: _edit_meta(d, failed_binaries=["sw-pal::serial"]),
     "empty_profraw_but_run_ok": lambda d: _edit_meta(d, profraw={"good": 1, "empty": 2, "stray": 0}),
     "export_warning_but_run_ok": lambda d: _edit_meta(d, problems=["llvm-cov export 有警告（見 logs/export.log）"]),
+    "merge_failure_reported_but_run_ok": lambda d: _edit_meta(d, problems=["llvm-profdata merge 失敗（rc=1）：壞檔"]),
+    "selfcheck_failure_reported_but_run_ok": lambda d: _edit_meta(d, problems=["自檢失敗：子行程計數遺失"]),
+    "no_counters_reported_but_run_ok": lambda d: _edit_meta(d, problems=["沒有任何可用的計數檔"]),
+    "no_good_profraw_but_run_ok": lambda d: _edit_meta(d, profraw={"good": 0, "empty": 0, "stray": 0}),
+    "damaged_lcov_lines_but_run_ok": lambda d: _edit_meta(d, lcov={"files": 1, "lines": 1, "bad_lines": 3}),
     # 型別損壞：不論 run_ok 真假都是證據問題（不得拋例外，也不得當成「未量」）
     "failed_binaries_not_a_list_run_ok_true": lambda d: _edit_meta(d, failed_binaries=123),
     "failed_binaries_not_a_list_run_ok_false": lambda d: _edit_meta(d, run_ok=False, failed_binaries=123),
@@ -1727,6 +1732,22 @@ def test_k7_allow_missing_windows_rejects_contradictory_or_malformed_manifests(t
     code2, out2 = _run(_judge_args(tmp_path, [linux, windows]), capsys)
     assert code2 == 3, out2
     assert "判定：達標" not in out2, out2
+
+
+def test_k7_a_stray_counter_report_alone_is_not_a_contradiction(tmp_path, capsys):
+    """量測端只有「計數檔未歸位（已併入）」這一種訊息能與 run_ok 為真並存；以量測端實際產生的訊息驗證。"""
+    linux, windows, th = _linux_and_windows(tmp_path)
+    pool, elsewhere = tmp_path / "pool", tmp_path / "elsewhere"
+    pool.mkdir()
+    elsewhere.mkdir()
+    (pool / "a.profraw").write_bytes(b"x")
+    (elsewhere / "default_1_0.profraw").write_bytes(b"x")
+    report = _sub("runner").collect_profraw(pool, [elsewhere])
+    assert len(report.problems) == 1, report.problems
+    for d in (linux, windows):
+        _edit_meta(d, problems=report.problems, profraw={"good": 2, "empty": 0, "stray": 1}, lcov={"bad_lines": 0})
+    code, out = _run(_judge_args(tmp_path, [linux, windows]), capsys)
+    assert code == 0, out
 
 
 @pytest.mark.parametrize("kind", ["does_not_exist", "is_a_file"])
@@ -1940,7 +1961,7 @@ def test_k1_statement_with_method_chain_or_struct_literal_is_still_excluded_to_i
 
 @pytest.mark.parametrize(
     "following",
-    ["b > 0,", "b > -1,", "b > (0),", "c,"],
+    ["b > 0,", "b > -1,", "b > (0),", "c,", "c >> 1,", "c > ::core::i32::MAX,", "c > { 1 },"],
 )
 def test_k1_less_than_after_an_upper_case_name_is_a_comparison_not_a_generic(tmp_path, following):
     text = f"""pub fn g(b: u32, c: bool) {{
@@ -1954,6 +1975,37 @@ def test_k1_less_than_after_an_upper_case_name_is_a_comparison_not_a_generic(tmp
     scan, rel = _scan_one_file(tmp_path, text)
     assert scan.exclusion(rel, _ln(text, "MAX < b,"))
     assert scan.exclusion(rel, _ln(text, following)) is None, text
+
+
+@pytest.mark.parametrize("condition", ["unsafe { probe() } == 0", "unsafe { probe() } && x"])
+def test_k1_unsafe_block_inside_a_condition_does_not_end_the_if(tmp_path, condition):
+    """條件式裡的 `unsafe { … }` 不是 `if` 的本體：整個 `if` 仍要一起扣除。"""
+    text = f"""fn f(x: bool) {{
+    #[cfg(feature = "test-fakes")]
+    if {condition} {{
+        hook();
+    }}
+    product();
+}}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    assert scan.exclusion(rel, _ln(text, "hook();")), text
+    assert scan.exclusion(rel, _ln(text, "product();")) is None
+
+
+def test_k1_unsafe_match_arm_body_does_not_swallow_the_next_arm(tmp_path):
+    text = """pub fn f(v: i32) -> i32 {
+    match v {
+        #[cfg(feature = "test-fakes")]
+        1 => unsafe { hook() }
+        -1 => 2,
+        _ => 3,
+    }
+}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    assert scan.exclusion(rel, _ln(text, "1 => unsafe"))
+    assert scan.exclusion(rel, _ln(text, "-1 => 2,")) is None
 
 
 def test_k1_generic_field_types_are_still_excluded_whole(tmp_path):

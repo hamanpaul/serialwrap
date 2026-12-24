@@ -8,6 +8,8 @@ from .rustsrc import DEFAULT_CRATES
 
 # 量測端把 llvm-cov 匯出警告記進 meta.problems 的開頭字串；判定端據此核對 run_ok 是否自相矛盾
 EXPORT_WARNING_PREFIX = "llvm-cov export 有警告"
+# 量測端唯一能與 run_ok 為真並存的 problems 訊息（前面接檔案數）：計數檔未落在計數池但已併入合併
+STRAY_PROBLEM_MARK = "個計數檔沒有落在計數池"
 
 _DA = re.compile(r"(\d+),(\d+)(?:,[^,]*)?")
 # 不影響行覆蓋、但屬合法 lcov 的欄位；其餘認不得的列一律算損壞

@@ -29,7 +29,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .lcovfile import EXPORT_WARNING_PREFIX, normalize_path, parse_lcov
+from .lcovfile import EXPORT_WARNING_PREFIX, STRAY_PROBLEM_MARK, normalize_path, parse_lcov
 from .rustsrc import DEFAULT_CRATES
 
 SELFCHECK_RS = r"""use std::process::Command;
@@ -179,7 +179,7 @@ def collect_profraw(pool: Path, stray_roots: list[Path] | None = None) -> PoolRe
         problems.append(f"{len(empty)} 個空的計數檔：{', '.join(p.name for p in empty[:5])}")
     if stray:
         problems.append(
-            f"{len(stray)} 個計數檔沒有落在計數池（測試清空了子行程環境？已併入合併）：{', '.join(str(p) for p in stray[:5])}"
+            f"{len(stray)} {STRAY_PROBLEM_MARK}（測試清空了子行程環境？已併入合併）：{', '.join(str(p) for p in stray[:5])}"
         )
     return PoolReport(good, empty, stray, problems)
 

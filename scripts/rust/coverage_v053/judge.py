@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import exemptions as ex
-from .lcovfile import EXPORT_WARNING_PREFIX, parse_lcov
+from .lcovfile import STRAY_PROBLEM_MARK, parse_lcov
 from .rustsrc import DEFAULT_CRATES, TreeScan, scan_tree
 
 REQUIRED_PLATFORMS = ("linux", "windows")
@@ -171,18 +172,28 @@ def _unmeasured_reason(path: Path) -> tuple[str | None, str | None]:
 
 
 def _success_contradictions(meta: dict) -> list[str]:
-    """run_ok 為真時，manifest 不得同時記著量測端會使它為假的事（自檢另行檢查）。"""
+    """run_ok 為真時，manifest 不得同時記著量測端會使它為假的事（自檢另行檢查）。
+
+    量測端（runner）的 run_ok 要求：無失敗項目、合併與匯出成功、無空計數檔、無匯出警告；這些情況各會寫一條
+    problems，唯一能與成功並存的訊息是「計數檔未歸位」。
+    """
     out: list[str] = []
     if meta["failed_binaries"]:
         out.append(f"列有失敗項目（{', '.join(map(str, meta['failed_binaries']))}）")
     profraw = meta.get("profraw")
-    if profraw is not None and not (isinstance(profraw, dict) and profraw.get("empty") == 0):
-        out.append("profraw.empty 不為 0（有空的計數檔）")
+    if profraw is not None:
+        good = profraw.get("good") if isinstance(profraw, dict) else None
+        if not (isinstance(good, int) and good > 0 and profraw.get("empty") == 0):
+            out.append("profraw 顯示沒有可用的計數檔或有空的計數檔")
+    lcov = meta.get("lcov")
+    if lcov is not None and not (isinstance(lcov, dict) and lcov.get("bad_lines") == 0):
+        out.append("lcov.bad_lines 不為 0")
     problems = meta.get("problems", [])
     if not isinstance(problems, list):
         out.append("problems 欄位型別不對")
-    elif any(str(x).startswith(EXPORT_WARNING_PREFIX) for x in problems):
-        out.append(EXPORT_WARNING_PREFIX)
+    else:
+        allowed = re.compile(rf"\d+ {STRAY_PROBLEM_MARK}")
+        out.extend(f"記有問題：{x}" for x in problems if not allowed.match(str(x)))
     return out
 
 
