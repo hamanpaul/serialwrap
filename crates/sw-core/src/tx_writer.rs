@@ -1752,6 +1752,9 @@ impl TxWriter {
                     Err(_) => break,
                 },
             };
+            // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出 job 之後、寫入之前。
+            #[cfg(feature = "test-fakes")]
+            sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Tx);
             if matches!(job.aggregate, Some(AggregateOp::Finish(_))) {
                 self.finish_aggregate(job, &mut ledger);
                 self.publish_gauge(&ledger);
@@ -2100,6 +2103,9 @@ impl TxWriter {
             if is_trusted_human_tx(job.permit.class) {
                 self.rx.human_tx_report_hook_for_test();
             }
+            // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：寫完之後、送 report 之前。
+            #[cfg(feature = "test-fakes")]
+            sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Tx);
             if job.reply.send(report).is_err() {
                 op_ledger.reply_lost = true;
             }

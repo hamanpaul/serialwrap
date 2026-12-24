@@ -651,6 +651,9 @@ pub fn try_spawn_actor_with_reaper(
 
                 if let Some(index) = timers.iter().position(|(at, _)| *at <= now) {
                     let (_due, event) = timers.remove(index);
+                    // 測試決定性（二）步驟 1：延遲注入點（test-fakes；未設定 `SERIALWRAP_TEST_SETTLE_DELAY_MS` 時為空操作）。
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                     #[cfg(feature = "test-fakes")]
                     thread_probe.before_other(
                         timer_label(&event),
@@ -677,6 +680,8 @@ pub fn try_spawn_actor_with_reaper(
                     continue;
                 }
                 if now >= next_tick {
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                     #[cfg(feature = "test-fakes")]
                     let tick_due = next_tick;
                     while next_tick <= now {
@@ -785,6 +790,8 @@ pub fn try_spawn_actor_with_reaper(
                     }
                     thread_probe.pause_before_dispatch(label);
                 }
+                #[cfg(feature = "test-fakes")]
+                sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                 let data_mark = match &item {
                     MailboxItem::Data(DataEvent::UartRxChunk { epoch, rx_seq, .. }) => {
                         Some((*epoch, *rx_seq))

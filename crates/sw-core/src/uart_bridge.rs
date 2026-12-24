@@ -7269,6 +7269,9 @@ fn spawn_reader_inner(
                     }
                     Ok(ReadOutcome::Data(count)) => {
                         let raw = &buf[..count.min(buf.len())];
+                        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）。
+                        #[cfg(feature = "test-fakes")]
+                        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Reader);
                         let should_stop = publisher.publish_raw_rx(raw);
                         drop(read_in_flight);
                         if should_stop {
@@ -7406,6 +7409,9 @@ fn drain_reader_requests(
                 }
                 Ok(ReadOutcome::Data(count)) => {
                     let raw = &buf[..count.min(buf.len())];
+                    // 測試決定性（二）步驟 1：延遲注入點（test-fakes）。
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Reader);
                     let should_stop = publisher.publish_raw_rx(raw);
                     drop(read_in_flight);
                     if should_stop {

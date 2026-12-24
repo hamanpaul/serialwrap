@@ -291,6 +291,9 @@ impl Shared {
             if self.stop.load(Ordering::Acquire) {
                 return;
             }
+            // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一行之後、比對之前。
+            #[cfg(feature = "test-fakes")]
+            sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Matcher);
             if catch_unwind(AssertUnwindSafe(|| self.evaluate(&item))).is_err() {
                 self.ctx.warn(&format!(
                     "event matcher 求值失敗，丟棄此 item（selector={}）",

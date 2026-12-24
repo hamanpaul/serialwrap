@@ -666,6 +666,9 @@ impl Hub {
     }
 
     fn process_cmd(&mut self, cmd: HubCmd) {
+        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
+        #[cfg(feature = "test-fakes")]
+        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);
         match cmd {
             HubCmd::AdoptPty {
                 client_id,
@@ -945,6 +948,9 @@ impl Hub {
     }
 
     fn fanout(&mut self, chunk: &[u8]) {
+        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
+        #[cfg(feature = "test-fakes")]
+        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         let mut escaped: Option<Vec<u8>> = None;
         for id in ids {
@@ -1001,6 +1007,9 @@ impl Hub {
     }
 
     fn process_mux_event(&mut self, ev: MuxEvent, epoch_snapshot: u64) {
+        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
+        #[cfg(feature = "test-fakes")]
+        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);
         match ev {
             MuxEvent::Woken => {}
             MuxEvent::Acceptable(id) if Some(id) == self.listener => self.accept(id),
