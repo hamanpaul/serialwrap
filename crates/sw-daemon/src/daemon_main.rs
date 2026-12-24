@@ -1191,9 +1191,9 @@ fn install_daemon_log(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform) -> 
     sink
 }
 
-/// sw-pal 警告行的出口（stderr 內容不變，另寫記錄檔）。
-fn pal_warn_line(line: &str) {
-    daemon_log::line(Level::Warning, line);
+/// sw-pal 警告行的出口（stderr 內容不變，記錄檔寫 `file_line`）。
+fn pal_warn_line(line: &str, file_line: &str) {
+    daemon_log::line_with_file_text(Level::Warning, line, file_line);
 }
 
 fn run_guarded(argv: Vec<String>, platform: Platform, hooks: Hooks) -> i32 {

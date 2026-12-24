@@ -77,6 +77,22 @@ fn l2_windows_v_daemon_start_passes_info() {
     );
 }
 
+#[test]
+fn l2_v_on_other_command_autostart_does_not_pass_level() {
+    // 其他命令的 -v 只影響 CLI：`-v session list` 觸發 on-demand 自動啟動時，啟動的 daemon 不帶等級。
+    const SESSION_LIST_OK: &str = r#"{"ok":true,"sessions":[]}"#;
+    let t = TestEnv::windows()
+        .with_rpc_refused_then_ok(TestEnv::win_endpoint(), "session.list", SESSION_LIST_OK)
+        .with_manifest_launcher()
+        .with_process()
+        .with_rpc_after_spawn(TestEnv::win_endpoint(), &["health.ping", "health.status"]);
+    let (rc, out, err) = t.run(&["-v", "session", "list"]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(err.contains("已自動啟動"), "須經 on-demand 自動啟動：{err}");
+    assert_eq!(t.process().spawn_count(), 1);
+    assert_eq!(first_spawn_env(&t, "SERIALWRAP_LOG_LEVEL"), None);
+}
+
 // ---------------------------------------------------------------------------
 // L8：連線失敗時顯示 endpoint、來源與 errno
 // ---------------------------------------------------------------------------
