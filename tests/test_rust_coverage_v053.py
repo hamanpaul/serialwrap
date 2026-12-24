@@ -129,6 +129,9 @@ def _platform(
         "run_ok": run_ok,
         "failed_binaries": failed or [],
         "sources": sources,
+        "selfcheck": {"ok": True, "message": "假自檢通過"},
+        # 量測時 coverage map 的檔案清單與行數（runner 由 llvm-cov 匯出寫入）
+        "coverage_map": {rel: len(lines) for rel, lines in per_file.items()},
     }
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     return out
@@ -1369,3 +1372,402 @@ def test_k7_workflow_does_not_use_pull_request_target_or_secrets():
     assert "secrets." not in text
     wf = _workflow()
     assert wf["permissions"] == {"contents": "read"}
+
+
+# --------------------------------------------------------------------------------------
+# 審查回歸：共行扣除、lcov 完整性、逐平台缺檔、子行程自檢
+# --------------------------------------------------------------------------------------
+def _gate_argv(root: Path, inputs: list[Path], thresholds: Path, *extra: str) -> list[str]:
+    argv = ["gate", "--root", str(root), "--crate", C1, "--crate", C2, "--thresholds", str(thresholds)]
+    for d in inputs:
+        argv += ["--input", str(d)]
+    return argv + list(extra)
+
+
+def _edit_meta(platform_dir: Path, **changes) -> None:
+    path = platform_dir / "meta.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    for key, value in changes.items():
+        if value is None:
+            meta.pop(key, None)
+        else:
+            meta[key] = value
+    path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+
+def _edit_lcov(platform_dir: Path, old: str, new: str, count: int = 1) -> None:
+    path = platform_dir / "lcov.info"
+    text = path.read_text(encoding="utf-8")
+    assert old in text, old
+    path.write_text(text.replace(old, new, count), encoding="utf-8")
+
+
+SHARED_LIB = """pub fn f(x: bool) -> i32 {
+    if x {
+        #[cfg(any(test, feature = "test-fakes"))] { let _fake = 1; } return 42;
+    }
+    0
+}
+"""
+
+
+def test_k1_test_hook_sharing_a_line_with_product_code_keeps_the_line(tmp_path, capsys):
+    """同一行在扣除區段之後還有產品敘述：整行保留在分母，未覆蓋就是未覆蓋（不得判 100%）。"""
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", SHARED_LIB)
+    _write(tmp_path, f"crates/{C2}/src/lib.rs", CORE_RS)
+    lcov = {
+        f"crates/{C1}/src/lib.rs": {1: 1, 2: 1, 3: 0, 5: 1},
+        f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1},
+    }
+    inputs = _both_platforms(tmp_path, tmp_path, lcov)
+    scan = _sub("rustsrc").scan_tree(tmp_path, crates=CRATES)
+    assert scan.exclusion(f"crates/{C1}/src/lib.rs", 3) is None
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 1, out
+    assert "達標" not in out
+    assert re.search(r"未扣豁免：覆蓋 7/8", out), out
+
+
+def test_k1_product_code_before_or_after_a_region_on_the_same_line_is_not_excluded(tmp_path):
+    rustsrc = _sub("rustsrc")
+    text = """pub fn g(x: bool) -> u32 {
+    let before = 1; #[cfg(feature = "test-fakes")] hook();
+    #[cfg(feature = "test-fakes")]
+    if x {
+        probe();
+    } let after = 2;
+    before + after
+}
+"""
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", text)
+    scan = rustsrc.scan_tree(tmp_path, crates=(C1,))
+    rel = f"crates/{C1}/src/lib.rs"
+    assert not scan.errors, scan.errors
+    assert scan.exclusion(rel, _ln(text, "let before = 1;")) is None
+    assert scan.exclusion(rel, _ln(text, "} let after = 2;")) is None
+    assert scan.exclusion(rel, _ln(text, "probe();"))
+    assert scan.exclusion(rel, _ln(text, "if x {"))
+
+
+def test_k1_two_test_regions_on_one_line_are_still_excluded(tmp_path):
+    """整行的 token 都落在某個扣除區段內（聯集）才扣除；兩個相鄰掛鉤互相不算產品碼。"""
+    rustsrc = _sub("rustsrc")
+    text = """pub fn k() {
+    #[cfg(feature = "test-fakes")] a(); #[cfg(test)] b();
+    c();
+}
+"""
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", text)
+    scan = rustsrc.scan_tree(tmp_path, crates=(C1,))
+    rel = f"crates/{C1}/src/lib.rs"
+    assert scan.exclusion(rel, _ln(text, "a();"))
+    assert scan.exclusion(rel, _ln(text, "c();")) is None
+
+
+LIB_LCOV_MUTATIONS = {
+    "count_not_a_number": ("DA:3,1", "DA:3,broken"),
+    "negative_count": ("DA:3,1", "DA:3,-1"),
+    "line_zero": ("DA:3,1", "DA:0,1"),
+    "truncated_da": ("DA:3,1", "DA:3"),
+    "unknown_directive": ("DA:3,1", "DX:3,1"),
+    "missing_first_end_of_record": ("end_of_record\n", ""),
+    "da_outside_record": ("SF:", "DA:1,1\nSF:"),
+    "end_of_record_outside_record": ("SF:", "end_of_record\nSF:"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(LIB_LCOV_MUTATIONS))
+def test_k2_damaged_lcov_is_insufficient_not_silently_cleaned(tmp_path, capsys, name):
+    """解析不了的列、結構不完整的記錄一律證據不足；不得丟掉那一列後照算百分比。"""
+    full = _basic_tree(tmp_path)
+    inputs = _both_platforms(tmp_path, tmp_path, full)
+    for d in inputs:
+        _edit_lcov(d, *LIB_LCOV_MUTATIONS[name])
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert "lcov.info 損壞" in out, out
+    assert "達標" not in out
+
+
+def test_k2_lcov_truncated_inside_the_last_record_is_insufficient(tmp_path, capsys):
+    full = _basic_tree(tmp_path)
+    inputs = _both_platforms(tmp_path, tmp_path, full)
+    path = inputs[0] / "lcov.info"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text[: text.rindex("end_of_record")], encoding="utf-8")
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert "lcov.info 損壞" in out, out
+
+
+def test_k2_llvm_cov_record_keywords_are_accepted():
+    lcovfile = _sub("lcovfile")
+    text = (
+        f"SF:/r/crates/{C1}/src/lib.rs\nFN:1,f\nFNDA:2,f\nFNF:1\nFNH:1\nDA:1,2\nDA:2,0,abcDEF+/\n"
+        "BRDA:1,0,0,-\nBRF:1\nBRH:0\nLF:2\nLH:1\nend_of_record\n"
+    )
+    data, stats = lcovfile.parse_lcov(text, CRATES)
+    assert stats["bad_lines"] == 0, stats
+    assert data == {f"crates/{C1}/src/lib.rs": {1: 2, 2: 0}}
+
+
+def test_k2_damaged_linux_lcov_blocks_the_gate_even_with_allow_missing_windows(tmp_path, capsys):
+    full = _basic_tree(tmp_path)
+    linux = _platform(tmp_path / "in-linux", tmp_path, "linux", full)
+    _edit_lcov(linux, "DA:3,1", "DA:3,broken")
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})
+    code, out = _run(_gate_argv(tmp_path, [linux], th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert "lcov.info 損壞" in out
+
+
+def test_k2_empty_linux_data_cannot_pass_the_ratchet(tmp_path, capsys):
+    """有效 manifest（run_ok＝真）＋空 lcov＋門檻 0：分母 0 是沒有證據，不是「淨未覆蓋 0」。"""
+    _basic_tree(tmp_path)
+    linux = _platform(tmp_path / "in-linux", tmp_path, "linux", {})
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})
+    code, out = _run(_gate_argv(tmp_path, [linux], th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert "沒有任何產品碼行" in out, out
+    assert "棘輪）：通過" not in out
+
+
+def test_k2_file_missing_from_the_only_present_platform_is_insufficient(tmp_path, capsys):
+    """缺另一平台不得停用缺檔檢查：Linux 會編譯的產品檔沒有出現在 Linux lcov，就是少量一個 object。"""
+    full = _basic_tree(tmp_path)
+    del full[f"crates/{C1}/src/work.rs"]
+    linux = _platform(tmp_path / "in-linux", tmp_path, "linux", full)
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})
+    code, out = _run(_gate_argv(tmp_path, [linux], th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert f"crates/{C1}/src/work.rs" in out
+    assert "未出現在 linux 的 lcov" in out, out
+
+
+def test_k2_file_missing_from_one_of_two_platforms_is_insufficient(tmp_path, capsys):
+    full = _basic_tree(tmp_path)
+    windows = {k: v for k, v in full.items() if not k.endswith("work.rs")}
+    inputs = _both_platforms(tmp_path, tmp_path, full, windows)
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert "未出現在 windows 的 lcov" in out, out
+
+
+def test_k2_record_without_any_da_line_does_not_count_as_present(tmp_path, capsys):
+    full = _basic_tree(tmp_path)
+    full[f"crates/{C1}/src/work.rs"] = {}
+    inputs = _both_platforms(tmp_path, tmp_path, full)
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert f"crates/{C1}/src/work.rs" in out
+
+
+def test_k2_lcov_differing_from_the_measured_coverage_map_list_is_insufficient(tmp_path, capsys):
+    """lcov 被截掉一個 DA 列（檔案仍在、語法仍合法）：與量測時記下的 coverage map 清單對不上。"""
+    full = _basic_tree(tmp_path)
+    inputs = _both_platforms(tmp_path, tmp_path, full)
+    for d in inputs:
+        _edit_lcov(d, "DA:5,1\n", "")
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert "coverage map 清單" in out, out
+
+
+def test_k2_manifest_without_coverage_map_list_is_insufficient(tmp_path, capsys):
+    full = _basic_tree(tmp_path)
+    inputs = _both_platforms(tmp_path, tmp_path, full)
+    for d in inputs:
+        _edit_meta(d, coverage_map=None)
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert "coverage_map" in out, out
+
+
+def _platform_gated_tree(root: Path) -> tuple[dict, dict]:
+    """平台限定的模組、內層模組、檔頭屬性與單一函式；各平台 lcov 只含自己會編譯的部分。"""
+    _write(
+        root,
+        f"crates/{C1}/src/lib.rs",
+        "#[cfg(unix)]\npub mod nix;\n#[cfg(windows)]\npub mod win;\n#[cfg(windows)]\npub mod outer {\n    pub mod inner;\n}\n"
+        "pub mod gated;\n#[cfg(not(target_os = \"linux\"))]\npub mod nonlinux;\npub fn shared() {}\n",
+    )
+    body = "pub fn f() {\n    let _ = 1;\n}\n"
+    _write(root, f"crates/{C1}/src/nix.rs", body)
+    _write(root, f"crates/{C1}/src/win.rs", body)
+    _write(root, f"crates/{C1}/src/outer/inner.rs", body)
+    _write(root, f"crates/{C1}/src/gated.rs", "#![cfg(windows)]\n" + body)
+    _write(root, f"crates/{C1}/src/nonlinux.rs", "#[cfg(windows)]\npub fn only_windows() {}\n")
+    _write(root, f"crates/{C2}/src/lib.rs", CORE_RS)
+    lib = {12: 1}
+    core = {f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1}}
+    three = {1: 1, 2: 1, 3: 1}
+    linux = {f"crates/{C1}/src/lib.rs": lib, f"crates/{C1}/src/nix.rs": three, **core}
+    windows = {
+        f"crates/{C1}/src/lib.rs": lib,
+        f"crates/{C1}/src/win.rs": three,
+        f"crates/{C1}/src/outer/inner.rs": three,
+        f"crates/{C1}/src/gated.rs": {2: 1, 3: 1, 4: 1},
+        f"crates/{C1}/src/nonlinux.rs": {2: 1},
+        **core,
+    }
+    return linux, windows
+
+
+def test_k2_platform_gated_files_are_not_required_from_the_other_platform(tmp_path, capsys):
+    linux, windows = _platform_gated_tree(tmp_path)
+    inputs = _both_platforms(tmp_path, tmp_path, linux, windows)
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 0, out
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})
+    code2, out2 = _run(_gate_argv(tmp_path, [inputs[0]], th, "--allow-missing", "windows"), capsys)
+    assert code2 == 0, out2
+
+
+@pytest.mark.parametrize("dropped", ["win.rs", "outer/inner.rs", "gated.rs", "nonlinux.rs"])
+def test_k2_platform_gated_file_is_required_on_the_platform_that_compiles_it(tmp_path, capsys, dropped):
+    linux, windows = _platform_gated_tree(tmp_path)
+    del windows[f"crates/{C1}/src/{dropped}"]
+    inputs = _both_platforms(tmp_path, tmp_path, linux, windows)
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert f"crates/{C1}/src/{dropped}" in out
+    assert "未出現在 windows 的 lcov" in out, out
+
+
+def test_k2_module_behind_an_unknown_cfg_is_still_required(tmp_path, capsys):
+    """無法判定該平台會不會編譯時照樣要求（寧可證據不足，不默默放掉整個檔案）。"""
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", "#[cfg(debug_assertions)]\npub mod dbg;\npub fn a() {}\n")
+    _write(tmp_path, f"crates/{C1}/src/dbg.rs", "pub fn d() {}\n")
+    _write(tmp_path, f"crates/{C2}/src/lib.rs", CORE_RS)
+    lcov = {f"crates/{C1}/src/lib.rs": {3: 1}, f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1}}
+    inputs = _both_platforms(tmp_path, tmp_path, lcov)
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert f"crates/{C1}/src/dbg.rs" in out
+
+
+@pytest.mark.parametrize("selfcheck", [None, {"ok": False, "message": "子行程計數遺失"}])
+def test_k6_measurement_without_a_passed_selfcheck_is_insufficient(tmp_path, capsys, selfcheck):
+    full = _basic_tree(tmp_path)
+    inputs = _both_platforms(tmp_path, tmp_path, full)
+    _edit_meta(inputs[1], selfcheck=selfcheck)
+    code, out = _run(_judge_args(tmp_path, inputs), capsys)
+    assert code == 3, out
+    assert "自檢" in out, out
+    assert "達標" not in out
+
+
+def _linux_and_windows(tmp_path: Path) -> tuple[Path, Path, Path]:
+    full = _basic_tree(tmp_path)
+    linux, windows = _both_platforms(tmp_path, tmp_path, full)
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})
+    return linux, windows, th
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["run_failed", "selfcheck_failed", "no_lcov", "no_manifest"],
+)
+def test_k7_failed_windows_measurement_is_reported_as_unmeasured_not_blocking(tmp_path, capsys, failure):
+    """K7：Windows 量測跑不起來時，合併門檻印「Windows 未量」、只用 Linux 基準；judge 仍是證據不足。"""
+    linux, windows, th = _linux_and_windows(tmp_path)
+    if failure == "run_failed":
+        _edit_meta(windows, run_ok=False, failed_binaries=["sw-pal::serial"])
+    elif failure == "selfcheck_failed":
+        _edit_meta(windows, run_ok=False, selfcheck={"ok": False, "message": "子行程計數遺失"})
+    elif failure == "no_lcov":
+        _edit_meta(windows, run_ok=False, coverage_map={}, sources={})
+        (windows / "lcov.info").unlink()
+    else:
+        (windows / "meta.json").unlink()
+        (windows / "lcov.info").unlink()
+    code, out = _run(_gate_argv(tmp_path, [linux, windows], th, "--allow-missing", "windows"), capsys)
+    assert code == 0, out
+    assert "Windows 未量" in out
+    assert "總數證據不足" in out
+    assert "平台 windows：未量" in out, out
+    assert "達標" not in out
+    code2, out2 = _run(_judge_args(tmp_path, [linux, windows]), capsys)
+    assert code2 == 3, out2
+
+
+@pytest.mark.parametrize("damage", ["corrupt_lcov", "other_commit", "no_selfcheck_linux", "linux_run_failed"])
+def test_k7_allow_missing_windows_does_not_excuse_other_evidence_problems(tmp_path, capsys, damage):
+    """只有「自己表明量測沒成功」的 Windows 輸入可降為未量；資料宣稱成功卻損壞、對不上，或 Linux 失敗，照舊證據不足。"""
+    linux, windows, th = _linux_and_windows(tmp_path)
+    if damage == "corrupt_lcov":
+        _edit_lcov(windows, "DA:3,1", "DA:3,broken")
+    elif damage == "other_commit":
+        _edit_meta(windows, commit=OTHER_COMMIT)
+    elif damage == "no_selfcheck_linux":
+        _edit_meta(linux, selfcheck={"ok": False, "message": "x"})
+    else:
+        _edit_meta(linux, run_ok=False)
+    code, out = _run(_gate_argv(tmp_path, [linux, windows], th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    reason = {"corrupt_lcov": "lcov.info 損壞", "other_commit": "commit 不同", "no_selfcheck_linux": "自檢", "linux_run_failed": "量測失敗"}
+    assert reason[damage] in out, out
+
+
+def _fake_toolchain(monkeypatch, runner, *, selfcheck_ok: bool, export_text: str) -> list[list[str]]:
+    """以假的 rustc／cargo／llvm 工具驅動 `run`，不啟動任何建置。回傳被呼叫過的命令。"""
+    import subprocess
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        runner, "llvm_tools", lambda rustc="rustc": (Path("/llvm/llvm-profdata"), Path("/llvm/llvm-cov"), "x86_64-pc-windows-msvc")
+    )
+    monkeypatch.setattr(runner, "_git", lambda root, *a: f"{COMMIT}\n" if a[0] == "rev-parse" else "")
+    monkeypatch.setattr(runner, "selfcheck", lambda work, platform="linux": (selfcheck_ok, "假自檢"))
+    monkeypatch.setattr(runner, "collect_profraw", lambda pool, stray_roots=None: runner.PoolReport([Path(pool) / "a.profraw"], [], [], []))
+
+    def fake_run(cmd, **kw):
+        calls.append([str(c) for c in cmd])
+        stdout = "rustc 1.96.1\n" if cmd[0] == "rustc" else export_text if "export" in cmd else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    return calls
+
+
+def _fake_run_cli(tmp_path: Path, platform: str) -> tuple[int, dict, Path]:
+    out = tmp_path / "out"
+    code = _sub("cli").main(["run", "--root", str(tmp_path), "--out", str(out), "--platform", platform, "--crate", C1])
+    return code, json.loads((out / "meta.json").read_text(encoding="utf-8")), out
+
+
+GOOD_EXPORT = f"SF:/work/repo/crates/{C1}/src/lib.rs\nFN:1,f\nDA:1,1\nDA:2,1\nLF:2\nLH:2\nend_of_record\n"
+
+
+def test_k6_run_records_the_selfcheck_and_the_coverage_map_list(tmp_path, monkeypatch, capsys):
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
+    _fake_toolchain(monkeypatch, _sub("runner"), selfcheck_ok=True, export_text=GOOD_EXPORT)
+    code, meta, out = _fake_run_cli(tmp_path, "windows")
+    assert code == 0, capsys.readouterr().out
+    assert meta["run_ok"] is True
+    assert meta["selfcheck"]["ok"] is True
+    assert meta["coverage_map"] == {f"crates/{C1}/src/lib.rs": 2}
+    assert (out / "lcov.info").is_file()
+
+
+def test_k6_windows_selfcheck_failure_fails_the_measurement(tmp_path, monkeypatch, capsys):
+    """Windows 自檢失敗：仍跑完建置與量測（讓 CI 看得到工具鏈能不能跑），但 run_ok＝假、退出碼非 0。"""
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
+    calls = _fake_toolchain(monkeypatch, _sub("runner"), selfcheck_ok=False, export_text=GOOD_EXPORT)
+    code, meta, _ = _fake_run_cli(tmp_path, "windows")
+    assert code != 0, capsys.readouterr().out
+    assert meta["run_ok"] is False
+    assert meta["selfcheck"]["ok"] is False
+    assert any("自檢" in p for p in meta["problems"]), meta["problems"]
+    assert any(c[0] == "cargo" for c in calls)
+
+
+def test_k6_run_rejects_a_damaged_llvm_cov_export_instead_of_cleaning_it(tmp_path, monkeypatch, capsys):
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
+    damaged = GOOD_EXPORT.replace("DA:2,1", "DA:2,broken")
+    _fake_toolchain(monkeypatch, _sub("runner"), selfcheck_ok=True, export_text=damaged)
+    code, meta, out = _fake_run_cli(tmp_path, "windows")
+    assert code != 0, capsys.readouterr().out
+    assert meta["run_ok"] is False
+    assert any("損壞" in p for p in meta["problems"]), meta["problems"]
+    assert not (out / "lcov.info").exists()
