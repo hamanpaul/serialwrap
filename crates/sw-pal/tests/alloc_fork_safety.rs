@@ -10,7 +10,8 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use sw_pal::heap::ProcessHeap;
 use sw_pal::process::{HandlerAbort, HandlerOutcome, HandlerSpec};
@@ -82,6 +83,37 @@ fn start_counting() -> &'static AtomicUsize {
     }
 }
 
+/// 測試不論成敗都收掉工作執行緒與子行程：卡在 heap 鎖的子行程不會自己結束，留著會變成孤兒。
+struct Cleanup {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Cleanup {
+    fn kill_children() {
+        for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            for pid in children.split_whitespace() {
+                // SAFETY: `kill` 沒有前提；對象是本行程尚未回收的子行程，pid 不會被別人重用。
+                unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        // 先停掉搶鎖的執行緒，之後 fork 的子行程就不會再卡住；已卡住的殺掉後，工作執行緒會自行往下走到結束。
+        self.stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.worker.as_ref().is_some_and(|worker| !worker.is_finished()) && Instant::now() < deadline {
+            Self::kill_children();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self::kill_children();
+    }
+}
+
 // 只有一個測試：對照組必須在沒有其他執行緒配置記憶體時執行，否則它自己就可能卡住。
 #[test]
 fn children_do_not_touch_the_heap_before_exec() {
@@ -114,8 +146,9 @@ fn children_do_not_touch_the_heap_before_exec() {
         })
         .collect();
 
+    let mut cleanup = Cleanup { stop: stop.clone(), worker: None };
     let (progress, rounds) = mpsc::channel();
-    std::thread::spawn(move || {
+    cleanup.worker = Some(std::thread::spawn(move || {
         let pal = sw_pal::native();
         let dir = tempfile::tempdir().unwrap();
         for round in 0..ROUNDS {
@@ -139,15 +172,19 @@ fn children_do_not_touch_the_heap_before_exec() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             pal.tunnel.spawn_detached(&["/bin/true".into()], &dir.path().join("log")).unwrap();
-            progress.send(round).unwrap();
+            if progress.send(round).is_err() {
+                return;
+            }
         }
-    });
+    }));
     for round in 0..ROUNDS {
-        assert_eq!(rounds.recv_timeout(Duration::from_secs(60)), Ok(round), "第 {round} 輪卡住或失敗");
+        let finished = rounds.recv_timeout(Duration::from_secs(60));
+        assert_eq!(in_child.load(Ordering::SeqCst), 0, "有子行程在 exec 前配置或釋放記憶體（第 {round} 輪）");
+        assert_eq!(finished, Ok(round), "第 {round} 輪卡住或失敗");
     }
     stop.store(true, Ordering::Relaxed);
     for thread in noise {
         thread.join().unwrap();
     }
-    assert_eq!(in_child.load(Ordering::SeqCst), 0, "有子行程在 exec 前配置或釋放記憶體");
+    assert_eq!(in_child.load(Ordering::SeqCst), 0, "有子行程在 exec 前配置或釋放記憶體（收尾時）");
 }
