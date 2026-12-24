@@ -664,6 +664,10 @@ struct Backward<'a> {
     carry: Vec<Vec<u8>>,
     line: Vec<u8>,
     done: bool,
+    /// 已讀到內容。
+    seen: bool,
+    /// 讀到內容之後又遇到讀不滿的塊：檔案在讀取途中被外部截斷，已讀的後段與剩下的前段不相連。
+    gap: bool,
 }
 
 impl<'a> Backward<'a> {
@@ -677,6 +681,8 @@ impl<'a> Backward<'a> {
             carry: Vec::new(),
             line: Vec::new(),
             done: false,
+            seen: false,
+            gap: false,
         }
     }
 
@@ -726,8 +732,10 @@ impl<'a> Backward<'a> {
                 }
                 filled += count;
             }
-            // 查詢期間檔案被外部截短：缺的部分視為不存在。
+            // 檔案已被外部截短：缺的部分視為不存在。
             self.buf.truncate(filled);
+            self.gap |= self.seen && filled < want;
+            self.seen |= filled > 0;
             self.pos = start;
             self.cut = self.buf.len();
         }
@@ -739,6 +747,8 @@ impl<'a> Backward<'a> {
 // ---------------------------------------------------------------------------
 
 /// W1：最新 `limit` 筆。由檔尾往前讀，湊滿 `limit` 筆後再確認是否還有一筆符合者（決定 `truncated`）即停。
+///
+/// 讀取途中被外部截斷時，已讀的後段與截斷點之前的列中間有缺口：捨棄後以同一長度重讀，結果就是截斷後的連續內容（W8）。
 pub(super) fn tail_latest(
     file: &dyn WalReadFile,
     len: u64,
@@ -746,7 +756,20 @@ pub(super) fn tail_latest(
     limit: usize,
     block: usize,
 ) -> PalResult<(Vec<PyDict>, bool)> {
-    let mut back = Backward::new(file, len, block);
+    loop {
+        let mut back = Backward::new(file, len, block);
+        let found = collect_latest(&mut back, com, limit)?;
+        if !back.gap {
+            return Ok(found);
+        }
+    }
+}
+
+fn collect_latest(
+    back: &mut Backward<'_>,
+    com: Option<&str>,
+    limit: usize,
+) -> PalResult<(Vec<PyDict>, bool)> {
     let mut rows = Vec::new();
     let mut truncated = false;
     while let Some(raw) = back.next_line()? {
