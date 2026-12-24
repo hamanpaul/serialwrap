@@ -2347,6 +2347,30 @@ impl RigWorld {
             .route(&sid, SessionRequest::GetState, Duration::from_millis(300));
     }
 
+    /// 同 [`RigWorld::settle_quiet`]，但背景工作與 attach 作業都已結束、經兩次 actor 屏障仍未靜止時立刻回 `false`：之後只有
+    /// 計時器能推進，由呼叫端推進假時鐘，不耗用 RPC 的實際時間期限。
+    fn settle_quiet_or_idle(&self) -> bool {
+        let deadline = std::time::Instant::now() + EXPLORE_RPC;
+        loop {
+            let idle = || {
+                self.m.mgr.background_idle_for_test()
+                    && !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
+            };
+            if idle() {
+                self.barrier_soft();
+                self.barrier_soft();
+                if idle() {
+                    return self.m.mgr.custody_for_test(&self.by_id).is_none()
+                        && !matches!(self.state().as_str(), "ATTACHING" | "RECOVERING");
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// 靜止：沒有 attach 作業、帳本沒有紀錄、狀態不在 ATTACHING／RECOVERING。回傳是否在期限內靜止。
     fn settle_quiet(&self) -> bool {
         let quiet = || {
@@ -2916,10 +2940,11 @@ fn run_parked_cell(cell: &PCell) -> Vec<(String, String)> {
                     violations.push(("PANIC".into(), "關閉者執行緒".into()));
                 }
             }
-            // RPC 的關閉者：parked 紀錄已結算，且作業表項目已移除（之後它可能還在等停住的開埠，不等它回覆）。
+            // RPC 的關閉者：parked 紀錄已結算，且那個作業已移出作業表（之後它可能還在等停住的開埠，或為期間的插回重起新的
+            // 作業，不等它回覆）。
             None => wait_until("RPC 的關閉者收尾 parked 作業", || {
                 parked.is_some_and(|token| w.m.mgr.terminal_for_test(token).is_some())
-                    && !w.m.mgr.has_inflight_attach_for_test(&w.by_id)
+                    && w.m.mgr.inflight_attach_token_for_test(&w.by_id) != parked
             }),
         }
         w.check_opening(&mut opening, parked, "關閉者收尾", &mut violations);
@@ -2927,17 +2952,18 @@ fn run_parked_cell(cell: &PCell) -> Vec<(String, String)> {
     }
     w.pause.resume();
     new_gate.resume();
-    let mut quiet = w.settle_quiet();
+    let mut quiet = w.settle_quiet_or_idle();
     show(&w, "settled");
-    // 假時鐘不會自己走：還有 RPC 沒回覆時推進計時器（遇到別人的開埠在途時，`device.attach` 的回覆由 `CustodyPoll` 補收），
-    // 共 4 秒，涵蓋 3 秒的停止、bind 等待與寬限期限；之後再判定一次靜止。
+    // 假時鐘不會自己走：還沒靜止或還有 RPC 沒回覆，而背景工作都已結束時，只剩計時器能推進（遇到別人的開埠在途時，
+    // `device.attach` 的回覆與之後的重開由 `CustodyPoll` 補收）。共推進 4 秒，涵蓋 3 秒的停止、bind 等待與寬限期限；之後再
+    // 判定一次靜止。
     for _ in 0..40 {
-        if book.rpcs.iter().all(|(_, rpc)| rpc.is_finished()) {
+        if quiet && book.rpcs.iter().all(|(_, rpc)| rpc.is_finished()) {
             break;
         }
         w.m.clock.advance(Duration::from_millis(100));
         w.barrier_soft();
-        quiet = w.settle_quiet();
+        quiet = w.settle_quiet_or_idle();
     }
     show(&w, "timers");
     judge_manager_cell(&w, book, quiet, new_attempts_at_guard, violations)
@@ -3099,6 +3125,32 @@ fn v053_session_attach_takes_over_parked_handle_after_bind_failure() {
         during: vec![MEv::SessionAttach],
     });
     assert!(violations.is_empty(), "{violations:?}");
+}
+
+/// 0.5.3 收斂（Q5；manager 窮舉加深一層找到）：`session.bind` 改綁離開、正在關閉 parked handle 時，`device.attach` 途中改指、
+/// 接著拔除又插回。插回的要求登記在這個仍在途的作業上，作業移出時不得遺失。
+#[test]
+fn v053_replug_during_parked_close_for_bind_is_not_lost() {
+    let violations = run_parked_cell(&PCell {
+        start: PStart::Parked,
+        closer: Some((MEv::BindAway, PWindow::Settled)),
+        during: vec![MEv::DeviceAttach, MEv::Retarget, MEv::ReplugSame],
+    });
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+/// 0.5.3 收斂（Q6，與 V053-decd40e-3 同型；manager 窮舉加深一層找到）：佔位退休的交接作業已因改指取消，收尾時不得再代為
+/// 通知 session，否則改指後自動開新路徑（issue 384、BC-40）。
+#[test]
+fn v053_cancelled_handoff_does_not_reannounce_after_retarget() {
+    for saved in [true, false] {
+        let violations = run_parked_cell(&PCell {
+            start: PStart::Retiring { saved },
+            closer: None,
+            during: vec![MEv::ReplugSame, MEv::DeviceAttach, MEv::Retarget],
+        });
+        assert!(violations.is_empty(), "saved={saved}：{violations:?}");
+    }
 }
 
 /// 已知項目 C（Q7）：`close_parked_for_bind` 已關閉並結算 parked handle、還沒回到 manager 鎖內時，`device.attach` 登記了
