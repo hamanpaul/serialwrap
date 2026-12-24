@@ -1873,11 +1873,14 @@ fn assert_old_report_precedes_new_connection(keys: &[u8]) {
             None => Some(hold_next_tx(h, HoldPoint::SubmitNotReturned, keys.len())),
         };
         let opened = h.dev.open_attempts();
+        let _ = h.dev.take_tx();
         g.console.push_input(keys);
         match held.as_ref() {
             Some(held) => held.wait_accepted(),
             None => assert!(h.dev.wait_paused(Duration::from_secs(5)), "{what}：TX 未停在回報之前"),
         }
+        // 新連線的登入探測（唯一的 `\n`；`keys` 不含換行）在舊連線關閉後自動送出，先備妥回應。
+        h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
 
         // 斷線後裝置馬上回來：舊 writer 還沒回報，不得開新連線。
         let attached = || ControlEvent::DeviceAttached {
@@ -1908,12 +1911,9 @@ fn assert_old_report_precedes_new_connection(keys: &[u8]) {
             }
         }
 
-        h.wait_state("DETACHED");
-        assert_eq!(h.dev.close_count(), 1, "{what}：舊 writer 回報後才關閉舊連線");
-        let _ = h.dev.take_tx();
-        h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
-        h.send_control(attached());
+        // BC-45（0.5.3 收斂 Q5）：排空期間的插回不再遺失，舊連線關閉後自動重新連線一次（0.5.2 停在 DETACHED，要再插一次）。
         h.wait_state("READY");
+        assert_eq!(h.dev.close_count(), 1, "{what}：舊 writer 回報後才關閉舊連線");
         h.wait_for("重新 READY 的 prompt 已發布", |h| {
             h.rx.snapshot_from(0).text.ends_with(READY_PROMPT)
         });

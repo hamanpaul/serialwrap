@@ -428,10 +428,10 @@ fn i384_close_blocked_retarget_matrix_converges() {
                         After::Gone => {
                             r.device_gone();
                             assert_eq!(r.state(), "DETACHED", "{label}：拔除後");
-                            // DETACHED 收到拔除照既有規則不改 last_error（Python 改為 DEVICE_REMOVED，列既有碼待辦）。
+                            // DETACHED 收到拔除改寫 DEVICE_REMOVED（Python `_detach_by_id`；裁決 v053 的 O4）。
                             assert_eq!(
                                 r.last_error(),
-                                "DEVICE_REBOUND_REQUIRED",
+                                "DEVICE_REMOVED",
                                 "{label}：拔除後 last_error"
                             );
                             r.advance(Duration::from_secs(4));

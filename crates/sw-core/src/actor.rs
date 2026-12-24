@@ -382,6 +382,8 @@ impl ActorHandle {
                 return Err(PyErr::value_error("session actor stopped"));
             }
         }
+        #[cfg(feature = "test-fakes")]
+        self.probe.pause_after_send();
         // 先等回覆或期限確認（actor 未建立等待即不送確認、處理完請求時丟棄通道）。
         let mut ack = None;
         let mut ack_open = true;
@@ -1032,7 +1034,8 @@ fn dispatch(
             MailboxItem::Control(ControlEvent::Timer(
                 TimerEvent::CustodyPoll
                 | TimerEvent::DrainTimeout { .. }
-                | TimerEvent::BindWaitTimeout { .. },
+                | TimerEvent::BindWaitTimeout { .. }
+                | TimerEvent::BindStallSettle { .. },
             )) => true,
             #[cfg(feature = "test-fakes")]
             MailboxItem::Data(DataEvent::TestBarrier { .. }) => false,
