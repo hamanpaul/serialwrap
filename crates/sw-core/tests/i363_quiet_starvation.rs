@@ -32,6 +32,7 @@ use support::*;
 use sw_core::mailbox::ControlEvent;
 use sw_core::session_core::SessionRequest;
 use sw_core::uart_bridge::{LineQuietEvent, RxShared, RxSnapshot};
+use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::traits::Clock;
 use sw_proto::pyjson::{PyDict, PyValue};
 
@@ -1543,13 +1544,18 @@ fn late_candidate_row(flood: usize) {
     for batch in &batches {
         r.h.inject_rx_reader_processed(batch.as_bytes());
     }
+    // T7：前一筆結算後 actor 立刻派發排隊中的命令，「結算當下的 TX 只有前一筆」只能在兩者之間觀察；
+    // 扣住下一次寫入，讓檢查固定發生在派發之後、寫出之前（送的若是救援鍵，同樣會停在這裡而讓後面的斷言失敗）。
+    r.h.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
     let record = r.times_out_at(deadline);
     let work = r.h.rx.line_quiet_deadline_work_for_test();
     assert_eq!(work >= DEADLINE_WORK_LIMIT, flood > 0, "只有加上積壓的一列會用完工作量：{work}");
     // 補得完時照 C-1a 去掉候選字面；沒做完時沒有候選證據，stdout 完整保留。
     let last_line = if flood > 0 { "sh -c a 2>b.log" } else { "b.log" };
     r.assert_uncertain(&record, &format!("{}\n{last_line}", "#".repeat(60_000 + 3 * flood)));
+    assert!(r.h.dev.wait_paused(SAFETY), "排隊中的命令在前一筆結算後派發");
     r.assert_tx_only(b"printf X\n");
+    r.h.dev.release_pause();
     queued_command_completes(&mut r, queued, READY_PROMPT);
 }
 

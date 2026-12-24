@@ -2621,8 +2621,7 @@ fn wp510_review_release_cancels_placeholder_attach_before_retirement() {
         Box::new(move || {
             let _ = pause_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &resume_rx);
-            let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("session_manager 測試鉤子停住", &resume_rx);
         }),
     );
 
@@ -5865,8 +5864,7 @@ fn wp510_review5_pause_open_bridge(m: &ManagerRig) -> crossbeam_channel::Sender<
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = entered_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
-            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("session_manager 測試鉤子停住", &go_rx);
         }));
     let sid = m.mgr.resolve("gone-template:COM3").expect("佔位 session");
     let response = rpc(m.mgr.attach_released_placeholder(&sid, false));
@@ -6059,8 +6057,7 @@ fn wp510_review6_finish_attach_op_rereads_close_failed_under_lock() {
         Box::new(move || {
             let _ = finish_entered_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &finish_go_rx);
-            let _ = finish_go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("session_manager 測試鉤子停住", &finish_go_rx);
         }),
     );
     device.fail_configure(PalError::io(5, "[Errno 5] Input/output error"));
@@ -6248,8 +6245,7 @@ fn wp510_review7_open_bridge_gate_rejects_late_unconfirmed_close() {
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = entered_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
-            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("session_manager 測試鉤子停住", &go_rx);
         }));
     let formal = m.mgr.resolve("t:COM3").expect("正式 session");
     let manager = m.mgr.clone();
@@ -6640,8 +6636,7 @@ fn wp510r_r3_wp5_1_shutdown_pre_take_close_failure_warns() {
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = entered_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
-            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("session_manager 測試鉤子停住", &go_rx);
         }));
     let attached = rpc(m.mgr.attach_released_placeholder(&sid, false));
     assert!(is_ok(&attached), "{attached:?}");
@@ -7450,8 +7445,7 @@ fn wp510r_r4_w6_release_before_register_tombstone_aborts_open() {
         Box::new(move || {
             let _ = entered_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
-            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("session_manager 測試鉤子停住", &go_rx);
         }),
     );
     m.mgr.update_devices(&m.snapshot());

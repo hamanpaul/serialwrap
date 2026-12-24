@@ -1475,9 +1475,7 @@ fn hold_next_tx(h: &ActorRig, point: HoldPoint, accept: usize) -> HeldTx {
                 }
                 accepted_tx.send(()).expect("測試等待 OS 接受");
                 // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-                sw_pal::fakes::settle::stall_until_ready("i264_half_line 測試鉤子停住", &release_rx);
-                release_rx
-                    .recv_timeout(Duration::from_secs(10))
+                sw_pal::fakes::settle::stall_recv("i264_half_line 測試鉤子停住", &release_rx)
                     .expect("測試須放行已被 OS 接受的 TX");
             }));
         }

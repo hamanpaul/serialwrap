@@ -1981,6 +1981,8 @@ impl ActorRig {
         rotate_bytes: u64,
         clock: Arc<FakeClock>,
     ) -> ActorRig {
+        // T1：測試執行緒每次推進假時鐘之前都先等到靜止；刻意不等者用 `advance_now` 並註明窗口由什麼保證。
+        clock.settle_on_advance();
         let profile = profile_of(profile_yaml);
         let fence = Fence::new();
         let reg = CommandRegistry::new();
@@ -2204,7 +2206,9 @@ impl ActorRig {
         self.inject_rx_reader_processed(bytes);
         let expected_end =
             base.saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
-        let checked = self.rx.wait_for_snapshot_wait_progress_for_test(checks, expected_end, RIG_WAIT);
+        let checked = self.wait_slices(|slice| {
+            self.rx.wait_for_snapshot_wait_progress_for_test(checks, expected_end, slice)
+        });
         assert!(checked, "evaluator 未檢查注入後的 RX snapshot：expected_end={expected_end}, progress={:?}, rx_end={}", self.rx.snapshot_wait_progress_for_test(), self.rx.snapshot_len());
     }
 
@@ -2219,9 +2223,12 @@ impl ActorRig {
             .snapshot_len()
             .saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
         self.dev.push_rx(bytes);
-        assert!(
+        let published = self.wait_slices(|slice| {
             self.rx
-                .wait_for_reader_snapshot_for_test(expected, expected_window_end, RIG_WAIT),
+                .wait_for_reader_snapshot_for_test(expected, expected_window_end, slice)
+        });
+        assert!(
+            published,
             "RX reader 未完成原始 byte 計數與視窗追加：total={expected}, end={expected_window_end}"
         );
     }
@@ -2348,6 +2355,32 @@ impl ActorRig {
             }
             assert!(!deadline.expired(self), "等待逾時：{what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 反覆以短切片呼叫 `wait`（回傳是否已成立）；實時安全網同 `wait_*`，自最後一次進展起算（T2）。大段 RX 分多批交付，
+    /// 注入延遲下整段需要的時間會超過 [`RIG_WAIT`]，但每一批都是進展。
+    fn wait_slices(&self, mut wait: impl FnMut(Duration) -> bool) -> bool {
+        let mut deadline = RigDeadline::new();
+        while !wait(RIG_PROGRESS_POLL) {
+            if deadline.expired(self) {
+                return wait(Duration::ZERO);
+            }
+        }
+        true
+    }
+
+    /// 等產品端送來的明確事件；實時安全網同 `wait_*`，自最後一次進展起算（T2）。
+    pub fn recv_progress<T>(
+        &self,
+        rx: &crossbeam_channel::Receiver<T>,
+    ) -> Result<T, crossbeam_channel::RecvTimeoutError> {
+        let mut deadline = RigDeadline::new();
+        loop {
+            match rx.recv_timeout(RIG_PROGRESS_POLL) {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) if !deadline.expired(self) => {}
+                result => return result,
+            }
         }
     }
 
@@ -2815,10 +2848,79 @@ pub fn s_of(d: &PyDict, key: &str) -> Option<String> {
     d.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
-/// 反覆檢查直到條件成立（真實時間；逾時 panic 並附上描述）。
+/// 一次等待中，假時鐘前進多少以內算是進展（產品最長的期限為 30 秒，取其兩倍）。
+const FAKE_PROGRESS_BUDGET_NS: u64 = 60_000_000_000;
+
+/// [`wait_until`] 的進展觀察點（測試決定性（二）T2）：WAL 序號、落盤次數、序列埠替身的開關次數與假時鐘。
+/// 自推時鐘下的登入流程只靠時間一小步一小步前進，注入延遲或主機忙時每一步都要等 actor，固定的實時上限會在流程
+/// 仍在前進時先到；時鐘也可能被自由推進，所以只在 [`FAKE_PROGRESS_BUDGET_NS`] 之內算進展。
+struct ManagerProgress {
+    clock: Arc<FakeClock>,
+    wal: Arc<WalWriter>,
+    fs: Arc<RigFs>,
+    serial: Arc<RigSerial>,
+}
+
+impl ManagerProgress {
+    /// 登記本執行緒建立的 rig；回傳值由 rig 持有。
+    fn track(
+        clock: &Arc<FakeClock>,
+        wal: &Arc<WalWriter>,
+        fs: &Arc<RigFs>,
+        serial: &Arc<RigSerial>,
+    ) -> Arc<ManagerProgress> {
+        let progress = Arc::new(ManagerProgress {
+            clock: clock.clone(),
+            wal: wal.clone(),
+            fs: fs.clone(),
+            serial: serial.clone(),
+        });
+        MANAGER_PROGRESS.with(|rigs| rigs.borrow_mut().push(Arc::downgrade(&progress)));
+        progress
+    }
+
+    fn key(&self) -> [u64; 3] {
+        let writes = self.fs.writes.lock().unwrap_or_else(|e| e.into_inner());
+        [
+            self.wal.current_seq(),
+            writes.values().sum::<usize>() as u64,
+            self.serial.events().len() as u64,
+        ]
+    }
+}
+
+thread_local! {
+    /// 本測試執行緒建立、仍存活的 [`ManagerRig`]（[`wait_until`] 沒有 rig 參數；平行測試互不影響）。
+    static MANAGER_PROGRESS: std::cell::RefCell<Vec<std::sync::Weak<ManagerProgress>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn manager_progress<T>(read: impl Fn(&ManagerProgress) -> T) -> Vec<T> {
+    MANAGER_PROGRESS.with(|rigs| {
+        let mut rigs = rigs.borrow_mut();
+        rigs.retain(|rig| rig.strong_count() > 0);
+        rigs.iter().filter_map(std::sync::Weak::upgrade).map(|rig| read(&rig)).collect()
+    })
+}
+
+/// 反覆檢查直到條件成立（真實時間；逾時 panic 並附上描述）。上限自本執行緒的 [`ManagerRig`] 最後一次進展起算
+/// （見 [`ManagerProgress`]），總計以 [`SETTLE_HARD_LIMIT`] 為限；沒有 rig 或沒有進展時仍在原上限失敗。
 pub fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + RIG_RPC_TIMEOUT;
+    let started = Instant::now();
+    let mut deadline = started + RIG_RPC_TIMEOUT;
+    let clocks_at_start = manager_progress(|rig| rig.clock.mono_ns());
+    let mut last = (manager_progress(ManagerProgress::key), clocks_at_start.clone());
     while !cond() {
+        let clocks = manager_progress(|rig| rig.clock.mono_ns());
+        let in_budget = clocks
+            .iter()
+            .zip(&clocks_at_start)
+            .all(|(now, start)| now.saturating_sub(*start) <= FAKE_PROGRESS_BUDGET_NS);
+        let seen = (manager_progress(ManagerProgress::key), clocks);
+        if seen.0 != last.0 || (in_budget && seen.1 != last.1) {
+            deadline = (Instant::now() + RIG_RPC_TIMEOUT).min(started + SETTLE_HARD_LIMIT);
+            last = seen;
+        }
         assert!(Instant::now() < deadline, "等待逾時：{what}");
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -3376,6 +3478,8 @@ pub struct ManagerRig {
     warnings: Arc<Mutex<Vec<String>>>,
     shared: Arc<RigShared>,
     console: Arc<dyn ConsoleTransportFactory>,
+    /// 只供持有：rig 結束後 [`wait_until`] 不再列入它的進展。
+    _progress: Arc<ManagerProgress>,
 }
 
 impl Drop for ManagerRig {
@@ -3525,6 +3629,7 @@ impl ManagerRig {
         let fs = RigFs::new();
         let wfs = FakeWalFs::new();
         let clock = FakeClock::new();
+        clock.settle_on_advance();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let (mgr, wal, reg) = assemble_manager(
             yaml,
@@ -3538,6 +3643,7 @@ impl ManagerRig {
             admission,
         );
         ManagerRig {
+            _progress: ManagerProgress::track(&clock, &wal, &fs, &serial),
             mgr,
             dev,
             clock,
@@ -3838,6 +3944,7 @@ impl ManagerRig {
             None,
         );
         ManagerRig {
+            _progress: ManagerProgress::track(&self.clock, &wal, &self.fs, &self.serial),
             mgr,
             dev: self.dev.clone(),
             clock: self.clock.clone(),
