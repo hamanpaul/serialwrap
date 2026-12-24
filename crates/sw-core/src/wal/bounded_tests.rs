@@ -771,7 +771,7 @@ fn i272_equivalence_after_writer_events() {
                             .collect();
                         if !candidates.is_empty() {
                             let row = *rng.pick(&candidates);
-                            let (rewritten, _) = bump_row_seq(&content, row);
+                            let (rewritten, _) = nine_row_seq(&content, row);
                             rewrite_same_inode(&fs, &rewritten);
                         }
                     }
@@ -1475,19 +1475,25 @@ fn seq_digits(line: &[u8]) -> Option<std::ops::Range<usize>> {
     (digits > 0).then(|| at..at + digits)
 }
 
-/// 就地改寫第 `row` 列：seq 的每個數字都改成 `9`（等寬、總長不變）。回傳新內容與改寫後的 seq。
-fn bump_row_seq(content: &[u8], row: usize) -> (Vec<u8>, u64) {
+/// 就地改寫第 `row` 列：seq 的每個數字都改成 `9`（等寬、總長不變）。回傳新內容與改寫後 seq 的十進位數字
+/// （可能超過 u64，例如產生器的 seq 溢位列）。
+fn nine_row_seq(content: &[u8], row: usize) -> (Vec<u8>, String) {
     let (start, end) = row_spans(content)[row];
     let digits = seq_digits(&content[start..end]).expect("該列必須帶十進位 seq");
     let mut out = content.to_vec();
     for byte in &mut out[start + digits.start..start + digits.end] {
         *byte = b'9';
     }
-    let seq = std::str::from_utf8(&out[start + digits.start..start + digits.end])
+    let text = std::str::from_utf8(&out[start + digits.start..start + digits.end])
         .unwrap()
-        .parse()
-        .unwrap();
-    (out, seq)
+        .to_owned();
+    (out, text)
+}
+
+/// 同 [`nine_row_seq`]，改寫後的 seq 須在 u64 內（定向測試用）。
+fn bump_row_seq(content: &[u8], row: usize) -> (Vec<u8>, u64) {
+    let (out, text) = nine_row_seq(content, row);
+    (out, text.parse().expect("定向測試的 seq 須在 u64 內"))
 }
 
 /// 斷言改寫只動到第 `row` 列，且所有內容取樣點都沒變：長度、第一列、尾端 64 bytes、所有索引項起點那幾列。
