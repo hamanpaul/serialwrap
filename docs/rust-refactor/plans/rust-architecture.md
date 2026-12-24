@@ -26,7 +26,7 @@
 | MSRV | `rust-version = "1.96"`；`rust-toolchain.toml` 釘 `channel = "1.96.1"`、`targets = ["x86_64-unknown-linux-gnu","x86_64-pc-windows-gnu"]` |
 | Linux target | `x86_64-unknown-linux-gnu` |
 | Windows target | `x86_64-pc-windows-gnu`。開發迴圈在 WSL 以 `x86_64-w64-mingw32-gcc` 交叉連結，再經 interop 執行（§9.4）。**正式 gate 與 release artifact 一律在擁有者 Windows 自架 runner 上原生 build/link**（同一 target triple，`stable-x86_64-pc-windows-gnu` host toolchain），以符合 ADR-01「cross check 不取代原生 build/link」 |
-| profile.release | `opt-level=3`、`lto="thin"`、`codegen-units=1`、`panic="unwind"`、`debug=1`、`strip="none"`（符號另存）；RPC 邊界以 `catch_unwind` 對應 Python 的 `EXCEPTION` |
+| profile.release | `opt-level=3`、`lto="thin"`、`codegen-units=1`、`panic="unwind"`、`debug=1`、`strip="none"`（符號另存）；RPC 邊界以 `catch_unwind` 對應 Python 的 `EXCEPTION`。**符號另存（v053 S3）**：cargo 產物保留除錯資訊；正式 bundle 由 `mkbundle.sh --release-bundle`／`mkbundle-windows.ps1` 以 `objcopy --only-keep-debug` 另存 `<執行檔>.debug`、`--strip-all` 剝除後才放進 bundle，且剝除在計算程式碼指紋之前（Stage 2／3 的指紋取剝除後的 daemon）。配對：Linux 以 GNU build-id（執行檔另帶 `.gnu_debuglink`）；Windows（PE 無 build-id）剝除後以 `objcopy --add-gnu-debuglink` 在執行檔寫入 `.debug` 的檔名與 CRC32 作為內在配對，`SYMBOLS.json` 另記兩者的 SHA-256（依當下檔案寫出，不能單獨證明同一次建置）；兩平台都要求執行檔與符號檔為該平台格式（ELF／PE）；符號目錄打包成獨立發布資產 `serialwrap-<V>-linux-x86_64-debug.tar.gz`／`serialwrap-<V>-windows-x86_64-debug.zip`，列入外層 `SHA256SUMS`，不放進安裝包（`scripts/rust/release_symbols.py`、`release_assets.py verify-symbols`） |
 | `.cargo/config.toml` | **P3 修訂（§0.7）**：不設 `runner`／`linker`。host triple 即 `x86_64-pc-windows-gnu` 的原生 Windows runner 上，`[target.<triple>].runner` 會套用到不帶 `--target` 的原生 `cargo test`。WSL 交叉執行改由 `scripts/rust/win-test.sh`／`win-runner.sh` 偵測 WSL（`WSL_DISTRO_NAME` 或 `/proc/sys/fs/binfmt_misc/WSLInterop`）後以 `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER`、`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER` 環境變數注入；`.cargo/config.toml` 只放與平台無關的設定，無設定時可省略（P3-T1 省略此檔） |
 | Windows 連結檢查 | release pipeline 以 `objdump -p` 確認匯入 DLL 只有 `KERNEL32`、`ADVAPI32`、`WS2_32`、`ntdll`、`bcryptprimitives`／`bcrypt`、`USERENV`、`msvcrt`／`api-ms-win-crt-*`；出現 mingw 執行期 DLL 時判定失敗（明列禁止 `libgcc_s_seh-1.dll`、`libwinpthread-1.dll`、`libstdc++-6.dll`）。**P3 修訂（§0.7）**：允許清單加入 `api-ms-win-core-*`（Rust std 的 `WaitOnAddress` 匯入 `api-ms-win-core-synch-l1-2-0.dll`；2026-10 實測交叉編譯 std exe 的匯入表） |
 
@@ -35,8 +35,8 @@
 | crate | 版本 | 使用者 | 理由 |
 |---|---|---|---|
 | `indexmap` | `=2.11.4` | sw-proto、sw-cli | `PyDict` 需要保留插入序（Python dict 語意）；sw-cli 的 argparse `Namespace` 同樣需要插入序（P3-T10 Produces）。MSRV 1.63 |
-| `fancy-regex` | `=0.16.2`（`default-features=false, features=["std","unicode","perf"]`） | sw-proto | Python `re` 方言的**執行**引擎：支援 lookaround、backreference、atomic group，並以 `backtrack_limit` 限制回溯（ADR-01）。語法**接受與否**由自製 `pyre` 決定（§3.6） |
-| `regex-automata` | `=0.4.18`（`default-features=false, features=["std","syntax","unicode","nfa-thompson"]`） | sw-proto | 只取 Thompson NFA 編譯，供單行文字的可延續比對（`pyre/line.rs`，issue 363）；與 `fancy-regex` 內部所用為同一版，不增加編譯單元。一般搜尋仍一律走 `fancy-regex` |
+| `fancy-regex` | `=0.16.2`（`default-features=false, features=["std","perf"]`；v053 S2 起不帶 `unicode`：Python 的 `\w \d \s \b` 與 IGNORECASE 一律由 `pyre` 展開成明確碼位範圍，repo 內直接交給 regex 的樣式不得依賴 Unicode 類別） | sw-proto | Python `re` 方言的**執行**引擎：支援 lookaround、backreference、atomic group，並以 `backtrack_limit` 限制回溯（ADR-01）。語法**接受與否**由自製 `pyre` 決定（§3.6） |
+| `regex-automata` | `=0.4.18`（`default-features=false, features=["std","syntax","nfa-thompson"]`） | sw-proto | 只取 Thompson NFA 編譯，供單行文字的可延續比對（`pyre/line.rs`，issue 363）；與 `fancy-regex` 內部所用為同一版，不增加編譯單元。一般搜尋仍一律走 `fancy-regex` |
 | `yaml-rust2` | `=0.10.4`（`default-features=false`） | sw-proto | 只用低階事件解析器：它保留 scalar style，plain 與 quoted 才能分辨，再由自製 resolver 重現 PyYAML `SafeLoader` 的 YAML 1.1 解析（§3.7）。serde_yaml 走 YAML 1.2 且丟失 style，不採用 |
 | `crc32fast` | `=1.5.0` | sw-proto | IEEE CRC-32（zlib 相同 poly／init／xorout） |
 | `sha2` | `=0.10.9` | sw-proto | `cli_trace` 的 `endpoint_id`、remote `identity`、release manifest digest |

@@ -34,7 +34,7 @@ use sw_proto::pycompat::{PyErr, coerce_rpc_bool, py_truthy};
 use sw_proto::pydict;
 use sw_proto::pyfmt::py_str;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::valid_completion_regex;
+use sw_proto::pyre::{valid_completion_regex, SharedRegex};
 use sw_proto::rpc_types::Params;
 use sw_proto::source_policy::{classify_source, check_source, SourceCheck};
 
@@ -1141,10 +1141,15 @@ impl Service {
             "command.submit" => {
                 // completion_regex 驗證在 selector 解析之前（Python 順序）。
                 let completion = p.raw("completion_regex");
-                if !valid_completion_regex(completion) {
+                // 計畫 C2：字串值在這裡編一次；admission、執行期驗證與等待共用同一份編譯結果。
+                let completion_regex = completion.and_then(PyValue::as_str).map(SharedRegex::from);
+                let valid = match &completion_regex {
+                    Some(pattern) => pattern.valid_completion(),
+                    None => valid_completion_regex(completion),
+                };
+                if !valid {
                     return Ok(error("INVALID_COMPLETION_REGEX"));
                 }
-                let completion_regex = completion.and_then(PyValue::as_str).map(str::to_string);
                 // 外部來源先於 selector、timeout 與命令 admission 驗證；保留政策結果供後續回應標註。
                 let raw_source = p.str_or("source", "")?;
                 let source_check = check_source(Some(&raw_source), "agent", "source", true);
@@ -1305,10 +1310,23 @@ impl Service {
                 if let Some(missing) = wal_missing_response(&wal_health) {
                     return Ok(missing);
                 }
-                let (rows, truncated) = self
-                    .wal
-                    .tail_raw_with_meta(from_seq, com.as_deref(), limit)
-                    .map_err(pal_err)?;
+                // 範圍模式（issue 272 W6）：列與 available_from_seq 取自同一份檔案快照。
+                let (rows, truncated, available) = match from_seq {
+                    Some(from) => {
+                        let report = self
+                            .wal
+                            .tail_range_report(from, com.as_deref(), limit)
+                            .map_err(pal_err)?;
+                        (report.rows, report.truncated, Some(report.available_from_seq))
+                    }
+                    None => {
+                        let (rows, truncated) = self
+                            .wal
+                            .tail_raw_with_meta(None, com.as_deref(), limit)
+                            .map_err(pal_err)?;
+                        (rows, truncated, None)
+                    }
+                };
                 let last_seq = rows
                     .last()
                     .and_then(|r| r.get("seq").cloned())
@@ -1331,6 +1349,16 @@ impl Service {
                 out.insert("truncated", PyValue::Bool(truncated));
                 out.insert("wal_path", PyValue::Str(wal_health.wal_path.clone()));
                 out.insert("wal_file_exists", PyValue::Bool(wal_health.wal_file_exists));
+                // BC-36：語意同 wal.range；latest 模式不加。
+                if let (Some(from), Some(available)) = (from_seq, available) {
+                    let rotated_out = available
+                        .is_some_and(|a| from.checked_add(1).is_some_and(|next| next < a));
+                    out.insert(
+                        "available_from_seq",
+                        available.map(int).unwrap_or(PyValue::Null),
+                    );
+                    out.insert("rotated_out", PyValue::Bool(rotated_out));
+                }
                 Ok(out)
             }
             "wal.range" => {
@@ -1342,10 +1370,11 @@ impl Service {
                 if let Some(missing) = wal_missing_response(&wal_health) {
                     return Ok(missing);
                 }
-                let (mut rows, _) = self
+                let report = self
                     .wal
-                    .tail_raw_with_meta(Some(from_seq), None, limit)
+                    .tail_range_report(from_seq, None, limit)
                     .map_err(pal_err)?;
+                let mut rows = report.rows;
                 if to_seq > 0 {
                     rows.retain(|r| {
                         r.get("seq")
@@ -1353,8 +1382,10 @@ impl Service {
                             .is_some_and(|s| i128::from(s) <= to_seq)
                     });
                 }
-                let available = self.wal.available_from_seq();
-                let rotated_out = available.is_some_and(|a| from_seq + 1 < a);
+                let available = report.available_from_seq;
+                // `from_seq` 沒有上限：取到整數上限時沒有後繼 seq，不得溢位（與 `log.tail_*` 的 range 模式一致）。
+                let rotated_out = available
+                    .is_some_and(|a| from_seq.checked_add(1).is_some_and(|next| next < a));
                 Ok(pydict! {
                     "ok" => true,
                     "records" => dict_list(rows),

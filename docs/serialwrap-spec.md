@@ -174,6 +174,27 @@ sequenceDiagram
 - 等待中的 attach RPC 在裝置拔除後於結算時回覆：`device.attach` 在裝置不在或路徑已變時回 `DEVICE_NOT_PRESENT`，已插回同一路徑回 `SESSION_RECOVERING`，開埠本身失敗依其原因；`session.attach` 在裝置不在時回 `DEVICE_NOT_FOUND`，已插回回 `SESSION_RECOVERING`。在途期間另外送出的 `device.attach`，裝置不在時立即回 `DEVICE_NOT_PRESENT`。
 - `RELEASED` 上的 `device.attach` 在途時拔除或改指：不接手，維持 `RELEASED`，不自動接回。已開埠成功、解除 release 正在落盤時才拔除者，落盤成功即離開 `RELEASED`，照上表收斂；落盤失敗維持 `RELEASED`。
 
+#### 5.1.1 活動欄位與「板子沒反應」的判斷
+
+`session.list`／`session.get_state` 的 session 物件帶下列活動欄位（`*_age_s` 是距今秒數、取到小數一位；從未發生為 `null`）：
+
+- `last_rx_at`／`last_rx_age_s`：最後一次從 UART 收到資料。
+- `last_tx_at`／`last_tx_age_s`：最後一次記到的 UART 送出（哪些送出會記，兩版不同，見下表）。
+- `idle_for_ms`：上述收、送兩者中較近的一次距今多久。
+- `last_probe_at`：最後一次連線收尾或 readiness 探測（兩版不同，見下表）。
+
+**判斷板子有沒有反應看 `last_rx_age_s`，不要看 `idle_for_ms`。** 送出會把 `idle_for_ms` 拉小：有人持續打字（或 daemon 在探測）時，就算板子完全沒回應，它仍然很小。閒置的板子本來就可能很久沒有輸出，所以 `last_rx_age_s` 大本身不代表故障；剛送過命令或按鍵之後 `last_rx_age_s` 仍是 `null`（從沒收過資料）或持續增加，才值得懷疑，再以 `session self-test` 確認。`last_tx_age_s` 小也不保證真的有位元組上線。
+
+Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
+
+| 項目 | Rust 0.5.0 起 | Python 0.4.x |
+|---|---|---|
+| `last_tx_at`、`last_tx_age_s` | 寫入執行緒每結算一個 TX 工作就更新：登入探測、human 打字、逾時救援鍵都算；送出前被擋下、寫出 0 byte 也算 | 只有命令佇列執行的命令（含 reboot）、逾時救援、`interactive-open`／`interactive-send`、self-test 會更新（self-test 在送出前就記） |
+| `last_probe_at` | attach 收尾（含完全不送探測的情形：passthrough、只供 console 的 profile、boot quiet、帳密未解析）、登入與重探的結果、reboot 恢復到 `READY`、self-test 實際送出探測時 | 只有 self-test 實際送出探測時 |
+| `ATTACHING` 期間（首次接上與重新接上） | 開埠後即公開 `attached_real_path`、`vtty`／`console_count`（PTY console）或 `console_endpoint`（TCP console）、`rx_bytes_last_10s`、`rx_rate_bps` | 登入探測結束才公開。熱插拔後重新接上時，`vtty`／`console_count` 沿用原 console、開埠前就有值（Rust 相同） |
+
+兩版在 `ATTACHING` 期間 `session.console_attach` 都回 `SESSION_NOT_READY`，看到 `vtty` 不代表能接。
+
 ### 5.2 Console 模型
 
 - 每個已掛上 bridge 的 session 都至少有一個 primary console PTY
@@ -194,6 +215,7 @@ sequenceDiagram
   3. `bridge.resume_interactive()` → 恢復 owner、flush deferred buffer 到 UART
 - Human 在 agent 執行期間的按鍵輸入會累積在 deferred buffer（不做 local echo），agent 完成後一次性 flush 到 UART，由 target 自然回顯。
 - **孤兒輸入（Rust 0.5.2 起，BC-28，issue 355）**：console 在回放之前因斷線、`session.console_detach`、reap 或 prune 而離線時，deferred buffer 裡屬於該 client（同一 lifetime）的輸入稱為孤兒輸入。console 紀錄、ownership、vtty 與 mirror lease 仍在離線當下移除；孤兒輸入中到最後一個行終止符（CR 或 LF）為止的完整行保留，於原本的 replay 點照一般 human 回放送出（WAL source 仍為 `human:<原 client_id>`，保留各分段原本的 secret 遮罩，多個 client 維持首次插入順序，並照常開啟 human 行、進入人機仲裁閘門）；line-buffer console 在登入 probe 窗口內放入的整行視為完整行。終止符之後的殘片立即丟棄（`reason=client_gone_fragment`）；離線 30 秒（常數，不可設定）內未送出的丟棄（`client_gone_expired`）；BC-02 失效點（boot_banner、quiet_rearm、reboot_command、recovery、release、flash）照該 reason 丟棄，連線世代改變而未觸發上述失效點時以 `connection_changed` 丟棄；已交給 human TX lane 但尚未送出的孤兒回放不受 30 秒期限限制，遇到失效點時同樣照該 reason 記錄；lane backlog 未清而延後移除 console 紀錄時，切割與 30 秒起算仍在實際離線當下；回放已出列、client 才離線而該回放又被撤銷放回前端時，放回當下依同一 lifetime 合併後的內容照同一規則切割（殘片記 `client_gone_fragment`），失效時照實際失效點的 reason 記錄。line-buffer console 的孤兒整行照一般 line 規則提交：任一來源分段在接收當下處於密碼窗口即整行以 secret 處理（line 命令以整行為遮罩單位），超過 line 上限被 line editor 整行丟棄時記 `line_overflow`、arbiter 拒收時記 `line_rejected`；human TX backlog 溢位清掉孤兒回放時記 `backlog_overflow`。孤兒整行交給命令佇列後，在真正開始執行之前仍算未送出，同樣受 30 秒與失效規則約束：離線滿 30 秒仍未開始就不執行（記 `client_gone_expired`，命令紀錄以 `error`／`SESSION_BUSY` 結束、`started_at` 為 null）；排隊期間遇到失效點、佇列沖刷或連線世代改變照該 reason 記錄（recovery 與停機的沖刷記 `recovery`；命令紀錄為 `FLUSHED_BY_RECOVERY`，停機為 `FLUSHED_BY_SHUTDOWN`）；被取消或出列時被拒而沒有執行者記 `line_rejected`；開始執行後照一般 human 命令處理。每次丟棄恰寫一筆 WARNING 與一筆 `console_input_rejected` WAL META（reason、client_id、client_lifetime、input_epoch、bytes、`items=1`，不含輸入內容）；每段孤兒輸入只會送出一次或丟棄並記錄一次。沒有孤兒輸入時不排計時器、不多寫紀錄。Python 0.4.x 照舊在 console 離線時無聲刪除該 client 的 deferred 輸入。
+- **清理程序移除 console 時的佇列輸入（Rust 0.5.3 起，BC-28 擴充，issue 416）**：console 不是正常斷線，而是由 `session.console_list` 順便清理（prune：非 primary、已過 2 秒 grace、peer 不在）或 hub 掃描回收（reap：非 internal 的 PTY console、非 owner／suspended owner、已過 grace、沒有外部持有者）時，若該 client（同一 lifetime）在 human TX lane 仍有已受理、尚未出列的佇列項目，比照正常斷線：先結算佇列，再移除 client。結算時每個佇列項目依當下的路由照規則送出一次：仍是 raw owner 照 raw 送出；已失去 ownership 者改走 line 路由，完整行交給命令佇列，client 移除後照常執行。送不出去的照既有失效點（BC-02 失效、裝置移除、release、關機）記一筆 WARNING 與一筆 `console_input_rejected` WAL META，同一 client 的多筆佇列項目合併為一筆（`items` 為筆數）。佇列結算後仍留在 line editor、沒有行終止符的半行，於移除時丟棄並記一筆 `client_gone_fragment`；正常斷線與 `session.console_detach` 的延後移除同樣適用。`ConsoleClose` 在清理當下送出，hub 端不留 fd；結算期間該 console 對外視為已移除：`session.console_list` 不列、`console_count` 不計入、`session.console_detach` 回 `CONSOLE_NOT_FOUND`（不因此關閉該 client 的 human lease，由結算完成後的 lease 刷新收尾），再次清理或 hub 的斷線事件不重複送出、不重複記錄。佇列沒有項目時照原本立即移除，輸出與時序不變。Rust 0.5.1、0.5.2 會無聲刪除這些佇列項目；Python 基線不變。
 - Agent 命令**不再需要等待 human 關閉 minicom**；human lease 在活動視窗內與 agent interactive lease 衝突時仍回 `SESSION_INTERACTIVE_BUSY`，閒置時可 soft-preempt；agent-vs-agent 衝突亦回此碼。
 
 **半行（issue 264）**：human 在 raw interactive 模式下已打、但尚未按 Enter 的半行，早已即時送到 UART。
@@ -352,6 +374,22 @@ Agent 收到 sentinel 後應短暫 sleep 後重試，而非視為錯誤。
 5. `session.interactive_status` 讀畫面
 6. `session.interactive_close` 釋放 lease
 
+**Rust 0.5.3 差異（BC-35，issue 419；Python 0.4.x 沒有）：`command.submit mode=interactive` 遇既有 lease**。命令出列時與 `session.interactive_open` 共用同一套判斷，不再直接以新 lease 取代既有 lease：
+
+| 請求者 | 既有 lease | 結果 |
+|---|---|---|
+| 任何 | 無，或已過期 | 開 lease（不變） |
+| agent | agent（含同一 owner） | 命令以 `error`／`SESSION_INTERACTIVE_BUSY` 結束，附 `interactive_session_id`，零 TX |
+| agent | human，60 秒內有鍵入、無行在途 | 同上，零 TX；human 之後打的字照常送到 UART |
+| agent | human，閒置超過 60 秒 | soft preempt：human 鍵入進延後緩衝；命令結束關閉 lease 後還原 human 並回放 |
+| agent | human，行在途 | 留在佇列（BC-27，不變） |
+| 可信 human | 自己的 human lease | 換新 interactive id（不變） |
+| 可信 human（第二個 console） | 別的 human | 命令出列，raw owner 暫不變（不變） |
+| 可信 human | agent | `SESSION_INTERACTIVE_BUSY`（與 line mode 一致） |
+| 任何 | tick 到期還原中 | `SESSION_INTERACTIVE_BUSY`（不變） |
+
+可信 human 指 bare RPC `source=human` 與 daemon 內部 human console 路徑；明寫 `source=human:<x>` 依 DF-02 按 agent。以新 lease 取代舊 lease 時一併移除舊 id 的索引。同一變更併修兩個既有缺陷：命令被 `command.cancel` 後，不論以 clear、detach、release、daemon 停止或正常結束收尾，命令登錄表的在途指標都會結算，`pending` 不再多算，下一批命令的佇列上限不受影響；op 執行緒 panic 時前景槽釋放，命令以 `error`／`EXCEPTION` 結束（interactive 命令同時關閉自己的 lease），session 轉 `ATTACHED`，daemon 與其他 session 不受影響（Python 基線的 worker 例外為 `SEND_FAILED`）。
+
 若 daemon 內部 human console 路徑送出的 line command（WAL `source=human:*`）未回 prompt，daemon 會優先把該 console 升級成 human interactive，再觸發 recover。這條可信保護只適用於明確標記的內部 console 路徑。RPC 的明寫 `source=human:<x>`（含 `human:cli`）依 DF-02 按 agent 處理；bare RPC `source=human` 則依 OD-74 以原始輸入身分走 human 行為。agent foreground command 仍保留既有 prompt timeout / recover 路徑。
 
 > bootloader recovery lease（`allow_attached=True`）、recovery lease 的 stash/restore、`MAX_RECOVERY_LEASE_S` clamp、`recovery_mode` 欄位語意、idle human lease soft-preempt 與 orphan console liveness 等逐項行為，canonical 規格見 [`openspec/specs/session-interactive/spec.md`](../openspec/specs/session-interactive/spec.md)（#53）。本概覽不再追蹤這些細節。
@@ -499,9 +537,10 @@ dynamic 自動偵測 session 的 COM 編號**依裝置 by-id 字典序確定性�
 - daemon startup 在 spawn 並發 attach threads 之前（`SerialwrapService.start()` 於 `update_devices` / `bootstrap_attach` 之前呼叫 `prepare_dynamic_rank`），對「當下在線的 dynamic 裝置」一次排序配好 COM rank，因此 restart 後 COM↔板對應穩定不變。
 - rank 作用域**只限 dynamic**：explicit YAML `targets`、`session.bind` / `_binding_overrides`、RELEASED 裝置排除在 pool 外，COM 由其權威來源決定。
 - startup 預配（`_pending_com`）的 lifecycle：對應裝置離線時，`update_devices` 會 prune 其 pending，COM 號隨即可被回收（`_next_dynamic_com` 純掃描最低空號）。
-- runtime hotplug：不同 by-id 繼承空出的 DETACHED 槽；同 by-id 重接拿回原槽；active session 的 COM 名在 daemon 存活期間不變。
+- runtime hotplug：不同 by-id 繼承空出的 DETACHED **動態** session 槽；同 by-id 重接拿回原槽；active session 的 COM 名在 daemon 存活期間不變。
+- **YAML target 不被占用（Rust 0.5.3 起，BC-34；issue 412、420）**：YAML `targets` 的 `device_by_id`（Windows 為 COM 名稱）是**真實裝置宣告**——位於 by-id／by-path 目錄之下（`SERIALWRAP_BY_ID_DIR`／`SERIALWRAP_BY_PATH_DIR`，預設 `/dev/serial/by-id`、`/dev/serial/by-path`）、以 `/dev/` 開頭，或形如 `COM<數字>`——時，該 target 離線也不會被別的裝置改綁：新裝置只繼承動態 session 的空槽，沒有就走動態偵測取下一個空 COM，已達 `max_sessions` 時忽略並警告；原板插回仍是 YAML 指定的 COM，YAML target 的帳密不會送到宣告以外的板子。判斷一律用 YAML 原始宣告值，不用 state.json override 的值。寫佔位值（例如 `placeholder`）的 target 照舊由第一塊插入的裝置自動綁定；之後該 target 有了 binding override（自動綁定或 `session bind` 寫入，兩者無法區分），離線時同樣不被占用。state.json 留下的 override 若與真實宣告不同，啟動時沿用並記一筆 WARNING，寫明 COM、宣告值、現值與還原命令 `serialwrap session bind --selector <COM> --device-by-id <宣告值>`。啟動時 state.json 若有舊 session id 的 RELEASED 列、其裝置正好由另一個 YAML target 宣告（例如 target 改了 profile 名稱），該列改歸現在的 target（維持 RELEASED，之後 `device attach` 用 YAML 的 profile），移除舊 id 的 released、binding 與自動 alias，並記 WARNING 與 WAL META `released_row_migrated`；target 已有自己的 RELEASED 列時保留目標的、丟棄舊列；target 在啟動時讀到的原始 bindings 有指到別的裝置的 override（即使已被 issue 186 的過期清理刪除），或同一裝置被兩個 target 宣告時不搬移，前者另記 Y7 WARNING。**同一塊板的其他路徑（Y12）**：裝置來源在同一次掃描中把以實體路徑去重時略過的連結帶出（`DeviceInfo.aliases`；Windows 恆為空），manager 以「掃描保留的路徑、被略過的連結、實體路徑」為同一塊板的名稱集合，只做字串相等比對、不另外解析檔案系統；YAML target 的 `device_by_id`（by-id、by-path 或 `/dev/…`）落在集合內即視為宣告的裝置，接回該 target，不算占用、不寫 override、不記 Y7 WARNING。manager 內部以 session 使用的名稱稱呼該裝置（`device.list` 照舊列出掃描保留的路徑），依序：有 released 列的名稱；裝置在線且名稱已有 session 認領時沿用（在線期間不改名、不在線上把板子轉給別的 session，也不在 YAML target 之間轉手）；YAML target（目前綁定的名稱等於掃描保留路徑者優先，其次其他名稱，YAML 順序，兩個 target 宣告同板不同路徑時只有一個取得）；其他 session；都沒有則是未知裝置。**等待裝置名稱穩定（H1～H4）**：udev 常先建 by-id、稍後才建 by-path 連結。有離線（本次掃描沒有任何裝置的名稱等於它目前的 `device_by_id` 或宣告值）、以真實裝置宣告的 YAML target 時，新出現的未知裝置（以及只由動態 session 認領的裝置）先不 attach、不走動態偵測，等名稱集合連續兩次掃描相同才處理（watcher 約每秒掃描一輪；daemon 啟動時的初次掃描算第一次，watcher 啟動後立即進行的第一輪算第二次，因此板子已插著、連結已齊全時不會多等）；穩定後任一名稱符合宣告即接回該 target，否則照上述未知裝置規則處理。等待期間宣告的名稱一出現即接回該 target，不必等到穩定；名稱集合一直改變時，自第一次看到起最多等 3 秒，之後以當時的名稱集合處理；等待中裝置消失即丟棄，不建 session、不開埠、不留紀錄，再出現時重新計算；多塊板各自計算。沒有這種 target 時立即處理，不增加延遲。等待中的裝置有了持有者就結束等待，之後才出現的宣告名稱依下述 H5 處理，不會被改歸別的 session：手動 `session clear` 與 `session bind` 於受理時結束，`device attach`、`session attach`、`session recover` 於登記開埠時結束；後三者開埠失敗（沒有 session 持有這塊板）即恢復等待，並以最近一次掃描重新判斷歸屬，`session clear` 與 `session bind` 之後開埠失敗則不恢復等待，依下述 H9 處理。偵測或改綁作業進行中才出現宣告的名稱時，作業沿用原名稱做完、不另開第二個 handle：作業建立了 session 依 H5 處理，沒有建立則於下一次掃描完成時接回宣告的 target。板子在兩次掃描之間重新列舉、沿用同一個 tty 但名稱不同時，新名稱視為新出現的未知裝置，同樣等待。**已知限制（H5）**：動態 session 已接上這塊板之後才出現符合宣告的名稱時（例如 by-path 連結晚於 3 秒才出現），不交接、不中斷——該 session 照常使用，執行中的命令不受影響——只記一筆 WARNING，寫明板子目前的 COM、宣告它的 COM 與宣告值，以及「拔插或重啟 daemon 後會回到宣告的 COM」；只在動態 session 真的持有這塊板時才記，同一組（板、target）只記一次，裝置離線後才會再記。之後拔插或重啟 daemon，照上述規則回到宣告的 target。**沒有持有者的板子（H9）**：動態 session 認領了板子，但沒有 session 持有它的 handle、也沒有開埠在途（例如開埠失敗而停在 `DETACHED`）時，不算已接上；之後的掃描出現符合宣告的名稱即回宣告的 target，不記 H5 的 WARNING，動態 session 留在 `DETACHED`、`last_error` 不變。宣告的名稱在開埠途中出現時，先等這次開埠結束再判斷：成功依 H5、失敗依本條。名稱集合沒有變化時照舊不自動重試（BC-12）；`RELEASED`、`FLASHING` 與停止流程進行中的 session 不適用，維持各自的規則。宣告的 target 自己以 state.json 沿用的同板 override 在線、宣告名稱晚出現時（H6），不重新開埠、override 保留，下次 attach（含不拔插的 `session clear`、`session recover --force`，以及對 DETACHED target 的 `device attach`、`session attach`、`session recover`）或重啟時照宣告值接上並清掉 override；`device release` 之後的 `device attach` 不算在內：RELEASED 的占用保護優先，仍照 override 接上（外部仍占用時回 `DEVICE_STILL_HELD`、維持 RELEASED），override 留到下一次一般 attach 或重啟 daemon 時才清掉；下次 attach 時 target 尚未 DETACHED（例如舊 bridge 仍在關閉）或照宣告值的改綁未被受理，之後每次裝置掃描再照宣告值改綁，接上後清掉 override。自動流程不會停止、撤銷或改綁另一個在線 session（H8）；宣告的 target 為 `RELEASED`、它的名稱在別的 session 接上同一塊板之後才出現時亦同，該 session 照常使用。啟動時 rank 以同一規則排除已認領的裝置。state.json 沿用的 Y7 override 與宣告值是同一塊板的名稱時，照宣告值接上並清掉 override（記一筆清除 WARNING），不記 Y7 WARNING：daemon 的 Y7 WARNING 延到初次裝置掃描之後依掃描結果發出，該次掃描確認是同一塊板者不發；裝置不在線、無法判斷時沿用 override，Y7 WARNING 寫明可能是同一塊板的另一個路徑，之後的掃描確認是同一塊板時同樣照宣告值接上並清掉。`session bind` 綁到線上裝置的其他名稱時，以最近一次掃描結果重新命名後接上；指定的名稱（正式名稱或別名）所屬的板子由另一個 session 持有時，回 `DEVICE_ALREADY_BOUND`、沒有任何副作用（H7），同一 session 改用自己所持板子的別名照常允許。Python 0.4.x 不變。
 
-**by-path tiebreak（TODO）**：`device_sort_key` 已接受 by-path 參數作為同 by-id（如同款 CH340）的次序 tiebreak，但 end-to-end 完整支援為 **TODO**——需 `DeviceInfo.by_path` 欄位接上資料來源，在此之前 `_by_path_for` 一律回 None、rank 僅依 by-id。
+**by-path tiebreak（TODO）**：`device_sort_key` 已接受 by-path 參數作為同 by-id（如同款 CH340）的次序 tiebreak，但 end-to-end 完整支援為 **TODO**——需 `DeviceInfo.by_path` 欄位接上資料來源，在此之前 `_by_path_for` 一律回 None、rank 僅依 by-id。（Rust 0.5.3 起 `DeviceInfo.aliases` 已帶出同一塊板被去重的 by-path 連結，目前只供上述 Y12 比對使用，rank tiebreak 仍未接上。）
 
 **on-demand `session renumber` 已 defer 至 follow-up**：把執行期漂移的 COM snap 回 sorted by-id 序的 RPC/CLI，因強制重編 active session 牽動 bridge callback / flash state / lease reverse-link，須改以「拆 bridge → 改號 → 重 attach」另案重做，本版不含。
 
@@ -662,6 +701,14 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 - `loss_flag`
 - `meta`
 
+查詢（`log.tail_raw`、`log.tail_text`、`wal.range`）只讀現行 WAL 檔，輪替歸檔 `raw.wal.ndjson.<ts>` 不列入：
+
+- latest 模式（`log.tail_*` 不帶 `from_seq` 或為 null）回最新 N 筆；範圍模式（帶 `from_seq`）回 seq 大於 `from_seq` 的記錄，`limit` 滿時 `truncated=true`。
+- **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272）**：`log.tail_raw`／`log.tail_text` 的範圍模式回應在 `wal_file_exists` 之後多 `available_from_seq`（現行檔第一筆可見記錄的 seq，沒有記錄時為 null）與 `rotated_out`（`from_seq+1` 小於 `available_from_seq` 時為 true，表示 `from_seq` 之後有記錄已輪替到歸檔檔、本次結果不含，需要時直接讀歸檔檔），語意同 `wal.range`；兩欄與記錄取自同一份檔案快照。latest 模式不加這兩欄。Python 0.4.x 沒有這兩欄。
+- **讀法（Rust 0.5.3 起，issue 272）**：latest 模式由檔尾往前分塊讀，湊滿 N 筆即停；範圍模式由寫入端維護的稀疏位移索引（上限 64 KiB）定位後循序讀；`available_from_seq` 只讀現行檔第一列驗證；daemon 啟動以固定緩衝串流掃描取 seq 範圍。查詢開始時取得一次檔案長度，之後（含退回整檔掃描）都以它為界，看不到開始之後追加的記錄；讀檔期間不持有 WAL 寫入鎖。對外結果與 0.5.2 相同（上述 BC-36 兩欄除外）。
+- **外部改動（issue 272）**：WAL 是 daemon 專有、只往後加的檔案。範圍查詢採用索引時，由讀取端驗證檔案身分、長度、第一列、索引指到的那一列（列首、能解析、seq 相同）與記錄長度之前 64 bytes 的尾端；任何一項不符就放棄索引、從檔頭掃描，直到下一個新檔。寫入端另以每次寫入前既有的路徑 `stat` 比對長度，不符即放棄索引。因此外部刪除、改名、整檔替換、截斷，以及截斷後又長回（下列限制的情形除外），結果都與 0.5.2 相同。
+  - **限制**：外部以同一個 inode 原地改寫中間的列，而長度、第一列、索引指到的列與尾端都不變時，不保證察覺，範圍查詢可能漏掉被改寫的列。外部截斷後長回到**恰好原長度**、第一列與索引指到的列也相同，且寫入端在下一次採用索引的範圍查詢之前又追加了記錄，同樣不保證察覺：記住的尾端已換成新追加的內容。寫入路徑不為此增加任何系統呼叫；需要確認時，直接讀 WAL 檔或重啟 daemon（啟動會重新掃描整檔）。
+
 ### 10.2 Mirror
 
 檔案：
@@ -697,6 +744,41 @@ Agent 可透過 `session.log_start` / `session.log_stop` 對特定 session 啟�
 line mode 的 `stdout` 會剝掉命令本身的回顯。回顯打到終端寬度（serial console 常見 80 欄）時 shell 會把它折成多行（BusyBox ash 插入 `\r\r\n`、bash readline 補 `" \r"`），此時把開頭幾行接回，只接受「命令原文加上折行插入的字元」：命令本身的每個字元（含空白）都必須依序出現，只有換行或多出的一個空白可以跳過，插入點彼此至少相隔 20 個字元，回顯須從第一行開始（容許前面殘留 prompt）並結束在行尾；單行回顯已剝掉時不再重複比對。因此 echo 關閉時，輸出剛好等於命令去掉空白（例如 `cat file` 印出 `catfile`）不會被誤當回顯。
 
 background mode 的 `command.result_tail` 在 capture 尚未建立時，會回傳 `from_seq=0, last_seq=0` sentinel（詳見 6.2 fallback 說明）。
+
+### 10.6 daemon 控制平面記錄（issue 171）
+
+daemon 的啟停、endpoint、取鎖、session 狀態轉移、閘門與裝置變動等控制平面事件寫到 stderr 與記錄檔；
+完整記錄清單與欄位以 `contracts/daemon_logging.yaml` 的 `rust_records` 為準。
+
+**設定**
+
+| 項目 | 值 |
+| --- | --- |
+| 等級 | `SERIALWRAP_LOG_LEVEL`＝`ERROR`／`WARNING`（預設）／`INFO`／`DEBUG`，不分大小寫；空值視同未設定；其他值退回 `WARNING` 並記一筆 `log_level_invalid`（不轉述原值） |
+| 記錄檔 | `<STATE_DIR>/serialwrapd.log`（預設 `~/.local/state/serialwrap/serialwrapd.log`），權限 0600，超過 4 MiB 改名為 `serialwrapd.log.1`，只留一代 |
+| stderr 行 | 新增記錄為 `<LEVEL> <id> key=value ...`；既有訊息原樣不變 |
+| 記錄檔行 | `<本地時間（毫秒、含時區）> <LEVEL> <內容>` |
+| on-demand | `serialwrap -v daemon start` 以 `INFO`、`-vv` 以 `DEBUG` 啟動 daemon（其他命令的 `-v` 觸發的自動啟動與 `daemon restart` 不傳等級）；背景 daemon 的 stderr 丟棄，記錄改看記錄檔。daemon 在就緒前結束時還沒有記錄檔：加 `-v` 會多印一行結束碼，以相同參數執行 `serialwrap daemon start --foreground` 可看到原因 |
+| systemd | stderr 進 journal（`journalctl --user -u serialwrap`），記錄檔照寫；等級改由 unit 的 `Environment=SERIALWRAP_LOG_LEVEL=...` 設定 |
+
+預設等級下 stderr 與改版前逐位元組相同；等級只控制新增記錄，既有警告與錯誤訊息不受等級過濾。
+INFO 記錄啟停（`daemon_start`／`daemon_lock`／`daemon_listening`／`daemon_stopping`／`daemon_stop`）、
+`session_state`（含觸發事件與 last_error 代碼）、`session_gate`（quiet、boot_evidence、reconfirm、bootloader 進出）
+與 `device_added`／`device_removed`／`device_changed`；DEBUG 另記每個 RPC 的 method、耗時、結果與 error_code、
+連線開關與 reprobe 排程。記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值
+（執行期路徑、實例鎖與生效的 endpoint 除外，即使由環境變數指定也會記錄）。後端環境變數、無效 endpoint 與 YAML 解析錯誤
+在 stderr 照舊帶原值，記錄檔只留變數或來源名稱、錯誤類別與行列位置。
+
+寫檔由獨立執行緒處理：RPC、RX 與 session 事件只把記錄放進有界佇列（1 MiB，其中 256 KiB 保留給 WARNING 以上），
+不等磁碟；磁碟停住而佇列滿時捨棄新記錄。daemon 停止時在釋放實例鎖前與行程結束前各等記錄寫完，每次最多 2 秒。
+quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `action=exit`（最遲約 1 秒）。
+
+**排查**
+
+- 背景 daemon 沒有輸出：看 `<STATE_DIR>/serialwrapd.log`；要看 session 狀態轉移，以 `SERIALWRAP_LOG_LEVEL=INFO` 重新啟動（on-demand 用 `serialwrap -v daemon start`）。
+- stderr 出現一次 `serialwrapd: 無法寫入記錄檔 …`：記錄檔或 state 目錄不可寫（唯讀、磁碟滿、路徑是目錄），或寫檔跟不上而捨棄部分記錄。服務不受影響、記錄仍寫 stderr，修好後約 5 秒內自動恢復寫檔。
+- CLI 連不到 daemon：`serialwrap -v ...` 在錯誤行之後多印一行 `serialwrap: 連線失敗 endpoint=... transport=... source=... errno=...`，顯示實際連線的 endpoint（家目錄以 `~` 表示，TCP 為 `host:port`）、來源與 errno。
+- 參數錯誤、allowlist 拒絕、STATE_DIR 無法建立，以及 Rust runtime 的 abort 訊息只在 stderr；on-demand 背景啟動時改以 `serialwrap daemon start --foreground` 重現。其他執行期目錄建立失敗會記在記錄檔（標示是哪一個目錄）。
 
 ## 10.5 檔案傳輸（file.push / file.pull）
 
@@ -904,6 +986,8 @@ gate、`REMOTE_NOT_SUPPORTED`、`INVALID_ARGS`）且 exit code 非零時：
 
 endpoint 解析失敗與崩潰仍回 1。**attach 回 `ok:true` 的情形**：達 `READY`、`ATTACHING`（fresh attach 進行中／async accept）、`RELEASED`（裝置已 release／`released_by_id`，回 `released:true` + `recommended_action=device_attach`，需 `device attach` 重取）、`platform=passthrough`（不論 `ready_probe`，停 `ATTACHED` 即成功）。
 
+> **`command.submit` 入列前拒絕附 `session`（Rust 0.5.0 起，BC-44；Python 0.4.x 沒有）**：請求通過 RPC 層的輸入驗證、但在命令佇列入列前被拒時（`CMD_TOO_LONG`、`CMD_CONTAINS_NEWLINE`、`SESSION_QUEUE_FULL`，以及正常運作到不了的「佇列未註冊」`SESSION_NOT_READY`），Rust 回應另附 `session`（當下快照）；`error_code`、`hint`、CLI 結束碼與 Python 相同（`max_console_line_chars` 造成的 `CMD_TOO_LONG` 本身是 Rust-only，見 BC-10）。依 session 狀態與 quiet 閘門的拒絕，兩版本來就附 `session`。RPC 層驗證失敗（`INVALID_COMPLETION_REGEX`、`SOURCE_RESERVED`、`INVALID_EXPECT_REBOOT`、`EXPECT_REBOOT_MODE_UNSUPPORTED`、`INVALID_ARGS`、`SESSION_NOT_FOUND`）與停機交接凍結（`FLUSHED_BY_SHUTDOWN`，`reason=handoff_frozen`）兩版都不附。
+
 ## 12. `minicom_router.sh` 行為
 
 1. 確認 daemon 存活，必要時自動啟動
@@ -1028,7 +1112,7 @@ targets:
 
 **觸發條件**：
 - 裝置的 `by_id` 路徑不在任何已建立 session 的 `device_by_id` 中
-- 也沒有 DETACHED session 可重新綁定
+- 也沒有 DETACHED session 可重新綁定（Rust 0.5.3 起只計動態 session 與從未綁定過的佔位 YAML target；真實裝置宣告的 YAML target、已有 binding override 的 YAML target 離線時不被占用，見 §8.4，BC-34）
 - `templates` 列表非空（由 `load_profiles()` 從 YAML `profiles` 區段載入）
 - 現有 session 總數未達 `max_sessions`
 

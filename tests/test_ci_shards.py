@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.ci import exclusions  # noqa: E402
 from scripts.ci import shard_tests as st  # noqa: E402
 
 WEIGHTS_JSON = ROOT / "scripts/ci/test_weights.json"
@@ -460,6 +461,28 @@ def test_verify_rejects_unsuccessful_shard_job_result(tmp_path, result):
 
 
 @pytest.mark.memory_only
+def test_verify_can_forbid_runtime_skips(tmp_path):
+    """黑箱匯總不接受執行時的 skip：不執行的測試只能由清單列出。其他環境（預設）照舊接受。"""
+    docs = _shard_docs()
+    docs[1]["results"][0]["outcome"] = "skipped"
+    assert _problems(tmp_path / "allowed", docs) == []
+    problems = _problems(tmp_path / "forbidden", docs, forbid_skips=True)
+    assert len(problems) == 1 and docs[1]["results"][0]["nodeid"] in problems[0]
+    assert _problems(tmp_path / "clean", _shard_docs(), forbid_skips=True) == []
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("outcome", ["xfailed", "xpassed"])
+def test_verify_can_forbid_expected_failures(tmp_path, outcome):
+    """標成 xfail（含 `run=False` 根本不執行）同樣是不算數的測試：黑箱匯總只接受 passed。其他環境照舊接受。"""
+    docs = _shard_docs()
+    docs[1]["results"][0]["outcome"] = outcome
+    assert _problems(tmp_path / "allowed", docs) == []
+    problems = _problems(tmp_path / "forbidden", docs, forbid_skips=True)
+    assert len(problems) == 1 and docs[1]["results"][0]["nodeid"] in problems[0] and outcome in problems[0]
+
+
+@pytest.mark.memory_only
 def test_verify_rejects_junit_missing_or_different(tmp_path):
     """junit 由 pytest 本身寫出，與外掛記錄的執行結果互為獨立來源，兩者必須逐支相同。"""
     docs = _shard_docs()
@@ -611,7 +634,7 @@ def test_merge_rejects_missing_shard_files(tmp_path):
 
 @pytest.mark.memory_only
 def test_weights_are_regenerated_from_shard_reports(tmp_path):
-    """多次執行取平均；其他環境的權重不動；只有大檔記到函式層級；新測試只平均有出現的那幾次。"""
+    """多次執行逐檔取最慢的一次；其他環境的權重不動；只有大檔記到函式層級；只在部分執行出現的新測試照樣計入。"""
     def run(name: str, big: float, extra: list[str]) -> Path:
         docs = _shard_docs(suite=SUITE + extra)
         for doc in docs:
@@ -625,10 +648,10 @@ def test_weights_are_regenerated_from_shard_reports(tmp_path):
         "windows": {"source": "keep", "default_test_s": 3.0, "files": {"tests/x.py": 1.0}, "units": {}}}}), encoding="utf-8")
     st.update_weights(out, "linux", [st.load_shard_inputs(first), st.load_shard_inputs(second)], source="測試", unit_detail_s=300.0)
     weights = st.load_weights(out, "linux")
-    assert weights.files["tests/test_f03.py"] == pytest.approx(480.0)
+    assert weights.files["tests/test_f03.py"] == pytest.approx(560.0)
     assert weights.files["tests/test_f00.py"] == pytest.approx(2.0)
     assert weights.files["tests/test_new.py"] == pytest.approx(0.5)
-    assert weights.units == {f"tests/test_f03.py::test_{i}": 120.0 for i in range(4)}
+    assert weights.units == {f"tests/test_f03.py::test_{i}": 140.0 for i in range(4)}
     assert st.load_weights(out, "windows").files == {"tests/x.py": 1.0}
 
 
@@ -696,12 +719,12 @@ def _run_shard(root: Path, index: int, count: int, *more: str) -> subprocess.Com
     )
 
 
-def _verify_cli(root: Path, count: int, *more: str) -> subprocess.CompletedProcess:
+def _verify_cli(root: Path, count: int, *more: str, excluded_args: list[str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(ROOT / "scripts/ci/shard_tests.py"), "verify", "--env", "linux", "--shards", str(count),
          "--needs-result", "success", "--reports", str(root / "out"), "--weights", str(root / "w.json"),
          "--expect-re2", "present" if _re2_present_here() else "absent",
-         "--expect-excluded", "tests/test_beta.py::test_excluded", *more],
+         *(excluded_args or ["--expect-excluded", "tests/test_beta.py::test_excluded"]), *more],
         cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
         env={**os.environ, "PYTHONUTF8": "1"},
     )
@@ -764,10 +787,58 @@ def test_real_pytest_rejects_unusable_shard_options(tmp_path):
     assert not stale.exists(), "被拒絕的執行不得留下上一輪的報告冒充結果"
 
 
-# ---------------------------------------------------------------- 6. 提交的權重檔與 workflow 批數
+# ---------------------------------------------------------------- 6. 不執行的測試清單
 
 
-SHARD_JOBS = {"linux": "pytest-shard", "windows": "pytest-windows-shard"}
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not json",
+        "[]",
+        '{"schema": "other", "tests": {}}',
+        '{"schema": "ci-exclusions.v1", "tests": ["tests/a.py::x"]}',
+        '{"schema": "ci-exclusions.v1", "tests": {"tests/a.py::x": " "}}',
+        '{"schema": "ci-exclusions.v1", "tests": {"tests/a.py::x": null}}',
+        '{"schema": "ci-exclusions.v1", "tests": {"tests/a.py::x": "甲", "tests/a.py::x": "乙"}}',
+        '{"schema": "ci-exclusions.v1", "tests": {"tests/b.py::x": "甲", "tests/a.py::x": "乙"}}',
+    ],
+    ids=["bad-json", "not-object", "schema", "not-mapping", "blank-reason", "no-reason", "duplicate", "unsorted"],
+)
+def test_exclusion_list_is_validated(tmp_path, payload):
+    path = tmp_path / "list.json"
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(exclusions.ExclusionError):
+        exclusions.load(path)
+
+
+@pytest.mark.process_rpc
+def test_verify_cli_compares_the_exclusion_list_exactly(tmp_path):
+    """清單多一支或少一支都失敗；清單本身不合格式也失敗。"""
+    root = _project(tmp_path)
+    for index in (1, 2):
+        assert _run_shard(root, index, 2).returncode == 0
+    path = root / "excluded.json"
+
+    def check(tests: dict[str, str]) -> subprocess.CompletedProcess:
+        path.write_text(json.dumps({"schema": "ci-exclusions.v1", "tests": tests}), encoding="utf-8")
+        return _verify_cli(root, 2, excluded_args=["--expect-excluded-file", str(path)])
+
+    exact = {"tests/test_beta.py::test_excluded": "示範"}
+    assert check(exact).returncode == 0
+    missing = check({})
+    assert missing.returncode == 1 and "tests/test_beta.py::test_excluded" in missing.stdout
+    extra = check({**exact, "tests/test_gamma.py::test_a": "其實有執行"})
+    assert extra.returncode == 1 and "tests/test_gamma.py::test_a" in extra.stdout
+    assert check({"tests/test_beta.py::test_excluded": ""}).returncode == 1
+
+
+# ---------------------------------------------------------------- 7. 提交的權重檔與 workflow 批數
+
+
+SHARD_JOBS = {
+    "linux": ("tests.yml", "pytest-shard"), "windows": ("tests.yml", "pytest-windows-shard"), "rust-blackbox": ("rust.yml", "rust-linux-blackbox"),
+}
 SHARD_LIMIT_S = 35 * 60
 
 
@@ -779,8 +850,9 @@ def test_committed_weights_keep_every_shard_under_the_limit(env):
     detailed = {st.nodeid_file(unit) for unit in weights.units}
     assert detailed <= set(weights.files)
     nodeids = [f"{f}::test_x" for f in weights.files] + list(weights.units)
-    workflow = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8"))
-    shards = workflow["jobs"][SHARD_JOBS[env]]["strategy"]["matrix"]["shard"]
+    name, job = SHARD_JOBS[env]
+    workflow = yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+    shards = workflow["jobs"][job]["strategy"]["matrix"]["shard"]
     plan = st.build_plan(nodeids, weights, len(shards))
     assert max(plan.planned_s) <= SHARD_LIMIT_S, [round(s) for s in plan.planned_s]
 

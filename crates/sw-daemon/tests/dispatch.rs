@@ -129,6 +129,7 @@ fn wp510r_i25_rpc_timed_out_bind_late_completion_allows_replug() {
         DeviceInfo {
             by_id: BY_ID_A.into(),
             real_path: REAL_A.into(),
+            aliases: Vec::new(),
         },
     )]);
     r.wait_state("COM0", "READY");
@@ -177,6 +178,7 @@ fn gpx_rpc_bind_timeout_then_replug_persists_binding() {
         DeviceInfo {
             by_id: BY_ID_A.into(),
             real_path: REAL_A.into(),
+            aliases: Vec::new(),
         },
     )]);
     r.wait_state("COM0", "READY");
@@ -230,7 +232,7 @@ fn wp510r_i25_rpc_late_delivery_registration_cannot_revert_current_path() {
     entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     actor_resume.send(()).unwrap();
     query.join().unwrap();
-    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: "/fake/i25-new".into() })]);
+    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: "/fake/i25-new".into(), aliases: Vec::new() })]);
     r.wait_state("COM0", "READY");
     let before = r.call("session.self_test", r#"{"selector":"COM0"}"#);
     resume_tx.send(()).unwrap();
@@ -3806,6 +3808,135 @@ fn wal_range_keys_without_truncated() {
     );
 }
 
+/// issue 272（BC-36，rulings v053 W6）：range 模式的 `log.tail_raw`／`log.tail_text` 附 `available_from_seq`、
+/// `rotated_out`（緊接 `wal_file_exists` 之後），語意同 `wal.range`：`rotated_out = from_seq + 1 < available_from_seq`。
+#[test]
+fn i272_log_tail_range_mode_keys_include_rotation_fields() {
+    let r = ServiceRig::ready_shell();
+    for (method, body_key) in [("log.tail_raw", "records"), ("log.tail_text", "lines")] {
+        let resp = r.call(method, r#"{"com":"COM0","from_seq":0}"#);
+        assert_eq!(
+            keys(&resp),
+            [
+                "ok",
+                body_key,
+                "returned",
+                "from_seq",
+                "last_seq",
+                "current_seq",
+                "truncated",
+                "wal_path",
+                "wal_file_exists",
+                "available_from_seq",
+                "rotated_out",
+                "version"
+            ],
+            "{method}"
+        );
+        assert_eq!(resp.get("available_from_seq"), Some(&PyValue::from(1i64)), "{method}");
+        assert_eq!(resp.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+        // 與 wal.range 對同一起點的判斷一致（含負數與超過現行檔的起點）。
+        for from_seq in [-5i64, 0, 1, 3, 99_999_999_999] {
+            let tail = r.call(method, &format!(r#"{{"com":"COM0","from_seq":{from_seq}}}"#));
+            let range = r.call("wal.range", &format!(r#"{{"from_seq":{from_seq},"limit":1}}"#));
+            assert_eq!(
+                (tail.get("available_from_seq"), tail.get("rotated_out")),
+                (range.get("available_from_seq"), range.get("rotated_out")),
+                "{method} from_seq={from_seq}"
+            );
+        }
+    }
+}
+
+/// issue 272（W6）：latest 模式不加這兩個欄位（未帶 from_seq 或帶 null）。
+#[test]
+fn i272_log_tail_latest_mode_has_no_rotation_fields() {
+    let r = ServiceRig::ready_shell();
+    for method in ["log.tail_raw", "log.tail_text"] {
+        for params in [r#"{"com":"COM0"}"#, r#"{"com":"COM0","from_seq":null}"#] {
+            let resp = r.call(method, params);
+            assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{method} {params}");
+            assert!(
+                resp.get("available_from_seq").is_none() && resp.get("rotated_out").is_none(),
+                "{method} {params}：latest 模式不得帶輪替欄位"
+            );
+        }
+    }
+}
+
+/// issue 272（W6）：請求起點早於現行檔第一筆時 `rotated_out=true`，`available_from_seq` 為現行檔第一筆。
+#[test]
+fn i272_log_tail_range_reports_rotated_out_when_from_seq_precedes_current_file() {
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    // 以外部替換模擬輪替後的現行檔：第一筆 seq 為 100。
+    let mut content = String::new();
+    for seq in 100..=105 {
+        content.push_str(&format!(
+            "{{\"seq\":{seq},\"com\":\"COM0\",\"dir\":\"RX\",\"payload_b64\":\"YQ==\"}}\n"
+        ));
+    }
+    r.wfs.external_replace(&path, content.as_bytes());
+    for method in ["log.tail_raw", "log.tail_text"] {
+        let before = r.call(method, r#"{"com":"COM0","from_seq":5,"limit":2}"#);
+        assert_eq!(before.get("available_from_seq"), Some(&PyValue::from(100i64)), "{method}");
+        assert_eq!(before.get("rotated_out"), Some(&PyValue::Bool(true)), "{method}");
+        assert_eq!(before.get("truncated"), Some(&PyValue::Bool(true)), "{method}");
+        // from_seq + 1 == available：起點正好是現行檔第一筆，沒有被輪替掉。
+        let at = r.call(method, r#"{"com":"COM0","from_seq":99}"#);
+        assert_eq!(at.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+        let inside = r.call(method, r#"{"com":"COM0","from_seq":102}"#);
+        assert_eq!(inside.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+        assert_eq!(inside.get("available_from_seq"), Some(&PyValue::from(100i64)), "{method}");
+    }
+    let range = r.call("wal.range", r#"{"from_seq":5,"limit":1}"#);
+    assert_eq!(range.get("rotated_out"), Some(&PyValue::Bool(true)));
+    assert_eq!(range.get("available_from_seq"), Some(&PyValue::from(100i64)));
+}
+
+/// issue 272（W6）：現行檔存在但沒有可解析的列：`available_from_seq` 為 null、`rotated_out=false`。
+#[test]
+fn i272_log_tail_range_without_rows_reports_null_available() {
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    r.wfs.external_replace(&path, b"not json\n");
+    for method in ["log.tail_raw", "log.tail_text"] {
+        let resp = r.call(method, r#"{"com":"COM0","from_seq":0}"#);
+        assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{method}");
+        assert_eq!(resp.get("available_from_seq"), Some(&PyValue::Null), "{method}");
+        assert_eq!(resp.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+    }
+}
+
+/// issue 272（W6）：`from_seq` 沒有上限；取到整數上限時沒有後繼 seq，三個方法都回 `rotated_out=false`，不得溢位。
+#[test]
+fn i272_range_methods_accept_max_from_seq_without_overflow() {
+    let r = ServiceRig::ready_shell();
+    let max = i128::MAX;
+    for (method, params) in [
+        ("log.tail_raw", format!(r#"{{"com":"COM0","from_seq":{max}}}"#)),
+        ("log.tail_text", format!(r#"{{"com":"COM0","from_seq":{max}}}"#)),
+        ("wal.range", format!(r#"{{"from_seq":{max},"to_seq":0,"limit":10}}"#)),
+    ] {
+        let resp = r.call(method, &params);
+        assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{method}：{resp:?}");
+        assert_eq!(resp.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+    }
+}
+
+/// issue 272（W6）：WAL 檔不存在時維持 issue 189 的 `WAL_MISSING`，不帶輪替欄位。
+#[test]
+fn i272_log_tail_range_missing_wal_keeps_wal_missing() {
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    r.wfs.external_unlink(&path);
+    for method in ["log.tail_raw", "log.tail_text"] {
+        let resp = r.call(method, r#"{"com":"COM0","from_seq":0}"#);
+        assert_eq!(resp.get("error_code"), Some(&PyValue::from("WAL_MISSING")), "{method}");
+        assert!(resp.get("rotated_out").is_none(), "{method}");
+    }
+}
+
 #[test]
 fn wal_current_seq_shape() {
     let r = ServiceRig::ready_shell();
@@ -5510,6 +5641,7 @@ fn issue281_late_com_assignment_re_resolves_existing_alias() {
             DeviceInfo {
                 by_id: BY_ID_A.into(),
                 real_path: REAL_A.into(),
+                aliases: Vec::new(),
             },
         ),
         (
@@ -5517,6 +5649,7 @@ fn issue281_late_com_assignment_re_resolves_existing_alias() {
             DeviceInfo {
                 by_id: BY_ID_B.into(),
                 real_path: REAL_B.into(),
+                aliases: Vec::new(),
             },
         ),
     ]);
@@ -6025,6 +6158,7 @@ fn watcher_delta_rebind_is_visible_through_service_rpc() {
     let device = DeviceInfo {
         by_id: BY_ID_A.to_string(),
         real_path: REAL_A.to_string(),
+        aliases: Vec::new(),
     };
     let send_delta = |added: Vec<DeviceInfo>, removed: Vec<DeviceInfo>, snapshot: Vec<(String, DeviceInfo)>| {
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
@@ -8837,6 +8971,21 @@ fn wp510_b_placeholder_rig() -> ServiceRig {
     )
 }
 
+/// `wp510_b_placeholder_rig` 的變體：COM0／COM1 的 YAML target 寫佔位值、從未綁定過（只插 usb-G），兩者維持
+/// DETACHED。BC-34 起宣告真實裝置的 YAML target 不再被別的裝置改綁，只有這類 target 與動態 session 是改綁候選。
+fn wp510_b_unbound_placeholder_targets_rig() -> ServiceRig {
+    ServiceRig::build_with_loaded_state(
+        RigSpec {
+            yaml: "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, device_by_id: placeholder-0}\n  - {com: COM1, profile: t, device_by_id: placeholder-1}\n".to_string(),
+            devices: vec![(WP510_PLACEHOLDER_BY_ID.to_string(), WP510_REAL_G.to_string())],
+            explicit_target_count: 2,
+            allowlist: None,
+            wait_ready: Vec::new(),
+        },
+        wp510_b_placeholder_loaded_state(),
+    )
+}
+
 fn wp510_b_assert_placeholder_bind_is_early_and_side_effect_free(r: &ServiceRig, by_id: &str) {
     assert_eq!(
         r.mgr.released_placeholder(WP510_PLACEHOLDER_SID),
@@ -9172,7 +9321,7 @@ fn wp510_rpc_placeholder_offline_and_held_remain_blocked() {
                 let by_id = s(&row, "by_id").to_string();
                 (by_id != WP510_PLACEHOLDER_BY_ID).then(|| {
                     let real_path = s(&row, "real_path").to_string();
-                    (by_id.clone(), DeviceInfo { by_id, real_path })
+                    (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
                 })
             })
             .collect();
@@ -10945,6 +11094,7 @@ fn wp510_review10_rpc_release_timeout_then_late_redetect_finish_completes_releas
         DeviceInfo {
             by_id: WP510_R10_BY_ID_D.to_string(),
             real_path: WP510_R10_REAL_D.to_string(),
+            aliases: Vec::new(),
         },
     )];
     r.mgr.update_devices(&[]);
@@ -11021,7 +11171,7 @@ fn wp510_review7_rpc_spawn_after_retirement_enospc_adopts_preopened_handle() {
         .filter_map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id != WP510_FREE_BY_ID).then(|| (by_id.clone(), DeviceInfo { by_id, real_path }))
+            (by_id != WP510_FREE_BY_ID).then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     r.mgr.update_devices(&without_free);
@@ -11056,7 +11206,7 @@ fn wp510_review7_hotplug_after_retirement_enospc_closes_preopened_handle() {
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path })
+            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let without: Vec<_> = full
@@ -11633,7 +11783,7 @@ fn wp510_review7_hotplug_after_unconfirmed_close_does_not_reopen() {
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path })
+            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let without: Vec<_> = full
@@ -11668,7 +11818,7 @@ fn wp510_review7_rpc_bind_to_unconfirmed_close_by_id_does_not_reopen() {
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path })
+            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let without: Vec<_> = full
@@ -11924,6 +12074,7 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
         DeviceInfo {
             by_id: BY_ID_A.to_string(),
             real_path: REAL_A.to_string(),
+            aliases: Vec::new(),
         },
     )]);
 
@@ -12922,6 +13073,7 @@ fn wp510r_r4_rpc_p8_e25b69c_2_redetect_release_stall_ledger_then_released() {
         DeviceInfo {
             by_id: WP510_R10_BY_ID_D.to_string(),
             real_path: WP510_R10_REAL_D.to_string(),
+            aliases: Vec::new(),
         },
     )];
     r.mgr.update_devices(&[]);
@@ -13136,7 +13288,7 @@ fn wp510r_r5_rpc_p8_a07fdfb_1_device_cancel_then_oserror_keeps_placeholder() {
             } else {
                 s(&row, "real_path").to_string()
             };
-            (by_id.clone(), DeviceInfo { by_id, real_path })
+            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     r.mgr.update_devices(&retargeted);
@@ -13191,7 +13343,7 @@ fn wp510r_r5_rpc_p8_a07fdfb_1_retarget_and_back_before_oserror_retire_keeps_plac
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path })
+            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let retargeted: Vec<(String, DeviceInfo)> = original
@@ -13331,7 +13483,7 @@ fn wp510r_r6_parked_release_wait_after_timeout(
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
             (by_id != WP510_PLACEHOLDER_BY_ID)
-                .then(|| (by_id.clone(), DeviceInfo { by_id, real_path }))
+                .then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     dev.pause_next_close();
@@ -13394,7 +13546,7 @@ fn wp510r_r6_rpc_p8_add3ca0_1_release_stalled_on_parked_unplug_close_completes_l
         .filter_map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id != WP510_PLACEHOLDER_BY_ID).then(|| (by_id.clone(), DeviceInfo { by_id, real_path }))
+            (by_id != WP510_PLACEHOLDER_BY_ID).then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     dev.pause_next_close();
@@ -13544,7 +13696,7 @@ fn wp510r_i23_rpc_offline_invalid_retire_terminal_full_poll_completes_attach() {
     let original: Vec<(String, DeviceInfo)> = r.mgr.list_devices().into_iter().map(|row| {
         let by_id = s(&row, "by_id").to_string();
         let real_path = s(&row, "real_path").to_string();
-        (by_id.clone(), DeviceInfo { by_id, real_path })
+        (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
     }).collect();
     let changed: Vec<_> = original.iter()
         .filter(|(by_id, _)| by_id != WP510_PLACEHOLDER_BY_ID).cloned().collect();
@@ -13646,7 +13798,7 @@ fn wp510r_i24_watcher_closing(late: bool, failed: bool) {
     let original: Vec<(String, DeviceInfo)> = r.mgr.list_devices().into_iter().map(|row| {
         let by_id = s(&row, "by_id").to_string();
         let real_path = s(&row, "real_path").to_string();
-        (by_id.clone(), DeviceInfo { by_id, real_path })
+        (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
     }).collect();
     let changed: Vec<_> = original.into_iter()
         .filter(|(by_id, _)| by_id != WP510_PLACEHOLDER_BY_ID).collect();
@@ -13767,7 +13919,7 @@ fn wp510r_i24_rpc_observer_attach_during_hotplug(duplicate: bool, release: bool)
         entered.send(()).unwrap();
         resume.recv_timeout(Duration::from_secs(10)).unwrap();
     }));
-    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: REAL_A.into() })]);
+    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new() })]);
     opened.recv_timeout(Duration::from_secs(5)).unwrap();
     let record = r.mgr.custody_for_test(BY_ID_A).unwrap();
     assert!(matches!(record.phase, CustodyPhaseSnapshot::Bridged { worker_in_ledger: true, .. }));
@@ -14253,7 +14405,7 @@ fn wp510r_i15_unplug_parked_paused(r: &ServiceRig, dev: &FakeDevice) -> std::thr
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
             (by_id != WP510_PLACEHOLDER_BY_ID)
-                .then(|| (by_id.clone(), DeviceInfo { by_id, real_path }))
+                .then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     dev.pause_next_close();
@@ -14857,9 +15009,10 @@ fn wp510r_i20_rpc_query_and_release_while_reaper_held_close_paused() {
 }
 
 /// P8-849e605-1：正式 RPC 在未接受交接的 close 回條前不得成功；回條後逐位元組比對完整回應。
+/// BC-34：續行改綁的對象改為從未綁定過的佔位 target COM0（宣告真實裝置的 target 不再被改綁）。
 #[test]
 fn wp510r_i20_r2_rpc_release_waits_for_unoffered_close_receipt() {
-    let r = Arc::new(wp510_b_placeholder_rig());
+    let r = Arc::new(wp510_b_unbound_placeholder_targets_rig());
     let dev = r.device(WP510_REAL_G);
     r.fs.fail_next_atomic_write(PalError::io(28, "[Errno 28] No space left on device"));
     let error = r.call_err("device.attach", &format!(r#"{{"selector":"{WP510_PLACEHOLDER_SID}"}}"#));
@@ -14867,6 +15020,7 @@ fn wp510r_i20_r2_rpc_release_waits_for_unoffered_close_receipt() {
     let token = r.mgr.custody_for_test(WP510_PLACEHOLDER_BY_ID).unwrap().token;
     r.mgr.update_devices(&[(WP510_PLACEHOLDER_BY_ID.into(), DeviceInfo {
         by_id: WP510_PLACEHOLDER_BY_ID.into(), real_path: WP510_REAL_G.into(),
+        aliases: Vec::new(),
     })]);
     r.wait_state("COM0", "DETACHED");
     r.wait_state("COM1", "DETACHED");

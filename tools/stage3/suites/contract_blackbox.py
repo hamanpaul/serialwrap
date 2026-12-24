@@ -12,7 +12,8 @@
   所以 adapter 把 side 角色與本側 daemon implementation 傳進 pytest（``SW_STAGE3_SIDE_ROLE``、
   ``SW_STAGE3_DAEMON_IMPLEMENTATION``），並以 ``SW_STAGE3_DAEMON_ID_LOG`` 指定
   ``source/daemon-identity.ndjson``：harness 每次啟動 daemon 寫一列實測身分。這裡只搬進身分列，判定在
-  ``verify_run_identity``：零列記 ``daemon identity missing: <case>``，``auxiliary`` 列不判定。
+  ``verify_run_identity``：零列記 ``daemon identity missing: <case>``，``auxiliary`` 列不判定。處置表標
+  ``daemonless: true`` 的案（本案不啟動 daemon）零列不記違規，並在該案的身分列註記 ``daemonless``；有列時照常核對。
 - dev bundle 建置紀錄（S-G、DP-12）：fixture 把每個 bundle 附加到 ``source/source-build.ndjson``，adapter 收成
   比較器讀的 ``source/source-build.json``；沒有建置 bundle 的案兩個檔都沒有。
 - 環境佐證（S-I）：非預設執行地點在任何 pytest 之前核對佐證檔，缺漏或不符時整側 INFRA。
@@ -118,10 +119,12 @@ FROZEN_TEST_FILES = (
     "scripts/rust/probe_daemon_version.py",    # bb_l15 → prepare_v051_ci_thin_bundles 執行
     # s24-upd-rollback-cross-stage 的 fixture 直接執行；s24-upd-guards 經 bb_l15 → prepare_v051_ci_thin_bundles 執行。
     "scripts/rust/mkbundle.sh",
-    # 以下三支由 mkbundle.sh 以 python3 執行（--release-bundle／--with-com0com 分支；靜態閉包不評估旗標，一併凍結）。
+    # 以下四支由 mkbundle.sh 以 python3 執行（--release-bundle／--with-com0com 分支；靜態閉包不評估旗標，一併凍結）。
     "scripts/rust/check_test_hook_markers.py",
     "scripts/rust/extract_com0com.py",
     "scripts/rust/com0com_digest.py",
+    "scripts/rust/release_symbols.py",          # --release-bundle 寫出並驗證符號目錄（v053 S3）
+    "scripts/rust/bundle_python_runtime.py",    # mkbundle 組 Stage 1／2 的 py/（v053 E3）
 )
 
 # Stage 3 N3（design-newwork §4.1 第 3 點）：正規化規則檔必須以單檔項目 ``{path, sha256}`` 凍結在 ``m.tools``；
@@ -318,6 +321,22 @@ def source_built_daemon_cases(m: Any, side: Any) -> frozenset[str]:
     table, plan = loaded
     return frozenset(case_id for case_id, row in table.exit_rows(plan.exit_id, plan.platform).items()
                      if "daemon" in row.source_built_components())
+
+
+def daemonless_cases(m: Any, side: Any) -> frozenset[str]:
+    """ID-4：凍結處置標 ``daemonless`` 的案（本案不啟動 daemon，身分檔零列不算違規）。
+
+    沒有凍結處置檔或處置無法確立時回傳空集合：零列照記 ``daemon identity missing``（fail closed）。
+    """
+    loaded = _side_plan(m, side)
+    if loaded is None or isinstance(loaded, str):
+        return frozenset()
+    table, plan = loaded
+    return _daemonless_in(table, plan)
+
+
+def _daemonless_in(table: _disposition.DispositionTable, plan: _disposition.ExecutionPlan) -> frozenset[str]:
+    return frozenset(case_id for case_id, row in table.exit_rows(plan.exit_id, plan.platform).items() if row.daemonless)
 
 
 def _load_release(m: Any, side: Any) -> tuple[bytes, dict[str, Any]] | str:
@@ -614,6 +633,7 @@ class _BlackboxRun:
         identity: dict[str, Any],
         rc_values: list[int],
         guard_state: dict[str, Any],
+        daemonless: frozenset[str] = frozenset(),
     ) -> None:
         self.m = m
         self.side = side
@@ -624,6 +644,7 @@ class _BlackboxRun:
         self.identity = identity
         self.rc_values = rc_values
         self.guard_state = guard_state
+        self.daemonless = daemonless
         self.product_fail = False
         self.finalized: set[Path] = set()
         self.repo_root = Path(m.repo_root).resolve()
@@ -671,7 +692,7 @@ class _BlackboxRun:
         deployed = report.get("deployed_content")
         start = _nested(deployed, "start")
         start = start if isinstance(start, Mapping) else {}
-        return {
+        row = {
             "case_id": case_id,
             "runner": RUNNER,
             "run_index": str(RUN_INDEX),
@@ -686,6 +707,10 @@ class _BlackboxRun:
             "deployed_content": deployed,
             "stage3_context": report.get("stage3_context"),
         }
+        if case_id in self.daemonless and not daemons:
+            # ID-4：凍結處置標 daemonless 且身分檔零列：註記在案結果，讓報告看得出為何沒有身分列；有列時不註記。
+            row["daemonless"] = True
+        return row
 
     def finalize(
         self,
@@ -991,7 +1016,8 @@ def _run_impl(
         return infra(f"case has no disposition row: {_ids(undisposed)}")
 
     blackbox = _BlackboxRun(m, side, inst, run, report_dir=report_dir, notes=notes, identity=identity,
-                            rc_values=rc_values, guard_state=guard_state)
+                            rc_values=rc_values, guard_state=guard_state,
+                            daemonless=frozenset() if loaded_plan is None else _daemonless_in(*loaded_plan))
     blackbox.set_release(*release)
 
     # DP-10：處置規定本側不跑的案先寫 NA 紀錄（不選節點、不啟動 pytest、不耗用 suite 期限、不影響 suite 狀態）；
@@ -1036,7 +1062,11 @@ def _run_impl(
             notes.append(f"{problem} (cases: {label})")
 
     match_paths = release_match_paths(m, side)
-    scan = release_check.settled_exe_scan(probe, match_paths, not_before=not_before)
+    # 2026-12-23 編排者裁決：映像檢查結果交給掃描；沒有確認時 setuid 執行中的程序不得排除。
+    scan = release_check.settled_exe_scan(
+        probe, match_paths, not_before=not_before,
+        image_checked=release_check.launch_images_verified(match_paths),
+    )
     if scan is None:
         notes.append(f"leaked daemon unknown (cases: {label})")
     else:
@@ -1045,6 +1075,7 @@ def _run_impl(
             notes.append(f"leaked daemon: {leaked!r} (cases: {label})")
         audit_notes.extend(
             f"leaked daemon scan excluded: pid={item.pid} comm={name_label(item.comm)} starttime={item.starttime}"
+            f"{release_check.excluded_audit_suffix(item)}"
             for item in scan.excluded
         )
 

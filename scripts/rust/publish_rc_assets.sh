@@ -10,6 +10,8 @@ usage() {
     --linux-bundle <共用證據記錄的 Linux 候選 bundle> \
     --p7-run <P7 gate run 目錄：含 results.json、p7-gate.md、windows-ev01/bundle> \
     --windows-bundle <P7 ev-01 驗證的原始 Windows bundle> \
+    [--linux-symbols <Linux 符號目錄，預設 <--linux-bundle>-debug>] \
+    [--windows-symbols <Windows 符號目錄，預設 <--windows-bundle>-debug>] \
     --slice21-run <Slice 2.1 正式 gate run 目錄> \
     --slice22-report <Slice 2.2 正式 s22-gate.json> \
     --slice24-run <Slice 2.4 正式 gate run 目錄> \
@@ -17,6 +19,11 @@ usage() {
 
 只有在擁有者確認建立該 RC tag 與 GitHub prerelease 後才可執行。
 本工具只封裝 gate 已驗證的 Linux／Windows 候選 bundle，不會建置或修改執行檔；輸出目錄不得已存在。
+Linux bundle 同時封裝成 .tar.gz 與 .tar.xz（v053 E3；同一個 tar 串流，逐檔相同，兩者都列進 SHA256SUMS）。
+符號目錄是 mkbundle（--symbols-out／-SymbolsOut）與同一次建置一起產生的除錯資訊，另封裝成
+serialwrap-<版本>-linux-x86_64-debug.tar.gz 與 serialwrap-<版本>-windows-x86_64-debug.zip；與 bundle 不配對即拒絕。
+gate_shared.sh 的 Linux 候選符號在 target/s2-par/gpz/gate-shared/<run-id>/candidate-bundle-debug（不在共用證據目錄內），
+須以 --linux-symbols 明確指定。
 Release 頁面內容由 scripts/rust/release_notes.py 依 changelog.d/ 產生（含相對上一個 RC 的變更）；上一個 RC 的 tag 須在本機（git fetch --tags）。
 EOF
 }
@@ -26,6 +33,8 @@ TAG=""
 SHARED_EVIDENCE=""
 LINUX_BUNDLE=""
 WINDOWS_BUNDLE=""
+LINUX_SYMBOLS=""
+WINDOWS_SYMBOLS=""
 P7_RUN=""
 SLICE21_RUN=""
 SLICE22_REPORT=""
@@ -39,6 +48,8 @@ while (($#)); do
     --shared-evidence) (($# >= 2)) || { usage >&2; exit 2; }; SHARED_EVIDENCE="$2"; shift 2 ;;
     --linux-bundle) (($# >= 2)) || { usage >&2; exit 2; }; LINUX_BUNDLE="$2"; shift 2 ;;
     --windows-bundle) (($# >= 2)) || { usage >&2; exit 2; }; WINDOWS_BUNDLE="$2"; shift 2 ;;
+    --linux-symbols) (($# >= 2)) || { usage >&2; exit 2; }; LINUX_SYMBOLS="$2"; shift 2 ;;
+    --windows-symbols) (($# >= 2)) || { usage >&2; exit 2; }; WINDOWS_SYMBOLS="$2"; shift 2 ;;
     --p7-run) (($# >= 2)) || { usage >&2; exit 2; }; P7_RUN="$2"; shift 2 ;;
     --slice21-run) (($# >= 2)) || { usage >&2; exit 2; }; SLICE21_RUN="$2"; shift 2 ;;
     --slice22-report) (($# >= 2)) || { usage >&2; exit 2; }; SLICE22_REPORT="$2"; shift 2 ;;
@@ -58,6 +69,10 @@ if [[ -z "$TAG" || -z "$SHARED_EVIDENCE" || -z "$LINUX_BUNDLE" || -z "$P7_RUN" |
   usage >&2
   exit 2
 fi
+
+# 符號目錄預設為 mkbundle 的預設輸出位置（bundle 旁的 <bundle>-debug）。
+LINUX_SYMBOLS="${LINUX_SYMBOLS:-${LINUX_BUNDLE%/}-debug}"
+WINDOWS_SYMBOLS="${WINDOWS_SYMBOLS:-${WINDOWS_BUNDLE%/}-debug}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 OUT="$(realpath -m -- "$OUT")"
@@ -134,6 +149,8 @@ python3 "$ROOT/scripts/rust/release_assets.py" prepare-rc-assets \
   --tag-commit "$TAG_COMMIT" \
   --linux-bundle "$LINUX_BUNDLE" \
   --windows-bundle "$WINDOWS_BUNDLE" \
+  --linux-symbols "$LINUX_SYMBOLS" \
+  --windows-symbols "$WINDOWS_SYMBOLS" \
   --guide "$ROOT/docs/rust-refactor/stage2-rc-install.md" \
   --out-dir "$OUT"
 
@@ -151,6 +168,9 @@ gh release create "$TAG" "${GH_ARGS[@]}" \
   --verify-tag --prerelease --title "$TAG" \
   --notes-file "$NOTES" \
   "$OUT/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
+  "$OUT/serialwrap-${VERSION}-linux-x86_64.tar.xz" \
   "$OUT/serialwrap-${VERSION}-windows-x86_64.zip" \
+  "$OUT/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" \
+  "$OUT/serialwrap-${VERSION}-windows-x86_64-debug.zip" \
   "$OUT/SHA256SUMS" "$OUT/RC-INSTALL.md"
 printf 'RC assets prepared and published: %s\n' "$TAG"

@@ -2,9 +2,20 @@
 //!
 //! 所有函式只看傳入的文字，不假設 RX 視窗大小（OD-80：pull 不依賴 131072 字元視窗）。
 
+use std::sync::LazyLock;
+
 use super::templates::MD5_SENTINEL;
 use sw_proto::pycompat::{py_is_space, strip_ansi};
-use sw_proto::pyre::{compile, PyFlags};
+use sw_proto::pyre::{compile, PyFlags, PyRegex};
+
+/// shell 語法／環境錯誤的固定樣式（計畫 C2：行程內編譯一次）。
+static SHELL_ERROR: LazyLock<PyRegex> = LazyLock::new(|| {
+    compile(
+        r"(?i)(?:syntax error|bad substitution|unterminated|permission denied)",
+        PyFlags(0),
+    )
+    .expect("固定 pattern 必可編譯")
+});
 
 /// 移除目前命令的本地 echo：`text` 以非空 `command` 開頭 → 去掉，再去一個 `\r\n` 或 `\n`。
 pub fn strip_command_echo<'a>(text: &'a str, command: Option<&str>) -> &'a str {
@@ -39,9 +50,7 @@ pub fn failure_sentinel_seen(text: &str, sentinel: &str, command: Option<&str>) 
 /// shell 語法／環境錯誤（保留 Python `(?i)` 的 Unicode 大小寫摺疊，故走 `pyre`）。
 pub fn probe_shell_error(text: &str, command: &str) -> bool {
     let output = strip_command_echo(text, Some(command));
-    let re = compile(r"(?i)(?:syntax error|bad substitution|unterminated|permission denied)", PyFlags(0))
-        .expect("固定 pattern 必可編譯");
-    re.search(output).is_some()
+    SHELL_ERROR.search(output).is_some()
 }
 
 /// 取去 echo 後最後一組 BEGIN/END 之間的內容，去 ANSI 並刪除所有 Python `\s` 字元。

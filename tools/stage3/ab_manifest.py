@@ -9,7 +9,7 @@ import os
 import posixpath
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from string import Formatter
 from types import MappingProxyType
@@ -200,6 +200,9 @@ class AbManifest:
     trusted_pair_map_schema_sha256: str | None
     # Stage 3 D-PR1（機制設計 r4 EL-5、EL-6）：本段的執行地點；None 表示該出口平台的 EL-1。
     execution_location: str | None = None
+    # L3 涵蓋核對因未入選的長跑案而略過的不變量（載入時以同一份輸入快照算出，A/B 報告的 notes 由它投影）；
+    # 其他層恆為空；None 表示載入時算不出來。
+    longrun_coverage_skips: tuple[str, ...] | None = ()
 
 
 def _invalid(detail: str) -> HarnessError:
@@ -887,6 +890,20 @@ def load_manifest(
             trusted_pair_schema_bytes=trusted_pair_schema_bytes,
             read_bytes=snapshot.read_bytes,
         )
+    if layer == "l3":
+        # 只供報告 notes，不決定能否載入：案例目錄或必要集合的問題仍由 verify_frozen 以違規回報。載入端不得
+        # 執行任何命令（含 git；硬體閘門與 harness 身分的拒絕路徑只看 manifest），所以不重跑鎖的完整驗證。
+        # 只用 manifest 宣告的那份輸入算清單：讀到別的內容而之後又還原，報告會寫錯或漏寫。
+        skips: tuple[str, ...] | None = None
+        try:
+            if all(item is None or snapshot.sha256(_path(root_path, item.path)) == item.sha256
+                   for item in (case_list, case_lock, required_cases_lock)):
+                skips = tuple(excluded_longrun_invariants(
+                    manifest, repo_root=root_path, read_bytes=snapshot.read_bytes, validate_lock=False,
+                ))
+        except Exception:  # noqa: BLE001 - 算不出清單時由報告明說，不在載入端新增失敗
+            skips = None
+        manifest = replace(manifest, longrun_coverage_skips=skips)
     return manifest
 
 
@@ -1709,6 +1726,11 @@ def required_cases(
         if errors:
             raise HarnessError("HARNESS_CASE_SET_INCOMPLETE", "required cases invalid: " + "; ".join(errors))
 
+    return _required_selection(m, root, reader)
+
+
+def _required_selection(m: AbManifest, root: Path, reader: ReadBytes) -> tuple[set[str], dict[str, dict]]:
+    """由案例目錄與必要集合鎖取出 (必要案例, 以 ID 索引的案例列)；只讀檔案，不做鎖的完整驗證、不執行命令。"""
     rows, sets, _cases_doc = _read_cases(root, m, read_bytes=reader)
     by_id = {row.get("case_id"): row for row in rows if isinstance(row, dict) and isinstance(row.get("case_id"), str)}
     if m.stage == "3":
@@ -1744,6 +1766,10 @@ def _stage3_lock_errors(
     )
 
 
+# 長跑案例的 family 值（cases.yaml）；只做嚴格相等比對，不做大小寫或空白正規化。
+_LONGRUN_FAMILY = "longrun"
+
+
 def verify_case_coverage(
     m: AbManifest, *, repo_root: Path, base_revision: str | None = None, source_reader: Any = None,
     read_bytes: ReadBytes | None = None,
@@ -1755,7 +1781,41 @@ def verify_case_coverage(
     平台專屬案例不會在本平台執行，因此不影響本平台的涵蓋判定；本函式不另行拒收
     不符合 layer 或 platform 的已選案例。destructive 授權則依 plan 欄位表檢查
     case_ids 中所有能在案例目錄找到且標為 destructive 的案例，不受 layer／platform 篩選。
+
+    L3 另有一條放寬（編排者裁決 2026-12-23，T6-2 L2／L3 接線設計 §2.2 的 L3 不變量涵蓋核對）：判斷「本層是否有案例引用某不變量」時，
+    `family` 恰為 ``"longrun"`` 且不在本次必要集合內的案例不計入——長跑不在 Stage 3 出口集合內，
+    不能因它而要求其他案例涵蓋該不變量。其餘判斷不變。被略過的不變量由
+    :func:`excluded_longrun_invariants` 取得，不得無聲略過：:func:`load_manifest` 把它凍結在
+    ``AbManifest.longrun_coverage_skips``，A/B 報告的 notes 由該欄位投影。
     """
+    return _case_coverage(
+        m, repo_root=repo_root, base_revision=base_revision, source_reader=source_reader, read_bytes=read_bytes,
+    )[0]
+
+
+def excluded_longrun_invariants(
+    m: AbManifest, *, repo_root: Path, base_revision: str | None = None, source_reader: Any = None,
+    read_bytes: ReadBytes | None = None, validate_lock: bool = True,
+) -> list[str]:
+    """回傳 L3 涵蓋核對因「不計入未入選的長跑案」而略過的不變量名稱（依固定的不變量順序）。
+
+    名稱屬於「放寬前本層有案例引用、放寬後沒有」者；也就是只被長跑案（family 為 ``"longrun"``、
+    不在必要集合內）引用的不變量。與有沒有已選案例涵蓋它無關。L1.5、L2 與未宣告的不變量一律不在內，
+    所以沒有長跑案的層回傳空清單。判斷與 :func:`verify_case_coverage` 共用同一段程式，兩者不會分歧。
+    ``validate_lock=False`` 供 :func:`load_manifest` 使用：必要集合直接讀自鎖檔，不重跑 T1 鎖驗證（它會執行
+    git）；鎖的驗證仍由 ``verify_frozen`` 做。
+    """
+    return _case_coverage(
+        m, repo_root=repo_root, base_revision=base_revision, source_reader=source_reader, read_bytes=read_bytes,
+        validate_lock=validate_lock,
+    )[1]
+
+
+def _case_coverage(
+    m: AbManifest, *, repo_root: Path, base_revision: str | None, source_reader: Any,
+    read_bytes: ReadBytes | None, validate_lock: bool = True,
+) -> tuple[list[str], list[str]]:
+    """涵蓋核對本體：回傳 (違規清單, 因未入選長跑案而略過的不變量)。"""
     root = Path(repo_root).resolve()
     if root != m.repo_root:
         raise _invalid(f"manifest repo_root mismatch: loaded {m.repo_root} supplied {root}")
@@ -1763,9 +1823,12 @@ def verify_case_coverage(
     reader = snapshot.read_bytes
     rows, _sets, case_doc = _read_cases(root, m, read_bytes=reader)
     by_id = {row.get("case_id"): row for row in rows if isinstance(row, dict) and isinstance(row.get("case_id"), str)}
-    required, _ = required_cases(
-        m, repo_root=root, base_revision=base_revision, source_reader=source_reader, read_bytes=reader,
-    )
+    if validate_lock:
+        required, _ = required_cases(
+            m, repo_root=root, base_revision=base_revision, source_reader=source_reader, read_bytes=reader,
+        )
+    else:
+        required, _ = _required_selection(m, root, reader)
     selected = set(m.case_ids)
     violations = [f"required case missing: {token_label(case_id)}" for case_id in sorted(required - selected)]
     violations.extend(f"unknown case: {token_label(case_id)}" for case_id in sorted(selected - by_id.keys()))
@@ -1780,6 +1843,18 @@ def verify_case_coverage(
             and m.platform in platforms
         )
 
+    # 長跑不在 Stage 3 出口集合內（OD-113）：只有 L3 才有長跑案；其他層完全不放寬。
+    relax_longrun = m.layer.casefold() == "l3"
+
+    def excluded_longrun(row: Mapping[str, Any]) -> bool:
+        case_id = row.get("case_id")
+        return (
+            relax_longrun
+            and row.get("family") == _LONGRUN_FAMILY
+            and not (isinstance(case_id, str) and case_id in required)
+        )
+
+    skipped: list[str] = []
     for invariant in _INVARIANTS:
         if invariant not in declared:
             continue
@@ -1789,11 +1864,14 @@ def verify_case_coverage(
             and invariant in (by_id[case_id].get("invariants") or [])
             for case_id in selected
         )
-        exists_for_layer = any(
-            isinstance(row, dict) and applies_to_target(row)
+        referencing = [
+            row for row in rows
+            if isinstance(row, dict) and applies_to_target(row)
             and invariant in (row.get("invariants") or [])
-            for row in rows
-        )
+        ]
+        exists_for_layer = any(not excluded_longrun(row) for row in referencing)
+        if referencing and not exists_for_layer:
+            skipped.append(invariant)
         if exists_for_layer and not covered:
             violations.append(f"invariant not covered: {invariant}")
 
@@ -1811,7 +1889,7 @@ def verify_case_coverage(
         )
     if m.platform == "windows" and m.dut.transport == "com0com-pair" and not m.test_device_allowlist:
         violations.append("windows com0com instance without test_device_allowlist")
-    return violations
+    return violations, skipped
 
 
 def _repo_relative_path(

@@ -37,3 +37,24 @@ fn cmd_submit_pending_human_exits_2() {
     let (code, _, _) = submit(failed);
     assert_eq!(code, 2, "ok:false 照舊回 2");
 }
+
+/// BC-44：Rust daemon 的入列前拒絕多附 `session`；`cmd submit` 的結束碼與 stderr 提示不受影響
+/// （與沒附 `session` 的 Python 回應相同），stdout 照印整份回應 JSON。
+#[test]
+fn cmd_submit_rejection_with_session_keeps_exit_code_and_hint() {
+    let python_shape = r#"{"ok":false,"error_code":"CMD_CONTAINS_NEWLINE","hint":"Command must not contain embedded newline characters. Split into multiple independent submissions."}"#;
+    let rust_shape = r#"{"ok":false,"error_code":"CMD_CONTAINS_NEWLINE","hint":"Command must not contain embedded newline characters. Split into multiple independent submissions.","session":{"com":"COM0","state":"READY"}}"#;
+    let (python_code, _, python_err) = submit(python_shape);
+    let (rust_code, rust_out, rust_err) = submit(rust_shape);
+    assert_eq!(python_code, 2);
+    assert_eq!(rust_code, python_code);
+    assert_eq!(rust_err, python_err);
+    assert!(
+        rust_err.contains("failed: CMD_CONTAINS_NEWLINE") && rust_err.contains("（hint: "),
+        "{rust_err}"
+    );
+    assert!(
+        rust_out.contains("\"session\":{\"com\":\"COM0\",\"state\":\"READY\"}"),
+        "{rust_out}"
+    );
+}

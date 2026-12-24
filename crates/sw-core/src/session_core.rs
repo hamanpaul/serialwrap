@@ -14,7 +14,7 @@ use sw_proto::constants::{HUMAN_ACTIVE_WINDOW_S, PASSTHROUGH_READY_QUIET_S};
 use sw_proto::pycompat::{clean_text, py_round, strftime_local, uuid4_dashed, uuid4_hex, PyErr};
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::{PyFlags, PyRegex, compile, valid_completion_regex};
+use sw_proto::pyre::PyRegex;
 
 use crate::admission::AdmissionTicket;
 use crate::arbiter::{
@@ -38,11 +38,12 @@ use crate::op_runner::{
 };
 use crate::quiet_gate::{
     boot_quiet_blocks_probe, existing_bridge_probe_blocked, is_reboot_command,
-    matches_any_bootloader_prompt, QuietState, QuietTransition,
+    matches_any_bootloader_regex, QuietState, QuietTransition,
 };
 use crate::self_test::{NeedProbe, SelfTestBase, SelfTestCtx, SelfTestProbes};
 use crate::session_auth::{credentials_declared_but_unresolved, resolve_session_auth};
 use crate::state_store::{ReleasedRow, StateDelta};
+use crate::template_patterns::{shared_or_never, TemplatePatterns};
 use crate::tx_writer::{Fence, FenceReject, FlashMode, OpId, TxPermit, TX_LEDGER_LIVE_MAX};
 use crate::uart_bridge::RxShared;
 use crate::wal::WalWriter;
@@ -60,6 +61,8 @@ mod flash;
 mod lease_p6;
 /// issue 364（BC-27）：人機仲裁閘門（分檔，見 `session_core/human_gate.rs`）。
 mod human_gate;
+/// issue 171：狀態與閘門的記錄視圖（分檔，見 `session_core/log_view.rs`）。
+mod log_view;
 pub use human_gate::{HUMAN_GATE_IDLE_WAIT_NS, HUMAN_GATE_TOTAL_CAP_NS};
 
 /// P8 Task 8：flash 認線 probe 的身分（FlashCoordinator 單調遞增配號；`TxPermit.probe_id` 與 `FlashMode::Probe` 共用）。
@@ -628,6 +631,9 @@ pub struct PublicCtx {
 pub(super) enum PendingConsoleRemoval {
     Drop,
     Detach,
+    /// issue 416：`console_list` 的 prune 或 hub 掃描的 reap。結算後比照斷線（`on_drop`）移除；延後期間對外視為已移除
+    /// （console_list 不列、console_count 不計、`console_detach` 回 CONSOLE_NOT_FOUND）。
+    Cleanup,
 }
 
 /// 延後結算的 console TX 只有在 writer 回報 NotSubmitted 後才記拒絕。
@@ -644,6 +650,8 @@ pub(super) struct PendingConsoleInputRejection {
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
 pub struct SessionCore {
     profile: SessionProfile,
+    /// `profile.template` 已編譯的樣式（計畫 C2）；與 `profile` 同時建立、同時更換。
+    patterns: Arc<TemplatePatterns>,
     password_regex: Option<Arc<PyRegex>>,
     /// 最近一次發布到 fence 的 `foreground_busy`（P7 Task 16-wire）。
     published_foreground_busy: bool,
@@ -1134,16 +1142,15 @@ enum RetiredReceipt {
 impl SessionCore {
     pub fn new(profile: SessionProfile, profile_source: &str, deps: CoreDeps) -> SessionCore {
         let sid = format!("{}:{}", profile.template.profile_name, profile.com);
-        let password_regex = (!profile.template.password_regex.is_empty())
-            .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
-            .flatten()
-            .map(Arc::new);
+        let patterns = TemplatePatterns::for_template(&profile.template);
+        let password_regex = patterns.password_regex();
         deps.rx.set_password_prompt_matcher(
             password_regex.clone(),
             profile.template.console_unlock_env.clone(),
         );
         SessionCore {
             profile,
+            patterns,
             password_regex,
             published_foreground_busy: false,
             sid,
@@ -1604,7 +1611,7 @@ impl SessionCore {
     }
 
     /// 已受理操作的收尾不得因永久凍結而失聯。Mailbox 全量分類（Python 對照位置見本項回報）：
-    /// (a) 抑制會開啟或推進新工作：Control::{Request, DeviceAttached, DeviceMissing, Tick, ConsoleConnected,
+    /// (a) 抑制會開啟或推進新工作：Control::{Request, DeviceAttached, DevicePresent, DeviceMissing, Tick, ConsoleConnected,
     ///     ConsoleScan}、Data::ConsoleInputBytes。Request 仍分派，但只能回唯讀資料或 admission 拒絕；不啟動新副作用。
     ///     Python 凍結 readiness／attach／lease／human TX：session_manager.py:1127-1137, 2488-2504, 2572-2579。
     /// (b) 保留已受理操作的完成、逾時與收尾：Control::{Shutdown, ShutdownFlushWaiters, DeviceDetached, EvictCapture,
@@ -1685,6 +1692,12 @@ impl SessionCore {
                     effects
                         .0
                         .extend(self.device_attached(&by_id, &real_path, false, now));
+                }
+            }
+            MailboxItem::Control(ControlEvent::DevicePresent { by_id, real_path }) => {
+                if self.device_delivery_current(&by_id, &real_path, self.binding_generation) {
+                    self.device_present = true;
+                    self.known_real_path = Some(real_path);
                 }
             }
             MailboxItem::Control(ControlEvent::DeviceAttachedRetry {
@@ -4011,14 +4024,13 @@ impl SessionCore {
                     return vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))];
                 }
                 let binding_changed = self.profile.device_by_id != profile.device_by_id;
+                let patterns = TemplatePatterns::for_template(&profile.template);
                 self.deps
                     .rx
-                    .set_human_prompt_regex(&profile.template.prompt_regex);
+                    .set_human_prompt_regex_shared(shared_or_never(&patterns.prompt));
                 self.sid = format!("{}:{}", profile.template.profile_name, profile.com);
-                self.password_regex = (!profile.template.password_regex.is_empty())
-                    .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
-                    .flatten()
-                    .map(Arc::new);
+                self.password_regex = patterns.password_regex();
+                self.patterns = patterns;
                 self.deps.rx.set_password_prompt_matcher(
                     self.password_regex.clone(),
                     profile.template.console_unlock_env.clone(),
@@ -7210,7 +7222,9 @@ impl SessionCore {
             }
             return Vec::new();
         }
-        let transition = self.quiet.on_rx_text(&chunk, &self.profile, now);
+        let transition = self
+            .quiet
+            .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
         self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
             self.finalize_due_background_captures(received_at);
@@ -8335,6 +8349,15 @@ impl SessionCore {
                 Some("done" | "error" | "canceled" | crate::arbiter::PENDING_HUMAN_STATUS)
             );
         if terminal {
+            // issue 419：已取消的命令由 worker 收尾登記終結，照樣結算在途指標（`complete` 不改寫 canceled 紀錄，
+            // 只移除指向它的指標；重複結算無副作用），否則 pending 永久多算 1。其他終態已由其完成者結算。
+            if record.get("status").and_then(PyValue::as_str) == Some("canceled") {
+                self.deps.registry.complete(
+                    cmd_id,
+                    CmdOutcome::Aborted(crate::arbiter::AbortClass::NotSubmitted),
+                    &self.wall_iso(),
+                );
+            }
             return;
         }
         let op_ledger = receipt.ledger.ops.get(op_id);
@@ -8457,7 +8480,8 @@ impl SessionCore {
     /// `console_endpoint` 只在 TCP console 後端或有端點時輸出（PTY 後端不輸出）。
     fn public_ctx(&self) -> PublicCtx {
         // Python `len(bridge.list_consoles())` 含 internal 哨兵；`console_count` 為 06 測試替身的哨兵計數。
-        let consoles = self.human.consoles.len();
+        // issue 416：清理程序移除、仍在結算佇列的 console 不計入 console_count。
+        let consoles = self.human.consoles.len() - self.hidden_console_count();
         let console_count = if self.generations.conn_epoch.is_some() {
             self.console_count + consoles
         } else {
@@ -8554,7 +8578,13 @@ impl SessionCore {
             recovery_mode,
         );
         lease.mirror_client_lifetime = mirror_client_lifetime;
-        self.lease = Some(lease);
+        // issue 419：以新 lease 取代仍存在的舊 lease（可信 human 的 interactive 命令，B7／B8）時，一併移除舊 id
+        // 的全域索引（不留 tombstone，舊 id 之後回 INTERACTIVE_NOT_FOUND）。
+        if let Some(replaced) = self.lease.replace(lease) {
+            self.lease_index(LeaseIndexOp::Remove {
+                interactive_id: replaced.interactive_id,
+            });
+        }
         self.bump_owner_gen();
         // P6：`_open_interactive_locked` → `bridge.set_interactive_owner(owner)`；全域 LeaseIndex 先於 Reply（07 Task 7）。
         self.human_set_owner(Some(owner));
@@ -8856,12 +8886,13 @@ impl SessionCore {
 
     /// execute-time 順序前段（completion regex → FLASHING → 非 READY → gate → recovering）。
     fn execute_time_gate_reject(&mut self, command: &QueuedCommand, now: Mono) -> Option<PyDict> {
-        let completion = command
+        // 與 RPC、admission 共用同一份編譯結果（計畫 C2：`--completion-regex` 每筆命令編一次）。
+        if !command
             .req
             .completion_regex
             .as_ref()
-            .map(|pattern| PyValue::from(pattern.clone()));
-        if !valid_completion_regex(completion.as_ref()) {
+            .map_or(true, |pattern| pattern.valid_completion())
+        {
             return Some(pydict! { "ok" => false, "error_code" => "INVALID_COMPLETION_REGEX" });
         }
         if self.state == SessionState::Flashing {
@@ -9013,6 +9044,32 @@ impl SessionCore {
                 }
             }
             let mode = command.req.execution_mode().to_string();
+            // issue 419（BC-35）：interactive 命令不得搶走既有 lease。判斷放在停放與非停放合流之後（停放者跳過了
+            // execute-time 判斷）、終結 background capture 與開始前景之前（被拒的命令零 TX、不動其他狀態）。tick
+            // 到期還原期間提交者（#56）照舊由下方既有判斷回 busy。
+            let mut opened_lease = None;
+            if mode == "interactive" && !self.tick_close_interactive.contains(&command.cmd_id) {
+                let timeout = command
+                    .req
+                    .timeout_s
+                    .max(self.profile.template.hard_timeout_s);
+                match self.interactive_command_lease(&command.req, timeout, now) {
+                    InteractiveCommandLease::Opened(id) => opened_lease = Some(id),
+                    InteractiveCommandLease::HumanOpen => {}
+                    InteractiveCommandLease::Refused(refused) => {
+                        self.deps.registry.complete(
+                            &command.cmd_id,
+                            CmdOutcome::Result(refused),
+                            &self.wall_iso(),
+                        );
+                        continue;
+                    }
+                    InteractiveCommandLease::Park => {
+                        self.replay_parked = Some(command);
+                        return effects;
+                    }
+                }
+            }
             if mode != "interactive" {
                 self.tick_close_interactive.remove(&command.cmd_id);
             }
@@ -9048,7 +9105,11 @@ impl SessionCore {
                     .req
                     .timeout_s
                     .max(self.profile.template.hard_timeout_s);
-                let lease_id = self.open_lease(&command.req.source, timeout, false, now);
+                // agent 的 lease 已由 `interactive_command_lease` 開好（issue 419）；可信 human 照舊在此換開。
+                let lease_id = match opened_lease.take() {
+                    Some(id) => id,
+                    None => self.open_lease(&command.req.source, timeout, false, now),
+                };
                 effects.push(Effect::Notify(ManagerNote::InteractiveOpened {
                     sid: self.sid.clone(),
                     interactive_id: lease_id.clone(),
@@ -9421,8 +9482,10 @@ impl SessionCore {
             .iter()
             .filter(|tpl| tpl.platform != "passthrough")
             .find(|tpl| {
-                sw_proto::pyre::compile(&tpl.prompt_regex, sw_proto::pyre::PyFlags(0))
-                    .is_ok_and(|re| re.search(&snapshot).is_some())
+                TemplatePatterns::for_template(tpl)
+                    .prompt
+                    .search_ok(&snapshot)
+                    == Some(true)
             })
             .map(|tpl| tpl.profile_name.clone())
     }
@@ -9587,6 +9650,11 @@ impl SessionCore {
     ) -> Vec<Effect> {
         // issue 418：救援 op 隨命令 op 結束；提早返回與過期路徑同命令 op 一樣不結算（舊 worker 的帳本隨回條交出）。
         let rescue_op = self.recovery_ops.remove(&op_id);
+        // issue 419：op 執行緒 panic。各種 op 的結算照下方原路徑（明確的 `Panicked` 分支），收尾時 session 轉 ATTACHED。
+        let panicked = match &outcome {
+            OpOutcome::Panicked { message } => Some(message.clone()),
+            _ => None,
+        };
         if self.stop.as_ref().is_some_and(|stop| {
             stop.epoch == epoch
                 && stop
@@ -9634,6 +9702,7 @@ impl SessionCore {
                 evidence_is_current,
             );
             self.self_test_suspend_end(suspended, &mut effects);
+            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -9654,6 +9723,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
+            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -9704,6 +9774,9 @@ impl SessionCore {
                         "ok" => false,
                         "error_code" => lease_refused_command_code(reject),
                     }),
+                    OpOutcome::Panicked { message } => {
+                        CmdOutcome::Result(op_panic_command_result(&message))
+                    }
                     _ => CmdOutcome::SendFailed,
                 };
                 self.deps
@@ -9742,6 +9815,9 @@ impl SessionCore {
                             CmdOutcome::Result(result)
                         }
                         OpOutcome::SendFailed => CmdOutcome::SendFailed,
+                        OpOutcome::Panicked { message } => {
+                            CmdOutcome::Result(op_panic_command_result(&message))
+                        }
                         _ => CmdOutcome::Aborted(crate::arbiter::AbortClass::Unknown),
                     };
                     self.deps
@@ -9753,9 +9829,42 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
+        self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
+    }
+
+    /// issue 419：op 執行緒 panic 後（`panicked` 為 panic 訊息）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
+    /// 命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有對應值）。停止流程進行中、
+    /// FLASHING／RELEASED 時只記警告。
+    fn attach_after_op_panic(&mut self, panicked: Option<&str>, effects: &mut Vec<Effect>, now: Mono) {
+        let Some(message) = panicked else {
+            return;
+        };
+        // 停止流程、FLASHING、RELEASED 由各自的流程決定狀態，這裡不改；警告照實寫目前狀態。
+        let keeps_state = self.stop.is_some()
+            || self.pending_open_stop.is_some()
+            || matches!(self.state, SessionState::Flashing | SessionState::Released);
+        let next = if keeps_state {
+            format!("狀態維持 {}", self.state.as_str())
+        } else {
+            "session 轉 ATTACHED".to_string()
+        };
+        effects.push(Effect::Warn(format!(
+            "WARNING session {} {message}；{next}",
+            self.profile.com
+        )));
+        if keeps_state {
+            return;
+        }
+        let was_ready = self.state == SessionState::Ready;
+        self.set_state(SessionState::Attached, now);
+        self.recovering = false;
+        self.pending_auto_login = false;
+        if was_ready {
+            self.on_detached_flush();
+        }
     }
 
     fn answer_stale_op(
@@ -9777,6 +9886,7 @@ impl SessionCore {
                     }),
                     OpOutcome::CommandResult(result) => Ok(result),
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Ok(prompt_timeout_none()),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -9819,6 +9929,7 @@ impl SessionCore {
                         ))),
                     },
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Err(PyErr::value_error("interactive send 未完成")),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -9834,6 +9945,7 @@ impl SessionCore {
                         reject_reason(reject)
                     ))),
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Err(PyErr::value_error("interactive open 命令未完成")),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -9865,6 +9977,7 @@ impl SessionCore {
                         ))
                     }
                     OpOutcome::Error(error) => Err(error),
+                    OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
                     _ => Err(PyErr::value_error("self-test probe 未完成")),
                 };
                 vec![Effect::Reply(reply, result)]
@@ -10006,6 +10119,8 @@ impl SessionCore {
             OpOutcome::Error(_) => {
                 CmdOutcome::Result(pydict! { "ok" => false, "error_code" => "SEND_FAILED" })
             }
+            // issue 419：op 執行緒 panic → 命令 `error`／`EXCEPTION`（結果不明；session 由 `op_finished` 轉 ATTACHED）。
+            OpOutcome::Panicked { message } => CmdOutcome::Result(op_panic_command_result(&message)),
             _ => CmdOutcome::SendFailed,
         };
         if mode == "background" {
@@ -10229,6 +10344,12 @@ impl SessionCore {
                 }
                 vec![Effect::Reply(reply, Err(error))]
             }
+            OpOutcome::Panicked { message } => {
+                if !self.ready_recover_queue_barrier_active() {
+                    self.reject_deferred_file_transfer_commands(now);
+                }
+                vec![Effect::Reply(reply, Err(PyErr::value_error(message)))]
+            }
             _ => vec![Effect::Reply(reply, Ok(prompt_timeout_none()))],
         }
     }
@@ -10374,18 +10495,7 @@ impl SessionCore {
     fn bootloader_evidence(&self) -> Option<String> {
         self.generations.conn_epoch?;
         let tail = clean_text(&self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS));
-        matches_any_bootloader_prompt(&tail, &self.bootloader_patterns())
-    }
-
-    fn bootloader_patterns(&self) -> Vec<String> {
-        if self.profile.template.bootloader_prompts.is_empty() {
-            UBOOT_FALLBACK_PROMPTS
-                .iter()
-                .map(|p| p.to_string())
-                .collect()
-        } else {
-            self.profile.template.bootloader_prompts.clone()
-        }
+        matches_any_bootloader_regex(&tail, self.patterns.bootloader_or_fallback())
     }
 
     // ---------------- reboot recovery ----------------
@@ -11015,7 +11125,8 @@ impl SessionCore {
                 ("REBOOTING", "wait_or_console_attach")
             } else {
                 let tail = clean_text(&self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS));
-                let mut matched = matches_any_bootloader_prompt(&tail, &self.bootloader_patterns());
+                let mut matched =
+                    matches_any_bootloader_regex(&tail, self.patterns.bootloader_or_fallback());
                 if matched.is_none() && self.last_error.as_deref() == Some("BOOTLOADER_STUCK") {
                     let detail = self
                         .last_error_detail
@@ -11151,6 +11262,18 @@ impl SessionCore {
     }
 }
 
+/// issue 419（BC-35）：`mode=interactive` 命令出列時的 lease 判斷結果（`interactive_command_lease`）。
+enum InteractiveCommandLease {
+    /// agent：lease 已依 `interactive_open_branches` 開好（含 soft preempt）。
+    Opened(String),
+    /// 可信 human：照舊換開新 lease（B1、B7、B8）。
+    HumanOpen,
+    /// 被拒：命令以此結果終結（`SESSION_INTERACTIVE_BUSY` 等），零 TX。
+    Refused(PyDict),
+    /// refresh 建立了回放 hold：命令重新停放，hold 結算後再判斷。
+    Park,
+}
+
 /// 前景 op 的待辦（`pending_ops`；`OpFinished` 時依種類結算）。
 enum PendingOp {
     Command {
@@ -11267,8 +11390,6 @@ const MAX_RECOVERY_LEASE_S: f64 = 120.0;
 const BOOTLOADER_RX_TAIL_CHARS: usize = 512;
 /// `RX_FLOOD_BYTES_PER_10S`。
 const RX_FLOOD_BYTES_PER_10S: u64 = 20_000;
-/// `UBOOT_FALLBACK_PROMPTS`。
-const UBOOT_FALLBACK_PROMPTS: [&str; 3] = ["^=> $", "^U-Boot> $", "^CFE> $"];
 /// `BOOT_QUIET_WINDOW_S`。
 const BOOT_QUIET_WINDOW_NS: Mono = 180_000_000_000;
 
@@ -11311,6 +11432,11 @@ fn lease_refused_send_code(reject: FenceReject) -> Option<&'static str> {
         | FenceReject::Flash => Some("SESSION_BUSY"),
         _ => None,
     }
+}
+
+/// issue 419：op 執行緒 panic 時命令紀錄的結果（`error`／`EXCEPTION`；`message` 不寫進紀錄，只隨警告記錄）。
+fn op_panic_command_result(message: &str) -> PyDict {
+    pydict! { "ok" => false, "error_code" => "EXCEPTION", "message" => message }
 }
 
 /// interactive 模式命令的 TX 被拒：`execute_command` 的 `_map_aborted_result` 映射。

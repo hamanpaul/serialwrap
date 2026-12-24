@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use sw_core::daemon_log::{Code, Level};
+use sw_core::dlog;
 use sw_pal::traits::{RpcListener, RpcServerStream};
 use sw_proto::pycompat::{decode_utf8_replace, PyErr};
 use sw_proto::pyjson::{self, JsonError, PyDict, PyValue, RPC_EARLY, RPC_WIRE};
@@ -64,6 +66,8 @@ pub struct ConnStop {
     stopped_at: Mutex<Option<Instant>>,
     /// 目前 handler 處理中的 method（呼叫 handler 到回應寫出為止；`join_handlers` 逾時回報用，P8 Task 12）。
     method: Mutex<Option<String>>,
+    /// issue 171（L5／L7）：建立時讀一次 DEBUG 是否啟用；同連線的每筆請求不再讀等級。
+    log_debug: bool,
 }
 
 impl ConnStop {
@@ -74,6 +78,7 @@ impl ConnStop {
             in_handler: AtomicBool::new(false),
             stopped_at: Mutex::new(None),
             method: Mutex::new(None),
+            log_debug: sw_core::daemon_log::enabled(Level::Debug),
         }
     }
 
@@ -111,6 +116,11 @@ impl ConnStop {
     /// 目前 handler 處理中的 method（無則 `None`）。
     pub fn current_method(&self) -> Option<String> {
         self.method.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 本連線是否寫 DEBUG 記錄（建立時決定）。
+    pub fn log_debug(&self) -> bool {
+        self.log_debug
     }
 
     fn set_method(&self, method: Option<&str>) {
@@ -206,6 +216,34 @@ fn exception_result(message: String) -> PyDict {
     d
 }
 
+/// issue 171（L5）：一筆 RPC 的 DEBUG 記錄（只有 method、耗時、結果與 error_code；不含 params 與回應內容）。
+fn log_rpc(started: Option<Instant>, method: &str, resp: &PyDict) {
+    if started.is_none() {
+        return;
+    }
+    let ok = resp.get("ok") == Some(&PyValue::Bool(true));
+    let code = match resp.get("error_code") {
+        Some(PyValue::Str(code)) if !ok => code.as_str(),
+        _ => "",
+    };
+    log_rpc_code(started, method, ok, code);
+}
+
+/// 同 [`log_rpc`]，結果直接給定（早期錯誤沒有回應 dict）。
+fn log_rpc_code(started: Option<Instant>, method: &str, ok: bool, code: &str) {
+    let Some(started) = started else {
+        return;
+    };
+    dlog!(
+        Level::Debug,
+        "rpc",
+        "method={} elapsed_ms={} ok={ok} error_code={}",
+        Code(method),
+        started.elapsed().as_millis(),
+        Code(code)
+    );
+}
+
 fn handle_line(
     raw: &[u8],
     stream: &mut dyn RpcServerStream,
@@ -216,10 +254,12 @@ fn handle_line(
     if line.is_empty() {
         return LineOutcome::Continue;
     }
+    let started = stop.log_debug.then(Instant::now);
     let text = decode_utf8_replace(line);
     let obj = match pyjson::loads(&text) {
         Ok(v) => v,
         Err(JsonError::Decode(_)) => {
+            log_rpc_code(started, "", false, "INVALID_JSON");
             return if write_line(stream, &early_error("INVALID_JSON"), stop) {
                 LineOutcome::Continue
             } else {
@@ -230,6 +270,7 @@ fn handle_line(
         Err(JsonError::Recursion) => return LineOutcome::Close,
     };
     let PyValue::Dict(obj) = obj else {
+        log_rpc_code(started, "", false, "INVALID_REQUEST");
         return if write_line(stream, &early_error("INVALID_REQUEST"), stop) {
             LineOutcome::Continue
         } else {
@@ -244,6 +285,7 @@ fn handle_line(
         _ => {
             resp.insert("ok", PyValue::Bool(false));
             resp.insert("error_code", PyValue::from("INVALID_METHOD"));
+            log_rpc(started, "", &resp);
             return if write_line(stream, &wire(&resp), stop) {
                 LineOutcome::Continue
             } else {
@@ -255,6 +297,7 @@ fn handle_line(
         // Python：handler 回 `{"ok":True,"stopping":True,"_rpc_after_write":stop}`；寫回應後於 finally 呼叫 stop。
         resp.insert("ok", PyValue::Bool(true));
         resp.insert("stopping", PyValue::Bool(true));
+        log_rpc(started, &method, &resp);
         let written = write_line(stream, &wire(&resp), stop);
         handler.request_stop();
         return if written {
@@ -278,6 +321,7 @@ fn handle_line(
         };
         let granted = result.get("ok") == Some(&PyValue::Bool(true));
         resp.update(&result);
+        log_rpc(started, &method, &resp);
         let written = write_line(stream, &wire(&resp), stop);
         stop.set_method(None);
         if granted {
@@ -296,6 +340,7 @@ fn handle_line(
         Err(payload) => exception_result(panic_message(payload.as_ref())),
     };
     resp.update(&result);
+    log_rpc(started, &method, &resp);
     let written = write_line(stream, &wire(&resp), stop);
     stop.set_method(None);
     if written {
@@ -448,6 +493,7 @@ impl RpcServer {
                         let handler = Arc::clone(&handler);
                         let thread_stop = Arc::clone(&stop);
                         let thread_active = Arc::clone(&active);
+                        let conn_id = seq + 1;
                         active.fetch_add(1, Ordering::SeqCst);
                         let spawned = std::thread::Builder::new()
                             .name("rpc-conn".into())
@@ -459,7 +505,13 @@ impl RpcServer {
                                     }
                                 }
                                 let _release = Release(thread_active);
+                                if thread_stop.log_debug() {
+                                    dlog!(Level::Debug, "rpc_conn_open", "conn={conn_id}");
+                                }
                                 serve_connection(stream, &*handler, &thread_stop);
+                                if thread_stop.log_debug() {
+                                    dlog!(Level::Debug, "rpc_conn_close", "conn={conn_id}");
+                                }
                             });
                         seq += 1;
                         match spawned {

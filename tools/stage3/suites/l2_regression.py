@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 import yaml
 
+from tools.stage3 import proc
 from tools.stage3.safe_text import exception_label
 from . import SuiteRun, _read_case_rows
 from . import l23_common as common
@@ -94,6 +95,21 @@ def _testbed_checks(m: Any, document: Mapping[str, Any], engine_cases: Sequence[
     return ok
 
 
+def static_checks(m: Any, case_ids: Sequence[str], engine_cases: Sequence[str],
+                  notes: list[str]) -> dict[str, Any] | None:
+    """不需要外部命令、不寫檔的檢查；全部成立才回傳凍結模板，否則回 None 並記 note。
+
+    執行器在取得 bench 鎖之前先查一次（T6-2 L2／L3 接線設計 GT-2），``run`` 執行前照常再查一次。
+    """
+    del case_ids  # 介面與 L3 一致；L2 不需要處置前的案例清單
+    frozen = getattr(m.suite, "testbed_template", None)
+    document = common.precheck(m, layer=LAYER, frozen=frozen, label="testbed template", parse=_parse_yaml,
+                               kind="YAML mapping", notes=notes)
+    if document is None or not _testbed_checks(m, document, engine_cases, notes):
+        return None
+    return document
+
+
 def _home(env: Mapping[str, str]) -> Path | None:
     """L2-3：子程序的 home（POSIX 取 ``HOME``，Windows 取 ``USERPROFILE``）。"""
     value = env.get("USERPROFILE") if os.name == "nt" else env.get("HOME")
@@ -136,7 +152,8 @@ def _omitted_kind(path: str, name: str) -> str | None:
     if stat.S_ISDIR(mode):
         return None
     if stat.S_ISREG(mode):
-        return "credentials" if name == CREDENTIALS_NAME else None
+        # Windows 檔名不分大小寫，任何大小寫的帳密檔都不得帶出。
+        return "credentials" if name.casefold() == CREDENTIALS_NAME else None
     if stat.S_ISFIFO(mode):
         return "fifo"
     if stat.S_ISSOCK(mode):
@@ -200,10 +217,8 @@ def run(
         # 處置表規定本側一案都不跑：只寫 NA 紀錄，比照 L1.5 adapter「只有 NA」的結果。
         return finish("PASS", None)
 
-    frozen = getattr(m.suite, "testbed_template", None)
-    document = common.precheck(m, layer=LAYER, frozen=frozen, label="testbed template", parse=_parse_yaml,
-                               kind="YAML mapping", notes=notes)
-    if document is None or not _testbed_checks(m, document, engine_cases, notes):
+    document = static_checks(m, case_ids, engine_cases, notes)
+    if document is None:
         return finish("INFRA_ERROR", None)
 
     context = common.context_path(m)
@@ -270,7 +285,8 @@ def run(
     }
     rc: int | None = None
     try:
-        result = run(argv, env=child_env, timeout=remaining, bytes_output=True)
+        result = run(argv, env=child_env, timeout=remaining, bytes_output=True,
+                     **proc.engine_run_options(child_env))
         rc = result.rc if isinstance(result.rc, int) and not isinstance(result.rc, bool) else None
         timed_out = bool(result.timed_out)
     except Exception as exc:

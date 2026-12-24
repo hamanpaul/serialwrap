@@ -328,10 +328,11 @@ fn construct_float(s: &str) -> Result<f64, YamlError> {
 }
 
 fn construct_timestamp(s: &str) -> Result<YValue, YamlError> {
+    // 與 PyYAML SafeConstructor.timestamp_regexp 相同只認 ASCII `[0-9]`（regex 不再帶 Unicode 類別表，v053 體積 S2）。
     static TS_PARSE_RE: OnceLock<fancy_regex::Regex> = OnceLock::new();
     let re = TS_PARSE_RE.get_or_init(|| {
         fancy_regex::Regex::new(
-            r"^(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})(?:(?:[Tt]|[ \t]+)(?P<hour>\d{1,2}):(?P<minute>\d{2}):(?P<second>\d{2})(?:\.(?P<fraction>\d*))?(?:[ \t]*(?P<tz>Z|(?P<tz_sign>[-+])(?P<tz_hour>\d{1,2})(?::(?P<tz_minute>\d{2}))?))?)?$",
+            r"^(?P<year>[0-9]{4})-(?P<month>[0-9]{1,2})-(?P<day>[0-9]{1,2})(?:(?:[Tt]|[ \t]+)(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})(?:\.(?P<fraction>[0-9]*))?(?:[ \t]*(?P<tz>Z|(?P<tz_sign>[-+])(?P<tz_hour>[0-9]{1,2})(?::(?P<tz_minute>[0-9]{2}))?))?)?$",
         )
         .unwrap()
     });

@@ -170,7 +170,7 @@ def test_ttymcu_start_failure_exits_1(sw_env):
     blocker.write_text("x", encoding="utf-8")
     sw_env._env["SERIALWRAP_TTYMCU_PATH"] = str(blocker / "ttyMCU")
     sw_env.prepare(targets={}, profile="passthrough")
-    with pytest.raises(RuntimeError, match=r"rc=1$"):
+    with pytest.raises(RuntimeError, match=r"rc=1；"):
         sw_env._start_daemon(timeout_s=15)
     assert not os.path.exists(sw_env.socket), "端點啟動失敗不得留下 RPC socket"
     record_observation(

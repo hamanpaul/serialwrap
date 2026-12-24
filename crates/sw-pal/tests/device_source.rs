@@ -98,7 +98,60 @@ fn by_id_wins_over_by_path_for_same_tty_and_sorted_names() {
         DeviceInfo {
             by_id: f.byid.join("usb-B").display().to_string(),
             real_path: std::fs::canonicalize(&f.tty).unwrap().display().to_string(),
+            // 被去重的 by-path 連結記為別名（rulings v053 Y12）。
+            aliases: vec![f.bypath.join("pci-0").display().to_string()],
         }
+    );
+    assert!(
+        got[0].1.aliases.is_empty(),
+        "usb-A 沒有同實體路徑的其他連結：{got:?}"
+    );
+}
+
+/// rulings v053 Y12：同一塊板的所有連結（by-id 兩個、by-path 一個）只列一次，保留第一個（by-id 依名稱排序），其餘依
+/// 掃描順序列在 `aliases`；不同實體路徑的連結不互為別名。
+#[cfg(unix)]
+#[test]
+fn posix_scan_records_skipped_links_as_aliases() {
+    let d = tempfile::tempdir().unwrap();
+    let byid = d.path().join("by-id");
+    let bypath = d.path().join("by-path");
+    let (tty0, tty1) = (d.path().join("ttyUSB0"), d.path().join("ttyUSB1"));
+    std::fs::create_dir_all(&byid).unwrap();
+    std::fs::create_dir_all(&bypath).unwrap();
+    std::fs::write(&tty0, b"").unwrap();
+    std::fs::write(&tty1, b"").unwrap();
+    symlink(&tty0, byid.join("usb-A")).unwrap();
+    symlink(&tty0, byid.join("usb-A-if00")).unwrap();
+    symlink(&tty1, byid.join("usb-B")).unwrap();
+    symlink(&tty0, bypath.join("pci-0:1.1")).unwrap();
+    symlink(&tty1, bypath.join("pci-0:1.2")).unwrap();
+    symlink(d.path().join("gone"), bypath.join("pci-0:1.3")).unwrap();
+    let path = |p: PathBuf| p.display().to_string();
+    let got = posix_scan(&[byid.clone(), bypath.clone()], None).unwrap();
+    assert_eq!(
+        got,
+        vec![
+            (
+                path(byid.join("usb-A")),
+                DeviceInfo {
+                    by_id: path(byid.join("usb-A")),
+                    real_path: path(std::fs::canonicalize(&tty0).unwrap()),
+                    aliases: vec![
+                        path(byid.join("usb-A-if00")),
+                        path(bypath.join("pci-0:1.1"))
+                    ],
+                },
+            ),
+            (
+                path(byid.join("usb-B")),
+                DeviceInfo {
+                    by_id: path(byid.join("usb-B")),
+                    real_path: path(std::fs::canonicalize(&tty1).unwrap()),
+                    aliases: vec![path(bypath.join("pci-0:1.2"))],
+                },
+            ),
+        ]
     );
 }
 
@@ -142,6 +195,33 @@ fn allowlist_does_not_let_by_path_replace_deduplicated_by_id() {
     );
 }
 
+/// rulings v053 Y12：保留項通過 allowlist 時別名照記；保留項被 allowlist 濾掉時，別名一起捨棄（不得讓 by-path 經別名
+/// 補位）。
+#[cfg(unix)]
+#[test]
+fn allowlist_keeps_aliases_of_allowed_device_only() {
+    let f = posix_fixture();
+    let allow = vec![f.byid.join("usb-B").display().to_string()];
+    let got = posix_scan(&[f.byid.clone(), f.bypath.clone()], Some(allow.as_slice())).unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[0].1.aliases,
+        vec![f.bypath.join("pci-0").display().to_string()]
+    );
+
+    let allow_a = vec![f.byid.join("usb-A").display().to_string()];
+    let got = posix_scan(
+        &[f.byid.clone(), f.bypath.clone()],
+        Some(allow_a.as_slice()),
+    )
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0].1.aliases.is_empty(),
+        "usb-B 被濾掉，其別名不得出現：{got:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn native_device_factory_uses_selection_and_exact_allowlist() {
@@ -172,6 +252,7 @@ fn native_device_factory_uses_selection_and_exact_allowlist() {
                     .unwrap()
                     .display()
                     .to_string(),
+                aliases: Vec::new(),
             },
         )]
     );
@@ -306,6 +387,7 @@ fn windows_scan_maps_real_path() {
             DeviceInfo {
                 by_id: "COM3".into(),
                 real_path: r"\\.\COM3".into(),
+                aliases: Vec::new(),
             },
         )]
     );
@@ -463,6 +545,7 @@ fn watcher_diff_appends_changed_after_added_and_removed() {
             DeviceInfo {
                 by_id: k.into(),
                 real_path: r.into(),
+                aliases: Vec::new(),
             },
         )
     };
@@ -485,12 +568,65 @@ fn watcher_diff_appends_changed_after_added_and_removed() {
     );
 }
 
+/// rulings v053 Y12：同一 by_id 的別名出現或消失算「changed」（udev 先建 by-id、稍後才建 by-path 時，watcher 要送 Delta）；
+/// 別名只換順序不算。
+#[test]
+fn watcher_diff_treats_alias_change_as_changed() {
+    let with = |aliases: &[&str]| {
+        vec![(
+            "/b/x".to_string(),
+            DeviceInfo {
+                by_id: "/b/x".into(),
+                real_path: "/dev/ttyUSB0".into(),
+                aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            },
+        )]
+    };
+    let (added, removed) = DeviceWatcher::diff(&with(&[]), &with(&["/p/1"]));
+    assert_eq!(
+        added.iter().map(|d| d.aliases.clone()).collect::<Vec<_>>(),
+        vec![vec!["/p/1".to_string()]]
+    );
+    assert_eq!(
+        removed
+            .iter()
+            .map(|d| d.aliases.clone())
+            .collect::<Vec<_>>(),
+        vec![Vec::<String>::new()]
+    );
+    let (added, removed) = DeviceWatcher::diff(&with(&["/p/1"]), &with(&[]));
+    assert_eq!((added.len(), removed.len()), (1, 1));
+    let (added, removed) = DeviceWatcher::diff(&with(&["/p/1", "/p/2"]), &with(&["/p/2", "/p/1"]));
+    assert!(
+        added.is_empty() && removed.is_empty(),
+        "只換順序不算變化：{added:?} {removed:?}"
+    );
+}
+
+/// Windows 裝置來源沒有別名：aliases 恆為空清單。
+#[test]
+fn windows_scan_has_no_aliases() {
+    let view = FakeView {
+        serialcomm: vec![
+            (r"\Device\Serial0".into(), "COM3".into()),
+            (r"\Device\Serial1".into(), "COM5".into()),
+        ],
+        ..FakeView::default()
+    };
+    let mut source =
+        WindowsDeviceSource::new(Box::new(view), FakeClock::new(), HashSet::new(), None);
+    let got = source.scan().unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|(_, d)| d.aliases.is_empty()), "{got:?}");
+}
+
 fn dev(by_id: &str, real_path: &str) -> (String, DeviceInfo) {
     (
         by_id.to_string(),
         DeviceInfo {
             by_id: by_id.to_string(),
             real_path: real_path.to_string(),
+            aliases: Vec::new(),
         },
     )
 }
@@ -610,7 +746,8 @@ fn watcher_reports_device_removed_after_initial_scan() {
                 removed,
                 vec![DeviceInfo {
                     by_id: A.into(),
-                    real_path: TTY0.into()
+                    real_path: TTY0.into(),
+                    aliases: Vec::new(),
                 }]
             );
             assert!(snapshot.is_empty());
@@ -724,6 +861,7 @@ fn watcher_emits_delta_only_when_changed() {
                 vec![DeviceInfo {
                     by_id: B.into(),
                     real_path: TTY1.into(),
+                    aliases: Vec::new(),
                 }]
             );
             assert_eq!(
@@ -731,6 +869,7 @@ fn watcher_emits_delta_only_when_changed() {
                 vec![DeviceInfo {
                     by_id: A.into(),
                     real_path: TTY0.into(),
+                    aliases: Vec::new(),
                 }]
             );
             assert_eq!(snapshot, vec![dev(B, TTY1)]);
@@ -783,7 +922,8 @@ fn watcher_delta_not_lost_when_consumer_rejects() {
         first_state.0,
         vec![DeviceInfo {
             by_id: A.into(),
-            real_path: TTY0.into()
+            real_path: TTY0.into(),
+            aliases: Vec::new(),
         }]
     );
     assert!(first_state.1.is_empty());

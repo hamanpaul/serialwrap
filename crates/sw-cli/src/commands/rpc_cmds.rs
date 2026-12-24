@@ -5,7 +5,9 @@
 //! - `cmd submit` 的本地 completion regex 檢查（Q-25）由 [`check_completion_regex`] 於分派時執行，早於組包。
 
 use crate::argparse::{ArgValue, Namespace};
-use crate::cli_trace::{format_trace_line, resolve_cli_trace_level, trace_enabled};
+use crate::cli_trace::{
+    describe_connect_failure, format_trace_line, resolve_cli_trace_level, trace_enabled, TraceMeta,
+};
 use crate::client::{self, ClientCrash};
 use crate::commands::daemon_cmd::{self, AutostartDecision};
 use crate::ctx::CliCtx;
@@ -357,6 +359,9 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
         let _ = ctx
             .io
             .err_str(&format!("{}\n", format_err_line(&resp, Some(method))));
+        if trace_enabled(&level) {
+            emit_connect_failure(ctx, &resolved.endpoint, resolved.source, &resp, &outcome.meta);
+        }
     }
     let cli_fingerprint = crate::install_layout::code_fingerprint(ctx).ok().flatten();
     let _ = warn_version_mismatch_with_fingerprint(
@@ -378,6 +383,32 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
     } else {
         2
     }
+}
+
+/// issue 171（L8）：trace 啟用且連線失敗（`SOCKET_ERROR`）時，在錯誤行之後補一行實際 endpoint、來源與 errno。
+pub(crate) fn emit_connect_failure(
+    ctx: &mut CliCtx<'_>,
+    endpoint: &str,
+    source: &str,
+    resp: &PyDict,
+    meta: &TraceMeta,
+) {
+    let socket_error = matches!(
+        resp.get("error_code"),
+        Some(PyValue::Str(code)) if code == ErrorCode::SocketError.as_str()
+    );
+    if !socket_error {
+        return;
+    }
+    let home = daemon_cmd::context_home(ctx);
+    let line = describe_connect_failure(
+        endpoint,
+        source,
+        home.as_deref(),
+        meta.errno,
+        meta.errno_name.as_deref(),
+    );
+    let _ = ctx.io.err_str(&format!("{line}\n"));
 }
 
 /// issue 362（OD-117／BC-25）：`session.recover` 的 `ok:true` 但 session 未進入 READY 時回 2。

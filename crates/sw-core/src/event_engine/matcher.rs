@@ -212,7 +212,7 @@ pub trait MatcherContext: Send + Sync {
     fn counter_for(&self, rule_id: &str) -> Counter;
     /// P7 Task 12：WARNING（Python `logging.warning` 的訊息本文）；預設寫 daemon stderr。
     fn warn(&self, msg: &str) {
-        eprintln!("WARNING {msg}");
+        crate::daemon_log::line(crate::daemon_log::Level::Warning, &format!("WARNING {msg}"));
     }
 }
 

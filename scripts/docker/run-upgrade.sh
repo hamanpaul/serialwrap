@@ -139,7 +139,8 @@ require_system_python() {
 }
 
 # 以 SYSTEM_PYTHON 建 build venv（PyYAML 複製進 bundle runtime、jsonschema 驗 release manifest），PATH 首位改為 build venv
-# 後執行 mkbundle：mkbundle 以 PATH 上的 python3 執行 `python3 -m venv --copies`，runtime 的 pyvenv.cfg home 因而為 /usr/bin。
+# 後執行 mkbundle：mkbundle 以 PATH 上的 python3 組 py/（v053 E3：py/bin/python3 為執行 /usr/bin/python3.12 的啟動檔，
+# PyYAML 取自 build venv），pyvenv.cfg 固定為 home = /usr/bin。
 build_bundle_with_system_python() {
     local venv="$WORK/build-venv" base
     rm -rf "$venv"
@@ -168,6 +169,15 @@ check_bundle_runtime() {
         fi
     done
     echo "[run-upgrade] bundle runtime pyvenv.cfg：home = /usr/bin、include-system-site-packages = false（$cfg）"
+    # v053 E3：記下 runtime 形式供證據判讀（0.5.3 起為啟動檔；0.5.2 以前為直譯器複本）；不據此拒收舊形式的 bundle。
+    local runtime="$BUNDLE/versions/$NEW_VERSION/py/bin/python3"
+    if [[ -f "$runtime" ]] && cmp -s "$runtime" "$REPO_ROOT/scripts/rust/bundle-python3-launcher"; then
+        echo "[run-upgrade] bundle runtime 形式：啟動檔（exec /usr/bin/python3.12）"
+    elif [[ -f "$runtime" ]]; then
+        echo "[run-upgrade] bundle runtime 形式：直譯器複本（0.5.2 以前的形狀）"
+    else
+        echo "[run-upgrade] bundle runtime 形式：缺 py/bin/python3"
+    fi
 }
 
 if ((DRY_RUN)); then
@@ -180,8 +190,8 @@ if ((DRY_RUN)); then
     echo "+ require ${BUNDLE:-$WORK/bundle-$NEW_VERSION}/versions/$NEW_VERSION/py/pyvenv.cfg: home = /usr/bin, include-system-site-packages = false"
     print_command python3 -m pip download --only-binary=:all: "${OLD_WHEEL_TARGET[@]}" --dest "$WORK/wheels" 'PyYAML>=6'
     if [[ "$SCENARIO" == install-sh ]]; then
-        print_command tar -czf "$WORK/dist/$TARBALL_NAME" --transform "s,^\.,serialwrap-$NEW_VERSION-linux-x86_64,SH" \
-            -C "${BUNDLE:-$WORK/bundle-$NEW_VERSION}" .
+        print_command python3 "$REPO_ROOT/scripts/rust/release_assets.py" package-linux-bundle \
+            --bundle "${BUNDLE:-$WORK/bundle-$NEW_VERSION}" --out-dir "$WORK/dist" --name "serialwrap-$NEW_VERSION-linux-x86_64"
     fi
     print_command docker build --platform linux/amd64 -f "$DOCKERFILE" -t "$IMAGE" "$WORK/empty-context"
     for mode in "${MODES[@]}"; do
@@ -260,10 +270,12 @@ check_bundle_runtime
 require_clean_source
 python3 -m pip download --quiet --only-binary=:all: "${OLD_WHEEL_TARGET[@]}" --dest "$WORK/wheels" 'PyYAML>=6'
 if [[ "$SCENARIO" == install-sh ]]; then
-    # 與 release 同名的 tarball：頂層為 serialwrap-<版本>-linux-x86_64/（S／H：不改寫 symlink／hardlink 目標）
+    # 與 release 同一個打包器、同名的 tar.gz 與 tar.xz：頂層為 serialwrap-<版本>-linux-x86_64/，symlink 目標原樣保留。
+    # 容器映像不保證有 xz（xz-utils 不是 ubuntu:24.04 必裝套件），所以交給 install.sh 的仍是 tar.gz（TARBALL_NAME）。
     rm -rf "$WORK/dist"
     mkdir -p "$WORK/dist"
-    tar -czf "$WORK/dist/$TARBALL_NAME" --transform "s,^\.,serialwrap-$NEW_VERSION-linux-x86_64,SH" -C "$BUNDLE" .
+    python3 "$REPO_ROOT/scripts/rust/release_assets.py" package-linux-bundle \
+        --bundle "$BUNDLE" --out-dir "$WORK/dist" --name "serialwrap-$NEW_VERSION-linux-x86_64" >/dev/null
 fi
 
 mkdir -p "$WORK/empty-context"

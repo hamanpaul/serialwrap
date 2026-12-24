@@ -472,10 +472,12 @@ impl PortRig {
                 hub: None,
             },
         );
+        let profile = super::profile_of(super::SHELL_PROFILE);
         let ctx = OpCtx {
             com: com.to_string(),
             sid: format!("sid-{com}"),
-            profile: super::profile_of(super::SHELL_PROFILE),
+            patterns: sw_core::template_patterns::TemplatePatterns::for_template(&profile.template),
+            profile,
             rx: Arc::clone(&rx),
             tx: worker.tx().clone(),
             wal: Arc::clone(&wal),

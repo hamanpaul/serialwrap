@@ -609,6 +609,20 @@ pub trait ProcessCtl: Send + Sync {
 pub struct DeviceInfo {
     pub by_id: String,
     pub real_path: String,
+    /// 同一次掃描中解析到同一個實體路徑、因去重而略過的其他連結（掃描順序；rulings v053 Y12，BC-34）。POSIX 掃描器
+    /// 先掃 by-id 再掃 by-path，保留第一個、其餘列在這裡；Windows 沒有別名，恆為空清單。
+    pub aliases: Vec<String>,
+}
+
+impl DeviceInfo {
+    /// 沒有別名的裝置資訊。
+    pub fn new(by_id: impl Into<String>, real_path: impl Into<String>) -> DeviceInfo {
+        DeviceInfo {
+            by_id: by_id.into(),
+            real_path: real_path.into(),
+            aliases: Vec::new(),
+        }
+    }
 }
 
 /// 裝置選擇條件（arch §4.3）。
@@ -990,6 +1004,10 @@ pub trait WalFs: Send + Sync {
     fn tail_needs_termination(&self, path: &Path) -> PalResult<bool>;
     /// 讀取整檔（Task 0 修訂 arch §4.5；Task 7 讀取 API 使用）。`None` = 路徑不存在。
     fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>>;
+    /// 以唯讀 handle 開檔，供帶位移的分塊讀取（issue 272）。`None` = 路徑不存在；其餘開檔錯誤與
+    /// [`WalFs::read_all`] 相同。POSIX：`O_RDONLY|O_CLOEXEC`，目錄回 `EISDIR`；Windows：`GENERIC_READ` 並分享
+    /// 讀、寫、刪除，不妨礙常駐寫入 handle、輪替改名與外部刪檔。
+    fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>>;
     /// DF-03：優先原子 no-replace；不支援時降級；同名加 `.1` `.2` …。
     fn rename_noreplace_or_suffix(&self, from: &Path, base_to: &Path) -> PalResult<PathBuf>;
     fn sync_dir(&self, dir: &Path) -> PalResult<()>;
@@ -1006,6 +1024,17 @@ pub trait WalFile: Send {
     /// POSIX `st_nlink==0`；Windows `DeletePending`。
     fn unlinked(&self) -> PalResult<bool>;
     fn close(self: Box<Self>) -> PalResult<()>;
+}
+
+/// WAL 唯讀 handle（issue 272）。一次查詢只開一次檔：長度、身分與內容都取自同一個檔案，
+/// 查詢途中即使輪替或被外部替換，也不會把兩個檔案接在一起讀。
+pub trait WalReadFile: Send {
+    /// 與 [`WalFile::identity`] 同一套身分（POSIX `(st_dev, st_ino)`；Windows FileIdInfo）。
+    fn identity(&self) -> PalResult<FileIdentity>;
+    /// 呼叫當下的檔案長度。
+    fn len(&self) -> PalResult<u64>;
+    /// 由 `offset` 讀入 `buf`，回傳讀到的 bytes；`0` = 已到檔尾。不移動其他 handle 的位置。
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize>;
 }
 
 #[derive(PartialEq, Eq, Clone, Debug)]

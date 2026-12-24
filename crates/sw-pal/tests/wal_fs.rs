@@ -81,6 +81,47 @@ fn posix_rlimit_fsize_partial_write_reports_sent() {
     assert_eq!(std::fs::read(path).unwrap(), vec![b'x'; 10]);
 }
 
+/// issue 272：`open_read` 開到目錄時回與 `read_all` 相同的錯誤（POSIX `EISDIR`），不把目錄當成空檔。
+#[cfg(unix)]
+#[test]
+fn posix_open_read_directory_matches_read_all_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let fs = sw_pal::native().wal_fs;
+    let read_all_error = fs.read_all(dir.path()).unwrap_err();
+    let open_error = fs
+        .open_read(dir.path())
+        .err()
+        .expect("目錄不得開成唯讀 WAL handle");
+    assert_eq!(open_error.os_code, Some(libc::EISDIR));
+    assert_eq!(open_error.os_code, read_all_error.os_code);
+    assert_eq!(open_error.kind, read_all_error.kind);
+    assert_eq!(open_error.py_message, read_all_error.py_message);
+}
+
+/// issue 272：沒有讀取權限時，`open_read` 與 `read_all` 回同一個錯誤。
+#[cfg(unix)]
+#[test]
+fn posix_open_read_permission_denied_matches_read_all_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("證據不足：root 不受檔案 mode bits 限制");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unreadable.wal");
+    std::fs::write(&path, b"{}\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+    let fs = sw_pal::native().wal_fs;
+    let read_all_error = fs.read_all(&path).unwrap_err();
+    let open_error = fs.open_read(&path).err().expect("無讀取權限時不得開檔成功");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(open_error.os_code, Some(libc::EACCES));
+    assert_eq!(open_error.os_code, read_all_error.os_code);
+    assert_eq!(open_error.kind, read_all_error.kind);
+    assert_eq!(open_error.py_message, read_all_error.py_message);
+}
+
 #[cfg(unix)]
 #[test]
 fn posix_dir_writable_respects_real_permissions() {

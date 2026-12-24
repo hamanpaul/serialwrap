@@ -23,7 +23,7 @@ tempfile = { workspace = true }
 
 [features]
 # 記憶體替身（arch §4）；僅供測試，不得在產品路徑啟用。
-test-fakes = ["sw-pal/test-fakes"]
+test-fakes = ["sw-pal/test-fakes", "sw-proto/test-fakes"]
 
 # P8 Task 8：FLASHING 仲裁（CoreHarness／ActorRig 皆需 test-fakes）。
 [[test]]

@@ -879,14 +879,39 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
 
 #[test]
 fn detached_rebind_fallback_smallest_act_no() {
-    // 新 by_id 無 session；兩個 DETACHED 且其 by_id 離線的 session → 綁到 act_no 較小者（COM1），並寫 binding override。
-    let yaml = manager_yaml(&[
-        &others_target("COM0", 2, "/s/by-id/usb-X1", "a2"),
-        &others_target("COM1", 1, "/s/by-id/usb-X2", "a1"),
-    ]);
-    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+    // 新 by_id 無 session；兩個 DETACHED 且其 by_id 離線的動態 session → 綁到 act_no 較小者（COM1），並寫 binding override。
+    // BC-34（rulings v053 issue 412、420 Y3／Y4）：宣告真實裝置的 YAML target 不再是改綁候選，本測試改用動態 session。
+    // usb-X2 先插入取得 COM1（act_no 1），usb-X1 後插入取得 COM0（act_no 2）；選中 COM1 代表依 act_no 而不是 COM 編號。
+    let m = ManagerRig::templates_only();
+    m.devices(&["/s/by-id/usb-X1", "/s/by-id/usb-X2"]);
+    m.mgr.prepare_dynamic_rank(&m.device_keys());
+    let only = |keys: &[&str]| -> Vec<(String, DeviceInfo)> {
+        m.snapshot()
+            .into_iter()
+            .filter(|(k, _)| keys.contains(&k.as_str()))
+            .collect()
+    };
+    m.mgr.update_devices(&only(&["/s/by-id/usb-X2"]));
+    wait_until("usb-X2 取得 COM1", || {
+        m.com_by_id().get("/s/by-id/usb-X2").map(String::as_str) == Some("COM1")
+    });
+    m.mgr.update_devices(&only(&["/s/by-id/usb-X1", "/s/by-id/usb-X2"]));
+    wait_until("usb-X1 取得 COM0", || {
+        m.com_by_id().get("/s/by-id/usb-X1").map(String::as_str) == Some("COM0")
+    });
+    assert_eq!(
+        m.session("COM1").get("act_no"),
+        Some(&PyValue::Int(PyInt::Small(1)))
+    );
+    assert_eq!(
+        m.session("COM0").get("act_no"),
+        Some(&PyValue::Int(PyInt::Small(2)))
+    );
+    m.mgr.update_devices(&[]);
+    m.wait_state("COM0", "DETACHED");
+    m.wait_state("COM1", "DETACHED");
     m.devices(&["/s/by-id/usb-NEW"]);
-    m.mgr.update_devices(&m.snapshot());
+    m.mgr.update_devices(&only(&["/s/by-id/usb-NEW"]));
     wait_until("usb-NEW 綁到 COM1", || {
         m.com_by_id().get("/s/by-id/usb-NEW").map(String::as_str) == Some("COM1")
     });
@@ -1596,6 +1621,7 @@ fn begin_shutdown_blocks_hotplug_open() {
         added: vec![DeviceInfo {
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
+            aliases: Vec::new(),
         }],
         removed: Vec::new(),
         snapshot: snap,
@@ -1643,6 +1669,7 @@ fn begin_shutdown_blocks_hotplug_open() {
         added: vec![DeviceInfo {
             by_id: "/s/by-id/usb-A".to_string(),
             real_path: real2.to_string(),
+            aliases: Vec::new(),
         }],
         removed: Vec::new(),
         snapshot: m2.snapshot(),
@@ -1666,6 +1693,7 @@ fn shutdown_includes_inflight_attach() {
         added: vec![DeviceInfo {
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
+            aliases: Vec::new(),
         }],
         removed: Vec::new(),
         snapshot: m.snapshot(),
@@ -3073,6 +3101,7 @@ fn wp510_lifecycle_device_path_change_cancel_fail_close_keeps_placeholder_blocke
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
+            aliases: Vec::new(),
         },
     )]);
     device.fail_close(PalError::io(5, "[Errno 5] Input/output error"));
@@ -3138,6 +3167,7 @@ fn wp510_review4_failed_preopened_close_warns_with_by_id_and_error() {
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
+            aliases: Vec::new(),
         },
     )];
 
@@ -3218,6 +3248,7 @@ fn wp510_review4_failed_late_handle_close_before_retirement_warns() {
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
+            aliases: Vec::new(),
         },
     )]);
     device.fail_close(PalError::io(5, "[Errno 5] Input/output error"));
@@ -3436,6 +3467,7 @@ fn wp510_tx_device_path_change_before_hotplug_probe_submit_sends_zero_tx() {
         DeviceInfo {
             by_id: BY_ID.to_string(),
             real_path: format!("{real}-rebound"),
+            aliases: Vec::new(),
         },
     )];
 
@@ -4100,6 +4132,7 @@ fn wp510_b_handoff_invalidated_during_open_closes_handle() {
                     DeviceInfo {
                         by_id: BY_ID.to_string(),
                         real_path: CHANGED.to_string(),
+                        aliases: Vec::new(),
                     },
                 )]);
             }

@@ -3722,6 +3722,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
             DeviceInfo {
                 by_id: BY_ID_A.to_string(),
                 real_path: REAL_A.to_string(),
+                aliases: Vec::new(),
             },
         )];
         let mgr = Arc::clone(&rig.service.mgr);
@@ -4157,6 +4158,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         let device_info = sw_pal::traits::DeviceInfo {
             by_id: support::TARGET_BY_ID.into(),
             real_path: "/fake/serialwrap-i312-crash".into(),
+            aliases: Vec::new(),
         };
         let (platform, handles) = support::in_process_platform_with_handles(
             &env.vars,

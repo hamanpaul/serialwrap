@@ -71,12 +71,10 @@ impl DeviceSource for WindowsDeviceSource {
                 continue;
             }
 
+            // Windows 沒有別名（rulings v053 Y12）：aliases 恆為空清單。
             devices.push((
                 com.clone(),
-                DeviceInfo {
-                    by_id: com.clone(),
-                    real_path: format!(r"\\.\{com}"),
-                },
+                DeviceInfo::new(com.clone(), format!(r"\\.\{com}")),
             ));
         }
         Ok(devices)

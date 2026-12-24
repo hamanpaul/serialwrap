@@ -213,7 +213,7 @@ impl HubStatus {
 
     /// 記錄並輸出一筆 WARNING。
     pub fn warn(&self, line: String) {
-        eprintln!("{line}");
+        crate::daemon_log::line(crate::daemon_log::Level::Warning, &line);
         let mut w = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         if w.len() >= HUB_WARNINGS_MAX {
             w.pop_front();

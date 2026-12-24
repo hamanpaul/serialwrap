@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import json
 import hashlib
+import io
+import lzma
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -20,6 +24,9 @@ import release_assets  # noqa: E402
 import com0com_digest  # noqa: E402
 import extract_com0com  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_symbol_fakes import write_linux_pair, write_windows_pair  # noqa: E402
+
 pytestmark = [pytest.mark.posix_only]
 # 目前版本取自 repo 的 VERSION；release_assets 以同一檔核對 tag，升版時不必改本檔。
 VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -27,10 +34,22 @@ COMMIT = "a" * 40
 COM0COM_FIXTURE = ROOT / "crates" / "sw-cli" / "tests" / "fixtures" / "com0com-component" / "optional" / "com0com"
 
 
+def _symbols_dir(bundle: Path) -> Path:
+    """`_bundle` 把剝除後執行檔的符號檔放在 bundle 旁的 `<bundle>-debug`（與 mkbundle 的預設位置相同）。"""
+    return bundle.with_name(bundle.name + "-debug")
+
+
 def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str = COMMIT) -> Path:
     name = f"serialwrap-{VERSION}-{platform}-x86_64"
     version_root = root / name / "versions" / VERSION
     (version_root / "bin").mkdir(parents=True)
+    # v053 S3：版本根的執行檔是剝除後的假 ELF／PE，符號檔與 SYMBOLS.json 另放在 bundle 旁。
+    if platform == "linux":
+        write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd"), VERSION)
+    else:
+        write_windows_pair(
+            version_root, root / f"{name}-debug", ("serialwrap.exe", "serialwrapd.exe", "sw-com0com-helper.exe"), VERSION
+        )
     manifest = {
         "bundle_version": VERSION,
         "stage": stage,
@@ -46,7 +65,6 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
         for payload_name in extract_com0com.REQUIRED_FILES:
             (component_dir / payload_name).write_bytes(f"fixture-payload:{payload_name}".encode("ascii"))
         helper = version_root / "bin" / "sw-com0com-helper.exe"
-        helper.write_bytes(b"fixture-helper")
         manifest["components"]["com0com"] = {
             "optional": True,
             "default_selected": False,
@@ -59,20 +77,18 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
             "license_file": "optional/com0com/LICENSE-GPLv2.txt",
             "source_offer_file": "optional/com0com/SOURCE.md",
             "provenance_file": "optional/com0com/PROVENANCE.json",
-            "helper": {"path": "bin/sw-com0com-helper.exe", "sha256": hashlib.sha256(b"fixture-helper").hexdigest()},
+            "helper": {"path": "bin/sw-com0com-helper.exe", "sha256": hashlib.sha256(helper.read_bytes()).hexdigest()},
             "default_pair": ["COM20", "COM21"],
         }
     (version_root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (version_root / "bin" / "serialwrap").write_bytes(b"cli")
-    (version_root / "bin" / "serialwrapd").write_bytes(b"daemon")
     root_bin = root / name / "bin"
     root_bin.mkdir()
     if platform == "linux":
         (root_bin / "serialwrap").symlink_to(f"../versions/{VERSION}/bin/serialwrap")
         (root_bin / "serialwrapd").symlink_to(f"../versions/{VERSION}/bin/serialwrapd")
     else:
-        (root_bin / "serialwrap.exe").write_bytes(b"stable-cli")
-        (root_bin / "serialwrapd.exe").write_bytes(b"stable-daemon")
+        shutil.copyfile(version_root / "bin" / "serialwrap.exe", root_bin / "serialwrap.exe")
+        shutil.copyfile(version_root / "bin" / "serialwrapd.exe", root_bin / "serialwrapd.exe")
         (root_bin / "current-release.json").write_text(
             json.dumps({"bundle_version": VERSION, "dir": f"versions/{VERSION}"}), encoding="utf-8"
         )
@@ -91,6 +107,8 @@ def _assets(tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT) ->
         tag_commit=COMMIT,
         linux_bundle=linux,
         windows_bundle=windows,
+        linux_symbols=_symbols_dir(linux),
+        windows_symbols=_symbols_dir(windows),
         guide=guide,
         out_dir=out,
     )
@@ -153,7 +171,10 @@ def test_prepared_rc_assets_include_stage2_bundles_guide_and_matching_sums(tmp_p
     assert report["git_revision"] == COMMIT
     assert set(report["assets"]) == {
         f"serialwrap-{VERSION}-linux-x86_64.tar.gz",
+        f"serialwrap-{VERSION}-linux-x86_64.tar.xz",
         f"serialwrap-{VERSION}-windows-x86_64.zip",
+        f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
+        f"serialwrap-{VERSION}-windows-x86_64-debug.zip",
         "RC-INSTALL.md",
     }
 
@@ -267,6 +288,8 @@ def test_rc_asset_with_non_stage2_manifest_is_rejected(tmp_path: Path) -> None:
             tag_commit=COMMIT,
             linux_bundle=linux,
             windows_bundle=windows,
+            linux_symbols=_symbols_dir(linux),
+            windows_symbols=_symbols_dir(windows),
             guide=guide,
             out_dir=tmp_path / "assets",
         )
@@ -285,6 +308,8 @@ def test_rc_bundle_manifest_must_match_tag_commit(tmp_path: Path) -> None:
             tag_commit=COMMIT,
             linux_bundle=linux,
             windows_bundle=windows,
+            linux_symbols=_symbols_dir(linux),
+            windows_symbols=_symbols_dir(windows),
             guide=guide,
             out_dir=tmp_path / "assets",
         )
@@ -313,7 +338,10 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
     assets = _assets(tmp_path)
     bundle_names = {
         f"serialwrap-{VERSION}-linux-x86_64.tar.gz",
+        f"serialwrap-{VERSION}-linux-x86_64.tar.xz",
         f"serialwrap-{VERSION}-windows-x86_64.zip",
+        f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
+        f"serialwrap-{VERSION}-windows-x86_64-debug.zip",
     }
     bundle_bytes = {name: (assets / name).read_bytes() for name in bundle_names}
     guide = tmp_path / "release-install.md"
@@ -685,3 +713,105 @@ def test_rc_gate_evidence_requires_21_22_23_24_ready_for_the_same_head(tmp_path:
     })
     (s24_logs / "linux-candidate-source.log").write_text("候選 bundle git_revision=" + "d" * 40 + newline, encoding="utf-8")
     assert check().returncode != 0
+
+
+# ---------------------------------------------------------------- v053 E3 P4／P7：Linux 同時發布 xz
+
+
+LINUX_GZ = f"serialwrap-{VERSION}-linux-x86_64.tar.gz"
+LINUX_XZ = f"serialwrap-{VERSION}-linux-x86_64.tar.xz"
+
+
+def _members(archive: Path) -> list[tuple[str, str, int, str, str]]:
+    """（路徑, 型別, 權限, link 目標, 內容 sha256）；順序即 archive 內順序。"""
+    rows = []
+    with tarfile.open(archive, mode="r:*") as tar:
+        for member in tar.getmembers():
+            kind = "file" if member.isfile() else "dir" if member.isdir() else "link" if member.issym() else "other"
+            data = tar.extractfile(member).read() if member.isfile() else b""
+            rows.append((member.name, kind, member.mode, member.linkname, hashlib.sha256(data).hexdigest()))
+    return rows
+
+
+def _rewrite_sums(assets: Path) -> None:
+    rows = []
+    for line in (assets / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        name = line.split("  ", 1)[1]
+        if (assets / name).exists():
+            rows.append(f"{release_assets.sha256_file(assets / name)}  {name}\n")
+    (assets / "SHA256SUMS").write_text("".join(rows), encoding="ascii")
+
+
+@pytest.mark.memory_only
+def test_v053_rc_assets_publish_linux_xz_with_identical_members(tmp_path: Path) -> None:
+    """P4：RC 資產同時有 tar.gz 與 tar.xz，兩者逐檔相同，且都列在 SHA256SUMS。"""
+    assets = _assets(tmp_path)
+    sums = (assets / "SHA256SUMS").read_text(encoding="utf-8")
+    for name in (LINUX_GZ, LINUX_XZ):
+        assert f"{release_assets.sha256_file(assets / name)}  {name}\n" in sums
+    assert _members(assets / LINUX_GZ) == _members(assets / LINUX_XZ)
+    with tarfile.open(assets / LINUX_XZ, mode="r:xz") as tar:
+        assert f"serialwrap-{VERSION}-linux-x86_64/versions/{VERSION}/release-manifest.json" in tar.getnames()
+
+
+@pytest.mark.memory_only
+def test_v053_validate_rejects_xz_whose_content_differs_from_gzip(tmp_path: Path) -> None:
+    """P4：xz 的內容與 gzip 不同（即使 SHA256SUMS 與之相符）即拒收。"""
+    assets = _assets(tmp_path)
+    raw = io.BytesIO()
+    with tarfile.open(assets / LINUX_GZ, mode="r:gz") as source, tarfile.open(fileobj=raw, mode="w") as target:
+        for member in source.getmembers():
+            if member.name.endswith("/release-manifest.json"):
+                data = source.extractfile(member).read() + b"\n"
+                member.size = len(data)
+                target.addfile(member, io.BytesIO(data))
+            else:
+                target.addfile(member, source.extractfile(member) if member.isfile() else None)
+    (assets / LINUX_XZ).write_bytes(lzma.compress(raw.getvalue()))
+    _rewrite_sums(assets)
+    with pytest.raises(release_assets.ReleaseValidationError, match=r"tar\.xz 與 \S+\.tar\.gz 的內容不同"):
+        release_assets.validate_assets(
+            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+        )
+
+
+@pytest.mark.memory_only
+def test_v053_validate_rejects_missing_linux_xz(tmp_path: Path) -> None:
+    """P4：0.5.3 起的 tag／RC／正式版白名單必須含 tar.xz；缺了即拒收（不論 SHA256SUMS 是否同步刪列）。"""
+    assets = _assets(tmp_path)
+    (assets / LINUX_XZ).unlink()
+    _rewrite_sums(assets)
+    with pytest.raises(release_assets.ReleaseValidationError, match="tar.xz"):
+        release_assets.validate_assets(
+            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+        )
+
+
+@pytest.mark.memory_only
+def test_v053_linux_packaging_is_reproducible(tmp_path: Path) -> None:
+    """P7：同一個 bundle 目錄打包兩次（中間改動檔案時間），tar.gz 與 tar.xz 位元組都相同；擁有者正規化。"""
+    bundle = _bundle(tmp_path / "input", "linux")
+    first = release_assets.package_linux_bundle(bundle, tmp_path / "first")
+    time.sleep(1.1)
+    for path in bundle.rglob("*"):
+        if not path.is_symlink():
+            os.utime(path)
+    second = release_assets.package_linux_bundle(bundle, tmp_path / "second")
+    assert [path.name for path in first] == [LINUX_GZ, LINUX_XZ]
+    assert [path.read_bytes() for path in first] == [path.read_bytes() for path in second]
+    with tarfile.open(first[0], mode="r:gz") as tar:
+        members = tar.getmembers()
+    assert {(member.uid, member.gid, member.uname, member.gname) for member in members} == {(0, 0, "", "")}
+    assert len({member.mtime for member in members}) == 1
+    assert not any(member.name.endswith(".mkbundle-owner") for member in members)
+    assert [member.name for member in members] == sorted(member.name for member in members)
+
+
+@pytest.mark.memory_only
+def test_v053_rc_publish_and_promotion_upload_linux_xz() -> None:
+    """P4：RC 發布（publish_rc_assets.sh）與正式版升級（release.yml promote）都上傳 tar.xz。"""
+    publish = (ROOT / "scripts" / "rust" / "publish_rc_assets.sh").read_text(encoding="utf-8")
+    assert '"$OUT/serialwrap-${VERSION}-linux-x86_64.tar.xz"' in publish
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    promote = "\n".join(step.get("run", "") for step in workflow["jobs"]["promote-rc-assets"]["steps"])
+    assert '"$formal_assets/serialwrap-${VERSION}-linux-x86_64.tar.xz"' in promote

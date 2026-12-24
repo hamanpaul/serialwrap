@@ -59,9 +59,13 @@ impl DeviceWatcher {
                     match result {
                         Ok(true) => {}
                         Ok(false) => break,
-                        Err(error) => eprintln!(
-                            "WARNING device watcher tick 例外，略過本輪：{}",
-                            panic_message(error.as_ref())
+                        // issue 171（L6）：panic 本文只寫 stderr，記錄檔不轉述。
+                        Err(error) => crate::diag::warn_line_with_file_text(
+                            &format!(
+                                "WARNING device watcher tick 例外，略過本輪：{}",
+                                panic_message(error.as_ref())
+                            ),
+                            "WARNING device watcher tick 例外，略過本輪",
                         ),
                     }
 
@@ -87,6 +91,8 @@ impl DeviceWatcher {
     }
 
     /// 差異演算法照 07 §1.4：`added` 先 sorted(cur−prev)、`changed` 的 cur 接在後；`removed` 先 sorted(prev−cur)、`changed` 的 prev 接在後。
+    /// `changed`＝同一 by_id 的 `real_path` 或 `aliases` 不同（rulings v053 Y12：udev 常先建 by-id、稍後才建 by-path，
+    /// 別名出現或消失也要送 Delta，manager 才能把同一塊板對回宣告它的 target）。
     pub fn diff(
         prev: &[(String, DeviceInfo)],
         cur: &[(String, DeviceInfo)],
@@ -105,7 +111,7 @@ impl DeviceWatcher {
         for (by_id, info) in &cur_by_id {
             match prev_by_id.get(*by_id) {
                 None => added.push((*info).clone()),
-                Some(old) if old.real_path != info.real_path => changed_added.push((*info).clone()),
+                Some(old) if device_changed(old, info) => changed_added.push((*info).clone()),
                 Some(_) => {}
             }
         }
@@ -115,9 +121,7 @@ impl DeviceWatcher {
         for (by_id, info) in &prev_by_id {
             match cur_by_id.get(*by_id) {
                 None => removed.push((*info).clone()),
-                Some(new) if new.real_path != info.real_path => {
-                    changed_removed.push((*info).clone())
-                }
+                Some(new) if device_changed(info, new) => changed_removed.push((*info).clone()),
                 Some(_) => {}
             }
         }
@@ -136,10 +140,10 @@ impl DeviceWatcher {
         let current = match src.scan() {
             Ok(current) => current,
             Err(error) => {
-                eprintln!(
+                crate::diag::warn_line(&format!(
                     "WARNING device watcher tick 失敗，略過本輪：{}",
                     error.py_message
-                );
+                ));
                 return send_or_stop(tx, stop_rx, WatcherEvent::ScanFailed(error));
             }
         };
@@ -173,6 +177,18 @@ impl DeviceWatcher {
     }
 }
 
+/// 同一 by_id 的前後兩次掃描是否不同：實體路徑改指，或別名集合不同（順序不計）。
+fn device_changed(old: &DeviceInfo, new: &DeviceInfo) -> bool {
+    if old.real_path != new.real_path {
+        return true;
+    }
+    let mut a: Vec<&String> = old.aliases.iter().collect();
+    let mut b: Vec<&String> = new.aliases.iter().collect();
+    a.sort();
+    b.sort();
+    a != b
+}
+
 fn panic_message(error: &(dyn Any + Send)) -> &str {
     if let Some(message) = error.downcast_ref::<&str>() {
         message
@@ -203,7 +219,7 @@ impl WatcherHandle {
                     let _ = thread.join();
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    eprintln!("WARNING device watcher 未於 2s 內結束");
+                    crate::diag::warn_line("WARNING device watcher 未於 2s 內結束");
                     drop(thread);
                 }
             }

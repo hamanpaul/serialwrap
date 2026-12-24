@@ -918,6 +918,16 @@ class RecordingProc(FakeProc):
         super().kill()
 
 
+RUN_OPTION_NAMES = frozenset({"stop_grace_s", "pass_fds"})
+
+
+def _check_run_options(options: Mapping[str, Any]) -> None:
+    """替身只接受 ``proc.run_cmd`` 已定義的收尾選項；其他名稱照一般函式的行為拒絕。"""
+    unknown = sorted(set(options) - RUN_OPTION_NAMES)
+    if unknown:
+        raise TypeError(f"unexpected keyword argument {unknown[0]!r}")
+
+
 class SuitesRunner(RecordingRunner):
     """``RecordingRunner`` 加上 func-test 退出碼、docker 查詢、Git 快照與 spawn 記錄。"""
 
@@ -940,11 +950,17 @@ class SuitesRunner(RecordingRunner):
         timeout: float | None = None,
         cwd: Path | None = None,
         bytes_output: bool = False,
+        **options: Any,
     ) -> CmdResult:
         if self.functest is not None:
             self.functest.last = None
+        _check_run_options(options)
         result = super().__call__(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=bytes_output)
         kind = self.calls[-1]["kind"]
+        if options:
+            # T6-2 E：``proc.run_cmd`` 新增的收尾選項（``stop_grace_s``、``pass_fds``）只在呼叫端真的傳入時記錄，
+            # 沒傳的呼叫不加鍵，既有以整筆呼叫紀錄比對的斷言不受影響。
+            self.calls[-1]["options"] = dict(options)
         if kind == "functest" and self.functest is not None and self.functest.last is not None:
             outcome = self.functest.last
             out: Any = b"" if bytes_output else ""
@@ -998,9 +1014,9 @@ class RecordingProbe(fakes.FakeProbe):
         self.match_paths.append(tuple(match_paths))
         return super().pids_by_exe(match_paths)
 
-    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> Any:
+    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None, image_checked: bool = False) -> Any:
         self.match_paths.append(tuple(match_paths))
-        return super().scan_by_exe(match_paths, not_before=not_before)
+        return super().scan_by_exe(match_paths, not_before=not_before, image_checked=image_checked)
 
 
 # ---------------------------------------------------------------- Task 6 用的整體環境

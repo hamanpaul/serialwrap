@@ -53,12 +53,14 @@ pub const TARGET_PROMPT: &str = "root@fake:~# ";
 
 /// 隔離環境要「pop」的高優先變數：以空字串覆寫（daemon 端 strip 後為空即視同未設）。
 /// 外層 shell 的同名變數因此無效（與 `tests/conftest.py` 的 pop 規則一致）。
-const POPPED_VARS: [&str; 5] = [
+const POPPED_VARS: [&str; 6] = [
     "SERIALWRAP_ENDPOINT",
     "SERIALWRAP_PROFILE_DIR",
     "SERIALWRAP_TTYMCU_PATH",
     "SERIALWRAP_EVENTS_LOG_PATH",
     "SERIALWRAP_DATA_DIR",
+    // issue 171：外層 shell 的記錄等級不得改變測試 daemon 的 stderr（空字串＝未設定）。
+    "SERIALWRAP_LOG_LEVEL",
 ];
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -265,11 +267,19 @@ pub fn test_device_allowlist_for_caps(caps: sw_pal::Capabilities) -> &'static st
 
 /// 隔離環境＋COM0 的 PTY 假 DUT（shell 平台 profile，`root`／`pw`，prompt `root@fake:~# `）。
 pub fn isolated_env_with_pty_target() -> IsolatedEnv {
+    isolated_env_with_pty_target_password("pw")
+}
+
+/// 同 [`isolated_env_with_pty_target`]，但假 DUT 與 `SW_TEST_PASS` 使用指定密碼（issue 171 L6 以可辨識的密碼掃描記錄）。
+pub fn isolated_env_with_pty_target_password(password: &str) -> IsolatedEnv {
     let mut env = isolated_env();
     write_target_config(&env.config_dir, &env.by_id_dir);
-    let (target, slave) = FakeTargetProc::start(&env.root, &env.by_id_dir, TARGET_BY_ID);
+    let (target, slave) =
+        FakeTargetProc::start(&env.root, &env.by_id_dir, TARGET_BY_ID, password);
     env.pty_slave = slave;
     env.target = Some(target);
+    env.vars
+        .insert("SW_TEST_PASS".to_string(), password.to_string());
     env
 }
 
@@ -368,7 +378,7 @@ class _Attachable(FakeTarget):
             super()._run_loop()
             if self._stop.wait(0.05):
                 break
-ft = _Attachable(Path(sys.argv[2]))
+ft = _Attachable(Path(sys.argv[2]), password=sys.argv[5] if len(sys.argv) > 5 else "pw")
 ft.start(Path(sys.argv[3]), sys.argv[4])
 if ft.slave_fd is not None:
     os.close(ft.slave_fd)
@@ -396,7 +406,12 @@ ft.stop()
 "#;
 
 impl FakeTargetProc {
-    fn start(workdir: &Path, by_id_dir: &Path, name: &str) -> (FakeTargetProc, PathBuf) {
+    fn start(
+        workdir: &Path,
+        by_id_dir: &Path,
+        name: &str,
+        password: &str,
+    ) -> (FakeTargetProc, PathBuf) {
         // 以 repo 根目錄定位（不依賴 cwd：`cargo_l1_results.py` 等 runner 不在 crate 目錄執行測試 binary）。
         let lib = data_root().join("tests/contract_blackbox");
         let mut child = Command::new("python3")
@@ -407,6 +422,7 @@ impl FakeTargetProc {
             .arg(workdir)
             .arg(by_id_dir)
             .arg(name)
+            .arg(password)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1223,6 +1239,12 @@ impl sw_pal::traits::WalFs for SyncFailWalFs {
     }
     fn read_all(&self, path: &Path) -> sw_pal::traits::PalResult<Option<Vec<u8>>> {
         self.0.read_all(path)
+    }
+    fn open_read(
+        &self,
+        path: &Path,
+    ) -> sw_pal::traits::PalResult<Option<Box<dyn sw_pal::traits::WalReadFile>>> {
+        self.0.open_read(path)
     }
     fn rename_noreplace_or_suffix(
         &self,

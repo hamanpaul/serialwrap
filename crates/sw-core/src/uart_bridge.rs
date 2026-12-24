@@ -15,7 +15,7 @@ use sw_pal::traits::{
     SerialHandle, SerialReader, SerialWriter, SubmitStep,
 };
 use sw_proto::pycompat::{clean_text, decode_utf8_replace};
-use sw_proto::pyre::{compile, PyFlags, PyRegex};
+use sw_proto::pyre::PyRegex;
 
 use crate::command_completion::CandidateScreen;
 use crate::drain::StopId;
@@ -451,13 +451,23 @@ impl ActorDispatchGate {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn new_for_session(prompt_pattern: &str) -> Arc<Self> {
         let gate = Self::new();
         gate.set_prompt_regex(prompt_pattern);
         gate
     }
 
+    /// 同 [`ActorDispatchGate::new_for_session`]，使用 template 已編譯的 prompt（計畫 C2）。
+    pub(crate) fn new_for_session_shared(prompt: Arc<PyRegex>) -> Arc<Self> {
+        let gate = Self::new();
+        gate.set_prompt_regex_shared(prompt);
+        gate
+    }
+
+    #[cfg(any(test, feature = "test-fakes"))]
     fn set_prompt_regex(&self, pattern: &str) {
+        use sw_proto::pyre::{compile, PyFlags};
         let compiled = compile(pattern, PyFlags(0))
             .or_else(|_| compile("(?!)", PyFlags(0)))
             .ok()
@@ -466,6 +476,13 @@ impl ActorDispatchGate {
             .prompt_regex
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = compiled;
+    }
+
+    fn set_prompt_regex_shared(&self, prompt: Arc<PyRegex>) {
+        *self
+            .prompt_regex
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(prompt);
     }
 
     fn prompt_regex(&self) -> Option<Arc<PyRegex>> {
@@ -1686,13 +1703,23 @@ impl RxShared {
 
     /// 同步更新 session gate 使用的 prompt 身分。鎖序為 gate state → prompt regex → RX window，
     /// 與 RX append／epoch 接管一致，避免 append 以舊 regex 配對已切換的 profile。
+    #[cfg(feature = "test-fakes")]
     pub(crate) fn set_human_prompt_regex(&self, pattern: &str) {
+        self.replace_human_prompt_regex(|gate| gate.set_prompt_regex(pattern));
+    }
+
+    /// 同 [`RxShared::set_human_prompt_regex`]，使用 template 已編譯的 prompt（計畫 C2；不可編譯時呼叫端傳 `(?!)`）。
+    pub(crate) fn set_human_prompt_regex_shared(&self, prompt: Arc<PyRegex>) {
+        self.replace_human_prompt_regex(|gate| gate.set_prompt_regex_shared(prompt));
+    }
+
+    fn replace_human_prompt_regex(&self, set: impl FnOnce(&ActorDispatchGate)) {
         let mut state = self
             .actor_dispatch_gate
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.actor_dispatch_gate.set_prompt_regex(pattern);
+        set(&self.actor_dispatch_gate);
         state.prompt_revision = state.prompt_revision.saturating_add(1);
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.prompt_evidence = None;
@@ -7161,7 +7188,7 @@ pub fn spawn_reader_observed(
         ctx,
         stop,
         None,
-        Arc::new(|line| eprintln!("{line}")),
+        Arc::new(|line| crate::daemon_log::line(crate::daemon_log::Level::Warning, &line)),
         observers,
     )
 }
@@ -7199,7 +7226,7 @@ pub fn spawn_reader_with_r2f4_pre_mask_hook(
         ctx,
         stop,
         None,
-        Arc::new(|line| eprintln!("{line}")),
+        Arc::new(|line| crate::daemon_log::line(crate::daemon_log::Level::Warning, &line)),
         Vec::new(),
     )
 }

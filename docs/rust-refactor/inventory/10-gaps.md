@@ -144,7 +144,7 @@
   - 沒有 installer、沒有版本目錄、沒有 manifest、沒有 hash 檔、沒有程式碼簽章。
 - **Linux 發佈**（同 workflow 的 `publish` job，僅 tag push、tag 為正式版、且無有效 RC 的回退路徑執行）：
   1. 先跑 policy check；
-  2. 測試 gate 與 `tests.yml` 是相同的分批平行結構：`publish-pytest-shard`（無 re2 的整套分 9 批）由 `publish-pytest` 匯總核對，`publish-pytest-re2`（先裝 google-re2）跑可能受 re2 影響的測試檔並自行核對；批數、pytest 命令列與核對命令和 `tests.yml` 對應步驟逐字相同（分批與涵蓋核對見 `scripts/ci/shard_tests.py`，re2 範圍見 `scripts/ci/re2_scope.py`）。測試自 `publish` 拆出依擁有者 2026-12-13 裁決；
+  2. 測試 gate 與 `tests.yml` 是相同的分批平行結構：`publish-pytest-shard`（無 re2 的整套分 8 批）由 `publish-pytest` 匯總核對，`publish-pytest-re2`（先裝 google-re2）跑可能受 re2 影響的測試檔並自行核對；批數、pytest 命令列與核對命令和 `tests.yml` 對應步驟逐字相同（分批與涵蓋核對見 `scripts/ci/shard_tests.py`，re2 範圍見 `scripts/ci/re2_scope.py`）。測試自 `publish` 拆出依擁有者 2026-12-13 裁決；
   3. `publish` 的 `needs` 含 `publish-pytest` 與 `publish-pytest-re2` 且不用狀態函式（隱含 `success()`），任何一批失敗就不發布，下游 job 也不執行；
   4. `publish` job 內檢查 tag 與 `VERSION` 一致；
   5. `python -m build --wheel`；

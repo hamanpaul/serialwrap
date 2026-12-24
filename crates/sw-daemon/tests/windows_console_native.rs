@@ -239,10 +239,10 @@ fn gpx_release_then_reattach_reopens_com0com_console_exactly_once() {
         text(&r.session("COM0").expect("released session"), "state"),
         "RELEASED"
     );
-    assert!(
-        initial_console.closed(),
-        "device.release 必須關閉既有 com0com console"
-    );
+    // `HubHandle::close_all` 只寫 critical 再喚醒 hub，不等它處理（07 D-17）：關閉由 hub 執行緒完成。
+    wait_for("device.release 必須關閉既有 com0com console", || {
+        initial_console.closed()
+    });
 
     let attached = r.call("device.attach", r#"{"selector":"COM0"}"#);
     assert_eq!(

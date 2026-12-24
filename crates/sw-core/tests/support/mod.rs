@@ -1503,6 +1503,9 @@ impl EffectExecutor for RigExec {
                         com: "COM0".into(),
                         sid: String::new(),
                         profile: self.profile.clone(),
+                        patterns: sw_core::template_patterns::TemplatePatterns::for_template(
+                            &self.profile.template,
+                        ),
                         rx: self.rx.clone(),
                         tx: worker.tx().clone(),
                         wal: self.wal.clone(),
@@ -2222,6 +2225,9 @@ impl ActorRig {
             com: "COM0".into(),
             sid: "actor-rig".into(),
             profile: self.profile.clone(),
+            patterns: sw_core::template_patterns::TemplatePatterns::for_template(
+                &self.profile.template,
+            ),
             rx: self.rx.clone(),
             tx: self.tx_handle(),
             wal: self.wal.clone(),
@@ -3001,6 +3007,14 @@ impl RigSerial {
         dev
     }
 
+    /// 該真實路徑是否已加入裝置。
+    pub fn has_device(&self, real_path: &str) -> bool {
+        self.devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(real_path)
+    }
+
     /// 以真實路徑取回已加入的裝置（未知路徑 panic）。
     pub fn device(&self, real_path: &str) -> FakeDevice {
         self.devices
@@ -3125,6 +3139,14 @@ impl SerialBackend for RigSerial {
     }
 }
 
+/// 測試台預設的裝置 by-id／by-path 目錄（`/s/by-id`、`/s/by-path`；BC-34 真實裝置宣告的判斷依據）。
+pub fn rig_device_dirs() -> sw_core::device_declaration::DeviceDirs {
+    sw_core::device_declaration::DeviceDirs {
+        by_id_dir: "/s/by-id".to_string(),
+        by_path_dir: "/s/by-path".to_string(),
+    }
+}
+
 /// 組裝一個 `SessionManager`（真實 `new`）與其觀測面；`ManagerRig::with` 與 `restart` 共用。
 fn assemble_manager(
     yaml: &str,
@@ -3136,6 +3158,8 @@ fn assemble_manager(
     warnings: Arc<Mutex<Vec<String>>>,
     console: Arc<dyn ConsoleTransportFactory>,
     admission: Option<Arc<sw_core::admission::AdmissionGate>>,
+    device_dirs: sw_core::device_declaration::DeviceDirs,
+    defer_override_warnings: bool,
 ) -> (Arc<SessionManager>, Arc<WalWriter>, Arc<CommandRegistry>) {
     let load = load_profiles(
         PROFILE_DIR,
@@ -3178,6 +3202,9 @@ fn assemble_manager(
                 .unwrap_or_else(|e| e.into_inner())
                 .push(msg)
         }),
+        // 測試台的裝置 by-id／by-path 目錄（BC-34 真實裝置宣告的判斷依據）。
+        device_dirs,
+        defer_override_warnings_to_first_scan: defer_override_warnings,
     };
     let manager = SessionManager::new(deps);
     manager.set_line_quiet_override_for_test(Some(0));
@@ -3201,6 +3228,10 @@ pub struct ManagerRig {
     warnings: Arc<Mutex<Vec<String>>>,
     shared: Arc<RigShared>,
     console: Arc<dyn ConsoleTransportFactory>,
+    /// manager 的裝置 by-id／by-path 目錄（`restart` 沿用）。
+    device_dirs: sw_core::device_declaration::DeviceDirs,
+    /// `ManagerDeps::defer_override_warnings_to_first_scan`（`restart` 沿用）。
+    defer_override_warnings: bool,
 }
 
 impl Drop for ManagerRig {
@@ -3305,7 +3336,7 @@ impl ManagerRig {
         primary: Option<(&str, &str)>,
         console: Arc<dyn ConsoleTransportFactory>,
     ) -> ManagerRig {
-        ManagerRig::assemble(yaml, loaded, primary, console, None)
+        ManagerRig::assemble(yaml, loaded, primary, console, None, rig_device_dirs())
     }
 
     /// 同 [`ManagerRig::with`]，但命令登錄表（manager 與 daemon `Service` 共用）的 admission gate 改用 `gate`
@@ -3316,7 +3347,35 @@ impl ManagerRig {
         primary: Option<(&str, &str)>,
         gate: Arc<sw_core::admission::AdmissionGate>,
     ) -> ManagerRig {
-        ManagerRig::assemble(yaml, loaded, primary, Arc::new(RigConsole), Some(gate))
+        ManagerRig::assemble(
+            yaml,
+            loaded,
+            primary,
+            Arc::new(RigConsole),
+            Some(gate),
+            rig_device_dirs(),
+        )
+    }
+
+    /// 同 [`ManagerRig::with`]（無 primary），但 manager 的裝置 by-id／by-path 目錄改用 `dirs`（例如暫存目錄下以真
+    /// symlink 建立的掃描目錄，搭配正式 POSIX 掃描器 `posix_scan` 的輸出）。
+    pub fn with_dirs(
+        yaml: &str,
+        loaded: LoadedState,
+        dirs: sw_core::device_declaration::DeviceDirs,
+    ) -> ManagerRig {
+        ManagerRig::assemble(yaml, loaded, None, Arc::new(RigConsole), None, dirs)
+    }
+
+    /// 同 [`ManagerRig::with_dirs`]，但 manager 依 daemon 的啟動順序建構（建構後緊接初次掃描與 `update_devices`）：
+    /// `ManagerDeps::defer_override_warnings_to_first_scan = true`，BC-34 Y7 的 WARNING 延到第一次 `update_devices`
+    /// 依掃描結果分類。
+    pub fn with_dirs_daemon_order(
+        yaml: &str,
+        loaded: LoadedState,
+        dirs: sw_core::device_declaration::DeviceDirs,
+    ) -> ManagerRig {
+        ManagerRig::assemble_with(yaml, loaded, None, Arc::new(RigConsole), None, dirs, true)
     }
 
     fn assemble(
@@ -3325,6 +3384,27 @@ impl ManagerRig {
         primary: Option<(&str, &str)>,
         console: Arc<dyn ConsoleTransportFactory>,
         admission: Option<Arc<sw_core::admission::AdmissionGate>>,
+        device_dirs: sw_core::device_declaration::DeviceDirs,
+    ) -> ManagerRig {
+        ManagerRig::assemble_with(
+            yaml,
+            loaded,
+            primary,
+            console,
+            admission,
+            device_dirs,
+            false,
+        )
+    }
+
+    fn assemble_with(
+        yaml: &str,
+        loaded: LoadedState,
+        primary: Option<(&str, &str)>,
+        console: Arc<dyn ConsoleTransportFactory>,
+        admission: Option<Arc<sw_core::admission::AdmissionGate>>,
+        device_dirs: sw_core::device_declaration::DeviceDirs,
+        defer_override_warnings: bool,
     ) -> ManagerRig {
         let serial = RigSerial::new();
         let shared = Arc::new(RigShared::default());
@@ -3341,6 +3421,7 @@ impl ManagerRig {
                         DeviceInfo {
                             by_id: by_id.to_string(),
                             real_path: real.to_string(),
+                            aliases: Vec::new(),
                         },
                     ));
                 dev
@@ -3361,6 +3442,8 @@ impl ManagerRig {
             warnings.clone(),
             console.clone(),
             admission,
+            device_dirs.clone(),
+            defer_override_warnings,
         );
         ManagerRig {
             mgr,
@@ -3376,6 +3459,8 @@ impl ManagerRig {
             warnings,
             shared,
             console,
+            device_dirs,
+            defer_override_warnings,
         }
     }
 
@@ -3398,6 +3483,8 @@ impl ManagerRig {
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(RigConsole),
             None,
+            rig_device_dirs(),
+            false,
         );
         (mgr, serial)
     }
@@ -3453,6 +3540,7 @@ impl ManagerRig {
                 DeviceInfo {
                     by_id: by_id.to_string(),
                     real_path: real_path.to_string(),
+                    aliases: Vec::new(),
                 },
             ));
         dev
@@ -3648,6 +3736,8 @@ impl ManagerRig {
             warnings.clone(),
             self.console.clone(),
             None,
+            self.device_dirs.clone(),
+            self.defer_override_warnings,
         );
         ManagerRig {
             mgr,
@@ -3663,6 +3753,8 @@ impl ManagerRig {
             warnings,
             shared: self.shared.clone(),
             console: self.console.clone(),
+            device_dirs: self.device_dirs.clone(),
+            defer_override_warnings: self.defer_override_warnings,
         }
     }
 }

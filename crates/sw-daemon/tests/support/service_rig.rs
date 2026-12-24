@@ -660,6 +660,22 @@ impl ServiceRig {
         ServiceRig::build_with_console(spec, None)
     }
 
+    /// 同 [`ServiceRig::build`]，改用呼叫端的時鐘；供起點不能是 0 的測試使用。
+    pub fn build_with_clock(spec: RigSpec, clock: Arc<FakeClock>) -> ServiceRig {
+        Self::build_with_code_identity_and_observers_and_clock(
+            spec,
+            None,
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+            Vec::new(),
+            Some(clock),
+            RigPathStyle::Posix,
+        )
+    }
+
     pub fn build_with_pty_console(spec: RigSpec) -> ServiceRig {
         let console = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),
@@ -1236,6 +1252,7 @@ impl ServiceRig {
                 DeviceInfo {
                     by_id: by_id.clone(),
                     real_path: real.clone(),
+                    aliases: Vec::new(),
                 },
             ));
         }
@@ -1289,6 +1306,11 @@ impl ServiceRig {
                 let lines = stderr_lines.clone();
                 Arc::new(move |line: String| lines.lock().unwrap_or_else(|e| e.into_inner()).push(line))
             },
+            device_dirs: sw_core::device_declaration::DeviceDirs {
+                by_id_dir: "/s/by-id".to_string(),
+                by_path_dir: "/s/by-path".to_string(),
+            },
+            defer_override_warnings_to_first_scan: false,
         });
         let procs = FakeProcScan::new(Vec::new());
         for observer in observers {
@@ -1791,6 +1813,7 @@ impl ServiceRig {
                 DeviceInfo {
                     by_id: by_id.clone(),
                     real_path: real.clone(),
+                    aliases: Vec::new(),
                 },
             ));
         }
@@ -1825,6 +1848,11 @@ impl ServiceRig {
             env: Arc::new(FakeEnv::default()),
             fs: fs.clone(),
             warn: Arc::new(|_msg: String| {}),
+            device_dirs: sw_core::device_declaration::DeviceDirs {
+                by_id_dir: "/s/by-id".to_string(),
+                by_path_dir: "/s/by-path".to_string(),
+            },
+            defer_override_warnings_to_first_scan: false,
         });
         let console = RigFlashConsole::new();
         let coord = FlashCoordinator::new(

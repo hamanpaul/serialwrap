@@ -11,7 +11,7 @@
 用法：
 
   python3 scripts/ci/shard_tests.py verify --env linux --shards 9 --needs-result success --reports <目錄> ...
-  # 依 CI 的實測耗時重產權重（先把各批 artifact 下載到 <目錄>/<artifact 名稱>/；一次 run 一個目錄，給多個時取平均）：
+  # 依 CI 的實測耗時重產權重（先把各批 artifact 下載到 <目錄>/<artifact 名稱>/；一次 run 一個目錄，給多個時逐檔取最慢的一次）：
   python3 scripts/ci/shard_tests.py weights --env linux --reports <目錄>... --source "<run 編號或說明>"
 
 權重檔（`scripts/ci/test_weights.json`）過期只影響各批是否平均，不影響涵蓋：不在檔內的測試用預設權重照樣分到；已刪除的條目略過。
@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 import os
@@ -307,6 +308,7 @@ class Expectation:
     re2_installed: bool
     excluded: tuple[str, ...] | None
     re2_files: frozenset[str] | None
+    forbid_skips: bool = False
 
 
 @dataclass
@@ -369,6 +371,12 @@ def _shard_problems(label: str, item: ShardInput, expect: Expectation) -> list[s
     if not report["assigned"]:
         problems.append(f"{label}沒有分到任何測試")
     executed = [row["nodeid"] for row in report["results"]]
+    if expect.forbid_skips:
+        # xfail 可以不執行（run=False）或把失敗算成通過，與 skip 一樣不能悄悄發生；xpassed 表示標記已過期。
+        for outcome in ("skipped", "xfailed", "xpassed"):
+            rows = [row["nodeid"] for row in report["results"] if row["outcome"] == outcome]
+            if rows:
+                problems.append(f"{label}有測試的結果是 {outcome}（不得悄悄不跑；確有必要時由命令列排除並列入清單、寫明理由）：{_some(rows)}")
     for row in report["results"]:
         if row["outcome"] not in _GOOD_OUTCOMES:
             problems.append(f"{label}的測試結果是 {row['outcome']}：{row['nodeid']}")
@@ -577,16 +585,17 @@ def write_merged_resource_report(inputs: list[ShardInput], out: Path) -> None:
     _write_text(Path(out), json.dumps(merged, indent=2, sort_keys=True) + "\n")
 
 
-def _mean(samples: list[Counter[str]]) -> dict[str, float]:
-    """逐項取平均；某次執行沒有的項目（新增或已刪除的測試）只平均有出現的那幾次。"""
-    return {
-        name: sum(sample[name] for sample in samples if name in sample) / sum(name in sample for sample in samples)
-        for name in sorted(set().union(*samples))
-    }
+def _slowest(samples: list[Counter[str]]) -> dict[str, float]:
+    """逐項取各次執行中最慢的一次。
+
+    hosted runner 的 CPU 快慢差異大：吃 CPU 的測試在慢機器上實測慢到 1.6 倍以上，等待型的測試幾乎不變。取平均會把吃 CPU 的測試
+    湊在同一批，碰上慢機器時整批超時；以最慢值平衡，各批的最壞情況才會接近。
+    """
+    return {name: max(sample[name] for sample in samples) for name in sorted(set().union(*samples))}
 
 
 def update_weights(path: Path, env: str, runs: Sequence[list[ShardInput]], *, source: str, unit_detail_s: float) -> None:
-    """以一次或多次 CI 的實測耗時（取平均，抵銷各 runner 快慢不同）重寫一個環境的權重；其他環境不動。
+    """以一次或多次 CI 的實測耗時（逐檔取最慢的一次）重寫一個環境的權重；其他環境不動。
 
     只有可能需要拆開的大檔才記到類別／函式層級。
     """
@@ -603,7 +612,7 @@ def update_weights(path: Path, env: str, runs: Sequence[list[ShardInput]], *, so
         for row in rows:
             file_samples[-1][nodeid_file(row["nodeid"])] += row["duration"]
             unit_samples[-1][nodeid_unit(row["nodeid"])] += row["duration"]
-    files, units = _mean(file_samples), _mean(unit_samples)
+    files, units = _slowest(file_samples), _slowest(unit_samples)
     path = Path(path)
     payload = _read_json(path) if path.exists() else {"schema": WEIGHTS_SCHEMA, "environments": {}}
     payload["environments"][env] = {
@@ -629,12 +638,23 @@ def git_head(repo: Path) -> str | None:
     return run.stdout.strip() or None
 
 
-def _related_files() -> frozenset[str]:
-    # 以腳本執行時 sys.path[0] 是 scripts/ci；re2_scope 與本檔同目錄。
+def _sibling(name: str) -> Any:
+    """同目錄的模組：以腳本執行時 `scripts.ci` 不是套件，改由檔案所在目錄匯入。"""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import re2_scope
+    try:
+        return importlib.import_module(name)
+    finally:
+        sys.path.pop(0)
 
-    return frozenset(re2_scope.related_test_files(REPO))
+
+def _related_files() -> frozenset[str]:
+    return frozenset(_sibling("re2_scope").related_test_files(REPO))
+
+
+def _expected_exclusions(args: argparse.Namespace) -> tuple[str, ...] | None:
+    if args.expect_excluded_file is not None:
+        return tuple(_sibling("exclusions").load(args.expect_excluded_file))
+    return None if args.expect_excluded is None else tuple(args.expect_excluded)
 
 
 def _summary(args: argparse.Namespace, outcome: Outcome) -> str:
@@ -659,8 +679,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     expect = Expectation(
         env=args.env, scope=args.scope, shards=args.shards, needs_result=args.needs_result, commit=git_head(Path.cwd()),
         weights=load_weights(args.weights, args.env), re2_installed=args.expect_re2 == "present",
-        excluded=None if args.expect_excluded is None else tuple(args.expect_excluded),
+        excluded=_expected_exclusions(args),
         re2_files=_related_files() if args.scope == "re2" or args.check_re2_scope else None,
+        forbid_skips=args.forbid_skips,
     )
     outcome = verify(inputs, expect)
     # 合併檔在有問題時也盡量寫出（供診斷）；寫不出來本身就是問題。
@@ -693,7 +714,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     check.add_argument("--shards", type=int, required=True, help="預期批數（不採報告自報的數字）")
     check.add_argument("--needs-result", help="分批 job 的 needs.<job>.result；不是 success 就失敗")
     check.add_argument("--expect-re2", choices=("present", "absent"), required=True)
-    check.add_argument("--expect-excluded", nargs="+", metavar="NODEID", help="命令列 --deselect 排除的 nodeid，必須完全相符")
+    exclusions = check.add_mutually_exclusive_group()
+    exclusions.add_argument("--expect-excluded", nargs="+", metavar="NODEID", help="命令列排除（-m、--deselect）的 nodeid，必須完全相符")
+    exclusions.add_argument("--expect-excluded-file", type=Path, metavar="PATH", help="同上，改由附理由的清單檔提供（格式見 exclusions.py）")
+    check.add_argument("--forbid-skips", action="store_true", help="只接受 passed：skip、xfail 也算失敗（不執行的測試只能由清單列出）")
     check.add_argument("--check-re2-scope", action="store_true", help="核對實測走到 re2 接縫的測試都在 re2 輪範圍內")
     check.add_argument("--merged-junit", type=Path)
     check.add_argument("--merged-resource-report", type=Path)
@@ -702,7 +726,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     weigh = commands.add_parser("weights", help="以各批實測耗時重產權重檔的一個環境")
     weigh.add_argument("--source", required=True, help="實測來源（run 編號與提交）")
     weigh.add_argument("--unit-detail-s", type=float, default=600.0, help="檔案耗時達此秒數才記到類別／函式層級")
-    weigh.add_argument("--reports", type=Path, nargs="+", required=True, help="一次 CI 一個目錄（其下每批一個子目錄）；給多個時取平均")
+    weigh.add_argument("--reports", type=Path, nargs="+", required=True, help="一次 CI 一個目錄（其下每批一個子目錄）；給多個時逐檔取最慢的一次")
     weigh.set_defaults(run=_cmd_weights)
     for command in (check, weigh):
         command.add_argument("--env", required=True)
@@ -712,7 +736,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         return args.run(args)
-    except ShardError as exc:
+    except ValueError as exc:  # ShardError、ExclusionError、ScopeError
         print(f"::error::{exc}")
         return 1
 

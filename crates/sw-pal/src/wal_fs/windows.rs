@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::traits::{
     windows_crt_errno, windows_crt_error, windows_win32_error, PalError, PalErrorKind, PalResult,
 };
-use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalWriteError};
+use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
 
 /// Windows WAL 檔案系統。
 pub struct WindowsWalFs;
@@ -107,6 +107,35 @@ impl Drop for WindowsWalFile {
         if let Some(handle) = self.handle.take() {
             // 安全性：Drop 只關閉仍由此結構持有的 handle，且 take 保證只關閉一次。
             unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+/// 唯讀 handle（issue 272）。以 `std::fs::File::open` 開檔：`GENERIC_READ`、分享讀／寫／刪除（與 `read_all`
+/// 使用的 `fs::read` 相同），常駐寫入 handle、輪替改名與外部刪檔都不受影響；讀取以 `ReadFile` 加 OVERLAPPED
+/// 位移（`seek_read`），每次呼叫都帶明確位移，不依賴共用的檔案指標。
+struct WindowsWalReadFile {
+    file: fs::File,
+}
+
+impl WalReadFile for WindowsWalReadFile {
+    fn identity(&self) -> PalResult<FileIdentity> {
+        use std::os::windows::io::AsRawHandle;
+        file_identity(self.file.as_raw_handle() as HANDLE)
+    }
+
+    fn len(&self) -> PalResult<u64> {
+        Ok(self.file.metadata().map_err(file_error)?.len())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize> {
+        use std::os::windows::fs::FileExt;
+        loop {
+            match self.file.seek_read(buf, offset) {
+                Ok(count) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(file_error(error)),
+            }
         }
     }
 }
@@ -222,6 +251,16 @@ impl WalFs for WindowsWalFs {
     fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>> {
         match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(file_error(error)),
+        }
+    }
+
+    fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
+        // 與 `read_all` 的 `fs::read` 同一種開檔方式與錯誤對映：不存在 → `None`；classic DeletePending、
+        // 目錄等 → `ERROR_ACCESS_DENIED` 經 `file_error` 轉成 CRT errno。
+        match fs::File::open(path) {
+            Ok(file) => Ok(Some(Box::new(WindowsWalReadFile { file }))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(file_error(error)),
         }

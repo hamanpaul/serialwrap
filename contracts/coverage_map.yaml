@@ -1077,6 +1077,24 @@ entries:
     - cargo:sw-core::i355_orphan_input::i355_reconnect_preserves_arrival_order
     - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_fragment_split
     - cargo:sw-core::i355_orphan_input::i355_restored_replay_of_gone_client_not_lost
+    - cargo:sw-core::i355_orphan_input::i416_command_starts_during_settlement
+    - cargo:sw-core::i355_orphan_input::i416_hidden_while_settling
+    - cargo:sw-core::i355_orphan_input::i416_p1_list_full_rejected
+    - cargo:sw-core::i355_orphan_input::i416_p1_list_full_sent
+    - cargo:sw-core::i355_orphan_input::i416_p1_list_half_rejected
+    - cargo:sw-core::i355_orphan_input::i416_p1_list_half_sent
+    - cargo:sw-core::i355_orphan_input::i416_p1_list_multi_rejected
+    - cargo:sw-core::i355_orphan_input::i416_p1_list_multi_sent
+    - cargo:sw-core::i355_orphan_input::i416_p1_reap_full_rejected
+    - cargo:sw-core::i355_orphan_input::i416_p1_reap_full_sent
+    - cargo:sw-core::i355_orphan_input::i416_p1_reap_half_fragment_recorded
+    - cargo:sw-core::i355_orphan_input::i416_p1_reap_half_rejected
+    - cargo:sw-core::i355_orphan_input::i416_p1_reap_multi_rejected
+    - cargo:sw-core::i355_orphan_input::i416_p1_reap_multi_sent
+    - cargo:sw-core::i355_orphan_input::i416_p2_no_backlog_removed_immediately
+    - cargo:sw-core::i355_orphan_input::i416_p3_cleaned_again_no_duplicate
+    - cargo:sw-core::i355_orphan_input::i416_p4_stop_during_settlement
+    - cargo:sw-core::i355_orphan_input::i416_two_consoles_cleaned_together
     owner_phase: P7
   bc:BC-29:
     nodeids:
@@ -1261,6 +1279,60 @@ entries:
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_busy_reprobe_cancelled_when_half_line_appears_after_planning
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_getty_login_prompt_busy_reprobe_reaches_ready
     - cargo:sw-daemon::i361_busy_reprobe_e2e::i361_service_same_chunk_failure_busy_reprobe_reaches_ready
+    owner_phase: P7
+  bc:BC-35:
+    nodeids:
+    - cargo:sw-daemon::i419_rpc::i419_b10_tick_restore_in_progress_is_busy
+    - cargo:sw-daemon::i419_rpc::i419_b1_expired_lease_is_replaced_at_dequeue
+    - cargo:sw-daemon::i419_rpc::i419_b1_no_lease_opens_lease
+    - cargo:sw-daemon::i419_rpc::i419_b3_agent_vs_other_agent_lease_is_busy
+    - cargo:sw-daemon::i419_rpc::i419_b3_agent_vs_own_lease_is_busy
+    - cargo:sw-daemon::i419_rpc::i419_b4_active_human_is_busy_and_human_keeps_typing
+    - cargo:sw-daemon::i419_rpc::i419_b5_idle_human_soft_preempt_restores_and_replays
+    - cargo:sw-daemon::i419_rpc::i419_b6_human_line_in_flight_holds_command_in_queue
+    - cargo:sw-daemon::i419_rpc::i419_b6_then_b4_after_human_line_completes
+    - cargo:sw-daemon::i419_rpc::i419_b7_trusted_human_replaces_own_lease_and_drops_old_index
+    - cargo:sw-daemon::i419_rpc::i419_b8_second_console_interactive_dequeues_raw_owner_unchanged
+    - cargo:sw-daemon::i419_rpc::i419_b9_trusted_human_vs_agent_lease_is_busy
+    - cargo:sw-daemon::i419_rpc::i419_cancel_then_clear_releases_in_flight
+    - cargo:sw-daemon::i419_rpc::i419_cancel_then_detach_releases_in_flight
+    - cargo:sw-daemon::i419_rpc::i419_cancel_then_normal_end_releases_in_flight
+    - cargo:sw-daemon::i419_rpc::i419_cancel_then_release_releases_in_flight
+    - cargo:sw-daemon::i419_rpc::i419_cancel_then_shutdown_releases_in_flight
+    - cargo:sw-daemon::i419_rpc::i419_op_panic_after_soft_preempt_restores_human
+    - cargo:sw-daemon::i419_rpc::i419_op_panic_command_ends_exception_and_isolated
+    - cargo:sw-daemon::i419_rpc::i419_op_panic_interactive_command_closes_its_lease
+    - cargo:sw-daemon::i419_rpc::i419_op_panic_interactive_send_replies_exception
+    - cargo:sw-daemon::i419_rpc::i419_queued_interactive_opens_lease_after_existing_lease_closed
+    - cargo:sw-daemon::i419_rpc::i419_refused_interactive_keeps_background_capture
+    owner_phase: P6
+  bc:BC-36:
+    nodeids:
+    - cargo:sw-core::sw_core::wal::bounded_tests::i272_available_after_external_truncate_and_regrow_matches_052
+    - cargo:sw-core::sw_core::wal::bounded_tests::i272_available_from_seq_is_o1_when_tracked
+    - cargo:sw-core::sw_core::wal::bounded_tests::i272_partial_first_row_after_reset_matches_052
+    - cargo:sw-daemon::dispatch::i272_log_tail_latest_mode_has_no_rotation_fields
+    - cargo:sw-daemon::dispatch::i272_log_tail_range_missing_wal_keeps_wal_missing
+    - cargo:sw-daemon::dispatch::i272_log_tail_range_mode_keys_include_rotation_fields
+    - cargo:sw-daemon::dispatch::i272_log_tail_range_reports_rotated_out_when_from_seq_precedes_current_file
+    - cargo:sw-daemon::dispatch::i272_log_tail_range_without_rows_reports_null_available
+    owner_phase: P7
+  bc:BC-40:
+    nodeids:
+    - cargo:sw-core::i384_rebound_convergence::i384_close_blocked_alone_never_parks_attaching
+    - cargo:sw-core::i384_rebound_convergence::i384_close_blocked_retarget_matrix_converges
+    - cargo:sw-core::i384_rebound_convergence::i384_counterexamples_converge
+    - cargo:sw-core::i384_rebound_convergence::i384_inflight_open_guard_matches_052
+    - cargo:sw-core::i384_rebound_convergence::i384_stalled_without_inflight_operations_converge
+    owner_phase: P7
+  bc:BC-41:
+    nodeids:
+    - cargo:sw-core::i353_recover_reprobe::i353_ready_recover_in_flight_suppresses_auto_reprobe_then_resumes
+    owner_phase: P7
+  bc:BC-42:
+    nodeids:
+    - cargo:sw-core::self_test_deadline_recheck::self_test_reply_in_window_when_deadline_hits_is_judged_pass
+    - cargo:sw-core::self_test_deadline_recheck::self_test_without_reply_still_times_out
     owner_phase: P7
   bc:DF-01:
     nodeids:
@@ -3914,6 +3986,11 @@ l1_only_approvals:
   "bc:BC-31": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-31 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-32": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-32 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-33": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-33 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-35": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-35 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-36": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-36 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-40": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-40 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::traits::{FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalWriteError};
+use crate::traits::{
+    FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalReadFile, WalWriteError,
+};
 
 #[derive(Clone)]
 enum WriteFailure {
@@ -41,6 +43,25 @@ struct FsInner {
     dir_writable: HashMap<PathBuf, bool>,
     dirs: HashSet<PathBuf>,
     write_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
+    /// 每個路徑的讀取統計（issue 272：證明查詢的讀取量有上限）。
+    read_stats: HashMap<PathBuf, WalReadStats>,
+    /// 下一次讀取（`read_all` 或帶位移讀取）前的暫停閘門。
+    read_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
+    /// 唯讀 handle 取得檔案長度之後的暫停閘門。
+    len_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
+}
+
+/// `FakeWalFs` 對單一路徑的讀取統計（issue 272）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalReadStats {
+    /// `read_all` 呼叫次數。
+    pub read_all_calls: u64,
+    /// 帶位移讀取的呼叫次數。
+    pub read_at_calls: u64,
+    /// 實際交給呼叫端的 bytes 總數（`read_all` 與帶位移讀取合計）。
+    pub bytes: u64,
+    /// 單次讀取要求的最大長度（`read_all` 以回傳長度計）。
+    pub max_request: u64,
 }
 
 struct WalWritePauseState {
@@ -128,6 +149,31 @@ impl WalWritePause {
 }
 
 impl Drop for WalWritePause {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// `FakeWalFs` 的一次性讀取端暫停閘門（issue 272 W7）：讀取內容之前，或取得檔案長度之後。
+///
+/// 讀取端在未持有任何檔案系統鎖時進入暫停；`wait_paused` 等讀取端抵達，`release` 放行。handle 在放行前被 drop 時自動放行，避免背景執行緒永久卡住。
+pub struct WalReadPause {
+    state: Arc<WalWritePauseState>,
+}
+
+impl WalReadPause {
+    /// 等待讀取端抵達暫停點；`timeout` 內抵達回傳 `true`。
+    pub fn wait_paused(&self, timeout: Duration) -> bool {
+        self.state.wait_paused(timeout)
+    }
+
+    /// 放行暫停的讀取端。
+    pub fn release(&self) {
+        self.state.release();
+    }
+}
+
+impl Drop for WalReadPause {
     fn drop(&mut self) {
         self.release();
     }
@@ -222,6 +268,51 @@ impl FakeWalFs {
         if let Some(node) = inner.files.get(path) {
             node.bytes.lock().unwrap_or_else(|e| e.into_inner()).truncate(len);
         }
+    }
+
+    /// 外部行程對同一個檔案追加內容（identity 不變；issue 272 W5 的「索引與檔案不符」情境）。
+    pub fn external_append(&self, path: &Path, bytes: &[u8]) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(node) = inner.files.get(path) {
+            node.bytes.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes);
+        }
+    }
+
+    /// 回傳 `path` 的讀取統計（issue 272）。
+    pub fn read_stats(&self, path: &Path) -> WalReadStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.read_stats.get(path).copied().unwrap_or_default()
+    }
+
+    /// 歸零所有路徑的讀取統計。
+    pub fn reset_read_stats(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.read_stats.clear();
+    }
+
+    /// API 補充：下一次對 `path` 的讀取（`read_all` 或帶位移讀取）在取得內容前暫停（issue 272 W7）。
+    pub fn pause_next_read(&self, path: &Path) -> WalReadPause {
+        let pause = Arc::new(WalWritePauseState::new());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .read_pauses
+            .entry(path.to_path_buf())
+            .or_default()
+            .push_back(Arc::clone(&pause));
+        WalReadPause { state: pause }
+    }
+
+    /// API 補充：下一次由 `path` 的唯讀 handle 取得檔案長度之後暫停（issue 272 W7）：長度已經取得、還沒交給呼叫端，
+    /// 暫停期間檔案再怎麼變動都不影響這次取得的值。
+    pub fn pause_after_next_len(&self, path: &Path) -> WalReadPause {
+        let pause = Arc::new(WalWritePauseState::new());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .len_pauses
+            .entry(path.to_path_buf())
+            .or_default()
+            .push_back(Arc::clone(&pause));
+        WalReadPause { state: pause }
     }
 
     /// 新 identity 佔用路徑。
@@ -378,6 +469,37 @@ impl FakeWalFs {
     }
 }
 
+/// 取出一個讀前暫停閘門並記錄一次讀取要求；呼叫端在放開鎖之後才等待（issue 272）。
+fn begin_read(fs: &Mutex<FsInner>, path: &Path, read_all: bool) -> Option<Arc<WalWritePauseState>> {
+    let mut inner = fs.lock().unwrap_or_else(|e| e.into_inner());
+    let stats = inner.read_stats.entry(path.to_path_buf()).or_default();
+    if read_all {
+        stats.read_all_calls += 1;
+    } else {
+        stats.read_at_calls += 1;
+    }
+    inner.read_pauses.get_mut(path).and_then(VecDeque::pop_front)
+}
+
+/// 記錄一次讀取實際交出的 bytes 與要求長度。
+fn finish_read(fs: &Mutex<FsInner>, path: &Path, delivered: usize, requested: usize) {
+    let mut inner = fs.lock().unwrap_or_else(|e| e.into_inner());
+    let stats = inner.read_stats.entry(path.to_path_buf()).or_default();
+    stats.bytes += delivered as u64;
+    stats.max_request = stats.max_request.max(requested as u64);
+}
+
+/// 唯讀 handle 取得長度之後呼叫：取出一個暫停閘門並等待放行（不持鎖）。
+fn pause_after_len(fs: &Mutex<FsInner>, path: &Path) {
+    let pause = {
+        let mut inner = fs.lock().unwrap_or_else(|e| e.into_inner());
+        inner.len_pauses.get_mut(path).and_then(VecDeque::pop_front)
+    };
+    if let Some(pause) = pause {
+        pause.notify_paused_and_wait_release();
+    }
+}
+
 struct FakeWalFile {
     path: PathBuf,
     node: FileNode,
@@ -456,9 +578,60 @@ impl WalFile for FakeWalFile {
     }
 }
 
+/// 唯讀 handle 替身（issue 272）：綁定開檔當下的檔案節點，外部替換或改名後仍讀原檔。
+struct FakeWalReadFile {
+    path: PathBuf,
+    node: FileNode,
+    fs: Arc<Mutex<FsInner>>,
+}
+
+impl WalReadFile for FakeWalReadFile {
+    fn identity(&self) -> PalResult<FileIdentity> {
+        Ok(self.node.identity.clone())
+    }
+
+    fn len(&self) -> PalResult<u64> {
+        let len = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        pause_after_len(&self.fs, &self.path);
+        Ok(len)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize> {
+        if let Some(pause) = begin_read(&self.fs, &self.path, false) {
+            pause.notify_paused_and_wait_release();
+        }
+        let delivered = {
+            let data = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner());
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+            let count = buf.len().min(data.len() - start);
+            buf[..count].copy_from_slice(&data[start..start + count]);
+            count
+        };
+        finish_read(&self.fs, &self.path, delivered, buf.len());
+        Ok(delivered)
+    }
+}
+
 impl WalFs for FakeWalFs {
+    fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(inner.files.get(path).map(|node| {
+            Box::new(FakeWalReadFile {
+                path: path.to_path_buf(),
+                node: node.clone(),
+                fs: Arc::clone(&self.inner),
+            }) as Box<dyn WalReadFile>
+        }))
+    }
+
     fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>> {
-        Ok(self.contents(path))
+        if let Some(pause) = begin_read(&self.inner, path, true) {
+            pause.notify_paused_and_wait_release();
+        }
+        let contents = self.contents(path);
+        let len = contents.as_ref().map_or(0, Vec::len);
+        finish_read(&self.inner, path, len, len);
+        Ok(contents)
     }
 
     fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {

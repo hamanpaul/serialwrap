@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""驗證並封裝 Stage 2 RC／正式版 release assets。"""
+"""驗證並封裝 Stage 2 RC／正式版 release assets（含 v053 起獨立發布的符號資產）。"""
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime
+import gzip
 import hashlib
 import json
+import lzma
 import os
 import re
 import shutil
+import stat
 import sys
 import tarfile
 import zipfile
@@ -17,10 +21,14 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from com0com_digest import digest_records
 from extract_com0com import REQUIRED_FILES as COM0COM_REQUIRED_FILES
+import release_symbols
 
 TAG_RE = re.compile(r"^v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.(?P<rc>[1-9][0-9]*))?$")
 SHA256_ROW_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)$")
 BUNDLE_PLATFORMS = ("linux", "windows")
+# v053 E3 P4：Linux 安裝包同時發布 xz（體積小）與 gzip（0.5.2 以前的 install.sh 只認 gzip），兩者逐檔相同。
+LINUX_XZ_SUFFIX = ".tar.xz"
+XZ_PRESET = 9 | lzma.PRESET_EXTREME
 
 
 class ReleaseValidationError(ValueError):
@@ -100,6 +108,37 @@ def _bundle_asset_name(version: str, platform: str) -> str:
     raise ReleaseValidationError(f"不支援的 bundle 平台：{platform}")
 
 
+def linux_xz_asset_name(version: str) -> str:
+    """Linux 安裝包的 xz 版本（v053 E3 P4）：內容與 tar.gz 逐檔相同。"""
+    return f"serialwrap-{version}-linux-x86_64{LINUX_XZ_SUFFIX}"
+
+
+def _symbol_dir_name(version: str, platform: str) -> str:
+    if platform not in BUNDLE_PLATFORMS:
+        raise ReleaseValidationError(f"不支援的符號資產平台：{platform}")
+    return f"serialwrap-{version}-{platform}-x86_64-debug"
+
+
+def symbol_asset_name(version: str, platform: str) -> str:
+    """符號資產檔名（v053 S3）：與安裝包分開發布，頂層目錄為同名去掉副檔名。"""
+    suffix = ".tar.gz" if platform == "linux" else ".zip"
+    return _symbol_dir_name(version, platform) + suffix
+
+
+def expected_asset_names(version: str, kind: str) -> set[str]:
+    """tag、RC、補傳三條路徑共用的發布資產白名單（0.5.3 起含 Linux tar.xz）。"""
+    if kind not in {"rc", "release"}:
+        raise ReleaseValidationError(f"不支援的發布種類：{kind}")
+    guide_name = "RC-INSTALL.md" if kind == "rc" else "RELEASE-INSTALL.md"
+    return {
+        *(_bundle_asset_name(version, platform) for platform in BUNDLE_PLATFORMS),
+        linux_xz_asset_name(version),
+        *(symbol_asset_name(version, platform) for platform in BUNDLE_PLATFORMS),
+        guide_name,
+        "SHA256SUMS",
+    }
+
+
 def _validate_manifest(manifest_raw: bytes, *, version: str, tag_commit: str, source: str) -> dict[str, Any]:
     try:
         manifest = json.loads(manifest_raw.decode("utf-8"))
@@ -142,10 +181,15 @@ def _safe_archive_path(name: str, *, source: str) -> PurePosixPath:
     return path
 
 
+def _tar_read_mode(archive: Path) -> str:
+    """依副檔名選 tar 的解壓方式；不接受自動偵測，避免把錯格式的檔案當成另一種格式讀過去。"""
+    return "r:xz" if archive.name.endswith(LINUX_XZ_SUFFIX) else "r:gz"
+
+
 def _manifest_from_linux_tar(archive: Path, version: str) -> bytes:
     expected = PurePosixPath(f"serialwrap-{version}-linux-x86_64/versions/{version}/release-manifest.json")
     try:
-        with tarfile.open(archive, mode="r:gz") as tar:
+        with tarfile.open(archive, mode=_tar_read_mode(archive)) as tar:
             matches: list[tarfile.TarInfo] = []
             names: set[str] = set()
             for member in tar.getmembers():
@@ -299,6 +343,148 @@ def _validate_windows_com0com_archive(archive: Path, *, version: str, manifest: 
         )
 
 
+# 安裝包內不得出現的符號檔（v053 S3：符號另存成獨立資產）。
+_SYMBOL_FILE_SUFFIXES = (".debug", ".dbg", ".pdb", ".sym")
+
+
+def _is_symbol_file(name: str) -> bool:
+    base = PurePosixPath(name).name
+    return base == release_symbols.MANIFEST_NAME or base.lower().endswith(_SYMBOL_FILE_SUFFIXES)
+
+
+def _archive_members(archive: Path, platform: str) -> list[tuple[str, str, bytes | None]]:
+    """回傳 archive 的 ``(路徑, 型別, 內容)``；型別為 file／dir／link，內容只對一般檔讀出。"""
+    members: list[tuple[str, str, bytes | None]] = []
+    names: set[str] = set()
+    try:
+        if platform == "linux":
+            with tarfile.open(archive, mode=_tar_read_mode(archive)) as tar:
+                for member in tar.getmembers():
+                    name = member.name.rstrip("/")
+                    _safe_archive_path(name, source=archive.name)
+                    if name in names:
+                        raise ReleaseValidationError(f"{archive.name} archive 有重複路徑：{name}")
+                    names.add(name)
+                    if member.isfile():
+                        handle = tar.extractfile(member)
+                        if handle is None:
+                            raise ReleaseValidationError(f"{archive.name} 無法讀取 {name}")
+                        members.append((name, "file", handle.read()))
+                    elif member.isdir():
+                        members.append((name, "dir", None))
+                    elif member.issym():
+                        members.append((name, "link", None))
+                    else:
+                        raise ReleaseValidationError(f"{archive.name} 含非一般檔案：{name}")
+        else:
+            with zipfile.ZipFile(archive) as zipped:
+                for member in zipped.infolist():
+                    name = member.filename.rstrip("/")
+                    _safe_archive_path(name, source=archive.name)
+                    if name in names:
+                        raise ReleaseValidationError(f"{archive.name} archive 有重複路徑：{name}")
+                    names.add(name)
+                    mode = member.external_attr >> 16
+                    if mode & 0o170000 == 0o120000:
+                        raise ReleaseValidationError(f"{archive.name} 不得含 symlink：{name}")
+                    if member.is_dir():
+                        members.append((name, "dir", None))
+                    else:
+                        members.append((name, "file", zipped.read(member)))
+    except ReleaseValidationError:
+        raise
+    except (OSError, tarfile.TarError, zipfile.BadZipFile, RuntimeError, EOFError, lzma.LZMAError) as exc:
+        raise ReleaseValidationError(f"{archive.name} 無法讀取：{exc}") from exc
+    return members
+
+
+def _tar_entries(archive: Path) -> list[tuple[str, str, int, str, str]]:
+    """（路徑, 型別, 權限, link 目標, 內容 SHA-256），順序與 archive 內相同；只允許一般檔、目錄與 symlink。"""
+    entries: list[tuple[str, str, int, str, str]] = []
+    try:
+        with tarfile.open(archive, mode=_tar_read_mode(archive)) as tar:
+            for member in tar:
+                if member.isfile():
+                    handle = tar.extractfile(member)
+                    if handle is None:
+                        raise ReleaseValidationError(f"{archive.name} 無法讀取 {member.name}")
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                    entries.append((member.name, "file", member.mode, "", digest.hexdigest()))
+                elif member.isdir():
+                    entries.append((member.name, "dir", member.mode, "", ""))
+                elif member.issym():
+                    entries.append((member.name, "link", member.mode, member.linkname, ""))
+                else:
+                    raise ReleaseValidationError(f"{archive.name} 含非一般檔案：{member.name}")
+    except ReleaseValidationError:
+        raise
+    except (OSError, tarfile.TarError, EOFError, lzma.LZMAError) as exc:
+        raise ReleaseValidationError(f"{archive.name} 無法讀取：{exc}") from exc
+    return entries
+
+
+def compare_linux_archives(gz_archive: Path, xz_archive: Path) -> int:
+    """P4：tar.xz 與 tar.gz 必須逐檔相同（路徑、順序、型別、權限、link 目標、內容）；回傳項目數。"""
+    gz_entries = _tar_entries(gz_archive)
+    xz_entries = _tar_entries(xz_archive)
+    if gz_entries != xz_entries:
+        gz_map = {entry[0]: entry for entry in gz_entries}
+        xz_map = {entry[0]: entry for entry in xz_entries}
+        differing = sorted(name for name in gz_map.keys() | xz_map.keys() if gz_map.get(name) != xz_map.get(name))
+        detail = ", ".join(differing[:5]) if differing else "項目順序不同"
+        raise ReleaseValidationError(f"{xz_archive.name} 與 {gz_archive.name} 的內容不同：{detail}")
+    return len(gz_entries)
+
+
+def _bundle_binaries(archive: Path, *, version: str, platform: str) -> dict[str, bytes]:
+    """讀出安裝包版本根 ``bin/`` 的執行檔；安裝包含任何符號檔即拒收。"""
+    top = f"serialwrap-{version}-{platform}-x86_64"
+    version_bin = f"{top}/versions/{version}/bin/"
+    root_bin = f"{top}/bin/"
+    binaries: dict[str, bytes] = {}
+    root_binaries: dict[str, bytes] = {}
+    for name, kind, data in _archive_members(archive, platform):
+        if kind == "file" and _is_symbol_file(name):
+            raise ReleaseValidationError(f"{archive.name} 安裝包不得含符號檔：{name}")
+        if kind != "file" or data is None:
+            continue
+        if name.startswith(version_bin) and "/" not in name[len(version_bin):]:
+            binaries[f"bin/{name[len(version_bin):]}"] = data
+        elif platform == "windows" and name.startswith(root_bin) and name.lower().endswith(".exe"):
+            root_binaries[name[len(root_bin):]] = data
+    if not binaries:
+        raise ReleaseValidationError(f"{archive.name} 缺少 versions/{version}/bin/ 執行檔")
+    # Windows 根 bin/ 的 exe 是版本根同名檔的複本，同樣不得帶除錯殘留。
+    for name, data in sorted(root_binaries.items()):
+        if binaries.get(f"bin/{name}") != data:
+            raise ReleaseValidationError(f"{archive.name} 根 bin/{name} 與 versions/{version}/bin/{name} 內容不同")
+    return binaries
+
+
+def _symbol_files(archive: Path, *, version: str, platform: str) -> dict[str, bytes]:
+    top = _symbol_dir_name(version, platform)
+    files: dict[str, bytes] = {}
+    for name, kind, data in _archive_members(archive, platform):
+        if name == top and kind == "dir":
+            continue
+        if not name.startswith(top + "/") or "/" in name[len(top) + 1:] or kind != "file" or data is None:
+            raise ReleaseValidationError(f"{archive.name} 符號資產只能含頂層目錄 {top}/ 下的一般檔：{name}")
+        files[name[len(top) + 1:]] = data
+    return files
+
+
+def verify_symbol_assets(*, version: str, platform: str, bundle_archive: Path, symbols_archive: Path) -> dict[str, Any]:
+    """核對符號資產與同版安裝包配對（Linux build-id／Windows SHA-256），且安裝包不含符號檔。"""
+    binaries = _bundle_binaries(bundle_archive, version=version, platform=platform)
+    symbols = _symbol_files(symbols_archive, version=version, platform=platform)
+    try:
+        return release_symbols.verify_pairing(platform=platform, version=version, binaries=binaries, symbols=symbols)
+    except release_symbols.SymbolError as exc:
+        raise ReleaseValidationError(f"{symbols_archive.name} 符號資產與 {bundle_archive.name} 不配對：{exc}") from exc
+
+
 def _parse_sums(path: Path) -> dict[str, str]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -323,13 +509,7 @@ def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir
     if assets_dir.is_symlink() or not assets_dir.is_dir():
         raise ReleaseValidationError(f"release assets 目錄不存在或不是一般目錄：{assets_dir}")
     root = assets_dir.resolve()
-    guide_name = "RC-INSTALL.md" if parsed.kind == "rc" else "RELEASE-INSTALL.md"
-    expected_names = {
-        _bundle_asset_name(parsed.version, "linux"),
-        _bundle_asset_name(parsed.version, "windows"),
-        guide_name,
-        "SHA256SUMS",
-    }
+    expected_names = expected_asset_names(parsed.version, parsed.kind)
     actual_paths = list(root.iterdir())
     if any(not path.is_file() or path.is_symlink() for path in actual_paths):
         raise ReleaseValidationError("release assets 目錄只允許一般檔案")
@@ -350,6 +530,7 @@ def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir
             raise ReleaseValidationError(
                 f"SHA256 不符：{name} expected={sums[name]} actual={actual_sha}"
             )
+    compare_linux_archives(root / _bundle_asset_name(parsed.version, "linux"), root / linux_xz_asset_name(parsed.version))
     manifests = {
         platform: _validate_archive_manifest(
             root / _bundle_asset_name(parsed.version, platform),
@@ -364,6 +545,13 @@ def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir
         version=parsed.version,
         manifest=manifests["windows"],
     )
+    for platform in BUNDLE_PLATFORMS:
+        verify_symbol_assets(
+            version=parsed.version,
+            platform=platform,
+            bundle_archive=root / _bundle_asset_name(parsed.version, platform),
+            symbols_archive=root / symbol_asset_name(parsed.version, platform),
+        )
     return {
         "kind": parsed.kind,
         "version": parsed.version,
@@ -405,26 +593,143 @@ def _ensure_bundle_paths_in_root(root: Path, bundle: Path, platform: str) -> lis
     return entries
 
 
-def _package_linux_bundle(bundle: Path, destination: Path) -> None:
+def _bundle_epoch(root: Path) -> int:
+    """打包用的固定時間：版本根 manifest 的 created_at（mkbundle 取 HEAD commit 時間）；讀不到時為 0。"""
+    manifests = sorted((root / "versions").glob("*/release-manifest.json")) if (root / "versions").is_dir() else []
+    if len(manifests) != 1 or manifests[0].is_symlink():
+        return 0
+    try:
+        created = json.loads(manifests[0].read_text(encoding="utf-8")).get("created_at")
+        moment = datetime.datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return 0
+    if moment.tzinfo is None:
+        return 0
+    return max(0, int(moment.timestamp()))
+
+
+def _normalized_tarinfo(tar: tarfile.TarFile, entry: Path, arcname: str, epoch: int) -> tarfile.TarInfo:
+    """固定時間、擁有者與權限（目錄 0755、可執行檔 0755、其他一般檔 0644），不受建置主機 umask 與檔案時間影響。"""
+    info = tar.gettarinfo(str(entry), arcname)
+    if info.islnk() or not (info.isfile() or info.isdir() or info.issym()):
+        raise ReleaseValidationError(f"Linux bundle 只允許一般檔、目錄與 symlink：{entry}")
+    info.mtime = epoch
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    if info.issym():
+        info.mode = 0o777
+    elif info.isdir() or info.mode & stat.S_IXUSR:
+        info.mode = 0o755
+    else:
+        info.mode = 0o644
+    return info
+
+
+def package_linux_bundle(bundle: Path, out_dir: Path, *, name: str | None = None) -> tuple[Path, Path]:
+    """把 mkbundle 的 Linux bundle 目錄打成 ``<名稱>.tar.gz`` 與 ``<名稱>.tar.xz``（v053 E3 P4、P7）。
+
+    兩者壓的是同一個 tar 串流，所以逐檔相同；條目依路徑排序、時間與擁有者固定，同一個 bundle 打包兩次位元組相同。
+    頂層目錄與檔名預設取 bundle 目錄名稱，``name`` 可另行指定（例如升級容器的 bundle 目錄名稱不是發布名稱）。
+    mkbundle 的 owner marker 不打包。輸出已存在即拒絕覆寫；失敗時不留下半成品。
+    """
     root = bundle.resolve()
-    entries = _ensure_bundle_paths_in_root(root, bundle.resolve(), "linux")
-    with tarfile.open(destination, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
-        tar.add(root, arcname=root.name, recursive=False)
-        for entry in entries[1:]:
-            if entry == root / ".mkbundle-owner":
-                continue
-            tar.add(entry, arcname=f"{root.name}/{entry.relative_to(root).as_posix()}", recursive=False)
+    if bundle.is_symlink() or not root.is_dir():
+        raise ReleaseValidationError(f"Linux bundle 根目錄不存在或為 symlink：{bundle}")
+    top = name if name is not None else root.name
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", top) is None:
+        raise ReleaseValidationError(f"Linux bundle 頂層名稱不合法：{top!r}")
+    entries = _ensure_bundle_paths_in_root(root, root, "linux")
+    epoch = _bundle_epoch(root)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gz_path = out_dir / f"{top}.tar.gz"
+    xz_path = out_dir / f"{top}{LINUX_XZ_SUFFIX}"
+    for path in (gz_path, xz_path):
+        if path.exists() or path.is_symlink():
+            raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{path}")
+    raw_path = out_dir / f".{top}.tar.partial"
+    try:
+        with tarfile.open(raw_path, mode="x", format=tarfile.PAX_FORMAT) as tar:
+            for entry in entries:
+                if entry == root / ".mkbundle-owner":
+                    continue
+                arcname = top if entry == root else f"{top}/{entry.relative_to(root).as_posix()}"
+                info = _normalized_tarinfo(tar, entry, arcname, epoch)
+                if info.isfile():
+                    with entry.open("rb") as handle:
+                        tar.addfile(info, handle)
+                else:
+                    tar.addfile(info)
+        with raw_path.open("rb") as source, gz_path.open("xb") as target:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=target, compresslevel=9, mtime=0) as packed:
+                shutil.copyfileobj(source, packed, 1024 * 1024)
+        with raw_path.open("rb") as source, xz_path.open("xb") as target:
+            with lzma.LZMAFile(target, mode="wb", format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=XZ_PRESET) as packed:
+                shutil.copyfileobj(source, packed, 1024 * 1024)
+        compare_linux_archives(gz_path, xz_path)
+    except BaseException:
+        for path in (gz_path, xz_path):
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        raw_path.unlink(missing_ok=True)
+    return gz_path, xz_path
+
+
+def _zip_date_time(epoch: int) -> tuple[int, int, int, int, int, int]:
+    """zip 條目時間（UTC）；zip 無法表示 1980 年以前，取不到 manifest 時間（epoch 0）時用 1980-01-01。"""
+    moment = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
+    if moment.year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    return (moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
 
 
 def _package_windows_bundle(bundle: Path, destination: Path) -> None:
     root = bundle.resolve()
     entries = _ensure_bundle_paths_in_root(root, root, "windows")
+    # v053 E3 P7：條目時間取 manifest 的 created_at，不取檔案 mtime；同內容的樹重組後再打包，zip 位元組相同。
+    date_time = _zip_date_time(_bundle_epoch(root))
     with zipfile.ZipFile(destination, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
         for entry in entries[1:]:
             if entry == root / ".mkbundle-owner" or entry.is_dir():
                 continue
             arcname = f"{root.name}/{entry.relative_to(root).as_posix()}"
-            zipped.write(entry, arcname)
+            info = zipfile.ZipInfo.from_file(entry, arcname)
+            info.date_time = date_time
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zipped.writestr(info, entry.read_bytes(), compresslevel=9)
+
+
+def _symbols_source(symbols: Path, *, version: str, platform: str) -> list[Path]:
+    """符號目錄（mkbundle 的 ``--symbols-out``）：只允許一般檔，owner marker 不打包。"""
+    if symbols.is_symlink() or not symbols.is_dir():
+        raise ReleaseValidationError(f"{platform} 符號目錄（debug）不存在或不是一般目錄：{symbols}")
+    files = []
+    for path in sorted(symbols.iterdir()):
+        if path.name == release_symbols.OWNER_MARKER:
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ReleaseValidationError(f"{platform} 符號目錄只允許一般檔案：{path}")
+        files.append(path)
+    if not any(path.name == release_symbols.MANIFEST_NAME for path in files):
+        raise ReleaseValidationError(f"{platform} 符號目錄（debug）缺少 {release_symbols.MANIFEST_NAME}：{symbols}")
+    return files
+
+
+def _package_symbols(symbols: Path, destination: Path, *, version: str, platform: str) -> None:
+    top = _symbol_dir_name(version, platform)
+    files = _symbols_source(symbols, version=version, platform=platform)
+    if platform == "linux":
+        with tarfile.open(destination, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+            directory = tarfile.TarInfo(top)
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o755
+            tar.addfile(directory)
+            for path in files:
+                tar.add(path, arcname=f"{top}/{path.name}", recursive=False)
+    else:
+        with zipfile.ZipFile(destination, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
+            for path in files:
+                zipped.write(path, f"{top}/{path.name}")
 
 
 def prepare_rc_assets(
@@ -434,6 +739,8 @@ def prepare_rc_assets(
     tag_commit: str,
     linux_bundle: Path,
     windows_bundle: Path,
+    linux_symbols: Path,
+    windows_symbols: Path,
     guide: Path,
     out_dir: Path,
 ) -> dict[str, Any]:
@@ -444,6 +751,8 @@ def prepare_rc_assets(
         raise ReleaseValidationError(f"tag commit 必須是完整 40 位小寫 Git SHA：{tag_commit!r}")
     for platform, bundle in (("linux", linux_bundle), ("windows", windows_bundle)):
         _source_manifest(bundle, version=parsed.version, tag_commit=tag_commit, platform=platform)
+    for platform, symbols in (("linux", linux_symbols), ("windows", windows_symbols)):
+        _symbols_source(symbols, version=parsed.version, platform=platform)
     if not guide.is_file() or guide.is_symlink():
         raise ReleaseValidationError(f"RC 試裝說明不存在或不是一般檔案：{guide}")
     if out_dir.exists():
@@ -451,12 +760,15 @@ def prepare_rc_assets(
 
     out_dir.mkdir(parents=True)
     try:
-        linux_name = _bundle_asset_name(parsed.version, "linux")
         windows_name = _bundle_asset_name(parsed.version, "windows")
-        _package_linux_bundle(linux_bundle, out_dir / linux_name)
+        package_linux_bundle(linux_bundle, out_dir)
         _package_windows_bundle(windows_bundle, out_dir / windows_name)
+        for platform, symbols in (("linux", linux_symbols), ("windows", windows_symbols)):
+            _package_symbols(
+                symbols, out_dir / symbol_asset_name(parsed.version, platform), version=parsed.version, platform=platform
+            )
         shutil.copyfile(guide, out_dir / "RC-INSTALL.md")
-        asset_names = sorted((linux_name, windows_name, "RC-INSTALL.md"))
+        asset_names = sorted(expected_asset_names(parsed.version, "rc") - {"SHA256SUMS"})
         (out_dir / "SHA256SUMS").write_text(
             "".join(f"{sha256_file(out_dir / name)}  {name}\n" for name in asset_names),
             encoding="ascii",
@@ -495,12 +807,17 @@ def prepare_formal_assets(
 
     out_dir.mkdir(parents=True)
     try:
-        linux_name = _bundle_asset_name(parsed_release.version, "linux")
-        windows_name = _bundle_asset_name(parsed_release.version, "windows")
-        shutil.copyfile(assets_dir / linux_name, out_dir / linux_name)
-        shutil.copyfile(assets_dir / windows_name, out_dir / windows_name)
+        for name in (
+            _bundle_asset_name(parsed_release.version, "linux"),
+            linux_xz_asset_name(parsed_release.version),
+            _bundle_asset_name(parsed_release.version, "windows"),
+        ):
+            shutil.copyfile(assets_dir / name, out_dir / name)
+        for platform in BUNDLE_PLATFORMS:
+            symbols_name = symbol_asset_name(parsed_release.version, platform)
+            shutil.copyfile(assets_dir / symbols_name, out_dir / symbols_name)
         shutil.copyfile(guide, out_dir / "RELEASE-INSTALL.md")
-        asset_names = sorted((linux_name, windows_name, "RELEASE-INSTALL.md"))
+        asset_names = sorted(expected_asset_names(parsed_release.version, "release") - {"SHA256SUMS"})
         (out_dir / "SHA256SUMS").write_text(
             "".join(f"{sha256_file(out_dir / name)}  {name}\n" for name in asset_names),
             encoding="ascii",
@@ -560,8 +877,24 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         tag_commit=args.tag_commit,
         linux_bundle=args.linux_bundle,
         windows_bundle=args.windows_bundle,
+        linux_symbols=args.linux_symbols,
+        windows_symbols=args.windows_symbols,
         guide=args.guide,
         out_dir=args.out_dir,
+    )
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _cmd_package_linux(args: argparse.Namespace) -> int:
+    gz_path, xz_path = package_linux_bundle(args.bundle, args.out_dir, name=args.name)
+    print(json.dumps({"gzip": str(gz_path), "xz": str(xz_path)}, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _cmd_verify_symbols(args: argparse.Namespace) -> int:
+    report = verify_symbol_assets(
+        version=args.version, platform=args.platform, bundle_archive=args.bundle, symbols_archive=args.symbols
     )
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     return 0
@@ -609,6 +942,8 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--tag-commit", required=True)
     prepare.add_argument("--linux-bundle", type=Path, required=True)
     prepare.add_argument("--windows-bundle", type=Path, required=True)
+    prepare.add_argument("--linux-symbols", type=Path, required=True, help="Linux 符號目錄（mkbundle --symbols-out）")
+    prepare.add_argument("--windows-symbols", type=Path, required=True, help="Windows 符號目錄（mkbundle-windows -SymbolsOut）")
     prepare.add_argument("--guide", type=Path, required=True)
     prepare.add_argument("--out-dir", type=Path, required=True)
     prepare.set_defaults(handler=_cmd_prepare)
@@ -624,10 +959,36 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_formal.add_argument("--guide", type=Path, required=True, help="正式版安裝說明")
     prepare_formal.add_argument("--out-dir", type=Path, required=True)
     prepare_formal.set_defaults(handler=_cmd_prepare_formal)
+
+    package_linux = commands.add_parser(
+        "package-linux-bundle", help="把 Linux bundle 目錄打成可重現且逐檔相同的 tar.gz 與 tar.xz（tag 路徑與 RC 共用）",
+    )
+    package_linux.add_argument("--bundle", type=Path, required=True, help="mkbundle 的輸出目錄（serialwrap-<V>-linux-x86_64）")
+    package_linux.add_argument("--out-dir", type=Path, required=True)
+    package_linux.add_argument("--name", help="頂層目錄與檔名（預設為 bundle 目錄名稱）")
+    package_linux.set_defaults(handler=_cmd_package_linux)
+
+    verify_symbols = commands.add_parser(
+        "verify-symbols", help="核對符號資產與同版安裝包配對（Linux build-id／Windows SHA-256），且安裝包不含符號檔",
+    )
+    verify_symbols.add_argument("--platform", choices=BUNDLE_PLATFORMS, required=True)
+    verify_symbols.add_argument("--version", required=True)
+    verify_symbols.add_argument("--bundle", type=Path, required=True, help="安裝包 tar.gz／zip")
+    verify_symbols.add_argument("--symbols", type=Path, required=True, help="符號資產 -debug.tar.gz／-debug.zip")
+    verify_symbols.set_defaults(handler=_cmd_verify_symbols)
     return parser
 
 
+def _utf8_stdio() -> None:
+    """Windows runner（release.yml 的 verify-symbols）stdout／stderr 是 cp1252；印中文錯誤前改成 UTF-8。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    _utf8_stdio()
     args = build_parser().parse_args(argv)
     try:
         return int(args.handler(args))

@@ -35,9 +35,11 @@ import re
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from tools.stage3 import proc
 from tools.stage3.safe_text import exception_label, token_label
 from . import SuiteRun
 from . import l23_common as common
@@ -120,6 +122,70 @@ def frozen_selection(repo_root: Path, tiers: Sequence[str]) -> list[str]:
         sys.dont_write_bytecode = previous
         for key in [key for key in sys.modules if key == name or key.startswith(name + ".")]:
             sys.modules.pop(key, None)
+
+
+@dataclass(frozen=True)
+class StaticPlan:
+    """靜態檢查通過後的執行方式：凍結模板、tier、單案時的 ``--only`` 與逐案執行的順序。"""
+
+    document: dict[str, Any]
+    tiers: list[str]
+    only: str | None
+    order: tuple[str, ...] | None  # 逐案執行的順序；None 表示單次呼叫
+
+
+def static_plan(m: Any, case_ids: Sequence[str], engine_cases: Sequence[str], notes: list[str]) -> StaticPlan | None:
+    """不需要外部命令、不寫檔的檢查與選案；任一不成立回 None 並記 note。"""
+    frozen = getattr(m.suite, "realhw_config_template", None)
+    document = common.precheck(m, layer=LAYER, frozen=frozen, label="realhw config template", parse=_parse_json,
+                               kind="JSON object", notes=notes)
+    if document is None:
+        return None
+
+    # L3-1：tier 檢查。
+    tiers = _tiers(m.suite.tier)
+    if tiers is None:
+        notes.append("unknown realhw tier")
+        return None
+    if "longrun" in tiers:
+        notes.append("longrun tier not supported (OD-113)")
+        return None
+    if any(tier not in KNOWN_TIERS for tier in tiers):
+        notes.append("unknown realhw tier")
+        return None
+
+    if not _config_checks(m, document, notes):
+        return None
+
+    # L3-2：選案必須與凍結集合精確相等；只有一案時改用 --only（該案仍須在 tier 的選案內）。
+    try:
+        tier_cases = frozen_selection(Path(m.repo_root), tiers)
+    except Exception as exc:
+        notes.append(f"frozen realhw selection failed: {exception_label(exc)}")
+        return None
+    only: str | None = None
+    order: tuple[str, ...] | None = None  # 逐案執行的順序；None 表示單次呼叫
+    reduced = len(engine_cases) < len(case_ids)  # 處置表拿掉了本 runner 分到的案（含登記在其他地點者）
+    if reduced and set(engine_cases) != set(tier_cases):
+        # 逐案 --only：每一案都要在 tier 的凍結選案內，順序取選案順序。
+        order = tuple(case_id for case_id in tier_cases if case_id in engine_cases)
+        matches = len(order) == len(engine_cases)
+    elif len(engine_cases) == 1:
+        only = engine_cases[0]
+        matches = only in tier_cases
+    else:
+        matches = set(tier_cases) == set(engine_cases) and len(tier_cases) == len(engine_cases)
+    if not matches:
+        notes.append("realhw tier selection differs from the frozen case set")
+        return None
+    return StaticPlan(document, tiers, only, order)
+
+
+def static_checks(m: Any, case_ids: Sequence[str], engine_cases: Sequence[str],
+                  notes: list[str]) -> dict[str, Any] | None:
+    """同 L2 的介面：全部成立才回傳凍結模板。執行器在取得 bench 鎖之前先查一次（T6-2 L2／L3 接線設計 GT-2）。"""
+    plan = static_plan(m, case_ids, engine_cases, notes)
+    return None if plan is None else plan.document
 
 
 def _text(value: Any) -> str:
@@ -277,48 +343,10 @@ def run(
         # 處置表規定本側一案都不跑：只寫 NA 紀錄，比照 L1.5 adapter「只有 NA」的結果。
         return finish("PASS", None)
 
-    frozen = getattr(m.suite, "realhw_config_template", None)
-    document = common.precheck(m, layer=LAYER, frozen=frozen, label="realhw config template", parse=_parse_json,
-                               kind="JSON object", notes=notes)
-    if document is None:
+    plan = static_plan(m, case_ids, engine_cases, notes)
+    if plan is None:
         return finish("INFRA_ERROR", None)
-
-    # L3-1：tier 檢查。
-    tiers = _tiers(m.suite.tier)
-    if tiers is None:
-        notes.append("unknown realhw tier")
-        return finish("INFRA_ERROR", None)
-    if "longrun" in tiers:
-        notes.append("longrun tier not supported (OD-113)")
-        return finish("INFRA_ERROR", None)
-    if any(tier not in KNOWN_TIERS for tier in tiers):
-        notes.append("unknown realhw tier")
-        return finish("INFRA_ERROR", None)
-
-    if not _config_checks(m, document, notes):
-        return finish("INFRA_ERROR", None)
-
-    # L3-2：選案必須與凍結集合精確相等；只有一案時改用 --only（該案仍須在 tier 的選案內）。
-    try:
-        tier_cases = frozen_selection(Path(m.repo_root), tiers)
-    except Exception as exc:
-        notes.append(f"frozen realhw selection failed: {exception_label(exc)}")
-        return finish("INFRA_ERROR", None)
-    only: str | None = None
-    order: tuple[str, ...] | None = None  # 逐案執行的順序；None 表示單次呼叫
-    reduced = len(engine_cases) < len(case_ids)  # 處置表拿掉了本 runner 分到的案（含登記在其他地點者）
-    if reduced and set(engine_cases) != set(tier_cases):
-        # 逐案 --only：每一案都要在 tier 的凍結選案內，順序取選案順序。
-        order = tuple(case_id for case_id in tier_cases if case_id in engine_cases)
-        matches = len(order) == len(engine_cases)
-    elif len(engine_cases) == 1:
-        only = engine_cases[0]
-        matches = only in tier_cases
-    else:
-        matches = set(tier_cases) == set(engine_cases) and len(tier_cases) == len(engine_cases)
-    if not matches:
-        notes.append("realhw tier selection differs from the frozen case set")
-        return finish("INFRA_ERROR", None)
+    document, tiers, only, order = plan.document, plan.tiers, plan.only, plan.order
 
     context = common.context_path(m)
     if context is None:
@@ -429,7 +457,8 @@ def _invoke(
     """執行一次 realhw，把起訖時間、rc 與逾時寫進 ``entry``；回傳（已啟動, rc, 逾時）。"""
     entry["started_at_utc"] = _utc_now()
     try:
-        result = run(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=True)
+        result = run(argv, env=env, timeout=timeout, cwd=cwd, bytes_output=True,
+                     **proc.engine_run_options(env))
     except Exception as exc:
         entry["finished_at_utc"] = _utc_now()
         notes.append(f"realhw launch failed: {exception_label(exc)}")

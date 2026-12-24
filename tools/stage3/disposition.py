@@ -16,6 +16,9 @@
   ``scoring.external_mode``；``alt_coverage.kind: none`` 只接受帶 ``special_approval``（擁有者特批）的形式；
   內容改動必須前進 ``approved_revision``（``check_revision_advance``）；
 - DP-12：``artifact_under_test.daemon=source_commit_build`` 的列只能是 NA_A；
+- ID-4（N-03）：選填欄位 ``daemonless``（只收布林 ``true``）標示「本案不啟動任何 daemon、所以沒有身分列」。必須同時有
+  ``reason`` 與 ``decision_ref``，只限會執行的處置（FULL、VERDICT_ONLY）與 contract-blackbox 的案；案的 runner 由呼叫端提供
+  的 ``case_runners`` 判定，查不到時拒收（fail closed）；
 - DP-10／EL-6：``execution_plan`` 依（出口, 平台, 側, 地點）算出本側交給引擎的案與要寫的 NA 紀錄。
 
 執行期不讀情境檔（``compare: none`` 的守門屬靜態契約測試 T-17a）。錯誤一律以 ``DispositionError`` 拋出，
@@ -66,12 +69,15 @@ ARTIFACT_COMPONENTS = ("daemon", "cli")
 RELEASE = "release"
 SOURCE_COMMIT_BUILD = "source_commit_build"
 ARTIFACT_KINDS = (RELEASE, SOURCE_COMMIT_BUILD)
+# ID-4：``daemonless`` 只能標在會執行的處置（完整比較、只比通過與否）與 contract-blackbox 產生端的案。
+DAEMONLESS_CODES = (FULL, VERDICT_ONLY)
+DAEMONLESS_RUNNER = "contract-blackbox"
 
 _TOP_KEYS = frozenset({"approved_revision", "rows"})
 _ROW_REQUIRED = ("exit", "platform", "case_id", "disposition")
 _ROW_OPTIONAL = (
     "reason", "alt_coverage", "provider", "decision_ref", "execution_location", "artifact_under_test", "scoring",
-    "a02_extra_nodes",
+    "a02_extra_nodes", "daemonless",
 )
 _ROW_KEYS = frozenset((*_ROW_REQUIRED, *_ROW_OPTIONAL))
 _ALT_KEYS = frozenset({"kind", "ref", "special_approval"})
@@ -105,6 +111,7 @@ class DispositionRow:
     artifact_under_test: Mapping[str, str] | None = None
     scoring: Mapping[str, str] | None = None
     a02_extra_nodes: tuple[str, ...] = ()
+    daemonless: bool = False
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -338,13 +345,26 @@ def _row_problems(row: Any, index: int) -> tuple[list[str], DispositionRow | Non
         else:
             node_values = tuple(nodes)
 
+    daemonless = False
+    if "daemonless" in row:
+        if row["daemonless"] is not True:
+            # 不用 == 或 isinstance：1 == True、isinstance(True, int) 都成立，會放過 1。
+            bad(f"daemonless 只收布林 true：{row['daemonless']!r}")
+        else:
+            daemonless = True
+            for name in ("reason", "decision_ref"):
+                if name not in row:
+                    bad(f"daemonless 列缺少 {name}")
+            if code is not None and code not in DAEMONLESS_CODES:
+                bad(f"daemonless 只用於會執行的處置（{'／'.join(DAEMONLESS_CODES)}），不得為 {code}")
+
     if problems:
         return problems, None
     return [], DispositionRow(
         exit=row["exit"], platform=row["platform"], case_id=row["case_id"], disposition=code,
         reason=row.get("reason"), alt_coverage=alt_value, provider=row.get("provider"),
         decision_ref=row.get("decision_ref"), execution_location=location if "execution_location" in row else None,
-        artifact_under_test=artifact_value, scoring=scoring_value, a02_extra_nodes=node_values,
+        artifact_under_test=artifact_value, scoring=scoring_value, a02_extra_nodes=node_values, daemonless=daemonless,
     )
 
 
@@ -365,9 +385,29 @@ def _document(data: bytes) -> Mapping[str, Any]:
     return doc
 
 
-def parse_disposition(data: bytes, *, lock: Mapping[str, Any]) -> DispositionTable:
-    """由凍結位元組解析並驗證處置表（DP-1～DP-3、DP-12）；任何問題都拒收整個檔。"""
-    doc = _document(data)
+def _daemonless_runner_problem(row: DispositionRow, case_runners: Mapping[str, str] | None) -> str | None:
+    """ID-4：``daemonless`` 列的案必須是 contract-blackbox 的案；沒有 runner 對應或查不到時一律不接受（fail closed）。"""
+    if case_runners is None:
+        return (f"{' '.join(row.key)}: daemonless 需要案例的 runner 對應（case_runners）才能確認是 "
+                f"{DAEMONLESS_RUNNER} 的案")
+    runner = case_runners.get(row.case_id)
+    if runner != DAEMONLESS_RUNNER:
+        return (f"{' '.join(row.key)}: daemonless 只用於 {DAEMONLESS_RUNNER} 的案，這個案的 runner 是 {runner!r}")
+    return None
+
+
+def parse_disposition(data: bytes, *, lock: Mapping[str, Any],
+                      case_runners: Mapping[str, str] | None = None) -> DispositionTable:
+    """由凍結位元組解析並驗證處置表（DP-1～DP-3、DP-12、ID-4）；任何問題都拒收整個檔。
+
+    ``case_runners``（``runner_by_case`` 的結果）只在表內有 ``daemonless`` 列時用來確認該案是 contract-blackbox 的案；
+    沒有 ``daemonless`` 列時不讀。有 ``daemonless`` 列卻沒有提供時拒收。
+    """
+    return _table_from_document(_document(data), data, lock, case_runners)
+
+
+def _table_from_document(doc: Mapping[str, Any], data: bytes, lock: Mapping[str, Any],
+                         case_runners: Mapping[str, str] | None) -> DispositionTable:
     expected = lock_triples(lock)
     expected_set = set(expected)
     problems: list[str] = []
@@ -385,6 +425,10 @@ def parse_disposition(data: bytes, *, lock: Mapping[str, Any]) -> DispositionTab
             problems.append(f"{' '.join(key)}: 重複列（同一三元組出現兩次以上）")
         if key not in expected_set:
             problems.append(f"{' '.join(key)}: 鎖外列（三元組不在分母鎖內）")
+        if row.daemonless:
+            runner_problem = _daemonless_runner_problem(row, case_runners)
+            if runner_problem is not None:
+                problems.append(runner_problem)
         parsed.setdefault(key, row)
     for key in expected:
         if key not in seen:
@@ -399,13 +443,14 @@ def parse_disposition(data: bytes, *, lock: Mapping[str, Any]) -> DispositionTab
     )
 
 
-def load_disposition(path: Path | str, *, lock: Mapping[str, Any]) -> DispositionTable:
-    """讀一次處置檔位元組並驗證；``table.sha256`` 即這份位元組的 SHA256。"""
+def load_disposition(path: Path | str, *, lock: Mapping[str, Any],
+                     case_runners: Mapping[str, str] | None = None) -> DispositionTable:
+    """讀一次處置檔位元組並驗證；``table.sha256`` 即這份位元組的 SHA256。``case_runners`` 見 ``parse_disposition``。"""
     try:
         data = Path(path).read_bytes()
     except OSError as exc:
         raise DispositionError(f"無法讀取處置檔：{type(exc).__name__}") from exc
-    return parse_disposition(data, lock=lock)
+    return parse_disposition(data, lock=lock, case_runners=case_runners)
 
 
 def check_revision_advance(previous: bytes, current: bytes) -> None:
@@ -529,6 +574,23 @@ def _frozen_lock(m: Any) -> Mapping[str, Any]:
     return lock
 
 
+def _frozen_case_runners(m: Any) -> dict[str, str]:
+    """``m.case_list`` 凍結的案例清單（讀一次位元組、核對凍結 SHA 後才解析）的 ``{case_id: runner}``（ID-4）。"""
+    frozen = getattr(m, "case_list", None)
+    if frozen is None or not isinstance(getattr(frozen, "sha256", None), str):
+        raise DispositionError("manifest 沒有凍結的案例清單（case_list），無法確認 daemonless 列的案是 contract-blackbox 的案")
+    try:
+        data = _manifest_path(Path(m.repo_root), str(frozen.path)).read_bytes()
+    except OSError as exc:
+        raise DispositionError(f"無法讀取凍結的案例清單（case_list）：{type(exc).__name__}") from exc
+    if hashlib.sha256(data).hexdigest() != frozen.sha256:
+        raise DispositionError("案例清單（case_list）的 SHA256 與凍結值不符")
+    try:
+        return runner_by_case(data)
+    except (UnicodeError, yaml.YAMLError, RecursionError) as exc:
+        raise DispositionError(f"案例清單（case_list）不是合法的 UTF-8 YAML：{type(exc).__name__}") from exc
+
+
 def load_frozen(m: Any) -> DispositionTable | None:
     """讀 ``m.tools`` 凍結的處置檔（讀一次位元組、核對凍結 SHA 後才解析）與凍結的分母鎖。
 
@@ -543,7 +605,11 @@ def load_frozen(m: Any) -> DispositionTable | None:
         raise DispositionError(f"無法讀取凍結的處置檔：{type(exc).__name__}") from exc
     if hashlib.sha256(data).hexdigest() != item.sha256:
         raise DispositionError("處置檔的 SHA256 與凍結值不符")
-    return parse_disposition(data, lock=_frozen_lock(m))
+    lock = _frozen_lock(m)
+    doc = _document(data)
+    # ID-4：只有表內真的有 daemonless 列時才讀凍結的案例清單，沒有登記時既有行為與讀檔範圍都不變。
+    declares_daemonless = any(isinstance(row, Mapping) and "daemonless" in row for row in doc["rows"])
+    return _table_from_document(doc, data, lock, _frozen_case_runners(m) if declares_daemonless else None)
 
 
 def manifest_side(m: Any, side: Any) -> str:
@@ -596,6 +662,8 @@ __all__ = [
     "ARTIFACT_COMPONENTS",
     "CODES",
     "CONTRACT_FILE",
+    "DAEMONLESS_CODES",
+    "DAEMONLESS_RUNNER",
     "DEFAULT_LOCATION",
     "ENGINE_CODES",
     "ENGINE_LOCATIONS",

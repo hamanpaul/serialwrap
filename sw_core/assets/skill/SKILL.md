@@ -53,6 +53,7 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 7. `background` 命令：`serialwrap cmd result-tail --cmd-id <cmd_id> --from-chunk 0 --limit 100` 增量取回 chunk。
 8. `interactive` 任務：用 `session interactive-open/-send/-status/-close`，不要拿 `cmd submit` 硬跑全螢幕互動程式。
 9. 需要完整證據時：`serialwrap log tail-raw --selector COM0`（預設 latest 模式回最新 N 筆；要增量讀取帶 `--from-seq N`，回應附 `last_seq`/`current_seq`/`truncated` 等 metadata，#124。注意 `truncated` 僅以現行 WAL 檔為範圍——輪替歸檔 `raw.wal.ndjson.<ts>` 不列入，需要更舊紀錄直接讀歸檔檔）／`serialwrap wal export`；只要查目前 WAL seq 用 `serialwrap wal current-seq`。
+   - **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272；Python 0.4.x 沒有）**：帶 `--from-seq N` 時回應另附 `available_from_seq`（現行 WAL 檔第一筆記錄的 seq，沒有記錄時為 null）與 `rotated_out`；`rotated_out:true` 表示 N 之後有記錄已輪替到歸檔檔、這次沒有回傳，要補齊就讀歸檔檔 `raw.wal.ndjson.<ts>`。語意同 `wal range`；latest 模式不附這兩欄。`log tail-text` 相同。
    - **`error_code: WAL_MISSING`（#189）**：已寫過紀錄但現行 WAL 檔不存在＝稽核紀錄在 daemon 運行期間被刪掉（常見於外部工具 rmtree 掉 WAL 目錄），該區段**無法復原**。不要當成「這段時間沒有輸出」。daemon 會在下一次寫入自動重建目錄續寫；用 `serialwrap doctor` 的 `wal_writable` 檢查確認目錄狀態。所有回應都帶 `wal_path` / `wal_file_exists`，可據此分辨「查得到但沒資料」與「檔案不見了」。
 
 ## command_capable 與 READY 判定（#51）
@@ -100,9 +101,17 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
 ## human_active 與 soft-preempt（#53）
 - serialwrap 追蹤人類在 console 的真實鍵入時間窗（`HUMAN_ACTIVE_WINDOW_S = 60s`）。`self-test` 最外層帶 `human_active`：僅在 human 已 attach 且最後鍵入仍在時間窗內為 `True`；「已 attach 但長時間 idle」不再被當成正在使用。
 - `session interactive-open` 在 READY 路徑遇到既有 human lease 但 `human_active=False` 時，會把 human **soft-preempt 降級**（console 不中斷、其鍵入進 deferred buffer），agent 取得控制權並回 `soft_preempted`；agent `interactive-close` 後還原 human lease 並**回放** deferred buffer。human 仍 active 或既有為 agent lease 則維持 `SESSION_INTERACTIVE_BUSY`；例外是 Rust 0.5.2 起 human 行卡住時（見上方「human 行在途時」），human 仍 active 也會 soft preempt。
+- **`cmd submit --mode interactive` 遇既有 lease（Rust 0.5.3 起，BC-35，issue 419；Python 0.4.x 沒有）**：命令出列時與 `interactive-open` 同規則，不搶既有 lease。既有 agent lease（含自己開的）或 human 60 秒內有鍵入 → 命令以 `error`／`SESSION_INTERACTIVE_BUSY` 結束（附 `interactive_session_id`，零 UART TX），命令沒有送出；先 `interactive-close` 自己的 lease，或等 human 停手後重送。human 閒置 → soft preempt，命令結束後還原 human 並回放其鍵入。human 行在途 → 留在佇列等 prompt。
 - 解決孤兒 minicom 假性佔用 console 導致 co-work 卡住的問題：死孤兒（console peer 已關）由 self-test 時 detach；活著但 idle 的 console 只降級、不自動 detach（清理交由 agent 主動 `session recover` / `session console-detach`）。
 - bootloader recovery（#44）：板子掉進 bootloader 時 session 為 `ATTACHED`，可用 `serialwrap session interactive-open --selector COM0 --allow-attached`（需通過 bootloader prompt 比對）開 recovery lease；READY 下此 flag 無作用。
 - bootloader recovery 於 **autoboot 倒數窗**（#114）：`--allow-attached` 的授予條件已擴充——除板子已停在 bootloader prompt（`=> `／`U-Boot> `）外，session 為 `ATTACHED` 且 RX tail 命中 boot banner（`Hit any key to stop autoboot` 倒數行／`U-Boot` 版本行）時也授予 lease，回應多帶 `boot_interrupt: true`。**用途（agent 自救壞 fw）**：燒壞 fw 後若板子會 autoboot 載入壞 image，在倒數窗 `interactive-open --allow-attached` 搶開 lease → 以 `interactive-send` 連打按鍵（如 space）中斷 autoboot 停在 `=> ` → 再逐字驅動 U-Boot 重燒。lease TX 不受 #130 boot quiet window gate，倒數窗內連打按鍵有效。
+
+## daemon 記錄（issue 171）
+- daemon 的啟停、endpoint、取鎖、session 狀態轉移（含原因代碼）、quiet／reconfirm／bootloader 閘門與裝置出現／消失，寫到 stderr 與 `~/.local/state/serialwrap/serialwrapd.log`（`SERIALWRAP_STATE_DIR` 下的 `serialwrapd.log`；0600、超過 4 MiB 改名為 `.log.1`、只留一代）。
+- 等級 `SERIALWRAP_LOG_LEVEL`＝`ERROR`／`WARNING`（預設）／`INFO`／`DEBUG`。預設等級下 stderr 與舊版相同；`INFO` 看狀態轉移，`DEBUG` 另記每個 RPC 的 method、耗時、結果與 error_code。
+- on-demand：`serialwrap -v daemon start`（`-vv` 為 DEBUG）啟動時帶等級（其他命令的 `-v` 觸發的自動啟動與 `daemon restart` 不帶）；背景 daemon 的 stderr 丟棄，**排查時看記錄檔**。systemd 模式的 stderr 進 journal（`journalctl --user -u serialwrap`），等級改在 unit 環境設定。
+- 記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值；要看 console 內容仍用 WAL／mirror 或 `session log-start`。
+- CLI 連不到 daemon 時加 `-v`：錯誤行之後會多一行 `serialwrap: 連線失敗 endpoint=... source=... errno=...`，顯示實際連的 endpoint 與其來源。
 
 ## FAQ：開機窗連不到 / broker not ready（#69）
 - 先跑 `serialwrap session self-test --selector COM0` 與 `serialwrap session list`，看 `classification`、`state`、`last_error`、`reprobe_attempts`、`reprobe_exhausted`。
@@ -114,6 +123,12 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
 - `minicom_router.sh` 會提示「DUT 可能仍在開機、serialwrap 正在自動重探」；需要阻塞等 READY 時可設 `MINICOM_WAIT_READY=1`。
 - 若 `reprobe_exhausted=true` 或等待過久仍未 READY，再手動 `serialwrap session recover --selector COM0`（必要時 `--force`）。
 - 懷疑 RX 掉字／狀態被污染：可能是同機多開（two-reader）。`serialwrap daemon status` 的 `multi_open`／`foreign_holders` 欄位與 `serialwrap doctor` 的 `single_daemon` 檢查會掃 `/proc` 報出其他 `serialwrapd` 與 tty 持有者（#101，純偵測）。勿用 `serialwrap daemon start`（systemd 模式會另起非託管 daemon 造成 two-reader）；生命週期用 `serialwrap service ...`。
+
+## 怎麼判斷板子沒反應（BC-43）
+- 看 `session list` 的 `last_rx_age_s`（距最後一次收到 UART 資料的秒數），**不要看 `idle_for_ms`**：`idle_for_ms` 取收、送兩者中較近的一次，有人持續打字（或 daemon 在探測）時，就算板子完全沒回應，它仍然很小。
+- 閒置的板子本來就可能很久沒有輸出，`last_rx_age_s` 大不代表故障。剛送過命令或按鍵之後 `last_rx_age_s` 仍是 `null`（從沒收過資料）或持續增加，才值得懷疑，再跑 `serialwrap session self-test --selector COM0` 確認。
+- `last_tx_age_s` 小不代表真的有位元組送到線上；`last_probe_at` 有值也不代表送過探測。
+- Rust 0.5.0 起（與 Python 0.4.x 不同）：`last_tx_at`／`last_tx_age_s` 在任何送出都更新，含登入探測、human 打字、救援鍵（寫出 0 byte 也算）；Python 只在部分路徑更新，其餘時候保留舊值或 `null`。`ATTACHING` 期間就看得到 `vtty`、`attached_real_path`、`rx_*`，但 `session console-attach` 仍回 `SESSION_NOT_READY`，看到 `vtty` 不代表能接。
 
 ## Timeout 語意（#123）
 - **呼叫端必須自行處理 timeout**：CLI 回 `TIMEOUT` 只代表「CLI 不再等待」，daemon 端操作可能仍在執行、稍後成功（host 過載時尤然）。看到 TIMEOUT 先讀附帶欄位再決定下一步，勿直接重送寫入類命令。

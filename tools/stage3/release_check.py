@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Mapping, Protocol, Sequence
 from urllib.parse import urlsplit
 
+from . import python_launcher
 from .proc import Runner, run_cmd
 from .reason_codes import HarnessError
 
@@ -36,11 +37,22 @@ if TYPE_CHECKING:
     from .ab_manifest import ReleaseSpec
 
 
+# 被排除程序的理由。
+# - EXCLUDE_STARTED_BEFORE_RUN：exe 讀不到、啟動時間早於本次 run（2026-12-01 編排者裁決）。
+# - EXCLUDE_UID_SWITCHED：exe 讀不到，real UID 等於本工具 UID、其餘三個 UID 都不同，且受測映像已確認沒有
+#   setuid／setgid 位元與 file capability（2026-12-23 編排者裁決）；四個 UID 一併記入證據。
+EXCLUDE_STARTED_BEFORE_RUN = "started_before_run"
+EXCLUDE_UID_SWITCHED = "uid_switched_image_verified"
+
+
 @dataclass(frozen=True)
 class ExcludedProcess:
     pid: int
     comm: str
     starttime: int
+    # real、effective、saved、fs UID；只有 EXCLUDE_UID_SWITCHED 的排除項帶這個欄位。
+    uids: tuple[int, int, int, int] | None = None
+    reason: str = EXCLUDE_STARTED_BEFORE_RUN
 
 
 @dataclass(frozen=True)
@@ -60,6 +72,8 @@ class PreStopSnapshot:
     captured_at: float
     evidence_gaps: tuple[str, ...] = ()
     not_before: int | None = None
+    # 受測映像已確認沒有 setuid／setgid 位元與 file capability（2026-12-23 編排者裁決）；預設未確認。
+    image_checked: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,7 +104,9 @@ class ReleaseProbe(Protocol):
 
     def pids_by_exe(self, match_paths: Sequence[str]) -> tuple[int, ...] | None: ...
 
-    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None: ...
+    def scan_by_exe(
+        self, match_paths: Sequence[str], *, not_before: int | None, image_checked: bool = False,
+    ) -> ExeScan | None: ...
 
     def process_images(self, pid: int) -> tuple[str, ...] | None: ...
 
@@ -237,6 +253,33 @@ def _validate_launch_paths(paths: Sequence[str | Path], *, context: str) -> None
         raise _release_unconfirmed(f"啟動鏈 {context} 帶有 security.capability，無法安全排除 UID 切換：{path}")
 
 
+def launch_images_verified(paths: Sequence[str | Path]) -> bool:
+    """受測映像都存在，且確認沒有 setuid／setgid 位元與 file capability 才回 True（2026-12-23 編排者裁決）。
+
+    比 `_validate_launch_paths` 嚴格：後者遇到不存在的路徑會略過、沒有 `os.getxattr` 時略過 capability 檢查，
+    那些情況只代表「沒發現問題」；排除 setuid 執行中的程序需要「已確認」，所以映像不存在、非 Linux、
+    沒有 `os.getxattr`、xattr 讀取失敗（`ENODATA`／`ENOTSUP`／`EOPNOTSUPP` 以外）都回 False。
+    檔案系統不支援 xattr（`ENOTSUP`）時 capability 不可能存在，與啟動鏈檢查同樣視為沒有。
+    本函式不拋例外；False 等同「映像檢查沒做或結果不明」。
+    """
+    if os.name == "nt" or not sys.platform.startswith("linux"):
+        return False
+    if getattr(os, "getxattr", None) is None:
+        return False
+    try:
+        images = tuple(paths)
+        if not images:
+            return False
+        for candidate in images:
+            if not isinstance(candidate, (str, os.PathLike)) or not os.fspath(candidate):
+                return False
+            Path(candidate).stat()
+        _validate_launch_paths(images, context="leaked_daemon scan")
+    except (OSError, HarnessError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _strip_deleted(path: str) -> str:
     suffix = " (deleted)"
     return path[: -len(suffix)] if path.endswith(suffix) else path
@@ -274,8 +317,30 @@ def _valid_not_before(value: object) -> bool:
     return value is None or (isinstance(value, int) and not isinstance(value, bool) and value >= 0)
 
 
-def validate_exe_scan(value: object, *, not_before: int | None) -> ExeScan | None:
-    """驗證程序掃描與排除證據，供 T4 與 L1.5 共用。"""
+def _valid_uid_quad(value: object) -> bool:
+    """real、effective、saved、fs 四個非負整數 UID，且 real 與其餘三個都不同。"""
+    if not isinstance(value, tuple) or len(value) != 4:
+        return False
+    if any(not isinstance(uid, int) or isinstance(uid, bool) or uid < 0 for uid in value):
+        return False
+    return value[0] not in value[1:]
+
+
+def excluded_audit_suffix(item: ExcludedProcess) -> str:
+    """suite 稽核紀錄用：setuid 排除項的四個 UID 與理由；舊式排除項沒有後綴。"""
+    if item.uids is None:
+        return ""
+    return f" uids={','.join(str(uid) for uid in item.uids)} reason={item.reason}"
+
+
+def validate_exe_scan(
+    value: object, *, not_before: int | None, image_checked: bool = False,
+) -> ExeScan | None:
+    """驗證程序掃描與排除證據，供 T4 與 L1.5 共用。
+
+    EXCLUDE_UID_SWITCHED 的排除項只在映像檢查已通過（`image_checked` 為 True）時接受，不看啟動時間；
+    其餘排除項照舊要求啟動時間早於 `not_before`。
+    """
     if not isinstance(value, ExeScan) or not _valid_not_before(not_before):
         return None
     pids = _pid_values(value.pids)
@@ -290,7 +355,13 @@ def validate_exe_scan(value: object, *, not_before: int | None) -> ExeScan | Non
                 or not isinstance(entry.comm, str)
                 or not isinstance(entry.starttime, int) or isinstance(entry.starttime, bool) or entry.starttime < 0):
             return None
-        if not_before is None or entry.starttime >= not_before:
+        if entry.reason == EXCLUDE_UID_SWITCHED:
+            if image_checked is not True or not _valid_uid_quad(entry.uids):
+                return None
+        elif entry.reason == EXCLUDE_STARTED_BEFORE_RUN:
+            if entry.uids is not None or not_before is None or entry.starttime >= not_before:
+                return None
+        else:
             return None
         checked_excluded.append(entry)
     return ExeScan(pids=pids, excluded=tuple(checked_excluded))
@@ -301,19 +372,24 @@ def settled_exe_scan(
     match_paths: Sequence[str],
     *,
     not_before: int | None,
+    image_checked: bool = False,
     clock: Callable[[], float] | None = None,
     sleep: Callable[[float], None] | None = None,
 ) -> ExeScan | None:
     """給只掃一次的呼叫端：結果不明才重查，逾時仍不明回 None。
 
     得到有效結果就回傳，不論有沒有殘留；不得為了等殘留消失而重查。
+    `image_checked` 是呼叫端對受測映像做的檢查結果（見 `launch_images_verified`），原樣交給每一次掃描與驗證；
+    沒傳等同映像檢查沒做。
     """
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
     deadline: float | None = None
     while True:
-        raw_scan = _safe_probe(probe, "scan_by_exe", match_paths, not_before=not_before)
-        scan = validate_exe_scan(raw_scan, not_before=not_before)
+        raw_scan = _safe_probe(
+            probe, "scan_by_exe", match_paths, not_before=not_before, image_checked=image_checked is True,
+        )
+        scan = validate_exe_scan(raw_scan, not_before=not_before, image_checked=image_checked is True)
         if scan is not None:
             return scan
         now = clock()
@@ -599,7 +675,40 @@ class PosixProbe:
         scan = self.scan_by_exe(match_paths, not_before=None)
         return None if scan is None else scan.pids
 
-    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None:
+    def _uid_switched_exclusion(
+        self,
+        proc_dir: str,
+        pid: int,
+        *,
+        first_read: tuple[int, int, int, int] | None,
+        current_euid: int | None,
+        current_ruid: int | None,
+    ) -> ExcludedProcess | None:
+        """exe 讀不到的程序呈 setuid 執行中的狀態，且受測映像已確認無 setuid／capability 時回排除項，否則回 None。
+
+        2026-12-23 編排者裁決：real UID 等於本工具 UID，effective、saved、fs 三個 UID 都不等於本工具 UID。
+        本工具是 root，或 effective 與 real UID 不同時沒有單一「本工具 UID」可比，不套用。
+        排除前讀 starttime（證據需要）並再讀一次 UID，兩次不一致（掃描途中身分改變）就不排除。
+        """
+        if first_read is None or current_euid is None or current_ruid is None:
+            return None
+        if current_euid == 0 or current_euid != current_ruid:
+            return None
+        real, effective, saved, fs = first_read
+        if real != current_euid or current_euid in (effective, saved, fs):
+            return None
+        start = self._read_starttime(proc_dir, pid)
+        if start is None:
+            return None
+        if self._status_uids(proc_dir) != first_read:
+            return None
+        return ExcludedProcess(
+            pid=pid, comm=start[0], starttime=start[1], uids=first_read, reason=EXCLUDE_UID_SWITCHED,
+        )
+
+    def scan_by_exe(
+        self, match_paths: Sequence[str], *, not_before: int | None, image_checked: bool = False,
+    ) -> ExeScan | None:
         if not _valid_not_before(not_before):
             return None
         if self._proc_scans_available() is not True:
@@ -688,6 +797,7 @@ class PosixProbe:
                     current_ruid = None
                 # Root 可啟動任意 UID 的程序；非 root 時也只有四欄都與 harness
                 # 的 effective／real UID 不同，才能排除這個映像不可讀的候選程序。
+                process_uids: tuple[int, int, int, int] | None = None
                 if current_euid == 0 or current_euid is None or current_ruid is None:
                     needs_exclusion = True
                 else:
@@ -701,8 +811,21 @@ class PosixProbe:
                     if self._all_threads_exited(proc_dir):
                         continue
                     start = None if not_before is None else self._read_starttime(proc_dir, pid)
+                    switched = None
+                    if start is None or start[1] >= not_before:
+                        # 啟動於本次 run 之後（或沒有 not_before）：只有 setuid 執行中且映像檢查已通過才可排除。
+                        switched = (
+                            self._uid_switched_exclusion(
+                                proc_dir, pid, first_read=process_uids,
+                                current_euid=current_euid, current_ruid=current_ruid,
+                            )
+                            if image_checked is True
+                            else None
+                        )
                     if start is not None and start[1] < not_before:
                         excluded.append(ExcludedProcess(pid=pid, comm=start[0], starttime=start[1]))
+                    elif switched is not None:
+                        excluded.append(switched)
                     elif not self._process_vanished(proc_dir):
                         # 檢查途中整個行程已經結束的才略過，其餘一律不明。
                         unreadable = True
@@ -727,16 +850,27 @@ class PosixProbe:
         except OSError:
             return None
         images = [os.path.realpath(_strip_deleted(exe))]
-        script_args = [
-            os.fsdecode(argument)
-            for argument in raw_cmdline.split(b"\0")
-            if argument and os.fsdecode(argument).casefold().endswith(".py")
-        ]
-        if script_args:
+        arguments = [os.fsdecode(argument) for argument in raw_cmdline.split(b"\0") if argument]
+        script_args = [argument for argument in arguments if argument.casefold().endswith(".py")]
+        # v053 E3 P3：bundle 的 py/bin/python3 是啟動檔，exec 主機的 /usr/bin/python3.12；這類行程的 exe 是主機直譯器，
+        # 放進比對集合會把主機上所有 python3.12 行程都當成殘留 daemon。argv[0] 是內容等於啟動檔的檔案時，改報 argv[0]；
+        # 判不了（argv[0] 不是啟動檔）時維持回報 exe。
+        relative_launcher = False
+        if images[0] == python_launcher.interpreter_realpath() and arguments:
+            head = arguments[0]
+            # 不含 "/" 的裸名（例如 python3）是依 PATH 找到的，不能以 cwd 解析；啟動檔經 PATH 執行時 argv[0] 已是絕對路徑。
+            relative_launcher = "/" in head and not posixpath.isabs(head)
+            if not relative_launcher and python_launcher.is_launcher_file(head):
+                images = [os.path.realpath(head)]
+        if script_args or relative_launcher:
             try:
                 cwd = os.readlink(os.path.join(proc_dir, "cwd"))
             except OSError:
                 return None
+            if relative_launcher:
+                candidate = os.path.join(cwd, arguments[0])
+                if python_launcher.is_launcher_file(candidate):
+                    images = [os.path.realpath(candidate)]
             for candidate in script_args:
                 path = candidate if posixpath.isabs(candidate) else os.path.join(cwd, candidate)
                 images.append(os.path.realpath(path))
@@ -1155,7 +1289,10 @@ class WindowsProbe:
                 found.append(pid)
         return tuple(sorted(set(found)))
 
-    def scan_by_exe(self, match_paths: Sequence[str], *, not_before: int | None) -> ExeScan | None:
+    def scan_by_exe(
+        self, match_paths: Sequence[str], *, not_before: int | None, image_checked: bool = False,
+    ) -> ExeScan | None:
+        # Windows 沒有 UID 判定，不使用 image_checked。
         pids = self.pids_by_exe(match_paths)
         if pids is None:
             return None
@@ -1385,6 +1522,7 @@ def capture_pre_stop(
         lock_paths=tuple(spec.lock_paths),
         captured_at=clock(),
         not_before=not_before,
+        image_checked=launch_images_verified(match_paths),
     )
 
 
@@ -1439,7 +1577,17 @@ def snapshot_from_endpoints(
         captured_at=clock(),
         evidence_gaps=evidence_gaps,
         not_before=not_before,
+        image_checked=launch_images_verified(normalized_paths),
     )
+
+
+def _excluded_evidence(item: ExcludedProcess) -> dict[str, object]:
+    """釋放證據中的被排除程序；setuid 排除項另帶四個 UID 與理由，舊式排除項格式不變。"""
+    evidence: dict[str, object] = {"pid": item.pid, "comm": item.comm, "starttime": item.starttime}
+    if item.uids is not None:
+        evidence["uids"] = list(item.uids)
+        evidence["reason"] = item.reason
+    return evidence
 
 
 def _evaluate(snapshot: PreStopSnapshot, spec: ReleaseSpec, probe: ReleaseProbe) -> tuple[CheckOutcome, ...]:
@@ -1470,10 +1618,12 @@ def _evaluate(snapshot: PreStopSnapshot, spec: ReleaseSpec, probe: ReleaseProbe)
     if not snapshot.match_paths:
         add("leaked_daemon", "", "unknown", "daemon 執行檔比對路徑為空")
     else:
+        image_checked = snapshot.image_checked is True
         raw_scan = _safe_probe(
             probe, "scan_by_exe", snapshot.match_paths, not_before=snapshot.not_before,
+            image_checked=image_checked,
         )
-        scan = validate_exe_scan(raw_scan, not_before=snapshot.not_before)
+        scan = validate_exe_scan(raw_scan, not_before=snapshot.not_before, image_checked=image_checked)
         if scan is None:
             add("leaked_daemon", ",".join(snapshot.match_paths), "unknown", "程序掃描結果不明或含無效資料")
         else:
@@ -1482,10 +1632,7 @@ def _evaluate(snapshot: PreStopSnapshot, spec: ReleaseSpec, probe: ReleaseProbe)
             detail = json.dumps(
                 {
                     "pids": list(leaked),
-                    "excluded": [
-                        {"pid": item.pid, "comm": item.comm, "starttime": item.starttime}
-                        for item in scan.excluded
-                    ],
+                    "excluded": [_excluded_evidence(item) for item in scan.excluded],
                     "not_before": snapshot.not_before,
                 },
                 ensure_ascii=False,

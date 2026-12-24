@@ -217,7 +217,7 @@ impl SessionCore {
                     req.chunk_timeout_s
                         .unwrap_or_else(|| t.timeout_s.max(MIN_FILE_CHUNK_TIMEOUT_S)),
                 ),
-                prompt_regex: t.prompt_regex.clone(),
+                prompt_regex: self.patterns.prompt.clone(),
                 source: req.source.clone(),
                 ack_mode: req.ack_mode.clone(),
                 echo_slice_size: DEFAULT_ECHO_SLICE_SIZE,
@@ -231,7 +231,7 @@ impl SessionCore {
                     req.chunk_timeout_s
                         .unwrap_or_else(|| t.timeout_s.max(MIN_FILE_PULL_TIMEOUT_S)),
                 ),
-                prompt_regex: t.prompt_regex.clone(),
+                prompt_regex: self.patterns.prompt.clone(),
                 source: req.source.clone(),
                 max_console_line_chars: budget,
                 path_flavor: match self.path_flavor {
@@ -280,6 +280,7 @@ impl SessionCore {
             // executor 無法啟動 op（該 epoch 的 worker 已結束）：零 TX，比照 drain 零寫出（OD-62）。
             OpOutcome::SendFailed => Ok(pydict! { "ok" => false, "error_code" => "FLUSHED_BY_RECOVERY" }),
             OpOutcome::Error(error) => Err(error),
+            OpOutcome::Panicked { message } => Err(PyErr::value_error(message)),
             _ => Err(PyErr::value_error("file transfer 未完成")),
         }
     }

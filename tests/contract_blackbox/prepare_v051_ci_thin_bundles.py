@@ -215,6 +215,10 @@ def _make_old_source_snapshot(
     ).strip()
     if not contract_revision:
         raise RuntimeError("無法讀取來源 contract revision")
+    # mkbundle 以 HEAD 的提交時間當 manifest 的 created_at（可重現建置，v053 E3 P7）。
+    commit_epoch = _run(["git", "log", "-1", "--format=%ct", head], cwd=repo, env=env).strip()
+    if not commit_epoch.isdigit():
+        raise RuntimeError("無法讀取來源提交時間")
     version_path = source_root / "VERSION"
     # Windows 的文字模式會把 \n 寫成 \r\n；VERSION 由 sw-proto include_str! 內嵌，必須保持 LF。
     version_path.write_bytes(f"{OLD_VERSION}\n".encode("utf-8"))
@@ -235,6 +239,10 @@ def _make_old_source_snapshot(
         f"    HEAD:contracts) printf '%s\\n' {contracts_literal} ;;\n"
         "    *) exit 64 ;;\n"
         "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        f"if [[ \"$*\" == \"-C \"{source_literal}\" log -1 --format=%ct HEAD\" ]]; then\n"
+        f"  printf '%s\\n' {commit_epoch}\n"
         "  exit 0\n"
         "fi\n"
         "printf 'bundle source git query is unsupported: %s\\n' \"$*\" >&2\n"
