@@ -43,3 +43,5 @@ func-test/** -text
 tools/stage3/** -text
 docs/rust-refactor/evidence/** -text
 packaging/python_daemon_retirement.json -text
+# 第三方授權清單建包時逐位元組比對；全文照原樣收錄，不做空白檢查。
+packaging/third-party/** text eol=lf -whitespace

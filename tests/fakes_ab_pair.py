@@ -325,6 +325,7 @@ def make_py_bundle(
     write(dest / "bin/serialwrapd", "#!/bin/sh\n# Stage 1 launcher（將被候選 B 的位元組取代）\n", 0o755)
     write(dest / "py/VERSION", f"{version}\n")
     write(dest / SITE / "VERSION", f"{version}\n")
+    write(dest / "THIRD-PARTY-LICENSES.txt", "第三方授權清單（v053 起的安裝包才有）\n")
     write(dest / "py/serialwrapd.py", files["serialwrapd.py"])
     write(dest / "py/pyvenv.cfg", (
         f"home = {home}\n"
