@@ -36,6 +36,9 @@ _RUNNING = re.compile(r"^\s+Running .+ \((\S.*)\)$")
 _DOC = re.compile(r"^\s+Doc-tests (\S+)$")
 # libtest 在結果行的名稱後面附上模式（should panic；文件測試的 compile／compile fail），`--list` 不附，比對前去掉。
 _TEST = re.compile(r"^test (.*?)(?: - (?:should panic|compile fail|compile))? \.\.\. (ok|FAILED|ignored)(?:,.*)?$")
+# libtest 先印「test 名稱 ... 」、再印結果；其他執行緒直接寫 stderr 的訊息可能插在中間，結果因此單獨落在後面的一行。
+_TEST_SPLIT = re.compile(r"^test (.*?)(?: - (?:should panic|compile fail|compile))? \.\.\.(?: |$)")
+_BARE_RESULT = re.compile(r"^(ok|FAILED|ignored)(?:,.*)?$")
 _RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out")
 
 
@@ -66,6 +69,7 @@ class Segment:
 
 def parse_log(text: str) -> list[Segment]:
     segments: list[Segment] = []
+    pending: str | None = None  # 已印出名稱、還沒看到結果的測試
     for raw in text.splitlines():
         line = _ANSI.sub("", raw).rstrip()
         if match := _RUNNING.match(line):
@@ -76,9 +80,16 @@ def parse_log(text: str) -> list[Segment]:
             continue
         elif match := _TEST.match(line):
             segments[-1].tests.append((match.group(1), match.group(2)))
+            pending = None
+        elif match := _TEST_SPLIT.match(line):
+            pending = match.group(1)
+        elif pending is not None and (match := _BARE_RESULT.match(line)):
+            segments[-1].tests.append((pending, match.group(1)))
+            pending = None
         elif match := _RESULT.match(line):
             passed, failed, ignored, _measured, filtered = map(int, match.groups())
             segments[-1].totals.append((passed, failed, ignored, filtered))
+            pending = None
     return segments
 
 
