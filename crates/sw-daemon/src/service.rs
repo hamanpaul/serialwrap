@@ -34,7 +34,7 @@ use sw_proto::pycompat::{PyErr, coerce_rpc_bool, py_truthy};
 use sw_proto::pydict;
 use sw_proto::pyfmt::py_str;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::valid_completion_regex;
+use sw_proto::pyre::{valid_completion_regex, SharedRegex};
 use sw_proto::rpc_types::Params;
 use sw_proto::source_policy::{classify_source, check_source, SourceCheck};
 
@@ -1141,10 +1141,15 @@ impl Service {
             "command.submit" => {
                 // completion_regex 驗證在 selector 解析之前（Python 順序）。
                 let completion = p.raw("completion_regex");
-                if !valid_completion_regex(completion) {
+                // 計畫 C2：字串值在這裡編一次；admission、執行期驗證與等待共用同一份編譯結果。
+                let completion_regex = completion.and_then(PyValue::as_str).map(SharedRegex::from);
+                let valid = match &completion_regex {
+                    Some(pattern) => pattern.valid_completion(),
+                    None => valid_completion_regex(completion),
+                };
+                if !valid {
                     return Ok(error("INVALID_COMPLETION_REGEX"));
                 }
-                let completion_regex = completion.and_then(PyValue::as_str).map(str::to_string);
                 // 外部來源先於 selector、timeout 與命令 admission 驗證；保留政策結果供後續回應標註。
                 let raw_source = p.str_or("source", "")?;
                 let source_check = check_source(Some(&raw_source), "agent", "source", true);

@@ -13268,7 +13268,7 @@ fn bc22_quiet_row_212() {
     h.rx.set_line_quiet_hook_for_test(Some(Arc::new(move |event| { let _ = event_tx.send(event); })));
     let start = h.clock.mono_ns();
     let id = h.submit_with("echo MARK", |request| {
-        request.completion_regex = Some(r"(?m)^MARK\r?$".to_string());
+        request.completion_regex = Some(r"(?m)^MARK\r?$".into());
     });
     wait_tx(&h, b"echo MARK\n");
     h.inject_rx_reader_processed(b"echo MARK\r\nMARK\r\n");
@@ -19899,10 +19899,14 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
             ));
             let op_wal_ref = Arc::clone(&op_wal);
             let (op_tx, op_rx) = crossbeam_channel::bounded(1);
+            let profile = profile_of(SHELL_PROFILE);
             let runner = OpRunner::spawn(OpCtx {
                 com: "COM0".into(),
                 sid: String::new(),
-                profile: profile_of(SHELL_PROFILE),
+                patterns: sw_core::template_patterns::TemplatePatterns::for_template(
+                    &profile.template,
+                ),
+                profile,
                 rx: h.rx.clone(),
                 tx: h.tx_handle(),
                 wal: op_wal,

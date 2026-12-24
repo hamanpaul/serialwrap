@@ -1503,6 +1503,9 @@ impl EffectExecutor for RigExec {
                         com: "COM0".into(),
                         sid: String::new(),
                         profile: self.profile.clone(),
+                        patterns: sw_core::template_patterns::TemplatePatterns::for_template(
+                            &self.profile.template,
+                        ),
                         rx: self.rx.clone(),
                         tx: worker.tx().clone(),
                         wal: self.wal.clone(),
@@ -2196,6 +2199,9 @@ impl ActorRig {
             com: "COM0".into(),
             sid: "actor-rig".into(),
             profile: self.profile.clone(),
+            patterns: sw_core::template_patterns::TemplatePatterns::for_template(
+                &self.profile.template,
+            ),
             rx: self.rx.clone(),
             tx: self.tx_handle(),
             wal: self.wal.clone(),

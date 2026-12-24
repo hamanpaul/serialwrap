@@ -5,15 +5,18 @@
 //! 本模組為純狀態（sans-IO）；fence 的 `quiet_active`／`reconfirm_pending` 由 `SessionCore` 在同一次
 //! `Fence::with` 內同步。`valid_completion_regex` 為 P3 已交付的 `sw_proto::pyre` 函式，此處只重新匯出。
 
+use std::sync::LazyLock;
+
 use sw_proto::config_types::SessionProfile;
 use sw_proto::pycompat::{py_round, py_strip, shlex_split, shlex_split_punctuation, splitlines};
 use sw_proto::pypath::{PathFlavor, basename};
-use sw_proto::pyre::{PyFlags, compile};
+use sw_proto::pyre::{PyFlags, PyRegex, SharedRegex, compile};
 
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyValue};
 
 use crate::Mono;
+use crate::template_patterns::TemplatePatterns;
 
 pub use sw_proto::pyre::valid_completion_regex;
 
@@ -64,11 +67,6 @@ fn last_chars(text: &str, n: usize) -> &str {
     &text[index..]
 }
 
-fn py_search(pattern: &str, text: &str) -> Option<bool> {
-    compile(pattern, PyFlags(0))
-        .ok()
-        .map(|re| re.search(text).is_some())
-}
 
 impl QuietState {
     /// until = now+180 s；tail=""；未 pending → pending、deadline=now+300 s、attempts=0、failed=false。
@@ -173,10 +171,25 @@ impl QuietState {
 
     /// RX 文字（已 `clean_text`）進入 quiet 判定（05 §7 arm／clear 點；`_update_boot_quiet_locked`）。
     /// passthrough session 不得呼叫（SC-35），由呼叫端過濾。
+    ///
+    /// 樣式由 [`TemplatePatterns::for_template`] 查得；熱路徑（每塊 RX）改用 [`QuietState::on_rx_text_with`]，
+    /// 傳入與 profile 一起保存的已編譯樣式（計畫 C2）。
     pub fn on_rx_text(
         &mut self,
         chunk: &str,
         profile: &SessionProfile,
+        now: Mono,
+    ) -> QuietTransition {
+        let patterns = TemplatePatterns::for_template(&profile.template);
+        self.on_rx_text_with(chunk, profile, &patterns, now)
+    }
+
+    /// 同 [`QuietState::on_rx_text`]，使用 `profile` 已編譯的樣式；每塊 RX 不重新編譯（裁決 v053 C2 第 2 點）。
+    pub fn on_rx_text_with(
+        &mut self,
+        chunk: &str,
+        profile: &SessionProfile,
+        patterns: &TemplatePatterns,
         now: Mono,
     ) -> QuietTransition {
         // `_update_boot_quiet_locked`：passthrough 一律不 arm、不維護 tail（SC-35）。
@@ -197,22 +210,17 @@ impl QuietState {
         if self.boot_quiet_until == 0 {
             return QuietTransition::None;
         }
-        let t = &profile.template;
-        if matches_any_bootloader_prompt(&tail, &t.bootloader_prompts).is_some() {
+        if matches_any_bootloader_regex(&tail, &patterns.bootloader).is_some() {
             return QuietTransition::None;
         }
         // #234 `boot_done_regex`：profile 宣告的開機完成訊號（如 askconsole「Please press Enter to activate this
         // console」）與 login／prompt 同列判定；無效 regex 照 Python `except re.error: continue` 略過。只清 quiet，
         // `pending`（ready_reconfirm）仍由 nonce probe 確認點清除。
-        for pattern in [
-            t.login_regex.as_str(),
-            t.prompt_regex.as_str(),
-            t.boot_done_regex.as_str(),
-        ] {
-            if pattern.is_empty() {
+        for pattern in [&patterns.login, &patterns.prompt, &patterns.boot_done] {
+            if pattern.pattern().is_empty() {
                 continue;
             }
-            if py_search(pattern, &tail) == Some(true) {
+            if pattern.search_ok(&tail) == Some(true) {
                 self.clear_quiet();
                 return QuietTransition::Cleared;
             }
@@ -223,7 +231,15 @@ impl QuietState {
 
 /// `rx_tail` 最後一個非空白行是否命中任一 bootloader regex（`_matches_any_bootloader_prompt`）。
 /// 回傳第一個命中的 pattern；不合法的 regex 照 Python 靜默略過（#93）。
+///
+/// 每次呼叫都會編譯 `patterns`；session 的樣式改用 [`matches_any_bootloader_regex`] 傳入已編譯的版本。
 pub fn matches_any_bootloader_prompt(rx_tail: &str, patterns: &[String]) -> Option<String> {
+    let compiled: Vec<SharedRegex> = patterns.iter().map(SharedRegex::from).collect();
+    matches_any_bootloader_regex(rx_tail, &compiled)
+}
+
+/// 同 [`matches_any_bootloader_prompt`]，`patterns` 為已編譯的樣式（計畫 C2）。
+pub fn matches_any_bootloader_regex(rx_tail: &str, patterns: &[SharedRegex]) -> Option<String> {
     if rx_tail.is_empty() || patterns.is_empty() {
         return None;
     }
@@ -233,8 +249,8 @@ pub fn matches_any_bootloader_prompt(rx_tail: &str, patterns: &[String]) -> Opti
         .find(|line| !py_strip(line).is_empty())?;
     patterns
         .iter()
-        .find(|pattern| py_search(pattern, last_line) == Some(true))
-        .cloned()
+        .find(|pattern| pattern.search_ok(last_line) == Some(true))
+        .map(|pattern| pattern.pattern().to_string())
 }
 
 /// 文字是否含開機 banner（大小寫敏感 substring；跨 chunk 以呼叫端的 tail 組合後判定）。
@@ -242,10 +258,18 @@ pub fn detect_boot_banner(text: &str) -> bool {
     !text.is_empty() && BOOT_BANNER_PATTERNS.iter().any(|p| text.contains(p))
 }
 
+/// `_is_reboot_command` 的 sysrq 規則（固定樣式，行程內編譯一次；計畫 C2）。
+static SYSRQ: LazyLock<Option<PyRegex>> = LazyLock::new(|| {
+    compile(
+        r#"\A(?:\s*echo\s+(?:b|'b'|"b")\s*>\s*/proc/sysrq-trigger\s*)\Z"#,
+        PyFlags(0),
+    )
+    .ok()
+});
+
 /// 05 §5.2 step 2：命令是否為重開機類（`_is_reboot_command` 逐規則）。
 pub fn is_reboot_command(cmd: &str) -> bool {
-    const SYSRQ: &str = r#"\A(?:\s*echo\s+(?:b|'b'|"b")\s*>\s*/proc/sysrq-trigger\s*)\Z"#;
-    if py_search(SYSRQ, cmd) == Some(true) {
+    if SYSRQ.as_ref().is_some_and(|re| re.search(cmd).is_some()) {
         return true;
     }
     let Ok(tokens) = shlex_split(cmd) else {

@@ -5,7 +5,8 @@ use sw_proto::config_types::SessionProfile;
 
 use sw_proto::pycompat::clean_text;
 
-use crate::quiet_gate::{boot_quiet_blocks_probe, matches_any_bootloader_prompt, QuietState};
+use crate::quiet_gate::{boot_quiet_blocks_probe, matches_any_bootloader_regex, QuietState};
+use crate::template_patterns::TemplatePatterns;
 use crate::Mono;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -382,15 +383,10 @@ pub fn finish_probe(
 }
 
 /// `_bootloader_evidence`：`clean_text(rx_tail(512))` 尾行命中 `bootloader_prompts`（空時 `UBOOT_FALLBACK_PROMPTS`）。
+///
+/// 計畫 C2：樣式取自 template 已編好的版本（[`TemplatePatterns`]），不再每次編譯。
 pub fn bootloader_evidence(rx_tail_512: &str, sp: &SessionProfile) -> Option<String> {
     let tail = clean_text(rx_tail_512);
-    let prompts = &sp.template.bootloader_prompts;
-    if prompts.is_empty() {
-        let fallback: Vec<String> = UBOOT_FALLBACK_PROMPTS
-            .iter()
-            .map(|p| p.to_string())
-            .collect();
-        return matches_any_bootloader_prompt(&tail, &fallback);
-    }
-    matches_any_bootloader_prompt(&tail, prompts)
+    let patterns = TemplatePatterns::for_template(&sp.template);
+    matches_any_bootloader_regex(&tail, patterns.bootloader_or_fallback())
 }

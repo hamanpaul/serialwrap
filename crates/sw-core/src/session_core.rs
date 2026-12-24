@@ -14,7 +14,7 @@ use sw_proto::constants::{HUMAN_ACTIVE_WINDOW_S, PASSTHROUGH_READY_QUIET_S};
 use sw_proto::pycompat::{clean_text, py_round, strftime_local, uuid4_dashed, uuid4_hex, PyErr};
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::{PyFlags, PyRegex, compile, valid_completion_regex};
+use sw_proto::pyre::PyRegex;
 
 use crate::admission::AdmissionTicket;
 use crate::arbiter::{
@@ -38,11 +38,12 @@ use crate::op_runner::{
 };
 use crate::quiet_gate::{
     boot_quiet_blocks_probe, existing_bridge_probe_blocked, is_reboot_command,
-    matches_any_bootloader_prompt, QuietState, QuietTransition,
+    matches_any_bootloader_regex, QuietState, QuietTransition,
 };
 use crate::self_test::{NeedProbe, SelfTestBase, SelfTestCtx, SelfTestProbes};
 use crate::session_auth::{credentials_declared_but_unresolved, resolve_session_auth};
 use crate::state_store::{ReleasedRow, StateDelta};
+use crate::template_patterns::{shared_or_never, TemplatePatterns};
 use crate::tx_writer::{Fence, FenceReject, FlashMode, OpId, TxPermit, TX_LEDGER_LIVE_MAX};
 use crate::uart_bridge::RxShared;
 use crate::wal::WalWriter;
@@ -647,6 +648,8 @@ pub(super) struct PendingConsoleInputRejection {
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
 pub struct SessionCore {
     profile: SessionProfile,
+    /// `profile.template` 已編譯的樣式（計畫 C2）；與 `profile` 同時建立、同時更換。
+    patterns: Arc<TemplatePatterns>,
     password_regex: Option<Arc<PyRegex>>,
     /// 最近一次發布到 fence 的 `foreground_busy`（P7 Task 16-wire）。
     published_foreground_busy: bool,
@@ -1105,16 +1108,15 @@ enum RetiredReceipt {
 impl SessionCore {
     pub fn new(profile: SessionProfile, profile_source: &str, deps: CoreDeps) -> SessionCore {
         let sid = format!("{}:{}", profile.template.profile_name, profile.com);
-        let password_regex = (!profile.template.password_regex.is_empty())
-            .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
-            .flatten()
-            .map(Arc::new);
+        let patterns = TemplatePatterns::for_template(&profile.template);
+        let password_regex = patterns.password_regex();
         deps.rx.set_password_prompt_matcher(
             password_regex.clone(),
             profile.template.console_unlock_env.clone(),
         );
         SessionCore {
             profile,
+            patterns,
             password_regex,
             published_foreground_busy: false,
             sid,
@@ -3898,14 +3900,13 @@ impl SessionCore {
                     return vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))];
                 }
                 let binding_changed = self.profile.device_by_id != profile.device_by_id;
+                let patterns = TemplatePatterns::for_template(&profile.template);
                 self.deps
                     .rx
-                    .set_human_prompt_regex(&profile.template.prompt_regex);
+                    .set_human_prompt_regex_shared(shared_or_never(&patterns.prompt));
                 self.sid = format!("{}:{}", profile.template.profile_name, profile.com);
-                self.password_regex = (!profile.template.password_regex.is_empty())
-                    .then(|| compile(&profile.template.password_regex, PyFlags(0)).ok())
-                    .flatten()
-                    .map(Arc::new);
+                self.password_regex = patterns.password_regex();
+                self.patterns = patterns;
                 self.deps.rx.set_password_prompt_matcher(
                     self.password_regex.clone(),
                     profile.template.console_unlock_env.clone(),
@@ -6764,7 +6765,9 @@ impl SessionCore {
             }
             return Vec::new();
         }
-        let transition = self.quiet.on_rx_text(&chunk, &self.profile, now);
+        let transition = self
+            .quiet
+            .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
         self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
             self.finalize_due_background_captures(received_at);
@@ -8405,12 +8408,13 @@ impl SessionCore {
 
     /// execute-time 順序前段（completion regex → FLASHING → 非 READY → gate → recovering）。
     fn execute_time_gate_reject(&mut self, command: &QueuedCommand, now: Mono) -> Option<PyDict> {
-        let completion = command
+        // 與 RPC、admission 共用同一份編譯結果（計畫 C2：`--completion-regex` 每筆命令編一次）。
+        if !command
             .req
             .completion_regex
             .as_ref()
-            .map(|pattern| PyValue::from(pattern.clone()));
-        if !valid_completion_regex(completion.as_ref()) {
+            .map_or(true, |pattern| pattern.valid_completion())
+        {
             return Some(pydict! { "ok" => false, "error_code" => "INVALID_COMPLETION_REGEX" });
         }
         if self.state == SessionState::Flashing {
@@ -8992,8 +8996,10 @@ impl SessionCore {
             .iter()
             .filter(|tpl| tpl.platform != "passthrough")
             .find(|tpl| {
-                sw_proto::pyre::compile(&tpl.prompt_regex, sw_proto::pyre::PyFlags(0))
-                    .is_ok_and(|re| re.search(&snapshot).is_some())
+                TemplatePatterns::for_template(tpl)
+                    .prompt
+                    .search_ok(&snapshot)
+                    == Some(true)
             })
             .map(|tpl| tpl.profile_name.clone())
     }
@@ -9996,18 +10002,7 @@ impl SessionCore {
     fn bootloader_evidence(&self) -> Option<String> {
         self.generations.conn_epoch?;
         let tail = clean_text(&self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS));
-        matches_any_bootloader_prompt(&tail, &self.bootloader_patterns())
-    }
-
-    fn bootloader_patterns(&self) -> Vec<String> {
-        if self.profile.template.bootloader_prompts.is_empty() {
-            UBOOT_FALLBACK_PROMPTS
-                .iter()
-                .map(|p| p.to_string())
-                .collect()
-        } else {
-            self.profile.template.bootloader_prompts.clone()
-        }
+        matches_any_bootloader_regex(&tail, self.patterns.bootloader_or_fallback())
     }
 
     // ---------------- reboot recovery ----------------
@@ -10637,7 +10632,8 @@ impl SessionCore {
                 ("REBOOTING", "wait_or_console_attach")
             } else {
                 let tail = clean_text(&self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS));
-                let mut matched = matches_any_bootloader_prompt(&tail, &self.bootloader_patterns());
+                let mut matched =
+                    matches_any_bootloader_regex(&tail, self.patterns.bootloader_or_fallback());
                 if matched.is_none() && self.last_error.as_deref() == Some("BOOTLOADER_STUCK") {
                     let detail = self
                         .last_error_detail
@@ -10901,8 +10897,6 @@ const MAX_RECOVERY_LEASE_S: f64 = 120.0;
 const BOOTLOADER_RX_TAIL_CHARS: usize = 512;
 /// `RX_FLOOD_BYTES_PER_10S`。
 const RX_FLOOD_BYTES_PER_10S: u64 = 20_000;
-/// `UBOOT_FALLBACK_PROMPTS`。
-const UBOOT_FALLBACK_PROMPTS: [&str; 3] = ["^=> $", "^U-Boot> $", "^CFE> $"];
 /// `BOOT_QUIET_WINDOW_S`。
 const BOOT_QUIET_WINDOW_NS: Mono = 180_000_000_000;
 
