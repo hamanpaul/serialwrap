@@ -219,6 +219,7 @@ def _inspect(monkeypatch: pytest.MonkeyPatch, install: tuple[Path, Path, Path, P
     return identity, refusals
 
 
+@pytest.mark.posix_only
 @pytest.mark.memory_only
 def test_c8_launcher_mode_python_daemon_matches_its_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """啟動檔模式的 image 是主機直譯器，雜湊不可能等於 bundle 內的啟動檔；身分相符就不得拒跑。"""
@@ -231,6 +232,7 @@ def test_c8_launcher_mode_python_daemon_matches_its_candidate(tmp_path: Path, mo
     assert identity["runtime_sha256"] == python_launcher.LAUNCHER_SHA256
 
 
+@pytest.mark.posix_only
 @pytest.mark.memory_only
 def test_c8_launcher_mode_tampered_launcher_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """啟動檔被改過（manifest 沒變）時，比的是檔案實際的位元組，必須拒跑。"""
@@ -241,6 +243,7 @@ def test_c8_launcher_mode_tampered_launcher_is_refused(tmp_path: Path, monkeypat
     assert len(refusals) == 1 and "執行檔雜湊" in refusals[0], refusals
 
 
+@pytest.mark.posix_only
 @pytest.mark.memory_only
 def test_c8_launcher_mode_missing_launcher_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """啟動檔讀不到就是量不到，不得退回比主機直譯器。"""
@@ -252,6 +255,7 @@ def test_c8_launcher_mode_missing_launcher_is_refused(tmp_path: Path, monkeypatc
     assert len(refusals) == 1 and "執行檔雜湊 候選為" in refusals[0] and "受測為 unknown" in refusals[0], refusals
 
 
+@pytest.mark.posix_only
 @pytest.mark.memory_only
 def test_c8_launcher_daemon_never_matches_a_copy_runtime_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """候選是 0.5.2 形狀（直譯器複本）時，主機直譯器即使位元組相同，也不是候選那個安裝包的 daemon。"""
@@ -263,6 +267,7 @@ def test_c8_launcher_daemon_never_matches_a_copy_runtime_candidate(tmp_path: Pat
     assert len(refusals) == 1 and "執行檔雜湊" in refusals[0], refusals
 
 
+@pytest.mark.posix_only
 @pytest.mark.memory_only
 @pytest.mark.parametrize("same_runtime", [True, False], ids=["same", "different"])
 def test_c8_copy_runtime_python_daemon_still_compares_the_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
