@@ -144,7 +144,7 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 
 執行順序以 case id 排序（`harness.ordered()`）：`f10-release-*` 落在既有 `f10-creds-*` 之後、`f10-unresolved-*` 之前，屬 F10 family 內的 id 排序結果；破壞性 F10 case 彼此皆以 throwaway＋`device release`／`attach` 收尾。
 
-`f10-release-*` 與 `f7-push-stop-midline-clean-restart` 的 sandbox profile 照抄 prod template：`env_file` 是相對路徑時改寫成絕對路徑（規則同 daemon 載入 profile），否則換了目錄就找不到帳密檔。template 宣告了帳密來源時，throwaway 的 WAL 與 `daemon.log` 會有登入內容，因此 workdir 放在報告目錄外、只有本人可讀的暫存目錄，用完即刪，不進報告。
+`f10-release-*` 與 `f7-push-stop-midline-clean-restart` 的 sandbox profile 照抄 prod template：`env_file` 是相對路徑時改寫成絕對路徑（規則同 daemon 載入 profile），否則換了目錄就找不到帳密檔。throwaway 的 WAL 與 `daemon.log` 會有登入內容，因此不論 template 怎麼宣告帳密（包括別名鍵與字面 `username`），workdir 一律放在報告目錄外、只有本人可讀的暫存目錄，用完即刪，不進報告。
 
 ### 需擁有者實跑的 F7 case（#282）
 
