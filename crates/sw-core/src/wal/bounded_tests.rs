@@ -1905,6 +1905,10 @@ const INDEXED_ROW: usize = 25;
 
 /// 40 列寫入端格式的內容（seq 10000 起）；每列都是索引項，整份內容一次讀完。
 fn anchored_writer() -> (Arc<FakeWalFs>, Arc<WalWriter>) {
+    anchored_writer_with_block(65_536)
+}
+
+fn anchored_writer_with_block(block: usize) -> (Arc<FakeWalFs>, Arc<WalWriter>) {
     let mut content = Vec::new();
     for index in 0..ANCHOR_ROWS {
         content.extend_from_slice(&canonical_line(
@@ -1918,7 +1922,7 @@ fn anchored_writer() -> (Arc<FakeWalFs>, Arc<WalWriter>) {
     }
     let fs = FakeWalFs::new();
     fs.seed(&wal_path(), &content);
-    let writer = Arc::new(open_writer(&fs, tuning(65_536, 1, 4096), u64::MAX));
+    let writer = Arc::new(open_writer(&fs, tuning(block, 1, 4096), u64::MAX));
     assert_eq!(writer.index_stats().0 as u64, ANCHOR_ROWS);
     (fs, writer)
 }
@@ -2058,6 +2062,44 @@ fn i272_w8_external_truncate_matches_052() {
                     fs.external_truncate(&wal_path(), row_spans(&content)[cut_row].0 + extra);
                 },
             );
+        }
+    }
+}
+
+/// 最新模式由檔尾往前讀，途中被外部截斷：結果必須是截斷前或截斷後的連續內容，不得把已讀的後段接上截斷點之前的列。
+#[test]
+fn i272_w8_external_truncate_during_latest_query_matches_052() {
+    const BLOCK: usize = 512;
+    for limit in [30i128, 1_000] {
+        let (fs, writer) = anchored_writer_with_block(BLOCK);
+        let reads = measure(&fs, || writer.tail_raw_with_meta(None, None, limit))
+            .1
+            .read_at_calls;
+        assert!(reads > 4, "塊大小必須讓查詢分多次讀取：{reads}");
+        for cut_row in [0usize, 1, 7, 30] {
+            for extra in [0usize, 9, 150] {
+                for gate in std::iter::once(Gate::AfterLen).chain((1..=reads).map(Gate::BeforeRead))
+                {
+                    let context = format!("limit={limit} 截斷到第 {cut_row} 列 +{extra} {gate:?}");
+                    let (fs, writer) = anchored_writer_with_block(BLOCK);
+                    let before = fs.contents(&wal_path()).unwrap();
+                    let cut = row_spans(&before)[cut_row].0 + extra;
+                    let actual = query_with_action(
+                        &fs,
+                        &writer,
+                        gate,
+                        move |writer| writer.tail_raw_with_meta(None, None, limit).unwrap(),
+                        || fs.external_truncate(&wal_path(), cut),
+                    );
+                    let old = reference::tail_raw_with_meta(Some(&before), None, None, limit);
+                    let new =
+                        reference::tail_raw_with_meta(Some(&before[..cut]), None, None, limit);
+                    let is_new = rows_json(&actual.0) == rows_json(&new.0) && actual.1 == new.1;
+                    if !is_new {
+                        assert_same_result(&actual, &old, &context);
+                    }
+                }
+            }
         }
     }
 }
