@@ -9,35 +9,50 @@
 
 ## 二、逐支表
 
-「舊寫法」為加入延遲注入點、尚未改寫測試台時的結果；「新寫法」為同一注入下的結果。
+「轉紅」欄列出注入，以及觀察到紅燈的提交：
 
-| 案例 | 檔案 | 注入 | 舊寫法 | 新寫法 | 成因 |
-|---|---|---|---|---|---|
-| `wp56_spontaneous_reboot_has_no_evidence_wait` | `command_exec` | `reader=200`、`tx=200` | 紅 | 綠 | 每步推進只睡 3 ms，假時間跑在 RX／TX 處理之前 |
-| `wp73_reboot_clears_rx_for_console_unlock_avoids_stale_prompt_evidence` | `command_exec` | `actor=200`、`reader=200`、`tx=200` | 紅 | 綠 | 同上 |
-| `i363_deadline_unfinished_scan_late_candidate_no_rescue`、`i363_deadline_finished_scan_late_candidate_no_rescue` | `i363_quiet_starvation` | `actor=200` | 紅 | 綠 | 「前一筆結算後、排隊命令寫出前」的檢查時點沒有固定；改以扣住下一次寫入固定 |
-| `issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard` | `issue311_secret_echo` | `actor=200`、`reader=200`、`tx=200`、`hub=200` | 紅 | 綠 | 推進早於處理 |
-| 同上 | `issue311_secret_echo` | `matcher=200` | 紅 | 綠 | event matcher 用自己的假時鐘，不在服務端追蹤器內；兩個追蹤器相連後看得到它還在處理 |
-| `issue311_login_secret_equals_prompt_without_echo_waits_for_line_boundary`、`issue311_login_prompt_prefix_overlapping_secret_does_not_timeout` 與對應的兩支 `console_unlock` 案例 | `issue311_secret_echo` | `actor=200` | 紅 | 綠 | 等待錯誤碼用固定 5 秒實時上限；改為自最後一次進展起算 |
-| issue 351 四支：`i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states`、`i309_prompt_timeout_keeps_first_terminal_receive_snapshot`、`i309_zero_quiet_window_keeps_rx_sequence_issued_before_wal_and_terminal_snapshot`、`i309_terminal_snapshot_waits_for_rx_publication` | `command_exec` | `actor=1000` | 紅 | 綠 | 測試台同步請求用固定 5 秒實時上限；改為自最後一次進展起算 |
-| issue 352：`issue281_alias_assign_marks_yaml_owner_conflict` | `dispatch` | `actor=1000` | 紅 | 綠 | `ServiceRig` 等待用固定 10 秒實時上限；同上 |
-| 測試台改寫途中轉紅的 33 支（`bc22_067`～`bc22_091`、`i294_r10`～`i294_r19`、`recover_*` 等） | `command_exec` | `actor=200` | 未逐支比較 | 綠 | 與 issue 351 相同 |
-| `pin_then_clear_on_attached_session_applies_pin` | `session_manager` | `actor=50`、`actor=200` | 紅 | 綠 | `ManagerRig` 的等待用固定 5 秒實時上限 |
-| `sticky_retarget_cancelled_before_and_after_take_never_reopens` | `session_manager` | `actor=20` | 紅 | 綠 | 「開埠已取消」與「close receipt」兩個通知的先後沒有固定 |
-| `recover_attached_reprobe_bootloader_classification` | `session_manager` | 綁單一 CPU、或額外一個喚醒 Tick | 偶發紅／必紅 | 綠 | 假裝置只回一次提示字元，被自動重探先用掉 |
-| `i309_background_capture_waits_for_queued_rx_before_finalizing` | `command_exec` | `actor=200`（整檔） | 偶發紅 | 綠 | 見第三節 |
+- `abc346f7`：只加入延遲注入點，測試台尚未改寫（舊寫法）。
+- `f70c7bc7`、`cc3f658e`、`305d553f`：本項改寫途中的提交；這些案例在當時的測試台下轉紅，另外修正。它們在舊寫法下是否轉紅沒有逐支比較。
+
+「修正後」欄為本項最後一次修改測試程式之後、同一注入的結果。
+
+| 案例 | 檔案 | 轉紅（注入 @ 提交） | 修正後 | 成因與修正 |
+|---|---|---|---|---|
+| `wp56_spontaneous_reboot_has_no_evidence_wait` | `command_exec` | `reader=200`、`tx=200` @ `abc346f7` | 綠 | 每步推進只睡 3 ms，假時間跑在 RX／TX 處理之前；改為先靜止再推進 |
+| `wp73_reboot_clears_rx_for_console_unlock_avoids_stale_prompt_evidence` | `command_exec` | `actor=200`、`reader=200`、`tx=200` @ `abc346f7` | 綠 | 同上 |
+| `i363_deadline_unfinished_scan_late_candidate_no_rescue` | `i363_quiet_starvation` | `actor=200` @ `abc346f7`、`f70c7bc7` | 綠 | 「前一筆結算後、排隊命令寫出前」的檢查時點沒有固定；改以扣住下一次寫入固定 |
+| `i363_deadline_finished_scan_late_candidate_no_rescue` | `i363_quiet_starvation` | `actor=200` @ `f70c7bc7` | 綠 | 同上 |
+| `issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard` | `issue311_secret_echo` | `actor=200`、`reader=200`、`tx=200`、`hub=200` @ `abc346f7` | 綠 | 推進早於處理 |
+| 同上 | `issue311_secret_echo` | `matcher=200` @ `abc346f7`、`f70c7bc7` | 綠 | event matcher 用自己的假時鐘，不在服務端追蹤器內；兩個追蹤器相連後看得到它還在處理 |
+| `issue311_login_secret_equals_prompt_without_echo_waits_for_line_boundary`、`issue311_login_prompt_prefix_overlapping_secret_does_not_timeout` 與對應的兩支 `console_unlock` 案例 | `issue311_secret_echo` | `actor=200` @ `f70c7bc7` | 綠 | 等待錯誤碼用固定 5 秒實時上限；改為自最後一次進展起算 |
+| issue 351 四支：`i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states`、`i309_prompt_timeout_keeps_first_terminal_receive_snapshot`、`i309_zero_quiet_window_keeps_rx_sequence_issued_before_wal_and_terminal_snapshot`、`i309_terminal_snapshot_waits_for_rx_publication` | `command_exec` | `actor=1000` @ `abc346f7` | 綠 | 測試台同步請求用固定 5 秒實時上限；改為自最後一次進展起算 |
+| issue 352：`issue281_alias_assign_marks_yaml_owner_conflict` | `dispatch` | `actor=1000` @ `abc346f7` | 綠 | `ServiceRig` 等待用固定 10 秒實時上限；同上 |
+| `pin_then_clear_on_attached_session_applies_pin` | `session_manager` | `actor=50`、`actor=200` @ `f70c7bc7` | 綠 | `ManagerRig` 的等待用固定 5 秒實時上限；同上 |
+| `sticky_retarget_cancelled_before_and_after_take_never_reopens` | `session_manager` | `actor=20` @ `cc3f658e` | 綠 | 「開埠已取消」與「close receipt」兩個通知的先後沒有固定；固定前者先到 |
+| `recover_attached_reprobe_bootloader_classification` | `command_exec` | 綁單一 CPU 時偶發、額外送一個喚醒 Tick 時必紅 @ `f70c7bc7` | 綠 | 假裝置只回一次提示字元，被自動重探先用掉；改為每次 Enter 都回 |
+| `i294_r11_human_job_queued_before_command_submit_suppresses_rescue`、`i294_r11_fence_rejected_human_job_before_report_suppresses_rescue`、`bc22_daily_row_069` | `command_exec` | `actor=200` @ `305d553f`（單支即紅） | 綠 | human 送出執行緒只等 writer 回報 10 秒實時，到期就放掉「在途」guard，競爭窗口提前消失；改用 120 秒總上限 |
+| `i309_background_capture_waits_for_queued_rx_before_finalizing` | `command_exec` | `actor=200` 整檔時 @ `f70c7bc7`（單支不紅） | 綠 | 見第三節 |
 
 issue 351、352、383：
 
 - **351**：200 ms 注入重現不出來；`actor=1000` 可重現 issue 原文的 `session RPC 失敗：internal timeout`，新寫法下四支全過。
 - **352**：200 ms 注入重現不出來；`actor=1000` 可重現 issue 原文的「等待逾時（10s）」，新寫法下通過。
-- **383**：重現不出來。試過無注入、五個執行緒各 200 ms、全部 200 ms、`reader=500`、`reader=1000`、全部 1000 ms。
+- **383**：重現不出來（`abc346f7`）。試過無注入、五個執行緒各 200 ms、全部 200 ms、`reader=500`、`reader=1000`、全部 1000 ms。
 
 ## 三、`i309` 背景擷取案例的時序
 
 `i309_background_capture_waits_for_queued_rx_before_finalizing` 原本把假時鐘推過 2 秒後斷言 `active`。背景擷取的靜默窗口從 RX 的**接收時間**起算（`capture_rx` 以 `received_at` 更新最後活動時間），因此該 RX 併入後窗口早已過期，任何後續 Tick（例如 reader 結束在途讀取的喚醒）都可以依規則收尾成 `done`；Python 基線在同一條件下查詢當下就會收尾。這是產品預期行為，不是漏資料。
 
-案例改為讓 RX 在命令終態後 0.5 秒收到、時鐘只推到 1.2 秒：不計這筆 RX 的窗口已過（Tick 會嘗試收尾），計入之後則未到期，`active` 有唯一答案。斷言未改。拿掉「已收到但尚未派送的 RX 不得收尾」的守門後，改寫前後都由 `i309_background_capture_waits_for_rx_inflight_before_finalizing` 轉紅，偵測範圍相同。
+案例改為讓 RX 在命令終態後 0.5 秒收到、時鐘只推到 1.2 秒：不計這筆 RX 的窗口已過（Tick 會嘗試收尾），計入之後則未到期，`active` 有唯一答案。斷言未改。
+
+以突變比較改寫前後（`cc3f658e` 的寫法與現行寫法）的偵測力，結果相同：
+
+| 突變（`finalize_due_background_captures`） | 改寫前 | 改寫後 |
+|---|---|---|
+| 收尾守門整個拿掉（issue 309 修正前的行為） | queued、inflight 兩支都紅 | 同左 |
+| 只拿掉「已收到但尚未派送的 RX」水位比對，保留「reader 在途讀取」檢查 | 只有 inflight 紅 | 同左 |
+
+第二列中 queued 案例不紅，是因為 Tick 到達時 reader 已在下一次讀取中，由「在途讀取」檢查擋下；水位比對由 `i309_background_capture_waits_for_rx_inflight_before_finalizing` 涵蓋。
 
 ## 四、保留的實時睡眠
 
