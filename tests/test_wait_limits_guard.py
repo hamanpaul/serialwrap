@@ -581,6 +581,15 @@ def test_tests_tree_has_no_unlisted_short_waits() -> None:
     "def f():\n    t0 = time.monotonic()\n    end = t0 + 2.0",
     "for _ in range(20):\n    if ev.wait(0.1):\n        break",
     "for attempt in items:\n    if ev.wait(1.0):\n        break",
+], ids=[
+    "wait", "wait_timeout_kw", "wait_not", "assert_true", "wait_result_var", "wait_if_raise",
+    "wait_if_return", "const_name", "const_expr", "default_arg", "local_var", "class_attr", "join",
+    "acquire_kw", "acquire_pos", "queue_get_kw", "queue_get_pos", "future_result", "cond_wait_for",
+    "futures_wait", "communicate", "wait_until_kw", "join_helper_kw", "local_wait_helper",
+    "clock_deadline", "clock_deadline_default", "poll_for_sleep", "while_if_wait", "finish_drain",
+    "finish_drain_kwargs", "finish_drain_kw", "join_reprobe", "flush_for_test", "recv_until",
+    "read_until", "shared_join_or_fail", "shared_wait_until", "module_join_or_fail", "clock_while",
+    "clock_name_deadline", "poll_for_wait", "for_items_wait",
 ])
 def test_scanner_catches_common_rewrites(source: str) -> None:
     assert scan_source(source, "sample.py")
@@ -604,6 +613,11 @@ def test_scanner_catches_common_rewrites(source: str) -> None:
     "bridge.read_until_prompt(pattern, 1.0)",
     "def f():\n    t0 = time.monotonic()\n    assert time.monotonic() - t0 < 2.0",
     "for _ in range(100):\n    if ev.wait(0.1):\n        break",
+], ids=[
+    "shared_const", "shared_module_const", "shared_helper", "long_literal", "no_timeout",
+    "dict_get", "str_join", "path_join", "stop_wait_loop", "stop_wait_while_return",
+    "long_deadline", "retry_sleep_small", "nested_break", "finish_drain_default",
+    "unrelated_read_until", "elapsed_assert", "poll_long_budget",
 ])
 def test_scanner_ignores_safe_forms(source: str) -> None:
     assert scan_source(source, "sample.py") == []
