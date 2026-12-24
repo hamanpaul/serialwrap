@@ -3231,6 +3231,8 @@ fn v053_reattach_request_between_snapshot_and_consume_is_answered() {
     online.retain(|(by_id, _)| by_id == RIG_BY_ID);
     m.mgr.update_devices(&online);
     queried.recv_timeout(RPC).expect("attach worker 的狀態查詢");
+    // 入列不等於已處理：關閉回條與 release 走優先通道，會超車還在排隊的查詢。等查詢處理完，快照才固定。
+    assert!(m.mgr.wait_data_lane_barrier_for_test("COM0", RPC));
     assert!(m.mgr.has_inflight_attach_for_test(RIG_BY_ID));
     request_by_clear(&m);
     assert!(!dev.is_open(), "前置：clear 之後還沒開埠");
@@ -3257,6 +3259,8 @@ fn v053_reattach_request_between_snapshot_and_consume_is_answered() {
         .expect("COM0");
     m.mgr.update_devices(&online);
     queried.recv_timeout(RPC).expect("attach worker 的狀態查詢");
+    // 入列不等於已處理：關閉回條與 release 走優先通道，會超車還在排隊的查詢。等查詢處理完，快照才固定。
+    assert!(m.mgr.wait_data_lane_barrier_for_test("COM0", RPC));
     dev.release_pause();
     // 插回要由這個 worker 通知 actor，排空結束時 actor 還不知道裝置回來。
     m.wait_state("COM0", "DETACHED");
@@ -3289,7 +3293,8 @@ fn v053_clear_racing_release_does_not_reopen_released_device() {
         std::thread::spawn(move || mgr.route(&sid, SessionRequest::Clear, RPC))
     };
     queried.recv_timeout(RPC).expect("clear 的狀態查詢入列");
-    // 查詢已由 actor 依序處理（READY），回覆還沒被 clear 取走；release 在它之後完成。
+    // 查詢已由 actor 處理（READY），回覆還沒被 clear 取走；release 在它之後完成。release 走優先通道，要先確認查詢已處理。
+    assert!(m.mgr.wait_data_lane_barrier_for_test("COM0", RPC));
     let released = m.mgr.route(&sid, release(), RPC).expect("release 回覆");
     assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)), "{released:?}");
     m.wait_state("COM0", "RELEASED");
@@ -3333,7 +3338,6 @@ fn v053_clear_queued_behind_release_keeps_device_released() {
     let (queried, resume_query) = pause_send();
     let clear = route(SessionRequest::Clear);
     queried.recv_timeout(RPC).expect("clear 的狀態查詢入列");
-    m.mgr.session_ids();
     assert!(m.mgr.wait_data_lane_barrier_for_test("COM0", RPC));
     // actor 停在下一筆請求之前：之後的 clear 與 release 都只是排隊。
     let (held, resume_actor) = m
