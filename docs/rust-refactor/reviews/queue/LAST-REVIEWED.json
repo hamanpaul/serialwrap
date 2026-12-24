@@ -108,5 +108,6 @@
   "feature/272-wal-bounded-read": "6e755ae",
   "feature/ci-parallel-rust": "1974469",
   "feature/v053-bench-harness": "548420e",
-  "feature/v053-slim-bundle": "f8300ed"
+  "feature/v053-slim-bundle": "f8300ed",
+  "feature/ci-blackbox-coverage": "6a82992"
 }
