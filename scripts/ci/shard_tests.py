@@ -372,9 +372,11 @@ def _shard_problems(label: str, item: ShardInput, expect: Expectation) -> list[s
         problems.append(f"{label}沒有分到任何測試")
     executed = [row["nodeid"] for row in report["results"]]
     if expect.forbid_skips:
-        skipped = [row["nodeid"] for row in report["results"] if row["outcome"] == "skipped"]
-        if skipped:
-            problems.append(f"{label}有測試在執行時被 skip（不得悄悄不跑；確有必要時由命令列排除並列入清單、寫明理由）：{_some(skipped)}")
+        # xfail 可以不執行（run=False）或把失敗算成通過，與 skip 一樣不能悄悄發生；xpassed 表示標記已過期。
+        for outcome in ("skipped", "xfailed", "xpassed"):
+            rows = [row["nodeid"] for row in report["results"] if row["outcome"] == outcome]
+            if rows:
+                problems.append(f"{label}有測試的結果是 {outcome}（不得悄悄不跑；確有必要時由命令列排除並列入清單、寫明理由）：{_some(rows)}")
     for row in report["results"]:
         if row["outcome"] not in _GOOD_OUTCOMES:
             problems.append(f"{label}的測試結果是 {row['outcome']}：{row['nodeid']}")
@@ -715,7 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     exclusions = check.add_mutually_exclusive_group()
     exclusions.add_argument("--expect-excluded", nargs="+", metavar="NODEID", help="命令列排除（-m、--deselect）的 nodeid，必須完全相符")
     exclusions.add_argument("--expect-excluded-file", type=Path, metavar="PATH", help="同上，改由附理由的清單檔提供（格式見 exclusions.py）")
-    check.add_argument("--forbid-skips", action="store_true", help="執行時被 skip 的測試也算失敗（不執行的測試只能由清單列出）")
+    check.add_argument("--forbid-skips", action="store_true", help="只接受 passed：skip、xfail 也算失敗（不執行的測試只能由清單列出）")
     check.add_argument("--check-re2-scope", action="store_true", help="核對實測走到 re2 接縫的測試都在 re2 輪範圍內")
     check.add_argument("--merged-junit", type=Path)
     check.add_argument("--merged-resource-report", type=Path)
