@@ -2171,33 +2171,37 @@ fn manager_cells() -> Vec<MCell> {
 /// 檢查器的簿記：目前在線的路徑、Q5 的義務、Q6 的保護。
 struct MBook {
     online: Option<String>,
-    /// 消失又出現或 clear 之後（Q5）。
-    owe: bool,
+    /// 消失又出現或 clear 之後（Q5）：當時這塊板已開埠的次數，用來判斷之後是否恰好重開一次。
+    owe: Option<usize>,
+    /// 事件到達前已發出、還沒嘗試開啟裝置的開埠（停在登記前、或前一個事件引發而還在途）：之後仍會開一次再依 O2 關閉，不算
+    /// 這個事件之後的重開。
+    issued: usize,
     /// 改指之後、沒有新的使用者操作（Q6）。
     guard: bool,
     released: bool,
     rpcs: Vec<(&'static str, AttachThread)>,
     /// 最後一段連續的使用者操作（RPC 序號；受理時的 Q5 義務，`None` 表示不改變），以及這段操作之前的（義務、保護）。
     /// 被拒絕的操作不改變義務與保護，回覆取回後依結果還原。
-    user_ops: Vec<(usize, Option<bool>)>,
-    before_user_ops: (bool, bool),
+    user_ops: Vec<(usize, Option<Option<usize>>)>,
+    before_user_ops: (Option<usize>, bool),
 }
 
 impl MBook {
     fn new(online: Option<String>) -> MBook {
         MBook {
             online,
-            owe: false,
+            owe: None,
+            issued: 0,
             guard: false,
             released: false,
             rpcs: Vec::new(),
             user_ops: Vec::new(),
-            before_user_ops: (false, false),
+            before_user_ops: (None, false),
         }
     }
 
     /// 記下剛送出的使用者操作；`owe` 為受理時的 Q5 義務。
-    fn user_op(&mut self, owe: Option<bool>) {
+    fn user_op(&mut self, owe: Option<Option<usize>>) {
         if self.user_ops.is_empty() {
             self.before_user_ops = (self.owe, self.guard);
         }
@@ -2227,7 +2231,13 @@ impl RigWorld {
         std::thread::spawn(move || mgr.route(&sid, req, EXPLORE_RPC))
     }
 
+    /// 這塊板至今的開埠次數（含失敗）。
+    fn board_opens(&self) -> usize {
+        self.m.serial.open_attempts(&self.path) + self.m.serial.open_attempts(RIG_NEW)
+    }
+
     fn apply(&self, ev: MEv, book: &mut MBook) {
+        let opens = self.board_opens() + book.issued;
         if !matches!(ev, MEv::Clear | MEv::SessionAttach | MEv::DeviceAttach) {
             // 之後的裝置事件或 release 重設義務與保護，之前的使用者操作不再影響判定。
             book.user_ops.clear();
@@ -2236,7 +2246,7 @@ impl RigWorld {
             MEv::Unplug => {
                 self.m.mgr.update_devices(&[]);
                 book.online = None;
-                book.owe = false;
+                book.owe = None;
                 book.guard = false;
             }
             MEv::ReplugSame => {
@@ -2250,14 +2260,14 @@ impl RigWorld {
                 }
                 self.m.mgr.update_devices(&online);
                 book.online = Some(path);
-                book.owe = true;
+                book.owe = Some(opens);
                 book.guard = false;
             }
             MEv::ReplugNew => {
                 self.m.mgr.update_devices(&[]);
                 self.replug_new();
                 book.online = Some(RIG_NEW.into());
-                book.owe = true;
+                book.owe = Some(opens);
                 book.guard = false;
             }
             MEv::Retarget => {
@@ -2265,7 +2275,7 @@ impl RigWorld {
                 let replug = book.online.is_none();
                 self.m.retarget_by_id_no_wait(&self.by_id, RIG_NEW);
                 book.online = Some(RIG_NEW.into());
-                book.owe = replug;
+                book.owe = replug.then_some(opens);
                 book.guard = !replug;
             }
             MEv::Clear => {
@@ -2302,7 +2312,7 @@ impl RigWorld {
                     // 被拒絕的 clear（例如改指的停止待決時回 SESSION_RECOVERING，Python `clear_session` 遇待決 drain 同樣
                     // 拒絕）不是已生效的使用者操作：先照受理記下，回覆取回後再依結果還原（與 actor 層窮舉相同的判定；回覆
                     // 何時到達不影響結果）。
-                    book.user_op(Some(book.online.is_some()));
+                    book.user_op(Some(book.online.is_some().then_some(opens)));
                 }
             }
             MEv::SessionAttach | MEv::DeviceAttach => {
@@ -2332,7 +2342,7 @@ impl RigWorld {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 book.released = true;
-                book.owe = false;
+                book.owe = None;
                 book.guard = false;
             }
         }
@@ -2401,6 +2411,11 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
     if let Some(attach) = w.attach.take() {
         book.rpcs.push(("device_attach", attach));
     }
+    // W6 作業見取消即不開、出生即接管的 handle 已開好，都不算。
+    book.issued = usize::from(
+        cell.window == Window::PreTake
+            && !matches!(cell.source, RigSource::External | RigSource::StickyBirth),
+    );
     let trace = std::env::var_os("SW_V053_MGR_ONLY").is_some();
     let traced = std::time::Instant::now();
     let show = |w: &RigWorld, what: &str| {
@@ -2472,7 +2487,8 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
             .collect();
         eprintln!("MTRACE sleeps: 10ms 片 {slices} 個、其他 {others:?}");
     }
-    judge_manager_cell(&w, book, quiet, new_attempts_at_guard, violations)
+    let failures = usize::from(cell.open == MOpen::NotFound);
+    judge_manager_cell(&w, book, quiet, new_attempts_at_guard, failures, violations)
 }
 
 /// 靜止之後的判定（Q1～Q6）；Q7 在開埠停住期間逐事件檢查（[`RigWorld::check_opening`]）。
@@ -2481,6 +2497,7 @@ fn judge_manager_cell(
     mut book: MBook,
     quiet: bool,
     new_attempts_at_guard: usize,
+    open_failures: usize,
     mut violations: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
     let detail = |w: &RigWorld| {
@@ -2546,15 +2563,14 @@ fn judge_manager_cell(
     }
     // 改綁成功之後 session 已不綁這塊板，之前的義務不再適用（Q5「只要 session 仍綁著它」）。
     let bound = s_of(&w.m.session("COM0"), "device_by_id").as_deref() == Some(w.by_id.as_str());
-    if book.owe
-        && bound
-        && !book.guard
-        && !book.released
-        && book.online.is_some()
-        && live == 0
-        && quiet
-    {
-        violations.push(("Q5:插著卻不接".into(), detail(w)));
+    if let Some(before) = book.owe {
+        if bound && !book.guard && !book.released && book.online.is_some() && live == 0 && quiet {
+            violations.push(("Q5:插著卻不接".into(), detail(w)));
+        }
+        // 恰好一次：放行後失敗的開埠可以再補一次。改綁離開之後板子由別的 session 接手，不在此列。
+        if bound && w.board_opens().saturating_sub(before) > 1 + open_failures {
+            violations.push(("Q5:重開不只一次".into(), detail(w)));
+        }
     }
     violations
 }
@@ -2805,6 +2821,22 @@ impl RigWorld {
         self.m.serial.open_attempts(RIG_OLD) + self.m.serial.open_attempts(RIG_NEW)
     }
 
+    /// 有沒有已發出、還沒嘗試開啟裝置的開埠，或正在結算、結束後可能再開的工作（[`MBook::issued`]）。停在閘門的開埠已計入
+    /// 嘗試次數。呼叫端先問這裡、再讀開埠次數：期間才嘗試的開埠只會讓上限多一次，不會誤判。
+    fn open_pending(&self, held: usize) -> bool {
+        self.barrier_soft();
+        let events = self.m.events();
+        let count = |prefix: &str| events.iter().filter(|e| e.starts_with(prefix)).count();
+        if self.m.serial.open_attempts(RIG_NEW) > count(&format!("open:{RIG_NEW}")) {
+            return false;
+        }
+        let state = self.state();
+        state == "RECOVERING"
+            || (state == "ATTACHING" && count("open:") == count("close:"))
+            || self.opening_token(None).is_some()
+            || self.m.mgr.background_jobs_for_test() > held
+    }
+
     /// 啟動關閉者並等它停在指定位置。
     fn start_closer(&self, ev: MEv, window: PWindow, book: &mut MBook) -> Closer {
         let device = self.m.device(RIG_OLD);
@@ -2885,7 +2917,7 @@ fn run_parked_cell(cell: &PCell) -> Vec<(String, String)> {
     if let Some(attach) = w.attach.take() {
         // 改綁成功而裝置在線：交接作業收尾後 COM0 必須接上（bind 的 `DeviceOnline` 遇到在途作業，由作業負責）。
         book.rpcs.push(("placeholder_attach", attach));
-        book.owe = true;
+        book.owe = Some(w.board_opens());
     }
     let trace = std::env::var_os("SW_V053_MGR_ONLY").is_some();
     let show = |w: &RigWorld, what: &str| {
@@ -2913,6 +2945,7 @@ fn run_parked_cell(cell: &PCell) -> Vec<(String, String)> {
     let mut opening = None;
     for ev in &cell.during {
         let opening_before = opening.is_some();
+        book.issued = usize::from(w.open_pending(held));
         w.apply(*ev, &mut book);
         w.quiesce(attempts, held);
         w.check_opening(&mut opening, parked, &format!("{ev:?}"), &mut violations);
@@ -2963,7 +2996,7 @@ fn run_parked_cell(cell: &PCell) -> Vec<(String, String)> {
         quiet = w.settle_quiet_or_idle();
     }
     show(&w, "timers");
-    judge_manager_cell(&w, book, quiet, new_attempts_at_guard, violations)
+    judge_manager_cell(&w, book, quiet, new_attempts_at_guard, 0, violations)
 }
 
 /// 0.5.3 收斂（Q1、Q2、Q4；manager 窮舉找到）：`session.bind` 改綁離開時由 `close_parked_for_bind` 關閉 parked handle，
@@ -3110,6 +3143,20 @@ fn v053_clear_during_retarget_close_keeps_current_path_open() {
         during: vec![MEv::Clear],
     });
     assert!(violations.is_empty(), "{violations:?}");
+}
+
+/// 0.5.3 收斂（Q5「恰好一次」；manager 窮舉找到）：熱插處理正在關閉 parked handle 時收到 clear（或再加 `device.attach`），
+/// 關閉後以新路徑只開一次；同一次更新的改指通知不得把剛發出的開埠取消再重開。
+#[test]
+fn v053_clear_during_retarget_close_opens_new_path_once() {
+    for during in [vec![MEv::Clear], vec![MEv::Clear, MEv::DeviceAttach]] {
+        let violations = run_parked_cell(&PCell {
+            start: PStart::Parked,
+            closer: Some((MEv::Retarget, PWindow::Closing)),
+            during: during.clone(),
+        });
+        assert!(violations.is_empty(), "{during:?}：{violations:?}");
+    }
 }
 
 /// 0.5.3 收斂（Q4；manager 窮舉找到）：改綁落盤失敗留下的 parked handle，由使用者的下一次 `session.attach` 接手。actor 改綁
