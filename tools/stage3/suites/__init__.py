@@ -842,6 +842,8 @@ def _daemon_live_violations(deployed: Any) -> list[str]:
     live = deployed.get("daemon_live") if isinstance(deployed, Mapping) else None
     if not isinstance(live, list):
         return [_DAEMON_UNMEASURED]
+    start = deployed.get("start")
+    install = start.get("install_dir") if isinstance(start, Mapping) else None
     violations: list[str] = []
     if len(live) < 2:
         violations.append(_DAEMON_UNMEASURED)
@@ -850,7 +852,10 @@ def _daemon_live_violations(deployed: Any) -> list[str]:
             if _DAEMON_UNMEASURED not in violations:
                 violations.append(_DAEMON_UNMEASURED)
             continue
-        if record.get("in_install") is not True or record.get("error") is not None:
+        # v053 E3：以 py/bin/python3 啟動檔啟動的 Python daemon，image 是主機直譯器（量測的 in_install 為 False）；
+        # argv[0] 是起點安裝目錄內的啟動檔才算在安裝目錄內（daemon_identity.launcher_in_install）。
+        in_install = record.get("in_install") is True or daemon_identity.launcher_in_install(record, install)
+        if not in_install or record.get("error") is not None:
             if "deployed daemon outside install" not in violations:
                 violations.append("deployed daemon outside install")
     return violations

@@ -19,6 +19,7 @@ usage() {
 
 只有在擁有者確認建立該 RC tag 與 GitHub prerelease 後才可執行。
 本工具只封裝 gate 已驗證的 Linux／Windows 候選 bundle，不會建置或修改執行檔；輸出目錄不得已存在。
+Linux bundle 同時封裝成 .tar.gz 與 .tar.xz（v053 E3；同一個 tar 串流，逐檔相同，兩者都列進 SHA256SUMS）。
 符號目錄是 mkbundle（--symbols-out／-SymbolsOut）與同一次建置一起產生的除錯資訊，另封裝成
 serialwrap-<版本>-linux-x86_64-debug.tar.gz 與 serialwrap-<版本>-windows-x86_64-debug.zip；與 bundle 不配對即拒絕。
 gate_shared.sh 的 Linux 候選符號在 target/s2-par/gpz/gate-shared/<run-id>/candidate-bundle-debug（不在共用證據目錄內），
@@ -167,6 +168,7 @@ gh release create "$TAG" "${GH_ARGS[@]}" \
   --verify-tag --prerelease --title "$TAG" \
   --notes-file "$NOTES" \
   "$OUT/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
+  "$OUT/serialwrap-${VERSION}-linux-x86_64.tar.xz" \
   "$OUT/serialwrap-${VERSION}-windows-x86_64.zip" \
   "$OUT/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" \
   "$OUT/serialwrap-${VERSION}-windows-x86_64-debug.zip" \

@@ -631,6 +631,58 @@ def test_posix_process_images_reports_exe_and_script(tmp_path: Path):
     assert probe.process_images(child.pid) is None
 
 
+def test_v053_process_images_reports_launcher_not_host_interpreter(tmp_path: Path):
+    """v053 P3：以啟動檔啟動的 daemon，/proc/<pid>/exe 是主機 /usr/bin/python3.12；實測映像改報 argv[0] 的啟動檔，
+    主機直譯器不進比對集合，主機上其他 python3.12 行程因此不會被當成本安裝殘留的 daemon。"""
+    host = "/usr/bin/python3.12"
+    if not os.access(host, os.X_OK):
+        pytest.skip(f"cap_missing:python3.12：主機沒有 {host}（證據不足，非 PASS）")
+    launcher_src = Path(__file__).resolve().parents[1] / "scripts" / "rust" / "bundle-python3-launcher"
+    runtime = tmp_path / "bundle" / "py" / "bin" / "python3"
+    runtime.parent.mkdir(parents=True)
+    shutil.copy2(launcher_src, runtime)
+    script = runtime.parent.parent / "serialwrapd.py"
+    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    daemon = subprocess.Popen([str(runtime), "-I", "-B", str(script)])
+    other = subprocess.Popen([host, "-I", "-B", "-c", "import time; time.sleep(30)"])
+    probe = _rc().PosixProbe()
+    try:
+        assert _wait_until(lambda: os.path.realpath(f"/proc/{daemon.pid}/exe") == os.path.realpath(host))
+        assert _wait_until(lambda: os.path.realpath(f"/proc/{other.pid}/exe") == os.path.realpath(host))
+        images = probe.process_images(daemon.pid)
+        assert images is not None
+        assert os.path.realpath(runtime) in images and os.path.realpath(script) in images
+        assert os.path.realpath(host) not in images
+        _proc_view(probe, tmp_path, (daemon.pid, other.pid))
+        scan = probe.scan_by_exe(images, not_before=None)
+        assert scan is not None and scan.pids == (daemon.pid,)
+    finally:
+        for child in (daemon, other):
+            child.kill()
+            child.wait()
+
+
+def test_v053_process_images_keeps_exe_when_argv0_is_not_the_launcher(tmp_path: Path):
+    """v053 P3：argv[0] 不是啟動檔（例如另一份 bash 腳本 exec -a 主機直譯器）時判不了，維持回報 exe，不改報 argv[0]。"""
+    host = "/usr/bin/python3.12"
+    if not os.access(host, os.X_OK):
+        pytest.skip(f"cap_missing:python3.12：主機沒有 {host}（證據不足，非 PASS）")
+    fake = tmp_path / "bundle" / "py" / "bin" / "python3"
+    fake.parent.mkdir(parents=True)
+    fake.write_text('#!/bin/bash -p\n# 不是 serialwrap 啟動檔\nexec -a "$0" /usr/bin/python3.12 "$@"\n', encoding="utf-8")
+    fake.chmod(0o755)
+    child = subprocess.Popen([str(fake), "-I", "-B", "-c", "import time; time.sleep(30)"])
+    probe = _rc().PosixProbe()
+    try:
+        assert _wait_until(lambda: os.path.realpath(f"/proc/{child.pid}/exe") == os.path.realpath(host))
+        images = probe.process_images(child.pid)
+        assert images is not None
+        assert os.path.realpath(host) in images and os.path.realpath(fake) not in images
+    finally:
+        child.kill()
+        child.wait()
+
+
 def test_posix_pids_by_exe_detects_deleted_exe(tmp_path: Path):
     """執行中的 binary 被刪除時 exe 帶 " (deleted)" 尾綴，仍必須比對得到（否則會誤判已釋放）。"""
     sleep_bin = shutil.which("sleep")

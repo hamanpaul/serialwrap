@@ -387,6 +387,8 @@ def test_sigterm_during_old_bundle_build_leaves_checkout_version_unchanged(tmp_p
                     return "source-head\n"
                 if command == ["git", "rev-parse", "source-head:contracts"]:
                     return "contract-tree\n"
+                if command == ["git", "log", "-1", "--format=%ct", "source-head"]:
+                    return "1700000000\n"
                 if command[:3] == ["git", "status", "--porcelain"]:
                     return ""
                 if command[:2] == ["git", "archive"]:

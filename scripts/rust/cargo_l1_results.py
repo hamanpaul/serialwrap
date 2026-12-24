@@ -224,7 +224,8 @@ def _toolchain() -> dict[str, Any]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"rustc_vv": None, "rustc_vv_sha256": None, "error": type(exc).__name__}
     if proc.returncode != 0 or not proc.stdout.strip():
-        return {"rustc_vv": None, "rustc_vv_sha256": None, "error": f"rustc -vV rc={proc.returncode}"}
+        detail = " ".join((proc.stderr or "").split())[-300:]
+        return {"rustc_vv": None, "rustc_vv_sha256": None, "error": f"rustc -vV rc={proc.returncode}：{detail or '沒有 stderr'}"}
     return {"rustc_vv": proc.stdout, "rustc_vv_sha256": _sha256_text(proc.stdout), "error": None}
 
 

@@ -1306,6 +1306,23 @@ entries:
     - cargo:sw-daemon::i419_rpc::i419_queued_interactive_opens_lease_after_existing_lease_closed
     - cargo:sw-daemon::i419_rpc::i419_refused_interactive_keeps_background_capture
     owner_phase: P6
+  bc:BC-40:
+    nodeids:
+    - cargo:sw-core::i384_rebound_convergence::i384_close_blocked_alone_never_parks_attaching
+    - cargo:sw-core::i384_rebound_convergence::i384_close_blocked_retarget_matrix_converges
+    - cargo:sw-core::i384_rebound_convergence::i384_counterexamples_converge
+    - cargo:sw-core::i384_rebound_convergence::i384_inflight_open_guard_matches_052
+    - cargo:sw-core::i384_rebound_convergence::i384_stalled_without_inflight_operations_converge
+    owner_phase: P7
+  bc:BC-41:
+    nodeids:
+    - cargo:sw-core::i353_recover_reprobe::i353_ready_recover_in_flight_suppresses_auto_reprobe_then_resumes
+    owner_phase: P7
+  bc:BC-42:
+    nodeids:
+    - cargo:sw-core::self_test_deadline_recheck::self_test_reply_in_window_when_deadline_hits_is_judged_pass
+    - cargo:sw-core::self_test_deadline_recheck::self_test_without_reply_still_times_out
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -3959,6 +3976,9 @@ l1_only_approvals:
   "bc:BC-32": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-32 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-33": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-33 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-35": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-35 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-40": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-40 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

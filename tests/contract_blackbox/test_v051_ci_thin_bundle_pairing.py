@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tarfile
 
@@ -91,6 +92,8 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
             return "clean-commit\n"
         elif command == ["git", "rev-parse", "clean-commit:contracts"]:
             return "contract-tree\n"
+        elif command == ["git", "log", "-1", "--format=%ct", "clean-commit"]:
+            return "1700000000\n"
         elif command[:2] == ["git", "archive"]:
             archive_path = Path(next(value.split("=", 1)[1] for value in command if value.startswith("--output=")))
             with tarfile.open(archive_path, "w") as archive:
@@ -107,6 +110,17 @@ def test_prepare_pair_uses_version_override_without_creating_worktree(tmp_path, 
             assert (source / "VERSION").read_bytes() == b"0.5.1\n"
             shim_path = Path(env["PATH"].split(os.pathsep)[0]) / "git"
             assert shim_path.is_file() and os.access(shim_path, os.X_OK)
+            if os.name == "posix":  # 替身 git 必須答得出 mkbundle.sh 對來源的每一個查詢，新增查詢時這裡先紅
+                answers = {"rev-parse HEAD": "clean-commit", "rev-parse HEAD:contracts": "contract-tree",
+                           "log -1 --format=%ct HEAD": "1700000000"}
+                mkbundle = (Path(__file__).resolve().parents[2] / "scripts" / "rust" / "mkbundle.sh").read_text(encoding="utf-8")
+                queries = {" ".join(q.split()) for q in re.findall(r'git -C "\$REPO_ROOT" ([^)|&;\n]+?)(?: 2>[^)\n]*)?\)', mkbundle)}
+                queries.discard("status --porcelain --untracked-files=all")  # 只有 --release-bundle 會查；舊版以 --dev 建
+                assert queries == set(answers), queries
+                for query in queries:
+                    asked = subprocess.run([str(shim_path), "-C", str(isolated_source), *query.split()],
+                                           capture_output=True, text=True, check=False)
+                    assert (asked.returncode, asked.stdout.strip()) == (0, answers[query]), (query, asked.stderr)
             if fail_old_build:
                 raise RuntimeError("fixture old build failed")
         elif "--out" in command:

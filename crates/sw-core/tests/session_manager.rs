@@ -724,7 +724,8 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                 retarget.join().expect("pre-take 改指執行緒");
                 (state, opens, events)
             });
-            m.wait_state("COM0", "RECOVERING");
+            // issue 384：CloseBlocked 與改指事件不論先後，actor 都收斂到契約狀態 DETACHED＋DEVICE_REBOUND_REQUIRED。
+            m.wait_state("COM0", "DETACHED");
             assert!(
                 m.mgr
                     .wait_attach_idle_for_test(BY_ID, Duration::from_secs(5)),
@@ -748,8 +749,8 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             );
             assert_eq!(
                 settled_state.as_deref(),
-                Some("RECOVERING"),
-                "pre-take actor barrier 後仍精確維持原收尾判準 RECOVERING：{events_before_actor_barrier:?}"
+                Some("DETACHED"),
+                "pre-take actor barrier 後收斂到契約狀態 DETACHED：{events_before_actor_barrier:?}"
             );
             assert_eq!(
                 settled_opens,
@@ -828,12 +829,16 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             "舊路徑必須以 close receipt 確認關閉：{terminal:?}"
         );
         assert_eq!(old_device.close_count(), 1, "舊路徑只關閉一次");
-        let expected_state = if before_take {
-            "RECOVERING"
-        } else {
-            "DETACHED"
-        };
+        // issue 384：兩個窗口都收斂到契約狀態（`contracts/session_last_errors.yaml` 的 DEVICE_REBOUND_REQUIRED）。
+        let expected_state = "DETACHED";
         m.wait_state("COM0", expected_state);
+        assert_eq!(
+            s_of(&m.session("COM0"), "last_error").as_deref(),
+            Some("DEVICE_REBOUND_REQUIRED"),
+            "{} 窗口的取消收斂 last_error：{:?}",
+            if before_take { "pre-take" } else { "post-take" },
+            m.events()
+        );
         let state = m.state_of("COM0");
         let new_open_attempts = m.serial.open_attempts(NEW_REAL);
         eprintln!(

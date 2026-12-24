@@ -8446,7 +8446,21 @@ impl RxShared {
         clock: &dyn Clock,
     ) -> WaitMatchOutcome {
         self.wait_for_regex_end_after_from_shutdown_cancellable_inner(
-            re, from, None, timeout, clock,
+            re, from, None, timeout, clock, false,
+        )
+    }
+
+    /// self-test 用（BC-42）：同 [`Self::wait_for_regex_end_from_shutdown_cancellable`]，但等待途中期限到時，先以目前視窗
+    /// 內容補判一次再回報逾時（回應已在期限前進視窗、判斷執行緒還沒看到的情形判命中）。開始時期限已過者照舊立即逾時。
+    pub fn wait_for_regex_end_from_shutdown_cancellable_final_check(
+        &self,
+        re: &PyRegex,
+        from: u64,
+        timeout: Duration,
+        clock: &dyn Clock,
+    ) -> WaitMatchOutcome {
+        self.wait_for_regex_end_after_from_shutdown_cancellable_inner(
+            re, from, None, timeout, clock, true,
         )
     }
 
@@ -8466,9 +8480,32 @@ impl RxShared {
             Some(after_end),
             timeout,
             clock,
+            false,
         )
     }
 
+    /// self-test 用（BC-42）：同 [`Self::wait_for_regex_end_after_from_shutdown_cancellable`]，期限到時先補判一次（見
+    /// [`Self::wait_for_regex_end_from_shutdown_cancellable_final_check`]）。
+    pub fn wait_for_regex_end_after_from_shutdown_cancellable_final_check(
+        &self,
+        re: &PyRegex,
+        from: u64,
+        after_end: u64,
+        timeout: Duration,
+        clock: &dyn Clock,
+    ) -> WaitMatchOutcome {
+        self.wait_for_regex_end_after_from_shutdown_cancellable_inner(
+            re,
+            from,
+            Some(after_end),
+            timeout,
+            clock,
+            true,
+        )
+    }
+
+    /// `final_check`：等待途中期限到時，先以目前視窗內容補判一次（shutdown 取消仍優先），沒有命中才回逾時；開始時期限
+    /// 已過者不補判（timeout 0 或負值照舊立即逾時）。
     fn wait_for_regex_end_after_from_shutdown_cancellable_inner(
         &self,
         re: &PyRegex,
@@ -8476,6 +8513,7 @@ impl RxShared {
         after_end: Option<u64>,
         timeout: Duration,
         clock: &dyn Clock,
+        final_check: bool,
     ) -> WaitMatchOutcome {
         #[cfg(feature = "test-fakes")]
         self.regex_wait_starts.fetch_add(1, Ordering::AcqRel);
@@ -8497,7 +8535,9 @@ impl RxShared {
             if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
                 return WaitMatchOutcome::Cancelled;
             }
-            if clock.mono_ns() >= deadline {
+            // BC-42：補判模式下，期限到時這一輪的快照就是最後一次判定。
+            let last_pass = clock.mono_ns() >= deadline;
+            if last_pass && !final_check {
                 return WaitMatchOutcome::TimedOut;
             }
             let (snapshot, trimmed, revision) = {
@@ -8511,7 +8551,7 @@ impl RxShared {
             if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
                 return WaitMatchOutcome::Cancelled;
             }
-            if clock.mono_ns() >= deadline {
+            if !final_check && clock.mono_ns() >= deadline {
                 return WaitMatchOutcome::TimedOut;
             }
             let base = from.max(trimmed);
@@ -8555,7 +8595,7 @@ impl RxShared {
             if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
                 return WaitMatchOutcome::Cancelled;
             }
-            if clock.mono_ns() >= deadline {
+            if last_pass || (!final_check && clock.mono_ns() >= deadline) {
                 return WaitMatchOutcome::TimedOut;
             }
             while wake_rx.try_recv().is_ok() {}

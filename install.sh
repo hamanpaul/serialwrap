@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # serialwrap 安裝程式（OD-50）：安裝 Rust bundle 並執行 `<bundle>/bin/serialwrap setup`。
 # 預設從 GitHub release 下載 bundle tarball 與 SHA256SUMS 並驗證；`--bundle` 供離線／開發安裝。
+# 0.5.3 起 release 同時提供 .tar.xz 與 .tar.gz（內容逐檔相同）：主機有 xz 且 SHA256SUMS 列了 xz 才取 xz，否則取 gzip。
 # 安裝前檢查系統需求（x86_64、glibc ≥ 2.39、/usr/bin/python3.12），不符時 rc=2 且不改動任何東西。
 set -euo pipefail
 
@@ -12,7 +13,7 @@ usage() {
   cat <<'EOF'
 用法（Usage）：
   install.sh [--version X.Y.Z] [--] [setup 參數...]
-  install.sh --bundle <目錄或 .tar.gz> [--] [setup 參數...]
+  install.sh --bundle <目錄、.tar.xz 或 .tar.gz> [--] [setup 參數...]
   install.sh -h | --help
 
 安裝 serialwrap Rust bundle，然後執行 `<bundle>/bin/serialwrap setup [setup 參數...]`，
@@ -20,16 +21,17 @@ usage() {
 
 選項（Options）：
   --version X.Y.Z   安裝指定 release 版本；未指定時取最新 release（解析 releases/latest 的 redirect）。
-  --bundle <路徑>   離線／開發安裝：<路徑> 為已解開的 bundle 目錄或 bundle .tar.gz，不下載。
+  --bundle <路徑>   離線／開發安裝：<路徑> 為已解開的 bundle 目錄、bundle .tar.xz 或 .tar.gz，不下載。
                     開發者可先建 bundle：
                       scripts/rust/mkbundle.sh --release-bundle --profile release --out <dir>
   --                之後的參數原樣轉交給 `serialwrap setup`（未知參數亦會轉交，例如 --user、--on-demand）。
   -h, --help        顯示本說明。
 
 下載（Download）：
-  從 https://github.com/hamanpaul/serialwrap/releases 下載
-  serialwrap-<版本>-linux-x86_64.tar.gz 與 SHA256SUMS（curl；沒有 curl 時用 wget），
-  以 SHA256SUMS 中該 tarball 的列驗證，不符立即失敗、不執行 setup。
+  從 https://github.com/hamanpaul/serialwrap/releases 先下載 SHA256SUMS，再下載
+  serialwrap-<版本>-linux-x86_64.tar.xz（主機有 xz 且 SHA256SUMS 列了它時；體積較小）
+  或 serialwrap-<版本>-linux-x86_64.tar.gz（其他情況，含 0.5.2 以前只有 gzip 的 release）
+  （curl；沒有 curl 時用 wget），以 SHA256SUMS 中該檔的列驗證；不符立即失敗、不改抓另一種格式、不執行 setup。
   基底 URL 可由環境變數 SERIALWRAP_RELEASE_BASE_URL 覆寫。
 
 系統需求（Requirements，安裝前檢查，不符時 exit 2 且不改動任何東西）：
@@ -194,12 +196,19 @@ locate_bundle() {
   return 1
 }
 
-# extract_tarball TARBALL：解到暫存目錄並設定 BUNDLE_ROOT
+have_xz() { command -v xz >/dev/null 2>&1; }
+
+# extract_tarball TARBALL：解到暫存目錄並設定 BUNDLE_ROOT（.tar.xz 用 xz，其餘視為 gzip）
 extract_tarball() {
+  local flag=-z
+  if [[ "$1" == *.tar.xz || "$1" == *.txz ]]; then
+    have_xz || die 2 "解開 .tar.xz 需要 xz（xz not found）：請安裝 xz-utils，或改用同版的 .tar.gz：$1"
+    flag=-J
+  fi
   make_work
   local dest="$WORK/bundle"
   mkdir -p "$dest"
-  tar -xzf "$1" -C "$dest" --no-same-owner || die 1 "解開 bundle 失敗（extract failed）：$1"
+  tar -x "$flag" -f "$1" -C "$dest" --no-same-owner || die 1 "解開 bundle 失敗（extract failed）：$1"
   if ! BUNDLE_ROOT="$(locate_bundle "$dest")"; then
     if compgen -G "$dest/bin/serialwrap" >/dev/null || compgen -G "$dest/*/bin/serialwrap" >/dev/null; then
       die 2 "暫存目錄無法執行 bin/serialwrap（noexec?）：${WORK}；請以 TMPDIR=<可執行的目錄> 重新執行"
@@ -230,14 +239,19 @@ download_bundle() {
       || die 1 "無法解析最新 release 版本（cannot resolve latest release）：${base}/latest；可改用 --version X.Y.Z"
     log "最新 release（latest）：${VERSION}"
   fi
-  local name="serialwrap-${VERSION}-linux-x86_64.tar.gz"
+  local stem="serialwrap-${VERSION}-linux-x86_64"
   local url="${base}/download/v${VERSION}"
   make_work
+  # 先取 SHA256SUMS：它決定 release 有沒有 xz，也是之後驗證的依據。
+  fetch "${url}/SHA256SUMS" "$WORK/SHA256SUMS" \
+    || die 1 "下載 SHA256SUMS 失敗（download failed）：${url}/SHA256SUMS；未驗證不安裝（Linux bundle 自 0.4.0 起提供）"
+  local name="${stem}.tar.gz"
+  if have_xz && awk -v n="${stem}.tar.xz" '{ f = $2; sub(/^\*/, "", f) } f == n && NF == 2 { found = 1 } END { exit !found }' "$WORK/SHA256SUMS"; then
+    name="${stem}.tar.xz"
+  fi
   log "下載（download）：${url}/${name}"
   fetch "${url}/${name}" "$WORK/$name" \
     || die 1 "下載 bundle 失敗（download failed）：${url}/${name}（Linux bundle 自 0.4.0 起提供）"
-  fetch "${url}/SHA256SUMS" "$WORK/SHA256SUMS" \
-    || die 1 "下載 SHA256SUMS 失敗（download failed）：${url}/SHA256SUMS；未驗證不安裝"
   verify_sha256 "$WORK/$name" "$WORK/SHA256SUMS" "$name"
   extract_tarball "$WORK/$name"
 }
