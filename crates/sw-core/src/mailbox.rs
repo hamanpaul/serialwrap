@@ -57,6 +57,12 @@ pub enum ControlEvent {
         by_id: String,
         real_path: String,
     },
+    /// 手動接上之前告知裝置在線（BC-34：等待名稱穩定期間 actor 尚未收到 `DeviceAttached`）：只記錄裝置事實、不開埠，
+    /// 開埠由隨後的請求自行發起，回應與裝置早已在線時相同。
+    DevicePresent {
+        by_id: String,
+        real_path: String,
+    },
     /// 送達義務的重試通知；套用時重驗目前路徑與綁定世代。T14：Open 處理、Pending 延後、Permanent 丟棄。
     DeviceAttachedRetry {
         by_id: String,

@@ -1563,7 +1563,7 @@ impl SessionCore {
     }
 
     /// 已受理操作的收尾不得因永久凍結而失聯。Mailbox 全量分類（Python 對照位置見本項回報）：
-    /// (a) 抑制會開啟或推進新工作：Control::{Request, DeviceAttached, DeviceMissing, Tick, ConsoleConnected,
+    /// (a) 抑制會開啟或推進新工作：Control::{Request, DeviceAttached, DevicePresent, DeviceMissing, Tick, ConsoleConnected,
     ///     ConsoleScan}、Data::ConsoleInputBytes。Request 仍分派，但只能回唯讀資料或 admission 拒絕；不啟動新副作用。
     ///     Python 凍結 readiness／attach／lease／human TX：session_manager.py:1127-1137, 2488-2504, 2572-2579。
     /// (b) 保留已受理操作的完成、逾時與收尾：Control::{Shutdown, ShutdownFlushWaiters, DeviceDetached, EvictCapture,
@@ -1644,6 +1644,12 @@ impl SessionCore {
                     effects
                         .0
                         .extend(self.device_attached(&by_id, &real_path, false, now));
+                }
+            }
+            MailboxItem::Control(ControlEvent::DevicePresent { by_id, real_path }) => {
+                if self.device_delivery_current(&by_id, &real_path, self.binding_generation) {
+                    self.device_present = true;
+                    self.known_real_path = Some(real_path);
                 }
             }
             MailboxItem::Control(ControlEvent::DeviceAttachedRetry {
