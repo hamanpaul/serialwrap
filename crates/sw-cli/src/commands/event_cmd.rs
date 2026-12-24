@@ -238,6 +238,15 @@ pub fn dispatch_event(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
         cli_fingerprint.as_deref(),
     );
     let _ = mirror_err(&mut ctx.io, &resp, Some(&context));
+    if trace_enabled(&level) && !resp.get_truthy("ok") {
+        crate::commands::rpc_cmds::emit_connect_failure(
+            ctx,
+            &resolved.endpoint,
+            resolved.source,
+            &resp,
+            &outcome.meta,
+        );
+    }
     if resp.get_truthy("ok") {
         0
     } else {

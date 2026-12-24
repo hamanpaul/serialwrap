@@ -606,6 +606,9 @@ pub fn try_spawn_actor_with_reaper(
             let mut next_tick = clock.mono_ns().saturating_add(1_000_000_000);
             let mut panic_type: Option<&'static str> = None;
             let mut panic_count = 0u8;
+            // issue 171（L7）：等級只在 actor 啟動時讀一次，RX／Tick 等每筆事件不再讀。啟用時保存上次已記錄的視圖。
+            let mut log_last = crate::daemon_log::enabled(crate::daemon_log::Level::Info)
+                .then(|| core.log_view(clock.mono_ns()));
 
             // 啟動效果在進入 loop 前執行
             for effect in startup_effects {
@@ -643,6 +646,7 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     ) {
                         break;
                     }
@@ -671,6 +675,7 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     ) {
                         break;
                     }
@@ -702,6 +707,7 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     ) {
                         break;
                     }
@@ -804,6 +810,7 @@ pub fn try_spawn_actor_with_reaper(
                     &mut panic_type,
                     &mut panic_count,
                     &mut immediate_feedback,
+                    &mut log_last,
                 );
                 #[cfg(feature = "test-fakes")]
                 if is_op_finished {
@@ -844,6 +851,7 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     );
                 }
             }
@@ -888,6 +896,7 @@ fn dispatch(
     panic_type: &mut Option<&'static str>,
     panic_count: &mut u8,
     feedback: &mut std::collections::VecDeque<ControlEvent>,
+    log_last: &mut Option<crate::daemon_log::SessionLogView>,
 ) -> bool {
     #[cfg(feature = "test-fakes")]
     let data_barrier_reply = match &item {
@@ -962,6 +971,11 @@ fn dispatch(
         MailboxItem::Data(_) => (None, "Data"),
     };
 
+    // issue 171（L4）：INFO 啟用時先比對上次已記錄的視圖（抓到兩次事件之間自然到期的閘門），分派後再比對一次；
+    // 未啟用不取視圖。
+    if let Some(last) = log_last {
+        core.log_view_changes(last, event_name, now);
+    }
     let dispatch_gate = exec.dispatch_gate();
     let dispatch_guard = dispatch_gate.map(|gate| gate.enter_actor_dispatch());
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -1089,6 +1103,9 @@ fn dispatch(
                 *panic_type = None;
             }
         }
+    }
+    if let Some(last) = log_last {
+        core.log_view_changes(last, event_name, now);
     }
     // 守衛的登記只取自已完成的狀態轉移輸出；`dispatch_guard` 仍佔住這一步，
     // 逾時判定因此觀察不到 dispatch 做到一半的狀態。

@@ -280,6 +280,13 @@ serialwrap device attach --selector COM0
   或帶 `--endpoint tcp://127.0.0.1:<port>`。
 - config.yaml 若殘留 WSL 的 unix `socket_path`，CLI 會自動改連 tcp 並在
   stderr 提示（唯讀不改寫；daemon start 會把正確 endpoint 寫回 config）。
+- daemon 背景啟動時 stderr 會被丟棄：記錄改看
+  `%USERPROFILE%\.local\state\serialwrap\serialwrapd.log`（`SERIALWRAP_STATE_DIR`
+  下的 `serialwrapd.log`；超過 4 MiB 改名為 `.log.1`、只留一代）。要看 session 狀態轉移，
+  以 `serialwrap -v daemon start`（INFO）或 `-vv`（DEBUG）啟動，或設定
+  `SERIALWRAP_LOG_LEVEL`（其他命令的 `-v` 觸發的自動啟動與 `daemon restart` 不帶等級）。記錄不含帳密、命令內容與 UART 資料。
+- 連線失敗時加 `-v`：錯誤行之後多一行 `serialwrap: 連線失敗 endpoint=127.0.0.1:<port> ...`，
+  顯示實際連的 endpoint、來源與 errno。
 
 ### 怎麼判斷板子沒反應（BC-43）
 

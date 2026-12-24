@@ -1190,7 +1190,10 @@ impl Deliverer {
         let effective_open = total_elapsed.saturating_sub(frozen_elapsed);
 
         if effective_open >= Duration::from_secs(30) {
-            eprintln!("[serialwrap:WARNING] 送達義務超逾 30s 總時限，丟棄：sid={}, by_id={}", sid, ob.event.by_id);
+            crate::daemon_log::line(
+                crate::daemon_log::Level::Warning,
+                &format!("[serialwrap:WARNING] 送達義務超逾 30s 總時限，丟棄：sid={}, by_id={}", sid, ob.event.by_id),
+            );
             self.obligations.remove(sid);
             return DeliveryStepResult::TimedOut;
         }

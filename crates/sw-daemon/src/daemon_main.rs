@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sw_core::arbiter::CommandRegistry;
+use sw_core::daemon_log::{self, Code, FileSink, Level, LevelSetting, Q};
+use sw_core::dlog;
 use sw_core::event_engine::{EngineDeps, EventEngine};
 use sw_core::flash_endpoint::{EndpointShutdown, FlashCoordinator, FlashEndpoint, ENDPOINT_GRACE};
 use sw_core::mcu_patterns::McuPatternRegistry;
@@ -32,7 +34,7 @@ use sw_core::wal::{WalConfig, WalWriter};
 use sw_core::wal::WalAppendReq;
 #[cfg(feature = "test-fakes")]
 use sw_pal::traits::FsRead;
-use sw_pal::traits::{EndpointSpec, FsOps, InstanceLockError, IoWaker, ListenOptions, PalError, PalResult, SysEnv};
+use sw_pal::traits::{EndpointSpec, FsOps, InstanceLockError, InstanceLockGuard, IoWaker, ListenOptions, PalError, PalResult, SysEnv};
 use sw_pal::{
     BackendKind, Capabilities, ConsoleKind, DeviceBackendKind, DeviceSelection, DeviceWatcher,
     PalPathFlavor, Platform, SkillPlatform,
@@ -804,12 +806,61 @@ fn load_config_for_allowlist(path: &str, fs: &dyn FsOps) -> (RuntimeConfig, Opti
     }
 }
 
+/// 會轉述環境變數值或設定檔內容的錯誤（issue 171）：stderr 寫 `text`，記錄檔只寫 `file_text`（L6）。
+struct RedactedError {
+    text: String,
+    file_text: String,
+}
+
+impl From<String> for RedactedError {
+    /// 內容只含路徑、錯誤碼等允許記錄的欄位時，兩邊相同。
+    fn from(text: String) -> Self {
+        RedactedError {
+            file_text: text.clone(),
+            text,
+        }
+    }
+}
+
+impl From<ConfigError> for RedactedError {
+    /// YAML 錯誤訊息會轉述出錯的 tag、anchor 或純量；記錄檔只留類別與位置。
+    fn from(e: ConfigError) -> Self {
+        let text = e.to_string();
+        let file_text = match &e {
+            ConfigError::Yaml(y) => match y.position {
+                Some((line, column)) => format!("YamlError（line {line}, column {column}）"),
+                None => "YamlError".to_string(),
+            },
+            _ => text.clone(),
+        };
+        RedactedError { text, file_text }
+    }
+}
+
+/// 啟動失敗的單行 ERROR（stderr 為 `msg` 加換行）；行程隨後結束。
+fn startup_error(msg: &str) {
+    startup_error_redacted(msg, msg);
+}
+
+/// 同 [`startup_error`]，記錄檔改寫 `file_msg`。
+fn startup_error_redacted(msg: &str, file_msg: &str) {
+    daemon_log::fatal(&format!("{msg}\n"), file_msg);
+}
+
+/// 後端環境變數錯誤：stderr 帶原值（既有輸出），記錄檔只留變數名稱與類別。
+fn backend_env_error(e: &RedactedError) {
+    startup_error_redacted(
+        &format!("{PROG}: {}", e.text),
+        &format!("{PROG}: {}", e.file_text),
+    );
+}
+
 /// `SERIALWRAP_{RPC,LOCK,DEVICE}_BACKEND` 合法性檢查（02 §2.1：不 strip、`or "auto"`、`.lower()`）；
 /// 非法值或非本 build 的原生後端 → `Err`（Python 為 ValueError traceback，exit 1；訊息非契約，G5）。
 /// 單一變數的檢查；呼叫點對齊 Python 第一次選擇該後端的位置（審查 F78）：DEVICE 於 `load_profiles`／
 /// `no profiles loaded` 之後（`select_device_backend()`）、LOCK 於取鎖前（`_build_lock`）、RPC 於建 server 前
 /// （`_build_server`，SessionManager 建構之後、任何 attach 之前）。
-fn check_backend_env(env: &dyn SysEnv, caps: &Capabilities, name: &str) -> Result<(), String> {
+fn check_backend_env(env: &dyn SysEnv, caps: &Capabilities, name: &str) -> Result<(), RedactedError> {
     let native_win = caps.native_backend == BackendKind::Win;
     let raw = env.var(name).filter(|v| !v.is_empty()).unwrap_or_else(|| "auto".to_string());
     let mode = raw.to_lowercase();
@@ -817,25 +868,37 @@ fn check_backend_env(env: &dyn SysEnv, caps: &Capabilities, name: &str) -> Resul
         "posix" | "unix" | "termios" => false,
         "win" | "windows" | "win32" => true,
         "auto" => native_win,
-        _ => return Err(format!("unsupported backend: {}", py_repr_str(&mode))),
+        _ => {
+            return Err(RedactedError {
+                text: format!("unsupported backend: {}", py_repr_str(&mode)),
+                file_text: format!("unsupported backend（{name}）"),
+            })
+        }
     };
     if is_win != native_win {
-        return Err(format!("backend {} is not available in this build", py_repr_str(&raw)));
+        return Err(RedactedError {
+            text: format!("backend {} is not available in this build", py_repr_str(&raw)),
+            file_text: format!("backend not available in this build（{name}）"),
+        });
     }
     Ok(())
 }
 
-/// CONFIG／STATE／RUN／WAL／EVENTS／EVENTS_RUNTIME 目錄建立（`ensure_runtime_dirs()`）。
-fn ensure_runtime_dirs(paths: &RuntimePaths, dirs: &DaemonDirs, fs: &dyn FsOps) -> PalResult<()> {
-    for d in [
-        &paths.config_dir,
-        &paths.state_dir,
-        &paths.run_dir,
-        &paths.wal_dir,
-        &dirs.events_dir,
-        &dirs.events_runtime_dir,
+/// CONFIG／STATE／RUN／WAL／EVENTS／EVENTS_RUNTIME 目錄建立（`ensure_runtime_dirs()`）；失敗時附目錄角色名稱。
+fn ensure_runtime_dirs(
+    paths: &RuntimePaths,
+    dirs: &DaemonDirs,
+    fs: &dyn FsOps,
+) -> Result<(), (&'static str, PalError)> {
+    for (role, d) in [
+        ("CONFIG_DIR", &paths.config_dir),
+        ("STATE_DIR", &paths.state_dir),
+        ("RUN_DIR", &paths.run_dir),
+        ("WAL_DIR", &paths.wal_dir),
+        ("EVENTS_DIR", &dirs.events_dir),
+        ("EVENTS_RUNTIME_DIR", &dirs.events_runtime_dir),
     ] {
-        fs.mkdirs(Path::new(d))?;
+        fs.mkdirs(Path::new(d)).map_err(|e| (role, e))?;
     }
     Ok(())
 }
@@ -995,6 +1058,7 @@ impl Stage0Hooks {
             "SERIALWRAP_TEST_KILL_AFTER_SAVE=1：state 已落盤，於回應前以 os._exit(137) 模擬程序被殺（隔離實例）"
                 .to_string(),
         );
+        let _ = daemon_log::flush(LOG_FLUSH);
         std::process::exit(137);
     }
 
@@ -1099,6 +1163,8 @@ struct Hooks {
     rpc_call: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// `SessionManager` 建立後呼叫一次（test-fakes `DaemonHooks::on_manager`）。
     on_manager: Option<Box<dyn Fn(Arc<SessionManager>) + Send + Sync>>,
+    /// issue 171：是否套用 `SERIALWRAP_LOG_LEVEL` 並安裝記錄檔（只有產品 `run()` 為 true；in-process 測試不改全域記錄器）。
+    install_log: bool,
 }
 
 /// `Hooks::rpc_call` 的分派包裝：先呼叫掛鉤再交給實際 handler（產品 build 不建立）。
@@ -1153,9 +1219,83 @@ impl Drop for FlashGuard {
     }
 }
 
+/// 結束前等記錄檔寫完的上限（issue 171）：磁碟停住時不拖住停止。
+const LOG_FLUSH: Duration = Duration::from_secs(2);
+
+/// 持有實例鎖（issue 171）：釋放前先停止輪替並等寫檔執行緒處理完已送出的記錄——釋放後另一個 daemon 可能
+/// 立刻寫同一個記錄檔，本行程不得再改名。panic unwind 直接 drop 時同樣先停止輪替。
+struct InstanceLockHold {
+    guard: Option<Box<dyn InstanceLockGuard>>,
+    log_sink: Option<Arc<FileSink>>,
+}
+
+impl InstanceLockHold {
+    fn release(mut self) {
+        self.stop_rotation();
+        if let Some(guard) = self.guard.take() {
+            guard.release();
+        }
+    }
+
+    fn stop_rotation(&self) {
+        if let Some(sink) = &self.log_sink {
+            sink.forbid_rotation();
+            let _ = sink.flush(LOG_FLUSH);
+        }
+    }
+}
+
+impl Drop for InstanceLockHold {
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            self.stop_rotation();
+        }
+    }
+}
+
 /// 產品入口：解析 argv、組裝 daemon、回傳 exit code（0／1／2／3）。未攔截 panic → 1（arch §6.1）。
 pub fn run(argv: Vec<String>, platform: Platform) -> i32 {
-    run_guarded(argv, platform, Hooks::default())
+    let hooks = Hooks {
+        install_log: true,
+        ..Hooks::default()
+    };
+    let rc = run_guarded(argv, platform, hooks);
+    // 呼叫端隨即結束行程：先等記錄檔寫完。
+    let _ = daemon_log::flush(LOG_FLUSH);
+    rc
+}
+
+/// issue 171（L2／L3）：套用記錄等級、安裝 `<STATE_DIR>/serialwrapd.log` 並把 sw-pal 的警告行接到記錄器。
+/// 安裝前已寫到 stderr 的警告補寫到記錄檔；無效等級記一筆 WARNING（不轉述原值）。
+fn install_daemon_log(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform) -> Arc<FileSink> {
+    let setting = daemon_log::parse_level(env.get(daemon_log::LEVEL_ENV));
+    if let LevelSetting::Valid(level) = setting {
+        daemon_log::set_level(level);
+    }
+    let sink = Arc::new(FileSink::new(
+        daemon_log::log_path(Path::new(&paths.state_dir)),
+        p.fs.clone(),
+        p.clock.clone(),
+    ));
+    daemon_log::install_file_sink(sink.clone());
+    let _ = sw_pal::diag::set_line_sink(pal_warn_line);
+    for early in sw_pal::diag::take_early_lines() {
+        sink.write_record(Level::Warning, &early);
+    }
+    if setting == LevelSetting::Invalid {
+        dlog!(
+            Level::Warning,
+            "log_level_invalid",
+            "env={} fallback=WARNING",
+            daemon_log::LEVEL_ENV
+        );
+    }
+    sink
+}
+
+/// sw-pal 警告行的出口（stderr 內容不變，記錄檔寫 `file_line`）。
+fn pal_warn_line(line: &str, file_line: &str) {
+    daemon_log::line_with_file_text(Level::Warning, line, file_line);
 }
 
 fn run_guarded(argv: Vec<String>, platform: Platform, hooks: Hooks) -> i32 {
@@ -1189,7 +1329,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         env.get("SERIALWRAP_SERIAL_BACKEND"),
         p.caps.native_backend,
     ) {
-        eprintln!("{warning}");
+        sw_pal::diag::warn_line_with_file_text(
+            &warning,
+            sw_pal::serial::SERIAL_BACKEND_WARNING_FILE_TEXT,
+        );
     }
 
     // SC-19：allowlist 判定必須最先執行——早於 ensure_runtime_dirs、profiles 載入與 lock（daemon.py:230-239，零副作用）（#46）。
@@ -1221,10 +1364,33 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         paths.wal_dir = wal_dir;
     }
 
-    if let Err(e) = ensure_runtime_dirs(&paths, &dirs, &*p.fs) {
-        eprintln!("{}", e.py_message);
+    if let Err((role, e)) = ensure_runtime_dirs(&paths, &dirs, &*p.fs) {
+        // issue 171（L3）：允許清單已通過，盡力把失敗原因留在記錄檔；STATE_DIR 本身建不出來時只寫 stderr。
+        if hooks.install_log && p.fs.mkdirs(Path::new(&paths.state_dir)).is_ok() {
+            let _ = install_daemon_log(&env, &paths, &p);
+        }
+        startup_error_redacted(
+            &e.py_message,
+            &format!("{PROG}: 執行期目錄建立失敗（{role}）：{}", e.py_message),
+        );
         return 1;
     }
+    // issue 171：之後的 stderr 訊息另寫一份到記錄檔（參數與 allowlist 錯誤在此之前結束，只寫 stderr：SC-19 零副作用）。
+    let log_sink = hooks
+        .install_log
+        .then(|| install_daemon_log(&env, &paths, &p));
+    let supervision = match cfg.mode() {
+        Some(YValue::Str(mode)) if !mode.is_empty() => mode.as_str(),
+        _ => "on-demand",
+    };
+    dlog!(
+        Level::Info,
+        "daemon_start",
+        "pid={} version={} supervision={}",
+        std::process::id(),
+        Code(sw_proto::version::version()),
+        Code(supervision)
+    );
     let profile_fs = DaemonProfileFs {
         fs: &*p.fs,
         flavor: flavor_of(&p.caps),
@@ -1234,15 +1400,19 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let mut load = match load_profiles(&args.profile_dir.to_string_lossy(), &profile_fs) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("{e}");
+            let e = RedactedError::from(e);
+            startup_error_redacted(
+                &e.text,
+                &format!("{PROG}: profile 載入失敗：{}", e.file_text),
+            );
             return 1;
         }
     };
     if load.profiles.is_empty() && load.templates.is_empty() {
-        eprint!("{PROG}: no profiles loaded\n");
+        daemon_log::line(Level::Warning, &format!("{PROG}: no profiles loaded"));
     }
-    if let Err(msg) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_DEVICE_BACKEND") {
-        eprintln!("{PROG}: {msg}");
+    if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_DEVICE_BACKEND") {
+        backend_env_error(&e);
         return 1;
     }
     if p.caps.native_device == DeviceBackendKind::Win {
@@ -1251,37 +1421,53 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let ep = match sw_proto::endpoint::parse_endpoint(&args.socket) {
         Ok(e) => to_endpoint_spec(&e),
         Err(e) => {
-            eprintln!("{PROG}: {}", e.0);
+            startup_error_redacted(
+                &format!("{PROG}: {}", e.0),
+                &format!(
+                    "{PROG}: invalid RPC endpoint（--socket 或 SERIALWRAP_ENDPOINT）"
+                ),
+            );
             return 1;
         }
     };
-    if let Err(msg) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_LOCK_BACKEND") {
-        eprintln!("{PROG}: {msg}");
+    if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_LOCK_BACKEND") {
+        backend_env_error(&e);
         return 1;
     }
     let lock = match p.instance_lock.acquire(&args.lock, &ep) {
-        Ok(g) => g,
+        Ok(g) => InstanceLockHold {
+            guard: Some(g),
+            log_sink: log_sink.clone(),
+        },
         Err(InstanceLockError::AlreadyRunning) => {
-            eprint!("{PROG}: DAEMON_ALREADY_RUNNING\n");
+            startup_error(&format!("{PROG}: DAEMON_ALREADY_RUNNING"));
             return 2;
         }
         Err(InstanceLockError::SocketUnavailable) => {
-            eprint!("{PROG}: SOCKET_UNAVAILABLE\n");
+            startup_error(&format!("{PROG}: SOCKET_UNAVAILABLE"));
             return 2;
         }
         Err(InstanceLockError::Io(e)) => {
-            eprintln!("{}", e.py_message);
+            startup_error(&e.py_message);
             return 1;
         }
     };
+    // 取得實例鎖後才允許輪替記錄檔（鎖前另一個 daemon 可能正在寫同一檔）。
+    if let Some(sink) = &log_sink {
+        sink.allow_rotation();
+    }
+    dlog!(Level::Info, "daemon_lock", "lock={}", Q(&args.lock.to_string_lossy()));
 
     // logging：WARNING 一律以 `%(message)s` 寫 stderr（GAP-G-01）。
-    let warn: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|m: String| eprintln!("{m}"));
+    let warn: Arc<dyn Fn(String) + Send + Sync> =
+        Arc::new(|m: String| daemon_log::line(Level::Warning, &m));
     let state_path = PathBuf::from(&paths.state_dir).join("state.json");
-    let loaded = match load_state_with_warn(&state_path, &*p.fs, &|m| eprintln!("{m}")) {
+    let warn_state = |m: &str| daemon_log::line(Level::Warning, m);
+    let loaded = match load_state_with_warn(&state_path, &*p.fs, &warn_state) {
         Ok((s, _backup)) => s,
         Err(e) => {
-            eprint!("{}", e.stderr_text());
+            let text = e.stderr_text();
+            daemon_log::fatal(&text, &text);
             lock.release();
             return e.exit_code();
         }
@@ -1296,7 +1482,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     ));
     #[cfg(feature = "test-fakes")]
     if let Err(reason) = append_t13_staging_wal_record(&*p.env, &*p.fs, &wal, &allow) {
-        eprintln!("{PROG}: T13 staging WAL 記錄失敗：{reason}");
+        startup_error(&format!("{PROG}: T13 staging WAL 記錄失敗：{reason}"));
         let _ = wal.shutdown();
         lock.release();
         return 1;
@@ -1350,7 +1536,8 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     if let Some(msg) = manager.startup_error() {
         // Python `SessionManager.__init__` 的 `_save_state` 拋出未捕捉例外（孤立 surrogate 的 UnicodeEncodeError）：
         // 尚未掃描／attach、state.json 不動、rc 1（審查 47c7b25 #1）。
-        eprint!("{}\n{msg}\n", sw_core::state_store::PY_TRACEBACK_HEAD);
+        let text = format!("{}\n{msg}\n", sw_core::state_store::PY_TRACEBACK_HEAD);
+        daemon_log::fatal(&text, &text);
         manager.begin_shutdown();
         let _ = manager.shutdown(DRAIN_BUDGET);
         let _ = wal.shutdown();
@@ -1360,9 +1547,9 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     // `SessionManager::new` 已完成建構子尾端的啟動存檔（Python `_save_state()`，其內呼叫一次 kill 鉤子(False)）。
     stage0.kill_after_save(false);
     manager.set_persist_observer(stage0);
-    if let Err(msg) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_RPC_BACKEND") {
+    if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_RPC_BACKEND") {
         // Python `_build_server` 於 service 建構後、`service.start()` 前拋出：尚未掃描／attach。
-        eprintln!("{PROG}: {msg}");
+        backend_env_error(&e);
         manager.begin_shutdown();
         let _ = manager.shutdown(DRAIN_BUDGET);
         let _ = wal.shutdown();
@@ -1402,7 +1589,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let engine = match engine {
         Ok(e) => e,
         Err(msg) => {
-            eprintln!("{msg}");
+            startup_error(&msg);
             manager.begin_shutdown();
             let _ = manager.shutdown(DRAIN_BUDGET);
             let _ = wal.shutdown();
@@ -1445,7 +1632,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let flash = match FlashEndpoint::start(&p, Path::new(&paths.ttymcu_path), flash_coord.clone(), ENDPOINT_GRACE) {
         Ok(endpoint) => FlashGuard(FlashState::new(flash_coord.clone(), endpoint)),
         Err(e) => {
-            eprintln!("{PROG}: /dev/ttyMCU 端點啟動失敗（{}）: {}", paths.ttymcu_path, e.py_message);
+            startup_error(&format!(
+                "{PROG}: /dev/ttyMCU 端點啟動失敗（{}）: {}",
+                paths.ttymcu_path, e.py_message
+            ));
             manager.begin_shutdown();
             watcher.stop();
             engine.close_intake();
@@ -1476,10 +1666,11 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let listener = match p.rpc_listen.bind(&ep, &listen_options(&*p.env)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!(
-                "{}",
-                rpc_bind_error_with_windows_hint(&e.py_message, &ep, p.caps.native_backend)
-            );
+            startup_error(&rpc_bind_error_with_windows_hint(
+                &e.py_message,
+                &ep,
+                p.caps.native_backend,
+            ));
             manager.begin_shutdown();
             watcher.stop();
             engine.close_intake();
@@ -1507,11 +1698,13 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     };
     let server = RpcServer::start_with_stop_accept(listener, handler, stop_accept);
     hooks.trace(Stage::Bound);
+    dlog!(Level::Info, "daemon_listening", "endpoint={}", Q(&args.socket));
     write_endpoint(&env, &paths, &p, &args.socket);
     hooks.trace(Stage::EndpointWritten);
 
     // 只等第一次停止要求；之後的 SIGTERM／SIGINT 由 PAL 只記 log（P8 Task 12），`daemon.stop` 已無 listener 可達。
     p.signals.wait_stop(stop_rx);
+    dlog!(Level::Info, "daemon_stopping");
 
     // P8 Task 12 停止序（arch §6.1 的 1～7）：任一步逾時或失敗都不跳過後續步驟，只累積到 `incomplete`。
     let mut incomplete: Vec<String> = Vec::new();
@@ -1558,7 +1751,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         pending: pending.clone(),
     });
     if !pending.is_empty() {
-        eprintln!("serialwrapd: 停止時 RPC handler 未收斂，不再等待：{}", pending.join(","));
+        daemon_log::line(
+            Level::Error,
+            &format!("serialwrapd: 停止時 RPC handler 未收斂，不再等待：{}", pending.join(",")),
+        );
         incomplete.push(format!("rpc handlers did not converge: {}", pending.join(",")));
     }
     // 5 Phase 2 回條（含在途 attach）。
@@ -1589,9 +1785,12 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     });
     if !stalled.is_empty() {
         // Python `service.stop()` 的 ERROR 文字（非優雅停止）。
-        eprintln!(
-            "serialwrapd: 有序關機逾時，未收斂項目={}（非優雅停止，SC-11 不計 PASS）",
-            stalled.join(",")
+        daemon_log::line(
+            Level::Error,
+            &format!(
+                "serialwrapd: 有序關機逾時，未收斂項目={}（非優雅停止，SC-11 不計 PASS）",
+                stalled.join(",")
+            ),
         );
         incomplete.push(format!("drain stalled: {}", stalled.join(",")));
     }
@@ -1614,12 +1813,17 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     drop(flash); // 端點已於步驟 2 取出；guard 只剩 RAII 保底，須先於釋放實例鎖
     lock.release(); // 7
     hooks.trace(Stage::LockReleased);
-    if incomplete.is_empty() {
+    let rc = if incomplete.is_empty() {
         0
     } else {
-        eprint!("{PROG}: shutdown incomplete: {}\n", incomplete.join("; "));
+        daemon_log::line(
+            Level::Error,
+            &format!("{PROG}: shutdown incomplete: {}", incomplete.join("; ")),
+        );
         1
-    }
+    };
+    dlog!(Level::Info, "daemon_stop", "rc={rc}");
+    rc
 }
 
 /// `_write_config_endpoint(endpoint)`：重新讀取 SC-09 讀取目標、更新 `socket_path`、寫入 SC-09 寫入目標
@@ -1628,14 +1832,14 @@ fn write_endpoint(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform, endpoin
     let home = SysEnvHome(&*p.env);
     let read_path = config_read_path(env, paths, p);
     let write_path = config_write_path(env, paths, flavor_of(&p.caps), &home);
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<(), RedactedError> {
         let rp = Path::new(&read_path);
         let mut cfg = if p.fs.exists(rp) {
             let bytes = p.fs.read(rp).map_err(|e| os_error_text(&e, &read_path))?;
             let text = decode_utf8_strict(&bytes).map_err(|e| e.to_string())?;
-            RuntimeConfig::from_text(Some(&text)).map_err(|e| e.to_string())?
+            RuntimeConfig::from_text(Some(&text))?
         } else {
-            RuntimeConfig::from_text(None).map_err(|e| e.to_string())?
+            RuntimeConfig::from_text(None)?
         };
         let flavor = flavor_of(&p.caps);
         // system fallback 複製成 user config 時固化路徑；複製後的相對設定由目前 config 路徑解析。
@@ -1673,10 +1877,16 @@ fn write_endpoint(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform, endpoin
                 .map_err(|e| os_error_text(&e, &parent.to_string_lossy()))?;
         }
         let text = cfg.to_yaml().replace('\n', p.caps.text_newline);
-        p.fs.write_file(&wp, text.as_bytes()).map_err(|e| os_error_text(&e, &write_path))
+        p.fs.write_file(&wp, text.as_bytes()).map_err(|e| os_error_text(&e, &write_path))?;
+        Ok(())
     })();
-    if let Err(msg) = result {
-        eprint!("{PROG}: 寫入 config.yaml endpoint 失敗（非致命）: {msg}\n");
+    if let Err(e) = result {
+        let head = format!("{PROG}: 寫入 config.yaml endpoint 失敗（非致命）: ");
+        daemon_log::line_with_file_text(
+            Level::Warning,
+            &format!("{head}{}", e.text),
+            &format!("{head}{}", e.file_text),
+        );
     }
 }
 
@@ -1861,6 +2071,8 @@ pub fn run_with_hooks(argv: Vec<String>, platform: Platform, hooks: DaemonHooks)
         trace: trace.map(|t| -> Box<dyn Fn(Stage) + Send + Sync> { Box::new(move |s| t(TraceEvent::from(s))) }),
         rpc_call: rpc_call.map(Arc::from),
         on_manager,
+        // in-process 測試不改全域記錄器（等級與記錄檔只由產品 `run()` 設定）。
+        install_log: false,
     };
     run_guarded(argv, platform, inner)
 }

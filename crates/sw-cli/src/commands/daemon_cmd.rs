@@ -234,6 +234,17 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             return 2;
         }
     };
+    // issue 171（L2）：只有使用者直接下的 `serialwrap -v daemon start`（-vv）把記錄等級傳給啟動的 daemon；
+    // 其他命令的 -v 只影響 CLI（on-demand 自動啟動的 namespace 沒有命令路徑，restart 的路徑為 daemon restart）。
+    let mut daemon_env = daemon_env;
+    if ctx.verbose >= 1 && ns.path().as_slice() == ["daemon", "start"] {
+        let level = if ctx.verbose >= 2 { "debug" } else { "info" };
+        set_env(
+            &mut daemon_env,
+            OsString::from("SERIALWRAP_LOG_LEVEL"),
+            OsString::from(level),
+        );
+    }
     if flag(ns, "foreground") {
         return ctx
             .p
@@ -1388,7 +1399,7 @@ fn process_home(flavor: PathFlavor) -> Option<String> {
     }
 }
 
-fn context_home(ctx: &CliCtx<'_>) -> Option<String> {
+pub(crate) fn context_home(ctx: &CliCtx<'_>) -> Option<String> {
     match path_flavor(ctx) {
         PathFlavor::Posix => ctx
             .env

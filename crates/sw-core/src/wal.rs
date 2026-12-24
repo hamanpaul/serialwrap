@@ -482,7 +482,9 @@ impl WalWriter {
                 unhealthy_reason,
             }),
             health_sink: OnceLock::new(),
-            warn_sink: RwLock::new(Arc::new(|message| eprintln!("{message}"))),
+            warn_sink: RwLock::new(Arc::new(|message| {
+                crate::daemon_log::line(crate::daemon_log::Level::Warning, &message)
+            })),
             read_block: params.block,
             index: Mutex::new(index),
         };

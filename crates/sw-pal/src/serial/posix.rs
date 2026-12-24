@@ -558,7 +558,7 @@ impl TtyOpenOps for PosixOpenOps<'_> {
     }
 
     fn warn(&mut self, line: &str) {
-        eprintln!("{line}");
+        crate::diag::warn_line(line);
     }
 }
 
@@ -572,11 +572,11 @@ impl Drop for PosixOpenOps<'_> {
             if unsafe { libc::ioctl(fd, libc::TIOCNXCL) } != 0 {
                 let code = errno();
                 if !is_hangup_errno(code) {
-                    eprintln!(
+                    crate::diag::warn_line(&format!(
                         "serialwrapd: TIOCNXCL failed on {}: {}",
                         self.path,
                         PalError::from_errno(code).py_message
-                    );
+                    ));
                 }
             }
         }
@@ -864,7 +864,7 @@ impl TtyCloseOps for PosixClose {
     }
 
     fn warn(&mut self, line: &str) {
-        eprintln!("{line}");
+        crate::diag::warn_line(line);
     }
 }
 

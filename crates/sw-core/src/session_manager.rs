@@ -3152,6 +3152,10 @@ impl Shared {
         for warn in late_alias_warnings {
             self.warn(warn);
         }
+        // issue 171（L4）：裝置出現／消失／改指（鎖外寫出；未啟用時只讀一次等級）。
+        if crate::daemon_log::enabled(crate::daemon_log::Level::Info) {
+            crate::daemon_log::log_device_changes(&prev, &new);
+        }
         if !unconsumed.is_empty() {
             let mut closed_ok = Vec::new();
             for (by_id, _op, pre) in unconsumed {

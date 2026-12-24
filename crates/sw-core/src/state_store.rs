@@ -224,7 +224,7 @@ pub fn load_state(
     path: &Path,
     fs: &dyn FsOps,
 ) -> Result<(LoadedState, Option<PathBuf>), StateLoadError> {
-    load_state_with_warn(path, fs, &|msg| eprintln!("{msg}"))
+    load_state_with_warn(path, fs, &|msg| crate::daemon_log::line(crate::daemon_log::Level::Warning, &msg))
 }
 
 /// CPython `json.detect_encoding`：BOM 優先（utf-32 → utf-16 → utf-8-sig），否則依前 2／4 bytes 的 NUL 樣式判斷。

@@ -13,6 +13,7 @@ pub mod arbiter;
 pub mod capture;
 pub mod command_completion;
 pub mod custody;
+pub mod daemon_log;
 pub mod drain;
 pub mod event_engine;
 pub mod deferred;

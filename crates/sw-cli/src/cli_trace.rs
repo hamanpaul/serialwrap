@@ -165,3 +165,69 @@ pub fn format_trace_line(
     ]);
     dumps(&PyValue::Dict(payload), &RPC_WIRE)
 }
+
+/// issue 171 L8：`-v` 下連線失敗時補充的一行（endpoint、來源、errno），接在錯誤行之後。
+///
+/// trace 行的 `endpoint_id` 為雜湊（不洩漏路徑）；本行顯示實際連線目標供排查：Unix 路徑的家目錄前綴顯示為 `~`，
+/// TCP 顯示 `host:port`（IPv6 加方括號）。字串值加雙引號並跳脫控制字元；errno 缺值為 `-`。
+pub fn describe_connect_failure(
+    endpoint: &str,
+    source: &str,
+    home: Option<&str>,
+    errno: Option<i64>,
+    errno_name: Option<&str>,
+) -> String {
+    let (transport, shown) = match parse_endpoint(endpoint) {
+        Ok(Endpoint::Unix(path)) => ("unix", tilde_home(&path, home)),
+        Ok(Endpoint::Tcp { host, port }) => ("tcp", loopback_endpoint_id(&host, port)),
+        Err(_) => ("unknown", endpoint.to_string()),
+    };
+    let errno_text = errno.map_or_else(|| "-".to_string(), |n| n.to_string());
+    let name: String = match (errno, errno_name) {
+        (Some(_), Some(name)) if !name.is_empty() => name
+            .chars()
+            .take(32)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '?' })
+            .collect(),
+        _ => "-".to_string(),
+    };
+    format!(
+        "serialwrap: 連線失敗 endpoint={} transport={transport} source={} errno={errno_text} errno_name={name}",
+        quoted(&shown),
+        quoted(source)
+    )
+}
+
+/// 家目錄前綴換成 `~`（只在路徑分隔處切開；家目錄為空或根目錄時不換）。
+fn tilde_home(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home.map(|h| h.trim_end_matches(['/', '\\'])) else {
+        return path.to_string();
+    };
+    if home.is_empty() {
+        return path.to_string();
+    }
+    match path.strip_prefix(home) {
+        Some("") => "~".to_string(),
+        Some(rest) if rest.starts_with(['/', '\\']) => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// 雙引號包住並跳脫 `"`、`\\` 與控制字元。
+fn quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
