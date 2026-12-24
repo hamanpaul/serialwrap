@@ -41,9 +41,21 @@ def auto_profile(spec_id):
     return judge.PROFILE_LONG if spec_id.startswith("idle.") else judge.PROFILE_FULL
 
 
-def run3(spec_id, base, cand, *, limits=judge.PLAN_LIMITS, calibration=False, profile="auto", **kw):
+def params_for(profile):
+    """該 profile 實際使用的參數快照（與命令列寫進每筆資料的一致）。"""
+    p = dict(cli.PARAMS_FULL)
+    if profile == judge.PROFILE_LONG:
+        p["idle_duration"] = cli.LONG_IDLE_S
+    elif profile == judge.PROFILE_QUICK:
+        p = dict(cli.PARAMS_QUICK)
+    return p
+
+
+def run3(spec_id, base, cand, *, limits=judge.PLAN_LIMITS, calibration=False, profile="auto", params="auto", **kw):
+    profile = auto_profile(spec_id) if profile == "auto" else profile
     return judge.judge_metric(SPECS[spec_id], samples(base, **kw), samples(cand, **kw), limits=limits,
-                              calibration=calibration, profile=auto_profile(spec_id) if profile == "auto" else profile)
+                              calibration=calibration, profile=profile,
+                              params=params_for(profile) if params == "auto" else params)
 
 
 # ------------------------------------------------------------------ 統計
@@ -156,12 +168,12 @@ def test_baseline_spread_limit_applies_to_baseline_only():
 
 def test_process_count_difference_limit():
     spec, b = SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 3, procs=600.0)
-    prof = judge.PROFILE_LONG
-    edge = judge.judge_metric(spec, b, samples([14.0] * 3, procs=660.0), profile=prof)
+    ctx = {"profile": judge.PROFILE_LONG, "params": params_for(judge.PROFILE_LONG)}
+    edge = judge.judge_metric(spec, b, samples([14.0] * 3, procs=660.0), **ctx)
     assert edge.status == judge.STATUS_VALID
-    far = judge.judge_metric(spec, b, samples([14.0] * 3, procs=661.0), profile=prof)
+    far = judge.judge_metric(spec, b, samples([14.0] * 3, procs=661.0), **ctx)
     assert far.verdict == judge.VERDICT_INVALID and any("行程數" in x for x in far.reasons)
-    gone = judge.judge_metric(spec, b, samples([14.0] * 3, procs=None), profile=prof)
+    gone = judge.judge_metric(spec, b, samples([14.0] * 3, procs=None), **ctx)
     assert gone.verdict == judge.VERDICT_INSUFFICIENT
 
 
@@ -274,13 +286,16 @@ def test_calibration_markdown_summarises_bias_and_names_rows_outside_tolerance()
 
 # ------------------------------------------------------------------ 不變式、重算與報告
 
-def _raw(base, cand, spec_id="idle.cpu_ms_60s.s1", *, profile="auto", **extra):
+def _raw(base, cand, spec_id="idle.cpu_ms_60s.s1", *, profile="auto", params="auto", **extra):
     raw = {"expect": [spec_id], "variants": ["host"], "limits": {},
            "metrics": [{"id": spec_id, "variant": "host", "base": [S(v).to_dict() for v in base],
                         "cand": [S(v).to_dict() for v in cand]}]}
     profile = auto_profile(spec_id) if profile == "auto" else profile
     if profile is not None:
         raw["metrics"][0]["profile"] = profile
+    params = params_for(profile) if params == "auto" else params
+    if params is not None:
+        raw["metrics"][0]["params"] = params
     raw.update(extra)
     return raw
 
@@ -315,7 +330,7 @@ def test_rejudge_resets_hand_relaxed_limits_for_product_runs():
 
 def test_rejudge_marks_expected_but_missing_rows_insufficient():
     raw = {"expect": ["idle.cpu_ms_60s.s1", "idle.cpu_ms_60s.s4"], "variants": ["host", "pidns"], "metrics": [
-        {"id": "idle.cpu_ms_60s.s1", "variant": "host", "profile": "long",
+        {"id": "idle.cpu_ms_60s.s1", "variant": "host", "profile": "long", "params": params_for("long"),
          "base": [S(1440.0).to_dict()] * 3, "cand": [S(14.0).to_dict()] * 3}]}
     rows = {(r.id, r.variant): r for r in judge.rejudge(raw, SPECS)}
     assert rows[("idle.cpu_ms_60s.s1", "host")].verdict == judge.VERDICT_ACHIEVED
@@ -1332,3 +1347,63 @@ def test_cli_report_refuses_to_merge_different_candidates_and_writes_nothing(tmp
     rc = cli.main(["report", *files, "--out", str(tmp_path / "o"), "--stem", "r"], out=lambda m: None, err=errs.append)
     assert rc == cli.RC_USAGE and errs and "合併" in errs[0]
     assert not (tmp_path / "o").exists()
+
+
+# ---- V053-548420e-4（補強）：profile 必須與實際參數相符，不能只信字串
+
+def test_long_profile_with_a_60_second_idle_window_is_not_a_product_verdict():
+    raw = _raw([1440.0] * 4, [14.0] * 4, "idle.cpu_ms_60s.s1", params=params_for("full"))  # 標 long，實際只量 60 秒
+    assert raw["metrics"][0]["profile"] == judge.PROFILE_LONG and raw["metrics"][0]["params"]["idle_duration"] == 60
+    r = judge.rejudge(raw, SPECS)[0]
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None and r.diagnostic_ratio is not None
+    assert any("idle_duration" in x for x in r.reasons), r.reasons
+
+
+def test_full_profile_with_a_shrunk_wal_is_not_a_product_verdict():
+    params = dict(params_for("full"), wal_mib=8)  # 標 full，實際 WAL 只有 8 MiB
+    r = judge.rejudge(_raw([600.0] * 4, [2.0] * 4, WAL_ID, params=params), SPECS)[0]
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None
+    assert any("wal_mib" in x for x in r.reasons), r.reasons
+
+
+def test_profile_without_a_parameter_snapshot_is_not_a_product_verdict():
+    r = judge.rejudge(_raw([600.0] * 4, [2.0] * 4, WAL_ID, params=None), SPECS)[0]
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None
+    assert any("參數" in x for x in r.reasons), r.reasons
+
+
+@pytest.mark.parametrize("bad", [None, "60", math.nan, -1, True])
+def test_unusable_parameter_values_are_not_a_product_verdict(bad):
+    params = dict(params_for("full"), wal_mib=bad)
+    r = judge.rejudge(_raw([600.0] * 4, [2.0] * 4, WAL_ID, params=params), SPECS)[0]
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None
+
+
+def test_matching_profile_and_parameters_reach_the_verdict_ladder():
+    assert judge.rejudge(_raw([600.0] * 4, [2.0] * 4, WAL_ID), SPECS)[0].verdict == judge.VERDICT_ACHIEVED
+    idle = _raw([1440.0] * 4, [14.0] * 4, "idle.cpu_ms_60s.s1")
+    assert idle["metrics"][0]["params"]["idle_duration"] == cli.LONG_IDLE_S
+    assert judge.rejudge(idle, SPECS)[0].verdict == judge.VERDICT_ACHIEVED
+
+
+def test_cli_records_the_parameter_snapshot_with_every_dynamic_entry(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    assert cli.main(_wal_argv(tmp_path, base, cand), _deps(_fake_runner(cand_factor=500.0)), out=lambda m: None) == 0
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert data["metrics"] and all(m["params"] == cli.PARAMS_FULL for m in data["metrics"])
+    # 手動把記錄的參數改小再重算：不再是產品判定
+    for m in data["metrics"]:
+        m["params"] = dict(m["params"], wal_mib=8)
+    f = tmp_path / "shrunk.json"
+    f.write_text(json.dumps(data), encoding="utf-8")
+    assert cli.main(["report", str(f), "--out", str(tmp_path / "o"), "--stem", "r"], out=lambda m: None) == 0
+    assert {r["verdict"] for r in json.loads((tmp_path / "o" / "r.json").read_text(encoding="utf-8"))["rows"]} == {
+        judge.VERDICT_INSUFFICIENT}
+
+
+def test_cli_long_idle_records_the_25_minute_window_in_the_snapshot(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _use_real_metrics(_measure_args(tmp_path, base, cand, "--pidns", "host", "--long", sub="idle"))
+    assert cli.main(argv, _deps(_fake_runner(cand_factor=500.0)), out=lambda m: None) == 0
+    data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
+    assert {m["params"]["idle_duration"] for m in data["metrics"]} == {cli.LONG_IDLE_S}

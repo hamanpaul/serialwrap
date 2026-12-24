@@ -19,26 +19,12 @@ from typing import Any, Callable
 
 from . import identity, judge, report, schedule, size_gate, sizing
 from .judge import RoundSample
+from .params import LONG_IDLE_S, PARAMS_FULL, PARAMS_QUICK  # noqa: F401  (cli.PARAMS_* 為對外名稱)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 MEASURE_SUBS = ("size", "idle", "rpc", "command", "rx", "wal", "startup", "mgmt", "memory", "mixed")
 RC_OK, RC_ERROR, RC_USAGE, RC_HASH = 0, 1, 2, 3
 
-PARAMS_FULL: dict[str, Any] = {
-    "idle_duration": 60, "idle_warmup": 15, "rpc_samples": 1000, "list_samples": 100, "status_samples": 6,
-    "status_interval": 5.0, "cli_samples": 20, "cmd_samples": 100, "cmd16k_n": 30, "echo_samples": 200,
-    "rx_seconds": 30, "rx_full_mb": 20, "rx_bigout_mb": 4, "wal_mib": 63, "wal_samples": 15, "startup_reps": 5,
-    "mgmt_reps": 4, "memory_cmds": 1000, "capture_n": 5, "capture_mb": 10, "restart_flood_mb": 25,
-    "mixed_duration": 300, "settle_s": 5,
-}
-PARAMS_QUICK: dict[str, Any] = {
-    "idle_duration": 10, "idle_warmup": 5, "rpc_samples": 200, "list_samples": 30, "status_samples": 2,
-    "status_interval": 5.0, "cli_samples": 5, "cmd_samples": 20, "cmd16k_n": 6, "echo_samples": 40,
-    "rx_seconds": 5, "rx_full_mb": 2, "rx_bigout_mb": 1, "wal_mib": 8, "wal_samples": 5, "startup_reps": 2,
-    "mgmt_reps": 1, "memory_cmds": 50, "capture_n": 2, "capture_mb": 2, "restart_flood_mb": 4,
-    "mixed_duration": 30, "settle_s": 2,
-}
-LONG_IDLE_S = 1500
 DEFAULT_ROUNDS = 4  # 兩組 ABBA：每側各先跑 2 次。實測同一對裡後跑的一側較慢，奇數輪會讓倍數偏離 1.0
 
 
@@ -232,6 +218,7 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
                                                     warmup=profile != judge.PROFILE_LONG)  # 25 分鐘不再多做整輪暖機
                     for e in entries:
                         e["profile"] = profile
+                        e["params"] = dict(params)  # 判定時逐筆核對：profile 的字串必須與實際參數相符
                     raw["metrics"] += entries
                     logs.append(log)
         raw["expect"] = list(dict.fromkeys(raw["expect"]))

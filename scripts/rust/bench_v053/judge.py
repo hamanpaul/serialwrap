@@ -19,7 +19,9 @@ import statistics
 from decimal import ROUND_DOWN, Decimal
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
+
+from .params import LONG_IDLE_S, PARAMS_FULL
 
 HERE = Path(__file__).resolve().parent
 METRICS_PATH = HERE / "metrics.json"
@@ -281,7 +283,7 @@ PROFILE_QUICK, PROFILE_FULL, PROFILE_LONG = "quick", "full", "long"
 PROFILES = (PROFILE_QUICK, PROFILE_FULL, PROFILE_LONG)
 
 
-def profile_block(spec: MetricSpec, profile: str | None) -> str | None:
+def profile_block(spec: MetricSpec, profile: str | None, params: Mapping[str, Any] | None = None) -> str | None:
     """量測設定檔不足以支持產品判定時回傳原因，否則 None。
 
     - quick：資料量被縮小（例如 8 MiB 的 WAL 套在 64 MiB 的列上），不得判任何產品判定。
@@ -299,12 +301,33 @@ def profile_block(spec: MetricSpec, profile: str | None) -> str | None:
         return "最短設定（--quick）只確認可用，資料量不足以支持產品判定"
     if spec.subcommand == "idle" and profile != PROFILE_LONG:
         return "計畫要求閒置要有一次連續量 25 分鐘（idle --long）；60 秒資料只作診斷，不作產品判定"
+    return params_block(spec, profile, params)
+
+
+def params_block(spec: MetricSpec, profile: str, params: Mapping[str, Any] | None) -> str | None:
+    """profile 只是字串：必須與這筆資料實際使用的參數相符，否則不作產品判定。
+
+    - 每個參數都不得小於完整設定（資料量、樣本數、時長）；缺參數、非數值、NaN、負值一律不合格。
+    - 標 long 的閒置列，閒置時長必須達 25 分鐘。
+    """
+    if not isinstance(params, Mapping):
+        return "原始資料沒有量測參數紀錄，無法核對 profile 與實際資料量，不作產品判定；請用目前的量測台重新量測"
+    for key, need in PARAMS_FULL.items():
+        v = params.get(key)
+        if not _valid_value(v):
+            return f"量測參數 {key} 缺漏或無效（{v!r}），無法核對 profile，不作產品判定"
+        if v < need:
+            return f"量測參數 {key}={v:g} 小於完整設定的 {need:g}，資料量不足以支持產品判定（profile 與實際參數不符）"
+    if spec.subcommand == "idle" and profile == PROFILE_LONG and params["idle_duration"] < LONG_IDLE_S:
+        return (f"profile 標 long，但 idle_duration={params['idle_duration']:g} 秒不足 {LONG_IDLE_S} 秒（25 分鐘），"
+                "不作產品判定")
     return None
 
 
 def judge_metric(spec: MetricSpec, base: Sequence[RoundSample], cand: Sequence[RoundSample], *,
                  limits: Limits = PLAN_LIMITS, calibration: bool = False,
-                 variant: str = VARIANT_HOST, profile: str | None = None) -> Row:
+                 variant: str = VARIANT_HOST, profile: str | None = None,
+                 params: Mapping[str, Any] | None = None) -> Row:
     """判定單一指標。判定順序：證據不足（缺輪／錯誤／缺紀錄）→ 作廢 → 量到 0 → 放寬限值 → 校準 → 門檻階梯。"""
     need = 1 if spec.deterministic else limits.min_rounds
 
@@ -385,7 +408,7 @@ def judge_metric(spec: MetricSpec, base: Sequence[RoundSample], cand: Sequence[R
                     reasons + ([] if not is_relaxed(limits) else ["限值已放寬（僅校準）"]),
                     base, cand, base=bm, cand=cm, ratio=ratio, calibration=cal, **extra)
 
-    why = profile_block(spec, profile)
+    why = profile_block(spec, profile, params)
     if why:
         return _row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT, [why], base, cand,
                     base=bm, cand=cm, diagnostic_ratio=ratio, **extra)
@@ -475,7 +498,7 @@ def rejudge(raw: dict[str, Any], specs: dict[str, MetricSpec] | None = None, *,
                 continue
             rows.append(judge_metric(spec, _samples(entry.get("base")), _samples(entry.get("cand")),
                                      limits=lim, calibration=calibration, variant=variant,
-                                     profile=entry.get("profile")))
+                                     profile=entry.get("profile"), params=entry.get("params")))
     check_invariants(rows)
     return rows
 

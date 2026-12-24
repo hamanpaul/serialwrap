@@ -14,7 +14,7 @@ scope: tools
 - **被終止時收乾淨**：量測台收到 SIGTERM／SIGINT／SIGHUP 會先終止 worker 與拋棄式 daemon、刪掉沙箱，結束碼 130，不輸出報告。
 - **輸出**：JSON（含主機資訊、開跑與結束時的 commit、雜湊、指標表雜湊、load 紀錄、每輪原始值）與 Markdown 兩份，預設寫在 `/tmp/sw.bench-out.*`，不進版本庫。
 - **CI 體積上限**：`rust.yml` 在建置 Stage 2 bundle 後新增一步，對剝符號後的複本檢查大小；門檻與模式放在 `scripts/rust/bench_v053/size_limits.json`，目前 `mode` 為 `warn`（超限只警告），E4 定案後改為 `fail`。
-- **作廢與缺資料不會變成達標**：作廢原因（`void_reason`）隨輸出保存，`report` 讀回重算仍是 INVALID；限值建構時拒絕 NaN、無限與負值（`--load-limit nan` 被拒、原始檔壞掉的限值回到計畫限值）；load 或行程數紀錄含 NaN／無限／負值判證據不足；動態指標資料沒有量測設定檔（`profile`）紀錄一律證據不足。
+- **作廢與缺資料不會變成達標**：作廢原因（`void_reason`）隨輸出保存，`report` 讀回重算仍是 INVALID；限值建構時拒絕 NaN、無限與負值（`--load-limit nan` 被拒、原始檔壞掉的限值回到計畫限值）；load 或行程數紀錄含 NaN／無限／負值判證據不足；動態指標資料沒有量測設定檔（`profile`）紀錄一律證據不足；每筆資料帶實際參數快照，判定時核對 `profile` 與參數相符（標 `long` 卻只量 60 秒、標 `full` 卻縮小 WAL 都判證據不足）。
 - **CPU 計數涵蓋已結束的執行緒**：CPU 改取行程層級累計 CPU 時間（POSIX CPU clock，ns 解析度）並與 `/proc` tick 交叉核對，取不到或不一致就判證據不足；窗內有執行緒結束時喚醒數只是下限，不輸出。
 - **合併報告不混身分**：`report` 合併多份資料前核對主機、commit、基準與候選雜湊、校準旗標與限值，不一致就拒絕合併；被作廢那一份的列在合併後仍是 INVALID。
 - **相對路徑的執行檔目錄**：`--base-bin`、`--cand-bin` 先解析成絕對路徑再交給 worker。
