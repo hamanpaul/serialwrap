@@ -291,7 +291,7 @@ serialwrap device attach --selector COM0
 ### 板子停在 bootloader（BC-37，issue 326）
 
 - Rust 0.5.3 起，RX 視窗最後一個非空行符合該 profile 的 `bootloader_prompts`（未設定時用內建 `^=> $`、`^U-Boot> $`、`^CFE> $`）時，attach、`session recover`、自動重探與 READY 再確認都不會判 READY：session 停在 `ATTACHED`、`last_error=BOOTLOADER_STUCK`（`last_error_detail=matched_prompt=<pattern>`），不再送帳號、`post_login_cmd` 或 ready probe，也不自動送空行（U-Boot 的空 Enter 會重複上一個命令）。
-- 脫困：`serialwrap session self-test --selector COM0` 會回 `classification: "BOOTLOADER"`；以 `serialwrap session interactive-open --selector COM0 --allow-attached` 打 `boot`。收到開機 banner 或正常的 prompt／login 提示後，daemon 會改回 `PROMPT_UNAVAILABLE` 自動重新確認。
+- 脫困：`serialwrap session self-test --selector COM0` 會回 `classification: "BOOTLOADER"`；以 `serialwrap session interactive-open --selector COM0 --allow-attached` 打 `boot`。收到開機 banner 或正常的 prompt／login 提示後，daemon 會改回 `PROMPT_UNAVAILABLE` 自動重新確認；送出第一個空行之前會再看一次尾行，又停在 bootloader prompt 就不送、回到 `BOOTLOADER_STUCK`。
 - shell 輸出中間出現 `=> `、尾行是正常 prompt 時照舊 READY；passthrough（含 `others-template`）不變。自訂 `bootloader_prompts` 不要涵蓋 shell prompt。
 - 非 passthrough 的 profile 若以 `=> `、`U-Boot> `、`CFE> ` 當命令 prompt 且未設 `bootloader_prompts`，內建清單會把它判為 bootloader 尾行，session 永遠停在 `ATTACHED`＋`BOOTLOADER_STUCK`；要操作 bootloader 請用 passthrough 的 `uboot-template`，或明確設定不含該 prompt 的 `bootloader_prompts`。
 
