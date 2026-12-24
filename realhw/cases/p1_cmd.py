@@ -20,6 +20,21 @@ def _case(id, title, hints=(), requires=(), destructive=False):
     return deco
 
 
+_TERMINAL = ("done", "error", "timeout", "canceled")
+
+
+def _wait_terminal(ctx, cmd_id, *, timeout_s: float) -> str | None:
+    """等命令到終態並回傳該狀態；期限內沒有到終態回 None。"""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        command = ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id)).get("command") or {}
+        if command.get("status") in _TERMINAL:
+            return command["status"]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(1)
+
+
 def _submit_source_wait(ctx, com, cmd, source, *, cmd_timeout=12.0, retries=20):
     """帶 --source 的 submit→輪詢 status；佇列滿（SESSION_QUEUE_FULL）等短暫重試。
 
@@ -98,6 +113,13 @@ def p1_cmd_modes(ctx):
     if missing:
         return CaseResult("FAIL", reason=f"background 輸出缺 marker（chunks+stdout 皆無）：{missing}",
                           category="test", reason_code="background_output_missing")
+    # C2：marker 到齊不等於命令結束（prompt 之後仍在前景），未到終態就開 interactive 會被 daemon 拒絕。
+    # 期限取命令自己的 --cmd-timeout 再加餘裕。
+    ended_as = _wait_terminal(ctx, cmd_id, timeout_s=30)
+    ctx.note("background-end.txt", str(ended_as))
+    if ended_as is None:
+        return CaseResult("FAIL", reason="background 命令輸出到齊後 30s 仍未到終態，不開 interactive",
+                          category="test", reason_code="background_not_terminal")
 
     # (3) interactive
     op = ctx.sw.run("session", "interactive-open", "--selector", "COM0",
