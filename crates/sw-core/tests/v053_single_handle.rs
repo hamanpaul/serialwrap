@@ -2539,3 +2539,223 @@ fn v053_convergence_manager_exhaustive() {
         all.len()
     );
 }
+
+// ---------------------------------------------------------------------------
+// bind 等在途工作逾時之後（Q1、Q5、Q6；docs/session-convergence.md §5.5）
+// ---------------------------------------------------------------------------
+
+const BIND_TARGET: &str = "/s/by-id/usb-v053-bind-target";
+/// bind 等待期限與逾時後的寬限（`resources::DRAIN_TIMEOUT_MS`）再多 100 ms。
+const PAST_DRAIN: Duration = Duration::from_millis(sw_core::resources::DRAIN_TIMEOUT_MS + 100);
+
+fn bind_target() -> SessionRequest {
+    SessionRequest::Bind {
+        by_id: BIND_TARGET.into(),
+    }
+}
+
+fn plug(h: &mut CoreHarness, path: &str) -> Vec<Effect> {
+    h.feed(ControlEvent::DeviceAttached {
+        by_id: DEVICE_BY_ID.into(),
+        real_path: path.into(),
+    })
+}
+
+fn detach(h: &mut CoreHarness, reason: DetachReason) -> Vec<Effect> {
+    h.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason,
+    })
+}
+
+fn reattaches(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::Reattach { .. }))
+        .count()
+}
+
+/// 開埠途中路徑改變、舊路徑開埠成功而退休：ATTACHING、舊 handle 仍在關閉、裝置在線（目前路徑 `MOVED`）。
+fn retired_handle_closing(h: &mut CoreHarness) -> (u64, sw_core::drain::StopId) {
+    plug(h, REAL_PATH);
+    plug(h, MOVED);
+    let opened = h.opened_bridge(REAL_PATH);
+    let effects = h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert_eq!(open_paths(&effects), Vec::<String>::new(), "前置：舊 handle 關閉前不另開");
+    assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
+    h.pending_stop()
+}
+
+/// `device.attach` 開埠成功而落盤失敗：回例外、狀態還原，退休 bridge 的舊 handle 仍在關閉。
+fn attach_commit_fails(h: &mut CoreHarness) -> (u64, sw_core::drain::StopId) {
+    h.state_store
+        .fail_next_commit(PalError::io(28, "[Errno 28] No space left on device"));
+    let (attach, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
+    let opened = h.opened_bridge(REAL_PATH);
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(attach.try_recv().expect("落盤失敗應回覆").is_err());
+    h.pending_stop()
+}
+
+/// bind 等到期限：回 SESSION_RECOVERING＋`drain_stalled`，session 停在 `RECOVERING`（Python `bind_session`）。
+fn bind_times_out(h: &mut CoreHarness, during: impl FnOnce(&mut CoreHarness)) {
+    let (rx, _) = h.rpc_deferred(bind_target());
+    assert!(rx.try_recv().is_err(), "前置：bind 等舊 handle 關閉");
+    during(h);
+    h.advance(PAST_DRAIN);
+    let reply = rx.try_recv().expect("期限到應回覆").unwrap();
+    assert_eq!(error_code(&reply), "SESSION_RECOVERING", "{reply:?}");
+    assert_eq!(h.public()["state"], PyValue::from("RECOVERING"));
+    assert_eq!(h.public()["drain_stalled"], PyValue::Bool(true));
+}
+
+/// 舊 handle 確認關閉：寬限內留在 `RECOVERING`、不開埠；寬限到期的效果由呼叫端檢查。
+fn settle_then_grace(h: &mut CoreHarness, epoch: u64, stop: sw_core::drain::StopId) -> Vec<Effect> {
+    let mut effects = h.receipt(epoch, stop).handle_closed(true).feed();
+    effects.extend(h.advance(Duration::from_millis(sw_core::resources::DRAIN_TIMEOUT_MS - 100)));
+    assert_eq!(h.public()["state"], PyValue::from("RECOVERING"), "寬限內不離開");
+    assert_eq!(open_paths(&effects), Vec::<String>::new(), "寬限內不開埠");
+    assert_eq!(reattaches(&effects), 0, "寬限內不要求再解析");
+    h.advance(Duration::from_millis(200))
+}
+
+/// bind 等待逾時、在途工作之後才結算：寬限到期即離開 `RECOVERING`，裝置在線時以最新路徑接回恰好一次（Q1、Q5）。
+#[test]
+fn v053_bind_timeout_reattaches_old_binding_after_settle() {
+    // (a) 裝置一直在線；(b) bind 等待期間拔除又插回；(c) bind 逾時之後才插回。
+    for case in ["在線", "等待期間拔插", "逾時後插回"] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        let (epoch, stop) = retired_handle_closing(&mut h);
+        match case {
+            "在線" => bind_times_out(&mut h, |_| {}),
+            "等待期間拔插" => bind_times_out(&mut h, |h| {
+                detach(h, DetachReason::Removed);
+                plug(h, MOVED_2);
+            }),
+            _ => {
+                bind_times_out(&mut h, |h| {
+                    detach(h, DetachReason::Removed);
+                });
+                let effects = plug(&mut h, MOVED_2);
+                assert_eq!(open_paths(&effects), Vec::<String>::new(), "{case}：舊 handle 關閉前不開");
+            }
+        }
+        let path = if case == "在線" { MOVED } else { MOVED_2 };
+        let effects = settle_then_grace(&mut h, epoch, stop);
+        assert_eq!(reattaches(&effects), 1, "{case}：交 manager 再解析恰好一次");
+        assert_eq!(h.public()["state"], PyValue::from("ATTACHING"), "{case}");
+        assert_eq!(h.public()["drain_stalled"], PyValue::Bool(false), "{case}");
+        assert_eq!(h.public()["device_by_id"], PyValue::from(DEVICE_BY_ID), "{case}：不改綁");
+        assert_eq!(open_paths(&plug(&mut h, path)), vec![path.to_string()], "{case}");
+        let later = h.advance(PAST_DRAIN);
+        assert_eq!(open_paths(&later).len() + reattaches(&later), 0, "{case}：只接回一次");
+    }
+}
+
+/// bind 等待期間裝置已拔除：寬限到期收斂為 `DETACHED`＋DEVICE_REMOVED，不開埠；之後插回正常開一次。
+#[test]
+fn v053_bind_timeout_offline_device_settles_detached() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    let (epoch, stop) = retired_handle_closing(&mut h);
+    bind_times_out(&mut h, |h| {
+        detach(h, DetachReason::Removed);
+    });
+    let effects = settle_then_grace(&mut h, epoch, stop);
+    assert_eq!(open_paths(&effects).len() + reattaches(&effects), 0, "離線不開埠");
+    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+    assert_eq!(h.public()["last_error"], PyValue::from("DEVICE_REMOVED"));
+    assert_eq!(open_paths(&plug(&mut h, MOVED_2)), vec![MOVED_2.to_string()]);
+}
+
+/// bind 等待期間最後的裝置事件是改指：收斂為 `DETACHED`＋DEVICE_REBOUND_REQUIRED，不自動開新路徑（Q6，issue 384）。
+/// 前置是 DETACHED 上的 `device.attach` 落盤失敗、退休 bridge 仍在關閉（沒有已交接的 bridge，改指不會自動接回）。
+#[test]
+fn v053_bind_timeout_after_retarget_does_not_open_new_path() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    plug(&mut h, REAL_PATH);
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::Other(PalError::io(5, "[Errno 5] Input/output error"))),
+    });
+    assert_eq!(h.public()["state"], PyValue::from("DETACHED"), "前置");
+    let (epoch, stop) = attach_commit_fails(&mut h);
+    assert_eq!(h.public()["state"], PyValue::from("DETACHED"), "前置");
+    bind_times_out(&mut h, |h| {
+        detach(h, DetachReason::Rebound);
+        plug(h, MOVED_2);
+    });
+    let mut effects = settle_then_grace(&mut h, epoch, stop);
+    effects.extend(h.advance(PAST_DRAIN));
+    assert_eq!(open_paths(&effects).len() + reattaches(&effects), 0, "改指後不自動開埠");
+    assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+    assert_eq!(h.public()["last_error"], PyValue::from("DEVICE_REBOUND_REQUIRED"));
+}
+
+/// 原本是 `RELEASED`（`device.attach` 落盤失敗、退休 bridge 仍在關閉）：bind 逾時後回到 `RELEASED`，不自動接回。
+#[test]
+fn v053_bind_timeout_from_released_returns_to_released() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let (released, _) = h.rpc_deferred(release());
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).feed();
+    assert!(released.try_recv().expect("release 收尾").is_ok());
+    let (epoch, stop) = attach_commit_fails(&mut h);
+    assert_eq!(h.public()["state"], PyValue::from("RELEASED"), "前置");
+    let released_by = h.public()["released_by"].clone();
+    bind_times_out(&mut h, |_| {});
+    let mut effects = settle_then_grace(&mut h, epoch, stop);
+    effects.extend(h.advance(PAST_DRAIN));
+    assert_eq!(open_paths(&effects).len() + reattaches(&effects), 0, "RELEASED 不自動接回");
+    assert_eq!(h.public()["state"], PyValue::from("RELEASED"));
+    assert_eq!(h.public()["released_by"], released_by, "release 資訊不變");
+    assert_eq!(h.public()["drain_stalled"], PyValue::Bool(false));
+}
+
+/// 寬限內使用者的下一步照常生效，遲到的寬限計時器不再動作：重試 bind 立即改綁；recover 立即以目前路徑開一次。
+#[test]
+fn v053_bind_timeout_grace_yields_to_next_request() {
+    for recover in [false, true] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        let (epoch, stop) = retired_handle_closing(&mut h);
+        bind_times_out(&mut h, |_| {});
+        h.receipt(epoch, stop).handle_closed(true).feed();
+        if recover {
+            let (reply, effects) = h.rpc_full(SessionRequest::Recover {
+                timeout_s: 5.0,
+                force: false,
+            });
+            assert_eq!(reply.unwrap().get("action"), Some(&PyValue::from("REATTACH")));
+            assert_eq!(open_paths(&effects), vec![MOVED.to_string()]);
+            let later = h.advance(PAST_DRAIN);
+            assert_eq!(open_paths(&later).len() + reattaches(&later), 0, "只開一次");
+            assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
+        } else {
+            let bound = h.rpc(bind_target()).unwrap();
+            assert_eq!(bound.get("ok"), Some(&PyValue::Bool(true)), "{bound:?}");
+            let later = h.advance(PAST_DRAIN);
+            assert_eq!(open_paths(&later).len() + reattaches(&later), 0, "計時器不再動作");
+            assert_eq!(h.public()["device_by_id"], PyValue::from(BIND_TARGET));
+            assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+        }
+    }
+}
+
+/// 舊 handle 關閉未確認（D1 iii）：需要人處理，寬限不會讓 session 離開 `RECOVERING`，也不開埠。
+#[test]
+fn v053_bind_timeout_unconfirmed_close_stays_recovering() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    let (epoch, stop) = retired_handle_closing(&mut h);
+    bind_times_out(&mut h, |_| {});
+    let mut effects = h.receipt(epoch, stop).handle_closed(false).feed();
+    effects.extend(h.advance(PAST_DRAIN));
+    effects.extend(h.advance(PAST_DRAIN));
+    assert_eq!(open_paths(&effects).len() + reattaches(&effects), 0);
+    assert_eq!(h.public()["state"], PyValue::from("RECOVERING"));
+}

@@ -29,13 +29,6 @@
 //! - manager `clear()` 收到 `ok:true` 且 session 為 `DETACHED`（不是 `DEVICE_REBOUND_REQUIRED`）時再解析一次（F98，
 //!   `MgrJob::ClearResolve`）。
 //!
-//! ## 目前保留的紅燈（SPEC-GAP，待編排者裁決）
-//!
-//! bind 等在途工作（退休回條、開埠、落盤中的 attach）期間逾時：actor 回 SESSION_RECOVERING＋`drain_stalled`、停在
-//! `RECOVERING`，在途工作之後結算也不離開（Q1；裝置在線時另有 Q5）。Python 同樣停住，`drain_release.rs` 的
-//! `wp510r_r3_p8_7bb9935_accept_custody_rejected_when_state_would_not_open` 以這個 RECOVERING 為前置斷言；任何讓它離開的
-//! 修法都會改變該斷言，所以照實保持紅燈，不在檢查器加豁免。
-//!
 //! ## 沒有涵蓋的部分（actor 層）
 //!
 //! - 登入只有成功一種結果；登入失敗、reboot recovery、self-test、console、互動 lease、FLASHING 不在動作表內。
@@ -1488,12 +1481,19 @@ impl Sim {
             self.h.pending_state_commit_ids().len(),
             self.mgr
                 .iter()
-                .map(|job| matches!(job, MgrJob::Online(_)))
+                .map(|job| match job {
+                    MgrJob::Reattach => "reattach",
+                    MgrJob::Plug => "plug",
+                    MgrJob::Online(bind_gen) if *bind_gen == self.bind_gen => "online",
+                    MgrJob::Online(_) => "online-stale",
+                    MgrJob::BindReattach => "bind-reattach",
+                    MgrJob::ClearResolve => "clear-resolve",
+                })
                 .collect::<Vec<_>>(),
             self.ledger.values().collect::<Vec<_>>(),
             self.waiters
                 .iter()
-                .map(|(w, _)| (w.label, w.replies))
+                .map(|(w, _)| (w.label, w.replies, w.ok))
                 .collect::<Vec<_>>(),
             self.live,
             self.shutdown,
