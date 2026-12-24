@@ -524,13 +524,18 @@ impl World {
 
     /// 插回後的收斂：舊的結算後恰好以 `path` 重開一次，且不再另開。
     fn assert_reopened_once(&mut self, what: &str, path: &str) {
+        self.assert_reopened_with(what, path, "None");
+    }
+
+    /// 同 [`World::assert_reopened_once`]，但指定重開期間的 `last_error`。
+    fn assert_reopened_with(&mut self, what: &str, path: &str, last_error: &str) {
         assert_eq!(
             self.opened,
             vec![path.to_string()],
             "{what}：結算後恰好重開一次"
         );
         assert_eq!(self.state(), "ATTACHING", "{what}：重開中");
-        assert_eq!(self.last_error(), "None", "{what}：重開後 last_error");
+        assert_eq!(self.last_error(), last_error, "{what}：重開中 last_error");
         assert_eq!(self.live, 1, "{what}：只剩重開的 handle");
         let effects = self.h.advance(Duration::from_secs(4));
         self.follow(effects);
@@ -556,7 +561,8 @@ impl World {
     }
 
     /// 開埠在途時改指（issue 384 的規則照舊）。被取消的開埠收斂為 DETACHED＋DEVICE_REBOUND_REQUIRED，不自動開新路徑，之後
-    /// 手動 attach 恰好開一次；取消之前就已成功交給 actor 的一般開埠先排空舊 handle，再以新路徑接回一次（0.5.2）。
+    /// 手動 attach 恰好開一次；取消之前就已成功交給 actor 的一般開埠先排空舊 handle，再以新路徑接回一次（0.5.2：改指的重開
+    /// 期間 `last_error` 保留 DEVICE_REBOUND_REQUIRED，進 READY 才清除）。
     fn assert_retargeted(&mut self, what: &str, outcome: Outcome, path: &str) {
         let handed_over = self.source == Source::AttachCommit
             || outcome == Outcome::Opened
@@ -565,7 +571,7 @@ impl World {
             let _ = self.take_reply(what);
         }
         if handed_over {
-            self.assert_reopened_once(what, path);
+            self.assert_reopened_with(what, path, "DEVICE_REBOUND_REQUIRED");
             return;
         }
         self.assert_settled_detached(what, "DEVICE_REBOUND_REQUIRED");
@@ -782,7 +788,12 @@ fn v053_single_handle_event_sequences() {
                     w.plug(&path);
                     w.retarget(MOVED);
                     w.settle(outcome);
-                    w.assert_retargeted("拔→插→改指", outcome, MOVED);
+                    if source == Source::External {
+                        // 拔除時 actor 已停止這次外部 attach，改指到達時只剩等舊 handle 關閉的重插：以最後的路徑接回一次。
+                        w.assert_reopened_once("拔→插→改指", MOVED);
+                    } else {
+                        w.assert_retargeted("拔→插→改指", outcome, MOVED);
+                    }
                 },
             );
             table.cell(
@@ -961,6 +972,42 @@ fn v053_single_handle_released_attach_in_flight() {
             assert_eq!(w.last_error(), "RELEASED", "{name}：last_error");
             assert_eq!(w.live, 0, "{name}：handle 已關閉");
             assert_eq!(w.opened, Vec::<String>::new(), "{name}：不自動接回");
+            w.assert_single(name);
+        });
+    }
+    // 已開埠、unreleased 落盤中拔除：落盤成功即離開 RELEASED，handle 只關閉；落盤失敗維持 RELEASED。
+    for (name, replug, saved) in [
+        ("落盤中拔除、落盤成功", false, true),
+        ("落盤中拔除又插回、落盤成功", true, true),
+        ("落盤中拔除、落盤失敗", false, false),
+    ] {
+        table.cell(name.into(), || {
+            let mut w = World::released_attach();
+            w.source = Source::AttachCommit;
+            w.h.defer_state_commits();
+            w.h.bridge_ok();
+            w.unplug();
+            if replug {
+                w.plug(REAL_PATH);
+            }
+            assert_eq!(w.state(), "RELEASED", "{name}：結算前");
+            assert_eq!(w.opened, Vec::<String>::new(), "{name}：結算前不得另開");
+            w.settle(if saved {
+                Outcome::Opened
+            } else {
+                Outcome::Cancelled
+            });
+            let reply = w.take_reply(name);
+            assert_eq!(reply.is_ok(), saved, "{name}：{reply:?}");
+            if replug {
+                w.assert_reopened_once(name, REAL_PATH);
+            } else if saved {
+                w.assert_settled_detached(name, "DEVICE_REMOVED");
+            } else {
+                assert_eq!(w.state(), "RELEASED", "{name}：最終狀態");
+                assert_eq!(w.last_error(), "RELEASED", "{name}：last_error");
+                assert_eq!(w.live, 0, "{name}：handle 已關閉");
+            }
             w.assert_single(name);
         });
     }
@@ -1242,8 +1289,9 @@ impl RigWorld {
                     m.session_last_error("COM0").as_deref()
                         == Some("ATTACH_FAILED:FileNotFoundError")
                 });
+                // 同一個假裝置重新出現：`install_shell_replies` 的 prompt 回應只送一次、已在第一次登入用掉，改為常駐回應。
                 let device = m.serial.add_device(RIG_OLD);
-                install_shell_replies(&device);
+                device.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
                 base = m.events().len();
                 let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
                     m.clock.advance(Duration::from_secs(1));
@@ -1301,6 +1349,22 @@ impl RigWorld {
         } else {
             "READY"
         }
+    }
+
+    /// 以新路徑插回。fallback session 的裝置在新路徑同樣沒有 prompt 回應；其他來源的可登入。
+    fn replug_new(&self) {
+        if self.source != RigSource::External {
+            self.m.retarget_by_id_no_wait(&self.by_id, RIG_NEW);
+            return;
+        }
+        self.m.serial.add_device(RIG_NEW);
+        let mut online = self.m.snapshot();
+        for (by_id, info) in &mut online {
+            if *by_id == self.by_id {
+                info.real_path = RIG_NEW.to_string();
+            }
+        }
+        self.m.mgr.update_devices(&online);
     }
 
     /// actor 已處理完先前送出的所有控制事件。
@@ -1407,7 +1471,7 @@ fn v053_single_handle_manager_matrix() {
                     }
                     Event::ReplugNew => {
                         w.m.mgr.update_devices(&[]);
-                        w.m.retarget_by_id_no_wait(&w.by_id, RIG_NEW);
+                        w.replug_new();
                     }
                     Event::Retarget => w.m.retarget_by_id_no_wait(&w.by_id, RIG_NEW),
                     Event::MissingOnly => unreachable!("manager 必定接著送 DeviceDetached"),

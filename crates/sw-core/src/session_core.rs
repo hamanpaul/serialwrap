@@ -694,9 +694,16 @@ pub struct SessionCore {
     /// （改指的停止、期間沒有收到 `DeviceAttached`）；清除點：吸收一次 `DeviceAttached`、任何 `DeviceDetached`、
     /// `mark_missing_device`、`begin_stop`、attach／recover／bind 請求、接受保管或外部 attach。
     rebound_absorb_attach: bool,
-    /// issue 384：開埠在途的停止（`pending_open_stop`）期間已收到 `DeviceAttached`（狀態不是 DETACHED 而未開埠）；同一次
-    /// 改指的 `DeviceAttached` 已經到過，停止收斂時不再吸收下一個。建立 `pending_open_stop` 與其收尾時歸零。
+    /// issue 384：開埠在途的停止（`pending_open_stop`，或由它轉成的 `StopOp::from_open`）期間已收到 `DeviceAttached`（狀態
+    /// 不是 DETACHED 而未開埠）；同一次改指的 `DeviceAttached` 已經到過，停止收斂時不再吸收下一個。拔除的停止則表示裝置已
+    /// 插回，收斂後接回（BC-40 的 O3）。建立 `pending_open_stop`、任何 `DeviceDetached` 與停止收尾時歸零。
     attach_seen_during_open_stop: bool,
+    /// BC-40（O2、O3、O5）：開埠在途時裝置被拔除或自清單消失，見 `OpenRemoval`。設定點：`note_open_removal`、
+    /// `device_attached`（在途的開埠已不是目前路徑）；清除點：在途結算（`finish_open_removal`）、停止接管（`begin_stop`）、
+    /// 改綁（`apply_bind`）。
+    open_removal: Option<OpenRemoval>,
+    /// BC-40（O3）：在途的開埠已結算而裝置已插回；舊 handle 確認關閉後才重新 attach（`resume_after_removal`）。
+    reattach_after_settle: bool,
     /// SPEC-GAP 2：目前 release 停止的身分與首次期限（實時，`WaitAck::Release`）。
     release_wait_rt: Option<(StopId, std::time::Instant)>,
     /// release 的 RPC 期限種子，僅在同步建立等待時供 `ensure_release_wait_rt` 消費。
@@ -1040,6 +1047,7 @@ enum PendingCommit {
         opened: OpenedBridge,
         reply: Reply,
         previous_state: SessionState,
+        session_attach: bool,
     },
     AttachFailed {
         id: u64,
@@ -1051,6 +1059,16 @@ struct PendingBindCommit {
     id: u64,
     waiters: Vec<Reply>,
     response: PyDict,
+}
+
+/// BC-40（O2、O3、O5）：開埠在途（`open_in_flight`）時裝置離線的紀錄。在途的開埠結算之前不改狀態、不另開；結算後 handle 一律
+/// 關閉，session 收斂為 DETACHED，期間已插回者等舊 handle 確認關閉後才重新 attach。
+#[derive(Clone, Copy, Debug)]
+struct OpenRemoval {
+    /// 已收到 `DeviceDetached`：收斂時寫 `DEVICE_REMOVED`；只有清單判定消失（`DeviceMissing`）時沿用 `DEVICE_NOT_FOUND`。
+    detached: bool,
+    /// 之後又收到 `DeviceAttached`。
+    replugged: bool,
 }
 
 struct RetiredStop {
@@ -1157,6 +1175,8 @@ impl SessionCore {
             open_cancel_cause_pending: false,
             rebound_absorb_attach: false,
             attach_seen_during_open_stop: false,
+            open_removal: None,
+            reattach_after_settle: false,
             release_wait_rt: None,
             release_deadline_seed: None,
             release_claim: None,
@@ -1933,6 +1953,8 @@ impl SessionCore {
                 self.arm_panic_on_next_events(count);
             }
         }
+        // BC-40（O2、O3）：所有開埠終態、保管終態與排空回條都在這裡收斂，不逐一列舉來源。
+        effects.0.extend(self.settle_open_removal(now));
         if !finalize {
             return effects;
         }
@@ -2340,6 +2362,9 @@ impl SessionCore {
         }
         // issue 384（BC-40）：停止本身就是取消原因已到或新的生命週期事件，之前的取消原因與吸收窗口一律結束。
         self.clear_rebound_markers();
+        // BC-40：停止接管在途的開埠，拔除標記由停止的收尾取代；拔除後已插回者只有 clear 需要記得（收尾後接回）。
+        let open_removal = self.open_removal.take();
+        self.reattach_after_settle = false;
         // 單次在途（DR-8 d）：停止待決時，舊路徑回條到達也不重開。
         self.reopen_after_retired = false;
         // P8 Task 8（SC-32）：停止是 flash 結束路徑之一，無條件清 Fence／Ownership 的 flash_mode。
@@ -2436,6 +2461,11 @@ impl SessionCore {
                 && !matches!(&self.pending_commit, Some(PendingCommit::Attach { .. }))
                 && self.retired_drains.is_empty();
             if w6_clear {
+                // clear 不取消 W6 作業：拔除標記留到該作業結算，`CLEARED` 不改寫成 `DEVICE_REMOVED`。
+                self.open_removal = open_removal.map(|removal| OpenRemoval {
+                    detached: false,
+                    ..removal
+                });
                 return Effects(self.finish_stop_without_worker(
                     kind,
                     waiter.into_iter().collect(),
@@ -2459,7 +2489,8 @@ impl SessionCore {
                 self.next_stop_id = self.next_stop_id.saturating_add(1);
                 let id = StopId(self.next_stop_id);
                 let generation = self.generations.bridge_generation;
-                self.attach_seen_during_open_stop = false;
+                self.attach_seen_during_open_stop = kind == StopKind::Clear
+                    && open_removal.is_some_and(|removal| removal.replugged);
                 self.pending_open_stop = Some(PendingOpenStop {
                     id,
                     generation,
@@ -2624,6 +2655,7 @@ impl SessionCore {
             already_released,
             aborted_op,
             post_kind: None,
+            from_open: false,
         });
         self.invalidate_self_test_evidence();
         self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
@@ -3050,6 +3082,7 @@ impl SessionCore {
                 opened,
                 reply,
                 previous_state,
+                session_attach,
                 ..
             } => match result {
                 Ok(()) => {
@@ -3076,6 +3109,20 @@ impl SessionCore {
                     self.released_reason = PyValue::Null;
                     self.pending_release = None;
                     self.pending_attach = None;
+                    if self.open_removal.is_some() {
+                        // BC-40（O2）：落盤期間裝置已拔除：unreleased 已寫入，離開 RELEASED；handle 只關閉、不接手。
+                        let opened_path = opened.real_path.clone();
+                        if self.state == SessionState::Released {
+                            self.set_last_error(None, None);
+                        }
+                        self.set_state(SessionState::Detached, now);
+                        let mut effects = self.retire_opened_bridge(opened);
+                        self.finish_open_removal(now);
+                        let response =
+                            self.removed_attach_reply(session_attach, &opened_path, None, now);
+                        effects.push(Effect::Reply(reply, Ok(response)));
+                        return effects;
+                    }
                     // Python `attach_device` 於 `:3599` 設 ATTACHING，setter 寫入當下時間（`:617-620`）後才產生回應（`:3602`）。
                     // Python 同處清除 last_error（契約：RELEASED 由 device.attach 清除），須早於回應。
                     self.set_last_error(None, None);
@@ -3150,10 +3197,15 @@ impl SessionCore {
         // issue 384：裝置已不在快照，改指的 `DeviceAttached` 不會再來；取消原因留給隨後的 `DeviceDetached`。
         self.rebound_absorb_attach = false;
         self.cancel_not_found_retry();
-        if self.state == SessionState::Released
-            || self.generations.conn_epoch.is_some()
-            || self.stop.is_some()
-        {
+        // BC-40（O5）：停止流程或開埠在途時不直接改成 DETACHED，由停止的收尾或在途的結算收斂。
+        if self.generations.conn_epoch.is_some() || self.drain_in_progress() {
+            return;
+        }
+        if self.removable_open_in_flight() {
+            self.note_open_removal(false);
+            return;
+        }
+        if self.state == SessionState::Released {
             return;
         }
         self.reattach_pending = false;
@@ -3168,13 +3220,27 @@ impl SessionCore {
 
     /// `DeviceDetached` 的套用（Python `_detach_by_id`）：非 RELEASED／DETACHED 時設 last_error 並進 drain。
     fn device_detached(&mut self, by_id: &str, reason: DetachReason, now: Mono) -> Vec<Effect> {
-        if by_id != self.profile.device_by_id || self.state == SessionState::Released {
+        if by_id != self.profile.device_by_id {
+            return Vec::new();
+        }
+        if self.state == SessionState::Released {
+            if self.removable_open_in_flight() {
+                // BC-40（O2）：RELEASED 上的 `device.attach` 開埠在途：拔除或改指後不接手，結算時關閉 handle、維持 RELEASED
+                // （Python `attach_device` 取得 handle 後重驗裝置，`origin/main:sw_core/session_manager.py:3576-3631`）。
+                self.note_open_removal(true);
+            }
             return Vec::new();
         }
         // issue 384（BC-40）：任何 `DeviceDetached` 都結束上一次改指的吸收窗口；之後要吸收的是這一次改指隨後的
         // `DeviceAttached`，開埠停止期間先前收到的 `DeviceAttached` 不再算數。
         self.rebound_absorb_attach = false;
         self.attach_seen_during_open_stop = false;
+        if matches!(reason, DetachReason::Removed)
+            && self.removable_open_in_flight()
+            && (self.state == SessionState::Detached || self.open_removal.is_some())
+        {
+            return self.open_removed();
+        }
         if self.state == SessionState::Detached {
             if std::mem::take(&mut self.open_cancel_cause_pending) {
                 // 開埠被取消後已收斂為 DETACHED，取消原因此時才到：照 Python `_detach_by_id` 對沒有 bridge 的 session 寫入
@@ -3191,18 +3257,18 @@ impl SessionCore {
                 }
                 return Vec::new();
             }
-            // issue 384（BC-40）：改指時 DETACHED 上的 attach RPC 仍在等開埠結果（`pending_attach`＋`open_real_path`）。
+            // issue 384（BC-40）：改指時 DETACHED 上仍有開埠在途（等開埠結果或落盤的 attach RPC、W6 外部 attach）。
             // Python `_detach_by_id` 對 DETACHED session 照樣以 `_begin_drain_locked` 等在途的 attach 作業
             // （`origin/main:sw_core/session_manager.py:4443-4473`）；照一般停止等開埠終態，同一次改指隨後的
-            // `DeviceAttached` 不在舊開埠在途時另開新路徑。拔除維持 0.5.2（在途 attach 期間的 `device.attach` 回
-            // DEVICE_NOT_PRESENT，審查 P8-140c92e-1）；OD-63 佔位的 attach 不在此列。
-            let attach_waiting = matches!(reason, DetachReason::Rebound)
-                && self.open_real_path.is_some()
-                && self
-                    .pending_attach
-                    .as_ref()
-                    .is_some_and(|pending| pending.placeholder.is_none());
-            if !attach_waiting {
+            // `DeviceAttached` 不在舊開埠在途時另開新路徑。拔除由 `open_removed` 處理：在途期間的 `device.attach` 仍回
+            // DEVICE_NOT_PRESENT（審查 P8-140c92e-1）。OD-63 佔位的 attach 不在此列。
+            if matches!(reason, DetachReason::Removed) {
+                // BC-40（O4）：沒有 bridge 也沒有開埠在途的 DETACHED 收到拔除，照 Python `_detach_session_locked` 寫入原因
+                // （`:2706`、`:4469-4470`）。
+                self.record_device_removed();
+                return Vec::new();
+            }
+            if !self.removable_open_in_flight() {
                 return Vec::new();
             }
         }
@@ -4660,6 +4726,9 @@ impl SessionCore {
         persist: bool,
     ) -> Vec<Effect> {
         self.cancel_not_found_retry();
+        // BC-40：拔除標記屬於舊綁定。
+        self.open_removal = None;
+        self.reattach_after_settle = false;
         if self.state == SessionState::Released {
             self.release_persist_pending = false;
             self.pending_release = None;
@@ -4738,12 +4807,17 @@ impl SessionCore {
         if self.shutdown_requested {
             return Vec::new();
         }
+        if self.open_removal.is_some() && self.removable_open_in_flight() {
+            // BC-40（O1、O3）：拔除前送出的開埠還沒結算，只記下已插回；結算並關閉後才開新的（`resume_after_removal`）。
+            self.note_open_replugged(real_path);
+            return Vec::new();
+        }
         if self.state == SessionState::Released {
             return Vec::new();
         }
         let awaiting = self.reattach_pending && self.state == SessionState::Attaching;
         if self.state != SessionState::Detached && !awaiting {
-            if self.pending_open_stop.is_some() {
+            if self.pending_open_stop.is_some() || self.stop.as_ref().is_some_and(|s| s.from_open) {
                 // issue 384：改指的 `DeviceAttached` 在開埠在途的停止期間到達（不開埠）；停止收斂時不再吸收下一個。
                 self.attach_seen_during_open_stop = true;
             }
@@ -4761,6 +4835,17 @@ impl SessionCore {
             // issue 384（BC-40）：改指已取消在途的 attach 並收斂為 DETACHED＋DEVICE_REBOUND_REQUIRED；同一次改指的
             // `DeviceAttached` 只更新裝置事實、不開埠（Python `_spawn_attach` 遇同 by_id 在途作業即去重，
             // `origin/main:sw_core/session_manager.py:4115-4116`）。之後由 `session.attach` 等操作或下一次裝置事件接回。
+            return Vec::new();
+        }
+        if let Some(in_flight) = self.actor_open_path().map(str::to_string) {
+            // BC-40（O1）：DETACHED 上的 attach RPC 還在等開埠結果或落盤，不另送開埠。路徑相同者由該次開埠接手；路徑已變者
+            // 結算時關閉舊 handle，再以目前路徑開（O3）。
+            if in_flight != real_path {
+                self.open_removal = Some(OpenRemoval {
+                    detached: true,
+                    replugged: true,
+                });
+            }
             return Vec::new();
         }
         if self.close_unconfirmed() {
@@ -4863,6 +4948,8 @@ impl SessionCore {
             let mut effects = self.reply_cancelled_attach(now);
             effects.extend(self.retire_opened_bridge(result.expect("已確認成功的開埠")));
             effects
+        } else if self.open_removal.is_some() && self.pending_open_stop.is_none() {
+            self.removed_open_finished(result, now)
         } else {
             self.bridge_opened_inner(epoch_hint, result, now)
         };
@@ -4970,6 +5057,7 @@ impl SessionCore {
                         opened,
                         reply: pending.reply,
                         previous_state: pending.previous_state,
+                        session_attach: pending.session_attach,
                     });
                     return vec![Effect::Persist {
                         commit_id: id,
@@ -5123,6 +5211,7 @@ impl SessionCore {
             already_released,
             aborted_op: None,
             post_kind,
+            from_open: true,
         });
         self.deps.fence.with(|f| {
             f.active_epoch = None;
@@ -5165,12 +5254,223 @@ impl SessionCore {
     /// | `external_attach` | 出生即接管、`AcceptCustody`、`BeginExternalAttach` | 保管開埠的 `BridgeOpened`、`CustodyClaimed`（沒有保管開埠在途時）、W6 worker 的 `CustodyTerminal` |
     /// | `PendingCommit::Attach` | 開埠成功、落盤中 | 落盤回條 |
     ///
-    /// 每個清除點之後都會收斂停止（`finish_pending_open_stop` 或 `try_converge`），沒有任何標記時不建立停止。
+    /// 每個清除點之後都會收斂停止（`finish_pending_open_stop` 或 `try_converge`）與在途時的拔除（`settle_open_removal`），
+    /// 沒有任何標記時不建立停止。
     fn open_in_flight(&self) -> bool {
-        self.open_real_path.is_some()
-            || self.pending_attach.is_some()
-            || self.external_attach.is_some()
-            || matches!(&self.pending_commit, Some(PendingCommit::Attach { .. }))
+        self.actor_open_path().is_some() || self.external_attach.is_some()
+    }
+
+    /// 本 session 自己送出、尚未結算的開埠（含等落盤的 attach）所用的路徑；不含等 offer 的外部保管。
+    fn actor_open_path(&self) -> Option<&str> {
+        self.open_real_path
+            .as_deref()
+            .or_else(|| {
+                self.pending_attach
+                    .as_ref()
+                    .map(|pending| pending.real_path.as_str())
+            })
+            .or(match &self.pending_commit {
+                Some(PendingCommit::Attach { opened, .. }) => Some(opened.real_path.as_str()),
+                _ => None,
+            })
+    }
+
+    // BC-40（擁有者 0.5.3「同一塊板同一時間只能有一個 handle」）：開埠在途時的拔除與重插。
+    //
+    // | 規則 | 位置 |
+    // |---|---|
+    // | O1 在途結算前不另送開埠 | `device_attached`、`attach_request`、`recover_request`、`reprobe_tick`、`begin_external_attach` |
+    // | O2 在途時拔除：成功的 handle 立即關閉，收斂 DETACHED＋DEVICE_REMOVED | `open_removed` → `removed_open_finished`／`state_committed`／`custody_offer` |
+    // | O3 拔除後插回：舊的結算並關閉後才開新的 | `note_open_replugged` → `resume_after_removal` |
+    // | O4 DETACHED 收到拔除 | `record_device_removed` |
+    // | O5 清單判定消失不直接改狀態 | `mark_missing_device` |
+    //
+    // 停止流程（release、shutdown、clear、改指、改綁）一旦開始就接管在途的開埠，標記由 `begin_stop`／`apply_bind` 取走。
+
+    /// 可由拔除標記處理的開埠在途：沒有 bridge、沒有停止流程接管，也不是 OD-63 佔位（其開埠由 `RetirePlaceholder` 重驗裝置）。
+    fn removable_open_in_flight(&self) -> bool {
+        self.open_in_flight()
+            && self.generations.conn_epoch.is_none()
+            && !self.drain_in_progress()
+            && self
+                .pending_attach
+                .as_ref()
+                .is_none_or(|pending| pending.placeholder.is_none())
+    }
+
+    /// 記下開埠在途時的離線；同一次拔除依序有 `DeviceMissing` 與 `DeviceDetached`，之前的插回不再算數。
+    fn note_open_removal(&mut self, detached: bool) {
+        self.open_removal = Some(OpenRemoval {
+            detached: detached || self.open_removal.is_some_and(|removal| removal.detached),
+            replugged: false,
+        });
+    }
+
+    /// 拔除標記存在而裝置已插回：更新裝置事實，不開埠。
+    fn note_open_replugged(&mut self, real_path: &str) {
+        self.device_present = true;
+        self.known_real_path = Some(real_path.to_string());
+        self.open_cancel_cause_pending = false;
+        if let Some(removal) = self.open_removal.as_mut() {
+            removal.replugged = true;
+        }
+    }
+
+    /// O2：開埠在途時的拔除。只留標記並取消本 session 的保管紀錄；結算由 `settle_open_removal` 收斂。
+    fn open_removed(&mut self) -> Vec<Effect> {
+        self.open_cancel_cause_pending = false;
+        self.note_open_removal(true);
+        // G8（#243）：拔除在沒有 bridge 時歸零非同步 reboot 的證據等待（同 `begin_stop` 的拔除）。
+        self.quiet.boot_evidence_wait_until = 0;
+        if self.state == SessionState::Detached {
+            self.record_device_removed();
+        }
+        self.claim_removed_custody()
+    }
+
+    /// 對仍由本 session 持有的保管紀錄發一次 `ClaimForStop{Device}`（C5、C6）。
+    fn claim_removed_custody(&mut self) -> Vec<Effect> {
+        let Some(token) = self.external_attach.filter(|_| !self.external_claimed) else {
+            return Vec::new();
+        };
+        self.external_claimed = true;
+        vec![Effect::ClaimForStop {
+            token,
+            cancel: crate::custody::CustodyCancel::Device,
+            release_deadline: None,
+        }]
+    }
+
+    /// O4：寫入 `DEVICE_REMOVED`；契約標為終局的錯誤（要人處理才會清除）比「裝置不在」更具體，不覆寫。
+    fn record_device_removed(&mut self) {
+        let terminal = self
+            .last_error
+            .as_deref()
+            .and_then(sw_proto::session_last_errors::SessionLastError::parse)
+            .is_some_and(|error| error.is_terminal());
+        if !terminal {
+            self.set_last_error(Some("DEVICE_REMOVED".into()), None);
+        }
+    }
+
+    /// O2：拔除後，在途的開埠回報終態。成功的 handle 立即關閉；失敗不進 issue 300 的重試、不寫 `ATTACH_FAILED`。
+    fn removed_open_finished(
+        &mut self,
+        result: Result<OpenedBridge, OpenFailure>,
+        now: Mono,
+    ) -> Vec<Effect> {
+        let open_path = self.open_real_path.take();
+        self.cancel_not_found_retry();
+        let pending = self.pending_attach.take();
+        let (mut effects, failure) = match result {
+            Ok(opened) => (self.retire_opened_bridge(opened), None),
+            Err(failure) => (Vec::new(), Some(failure)),
+        };
+        self.finish_open_removal(now);
+        if let Some(pending) = pending {
+            let open_path = open_path.as_deref().unwrap_or(&pending.real_path);
+            let response =
+                self.removed_attach_reply(pending.session_attach, open_path, failure, now);
+            effects.push(Effect::Reply(pending.reply, Ok(response)));
+        }
+        effects
+    }
+
+    /// 拔除後等待中的 attach RPC 的回覆，照 Python `attach_device`：開埠本身失敗依原因回覆
+    /// （`origin/main:sw_core/session_manager.py:3510-3567`）；取得 handle 或被取消後重驗裝置，不在或路徑不同回
+    /// DEVICE_NOT_PRESENT，路徑相同但作業已取消回 SESSION_RECOVERING（`:3576-3631`）。`session.attach` 在裝置不在時回
+    /// DEVICE_NOT_FOUND（`attach_session`）。
+    fn removed_attach_reply(
+        &self,
+        session_attach: bool,
+        open_path: &str,
+        failure: Option<OpenFailure>,
+        now: Mono,
+    ) -> PyDict {
+        let com = &self.profile.com;
+        let current = self.device_present
+            && self
+                .known_real_path
+                .as_deref()
+                .is_some_and(|path| path == open_path);
+        match failure {
+            Some(OpenFailure::Held(holder) | OpenFailure::AccessDenied(holder)) => {
+                Self::still_held_reply(com, holder.pids)
+            }
+            _ if session_attach && !self.device_present => {
+                self.error_session("DEVICE_NOT_FOUND", now)
+            }
+            _ if session_attach => self.session_recovering_reply(now),
+            Some(OpenFailure::NotFound) => self.device_not_present_reply(com),
+            None | Some(OpenFailure::Cancelled | OpenFailure::CloseBlocked) if !current => {
+                self.device_not_present_reply(com)
+            }
+            _ => self.session_recovering_reply(now),
+        }
+    }
+
+    /// 拔除標記的結算：在途的開埠已到終態。`RELEASED` 不變；其餘收斂為 DETACHED，期間已插回者排定重新 attach。
+    fn finish_open_removal(&mut self, now: Mono) {
+        let Some(removal) = self.open_removal.take() else {
+            return;
+        };
+        if self.state == SessionState::Released {
+            return;
+        }
+        self.reattach_pending = false;
+        self.reopen_after_retired = false;
+        self.attached_real_path = None;
+        if removal.detached {
+            self.record_device_removed();
+        } else if self.last_error.is_none() {
+            self.set_last_error(Some("DEVICE_NOT_FOUND".into()), None);
+        }
+        self.set_state(SessionState::Detached, now);
+        if self.detached_at.is_none() {
+            self.detached_at = Some(self.wall_iso());
+        }
+        self.reattach_after_settle = removal.replugged && self.device_present;
+    }
+
+    /// 每個事件處理完後的收斂點：在途開埠已結算者收尾拔除標記，舊 handle 都確認關閉後重新 attach。
+    fn settle_open_removal(&mut self, now: Mono) -> Vec<Effect> {
+        if self.open_removal.is_some() && !self.open_in_flight() {
+            self.finish_open_removal(now);
+        }
+        if !self.reattach_after_settle {
+            return Vec::new();
+        }
+        self.resume_after_removal(now)
+    }
+
+    /// O3：裝置已插回，舊的開埠已結算；等舊 handle 確認關閉後交 manager 再解析、重新 attach 一次。其他操作已接手（新的開埠、
+    /// 停止、release）或裝置又離線者不再接回。
+    fn resume_after_removal(&mut self, now: Mono) -> Vec<Effect> {
+        let superseded = self.open_in_flight()
+            || self.reattach_pending
+            || self.reopen_after_retired
+            || self.generations.conn_epoch.is_some()
+            || self.drain_in_progress()
+            || self.shutdown_requested
+            || !self.device_present
+            || !matches!(self.state, SessionState::Attaching | SessionState::Detached);
+        if superseded {
+            self.reattach_after_settle = false;
+            return Vec::new();
+        }
+        if !self.retired_drains.is_empty()
+            || !self.bind_waits.is_empty()
+            || self.close_unconfirmed()
+            || !matches!(
+                self.handoff_freeze_state(),
+                crate::admission::HandoffFreezeState::Open
+            )
+        {
+            return Vec::new();
+        }
+        self.reattach_after_settle = false;
+        self.set_last_error(None, None);
+        self.request_reattach(now)
     }
 
     /// issue 384：結束開埠取消後的取消原因等待與改指吸收窗口（新的 attach／recover／bind／停止等生命週期事件）。
@@ -5318,11 +5618,18 @@ impl SessionCore {
         self.queue_registered = false;
         let kind = pending.post_kind.unwrap_or(pending.kind);
         let mut effects = Vec::new();
+        // 停止期間最後一次拔除或改指之後裝置又插回。
+        let replugged = attach_seen && self.device_present && !self.shutdown_requested;
         match kind {
             StopKind::Removed => {
-                self.device_present = false;
-                self.known_real_path = None;
-                self.set_last_error(Some("DEVICE_REMOVED".into()), None)
+                self.set_last_error(Some("DEVICE_REMOVED".into()), None);
+                if replugged {
+                    // BC-40（O3）：保留插回的裝置事實，收斂後接回。
+                    self.reattach_after_settle = true;
+                } else {
+                    self.device_present = false;
+                    self.known_real_path = None;
+                }
             }
             StopKind::Rebound => {
                 self.set_last_error(Some("DEVICE_REBOUND_REQUIRED".into()), None);
@@ -5353,6 +5660,8 @@ impl SessionCore {
                     }
                 } else {
                     self.set_last_error(Some("CLEARED".into()), None);
+                    // BC-40（O3）：clear 前後拔除又插回的裝置在收斂後接回，插回通知不會再來一次。
+                    self.reattach_after_settle = replugged;
                 }
             }
             _ => {}
@@ -5637,6 +5946,22 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         if !self.can_accept_external(&by_id) {
+            if self.open_removal.is_some()
+                && self.removable_open_in_flight()
+                && self.device_delivery_current(&by_id, &real_path, self.binding_generation)
+            {
+                // BC-40（O3）：舊的在途開埠還沒結算，不接受新的外部 attach；記下裝置已插回，結算後再接回。
+                self.note_open_replugged(&real_path);
+            } else if self.state == SessionState::Detached
+                && !self.open_in_flight()
+                && !self.retired_drains.is_empty()
+                && self.device_delivery_current(&by_id, &real_path, self.binding_generation)
+            {
+                // 同上，但在途的開埠已結算、舊 handle 還沒確認關閉。
+                self.device_present = true;
+                self.known_real_path = Some(real_path.clone());
+                self.reattach_after_settle = true;
+            }
             let mut result = self.ok_session(now);
             result.insert("ok", PyValue::Bool(false));
             return vec![Effect::Reply(reply, Ok(result))];
@@ -5716,6 +6041,10 @@ impl SessionCore {
             return Vec::new();
         }
         self.external_offer_pending = false;
+        if self.open_removal.is_some() {
+            // BC-40（O2）：等 offer 期間裝置已拔除：不開埠，只關閉紀錄；終態後由 `settle_open_removal` 收斂。
+            return self.claim_removed_custody();
+        }
         if !matches!(
             self.handoff_freeze_state(),
             crate::admission::HandoffFreezeState::Open
@@ -5746,10 +6075,10 @@ impl SessionCore {
             .is_some_and(|ph| ph.token == token && ph.phase == phase)
     }
 
-    /// 佔位 attach 的 DEVICE_STILL_HELD（Python `attach_device`：預掃 holder `holder_unknown:false`，開埠 Held 時
+    /// `device.attach` 的 DEVICE_STILL_HELD（一般與佔位 attach 共用；Python `attach_device`：預掃 holder `holder_unknown:false`，開埠 Held 時
     /// `holder_unknown` 為 pids 是否為空，`origin/main:sw_core/session_manager.py:3444-3453`、`:3510-3518`；鍵序
     /// ok／error_code／pids／holder_unknown／selector）。預掃只在 pids 非空時回覆，兩者皆等於 `pids.is_empty()`。
-    fn placeholder_held_reply(selector: &str, pids: Vec<u32>) -> PyDict {
+    fn still_held_reply(selector: &str, pids: Vec<u32>) -> PyDict {
         let holder_unknown = pids.is_empty();
         pydict! {
             "ok" => false,
@@ -5922,7 +6251,7 @@ impl SessionCore {
                 };
                 let response = match failure {
                     OpenFailure::Held(holder) | OpenFailure::AccessDenied(holder) => {
-                        Self::placeholder_held_reply(&echo, holder.pids)
+                        Self::still_held_reply(&echo, holder.pids)
                     }
                     OpenFailure::NotFound => self.device_not_present_reply(&echo),
                     OpenFailure::Other(error) if !stopping && !frozen && cancel.is_none() => {
@@ -6253,20 +6582,7 @@ impl SessionCore {
         match failure {
             OpenFailure::Held(holder) | OpenFailure::AccessDenied(holder) => {
                 self.set_state(pending.previous_state, now);
-                let holder_unknown = holder.pids.is_empty();
-                let response = pydict! {
-                    "ok" => false,
-                    "error_code" => "DEVICE_STILL_HELD",
-                    "pids" => PyValue::List(
-                        holder
-                            .pids
-                            .into_iter()
-                            .map(|pid| py_int(pid as i128))
-                            .collect(),
-                    ),
-                    "holder_unknown" => holder_unknown,
-                    "selector" => self.profile.com.clone()
-                };
+                let response = Self::still_held_reply(&self.profile.com, holder.pids);
                 vec![Effect::Reply(pending.reply, Ok(response))]
             }
             OpenFailure::NotFound => {
@@ -7196,8 +7512,7 @@ impl SessionCore {
         if self.shutdown_requested
             || self.stop.is_some()
             || self.pending_open_stop.is_some()
-            || self.pending_attach.is_some()
-            || self.open_real_path.is_some()
+            || self.actor_open_path().is_some()
         {
             return Vec::new();
         }
@@ -7322,6 +7637,12 @@ impl SessionCore {
                     // （`origin/main:sw_core/session_manager.py:2248-2252`），`reconcile_readiness` 的 `_spawn_attach` 因
                     // by_id 在 `_draining_by_ids` 早退（`:2513-2515`、`:4113-4114`）。
                     self.set_state(SessionState::Attaching, now);
+                    return Vec::new();
+                }
+                if !self.retired_drains.is_empty() {
+                    // BC-40（O1）：前一次開埠的 handle 尚未確認關閉，同 `device_attached` 與 recover：回條到了才重開。
+                    self.set_state(SessionState::Attaching, now);
+                    self.reopen_after_retired = true;
                     return Vec::new();
                 }
                 self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
@@ -7826,6 +8147,11 @@ impl SessionCore {
         }));
 
         self.recovering = false;
+        // 開埠在途時就建立的停止（`drain_opened_bridge`）期間，最後一次拔除之後裝置又插回。
+        let replugged = std::mem::take(&mut self.attach_seen_during_open_stop)
+            && stop.from_open
+            && self.device_present
+            && !self.shutdown_requested;
         if matches!(stop.kind, StopKind::Release | StopKind::Shutdown) {
             effects.extend(self.await_observed_custody(now).1);
         }
@@ -7906,8 +8232,13 @@ impl SessionCore {
                 }
             }
             StopKind::Removed => {
-                self.device_present = false;
-                self.known_real_path = None;
+                if replugged {
+                    // BC-40（O3）：保留插回的裝置事實，收斂後接回（`resume_after_removal`）。
+                    self.reattach_after_settle = true;
+                } else {
+                    self.device_present = false;
+                    self.known_real_path = None;
+                }
                 self.set_last_error(Some("DEVICE_REMOVED".into()), None);
                 self.set_state(SessionState::Detached, now);
                 for waiter in stop.waiters {
@@ -9786,8 +10117,7 @@ impl SessionCore {
                         "session" => core.session_value(now),
                     }
                 };
-                if self.open_real_path.is_some()
-                    || self.pending_attach.is_some()
+                if self.actor_open_path().is_some()
                     || self.close_unconfirmed()
                     // W6 worker 開埠／PROBE 中（等 offer）：同在途 attach（Python `_spawn_attach` 去重，`:4115-4116`）。
                     || self.external_offer_pending
