@@ -12,6 +12,7 @@ from sw_core.wal import WalWriter
 
 
 import pytest
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -70,7 +71,7 @@ class TestSpawnAttachGuard(_Base):
         called = threading.Event()
         with mock.patch.object(mgr, "_attach_by_id", side_effect=lambda *a, **k: called.set()) as attach_by_id:
             mgr._spawn_attach(by_id)
-            self.assertTrue(called.wait(timeout=2.0))  # deterministic：等事件而非賭時序
+            self.assertTrue(called.wait(timeout=EVENT_WAIT_S))  # deterministic：等事件而非賭時序
         attach_by_id.assert_called_once_with(by_id)
 
 
@@ -461,7 +462,7 @@ class TestAttachByIdReleasedBackstop(_Base):
         def _blocking_probe(bridge, profile, *a, **kw):
             # 進入 probe 窗口 → 通知主執行緒 → 等 release 完成後才回頭 commit
             in_probe.set()
-            assert release_done.wait(timeout=5.0)
+            assert release_done.wait(timeout=GATE_HOLD_S)
             return True, None
 
         with mock.patch("sw_core.session_manager.UARTBridge") as bridge_cls, \

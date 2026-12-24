@@ -15,6 +15,7 @@ from sw_core.config import SessionProfile
 from sw_core.session_manager import BackgroundCapture, SessionManager, SessionRuntime
 from sw_core.wal import WalWriter
 import pytest
+from wait_limits import GATE_HOLD_S, wait_until
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -114,7 +115,7 @@ def test_submit_admission_control_rejects_when_pending_full(monkeypatch):
     release = threading.Event()
 
     def _blocking_send(*_a, **_k):
-        release.wait(timeout=5.0)  # 卡住 worker，使命令停在 accepted/running（done_at 仍 None＝pending）
+        release.wait(timeout=GATE_HOLD_S)  # 卡住 worker，使命令停在 accepted/running（done_at 仍 None＝pending）
         return {"ok": True, "stdout": ""}
 
     arb = CommandArbiter(send_cb=_blocking_send)
@@ -144,11 +145,11 @@ def test_submit_pending_drains_allows_new_after_completion(monkeypatch):
             r = arb.submit(session_id="s", command="c", source="t", mode="fg", timeout_s=1.0)
             assert r.get("ok"), r
             # 等該命令被 worker 完成（done_at 設定）
-            for _ in range(200):
-                got = arb.get(r["cmd_id"])
-                if got["ok"] and got["command"].get("done_at"):
-                    break
-                time.sleep(0.005)
+            def _done(cmd_id=r["cmd_id"]):
+                got = arb.get(cmd_id)
+                return bool(got["ok"] and got["command"].get("done_at"))
+
+            assert wait_until(_done, interval=0.005), "命令未在安全網時限內完成"
         with arb._lock:
             assert arb._count_pending_locked("s") == 0
     finally:
@@ -201,7 +202,7 @@ def test_arbiter_history_converges_after_burst_without_more_submits(monkeypatch)
     gate = threading.Event()
 
     def _send(*_a, **_k):
-        gate.wait(timeout=5.0)  # 先卡住，讓 10 筆都停在 pending（done_at None＝不可淘汰）
+        gate.wait(timeout=GATE_HOLD_S)  # 先卡住，讓 10 筆都停在 pending（done_at None＝不可淘汰）
         return {"ok": True, "stdout": ""}
 
     arb = CommandArbiter(send_cb=_send)

@@ -13,6 +13,7 @@ from sw_core.session_manager import SessionManager
 from sw_core.wal import WalWriter
 from test_refine_ownership import RecordingBridge
 from test_transfer_portability import _LocalShellBridge
+from wait_limits import EVENT_WAIT_S
 
 pytestmark = []
 
@@ -86,7 +87,7 @@ def test_probe_keeps_competing_transfer_out_until_cleanup(tmp_path: Path) -> Non
     worker = threading.Thread(target=transfer)
     worker.start()
     try:
-        assert bridge.tx_started.wait(2), "工具探測尚未到達 TX 邊界"
+        assert bridge.tx_started.wait(EVENT_WAIT_S), "工具探測尚未到達 TX 邊界"
         writes_before = list(bridge.tx)
         result = manager.file_pull("COM0", remote_path="/tmp/other")
         assert result["error_code"] == "SESSION_BUSY"

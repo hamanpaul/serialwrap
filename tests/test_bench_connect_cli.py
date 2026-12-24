@@ -9,6 +9,7 @@ import textwrap
 
 import pytest
 
+from wait_limits import EVENT_WAIT_S
 from sw_core import cli
 
 # POSIX-only：sw_core/remote_tunnel.py:10 頂層 import fcntl，原生 Windows 無此模組；非 POSIX 整檔略過、不 import。
@@ -261,6 +262,8 @@ def test_remember_bench_endpoint_serializes_concurrent_updates_and_preserves_all
     def gated_load(path: str):
         payload, benches = real_load(path)
         try:
+            # 判準：正確實作以鎖序列化讀寫，兩方到不了同一個 barrier，此處本來就會逾時；
+            # 放長只會拖慢綠燈路徑，故保留短上限
             load_gate.wait(timeout=0.5)
         except threading.BrokenBarrierError:
             pass
@@ -270,7 +273,7 @@ def test_remember_bench_endpoint_serializes_concurrent_updates_and_preserves_all
 
     def worker(code: str, endpoint: str) -> None:
         try:
-            start_gate.wait(timeout=1.0)
+            start_gate.wait(timeout=EVENT_WAIT_S)
             cli._remember_bench_endpoint(code, endpoint)
         except BaseException as exc:  # pragma: no cover - asserted below
             errors.append(exc)
