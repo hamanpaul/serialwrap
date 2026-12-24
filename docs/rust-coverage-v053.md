@@ -6,17 +6,17 @@
 
 | 規則 | 工具怎麼做 |
 |---|---|
-| K1 分母 | 五個 crate（`sw-proto`、`sw-pal`、`sw-cli`、`sw-daemon`、`sw-core`）`src/` 內 LLVM coverage map 有記錄的行，Linux 與 Windows 取聯集。扣除測試碼**只看程式結構**：詞法掃描（略過註解、字串、字元、raw string）後，對每個屬性的 `cfg` 述詞做三值求值——在「`test`＝假、`feature = "test-fakes"`＝假」下，不論 `unix`／`windows` 都不成立者，才是測試碼（`#[cfg(test)]`、`#[cfg(feature = "test-fakes")]`、`any(test, feature = "test-fakes")`、`all(unix, feature = "test-fakes")`、`#[test]`…）。`any(windows, test)`、`not(test)`、`not(feature = "test-fakes")` 仍是產品碼。屬性附掛的節點（項目、`let`、區塊／`if`／`match` 陳述式、match 分支、欄位）以括號平衡決定範圍；無法判定時掃描回報錯誤，結果判「證據不足」，不猜。整檔扣除走模組樹：從 lib／bin 根沿 `mod x;` 往下走，被扣除的宣告引入的檔案（含 `fakes/`、`conformance/`、`test_support/`）整檔扣除；`Cargo.toml` 的 `[[bin]]` 有 `required-features = ["test-fakes"]` 者整棵扣除。名為 `fakes` 但沒有 cfg 掛鉤的模組是產品碼。 |
-| K2 合併 | 每個平台輸出目錄含 `lcov.info` 與 `meta.json`（commit、工作樹是否乾淨、`run_ok`、失敗的 binary、每個原始檔的 sha256）。缺平台、兩平台 commit 不同、工作樹不乾淨、`run_ok` 為假、lcov 引用的檔案與目前原始碼的 sha256 對不上或行號超出檔案行數、含產品碼函式的檔案不在任何 lcov 裡：一律「證據不足」（退出碼 3），不印單一平台數字當總數。 |
+| K1 分母 | 五個 crate（`sw-proto`、`sw-pal`、`sw-cli`、`sw-daemon`、`sw-core`）`src/` 內 LLVM coverage map 有記錄的行，Linux 與 Windows 取聯集。扣除測試碼**只看程式結構**：詞法掃描（略過註解、字串、字元、raw string）後，對每個屬性的 `cfg` 述詞做三值求值——在「`test`＝假、`feature = "test-fakes"`＝假」下，不論 `unix`／`windows` 都不成立者，才是測試碼（`#[cfg(test)]`、`#[cfg(feature = "test-fakes")]`、`any(test, feature = "test-fakes")`、`all(unix, feature = "test-fakes")`、`#[test]`…）。`any(windows, test)`、`not(test)`、`not(feature = "test-fakes")` 仍是產品碼。屬性附掛的節點（項目、`let`、區塊／`if`／`match` 陳述式、match 分支、欄位）以括號平衡決定範圍；無法判定時掃描回報錯誤，結果判「證據不足」，不猜。整檔扣除走模組樹：從 lib／bin 根沿 `mod x;` 往下走，被扣除的宣告引入的檔案（含 `fakes/`、`conformance/`、`test_support/`）整檔扣除；`Cargo.toml` 的 `[[bin]]` 有 `required-features = ["test-fakes"]` 者整棵扣除。名為 `fakes` 但沒有 cfg 掛鉤的模組是產品碼。扣除以行為單位，但只扣「整行的 token 都落在扣除區段內」的行：掛鉤後面（或前面）同一行還有產品敘述時整行保留在分母。 |
+| K2 合併 | 每個平台輸出目錄含 `lcov.info` 與 `meta.json`（commit、工作樹是否乾淨、`run_ok`、失敗的 binary、自檢結果、每個原始檔的 sha256、量測時的 coverage map 清單＝檔案 → DA 行數）。下列任一成立即「證據不足」（退出碼 3），不印單一平台數字當總數：缺平台；兩平台 commit 不同；工作樹不乾淨；`run_ok` 為假；自檢未通過或未執行；lcov 損壞（認不得的列、行號或次數不合法的 DA、記錄外的 DA、不成對的 `SF`／`end_of_record`、檔案在記錄中途結束——整份拒收，不丟掉壞列後照算）；lcov 與 coverage map 清單不符；lcov 引用的檔案與目前原始碼的 sha256 對不上或行號超出檔案行數；某平台沒有任何產品碼行；**某平台會編譯**、且含產品碼函式的檔案沒有出現在該平台的 lcov（缺另一平台時照樣檢查）。「會不會編譯」沿模組樹把 `unix`／`windows`／`target_os`／`target_family` 代入平台值求值，只有確定不編譯才免除。 |
 | K3 豁免 | `scripts/rust/coverage_v053/data/exemptions.json`，逐行登記（見下節）。行內容改變即失效；已被執行到的豁免是「過期豁免」；萬用字元、整檔、整函式、未知分類、空說明、重複登記一律拒收；任何問題都使判定失敗。 |
 | K4 門檻 | 100% ＝ 未覆蓋行 − 有效豁免 ＝ 0、豁免 ≤ 分母的 0.25%（`豁免 × 400 ≤ 分母`）。在達到之前，CI 用 `gate`：逐 crate「淨未覆蓋數不得比 `data/thresholds.json` 登記的多」，且該檔相對 base 分支只能往下調。 |
 | K5 輸出 | `judge`／`gate` 永遠列出：未扣豁免的百分比、扣除後的百分比、各平台各自的數字、豁免數；未達 100% 時不印「達標」，退出碼非 0（`gate` 例外：棘輪通過為 0，仍印「未滿 100%」）。 |
-| K6 執行 | 插樁後任何測試 binary 非 0 結束即量測失敗，不重跑、不放寬；仍跑完其餘 binary 以一次露出全部失敗。子行程計數：`LLVM_PROFILE_FILE` 由環境繼承、`%m` 合併、連續模式 `%c`（Linux，編譯加 `-C llvm-args=-runtime-counter-relocation`），被 abort／SIGKILL 的行程與 fork 後 exec 前的程式碼計數也留在檔案內，`selfcheck` 以真的 abort 的子行程驗證。合併用 `llvm-profdata merge --failure-mode=any`，空檔與未歸位的 `default_*.profraw` 都回報。 |
+| K6 執行 | 插樁後任何測試 binary 非 0 結束即量測失敗，不重跑、不放寬；仍跑完其餘 binary 以一次露出全部失敗。子行程計數：`LLVM_PROFILE_FILE` 由環境繼承、`%m` 合併、連續模式 `%c`（Linux 與 Windows，編譯加 `-C llvm-args=-runtime-counter-relocation`），被 abort／SIGKILL 的行程與 fork 後 exec 前的程式碼計數也留在檔案內，`selfcheck` 以真的 abort 的子行程驗證；任何平台自檢失敗都讓 `run_ok` 為假、退出碼非 0（Linux 立即停止；Windows 仍跑完建置與測試，讓 CI 看得到工具鏈狀況）。合併用 `llvm-profdata merge --failure-mode=any`，空檔與未歸位的 `default_*.profraw` 都回報。 |
 | K7 CI | `coverage-linux`、`coverage-windows`、`coverage-merge`（見下）。 |
 
 ### 計數檔遺失時結果偏高還是偏低
 
-偏低（行被判未覆蓋）。這個方向對門檻是「失敗安全」，但數字不真實，所以做了偵測：連續模式讓被殺的行程不再遺失計數；合併失敗即量測失敗；空檔、`default_*.profraw`（子行程環境被清空時落在 cwd）都列進 `meta.json` 的 `problems`；`selfcheck` 在每次 `run` 開頭驗證計數保留。仍可能遺失的情形：子行程在 `LLVM_PROFILE_FILE` 初始化之前就被殺。
+偏低（行被判未覆蓋）。這個方向對門檻是「失敗安全」，但數字不真實，所以做了偵測：連續模式讓被殺的行程不再遺失計數；合併失敗即量測失敗；空檔、`default_*.profraw`（子行程環境被清空時落在 cwd）都列進 `meta.json` 的 `problems`；`selfcheck` 在每次 `run` 開頭驗證計數保留，不通過即量測失敗。仍可能遺失、且沒有逐子行程偵測的情形：子行程在 `LLVM_PROFILE_FILE` 初始化之前就被殺。
 
 ## 本機怎麼跑（Linux）
 
@@ -30,6 +30,7 @@ python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-
 ```
 
 - 輸出目錄必須不存在或為空：`lcov.info`、`meta.json`、`run.tsv`（每個 binary 的結果）、`logs/`、`profraw/`、`merged.profdata`。
+- `--skip-selfcheck` 只供開發時迭代：結果的 `run_ok` 為假，`judge`／`gate` 拒收。
 - `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（呼叫一律記錄；除 `systemctl … show` 回應「單元未啟動」〔`MainPID=0`、`ActiveEnterTimestamp=` 為空，供 `handoff_stop` 前後比對〕外一律失敗），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
 - 一次只執行一個測試 binary。耗資源的建置與測試請自行包在工作站的資源佇列命令之下，例如 `heavy-slot <名稱> nice -n 10 python3 -m scripts.rust.coverage_v053 run …`。
 - 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（缺 Windows 時 `judge` 回「證據不足」，數字標註為僅供參考）。
@@ -69,10 +70,12 @@ python3 -m scripts.rust.coverage_v053 suggest --category closing_brace --reason 
 
 - `coverage-linux`：`gate_prereqs.sh --ci` 之後 `run --platform linux`，上傳 `coverage-data-linux`。
 - `coverage-windows`：`x86_64-pc-windows-msvc`（`x86_64-pc-windows-gnu` 的 1.96.1 沒有 profiler runtime），`run --platform windows`，上傳 `coverage-data-windows`。這個 job 尚未被 CI 實跑驗證；在它第一次成功之前不得列為必要檢查，失敗不擋 PR。
-- `coverage-merge`：`gate --allow-missing windows`。缺 Windows 時印出「Windows 未量」與「總數證據不足」，只以 Linux 基準做暫時門檻；Windows 證實可用後，移除 `--allow-missing windows` 並在 `thresholds.json` 登記 `union` 基準。
+- `coverage-merge`：`gate --allow-missing windows`。缺 Windows 時印出「Windows 未量」與「總數證據不足」，只以 Linux 基準做暫時門檻。Windows 輸入**自己表明量測沒成功**（沒有 `meta.json` 或 `lcov.info`、`run_ok` 為假、自檢未通過）時同樣降為「未量」並印出原因、不併入任何數字；宣稱成功卻損壞、commit 不同或對不上原始碼的資料仍是證據不足。`judge` 不做這個降級。
+- Windows job 第一次成功時，合併判定會因 `thresholds.json` 沒有 `union` 基準而退出 3：要在同一個 PR 依 CI 的量測資料登記 `union`，並移除 `--allow-missing windows`。
 
 ## 已知限制
 
 - **`cfg(not(feature = "test-fakes"))` 產品碼**：`--all-features` 量測不會編譯這些行，所以不在 coverage map 內。工具以結構掃描列出（`not_test_fakes_sites`）並使 100% 判定不成立，不讓它們無聲消失；要量到它們需要另一輪不帶 `test-fakes` 的建置。
 - **盲區函式**：從未實例化的泛型函式沒有 coverage map，行覆蓋率看不出來；工具列為 `blind_functions` 並使 100% 判定不成立。
+- **逐平台缺檔檢查的精度是「檔案」**：同一檔案內少了某些函式不會被這項檢查抓到（兩平台都量到時由 `blind_functions` 補）。無法判定平台的述詞（例如 `target_arch`、`debug_assertions`）與 inline `mod` 區塊內的 `#![cfg(...)]` 一律當作會編譯，可能造成假的「證據不足」，不會造成假的通過。
 - Windows 路徑（msvc 插樁、計數檔、`taskkill` 逾時處理）只有結構性測試，未在本機實跑；以 CI 的第一次結果為準。
