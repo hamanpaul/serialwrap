@@ -13,7 +13,7 @@
 常數解析涵蓋字面值、模組與函式內常數、參數預設值、類別屬性與 ``self.x`` 賦值、``tests/`` 內模組的
 匯入與四則運算；賦值含串接（``a = b = 1.0``）與等長 tuple／list 解包。名稱依 Python 作用域解析：
 巢狀函式的區域變數不影響外層、類別屬性在方法內只能經 ``self.``／``cls.``／類別名取得；同一作用域
-多次賦值（含參數預設值後重新賦值）取解析得到的最小值。
+多次賦值（含參數預設值後重新賦值）取解析得到的最小值（``acquire`` 的 ``-1`` 視為不設限）。
 解析不到的值（產品常數、執行期變數、函式呼叫與條件運算式的結果、迴圈變數、``+=``）不在本守門
 範圍；socket／``select`` 的 I/O 逾時亦同。
 結構性豁免只有輪詢間隔：``while`` 條件內的等待、``while`` 迴圈內只做 ``break``／``return``／
@@ -120,6 +120,12 @@ def _bindings(node: ast.AST):
         yield node.target, node.value
 
 
+def _shorter(first: float, second: float) -> float:
+    """取較短的上限；負值（``Lock.acquire`` 的 ``-1`` 表示不設限）不蓋掉非負值。"""
+    finite = [number for number in (first, second) if number >= 0]
+    return min(finite) if finite else min(first, second)
+
+
 def _assigned(statements: list[ast.stmt], env: dict[str, float], seeds: dict[str, float] | None = None) -> set[str]:
     """把本作用域的常數賦值寫進 ``env``；同名多次賦值（含 ``seeds`` 的參數預設值）取最小值。
 
@@ -131,7 +137,7 @@ def _assigned(statements: list[ast.stmt], env: dict[str, float], seeds: dict[str
         # 右側先全部求值再賦值（``a, b = b, a``）
         for target, number in [(t, _value(v, env)) for t, v in _bindings(node)]:
             if number is not None and isinstance(target, ast.Name):
-                local[target.id] = env[target.id] = min(number, local.get(target.id, number))
+                local[target.id] = env[target.id] = _shorter(number, local.get(target.id, number))
     return set(local)
 
 
@@ -147,7 +153,7 @@ def _instance_attributes(methods: list[ast.stmt], env: dict[str, float]) -> dict
                 if (number is not None and isinstance(target, ast.Attribute)
                         and isinstance(target.value, ast.Name) and target.value.id == "self"):
                     key = f"self.{target.attr}"
-                    out[key] = min(number, out.get(key, number))
+                    out[key] = _shorter(number, out.get(key, number))
     return out
 
 
@@ -217,6 +223,15 @@ def _local_signatures(tree: ast.Module) -> dict[str, list[str]]:
 
 def _call_timeout(call: ast.Call, env: dict[str, float], signatures: dict[str, list[str]]) -> float | None:
     """這個呼叫若是等待，回傳它的上限秒數。"""
+    seconds = _requested_timeout(call, env, signatures)
+    func = call.func
+    if seconds == -1 and isinstance(func, ast.Attribute) and func.attr == "acquire":
+        return None  # ``Lock.acquire`` 的 -1 是不設限
+    return seconds
+
+
+def _requested_timeout(call: ast.Call, env: dict[str, float], signatures: dict[str, list[str]]) -> float | None:
+    """呼叫式寫的逾時值（尚未解讀哨兵值）。"""
     func = call.func
     name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
     keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg}
@@ -329,7 +344,7 @@ class _Scanner(ast.NodeVisitor):
             for prefix in ("self.", "cls.", f"{node.name}."):
                 self.env[prefix + name] = number
         for key, number in _instance_attributes(node.body, body_env).items():
-            self.env[key] = min(number, self.env.get(key, number))
+            self.env[key] = _shorter(number, self.env.get(key, number))
         self.scope.append(node.name)
         self.generic_visit(node)
         self.scope.pop()
@@ -658,6 +673,7 @@ def test_tests_tree_has_no_unlisted_short_waits() -> None:
     "T = 1.0\nclass C:\n    T = 30.0\n    def f(self):\n        assert ev.wait(T)",
     "class C:\n    def setUp(self):\n        self.limit = 1.0\n    def f(self):\n        assert self.ev.wait(self.limit)",
     "class C:\n    LIMIT = 1.0\n    def f(self, timeout=LIMIT):\n        assert self.ev.wait(timeout)",
+    "def f(timeout=-1):\n    if fast:\n        timeout = 1.0\n    lock.acquire(timeout=timeout)",
 ], ids=[
     "wait", "wait_timeout_kw", "wait_not", "assert_true", "wait_result_var", "wait_if_raise",
     "wait_if_return", "const_name", "const_expr", "default_arg", "local_var", "class_attr", "join",
@@ -668,7 +684,7 @@ def test_tests_tree_has_no_unlisted_short_waits() -> None:
     "read_until", "shared_join_or_fail", "shared_wait_until", "module_join_or_fail", "clock_while",
     "clock_name_deadline", "poll_for_wait", "for_items_wait", "nested_local_shadow", "tuple_unpack",
     "chain_assign", "reassigned_after_use", "default_then_reassigned", "class_attr_not_bare",
-    "instance_attr", "class_const_default",
+    "instance_attr", "class_const_default", "acquire_sentinel_then_short",
 ])
 def test_scanner_catches_common_rewrites(source: str) -> None:
     assert scan_source(source, "sample.py")
@@ -694,12 +710,14 @@ def test_scanner_catches_common_rewrites(source: str) -> None:
     "for _ in range(100):\n    if ev.wait(0.1):\n        break",
     "def f():\n    limit = 30.0\n    def helper():\n        limit = 1.0\n    ev.wait(limit)",
     "LIMIT = 1.0\ndef f():\n    LIMIT = compute()\n    ev.wait(LIMIT)",
+    "lock.acquire(timeout=-1)",
+    "def f(blocking=True, timeout=-1):\n    inner.acquire(blocking, timeout)",
 ], ids=[
     "shared_const", "shared_module_const", "shared_helper", "long_literal", "no_timeout",
     "dict_get", "str_join", "path_join", "stop_wait_loop", "stop_wait_while_return",
     "long_deadline", "retry_sleep_small", "nested_break", "finish_drain_default",
     "unrelated_read_until", "elapsed_assert", "poll_long_budget", "nested_helper_unused",
-    "local_shadows_module",
+    "local_shadows_module", "acquire_unbounded_kw", "acquire_unbounded_delegate",
 ])
 def test_scanner_ignores_safe_forms(source: str) -> None:
     assert scan_source(source, "sample.py") == []
