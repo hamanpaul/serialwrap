@@ -277,6 +277,145 @@ pub fn bootloader_tail(rx_tail: &str, patterns: &[SharedRegex]) -> Option<String
     matches_any_bootloader_regex(&format!("{last} "), patterns)
 }
 
+/// bootloader 命令回顯判斷只看行首的這麼多字元（出貨與常見的 bootloader prompt 都在 16 個字元內）。
+const BOOTLOADER_PROMPT_PREFIX_MAX: usize = 64;
+
+/// issue 326（BC-37 U7 改版 L3「不算證據」、L5）：`line` 以 bootloader prompt 開頭、之後接著命令回顯或打到一半的輸入
+/// （`=> nand erase`、`=> echo root@x #`）——行首到某個空白（含）為止的前綴命中 bootloader 樣式。只用於解除證據與手動
+/// 確認的「像 prompt」，不改變「bootloader 尾行」的定義（prompt 之後接 log 的尾行照舊不是 bootloader 尾行）。
+fn bootloader_command_echo(line: &str, patterns: &[SharedRegex]) -> bool {
+    line.char_indices()
+        .take(BOOTLOADER_PROMPT_PREFIX_MAX)
+        .filter(|(_, c)| c.is_whitespace())
+        .any(|(index, c)| {
+            let prefix = &line[..index + c.len_utf8()];
+            patterns
+                .iter()
+                .any(|pattern| pattern.search_ok(prefix) == Some(true))
+        })
+}
+
+/// issue 326（BC-37 U7 改版 L3）：鎖定期間「已離開 bootloader」的正面證據種類。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootloaderExit {
+    /// (a) 行首（可先有 kernel 時間戳）的 `Starting kernel`、`Linux version` 接數字、`Booting Linux on`，或整行以 kernel
+    /// 時間戳 `[ 秒.六位小數]` 開頭。
+    KernelMessage,
+    /// (b) 尾行符合 `login_regex`。
+    LoginPrompt,
+    /// (b) 尾行符合 `boot_done` 樣式。
+    BootDone,
+    /// (c) 尾行符合 `prompt_regex` 且含 `名稱@名稱`。
+    UserAtHostPrompt,
+}
+
+impl BootloaderExit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BootloaderExit::KernelMessage => "kernel_message",
+            BootloaderExit::LoginPrompt => "login_prompt",
+            BootloaderExit::BootDone => "boot_done",
+            BootloaderExit::UserAtHostPrompt => "user_at_host_prompt",
+        }
+    }
+}
+
+/// L3 (a) 的 kernel 開機訊息（行首；`(?m)` 讓多行文字逐行比對，行程內編譯一次）。
+static KERNEL_MESSAGE: LazyLock<Option<PyRegex>> = LazyLock::new(|| {
+    compile(
+        r"(?m)^(?:\[\s*\d+\.\d{6}\]|(?:\[\s*\d+\.\d{6}\]\s*)?(?:Starting kernel|Linux version \d|Booting Linux on))",
+        PyFlags(0),
+    )
+    .ok()
+});
+
+/// 最後一個非空行（`clean_text` 之後）。
+fn last_nonempty_line(cleaned: &str) -> Option<&str> {
+    splitlines(cleaned)
+        .into_iter()
+        .rev()
+        .find(|line| !py_strip(line).is_empty())
+}
+
+/// `名稱@名稱`：`@` 兩側各至少一個英數字、`_`、`-` 或 `.`。
+fn has_user_at_host(line: &str) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    line.match_indices('@').any(|(index, _)| {
+        line[..index].chars().next_back().is_some_and(name)
+            && line[index + 1..].chars().next().is_some_and(name)
+    })
+}
+
+fn tail_matches(pattern: &SharedRegex, line: &str) -> bool {
+    !pattern.pattern().is_empty() && pattern.search_ok(line) == Some(true)
+}
+
+/// issue 326（BC-37 U7 改版 L3）：鎖定期間的解除判斷（純函式，只在鎖定期間計算）。
+///
+/// `text` 為鎖定之後尚未判定過的 RX 文字：自上一塊 RX 結束時最後一行（可能是還沒換行的半行）的起點到視窗結尾，因此
+/// 被切成多塊 RX 的一行在後一塊到達時以完整的一行判斷；鎖定之前的歷史行不在其中。`patterns` 為 profile 的樣式，
+/// bootloader 樣式缺配置時呼叫端以 `bootloader_or_fallback` 補上。
+///
+/// - (a) 任一行行首的 kernel 開機訊息；
+/// - (b) 尾行符合 `login_regex` 或 `boot_done`；
+/// - (c) 尾行符合 `prompt_regex` 且含 `名稱@名稱`。
+///
+/// (b)(c) 要求尾行不是 bootloader 尾行（[`bootloader_tail`]），也不是 bootloader prompt 之後的命令回顯。banner、autoboot
+/// 倒數、prompt 重畫、命令回顯／輸出／進度，以及只以 `#`、`$`、`>` 結尾而沒有 `名稱@名稱` 的尾行都不是證據。
+pub fn bootloader_exit_evidence(
+    text: &str,
+    patterns: &TemplatePatterns,
+    bootloader: &[SharedRegex],
+) -> Option<BootloaderExit> {
+    if py_strip(text).is_empty() {
+        return None;
+    }
+    let cleaned = sw_proto::pycompat::clean_text(text);
+    if KERNEL_MESSAGE
+        .as_ref()
+        .is_some_and(|re| re.search(&cleaned).is_some())
+    {
+        return Some(BootloaderExit::KernelMessage);
+    }
+    let last = last_nonempty_line(&cleaned)?;
+    if bootloader_tail(text, bootloader).is_some() || bootloader_command_echo(last, bootloader) {
+        return None;
+    }
+    if tail_matches(&patterns.login, last) {
+        return Some(BootloaderExit::LoginPrompt);
+    }
+    if tail_matches(&patterns.boot_done, last) {
+        return Some(BootloaderExit::BootDone);
+    }
+    if tail_matches(&patterns.prompt, last) && has_user_at_host(last) {
+        return Some(BootloaderExit::UserAtHostPrompt);
+    }
+    None
+}
+
+/// issue 326（BC-37 U7 改版 L5）：鎖定中的手動確認（`session recover` 不帶 `--force`、`session attach`）只在尾行像
+/// prompt 時送出：最後一個非空行符合 `prompt_regex`、`login_regex` 或 `boot_done`，且不是 bootloader 尾行、也不是
+/// bootloader prompt 之後的命令回顯（寬鬆的 prompt_regex 會接受 `=> echo x #` 這種打到一半的命令）。
+pub fn prompt_like_tail(
+    rx_tail: &str,
+    patterns: &TemplatePatterns,
+    bootloader: &[SharedRegex],
+) -> bool {
+    if bootloader_tail(rx_tail, bootloader).is_some() {
+        return false;
+    }
+    let cleaned = sw_proto::pycompat::clean_text(rx_tail);
+    let Some(last) = last_nonempty_line(&cleaned) else {
+        return false;
+    };
+    if bootloader_command_echo(last, bootloader) {
+        return false;
+    }
+    [&patterns.prompt, &patterns.login, &patterns.boot_done]
+        .into_iter()
+        .any(|pattern| tail_matches(pattern, last))
+}
+
 /// 文字是否含開機 banner（大小寫敏感 substring；跨 chunk 以呼叫端的 tail 組合後判定）。
 pub fn detect_boot_banner(text: &str) -> bool {
     !text.is_empty() && BOOT_BANNER_PATTERNS.iter().any(|p| text.contains(p))

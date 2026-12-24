@@ -4347,6 +4347,30 @@ impl RxShared {
             .to_string()
     }
 
+    /// issue 326（BC-37 U7 改版 L3）：鎖定期間的解除判斷讀取。同一個視窗鎖下回傳自 `from`（絕對字元 offset）起的文字，
+    /// 以及視窗最後一行（可能是還沒換行的半行）的絕對起點；下一塊 RX 從這個起點重新判斷，被切開的一行因此以完整的一行
+    /// 判斷。`from` 已被裁掉時自視窗開頭起算。
+    pub(crate) fn text_since_last_line(&self, from: u64) -> (String, u64) {
+        let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let text = window.text_from(from);
+        let base = from.max(window.trimmed);
+        let next = match text.rfind('\n') {
+            Some(index) => base.saturating_add(text[..=index].chars().count() as u64),
+            None => base,
+        };
+        (text.to_string(), next)
+    }
+
+    /// issue 326（BC-37 U7 改版 L1）：鎖定當下視窗最後一行的絕對起點（之前的歷史行不參與解除判斷）。
+    pub(crate) fn last_line_start(&self) -> u64 {
+        let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let head = window
+            .text
+            .rfind('\n')
+            .map_or(0, |index| window.text[..=index].chars().count() as u64);
+        window.trimmed.saturating_add(head)
+    }
+
     /// 以同一個 RX 視窗快照取得輸出文字與其最後一筆 WAL 序號。
     pub(crate) fn text_snapshot_from(
         &self,

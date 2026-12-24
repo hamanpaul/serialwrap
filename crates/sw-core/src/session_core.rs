@@ -826,9 +826,9 @@ pub struct SessionCore {
     /// issue 326（BC-37 U4）：動態偵測時 RX 尾行是 bootloader 尾行（命中的樣式）；fallback 的 passthrough 接上 bridge 時
     /// 以此設 `last_error=BOOTLOADER_STUCK`（manager 於 spawn 前 `init_detect_bootloader`）。
     detect_bootloader: Option<String>,
-    /// issue 326（BC-37 U7）：本 bridge（`conn_epoch`）曾收斂為 BOOTLOADER_STUCK、之後還沒 READY。成立期間自動重探在送出
-    /// 第一個 TX 之前再看一次尾行（`reprobe_tick`）；READY 或換 bridge 即失效。
-    bootloader_stuck_epoch: Option<u64>,
+    /// issue 326（BC-37 U7 改版 L1）：本連線停在 bootloader 的鎖定。任何入口收斂為 BOOTLOADER_STUCK 時建立；L3 的正面
+    /// 證據、READY 或換 bridge 才解除。見 [`BootloaderLock`]。
+    bootloader_lock: Option<BootloaderLock>,
     /// S2-PAR-wp510r R5（設計 §3.1.3）：佔位已退休的終態；之後的請求一律回 SESSION_NOT_FOUND，actor 隨即結束。
     retired: bool,
     released_by: Option<String>,
@@ -960,6 +960,18 @@ struct PendingOpenStop {
     /// 保管開埠在途時 clear 的 token 與可能先到的關閉終態；開埠與關閉兩個回條不保證順序。
     custody_clear_token: Option<u64>,
     custody_clear_closed: Option<bool>,
+}
+
+/// issue 326（BC-37 U7 改版 L1）：本連線停在 bootloader 的鎖定。鎖定期間 daemon 不主動送出任何位元組（L2），只有 L3 的
+/// 正面證據、READY 或換 bridge 才解除。
+struct BootloaderLock {
+    /// 鎖定的 bridge（`conn_epoch`）；不跨連線（L7）。
+    epoch: u64,
+    /// 下一次解除判斷的起點（RX 視窗的絕對字元 offset，恆為某一行的開頭）：鎖定當下的最後一行，之後每塊 RX 移到當時的
+    /// 最後一行開頭。被切成多塊 RX 的一行因此在後一塊到達時以完整的一行判斷，鎖定之前的歷史行不參與。
+    scan_from: u64,
+    /// 鎖定時命中的樣式（`matched_prompt=<樣式>`）；手動確認失敗而尾行已不是 bootloader 尾行時沿用。
+    detail: Option<String>,
 }
 
 /// 進行中的登入 run（`Effect::StartLogin` 已發出）。
@@ -1347,7 +1359,7 @@ impl SessionCore {
             drain_timeout_epoch: None,
             placeholder: false,
             detect_bootloader: None,
-            bootloader_stuck_epoch: None,
+            bootloader_lock: None,
             retired: false,
             released_by: None,
             released_at: None,
@@ -3669,7 +3681,7 @@ impl SessionCore {
         match state {
             SessionState::Ready => {
                 self.busy_reprobe = crate::reprobe::BusyReprobe::default();
-                self.bootloader_stuck_epoch = None;
+                self.bootloader_lock = None;
             }
             SessionState::Attached => self.busy_reprobe.note_failure(now),
             _ => {}
@@ -7639,6 +7651,8 @@ impl SessionCore {
         let run = self.login_run.take();
         let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
         let mut effects = Vec::new();
+        // issue 326（BC-37 U7 改版 L2／L5）：鎖定中的手動確認沒有到 READY 時，`last_error` 維持 BOOTLOADER_STUCK、鎖定不變。
+        let locked_reprobe = reprobe && self.bootloader_locked();
         match result {
             // 審查 F16：非 quiet／非 stale_login_gen 的 TX 失敗＝Python 例外上拋。
             crate::login_fsm::LoginOutcome::Raised { exc, message } => {
@@ -7734,6 +7748,12 @@ impl SessionCore {
             // 已由 `legacy_login_outcome` 收斂，不會到達（P7 Task 7 以收斂表取代）。
             crate::login_fsm::LoginOutcome::Aborted(_) => {}
         }
+        if locked_reprobe
+            && self.state == SessionState::Attached
+            && self.last_error.as_deref() != Some(crate::login_fsm::BOOTLOADER_STUCK)
+        {
+            self.converge_bootloader_stuck(now);
+        }
         for (waiter, kind) in waiters {
             effects.extend(self.reprobe_reply(waiter, kind, now));
         }
@@ -7795,11 +7815,18 @@ impl SessionCore {
         if self.is_passthrough() || !self.profile.template.command_capable() {
             return self.reprobe_reply(reply, kind, now);
         }
+        let locked = self.bootloader_locked();
+        if locked && !self.prompt_like_tail() {
+            // issue 326（BC-37 U7 改版 L5）：鎖定中而尾行不像 prompt（打到一半的命令、命令輸出、bootloader prompt）→
+            // 回 BOOTLOADER_STUCK、零 TX，不開新登入世代。recover 受理時已清掉重探進度，回到同一出口（耗盡、鎖定不變）。
+            self.converge_bootloader_stuck(now);
+            return self.reprobe_reply(reply, kind, now);
+        }
         // `_probe_existing_bridge`（`session_manager.py:4746`）：quiet 或非同步 reboot 的證據等待（G8，#243）有效時
         // 走同一零 TX 返回；不開新登入世代、不排 backoff、不加 attempts。
         if existing_bridge_probe_blocked(&self.quiet, &self.profile, now) {
-            // #130 Finding 2／#162：不送 probe TX；READY 不以合成碼覆寫 last_error。
-            if self.state != SessionState::Ready {
+            // #130 Finding 2／#162：不送 probe TX；READY 不以合成碼覆寫 last_error。鎖定中維持 BOOTLOADER_STUCK（L2）。
+            if self.state != SessionState::Ready && !locked {
                 self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
             }
             return self.reprobe_reply(reply, kind, now);
@@ -7903,14 +7930,9 @@ impl SessionCore {
         if self.capture_finalize_pending {
             self.finalize_due_background_captures(received_at);
         }
-        // issue 326（BC-37 U7）：停在 bootloader 之後，開機 banner 或正常 prompt 樣式的新尾行重新開始確認。
-        if self.state == SessionState::Attached
-            && self.last_error.as_deref() == Some(crate::login_fsm::BOOTLOADER_STUCK)
-            && self.login_run.is_none()
-            && (transition == QuietTransition::Armed || self.normal_prompt_tail())
-        {
-            self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
-            self.reset_reprobe_progress();
+        // issue 326（BC-37 U7 改版 L3／L4）：只在 ATTACHED 計算；READY 與其他狀態的每塊 RX 不多做任何正規化或比對。
+        if self.state == SessionState::Attached {
+            self.bootloader_lock_on_rx(now);
         }
         match transition {
             QuietTransition::Armed => {
@@ -8002,6 +8024,7 @@ impl SessionCore {
                     self.adopt_bridge(now);
                 }
                 if self.state != SessionState::Ready {
+                    let locked = self.bootloader_locked();
                     match self.bootloader_abort_as_stuck(refused) {
                         // issue 326（BC-37 U1／U5）：被撤銷的 probe 尾行是 bootloader 尾行 → 同一出口。
                         LoginOutcome::NotReady(error) => {
@@ -8009,6 +8032,8 @@ impl SessionCore {
                             self.set_state(SessionState::Attached, now);
                             self.converge_bootloader_stuck(now);
                         }
+                        // U7 改版 L2：鎖定中的手動確認被撤銷 → 維持 BOOTLOADER_STUCK。
+                        _ if locked => self.converge_bootloader_stuck(now),
                         _ => {
                             self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
                             self.set_state(SessionState::Attached, now);
@@ -8245,6 +8270,10 @@ impl SessionCore {
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
         // `next_reprobe_at`），worker 取不到 probe 鎖才跳過（審查 c11aa89_92e0223 L-3）。
         let probe_busy = self.login_run.is_some() || self.foreground.is_some();
+        if self.bootloader_locked() {
+            // issue 326（BC-37 U7 改版 L2）：鎖定期間不自動重探（含 log 不停時的重探路徑），也不移動退避期限。
+            return Vec::new();
+        }
         let state = self.state.as_str();
         let last_error = self.last_error.clone();
         let i300_retry_candidate = state == "DETACHED"
@@ -8410,14 +8439,10 @@ impl SessionCore {
                     self.converge_failed_reconfirm_at_bootloader(now);
                     return Vec::new();
                 }
-                // issue 326（BC-37 U7）：本 bridge 曾停在 bootloader，之後 U-Boot 自己的輸出讓重新確認的條件成立（中途的行
-                // 像 prompt、或含 `U-Boot` 字樣而 arm quiet），送出第一個 TX 之前尾行又是 bootloader 尾行 → 不送空 Enter
-                // （會重複上一個命令），回到同一出口。從未停在 bootloader 的重探不經此檢查，照舊先送空行。
-                if self.state == SessionState::Attached
-                    && self.bootloader_stuck_epoch.is_some()
-                    && self.bootloader_stuck_epoch == self.generations.conn_epoch
-                    && self.bootloader_evidence().is_some()
-                {
+                // issue 326（BC-37 U7 改版 L4）：送出第一個 TX 之前尾行是 bootloader 尾行 → 不送空 Enter（會執行打到一半的
+                // 命令或重複上一個命令），收斂並鎖定。與每塊 RX 之後的再鎖定共用同一個 `bootloader_tail`（含剛解除者、也含
+                // 從未鎖定者）。
+                if self.state == SessionState::Attached && self.bootloader_evidence().is_some() {
                     self.busy_reprobe.cancel_planned();
                     self.reprobe.inflight = false;
                     self.converge_bootloader_stuck(now);
@@ -11260,26 +11285,92 @@ impl SessionCore {
         }
     }
 
-    /// `_bootloader_evidence`：RX tail 尾行命中 bootloader prompt（缺配置時退回 `UBOOT_FALLBACK_PROMPTS`）。
     /// issue 326（BC-37 U1／U5）：板子停在 bootloader 的唯一出口——首次 attach、`session recover`、自動重探、READY
     /// 再確認與 reboot 恢復共用。`ATTACHED`、`last_error=BOOTLOADER_STUCK`、`last_error_detail=matched_prompt=<樣式>`；
-    /// U7：重探次數耗盡、不排下一次，READY 再確認以失敗結束。
+    /// 重探次數耗盡、不排下一次，READY 再確認以失敗結束。U7 改版 L1：鎖定本連線（[`BootloaderLock`]）；已鎖定時沿用
+    /// 原本的判斷起點與命中的樣式（尾行已不是 bootloader 尾行時，例如手動確認失敗）。
     fn converge_bootloader_stuck(&mut self, now: Mono) {
+        let held = self
+            .bootloader_lock
+            .take()
+            .filter(|lock| Some(lock.epoch) == self.generations.conn_epoch);
         let detail = self
             .bootloader_evidence()
-            .map(|matched| format!("matched_prompt={matched}"));
+            .map(|matched| format!("matched_prompt={matched}"))
+            .or_else(|| held.as_ref().and_then(|lock| lock.detail.clone()));
         self.recovering = false;
         self.pending_auto_login = false;
         self.reboot_recovery = None;
-        self.set_last_error(Some(crate::login_fsm::BOOTLOADER_STUCK.into()), detail);
+        self.set_last_error(
+            Some(crate::login_fsm::BOOTLOADER_STUCK.into()),
+            detail.clone(),
+        );
         if self.state != SessionState::Attached {
             self.set_state(SessionState::Attached, now);
         }
         self.reprobe.exhausted = true;
         self.reprobe.next_reprobe_at = None;
-        self.bootloader_stuck_epoch = self.generations.conn_epoch;
+        self.busy_reprobe.cancel_planned();
+        if let Some(epoch) = self.generations.conn_epoch {
+            self.bootloader_lock = Some(BootloaderLock {
+                epoch,
+                scan_from: held
+                    .map_or_else(|| self.deps.rx.last_line_start(), |lock| lock.scan_from),
+                detail,
+            });
+        }
         if self.quiet.expire(now, true) {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
+        }
+    }
+
+    /// issue 326（BC-37 U7 改版 L1／L2）：本連線鎖定中——鎖定屬於目前的 bridge、session 為 `ATTACHED` 且 `last_error`
+    /// 仍是 BOOTLOADER_STUCK。`recover --force` 等明確覆寫 `last_error` 的路徑即視同解除。
+    fn bootloader_locked(&self) -> bool {
+        self.state == SessionState::Attached
+            && self.last_error.as_deref() == Some(crate::login_fsm::BOOTLOADER_STUCK)
+            && self
+                .bootloader_lock
+                .as_ref()
+                .is_some_and(|lock| Some(lock.epoch) == self.generations.conn_epoch)
+    }
+
+    /// issue 326（BC-37 U7 改版 L3／L4）：`ATTACHED` 時每塊 RX 處理完的鎖定判斷（呼叫端已限定 `ATTACHED`）。
+    ///
+    /// - 鎖定中：以 [`crate::quiet_gate::bootloader_exit_evidence`] 判斷自上次判斷起點以後的文字；有正面證據即解除並
+    ///   重新開始確認（`PROMPT_UNAVAILABLE`、重探進度歸零），否則把起點移到目前最後一行的開頭。
+    /// - 未鎖定、可自動重探的 `last_error`、沒有登入在途且沒有停止待決：尾行是 bootloader 尾行 → 立即收斂並鎖定，
+    ///   不等到送出前才看、不先送空行（L4、L8）。
+    fn bootloader_lock_on_rx(&mut self, now: Mono) {
+        if self.bootloader_locked() {
+            let Some(lock) = self.bootloader_lock.as_mut() else {
+                return;
+            };
+            let (text, next) = self.deps.rx.text_since_last_line(lock.scan_from);
+            let evidence = crate::quiet_gate::bootloader_exit_evidence(
+                &text,
+                &self.patterns,
+                self.patterns.bootloader_or_fallback(),
+            );
+            if evidence.is_none() {
+                lock.scan_from = next;
+                return;
+            }
+            self.bootloader_lock = None;
+            self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
+            self.reset_reprobe_progress();
+            return;
+        }
+        if !self.shutdown_requested
+            && self.stop.is_none()
+            && self.pending_open_stop.is_none()
+            && self.login_run.is_none()
+            && !self.is_passthrough()
+            && crate::reprobe::is_reprobe_prompt_error("ATTACHED", self.last_error.as_deref())
+            && self.bootloader_evidence().is_some()
+        {
+            self.reprobe.inflight = false;
+            self.converge_bootloader_stuck(now);
         }
     }
 
@@ -11315,39 +11406,26 @@ impl SessionCore {
             result,
             LoginOutcome::Aborted(LoginAbort::Refused(_) | LoginAbort::Cancelled)
         ) && login_exception(&result).is_none();
-        if revoked && self.bootloader_evidence().is_some() {
+        // U7 改版 L8：shutdown 或有停止待決時不改判（V053-30b717b-1）。
+        let stopping =
+            self.shutdown_requested || self.stop.is_some() || self.pending_open_stop.is_some();
+        if revoked && !stopping && self.bootloader_evidence().is_some() {
             LoginOutcome::NotReady(crate::login_fsm::BOOTLOADER_STUCK.into())
         } else {
             result
         }
     }
 
-    /// issue 326（BC-37 U7）：目前視窗最後一個非空行不是 bootloader 尾行，且符合 profile 的 prompt、login 或
-    /// boot_done 樣式（與 boot quiet 解除同一組樣式；只看最後一行，U-Boot 的歷史 `=> ` 不算）。
-    fn normal_prompt_tail(&self) -> bool {
-        let raw = self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS);
-        if crate::quiet_gate::bootloader_tail(&raw, self.patterns.bootloader_or_fallback())
-            .is_some()
-        {
-            return false;
-        }
-        let cleaned = clean_text(&raw);
-        let Some(last) = sw_proto::pycompat::splitlines(&cleaned)
-            .into_iter()
-            .rev()
-            .find(|line| !sw_proto::pycompat::py_strip(line).is_empty())
-        else {
-            return false;
-        };
-        [
-            &self.patterns.prompt,
-            &self.patterns.login,
-            &self.patterns.boot_done,
-        ]
-        .into_iter()
-        .any(|pattern| !pattern.pattern().is_empty() && pattern.search_ok(last) == Some(true))
+    /// issue 326（BC-37 U7 改版 L5）：鎖定中的手動確認只在尾行像 prompt 時送出（[`crate::quiet_gate::prompt_like_tail`]）。
+    fn prompt_like_tail(&self) -> bool {
+        crate::quiet_gate::prompt_like_tail(
+            &self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS),
+            &self.patterns,
+            self.patterns.bootloader_or_fallback(),
+        )
     }
 
+    /// `_bootloader_evidence`：RX tail 尾行命中 bootloader prompt（缺配置時退回 `UBOOT_FALLBACK_PROMPTS`）。
     /// issue 326：判斷本身為共用函式 [`crate::quiet_gate::bootloader_tail`]。
     fn bootloader_evidence(&self) -> Option<String> {
         self.generations.conn_epoch?;

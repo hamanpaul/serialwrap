@@ -200,8 +200,16 @@ impl Stuck {
 
     fn assert_stuck(&self, entry: &str) {
         let d = self.state();
-        assert_eq!(s(&d, "state").as_deref(), Some("ATTACHED"), "{entry}：{d:?}");
-        assert_eq!(s(&d, "last_error").as_deref(), Some(STUCK), "{entry}：{d:?}");
+        assert_eq!(
+            s(&d, "state").as_deref(),
+            Some("ATTACHED"),
+            "{entry}：{d:?}"
+        );
+        assert_eq!(
+            s(&d, "last_error").as_deref(),
+            Some(STUCK),
+            "{entry}：{d:?}"
+        );
         assert_eq!(
             s(&d, "last_error_detail").as_deref(),
             Some(format!("matched_prompt={}", self.pattern).as_str()),
@@ -212,7 +220,11 @@ impl Stuck {
     /// 推進 [`ZERO_TX_S`] 秒：daemon 零 TX、仍是 BOOTLOADER_STUCK、`last_error` 從未變動（T15）。
     fn assert_zero_tx_locked(&self, entry: &str) {
         self.h.advance(Duration::from_secs(ZERO_TX_S));
-        assert_eq!(self.sent(), "", "{entry}：鎖定期間 daemon 不得送出任何位元組（L2）");
+        assert_eq!(
+            self.sent(),
+            "",
+            "{entry}：鎖定期間 daemon 不得送出任何位元組（L2）"
+        );
         self.assert_stuck(entry);
         assert_eq!(
             self.changes(),
@@ -241,7 +253,8 @@ fn processed(h: &ActorRig) {
     h.data_sender()
         .send(DataEvent::TestBarrier { reply })
         .expect("排入 data lane 屏障");
-    h.recv_progress(&ack).expect("data lane 屏障之前的 RX 已處理");
+    h.recv_progress(&ack)
+        .expect("data lane 屏障之前的 RX 已處理");
 }
 
 fn brcm_stuck() -> Stuck {
@@ -268,7 +281,11 @@ fn each_cell<C>(cells: impl IntoIterator<Item = (String, C)>, check: impl Fn(&st
         }
     }
     assert!(total > 0, "情況表不得為空");
-    assert!(failed.is_empty(), "{} / {total} 格紅：{failed:?}", failed.len());
+    assert!(
+        failed.is_empty(),
+        "{} / {total} 格紅：{failed:?}",
+        failed.len()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -294,7 +311,8 @@ fn t3(st: &Stuck) -> String {
     st.h.dev.on_tx_match(
         "^printenv ver$",
         Box::new(|_| {
-            b"printenv ver\r\nver=U-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\nU-Boot> ".to_vec()
+            b"printenv ver\r\nver=U-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\nU-Boot> "
+                .to_vec()
         }),
     );
     st.h.dev.on_tx_match(
@@ -307,15 +325,23 @@ fn t3(st: &Stuck) -> String {
     let first = "printenv ver\n";
     let second = "sf erase 0 +0x2000000\n";
     for (round, data) in [first, second].into_iter().enumerate() {
-        let open = st
-            .h
-            .request(open_req("agent:rescue", 30.0, "", true));
-        assert_eq!(open.get("ok"), Some(&PyValue::Bool(true)), "第 {round} 個 lease：{open:?}");
+        let open = st.h.request(open_req("agent:rescue", 30.0, "", true));
+        assert_eq!(
+            open.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "第 {round} 個 lease：{open:?}"
+        );
         let id = s(&open, "interactive_id").expect("interactive_id");
         let before = st.h.dev.tx_len();
         let sent = st.h.request(send_req(&id, data, "plain"));
-        assert_eq!(sent.get("ok"), Some(&PyValue::Bool(true)), "L6：agent 的位元組照送：{sent:?}");
-        st.h.wait_for("agent 的位元組已到假板", |h| h.dev.tx_len() >= before + data.len());
+        assert_eq!(
+            sent.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "L6：agent 的位元組照送：{sent:?}"
+        );
+        st.h.wait_for("agent 的位元組已到假板", |h| {
+            h.dev.tx_len() >= before + data.len()
+        });
         let echo = data.trim_end();
         st.h.wait_for("假板的回應已進視窗", |h| {
             h.rx.snapshot_from(0).text.contains(echo)
@@ -373,9 +399,17 @@ fn i326_t3_agent_lease_bytes_only_zero_daemon_tx() {
     let st = prpl_stuck();
     let agent = t3(&st);
     st.h.advance(Duration::from_secs(ZERO_TX_S));
-    assert_eq!(st.sent(), agent, "T3：只有 agent lease 的位元組（L6），daemon 不得送出任何位元組");
+    assert_eq!(
+        st.sent(),
+        agent,
+        "T3：只有 agent lease 的位元組（L6），daemon 不得送出任何位元組"
+    );
     st.assert_stuck("T3");
-    assert_eq!(st.changes(), Vec::<String>::new(), "T3：last_error 不得變動");
+    assert_eq!(
+        st.changes(),
+        Vec::<String>::new(),
+        "T3：last_error 不得變動"
+    );
 }
 
 /// T4。改壞 `rx_chunk` 的鎖定判斷即紅（寬鬆 prompt 命中 `\t #` 而解除，之後送 `\n`、`sh` 與 ready probe）。
@@ -408,8 +442,16 @@ fn i326_t6_banner_countdown_interrupted_half_typed_zero_tx() {
 /// 解除：last_error 不再是 BOOTLOADER_STUCK、重探次數重給（L3「解除並重新開始確認」）。
 fn assert_released(st: &Stuck, entry: &str) {
     let d = st.state();
-    assert_eq!(s(&d, "state").as_deref(), Some("ATTACHED"), "{entry}：{d:?}");
-    assert_ne!(s(&d, "last_error").as_deref(), Some(STUCK), "{entry}：應已解除：{d:?}");
+    assert_eq!(
+        s(&d, "state").as_deref(),
+        Some("ATTACHED"),
+        "{entry}：{d:?}"
+    );
+    assert_ne!(
+        s(&d, "last_error").as_deref(),
+        Some(STUCK),
+        "{entry}：應已解除：{d:?}"
+    );
     assert_eq!(
         d.get("reprobe_exhausted"),
         Some(&PyValue::Bool(false)),
@@ -432,7 +474,10 @@ fn i326_t7_kernel_messages_release_then_ready() {
             "Booting Linux on",
             "Booting Linux on physical CPU 0x0000000000 [0x410fd034]\r\n",
         ),
-        ("kernel 時間戳", "[    0.000000] Machine model: Example Board\r\n"),
+        (
+            "kernel 時間戳",
+            "[    0.000000] Machine model: Example Board\r\n",
+        ),
     ];
     each_cell(
         cells.map(|(name, line)| (format!("T7 {name}"), line)),
@@ -470,7 +515,10 @@ fn i326_t8_kernel_message_split_across_chunks_releases() {
 #[test]
 fn i326_t9_login_and_boot_done_tails_release_then_ready() {
     each_cell(
-        [("T9 login:".to_string(), true), ("T9 boot_done".to_string(), false)],
+        [
+            ("T9 login:".to_string(), true),
+            ("T9 boot_done".to_string(), false),
+        ],
         |name, login| {
             if login {
                 let st = Stuck::new(BRCM_CRED, uboot, "^=> $");
@@ -578,7 +626,11 @@ fn i326_t13_manual_entries_on_half_typed_command_zero_tx() {
             Some(PyValue::Dict(d)) => d.clone(),
             _ => reply.clone(),
         };
-        assert_eq!(s(&session, "last_error").as_deref(), Some(STUCK), "{name}：{reply:?}");
+        assert_eq!(
+            s(&session, "last_error").as_deref(),
+            Some(STUCK),
+            "{name}：{reply:?}"
+        );
         if entry == "self-test" {
             assert_eq!(
                 s(&reply, "classification").as_deref(),
@@ -619,7 +671,11 @@ fn i326_t15_last_error_never_changes_during_t1_to_t6() {
     each_cell(cells, |name, (make, run)| {
         let st = make();
         run(&st);
-        assert_eq!(st.changes(), Vec::<String>::new(), "{name}：注入期間 last_error 變過");
+        assert_eq!(
+            st.changes(),
+            Vec::<String>::new(),
+            "{name}：注入期間 last_error 變過"
+        );
         st.h.advance(Duration::from_secs(ZERO_TX_S));
         assert_eq!(
             st.changes(),
@@ -654,7 +710,11 @@ fn i326_t16_never_locked_prompt_unavailable_relocks_on_tail() {
     processed(&h);
     let d = h.get_state();
     assert_eq!(s(&d, "state").as_deref(), Some("ATTACHED"), "T16：{d:?}");
-    assert_eq!(s(&d, "last_error").as_deref(), Some(STUCK), "T16：尾行出現當下：{d:?}");
+    assert_eq!(
+        s(&d, "last_error").as_deref(),
+        Some(STUCK),
+        "T16：尾行出現當下：{d:?}"
+    );
     let mark = errors.lock().unwrap().len();
     h.advance(Duration::from_secs(ZERO_TX_S));
     assert_eq!(
@@ -664,7 +724,10 @@ fn i326_t16_never_locked_prompt_unavailable_relocks_on_tail() {
     );
     let d = h.get_state();
     assert_eq!(s(&d, "last_error").as_deref(), Some(STUCK), "T16：{d:?}");
-    assert_eq!(errors.lock().unwrap()[mark..].to_vec(), Vec::<String>::new());
+    assert_eq!(
+        errors.lock().unwrap()[mark..].to_vec(),
+        Vec::<String>::new()
+    );
 }
 
 /// T17：reboot 恢復的 probe 進行中收到 shutdown，尾行是 `=> ` → `last_error` 不改判為 BOOTLOADER_STUCK（L8）。
@@ -678,8 +741,8 @@ fn i326_t16_never_locked_prompt_unavailable_relocks_on_tail() {
 #[test]
 fn i326_t17_shutdown_during_reboot_recovery_probe_not_reclassified() {
     use sw_core::login_fsm::{LoginAbort, LoginOutcome};
-    use sw_core::session_core::{Effect, SessionState};
     use sw_core::op_runner::OpOutcome;
+    use sw_core::session_core::{Effect, SessionState};
     use sw_pal::traits::Clock;
 
     fn start_login(effs: &[Effect]) -> Option<(u64, u64)> {
@@ -720,7 +783,11 @@ fn i326_t17_shutdown_during_reboot_recovery_probe_not_reclassified() {
     let now = h.clock.mono_ns();
     h.rx.append(b"\r\n=> ", now, epoch, 9_999);
     h.rx(b"\r\n=> ");
-    assert_eq!(h.core.state(), SessionState::Recovering, "前置：probe 仍在等");
+    assert_eq!(
+        h.core.state(),
+        SessionState::Recovering,
+        "前置：probe 仍在等"
+    );
     let (reply, _done) = crossbeam_channel::bounded(1);
     h.feed(ControlEvent::Shutdown { reply });
     h.feed(ControlEvent::LoginFinished {
@@ -740,4 +807,57 @@ fn i326_t17_shutdown_during_reboot_recovery_probe_not_reclassified() {
         PyValue::from("RECOVERING"),
         "T17：停止流程的 state 不得被改判改寫：{p:?}"
     );
+}
+
+/// L4 的送出前檢查：手動 `session recover` 的 probe 在途時 `=> ` 才到（登入在途，每塊 RX 的再鎖定不介入），probe 的結果
+/// 不是 BOOTLOADER_STUCK（`PROMPT_UNAVAILABLE`）。之後的自動重探在送出第一個 TX 之前看到尾行是 bootloader 尾行 → 收斂並
+/// 鎖定，不起跑登入（不送空行）。以 CoreHarness 逐一投遞事件固定先後。
+///
+/// 改壞 `reprobe_tick` 的送出前檢查（拿掉 `self.bootloader_evidence().is_some()` 那一段）即紅：自動重探起跑、送出 `\n`。
+#[test]
+fn i326_l4_presend_check_after_manual_probe_result() {
+    use sw_core::login_fsm::LoginOutcome;
+    use sw_core::session_core::Effect;
+    use sw_pal::traits::Clock;
+
+    fn start_login(effs: &[Effect]) -> Option<(u64, u64)> {
+        effs.iter().find_map(|e| match e {
+            Effect::StartLogin { epoch, fsm_gen, .. } => Some((*epoch, *fsm_gen)),
+            _ => None,
+        })
+    }
+
+    let mut h = CoreHarness::new(PRPL);
+    h.to_attached(Some("PROMPT_UNAVAILABLE"));
+    let (_reply, fx) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    let (epoch, gen) = start_login(&fx).expect("前置：recover 起 probe");
+    let now = h.clock.mono_ns();
+    h.rx.append(b"\r\n=> ", now, epoch, 9_999);
+    h.rx(b"\r\n=> ");
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen: gen,
+        result: LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
+        after_rx_seq: None,
+    });
+    let p = h.public();
+    assert_eq!(
+        p["last_error"],
+        PyValue::from("PROMPT_UNAVAILABLE"),
+        "前置（尚未收斂）：{p:?}"
+    );
+    let mut fx = Vec::new();
+    for _ in 0..30 {
+        fx.extend(h.advance(Duration::from_secs(1)));
+    }
+    assert!(
+        start_login(&fx).is_none(),
+        "送出前尾行是 `=> `：不得起跑自動重探"
+    );
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("ATTACHED"), "{p:?}");
+    assert_eq!(p["last_error"], PyValue::from(STUCK), "{p:?}");
 }

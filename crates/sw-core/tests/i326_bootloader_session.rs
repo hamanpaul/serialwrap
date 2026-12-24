@@ -1,6 +1,7 @@
 //! issue 326（BC-37）：板子停在 bootloader 時不得判為 READY——session 層的四個入口、之後的恢復與 passthrough。
 //!
-//! 規則：rulings v053「issue 326」U4、U5、U7、U8。四個入口（首次 attach、`session recover`、自動重探、READY 再確認）
+//! 規則：rulings v053「issue 326」U4、U5、U7（改版 L1～L10；情況表 T1～T17 在 `i326_bootloader_lock.rs`）、U8。
+//! 四個入口（首次 attach、`session recover`、自動重探、READY 再確認）
 //! 同一出口：`ATTACHED`、`last_error=BOOTLOADER_STUCK`、`last_error_detail=matched_prompt=<pattern>`、不再自動重探。
 //! 首次 attach 與 recover 另有帳密版（ensure_ready 回 `Failed`，走另一組收斂分支）；agent `reboot` 之後的恢復迴圈也走
 //! 同一出口（不再每秒送空行）。
@@ -214,15 +215,34 @@ fn i326_u5_first_attach_with_credentials_bootloader_stuck() {
     );
 }
 
-/// U5 入口 2（帳密）：recover 走 ensure_ready 的 `Failed(BOOTLOADER_STUCK)`，同一出口、只送一個空行。
+/// U5 入口 2（帳密）：recover 走 ensure_ready 的 `Failed(BOOTLOADER_STUCK)`，同一出口、只送一個空行。之後再 recover：
+/// 已鎖定而尾行 `=> ` 不像 prompt → 回 BOOTLOADER_STUCK、零 TX（U7 改版 L5）。
 ///
-/// 改壞 `login_finished` 的 `Failed` 重探分支裡的 `converge_bootloader_stuck` 即紅（detail）。
+/// 前置改為「首次 attach 時板子回 `login: `、之後不回應帳號」（登入失敗、未鎖定）：U7 改版之前前置是首次 attach 就停在 `=> `，改版後
+/// 那樣已經鎖定，recover 依 L5 不送出，到不了本格要守的 `Failed` 重探分支。
+///
+/// 改壞 `login_finished` 的 `Failed` 重探分支裡的 `converge_bootloader_stuck` 即紅（detail）；改壞
+/// `reprobe_existing_bridge` 的 L5 檢查即紅（第二次 recover 多送一個 `\n`）。
 #[test]
 fn i326_u5_recover_with_credentials_bootloader_stuck() {
     let h = cred_rig();
-    uboot(&h.dev);
+    login_prompt(&h.dev);
     let h = h.attach();
-    assert_stuck_exit(&not_attaching(&h), "前置：首次 attach（帳密）");
+    h.wait_for("probe 已送出", |h| !h.wal_tx_payloads().is_empty());
+    for _ in 0..30 {
+        if s(&h.get_state(), "state").as_deref() != Some("ATTACHING") {
+            break;
+        }
+        h.advance(Duration::from_secs(1));
+    }
+    let d = h.get_state();
+    assert_eq!(s(&d, "state").as_deref(), Some("ATTACHED"), "前置：{d:?}");
+    assert_ne!(
+        s(&d, "last_error").as_deref(),
+        Some(STUCK),
+        "前置（未鎖定）：{d:?}"
+    );
+    uboot(&h.dev);
     let before = tx(&h).len();
     let reply = h.request(SessionRequest::Recover {
         timeout_s: 2.0,
@@ -231,6 +251,14 @@ fn i326_u5_recover_with_credentials_bootloader_stuck() {
     assert_eq!(s(&reply, "last_error").as_deref(), Some(STUCK), "{reply:?}");
     assert_stuck_exit(&h.get_state(), "session recover（帳密）");
     assert_eq!(&tx(&h)[before..], ["\n"], "recover 只送一個空行");
+    let before = tx(&h).len();
+    let reply = h.request(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    assert_eq!(s(&reply, "last_error").as_deref(), Some(STUCK), "{reply:?}");
+    assert_stuck_exit(&h.get_state(), "鎖定中再 recover");
+    assert_eq!(&tx(&h)[before..], Vec::<String>::new(), "L5：鎖定中零 TX");
 }
 
 /// reboot 恢復（agent 送出 `reboot` 之後的恢復迴圈，`_spawn_reboot_recovery`）：板子停在 `=> ` → 同一出口，
@@ -409,9 +437,10 @@ fn i326_u7_no_auto_reprobe_while_stuck() {
     assert_stuck_exit(&h.get_state(), "U-Boot 輸出之後");
 }
 
-/// U7：之後出現正常 prompt 樣式的新尾行 → 重新開始確認，板子已在 shell 時自動回到 READY。
+/// U7 改版 L3 (a)：之後出現 kernel 開機訊息（`Starting kernel`）→ 解除並重新開始確認，板子已在 shell 時自動回到 READY。
+/// 尾行只有 `# `（沒有 `名稱@名稱`）不是證據，這一格靠的是 kernel 訊息。
 #[test]
-fn i326_u7_normal_prompt_tail_restarts_confirmation() {
+fn i326_u7_kernel_message_restarts_confirmation() {
     let h = rig();
     uboot(&h.dev);
     let h = h.attach();
@@ -430,13 +459,18 @@ fn i326_u7_normal_prompt_tail_restarts_confirmation() {
     assert_eq!(d.get("last_error"), Some(&PyValue::Null), "{d:?}");
 }
 
-/// U7：之後收到開機 banner → 重新開始確認；quiet 期滿後板子已在 shell 時自動回到 READY。
+/// U7 改版 L3：開機 banner 不是解除證據（取代第一版 U7「收到 banner 即重新開始確認」）。banner arm quiet 之後 quiet
+/// 期滿，鎖定仍在：`last_error` 維持 BOOTLOADER_STUCK、零 TX。
+///
+/// 改壞 `bootloader_exit_evidence`（把 banner 當成證據，例如把 `detect_boot_banner` 併入判斷）即紅：解除後 quiet 期滿的
+/// 自動重探送出 `\n`。
 #[test]
-fn i326_u7_boot_banner_restarts_confirmation() {
+fn i326_u7_boot_banner_keeps_lock_no_tx() {
     let h = rig();
     uboot(&h.dev);
     let h = h.attach();
     assert_stuck_exit(&not_attaching(&h), "首次 attach");
+    let before = tx(&h).len();
     shell(&h.dev);
     h.inject_rx_reader_processed(BANNER);
     h.wait_for("banner 已 arm quiet", |h| {
@@ -444,9 +478,18 @@ fn i326_u7_boot_banner_restarts_confirmation() {
             .get("boot_quiet_remaining_s")
             .is_some_and(|v| !v.is_null())
     });
+    assert_eq!(
+        s(&h.get_state(), "last_error").as_deref(),
+        Some(STUCK),
+        "banner 不解除"
+    );
     h.advance(Duration::from_secs(185));
-    let d = h.get_state();
-    assert_eq!(s(&d, "state").as_deref(), Some("READY"), "{d:?}");
+    assert_eq!(&tx(&h)[before..], Vec::<String>::new(), "鎖定中零 TX");
+    assert_eq!(
+        s(&h.get_state(), "last_error").as_deref(),
+        Some(STUCK),
+        "quiet 期滿之後仍鎖定"
+    );
 }
 
 /// U7：`session self-test` 仍可手動觸發，分類為 BOOTLOADER。
@@ -599,11 +642,10 @@ fn i326_u5_reboot_recovery_uboot_prompt_revoked_by_own_banner_text() {
     );
 }
 
-/// U7（審查 V053-cdda083-1）的共用流程：首次 attach 停在 bootloader 之後，依序注入 U-Boot 自己的輸出。第一塊讓 U7 的
-/// 解除條件成立（尾行像 prompt，或含 `U-Boot` 字樣而 arm quiet），測試以 `last_error` 變成 `PROMPT_UNAVAILABLE` 確認
-/// 解除已發生、再注入下一塊；最後的尾行又是 bootloader 尾行。之後推進 `wait_s` 秒：自動重探不得送出任何 TX（U-Boot 的
-/// 空 Enter 會重複上一個命令），並回到同一出口。
-fn released_then_back_at_bootloader(
+/// U7 改版（審查 V053-cdda083-1）的共用流程：首次 attach 停在 bootloader 之後，依序注入 U-Boot 自己的輸出——第一版 U7
+/// 會被這些輸出解除（尾行像 prompt，或含 `U-Boot` 字樣而 arm quiet）。改版後都不是 L3 的解除證據：每塊處理完 `last_error`
+/// 仍是 BOOTLOADER_STUCK，推進 `wait_s` 秒零 TX（U-Boot 的空 Enter 會重複上一個命令）。
+fn lock_holds_through_bootloader_output(
     profile: &str,
     board: fn(&FakeDevice),
     pattern: &str,
@@ -619,28 +661,30 @@ fn released_then_back_at_bootloader(
     let before = tx(&h).len();
     for (i, chunk) in chunks.iter().enumerate() {
         h.inject_rx_reader_processed(chunk);
-        if i == 0 {
-            h.wait_for("U7 解除（last_error 改為 PROMPT_UNAVAILABLE）", |h| {
-                s(&h.get_state(), "last_error").as_deref() == Some("PROMPT_UNAVAILABLE")
-            });
-        }
+        h.settle("RX 已處理");
+        assert_eq!(
+            s(&h.get_state(), "last_error").as_deref(),
+            Some(STUCK),
+            "{entry}：第 {i} 塊之後不得解除"
+        );
         h.advance(Duration::from_secs(1));
     }
     h.advance(Duration::from_secs(wait_s));
     assert_eq!(
         &tx(&h)[before..],
         Vec::<String>::new(),
-        "{entry}：尾行又是 bootloader 尾行，重新確認不得送任何 TX"
+        "{entry}：鎖定中不得送任何 TX"
     );
     assert_stuck_with(&h.get_state(), entry, pattern);
 }
 
-/// U7：tftp 進度輸出切在 `\t #`（brcm 的 prompt_regex 命中這一行）→ 解除；傳完回到 `=> `，零 TX。
+/// U7 改版：tftp 進度輸出切在 `\t #`（brcm 的 prompt_regex 命中這一行，但沒有 `名稱@名稱`）→ 不解除；傳完回到 `=> `，
+/// 零 TX。
 ///
-/// 改壞 `reprobe_tick` 的 `Probe` 分支在 `start_auto_reprobe` 之前的 bootloader 尾行檢查即紅（多一個 `\n`）。
+/// 改壞 `bootloader_exit_evidence` 的 (c)（拿掉 `has_user_at_host` 條件）即紅：第 0 塊之後解除。
 #[test]
-fn i326_u7_release_on_progress_line_then_prompt_no_tx() {
-    released_then_back_at_bootloader(
+fn i326_u7_lock_holds_on_progress_line_then_prompt_no_tx() {
+    lock_holds_through_bootloader_output(
         PROFILE,
         uboot,
         "^=> $",
@@ -653,12 +697,13 @@ fn i326_u7_release_on_progress_line_then_prompt_no_tx() {
     );
 }
 
-/// U7：`help gpio` 的用法行切在 `<pin>\r\n`（以 `>` 結尾，brcm 的 prompt_regex 命中）→ 解除；之後回到 `=> `，零 TX。
+/// U7 改版：`help gpio` 的用法行切在 `<pin>\r\n`（以 `>` 結尾，brcm 的 prompt_regex 命中，但沒有 `名稱@名稱`）→ 不解除；
+/// 之後回到 `=> `，零 TX。
 ///
-/// 改壞同一處檢查即紅。
+/// 改壞同一處（拿掉 `has_user_at_host` 條件）即紅。
 #[test]
-fn i326_u7_release_on_usage_line_then_prompt_no_tx() {
-    released_then_back_at_bootloader(
+fn i326_u7_lock_holds_on_usage_line_then_prompt_no_tx() {
+    lock_holds_through_bootloader_output(
         PROFILE,
         uboot,
         "^=> $",
@@ -671,13 +716,13 @@ fn i326_u7_release_on_usage_line_then_prompt_no_tx() {
     );
 }
 
-/// U7：prpl 清單的 `U-Boot> `，human 按一次 Enter 的 prompt 重畫含 `U-Boot` 字樣 → arm quiet 並解除；quiet 期滿後
-/// 尾行仍是 `U-Boot> `，零 TX。
+/// U7 改版：prpl 清單的 `U-Boot> `，human 按一次 Enter 的 prompt 重畫含 `U-Boot` 字樣、會 arm quiet，但不是解除證據；
+/// quiet 期滿後仍鎖定，零 TX。
 ///
-/// 改壞同一處檢查即紅。
+/// 改壞 `rx_chunk` 的鎖定判斷（quiet arm 也解除，第一版 U7 的條件）即紅。
 #[test]
-fn i326_u7_release_on_uboot_prompt_redraw_no_tx() {
-    released_then_back_at_bootloader(
+fn i326_u7_lock_holds_on_uboot_prompt_redraw_no_tx() {
+    lock_holds_through_bootloader_output(
         PRPL,
         uboot_upper,
         "^U-Boot> $",
@@ -687,12 +732,12 @@ fn i326_u7_release_on_uboot_prompt_redraw_no_tx() {
     );
 }
 
-/// U7：`printenv ver` 的輸出含 `U-Boot` 字樣 → arm quiet 並解除；quiet 期滿後尾行仍是 `=> `，零 TX。
+/// U7 改版：`printenv ver` 的輸出含 `U-Boot` 字樣（arm quiet）→ 不解除；quiet 期滿後仍鎖定，零 TX。
 ///
-/// 改壞同一處檢查即紅。
+/// 改壞 `rx_chunk` 的鎖定判斷（quiet arm 也解除）即紅。
 #[test]
-fn i326_u7_release_on_printenv_uboot_text_no_tx() {
-    released_then_back_at_bootloader(
+fn i326_u7_lock_holds_on_printenv_uboot_text_no_tx() {
+    lock_holds_through_bootloader_output(
         PROFILE,
         uboot,
         "^=> $",
@@ -702,13 +747,13 @@ fn i326_u7_release_on_printenv_uboot_text_no_tx() {
     );
 }
 
-/// U7：自動重探入口（不是 `converge_bootloader_stuck` 直接設的 STUCK，而是既有 `finish_probe` 的 bootloader 證據分支）
-/// 停在 `U-Boot> ` 之後，`U-Boot> ` 重畫讓 U7 解除；quiet 期滿後尾行仍是 `U-Boot> `，零 TX。
+/// U7 改版：自動重探入口（不是 `converge_bootloader_stuck` 直接設的 STUCK，而是既有 `finish_probe` 的 bootloader 證據
+/// 分支）停在 `U-Boot> ` 之後同樣鎖定：`U-Boot> ` 重畫不解除、零 TX；之後 kernel 訊息解除、開到 shell 回到 READY。
 ///
 /// 改壞 `finish_auto_reprobe_with_match` 在 `finish_probe` 判為 BOOTLOADER_STUCK 時的 `converge_bootloader_stuck` 即紅
-/// （同一 bridge 停在 bootloader 的紀錄沒有留下，重新確認照舊先送 `\n`）。
+/// （沒有建立鎖定：kernel 訊息不解除，一直停在 BOOTLOADER_STUCK）。
 #[test]
-fn i326_u7_release_after_auto_reprobe_stuck_no_tx() {
+fn i326_u7_lock_after_auto_reprobe_stuck_then_kernel_ready() {
     let h = ActorRig::new_with_controlled_clock(PRPL);
     h.advance(Duration::from_secs(1));
     // 板子不回應：初次 probe 逾時 → PROMPT_UNAVAILABLE（可自動重探）。
@@ -724,24 +769,43 @@ fn i326_u7_release_after_auto_reprobe_stuck_no_tx() {
     assert_stuck_with(&h.get_state(), "自動重探停在 `U-Boot> `", "^U-Boot> $");
     let before = tx(&h).len();
     h.inject_rx_reader_processed(b"\r\nU-Boot> ");
-    h.wait_for("U7 解除（last_error 改為 PROMPT_UNAVAILABLE）", |h| {
-        s(&h.get_state(), "last_error").as_deref() == Some("PROMPT_UNAVAILABLE")
-    });
+    h.settle("重畫已處理");
+    assert_eq!(
+        s(&h.get_state(), "last_error").as_deref(),
+        Some(STUCK),
+        "重畫不解除"
+    );
     h.advance(Duration::from_secs(260));
     assert_eq!(
         &tx(&h)[before..],
         Vec::<String>::new(),
-        "尾行又是 `U-Boot> `：重新確認不得送任何 TX"
+        "鎖定中不得送任何 TX"
     );
     assert_stuck_with(&h.get_state(), "quiet 期滿之後", "^U-Boot> $");
+    prpl_shell(&h.dev);
+    h.inject_rx_reader_processed(
+        b"boot\r\nStarting kernel ...\r\n\r\nBusyBox v1.36\r\nroot@prplOS:~# ",
+    );
+    for _ in 0..20 {
+        h.advance(Duration::from_secs(1));
+        if s(&h.get_state(), "state").as_deref() == Some("READY") {
+            break;
+        }
+    }
+    let d = h.get_state();
+    assert_eq!(
+        s(&d, "state").as_deref(),
+        Some("READY"),
+        "kernel 訊息解除後開到 shell：{d:?}"
+    );
 }
 
-/// U7 護欄（審查第 3 點）：解除後回到同一出口之後，板子真的開機到 shell，仍自動回到 READY——送出前的尾行檢查只在尾行
-/// 是 bootloader 尾行時擋下，不會把板子鎖在 BOOTLOADER_STUCK。
+/// U7 改版護欄（審查第 3 點）：鎖定中 U-Boot 自己的輸出（`printenv ver`）不解除；之後板子真的開機到 shell，kernel 訊息
+/// 解除鎖定、自動回到 READY——送出前的尾行檢查只在尾行是 bootloader 尾行時擋下，不會把板子鎖在 BOOTLOADER_STUCK。
 ///
-/// 改壞 `reprobe_tick` 送出前檢查裡的 `bootloader_evidence().is_some()` 條件（只看曾停在 bootloader）即紅。
+/// 改壞 `reprobe_tick` 送出前檢查裡的 `bootloader_evidence().is_some()` 條件（拿掉、`ATTACHED` 一律收斂）即紅。
 #[test]
-fn i326_u7_boot_to_shell_after_release_back_at_bootloader_ready() {
+fn i326_u7_boot_to_shell_after_uboot_output_ready() {
     let h = rig();
     uboot(&h.dev);
     let h = h.attach();
@@ -749,11 +813,9 @@ fn i326_u7_boot_to_shell_after_release_back_at_bootloader_ready() {
     h.inject_rx_reader_processed(
         b"printenv ver\r\nver=U-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\n=> ",
     );
-    h.wait_for("U7 解除（last_error 改為 PROMPT_UNAVAILABLE）", |h| {
-        s(&h.get_state(), "last_error").as_deref() == Some("PROMPT_UNAVAILABLE")
-    });
+    h.settle("printenv 已處理");
     h.advance(Duration::from_secs(260));
-    assert_stuck_exit(&h.get_state(), "回到同一出口");
+    assert_stuck_exit(&h.get_state(), "鎖定不變");
     let before = tx(&h).len();
     shell(&h.dev);
     // human 在 console 打 `boot`：kernel 開完、停在 shell prompt。
