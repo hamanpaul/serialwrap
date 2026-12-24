@@ -123,6 +123,11 @@ pub enum OpOutcome {
     SendRefused(FenceReject),
     /// Python 例外穿出 manager（framing `EXCEPTION`）。
     Error(PyErr),
+    /// issue 419：op 執行緒 panic（lane 的 unwind guard 攔下；`message` 為 panic 內容）。actor 釋放前景槽、命令以
+    /// `error`／`EXCEPTION` 結束（回 RPC 的 op 回 framing 例外）、session 轉 `ATTACHED`。
+    Panicked {
+        message: String,
+    },
     /// P8 Task 6：檔案傳輸結果。`Ok` 為引擎回應或已依 OD-62 映射的錯誤回應（`COMMAND_ABORTED_IN_FLIGHT`／
     /// `FLUSHED_BY_RECOVERY`／`TRANSFER_TIMEOUT`，META 已由 OpRunner 寫出）；`Err(TxRejected)` 只留給「quiet 且被拒
     /// 那筆零寫出」（`retry_after_s` 需 actor 的 quiet 狀態），`Err(LocalIo|BadPromptRegex)` 由 actor 轉 framing `EXCEPTION`。
@@ -169,9 +174,17 @@ fn spawn_lane(ctx: OpCtx, lane: &str, line_quiet_ns: u64) -> Sender<(OpGrant, Op
         .name(name)
         .spawn(move || {
             for (grant, spec) in rx.iter() {
-                let outcome = execute(&ctx, &grant, spec, line_quiet_ns);
-                #[cfg(feature = "test-fakes")]
-                ctx.rx.pause_before_op_finished_watermark_for_test();
+                // issue 419：panic 不得讓 lane 執行緒結束而漏送 `OpFinished`（前景槽會永久占用）；攔下後以
+                // `Panicked` 回報，lane 繼續處理之後的 op。涵蓋兩條 lane 的所有 `OpSpec`。
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let outcome = execute(&ctx, &grant, spec, line_quiet_ns);
+                    #[cfg(feature = "test-fakes")]
+                    ctx.rx.pause_before_op_finished_watermark_for_test();
+                    outcome
+                }));
+                let outcome = run.unwrap_or_else(|payload| OpOutcome::Panicked {
+                    message: panic_message(payload.as_ref()),
+                });
                 let (wm_epoch, wm_seq) = ctx.rx.watermark();
                 let _ = ctx.control.send(ControlEvent::OpFinished {
                     op_id: grant.op_id,
@@ -183,6 +196,16 @@ fn spawn_lane(ctx: OpCtx, lane: &str, line_quiet_ns: u64) -> Sender<(OpGrant, Op
         })
         .expect("建立 OpRunner thread");
     jobs
+}
+
+/// panic 內容轉成訊息（`&str`／`String` 以外的型別只寫固定文字）。
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    let detail = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "非字串 panic 內容".to_string());
+    format!("op 執行緒 panic：{detail}")
 }
 
 impl OpRunner {

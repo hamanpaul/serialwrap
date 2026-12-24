@@ -587,8 +587,8 @@ fn run_detach_after_first_key(cut: Cut) -> Run {
     h.dev.on_tx_reply(b"\x03\n", b"root@t:/# ");
     let resp = h.request(SessionRequest::Clear);
     assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
-    // 先取消再 clear 時，登錄表的在途指標不會清除（既有行為：clear 的中止收尾遇到已 canceled 的紀錄即返回；
-    // 期限前取消再 clear、不經救援鍵時亦同），故這裡不等 `is_outstanding`，改等下一筆結束與 reattach 回到 READY。
+    // 等下一筆結束與 reattach 回到 READY（取消後再 clear 的在途指標結算由 issue 419 的 `i419_cancel_then_*`
+    // 服務層測試鎖定，這裡只比對救援鍵與佇列結果）。
     advance_until(&h, "下一筆命令結束", |h| is_done(h, &next));
     advance_until(&h, "clear 後重新 READY", |h| state_of(h) == "READY");
     // 越過第二鍵原本的送出時點（第一鍵之後 1 s）。

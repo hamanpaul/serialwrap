@@ -82,9 +82,10 @@ jobs:
           # --no-fail-fast：一個 test binary 紅時仍跑完其餘 binary（PR #278 第 4 輪因此少露一層）。
           # 輸出另存一份供下一步核對；pipefail 保住 cargo 的結束碼，判定不變。
           cargo test --workspace --all-features --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test.log
-      - name: "核對 cargo 測試（每支恰好執行一次）"
+      - name: "核對 cargo 測試（每支恰好執行一次，ignored 與清單相同）"
         if: ${{ !cancelled() }}
-        run: python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log -- --workspace --all-features
+        # 被標成 #[ignore] 的測試必須逐支列在 cargo_ignored.json 並附理由；多一支少一支都失敗。
+        run: python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log --expect-ignored scripts/ci/cargo_ignored.json -- --workspace --all-features
       - name: "錯誤碼生成檔與 contracts 一致性"
         if: ${{ !cancelled() }}
         run: python3 scripts/rust/gen_error_codes.py --check
@@ -192,13 +193,17 @@ jobs:
           scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out target/s24-bundle
       - name: "黑箱契約 harness 的一批（Stage 2 Rust CLI＋Rust daemon，tests/contract_blackbox）"
         if: ${{ !cancelled() }}
+        # 選取寫成「排除 Windows 專用」而不是「列出要跑的標記」：測試漏掛標記時預設會執行，不會悄悄消失。
+        # test_cli_no_delegation.py 由 rust-linux-cargo 的 Stage 1A 步驟執行；test_deferred_methods 只在 Slice 2.1 gate 成立。
+        # 實際排除的每一支都列在 scripts/ci/blackbox_excluded.json 並附理由，匯總核對兩者完全相同，多一支少一支都失敗；
+        # 執行時被 skip 也算失敗（--forbid-skips），不執行的測試只有「列入清單」一條路。
         run: |
           set -euo pipefail
           export PATH="$PWD/target/ci-system-python/bin:$PATH"
           source scripts/rust/gate_prereqs.sh --ci
           export SW_BUNDLE="$PWD/target/s24-bundle"
           S24_BUNDLE_VERSION_ROOT="$(dirname "$(dirname "$(realpath -e "$SW_BUNDLE/bin/serialwrap")")")"
-          SW_RESOURCE_REPORT=$PWD/target/ci-blackbox/resource-report.json SERIALWRAP_CLI_EXE="$S24_BUNDLE_VERSION_ROOT/bin/serialwrap" SERIALWRAP_DAEMON_EXE="$S24_BUNDLE_VERSION_ROOT/bin/serialwrapd" SW_BUNDLE="$SW_BUNDLE" SERIALWRAP_AB_LABEL=rust-linux python3 -m pytest -q tests/contract_blackbox -m "core_portable or posix_only" --confcutdir=tests/contract_blackbox -p no:cacheprovider --basetemp=/mnt/sw-tmp/pt/stage2 -o tmp_path_retention_policy=failed --junitxml=target/ci-blackbox/junit.xml -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env rust-blackbox --ci-shard-out target/ci-blackbox
+          SW_RESOURCE_REPORT=$PWD/target/ci-blackbox/resource-report.json SERIALWRAP_CLI_EXE="$S24_BUNDLE_VERSION_ROOT/bin/serialwrap" SERIALWRAP_DAEMON_EXE="$S24_BUNDLE_VERSION_ROOT/bin/serialwrapd" SW_BUNDLE="$SW_BUNDLE" SERIALWRAP_AB_LABEL=rust-linux python3 -m pytest -q tests/contract_blackbox -m "not windows_native and not windows_com" --deselect tests/contract_blackbox/test_cli_no_delegation.py --deselect tests/contract_blackbox/slice21/test_slice_scope.py::test_deferred_methods --confcutdir=tests/contract_blackbox -p no:cacheprovider --basetemp=/mnt/sw-tmp/pt/stage2 -o tmp_path_retention_policy=failed --junitxml=target/ci-blackbox/junit.xml -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env rust-blackbox --ci-shard-out target/ci-blackbox
       - name: "上傳本批報告"
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -248,7 +253,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           SHARD_RESULT: ${{ needs.rust-linux-blackbox.result }}
-        run: python3 scripts/ci/shard_tests.py verify --env rust-blackbox --shards 3 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent
+        run: python3 scripts/ci/shard_tests.py verify --env rust-blackbox --shards 3 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --expect-excluded-file scripts/ci/blackbox_excluded.json --forbid-skips
 
   rust-windows-hosted:
     if: github.event_name != 'schedule'
