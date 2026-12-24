@@ -22,6 +22,7 @@ from sw_core.config import UartProfile
 from sw_core import serial_port as sp
 from sw_core.serial_port import SerialPort, open_serial_port
 import pytest
+from wait_limits import EVENT_WAIT_S, wait_until
 
 
 @pytest.mark.core_portable
@@ -204,7 +205,7 @@ class TestPosixSerialPortRoundtrip(unittest.TestCase):
         self._port.open()
         self._port.configure(UartProfile())
         os.write(self._master, b"hello-rx\n")
-        data = _read_until(self._port, 1.0)
+        data = _read_until(self._port, EVENT_WAIT_S)
         self.assertIn(b"hello-rx", data)
 
     def test_port_to_master_write(self) -> None:
@@ -271,14 +272,14 @@ class TestPySerialLoopback(unittest.TestCase):
         msg = b"serialport-loopback-0123456789\n"
         self._port.write(msg)
         got = bytearray()
-        end = time.monotonic() + 2.0
+        end = time.monotonic() + EVENT_WAIT_S
         while len(got) < len(msg) and time.monotonic() < end:
             got.extend(self._port.read(256))
         self.assertEqual(bytes(got[: len(msg)]), msg)
 
     def test_idle_read_returns_empty(self) -> None:
         # drain 後 idle read 應在 read timeout 內回 b""（不拋例外、不永久阻塞）。
-        deadline = time.monotonic() + 1.0
+        deadline = time.monotonic() + EVENT_WAIT_S
         while time.monotonic() < deadline:
             if not self._port.read(256):
                 break
@@ -293,7 +294,7 @@ class TestPySerialLoopback(unittest.TestCase):
         self._port.set_baud(115200)
         self._port.write(b"after-baud\n")
         got = bytearray()
-        end = time.monotonic() + 2.0
+        end = time.monotonic() + EVENT_WAIT_S
         while b"\n" not in got and time.monotonic() < end:
             got.extend(self._port.read(256))
         self.assertIn(b"after-baud", bytes(got))
@@ -333,7 +334,7 @@ class TestUARTBridgeLoopback(unittest.TestCase):
     def test_command_echo_via_wait_for_regex(self) -> None:
         self._bridge.clear_rx_buffer()
         self._bridge.send_command("PING-12345", source="agent")
-        self.assertTrue(self._bridge.wait_for_regex("PING-12345", timeout_s=2.0))
+        self.assertTrue(self._bridge.wait_for_regex("PING-12345", timeout_s=EVENT_WAIT_S))
 
     def test_binary_byte_exact_echo(self) -> None:
         self._bridge.clear_rx_buffer()
@@ -416,7 +417,7 @@ def _drain_sock(sock: socket.socket, deadline_s: float = 0.3) -> None:
             break
 
 
-def _recv_until(sock: socket.socket, needle: bytes, timeout_s: float = 2.0) -> bytes:
+def _recv_until(sock: socket.socket, needle: bytes, timeout_s: float = EVENT_WAIT_S) -> bytes:
     sock.settimeout(0.2)
     got = b""
     end = time.monotonic() + timeout_s
@@ -486,7 +487,7 @@ class TestUARTBridgeWindowsPath(unittest.TestCase):
         b.start()
         try:
             self._fake.feed(b"hello-windows-rx\n")
-            self.assertTrue(b.wait_for_regex("hello-windows-rx", timeout_s=2.0))
+            self.assertTrue(b.wait_for_regex("hello-windows-rx", timeout_s=EVENT_WAIT_S))
         finally:
             b.stop()
 
@@ -787,7 +788,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
         try:
             _drain_sock(s)
             s.sendall(b"PING-CON\r")
-            self.assertIn(b"PING-CON", _recv_until(s, b"PING-CON", 2.0))
+            self.assertIn(b"PING-CON", _recv_until(s, b"PING-CON"))
         finally:
             s.close()
 
@@ -799,9 +800,9 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
             s.sendall(b"during-agent\r")  # 應被 defer
             time.sleep(0.2)
             self._bridge.send_command("ACMD", source="agent")
-            self.assertTrue(self._bridge.wait_for_regex("ACMD", timeout_s=2.0))
+            self.assertTrue(self._bridge.wait_for_regex("ACMD", timeout_s=EVENT_WAIT_S))
             self._bridge.resume_interactive()  # flush deferred → UART → loopback → socket
-            self.assertIn(b"during-agent", _recv_until(s, b"during-agent", 2.0))
+            self.assertIn(b"during-agent", _recv_until(s, b"during-agent"))
             # 連線全程保持
             s.sendall(b"still-alive\r")
         finally:
@@ -822,13 +823,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
         s = self._connect()
         self.assertEqual(len(self._bridge.snapshot()["consoles"]), 1)
         s.close()
-        dropped = False
-        for _ in range(40):
-            if self._bridge.snapshot()["consoles"] == []:
-                dropped = True
-                break
-            time.sleep(0.05)
-        self.assertTrue(dropped)
+        self.assertTrue(wait_until(lambda: self._bridge.snapshot()["consoles"] == [], interval=0.05))
 
     # ───────── suspend 期間連入的 console 不得即時取得 raw ownership（#134）─────────
 
@@ -851,7 +846,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
                     "suspend 期間 console 輸入不得直寫 UART（須 deferred）",
                 )
                 self._bridge.resume_interactive()
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + EVENT_WAIT_S
                 while time.monotonic() < deadline and b"pwn\r" not in bytes(self._fake.written):
                     time.sleep(0.02)
                 self.assertIn(b"pwn\r", bytes(self._fake.written), "resume 須 flush deferred")
@@ -907,7 +902,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
             a.sendall(b"orphan")  # 進 deferred buffer
             time.sleep(0.2)
             a.close()  # resume 前斷線
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + EVENT_WAIT_S
             while time.monotonic() < deadline and self._bridge.snapshot()["consoles"]:
                 time.sleep(0.05)
             self.assertEqual(self._bridge.snapshot()["consoles"], [], "斷線應被 console loop 收屍")
@@ -935,7 +930,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
 
         s = self._connect()
         try:
-            got = _recv_until(s, TELNET_GREETING, 2.0)
+            got = _recv_until(s, TELNET_GREETING)
             self.assertTrue(got.startswith(TELNET_GREETING))
         finally:
             s.close()
@@ -946,7 +941,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
         try:
             _drain_sock(s)  # 吸掉 greeting
             s.sendall(b"\xff\xfb\x1f" + b"\xff\xfb\x18" + b"\xff\xfd\x01")
-            got = _recv_until(s, b"\xff\xfe\x18", 2.0)
+            got = _recv_until(s, b"\xff\xfe\x18")
             self.assertEqual(got, b"\xff\xfe\x1f\xff\xfe\x18")  # DONT NAWS + DONT TTYPE
             # 若協商 bytes 洩漏到 UART，loopback 會把它們送回來 → 再等一小段必須無資料
             _drain_sock(s, deadline_s=0.2)
@@ -962,7 +957,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
         try:
             _drain_sock(s)
             s.sendall(b"PING\r\x00")
-            got = _recv_until(s, b"PING\r", 2.0)
+            got = _recv_until(s, b"PING\r")
             self.assertIn(b"PING\r", got)
             self.assertNotIn(b"\r\x00", got)
         finally:
@@ -974,7 +969,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
         try:
             _drain_sock(s)
             s.sendall(b"\xff\xffA")
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + EVENT_WAIT_S
             while time.monotonic() < deadline and b"\xffA" not in bytes(self._fake.written):
                 time.sleep(0.02)
             self.assertIn(b"\xffA", bytes(self._fake.written))
@@ -988,7 +983,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
         try:
             _drain_sock(s)
             self._fake.feed(b"\xff\x01")
-            got = _recv_until(s, b"\xff\xff\x01", 2.0)
+            got = _recv_until(s, b"\xff\xff\x01")
             self.assertIn(b"\xff\xff\x01", got)
         finally:
             s.close()
@@ -1041,7 +1036,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
             time.sleep(1.0)  # 並發壓力
             stop.set()
             for t in threads:
-                t.join(timeout=3.0)
+                t.join(timeout=EVENT_WAIT_S)
             self.assertFalse(any(t.is_alive() for t in threads), f"壓力 thread 卡住（疑似死鎖）；errors={errors}")
             self.assertEqual(errors, [])
             # bridge 仍可回應（flash 已關）→ 證明無 serial-reader↔console-thread 死鎖
@@ -1049,7 +1044,7 @@ class TestUARTBridgeTcpConsole(unittest.TestCase):
             self._bridge.clear_rx_buffer()
             self._bridge.send_command("NODEADLOCK-MARKER", source="agent")
             self.assertTrue(
-                self._bridge.wait_for_regex("NODEADLOCK-MARKER", timeout_s=3.0),
+                self._bridge.wait_for_regex("NODEADLOCK-MARKER", timeout_s=EVENT_WAIT_S),
                 "壓力後 bridge 無回應（疑似死鎖或 reader 停擺）",
             )
         finally:

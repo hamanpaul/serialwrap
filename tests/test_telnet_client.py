@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 import pytest
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail
 
 pytestmark = [pytest.mark.core_portable]
 
@@ -95,7 +96,8 @@ def test_telnet_console_against_fake_server():
             conn, _ = server_sock.accept()
             # 送 greeting: WILL ECHO (FF FB 01), WILL SGA (FF FB 03)
             conn.sendall(bytes.fromhex("fffb01fffb03"))
-            conn.settimeout(3.0)
+            # 內層必須不短於外層：替身若先逾時就關連線，主執行緒只是被延遲也會讓測試失敗
+            conn.settimeout(GATE_HOLD_S)
             while not server_done.is_set():
                 try:
                     data = conn.recv(1024)
@@ -120,7 +122,7 @@ def test_telnet_console_against_fake_server():
         assert console._socket.gettimeout() == 5.0
         console.write(b"ls\r\n")
         # server 收到協商回覆 (DO ECHO, DO SGA: fffd01fffd03) + b"ls\r\n"
-        time_limit = time.monotonic() + 3.0
+        time_limit = time.monotonic() + EVENT_WAIT_S
         while time.monotonic() < time_limit and b"ls\r\n" not in received_by_server:
             time.sleep(0.05)
 
@@ -128,12 +130,12 @@ def test_telnet_console_against_fake_server():
         assert b"ls\r\n" in received_by_server
 
         # read 得去除指令後的資料
-        read_data = console.read(timeout_s=3.0)
+        read_data = console.read(timeout_s=EVENT_WAIT_S)
         assert read_data == b"output1\r\noutput2\r\n"
         console.close()
     finally:
         server_done.set()
-        th.join(timeout=2.0)
+        join_or_fail(th)
 
 
 @pytest.mark.process_rpc
@@ -161,11 +163,11 @@ def test_telnet_console_read_collects_split_response_until_quiet() -> None:
     thread.start()
     console = TelnetConsole(f"127.0.0.1:{port}", timeout_s=2.0)
     try:
-        received = console.read(timeout_s=1.0)
+        received = console.read(timeout_s=EVENT_WAIT_S)
         assert received == b"EXEC:echo x\r\nRESULT:echo x:OK\r\n"
     finally:
         console.close()
-        thread.join(timeout=2.0)
+        join_or_fail(thread)
 
 
 @pytest.mark.memory_only

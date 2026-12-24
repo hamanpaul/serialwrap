@@ -34,6 +34,7 @@ from sw_core.session_manager import SessionManager, SessionRuntime
 from sw_core.service import SerialwrapService
 from sw_core.uart_io import UARTBridge
 from sw_core.wal import WalWriter
+from wait_limits import join_or_fail
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty]
 
@@ -82,7 +83,7 @@ class PtyTarget:
 
     def close(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=1.0)
+        join_or_fail(self._thread)
         for fd in (self.master_fd, self.slave_fd):
             try:
                 os.close(fd)

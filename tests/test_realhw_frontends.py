@@ -13,13 +13,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from wait_limits import EVENT_WAIT_S
+
 pytestmark = [pytest.mark.core_portable]
 
 # 本檔的 tmux 字串只用於建構 TmuxMinicomFrontend／TmuxReaderFrontend 與比對工廠選擇，從不啟動 tmux。
 RESOURCE_AUDIT_WAIVERS = {"interactive_desktop": "只檢查 tmux 前端的建構與工廠選擇，不啟動 tmux"}
 
 
-def _wait_until(pred, timeout_s: float) -> bool:
+def _wait_until(pred, timeout_s: float = EVENT_WAIT_S) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if pred():
@@ -74,16 +76,16 @@ class _FakeTelnetServer:
         with self._lock:
             return bytes(self._buf)
 
-    def wait_received(self, expected: bytes, timeout_s: float) -> bool:
+    def wait_received(self, expected: bytes, timeout_s: float = EVENT_WAIT_S) -> bool:
         return _wait_until(lambda: expected in self.received(), timeout_s)
 
     def send(self, data: bytes) -> None:
-        self._accepted.wait(2)
+        assert self._accepted.wait(EVENT_WAIT_S), "替身伺服器未收到連線"
         self._conn.sendall(data)
 
     def close_client(self) -> None:
         """伺服端正常關閉（對 client 送 FIN）。"""
-        self._accepted.wait(2)
+        assert self._accepted.wait(EVENT_WAIT_S), "替身伺服器未收到連線"
         try:
             self._conn.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -156,11 +158,11 @@ def test_telnet_frontend_send_line_and_capture(fake_telnet_server, stub_sw):
         h.send_line("echo HUMAN_TICK_1")
         h.send_key("Tab")
         fake_telnet_server.send(b"\x1b[32mroot@prplOS:/# \x1b[0mecho HUMAN_TICK_1\r\n")
-        assert fake_telnet_server.wait_received(b"echo HUMAN_TICK_1\r\n\t", timeout_s=2)
-        assert _wait_until(lambda: "root@prplOS:/# echo HUMAN_TICK_1" in h.capture(), 2)
+        assert fake_telnet_server.wait_received(b"echo HUMAN_TICK_1\r\n\t")
+        assert _wait_until(lambda: "root@prplOS:/# echo HUMAN_TICK_1" in h.capture())
         assert h.alive() is True
         fake_telnet_server.close_client()
-        assert _wait_until(lambda: h.alive() is False, 2)
+        assert _wait_until(lambda: h.alive() is False)
     finally:
         h.close()
 
@@ -207,10 +209,10 @@ def test_telnet_iac_escaped(fake_telnet_server, stub_sw):
     try:
         # send_text 以 UTF-8 編碼：ÿ（U+00FF）→ C3 BF，線上不得出現裸 0xFF
         h.send_text("aÿ")
-        assert fake_telnet_server.wait_received(b"a\xc3\xbf", timeout_s=2)
+        assert fake_telnet_server.wait_received(b"a\xc3\xbf")
         # 內部原始位元組入口（假設名稱 _send_bytes；實作者若改名須同步此測試）：0xFF 必須加倍為 IAC IAC
         h._send_bytes(b"\xff")
-        assert fake_telnet_server.wait_received(b"\xff\xff", timeout_s=2)
+        assert fake_telnet_server.wait_received(b"\xff\xff")
     finally:
         h.close()
 
@@ -269,5 +271,5 @@ def test_frontend_crash_semantics(fake_telnet_server, stub_sw, monkeypatch):
     th = frontends.TelnetFrontend(stub_sw, "t6")
     th.open("COM0")
     th.crash()
-    assert _wait_until(lambda: fake_telnet_server.end_state is not None, 2)
+    assert _wait_until(lambda: fake_telnet_server.end_state is not None)
     assert fake_telnet_server.end_state == "rst"

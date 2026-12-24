@@ -12,6 +12,7 @@ from sw_core.config import UartProfile
 from sw_core.uart_io import UARTBridge
 from sw_core.wal import WalWriter
 import pytest
+from wait_limits import EVENT_WAIT_S
 
 
 def _make_pty_bridge(com: str = "COM0") -> tuple[UARTBridge, int, int, tempfile.TemporaryDirectory]:
@@ -278,9 +279,9 @@ def test_rx_handler_exception_isolated(caplog) -> None:
         bridge.start()
         with caplog.at_level(logging.WARNING, logger="serialwrap"):
             os.write(master_fd, b"first")
-            assert first_called.wait(2), "第一個 RX chunk 未送到 observer"
+            assert first_called.wait(EVENT_WAIT_S), "第一個 RX chunk 未送到 observer"
             os.write(master_fd, b"second")
-            assert later_called.wait(2), "observer 例外後 reader 未送達下一個 chunk"
+            assert later_called.wait(EVENT_WAIT_S), "observer 例外後 reader 未送達下一個 chunk"
         assert received == [b"second"]
         assert any("RX handler 例外" in row.getMessage() for row in caplog.records)
         assert bridge._thread is not None and bridge._thread.is_alive()

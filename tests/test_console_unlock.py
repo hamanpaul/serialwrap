@@ -26,6 +26,7 @@ from sw_core.device_watcher import DeviceInfo
 from sw_core.login_fsm import detect_boot_banner, ensure_ready, probe_ready
 from sw_core.session_manager import SessionManager, SessionRuntime, _is_reboot_command
 from sw_core.uart_io import UARTBridge
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 
 def profile(**overrides) -> SessionProfile:
@@ -125,7 +126,7 @@ class Target:
 
     def close(self):
         self.stop.set()
-        self.thread.join(1)
+        join_or_fail(self.thread)
         os.close(self.master)
         os.close(self.slave)
 
@@ -363,7 +364,7 @@ def test_continuous_rx_timeout_never_transmits(hardware):
         assert target.received == []
     finally:
         done.set()
-        thread.join(1)
+        join_or_fail(thread)
 
 
 @pytest.mark.core_portable
@@ -422,10 +423,11 @@ def test_initial_attach_unlocks_after_cfe_boot_without_generic_cr(tmp_path, monk
         assert target.lines.count(b"dummy-unlock") == 1
         assert all(at >= target.last_boot + 0.075 for at, _ in target.received)
     finally:
-        boot.join(1)
+        boot.join(EVENT_WAIT_S)
         if session.bridge is not None:
             session.bridge.stop()
         target.close()
+        assert not boot.is_alive(), "boot 執行緒未在安全網時限內結束"
 
 
 @pytest.mark.posix_only
@@ -442,10 +444,10 @@ def test_reboot_recovery_uses_unlock_inside_boot_quiet(hardware, tmp_path, monke
     boot = threading.Thread(target=target.boot, daemon=True)
     boot.start()
     manager._spawn_reboot_recovery(session.session_id, 2.0)
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + EVENT_WAIT_S
     while session.state == "RECOVERING" and time.monotonic() < deadline:
         time.sleep(0.025)
-    boot.join(1)
+    join_or_fail(boot)
     assert session.state == "READY", session.last_error
     assert target.lines.count(b"dummy-unlock") == 1
     assert all(at >= target.last_boot + 0.075 for at, _ in target.received)

@@ -18,6 +18,7 @@ import time
 import tty
 
 from sw_core.flash_endpoint import pump_endpoint_to_sink, make_rx_to_endpoint_writer
+from wait_limits import EVENT_WAIT_S, join_or_fail
 import pytest
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty]
@@ -50,7 +51,7 @@ def test_pump_forwards_bytes_byte_perfect_and_stops_on_eof():
     os.write(slave, payload)          # 模擬 flasher 從 slave 端寫入
     time.sleep(0.4)
     os.close(slave)                   # EOF → pump 應結束
-    t.join(timeout=2.0)
+    t.join(timeout=EVENT_WAIT_S)
     assert not t.is_alive(), "pump 執行緒應在 EOF 後結束"
     expected = b"\x55\x55" + payload
     assert bytes(sink.got) == expected, (
@@ -73,7 +74,7 @@ def test_pump_stops_on_stop_event():
     t.start()
     time.sleep(0.05)
     stop.set()                        # 觸發停止，不送 EOF
-    t.join(timeout=1.5)
+    t.join(timeout=EVENT_WAIT_S)
     assert not t.is_alive(), "stop_event 設定後 pump 應在 select timeout 內結束"
     os.close(master)
     os.close(slave)
@@ -95,7 +96,7 @@ def test_pump_no_first_bytes():
     os.write(slave, b"\xDE\xAD\xBE\xEF")
     time.sleep(0.3)
     os.close(slave)
-    t.join(timeout=2.0)
+    join_or_fail(t)
     assert bytes(sink.got) == b"\xDE\xAD\xBE\xEF"
     stop.set()
     os.close(master)
@@ -151,7 +152,7 @@ def test_pump_survives_sink_runtimeerror():
                              args=(master, _BadSink(), stop),
                              kwargs={"first_bytes": b"\x55"})
         t.start()
-        t.join(timeout=2.0)
+        t.join(timeout=EVENT_WAIT_S)
         assert not t.is_alive()
         assert escaped == []   # 例外被 pump 收斂、未逸出執行緒（移掉 except 此處會抓到 RuntimeError）
     finally:
