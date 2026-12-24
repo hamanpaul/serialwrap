@@ -14,6 +14,7 @@ from sw_core.event_engine.matcher import (
 from sw_core.event_engine.counter import Counter
 from sw_core.event_engine.schema import validate_rule_dict
 import pytest
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -151,7 +152,7 @@ class TestMatcherWorker(unittest.TestCase):
 
     def test_match_emits_fire(self) -> None:
         self.worker.feed_line("COM0", "Kernel panic - not syncing", wal_seq=42)
-        self.worker.flush_for_test(timeout=1.0)
+        self.worker.flush_for_test(timeout=EVENT_WAIT_S)
         self.assertEqual(len(self.ctx.fires), 1)
         f = self.ctx.fires[0]
         self.assertEqual(f.rule.rule_id, "o.n")
@@ -161,7 +162,7 @@ class TestMatcherWorker(unittest.TestCase):
 
     def test_no_match_does_not_emit(self) -> None:
         self.worker.feed_line("COM0", "all good", wal_seq=1)
-        self.worker.flush_for_test(timeout=1.0)
+        self.worker.flush_for_test(timeout=EVENT_WAIT_S)
         self.assertEqual(self.ctx.fires, [])
 
     def test_drop_oldest_when_queue_full(self) -> None:
@@ -169,14 +170,14 @@ class TestMatcherWorker(unittest.TestCase):
         for i in range(10):
             self.worker.feed_line("COM0", f"panic {i}", wal_seq=i)
         self.worker._paused_for_test = False
-        self.worker.flush_for_test(timeout=1.0)
+        self.worker.flush_for_test(timeout=EVENT_WAIT_S)
         self.assertGreaterEqual(len(self.ctx.dropped), 1)
 
     def test_selector_all_applies_to_any_com(self) -> None:
         rule_all = _rule(name="m", selectors=["ALL"])
         self.worker.replace_rules([self.rule, rule_all])
         self.worker.feed_line("COMX", "panic now", wal_seq=99)
-        self.worker.flush_for_test(timeout=1.0)
+        self.worker.flush_for_test(timeout=EVENT_WAIT_S)
         self.assertEqual([f.rule.rule_id for f in self.ctx.fires], ["o.m"])
 
 
@@ -204,9 +205,9 @@ def test_matcher_exception_converges_and_stop_warns_after_2s(caplog) -> None:
     worker.start()
     with caplog.at_level(logging.WARNING, logger="serialwrap"):
         worker.feed_line("COM0", "panic 1", wal_seq=1)
-        worker.flush_for_test(timeout=1.0)
+        worker.flush_for_test(timeout=EVENT_WAIT_S)
         worker.feed_line("COM0", "panic 2", wal_seq=2)
-        worker.flush_for_test(timeout=1.0)
+        worker.flush_for_test(timeout=EVENT_WAIT_S)
     worker.stop()
     assert [f.wal_seq for f in ctx.fires] == [2]
     assert any(r.getMessage() == "event matcher 求值失敗，丟棄此 item（selector=COM0）" for r in caplog.records)
@@ -216,12 +217,12 @@ def test_matcher_exception_converges_and_stop_warns_after_2s(caplog) -> None:
     class _Stuck(_FakeContext):
         def emit_fire(self, fire: MatcherFire) -> None:
             blocked.set()
-            release.wait(10)
+            release.wait(GATE_HOLD_S)
 
     stuck = MatcherWorker(rules=[_rule()], context=_Stuck(), queue_max=4)
     stuck.start()
     stuck.feed_line("COM0", "panic", wal_seq=1)
-    assert blocked.wait(2)
+    assert blocked.wait(EVENT_WAIT_S)
     started = time.monotonic()
     with caplog.at_level(logging.WARNING, logger="sw_core.event_engine.matcher"):
         stuck.stop()

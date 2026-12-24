@@ -27,6 +27,7 @@ from sw_core.config import SessionProfile, UartProfile
 from sw_core.service import SerialwrapService
 from sw_core.session_manager import SessionManager
 from sw_core.uart_io import UARTBridge
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 
 COMPLETION = r"(?m)^__RC_case1__=[0-9]+\r?\n__END_case1__\r?$"
@@ -79,7 +80,7 @@ class Producer:
 
     def close(self):
         self.stop.set()
-        self.thread.join(1)
+        join_or_fail(self.thread)
         os.close(self.master)
         os.close(self.slave)
 
@@ -232,7 +233,7 @@ def test_rpc_queue_worker_execute_and_command_record_propagate_regex():
              mock.patch.object(service._sessions, "execute_command", return_value={"ok": True, "stdout": "complete", "partial": False}) as execute:
             submitted = service.rpc("command.submit", {"selector": "COM0", "cmd": COMMAND, "completion_regex": COMPLETION})
             assert submitted["ok"]
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + EVENT_WAIT_S
             while time.monotonic() < deadline:
                 record = service.rpc("command.get", {"cmd_id": submitted["cmd_id"]})["command"]
                 if record["done_at"]:
@@ -253,7 +254,7 @@ def test_legacy_seven_argument_arbiter_callback_is_unchanged():
     arbiter.register_session("fake")
     try:
         submitted = arbiter.submit(session_id="fake", command="echo ok", source="agent:test", mode="line", timeout_s=1)
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + EVENT_WAIT_S
         while not arbiter.get(submitted["cmd_id"])["command"]["done_at"] and time.monotonic() < deadline:
             time.sleep(0.01)
         assert len(callback.call_args.args) == 7

@@ -40,6 +40,7 @@ from sw_core.expect_reboot import (
 from sw_core.service import SerialwrapService
 from sw_core.session_manager import SessionManager, _is_reboot_command, find_chained_reboot_segment
 from sw_core.uart_io import UARTBridge
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 CHAINED = "firstboot -y && reboot"
 
@@ -311,7 +312,7 @@ class Target:
 
     def close(self):
         self.stop.set()
-        self.thread.join(1)
+        join_or_fail(self.thread)
         os.close(self.master)
         os.close(self.slave)
 
@@ -377,7 +378,7 @@ def test_cli_rejects_interactive_with_flag_before_rpc():
 
 
 def _wait_done(service, cmd_id):
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + EVENT_WAIT_S
     while time.monotonic() < deadline:
         record = service.rpc("command.get", {"cmd_id": cmd_id})["command"]
         if record["done_at"]:
@@ -425,7 +426,7 @@ def test_arbiter_callback_contract_only_extends_when_flag_is_set():
             ({"expect_reboot": True, "completion_regex": r"(?m)^X$"}, {"expect_reboot": True, "completion_regex": r"(?m)^X$"}),
         ):
             submitted = arbiter.submit(session_id="fake", command="echo ok", source="agent:t", mode="line", timeout_s=1, **kwargs)
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + EVENT_WAIT_S
             while not arbiter.get(submitted["cmd_id"])["command"]["done_at"] and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert len(callback.call_args.args) == 7

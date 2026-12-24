@@ -35,6 +35,7 @@ pytestmark = [pytest.mark.posix_only, pytest.mark.interactive_desktop, pytest.ma
 
 ROOT_DIR = pathlib.Path(__file__).resolve().parents[1]
 from ab_env import AB_ENV, assert_daemon_artifact
+from wait_limits import EVENT_WAIT_S, join_or_fail
 SERIALWRAP = AB_ENV.get("SERIALWRAP_CLI_EXE") or str(ROOT_DIR / "serialwrap")
 SERIALWRAPD_ARGV = [AB_ENV["SERIALWRAP_DAEMON_EXE"]] if AB_ENV.get("SERIALWRAP_DAEMON_EXE") else [sys.executable, str(ROOT_DIR / "serialwrapd.py")]
 
@@ -103,7 +104,7 @@ class FakeTarget:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=3.0)
+        join_or_fail(self._thread)
         for fd in (self.master_fd, self.slave_fd):
             if fd is None:
                 continue
@@ -255,7 +256,7 @@ targets:
         if self._daemon.poll() is None:
             self._daemon.terminate()
             try:
-                self._daemon.wait(timeout=3.0)
+                self._daemon.wait(timeout=EVENT_WAIT_S)
             except subprocess.TimeoutExpired:
                 self._daemon.kill()
 

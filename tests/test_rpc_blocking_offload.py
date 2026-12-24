@@ -20,6 +20,7 @@ from sw_core.client import rpc_call
 from sw_core.daemon import BLOCKING_RPC_METHODS
 from sw_core.rpc import JsonRpcUnixServer
 from sw_core.rpc_posix import serve_connection
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 _EXPECTED = {
     "file.push", "file.pull",
@@ -102,7 +103,7 @@ def test_health_ping_not_blocked_by_slow_command_result_tail():
 
         assert resp.get("ok") and resp.get("pong")
         assert elapsed < 1.0, f"health.ping 在大 command.result_tail 進行中被阻塞 {elapsed:.2f}s"
-        slow_thread.join(timeout=10.0)
+        join_or_fail(slow_thread)
         assert slow_done.get("resp", {}).get("ok")
     finally:
         fut = asyncio.run_coroutine_threadsafe(server.stop(), loop)
@@ -111,7 +112,7 @@ def test_health_ping_not_blocked_by_slow_command_result_tail():
         except Exception:
             pass
         loop.call_soon_threadsafe(loop.stop)
-        th.join(timeout=5.0)
+        join_or_fail(th)
         loop.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -174,15 +175,15 @@ def test_release_rpc_offloaded_from_event_loop(tmp_path):
             }, timeout_s=5.0)
         ))
         submit_thread.start()
-        submit_thread.join(timeout=2.0)
+        join_or_fail(submit_thread)
         assert command_result.get("ok") is True
-        assert write_started.wait(1.0), "command did not enter the blocked UART write"
+        assert write_started.wait(EVENT_WAIT_S), "command did not enter the blocked UART write"
 
         release_thread = threading.Thread(target=lambda: release_result.update(
             rpc_call(sock, "device.release", {"selector": "COM0"}, timeout_s=5.0)
         ))
         release_thread.start()
-        assert drain_started.wait(3.0), f"release did not enter bridge.finish_drain: {release_result}"
+        assert drain_started.wait(EVENT_WAIT_S), f"release did not enter bridge.finish_drain: {release_result}"
 
         t0 = time.monotonic()
         resp = rpc_call(sock, "health.ping", {}, timeout_s=5.0)
@@ -202,7 +203,7 @@ def test_release_rpc_offloaded_from_event_loop(tmp_path):
         except Exception:
             pass
         loop.call_soon_threadsafe(loop.stop)
-        th.join(timeout=5.0)
+        join_or_fail(th)
         loop.close()
         service.close_for_test()
 

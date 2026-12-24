@@ -17,6 +17,7 @@ from sw_core.event_engine.counter import Counter, CounterStore
 from sw_core.event_engine.schema import validate_rule_dict
 from sw_core.event_engine.matcher import MatcherFire, MatchResult
 import pytest
+from wait_limits import EVENT_WAIT_S
 
 
 def _rule_exec(exec_argv: list[str], **overrides) -> object:
@@ -118,7 +119,7 @@ class TestDispatcher(unittest.TestCase):
             "timeout_ms": 3000,
         }
         self.dispatcher.dispatch(self._make_fire(rule, "panic"), matched_line="panic line")
-        self.dispatcher.flush_for_test(timeout=3.0)
+        self.dispatcher.flush_for_test(timeout=EVENT_WAIT_S)
         self.assertTrue(os.path.exists(marker))
         types = [e["type"] for e in self.ctx.events]
         self.assertIn("fire_completed", types)
@@ -131,11 +132,12 @@ class TestDispatcher(unittest.TestCase):
             "owner": "o", "name": "slow", "kind": "tool",
             "selectors": ["COM0"],
             "pattern": {"kind": "contains", "value": "panic"},
-            "handler": {"shell": "sleep 5"},
+            # 判準：handler 是被期限砍掉、不是自然跑完，故 sleep 必須長於 flush 的安全網
+            "handler": {"shell": "sleep 60"},
             "timeout_ms": 200,
         }
         self.dispatcher.dispatch(self._make_fire(rule, "panic"), matched_line="x")
-        self.dispatcher.flush_for_test(timeout=3.0)
+        self.dispatcher.flush_for_test(timeout=EVENT_WAIT_S)
         types = [e["type"] for e in self.ctx.events]
         self.assertIn("fire_timeout", types)
 
@@ -155,7 +157,7 @@ class TestDispatcher(unittest.TestCase):
         self.dispatcher.dispatch(f1, matched_line="p1")
         # back-to-back; second one should be dropped while first is running
         self.dispatcher.dispatch(f2, matched_line="p2")
-        self.dispatcher.flush_for_test(timeout=3.0)
+        self.dispatcher.flush_for_test(timeout=EVENT_WAIT_S)
         reasons = [e.get("reason") for e in self.ctx.events if e["type"] == "event_dropped"]
         self.assertIn("per_rule_busy", reasons)
 
