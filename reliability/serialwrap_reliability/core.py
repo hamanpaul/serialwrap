@@ -105,6 +105,48 @@ def filter_for_run(cases: list[dict[str, Any]], requested_ids: set[str]) -> list
     return [case for case in cases if not (case.get("metadata") or {}).get("destructive")]
 
 
+def partition_for_run(
+    cases: list[dict[str, Any]],
+    requested_ids: set[str],
+    *,
+    missing_caps: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """N2／N3：依點名、破壞性門檻與事先可判定能力缺項，把案例分拆為（要執行, 已排除）。
+
+    - 預設執行（未帶 ``--case``）：破壞性案例歸 ``destructive_locked``（未執行：破壞性未解鎖）。
+    - 顯式 ``--case`` 點名：reliability 允許執行破壞性案例；但事先可判定的缺能力仍歸 ``env_unsupported``
+      （環境不支援：<能力>）。
+    """
+    ensure_realhw_importable()
+    from realhw import harness
+
+    caps = missing_caps or {}
+    scope = [case for case in cases if case["id"] in requested_ids] if requested_ids else list(cases)
+    selected: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    for case in scope:
+        meta = case.get("metadata") or {}
+        if not requested_ids and meta.get("destructive"):
+            excluded.append({
+                "id": str(case["id"]),
+                "kind": "destructive_locked",
+                "reason": "未執行：破壞性未解鎖",
+                "reason_code": "destructive_gated",
+            })
+            continue
+        chosen = harness.pick_missing_capability(meta.get("requires") or (), caps)
+        if chosen is not None:
+            excluded.append({
+                "id": str(case["id"]),
+                "kind": "env_unsupported",
+                "reason": harness.env_unsupported_reason(chosen),
+                "reason_code": str(caps[chosen]),
+            })
+            continue
+        selected.append(case)
+    return selected, excluded
+
+
 def result_to_dict(result: Any) -> dict[str, Any]:
     """CaseResult → plain dict。"""
     return {
@@ -135,6 +177,34 @@ def failure_payload(result_dict: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_CATEGORY_RESULT_TYPE = {
+    "test": "FailTest",
+    "semantic": "FailTest",
+    "environment": "FailEnv",
+    "session": "FailEnv",
+    "configuration": "FailConfig",
+    "config": "FailConfig",
+}
+
+
+def failure_spec(result_dict: dict[str, Any]) -> tuple[str, str, str] | None:
+    """CaseResult dict → testpilot.api.fail() 參數 ``(result_type, comment, reason_code)``。
+
+    PASS 回傳 None；SKIP 對應 ``FailEnv``；沒有 category 的 FAIL 明確對應 ``Inconclusive``，
+    避免 testpilot-core 1.0 依階段歸類成 ``FailTest``。
+    """
+    verdict = str(result_dict.get("verdict", ""))
+    if verdict == "PASS":
+        return None
+    reason_code = str(result_dict.get("reason_code", "") or "")
+    comment = str(result_dict.get("reason", "") or f"realhw verdict={verdict}")
+    category = str(result_dict.get("category", "") or "").strip().lower()
+    if verdict == "SKIP":
+        return (_CATEGORY_RESULT_TYPE.get(category, "FailEnv"), comment, reason_code)
+    result_type = _CATEGORY_RESULT_TYPE.get(category, "Inconclusive")
+    return (result_type, comment, reason_code)
+
+
 def runtime_skip(
     case_meta: dict[str, Any], missing_caps: dict[str, str], broken_by: str | None
 ) -> tuple[str, str] | None:
@@ -143,11 +213,11 @@ def runtime_skip(
     if broken_by and ("two_boards" in requires or case_meta.get("destructive")):
         return (f"broken_by:{broken_by}", f"前置不滿足（{broken_by} 後板卡未恢復）")
     ensure_realhw_importable()
-    from realhw.harness import capability_note
+    from realhw.harness import capability_note, pick_missing_capability
 
-    for req in requires:
-        if req in missing_caps:
-            return (missing_caps[req], capability_note(req))
+    chosen = pick_missing_capability(requires, missing_caps)
+    if chosen is not None:
+        return (missing_caps[chosen], capability_note(chosen))
     return None
 
 

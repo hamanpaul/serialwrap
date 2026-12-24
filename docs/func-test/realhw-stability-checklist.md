@@ -373,13 +373,13 @@ manifest 的 `tools` 凍結了 `contracts/stage3_case_disposition.yaml` 時，ad
 
 L3 adapter 在執行 realhw 前另做監管檢查：`serialwrap supervision-mode` 必須是 `on-demand`，且 Linux 上 user 與 system 兩個 scope 的 `systemctl is-enabled`／`is-active serialwrap.service` 都明確回報不存在且未執行（`not-found`／`inactive`），Windows 上 `schtasks /Query /FO CSV /NH` 沒有名稱為 `serialwrap` 或以 `\serialwrap` 開頭的工作；任一項不成立或無法確認 → notes 以 `HARNESS_FAILURE_RETENTION_UNVERIFIED` 開頭、整側 INFRA。各 systemd 版本與 schtasks 的實際輸出屬推論，待實機驗收（HW-02）確認。
 
-## testpilot plugin 入口（Phase 2，dev-only）
+## testpilot plugin 入口（SDK 2.0，dev-only）
 
-realhw 的第二個前端；引擎與 case 完全同一套，選擇/分診/trace/報表交給 testpilot。
+realhw 的第二個前端；引擎與 case 完全同一套，選擇/分診/trace/報表交給 `testpilot-core` 1.0（SDK 2.0，需 Python ≥ 3.11）。
 
-- 安裝（僅 editable；永不 release）：`cd ~/prj_arc/testpilot && uv pip install -e ~/prj_pri/serialwrap/reliability`
-- bench 事實正本：`reliability/serialwrap_reliability/testbed.yaml.example`（testpilot 每次 run 會把它覆蓋到 `configs/testbed.yaml`——改正本，勿改 staged 副本）；與 `realhw/config.json` 的等價性由 `tests/test_reliability_pluginfiles.py` 釘死。
-- 本機 testbed：環境變數 `SW_STAGE3_TESTBED` 指定的檔 → 同目錄的 `testbed.yaml`（不入版控）→ example，取第一個有的。`serialwrap_reliability` 區段讀 `serialwrap_exe`、`bench_lock_path`、`endpoint`、`candidate_bundle`、`reboot_cmd`。設了 `endpoint` 就只連那個 socket：不呼叫 `sudo`／`systemctl`、不探測 Windows 端，重啟改用該 socket 的 on-demand `daemon restart`；熱插拔案例另需各板的 `device_by_id`。
-- 常用命令：`testpilot list-plugins`／`testpilot list-cases serialwrap_reliability`／`testpilot run serialwrap_reliability --case p0-doctor`。
-- 分診契約：PASS→Pass；FAIL 依 `CaseResult.category` 落 FailTest/FailEnv/FailConfig；執行期 SKIP→FailEnv；未捕捉例外→Inconclusive。破壞性 case 預設不進 run，`--case` 顯式點名才執行。
+- 安裝／升級（僅 editable；永不 release）：舊環境（0.x）升級至 1.0.0 時，先將 `~/.local/share/testpilot/.venv` 改名備份、執行 testpilot 1.0.0 安裝程式，再用 `uv pip install --python ~/.local/share/testpilot/.venv/bin/python -e <repo>/reliability` 裝回（新環境沒有 `pip`）。
+- bench 事實正本：`reliability/serialwrap_reliability/testbed.yaml.example`（SDK 2.0 已移除 `run_backend`、`transport` 與報告 `meta.fw_ver`）；與 `realhw/config.json` 的等價性由 `tests/test_reliability_pluginfiles.py` 釘死。
+- 本機 testbed：環境變數 `SW_RELIABILITY_TESTBED` → `SW_STAGE3_TESTBED` → 同目錄的 `testbed.yaml`（不入版控）→ example，取第一個有的。缺少 `serialwrap_reliability` 區段時會在碰觸 daemon 前直接拒跑（避免誤用 regression testbed）。`serialwrap_reliability` 區段讀 `serialwrap_exe`、`bench_lock_path`、`endpoint`、`candidate_bundle`、`reboot_cmd`。設了 `endpoint` 就只連那個 socket：不呼叫 `sudo`／`systemctl`、不探測 Windows 端，重啟改用該 socket 的 on-demand `daemon restart`；熱插拔案例另需各板的 `device_by_id`。
+- 常用命令：`testpilot list-plugins`／`testpilot list-cases serialwrap_reliability`／`testpilot run serialwrap_reliability --case p0-doctor`。（不支援 2.0 的 `--repeat`／`--duration`：第二輪會被本 plugin 尚未釋放的 bench lock 擋下而以 exit code 3 結束。）
+- 分診與結束碼（N2～N5）：PASS→`Pass`；FAIL 透過 `testpilot.api.fail()` 依 `CaseResult.category` 落 `FailTest`/`FailEnv`/`FailConfig`，未捕捉例外（空 category）明確落 `Inconclusive`；realhw 案例刻意製造的逾時不轉成 `OutcomeUnknown`。預設執行於 `prepare_run()` 排除破壞性案例（列於「未執行：破壞性未解鎖」，`--case` 點名才執行）與事先可判定的能力缺項（列於「環境不支援：<能力>」）；執行中才發現的 SKIP（例如 `base64_missing` 或 `broken_by`）維持 `FailEnv` 與失敗的結束碼（exit 1）。結束碼只反映實際執行的案例，全部被排除時結束碼為非 0（exit 3）。報告總結分開列「通過、失敗、環境不支援、破壞性未解鎖、執行中略過」五類，加總不等於案例總數即令整場失敗。
 - 長跑：`lr-mixed` 於 discover 依 testbed `longrun.duration`/`snapshot_interval_s` 合成 N 個 checkpoint step；進度看 realhw 的 `snapshots.ndjson`，判決集中收尾。

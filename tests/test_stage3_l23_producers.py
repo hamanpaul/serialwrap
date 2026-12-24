@@ -302,8 +302,29 @@ def _stub_testpilot_api(monkeypatch: Any) -> None:
         cases: list
         artifacts: dict = field(default_factory=dict)
 
+    _type_category = {
+        "FailTest": "test",
+        "FailEnv": "environment",
+        "FailConfig": "configuration",
+        "Inconclusive": "unclear",
+    }
+
+    def fail(case: dict, result_type: str, comment: str, *,
+             reason_code: str = "", abort_run: bool = False, skip_teardown: bool = False) -> bool:
+        case["_last_failure"] = {
+            "case_id": case.get("id", ""),
+            "attempt_index": case.get("_attempt_index", 1),
+            "category": _type_category[result_type],
+            "comment": comment,
+            "reason_code": reason_code,
+            "abort_run": abort_run,
+            "skip_teardown": skip_teardown,
+        }
+        return False
+
     api.PluginBase = PluginBase
     api.PreparedRun = PreparedRun
+    api.fail = fail
     package = types.ModuleType("testpilot")
     package.__path__ = []  # type: ignore[attr-defined]
     package.api = api  # type: ignore[attr-defined]

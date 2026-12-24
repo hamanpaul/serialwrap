@@ -14,9 +14,11 @@ from typing import Any
 import pytest
 import yaml
 
+from click.testing import CliRunner
+
 # 硬依賴真的 testpilot-core：沒有安裝就立即失敗，絕不 importorskip。
 import testpilot
-from testpilot.core.execution_engine import ExecutionEngine
+from testpilot import cli as tp_cli
 from testpilot.core.orchestrator import Orchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -60,10 +62,19 @@ def _make_fake_bundle(root: Path) -> tuple[Path, Path, Path, str]:
     return bundle, cli, daemon, fp
 
 
+def _mkdir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def _install_fake_bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """攔截所有外部程式與實機檢查，只保留真的 testpilot core 與 plugin 邏輯。"""
     from realhw import deployed_content, frontends, preflight as realhw_preflight
     from serialwrap_regression import preflight as reg_preflight
+    from serialwrap_reliability import core as rel_core
+
+    # 先載入真實 registry，確保之後 monkeypatch 替換 harness.REGISTRY 時還原的是完整 37 案。
+    rel_core.load_registry()
 
     bundle, cli, daemon, fp = _make_fake_bundle(tmp_path)
     daemon_sha = hashlib.sha256(daemon.read_bytes()).hexdigest()
@@ -433,3 +444,350 @@ def test_reliability_teardown_missing_tmux_does_not_abort(tmp_path: Path, monkey
     assert set(traces) == {"c-one", "c-two"}
     assert traces["c-one"]["diagnostic_status"] == "Pass"
     assert traces["c-two"]["diagnostic_status"] == "Pass"
+
+
+# ---------------------------------------------------------------- Issue 431：reliability SDK 2.0（testpilot 1.0.0）
+
+
+def _find_plugin_report(home: Path, subdir: str) -> tuple[dict[str, Any], str]:
+    reports = sorted((home / "b-log" / subdir).glob("tp-*/report.json"))
+    assert len(reports) == 1, f"預期恰好一份報告，實際：{reports}"
+    rep_dir = reports[0].parent
+    return (
+        json.loads((rep_dir / "report.json").read_text(encoding="utf-8")),
+        (rep_dir / "report.md").read_text(encoding="utf-8"),
+    )
+
+
+def test_reliability_cli_list_plugins_and_cases_zero_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """431 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 37 個 case。"""
+    from serialwrap_reliability import core as rel_core
+
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(REPO_ROOT / "reliability" / "serialwrap_reliability" / "testbed.yaml.example"))
+    runner = CliRunner()
+    with caplog.at_level("WARNING", logger="testpilot"):
+        res_plugins = runner.invoke(tp_cli.main, ["--root", str(tmp_path), "list-plugins"])
+    assert res_plugins.exit_code == 0, res_plugins.output
+    assert "serialwrap_reliability" in res_plugins.output
+    tp_warnings = [r for r in caplog.records if r.name.startswith("testpilot") and r.levelno >= 30]
+    assert tp_warnings == [], [r.getMessage() for r in tp_warnings]
+
+    res_cases = runner.invoke(tp_cli.main, ["--root", str(tmp_path), "list-cases", "serialwrap_reliability"])
+    assert res_cases.exit_code == 0, res_cases.output
+    all_ids = [case.id for case in rel_core.load_registry()]
+    assert len(all_ids) == 37
+    for cid in all_ids:
+        assert cid in res_cases.output, cid
+
+
+def test_reliability_cli_n2_partial_exclusion_and_runtime_skip_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N2/N3/N5：部分排除且實際執行全過 → exit 0；執行中 SKIP → exit 1；五類總結精確加總。"""
+    from realhw import harness, preflight as realhw_preflight
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(testbed))
+    monkeypatch.setattr(realhw_preflight, "platform_missing_caps", lambda *a, **k: {"docker": "docker_unavailable"})
+
+    # 情境 1：部分排除（1 破壞性未解鎖 + 1 環境不支援）＋1 執行 PASS → exit 0
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [
+            harness.Case("c-ok", "p0", "ok", lambda _c: harness.CaseResult("PASS")),
+            harness.Case("c-dest", "p1", "dest", lambda _c: harness.CaseResult("PASS"), destructive=True),
+            harness.Case("c-docker", "remote", "docker", lambda _c: harness.CaseResult("PASS"), requires=("docker",)),
+        ],
+    )
+    runner = CliRunner()
+    try:
+        res_ok = runner.invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r1")), "run", "serialwrap_reliability"])
+    finally:
+        _close_fds(bench.bench_fds)
+        bench.bench_fds.clear()
+    assert res_ok.exit_code == 0, res_ok.output
+    rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "realhw-reports")
+    assert rep_json["overall"] == "PASS"
+    assert "fw_ver" not in rep_json["meta"]
+    assert rep_json["summary"] == {
+        "total": 3,
+        "passed": 1,
+        "failed": 0,
+        "env_unsupported": 1,
+        "destructive_locked": 1,
+        "runtime_skipped": 0,
+    }
+    assert "環境不支援：docker" in rep_md
+    assert "未執行：破壞性未解鎖" in rep_md
+
+    # 情境 2：執行中才 SKIP → exit 1，整體 FAIL（不可誤以為通過）
+    home2 = tmp_path / "home2"
+    home2.mkdir()
+    monkeypatch.setenv("HOME", str(home2))
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [
+            harness.Case(
+                "c-rskip",
+                "p1",
+                "runtime skip",
+                lambda _c: harness.CaseResult("SKIP", reason="缺 base64", category="environment", reason_code="base64_missing"),
+            ),
+            harness.Case("c-docker", "remote", "docker", lambda _c: harness.CaseResult("PASS"), requires=("docker",)),
+        ],
+    )
+    try:
+        res_skip = runner.invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r2")), "run", "serialwrap_reliability"])
+    finally:
+        _close_fds(bench.bench_fds)
+        bench.bench_fds.clear()
+    assert res_skip.exit_code == 1, res_skip.output
+    rep2_json, rep2_md = _find_plugin_report(home2, "realhw-reports")
+    assert rep2_json["overall"] == "FAIL"
+    assert rep2_json["summary"]["runtime_skipped"] == 1
+    assert "整體結果：FAIL" in rep2_md
+
+
+def test_reliability_cli_n5_all_excluded_exits_nonzero_and_reports_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N5：全部案例被排除時，exit code 非 0（3）且報告明確為 FAIL。"""
+    from realhw import harness, preflight as realhw_preflight
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(testbed))
+    monkeypatch.setattr(realhw_preflight, "platform_missing_caps", lambda *a, **k: {"docker": "docker_unavailable"})
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [harness.Case("c-docker", "remote", "docker", lambda _c: harness.CaseResult("PASS"), requires=("docker",))],
+    )
+
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main, ["--root", str(_mkdir(tmp_path / "r")), "run", "serialwrap_reliability", "--case", "c-docker"]
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res.exit_code != 0, res.output
+    assert res.exit_code == 3, res.output
+    rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "realhw-reports")
+    assert rep_json["overall"] == "FAIL"
+    assert rep_json["summary"] == {
+        "total": 1,
+        "passed": 0,
+        "failed": 0,
+        "env_unsupported": 1,
+        "destructive_locked": 0,
+        "runtime_skipped": 0,
+    }
+    assert "整體結果：FAIL" in rep_md
+    assert "環境不支援：docker" in rep_md
+
+
+def test_reliability_cli_n3_summary_mismatch_aborts_run_and_exits_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N3：五類加總不等於案例總數時，runner 中止整場、exit code 非 0，不得回 PASS。"""
+    from realhw import harness
+    from serialwrap_reliability.plugin import Plugin
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(testbed))
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [harness.Case("c-ok", "p0", "ok", lambda _c: harness.CaseResult("PASS"))],
+    )
+    orig_prepare = Plugin.prepare_run
+
+    def tampered_prepare(self: Any, case_ids: Any) -> Any:
+        prepared = orig_prepare(self, case_ids)
+        # 故意製造漏計（案例總數多 1）：必須被 runner 與 reporter 攔下。
+        self.expected_total += 1
+        prepared.artifacts["expected_total"] = self.expected_total
+        return prepared
+
+    monkeypatch.setattr(Plugin, "prepare_run", tampered_prepare)
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main, ["--root", str(_mkdir(tmp_path / "r")), "run", "serialwrap_reliability", "--case", "c-ok"]
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res.exit_code == 3, res.output
+    run_jsons = sorted((tmp_path / "r").rglob("run.json"))
+    assert run_jsons
+    run_doc = json.loads(run_jsons[0].read_text(encoding="utf-8"))
+    assert run_doc["status"] == "aborted"
+    assert run_doc["overall"] == "FAIL"
+    assert run_doc["reason"] == "summary_count_mismatch"
+
+
+def test_reliability_cli_n4_intentional_timeout_does_not_become_outcome_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N4：realhw 案例刻意製造的逾時不得轉成 OutcomeUnknown，也不得中斷後續案例。"""
+    from realhw import harness
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(testbed))
+    ran: list[str] = []
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [
+            harness.Case(
+                "c-timeout-pass",
+                "p1",
+                "intentional timeout passes",
+                lambda _c: ran.append("c-timeout-pass") or harness.CaseResult("PASS", reason="recover TIMEOUT 複檢通過"),
+            ),
+            harness.Case(
+                "c-timeout-fail",
+                "p1",
+                "intentional timeout fails as test",
+                lambda _c: ran.append("c-timeout-fail")
+                or harness.CaseResult("FAIL", reason="命令逾時", category="test", reason_code="cmd_timeout"),
+            ),
+            harness.Case(
+                "c-after",
+                "p0",
+                "runs after timeout",
+                lambda _c: ran.append("c-after") or harness.CaseResult("PASS"),
+            ),
+        ],
+    )
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main,
+            [
+                "--root",
+                str(_mkdir(tmp_path / "r")),
+                "run",
+                "serialwrap_reliability",
+                "--case",
+                "c-timeout-pass",
+                "--case",
+                "c-timeout-fail",
+                "--case",
+                "c-after",
+            ],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert ran == ["c-timeout-pass", "c-timeout-fail", "c-after"]
+    assert res.exit_code == 1, res.output  # 有 FailTest → exit 1，絕非 OutcomeUnknown 的 exit 3
+    run_jsons = sorted((tmp_path / "r").rglob("run.json"))
+    run_doc = json.loads(run_jsons[0].read_text(encoding="utf-8"))
+    assert run_doc["status"] == "ok"
+    traces = _read_case_traces(run_jsons[0].parent)
+    assert traces["c-timeout-pass"]["diagnostic_status"] == "Pass"
+    assert traces["c-timeout-fail"]["diagnostic_status"] == "FailTest"
+    assert traces["c-timeout-fail"]["failure_snapshot"]["reason_code"] == "cmd_timeout"
+    assert traces["c-after"]["diagnostic_status"] == "Pass"
+
+
+def test_reliability_cli_preflight_refused_and_bad_testbed_refused_before_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """431 AC#3＋5b177e9-2：preflight 拒跑與誤給 regression testbed 都零案例執行、exit 非 0。"""
+    from realhw import harness
+    from serialwrap_reliability import core as rel_core
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    entered: list[str] = []
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [harness.Case("c-ok", "p0", "ok", lambda _c: entered.append("c-ok") or harness.CaseResult("PASS"))],
+    )
+
+    # 1) 5b177e9-2：誤把 regression testbed 交給 reliability → 不得碰 daemon 直接拒跑
+    reg_tb = _write_regression_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(reg_tb))
+    preflight_called = {"n": 0}
+    orig_pf = rel_core.run_preflight
+    monkeypatch.setattr(rel_core, "run_preflight", lambda cfg: preflight_called.__setitem__("n", preflight_called["n"] + 1) or orig_pf(cfg))
+
+    res_bad_tb = CliRunner().invoke(
+        tp_cli.main, ["--root", str(_mkdir(tmp_path / "r-bad")), "run", "serialwrap_reliability", "--case", "c-ok"]
+    )
+    assert res_bad_tb.exit_code == 3, res_bad_tb.output
+    assert preflight_called["n"] == 0
+    assert entered == []
+
+    # 2) preflight 拒跑 → 不執行任何案例、exit 3、benchlock 釋放
+    rel_tb = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(rel_tb))
+    fd = os.open(os.devnull, os.O_RDONLY)
+    monkeypatch.setattr(
+        rel_core,
+        "run_preflight",
+        lambda _cfg: {"ok": False, "problems": ["benchlock 已被持有"], "notes": [], "missing_caps": {}, "deployed_version": "", "benchlock_fd": fd},
+    )
+    res_pf = CliRunner().invoke(
+        tp_cli.main, ["--root", str(_mkdir(tmp_path / "r-pf")), "run", "serialwrap_reliability", "--case", "c-ok"]
+    )
+    assert res_pf.exit_code == 3, res_pf.output
+    assert entered == []
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_reliability_cli_unhandled_teardown_exception_exits_nonzero_and_reports_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """審查第 1 項：teardown 拋出未處理例外時，exit code 非 0（3），且 testpilot 與 plugin 報告都不會顯示通過。"""
+    from realhw import harness
+    from serialwrap_reliability.plugin import Plugin
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(testbed))
+    ran: list[str] = []
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [
+            harness.Case("c-first", "p0", "first", lambda _c: ran.append("c-first") or harness.CaseResult("PASS")),
+            harness.Case("c-second", "p0", "second", lambda _c: ran.append("c-second") or harness.CaseResult("PASS")),
+        ],
+    )
+
+    def crashing_teardown(self: Any, case: Any, topology: Any = None) -> None:
+        raise RuntimeError("injected teardown crash")
+
+    monkeypatch.setattr(Plugin, "teardown", crashing_teardown)
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main,
+            ["--root", str(_mkdir(tmp_path / "r")), "run", "serialwrap_reliability", "--case", "c-first", "--case", "c-second"],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res.exit_code == 3, res.output
+    assert ran == ["c-first"]
+    run_jsons = sorted((tmp_path / "r").rglob("run.json"))
+    run_doc = json.loads(run_jsons[0].read_text(encoding="utf-8"))
+    assert run_doc["status"] == "aborted"
+    assert run_doc["overall"] == "FAIL"
+
+    rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "realhw-reports")
+    assert rep_json["overall"] == "FAIL"
+    assert rep_json["results"][0]["verdict"] == "FAIL"
+    assert "整體結果：FAIL" in rep_md
+    assert "## 執行中斷" in rep_md
+
