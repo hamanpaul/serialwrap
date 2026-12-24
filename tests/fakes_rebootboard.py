@@ -138,7 +138,9 @@ class RebootBoard:
         up = self.now - self.booted_at
         text = text.replace(UPTIME_PATH, self._path(
             "uptime", "file" if self.uptime_mode == "ok" else self.uptime_mode, f"{up:.2f} {up / 2:.2f}\n"))
-        real = subprocess.run(["sh", "-c", text], capture_output=True, text=True, timeout=20, check=False)
+        # 逾時交給 timeout(1)：subprocess 自己的 timeout 在回收子行程時會呼叫 time.sleep，那已被換成假時鐘，
+        # 主機忙碌時假時鐘會被推快，整個流程跟著錯亂。
+        real = subprocess.run(["timeout", "20", "sh", "-c", text], capture_output=True, text=True, check=False)
         out = real.stdout + real.stderr
         if not probe:
             return out

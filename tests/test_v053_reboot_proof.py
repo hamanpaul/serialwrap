@@ -148,6 +148,15 @@ def test_never_back_to_ready_keeps_its_own_failure(tmp_path, monkeypatch, case_i
 # ---------------------------------------------------------------- 其他宣稱重開的案例（C4 括號內「以及其他」）
 
 
+def test_fake_clock_only_moves_when_the_case_waits(tmp_path, monkeypatch):
+    """假板用真的 ``sh`` 執行命令；子行程關了輸出、還沒結束時（主機忙碌就會這樣），回收它的等待不得推動假時鐘。"""
+    board = RebootBoard(tmp_path)
+    board.install(monkeypatch)
+    before = board.now
+    assert board._shell("echo READY; exec >&- 2>&-; sleep 0.2").strip().endswith("READY")
+    assert board.now == before
+
+
 def _drive_fn(monkeypatch, root, fn, **board):
     fake = RebootBoard(root / "board", **board)
     fake.install(monkeypatch)
