@@ -37,6 +37,9 @@ def test_agent_config_locks_remediation_and_retry():
 
 def test_testbed_example_equivalent_to_config_json():
     raw = yaml.safe_load((PKG / "testbed.yaml.example").read_text(encoding="utf-8"))
+    assert "run_backend" not in raw["testbed"]
+    for dev in (raw["testbed"].get("devices") or {}).values():
+        assert "transport" not in dev
     cfg_yaml = testbed_loader.testbed_to_cfg(raw)
     cfg_json = testbed_loader.config_json_to_cfg(REPO_ROOT / "realhw" / "config.json")
     assert cfg_yaml["boards"] == cfg_json["boards"]
@@ -50,15 +53,19 @@ def test_pyproject_entry_point_and_pin():
     text = (REPO_ROOT / "reliability" / "pyproject.toml").read_text(encoding="utf-8")
     assert 'name = "serialwrap-reliability"' in text
     assert 'version = "0.1.0"' in text
+    assert 'requires-python = ">=3.11"' in text
     assert '"testpilot.plugins"' in text
     assert 'serialwrap_reliability = "serialwrap_reliability.plugin:Plugin"' in text
-    assert '"testpilot-core>=0.3.4,<1.0"' in text
+    assert '"testpilot-core>=1.0,<2.0"' in text
 
 
 def test_plugin_source_contract():
     text = (PKG / "plugin.py").read_text(encoding="utf-8")
-    assert re.search(r'^\s*api_version\s*=\s*"1\.1"', text, re.M)
+    assert re.search(r'^\s*api_version\s*=\s*"2\.0"', text, re.M)
     assert re.search(r"from testpilot\.api import .*PluginBase", text)
+    assert re.search(r"from testpilot\.api import .*\bfail\b", text)
     assert re.search(r"^\s*def\s+execution_policy\(", text, re.M)
+    assert re.search(r"^\s*def\s+create_runner\(", text, re.M)
     assert re.search(r"^\s*def\s+create_reporter\(", text, re.M)
-    assert re.search(r"^\s*def\s+report_formats\(", text, re.M)
+    assert not re.search(r"^\s*def\s+report_formats\(", text, re.M)
+    assert not re.search(r"^\s*def\s+capture_dut_firmware_version\(", text, re.M)

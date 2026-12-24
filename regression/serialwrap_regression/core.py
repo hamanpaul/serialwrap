@@ -82,11 +82,66 @@ def build_case_dicts(registry: list[harness.Case], cfg: dict[str, Any]) -> list[
     return [case_to_dict(case, cfg) for case in harness.ordered(registry)]
 
 
+class DestructiveLockedError(ValueError):
+    """N1：顯式 --case 點名了破壞性案例，但 testbed 未解鎖 allow_destructive。"""
+
+
 def filter_for_run(cases: list[dict[str, Any]], requested_ids: set[str]) -> list[dict[str, Any]]:
-    """點名時取子集；未點名跑全套（destructive 由 runtime_skip 依 gate 記 SKIP）。"""
+    """點名時取子集；未點名回傳全套供 partition_for_run 分類排除。"""
     if requested_ids:
         return [case for case in cases if case["id"] in requested_ids]
     return list(cases)
+
+
+def partition_for_run(
+    cases: list[dict[str, Any]],
+    requested_ids: set[str],
+    *,
+    allow_destructive: bool,
+    missing_caps: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """N1／N2／N3：於 prepare_run() 事先區分「要執行」與「已排除（破壞性未解鎖／環境不支援）」。
+
+    - 未帶 ``--case``（預設執行）：未解鎖的破壞性案例歸 ``destructive_locked``（未執行：破壞性未解鎖）；
+      事先可判定的能力缺項歸 ``env_unsupported``（環境不支援：<能力>）。
+    - 顯式 ``--case`` 點名：若任一被點名案例為破壞性且 ``allow_destructive`` 為 False，
+      立即拋出 :class:`DestructiveLockedError`（絕不得誤判通過）；非破壞性缺能力案例仍歸 ``env_unsupported``。
+    """
+    ensure_realhw_importable()
+    from realhw import harness as rh
+
+    caps = missing_caps or {}
+    scope = [case for case in cases if case["id"] in requested_ids] if requested_ids else list(cases)
+    if requested_ids and not allow_destructive:
+        locked = [str(case["id"]) for case in scope if (case.get("metadata") or {}).get("destructive")]
+        if locked:
+            raise DestructiveLockedError(
+                f"破壞性案例未解鎖（testbed allow_destructive: false）：{','.join(locked)}"
+            )
+
+    selected: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    for case in scope:
+        meta = case.get("metadata") or {}
+        if meta.get("destructive") and not allow_destructive:
+            excluded.append({
+                "id": str(case["id"]),
+                "kind": "destructive_locked",
+                "reason": "未執行：破壞性未解鎖",
+                "reason_code": "destructive_gated",
+            })
+            continue
+        chosen = rh.pick_missing_capability(meta.get("requires") or (), caps)
+        if chosen is not None:
+            excluded.append({
+                "id": str(case["id"]),
+                "kind": "env_unsupported",
+                "reason": rh.env_unsupported_reason(chosen),
+                "reason_code": str(caps[chosen]),
+            })
+            continue
+        selected.append(case)
+    return selected, excluded
 
 
 def runtime_skip(
@@ -101,14 +156,14 @@ def runtime_skip(
         return ("destructive_gated", "破壞性 case 未解鎖（testbed allow_destructive: false）")
     requires = [str(req) for req in (case_meta.get("requires") or [])]
     ensure_realhw_importable()
-    from realhw.harness import UNSUPPORTED_CAPS, capability_note
+    from realhw.harness import UNSUPPORTED_CAPS, capability_note, pick_missing_capability
 
     # 「需要兩塊板」只是 bench 條件，不改變板子壞掉後哪些案例要略過。
     if broken_by and (case_meta.get("destructive") or set(requires) - set(UNSUPPORTED_CAPS)):
         return (f"broken_by:{broken_by}", f"前置不滿足（{broken_by} 後板卡未恢復）")
-    for req in requires:
-        if req in missing_caps:
-            return (missing_caps[req], capability_note(req))
+    chosen = pick_missing_capability(requires, missing_caps)
+    if chosen is not None:
+        return (missing_caps[chosen], capability_note(chosen))
     return None
 
 
@@ -146,6 +201,30 @@ def failure_payload(result_dict: dict[str, Any]) -> dict[str, Any] | None:
         "evidence": [str(v) for v in evidence.values()],
         "metadata": {"regression_verdict": verdict},
     }
+
+
+_CATEGORY_RESULT_TYPE = {
+    "test": "FailTest",
+    "semantic": "FailTest",
+    "environment": "FailEnv",
+    "session": "FailEnv",
+    "configuration": "FailConfig",
+    "config": "FailConfig",
+}
+
+
+def failure_spec(result_dict: dict[str, Any]) -> tuple[str, str, str] | None:
+    """CaseResult dict → testpilot.api.fail() 參數 ``(result_type, comment, reason_code)``。"""
+    verdict = str(result_dict.get("verdict", ""))
+    if verdict == "PASS":
+        return None
+    reason_code = str(result_dict.get("reason_code", "") or "")
+    comment = str(result_dict.get("reason", "") or f"regression verdict={verdict}")
+    category = str(result_dict.get("category", "") or "").strip().lower()
+    if verdict == "SKIP":
+        return (_CATEGORY_RESULT_TYPE.get(category, "FailEnv"), comment, reason_code)
+    result_type = _CATEGORY_RESULT_TYPE.get(category, "FailTest")
+    return (result_type, comment, reason_code)
 
 
 def build_ctx(cfg: dict[str, Any], report_dir: Path) -> Any:
@@ -225,33 +304,42 @@ def recover_boards(ctx: Any, boards: list[str], *, ready_timeout_s: float = 60.0
 
 
 def sweep_tmux(prefix: str) -> list[str]:
-    """掃掉殘留 tmux session（收尾）。"""
-    import subprocess
+    """掃掉殘留 tmux session（收尾）；缺少 tmux 或命令失敗時靜默結束。"""
     import shutil
+    import subprocess
 
-    if shutil.which("tmux") is None:
-        return []
-
-    cp = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True)
     killed: list[str] = []
+    if shutil.which("tmux") is None:
+        return killed
+
+    try:
+        cp = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return killed
     for name in (cp.stdout or "").splitlines():
         name = name.strip()
         if name.startswith(f"{prefix}-"):
-            subprocess.run(["tmux", "kill-session", "-t", name], capture_output=True, text=True)
+            try:
+                subprocess.run(["tmux", "kill-session", "-t", name], capture_output=True, text=True)
+            except (OSError, subprocess.SubprocessError):
+                continue
             killed.append(name)
     return killed
 
 
 __all__ = [
+    "DestructiveLockedError",
     "REPO_ROOT",
     "build_case_dicts",
     "build_ctx",
     "case_to_dict",
     "failure_payload",
+    "failure_spec",
     "filter_for_run",
     "load_registry",
     "load_testbed",
     "make_skip_result",
+    "partition_for_run",
     "recover_boards",
     "result_to_dict",
     "run_case_blackbox",

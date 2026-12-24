@@ -32,12 +32,22 @@ def _sort_boards(boards: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def testbed_to_cfg(raw: dict[str, Any]) -> dict[str, Any]:
-    """TestbedConfig.raw（整份 YAML dict）→ realhw cfg dict。"""
+    """TestbedConfig.raw（整份 YAML dict）→ realhw cfg dict。
+
+    5b177e9-2：缺少 ``serialwrap_reliability`` 區段時明確拒收，避免誤用 regression testbed。
+    """
     ensure_realhw_importable()
     import realhw
 
-    testbed = raw.get("testbed", raw) or {}
-    section = dict(testbed.get("serialwrap_reliability") or {})
+    if not isinstance(raw, dict):
+        raise ValueError("testbed 內容必須是 YAML mapping")
+    testbed = raw.get("testbed") if isinstance(raw.get("testbed"), dict) else raw
+    raw_section = testbed.get("serialwrap_reliability")
+    if not isinstance(raw_section, dict):
+        raise ValueError(
+            "testbed 缺少 serialwrap_reliability 區段（不可把 regression 格式的 testbed 交給 serialwrap_reliability）"
+        )
+    section = dict(raw_section)
 
     devices = testbed.get("devices") or {}
     boards: list[dict[str, Any]] = []

@@ -13,13 +13,13 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-from testpilot.api import PluginBase, PreparedRun
+from testpilot.api import PluginBase, PreparedRun, fail
 
 from serialwrap_regression import core, preflight
 
 
 class PreflightRefused(RuntimeError):
-    """suite-refuse：preflight 缺項（含 #154 版本 gate）時整場拒跑。"""
+    """suite-refuse：preflight 缺項（含 #154 版本 gate 與 N1 未解鎖破壞性點名）時整場拒跑。"""
 
 
 # Stage 3（5B-3）：A/B adapter 傳入的凍結 context 與本側 testbed（P-1、P-2）。
@@ -30,13 +30,32 @@ RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
 _RESOURCE_TAG_RE = re.compile(r"[0-9a-f]{16}")
 
 
+class _RegressionRunner:
+    """薄 runner：照常逐案執行，並於收尾核對 N3 五類加總與 N5 全排除報告。"""
+
+    def __init__(self, plugin: "Plugin") -> None:
+        self._plugin = plugin
+
+    def run(self, context: Any) -> None:
+        for case in context.cases:
+            context.run_case(case)
+        if not context.cases:
+            self._plugin._write_all_excluded_report(context)
+        if getattr(context, "abort", None) is None:
+            mismatch = self._plugin._check_summary_counts()
+            if mismatch is not None:
+                context.stop("summary_count_mismatch")
+
+
 class Plugin(PluginBase):
     """serialwrap_regression：已修 bug 的實機回歸 plugin。"""
 
-    api_version = "1.1"
+    api_version = "2.0"
 
     def __init__(self) -> None:
         self.run_results: list[tuple[str, Any]] = []
+        self.excluded_cases: list[dict[str, Any]] = []
+        self.expected_total: int = 0
         self.run_meta: dict[str, Any] = {}
         self.ctx: Any = None
         self._cfg: dict[str, Any] | None = None
@@ -100,12 +119,18 @@ class Plugin(PluginBase):
         return core.build_case_dicts(core.load_registry(), self._load_cfg())
 
     def prepare_run(self, case_ids: Sequence[str] | None) -> PreparedRun:
+        self.run_results = []
+        self.excluded_cases = []
+        self.expected_total = 0
+        self._broken_by = None
+        self.ctx = None
         self._resource_tag()  # RS-2：格式不符時在取 bench lock 之前就拒跑
         stage3_context = self._stage3_context()
         cfg = self._load_cfg()
         pf = preflight.run_preflight(cfg)
         self._benchlock_fd = pf["benchlock_fd"]
         if not pf["ok"]:
+            self._release_benchlock()
             raise PreflightRefused("preflight 拒跑：" + "；".join(pf["problems"]))
 
         self._missing_caps = dict(pf["missing_caps"])
@@ -114,7 +139,19 @@ class Plugin(PluginBase):
         known = {str(case["id"]) for case in discovered}
         missing = sorted(requested - known)
         if missing:
+            self._release_benchlock()
             raise ValueError(f"未知 case id：{','.join(missing)}")
+
+        try:
+            cases, excluded = core.partition_for_run(
+                discovered,
+                requested,
+                allow_destructive=bool(cfg.get("allow_destructive")),
+                missing_caps=self._missing_caps,
+            )
+        except core.DestructiveLockedError as exc:
+            self._release_benchlock()
+            raise PreflightRefused(str(exc)) from None
 
         from realhw import harness as realhw_harness, preflight as realhw_preflight, subject
 
@@ -177,12 +214,15 @@ class Plugin(PluginBase):
             # T6-2 EN-3：記自己所在目錄，L2 adapter 核對它就是凍結樹。取模組檔的位置，不用可被覆寫的
             # ``plugin_root`` 屬性；只在 Stage 3 執行（有 context）時寫，平常的報告逐欄不變。
             self.run_meta["plugin_root"] = str(Path(__file__).resolve().parent)
-        cases = core.filter_for_run(discovered, requested)
+        self.excluded_cases = list(excluded)
+        self.expected_total = len(cases) + len(excluded)
         return PreparedRun(
             cases=cases,
             artifacts={
                 "regression_meta": dict(self.run_meta),
                 "missing_caps": dict(self._missing_caps),
+                "excluded": list(excluded),
+                "expected_total": self.expected_total,
             },
         )
 
@@ -219,6 +259,7 @@ class Plugin(PluginBase):
         self.run_results.append((case_id, result))
         return {
             "success": True,
+            "outcome": "completed",
             "output": str(getattr(result, "reason", "") or getattr(result, "verdict", "")),
             "captured": {"regression": core.result_to_dict(result)},
             "timing": time.monotonic() - started,
@@ -231,20 +272,19 @@ class Plugin(PluginBase):
             if "regression" in captured:
                 result_dict = captured["regression"]
         if result_dict is None:
-            case["_last_failure"] = {
-                "category": "",
-                "reason_code": "adapter_no_result",
-                "comment": "execute_step 未產出 regression 結果",
-                "evidence": [],
-            }
-            return False
-        payload = core.failure_payload(result_dict)
-        if payload is None:
+            return fail(
+                case,
+                "Inconclusive",
+                "execute_step 未產出 regression 結果",
+                reason_code="adapter_no_result",
+            )
+        spec = core.failure_spec(result_dict)
+        if spec is None:
             return True
-        # SKIP 也走 payload（category=environment → FailEnv）：testpilot 無 Skip 分類，
-        # 沿 reliability 實證慣例；report.md/json 內仍以 SKIP verdict 呈現。
-        case["_last_failure"] = payload
-        return False
+        result_type, comment, reason_code = spec
+        # SKIP 也走 fail(..., "FailEnv", ...)：testpilot 無 Skip 分類，
+        # 執行中 SKIP 維持 FailEnv／非 0 結束碼；report.md/json 內仍以 SKIP verdict 呈現。
+        return fail(case, result_type, comment, reason_code=reason_code)
 
     def teardown(self, case: dict[str, Any], topology: Any) -> None:
         if self.ctx is None:
@@ -282,14 +322,52 @@ class Plugin(PluginBase):
             checks.append((False, f"registry 載入失敗：{exc!r}"))
         return checks
 
-    def capture_dut_firmware_version(self, config: Any, cases: list[dict[str, Any]]) -> dict[str, Any]:
-        deployed = str(self.run_meta.get("version", "")).strip()
-        return {"git": deployed} if deployed else {}
+    def _check_summary_counts(self) -> str | None:
+        """N3：在 runner 收尾核對五類加總是否等於案例總數；不符回傳錯誤說明，由 runner 中止整場。"""
+        core.ensure_realhw_importable()
+        from realhw import harness as rh
+
+        try:
+            rh.build_run_summary(
+                self.run_results,
+                self.excluded_cases,
+                total_cases=self.expected_total,
+            )
+        except rh.SummaryCountMismatchError as exc:
+            return str(exc)
+        return None
+
+    def _write_all_excluded_report(self, context: Any) -> None:
+        """N5：所有案例皆被排除（cases 為空）時，仍寫出標示 FAIL 與排除清單的 plugin 報告。"""
+        from types import SimpleNamespace
+
+        if self.ctx is None:
+            ts = self.run_meta.get("started_at") or dt.datetime.now().strftime("%y%m%d-%H%M%S")
+            tag = self._resource_tag()
+            name = f"tp-{ts}" if tag is None else f"tp-{ts}-{tag}"
+            report_dir = Path.home() / "b-log" / "regression-reports" / name
+            self.ctx = core.build_ctx(self._load_cfg(), report_dir)
+        run_stub = SimpleNamespace(
+            run_id=str(getattr(context, "run_id", "") or ""),
+            status="all_excluded",
+            artifact_dir=Path(getattr(context, "artifact_dir", self.ctx.report_dir)),
+            artifacts={
+                "regression_meta": dict(self.run_meta),
+                "excluded": list(self.excluded_cases),
+                "expected_total": self.expected_total,
+            },
+            cases=[],
+        )
+        try:
+            self.create_reporter().build_reports(run_stub)
+        except Exception:
+            # 加總異常交由 _check_summary_counts() 觸發 context.stop("summary_count_mismatch")
+            return
+
+    def create_runner(self) -> Any:
+        return _RegressionRunner(self)
 
     def create_reporter(self) -> Any:
         from serialwrap_regression.reporter import RegressionReporter
 
         return RegressionReporter(plugin=self)
-
-    def report_formats(self) -> list[str]:
-        return ["md", "json"]

@@ -30,9 +30,10 @@ def test_plugin_files_exist():
 
 def test_pyproject_entry_point():
     text = (REPO_ROOT / "regression" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'requires-python = ">=3.11"' in text
     assert '"testpilot.plugins"' in text
     assert "serialwrap_regression.plugin:Plugin" in text
-    assert '"testpilot-core>=0.3.4,<1.0"' in text
+    assert '"testpilot-core>=1.0,<2.0"' in text
 
 
 def test_agent_config_contract_traps():
@@ -46,9 +47,14 @@ def test_agent_config_contract_traps():
 
 
 def test_plugin_execute_step_always_success():
-    """execute_step 失敗會跳過 evaluate——薄殼必須恆回 success=True。"""
+    """execute_step 失敗會跳過 evaluate——薄殼必須恆回 success=True，且符合 SDK 2.0 契約。"""
     text = (PLUGIN_ROOT / "plugin.py").read_text(encoding="utf-8")
+    assert re.search(r'^\s*api_version\s*=\s*"2\.0"', text, re.M)
     assert re.search(r"from testpilot\.api import .*PluginBase", text)
+    assert re.search(r"from testpilot\.api import .*\bfail\b", text)
+    assert re.search(r"^\s*def\s+create_runner\(", text, re.M)
+    assert not re.search(r"^\s*def\s+report_formats\(", text, re.M)
+    assert not re.search(r"^\s*def\s+capture_dut_firmware_version\(", text, re.M)
     assert '"success": True' in text
     assert '"success": False' not in text
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 import yaml
-from testpilot.api import PluginBase, PreparedRun
+from testpilot.api import PluginBase, PreparedRun, fail
 
 from serialwrap_reliability import core
 from serialwrap_reliability.testbed_loader import testbed_to_cfg
@@ -20,17 +20,37 @@ class PreflightRefused(RuntimeError):
     """suite-refuse：preflight 缺項時整場拒跑。"""
 
 
-# 使用者指定的 testbed 檔（與 serialwrap_regression 同一個變數）；設了就只讀該檔。
+# 優先讀取 reliability 專屬變數，其次相容 SW_STAGE3_TESTBED（5b177e9-2：缺 serialwrap_reliability 區段時拒跑）。
+RELIABILITY_TESTBED_ENV = "SW_RELIABILITY_TESTBED"
 TESTBED_ENV = "SW_STAGE3_TESTBED"
+
+
+class _ReliabilityRunner:
+    """薄 runner：照常逐案執行，並於收尾核對 N3 五類加總與 N5 全排除報告。"""
+
+    def __init__(self, plugin: "Plugin") -> None:
+        self._plugin = plugin
+
+    def run(self, context: Any) -> None:
+        for case in context.cases:
+            context.run_case(case)
+        if not context.cases:
+            self._plugin._write_all_excluded_report(context)
+        if getattr(context, "abort", None) is None:
+            mismatch = self._plugin._check_summary_counts()
+            if mismatch is not None:
+                context.stop("summary_count_mismatch")
 
 
 class Plugin(PluginBase):
     """serialwrap-reliability：realhw 引擎的 testpilot 前端。"""
 
-    api_version = "1.1"
+    api_version = "2.0"
 
     def __init__(self) -> None:
         self.run_results: list[tuple[str, Any]] = []
+        self.excluded_cases: list[dict[str, Any]] = []
+        self.expected_total: int = 0
         self.run_meta: dict[str, Any] = {}
         self.ctx: Any = None
         self._cfg: dict[str, Any] | None = None
@@ -60,10 +80,11 @@ class Plugin(PluginBase):
         return self._cfg
 
     def _testbed_path(self) -> Path:
-        """``SW_STAGE3_TESTBED`` 指定的檔 → plugin 目錄的 ``testbed.yaml`` → ``testbed.yaml.example``。"""
-        named = os.environ.get(TESTBED_ENV)
-        if named:
-            return Path(named)
+        """``SW_RELIABILITY_TESTBED`` → ``SW_STAGE3_TESTBED`` → plugin 目錄的 ``testbed.yaml`` → ``testbed.yaml.example``。"""
+        for env_name in (RELIABILITY_TESTBED_ENV, TESTBED_ENV):
+            named = os.environ.get(env_name)
+            if named:
+                return Path(named)
         local = self._plugin_root() / "testbed.yaml"
         return local if local.is_file() else self._plugin_root() / "testbed.yaml.example"
 
@@ -71,10 +92,20 @@ class Plugin(PluginBase):
         return core.build_case_dicts(core.load_registry(), self._load_cfg())
 
     def prepare_run(self, case_ids: Sequence[str] | None) -> PreparedRun:
-        cfg = self._load_cfg()
+        self.run_results = []
+        self.excluded_cases = []
+        self.expected_total = 0
+        self._broken_by = None
+        self._longruns = {}
+        self.ctx = None
+        try:
+            cfg = self._load_cfg()
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            raise PreflightRefused(f"preflight 拒跑：testbed 無效（{exc}）") from None
         preflight = core.run_preflight(cfg)
         self._benchlock_fd = preflight["benchlock_fd"]
         if not preflight["ok"]:
+            self._release_benchlock()
             raise PreflightRefused("preflight 拒跑：" + "；".join(preflight["problems"]))
 
         self._missing_caps = dict(preflight["missing_caps"])
@@ -83,6 +114,7 @@ class Plugin(PluginBase):
         known = {str(case["id"]) for case in discovered}
         missing = sorted(requested - known)
         if missing:
+            self._release_benchlock()
             raise ValueError(f"未知 case id：{','.join(missing)}")
 
         # C8：受測 daemon 的身分；設了 candidate_bundle 而與它不同時整場拒跑。
@@ -116,12 +148,16 @@ class Plugin(PluginBase):
                 for board in cfg.get("boards", [])
             ],
         }
-        cases = core.filter_for_run(discovered, requested)
+        cases, excluded = core.partition_for_run(discovered, requested, missing_caps=self._missing_caps)
+        self.excluded_cases = list(excluded)
+        self.expected_total = len(cases) + len(excluded)
         return PreparedRun(
             cases=cases,
             artifacts={
                 "realhw_meta": dict(self.run_meta),
                 "missing_caps": dict(self._missing_caps),
+                "excluded": list(excluded),
+                "expected_total": self.expected_total,
             },
         )
 
@@ -154,6 +190,7 @@ class Plugin(PluginBase):
         self.run_results.append((case_id, result))
         return {
             "success": True,
+            "outcome": "completed",
             "output": str(getattr(result, "reason", "") or getattr(result, "verdict", "")),
             "captured": {"realhw": core.result_to_dict(result)},
             "timing": time.monotonic() - started,
@@ -187,6 +224,7 @@ class Plugin(PluginBase):
         progress = runner.wait_checkpoint(index, total)
         return {
             "success": True,
+            "outcome": "completed",
             "output": (
                 f"checkpoint {index}/{total}"
                 f"（snapshots={progress['snapshots_seen']}，finished={progress['finished']}）"
@@ -209,19 +247,18 @@ class Plugin(PluginBase):
                 if "realhw" in captured:
                     result_dict = captured["realhw"]
             if result_dict is None:
-                case["_last_failure"] = {
-                    "category": "",
-                    "reason_code": "adapter_no_result",
-                    "comment": "execute_step 未產出 realhw 結果",
-                    "evidence": [],
-                }
-                return False
+                return fail(
+                    case,
+                    "Inconclusive",
+                    "execute_step 未產出 realhw 結果",
+                    reason_code="adapter_no_result",
+                )
 
-        payload = core.failure_payload(result_dict)
-        if payload is None:
+        spec = core.failure_spec(result_dict)
+        if spec is None:
             return True
-        case["_last_failure"] = payload
-        return False
+        result_type, comment, reason_code = spec
+        return fail(case, result_type, comment, reason_code=reason_code)
 
     def teardown(self, case: dict[str, Any], topology: Any) -> None:
         case_id = str(case.get("id", "?"))
@@ -231,10 +268,19 @@ class Plugin(PluginBase):
         if self.ctx is None:
             return
         boards = [str(board["com"]) for board in self.ctx.cfg.get("boards", [])]
-        not_ready = core.recover_boards(self.ctx, boards)
-        if not_ready and self._broken_by is None:
-            self._broken_by = case_id
-        core.sweep_tmux(str(self.ctx.cfg.get("tmux_prefix") or "realhw"))
+        try:
+            not_ready = core.recover_boards(self.ctx, boards)
+        except Exception:
+            if self._broken_by is None:
+                self._broken_by = case_id
+        else:
+            if not_ready and self._broken_by is None:
+                self._broken_by = case_id
+        if shutil.which("tmux") is not None:
+            try:
+                core.sweep_tmux(str(self.ctx.cfg.get("tmux_prefix") or "realhw"))
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def verify_install(self) -> list[tuple[bool, str]]:
         cfg: dict[str, Any] | None = None
@@ -260,14 +306,46 @@ class Plugin(PluginBase):
             checks.append((False, f"realhw 載入失敗：{exc!r}"))
         return checks
 
-    def capture_dut_firmware_version(self, config: Any, cases: list[dict[str, Any]]) -> dict[str, Any]:
-        deployed = str(self.run_meta.get("version", "")).strip()
-        return {"git": deployed} if deployed else {}
+    def _check_summary_counts(self) -> str | None:
+        """N3：在 runner 收尾核對五類加總是否等於案例總數；不符回傳錯誤說明，由 runner 中止整場。"""
+        core.ensure_realhw_importable()
+        from realhw import harness
+
+        try:
+            harness.build_run_summary(
+                self.run_results,
+                self.excluded_cases,
+                total_cases=self.expected_total,
+            )
+        except harness.SummaryCountMismatchError as exc:
+            return str(exc)
+        return None
+
+    def _write_all_excluded_report(self, context: Any) -> None:
+        """N5：所有案例皆被排除（cases 為空）時，仍寫出標示 FAIL 與排除清單的 plugin 報告。"""
+        core.ensure_realhw_importable()
+        from realhw import harness
+
+        ts = self.run_meta.get("started_at") or dt.datetime.now().strftime("%y%m%d-%H%M%S")
+        report_dir = Path.home() / "b-log" / "realhw-reports" / f"tp-{ts}"
+        meta = dict(self.run_meta)
+        meta["run_id"] = str(getattr(context, "run_id", "") or "")
+        meta["run_status"] = "all_excluded"
+        meta["overall"] = "FAIL"
+        meta["excluded"] = list(self.excluded_cases)
+        try:
+            meta["summary"] = harness.build_run_summary(
+                [], self.excluded_cases, total_cases=self.expected_total
+            )
+        except harness.SummaryCountMismatchError:
+            # 交由 _check_summary_counts() 觸發 context.stop("summary_count_mismatch")
+            return
+        harness.write_reports(report_dir, meta, [], {})
+
+    def create_runner(self) -> Any:
+        return _ReliabilityRunner(self)
 
     def create_reporter(self) -> Any:
         from serialwrap_reliability.reporter import ReliabilityReporter
 
         return ReliabilityReporter(plugin=self)
-
-    def report_formats(self) -> list[str]:
-        return ["md", "json"]

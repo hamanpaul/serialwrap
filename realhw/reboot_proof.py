@@ -120,13 +120,18 @@ class RebootProof:
 
     @classmethod
     def take(cls, ctx: Any, com: str) -> "RebootProof | CaseResult":
-        """重開前的基準。取不到就回 FAIL：沒有基準，之後怎樣都證明不了，也就不必重開板子。"""
+        """重開前的基準。取不到就回 FAIL：沒有基準，之後怎樣都證明不了，也就不必重開板子。
+
+        首次讀取遇到 console 雜訊或逾時（即使單次就耗完 ``_BASELINE_S`` 視窗）仍至少重試一次（5b177e9-5）。
+        """
         deadline = time.monotonic() + _BASELINE_S
+        attempts = 0
         while True:
+            attempts += 1
             before = read(ctx, com)
             if before.ok:
                 return cls(ctx, com, before)
-            if time.monotonic() >= deadline:
+            if attempts >= 2 and time.monotonic() >= deadline:
                 ctx.note("reboot-proof.txt", f"before: {before}\n")
                 return unproven(f"重開前 boot_id 與 uptime 都取不到（{before.info}）")
             time.sleep(_SETTLE_S)

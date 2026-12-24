@@ -26,7 +26,7 @@ class CandidateError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Candidate:
-    """候選安裝包宣告的 daemon。``sha256`` 是實際執行檔（Rust 為 launcher）的雜湊。"""
+    """候選安裝包宣告的 daemon。``sha256`` 為映像雜湊（Rust 為 launcher、Python 為 runtime），另保留 launcher 與 runtime 欄位。"""
 
     root: Path
     implementation: str | None
@@ -34,6 +34,10 @@ class Candidate:
     code_fingerprint: str | None
     sha256: str | None
     launcher: Path | None
+    launcher_sha256: str | None = None
+    runtime: Path | None = None
+    runtime_sha256: str | None = None
+    entry: tuple[str, ...] = ()
 
 
 def _text(value: Any) -> str | None:
@@ -56,15 +60,32 @@ def load_candidate(root: Path) -> Candidate:
         daemon = (_manifest(root) or {})["components"]["daemon"]
         implementation = _text(daemon.get("implementation"))
         launcher = daemon.get("launcher") or {}
-        image = launcher if implementation == "rust" else daemon.get("runtime") or launcher
-        sha256, relative = _text(image.get("sha256")), _text(launcher.get("path"))
+        runtime = daemon.get("runtime") if isinstance(daemon.get("runtime"), Mapping) else None
+        launcher_rel = _text(launcher.get("path"))
+        launcher_sha = _text(launcher.get("sha256"))
+        runtime_rel = _text(runtime.get("path")) if runtime else None
+        runtime_sha = _text(runtime.get("sha256")) if runtime else None
+        sha256 = launcher_sha if implementation == "rust" else (runtime_sha or launcher_sha)
         fingerprint = _text(daemon.get("code_fingerprint"))
         version = _text(daemon.get("version"))
+        raw_entry = daemon.get("entry")
+        entry = tuple(item for item in raw_entry if isinstance(item, str) and item) if isinstance(raw_entry, list) else ()
     except (KeyError, TypeError, AttributeError):
         raise CandidateError(f"候選安裝包的 {_MANIFEST} 讀不到或格式不符") from None
     if fingerprint is None and implementation == "rust" and sha256:
         fingerprint = sha256[:12]
-    return Candidate(root, implementation, version, fingerprint, sha256, root / relative if relative else None)
+    return Candidate(
+        root,
+        implementation,
+        version,
+        fingerprint,
+        sha256,
+        root / launcher_rel if launcher_rel else None,
+        launcher_sha,
+        root / runtime_rel if runtime_rel else None,
+        runtime_sha,
+        entry,
+    )
 
 
 def candidate_root(cfg: Mapping[str, Any]) -> Path | None:
@@ -73,15 +94,32 @@ def candidate_root(cfg: Mapping[str, Any]) -> Path | None:
     return Path(os.path.expanduser(value)) if value else None
 
 
+def _launcher_file(manifest: Mapping[str, Any] | None, install: Path | None) -> Path | None:
+    """manifest 宣告 runtime 是內容固定的啟動檔（v0.5.3 起的 Linux Python 安裝包）時，回傳安裝內那個檔；否則 None。"""
+    from tools.stage3.python_launcher import LAUNCHER_SHA256
+
+    try:
+        runtime = (manifest or {})["components"]["daemon"]["runtime"]
+        relative, declared = _text(runtime.get("path")), _text(runtime.get("sha256"))
+    except (KeyError, TypeError, AttributeError):
+        return None
+    return install / relative if install is not None and relative and declared == LAUNCHER_SHA256 else None
+
+
 def describe(status: Any, live: Mapping[str, Any] | None, install: Path | None) -> dict[str, Any]:
-    """受測 daemon 的身分。``status`` 為 ``daemon status`` 回應，``live`` 為 ``deployed_content.live_daemon`` 的量測。"""
+    """受測 daemon 的身分。``status`` 為 ``daemon status`` 回應，``live`` 為 ``deployed_content.live_daemon`` 的量測。
+
+    以啟動檔啟動的 Python daemon，行程映像是主機直譯器，不能代表是哪個安裝包；這時多記 ``runtime_sha256``
+    （安裝內啟動檔當下的位元組雜湊，讀不到為 None），候選比對改用它。
+    """
     repo_root = str(Path(__file__).resolve().parent.parent)
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     from tools.stage3.daemon_identity import classify
 
     status = status if isinstance(status, Mapping) else {}
-    implementation, reason = classify(live, _manifest(install), str(install) if install else None)
+    manifest = _manifest(install)
+    implementation, reason = classify(live, manifest, str(install) if install else None)
     subject: dict[str, Any] = {
         "implementation": implementation or UNKNOWN,
         "version": _text(status.get("version")) or UNKNOWN,
@@ -90,14 +128,24 @@ def describe(status: Any, live: Mapping[str, Any] | None, install: Path | None) 
     }
     if implementation is None:
         subject["reason"] = reason
+    launcher = _launcher_file(manifest, install) if implementation == "python" else None
+    if launcher is not None:
+        try:
+            subject["runtime_sha256"] = deployed_content.file_sha256(launcher)
+        except OSError:
+            subject["runtime_sha256"] = None
     return subject
 
 
 def mismatches(subject: Mapping[str, Any], candidate: Candidate) -> list[str]:
-    """與候選不同的項目；候選沒宣告或受測物量不到都算不同。"""
+    """與候選不同的項目；候選沒宣告或受測物量不到都算不同。
+
+    執行檔雜湊：受測物有 ``runtime_sha256``（以啟動檔啟動）就比它，不退回比主機直譯器的映像；其餘比映像。
+    """
+    measured = "runtime_sha256" if "runtime_sha256" in subject else "image_sha256"
     pairs = (("實作", "implementation", candidate.implementation), ("版本", "version", candidate.version),
              ("程式碼指紋", "code_fingerprint", candidate.code_fingerprint),
-             ("執行檔雜湊", "image_sha256", candidate.sha256))
+             ("執行檔雜湊", measured, candidate.sha256))
     return [f"{label} 候選為 {expected or UNKNOWN}、受測為 {subject.get(key) or UNKNOWN}"
             for label, key, expected in pairs if expected is None or subject.get(key) != expected]
 
