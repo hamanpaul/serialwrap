@@ -2039,7 +2039,7 @@ fn run_self_test_probe(
         }
     }
     let (execution_marker, probe_rc_zero, prompt_after_marker) =
-        match ctx.rx.wait_for_regex_end_from_shutdown_cancellable(
+        match ctx.rx.wait_for_regex_end_from_shutdown_cancellable_final_check(
             &marker_re,
             offset,
             secs(timeout_s),
@@ -2055,13 +2055,15 @@ fn run_self_test_probe(
                 } else {
                     end.saturating_sub(1)
                 };
-                let prompt = match ctx.rx.wait_for_regex_end_after_from_shutdown_cancellable(
-                    &prompt_re,
-                    prompt_from,
-                    end,
-                    secs(timeout_s),
-                    &*ctx.clock,
-                ) {
+                let prompt = match ctx
+                    .rx
+                    .wait_for_regex_end_after_from_shutdown_cancellable_final_check(
+                        &prompt_re,
+                        prompt_from,
+                        end,
+                        secs(timeout_s),
+                        &*ctx.clock,
+                    ) {
                     WaitMatchOutcome::Matched { end: prompt_end } => prompt_end > end,
                     WaitMatchOutcome::TimedOut => false,
                     WaitMatchOutcome::Cancelled => {
