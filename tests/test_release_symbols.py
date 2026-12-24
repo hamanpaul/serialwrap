@@ -99,13 +99,13 @@ def test_mkbundle_splits_symbols_before_the_code_fingerprint() -> None:
     )
     # 測試鉤子檢查不得因剝除而變弱：剝除前先掃 cargo 原檔（含符號表與除錯字串，與剝除前同強度）。
     raw_check = re.search(
-        r'check_test_hook_markers\.py" \\\n\s*--binary "\$BIN_SRC" --binary "\$DAEMON_SRC"\n',
+        r'check_test_hook_markers\.py" \\\n\s*--binary "\$BIN_SRC" --binary "\$DAEMON_SRC" >&2\n',
         code[code.index('DAEMON_SRC="$BUILD_DIR/serialwrapd"\nCLI_NAME=') : cli_split],
     )
     assert raw_check is not None, "CLI 剝除前必須先以測試鉤子檢查器掃 cargo 原檔"
     stage23_early = code.index('if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then\n  (cd "$REPO_ROOT"')
     assert re.search(
-        r'check_test_hook_markers\.py" --binary "\$DAEMON_SRC"\n\s*split_release_symbols "\$DAEMON_SRC"',
+        r'check_test_hook_markers\.py" --binary "\$DAEMON_SRC" >&2\n\s*split_release_symbols "\$DAEMON_SRC"',
         code[stage23_early:early_fp],
     ), "Stage 2／3 的 daemon 在指紋前剝除，剝除前也必須先掃 cargo 原檔"
     # 符號檔與 SYMBOLS.json 由共用工具寫出並驗證 build-id；不得寫進版本根（安裝包）。
