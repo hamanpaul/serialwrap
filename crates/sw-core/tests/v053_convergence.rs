@@ -770,9 +770,15 @@ impl Sim {
         // 改指在 manager 取消同一 by_id 的 attach 作業（`op.cancel()`，不是裝置消失，不重起）：還沒執行的插回與再解析
         // 不會再送出；改指本身的通知由下方的 `DeviceAttached` 代表。
         self.mgr.retain(|job| matches!(job, MgrJob::Online(_)));
+        // 外部 attach 的作業在途時，manager 以 `ReboundInterrupted` 說明這次改指打斷了它。
+        let reason = if p.external_attach {
+            DetachReason::ReboundInterrupted
+        } else {
+            DetachReason::Rebound
+        };
         self.feed(ControlEvent::DeviceDetached {
             by_id: DEVICE_BY_ID.into(),
-            reason: DetachReason::Rebound,
+            reason,
         });
         // 改指在 manager 是同一次 update_devices：fallback 也直接送 DeviceAttached（`spawn_attach` 對已綁定、不需再偵測的
         // session 送通知；需再偵測者由 W6 接手，取消規則相同）。

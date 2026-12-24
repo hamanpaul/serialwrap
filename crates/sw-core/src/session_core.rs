@@ -3586,7 +3586,7 @@ impl SessionCore {
                 // 原因（`origin/main:sw_core/session_manager.py:4443-4473`）。改指另開吸收窗口：同一次改指的
                 // `DeviceAttached` 不再開埠（Python `_spawn_attach` 遇同 by_id 在途作業即去重，`:4115-4116`）。
                 match reason {
-                    DetachReason::Rebound => {
+                    DetachReason::Rebound | DetachReason::ReboundInterrupted => {
                         self.set_last_error(Some("DEVICE_REBOUND_REQUIRED".into()), None);
                         self.rebound_absorb_attach = true;
                     }
@@ -3596,12 +3596,15 @@ impl SessionCore {
                 }
                 return Vec::new();
             }
-            if matches!(reason, DetachReason::Rebound)
+            let interrupted = matches!(reason, DetachReason::ReboundInterrupted);
+            if (interrupted || matches!(reason, DetachReason::Rebound))
                 && !self.removable_open_in_flight()
-                && (self.open_removal.is_some() || !self.retired_drains.is_empty())
+                && (interrupted
+                    || self.open_removal.is_some()
+                    || !self.retired_drains.is_empty())
             {
                 // 0.5.3 收斂（Q6 優先於 Q5）：被取消的開埠還在結算（拔除標記未結算，或 W6／退休 bridge 的舊 handle 仍在關閉）時
-                // 改指。最後的裝置事件是改指，之前的拔除與插回不再算數：照 Python `_detach_by_id` 對沒有 bridge 的 session 寫入
+                // 改指；或改指取消了在途的 attach 作業，但輪到這裡時它已經收尾（`ReboundInterrupted`）。最後的裝置事件是改指，之前的拔除與插回不再算數：照 Python `_detach_by_id` 對沒有 bridge 的 session 寫入
                 // 原因，同一次改指的 `DeviceAttached` 不開埠（`update_devices` 的 `_spawn_attach` 遇同 by_id 在途作業即去重，作業
                 // 收尾時 session 不是 ATTACHING、不重試，`origin/main:sw_core/session_manager.py:4031-4078`、`:4115-4116`、
                 // `:4126-4145`）。
@@ -3631,7 +3634,9 @@ impl SessionCore {
                 (StopKind::Removed, "DEVICE_REMOVED_DURING_ATTACH")
             }
             DetachReason::Removed => (StopKind::Removed, "DEVICE_REMOVED"),
-            DetachReason::Rebound => (StopKind::Rebound, "DEVICE_REBOUND_REQUIRED"),
+            DetachReason::Rebound | DetachReason::ReboundInterrupted => {
+                (StopKind::Rebound, "DEVICE_REBOUND_REQUIRED")
+            }
         };
         self.set_last_error(Some(error.to_string()), None);
         self.begin_stop(kind, None, now).0

@@ -145,6 +145,7 @@ converge(now):
 | `recover`（REATTACH）撞上開埠在途或 W6 等 offer | 在途工作沒有留下 bridge 時由它接回；留下 bridge 時第 2 步取消 | Direct |
 | recover 撞上已發 `ClaimForStop` 的保管紀錄 | `external_claimed` | Direct |
 | 改指（`DeviceDetached(Rebound)`）落在被取消開埠的結算中 | DETACHED、沒有可移除的開埠在途、`open_removal` 或 `retired_drains` 還在 | **取消**全部欠重開，寫 `DEVICE_REBOUND_REQUIRED` 並吸收同一次改指的 `DeviceAttached`（Q6 優先於 Q5，Python `_detach_by_id`） |
+| 改指取消了 manager 在途的 attach 作業（`DeviceDetached(ReboundInterrupted)`） | DETACHED、沒有可移除的開埠在途；不論作業是否已經收尾 | 同上。manager 在寫入裝置表的同一臨界區判定，結果不隨 actor 處理得快慢而不同 |
 | 拔除（`DeviceDetached`） | — | 取消 `Direct` |
 | bind 接手在途開埠（`pending_open_stop(Bind)`）期間拔除又插回 | `finish_pending_open_stop`，`post_kind` 為 Removed、期間收到插回、裝置在 | Reattach（隨即由 `apply_bind` 記為 `PendingBindCommit::replugged` 並清除） |
 | 開埠在途時吸收了同路徑的 `DeviceAttached`，而該次開埠因 by_id 被別人持有（佔位退休的交接 handle）而沒有開（`CloseBlocked`） | 沒有停止接管、沒有未確認關閉、裝置表仍是同一路徑 | Reattach |

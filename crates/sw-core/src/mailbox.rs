@@ -305,6 +305,9 @@ pub enum TimerEvent {
 pub enum DetachReason {
     Removed,
     Rebound,
+    /// 改指時 manager 仍有這塊板的 attach 作業在途，改指取消了它。效果與 `Rebound` 相同，但不論 actor 處理時作業是否已經收尾，都
+    /// 不自動開新路徑（issue 384、BC-45 的 Q6）：只看 actor 當下有沒有開埠在途，結果會隨 actor 快慢而不同。
+    ReboundInterrupted,
 }
 
 /// bridge 開啟成功的結果（executor 在 `epochs.next()` 配號後送出）。
