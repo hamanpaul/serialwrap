@@ -16,6 +16,7 @@ use std::time::Duration;
 use support::{
     rx_baseline, wait_reply_published, wait_until, RigSpec, ServiceRig, BY_ID_A, REAL_A,
 };
+use sw_core::file_transfer::templates;
 use sw_core::uart_bridge::RxShared;
 use sw_pal::fakes::FakeDevice;
 use sw_pal::traits::DeviceInfo;
@@ -270,6 +271,49 @@ fn c2_invalid_completion_regex_errors_unchanged() {
         assert_eq!(reply.get("ok"), Some(&PyValue::Bool(false)), "{bad:?}");
         assert!(dev.tx_since(mark).is_empty(), "{bad:?}：零 TX");
     }
+}
+
+// ───────────────────────────── 檔案傳輸 ─────────────────────────────
+
+/// 第 1 點：檔案傳輸等的是 profile 的 prompt，用 template 已編好的那一份，每次傳輸重新編譯 0 次；內容照舊正確。
+#[test]
+fn c2_file_transfer_reuses_profile_prompt() {
+    const BODY: &[u8] = b"c2 transfer";
+    let _serial = serial();
+    let r = ServiceRig::ready_shell();
+    r.settle();
+    let dev = r.device(REAL_A).clone();
+    install_echo(&dev, PROMPT);
+    warm_up(&r);
+    dev.on_tx_match(
+        "SW_XFER_",
+        Box::new(|line: &[u8]| {
+            let cmd = String::from_utf8_lossy(line).trim_end().to_string();
+            let output = if cmd == templates::encoder_probe_command() {
+                templates::ENCODER_B64_SENTINEL.to_string()
+            } else if cmd.starts_with("md5sum") {
+                format!("{}  /tmp/c2.bin\r\n{}", templates::md5_hex(BODY), templates::MD5_SENTINEL)
+            } else {
+                let body = templates::b64encode(BODY);
+                format!("{}\r\n{body}\r\n{}", templates::SENTINEL_BEGIN, templates::SENTINEL_END)
+            };
+            format!("{output}\r\n{PROMPT}").into_bytes()
+        }),
+    );
+    let pull = || {
+        let reply = r.call(
+            "file.pull",
+            r#"{"selector":"COM0","remote_path":"/tmp/c2.bin","source":"agent:c2"}"#,
+        );
+        assert_eq!(reply.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&reply));
+        assert_eq!(reply.get("bytes"), Some(&PyValue::from(11)), "{}", j(&reply));
+    };
+    // 第一次傳輸初始化檔案傳輸的固定樣式（行程內一次）。
+    pull();
+    let before = compile_stats::snapshot();
+    pull();
+    let delta = compile_stats::since(&before);
+    assert_no_compile(&delta, "檔案傳輸");
 }
 
 // ───────────────────────────── 登入 ─────────────────────────────
