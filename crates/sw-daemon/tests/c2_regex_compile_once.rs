@@ -371,6 +371,37 @@ fn c2_boot_quiet_invalid_patterns_not_retried_per_chunk() {
     assert_only_nonces(&delta, "無效樣式的 100 塊 RX");
 }
 
+// ───────────────────────────── template 建立 ─────────────────────────────
+
+/// 第 1 點：target 覆寫 `prompt_regex` 時，合併後的 template 與 `profiles:` 的 template 內容不同，manager 的模板清單
+/// 不會持有它；從載入到第一次 READY，它的 prompt 仍只編一次。覆寫後的樣式照舊用於登入與命令。
+#[test]
+fn c2_target_override_prompt_compiled_once_until_ready() {
+    let _serial = serial();
+    const TARGET_RE: &str = "(?m)^root@t:/# ";
+    let before = compile_stats::snapshot();
+    let r = ServiceRig::build(RigSpec {
+        yaml: format!(
+            "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^C2BASE> '\n    timeout_s: 2.0\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}, prompt_regex: '{TARGET_RE}'}}\n"
+        ),
+        devices: vec![(BY_ID_A.into(), REAL_A.into())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    r.settle();
+    let delta = compile_stats::since(&before);
+    assert_eq!(
+        delta.get(&(compile_stats::COMPILE, TARGET_RE.to_string())),
+        Some(&1),
+        "target 覆寫的 prompt 應只編一次；實際增量：\n{}",
+        shown(&delta)
+    );
+    let dev = r.device(REAL_A).clone();
+    install_echo(&dev, PROMPT);
+    warm_up(&r);
+}
+
 // ───────────────────────────── template 變更 ─────────────────────────────
 
 const PIN_YAML: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\n  u:\n    platform: shell\n    prompt_regex: '(?m)^C2U> '\n    timeout_s: 2.0\n";
