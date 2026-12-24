@@ -168,7 +168,8 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager.file_push(
                         "COM0", local_path="/tmp/src", remote_path="/tmp/dst"
                     )
-                )
+                ),
+                daemon=True,
             )
             first.start()
             self.assertTrue(started.wait(EVENT_WAIT_S), "第一個 push 未抵達 bridge barrier")
@@ -199,7 +200,8 @@ class TestRefineOwnership(unittest.TestCase):
                 self.manager.execute_command(
                     "p:COM0", "echo first", "agent:a", "cmd-a"
                 )
-            )
+            ),
+            daemon=True,
         )
         first.start()
         self.assertTrue(self.bridge.tx_started.wait(EVENT_WAIT_S), "第一個 command 未抵達 bridge barrier")
@@ -243,7 +245,8 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager.execute_command(
                         "p:COM0", "echo first", "agent:a", "cmd-a", mode="interactive"
                     )
-                )
+                ),
+                daemon=True,
             )
             first.start()
             self.assertTrue(entered_inner.wait(EVENT_WAIT_S), "command 未進入 inner barrier")
@@ -326,6 +329,7 @@ class TestRefineOwnership(unittest.TestCase):
         with mock.patch.object(bridge, "send_bytes", side_effect=record_tx), operation_patch:
             worker = threading.Thread(
                 target=lambda: self._capture_operation(invoke, outcomes, errors),
+                daemon=True,
             )
             worker.start()
             try:
@@ -544,7 +548,7 @@ class TestRefineOwnership(unittest.TestCase):
             with mock.patch.object(
                 bridge, "_write_all", side_effect=lambda _fd, payload: written.append(payload)
             ), mock.patch.object(bridge, "send_bytes", side_effect=delayed_send):
-                worker = threading.Thread(target=receive)
+                worker = threading.Thread(target=receive, daemon=True)
                 worker.start()
                 try:
                     self.assertTrue(reached_send.wait(EVENT_WAIT_S), "raw RX 未抵達 send_bytes barrier")
@@ -603,7 +607,7 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager._lock.release()
                 probe_done.set()
 
-            probe = threading.Thread(target=probe_manager_lock)
+            probe = threading.Thread(target=probe_manager_lock, daemon=True)
             probe.start()
             self.assertTrue(probe_done.wait(EVENT_WAIT_S), "replay lock probe 未完成")
             join_or_fail(probe)
@@ -730,7 +734,8 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager.file_pull(
                         "COM0", remote_path="/tmp/remote", local_path="/tmp/local"
                     )
-                )
+                ),
+                daemon=True,
             )
             first.start()
             self.assertTrue(started.wait(EVENT_WAIT_S), "第一個 pull 未抵達 bridge barrier")
@@ -770,7 +775,8 @@ class TestRefineOwnership(unittest.TestCase):
             first = threading.Thread(
                 target=lambda: first_result.append(
                     self.manager.file_push("COM0", local_path="/tmp/src", remote_path="/tmp/dst")
-                )
+                ),
+                daemon=True,
             )
             first.start()
             self.assertTrue(started.wait(EVENT_WAIT_S), "push 未抵達 barrier")
@@ -897,7 +903,8 @@ class TestRefineOwnership(unittest.TestCase):
             old_thread = threading.Thread(
                 target=lambda: old_result.append(
                     self.manager.file_push("COM0", local_path="/tmp/a", remote_path="/tmp/a")
-                )
+                ),
+                daemon=True,
             )
             old_thread.start()
             self.assertTrue(old_started.wait(EVENT_WAIT_S), "舊 epoch 未抵達 barrier")
@@ -915,7 +922,8 @@ class TestRefineOwnership(unittest.TestCase):
             new_thread = threading.Thread(
                 target=lambda: new_result.append(
                     self.manager.file_push("COM0", local_path="/tmp/b", remote_path="/tmp/b")
-                )
+                ),
+                daemon=True,
             )
             new_thread.start()
             self.assertTrue(new_started.wait(EVENT_WAIT_S), "新 epoch 未抵達 barrier")

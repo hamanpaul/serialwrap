@@ -480,15 +480,17 @@ class TestAttachByIdReleasedBackstop(_Base):
             )
             bridge_cls.return_value.vtty_path = "/dev/pts/9"
 
-            t = threading.Thread(target=mgr._attach_by_id, args=(by_id,))
+            t = threading.Thread(target=mgr._attach_by_id, args=(by_id,), daemon=True)
             t.start()
-            assert in_probe.wait(timeout=5.0), "attach 未進入 probe 窗口"
+            try:
+                assert in_probe.wait(timeout=5.0), "attach 未進入 probe 窗口"
 
-            # release 落在 attach 飛行窗口內
-            resp = mgr.release_device("COM0", source="agent:flash", reason="flash")
-            self.assertTrue(resp["ok"])
-
-            release_done.set()
+                # release 落在 attach 飛行窗口內
+                resp = mgr.release_device("COM0", source="agent:flash", reason="flash")
+                self.assertTrue(resp["ok"])
+            finally:
+                # 斷言失敗時也要放行，內層 gate 很長，不能讓 attach 執行緒一直扣住
+                release_done.set()
             t.join(timeout=5.0)
             self.assertFalse(t.is_alive(), "attach thread 未結束")
 
