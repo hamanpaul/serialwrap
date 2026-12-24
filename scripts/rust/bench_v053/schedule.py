@@ -76,7 +76,8 @@ def collect(scenario: str, metric_ids: Sequence[str], variant: str, rounds: int,
             loads = tuple(x for x in (l0, *res.load, l1) if x is not None)
             for m in metric_ids:
                 val = res.values.get(m)
-                e = "；".join(err) if err else (None if val is not None else "worker 未回報此指標")
+                why = (res.extras.get("unreported") or {}).get(m) or "worker 未回報此指標"
+                e = "；".join(err) if err else (None if val is not None else why)
                 samples[m][side].append(RoundSample(value=None if err else val, load=loads, procs=res.procs, error=e))
             unknown = sorted(set(res.values) - set(metric_ids))
             if unknown:

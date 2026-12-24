@@ -74,13 +74,48 @@ def spread(values: Sequence[float]) -> float:
 
 # ---------------------------------------------------------------- 限值與規格
 
+_LIMIT_FLOATS = ("load_max", "baseline_spread_max", "proc_diff_max", "calibration_tol")
+
+
 @dataclass(frozen=True)
 class Limits:
+    """判定限值。建構時就拒絕 NaN／無限／負值：NaN 與任何數值比較都為 false，會讓對應的閘門悄悄失效。"""
     load_max: float = 4.0
     baseline_spread_max: float = 0.10
     proc_diff_max: float = 0.10
     min_rounds: int = 3
     calibration_tol: float = 0.10
+
+    def __post_init__(self) -> None:
+        for name in _LIMIT_FLOATS:
+            v = getattr(self, name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError(f"限值 {name} 必須是有限且不小於 0 的數字，收到 {v!r}")
+        if isinstance(self.min_rounds, bool) or not isinstance(self.min_rounds, int) or self.min_rounds < 1:
+            raise ValueError(f"限值 min_rounds 必須是不小於 1 的整數，收到 {self.min_rounds!r}")
+
+    @classmethod
+    def from_raw(cls, data: Any) -> "Limits":
+        """由原始檔的 limits 欄位重建。欄位缺漏沿用預設；任何欄位不可用（NaN、無限、型別錯誤）就整組回到計畫限值，
+        不採信壞資料，也不讓壞資料關掉閘門。"""
+        if not isinstance(data, dict):
+            return PLAN_LIMITS
+        kw: dict[str, Any] = {}
+        try:
+            for name in (*_LIMIT_FLOATS, "min_rounds"):
+                if name not in data:
+                    continue
+                v = data[name]
+                if isinstance(v, bool) or v is None:
+                    raise ValueError(f"{name} 型別無效")
+                if name == "min_rounds":
+                    v = int(v) if isinstance(v, str) or (isinstance(v, float) and v.is_integer()) else v
+                else:
+                    v = float(v)
+                kw[name] = v
+            return cls(**kw)
+        except (TypeError, ValueError):
+            return PLAN_LIMITS
 
 
 PLAN_LIMITS = Limits()
@@ -251,10 +286,13 @@ def profile_block(spec: MetricSpec, profile: str | None) -> str | None:
 
     - quick：資料量被縮小（例如 8 MiB 的 WAL 套在 64 MiB 的列上），不得判任何產品判定。
     - 閒置列：計畫要求閒置要有一次連續量 25 分鐘（idle --long）；60 秒資料只作診斷。
-    - profile 缺省（None）：只出現在手寫的原始資料；命令列產生的資料一定帶設定檔。決定性量測（大小）不適用。
+    - profile 缺省（None）：量測台輸出的動態指標一定帶設定檔；沒有就無法證明資料量與閒置時長，不作產品判定
+      （舊版原始檔、手寫資料都在此列，需重新量測）。決定性量測（大小）不適用。
     """
-    if spec.deterministic or profile is None:
+    if spec.deterministic:
         return None
+    if profile is None:
+        return "原始資料沒有量測設定檔（profile）紀錄，無法證明資料量與閒置時長，不作產品判定；請用目前的量測台重新量測"
     if profile not in PROFILES:
         return f"未知的量測設定 {profile!r}，不作產品判定"
     if profile == PROFILE_QUICK:
@@ -298,11 +336,17 @@ def judge_metric(spec: MetricSpec, base: Sequence[RoundSample], cand: Sequence[R
         if not loads:
             return _row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT,
                         ["缺 load 紀錄，無法證明量測期間主機安靜"], base, cand)
+        if not all(_valid_value(x) for x in loads):  # NaN 與任何門檻比較都為 false：不得當成「安靜」
+            return _row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT,
+                        ["load 紀錄含無效數值（NaN、無限或負值），無法證明量測期間主機安靜"], base, cand)
         pb = [s.procs for s in base]
         pc = [s.procs for s in cand]
         if any(p is None for p in (*pb, *pc)):
             return _row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT,
                         ["缺行程數紀錄，無法比較兩側環境"], base, cand)
+        if not all(_valid_value(p) for p in (*pb, *pc)):
+            return _row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT,
+                        ["行程數紀錄含無效數值（NaN、無限或負值），無法比較兩側環境"], base, cand)
         invalid: list[str] = []
         extra["load_max_seen"] = max(loads)
         if extra["load_max_seen"] > limits.load_max:
@@ -375,6 +419,14 @@ def _samples(entries: Iterable[dict[str, Any]] | None) -> list[RoundSample]:
     return [RoundSample.from_dict(e) for e in entries or ()]
 
 
+def void_of(data: dict[str, Any]) -> str | None:
+    """原始資料（整份或單一指標條目）的作廢原因；沒有回 None。欄位存在但為空字串仍視為作廢。"""
+    v = data.get("void_reason")
+    if v is None or v is False:
+        return None
+    return str(v) or "作廢（原因欄位為空）"
+
+
 def rejudge(raw: dict[str, Any], specs: dict[str, MetricSpec] | None = None, *,
             limits: Limits | None = None) -> list[Row]:
     """依原始輪次資料重算所有列；檔案內任何既有 verdict 都被忽略。
@@ -384,12 +436,12 @@ def rejudge(raw: dict[str, Any], specs: dict[str, MetricSpec] | None = None, *,
     """
     specs = specs or load_specs()
     calibration = bool(raw.get("calibration"))
-    lim = limits or Limits(**{k: v for k, v in (raw.get("limits") or {}).items() if k in Limits.__dataclass_fields__})
+    lim = limits or Limits.from_raw(raw.get("limits") or {})
     if is_relaxed(lim) and not calibration:
         # 手改限值的原始檔：一律回到計畫限值重算
         lim = PLAN_LIMITS
     data = {(m["id"], m.get("variant", VARIANT_HOST)): m for m in raw.get("metrics", [])}
-    void = raw.get("void_reason")
+    void = void_of(raw)
     table_why = None
     if not calibration:
         if not getattr(specs, "canonical", True):
@@ -407,11 +459,15 @@ def rejudge(raw: dict[str, Any], specs: dict[str, MetricSpec] | None = None, *,
                 continue
             entry = data.get((mid, variant))
             if void:  # 例如量測期間受測執行檔被改動：整份結果作廢，不輸出任何倍數
-                rows.append(_row(spec, variant, VERDICT_INVALID, STATUS_INVALID, [str(void)], [], []))
+                rows.append(_row(spec, variant, VERDICT_INVALID, STATUS_INVALID, [void], [], []))
                 continue
             if entry is None:
                 rows.append(_row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT,
                                  ["本次未量測（或該環境無法建立）"], [], []))
+                continue
+            entry_void = void_of(entry)  # 合併多份資料時，被作廢那一份的列各自帶著原因
+            if entry_void:
+                rows.append(_row(spec, variant, VERDICT_INVALID, STATUS_INVALID, [entry_void], [], []))
                 continue
             if table_why:
                 rows.append(_row(spec, variant, VERDICT_INSUFFICIENT, STATUS_INSUFFICIENT, [table_why],

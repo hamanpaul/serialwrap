@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import signal
 import sys
@@ -154,6 +155,7 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
     unknown = sorted(set(only) - {s.scenario for s in specs.values() if s.scenario})
     if unknown:
         return _fail(f"--only 含未知 scenario：{', '.join(unknown)}", RC_USAGE, err)
+    args.base_bin, args.cand_bin = os.path.abspath(args.base_bin), os.path.abspath(args.cand_bin)
     commit_start = identity.commit_info(REPO_ROOT)
     expected_base = identity.pinned(args.base_label)
     try:
@@ -283,9 +285,12 @@ def _default_stripper() -> Callable[[Path], int] | None:
     return lambda p: size_gate.strip_copy(Path(p), cmd)
 
 
-def do_report(args: argparse.Namespace, out: Callable[[str], None]) -> int:
+def do_report(args: argparse.Namespace, out: Callable[[str], None], err: Callable[[str], None]) -> int:
     parts = [json.loads(Path(f).read_text(encoding="utf-8")) for f in args.files]
-    raw = report.merge_raw(parts)
+    try:
+        raw = report.merge_raw(parts)
+    except report.MergeError as e:
+        return _fail(str(e), RC_USAGE, err)
     specs = judge.load_specs(args.metrics)
     limits = judge.PLAN_LIMITS if args.plan_limits else None
     rep = report.build_report(raw, judge.rejudge(raw, specs, limits=limits))
@@ -326,7 +331,7 @@ def main(argv: list[str] | None = None, deps: Deps | None = None, *, out: Callab
     if args.cmd == "size-gate":
         return size_gate.run(args.bin_dir, config_path=args.config, platform=args.platform, out=out)
     if args.cmd == "report":
-        return do_report(args, out)
+        return do_report(args, out, err)
     if args.cmd == "_worker":
         from . import runner as runner_mod
 

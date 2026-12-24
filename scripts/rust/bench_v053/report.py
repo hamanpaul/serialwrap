@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .judge import (STATUS_VALID, VERDICT_CALIBRATION, VERDICT_INVALID, VERDICTS, Row, check_invariants, fmt_ratio,
-                    fmt_value, rejudge)
+                    fmt_value, rejudge, void_of)
 
 SCHEMA = 1
 COLUMNS = ("指標", "環境", "基準", "候選", "倍數", "擁有者目標", "本版門檻", "判定")
@@ -25,6 +25,7 @@ def build_report(raw: dict[str, Any], rows: list[Row]) -> dict[str, Any]:
         "calibration": bool(raw.get("calibration")),
         "metrics_sha256": raw.get("metrics_sha256"),
         "metrics_canonical": raw.get("metrics_canonical"),
+        "void_reason": void_of(raw),  # 作廢原因必須隨輸出保存；否則讀回重算會把作廢資料變成倍數
         "variants": raw.get("variants", ["host"]),
         "expect": raw.get("expect", []),
         "metrics": raw.get("metrics", []),
@@ -32,12 +33,53 @@ def build_report(raw: dict[str, Any], rows: list[Row]) -> dict[str, Any]:
     }
 
 
+class MergeError(ValueError):
+    """各份原始資料的身分（主機、commit、基準／候選雜湊、限值…）不一致：拒絕合併。"""
+
+
+def _identity(part: dict[str, Any]) -> dict[str, Any]:
+    """一份原始資料的身分：任何一項不同，就不是「同一次、同一份候選」的量測。"""
+    meta = part.get("meta") or {}
+    art = meta.get("artifacts") or {}
+
+    def hashes(side: str) -> dict[str, Any]:
+        return {n: (rec or {}).get("sha256") for n, rec in sorted((art.get(side) or {}).items())}
+
+    return {"主機": (meta.get("host") or {}).get("hostname"), "commit": (meta.get("commit") or {}).get("commit"),
+            "基準雜湊": hashes("base"), "候選雜湊": hashes("cand"), "基準標籤": meta.get("base_label"),
+            "校準": bool(part.get("calibration")), "限值": dict(part.get("limits") or {})}
+
+
+def _short(v: Any) -> str:
+    text = json.dumps(v, ensure_ascii=False, sort_keys=True)
+    return text if len(text) <= 120 else text[:117] + "..."
+
+
 def merge_raw(parts: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """合併多份原始資料（各子命令分次執行的結果）；同一 (id, variant) 後者覆蓋前者。"""
+    """合併多份原始資料（各子命令分次執行的結果）；同一 (id, variant) 後者覆蓋前者。
+
+    只合併同一次量測的資料：主機、commit、基準與候選的 SHA-256、基準標籤、校準旗標與限值必須一致，否則
+    丟 MergeError（不同候選的資料不得歸到另一份候選的身分下）。有身分的資料也不得與沒身分的資料合併。
+    某一份被作廢（void_reason）：全部都作廢才整份作廢；否則只有那一份的列各自帶著原因，仍是 INVALID。
+    """
+    parts = list(parts)
+    if parts:
+        ref = _identity(parts[0])
+        for i, p in enumerate(parts[1:], start=2):
+            ident = _identity(p)
+            diff = [f"{k}：第 1 份 {_short(ref[k])}，第 {i} 份 {_short(ident[k])}" for k in ref if ident[k] != ref[k]]
+            if diff:
+                raise MergeError("拒絕合併：各份原始資料的身分不同（" + "；".join(diff)
+                                 + "）。不同主機、commit、候選或限值的資料不得併入同一份報告，請分別出報告")
+    voids = [void_of(p) for p in parts]
+    all_void = bool(parts) and all(voids)
     merged: dict[str, Any] = {"meta": {}, "metrics": [], "expect": [], "variants": [], "limits": {}}
+    if all_void:
+        merged["void_reason"] = "；".join(dict.fromkeys(v for v in voids if v))
     seen: dict[tuple[str, str], int] = {}
-    for p in parts:
-        merged["meta"].update(p.get("meta", {}))
+    for p, void in zip(parts, voids):
+        meta = p.get("meta", {})
+        merged["meta"].update(meta)
         merged["limits"] = p.get("limits") or merged["limits"]
         merged["calibration"] = bool(merged.get("calibration") or p.get("calibration"))
         merged["limits_overridden"] = bool(merged.get("limits_overridden") or p.get("limits_overridden"))
@@ -52,13 +94,36 @@ def merge_raw(parts: Iterable[dict[str, Any]]) -> dict[str, Any]:
             if m not in merged["expect"]:
                 merged["expect"].append(m)
         for m in p.get("metrics", []):
+            if void and not all_void:
+                m = dict(m, void_reason=void)
             key = (m["id"], m.get("variant", "host"))
             if key in seen:
                 merged["metrics"][seen[key]] = m
             else:
                 seen[key] = len(merged["metrics"])
                 merged["metrics"].append(m)
+    _aggregate_meta(merged["meta"], [p.get("meta") or {} for p in parts])
     return merged
+
+
+def _aggregate_meta(meta: dict[str, Any], metas: list[dict[str, Any]]) -> None:
+    """後者覆蓋前者會讓警示旗標被洗掉；這些欄位改成跨份彙總（任一份有警示就有警示）。"""
+    if not metas:
+        return
+    if any(m.get("order_balanced") is False for m in metas):
+        meta["order_balanced"] = False
+    if any(m.get("commit_changed") for m in metas):
+        meta["commit_changed"] = True
+    if any((m.get("commit") or {}).get("dirty") for m in metas) and isinstance(meta.get("commit"), dict):
+        meta["commit"] = dict(meta["commit"], dirty=True)
+    subs = list(dict.fromkeys(x for m in metas for x in (m.get("subcommands") or [])))
+    if subs:
+        meta["subcommands"] = subs
+    rounds = list(dict.fromkeys(m["rounds"] for m in metas if "rounds" in m))
+    if len(rounds) > 1:
+        meta["rounds"] = rounds
+    if any(m.get("collect_logs") for m in metas):
+        meta["collect_logs"] = [x for m in metas for x in (m.get("collect_logs") or [])]
 
 
 def _owner(row: dict[str, Any]) -> str:
@@ -79,6 +144,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     out: list[str] = ["# 0.5.3 量測台報告", ""]
     if report.get("calibration"):
         out += ["> **校準模式**：基準與候選為同一個檔案，只用來檢查量測台有無系統性偏差，**不是產品判定**。", ""]
+    if report.get("void_reason"):
+        out += [f"> **整份結果作廢**：{report['void_reason']}。所有列判 INVALID，不輸出倍數。", ""]
     if report.get("limits_overridden"):
         out += ["> 限值已被放寬（僅校準允許）；改用計畫限值重算請執行 `report --plan-limits`。", ""]
     host = meta.get("host", {})

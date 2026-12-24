@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.rust.bench_v053 import cli, isolation, rig, runner
+from scripts.rust.bench_v053 import cli, isolation, rig, runner, schedule
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -418,3 +418,140 @@ def test_runner_flushes_dirty_pages_before_each_worker(tmp_path, monkeypatch, be
     for side in ("base", "cand"):
         assert run(side, "host", "startup_s1", 0, False).errors == []
     assert len(calls) >= 2
+
+
+# ------------------------------------------------------------------ 第 2 輪審查回歸：CPU 計數與相對路徑
+#
+# V053-548420e-3：窗內結束的執行緒，其 CPU 不得被漏算（漏算會讓候選看起來更省，造成虛假的達標）。
+
+def _snap(t_ns, threads, ticks, proc_ns):
+    return {"t": t_ns, "th": {tid: {"run_ns": ns, "vol": 0} for tid, ns in threads.items()}, "ticks": ticks,
+            "proc_ns": proc_ns}
+
+
+def test_delta_counts_cpu_of_threads_that_exited_inside_the_window():
+    # 審查者的反例：1500 秒窗內有執行緒退出；存活執行緒累計 350 ms，行程（含已結束執行緒）400 ms。
+    a = _snap(0, {1: 0, 2: 0}, 0, 0)
+    b = _snap(1_500_000_000_000, {1: 350_000_000}, 40, 400_000_000)
+    d = rig.delta(a, b)
+    assert d["cpu_ms"] == pytest.approx(400.0)  # 不得是 350（舊的容差式選擇會漏掉這 50 ms）
+    assert d["cpu_ms"] * 60.0 / d["secs"] == pytest.approx(16.0)  # 不是 14 ms／60 秒
+
+
+def test_delta_uses_the_process_counter_even_when_no_thread_visibly_exited():
+    # 窗內「新建又結束」的執行緒兩次快照都看不到：只有行程層級計數涵蓋它
+    a = _snap(0, {1: 0}, 0, 0)
+    b = _snap(60_000_000_000, {1: 5_000_000}, 30, 305_000_000)
+    assert rig.delta(a, b)["cpu_ms"] == pytest.approx(305.0)  # 存活執行緒只看到 5 ms
+
+
+def test_delta_without_a_reliable_process_counter_refuses_instead_of_guessing():
+    a = _snap(0, {1: 0}, 0, None)
+    b = _snap(60_000_000_000, {1: 5_000_000}, 1, None)
+    with pytest.raises(rig.CpuAccountingError):
+        rig.delta(a, b)
+    with pytest.raises(rig.CpuAccountingError):  # 只有一側有也不行
+        rig.delta(_snap(0, {1: 0}, 0, 0), b)
+
+
+def test_delta_rejects_a_process_counter_that_disagrees_with_the_tick_accounting():
+    # 兩者是同一個量的兩種讀法；差太多代表其中之一不可信，不挑對候選有利的那個
+    with pytest.raises(rig.CpuAccountingError):
+        rig.delta(_snap(0, {1: 0}, 0, 0), _snap(60_000_000_000, {1: 0}, 4, 305_000_000))
+    with pytest.raises(rig.CpuAccountingError):
+        rig.delta(_snap(0, {1: 0}, 0, 0), _snap(60_000_000_000, {1: 0}, 40, 5_000_000))
+
+
+def test_wake_rate_is_withheld_when_threads_exited_because_their_switches_are_lost():
+    th = {1: {"run_ns": 0, "vol": 0}, 2: {"run_ns": 0, "vol": 100}}
+    a = {"t": 0, "th": th, "ticks": 0, "proc_ns": 0}
+    stayed = {"t": 10_000_000_000, "th": {1: {"run_ns": 0, "vol": 20}, 2: {"run_ns": 0, "vol": 130}}, "ticks": 0,
+              "proc_ns": 0}
+    assert rig.wake_rate(rig.delta(a, stayed)) == pytest.approx(5.0)  # (20＋30)／10 s
+    gone = {"t": 10_000_000_000, "th": {1: {"run_ns": 0, "vol": 20}}, "ticks": 0, "proc_ns": 0}
+    d = rig.delta(a, gone)
+    assert d["vol_complete"] == 0.0 and d["threads_gone"] == 1.0
+    assert rig.wake_rate(d) is None  # 20／10 s＝2 只是下限（執行緒 2 的切換已丟失），不得當成喚醒數
+
+
+def test_delta_rejects_a_counter_that_went_backwards():
+    with pytest.raises(rig.CpuAccountingError):
+        rig.delta(_snap(0, {1: 0}, 0, 500_000_000), _snap(1_000_000_000, {1: 0}, 0, 100_000_000))
+
+
+_BURNER = (
+    "import sys, threading, time\n"
+    "def burn(n):\n"
+    "    end = time.thread_time() + n\n"
+    "    while time.thread_time() < end:\n"
+    "        pass\n"
+    "print('ready', flush=True)\n"
+    "sys.stdin.readline()\n"
+    "t = threading.Thread(target=burn, args=(0.4,))\n"
+    "t.start(); t.join()\n"
+    "print('done', flush=True)\n"
+    "sys.stdin.readline()\n")
+
+
+def test_snap_and_delta_count_a_thread_that_started_and_exited_inside_the_window():
+    p = subprocess.Popen([sys.executable, "-c", _BURNER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "ready"
+        a = rig.snap(p.pid)
+        p.stdin.write("go\n")
+        p.stdin.flush()
+        assert p.stdout.readline().strip() == "done"
+        b = rig.snap(p.pid)
+        d = rig.delta(a, b)
+        assert d["cpu_ms"] >= 350.0, d  # 該執行緒已結束、兩次快照都看不到，仍要被算進去
+        assert d["cpu_ms"] < 5000.0
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_snap_records_the_process_counter_for_a_live_process():
+    s = rig.snap(os.getpid())
+    assert isinstance(s["proc_ns"], int) and s["proc_ns"] > 0
+
+
+# V053-548420e-6：相對路徑的執行檔目錄在 worker 改變工作目錄後會失效
+
+def test_runner_makes_relative_bin_dirs_absolute(tmp_path, monkeypatch, bench_root):
+    b = _make_bin(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    run = runner.WorkerRunner("bin", "./bin/../bin", _params(), bench_root)
+    assert run.bins["base"] == b and run.bins["cand"] == b
+    assert all(os.path.isabs(e) for e in run.exes)
+
+
+def test_runner_relative_and_absolute_bin_dirs_give_the_same_result(tmp_path, monkeypatch, spy_sandboxes, bench_root):
+    b = _make_bin(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    rel = runner.WorkerRunner("bin", "bin", _params(), bench_root)("base", "host", "startup_s1", 0, False)
+    ab = runner.WorkerRunner(b, b, _params(), bench_root)("base", "host", "startup_s1", 0, False)
+    assert rel.errors == [] and ab.errors == []
+    assert rel.values[STARTUP_ID] > 0 and ab.values[STARTUP_ID] > 0
+
+
+def test_cli_hands_absolute_bin_dirs_to_the_worker_runner(tmp_path, monkeypatch):
+    b = _make_bin(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+
+    class Spy:
+        leftovers: list = []
+
+        def __init__(self, base_bin, cand_bin, params, bench_root, keep=False):
+            seen.update(base=base_bin, cand=cand_bin)
+
+        def __call__(self, side, variant, scenario, round_idx, warmup):
+            return schedule.RunResult(errors=["spy"])
+
+    monkeypatch.setattr(runner, "WorkerRunner", Spy)
+    hexes = {n: hashlib.sha256((b / n).read_bytes()).hexdigest() for n in ("serialwrapd", "serialwrap")}
+    argv = ["startup", "--base-bin", "bin", "--cand-bin", "./bin", "--quick", "--only", "startup_s1", "--pidns", "host",
+            "--out", str(tmp_path / "out"), "--stem", "t", "--rounds", "4",
+            *[a for n, h in hexes.items() for a in ("--base-sha256", f"{n}={h}")]]
+    assert cli.main(argv, cli.Deps(load_fn=lambda: 1.0), out=lambda m: None) == 0
+    assert seen["base"] == str(b) and seen["cand"] == str(b)  # 相對路徑在交給 worker 前已解析成絕對路徑

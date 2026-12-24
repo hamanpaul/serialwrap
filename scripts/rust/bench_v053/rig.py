@@ -344,32 +344,68 @@ def _threads(pid: int) -> dict[int, dict[str, int]]:
     return out
 
 
+class CpuAccountingError(RuntimeError):
+    """取不到可靠的行程層級 CPU 計數：該次量測不可信（不退而求其次猜測）。"""
+
+
+def proc_cpu_ns(pid: int) -> int | None:
+    """行程（整個執行緒群組，含已結束的執行緒）累計 CPU 時間，ns 解析度；取不到回 None。
+
+    用 POSIX CPU clock（CPUCLOCK_SCHED，行程層級）：clock id 的編碼為 `((~pid) << 3) | 2`
+    （與 glibc `clock_getcpuclockid` 相同）。核心在群組總和裡加上已結束執行緒的累計值，所以窗內建立又結束的
+    執行緒也算得到——逐執行緒讀 schedstat 或只看 10 ms tick 都做不到。
+    """
+    try:
+        return int(time.clock_gettime_ns(((~pid) << 3) | 2))
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def snap(pid: int) -> dict[str, Any]:
     st = Path(f"/proc/{pid}/stat").read_text()
     f = st[st.rindex(")") + 2:].split()
-    return {"t": time.monotonic_ns(), "th": _threads(pid), "ticks": int(f[11]) + int(f[12])}
+    t = time.monotonic_ns()
+    return {"t": t, "th": _threads(pid), "ticks": int(f[11]) + int(f[12]), "proc_ns": proc_cpu_ns(pid)}
+
+
+# tick 計數（10 ms）與行程 CPU clock 是同一個量的兩種讀法；差距超過這個容許值代表兩者之一不可信
+TICK_CROSSCHECK_MS = 30.0
+TICK_CROSSCHECK_REL = 0.10
 
 
 def delta(a: dict[str, Any], b: dict[str, Any]) -> dict[str, float]:
     """兩次取樣之間的 CPU（ms）與自願切換（喚醒）數。
 
-    - 主要來源：各執行緒 schedstat（ns 解析度），只加總兩次取樣時都存在的執行緒；
-    - 窗內有執行緒結束時，其 CPU 會漏算：改用行程層級 tick 數（含已結束執行緒、10 ms 解析度）
-      作為下限，取兩者較大者——只會讓候選看起來不比實際好。
+    - CPU 一律取行程層級計數的差（`proc_ns`，ns 解析度，含窗內已結束的執行緒）。取不到、倒退、或與
+      /proc 的 tick 計數差距過大就丟 CpuAccountingError：不以「存活執行緒加總」或容差式選擇替代，
+      因為漏算已結束執行緒的 CPU 會讓候選看起來比實際更省。
+    - 自願切換沒有行程層級計數：只加總兩次取樣時看得到的執行緒。窗內有執行緒結束時 `vol_complete` 為 0，
+      數字只是下限，呼叫端不得把它當成完整的喚醒數（見 `wake_rate`）。
     """
+    pa, pb = a.get("proc_ns"), b.get("proc_ns")
+    if pa is None or pb is None:
+        raise CpuAccountingError("取不到行程層級 CPU 計數（POSIX CPU clock），不以執行緒加總或 10 ms tick 猜測")
+    if pb < pa:
+        raise CpuAccountingError(f"行程 CPU 計數倒退（{pa} → {pb} ns）")
+    cpu_ms = (pb - pa) / 1e6
+    tick_ms = (b["ticks"] - a["ticks"]) * 1000.0 / CLK_TCK
+    if abs(cpu_ms - tick_ms) > TICK_CROSSCHECK_MS + TICK_CROSSCHECK_REL * max(cpu_ms, tick_ms):
+        raise CpuAccountingError(f"行程 CPU clock {cpu_ms:.1f} ms 與 /proc tick 計數 {tick_ms:.1f} ms 不一致，計數不可信")
     both = set(a["th"]) & set(b["th"])
     new = set(b["th"]) - set(a["th"])
-    sched_ms = sum(b["th"][t]["run_ns"] - a["th"][t]["run_ns"] for t in both) / 1e6
-    sched_ms += sum(b["th"][t]["run_ns"] for t in new) / 1e6
+    sched_ms = (sum(b["th"][t]["run_ns"] - a["th"][t]["run_ns"] for t in both)
+                + sum(b["th"][t]["run_ns"] for t in new)) / 1e6
     vol = sum(b["th"][t]["vol"] - a["th"][t]["vol"] for t in both) + sum(b["th"][t]["vol"] for t in new)
-    tick_ms = (b["ticks"] - a["ticks"]) * 1000.0 / CLK_TCK
     gone = len(set(a["th"]) - set(b["th"]))
-    cpu_ms = sched_ms
-    source = "schedstat"
-    if gone and tick_ms > sched_ms + 20 + 0.1 * sched_ms:
-        cpu_ms, source = tick_ms, "tick"
     return {"secs": (b["t"] - a["t"]) / 1e9, "cpu_ms": cpu_ms, "vol": float(vol), "sched_ms": sched_ms,
-            "tick_ms": tick_ms, "threads_gone": float(gone), "source_tick": 1.0 if source == "tick" else 0.0}
+            "tick_ms": tick_ms, "threads_gone": float(gone), "vol_complete": 0.0 if gone else 1.0}
+
+
+def wake_rate(dl: dict[str, float]) -> float | None:
+    """每秒喚醒數；窗內有執行緒結束時（其自願切換數已丟失）回 None，不輸出偏低的數字。"""
+    if not dl["vol_complete"] or dl["secs"] <= 0:
+        return None
+    return dl["vol"] / dl["secs"]
 
 
 def rollup(pid: int) -> dict[str, int]:

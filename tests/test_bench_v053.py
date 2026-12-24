@@ -36,9 +36,14 @@ def samples(vals, **kw):
     return [S(v, **kw) for v in vals]
 
 
-def run3(spec_id, base, cand, *, limits=judge.PLAN_LIMITS, calibration=False, **kw):
+def auto_profile(spec_id):
+    """該指標做出產品判定所需的量測設定：閒置列要 25 分鐘連續量（long），其餘為 full。"""
+    return judge.PROFILE_LONG if spec_id.startswith("idle.") else judge.PROFILE_FULL
+
+
+def run3(spec_id, base, cand, *, limits=judge.PLAN_LIMITS, calibration=False, profile="auto", **kw):
     return judge.judge_metric(SPECS[spec_id], samples(base, **kw), samples(cand, **kw), limits=limits,
-                              calibration=calibration)
+                              calibration=calibration, profile=auto_profile(spec_id) if profile == "auto" else profile)
 
 
 # ------------------------------------------------------------------ 統計
@@ -151,11 +156,12 @@ def test_baseline_spread_limit_applies_to_baseline_only():
 
 def test_process_count_difference_limit():
     spec, b = SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 3, procs=600.0)
-    edge = judge.judge_metric(spec, b, samples([14.0] * 3, procs=660.0))
+    prof = judge.PROFILE_LONG
+    edge = judge.judge_metric(spec, b, samples([14.0] * 3, procs=660.0), profile=prof)
     assert edge.status == judge.STATUS_VALID
-    far = judge.judge_metric(spec, b, samples([14.0] * 3, procs=661.0))
+    far = judge.judge_metric(spec, b, samples([14.0] * 3, procs=661.0), profile=prof)
     assert far.verdict == judge.VERDICT_INVALID and any("行程數" in x for x in far.reasons)
-    gone = judge.judge_metric(spec, b, samples([14.0] * 3, procs=None))
+    gone = judge.judge_metric(spec, b, samples([14.0] * 3, procs=None), profile=prof)
     assert gone.verdict == judge.VERDICT_INSUFFICIENT
 
 
@@ -268,10 +274,13 @@ def test_calibration_markdown_summarises_bias_and_names_rows_outside_tolerance()
 
 # ------------------------------------------------------------------ 不變式、重算與報告
 
-def _raw(base, cand, spec_id="idle.cpu_ms_60s.s1", **extra):
+def _raw(base, cand, spec_id="idle.cpu_ms_60s.s1", *, profile="auto", **extra):
     raw = {"expect": [spec_id], "variants": ["host"], "limits": {},
            "metrics": [{"id": spec_id, "variant": "host", "base": [S(v).to_dict() for v in base],
                         "cand": [S(v).to_dict() for v in cand]}]}
+    profile = auto_profile(spec_id) if profile == "auto" else profile
+    if profile is not None:
+        raw["metrics"][0]["profile"] = profile
     raw.update(extra)
     return raw
 
@@ -306,7 +315,8 @@ def test_rejudge_resets_hand_relaxed_limits_for_product_runs():
 
 def test_rejudge_marks_expected_but_missing_rows_insufficient():
     raw = {"expect": ["idle.cpu_ms_60s.s1", "idle.cpu_ms_60s.s4"], "variants": ["host", "pidns"], "metrics": [
-        {"id": "idle.cpu_ms_60s.s1", "variant": "host", "base": [S(1440.0).to_dict()] * 3, "cand": [S(14.0).to_dict()] * 3}]}
+        {"id": "idle.cpu_ms_60s.s1", "variant": "host", "profile": "long",
+         "base": [S(1440.0).to_dict()] * 3, "cand": [S(14.0).to_dict()] * 3}]}
     rows = {(r.id, r.variant): r for r in judge.rejudge(raw, SPECS)}
     assert rows[("idle.cpu_ms_60s.s1", "host")].verdict == judge.VERDICT_ACHIEVED
     assert rows[("idle.cpu_ms_60s.s1", "pidns")].verdict == judge.VERDICT_INSUFFICIENT
@@ -490,6 +500,17 @@ def test_collect_turns_worker_exceptions_into_missing_rounds():
     assert cand[1]["error"] and "daemon 起不來" in cand[1]["error"] and cand[1]["value"] is None
     raw = {"expect": ["idle.cpu_ms_60s.s1"], "variants": ["host"], "metrics": entries}
     assert judge.rejudge(raw, SPECS)[0].verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_collect_uses_the_workers_reason_when_a_metric_is_withheld():
+    def runner(side, variant, scenario, rnd, warm):
+        return schedule.RunResult(values={"a": 1.0, "b": None}, load=[1.0], procs=600.0,
+                                  extras={"unreported": {"b": "窗內有執行緒結束"}})
+
+    entries, _ = schedule.collect("sc", ["a", "b"], "host", 2, runner, load_fn=lambda: 1.0, warmup=False)
+    by = {e["id"]: e for e in entries}
+    assert all(x["error"] is None for x in by["a"]["base"])
+    assert all(x["value"] is None and "窗內有執行緒結束" in x["error"] for x in by["b"]["base"] + by["b"]["cand"])
 
 
 def test_collect_flags_metric_not_reported_by_worker():
@@ -1097,3 +1118,217 @@ def test_usage_doc_mentions_every_subcommand_and_the_honesty_rules():
     for phrase in ("INVALID", "證據不足", "只過本版門檻", "校準", "擁有者目標", "本版門檻"):
         assert phrase in doc, phrase
     assert "/home/" not in doc and "b-log" not in doc
+
+
+# ------------------------------------------------------------------ 第 2 輪審查回歸（先寫會紅的測試再修）
+#
+# 每個測試對應審查者實際重現過的「把作廢／缺資料／未達標寫成達標」路徑。
+
+WAL_ID = "wal.startup_ms"
+WAL_OTHER_ID = "wal.tail50_p50_ms"
+
+
+def _wal_raw(base=(600.0,) * 4, cand=(2.0,) * 4, **extra):
+    return _raw(list(base), list(cand), WAL_ID, **extra)
+
+
+# ---- V053-548420e-1：作廢原因必須跟著資料走
+
+def test_void_reason_survives_report_output_and_replay(tmp_path):
+    reason = "量測期間受測執行檔被改動（cand:serialwrapd），整次結果作廢"
+    raw = _wal_raw(void_reason=reason)
+    rows = judge.rejudge(raw, SPECS)
+    assert [r.verdict for r in rows] == [judge.VERDICT_INVALID]
+    rep = report.build_report(raw, rows)
+    assert rep["void_reason"] == reason  # 輸出必須保存作廢原因，否則讀回重算會把作廢資料變成倍數
+    jp, mp = report.write_report(tmp_path, "v", rep)
+    for replay in (report.rebuild(jp), report.rebuild(json.loads(jp.read_text(encoding="utf-8")))):
+        assert [r["verdict"] for r in replay["rows"]] == [judge.VERDICT_INVALID]
+        assert all(r["ratio"] is None for r in replay["rows"])
+    assert cli.main(["report", str(jp), "--out", str(tmp_path / "o"), "--stem", "r"], out=lambda m: None) == 0
+    final = json.loads((tmp_path / "o" / "r.json").read_text(encoding="utf-8"))
+    assert [r["verdict"] for r in final["rows"]] == [judge.VERDICT_INVALID] and final["rows"][0]["ratio"] is None
+    assert reason in final["rows"][0]["reasons"]
+    assert "達標" not in (tmp_path / "o" / "r.md").read_text(encoding="utf-8").split("## 量測結果")[1].split("## 規則")[0]
+
+
+def test_void_reason_of_one_merged_part_voids_only_that_parts_rows():
+    voided = _wal_raw(void_reason="結束後仍有殘留行程 [1]，整次結果作廢")
+    clean = _raw([100.0] * 4, [1.0] * 4, WAL_OTHER_ID)
+    merged = report.merge_raw([voided, clean])
+    rows = {r.id: r for r in judge.rejudge(merged, SPECS)}
+    assert rows[WAL_ID].verdict == judge.VERDICT_INVALID and rows[WAL_ID].ratio is None
+    assert rows[WAL_OTHER_ID].verdict == judge.VERDICT_ACHIEVED  # 另一份沒被作廢，照常判定
+    again = report.build_report(merged, list(rows.values()))
+    replay = {r["id"]: r for r in report.rebuild(again)["rows"]}
+    assert replay[WAL_ID]["verdict"] == judge.VERDICT_INVALID  # 讀回再重算仍是作廢
+
+
+def test_a_later_clean_part_replaces_the_voided_entry_for_the_same_row():
+    voided = _wal_raw(void_reason="量測期間受測執行檔被改動，整次結果作廢")
+    clean = _wal_raw()
+    assert judge.rejudge(report.merge_raw([voided, clean]), SPECS)[0].verdict == judge.VERDICT_ACHIEVED
+    assert judge.rejudge(report.merge_raw([clean, voided]), SPECS)[0].verdict == judge.VERDICT_INVALID
+
+
+# ---- V053-548420e-2：NaN／無限／負值不得關掉閘門
+
+@pytest.mark.parametrize("field", ["load_max", "baseline_spread_max", "proc_diff_max", "calibration_tol"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, -0.5])
+def test_limits_refuse_non_finite_or_negative_values(field, bad):
+    with pytest.raises(ValueError):
+        judge.Limits(**{field: bad})
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True, math.nan])
+def test_limits_refuse_invalid_min_rounds(bad):
+    with pytest.raises(ValueError):
+        judge.Limits(min_rounds=bad)
+
+
+def test_resolve_limits_refuses_nan_even_for_calibration():
+    for cal in (False, True):
+        with pytest.raises(ValueError):
+            judge.resolve_limits(load_max=math.nan, calibration=cal)
+    with pytest.raises(ValueError):
+        judge.resolve_limits(load_max=math.inf, calibration=True)
+
+
+def test_cli_load_limit_nan_is_refused_before_any_measurement(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    for lim in ("nan", "inf", "-1"):
+        errs = []
+        argv = _use_real_metrics(_idle_argv(tmp_path, base, cand, "--load-limit", lim))
+        assert cli.main(argv, _deps(_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_USAGE and errs
+    base2 = _bins(tmp_path, "same")
+    errs = []  # 校準（同一個檔案）也不得用 NaN
+    argv = _use_real_metrics(_idle_argv(tmp_path, base2, base2, "--load-limit", "nan"))
+    assert cli.main(argv, _deps(_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_USAGE and errs
+
+
+@pytest.mark.parametrize("limits,gate", [
+    ({"load_max": math.nan}, "load"), ({"load_max": "nan"}, "load"), ({"load_max": "inf"}, "load"),
+    ({"load_max": None}, "load"), ({"min_rounds": 0}, "load"),
+    ({"baseline_spread_max": math.nan}, "spread"), ({"baseline_spread_max": "nan"}, "spread"),
+    ({"proc_diff_max": math.nan}, "procs"), ({"proc_diff_max": "nan"}, "procs")])
+def test_rejudge_replaces_unusable_raw_limits_with_plan_limits(limits, gate):
+    """壞掉的限值（NaN 與任何比較都為 false）不得讓對應的閘門失效：一律回到計畫限值重算。"""
+    def build(**extra):
+        raw = _wal_raw(limits=dict(limits), **extra)
+        m = raw["metrics"][0]
+        if gate == "load":
+            for x in m["base"] + m["cand"]:
+                x["load"] = [20.0]
+        elif gate == "spread":
+            for x, v in zip(m["base"], (300.0, 600.0, 900.0, 600.0)):
+                x["value"] = v
+        else:
+            for x in m["cand"]:
+                x["procs"] = 900.0
+        return raw
+
+    assert judge.rejudge(build(), SPECS)[0].verdict == judge.VERDICT_INVALID  # 以計畫限值重算
+    # 校準資料的限值壞掉也一樣回到計畫限值：照樣作廢，不是放行
+    assert judge.rejudge(build(calibration=True), SPECS)[0].verdict == judge.VERDICT_INVALID
+
+
+@pytest.mark.parametrize("what", ["load", "procs"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -1.0])
+def test_non_finite_load_or_process_records_are_missing_evidence_not_a_pass(what, bad):
+    kw = {"load": 1.0, "procs": 600.0}
+    cand = [judge.RoundSample(2.0, (1.0,), 600.0) for _ in range(3)]
+    cand[1] = judge.RoundSample(2.0, (bad,) if what == "load" else (1.0,), bad if what == "procs" else 600.0)
+    base = samples([600.0] * 3, **kw)
+    r = judge.judge_metric(SPECS[WAL_ID], base, cand, profile=judge.PROFILE_FULL)
+    assert r.verdict in (judge.VERDICT_INSUFFICIENT, judge.VERDICT_INVALID) and r.ratio is None
+    assert r.verdict != judge.VERDICT_ACHIEVED
+
+
+# ---- V053-548420e-4：沒有量測設定檔（profile）的資料不作產品判定
+
+def test_dynamic_rows_without_a_recorded_profile_are_never_a_product_verdict():
+    for sid, base, cand in (("idle.cpu_ms_60s.s1", [1440.0] * 4, [14.0] * 4), (WAL_ID, [600.0] * 4, [2.0] * 4)):
+        raw = _raw(base, cand, sid, profile=None,
+                   meta={"params": {"idle_duration": 60, "wal_mib": 63}})  # 舊版產生的原始檔：沒有 profile
+        r = judge.rejudge(raw, SPECS)[0]
+        assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None, sid
+        assert any("profile" in x or "設定檔" in x for x in r.reasons), r.reasons
+        assert r.diagnostic_ratio is not None  # 僅診斷：不是產品倍數
+
+
+def test_judge_metric_without_profile_cannot_reach_the_verdict_ladder():
+    r = judge.judge_metric(SPECS["idle.cpu_ms_60s.s1"], samples([1440.0] * 4), samples([14.0] * 4))
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None
+
+
+def test_unknown_profile_value_is_not_a_product_verdict():
+    r = run3(WAL_ID, [600.0] * 4, [2.0] * 4, profile="turbo")
+    assert r.verdict == judge.VERDICT_INSUFFICIENT
+
+
+def test_deterministic_rows_do_not_need_a_profile():
+    r = judge.judge_metric(SPECS["size.linux_daemon_bytes"], [S(50_675_264)], [S(5_067_526)])
+    assert r.verdict == judge.VERDICT_ACHIEVED
+
+
+# ---- V053-548420e-5：合併報告不得把一份候選的資料歸到另一份候選的身分下
+
+def _meta(*, cand="c", base="b", host="h", commit="a", label="0.5.2"):
+    def art(ch):
+        return {n: {"sha256": ch * 64, "verified": True} for n in ("serialwrapd", "serialwrap")}
+
+    return {"host": {"hostname": host}, "commit": {"commit": commit * 40, "dirty": False},
+            "artifacts": {"base": art(base), "cand": art(cand)}, "base_label": label}
+
+
+def _part(spec_id, *, meta=None, **extra):
+    base, cand = ([600.0] * 4, [2.0] * 4) if spec_id.startswith("wal.") else ([100.0] * 4, [1.0] * 4)
+    raw = _raw(base, cand, spec_id, **extra)
+    raw["meta"] = meta if meta is not None else _meta()
+    raw["limits"] = {"load_max": 4.0, "baseline_spread_max": 0.1, "proc_diff_max": 0.1, "min_rounds": 3}
+    return raw
+
+
+@pytest.mark.parametrize("field,other", [("cand", "d"), ("base", "e"), ("host", "other-host"), ("commit", "f"),
+                                         ("label", "0.5.1")])
+def test_merge_raw_refuses_parts_with_different_identity(field, other):
+    a = _part(WAL_ID, meta=_meta())
+    b = _part(WAL_OTHER_ID, meta=_meta(**{field: other}))
+    with pytest.raises(report.MergeError) as e:
+        report.merge_raw([a, b])
+    assert "身分" in str(e.value) or "不同" in str(e.value)
+
+
+def test_merge_raw_refuses_mixed_calibration_or_limits_or_identity_presence():
+    a = _part(WAL_ID)
+    with pytest.raises(report.MergeError):
+        report.merge_raw([a, _part(WAL_OTHER_ID, calibration=True)])
+    other_limits = _part(WAL_OTHER_ID)
+    other_limits["limits"] = dict(other_limits["limits"], load_max=30.0)
+    with pytest.raises(report.MergeError):
+        report.merge_raw([a, other_limits])
+    nameless = _part(WAL_OTHER_ID)
+    del nameless["meta"]
+    with pytest.raises(report.MergeError):  # 一份有身分、一份沒有：無法證明來自同一份候選
+        report.merge_raw([a, nameless])
+
+
+def test_merge_raw_keeps_every_row_when_identity_matches():
+    merged = report.merge_raw([_part(WAL_ID), _part(WAL_OTHER_ID)])
+    assert {m["id"] for m in merged["metrics"]} == {WAL_ID, WAL_OTHER_ID}
+    assert merged["meta"]["artifacts"]["cand"]["serialwrapd"]["sha256"] == "c" * 64
+    assert {r.id: r.verdict for r in judge.rejudge(merged, SPECS)} == {
+        WAL_ID: judge.VERDICT_ACHIEVED, WAL_OTHER_ID: judge.VERDICT_ACHIEVED}
+
+
+def test_cli_report_refuses_to_merge_different_candidates_and_writes_nothing(tmp_path):
+    files = []
+    for i, (sid, meta) in enumerate(((WAL_ID, _meta(cand="c")), (WAL_OTHER_ID, _meta(cand="d")))):
+        raw = _part(sid, meta=meta)
+        f = tmp_path / f"p{i}.json"
+        f.write_text(json.dumps(raw), encoding="utf-8")
+        files.append(str(f))
+    errs = []
+    rc = cli.main(["report", *files, "--out", str(tmp_path / "o"), "--stem", "r"], out=lambda m: None, err=errs.append)
+    assert rc == cli.RC_USAGE and errs and "合併" in errs[0]
+    assert not (tmp_path / "o").exists()

@@ -59,7 +59,8 @@ def scenario_timeout(scenario: str, params: dict[str, Any]) -> float:
 class WorkerRunner:
     def __init__(self, base_bin: str | Path, cand_bin: str | Path, params: dict[str, Any], bench_root: Path,
                  keep: bool = False) -> None:
-        self.bins = {"base": Path(base_bin), "cand": Path(cand_bin)}
+        # 一律絕對路徑：worker 與 daemon 會改變工作目錄（沙箱），相對路徑在雜湊核對通過後仍會失效
+        self.bins = {"base": Path(os.path.abspath(base_bin)), "cand": Path(os.path.abspath(cand_bin))}
         self.params = params
         self.bench_root = Path(bench_root)
         self.keep = keep

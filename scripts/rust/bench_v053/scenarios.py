@@ -184,12 +184,15 @@ def idle(ctx: Ctx) -> dict[str, float | None]:
     b = rig.snap(d.pid)
     ctx.note_procs()
     dl = rig.delta(a, b)
-    ctx.extras.update(threads=len(b["th"]), threads_gone=dl["threads_gone"], cpu_source_tick=dl["source_tick"],
-                      rss_kb=rig.status_kb(d.pid, "VmRSS"))
+    ctx.extras.update(threads=len(b["th"]), threads_gone=dl["threads_gone"], sched_ms=dl["sched_ms"],
+                      tick_ms=dl["tick_ms"], rss_kb=rig.status_kb(d.pid, "VmRSS"))
     cpu_id, wake_id = IDLE_IDS[name]
     out: dict[str, float | None] = {cpu_id: dl["cpu_ms"] * 60.0 / dl["secs"]}
     if wake_id:
-        out[wake_id] = dl["vol"] / dl["secs"]
+        out[wake_id] = rig.wake_rate(dl)
+        if out[wake_id] is None:
+            ctx.extras.setdefault("unreported", {})[wake_id] = (
+                f"窗內有 {dl['threads_gone']:.0f} 個執行緒結束，其自願切換數已丟失，喚醒數只是下限，不輸出")
     return out
 
 
@@ -354,7 +357,7 @@ def _rx_cpu_per_mb(ctx: Ctx, d: rig.DaemonProc, boards: rig.Boards, start: Calla
         time.sleep(0.05)
     rig.wait_wal_quiet(ctx.root)
     dl = rig.delta(a, rig.snap(d.pid))
-    ctx.extras.update(rx_secs=dl["secs"], rx_bytes=nbytes, cpu_source_tick=dl["source_tick"])
+    ctx.extras.update(rx_secs=dl["secs"], rx_bytes=nbytes, sched_ms=dl["sched_ms"], tick_ms=dl["tick_ms"])
     return dl["cpu_ms"] / (nbytes / 1e6)
 
 
