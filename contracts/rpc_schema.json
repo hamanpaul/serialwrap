@@ -316,7 +316,7 @@
         },
         "console_count": {
           "type": "integer",
-          "x-note": "bridge 存在時 len(bridge.list_consoles())，會 prune 失效 console（副作用）"
+          "x-note": "bridge 存在時 len(bridge.list_consoles())，會 prune 失效 console（副作用）；bridge 未建立時，Python 為保留的 console 數（沒有則 0）。Rust 開埠後（ATTACHING 起）就公開目前數量（BC-43）"
         },
         "last_state_change_at": {
           "type": [
@@ -412,7 +412,7 @@
             "null"
           ],
           "x-unit": "s",
-          "x-updated-by": "請求當下計算（now − 最後 TX 時間）；尚無 TX 時為 null"
+          "x-updated-by": "請求當下計算（now − 最後 TX 時間）；尚無 TX 時為 null。哪些送出算 TX 兩版不同：Rust 是每個結算的 TX 工作（含寫出 0 byte），Python 只在部分路徑更新（BC-43）"
         },
         "rx_bytes_last_10s": {
           "type": [

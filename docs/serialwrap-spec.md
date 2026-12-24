@@ -152,6 +152,27 @@ sequenceDiagram
 - `READY`
 - `RECOVERING`
 
+#### 5.1.1 活動欄位與「板子沒反應」的判斷
+
+`session.list`／`session.get_state` 的 session 物件帶下列活動欄位（`*_age_s` 是距今秒數、取到小數一位；從未發生為 `null`）：
+
+- `last_rx_at`／`last_rx_age_s`：最後一次從 UART 收到資料。
+- `last_tx_at`／`last_tx_age_s`：最後一次記到的 UART 送出（哪些送出會記，兩版不同，見下表）。
+- `idle_for_ms`：上述收、送兩者中較近的一次距今多久。
+- `last_probe_at`：最後一次連線收尾或 readiness 探測（兩版不同，見下表）。
+
+**判斷板子有沒有反應看 `last_rx_age_s`，不要看 `idle_for_ms`。** 送出會把 `idle_for_ms` 拉小：有人持續打字（或 daemon 在探測）時，就算板子完全沒回應，它仍然很小。閒置的板子本來就可能很久沒有輸出，所以 `last_rx_age_s` 大本身不代表故障；剛送過命令或按鍵之後 `last_rx_age_s` 仍持續增加，才值得懷疑，再以 `session self-test` 確認。`last_tx_age_s` 小也不保證真的有位元組上線。
+
+Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
+
+| 項目 | Rust 0.5.0 起 | Python 0.4.x |
+|---|---|---|
+| `last_tx_at`、`last_tx_age_s` | 寫入執行緒每結算一個 TX 工作就更新：登入探測、human 打字、逾時救援鍵、檔案傳輸都算；送出前被擋下、寫出 0 byte 也算 | 只有命令佇列執行的命令（含 reboot）、逾時救援、`interactive-open`／`interactive-send`、self-test 會更新（self-test 在送出前就記） |
+| `last_probe_at` | attach 收尾（含完全不送探測的情形：passthrough、只供 console 的 profile、boot quiet、帳密未解析）、登入與重探的結果、reboot 恢復到 `READY`、self-test | 只有 self-test |
+| `ATTACHING` 期間（首次接上與重新接上） | 開埠後即公開 `attached_real_path`、`vtty`／`console_count`（PTY console）或 `console_endpoint`（TCP console）、`rx_bytes_last_10s`、`rx_rate_bps` | 登入探測結束才公開；例外是熱插拔重新接上時沿用原 console，`vtty`／`console_count` 仍顯示 |
+
+兩版在 `ATTACHING` 期間 `session.console_attach` 都回 `SESSION_NOT_READY`，看到 `vtty` 不代表能接。
+
 ### 5.2 Console 模型
 
 - 每個已掛上 bridge 的 session 都至少有一個 primary console PTY
@@ -894,6 +915,8 @@ gate、`REMOTE_NOT_SUPPORTED`、`INVALID_ARGS`）且 exit code 非零時：
 | 6 | 其餘 `ok:true`（`recovered:true` 的 REPROBE／FORCE_CLEAR_REATTACH、`PROMPT_TIMEOUT_RECOVERED`、`PROMPT_TIMEOUT_FORCE_RECOVERED`） | 0 |
 
 endpoint 解析失敗與崩潰仍回 1。**attach 回 `ok:true` 的情形**：達 `READY`、`ATTACHING`（fresh attach 進行中／async accept）、`RELEASED`（裝置已 release／`released_by_id`，回 `released:true` + `recommended_action=device_attach`，需 `device attach` 重取）、`platform=passthrough`（不論 `ready_probe`，停 `ATTACHED` 即成功）。
+
+> **`command.submit` 入列前拒絕附 `session`（Rust 0.5.0 起，BC-44；Python 0.4.x 沒有）**：請求通過 RPC 層的輸入驗證、但在命令佇列入列前被拒時（`CMD_TOO_LONG`、`CMD_CONTAINS_NEWLINE`、`SESSION_QUEUE_FULL`，以及正常運作到不了的「佇列未註冊」`SESSION_NOT_READY`），Rust 回應另附 `session`（當下快照）；`error_code`、`hint`、CLI 結束碼與 Python 相同（`max_console_line_chars` 造成的 `CMD_TOO_LONG` 本身是 Rust-only，見 BC-10）。依 session 狀態與 quiet 閘門的拒絕，兩版本來就附 `session`。RPC 層驗證失敗（`INVALID_COMPLETION_REGEX`、`SOURCE_RESERVED`、`INVALID_EXPECT_REBOOT`、`EXPECT_REBOOT_MODE_UNSUPPORTED`、`INVALID_ARGS`、`SESSION_NOT_FOUND`）與停機交接凍結（`FLUSHED_BY_SHUTDOWN`，`reason=handoff_frozen`）兩版都不附。
 
 ## 12. `minicom_router.sh` 行為
 
