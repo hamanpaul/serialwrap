@@ -325,7 +325,7 @@ fn wp59_posix_rig(path: &str, status: HolderScanStatus) -> (ServiceRig, Arc<Atom
         allowlist: None,
         wait_ready: Vec::new(),
     };
-    (ServiceRig::build_with_serial_backend(spec, Some(serial)), calls)
+    (ServiceRig::build_with_native_serial_backend(spec, serial), calls)
 }
 
 fn wp59_configure_health_scan(rig: &ServiceRig) {

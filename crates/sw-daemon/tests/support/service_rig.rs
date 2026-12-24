@@ -1223,6 +1223,29 @@ impl ServiceRig {
         )
     }
 
+    /// 以真正的作業系統序列埠後端建構 rig（真 PTY）。reader 閒置時停在 OS 的 poll 裡，靜止判定看不出它在等待，
+    /// 所以整個 rig 期間不列入；要確認收到的資料時改等明確事件。
+    pub fn build_with_native_serial_backend(
+        spec: RigSpec,
+        serial_backend: Arc<dyn SerialBackend>,
+    ) -> ServiceRig {
+        let clock = FakeClock::new();
+        // 守衛隨時鐘存活：rig 沒有「不再使用真後端」的時點。
+        std::mem::forget(clock.settle_tracker().exclude("reader "));
+        Self::build_with_code_identity_and_observers_and_clock(
+            spec,
+            None,
+            None,
+            Some("/fake/bundle".to_string()),
+            Some(serial_backend),
+            LoadedState::default(),
+            None,
+            Vec::new(),
+            Some(clock),
+            RigPathStyle::Posix,
+        )
+    }
+
     /// 以原生 loopback TCP console、指定 FakeSerialBackend 與測試環境建構 rig。
     pub fn build_with_native_tcp_console_and_serial_backend(
         spec: RigSpec,
