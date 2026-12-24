@@ -281,6 +281,17 @@ serialwrap device attach --selector COM0
 - config.yaml 若殘留 WSL 的 unix `socket_path`，CLI 會自動改連 tcp 並在
   stderr 提示（唯讀不改寫；daemon start 會把正確 endpoint 寫回 config）。
 
+### 怎麼判斷板子沒反應（BC-43）
+
+- 看 `session list` 的 `last_rx_age_s`（距最後一次收到 UART 資料的秒數），**不要看 `idle_for_ms`**：
+  `idle_for_ms` 取收、送兩者中較近的一次，有人持續打字（或 daemon 在探測）時，就算板子完全沒回應，它仍然很小。
+- 閒置的板子本來就可能很久沒有輸出，`last_rx_age_s` 大不代表故障。剛送過命令或按鍵之後
+  `last_rx_age_s` 仍是 `null`（從沒收過資料）或持續增加，才值得懷疑，再跑 `serialwrap session self-test --selector COM0` 確認。
+- `last_tx_age_s` 小不代表真的有位元組送到線上；`last_probe_at` 有值也不代表送過探測。
+- Rust 0.5.0 起（與 Python 0.4.x 不同）：`last_tx_at`／`last_tx_age_s` 在任何送出都更新（含登入探測、
+  human 打字、救援鍵，寫出 0 byte 也算）。`ATTACHING` 期間就看得到 `console_endpoint`、`attached_real_path`、
+  `rx_*`，但 `session console-attach` 仍回 `SESSION_NOT_READY`。
+
 ## 13. 錯誤碼與 last_error 處置目錄（自動產生；勿手改）
 
 本節由 `python3 -m tools.contracts skill-section` 依 `contracts/error_codes.yaml` 與 `contracts/session_last_errors.yaml` 產生；`error_code` 與 session `last_error` 是兩個不同命名空間。修改請改 `contracts/` 後重新產生。

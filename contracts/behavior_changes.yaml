@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 68
+revision: 69
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -1018,6 +1018,58 @@ changes:
     case_ids: ["bc42-reply-in-window-at-deadline-passes", "bc42-no-reply-times-out"]
     compatibility_impact: "Rust 0.5.3 起，session.self_test 的兩段等待（execution marker 行、marker 之後的 prompt）在等待途中期限到時，先以當下 RX 視窗內容再判一次，沒有命中才回報逾時。0.5.2 每一輪先查期限再看視窗：回應已在期限前進入視窗、判斷執行緒還沒看到就到期時判為逾時（probe_ok=false、execution_marker=false），與實際回應不符（issue 358 第 2 支暴露）。開始時期限已過者（timeout_s 為 0 或負值）照舊立即逾時、不補判；shutdown 取消仍優先；真的沒有回應照舊逾時。範圍只限 self-test，recover 救援鍵的 prompt 等待、登入流程與命令完成判定不變。RPC schema、錯誤碼全集、WAL 契約不變。Python 0.4.x 不變。"
     approval_conditions: "只修改 Rust sw-core 的 RxShared（新增 self-test 專用的補判等待）與 op_runner 的 self-test probe；Python 基線與 golden 不變（OD-111）。情況由 crates/sw-core/tests/self_test_deadline_recheck.rs 鎖定；既有以期限已過之 RX 判逾時的測試（shutdown_wait_times_out_before_matching_expired_buffered_rx、shutdown_wait_match_reports_timeout_and_cancellation、self_test_negative_timeout_ignores_immediate_nonce_reply）維持原判定。"
+    related_decisions: ["OD-111"]
+  - id: "BC-43"
+    kind: "BC"
+    title: "session 活動欄位更新點較多，ATTACHING 期間提早公開連線欄位"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-22"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 67
+    spec_refs: ["OD-111", "rulings/s3.md", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P5"]
+    case_ids: ["bc43-last-tx-every-settled-job", "bc43-last-probe-at-updates", "bc43-attaching-published-fields", "bc43-attaching-console-attach-refused"]
+    compatibility_impact: "Rust 0.5.0 起（Stage 3 N-01 比對發現；擁有者 2026-12-22 裁決登記為行為變更，產品行為不改），session.list／session.get_state 的 session 物件與 Python 0.4.x 有下列差異。(1) last_tx_at、last_tx_age_s：Rust 的寫入執行緒每結算一個 TX 工作就更新，含登入探測、human 打字、逾時救援鍵；工作在送出前被擋下、寫出 0 byte 時也更新，因此有值不代表有位元組上線。Python 只在命令佇列執行的命令（含 reboot）、逾時救援、interactive_open／interactive_send、self-test 更新（self-test 在送出前就記），其他送出不更新，欄位保留舊值或 null。(2) last_probe_at：Rust 在 attach 收尾（含完全不送探測的 passthrough、只供 console 的 profile、boot quiet、帳密未解析）、登入與重探的結果、reboot 恢復到 READY、self-test 實際送出探測時更新，因此有值不代表送過探測；Python 只在 self-test 實際送出探測時更新。(3) idle_for_ms 取最近一次 RX 與 TX 的較晚者，Rust 更新 TX 的路徑較多，human 持續打字時此值會偏低；判斷 target 有沒有回應要看 last_rx_age_s。(4) 裝置首次接上或重新接上時，Rust 開埠後、session 仍為 ATTACHING 就公開 attached_real_path、console_endpoint（TCP console 後端）、rx_bytes_last_10s、rx_rate_bps；Python 等登入探測結束才公開。vtty、console_count（PTY console 後端）只在首次接上或 device release 之後有差異：Rust 開埠後就公開新的 primary console，Python 在登入探測結束前是 vtty null、console_count 0。熱插拔拔除時兩版都保留原有 console，重新接上時這兩欄在開埠前就是保留值，不屬差異。兩版在 ATTACHING 期間 session.console_attach 都回 SESSION_NOT_READY，看到 vtty 不代表能接。欄位集合與型別、RPC 錯誤碼全集、WAL 契約不變。"
+    approval_conditions: "只新增測試與登記，產品碼不改。由 crates/sw-core/tests/bc43_session_activity.rs 鎖定：login_probe_tx_updates_last_tx、human_typing_updates_last_tx_and_lowers_idle_but_not_rx_age、rescue_key_tx_updates_last_tx、tx_refused_by_fence_with_zero_bytes_still_updates_last_tx、passthrough_attach_sets_last_probe_at_without_any_tx、manual_reprobe_result_updates_last_probe_at、manual_reprobe_ready_result_updates_last_probe_at、manual_reprobe_failed_result_updates_last_probe_at、auto_reprobe_result_updates_last_probe_at、reboot_recovery_ready_updates_last_probe_at、attaching_publishes_pty_connection_fields_once_port_is_open、attaching_publishes_tcp_console_endpoint_once_port_is_open、hot_replug_keeps_console_fields_and_publishes_path_and_rx_once_port_is_open、device_attach_after_release_publishes_connection_fields_once_port_is_open、zero_probe_attach_paths_still_set_last_probe_at、self_test_probe_updates_last_probe_at、console_attach_is_still_refused_while_attaching。"
+    related_decisions: ["OD-111"]
+  - id: "BC-44"
+    kind: "BC"
+    title: "command.submit 入列前拒絕的回應另附 session"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-22"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.1"
+    approved_at_revision: 67
+    spec_refs: ["OD-111", "rulings/s3.md", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P5"]
+    case_ids: ["bc44-admission-reject-adds-session", "bc44-frozen-and-rpc-reject-no-session", "bc44-state-reject-session-both-sides", "bc44-cli-exit-unchanged"]
+    compatibility_impact: "Rust 0.5.0 起（Stage 3 N-01 比對發現；擁有者 2026-12-22 裁決保留並登記，產品行為不改），command.submit 通過 RPC 層的輸入驗證、但在命令登錄表入列前被拒時，回應另附 session（與 session.list 單一項目同形的當下快照）：CMD_TOO_LONG（16 KB 硬上限，以及 BC-10 的 profile max_console_line_chars）、CMD_CONTAINS_NEWLINE、SESSION_QUEUE_FULL（另有 session_id、pending、limit）、session 佇列未註冊時帶 session_id 的 SESSION_NOT_READY（正常運作到不了）。Python 0.4.x 的 CommandArbiter.submit 回應不附 session。除 session 外的欄位、error_code、hint 與 CLI 結束碼（2）相同；唯一例外是 max_console_line_chars 的拒絕本身為 Rust-only（BC-10），Python 不拒絕。下列拒絕兩版本來就附 session，不屬本項差異：SESSION_RECOVERING、FLASHING_BUSY、PROFILE_NOT_COMMAND_CAPABLE、依 session 狀態的 SESSION_NOT_READY（含 passthrough）、AUTOBOOT_QUIET、READY_UNCONFIRMED。下列拒絕兩版都不附 session：INVALID_COMPLETION_REGEX、SOURCE_RESERVED、INVALID_EXPECT_REBOOT、EXPECT_REBOOT_MODE_UNSUPPORTED、INVALID_ARGS、SESSION_NOT_FOUND，以及停機交接凍結的 FLUSHED_BY_SHUTDOWN（reason=handoff_frozen）。"
+    approval_conditions: "只新增測試與登記，產品碼不改。由 crates/sw-daemon/tests/bc44_submit_reject_session.rs（經正式 command.submit RPC：四條多附 session 的拒絕，以及停機凍結與 RPC 層拒絕不附）、crates/sw-core/tests/bc44_submit_reject_session.rs（兩版皆附 session 的狀態與 quiet 閘門拒絕、佇列未註冊分支）與 crates/sw-cli/tests/pending_exit.rs 的 cmd_submit_rejection_with_session_keeps_exit_code_and_hint 鎖定。"
     related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
