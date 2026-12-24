@@ -280,14 +280,27 @@ if (-not $PrebuiltBinDir) {
     $stampFile = Join-Path $SourceRoot 'crates\sw-cli\src\embedded_code_fingerprint.bin'
     $placeholder = 'SWFP1:000000000000'
     $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $SourceRoot 'target' }
+    # 相對路徑相對工作樹解讀（cargo 的工作目錄就是工作樹）；去掉結尾的分隔符號，核對與 remap 才不因寫法不同而漏接。
+    if (-not [System.IO.Path]::IsPathRooted($targetRoot)) { $targetRoot = Join-Path $SourceRoot $targetRoot }
+    $targetRoot = $targetRoot.TrimEnd('\', '/')
     try {
         Push-Location $SourceRoot
         try {
             $env:SW_BUNDLE_VERSION = $Version
+            # v053 R8：除錯資訊（DW_AT_comp_dir、行號表）會寫入絕對路徑，不同目錄建出的位元組就不同（V053-16bb798-1）。
+            # 每個 cargo build 都把工作樹換成 /workspace、target 目錄換成 /target。
+            # - 設定鍵是 target.<host>.rustflags（不是 build.rustflags，後者的優先序較低）；值用 TOML 的單引號字串，Windows 路徑的反斜線才不被當成跳脫字元。
+            # - 工作樹在前、target 目錄在後：target 目錄在工作樹之內時，rustc 取最後符合的那條。
+            # - 路徑含單引號時無法放進 TOML 單引號字串，直接停止，不默默略過 remap。
+            $hostLine = Invoke-Native rustc @('-vV') 'rustc -vV' | Where-Object { $_ -match '^host:' } | Select-Object -First 1
+            $hostTriple = ([string]$hostLine -replace '^host:\s*', '').Trim()
+            if (-not $hostTriple) { Fail 'rustc -vV 沒有 host 行，無法決定 remap 設定的 target 鍵' }
+            if ($SourceRoot.Contains("'") -or $targetRoot.Contains("'")) { Fail "路徑含單引號，無法放進 remap 設定（--remap-path-prefix）：$SourceRoot；$targetRoot" }
+            $remapConfig = @('--config', "target.${hostTriple}.rustflags=['--remap-path-prefix=${SourceRoot}=/workspace','--remap-path-prefix=${targetRoot}=/target']")
             # 不帶 --features test-fakes；與 rust.yml 相同 gnu host toolchain（由 RUSTUP_TOOLCHAIN 指定）。
             # v053 R3：daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
             # 合併建置會讓 CLI 跟著帶上 lazy DFA。引擎標記在放進 bundle 之前由 check_regex_engine.py 核對。
-            & cargo build --release --locked -p sw-daemon
+            & cargo build --release --locked @remapConfig -p sw-daemon
             if ($LASTEXITCODE -ne 0) { Fail "Rust daemon cargo build 失敗 (exit $LASTEXITCODE)" }
             $builtDir = Join-Path $targetRoot 'release'
             if ($Stage -eq 2) {
@@ -299,7 +312,7 @@ if (-not $PrebuiltBinDir) {
             [System.IO.File]::WriteAllText($stampFile, "SWFP1:$fingerprint", [System.Text.UTF8Encoding]::new($false))
             $releasePackages = @('-p', 'sw-cli')
             if ($Com0comZip) { $releasePackages += @('-p', 'sw-com0com-helper') }
-            & cargo build --release --locked @releasePackages
+            & cargo build --release --locked @remapConfig @releasePackages
             if ($LASTEXITCODE -ne 0) { Fail "cargo build 失敗 (exit $LASTEXITCODE)" }
         } finally {
             Pop-Location
@@ -348,6 +361,8 @@ if ($targetRoot) { $forbidPaths += @($targetRoot, ($targetRoot -replace '\\', '/
 $linkArgs = @('-I', '-B', (Join-Path $ScriptRoot 'check_link_profile.py'), '--platform', 'windows')
 foreach ($path in $forbidPaths) { $linkArgs += @('--forbid-path', $path) }
 $linkArgs += @('--binary', (Join-Path $SymbolStage 'serialwrap.exe'), '--binary', (Join-Path $SymbolStage 'serialwrapd.exe'))
+# 路徑只會留在分離的除錯符號檔（DW_AT_comp_dir、行號表）：.debug 也要核對，否則不可重現的建置會過關。
+$linkArgs += @('--debug-file', (Join-Path $SymbolStage 'serialwrap.exe.debug'), '--debug-file', (Join-Path $SymbolStage 'serialwrapd.exe.debug'))
 Invoke-Native $HostPython $linkArgs '連結設定核對' | Out-Host
 
 foreach ($name in 'serialwrap.exe', 'serialwrapd.exe') {

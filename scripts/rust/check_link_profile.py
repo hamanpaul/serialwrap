@@ -12,7 +12,12 @@
    panic_abort，不會引用它。`_Unwind_Resume` 不能當證據：預先編好的標準函式庫自帶 landing pad，abort 的建置也會引用它，實測兩種建置都有）。
    op lane 靠 unwind 攔 panic，這一道抓得到有人在剖面以外的地方（`RUSTFLAGS`、`--config`）改成 abort。
 4. **建置路徑不外洩**（兩個平台）：`--forbid-path` 指定的路徑（工作樹、target 目錄）不得出現在執行檔裡，
-   否則同一 commit 在不同目錄建出的位元組會不同（R8）。registry 相依的原始碼路徑含 `CARGO_HOME`，不在此列（見 docs/rust-link-size.md）。
+   也不得出現在分離的除錯符號檔（`--debug-file`）裡，否則同一 commit 在不同目錄建出的位元組會不同（R8）。
+   剝除後的執行檔不含這些路徑，路徑留在 `.debug` 的 `DW_AT_comp_dir` 與行號表；`.debug` 的 build-id 與 CRC32 又經
+   `.gnu_debuglink` 影響剝除後的執行檔與內嵌的指紋，所以只掃執行檔會讓不可重現的建置過關（V053-16bb798-1）。
+   Linux 的 `.debug` 以 `objcopy --compress-debug-sections=zlib` 壓縮，路徑只在解壓之後才找得到，這裡先以
+   `objcopy --decompress-debug-sections` 解到暫存目錄再掃；Windows 的 `.debug` 不壓縮，直接掃。
+   registry 相依的原始碼路徑含 `CARGO_HOME`，不在此列（見 docs/rust-link-size.md）。
 
 Windows 沒有 ELF 的版本需求與 RELR，只做第 4 項。
 """
@@ -20,10 +25,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
 DEFAULT_BASELINE = pathlib.Path(__file__).resolve().with_name("link_baseline_052.json")
 # 非數字版本的標記 → 它出現時，基準的 GLIBC 至少要有的版本。
@@ -88,6 +95,28 @@ def leaked_paths(data: bytes, roots: list[str]) -> list[str]:
     return leaked
 
 
+def _debug_bytes(debug: pathlib.Path, platform: str) -> bytes:
+    """分離的除錯符號檔的內容；Linux 的 `.debug` 是 zlib 壓縮過的，先解壓（路徑只在解壓之後才找得到）。"""
+    if platform != "linux":
+        return debug.read_bytes()
+    objcopy = os.environ.get("OBJCOPY") or "objcopy"
+    with tempfile.TemporaryDirectory(prefix="sw-debug-") as tmp:
+        out = pathlib.Path(tmp) / "decompressed"
+        try:
+            subprocess.run([objcopy, "--decompress-debug-sections", str(debug), str(out)],
+                           check=True, capture_output=True, text=True, timeout=300)
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"{objcopy} --decompress-debug-sections {debug.name} 失敗：{error.stderr.strip()}") from error
+        except (OSError, subprocess.SubprocessError) as error:
+            raise RuntimeError(f"{objcopy} --decompress-debug-sections {debug.name} 失敗：{error}") from error
+        return out.read_bytes()
+
+
+def check_debug_file(debug: pathlib.Path, platform: str, forbid: list[str]) -> list[str]:
+    return [f"{debug.name}: 除錯符號檔內含建置路徑 {path}，須以 --remap-path-prefix 換掉，否則不同目錄建出的位元組會不同（R8）"
+            for path in leaked_paths(_debug_bytes(debug, platform), forbid)]
+
+
 def _readelf(args: list[str], binary: pathlib.Path) -> str:
     try:
         done = subprocess.run(["readelf", "-W", *args, str(binary)], check=True, capture_output=True, text=True, timeout=120)
@@ -116,11 +145,14 @@ def check_binary(binary: pathlib.Path, platform: str, baseline: dict, forbid: li
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--binary", action="append", required=True, type=pathlib.Path)
+    parser.add_argument("--binary", action="append", default=[], type=pathlib.Path, help="放進安裝包的（剝除後）執行檔（可重複）")
+    parser.add_argument("--debug-file", action="append", default=[], type=pathlib.Path, help="分離的除錯符號檔（可重複）；只核對建置路徑不外洩")
     parser.add_argument("--platform", choices=("linux", "windows"), required=True)
     parser.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_BASELINE)
     parser.add_argument("--forbid-path", action="append", default=[], help="不得出現在執行檔內的路徑（可重複）")
     args = parser.parse_args(argv)
+    if not args.binary and not args.debug_file:
+        parser.error("至少要有一個 --binary 或 --debug-file")
     baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     problems: list[str] = []
     try:
@@ -129,6 +161,11 @@ def main(argv: list[str] | None = None) -> int:
                 problems.append(f"找不到 {binary}")
                 continue
             problems += check_binary(binary, args.platform, baseline, args.forbid_path)
+        for debug in args.debug_file:
+            if not debug.is_file():
+                problems.append(f"找不到 {debug}")
+                continue
+            problems += check_debug_file(debug, args.platform, args.forbid_path)
     except RuntimeError as error:
         print(f"check_link_profile: {error}", file=sys.stderr)
         return 2
@@ -136,7 +173,8 @@ def main(argv: list[str] | None = None) -> int:
         for problem in problems:
             print(f"check_link_profile: {problem}", file=sys.stderr)
         return 1
-    print(f"check_link_profile: OK（{args.platform}：{', '.join(b.name for b in args.binary)}）")
+    checked = [b.name for b in args.binary] + [d.name for d in args.debug_file]
+    print(f"check_link_profile: OK（{args.platform}：{', '.join(checked)}）")
     return 0
 
 

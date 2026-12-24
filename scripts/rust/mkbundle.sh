@@ -296,6 +296,43 @@ if [[ "$BUILD_ROOT" != /* ]]; then
   BUILD_ROOT="$REPO_ROOT/$BUILD_ROOT"
 fi
 
+# v053 R8：除錯資訊（DW_AT_comp_dir、行號表）會寫入絕對路徑，不同目錄建出的位元組就不同（V053-16bb798-1）。
+# 正式候選把工作樹換成 /workspace、target 目錄換成 /target，兩支執行檔的每次 cargo 呼叫都帶同一組設定。
+# - 用 `--config` 設 `target.<host>.rustflags`：與 .cargo/config.toml 的 ICF／RELR 同一個鍵，來源不同的陣列會合併；
+#   `build.rustflags` 的優先序低於 `target.<triple>.rustflags`，會被後者蓋掉而等於沒加。
+# - 工作樹在前、target 目錄在後：target 目錄在工作樹之內時（預設的 target/），rustc 取最後符合的那條，較窄的才不被工作樹吃掉。
+# - 邏輯路徑與實體路徑（符號連結解開後）都放：cargo 的工作目錄是實體路徑，呼叫端傳進來的可能是邏輯路徑；相同的只放一次。
+# - 路徑含雙引號、反斜線或換行時無法安全放進 TOML 字串，直接停止，不默默略過 remap。
+# 同一組路徑也交給 check_link_profile.py 當 --forbid-path，核對剝除後的執行檔與分離的 .debug 都不含它們。
+REMAP_FORBID=()
+if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  remap_entries=()
+  add_remap() { # <來源路徑> <代換字串>
+    local from="$1" to="$2" entry
+    case "$from" in
+      *\"*|*\\*|*$'\n'*)
+        echo "mkbundle.sh: 路徑含雙引號、反斜線或換行，無法放進 remap 設定（--remap-path-prefix）：$from" >&2
+        exit 2
+        ;;
+    esac
+    for entry in "${remap_entries[@]+"${remap_entries[@]}"}"; do
+      [[ "$entry" == "$from=$to" ]] && return 0
+    done
+    remap_entries+=("$from=$to")
+    REMAP_FORBID+=(--forbid-path "$from")
+  }
+  add_remap "$REPO_ROOT" /workspace
+  add_remap "$(cd "$REPO_ROOT" && pwd -P)" /workspace
+  add_remap "$BUILD_ROOT" /target
+  add_remap "$(realpath -m -- "$BUILD_ROOT")" /target
+  remap_toml=""
+  for entry in "${remap_entries[@]}"; do
+    remap_toml+="${remap_toml:+,}\"--remap-path-prefix=${entry}\""
+  done
+  DAEMON_BUILD_ARGS+=(--config "target.${TARGET}.rustflags=[${remap_toml}]")
+  CLI_BUILD_ARGS+=(--config "target.${TARGET}.rustflags=[${remap_toml}]")
+fi
+
 # Stage 1 編譯期嵌入 Python daemon 的程式碼指紋（#241）；Stage 2／3 先建 Rust daemon，
 # 再嵌入其執行檔 SHA-256 前 12 位。兩者都在 cargo 期間改寫占位檔，結束或失敗都還原。
 STAMP_FILE="$REPO_ROOT/crates/sw-cli/src/embedded_code_fingerprint.bin"
@@ -421,8 +458,10 @@ if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   # 引擎標記與引擎程式碼在剝除符號後仍須成立：核對的是實際放進安裝包的檔案。
   python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
   # 連結設定核對（v053 R7／R8）：符號版本不高於 0.5.2、RELR 已啟用、panic 仍是 unwind、建置路徑沒有外洩；核對放進安裝包的（剝除後）檔案。
+  # 除錯符號檔（<名稱>.debug，zlib 壓縮）也要核對：路徑只會留在那裡（DW_AT_comp_dir、行號表）。
   python3 -I -B "$REPO_ROOT/scripts/rust/check_link_profile.py" --platform linux \
-    --forbid-path "$REPO_ROOT" --forbid-path "$BUILD_ROOT" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+    "${REMAP_FORBID[@]}" --binary "$BIN_SRC" --binary "$DAEMON_SRC" \
+    --debug-file "$SYMBOL_STAGE/$CLI_NAME.debug" --debug-file "$SYMBOL_STAGE/$DAEMON_NAME.debug"
 fi
 if [[ -n "$EARLY_FP" ]]; then
   # 複製到沒有 manifest 的目錄再問 --version，確認指紋在執行檔裡，而不是靠旁邊的 manifest。
