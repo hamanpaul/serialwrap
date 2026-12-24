@@ -410,7 +410,7 @@ rust_records:
   invalid_value: "退回 WARNING，並記一筆 log_level_invalid（不轉述原值）"
   level_scope: "等級只決定本段 records 是否寫出；既有 stderr 訊息（legacy_lines）不受等級過濾"
   runtime_switch: false
-  cli: "serialwrap -v／-vv 只提高 CLI trace；`serialwrap -v daemon start`（-vv）在 on-demand 啟動時以 SERIALWRAP_LOG_LEVEL=info（debug）傳給 daemon；systemd 模式由 unit 環境設定"
+  cli: "serialwrap -v／-vv 只提高 CLI trace；`serialwrap -v daemon start`（-vv）在 on-demand 啟動時以 SERIALWRAP_LOG_LEVEL=info（debug）傳給 daemon；其他命令觸發的 on-demand 自動啟動與 daemon restart 不傳等級；systemd 模式由 unit 環境設定"
   stderr_line: "<LEVEL> <id>[ <key>=<value> ...]"
   values: "路徑、by-id 等字串以雙引號包住並跳脫控制字元（上限 256 字元）；method、錯誤碼只保留 [A-Za-z0-9_.:/-]（上限 64 字元），空值為 -"
   file:
@@ -423,7 +423,7 @@ rust_records:
     failure: "開檔、收緊權限、輪替或寫入失敗不影響服務與呼叫端；stderr 只提示一次（serialwrapd: 無法寫入記錄檔 <path>：<原因>…），5 秒後再試"
     concurrency: "每筆記錄一次寫入、互斥保護，多執行緒同時寫不交錯"
     installed_after: "執行期目錄建立之後（ensure_runtime_dirs）；之前的參數、allowlist 與目錄錯誤只寫 stderr"
-  legacy_lines: "既有 stderr 訊息（上方 messages 的 Rust 對應、traceback、panic 等）stderr 逐位元組不變；記錄檔另存一份（WARNING 或 ERROR）"
+  legacy_lines: "既有 stderr 訊息（上方 messages 的 Rust 對應、traceback、panic 等）stderr 逐位元組不變；記錄檔另存一份（WARNING 或 ERROR）；panic 與 device watcher tick 例外的訊息本文不寫入記錄檔，只留執行緒、位置或事件名稱"
   destinations:
     - launch: "systemd-user／systemd-system unit"
       stderr: "journal（unit 未覆寫 StandardError）；記錄檔照寫"

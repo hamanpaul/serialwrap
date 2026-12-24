@@ -59,10 +59,14 @@ impl DeviceWatcher {
                     match result {
                         Ok(true) => {}
                         Ok(false) => break,
-                        Err(error) => crate::diag::warn_line(&format!(
-                            "WARNING device watcher tick 例外，略過本輪：{}",
-                            panic_message(error.as_ref())
-                        )),
+                        // issue 171（L6）：panic 本文只寫 stderr，記錄檔不轉述。
+                        Err(error) => crate::diag::warn_line_with_file_text(
+                            &format!(
+                                "WARNING device watcher tick 例外，略過本輪：{}",
+                                panic_message(error.as_ref())
+                            ),
+                            "WARNING device watcher tick 例外，略過本輪",
+                        ),
                     }
 
                     let poll_ns = poll.as_nanos().min(u64::MAX as u128) as u64;

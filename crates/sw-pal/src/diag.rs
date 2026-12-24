@@ -18,9 +18,9 @@ pub fn warn_line(line: &str) {
 
 /// 同 [`warn_line`]，但記錄檔只寫 `file_line`（例如 panic 本文可能轉述任意資料，記錄檔只留位置，L6）。
 /// 未設定出口時只寫 stderr 的 `line`。
-pub fn warn_line_with_file_text(line: &str, _file_line: &str) {
+pub fn warn_line_with_file_text(line: &str, file_line: &str) {
     match LINE_SINK.get() {
-        Some(sink) => sink(line, line),
+        Some(sink) => sink(line, file_line),
         None => eprintln!("{line}"),
     }
 }
