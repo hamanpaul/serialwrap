@@ -120,5 +120,5 @@
   "feature/v053-allocator": "23af107",
   "fix/v053-pywait": "d63f04a",
   "fix/v053-single-handle": "14c36d3",
-  "feature/v053-size-2": "14473df"
+  "feature/v053-size-2": "16bb798"
 }
