@@ -1175,6 +1175,42 @@ impl Drop for Pause {
     }
 }
 
+/// 已掛上過一次、裝置已拔除的 fallback session：下一次插回走 W6 再偵測。
+fn detached_fallback() -> ManagerRig {
+    let m = ManagerRig::templates_only();
+    m.add_device_at(RIG_BY_ID, RIG_OLD);
+    m.mgr.update_devices(&m.snapshot());
+    assert_eq!(m.wait_profile_source("COM0"), "fallback");
+    m.wait_state("COM0", "ATTACHED");
+    m.mgr.update_devices(&[]);
+    m.wait_state("COM0", "DETACHED");
+    m
+}
+
+/// 一次性暫停點：測試鉤子、已抵達的通知、放行端（放行端隨測試失敗一起釋放，鉤子不會留住）。
+fn gate() -> (
+    Box<dyn FnOnce() + Send>,
+    Receiver<()>,
+    crossbeam_channel::Sender<()>,
+) {
+    let (enter_tx, enter_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);
+    let hook = Box::new(move || {
+        let _ = enter_tx.send(());
+        let _ = resume_rx.recv();
+    });
+    (hook, enter_rx, resume_tx)
+}
+
+/// 測試失敗（unwind）時放行停在關閉點的假裝置。
+struct ReleaseClose(sw_pal::fakes::serial::FakeDevice);
+
+impl Drop for ReleaseClose {
+    fn drop(&mut self) {
+        self.0.release_pause();
+    }
+}
+
 type AttachThread = std::thread::JoinHandle<Result<PyDict, sw_proto::pycompat::PyErr>>;
 
 struct RigWorld {
@@ -1317,13 +1353,7 @@ impl RigWorld {
                 (m, pause)
             }
             RigSource::External => {
-                let m = ManagerRig::templates_only();
-                m.add_device_at(RIG_BY_ID, RIG_OLD);
-                m.mgr.update_devices(&m.snapshot());
-                assert_eq!(m.wait_profile_source("COM0"), "fallback");
-                m.wait_state("COM0", "ATTACHED");
-                m.mgr.update_devices(&[]);
-                m.wait_state("COM0", "DETACHED");
+                let m = detached_fallback();
                 base = m.events().len();
                 let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
                     m.mgr.update_devices(&m.snapshot());
@@ -1529,6 +1559,146 @@ fn v053_single_handle_manager_matrix() {
                     assert_eq!(after, opens + 1, "{label}：重插只開一次 {path}");
                 }
             });
+        }
+    }
+    table.finish();
+}
+
+/// 插回時起的再偵測作業還在收尾，舊的開埠才結算：actor 結算後要求的重新 attach 撞上這個收尾中的作業，不得遺失（O3）。
+#[test]
+fn v053_single_handle_replug_during_worker_finish() {
+    let mut table = Table::new("finish");
+    for declined in [true, false] {
+        let label = if declined {
+            "舊 handle 排空中，再偵測被 actor 拒絕"
+        } else {
+            "舊開埠已關閉、終態未到 actor，插回只通知 actor"
+        };
+        table.cell(label.into(), || {
+            let m = detached_fallback();
+            let device = m.device(RIG_OLD);
+            let base = m.events().len();
+            let online = m.snapshot();
+            let w = RigWorld {
+                source: RigSource::External,
+                pause: Pause {
+                    serial: m.serial.clone(),
+                    gate: None,
+                    resume: None,
+                },
+                m,
+                by_id: RIG_BY_ID.into(),
+                path: RIG_OLD.into(),
+                base,
+                attach: None,
+            };
+            let mgr = &w.m.mgr;
+            let sid = mgr.resolve("COM0").expect("COM0");
+            // 正式開埠停在已取得 handle 之後；再偵測作業本身已收尾。
+            let (opening, opened, resume_open) = gate();
+            if declined {
+                mgr.set_open_job_post_commit_hook_for_test(&sid, opening);
+            } else {
+                mgr.set_open_bridge_post_take_hook_for_test(opening);
+            }
+            mgr.update_devices(&online);
+            opened.recv_timeout(RPC).expect("開埠停在取得 handle 之後");
+            wait_until("再偵測作業收尾", || {
+                !mgr.has_inflight_attach_for_test(RIG_BY_ID)
+            });
+            mgr.update_devices(&[]);
+            // 舊 handle 停在關閉中（排空回條未到），或已關閉、終態尚未通知 actor。
+            let (notify, closed, resume_notify) = gate();
+            let _release_close = ReleaseClose(device.clone());
+            if declined {
+                device.pause_next_close();
+            } else {
+                mgr.set_custody_close_pre_notify_hook_for_test(RIG_BY_ID, notify);
+            }
+            resume_open.send(()).expect("放行開埠");
+            if declined {
+                assert!(device.wait_paused(RPC), "舊 handle 停在關閉中");
+                w.m.wait_state("COM0", "DETACHED");
+            } else {
+                closed.recv_timeout(RPC).expect("舊 handle 已關閉");
+            }
+            // 插回：新的再偵測作業停在收尾、尚未移出在途表。
+            let (finish, finishing, resume_finish) = gate();
+            mgr.set_finish_attach_op_pre_lock_hook_for_test(RIG_BY_ID, finish);
+            mgr.update_devices(&online);
+            finishing.recv_timeout(RPC).expect("插回的作業停在收尾");
+            // 舊開埠結算：等 actor 執行下一個效果（重新 attach）之後才放行收尾。
+            let (seen_tx, seen_rx) = crossbeam_channel::bounded(1);
+            mgr.set_executor_unwind_hook_for_test(
+                &sid,
+                Box::new(move || {
+                    let _ = seen_tx.send(());
+                }),
+            );
+            if declined {
+                device.release_pause();
+            } else {
+                resume_notify.send(()).expect("放行終態通知");
+            }
+            seen_rx.recv_timeout(RPC).expect("actor 要求重新 attach");
+            w.barrier();
+            resume_finish.send(()).expect("放行收尾");
+            w.wait_final(label, "ATTACHED", "None", 1);
+        });
+    }
+    table.finish();
+}
+
+/// 拔除又插回後，release／shutdown 先於在途開埠的結算到達：停止為準，結算後不得再接回。
+#[test]
+fn v053_single_handle_replug_yields_to_stop() {
+    let mut table = Table::new("stop");
+    for source in [RigSource::Hotplug, RigSource::External] {
+        for window in [Window::Opening, Window::PreTake] {
+            for shutdown in [false, true] {
+                let label = format!("{source:?} × {window:?} × shutdown={shutdown}");
+                table.cell(label.clone(), || {
+                    let mut w = RigWorld::new(source, window);
+                    let online = w.m.snapshot();
+                    w.m.mgr.update_devices(&[]);
+                    w.m.mgr.update_devices(&online);
+                    w.barrier();
+                    let attempts = w.m.serial.open_attempts(RIG_OLD);
+                    if shutdown {
+                        let deadline = std::time::Instant::now() + RPC;
+                        let drain = w.m.mgr.shutdown_phase1(deadline);
+                        w.pause.resume();
+                        let drained = w.m.mgr.shutdown_phase2(drain);
+                        assert!(
+                            drained.iter().all(|(_, drained)| *drained),
+                            "{label}：期限內排空：{drained:?}"
+                        );
+                        wait_until("在途作業結束、handle 全部關閉", || {
+                            w.handles().1 == 0 && !w.m.mgr.has_inflight_attach_for_test(RIG_BY_ID)
+                        });
+                        assert!(w.handles().0 <= 1, "{label}：{:?}", w.m.events());
+                    } else {
+                        let mgr = w.m.mgr.clone();
+                        let sid = mgr.resolve("COM0").expect("COM0");
+                        let reply = std::thread::spawn(move || mgr.route(&sid, release(), RPC));
+                        wait_until("release 已由 actor 受理", || {
+                            matches!(w.state().as_str(), "RECOVERING" | "RELEASED")
+                        });
+                        w.pause.resume();
+                        let reply = reply.join().expect("release 執行緒").expect("release");
+                        assert_eq!(reply.get("ok"), Some(&PyValue::Bool(true)), "{reply:?}");
+                        w.wait_final(&label, "RELEASED", "RELEASED", 0);
+                    }
+                    // 一般開埠停在登記之前者，放行後仍會開一次再關閉；W6 作業見取消即不開。
+                    let pending =
+                        usize::from(window == Window::PreTake && source == RigSource::Hotplug);
+                    assert!(
+                        w.m.serial.open_attempts(RIG_OLD) <= attempts + pending,
+                        "{label}：停止後不得再接回：{:?}",
+                        w.m.events()
+                    );
+                });
+            }
         }
     }
     table.finish();
