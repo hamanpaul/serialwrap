@@ -109,6 +109,7 @@ RUNTIME_DEPENDENCIES = (
     "scripts/rust/bundle_python_runtime.py",
     "scripts/rust/third_party_licenses.py",
     "scripts/rust/check_regex_engine.py",
+    "scripts/rust/check_link_profile.py",
     "tools/uart_stdio_bridge",
     "tools/stage3",
 )
@@ -360,6 +361,7 @@ def test_blackbox_runtime_closure_includes_subprocess_bundle_script_chain():
         "scripts/rust/bundle_python_runtime.py",
         "scripts/rust/third_party_licenses.py",
         "scripts/rust/check_regex_engine.py",
+        "scripts/rust/check_link_profile.py",
     ):
         assert rel in closure, f"{rel} 應由選定案的 fixture 以子行程（遞移）執行"
     # 只被雜湊的路徑不算執行：blackbox_sandbox.sh 只出現在 _source_fingerprints；run-systemd.sh 只由
@@ -605,6 +607,7 @@ _SUBPROCESS_SCRIPTS = (
     "scripts/rust/bundle_python_runtime.py",
     "scripts/rust/third_party_licenses.py",
     "scripts/rust/check_regex_engine.py",
+    "scripts/rust/check_link_profile.py",
 )
 
 

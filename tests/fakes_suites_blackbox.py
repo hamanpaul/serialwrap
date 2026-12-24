@@ -126,6 +126,7 @@ BLACKBOX_TOOL_FILES = (
     "scripts/rust/bundle_python_runtime.py",
     "scripts/rust/third_party_licenses.py",
     "scripts/rust/check_regex_engine.py",
+    "scripts/rust/check_link_profile.py",
 )
 
 PASS_STDOUT = '{"ok":true,"state":"READY"}'

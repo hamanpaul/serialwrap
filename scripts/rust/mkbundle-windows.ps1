@@ -275,6 +275,7 @@ function Split-ReleaseSymbols([string]$Name) {
     Remove-Item -LiteralPath $stripped -Force
 }
 
+$targetRoot = $null  # 預編路徑沒有 target 目錄；StrictMode 下後面的連結設定核對不能引用未定義的變數
 if (-not $PrebuiltBinDir) {
     $stampFile = Join-Path $SourceRoot 'crates\sw-cli\src\embedded_code_fingerprint.bin'
     $placeholder = 'SWFP1:000000000000'
@@ -339,6 +340,15 @@ Copy-Item -LiteralPath (Join-Path $SourceRoot 'packaging\third-party\THIRD-PARTY
 # ---- 預編路徑一樣（引擎被合併或標記不符就在組裝之前中止）。 ----
 Invoke-Native $HostPython @('-I', '-B', (Join-Path $ScriptRoot 'check_regex_engine.py'),
     '--binary', (Join-Path $SymbolStage 'serialwrap.exe'), '--binary', (Join-Path $SymbolStage 'serialwrapd.exe')) 'regex 引擎核對' | Out-Host
+
+# ---- 連結設定核對（v053 R7／R8）：建置路徑（工作樹、target 目錄）不得外洩到放進 bundle 的（剝除後）執行檔，否則不同目錄建出的位元組不同；----
+# ---- ELF 專用的檢查（符號版本、RELR、unwind）只在 Linux。預編路徑沒有 target 目錄，只核對工作樹。 ----
+$forbidPaths = @($SourceRoot, ($SourceRoot -replace '\\', '/'))
+if ($targetRoot) { $forbidPaths += @($targetRoot, ($targetRoot -replace '\\', '/')) }
+$linkArgs = @('-I', '-B', (Join-Path $ScriptRoot 'check_link_profile.py'), '--platform', 'windows')
+foreach ($path in $forbidPaths) { $linkArgs += @('--forbid-path', $path) }
+$linkArgs += @('--binary', (Join-Path $SymbolStage 'serialwrap.exe'), '--binary', (Join-Path $SymbolStage 'serialwrapd.exe'))
+Invoke-Native $HostPython $linkArgs '連結設定核對' | Out-Host
 
 foreach ($name in 'serialwrap.exe', 'serialwrapd.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $SymbolStage $name))) { Fail "找不到 $SymbolStage\$name" }

@@ -420,6 +420,9 @@ if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
     --binary "$BIN_SRC" --binary "$DAEMON_SRC"
   # 引擎標記與引擎程式碼在剝除符號後仍須成立：核對的是實際放進安裝包的檔案。
   python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+  # 連結設定核對（v053 R7／R8）：符號版本不高於 0.5.2、RELR 已啟用、panic 仍是 unwind、建置路徑沒有外洩；核對放進安裝包的（剝除後）檔案。
+  python3 -I -B "$REPO_ROOT/scripts/rust/check_link_profile.py" --platform linux \
+    --forbid-path "$REPO_ROOT" --forbid-path "$BUILD_ROOT" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
 fi
 if [[ -n "$EARLY_FP" ]]; then
   # 複製到沒有 manifest 的目錄再問 --version，確認指紋在執行檔裡，而不是靠旁邊的 manifest。

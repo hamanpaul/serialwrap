@@ -6,7 +6,7 @@ R8：同一 commit 建兩次位元組相同。
 
 守門共三道，本檔負責前兩道：
 
-1. 設定面：`Cargo.toml` 的 release 剖面、兩支執行檔的 `build.rs`（ICF／RELR 只在 Linux 的 release 剖面、只給 bin 目標）、
+1. 設定面：`Cargo.toml` 的 release 剖面、`.cargo/config.toml` 的 ICF／RELR（只給 Linux 目標；放 build.rs 會違反平台 cfg 邊界）、
    整個 repo 沒有任何 `panic=abort` 的設定；
 2. 核對器面：`scripts/rust/check_link_profile.py` 的純函式（符號版本不高於 0.5.2、RELR、unwind、建置路徑外洩），
    以及兩支建包腳本在組裝之前呼叫核對器；
@@ -28,8 +28,8 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
 CHECKER = ROOT / "scripts/rust/check_link_profile.py"
 BASELINE = ROOT / "scripts/rust/link_baseline_052.json"
-BIN_CRATES = ("sw-daemon", "sw-cli")
-# 只在 Linux 的 release 剖面、只給 bin 目標加上的連結選項（lld 的旗標；rustc 1.96 在 x86_64 Linux 預設就用 rust-lld）。
+CARGO_CONFIG = ROOT / ".cargo/config.toml"
+# Linux 目標的連結選項（lld 的旗標；rustc 1.96 在 x86_64 Linux 預設就用 rust-lld）。
 LINK_ARGS = ("-Wl,--icf=all", "-Wl,-z,pack-relative-relocs")
 
 
@@ -77,22 +77,20 @@ def test_no_panic_abort_anywhere():
     assert hits == []
 
 
-@pytest.mark.parametrize("crate", BIN_CRATES)
-def test_bin_crates_declare_link_args_only_for_linux_release_bins(crate):
-    manifest = ROOT / "crates" / crate / "build.rs"
-    assert manifest.is_file(), f"{crate} 缺少 build.rs（ICF／RELR 的連結選項）"
-    text = manifest.read_text(encoding="utf-8")
+def test_cargo_config_adds_icf_and_relr_only_for_the_linux_target():
+    config = tomllib.loads(CARGO_CONFIG.read_text(encoding="utf-8"))
+    flags = config["target"]["x86_64-unknown-linux-gnu"]["rustflags"]
+    pairs = [flags[i + 1] for i, flag in enumerate(flags) if flag == "-C"]
     for arg in LINK_ARGS:
-        # 只給 bin 目標：lib 與測試執行檔不吃這兩個選項。
-        assert f"cargo:rustc-link-arg-bins={arg}" in text, arg
-    assert "cargo:rustc-link-arg=" not in text and "cargo:rustc-link-arg-tests" not in text
-    assert 'CARGO_CFG_TARGET_OS' in text and '"linux"' in text
-    assert 'PROFILE' in text and '"release"' in text
+        assert f"link-arg={arg}" in pairs, arg
+    assert set(config["target"]) == {"x86_64-unknown-linux-gnu"}, "ICF／RELR 是 lld 的 Linux 旗標，不得套到其他目標"
+    assert "rustflags" not in config.get("build", {}), "[build] rustflags 會套到所有目標（含 Windows）"
 
 
-def test_bin_crate_build_scripts_are_identical():
-    texts = {crate: (ROOT / "crates" / crate / "build.rs").read_text(encoding="utf-8") for crate in BIN_CRATES}
-    assert len(set(texts.values())) == 1, "兩支執行檔的連結選項必須相同，避免只改了一邊"
+def test_no_crate_has_a_build_script():
+    """平台 cfg 邊界（arch §2.1）只允許 sw-pal 有 build script；連結選項因此放在 .cargo/config.toml。"""
+    scripts = sorted(path.parent.name for path in (ROOT / "crates").glob("*/build.rs"))
+    assert scripts == [] or scripts == ["sw-pal"]
 
 
 # ------------------------------------------------------------------ 核對器：符號版本
@@ -163,10 +161,13 @@ def test_has_relr_needs_the_dynamic_tag_and_the_section():
     assert checker.has_relr(" 0x0000000000000001 (NEEDED)  Shared library: [libc.so.6]\n", READELF_S) is False
 
 
-def test_has_unwind_runtime_needs_an_undefined_unwind_resume():
+def test_has_unwind_runtime_needs_an_undefined_raise_exception():
+    """`_Unwind_Resume` 不是證據：預先編好的標準函式庫自帶 landing pad，panic=abort 的建置也會引用它（以舊的 abort 建置實測）。"""
     checker = _load_checker()
-    unwind = "     6: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _Unwind_Resume@GCC_3.0 (4)\n"
-    assert checker.has_unwind_runtime(unwind) is True
+    raise_exc = "     7: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _Unwind_RaiseException@GCC_3.0 (4)\n"
+    resume = "     6: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _Unwind_Resume@GCC_3.0 (4)\n"
+    assert checker.has_unwind_runtime(resume + raise_exc) is True
+    assert checker.has_unwind_runtime(resume) is False
     assert checker.has_unwind_runtime("     6: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND abort@GLIBC_2.2.5 (2)\n") is False
 
 
