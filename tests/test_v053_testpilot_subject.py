@@ -483,8 +483,8 @@ def test_c7_wrong_candidate_fails_before_docker(tmp_path, monkeypatch, name, pro
 _FAKE_DOCKER = r'''#!/bin/sh
 printf '%s\n' "$*" >>"$FAKE_DOCKER_LOG"
 case "$*" in
-  *"test -f /home/tester/sw-uart.env"*) exit 0 ;;
-  *"cat /home/tester/sw-uart.env"*) echo "export SERIALWRAP_RUN_DIR=/tmp/run" ;;
+  *"test -f "*"/sw-uart.env"*) exit 0 ;;
+  *"cat "*"/sw-uart.env"*) echo "export SERIALWRAP_RUN_DIR=/tmp/run" ;;
   *"daemon status"*) printf '%s\n' "$FAKE_STATUS" ;;
   *"readlink"*"/exe"*) printf '%s\n' "$FAKE_IMAGE" ;;
   *"sha256sum"*) printf '%s  -\n' "$FAKE_SHA256" ;;
