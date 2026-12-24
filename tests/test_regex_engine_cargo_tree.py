@@ -29,11 +29,15 @@ def _cargo():
         pytest.skip("cargo 不存在（證據不足，非 PASS）")
 
 
-def _tree_features(*packages: str) -> set[str]:
+def _tree_command(*packages: str) -> list[str]:
     command = ["cargo", "tree", "--locked", "--offline", "--edges", "features", "--invert", "regex-automata", "--prefix", "none"]
     for package in packages:
         command += ["-p", package]
-    done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+    return command
+
+
+def _tree_features(*packages: str) -> set[str]:
+    done = subprocess.run(_tree_command(*packages), cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
     assert done.returncode == 0, done.stderr
     return set(re.findall(r'^regex-automata feature "([^"]+)"', done.stdout, re.M))
 
@@ -48,3 +52,11 @@ def test_daemon_resolves_lazy_dfa_with_literal_prefilter_pikevm_fallback_and_not
     features = _tree_features("sw-daemon")
     assert {"hybrid", "nfa-pikevm", "meta", "perf-literal"} <= features
     assert not features & ENGINES_NEVER_WANTED, sorted(features)
+
+
+def test_cargo_tree_does_not_require_a_warm_registry_cache():
+    """乾淨的 hosted Windows 在跑 pytest 之前沒有 cargo fetch／build，`CARGO_HOME` 裡沒有 crates.io 索引；
+    `--offline` 會讓 cargo tree 在那裡失敗（V053-14473df-2）。保留 `--locked`：版本仍由 Cargo.lock 決定。"""
+    command = _tree_command("sw-cli")
+    assert "--offline" not in command
+    assert "--locked" in command
