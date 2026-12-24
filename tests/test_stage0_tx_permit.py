@@ -1923,11 +1923,13 @@ def test_self_test_probe_permit_shape_ok_path_unchanged(tmp_path: Path, monkeypa
     mgr, s, b = _ready(tmp_path, port, state="READY")
     holder["b"] = b
     spy = _spy_bridge(b, monkeypatch)
+    nonce_waits = _spy_nonce_waits(b)
     g0 = s.login_gen
     f0 = b._gate_login_gen_floor
     r = mgr.self_test("COM0", timeout_s=2.0)
     assert r["classification"] == "OK"
     assert r["probe_ok"] is True
+    assert nonce_waits  # 正對照：nonce 確實經由被 spy 的方法等待，其他案例的 `== []` 才有意義
     assert s.ready_reconfirm_pending is False
     assert len(port.writes) == 1
     nonce = port.writes[0][len(b"echo __READY__") : -1].decode()
