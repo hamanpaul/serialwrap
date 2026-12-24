@@ -2184,7 +2184,7 @@ fn pause_first_probe(
     m.mgr.set_probe_pre_submit_hook_for_test(Box::new(move || {
         if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let _ = entered_tx.send(());
-            let _ = go_rx.recv_timeout(Duration::from_secs(30));
+            let _ = sw_pal::fakes::settle::stall_recv("i420 測試鉤子停住", &go_rx);
         }
     }));
     (entered_rx, go_tx)
@@ -2578,7 +2578,7 @@ fn i420_h9_manual_attach_racing_late_alias_keeps_single_handle() {
     let (go, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(30));
+        let _ = sw_pal::fakes::settle::stall_recv("i420 測試鉤子停住", &go_rx);
     }));
     let mgr = m.mgr.clone();
     let sid = sid1.clone();

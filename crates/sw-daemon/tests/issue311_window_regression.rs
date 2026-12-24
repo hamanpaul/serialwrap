@@ -856,6 +856,8 @@ fn assert_human_echo_outputs(
     expected_masked_events: usize,
     plaintext_rules: &[&str],
 ) {
+    // console 由 hub 執行緒寫出，可能晚於 event 規則與 WAL；各輸出面都靜止後才比對。
+    rig.service.settle();
     let masked_rule_id = format!("o.{masked_rule}");
     let plaintext_rule_ids = plaintext_rules
         .iter()
@@ -4766,6 +4768,8 @@ fn issue312_manual_window_masks_line_echo_and_preserves_next_prompt() {
         "line-buffer secret 與換行送入 UART",
     );
     wait_secret_meta_count(&rig, &line_client_id, 1);
+    // 換行的本機回顯由 hub 執行緒寫給 console，可能晚於 TX 與 META：取比對起點前先靜止。
+    rig.service.settle();
     let wal_start = decode_rx_wal(&read_wal(&rig)).len();
     let mirror_start = rig
         .service
