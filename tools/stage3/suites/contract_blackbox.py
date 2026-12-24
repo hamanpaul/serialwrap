@@ -126,6 +126,8 @@ FROZEN_TEST_FILES = (
     "scripts/rust/release_symbols.py",          # --release-bundle 寫出並驗證符號目錄（v053 S3）
     "scripts/rust/bundle_python_runtime.py",    # mkbundle 組 Stage 1／2 的 py/（v053 E3）
     "scripts/rust/third_party_licenses.py",    # mkbundle 核對第三方授權清單（v053）
+    "scripts/rust/check_regex_engine.py",      # mkbundle 核對兩支執行檔的 regex 引擎（v053 R3）
+    "scripts/rust/check_link_profile.py",      # mkbundle 核對連結設定：符號版本、RELR、unwind、路徑外洩（v053 R7／R8）
 )
 
 # Stage 3 N3（design-newwork §4.1 第 3 點）：正規化規則檔必須以單檔項目 ``{path, sha256}`` 凍結在 ``m.tools``；

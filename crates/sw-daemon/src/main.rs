@@ -9,6 +9,8 @@
 #![windows_subsystem = "windows"]
 
 fn main() {
+    // v053 R3：把 regex 引擎標記留在執行檔裡，建包時核對（scripts/rust/check_regex_engine.py）。
+    std::hint::black_box(sw_proto::regex_engine::daemon_marker());
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let p = sw_pal::native_client();
     if !sw_daemon::launcher::dispatch_to_rust_daemon(&p) {

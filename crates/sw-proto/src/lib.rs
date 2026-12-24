@@ -11,6 +11,7 @@ pub mod pyfmt;
 pub mod pyjson;
 pub mod pypath;
 pub mod pyre;
+pub mod regex_engine;
 pub mod release_manifest;
 pub mod rpc_types;
 pub mod runtime_paths;

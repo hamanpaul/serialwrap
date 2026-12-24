@@ -39,6 +39,8 @@ RUST_LINUX_CARGO_COMMANDS = [
         "python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log "
         "--expect-ignored scripts/ci/cargo_ignored.json -- --workspace --all-features"
     ),
+    # v053 R4：同一套 pyre_*、redos、golden 在 PikeVM 引擎下再跑一次（上一輪的 --all-features 是 lazy DFA）。
+    "cargo test --locked -p sw-proto --features test-fakes --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test-pikevm.log",
     "python3 scripts/rust/gen_error_codes.py --check",
     "SW_REQUIRE_CARGO=1 python3 -m pytest -q tests/test_rust_*.py",
     "scripts/rust/mkbundle.sh --dev --out target/dev-bundle",
@@ -560,7 +562,8 @@ SHARD_OUTPUT = '--ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/sha
 SHARD_COMMAND = f"{PYTEST_PREFIX} --ci-shard ${{{{ matrix.shard }}}}/${{{{ strategy.job-total }}}} --ci-shard-env linux {SHARD_OUTPUT}"
 RE2_COMMAND = f"{PYTEST_PREFIX} --ci-shard 1/1 --ci-shard-env linux --ci-shard-scope re2 {SHARD_OUTPUT}"
 # 部分黑箱測試需要 target/debug 的 Rust 執行檔；分批後不能依賴別批的測試順便建好。
-RUST_BUILD = "cargo build --locked -p sw-daemon -p sw-cli"
+# v053 R3：daemon 與 CLI 各自呼叫 cargo（合併建置會讓 CLI 帶上 lazy DFA）。
+RUST_BUILD = "cargo build --locked -p sw-daemon\ncargo build --locked -p sw-cli"
 VERIFY_TOOL = "python3 scripts/ci/shard_tests.py verify"
 EXPECT_EXCLUDED = "--expect-excluded " + " ".join(LINUX_DESELECT)
 RE2_VERIFY = f'{VERIFY_TOOL} --env linux --scope re2 --shards 1 --reports "$RUNNER_TEMP/shard" --expect-re2 present {EXPECT_EXCLUDED}'

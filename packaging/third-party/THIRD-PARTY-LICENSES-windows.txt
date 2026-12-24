@@ -4,7 +4,7 @@ serialwrap 第三方授權清單（windows）
 授權全文集中在檔案後半，以編號引用，內容相同者只收一份。
 
 由 scripts/rust/third_party_licenses.py 依 Cargo.lock 產生，請勿手動修改。
-Cargo.lock 外部套件摘要（SHA-256）：60df2c982d1d48fc5a9d1d49f46e165e9a20afe20c989dc86520e1d5e4fc19ea
+Cargo.lock 外部套件摘要（SHA-256）：4b2959e15e765b21f079e869ab86c30f37c35c95b6272c3ce594ca322eebb93b
 
 ================ 套件（29）================
 
@@ -103,6 +103,7 @@ fancy-regex 0.16.2
   授權：MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：998b056554fbe42e03ae0e152895cd1a7e1002aec800fdc6635d20270260c46f
+  備註：本 repo 的副本（vendor/fancy-regex），與 crates.io 的 fancy-regex 0.16.2 逐檔相同，只有 Cargo.toml 的特徵清單不同；校驗碼為上游 .crate 的 SHA-256
   用於：serialwrap.exe、serialwrapd.exe
   授權全文：[L19] LICENSE
 

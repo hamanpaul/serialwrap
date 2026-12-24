@@ -25,6 +25,7 @@
   已編好的 serialwrap.exe／serialwrapd.exe 目錄（略過 cargo；必須已蓋章程式碼指紋，腳本會以 --version 核對）。
   執行檔必須已剝除符號，並以 objcopy --add-gnu-debuglink 指向同目錄、同一次建置的 <名稱>.exe.debug
   （.gnu_debuglink 記錄檔名與 CRC32）；缺 .gnu_debuglink 或 CRC32 不符即拒收，不會依複製進來的檔案重新認證配對。
+  除錯符號檔也會掃描路徑：預編檔須以 --remap-path-prefix 改寫工作樹與 target 路徑後建置，否則拒收。
   僅供無法在本機編譯時使用；release workflow 不使用。
 .PARAMETER Com0comZip
   com0com 3.0.0.0 上游簽章 zip；提供時驗證來源雜湊並夾帶選用元件。
@@ -275,28 +276,44 @@ function Split-ReleaseSymbols([string]$Name) {
     Remove-Item -LiteralPath $stripped -Force
 }
 
+$targetRoot = $null  # 預編路徑沒有 target 目錄；StrictMode 下後面的連結設定核對不能引用未定義的變數
 if (-not $PrebuiltBinDir) {
     $stampFile = Join-Path $SourceRoot 'crates\sw-cli\src\embedded_code_fingerprint.bin'
     $placeholder = 'SWFP1:000000000000'
     $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $SourceRoot 'target' }
+    # 相對路徑相對工作樹解讀（cargo 的工作目錄就是工作樹）；去掉結尾的分隔符號，核對與 remap 才不因寫法不同而漏接。
+    if (-not [System.IO.Path]::IsPathRooted($targetRoot)) { $targetRoot = Join-Path $SourceRoot $targetRoot }
+    $targetRoot = $targetRoot.TrimEnd('\', '/')
     try {
         Push-Location $SourceRoot
         try {
             $env:SW_BUNDLE_VERSION = $Version
+            # v053 R8：除錯資訊（DW_AT_comp_dir、行號表）會寫入絕對路徑，不同目錄建出的位元組就不同（V053-16bb798-1）。
+            # 每個 cargo build 都把工作樹換成 /workspace、target 目錄換成 /target。
+            # - 設定鍵是 target.<host>.rustflags（不是 build.rustflags，後者的優先序較低）；值用 TOML 的單引號字串，Windows 路徑的反斜線才不被當成跳脫字元。
+            # - 工作樹在前、target 目錄在後：target 目錄在工作樹之內時，rustc 取最後符合的那條。
+            # - 路徑含單引號時無法放進 TOML 單引號字串，直接停止，不默默略過 remap。
+            $hostLine = Invoke-Native rustc @('-vV') 'rustc -vV' | Where-Object { $_ -match '^host:' } | Select-Object -First 1
+            $hostTriple = ([string]$hostLine -replace '^host:\s*', '').Trim()
+            if (-not $hostTriple) { Fail 'rustc -vV 沒有 host 行，無法決定 remap 設定的 target 鍵' }
+            if ($SourceRoot.Contains("'") -or $targetRoot.Contains("'")) { Fail "路徑含單引號，無法放進 remap 設定（--remap-path-prefix）：$SourceRoot；$targetRoot" }
+            $remapConfig = @('--config', "target.${hostTriple}.rustflags=['--remap-path-prefix=${SourceRoot}=/workspace','--remap-path-prefix=${targetRoot}=/target']")
             # 不帶 --features test-fakes；與 rust.yml 相同 gnu host toolchain（由 RUSTUP_TOOLCHAIN 指定）。
+            # v053 R3：daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
+            # 合併建置會讓 CLI 跟著帶上 lazy DFA。引擎標記在放進 bundle 之前由 check_regex_engine.py 核對。
+            & cargo build --release --locked @remapConfig -p sw-daemon
+            if ($LASTEXITCODE -ne 0) { Fail "Rust daemon cargo build 失敗 (exit $LASTEXITCODE)" }
+            $builtDir = Join-Path $targetRoot 'release'
             if ($Stage -eq 2) {
-                & cargo build --release --locked -p sw-daemon
-                if ($LASTEXITCODE -ne 0) { Fail "Rust daemon cargo build 失敗 (exit $LASTEXITCODE)" }
-                $builtDir = Join-Path $targetRoot 'release'
                 # 指紋取剝除後、實際放進 bundle 的 daemon：剝除必須在計算指紋之前。
                 Split-ReleaseSymbols 'serialwrapd.exe'
                 $fingerprint = (Get-Sha256 (Join-Path $SymbolStage 'serialwrapd.exe')).Substring(0, 12)
             }
             if ($fingerprint -notmatch '^[0-9a-f]{12}$') { Fail "程式碼指紋格式不符：$fingerprint" }
             [System.IO.File]::WriteAllText($stampFile, "SWFP1:$fingerprint", [System.Text.UTF8Encoding]::new($false))
-            $releasePackages = if ($Stage -eq 2) { @('-p', 'sw-cli') } else { @('-p', 'sw-cli', '-p', 'sw-daemon') }
+            $releasePackages = @('-p', 'sw-cli')
             if ($Com0comZip) { $releasePackages += @('-p', 'sw-com0com-helper') }
-            & cargo build --release --locked @releasePackages
+            & cargo build --release --locked @remapConfig @releasePackages
             if ($LASTEXITCODE -ne 0) { Fail "cargo build 失敗 (exit $LASTEXITCODE)" }
         } finally {
             Pop-Location
@@ -332,6 +349,22 @@ if ($PrebuiltBinDir) { $licenseArgs += '--lock-only' }
 Invoke-Native $HostPython $licenseArgs '第三方授權清單' | Out-Host
 Copy-Item -LiteralPath (Join-Path $SourceRoot 'packaging\third-party\THIRD-PARTY-LICENSES-windows.txt') `
     -Destination (Join-Path $VersionDir 'THIRD-PARTY-LICENSES.txt') -Force
+
+# ---- regex 引擎核對（v053 R2／R3）：daemon 必須是 lazy DFA＋字面前置過濾＋PikeVM、CLI 只能是 PikeVM；核對實際放進 bundle 的（剝除後）執行檔，----
+# ---- 預編路徑一樣（引擎被合併或標記不符就在組裝之前中止）。 ----
+Invoke-Native $HostPython @('-I', '-B', (Join-Path $ScriptRoot 'check_regex_engine.py'),
+    '--binary', (Join-Path $SymbolStage 'serialwrap.exe'), '--binary', (Join-Path $SymbolStage 'serialwrapd.exe')) 'regex 引擎核對' | Out-Host
+
+# ---- 連結設定核對（v053 R7／R8）：建置路徑（工作樹、target 目錄）不得外洩到放進 bundle 的（剝除後）執行檔，否則不同目錄建出的位元組不同；----
+# ---- ELF 專用的檢查（符號版本、RELR、unwind）只在 Linux。預編路徑沒有 target 目錄，只核對工作樹。 ----
+$forbidPaths = @($SourceRoot, ($SourceRoot -replace '\\', '/'))
+if ($targetRoot) { $forbidPaths += @($targetRoot, ($targetRoot -replace '\\', '/')) }
+$linkArgs = @('-I', '-B', (Join-Path $ScriptRoot 'check_link_profile.py'), '--platform', 'windows')
+foreach ($path in $forbidPaths) { $linkArgs += @('--forbid-path', $path) }
+$linkArgs += @('--binary', (Join-Path $SymbolStage 'serialwrap.exe'), '--binary', (Join-Path $SymbolStage 'serialwrapd.exe'))
+# 路徑只會留在分離的除錯符號檔（DW_AT_comp_dir、行號表）：.debug 也要核對，否則不可重現的建置會過關。
+$linkArgs += @('--debug-file', (Join-Path $SymbolStage 'serialwrap.exe.debug'), '--debug-file', (Join-Path $SymbolStage 'serialwrapd.exe.debug'))
+Invoke-Native $HostPython $linkArgs '連結設定核對' | Out-Host
 
 foreach ($name in 'serialwrap.exe', 'serialwrapd.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $SymbolStage $name))) { Fail "找不到 $SymbolStage\$name" }
