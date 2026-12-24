@@ -9497,14 +9497,20 @@ impl SessionCore {
         let Some(message) = panicked else {
             return;
         };
+        // 停止流程、FLASHING、RELEASED 由各自的流程決定狀態，這裡不改；警告照實寫目前狀態。
+        let keeps_state = self.stop.is_some()
+            || self.pending_open_stop.is_some()
+            || matches!(self.state, SessionState::Flashing | SessionState::Released);
+        let next = if keeps_state {
+            format!("狀態維持 {}", self.state.as_str())
+        } else {
+            "session 轉 ATTACHED".to_string()
+        };
         effects.push(Effect::Warn(format!(
-            "WARNING session {} {message}；session 轉 ATTACHED",
+            "WARNING session {} {message}；{next}",
             self.profile.com
         )));
-        if self.stop.is_some() || self.pending_open_stop.is_some() {
-            return;
-        }
-        if matches!(self.state, SessionState::Flashing | SessionState::Released) {
+        if keeps_state {
             return;
         }
         let was_ready = self.state == SessionState::Ready;
