@@ -117,7 +117,7 @@
   "feature/v053-testpilot": "98e84c4",
   "fix/v053-test-settle": "fb420b7",
   "feature/v053-bc43-44": "f6db124",
-  "feature/v053-allocator": "960c082",
+  "feature/v053-allocator": "23af107",
   "fix/v053-pywait": "d63f04a",
   "fix/v053-single-handle": "decd40e"
 }
