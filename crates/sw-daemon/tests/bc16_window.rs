@@ -1027,6 +1027,8 @@ fn hold_reader_after_idle(rig: &SinkRig, expected_state: (bool, usize, u32, bool
     let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         if armed.swap(false, Ordering::SeqCst) {
             let _ = entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("bc16_window 測試鉤子停住", &release_rx);
             release_rx
                 .recv_timeout(Duration::from_secs(30))
                 .expect("測試釋放停在讀空之後的 reader");

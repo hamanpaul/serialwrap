@@ -1229,11 +1229,14 @@ fn issue312_f7_deferred_replay_preserves_each_secret_input_at_all_sinks() {
     wait_tx(&rig, tx_start + b"hold\n".len(), "前景命令先送出 UART");
 
     console.push_input(FIRST);
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
     console.push_input(b"\r");
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
     console.push_input(SECOND);
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
     rig.device
         .script_write(vec![FakeWriteStep::BlockForever]);
     rig.device.push_rx(b"root@t:/# ");
@@ -1441,7 +1444,8 @@ fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
 
     let input = [RAW_SECRET.as_bytes(), b"\rstatus\r"].concat();
     console.push_input(&input);
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
 
     let prompt_rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"root@t:/# ");
@@ -1549,7 +1553,8 @@ fn issue312_f7_raw_actor_decision_survives_writer_window_open() {
     console.push_input(b"alpha");
     rig.device.wait_blocked();
     console.push_input(b"beta");
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
 
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
@@ -3228,7 +3233,8 @@ fn run_issue311_partial_line_end_during_secret_write(
             Duration::from_secs(3),
             || console.input_pending() == 0,
         );
-        thread::sleep(Duration::from_millis(100));
+        // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+        rig.service.settle();
     }
     rig.device.script_write(vec![FakeWriteStep::AcceptThenErrorPause(
         accepted_secret_len,
@@ -3566,6 +3572,8 @@ fn issue312_reconnect_prompt_prebuffered_before_reader_masks_retained_console_se
         .mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = open_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("issue311_window_regression 測試鉤子停住", &open_release_rx);
             open_release_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("測試釋放新 bridge 開埠");
@@ -3699,6 +3707,8 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
             &old_sid,
             Box::new(move || {
                 let _ = profile_entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("issue311_window_regression 測試鉤子停住", &profile_release_rx);
                 profile_release_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("測試釋放 SetProfile 後的 manager profile 更新");
@@ -3711,6 +3721,8 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
         .mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = open_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("issue311_window_regression 測試鉤子停住", &open_release_rx);
             open_release_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("測試釋放並行 attach 開埠");

@@ -1279,7 +1279,7 @@ impl ServiceRig {
             caps,
             wal: wal.clone(),
             registry: registry.clone(),
-            state: StateStore::spawn(PathBuf::from(STATE_PATH), fs.clone()),
+            state: StateStore::spawn_settled(PathBuf::from(STATE_PATH), fs.clone(), clock.settle_tracker()),
             loaded,
             load,
             clock: clock.clone(),
@@ -1494,19 +1494,23 @@ impl ServiceRig {
     }
 
     /// 等待背景寫入（state.json sticky 持久化、WAL META）穩定。
+    ///
+    /// 測試決定性（二）T1／T5：以靜止判定（actor、reader、TX、op lane、login、開埠與持久化工作者、state store 都停在
+    /// 等待點）取代「150 ms 內沒有新寫入」的固定睡眠；靜止前後的寫入計數相同才返回（安全網見 T2）。
     pub fn settle(&self) {
-        let mut last = (self.fs.writes(), self.wal.current_seq());
-        let mut stable_since = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            let now = (self.fs.writes(), self.wal.current_seq());
-            if now != last {
-                last = now;
-                stable_since = Instant::now();
-            } else if stable_since.elapsed() >= Duration::from_millis(150) {
+        // T2：實時安全網只在真的卡住（寫入計數持續變動）時失敗。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let before = (self.fs.writes(), self.wal.current_seq());
+            self.clock.settle("ServiceRig::settle");
+            let after = (self.fs.writes(), self.wal.current_seq());
+            if after == before {
                 return;
             }
+            assert!(
+                Instant::now() < deadline,
+                "ServiceRig::settle：10 s 內寫入計數持續變動（state 寫入, WAL seq）{before:?} → {after:?}"
+            );
         }
     }
 
@@ -1818,7 +1822,7 @@ impl ServiceRig {
             windows_serial_console: None,
             wal: wal.clone(),
             registry: registry.clone(),
-            state: StateStore::spawn(PathBuf::from(STATE_PATH), fs.clone()),
+            state: StateStore::spawn_settled(PathBuf::from(STATE_PATH), fs.clone(), clock.settle_tracker()),
             loaded: LoadedState::default(),
             load,
             clock: clock.clone(),

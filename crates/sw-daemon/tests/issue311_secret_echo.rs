@@ -652,8 +652,12 @@ fn build_controlled_login_rig_with_step(
         Box::new(move |_| {
             let _ = secret_seen_tx.try_send(());
             if hold_echo_in_submit {
-                echo_release_in_submit
-                    .recv_timeout(Duration::from_secs(30))
+                // 測試決定性（二）T3：刻意扣住回顯的 TX 宣告為 stall，不計入靜止判定。
+                sw_pal::fakes::settle::stall_recv_timeout(
+                    "issue311 扣住登入 secret 回顯",
+                    &echo_release_in_submit,
+                    Duration::from_secs(30),
+                )
                     .expect("測試釋放分段登入 secret 回顯")
             } else {
                 Vec::new()
@@ -819,8 +823,12 @@ fn build_controlled_console_unlock_rig_with_pause(
         Box::new(move |_| {
             let _ = secret_seen_tx.try_send(());
             if pause_secret_tx {
-                echo_release_in_submit
-                    .recv_timeout(Duration::from_secs(30))
+                // 測試決定性（二）T3：刻意扣住回顯的 TX 宣告為 stall，不計入靜止判定。
+                sw_pal::fakes::settle::stall_recv_timeout(
+                    "issue311 扣住 console unlock 回顯",
+                    &echo_release_in_submit,
+                    Duration::from_secs(30),
+                )
                     .expect("測試釋放分段 console unlock 回顯")
             } else {
                 Vec::new()
@@ -1193,11 +1201,21 @@ fn assert_no_followup_tx(
     );
 }
 
-fn assert_ready_probe_seen(ready_probe_seen: &crossbeam_channel::Receiver<()>, phase: &str) {
+fn assert_ready_probe_seen(
+    service: &ServiceRig,
+    ready_probe_seen: &crossbeam_channel::Receiver<()>,
+    phase: &str,
+) {
     ready_probe_seen
         .recv_timeout(Duration::from_secs(3))
         .unwrap_or_else(|error| {
-            panic!("真正 prompt 後未送出 ready probe（phase={phase}）：{error}")
+            // 診斷（測試決定性（二）步驟 4）：附上 session 狀態、假時鐘與靜止判定尚未處理完的項目。
+            let now = service.clock.mono_ns();
+            panic!(
+                "真正 prompt 後未送出 ready probe（phase={phase}）：{error}；session={:?}；clock_ns={now}；busy={:?}",
+                service.session("COM0"),
+                service.clock.settle_tracker().describe(now)
+            )
         });
 }
 
@@ -1293,6 +1311,8 @@ impl FakeClockDriver {
         let thread_stop = stop.clone();
         let join = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
+                // 測試決定性（二）T1：每一步推進之前先等靜止；2 ms 只是自由推進的步速上限（保留清單），不代表處理完成。
+                clock.settle("FakeClockDriver");
                 clock.advance(Duration::from_millis(10));
                 manager.on_tick();
                 std::thread::sleep(Duration::from_millis(2));
@@ -1579,6 +1599,9 @@ fn run_login_secret_echo_while_tx_report_is_pending(
         read_before_echo + queued,
         "正式 RX reader 消耗提交前 CRLF 與受控 secret echo",
     );
+    // 測試決定性（二）T1：reader 讀到之後，WAL、mirror、agent log 與 human console（hub 非同步寫出）要等處理完
+    // 才檢查五個出口；刻意暫停的 secret TX 回報宣告為 stall（不計入），登入清理不會因此先發生。
+    rig.service.settle();
     let state = rig.service.session("COM0").expect("登入中的 session");
     assert_eq!(
         state.get("state").and_then(PyValue::as_str),
@@ -1668,7 +1691,7 @@ fn run_controlled_login_case(
         read_before + prompt.len(),
         "reader 收到真正登入 prompt",
     );
-    assert_ready_probe_seen(&rig.ready_probe_seen, "一般登入");
+    assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "一般登入");
     rig.service.wait_state("COM0", "READY");
     assert_controlled_outputs(
         &rig.service,
@@ -1712,6 +1735,8 @@ fn run_controlled_console_unlock_case(
     let driver_stop = stop_clock.clone();
     let clock_driver = std::thread::spawn(move || {
         while !driver_stop.load(Ordering::SeqCst) {
+            // 測試決定性（二）T1：每一步推進之前先等靜止；2 ms 只是自由推進的步速上限（保留清單），不代表處理完成。
+            driver_clock.settle("issue311 時鐘驅動器");
             driver_clock.advance(Duration::from_millis(10));
             driver_manager.on_tick();
             std::thread::sleep(Duration::from_millis(2));
@@ -1775,7 +1800,7 @@ fn run_controlled_console_unlock_case(
         read_before + prompt.len(),
         "reader 收到真正 console prompt",
     );
-    assert_ready_probe_seen(&rig.ready_probe_seen, "console unlock");
+    assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "console unlock");
     support::wait_until("console unlock recovery 完成", || {
         rig.service
             .session("COM0")
@@ -1951,7 +1976,7 @@ fn issue311_login_newline_before_secret_submit_does_not_end_echo_guard() {
     rig.device.push_rx(prompt);
     wait_controlled_rx(&rig.device, read_before + prompt.len(), "真正登入 prompt");
     if !early_probe {
-        assert_ready_probe_seen(&rig.ready_probe_seen, "一般登入真實 prompt");
+        assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "一般登入真實 prompt");
     }
     rig.service.wait_state("COM0", "READY");
     assert_controlled_outputs(
@@ -2032,7 +2057,7 @@ fn issue311_login_echo_is_masked_when_crlf_is_buffered_at_secret_submit() {
         prompt_before + PROMPT.len(),
         "reader 收到真正登入 prompt",
     );
-    assert_ready_probe_seen(&rig.ready_probe_seen, "CRLF buffer 交錯登入");
+    assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "CRLF buffer 交錯登入");
     rig.service.wait_state("COM0", "READY");
     assert_no_secret_leak_since(&rig.service, &log_path, &console, SECRET, &baseline);
     assert_controlled_outputs(
@@ -2099,6 +2124,8 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
     let driver_stop = stop_clock.clone();
     let clock_driver = std::thread::spawn(move || {
         while !driver_stop.load(Ordering::SeqCst) {
+            // 測試決定性（二）T1：每一步推進之前先等靜止；2 ms 只是自由推進的步速上限（保留清單），不代表處理完成。
+            driver_clock.settle("issue311 時鐘驅動器");
             driver_clock.advance(Duration::from_millis(10));
             driver_manager.on_tick();
             std::thread::sleep(Duration::from_millis(2));
@@ -2173,7 +2200,7 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
         "真正 console unlock prompt",
     );
     if !early_probe {
-        assert_ready_probe_seen(&rig.ready_probe_seen, "console unlock 真實 prompt");
+        assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "console unlock 真實 prompt");
     }
     support::wait_until("console unlock 回到 READY", || {
         rig.service
@@ -2414,6 +2441,8 @@ fn issue311_console_unlock_echo_is_masked_in_human_console() {
     let driver_stop = stop_clock.clone();
     let clock_driver = std::thread::spawn(move || {
         while !driver_stop.load(Ordering::SeqCst) {
+            // 測試決定性（二）T1：每一步推進之前先等靜止；2 ms 只是自由推進的步速上限（保留清單），不代表處理完成。
+            driver_clock.settle("issue311 時鐘驅動器");
             driver_clock.advance(Duration::from_millis(10));
             driver_manager.on_tick();
             std::thread::sleep(Duration::from_millis(2));
@@ -2783,9 +2812,13 @@ impl RxObserver for PasswordPromptBarrier {
             .any(|part| part == b"Password: ")
         {
             let _ = self.seen.send(());
-            self.release
-                .recv_timeout(Duration::from_secs(10))
-                .expect("測試釋放 password prompt reader barrier");
+            // 測試決定性（二）T3：刻意停住的 reader 宣告為 stall。
+            sw_pal::fakes::settle::stall_recv_timeout(
+                "issue312 password prompt reader barrier",
+                &self.release,
+                Duration::from_secs(10),
+            )
+            .expect("測試釋放 password prompt reader barrier");
         }
     }
 }
@@ -2813,9 +2846,13 @@ impl RxObserver for IsolatedCrBarrier {
     fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
         if data == b"\r" && self.armed.swap(false, Ordering::SeqCst) {
             let _ = self.seen.send(());
-            self.release
-                .recv_timeout(Duration::from_secs(10))
-                .expect("測試釋放 isolated CR reader barrier");
+            // 測試決定性（二）T3：刻意停住的 reader 宣告為 stall。
+            sw_pal::fakes::settle::stall_recv_timeout(
+                "issue312 isolated CR reader barrier",
+                &self.release,
+                Duration::from_secs(10),
+            )
+            .expect("測試釋放 isolated CR reader barrier");
         }
     }
 }
@@ -4576,7 +4613,12 @@ fn issue312_hold_writer_before_human_report(rx: &RxShared) -> (Receiver<()>, Sen
             return;
         }
         let _ = reached_tx.send(());
-        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        // 測試決定性（二）T3：刻意停住的 writer 宣告為 stall。
+        let _ = sw_pal::fakes::settle::stall_recv_timeout(
+            "issue312 writer human 回報前停住",
+            &release_rx,
+            Duration::from_secs(10),
+        );
     })));
     (reached_rx, release_tx)
 }
@@ -4767,7 +4809,12 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
                 return;
             }
             let _ = os_reached_tx.send(());
-            let _ = os_release_rx.recv_timeout(Duration::from_secs(10));
+            // 測試決定性（二）T3：刻意停在 OS submit 內的 writer 宣告為 stall。
+            let _ = sw_pal::fakes::settle::stall_recv_timeout(
+                "issue312 OS submit 內停住",
+                &os_release_rx,
+                Duration::from_secs(10),
+            );
         }));
         rig.device
             .script_write(vec![FakeWriteStep::BlockForever]);

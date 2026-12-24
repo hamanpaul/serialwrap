@@ -263,6 +263,8 @@ fn advance_clock_until(rig: &ServiceRig, handle: &thread::JoinHandle<PyDict>, sc
         }
         rig.clock.advance(Duration::from_secs(1));
         rig.mgr.on_tick();
+        // 測試決定性（二）T5：推進後等到靜止；2 ms 為步速上限（RPC 由未追蹤的執行緒送入，保留清單）。
+        rig.settle();
         thread::sleep(Duration::from_millis(2));
     }
     assert!(
