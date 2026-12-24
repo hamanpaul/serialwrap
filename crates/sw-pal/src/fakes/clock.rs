@@ -2,7 +2,7 @@
 
 use crate::fakes::settle::{self, ParkSpec, SettleTracker};
 use crate::traits::Clock;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::Duration;
 
@@ -18,6 +18,8 @@ pub struct FakeClock {
     subscribers: Mutex<Vec<crossbeam_channel::Sender<()>>>,
     /// 測試決定性（二）：本時鐘範圍內的靜止判定（產品執行緒以 `Clock::settle_tracker()` 取得）。
     settle: Arc<SettleTracker>,
+    /// 測試台啟用後，測試執行緒每次 `advance` 之前先等到靜止（見 [`FakeClock::settle_on_advance`]）。
+    settle_on_advance: AtomicBool,
 }
 
 impl Default for FakeClock {
@@ -32,6 +34,7 @@ impl Default for FakeClock {
             cond: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
             settle: SettleTracker::new(),
+            settle_on_advance: AtomicBool::new(false),
         }
     }
 }
@@ -42,7 +45,17 @@ impl FakeClock {
         Arc::new(Self::default())
     }
 
+    /// 推進假時鐘。測試台啟用 [`FakeClock::settle_on_advance`] 時先等到靜止（T1）。
     pub fn advance(&self, d: Duration) {
+        // 綁定了單位的執行緒是產品執行緒（或在產品執行緒上執行的替身回呼），不能等自己靜止。
+        if self.settle_on_advance.load(Ordering::SeqCst) && !settle::bound() {
+            self.settle("推進假時鐘之前");
+        }
+        self.advance_now(d);
+    }
+
+    /// 不等靜止、立即推進：只用於測試刻意讓時間越過「還沒處理完」的工作（T7 的競爭窗口），呼叫端須註明窗口由什麼保證。
+    pub fn advance_now(&self, d: Duration) {
         let ns = d.as_nanos().min(u64::MAX as u128) as u64;
         let _ = self
             .now_ns
@@ -71,6 +84,11 @@ impl FakeClock {
         });
     }
 
+    /// 是否只由測試推進（`at` 建立）；否則等待者會自行推進時鐘。
+    pub fn is_threaded(&self) -> bool {
+        self.is_threaded
+    }
+
     /// 自建立起所有 `sleep` 與 `advance` 的總和（單調時間差）。
     pub fn elapsed(&self) -> Duration {
         Duration::from_nanos(self.now_ns.load(Ordering::SeqCst))
@@ -88,6 +106,7 @@ impl FakeClock {
             cond: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
             settle: SettleTracker::new(),
+            settle_on_advance: AtomicBool::new(false),
         })
     }
 
@@ -116,15 +135,22 @@ impl FakeClock {
         &self.settle
     }
 
+    /// 把以 `other` 為時鐘的元件（例如測試另建的 EventEngine）併入本時鐘的靜止判定；兩邊的時間各自獨立。
+    pub fn link_settle(&self, other: &Arc<FakeClock>) {
+        let clock = Arc::clone(other);
+        self.settle.link(other.settle_tracker(), move || clock.mono_ns());
+    }
+
     /// 測試台推進時鐘或注入 RX 之前等到靜止（T1）；卡住超過安全網即 panic 並列出尚未處理完的項目（T2）。
     pub fn settle(&self, what: &str) {
         self.settle.settle_or_panic(what, &|| self.mono_ns());
     }
 
-    /// 先等靜止再推進（T1）。
-    pub fn advance_settled(&self, d: Duration) {
-        self.settle("推進假時鐘之前");
-        self.advance(d);
+    /// 測試台建立時啟用：之後測試執行緒的每次 [`FakeClock::advance`]，以及對本測試台開過的假裝置注入 RX
+    /// （`FakeDevice::push_rx`），都先等到靜止（T1），不必逐處記得。
+    pub fn settle_on_advance(self: &Arc<Self>) {
+        self.settle_on_advance.store(true, Ordering::SeqCst);
+        self.settle.set_observer(Arc::downgrade(self));
     }
 
     /// 非 threaded 模式的自推等待在推進之前等到靜止：自推等於測試台在推進時鐘，T1 同樣適用。
@@ -195,7 +221,7 @@ impl Clock for FakeClock {
                 self.settle_before_self_advance();
             }
             self.record_sleep(d);
-            self.advance(d);
+            self.advance_now(d);
         }
     }
 
@@ -278,7 +304,7 @@ impl Clock for FakeClock {
                 }
                 let step = SLICE.min(Duration::from_nanos(deadline_ns - now));
                 self.record_sleep(step);
-                self.advance(step);
+                self.advance_now(step);
             }
         }
         let advanced = self.subscribe();

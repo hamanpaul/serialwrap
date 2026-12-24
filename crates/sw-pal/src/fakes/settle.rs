@@ -23,11 +23,17 @@
 //! 世代計數與述詞所觀察的狀態只會由「忙」的一方（或觀察者自己）改變，因此快照中所有單位皆閒時，所有喚醒來源
 //! 都已反映。屏障（check）前後各掃描一次，兩次都全閒且 `activity` 不變，才算靜止。
 //!
+//! # 相連的追蹤器
+//! 測試台裡有另一個以自己的假時鐘運作的元件（例如獨立建立的 EventEngine）時，以 [`SettleTracker::link`] 把它的
+//! 追蹤器併入：等待本追蹤器靜止時一併掃描對方。每一輪依序掃描自己與對方，兩輪之間兩邊的 `activity` 都不變才算
+//! 靜止，因此兩邊互相交接的工作（對方完成後喚醒自己，或反過來）不會落在兩次掃描之間的空窗。
+//!
 //! # 刻意停住（T3）
 //! - 替身處於腳本化停住（寫入 `BlockForever`、`do_pause`、`hold_rx_reads` 等）時以 [`ParkSpec::stall`] 停放，
 //!   該單位與同標籤的項目不計入。
 //! - 其他情況由測試以 [`SettleTracker::exclude`] 宣告標籤前綴，守衛存活期間不計入。
 
+use crate::fakes::clock::FakeClock;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +44,7 @@ use std::time::{Duration, Instant};
 type Poke = Arc<dyn Fn() + Send + Sync>;
 type Pending = Arc<dyn Fn() -> bool + Send + Sync>;
 type Check = Arc<dyn Fn(u64) -> Option<String> + Send + Sync>;
+type Now = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// 等待靜止的實時安全網（T2：10 秒以上，只在真的卡住時失敗）：連續這麼久沒有任何進展才失敗。
 pub const SETTLE_LIMIT: Duration = Duration::from_secs(10);
@@ -67,6 +74,10 @@ struct TrackerState {
     tokens: BTreeMap<String, i64>,
     checks: BTreeMap<u64, CheckRec>,
     excluded: BTreeMap<u64, String>,
+    /// 相連的追蹤器與其假時鐘讀取函式（[`SettleTracker::link`]）。
+    links: Vec<(Weak<SettleTracker>, Now)>,
+    /// 測試台啟用 `FakeClock::settle_on_advance` 時的假時鐘；假裝置據此在注入 RX 之前等到靜止（[`observer_clock`]）。
+    observer: Option<Weak<FakeClock>>,
     /// 產品執行緒內的等待曾逾時：之後產品端不再等待（避免每片都吃滿安全網），觀察端照常回報失敗。
     poisoned: Option<String>,
 }
@@ -80,6 +91,8 @@ struct UnitRec {
     park: Option<ParkRec>,
     /// 停放次數（每次進入等待點加一）：忙碌中的單位次數增加＝做完了一段工作（T2 的「仍有進展」）。
     parks: u64,
+    /// 上一次停放的等待點（診斷用：反覆停放又立刻離開的單位，逾時訊息看得出它在等什麼）。
+    last_park: Option<&'static str>,
 }
 
 struct CheckRec {
@@ -255,7 +268,10 @@ pub struct BusyScope {
 }
 
 struct Scan {
+    /// 自己與相連追蹤器的 `activity` 總和；各自只增不減，總和不變即兩邊都沒有變動。
     activity: u64,
+    /// 自己的 `activity`（等待變更通知用；相連者的變更不經本追蹤器通知，由輪詢發現）。
+    own_activity: u64,
     busy: Vec<String>,
     pokes: Vec<Poke>,
     checks: Vec<(String, Check)>,
@@ -263,7 +279,8 @@ struct Scan {
     own_due: bool,
     /// 進展標記（T2）：忙碌單位（及其停放次數）與尚未處理完的項目數；與上次不同即代表仍有進展。閒置單位
     /// （例如以實時切片重新停放的輪詢者）不列入，免得真的卡住時安全網被它們無限延長。
-    progress: (Vec<(u64, u64)>, Vec<(String, i64)>),
+    /// 單位以（追蹤器序號, 單位, 停放次數）記錄，相連追蹤器的編號不會混淆。
+    progress: (Vec<(usize, u64, u64)>, Vec<(String, i64)>),
 }
 
 impl SettleTracker {
@@ -293,6 +310,7 @@ impl SettleTracker {
                 thread_id: None,
                 park: None,
                 parks: 0,
+                last_park: None,
             },
         );
         self.bump(&mut st);
@@ -362,9 +380,40 @@ impl SettleTracker {
         }
     }
 
+    /// 把 `other` 併入本追蹤器的靜止判定（只相連一層；`other` 自己的等待不受影響）。
+    ///
+    /// `now` 讀取 `other` 所屬假時鐘的現在時間：兩邊的期限各以自己的時鐘判斷。以本追蹤器宣告的排除前綴
+    /// （[`SettleTracker::exclude`]）同樣套用到 `other`。
+    pub fn link(&self, other: &Arc<SettleTracker>, now: impl Fn() -> u64 + Send + Sync + 'static) {
+        assert!(!std::ptr::eq(self, Arc::as_ptr(other)), "追蹤器不得與自己相連");
+        let mut st = self.lock();
+        st.links.push((Arc::downgrade(other), Arc::new(now)));
+        self.bump(&mut st);
+    }
+
+    /// 記下測試台的假時鐘，供假裝置取得（[`observer_clock`]）。
+    pub(crate) fn set_observer(&self, clock: Weak<FakeClock>) {
+        self.lock().observer = Some(clock);
+    }
+
     /// 單位、項目、檢查與排除的變更次數。
     pub fn activity(&self) -> u64 {
         self.lock().activity
+    }
+
+    /// 標籤以 `prefix` 開頭、尚未結束的單位（刻意停住者除外）。
+    ///
+    /// 給「要等某類背景工作整個做完」的場合：工作停在自己的假時鐘等待點時算閒，靜止不代表它已結束。
+    pub fn running_units(&self, prefix: &str, now: u64) -> Vec<String> {
+        let st = self.lock();
+        st.units
+            .values()
+            .filter(|unit| unit.label.starts_with(prefix))
+            .filter(|unit| {
+                !unit.park.as_ref().is_some_and(|park| park.stall && park_due(park, now).is_none())
+            })
+            .map(|unit| unit.label.clone())
+            .collect()
     }
 
     /// 目前尚未處理完的項目說明（空＝掃描層面全閒；不含檢查）。
@@ -372,9 +421,35 @@ impl SettleTracker {
         self.scan(now, None).busy
     }
 
+    /// 掃描自己與相連的追蹤器並合併。
     fn scan(&self, now: u64, skip_owner: Option<ThreadId>) -> Scan {
+        let (links, inherited): (Vec<_>, Vec<_>) = {
+            let st = self.lock();
+            (st.links.clone(), st.excluded.values().cloned().collect())
+        };
+        let mut all = self.scan_one(0, now, skip_owner, &[]);
+        for (index, (other, other_now)) in links.iter().enumerate() {
+            let Some(other) = other.upgrade() else { continue };
+            let one = other.scan_one(index + 1, other_now(), skip_owner, &inherited);
+            all.activity = all.activity.wrapping_add(one.activity);
+            all.busy.extend(one.busy);
+            all.pokes.extend(one.pokes);
+            all.checks.extend(one.checks.into_iter().map(|(label, check)| {
+                let now = Arc::clone(other_now);
+                (label, Arc::new(move |_| check(now())) as Check)
+            }));
+            all.own_due |= one.own_due;
+            all.progress.0.extend(one.progress.0);
+            all.progress.1.extend(one.progress.1);
+        }
+        all
+    }
+
+    fn scan_one(&self, index: usize, now: u64, skip_owner: Option<ThreadId>, inherited: &[String]) -> Scan {
         let st = self.lock();
-        let excluded = |label: &str| st.excluded.values().any(|p| label.starts_with(p.as_str()));
+        let excluded = |label: &str| {
+            st.excluded.values().chain(inherited).any(|p| label.starts_with(p.as_str()))
+        };
         let mut busy = Vec::new();
         let mut pokes = Vec::new();
         let mut stalled: Vec<&str> = Vec::new();
@@ -390,14 +465,15 @@ impl SettleTracker {
             }
             let thread = unit.thread.as_deref().unwrap_or("未綁定");
             let Some(park) = &unit.park else {
-                busy.push(format!("單位 {}（{thread}）執行中", unit.label));
-                busy_units.push((id, unit.parks));
+                let last = unit.last_park.map(|what| format!("，上次停在 {what}")).unwrap_or_default();
+                busy.push(format!("單位 {}（{thread}）執行中{last}", unit.label));
+                busy_units.push((index, id, unit.parks));
                 continue;
             };
             match park_due(park, now) {
                 Some(why) => {
                     busy.push(format!("單位 {}（{thread}）停在 {}：{why}", unit.label, park.what));
-                    busy_units.push((id, unit.parks));
+                    busy_units.push((index, id, unit.parks));
                     if let Some(poke) = &park.poke {
                         pokes.push(Arc::clone(poke));
                     }
@@ -425,6 +501,7 @@ impl SettleTracker {
             .collect();
         Scan {
             activity: st.activity,
+            own_activity: st.activity,
             busy,
             pokes,
             checks,
@@ -496,7 +573,7 @@ impl SettleTracker {
                 return Err(last_busy.join("；"));
             }
             let st = self.lock();
-            if st.activity == first.activity {
+            if st.activity == first.own_activity {
                 let _ = self
                     .changed
                     .wait_timeout(st, left.min(Duration::from_millis(1)))
@@ -679,6 +756,7 @@ pub fn park(spec: ParkSpec) -> ParkGuard {
         }
         let mut rec = spec.rec;
         merge_hints(&mut rec);
+        unit.last_park = Some(rec.what);
         unit.park = Some(rec);
         unit.parks = unit.parks.wrapping_add(1);
         tracker.bump(&mut st);
@@ -697,7 +775,16 @@ pub fn busy_scope() -> BusyScope {
     }
 }
 
-/// 目前執行緒是否綁定了單位（測試台自我檢查用）。
+/// 目前產品執行緒所屬測試台的假時鐘（測試台已啟用 `FakeClock::settle_on_advance` 時）。
+///
+/// 假裝置在開埠時記下它，之後測試執行緒注入 RX 之前先等到靜止（T1）；裝置由測試自行建立時也不必逐處接線。
+pub(crate) fn observer_clock() -> Option<Weak<FakeClock>> {
+    let tracker = CURRENT.with(|c| c.borrow().last().and_then(|(tracker, _)| tracker.upgrade()))?;
+    let observer = tracker.lock().observer.clone();
+    observer
+}
+
+/// 目前執行緒是否綁定了單位（測試執行緒沒有綁定；自動等待靜止只對測試執行緒生效）。
 pub fn bound() -> bool {
     CURRENT.with(|c| !c.borrow().is_empty())
 }
@@ -741,28 +828,34 @@ pub fn stall_until_ready<T: Send + 'static>(
     let _ = select.ready();
 }
 
-/// [`stall_until_ready`] 帶實時安全網的版本：以 stall 停放等 `release` 可讀，期限內就緒才在「忙」的狀態下取出
-/// （回傳型別與 `Receiver::recv_timeout` 相同，供原本以 `recv_timeout` 扣住執行緒的測試鉤子直接替換）。
-pub fn stall_recv_timeout<T: Send + 'static>(
+/// 腳本化停住（T3）並取出放行訊號：以 stall 停放等 `release` 可讀，就緒後才在「忙」的狀態下取出。放行端已全數消失
+/// 時回 `Err`（與 `Receiver::recv` 相同，由呼叫端決定是否失敗）。
+///
+/// 安全網（T2）：[`SETTLE_HARD_LIMIT`] 內沒有放行即 panic。扣住的目的是保證競爭窗口存在，期限若短到會在注入延遲或
+/// 高負載下先到，窗口就默默消失、測試卻照樣通過；因此上限只用來攔真的卡住，而且到期一律明確失敗。
+#[track_caller]
+pub fn stall_recv<T: Send + 'static>(
     what: &'static str,
     release: &crossbeam_channel::Receiver<T>,
-    timeout: Duration,
-) -> Result<T, crossbeam_channel::RecvTimeoutError> {
-    {
+) -> Result<T, crossbeam_channel::RecvError> {
+    stall_recv_within(what, release, SETTLE_HARD_LIMIT)
+}
+
+#[track_caller]
+fn stall_recv_within<T: Send + 'static>(
+    what: &'static str,
+    release: &crossbeam_channel::Receiver<T>,
+    limit: Duration,
+) -> Result<T, crossbeam_channel::RecvError> {
+    let ready = {
         let watched = release.clone();
         let _park = park(ParkSpec::new(what).stall().pending(move || !watched.is_empty()));
         let mut select = crossbeam_channel::Select::new();
         select.recv(release);
-        if select.ready_timeout(timeout).is_err() {
-            return Err(crossbeam_channel::RecvTimeoutError::Timeout);
-        }
-    }
-    release.try_recv().map_err(|error| match error {
-        crossbeam_channel::TryRecvError::Empty => crossbeam_channel::RecvTimeoutError::Timeout,
-        crossbeam_channel::TryRecvError::Disconnected => {
-            crossbeam_channel::RecvTimeoutError::Disconnected
-        }
-    })
+        select.ready_timeout(limit).is_ok()
+    };
+    assert!(ready, "刻意停住逾時（{limit:?} 內沒有放行）：{what}");
+    release.recv()
 }
 
 /// 延遲注入點（步驟 1：可重複的「變慢」手段）。
@@ -964,6 +1057,56 @@ mod tests {
     }
 
     #[test]
+    fn linked_tracker_is_part_of_settle() {
+        // 例如 EventEngine 以自己的假時鐘運作：服務端等待靜止時必須看得到 matcher 還在處理。
+        let service = SettleTracker::new();
+        let engine = SettleTracker::new();
+        let engine_now = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&engine_now);
+        assert!(settled(&service, 0).is_ok());
+        service.link(&engine, move || read.load(Ordering::SeqCst));
+        let unit = engine.unit("event matcher");
+        assert!(settled(&service, 0).unwrap_err().contains("單位 event matcher（未綁定）執行中"));
+        let bound = unit.bind();
+        {
+            // 期限以對方自己的時鐘判斷，與本端的時間無關。
+            let _park = park(ParkSpec::new("等工作").wake_at(100));
+            assert!(settled(&service, 1_000).is_ok());
+            engine_now.store(100, Ordering::SeqCst);
+            assert!(settled(&service, 0).unwrap_err().contains("期限 100 已到"));
+            engine_now.store(0, Ordering::SeqCst);
+            // 項目與檢查一併計入；本端宣告的排除同樣適用。
+            let token = engine.token("event line");
+            assert!(settled(&service, 0).unwrap_err().contains("項目 event line 尚有 1 筆"));
+            let guard = service.exclude("event ");
+            assert!(settled(&service, 0).is_ok());
+            drop(guard);
+            drop(token);
+            let seen = Arc::new(AtomicU64::new(0));
+            let record = Arc::clone(&seen);
+            engine_now.store(42, Ordering::SeqCst);
+            let check = engine.register_check("engine", move |now| {
+                record.store(now, Ordering::SeqCst);
+                None
+            });
+            assert!(settled(&service, 0).is_ok());
+            assert_eq!(seen.load(Ordering::SeqCst), 42, "檢查收到對方自己的時間");
+            drop(check);
+        }
+        assert!(settled(&service, 0).is_err(), "對方回到忙碌");
+        assert_eq!(engine.running_units("event ", 0), ["event matcher"], "停放中的單位仍未結束");
+        assert!(engine.running_units("attach ", 0).is_empty());
+        {
+            let _stall = park(ParkSpec::new("刻意停住").stall());
+            assert!(engine.running_units("event ", 0).is_empty(), "刻意停住者不計入");
+        }
+        drop(bound);
+        drop(unit);
+        drop(engine);
+        assert!(settled(&service, 0).is_ok(), "對方已消失即不再計入");
+    }
+
+    #[test]
     fn poke_is_called_for_due_waiters_and_poison_is_reported() {
         let t = SettleTracker::new();
         let pokes = Arc::new(AtomicU64::new(0));
@@ -1041,6 +1184,24 @@ mod tests {
         go_tx.send(()).unwrap();
         worker.join().unwrap();
         assert!(settled(&t, 0).is_ok());
+    }
+
+    #[test]
+    fn stall_recv_is_bounded_and_fails_loudly() {
+        // 放行：取出訊號；放行端消失：回 Err，不等安全網。
+        let (tx, rx) = crossbeam_channel::bounded::<u8>(1);
+        tx.send(7).unwrap();
+        assert_eq!(stall_recv_within("放行", &rx, SHORT), Ok(7));
+        drop(tx);
+        assert!(stall_recv_within("放行端消失", &rx, SETTLE_HARD_LIMIT).is_err());
+
+        // 沒有人放行：到安全網即明確失敗，不得無限等待，也不得默默放行（競爭窗口會無聲消失）。
+        let (_keep, never) = crossbeam_channel::bounded::<u8>(1);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = stall_recv_within("永不放行", &never, SHORT);
+        }));
+        let message = *caught.expect_err("逾時必須失敗").downcast::<String>().expect("panic 訊息");
+        assert!(message.contains("永不放行"), "{message}");
     }
 
     #[test]

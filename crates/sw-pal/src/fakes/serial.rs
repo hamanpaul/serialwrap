@@ -357,6 +357,8 @@ pub(crate) struct FakeDeviceInner {
     tx_matches: Mutex<Vec<(SimpleRegex, Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>)>>,
     tx_match_cursor: Mutex<usize>,
     line: Arc<FakeLineControl>,
+    /// 開過本裝置的測試台的假時鐘：測試執行緒注入 RX 之前先等到靜止（T1）。
+    observer: Mutex<Option<std::sync::Weak<crate::fakes::FakeClock>>>,
 }
 
 impl FakeDeviceInner {
@@ -402,6 +404,7 @@ impl FakeDeviceInner {
             tx_matches: Mutex::new(Vec::new()),
             tx_match_cursor: Mutex::new(0),
             line: Arc::new(FakeLineControl::default()),
+            observer: Mutex::new(None),
         }
     }
 }
@@ -636,6 +639,9 @@ impl SerialBackend for FakeSerialBackend {
         }
 
         inner.opens.fetch_add(1, Ordering::SeqCst);
+        if let Some(clock) = settle::observer_clock() {
+            *inner.observer.lock().unwrap_or_else(|e| e.into_inner()) = Some(clock);
+        }
         inner
             .configs
             .lock()
@@ -676,7 +682,21 @@ impl FakeDevice {
     }
 
     /// 注入 RX bytes（reader 可讀）。
+    ///
+    /// 測試執行緒呼叫、且裝置由啟用 `FakeClock::settle_on_advance` 的測試台開過時，先等到靜止再注入（T1）。刻意要在
+    /// 「還沒處理完」時注入者用 [`FakeDevice::push_rx_now`]。
     pub fn push_rx(&self, bytes: &[u8]) {
+        if !settle::bound() {
+            let clock = self.inner.observer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(clock) = clock.and_then(|clock| clock.upgrade()) {
+                clock.settle("注入 RX 之前");
+            }
+        }
+        self.push_rx_now(bytes);
+    }
+
+    /// 不等靜止、立即注入（T7）：呼叫端須註明競爭窗口由什麼保證。
+    pub fn push_rx_now(&self, bytes: &[u8]) {
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let mut rx = self.inner.rx.lock().unwrap_or_else(|e| e.into_inner());
         rx.extend(bytes);
