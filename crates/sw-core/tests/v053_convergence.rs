@@ -1463,6 +1463,11 @@ impl Sim {
             self.violations
                 .push((format!("Q4:殘留 {}", residual.join("+")), sig.clone()));
         }
+        // `released_by` 等三個公開欄位只屬於 RELEASED；離開 RELEASED 卻還帶著，用戶端會以為裝置仍交在別人手上。
+        if p.released_provenance && p.state != "Released" && !stalled {
+            self.violations
+                .push(("RELEASED 欄位殘留".into(), sig.clone()));
+        }
         if let Some((opens_at, failures_at)) = self.owe {
             let released = p.state == "Released";
             if self.online.is_some() && !released && !stalled {
@@ -1727,6 +1732,31 @@ fn explore(start: StartPoint) -> (Found, Stats) {
 
 /// 同時執行的起點數（同一個測試行程內的執行緒；每個起點的 BFS 本身是決定性的）。
 const WORKERS: usize = 8;
+
+/// 0.5.3 收斂（V053-31e90ff-1；348feab2 之後的退步）：RELEASED 上的 `device.attach` 開埠失敗後，unreleased 落盤回條到達前
+/// 裝置拔插並已開始重新開埠。`released_by` 等欄位在開埠失敗當下就清除（Python `attach_device`，
+/// `origin/main:sw_core/session_manager.py:3528-3560`），不得等落盤回條、更不得因為 session 已由別的事件接手而留下。
+#[test]
+fn v053_failed_device_attach_clears_released_fields_at_once() {
+    for saved in [true, false] {
+        let start = (Start::Released, false, &[][..]);
+        let failed = [Act::DeviceAttach, Act::Open(0, OpenRes::Other)];
+        let (sim, _) = replay(start, &failed);
+        let p = sim.probe();
+        assert_eq!(p.state, "Detached");
+        assert!(p.pending_commit, "前置：落盤回條還沒到");
+        assert!(!p.released_provenance, "開埠失敗當下就清除");
+        let mut path = failed.to_vec();
+        path.extend([Act::Replug, Act::Commit(0, saved)]);
+        let (mut sim, _) = replay(start, &path);
+        sim.drive_defaults();
+        sim.check_quiescent();
+        assert!(sim.violations.is_empty(), "saved={saved}：{:?}", sim.violations);
+        let p = sim.probe();
+        assert!(p.bridge, "插回後接上：{p:?}");
+        assert!(!p.released_provenance, "saved={saved}：{p:?}");
+    }
+}
 
 #[test]
 fn v053_convergence_actor_exhaustive() {

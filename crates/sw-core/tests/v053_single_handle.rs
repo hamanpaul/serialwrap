@@ -3028,47 +3028,77 @@ fn v053_release_during_parked_close_for_bind_converges() {
 /// 0.5.3 收斂（Q1、Q2，與 [`v053_release_during_parked_close_for_bind_converges`] 同型）：佔位退休落盤失敗、還沒把 handle 存回
 /// parked 之前，COM0 已改綁到這塊板並收到 release；release 把等待登記在仍在途的交接作業上。作業必須走一般的取消收尾：關閉
 /// handle、移出在途表並結算這筆等待。
+///
+/// 改綁引發的 COM0 自己的開埠，可能先於、也可能晚於交接 handle 的關閉才登記，兩種先後各固定一次：先登記者因 by_id 還被占用
+/// 而不開（只有交接那一次開關）；晚登記者真的開一次，再因 release 取消而關閉，兩個 handle 不重疊。
 #[test]
 fn v053_release_during_placeholder_retire_failure_converges() {
-    let (m, device, placeholder) = placeholder_rig();
-    let (hook, entered, resume) = gate();
-    m.mgr
-        .set_placeholder_retire_post_persist_hook_for_test(RIG_BY_ID, hook);
-    m.fs.fail_next_atomic_write(no_space());
-    let mgr = m.mgr.clone();
-    let attach = std::thread::spawn(move || mgr.attach_released_placeholder(&placeholder, false));
-    entered.recv_timeout(RPC).expect("退休落盤已失敗");
-    let sid = m.mgr.resolve("COM0").expect("COM0");
-    let bound = m.mgr.bind(&sid, RIG_BY_ID).expect("改綁");
-    assert_eq!(bound.get("ok"), Some(&PyValue::Bool(true)), "{bound:?}");
-    let release = {
-        let (mgr, sid) = (m.mgr.clone(), sid.clone());
-        std::thread::spawn(move || mgr.route(&sid, release(), RPC))
-    };
-    wait_until("release 受理並等交接作業", || {
-        m.state_of("COM0").as_deref() == Some("RECOVERING")
-    });
-    assert!(device.is_open(), "前置：handle 還在交接作業手上");
-    resume.send(()).expect("放行退休的收尾");
-    let attached = attach.join().expect("佔位 attach 執行緒");
-    assert!(attached.is_err(), "落盤失敗照舊回例外：{attached:?}");
-    let released = release
-        .join()
-        .expect("release 執行緒")
-        .expect("release 回覆");
-    assert_eq!(
-        released.get("ok"),
-        Some(&PyValue::Bool(true)),
-        "{released:?}"
-    );
-    m.wait_state("COM0", "RELEASED");
-    wait_until("交接作業收尾", || {
-        m.mgr.background_idle_for_test()
-            && !m.mgr.has_inflight_attach_for_test(RIG_BY_ID)
-            && m.mgr.custody_for_test(RIG_BY_ID).is_none()
-    });
-    assert!(!device.is_open(), "release 回覆時 handle 已關閉");
-    assert_eq!((device.open_count(), device.close_count()), (1, 1));
+    for own_open_late in [false, true] {
+        let (m, device, placeholder) = placeholder_rig();
+        let (hook, entered, resume) = gate();
+        m.mgr
+            .set_placeholder_retire_post_persist_hook_for_test(RIG_BY_ID, hook);
+        m.fs.fail_next_atomic_write(no_space());
+        let mgr = m.mgr.clone();
+        let attach =
+            std::thread::spawn(move || mgr.attach_released_placeholder(&placeholder, false));
+        entered.recv_timeout(RPC).expect("退休落盤已失敗");
+        let own_open = own_open_late.then(|| {
+            let (hook, entered, resume) = gate();
+            m.mgr.set_open_bridge_pre_take_hook_for_test(hook);
+            (entered, resume)
+        });
+        let sid = m.mgr.resolve("COM0").expect("COM0");
+        let bound = m.mgr.bind(&sid, RIG_BY_ID).expect("改綁");
+        assert_eq!(bound.get("ok"), Some(&PyValue::Bool(true)), "{bound:?}");
+        match &own_open {
+            Some((entered, _)) => entered.recv_timeout(RPC).expect("COM0 的開埠停在登記之前"),
+            None => wait_until("COM0 自己的開埠結束", || {
+                m.mgr.background_jobs_for_test() == 1
+                    && m.state_of("COM0").as_deref() == Some("DETACHED")
+            }),
+        }
+        let release = {
+            let (mgr, sid) = (m.mgr.clone(), sid.clone());
+            std::thread::spawn(move || mgr.route(&sid, release(), RPC))
+        };
+        wait_until("release 受理並等交接作業", || {
+            m.state_of("COM0").as_deref() == Some("RECOVERING")
+        });
+        assert!(device.is_open(), "前置：handle 還在交接作業手上");
+        resume.send(()).expect("放行退休的收尾");
+        let attached = attach.join().expect("佔位 attach 執行緒");
+        assert!(attached.is_err(), "落盤失敗照舊回例外：{attached:?}");
+        if let Some((_, resume)) = own_open {
+            wait_until("交接的 handle 關閉並結算", || {
+                device.close_count() == 1 && m.mgr.custody_for_test(RIG_BY_ID).is_none()
+            });
+            resume.send(()).expect("放行 COM0 的開埠");
+        }
+        let released = release
+            .join()
+            .expect("release 執行緒")
+            .expect("release 回覆");
+        assert_eq!(
+            released.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "{released:?}"
+        );
+        m.wait_state("COM0", "RELEASED");
+        wait_until("交接作業收尾", || {
+            m.mgr.background_idle_for_test()
+                && !m.mgr.has_inflight_attach_for_test(RIG_BY_ID)
+                && m.mgr.custody_for_test(RIG_BY_ID).is_none()
+        });
+        assert!(!device.is_open(), "release 回覆時 handle 已關閉");
+        // 晚登記的那次開埠從 0 個 handle 開始（上面已確認交接 handle 關閉並結算才放行）。
+        let expected = if own_open_late { (2, 2) } else { (1, 1) };
+        assert_eq!(
+            (device.open_count(), device.close_count()),
+            expected,
+            "own_open_late={own_open_late}"
+        );
+    }
 }
 
 /// 0.5.3 收斂（Q4、Q5；manager 窮舉找到）：佔位退休的落盤期間（成功或失敗）COM0 改綁到這塊板，交接作業必須把手上的同一個
@@ -3168,6 +3198,87 @@ fn v053_clear_during_retarget_close_opens_new_path_once() {
         });
         assert!(violations.is_empty(), "{during:?}：{violations:?}");
     }
+}
+
+/// 0.5.3 收斂（Q5；V053-31e90ff-3，兩塊板）：同一次更新裡，A 板消失、它的 parked handle 還在關閉時，B 板已改指寫入裝置表；
+/// 期間 B 的 clear 以目前路徑開埠。熱插處理接著才輪到 B 的改指通知，它說的是舊路徑，不得取消這次開埠再重開。
+#[test]
+fn v053_clear_on_other_board_during_parked_close_keeps_its_open() {
+    const BY_ID_B: &str = "/s/by-id/usb-B";
+    const B_OLD: &str = "/dev/ttyB-OLD";
+    const B_NEW: &str = "/dev/ttyB-NEW";
+    let w = RigWorld::parked();
+    let m = &w.m;
+    let old = m.add_device_at(BY_ID_B, B_OLD);
+    install_shell_replies(&old);
+    m.mgr.update_devices(&m.snapshot());
+    let com = || {
+        m.mgr.list_sessions().into_iter().find_map(|session| {
+            (s_of(&session, "device_by_id").as_deref() == Some(BY_ID_B))
+                .then(|| s_of(&session, "com"))
+                .flatten()
+        })
+    };
+    wait_until("B 板接上", || {
+        com().is_some_and(|com| {
+            matches!(m.state_of(&com).as_deref(), Some("ATTACHED" | "READY"))
+        })
+    });
+    let com = com().expect("B 板的 session");
+    wait_until("B 板的背景工作結束", || m.mgr.background_idle_for_test());
+
+    let new = m.serial.add_device(B_NEW);
+    install_shell_replies(&new);
+    m.serial.block_open(B_NEW);
+    let gate_new = Pause {
+        serial: m.serial.clone(),
+        gate: Some(B_NEW.into()),
+        resume: None,
+    };
+    let device_a = m.device(RIG_OLD);
+    let _release_close = ReleaseClose(device_a.clone());
+    device_a.pause_next_close();
+    let online: Vec<_> = m
+        .snapshot()
+        .into_iter()
+        .filter(|(by_id, _)| by_id == BY_ID_B)
+        .map(|(by_id, mut info)| {
+            info.real_path = B_NEW.to_string();
+            (by_id, info)
+        })
+        .collect();
+    assert_eq!(online.len(), 1, "快照只剩改指後的 B 板");
+    let mgr = m.mgr.clone();
+    let update = std::thread::spawn(move || mgr.update_devices(&online));
+    assert!(device_a.wait_paused(RPC), "A 板的 parked handle 停在關閉途中");
+    let clear = {
+        let (mgr, sid) = (m.mgr.clone(), m.mgr.resolve(&com).expect("B 板的 sid"));
+        std::thread::spawn(move || mgr.route(&sid, SessionRequest::Clear, RPC))
+    };
+    wait_until("B 板的 clear 以新路徑開埠", || {
+        m.mgr
+            .custody_for_test(BY_ID_B)
+            .is_some_and(|rec| rec.real_path == B_NEW)
+            && m.serial.open_attempts(B_NEW) == 1
+    });
+    device_a.release_pause();
+    update.join().expect("裝置更新執行緒");
+    let mut gate_new = gate_new;
+    gate_new.resume();
+    let cleared = clear.join().expect("clear 執行緒").expect("clear 回覆");
+    assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
+    wait_until("B 板在新路徑接上並靜止", || {
+        m.mgr.background_idle_for_test()
+            && m.mgr.custody_for_test(BY_ID_B).is_none()
+            && !m.mgr.has_inflight_attach_for_test(BY_ID_B)
+            && matches!(m.state_of(&com).as_deref(), Some("ATTACHED" | "READY"))
+    });
+    assert!(new.is_open());
+    assert_eq!(
+        (m.serial.open_attempts(B_NEW), new.open_count(), new.close_count()),
+        (1, 1, 0),
+        "只以新路徑開一次，沒有取消再重開"
+    );
 }
 
 /// 0.5.3 收斂（Q4；manager 窮舉找到）：改綁落盤失敗留下的 parked handle，由使用者的下一次 `session.attach` 接手。actor 改綁

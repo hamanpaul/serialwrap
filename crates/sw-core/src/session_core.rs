@@ -1087,6 +1087,8 @@ struct PendingBindCommit {
 pub struct ConvergenceProbe {
     pub state: String,
     pub last_error: Option<String>,
+    /// `released_by`／`released_at`／`released_reason` 任一還有值。
+    pub released_provenance: bool,
     pub bridge: bool,
     pub open_in_flight: bool,
     pub open_real_path: Option<String>,
@@ -2345,6 +2347,9 @@ impl SessionCore {
         ConvergenceProbe {
             state: format!("{:?}", self.state),
             last_error: self.last_error.clone(),
+            released_provenance: self.released_by.is_some()
+                || self.released_at.is_some()
+                || self.released_reason != PyValue::Null,
             bridge: self.generations.conn_epoch.is_some(),
             open_in_flight: self.open_in_flight(),
             open_real_path: self.open_real_path.clone(),
