@@ -434,7 +434,7 @@ rust_records:
       stderr: "丟棄；WARNING 以上（與已啟用的 INFO／DEBUG）由記錄檔保留。參數與 allowlist 錯誤、STATE_DIR 無法建立，以及 Rust runtime 的 abort 訊息仍只在 stderr"
     - launch: "serialwrap daemon start --foreground／直接執行 serialwrapd"
       stderr: "繼承啟動者終端；記錄檔照寫"
-  redaction: "不記錄帳密、命令內容（cmd）、completion_regex 等命令參數、UART 資料（含錯誤訊息轉述）、設定檔內容與環境變數值；允許 COM、by-id、裝置路徑、session id、cmd_id、method 名稱、錯誤碼，以及 L4 要求的執行期路徑（state／run／wal 目錄、實例鎖、endpoint）"
+  redaction: "不記錄帳密、命令內容（cmd）、completion_regex 等命令參數、UART 資料（含錯誤訊息轉述）、YAML 解析錯誤引用的檔案內容與環境變數值；允許 COM、by-id、裝置路徑、session id、cmd_id、method 名稱、錯誤碼、profile 的 env_file 路徑（既有 WARNING），以及執行期路徑與 endpoint（state／run／wal 目錄、實例鎖；即使由環境變數指定，L4 要求記錄）"
   records:
     - id: log_level_invalid
       level: WARNING

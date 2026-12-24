@@ -692,11 +692,12 @@ daemon 的啟停、endpoint、取鎖、session 狀態轉移、閘門與裝置變
 INFO 記錄啟停（`daemon_start`／`daemon_lock`／`daemon_listening`／`daemon_stopping`／`daemon_stop`）、
 `session_state`（含觸發事件與 last_error 代碼）、`session_gate`（quiet、boot_evidence、reconfirm、bootloader 進出）
 與 `device_added`／`device_removed`／`device_changed`；DEBUG 另記每個 RPC 的 method、耗時、結果與 error_code、
-連線開關與 reprobe 排程。記錄不含帳密、命令內容、completion_regex、UART 資料、設定檔內容與環境變數值；
-後端環境變數、endpoint 與 YAML 錯誤在 stderr 照舊帶原值，記錄檔只留變數或來源名稱、錯誤類別與行列位置。
+連線開關與 reprobe 排程。記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值
+（執行期路徑、實例鎖與生效的 endpoint 除外，即使由環境變數指定也會記錄）。後端環境變數、無效 endpoint 與 YAML 解析錯誤
+在 stderr 照舊帶原值，記錄檔只留變數或來源名稱、錯誤類別與行列位置。
 
 寫檔由獨立執行緒處理：RPC、RX 與 session 事件只把記錄放進有界佇列（1 MiB，其中 256 KiB 保留給 WARNING 以上），
-不等磁碟；磁碟停住而佇列滿時捨棄新記錄。daemon 停止時最多等 2 秒讓記錄寫完。
+不等磁碟；磁碟停住而佇列滿時捨棄新記錄。daemon 停止時在釋放實例鎖前與行程結束前各等記錄寫完，每次最多 2 秒。
 quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `action=exit`（最遲約 1 秒）。
 
 **排查**
