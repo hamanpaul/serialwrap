@@ -18,7 +18,9 @@ use sw_core::state_store::{LoadedState, ReleasedRow};
 use sw_pal::device_source::windows_model::{RegistryView, SERIALCOMM_KEY};
 use sw_pal::device_source::WindowsDeviceSource;
 use sw_pal::fakes::clock::FakeClock;
-use sw_pal::traits::{DeviceInfo, DeviceSource, PalResult};
+use sw_pal::traits::{
+    DeviceInfo, DeviceSource, HolderReport, HolderScanStatus, OpenError, PalError, PalResult, WatcherEvent,
+};
 use sw_proto::pyjson::{loads, PyDict, PyInt, PyValue};
 
 const A: &str = "/s/by-id/usb-A";
@@ -1869,6 +1871,322 @@ fn i420_h8_no_automatic_path_stops_online_session() {
     assert_eq!((dev.open_count(), dev.close_count()), (opens, closes), "COM1 不得被中斷");
     assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
     assert_eq!(h5_hits(&m).len(), 1, "{:?}", m.warnings());
+}
+
+// ───────────────────────────── 等待名稱穩定與手動接上、偵測在途的交錯 ─────────────────────────────
+
+/// 送出 watcher 的 `Tick`（掃描內容沒有變更的一輪；正式 watcher 此時不送 `Delta`）並處理完。
+fn unchanged_scan(m: &ManagerRig) {
+    m.mgr
+        .watcher_sender()
+        .send(WatcherEvent::Tick)
+        .expect("watcher tick 應排入");
+    m.mgr.on_tick();
+}
+
+/// 動態 COM1 接上宣告板之後拔除，再以 by-id 先出現的一次掃描插回：COM1 為 DETACHED、板子正在等待名稱穩定（H1）。
+fn com1_board_waiting_after_replug(m: &ManagerRig) -> sw_pal::fakes::serial::FakeDevice {
+    let dev = dynamic_com1_on_declared_board(m);
+    m.mgr.update_devices(&[]);
+    m.wait_state("COM1", "DETACHED");
+    let attempts = m.serial.open_attempts(REAL_A);
+    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"), "第一次掃描仍在等待");
+    assert_eq!(m.serial.open_attempts(REAL_A), attempts, "等待期間不得自動開埠");
+    dev
+}
+
+/// 可以把 DETACHED 的 session 接回來的手動請求。
+fn manual_attach_requests() -> [(&'static str, SessionRequest); 3] {
+    [
+        ("device.attach", SessionRequest::DeviceAttach { force: false }),
+        ("session.attach", SessionRequest::SessionAttach),
+        (
+            "session.recover",
+            SessionRequest::Recover {
+                timeout_s: 2.0,
+                force: false,
+            },
+        ),
+    ]
+}
+
+/// COM1 持有宣告板時的共同斷言：COM1 維持 READY、沒有多開或關閉、COM0 未接上、H5 的 WARNING 只有一筆。
+fn assert_com1_keeps_board(
+    m: &ManagerRig,
+    dev: &sw_pal::fakes::serial::FakeDevice,
+    counts: (usize, usize),
+    what: &str,
+) {
+    // 經 actor 請求通道查詢，之前送出的事件都已處理。
+    assert_eq!(m.state_of("COM1").as_deref(), Some("READY"), "{what}：{:?}", sessions_view(m));
+    assert_eq!((dev.open_count(), dev.close_count()), counts, "{what}：COM1 不得被中斷");
+    assert_eq!(s_of(&m.session("COM1"), "device_by_id").as_deref(), Some(A), "{what}");
+    assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{what}：{:?}", sessions_view(m));
+    assert_eq!(h5_hits(m).len(), 1, "{what}：{:?}", m.warnings());
+}
+
+/// H1／H8：板子等待名稱穩定期間，使用者以 `device.attach`／`session.attach`／`session.recover` 把原本持有它的動態 COM1
+/// 接回並 READY → 等待到此結束；之後才出現宣告名稱時依 H5 不換手，COM1 不得被停止。
+#[test]
+fn i420_h8_manual_attach_while_waiting_is_not_taken_by_late_alias() {
+    for (what, req) in manual_attach_requests() {
+        let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+        let dev = com1_board_waiting_after_replug(&m);
+        let sid1 = m.mgr.resolve("COM1").expect("COM1");
+        let r = ok_reply(m.mgr.route(&sid1, req, RPC));
+        assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{what}：板子在線，應可接上：{r:?}");
+        m.wait_state("COM1", "READY");
+        let counts = (dev.open_count(), dev.close_count());
+        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        assert_com1_keeps_board(&m, &dev, counts, what);
+    }
+}
+
+/// H1／H8：同上，但宣告名稱在手動接上仍開埠進行中（後端尚未返回）時就出現 → 仍由 COM1 接上，實體裝置沒有第二次開埠。
+#[test]
+fn i420_h8_manual_attach_in_progress_is_not_taken_by_late_alias() {
+    for (what, req) in manual_attach_requests() {
+        let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+        let dev = com1_board_waiting_after_replug(&m);
+        let sid1 = m.mgr.resolve("COM1").expect("COM1");
+        let attempts = m.serial.open_attempts(REAL_A);
+        m.serial.block_open(REAL_A);
+        let mgr = m.mgr.clone();
+        let rpc = std::thread::spawn(move || mgr.route(&sid1, req, RPC));
+        wait_until(&format!("{what}：COM1 的開埠卡在後端"), || {
+            m.serial.open_attempts(REAL_A) > attempts
+        });
+        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        assert_eq!(
+            m.serial.open_attempts(REAL_A),
+            attempts + 1,
+            "{what}：開埠在途時不得由別的 session 再開同一實體裝置"
+        );
+        m.serial.release_open(REAL_A);
+        let r = ok_reply(rpc.join().expect("RPC 執行緒"));
+        assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{what}：{r:?}");
+        m.wait_state("COM1", "READY");
+        let counts = (dev.open_count(), dev.close_count());
+        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        assert_eq!(m.serial.open_attempts(REAL_A), attempts + 1, "{what}：實體裝置只再開一次");
+        assert_com1_keeps_board(&m, &dev, counts, what);
+    }
+}
+
+/// H1：等待中的板子被外部程式占用時，`device.attach` 仍由該請求自己開埠並如實回 `DEVICE_STILL_HELD`（不因結束等待而
+/// 改成先回成功）；占用解除後再接一次即 READY。
+#[test]
+fn i420_h1_device_attach_while_waiting_still_reports_holder() {
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    com1_board_waiting_after_replug(&m);
+    let sid1 = m.mgr.resolve("COM1").expect("COM1");
+    let attempts = m.serial.open_attempts(REAL_A);
+    let report = |pids: Vec<u32>| HolderReport {
+        pids,
+        holder_unknown: false,
+        status: HolderScanStatus::Ok,
+    };
+    m.serial.set_probe_holders(REAL_A, report(vec![4242]));
+    let r = ok_reply(m.mgr.route(&sid1, SessionRequest::DeviceAttach { force: false }, RPC));
+    assert_eq!(s_of(&r, "error_code").as_deref(), Some("DEVICE_STILL_HELD"), "{r:?}");
+    assert_eq!(m.serial.open_attempts(REAL_A), attempts, "占用中不得開埠");
+    m.serial.set_probe_holders(REAL_A, report(Vec::new()));
+    let r = ok_reply(m.mgr.route(&sid1, SessionRequest::DeviceAttach { force: false }, RPC));
+    assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
+    m.wait_state("COM1", "READY");
+}
+
+/// 令第一個動態偵測（PROBE）停在送出前；回傳（已進入、放行）兩個通道。
+fn pause_first_probe(
+    m: &ManagerRig,
+) -> (crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<()>) {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    m.mgr.set_probe_pre_submit_hook_for_test(Box::new(move || {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = entered_tx.send(());
+            let _ = go_rx.recv_timeout(Duration::from_secs(30));
+        }
+    }));
+    (entered_rx, go_tx)
+}
+
+/// H1／H5：名稱穩定後動態偵測已持有 handle、session 尚未建立時才出現宣告名稱 → 不撤銷偵測、不由 COM0 另開同一實體裝置；
+/// 偵測完成後由動態 COM1 持有。別名那次掃描之後裝置集合不再變更（watcher 只送 Tick），仍要記一筆 H5 的 WARNING。
+#[test]
+fn i420_h5_late_alias_during_detection_keeps_single_handle_and_warns() {
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    let dev = shell_device(&m, REAL_A);
+    start_with(&m, &[]);
+    m.wait_state("COM0", "DETACHED");
+    let (entered, go) = pause_first_probe(&m);
+    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("動態偵測應停在 PROBE 送出前");
+    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
+    assert_eq!(m.serial.open_attempts(REAL_A), 1, "偵測持有 handle 時不得另開");
+    go.send(()).expect("放行偵測");
+    m.wait_state("COM1", "READY");
+    wait_until("偵測作業收尾", || !m.mgr.has_inflight_attach_for_test(A));
+    let counts = (dev.open_count(), dev.close_count());
+    unchanged_scan(&m);
+    unchanged_scan(&m);
+    assert_eq!(m.serial.open_attempts(REAL_A), 1, "實體裝置只開一次");
+    assert_com1_keeps_board(&m, &dev, counts, "偵測在途時別名晚出現");
+}
+
+/// H1：同上，但偵測結束時 session 數已滿、沒有建立 session → 板子不得停在未接上：之後的掃描（內容不變，watcher 只送
+/// Tick）依目前的名稱重新判斷歸屬，回宣告它的 COM0；偵測的 handle 先關閉，才由 COM0 開埠。
+#[test]
+fn i420_h1_late_alias_during_detection_without_session_returns_to_declared_com() {
+    let yaml = format!("defaults:\n  max_sessions: 2\n{}", yaml_p());
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+    let dev = shell_device(&m, REAL_A);
+    shell_device(&m, REAL_B);
+    start_with(&m, &[]);
+    m.wait_state("COM0", "DETACHED");
+    let (entered, go) = pause_first_probe(&m);
+    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    entered
+        .recv_timeout(Duration::from_secs(10))
+        .expect("動態偵測應停在 PROBE 送出前");
+    let both = [board(A, &[DECL_P], REAL_A), board(B, &[], REAL_B)];
+    m.mgr.update_devices(&both);
+    m.mgr.update_devices(&both);
+    assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
+    m.wait_state("COM1", "READY");
+    assert_eq!(m.serial.open_attempts(REAL_A), 1, "偵測持有 handle 時不得另開");
+    go.send(()).expect("放行偵測");
+    wait_until("偵測作業收尾", || !m.mgr.has_inflight_attach_for_test(A));
+    unchanged_scan(&m);
+    m.wait_state("COM0", "READY");
+    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
+    assert_eq!(m.mgr.counts().0, 2, "{:?}", sessions_view(&m));
+    assert_eq!(dev.open_attempts(), dev.open_count(), "同一實體裝置只有一個 reader");
+    assert_eq!(dev.open_count(), 2, "偵測與 COM0 各開一次");
+}
+
+/// H1：宣告板在線（COM0 以 by-path READY）時於一個掃描間隔內重新列舉、沿用同一個 tty 名稱，下一次掃描只看到 by-id →
+/// 宣告的 COM0 已離線、by-id 是未知裝置，照樣先等名稱穩定；再下一次掃描出現 by-path 即回 COM0，沒有動態 session。
+#[test]
+fn i420_h1_reenumeration_on_same_tty_still_waits_for_declared_name() {
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    shell_device(&m, REAL_A);
+    start_with(&m, &[board(A, &[DECL_P], REAL_A)]);
+    m.wait_state("COM0", "READY");
+    let workers = m.mgr.spawned_worker_count();
+    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    m.wait_state("COM0", "DETACHED");
+    assert_eq!(
+        m.mgr.spawned_worker_count(),
+        workers,
+        "宣告的 target 已離線，未知名稱的第一次掃描不得開始 attach：{:?}",
+        sessions_view(&m)
+    );
+    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    m.wait_state("COM0", "READY");
+    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
+    assert_eq!(m.mgr.counts().0, 1, "不得出現動態 session：{:?}", sessions_view(&m));
+}
+
+/// COM0 以舊 override（同一塊板的 by-id `A`）在線、宣告名稱 `DECL_P` 已在掃描中（H6：在線期間不重新開埠）。
+fn com0_online_by_legacy_override() -> (ManagerRig, sw_pal::fakes::serial::FakeDevice) {
+    let mut loaded = LoadedState::default();
+    loaded.bindings.insert("t:COM0".into(), A.into());
+    let m = ManagerRig::with(&yaml_p(), loaded, None);
+    let dev = shell_device(&m, REAL_A);
+    start_with(&m, &[board(A, &[], REAL_A)]);
+    m.wait_state("COM0", "READY");
+    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    assert_eq!(m.state_of("COM0").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
+    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(A));
+    (m, dev)
+}
+
+/// H6 重新 attach 之後的共同斷言：COM0 照宣告值 READY、override 清掉並落盤、只有一個 reader、沒有別的 session。
+fn assert_h6_normalized(m: &ManagerRig, dev: &sw_pal::fakes::serial::FakeDevice, what: &str) {
+    wait_until(&format!("{what}：COM0 照宣告值 READY"), || {
+        let s = m.session("COM0");
+        s_of(&s, "state").as_deref() == Some("READY")
+            && s_of(&s, "device_by_id").as_deref() == Some(DECL_P)
+    });
+    wait_until(&format!("{what}：override 清掉並落盤"), || {
+        !m.load_state_now().bindings.contains_key("t:COM0")
+    });
+    assert_eq!(m.mgr.counts().0, 1, "{what}：{:?}", sessions_view(m));
+    assert_eq!(dev.open_attempts(), dev.open_count(), "{what}：同一實體裝置只有一個 reader");
+}
+
+/// H6（下次 attach，不拔插）：`session clear` 關閉舊 bridge 後重新 attach → 照宣告值接上並清掉 override。
+#[test]
+fn i420_h6_clear_reattach_uses_declared_name() {
+    let (m, dev) = com0_online_by_legacy_override();
+    let sid = m.mgr.resolve("COM0").expect("COM0");
+    let r = ok_reply(m.mgr.route(&sid, SessionRequest::Clear, RPC));
+    assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
+    unchanged_scan(&m);
+    assert_h6_normalized(&m, &dev, "session clear");
+}
+
+/// H6（下次 attach，不拔插）：`session recover --force` 排空舊 bridge 後重新 attach → 照宣告值接上並清掉 override；
+/// RPC 仍回報恢復成功（輪詢由假時鐘推進）。
+#[test]
+fn i420_h6_force_recover_reattach_uses_declared_name() {
+    let (m, dev) = com0_online_by_legacy_override();
+    let sid = m.mgr.resolve("COM0").expect("COM0");
+    let closes = dev.close_count();
+    let mgr = m.mgr.clone();
+    let rpc = std::thread::spawn(move || {
+        mgr.route(
+            &sid,
+            SessionRequest::Recover {
+                timeout_s: 2.0,
+                force: true,
+            },
+            Duration::from_secs(20),
+        )
+    });
+    wait_until("舊 bridge 已關閉", || dev.close_count() > closes);
+    assert_h6_normalized(&m, &dev, "session recover --force");
+    wait_until("force recover 回覆", || {
+        m.clock.advance(Duration::from_secs(1));
+        rpc.is_finished()
+    });
+    let r = ok_reply(rpc.join().expect("RPC 執行緒"));
+    assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
+}
+
+/// H6（下次 attach，不拔插）：COM0 照舊 override 開埠失敗而停在 DETACHED，之後宣告名稱出現；使用者手動接上
+/// （`device.attach`／`session.attach`／`session.recover`）→ 照宣告值接上並清掉 override。
+#[test]
+fn i420_h6_manual_attach_of_detached_target_uses_declared_name() {
+    for (what, req) in manual_attach_requests() {
+        let mut loaded = LoadedState::default();
+        loaded.bindings.insert("t:COM0".into(), A.into());
+        let m = ManagerRig::with(&yaml_p(), loaded, None);
+        let dev = shell_device(&m, REAL_A);
+        m.serial.fail_next_open(
+            REAL_A,
+            OpenError::Other(PalError::io(5, "[Errno 5] Input/output error")),
+        );
+        start_with(&m, &[board(A, &[], REAL_A)]);
+        wait_until(&format!("{what}：第一次開埠失敗"), || {
+            m.serial.open_attempts(REAL_A) >= 1 && m.state_of("COM0").as_deref() == Some("DETACHED")
+        });
+        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{what}：{:?}", sessions_view(&m));
+        let sid = m.mgr.resolve("COM0").expect("COM0");
+        let r = ok_reply(m.mgr.route(&sid, req, RPC));
+        assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{what}：{r:?}");
+        assert_h6_normalized(&m, &dev, what);
+    }
 }
 
 // ───────────────────────────── Windows：COM 名稱宣告 ─────────────────────────────
