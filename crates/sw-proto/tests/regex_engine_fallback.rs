@@ -9,9 +9,16 @@
 //!
 //! 案例刻意讓 lazy DFA 吃力：定長重複造成狀態集合爆量、大型 Unicode 類別（pyre 展開成明確範圍）、不命中而整份掃完、
 //! IGNORECASE 與多文字系統輸入，另有走 fancy-regex 自己回溯的反向參照與環視。
-//! 輸入長度依建置分兩組（`debug_assertions`）：dev profile 的 PikeVM 掃大型類別很慢，release 才跑長輸入。
+//! 輸入長度分兩組，由環境變數 `SW_REGEX_FALLBACK_SCALE` 選擇（平台 cfg 邊界不放行依建置模式分支，見 `scripts/rust/check_cfg_boundary.py`）：
+//! 未設定（預設，dev profile 與 CI 用）跑短輸入，dev profile 的 PikeVM 掃大型類別很慢；設成 `large` 跑長輸入，
+//! 讓 lazy DFA 的快取真的被塞滿並清掉，要搭配 `--release`。長輸入的期望值是同一支 CPython 腳本另外算的。
 
 use sw_proto::pyre::{self, PyFlags, PyRegex};
+
+/// 是否跑長輸入：`SW_REGEX_FALLBACK_SCALE=large`。其他值（含未設定）一律跑短輸入，不靜默放大。
+fn large_scale() -> bool {
+    matches!(std::env::var("SW_REGEX_FALLBACK_SCALE").as_deref(), Ok("large"))
+}
 
 struct Expect {
     count: usize,
@@ -160,7 +167,7 @@ fn finditer(rx: &PyRegex, hay: &str) -> (usize, u64, Vec<(usize, usize)>) {
 
 #[test]
 fn every_case_matches_cpython_finditer() {
-    let large = !cfg!(debug_assertions);
+    let large = large_scale();
     let mut failures = Vec::new();
     for case in CASES {
         let hay = text(case.text, large);
@@ -181,7 +188,7 @@ fn every_case_matches_cpython_finditer() {
 /// 重複搜尋的結果必須逐次相同。
 #[test]
 fn reusing_one_compiled_regex_gives_identical_results() {
-    let large = !cfg!(debug_assertions);
+    let large = large_scale();
     for case in CASES {
         let hay = text(case.text, large);
         let rx = pyre::compile(case.pattern, PyFlags(case.flags)).unwrap_or_else(|e| panic!("{}：編譯失敗 {e:?}", case.name));
@@ -196,7 +203,7 @@ fn reusing_one_compiled_regex_gives_identical_results() {
 /// `search`（不指定起點）與 `search_from(0)` 對所有案例給出同一個第一筆命中。
 #[test]
 fn search_and_search_from_agree_on_the_first_match() {
-    let large = !cfg!(debug_assertions);
+    let large = large_scale();
     for case in CASES {
         let hay = text(case.text, large);
         let rx = pyre::compile(case.pattern, PyFlags(case.flags)).expect("編譯");

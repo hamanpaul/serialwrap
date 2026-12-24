@@ -113,3 +113,45 @@ def test_bundle_scripts_check_the_regex_engine_before_assembling():
     assert check < powershell.index("'manifest', '--version-dir'")
     assert "Join-Path $SymbolStage 'serialwrap.exe'" in powershell[check:check + 400]
     assert "Join-Path $SymbolStage 'serialwrapd.exe'" in powershell[check:check + 400]
+
+
+def _checker_expected() -> dict[str, str]:
+    import importlib.util
+    import sys
+
+    path = ROOT / "scripts/rust/check_regex_engine.py"
+    spec = importlib.util.spec_from_file_location("check_regex_engine_for_markers", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return dict(module.EXPECTED)
+
+
+def test_each_executable_declares_the_marker_its_role_expects():
+    """標記不是由特徵推導（平台 cfg 邊界只允許 `test-fakes`，`check_cfg_boundary.py`），而是各執行檔宣告自己的角色。
+
+    宣告是否屬實由 `check_regex_engine.py` 對建出的執行檔核對（標記與引擎程式碼不符就中止）；這裡確保三處不漂移：
+    sw-proto 的兩個常數等於核對器的 `EXPECTED`，daemon 的 `main` 只引用 daemon 的標記，CLI 的 `main` 只引用 CLI 的標記。
+    """
+    expected = _checker_expected()
+    source = (ROOT / "crates/sw-proto/src/regex_engine.rs").read_text(encoding="utf-8")
+    declared = dict(re.findall(r'pub const (DAEMON|CLI)_MARKER: &str = "SW-REGEX-ENGINE=([A-Za-z0-9+_-]*);";', source))
+    assert declared == {"DAEMON": expected["daemon"], "CLI": expected["cli"]}
+    daemon_main = (ROOT / "crates/sw-daemon/src/main.rs").read_text(encoding="utf-8")
+    cli_main = (ROOT / "crates/sw-cli/src/main.rs").read_text(encoding="utf-8")
+    assert "sw_proto::regex_engine::daemon_marker()" in daemon_main
+    assert "cli_marker" not in daemon_main
+    assert "sw_proto::regex_engine::cli_marker()" in cli_main
+    assert "daemon_marker" not in cli_main
+
+
+def test_regex_engine_code_has_no_feature_or_profile_cfg():
+    """cfg 邊界（`check_cfg_boundary.py`）只放行 `test`／`test-fakes`：引擎選擇只走 Cargo 特徵轉送，Rust 原始碼不得依特徵分支。"""
+    for relative in (
+        "crates/sw-proto/src/regex_engine.rs",
+        "crates/sw-proto/tests/regex_engine_marker.rs",
+        "crates/sw-proto/tests/regex_engine_fallback.rs",
+    ):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+        assert not re.search(r"\bcfg\s*!?\s*\(", code), f"{relative} 含 cfg 謂詞"

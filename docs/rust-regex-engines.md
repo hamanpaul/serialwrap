@@ -99,7 +99,7 @@ sha256sum ~/.cargo/registry/cache/*/fancy-regex-0.16.2.crate   # 應為 vendor/f
 
 ## 引擎標記與建包核對
 
-`sw_proto::regex_engine` 把 `SW-REGEX-ENGINE=<引擎>;` 編進執行檔，兩支 `main` 以 `std::hint::black_box` 引用它，剝符號與連結器回收後仍在。`scripts/rust/check_regex_engine.py` 在建包時做兩道核對：
+`sw_proto::regex_engine` 提供兩個常數 `DAEMON_MARKER`（`SW-REGEX-ENGINE=lazy-dfa+perf+pikevm;`）與 `CLI_MARKER`（`SW-REGEX-ENGINE=pikevm;`），daemon 的 `main` 以 `std::hint::black_box` 引用前者、CLI 的 `main` 引用後者，剝符號與連結器回收後仍在。標記**不由特徵推導**：平台 cfg 邊界（`scripts/rust/check_cfg_boundary.py`）只放行 `test`／`test-fakes`，Rust 原始碼不得依 `regex-lazy-dfa`／`regex-perf` 分支，所以標記是各執行檔對自己角色的宣告；宣告是否屬實由下面第 2 道的結構證據核對（標記說 lazy DFA 而執行檔裡沒有，或說 PikeVM 而執行檔裡有，一律拒收），特徵是否只由 daemon 開則由 `tests/test_regex_engine_cargo_tree.py` 以 `cargo tree` 核對。兩個常數與核對器的 `EXPECTED`、兩支 `main` 的引用由 `tests/test_regex_engine_split_build.py` 比對，不得漂移。`scripts/rust/check_regex_engine.py` 在建包時做兩道核對：
 
 1. **內嵌標記**：daemon 必須是 `lazy-dfa+perf+pikevm`、CLI 必須是 `pikevm`；沒有標記、標記不只一種、與角色不符都拒收。
 2. **結構證據**：標記是自述，所以另掃執行檔裡 `regex-automata` 各引擎原始碼的 panic 位置字串。CLI 不得含 lazy DFA、完整 DFA、backtrack 與字面前置過濾（`aho-corasick`）；daemon 必須含 lazy DFA 與字面前置過濾，且不得含完整 DFA、backtrack。這一道抓得到「標記沒變，但引擎從別條相依路徑被帶回來」。字面前置過濾只用 `aho-corasick` 當證據：Rust 標準函式庫自帶一份 `memchr`（backtrace 的 `object` 相依），帶除錯資訊的執行檔裡每支都有它的路徑。
@@ -114,8 +114,8 @@ python3 scripts/rust/check_regex_engine.py --binary target/release/serialwrapd -
 
 R4：同一套 `pyre_*`、`redos`、golden 測試在兩種引擎下各跑一次，結果必須相同。
 
-- `cargo test -p sw-proto --features test-fakes`（PikeVM）與 `… --features test-fakes,regex-lazy-dfa,regex-perf`（daemon）；逐檔結果相同，後者多的兩支是只在開特徵時才存在的接線測試。
-- `crates/sw-proto/tests/regex_engine_fallback.rs`：十個讓 lazy DFA 吃力的案例（定長重複造成狀態集合爆量、大型 Unicode 類別、整份掃完都不命中、IGNORECASE 與多文字系統、fancy-regex 自己回溯的反向參照與環視），期望值取自 CPython `re.finditer`，由 `scripts/rust/goldens/gen_regex_engine_fallback.py` 產生。dev profile 用短輸入、release 用長輸入（`cargo test --release -p sw-proto --test regex_engine_fallback`）。起點版本、PikeVM、lazy DFA 三種建置都與 CPython 一致。
+- `cargo test -p sw-proto --features test-fakes`（PikeVM）與 `… --features test-fakes,regex-lazy-dfa,regex-perf`（daemon）；兩種組合各 226 支測試，逐檔結果相同（`pyre_golden`、`redos`、`pycompat_golden`、`regex_no_unicode_classes`、`pyre_escape_golden` 等）。
+- `crates/sw-proto/tests/regex_engine_fallback.rs`：十個讓 lazy DFA 吃力的案例（定長重複造成狀態集合爆量、大型 Unicode 類別、整份掃完都不命中、IGNORECASE 與多文字系統、fancy-regex 自己回溯的反向參照與環視），期望值取自 CPython `re.finditer`，由 `scripts/rust/goldens/gen_regex_engine_fallback.py` 產生。輸入長度由環境變數 `SW_REGEX_FALLBACK_SCALE` 選擇：未設定（預設，dev profile 與 CI）跑短輸入；設成 `large` 跑長輸入，讓 lazy DFA 的快取真的被塞滿並清掉，要搭配 release：`SW_REGEX_FALLBACK_SCALE=large cargo test --release -p sw-proto --features test-fakes[,regex-lazy-dfa,regex-perf] --test regex_engine_fallback`。起點版本、PikeVM、lazy DFA 三種建置在兩種規模下都與 CPython 一致。**長輸入不在 CI 跑**（要多編一份 release 的 sw-proto 與 regex 相依），只在本項與引擎配置變動時手動跑。
 - CI（`rust.yml`）新增「cargo test（Linux，PikeVM 引擎：sw-proto）」一步。原本的 `cargo test --workspace --all-features` 因特徵合併跑的是 daemon 的引擎組合，所以 CLI 的組合要另跑；這一步重編 sw-proto 與 regex 相依，加上測試，暖快取下約 1 分鐘。
 
 ## 效能（R5、R6）
