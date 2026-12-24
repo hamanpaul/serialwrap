@@ -16,18 +16,54 @@ import yaml
 
 from click.testing import CliRunner
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for _src_root in (
+    str(REPO_ROOT / "regression"),
+    str(REPO_ROOT / "reliability"),
+    str(REPO_ROOT),
+):
+    while _src_root in sys.path:
+        sys.path.remove(_src_root)
+    sys.path.insert(0, _src_root)
+
 # 硬依賴真的 testpilot-core：沒有安裝就立即失敗，絕不 importorskip。
 import testpilot
 from testpilot import cli as tp_cli
 from testpilot.core.orchestrator import Orchestrator
+from testpilot.core.plugin_loader import PluginLoader
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-if str(REPO_ROOT / "reliability") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "reliability"))
-if str(REPO_ROOT / "regression") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "regression"))
+
+def _assert_module_under(mod: Any, expected_root: Path) -> Path:
+    mod_file = getattr(mod, "__file__", None)
+    assert mod_file, f"{getattr(mod, '__name__', mod)!r} 缺少 __file__"
+    resolved = Path(mod_file).resolve()
+    root = expected_root.resolve()
+    assert resolved.is_relative_to(root), (
+        f"{mod.__name__} 載入自受測樹之外：{resolved}（預期位於 {root} 之下）"
+    )
+    return resolved
+
+
+def _assert_plugins_from_repo_root() -> None:
+    """確認兩個 plugin 與 realhw 皆載自目前受測樹，而非 venv editable 指向的其他工作樹。"""
+    import realhw
+    import serialwrap_regression.plugin as reg_plugin_mod
+    import serialwrap_reliability.plugin as rel_plugin_mod
+
+    _assert_module_under(rel_plugin_mod, REPO_ROOT / "reliability")
+    _assert_module_under(reg_plugin_mod, REPO_ROOT / "regression")
+    _assert_module_under(realhw, REPO_ROOT / "realhw")
+    loader = PluginLoader.for_entry_points()
+    for plugin_name, subdir in (
+        ("serialwrap_reliability", "reliability"),
+        ("serialwrap_regression", "regression"),
+    ):
+        plugin_cls = type(loader.load(plugin_name))
+        cls_mod = sys.modules.get(plugin_cls.__module__)
+        _assert_module_under(cls_mod, REPO_ROOT / subdir)
+
+
+_assert_plugins_from_repo_root()
 
 
 def _make_fake_bundle(root: Path) -> tuple[Path, Path, Path, str]:
@@ -219,6 +255,109 @@ def _close_fds(fds: list[int]) -> None:
             os.close(fd)
         except OSError:
             pass
+
+
+def _copy_minimal_tree(dst: Path) -> Path:
+    """把兩個 plugin、realhw 與本測試檔複製到獨立暫存樹，模擬不在 venv editable 路徑的工作樹。"""
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.egg-info")
+    (dst / "tests_testpilot").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path(__file__).resolve(), dst / "tests_testpilot" / "test_testpilot_plugins.py")
+    for subdir in ("reliability", "regression", "realhw"):
+        shutil.copytree(REPO_ROOT / subdir, dst / subdir, ignore=ignore)
+    return dst
+
+
+def _clean_python_env(tmp_path: Path) -> dict[str, str]:
+    """清掉 PYTHONPATH 與本機 serialwrap 環境變數，確保子行程只靠測試檔自身的 sys.path 載入受測樹。"""
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    home = _mkdir(tmp_path / "sub-home")
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    env["XDG_STATE_HOME"] = str(home / ".local" / "state")
+    return env
+
+
+def test_plugins_loaded_from_tested_tree_not_editable_venv(tmp_path: Path):
+    """V053-e6a6562-1 回歸：從其他目錄（不設 PYTHONPATH）載入本測試檔時，兩 plugin 必須來自受測樹而非 venv editable 樹。"""
+    alt = _copy_minimal_tree(tmp_path / "alt-repo")
+    sentinel = "copied-tree-sentinel-v053"
+    for rel_path in (
+        Path("reliability/serialwrap_reliability/plugin.py"),
+        Path("regression/serialwrap_regression/plugin.py"),
+    ):
+        target = alt / rel_path
+        target.write_text(
+            target.read_text(encoding="utf-8") + f"\n_COPIED_TREE_SENTINEL = {sentinel!r}\n",
+            encoding="utf-8",
+        )
+
+    probe = (
+        "import importlib.util, json, sys\n"
+        "from pathlib import Path\n"
+        f"mod_path = Path({str(alt / 'tests_testpilot' / 'test_testpilot_plugins.py')!r})\n"
+        "spec = importlib.util.spec_from_file_location('alt_tp_test', mod_path)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "from testpilot.core.plugin_loader import PluginLoader\n"
+        "loader = PluginLoader.for_entry_points()\n"
+        "rel_cls = type(loader.load('serialwrap_reliability'))\n"
+        "reg_cls = type(loader.load('serialwrap_regression'))\n"
+        "rel_mod = sys.modules[rel_cls.__module__]\n"
+        "reg_mod = sys.modules[reg_cls.__module__]\n"
+        "realhw_mod = sys.modules['realhw']\n"
+        "print(json.dumps({\n"
+        "    'rel_file': str(Path(rel_mod.__file__).resolve()),\n"
+        "    'reg_file': str(Path(reg_mod.__file__).resolve()),\n"
+        "    'realhw_file': str(Path(realhw_mod.__file__).resolve()),\n"
+        "    'rel_sentinel': getattr(rel_mod, '_COPIED_TREE_SENTINEL', None),\n"
+        "    'reg_sentinel': getattr(reg_mod, '_COPIED_TREE_SENTINEL', None),\n"
+        "}))\n"
+    )
+    cp = subprocess.run(
+        [sys.executable, "-P", "-c", probe],
+        cwd=tmp_path,
+        env=_clean_python_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert cp.returncode == 0, f"stdout={cp.stdout}\nstderr={cp.stderr}"
+    info = json.loads(cp.stdout.strip().splitlines()[-1])
+    assert Path(info["rel_file"]).is_relative_to((alt / "reliability").resolve()), info
+    assert Path(info["reg_file"]).is_relative_to((alt / "regression").resolve()), info
+    assert Path(info["realhw_file"]).is_relative_to((alt / "realhw").resolve()), info
+    assert info["rel_sentinel"] == sentinel, info
+    assert info["reg_sentinel"] == sentinel, info
+
+
+@pytest.mark.parametrize(
+    "preload_module",
+    ["serialwrap_reliability.plugin", "serialwrap_regression.plugin"],
+)
+def test_module_load_fails_closed_when_plugin_preloaded_outside_repo(tmp_path: Path, preload_module: str):
+    """V053-e6a6562-1 守門回歸：若受測樹外的 plugin 已先被載入 sys.modules，匯入本測試檔必須硬失敗。"""
+    alt = _copy_minimal_tree(tmp_path / "alt-repo-guard")
+    probe = (
+        "import importlib, importlib.util\n"
+        "from pathlib import Path\n"
+        f"importlib.import_module({preload_module!r})\n"
+        f"mod_path = Path({str(alt / 'tests_testpilot' / 'test_testpilot_plugins.py')!r})\n"
+        "spec = importlib.util.spec_from_file_location('alt_tp_test', mod_path)\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+    )
+    cp = subprocess.run(
+        [sys.executable, "-P", "-c", probe],
+        cwd=tmp_path,
+        env=_clean_python_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert cp.returncode != 0, f"預期硬失敗，卻回 rc=0；stdout={cp.stdout}\nstderr={cp.stderr}"
+    assert "AssertionError" in cp.stderr and "載入自受測樹之外" in cp.stderr, cp.stderr
 
 
 # ---------------------------------------------------------------- Step 1：_last_failure 與 teardown 例外
@@ -1097,9 +1236,10 @@ import json, os, subprocess, sys
 from pathlib import Path
 
 _REPO = Path({str(REPO_ROOT)!r})
-for p in (str(_REPO), str(_REPO / "regression")):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+for p in (str(_REPO / "regression"), str(_REPO / "reliability"), str(_REPO)):
+    while p in sys.path:
+        sys.path.remove(p)
+    sys.path.insert(0, p)
 
 _DAEMON = Path({str(daemon)!r})
 _DAEMON_SHA = {daemon_sha!r}
@@ -1129,7 +1269,10 @@ def _fake_run(argv, *args, **kwargs):
 subprocess.run = _fake_run
 
 from realhw import deployed_content, frontends, harness, preflight as rpf
-from serialwrap_regression import core as rcore, preflight as reg_pf
+from serialwrap_regression import core as rcore, plugin as rplugin, preflight as reg_pf
+
+assert Path(rplugin.__file__).resolve().is_relative_to((_REPO / "regression").resolve()), rplugin.__file__
+assert Path(rpf.__file__).resolve().is_relative_to((_REPO / "realhw").resolve()), rpf.__file__
 
 rpf._git_behind = lambda _r: 0
 rpf._tools_missing = lambda *a, **k: []
