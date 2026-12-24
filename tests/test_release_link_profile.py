@@ -209,3 +209,30 @@ def test_reproducible_build_script_builds_in_two_directories_and_compares_bytes(
     text = script.read_text(encoding="utf-8")
     assert "git archive" in text and "cmp" in text
     assert "CARGO_TARGET_DIR" in text
+
+
+def test_mkbundle_scripts_also_check_the_split_debug_files_for_build_paths():
+    """剝除後的執行檔不含路徑，路徑留在分離的除錯符號檔（DW_AT_comp_dir、行號表）：核對器也要掃 .debug（V053-16bb798-1）。"""
+    sh = (ROOT / "scripts/rust/mkbundle.sh").read_text(encoding="utf-8")
+    ps1 = (ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8")
+    link_call_sh = sh[sh.index("check_link_profile.py"):]
+    assert '--debug-file "$SYMBOL_STAGE/$CLI_NAME.debug"' in link_call_sh
+    assert '--debug-file "$SYMBOL_STAGE/$DAEMON_NAME.debug"' in link_call_sh
+    link_call_ps1 = ps1[ps1.index("check_link_profile.py"):]
+    assert "--debug-file" in link_call_ps1
+
+
+def test_windows_bundle_script_remaps_source_and_target_paths_in_every_cargo_build():
+    """Windows 腳本不能在本機實跑（不透過 WSL interop 執行 Windows 程式），這裡只釘文字面：
+    每個 `& cargo build` 都帶 remap 設定，且設定先於第一次 cargo build 定義、鍵為 `target.<host>.rustflags`。"""
+    ps1 = (ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8")
+    builds = [line.strip() for line in ps1.splitlines() if line.strip().startswith("& cargo build")]
+    assert len(builds) >= 2
+    assert all("@remapConfig" in line for line in builds), builds
+    definition = ps1.index("$remapConfig")
+    assert definition < ps1.index("& cargo build")
+    assert "--remap-path-prefix=${SourceRoot}=/workspace" in ps1
+    assert "--remap-path-prefix=${targetRoot}=/target" in ps1
+    assert "target.${hostTriple}.rustflags" in ps1
+    # 工作樹先於 target 目錄：兩者有包含關係時 rustc 取最後符合的那條。
+    assert ps1.index("--remap-path-prefix=${SourceRoot}") < ps1.index("--remap-path-prefix=${targetRoot}")
