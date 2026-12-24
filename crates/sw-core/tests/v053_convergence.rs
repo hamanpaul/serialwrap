@@ -159,6 +159,13 @@ const STARTS: &[StartPoint] = &[
     ),
     // 中間時點：落盤失敗後退休的 bridge 仍在關閉、裝置在線、沒有欠重開。
     (Start::AttachCommit, false, &[Act::Commit(0, false)]),
+    // 中間時點：bind 等退休 bridge 的回條（BindWait）。深度 4 才到得了的「等待期間拔插、改綁落盤失敗後插著卻不接」由此
+    // 落在預設深度內。
+    (
+        Start::SessionAttach,
+        false,
+        &[Act::Replug, Act::Open(0, OpenRes::Ok), Act::Bind],
+    ),
     // 中間時點：release 等退休 bridge 的回條、首次期限已過（release 已回 DRAIN_STALLED，停止仍待決）。深度 4 才到得了的
     // 「之後加入的 shutdown 在關閉未確認時永遠等不到回覆」由此落在預設深度內。
     (
@@ -1603,8 +1610,9 @@ struct Stats {
     per_depth: Vec<usize>,
 }
 
-/// 已用完的測試台延後批次丟棄：剛建立就丟棄的 `CoreHarness` 約 7 ms，存放一陣子再丟只要 0.2 ms（量測值）。
-const GRAVEYARD: usize = 256;
+/// 已用完的測試台延後批次丟棄：剛建立就丟棄的 `CoreHarness` 約 7 ms，存放一陣子再丟只要 0.2 ms（量測值）。每個開過 bridge 的
+/// 測試台持有讀寫執行緒，存放數不得太大：256（全部工作者合計 2,048 個）在深度 4 會超過執行環境的執行緒上限。
+const GRAVEYARD: usize = 48;
 
 fn explore(start: StartPoint) -> (Found, Stats) {
     let mut found = Found::new();
@@ -1707,9 +1715,15 @@ const WORKERS: usize = 8;
 #[test]
 fn v053_convergence_actor_exhaustive() {
     let begun = Instant::now();
-    // 重播中的 panic 記為違反類別；暫時關掉預設 hook 以免每次重播都印出堆疊。
+    // 重播中的 panic 記為違反類別；暫時換掉預設 hook 以免每次重播都印出堆疊，只印前幾則的位置與訊息（收尾時再 panic 會
+    // 直接中止行程，沒有這行就看不出原因）。
     let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let printed = std::sync::atomic::AtomicUsize::new(0);
+    std::panic::set_hook(Box::new(move |info| {
+        if printed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 20 {
+            eprintln!("PANIC {info}");
+        }
+    }));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: std::sync::Mutex<Vec<Option<(Found, Stats, Duration)>>> =
         std::sync::Mutex::new((0..STARTS.len()).map(|_| None).collect());
