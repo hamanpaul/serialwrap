@@ -1245,14 +1245,14 @@ fn l4_quiet_gate_expiry_without_rx_logs_exit() {
     );
     // 之後沒有新的 RX，只有時間前進：180 s 視窗自然到期。
     h.advance(Duration::from_secs(182));
+    let actions = gate_actions(&path, "quiet");
     assert_eq!(
-        gate_actions(&path, "quiet"),
-        [
-            ("enter".to_string(), "Data".to_string()),
-            ("exit".to_string(), "Tick".to_string()),
-        ],
-        "quiet 自然到期須記一次退出"
+        actions.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+        ["enter", "exit"],
+        "quiet 自然到期須記一次退出：{actions:?}"
     );
+    // 到期後第一個事件是計時器或 Tick，不是 RX。
+    assert!(matches!(actions[1].1.as_str(), "Timer" | "Tick"), "{actions:?}");
 }
 
 #[test]

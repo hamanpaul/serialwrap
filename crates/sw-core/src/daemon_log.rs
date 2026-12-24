@@ -611,7 +611,8 @@ pub fn session_change_records(
     out
 }
 
-/// 寫出 session 差異記錄（呼叫端已確認 INFO 啟用）。
+/// 寫出 session 差異記錄（呼叫端已確認 INFO 啟用）。DEBUG 未啟用時先去掉重探欄位的差異，
+/// 只有重探變化的事件因此不格式化、不配置（L7）。
 pub fn log_session_changes(
     com: &str,
     sid: &str,
@@ -624,10 +625,13 @@ pub fn log_session_changes(
     if before == after {
         return;
     }
-    for (level, body) in session_change_records(com, sid, before, after, event, reason, now) {
-        if enabled(level) {
-            write_record(level, &body);
-        }
+    let mut after = *after;
+    if !enabled(Level::Debug) {
+        after.reprobe_at = before.reprobe_at;
+        after.reprobe_attempts = before.reprobe_attempts;
+    }
+    for (level, body) in session_change_records(com, sid, before, &after, event, reason, now) {
+        write_record(level, &body);
     }
 }
 
