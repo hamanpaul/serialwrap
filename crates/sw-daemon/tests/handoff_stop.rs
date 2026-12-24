@@ -29,6 +29,7 @@ use support::*;
 use sw_core::file_transfer::templates as t;
 use sw_core::session_core::SessionState;
 use sw_core::tx_writer::{OpId, TxClass, TxJob, TxPermit, TxReport};
+use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::serial::{FakeDevice, FakeWriteStep};
 use sw_pal::TxOutcome;
 use sw_pal::traits::DeviceInfo;
@@ -774,7 +775,11 @@ fn auto_reprobe_ready_result_survives_failed_handoff_tx_fence() {
     let yaml = format!(
         "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 1.0\n  reprobe:\n    platform: shell\n    prompt_regex: '(?m)^root@ready:.*# '\n    ready_probe: 'echo __HANDOFF__${{nonce}}'\n    timeout_s: 1.0\ntargets:\n  - {{com: COM1, profile: t, device_by_id: {BY_ID_B}}}\n  - {{com: COM0, profile: reprobe, device_by_id: {BY_ID_A}}}\n"
     );
-    let r = ServiceRig::build(RigSpec {
+    // 時鐘從 1 s 起跑：session 以 `last_rx_mono == 0` 表示「從未收過 RX」，從 0 起跑時初次 probe 的 RX 也記成 0，
+    // 自動重探會不等靜默就立刻起跑，下方的暫停點便攔到那一次（正式環境的單調時鐘不會是 0）。
+    let clock = FakeClock::new();
+    clock.advance(Duration::from_secs(1));
+    let spec = RigSpec {
         yaml,
         devices: vec![
             (BY_ID_B.into(), REAL_B.into()),
@@ -783,7 +788,8 @@ fn auto_reprobe_ready_result_survives_failed_handoff_tx_fence() {
         explicit_target_count: 2,
         allowlist: None,
         wait_ready: vec!["COM1".into()],
-    });
+    };
+    let r = ServiceRig::build_with_clock(spec, clock);
     r.wait_state("COM0", "ATTACHED");
     wait_for("COM0 初始 nonce probe 失敗", LONG, || {
         r.session("COM0").is_some_and(|session| {

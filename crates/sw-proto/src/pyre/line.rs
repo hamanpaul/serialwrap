@@ -20,6 +20,9 @@ pub struct LineMatch {
 }
 
 /// 一行文字的比對狀態。文字不得含換行。
+///
+/// `Clone` 複製 NFA 的共用參照與目前狀態（[`super::PyRegex::line_matcher`] 以未推進的原型複製，計畫 C2）。
+#[derive(Clone)]
 pub struct LineMatcher {
     nfa: NFA,
     /// 讀完前 `position` 個位元組後的狀態，尚未展開空轉移。

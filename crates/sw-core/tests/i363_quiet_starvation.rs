@@ -32,6 +32,7 @@ use support::*;
 use sw_core::mailbox::ControlEvent;
 use sw_core::session_core::SessionRequest;
 use sw_core::uart_bridge::{LineQuietEvent, RxShared, RxSnapshot};
+use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::traits::Clock;
 use sw_proto::pyjson::{PyDict, PyValue};
 
@@ -1529,6 +1530,9 @@ fn late_candidate_row(flood: usize) {
     answer_rescue(&h);
     let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
     let queued = queue_other_agent(&r);
+    // 前一筆結算後，排隊中的命令會立刻送出；讓它的寫入先停在交給裝置之前，下方「結算後 TX 只有命令本身」
+    // 的檢查才不必和它競速。
+    r.h.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
     let deadline = r.t0 + 2_000 * MS;
     assert!(!r.publish(deadline - 40 * MS, b"printf X\r\n"));
     for batch in &batches {
@@ -1541,6 +1545,8 @@ fn late_candidate_row(flood: usize) {
     let last_line = if flood > 0 { "sh -c a 2>b.log" } else { "b.log" };
     r.assert_uncertain(&record, &format!("{}\n{last_line}", "#".repeat(60_000 + 3 * flood)));
     r.assert_tx_only(b"printf X\n");
+    assert!(r.h.dev.wait_paused(SAFETY), "排隊中的命令在前一筆結算後送出，停在交給裝置之前");
+    r.h.dev.release_pause();
     queued_command_completes(&mut r, queued, READY_PROMPT);
 }
 

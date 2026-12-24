@@ -8,7 +8,7 @@ use indexmap::IndexMap;
 use sw_proto::constants::{CMD_HISTORY_MAX, CMD_PENDING_MAX, CMD_REJECT_BYTES, CMD_WARN_BYTES};
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::valid_completion_regex;
+use sw_proto::pyre::SharedRegex;
 
 use crate::admission::{AdmissionGate, Ticket};
 use crate::tx_writer::SecretTx;
@@ -26,7 +26,8 @@ pub struct SubmitReq {
     pub timeout_s: f64,
     pub priority: i128,
     pub expected_duration_s: Option<f64>,
-    pub completion_regex: Option<String>,
+    /// `--completion-regex`：RPC 驗證時編一次，admission、執行期驗證與等待共用同一份（計畫 C2）。
+    pub completion_regex: Option<SharedRegex>,
     pub expect_reboot: bool,
     pub trusted_human: bool,
     /// line-buffer human password 的 TX WAL 遮罩指示。
@@ -191,11 +192,11 @@ impl CommandRegistry {
         cmd_id: String,
         now_iso: &str,
     ) -> Result<Admitted, PyDict> {
-        let completion_value = req
+        if !req
             .completion_regex
             .as_ref()
-            .map(|pattern| PyValue::from(pattern.clone()));
-        if !valid_completion_regex(completion_value.as_ref()) {
+            .map_or(true, SharedRegex::valid_completion)
+        {
             return Err(pydict! {
                 "ok" => false,
                 "error_code" => "INVALID_COMPLETION_REGEX",
@@ -320,7 +321,7 @@ impl CommandRegistry {
         let completion_regex = req
             .completion_regex
             .as_ref()
-            .map(|pattern| PyValue::from(pattern.clone()))
+            .map(|pattern| PyValue::from(pattern.pattern()))
             .unwrap_or(PyValue::Null);
 
         let mut record = PyDict::new();

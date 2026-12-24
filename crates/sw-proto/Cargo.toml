@@ -16,3 +16,7 @@ crc32fast = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[features]
+# 計畫 C2：regex 編譯入口的次數統計（`pyre::compile_stats`）；僅供測試，不得在產品路徑啟用。
+test-fakes = []

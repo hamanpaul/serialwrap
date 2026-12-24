@@ -39,7 +39,6 @@ use sw_proto::config_types::{
 use sw_proto::pycompat::{clean_text, iso_utc_now, PyErr};
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::{compile, PyFlags};
 
 use crate::actor::{try_spawn_actor_with_reaper, ActorHandle, EffectExecutor};
 use crate::alias_registry::{
@@ -63,6 +62,7 @@ use crate::state_store::{
     lone_surrogate_encode_error, serialize_state, LoadedState, ReleasedRow, StateDelta, StateModel,
     StateStore,
 };
+use crate::template_patterns::{shared_or_never, TemplatePatterns};
 use crate::tx_writer::{
     spawn_tx_writer, Fence, HandoffFreeze, OpId, TxClass, TxJob, TxPermit, TxWriterContext,
     TxWriterHandle,
@@ -810,6 +810,9 @@ struct Shared {
     fanout: Arc<WalHealthFanout>,
     epochs: Arc<EpochAllocator>,
     templates: Vec<ProfileTemplate>,
+    /// `templates` 各自已編譯的樣式（計畫 C2；與 `templates` 同序）。動態偵測直接使用，也讓 pin／rematerialize 與
+    /// self-test 的 profile 建議查表時共用同一份。
+    template_patterns: Vec<Arc<TemplatePatterns>>,
     max_sessions: usize,
     inner: Mutex<Inner>,
     cv: Condvar,
@@ -2441,8 +2444,11 @@ impl Shared {
             f.handoff_frozen = handoff_frozen;
         });
         self.fanout.register(fence.clone());
-        let actor_dispatch_gate = crate::uart_bridge::ActorDispatchGate::new_for_session(
-            &profile.template.prompt_regex,
+        // 計畫 C2：target 覆寫過樣式的 template 不在 `template_patterns` 內，登記表只有弱參照。這一份要持有到
+        // `SessionCore::new` 接手之後才放掉，否則同一組樣式會在下面再編一次。
+        let patterns = TemplatePatterns::for_template(&profile.template);
+        let actor_dispatch_gate = crate::uart_bridge::ActorDispatchGate::new_for_session_shared(
+            shared_or_never(&patterns.prompt),
         );
         let rx = RxShared::new_with_actor_dispatch_gate(
             RX_WINDOW_MAX_CHARS,
@@ -2478,6 +2484,7 @@ impl Shared {
             unconfirmed_closes: self.unconfirmed_closes.clone(),
         };
         let mut core = SessionCore::new(profile.clone(), profile_source, deps);
+        drop(patterns);
         core.set_path_flavor(self.path_flavor);
         core.set_tcp_console(self.console.kind() == sw_pal::ConsoleKind::TcpTelnet);
         if core.session_id() != sid {
@@ -4008,7 +4015,7 @@ impl Shared {
         let bytes = self.probe_drain(parts, &mut buf);
         let snapshot = clean_text(&String::from_utf8_lossy(&bytes));
         let mut login_candidate: Option<ProfileTemplate> = None;
-        for tpl in &self.templates {
+        for (tpl, patterns) in self.templates.iter().zip(&self.template_patterns) {
             // `login_fsm.detect_template`：只略過 passthrough 與 console_unlock_env（P7 Task 3 退役 Slice 2.1 能力閘，
             // post_login_cmd 模板恢復為候選）。
             if tpl.platform == "passthrough"
@@ -4019,17 +4026,13 @@ impl Shared {
             {
                 continue;
             }
-            match compile(&tpl.prompt_regex, PyFlags(0)) {
-                Ok(re) if re.search(&snapshot).is_some() => return Some(tpl.clone()),
-                Ok(_) => {}
-                Err(_) => continue,
+            match patterns.prompt.search_ok(&snapshot) {
+                Some(true) => return Some(tpl.clone()),
+                Some(false) => {}
+                None => continue,
             }
-            if login_candidate.is_none() {
-                if let Ok(re) = compile(&tpl.login_regex, PyFlags(0)) {
-                    if re.search(&snapshot).is_some() {
-                        login_candidate = Some(tpl.clone());
-                    }
-                }
+            if login_candidate.is_none() && patterns.login.search_ok(&snapshot) == Some(true) {
+                login_candidate = Some(tpl.clone());
             }
         }
         login_candidate
@@ -5812,10 +5815,12 @@ impl ManagerExec {
         let ran = catch_unwind(AssertUnwindSafe(|| {
             if !self.runners.contains_key(&epoch) {
                 let tx = lock(&self.workers).get(&epoch)?.tx().clone();
+                let profile = lock(&self.io.profile).clone();
                 let ctx = OpCtx {
                     com: self.com(),
                     sid: lock(&self.io.sid).clone(),
-                    profile: lock(&self.io.profile).clone(),
+                    patterns: TemplatePatterns::for_template(&profile.template),
+                    profile,
                     rx: self.rx.clone(),
                     tx,
                     wal: self.shared.wal.clone(),
@@ -7275,6 +7280,11 @@ impl SessionManager {
             fanout,
             epochs: EpochAllocator::new(),
             templates: load.templates.clone(),
+            template_patterns: load
+                .templates
+                .iter()
+                .map(TemplatePatterns::for_template)
+                .collect(),
             max_sessions,
             inner: Mutex::new(Inner::new(unconfirmed_closes.clone(), admission)),
             cv: Condvar::new(),

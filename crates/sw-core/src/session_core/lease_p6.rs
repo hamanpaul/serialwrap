@@ -11,7 +11,7 @@ use sw_proto::pyjson::{PyDict, PyValue};
 
 use super::*;
 use crate::lease::{lease_context, PostClose};
-use crate::rescue::{classify_attached_rescue, RescueClass};
+use crate::rescue::{classify_attached_rescue_with, RescueClass};
 use crate::uart_bridge::WorkerSnapshot;
 
 pub(super) fn secs_to_ns(s: f64) -> u64 {
@@ -786,7 +786,7 @@ impl SessionCore {
             return Err(self.selector_error("SESSION_NOT_READY"));
         }
         let tail = self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS);
-        let class = classify_attached_rescue(&tail, &self.profile);
+        let class = classify_attached_rescue_with(&tail, &self.patterns);
         if class == RescueClass::NotBootloader {
             let mut out = self.selector_error("SESSION_NOT_READY");
             out.insert("error_detail", PyValue::from("NOT_BOOTLOADER"));

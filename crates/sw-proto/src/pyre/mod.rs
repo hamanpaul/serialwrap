@@ -2,9 +2,12 @@
 //!
 //! 語法接受集合、re.error 訊息與 code point 位置依 CPython 3.12.3；執行引擎為 fancy-regex（ADR-01）。
 
+#[cfg(any(test, feature = "test-fakes"))]
+pub mod compile_stats;
 mod line;
 mod parse;
 pub mod redos;
+mod shared;
 mod translate;
 #[cfg(test)]
 mod unicode_name_tests;
@@ -13,9 +16,12 @@ mod unicode_names;
 mod unicode_names_tests;
 mod unicode_tables;
 
+use std::sync::{Arc, OnceLock};
+
 use fancy_regex::{Regex, RegexBuilder};
 
 pub use line::{LineMatch, LineMatcher};
+pub use shared::SharedRegex;
 
 use crate::pycompat::{byte_index_to_char, char_index_to_byte, py_len_chars};
 use crate::pyjson::PyValue;
@@ -80,6 +86,8 @@ pub struct PyRegex {
     flags: Option<PyFlags>,
     regex: Option<Regex>,
     large_literal_repeat: Option<LargeLiteralRepeat>,
+    /// [`PyRegex::line_matcher`] 的原型（計畫 C2）：第一次取用時建好，之後與所有 clone 共用、每次複製一份未推進的狀態。
+    line: Arc<OnceLock<Option<LineMatcher>>>,
 }
 
 #[derive(Clone)]
@@ -123,11 +131,17 @@ impl PyRegex {
     /// 對同一個 pattern 的單行可延續比對；pattern 含 lookaround、反向參照等無法延續的語法，或本身是
     /// [`compile_open_ended`] 的結果時為 `None`。
     pub fn line_matcher(&self) -> Option<LineMatcher> {
+        self.line.get_or_init(|| self.build_line_matcher()).clone()
+    }
+
+    fn build_line_matcher(&self) -> Option<LineMatcher> {
         let flags = self.flags?;
         // 深層巢狀的 pattern 要在大堆疊的執行緒上解析，不值得為此支援。
         if self.regex.is_none() || estimated_group_depth(&self.pattern) > 64 {
             return None;
         }
+        #[cfg(any(test, feature = "test-fakes"))]
+        compile_stats::record(compile_stats::LINE_MATCHER, &self.pattern);
         let parsed = parse::parse(&self.pattern, flags).ok()?;
         LineMatcher::new(&translate::translate_single_line(&parsed).ok()?)
     }
@@ -274,6 +288,8 @@ pub fn compile(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileError> {
 ///
 /// 其餘情況回 `None`，呼叫端須逐一比對前綴。
 pub fn compile_open_ended(pat: &str, flags: PyFlags) -> Result<Option<PyRegex>, CompileError> {
+    #[cfg(any(test, feature = "test-fakes"))]
+    compile_stats::record(compile_stats::OPEN_ENDED, pat);
     let Some(open) = parse::parse(pat, flags)?.without_final_anchor() else {
         return Ok(None);
     };
@@ -287,6 +303,16 @@ pub fn compile_capturing(pat: &str, flags: PyFlags) -> Result<PyRegex, CompileEr
 }
 
 fn compile_mode(pat: &str, flags: PyFlags, capturing: bool) -> Result<PyRegex, CompileError> {
+    // 計數放在 parse 之前：語法錯誤的樣式到不了 `build`，但每次重試同樣是重新編譯。
+    #[cfg(any(test, feature = "test-fakes"))]
+    compile_stats::record(
+        if capturing {
+            compile_stats::CAPTURING
+        } else {
+            compile_stats::COMPILE
+        },
+        pat,
+    );
     if estimated_group_depth(pat) > 64 {
         let pattern = pat.to_string();
         let worker = std::thread::Builder::new()
@@ -325,6 +351,7 @@ fn build(
                     pattern: pat.to_string(),
                     flags,
                     regex: None,
+                    line: Arc::default(),
                     large_literal_repeat: Some(LargeLiteralRepeat {
                         literal,
                         min: *min,
@@ -353,6 +380,7 @@ fn build(
         flags,
         regex: Some(regex),
         large_literal_repeat: None,
+        line: Arc::default(),
     })
 }
 
@@ -410,10 +438,26 @@ fn completion_regex_check_mode(v: Option<&PyValue>, allow_untranslatable: bool) 
             CompletionCheck::Invalid
         };
     };
-    if pattern.is_empty() || pattern.len() > COMPLETION_REGEX_MAX_BYTES {
+    if !completion_length_ok(pattern) {
         return CompletionCheck::Invalid;
     }
-    match compile(pattern, PyFlags::default()) {
+    completion_check_compiled(
+        compile(pattern, PyFlags::default()).as_ref(),
+        allow_untranslatable,
+    )
+}
+
+/// completion regex 的長度條件（非空、UTF-8 長度不超過上限）；先於編譯判定。
+fn completion_length_ok(pattern: &str) -> bool {
+    !pattern.is_empty() && pattern.len() <= COMPLETION_REGEX_MAX_BYTES
+}
+
+/// completion regex 依編譯結果的判定（[`completion_regex_check`] 與 [`SharedRegex`] 共用）。
+fn completion_check_compiled(
+    compiled: Result<&PyRegex, &CompileError>,
+    allow_untranslatable: bool,
+) -> CompletionCheck {
+    match compiled {
         Ok(regex) => {
             if regex.search("").is_some() {
                 CompletionCheck::Invalid
@@ -425,7 +469,7 @@ fn completion_regex_check_mode(v: Option<&PyValue>, allow_untranslatable: bool) 
             CompletionCheck::Crash(error.msg.clone())
         }
         Err(CompileError::Re(_)) | Err(CompileError::Recursion) => CompletionCheck::Invalid,
-        Err(CompileError::Overflow(message)) => CompletionCheck::Crash(message),
+        Err(CompileError::Overflow(message)) => CompletionCheck::Crash(message.clone()),
         Err(CompileError::Untranslatable(_)) if allow_untranslatable => CompletionCheck::Valid,
         Err(CompileError::Untranslatable(_)) => CompletionCheck::Invalid,
     }

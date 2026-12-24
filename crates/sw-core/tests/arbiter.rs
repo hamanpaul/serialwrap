@@ -252,7 +252,7 @@ fn wp52_submit_expect_reboot_echo_order() {
 fn invalid_completion_regex_first() {
     let r = CommandRegistry::new();
     let mut q = req("a\nb"); // 同時含換行，證明 regex 檢查先於換行檢查
-    q.completion_regex = Some(String::new());
+    q.completion_regex = Some(String::new().into());
     let e = r.admit(q, true, "c1".into(), T).err().expect("無效 completion regex 應被拒絕");
     assert_eq!(
         dumps_dict(&e, &RPC_WIRE),
@@ -325,7 +325,7 @@ fn wp52_expect_reboot_admit_order() {
     assert_eq!(registry.len(), 0, "拒絕不得建立命令紀錄");
     assert_eq!(registry.pending(SID), 0, "拒絕不得增加 pending");
 
-    request.completion_regex = Some(String::new());
+    request.completion_regex = Some(String::new().into());
     let rejection = registry
         .admit(request, true, "wp52-reboot-order-invalid-regex".into(), T)
         .err()

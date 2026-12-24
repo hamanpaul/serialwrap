@@ -41,6 +41,7 @@ pub mod session_core;
 pub mod session_manager;
 pub mod state_store;
 pub mod telnet_console;
+pub mod template_patterns;
 pub mod transport_stall;
 pub mod tx_writer;
 pub mod uart_bridge;

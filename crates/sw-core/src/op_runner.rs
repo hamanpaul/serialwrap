@@ -19,7 +19,7 @@ use sw_proto::pycompat::{
 };
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
-use sw_proto::pyre::{compile, valid_completion_regex, PyFlags, PyRegex};
+use sw_proto::pyre::{compile, PyFlags, PyRegex, SharedRegex};
 
 use crate::arbiter::QueuedCommand;
 use crate::command_completion::{
@@ -34,6 +34,7 @@ use crate::login_fsm::LoginOutcome;
 use crate::mailbox::ControlEvent;
 use crate::quiet_gate::is_reboot_command;
 use crate::session_core::OpGrant;
+use crate::template_patterns::{never, regex_or_never, TemplatePatterns};
 use crate::tx_writer::{FenceReject, OpId, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{
     LineDecisionObservation, LineQuietWait, OpAuthority, RunCancel, RxShared, RxSnapshot, SnapshotWaitResult,
@@ -140,6 +141,8 @@ pub struct OpCtx {
     pub com: String,
     pub sid: String,
     pub profile: SessionProfile,
+    /// `profile.template` 已編譯的樣式（計畫 C2）；與 `profile` 同時取得，命令執行期間不再編譯 profile 樣式。
+    pub patterns: Arc<TemplatePatterns>,
     pub rx: Arc<RxShared>,
     /// 可被 `OpCtx` clone 持有的 TX 入口（`TxWriterHandle` 的 Sender 不因此阻止 writer 停止，見 Task 9）。
     pub tx: TxWriterHandle,
@@ -590,17 +593,16 @@ fn execute(ctx: &OpCtx, grant: &OpGrant, spec: OpSpec, line_quiet_ns: u64) -> Op
     match spec {
         OpSpec::Command(command) => run_command(ctx, grant, &command, line_quiet_ns),
         OpSpec::Recover { timeout_s, .. } => {
-            let t = &ctx.profile.template;
             let (pre_offset, capture_start_wal_seq) = ctx.rx.capture_cursor();
             recover_after_failure(
                 ctx,
                 grant,
                 timeout_s,
                 "",
-                &t.prompt_regex,
+                &ctx.patterns.prompt,
                 pre_offset,
                 capture_start_wal_seq,
-                t.platform == "passthrough",
+                ctx.profile.template.platform == "passthrough",
                 None,
                 true,
                 None,
@@ -903,6 +905,7 @@ pub fn send_human_line_for_test(ctx: &OpCtx, grant: &OpGrant, payload: &[u8]) ->
     send(ctx, grant, payload, TxClass::HumanLine, "human:i294-r15-test", None, true)
 }
 
+/// 動態樣式（每次 op 才產生，如 self-test marker）的編譯；不可編譯時退回 `(?!)`。profile 樣式改用 `ctx.patterns`。
 fn compile_or_never(pattern: &str) -> PyRegex {
     compile(pattern, PyFlags(0))
         .or_else(|_| compile("(?!)", PyFlags(0)))
@@ -963,12 +966,14 @@ fn map_send_failure(ctx: &OpCtx, report: &TxReport, requested: usize, cmd_id: &s
 }
 
 /// passthrough 完成條件（`_passthrough_completion_pattern`）：completion_regex → 可用 prompt → None。
-fn passthrough_completion_pattern(t: &ProfileTemplate, completion: Option<&str>) -> Option<String> {
+fn passthrough_completion_pattern<'a>(
+    prompt: &'a SharedRegex,
+    completion: Option<&'a SharedRegex>,
+) -> Option<&'a SharedRegex> {
     if let Some(pattern) = completion {
-        return Some(pattern.to_string());
+        return Some(pattern);
     }
-    valid_completion_regex(Some(&PyValue::from(t.prompt_regex.clone())))
-        .then(|| t.prompt_regex.clone())
+    prompt.valid_completion().then_some(prompt)
 }
 
 /// 命令 TX 類別（Python `session_manager.py:6603-6607`、`:6414-6419` 的 `"human_line" if human else "agent"`）：
@@ -1007,6 +1012,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     let cmd_id = q.cmd_id.as_str();
     let timeout_s = q.req.timeout_s;
     let completion_regex = q.req.completion_regex.as_deref();
+    // 與 RPC、admission 共用同一份編譯結果（計畫 C2）。
+    let completion_shared = q.req.completion_regex.as_ref();
     let passthrough = t.platform == "passthrough";
     // G3（Python `session_manager.py:6840-6868`）：`expect_reboot` 不看命令文字、也不排除 passthrough，
     // 一律走 reboot 分支；命令文字猜法只對非 passthrough 生效。分流先於 completion pattern 與
@@ -1043,9 +1050,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
         return run_reboot(ctx, grant, q, &mode, prompt_wait_s);
     }
     let completion_pattern = if passthrough {
-        passthrough_completion_pattern(t, completion_regex)
+        passthrough_completion_pattern(&ctx.patterns.prompt, completion_shared)
     } else {
-        Some(completion_regex.unwrap_or(&t.prompt_regex).to_string())
+        Some(completion_shared.unwrap_or(&ctx.patterns.prompt))
     };
     let (pre_tx_offset, pre_tx_wal_seq) = ctx.rx.capture_cursor();
     let line_activity_before_send = ctx.rx.line_activity_generation();
@@ -1055,10 +1062,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
         && completion_regex.is_none()
         && !q.req.is_trusted_human()
         && matches!(mode.as_str(), "line" | "background"))
-    .then(|| compile_or_never(&t.prompt_regex));
-    let echo_evaluator = echo_prompt_re
-        .as_ref()
-        .map(|prompt_re| CompletionEvaluator::new(command, prompt_re));
+    .then(|| regex_or_never(&ctx.patterns.prompt));
+    let echo_evaluator =
+        echo_prompt_re.map(|prompt_re| CompletionEvaluator::new(command, prompt_re));
     let _completion_observation = echo_evaluator.as_ref().map(|_| {
         ctx.rx.begin_command_completion_observation(grant.op_id.0);
         CompletionObservationGuard {
@@ -1139,7 +1145,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
         ctx.rx
             .set_command_completion_deadline(grant.op_id.0, deadline);
     }
-    let wait_re = compile_or_never(completion_pattern.as_deref().unwrap_or("(?!)"));
+    let wait_re = completion_pattern.map_or_else(|| never(), |pattern| regex_or_never(pattern));
     let mut matched = false;
     let mut completion_stdout = None;
     let mut completion_partial = false;
@@ -1152,7 +1158,6 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
     // t_c 屬於整筆命令，故等待條件建立在 silence chunk 迴圈之外。
     let line_quiet = echo_prompt_re
-        .as_ref()
         .filter(|_| mode == "line" && line_quiet_ns != 0)
         .map(|prompt_re| {
             let line_prefix = command_boundary
@@ -1474,7 +1479,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     grant,
                     timeout_s,
                     command,
-                    &t.prompt_regex,
+                    &ctx.patterns.prompt,
                     pre_offset,
                     capture_start_wal_seq,
                     passthrough,
@@ -1670,7 +1675,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 grant,
                 timeout_s,
                 command,
-                &t.prompt_regex,
+                &ctx.patterns.prompt,
                 pre_offset,
                 capture_start_wal_seq,
                 passthrough,
@@ -1696,7 +1701,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             grant,
             timeout_s,
             command,
-            &t.prompt_regex,
+            &ctx.patterns.prompt,
             pre_offset,
             capture_start_wal_seq,
             passthrough,
@@ -1709,11 +1714,11 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
         stdout
     } else {
         let raw = ctx.rx.text_from(pre_offset);
-        let prompt_valid = valid_completion_regex(Some(&PyValue::from(t.prompt_regex.clone())));
-        match completion_regex {
+        let prompt_valid = ctx.patterns.prompt.valid_completion();
+        match completion_shared {
             Some(pattern) if passthrough && !prompt_valid => {
-                let end = compile(pattern, PyFlags(0))
-                    .ok()
+                let end = pattern
+                    .regex()
                     .and_then(|re| re.search(&raw))
                     .map(|m| m.end);
                 match end {
@@ -1722,9 +1727,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 }
             }
             _ => {
-                let prompt_re = compile_or_never(&t.prompt_regex);
-                let completion_re = completion_regex.map(compile_or_never);
-                extract_command_stdout(&raw, command, &prompt_re, completion_re.as_ref())
+                let prompt_re = regex_or_never(&ctx.patterns.prompt);
+                let completion_re = completion_shared.map(regex_or_never);
+                extract_command_stdout(&raw, command, prompt_re, completion_re)
             }
         }
     };
@@ -1775,7 +1780,7 @@ fn run_reboot(
     if !fully_sent(&report, payload.len()) {
         return OpOutcome::CommandResult(map_send_failure(ctx, &report, payload.len(), &q.cmd_id));
     }
-    let prompt_re = compile_or_never(&t.prompt_regex);
+    let prompt_re = regex_or_never(&ctx.patterns.prompt);
     let prompt_wait = prompt_wait_s.unwrap_or(q.req.timeout_s.min(2.0));
     // Python `deadline = monotonic() + prompt_wait`（`uart_io.py:2635-2648`）不會溢位：超出 `Duration` 範圍的期限
     // （`expected_duration_s` 為 1e300／inf）飽和為無限等待，不得 panic；NaN／負值 → 0（Python 立即逾時）。
@@ -1809,7 +1814,7 @@ fn recover_after_failure(
     grant: &OpGrant,
     timeout_s: f64,
     command: &str,
-    prompt_regex: &str,
+    prompt_regex: &SharedRegex,
     pre_offset: u64,
     capture_start_wal_seq: u64,
     passthrough: bool,
@@ -1838,7 +1843,7 @@ fn recover_after_failure(
         op_id: rescue_op,
         ..grant.clone()
     };
-    let prompt_re = compile_or_never(prompt_regex);
+    let prompt_re = regex_or_never(prompt_regex);
     for (index, recovery_key) in ctx.profile.template.timeout_recovery_keys.iter().enumerate() {
         let name = recovery_key.name();
         let offset = ctx.rx.snapshot_len();
@@ -2046,7 +2051,7 @@ fn run_self_test_probe(
             &*ctx.clock,
         ) {
             WaitMatchOutcome::Matched { end } => {
-                let prompt_re = compile_or_never(&ctx.profile.template.prompt_regex);
+                let prompt_re = regex_or_never(&ctx.patterns.prompt);
                 // marker regex 已消耗結尾 LF；回退到該行終止符起點，保留自訂 prompt regex 所需的 CRLF／LF 行界。
                 // prompt match 必須延伸到 marker 結尾之後，避免只匹配 marker 的行終止符就算確認成功。
                 let marker_tail = ctx.rx.text_from(end.saturating_sub(2));

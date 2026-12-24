@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use support::*;
+use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::env::FakeEnv;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
 use sw_pal::traits::{Clock, SerialBackend};
@@ -70,11 +71,16 @@ fn rig_with_profile(
         allowlist: None,
         wait_ready: Vec::new(),
     };
-    let rig = ServiceRig::build_with_env_serial_console_observers(
+    // 時鐘從 1 s 起跑：session 以 `last_rx_mono == 0` 表示「從未收過 RX」，從 0 起跑時第一次回應的 RX 也記成 0，
+    // 靜默閘會當成沒有 RX 而放行，第一次登入失敗後的下一個 Tick 就立刻重探（正式環境的單調時鐘不會是 0）。
+    let clock = FakeClock::new();
+    clock.advance(Duration::from_secs(1));
+    let rig = ServiceRig::build_with_env_serial_console_observers_and_clock(
         spec,
         Arc::new(env),
         backend,
         Vec::new(),
+        clock,
     );
     (rig, dev)
 }
