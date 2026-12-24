@@ -11,7 +11,7 @@ use std::sync::mpsc;
 static HEAP: sw_pal::heap::ProcessHeap = sw_pal::heap::ProcessHeap;
 
 const THREADS: usize = 8;
-const STEPS: usize = if cfg!(miri) { 150 } else { 15_000 };
+const STEPS: usize = if cfg!(miri) { 150 } else { 60_000 };
 
 struct Random(u64);
 impl Random {
@@ -175,6 +175,9 @@ fn unhandled_exhaustion_aborts_through_handle_alloc_error() {
     use std::os::unix::process::ExitStatusExt;
 
     if std::env::var_os(EXHAUST_CHILD).is_some() {
+        // 預期中的 abort 不必留 core dump（部分主機寫一份要數十秒）。
+        // SAFETY: 只改本行程的 dumpable 旗標。
+        assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
         std::hint::black_box(Vec::<u8>::with_capacity(1 << 62));
         return;
     }

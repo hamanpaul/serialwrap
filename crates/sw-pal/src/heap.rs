@@ -29,13 +29,13 @@
 pub struct ProcessHeap;
 
 #[cfg(target_os = "linux")]
-// 先行測試用的骨架：尚無 dlmalloc、快取與歸還動作。
-#[allow(dead_code)]
 mod linux {
     use std::alloc::{GlobalAlloc, Layout};
     use std::cell::Cell;
     use std::ptr;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+    use dlmalloc::Dlmalloc;
 
     use super::ProcessHeap;
 
@@ -52,26 +52,6 @@ mod linux {
     const _: () = assert!(GRANULE * CLASSES == MAX_SMALL && GRANULE >= size_of::<*mut u8>());
     // 有解構子的 TLS 會在首次使用時登記解構函式，可能配置記憶體而遞迴。
     const _: () = assert!(!std::mem::needs_drop::<Cache>());
-
-    /// 骨架的後端。
-    struct Dlmalloc;
-    impl Dlmalloc {
-        const fn new() -> Self {
-            Self
-        }
-        unsafe fn c_memalign(&mut self, align: usize, size: usize) -> *mut u8 {
-            // SAFETY: `align` 是 2 的次方。
-            unsafe { libc::memalign(align.max(GRANULE), size) }.cast()
-        }
-        unsafe fn c_free(&mut self, block: *mut u8) {
-            // SAFETY: 由呼叫端保證。
-            unsafe { libc::free(block.cast()) }
-        }
-        unsafe fn c_realloc(&mut self, block: *mut u8, size: usize) -> *mut u8 {
-            // SAFETY: 由呼叫端保證。
-            unsafe { libc::realloc(block.cast(), size) }.cast()
-        }
-    }
 
     static HEAP: Mutex<Dlmalloc> = Mutex::new(Dlmalloc::new());
 
@@ -152,6 +132,126 @@ mod linux {
         };
     }
 
+    impl Cache {
+        fn usable(&self) -> bool {
+            match self.phase.get() {
+                Phase::Active => true,
+                Phase::Direct => false,
+                Phase::New => self.register(),
+            }
+        }
+
+        /// 本執行緒第一次使用時登記歸還動作。登記失敗就不用快取，否則執行緒結束時會洩漏。
+        #[cold]
+        fn register(&self) -> bool {
+            // 先標成 Direct：登記期間若有人配置記憶體，直接走 heap，不會重入這裡。
+            self.phase.set(Phase::Direct);
+            let Some(key) = exit_key() else {
+                return false;
+            };
+            // SAFETY: `key` 由 `pthread_key_create` 建立且從不刪除；值只需非 null，解構函式不解參考它。
+            // glibc 若為此配置記憶體，用的是自己的 malloc，不經過本配置器。
+            let registered = unsafe { libc::pthread_setspecific(key, ptr::from_ref(self).cast()) } == 0;
+            if registered {
+                self.phase.set(Phase::Active);
+            }
+            registered
+        }
+
+        fn pop(&self, class: usize) -> *mut u8 {
+            let Some(head) = self.heads.get(class) else {
+                return ptr::null_mut();
+            };
+            let block = head.get();
+            if !block.is_null() {
+                // SAFETY: 非 null 的鏈首由 `push` 放入：區塊至少 16 位元組、對齊 16，前 8 位元組是有效的下一個指標；
+                // 快取只由本執行緒存取。
+                head.set(unsafe { block.cast::<*mut u8>().read() });
+                self.bytes.set(self.bytes.get().saturating_sub(class_size(class)));
+            }
+            block
+        }
+
+        /// 放得下就收進快取；回傳是否已收下。
+        ///
+        /// # Safety
+        ///
+        /// `block` 必須由 heap 以 `class_size(class)` 配置，且呼叫端不再使用（收下時所有權移交快取）。
+        unsafe fn push(&self, block: *mut u8, class: usize) -> bool {
+            let bytes = self.bytes.get().saturating_add(class_size(class));
+            let Some(head) = self.heads.get(class).filter(|_| bytes <= THREAD_BUDGET) else {
+                return false;
+            };
+            // SAFETY: 呼叫端保證區塊已無人使用、至少 16 位元組且對齊 16，可放下一個指標。
+            unsafe { block.cast::<*mut u8>().write(head.get()) };
+            head.set(block);
+            self.bytes.set(bytes);
+            true
+        }
+
+        /// 上鎖一次，取一塊給呼叫端，再視額度多取幾塊放進快取。
+        fn refill(&self, class: usize) -> *mut u8 {
+            let size = class_size(class);
+            let mut heap = Heap::lock();
+            let first = heap.take(size, GRANULE);
+            for _ in 1..REFILL {
+                if first.is_null() || self.bytes.get().saturating_add(size) > THREAD_BUDGET {
+                    break;
+                }
+                let block = heap.take(size, GRANULE);
+                if block.is_null() {
+                    break;
+                }
+                // SAFETY: `block` 剛由 heap 以這一級的大小配置，沒有其他使用者。
+                if !unsafe { self.push(block, class) } {
+                    // SAFETY: 同上；沒有收進快取，所有權仍在這裡。
+                    unsafe { heap.give(block) };
+                    break;
+                }
+            }
+            first
+        }
+
+        /// 把整條快取還給 heap；之後本執行緒的配置與釋放都直接走 heap。
+        fn retire(&self) {
+            self.phase.set(Phase::Direct);
+            let mut heap = Heap::lock();
+            for head in &self.heads {
+                let mut block = head.replace(ptr::null_mut());
+                while !block.is_null() {
+                    // SAFETY: 鏈上區塊由 `push` 放入，前 8 位元組是有效的下一個指標；先讀出再釋放。
+                    let next = unsafe { block.cast::<*mut u8>().read() };
+                    // SAFETY: 鏈上區塊由 heap 配置，已自鏈上移除，不會再被使用。
+                    unsafe { heap.give(block) };
+                    block = next;
+                }
+            }
+            self.bytes.set(0);
+        }
+    }
+
+    /// 執行緒結束時觸發歸還的 key，全行程一個、不刪除。建立失敗回 `None`，所有執行緒改為直接走 heap。
+    fn exit_key() -> Option<libc::pthread_key_t> {
+        #[cfg(test)]
+        if probe::key_unavailable() {
+            return None;
+        }
+        // `OnceLock` 以 futex 等待，不配置記憶體。
+        static KEY: OnceLock<Option<libc::pthread_key_t>> = OnceLock::new();
+        *KEY.get_or_init(|| {
+            let mut key: libc::pthread_key_t = 0;
+            // SAFETY: `key` 是有效的輸出位置；`on_thread_exit` 符合解構函式的簽章，且在行程存續期間有效。
+            (unsafe { libc::pthread_key_create(&mut key, Some(on_thread_exit)) } == 0).then_some(key)
+        })
+    }
+
+    /// `pthread_key` 解構函式。glibc 先跑 `__cxa_thread_atexit_impl` 登記的 TLS 解構子，再跑這裡；之後仍可能有其他 key 的
+    /// 解構函式釋放記憶體，由 [`Phase::Direct`] 接住。
+    unsafe extern "C" fn on_thread_exit(_registered: *mut libc::c_void) {
+        // 沒有解構子的 TLS 在執行緒結束前都可存取，`try_with` 不會失敗。
+        let _ = CACHE.try_with(Cache::retire);
+    }
+
     const fn class_size(class: usize) -> usize {
         class.saturating_add(1).saturating_mul(GRANULE)
     }
@@ -166,18 +266,41 @@ mod linux {
     }
 
     fn allocate(size: usize, align: usize) -> *mut u8 {
-        Heap::lock().take(class_of(size, align).map_or(size, class_size), align)
+        let Some(class) = class_of(size, align) else {
+            return Heap::lock().take(size, align);
+        };
+        CACHE
+            .try_with(|cache| {
+                cache.usable().then(|| {
+                    let block = cache.pop(class);
+                    if block.is_null() {
+                        cache.refill(class)
+                    } else {
+                        block
+                    }
+                })
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Heap::lock().take(class_size(class), GRANULE))
     }
 
     /// # Safety
     ///
     /// `block` 必須由本配置器以同一組 `size`、`align` 配置且尚未釋放，之後不再使用。
-    unsafe fn release(block: *mut u8, _size: usize, _align: usize) {
+    unsafe fn release(block: *mut u8, size: usize, align: usize) {
+        if let Some(class) = class_of(size, align) {
+            // SAFETY: 同一組大小與對齊必得同一級，該區塊當初就是以這一級的大小配置；所有權由呼叫端交出。
+            let kept = CACHE.try_with(|cache| cache.usable() && unsafe { cache.push(block, class) });
+            if kept.unwrap_or(false) {
+                return;
+            }
+        }
         // SAFETY: 呼叫端保證區塊來自本 heap 且不再使用；快取沒有收下。
         unsafe { Heap::lock().give(block) }
     }
 
-    // `inline(never)`：fat LTO 會把快取路徑展開到每個配置點，daemon 會多出數十 KB。
+    // `inline(never)`：LTO 會把快取路徑展開到每個配置點，執行檔明顯變大。
     //
     // SAFETY: 回傳的區塊不是 null 就至少有請求的大小與對齊（小區塊取整級、自然對齊 16；其餘由 `c_memalign` 保證），
     // 在釋放前不會再交給別人：快取只由本執行緒存取，heap 由鎖序列化。四個入口都不會 unwind。

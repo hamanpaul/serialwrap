@@ -13,6 +13,10 @@ crossbeam-channel = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
+# `serialwrapd` 的配置器（`src/heap.rs`）；Windows 維持系統配置器。
+[target.'cfg(target_os = "linux")'.dependencies]
+dlmalloc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
