@@ -35,7 +35,10 @@ RUST_LINUX_CARGO_COMMANDS = [
     # 命令不變，只把輸出另存一份；pipefail 必須先開，cargo 的結束碼才是步驟的結束碼。
     "set -o pipefail",
     "cargo test --workspace --all-features --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test.log",
-    "python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log -- --workspace --all-features",
+    (
+        "python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log "
+        "--expect-ignored scripts/ci/cargo_ignored.json -- --workspace --all-features"
+    ),
     "python3 scripts/rust/gen_error_codes.py --check",
     "SW_REQUIRE_CARGO=1 python3 -m pytest -q tests/test_rust_*.py",
     "scripts/rust/mkbundle.sh --dev --out target/dev-bundle",
@@ -66,7 +69,8 @@ RUST_LINUX_BLACKBOX_COMMANDS = [
         "SERIALWRAP_DAEMON_EXE=\"$S24_BUNDLE_VERSION_ROOT/bin/serialwrapd\" "
         "SW_BUNDLE=\"$SW_BUNDLE\" SERIALWRAP_AB_LABEL=rust-linux "
         "python3 -m pytest -q tests/contract_blackbox "
-        '-m "core_portable or posix_only" '
+        '-m "not windows_native and not windows_com" --deselect tests/contract_blackbox/test_cli_no_delegation.py '
+        "--deselect tests/contract_blackbox/slice21/test_slice_scope.py::test_deferred_methods "
         "--confcutdir=tests/contract_blackbox -p no:cacheprovider --basetemp=/mnt/sw-tmp/pt/stage2 -o tmp_path_retention_policy=failed "
         "--junitxml=target/ci-blackbox/junit.xml "
         "-p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} "
@@ -383,7 +387,8 @@ def _assert_rust_linux_split(doc: dict[str, Any]) -> None:
             "env": {"SHARD_RESULT": "${{ needs.rust-linux-blackbox.result }}"},
             "run": (
                 f'{VERIFY_TOOL} --env rust-blackbox --shards {shards} --needs-result "$SHARD_RESULT" '
-                '--reports "$RUNNER_TEMP/shards" --expect-re2 absent'
+                '--reports "$RUNNER_TEMP/shards" --expect-re2 absent '
+                "--expect-excluded-file scripts/ci/blackbox_excluded.json --forbid-skips"
             ),
         },
     ], "rust-linux 匯總的步驟必須恰為：checkout、setup-python、核對 cargo job 結果、下載報告、核對黑箱涵蓋"
@@ -424,6 +429,21 @@ def _lmut_matrix_and_count_differ(doc):
     doc["jobs"]["rust-linux-blackbox"]["strategy"]["matrix"]["shard"].pop()
 
 
+def _lmut_blackbox_exclusions_unchecked(doc):
+    step = _rust_step(doc, "rust-linux", VERIFY_TOOL)
+    step["run"] = step["run"].replace(" --expect-excluded-file scripts/ci/blackbox_excluded.json", "")
+
+
+def _lmut_blackbox_skips_allowed(doc):
+    step = _rust_step(doc, "rust-linux", VERIFY_TOOL)
+    step["run"] = step["run"].replace(" --forbid-skips", "")
+
+
+def _lmut_cargo_ignored_unchecked(doc):
+    step = _rust_step(doc, "rust-linux-cargo", "cargo_coverage.py")
+    step["run"] = step["run"].replace("cargo_ignored.json", "other.json")
+
+
 def _lmut_fail_fast(doc):
     doc["jobs"]["rust-linux-blackbox"]["strategy"]["fail-fast"] = True
 
@@ -448,7 +468,7 @@ def _lmut_cargo_coverage_removed(doc):
 
 def _lmut_blackbox_selection_narrowed(doc):
     step = _rust_step(doc, "rust-linux-blackbox", "scripts.ci.pytest_shard")
-    step["run"] = step["run"].replace('-m "core_portable or posix_only"', '-m "core_portable"')
+    step["run"] = step["run"].replace('-m "not windows_native and not windows_com"', '-m "core_portable or posix_only"')
 
 
 def _lmut_blackbox_step_skipped_after_failure(doc):
@@ -463,7 +483,8 @@ def _lmut_continue_on_error(doc):
     "mutation",
     [
         _lmut_summary_not_always, _lmut_summary_drops_cargo_job, _lmut_cargo_result_ignored, _lmut_blackbox_result_ignored,
-        _lmut_matrix_and_count_differ, _lmut_fail_fast, _lmut_summary_joins_concurrency, _lmut_cargo_pipefail_dropped,
+        _lmut_matrix_and_count_differ, _lmut_blackbox_exclusions_unchecked, _lmut_blackbox_skips_allowed,
+        _lmut_cargo_ignored_unchecked, _lmut_fail_fast, _lmut_summary_joins_concurrency, _lmut_cargo_pipefail_dropped,
         _lmut_cargo_selection_narrowed, _lmut_cargo_coverage_removed, _lmut_blackbox_selection_narrowed,
         _lmut_blackbox_step_skipped_after_failure, _lmut_continue_on_error,
     ],
