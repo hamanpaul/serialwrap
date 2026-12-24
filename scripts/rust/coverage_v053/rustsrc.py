@@ -7,6 +7,10 @@
    （項目、`let`、區塊／if／match 陳述式、match 分支、欄位、參數都有對應規則），無法判定時回報錯誤，不靜默猜測。
 3. 模組樹：從每個 crate 的 lib／bin 根（含 Cargo.toml 的 `[[bin]]`，`required-features` 含 test-fakes 者整棵扣除）沿 `mod x;`
    往下走；被扣除的宣告所引入的檔案整檔扣除。
+4. 平台：把 `unix`／`windows`／`target_os`／`target_family` 代入各平台的值再求值，得知「哪個平台一定不會編譯」哪些模組與函式，
+   供逐平台的缺檔檢查使用。
+
+扣除以行為單位，但只扣「整行的 token 都落在扣除區段內」的行：同一行還有產品敘述時整行保留。
 
 另提供「所在函式」（供豁免登記）與 `cfg(not(feature = "test-fakes"))` 區段清單（--all-features 量測編不到的產品碼，不得無聲消失）。
 """
@@ -21,6 +25,8 @@ from pathlib import Path
 
 DEFAULT_CRATES = ("sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core")
 TEST_FEATURE = "test-fakes"
+# 量測平台 → `target_family`（`unix`／`windows` 原子述詞）；平台名稱即 `target_os` 的值
+PLATFORM_FAMILY = {"linux": "unix", "windows": "windows"}
 
 # ---------------------------------------------------------------------------------------
 # 詞法
@@ -178,18 +184,27 @@ def _parse_pred(toks: Tokens, i: int, hi: int) -> tuple[Pred, int]:
     return ("atom", name), j
 
 
-def eval_pred(pred: Pred, *, test: bool | None = False, fakes: bool | None = False) -> bool | None:
-    """三值求值。預設：test＝假、test-fakes＝假；其餘（unix、windows、target_os、其他 feature…）未知。"""
+def eval_pred(pred: Pred, *, test: bool | None = False, fakes: bool | None = False, platform: str | None = None) -> bool | None:
+    """三值求值。預設：test＝假、test-fakes＝假；其餘（unix、windows、target_os、其他 feature…）未知。
+
+    給了 `platform` 時，`unix`／`windows`／`target_os`／`target_family` 代入該平台的值。
+    """
     head = pred[0]
     if head == "atom":
         if pred[1] == "test":
             return test
+        if platform is not None and pred[1] in PLATFORM_FAMILY.values():
+            return pred[1] == PLATFORM_FAMILY[platform]
         return None
     if head == "kv":
         if pred[1] == "feature" and pred[2] == TEST_FEATURE:
             return fakes
+        if platform is not None and pred[1] == "target_os":
+            return pred[2] == platform
+        if platform is not None and pred[1] == "target_family":
+            return pred[2] == PLATFORM_FAMILY[platform]
         return None
-    items = [eval_pred(p, test=test, fakes=fakes) for p in pred[1]]
+    items = [eval_pred(p, test=test, fakes=fakes, platform=platform) for p in pred[1]]
     if head == "not":
         v = items[0] if items else None
         return None if v is None else (not v)
@@ -231,6 +246,12 @@ class Attr:
         if self.name in ("test", "bench") or self.name.endswith("::test"):
             return f"#[{self.name}]"
         return None
+
+    def absent_on(self) -> frozenset[str]:
+        """--all-features 量測下，此屬性確定使節點不在哪些平台編譯（無法判定的平台不列入）。"""
+        if self.name != "cfg" or self.cfg is None:
+            return frozenset()
+        return frozenset(p for p in PLATFORM_FAMILY if eval_pred(self.cfg, test=False, fakes=True, platform=p) is False)
 
     def only_without_fakes(self) -> bool:
         """cfg 僅在 test-fakes 關閉時才成立（--all-features 不會編譯）。"""
@@ -426,6 +447,7 @@ class FnRange:
     end: int
     name: str
     body: bool
+    absent: frozenset[str] = frozenset()  # 確定不編譯此函式的平台
 
 
 @dataclass
@@ -435,6 +457,7 @@ class ModDecl:
     path_attr: str | None
     line: int
     excluded: str | None  # 宣告本身被扣除的理由（屬性或位於被扣除區段內）
+    absent: frozenset[str] = frozenset()  # 確定不編譯此宣告的平台
 
 
 @dataclass
@@ -449,6 +472,8 @@ class FileScan:
     decls: list[ModDecl] = field(default_factory=list)
     not_fakes: list[tuple[int, int]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    shared_lines: set[int] = field(default_factory=set)  # 有扣除區段以外 token 的行
+    absent: frozenset[str] = frozenset()  # 檔頭屬性確定使整檔不編譯的平台
     _excl_by_line: dict[int, str] | None = None
     _fn_by_line: list[str] | None = None
 
@@ -457,7 +482,8 @@ class FileScan:
             d: dict[int, str] = {}
             for r in self.regions:
                 for ln in range(r.start, r.end + 1):
-                    d.setdefault(ln, r.reason)
+                    if ln not in self.shared_lines:
+                        d.setdefault(ln, r.reason)
             self._excl_by_line = d
         return self._excl_by_line.get(line)
 
@@ -555,10 +581,19 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
         why = a.definitely_test_only()
         if why:
             fs.whole_reason = f"檔頭 #![{why}]"
+        fs.absent |= a.absent_on()
     mod_stack: list[tuple[str, int]] = []  # (名稱, 閉括號索引)
     ctx_stack: list[tuple[int, str, str]] = []  # (閉括號索引, 種類, 名稱)
     path_for: dict[int, str] = {}  # `mod` 關鍵字索引 → #[path] 值
+    excluded_ranges: list[tuple[int, int]] = []  # 扣除區段的 token 起訖索引
+    gates: list[tuple[int, frozenset[str]]] = []  # (節點最後索引, 確定不編譯的平台)
+
+    def gated() -> frozenset[str]:
+        return frozenset().union(*(g for _, g in gates))
+
     while p < n:
+        while gates and p > gates[-1][0]:
+            gates.pop()
         while mod_stack and p > mod_stack[-1][1]:
             mod_stack.pop()
         while ctx_stack and p > ctx_stack[-1][0]:
@@ -590,11 +625,15 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
                 continue
             if reasons:
                 fs.regions.append(Region(tline[p], tend[end_idx], f"{reasons[0]} 於 {rel}:{tline[p]}"))
+                excluded_ranges.append((p, end_idx))
                 _collect_decls_in(toks, q, end_idx, fs, [m for m, _ in mod_stack], reasons[0])
                 p = end_idx + 1
                 continue
             if any(a.only_without_fakes() for a in attrs):
                 fs.not_fakes.append((tline[p], tend[end_idx]))
+            absent = frozenset().union(*(a.absent_on() for a in attrs))
+            if absent:
+                gates.append((end_idx, absent))
             if path_attr is not None:
                 mk = q
                 if mk < n and text[mk] == "pub":
@@ -608,7 +647,7 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
             if t == "mod" and p + 1 < n and kind[p + 1] == ID:
                 name = text[p + 1]
                 if p + 2 < n and kind[p + 2] == PUNCT and text[p + 2] == ";":
-                    fs.decls.append(ModDecl(name, tuple(m for m, _ in mod_stack), path_for.pop(p, None), tline[p], None))
+                    fs.decls.append(ModDecl(name, tuple(m for m, _ in mod_stack), path_for.pop(p, None), tline[p], None, gated()))
                 elif p + 2 < n and kind[p + 2] == PUNCT and text[p + 2] == "{" and (p + 2) in match:
                     path_for.pop(p, None)
                     mod_stack.append((name, match[p + 2]))
@@ -646,12 +685,17 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
                     q += 1
                 qual = f"{ctx_stack[-1][2]}::{name}" if ctx_stack else name
                 if body_open >= 0 and body_open in match:
-                    fs.fns.append(FnRange(tline[p], tend[match[body_open]], qual, True))
+                    fs.fns.append(FnRange(tline[p], tend[match[body_open]], qual, True, gated()))
                     ctx_stack.append((match[body_open], "fn", qual))
                 else:
                     fs.fns.append(FnRange(tline[p], tend[min(q, n - 1)], qual, False))
         p += 1
     fs.regions.sort(key=lambda r: (r.start, r.end))
+    if excluded_ranges:
+        inside = bytearray(n)
+        for a, b in excluded_ranges:
+            inside[a : b + 1] = b"\x01" * (b - a + 1)
+        fs.shared_lines = {ln for i in range(n) if not inside[i] for ln in range(tline[i], tend[i] + 1)}
     return fs
 
 
@@ -695,6 +739,7 @@ class TreeScan:
         self.errors: list[str] = []
         self.not_test_fakes: list[NotFakesSite] = []
         self.orphans: list[str] = []
+        self.compiled: dict[str, set[str]] = {}  # 平台 → 該平台模組樹內、未被確定排除的產品檔
 
     def file_excluded(self, rel: str) -> bool:
         return rel in self.whole
@@ -730,6 +775,14 @@ class TreeScan:
             if any(f.body for f in fs.fns):
                 out.append(rel)
         return sorted(out)
+
+    def expected_function_files(self, platform: str) -> list[str]:
+        """該平台會編譯、且含有產品碼函式本體的檔案：量測完整時必定出現在該平台的 lcov。"""
+        return sorted(
+            rel
+            for rel in self.compiled.get(platform, ())
+            if rel not in self.whole and any(f.body and platform not in f.absent for f in self.files[rel].fns)
+        )
 
     def product_functions(self, rel: str) -> list[FnRange]:
         fs = self.files.get(rel)
@@ -821,7 +874,7 @@ def scan_tree(root: Path, crates: tuple[str, ...] = DEFAULT_CRATES) -> TreeScan:
                     root_reason[r.path] = r.test_only
                 else:
                     reachable.add(r.path)
-    rootlike = {Path(p).as_posix() for p in list(reachable) + list(root_reason)}
+    product_roots = sorted(reachable)
     work = list(reachable)
     declared_excluded: dict[str, str] = {}
     all_root_paths = set(reachable) | set(root_reason)
@@ -862,6 +915,22 @@ def scan_tree(root: Path, crates: tuple[str, ...] = DEFAULT_CRATES) -> TreeScan:
                 if c in scan.files and c not in why_excluded and c not in reachable:
                     why_excluded[c] = why_excluded[rel]
                     queue.append(c)
+    # 逐平台的模組樹：確定不編譯的宣告（`#[cfg(windows)] mod x;` 之類）不往下走
+    for platform in PLATFORM_FAMILY:
+        seen: set[str] = set()
+        queue = list(product_roots)
+        while queue:
+            rel = queue.pop()
+            fs = scan.files[rel]
+            if rel in seen or fs.whole_reason or platform in fs.absent:
+                continue
+            seen.add(rel)
+            rootlike_file = rel in all_root_paths or Path(rel).name in ("mod.rs", "lib.rs", "main.rs")
+            for d in fs.decls:
+                if d.excluded or platform in d.absent:
+                    continue
+                queue.extend(c for c in _resolve_decl(root, rel, rootlike_file, d) if c in scan.files)
+        scan.compiled[platform] = seen
     for rel, fs in scan.files.items():
         if fs.whole_reason:
             scan.whole[rel] = fs.whole_reason

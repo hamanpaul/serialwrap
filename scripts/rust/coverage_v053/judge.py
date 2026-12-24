@@ -1,7 +1,7 @@
 """K2～K5：合併兩個平台的 lcov、套用豁免、與門檻比較，輸出判定。
 
 判定三態：PASS（100% 達標）、FAIL（未滿 100% 或豁免不合規）、INSUFFICIENT（證據不足：缺平台、commit 不同、原始碼對不上、
-量測失敗…）。`gate` 是 CI 用的棘輪門檻：未覆蓋數不得比已登記的多（逐 crate），通過也不代表 100%。
+量測失敗、lcov 損壞或不完整…）。`gate` 是 CI 用的棘輪門檻：未覆蓋數不得比已登記的多（逐 crate），通過也不代表 100%。
 """
 
 from __future__ import annotations
@@ -116,15 +116,44 @@ def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None,
         return None, [f"{meta_p} 不是合法 JSON：{exc}"]
     if not isinstance(meta, dict):
         return None, [f"{meta_p} 頂層必須是物件"]
-    for k, typ in (("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool), ("sources", dict)):
+    fields = (("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool), ("sources", dict), ("coverage_map", dict))
+    for k, typ in fields:
         if not isinstance(meta.get(k), typ):
             errs.append(f"{meta_p} 欄位 {k} 缺少或型別不對")
     if errs:
         return None, errs
     if meta["schema"] != 1 or meta["platform"] not in REQUIRED_PLATFORMS:
         return None, [f"{meta_p} schema／platform 不認得（{meta['schema']!r}／{meta['platform']!r}）"]
-    lcov, _stats = parse_lcov(lcov_p.read_text(encoding="utf-8", errors="replace"), crates)
+    lcov, stats = parse_lcov(lcov_p.read_text(encoding="utf-8", errors="replace"), crates)
+    if stats["bad_lines"]:
+        return None, [f"{lcov_p} lcov.info 損壞：{stats['bad_lines']} 列無法解析或記錄不完整（整份拒收，不清洗後當證據）"]
     return Platform(meta["platform"], Path(path), lcov, meta), []
+
+
+def _selfcheck_ok(meta: dict) -> bool:
+    sc = meta.get("selfcheck")
+    return isinstance(sc, dict) and sc.get("ok") is True
+
+
+def _unmeasured_reason(path: Path) -> tuple[str | None, str | None]:
+    """輸出目錄自己表明「沒有成功的量測」時回傳（平台或 None, 原因）；宣稱成功的資料回傳原因 None（照常驗證）。"""
+    lcov_p, meta_p = path / "lcov.info", path / "meta.json"
+    if not meta_p.is_file():
+        return None, "沒有 meta.json（量測沒有完成）"
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None, None  # 損壞的 manifest 是證據問題，不是「未量」
+    if not isinstance(meta, dict) or not isinstance(meta.get("platform"), str):
+        return None, None
+    failed = ", ".join(map(str, meta.get("failed_binaries") or []))
+    if meta.get("run_ok") is False:
+        return meta["platform"], "量測失敗（run_ok 為假" + (f"；失敗項目：{failed}" if failed else "") + "）"
+    if not _selfcheck_ok(meta):
+        return meta["platform"], "子行程計數自檢未通過或未執行"
+    if not lcov_p.is_file():
+        return meta["platform"], "沒有 lcov.info"
+    return meta["platform"], None
 
 
 # ---------------------------------------------------------------------------------------
@@ -146,7 +175,17 @@ def evaluate(
     v = Verdict(mode=mode)
     scan = scan or scan_tree(root, crates)
     plats: dict[str, Platform] = {}
+    # 只有 gate 且明確 --allow-missing 的平台，才可把「自己表明量測沒成功」的輸入降為未量（K7）；judge 一律當證據問題
+    allowed = set(allow_missing) if mode == "gate" else set()
+    unmeasured: dict[str, str] = {}
     for d in inputs:
+        if allowed:
+            name, why = _unmeasured_reason(Path(d))
+            if why is not None and (name is None or name in allowed):
+                v.notes.append(f"不併入 {d} 的資料：{why}")
+                if name is not None:
+                    unmeasured[name] = why
+                continue
         p, errs = load_platform(Path(d), crates)
         if p is None:
             v.evidence.extend(errs)
@@ -156,13 +195,13 @@ def evaluate(
             plats[p.name] = p
     v.present = [n for n in REQUIRED_PLATFORMS if n in plats]
     v.missing = [n for n in REQUIRED_PLATFORMS if n not in plats]
-    allowed = set(allow_missing) if mode == "gate" else set()
     for n in v.missing:
+        why = unmeasured.get(n, f"沒有 {n} 平台的 lcov 與 manifest")
         if n in allowed:
             v.provisional = True
-            v.notes.append(f"{LABEL[n]} 未量：沒有 {n} 平台的 lcov 與 manifest；總數證據不足（已 --allow-missing {n}，只做暫時門檻）")
+            v.notes.append(f"{LABEL[n]} 未量：{why}；總數證據不足（已 --allow-missing {n}，只做暫時門檻）")
         else:
-            v.evidence.append(f"{LABEL[n]} 未量：沒有 {n} 平台的 lcov 與 manifest（缺平台一律證據不足，不得以單一平台數字當總數）")
+            v.evidence.append(f"{LABEL[n]} 未量：{why}（缺平台一律證據不足，不得以單一平台數字當總數）")
     if not plats:
         v.status = "INSUFFICIENT"
         return v
@@ -175,8 +214,18 @@ def evaluate(
         if not p.meta["run_ok"]:
             failed = p.meta.get("failed_binaries") or []
             v.evidence.append(f"量測失敗（{p.name}）：測試紅燈或未跑完，不得以重跑掩蓋；失敗項目：{', '.join(map(str, failed)) or '（未列出）'}")
+        if not _selfcheck_ok(p.meta):
+            sc = p.meta.get("selfcheck")
+            why = sc.get("message") if isinstance(sc, dict) else "未執行"
+            v.evidence.append(f"量測失敗（{p.name}）：子行程計數自檢未通過或未執行（{why}）")
         if p.meta["dirty"] and not allow_dirty:
             v.evidence.append(f"工作樹不乾淨（{p.name}）：量測時有未提交的變更")
+        # 與量測時記下的 coverage map 清單核對：檔案或 DA 列在匯出之後不見了（截斷、改寫）就看得出來
+        measured = {r: c for r, c in p.meta["coverage_map"].items() if r.split("/")[1:2] and r.split("/")[1] in crates}
+        loaded_map = {r: len(lines) for r, lines in p.lcov.items()}
+        if measured != loaded_map:
+            diff = sorted(r for r in set(measured) | set(loaded_map) if measured.get(r) != loaded_map.get(r))
+            v.evidence.append(f"{p.name} 的 lcov.info 與量測時的 coverage map 清單不符：{len(diff)} 個檔案（{', '.join(diff[:5])}）")
         for rel, lines in sorted(p.lcov.items()):
             if rel not in scan.files:
                 v.evidence.append(f"對不上目前的原始碼：{rel}（{p.name} 的 lcov 引用目前樹中不存在的檔案）")
@@ -188,7 +237,15 @@ def evaluate(
                 v.evidence.append(f"對不上目前的原始碼：{rel}（{p.name} 量測後內容已改變）")
             if lines and max(lines) > scan.n_lines(rel):
                 v.evidence.append(f"對不上目前的原始碼：{rel} 的 DA 行 {max(lines)} 超出檔案行數 {scan.n_lines(rel)}")
-    union_files = {rel for p in plats.values() for rel in p.lcov}
+    # 逐平台缺檔檢查：不因另一平台缺席而停用（少連結、少量一個 object、空資料都會讓分母無聲變小）
+    for p in plats.values():
+        have = {rel for rel, lines in p.lcov.items() if any(scan.exclusion(rel, ln) is None for ln in lines)}
+        if not have:
+            v.evidence.append(f"{p.name} 的 lcov 沒有任何產品碼行（空資料不能當證據）")
+        for rel in scan.expected_function_files(p.name):
+            if rel not in have:
+                v.evidence.append(f"{rel} 含產品碼函式且 {p.name} 會編譯，但未出現在 {p.name} 的 lcov（少連結或少量一個 object）")
+    union_files = {rel for p in plats.values() for rel, lines in p.lcov.items() if lines}
     if not v.missing:
         for rel in scan.product_function_files():
             if rel not in union_files:

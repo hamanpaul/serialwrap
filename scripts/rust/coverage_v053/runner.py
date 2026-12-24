@@ -7,6 +7,8 @@
 - `LLVM_PROFILE_FILE` 由環境變數繼承給所有子行程（黑箱啟動的 daemon／CLI）；測試若清空子行程環境，計數檔會落在 cwd 的
   `default_*.profraw`，收尾時掃描並併入、同時回報。
 - 合併用 `--failure-mode=any`：任何壞檔即失敗，不默默丟掉；空檔視為問題。
+- 任何平台的自檢失敗（或未執行）、匯出的 lcov 損壞，都讓 `run_ok` 為假、退出碼非 0。匯出時記下 coverage map 清單
+  （檔案 → DA 行數）供判定端核對 lcov 在匯出之後沒有被截掉。
 - 任何測試 binary 非 0 結束即量測失敗：不重跑、不放寬，仍跑完其餘 binary 以便一次露出全部失敗。
 - 同一時間只執行一個測試 binary。
 """
@@ -371,7 +373,7 @@ def add_run_arguments(p) -> None:
     p.add_argument("--threads", default="4", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）。預設 4＝GitHub 託管 runner 的核心數；實時計時的測試在插樁後遇到高並行度與主機負載會逾時")
     p.add_argument("--bin-timeout", type=int, default=900, help="單一 binary 逾時秒數")
     p.add_argument("--no-isolate", action="store_true", help="不建立拋棄式 HOME／XDG 與替身（不建議）")
-    p.add_argument("--skip-selfcheck", action="store_true")
+    p.add_argument("--skip-selfcheck", action="store_true", help="略過子行程計數自檢（僅開發用；run_ok 為假，judge／gate 拒收）")
     p.add_argument("--allow-dirty", action="store_true", help="允許工作樹不乾淨（結果在 meta 標記 dirty，judge 預設不接受）")
 
 
@@ -417,6 +419,8 @@ def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
         "run_ok": False,
         "failed_binaries": [],
         "sources": {},
+        "coverage_map": {},
+        "selfcheck": {"ok": False, "message": "未執行（--skip-selfcheck）"},
         "problems": [],
     }
     t_start = time.time()
@@ -424,10 +428,12 @@ def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
         ok, msg = selfcheck(out / "selfcheck", platform)
         meta["selfcheck"] = {"ok": ok, "message": msg}
         print(("自檢通過：" if ok else "自檢失敗：") + msg, flush=True)
-        if not ok and platform == "linux":
+        if not ok:
             meta["problems"].append(f"自檢失敗：{msg}")
-            _write_meta(out, meta)
-            return 4
+            # Linux 直接停；Windows 仍跑完建置與測試（讓 CI 看得到工具鏈能不能跑），但最後 run_ok 為假
+            if platform == "linux":
+                _write_meta(out, meta)
+                return 4
     # ---- 建置 ----
     env = dict(os.environ, RUSTFLAGS=rustflags(platform))
     cmd = ["cargo", "test", "--all-features", "--no-run", "--message-format", "json"]
@@ -505,17 +511,23 @@ def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
             meta["problems"].append(f"llvm-cov export 失敗（rc={e.returncode}）：{e.stderr.strip()[:300]}")
         else:
             data, stats = parse_lcov(e.stdout, crates)
-            with open(out / "lcov.info", "w", encoding="utf-8") as f:
-                for rel in sorted(data):
-                    f.write(f"SF:{rel}\n")
-                    for ln, c in sorted(data[rel].items()):
-                        f.write(f"DA:{ln},{c}\n")
-                    f.write("end_of_record\n")
             meta["lcov"] = {"files": len(data), "lines": sum(len(v) for v in data.values()), **stats}
+            if stats["bad_lines"]:
+                merged_ok = False
+                meta["problems"].append(f"llvm-cov export 的 lcov 損壞：{stats['bad_lines']} 列無法解析（不寫出 lcov.info）")
+            else:
+                meta["coverage_map"] = {rel: len(lines) for rel, lines in data.items()}
+                with open(out / "lcov.info", "w", encoding="utf-8") as f:
+                    for rel in sorted(data):
+                        f.write(f"SF:{rel}\n")
+                        for ln, c in sorted(data[rel].items()):
+                            f.write(f"DA:{ln},{c}\n")
+                        f.write("end_of_record\n")
             if e.stderr.strip():
                 meta["problems"].append("llvm-cov export 有警告（見 logs/export.log；可能有函式與計數不符）")
     meta["sources"] = _sources(root, crates)
-    meta["run_ok"] = bool(merged_ok and not failed and not rep.empty and not any(p.startswith("llvm-cov export 有警告") for p in meta["problems"]))
+    warned = any(p.startswith("llvm-cov export 有警告") for p in meta["problems"])
+    meta["run_ok"] = bool(meta["selfcheck"]["ok"] and merged_ok and not failed and not rep.empty and not warned)
     meta["total_seconds"] = round(time.time() - t_start, 1)
     _write_meta(out, meta)
     print(f"完成：run_ok={meta['run_ok']}；失敗 binary {len(failed)} 個；輸出 {out}", flush=True)
