@@ -302,6 +302,59 @@ fn i326_u5_auto_reprobe_bootloader_stuck() {
     );
 }
 
+/// U5 入口 3 的競態：自動重探的登入狀態機已看到 `=> ` 而以 BOOTLOADER_STUCK 結束，結果送回 session 之前視窗又多了
+/// 一行一般輸出（尾行不再是 bootloader 尾行）。結果仍是同一出口：重探次數耗盡、不排下一次重探；既有的重探收尾只看
+/// 收尾當下的尾行，單靠它會排下一次重探。以 CoreHarness 逐一投遞事件固定先後（不經 actor 執行緒）。
+#[test]
+fn i326_u5_auto_reprobe_stuck_result_after_tail_moved_on() {
+    use sw_core::login_fsm::LoginOutcome;
+    use sw_core::mailbox::ControlEvent;
+    use sw_core::session_core::Effect;
+    use sw_pal::traits::Clock;
+
+    fn start_login(effs: &[Effect]) -> Option<(u64, u64)> {
+        effs.iter().find_map(|e| match e {
+            Effect::StartLogin { epoch, fsm_gen, .. } => Some((*epoch, *fsm_gen)),
+            _ => None,
+        })
+    }
+    fn advance_collect(h: &mut CoreHarness, secs: u64) -> Vec<Effect> {
+        let mut all = Vec::new();
+        for _ in 0..secs {
+            all.extend(h.advance(Duration::from_secs(1)));
+        }
+        all
+    }
+
+    let mut h = CoreHarness::new(PROFILE);
+    h.to_attached(Some("PROMPT_UNAVAILABLE"));
+    let (epoch, gen) = start_login(&advance_collect(&mut h, 4)).expect("自動重探");
+    // reader 先寫共享視窗再投遞 data lane（harness 的 rx() 只投遞 data lane）。
+    for (seq, chunk) in [
+        (9_999, &b"\r\n=> "[..]),
+        (10_000, &b"\r\nsome log line\r\n"[..]),
+    ] {
+        let now = h.clock.mono_ns();
+        h.rx.append(chunk, now, epoch, seq);
+        h.rx(chunk);
+    }
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen: gen,
+        result: LoginOutcome::NotReady(STUCK.into()),
+        after_rx_seq: None,
+    });
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("ATTACHED"), "{p:?}");
+    assert_eq!(p["last_error"], PyValue::from(STUCK), "{p:?}");
+    assert_eq!(p["reprobe_exhausted"], PyValue::Bool(true), "{p:?}");
+    assert_eq!(p["next_reprobe_at"], PyValue::Null, "{p:?}");
+    assert!(
+        start_login(&advance_collect(&mut h, 30)).is_none(),
+        "BOOTLOADER_STUCK 之後不得再自動重探（U7）"
+    );
+}
+
 /// U5 入口 4：READY 再確認。READY 後板子重開並停在 `=> `；quiet 到期後的再確認不得維持 READY。
 #[test]
 fn i326_u5_ready_reconfirm_bootloader_stuck() {
