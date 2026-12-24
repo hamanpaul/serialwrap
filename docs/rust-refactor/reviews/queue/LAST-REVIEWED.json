@@ -99,7 +99,7 @@
   "feature/stage3-n03-fixes": "cab83e9",
   "review/stage3-l23-compare-r2": "f2d86ad",
   "feature/stage3-l23-runner": "3028dda",
-  "fix/420-yaml-target-authority": "3d126be",
+  "fix/420-yaml-target-authority": "3f487ea",
   "fix/418-cancel-recovery-key": "a10d92a",
   "feature/ci-parallel-tests": "d574a98",
   "feature/v053-binary-size": "747bdaa",
