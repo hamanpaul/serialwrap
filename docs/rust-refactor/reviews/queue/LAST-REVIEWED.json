@@ -115,5 +115,6 @@
   "feature/v053-coverage": "aea3eef",
   "feature/v053-exact-names": "8831a2d",
   "feature/v053-testpilot": "5b177e9",
-  "fix/v053-test-settle": "f70c7bc"
+  "fix/v053-test-settle": "f70c7bc",
+  "feature/v053-bc43-44": "c5f11ae"
 }
