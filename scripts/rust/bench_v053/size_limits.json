@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "mode": "warn",
+  "mode_note": "E4 定案後把 mode 改為 fail；在此之前超限只輸出 ::warning::，結束碼仍為 0。",
+  "strip_cmd": ["strip", "--strip-all"],
+  "limits": {
+    "linux": {"serialwrapd": 5067526, "serialwrap": 3610910},
+    "windows": {"serialwrapd.exe": 5068700, "serialwrap.exe": 3623257}
+  }
+}
