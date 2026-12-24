@@ -890,6 +890,50 @@ impl SessionCore {
             .any(|(pending_id, _)| pending_id == client_id)
     }
 
+    /// issue 416：由清理程序移除、仍在結算佇列的 console（對外視為已移除）。
+    pub(super) fn is_console_hidden(&self, client_id: &str) -> bool {
+        self.pending_console_removals.iter().any(|((pending_id, _), mode)| {
+            pending_id == client_id && *mode == PendingConsoleRemoval::Cleanup
+        })
+    }
+
+    /// issue 416：`console_count` 要扣除的隱藏 console 數（只計仍在 console 紀錄中的同一 lifetime）。
+    pub(super) fn hidden_console_count(&self) -> usize {
+        self.pending_console_removals
+            .iter()
+            .filter(|((client_id, lifetime), mode)| {
+                **mode == PendingConsoleRemoval::Cleanup && self.human.is_live(client_id, *lifetime)
+            })
+            .count()
+    }
+
+    /// console 離線（斷線、`console_list` 的 prune、hub 掃描的 reap）的共用前段（issue 355 O2、O3；issue 416）：先切割
+    /// 孤兒輸入；lane 仍有該 lifetime 已受理的佇列項目時註記延後移除並回 true，console 紀錄與 ownership 留到佇列結算
+    /// （`finish_pending_console_removals`）；否則回 false，由呼叫端照各自原本的方式立即移除。
+    /// 清理程序（`Cleanup`）延後時當下即送 `ConsoleClose`，hub 端不留 fd。
+    pub(super) fn begin_offline_removal(
+        &mut self,
+        client_id: &str,
+        lifetime: u64,
+        mode: PendingConsoleRemoval,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
+        self.orphan_client_input(client_id, None, fx);
+        if !self.start_pending_console_removal(client_id, lifetime, mode) {
+            return false;
+        }
+        self.human.peer_present.insert(client_id.to_string(), false);
+        self.forget_tcp_console_mirror_for_client(client_id, lifetime);
+        if mode == PendingConsoleRemoval::Cleanup {
+            self.prune_tcp_mirror_revocations();
+            fx.push(Effect::ConsoleClose {
+                client_id: client_id.to_string(),
+            });
+        }
+        self.sync_tcp_console_lease(self.now_cache);
+        true
+    }
+
     fn finish_pending_console_removals(&mut self, fx: &mut Vec<Effect>) {
         let ready: Vec<((String, u64), PendingConsoleRemoval)> = self
             .pending_console_removals
@@ -911,9 +955,27 @@ impl SessionCore {
             }
             // issue 355（O8）：與其他離線路徑同一套處理（O2、O5）。
             self.orphan_client_input(&client_id, None, fx);
+            // issue 416：佇列結算時改走 line 路由、未遇行終止符而留在 line editor 的半行，移除時丟棄並記錄一次。
+            if let Some(bytes) = self
+                .human
+                .consoles
+                .get(&client_id)
+                .map(|console| console.line.buffered_len())
+                .filter(|bytes| *bytes > 0)
+            {
+                let drop = OrphanDrop {
+                    client_id: client_id.clone(),
+                    client_lifetime: lifetime,
+                    input_epoch: self.generations.input_epoch,
+                    bytes,
+                };
+                self.record_orphan_drop(&drop, "client_gone_fragment", fx);
+            }
             let before = self.human.ownership.interactive_owner.clone();
             match mode {
-                PendingConsoleRemoval::Drop => self.human.ownership.on_drop(&client_id),
+                PendingConsoleRemoval::Drop | PendingConsoleRemoval::Cleanup => {
+                    self.human.ownership.on_drop(&client_id)
+                }
                 PendingConsoleRemoval::Detach => self.human.ownership.on_detach(&client_id),
             }
             self.after_owner_change(before);
@@ -1927,11 +1989,7 @@ impl SessionCore {
         }
         // issue 355（O2、O3）：離線當下就切割——完整行留作孤兒輸入、殘片記錄後丟棄（含 lane 仍有 backlog 而延後移除
         // console 紀錄的情況，離線時刻從此刻起算）；console 照現況立即移除，只有既有的 lane backlog 延後移除維持現狀。
-        self.orphan_client_input(client_id, None, &mut fx);
-        if self.start_pending_console_removal(client_id, lifetime, PendingConsoleRemoval::Drop) {
-            self.human.peer_present.insert(client_id.to_string(), false);
-            self.forget_tcp_console_mirror_for_client(client_id, lifetime);
-            self.sync_tcp_console_lease(self.now_cache);
+        if self.begin_offline_removal(client_id, lifetime, PendingConsoleRemoval::Drop, &mut fx) {
             return fx;
         }
         let before = self.human.ownership.interactive_owner.clone();
@@ -2006,7 +2064,16 @@ impl SessionCore {
             .map(|c| c.client_id.clone())
             .collect();
         for cid in stale {
-            self.orphan_client_input(&cid, None, fx);
+            // issue 416：lane 仍有佇列項目時比照斷線先結算再移除；沒有則照原本立即移除。
+            let lifetime = self
+                .human
+                .consoles
+                .get(&cid)
+                .map(|console| console.client_lifetime)
+                .unwrap_or_default();
+            if self.begin_offline_removal(&cid, lifetime, PendingConsoleRemoval::Cleanup, fx) {
+                continue;
+            }
             let removed = self.human.lane.remove_client(&cid);
             self.settle_removed_replays(&removed);
             self.human.remove_console(&cid);

@@ -1009,7 +1009,7 @@ codes:
     agent_action: "等待 interactive lease 結束或到期收尾完成後重試"
     extra_fields: ["interactive_session_id"]
     contract_tests: ["tests/test_bootloader_recovery.py::TestInteractiveOpenAllowAttached::test_allow_attached_rejects_existing_agent_lease", "tests/test_bootloader_recovery.py::TestInteractiveOpenAllowAttached::test_busy_paths_after_expired_recovery_still_run_post_close", "tests/test_stage0_lease_flash_console.py::test_tick_blocks_new_lease_until_owner_restore_finishes"]
-    behavior_change: ["SC-13"]
+    behavior_change: ["SC-13", "BC-35"]
     sources: ["sw_core/session_manager.py:3670", "sw_core/session_manager.py:4065", "sw_core/session_manager.py:4895"]
   - code: SESSION_NOT_FOUND
     status: EXISTING

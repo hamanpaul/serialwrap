@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355）；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-35 依 OD-111／rulings v053（issue 419）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 64
+revision: 66
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -750,14 +750,14 @@ changes:
       rust:
         stage: "slice-2.3"
     approved_at_revision: 64
-    spec_refs: ["OD-111", "OD-120", "rulings/v052.md", "docs/serialwrap-spec.md", "docs/command-completion.md"]
-    reconciliation_refs: ["issue-355"]
+    spec_refs: ["OD-111", "OD-120", "rulings/v052.md", "rulings/v053.md", "docs/serialwrap-spec.md", "docs/command-completion.md"]
+    reconciliation_refs: ["issue-355", "issue-416"]
     scope: "rust_only"
     ab_participation: "absolute_only"
     phases: ["P7"]
     case_ids: ["bc28-orphan-line-replayed", "bc28-orphan-dropped-logged"]
-    compatibility_impact: "Rust 0.5.2 起，console 因斷線、`session.console_detach`、reap 或 prune 離線時，DeferredBuffer 中屬於該 client（同一 lifetime）的 human 輸入不再無聲刪除。離線當下切成兩段：到最後一個行終止符（CR 或 LF）為止的完整行保留到原本的 replay 點，照一般 human 回放送出（WAL source 為 `human:<原 client_id>`，保留各分段的 secret 判定，多個 client 維持首次插入順序），並照常開啟 human 行、受 BC-27 閘門管理；line-buffer console 在登入 probe 窗口內放入的整行視為完整行。送不出去的一律丟棄並各記一筆 WARNING 與一筆 `console_input_rejected` WAL META（`items=1`，不含輸入內容）：終止符之後的殘片（`client_gone_fragment`，離線當下）、離線 30 秒內未送出（`client_gone_expired`，常數不可設定）、BC-02 失效點（boot_banner、quiet_rearm、reboot_command、recovery、release、flash，沿用該 reason）、連線世代改變（`connection_changed`）；line 上限、arbiter 拒收與 human TX backlog 溢位分別記 `line_overflow`、`line_rejected`、`backlog_overflow`。line-buffer console 的孤兒整行交給命令佇列但還沒開始執行時仍算未送出，同樣受 30 秒與失效規則約束：滿 30 秒仍未開始就不執行，命令紀錄以 `error`／`SESSION_BUSY` 結束（started_at 為 null）；失效點照該 reason、佇列沖刷與停機記 `recovery`、取消或出列時被拒記 `line_rejected`，命令紀錄沿用既有終態。每段輸入恰好一個結果：送出一次，或丟棄並記錄一次。console 紀錄、ownership、vtty 與 mirror lease 仍在離線當下移除，console_list 看不到它。沒有孤兒輸入時不排計時器、不多寫紀錄，行為與輸出不變。使用者看得到的差異：human 在 agent 命令執行期間打完一行後關掉 console，該行仍會在命令結束後執行；0.5.1 與 Python 0.4.x 會無聲丟棄（Python 0.4.x 不變）。"
-    approval_conditions: "只修改 Rust sw-core（deferred.rs、session_core/console.rs、session_core/lease_p6.rs、human_console 與其呼叫端）；Python 基線不變（OD-111）。情況表由 crates/sw-core/tests/i355_orphan_input.rs 全部測試鎖定。`console_input_rejected` 沿用既有 META 形狀，只新增 reason 值，不在 wal_meta_events.schema.json 的 catalog 內，catalog revision 不因本條改變。既有測試只有預期與本條直接衝突者改寫（login_retention_rpc 的 bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner、session_core_lease 與 tcp_console_lease 各一處），理由載於各 commit。"
+    compatibility_impact: "Rust 0.5.2 起，console 因斷線、`session.console_detach`、reap 或 prune 離線時，DeferredBuffer 中屬於該 client（同一 lifetime）的 human 輸入不再無聲刪除。離線當下切成兩段：到最後一個行終止符（CR 或 LF）為止的完整行保留到原本的 replay 點，照一般 human 回放送出（WAL source 為 `human:<原 client_id>`，保留各分段的 secret 判定，多個 client 維持首次插入順序），並照常開啟 human 行、受 BC-27 閘門管理；line-buffer console 在登入 probe 窗口內放入的整行視為完整行。送不出去的一律丟棄並各記一筆 WARNING 與一筆 `console_input_rejected` WAL META（`items=1`，不含輸入內容）：終止符之後的殘片（`client_gone_fragment`，離線當下）、離線 30 秒內未送出（`client_gone_expired`，常數不可設定）、BC-02 失效點（boot_banner、quiet_rearm、reboot_command、recovery、release、flash，沿用該 reason）、連線世代改變（`connection_changed`）；line 上限、arbiter 拒收與 human TX backlog 溢位分別記 `line_overflow`、`line_rejected`、`backlog_overflow`。line-buffer console 的孤兒整行交給命令佇列但還沒開始執行時仍算未送出，同樣受 30 秒與失效規則約束：滿 30 秒仍未開始就不執行，命令紀錄以 `error`／`SESSION_BUSY` 結束（started_at 為 null）；失效點照該 reason、佇列沖刷與停機記 `recovery`、取消或出列時被拒記 `line_rejected`，命令紀錄沿用既有終態。每段輸入恰好一個結果：送出一次，或丟棄並記錄一次。console 紀錄、ownership、vtty 與 mirror lease 仍在離線當下移除，console_list 看不到它。沒有孤兒輸入時不排計時器、不多寫紀錄，行為與輸出不變。使用者看得到的差異：human 在 agent 命令執行期間打完一行後關掉 console，該行仍會在命令結束後執行；0.5.1 與 Python 0.4.x 會無聲丟棄（Python 0.4.x 不變）。Rust 0.5.3 起（issue 416，rulings v053 P1～P4）：console 由 `session.console_list` 順便清理（prune）或 hub 掃描回收（reap），而該 client（同一 lifetime）在 human TX lane 仍有已受理、尚未出列的佇列項目時，比照正常斷線先結算佇列再移除 client：佇列項目依當下路由照規則送出一次（仍是 raw owner 照 raw 送出；已失去 ownership 者改走 line 路由，完整行交給命令佇列），送不出去的照既有失效點（BC-02 失效、裝置移除、release、關機）記一筆 WARNING 與一筆 `console_input_rejected` META（同一 client 的多筆合併為一筆，`items` 為筆數）；佇列結算後仍留在 line editor 的半行於移除時丟棄並記一筆 `client_gone_fragment`（斷線與 `session.console_detach` 的延後移除一致）。`ConsoleClose` 在清理當下送出；結算期間該 console 對外視為已移除：console_list 不列、console_count 不計、`session.console_detach` 回 CONSOLE_NOT_FOUND（不因此關閉該 client 的 human lease，由結算完成後的 lease 刷新收尾），再次清理或 hub 的斷線事件不重複送出、不重複記錄。佇列沒有項目時照原本立即移除，輸出與時序不變。0.5.1、0.5.2 會無聲刪除這些佇列項目。"
+    approval_conditions: "只修改 Rust sw-core（deferred.rs、session_core/console.rs、session_core/lease_p6.rs、human_console 與其呼叫端）；Python 基線不變（OD-111）。情況表由 crates/sw-core/tests/i355_orphan_input.rs 全部測試鎖定。`console_input_rejected` 沿用既有 META 形狀，只新增 reason 值，不在 wal_meta_events.schema.json 的 catalog 內，catalog revision 不因本條改變。既有測試只有預期與本條直接衝突者改寫（login_retention_rpc 的 bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner、session_core_lease 與 tcp_console_lease 各一處），理由載於各 commit。issue 416 擴充只修改 sw-core 的 session_core.rs、session_core/console.rs、session_core/lease_p6.rs，P1～P4 由 crates/sw-core/tests/i355_orphan_input.rs 的 i416_* 測試鎖定；Python 基線不變。"
     related_decisions: ["OD-111", "OD-120"]
   - id: "BC-29"
     kind: "BC"
@@ -889,6 +889,32 @@ changes:
     compatibility_impact: "Rust 0.5.2 起，登入失敗後的自動重探新增「log 不停時略過 RX 靜默閘」的路徑（OD-121 D2 b）。原本重探要求最近一次 RX 距今至少 3 秒（REPROBE_RX_IDLE_S），console 持續印 log 時永遠不觸發。新規則：session 為 ATTACHED，last_error 屬 READY_PROMPT_TIMEOUT、POST_LOGIN_CMD_TIMEOUT、BCM_PROMPT_TIMEOUT、SHELL_PROMPT_TIMEOUT、PRPL_PROMPT_TIMEOUT、LOGIN_PROMPT_TIMEOUT、PROMPT_UNAVAILABLE，且自最近一次失敗起 RX 一直沒有出現 3 秒空檔、已持續 T_busy＝max(30 秒, timeout_s)，就不等靜默發起重探。每次登入或重探失敗（落在 ATTACHED）都重新計滿 T_busy；同一段連續失敗最多 N_busy＝3 次不等靜默的重探，計入既有 10 次總預算（REPROBE_MAX_ATTEMPTS）；失敗碼換成集合內的另一個碼仍算同一段，不重新給次數；RX 靜默滿 3 秒後再恢復，或 session 到 READY，才另起一段並歸零；用完後回到原本的「RX 靜默 3 秒才重探」。重探的送出被擋下（probe 忙碌、手動 attach 搶先或目標已失效）時不消耗次數；human 行或半行在途、或有未過期的 agent interactive lease 時，這條路徑不規劃；規劃之後、第一個 TX 送出之前再查一次 human 行與半行（console 已離線也算），在途就取消。兩種情形都是零 TX、不消耗次數（範圍只限此路徑；RX 靜默滿 3 秒的既有重探不看這個條件，為已知限制，與 Python 相同）。其餘守門全部保留：human 最近有輸入、human 行或半行在途與未過期的 agent interactive lease（見上）、boot quiet、開機證據等待、reprobe_exhausted、single-flight、CREDENTIALS_UNRESOLVED、passthrough；RX_FLOOD 仍要等靜默，READY_NONCE_TIMEOUT 仍不重探；console unlock profile 不適用（D6 a）。重探本身照原流程再跑一次登入探測（送空行；板子停在登入提示時會再送帳號與密碼；有 post_login_cmd 時再送一次，例如 bcm 的 sh；最後送 READY probe），在持續 log 中可能遇到同樣的競態，3 次都失敗後要等 RX 靜默，或手動執行 session recover。RX 已靜默的缺省情形，重探決策與 Python golden 不變；RPC schema、錯誤碼全集與 WAL 契約不變。Python 0.4.x 只有靜默閘，不變。"
     approval_conditions: "只修改 Rust sw-core 的重探與 SessionCore（reprobe 的 BusyReprobe、session_core 的進度欄位）；Python 基線與 reprobe_decisions golden 不變（OD-111）。情況表由 crates/sw-core/tests/reprobe.rs 的 i361_reprobe_busy_rx_ 系列、session_core_reprobe_p7.rs 的 i361_core_busy_rx_ 系列與 crates/sw-daemon/tests/i361_busy_reprobe_e2e.rs 的三支服務層測試（同次發布失敗後重探、getty 停在 login 的重探、規劃後才出現半行的取消），以及 i361_login_prompt_under_log.rs 的 i361_busy_login_yields_to_human_line_with_zero_tx 鎖定。"
     related_decisions: ["OD-111", "OD-121"]
+  - id: "BC-35"
+    kind: "BC"
+    title: "command.submit mode=interactive 不搶既有 lease（issue 419）；併修取消後的在途指標與 op 執行緒 panic"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-23"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.2"
+    approved_at_revision: 65
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-419"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P6"]
+    case_ids: ["bc35-interactive-command-busy-vs-lease", "bc35-interactive-command-soft-preempt-idle-human", "bc35-cancel-settles-in-flight", "bc35-op-panic-isolated"]
+    compatibility_impact: "Rust 0.5.3 起，command.submit mode=interactive 出列時不再無條件以新 lease 取代既有 lease。舊行為（Python 0.4.x 與 Rust 0.5.2 相同）：出列即開新 lease，既有 agent 或 human 的 lease 被換掉，被換掉的 human 之後不會還原 raw ownership，按鍵不再到達 UART。新規則（裁決 v053 表 B1～B10）：agent 來源與 session.interactive_open 共用同一判斷——沒有 lease 或既有 lease 已過期時開 lease（B1）；既有 agent lease（含同一 owner）或 60 秒內有輸入、沒有行在途的 human lease 時，命令以 error／SESSION_INTERACTIVE_BUSY 結束，紀錄附既有 lease 的 interactive_session_id，零 TX（B3、B4）；human 閒置超過 60 秒時 soft preempt，lease 關閉後 human 還原 raw ownership 並回放 lease 期間的輸入（B5）；human 行在途時照 BC-27 留在佇列（B6），閘門放行後依當下狀態再判斷；tick 到期還原中回 busy（B10）。可信 human（console 或 bare source=human）遇自己的或別的 human lease 照舊換開新 lease、raw owner 暫不變（B7、B8），遇 agent lease 回 SESSION_INTERACTIVE_BUSY（與 line 模式一致，B9）。以新 lease 取代仍存在的舊 lease 時一併移除舊 id 的全域索引，舊 id 之後回 INTERACTIVE_NOT_FOUND。明寫 source=human:<x> 的 RPC 依 DF-02 按 agent 判斷，與 session.interactive_open 的 owner 字首規則相同（不 soft preempt human lease）。受影響的呼叫者：靠 cmd submit --mode interactive 搶 lease 的流程改為收到 busy，應等 lease 結束，或改用 session interactive-open。同一筆併修兩個既有缺陷：(1) 執行中的命令取消後，不論以 session clear、拔插、device release、關機或正常結束收尾，命令登錄表的在途指標都會清除，pending 不再多算、不再提早 SESSION_QUEUE_FULL；(2) op 執行緒 panic 時前景槽釋放、命令以 error／EXCEPTION 結束（回 RPC 的 op 回 framing EXCEPTION；Python 0.4.x 的 worker 例外記為 SEND_FAILED，此為 Rust 端差異），session 轉 ATTACHED（last_error 不另設），daemon 與其他 session 不受影響。RPC schema、錯誤碼全集與 WAL 契約不變；Python 基線不變。"
+    approval_conditions: "只修改 Rust sw-core：session_core 出列時的 interactive lease 判斷（共用 interactive_open_branches）、以新 lease 取代舊 lease 時移除舊 id 索引、drain 回條對已取消命令的在途指標結算、op_runner 的 unwind guard 與各結算路徑的 Panicked 分支；Python 基線不變（OD-111）。情況表由 crates/sw-daemon/tests/i419_rpc.rs 經真 Service::rpc 鎖定：i419_b1_*、i419_b3_*、i419_b4_*（之後 human 打字到達 UART）、i419_b5_*（soft preempt 還原並回放恰好一次）、i419_b6_*、i419_b7_*、i419_b8_*、i419_b9_*、i419_b10_*、i419_queued_*；取消後五種收尾 i419_cancel_then_*（在途數與下一批命令的佇列上限）；op 執行緒 panic 三格 i419_op_panic_*。"
+    related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
