@@ -165,6 +165,7 @@ fn i326_u2_first_probe_at_bootloader_sends_nothing_more() {
             let rig = screen_rig(&s).build();
             let login_got = login(&rig, &sp);
             let login_tx = tx(&rig);
+            let login_elapsed = rig.virtual_elapsed_s();
             let mut why = Vec::new();
             if probe_got != stuck_probe() {
                 why.push(format!("probe 結果 {probe_got:?}"));
@@ -178,6 +179,12 @@ fn i326_u2_first_probe_at_bootloader_sends_nothing_more() {
             }
             if login_got != stuck_login() {
                 why.push(format!("登入結果 {login_got:?}"));
+            }
+            // 完整登入的第一步就是同一個 probe：看到 bootloader 尾行即結束，不再等登入 prompt（U2）。
+            if login_elapsed > probe_elapsed + 1e-6 {
+                why.push(format!(
+                    "登入等了 {login_elapsed} s，比 probe 的 {probe_elapsed} s 多"
+                ));
             }
             if login_tx != ["\n"] {
                 why.push(format!(
@@ -402,6 +409,37 @@ fn i326_normal_shell_tails_still_ready() {
             );
             assert_eq!(tx(&rig), normal_tx(&sp), "{profile} 尾行 {prompt:?}");
         }
+    }
+}
+
+/// others-template（passthrough，prompt_regex `.*`）：5 個正常尾行與 3 種 bootloader 畫面的結果、TX 完全一致——U8 不套用
+/// BC-37（改壞 `at_bootloader` 的 passthrough 排除即紅）。
+#[test]
+fn i326_others_template_tails_unchanged() {
+    let sp = prof("others-template");
+    let tails = [
+        "# ",
+        "$ ",
+        "root@host:~# ",
+        "> ",
+        "login: ",
+        "=> ",
+        "U-Boot> ",
+        "CFE> ",
+    ];
+    let seen: Vec<_> = tails
+        .iter()
+        .map(|tail| {
+            let rig = normal_rig(tail, "");
+            (tail, probe(&rig, &sp), tx(&rig))
+        })
+        .collect();
+    // passthrough 在 session 層不跑登入（SC-35）；函式層的結果（空 ready_probe → READY_NONCE_TIMEOUT）照舊，只要求一致。
+    let (_, first, first_tx) = &seen[0];
+    assert_ne!(*first, stuck_probe(), "{seen:?}");
+    for (tail, got, sent) in &seen {
+        assert_eq!(got, first, "尾行 {tail:?}");
+        assert_eq!(sent, first_tx, "尾行 {tail:?}");
     }
 }
 

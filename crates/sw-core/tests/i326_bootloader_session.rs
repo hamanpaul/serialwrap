@@ -2,6 +2,8 @@
 //!
 //! 規則：rulings v053「issue 326」U4、U5、U7、U8。四個入口（首次 attach、`session recover`、自動重探、READY 再確認）
 //! 同一出口：`ATTACHED`、`last_error=BOOTLOADER_STUCK`、`last_error_detail=matched_prompt=<pattern>`、不再自動重探。
+//! 首次 attach 與 recover 另有帳密版（ensure_ready 回 `Failed`，走另一組收斂分支）；agent `reboot` 之後的恢復迴圈也走
+//! 同一出口（不再每秒送空行）。
 //!
 //! 一律使用 `ActorRig::new_with_controlled_clock`，FakeClock 只由測試推進；只等明確事件（state、last_error、WAL TX、
 //! quiet 欄位），實時上限只當安全網。
@@ -21,6 +23,9 @@ const STUCK: &str = "BOOTLOADER_STUCK";
 
 /// 出貨 brcm-template 的 prompt_regex（會命中 U-Boot 的 `=> `）與 post_login_cmd；bootloader 清單同出貨。
 const PROFILE: &str = "profiles:\n  b:\n    platform: bcm\n    prompt_regex: '(?m)^(?:[ \\t]*|.*[^>#\\s])[>#][ \\t]*$'\n    login_regex: '(?mi)login:\\s*$'\n    post_login_cmd: sh\n    ready_probe: 'echo __READY__${nonce}'\n    bootloader_prompts: ['^CFE> $', '^=> $', '^BCM\\d+>> $']\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: b, act_no: 1, alias: b+1, device_by_id: /s/by-id/usb-A}\n";
+
+/// 同 [`PROFILE`] 再加帳密：首次 attach 與 recover 走 ensure_ready，失敗以 `Failed` 回報（另一組收斂分支）。
+const CRED_PROFILE: &str = "profiles:\n  b:\n    platform: bcm\n    prompt_regex: '(?m)^(?:[ \\t]*|.*[^>#\\s])[>#][ \\t]*$'\n    login_regex: '(?mi)login:\\s*$'\n    password_regex: '(?mi)password:\\s*$'\n    user_env: SW_T_U\n    pass_env: SW_T_P\n    post_login_cmd: sh\n    ready_probe: 'echo __READY__${nonce}'\n    bootloader_prompts: ['^CFE> $', '^=> $', '^BCM\\d+>> $']\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: b, act_no: 1, alias: b+1, device_by_id: /s/by-id/usb-A}\n";
 
 const PASSTHROUGH: &str = "profiles:\n  p:\n    platform: passthrough\n    prompt_regex: '.*'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\ntargets:\n  - {com: COM0, profile: p, act_no: 1, alias: p+1, device_by_id: /s/by-id/usb-A}\n";
 
@@ -127,6 +132,18 @@ fn i326_u5_first_attach_bootloader_stuck() {
     assert_eq!(tx(&h), ["\n"], "U2：不送 post_login_cmd 與 ready probe");
 }
 
+/// U2：開埠時板子已印出 `=> `（PTY 假 U-Boot 開機即送 prompt），之後 probe 的空行也回 `=> `；只送一個空行。
+#[test]
+fn i326_u2_prompt_already_on_screen_at_open() {
+    let h = rig();
+    uboot(&h.dev);
+    h.dev.push_rx(b"=> ");
+    let h = h.attach();
+    let d = not_attaching(&h);
+    assert_stuck_exit(&d, "開埠時已在 `=> `");
+    assert_eq!(tx(&h), ["\n"], "U2：不送 post_login_cmd 與 ready probe");
+}
+
 /// U5 入口 2：`session recover`（ATTACHED 的 REPROBE）。
 #[test]
 fn i326_u5_recover_bootloader_stuck() {
@@ -161,6 +178,101 @@ fn i326_u5_recover_bootloader_stuck() {
     );
     assert_stuck_exit(&h.get_state(), "session recover");
     assert_eq!(&tx(&h)[before..], ["\n"], "recover 只送一個空行");
+}
+
+/// 帳密已解析的 rig（ensure_ready 路徑）。
+fn cred_rig() -> ActorRig {
+    let h = ActorRig::new_with_controlled_clock(CRED_PROFILE);
+    h.set_env("SW_T_U", "root");
+    h.set_env("SW_T_P", "s3cret");
+    h.advance(Duration::from_secs(1));
+    h
+}
+
+/// U5 入口 1（帳密）：ensure_ready 回 `Failed(BOOTLOADER_STUCK)` → 保留 bridge 停 `ATTACHED`，走同一出口；帳號不送。
+///
+/// 改壞 `login_finished` 的 `Failed` 保留 bridge 分支裡的 `converge_bootloader_stuck` 即紅（detail 與 U7 不重探）。
+#[test]
+fn i326_u5_first_attach_with_credentials_bootloader_stuck() {
+    let h = cred_rig();
+    uboot(&h.dev);
+    let h = h.attach();
+    let d = not_attaching(&h);
+    assert_stuck_exit(&d, "首次 attach（帳密）");
+    assert_eq!(
+        tx(&h),
+        ["\n"],
+        "U2：帳號、post_login_cmd、ready probe 都不送"
+    );
+}
+
+/// U5 入口 2（帳密）：recover 走 ensure_ready 的 `Failed(BOOTLOADER_STUCK)`，同一出口、只送一個空行。
+///
+/// 改壞 `login_finished` 的 `Failed` 重探分支裡的 `converge_bootloader_stuck` 即紅（detail）。
+#[test]
+fn i326_u5_recover_with_credentials_bootloader_stuck() {
+    let h = cred_rig();
+    uboot(&h.dev);
+    let h = h.attach();
+    assert_stuck_exit(&not_attaching(&h), "前置：首次 attach（帳密）");
+    let before = tx(&h).len();
+    let reply = h.request(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    assert_eq!(s(&reply, "last_error").as_deref(), Some(STUCK), "{reply:?}");
+    assert_stuck_exit(&h.get_state(), "session recover（帳密）");
+    assert_eq!(&tx(&h)[before..], ["\n"], "recover 只送一個空行");
+}
+
+/// reboot 恢復（agent 送出 `reboot` 之後的恢復迴圈，`_spawn_reboot_recovery`）：板子停在 `=> ` → 同一出口，
+/// 之後不再每秒送空行（U7）。
+///
+/// 改壞 `reboot_login_finished` 的 `converge_bootloader_stuck` 即紅。
+#[test]
+fn i326_u5_reboot_recovery_bootloader_stuck() {
+    let h = rig();
+    shell(&h.dev);
+    let h = h.attach();
+    h.wait_state("READY");
+    let id = h.submit_ok("reboot");
+    h.wait_for("reboot 送出", |h| {
+        h.wal_tx_payloads().iter().any(|p| p == b"reboot\n")
+    });
+    for _ in 0..50 {
+        if h.command_get(&id)
+            .get("done_at")
+            .is_some_and(|v| !v.is_null())
+        {
+            break;
+        }
+        h.advance(Duration::from_millis(200));
+    }
+    h.wait_state("RECOVERING");
+    uboot(&h.dev);
+    let before = tx(&h).len();
+    h.inject_rx_reader_processed(BANNER);
+    h.inject_rx_reader_processed(b"Hit any key to stop autoboot:  0 \r\n=> ");
+    // 恢復迴圈先等 boot quiet（banner 起算 180 s）結束才登入；上限 300 s 只是安全網（硬上限 240 s 會先到）。
+    let mut waited = 0;
+    while s(&h.get_state(), "state").as_deref() == Some("RECOVERING") {
+        assert!(waited < 300, "reboot 恢復未在上限內結束");
+        h.advance(Duration::from_secs(1));
+        waited += 1;
+    }
+    assert_stuck_exit(&h.get_state(), &format!("reboot 恢復（{waited} s）"));
+    let sent = tx(&h)[before..].to_vec();
+    assert!(sent.iter().all(|p| p == "\n"), "只送過空行：{sent:?}");
+    let count = tx(&h).len();
+    for _ in 0..60 {
+        h.advance(Duration::from_secs(1));
+    }
+    assert_eq!(
+        tx(&h).len(),
+        count,
+        "BOOTLOADER_STUCK 之後不得再送空行（U7）"
+    );
+    assert_stuck_exit(&h.get_state(), "reboot 恢復之後 60 s");
 }
 
 /// U5 入口 3：自動重探（ATTACHED、PROMPT_UNAVAILABLE 之後板子停在 `=> `）。

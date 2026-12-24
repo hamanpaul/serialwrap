@@ -285,6 +285,10 @@ pub fn isolated_env_with_pty_target_password(password: &str) -> IsolatedEnv {
 
 /// issue 326：隔離環境＋COM0 的 PTY 假 U-Boot（不登入、prompt `=> `；空 Enter 回 `=> `、`echo` 真的執行）。
 /// `profile_yaml` 為 `profiles/target.yaml` 的完整內容，`{device}` 換成假板的 by-id 路徑。
+///
+/// prompt 帶前導 CRLF（`"\r\n=> "`），與真的 U-Boot 一樣每個 prompt 都從新的一行開始：假板在 daemon 開埠前會
+/// 每 50 ms 重送一次開機輸出（`_Attachable` 的重跑迴圈），不帶換行時多份開機 prompt 會黏成同一行 `=> => `，
+/// reader 較慢、這段舊畫面在 probe 清空視窗之後才發布時，最後一行就不是 bootloader 尾行。
 pub fn isolated_env_with_pty_uboot(profile_yaml: &str) -> IsolatedEnv {
     let mut env = isolated_env();
     let device = env.by_id_dir.join(TARGET_BY_ID);
@@ -293,8 +297,14 @@ pub fn isolated_env_with_pty_uboot(profile_yaml: &str) -> IsolatedEnv {
         profile_yaml.replace("{device}", &device.display().to_string()),
     )
     .expect("寫入 profiles/target.yaml");
-    let (target, slave) =
-        FakeTargetProc::start_with(&env.root, &env.by_id_dir, TARGET_BY_ID, "pw", "=> ", false);
+    let (target, slave) = FakeTargetProc::start_with(
+        &env.root,
+        &env.by_id_dir,
+        TARGET_BY_ID,
+        "pw",
+        "\r\n=> ",
+        false,
+    );
     env.pty_slave = slave;
     env.target = Some(target);
     env

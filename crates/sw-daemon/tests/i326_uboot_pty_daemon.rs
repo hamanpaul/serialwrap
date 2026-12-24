@@ -1,5 +1,5 @@
 //! issue 326（BC-37）整合測試：真 `serialwrapd` 行程＋PTY 假 U-Boot（`bb_faketarget.FakeTarget`，prompt `=> `、不登入；
-//! 空 Enter 回 `=> `、`echo` 真的執行）。
+//! 空 Enter 回 `=> `、`echo` 真的執行；prompt 與真的 U-Boot 一樣從新的一行開始，見 `isolated_env_with_pty_uboot`）。
 //!
 //! profile 為出貨 brcm-template 的 prompt_regex（會命中 `=> `）與 `post_login_cmd: sh`。規則 U2：第一個 probe 就看到
 //! bootloader 尾行之後，不得再有任何命令打進 U-Boot——不送 `sh`、不送 ready probe、不自動重探、agent 命令被拒。
