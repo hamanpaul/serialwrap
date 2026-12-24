@@ -168,7 +168,7 @@ sequenceDiagram
 | 開埠在途時拔除 | 記下拔除、狀態不變；結算時 handle 一律關閉，收斂為 `DETACHED`＋`DEVICE_REMOVED`（拔除當下仍是 `DETACHED`、這次 attach 尚未生效者，原本的錯誤為 `terminal` 時保留，見下；`device.attach` 落盤成功即已生效，不保留），不進 issue 300 的重試、不寫 `ATTACH_FAILED` |
 | 拔除後又插回（同路徑或新路徑） | 在途的先結算並確認關閉，之後才以目前路徑重新 attach 一次 |
 | `DETACHED`、沒有開埠在途時收到拔除 | `last_error` 改為 `DEVICE_REMOVED`；`contracts/session_last_errors.yaml` 標為 `terminal` 的錯誤不覆寫 |
-| 停止流程或開埠在途時，裝置清單判定裝置消失 | 不直接改成 `DETACHED`，由停止的收尾或在途的結算收斂；只有清單判定、沒有拔除事件時 `last_error` 為 `DEVICE_NOT_FOUND`（原本已有錯誤則保留） |
+| 停止流程或開埠在途時，裝置清單判定裝置消失 | 不直接改成 `DETACHED`，由停止的收尾或在途的結算收斂；只有清單判定、沒有拔除事件時 `last_error` 為 `DEVICE_NOT_FOUND`（原本已有錯誤則保留；`device.attach` 落盤成功者已清除原本的錯誤） |
 
 - 停止流程（release、shutdown、clear、改指、改綁）一旦開始就接管在途的開埠；停止期間拔除又插回者，停止收斂後接回（release、shutdown、改綁除外）。
 - 等待中的 attach RPC 在裝置拔除後於結算時回覆：`device.attach` 在裝置不在或路徑已變時回 `DEVICE_NOT_PRESENT`，已插回同一路徑回 `SESSION_RECOVERING`，開埠本身失敗依其原因；`session.attach` 在裝置不在時回 `DEVICE_NOT_FOUND`，已插回回 `SESSION_RECOVERING`。在途期間另外送出的 `device.attach`，裝置不在時立即回 `DEVICE_NOT_PRESENT`。
