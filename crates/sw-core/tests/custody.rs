@@ -1998,7 +1998,7 @@ fn test_parked_continuation_bind_claims_same_token_and_settles_on_release_close(
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let bind_mgr = m.mgr.clone();
     let bind_sid = full_sid.clone();
@@ -2033,7 +2033,7 @@ fn test_parked_continuation_bind_claims_same_token_and_settles_on_release_close(
         DR7_BY_ID,
         Box::new(move || {
             let _ = fin_entered_tx.send(());
-            let _ = fin_go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &fin_go_rx);
         }),
     );
     let release_mgr = m.mgr.clone();
@@ -2142,7 +2142,7 @@ fn test_parked_continuation_bind_rebind_away_settles_claimed_close() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let bind_mgr = m.mgr.clone();
     let bind_sid = full_sid.clone();
@@ -2225,7 +2225,7 @@ fn test_birth_takeover_handoff_from_ledger_unplug_settles_claimed_close() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let placeholder = m.mgr.resolve(DR7_PLACEHOLDER_SID).expect("B3 的 RELEASED 佔位");
     let attached = m
@@ -2302,7 +2302,7 @@ fn test_parked_continuation_spawn_worker_cancelled_attach_dynamic_settles_taken_
         let on_b3 = std::thread::current().name() == Some(worker_name.as_str());
         if on_b3 && !fired.swap(true, Ordering::SeqCst) {
             let _ = entered_tx.send(());
-            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
         }
     }));
     m.mgr.bootstrap_attach();
@@ -2861,7 +2861,7 @@ fn test_dr1_f5_formal_adopt_bridge_unwind_after_claim_reaper_drains() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let placeholder = m.mgr.resolve(DR7_PLACEHOLDER_SID).expect("B3 的 RELEASED 佔位");
     let attached = m
@@ -2929,7 +2929,7 @@ fn test_dr1_a_w2_handoff_new_actor_lane_full_keeps_handle_and_adopts() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let placeholder = m.mgr.resolve(DR7_PLACEHOLDER_SID).expect("B3 的 RELEASED 佔位");
     let attached = m
@@ -2999,7 +2999,7 @@ fn dr1_parked_bound_before_device_online(
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let bind_mgr = m.mgr.clone();
     let bind_sid = full_sid.clone();

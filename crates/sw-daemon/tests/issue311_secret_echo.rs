@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use support::{RecvProgress as _, RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::uart_bridge::{RxObserver, RxShared};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
+use sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend, FakeWriteStep};
 use sw_pal::traits::{Clock, HandlerSpawner, SerialBackend, SysEnv};
 use sw_proto::pycompat::a2b_base64_lenient;
@@ -337,13 +338,13 @@ fn arm_secret_block_once(device: &sw_pal::fakes::serial::FakeDevice) -> impl Fn(
 }
 
 /// 放行執行緒：收到測試送來的回顯（可為空）後先放入 fake RX，再解除 secret 寫入的阻塞。測試沒有放行就結束時
-/// （傳送端被丟棄），或 30 秒安全網到期，也解除阻塞，讓登入執行緒與 rig 能收尾；安全網不是判定依據。
+/// （傳送端被丟棄），或安全網（`SETTLE_HARD_LIMIT`）到期，也解除阻塞，讓登入執行緒與 rig 能收尾；安全網不是判定依據。
 fn spawn_secret_echo_release(
     device: sw_pal::fakes::serial::FakeDevice,
     release: crossbeam_channel::Receiver<Vec<u8>>,
 ) {
     std::thread::spawn(move || {
-        if let Ok(echo) = release.recv_timeout(Duration::from_secs(30)) {
+        if let Ok(echo) = release.recv_timeout(SETTLE_HARD_LIMIT) {
             if !echo.is_empty() {
                 device.push_rx(&echo);
             }

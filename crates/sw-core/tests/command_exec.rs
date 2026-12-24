@@ -18105,6 +18105,10 @@ fn i294_r10_begin_human_submit_after_write(
     (generation_before, report_rx, release_tx, guard)
 }
 
+/// human 送出執行緒等 writer 回報的上限。它在回報之前持有「在途」guard，期限若短於測試扣住 writer 的時間，guard 會先
+/// 放掉、競爭窗口無聲消失（測試決定性（二）T3），因此只用來攔真的卡住。
+const HUMAN_REPORT_LIMIT: Duration = sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+
 fn i294_r10_human_line_permit(h: &ActorRig, op_id: u64) -> sw_core::tx_writer::TxPermit {
     let (epoch, owner_gen, fsm_gen) = h.fence.with(|state| {
         (
@@ -18458,7 +18462,7 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
             .expect("human submit 已排入 TX writer");
         enqueued_tx.send(()).expect("回報 human job 已排入 writer");
         report_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(HUMAN_REPORT_LIMIT)
             .expect("HumanLine writer report");
         drop(guard);
         human_done_tx.send(()).expect("回報 human TX 完成");
@@ -18770,7 +18774,7 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
             .expect("rescue guard 釋放後 human submit 應能入列");
         human_enqueued_tx.send(()).expect("human line 已入列");
         let report = report_rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(HUMAN_REPORT_LIMIT)
             .expect("HumanLine writer report");
         drop(guard);
         human_done_tx.send(report).expect("human line writer 結果已回報");
@@ -19164,7 +19168,7 @@ fn i294_r11_enqueue_human(
         let report = if hold_until_report {
             Some(
                 report_waiter
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(HUMAN_REPORT_LIMIT)
                     .expect("Human TX writer report"),
             )
         } else {
