@@ -665,6 +665,14 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 - `loss_flag`
 - `meta`
 
+查詢（`log.tail_raw`、`log.tail_text`、`wal.range`）只讀現行 WAL 檔，輪替歸檔 `raw.wal.ndjson.<ts>` 不列入：
+
+- latest 模式（`log.tail_*` 不帶 `from_seq` 或為 null）回最新 N 筆；範圍模式（帶 `from_seq`）回 seq 大於 `from_seq` 的記錄，`limit` 滿時 `truncated=true`。
+- **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272）**：`log.tail_raw`／`log.tail_text` 的範圍模式回應在 `wal_file_exists` 之後多 `available_from_seq`（現行檔第一筆可見記錄的 seq，沒有記錄時為 null）與 `rotated_out`（`from_seq+1` 小於 `available_from_seq` 時為 true，表示 `from_seq` 之後有記錄已輪替到歸檔檔、本次結果不含，需要時直接讀歸檔檔），語意同 `wal.range`；兩欄與記錄取自同一份檔案快照。latest 模式不加這兩欄。Python 0.4.x 沒有這兩欄。
+- **讀法（Rust 0.5.3 起，issue 272）**：latest 模式由檔尾往前分塊讀，湊滿 N 筆即停；範圍模式由寫入端維護的稀疏位移索引（上限 64 KiB）定位後循序讀；`available_from_seq` 只讀現行檔第一列驗證；daemon 啟動以固定緩衝串流掃描取 seq 範圍。查詢開始時取得一次檔案長度，之後（含退回整檔掃描）都以它為界，看不到開始之後追加的記錄；讀檔期間不持有 WAL 寫入鎖。對外結果與 0.5.2 相同（上述 BC-36 兩欄除外）。
+- **外部改動（issue 272）**：WAL 是 daemon 專有、只往後加的檔案。範圍查詢採用索引時，由讀取端驗證檔案身分、長度、第一列、索引指到的那一列（列首、能解析、seq 相同）與記錄長度之前 64 bytes 的尾端；任何一項不符就放棄索引、從檔頭掃描，直到下一個新檔。寫入端另以每次寫入前既有的路徑 `stat` 比對長度，不符即放棄索引。因此外部刪除、改名、整檔替換、截斷，以及截斷後又長回（下列限制的情形除外），結果都與 0.5.2 相同。
+  - **限制**：外部以同一個 inode 原地改寫中間的列，而長度、第一列、索引指到的列與尾端都不變時，不保證察覺，範圍查詢可能漏掉被改寫的列。外部截斷後長回到**恰好原長度**、第一列與索引指到的列也相同，且寫入端在下一次採用索引的範圍查詢之前又追加了記錄，同樣不保證察覺：記住的尾端已換成新追加的內容。寫入路徑不為此增加任何系統呼叫；需要確認時，直接讀 WAL 檔或重啟 daemon（啟動會重新掃描整檔）。
+
 ### 10.2 Mirror
 
 檔案：

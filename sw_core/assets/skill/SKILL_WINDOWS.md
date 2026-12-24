@@ -6,6 +6,7 @@
 
 > 原生 Windows（非 WSL）上安裝、啟動與日常操作 serialwrap 的完整流程。
 > Agent 操作語意（命令仲裁、WAL、session 狀態機）與 Linux 版相同，見 `SKILL.md`；
+> （含 Rust 0.5.3 起 `log tail-raw`／`tail-text` 範圍模式的 `available_from_seq`、`rotated_out` 欄位，BC-36）；
 > 本檔聚焦 Windows 專屬差異：無 PTY → TCP console、無 systemd → on-demand、
 > `/dev/serial/by-id` → SERIALCOMM 登錄列舉。
 

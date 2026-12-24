@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::traits::{posix_io_error, PalError, PalResult};
-use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalWriteError};
+use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
 
 /// POSIX WAL 檔案系統。
 pub struct PosixWalFs;
@@ -115,6 +115,33 @@ impl WalFile for PosixWalFile {
     }
 }
 
+/// 唯讀 handle（issue 272）：`pread` 不移動共用位置，同一 handle 可安全地依位移分塊讀取。
+struct PosixWalReadFile {
+    file: File,
+}
+
+impl WalReadFile for PosixWalReadFile {
+    fn identity(&self) -> PalResult<FileIdentity> {
+        let metadata = self.file.metadata().map_err(posix_io_error)?;
+        Ok(FileIdentity(metadata.dev() as u128, metadata.ino() as u128))
+    }
+
+    fn len(&self) -> PalResult<u64> {
+        Ok(self.file.metadata().map_err(posix_io_error)?.len())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize> {
+        use std::os::unix::fs::FileExt;
+        loop {
+            match self.file.read_at(buf, offset) {
+                Ok(count) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(posix_io_error(error)),
+            }
+        }
+    }
+}
+
 impl WalFs for PosixWalFs {
     fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {
         let path = path_cstring(path)?;
@@ -171,6 +198,20 @@ impl WalFs for PosixWalFs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(posix_io_error(error)),
         }
+    }
+
+    fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
+        // 與 `fs::read` 相同的開檔方式（`O_RDONLY|O_CLOEXEC`），錯誤對映也與 `read_all` 一致。
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(posix_io_error(error)),
+        };
+        // `fs::read` 對目錄在 read 時回 EISDIR；此處在開檔時就回同一個錯誤，避免把目錄長度當成內容。
+        if file.metadata().map_err(posix_io_error)?.is_dir() {
+            return Err(posix_io_error(io::Error::from_raw_os_error(libc::EISDIR)));
+        }
+        Ok(Some(Box::new(PosixWalReadFile { file })))
     }
 
     fn rename_noreplace_or_suffix(&self, from: &Path, base_to: &Path) -> PalResult<PathBuf> {

@@ -1,6 +1,6 @@
 //! WAL 檔案層的原生實作（arch §4.5，P5-T6）。`WalFs`／`WalFile`／`FileIdentity`／`WalWriteError` 介面定義於 `crate::traits`。
 
-pub use crate::traits::{FileIdentity, WalFile, WalFs, WalWriteError};
+pub use crate::traits::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
 
 #[cfg(unix)]
 #[path = "wal_fs/posix.rs"]
