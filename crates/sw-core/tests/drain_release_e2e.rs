@@ -53,8 +53,12 @@ fn drain_timeout_marks_stalled_and_release_reports_drain_stalled() {
     let generation = h.get_state()["bridge_generation"].clone();
     let pending = h.request_async(SessionRequest::Release { source: "cli".into(), reason: PyValue::Null });
     h.wait_state("RECOVERING");                                                // drain timer 已排程後才推進時鐘
-    h.clock.advance(Duration::from_millis(3001));                              // FakeClock::subscribe 立即喚醒 actor
-    let resp = pending.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    {
+        // T3：TX 永久卡住，排空的收尾者等不到 writer；放行（`release_block`）之前不計入靜止。
+        let _stalled_drain = h.clock.settle_tracker().exclude("drain ");
+        h.clock.advance(Duration::from_millis(3001));                          // FakeClock::subscribe 立即喚醒 actor
+    }
+    let resp = h.recv_progress(&pending).unwrap().unwrap();
     assert_eq!(resp.get("ok"), Some(&PyValue::Bool(false)));                   // 審查 F47
     assert_eq!(resp.get("error_code"), Some(&PyValue::from("DRAIN_STALLED")));        // OD-14 #4
     assert_eq!(resp.get("drain_stalled"), Some(&PyValue::Bool(true)));
@@ -343,7 +347,8 @@ fn in_flight_unknown_is_send_failed_no_resend() {
     assert_eq!(rec["status"], PyValue::from("error"));
     assert_eq!(rec["error_code"], PyValue::from("SEND_FAILED"));
     h.wait_state("RELEASED");
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定取代固定 50 ms 的負向等待。
+    h.settle("RELEASED 之後");
     assert_eq!(h.dev.write_calls(), writes, "release 後不得重送");
 }
 
@@ -376,7 +381,8 @@ fn in_flight_unknown_during_drain_is_send_failed_no_resend() {
     let attach = h.request(SessionRequest::DeviceAttach { force: false });
     assert_eq!(attach.get("ok"), Some(&PyValue::Bool(true)), "{attach:?}");
     h.wait_state("READY");
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定取代固定 50 ms。
+    h.settle("重新 READY 之後");
     let tx = h.dev.take_tx();
     assert!(
         !tx.windows(b"sleep 20".len()).any(|w| w == b"sleep 20"),
@@ -456,7 +462,8 @@ impl Flood {
         let pusher = std::thread::spawn(move || {
             let chunk = [b'f'; 64];
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                dev.push_rx(&chunk);
+                // 不等靜止：這裡要的就是讀取端永遠有資料可讀。
+                dev.push_rx_now(&chunk);
                 std::thread::yield_now();
             }
         });
@@ -612,7 +619,8 @@ fn lease_flood_round() {
     let flood = Flood::start(&h);
     wait_flowing(&h, 200);
     flood.wait_full();
-    h.clock.advance(Duration::from_millis(3_500));
+    // 持續灌入期間 actor 一直有工作，本來就沒有靜止可等；「到期時 data lane 滿載」由 flood 保證，結束時再核對。
+    h.clock.advance_now(Duration::from_millis(3_500));
     let probe = h.actor_probe();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while probe.entries("LeaseExpiry").is_empty() {

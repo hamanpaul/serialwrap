@@ -436,7 +436,8 @@ fn fake_clock_advance_wakes_timer_promptly() {
             reason: sw_core::mailbox::DetachReason::Removed,
         })
         .expect("control 送出");
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：等 actor 處理完 DeviceDetached（DrainTimeout 已排程）再推進，取代固定 50 ms。
+    clock_fake.settle("DeviceDetached 已處理");
 
     clock_fake.advance(Duration::from_millis(3_001));
     let started = Instant::now();
@@ -479,7 +480,8 @@ fn fake_clock_advance_observes_drain_timeout_in_session() {
             reason: sw_core::mailbox::DetachReason::Removed,
         })
         .expect("control 送出");
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：等 actor 處理完 DeviceDetached（DrainTimeout 已排程）再推進，取代固定 50 ms。
+    clock_fake.settle("DeviceDetached 已處理");
     clock_fake.advance(Duration::from_millis(3_001));
 
     let started = Instant::now();

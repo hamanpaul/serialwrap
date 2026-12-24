@@ -481,9 +481,8 @@ fn timeout_derivation_push_and_pull() {
         let lines_before = x.peer.tx_len();
         let rx = x.transfer_async(req);
         wait_real("probe 已送達 DUT", || x.peer.dut_bytes()[lines_before..].contains(&b'\n'));
-        std::thread::sleep(Duration::from_millis(30));
+        // 測試決定性（二）T5：ActorRig::advance 推進前後都等到靜止，取代前後各 30 ms 的固定睡眠。
         x.rig.advance(Duration::from_secs(total_s - 1));
-        std::thread::sleep(Duration::from_millis(30));
         assert!(rx.try_recv().is_err(), "期限前不得逾時（{total_s}s）");
         x.rig.advance(Duration::from_secs(1));
         let r = rx.recv_timeout(XFER_WAIT).expect("回覆").expect("字典");

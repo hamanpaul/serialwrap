@@ -20,6 +20,7 @@ use support::{install_shell_replies, RigPathStyle, RigSpec, ServiceRig, BY_ID_A,
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_core::uart_bridge::{RxObserver, RxShared};
 use sw_pal::fakes::serial::{FakeSerialBackend, FakeWriteStep};
+use sw_pal::fakes::settle::stall_recv;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner};
 use sw_pal::traits::{Clock, HandlerSpawner, SerialBackend, SysEnv};
 use sw_proto::pycompat::a2b_base64_lenient;
@@ -65,6 +66,7 @@ impl BridgeQueries for StubBridge {
 
 struct EventRig {
     engine: Arc<EventEngine>,
+    clock: Arc<FakeClock>,
     _dir: tempfile::TempDir,
 }
 
@@ -76,12 +78,12 @@ impl Drop for EventRig {
 
 fn event_rig() -> EventRig {
     let dir = tempfile::tempdir().expect("事件目錄位於 TMPDIR");
-    let clock: Arc<dyn Clock> = FakeClock::new();
+    let clock = FakeClock::new();
     let env: Arc<dyn SysEnv> = Arc::new(FakeEnv::default());
     let handlers: Arc<dyn HandlerSpawner> = FakeHandlerSpawner::scripted(vec![]);
     let platform = sw_pal::fakes::platform()
         .fs(sw_pal::native().fs)
-        .clock(clock)
+        .clock(clock.clone() as Arc<dyn Clock>)
         .env(env)
         .handlers(handlers)
         .build();
@@ -99,7 +101,7 @@ fn event_rig() -> EventRig {
         .expect("建立 EventEngine"),
     );
     engine.start().expect("啟動 EventEngine");
-    EventRig { engine, _dir: dir }
+    EventRig { engine, clock, _dir: dir }
 }
 
 /// rig 啟動時的 reader barrier：reader 發布 `R2F4-HOLD` 這段 RX 時停在 observer。
@@ -116,8 +118,7 @@ impl RxObserver for ReadBarrier {
             && self.armed.swap(false, Ordering::SeqCst)
         {
             let _ = self.entered.send(());
-            self.release
-                .recv_timeout(Duration::from_secs(10))
+            stall_recv("reader 停在前置 chunk 的 barrier", &self.release)
                 .expect("測試透過 barrier 釋放已讀取的前置 chunk");
         }
     }
@@ -138,8 +139,7 @@ impl RxObserver for PromptBarrier {
             && self.armed.swap(false, Ordering::SeqCst)
         {
             let _ = self.entered.send(());
-            self.release
-                .recv_timeout(Duration::from_secs(10))
+            stall_recv("reader 停在 prompt chunk 的 barrier", &self.release)
                 .expect("測試透過 barrier 釋放已遮罩的 prompt chunk");
         }
     }
@@ -156,8 +156,7 @@ impl RxObserver for StepBarrier {
     fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
         if self.stepping.load(Ordering::SeqCst) {
             let _ = self.entered.send(data.len());
-            self.release
-                .recv_timeout(Duration::from_secs(30))
+            stall_recv("reader 停在逐段放行的 barrier", &self.release)
                 .expect("測試逐段釋放連續資料的 reader barrier");
         }
     }
@@ -199,6 +198,8 @@ fn build_sink_rig() -> SinkRig {
 
 fn build_sink_rig_with_clock(service_clock: Arc<FakeClock>) -> SinkRig {
     let event = event_rig();
+    // matcher 以事件引擎自己的假時鐘登記；服務端判定靜止時一併計入。
+    service_clock.link_settle(&event.clock);
     let log_dir = tempfile::tempdir().expect("agent log 目錄");
     let profile = format!(
         "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:/# '\n    password_regex: 'Password:'\n    timeout_s: 20.0\ndefaults:\n  log_dir: '{}'\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n",
@@ -1027,8 +1028,8 @@ fn hold_reader_after_idle(rig: &SinkRig, expected_state: (bool, usize, u32, bool
     let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         if armed.swap(false, Ordering::SeqCst) {
             let _ = entered_tx.send(());
-            release_rx
-                .recv_timeout(Duration::from_secs(30))
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            stall_recv("bc16_window 測試鉤子停住", &release_rx)
                 .expect("測試釋放停在讀空之後的 reader");
         }
     });

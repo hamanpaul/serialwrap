@@ -17,6 +17,7 @@ pub mod realfs;
 pub mod registry;
 pub mod rpc;
 pub mod serial;
+pub mod settle;
 pub mod service;
 pub mod sysenv;
 pub mod tunnel;

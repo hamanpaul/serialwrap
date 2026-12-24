@@ -371,7 +371,7 @@ def test_mkbundle_stage3_bundle_shape(builds):
     manifest = _manifest(out)
     _assert_stage3_manifest(manifest, vdir, dev=True)
 
-    # 版本根：只有兩支執行檔、D4 (a) 的資產檔、release-manifest.json 與 SHA256SUMS；沒有 py/、不建 venv。
+    # 版本根：只有兩支執行檔、D4 (a) 的資產檔、第三方授權清單（v053 M7）、release-manifest.json 與 SHA256SUMS；沒有 py/、不建 venv。
     assert not (vdir / "py").exists(), "Stage 3 版本根不得有 py/"
     for path in out.rglob("*"):
         assert not {"py", "venv", ".venv", "site-packages", "__pycache__"} & set(path.relative_to(out).parts), path
@@ -382,6 +382,7 @@ def test_mkbundle_stage3_bundle_shape(builds):
     assert profile_files, "來源 profiles 不得為空"
     assert _regular_files(vdir) == {
         "bin/serialwrap", "bin/serialwrapd", "release-manifest.json", "SHA256SUMS", SKILL_REL, SKILL_WINDOWS_REL,
+        "THIRD-PARTY-LICENSES.txt",
     } | profile_files
     assert not any(path.is_symlink() for path in vdir.rglob("*"))
 

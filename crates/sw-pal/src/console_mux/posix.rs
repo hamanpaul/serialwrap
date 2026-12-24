@@ -324,6 +324,23 @@ impl ConsoleMux for PosixConsoleMux {
             });
         }
         let start = Instant::now();
+        // 測試決定性（二）：真實 poll 也是靜止判定的停放點（hub 的附加條件經 hint 併入）。以零逾時 poll 同一組
+        // fd 判斷是否已有事件待處理：測試端經真實 socket 寫入、已進核心緩衝區的資料即算忙。
+        #[cfg(feature = "test-fakes")]
+        let settle_park = {
+            let watched: Vec<_> = fds.iter().map(|p| (p.fd, p.events)).collect();
+            crate::fakes::settle::park(crate::fakes::settle::ParkSpec::new("ConsoleMux poll").pending(
+                move || {
+                    let mut probe: Vec<libc::pollfd> = watched
+                        .iter()
+                        .map(|&(fd, events)| libc::pollfd { fd, events, revents: 0 })
+                        .collect();
+                    // SAFETY: probe 為有效 pollfd 陣列；零逾時不阻塞。停放守衛在 wait 返回前即 drop（drop 與本述詞
+                    // 同在追蹤器鎖下），故 fd 於述詞執行期間仍由 mux 持有。
+                    unsafe { libc::poll(probe.as_mut_ptr(), probe.len() as libc::nfds_t, 0) > 0 }
+                },
+            ))
+        };
         loop {
             // SAFETY: fds 為有效 pollfd 陣列，長度即 fds.len()。
             let rc = unsafe {
@@ -341,6 +358,8 @@ impl ConsoleMux for PosixConsoleMux {
                 return Err(PalError::from_errno(code));
             }
         }
+        #[cfg(feature = "test-fakes")]
+        drop(settle_park);
         let mut out = Vec::new();
         if fds[0].revents != 0 {
             self.wake.drain();

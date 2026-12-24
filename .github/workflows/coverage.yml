@@ -14,8 +14,8 @@
 name: Coverage
 
 on:
-  # 目前只手動觸發：插樁後還有三支時序測試會紅（docs/rust-coverage-v053.md「CI」），量測必然判證據不足。
-  # 三支修好後在同一個 PR 加回 `pull_request: types: [opened, synchronize, reopened]`。
+  # 目前只手動觸發：Windows job 還沒有備齊測試前置，窮舉類測試在插樁後也超過時限（docs/rust-coverage-v053.md「CI」）。
+  # 兩個平台都能完成量測後加回 `pull_request: types: [opened, synchronize, reopened]`。
   workflow_dispatch:
 
 permissions:

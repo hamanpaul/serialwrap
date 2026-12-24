@@ -84,11 +84,12 @@ fn cancel(r: &ServiceRig, id: &str) {
 /// 小步推進 FakeClock（每步 100 ms），直到條件成立。
 fn advance_until(r: &ServiceRig, what: &str, mut cond: impl FnMut() -> bool) {
     wait_until(what, || {
+        // 測試決定性（二）T1／T5：檢查條件與推進之前先等到靜止，取代推進後固定 3 ms 讓出。
+        r.settle();
         if cond() {
             return true;
         }
         r.clock.advance(Duration::from_millis(100));
-        std::thread::sleep(Duration::from_millis(3));
         false
     });
 }
@@ -160,7 +161,8 @@ fn run(keys: Option<&str>, cut: Cut, dut: impl FnOnce(&FakeDevice), before_deadl
             done(&r, &later_id) || contains(&dev.tx_since(mark), b"echo LATER")
         });
     } else {
-        std::thread::sleep(Duration::from_millis(50));
+        // 測試決定性（二）T5：以靜止判定取代固定 50 ms 的負向等待。
+        r.settle();
     }
     let uart = dev.tx_since(mark);
     eprintln!(
@@ -258,8 +260,8 @@ fn i418_rpc_a7_cancel_between_keys_still_sends_second_key() {
 #[test]
 fn i418_rpc_a9_boot_quiet_at_deadline_goes_attached() {
     let banner = |dev: &FakeDevice| {
+        // 測試決定性（二）T5：之後的 advance_until 在推進前等到靜止（reader 已讀完 banner 並交付），取代固定 30 ms。
         dev.push_rx(BANNER);
-        std::thread::sleep(Duration::from_millis(30));
     };
     let control = run(None, Cut::Never, |_| {}, banner);
     let cancelled = run(None, Cut::AfterTx, |_| {}, banner);

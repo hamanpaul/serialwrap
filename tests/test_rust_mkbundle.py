@@ -29,6 +29,8 @@ MKBUNDLE = REPO / "scripts" / "rust" / "mkbundle.sh"
 SCHEMA = REPO / "contracts" / "release_manifest.schema.json"
 META = REPO / "contracts" / "cli_help" / "_meta.json"
 VERSION = (REPO / "VERSION").read_text(encoding="utf-8").strip()
+LICENSE_LISTS = REPO / "packaging" / "third-party"
+LICENSE_FILE = "THIRD-PARTY-LICENSES.txt"
 COM0COM_FIXTURE = REPO / "crates" / "sw-cli" / "tests" / "fixtures" / "com0com-component" / "optional" / "com0com"
 
 
@@ -161,6 +163,7 @@ def _refresh_windows_stage2_validator_fixture(
     root_bin.mkdir(parents=True, exist_ok=True)
     (version_bin / "serialwrapd.exe").write_bytes(daemon)
     (version_bin / "serialwrap.exe").write_bytes(cli)
+    shutil.copyfile(LICENSE_LISTS / "THIRD-PARTY-LICENSES-windows.txt", version_dir / LICENSE_FILE)
     shutil.copy2(version_bin / "serialwrapd.exe", root_bin / "serialwrapd.exe")
     shutil.copy2(version_bin / "serialwrap.exe", root_bin / "serialwrap.exe")
     (root_bin / "current-release.json").write_text(
@@ -810,6 +813,30 @@ def test_windows_stage2_validator_requires_com0com(tmp_path: Path) -> None:
     rejected = _validate_windows_stage2_bundle(root, require_com0com=True)
     assert rejected.returncode == 1
     assert "com0com" in rejected.stderr.lower()
+
+
+@pytest.mark.parametrize("change", ["missing", "edited"])
+def test_windows_stage2_validator_requires_the_license_list(tmp_path: Path, change: str) -> None:
+    """授權清單缺少或與 repo 提交的版本不同時拒收，即使內層 SHA256SUMS 自洽（v053 M7）。"""
+    root = tmp_path / "windows-stage2-licenses"
+    _make_windows_stage2_validator_fixture(root, b"rust-daemon-fixture", b"rust-cli-fixture")
+    assert _validate_windows_stage2_bundle(root).returncode == 0
+    version_dir = root / "versions" / VERSION
+    sums = version_dir / "SHA256SUMS"
+    old = _sha256(version_dir / LICENSE_FILE)
+    lines = sums.read_text(encoding="utf-8")
+    assert f"{old}  {LICENSE_FILE}\n" in lines
+    if change == "missing":
+        (version_dir / LICENSE_FILE).unlink()
+        lines = lines.replace(f"{old}  {LICENSE_FILE}\n", "")
+    else:
+        with (version_dir / LICENSE_FILE).open("ab") as handle:
+            handle.write(b"extra\n")
+        lines = lines.replace(old, _sha256(version_dir / LICENSE_FILE))
+    sums.write_bytes(lines.encode("utf-8"))
+    rejected = _validate_windows_stage2_bundle(root)
+    assert rejected.returncode == 1, rejected.stdout
+    assert LICENSE_FILE in rejected.stderr and "SHA256SUMS" not in rejected.stderr
 
 
 def test_windows_stage2_validator_rejects_com0com_digest_mismatches(tmp_path: Path) -> None:
@@ -1539,6 +1566,12 @@ def test_bundle_two_versions_have_distinct_tree_sha256(tmp_path):
             _run_daemon_session(out, _harness_env(tmp_path / "override-iso"), tmp_path / "override-daemon")
 
     assert fingerprints["0.4.1"] != fingerprints[VERSION], "不同版本的 bundle_tree_sha256 必須不同"
+
+
+def test_bundle_carries_the_license_list(bundle):
+    """版本根的授權清單就是 repo 提交、建包時核對過的那一份（v053 M7）。"""
+    shipped = _vdir(bundle.out()) / LICENSE_FILE
+    assert shipped.read_bytes() == (LICENSE_LISTS / "THIRD-PARTY-LICENSES-linux.txt").read_bytes()
 
 
 def test_bundle_daemon_components_and_sha256sums(bundle):

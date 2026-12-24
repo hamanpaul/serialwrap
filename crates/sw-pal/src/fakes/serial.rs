@@ -1,10 +1,11 @@
 //! 序列埠記憶體替身（arch §4.2；Slice 2.1 Task 1）。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::fakes::settle::{self, ParkSpec};
 use crate::traits::{
     CancelToken, CloseReceipt, CloseToken, DevicePath, HolderReport, HolderScanStatus, OpenError,
     PalError, PalResult, ReadError, ReadOutcome, SerialBackend, SerialConfig, SerialHandle,
@@ -323,7 +324,11 @@ pub(crate) struct FakeDeviceInner {
     rx_bytes_read: AtomicUsize,
     zero_timeout_reads: AtomicUsize,
     rx_reads_held: AtomicBool,
-    blocked_release: AtomicBool,
+    blocked_release: Arc<AtomicBool>,
+    /// 測試決定性（二）：每次喚醒 `cond` 等待者前遞增（reader 停放的喚醒條件）。
+    settle_gen: Arc<AtomicU64>,
+    /// 測試決定性（二）：`release_pause` 時遞增（腳本化暫停的放行訊號）。
+    pause_gen: Arc<AtomicU64>,
     /// P6 Task 6：`BlockForever` 正在 gate 外阻塞（`wait_blocked` 讀取）。
     blocked_now: AtomicBool,
     /// P6 Task 9：loopback 游標（`Some(已回送的 tx 長度)`＝開啟）。
@@ -352,6 +357,8 @@ pub(crate) struct FakeDeviceInner {
     tx_matches: Mutex<Vec<(SimpleRegex, Box<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>)>>,
     tx_match_cursor: Mutex<usize>,
     line: Arc<FakeLineControl>,
+    /// 開過本裝置的測試台的假時鐘：測試執行緒注入 RX 之前先等到靜止（T1）。
+    observer: Mutex<Option<std::sync::Weak<crate::fakes::FakeClock>>>,
 }
 
 impl FakeDeviceInner {
@@ -371,7 +378,9 @@ impl FakeDeviceInner {
             rx_bytes_read: AtomicUsize::new(0),
             zero_timeout_reads: AtomicUsize::new(0),
             rx_reads_held: AtomicBool::new(false),
-            blocked_release: AtomicBool::new(false),
+            blocked_release: Arc::new(AtomicBool::new(false)),
+            settle_gen: Arc::new(AtomicU64::new(0)),
+            pause_gen: Arc::new(AtomicU64::new(0)),
             blocked_now: AtomicBool::new(false),
             loopback: Mutex::new(None),
             pause_close: AtomicBool::new(false),
@@ -395,6 +404,7 @@ impl FakeDeviceInner {
             tx_matches: Mutex::new(Vec::new()),
             tx_match_cursor: Mutex::new(0),
             line: Arc::new(FakeLineControl::default()),
+            observer: Mutex::new(None),
         }
     }
 }
@@ -453,11 +463,19 @@ fn check_tx_triggers_and_matches(inner: &FakeDeviceInner) {
         let mut rx = inner.rx.lock().unwrap_or_else(|e| e.into_inner());
         rx.extend(to_push);
         drop(rx);
+        inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         inner.cond.notify_all();
     }
 }
 
 fn do_pause(inner: &FakeDeviceInner) {
+    // T3：腳本化暫停不計入靜止；`release_pause` 先推進 `pause_gen` 再放行，放行之後到真正接手之前算忙。
+    let released_gen = inner.pause_gen.load(Ordering::SeqCst);
+    let _park = settle::park(
+        ParkSpec::new("FakeDevice 腳本化暫停")
+            .stall()
+            .gen(&inner.pause_gen, released_gen),
+    );
     let mut p = inner.paused.lock().unwrap_or_else(|e| e.into_inner());
     *p = true;
     inner.paused_cond.notify_all();
@@ -477,6 +495,14 @@ fn do_pause(inner: &FakeDeviceInner) {
 }
 
 fn do_pause_or_cancel(inner: &FakeDeviceInner, cancel: &CancelToken) -> bool {
+    let released_gen = inner.pause_gen.load(Ordering::SeqCst);
+    let watched = cancel.clone();
+    let _park = settle::park(
+        ParkSpec::new("FakeDevice 腳本化暫停（可取消）")
+            .stall()
+            .gen(&inner.pause_gen, released_gen)
+            .pending(move || watched.is_cancelled()),
+    );
     let mut paused = inner.paused.lock().unwrap_or_else(|e| e.into_inner());
     *paused = true;
     inner.paused_cond.notify_all();
@@ -546,6 +572,7 @@ impl FakeSerialBackend {
         if let Some(inner) = devs.get(path) {
             inner.removed.store(true, Ordering::SeqCst);
             let _g = inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            inner.settle_gen.fetch_add(1, Ordering::SeqCst);
             inner.cond.notify_all();
         }
     }
@@ -612,6 +639,9 @@ impl SerialBackend for FakeSerialBackend {
         }
 
         inner.opens.fetch_add(1, Ordering::SeqCst);
+        if let Some(clock) = settle::observer_clock() {
+            *inner.observer.lock().unwrap_or_else(|e| e.into_inner()) = Some(clock);
+        }
         inner
             .configs
             .lock()
@@ -652,11 +682,26 @@ impl FakeDevice {
     }
 
     /// 注入 RX bytes（reader 可讀）。
+    ///
+    /// 測試執行緒呼叫、且裝置由啟用 `FakeClock::settle_on_advance` 的測試台開過時，先等到靜止再注入（T1）。刻意要在
+    /// 「還沒處理完」時注入者用 [`FakeDevice::push_rx_now`]。
     pub fn push_rx(&self, bytes: &[u8]) {
+        if !settle::bound() {
+            let clock = self.inner.observer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(clock) = clock.and_then(|clock| clock.upgrade()) {
+                clock.settle("注入 RX 之前");
+            }
+        }
+        self.push_rx_now(bytes);
+    }
+
+    /// 不等靜止、立即注入（T7）：呼叫端須註明競爭窗口由什麼保證。
+    pub fn push_rx_now(&self, bytes: &[u8]) {
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let mut rx = self.inner.rx.lock().unwrap_or_else(|e| e.into_inner());
         rx.extend(bytes);
         drop(rx);
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
     }
 
@@ -664,6 +709,7 @@ impl FakeDevice {
     pub fn hold_rx_reads(&self) {
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.rx_reads_held.store(true, Ordering::SeqCst);
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
     }
 
@@ -671,6 +717,7 @@ impl FakeDevice {
     pub fn release_rx_reads(&self) {
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.rx_reads_held.store(false, Ordering::SeqCst);
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
     }
 
@@ -678,6 +725,7 @@ impl FakeDevice {
     pub fn close_peer(&self) {
         self.inner.peer_closed.store(true, Ordering::SeqCst);
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
     }
 
@@ -722,6 +770,7 @@ impl FakeDevice {
     pub fn remove(&self) {
         self.inner.removed.store(true, Ordering::SeqCst);
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
     }
 
@@ -794,6 +843,7 @@ impl FakeDevice {
     pub fn release_block(&self) {
         self.inner.blocked_release.store(true, Ordering::SeqCst);
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
     }
 
@@ -895,6 +945,7 @@ impl FakeDevice {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *r = true;
+        self.inner.pause_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.pause_released_cond.notify_all();
     }
 
@@ -1072,6 +1123,7 @@ impl crate::traits::IoWaker for FakeIoWaker {
     fn wake(&self) {
         self.inner.woken.store(true, Ordering::SeqCst);
         let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
     }
 }
@@ -1093,6 +1145,8 @@ impl SerialReader for FakeSerialReader {
         let start = std::time::Instant::now();
         let mut guard = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            // 測試決定性（二）：先記下世代再檢查各喚醒條件；之後才有的 RX／喚醒必定使世代前進，停放即判為待喚醒。
+            let seen = self.inner.settle_gen.load(Ordering::SeqCst);
             if self.inner.removed.load(Ordering::SeqCst) {
                 self.inner.read_errors.fetch_add(1, Ordering::SeqCst);
                 return Err(ReadError::Read(PalError::io(
@@ -1111,6 +1165,12 @@ impl SerialReader for FakeSerialReader {
                 let pause = remaining.min(Duration::from_millis(1));
                 drop(guard);
                 if !pause.is_zero() {
+                    // T3：`hold_rx_reads` 是腳本化停住；`release_rx_reads` 推進世代後即算忙。
+                    let _park = settle::park(
+                        ParkSpec::new("FakeDevice hold_rx_reads")
+                            .stall()
+                            .gen(&self.inner.settle_gen, seen),
+                    );
                     std::thread::sleep(pause);
                 }
                 return Ok(ReadOutcome::TimedOut);
@@ -1133,6 +1193,9 @@ impl SerialReader for FakeSerialReader {
                 self.inner.eof_reads.fetch_add(1, Ordering::SeqCst);
                 return Ok(ReadOutcome::Eof);
             }
+            let park = settle::park(
+                ParkSpec::new("FakeSerialReader::read").gen(&self.inner.settle_gen, seen),
+            );
             match timeout {
                 Some(d) => {
                     let elapsed = start.elapsed();
@@ -1151,6 +1214,7 @@ impl SerialReader for FakeSerialReader {
                     guard = self.inner.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
             }
+            drop(park);
         }
     }
 }
@@ -1710,6 +1774,13 @@ impl SerialWriter for FakeSerialWriter {
                         error: None,
                     };
                 }
+                // T3：腳本化「等到取消」不計入靜止；取消後到真正接手之前算忙。
+                let watched = cancel.clone();
+                let _park = settle::park(
+                    ParkSpec::new("FakeDevice 寫入等到取消")
+                        .stall()
+                        .pending(move || watched.is_cancelled()),
+                );
                 let mut guard = self
                     .inner
                     .cond_mutex
@@ -1759,6 +1830,13 @@ impl SerialWriter for FakeSerialWriter {
                         error: None,
                     };
                 }
+                // T3：腳本化「等到取消」不計入靜止；取消後到真正接手之前算忙。
+                let watched = cancel.clone();
+                let _park = settle::park(
+                    ParkSpec::new("FakeDevice 寫入等到取消")
+                        .stall()
+                        .pending(move || watched.is_cancelled()),
+                );
                 let mut guard = self
                     .inner
                     .cond_mutex
@@ -1808,6 +1886,12 @@ impl SerialWriter for FakeSerialWriter {
                     };
                 }
                 self.inner.blocked_now.store(true, Ordering::SeqCst);
+                let released = Arc::clone(&self.inner.blocked_release);
+                let park = settle::park(
+                    ParkSpec::new("FakeDevice BlockForever")
+                        .stall()
+                        .pending(move || released.load(Ordering::SeqCst)),
+                );
                 let mut guard = self
                     .inner
                     .cond_mutex
@@ -1821,6 +1905,8 @@ impl SerialWriter for FakeSerialWriter {
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
+                drop(guard);
+                drop(park);
                 self.inner.blocked_release.store(false, Ordering::SeqCst);
                 self.inner.blocked_now.store(false, Ordering::SeqCst);
                 TxResult {

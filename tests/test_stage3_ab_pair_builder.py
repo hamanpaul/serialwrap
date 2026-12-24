@@ -82,6 +82,8 @@ def _is_stripped(rel: str) -> bool:
         return True
     if rel.startswith(("py/bin/pip", "py/bin/activate", "py/include/")) or rel == "py/bin/Activate.ps1":
         return True
+    if rel == "THIRD-PARTY-LICENSES.txt":
+        return True
     return rel.startswith(f"{SITE}/pip/") or bool(re.match(rf"{re.escape(SITE)}/pip-[^/]+\.dist-info/", rel))
 
 
@@ -666,6 +668,7 @@ def test_pair_staging_strips_known_byproducts(tmp_path, capfd):
         "bin/pip*": lambda rel: rel.startswith("py/bin/pip"),
         "bin/activate*": lambda rel: rel.startswith("py/bin/activate"),
         "Activate.ps1": lambda rel: rel == "py/bin/Activate.ps1",
+        "授權清單": lambda rel: rel == "THIRD-PARTY-LICENSES.txt",
     }
     for name, match in groups.items():
         assert any(match(rel) for rel in inputs), f"fixture 缺陷：輸入沒有 {name}"

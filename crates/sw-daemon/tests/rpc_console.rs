@@ -894,7 +894,8 @@ fn attach_interactive_owner_false_during_replay_hold() {
     });
     let _ = dev.take_tx();
     io1.push_input(b"k");
-    std::thread::sleep(Duration::from_millis(200));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+    r.settle();
     assert!(
         !dev.take_tx().contains(&b'k'),
         "前景命令期間 human 按鍵 defer"
@@ -951,7 +952,8 @@ fn attach_interactive_owner_false_during_replay_hold() {
         };
         sess.get("foreground_busy") == Some(&PyValue::Bool(false))
     });
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+    r.settle();
     seen.extend(dev.take_tx());
     assert_eq!(
         seen.iter().filter(|b| **b == b'k').count(),
@@ -1176,7 +1178,8 @@ fn soft_preempt_replays_when_peer_appears_later() {
     let dev = r.device(REAL_A);
     let _ = dev.take_tx();
     io.push_input(b"Q");
-    std::thread::sleep(Duration::from_millis(200));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+    r.settle();
     let iid = s(&o, "interactive_id");
     let c = r.call(
         "session.interactive_close",
@@ -1531,7 +1534,8 @@ fn od37_send_with_pre_release_id_after_reattach_not_found_zero_tx() {
             matches!(s(&session_row(&r), "state").as_str(), "READY" | "ATTACHED")
         });
         let dev = r.device(REAL_A);
-        std::thread::sleep(Duration::from_millis(100));
+        // 測試決定性（二）T5：以靜止判定（attach 的 probe TX 已寫完）取代固定 100 ms。
+        r.settle();
         let _ = dev.take_tx();
         let send = r.call(
             "session.interactive_send",
@@ -1545,7 +1549,8 @@ fn od37_send_with_pre_release_id_after_reattach_not_found_zero_tx() {
             ),
             "human={human}"
         );
-        std::thread::sleep(Duration::from_millis(100));
+        // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+        r.settle();
         assert!(!dev.take_tx().contains(&b'x'), "human={human}：零 TX");
     }
 }
@@ -1577,6 +1582,8 @@ fn df20_send_with_pre_recover_or_reboot_id_not_found_zero_tx() {
                     while !h.is_finished() {
                         assert!(Instant::now() < deadline, "session.recover 未回覆");
                         r.clock.advance(Duration::from_millis(20));
+                        // 測試決定性（二）T5：推進後等到靜止；10 ms 為步速上限（RPC 由未追蹤的 scope 執行緒送入，保留清單）。
+                        r.settle();
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     h.join().unwrap()
@@ -1595,7 +1602,8 @@ fn df20_send_with_pre_recover_or_reboot_id_not_found_zero_tx() {
                 });
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+        r.settle();
         let _ = dev.take_tx();
         let send = r.call(
             "session.interactive_send",
@@ -1609,7 +1617,8 @@ fn df20_send_with_pre_recover_or_reboot_id_not_found_zero_tx() {
             ),
             "{step}"
         );
-        std::thread::sleep(Duration::from_millis(100));
+        // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+        r.settle();
         let tx = dev.take_tx();
         assert!(
             !tx.windows(5).any(|w| w == b"STALE"),
@@ -1672,7 +1681,8 @@ fn overlapping_self_tests_replay_human_input_end_to_end() {
             "第二次 self-test 不得新增 WAL TX"
         );
         io.push_input(b"k");
-        std::thread::sleep(Duration::from_millis(300)); // 等 console data lane 將按鍵交給 actor 的 deferred queue。
+        // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+        r.settle(); // 等 console data lane 將按鍵交給 actor 的 deferred queue。
         assert!(
             !dev.take_tx().contains(&b'k'),
             "probe 期間 human 按鍵不得上 UART"
@@ -1723,7 +1733,8 @@ fn second_console_local_echo_reaches_its_console() {
     wait_for("第二個 console 的本地回顯", || {
         String::from_utf8_lossy(&io2.written()).contains("ab")
     });
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入、actor／TX 已處理）取代固定睡眠。
+    r.settle();
     assert!(
         !dev.take_tx().windows(2).any(|w| w == b"ab"),
         "line-buffer 未送出前不上 UART"

@@ -46,8 +46,8 @@ fn advance_until(h: &ActorRig, what: &str, mut cond: impl FnMut(&ActorRig) -> bo
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !cond(h) {
         assert!(std::time::Instant::now() < deadline, "等待逾時：{what}");
+        // 測試決定性（二）T5：ActorRig::advance 推進前後都等到靜止，取代固定 2 ms 讓出。
         h.advance(Duration::from_millis(100));
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -246,7 +246,8 @@ fn timeout_drops_human_input_deferred_during_command(keys: &str, recovery_reply:
     });
     console.push_input(b"stale-human-input");
     // FakeConsole 的讀取由 hub 執行緒完成；先讓它把輸入排入 actor data lane，再推進 fake clock。
-    std::thread::sleep(Duration::from_millis(30));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀完並排入、actor 已處理）取代固定 30 ms。
+    h.settle("hub 已把 human 輸入排入 data lane");
     h.advance(Duration::from_secs(2));
     advance_until(&h, "命令逾時收尾", |h| is_done(h, &id));
 
@@ -395,11 +396,8 @@ fn step_until_first_recovery_key(h: &ActorRig) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while recovery_keys_sent(h).is_empty() {
         assert!(std::time::Instant::now() < deadline, "等待逾時：第一個救援鍵 TX");
+        // 測試決定性（二）T5：ActorRig::advance 推進後已等到靜止（救援鍵若要送出已寫出），取代每步最多 200 ms 的實時輪詢。
         h.advance(Duration::from_millis(100));
-        let settle = std::time::Instant::now() + Duration::from_millis(200);
-        while recovery_keys_sent(h).is_empty() && std::time::Instant::now() < settle {
-            std::thread::sleep(Duration::from_millis(2));
-        }
     }
     assert_eq!(recovery_keys_sent(h), vec![0x03], "取消前只能送出第一個救援鍵");
 }
