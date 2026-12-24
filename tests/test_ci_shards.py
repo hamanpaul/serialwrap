@@ -8,7 +8,6 @@ import copy
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -821,33 +820,6 @@ def test_verify_cli_compares_the_exclusion_list_exactly(tmp_path):
     extra = check({**exact, "tests/test_gamma.py::test_a": "其實有執行"})
     assert extra.returncode == 1 and "tests/test_gamma.py::test_a" in extra.stdout
     assert check({"tests/test_beta.py::test_excluded": ""}).returncode == 1
-
-
-def _workflow_blackbox_selection() -> list[str]:
-    """rust.yml 黑箱 harness 的選取參數（-m、--deselect）。"""
-    workflow = yaml.safe_load((ROOT / ".github/workflows/rust.yml").read_text(encoding="utf-8"))
-    command = next(s["run"] for s in workflow["jobs"]["rust-linux-blackbox"]["steps"] if "scripts.ci.pytest_shard" in str(s.get("run", "")))
-    argv = shlex.split(command.split("python3 -m pytest -q ")[1])
-    return [token for i, token in enumerate(argv) if token in {"-m", "--deselect"} or (i and argv[i - 1] in {"-m", "--deselect"})]
-
-
-@pytest.mark.posix_only
-@pytest.mark.process_rpc
-def test_blackbox_exclusion_list_equals_what_the_workflow_really_excludes(tmp_path):
-    """以 workflow 的選取參數實際收集一次：被排除的黑箱測試必須與清單逐支相同（CI 匯總以同一份清單再核對一次）。"""
-    out = tmp_path / "out"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "SW_", "SERIALWRAP_"))}
-    run = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests/contract_blackbox", "--confcutdir=tests/contract_blackbox",
-         "-p", "no:cacheprovider", *_workflow_blackbox_selection(), "-p", "scripts.ci.pytest_shard", "--ci-shard", "1/1",
-         "--ci-shard-env", "rust-blackbox", "--ci-shard-out", str(out)],
-        cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
-    )
-    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-3000:]
-    excluded = json.loads((out / "shard.json").read_text(encoding="utf-8"))["excluded"]
-    listed = exclusions.load(ROOT / "scripts/ci/blackbox_excluded.json")
-    assert sorted(excluded) == sorted(listed), {
-        "沒有列入清單": sorted(set(excluded) - set(listed)), "清單多列": sorted(set(listed) - set(excluded))}
 
 
 # ---------------------------------------------------------------- 7. 提交的權重檔與 workflow 批數
