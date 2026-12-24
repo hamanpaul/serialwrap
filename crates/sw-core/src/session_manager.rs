@@ -531,6 +531,11 @@ struct AttachOp {
     device_gone: Arc<AtomicBool>,
     /// BC-40（O3）：`device_gone` 之後裝置已插回，作業收尾時重新 `spawn_attach_with`。
     respawn: Arc<AtomicBool>,
+    /// BC-40（O3）：在途期間又收到 `Effect::Reattach`、尚未由本作業取用。`reattach_existing` 判斷 session 狀態時取用；到收尾
+    /// 仍在者表示要求晚於該判斷，actor 正停在 ATTACHING 等再解析，須重新起一個作業。
+    reattach_waiting: Arc<AtomicBool>,
+    /// actor 已接受本作業的外部 attach：之後由該次外部 attach 的終態收斂，收尾時不因 `reattach_waiting` 重起。
+    external_accepted: Arc<AtomicBool>,
 }
 
 impl AttachOp {
@@ -562,6 +567,8 @@ impl AttachOp {
             external: Arc::new(AtomicBool::new(false)),
             device_gone: Arc::new(AtomicBool::new(false)),
             respawn: Arc::new(AtomicBool::new(false)),
+            reattach_waiting: Arc::new(AtomicBool::new(false)),
+            external_accepted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -3101,6 +3108,7 @@ impl Shared {
         if let Some(op) = inner.inflight.get(by_id) {
             if after_clear {
                 op.after_clear.store(true, Ordering::SeqCst);
+                op.reattach_waiting.store(true, Ordering::SeqCst);
             }
             Self::respawn_after_gone_op(&inner, by_id, after_clear);
             drop(inner);
@@ -3549,8 +3557,9 @@ impl Shared {
         }
     }
 
-    /// 作業收尾；期間裝置離線又插回者（`AttachOp::respawn`）於移出在途表之後重新 attach（BC-40 的 O3；Python
-    /// `_spawn_attach` 的 worker finally 同樣在收尾後再 spawn，`origin/main:sw_core/session_manager.py:4126-4145`）。
+    /// 作業收尾；期間裝置離線又插回者（`AttachOp::respawn`），或 actor 要求重新 attach 而本作業已來不及處理者
+    /// （`AttachOp::reattach_waiting`），於移出在途表之後重新 attach（BC-40 的 O3；Python `_spawn_attach` 的 worker finally
+    /// 同樣在收尾後再 spawn，`origin/main:sw_core/session_manager.py:4126-4145`）。
     fn finish_worker_op_and_respawn(
         self: &Arc<Self>,
         by_id: &str,
@@ -3688,7 +3697,9 @@ impl Shared {
             .is_some_and(|current| Arc::ptr_eq(&current.cancelled, &op.cancelled))
         {
             inner.inflight.remove(by_id);
-            let respawn = op.respawn.load(Ordering::SeqCst);
+            let respawn = op.respawn.load(Ordering::SeqCst)
+                || (op.reattach_waiting.load(Ordering::SeqCst)
+                    && !op.external_accepted.load(Ordering::SeqCst));
             let mut external_abort = None;
             if let Some(rec) = inner.custody.custody.get(by_id) {
                 if matches!(rec.phase, crate::custody::CustodyPhase::Opening { .. }) {
@@ -4161,6 +4172,8 @@ impl Shared {
         if state == "RELEASED" || self.released_by_ids().contains(by_id) {
             return;
         }
+        // 先取用再讀 `after_clear`（`spawn_attach_with` 以相反順序寫入）：同時到達的要求至少由其中一方處理。
+        op.reattach_waiting.store(false, Ordering::SeqCst);
         if state != "DETACHED" && !(op.after_clear.load(Ordering::SeqCst) && state == "ATTACHING") {
             // 已有 bridge（或 attach／drain 進行中）：不再解析（再開 PROBE 會 two-reader），交給 actor 判斷。
             // clear 收尾的 ATTACHING 尚未開埠（bridge 已關），與 Python `_attach_by_id` 同樣先再解析。
@@ -4205,6 +4218,7 @@ impl Shared {
         if !self.begin_external_attach(sid, by_id, token, &real) {
             return;
         }
+        op.external_accepted.store(true, Ordering::SeqCst);
         #[cfg(feature = "test-fakes")]
         {
             let hook = {
