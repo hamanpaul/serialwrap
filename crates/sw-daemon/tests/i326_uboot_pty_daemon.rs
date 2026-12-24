@@ -5,7 +5,7 @@
 //! bootloader 尾行之後，不得再有任何命令打進 U-Boot——不送 `sh`、不送 ready probe、不自動重探、agent 命令被拒。
 //! 判定只看明確事件：session 狀態（`last_error`、`reprobe_exhausted`、`next_reprobe_at`）與假板收到的位元組；
 //! 實時上限只當安全網。
-#![cfg(all(feature = "test-fakes", unix))]
+#![cfg(feature = "test-fakes")]
 
 mod support;
 
