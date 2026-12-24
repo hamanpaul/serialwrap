@@ -69,7 +69,7 @@ python3 -m scripts.rust.coverage_v053 suggest --category closing_brace --reason 
 
 ## CI（`.github/workflows/coverage.yml`）
 
-每個 PR 都會執行，也可以手動觸發（`gh workflow run coverage.yml`）。
+目前只能手動觸發（`gh workflow run coverage.yml`）。Linux 已能完成量測；Windows 還缺測試前置（`jsonschema`、no-fakes CLI 等，見 `rust.yml` 的 Windows job），窮舉類測試在插樁後也超過單檔時限。兩個平台都能完成後加回 `pull_request` 觸發。
 
 - `coverage-linux`：`gate_prereqs.sh --ci` 之後 `run --platform linux`，上傳 `coverage-data-linux`。
 - `coverage-windows`：`x86_64-pc-windows-msvc`（`x86_64-pc-windows-gnu` 的 1.96.1 沒有 profiler runtime），`run --platform windows`，上傳 `coverage-data-windows`。這個 job 尚未被 CI 實跑驗證；在它第一次成功之前不得列為必要檢查，失敗不擋 PR。

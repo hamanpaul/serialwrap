@@ -14,8 +14,8 @@
 name: Coverage
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  # 目前只手動觸發：Windows job 還沒有備齊測試前置，窮舉類測試在插樁後也超過時限（docs/rust-coverage-v053.md「CI」）。
+  # 兩個平台都能完成量測後加回 `pull_request: types: [opened, synchronize, reopened]`。
   workflow_dispatch:
 
 permissions:
