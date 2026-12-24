@@ -419,6 +419,10 @@ fn i326_u8_passthrough_unchanged() {
     let h = h.attach();
     h.wait_state("ATTACHED");
     h.inject_rx_reader_processed(b"\r\n=> ");
+    // READY 會清掉 last_error，故在 ATTACHED 時也要看：接上 bridge 時不得記 BOOTLOADER_STUCK。
+    let d = h.get_state();
+    assert_eq!(s(&d, "state").as_deref(), Some("ATTACHED"), "{d:?}");
+    assert_eq!(d.get("last_error"), Some(&PyValue::Null), "{d:?}");
     h.advance(Duration::from_secs(31));
     let d = h.get_state();
     assert_eq!(s(&d, "state").as_deref(), Some("READY"), "{d:?}");
