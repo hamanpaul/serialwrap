@@ -702,6 +702,78 @@ fn i326_u7_release_on_printenv_uboot_text_no_tx() {
     );
 }
 
+/// U7：自動重探入口（不是 `converge_bootloader_stuck` 直接設的 STUCK，而是既有 `finish_probe` 的 bootloader 證據分支）
+/// 停在 `U-Boot> ` 之後，`U-Boot> ` 重畫讓 U7 解除；quiet 期滿後尾行仍是 `U-Boot> `，零 TX。
+///
+/// 改壞 `finish_auto_reprobe_with_match` 在 `finish_probe` 判為 BOOTLOADER_STUCK 時的 `converge_bootloader_stuck` 即紅
+/// （同一 bridge 停在 bootloader 的紀錄沒有留下，重新確認照舊先送 `\n`）。
+#[test]
+fn i326_u7_release_after_auto_reprobe_stuck_no_tx() {
+    let h = ActorRig::new_with_controlled_clock(PRPL);
+    h.advance(Duration::from_secs(1));
+    // 板子不回應：初次 probe 逾時 → PROMPT_UNAVAILABLE（可自動重探）。
+    let h = h.attach();
+    h.wait_for("probe 已送出", |h| !h.wal_tx_payloads().is_empty());
+    uboot_upper(&h.dev);
+    for _ in 0..40 {
+        h.advance(Duration::from_secs(1));
+        if s(&h.get_state(), "last_error").as_deref() == Some(STUCK) {
+            break;
+        }
+    }
+    assert_stuck_with(&h.get_state(), "自動重探停在 `U-Boot> `", "^U-Boot> $");
+    let before = tx(&h).len();
+    h.inject_rx_reader_processed(b"\r\nU-Boot> ");
+    h.wait_for("U7 解除（last_error 改為 PROMPT_UNAVAILABLE）", |h| {
+        s(&h.get_state(), "last_error").as_deref() == Some("PROMPT_UNAVAILABLE")
+    });
+    h.advance(Duration::from_secs(260));
+    assert_eq!(
+        &tx(&h)[before..],
+        Vec::<String>::new(),
+        "尾行又是 `U-Boot> `：重新確認不得送任何 TX"
+    );
+    assert_stuck_with(&h.get_state(), "quiet 期滿之後", "^U-Boot> $");
+}
+
+/// U7 護欄（審查第 3 點）：解除後回到同一出口之後，板子真的開機到 shell，仍自動回到 READY——送出前的尾行檢查只在尾行
+/// 是 bootloader 尾行時擋下，不會把板子鎖在 BOOTLOADER_STUCK。
+///
+/// 改壞 `reprobe_tick` 送出前檢查裡的 `bootloader_evidence().is_some()` 條件（只看曾停在 bootloader）即紅。
+#[test]
+fn i326_u7_boot_to_shell_after_release_back_at_bootloader_ready() {
+    let h = rig();
+    uboot(&h.dev);
+    let h = h.attach();
+    assert_stuck_exit(&not_attaching(&h), "首次 attach");
+    h.inject_rx_reader_processed(
+        b"printenv ver\r\nver=U-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\n=> ",
+    );
+    h.wait_for("U7 解除（last_error 改為 PROMPT_UNAVAILABLE）", |h| {
+        s(&h.get_state(), "last_error").as_deref() == Some("PROMPT_UNAVAILABLE")
+    });
+    h.advance(Duration::from_secs(260));
+    assert_stuck_exit(&h.get_state(), "回到同一出口");
+    let before = tx(&h).len();
+    shell(&h.dev);
+    // human 在 console 打 `boot`：kernel 開完、停在 shell prompt。
+    h.inject_rx_reader_processed(b"boot\r\nStarting kernel ...\r\n\r\nBusyBox v1.36\r\n# ");
+    for _ in 0..20 {
+        h.advance(Duration::from_secs(1));
+        if s(&h.get_state(), "state").as_deref() == Some("READY") {
+            break;
+        }
+    }
+    let d = h.get_state();
+    assert_eq!(s(&d, "state").as_deref(), Some("READY"), "{d:?}");
+    assert_eq!(d.get("last_error"), Some(&PyValue::Null), "{d:?}");
+    assert_eq!(
+        tx(&h)[before..].first().map(String::as_str),
+        Some("\n"),
+        "重新確認先送一個空行"
+    );
+}
+
 /// READY 後板子重開並停在 `=> `：t0 注入 banner 與 `=> `；t0+170 s 再來一段含 `U-Boot` 字樣的輸出（重新 arm quiet
 /// 到 t0+350 s，但不延長 t0+300 s 的再確認期限，#162），所以期限到時再確認的 probe 還被 quiet 擋著、沒有跑過。
 fn ready_then_reboot_to_bootloader_with_rearm() -> ActorRig {
