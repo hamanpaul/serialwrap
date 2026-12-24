@@ -597,9 +597,12 @@ impl AttachOp {
 
     /// 是否有人等這個作業收尾（release 的等待、裝置插回或再 attach 的要求）：作業只能走 `finish_worker_op` 結束。
     fn has_waiters(&self) -> bool {
-        lock(&self.release_watch).is_some()
-            || self.respawn.load(Ordering::SeqCst)
-            || self.reattach_waiting.load(Ordering::SeqCst)
+        lock(&self.release_watch).is_some() || self.wants_respawn()
+    }
+
+    /// 作業移出在途表之後是否要重新起一個：離線取消後裝置已插回，或在途期間收到還沒取用的再解析要求。
+    fn wants_respawn(&self) -> bool {
+        self.respawn.load(Ordering::SeqCst) || self.reattach_waiting.load(Ordering::SeqCst)
     }
 
     /// 撤銷作業（裝置改指、bind、shutdown、release 共用）：先發布取消旗標，再於 PROBE Fence 鎖內凍結、
@@ -4725,8 +4728,7 @@ impl Shared {
             .is_some_and(|current| Arc::ptr_eq(&current.cancelled, &op.cancelled))
         {
             inner.inflight.remove(by_id);
-            let respawn =
-                op.respawn.load(Ordering::SeqCst) || op.reattach_waiting.load(Ordering::SeqCst);
+            let respawn = op.wants_respawn();
             let mut external_abort = None;
             if let Some(rec) = inner
                 .custody
@@ -5182,6 +5184,11 @@ impl Shared {
 
     /// 既有 session 重新 attach 前的 profile 再解析（#181 `_reresolve_profile_on_reattach`）。
     fn reattach_existing(self: &Arc<Self>, sid: &str, by_id: &str, op: &AttachOp) {
+        // 0.5.3 收斂（Q6 優先於 Q5，與 V053-decd40e-3 同型）：作業已被取消就不再代為通知。改指不得自動開新路徑；拔除後的插回
+        // 與之後的再解析要求由收尾重起的作業處理；release、改綁、shutdown 由各自的停止收尾。
+        if op.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
         if lock(&self.inner)
             .sessions
             .get(sid)
@@ -9386,6 +9393,24 @@ impl SessionManager {
 
     /// `bind_session`：`state.json` 寫入失敗 → `Err`（framing 轉 EXCEPTION）。
     pub fn bind(&self, selector: &str, by_id: &str) -> Result<PyDict, PyErr> {
+        let mut requested = None;
+        let result = self.bind_with(selector, by_id, &mut requested);
+        // 0.5.3 收斂（Q5）：關閉舊綁定的預開 handle 期間登記在該作業上的插回或再解析要求，改綁有結果之後才補排：改綁成功時
+        // 這塊板已不屬於本 session，照新裝置處理；改綁沒有成立時由本 session 接回。
+        if let Some((old_by_id, after_clear)) = requested {
+            self.shared
+                .spawn_attach_with(&old_by_id, after_clear, false, None);
+        }
+        result
+    }
+
+    /// [`Self::bind`] 本體；`requested` 帶回 `close_parked_for_bind` 收尾的作業上尚未處理的重新 attach 要求。
+    fn bind_with(
+        &self,
+        selector: &str,
+        by_id: &str,
+        requested: &mut Option<(String, bool)>,
+    ) -> Result<PyDict, PyErr> {
         let by_id = by_id.trim().to_string();
         if by_id.is_empty() {
             return Ok(pydict! { "ok" => false, "error_code" => "INVALID_ARGS" });
@@ -9470,7 +9495,9 @@ impl SessionManager {
                     // `_finish_attach_op` 關閉 handle，再遞迴重試 bind（`origin/main:sw_core/session_manager.py:3680-3694`、
                     // `:3727`）。鎖內認領、作業留在 `inflight` 直到關閉回條，期間其他入口視同在途作業而不開埠。
                     drop(inner);
-                    self.close_parked_for_bind(&old_by_id, &op);
+                    if self.close_parked_for_bind(&old_by_id, &op) {
+                        *requested = Some((old_by_id, op.after_clear.load(Ordering::SeqCst)));
+                    }
                     continue;
                 }
                 let now = Instant::now();
@@ -9693,7 +9720,9 @@ impl SessionManager {
     /// RECOVERING（`:3697-3700`）而遞迴重試（`:3727`），改綁照常 `_spawn_attach`（`:3810-3812`）。
     ///
     /// 作業在關閉期間留在 `inflight`（其他入口視同在途而不開埠），回條到後不論結果一律移除；關閉失敗只告警。
-    fn close_parked_for_bind(&self, by_id: &str, op: &AttachOp) {
+    ///
+    /// 回傳關閉期間是否有插回或再解析的要求登記在這個作業上（與 `finish_worker_op` 的「重起」同一條件），由 `bind` 補排。
+    fn close_parked_for_bind(&self, by_id: &str, op: &AttachOp) -> bool {
         let pre = {
             let mut inner = lock(&self.shared.inner);
             inner
@@ -9710,6 +9739,7 @@ impl SessionManager {
         let closed = pre.is_none_or(|pre| self.shared.close_session_preopened(by_id, pre));
         let mut inner = lock(&self.shared.inner);
         let mut release_watch = None;
+        let mut requested = false;
         if inner
             .inflight
             .get(by_id)
@@ -9727,10 +9757,12 @@ impl SessionManager {
             // 0.5.3 收斂（Q1、Q2）：關閉期間作業以在途（非 parked）留在表中，此時到達的 release 把等待登記在作業上
             // （`claim_by_id_for_release_locked`）；作業移出時一併結算，否則 release 等不到終態、session 停在 RECOVERING。
             release_watch = Shared::settle_release_watch_locked(&mut inner, op, closed, None);
+            requested = op.wants_respawn();
         }
         drop(inner);
         self.shared.cv.notify_all();
         Shared::notify_release_watch(release_watch);
+        requested
     }
 
     /// #26：attach op 取消後 3000 ms 內未收斂（Python 設 RECOVERING＋drain_stalled 並回 SESSION_RECOVERING）。
@@ -11184,6 +11216,15 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn background_idle_for_test(&self) -> bool {
         self.shared.background_jobs.load(Ordering::SeqCst) == 0
+    }
+
+    /// 只供測試（test-fakes）：by_id 在途 attach 作業的 token（未消費的預開作業與其保管紀錄同 token）。
+    #[cfg(feature = "test-fakes")]
+    pub fn inflight_attach_token_for_test(&self, by_id: &str) -> Option<u64> {
+        lock(&self.shared.inner)
+            .inflight
+            .get(by_id)
+            .map(|op| op.token)
     }
 
     /// 只供測試（test-fakes）：目前的背景工作數（含已建立、尚未放行的 attach worker）。
