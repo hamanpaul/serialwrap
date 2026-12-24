@@ -7,7 +7,8 @@
 //! 全行程一個 dlmalloc heap、一把鎖（取代 glibc 每執行緒一個 arena），前面加每執行緒的小區塊快取：
 //!
 //! - 256 位元組以下、對齊 16 以下的請求以 16 位元組為一級走快取；落空時上鎖一次取 [`REFILL`] 個。
-//! - 每執行緒快取上限 [`THREAD_BUDGET`]，超過時該次釋放直接還 heap；執行緒結束時全部歸還。
+//! - 每執行緒快取上限 [`THREAD_BUDGET`]。超過時該次釋放直接還 heap，並在同一次上鎖把快取降到 [`LOW_WATER`]：只負責
+//!   釋放的執行緒（別人配置、它釋放）因此每次上鎖還一批，不是每塊各上鎖一次。執行緒結束時全部歸還。
 //! - 其餘請求上鎖後直接走 heap。
 //!
 //! 配置與釋放路徑的限制（M3）：
@@ -48,6 +49,8 @@ mod linux {
     const THREAD_BUDGET: usize = 4096;
     /// 快取落空時一次向 heap 取的個數（多取的放進快取），降低上鎖次數。
     const REFILL: usize = 4;
+    /// 快取滿了必須還 heap 時，同一次上鎖還到剩下這個量。
+    const LOW_WATER: usize = THREAD_BUDGET / 2;
 
     const _: () = assert!(GRANULE * CLASSES == MAX_SMALL && GRANULE >= size_of::<*mut u8>());
     // 有解構子的 TLS 會在首次使用時登記解構函式，可能配置記憶體而遞迴。
@@ -189,6 +192,33 @@ mod linux {
             true
         }
 
+        /// 收進快取；放不下時上鎖一次，把這塊連同快取裡的區塊還給 heap，直到快取量不超過 [`LOW_WATER`]。
+        /// 先還同一級，再依序還其他級。
+        ///
+        /// # Safety
+        ///
+        /// 同 [`Cache::push`]；呼叫後區塊一律不歸呼叫端。
+        unsafe fn keep(&self, block: *mut u8, class: usize) {
+            // SAFETY: 由呼叫端保證。
+            if unsafe { self.push(block, class) } {
+                return;
+            }
+            let mut heap = Heap::lock();
+            // SAFETY: 區塊沒有收進快取，所有權仍在這裡；由呼叫端保證來自 heap 且不再使用。
+            unsafe { heap.give(block) };
+            for offset in 0..CLASSES {
+                let class = (class + offset) % CLASSES;
+                while self.bytes.get() > LOW_WATER {
+                    let spare = self.pop(class);
+                    if spare.is_null() {
+                        break;
+                    }
+                    // SAFETY: `pop` 交出的區塊已離開快取；鏈上區塊都由 heap 配置，沒有其他使用者。
+                    unsafe { heap.give(spare) };
+                }
+            }
+        }
+
         /// 上鎖一次，取一塊給呼叫端，再視額度多取幾塊放進快取。
         fn refill(&self, class: usize) -> *mut u8 {
             let size = class_size(class);
@@ -299,13 +329,19 @@ mod linux {
     #[inline(never)]
     unsafe extern "C" fn release(block: *mut u8, size: usize) {
         if let Some(class) = class_of(size) {
-            // SAFETY: 同一個大小必得同一級，該區塊當初就是以這一級的大小配置；所有權由呼叫端交出。
-            let kept = CACHE.try_with(|cache| cache.usable() && unsafe { cache.push(block, class) });
-            if kept.unwrap_or(false) {
+            let handled = CACHE.try_with(|cache| {
+                let usable = cache.usable();
+                if usable {
+                    // SAFETY: 同一個大小必得同一級，該區塊當初就是以這一級的大小配置；所有權由呼叫端交出。
+                    unsafe { cache.keep(block, class) };
+                }
+                usable
+            });
+            if handled.unwrap_or(false) {
                 return;
             }
         }
-        // SAFETY: 呼叫端保證區塊來自本 heap 且不再使用；快取沒有收下。
+        // SAFETY: 呼叫端保證區塊來自本 heap 且不再使用；不能用快取。
         unsafe { release_direct(block) }
     }
 
