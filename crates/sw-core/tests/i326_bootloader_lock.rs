@@ -861,3 +861,116 @@ fn i326_l4_presend_check_after_manual_probe_result() {
     assert_eq!(p["state"], PyValue::from("ATTACHED"), "{p:?}");
     assert_eq!(p["last_error"], PyValue::from(STUCK), "{p:?}");
 }
+
+/// 審查 V053-6705151-1（L3＋L4、L2）：鎖定中同一塊 RX 先有 kernel 訊息、處理完尾行又是 bootloader 尾行（U-Boot 的 `echo`
+/// 印出 `Starting kernel`；或 kernel 訊息之後板子又重開機回到 bootloader，單次 UART read 合成一塊）→ 維持鎖定（等同解除
+/// 後在同一塊 RX 內立即再鎖定），`last_error` 不在兩個值之間來回；之後打到一半的命令零 TX。
+///
+/// 改壞 `quiet_gate::bootloader_exit_evidence`（把「尾行是 bootloader 尾行就不算證據」移回 kernel 訊息判斷之後）即紅：
+/// 解除為 PROMPT_UNAVAILABLE，`nand erase.chip` 之後的自動重探送出 `\n`。
+#[test]
+fn i326_l4_single_chunk_kernel_message_then_bootloader_tail_stays_locked() {
+    type Cell = (fn() -> Stuck, &'static [u8]);
+    let cells: [(String, Cell); 3] = [
+        (
+            "brcm：U-Boot echo 印出 Starting kernel".into(),
+            (brcm_stuck, b"echo Starting kernel\r\nStarting kernel\r\n=> "),
+        ),
+        (
+            "brcm：kernel 訊息後重開機回到 `=> `".into(),
+            (
+                brcm_stuck,
+                b"boot\r\nStarting kernel ...\r\nU-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\nHit any key to stop autoboot:  0 \r\n=> ",
+            ),
+        ),
+        (
+            "prpl：kernel 訊息後重開機回到 `U-Boot> `".into(),
+            (
+                prpl_stuck,
+                b"boot\r\n[    0.000000] Booting Linux on physical CPU 0x0\r\n\r\nU-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\nU-Boot> ",
+            ),
+        ),
+    ];
+    each_cell(cells, |name, (make, chunk)| {
+        let st = make();
+        st.inject(chunk);
+        st.assert_stuck(name);
+        assert_eq!(
+            st.changes(),
+            Vec::<String>::new(),
+            "{name}：同一塊 RX 處理完尾行仍是 bootloader 尾行，last_error 不得變動（L2）"
+        );
+        st.h.advance(Duration::from_secs(1));
+        st.inject(b"nand erase.chip");
+        st.assert_zero_tx_locked(name);
+    });
+}
+
+/// 審查 V053-6705151-2（L4）：U-Boot 的退格回顯（`\x08 \x08`）單獨清理後是空字串，但視窗的尾行因此變回 `=> `——這塊
+/// RX 處理完也要立即收斂為 BOOTLOADER_STUCK 並鎖定，之後打到一半的命令零 TX。從未鎖定（T16 的前置）與剛由 kernel 訊息
+/// 解除各一格。
+///
+/// 改壞 `rx_chunk`（清理後為空的一塊 RX 提早返回、不做 L4 判斷）即紅：停在 PROMPT_UNAVAILABLE，`nand erase.chip` 之後的
+/// 自動重探送出 `\n`。
+#[test]
+fn i326_l4_backspace_echo_restores_bootloader_tail_relocks() {
+    each_cell(
+        [
+            ("從未鎖定（PROMPT_UNAVAILABLE）".to_string(), false),
+            ("剛由 kernel 訊息解除".to_string(), true),
+        ],
+        |name, released| {
+            let (h, errors, tx0) = if released {
+                let st = brcm_stuck();
+                st.inject(b"boot\r\nStarting kernel ...\r\n");
+                assert_released(&st, name);
+                let tx0 = st.h.dev.tx_len();
+                (st.h, st.errors, tx0)
+            } else {
+                let (h, errors) = observed_rig(BRCM);
+                let h = h.attach();
+                h.wait_for("probe 已送出", |h| h.dev.tx_len() > 0);
+                h.inject_rx_reader_processed(b"\r\nsome boot log\r\n");
+                processed(&h);
+                h.advance(Duration::from_secs(2));
+                let d = h.get_state();
+                assert_eq!(
+                    s(&d, "last_error").as_deref(),
+                    Some("PROMPT_UNAVAILABLE"),
+                    "{name} 前置：{d:?}"
+                );
+                let tx0 = h.dev.tx_len();
+                (h, errors, tx0)
+            };
+            // prompt 與第一個按鍵合在同一塊到達（尾行 `=> x` 不是 bootloader 尾行），接著退格回顯。
+            h.inject_rx_reader_processed(b"\r\n=> x");
+            processed(&h);
+            h.inject_rx_reader_processed(b"\x08 \x08");
+            processed(&h);
+            let d = h.get_state();
+            assert_eq!(s(&d, "state").as_deref(), Some("ATTACHED"), "{name}：{d:?}");
+            assert_eq!(
+                s(&d, "last_error").as_deref(),
+                Some(STUCK),
+                "{name}：退格回顯處理完尾行是 `=> `，當下就要鎖定：{d:?}"
+            );
+            let mark = errors.lock().unwrap().len();
+            h.advance(Duration::from_secs(1));
+            h.inject_rx_reader_processed(b"nand erase.chip");
+            processed(&h);
+            h.advance(Duration::from_secs(ZERO_TX_S));
+            assert_eq!(
+                String::from_utf8_lossy(&h.dev.tx_since(tx0)),
+                "",
+                "{name}：鎖定之後 daemon 不得送出任何位元組"
+            );
+            let d = h.get_state();
+            assert_eq!(s(&d, "last_error").as_deref(), Some(STUCK), "{name}：{d:?}");
+            assert_eq!(
+                errors.lock().unwrap()[mark..].to_vec(),
+                Vec::<String>::new(),
+                "{name}：鎖定之後 last_error 不得變動"
+            );
+        },
+    );
+}
