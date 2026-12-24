@@ -17,8 +17,8 @@ use std::time::Duration;
 use crossbeam_channel::bounded;
 use support::*;
 use sw_core::login_fsm::LoginOutcome;
-use sw_core::mailbox::ControlEvent;
-use sw_core::op_runner::OpOutcome;
+use sw_core::mailbox::{ControlEvent, DetachReason};
+use sw_core::op_runner::{OpOutcome, OpSpec};
 use sw_core::session_core::{Effect, PtyInfo, SessionRequest, SessionState};
 use sw_core::tx_writer::{FenceReject, OpId, TxClass, TxJob, TxPermit};
 use sw_pal::traits::TxOutcome;
@@ -272,19 +272,101 @@ fn reboot_recovery_ready_updates_last_probe_at() {
     assert_ne!(s["last_probe_at"], first);
 }
 
+/// 不起任何登入探測的接手（只供 console、帳密未解析、boot quiet 中重新接上）也會更新 `last_probe_at`。
+#[test]
+fn zero_probe_attach_paths_still_set_last_probe_at() {
+    for profile in [SHELL_NO_PROBE_PROFILE, CRED_PROFILE] {
+        let mut h = CoreHarness::new(profile);
+        h.attach_device();
+        let fx = h.bridge_ok();
+        assert!(start_login(&fx).is_none(), "不起登入探測");
+        assert_eq!(h.core.state(), SessionState::Attached);
+        assert_eq!(h.public()["last_probe_at"], wall_iso_of(&h));
+        assert!(h.fake_device.take_tx().is_empty(), "零 TX");
+    }
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.rx(b"U-Boot 2024.01\r\n");
+    let first = h.public()["last_probe_at"].clone();
+    let (_cleared, _) = h.rpc_deferred(SessionRequest::Clear);
+    finish_drain(&mut h);
+    let _ = h.fake_device.take_tx();
+    h.jump_wall_us(60_000_000);
+    h.attach_device();
+    h.bridge_ok();
+    assert_eq!(h.core.state(), SessionState::Attached);
+    let s = h.public();
+    assert_eq!(s["last_probe_at"], wall_iso_of(&h));
+    assert_ne!(s["last_probe_at"], first);
+    assert!(h.fake_device.take_tx().is_empty(), "quiet 中零 TX");
+}
+
+/// self-test 真的送出探測時更新 `last_probe_at`（忙碌等被動回應不更新，見 `self_test_safety.rs`）。
+#[test]
+fn self_test_probe_updates_last_probe_at() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let first = h.public()["last_probe_at"].clone();
+    h.jump_wall_us(60_000_000);
+    let (_reply, fx) = h.rpc_deferred(SessionRequest::SelfTest {
+        timeout_s: 2.0,
+        strict_human_lock: false,
+    });
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            Effect::StartOp {
+                spec: OpSpec::SelfTestProbe { .. },
+                ..
+            }
+        )),
+        "READY 的 self-test 起探測 op"
+    );
+    let s = h.public();
+    assert_eq!(s["last_probe_at"], wall_iso_of(&h));
+    assert_ne!(s["last_probe_at"], first);
+}
+
 // ---------------------------------------------------------------------------
 // 3. ATTACHING 期間的連線欄位
 // ---------------------------------------------------------------------------
 
 /// 開出的 bridge 由呼叫端加上 executor 會一併預建的哨兵 PTY（PTY 後端）或 TCP 端點（TCP 後端）。
-fn open_bridge(h: &mut CoreHarness, sentinel: Option<PtyInfo>, endpoint: Option<&str>) {
+fn open_bridge(
+    h: &mut CoreHarness,
+    sentinel: Option<PtyInfo>,
+    endpoint: Option<&str>,
+) -> Vec<Effect> {
     let mut opened = h.opened_bridge(REAL_PATH);
     opened.sentinel = sentinel;
     opened.console_endpoint = endpoint.map(str::to_string);
     h.feed(ControlEvent::BridgeOpened {
         epoch_hint: 0,
         result: Ok(opened),
-    });
+    })
+}
+
+fn sentinel(n: u64) -> PtyInfo {
+    PtyInfo {
+        token: n,
+        slave_path: format!("/fake/pts/{n}"),
+        client_id: format!("primary-{n}"),
+    }
+}
+
+/// 帶哨兵 PTY（`/fake/pts/7`）首次接上並達 READY，供「重新接上」的情況使用。
+fn ready_with_sentinel(h: &mut CoreHarness) {
+    h.attach_device();
+    let fx = open_bridge(h, Some(sentinel(7)), None);
+    let run = start_login(&fx).expect("開埠後起登入探測");
+    finish_login(h, run, LoginOutcome::Ready);
+    assert_eq!(h.core.state(), SessionState::Ready);
+}
+
+fn finish_drain(h: &mut CoreHarness) {
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).feed();
 }
 
 fn assert_attaching_login_in_flight(h: &CoreHarness, s: &PyDict) {
@@ -304,20 +386,78 @@ fn attaching_publishes_pty_connection_fields_once_port_is_open() {
     assert_eq!(before["rx_bytes_last_10s"], PyValue::Null);
     assert_eq!(before["rx_rate_bps"], PyValue::Null);
 
-    open_bridge(
-        &mut h,
-        Some(PtyInfo {
-            token: 7,
-            slave_path: "/fake/pts/7".into(),
-            client_id: "primary-7".into(),
-        }),
-        None,
-    );
+    open_bridge(&mut h, Some(sentinel(7)), None);
     let s = state_of(&mut h);
     assert_attaching_login_in_flight(&h, &s);
     assert_eq!(s["attached_real_path"], PyValue::from(REAL_PATH));
     assert_eq!(s["vtty"], PyValue::from("/fake/pts/7"));
     assert_eq!(s["console_count"], PyValue::Int(PyInt::Small(1)));
+    assert_eq!(s["rx_bytes_last_10s"], PyValue::Int(PyInt::Small(0)));
+    assert_eq!(s["rx_rate_bps"], PyValue::Int(PyInt::Small(0)));
+}
+
+/// 熱插拔拔除會保留 console，重新接上時 `vtty`／`console_count` 開埠前就有值（Python 也保留）；
+/// 實體路徑與 RX 欄位仍要等開埠。
+#[test]
+fn hot_replug_keeps_console_fields_and_publishes_path_and_rx_once_port_is_open() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    ready_with_sentinel(&mut h);
+    h.feed(ControlEvent::DeviceMissing);
+    h.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: DetachReason::Removed,
+    });
+    finish_drain(&mut h);
+    assert_eq!(h.core.state(), SessionState::Detached);
+
+    h.attach_device();
+    let before = state_of(&mut h);
+    assert_attaching_login_in_flight(&h, &before);
+    assert_eq!(before["vtty"], PyValue::from("/fake/pts/7"));
+    assert_eq!(before["console_count"], PyValue::Int(PyInt::Small(1)));
+    assert_eq!(before["attached_real_path"], PyValue::Null);
+    assert_eq!(before["rx_bytes_last_10s"], PyValue::Null);
+    assert_eq!(before["rx_rate_bps"], PyValue::Null);
+
+    open_bridge(&mut h, Some(sentinel(9)), None);
+    let s = state_of(&mut h);
+    assert_attaching_login_in_flight(&h, &s);
+    // 沿用原 console：新預建的哨兵 PTY 丟棄。
+    assert_eq!(s["vtty"], PyValue::from("/fake/pts/7"));
+    assert_eq!(s["console_count"], PyValue::Int(PyInt::Small(1)));
+    assert_eq!(s["attached_real_path"], PyValue::from(REAL_PATH));
+    assert_eq!(s["rx_bytes_last_10s"], PyValue::Int(PyInt::Small(0)));
+    assert_eq!(s["rx_rate_bps"], PyValue::Int(PyInt::Small(0)));
+}
+
+/// `device release` 會關閉全部 console，之後 `device attach` 重新接上時，開埠後就公開新的連線欄位。
+#[test]
+fn device_attach_after_release_publishes_connection_fields_once_port_is_open() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    ready_with_sentinel(&mut h);
+    let (_released, _) = h.rpc_deferred(SessionRequest::Release {
+        source: "cli".into(),
+        reason: PyValue::Null,
+    });
+    finish_drain(&mut h);
+    assert_eq!(h.core.state(), SessionState::Released);
+
+    let (_attached, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+    // 開埠在途時 state 仍是 RELEASED，開埠並落盤後才轉 ATTACHING。
+    let before = state_of(&mut h);
+    assert_eq!(before["state"], PyValue::from("RELEASED"));
+    assert_eq!(before["vtty"], PyValue::Null);
+    assert_eq!(before["console_count"], PyValue::Int(PyInt::Small(0)));
+    assert_eq!(before["attached_real_path"], PyValue::Null);
+    assert_eq!(before["rx_bytes_last_10s"], PyValue::Null);
+    assert_eq!(before["rx_rate_bps"], PyValue::Null);
+
+    open_bridge(&mut h, Some(sentinel(9)), None);
+    let s = state_of(&mut h);
+    assert_attaching_login_in_flight(&h, &s);
+    assert_eq!(s["vtty"], PyValue::from("/fake/pts/9"));
+    assert_eq!(s["console_count"], PyValue::Int(PyInt::Small(1)));
+    assert_eq!(s["attached_real_path"], PyValue::from(REAL_PATH));
     assert_eq!(s["rx_bytes_last_10s"], PyValue::Int(PyInt::Small(0)));
     assert_eq!(s["rx_rate_bps"], PyValue::Int(PyInt::Small(0)));
 }
@@ -342,15 +482,7 @@ fn console_attach_is_still_refused_while_attaching() {
     // PTY 與 TCP 兩條分支：看得到 vtty／console_endpoint 不代表能接。
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.attach_device();
-    open_bridge(
-        &mut h,
-        Some(PtyInfo {
-            token: 7,
-            slave_path: "/fake/pts/7".into(),
-            client_id: "primary-7".into(),
-        }),
-        None,
-    );
+    open_bridge(&mut h, Some(sentinel(7)), None);
     let s = state_of(&mut h);
     assert_attaching_login_in_flight(&h, &s);
     let r = h
