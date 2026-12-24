@@ -29,6 +29,9 @@ const CRED_PROFILE: &str = "profiles:\n  b:\n    platform: bcm\n    prompt_regex
 
 const PASSTHROUGH: &str = "profiles:\n  p:\n    platform: passthrough\n    prompt_regex: '.*'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\ntargets:\n  - {com: COM0, profile: p, act_no: 1, alias: p+1, device_by_id: /s/by-id/usb-A}\n";
 
+/// 出貨 prpl-template 的 prompt、login 與 bootloader 清單（含大寫的 `^U-Boot> $`）；沒有帳密。
+const PRPL: &str = "profiles:\n  p:\n    platform: prpl\n    prompt_regex: '(?m)^root@prplOS:.*# '\n    login_regex: '(?mi)^login:\\s*$'\n    password_regex: '(?mi)^password:\\s*$'\n    ready_probe: 'echo __READY__${nonce}'\n    bootloader_prompts: ['^=> $', '^U-Boot> $']\n    boot_done_regex: 'Please press Enter to activate this console'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: p, act_no: 1, alias: p+1, device_by_id: /s/by-id/usb-A}\n";
+
 const BANNER: &[u8] = b"\r\nU-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\n";
 
 fn marker(line: &[u8]) -> String {
@@ -107,11 +110,16 @@ fn not_attaching(h: &ActorRig) -> PyDict {
 
 /// 四個入口的同一出口。
 fn assert_stuck_exit(d: &PyDict, entry: &str) {
+    assert_stuck_with(d, entry, "^=> $");
+}
+
+/// 同 [`assert_stuck_exit`]，命中的樣式由呼叫端指定（例如 `^U-Boot> $`）。
+fn assert_stuck_with(d: &PyDict, entry: &str, pattern: &str) {
     assert_eq!(s(d, "state").as_deref(), Some("ATTACHED"), "{entry}：{d:?}");
     assert_eq!(s(d, "last_error").as_deref(), Some(STUCK), "{entry}：{d:?}");
     assert_eq!(
         s(d, "last_error_detail").as_deref(),
-        Some("matched_prompt=^=> $"),
+        Some(format!("matched_prompt={pattern}").as_str()),
         "{entry}：{d:?}"
     );
     assert_eq!(
@@ -461,6 +469,308 @@ fn i326_u7_self_test_classifies_bootloader() {
         s(&reply, "recommended_action").as_deref(),
         Some("recover_interactive"),
         "{reply:?}"
+    );
+}
+
+/// 假 U-Boot（prompt 為大寫 `U-Boot> `，prpl 出貨清單有這一項）：空 Enter 回 `U-Boot> `。
+fn uboot_upper(dev: &FakeDevice) {
+    dev.clear_replies();
+    dev.on_tx_match("^$", Box::new(|_| b"\r\nU-Boot> ".to_vec()));
+}
+
+/// prpl 出貨 prompt 的正常 shell（`root@prplOS:~# `）。
+fn prpl_shell(dev: &FakeDevice) {
+    dev.clear_replies();
+    dev.on_tx_match("^$", Box::new(|_| b"\r\nroot@prplOS:~# ".to_vec()));
+    dev.on_tx_match(
+        r"__READY__[0-9a-f]+",
+        Box::new(|line: &[u8]| {
+            let echo = String::from_utf8_lossy(line).trim_end().to_string();
+            format!("{echo}\r\n{}\r\nroot@prplOS:~# ", marker(line)).into_bytes()
+        }),
+    );
+}
+
+/// U5 入口 1（`U-Boot> `）：probe 的回應 `U-Boot> ` 本身含開機 banner 字樣 `U-Boot`，一到就 arm quiet、撤銷這次
+/// probe；尾行是 bootloader 尾行，仍立即走同一出口——不改記 PROMPT_UNAVAILABLE，quiet 期滿後也不自動再送空 Enter（U1、
+/// U7）。本輪寫 C 格的前置時發現：登入狀態機層的矩陣（`i326_bootloader_login.rs`）沒有 quiet，看不到這條路徑。
+///
+/// 改壞 `bootloader_abort_as_stuck`（撤銷且尾行是 bootloader 尾行時改判 BOOTLOADER_STUCK）即紅：停在
+/// PROMPT_UNAVAILABLE，180 s 後多送一個 `\n`。
+#[test]
+fn i326_u5_first_attach_uboot_prompt_revoked_by_own_banner_text() {
+    let h = ActorRig::new_with_controlled_clock(PRPL);
+    h.advance(Duration::from_secs(1));
+    uboot_upper(&h.dev);
+    let h = h.attach();
+    assert_stuck_with(
+        &not_attaching(&h),
+        "首次 attach（`U-Boot> `）",
+        "^U-Boot> $",
+    );
+    h.advance(Duration::from_secs(200));
+    assert_eq!(tx(&h), ["\n"], "U2／U7：只送過第一個 probe 的空行");
+    assert_stuck_with(&h.get_state(), "quiet 期滿之後", "^U-Boot> $");
+}
+
+/// U5 入口 2（`U-Boot> `）：`session recover` 的 probe 同樣被回應裡的 `U-Boot` 字樣撤銷，仍走同一出口。
+///
+/// 改壞同一處即紅（recover 回 PROMPT_UNAVAILABLE）。
+#[test]
+fn i326_u5_recover_uboot_prompt_revoked_by_own_banner_text() {
+    let h = ActorRig::new_with_controlled_clock(PRPL);
+    h.advance(Duration::from_secs(1));
+    login_prompt(&h.dev);
+    let h = h.attach();
+    h.wait_for("probe 已送出", |h| !h.wal_tx_payloads().is_empty());
+    h.advance(Duration::from_secs(3));
+    let d = not_attaching(&h);
+    assert_eq!(
+        s(&d, "last_error").as_deref(),
+        Some("LOGIN_REQUIRED"),
+        "前置：{d:?}"
+    );
+    uboot_upper(&h.dev);
+    let before = tx(&h).len();
+    let reply = h.request(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    assert_eq!(s(&reply, "last_error").as_deref(), Some(STUCK), "{reply:?}");
+    assert_stuck_with(
+        &h.get_state(),
+        "session recover（`U-Boot> `）",
+        "^U-Boot> $",
+    );
+    h.advance(Duration::from_secs(200));
+    assert_eq!(
+        &tx(&h)[before..],
+        ["\n"],
+        "recover 只送一個空行，之後不自動再送"
+    );
+}
+
+/// reboot 恢復（`U-Boot> `）：板子重開後停在 `U-Boot> `，恢復迴圈的 probe 被回應裡的 `U-Boot` 字樣撤銷；仍走同一出口，
+/// 不繼續送空行等到恢復逾時。
+///
+/// 改壞 `reboot_login_finished` 裡的 `bootloader_abort_as_stuck` 即紅（以 RECOVERY_TIMEOUT 之類結束，或多送空行）。
+#[test]
+fn i326_u5_reboot_recovery_uboot_prompt_revoked_by_own_banner_text() {
+    let h = ActorRig::new_with_controlled_clock(PRPL);
+    h.advance(Duration::from_secs(1));
+    prpl_shell(&h.dev);
+    let h = h.attach();
+    h.wait_state("READY");
+    let id = h.submit_ok("reboot");
+    h.wait_for("reboot 送出", |h| {
+        h.wal_tx_payloads().iter().any(|p| p == b"reboot\n")
+    });
+    for _ in 0..50 {
+        if h.command_get(&id)
+            .get("done_at")
+            .is_some_and(|v| !v.is_null())
+        {
+            break;
+        }
+        h.advance(Duration::from_millis(200));
+    }
+    h.wait_state("RECOVERING");
+    uboot_upper(&h.dev);
+    let before = tx(&h).len();
+    h.inject_rx_reader_processed(BANNER);
+    h.inject_rx_reader_processed(b"Hit any key to stop autoboot:  0 \r\nU-Boot> ");
+    let mut waited = 0;
+    while s(&h.get_state(), "state").as_deref() == Some("RECOVERING") {
+        assert!(waited < 300, "reboot 恢復未在上限內結束");
+        h.advance(Duration::from_secs(1));
+        waited += 1;
+    }
+    assert_stuck_with(
+        &h.get_state(),
+        &format!("reboot 恢復（`U-Boot> `，{waited} s）"),
+        "^U-Boot> $",
+    );
+    assert_eq!(&tx(&h)[before..], ["\n"], "只送過一個空行");
+    h.advance(Duration::from_secs(200));
+    assert_eq!(
+        &tx(&h)[before..],
+        ["\n"],
+        "BOOTLOADER_STUCK 之後不得再送空行（U7）"
+    );
+}
+
+/// U7（審查 V053-cdda083-1）的共用流程：首次 attach 停在 bootloader 之後，依序注入 U-Boot 自己的輸出。第一塊讓 U7 的
+/// 解除條件成立（尾行像 prompt，或含 `U-Boot` 字樣而 arm quiet），測試以 `last_error` 變成 `PROMPT_UNAVAILABLE` 確認
+/// 解除已發生、再注入下一塊；最後的尾行又是 bootloader 尾行。之後推進 `wait_s` 秒：自動重探不得送出任何 TX（U-Boot 的
+/// 空 Enter 會重複上一個命令），並回到同一出口。
+fn released_then_back_at_bootloader(
+    profile: &str,
+    board: fn(&FakeDevice),
+    pattern: &str,
+    chunks: &[&[u8]],
+    wait_s: u64,
+    entry: &str,
+) {
+    let h = ActorRig::new_with_controlled_clock(profile);
+    h.advance(Duration::from_secs(1));
+    board(&h.dev);
+    let h = h.attach();
+    assert_stuck_with(&not_attaching(&h), &format!("{entry}：前置"), pattern);
+    let before = tx(&h).len();
+    for (i, chunk) in chunks.iter().enumerate() {
+        h.inject_rx_reader_processed(chunk);
+        if i == 0 {
+            h.wait_for("U7 解除（last_error 改為 PROMPT_UNAVAILABLE）", |h| {
+                s(&h.get_state(), "last_error").as_deref() == Some("PROMPT_UNAVAILABLE")
+            });
+        }
+        h.advance(Duration::from_secs(1));
+    }
+    h.advance(Duration::from_secs(wait_s));
+    assert_eq!(
+        &tx(&h)[before..],
+        Vec::<String>::new(),
+        "{entry}：尾行又是 bootloader 尾行，重新確認不得送任何 TX"
+    );
+    assert_stuck_with(&h.get_state(), entry, pattern);
+}
+
+/// U7：tftp 進度輸出切在 `\t #`（brcm 的 prompt_regex 命中這一行）→ 解除；傳完回到 `=> `，零 TX。
+///
+/// 改壞 `reprobe_tick` 的 `Probe` 分支在 `start_auto_reprobe` 之前的 bootloader 尾行檢查即紅（多一個 `\n`）。
+#[test]
+fn i326_u7_release_on_progress_line_then_prompt_no_tx() {
+    released_then_back_at_bootloader(
+        PROFILE,
+        uboot,
+        "^=> $",
+        &[
+            b"tftpboot 0x1000000 openwrt.itb\r\nUsing ethernet@1e100000 device\r\nTFTP from server 192.168.1.10; our IP address is 192.168.1.1\r\nFilename 'openwrt.itb'.\r\nLoad address: 0x1000000\r\nLoading: #################################################################\r\n\t #",
+            b"################\r\n\t 1.2 MiB/s\r\ndone\r\nBytes transferred = 5242880 (500000 hex)\r\n=> ",
+        ],
+        70,
+        "tftp 進度切在 `\\t #`",
+    );
+}
+
+/// U7：`help gpio` 的用法行切在 `<pin>\r\n`（以 `>` 結尾，brcm 的 prompt_regex 命中）→ 解除；之後回到 `=> `，零 TX。
+///
+/// 改壞同一處檢查即紅。
+#[test]
+fn i326_u7_release_on_usage_line_then_prompt_no_tx() {
+    released_then_back_at_bootloader(
+        PROFILE,
+        uboot,
+        "^=> $",
+        &[
+            b"help gpio\r\ngpio - query and control gpio pins\r\n\r\nUsage:\r\ngpio <input|set|clear|toggle> <pin>\r\n",
+            b"    - input/set/clear/toggle the specified pin\r\n=> ",
+        ],
+        70,
+        "用法行切在 `<pin>`",
+    );
+}
+
+/// U7：prpl 清單的 `U-Boot> `，human 按一次 Enter 的 prompt 重畫含 `U-Boot` 字樣 → arm quiet 並解除；quiet 期滿後
+/// 尾行仍是 `U-Boot> `，零 TX。
+///
+/// 改壞同一處檢查即紅。
+#[test]
+fn i326_u7_release_on_uboot_prompt_redraw_no_tx() {
+    released_then_back_at_bootloader(
+        PRPL,
+        uboot_upper,
+        "^U-Boot> $",
+        &[b"\r\nU-Boot> "],
+        260,
+        "`U-Boot> ` 重畫",
+    );
+}
+
+/// U7：`printenv ver` 的輸出含 `U-Boot` 字樣 → arm quiet 並解除；quiet 期滿後尾行仍是 `=> `，零 TX。
+///
+/// 改壞同一處檢查即紅。
+#[test]
+fn i326_u7_release_on_printenv_uboot_text_no_tx() {
+    released_then_back_at_bootloader(
+        PROFILE,
+        uboot,
+        "^=> $",
+        &[b"printenv ver\r\nver=U-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\n=> "],
+        260,
+        "`printenv ver`",
+    );
+}
+
+/// READY 後板子重開並停在 `=> `：t0 注入 banner 與 `=> `；t0+170 s 再來一段含 `U-Boot` 字樣的輸出（重新 arm quiet
+/// 到 t0+350 s，但不延長 t0+300 s 的再確認期限，#162），所以期限到時再確認的 probe 還被 quiet 擋著、沒有跑過。
+fn ready_then_reboot_to_bootloader_with_rearm() -> ActorRig {
+    let h = rig();
+    shell(&h.dev);
+    let h = h.attach();
+    h.wait_state("READY");
+    uboot(&h.dev);
+    h.inject_rx_reader_processed(BANNER);
+    h.inject_rx_reader_processed(b"Hit any key to stop autoboot:  0 \r\n=> ");
+    h.wait_for("banner 已 arm quiet、READY 再確認待辦", |h| {
+        let d = h.get_state();
+        d.get("ready_reconfirm_pending") == Some(&PyValue::Bool(true))
+            && h.rx.snapshot_from(0).text.ends_with("=> ")
+    });
+    h.advance(Duration::from_secs(170));
+    h.inject_rx_reader_processed(
+        b"version\r\nU-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\n\r\naarch64-linux-gcc 12.2\r\n=> ",
+    );
+    h.settle("重新 arm quiet");
+    let d = h.get_state();
+    assert_eq!(s(&d, "state").as_deref(), Some("READY"), "前置：{d:?}");
+    assert_eq!(
+        d.get("ready_reconfirm_pending"),
+        Some(&PyValue::Bool(true)),
+        "前置：{d:?}"
+    );
+    h
+}
+
+/// U5 入口 4（審查 V053-cdda083-2）：READY 再確認以期限結束（不是在 quiet 期滿後的確認點）時尾行是 bootloader 尾行 →
+/// 同一出口，不維持 READY、零 TX。
+///
+/// 改壞 `tick` 在 `expire_reconfirm` 之後的 READY 再確認失敗收斂即紅（停在 READY、ready_reconfirm_failed=true）。
+#[test]
+fn i326_u5_ready_reconfirm_deadline_bootloader_stuck() {
+    let h = ready_then_reboot_to_bootloader_with_rearm();
+    let before = tx(&h).len();
+    // t0+171 s → t0+301 s：越過再確認期限，quiet（到 t0+350 s）仍擋著 probe。
+    h.advance(Duration::from_secs(131));
+    assert_stuck_exit(&h.get_state(), "READY 再確認以期限結束");
+    h.advance(Duration::from_secs(60));
+    assert_eq!(
+        &tx(&h)[before..],
+        Vec::<String>::new(),
+        "尾行是 `=> `：不送任何 TX"
+    );
+    assert_stuck_exit(&h.get_state(), "quiet 期滿之後");
+}
+
+/// U5 入口 4：期限先由 agent submit 的 gate 判定（只推進時鐘、不送 tick，submit 先看到期限），下一個 tick 仍收斂到
+/// 同一出口；收斂不依賴是哪個地點先把再確認翻成失敗。
+///
+/// 改壞同一處收斂即紅；把收斂改成只在 `expire_reconfirm` 回報「本次翻轉」時才做也會紅（翻轉已被 submit 用掉）。
+#[test]
+fn i326_u5_ready_reconfirm_flipped_by_submit_then_tick_converges() {
+    let h = ready_then_reboot_to_bootloader_with_rearm();
+    let before = tx(&h).len();
+    h.settle("越過期限之前");
+    h.clock.advance(Duration::from_secs(131));
+    let reply = h.request(SessionRequest::Submit(agent_submit("ls")));
+    assert_eq!(reply.get("ok"), Some(&PyValue::Bool(false)), "{reply:?}");
+    h.advance(Duration::from_secs(1));
+    assert_stuck_exit(&h.get_state(), "submit 先翻轉、tick 收斂");
+    h.advance(Duration::from_secs(60));
+    assert_eq!(
+        &tx(&h)[before..],
+        Vec::<String>::new(),
+        "尾行是 `=> `：不送任何 TX（agent 的 ls 也不得送出）"
     );
 }
 
