@@ -3,6 +3,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# vendor/ 的第三方副本（見下方 [patch.crates-io]）不是成員：放在 workspace 根目錄底下的 path 相依會被自動納入成員，
+# 連同上游的 dev-dependencies 與測試一起進來。
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.5.2"
@@ -14,7 +17,9 @@ publish = false
 [workspace.dependencies]
 indexmap = { version = "=2.11.4" }
 # v053 體積 S2：不帶 Unicode 屬性表；Python `\w \d \s \b` 與 IGNORECASE 由 pyre 展開成明確範圍。
-fancy-regex = { version = "=0.16.2", default-features = false, features = ["std", "perf"] }
+# v053 執行檔瘦身 R2：預設只留 PikeVM（CLI）；daemon 經 sw-proto 的 `regex-lazy-dfa` 特徵再開 lazy DFA（見 [patch.crates-io]）。
+# 這裡不帶 `perf`：R6 停損第一步（字面前置過濾）只給 daemon，由 sw-proto 的 `regex-perf` 特徵開啟，CLI 不開。
+fancy-regex = { version = "=0.16.2", default-features = false, features = ["std"] }
 # 與 fancy-regex 內部所用同一版；只取 NFA 編譯，供單行可延續比對（issue 363）。
 regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 yaml-rust2 = { version = "=0.10.4", default-features = false }
@@ -26,13 +31,51 @@ windows-sys = { version = "=0.61.2" }
 tempfile = { version = "=3.23.0" }
 md-5 = { version = "=0.10.6" }
 
+# v053 執行檔瘦身 R1：fancy-regex 0.16.2 在自己的 Cargo.toml 固定開啟 regex-automata 的 dfa／hybrid／nfa-backtrack。
+# vendor/fancy-regex 是 crates.io 0.16.2 的逐檔副本，只改 Cargo.toml 的特徵清單（tests/test_vendor_fancy_regex.py 以登記的 SHA-256 核對）。
+[patch.crates-io]
+fancy-regex = { path = "vendor/fancy-regex" }
+
+# v053 執行檔瘦身 R7：fat LTO、codegen-units=1、分 crate 最佳化等級；ICF 與 RELR 在 `.cargo/config.toml`（Linux 目標）。
+# panic 維持 unwind：op lane 靠 unwind 攔 panic，不得改成 abort（tests/test_release_link_profile.py 守門）。
+# debug = 1／strip = "none"：發布時由 mkbundle 剝除符號並另存除錯檔（v053 S3）；剝除後的大小才是體積上限的比較對象。
+#
+# 最佳化等級：預設 "z"。裁決 R7 原訂 sw-proto、sw-core 用 "s"、其餘 "z"，實測（docs/rust-link-size.md）R5 的 CPU 列過不了：
+# 大量事件規則為起點的 1.42 倍（regex 搜尋迴圈在 "z" 太慢）、131,072 字元視窗與長行為 1.11～1.23 倍（sw-proto 的文字正規化
+# 熱路徑：pycompat 的 strip_ansi／clean_text／to_printable 與 pyjson::dump_str；sw-core 的 mask_human_secret_state 與視窗維護，
+# 在 "s" 下比起點慢）。R5 的 CPU 上限優先於體積，所以把這三處熱路徑調高，並如實回報體積缺口（R6：不得以放寬門檻收場）。
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "unwind"
 debug = 1
 strip = "none"
+
+# 文字正規化熱路徑（每個 RX 位元組都經過）：實測 "s"→3 讓 131,072 字元視窗從 1.19 倍降到約 1.09 倍。
+[profile.release.package.sw-proto]
+opt-level = 3
+
+# sw-core 仍有視窗維護與人工密碼遮罩的熱路徑：只調 sw-proto 時完整量測（7 輪）視窗 1.141 倍、長行 1.123 倍，仍超過 1.10；
+# 調到 2 後視窗 1.035 倍、長行 1.037 倍（daemon 約多 700 KB）。
+[profile.release.package.sw-core]
+opt-level = 2
+
+# regex 搜尋迴圈：這幾個 crate 用 "s" 比 "z" 小一點點（實測 daemon 少 20 KB），事件規則一列從 1.42 倍降到約 1.06 倍。
+[profile.release.package.regex-automata]
+opt-level = "s"
+
+[profile.release.package.regex-syntax]
+opt-level = "s"
+
+[profile.release.package.aho-corasick]
+opt-level = "s"
+
+[profile.release.package.memchr]
+opt-level = "s"
+
+[profile.release.package.fancy-regex]
+opt-level = "s"
 
 # dev profile 只把 sha2 以最佳化編譯（test profile 繼承 dev；release profile 不讀此區段，產物不變）。
 # `mkbundle.sh --dev` 的 debug bundle 約 230 MiB；`setup` 在預檢（safety_check）之前要驗來源與 staging 各一次，
