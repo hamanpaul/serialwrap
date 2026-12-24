@@ -18,7 +18,7 @@ publish = false
 indexmap = { version = "=2.11.4" }
 # v053 體積 S2：不帶 Unicode 屬性表；Python `\w \d \s \b` 與 IGNORECASE 由 pyre 展開成明確範圍。
 # v053 執行檔瘦身 R2：預設只留 PikeVM（CLI）；daemon 經 sw-proto 的 `regex-lazy-dfa` 特徵再開 lazy DFA（見 [patch.crates-io]）。
-# 不帶 `perf`（字面前置過濾）：R5 量測超標才依 R6 加回。
+# 這裡不帶 `perf`：R6 停損第一步（字面前置過濾）只給 daemon，由 sw-proto 的 `regex-perf` 特徵開啟，CLI 不開。
 fancy-regex = { version = "=0.16.2", default-features = false, features = ["std"] }
 # 與 fancy-regex 內部所用同一版；只取 NFA 編譯，供單行可延續比對（issue 363）。
 regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "nfa-thompson"] }

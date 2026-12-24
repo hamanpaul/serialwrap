@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """正式 bundle 執行檔的 regex 引擎核對器（v053 裁決「執行檔瘦身」R2／R3；Windows／Linux 共用）。
 
-cargo 會合併同一次建置的 feature，所以 daemon（lazy DFA＋PikeVM）與 CLI（只留 PikeVM）必須分開建置。
+cargo 會合併同一次建置的 feature，所以 daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）必須分開建置。
 本檢查器在建包時確認兩支執行檔各自的引擎沒有被合併：
 
-1. **內嵌標記**：`sw_proto::regex_engine` 把 `SW-REGEX-ENGINE=<引擎>;` 編進執行檔，daemon 必須是 `lazy-dfa+pikevm`，
+1. **內嵌標記**：`sw_proto::regex_engine` 把 `SW-REGEX-ENGINE=<引擎>;` 編進執行檔，daemon 必須是 `lazy-dfa+perf+pikevm`，
    CLI 必須是 `pikevm`；沒有標記、標記不只一種、或與角色不符一律拒收。
 2. **結構證據**：標記是自述；另掃執行檔內 regex-automata 各引擎原始碼的 panic 位置字串（剝除符號後仍在）。
-   CLI 不得含 lazy DFA、完整 DFA、backtrack 引擎，daemon 必須含 lazy DFA 且不得含完整 DFA、backtrack 引擎。
+   CLI 不得含 lazy DFA、完整 DFA、backtrack 引擎與字面前置過濾（aho-corasick／memchr），
+   daemon 必須含 lazy DFA 與字面前置過濾，且不得含完整 DFA、backtrack 引擎。
    這一道抓得到「標記跟著 sw-proto 的 feature 走，但引擎從別條相依路徑被帶回來」的情況。
 
-R6 停損若要把 `perf` 或完整 DFA 加回 daemon，只改下方 `EXPECTED`、`REQUIRED`、`FORBIDDEN` 三張表與 sw-proto 的標記。
+R6 停損的順序：先加回 `perf`（字面前置過濾，已加回 daemon），再不行才加回完整 DFA；
+每一步只改下方 `EXPECTED`、`ENGINE_SOURCES`、`REQUIRED`、`FORBIDDEN` 四張表與 sw-proto 的標記。
 """
 from __future__ import annotations
 
@@ -27,17 +29,19 @@ ROLE_BY_NAME = {
     "serialwrap.exe": "cli",
 }
 # 角色 → 內嵌標記的值。
-EXPECTED = {"daemon": "lazy-dfa+pikevm", "cli": "pikevm"}
+EXPECTED = {"daemon": "lazy-dfa+perf+pikevm", "cli": "pikevm"}
 # 引擎 → regex-automata 原始碼路徑（panic 位置字串，以 crate 目錄名開頭，不含 CARGO_HOME 前綴）。
 ENGINE_SOURCES = {
     "lazy-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/hybrid/"),
     "full-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/dfa/"),
     "backtrack": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/nfa/thompson/backtrack\.rs"),
+    # perf-literal：regex-automata 以 aho-corasick／memchr 做字面前置過濾；兩者的原始碼路徑只在開 perf 時才會進執行檔。
+    "literal-prefilter": re.compile(rb"(?:aho-corasick|memchr)-[0-9][0-9A-Za-z.+-]*/src/"),
 }
-REQUIRED = {"daemon": frozenset({"lazy-dfa"}), "cli": frozenset()}
+REQUIRED = {"daemon": frozenset({"lazy-dfa", "literal-prefilter"}), "cli": frozenset()}
 FORBIDDEN = {
     "daemon": frozenset({"full-dfa", "backtrack"}),
-    "cli": frozenset({"lazy-dfa", "full-dfa", "backtrack"}),
+    "cli": frozenset({"lazy-dfa", "full-dfa", "backtrack", "literal-prefilter"}),
 }
 
 

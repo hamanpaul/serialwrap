@@ -537,7 +537,7 @@ jobs:
 
       - name: Build Rust workspace (release)
         id: cargo-build
-        # v053 R3：daemon（lazy DFA＋PikeVM）與 CLI（只留 PikeVM）各自建置；cargo 會合併同一次建置的 feature，
+        # v053 R3：daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）各自建置；cargo 會合併同一次建置的 feature，
         # `--workspace` 一次建會讓 CLI 跟著帶上 lazy DFA。其餘成員另建一次，維持整個 workspace 都能以 release 編譯。
         run: |
           cargo build --release --locked -p sw-daemon

@@ -284,7 +284,7 @@ if (-not $PrebuiltBinDir) {
         try {
             $env:SW_BUNDLE_VERSION = $Version
             # 不帶 --features test-fakes；與 rust.yml 相同 gnu host toolchain（由 RUSTUP_TOOLCHAIN 指定）。
-            # v053 R3：daemon（lazy DFA＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
+            # v053 R3：daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
             # 合併建置會讓 CLI 跟著帶上 lazy DFA。引擎標記在放進 bundle 之前由 check_regex_engine.py 核對。
             & cargo build --release --locked -p sw-daemon
             if ($LASTEXITCODE -ne 0) { Fail "Rust daemon cargo build 失敗 (exit $LASTEXITCODE)" }
@@ -335,7 +335,7 @@ Invoke-Native $HostPython $licenseArgs '第三方授權清單' | Out-Host
 Copy-Item -LiteralPath (Join-Path $SourceRoot 'packaging\third-party\THIRD-PARTY-LICENSES-windows.txt') `
     -Destination (Join-Path $VersionDir 'THIRD-PARTY-LICENSES.txt') -Force
 
-# ---- regex 引擎核對（v053 R2／R3）：daemon 必須是 lazy DFA＋PikeVM、CLI 只能是 PikeVM；核對實際放進 bundle 的（剝除後）執行檔，----
+# ---- regex 引擎核對（v053 R2／R3）：daemon 必須是 lazy DFA＋字面前置過濾＋PikeVM、CLI 只能是 PikeVM；核對實際放進 bundle 的（剝除後）執行檔，----
 # ---- 預編路徑一樣（引擎被合併或標記不符就在組裝之前中止）。 ----
 Invoke-Native $HostPython @('-I', '-B', (Join-Path $ScriptRoot 'check_regex_engine.py'),
     '--binary', (Join-Path $SymbolStage 'serialwrap.exe'), '--binary', (Join-Path $SymbolStage 'serialwrapd.exe')) 'regex 引擎核對' | Out-Host

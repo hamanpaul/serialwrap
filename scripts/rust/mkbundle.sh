@@ -270,7 +270,7 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
-# v053 R3：daemon（lazy DFA＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
+# v053 R3：daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
 # 合併建置會讓 CLI 跟著帶上 lazy DFA。建完後以 check_regex_engine.py 核對兩支執行檔的引擎標記。
 DAEMON_BUILD_ARGS=(build -p sw-daemon)
 CLI_BUILD_ARGS=(build -p sw-cli)
@@ -403,7 +403,7 @@ case "$TARGET" in
   *) LICENSE_PLATFORM=linux ;;
 esac
 python3 -I -B "$REPO_ROOT/scripts/rust/third_party_licenses.py" check --platform "$LICENSE_PLATFORM"
-# regex 引擎核對（v053 R2／R3）：cargo 原檔先核對；daemon 必須是 lazy DFA＋PikeVM、CLI 只能是 PikeVM，不符就中止（此時還沒動到 --out）。
+# regex 引擎核對（v053 R2／R3）：cargo 原檔先核對；daemon 必須是 lazy DFA＋字面前置過濾＋PikeVM、CLI 只能是 PikeVM，不符就中止（此時還沒動到 --out）。
 python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
 if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   # 測試鉤子檢查先掃剝除前的 cargo 原檔（含符號表與除錯字串，與剝除前同強度），剝除後再掃實際放進 bundle 的檔案。

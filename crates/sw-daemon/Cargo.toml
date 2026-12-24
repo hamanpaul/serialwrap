@@ -40,9 +40,10 @@ required-features = ["test-fakes"]
 test-fakes = ["sw-pal/test-fakes", "sw-core/test-fakes"]
 
 [dependencies]
-# v053 執行檔瘦身 R2：daemon 的大量輸出比對走 lazy DFA（只留 PikeVM 時 CPU 為 1.6～2.1 倍）；CLI 不開。
-sw-core = { path = "../sw-core", features = ["regex-lazy-dfa"] }
-sw-proto = { path = "../sw-proto", features = ["regex-lazy-dfa"] }
+# v053 執行檔瘦身 R2／R6：daemon 的大量輸出與事件規則比對走 lazy DFA 加字面前置過濾（只留 PikeVM 時 CPU 為 1.6～2.1 倍；
+# 只有 lazy DFA、沒有前置過濾時，大量事件規則一列的中位數比值為 1.18，超過 1.1 倍的停損線）；CLI 不開。
+sw-core = { path = "../sw-core", features = ["regex-lazy-dfa", "regex-perf"] }
+sw-proto = { path = "../sw-proto", features = ["regex-lazy-dfa", "regex-perf"] }
 sw-pal = { path = "../sw-pal" }
 # Slice 2.1（framing／ServiceHandler 的停止通道，arch §6.2、§6.3）。
 crossbeam-channel = { workspace = true }
