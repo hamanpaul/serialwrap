@@ -50,7 +50,9 @@ jobs:
       - name: 建置 Rust CLI／daemon（部分黑箱測試的前置）
         # tests/contract_blackbox/test_p7_latency_noise.py 等要用 target/debug 的 Rust 執行檔。整套序列跑時是由更早的測試順便建好；
         # 分批後不能依賴別批的副作用，每批都先建。工具鏈由 rust-toolchain.toml 釘版。
-        run: cargo build --locked -p sw-daemon -p sw-cli
+        run: |-
+          cargo build --locked -p sw-daemon
+          cargo build --locked -p sw-cli
       - name: 執行測試套件的一批（預設安裝，無 re2 → fail-closed 拒絕 ReDoS 類）
         # 覆蓋 #91 預設安裝路徑（無 google-re2）：matcher 走標準 re、schema 對指數＋多項式
         # fail-closed 拒絕；re2 專屬測試以 importorskip 自動跳過，由 pytest-re2 job 執行。本 job 從頭到尾不安裝 google-re2。
@@ -801,7 +803,9 @@ jobs:
         run: python3 -m pip install --disable-pip-version-check google-re2
       - name: 建置 Rust CLI／daemon（部分黑箱測試的前置）
         # 理由見 pytest-shard。
-        run: cargo build --locked -p sw-daemon -p sw-cli
+        run: |-
+          cargo build --locked -p sw-daemon
+          cargo build --locked -p sw-cli
       - name: 執行 re2 相關測試（含 re2 線性引擎）
         # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
         # 仍收集整套 tests/（安裝 re2 後收集不得出錯），由外掛選出相關檔案。

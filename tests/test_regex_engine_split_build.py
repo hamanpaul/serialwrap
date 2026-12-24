@@ -53,7 +53,8 @@ def _code_lines(path: Path) -> list[tuple[int, str]]:
 def _combined(line: str) -> bool:
     if not BUILD_CONTEXT.search(line):
         return False
-    both = "sw-daemon" in line and "sw-cli" in line
+    selected = re.sub(r"--exclude[ =]\S+", "", line)  # `--workspace --exclude sw-daemon --exclude sw-cli` 並沒有選到那兩支
+    both = "sw-daemon" in selected and "sw-cli" in selected
     workspace = "--workspace" in line and not ("--exclude sw-daemon" in line and "--exclude sw-cli" in line)
     return both or workspace
 
@@ -105,6 +106,10 @@ def test_bundle_scripts_check_the_regex_engine_before_assembling():
     # 檢查的是實際放進安裝包的（剝除後）檔案，以及剝除前的 cargo 原檔。
     assert re.search(r'check_regex_engine\.py"?\s+\\?\s*--binary "\$BIN_SRC" --binary "\$DAEMON_SRC"', shell)
     assert len(calls) >= 2
-    powershell = (ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8")
-    assert "check_regex_engine.py" in powershell
-    assert powershell.index("check_regex_engine.py") < powershell.index("mkbundle_windows.py")
+    powershell = (ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
+    check = powershell.index("(Join-Path $ScriptRoot 'check_regex_engine.py')")
+    # 剝除後的檔案才複製進 bundle；核對必須在複製與組裝（manifest）之前，預編路徑也一樣。
+    assert check < powershell.index("Copy-Item -LiteralPath (Join-Path $SymbolStage $name) -Destination (Join-Path $VBin $name)")
+    assert check < powershell.index("'manifest', '--version-dir'")
+    assert "Join-Path $SymbolStage 'serialwrap.exe'" in powershell[check:check + 400]
+    assert "Join-Path $SymbolStage 'serialwrapd.exe'" in powershell[check:check + 400]

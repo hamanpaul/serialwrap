@@ -228,7 +228,7 @@ def test_bundle_scripts_check_before_touching_the_output():
     """清單不符時要在清空輸出目錄之前停止，並把核對過的同一份檔案放進版本根。"""
     linux = (ROOT / "scripts/rust/mkbundle.sh").read_text(encoding="utf-8")
     check = linux.index('third_party_licenses.py" check --platform "$LICENSE_PLATFORM"')
-    assert linux.index('cargo "${BUILD_ARGS[@]}"') < check < linux.index('find "$OUT" -mindepth 1')
+    assert linux.index('cargo "${CLI_BUILD_ARGS[@]}"') < check < linux.index('find "$OUT" -mindepth 1')
     assert 'cp "$REPO_ROOT/packaging/third-party/THIRD-PARTY-LICENSES-$LICENSE_PLATFORM.txt" ' \
            '"$VERSION_DIR/THIRD-PARTY-LICENSES.txt"' in linux
 

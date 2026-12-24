@@ -270,26 +270,23 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
-BUILD_ARGS=(build -p sw-cli -p sw-daemon)
+# v053 R3：daemon（lazy DFA＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
+# 合併建置會讓 CLI 跟著帶上 lazy DFA。建完後以 check_regex_engine.py 核對兩支執行檔的引擎標記。
 DAEMON_BUILD_ARGS=(build -p sw-daemon)
 CLI_BUILD_ARGS=(build -p sw-cli)
 # 更新 race barrier 與安裝故障注入僅編入 `--dev` bundle；正式候選不帶測試 feature。
 if [[ "$DEV" -eq 1 ]]; then
-  BUILD_ARGS+=(--features test-fakes)
   DAEMON_BUILD_ARGS+=(--features test-fakes)
   CLI_BUILD_ARGS+=(--features test-fakes)
 fi
 if [[ -n "$COM0COM_ZIP" ]]; then
-  BUILD_ARGS+=(-p sw-com0com-helper)
   CLI_BUILD_ARGS+=(-p sw-com0com-helper)
 fi
 if [[ "$PROFILE" == release ]]; then
-  BUILD_ARGS+=(--release)
   DAEMON_BUILD_ARGS+=(--release)
   CLI_BUILD_ARGS+=(--release)
 fi
 if [[ "$TARGET" != "$HOST_TRIPLE" ]]; then
-  BUILD_ARGS+=(--target "$TARGET")
   DAEMON_BUILD_ARGS+=(--target "$TARGET")
   CLI_BUILD_ARGS+=(--target "$TARGET")
 fi
@@ -378,11 +375,11 @@ if [[ -n "$EARLY_FP" ]]; then
   printf 'SWFP1:%s' "$EARLY_FP" > "$STAMP_FILE"
   stamp_active=1
 fi
-if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
-  (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${CLI_BUILD_ARGS[@]}" --quiet)
-else
-  (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${BUILD_ARGS[@]}" --quiet)
+if [[ "$STAGE" == 1 ]]; then
+  # Stage 2／3 的 daemon 已在計算指紋前建好；Stage 1 在這裡建，仍與 CLI 分開呼叫。
+  (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${DAEMON_BUILD_ARGS[@]}" --quiet)
 fi
+(cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${CLI_BUILD_ARGS[@]}" --quiet)
 restore_code_fingerprint_stamp
 require_clean_release_source
 
@@ -406,6 +403,8 @@ case "$TARGET" in
   *) LICENSE_PLATFORM=linux ;;
 esac
 python3 -I -B "$REPO_ROOT/scripts/rust/third_party_licenses.py" check --platform "$LICENSE_PLATFORM"
+# regex 引擎核對（v053 R2／R3）：cargo 原檔先核對；daemon 必須是 lazy DFA＋PikeVM、CLI 只能是 PikeVM，不符就中止（此時還沒動到 --out）。
+python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
 if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   # 測試鉤子檢查先掃剝除前的 cargo 原檔（含符號表與除錯字串，與剝除前同強度），剝除後再掃實際放進 bundle 的檔案。
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
@@ -419,6 +418,8 @@ if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   DAEMON_SRC="$SYMBOL_STAGE/$DAEMON_NAME"
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
     --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+  # 引擎標記與引擎程式碼在剝除符號後仍須成立：核對的是實際放進安裝包的檔案。
+  python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
 fi
 if [[ -n "$EARLY_FP" ]]; then
   # 複製到沒有 manifest 的目錄再問 --version，確認指紋在執行檔裡，而不是靠旁邊的 manifest。

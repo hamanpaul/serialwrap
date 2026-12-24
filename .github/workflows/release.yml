@@ -275,7 +275,9 @@ jobs:
 
       - name: Build Rust CLI and daemon (prerequisite of some black-box tests)
         # 理由見 tests.yml 的 pytest-shard。
-        run: cargo build --locked -p sw-daemon -p sw-cli
+        run: |-
+          cargo build --locked -p sw-daemon
+          cargo build --locked -p sw-cli
 
       - name: Run one shard of the test suite (default install, no re2 -> fail-closed)
         run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
@@ -353,7 +355,9 @@ jobs:
 
       - name: Build Rust CLI and daemon (prerequisite of some black-box tests)
         # 理由見 tests.yml 的 pytest-shard。
-        run: cargo build --locked -p sw-daemon -p sw-cli
+        run: |-
+          cargo build --locked -p sw-daemon
+          cargo build --locked -p sw-cli
 
       - name: Run re2-related tests (re2 linear engine)
         # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
@@ -533,7 +537,12 @@ jobs:
 
       - name: Build Rust workspace (release)
         id: cargo-build
-        run: cargo build --release --workspace --locked
+        # v053 R3：daemon（lazy DFA＋PikeVM）與 CLI（只留 PikeVM）各自建置；cargo 會合併同一次建置的 feature，
+        # `--workspace` 一次建會讓 CLI 跟著帶上 lazy DFA。其餘成員另建一次，維持整個 workspace 都能以 release 編譯。
+        run: |
+          cargo build --release --locked -p sw-daemon
+          cargo build --release --locked -p sw-cli
+          cargo build --release --locked --workspace --exclude sw-daemon --exclude sw-cli
 
       - name: Build release bundle
         id: mkbundle
