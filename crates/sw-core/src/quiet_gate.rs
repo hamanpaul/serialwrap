@@ -252,6 +252,31 @@ pub fn matches_any_bootloader_regex(rx_tail: &str, patterns: &[SharedRegex]) -> 
         .map(|pattern| pattern.pattern().to_string())
 }
 
+/// issue 326（BC-37）：「bootloader 尾行」的唯一判斷，登入狀態機各步、動態偵測、自動重探、READY 再確認、recover
+/// 與 self-test 的分類共用。`rx_tail` 為原始 RX 尾段（本函式先 `clean_text`）；`patterns` 為 profile 的
+/// `bootloader_prompts`，未設定時為 `UBOOT_FALLBACK_PROMPTS`（呼叫端以 `TemplatePatterns::bootloader_or_fallback` 取得）。
+///
+/// 目前視窗最後一個非空行命中任一樣式即回傳該樣式。視窗以還沒換行的半行結尾、且該行沒有結尾空白時（例如 `=>` 已到、
+/// 尾端空白還沒到），另以補上一個空白的行比對：寬鬆的 prompt_regex 也接受 `=>`，不補這一格時半行會被當成 shell prompt。
+/// 沒有 bootloader 輸出的視窗只多一次 `clean_text` 與逐一比對，結果不變。
+pub fn bootloader_tail(rx_tail: &str, patterns: &[SharedRegex]) -> Option<String> {
+    if rx_tail.is_empty() || patterns.is_empty() {
+        return None;
+    }
+    let tail = sw_proto::pycompat::clean_text(rx_tail);
+    if let Some(matched) = matches_any_bootloader_regex(&tail, patterns) {
+        return Some(matched);
+    }
+    let last = *splitlines(&tail).last()?;
+    let half_line = !py_strip(last).is_empty()
+        && tail.ends_with(last)
+        && !last.ends_with(|c: char| c.is_whitespace());
+    if !half_line {
+        return None;
+    }
+    matches_any_bootloader_regex(&format!("{last} "), patterns)
+}
+
 /// 文字是否含開機 banner（大小寫敏感 substring；跨 chunk 以呼叫端的 tail 組合後判定）。
 pub fn detect_boot_banner(text: &str) -> bool {
     !text.is_empty() && BOOT_BANNER_PATTERNS.iter().any(|p| text.contains(p))

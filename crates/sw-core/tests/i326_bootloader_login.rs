@@ -510,3 +510,20 @@ fn i326_u8_passthrough_plan_unchanged() {
         assert_eq!(err, None, "{name}");
     }
 }
+
+/// U8：passthrough 的 profile 直接跑登入狀態機（golden `login_fsm_scenarios:050` 的入口）時，prompt 本身就是 bootloader
+/// prompt 的 `uboot-template` 照舊：`=> ` 命中後送 ready probe，`echo` 印出 nonce 即 READY，不改成 BOOTLOADER_STUCK。
+#[test]
+fn i326_u8_passthrough_profile_login_fsm_unchanged() {
+    let mut sp = session_profile_for("uboot-template");
+    sp.template.timeout_s = TIMEOUT_S;
+    let rig = LoginRig::new()
+        .on_eq("", "\r\n=> ")
+        .on_prefix(
+            "echo __READY__",
+            "echo __READY__{nonce}\r\n__READY__{nonce}\r\n=> ",
+        )
+        .build();
+    assert_eq!(probe(&rig, &sp), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), ["\n", READY_TX]);
+}

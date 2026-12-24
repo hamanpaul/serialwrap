@@ -288,6 +288,12 @@ serialwrap device attach --selector COM0
 - 連線失敗時加 `-v`：錯誤行之後多一行 `serialwrap: 連線失敗 endpoint=127.0.0.1:<port> ...`，
   顯示實際連的 endpoint、來源與 errno。
 
+### 板子停在 bootloader（BC-37，issue 326）
+
+- Rust 0.5.3 起，RX 視窗最後一個非空行符合該 profile 的 `bootloader_prompts`（未設定時用內建 `^=> $`、`^U-Boot> $`、`^CFE> $`）時，attach、`session recover`、自動重探與 READY 再確認都不會判 READY：session 停在 `ATTACHED`、`last_error=BOOTLOADER_STUCK`（`last_error_detail=matched_prompt=<pattern>`），不再送帳號、`post_login_cmd` 或 ready probe，也不自動送空行（U-Boot 的空 Enter 會重複上一個命令）。
+- 脫困：`serialwrap session self-test --selector COM0` 會回 `classification: "BOOTLOADER"`；以 `serialwrap session interactive-open --selector COM0 --allow-attached` 打 `boot`。收到開機 banner 或正常的 prompt／login 提示後，daemon 會改回 `PROMPT_UNAVAILABLE` 自動重新確認。
+- shell 輸出中間出現 `=> `、尾行是正常 prompt 時照舊 READY；passthrough（含 `others-template`）不變。自訂 `bootloader_prompts` 不要涵蓋 shell prompt。
+
 ### 怎麼判斷板子沒反應（BC-43）
 
 - 看 `session list` 的 `last_rx_age_s`（距最後一次收到 UART 資料的秒數），**不要看 `idle_for_ms`**：
@@ -417,7 +423,7 @@ serialwrap device attach --selector COM0
 |---|---|---|---|---|
 | `ATTACH_FAILED:*` | 非終態 | 僅 DETACHED 自動重探 | Python 0.4.x 基線中，attach 過程的例外會使 session 回到 DETACHED，實際值為 ATTACH_FAILED:<例外類別名>。Rust 0.5.1 僅在裝置仍於清單、狀態為 DETACHED 且值精確等於 ATTACH_FAILED:FileNotFoundError 時自動重試；其他 ATTACH_FAILED 變體不因本項取得重試資格 | Rust 0.5.1 對仍在清單且 last_error 精確為 ATTACH_FAILED:FileNotFoundError 的 DETACHED session，沿既有 reprobe 預算最多自動重試 10 次；耗盡後或其他錯誤時，以 session attach 或 session recover 人工介入。Python 0.4.x 不具此自動重試 |
 | `BCM_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | platform 為 bcm 時等待 BCM CLI 提示（>）逾時 | 檢查 profile 的 prompt_regex 與 timeout_s（bcm 建議 15 秒以上）後以 session attach 重試；裝置未回應時先排除線材與 USB 問題 |
-| `BOOTLOADER_STUCK` | 終態 | 不自動重探 | ATTACHED 狀態下自動重探命中 U-Boot 或 bootloader 提示且重探已耗盡；session 停在 ATTACHED，不再自動重探 | 以 session self-test 取得 classification BOOTLOADER 與 recommended_action recover_interactive，依其指示以 interactive-open --allow-attached 脫困後，再以 session attach 重新進入流程 |
+| `BOOTLOADER_STUCK` | 非終態 | 不自動重探 | 板子停在 bootloader。Python 0.4.x：ATTACHED 狀態下自動重探命中 U-Boot 或 bootloader 提示且重探已耗盡；session 停在 ATTACHED，不再自動重探。Rust 0.5.3 起（BC-37）：目前視窗最後一個非空行符合 profile 的 bootloader_prompts（未設定時用 UBOOT_FALLBACK_PROMPTS）即為 bootloader 尾行，首次 attach、session recover、自動重探、READY 再確認與 reboot 恢復的登入流程不採用此時的 prompt 命中，立即收斂為 ATTACHED 並設此值、不再自動重探；動態偵測看到 bootloader 尾行時不選 template，fallback 的 passthrough session 也設此值 | 以 session self-test 取得 classification BOOTLOADER 與 recommended_action recover_interactive，依其指示以 interactive-open --allow-attached 脫困後，再以 session attach 重新進入流程；Rust 0.5.3 起，之後收到開機 banner，或最後一個非空行變成正常的 prompt、login 或 boot_done 樣式時，daemon 改回 PROMPT_UNAVAILABLE 並自動重新確認 |
 | `BRIDGE_DOWN:*` | 非終態 | 不自動重探 | UART 讀取或 select 失敗，bridge 已斷，session 轉為 DETACHED；實際值為 BRIDGE_DOWN:<reason> | 以 session list 確認裝置在線後執行 session attach 或 session recover；裝置不在線時先排除線材或 USB 問題 |
 | `CLEARED` | 非終態 | 不自動重探 | operator 執行 session clear 後，session 解除綁定並以此值記錄 | 裝置在線時會立即清除；否則以 session attach 或 device attach 重新附掛後再操作 |
 | `CONSOLE_UNLOCK_BOOTLOADER` | 終態 | 不自動重探 | console_unlock 步驟遇到 CFE 或 bootloader 提示，不送 secret 並停止後續 TX；空行 probe 之前判定者為零 TX，之後判定者該處之前已送出一次空行 probe | 以 interactive-open --allow-attached 手動進入 bootloader 處理，完成後以 session attach 重試 |

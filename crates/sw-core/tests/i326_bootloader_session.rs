@@ -337,7 +337,7 @@ fn i326_u4_dynamic_detect_at_bootloader() {
     );
     assert_eq!(s(&d, "last_error").as_deref(), Some(STUCK), "{d:?}");
     assert!(
-        !m.state_text().contains("profile_detected"),
+        m.state_text().contains("\"profile_detected\":{}"),
         "不得寫 sticky：{}",
         m.state_text()
     );

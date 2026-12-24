@@ -773,8 +773,11 @@ fn i361_ready_anchor_requires_exact_nonce_output_line() {
 
 #[test]
 fn i361_ready_anchor_rejects_bootloader_prompt() {
+    // READY 步的 nonce 之後是 `=> ` 接 log：錨點不得把 bootloader prompt 當成 shell prompt。issue 326（BC-37 U2）之後
+    // probe 看到 `=> ` 即收斂、到不了 READY 步，故 probe 改回正常 shell prompt；斷言不變。
     let rig = LoginRig::new()
-        .on_eq("", "\r\n=> ")
+        .on_eq("", "\r\n# ")
+        .on_eq("sh", "sh\r\n# ")
         .on_prefix("echo __READY__", &ready_rx(&format!("=> {LOG}\r\n")))
         .build();
     assert_eq!(probe(&rig, &brcm()), not_ready("READY_PROMPT_TIMEOUT"));
