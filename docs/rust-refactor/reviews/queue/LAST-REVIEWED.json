@@ -110,7 +110,7 @@
   "feature/v053-bench-harness": "3cde3af",
   "feature/v053-slim-bundle": "f8300ed",
   "feature/ci-blackbox-coverage": "6a82992",
-  "feature/171-daemon-log": "1effd71",
+  "feature/171-daemon-log": "a9924c5",
   "fix/384-rebound-convergence": "05de19d",
   "feature/v053-coverage": "aea3eef",
   "feature/v053-exact-names": "8831a2d",
