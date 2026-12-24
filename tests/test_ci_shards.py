@@ -472,6 +472,17 @@ def test_verify_can_forbid_runtime_skips(tmp_path):
 
 
 @pytest.mark.memory_only
+@pytest.mark.parametrize("outcome", ["xfailed", "xpassed"])
+def test_verify_can_forbid_expected_failures(tmp_path, outcome):
+    """標成 xfail（含 `run=False` 根本不執行）同樣是不算數的測試：黑箱匯總只接受 passed。其他環境照舊接受。"""
+    docs = _shard_docs()
+    docs[1]["results"][0]["outcome"] = outcome
+    assert _problems(tmp_path / "allowed", docs) == []
+    problems = _problems(tmp_path / "forbidden", docs, forbid_skips=True)
+    assert len(problems) == 1 and docs[1]["results"][0]["nodeid"] in problems[0] and outcome in problems[0]
+
+
+@pytest.mark.memory_only
 def test_verify_rejects_junit_missing_or_different(tmp_path):
     """junit 由 pytest 本身寫出，與外掛記錄的執行結果互為獨立來源，兩者必須逐支相同。"""
     docs = _shard_docs()
