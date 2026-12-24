@@ -21,6 +21,7 @@ import json
 import re
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -1972,3 +1973,98 @@ def test_k1_generic_field_types_are_still_excluded_whole(tmp_path):
     for needle in ("m: HashMap", "f: Option", "g: Wrapper", "last: Phantom"):
         assert scan.exclusion(rel, _ln(text, needle)), needle
     assert scan.exclusion(rel, _ln(text, "after: u32,")) is None
+
+
+# --------------------------------------------------------------------------------------
+# K6：測試行程的暫存目錄每次專屬，不掃整個系統暫存目錄
+# --------------------------------------------------------------------------------------
+def _fake_system_tmp(tmp_path: Path, monkeypatch) -> Path:
+    system_tmp = tmp_path / "system-tmp"
+    system_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_tmp))
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.delenv(name, raising=False)
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
+    return system_tmp
+
+
+def _spy_collect(monkeypatch, runner, real_collect) -> dict:
+    seen: dict = {}
+
+    def spy(pool, stray_roots=None):
+        report = real_collect(pool, stray_roots)
+        seen.update(roots=[Path(r) for r in stray_roots or []], stray=list(report.stray))
+        return report
+
+    monkeypatch.setattr(runner, "collect_profraw", spy)
+    return seen
+
+
+def _run_cli_in(tmp_path: Path, platform: str, *extra: str) -> dict:
+    out = tmp_path / "out"
+    _sub("cli").main(["run", "--root", str(tmp_path), "--out", str(out), "--platform", platform, "--crate", C1, *extra])
+    return json.loads((out / "meta.json").read_text(encoding="utf-8"))
+
+
+def test_k6_run_does_not_sweep_leftover_counters_from_the_system_temp_dir(tmp_path, monkeypatch, capsys):
+    """別的行程（例如 pytest 的殘留）在系統暫存目錄留下的計數檔不得併入本次量測。"""
+    system_tmp = _fake_system_tmp(tmp_path, monkeypatch)
+    leftover = system_tmp / "pytest-of-someone" / "default_123_0.profraw"
+    leftover.parent.mkdir()
+    leftover.write_bytes(b"junk")
+    runner = _sub("runner")
+    real_collect = runner.collect_profraw
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    seen = _spy_collect(monkeypatch, runner, real_collect)
+    meta = _run_cli_in(tmp_path, "windows")
+    assert seen["stray"] == [], capsys.readouterr().out
+    assert meta["profraw"]["stray"] == 0
+
+
+@pytest.mark.parametrize("platform,extra", [("windows", []), ("linux", []), ("linux", ["--no-isolate"])])
+def test_k6_run_gives_test_processes_a_private_temp_dir_and_scans_only_it(tmp_path, monkeypatch, capsys, platform, extra):
+    system_tmp = _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    real_collect = runner.collect_profraw
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    seen = _spy_collect(monkeypatch, runner, real_collect)
+    binary = runner.TestBinary(crate=C1, name="t", path=tmp_path / "t")
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=[binary]))
+    given: list[str] = []
+
+    def fake_binary(b, env, log_dir, *, timeout, ignored, threads):
+        given.extend(env[name] for name in ("TMPDIR", "TEMP", "TMP"))
+        # 子行程清空環境時計數檔落在它的 cwd；cwd 在 TMPDIR 底下的要收得到
+        (Path(env["TMPDIR"]) / "default_7_0.profraw").write_bytes(b"data")
+        log = log_dir / "t.log"
+        log.write_text("", encoding="utf-8")
+        return runner.BinaryResult(b.name, 0, 0.0, 1, 0, log, "tests", b.crate)
+
+    monkeypatch.setattr(runner, "run_binary", fake_binary)
+    meta = _run_cli_in(tmp_path, platform, *extra)
+    assert meta["run_ok"] is True, capsys.readouterr().out
+    private = Path(given[0])
+    assert set(given) == {str(private)}
+    assert private.parent == system_tmp and private != system_tmp
+    assert seen["roots"] == [tmp_path / "crates", private]
+    assert [p.name for p in seen["stray"]] == ["default_7_0.profraw"]
+    assert not private.exists(), "合併讀完後清掉專屬暫存目錄"
+
+
+def test_k6_run_removes_its_private_temp_dir_when_a_step_raises(tmp_path, monkeypatch, capsys):
+    system_tmp = _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    binary = runner.TestBinary(crate=C1, name="t", path=tmp_path / "t")
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=[binary]))
+    made: list[Path] = []
+
+    def boom(b, env, log_dir, *, timeout, ignored, threads):
+        made.append(Path(env["TMPDIR"]))
+        raise RuntimeError("測試行程啟動失敗")
+
+    monkeypatch.setattr(runner, "run_binary", boom)
+    with pytest.raises(RuntimeError):
+        _run_cli_in(tmp_path, "windows")
+    assert made and made[0].parent == system_tmp
+    assert not made[0].exists()

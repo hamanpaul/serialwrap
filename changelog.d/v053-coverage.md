@@ -11,3 +11,4 @@ scope: tests
 - **CI**：`coverage-linux`、`coverage-windows`（`x86_64-pc-windows-msvc`，尚待 CI 實跑驗證）、`coverage-merge`。
 - **審查修正**：`gate --allow-missing` 只把「目錄存在但沒有 `meta.json`」與「完好的 manifest 寫著 `run_ok` 為假」降為未量；宣稱成功卻自我矛盾或型別損壞的 manifest、不存在的輸入路徑、同平台重複輸入與多餘的無 manifest 目錄一律證據不足，不再以 0 退出或拋出 `TypeError`。
 - **審查修正**：測試掛鉤的區塊陳述式連同緊接的 `;` 扣除；區塊型陳述式後面的一元前綴運算子、以及大寫識別字後的比較 `<`，不再讓後面的產品行被誤扣。
+- **審查修正**：`run` 為每次執行建立專屬暫存目錄給測試行程並只掃它與 `crates/`，不再掃整個系統暫存目錄（避免撿到別的行程殘留的假計數檔使合併失敗）。

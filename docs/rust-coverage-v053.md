@@ -16,7 +16,7 @@
 
 ### 計數檔遺失時結果偏高還是偏低
 
-偏低（行被判未覆蓋）。這個方向對門檻是「失敗安全」，但數字不真實，所以做了偵測：連續模式讓被殺的行程不再遺失計數；合併失敗即量測失敗；空檔、`default_*.profraw`（子行程環境被清空時落在 cwd）都列進 `meta.json` 的 `problems`；`selfcheck` 在每次 `run` 開頭驗證計數保留，不通過即量測失敗。仍可能遺失、且沒有逐子行程偵測的情形：子行程在 `LLVM_PROFILE_FILE` 初始化之前就被殺。
+偏低（行被判未覆蓋）。這個方向對門檻是「失敗安全」，但數字不真實，所以做了偵測：連續模式讓被殺的行程不再遺失計數；合併失敗即量測失敗；空檔、`default_*.profraw`（子行程環境被清空時落在 cwd）都列進 `meta.json` 的 `problems`；`selfcheck` 在每次 `run` 開頭驗證計數保留，不通過即量測失敗。仍可能遺失、且沒有逐子行程偵測的情形：子行程在 `LLVM_PROFILE_FILE` 初始化之前就被殺；子行程環境被清空且 cwd 在 `crates/` 與專屬暫存目錄之外（例如寫死 `/tmp`）。
 
 ## 本機怎麼跑（Linux）
 
@@ -31,6 +31,7 @@ python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-
 
 - 輸出目錄必須不存在或為空：`lcov.info`、`meta.json`、`run.tsv`（每個 binary 的結果）、`logs/`、`profraw/`、`merged.profdata`。
 - `--skip-selfcheck` 只供開發時迭代：結果的 `run_ok` 為假，`judge`／`gate` 拒收。
+- `run` 每次建立一個專屬暫存目錄作為測試行程的 `TMPDIR`／`TEMP`／`TMP`，結束即刪除；收尾只掃它與 `crates/` 找落單的 `default_*.profraw`，不掃整個系統暫存目錄。
 - `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（呼叫一律記錄；除 `systemctl … show` 回應「單元未啟動」〔`MainPID=0`、`ActiveEnterTimestamp=` 為空，供 `handoff_stop` 前後比對〕外一律失敗），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
 - 一次只執行一個測試 binary。耗資源的建置與測試請自行包在工作站的資源佇列命令之下，例如 `heavy-slot <名稱> nice -n 10 python3 -m scripts.rust.coverage_v053 run …`。
 - 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（缺 Windows 時 `judge` 回「證據不足」，數字標註為僅供參考）。

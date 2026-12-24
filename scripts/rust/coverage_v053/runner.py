@@ -5,7 +5,8 @@
   的計數也留在檔案內；沒有它，子行程計數遺失會讓覆蓋率偏低（行被判未覆蓋，棘輪方向上是「失敗安全」，但數字不真實）。
   Linux 與 Windows 都開（windows-msvc 是否可行由 CI 的自檢回答）。`selfcheck` 以真的 abort 的子行程驗證這件事。
 - `LLVM_PROFILE_FILE` 由環境變數繼承給所有子行程（黑箱啟動的 daemon／CLI）；測試若清空子行程環境，計數檔會落在 cwd 的
-  `default_*.profraw`，收尾時掃描並併入、同時回報。
+  `default_*.profraw`，收尾時掃描並併入、同時回報。掃描範圍只有 `crates/` 與本次執行專屬的暫存目錄（測試行程的
+  `TMPDIR`／`TEMP`／`TMP`），不掃整個系統暫存目錄，以免撿到別的行程留下的檔案。
 - 合併用 `--failure-mode=any`：任何壞檔即失敗，不默默丟掉；空檔視為問題。
 - 任何平台的自檢失敗（或未執行）、匯出的 lcov 損壞，都讓 `run_ok` 為假、退出碼非 0。匯出時記下 coverage map 清單
   （檔案 → DA 行數）供判定端核對 lcov 在匯出之後沒有被截掉。
@@ -386,7 +387,16 @@ def _sources(root: Path, crates: tuple[str, ...]) -> dict[str, str]:
     return out
 
 
-def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
+def cmd_run(args) -> int:
+    # 名稱刻意短：測試會在 TMPDIR 底下建 Unix socket，路徑長度有上限（約 108 bytes）
+    private_tmp = Path(tempfile.mkdtemp(prefix="swcov-"))
+    try:
+        return _run(args, private_tmp)
+    finally:
+        shutil.rmtree(private_tmp, ignore_errors=True)
+
+
+def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
     root = Path(args.root).resolve()
     out = Path(args.out).resolve()
     platform = args.platform
@@ -451,6 +461,7 @@ def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
     base_env = dict(os.environ)
     run_env = base_env if (args.no_isolate or platform == "windows") else isolated_env(base_env, out / "iso")
     run_env.update(profile_env(pool, platform))
+    run_env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(private_tmp)))
     prefixes = args.ignored_prefix if args.ignored_prefix is not None else (["cap_posix_pty__"] if platform == "linux" else [])
     prefixes = [x for x in prefixes if x]
     results: list[BinaryResult] = []
@@ -477,7 +488,7 @@ def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
         for r in results:
             f.write(f"{r.crate}\t{r.name}\t{r.phase}\t{r.returncode}\t{r.seconds:.1f}\t{r.passed}\t{r.failed}\t{r.log.name}\n")
     # ---- 計數檔 ----
-    rep = collect_profraw(pool, [root / "crates", Path(tempfile.gettempdir())])
+    rep = collect_profraw(pool, [root / "crates", private_tmp])
     meta["problems"].extend(rep.problems)
     meta["profraw"] = {"good": len(rep.good), "empty": len(rep.empty), "stray": len(rep.stray)}
     print(f"計數檔：{len(rep.good)} 個可用、{len(rep.empty)} 個空檔、{len(rep.stray)} 個未歸位", flush=True)
