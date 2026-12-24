@@ -176,7 +176,7 @@ sequenceDiagram
 
 **收斂規則（Rust 0.5.3，BC-45；rulings v053「收斂規則」Q1～Q7）**：每個在途工作（開埠、停止排空、退休 bridge 與保管紀錄的關閉、落盤、manager 的 attach 作業）結束時都經同一個結算處理；設計、在途標記總表、可合併的標記與驗證範圍見 [`docs/session-convergence.md`](session-convergence.md)。結論：
 
-- session 不會停在沒有在途工作的 `ATTACHING`／`RECOVERING`。規則允許的停留與待裁決項目（bind 等在途工作而逾時、關閉未確認）見設計文件第 8 節。
+- session 不會停在沒有在途工作的 `ATTACHING`／`RECOVERING`。bind 等在途工作而逾時者照舊回 `SESSION_RECOVERING`＋`drain_stalled`，在途工作結算後再過 3 秒寬限離開 `RECOVERING`（裝置在線則以原本的綁定接回，原本 `RELEASED` 者回到 `RELEASED`）。規則允許的停留（關閉未確認）與待裁決項目見設計文件第 8 節。
 - 每個已受理的 RPC 恰好回覆一次。停止接手在途開埠時，等待中的 attach 回 `SESSION_RECOVERING`；停止已逾時或關閉未確認時，release、clear、bind 的等待者立即回覆（release 回 `DRAIN_STALLED`，clear 與 bind 回 `SESSION_RECOVERING`＋`drain_stalled`；daemon 停止序的 shutdown 不是用戶端 RPC，關閉未確認時照舊不回覆、以期限判為未排空）；改指的停止待決時 clear 回 `SESSION_RECOVERING`。
 - 裝置消失又出現（包括 `READY`／`ATTACHED` 一般拔除的排空期間插回）或 clear 之後，等在途工作都結算，以最新路徑重開恰好一次；改指後不自動開新路徑（issue 384），優先於前一條。
 - 同一塊板同一時間最多一個 handle；移除保管紀錄或 attach 作業前比對 token。

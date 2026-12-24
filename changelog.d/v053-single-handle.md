@@ -14,6 +14,9 @@ scope: session
   - 等待中的 `device.attach`／`session.attach` 被 clear、shutdown、`recover --force` 接手時回 `SESSION_RECOVERING`，不再等不到回覆。
   - 停止已逾時或關閉未確認時，release、clear、bind 的等待者立即回覆，不再等到 RPC 逾時（daemon 停止序的 shutdown 照舊以期限判定未排空）。
   - clear、`recover --force`、`session.attach` 撞上排空中的舊 handle 或收尾中的作業時，結算後接回，不再停在 0 handle 的 `ATTACHING`。
+  - bind 等在途工作逾時之後，在途工作結算再過 3 秒寬限即離開 `RECOVERING`：裝置在線則以原本的綁定接回，原本 `RELEASED` 者回到 `RELEASED`（0.5.2 與 Python 會一直停在 `RECOVERING`）。
+  - `RELEASED` 佔位的 `device.attach` 落盤期間，這塊板改綁到既有 session 時，交接中的 handle 交給該 session，不再永久殘留、擋住之後的開埠。
+  - 改綁落盤失敗後，`session.attach` 可以接手留下的預開 handle；bind 關閉舊的預開 handle 期間到達的 release 會隨關閉完成，不再等到 `DRAIN_STALLED`。
   - 改指後不自動開新路徑的規則（issue 384）延伸到被取消開埠的結算期間與 manager 的 clear。
   - BC-34 H9：板子改歸宣告的 target 後，原動態 session 的 `last_error` 改為 `DEVICE_REMOVED`。
 - `contracts/behavior_changes.yaml` 登記 BC-45（revision 71→72）。
