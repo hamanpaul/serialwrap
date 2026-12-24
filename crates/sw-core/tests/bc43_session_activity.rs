@@ -209,6 +209,40 @@ fn manual_reprobe_result_updates_last_probe_at() {
     assert_ne!(s["last_probe_at"], first);
 }
 
+/// 手動重探得到 READY：`last_probe_at` 仍更新（不只 NotReady）。
+#[test]
+fn manual_reprobe_ready_result_updates_last_probe_at() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
+    let first = h.public()["last_probe_at"].clone();
+    h.jump_wall_us(60_000_000);
+    let (_reply, fx) = h.rpc_deferred(SessionRequest::SessionAttach);
+    let run = start_login(&fx).expect("ATTACHED 的 SessionAttach 起再探 run");
+    h.jump_wall_us(60_000_000);
+    finish_login(&mut h, run, LoginOutcome::Ready);
+    assert_eq!(h.core.state(), SessionState::Ready);
+    let s = h.public();
+    assert_eq!(s["last_probe_at"], wall_iso_of(&h));
+    assert_ne!(s["last_probe_at"], first);
+}
+
+/// 手動重探得到 Failed：仍停在 ATTACHED，但 `last_probe_at` 照樣更新。
+#[test]
+fn manual_reprobe_failed_result_updates_last_probe_at() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
+    let first = h.public()["last_probe_at"].clone();
+    h.jump_wall_us(60_000_000);
+    let (_reply, fx) = h.rpc_deferred(SessionRequest::SessionAttach);
+    let run = start_login(&fx).expect("ATTACHED 的 SessionAttach 起再探 run");
+    h.jump_wall_us(60_000_000);
+    finish_login(&mut h, run, LoginOutcome::Failed("LOGIN_FAILED".into()));
+    assert_eq!(h.core.state(), SessionState::Attached, "再探失敗仍停 ATTACHED");
+    let s = h.public();
+    assert_eq!(s["last_probe_at"], wall_iso_of(&h));
+    assert_ne!(s["last_probe_at"], first);
+}
+
 #[test]
 fn auto_reprobe_result_updates_last_probe_at() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
