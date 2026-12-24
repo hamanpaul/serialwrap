@@ -467,6 +467,20 @@ impl CoreHarness {
         }))
     }
 
+    /// 以落盤失敗結算一筆暫扣 commit（不寫入 state_store），並將結果交回 SessionCore。
+    pub fn fail_state_commit(&mut self, commit_id: u64, error: PalError) -> Vec<Effect> {
+        let position = self
+            .pending_state_commits
+            .iter()
+            .position(|(id, _)| *id == commit_id)
+            .expect("暫扣 state commit 應存在");
+        self.pending_state_commits.remove(position);
+        self.deliver(MailboxItem::Control(ControlEvent::StateCommitted {
+            commit_id,
+            result: Err(error),
+        }))
+    }
+
     /// 設定測試用 process env。
     pub fn set_env(&self, key: &str, value: &str) {
         self.env

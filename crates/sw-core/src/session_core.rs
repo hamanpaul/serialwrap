@@ -1069,6 +1069,48 @@ struct PendingBindCommit {
     response: PyDict,
 }
 
+/// 只供測試（test-fakes）：`SessionCore::convergence_probe` 的快照（docs/session-convergence.md 第 3 節的標記）。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConvergenceProbe {
+    pub state: String,
+    pub last_error: Option<String>,
+    pub bridge: bool,
+    pub open_in_flight: bool,
+    pub open_real_path: Option<String>,
+    /// （`session.attach`、OD-63 佔位）
+    pub pending_attach: Option<(bool, bool)>,
+    pub external_attach: bool,
+    pub external_offer_pending: bool,
+    pub external_claimed: bool,
+    pub custody_opening: bool,
+    pub pending_commit_attach: bool,
+    pub pending_commit: bool,
+    pub pending_open_stop: Option<String>,
+    pub stop: Option<String>,
+    pub retired_drains: usize,
+    pub retired_failed: usize,
+    pub bind_waits: usize,
+    /// （detached、replugged）
+    pub open_removal: Option<(bool, bool)>,
+    /// 欠重開的種類（`Reattach`／`Direct`）。
+    pub owed_reopen: Option<&'static str>,
+    pub reattach_pending: bool,
+    pub device_present: bool,
+    pub known_real_path: Option<String>,
+    pub rebound_absorb_attach: bool,
+    pub attach_seen_during_open_stop: bool,
+    pub open_cancel_cause_pending: bool,
+    pub shutdown_requested: bool,
+    pub shutdown_complete: bool,
+    pub drain_stalled: bool,
+    pub close_unconfirmed: bool,
+    pub login_run: bool,
+    pub not_found_retry: bool,
+    pub release_persist_pending: bool,
+    pub pending_bind: bool,
+}
+
 /// BC-40（O2、O3、O5）：開埠在途（`open_in_flight`）時裝置離線的紀錄。在途的開埠結算之前不改狀態、不另開；結算後 handle 一律
 /// 關閉，session 收斂為 DETACHED，期間已插回者等舊 handle 確認關閉後才重新 attach。
 #[derive(Clone, Copy, Debug)]
@@ -2239,6 +2281,67 @@ impl SessionCore {
 
     pub fn generations(&self) -> &Generations {
         &self.generations
+    }
+
+    /// 只供測試（test-fakes）：收斂窮舉（`tests/v053_convergence.rs`）讀取的在途標記快照，同時作為去重指紋。
+    #[cfg(feature = "test-fakes")]
+    pub fn convergence_probe(&self) -> ConvergenceProbe {
+        ConvergenceProbe {
+            state: format!("{:?}", self.state),
+            last_error: self.last_error.clone(),
+            bridge: self.generations.conn_epoch.is_some(),
+            open_in_flight: self.open_in_flight(),
+            open_real_path: self.open_real_path.clone(),
+            pending_attach: self
+                .pending_attach
+                .as_ref()
+                .map(|pending| (pending.session_attach, pending.placeholder.is_some())),
+            external_attach: self.external_attach.is_some(),
+            external_offer_pending: self.external_offer_pending,
+            external_claimed: self.external_claimed,
+            custody_opening: self.custody_opening,
+            pending_commit_attach: matches!(&self.pending_commit, Some(PendingCommit::Attach { .. })),
+            pending_commit: self.pending_commit.is_some() || self.pending_bind_commit.is_some(),
+            pending_open_stop: self
+                .pending_open_stop
+                .as_ref()
+                .map(|pending| format!("{:?}/{:?}", pending.kind, pending.post_kind)),
+            stop: self
+                .stop
+                .as_ref()
+                .map(|stop| format!("{:?}/{:?}/{}", stop.kind, stop.post_kind, stop.from_open)),
+            retired_drains: self.retired_drains.len(),
+            retired_failed: self
+                .retired_drains
+                .iter()
+                .filter(|entry| entry.receipt == RetiredReceipt::Failed)
+                .count(),
+            bind_waits: self.bind_waits.len(),
+            open_removal: self
+                .open_removal
+                .map(|removal| (removal.detached, removal.replugged)),
+            owed_reopen: if self.reattach_after_settle {
+                Some("Reattach")
+            } else if self.reopen_after_retired {
+                Some("Direct")
+            } else {
+                None
+            },
+            reattach_pending: self.reattach_pending,
+            device_present: self.device_present,
+            known_real_path: self.known_real_path.clone(),
+            rebound_absorb_attach: self.rebound_absorb_attach,
+            attach_seen_during_open_stop: self.attach_seen_during_open_stop,
+            open_cancel_cause_pending: self.open_cancel_cause_pending,
+            shutdown_requested: self.shutdown_requested,
+            shutdown_complete: self.shutdown_complete,
+            drain_stalled: self.drain_stalled,
+            close_unconfirmed: self.close_unconfirmed(),
+            login_run: self.login_run.is_some(),
+            not_found_retry: self.pending_not_found_retry.is_some(),
+            release_persist_pending: self.release_persist_pending,
+            pending_bind: self.pending_bind.is_some(),
+        }
     }
 
     /// 只供測試（test-fakes）：直接設定狀態（例如 FLASHING 碼映射）。
