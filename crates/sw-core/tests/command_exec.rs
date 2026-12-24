@@ -25376,6 +25376,8 @@ fn i309_background_capture_waits_for_queued_rx_before_finalizing() {
     });
     assert_eq!(initial["status"], PyValue::from("active"));
     let initial_last_seq = initial["last_seq"].clone();
+    // 晚到的 RX 在命令終態後 0.5 秒收到（仍在 1 秒靜默窗口內）：併入之後窗口重新從接收時間起算，1.2 秒時未到期。
+    h.clock.advance(Duration::from_millis(500));
     let watermark_before = h.rx.watermark();
     let data_before = h.actor_probe().data_items();
 
@@ -25393,9 +25395,12 @@ fn i309_background_capture_waits_for_queued_rx_before_finalizing() {
         std::thread::yield_now();
     }
 
-    // Reader 已更新 watermark 並成功送入 data lane；FakeClock 越過 quiet window，
-    // actor 恢復後會先處理到期 Tick。此交錯不得讓 Tick 封掉尚未結算的 RX。
-    h.clock.advance(Duration::from_secs(2));
+    // Reader 已更新 watermark 並成功送入 data lane；FakeClock 越過「不計晚到 RX」的 quiet window，
+    // actor 恢復後會先處理 Tick（control lane 先於 data lane）。此交錯不得讓 Tick 封掉尚未結算的 RX。
+    // 時鐘只推到 1.2 秒：靜默窗口從 RX 的接收時間起算，若推過 1.5 秒，RX 併入後的任何一個 Tick（例如 reader 結束
+    // 在途讀取時的喚醒）都會依規則收尾，下面的 active 就取決於查詢與該 Tick 的先後。
+    h.clock.advance(Duration::from_millis(700));
+    h.send_control(ControlEvent::Tick);
     pause.resume.try_send(()).expect("解除 actor dispatch 屏障");
     barrier
         .recv_timeout(Duration::from_secs(5))

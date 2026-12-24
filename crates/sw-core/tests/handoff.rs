@@ -130,7 +130,11 @@ fn release_drain_stalled_then_completes() {
     let t0 = h.clock.mono_ns();
     let pending = release_async(&h, "stall");
     h.wait_state("RECOVERING");
-    h.clock.advance(Duration::from_millis(3001));
+    {
+        // T3：TX 永久卡住，排空的收尾者等不到 writer；放行（`release_block`）之前不計入靜止。
+        let _stalled_drain = h.clock.settle_tracker().exclude("drain ");
+        h.clock.advance(Duration::from_millis(3001));
+    }
     let resp = recv(&pending, "device.release");
     let elapsed_ms = (h.clock.mono_ns() - t0) / 1_000_000;
     assert!(elapsed_ms >= 3000, "DRAIN_STALLED 不得早於 3,000 ms（實際 {elapsed_ms} ms）");

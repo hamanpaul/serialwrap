@@ -1975,7 +1975,19 @@ fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> Option<OpId> {
         probe_id: None,
     };
     loop {
-        match ack.recv_timeout(Duration::from_millis(20)) {
+        // 測試決定性（二）：以停放狀態等 actor 的 ACK（同樣 20 ms 一片），就緒後回到忙才取出。
+        #[cfg(feature = "test-fakes")]
+        let poll = {
+            let _ = sw_pal::fakes::settle::wait_ready_parked(
+                "op 等 RecoveryStart 回覆",
+                &ack,
+                Duration::from_millis(20),
+            );
+            Duration::ZERO
+        };
+        #[cfg(not(feature = "test-fakes"))]
+        let poll = Duration::from_millis(20);
+        match ack.recv_timeout(poll) {
             Ok(rescue_op) => return rescue_op,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return None,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {

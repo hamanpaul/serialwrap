@@ -724,6 +724,9 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                 let events = m.events();
                 // 在舊路徑 close receipt 通知 actor 前，記錄 manager idle 後看到的公開狀態。
                 open_resume_tx.send(()).expect("放行 pre-take 開埠 worker");
+                // 先讓 actor 收下「開埠已取消」，再放行 close receipt：兩個通知的先後決定收尾狀態（反過來時為 DETACHED），
+                // 本窗口固定驗證前者。close 端此時仍停在上面已宣告的屏障。
+                m.settle("actor 收下 pre-take 開埠取消");
                 close_resume_tx
                     .send(())
                     .expect("放行 pre-take close receipt");
