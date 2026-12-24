@@ -386,7 +386,7 @@ if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
   if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
     # 指紋取剝除後、實際放進 bundle 的 daemon：剝除必須在計算指紋之前（v053 S3）。
     # 剝除前先掃 cargo 原檔（含符號表與除錯字串），測試鉤子檢查不因剝除而變弱。
-    python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$DAEMON_SRC"
+    python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$DAEMON_SRC" >&2
     split_release_symbols "$DAEMON_SRC"
     DAEMON_SRC="$SYMBOL_STAGE/serialwrapd"
   fi
@@ -439,13 +439,13 @@ case "$TARGET" in
   *-windows-*) LICENSE_PLATFORM=windows ;;
   *) LICENSE_PLATFORM=linux ;;
 esac
-python3 -I -B "$REPO_ROOT/scripts/rust/third_party_licenses.py" check --platform "$LICENSE_PLATFORM"
+python3 -I -B "$REPO_ROOT/scripts/rust/third_party_licenses.py" check --platform "$LICENSE_PLATFORM" >&2
 # regex 引擎核對（v053 R2／R3）：cargo 原檔先核對；daemon 必須是 lazy DFA＋字面前置過濾＋PikeVM、CLI 只能是 PikeVM，不符就中止（此時還沒動到 --out）。
-python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
 if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   # 測試鉤子檢查先掃剝除前的 cargo 原檔（含符號表與除錯字串，與剝除前同強度），剝除後再掃實際放進 bundle 的檔案。
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
-    --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+    --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
   # 剝除 CLI（Stage 1 的 daemon 也在這裡剝除；Stage 2／3 的 daemon 已在計算指紋前剝除），檢查與組裝都用剝除後的檔案。
   split_release_symbols "$BIN_SRC"
   BIN_SRC="$SYMBOL_STAGE/$CLI_NAME"
@@ -454,14 +454,14 @@ if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   fi
   DAEMON_SRC="$SYMBOL_STAGE/$DAEMON_NAME"
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
-    --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+    --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
   # 引擎標記與引擎程式碼在剝除符號後仍須成立：核對的是實際放進安裝包的檔案。
-  python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+  python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
   # 連結設定核對（v053 R7／R8）：符號版本不高於 0.5.2、RELR 已啟用、panic 仍是 unwind、建置路徑沒有外洩；核對放進安裝包的（剝除後）檔案。
   # 除錯符號檔（<名稱>.debug，zlib 壓縮）也要核對：路徑只會留在那裡（DW_AT_comp_dir、行號表）。
   python3 -I -B "$REPO_ROOT/scripts/rust/check_link_profile.py" --platform linux \
     "${REMAP_FORBID[@]}" --binary "$BIN_SRC" --binary "$DAEMON_SRC" \
-    --debug-file "$SYMBOL_STAGE/$CLI_NAME.debug" --debug-file "$SYMBOL_STAGE/$DAEMON_NAME.debug"
+    --debug-file "$SYMBOL_STAGE/$CLI_NAME.debug" --debug-file "$SYMBOL_STAGE/$DAEMON_NAME.debug" >&2
 fi
 if [[ -n "$EARLY_FP" ]]; then
   # 複製到沒有 manifest 的目錄再問 --version，確認指紋在執行檔裡，而不是靠旁邊的 manifest。

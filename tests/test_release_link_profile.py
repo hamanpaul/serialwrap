@@ -240,3 +240,15 @@ def test_windows_bundle_script_remaps_source_and_target_paths_in_every_cargo_bui
     assert "target.${hostTriple}.rustflags" in ps1
     # 工作樹先於 target 目錄：兩者有包含關係時 rustc 取最後符合的那條。
     assert ps1.index("--remap-path-prefix=${SourceRoot}") < ps1.index("--remap-path-prefix=${targetRoot}")
+
+
+def test_mkbundle_checks_do_not_write_to_stdout():
+    """mkbundle.sh 成功時 stdout 只有 bundle 的絕對目錄（呼叫端直接取用）；每個核對腳本的訊息一律改到 stderr。"""
+    text = (ROOT / "scripts/rust/mkbundle.sh").read_text(encoding="utf-8").replace("\\\n", " ")
+    calls = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().startswith("python3 ") and re.search(r"/scripts/rust/(check_\w+|third_party_licenses)\.py", line)
+    ]
+    assert len(calls) >= 7, calls
+    assert [line for line in calls if not line.endswith(">&2")] == []
