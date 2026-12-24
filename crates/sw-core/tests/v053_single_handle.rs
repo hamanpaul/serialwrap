@@ -2347,20 +2347,17 @@ impl RigWorld {
             .route(&sid, SessionRequest::GetState, Duration::from_millis(300));
     }
 
-    /// 同 [`RigWorld::settle_quiet`]，但背景工作與 attach 作業都已結束、經兩次 actor 屏障仍未靜止時立刻回 `false`：之後只有
-    /// 計時器能推進，由呼叫端推進假時鐘，不耗用 RPC 的實際時間期限。
+    /// 同 [`RigWorld::settle_quiet`]，但背景工作都已結束、經兩次 actor 屏障仍未靜止時立刻回 `false`：之後只有計時器能推進，由
+    /// 呼叫端推進假時鐘，不耗用 RPC 的實際時間期限。
     fn settle_quiet_or_idle(&self) -> bool {
         let deadline = std::time::Instant::now() + EXPLORE_RPC;
         loop {
-            let idle = || {
-                self.m.mgr.background_idle_for_test()
-                    && !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
-            };
-            if idle() {
+            if self.m.mgr.background_idle_for_test() {
                 self.barrier_soft();
                 self.barrier_soft();
-                if idle() {
-                    return self.m.mgr.custody_for_test(&self.by_id).is_none()
+                if self.m.mgr.background_idle_for_test() {
+                    return !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
+                        && self.m.mgr.custody_for_test(&self.by_id).is_none()
                         && !matches!(self.state().as_str(), "ATTACHING" | "RECOVERING");
                 }
             }

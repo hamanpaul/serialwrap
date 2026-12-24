@@ -13,7 +13,7 @@
 //! - 起點：見 [`STARTS`]。fallback（manager 以 W6 再偵測回應插回與 `Reattach`）只用在會走到 W6 的起點。
 //! - 搜尋：依深度 BFS，每個節點從起點重播；以「actor 在途標記快照（`SessionCore::convergence_probe`）＋測試台待送達項目
 //!   ＋檢查器的簿記」去重。BFS 先找到的就是最短順序。
-//! - 檢查：Q3（同時 handle 數）與重複回覆每一步都查；Q1、Q2、Q4、Q5、Q6 在靜止時查：待送達項目清空、計時器推進到不再
+//! - 檢查：Q3（同時 handle 數）、重複回覆與「沒有在途工作卻仍有 bind 在等」每一步都查；Q1、Q2、Q4、Q5、Q6 在靜止時查：待送達項目清空、計時器推進到不再
 //!   產生新工作。到深度上限的節點以預設結果（開埠成功、回條成功、落盤成功、offer）推進到靜止後再查。
 //! - 違反類別：Q 編號＋終態簽章，每類只保留第一條順序。
 //!
@@ -1161,6 +1161,17 @@ impl Sim {
             )
         });
         self.step_inner(act);
+        // 設計不變式 2（Q2）：等待者一定掛在在途工作上。阻擋 bind 的在途工作都結算了還在等，就是沒有人喚醒它，只能等到逾時。
+        let p = self.probe();
+        if p.bind_waits > 0
+            && p.retired_drains == 0
+            && !p.external_attach
+            && !p.open_in_flight
+            && !p.pending_commit_attach
+            && p.pending_bind_commit.is_none()
+        {
+            self.violate("Q2:沒有在途工作卻仍有 bind 在等", format!("{act:?}"));
+        }
         if let Some((owe, clear_open, guard, before)) = saved {
             let rejected = self.waiters.get(before).is_some_and(|(waiter, _)| {
                 waiter.replies > 0
