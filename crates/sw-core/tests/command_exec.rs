@@ -4764,6 +4764,17 @@ fn bc22_daily_new_vector(row: u16) {
     macro_rules! run {
         ($regex:expr, $prompt:expr, $clear:expr, $prefix:expr, $command:expr, $response:expr, $marker:expr, $expected:expr) => {{
             let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", $regex);
+            // issue 326（BC-37）：列 125、126 把 U-Boot 的 `=> ` 當命令 prompt。沒設 bootloader_prompts 時內建清單把 `=> `
+            // 判為 bootloader 尾行，登入永遠到不了 READY；這兩列驗的是完成判定，profile 明確宣告自己的 bootloader 清單
+            // 不含 `=> `（斷言不變）。
+            let profile = if matches!(row, 125 | 126) {
+                profile.replace(
+                    "    timeout_s: 2.0\n",
+                    "    bootloader_prompts: ['^CFE> $']\n    timeout_s: 2.0\n",
+                )
+            } else {
+                profile
+            };
             bc22_daily_assert_actor_vector(
                 &profile,
                 $prompt,
