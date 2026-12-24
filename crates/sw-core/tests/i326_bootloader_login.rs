@@ -2,7 +2,8 @@
 //!
 //! 規則：rulings v053「issue 326」U1～U8。「bootloader 尾行」＝目前視窗最後一個非空行符合該 profile 的
 //! `bootloader_prompts`；沒有設定時用 `UBOOT_FALLBACK_PROMPTS`（`^=> $`、`^U-Boot> $`、`^CFE> $`）。
-//! 出貨清單：brcm＝`^CFE> $`、`^=> $`、`^BCM\d+>> $`；prpl＝`^=> $`、`^U-Boot> $`；op3 未設定（用預設清單）。
+//! 出貨清單（U7 改版 L9 起）：brcm＝`^CFE> $`、`^=> $`、`^BCM\d+>> $`、`^U-Boot> $`；prpl＝`^=> $`、`^U-Boot> $`、
+//! `^CFE> $`；op3 未設定（用預設清單）。
 //!
 //! 全部用 `LoginRig` 的虛擬時鐘，不等實際時間；`{nonce}` 由測試台換成本次 nonce（預設 `deadbeef`）。
 #![cfg(feature = "test-fakes")]
@@ -126,11 +127,11 @@ fn screen_rig(s: &Screen) -> LoginRigBuilder {
         .on_prefix("echo __READY__", s.ready)
 }
 
-/// 該 profile 的 bootloader 清單是否涵蓋這個畫面的 prompt（依出貨 `default.yaml`）。
+/// 該 profile 的 bootloader 清單是否涵蓋這個畫面的 prompt（依出貨 `default.yaml`）。U7 改版 L9：出貨的可執行命令
+/// profile 至少含內建三式（`=> `、`U-Boot> `、`CFE> `），三種出貨 profile 都涵蓋全部畫面。
 fn listed(profile: &str, prompt: &str) -> bool {
     match profile {
-        "brcm-template" => matches!(prompt, "=> " | "CFE> "),
-        "prpl-template" => matches!(prompt, "=> " | "U-Boot> "),
+        "brcm-template" | "prpl-template" => matches!(prompt, "=> " | "U-Boot> " | "CFE> "),
         // 未設定 bootloader_prompts：用預設清單。
         "op3-template" => true,
         other => panic!("未列入的 profile {other}"),
@@ -203,34 +204,72 @@ fn i326_u2_first_probe_at_bootloader_sends_nothing_more() {
     assert!(failed.is_empty(), "紅格：\n{}", failed.join("\n"));
 }
 
-/// 不在 profile 清單內的畫面：依規則（清單由 profile 決定，未設定才用預設清單）不是 bootloader 尾行，結果照舊。
-/// brcm 出貨清單沒有 `^U-Boot> $`、prpl 出貨清單沒有 `^CFE> $`（SPEC-GAP：是否補進出貨 profile 由擁有者決定）。
-/// 同一畫面在 profile 自訂清單含該 prompt 時即收斂（清單是唯一依據）。
+/// 清單由 profile 決定（未設定才用預設清單）：不在清單內的畫面不是 bootloader 尾行，結果照舊；清單含該 prompt 即收斂。
+///
+/// U7 改版 L9 定案原本的 SPEC-GAP：出貨 brcm 補 `^U-Boot> $`、prpl 補 `^CFE> $`，出貨清單下 brcm×`U-Boot> ` 與
+/// prpl×`CFE> ` 都收斂為 BOOTLOADER_STUCK（改版前 brcm×`U-Boot> ` 走完 READY 驗證、prpl×`CFE> ` 記 PROMPT_UNAVAILABLE）。
+/// 「清單是唯一依據」改以自訂清單（拿掉該項）驗證。
+///
+/// 出貨清單少了 L9 的任一項即紅（前兩格）。
 #[test]
-fn i326_screen_outside_profile_list_follows_profile() {
+fn i326_screen_list_is_only_basis() {
     let screens = screens();
     let uboot = screens.iter().find(|s| s.prompt == "U-Boot> ").unwrap();
     let cfe = screens.iter().find(|s| s.prompt == "CFE> ").unwrap();
 
-    // prpl×`CFE> `：prompt_regex 不命中，尾行不在清單 → PROMPT_UNAVAILABLE（不變）。
+    // 出貨清單（L9）：prpl×`CFE> `（prompt_regex 不命中，逾時後依尾行收斂）與 brcm×`U-Boot> ` 都只送一個空行。
+    let rig = screen_rig(cfe).build();
+    assert_eq!(probe(&rig, &prof("prpl-template")), stuck_probe());
+    assert_eq!(tx(&rig), ["\n"]);
+    let rig = screen_rig(uboot).build();
+    assert_eq!(probe(&rig, &prof("brcm-template")), stuck_probe());
+    assert_eq!(tx(&rig), ["\n"]);
+
+    // 自訂清單拿掉 `^CFE> $`：prpl×`CFE> ` 尾行不在清單 → PROMPT_UNAVAILABLE。
+    let mut sp = prof("prpl-template");
+    sp.template.bootloader_prompts.retain(|p| p != "^CFE> $");
     let rig = screen_rig(cfe).build();
     assert_eq!(
-        probe(&rig, &prof("prpl-template")),
+        probe(&rig, &sp),
         LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into())
     );
     assert_eq!(tx(&rig), ["\n"]);
 
-    // brcm×`U-Boot> `：清單內沒有這個 prompt，依規則照舊走完 READY 驗證。
-    let rig = screen_rig(uboot).build();
-    assert_eq!(probe(&rig, &prof("brcm-template")), LoginOutcome::Ready);
-    assert_eq!(tx(&rig), ["\n", "sh\n", READY_TX]);
-
-    // 清單補上 `^U-Boot> $` 之後同一畫面即收斂。
+    // 自訂清單拿掉 `^U-Boot> $`：brcm×`U-Boot> ` 依規則照舊走完 READY 驗證。
     let mut sp = prof("brcm-template");
-    sp.template.bootloader_prompts.push("^U-Boot> $".into());
+    sp.template.bootloader_prompts.retain(|p| p != "^U-Boot> $");
     let rig = screen_rig(uboot).build();
-    assert_eq!(probe(&rig, &sp), stuck_probe());
-    assert_eq!(tx(&rig), ["\n"]);
+    assert_eq!(probe(&rig, &sp), LoginOutcome::Ready);
+    assert_eq!(tx(&rig), ["\n", "sh\n", READY_TX]);
+}
+
+/// U7 改版 L9：出貨的每個可執行命令 profile（非 passthrough），實際生效的 bootloader 清單（未設定時為內建三式）至少含
+/// `^=> $`、`^U-Boot> $`、`^CFE> $`，原有項目保留。op3-template 未設清單、用內建三式。
+///
+/// 出貨 `default.yaml` 拿掉任一項即紅。
+#[test]
+fn i326_l9_shipped_command_profiles_include_builtin_three() {
+    use sw_core::template_patterns::TemplatePatterns;
+    for (name, own) in [
+        ("brcm-template", vec!["^CFE> $", "^=> $", "^BCM\\d+>> $"]),
+        ("prpl-template", vec!["^=> $", "^U-Boot> $"]),
+        ("op3-template", vec![]),
+        ("smart4R-profile", vec!["(?m)^CFE>\\s*$"]),
+    ] {
+        let sp = prof(name);
+        let patterns = TemplatePatterns::for_template(&sp.template);
+        let effective: Vec<&str> = patterns
+            .bootloader_or_fallback()
+            .iter()
+            .map(|p| p.pattern())
+            .collect();
+        for required in ["^=> $", "^U-Boot> $", "^CFE> $"].into_iter().chain(own) {
+            assert!(
+                effective.contains(&required),
+                "{name} 的生效清單缺 {required}：{effective:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -564,4 +603,119 @@ fn i326_u8_passthrough_profile_login_fsm_unchanged() {
         .build();
     assert_eq!(probe(&rig, &sp), LoginOutcome::Ready);
     assert_eq!(tx(&rig), ["\n", READY_TX]);
+}
+
+/// U7 改版 L3：鎖定期間的解除判斷（純函式）在三種出貨 profile 上的正、反例。
+///
+/// 反例＝板子仍在 bootloader（prompt 重畫、banner／倒數、命令回顯與輸出、進度、用法行、打到一半而含 `名稱@名稱` 的命令）
+/// 或只以 `#`／`$`／`>` 結尾而沒有 `名稱@名稱`（L7：這種板子由手動 recover 確認）——都不得解除。正例＝kernel 開機訊息
+/// （行首，可先有時間戳）、login／boot_done 尾行、`名稱@名稱` 的 shell prompt——都要解除。另驗一行被切成多塊時以累積的
+/// 文字判斷（呼叫端傳入的是自上一行開頭起的文字）。
+///
+/// 改壞 `bootloader_exit_evidence` 的任一分支即紅：kernel 行首錨點、(b)、(c) 的 `名稱@名稱`、命令回顯的排除（出貨 profile
+/// 下 bootloader 尾行的排除被命令回顯的排除涵蓋，單獨拿掉前者仍綠；兩者都拿掉即紅）。
+#[test]
+fn i326_l3_exit_evidence_shipped_profiles() {
+    use sw_core::quiet_gate::{bootloader_exit_evidence, BootloaderExit};
+    use sw_core::template_patterns::TemplatePatterns;
+    use BootloaderExit::*;
+
+    fn ev(profile: &str, text: &str) -> Option<BootloaderExit> {
+        let sp = prof(profile);
+        let patterns = TemplatePatterns::for_template(&sp.template);
+        bootloader_exit_evidence(text, &patterns, patterns.bootloader_or_fallback())
+    }
+
+    let not_evidence: &[(&str, &str)] = &[
+        ("brcm-template", "\r\n=> "),
+        (
+            "brcm-template",
+            "\r\nU-Boot 2024.04 (Nov 19 2026)\r\nHit any key to stop autoboot:  3 ",
+        ),
+        ("brcm-template", "Loading: #################\r\n\t #"),
+        ("brcm-template", "gpio <input|set|clear|toggle> <pin>\r\n"),
+        ("brcm-template", "=> echo root@x #"),
+        (
+            "brcm-template",
+            "printenv\r\nbootcmd=run boot; echo Starting kernel\r\n=> ",
+        ),
+        ("brcm-template", "printenv user\r\nuser=root@host\r\n=> "),
+        ("brcm-template", "\r\nCFE> "),
+        ("brcm-template", "\r\nBCM63138>> "),
+        ("brcm-template", "\r\nBusyBox v1.36\r\n# "),
+        ("prpl-template", "\r\nU-Boot> "),
+        (
+            "prpl-template",
+            "printenv ver\r\nver=U-Boot 2024.04 (Nov 19 2026)\r\n=> ",
+        ),
+        ("prpl-template", "=> nand erase.chip"),
+        ("prpl-template", "sf erase 0 +0x2000000\r\n"),
+        ("prpl-template", "\r\nCFE> "),
+        ("prpl-template", "\r\n/ # "),
+        ("op3-template", "\r\n=> "),
+        ("op3-template", "Loading: ######################\r\n#### "),
+        ("op3-template", "=> setenv bootargs root@x# "),
+        ("op3-template", "\r\nU-Boot> "),
+        (
+            "op3-template",
+            "  Starting kernel ... (indented by a script)\r\n=> ",
+        ),
+        ("op3-template", "\r\n$ "),
+    ];
+    let mut wrong = Vec::new();
+    for (profile, text) in not_evidence {
+        if let Some(kind) = ev(profile, text) {
+            wrong.push(format!("{profile} {text:?} 不得解除，卻判為 {kind:?}"));
+        }
+    }
+    let evidence: &[(&str, &str, BootloaderExit)] = &[
+        ("brcm-template", "Starting kernel ...\r\n", KernelMessage),
+        (
+            "brcm-template",
+            "[    0.000000] Booting Linux on physical CPU 0x0\r\n",
+            KernelMessage,
+        ),
+        (
+            "brcm-template",
+            "Linux version 4.19.0 (gcc 8.4)\r\n",
+            KernelMessage,
+        ),
+        ("brcm-template", "\r\n(none) login: ", LoginPrompt),
+        ("brcm-template", "\r\nroot@OpenWrt:~# ", UserAtHostPrompt),
+        (
+            "prpl-template",
+            "[    2.345678] random: crng init done\r\n",
+            KernelMessage,
+        ),
+        (
+            "prpl-template",
+            "\r\nPlease press Enter to activate this console.\r\n",
+            BootDone,
+        ),
+        ("prpl-template", "\r\nroot@prplOS:/# ", UserAtHostPrompt),
+        ("prpl-template", "\r\nlogin: ", LoginPrompt),
+        (
+            "op3-template",
+            "[    1.234567] usb 1-1: new high-speed USB device\r\n",
+            KernelMessage,
+        ),
+        ("op3-template", "\r\norangepi3 login: ", LoginPrompt),
+        ("op3-template", "\r\nroot@orangepi3:~# ", UserAtHostPrompt),
+        // 一行被切成兩塊：前一塊只到 `Starting ker`，後一塊到達時呼叫端傳入同一行累積的文字。
+        ("op3-template", "Starting kernel ...", KernelMessage),
+    ];
+    for (profile, text, expected) in evidence {
+        let got = ev(profile, text);
+        if got != Some(*expected) {
+            wrong.push(format!(
+                "{profile} {text:?} 應判為 {expected:?}，實得 {got:?}"
+            ));
+        }
+    }
+    assert_eq!(
+        ev("op3-template", "Starting ker"),
+        None,
+        "半個 kernel 訊息還不是證據"
+    );
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
