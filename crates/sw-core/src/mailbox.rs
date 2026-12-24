@@ -290,6 +290,10 @@ pub enum TimerEvent {
     /// T14 分類同其他 `Timer`（生命週期）：Open 處理、Pending 延後並於撤銷後重播、Permanent 處理（只回覆該 bind waiter，
     /// 不啟動新工作）。
     BindWaitTimeout { id: u64 },
+    /// 0.5.3 收斂（BC-45，`docs/session-convergence.md` §5.5）：bind 等待逾時、在途工作都結算之後的寬限到期，session 離開
+    /// `RECOVERING`。T14 分類同 `BindWaitTimeout`：Open 處理、Pending 延後並於撤銷後重播、Permanent 處理（只改狀態；欠重開
+    /// 在凍結期間不執行）。
+    BindStallSettle { id: u64 },
     /// issue 364（BC-27）：人機仲裁閘門的等待到期檢查（`at` 為排程時刻）；只在有命令等待 human 行時排程。
     HumanGateExpiry { at: crate::Mono },
     /// issue 355（BC-28）：孤兒輸入的保留期限到期檢查（`at` 為排程時刻）；只在有孤兒輸入時排程。

@@ -1013,7 +1013,8 @@ fn dispatch(
             MailboxItem::Control(ControlEvent::Timer(
                 TimerEvent::CustodyPoll
                 | TimerEvent::DrainTimeout { .. }
-                | TimerEvent::BindWaitTimeout { .. },
+                | TimerEvent::BindWaitTimeout { .. }
+                | TimerEvent::BindStallSettle { .. },
             )) => true,
             #[cfg(feature = "test-fakes")]
             MailboxItem::Data(DataEvent::TestBarrier { .. }) => false,

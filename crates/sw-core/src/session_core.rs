@@ -800,6 +800,10 @@ pub struct SessionCore {
     /// `:3727`），逾時或關閉失敗設 RECOVERING＋drain_stalled＋epoch（`:3697-3711`）。審查 P8-566d90b-3。
     bind_waits: Vec<BindWait>,
     next_bind_wait_id: u64,
+    /// 0.5.3 收斂（Q1）：bind 等在途工作逾時後的 `RECOVERING`（`bind_wait_timeout` 設定）。在途工作都結算後由
+    /// `BindStallSettle` 計時器離開（`settle_bind_stall`、`bind_stall_settle`）；其他操作把 session 帶離 `RECOVERING`、
+    /// 停止接手或 shutdown 時清除。
+    bind_stall: Option<BindStall>,
     next_op_id: u64,
     next_uuid: u64,
     quiet_since: Option<Mono>,
@@ -1091,11 +1095,23 @@ pub struct ConvergenceProbe {
     pub custody_opening: bool,
     pub pending_commit_attach: bool,
     pub pending_commit: bool,
+    /// （等待者數、bind 等待期間曾插回）
+    pub pending_bind_commit: Option<(usize, bool)>,
+    pub attach_failed_commits: usize,
     pub pending_open_stop: Option<String>,
+    /// （已逾時、關閉失敗、原本已 `RELEASED`、clear 等保管關閉、該關閉的終態）
+    pub pending_open_stop_flags: Option<(bool, bool, bool, bool, Option<bool>)>,
     pub stop: Option<String>,
+    pub stop_stalled: bool,
     pub retired_drains: usize,
     pub retired_failed: usize,
     pub bind_waits: usize,
+    pub bind_waits_release_joined: bool,
+    /// bind 等待逾時後的 `RECOVERING`（原本 `RELEASED`、寬限計時器已排程）。
+    pub bind_stall: Option<(bool, bool)>,
+    pub custody_clear_retry: bool,
+    /// issue 300 重試與重探的預算（次數、用完）。
+    pub reprobe: (u32, bool),
     /// （detached、replugged）
     pub open_removal: Option<(bool, bool)>,
     /// 欠重開的種類（`Reattach`／`Direct`）。
@@ -1194,6 +1210,15 @@ struct BindWait {
     /// 等待期間有 release 加入（Python 作業的 `release_request` 已設）：終態到時不改綁、回 SESSION_RECOVERING＋當下的
     /// session（`origin/main:sw_core/session_manager.py:3716-3726`；DR-6 b）。
     release_joined: bool,
+}
+
+/// bind 等在途工作逾時後停在 `RECOVERING` 的紀錄（見 `SessionCore::bind_stall`）。
+#[derive(Clone, Copy, Debug)]
+struct BindStall {
+    /// bind 之前是 `RELEASED`：離開時回到 `RELEASED`，不自動接回（`RELEASED` 保護，Q6）。
+    from_released: bool,
+    /// 已排程的寬限計時器（`TimerEvent::BindStallSettle` 的 `id`）；在途工作還沒都結算時為 `None`。
+    timer: Option<u64>,
 }
 
 /// 退休排空項目的回條狀態（D1 三態：成功回條即移除項目，不留在表內）。
@@ -1297,6 +1322,7 @@ impl SessionCore {
             retired_drains: Vec::new(),
             bind_waits: Vec::new(),
             next_bind_wait_id: 0,
+            bind_stall: None,
             next_op_id: 0,
             next_uuid: 0,
             quiet_since: None,
@@ -1685,7 +1711,7 @@ impl SessionCore {
     ///     ConsoleCountChanged, BridgeOpened, UartIoError, UartTxCompleted, DrainDataBarrier, WorkerStopped,
     ///     WorkerDrainTimeout, OpFinished, LoginFinished, StateCommitted, HumanTxCompleted, FlashSyncProbeStart,
     ///     FlashProbeReleased, FlashSyncMatched, FlashHolderGone}、Timer::{BootQuietExpired, LeaseExpiry,
-    ///     DrainTimeout, ForceRecoverPoll, BindWaitTimeout}、Data::ConsoleDisconnected；S2-PAR-wp510r R5 的
+    ///     DrainTimeout, ForceRecoverPoll, BindWaitTimeout, BindStallSettle}、Data::ConsoleDisconnected；S2-PAR-wp510r R5 的
     ///     `PlaceholderOpened`（Pending 延後；Permanent 只關閉、不退休）。立即回饋 `HandoffWorkerPrepared`、`RetireResult`
     ///     三種狀態都立即處理（凍結時不發 `OpenPlaceholderRaw`、RetirePlaceholder 在鎖內看到凍結即不退休）。Request 中的
     ///     `ReleaseDeadlineElapsed`（wp510r R3）只回覆既有 release waiter，三種狀態都處理。BridgeOpened／LoginFinished 僅結算凍結前已
@@ -2332,14 +2358,29 @@ impl SessionCore {
             pending_commit: self.pending_commit.is_some()
                 || self.pending_bind_commit.is_some()
                 || !self.attach_failed_commit.is_empty(),
+            pending_bind_commit: self
+                .pending_bind_commit
+                .as_ref()
+                .map(|pending| (pending.waiters.len(), pending.replugged)),
+            attach_failed_commits: self.attach_failed_commit.len(),
             pending_open_stop: self
                 .pending_open_stop
                 .as_ref()
                 .map(|pending| format!("{:?}/{:?}", pending.kind, pending.post_kind)),
+            pending_open_stop_flags: self.pending_open_stop.as_ref().map(|pending| {
+                (
+                    pending.stalled,
+                    pending.close_failed,
+                    pending.already_released,
+                    pending.custody_clear_token.is_some(),
+                    pending.custody_clear_closed,
+                )
+            }),
             stop: self
                 .stop
                 .as_ref()
                 .map(|stop| format!("{:?}/{:?}/{}", stop.kind, stop.post_kind, stop.from_open)),
+            stop_stalled: self.stop.as_ref().is_some_and(|stop| stop.stalled),
             retired_drains: self.retired_drains.len(),
             retired_failed: self
                 .retired_drains
@@ -2347,6 +2388,12 @@ impl SessionCore {
                 .filter(|entry| entry.receipt == RetiredReceipt::Failed)
                 .count(),
             bind_waits: self.bind_waits.len(),
+            bind_waits_release_joined: self.bind_waits.iter().any(|wait| wait.release_joined),
+            bind_stall: self
+                .bind_stall
+                .map(|stall| (stall.from_released, stall.timer.is_some())),
+            custody_clear_retry: self.custody_clear_retry_token.is_some(),
+            reprobe: (self.reprobe.attempts, self.reprobe.exhausted),
             open_removal: self
                 .open_removal
                 .map(|removal| (removal.detached, removal.replugged)),
@@ -5000,7 +5047,92 @@ impl SessionCore {
             return Vec::new();
         };
         let wait = self.bind_waits.remove(index);
+        if self.bind_stall.is_none() {
+            // 0.5.3 收斂（Q1）：記下這個 RECOVERING 由 bind 逾時造成，在途工作結算後要離開（`settle_bind_stall`）。關閉未確認
+            // 的路徑（`fail_bind_waits`、`bind_wait_retired_drains`）不記：D1 iii 由人處理。
+            self.bind_stall = Some(BindStall {
+                from_released: self.state == SessionState::Released,
+                timer: None,
+            });
+        }
         vec![Effect::Reply(wait.reply, Ok(self.bind_stalled_reply(now)))]
+    }
+
+    /// bind 逾時後仍有在途工作（與 `resume_bind_waits` 相同的阻擋條件，加上還沒走完的 bind 與開埠失敗的落盤）。
+    fn bind_stall_blocked(&self) -> bool {
+        !self.retired_drains.is_empty()
+            || self.open_in_flight()
+            || self.custody_opening
+            || self.pending_bind_commit.is_some()
+            || !self.attach_failed_commit.is_empty()
+            || !self.bind_waits.is_empty()
+            || self.close_unconfirmed()
+    }
+
+    /// 0.5.3 收斂（Q1，`docs/session-convergence.md` §5.5）：bind 等在途工作逾時後停在 `RECOVERING`；在途工作都結算後排一次
+    /// 寬限計時器，到期才離開（`bind_stall_settle`）。
+    ///
+    /// 不在結算當下離開：呼叫端剛收到 SESSION_RECOVERING，下一步通常是重試 bind 或 recover。立即以舊綁定重新開埠，重試的
+    /// bind 又要取消並等待這次開埠，可能再次逾時。寬限沿用 bind 的等待期限（`DRAIN_TIMEOUT_MS`），不另設數值。Python
+    /// `bind_session` 逾時後沒有後續、一直停在 RECOVERING（`origin/main:sw_core/session_manager.py:3697-3711`）。
+    fn settle_bind_stall(&mut self, now: Mono) -> Vec<Effect> {
+        let Some(stall) = self.bind_stall else {
+            return Vec::new();
+        };
+        if self.state != SessionState::Recovering
+            || self.generations.conn_epoch.is_some()
+            || self.drain_in_progress()
+            || self.shutdown_requested
+        {
+            // 已被其他操作帶離 RECOVERING，或由停止、shutdown 接手收尾。
+            self.bind_stall = None;
+            return Vec::new();
+        }
+        if stall.timer.is_some() || self.bind_stall_blocked() {
+            return Vec::new();
+        }
+        self.next_bind_wait_id = self.next_bind_wait_id.saturating_add(1);
+        let id = self.next_bind_wait_id;
+        self.bind_stall = Some(BindStall {
+            timer: Some(id),
+            ..stall
+        });
+        vec![Effect::Schedule {
+            at: now.saturating_add(crate::resources::DRAIN_TIMEOUT_MS.saturating_mul(1_000_000)),
+            ev: TimerEvent::BindStallSettle { id },
+        }]
+    }
+
+    /// 寬限到期：離開 bind 逾時的 `RECOVERING`。原本 `RELEASED` 者回到 `RELEASED`；其餘為 `DETACHED`，裝置在線時記為欠重開
+    /// （`converge` 隨後交 manager 再解析，Q5），最後的裝置事件是改指時不自動開新路徑（Q6，issue 384）。
+    fn bind_stall_settle(&mut self, id: u64, now: Mono) {
+        let Some(stall) = self.bind_stall.filter(|stall| stall.timer == Some(id)) else {
+            return;
+        };
+        if self.bind_stall_blocked() {
+            // 寬限期間又有新的在途工作：它結算後由 `settle_bind_stall` 重排。
+            self.bind_stall = Some(BindStall {
+                timer: None,
+                ..stall
+            });
+            return;
+        }
+        self.bind_stall = None;
+        self.drain_stalled = false;
+        self.drain_timeout_epoch = None;
+        if stall.from_released {
+            self.set_state(SessionState::Released, now);
+            return;
+        }
+        self.set_state(SessionState::Detached, now);
+        if self.last_error.as_deref() == Some("DEVICE_REBOUND_REQUIRED") {
+            return;
+        }
+        if self.device_present {
+            self.owe_reopen(OwedReopen::Reattach);
+        } else if self.last_error.is_none() {
+            self.record_device_removed();
+        }
     }
 
     /// retired drain 收到失敗回條：所有 bind waiter 立即回 SESSION_RECOVERING＋stalled（bind 收到終態即回）。
@@ -5778,7 +5910,10 @@ impl SessionCore {
         let Some(removal) = self.open_removal.take() else {
             return;
         };
-        if self.state == SessionState::Released {
+        if self.state == SessionState::Released
+            || self.bind_stall.is_some_and(|stall| stall.from_released)
+        {
+            // bind 逾時前是 RELEASED 者同樣維持 RELEASED 保護，由 `bind_stall_settle` 收尾。
             return;
         }
         self.reattach_pending = false;
@@ -5803,7 +5938,8 @@ impl SessionCore {
     /// 2. 已持有 bridge（且沒有停止）或已 RELEASED：欠重開與等 manager 再解析的標記都已滿足或不再適用，清除（Q4）；
     ///    不在 ATTACHING 時不再等 manager 再解析。
     /// 3. 等在途工作的 bind：阻擋條件都清空時重新走 bind（`resume_bind_waits`）。
-    /// 4. 欠重開：`Reattach` 等舊 handle 都確認關閉後交 manager 再解析；`Direct` 等退休回條、外部 attach 與開埠都結算後
+    /// 4. bind 等待逾時後的 `RECOVERING`：在途工作都結算後排寬限計時器離開（`settle_bind_stall`）。
+    /// 5. 欠重開：`Reattach` 等舊 handle 都確認關閉後交 manager 再解析；`Direct` 等退休回條、外部 attach 與開埠都結算後
     ///    以目前路徑重開。被停止、改綁、離線或已有 bridge 取代者取消。
     ///
     /// 等待中的 RPC 由各在途工作的結算回覆（`begin_stop`、`bridge_opened`、`state_committed`、`attach_failed_committed`、
@@ -5835,6 +5971,7 @@ impl SessionCore {
             //    `resume_bind_waits` 不動。
             effects.extend(self.resume_bind_waits(now));
         }
+        effects.extend(self.settle_bind_stall(now));
         effects.extend(match self.owed_reopen {
             Some(OwedReopen::Reattach) => self.resume_after_removal(now),
             Some(OwedReopen::Direct) => self.resume_direct(now),
@@ -7863,6 +8000,10 @@ impl SessionCore {
             }
             TimerEvent::ForceRecoverPoll { id, n } => self.force_recover_poll(id, n, now),
             TimerEvent::BindWaitTimeout { id } => self.bind_wait_timeout(id, now),
+            TimerEvent::BindStallSettle { id } => {
+                self.bind_stall_settle(id, now);
+                Vec::new()
+            }
             TimerEvent::CustodyPoll => self.custody_poll(now),
             TimerEvent::HumanGateExpiry { at } => self.human_gate_timer(at),
             TimerEvent::OrphanInputExpiry { at } => self.orphan_input_timer(at),
