@@ -19,6 +19,7 @@ import base64
 import contextlib
 import errno
 import json
+import math
 import os
 import threading
 import time
@@ -166,6 +167,20 @@ class _ContendedLock:
 
     def __exit__(self, *_exc: Any) -> None:
         self.release()
+
+
+class _WaitBoundLock(_ContendedLock):
+    """記錄每次取鎖要求的等待上限，以及呼叫端當下是否持有 manager `_lock`；沒有上限記為無限大。"""
+
+    def __init__(self, inner: Any, owner_lock: Any, records: list[tuple[float, bool]]) -> None:
+        super().__init__(inner)
+        self._owner_lock = owner_lock
+        self._records = records
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        bound = 0.0 if not blocking else (math.inf if timeout < 0 else timeout)
+        self._records.append((bound, self._owner_lock._is_owned()))
+        return super().acquire(blocking, timeout)
 
 
 def _ready(
@@ -577,6 +592,10 @@ def test_windows_guarded_write_stall_reports_drain_stalled_on_time(tmp_path: Pat
     mgr, s, b = _ready(tmp_path, port, generation=4)
     t, box = _spawn(b.send_bytes, b"abc", source="agent:x", cmd_id="c1", permit=_permit("c1", 4, "agent"))
     _wait_until(lambda: port.writes == [b"abc"] and b._tx_fence_lock.locked())
+    # 卡住的 writer 持有這兩個鎖：release 執行緒持 manager _lock 時對它們的等待上限逐筆記下
+    lock_waits: list[tuple[float, bool]] = []
+    b._tx_fence_lock = _WaitBoundLock(b._tx_fence_lock, mgr._lock, lock_waits)
+    b._write_lock = _WaitBoundLock(b._write_lock, mgr._lock, lock_waits)
     timer = threading.Timer(3.5, gate.set)  # 模擬 Windows 寫入卡住 >3 s
     timer.start()
     lock_held_while_draining: list[bool] = []
@@ -599,6 +618,10 @@ def test_windows_guarded_write_stall_reports_drain_stalled_on_time(tmp_path: Pat
     }
     assert 2.9 <= el < 3.4, f"drain 期限應自請求起算 3 s，實際 {el:.2f}s（舊實作 ≥ 6.5 s）"
     assert lock_held_while_draining == [False], "manager _lock 不得跨 fence 等待"
+    waits_under_lock = [bound for bound, owned in lock_waits if owned]
+    assert waits_under_lock, "release 未在持 manager _lock 時碰過 writer 持有的鎖，下一條檢查會空過"
+    # 判準：持 manager _lock 時允許的取鎖等待總上限不到 0.5 秒（看要求的 timeout，不量耗時）
+    assert sum(waits_under_lock) < 0.5, f"manager _lock 不得跨 fence 等待：{waits_under_lock}"
     assert port.close_calls == 0
     assert b.drain_pending is True
     assert port.cancel_write_calls == 1
