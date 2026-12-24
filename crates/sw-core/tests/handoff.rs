@@ -47,7 +47,8 @@ fn release_during_push_aborted_cmd_true() {
     let r = recv(&push, "file.push");
     assert_eq!(code(&r).as_deref(), Some("COMMAND_ABORTED_IN_FLIGHT"), "{r:?}");
     let after = x.peer.tx_len();
-    std::thread::sleep(Duration::from_millis(150));
+    // 測試決定性（二）T5：以靜止判定（TX 與 op lane 都停在等待點）取代固定 150 ms 的負向等待。
+    x.rig.settle("RELEASED 之後");
     let _ = x.rig.get_state();
     assert_eq!(x.peer.tx_len(), after, "RELEASED 後 DUT 零新增 bytes（不重送 chunk、不送 cleanup）");
     assert_eq!(int_of(&x.rig.get_state(), "console_count"), Some(0));

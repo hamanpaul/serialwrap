@@ -469,11 +469,12 @@ pub mod bb {
         }
     }
 
-    /// 給 hub／TX pump／OpRunner 一段真實時間消化（零 TX 斷言前的穩定窗）。
+    /// 零 TX 斷言前的穩定窗：測試決定性（二）T1／T5，以靜止判定（hub、TX pump、OpRunner 都停在等待點）取代
+    /// 前後 80 ms／20 ms 的固定睡眠。
     pub fn settle(rig: &ActorRig) {
-        std::thread::sleep(Duration::from_millis(80));
+        rig.settle("flash_core::settle 之前");
         let _ = rig.get_state();
-        std::thread::sleep(Duration::from_millis(20));
+        rig.settle("flash_core::settle 之後");
     }
 
     /// 等 DUT 收到 `want`（相對 `from` 偏移之後的序列包含它）。

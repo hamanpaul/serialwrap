@@ -104,22 +104,30 @@ fn i309_tail_after_reader_dispatch(
     })
 }
 
-/// 以小步推進 FakeClock（每步投遞 Tick 並讓出實時），直到條件成立（真實時間 10 s 上限）。
+/// `advance_until` 的推進步數上限：條件永不成立時的終止條件（舊寫法以 10 s 實時、每步 3 ms 讓出界定，約 3300 步）。
+const ADVANCE_UNTIL_MAX_STEPS: u32 = 3300;
+
+/// 以小步推進 FakeClock（每步投遞 Tick），直到條件成立。
+///
+/// 測試決定性（二）：每次檢查條件與推進之前先等到靜止（T1；actor、reader、TX、op lane 都停在等待點），取代固定的
+/// 3 ms 讓出（T5）。實時安全網由每次靜止等待負責（10 s，卡住時列出尚未處理完的項目，T2）；條件永不成立時以步數上限
+/// 終止（與舊寫法的實時上限同量級，不受主機負載影響）。
 fn advance_until(
     h: &ActorRig,
     step: Duration,
     what: &str,
     mut cond: impl FnMut(&ActorRig) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut steps = 0u32;
     loop {
+        h.settle(what);
         if cond(h) {
             return;
         }
-        assert!(Instant::now() < deadline, "推進逾時：{what}");
+        assert!(steps < ADVANCE_UNTIL_MAX_STEPS, "推進逾時：{what}（已推進 {steps} 步）");
+        steps += 1;
         h.clock.advance(step);
         h.send_control(ControlEvent::Tick);
-        std::thread::sleep(Duration::from_millis(3));
     }
 }
 
@@ -300,6 +308,8 @@ fn run_i294_shipped_prefix_case(
         wait_entered_tx
             .send(())
             .expect("prefix 命令完成等待已建立");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_wait_rx);
         resume_wait_rx
             .recv()
             .expect("釋放 prefix 命令完成等待");
@@ -1553,6 +1563,8 @@ fn bc22_prefix_human_context_never_clears_pending() {
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             entered_tx.send(()).expect("等待首次 completion snapshot");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("釋放首次 completion snapshot");
         })));
     let id = h.submit_with(command, |request| request.timeout_s = 0.2);
@@ -1597,6 +1609,8 @@ fn bc22_assert_stale_prefix_is_rejected(kind: &str) -> PyDict {
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             wait_entered_tx.send(()).expect("stale prefix 命令完成等待已建立");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &wait_resume_rx);
             wait_resume_rx.recv().expect("釋放已建立的命令完成等待");
         })));
     let (recovery_wait_tx, recovery_wait_rx) = bounded(1);
@@ -1606,6 +1620,8 @@ fn bc22_assert_stale_prefix_is_rejected(kind: &str) -> PyDict {
             recovery_wait_tx
                 .send(())
                 .expect("stale prefix recovery prompt waiter 已建立");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_recovery_rx);
             let _ = resume_recovery_rx.recv();
         })));
     let command = format!("printf BC22_STALE_{kind}");
@@ -1717,6 +1733,8 @@ fn bc22_daily_row_034_stale_barrier_case(kind: &str) -> PyDict {
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             wait_entered_tx.send(()).expect("命令完成等待已建立");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &wait_resume_rx);
             wait_resume_rx.recv().expect("釋放已建立的命令完成等待");
         })));
 
@@ -1886,6 +1904,8 @@ fn bc22_prefix_no_candidate_preserves_recovery() {
                 recovery_wait_tx
                     .send(())
                     .expect("no-candidate recovery prompt waiter 已建立");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_recovery_rx);
                 let _ = resume_recovery_rx.recv();
             })));
         let command = format!("printf BC22_NO_CANDIDATE_{silence_entry}");
@@ -1990,6 +2010,8 @@ fn bc22_prefix_empty_match_does_not_create_candidate_or_evidence() {
             decision_tx
                 .send(())
                 .expect("empty match 的逾時救援決策點");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_decision_rx);
             let _ = resume_decision_rx.recv();
         })));
     advance_until(
@@ -2053,6 +2075,8 @@ impl Bc22DailyDecisionWatch {
                     .events
                     .send((matched, snapshot.text.clone()))
                     .expect("測試等待指定 command snapshot 的分類");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &watch.resume);
                 watch.resume.recv().expect("測試釋放指定 command snapshot");
             } else {
                 watch
@@ -2099,6 +2123,8 @@ impl Bc22QuietBatchWatch {
         Arc::new(move |classified, snapshot| {
             if (watch.matches)(&snapshot.text) {
                 watch.events.send((classified, snapshot.text.clone())).expect("送出已分類批次");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &watch.resume);
                 watch.resume.recv().expect("釋放已觀察批次");
             } else {
                 watch.rx.set_line_quiet_batch_hook_for_test(Some(watch.hook()));
@@ -4659,6 +4685,8 @@ fn bc22_silence_chunk_restarts_when_rx_arrives_after_baseline() {
             entered_tx
                 .send(())
                 .expect("第一個 silence chunk 的基準已取、waiter 尚未開始等待");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_entered_rx);
             let _ = release_entered_rx.recv();
         })));
     let (decision_tx, decision_rx) = bounded(1);
@@ -5163,6 +5191,8 @@ fn bc22_daily_row_033() {
             recovery_wait_tx
                 .send(())
                 .expect("row 33 recovery prompt waiter 已建立");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_recovery_rx);
             resume_recovery_rx
                 .recv()
                 .expect("釋放 row 33 recovery prompt waiter");
@@ -5264,6 +5294,8 @@ fn bc22_daily_cap_windows_com_p7_login_ready_no_echo_equivalent() {
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             wait_entered_tx.send(()).expect("無 echo 命令已建立等待");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_wait_rx);
             resume_wait_rx.recv().expect("釋放無 echo 命令等待");
         })));
 
@@ -5332,6 +5364,8 @@ fn bc22_daily_console_idle_does_not_create_human_signal() {
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             wait_entered_tx.send(()).expect("console idle 命令已建立等待");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_wait_rx);
             resume_wait_rx.recv().expect("釋放 console idle 命令等待");
         })));
 
@@ -5607,6 +5641,8 @@ fn bc22_daily_switch_profile(
         .mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             entered_tx.send(()).expect("profile bridge open 已暫停");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_rx);
             release_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("釋放 profile bridge open");
@@ -5745,6 +5781,8 @@ fn bc22_daily_row_060_absolute_deadline_no_candidate_vector() {
         wait_entered_tx
             .send(())
             .expect("外層 deadline 已建立且 command completion wait 已進入");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_wait_rx);
         resume_wait_rx
             .recv()
             .expect("釋放已建立的 command completion wait");
@@ -6260,6 +6298,8 @@ fn bc22_daily_row_135_new_epoch_command_uses_only_current_rx() {
             proposal_tx
                 .send(snapshot.clone())
                 .expect("takeover 前的 prompt evidence proposal");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_rx);
             release_rx.recv().expect("釋放 takeover 前的 proposal");
         })));
 
@@ -8156,6 +8196,8 @@ fn bc22_daily_row_003_human_contexts_preserve_pending() {
             h.rx
                 .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
                     entered_tx.send(()).expect("row 03 submit-pending wait entered");
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                     resume_rx.recv().expect("row 03 submit-pending wait released");
                 })));
             Some((entered_rx, resume_tx))
@@ -9434,6 +9476,8 @@ fn bc22_daily_row_048_exact_vectors() {
         h.rx
             .set_human_pump_before_take_hook_for_test(Some(Arc::new(move || {
                 pump_paused_tx.send(()).expect("048.05 human job 到達 writer 前屏障");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_pump_rx);
                 release_pump_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("048.05 釋放 human pump");
@@ -9612,6 +9656,8 @@ fn bc22_daily_row_052_exact_vectors() {
                 Duration::from_secs(5)
             ));
             arrived_tx.send(()).expect("052.01 submit 交錯點");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("052.01 釋放 writer");
@@ -11774,6 +11820,8 @@ fn bc22_daily_row_149_wal_and_mirror_write_failures() {
             .set_snapshot_wait_match_hook_for_test(Some(Arc::new(move |snapshot| {
                 if snapshot.text.contains("cd /new") && snapshot.text.ends_with("root@t:/new# ") {
                     let _ = matched_tx.send(());
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                     let _ = resume_rx.recv();
                 }
             })));
@@ -12708,6 +12756,8 @@ fn bc22_h4_product_quiet_boundary(baud: u32, q: u64, kind: &str) {
         let (resume_tx, resume_rx) = bounded(1);
         h.rx.set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
             entered_tx.send(()).expect("通知期限 snapshot 已凍結");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("等待晚到 RX 完成後釋放期限分類");
         })));
         Some((entered_rx, resume_tx))
@@ -13333,6 +13383,8 @@ fn bc22_quiet_row_215() {
     let deadline_clock = Arc::clone(&h.clock);
     h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
         entered_tx.send(()).expect("等待命令期限建立");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
         resume_rx.recv().expect("釋放命令等待");
     })));
     h.rx.set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
@@ -14599,7 +14651,9 @@ fn i294_r2_path_arrow_output_never_completes_or_becomes_evidence() {
 }
 
 fn i294_r3_advance_until_done(h: &ActorRig, id: &str, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // 測試決定性（二）：終止條件由「10 s 實時」改為步數上限（舊寫法每步讓出 3 ms，10 s 約 3300 步，同 advance_until）；
+    // 實時安全網由每次靜止等待負責（T2），不受注入延遲與主機負載影響（T4）。
+    let mut steps = 0u32;
     loop {
         let result = h.command_get(id);
         if result
@@ -14609,12 +14663,14 @@ fn i294_r3_advance_until_done(h: &ActorRig, id: &str, what: &str) {
             return;
         }
         assert!(
-            Instant::now() < deadline,
-            "推進逾時：{what}：{result:?}"
+            steps < ADVANCE_UNTIL_MAX_STEPS,
+            "推進逾時：{what}（已推進 {steps} 步）：{result:?}"
         );
+        steps += 1;
         h.clock.advance(Duration::from_millis(200));
         h.send_control(ControlEvent::Tick);
-        std::thread::sleep(Duration::from_millis(3));
+        // 測試決定性（二）T1／T5：以靜止判定取代固定 3 ms 讓出。
+        h.settle(what);
     }
 }
 
@@ -14693,6 +14749,8 @@ fn i294_r3_bare_echo_crosses_tx_boundary_after_each_evidence_barrier() {
                         matched_tx
                             .send(snapshot.clone())
                             .expect("R3 測試等待本次命令的完成 snapshot");
+                        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                         resume_rx
                             .recv()
                             .expect("R3 測試釋放本次命令的完成判定");
@@ -14930,6 +14988,8 @@ fn i294_r3_assert_barrier_does_not_revive_evidence(
             entered_tx
                 .send(snapshot.clone())
                 .expect("R3 prompt evidence barrier snapshot");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_rx);
             release_rx.recv().expect("R3 release evidence barrier");
         })));
 
@@ -15432,6 +15492,8 @@ fn i294_r4_cross_tx_prefix_waits_for_real_human_effect_guard() {
             pump_paused_tx
                 .send(())
                 .expect("R4 human job 到達 writer 前屏障");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_pump_rx);
             release_pump_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("R4 測試釋放 human pump");
@@ -15933,6 +15995,8 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
             entered_tx
                 .send(snapshot.clone())
                 .expect("prompt evidence barrier snapshot");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_rx);
             release_rx.recv().expect("release prompt evidence barrier");
         })));
 
@@ -15968,6 +16032,8 @@ fn i294_r1_prompt_evidence_barrier(kind: &str, asserts: I294R1Asserts) {
             recovery_wait_tx
                 .send(())
                 .expect("row 40 第一筆的 recovery prompt waiter 已建立");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_recovery_rx);
             let _ = resume_recovery_rx.recv();
         })));
     h.advance(Duration::from_millis(201));
@@ -16906,6 +16972,8 @@ fn i294_human_reply_arriving_inside_submit_does_not_poison_next_no_echo_command(
             Duration::from_secs(5)
         ));
         arrived_tx.send(()).expect("測試仍等待 submit 交錯點");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
         resume_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("測試應釋放仍在 OS submit 閉包內的 writer");
@@ -17091,6 +17159,8 @@ fn i294_completion_snapshot_ignores_later_rx_vector(production_quiet: bool) {
         matched_tx
             .send(snapshot.clone())
             .expect("測試仍等待 completion snapshot");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
         resume_rx
             .recv()
             .expect("測試釋放 completion snapshot waiter");
@@ -17161,6 +17231,8 @@ fn i294_r8_completion_decided_before_deadline_vector(production_quiet: bool) {
         matched_tx
             .send(snapshot.clone())
             .expect("test waits for pre-deadline completion decision");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
         resume_rx
             .recv()
             .expect("test releases pre-deadline completion decision");
@@ -17234,6 +17306,8 @@ fn i294_late_echo_and_prompt_after_deadline_do_not_complete() {
     h.rx
         .set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
             deadline_tx.send(()).expect("test waits for deadline barrier");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("test releases deadline barrier");
         })));
 
@@ -17296,6 +17370,8 @@ fn i294_r7_absolute_deadline_is_not_restarted_before_snapshot_wait() {
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
     h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
         entered_tx.send(()).expect("test waits for inner wait entry");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
         resume_rx.recv().expect("test releases inner wait entry");
     })));
     // 救援鍵的 WAL 出現時，recovery prompt 等待的期限可能尚未起算；改等 waiter 進入事件後才推進
@@ -17349,6 +17425,8 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_human_tx() {
     h.rx
         .set_snapshot_wait_evaluated_hook_for_test(Some(Arc::new(move |_| {
             evaluated_tx.send(()).expect("test waits for evaluator barrier");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("test releases evaluator barrier");
         })));
 
@@ -17408,6 +17486,8 @@ fn i294_r7_deadline_settlement_includes_pre_deadline_rx() {
     h.rx
         .set_snapshot_wait_evaluated_hook_for_test(Some(Arc::new(move |_| {
             evaluated_tx.send(()).expect("test waits for evaluator barrier");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("test releases evaluator barrier");
         })));
 
@@ -17480,6 +17560,8 @@ fn i294_r8_expired_before_first_wait_returns_timeout_partial() {
         let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
         h.rx.set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             entered_tx.send(()).expect("test waits before first snapshot wait");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("test releases first snapshot wait");
         })));
 
@@ -17595,6 +17677,8 @@ fn i294_r8_timeout_after_deadline_snapshot_keeps_partial_and_baseline_recovery()
     h.rx
         .set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
             deadline_tx.send(()).expect("test waits for operation deadline snapshot");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("test releases deadline settlement");
         })));
 
@@ -17668,6 +17752,8 @@ fn i294_r8_tx_submit_pending_at_settlement_suppresses_recovery() {
         h.rx
             .set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
                 deadline_tx.send(()).expect("operation deadline settlement reached");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 resume_rx.recv().expect("test releases deadline settlement");
             })));
 
@@ -17751,6 +17837,8 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             first_wait_tx.send(()).expect("等待第一個靜默 chunk");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_first_wait_rx);
             release_first_wait_rx.recv().expect("釋放第一個靜默 chunk");
         })));
     let (first_timeout_tx, first_timeout_rx) = crossbeam_channel::bounded(1);
@@ -17764,12 +17852,16 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
             match timeout_count_hook.fetch_add(1, std::sync::atomic::Ordering::AcqRel) {
                 0 => {
                     first_timeout_tx.send(()).expect("等待第一個靜默 chunk 到期");
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_first_timeout_rx);
                     release_first_timeout_rx
                         .recv()
                         .expect("釋放第一個靜默 chunk 到期點");
                 }
                 1 => {
                     second_timeout_tx.send(()).expect("等待第二個靜默 chunk 到期");
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_second_timeout_rx);
                     release_second_timeout_rx
                         .recv()
                         .expect("釋放第二個靜默 chunk 到期點");
@@ -17840,6 +17932,8 @@ fn i294_r9_run_silence_timeout_with_human(pending_submit: bool, echo_found: bool
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             second_wait_tx.send(()).expect("等待第二個靜默 chunk");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_second_wait_rx);
             release_second_wait_rx.recv().expect("釋放第二個靜默 chunk");
         })));
     release_first_timeout_tx
@@ -17982,6 +18076,8 @@ fn i294_r10_begin_human_submit_after_write(
             return;
         }
         accepted_tx.send(()).expect("等待 human OS submit barrier");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_rx);
         release_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("測試釋放已由 fake OS 接受的 human submit");
@@ -18083,6 +18179,8 @@ fn i294_r10_run_silence_submit_race(
     let (release_timeout_tx, release_timeout_rx) = crossbeam_channel::bounded(1);
     let timeout_hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         timeout_tx.send(()).expect("等待 timeout snapshot barrier");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_timeout_rx);
         release_timeout_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("測試釋放 timeout snapshot barrier");
@@ -18291,6 +18389,8 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
     h.rx
         .set_timeout_rescue_decision_hook_for_test(Some(Arc::new(move || {
             decision_tx.send(()).expect("timeout 已判定無 human");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_decision_rx);
             release_decision_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("釋放 timeout rescue decision barrier");
@@ -18336,6 +18436,8 @@ fn i294_r10_no_human_decision_serializes_first_rescue_key_before_new_submit() {
             human_accepted_tx
                 .send(())
                 .expect("等待 human OS submit barrier");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_human_rx);
             release_human_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("釋放 human OS submit barrier");
@@ -19138,6 +19240,8 @@ fn i294_r11_run_timeout_case(
         command_write_tx
             .send(())
             .expect("command OS submit 已完成");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_command_rx);
         release_command_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("測試釋放 command OS submit barrier");
@@ -19163,6 +19267,8 @@ fn i294_r11_run_timeout_case(
                 report_paused_tx
                     .send(())
                     .expect("human rejection report 到達 barrier");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_report_rx);
                 release_report_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("測試釋放 human rejection report");
@@ -19429,6 +19535,8 @@ fn i294_r12_run_pump_timeout_case(
         pump_paused_tx
             .send(())
             .expect("human pump 到達指定 pause point");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_pump_rx);
         let _ = release_pump_rx.recv_timeout(Duration::from_secs(10));
     });
     match pump_pause {
@@ -19471,6 +19579,8 @@ fn i294_r12_run_pump_timeout_case(
             deadline_started_tx
                 .send(())
                 .expect("completion waiter 已建立 operation deadline");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_deadline_rx);
             release_deadline_rx
                 .recv()
                 .expect("釋放已建立的 R12 completion waiter");
@@ -19566,6 +19676,8 @@ fn i294_r12_run_pump_timeout_case(
             replay_effect_tx
                 .send(())
                 .expect("命令收尾後 human replay effect 到達 barrier");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_replay_rx);
             release_replay_rx
                 .recv()
                 .expect("釋放命令收尾後的 human replay effect");
@@ -19626,6 +19738,8 @@ fn i294_r13_actor_transition_effect_barrier_holds_unstarted_guard() {
             dispatch_entered_tx
                 .send(())
                 .expect("actor transition 已完成、guard 尚未登記");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_dispatch_rx);
             release_dispatch_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("測試釋放 dispatch/guard 屏障");
@@ -19635,6 +19749,8 @@ fn i294_r13_actor_transition_effect_barrier_holds_unstarted_guard() {
     h.rx
         .set_human_pump_before_take_hook_for_test(Some(Arc::new(move || {
             pump_entered_tx.send(()).expect("human pump 已啟動");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_pump_rx);
             release_pump_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("測試釋放 human pump");
@@ -19730,6 +19846,8 @@ fn i294_r13_transition_to_effect_barrier_guards_both_timeout_entries() {
             dispatch_entered_tx
                 .send(())
                 .expect("actor 已進入實際 dispatch 區段");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_dispatch_rx);
             release_dispatch_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("測試釋放不含 HumanTx 的 dispatch");
@@ -19860,6 +19978,8 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
                     effect_entered_tx
                         .send(())
                         .expect("actor transition 已完成，尚未登記實際 HumanTx guard");
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_effect_rx);
                     release_effect_rx
                         .recv_timeout(Duration::from_secs(10))
                         .expect("測試釋放 actor dispatch/guard 屏障");
@@ -19876,6 +19996,8 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
             h.rx
                 .set_human_pump_before_take_hook_for_test(Some(Arc::new(move || {
                     pump_entered_tx.send(()).expect("human pump 已啟動");
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_pump_rx);
                     release_pump_rx
                         .recv_timeout(Duration::from_secs(10))
                         .expect("測試釋放 human pump queue 屏障");
@@ -20159,6 +20281,8 @@ fn i294_r14_timeout_decision_is_not_starved_by_queued_actor_dispatches() {
             dispatch_entered_tx
                 .send(())
                 .expect("actor 已進入受控的無 HumanTx dispatch");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_dispatch_rx);
             release_dispatch_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("釋放 actor dispatch");
@@ -20583,6 +20707,8 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
     h.rx
         .set_snapshot_wait_enter_hook_for_test(Some(Arc::new(move || {
             enter_tx.send(()).expect("等待第一次 snapshot");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_enter_rx);
             release_enter_rx.recv().expect("釋放第一次 snapshot");
         })));
     let (evaluated_tx, evaluated_rx) = crossbeam_channel::bounded(1);
@@ -20592,6 +20718,8 @@ fn i294_r9_assert_stale_no_echo_completion_rechecked(pending_submit: bool) {
             evaluated_tx
                 .send(snapshot.clone())
                 .expect("等待 evaluator 返回 Complete 的 snapshot");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_evaluated_rx);
             release_evaluated_rx
                 .recv()
                 .expect("釋放成功判定線性化 barrier");
@@ -20700,6 +20828,8 @@ fn i294_r7_assert_long_prompt_prefix_echo(human_tx: bool) {
                 matched_tx
                     .send(snapshot.clone())
                     .expect("R7 測試等待長 prompt 本次命令的完成 snapshot");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 resume_rx
                     .recv()
                     .expect("R7 測試釋放長 prompt 完成判定");
@@ -21882,18 +22012,21 @@ fn silence_breaks_wait_loop() {
     h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
     let id = h.submit_with("sleep 99", |r| r.timeout_s = 60.0);
     wait_tx(&h, b"sleep 99\n");
-    std::thread::sleep(Duration::from_millis(150)); // 讓 OpRunner 進入等待迴圈（期限以 FakeClock 起算）
+    // 測試決定性（二）T5：等 OpRunner 停在等待迴圈（靜止）取代固定 150 ms（期限以 FakeClock 起算）。
+    h.settle("OpRunner 進入等待迴圈");
     let start = h.clock.elapsed();
     // 29 s 內不得救援（timeout 60 s 尚未到，但 silence 30 s 未滿）。
     h.clock.advance(Duration::from_secs(29));
     h.send_control(ControlEvent::Tick);
-    std::thread::sleep(Duration::from_millis(150));
+    h.settle("推進 29 s 之後");
     assert!(!wal_tx_has(&h, b"\x03"), "靜默未滿 30 s 不得救援");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // 測試決定性（二）：終止條件由「10 s 實時」改為步數上限（舊寫法每步睡 80 ms，10 s 約 125 步；T4）。
+    let mut steps = 0u32;
     while !wal_tx_has(&h, b"\x03") {
-        assert!(Instant::now() < deadline, "未送出 CTRL_C");
+        assert!(steps < 125, "未送出 CTRL_C（已推進 {steps} 步）");
+        steps += 1;
         h.clock.advance(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(80));
+        h.settle("靜默救援步進");
     }
     let waited = (h.clock.elapsed() - start).as_secs_f64();
     assert!(
@@ -21915,13 +22048,16 @@ fn rx_keeps_waiting_until_timeout() {
     });
     wait_tx(&h, b"make\n");
     let start = h.clock.elapsed();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // 測試決定性（二）：終止條件由「10 s 實時」改為步數上限（舊寫法每步 inject_rx 睡 30 ms＋讓出 5 ms，10 s 約 285 步；T4）。
+    let mut steps = 0u32;
     while !wal_tx_has(&h, b"\x03") {
-        assert!(Instant::now() < deadline, "未送出 CTRL_C");
+        assert!(steps < 285, "未送出 CTRL_C（已推進 {steps} 步）");
+        steps += 1;
         h.inject_rx(b"building...\r\n");
         h.clock.advance(Duration::from_millis(500));
         h.send_control(ControlEvent::Tick);
-        std::thread::sleep(Duration::from_millis(5));
+        // 測試決定性（二）T5：以靜止判定取代固定 5 ms 讓出。
+        h.settle("RX 持續、推進 500 ms 之後");
     }
     let waited = (h.clock.elapsed() - start).as_secs_f64();
     assert!(
@@ -22654,6 +22790,8 @@ fn i309_foreground_timeout_capture_uses_stdout_snapshot_rx_wal_seq() {
     h.rx
         .set_before_op_finished_watermark_hook_for_test(Some(Arc::new(move |_| {
             let _ = snapshot_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_snapshot_rx);
             let _ = resume_snapshot_rx.recv_timeout(Duration::from_secs(5));
         })));
 
@@ -23138,9 +23276,11 @@ fn reboot_recovery_timeout_to_attached() {
     });
     h.wait_state("RECOVERING");
     let start = h.clock.elapsed();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // 測試決定性（二）：終止條件由「15 s 實時」改為步數上限（舊寫法每步 inject_rx 睡 30 ms，15 s 約 500 步；T4）。
+    let mut steps = 0u32;
     while state_of(&h) == "RECOVERING" {
-        assert!(Instant::now() < deadline, "reboot recovery 未在上限收尾");
+        assert!(steps < 500, "reboot recovery 未在上限收尾（已推進 {steps} 步）");
+        steps += 1;
         h.inject_rx(BANNER);
         h.advance(Duration::from_secs(10));
     }
@@ -23700,8 +23840,8 @@ fn wp56_stop_while_attaching(
         .recv_timeout(Duration::from_secs(5))
         .expect("Reattach 應回送 DeviceAttached");
     queue(h);
-    // 送入的事件須在放行前已入列。
-    std::thread::sleep(Duration::from_millis(30));
+    // 送入的事件須在放行前已入列：等到靜止（停在 DeviceAttached 之前的 actor 是刻意停住，不計入）取代固定 30 ms。
+    h.settle("queue 的事件入列");
     before_resume(h);
     attached.resume.send(()).expect("放行 DeviceAttached");
     let r = clear
@@ -24007,7 +24147,8 @@ const WP53_PROMPT: &[u8] = b"\r\nroot@t:/# ";
 /// 送出命令後讓 OpRunner 進入 prompt 等待（期限以 FakeClock 起算，此期間時鐘不動），回傳等待起點。
 fn wp53_wait_started(h: &ActorRig, tx: &[u8]) -> Duration {
     wait_tx(h, tx);
-    std::thread::sleep(Duration::from_millis(150));
+    // 測試決定性（二）T5：等 OpRunner 停在 prompt 等待（靜止）取代固定 150 ms。
+    h.settle("OpRunner 進入 prompt 等待");
     h.clock.elapsed()
 }
 
@@ -24029,7 +24170,8 @@ fn wp53_step_until(
         }
         h.clock.advance(Duration::from_millis(250));
         h.send_control(ControlEvent::Tick);
-        std::thread::sleep(Duration::from_millis(80));
+        // 測試決定性（二）T5：以靜止判定（OpRunner 已看過這一步）取代固定 80 ms 讓出。
+        h.settle("wp53 步進");
     }
 }
 
@@ -24327,7 +24469,8 @@ fn wp53_arm_flag_prompt_keeps_reconfirm() {
     assert_eq!(next["error_code"], PyValue::from("AUTOBOOT_QUIET"), "{next:?}");
     assert_eq!(next["retry_after_s"], PyValue::from(5.0), "{next:?}");
     assert!(next.get("cmd_id").is_none(), "{next:?}");
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（無工作在途）取代固定 100 ms 負向等待。
+    h.settle("gate 擋下之後");
     assert_eq!(h.dev.os_submits(), submits, "被 gate 擋下：零新增 OS 提交");
     assert!(h.dev.take_tx().is_empty(), "被 gate 擋下：零新增 UART TX");
     assert!(!wal_tx_has(&h, b"ls\n"));
@@ -25364,6 +25507,8 @@ fn i309_background_capture_waits_for_rx_inflight_before_finalizing() {
                 .any(|window| window == b"LATE-INFLIGHT-RX")
             {
                 let _ = entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 let _ = resume_rx.recv_timeout(Duration::from_secs(5));
             }
         })));
@@ -25537,6 +25682,8 @@ fn i309_zero_quiet_window_keeps_rx_received_before_terminal_while_watermark_is_p
                 .any(|window| window == b"RX-BEFORE-TERMINAL")
             {
                 let _ = entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 let _ = resume_rx.recv_timeout(Duration::from_secs(5));
             }
         })));
@@ -25648,6 +25795,8 @@ fn i309_zero_quiet_window_keeps_rx_with_terminal_timestamp_while_watermark_is_pa
                 .any(|window| window == b"RX-SAME-TIME-BEFORE-TERMINAL")
             {
                 let _ = entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 let _ = resume_rx.recv_timeout(Duration::from_secs(5));
             }
         })));
@@ -25752,6 +25901,8 @@ fn i309_zero_quiet_window_keeps_rx_sequence_issued_before_wal_and_terminal_snaps
         .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
             if data == rx_bytes {
                 let _ = entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 let _ = resume_rx.recv_timeout(Duration::from_secs(5));
             }
         })));
@@ -25803,6 +25954,8 @@ fn i309_zero_quiet_window_uses_rx_sequence_snapshot_after_terminal_time() {
     h.rx
         .set_before_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
             let _ = terminal_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &terminal_resume_rx);
             let _ = terminal_resume_rx.recv_timeout(Duration::from_secs(5));
         })));
     finished_pause
@@ -25824,6 +25977,8 @@ fn i309_zero_quiet_window_uses_rx_sequence_snapshot_after_terminal_time() {
         .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
             if data == rx_bytes {
                 let _ = entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 let _ = resume_rx.recv_timeout(Duration::from_secs(5));
             }
         })));
@@ -25879,6 +26034,8 @@ fn i309_zero_quiet_window_excludes_same_time_rx_issued_after_terminal_snapshot()
         .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
             if data == rx_bytes {
                 let _ = entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 let _ = resume_rx.recv_timeout(Duration::from_secs(5));
             }
         })));
@@ -25926,6 +26083,8 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
             .set_before_receive_sequence_hook_for_test(Some(Arc::new(move |data| {
                 if data == rx_bytes {
                     let _ = reader_entered_tx.send(());
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_reader_rx);
                     let _ = resume_reader_rx.recv_timeout(Duration::from_secs(5));
                 }
             })));
@@ -25934,6 +26093,8 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
         h.rx
             .set_before_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
                 let _ = terminal_entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_terminal_rx);
                 let _ = resume_terminal_rx.recv_timeout(Duration::from_secs(5));
             })));
         let (snapshot_entered_tx, snapshot_entered_rx) = bounded(1);
@@ -25941,6 +26102,8 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
         h.rx
             .set_after_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
                 let _ = snapshot_entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_snapshot_rx);
                 let _ = resume_snapshot_rx.recv_timeout(Duration::from_secs(5));
             })));
 
@@ -26039,11 +26202,15 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
     h.rx
         .set_before_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
             let _ = terminal_attempt_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_terminal_rx);
             let _ = resume_terminal_rx.recv_timeout(Duration::from_secs(5));
         })));
     h.rx
         .set_after_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
             let _ = snapshot_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_snapshot_rx);
             let _ = resume_snapshot_rx.recv_timeout(Duration::from_secs(5));
         })));
 
@@ -26139,6 +26306,8 @@ fn i309_terminal_snapshot_last_seq_excludes_post_snapshot_rx() {
     h.rx
         .set_after_terminal_snapshot_hook_for_test(Some(Arc::new(move || {
             let _ = snapshot_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_snapshot_rx);
             let _ = resume_snapshot_rx.recv_timeout(Duration::from_secs(5));
         })));
     finished_pause
@@ -26554,7 +26723,8 @@ fn command_cancel_running_revokes_tx_op() {
         assert!(Instant::now() < deadline, "首段未提交");
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（TX 與 actor 皆無在途工作）取代固定 100 ms 負向等待。
+    h.settle("首段提交之後");
     assert_eq!(h.dev.os_submits(), submits + 1, "撤銷後尾段不得再交 OS");
     assert_eq!(h.dev.take_tx(), b"ech".to_vec());
 }
@@ -28523,17 +28693,19 @@ fn i1_r16_finish_if_running(
     let mut is_terminal = current
         .get("done_at")
         .is_some_and(|done| !done.is_null());
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    // 測試決定性（二）：終止條件由「5 s 實時」改為步數上限（舊寫法每步睡 80 ms，5 s 約 62 步；T4）。
+    let mut steps = 0u32;
     while !is_terminal {
+        steps += 1;
         timeout_entry.advance(manager);
-        // RX snapshot wait 以 50 ms 實時切片重看 FakeClock；留出一個切片讓 waiter 收斂，
-        // silence 入口若先觀察到命令窗口 RX，下一輪仍需再越過一個 silence interval。
-        std::thread::sleep(Duration::from_millis(80));
+        // 測試決定性（二）T5：以靜止判定（waiter 已看過這一步）取代固定 80 ms；silence 入口若先觀察到命令窗口 RX，
+        // 下一輪仍需再越過一個 silence interval。
+        manager.clock.settle("i294 R16 步進");
         let record = manager.reg.get(cmd_id).expect("command record");
         is_terminal = record.get("done_at").is_some_and(|done| !done.is_null());
         assert!(
-            is_terminal || Instant::now() < wait_deadline,
-            "i294 R16 command terminal wait expired: {record:?}, state={:?}, rx_tail={:?}, clock_ns={}, progress={:?}",
+            is_terminal || steps < 62,
+            "i294 R16 command terminal wait expired（已推進 {steps} 步）: {record:?}, state={:?}, rx_tail={:?}, clock_ns={}, progress={:?}",
             manager.session("COM0").get("state"),
             rx_tail(manager),
             manager.clock.mono_ns(),
@@ -28811,6 +28983,8 @@ fn i294_r16_unsettled_human_remains_pending_after_reconnect() {
                 matched_tx
                     .send(snapshot.clone())
                     .expect("R16 測試等待新 epoch human prompt 的完成 snapshot");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
                 resume_rx
                     .recv()
                     .expect("R16 測試釋放新 epoch human prompt 的完成判定");
@@ -28914,6 +29088,8 @@ fn i294_r17_human_prompt_must_follow_tx_boundary() {
             h.rx.set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
                 if !timeout_hook_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     timeout_seen_tx.send(()).expect("completion timeout 已到期");
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_timeout_rx);
                     release_timeout_rx
                         .recv_timeout(Duration::from_secs(10))
                         .expect("釋放 completion timeout barrier");
@@ -29240,6 +29416,8 @@ fn i294_r18_cross_boundary_timeout(timeout_entry: I294R17TimeoutEntry) {
     h.rx
         .set_snapshot_wait_deadline_hook_for_test(Some(Arc::new(move || {
             timeout_seen_tx.send(()).expect("指定 timeout 入口已到期");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_timeout_rx);
             release_timeout_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("釋放 timeout barrier");
@@ -29319,6 +29497,8 @@ fn i294_r18_late_old_writer_accepted_prompt_uses_active_epoch() {
             return;
         }
         write_seen_tx.send(()).expect("old human bytes 已寫入 OS");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_write_rx);
         release_write_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("釋放 observer 登錄前的 old writer barrier");
@@ -29328,6 +29508,8 @@ fn i294_r18_late_old_writer_accepted_prompt_uses_active_epoch() {
     let (release_report_tx, release_report_rx) = crossbeam_channel::bounded(1);
     old_rx.set_human_tx_report_hook_for_test(Some(Arc::new(move || {
         report_seen_tx.send(()).expect("old human report barrier");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_report_rx);
         release_report_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("釋放 old writer report barrier");
@@ -29426,6 +29608,8 @@ fn i294_r18_run_writer_handoff_case(
     let (release_report_tx, release_report_rx) = crossbeam_channel::bounded(1);
     old_rx.set_human_tx_report_hook_for_test(Some(Arc::new(move || {
         report_seen_tx.send(()).expect("human writer report 屏障");
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_report_rx);
         release_report_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("釋放 human writer report 屏障");
@@ -29443,6 +29627,8 @@ fn i294_r18_run_writer_handoff_case(
                     return;
                 }
                 submit_seen_tx.send(()).expect("Accepted OS write 屏障");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_submit_rx);
                 release_submit_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("釋放 Accepted OS write 屏障");
@@ -29460,6 +29646,8 @@ fn i294_r18_run_writer_handoff_case(
                     return;
                 }
                 submit_seen_tx.send(()).expect("Pending OS submit 屏障");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_submit_rx);
                 release_submit_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("釋放 Pending OS submit 屏障");
@@ -29785,6 +29973,8 @@ fn i294_r17_switch_manager_to_prpl(
         .mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             entered_tx.send(()).expect("profile bridge open 已暫停");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_rx);
             release_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("釋放 profile bridge open");
@@ -30060,6 +30250,8 @@ fn i294_r17_reconnect_waits_for_old_guard_then_unblocks_commands() {
         .mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             open_paused_tx.send(()).expect("新 bridge open 已暫停");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_open_rx);
             release_open_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("釋放新 bridge open");
@@ -30901,6 +31093,8 @@ fn i294_r19_timeout_submit_interleavings_preserve_pending() {
             let (release_decision_tx, release_decision_rx) = crossbeam_channel::bounded(1);
             let hook = Arc::new(move || {
                 let _ = decision_seen_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &release_decision_rx);
                 let _ = release_decision_rx.recv_timeout(Duration::from_secs(30));
             });
             if submit_before_decision {
@@ -31136,6 +31330,8 @@ fn i309_prompt_timeout_keeps_first_terminal_receive_snapshot() {
         rx_for_second_snapshot.set_before_terminal_snapshot_hook_for_test(Some(Arc::new(
             move || {
                 let _ = entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &entered_rx);
                 let _ = entered_rx.recv_timeout(Duration::from_secs(5));
             },
         )));
@@ -31162,6 +31358,8 @@ fn i309_prompt_timeout_keeps_first_terminal_receive_snapshot() {
         .set_before_wal_hook_for_test(Some(Arc::new(move |data| {
             if data == rx_bytes {
                 let _ = reader_entered_tx.send(());
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_reader_rx);
                 let _ = resume_reader_rx.recv_timeout(Duration::from_secs(5));
             }
         })));
@@ -31411,6 +31609,8 @@ fn bc22_quiet_row_216() {
     h.rx.set_before_wal_hook_for_test(Some(Arc::new(move |data| {
         if data == b"printf X\r\nX\r\nroot@t:/# " {
             entered_tx.send(()).expect("通知 RX 已讀");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &resume_rx);
             resume_rx.recv_timeout(Duration::from_secs(5)).expect("等待發布放行");
         }
     })));
@@ -31823,6 +32023,8 @@ fn bc22_h4c6_publication_inflight_rearms_after_publish() {
     h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |data| {
         if data == held.as_slice() {
             entered_tx.send(()).expect("通知第二批已寫 WAL、尚未發布");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &publish_rx);
             let _ = publish_rx.recv_timeout(Duration::from_secs(5));
         }
     })));
@@ -31911,6 +32113,8 @@ fn bc22_h4c6_publication_inflight_until_deadline() {
     h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |data| {
         if data == held.as_slice() {
             entered_tx.send(()).expect("通知第二批已寫 WAL、尚未發布");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("command_exec 測試鉤子停住", &publish_rx);
             let _ = publish_rx.recv_timeout(Duration::from_secs(5));
         }
     })));

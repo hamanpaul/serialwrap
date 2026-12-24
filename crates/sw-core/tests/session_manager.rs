@@ -429,6 +429,8 @@ fn sticky_persisted_only_when_ready_and_path_unchanged() {
     m2.mgr
         .set_open_bridge_post_take_hook_for_test(Box::new(move || {
             let _ = open_enter_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &open_resume_rx);
             let _ = open_resume_rx.recv();
         }));
     m2.mgr.update_devices(&m2.snapshot());
@@ -651,12 +653,16 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
                 BY_ID,
                 Box::new(move || {
                     let _ = close_enter_tx.send(());
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &close_resume_rx);
                     let _ = close_resume_rx.recv();
                 }),
             );
             m.mgr
                 .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
                     let _ = open_enter_tx.send(());
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &open_resume_rx);
                     let _ = open_resume_rx.recv();
                 }));
             m.mgr.update_devices(&m.snapshot());
@@ -762,6 +768,8 @@ fn sticky_retarget_cancelled_before_and_after_take_never_reopens() {
             m.mgr
                 .set_open_bridge_post_take_hook_for_test(Box::new(move || {
                     let _ = open_enter_tx.send(());
+                    // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                    sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &open_resume_rx);
                     let _ = open_resume_rx.recv();
                 }));
             m.mgr.update_devices(&m.snapshot());
@@ -1573,7 +1581,8 @@ fn release_partial_in_flight_command_writes_single_aborted_meta() {
     };
     wait_until("command_aborted_in_flight META 落盤", || aborted() >= 1);
     // op runner 的 OpFinished 與 drain 回條先後不定：給雙方都完成的時間後再數。
-    std::thread::sleep(Duration::from_millis(300));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert_eq!(aborted(), 1, "META 應只寫一筆：{:?}", m.wal_rows());
 }
 
@@ -1644,7 +1653,8 @@ fn begin_shutdown_blocks_hotplug_open() {
         ack: None,
     });
     m2.mgr.bootstrap_attach();
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m2.settle("負向等待之前");
     assert_eq!(m2.state_of("COM0").as_deref(), Some("DETACHED"));
     assert_eq!(m2.serial.open_attempts(real2), 0);
 }
@@ -1691,7 +1701,8 @@ fn shutdown_includes_inflight_attach() {
         "shutdown 途中的新 handle 不得送出登入 probe TX"
     );
     let attempts = m.serial.open_attempts(new_real);
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert_eq!(
         m.serial.open_attempts(new_real),
         attempts,
@@ -2090,7 +2101,8 @@ fn wp510_a_orphan_released_record_materializes_placeholder() {
     let device_p = m.add_device_at("/s/by-id/usb-P", "/dev/ttyP");
     m.mgr.update_devices(&m.snapshot());
     m.mgr.bootstrap_attach();
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     for path in ["/dev/ttyG", "/dev/ttyO", "/dev/ttyP"] {
         assert_eq!(m.serial.open_attempts(path), 0, "RELEASED 不得 open {path}");
     }
@@ -2136,7 +2148,8 @@ fn wp510_a_placeholder_persists_across_restarts() {
 
         current.mgr.update_devices(&current.snapshot());
         current.mgr.bootstrap_attach();
-        std::thread::sleep(Duration::from_millis(100));
+        // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+        current.settle("負向等待之前");
         assert_eq!(current.serial.open_attempts("/dev/ttyG"), 0);
         assert!(current.serial.device("/dev/ttyG").take_tx().is_empty());
 
@@ -2607,6 +2620,8 @@ fn wp510_review_release_cancels_placeholder_attach_before_retirement() {
         &sid,
         Box::new(move || {
             let _ = pause_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &resume_rx);
             let _ = resume_rx.recv_timeout(Duration::from_secs(10));
         }),
     );
@@ -3819,7 +3834,8 @@ fn wp510_b_retirement_persist_enospc_keeps_placeholder_and_stops_handoff() {
     m.fs.fail_next_atomic_write(PalError::io(28, "[Errno 28] No space left on device"));
 
     let response = m.mgr.attach_released_placeholder(&sid, false);
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
 
     assert!(
         response.is_err(),
@@ -3926,7 +3942,8 @@ fn wp510_b_open_error_without_fallback_reserves_com_until_unplug() {
     );
 
     m.mgr.update_devices(&m.snapshot());
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert_eq!(m.serial.open_attempts(REAL), 2, "相同裝置快照不得重試");
     assert_eq!(m.mgr.com_for_by_id(BY_ID).as_deref(), Some("COM3"));
     assert!(m.device(REAL).take_tx().is_empty());
@@ -4280,7 +4297,8 @@ fn released_dynamic_materialize_template_fallback() {
     let device_u = m.add_device_at("/s/by-id/usb-U", "/dev/ttyU");
     m.mgr.update_devices(&m.snapshot());
     m.mgr.bootstrap_attach();
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert_eq!(m.serial.open_attempts("/dev/ttyR"), 0);
     assert_eq!(m.serial.open_attempts("/dev/ttyU"), 0, "佔位仍阻擋該 tty");
     assert!(device_r.take_tx().is_empty());
@@ -4471,7 +4489,8 @@ fn wp510_review9_release_during_existing_session_redetect_cancels_and_waits() {
     wait_until("取消的作業關閉 handle", || {
         m.device(&real).close_count() == closes_before + 1
     });
-    std::thread::sleep(Duration::from_millis(200));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert!(
         !m.device(&real).is_open(),
         "release 後不得留下開啟的 handle"
@@ -4575,7 +4594,8 @@ fn hotplug_invalidates_pending_attach_op_and_closes_unused_port() {
         .update_devices(&snapshot_without(&m, "/s/by-id/usb-D"));
     m.serial.release_open(&real);
     wait_until("未消費的 port 關閉", || dev.close_count() == 2);
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert_eq!(dev.open_count(), 2);
     assert!(dev.take_tx().is_empty(), "失效的 op 不得送出任何 TX");
     assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
@@ -4847,7 +4867,8 @@ fn dynamic_attach_skipped_during_shutdown_or_drain() {
     let real = m.real_of("/s/by-id/usb-N");
     m.mgr.update_devices(&m.snapshot());
     m.mgr.bootstrap_attach();
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert_eq!(m.mgr.counts().0, 0);
     assert_eq!(m.serial.open_attempts(&real), 0);
 
@@ -4864,7 +4885,8 @@ fn dynamic_attach_skipped_during_shutdown_or_drain() {
     wait_until("open 返回後關閉", || {
         m2.device(&real2).close_count() == 1
     });
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m2.settle("負向等待之前");
     assert_eq!(m2.mgr.counts().0, 0, "drain／shutdown 中不建立動態 session");
     assert!(
         m2.device(&real2).take_tx().is_empty(),
@@ -5272,7 +5294,8 @@ fn shutdown_gate_after_open_started_stops_bridge_without_tx() {
     wait_until("COM0 DETACHED", || {
         m.state_of("COM0").as_deref() == Some("DETACHED")
     });
-    std::thread::sleep(Duration::from_millis(200));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
     assert!(
         m.device(real).take_tx().is_empty(),
@@ -5417,7 +5440,8 @@ fn reattach_redetect_to_ready_does_not_write_sticky() {
         s_of(&m.session("COM0"), "profile_source").as_deref(),
         Some("detected")
     );
-    std::thread::sleep(Duration::from_millis(200));
+    // 測試決定性（二）T5：以靜止判定（manager、actor、開埠工作者都停在等待點）取代固定睡眠的負向等待。
+    m.settle("負向等待之前");
     assert!(
         m.load_state_now().profile_detected.is_empty(),
         "重新 attach 的再偵測到 READY 不得寫 sticky：{}",
@@ -5840,6 +5864,8 @@ fn wp510_review5_pause_open_bridge(m: &ManagerRig) -> crossbeam_channel::Sender<
     m.mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
             let _ = go_rx.recv_timeout(Duration::from_secs(10));
         }));
     let sid = m.mgr.resolve("gone-template:COM3").expect("佔位 session");
@@ -6032,6 +6058,8 @@ fn wp510_review6_finish_attach_op_rereads_close_failed_under_lock() {
         BY_ID,
         Box::new(move || {
             let _ = finish_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &finish_go_rx);
             let _ = finish_go_rx.recv_timeout(Duration::from_secs(10));
         }),
     );
@@ -6219,6 +6247,8 @@ fn wp510_review7_open_bridge_gate_rejects_late_unconfirmed_close() {
     m.mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
             let _ = go_rx.recv_timeout(Duration::from_secs(10));
         }));
     let formal = m.mgr.resolve("t:COM3").expect("正式 session");
@@ -6447,6 +6477,8 @@ fn test_placeholder_attach_bridge_opened_send_failure_close_failed_retains_block
 
     mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &resume_rx);
         let _ = resume_rx.recv();
     }));
 
@@ -6531,6 +6563,8 @@ fn test_placeholder_attach_bridge_opened_send_failure_closed_settles() {
 
     mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &resume_rx);
         let _ = resume_rx.recv();
     }));
 
@@ -6605,6 +6639,8 @@ fn wp510r_r3_wp5_1_shutdown_pre_take_close_failure_warns() {
     m.mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
             let _ = go_rx.recv_timeout(Duration::from_secs(10));
         }));
     let attached = rpc(m.mgr.attach_released_placeholder(&sid, false));
@@ -6703,6 +6739,8 @@ fn wp510r_r18_reaper_shutdown_finishes_accepted_reclaims_and_receipts() {
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
     m.mgr.set_reaper_cmd_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &resume_rx);
         let _ = resume_rx.recv();
     }));
     let reaper = m.mgr.reaper_cmd_sender_for_test();
@@ -6793,6 +6831,8 @@ fn wp510r_r18_repeated_panic_claims_real_w6_held_handle() {
         &old_sid,
         Box::new(move || {
             let _ = rematerialize_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &rematerialize_resume_rx);
             let _ = rematerialize_resume_rx.recv();
         }),
     );
@@ -7167,6 +7207,8 @@ fn wp510r_r17_w6_actor_exit_before_offer_adoption_reclaims_renamed_handle() {
         &old_sid,
         Box::new(move || {
             let _ = rematerialize_entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &rematerialize_resume_rx);
             let _ = rematerialize_resume_rx.recv();
         }),
     );
@@ -7383,6 +7425,7 @@ fn wp510r_r4_p8_e25b69c_2_redetect_release_stall_ledger_opening_then_released() 
     );
     assert!(!m.device(&real).is_open(), "沒有 IoWorker 持有 handle");
     assert_eq!(m.device(&real).tx_len(), tx_before, "取消後不得送 PROBE");
+    // 保留固定睡眠（測試決定性（二）T5 保留清單）：同 token 的終態由未追蹤的 custody closer 寫入，靜止判定看不到。
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(m.serial.open_attempts(&real), 2, "不得另開");
     assert_eq!(
@@ -7406,6 +7449,8 @@ fn wp510r_r4_w6_release_before_register_tombstone_aborts_open() {
         "/s/by-id/usb-D",
         Box::new(move || {
             let _ = entered_tx.send(());
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &go_rx);
             let _ = go_rx.recv_timeout(Duration::from_secs(10));
         }),
     );
@@ -8723,6 +8768,8 @@ fn i294_r15_handoff_replay_keeps_effect_guard_and_timeout_gate_on_current_rx() {
         &sid,
         Box::new(move || {
             open_entered_tx.send(()).expect("新 bridge 已 commit、BridgeOpened 尚未送達");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("session_manager 測試鉤子停住", &open_release_rx);
             open_release_rx.recv().expect("釋放 BridgeOpened 送達");
         }),
     );

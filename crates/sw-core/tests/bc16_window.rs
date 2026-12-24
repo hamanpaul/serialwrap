@@ -534,6 +534,8 @@ fn r2f4_bc16_reader_data_return_pause_keeps_mask() {
     let (release_tx, release_rx) = bounded(1);
     let before_mask: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = entered_tx.send(());
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("bc16_window 測試鉤子停住", &release_rx);
         release_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("測試釋放 read-return / mask 間 barrier");

@@ -1406,7 +1406,8 @@ fn human_line_timeout_sends_no_rescue_keys() {
         })
         .unwrap();
     rig.wait_for("ls 寫出", |r| r.wal_tx_payloads().iter().any(|p| p == b"ls\n"));
-    std::thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定取代固定 100 ms。
+    rig.settle("ls 寫出之後");
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let st = rig.get_state();
@@ -1416,7 +1417,8 @@ fn human_line_timeout_sends_no_rescue_keys() {
         assert!(Instant::now() < deadline, "逾時後應開 human lease：{st:?}");
         rig.clock.advance(Duration::from_millis(500));
         rig.send_control(ControlEvent::Tick);
-        std::thread::sleep(Duration::from_millis(20));
+        // 測試決定性（二）T5：以靜止判定取代固定 20 ms。
+        rig.settle("human line timeout 推進後");
     }
     let payloads = rig.wal_tx_payloads();
     assert!(!payloads.iter().any(|p| p == b"\x03" || p == b"\x04"), "human 命令不得送救援鍵：{payloads:?}");

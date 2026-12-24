@@ -343,7 +343,8 @@ fn in_flight_unknown_is_send_failed_no_resend() {
     assert_eq!(rec["status"], PyValue::from("error"));
     assert_eq!(rec["error_code"], PyValue::from("SEND_FAILED"));
     h.wait_state("RELEASED");
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定取代固定 50 ms 的負向等待。
+    h.settle("RELEASED 之後");
     assert_eq!(h.dev.write_calls(), writes, "release 後不得重送");
 }
 
@@ -376,7 +377,8 @@ fn in_flight_unknown_during_drain_is_send_failed_no_resend() {
     let attach = h.request(SessionRequest::DeviceAttach { force: false });
     assert_eq!(attach.get("ok"), Some(&PyValue::Bool(true)), "{attach:?}");
     h.wait_state("READY");
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定取代固定 50 ms。
+    h.settle("重新 READY 之後");
     let tx = h.dev.take_tx();
     assert!(
         !tx.windows(b"sleep 20".len()).any(|w| w == b"sleep 20"),
