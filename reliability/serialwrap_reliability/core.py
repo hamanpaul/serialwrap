@@ -265,13 +265,19 @@ def recover_boards(ctx: Any, boards: list[str], *, ready_timeout_s: float = 60.0
 
 
 def sweep_tmux(prefix: str) -> list[str]:
-    """掃掉 ``<prefix>-`` 開頭的殘留 tmux session。"""
-    cp = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True)
+    """掃掉 ``<prefix>-`` 開頭的殘留 tmux session；缺少 tmux 或命令失敗時靜默結束。"""
     killed: list[str] = []
+    try:
+        cp = subprocess.run(["tmux", "ls", "-F", "#{session_name}"], capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return killed
     for name in (cp.stdout or "").splitlines():
         name = name.strip()
         if name.startswith(f"{prefix}-"):
-            subprocess.run(["tmux", "kill-session", "-t", name], capture_output=True, text=True)
+            try:
+                subprocess.run(["tmux", "kill-session", "-t", name], capture_output=True, text=True)
+            except (OSError, subprocess.SubprocessError):
+                continue
             killed.append(name)
     return killed
 

@@ -225,6 +225,9 @@ class Plugin(PluginBase):
         }
 
     def evaluate(self, case: dict[str, Any], results: dict[str, Any]) -> bool:
+        case_id = str(case.get("id", "?"))
+        raw_attempt = case.get("_attempt_index", 1)
+        attempt_index = raw_attempt if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1 else 1
         result_dict = None
         for step_result in (results.get("steps") or {}).values():
             captured = (step_result or {}).get("captured") or {}
@@ -232,6 +235,8 @@ class Plugin(PluginBase):
                 result_dict = captured["regression"]
         if result_dict is None:
             case["_last_failure"] = {
+                "case_id": case_id,
+                "attempt_index": attempt_index,
                 "category": "",
                 "reason_code": "adapter_no_result",
                 "comment": "execute_step 未產出 regression 結果",
@@ -243,7 +248,11 @@ class Plugin(PluginBase):
             return True
         # SKIP 也走 payload（category=environment → FailEnv）：testpilot 無 Skip 分類，
         # 沿 reliability 實證慣例；report.md/json 內仍以 SKIP verdict 呈現。
-        case["_last_failure"] = payload
+        case["_last_failure"] = {
+            **payload,
+            "case_id": case_id,
+            "attempt_index": attempt_index,
+        }
         return False
 
     def teardown(self, case: dict[str, Any], topology: Any) -> None:

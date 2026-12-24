@@ -197,6 +197,8 @@ class Plugin(PluginBase):
 
     def evaluate(self, case: dict[str, Any], results: dict[str, Any]) -> bool:
         case_id = str(case.get("id", "?"))
+        raw_attempt = case.get("_attempt_index", 1)
+        attempt_index = raw_attempt if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt >= 1 else 1
         runner = self._longruns.pop(case_id, None)
         if runner is not None:
             result = runner.result()
@@ -210,6 +212,8 @@ class Plugin(PluginBase):
                     result_dict = captured["realhw"]
             if result_dict is None:
                 case["_last_failure"] = {
+                    "case_id": case_id,
+                    "attempt_index": attempt_index,
                     "category": "",
                     "reason_code": "adapter_no_result",
                     "comment": "execute_step 未產出 realhw 結果",
@@ -220,7 +224,11 @@ class Plugin(PluginBase):
         payload = core.failure_payload(result_dict)
         if payload is None:
             return True
-        case["_last_failure"] = payload
+        case["_last_failure"] = {
+            **payload,
+            "case_id": case_id,
+            "attempt_index": attempt_index,
+        }
         return False
 
     def teardown(self, case: dict[str, Any], topology: Any) -> None:
@@ -231,10 +239,19 @@ class Plugin(PluginBase):
         if self.ctx is None:
             return
         boards = [str(board["com"]) for board in self.ctx.cfg.get("boards", [])]
-        not_ready = core.recover_boards(self.ctx, boards)
-        if not_ready and self._broken_by is None:
-            self._broken_by = case_id
-        core.sweep_tmux(str(self.ctx.cfg.get("tmux_prefix") or "realhw"))
+        try:
+            not_ready = core.recover_boards(self.ctx, boards)
+        except Exception:
+            if self._broken_by is None:
+                self._broken_by = case_id
+        else:
+            if not_ready and self._broken_by is None:
+                self._broken_by = case_id
+        if shutil.which("tmux") is not None:
+            try:
+                core.sweep_tmux(str(self.ctx.cfg.get("tmux_prefix") or "realhw"))
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def verify_install(self) -> list[tuple[bool, str]]:
         cfg: dict[str, Any] | None = None
