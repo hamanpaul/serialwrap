@@ -3479,7 +3479,8 @@ impl SessionCore {
     }
 
     /// 開埠失敗的 unreleased 落盤結算（`attach_open_failed`）。落盤期間 session 已由別的事件接手（新的開埠、bridge、
-    /// 停止）時只回覆，不把狀態改回 DETACHED（0.5.3 收斂：DETACHED 卻持有 bridge 會讓登入結果被丟棄）。
+    /// 停止）時只回覆，不把狀態改回 DETACHED（0.5.3 收斂：DETACHED 卻持有 bridge 會讓登入結果被丟棄）。released 欄位已在
+    /// 開埠失敗當下清除（`attach_open_failed`），這裡不再碰。
     fn attach_failed_committed(
         &mut self,
         reply: Reply,
@@ -3494,27 +3495,15 @@ impl SessionCore {
             Ok(()) => {
                 if !moved_on {
                     self.release_persist_pending = false;
-                    self.released_by = None;
-                    self.released_at = None;
-                    self.released_reason = PyValue::Null;
                     self.pending_release = None;
                     self.set_state(SessionState::Detached, now);
                 }
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
             }
-            Err(error) => {
-                // Python `attach_device` 先在記憶體設 DETACHED 並清除 released provenance，再呼叫
-                // `_save_state()`；落盤失敗拋出時不回滾這些記憶體變更（`origin/main:sw_core/session_manager.py:3528-3560`）。
-                if !moved_on {
-                    self.released_by = None;
-                    self.released_at = None;
-                    self.released_reason = PyValue::Null;
-                }
-                vec![Effect::Reply(
-                    reply,
-                    Err(PyErr::value_error(error.py_message.clone())),
-                )]
-            }
+            Err(error) => vec![Effect::Reply(
+                reply,
+                Err(PyErr::value_error(error.py_message.clone())),
+            )],
         };
         if self.shutdown_requested
             && self.pending_commit.is_none()
@@ -7247,6 +7236,12 @@ impl SessionCore {
                 self.attached_real_path = None;
                 self.set_last_error(Some(failure_error), None);
                 self.set_state(SessionState::Detached, now);
+                // Python `attach_device` 先在記憶體設 DETACHED 並清除 released provenance，再呼叫 `_save_state()`；落盤失敗
+                // 拋出時不回滾（`origin/main:sw_core/session_manager.py:3528-3560`）。不得留到落盤回條才清：其間 session 可能
+                // 已由別的事件接手（插回後重開、新的 release），那時清除會漏清或清掉別人的值。
+                self.released_by = None;
+                self.released_at = None;
+                self.released_reason = PyValue::Null;
                 let id = self.next_commit();
                 // 前一次失敗的落盤可能還在等（其間又有 attach 開埠失敗）：各自排隊，各自回覆（Q2）。
                 self.attach_failed_commit.push(PendingAttachFailed {
