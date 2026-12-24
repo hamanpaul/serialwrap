@@ -1,0 +1,764 @@
+//! `serialwrapd` 的行程配置器（v053 裁決 M1～M5）。
+//!
+//! 只有 `crates/sw-daemon/src/main.rs` 以 `#[global_allocator]` 採用；CLI 與測試執行檔維持系統配置器。
+//!
+//! # Linux
+//!
+//! 全行程一個 dlmalloc heap、一把鎖（取代 glibc 每執行緒一個 arena），前面加每執行緒的小區塊快取：
+//!
+//! - 256 位元組以下、對齊 16 以下的請求以 16 位元組為一級走快取；落空時上鎖一次取 [`REFILL`] 個。
+//! - 每執行緒快取上限 [`THREAD_BUDGET`]，超過時該次釋放直接還 heap；執行緒結束時全部歸還。
+//! - 其餘請求上鎖後直接走 heap。
+//!
+//! 配置與釋放路徑的限制（M3）：
+//!
+//! - **不遞迴**：快取放在常數初始化、沒有解構子的 TLS（std 登記 TLS 解構子時可能配置記憶體）；歸還動作掛在
+//!   `pthread_key` 的解構函式。持有 heap 鎖期間只呼叫 dlmalloc 與它的 `mmap`／`mremap`／`munmap`。
+//! - **不 panic**：dlmalloc 帶大小的 `free`／`realloc` 會以 `assert!` 核對區塊大小；持鎖時 panic，panic hook 再配置就會自鎖，
+//!   所以一律用不核對的 `c_*` 介面。配置失敗回 null，由呼叫端走標準的 `handle_alloc_error`。
+//!
+//! fork 安全（M4）：glibc 的 malloc 在 fork 時會接管自己的鎖，這裡沒有。子行程在 fork 後、exec 前走到 heap 鎖，而鎖正由
+//! 別的執行緒持有時，就會永遠卡住。因此 `pre_exec` closure 與非同步訊號 handler 一律不得配置記憶體，由
+//! `tests/alloc_fork_safety.rs` 與 `tests/test_rust_allocator_guards.py` 守門。
+//!
+//! # 其他平台
+//!
+//! 逐一轉給 `std::alloc::System`，行為與沒有宣告 `#[global_allocator]` 相同。
+
+/// `serialwrapd` 的 `#[global_allocator]`；沒有環境變數或執行期開關（M5）。
+pub struct ProcessHeap;
+
+#[cfg(target_os = "linux")]
+// 先行測試用的骨架：尚無 dlmalloc、快取與歸還動作。
+#[allow(dead_code)]
+mod linux {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::cell::Cell;
+    use std::ptr;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use super::ProcessHeap;
+
+    /// 級距；也是 dlmalloc 保證的自然對齊（`2 * size_of::<usize>()`）。
+    const GRANULE: usize = 2 * size_of::<usize>();
+    const CLASSES: usize = 16;
+    /// 走快取的最大請求。
+    const MAX_SMALL: usize = 256;
+    /// 每執行緒快取的總量上限。
+    const THREAD_BUDGET: usize = 4096;
+    /// 快取落空時一次向 heap 取的個數（多取的放進快取），降低上鎖次數。
+    const REFILL: usize = 4;
+
+    const _: () = assert!(GRANULE * CLASSES == MAX_SMALL && GRANULE >= size_of::<*mut u8>());
+    // 有解構子的 TLS 會在首次使用時登記解構函式，可能配置記憶體而遞迴。
+    const _: () = assert!(!std::mem::needs_drop::<Cache>());
+
+    /// 骨架的後端。
+    struct Dlmalloc;
+    impl Dlmalloc {
+        const fn new() -> Self {
+            Self
+        }
+        unsafe fn c_memalign(&mut self, align: usize, size: usize) -> *mut u8 {
+            // SAFETY: `align` 是 2 的次方。
+            unsafe { libc::memalign(align.max(GRANULE), size) }.cast()
+        }
+        unsafe fn c_free(&mut self, block: *mut u8) {
+            // SAFETY: 由呼叫端保證。
+            unsafe { libc::free(block.cast()) }
+        }
+        unsafe fn c_realloc(&mut self, block: *mut u8, size: usize) -> *mut u8 {
+            // SAFETY: 由呼叫端保證。
+            unsafe { libc::realloc(block.cast(), size) }.cast()
+        }
+    }
+
+    static HEAP: Mutex<Dlmalloc> = Mutex::new(Dlmalloc::new());
+
+    /// 持有 heap 鎖期間的操作；全部只呼叫 dlmalloc 不會 panic 的 `c_*` 介面。
+    struct Heap(MutexGuard<'static, Dlmalloc>);
+
+    impl Heap {
+        fn lock() -> Self {
+            #[cfg(test)]
+            probe::count_lock();
+            // 持鎖期間沒有會 panic 的程式，中毒旗標不代表資料損壞。
+            Self(HEAP.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+
+        /// 配置失敗回 null。`align` 必須是 2 的次方。
+        fn take(&mut self, size: usize, align: usize) -> *mut u8 {
+            #[cfg(test)]
+            if probe::should_fail() {
+                return ptr::null_mut();
+            }
+            // SAFETY: `c_memalign` 對大小沒有前提，過大時回 null；`align` 來自合法的 `Layout`，必為 2 的次方。
+            let block = unsafe { self.0.c_memalign(align, size) };
+            #[cfg(test)]
+            probe::count_taken(block);
+            block
+        }
+
+        /// # Safety
+        ///
+        /// `block` 必須由本 heap 配置、尚未釋放，且之後不再使用。
+        unsafe fn give(&mut self, block: *mut u8) {
+            #[cfg(test)]
+            probe::count_given();
+            // SAFETY: 由呼叫端保證。
+            unsafe { self.0.c_free(block) }
+        }
+
+        /// 失敗回 null 且 `block` 仍有效；成功時 `block` 失效。
+        ///
+        /// # Safety
+        ///
+        /// `block` 必須由本 heap 配置且尚未釋放；結果只保證自然對齊，所以原請求的對齊不得超過 [`GRANULE`]。
+        unsafe fn resize(&mut self, block: *mut u8, new_size: usize) -> *mut u8 {
+            #[cfg(test)]
+            if probe::should_fail() {
+                return ptr::null_mut();
+            }
+            // SAFETY: 由呼叫端保證。
+            unsafe { self.0.c_realloc(block, new_size) }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        /// 尚未登記執行緒結束時的歸還動作。
+        New,
+        /// 已登記，可使用快取。
+        Active,
+        /// 登記中、登記失敗或執行緒結束中：一律直接走 heap，快取保持空的。
+        Direct,
+    }
+
+    /// 每執行緒快取。每一級是一條單向鏈，空閒區塊以自己的前 8 位元組存下一個指標；鏈上每塊都由 heap 以該級的大小配置。
+    struct Cache {
+        heads: [Cell<*mut u8>; CLASSES],
+        /// 鏈上區塊的總大小，恆 ≤ [`THREAD_BUDGET`]。
+        bytes: Cell<usize>,
+        phase: Cell<Phase>,
+    }
+
+    thread_local! {
+        static CACHE: Cache = const {
+            Cache {
+                heads: [const { Cell::new(ptr::null_mut()) }; CLASSES],
+                bytes: Cell::new(0),
+                phase: Cell::new(Phase::New),
+            }
+        };
+    }
+
+    const fn class_size(class: usize) -> usize {
+        class.saturating_add(1).saturating_mul(GRANULE)
+    }
+
+    /// 走快取的級別；不走快取回 `None`。大小 0 視為最小一級（`GlobalAlloc` 不允許，仍給出一致的結果）。
+    const fn class_of(size: usize, align: usize) -> Option<usize> {
+        if align <= GRANULE && size <= MAX_SMALL {
+            Some(size.saturating_sub(1) / GRANULE)
+        } else {
+            None
+        }
+    }
+
+    fn allocate(size: usize, align: usize) -> *mut u8 {
+        Heap::lock().take(class_of(size, align).map_or(size, class_size), align)
+    }
+
+    /// # Safety
+    ///
+    /// `block` 必須由本配置器以同一組 `size`、`align` 配置且尚未釋放，之後不再使用。
+    unsafe fn release(block: *mut u8, _size: usize, _align: usize) {
+        // SAFETY: 呼叫端保證區塊來自本 heap 且不再使用；快取沒有收下。
+        unsafe { Heap::lock().give(block) }
+    }
+
+    // `inline(never)`：fat LTO 會把快取路徑展開到每個配置點，daemon 會多出數十 KB。
+    //
+    // SAFETY: 回傳的區塊不是 null 就至少有請求的大小與對齊（小區塊取整級、自然對齊 16；其餘由 `c_memalign` 保證），
+    // 在釋放前不會再交給別人：快取只由本執行緒存取，heap 由鎖序列化。四個入口都不會 unwind。
+    unsafe impl GlobalAlloc for ProcessHeap {
+        #[inline(never)]
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            allocate(layout.size(), layout.align())
+        }
+
+        #[inline(never)]
+        unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+            // SAFETY: 由 `GlobalAlloc::dealloc` 的呼叫端保證。
+            unsafe { release(block, layout.size(), layout.align()) }
+        }
+
+        #[inline(never)]
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let block = allocate(layout.size(), layout.align());
+            if !block.is_null() {
+                // 在鎖外清零。SAFETY: 區塊至少有 `layout.size()` 位元組，剛配置、沒有其他使用者。
+                unsafe { block.write_bytes(0, layout.size()) };
+            }
+            block
+        }
+
+        #[inline(never)]
+        unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let (size, align) = (layout.size(), layout.align());
+            match (class_of(size, align), class_of(new_size, align)) {
+                (Some(old), Some(new)) if old == new => return block,
+                // SAFETY: 兩邊都不是小區塊，`block` 直接來自 heap；對齊不超過自然對齊，由 `GlobalAlloc::realloc` 的呼叫端保證仍有效。
+                (None, None) if align <= GRANULE => return unsafe { Heap::lock().resize(block, new_size) },
+                _ => {}
+            }
+            // 跨級、大小區塊互換，或對齊超過自然對齊：另外配置再搬。
+            let moved = allocate(new_size, align);
+            if !moved.is_null() {
+                // SAFETY: 新舊區塊不重疊，複製長度不超過任一方；搬完後舊區塊不再使用。
+                unsafe {
+                    ptr::copy_nonoverlapping(block, moved, size.min(new_size));
+                    release(block, size, align);
+                }
+            }
+            moved
+        }
+    }
+
+    /// 單元測試用的計數與故障注入；不進任何產品執行檔。
+    #[cfg(test)]
+    mod probe {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicIsize, Ordering};
+
+        /// 已向 heap 取用、尚未歸還的區塊數（含停在各執行緒快取裡的）。
+        static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+        thread_local! {
+            static LOCKS: Cell<usize> = const { Cell::new(0) };
+            /// 還可以成功幾次；`None` 表示不注入失敗。
+            static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+            static NO_KEY: Cell<bool> = const { Cell::new(false) };
+        }
+
+        pub(super) fn count_lock() {
+            LOCKS.set(LOCKS.get() + 1);
+        }
+
+        pub(super) fn count_taken(block: *mut u8) {
+            if !block.is_null() {
+                LIVE.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        pub(super) fn count_given() {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn should_fail() -> bool {
+            match FAIL_AFTER.get() {
+                None => false,
+                Some(0) => true,
+                Some(left) => {
+                    FAIL_AFTER.set(Some(left - 1));
+                    false
+                }
+            }
+        }
+
+        pub(super) fn key_unavailable() -> bool {
+            NO_KEY.get()
+        }
+
+        /// 本執行緒取 heap 鎖的次數。
+        pub(super) fn locks() -> usize {
+            LOCKS.get()
+        }
+
+        pub(super) fn live() -> isize {
+            LIVE.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn fail_after(successes: Option<usize>) {
+            FAIL_AFTER.set(successes);
+        }
+
+        pub(super) fn deny_key() {
+            NO_KEY.set(true);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        use super::*;
+
+        /// Miri 逐指令解譯，次數縮小。
+        const fn times(native: usize, miri: usize) -> usize {
+            if cfg!(miri) {
+                miri
+            } else {
+                native
+            }
+        }
+
+        /// 未歸還區塊數是全行程的計數，所以測試逐一執行。
+        fn serial() -> MutexGuard<'static, ()> {
+            static GATE: Mutex<()> = Mutex::new(());
+            GATE.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// 在新執行緒（快取全空）執行，並等到執行緒結束的歸還動作也跑完。
+        fn on_fresh_thread<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+            std::thread::scope(|scope| scope.spawn(work).join().unwrap())
+        }
+
+        /// 一塊寫滿圖樣的區塊；讀寫都涵蓋請求的每個位元組。
+        struct Block {
+            at: *mut u8,
+            layout: Layout,
+            seed: u8,
+        }
+        // SAFETY: 測試把整塊的所有權移交給另一條執行緒，不會同時存取。
+        unsafe impl Send for Block {}
+
+        impl Block {
+            fn new(size: usize, align: usize, seed: u8) -> Self {
+                let layout = Layout::from_size_align(size, align).unwrap();
+                // SAFETY: 本配置器接受大小 0（視為最小一級）；其餘符合 `alloc` 的前提。
+                let at = unsafe { ProcessHeap.alloc(layout) };
+                assert!(!at.is_null() && at.addr().is_multiple_of(align), "{layout:?}");
+                let block = Self { at, layout, seed };
+                block.fill();
+                block
+            }
+
+            fn fill(&self) {
+                for offset in 0..self.layout.size() {
+                    // SAFETY: `offset` 在請求的大小內。
+                    unsafe { self.at.add(offset).write(self.seed ^ offset as u8) };
+                }
+            }
+
+            fn check(&self, len: usize) {
+                for offset in 0..len {
+                    // SAFETY: `offset` 在請求的大小內，且已由 `fill` 寫入。
+                    let found = unsafe { self.at.add(offset).read() };
+                    assert_eq!(found, self.seed ^ offset as u8, "{:?} 第 {offset} 位元組", self.layout);
+                }
+            }
+
+            /// 失敗時回傳 false，原區塊不變。
+            fn resize(&mut self, new_size: usize) -> bool {
+                // SAFETY: 區塊以 `self.layout` 配置且未釋放。
+                let moved = unsafe { ProcessHeap.realloc(self.at, self.layout, new_size) };
+                if moved.is_null() {
+                    self.check(self.layout.size());
+                    return false;
+                }
+                assert!(moved.addr().is_multiple_of(self.layout.align()));
+                let kept = self.layout.size().min(new_size);
+                self.at = moved;
+                self.layout = Layout::from_size_align(new_size, self.layout.align()).unwrap();
+                self.check(kept);
+                self.fill();
+                true
+            }
+
+            fn free(self) {
+                self.check(self.layout.size());
+                // SAFETY: 區塊以 `self.layout` 配置且未釋放；`self` 已被消耗。
+                unsafe { ProcessHeap.dealloc(self.at, self.layout) }
+            }
+        }
+
+        /// 本執行緒快取的（記帳位元組數，沿鏈實算位元組數）。
+        fn cached() -> (usize, usize) {
+            CACHE.with(|cache| {
+                let mut actual = 0;
+                for (class, head) in cache.heads.iter().enumerate() {
+                    let mut block = head.get();
+                    while !block.is_null() {
+                        actual += class_size(class);
+                        // SAFETY: 鏈上區塊的前 8 位元組是下一個指標。
+                        block = unsafe { block.cast::<*mut u8>().read() };
+                    }
+                }
+                (cache.bytes.get(), actual)
+            })
+        }
+
+        /// 兩種算法必須一致且不超過上限，回傳目前快取量。
+        fn cached_within_budget() -> usize {
+            let (recorded, actual) = cached();
+            assert_eq!(recorded, actual, "記帳與鏈上實際大小不符");
+            assert!(actual <= THREAD_BUDGET, "快取 {actual} 位元組，超過上限");
+            actual
+        }
+
+        struct Random(u64);
+        impl Random {
+            fn below(&mut self, limit: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % limit as u64) as usize
+            }
+        }
+
+        #[test]
+        fn class_table_covers_boundaries() {
+            for (size, align, expected) in [
+                (0, 1, Some(0)),
+                (1, 1, Some(0)),
+                (16, 16, Some(0)),
+                (17, 8, Some(1)),
+                (32, 16, Some(1)),
+                (240, 1, Some(14)),
+                (241, 1, Some(15)),
+                (256, 16, Some(15)),
+                (257, 1, None),
+                (1, 32, None),
+                (256, 32, None),
+                (usize::MAX, 1, None),
+            ] {
+                assert_eq!(class_of(size, align), expected, "大小 {size}、對齊 {align}");
+                if let Some(class) = expected {
+                    assert!(class < CLASSES && size <= class_size(class));
+                }
+            }
+        }
+
+        #[test]
+        fn every_size_and_alignment_is_usable() {
+            let _gate = serial();
+            let baseline = probe::live();
+            on_fresh_thread(|| {
+                for align in [1, 2, 8, 16, 32, 64, 4096] {
+                    for size in (0..=300).step_by(times(1, 23)).chain([1023, 4096, 70_000]) {
+                        let first = Block::new(size, align, 0x5a);
+                        let second = Block::new(size, align, 0xa5);
+                        first.free();
+                        // 剛寫過圖樣的區塊會被重用；清零配置必須真的清掉。
+                        let layout = Layout::from_size_align(size, align).unwrap();
+                        // SAFETY: 同 `Block::new`。
+                        let zeroed = unsafe { ProcessHeap.alloc_zeroed(layout) };
+                        assert!(!zeroed.is_null() && zeroed.addr().is_multiple_of(align));
+                        for offset in 0..size {
+                            // SAFETY: `offset` 在請求的大小內，且已清零。
+                            assert_eq!(unsafe { zeroed.add(offset).read() }, 0, "{layout:?}");
+                        }
+                        // SAFETY: 以同一組 layout 配置，只釋放一次。
+                        unsafe { ProcessHeap.dealloc(zeroed, layout) };
+                        second.free();
+                    }
+                }
+            });
+            assert_eq!(probe::live(), baseline);
+        }
+
+        #[test]
+        fn realloc_across_classes_keeps_contents() {
+            let _gate = serial();
+            let baseline = probe::live();
+            on_fresh_thread(|| {
+                let sizes = [1, 16, 17, 255, 256, 257, 4096, 70_000];
+                for align in [1, 16, 64] {
+                    for from in sizes {
+                        for to in sizes {
+                            let mut block = Block::new(from, align, 0x3c);
+                            assert!(block.resize(to));
+                            block.free();
+                            cached_within_budget();
+                        }
+                    }
+                }
+            });
+            assert_eq!(probe::live(), baseline);
+        }
+
+        /// H1：暖機後的小區塊配置與釋放不上鎖。
+        #[test]
+        fn warm_small_blocks_never_lock() {
+            let _gate = serial();
+            for class in 0..CLASSES {
+                let locks = on_fresh_thread(|| {
+                    let size = class_size(class);
+                    Block::new(size, 16, 1).free();
+                    let warmed = probe::locks();
+                    for round in 0..times(10_000, 50) {
+                        Block::new(size, 16, round as u8).free();
+                    }
+                    probe::locks() - warmed
+                });
+                assert_eq!(locks, 0, "{} 位元組級", class_size(class));
+            }
+        }
+
+        /// 落空時一次上鎖多取幾塊，連續配置的上鎖次數才會低於配置次數。
+        #[test]
+        fn refill_batches_blocks_under_one_lock() {
+            let _gate = serial();
+            on_fresh_thread(|| {
+                let before = probe::locks();
+                let blocks: Vec<_> = (0..REFILL * 8).map(|_| Block::new(48, 8, 7)).collect();
+                assert_eq!(probe::locks() - before, 8);
+                blocks.into_iter().for_each(Block::free);
+            });
+        }
+
+        /// H2：隨機操作的每一步，快取都不超過上限且記帳正確。
+        #[test]
+        fn cache_never_exceeds_budget() {
+            let _gate = serial();
+            let baseline = probe::live();
+            let peak = on_fresh_thread(|| {
+                let mut random = Random(0x9e37_79b9_7f4a_7c15);
+                let mut held = Vec::new();
+                let mut peak = 0;
+                for step in 0..times(20_000, 400) {
+                    if held.len() < 200 && random.below(2) == 0 {
+                        held.push(Block::new(random.below(300), 1 << random.below(6), step as u8));
+                    } else if !held.is_empty() {
+                        let mut block = held.swap_remove(random.below(held.len()));
+                        if random.below(4) == 0 {
+                            assert!(block.resize(random.below(300)));
+                        }
+                        block.free();
+                    }
+                    peak = peak.max(cached_within_budget());
+                }
+                held.into_iter().for_each(Block::free);
+                peak.max(cached_within_budget())
+            });
+            assert!(peak > THREAD_BUDGET / 2, "快取最多只有 {peak} 位元組，沒有測到上限附近");
+            assert_eq!(probe::live(), baseline);
+        }
+
+        /// H2：由別的執行緒釋放時，區塊進釋放者的快取，同樣受上限約束。
+        #[test]
+        fn cross_thread_frees_respect_budget() {
+            let _gate = serial();
+            let baseline = probe::live();
+            let (sender, receiver) = mpsc::sync_channel(64);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    for index in 0..times(4_000, 200) {
+                        sender.send(Block::new(index % 280, 8, index as u8)).unwrap();
+                    }
+                });
+                let freed = scope.spawn(move || {
+                    let mut peak = 0;
+                    for block in receiver {
+                        block.free();
+                        peak = peak.max(cached_within_budget());
+                    }
+                    peak
+                });
+                assert!(freed.join().unwrap() > THREAD_BUDGET / 2);
+            });
+            // 作用域結束只保證 closure 返回；生產者的歸還動作可能還在跑。
+            wait_until(|| probe::live() == baseline);
+        }
+
+        fn wait_until(done: impl Fn() -> bool) {
+            for _ in 0..10_000 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("等待逾時");
+        }
+
+        /// H3：執行緒結束時歸還全部快取；反覆建立執行緒不累積。
+        #[test]
+        fn finished_threads_leave_nothing_behind() {
+            let _gate = serial();
+            let baseline = probe::live();
+            for _ in 0..times(1_000, 20) {
+                let kept = on_fresh_thread(|| {
+                    let blocks: Vec<_> = (0..40).map(|index| Block::new(index * 7, 8, 9)).collect();
+                    blocks.into_iter().for_each(Block::free);
+                    cached_within_budget()
+                });
+                assert!(kept > 0, "結束前快取應有內容，否則沒有測到歸還");
+                assert_eq!(probe::live(), baseline);
+            }
+        }
+
+        /// H3：區塊的主人先結束，之後才由別的執行緒釋放。
+        #[test]
+        fn blocks_outlive_their_thread() {
+            let _gate = serial();
+            let baseline = probe::live();
+            let blocks = on_fresh_thread(|| (0..64).map(|index| Block::new(index * 9, 8, 3)).collect::<Vec<_>>());
+            let addresses: HashSet<_> = blocks.iter().map(|block| block.at.addr()).collect();
+            assert_eq!(addresses.len(), blocks.len());
+            on_fresh_thread(|| blocks.into_iter().for_each(Block::free));
+            assert_eq!(probe::live(), baseline);
+        }
+
+        /// H3：歸還動作跑完後，同一執行緒的其他解構函式仍可配置與釋放，而且不會再留在快取裡。
+        #[test]
+        fn frees_after_retirement_go_straight_to_the_heap() {
+            struct FreeOnDrop(Cell<Option<Block>>);
+            impl Drop for FreeOnDrop {
+                fn drop(&mut self) {
+                    self.0.take().unwrap().free();
+                    Block::new(100, 8, 4).free();
+                }
+            }
+            thread_local!(static STD_TLS: FreeOnDrop = const { FreeOnDrop(Cell::new(None)) });
+
+            static AFTER_RETIREMENT: AtomicUsize = AtomicUsize::new(0);
+            unsafe extern "C" fn late(value: *mut libc::c_void) {
+                // SAFETY: 值由下方的 `Box::into_raw` 交出，只在這裡收回一次。
+                let block = *unsafe { Box::from_raw(value.cast::<Block>()) };
+                let retired = CACHE.with(|cache| cache.phase.get() == Phase::Direct);
+                block.free();
+                Block::new(24, 8, 6).free();
+                if retired && cached() == (0, 0) {
+                    AFTER_RETIREMENT.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let _gate = serial();
+            // 先讓配置器建立自己的 key；較晚建立的 key 由 glibc 較晚呼叫。
+            on_fresh_thread(|| Block::new(8, 8, 0).free());
+            let baseline = probe::live();
+            let mut key: libc::pthread_key_t = 0;
+            // SAFETY: `key` 是有效的輸出位置，`late` 在行程存續期間有效。
+            assert_eq!(unsafe { libc::pthread_key_create(&mut key, Some(late)) }, 0);
+            on_fresh_thread(|| {
+                STD_TLS.with(|slot| slot.0.set(Some(Block::new(40, 8, 5))));
+                let value = Box::into_raw(Box::new(Block::new(200, 8, 2)));
+                // SAFETY: `key` 剛建立；`value` 的所有權移交給 `late`。
+                assert_eq!(unsafe { libc::pthread_setspecific(key, value.cast()) }, 0);
+            });
+            // SAFETY: 之後沒有執行緒再使用這個 key。
+            assert_eq!(unsafe { libc::pthread_key_delete(key) }, 0);
+            assert_eq!(AFTER_RETIREMENT.load(Ordering::SeqCst), 1);
+            assert_eq!(probe::live(), baseline);
+        }
+
+        #[test]
+        fn exhausted_heap_returns_null_and_recovers() {
+            let _gate = serial();
+            let baseline = probe::live();
+            on_fresh_thread(|| {
+                for (size, align) in [(64, 8), (64, 64), (5_000, 8)] {
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    probe::fail_after(Some(0));
+                    // SAFETY: 大小非 0。
+                    assert!(unsafe { ProcessHeap.alloc(layout) }.is_null());
+                    // SAFETY: 同上；失敗時不得清零 null。
+                    assert!(unsafe { ProcessHeap.alloc_zeroed(layout) }.is_null());
+                    probe::fail_after(None);
+                    Block::new(size, align, 8).free();
+                }
+                // 補貨中途失敗：第一塊照樣交出，已取得的留在快取。
+                for successes in 1..REFILL {
+                    let before = cached_within_budget();
+                    probe::fail_after(Some(successes));
+                    let block = Block::new(100 + successes * 16, 8, 8);
+                    probe::fail_after(None);
+                    let gained = cached_within_budget() - before;
+                    assert_eq!(gained, (successes - 1) * class_size(class_of(100 + successes * 16, 8).unwrap()));
+                    block.free();
+                }
+            });
+            assert_eq!(probe::live(), baseline);
+        }
+
+        #[test]
+        fn failed_realloc_keeps_the_original_block() {
+            let _gate = serial();
+            let baseline = probe::live();
+            on_fresh_thread(|| {
+                for (from, to, align) in [(32, 200, 8), (200, 5_000, 8), (5_000, 90_000, 8), (5_000, 100, 8), (64, 128, 64)] {
+                    let mut block = Block::new(from, align, 0x77);
+                    probe::fail_after(Some(0));
+                    assert!(!block.resize(to), "{from}→{to}");
+                    probe::fail_after(None);
+                    assert!(block.resize(to));
+                    block.free();
+                }
+            });
+            assert_eq!(probe::live(), baseline);
+        }
+
+        /// 作業系統真的給不出記憶體時（不是注入），同樣回 null 而不 panic。
+        #[test]
+        fn impossible_sizes_return_null() {
+            let _gate = serial();
+            for size in [isize::MAX as usize & !4095, 1 << 62] {
+                for align in [1, 4096] {
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    // SAFETY: 大小非 0。
+                    assert!(unsafe { ProcessHeap.alloc(layout) }.is_null());
+                    let mut block = Block::new(300, align, 1);
+                    // SAFETY: 區塊有效；`size` 進位到對齊後不超過 `isize::MAX`。
+                    assert!(unsafe { ProcessHeap.realloc(block.at, block.layout, size) }.is_null());
+                    assert!(block.resize(400));
+                    block.free();
+                }
+            }
+        }
+
+        /// 無法登記歸還動作時不得使用快取，否則執行緒結束就洩漏。
+        #[test]
+        fn without_exit_hook_the_cache_stays_empty() {
+            let _gate = serial();
+            let baseline = probe::live();
+            on_fresh_thread(|| {
+                probe::deny_key();
+                let before = probe::locks();
+                for size in [8, 256, 300] {
+                    Block::new(size, 8, 2).free();
+                    assert_eq!(cached(), (0, 0));
+                    assert_eq!(probe::live(), baseline);
+                }
+                assert_eq!(probe::locks() - before, 6);
+            });
+        }
+    }
+}
+
+/// Windows 等平台：維持系統配置器。四個方法都要轉，否則清零與重新配置會落到 `GlobalAlloc` 較慢的預設實作。
+#[cfg(not(target_os = "linux"))]
+mod system {
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    use super::ProcessHeap;
+
+    // SAFETY: 四個方法都以相同引數轉給 `System`，契約由它保證。
+    unsafe impl GlobalAlloc for ProcessHeap {
+        #[inline]
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: 由呼叫端保證。
+            unsafe { System.alloc(layout) }
+        }
+
+        #[inline]
+        unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+            // SAFETY: 由呼叫端保證；區塊來自 `System`。
+            unsafe { System.dealloc(block, layout) }
+        }
+
+        #[inline]
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: 由呼叫端保證。
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        #[inline]
+        unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: 由呼叫端保證；區塊來自 `System`。
+            unsafe { System.realloc(block, layout, new_size) }
+        }
+    }
+}

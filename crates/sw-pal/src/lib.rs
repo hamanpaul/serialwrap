@@ -18,6 +18,7 @@ pub mod device_watcher;
 #[cfg(feature = "test-fakes")]
 pub mod fakes;
 pub mod fs_ops;
+pub mod heap;
 pub mod lock;
 pub mod osstr;
 pub mod path_norm;
