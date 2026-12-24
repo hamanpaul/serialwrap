@@ -504,7 +504,7 @@ class TestRxOffsetBoundedBuffer(unittest.TestCase):
         pre = bridge.rx_snapshot_len()
         bridge._append_rx_text(self.RESPONSE)  # 跨界 → 觸發前端修剪
         self.assertTrue(
-            bridge.wait_for_regex_from(r"root@prplOS", pre, 0.5),
+            bridge.wait_for_regex_from(r"root@prplOS", pre, EVENT_WAIT_S),
             "跨界修剪後 prompt 匹配不到（#158 回歸：offset 語意被修剪破壞）",
         )
         self.assertEqual(bridge.rx_text_from(pre), self.RESPONSE.decode("utf-8"))
@@ -516,7 +516,7 @@ class TestRxOffsetBoundedBuffer(unittest.TestCase):
         pre = bridge.rx_snapshot_len()
         bridge._append_rx_text(self.RESPONSE)
         self.assertTrue(
-            bridge.wait_for_regex_from(r"root@prplOS", pre, 0.5),
+            bridge.wait_for_regex_from(r"root@prplOS", pre, EVENT_WAIT_S),
             "飽和緩衝下 prompt 匹配不到（#158 回歸）",
         )
         self.assertEqual(bridge.rx_text_from(pre), self.RESPONSE.decode("utf-8"))

@@ -8,10 +8,13 @@
 * 名稱含 wait／join 或以 ``recv_until``／``read_until`` 結尾的輔助函式帶 ``timeout``／``deadline``
   參數（關鍵字，或同檔、``tests/`` 內匯入模組所定義的位置參數）；
 * ``time.monotonic() + n``（或 ``t0 = time.monotonic()`` 之後的 ``t0 + n``）這類期限、
-  ``while time.monotonic() - t0 < n``，以及 ``for _ in range(k): …sleep(x)／wait(x)`` 次數限時輪詢。
+  ``while time.monotonic() - t0 < n``，以及 ``for _ in range(k)``／``range(a, b)`` 內
+  ``sleep(x)``／``wait(x)`` 的次數限時輪詢；
+* 產品的有界等待 ``wait_for_regex``（逾時為第 2 個位置參數）與 ``wait_for_regex_from``（第 3 個），
+  以及 ``subprocess.run``／``check_output``／``call``／``check_call`` 的 ``timeout=``。
 
 常數解析涵蓋字面值、模組與函式內常數、參數預設值、類別屬性與 ``self.x`` 賦值、``tests/`` 內模組的
-匯入與四則運算；賦值含串接（``a = b = 1.0``）與等長 tuple／list 解包。名稱依 Python 作用域解析：
+匯入（含 ``from tests import wait_limits`` 這種子模組匯入）與四則運算；賦值含串接（``a = b = 1.0``）與等長 tuple／list 解包。名稱依 Python 作用域解析：
 巢狀函式的區域變數不影響外層、類別屬性在方法內只能經 ``self.``／``cls.``／類別名取得；同一作用域
 多次賦值（含參數預設值後重新賦值）取解析得到的最小值（``acquire`` 的 ``-1`` 視為不設限）。
 解析不到的值（產品常數、執行期變數、函式呼叫與條件運算式的結果、迴圈變數、``+=``）不在本守門
@@ -41,7 +44,10 @@ FROZEN_PREFIX = "contract_blackbox/"
 
 #: 方法名稱 → 逾時在位置參數中的索引。
 _METHODS = {"wait": 0, "join": 0, "result": 0, "wait_for": 1, "acquire": 1, "get": 1, "communicate": 1,
-            "finish_drain": 0, "join_reprobe_workers": 0, "flush_for_test": 0}
+            "finish_drain": 0, "join_reprobe_workers": 0, "flush_for_test": 0,
+            "wait_for_regex": 1, "wait_for_regex_from": 2}
+#: ``subprocess`` 的等待函式：逾時只能以 ``timeout=`` 關鍵字傳入。
+_SUBPROCESS_WAITS = {"run", "check_output", "call", "check_call"}
 #: 逾時之後還可以帶其他位置參數的方法；其餘要求引數個數剛好（避免把 ``str.join`` 之類誤判）。
 _EXTRA_ARGS_OK = {"finish_drain"}
 _HELPER_NAME = re.compile(r"(^|_)(wait|join)|(^|_)(recv|read)_until$", re.IGNORECASE)
@@ -142,14 +148,18 @@ def _assigned(statements: list[ast.stmt], env: dict[str, float], seeds: dict[str
 
 
 def _instance_attributes(methods: list[ast.stmt], env: dict[str, float]) -> dict[str, float]:
-    """各方法內 ``self.x = 常數`` 的值；多處賦值取最小值。"""
+    """各方法內 ``self.x = 常數`` 的值；多處賦值取最小值。
+
+    ``env`` 是方法看得到的名稱（模組層常數與已加前綴的類別屬性，不含裸名類別屬性）；
+    同一批 ``self.a = 1.0; self.b = self.a`` 以已解析的 ``out`` 回頭求值。
+    """
     out: dict[str, float] = {}
     for method in methods:
         if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for node in _scope_nodes(method.body):
             for target, value in _bindings(node):
-                number = _value(value, env)
+                number = _value(value, {**env, **out})
                 if (number is not None and isinstance(target, ast.Attribute)
                         and isinstance(target.value, ast.Name) and target.value.id == "self"):
                     key = f"self.{target.attr}"
@@ -186,6 +196,9 @@ def _imported_signatures(tree: ast.Module, root: Path) -> dict[str, list[str]]:
             for alias in node.names:
                 if alias.name in signatures:
                     out[alias.asname or alias.name] = signatures[alias.name]
+                else:  # ``from tests import wait_limits``：alias 本身是子模組
+                    for key, names in _module_signatures(root, f"{node.module}.{alias.name}").items():
+                        out.setdefault(key, names)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 for key, names in _module_signatures(root, alias.name).items():
@@ -201,6 +214,9 @@ def _module_env(tree: ast.Module, root: Path) -> dict[str, float]:
             for alias in node.names:
                 if alias.name in constants:
                     env[alias.asname or alias.name] = constants[alias.name]
+                else:  # ``from tests import wait_limits``：alias 本身是子模組
+                    for key, number in _module_constants(root, f"{node.module}.{alias.name}").items():
+                        env[f"{alias.asname or alias.name}.{key}"] = number
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 for key, number in _module_constants(root, alias.name).items():
@@ -235,6 +251,9 @@ def _requested_timeout(call: ast.Call, env: dict[str, float], signatures: dict[s
     func = call.func
     name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
     keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg}
+    if (isinstance(func, ast.Attribute) and name in _SUBPROCESS_WAITS
+            and isinstance(func.value, ast.Name) and func.value.id == "subprocess"):
+        return _value(keywords["timeout"], env) if "timeout" in keywords else None
     if isinstance(func, ast.Attribute) and name in _METHODS:
         for key in ("timeout", "timeout_s", "timeout_sec"):
             if key in keywords:
@@ -276,7 +295,7 @@ def _range_poll(loop: ast.For) -> list[ast.AST] | None:
     """``for _ in range(k)`` 且本層有 ``break``／``return`` 時回傳本層節點，否則 ``None``。"""
     iterator = loop.iter
     if not (isinstance(iterator, ast.Call) and getattr(iterator.func, "id", "") == "range"
-            and len(iterator.args) == 1):
+            and len(iterator.args) in (1, 2)):
         return None
     inner = [node for stmt in loop.body for node in _own_nodes(stmt)]
     return inner if any(isinstance(node, (ast.Break, ast.Return)) for node in inner) else None
@@ -292,12 +311,19 @@ def _pauses(nodes: list[ast.AST]) -> list[ast.Call]:
     ]
 
 
+def _range_count(iterator: ast.Call, env: dict[str, float]) -> float | None:
+    """``range(stop)``／``range(start, stop)`` 的次數；解析不到回 ``None``。"""
+    stop = _value(iterator.args[-1], env)
+    start = _value(iterator.args[0], env) if len(iterator.args) == 2 else 0.0
+    return None if stop is None or start is None else max(stop - start, 0.0)
+
+
 def _poll_budget(loop: ast.For, env: dict[str, float]) -> float | None:
     """次數限時輪詢的總時間上限。"""
     inner = _range_poll(loop)
     if inner is None:
         return None
-    count = _value(loop.iter.args[0], env)  # type: ignore[attr-defined]
+    count = _range_count(loop.iter, env)  # type: ignore[arg-type]
     seconds = [_value(call.args[0] if call.args else call.keywords[0].value, env) for call in _pauses(inner)]
     if count is None or not seconds or any(value is None for value in seconds):
         return None
@@ -343,7 +369,7 @@ class _Scanner(ast.NodeVisitor):
         for name, number in self.class_names.items():
             for prefix in ("self.", "cls.", f"{node.name}."):
                 self.env[prefix + name] = number
-        for key, number in _instance_attributes(node.body, body_env).items():
+        for key, number in _instance_attributes(node.body, self.env).items():
             self.env[key] = _shorter(number, self.env.get(key, number))
         self.scope.append(node.name)
         self.generic_visit(node)
@@ -575,7 +601,7 @@ FROZEN_COUNTS: dict[str, int] = {
     'contract_blackbox/test_bb_l15_wire_payloads.py': 3,
     'contract_blackbox/test_cli_mgmt_setup.py': 2,
     'contract_blackbox/test_cli_mgmt_supervision_switch.py': 1,
-    'contract_blackbox/test_cli_mgmt_update.py': 21,
+    'contract_blackbox/test_cli_mgmt_update.py': 22,
     'contract_blackbox/test_p7_quiet_reconfirm.py': 1,
     'contract_blackbox/test_s24_file_transfer.py': 1,
     'contract_blackbox/test_s24_flash_endpoint.py': 4,
@@ -674,6 +700,21 @@ def test_tests_tree_has_no_unlisted_short_waits() -> None:
     "class C:\n    def setUp(self):\n        self.limit = 1.0\n    def f(self):\n        assert self.ev.wait(self.limit)",
     "class C:\n    LIMIT = 1.0\n    def f(self, timeout=LIMIT):\n        assert self.ev.wait(timeout)",
     "def f(timeout=-1):\n    if fast:\n        timeout = 1.0\n    lock.acquire(timeout=timeout)",
+    "assert bridge.wait_for_regex(pat, 0.5)",
+    "assert bridge.wait_for_regex(pat, timeout_s=0.5)",
+    "assert bridge.wait_for_regex_from(pat, pre, 0.5)",
+    "assert bridge.wait_for_regex_from(pat, pre, timeout_s=0.5)",
+    "class C:\n    LIMIT = 1.0\n    def setUp(self):\n        self.limit = self.LIMIT\n    def f(self):\n        ev.wait(self.limit)",
+    "class C:\n    LIMIT = 1.0\n    def setUp(self):\n        self.limit = C.LIMIT\n    def f(self):\n        ev.wait(self.limit)",
+    "T = 1.0\nclass C:\n    T = 30.0\n    def setUp(self):\n        self.limit = T\n    def f(self):\n        ev.wait(self.limit)",
+    "class C:\n    def setUp(self):\n        self.a = 1.0\n        self.b = self.a\n    def f(self):\n        ev.wait(self.b)",
+    "from tests import wait_limits\nwait_limits.join_or_fail(t, 1.0)",
+    "from tests import wait_limits as wl\nwl.wait_until(ready, 2.0)",
+    "subprocess.run(cmd, timeout=2.0)",
+    "out = subprocess.check_output(cmd, timeout=1)",
+    "subprocess.call(cmd, timeout=0.5)",
+    "subprocess.check_call(cmd, timeout=2)",
+    "for _ in range(0, 100):\n    if ready():\n        break\n    time.sleep(0.02)",
 ], ids=[
     "wait", "wait_timeout_kw", "wait_not", "assert_true", "wait_result_var", "wait_if_raise",
     "wait_if_return", "const_name", "const_expr", "default_arg", "local_var", "class_attr", "join",
@@ -685,6 +726,10 @@ def test_tests_tree_has_no_unlisted_short_waits() -> None:
     "clock_name_deadline", "poll_for_wait", "for_items_wait", "nested_local_shadow", "tuple_unpack",
     "chain_assign", "reassigned_after_use", "default_then_reassigned", "class_attr_not_bare",
     "instance_attr", "class_const_default", "acquire_sentinel_then_short",
+    "wait_for_regex_pos", "wait_for_regex_kw", "wait_for_regex_from_pos", "wait_for_regex_from_kw",
+    "instance_from_class_attr", "instance_from_class_name", "instance_module_shadowed_by_class",
+    "instance_chain", "from_package_module", "from_package_module_alias", "subprocess_run",
+    "subprocess_check_output", "subprocess_call", "subprocess_check_call", "poll_range_two_args",
 ])
 def test_scanner_catches_common_rewrites(source: str) -> None:
     assert scan_source(source, "sample.py")
@@ -712,12 +757,28 @@ def test_scanner_catches_common_rewrites(source: str) -> None:
     "LIMIT = 1.0\ndef f():\n    LIMIT = compute()\n    ev.wait(LIMIT)",
     "lock.acquire(timeout=-1)",
     "def f(blocking=True, timeout=-1):\n    inner.acquire(blocking, timeout)",
+    "assert bridge.wait_for_regex(pat, 30.0)",
+    "assert bridge.wait_for_regex_from(pat, pre, 30.0)",
+    "assert bridge.wait_for_regex(pat)",
+    "class C:\n    T = 1.0\n    def setUp(self):\n        self.limit = T\n    def f(self):\n        ev.wait(self.limit)",
+    "class C:\n    def setUp(self):\n        self.a = 30.0\n        self.b = self.a\n    def f(self):\n        ev.wait(self.b)",
+    "from tests import wait_limits\nthread.join(wait_limits.EVENT_WAIT_S)",
+    "from tests import wait_limits\nwait_limits.join_or_fail(thread)",
+    "subprocess.run(cmd, timeout=30.0)",
+    "subprocess.run(cmd, check=True)",
+    "runner.run(cmd, timeout=0.5)",
+    "for _ in range(0, 100):\n    if ev.wait(0.1):\n        break",
+    "for _ in range(0, 3):\n    send()\n    time.sleep(0.1)",
 ], ids=[
     "shared_const", "shared_module_const", "shared_helper", "long_literal", "no_timeout",
     "dict_get", "str_join", "path_join", "stop_wait_loop", "stop_wait_while_return",
     "long_deadline", "retry_sleep_small", "nested_break", "finish_drain_default",
     "unrelated_read_until", "elapsed_assert", "poll_long_budget", "nested_helper_unused",
     "local_shadows_module", "acquire_unbounded_kw", "acquire_unbounded_delegate",
+    "wait_for_regex_long", "wait_for_regex_from_long", "wait_for_regex_default",
+    "class_name_not_visible_in_method", "instance_chain_long", "from_package_shared_const",
+    "from_package_shared_helper", "subprocess_long", "subprocess_no_timeout", "unrelated_run",
+    "poll_range_two_args_long", "retry_range_two_args_small",
 ])
 def test_scanner_ignores_safe_forms(source: str) -> None:
     assert scan_source(source, "sample.py") == []

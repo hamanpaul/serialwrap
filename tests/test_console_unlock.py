@@ -229,7 +229,7 @@ def test_existing_shell_prompt_skips_unlock(hardware):
     target, bridge, _ = hardware
     target.locked = False
     target.prompt()
-    assert bridge.wait_for_regex(profile().prompt_regex, 0.5)
+    assert bridge.wait_for_regex(profile().prompt_regex, EVENT_WAIT_S)
     assert ensure_ready(bridge, profile(), SessionAuth(console_unlock="dummy-unlock")) == (True, None)
     assert b"dummy-unlock" not in target.lines
 
@@ -273,9 +273,9 @@ def test_prompt_arriving_during_second_idle_wait_skips_unlock(hardware, monkeypa
 def test_history_prompt_before_boot_cannot_skip_unlock(hardware):
     target, bridge, _ = hardware
     target.prompt()
-    assert bridge.wait_for_regex(profile().prompt_regex, 0.5)
+    assert bridge.wait_for_regex(profile().prompt_regex, EVENT_WAIT_S)
     target.emit(b"\r\nCFE version 1.0\r\nLinux console locked\r\n")
-    assert bridge.wait_for_regex("console locked", 0.5)
+    assert bridge.wait_for_regex("console locked", EVENT_WAIT_S)
     assert ensure_ready(bridge, profile(), SessionAuth(console_unlock="dummy-unlock")) == (True, None)
     assert target.lines.count(b"dummy-unlock") == 1
 
@@ -333,7 +333,7 @@ def test_cfe_prompt_blocks_all_tx(hardware):
     target, bridge, _ = hardware
     target.bootloader = True
     target.emit(b"\r\nCFE> ")
-    assert bridge.wait_for_regex(r"CFE>", 0.5)
+    assert bridge.wait_for_regex(r"CFE>", EVENT_WAIT_S)
     ok, err = ensure_ready(bridge, profile(), SessionAuth(console_unlock="dummy-unlock"))
     assert not ok and err == "CONSOLE_UNLOCK_BOOTLOADER"
     assert target.received == []
@@ -563,7 +563,7 @@ def test_invalid_regex_raises_immediately(hardware):
     target, bridge, _ = hardware
     target.locked = False
     target.prompt()
-    assert bridge.wait_for_regex(profile().prompt_regex, 0.5)
+    assert bridge.wait_for_regex(profile().prompt_regex, EVENT_WAIT_S)
 
     started = time.monotonic()
     with pytest.raises(re.error):
