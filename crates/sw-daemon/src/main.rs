@@ -8,6 +8,12 @@
 //! 3. `daemon_main::run` 內以 `catch_unwind` 包住主流程：未攔截的 panic → exit 1（arch §6.1）。
 #![windows_subsystem = "windows"]
 
+/// Linux 以單一 heap 取代 glibc 每執行緒一個 arena，壓低記憶體隨執行緒數的成長；Windows 仍是系統配置器。
+/// 只宣告在這個執行檔：CLI 與測試執行檔不受影響。
+#[cfg(not(test))]
+#[global_allocator]
+static HEAP: sw_pal::heap::ProcessHeap = sw_pal::heap::ProcessHeap;
+
 fn main() {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let p = sw_pal::native_client();
