@@ -192,7 +192,7 @@ def test_bundle_scripts_check_before_touching_the_output():
            '"$VERSION_DIR/THIRD-PARTY-LICENSES.txt"' in linux
 
     windows = (ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
-    check = windows.index("'third_party_licenses.py'), 'check', '--platform', 'windows')")
+    check = windows.index("'third_party_licenses.py'), '--repo', $SourceRoot, 'check', '--platform', 'windows')")
     # 沒有 cargo 的預編執行檔路徑只核對 Cargo.lock 摘要；自行編譯時一定做完整比對。
     assert re.search(r"if \(\$PrebuiltBinDir\) \{ \$licenseArgs \+= '--lock-only' \}", windows)
     copy = windows.index("'packaging\\third-party\\THIRD-PARTY-LICENSES-windows.txt'")

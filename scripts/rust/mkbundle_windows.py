@@ -9,7 +9,7 @@
                （以含 jsonschema 的建置機 Python 執行）
   zip          把 bundle 根目錄打成 zip（條目一律用 `/`、排除 mkbundle owner marker）
 
-與 Linux 的 mkbundle.sh 組成對齊，但 Windows 版 layout 為 versions/<V>/{bin,py,release-manifest.json,SHA256SUMS}，
+與 Linux 的 mkbundle.sh 組成對齊，但 Windows 版 layout 為 versions/<V>/{bin,py,THIRD-PARTY-LICENSES.txt,release-manifest.json,SHA256SUMS}，
 runtime 為 CPython embeddable（py/python.exe），sw_core 位於 py/sw_core（Rust 的 install_layout 固定讀此處）。
 """
 
@@ -476,6 +476,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
             path.name == release_symbols.MANIFEST_NAME or path.name.lower().endswith((".debug", ".dbg", ".pdb"))
         ):
             errors.append(f"bundle 不得含符號檔：{path}")
+    # 建包時已核對清單對應這次連結的套件；這裡確認放進 bundle 的就是那一份（v053 M7）。
+    licenses = vdir / "THIRD-PARTY-LICENSES.txt"
+    committed = source / "packaging" / "third-party" / "THIRD-PARTY-LICENSES-windows.txt"
+    if not licenses.is_file():
+        errors.append(f"缺少第三方授權清單 {licenses.name}")
+    elif licenses.read_bytes() != committed.read_bytes():
+        errors.append(f"第三方授權清單 {licenses.name} 與 packaging/third-party 提交的版本不同")
     for path in root.rglob("delegate_sentinel*"):
         errors.append(f"bundle 含 delegate sentinel：{path}")
     for name in ("serialwrap.exe", "serialwrapd.exe"):
