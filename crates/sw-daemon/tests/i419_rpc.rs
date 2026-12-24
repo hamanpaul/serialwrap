@@ -933,9 +933,12 @@ fn i419_op_panic_after_soft_preempt_restores_human() {
             "本命令的 lease 已關閉"
         );
     }
-    assert_eq!(session_field(&r, "foreground_busy"), PyValue::Bool(false));
     wait_until("lease 期間按的 q 到達 UART", || {
         uart(&dev, mark) == "top\nq"
+    });
+    // 回放 q 的期間前景仍在使用，送完才放開。
+    wait_until("回放結束後前景不忙碌", || {
+        session_field(&r, "foreground_busy") == PyValue::Bool(false)
     });
     human_key_reaches_uart(&dev, &io, b"Z", "panic 之後 human 按 Z 直通 UART");
     assert_eq!(uart(&dev, mark), "top\nqZ", "q 恰好一次");

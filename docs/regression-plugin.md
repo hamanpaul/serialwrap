@@ -76,7 +76,7 @@ TestPilot 逾時後，adapter 仍照平常方式核對本次新出現的 `tp-*` 
 - `plugin_root`：plugin 自己所在的目錄（模組檔位置），只在設了 `SW_STAGE3_RUN_CONTEXT` 時寫。
 - `cli_identity`：`resolve_serialwrap_exe` 的回傳（`configured`、`resolved`、`sha256`、`pinned`）。
 - `started_at_utc`：UTC ISO 8601 開始時間。
-- `subject`：受測 daemon 的 `implementation`、`version`、`code_fingerprint`、`image_sha256`（每次執行都寫；`report.md` 有對應的「受測 daemon」行）。實作由執行中行程的映像與安裝內的 manifest 判定，量不出來寫 `unknown` 並附 `reason`。
+- `subject`：受測 daemon 的 `implementation`、`version`、`code_fingerprint`、`image_sha256`（每次執行都寫；`report.md` 有對應的「受測 daemon」行）。實作由執行中行程的映像與安裝內的 manifest 判定，量不出來寫 `unknown` 並附 `reason`。以啟動檔啟動的 Python daemon（0.5.3 起的 Linux 安裝包）映像是主機直譯器，另記 `runtime_sha256`（安裝內啟動檔的雜湊），與 `candidate_bundle` 比對時改用它。
 - `daemon_identity`：`{pid, version, image_path, image_sha256}`；`version` 取 preflight 已查到的 daemon 版本，取不到時為 null。
 - `deployed_content`：起訖兩次量測都以同一個解析後的 CLI 為對象；manifest 宣告了 daemon launcher 且該檔存在時補傳 `daemon_argv`，`daemon_sha256` 因此有值。`daemon_live` 由只量起點改為起點、終點各一筆，終點 pid 取當下的 `daemon status`，量不到時記 `error: "image_unavailable"`。
 - `safety`：固定為 `{"checked": false, "source": null}`。擁有者 12-19 裁決 D7 (a)：1.0.0 接受 L2／L3 安全違規「未檢查」，來源另案補；adapter 據此在 notes 記 `l2 safety not checked (s3:32)`，下游不得把空的 `safety_violations` 當成「已檢查無違規」。

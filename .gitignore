@@ -38,3 +38,7 @@ runtime/
 
 # Rust cargo 建置產物（P3-T1）
 /target/
+
+# 覆蓋率插樁的計數檔（未落在計數池者會寫到測試的工作目錄）
+*.profraw
+*.profdata

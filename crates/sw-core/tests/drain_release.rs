@@ -3139,7 +3139,8 @@ mod wp58_g13_inflight_attach_after_removal_returns_not_present {
 
     #[test]
     fn hotplug_opening() {
-        // 自動 attach 開埠中拔除：`DeviceMissing` 把 ATTACHING 收回 DETACHED（無 bridge、無 stop），開埠仍在途。
+        // 自動 attach 開埠中拔除：開埠仍在途。裁決 v053 的 O5（BC-40）起，`DeviceMissing` 不再直接把 ATTACHING 收回
+        // DETACHED，狀態等在途的開埠結算才改；沒有建立停止，第二次 attach 的回應不變。
         let mut h = CoreHarness::new(SHELL_PROFILE);
         let effects = h.feed(ControlEvent::DeviceAttached {
             by_id: DEVICE_BY_ID.into(),
@@ -3150,8 +3151,14 @@ mod wp58_g13_inflight_attach_after_removal_returns_not_present {
             .any(|effect| matches!(effect, Effect::OpenBridge { .. })));
         remove_device(&mut h);
         assert!(!h.core.drain_in_progress());
-        assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+        assert_eq!(h.public()["state"], PyValue::from("ATTACHING"));
         assert_not_present(&mut h, "自動 attach 開埠中拔除");
+        h.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Err(OpenFailure::Cancelled),
+        });
+        assert_eq!(h.public()["state"], PyValue::from("DETACHED"), "開埠結算後");
+        assert_eq!(h.public()["last_error"], PyValue::from("DEVICE_REMOVED"));
     }
 
     #[test]
@@ -6736,7 +6743,12 @@ fn gpx_custody_clear_device_absent_keeps_cleared() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     wp510r_birth_takeover(&mut h);
     h.feed(ControlEvent::DeviceMissing);
-    assert_eq!(h.public()["state"], PyValue::from("DETACHED"), "前置：裝置離線");
+    // 裁決 v053 的 O5（BC-40）：開埠在途時清單判定消失不直接改成 DETACHED。
+    assert_eq!(
+        h.public()["state"],
+        PyValue::from("ATTACHING"),
+        "前置：裝置離線、開埠仍在途"
+    );
 
     let (rx, effects) = h.rpc_deferred(SessionRequest::Clear);
     assert_eq!(wp510r_claims(&effects, WP510R_CUSTODY_TOKEN), 1, "clear 取消帳本紀錄");

@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -534,6 +534,14 @@ struct AttachOp {
     /// （`BeginExternalAttach` → 帳本紀錄 owner＝該 session → `CustodyOffer`），停止由 actor 的 `ClaimForStop` 收尾：
     /// manager 的 release 與 bind 不再取消或等待此作業（取代原本的一般 session release 等待與 #26 等待迴圈）。
     external: Arc<AtomicBool>,
+    /// BC-40（O3）：作業因裝置離線而取消。之後裝置插回時不能與它並行另開，改記 `respawn`、由它收尾後重新起一個；改指而
+    /// 取消者不在此列（issue 384：不自動接回）。
+    device_gone: Arc<AtomicBool>,
+    /// BC-40（O3）：`device_gone` 之後裝置已插回，作業收尾時重新 `spawn_attach_with`。
+    respawn: Arc<AtomicBool>,
+    /// BC-40（O3）：在途期間又收到 `Effect::Reattach`、尚未由本作業取用。`reattach_existing` 判斷 session 狀態時取用；到收尾
+    /// 仍在者表示要求晚於該判斷，actor 正停在 ATTACHING 等再解析，須重新起一個作業。
+    reattach_waiting: Arc<AtomicBool>,
 }
 
 impl AttachOp {
@@ -563,6 +571,9 @@ impl AttachOp {
             custody_token: Arc::new(AtomicU64::new(preopened_custody.unwrap_or(0))),
             handle_closed: Arc::new(AtomicBool::new(false)),
             external: Arc::new(AtomicBool::new(false)),
+            device_gone: Arc::new(AtomicBool::new(false)),
+            respawn: Arc::new(AtomicBool::new(false)),
+            reattach_waiting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -576,6 +587,22 @@ impl AttachOp {
             0 => None,
             token => Some(token),
         }
+    }
+
+    /// 帳本紀錄 `token` 是否由本作業登記（未消費的預開以作業 token 登記、W6 以預配的保管 token 登記）。移除 `Opening`
+    /// 紀錄前一律比對（Q7）。
+    fn owns_record(&self, token: u64) -> bool {
+        token == self.token || self.custody_token() == Some(token)
+    }
+
+    /// 是否有人等這個作業收尾（release 的等待、裝置插回或再 attach 的要求）：作業只能走 `finish_worker_op` 結束。
+    fn has_waiters(&self) -> bool {
+        lock(&self.release_watch).is_some() || self.wants_respawn()
+    }
+
+    /// 作業移出在途表之後是否要重新起一個：離線取消後裝置已插回，或在途期間收到還沒取用的再解析要求。
+    fn wants_respawn(&self) -> bool {
+        self.respawn.load(Ordering::SeqCst) || self.reattach_waiting.load(Ordering::SeqCst)
     }
 
     /// 撤銷作業（裝置改指、bind、shutdown、release 共用）：先發布取消旗標，再於 PROBE Fence 鎖內凍結、
@@ -843,6 +870,19 @@ impl Inner {
         self.attach_in_flight(by_id) || self.custody.get_custody(by_id).is_some()
     }
 
+    /// `by_id` 有一次以 `real_path` 進行、沒有被取消的開埠（登記開埠起，到 actor 接手 bridge 為止）。
+    fn opening_at(&self, by_id: &str, real_path: &str) -> bool {
+        self.custody.get_custody(by_id).is_some_and(|rec| {
+            rec.real_path == real_path
+                && rec.cancel.is_none()
+                && matches!(
+                    rec.phase,
+                    crate::custody::CustodyPhase::Opening { .. }
+                        | crate::custody::CustodyPhase::Taken { .. }
+                )
+        })
+    }
+
     /// `by_id` 的 attach 作業在途（有 worker；不含未消費的預開作業 `parked`，其 handle 於改名時由 `update_devices` 關閉）。
     fn attach_in_flight(&self, by_id: &str) -> bool {
         self.inflight
@@ -914,6 +954,9 @@ impl LineQuietTestMode {
 
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
+    /// 在途的背景工作數：開埠／持久化工作者已受理、尚未執行完的工作，以及已建立、尚未結束的 attach worker 執行緒。工作
+    /// 送出最後一個事件（`BridgeOpened`、`StateCommitted`、收尾後的重新 attach）之後才減一；測試台以它判定靜止。
+    background_jobs: Arc<AtomicUsize>,
     /// 測試台專用的每個 manager 覆寫；產品與 daemon 建構預設為 None。
     #[cfg(feature = "test-fakes")]
     line_quiet_override_ns: Mutex<LineQuietTestMode>,
@@ -997,6 +1040,9 @@ struct Shared {
     /// 一次（可暫停）。
     #[cfg(feature = "test-fakes")]
     placeholder_retire_pre_commit_hook: Mutex<Option<SidTestHook>>,
+    /// 佔位退休落盤已有結果、還沒重新取 manager 鎖（by_id 為鍵，一次性）。
+    #[cfg(feature = "test-fakes")]
+    placeholder_retire_post_persist_hook: Mutex<Option<ByIdTestHook>>,
     /// 只供測試（test-fakes）：alias.set 進入序列化操作鎖前的受控交錯點。
     #[cfg(feature = "test-fakes")]
     alias_pre_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -2823,8 +2869,8 @@ impl Shared {
             serial_console_port,
             pumps: HashMap::new(),
             listener_epoch: None,
-            open_jobs: JobQueue::new("open", &self.clock),
-            persist_jobs: JobQueue::new("persist", &self.clock),
+            open_jobs: JobQueue::new("open", &self.clock, self.background_jobs.clone()),
+            persist_jobs: JobQueue::new("persist", &self.clock, self.background_jobs.clone()),
             opened_rx: Arc::new(Mutex::new(HashMap::new())),
             opened_listener: Arc::new(Mutex::new(HashSet::new())),
             actor_id,
@@ -3047,7 +3093,7 @@ impl Shared {
         let released = self.released_by_ids();
         let idle = self.idle_claimants(snapshot, &released);
         let mut unconsumed: Vec<(String, AttachOp, Option<Preopened>)> = Vec::new();
-        let (prev, settled_now, late_alias_warnings, logged_devices) = {
+        let (prev, settled_now, late_alias_warnings, logged_devices, interrupted) = {
             let mut inner = lock(&self.inner);
             // BC-34 Y12：裝置表的鍵改用 manager 稱呼該裝置的名稱（同一塊板的其他路徑對回宣告它的 target），與 session 的
             // `device_by_id` 在同一臨界區比對，之後所有以 by_id 字串相等判斷的路徑照常成立。
@@ -3118,8 +3164,20 @@ impl Shared {
                 )
                 .map(|(b, op)| (b.clone(), op.clone()))
                 .collect();
+            // 改指（裝置還在）取消了在途的作業：通知 actor 時說明，結果才不會隨它處理得快慢而不同（Q6）。
+            let interrupted: HashSet<String> = invalid_ops
+                .iter()
+                .filter(|(by_id, _)| inner.devices.contains_key(by_id))
+                .map(|(by_id, _)| by_id.clone())
+                .collect();
             for (by_id, op) in invalid_ops {
                 op.cancel();
+                op.device_gone
+                    .store(!inner.devices.contains_key(&by_id), Ordering::SeqCst);
+                op.respawn.store(false, Ordering::SeqCst);
+                // 0.5.3 收斂（Q6 優先於 Q5）：之前 clear 留下的再解析要求由這次裝置事件取代；改指後不因它自動開新路徑，拔除後
+                // 插回由 `respawn` 接回（`respawn_after_gone_op`）。
+                op.reattach_waiting.store(false, Ordering::SeqCst);
                 if op.parked.swap(false, Ordering::SeqCst) {
                     let pre = inner
                         .custody
@@ -3136,10 +3194,19 @@ impl Shared {
             }
             // Python `update_devices` 先把未消費的 `_preopened_ports` 作業移出表、再關閉（關閉失敗只告警，不保留阻擋；
             // `origin/main:sw_core/session_manager.py:4045-4063`）。
-            for (by_id, _, _) in &unconsumed {
-                inner.inflight.remove(by_id);
+            // 0.5.3 收斂（Q7）：只移除本作業的表項與它自己登記的 `Opening` 紀錄（比對作業身分與 token）。
+            for (by_id, op, _) in &unconsumed {
+                if inner
+                    .inflight
+                    .get(by_id)
+                    .is_some_and(|current| Arc::ptr_eq(&current.cancelled, &op.cancelled))
+                {
+                    inner.inflight.remove(by_id);
+                }
                 if let Some(rec) = inner.custody.custody.get(by_id) {
-                    if matches!(rec.phase, crate::custody::CustodyPhase::Opening { .. }) {
+                    if matches!(rec.phase, crate::custody::CustodyPhase::Opening { .. })
+                        && op.owns_record(rec.token)
+                    {
                         inner.custody.custody.remove(by_id);
                     }
                 }
@@ -3150,7 +3217,13 @@ impl Shared {
             // issue 171（L4、L7）：未啟用 INFO 時只讀一次等級，不複製裝置表。
             let logged_devices = crate::daemon_log::enabled(crate::daemon_log::Level::Info)
                 .then(|| inner.devices.clone());
-            (prev, settled_now, late_alias_warnings, logged_devices)
+            (
+                prev,
+                settled_now,
+                late_alias_warnings,
+                logged_devices,
+                interrupted,
+            )
         };
         for warn in late_alias_warnings {
             self.warn(warn);
@@ -3159,8 +3232,8 @@ impl Shared {
         if let Some(new) = logged_devices {
             crate::daemon_log::log_device_changes(&prev, &new);
         }
+        let mut closed_ok = Vec::new();
         if !unconsumed.is_empty() {
-            let mut closed_ok = Vec::new();
             for (by_id, _op, pre) in unconsumed {
                 if let Some(pre) = pre {
                     if self.close_session_preopened(&by_id, pre) {
@@ -3172,9 +3245,9 @@ impl Shared {
             // DR-2(a)：關閉期間到達的重插被 `spawn_attach_with` 擋下；closed:true 之後 by_id 仍在線者補排一次 attach。
             // 已補送逾時 release 的 by_id（審查 P8-add3ca0-1）：補送的 release 在 safety lane、補排的 `DeviceAttached` 在
             // control lane，actor 先完成 RELEASED，之後的 `DeviceAttached` 不開埠。
-            for by_id in closed_ok {
-                if lock(&self.inner).devices.contains_key(&by_id) {
-                    self.spawn_attach(&by_id);
+            for by_id in &closed_ok {
+                if lock(&self.inner).devices.contains_key(by_id) {
+                    self.spawn_attach(by_id);
                 }
             }
         }
@@ -3196,11 +3269,23 @@ impl Shared {
         for sid in &missing {
             self.send_control(sid, ControlEvent::DeviceMissing);
         }
-        let changed: Vec<String> = prev
-            .iter()
-            .filter(|(k, v)| current.get(*k).is_some_and(|n| n.real_path != v.real_path))
-            .map(|(k, _)| k.clone())
-            .collect();
+        // 0.5.3 收斂（Q5）：裝置表寫入之後、這裡之前（關閉 parked handle 可能很久），clear 或 attach 可能已經以目前路徑開埠。
+        // 改指說的是舊路徑，那次開埠不是它的對象：不取消、也不重複通知。剛由本次更新關閉的未消費預開（`closed_ok`）同理：它的
+        // 紀錄還在時 session 不會有舊路徑的 handle 或開埠在途，沒有東西要停止，上方已以新路徑通知一次；再送改指只會取消剛
+        // 發出的開埠（可能還在等預開關閉、尚未登記到帳本）。
+        let changed: Vec<String> = {
+            let inner = lock(&self.inner);
+            prev.iter()
+                .filter(|(k, v)| {
+                    current.get(*k).is_some_and(|n| {
+                        n.real_path != v.real_path
+                            && !closed_ok.contains(k)
+                            && !inner.opening_at(k, &n.real_path)
+                    })
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
         let removed: Vec<String> = prev
             .keys()
             .filter(|k| !current.contains_key(*k))
@@ -3215,7 +3300,12 @@ impl Shared {
             self.detach_by_id(by_id, DetachReason::Removed);
         }
         for by_id in &changed {
-            self.detach_by_id(by_id, DetachReason::Rebound);
+            let reason = if interrupted.contains(by_id) {
+                DetachReason::ReboundInterrupted
+            } else {
+                DetachReason::Rebound
+            };
+            self.detach_by_id(by_id, reason);
         }
         // 等待名稱穩定的裝置由 `spawn_attach` 略過；本次掃描結束等待、鍵未改變的裝置（`settled_now`）在此補排。
         let mut spawned: HashSet<&String> = HashSet::new();
@@ -3678,6 +3768,9 @@ impl Shared {
     /// - H1：裝置在等待名稱穩定時，actor 還沒收到裝置在線的通知；`notify` 者先送 `DevicePresent`（與請求同一條 control
     ///   lane、先進先出），由請求自行開埠，回應不受開埠快慢影響。`device.attach` 自帶裝置快照，不送。等待由開埠的登記點
     ///   結束（`register_plain_open`）。
+    /// - 0.5.3 收斂（Q4）：綁定的裝置有未消費的預開 handle（OD-63 parked，改綁落盤失敗後留下）時同樣先送：actor 改綁後不
+    ///   知道裝置在線，請求會以 DEVICE_NOT_FOUND 被拒，parked handle 就沒有人接手（Python `attach_session` 直接查
+    ///   `_devices`）。
     fn before_manual_attach(&self, sid: &str, notify: bool) {
         let legacy = {
             let inner = lock(&self.inner);
@@ -3697,7 +3790,11 @@ impl Shared {
             let inner = lock(&self.inner);
             inner.sessions.get(sid).and_then(|e| {
                 let by_id = &e.profile.device_by_id;
-                (switched || inner.settling.values().any(|s| s.key == *by_id))
+                let parked = inner
+                    .inflight
+                    .get(by_id)
+                    .is_some_and(|op| op.parked.load(Ordering::SeqCst));
+                (switched || parked || inner.settling.values().any(|s| s.key == *by_id))
                     .then(|| inner.device_path(by_id))
                     .flatten()
                     .map(|real| (by_id.clone(), real.to_string()))
@@ -3842,7 +3939,26 @@ impl Shared {
         // 之後由關閉者補排一次 attach（`update_devices`）。Python 重插可立即開（`origin/main:sw_core/session_manager.py:4052-4063`），
         // 屬設計核准的差異。
         if inner.custody.is_open_blocked(by_id) {
+            // BC-40（O3）：插回通知不能在此遺失。離線而取消的作業還沒收尾 → 收尾後重新起一個；紀錄屬於該 by_id 的 session
+            // （開埠或關閉在途）→ 通知 actor 裝置已插回，由它等在途結算後接回，不在這裡另開。
+            let mut notify = None;
+            let respawn = Self::respawn_after_gone_op(&inner, by_id, after_clear);
+            if !respawn && after_clear {
+                // 0.5.3 收斂（Q5）：clear 收尾的再解析撞上還在收尾的作業（例如被改指取消、正在結算自己的紀錄）時，與下方
+                // 在途去重相同記在該作業上，收尾後重起；不在這裡遺失（Python `_spawn_attach` 的 worker 收尾後重試，
+                // `origin/main:sw_core/session_manager.py:4126-4145`）。
+                if let Some(op) = inner.inflight.get(by_id) {
+                    op.after_clear.store(true, Ordering::SeqCst);
+                    op.reattach_waiting.store(true, Ordering::SeqCst);
+                }
+            }
+            if !respawn && !after_clear && !dynamic_only && !released.contains(by_id) {
+                notify = Self::custody_owner_attached_locked(&inner, by_id);
+            }
             drop(inner);
+            if let Some((control, event)) = notify {
+                let _ = control.send(event);
+            }
             if let Some(pre) = preopened {
                 self.enqueue_custody_job(crate::custody::ActorExitedJob::CloseHeld {
                     token: pre.custody.unwrap_or(unused_handle_token),
@@ -3942,7 +4058,9 @@ impl Shared {
         if let Some(op) = inner.inflight.get(by_id) {
             if after_clear {
                 op.after_clear.store(true, Ordering::SeqCst);
+                op.reattach_waiting.store(true, Ordering::SeqCst);
             }
+            Self::respawn_after_gone_op(&inner, by_id, after_clear);
             drop(inner);
             if let Some(pre) = preopened {
                 self.enqueue_custody_job(crate::custody::ActorExitedJob::CloseHeld {
@@ -4008,6 +4126,44 @@ impl Shared {
         self.spawn_attach_worker(by_id, op);
     }
 
+    /// by_id 上有因裝置離線而取消、尚未收尾的作業時，記下要在它收尾後重新起一個（BC-40 的 O3）；回傳是否已記下。
+    fn respawn_after_gone_op(inner: &Inner, by_id: &str, after_clear: bool) -> bool {
+        let Some(op) = inner
+            .inflight
+            .get(by_id)
+            .filter(|op| op.device_gone.load(Ordering::SeqCst))
+        else {
+            return false;
+        };
+        if after_clear {
+            op.after_clear.store(true, Ordering::SeqCst);
+        }
+        op.respawn.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// by_id 的帳本紀錄屬於以它為綁定的 session 時，要送給該 session 的 `DeviceAttached`。
+    fn custody_owner_attached_locked(
+        inner: &Inner,
+        by_id: &str,
+    ) -> Option<(Sender<ControlEvent>, ControlEvent)> {
+        let crate::custody::CustodyOwner::Session { actor } =
+            &inner.custody.get_custody(by_id)?.owner
+        else {
+            return None;
+        };
+        let entry = inner
+            .session_by_id(by_id)
+            .filter(|entry| entry.actor_id == *actor && !entry.released_placeholder)?;
+        Some((
+            entry.actor.control.clone(),
+            ControlEvent::DeviceAttached {
+                by_id: by_id.to_string(),
+                real_path: inner.device_path(by_id)?.to_string(),
+            },
+        ))
+    }
+
     /// C1′：取走 parked 作業（`swap(false)` 並移出 `inflight`）的續行者，在同一臨界區以同 token 認領其帳本紀錄
     /// （`Held{owner: Parked}` → `Taken{taker}`，不轉 Closing、不登記新紀錄），回傳帶該 token 的 handle。路徑沿用紀錄
     /// （handle 開啟時的路徑），與目前路徑是否相符由呼叫端判定（不符者關閉，見 `spawn_attach_with`、`bind`）。
@@ -4047,7 +4203,7 @@ impl Shared {
             Ok(worker) => worker.start(),
             Err(_) => {
                 let close_receipt = op.close_preopened_with_receipt();
-                self.finish_worker_op(by_id, &op, close_receipt);
+                self.finish_worker_op_and_respawn(by_id, &op, close_receipt);
             }
         }
     }
@@ -4075,9 +4231,12 @@ impl Shared {
             .clock
             .settle_tracker()
             .map(|tracker| tracker.unit(format!("attach {by_id}")));
+        let jobs = self.background_jobs.clone();
+        jobs.fetch_add(1, Ordering::SeqCst);
         let spawned = if injected {
             Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
         } else {
+            let jobs = jobs.clone();
             std::thread::Builder::new()
                 .name(format!("serialwrap-attach-{by_id}"))
                 .spawn(move || {
@@ -4086,13 +4245,19 @@ impl Shared {
                     #[cfg(feature = "test-fakes")]
                     sw_pal::fakes::settle::wait_ready_parked_blocking("attach worker 等放行", &go_rx);
                     if go_rx.recv().is_err() {
+                        jobs.fetch_sub(1, Ordering::SeqCst);
                         return;
                     }
                     let _ = catch_unwind(AssertUnwindSafe(|| me.attach_worker(&key, &worker_op)));
+                    me.close_unclaimed_handoff(&key, &worker_op);
                     let close_receipt = worker_op.close_preopened_with_receipt();
-                    me.finish_worker_op(&key, &worker_op, close_receipt);
+                    me.finish_worker_op_and_respawn(&key, &worker_op, close_receipt);
+                    jobs.fetch_sub(1, Ordering::SeqCst);
                 })
         };
+        if spawned.is_err() {
+            jobs.fetch_sub(1, Ordering::SeqCst);
+        }
         match spawned {
             Ok(_) => {
                 // 只計實際建立的 attach worker 執行緒；建立失敗不計（審查 P8X-8b5cbe4-2）。
@@ -4118,6 +4283,15 @@ impl Shared {
             }
         };
         if let Some(sid) = existing {
+            // 佔位退休的落盤期間，這塊板已改綁給既有 session：同一個 handle 交給它（Python `_attach_by_id` 沿用
+            // `preopened_op`，`origin/main:sw_core/session_manager.py:4852-4866`、`:4982`）。
+            if let Some((token, real)) = self.handoff_custody(by_id, op) {
+                if self.still_valid(by_id, &real, op) {
+                    // 未受理者由 `close_unclaimed_handoff` 收尾。
+                    self.offer_worker_custody(&sid, by_id, token, &real, op);
+                }
+                return;
+            }
             self.reattach_existing(&sid, by_id, op);
             return;
         }
@@ -4246,65 +4420,106 @@ impl Shared {
             self.warn(format!("state.json 寫入失敗（binding {sid}）：{e:?}"));
         }
         if let Some((token, real_path)) = offered {
-            // 外部 attach 協定（設計 §3.1.4 W6、C7）：先 `BeginExternalAttach`，actor 記下 token 後紀錄才轉為該 session
-            // 所有（`Held{Session}`）並送 `CustodyOffer`；未接受或已取消時由此關閉並結算。
-            if self.begin_external_attach(sid, by_id, token, &real_path) {
-                let offered = {
-                    let mut inner = lock(&self.inner);
-                    let actor_id = inner.actor_id(sid);
-                    let actor = inner.sessions.get(sid).map(|e| e.actor.control.clone());
-                    let cancelled = op.cancelled.load(Ordering::SeqCst);
-                    match (inner.custody.custody.get_mut(by_id), actor_id, actor) {
-                        (Some(rec), Some(actor_id), Some(actor))
-                            if rec.token == token
-                                && rec.cancel.is_none()
-                                && !cancelled
-                                && matches!(
-                                    rec.phase,
-                                    crate::custody::CustodyPhase::Held { parts: Some(_) }
-                                ) =>
-                        {
-                            rec.owner = crate::custody::CustodyOwner::Session { actor: actor_id };
-                            Some(actor.try_send(ControlEvent::CustodyOffer { token }))
-                        }
-                        _ => None,
-                    }
-                };
-                match offered {
-                    Some(Ok(())) | Some(Err(crossbeam_channel::TrySendError::Full(_))) => {
-                        return true
-                    }
-                    Some(Err(crossbeam_channel::TrySendError::Disconnected(_))) => {
-                        self.close_unoffered_custody(by_id, token);
-                        return true;
-                    }
-                    None => {
-                        // 已取消或紀錄已變：仍是 `Held` 者由此關閉並結算（`finish_custody_close` 依 by_id 通知本 session）；
-                        // 已在他人關閉中者等關閉者通知；紀錄已不在者通知 actor 結束外部 attach。
-                        let phase_closing =
-                            lock(&self.inner)
-                                .custody
-                                .get_custody(by_id)
-                                .and_then(|rec| {
-                                    (rec.token == token).then_some(matches!(
-                                        rec.phase,
-                                        crate::custody::CustodyPhase::Closing { .. }
-                                            | crate::custody::CustodyPhase::CloseFailed { .. }
-                                    ))
-                                });
-                        match phase_closing {
-                            Some(true) => {}
-                            Some(false) => self.close_unoffered_custody(by_id, token),
-                            None => self.notify_external_terminal(sid, token, true, None),
-                        }
-                        return true;
-                    }
-                }
+            if self.offer_worker_custody(sid, by_id, token, &real_path, op) {
+                return true;
             }
             self.close_unoffered_custody(by_id, token);
         }
         self.send_attached(by_id);
         true
+    }
+
+    /// 把 worker 存在帳本的 handle（`Held{Worker}`）交給既有 session（改綁的預開 handle、佔位退休的交接）。外部 attach 協定
+    /// （設計 §3.1.4 W6、C7）：先 `BeginExternalAttach`，actor 記下 token 後紀錄才轉為該 session 所有（`Held{Session}`）並送
+    /// `CustodyOffer`。回傳 actor 是否受理；受理後才取消或送不出去者由此關閉並結算，未受理者紀錄不動、由呼叫端收尾。
+    fn offer_worker_custody(
+        self: &Arc<Self>,
+        sid: &str,
+        by_id: &str,
+        token: u64,
+        real_path: &str,
+        op: &AttachOp,
+    ) -> bool {
+        if !self.begin_external_attach(sid, by_id, token, real_path) {
+            return false;
+        }
+        // 與 `reattach_existing` 相同：受理前到達的再 attach 要求由這次消耗，handle 交出之後才到的仍留著（收尾時重起作業）。
+        op.reattach_waiting.store(false, Ordering::SeqCst);
+        let offered = {
+            let mut inner = lock(&self.inner);
+            let actor_id = inner.actor_id(sid);
+            let actor = inner.sessions.get(sid).map(|e| e.actor.control.clone());
+            let cancelled = op.cancelled.load(Ordering::SeqCst);
+            match (inner.custody.custody.get_mut(by_id), actor_id, actor) {
+                (Some(rec), Some(actor_id), Some(actor))
+                    if rec.token == token
+                        && rec.cancel.is_none()
+                        && !cancelled
+                        && matches!(
+                            rec.phase,
+                            crate::custody::CustodyPhase::Held { parts: Some(_) }
+                        ) =>
+                {
+                    rec.owner = crate::custody::CustodyOwner::Session { actor: actor_id };
+                    Some(actor.try_send(ControlEvent::CustodyOffer { token }))
+                }
+                _ => None,
+            }
+        };
+        match offered {
+            Some(Ok(())) | Some(Err(crossbeam_channel::TrySendError::Full(_))) => {}
+            Some(Err(crossbeam_channel::TrySendError::Disconnected(_))) => {
+                self.close_unoffered_custody(by_id, token);
+            }
+            None => {
+                // 已取消或紀錄已變：仍是 `Held` 者由此關閉並結算（`finish_custody_close` 依 by_id 通知本 session）；
+                // 已在他人關閉中者等關閉者通知；紀錄已不在者通知 actor 結束外部 attach。
+                let phase_closing = lock(&self.inner)
+                    .custody
+                    .get_custody(by_id)
+                    .and_then(|rec| {
+                        (rec.token == token).then_some(matches!(
+                            rec.phase,
+                            crate::custody::CustodyPhase::Closing { .. }
+                                | crate::custody::CustodyPhase::CloseFailed { .. }
+                        ))
+                    });
+                match phase_closing {
+                    Some(true) => {}
+                    Some(false) => self.close_unoffered_custody(by_id, token),
+                    None => self.notify_external_terminal(sid, token, true, None),
+                }
+            }
+        }
+        true
+    }
+
+    /// 佔位退休交給本作業、還在帳本等它認領的 handle（`Held{Worker}`，紀錄 token＝作業 token，見 `prepare_handoff_worker`）；
+    /// 記下 token，讓作業收尾等它的終態。
+    fn handoff_custody(&self, by_id: &str, op: &AttachOp) -> Option<(u64, String)> {
+        let inner = lock(&self.inner);
+        let rec = inner.custody.get_custody(by_id).filter(|rec| {
+            rec.token == op.token
+                && matches!(rec.owner, crate::custody::CustodyOwner::Worker(_))
+                && matches!(
+                    rec.phase,
+                    crate::custody::CustodyPhase::Held { parts: Some(_) }
+                )
+        })?;
+        op.set_custody_token(rec.token);
+        Some((rec.token, rec.real_path.clone()))
+    }
+
+    /// 交接作業結束時，佔位退休交來的 handle 沒有人認領（作業已取消、既有 session 未受理）：關閉它，`finish_worker_op` 等到
+    /// 終態才移出作業並結算 release 等待；裝置仍在原路徑者再起一次作業，由目前的綁定決定下一步。
+    fn close_unclaimed_handoff(self: &Arc<Self>, by_id: &str, op: &AttachOp) {
+        let Some((token, real)) = self.handoff_custody(by_id, op) else {
+            return;
+        };
+        if self.still_valid(by_id, &real, op) {
+            op.respawn.store(true, Ordering::SeqCst);
+        }
+        self.close_unoffered_custody(by_id, token);
     }
 
     /// 對 by_id 的 session 送 `DeviceAttached`（裝置在線且未 stopping 時）。
@@ -4404,7 +4619,32 @@ impl Shared {
         }
     }
 
-    fn finish_worker_op(&self, by_id: &str, op: &AttachOp, close_receipt: Option<CloseReceipt>) {
+    /// 作業收尾；期間裝置離線又插回者（`AttachOp::respawn`），或 actor 要求重新 attach 而本作業已來不及處理者
+    /// （`AttachOp::reattach_waiting`），於移出在途表之後重新 attach（BC-40 的 O3；Python `_spawn_attach` 的 worker finally
+    /// 同樣在收尾後再 spawn，`origin/main:sw_core/session_manager.py:4126-4145`）。
+    fn finish_worker_op_and_respawn(
+        self: &Arc<Self>,
+        by_id: &str,
+        op: &AttachOp,
+        close_receipt: Option<CloseReceipt>,
+    ) {
+        if self.finish_worker_op(by_id, op, close_receipt) {
+            self.spawn_attach_with(
+                by_id,
+                op.after_clear.load(Ordering::SeqCst),
+                op.dynamic_only,
+                None,
+            );
+        }
+    }
+
+    /// 回傳是否要重新 attach：只在本作業確認關閉並由這裡移出在途表時為真。
+    fn finish_worker_op(
+        &self,
+        by_id: &str,
+        op: &AttachOp,
+        close_receipt: Option<CloseReceipt>,
+    ) -> bool {
         // actor 建構失敗或未接受的交接已把 handle 交獨立 closer：attach 工作者等配對終態後才完成自己的作業。
         // Condvar 釋放 manager 鎖；查詢、release 與 shutdown 的期限不受此等待影響。
         {
@@ -4501,7 +4741,7 @@ impl Shared {
             }
             self.cv.notify_all();
             Self::notify_release_watch(watch);
-            return;
+            return false;
         }
         // 作業自帳本認領（C1′ 續行、佔位開埠）的 handle 已由作業自己確認關閉（`close_parts` closed:true）：結算仍為
         // `Taken` 的該紀錄（C3；審查 P8-6a679fb-1）。handle 已交給 session（交接列、出生即接管）者紀錄不是本作業的
@@ -4519,6 +4759,7 @@ impl Shared {
             .is_some_and(|current| Arc::ptr_eq(&current.cancelled, &op.cancelled))
         {
             inner.inflight.remove(by_id);
+            let respawn = op.wants_respawn();
             let mut external_abort = None;
             if let Some(rec) = inner
                 .custody
@@ -4559,13 +4800,14 @@ impl Shared {
             if let Some((sid, token)) = external_abort {
                 self.notify_external_terminal(&sid, token, true, None);
             }
-            return;
+            return respawn;
         }
         // 作業已不在在途表（被其他流程移出）：handle 已由本作業關閉或交出，等待者照成功結算。
         let watch = Self::settle_release_watch_locked(&mut inner, op, true, None);
         drop(inner);
         self.cv.notify_all();
         Self::notify_release_watch(watch);
+        false
     }
 
     /// 鎖內退休佔位（呼叫端已驗證，見 `ManagerExec::retire_placeholder`）；回傳已移出索引的佔位 entry。
@@ -4973,6 +5215,11 @@ impl Shared {
 
     /// 既有 session 重新 attach 前的 profile 再解析（#181 `_reresolve_profile_on_reattach`）。
     fn reattach_existing(self: &Arc<Self>, sid: &str, by_id: &str, op: &AttachOp) {
+        // 0.5.3 收斂（Q6 優先於 Q5，與 V053-decd40e-3 同型）：作業已被取消就不再代為通知。改指不得自動開新路徑；拔除後的插回
+        // 與之後的再解析要求由收尾重起的作業處理；release、改綁、shutdown 由各自的停止收尾。
+        if op.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
         if lock(&self.inner)
             .sessions
             .get(sid)
@@ -4987,6 +5234,8 @@ impl Shared {
         if state == "RELEASED" || self.released_by_ids().contains(by_id) {
             return;
         }
+        // 先取用再讀 `after_clear`（`spawn_attach_with` 以相反順序寫入）：同時到達的要求至少由其中一方處理。
+        op.reattach_waiting.store(false, Ordering::SeqCst);
         if state != "DETACHED" && !(op.after_clear.load(Ordering::SeqCst) && state == "ATTACHING") {
             // 已有 bridge（或 attach／drain 進行中）：不再解析（再開 PROBE 會 two-reader），交給 actor 判斷。
             // clear 收尾的 ATTACHING 尚未開埠（bridge 已關），與 Python `_attach_by_id` 同樣先再解析。
@@ -5039,6 +5288,9 @@ impl Shared {
         if !self.begin_external_attach(sid, by_id, token, &real) {
             return;
         }
+        // 0.5.3 收斂（V053-decd40e-4）：受理前到達的再解析要求由這次外部 attach 消耗；受理之後才到的要求仍留著，收尾時
+        // 重起作業（`finish_worker_op`）。不再以單調的「已受理」旗標壓掉之後的要求。
+        op.reattach_waiting.store(false, Ordering::SeqCst);
         #[cfg(feature = "test-fakes")]
         {
             let hook = {
@@ -5091,8 +5343,13 @@ impl Shared {
             Ok(h) => h,
             Err(_) => {
                 // 開埠失敗：紀錄以 NoHandle 結算、actor 結束外部 attach，再交 actor 的正式 attach 路徑回報（ATTACH_FAILED:*）。
+                // 0.5.3 收斂（V053-decd40e-3；issue 384、BC-40）：作業已被改指、拔除、release 或 shutdown 取消（舊節點因改指
+                // 消失時開埠正常會失敗）就不補送 `DeviceAttached`：改指不得自動開新路徑，拔除後插回由 `op.respawn` 在
+                // `finish_worker_op_and_respawn` 統一接回。
                 self.abort_external_attach(sid, by_id, token, None);
-                self.send_attached(by_id);
+                if self.still_valid(by_id, &real, op) {
+                    self.send_attached(by_id);
+                }
                 return;
             }
         };
@@ -5957,13 +6214,15 @@ struct JobQueue {
     /// 測試決定性（二）：工作者 thread 登記為靜止判定單位用。
     #[cfg(feature = "test-fakes")]
     settle: Option<Arc<sw_pal::fakes::settle::SettleTracker>>,
+    /// 已受理、尚未執行完的工作數（與 manager 共用，見 `Shared::background_jobs`）。
+    pending: Arc<AtomicUsize>,
 }
 
 /// 每個 session 的開埠／持久化工作者佇列上限（actor 同時只會有一個 pending open；commit 依序完成）。
 const JOB_QUEUE_CAP: usize = 16;
 
 impl JobQueue {
-    fn new(name: &'static str, clock: &Arc<dyn Clock>) -> JobQueue {
+    fn new(name: &'static str, clock: &Arc<dyn Clock>, pending: Arc<AtomicUsize>) -> JobQueue {
         #[cfg(not(feature = "test-fakes"))]
         let _ = clock;
         JobQueue {
@@ -5971,6 +6230,7 @@ impl JobQueue {
             tx: None,
             #[cfg(feature = "test-fakes")]
             settle: clock.settle_tracker(),
+            pending,
         }
     }
 
@@ -5983,6 +6243,7 @@ impl JobQueue {
                 .settle
                 .as_ref()
                 .map(|tracker| tracker.unit(format!("job {}", self.name)));
+            let pending = self.pending.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("serialwrap-{}", self.name))
                 .spawn(move || {
@@ -5995,6 +6256,7 @@ impl JobQueue {
                             break;
                         };
                         let _ = catch_unwind(AssertUnwindSafe(job));
+                        pending.fetch_sub(1, Ordering::SeqCst);
                     }
                 });
             if spawned.is_err() {
@@ -6002,7 +6264,12 @@ impl JobQueue {
             }
             self.tx = Some(tx);
         }
-        self.tx.as_ref().is_some_and(|tx| tx.try_send(job).is_ok())
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let accepted = self.tx.as_ref().is_some_and(|tx| tx.try_send(job).is_ok());
+        if !accepted {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+        accepted
     }
 }
 
@@ -7405,6 +7672,19 @@ impl ManagerExec {
         self.shared.cv.notify_all();
         let persisted = self.shared.persist_placeholder_retirement(&sid);
         drop(retired);
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = {
+                let mut slot = lock(&self.shared.placeholder_retire_post_persist_hook);
+                match slot.as_ref() {
+                    Some((key, _)) if *key == by_id => slot.take().map(|(_, hook)| hook),
+                    _ => None,
+                }
+            };
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         match persisted {
             Ok(()) => {
                 worker.start();
@@ -7417,12 +7697,21 @@ impl ManagerExec {
                 // Python `_save_state()` 例外穿出 RPC，退休不回滾、不放行 worker（`:3633-3637`）。handle 依 D2 存回 parked；
                 // 已 stopping、已取消或裝置已改變時照 Python 的收尾直接關閉（`shutdown_drain` `:1218-1227`、`update_devices`
                 // `:4045-4063`）。OSError 路徑沒有 handle，作業移出在途表（COM 保留在 `pending_com`，`:3548`、`:3556`）。
+                // 0.5.3 收斂（Q1、Q2、Q5）：落盤期間這塊板已改綁給既有 session，或有 release、插回、再 attach 的要求登記在這個仍
+                // 在途的作業上：放行已備妥的交接 worker 走一般流程（交給該 session，或關閉後結算等待、重新起作業），不在這裡
+                // 另寫一套，否則那些要求沒有人推進。
+                let mut run_worker = false;
                 let close = {
                     let mut inner = lock(&self.shared.inner);
                     let same_op = inner
                         .inflight
                         .get(&by_id)
                         .is_some_and(|current| Arc::ptr_eq(&current.cancelled, &op.cancelled));
+                    run_worker |= same_op
+                        && (op.has_waiters()
+                            || inner
+                                .session_by_id(&by_id)
+                                .is_some_and(|entry| !entry.released_placeholder));
                     let park = opened
                         && same_op
                         && !inner.stopping
@@ -7436,7 +7725,9 @@ impl ManagerExec {
                                 )
                                 && inner.device_path(&by_id) == Some(rec.real_path.as_str())
                         });
-                    if park {
+                    if run_worker {
+                        None
+                    } else if park {
                         op.set_custody_token(token);
                         op.parked.store(true, Ordering::SeqCst);
                         if let Some(rec) = inner.custody.custody.get_mut(&by_id) {
@@ -7476,7 +7767,11 @@ impl ManagerExec {
                     self.shared
                         .spawn_custody_closer(by_id.clone(), token, parts, None);
                 }
-                drop(worker);
+                if run_worker {
+                    worker.start();
+                } else {
+                    drop(worker);
+                }
                 feedback.push_back(ControlEvent::RetireResult {
                     token,
                     outcome: RetireOutcome::PersistFailed(error),
@@ -8375,6 +8670,7 @@ impl SessionManager {
                 .or_insert_with(|| p.device_by_id.clone());
         }
         let shared = Arc::new(Shared {
+            background_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
             serial,
@@ -8444,6 +8740,8 @@ impl SessionManager {
             claim_pre_exec_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             placeholder_retire_pre_commit_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            placeholder_retire_post_persist_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             alias_pre_lock_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -8945,13 +9243,25 @@ impl SessionManager {
             return Err(stopping_error());
         }
         let result = self.shared.request(sid, SessionRequest::Clear, timeout)?;
-        let detached = session_of(&result)
-            .and_then(|s| str_of(&s, "state"))
+        let settled = session_of(&result);
+        let detached =
+            settled.as_ref().and_then(|s| str_of(s, "state")).as_deref() == Some("DETACHED");
+        // issue 384（BC-40，Q6 優先於 Q5）：clear 等待在途開埠期間裝置改指，core 收斂為 DEVICE_REBOUND_REQUIRED；這不是「core
+        // 判定裝置不在線」，不再解析、不自動開新路徑，由使用者再次操作接回。
+        let rebound = settled
+            .as_ref()
+            .and_then(|s| str_of(s, "last_error"))
             .as_deref()
-            == Some("DETACHED");
-        if is_ok(&result) && detached && !by_id.is_empty() {
+            == Some("DEVICE_REBOUND_REQUIRED");
+        if is_ok(&result) && detached && !rebound && !by_id.is_empty() {
             // core 判定裝置不在線而 manager 鏡像有裝置（兩者不一致時）：仍經 `_spawn_attach` 再解析，不直接以舊
             // profile 開埠（審查 F98）。裝置確實不在線時為 no-op。手動路徑：裝置在等待名稱穩定時也照目前名稱處理。
+            // 0.5.3 收斂（Q5）：同一 by_id 仍有作業在途（例如改指取消、尚未收尾的 W6）時 `spawn_attach_with` 只去重，
+            // 這次再解析會遺失；記在該作業上，收尾後重起（Python `_spawn_attach` 的 worker 收尾後重試，
+            // `origin/main:sw_core/session_manager.py:4126-4145`）。作業之後才受理外部 attach 時由它消耗（decd40e-4）。
+            if let Some(op) = lock(&self.shared.inner).inflight.get(&by_id) {
+                op.reattach_waiting.store(true, Ordering::SeqCst);
+            }
             self.shared.spawn_attach_with(&by_id, false, false, None);
         }
         Ok(result)
@@ -9169,6 +9479,24 @@ impl SessionManager {
 
     /// `bind_session`：`state.json` 寫入失敗 → `Err`（framing 轉 EXCEPTION）。
     pub fn bind(&self, selector: &str, by_id: &str) -> Result<PyDict, PyErr> {
+        let mut requested = None;
+        let result = self.bind_with(selector, by_id, &mut requested);
+        // 0.5.3 收斂（Q5）：關閉舊綁定的預開 handle 期間登記在該作業上的插回或再解析要求，改綁有結果之後才補排：改綁成功時
+        // 這塊板已不屬於本 session，照新裝置處理；改綁沒有成立時由本 session 接回。
+        if let Some((old_by_id, after_clear)) = requested {
+            self.shared
+                .spawn_attach_with(&old_by_id, after_clear, false, None);
+        }
+        result
+    }
+
+    /// [`Self::bind`] 本體；`requested` 帶回 `close_parked_for_bind` 收尾的作業上尚未處理的重新 attach 要求。
+    fn bind_with(
+        &self,
+        selector: &str,
+        by_id: &str,
+        requested: &mut Option<(String, bool)>,
+    ) -> Result<PyDict, PyErr> {
         let by_id = by_id.trim().to_string();
         if by_id.is_empty() {
             return Ok(pydict! { "ok" => false, "error_code" => "INVALID_ARGS" });
@@ -9253,7 +9581,9 @@ impl SessionManager {
                     // `_finish_attach_op` 關閉 handle，再遞迴重試 bind（`origin/main:sw_core/session_manager.py:3680-3694`、
                     // `:3727`）。鎖內認領、作業留在 `inflight` 直到關閉回條，期間其他入口視同在途作業而不開埠。
                     drop(inner);
-                    self.close_parked_for_bind(&old_by_id, &op);
+                    if self.close_parked_for_bind(&old_by_id, &op) {
+                        *requested = Some((old_by_id, op.after_clear.load(Ordering::SeqCst)));
+                    }
                     continue;
                 }
                 let now = Instant::now();
@@ -9476,7 +9806,9 @@ impl SessionManager {
     /// RECOVERING（`:3697-3700`）而遞迴重試（`:3727`），改綁照常 `_spawn_attach`（`:3810-3812`）。
     ///
     /// 作業在關閉期間留在 `inflight`（其他入口視同在途而不開埠），回條到後不論結果一律移除；關閉失敗只告警。
-    fn close_parked_for_bind(&self, by_id: &str, op: &AttachOp) {
+    ///
+    /// 回傳關閉期間是否有插回或再解析的要求登記在這個作業上（與 `finish_worker_op` 的「重起」同一條件），由 `bind` 補排。
+    fn close_parked_for_bind(&self, by_id: &str, op: &AttachOp) -> bool {
         let pre = {
             let mut inner = lock(&self.shared.inner);
             inner
@@ -9490,24 +9822,33 @@ impl SessionManager {
                 })
                 .or_else(|| op.take_preopened())
         };
-        if let Some(pre) = pre {
-            self.shared.close_session_preopened(by_id, pre);
-        }
+        let closed = pre.is_none_or(|pre| self.shared.close_session_preopened(by_id, pre));
         let mut inner = lock(&self.shared.inner);
+        let mut release_watch = None;
+        let mut requested = false;
         if inner
             .inflight
             .get(by_id)
             .is_some_and(|current| Arc::ptr_eq(&current.cancelled, &op.cancelled))
         {
             inner.inflight.remove(by_id);
+            // 0.5.3 收斂（Q7）：只移除本作業登記的 `Opening` 紀錄。
             if let Some(rec) = inner.custody.custody.get(by_id) {
-                if matches!(rec.phase, crate::custody::CustodyPhase::Opening { .. }) {
+                if matches!(rec.phase, crate::custody::CustodyPhase::Opening { .. })
+                    && op.owns_record(rec.token)
+                {
                     inner.custody.custody.remove(by_id);
                 }
             }
+            // 0.5.3 收斂（Q1、Q2）：關閉期間作業以在途（非 parked）留在表中，此時到達的 release 把等待登記在作業上
+            // （`claim_by_id_for_release_locked`）；作業移出時一併結算，否則 release 等不到終態、session 停在 RECOVERING。
+            release_watch = Shared::settle_release_watch_locked(&mut inner, op, closed, None);
+            requested = op.wants_respawn();
         }
         drop(inner);
         self.shared.cv.notify_all();
+        Shared::notify_release_watch(release_watch);
+        requested
     }
 
     /// #26：attach op 取消後 3000 ms 內未收斂（Python 設 RECOVERING＋drain_stalled 並回 SESSION_RECOVERING）。
@@ -10542,6 +10883,16 @@ impl SessionManager {
         *lock(&self.shared.placeholder_retire_pre_commit_hook) = Some((sid.to_string(), hook));
     }
 
+    /// 只供測試（test-fakes）：佔位退休落盤已有結果、還沒重新取 manager 鎖時暫停（綁定 by_id，一次性）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_placeholder_retire_post_persist_hook_for_test(
+        &self,
+        by_id: &str,
+        hook: Box<dyn FnOnce() + Send>,
+    ) {
+        *lock(&self.shared.placeholder_retire_post_persist_hook) = Some((by_id.to_string(), hook));
+    }
+
     /// 只供測試（test-fakes）：佔位 W1 預先準備、尚未放行或丟棄的交接 worker 數（WP5-2）。
     #[cfg(feature = "test-fakes")]
     pub fn prepared_len_for_test(&self) -> usize {
@@ -10945,6 +11296,27 @@ impl SessionManager {
         hook: Box<dyn FnOnce() + Send>,
     ) {
         *lock(&self.shared.external_attach_pre_register_hook) = Some((by_id.to_string(), hook));
+    }
+
+    /// 只供測試（test-fakes）：沒有在途的背景工作（開埠／持久化工作者、attach worker 執行緒，見 `Shared::background_jobs`）。
+    #[cfg(feature = "test-fakes")]
+    pub fn background_idle_for_test(&self) -> bool {
+        self.shared.background_jobs.load(Ordering::SeqCst) == 0
+    }
+
+    /// 只供測試（test-fakes）：by_id 在途 attach 作業的 token（未消費的預開作業與其保管紀錄同 token）。
+    #[cfg(feature = "test-fakes")]
+    pub fn inflight_attach_token_for_test(&self, by_id: &str) -> Option<u64> {
+        lock(&self.shared.inner)
+            .inflight
+            .get(by_id)
+            .map(|op| op.token)
+    }
+
+    /// 只供測試（test-fakes）：目前的背景工作數（含已建立、尚未放行的 attach worker）。
+    #[cfg(feature = "test-fakes")]
+    pub fn background_jobs_for_test(&self) -> usize {
+        self.shared.background_jobs.load(Ordering::SeqCst) as usize
     }
 
     /// 只供測試（test-fakes）：rematerialize 的 SetProfile 已完成、manager 改名之前暫停指定 actor。
