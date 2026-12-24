@@ -25,6 +25,7 @@
   已編好的 serialwrap.exe／serialwrapd.exe 目錄（略過 cargo；必須已蓋章程式碼指紋，腳本會以 --version 核對）。
   執行檔必須已剝除符號，並以 objcopy --add-gnu-debuglink 指向同目錄、同一次建置的 <名稱>.exe.debug
   （.gnu_debuglink 記錄檔名與 CRC32）；缺 .gnu_debuglink 或 CRC32 不符即拒收，不會依複製進來的檔案重新認證配對。
+  除錯符號檔也會掃描路徑：預編檔須以 --remap-path-prefix 改寫工作樹與 target 路徑後建置，否則拒收。
   僅供無法在本機編譯時使用；release workflow 不使用。
 .PARAMETER Com0comZip
   com0com 3.0.0.0 上游簽章 zip；提供時驗證來源雜湊並夾帶選用元件。

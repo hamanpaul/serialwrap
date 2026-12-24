@@ -25,12 +25,22 @@ CHECKER = ROOT / "scripts/rust/check_link_profile.py"
 REPRO = ROOT / "scripts/rust/check_reproducible_build.sh"
 
 
+def _require_tools(*names: str) -> None:
+    """缺工具時略過；`SW_REQUIRE_CARGO=1`（CI）時失敗，不得以略過代替證據。"""
+    for name in names:
+        if shutil.which(name) is None:
+            if os.environ.get("SW_REQUIRE_CARGO") == "1":
+                pytest.fail(f"SW_REQUIRE_CARGO=1 但找不到 {name}（證據不足，非 PASS）")
+            pytest.skip(f"{name} 不存在（證據不足，非 PASS）")
+
+
 def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, check=False, **kwargs)
 
 
 def _compile_with_debug_info(work: Path, *rustc_flags: str) -> Path:
     """在 work 目錄以 rustc 編一支帶除錯資訊的小程式（comp_dir ＝ work），回傳 zlib 壓縮過的分離符號檔路徑。"""
+    _require_tools("rustc", "objcopy")
     work.mkdir(parents=True)
     (work / "main.rs").write_text("fn main() { println!(\"hi\"); }\n", encoding="utf-8")
     built = _run(["rustc", "-C", "debuginfo=1", "-C", "opt-level=0", *rustc_flags, "main.rs", "-o", "prog"], cwd=work)

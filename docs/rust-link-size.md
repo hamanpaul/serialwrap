@@ -28,7 +28,7 @@
 
 **路徑 remap 為什麼用 `--config target.<host>.rustflags`**：它與 `.cargo/config.toml` 的 `rustflags` 陣列是「合併」，ICF 與 RELR 因此保留；`build.rustflags` 的優先序較低，會被蓋掉。cargo 1.96.1 的 `trim-paths` 尚未穩定，所以不用它。`-C metadata` 與目錄無關，兩個目錄的符號雜湊相同。
 
-**ICF 用 `all` 而不是 `safe`**：rustc 不輸出 `.llvm_addrsig`，`--icf=safe` 一個都折疊不了（實測大小與不開相同：daemon 5,365,232、CLI 3,588,072 不變）。`all` 的風險是「以函式位址或唯讀靜態變數位址判斷身分」的程式碼，在 repo 內逐一檢查過：非測試碼只有 `Arc::ptr_eq`（比的是堆積配置，不是函式或靜態變數；`sw-core/src/session_manager.rs`、`uart_bridge.rs`）與把函式位址交給 `sigaction` 安裝（不比較）；`std::ptr::eq` 只出現在 `test-fakes` 的追蹤器（`sw-pal/src/fakes/settle.rs`）。沒有比較函式指標、`fn_addr_eq`、`Waker::will_wake` 的地方。ICF 的另一個副作用在除錯：位元組相同的函式被折疊成同一個位址，符號化時同一個位址只會對到其中一個名稱（第 8 節的 `addr2line` 範例有一個這樣的位址）。
+**ICF 用 `all` 而不是 `safe`**：rustc 不輸出 `.llvm_addrsig`，`--icf=safe` 一個都折疊不了（實測大小與不開相同：daemon 5,365,232、CLI 3,588,072 不變）。`all` 的風險是「以函式位址或唯讀靜態變數位址判斷身分」的程式碼，在 repo 內逐一檢查過：非測試碼只有 `Arc::ptr_eq`（比的是堆積配置，不是函式或靜態變數；`sw-core/src/session_manager.rs`、`uart_bridge.rs`）與把函式位址交給 `sigaction` 安裝（不比較）；`std::ptr::eq` 在產品碼有 5 處（`sw-core/src/uart_bridge.rs`），比的都是 `Arc` 指到的堆積物件，不是函式或唯讀靜態變數；其餘在 `test-fakes` 的追蹤器（`sw-pal/src/fakes/settle.rs`）。沒有比較函式指標、`fn_addr_eq`、`Waker::will_wake` 的地方。ICF 的另一個副作用在除錯：位元組相同的函式被折疊成同一個位址，符號化時同一個位址只會對到其中一個名稱（第 8 節的 `addr2line` 範例有一個這樣的位址）。
 
 **RELR 與最低支援的 glibc**：RELR 需要 glibc 2.36 以上的動態載入器；安裝包本來就要求 glibc 2.39 以上（`install.sh` 的 `MIN_GLIBC`），連結時 lld 會加上 `GLIBC_ABI_DT_RELR` 的版本需求，核對器只在 0.5.2 基準的 glibc 不低於 2.36 時放行這個標記。本機就是最低支援的 glibc 2.39，第 9 節的冒煙測試在這台機器上實際啟動了帶 RELR 的 daemon 與 CLI。
 
@@ -116,11 +116,12 @@
 
 | 執行檔 | 剝除後（`strip --strip-all`） | 上限 | 差距 |
 |---|---:|---:|---:|
-| Linux `serialwrapd` | 6,034,200 | 5,067,526 | +966,674（+19.1%）✗ |
-| Linux `serialwrap` | 3,595,008 | 3,610,910 | −15,902（−0.4%）✓ |
+| Linux `serialwrapd` | 6,034,096 | 5,067,526 | +966,570（+19.1%）✗ |
+| Linux `serialwrap` | 3,594,904 | 3,610,910 | −16,006（−0.4%）✓ |
 | Windows `serialwrapd.exe` | 5,798,400 | 5,068,700 | +729,700（+14.4%）✗ |
 | Windows `serialwrap.exe` | 3,410,944 | 3,623,257 | −212,313（−5.9%）✓ |
 
+- 安裝包內的 Linux 檔案各多 104 位元組（6,034,200、3,595,008）：剝除後另加指向除錯符號檔的 `.gnu_debuglink` 節。上限以 `strip --strip-all` 的複本比較，與 `size_limits.json` 的 `strip_cmd` 相同。
 - `size_limits.json` 的 `mode` 維持 `warn`：Linux daemon 與 Windows daemon 未達標，達標才改 `fail`；上限數字沒有調。
 - Linux 的大小量自本項定案後，`check_reproducible_build.sh` 兩個全新目錄之中第一個目錄實建的 release bundle；Windows 是同一個 commit 的 `x86_64-pc-windows-gnu` 交叉編譯（只為量大小；Windows 的正式 bundle 由 `mkbundle-windows.ps1` 在 Windows 建，這裡沒有實跑，也沒有真實 Windows bundle 的大小）。
 - 與第 1 輪量測用的建置（`16bb7989`）的差別只有 `--remap-path-prefix`。比對結果：兩者的檔案大小與各節區大小完全相同；daemon 的 `.rodata`、`.gcc_except_table` 內容逐位元組相同，`.text` 有 142 位元組不同（分散在 63 個 4 KiB 頁，例如一個極小函式的序言是 `push rbp; mov rbp,rsp` 而不是 `push rax`，以及 `int3` 填補位置），`.eh_frame`、`.data.rel.ro` 內容隨之不同。原因沒有查明（推測是路徑字串改變影響 LLVM 的同分決勝）。因為 R5 量的是未 remap 的 `16bb7989` 建置，這一輪另以 remap 後的建置補量了三個最敏感的列（第 7 節末）。
@@ -144,7 +145,7 @@
 
 ## 6. daemon 超過上限的缺口與可省的選項
 
-Linux daemon 超出上限 966,674 位元組（19.1%），Windows daemon 超出 729,700 位元組（14.4%）。依指示不動 `perf`（字面前置過濾，opt-3 下約 378 KB）、不放寬上限。
+Linux daemon 超出上限 966,570 位元組（19.1%），Windows daemon 超出 729,700 位元組（14.4%）。依指示不動 `perf`（字面前置過濾，opt-3 下約 378 KB）、不放寬上限。
 
 **最大的幾塊**（符號表內程式碼合計 4,761,183 位元組；fat LTO 下許多小函式已被內嵌進呼叫者）
 
