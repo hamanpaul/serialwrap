@@ -1383,7 +1383,9 @@ impl Service {
                     });
                 }
                 let available = report.available_from_seq;
-                let rotated_out = available.is_some_and(|a| from_seq + 1 < a);
+                // `from_seq` 沒有上限：取到整數上限時沒有後繼 seq，不得溢位（與 `log.tail_*` 的 range 模式一致）。
+                let rotated_out = available
+                    .is_some_and(|a| from_seq.checked_add(1).is_some_and(|next| next < a));
                 Ok(pydict! {
                     "ok" => true,
                     "records" => dict_list(rows),

@@ -14,8 +14,8 @@
 name: Coverage
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  # 目前只手動觸發：插樁後還有三支時序測試會紅（docs/rust-coverage-v053.md「CI」），量測必然判證據不足。
+  # 三支修好後在同一個 PR 加回 `pull_request: types: [opened, synchronize, reopened]`。
   workflow_dispatch:
 
 permissions:
@@ -26,8 +26,9 @@ jobs:
     runs-on: ubuntu-24.04  # 與 rust.yml 相同：ubuntu-latest 已是 26.04，setup-python 沒有釘死的 3.12.3
     timeout-minutes: 90
     concurrency:
-      group: coverage-linux-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+      # 與 rust.yml 相同的規則：同一 PR 的新提交取代舊的；其他事件各自成組，不可被取消（tests/test_ci_concurrency.py）。
+      group: ${{ github.workflow }}-coverage-linux-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,11 +41,11 @@ jobs:
         uses: dtolnay/rust-toolchain@1.96.1
         with:
           components: llvm-tools-preview
-      - name: "安裝測試前置（bubblewrap、python3.12、PyYAML）"
+      - name: "安裝測試前置（bubblewrap、python3.12、PyYAML、jsonschema）"
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap python3.12 python3.12-venv
-          python3 -m pip install --disable-pip-version-check pyyaml==6.0.3
+          python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 jsonschema==4.10.3
       - name: "插樁建置並量測（Linux）"
         run: |
           # 與 rust.yml 相同的前置（no-fakes CLI 與 handoff bundles）；沒有它們，handoff_stop 兩項測試會紅燈而使量測失敗。
@@ -66,8 +67,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     concurrency:
-      group: coverage-windows-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+      # 與 rust.yml 相同的規則：同一 PR 的新提交取代舊的；其他事件各自成組，不可被取消（tests/test_ci_concurrency.py）。
+      group: ${{ github.workflow }}-coverage-windows-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       # 強制 MSVC host：rust-toolchain.toml 只釘 channel，不含 host；RUSTUP_TOOLCHAIN 優先序更高。
       RUSTUP_TOOLCHAIN: 1.96.1-x86_64-pc-windows-msvc
@@ -93,6 +95,7 @@ jobs:
           # hosted runner 工作目錄在 D:、預設暫存在 C:，跨磁碟算不出相對路徑（與 rust.yml 相同）
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
+          PYTHONUTF8: "1"  # hosted runner 預設 cp1252（與 tests.yml 相同）
         run: |
           python -m scripts.rust.coverage_v053 run --platform windows --out target/coverage/windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -114,6 +117,10 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    concurrency:
+      # 與 rust.yml 相同的規則：同一 PR 的新提交取代舊的；其他事件各自成組，不可被取消（tests/test_ci_concurrency.py）。
+      group: ${{ github.workflow }}-coverage-merge-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
         with:

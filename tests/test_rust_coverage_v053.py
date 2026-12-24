@@ -1326,6 +1326,32 @@ def test_k7_workflow_has_linux_windows_and_merge_jobs():
     assert "!cancelled()" in str(merge["if"]), "任一平台 job 失敗時合併判定仍要執行並印出「Windows 未量」"
 
 
+def test_k5_output_survives_a_console_that_is_not_utf8(monkeypatch, tmp_path):
+    """hosted Windows 的 stdout 預設是 cp1252：第一句中文就讓量測崩潰，什麼資料都留不下來。"""
+    import io
+
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+    monkeypatch.setattr(sys, "stderr", io.TextIOWrapper(io.BytesIO(), encoding="cp1252"))
+    code = _sub("cli").main(["judge", "--root", str(tmp_path), "--crate", C1])
+    sys.stdout.flush()
+    assert code == 3
+    assert "證據不足" in raw.getvalue().decode("utf-8")
+
+
+def test_k7_linux_job_installs_what_the_shared_gate_prerequisites_need():
+    """`gate_prereqs.sh` 建 handoff bundle 需要 jsonschema；量測 job 的前置必須與 rust.yml 的 cargo job 一致。"""
+    import yaml
+
+    rust = yaml.safe_load((ROOT / ".github" / "workflows" / "rust.yml").read_text(encoding="utf-8"))
+    pins = lambda steps: {p for s in steps for p in re.findall(r"(?:pyyaml|jsonschema)==[\d.]+", str(s.get("run", "")))}  # noqa: E731
+    want = pins(rust["jobs"]["rust-linux-cargo"]["steps"])
+    assert len(want) == 2
+    linux = _workflow()["jobs"]["coverage-linux"]["steps"]
+    assert any("gate_prereqs.sh" in str(s.get("run", "")) for s in linux)
+    assert pins(linux) == want
+
+
 def test_k7_windows_job_uses_msvc_and_llvm_tools_and_does_not_block_via_continue_on_error():
     wf = _workflow()
     win = wf["jobs"]["coverage-windows"]

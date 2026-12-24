@@ -6,7 +6,7 @@ PATH 去掉 /mnt/*，並用假的 systemctl／loginctl／sudo／journalctl 擋�
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 SANDBOX_PARENT = "/tmp"
@@ -20,7 +20,7 @@ BASE_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
 
 def is_sandbox_root(root: Path | str) -> bool:
     """沙箱根目錄必須在 /tmp/sw.<名稱> 底下（可含子目錄，供同一個 worker 內的多個子沙箱使用）。"""
-    parts = Path(root).parts
+    parts = PurePosixPath(str(root)).parts  # 沙箱只存在於 POSIX；判斷用字面路徑，不隨執行平台改變
     return (len(parts) >= 3 and parts[0] == "/" and "/" + parts[1] == SANDBOX_PARENT
             and parts[2].startswith(SANDBOX_PREFIX) and len(parts[2]) > len(SANDBOX_PREFIX))
 

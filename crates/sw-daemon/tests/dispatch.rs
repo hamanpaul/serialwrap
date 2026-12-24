@@ -3906,6 +3906,22 @@ fn i272_log_tail_range_without_rows_reports_null_available() {
     }
 }
 
+/// issue 272（W6）：`from_seq` 沒有上限；取到整數上限時沒有後繼 seq，三個方法都回 `rotated_out=false`，不得溢位。
+#[test]
+fn i272_range_methods_accept_max_from_seq_without_overflow() {
+    let r = ServiceRig::ready_shell();
+    let max = i128::MAX;
+    for (method, params) in [
+        ("log.tail_raw", format!(r#"{{"com":"COM0","from_seq":{max}}}"#)),
+        ("log.tail_text", format!(r#"{{"com":"COM0","from_seq":{max}}}"#)),
+        ("wal.range", format!(r#"{{"from_seq":{max},"to_seq":0,"limit":10}}"#)),
+    ] {
+        let resp = r.call(method, &params);
+        assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{method}：{resp:?}");
+        assert_eq!(resp.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+    }
+}
+
 /// issue 272（W6）：WAL 檔不存在時維持 issue 189 的 `WAL_MISSING`，不帶輪替欄位。
 #[test]
 fn i272_log_tail_range_missing_wal_keeps_wal_missing() {

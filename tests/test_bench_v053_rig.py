@@ -559,3 +559,28 @@ def test_cli_hands_absolute_bin_dirs_to_the_worker_runner(tmp_path, monkeypatch)
             *[a for n, h in hexes.items() for a in ("--base-sha256", f"{n}={h}")]]
     assert cli.main(argv, cli.Deps(load_fn=lambda: 1.0), out=lambda m: None) == 0
     assert seen["base"] == str(b) and seen["cand"] == str(b)  # 相對路徑在交給 worker 前已解析成絕對路徑
+
+
+# ------------------------------------------------------------------ 殘留行程掃描（只讀假的 /proc 目錄樹）
+
+def test_find_leftovers_matches_only_this_sandbox(tmp_path):
+    proc = tmp_path / "proc"
+    exe = tmp_path / "serialwrapd"
+    exe.write_bytes(b"")
+    root = "/tmp/sw.abc123"
+
+    def mk(pid, cmd, environ=b"", exe_target=None):
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "cmdline").write_bytes(cmd)
+        (d / "environ").write_bytes(environ)
+        if exe_target:
+            os.symlink(exe_target, d / "exe")
+
+    mk(10, f"python3\0-m\0worker\0--root\0{root}/w1\0".encode())
+    mk(11, b"serialwrapd\0--socket\0x\0", environ=f"HOME={root}/h\0".encode(), exe_target=str(exe))
+    mk(12, b"serialwrapd\0--socket\0x\0", environ=b"HOME=/srv/other\0", exe_target=str(exe))  # 別人的 daemon
+    mk(13, b"bash\0")
+    hits = isolation.find_leftovers(root, [str(exe)], proc_root=str(proc))
+    assert sorted(hits) == [10, 11]
+    assert isolation.find_leftovers("/tmp/sw.zzz", [str(exe)], proc_root=str(proc)) == []
