@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 
 from ..harness import Case, CaseResult, register
+from .p1_restart import restart_unproven
 
 
 def _case(id, title, hints=(), requires=(), destructive=True):
@@ -78,7 +79,8 @@ def p1_ho_cycle(ctx):
 
 
 @_case("p1-ho-persist", "RELEASED 跨 daemon restart 持久（不被搶回）",
-       hints=("restart 後 released map 應自 state.json 還原；COM1 保持 RELEASED、COM0 照常 READY",),
+       hints=("restart 後 released map 應自 state.json 還原；COM1 保持 RELEASED、COM0 照常 READY",
+              "systemd_restart_ineffective＝MainPID 沒換：daemon 沒重啟過，RELEASED 還在不代表持久"),
        requires=("two_boards", "supervisor_runtime"))
 def p1_ho_persist(ctx):
     ready_wait = ctx.cfg["timeouts"]["ready_wait_s"]
@@ -90,6 +92,7 @@ def p1_ho_persist(ctx):
         return CaseResult("FAIL", reason="release 後 COM1 非 RELEASED",
                           category="test", reason_code="release_state_wrong")
     try:
+        pid0 = ctx.systemd.main_pid()
         rc = ctx.systemd.restart()
         if rc != 0:
             return CaseResult("FAIL", reason=f"systemctl restart 回 rc={rc}",
@@ -97,6 +100,9 @@ def p1_ho_persist(ctx):
         if not ctx.sw.wait_state("COM0", "READY", timeout_s=reboot_wait):
             return CaseResult("FAIL", reason="restart 後 COM0 未回 READY",
                               category="test", reason_code="restart_ready_timeout")
+        unproven = restart_unproven(pid0, ctx.systemd.main_pid())
+        if unproven is not None:
+            return unproven
         s1 = ctx.sw.session("COM1")
         ctx.note("com1-after-restart.json", str(s1))
         if s1.get("state") != "RELEASED":

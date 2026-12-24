@@ -18,6 +18,7 @@ from typing import Callable
 
 from .. import drivers
 from ..harness import Case, CaseResult, register
+from .p1_restart import restart_unproven
 
 
 def _case(id, title, hints=(), requires=(), destructive=True):
@@ -240,6 +241,11 @@ def p1_hp_reorder(ctx):
         _detach(ctx, b0)
         _detach(ctx, b1)
         time.sleep(3)
+        for b in (b0, b1):  # 沒有真的離開過 READY，之後「仍各回原 COM」就什麼都沒證明
+            state = _wait_left_ready(ctx, b["com"], 30)
+            if state == "READY":
+                return CaseResult("FAIL", reason=f"detach 後 {b['com']} 未在 30s 內離開 READY",
+                                  category="test", reason_code="hotunplug_not_detected")
         _attach(ctx, b1)
         time.sleep(2)
         _attach(ctx, b0)
@@ -254,6 +260,7 @@ def p1_hp_reorder(ctx):
                                   category="test", reason_code="com_rank_flipped")
         after = {b["com"]: ctx.sw.session(b["com"]).get("attached_real_path") for b in (b0, b1)}
         ctx.note("realpath.txt", f"before={before} after={after}")
+        pid0 = ctx.systemd.main_pid()
         rc = ctx.systemd.restart()
         if rc != 0:
             return CaseResult("FAIL", reason=f"systemctl restart 回 rc={rc}",
@@ -262,6 +269,9 @@ def p1_hp_reorder(ctx):
             if not ctx.sw.wait_state(b["com"], "READY", timeout_s=reboot_wait):
                 return CaseResult("FAIL", reason=f"restart 後 {b['com']} 未回 READY",
                                   category="test", reason_code="restart_ready_timeout")
+        unproven = restart_unproven(pid0, ctx.systemd.main_pid())
+        if unproven is not None:
+            return unproven
         for b in (b0, b1):
             now = ctx.sw.session(b["com"])
             if b["serial"] not in (now.get("device_by_id") or ""):

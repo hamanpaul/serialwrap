@@ -29,6 +29,14 @@ def _restore_ready(ctx, com: str, timeout_s: float) -> None:
     ctx.sw.wait_state(com, "READY", timeout_s=timeout_s)
 
 
+def restart_unproven(pid0: int, pid1: int) -> CaseResult | None:
+    """daemon 重啟的證明：前後都取得到 MainPID 而且不同，成立回 None。重啟命令回 0 不算證明。"""
+    if pid0 > 0 and pid1 > 0 and pid0 != pid1:
+        return None
+    return CaseResult("FAIL", reason=f"MainPID 未變更或取不到（{pid0}->{pid1}），無法證明 restart 生效",
+                      category="environment", reason_code="systemd_restart_ineffective")
+
+
 @_case("p1-rst-daemon", "systemd restart 後映射／profile 逐板不變（#100/#95）",
        hints=("MainPID 未變＝restart 未生效（NOPASSWD sudo？）",
               "by-id 對調＝#100 startup rank 退化；profile 漂移＝#95 偵測不穩"),
@@ -60,9 +68,9 @@ def p1_rst_daemon(ctx):
                               category="test", reason_code="restart_ready_timeout")
     pid1 = ctx.systemd.main_pid()
     ctx.note("pids.txt", f"before={pid0} after={pid1}")
-    if pid1 == 0 or pid1 == pid0:
-        return CaseResult("FAIL", reason=f"MainPID 未變更（{pid0}->{pid1}），restart 未生效",
-                          category="environment", reason_code="systemd_restart_ineffective")
+    unproven = restart_unproven(pid0, pid1)
+    if unproven is not None:
+        return unproven
     for b in boards:
         now, was = ctx.sw.session(b["com"]), before[b["com"]]
         if now.get("device_by_id") != was.get("device_by_id"):
