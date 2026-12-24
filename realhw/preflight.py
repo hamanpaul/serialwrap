@@ -470,6 +470,9 @@ def platform_missing_caps(*, os_name: str | None = None, frontend_ok: bool,
             missing["posix_orphan_semantics"] = "cap_missing:posix_orphan_semantics"
     if not frontend_ok:
         missing["human_frontend"] = "cap_missing:human_frontend"
+    boards = (cfg or {}).get("boards")
+    if isinstance(boards, list) and len(boards) < 2:
+        missing["second_board"] = "env_unsupported:second_board"
     return missing
 
 

@@ -157,6 +157,15 @@ class Ctx:
         return str(p.relative_to(self.report_dir))
 
 
+# C5：bench 本身缺的條件（不是工具或版本缺項）。鍵為能力名稱，值為三個入口共用的說明。
+UNSUPPORTED_CAPS = {"second_board": "環境不支援：需要兩塊板"}
+
+
+def capability_note(req: str) -> str:
+    """能力缺項的說明；bench 不支援的條件用專屬文字。"""
+    return UNSUPPORTED_CAPS.get(req, f"能力缺項：{req}")
+
+
 def recovery_command(state: str | None) -> tuple[str, ...]:
     """依 session 狀態選語意正確的恢復動詞（對齊 CLI help，勿一律 device attach）：
 
@@ -188,9 +197,11 @@ def run_cases(cases: list[Case], ctx: Ctx, *, boards: list[str],
             continue
         lacking = [req for req in case.requires if req in caps_missing]
         if lacking:
+            unsupported = [capability_note(r) for r in lacking if r in UNSUPPORTED_CAPS]
             results.append((case.id, CaseResult(
                 "SKIP",
-                reason=f"能力缺項（family-gate）：{','.join(caps_missing[r] for r in lacking)}",
+                reason="；".join(unsupported)
+                or f"能力缺項（family-gate）：{','.join(caps_missing[r] for r in lacking)}",
                 category="environment", reason_code=caps_missing[lacking[0]])))
             continue
         t0 = time.monotonic()

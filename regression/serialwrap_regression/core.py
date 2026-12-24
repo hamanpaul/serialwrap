@@ -100,11 +100,15 @@ def runtime_skip(
     if case_meta.get("destructive") and not allow_destructive:
         return ("destructive_gated", "破壞性 case 未解鎖（testbed allow_destructive: false）")
     requires = [str(req) for req in (case_meta.get("requires") or [])]
-    if broken_by and (case_meta.get("destructive") or requires):
+    ensure_realhw_importable()
+    from realhw.harness import UNSUPPORTED_CAPS, capability_note
+
+    # 「需要兩塊板」只是 bench 條件，不改變板子壞掉後哪些案例要略過。
+    if broken_by and (case_meta.get("destructive") or set(requires) - set(UNSUPPORTED_CAPS)):
         return (f"broken_by:{broken_by}", f"前置不滿足（{broken_by} 後板卡未恢復）")
     for req in requires:
         if req in missing_caps:
-            return (missing_caps[req], f"能力缺項：{req}")
+            return (missing_caps[req], capability_note(req))
     return None
 
 

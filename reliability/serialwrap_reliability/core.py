@@ -142,9 +142,12 @@ def runtime_skip(
     requires = [str(req) for req in (case_meta.get("requires") or [])]
     if broken_by and ("two_boards" in requires or case_meta.get("destructive")):
         return (f"broken_by:{broken_by}", f"前置不滿足（{broken_by} 後板卡未恢復）")
+    ensure_realhw_importable()
+    from realhw.harness import capability_note
+
     for req in requires:
         if req in missing_caps:
-            return (missing_caps[req], f"能力缺項：{req}")
+            return (missing_caps[req], capability_note(req))
     return None
 
 
