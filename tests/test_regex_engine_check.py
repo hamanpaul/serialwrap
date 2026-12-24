@@ -185,3 +185,47 @@ def test_inspect_bytes_is_the_single_decision_point():
     assert module.inspect_bytes(_blob(PIKE_MARKER), "cli") == []
     assert module.inspect_bytes(_blob(PIKE_MARKER), "daemon")
     assert module.inspect_bytes(_blob(LAZY_MARKER, HYBRID), "cli")
+
+
+# ---- 原生 Windows 的路徑分隔符是反斜線（V053-14473df-1）：rustc 嵌進執行檔的 panic 位置字串在 Windows 原生建置上形如
+# ---- `C:\Users\runneradmin\.cargo\registry\src\index.crates.io-<雜湊>\regex-automata-0.4.18\src\hybrid\dfa.rs`；
+# ---- 核對器只認 `/` 的話，合法的原生 daemon 會被誤擋、帶了禁止引擎的原生 CLI 反而放行。
+WIN_REG = rb"C:\Users\runneradmin\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f"
+WIN_HYBRID = WIN_REG + rb"\regex-automata-0.4.18\src\hybrid\dfa.rs"
+WIN_FULL_DFA = WIN_REG + rb"\regex-automata-0.4.18\src\dfa\dense.rs"
+WIN_BACKTRACK = WIN_REG + rb"\regex-automata-0.4.18\src\nfa\thompson\backtrack.rs"
+WIN_PIKEVM = WIN_REG + rb"\regex-automata-0.4.18\src\nfa\thompson\pikevm.rs"
+WIN_PREFILTER = WIN_REG + rb"\aho-corasick-1.1.5\src\ahocorasick.rs"
+
+
+def test_native_windows_daemon_with_backslash_paths_passes(tmp_path: Path):
+    daemon = _write(tmp_path, "serialwrapd.exe", _blob(LAZY_MARKER, WIN_HYBRID, WIN_PREFILTER, WIN_PIKEVM))
+    cli = _write(tmp_path, "serialwrap.exe", _blob(PIKE_MARKER, WIN_PIKEVM))
+    done = _run("--binary", str(daemon), "--binary", str(cli))
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("extra,name", [(WIN_HYBRID, "lazy-dfa"), (WIN_FULL_DFA, "full-dfa"), (WIN_BACKTRACK, "backtrack"), (WIN_PREFILTER, "literal-prefilter")])
+def test_native_windows_cli_carrying_a_forbidden_engine_is_rejected(tmp_path: Path, extra: bytes, name: str):
+    """結構核對在原生 Windows CLI 上不得失效：標記說 pikevm、禁止的引擎卻在裡面（引擎被合併）。"""
+    cli = _write(tmp_path, "serialwrap.exe", _blob(PIKE_MARKER, WIN_PIKEVM, extra))
+    done = _run("--binary", str(cli))
+    assert done.returncode == 1
+    assert name in done.stderr and "分開建置" in done.stderr
+
+
+@pytest.mark.parametrize("extra,name", [(WIN_FULL_DFA, "full-dfa"), (WIN_BACKTRACK, "backtrack")])
+def test_native_windows_daemon_carrying_a_forbidden_engine_is_rejected(tmp_path: Path, extra: bytes, name: str):
+    daemon = _write(tmp_path, "serialwrapd.exe", _blob(LAZY_MARKER, WIN_HYBRID, WIN_PREFILTER, extra))
+    done = _run("--binary", str(daemon))
+    assert done.returncode == 1 and name in done.stderr
+
+
+@pytest.mark.parametrize("missing,name,present", [(WIN_HYBRID, "lazy-dfa", "literal-prefilter"), (WIN_PREFILTER, "literal-prefilter", "lazy-dfa")])
+def test_native_windows_daemon_missing_a_required_engine_is_rejected(tmp_path: Path, missing: bytes, name: str, present: str):
+    """只缺一件就只報那一件：另一件在反斜線路徑下要認得出來（不是整個都認不得）。"""
+    parts = [part for part in (WIN_HYBRID, WIN_PREFILTER, WIN_PIKEVM) if part != missing]
+    daemon = _write(tmp_path, "serialwrapd.exe", _blob(LAZY_MARKER, *parts))
+    done = _run("--binary", str(daemon))
+    assert done.returncode == 1 and f"缺少 {name}" in done.stderr
+    assert f"缺少 {present}" not in done.stderr
