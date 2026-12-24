@@ -38,7 +38,7 @@ suite 於 `realhw/preflight.py` 自動執行以下六項；手動跑時亦逐項
 - `docker`：docker CLI＋daemon 可達 → 缺＝remote 族 SKIP（`docker_unavailable`）。image 建置延遲到第一個 rm-topo case。
 - `second_board`：設定的板子少於兩塊 → `p1-ho-cycle`、`p1-ho-persist`、`p1-hp-cycle`、`p1-hp-reorder`、`lr-mixed` 不進案例，理由寫「環境不支援：需要兩塊板」（`env_unsupported:second_board`）。報告的 verdict 仍是 SKIP，不算通過。
 
-**受測物（每次執行）**：報告 `meta.subject` 與 `report.md` 的「受測 daemon」行記 `implementation`（由執行中行程的映像與安裝內的 release manifest 判定，不採信宣告）、`version`、`code_fingerprint`、`image_sha256`；量不出來寫 `unknown` 並附原因。設定檔鍵 `candidate_bundle` 指定候選安裝包目錄時，四項都要與候選的 `release-manifest.json` 相同，任一項不同或量不到就整場拒跑（suite-refuse）。沒設時只記錄、不拒跑。
+**受測物（每次執行）**：報告 `meta.subject` 與 `report.md` 的「受測 daemon」行記 `implementation`（由執行中行程的映像與安裝內的 release manifest 判定，不採信宣告）、`version`、`code_fingerprint`、`image_sha256`；量不出來寫 `unknown` 並附原因。設定檔鍵 `candidate_bundle` 指定候選安裝包目錄時，四項都要與候選的 `release-manifest.json` 相同，任一項不同或量不到就整場拒跑（suite-refuse）；以啟動檔啟動的 Python daemon，執行檔雜湊比的是安裝內的啟動檔（`runtime_sha256`），不是主機直譯器。沒設時只記錄、不拒跑。
 
 **宣稱重開的案例怎麼算重開過**：`p1-rst-reboot`、`p1-rst-bootwindow` 在重開前後各讀一次板端 `/proc/sys/kernel/random/boot_id`，值不同才算；沒有這個檔的板子改看 `/proc/uptime` 是否變小。每次讀取帶新的隨機標記，緩衝裡的舊輸出不採用。任一次取不到、前後不是同一種證據、或值沒變 → FAIL `reboot_unproven`「無法證明重開」；session 回到 READY 不算證據。設定檔鍵 `reboot_cmd` 可換掉重開指令（預設 `reboot`）；第一個字不是 `reboot` 時，daemon 不會預先開啟 boot quiet window。
 
