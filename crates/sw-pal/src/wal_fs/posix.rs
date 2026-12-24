@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::traits::{posix_io_error, PalError, PalResult};
-use crate::wal_fs::{FileIdentity, FileStamp, WalFile, WalFs, WalReadFile, WalWriteError};
+use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
 
 /// POSIX WAL 檔案系統。
 pub struct PosixWalFs;
@@ -113,28 +113,6 @@ impl WalFile for PosixWalFile {
             Err(posix_io_error(io::Error::last_os_error()))
         }
     }
-
-    fn stamp(&self) -> PalResult<FileStamp> {
-        file_stamp(self.file())
-    }
-}
-
-/// `fstat` 取內容世代戳記（issue 272 W5）。
-fn file_stamp(file: &File) -> PalResult<FileStamp> {
-    Ok(metadata_stamp(&file.metadata().map_err(posix_io_error)?))
-}
-
-/// 內容世代戳記：長度與 `st_mtime`、`st_ctime` 的秒、奈秒（`stat` 與 `fstat` 同一份 inode 資料，兩者可比）。
-fn metadata_stamp(metadata: &fs::Metadata) -> FileStamp {
-    FileStamp {
-        len: metadata.len(),
-        change: [
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ],
-    }
 }
 
 /// 唯讀 handle（issue 272）：`pread` 不移動共用位置，同一 handle 可安全地依位移分塊讀取。
@@ -161,10 +139,6 @@ impl WalReadFile for PosixWalReadFile {
                 Err(error) => return Err(posix_io_error(error)),
             }
         }
-    }
-
-    fn stamp(&self) -> PalResult<FileStamp> {
-        file_stamp(&self.file)
     }
 }
 
@@ -201,15 +175,6 @@ impl WalFs for PosixWalFs {
     fn size(&self, path: &Path) -> PalResult<Option<u64>> {
         match fs::metadata(path) {
             Ok(metadata) => Ok(Some(metadata.len())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(posix_io_error(error)),
-        }
-    }
-
-    fn size_stamp(&self, path: &Path) -> PalResult<Option<(u64, Option<FileStamp>)>> {
-        // 與 `size` 同一次 `stat`、同一套錯誤對映。
-        match fs::metadata(path) {
-            Ok(metadata) => Ok(Some((metadata.len(), Some(metadata_stamp(&metadata))))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(posix_io_error(error)),
         }

@@ -3,7 +3,6 @@
 use std::fs::{self, File};
 #[cfg(windows)]
 use std::io;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -16,8 +15,6 @@ pub trait ExternalFsOps {
     fn unlink(&self, p: &Path);
     fn replace_with(&self, p: &Path, bytes: &[u8]);
     fn hold_reader(&self, p: &Path) -> Box<dyn Send>;
-    /// 同一個檔案（身分不變）截到 0 再寫入 `bytes`（issue 272 W5：外部以 `>` 或 `cp` 覆寫）。
-    fn rewrite_in_place(&self, p: &Path, bytes: &[u8]);
 }
 
 /// 原生外部行為者（標準檔案 API 實作）。
@@ -36,15 +33,6 @@ impl ExternalFsOps for NativeExternalFs {
     fn hold_reader(&self, path: &Path) -> Box<dyn Send> {
         Box::new(File::open(path).expect("外部開啟 WAL reader 失敗"))
     }
-
-    fn rewrite_in_place(&self, path: &Path, bytes: &[u8]) {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .expect("外部就地覆寫 WAL 檔失敗");
-        file.write_all(bytes).expect("外部就地覆寫 WAL 檔失敗");
-    }
 }
 
 /// fake 外部行為者（包住 `FakeWalFs`）。
@@ -61,11 +49,6 @@ impl ExternalFsOps for FakeExternalFs {
 
     fn hold_reader(&self, path: &Path) -> Box<dyn Send> {
         Box::new(self.0.hold_external_reader(path))
-    }
-
-    fn rewrite_in_place(&self, path: &Path, bytes: &[u8]) {
-        self.0.external_truncate(path, 0);
-        self.0.external_append(path, bytes);
     }
 }
 
@@ -213,54 +196,6 @@ pub fn wal_fs_suite(fs: Arc<dyn WalFs>, dir: &Path, external: &dyn ExternalFsOps
     assert_eq!(&buf, b"4567");
     drop(reader);
     open_read_writer.close().unwrap();
-
-    // issue 272 W5：內容世代戳記。寫入 handle 與唯讀 handle 對同一狀態給出相同戳記；閒置時不變；追加後改變；
-    // 同一個檔案被外部截斷再寫回等長內容後也改變。時間戳只有檔案系統的更新粒度（不支援細粒度時間戳的核心上，
-    // 同一刻度內的改寫可能得到相同戳記，見 `FileStamp`），因此改寫前先等過一個刻度。
-    let stamp_path = dir.join("stamp.wal");
-    let mut stamp_writer = fs.open_append(&stamp_path).unwrap();
-    stamp_writer.write_all_flush(b"{\"seq\":1}\n").unwrap();
-    let stamp_reader = fs.open_read(&stamp_path).unwrap().unwrap();
-    let written = stamp_writer.stamp().unwrap();
-    assert_eq!(written.len, 10);
-    assert_eq!(
-        stamp_reader.stamp().unwrap(),
-        written,
-        "兩個 handle 對同一狀態的戳記必須相同"
-    );
-    let mut buf = [0u8; 10];
-    assert_eq!(stamp_reader.read_at(0, &mut buf).unwrap(), 10);
-    assert_eq!(stamp_reader.stamp().unwrap(), written, "讀取不得改變戳記");
-    assert_eq!(stamp_writer.stamp().unwrap(), written, "閒置時戳記不變");
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    stamp_writer.write_all_flush(b"{\"seq\":2}\n").unwrap();
-    let appended = stamp_writer.stamp().unwrap();
-    assert_eq!(appended.len, 20);
-    assert_ne!(appended, written);
-    assert_eq!(stamp_reader.stamp().unwrap(), appended);
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    external.rewrite_in_place(&stamp_path, b"{\"seq\":1}\n{\"seq\":9}\n");
-    assert_eq!(
-        stamp_reader.identity().unwrap(),
-        stamp_writer.identity().unwrap(),
-        "就地覆寫不得改變檔案身分"
-    );
-    let rewritten = stamp_reader.stamp().unwrap();
-    // 由路徑取的戳記（若平台支援）與 handle 上取的相同；長度與 `size` 相同。
-    let (path_len, path_stamp) = fs.size_stamp(&stamp_path).unwrap().unwrap();
-    assert_eq!(Some(path_len), fs.size(&stamp_path).unwrap());
-    if let Some(path_stamp) = path_stamp {
-        assert_eq!(path_stamp, rewritten, "路徑與 handle 的戳記必須可比");
-    }
-    assert!(fs.size_stamp(&dir.join("missing.wal")).unwrap().is_none());
-    assert_eq!(rewritten.len, appended.len, "就地覆寫後長度相同");
-    assert_ne!(
-        rewritten, appended,
-        "同一檔案被截斷再寫回等長內容後戳記必須改變"
-    );
-    assert_eq!(stamp_writer.stamp().unwrap(), rewritten);
-    drop(stamp_reader);
-    stamp_writer.close().unwrap();
     append_file.close().unwrap();
 
     assert!(fs.dir_writable(dir));

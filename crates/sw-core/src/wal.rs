@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use sw_pal::{
-    Clock, FileIdentity, FileStamp, PalError, PalErrorKind, PalResult, WalFile, WalFs,
-    WalWriteError,
+    Clock, FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalWriteError,
 };
 use sw_proto::pycompat::{
     a2b_base64_lenient, b2a_base64, iso_utc_now, splitlines, strftime_utc, to_printable,
@@ -295,9 +294,6 @@ struct WalInner {
     unhealthy_reason: Option<&'static str>,
     dir_exists: bool,
     closed: bool,
-    /// issue 272 W5：本筆 append 寫入前已由路徑 `stat` 確認、與索引記錄相同的戳記。只在 append 寫出該列的那一次
-    /// 呼叫期間設定；寫入時索引戳記仍等於它（期間沒有其他寫入或重設），才省去在常駐 handle 上的寫入前檢查。
-    wal_prechecked: Option<FileStamp>,
 }
 
 impl WalInner {
@@ -349,8 +345,6 @@ struct SizeSnapshot {
     mirror: Option<u64>,
     wal_error: bool,
     mirror_error: bool,
-    /// 與 `wal` 同一次 `stat` 取得的內容世代戳記；平台無法提供時為 `None`（issue 272 W5）。
-    wal_stamp: Option<FileStamp>,
 }
 
 impl SizeSnapshot {
@@ -469,7 +463,6 @@ impl WalWriter {
                 unhealthy_reason,
                 dir_exists,
                 closed: false,
-                wal_prechecked: None,
             }),
             seq: AtomicU64::new(seq),
             health_snapshot: RwLock::new(WalHealth {
@@ -539,10 +532,16 @@ impl WalWriter {
         (index.entry_count(), index.entry_capacity())
     }
 
-    /// 測試用：目前索引項的列首位移（issue 272 W5：構造保留索引項那幾列的外部改寫）。
+    /// 測試用：目前索引項的列首位移（issue 272 W9：構造改到索引項的外部改寫；索引放棄後為空）。
     #[cfg(test)]
     pub(crate) fn index_entry_offsets(&self) -> Vec<u64> {
         self.index_lock().entry_offsets()
+    }
+
+    /// 測試用：索引記錄的檔案長度（索引失效時為 `None`）。
+    #[cfg(test)]
+    pub(crate) fn index_end(&self) -> Option<u64> {
+        self.index_lock().tracked_end()
     }
 
     /// 設定唯一的 session health fanout。
@@ -621,14 +620,11 @@ impl WalWriter {
 
         let now = self.clock.mono_ns();
         let mut rotation_failed = false;
-        let mut prechecked = None;
         if inner.pending_recreate.is_none() {
             let sizes = self.observe_sizes();
             if !sizes.wal_error {
-                // W5：寫入前觀察到的長度或戳記與索引不符（外部截斷、改寫、追加或替換）→ 放棄索引。
-                let mut index = self.index_lock();
-                index.check_observed_size(sizes.wal);
-                prechecked = index.check_observed_stamp(sizes.wal_stamp);
+                // W5：寫入前觀察到的長度與索引不符（外部截斷、追加或替換）→ 放棄索引。
+                self.index_lock().check_observed_size(sizes.wal);
             }
             let rotation_due = [Target::Wal, Target::Mirror]
                 .into_iter()
@@ -681,9 +677,7 @@ impl WalWriter {
 
         let mut line = record.to_line().into_bytes();
         line.push(b'\n');
-        inner.wal_prechecked = prechecked;
         let wal_result = self.write_target_locked(&mut inner, Target::Wal, &line);
-        inner.wal_prechecked = None;
         let wal_ok = wal_result.is_ok();
         self.note_wal_row(seq, &line, wal_ok);
         if wal_ok && inner.file_first_seq_pending {
@@ -897,6 +891,12 @@ impl WalWriter {
         limit: usize,
         with_available: bool,
     ) -> PalResult<WalTailReport> {
+        // 索引快照先於開檔與取得長度：之後的 append 只會讓檔案變長，快照仍可用；輪替或替換由檔案身分排除。
+        // 長度只取這一次，索引定位與退回整檔掃描都以它為界（W7）。
+        let (hint, first) = {
+            let index = self.index_lock();
+            (index.hint(from), index.first_anchor())
+        };
         let Some(file) = self.fs.open_read(&self.wal_path)? else {
             return Ok(WalTailReport {
                 rows: Vec::new(),
@@ -904,50 +904,32 @@ impl WalWriter {
                 available_from_seq: None,
             });
         };
-        let identity = file.identity().ok();
-        // W5／W7：先取唯讀 handle 的戳記與查詢長度，再在索引鎖內複製快照比對；檔案 I/O 期間不持任何鎖。
-        let resolved = read::resolve_hint(&*file, identity.as_ref(), || {
-            self.index_lock().hint(Some(from))
-        })?;
-        let len = resolved.len;
-        let entry = resolved
-            .hint
-            .as_ref()
-            .filter(|_| resolved.current)
-            .and_then(|hint| hint.entry);
-        let mut result = None;
-        if let (Some(hint), Some((offset, seq))) = (resolved.hint.as_ref(), entry) {
-            // 第二層防線：尾端錨點相同、索引位置是列首且該列 seq 相符，才由索引位置開始讀。
-            if offset < len
-                && read::tail_anchor_matches(&*file, hint)?
-                && read::is_line_start(&*file, offset)?
-            {
-                result = read::tail_range(
-                    &*file,
-                    len,
-                    offset,
-                    Some(i128::from(seq)),
-                    from,
-                    com,
-                    limit,
-                    self.read_block,
-                )?;
+        let len = file.len()?;
+        let mut indexed = None;
+        if let Some(hint) = &hint {
+            if file.identity().is_ok_and(|identity| identity == hint.identity) {
+                indexed =
+                    read::tail_indexed(&*file, len, hint, from, com, limit, self.read_block)?;
+                if indexed.is_none() {
+                    // W8、W9：同一檔案與索引不符是外部改動，之後的查詢與寫入都不得再採用這份索引。
+                    self.index_lock().abandon(&hint.identity);
+                }
             }
         }
         #[cfg(test)]
-        read::count_range_path(match (&result, entry) {
+        read::count_range_path(match (&indexed, &hint) {
             (Some(_), _) => 0,
             (None, Some(_)) => 1,
             (None, None) => 2,
         });
-        let (rows, truncated) = match result {
+        // 採用索引時第一列剛驗證過，直接用記住的 seq。
+        let verified_first = first.filter(|_| indexed.is_some()).map(|first| first.seq);
+        let (rows, truncated) = match indexed {
             Some(found) => found,
-            // W5：沒有可用索引或索引與檔案不符 → 由檔頭串流掃描。
-            None => read::tail_range(&*file, len, 0, None, from, com, limit, self.read_block)?
-                .expect("由檔頭掃描不驗證索引"),
+            None => read::tail_range(&*file, len, 0, from, com, limit, self.read_block)?,
         };
         let available_from_seq = if with_available {
-            read::available_with(&*file, &resolved, self.read_block)
+            verified_first.or_else(|| read::available_with(&*file, len, first, self.read_block))
         } else {
             None
         };
@@ -958,15 +940,13 @@ impl WalWriter {
         })
     }
 
-    /// 現行檔第一個會被讀取 API 走訪的列的 seq（W3）。寫入端記住第一列的 seq、長度與內容雜湊；檔案內容世代戳記與
-    /// 寫入端最後確認的相同時直接回傳、不讀檔（O(1)）。戳記不符（例如同一檔案被外部截斷後又長回）時只讀第一列比對
-    /// 雜湊，仍不符或未記錄時由檔頭掃描。路徑不存在或讀取錯誤回 `None`。
+    /// 現行檔第一個會被讀取 API 走訪的列的 seq（W3）。寫入端記住第一列的 seq、長度與內容雜湊；查詢時只讀第一列
+    /// 比對，不符或未記錄時由檔頭掃描。路徑不存在或讀取錯誤回 `None`。
     pub fn available_from_seq(&self) -> Option<i128> {
+        let first = self.index_lock().first_anchor();
         let file = self.fs.open_read(&self.wal_path).ok().flatten()?;
-        let identity = file.identity().ok();
-        let resolved =
-            read::resolve_hint(&*file, identity.as_ref(), || self.index_lock().hint(None)).ok()?;
-        read::available_with(&*file, &resolved, self.read_block)
+        let len = file.len().ok()?;
+        read::available_with(&*file, len, first, self.read_block)
     }
 
     pub fn wal_path(&self) -> PathBuf {
@@ -1069,11 +1049,9 @@ impl WalWriter {
     }
 
     fn observe_sizes(&self) -> SizeSnapshot {
-        // 與 `size` 同一次 `stat`（同一套錯誤），另外帶回內容世代戳記（issue 272 W5）。
-        let (wal, wal_stamp, wal_error) = match self.fs.size_stamp(&self.wal_path) {
-            Ok(Some((size, stamp))) => (Some(size), stamp, false),
-            Ok(None) => (None, None, false),
-            Err(_) => (None, None, true),
+        let (wal, wal_error) = match self.fs.size(&self.wal_path) {
+            Ok(size) => (size, false),
+            Err(_) => (None, true),
         };
         let (mirror, mirror_error) = match self.fs.size(&self.mirror_path) {
             Ok(size) => (size, false),
@@ -1084,7 +1062,6 @@ impl WalWriter {
             mirror,
             wal_error,
             mirror_error,
-            wal_stamp,
         }
     }
 
@@ -1576,9 +1553,7 @@ impl WalWriter {
         *inner.file_mut(target) = Some(handle);
         inner.set_size(target, Some(size));
         if target == Target::Wal {
-            let stamp = wal_handle_stamp(inner);
-            self.index_lock()
-                .sync_open(identity.as_ref(), observed_size, stamp);
+            self.index_lock().sync_open(identity.as_ref(), observed_size);
             inner.wal_path_expected = true;
             inner.wal_identity = identity;
             inner.last_identity_check_ns = Some(self.clock.mono_ns());
@@ -1613,45 +1588,28 @@ impl WalWriter {
         if let Err(error) = self.open_handle_locked(inner, target) {
             return Err(WalWriteError { sent: 0, error });
         }
-        // W5：索引仍在追蹤時，寫入前確認檔案自上次確認後沒被外部改過，寫入後記錄新戳記（issue 272）。append 已在
-        // 本次寫入前由路徑 `stat` 確認、且索引戳記至今未變時，省去在常駐 handle 上的寫入前檢查。
-        let prechecked = if target == Target::Wal {
-            inner.wal_prechecked.take()
-        } else {
-            None
-        };
-        let (tracked, verified) = if target == Target::Wal {
-            let index = self.index_lock();
-            (
-                index.is_valid(),
-                index.is_valid() && index.confirms(prechecked),
-            )
-        } else {
-            (false, false)
-        };
-        if tracked && !verified {
-            let before = wal_handle_stamp(inner);
-            self.index_lock().before_write(before);
-        }
         let result = inner
             .file_mut(target)
             .as_mut()
             .expect("open_handle_locked 已建立 handle")
             .write_all_flush(bytes);
-        let sent = match &result {
-            Ok(()) => bytes.len(),
-            Err(error) => error.sent.min(bytes.len()),
-        };
-        self.add_size(inner, target, sent);
-        if target == Target::Wal {
-            let after = if tracked {
-                wal_handle_stamp(inner)
-            } else {
-                None
-            };
-            self.index_lock().add_written(&bytes[..sent], after);
+        match result {
+            Ok(()) => {
+                self.add_size(inner, target, bytes.len());
+                if target == Target::Wal {
+                    self.index_lock().add_written(bytes);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let sent = error.sent.min(bytes.len());
+                self.add_size(inner, target, sent);
+                if target == Target::Wal {
+                    self.index_lock().add_written(&bytes[..sent]);
+                }
+                Err(error)
+            }
         }
-        result
     }
 
     fn add_size(&self, inner: &mut WalInner, target: Target, count: usize) {
@@ -1851,14 +1809,6 @@ impl From<Target> for TargetKey {
             Target::Mirror => TargetKey::Mirror,
         }
     }
-}
-
-/// WAL 常駐 handle 的內容世代戳記；沒有 handle 或取不到時回 `None`（issue 272 W5）。
-fn wal_handle_stamp(inner: &WalInner) -> Option<FileStamp> {
-    inner
-        .wal_file
-        .as_ref()
-        .and_then(|handle| handle.stamp().ok())
 }
 
 fn identity_text(identity: FileIdentity) -> String {

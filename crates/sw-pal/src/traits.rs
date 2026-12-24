@@ -987,12 +987,6 @@ pub trait WalFs: Send + Sync {
     /// `None` = 路徑不存在；Windows classic DeletePending 的 `ERROR_ACCESS_DENIED` 以 `(0, 0)` identity 哨兵回報。
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>>;
     fn size(&self, path: &Path) -> PalResult<Option<u64>>;
-    /// [`WalFs::size`] 加上同一次 `stat` 取得的內容世代戳記（issue 272 W5），寫入端用來在寫入前確認檔案沒被外部改過、
-    /// 不必另外在常駐 handle 上取。長度與錯誤必須與 `size` 相同；戳記必須與同一檔案的 [`WalFile::stamp`] 可比，
-    /// 無法保證時為 `None`（預設實作；Windows 由路徑取不到 `ChangeTime`），寫入端改在常駐 handle 上取。
-    fn size_stamp(&self, path: &Path) -> PalResult<Option<(u64, Option<FileStamp>)>> {
-        Ok(self.size(path)?.map(|len| (len, None)))
-    }
     fn tail_needs_termination(&self, path: &Path) -> PalResult<bool>;
     /// 讀取整檔（Task 0 修訂 arch §4.5；Task 7 讀取 API 使用）。`None` = 路徑不存在。
     fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>>;
@@ -1016,8 +1010,6 @@ pub trait WalFile: Send {
     /// POSIX `st_nlink==0`；Windows `DeletePending`。
     fn unlinked(&self) -> PalResult<bool>;
     fn close(self: Box<Self>) -> PalResult<()>;
-    /// 呼叫當下的內容世代戳記（issue 272 W5），與 [`WalReadFile::stamp`] 同一套定義。
-    fn stamp(&self) -> PalResult<FileStamp>;
 }
 
 /// WAL 唯讀 handle（issue 272）。一次查詢只開一次檔：長度、身分與內容都取自同一個檔案，
@@ -1029,27 +1021,10 @@ pub trait WalReadFile: Send {
     fn len(&self) -> PalResult<u64>;
     /// 由 `offset` 讀入 `buf`，回傳讀到的 bytes；`0` = 已到檔尾。不移動其他 handle 的位置。
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize>;
-    /// 呼叫當下的內容世代戳記（issue 272 W5）。
-    fn stamp(&self) -> PalResult<FileStamp>;
 }
 
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct FileIdentity(pub u128, pub u128);
-
-/// 檔案內容世代戳記（issue 272 W5）：長度加上平台記錄的內容變更時間。
-///
-/// 對同一個檔案寫入或截斷都會改變它，因此兩次觀察的戳記完全相同，表示期間檔案內容沒有被改過；只比相等、不比先後。
-/// - POSIX：`st_size` 與 `st_mtime`、`st_ctime` 的秒與奈秒。
-/// - Windows：`FILE_STANDARD_INFO.EndOfFile` 與 `FILE_BASIC_INFO` 的 `LastWriteTime`、`ChangeTime`。
-/// - 替身：長度與每次改動內容就遞增的世代計數。
-///
-/// 限制：時間戳只有檔案系統的更新粒度。不支援細粒度時間戳的核心或檔案系統上，與上一次寫入落在同一個時間刻度內、
-/// 長度又相同的外部改寫可能得到相同戳記（使用端另以內容錨點把關）。
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
-pub struct FileStamp {
-    pub len: u64,
-    pub change: [i64; 4],
-}
 
 /// WAL／mirror 寫入錯誤：`sent` 為失敗前已交 OS 且確認的 bytes。
 #[derive(Debug, Clone)]

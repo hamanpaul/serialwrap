@@ -2,13 +2,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::traits::{
-    FileIdentity, FileStamp, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalReadFile,
-    WalWriteError,
+    FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalReadFile, WalWriteError,
 };
 
 #[derive(Clone)]
@@ -24,26 +23,6 @@ struct FileNode {
     unlinked: Arc<AtomicBool>,
     delete_pending: Arc<AtomicBool>,
     external_readers: Arc<AtomicUsize>,
-    /// 內容世代（issue 272 W5）：每次改動內容（寫入、截斷、外部追加）就遞增，在 `bytes` 鎖內更新。
-    generation: Arc<AtomicU64>,
-}
-
-impl FileNode {
-    /// 在 `bytes` 鎖內改動內容並遞增世代。
-    fn mutate(&self, change: impl FnOnce(&mut Vec<u8>)) {
-        let mut data = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        change(&mut data);
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// 在 `bytes` 鎖內一起取長度與世代。
-    fn stamp(&self) -> FileStamp {
-        let data = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        FileStamp {
-            len: data.len() as u64,
-            change: [self.generation.load(Ordering::SeqCst) as i64, 0, 0, 0],
-        }
-    }
 }
 
 #[derive(Default)]
@@ -287,7 +266,7 @@ impl FakeWalFs {
     pub fn external_truncate(&self, path: &Path, len: usize) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(node) = inner.files.get(path) {
-            node.mutate(|data| data.truncate(len));
+            node.bytes.lock().unwrap_or_else(|e| e.into_inner()).truncate(len);
         }
     }
 
@@ -295,7 +274,7 @@ impl FakeWalFs {
     pub fn external_append(&self, path: &Path, bytes: &[u8]) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(node) = inner.files.get(path) {
-            node.mutate(|data| data.extend_from_slice(bytes));
+            node.bytes.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(bytes);
         }
     }
 
@@ -349,7 +328,6 @@ impl FakeWalFs {
             unlinked: Arc::new(AtomicBool::new(false)),
             delete_pending: Arc::new(AtomicBool::new(false)),
             external_readers: Arc::new(AtomicUsize::new(0)),
-            generation: Arc::new(AtomicU64::new(0)),
         };
         inner.files.insert(path.to_path_buf(), node);
     }
@@ -367,7 +345,6 @@ impl FakeWalFs {
                 unlinked: Arc::new(AtomicBool::new(false)),
                 delete_pending: Arc::new(AtomicBool::new(false)),
                 external_readers: Arc::new(AtomicUsize::new(0)),
-                generation: Arc::new(AtomicU64::new(0)),
             };
             inner.files.insert(path.to_path_buf(), node.clone());
             node
@@ -550,13 +527,14 @@ impl WalFile for FakeWalFile {
             }),
             Some(WriteFailure::Partial(accept, err)) => {
                 let sent = accept.min(bytes.len().saturating_sub(1));
-                if sent > 0 {
-                    self.node.mutate(|data| data.extend_from_slice(&bytes[..sent]));
-                }
+                let mut data = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner());
+                data.extend_from_slice(&bytes[..sent]);
                 Err(WalWriteError { sent, error: err })
             }
             None => {
-                self.node.mutate(|data| data.extend_from_slice(bytes));
+                let mut data = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner());
+                data.extend_from_slice(bytes);
+                drop(data);
 
                 let pause = {
                     let mut inner = self.fs.lock().unwrap_or_else(|e| e.into_inner());
@@ -598,10 +576,6 @@ impl WalFile for FakeWalFile {
     fn close(self: Box<Self>) -> PalResult<()> {
         Ok(())
     }
-
-    fn stamp(&self) -> PalResult<FileStamp> {
-        Ok(self.node.stamp())
-    }
 }
 
 /// 唯讀 handle 替身（issue 272）：綁定開檔當下的檔案節點，外部替換或改名後仍讀原檔。
@@ -635,12 +609,6 @@ impl WalReadFile for FakeWalReadFile {
         };
         finish_read(&self.fs, &self.path, delivered, buf.len());
         Ok(delivered)
-    }
-
-    fn stamp(&self) -> PalResult<FileStamp> {
-        let stamp = self.node.stamp();
-        pause_after_len(&self.fs, &self.path);
-        Ok(stamp)
     }
 }
 
@@ -706,7 +674,6 @@ impl WalFs for FakeWalFs {
             unlinked: Arc::new(AtomicBool::new(false)),
             delete_pending: Arc::new(AtomicBool::new(false)),
             external_readers: Arc::new(AtomicUsize::new(0)),
-            generation: Arc::new(AtomicU64::new(0)),
         };
         inner.files.insert(path.to_path_buf(), node.clone());
         *inner.open_calls.entry(path.to_path_buf()).or_default() += 1;
@@ -736,14 +703,6 @@ impl WalFs for FakeWalFs {
         Ok(inner.files.get(path).map(|node| {
             let data = node.bytes.lock().unwrap_or_else(|e| e.into_inner());
             data.len() as u64
-        }))
-    }
-
-    fn size_stamp(&self, path: &Path) -> PalResult<Option<(u64, Option<FileStamp>)>> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(inner.files.get(path).map(|node| {
-            let stamp = node.stamp();
-            (stamp.len, Some(stamp))
         }))
     }
 

@@ -1,4 +1,4 @@
-//! issue 272（rulings v053「WAL 讀取」W1～W7）：新讀法與 0.5.2 整檔實作（[`super::reference`]）的等價測試，
+//! issue 272（rulings v053「WAL 讀取」W1～W10）：新讀法與 0.5.2 整檔實作（[`super::reference`]）的等價測試，
 //! 以及索引、快照與讀取量上限的行為測試。
 //!
 //! - 等價測試以決定性產生器做出大量 WAL 內容（多 COM、META、秘密遮罩列、長列跨塊、空列、壞 JSON、seq 重複或倒退、
@@ -16,9 +16,7 @@ use std::time::Duration;
 
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::wal_fs::FakeWalFs;
-use sw_pal::{
-    FileIdentity, FileStamp, PalError, PalResult, WalFile, WalFs, WalReadFile, WalWriteError,
-};
+use sw_pal::{FileIdentity, PalError, PalResult, WalFile, WalFs, WalReadFile, WalWriteError};
 use sw_proto::pycompat::b2a_base64;
 use sw_proto::pyjson::{dumps_dict, loads, PyDict, PyInt, PyValue, RPC_WIRE};
 use sw_proto::wal_types::{crc32_hex, WalRecord};
@@ -693,7 +691,18 @@ fn i272_missing_file_matches_052() {
     assert_eq!(writer.available_from_seq(), None);
 }
 
-/// 寫入端事件後（輪替、reset、外部截斷／替換／追加、外部刪檔重建、半列寫入失敗）逐步比較（W2、W3、W5）。
+/// 外部追加的一列（低 seq、結尾含換行）；`wall_ts` 與寫入端、預置內容都不同，尾端 64 bytes 不會剛好相同。
+fn external_row(rng: &mut Rng) -> Vec<u8> {
+    let seq = rng.below(5) + 1;
+    let mut row = random_canonical(rng, seq);
+    row.push(b'\n');
+    change_row_time(&mut row, 0);
+    row
+}
+
+/// 寫入端事件後（輪替、reset、外部截斷／長回／替換／追加、改寫第一列、外部刪檔重建、半列寫入失敗）逐步比較
+/// （W2、W3、W5、W8）。外部改動避開 W10 不保證察覺的情形：不就地改寫中間的列，截斷或追加後的長度也不恰好等於
+/// 索引記錄的長度（下一筆 append 之後，原本的尾端就不再是依據）。
 #[test]
 fn i272_equivalence_after_writer_events() {
     let seeds = env_u64("SW_WAL_EQ_SEEDS", DEFAULT_EVENT_SEEDS)
@@ -718,7 +727,11 @@ fn i272_equivalence_after_writer_events() {
                 }
                 1 => {
                     let len = fs.contents(&wal_path()).map_or(0, |c| c.len());
-                    fs.external_truncate(&wal_path(), rng.below(len as u64 + 1) as usize);
+                    let mut cut = rng.below(len as u64 + 1);
+                    if writer.index_end() == Some(cut) {
+                        cut = cut.saturating_sub(1);
+                    }
+                    fs.external_truncate(&wal_path(), cut as usize);
                 }
                 2 => {
                     let (content, _) = gen_content(&mut rng);
@@ -726,9 +739,11 @@ fn i272_equivalence_after_writer_events() {
                     clock.advance(Duration::from_millis(60));
                 }
                 3 => {
-                    let low_seq = rng.below(5) + 1;
-                    let mut extra = random_canonical(&mut rng, low_seq);
-                    extra.push(b'\n');
+                    let mut extra = external_row(&mut rng);
+                    let len = fs.contents(&wal_path()).map_or(0, |c| c.len());
+                    if writer.index_end() == Some((len + extra.len()) as u64) {
+                        extra.insert(0, b'\n');
+                    }
                     fs.external_append(&wal_path(), &extra);
                 }
                 4 => {
@@ -760,22 +775,23 @@ fn i272_equivalence_after_writer_events() {
                 }
                 7 => clock.advance(Duration::from_millis(60)),
                 8 => {
-                    // 同 inode 就地改寫：保留第一列、尾端 64 bytes 與索引項那幾列，只把中間某列的 seq 改成等寬的 9…9。
+                    // 截斷後長回，比索引記錄的長度更長。
                     if let Some(content) = fs.contents(&wal_path()) {
-                        let entries = writer.index_entry_offsets();
-                        let spans = row_spans(&content);
-                        let candidates: Vec<usize> = (1..spans.len())
-                            .filter(|row| {
-                                let (start, end) = spans[*row];
-                                end + 64 <= content.len()
-                                    && !entries.contains(&(start as u64))
-                                    && seq_digits(&content[start..end]).is_some()
-                            })
-                            .collect();
-                        if !candidates.is_empty() {
-                            let row = *rng.pick(&candidates);
-                            let (rewritten, _) = nine_row_seq(&content, row);
-                            rewrite_same_inode(&fs, &rewritten);
+                        let cut = rng.below(content.len() as u64 + 1);
+                        let mut regrown = external_row(&mut rng);
+                        while cut + regrown.len() as u64 <= writer.index_end().unwrap_or(0) {
+                            regrown.extend_from_slice(&external_row(&mut rng));
+                        }
+                        fs.external_truncate(&wal_path(), cut as usize);
+                        fs.external_append(&wal_path(), &regrown);
+                    }
+                }
+                9 => {
+                    // 同 inode 就地改寫第一列：seq 改成等寬的 9…9。
+                    if let Some(content) = fs.contents(&wal_path()) {
+                        let first = row_spans(&content).first().copied();
+                        if first.is_some_and(|(_, end)| seq_digits(&content[..end]).is_some()) {
+                            rewrite_same_inode(&fs, &nine_row_seq(&content, 0).0);
                         }
                     }
                 }
@@ -939,6 +955,21 @@ fn i272_range_queries_read_bounded_bytes_independent_of_file_size() {
     assert!(observed.iter().all(|bytes| *bytes <= READ_BOUND));
 }
 
+/// W3 補充：`available_from_seq` 只讀第一列（含換行），與檔案大小無關。
+fn assert_only_first_row(
+    stats: sw_pal::fakes::wal_fs::WalReadStats,
+    content: &[u8],
+    context: &str,
+) {
+    let first_row = row_spans(content)[0].1 as u64;
+    assert_eq!(stats.read_all_calls, 0, "{context}");
+    assert!(
+        stats.bytes <= first_row,
+        "{context}：讀了 {} bytes，超過第一列的 {first_row} bytes",
+        stats.bytes
+    );
+}
+
 #[test]
 fn i272_available_from_seq_is_o1_when_tracked() {
     let (content, _) = canonical_wal(1 << 20);
@@ -946,9 +977,9 @@ fn i272_available_from_seq_is_o1_when_tracked() {
     let (available, stats) = measure(&fs, || writer.available_from_seq());
     assert_eq!(available, Some(1));
     assert_eq!(stats.read_all_calls, 0);
-    assert_eq!(stats.bytes, 0, "W3：寫入端記住現行檔第一筆 seq，不讀檔");
+    assert_only_first_row(stats, &content, "W3：寫入端記住現行檔第一列");
 
-    // 輪替後：新檔第一筆 seq 由寫入端更新，仍不讀檔。
+    // 輪替後：新檔第一列由寫入端更新，仍只讀第一列。
     let fs = FakeWalFs::new();
     let writer = open_writer(&fs, tuning(65_536, 4096, 4096), 2_000);
     let mut last_ok = 0;
@@ -961,14 +992,15 @@ fn i272_available_from_seq_is_o1_when_tracked() {
     assert!(expected.is_some_and(|first| first > 1 && first <= i128::from(last_ok)));
     let (available, stats) = measure(&fs, || writer.available_from_seq());
     assert_eq!(available, expected);
-    assert_eq!(stats.bytes, 0, "輪替後仍為 O(1)");
+    assert_only_first_row(stats, &content, "輪替後");
 
     // reset 後：第一筆是 reset 後的第一筆。
     writer.reset().unwrap();
     let first_after_reset = append(&writer, "COM1", b"x").seq;
+    let content = fs.contents(&wal_path()).unwrap();
     let (available, stats) = measure(&fs, || writer.available_from_seq());
     assert_eq!(available, Some(i128::from(first_after_reset)));
-    assert_eq!(stats.bytes, 0, "reset 後仍為 O(1)");
+    assert_only_first_row(stats, &content, "reset 後");
 
     // 外部刪檔重建：第一筆是重建 META。
     fs.external_unlink(&wal_path());
@@ -976,7 +1008,7 @@ fn i272_available_from_seq_is_o1_when_tracked() {
     let content = fs.contents(&wal_path()).unwrap();
     let (available, stats) = measure(&fs, || writer.available_from_seq());
     assert_eq!(available, reference::available_from_seq(Some(&content)));
-    assert_eq!(stats.bytes, 0, "重建後仍為 O(1)");
+    assert_only_first_row(stats, &content, "重建後");
 }
 
 #[test]
@@ -1008,6 +1040,38 @@ fn i272_startup_scan_reads_in_fixed_blocks() {
         content.len() as u64,
         "W4：啟動串流掃描整檔一次"
     );
+}
+
+/// 啟動掃描途中檔案被外部截斷：沒有掃到開始時的長度，不得留下索引；之後的查詢與寫入仍與 0.5.2 相同。
+#[test]
+fn i272_startup_scan_truncated_midway_keeps_no_index() {
+    let (content, _) = canonical_wal(40_000);
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), &content);
+    // 第一次讀取放行，第二次讀取前暫停。
+    fs.pause_next_read(&wal_path()).release();
+    let pause = fs.pause_next_read(&wal_path());
+    let opener = {
+        let fs = fs.clone();
+        thread::spawn(move || open_writer(&fs, tuning(1024, 512, 64), u64::MAX))
+    };
+    assert!(
+        pause.wait_paused(Duration::from_secs(10)),
+        "啟動掃描應在第二次讀取前暫停"
+    );
+    fs.external_truncate(&wal_path(), 10_000);
+    pause.release();
+    let writer = opener.join().unwrap();
+    assert_eq!(writer.index_end(), None, "掃描期間被截斷，不得留下索引");
+    for append_after in [false, true] {
+        if append_after {
+            assert!(append(&writer, "COM1", b"after-truncate").ok);
+        }
+        for from_seq in [None, Some(0i128), Some(5), Some(1_000)] {
+            assert_query(&writer, &fs, from_seq, None, 50, "啟動掃描途中被截斷");
+        }
+        assert_available(&writer, &fs, "啟動掃描途中被截斷");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1435,8 +1499,7 @@ fn i272_range_after_external_truncate_and_regrow_keeps_inserted_rows() {
 }
 
 // ---------------------------------------------------------------------------
-// W5：同一檔案就地改寫且保留所有取樣點（第一列、尾端 64 bytes、索引項那幾列）。只比對內容取樣點無法察覺，
-// 必須判斷檔案內容是否自寫入端最後確認後被改過；不能確認時放棄索引、由檔頭掃描（審查 V053-6e755ae-1）。
+// W9：同一檔案就地等長改寫，索引指到的列也被改掉。（W10：第一列、尾端與索引指到的列都不變的改寫不保證察覺，不測。）
 // ---------------------------------------------------------------------------
 
 /// `{"seq":N}` 一列一筆，seq 由 `first` 起連續 `count` 筆。
@@ -1499,24 +1562,6 @@ fn bump_row_seq(content: &[u8], row: usize) -> (Vec<u8>, u64) {
     (out, text.parse().expect("定向測試的 seq 須在 u64 內"))
 }
 
-/// 斷言改寫只動到第 `row` 列，且所有內容取樣點都沒變：長度、第一列、尾端 64 bytes、所有索引項起點那幾列。
-fn assert_rewrite_preserves_anchors(writer: &WalWriter, old: &[u8], new: &[u8], row: usize) {
-    assert_eq!(old.len(), new.len(), "改寫後總長必須相同");
-    let spans = row_spans(old);
-    let (start, end) = spans[row];
-    assert!(row > 0, "第一列不得改動");
-    assert!(end + 64 <= old.len(), "尾端 64 bytes 不得改動");
-    assert_eq!(&old[..start], &new[..start]);
-    assert_eq!(&old[end..], &new[end..]);
-    assert_ne!(&old[start..end], &new[start..end]);
-    let entries = writer.index_entry_offsets();
-    assert!(!entries.is_empty(), "改寫前應已建立索引");
-    assert!(
-        !entries.contains(&(start as u64)),
-        "被改寫的列不得是索引項：start={start} entries={entries:?}"
-    );
-}
-
 /// 同 inode 截到 0 再寫回 `content`（外部工具以 `>` 或 `cp` 覆寫同一個檔案）。
 fn rewrite_same_inode(fs: &FakeWalFs, content: &[u8]) {
     fs.external_truncate(&wal_path(), 0);
@@ -1532,93 +1577,69 @@ fn result_seqs(rows: &[PyDict]) -> Vec<i128> {
         .collect()
 }
 
-/// 審查者的反例：1000 列 `{"seq":10000}`～`{"seq":10999}`，開啟寫入端（啟動掃描建立索引）後，同 inode 截到 0
-/// 再寫回等長內容，只把第二列改成 99999。`from_seq=10800, limit=2` 必須等於 0.5.2 的 `[99999, 10801]`。
+/// 索引指到的列與它之前的某一列一起被同 inode 等長改寫（第一列、尾端、長度不變），索引來自啟動掃描或寫入端追加、
+/// 各種塊大小與間距：用到該索引項的範圍查詢必須等於 0.5.2；察覺後索引放棄，再追加與其他查詢也必須相同。
 #[test]
-fn i272_range_after_same_inode_rewrite_preserving_anchors_matches_052() {
-    for tuning in [
-        tuning(65_536, 4096, 4096),
-        tuning(64, 64, 4096),
-        tuning(7, 32, 8),
-    ] {
-        let original = bare_rows(10_000, 1_000);
-        let fs = FakeWalFs::new();
-        fs.seed(&wal_path(), &original);
-        let writer = open_writer(&fs, tuning, u64::MAX);
-        let context = format!("tuning={tuning:?}");
-        // 改寫前先查一次，確認索引在原內容上被使用過。
-        assert_query(&writer, &fs, Some(10_800), None, 2, &context);
-        let (rewritten, bumped) = bump_row_seq(&original, 1);
-        assert_eq!(bumped, 99_999);
-        assert_rewrite_preserves_anchors(&writer, &original, &rewritten, 1);
-        rewrite_same_inode(&fs, &rewritten);
-
-        let (rows, truncated) = writer.tail_raw_with_meta(Some(10_800), None, 2).unwrap();
-        assert_eq!(
-            (result_seqs(&rows), truncated),
-            (vec![99_999, 10_801], true),
-            "{context}：不得跳過索引位置之前被改寫的列"
-        );
-        for from_seq in [9_999i128, 10_000, 10_500, 10_800, 10_998, 10_999, 99_998] {
-            for limit in [1i128, 2, 50] {
-                assert_query(&writer, &fs, Some(from_seq), None, limit, &context);
-            }
-        }
-        assert_query(&writer, &fs, None, None, 50, &context);
-        assert_available(&writer, &fs, &context);
-    }
-}
-
-/// 寫入端追加的內容被同 inode 改寫、保留所有取樣點（寫入端寫出的索引項與尾端錨點都還在）：範圍查詢必須等於 0.5.2。
-/// 之後寫入端再追加一筆：寫入前必須察覺檔案已被改過，不得把改寫後的內容當成自己寫過的內容繼續使用索引。
-#[test]
-fn i272_range_after_rewrite_of_writer_rows_then_append_matches_052() {
+fn i272_w9_rewritten_index_entry_across_tunings_matches_052() {
     for tuning in [
         tuning(65_536, 4096, 4096),
         tuning(64, 1024, 4096),
-        tuning(13, 512, 4),
+        tuning(7, 512, 8),
     ] {
-        for append_after in [false, true] {
-            let context = format!("tuning={tuning:?} append_after={append_after}");
+        for written in [false, true] {
+            let context = format!("tuning={tuning:?} 寫入端追加={written}");
             let fs = FakeWalFs::new();
+            if !written {
+                fs.seed(&wal_path(), &bare_rows(1, 900));
+            }
             let writer = open_writer(&fs, tuning, u64::MAX);
-            for index in 0..1_000u64 {
-                assert!(append(&writer, COMS[(index % 4) as usize], b"writer-row").ok);
-            }
-            let original = fs.contents(&wal_path()).unwrap();
-            assert_query(&writer, &fs, Some(500), None, 2, &context);
-            // 第 100 列起第一個不是索引項的列（seq 為三位數，改寫後為 999）。
-            let entries = writer.index_entry_offsets();
-            let spans = row_spans(&original);
-            let row = (100..spans.len())
-                .find(|row| !entries.contains(&(spans[*row].0 as u64)))
-                .unwrap();
-            let (rewritten, bumped) = bump_row_seq(&original, row);
-            assert_eq!(bumped, 999, "{context}");
-            assert_rewrite_preserves_anchors(&writer, &original, &rewritten, row);
-            rewrite_same_inode(&fs, &rewritten);
-            if append_after {
-                assert!(append(&writer, "COM1", b"after-rewrite").ok);
-            }
-            let (expected, _) = reference::tail_raw_with_meta(
-                fs.contents(&wal_path()).as_deref(),
-                Some(500),
-                None,
-                2,
-            );
-            assert_eq!(
-                result_seqs(&expected)[0],
-                999,
-                "{context}：反例必須讓 0.5.2 讀到被改寫的列"
-            );
-            for from_seq in [0i128, 100, 500, 900, 998, 999, 1_000] {
-                for com in [None, Some("COM1")] {
-                    for limit in [1i128, 2, 50] {
-                        assert_query(&writer, &fs, Some(from_seq), com, limit, &context);
-                    }
+            if written {
+                for index in 0..900u64 {
+                    assert!(append(&writer, COMS[(index % 4) as usize], b"writer-row").ok);
                 }
             }
-            assert_available(&writer, &fs, &context);
+            let original = fs.contents(&wal_path()).unwrap();
+            let spans = row_spans(&original);
+            let entries = writer.index_entry_offsets();
+            // 中間的索引項；seq 由 1 起連續，等於列號加一。
+            let entry = entries[entries.len() / 2];
+            let indexed_row = spans
+                .iter()
+                .position(|span| span.0 as u64 == entry)
+                .expect("索引項必須是列首");
+            let from_seq = indexed_row as i128 + 1;
+            assert_query(&writer, &fs, Some(from_seq), None, 2, &context);
+
+            let earlier = (100..indexed_row)
+                .find(|row| !entries.contains(&(spans[*row].0 as u64)))
+                .expect("索引項之前應有未列入索引的列");
+            let (mut rewritten, bumped) = bump_row_seq(&original, earlier);
+            assert_eq!(bumped, 999, "{context}");
+            let (start, end) = spans[indexed_row];
+            let digits = seq_digits(&original[start..end]).unwrap();
+            rewritten[start + digits.start] = b'x';
+            assert_eq!(rewritten.len(), original.len());
+            assert_eq!(rewritten[..spans[0].1], original[..spans[0].1]);
+            assert!(rewritten.ends_with(&original[original.len() - 64..]));
+            rewrite_same_inode(&fs, &rewritten);
+
+            let (rows, _) = writer.tail_raw_with_meta(Some(from_seq), None, 2).unwrap();
+            assert_eq!(
+                result_seqs(&rows)[0],
+                999,
+                "{context}：不得跳過索引位置之前被改寫的列"
+            );
+            for append_after in [false, true] {
+                if append_after {
+                    assert!(append(&writer, "COM1", b"after-rewrite").ok);
+                }
+                for from in [0i128, 100, from_seq, from_seq + 50, 899, 900, 998, 999] {
+                    for com in [None, Some("COM1")] {
+                        assert_query(&writer, &fs, Some(from), com, 50, &context);
+                    }
+                }
+                assert_available(&writer, &fs, &context);
+            }
         }
     }
 }
@@ -1683,90 +1704,6 @@ fn i272_interleaved_appends_keep_index_usable() {
         1,
         "寫入端完成後應恢復由索引定位"
     );
-}
-
-/// 不提供路徑戳記的檔案系統（`WalFs::size_stamp` 用預設實作，同 Windows）：寫入端只能在常駐 handle 上做寫入前檢查。
-struct NoPathStampFs(Arc<FakeWalFs>);
-
-impl WalFs for NoPathStampFs {
-    fn open_append(&self, path: &Path) -> sw_pal::PalResult<Box<dyn sw_pal::WalFile>> {
-        self.0.open_append(path)
-    }
-    fn path_identity(&self, path: &Path) -> sw_pal::PalResult<Option<sw_pal::FileIdentity>> {
-        self.0.path_identity(path)
-    }
-    fn size(&self, path: &Path) -> sw_pal::PalResult<Option<u64>> {
-        self.0.size(path)
-    }
-    fn tail_needs_termination(&self, path: &Path) -> sw_pal::PalResult<bool> {
-        WalFs::tail_needs_termination(&*self.0, path)
-    }
-    fn read_all(&self, path: &Path) -> sw_pal::PalResult<Option<Vec<u8>>> {
-        self.0.read_all(path)
-    }
-    fn open_read(&self, path: &Path) -> sw_pal::PalResult<Option<Box<dyn sw_pal::WalReadFile>>> {
-        self.0.open_read(path)
-    }
-    fn rename_noreplace_or_suffix(&self, from: &Path, to: &Path) -> sw_pal::PalResult<PathBuf> {
-        self.0.rename_noreplace_or_suffix(from, to)
-    }
-    fn sync_dir(&self, dir: &Path) -> sw_pal::PalResult<()> {
-        self.0.sync_dir(dir)
-    }
-    fn ensure_dir(&self, dir: &Path) -> sw_pal::PalResult<()> {
-        self.0.ensure_dir(dir)
-    }
-    fn dir_writable(&self, dir: &Path) -> bool {
-        self.0.dir_writable(dir)
-    }
-}
-
-/// 路徑取不到戳記時（同 Windows），寫入端在常駐 handle 上做寫入前檢查：寫入端追加的列被保留取樣點地改寫後再追加，
-/// 範圍查詢仍等於 0.5.2；沒有外部改動時，寫入與查詢交錯仍由索引定位。
-#[test]
-fn i272_rewrite_then_append_detected_without_path_stamp() {
-    let fs = FakeWalFs::new();
-    let writer = WalWriter::open_tuned(
-        WalConfig {
-            dir: PathBuf::from(WAL_DIR),
-            rotate_bytes: u64::MAX,
-        },
-        Arc::new(NoPathStampFs(fs.clone())),
-        FakeClock::at(1_000_000_000, 1_766_534_400_000_000),
-        tuning(64, 1024, 4096),
-    );
-    writer.set_warn_sink(Arc::new(|_| {}));
-    for index in 0..600u64 {
-        assert!(append(&writer, COMS[(index % 4) as usize], b"writer-row").ok);
-    }
-    let before = range_paths();
-    for round in 0..20 {
-        assert!(append(&writer, "COM2", b"interleaved").ok);
-        assert_query(&writer, &fs, Some(550), None, 3, &format!("round={round}"));
-    }
-    assert_eq!(
-        range_paths()[0] - before[0],
-        20,
-        "沒有外部改動時應由索引定位"
-    );
-
-    let original = fs.contents(&wal_path()).unwrap();
-    let entries = writer.index_entry_offsets();
-    let spans = row_spans(&original);
-    let row = (100..spans.len())
-        .find(|row| !entries.contains(&(spans[*row].0 as u64)))
-        .unwrap();
-    let (rewritten, bumped) = bump_row_seq(&original, row);
-    assert_eq!(bumped, 999);
-    assert_rewrite_preserves_anchors(&writer, &original, &rewritten, row);
-    rewrite_same_inode(&fs, &rewritten);
-    assert!(append(&writer, "COM1", b"after-rewrite").ok);
-    for from_seq in [0i128, 300, 550, 619, 620] {
-        for limit in [1i128, 2, 50] {
-            assert_query(&writer, &fs, Some(from_seq), None, limit, "改寫後再追加");
-        }
-    }
-    assert_available(&writer, &fs, "改寫後再追加");
 }
 
 // ---------------------------------------------------------------------------
@@ -2217,10 +2154,6 @@ impl WalFile for CountingFile {
         count_op(&self.ops, "handle.close");
         self.inner.close()
     }
-    fn stamp(&self) -> PalResult<FileStamp> {
-        count_op(&self.ops, "handle.stamp");
-        self.inner.stamp()
-    }
 }
 
 impl WalFs for CountingFs {
@@ -2238,11 +2171,6 @@ impl WalFs for CountingFs {
     fn size(&self, path: &Path) -> PalResult<Option<u64>> {
         count_op(&self.ops, "size");
         self.inner.size(path)
-    }
-    fn size_stamp(&self, path: &Path) -> PalResult<Option<(u64, Option<FileStamp>)>> {
-        // 與 `size` 同為一次 `stat`。
-        count_op(&self.ops, "size");
-        self.inner.size_stamp(path)
     }
     fn tail_needs_termination(&self, path: &Path) -> PalResult<bool> {
         count_op(&self.ops, "tail_needs_termination");
