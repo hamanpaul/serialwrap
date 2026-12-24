@@ -1,8 +1,9 @@
 //! 假單調時鐘。
 
+use crate::fakes::settle::{self, ParkSpec, SettleTracker};
 use crate::traits::Clock;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -10,11 +11,13 @@ pub struct FakeClock {
     pub now_ns: AtomicU64,
     pub wall_us: AtomicI64,
     pub local_offset_s: AtomicI32,
-    pub sleeps: Mutex<Vec<Duration>>,
+    pub sleeps: Arc<Mutex<Vec<Duration>>>,
     is_threaded: bool,
     wait_mutex: Mutex<()>,
     cond: Condvar,
     subscribers: Mutex<Vec<crossbeam_channel::Sender<()>>>,
+    /// 測試決定性（二）：本時鐘範圍內的靜止判定（產品執行緒以 `Clock::settle_tracker()` 取得）。
+    settle: Arc<SettleTracker>,
 }
 
 impl Default for FakeClock {
@@ -23,11 +26,12 @@ impl Default for FakeClock {
             now_ns: AtomicU64::new(0),
             wall_us: AtomicI64::new(0),
             local_offset_s: AtomicI32::new(0),
-            sleeps: Mutex::new(Vec::new()),
+            sleeps: Arc::new(Mutex::new(Vec::new())),
             is_threaded: false,
             wait_mutex: Mutex::new(()),
             cond: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
+            settle: SettleTracker::new(),
         }
     }
 }
@@ -78,11 +82,12 @@ impl FakeClock {
             now_ns: AtomicU64::new(mono_ns),
             wall_us: AtomicI64::new(wall_unix_us),
             local_offset_s: AtomicI32::new(0),
-            sleeps: Mutex::new(Vec::new()),
+            sleeps: Arc::new(Mutex::new(Vec::new())),
             is_threaded: true,
             wait_mutex: Mutex::new(()),
             cond: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
+            settle: SettleTracker::new(),
         })
     }
 
@@ -104,6 +109,49 @@ impl FakeClock {
             .unwrap_or_else(|e| e.into_inner())
             .push(tx);
         rx
+    }
+
+    /// 本時鐘的靜止判定追蹤器。
+    pub fn settle_tracker(&self) -> &Arc<SettleTracker> {
+        &self.settle
+    }
+
+    /// 測試台推進時鐘或注入 RX 之前等到靜止（T1）；卡住超過安全網即 panic 並列出尚未處理完的項目（T2）。
+    pub fn settle(&self, what: &str) {
+        self.settle.settle_or_panic(what, &|| self.mono_ns());
+    }
+
+    /// 先等靜止再推進（T1）。
+    pub fn advance_settled(&self, d: Duration) {
+        self.settle("推進假時鐘之前");
+        self.advance(d);
+    }
+
+    /// 非 threaded 模式的自推等待在推進之前等到靜止：自推等於測試台在推進時鐘，T1 同樣適用。
+    /// 呼叫端必須已停放（否則會等自己）。
+    fn settle_before_self_advance(&self) {
+        self.settle.wait_settled_from_product(&|| self.mono_ns());
+    }
+
+    /// 產品執行緒記錄一筆 sleep。
+    ///
+    /// 測試決定性（二）T3：測試持有 `sleeps` 鎖凍結自推（刻意停住）時，等鎖期間宣告為 stall；鎖一放開即算待處理，
+    /// 真正取得鎖並推進之前不會被判為靜止。
+    fn record_sleep(&self, d: Duration) {
+        let mut sleeps = match self.sleeps.try_lock() {
+            Ok(sleeps) => sleeps,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let watched = Arc::clone(&self.sleeps);
+                let _stall = settle::park(
+                    ParkSpec::new("FakeClock 自推被測試凍結（測試持有 sleeps 鎖）")
+                        .stall()
+                        .pending(move || watched.try_lock().is_ok()),
+                );
+                self.sleeps.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        sleeps.push(d);
     }
 
     pub fn sleeps_s(&self) -> Vec<f64> {
@@ -130,24 +178,29 @@ impl Clock for FakeClock {
     }
 
     fn sleep(&self, d: Duration) {
+        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
         if self.is_threaded {
-            let ns = d.as_nanos().min(u64::MAX as u128) as u64;
             let mut guard = self.wait_mutex.lock().unwrap_or_else(|e| e.into_inner());
             let target = self.now_ns.load(Ordering::SeqCst).saturating_add(ns);
-            self.sleeps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(d);
+            self.record_sleep(d);
+            // 停放：期限未到即為閒；`advance` 推過期限後、本執行緒醒來之前算忙。
+            let _park = settle::park(ParkSpec::new("FakeClock::sleep").wake_at(target));
             while self.now_ns.load(Ordering::SeqCst) < target {
                 guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
         } else {
-            self.sleeps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(d);
+            {
+                let target = self.mono_ns().saturating_add(ns);
+                let _park = settle::park(ParkSpec::new("FakeClock::sleep（自推）").wake_at(target));
+                self.settle_before_self_advance();
+            }
+            self.record_sleep(d);
             self.advance(d);
         }
+    }
+
+    fn settle_tracker(&self) -> Option<Arc<SettleTracker>> {
+        Some(Arc::clone(&self.settle))
     }
 
     fn wait_until_or_cancel(
@@ -159,19 +212,42 @@ impl Clock for FakeClock {
             // 非 threaded 模式（`sleep` 自行推進）：沒有其他 thread 會推進時鐘，故比照 `sleep` 以 10 ms 切片自行
             // 推進；每片先讓其他 thread 有機會交付 RX 或取消等待，再推進假時鐘
             //（P7 Task 3：`RxShared::wait_for_regex_cancellable`；與 P5 login 等待的輪詢節奏相同）。
+            //
+            // 測試決定性（二）：每片推進之前先等其他執行緒靜止（自推等於測試台在推進時鐘，T1 同樣適用），
+            // 假時間不再跑在處理之前；5 ms 的合作式讓出保留為既有節奏（取消即提早返回），不是判定依據。
             const SLICE: Duration = Duration::from_millis(10);
             loop {
                 let now = self.mono_ns();
                 if now >= deadline_ns {
                     return true;
                 }
+                let spec = || {
+                    let watched = cancel.clone();
+                    ParkSpec::new("FakeClock::wait_until_or_cancel（自推）")
+                        .wake_at(deadline_ns)
+                        .pending(move || !watched.is_empty())
+                };
+                // 停放期間只看「可讀」、不取出；取出前先回到忙，取消訊號已被取走卻仍記為停放的空窗不存在。
+                let mut park = Some(settle::park(spec()));
                 #[cfg(windows)]
-                if cancel.try_recv().is_ok() {
-                    return false;
+                if !cancel.is_empty() {
+                    drop(park.take());
+                    if cancel.try_recv().is_ok() {
+                        return false;
+                    }
+                    park = Some(settle::park(spec()));
                 }
                 #[cfg(not(windows))]
-                if cancel.recv_timeout(Duration::from_millis(5)).is_ok() {
-                    return false;
+                if wait_cancel_ready(cancel, Duration::from_millis(5)) {
+                    drop(park.take());
+                    match cancel.try_recv() {
+                        Ok(()) => return false,
+                        Err(crossbeam_channel::TryRecvError::Empty) => continue,
+                        // 取消端已全數消失：比照原本的 `recv_timeout` 立即返回，不等 5 ms，直接推進。
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            park = Some(settle::park(spec()));
+                        }
+                    }
                 }
                 // 用高精度單調時鐘界定 5 ms 的合作式讓出，避免 Windows 一般 timer 的 15.6 ms 粒度。
                 // 這仍讓背景 RX producer 有實際執行時間；虛擬時間每片固定推進 10 ms。
@@ -179,17 +255,29 @@ impl Clock for FakeClock {
                 {
                     let real_deadline = std::time::Instant::now() + Duration::from_millis(5);
                     while std::time::Instant::now() < real_deadline {
-                        if cancel.try_recv().is_ok() {
-                            return false;
+                        if !cancel.is_empty() {
+                            drop(park.take());
+                            if cancel.try_recv().is_ok() {
+                                return false;
+                            }
+                            park = Some(settle::park(spec()));
                         }
                         std::thread::yield_now();
                     }
                 }
+                self.settle_before_self_advance();
+                // 等靜止期間取消訊號已到（等待會因此提早返回）：不推進，回到迴圈開頭照原本的取消路徑返回。
+                if !cancel.is_empty() {
+                    continue;
+                }
+                drop(park);
+                // 等靜止期間測試台可能已推進時鐘：以推進後的時刻重新判定，不越過期限多推一片。
+                let now = self.mono_ns();
+                if now >= deadline_ns {
+                    return true;
+                }
                 let step = SLICE.min(Duration::from_nanos(deadline_ns - now));
-                self.sleeps
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(step);
+                self.record_sleep(step);
                 self.advance(step);
             }
         }
@@ -201,14 +289,36 @@ impl Clock for FakeClock {
             }
 
             let remaining = Duration::from_nanos(deadline_ns - now);
-            self.sleeps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(remaining);
-            crossbeam_channel::select! {
-                recv(cancel) -> _ => return false,
-                recv(advanced) -> _ => {}
+            self.record_sleep(remaining);
+            // 停放期間只等「可讀」、不取出；醒來回到忙之後才取出，取消訊號已被取走卻仍記為停放的空窗不存在。
+            let cancel_ready = {
+                let watched = cancel.clone();
+                let _park = settle::park(
+                    ParkSpec::new("FakeClock::wait_until_or_cancel")
+                        .wake_at(deadline_ns)
+                        .pending(move || !watched.is_empty()),
+                );
+                let mut select = crossbeam_channel::Select::new();
+                let cancel_index = select.recv(cancel);
+                select.recv(&advanced);
+                select.ready() == cancel_index
+            };
+            if cancel_ready {
+                match cancel.try_recv() {
+                    Ok(()) | Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
+                    Err(crossbeam_channel::TryRecvError::Empty) => {}
+                }
+            } else {
+                let _ = advanced.try_recv();
             }
         }
     }
+}
+
+/// 以停放狀態等待取消訊號可讀（不取出）；逾時回 `false`。
+#[cfg(not(windows))]
+fn wait_cancel_ready(cancel: &crossbeam_channel::Receiver<()>, timeout: Duration) -> bool {
+    let mut select = crossbeam_channel::Select::new();
+    select.recv(cancel);
+    select.ready_timeout(timeout).is_ok()
 }
