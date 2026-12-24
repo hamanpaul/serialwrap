@@ -1733,3 +1733,371 @@ fn v053_single_handle_replug_yields_to_stop() {
     }
     table.finish();
 }
+
+// ---------------------------------------------------------------------------
+// manager 層有界窮舉（docs/session-convergence.md 第 7.2 節；rulings v053「收斂規則」Q1～Q7）
+// ---------------------------------------------------------------------------
+
+/// 窮舉的 RPC 期限：比 actor 的停止期限（3 s）長，遺失的回覆以 `internal timeout` 現形。
+const EXPLORE_RPC: Duration = Duration::from_secs(4);
+
+/// 開埠停住期間（或 worker 收尾停住期間）送達的事件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MEv {
+    Unplug,
+    ReplugSame,
+    ReplugNew,
+    Retarget,
+    Clear,
+    Release,
+}
+
+const MEVENTS: [MEv; 6] = [
+    MEv::Unplug,
+    MEv::ReplugSame,
+    MEv::ReplugNew,
+    MEv::Retarget,
+    MEv::Clear,
+    MEv::Release,
+];
+
+/// 放行後的開埠結果（只有停在 `Opening` 的開埠可以注入失敗）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MOpen {
+    Ok,
+    NotFound,
+}
+
+/// 一格：來源 × 停住位置 × 停住期間的事件 × 放行後的開埠結果 × 作業收尾停住期間的事件。
+#[derive(Clone, Debug)]
+struct MCell {
+    source: RigSource,
+    window: Window,
+    pre: Vec<MEv>,
+    open: MOpen,
+    post: Option<MEv>,
+}
+
+/// 窮舉的格子：停住期間 1～2 個事件（新路徑最多出現一次、release 只能在最後）；`Opening` 另枚舉 NotFound；worker 作業
+/// （W6 外部 attach、熱插）另枚舉「作業收尾停住時送 clear」。
+fn manager_cells() -> Vec<MCell> {
+    let bases = [
+        (RigSource::Hotplug, Window::Opening),
+        (RigSource::Hotplug, Window::PreTake),
+        (RigSource::AttachRpc, Window::Opening),
+        (RigSource::AttachRpc, Window::PreTake),
+        (RigSource::I300Retry, Window::Opening),
+        (RigSource::I300Retry, Window::PreTake),
+        (RigSource::StickyBirth, Window::PreTake),
+        (RigSource::StickyReopen, Window::Opening),
+        (RigSource::StickyReopen, Window::PreTake),
+        (RigSource::External, Window::Opening),
+        (RigSource::External, Window::PreTake),
+    ];
+    let mut pres: Vec<Vec<MEv>> = MEVENTS.iter().map(|ev| vec![*ev]).collect();
+    for a in MEVENTS {
+        for b in MEVENTS {
+            let new_twice = matches!(a, MEv::ReplugNew | MEv::Retarget)
+                && matches!(b, MEv::ReplugNew | MEv::Retarget);
+            if a == b || a == MEv::Release || new_twice {
+                continue;
+            }
+            pres.push(vec![a, b]);
+        }
+    }
+    let mut cells = Vec::new();
+    for (source, window) in bases {
+        let opens: &[MOpen] = if window == Window::Opening {
+            &[MOpen::Ok, MOpen::NotFound]
+        } else {
+            &[MOpen::Ok]
+        };
+        let posts: &[Option<MEv>] = if matches!(source, RigSource::External | RigSource::Hotplug) {
+            &[None, Some(MEv::Clear)]
+        } else {
+            &[None]
+        };
+        for pre in &pres {
+            for open in opens {
+                for post in posts {
+                    cells.push(MCell {
+                        source,
+                        window,
+                        pre: pre.clone(),
+                        open: *open,
+                        post: *post,
+                    });
+                }
+            }
+        }
+    }
+    cells
+}
+
+/// 檢查器的簿記：目前在線的路徑、Q5 的義務、Q6 的保護。
+struct MBook {
+    online: Option<String>,
+    /// 消失又出現或 clear 之後（Q5）。
+    owe: bool,
+    /// 改指之後、沒有新的使用者操作（Q6）。
+    guard: bool,
+    released: bool,
+    rpcs: Vec<(&'static str, AttachThread)>,
+}
+
+impl RigWorld {
+    fn route_async(&self, req: SessionRequest) -> AttachThread {
+        let mgr = self.m.mgr.clone();
+        let sid = mgr.resolve("COM0").expect("COM0");
+        std::thread::spawn(move || mgr.route(&sid, req, EXPLORE_RPC))
+    }
+
+    fn apply(&self, ev: MEv, book: &mut MBook) {
+        match ev {
+            MEv::Unplug => {
+                self.m.mgr.update_devices(&[]);
+                book.online = None;
+                book.owe = false;
+                book.guard = false;
+            }
+            MEv::ReplugSame => {
+                let path = book.online.clone().unwrap_or_else(|| self.path.clone());
+                let mut online = self.m.snapshot();
+                self.m.mgr.update_devices(&[]);
+                for (by_id, info) in &mut online {
+                    if *by_id == self.by_id {
+                        info.real_path = path.clone();
+                    }
+                }
+                self.m.mgr.update_devices(&online);
+                book.online = Some(path);
+                book.owe = true;
+                book.guard = false;
+            }
+            MEv::ReplugNew => {
+                self.m.mgr.update_devices(&[]);
+                self.replug_new();
+                book.online = Some(RIG_NEW.into());
+                book.owe = true;
+                book.guard = false;
+            }
+            MEv::Retarget => {
+                // 裝置離線時出現在新路徑是插回（Q5），在線時才是改指（Q6）。
+                let replug = book.online.is_none();
+                self.m.retarget_by_id_no_wait(&self.by_id, RIG_NEW);
+                book.online = Some(RIG_NEW.into());
+                book.owe = replug;
+                book.guard = !replug;
+            }
+            MEv::Clear => {
+                // manager 的 clear 先查一次 GetState 再送 Clear：兩次都在入列後停住，確認 Clear 已入列後才放行，再以排在它
+                // 之後的查詢當屏障（actor 依序處理，Clear 與它發出的效果都已執行），之後的事件順序才確定。
+                let mgr = &self.m.mgr;
+                let (queried, resume_query) = mgr
+                    .pause_after_next_request_send_for_test("COM0")
+                    .expect("COM0");
+                book.rpcs
+                    .push(("clear", self.route_async(SessionRequest::Clear)));
+                queried.recv_timeout(RPC).expect("clear 的 GetState 入列");
+                let (sent, resume_sent) = mgr
+                    .pause_after_next_request_send_for_test("COM0")
+                    .expect("COM0");
+                resume_query.send(()).expect("放行 GetState");
+                // 已 RELEASED 等早退分支不會送出 Clear。
+                if sent.recv_timeout(Duration::from_millis(500)).is_ok() {
+                    resume_sent.send(()).expect("放行 Clear");
+                } else {
+                    drop(resume_sent);
+                }
+                self.barrier_soft();
+                if !book.released {
+                    book.owe = book.online.is_some();
+                    book.guard = false;
+                }
+            }
+            MEv::Release => {
+                book.rpcs.push(("release", self.route_async(release())));
+                // release 被受理（RECOVERING／RELEASED）或已回覆才繼續。
+                let deadline = std::time::Instant::now() + RPC;
+                while !matches!(self.state().as_str(), "RECOVERING" | "RELEASED")
+                    && !book.rpcs.last().is_some_and(|(_, rpc)| rpc.is_finished())
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                book.released = true;
+                book.owe = false;
+                book.guard = false;
+            }
+        }
+    }
+
+    /// 不 panic 的屏障：actor 停住（例如等開埠結算的 release）時查詢可能逾時，略過即可。
+    fn barrier_soft(&self) {
+        let sid = self.m.mgr.resolve("COM0").expect("COM0");
+        let _ = self
+            .m
+            .mgr
+            .route(&sid, SessionRequest::GetState, Duration::from_millis(300));
+    }
+
+    /// 靜止：沒有 attach 作業、帳本沒有紀錄、狀態不在 ATTACHING／RECOVERING。回傳是否在期限內靜止。
+    fn settle_quiet(&self) -> bool {
+        let quiet = || {
+            !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
+                && self.m.mgr.custody_for_test(&self.by_id).is_none()
+                && !matches!(self.state().as_str(), "ATTACHING" | "RECOVERING")
+        };
+        let deadline = std::time::Instant::now() + EXPLORE_RPC;
+        loop {
+            if quiet() {
+                self.barrier_soft();
+                if quiet() {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// 執行一格，回傳違反（類別、細節）。
+fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
+    let mut w = RigWorld::new(cell.source, cell.window);
+    let mut book = MBook {
+        online: Some(w.path.clone()),
+        owe: false,
+        guard: false,
+        released: false,
+        rpcs: Vec::new(),
+    };
+    if let Some(attach) = w.attach.take() {
+        book.rpcs.push(("device_attach", attach));
+    }
+    for ev in &cell.pre {
+        w.apply(*ev, &mut book);
+    }
+    if cell.open == MOpen::NotFound {
+        w.m.serial.fail_next_open(
+            &w.path,
+            OpenError::NotFound(PalError::plain(PalErrorKind::NotFound, "No such device")),
+        );
+    }
+    let finish = cell.post.map(|_| {
+        let (hook, entered, resume) = gate();
+        w.m.mgr
+            .set_finish_attach_op_pre_lock_hook_for_test(&w.by_id, hook);
+        (entered, resume)
+    });
+    let new_attempts_at_guard = w.m.serial.open_attempts(RIG_NEW);
+    w.pause.resume();
+    if let (Some((entered, resume)), Some(post)) = (finish, cell.post) {
+        // 作業收尾停住時送達事件；沒有作業走到收尾（例如作業在停住前已結束）時不送。
+        if entered.recv_timeout(Duration::from_millis(500)).is_ok() {
+            w.apply(post, &mut book);
+        }
+        let _ = resume.try_send(());
+    }
+    let quiet = w.settle_quiet();
+    let mut violations = Vec::new();
+    let detail = |w: &RigWorld| {
+        format!(
+            "state={} last_error={} inflight={} custody={:?} events={:?}",
+            w.state(),
+            w.last_error(),
+            w.m.mgr.has_inflight_attach_for_test(&w.by_id),
+            w.m.mgr.custody_for_test(&w.by_id),
+            w.m.events()
+        )
+    };
+    if !quiet {
+        let state = w.state();
+        if matches!(state.as_str(), "ATTACHING" | "RECOVERING") {
+            violations.push((format!("Q1:停在 {state}"), detail(&w)));
+        }
+        if w.m.mgr.has_inflight_attach_for_test(&w.by_id) {
+            violations.push(("Q4:殘留 attach 作業".into(), detail(&w)));
+        }
+        if w.m.mgr.custody_for_test(&w.by_id).is_some() {
+            violations.push(("Q4:殘留帳本紀錄".into(), detail(&w)));
+        }
+    }
+    for (label, rpc) in book.rpcs.drain(..) {
+        match rpc.join() {
+            Ok(Ok(_)) => {}
+            // 例外也是回覆（Python 的 ValueError）；只有期限到仍沒有回覆才算遺失。
+            Ok(Err(error)) if error.message == "internal timeout" => {
+                violations.push((format!("Q2:{label} 沒有回覆"), detail(&w)))
+            }
+            Ok(Err(_)) => {}
+            Err(_) => violations.push((format!("Q2:{label} 執行緒 panic"), detail(&w))),
+        }
+    }
+    let (max_live, live) = w.handles();
+    if max_live > 1 {
+        violations.push(("Q3:同時兩個 handle".into(), detail(&w)));
+    }
+    if book.guard && w.m.serial.open_attempts(RIG_NEW) > new_attempts_at_guard {
+        violations.push(("Q6:改指後自動開新路徑".into(), detail(&w)));
+    }
+    if book.owe && !book.guard && !book.released && book.online.is_some() && live == 0 && quiet {
+        violations.push(("Q5:插著卻不接".into(), detail(&w)));
+    }
+    violations
+}
+
+/// manager 層：來源 × 停住位置（登記後開啟中、登記前、作業收尾）× 停住期間的事件 × 開埠結果，放行後推進到靜止再檢查。
+///
+/// 靜止以明確事件判定（作業表空、帳本空、狀態離開 ATTACHING／RECOVERING，接著 actor 屏障後再確認一次）；期限只用來
+/// 結束停住的格子並記為違反，不以經過的時間判定通過。沒有涵蓋：關閉失敗、落盤失敗、bind 與 OD-63 parked 作業。
+#[test]
+fn v053_convergence_manager_exhaustive() {
+    let begun = std::time::Instant::now();
+    let cells = manager_cells();
+    let mut found: std::collections::BTreeMap<String, (String, String)> = Default::default();
+    let mut all = Vec::new();
+    for cell in &cells {
+        let label = format!(
+            "{:?} × {:?} × {:?} × {:?} × post={:?}",
+            cell.source, cell.window, cell.pre, cell.open, cell.post
+        );
+        let result = catch_unwind(AssertUnwindSafe(|| run_manager_cell(cell)));
+        let violations = match result {
+            Ok(violations) => violations,
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "panic".into());
+                vec![("PANIC".into(), message)]
+            }
+        };
+        for (class, detail) in violations {
+            all.push((class.clone(), label.clone()));
+            found
+                .entry(class)
+                .or_insert_with(|| (label.clone(), detail));
+        }
+    }
+    eprintln!(
+        "manager 窮舉：{} 格、耗時 {:?}",
+        cells.len(),
+        begun.elapsed()
+    );
+    for (class, label) in &all {
+        eprintln!("MVIOLATION {class} | {label}");
+    }
+    for (class, (label, detail)) in &found {
+        eprintln!("MCLASS {class} | 最短 {label} | {detail}");
+    }
+    assert!(
+        found.is_empty(),
+        "manager 窮舉：{} 類違反、{} 格（見上方 MVIOLATION／MCLASS 行）",
+        found.len(),
+        all.len()
+    );
+}
