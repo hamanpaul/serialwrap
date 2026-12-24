@@ -19,6 +19,10 @@ from .rustsrc import DEFAULT_CRATES, TreeScan, scan_tree
 REQUIRED_PLATFORMS = ("linux", "windows")
 LABEL = {"linux": "Linux", "windows": "Windows"}
 EXEMPT_RATIO_DENOM = 400  # 0.25% ＝ 1/400；以整數比較 n * 400 <= 分母 避免浮點
+META_FIELDS = (
+    ("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool),
+    ("failed_binaries", list), ("sources", dict), ("coverage_map", dict),
+)
 
 
 @dataclass
@@ -107,8 +111,12 @@ def _pct(a: int, b: int) -> str:
 # ---------------------------------------------------------------------------------------
 # 載入
 # ---------------------------------------------------------------------------------------
+def _bad_fields(meta: dict) -> list[str]:
+    """manifest 必備欄位中缺少或型別不對者。"""
+    return [k for k, typ in META_FIELDS if not isinstance(meta.get(k), typ)]
+
+
 def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None, list[str]]:
-    errs: list[str] = []
     if not Path(path).is_dir():
         return None, [f"{path} 不是目錄（輸入路徑不存在？）"]
     lcov_p, meta_p = Path(path) / "lcov.info", Path(path) / "meta.json"
@@ -120,10 +128,7 @@ def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None,
         return None, [f"{meta_p} 不是合法 JSON：{exc}"]
     if not isinstance(meta, dict):
         return None, [f"{meta_p} 頂層必須是物件"]
-    fields = (("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool), ("failed_binaries", list), ("sources", dict), ("coverage_map", dict))
-    for k, typ in fields:
-        if not isinstance(meta.get(k), typ):
-            errs.append(f"{meta_p} 欄位 {k} 缺少或型別不對")
+    errs = [f"{meta_p} 欄位 {k} 缺少或型別不對" for k in _bad_fields(meta)]
     if errs:
         return None, errs
     if meta["schema"] != 1 or meta["platform"] not in REQUIRED_PLATFORMS:
@@ -155,10 +160,11 @@ def _unmeasured_reason(path: Path) -> tuple[str | None, str | None]:
         return None, None  # 損壞的 manifest 是證據問題，不是「未量」
     if not (
         isinstance(meta, dict)
-        and meta.get("schema") == 1
-        and meta.get("platform") in REQUIRED_PLATFORMS
-        and meta.get("run_ok") is False
-        and isinstance(meta.get("failed_binaries"), list)
+        and not _bad_fields(meta)
+        and isinstance(meta.get("selfcheck"), dict)
+        and meta["schema"] == 1
+        and meta["platform"] in REQUIRED_PLATFORMS
+        and meta["run_ok"] is False
     ):
         return None, None
     why = ["run_ok 為假"]
