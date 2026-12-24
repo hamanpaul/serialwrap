@@ -27,6 +27,8 @@ from realhw.cases import longrun, p0, p1_cmd, p1_handoff, p1_hotplug  # noqa: E4
 from serialwrap_regression import core as reg_core  # noqa: E402
 from serialwrap_regression.cases import f05_console_coexist as f5  # noqa: E402
 from serialwrap_regression.cases import f10_device_handoff as f10  # noqa: E402
+from sw_core.auth import resolve_session_auth  # noqa: E402
+from sw_core.config import load_profiles  # noqa: E402
 
 RESOURCE_AUDIT_WAIVERS = {
     "interactive_desktop": "只驗證案例的能力字串與替身呼叫，未啟動 tmux 或桌面資源",
@@ -151,6 +153,10 @@ def test_c2_background_never_ends_is_a_failure(fake_clock):
 _USER, _SECRET = "swreg-user-7F3A", "swreg-pass-9C1E"
 
 
+def _b64_line(text: str) -> str:
+    return base64.b64encode(f"{text}\n".encode()).decode()
+
+
 class _FakeThrowaway:
     """``guards.ThrowawayDaemon`` 替身：照真的那樣把帳密寫進 WAL 與 daemon.log，``start_fails`` 模擬起不來。"""
 
@@ -168,9 +174,9 @@ class _FakeThrowaway:
             (self.workdir / sub).mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
             self.mode = self.workdir.stat().st_mode & 0o077
-        encoded = base64.b64encode(f"{_SECRET}\n".encode()).decode()
-        (self.workdir / "wal" / "raw.wal.ndjson").write_text(
-            f'{{"seq":1,"dir":"TX","payload_b64":"{encoded}"}}\n', encoding="utf-8")
+        (self.workdir / "wal" / "raw.wal.ndjson").write_text("".join(
+            f'{{"seq":{seq},"dir":"TX","payload_b64":"{_b64_line(text)}"}}\n'
+            for seq, text in enumerate((_USER, _SECRET), start=1)), encoding="utf-8")
         (self.workdir / "daemon.log").write_text(f"login {_USER} {_SECRET}\n", encoding="utf-8")
         if type(self).start_fails:
             raise RuntimeError(f"throwaway daemon 未在 20s 內就緒（log：{self.workdir}/daemon.log）")
@@ -211,16 +217,19 @@ def handoff(tmp_path, monkeypatch):
                           case_dir=case_dir, note=note,
                           sw=SimpleNamespace(run=lambda *a, **k: {"ok": True}))
 
-    def write_profile(env_file):
-        (profile_dir / "default.yaml").write_text(yaml.safe_dump({"profiles": {"p": {
-            "platform": "prpl", "user_env": "BOARD_USER", "pass_env": "BOARD_PASS",
-            "env_file": env_file}}}), encoding="utf-8")
+    def write_template(**declared):
+        (profile_dir / "default.yaml").write_text(
+            yaml.safe_dump({"profiles": {"p": {"platform": "prpl", **declared}}}), encoding="utf-8")
 
-    return SimpleNamespace(ctx=ctx, write_profile=write_profile, profile_dir=profile_dir, home=home, report=report)
+    def write_profile(env_file):
+        write_template(user_env="BOARD_USER", pass_env="BOARD_PASS", env_file=env_file)
+
+    return SimpleNamespace(ctx=ctx, write_profile=write_profile, write_template=write_template,
+                           profile_dir=profile_dir, home=home, report=report)
 
 
 def _leaks(root: Path, *texts: str) -> list[str]:
-    needles = [_SECRET, _USER, base64.b64encode(f"{_SECRET}\n".encode()).decode()]
+    needles = [_SECRET, _USER, _b64_line(_SECRET), _b64_line(_USER)]
     found = [str(path) for path in root.rglob("*") if path.is_file()
              and any(needle in path.read_text(encoding="utf-8", errors="replace") for needle in needles)]
     return found + [text for text in texts if any(needle in text for needle in needles)]
@@ -265,6 +274,41 @@ def test_c3_credentials_never_reach_the_report(handoff, outcome):
     assert not ta.workdir.exists(), "放帳密的暫存目錄用完要刪除"
     if os.name == "posix":
         assert ta.mode == 0
+
+
+def _sandbox_login(profile: dict, directory: Path) -> tuple[str | None, str | None]:
+    """以 daemon 自己的載入與解析規則，算出 sandbox profile 會用哪組帳密登入。"""
+    directory.mkdir()
+    name = next(iter(profile["profiles"]))
+    target = {"act_no": 1, "com": "COM0", "profile": name, "device_by_id": "/dev/serial/by-id/usb-x"}
+    (directory / "default.yaml").write_text(yaml.safe_dump({**profile, "targets": [target]}), encoding="utf-8")
+    auth, _resolution = resolve_session_auth(load_profiles(str(directory)).profiles[0])
+    return auth.username, auth.password
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("declared, login", [
+    ({"username_env": "BOARD_USER", "password_env": "BOARD_PASS"}, (_USER, _SECRET)),
+    ({"login_env": "BOARD_USER", "pw_env": "BOARD_PASS"}, (_USER, _SECRET)),
+    ({"username": _USER}, (_USER, None)),
+    ({}, (None, None)),
+], ids=["username_env-password_env", "login_env-pw_env", "literal-username", "undeclared"])
+def test_c3_workdir_never_lands_in_the_report(handoff, monkeypatch, tmp_path, declared, login):
+    """帳密由執行環境提供、profile 用別名鍵或字面帳號：throwaway 照樣登入。
+
+    因此 workdir 不看 template 宣告了什麼，一律在報告目錄外，用完即刪。
+    """
+    monkeypatch.setenv("BOARD_USER", _USER)
+    monkeypatch.setenv("BOARD_PASS", _SECRET)
+    handoff.write_template(**declared)
+    result = f10._run_with_handoff(handoff.ctx, "f10-x", lambda *a: f10.CaseResult("PASS"))
+    assert result.verdict == "PASS", result
+    ta = _FakeThrowaway.seen[0]
+    assert _sandbox_login(ta.profile, tmp_path / "sandbox") == login
+    assert _leaks(handoff.report, result.reason) == []
+    assert handoff.report not in ta.workdir.parents
+    assert not ta.workdir.exists(), "workdir 用完要刪除"
 
 
 # ---------------------------------------------------------------- C5：需要兩塊板的案例
