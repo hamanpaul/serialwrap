@@ -8900,3 +8900,80 @@ fn i294_r15_handoff_replay_keeps_effect_guard_and_timeout_gate_on_current_rx() {
     let bytes = new_dev.tx_since(0);
     assert!(!bytes.contains(&0x03) && !bytes.contains(&0x04), "handoff replay 沒有救援 TX：{bytes:?}");
 }
+
+/// `SessionManager::file_transfer` 直接路由：找不到 selector 回 `SESSION_NOT_FOUND`（帶原 selector）；
+/// 已存在但 DETACHED 的 session 回 `SESSION_NOT_READY`。
+#[test]
+fn file_transfer_routes_unknown_and_detached_session() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let yaml = manager_yaml(&[&t_target("COM0", 1, "/s/by-id/usb-A")]);
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+
+    let missing = rpc(m.mgr.file_transfer(FileTransferRequest {
+        kind: FileTransferKind::Pull,
+        selector: "COM99".to_string(),
+        source: "agent".to_string(),
+        local_path: Some("/tmp/b".to_string()),
+        remote_path: "/tmp/a".to_string(),
+        chunk_size: 512,
+        chunk_timeout_s: Some(5.0),
+        ack_mode: "auto".to_string(),
+    }));
+    assert_eq!(missing.get("ok"), Some(&PyValue::Bool(false)));
+    assert_eq!(code_of(&missing).as_deref(), Some("SESSION_NOT_FOUND"));
+    assert_eq!(s_of(&missing, "selector").as_deref(), Some("COM99"));
+
+    let detached = rpc(m.mgr.file_transfer(FileTransferRequest {
+        kind: FileTransferKind::Pull,
+        selector: "COM0".to_string(),
+        source: "agent".to_string(),
+        local_path: Some("/tmp/b".to_string()),
+        remote_path: "/tmp/a".to_string(),
+        chunk_size: 512,
+        chunk_timeout_s: Some(5.0),
+        ack_mode: "auto".to_string(),
+    }));
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(false)));
+    assert_eq!(code_of(&detached).as_deref(), Some("SESSION_NOT_READY"));
+}
+
+/// `alias.set` 在預寫入前被另一條 session 搶走同名 alias：須退回原 actor alias 並回 `INVALID_ARGS`。
+#[test]
+fn alias_set_pre_commit_conflict_rolls_back_actor_alias() {
+    let yaml = manager_yaml(&[
+        &t_target("COM0", 1, "/s/by-id/usb-A"),
+        &t_target("COM1", 2, "/s/by-id/usb-B"),
+    ]);
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+    let sid0 = m.mgr.resolve("COM0").expect("COM0");
+    let sid1 = m.mgr.resolve("COM1").expect("COM1");
+    let old_alias = s_of(&m.session("COM0"), "alias").expect("原 alias");
+
+    let weak = std::sync::Arc::downgrade(&m.mgr);
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_fired = fired.clone();
+    m.mgr.set_alias_pre_commit_hook_for_test(Box::new(move || {
+        if hook_fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(manager) = weak.upgrade() {
+            manager.set_live_alias_for_test(&sid1, "contested");
+        }
+    }));
+
+    let resp0 = rpc(m.mgr.alias_set(&sid0, "contested"));
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "pre_commit_hook 應觸發");
+    assert_eq!(resp0.get("ok"), Some(&PyValue::Bool(false)), "{resp0:?}");
+    assert_eq!(code_of(&resp0).as_deref(), Some("INVALID_ARGS"), "{resp0:?}");
+    assert_eq!(
+        s_of(&m.session("COM0"), "alias").as_deref(),
+        Some(old_alias.as_str()),
+        "衝突後 COM0 actor alias 須還原為原值"
+    );
+    assert_eq!(
+        s_of(&m.session("COM1"), "alias").as_deref(),
+        Some("contested"),
+        "COM1 應保有 contested"
+    );
+}

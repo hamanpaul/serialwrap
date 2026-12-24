@@ -369,3 +369,64 @@ fn groups_zero_width_zero_max_and_lookaround_body() {
         "未參與群組的反向參照不匹配"
     );
 }
+
+#[test]
+fn cooldown_negative_carry_borrow_and_zero_cancellation() {
+    let big = |s: &str| PyInt::Big(s.to_string());
+    let c = |last: PyInt| Counter {
+        fires: PyInt::Small(1),
+        last_fire_ts: Some(last),
+        exhausted: false,
+    };
+    // 兩個負數比較：last=-100、cooldown=50 → 門檻=-50；now=-40 達標，now=-60 未達標。
+    let r50 = rule(r#"{"cooldown_ms":50}"#);
+    assert!(apply_cooldown(&r50, &c(PyInt::Small(-100)), -40));
+    assert!(!apply_cooldown(&r50, &c(PyInt::Small(-100)), -60));
+    // 減法借位（100 - 1 = 99）：last=-100、cooldown=1 → 門檻=-99；now=-99 達標，now=-100 未達標。
+    let r1 = rule(r#"{"cooldown_ms":1}"#);
+    assert!(apply_cooldown(&r1, &c(PyInt::Small(-100)), -99));
+    assert!(!apply_cooldown(&r1, &c(PyInt::Small(-100)), -100));
+    // 正負相消歸零（-500 + 500 = 0）：now=0 達標，now=-1 未達標。
+    let r500 = rule(r#"{"cooldown_ms":500}"#);
+    assert!(apply_cooldown(&r500, &c(PyInt::Small(-500)), 0));
+    assert!(!apply_cooldown(&r500, &c(PyInt::Small(-500)), -1));
+    // 最高位進位（99999999999999999999 + 1 = 100000000000000000000）：now=0 必小於門檻。
+    let r_carry = rule(r#"{"cooldown_ms":1}"#);
+    assert!(!apply_cooldown(
+        &r_carry,
+        &c(big("99999999999999999999")),
+        0
+    ));
+}
+
+#[test]
+fn max_fires_bool_unknown_scope_and_default_warn() {
+    // max_fires 為布林（Python bool 為 int 子類別：True=1、False=0）與非整數型別
+    let mut r = (*rule(r#"{"name":"mf"}"#)).clone();
+    r.max_fires = Some(sw_proto::pyjson::PyValue::Bool(true));
+    assert!(apply_max_fires(&r, &counter(0, None, false)));
+    assert!(!apply_max_fires(&r, &counter(1, None, false)));
+    r.max_fires = Some(sw_proto::pyjson::PyValue::Bool(false));
+    assert!(!apply_max_fires(&r, &counter(0, None, false)));
+    r.max_fires = Some(sw_proto::pyjson::PyValue::Str("unlimited".into()));
+    assert!(apply_max_fires(&r, &counter(99, None, false)));
+
+    // 未知 scope 一律不通過
+    r.scope = "unknown_scope".into();
+    assert!(!apply_scope(&r, None));
+    assert!(!apply_scope(&r, Some("cmd-1")));
+
+    // MatcherContext::warn 預設實作呼叫 daemon_log::line 不會 panic
+    struct DefaultWarnCtx;
+    impl MatcherContext for DefaultWarnCtx {
+        fn active_cmd_id(&self, _com: &str) -> Option<String> { None }
+        fn com_profile(&self, _com: &str) -> Option<String> { None }
+        fn now_ms(&self) -> i64 { 0 }
+        fn emit_fire(&self, _fire: MatcherFire) {}
+        fn emit_event(&self, _ev: sw_proto::pyjson::PyDict) {}
+        fn counter_for(&self, _rule_id: &str) -> Counter {
+            counter(0, None, false)
+        }
+    }
+    DefaultWarnCtx.warn("default warn path check");
+}

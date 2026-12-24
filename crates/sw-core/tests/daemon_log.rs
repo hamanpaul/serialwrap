@@ -1469,3 +1469,123 @@ fn l9_every_dlog_call_uses_registered_id_and_level() {
         assert!(used, "RECORDS 的 {} 沒有任何記錄點", r.id);
     }
 }
+
+#[test]
+fn l2_level_roundtrip_and_path_accessor() {
+    let _g = serial();
+    for lvl in [Level::Debug, Level::Info, Level::Warning, Level::Error] {
+        set_level(lvl);
+        assert_eq!(daemon_log::level(), lvl);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let sink = FileSink::new(path.clone(), native_fs(), native_clock());
+    assert_eq!(sink.path(), path.as_path());
+}
+
+#[test]
+fn l3_emit_escapes_newlines_and_truncates_utf8_boundaries() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let sink = Arc::new(FileSink::new(path.clone(), native_fs(), native_clock()));
+    install_file_sink(sink.clone());
+    set_level(Level::Info);
+
+    // emit 內含換行與回車須轉義為單行
+    daemon_log::emit(Level::Info, "daemon_start", format_args!("a\nb\rc"));
+    // emit 與 format_lines 對超過 8192 bytes 的多字節 UTF-8 須在字元邊界安全截斷
+    let wide = "中".repeat(MAX_RECORD_BYTES);
+    daemon_log::emit(Level::Info, "daemon_start", format_args!("v={wide}"));
+    sink.write_record(Level::Warning, &format!("x{wide}"));
+    settle(&sink);
+
+    let text = read(&path);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "三筆皆須維持單行：{lines:?}");
+    assert_eq!(split_line(lines[0]), ("INFO".to_string(), "daemon_start a\\nb\\rc".to_string()));
+    let (lvl1, body1) = split_line(lines[1]);
+    assert_eq!(lvl1, "INFO");
+    assert!(body1.starts_with("daemon_start v=中"));
+    assert!(body1.len() <= MAX_RECORD_BYTES, "record 截斷上限：{}", body1.len());
+    let (lvl2, body2) = split_line(lines[2]);
+    assert_eq!(lvl2, "WARNING");
+    assert!(body2.starts_with("x中"));
+    assert!(body2.len() <= MAX_RECORD_BYTES, "format_lines 截斷上限：{}", body2.len());
+}
+
+#[test]
+fn l3_writer_panic_is_contained_and_queue_overflow_drops_low_level_first() {
+    let _g = serial();
+    // 1. 寫檔執行緒內 FsOps panic 須被 catch_unwind 攔住、提示一次，退避後恢復寫檔
+    struct PanicOnceFs {
+        inner: Arc<dyn FsOps>,
+        should_panic: AtomicBool,
+    }
+    impl FsRead for PanicOnceFs {
+        fn read(&self, p: &Path) -> PalResult<Vec<u8>> { self.inner.read(p) }
+        fn exists(&self, p: &Path) -> bool { self.inner.exists(p) }
+        fn is_dir(&self, p: &Path) -> bool { self.inner.is_dir(p) }
+        fn is_file(&self, p: &Path) -> bool { self.inner.is_file(p) }
+        fn list_dir(&self, p: &Path) -> PalResult<Vec<String>> { self.inner.list_dir(p) }
+    }
+    impl FsOps for PanicOnceFs {
+        fn atomic_write(&self, p: &Path, d: &[u8], m: Option<u32>) -> PalResult<()> {
+            self.inner.atomic_write(p, d, m)
+        }
+        fn set_mode(&self, p: &Path, m: u32) -> PalResult<()> { self.inner.set_mode(p, m) }
+        fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
+            if self.should_panic.swap(false, Ordering::SeqCst) {
+                panic!("測試注入 open_append panic");
+            }
+            self.inner.open_append(p)
+        }
+        fn file_size(&self, p: &Path) -> PalResult<Option<u64>> { self.inner.file_size(p) }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let clock = FakeClock::new();
+    let fs = Arc::new(PanicOnceFs {
+        inner: native_fs(),
+        should_panic: AtomicBool::new(true),
+    });
+    let (sink, seen) = sink_with(path.clone(), fs, clock.clone(), 1 << 20);
+    sink.write_record(Level::Warning, "triggers-panic");
+    settle(&sink);
+    let notices = seen.lock().unwrap().clone();
+    assert_eq!(notices.len(), 1, "panic 須提示一次：{notices:?}");
+    assert!(notices[0].contains("寫入時發生內部錯誤"), "{notices:?}");
+    clock.advance(Duration::from_secs(6));
+    sink.write_record(Level::Warning, "after-panic-recovered");
+    settle(&sink);
+    assert!(
+        read(&path).lines().any(|l| split_line(l).1 == "after-panic-recovered"),
+        "退避後寫檔執行緒須持續運作"
+    );
+
+    // 2. 寫檔停住且佇列灌滿超過 LOW_LEVEL_QUEUE_BYTES：低等級（INFO）先被捨棄並提示一次，WARNING 仍可入列
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().join(LOG_FILE_NAME);
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let (sink2, seen2) = sink_with(path2.clone(), write_gated(&gate), native_clock(), 1 << 24);
+    sink2.write_record(Level::Warning, "block-writer");
+    gate.wait_entered();
+    let big = "i".repeat(4000);
+    for _ in 0..260 {
+        sink2.write_record(Level::Info, &big);
+    }
+    assert_eq!(sink2.notices(), 1, "INFO 超過 3/4 佇列上限須捨棄並提示一次");
+    assert!(
+        seen2.lock().unwrap().iter().any(|m| m.contains("佇列已滿")),
+        "{:?}",
+        seen2.lock().unwrap()
+    );
+    sink2.write_record(Level::Warning, "reserved-warning-still-fits");
+    gate.open();
+    settle(&sink2);
+    assert!(
+        read(&path2).lines().any(|l| split_line(l).1 == "reserved-warning-still-fits"),
+        "預留給 WARNING 的 1/4 佇列額度須保留高優先級記錄"
+    );
+}

@@ -2308,3 +2308,110 @@ fn i272_append_file_ops_match_052() {
         assert_eq!(actual, expected, "{name}：{appends} 筆 append 的操作次數");
     }
 }
+
+/// 覆蓋 `wal/read.rs` 的慢速解析退回分支、科學記號指數正負號、啟動掃描讀取錯誤與索引失聯／失效邊界。
+#[test]
+fn i272_read_fallback_and_error_edges() {
+    use super::read::{startup_scan, WalIndex};
+
+    // 1. 科學記號帶正負號、fallback 路徑上的超大整數／負大整數／非整數／缺 seq／非 ASCII 空白行
+    let deep = format!(
+        "{{\"seq\":18446744073709551616,\"n\":1e+3,\"m\":1e-2,\"d\":{}}}\n",
+        "[".repeat(70) + &"]".repeat(70)
+    );
+    let deep_big_i128 = format!(
+        "{{\"seq\":170141183460469231731687303715884105727,\"d\":{}}}\n",
+        "[".repeat(70) + &"]".repeat(70)
+    );
+    let deep_neg_big = format!(
+        "{{\"seq\":-999999999999999999999999999999999999999999,\"d\":{}}}\n",
+        "[".repeat(70) + &"]".repeat(70)
+    );
+    let deep_missing_seq = format!("{{\"d\":{}}}\n", "[".repeat(70) + &"]".repeat(70));
+    let nbsp_only = "\u{00a0}\n";
+    let fast_exp = "{\"seq\":5,\"com\":\"COM0\",\"a\":1e+2,\"b\":2E-3}\n";
+    let mut raw = Vec::new();
+    raw.extend_from_slice(nbsp_only.as_bytes());
+    raw.extend_from_slice(deep_missing_seq.as_bytes());
+    raw.extend_from_slice(deep_neg_big.as_bytes());
+    raw.extend_from_slice(fast_exp.as_bytes());
+    raw.extend_from_slice(deep_big_i128.as_bytes());
+    raw.extend_from_slice(deep.as_bytes());
+
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), &raw);
+    let mut idx = WalIndex::new(64, 8);
+    let scan = startup_scan(&*fs, &wal_path(), 32, &mut idx)
+        .expect("啟動掃描成功")
+        .expect("檔案存在");
+    assert!(scan.overflow, "超出 u64 的大整數 seq 須標記 overflow");
+    assert_eq!(scan.max_seq, u64::MAX);
+    assert!(scan.first_nonempty_seen);
+
+    // 2. 索引 sync_open(None, _) 失聯後 observe_row 不記錄；note_written_row 長度超過 end 時索引失效
+    idx.sync_open(None, Some(0));
+    idx.observe_row(0, 1, b"{\"seq\":1}", true);
+    assert!(idx.hint(0).is_none(), "detach 後不得產出索引提示");
+
+    idx.reset_fresh(FileIdentity(7, 9));
+    idx.note_written_row(1, b"{\"seq\":1}\n");
+    assert!(idx.hint(0).is_none(), "end 小於列長時 note_written_row 須使索引失效");
+
+    // 3. startup_scan 讀取中途發生 I/O 錯誤 → 回傳 Err 並 detach 索引
+    struct FailReadHandle;
+    impl WalReadFile for FailReadHandle {
+        fn len(&self) -> PalResult<u64> {
+            Ok(64)
+        }
+        fn identity(&self) -> PalResult<FileIdentity> {
+            Ok(FileIdentity(1, 1))
+        }
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PalResult<usize> {
+            Err(PalError::io(5, "[Errno 5] read_at failed"))
+        }
+    }
+    struct FailReadFs {
+        inner: Arc<FakeWalFs>,
+    }
+    impl WalFs for FailReadFs {
+        fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {
+            self.inner.open_append(path)
+        }
+        fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {
+            self.inner.path_identity(path)
+        }
+        fn size(&self, path: &Path) -> PalResult<Option<u64>> {
+            self.inner.size(path)
+        }
+        fn tail_needs_termination(&self, path: &Path) -> PalResult<bool> {
+            Ok(self.inner.tail_needs_termination(path))
+        }
+        fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>> {
+            self.inner.read_all(path)
+        }
+        fn open_read(&self, _path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
+            Ok(Some(Box::new(FailReadHandle)))
+        }
+        fn rename_noreplace_or_suffix(&self, from: &Path, base_to: &Path) -> PalResult<PathBuf> {
+            self.inner.rename_noreplace_or_suffix(from, base_to)
+        }
+        fn sync_dir(&self, dir: &Path) -> PalResult<()> {
+            self.inner.sync_dir(dir)
+        }
+        fn ensure_dir(&self, dir: &Path) -> PalResult<()> {
+            self.inner.ensure_dir(dir)
+        }
+        fn dir_writable(&self, dir: &Path) -> bool {
+            self.inner.dir_writable(dir)
+        }
+    }
+    let fail_fs = FailReadFs {
+        inner: FakeWalFs::new(),
+    };
+    let err = match startup_scan(&fail_fs, &wal_path(), 32, &mut idx) {
+        Err(err) => err,
+        Ok(_) => panic!("read_at 失敗須中止啟動掃描"),
+    };
+    assert!(err.py_message.contains("read_at failed"), "{}", err.py_message);
+    assert!(idx.hint(0).is_none(), "掃描失敗後索引須處於 detach 狀態");
+}
