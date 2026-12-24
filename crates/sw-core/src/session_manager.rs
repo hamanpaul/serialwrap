@@ -2444,8 +2444,11 @@ impl Shared {
             f.handoff_frozen = handoff_frozen;
         });
         self.fanout.register(fence.clone());
+        // 計畫 C2：target 覆寫過樣式的 template 不在 `template_patterns` 內，登記表只有弱參照。這一份要持有到
+        // `SessionCore::new` 接手之後才放掉，否則同一組樣式會在下面再編一次。
+        let patterns = TemplatePatterns::for_template(&profile.template);
         let actor_dispatch_gate = crate::uart_bridge::ActorDispatchGate::new_for_session_shared(
-            shared_or_never(&TemplatePatterns::for_template(&profile.template).prompt),
+            shared_or_never(&patterns.prompt),
         );
         let rx = RxShared::new_with_actor_dispatch_gate(
             RX_WINDOW_MAX_CHARS,
@@ -2481,6 +2484,7 @@ impl Shared {
             unconfirmed_closes: self.unconfirmed_closes.clone(),
         };
         let mut core = SessionCore::new(profile.clone(), profile_source, deps);
+        drop(patterns);
         core.set_path_flavor(self.path_flavor);
         core.set_tcp_console(self.console.kind() == sw_pal::ConsoleKind::TcpTelnet);
         if core.session_id() != sid {
