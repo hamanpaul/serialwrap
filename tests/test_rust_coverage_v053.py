@@ -1218,6 +1218,19 @@ def test_k6_profile_env_uses_merge_and_continuous_mode_so_children_and_killed_pr
     assert "-runtime-counter-relocation" in flags
 
 
+def test_k6_windows_also_uses_continuous_mode_so_the_selfcheck_can_pass():
+    """沒有連續模式，被 abort 的子行程在 Windows 一定遺失計數，自檢永遠失敗、Windows 永遠「未量」。
+
+    LLVM compiler-rt 的連續模式在 windows-msvc 需要 runtime counter relocation；實際能否運作由 CI 的自檢回答。
+    """
+    runner = _sub("runner")
+    pattern = runner.profile_env(Path("/pool"), platform="windows")["LLVM_PROFILE_FILE"]
+    assert "%m" in pattern and "%c" in pattern, pattern
+    flags = runner.rustflags(platform="windows")
+    assert "-C instrument-coverage" in flags
+    assert "-runtime-counter-relocation" in flags
+
+
 def test_k6_collect_profraw_reports_empty_and_stray_files(tmp_path):
     runner = _sub("runner")
     pool = tmp_path / "pool"

@@ -3,7 +3,7 @@
 要點：
 - 連續模式（`%c`＋`-runtime-counter-relocation`）：計數寫進 mmap 的計數檔，被 SIGKILL／abort 的子行程、fork 後 exec 前的程式碼
   的計數也留在檔案內；沒有它，子行程計數遺失會讓覆蓋率偏低（行被判未覆蓋，棘輪方向上是「失敗安全」，但數字不真實）。
-  `selfcheck` 以真的 abort 的子行程驗證這件事。
+  Linux 與 Windows 都開（windows-msvc 是否可行由 CI 的自檢回答）。`selfcheck` 以真的 abort 的子行程驗證這件事。
 - `LLVM_PROFILE_FILE` 由環境變數繼承給所有子行程（黑箱啟動的 daemon／CLI）；測試若清空子行程環境，計數檔會落在 cwd 的
   `default_*.profraw`，收尾時掃描並併入、同時回報。
 - 合併用 `--failure-mode=any`：任何壞檔即失敗，不默默丟掉；空檔視為問題。
@@ -57,16 +57,13 @@ SELFCHECK_CHILD_LINES = (7, 8, 9)  # child_only 函式本體（abort 前執行�
 
 
 def rustflags(platform: str) -> str:
-    flags = "-C instrument-coverage"
-    if platform == "linux":
-        flags += " -C llvm-args=-runtime-counter-relocation"
-    return flags
+    """連續模式在 Linux 與 windows-msvc 都需要 runtime counter relocation（目前兩個平台旗標相同）。"""
+    return "-C instrument-coverage -C llvm-args=-runtime-counter-relocation"
 
 
 def profile_env(pool: Path, platform: str) -> dict[str, str]:
-    """%m：同一 binary 簽章的行程合併進同一檔；%c：連續模式（Linux），被殺的行程計數仍保留。"""
-    suffix = "%m-%c.profraw" if platform == "linux" else "%m.profraw"
-    return {"LLVM_PROFILE_FILE": f"{Path(pool).as_posix()}/{suffix}"}
+    """%m：同一 binary 簽章的行程合併進同一檔；%c：連續模式，被殺的行程計數仍保留。"""
+    return {"LLVM_PROFILE_FILE": f"{Path(pool).as_posix()}/%m-%c.profraw"}
 
 
 # ---------------------------------------------------------------------------------------
