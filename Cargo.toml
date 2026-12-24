@@ -42,8 +42,8 @@ fancy-regex = { path = "vendor/fancy-regex" }
 #
 # 最佳化等級：預設 "z"。裁決 R7 原訂 sw-proto、sw-core 用 "s"、其餘 "z"，實測（docs/rust-link-size.md）R5 的 CPU 列過不了：
 # 大量事件規則為起點的 1.42 倍（regex 搜尋迴圈在 "z" 太慢）、131,072 字元視窗與長行為 1.11～1.23 倍（sw-proto 的文字正規化
-# 熱路徑：pycompat 的 strip_ansi／clean_text／to_printable 與 pyjson::dump_str，在 "s" 下比起點慢）。R5 的 CPU 上限優先於體積，
-# 所以把這兩處熱路徑調高，並如實回報體積缺口（R6：不得以放寬門檻收場）。
+# 熱路徑：pycompat 的 strip_ansi／clean_text／to_printable 與 pyjson::dump_str；sw-core 的 mask_human_secret_state 與視窗維護，
+# 在 "s" 下比起點慢）。R5 的 CPU 上限優先於體積，所以把這三處熱路徑調高，並如實回報體積缺口（R6：不得以放寬門檻收場）。
 [profile.release]
 opt-level = "z"
 lto = "fat"
@@ -52,12 +52,14 @@ panic = "unwind"
 debug = 1
 strip = "none"
 
-# 文字正規化熱路徑（每個 RX 位元組都經過）：實測 "s"→3 讓 131,072 字元視窗從 1.19 倍降到 1.09 倍。
+# 文字正規化熱路徑（每個 RX 位元組都經過）：實測 "s"→3 讓 131,072 字元視窗從 1.19 倍降到約 1.09 倍。
 [profile.release.package.sw-proto]
 opt-level = 3
 
+# sw-core 仍有視窗維護與人工密碼遮罩的熱路徑：只調 sw-proto 時完整量測（7 輪）視窗 1.141 倍、長行 1.123 倍，仍超過 1.10；
+# 調到 2 後視窗 1.035 倍、長行 1.037 倍（daemon 約多 700 KB）。
 [profile.release.package.sw-core]
-opt-level = "s"
+opt-level = 2
 
 # regex 搜尋迴圈：這幾個 crate 用 "s" 比 "z" 小一點點（實測 daemon 少 20 KB），事件規則一列從 1.42 倍降到約 1.06 倍。
 [profile.release.package.regex-automata]
