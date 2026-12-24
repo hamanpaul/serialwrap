@@ -296,6 +296,27 @@ def test_linux_bundle_job_packages_and_uploads_named_artifacts():
 
 
 @pytest.mark.memory_only
+def test_v053_linux_bundle_job_packages_gzip_and_xz_with_release_assets():
+    """P4／P7：tag 路徑以 release_assets.py 打包可重現的 tar.gz 與 tar.xz，兩者都進 SHA256SUMS 並上傳。"""
+    package = _step("package")["run"]
+    assert "python3 scripts/rust/release_assets.py package-linux-bundle" in package
+    assert "tar -C" not in package and "-czf" not in package, "安裝包不得再以 tar -czf 另行打包"
+    assert f'sha256sum "{BUNDLE_NAME}.tar.gz" "{BUNDLE_NAME}.tar.xz" > SHA256SUMS' in package
+    upload = _step("upload")["run"]
+    assert f'"dist/{BUNDLE_NAME}.tar.xz"' in upload
+
+
+@pytest.mark.memory_only
+def test_v053_windows_merge_keeps_and_verifies_linux_xz_row():
+    """P4：Windows 合併 SHA256SUMS 時保留 Linux xz 列；列了 xz 就必須實際下載核對（補傳舊 tag 沒有 xz 也可通過）。"""
+    run = _win_step("upload")["run"]
+    assert 'linux_xz="serialwrap-${VERSION}-linux-x86_64.tar.xz"' in run
+    assert '--pattern "${linux_xz}"' in run
+    assert 'grep -q "  ${linux_xz}$" verify-dl/SHA256SUMS' in run
+    assert '/  ${linux_xz}$/d' not in run, "不得刪除 Linux xz 列"
+
+
+@pytest.mark.memory_only
 def test_linux_bundle_job_smoke_covers_required_checks():
     smoke = _step("smoke")["run"]
     for needle in (
@@ -839,10 +860,12 @@ def _package_and_smoke(tmp_path: Path, mutate: Callable[[Path], None] | None = N
                        after_package: Callable[[Path], None] | None = None):
     work = tmp_path / "work"
     work.mkdir()
-    checker = REPO_ROOT / "scripts/rust/check_test_hook_markers.py"
-    staged_checker = work / "scripts/rust/check_test_hook_markers.py"
-    staged_checker.parent.mkdir(parents=True)
-    staged_checker.write_bytes(checker.read_bytes())
+    # package 步驟以 release_assets.py 打包（v053 E3），smoke 步驟呼叫測試鉤子檢查器；兩者連同匯入的模組都放進工作目錄。
+    for name in ("check_test_hook_markers.py", "release_assets.py", "release_symbols.py",
+                 "com0com_digest.py", "extract_com0com.py"):
+        staged = work / "scripts/rust" / name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes((REPO_ROOT / "scripts/rust" / name).read_bytes())
     runner_temp = tmp_path / "runner_temp"
     out = _fake_bundle(runner_temp)
     if mutate is not None:
@@ -860,8 +883,13 @@ def test_package_and_smoke_pass_on_well_formed_bundle(tmp_path):
     work, smoke = _package_and_smoke(tmp_path)
     assert smoke.returncode == 0, smoke.stdout + smoke.stderr
     tarball = work / "dist" / f"serialwrap-{FAKE_VERSION}-linux-x86_64.tar.gz"
+    xz_tarball = work / "dist" / f"serialwrap-{FAKE_VERSION}-linux-x86_64.tar.xz"
     sums = (work / "dist" / "SHA256SUMS").read_text(encoding="utf-8")
-    assert sums == f"{hashlib.sha256(tarball.read_bytes()).hexdigest()}  {tarball.name}\n"
+    assert sums == "".join(
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in (tarball, xz_tarball)
+    )
+    with tarfile.open(tarball) as gz_archive, tarfile.open(xz_tarball) as xz_archive:
+        assert gz_archive.getnames() == xz_archive.getnames(), "tar.gz 與 tar.xz 必須逐檔相同"
     with tarfile.open(tarball) as archive:
         names = archive.getnames()
         prefix = f"serialwrap-{FAKE_VERSION}-linux-x86_64"

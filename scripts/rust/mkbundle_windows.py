@@ -54,6 +54,22 @@ def _missing_com0com_payload(component_dir: pathlib.Path) -> tuple[str, ...]:
     return _load_adjacent_module("extract_com0com").missing_bundle_payload(component_dir)
 
 
+def _created_at(source: pathlib.Path, revision: str) -> str:
+    """v053 E3 P7：manifest 的 created_at 取該 revision 的 commit 時間（UTC），同一組執行檔重組時 manifest 不變。
+
+    來源不是 git checkout（測試替身等）時才退回目前時間。
+    """
+    try:
+        epoch = subprocess.run(
+            ["git", "-C", str(source), "log", "-1", "--format=%ct", revision],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        moment = datetime.datetime.fromtimestamp(int(epoch), datetime.timezone.utc)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        moment = datetime.datetime.now(datetime.timezone.utc)
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def sha256_file(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -280,7 +296,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         "schema_version": 1,
         "bundle_version": version,
         "stage": "rust-2" if is_stage2 else "1A",
-        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "created_at": _created_at(source, args.git_revision),
         "target": TARGET,
         "git_revision": args.git_revision,
         "contract_revision": args.contract_revision,
@@ -502,6 +518,25 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _zip_date_time(root: pathlib.Path) -> tuple[int, int, int, int, int, int]:
+    """v053 E3 P7：zip 條目時間取版本根 manifest 的 created_at（UTC），不取檔案 mtime；同內容的樹重組後 zip 位元組相同。
+
+    符號目錄等沒有唯一 manifest 的根，以及 1980 年以前（zip 無法表示）的時間，一律用 1980-01-01。
+    """
+    manifests = sorted(root.glob("versions/*/release-manifest.json"))
+    if len(manifests) == 1 and not manifests[0].is_symlink():
+        try:
+            created = json.loads(manifests[0].read_text(encoding="utf-8")).get("created_at")
+            moment = datetime.datetime.fromisoformat(str(created).replace("Z", "+00:00"))
+        except (OSError, ValueError, AttributeError, TypeError):
+            moment = None
+        if moment is not None and moment.tzinfo is not None:
+            moment = moment.astimezone(datetime.timezone.utc)
+            if moment.year >= 1980:
+                return (moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
+    return (1980, 1, 1, 0, 0, 0)
+
+
 def cmd_zip(args: argparse.Namespace) -> int:
     root = pathlib.Path(args.bundle_root).resolve()
     out = pathlib.Path(args.output).resolve()
@@ -519,9 +554,11 @@ def cmd_zip(args: argparse.Namespace) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
+    date_time = _zip_date_time(root)
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path, arcname in entries:
             info = zipfile.ZipInfo.from_file(path, arcname)
+            info.date_time = date_time
             info.compress_type = zipfile.ZIP_DEFLATED
             with path.open("rb") as handle:
                 archive.writestr(info, handle.read(), compresslevel=9)

@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import http.server
 import io
+import lzma
 import os
 import shutil
 import subprocess
@@ -102,9 +104,12 @@ class _Env:
         }
 
     def run(self, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
+        return self.run_script(INSTALL_SH, *args, **extra)
+
+    def run_script(self, script: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
         env = dict(self.env)
         env.update(extra)
-        return subprocess.run(["bash", str(INSTALL_SH), *args], env=env, cwd=str(self.tmp),
+        return subprocess.run(["bash", str(script), *args], env=env, cwd=str(self.tmp),
                               capture_output=True, text=True, timeout=120)
 
     def setup_args(self) -> list[str] | None:
@@ -174,6 +179,12 @@ class _ReleaseServer:
         self.files[f"{prefix}/serialwrap-{version}-linux-x86_64.tar.gz"] = tarball
         if sums is not None:
             self.files[f"{prefix}/SHA256SUMS"] = sums.encode("utf-8")
+
+    def publish_file(self, version: str, name: str, data: bytes) -> None:
+        self.files[f"/releases/download/v{version}/{name}"] = data
+
+    def asked(self, name: str) -> bool:
+        return any(path.endswith(f"/{name}") for path in self.requests)
 
     def __enter__(self) -> "_ReleaseServer":
         self.thread.start()
@@ -416,3 +427,161 @@ def test_no_pipx_hint_without_legacy_install(env, tmp_path):
     r = env.run("--bundle", str(bundle), FAKE_PIPX_LIST="serialwrap-other 1.0\n")
     assert r.returncode == 0, _out(r)
     assert "pipx uninstall" not in _out(r)
+
+
+# ---------- v053 E3 P4：Linux 同時發布 .tar.xz 與 .tar.gz ----------
+
+XZ_TARBALL = f"serialwrap-{VERSION}-linux-x86_64.tar.xz"
+TOP = f"serialwrap-{VERSION}-linux-x86_64"
+# 與 xz-utils 同一個套件的指令；「沒有 xz」的主機上全部不存在。
+XZ_TOOLS = frozenset({"xz", "unxz", "xzcat", "xzdec", "lzma", "unlzma", "lzcat", "lzmadec", "lzmainfo"})
+
+
+def _raw_tar(bundle: Path, *, top: str | None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for path in sorted(bundle.rglob("*")):
+            rel = path.relative_to(bundle).as_posix()
+            tar.add(path, arcname=f"{top}/{rel}" if top else rel, recursive=False)
+    return buf.getvalue()
+
+
+def _both_formats(bundle: Path) -> tuple[bytes, bytes]:
+    """同一個 tar 串流各壓一份 gzip 與 xz：內容逐檔相同。"""
+    raw = _raw_tar(bundle, top=TOP)
+    return gzip.compress(raw, mtime=0), lzma.compress(raw)
+
+
+def _require_xz() -> None:
+    if shutil.which("xz") is None:
+        pytest.skip("cap_missing:xz：host 無 xz（證據不足，非 PASS）")
+
+
+def _path_without_xz(env: _Env) -> str:
+    """模擬沒有 xz-utils 的主機：/usr/bin 的其他指令照常可用，只拿掉 xz 家族。"""
+    nox = env.tmp / "bin-without-xz"
+    nox.mkdir(exist_ok=True)
+    for name in os.listdir("/usr/bin"):
+        if name not in XZ_TOOLS and not (nox / name).exists():
+            (nox / name).symlink_to(Path("/usr/bin") / name)
+    path = f"{env.stub_bin}:{nox}"
+    probe = subprocess.run(["bash", "-c", "command -v xz || echo none"], env={"PATH": path},
+                           capture_output=True, text=True, check=False)
+    assert probe.stdout.strip() == "none", f"測試環境仍找得到 xz：{probe.stdout}"
+    return path
+
+
+def _publish_dual(srv: _ReleaseServer, gz: bytes, xz: bytes, *, xz_sum: str | None = None) -> None:
+    sums = _sums_for(TARBALL, gz) + (f"{xz_sum}  {XZ_TARBALL}\n" if xz_sum else _sums_for(XZ_TARBALL, xz))
+    srv.publish(VERSION, gz, sums)
+    srv.publish_file(VERSION, XZ_TARBALL, xz)
+
+
+def test_v053_download_prefers_xz_when_host_has_xz(env, tmp_path):
+    """P4：release 同時有 xz 與 gzip、主機有 xz 時取 xz，並以 SHA256SUMS 核對。"""
+    _require_xz()
+    gz, xz = _both_formats(_make_bundle(tmp_path / "bundle"))
+    with _ReleaseServer() as srv:
+        _publish_dual(srv, gz, xz)
+        r = env.run("--version", VERSION, "--", "--on-demand", SERIALWRAP_RELEASE_BASE_URL=srv.base)
+    assert r.returncode == 0, _out(r)
+    assert env.setup_args() == ["setup", "--on-demand"]
+    assert srv.asked(XZ_TARBALL) and srv.asked("SHA256SUMS")
+    assert not srv.asked(TARBALL), "主機有 xz 時不得再下載 gzip"
+    assert f"SHA256 驗證通過（checksum OK）：{XZ_TARBALL}" in r.stdout
+    assert env.tmpdir_empty()
+
+
+def test_v053_download_without_xz_takes_gzip(env, tmp_path):
+    """P4：主機沒有 xz 時取 gzip，同樣核對 SHA256SUMS。"""
+    gz, xz = _both_formats(_make_bundle(tmp_path / "bundle"))
+    with _ReleaseServer() as srv:
+        _publish_dual(srv, gz, xz)
+        r = env.run("--version", VERSION, SERIALWRAP_RELEASE_BASE_URL=srv.base, PATH=_path_without_xz(env))
+    assert r.returncode == 0, _out(r)
+    assert env.setup_args() == ["setup"]
+    assert srv.asked(TARBALL) and not srv.asked(XZ_TARBALL)
+    assert f"SHA256 驗證通過（checksum OK）：{TARBALL}" in r.stdout
+    assert env.tmpdir_empty()
+
+
+def test_v053_xz_checksum_mismatch_stops_without_gzip_fallback(env, tmp_path):
+    """P4：xz 檔雜湊錯即停止，不改抓 gzip、不執行 setup、不留暫存。"""
+    _require_xz()
+    gz, xz = _both_formats(_make_bundle(tmp_path / "bundle"))
+    with _ReleaseServer() as srv:
+        _publish_dual(srv, gz, xz, xz_sum="0" * 64)
+        r = env.run("--version", VERSION, SERIALWRAP_RELEASE_BASE_URL=srv.base)
+    assert r.returncode == 1, _out(r)
+    assert "SHA256" in r.stderr and XZ_TARBALL in r.stderr
+    assert env.setup_args() is None
+    assert not srv.asked(TARBALL), "xz 驗證失敗不得退回 gzip"
+    assert env.tmpdir_empty()
+
+
+def test_v053_corrupt_xz_with_matching_sum_fails_without_setup(env, tmp_path):
+    """P4：雜湊相符但解壓失敗（例如發布端壞檔）同樣停止，不留半套。"""
+    _require_xz()
+    gz, _ = _both_formats(_make_bundle(tmp_path / "bundle"))
+    broken = b"\xfd7zXZ\x00" + b"not-an-xz-stream" * 8
+    with _ReleaseServer() as srv:
+        _publish_dual(srv, gz, broken)
+        r = env.run("--version", VERSION, SERIALWRAP_RELEASE_BASE_URL=srv.base)
+    assert r.returncode == 1, _out(r)
+    assert "extract" in r.stderr
+    assert env.setup_args() is None
+    assert env.tmpdir_empty()
+
+
+def test_v053_gzip_only_old_release_still_installs(env, tmp_path):
+    """P4：0.5.2 以前只有 gzip 的 release（SHA256SUMS 沒有 xz 列）照舊取 gzip，即使主機有 xz。"""
+    bundle = _make_bundle(tmp_path / "bundle")
+    data = _tar_bytes(bundle, top=TOP)
+    with _ReleaseServer() as srv:
+        srv.publish(VERSION, data, _sums_for(TARBALL, data))
+        r = env.run("--version", VERSION, SERIALWRAP_RELEASE_BASE_URL=srv.base)
+    assert r.returncode == 0, _out(r)
+    assert env.setup_args() == ["setup"]
+    assert srv.asked(TARBALL) and not srv.asked(XZ_TARBALL)
+    assert env.tmpdir_empty()
+
+
+def test_v053_old_install_sh_takes_gzip_from_new_release(env, tmp_path):
+    """P4：0.5.2 的 install.sh 對同時有 xz 與 gzip 的新 release 照舊取 gzip 並安裝成功。"""
+    old = subprocess.run(["git", "-C", str(REPO), "show", "v0.5.2:install.sh"],
+                         capture_output=True, check=False)
+    assert old.returncode == 0, f"需要 v0.5.2 tag（CI checkout 為 fetch-depth: 0）：{old.stderr!r}"
+    script = tmp_path / "install-0.5.2.sh"
+    script.write_bytes(old.stdout)
+    gz, xz = _both_formats(_make_bundle(tmp_path / "bundle"))
+    with _ReleaseServer() as srv:
+        _publish_dual(srv, gz, xz)
+        r = env.run_script(script, "--version", VERSION, SERIALWRAP_RELEASE_BASE_URL=srv.base)
+    assert r.returncode == 0, _out(r)
+    assert env.setup_args() == ["setup"]
+    assert srv.asked(TARBALL) and not srv.asked(XZ_TARBALL)
+    assert env.tmpdir_empty()
+
+
+def test_v053_offline_bundle_tar_xz(env, tmp_path):
+    """P4：--bundle 也接受 .tar.xz。"""
+    _require_xz()
+    _, xz = _both_formats(_make_bundle(tmp_path / "bundle"))
+    archive = tmp_path / XZ_TARBALL
+    archive.write_bytes(xz)
+    r = env.run("--bundle", str(archive), "--", "--on-demand")
+    assert r.returncode == 0, _out(r)
+    assert env.setup_args() == ["setup", "--on-demand"]
+    assert env.tmpdir_empty()
+
+
+def test_v053_offline_tar_xz_without_xz_fails_clearly(env, tmp_path):
+    """P4：沒有 xz 的主機拿到 .tar.xz 時，明確指出缺 xz 並改用 .tar.gz，不執行 setup。"""
+    _, xz = _both_formats(_make_bundle(tmp_path / "bundle"))
+    archive = tmp_path / XZ_TARBALL
+    archive.write_bytes(xz)
+    r = env.run("--bundle", str(archive), PATH=_path_without_xz(env))
+    assert r.returncode == 2, _out(r)
+    assert "xz" in r.stderr and ".tar.gz" in r.stderr
+    assert env.setup_args() is None
+    assert env.tmpdir_empty()

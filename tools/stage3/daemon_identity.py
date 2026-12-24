@@ -35,6 +35,18 @@ blackbox 與 P-11（D-PR3）都只呼叫它，不得各自另寫一份。要改�
   ``entry_unrecognized``；宣告的 SHA 缺漏或不是字串 → ``sha_mismatch``（缺的是 SHA，不是 launcher 欄位不合）；python 分支
   argv 為空串列 → ``argv_missing``；
 - 必要條件：``in_install is True`` 且 ``error is None``。
+- **v053 E3 啟動檔分支**（rulings v053 P3／P8，唯一允許改的核對規則是「執行檔由複本改為啟動檔」）：python 分支中，
+  manifest 宣告的 ``runtime.sha256`` 等於 ``python_launcher.LAUNCHER_SHA256`` 時，runtime 是內容固定的啟動檔，它以
+  ``exec -a`` 執行主機的 ``/usr/bin/python3.12``。這類行程的 image 是主機直譯器，不在安裝目錄內，也不代表哪個安裝，
+  所以改以 argv[0] 判定：
+
+  - ``argv[0]`` 必須是絕對路徑，且 realpath 等於 ``realpath(<bundle>/<runtime.path>)``，取代 ``in_install``；不符、缺 argv、
+    空 argv、相對路徑一律 ``not_in_install``（判不了即未知，不判成本安裝）；
+  - ``image_path`` 必須等於 ``LAUNCHER_INTERPRETER`` 的 realpath，否則 ``image_not_entry``；
+  - image 的 SHA 不比（主機直譯器不屬於 bundle，manifest 沒有它的 SHA）；argv 其餘比對規則不變（``argv_not_entry``）。
+
+  ``runtime.sha256`` 不是啟動檔的 bundle（0.5.2 以前的直譯器複本）仍走原規則：image 必須是 bundle 內的複本，
+  以主機直譯器執行的行程一律 ``not_in_install``。
 
 已知差異（交 D-PR3）：argv 中相對路徑的 ``.py`` 項目，分類器不解析、判 ``argv_not_entry``（fail-closed）；現行 P-11 以檢查者的
 cwd 做 realpath。
@@ -53,6 +65,8 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from tools.stage3 import python_launcher
 
 PYTHON = "python"
 RUST = "rust"
@@ -88,6 +102,7 @@ __all__ = [
     "RUST",
     "SHA_MISMATCH",
     "classify",
+    "launcher_in_install",
 ]
 
 
@@ -192,6 +207,57 @@ def _argv_matches(argv: list[str], declared: _Declared) -> bool:
     return actual == wanted
 
 
+def _argv0_path(measurement: Mapping[str, Any]) -> str | None:
+    """量測列 argv[0] 的 realpath；argv 缺漏、為空、不是字串或不是絕對路徑時回 None。"""
+    argv = measurement.get("argv")
+    if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(item, str) for item in argv):
+        return None
+    head = argv[0]
+    if not head or "\0" in head or not os.path.isabs(head):
+        return None
+    return _real(head)
+
+
+def _image_is_launcher_interpreter(measurement: Mapping[str, Any]) -> bool:
+    image = measurement.get("image_path")
+    return isinstance(image, str) and os.path.normcase(image) == python_launcher.interpreter_realpath()
+
+
+def _classify_launcher(measurement: Mapping[str, Any], declared: _Declared) -> tuple[str | None, str | None]:
+    """v053 E3 啟動檔分支（見模組說明）；呼叫前已確認量測沒有錯誤。"""
+    if _argv0_path(measurement) != declared.path:
+        return None, NOT_IN_INSTALL
+    if not _image_is_launcher_interpreter(measurement):
+        return None, IMAGE_NOT_ENTRY
+    if not _argv_matches(list(measurement["argv"]), declared):
+        return None, ARGV_NOT_ENTRY
+    return PYTHON, None
+
+
+def launcher_in_install(measurement: Any, bundle_root: Any) -> bool:
+    """以啟動檔啟動的行程是否屬於 ``bundle_root`` 這個安裝（供只看 ``in_install`` 的檢查使用）。
+
+    成立條件缺一不可：量測沒有錯誤、image 是啟動檔執行的主機直譯器、argv[0] 是絕對路徑且 realpath 位於
+    ``bundle_root`` 之內（依路徑階層比較）。判不了一律 False。純函式，不讀檔案內容。
+    """
+    if not isinstance(measurement, Mapping) or measurement.get("error") is not None:
+        return False
+    if not _image_is_launcher_interpreter(measurement):
+        return False
+    head = _argv0_path(measurement)
+    try:
+        root = os.fspath(bundle_root)
+    except TypeError:
+        return False
+    if head is None or not isinstance(root, str) or not root or not os.path.isabs(root):
+        return False
+    base = _real(root)
+    try:
+        return head != base and os.path.commonpath([head, base]) == base
+    except ValueError:
+        return False
+
+
 def classify(measurement: Any, manifest: Any, bundle_root: Any) -> tuple[str | None, str | None]:
     """把一筆 live 量測分類為 ``("python"|"rust", None)`` 或 ``(None, reason)``；規則見模組說明。"""
     declared = _declared(manifest, bundle_root)
@@ -199,6 +265,8 @@ def classify(measurement: Any, manifest: Any, bundle_root: Any) -> tuple[str | N
         return None, ENTRY_UNRECOGNIZED
     if not isinstance(measurement, Mapping) or measurement.get("error") is not None:
         return None, MEASURE_ERROR
+    if declared.branch == PYTHON and declared.sha256 == python_launcher.LAUNCHER_SHA256:
+        return _classify_launcher(measurement, declared)
     if measurement.get("in_install") is not True:
         return None, NOT_IN_INSTALL
     image = measurement.get("image_path")
