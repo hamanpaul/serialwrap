@@ -860,6 +860,19 @@ impl Inner {
         self.attach_in_flight(by_id) || self.custody.get_custody(by_id).is_some()
     }
 
+    /// `by_id` 有一次以 `real_path` 進行、沒有被取消的開埠（登記開埠起，到 actor 接手 bridge 為止）。
+    fn opening_at(&self, by_id: &str, real_path: &str) -> bool {
+        self.custody.get_custody(by_id).is_some_and(|rec| {
+            rec.real_path == real_path
+                && rec.cancel.is_none()
+                && matches!(
+                    rec.phase,
+                    crate::custody::CustodyPhase::Opening { .. }
+                        | crate::custody::CustodyPhase::Taken { .. }
+                )
+        })
+    }
+
     /// `by_id` 的 attach 作業在途（有 worker；不含未消費的預開作業 `parked`，其 handle 於改名時由 `update_devices` 關閉）。
     fn attach_in_flight(&self, by_id: &str) -> bool {
         self.inflight
@@ -3231,11 +3244,19 @@ impl Shared {
         for sid in &missing {
             self.send_control(sid, ControlEvent::DeviceMissing);
         }
-        let changed: Vec<String> = prev
-            .iter()
-            .filter(|(k, v)| current.get(*k).is_some_and(|n| n.real_path != v.real_path))
-            .map(|(k, _)| k.clone())
-            .collect();
+        // 0.5.3 收斂（Q5）：裝置表寫入之後、這裡之前（關閉 parked handle 可能很久），clear 或 attach 可能已經以目前路徑開埠。
+        // 改指說的是舊路徑，那次開埠不是它的對象：不取消、也不重複通知。
+        let changed: Vec<String> = {
+            let inner = lock(&self.inner);
+            prev.iter()
+                .filter(|(k, v)| {
+                    current.get(*k).is_some_and(|n| {
+                        n.real_path != v.real_path && !inner.opening_at(k, &n.real_path)
+                    })
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
         let removed: Vec<String> = prev
             .keys()
             .filter(|k| !current.contains_key(*k))
@@ -3713,6 +3734,9 @@ impl Shared {
     /// - H1：裝置在等待名稱穩定時，actor 還沒收到裝置在線的通知；`notify` 者先送 `DevicePresent`（與請求同一條 control
     ///   lane、先進先出），由請求自行開埠，回應不受開埠快慢影響。`device.attach` 自帶裝置快照，不送。等待由開埠的登記點
     ///   結束（`register_plain_open`）。
+    /// - 0.5.3 收斂（Q4）：綁定的裝置有未消費的預開 handle（OD-63 parked，改綁落盤失敗後留下）時同樣先送：actor 改綁後不
+    ///   知道裝置在線，請求會以 DEVICE_NOT_FOUND 被拒，parked handle 就沒有人接手（Python `attach_session` 直接查
+    ///   `_devices`）。
     fn before_manual_attach(&self, sid: &str, notify: bool) {
         let legacy = {
             let inner = lock(&self.inner);
@@ -3732,7 +3756,11 @@ impl Shared {
             let inner = lock(&self.inner);
             inner.sessions.get(sid).and_then(|e| {
                 let by_id = &e.profile.device_by_id;
-                (switched || inner.settling.values().any(|s| s.key == *by_id))
+                let parked = inner
+                    .inflight
+                    .get(by_id)
+                    .is_some_and(|op| op.parked.load(Ordering::SeqCst));
+                (switched || parked || inner.settling.values().any(|s| s.key == *by_id))
                     .then(|| inner.device_path(by_id))
                     .flatten()
                     .map(|real| (by_id.clone(), real.to_string()))
@@ -9588,10 +9616,9 @@ impl SessionManager {
                 })
                 .or_else(|| op.take_preopened())
         };
-        if let Some(pre) = pre {
-            self.shared.close_session_preopened(by_id, pre);
-        }
+        let closed = pre.is_none_or(|pre| self.shared.close_session_preopened(by_id, pre));
         let mut inner = lock(&self.shared.inner);
+        let mut release_watch = None;
         if inner
             .inflight
             .get(by_id)
@@ -9606,9 +9633,13 @@ impl SessionManager {
                     inner.custody.custody.remove(by_id);
                 }
             }
+            // 0.5.3 收斂（Q1、Q2）：關閉期間作業以在途（非 parked）留在表中，此時到達的 release 把等待登記在作業上
+            // （`claim_by_id_for_release_locked`）；作業移出時一併結算，否則 release 等不到終態、session 停在 RECOVERING。
+            release_watch = Shared::settle_release_watch_locked(&mut inner, op, closed, None);
         }
         drop(inner);
         self.shared.cv.notify_all();
+        Shared::notify_release_watch(release_watch);
     }
 
     /// #26：attach op 取消後 3000 ms 內未收斂（Python 設 RECOVERING＋drain_stalled 並回 SESSION_RECOVERING）。
