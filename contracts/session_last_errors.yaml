@@ -64,7 +64,7 @@ values:
     auto_reprobe: {attached: false, detached: false}
     states: ["ATTACHED"]
     set_by: ["sw_core/session_manager.py:1488 (_finish_probe_reprobe)", "crates/sw-core/src/login_fsm.rs:416 (reject_bootloader_tail)", "crates/sw-core/src/session_core.rs:11230 (converge_bootloader_stuck)", "crates/sw-core/src/session_core.rs:7351 (動態偵測的 fallback passthrough)"]
-    cleared_by: ["auto:Rust 0.5.3（BC-37 U4）動態偵測的 fallback passthrough 連續 30 秒無 RX 升 READY@crates/sw-core/src/session_core.rs:8178", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    cleared_by: ["auto:Rust 0.5.3（BC-37 U4）動態偵測的 fallback passthrough 連續 30 秒無 RX 升 READY@crates/sw-core/src/session_core.rs:8178", "auto:Rust 0.5.3（BC-37 U7）之後收到開機 banner 或正常 prompt 樣式的新尾行，改為 PROMPT_UNAVAILABLE 重新確認@crates/sw-core/src/session_core.rs:7905", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_boot_quiet.py::TestBootloaderStuckDetection::test_reprobe_failure_on_uboot_prompt_sets_bootloader_stuck"]
