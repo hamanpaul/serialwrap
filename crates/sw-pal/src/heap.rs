@@ -257,17 +257,19 @@ mod linux {
     }
 
     /// 走快取的級別；不走快取回 `None`。大小 0 視為最小一級（`GlobalAlloc` 不允許，仍給出一致的結果）。
-    const fn class_of(size: usize, align: usize) -> Option<usize> {
-        if align <= GRANULE && size <= MAX_SMALL {
+    const fn class_of(size: usize) -> Option<usize> {
+        if size <= MAX_SMALL {
             Some(size.saturating_sub(1) / GRANULE)
         } else {
             None
         }
     }
 
-    fn allocate(size: usize, align: usize) -> *mut u8 {
-        let Some(class) = class_of(size, align) else {
-            return Heap::lock().take(size, align);
+    /// 對齊不超過 [`GRANULE`] 的配置；失敗回 null。
+    #[inline(never)]
+    extern "C" fn allocate(size: usize) -> *mut u8 {
+        let Some(class) = class_of(size) else {
+            return allocate_direct(size, GRANULE);
         };
         CACHE
             .try_with(|cache| {
@@ -282,43 +284,117 @@ mod linux {
             })
             .ok()
             .flatten()
-            .unwrap_or_else(|| Heap::lock().take(class_size(class), GRANULE))
+            .unwrap_or_else(|| allocate_direct(class_size(class), GRANULE))
+    }
+
+    /// 不經快取，直接向 heap 要；失敗回 null。對齊超過 [`GRANULE`] 的配置一律走這裡。
+    #[inline(never)]
+    extern "C" fn allocate_direct(size: usize, align: usize) -> *mut u8 {
+        Heap::lock().take(size, align)
     }
 
     /// # Safety
     ///
-    /// `block` 必須由本配置器以同一組 `size`、`align` 配置且尚未釋放，之後不再使用。
-    unsafe fn release(block: *mut u8, size: usize, align: usize) {
-        if let Some(class) = class_of(size, align) {
-            // SAFETY: 同一組大小與對齊必得同一級，該區塊當初就是以這一級的大小配置；所有權由呼叫端交出。
+    /// `block` 必須由 [`allocate`] 或 [`reallocate`] 以同一個 `size` 取得且尚未釋放，之後不再使用。
+    #[inline(never)]
+    unsafe extern "C" fn release(block: *mut u8, size: usize) {
+        if let Some(class) = class_of(size) {
+            // SAFETY: 同一個大小必得同一級，該區塊當初就是以這一級的大小配置；所有權由呼叫端交出。
             let kept = CACHE.try_with(|cache| cache.usable() && unsafe { cache.push(block, class) });
             if kept.unwrap_or(false) {
                 return;
             }
         }
         // SAFETY: 呼叫端保證區塊來自本 heap 且不再使用；快取沒有收下。
+        unsafe { release_direct(block) }
+    }
+
+    /// 不經快取，直接還給 heap。
+    ///
+    /// # Safety
+    ///
+    /// `block` 必須來自本 heap 且尚未釋放，之後不再使用。
+    #[inline(never)]
+    unsafe extern "C" fn release_direct(block: *mut u8) {
+        // SAFETY: 由呼叫端保證。
         unsafe { Heap::lock().give(block) }
     }
 
-    // `inline(never)`：LTO 會把快取路徑展開到每個配置點，執行檔明顯變大。
+    /// 失敗回 null 且 `block` 仍有效；成功時改用回傳的區塊。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`release`]，但失敗時 `block` 仍歸呼叫端。
+    #[inline(never)]
+    unsafe extern "C" fn reallocate(block: *mut u8, size: usize, new_size: usize) -> *mut u8 {
+        match (class_of(size), class_of(new_size)) {
+            (Some(old), Some(new)) if old == new => return block,
+            // SAFETY: 兩邊都不是小區塊，`block` 直接來自 heap、只要求自然對齊，由呼叫端保證仍有效。
+            (None, None) => return unsafe { Heap::lock().resize(block, new_size) },
+            _ => {}
+        }
+        // 跨級，或大小區塊互換：另外配置再搬。
+        let moved = allocate(new_size);
+        if !moved.is_null() {
+            // SAFETY: 新舊區塊不重疊，複製長度不超過任一方；搬完後舊區塊不再使用。
+            unsafe {
+                ptr::copy_nonoverlapping(block, moved, size.min(new_size));
+                release(block, size);
+            }
+        }
+        moved
+    }
+
+    /// 失敗回 null 且 `block` 仍有效；成功時改用回傳的區塊。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`release_direct`]，但失敗時 `block` 仍歸呼叫端；`size` 是 `block` 目前的大小，`align` 是配置時的對齊。
+    #[inline(never)]
+    unsafe extern "C" fn reallocate_aligned(block: *mut u8, size: usize, align: usize, new_size: usize) -> *mut u8 {
+        // `c_realloc` 只保證自然對齊，所以一律另外配置再搬。
+        let moved = allocate_direct(new_size, align);
+        if !moved.is_null() {
+            // SAFETY: 新舊區塊不重疊，複製長度不超過任一方；搬完後舊區塊不再使用。
+            unsafe {
+                ptr::copy_nonoverlapping(block, moved, size.min(new_size));
+                release_direct(block);
+            }
+        }
+        moved
+    }
+
+    // 四個入口內聯，實際工作在上面不內聯的函式：呼叫點的對齊幾乎都是編譯期常數，內聯後只剩一次直接呼叫，
+    // 不必傳 `self` 與對齊；快取路徑若也展開到每個配置點，執行檔會明顯變大。工作函式宣告為 `extern "C"`：
+    // `GlobalAlloc` 不允許 unwind，這個 ABI 讓萬一發生的 panic 直接中止，呼叫點也就不必產生清理碼。
     //
     // SAFETY: 回傳的區塊不是 null 就至少有請求的大小與對齊（小區塊取整級、自然對齊 16；其餘由 `c_memalign` 保證），
-    // 在釋放前不會再交給別人：快取只由本執行緒存取，heap 由鎖序列化。四個入口都不會 unwind。
+    // 在釋放前不會再交給別人：快取只由本執行緒存取，heap 由鎖序列化。同一區塊的 `layout.align()` 不變，所以配置、
+    // 重新配置與釋放必定走同一組函式。四個入口都不會 unwind。
     unsafe impl GlobalAlloc for ProcessHeap {
-        #[inline(never)]
+        #[inline]
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            allocate(layout.size(), layout.align())
+            match layout.align() {
+                ..=GRANULE => allocate(layout.size()),
+                align => allocate_direct(layout.size(), align),
+            }
         }
 
-        #[inline(never)]
+        #[inline]
         unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-            // SAFETY: 由 `GlobalAlloc::dealloc` 的呼叫端保證。
-            unsafe { release(block, layout.size(), layout.align()) }
+            // SAFETY: 由 `GlobalAlloc::dealloc` 的呼叫端保證區塊有效且 `layout` 與配置時相同。
+            unsafe {
+                match layout.align() {
+                    ..=GRANULE => release(block, layout.size()),
+                    _ => release_direct(block),
+                }
+            }
         }
 
-        #[inline(never)]
+        #[inline]
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let block = allocate(layout.size(), layout.align());
+            // SAFETY: 前提與 `alloc` 相同，由呼叫端保證。
+            let block = unsafe { self.alloc(layout) };
             if !block.is_null() {
                 // 在鎖外清零。SAFETY: 區塊至少有 `layout.size()` 位元組，剛配置、沒有其他使用者。
                 unsafe { block.write_bytes(0, layout.size()) };
@@ -326,25 +402,15 @@ mod linux {
             block
         }
 
-        #[inline(never)]
+        #[inline]
         unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let (size, align) = (layout.size(), layout.align());
-            match (class_of(size, align), class_of(new_size, align)) {
-                (Some(old), Some(new)) if old == new => return block,
-                // SAFETY: 兩邊都不是小區塊，`block` 直接來自 heap；對齊不超過自然對齊，由 `GlobalAlloc::realloc` 的呼叫端保證仍有效。
-                (None, None) if align <= GRANULE => return unsafe { Heap::lock().resize(block, new_size) },
-                _ => {}
-            }
-            // 跨級、大小區塊互換，或對齊超過自然對齊：另外配置再搬。
-            let moved = allocate(new_size, align);
-            if !moved.is_null() {
-                // SAFETY: 新舊區塊不重疊，複製長度不超過任一方；搬完後舊區塊不再使用。
-                unsafe {
-                    ptr::copy_nonoverlapping(block, moved, size.min(new_size));
-                    release(block, size, align);
+            // SAFETY: 由 `GlobalAlloc::realloc` 的呼叫端保證區塊有效且 `layout` 與配置時相同。
+            unsafe {
+                match layout.align() {
+                    ..=GRANULE => reallocate(block, layout.size(), new_size),
+                    align => reallocate_aligned(block, layout.size(), align, new_size),
                 }
             }
-            moved
         }
     }
 
@@ -534,21 +600,19 @@ mod linux {
 
         #[test]
         fn class_table_covers_boundaries() {
-            for (size, align, expected) in [
-                (0, 1, Some(0)),
-                (1, 1, Some(0)),
-                (16, 16, Some(0)),
-                (17, 8, Some(1)),
-                (32, 16, Some(1)),
-                (240, 1, Some(14)),
-                (241, 1, Some(15)),
-                (256, 16, Some(15)),
-                (257, 1, None),
-                (1, 32, None),
-                (256, 32, None),
-                (usize::MAX, 1, None),
+            for (size, expected) in [
+                (0, Some(0)),
+                (1, Some(0)),
+                (16, Some(0)),
+                (17, Some(1)),
+                (32, Some(1)),
+                (240, Some(14)),
+                (241, Some(15)),
+                (256, Some(15)),
+                (257, None),
+                (usize::MAX, None),
             ] {
-                assert_eq!(class_of(size, align), expected, "大小 {size}、對齊 {align}");
+                assert_eq!(class_of(size), expected, "大小 {size}");
                 if let Some(class) = expected {
                     assert!(class < CLASSES && size <= class_size(class));
                 }
@@ -564,7 +628,9 @@ mod linux {
                     for size in (0..=300).step_by(times(1, 23)).chain([1023, 4096, 70_000]) {
                         let first = Block::new(size, align, 0x5a);
                         let second = Block::new(size, align, 0xa5);
+                        let before = cached();
                         first.free();
+                        assert!(align <= GRANULE || cached() == before, "對齊 {align} 的區塊不得進快取");
                         // 剛寫過圖樣的區塊會被重用；清零配置必須真的清掉。
                         let layout = Layout::from_size_align(size, align).unwrap();
                         // SAFETY: 同 `Block::new`。
@@ -790,7 +856,7 @@ mod linux {
                     let block = Block::new(100 + successes * 16, 8, 8);
                     probe::fail_after(None);
                     let gained = cached_within_budget() - before;
-                    assert_eq!(gained, (successes - 1) * class_size(class_of(100 + successes * 16, 8).unwrap()));
+                    assert_eq!(gained, (successes - 1) * class_size(class_of(100 + successes * 16).unwrap()));
                     block.free();
                 }
             });
