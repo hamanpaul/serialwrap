@@ -30,7 +30,7 @@ def _cargo():
 
 
 def _tree_command(*packages: str) -> list[str]:
-    command = ["cargo", "tree", "--locked", "--offline", "--edges", "features", "--invert", "regex-automata", "--prefix", "none"]
+    command = ["cargo", "tree", "--locked", "--edges", "features", "--invert", "regex-automata", "--prefix", "none"]
     for package in packages:
         command += ["-p", package]
     return command
