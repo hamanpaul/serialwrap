@@ -692,14 +692,19 @@ daemon 的啟停、endpoint、取鎖、session 狀態轉移、閘門與裝置變
 INFO 記錄啟停（`daemon_start`／`daemon_lock`／`daemon_listening`／`daemon_stopping`／`daemon_stop`）、
 `session_state`（含觸發事件與 last_error 代碼）、`session_gate`（quiet、boot_evidence、reconfirm、bootloader 進出）
 與 `device_added`／`device_removed`／`device_changed`；DEBUG 另記每個 RPC 的 method、耗時、結果與 error_code、
-連線開關與 reprobe 排程。記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值。
+連線開關與 reprobe 排程。記錄不含帳密、命令內容、completion_regex、UART 資料、設定檔內容與環境變數值；
+後端環境變數、endpoint 與 YAML 錯誤在 stderr 照舊帶原值，記錄檔只留變數或來源名稱、錯誤類別與行列位置。
+
+寫檔由獨立執行緒處理：RPC、RX 與 session 事件只把記錄放進有界佇列（1 MiB，其中 256 KiB 保留給 WARNING 以上），
+不等磁碟；磁碟停住而佇列滿時捨棄新記錄。daemon 停止時最多等 2 秒讓記錄寫完。
+quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `action=exit`（最遲約 1 秒）。
 
 **排查**
 
 - 背景 daemon 沒有輸出：看 `<STATE_DIR>/serialwrapd.log`；要看 session 狀態轉移，以 `SERIALWRAP_LOG_LEVEL=INFO` 重新啟動（on-demand 用 `serialwrap -v daemon start`）。
-- stderr 出現一次 `serialwrapd: 無法寫入記錄檔 …`：記錄檔或 state 目錄不可寫（唯讀、磁碟滿、路徑是目錄）。服務不受影響、記錄仍寫 stderr，修好後約 5 秒內自動恢復寫檔。
+- stderr 出現一次 `serialwrapd: 無法寫入記錄檔 …`：記錄檔或 state 目錄不可寫（唯讀、磁碟滿、路徑是目錄），或寫檔跟不上而捨棄部分記錄。服務不受影響、記錄仍寫 stderr，修好後約 5 秒內自動恢復寫檔。
 - CLI 連不到 daemon：`serialwrap -v ...` 在錯誤行之後多印一行 `serialwrap: 連線失敗 endpoint=... transport=... source=... errno=...`，顯示實際連線的 endpoint（家目錄以 `~` 表示，TCP 為 `host:port`）、來源與 errno。
-- 記錄檔安裝前的錯誤（參數錯誤、allowlist 拒絕、執行期目錄建立失敗）與 Rust runtime 的 abort 訊息只在 stderr；on-demand 背景啟動時改以 `serialwrap daemon start --foreground` 重現。
+- 參數錯誤、allowlist 拒絕、STATE_DIR 無法建立，以及 Rust runtime 的 abort 訊息只在 stderr；on-demand 背景啟動時改以 `serialwrap daemon start --foreground` 重現。其他執行期目錄建立失敗會記在記錄檔（標示是哪一個目錄）。
 
 ## 10.5 檔案傳輸（file.push / file.pull）
 

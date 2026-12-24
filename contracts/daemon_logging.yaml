@@ -420,18 +420,21 @@ rust_records:
     max_bytes: 4194304
     rotation: "寫入後將超過上限時改名為 serialwrapd.log.1（覆蓋舊的 .1，只保留一代）；取得實例鎖之前不輪替"
     record_max_bytes: 8192
-    failure: "開檔、收緊權限、輪替或寫入失敗不影響服務與呼叫端；stderr 只提示一次（serialwrapd: 無法寫入記錄檔 <path>：<原因>…），5 秒後再試"
-    concurrency: "每筆記錄一次寫入、互斥保護，多執行緒同時寫不交錯"
-    installed_after: "執行期目錄建立之後（ensure_runtime_dirs）；之前的參數、allowlist 與目錄錯誤只寫 stderr"
-  legacy_lines: "既有 stderr 訊息（上方 messages 的 Rust 對應、traceback、panic 等）stderr 逐位元組不變；記錄檔另存一份（WARNING 或 ERROR）；panic 與 device watcher tick 例外的訊息本文不寫入記錄檔，只留執行緒、位置或事件名稱"
+    failure: "開檔、收緊權限、輪替、寫入失敗或佇列已滿不影響服務與呼叫端；合計 stderr 只提示一次（serialwrapd: 無法寫入記錄檔 <path>：<原因>…）。I/O 失敗後 5 秒內的記錄捨棄，之後再試；佇列滿時只捨棄放不下的記錄"
+    concurrency: "呼叫端只格式化並放進有界佇列，不等磁碟；開檔、輪替與寫入由單一寫檔執行緒依序處理，每筆一次寫入，多執行緒不交錯。執行緒在第一筆記錄時建立"
+    queue_max_bytes: 1048576
+    queue_low_level_max_bytes: 786432   # INFO／DEBUG 可用的額度，其餘保留給 WARNING 以上
+    flush: "啟動失敗的 ERROR 先等寫檔完成（上限 1 秒）再寫 stderr；釋放實例鎖前先停止輪替並等待（上限 2 秒），行程結束前再等一次（上限 2 秒）"
+    installed_after: "執行期目錄建立之後（ensure_runtime_dirs；目錄建立失敗時，STATE_DIR 可用即安裝並記下失敗的目錄角色與原因）。更早的 SERIALWRAP_SERIAL_BACKEND／SERIALWRAP_CONSOLE_BACKEND 警告先保留、安裝後補寫；參數與 allowlist 錯誤只寫 stderr（allowlist 拒絕須零副作用）"
+  legacy_lines: "既有 stderr 訊息（上方 messages 的 Rust 對應、traceback、panic 等）stderr 逐位元組不變；記錄檔另存一份（WARNING 或 ERROR）；下列訊息的記錄檔版本不轉述本文——panic 與 device watcher tick 例外只留執行緒、位置或事件名稱；後端環境變數（SERIAL／CONSOLE／DEVICE／LOCK／RPC_BACKEND）錯誤只留變數名稱與類別；endpoint 錯誤只留來源名稱；profile 與 config.yaml 的 YAML 錯誤只留類別與行列位置"
   destinations:
     - launch: "systemd-user／systemd-system unit"
       stderr: "journal（unit 未覆寫 StandardError）；記錄檔照寫"
     - launch: "serialwrap daemon start（on-demand 背景啟動；POSIX setsid＋/dev/null，Windows DETACHED_PROCESS＋NUL）"
-      stderr: "丟棄；WARNING 以上（與已啟用的 INFO／DEBUG）由記錄檔保留。記錄檔安裝前的錯誤與 Rust runtime 的 abort 訊息仍只在 stderr"
+      stderr: "丟棄；WARNING 以上（與已啟用的 INFO／DEBUG）由記錄檔保留。參數與 allowlist 錯誤、STATE_DIR 無法建立，以及 Rust runtime 的 abort 訊息仍只在 stderr"
     - launch: "serialwrap daemon start --foreground／直接執行 serialwrapd"
       stderr: "繼承啟動者終端；記錄檔照寫"
-  redaction: "不記錄帳密、命令內容（cmd）、completion_regex 等命令參數、UART 資料（含錯誤訊息轉述）與環境變數值；允許 COM、by-id、裝置路徑、session id、cmd_id、method 名稱與錯誤碼"
+  redaction: "不記錄帳密、命令內容（cmd）、completion_regex 等命令參數、UART 資料（含錯誤訊息轉述）、設定檔內容與環境變數值；允許 COM、by-id、裝置路徑、session id、cmd_id、method 名稱、錯誤碼，以及 L4 要求的執行期路徑（state／run／wal 目錄、實例鎖、endpoint）"
   records:
     - id: log_level_invalid
       level: WARNING
@@ -458,6 +461,7 @@ rust_records:
       level: INFO
       fields: [com, gate, action, event]
       gates: [quiet, boot_evidence, reconfirm, bootloader]
+      expiry: "quiet 與 boot_evidence 只隨時間到期時，由到期後第一個事件（最遲為 1 秒的 Tick）記錄 exit，event 為該事件名稱"
     - id: device_added
       level: INFO
       fields: [by_id, path]
