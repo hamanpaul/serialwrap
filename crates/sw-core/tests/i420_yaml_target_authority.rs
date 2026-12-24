@@ -2432,7 +2432,8 @@ fn com1_failed_to_reattach(m: &ManagerRig) -> sw_pal::fakes::serial::FakeDevice 
     dev
 }
 
-/// H9 的共同斷言：COM0 照宣告值 READY、只由它再開一次；COM1 留在 DETACHED、`last_error` 不變；沒有 H5 的 WARNING。
+/// H9 的共同斷言：COM0 照宣告值 READY、只由它再開一次；COM1 留在 DETACHED，板子改歸 COM0 後對 COM1 是裝置離開，依 O4 寫
+/// `DEVICE_REMOVED`（0.5.3 收斂，編排者核准改寫此預期）；沒有 H5 的 WARNING。
 fn assert_h9_returned(m: &ManagerRig, attempts: usize, com1_error: &str, what: &str) {
     wait_until(&format!("{what}：COM0 照宣告值 READY"), || {
         let s = m.session("COM0");
@@ -2459,7 +2460,7 @@ fn i420_h9_board_not_held_by_dynamic_session_returns_to_declared_com() {
     assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
     assert_eq!(m.serial.open_attempts(REAL_A), attempts, "名稱集合不變時不自動重試");
     m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
-    assert_h9_returned(&m, attempts, "ATTACH_FAILED:OSError", "開埠失敗");
+    assert_h9_returned(&m, attempts, "DEVICE_REMOVED", "開埠失敗");
 }
 
 /// H9：COM1 開埠成功、登入寫入失敗而關閉 bridge（DETACHED）→ 同樣沒有持有者，宣告名稱出現即回 COM0。
@@ -2473,10 +2474,10 @@ fn i420_h9_board_released_by_failed_login_returns_to_declared_com() {
     wait_until("COM1 登入失敗並關閉 bridge", || {
         dev.close_count() > closes && m.state_of("COM1").as_deref() == Some("DETACHED")
     });
-    let error = s_of(&m.session("COM1"), "last_error").expect("登入失敗要有 last_error");
+    s_of(&m.session("COM1"), "last_error").expect("登入失敗要有 last_error");
     let attempts = m.serial.open_attempts(REAL_A);
     m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
-    assert_h9_returned(&m, attempts, &error, "登入失敗");
+    assert_h9_returned(&m, attempts, "DEVICE_REMOVED", "登入失敗");
 }
 
 /// H9 × H5：COM1 自動重接的開埠仍在途時宣告名稱出現 → 不搶、也還不記 H5；等開埠結算，成功照 H5，失敗照 H9。別名那次
@@ -2505,7 +2506,7 @@ fn i420_h9_alias_during_open_is_decided_after_the_open_settles() {
         if fails {
             m.wait_state("COM1", "DETACHED");
             unchanged_scan(&m);
-            assert_h9_returned(&m, attempts + 1, "ATTACH_FAILED:OSError", what);
+            assert_h9_returned(&m, attempts + 1, "DEVICE_REMOVED", what);
         } else {
             m.wait_state("COM1", "READY");
             let counts = (dev.open_count(), dev.close_count());

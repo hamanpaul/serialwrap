@@ -1207,7 +1207,15 @@ impl Drop for Pause {
 
 /// 已掛上過一次、裝置已拔除的 fallback session：下一次插回走 W6 再偵測。
 fn detached_fallback() -> ManagerRig {
-    let m = ManagerRig::templates_only();
+    // 模板的登入等待縮短（非 threaded 假時鐘的等待每 10 ms 虛擬時間耗 5 ms 實際時間；收斂邏輯不依賴等待長度）。
+    let yaml = manager_yaml(&[])
+        .replace("timeout_s: 2.0", "timeout_s: 0.2")
+        .replace(
+            "    ready_probe: ''\n",
+            "    ready_probe: ''\n    timeout_s: 0.2\n",
+        );
+    assert!(!yaml.contains("timeout_s: 2.0"), "模板改為短等待：{yaml}");
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
     m.add_device_at(RIG_BY_ID, RIG_OLD);
     m.mgr.update_devices(&m.snapshot());
     assert_eq!(m.wait_profile_source("COM0"), "fallback");
@@ -1735,6 +1743,295 @@ fn v053_single_handle_replug_yields_to_stop() {
 }
 
 // ---------------------------------------------------------------------------
+// 上一輪審查的四個缺陷（V053-decd40e-1～4）各一支具名回歸；兩支窮舉同樣找得到，這裡固定成最短的事件順序。
+// ---------------------------------------------------------------------------
+
+/// V053-decd40e-1：`DETACHED` 上的 `device.attach` 開埠在途時收到 clear／shutdown。停止流程接手在途開埠時，等待中的 attach
+/// 一律回 SESSION_RECOVERING（同 `state_committed` 的 AttachCommit 與 Python `attach_device`），不殘留在途標記；clear
+/// 結算後依 O3 以在線路徑重開一次，shutdown 不得讓 attach 只拿到「actor 已結束」。
+#[test]
+fn v053_decd40e_1_attach_rpc_answered_when_stop_takes_over_open() {
+    let mut table = Table::new("decd40e-1");
+    for outcome in [Outcome::Opened, Outcome::Cancelled] {
+        for clear_first in [true, false] {
+            let order = if clear_first {
+                "clear→拔→插"
+            } else {
+                "拔→插→clear"
+            };
+            table.cell(format!("AttachRpc × {order} × {outcome:?}"), || {
+                let mut w = World::new(Source::AttachRpc);
+                let path = w.path.clone();
+                let clear = if clear_first {
+                    let rx = w.rpc(SessionRequest::Clear);
+                    w.unplug();
+                    w.plug(&path);
+                    rx
+                } else {
+                    w.unplug();
+                    w.plug(&path);
+                    w.rpc(SessionRequest::Clear)
+                };
+                w.settle(outcome);
+                let reply = w.take_reply(order).expect("attach 的回覆");
+                assert_eq!(
+                    error_code(&reply),
+                    "SESSION_RECOVERING",
+                    "{order}：{reply:?}"
+                );
+                assert!(clear.try_recv().is_ok(), "{order}：clear 必須回覆");
+                w.assert_reopened_once(order, &path);
+            });
+        }
+        for replug in [false, true] {
+            let what = format!("AttachRpc × 拔（插回={replug}）→shutdown × {outcome:?}");
+            table.cell(what.clone(), || {
+                let mut w = World::new(Source::AttachRpc);
+                let path = w.path.clone();
+                w.unplug();
+                if replug {
+                    w.plug(&path);
+                }
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                w.feed(ControlEvent::Shutdown { reply: tx });
+                w.settle(outcome);
+                let reply = w
+                    .take_reply(&what)
+                    .expect("attach 收到結構化錯誤，不是 actor 結束");
+                assert_eq!(error_code(&reply), "SESSION_RECOVERING", "{reply:?}");
+                assert!(rx.try_recv().is_ok(), "shutdown 必須回覆");
+                assert_eq!(w.opened, Vec::<String>::new(), "shutdown 後不得另開");
+                assert_eq!(w.live, 0, "shutdown 後沒有殘留 handle");
+            });
+        }
+    }
+    table.finish();
+}
+
+/// 以既有 fallback session 組一個不暫停任何開埠的 `RigWorld`（具名回歸自行安裝暫停點）。
+fn fallback_world() -> RigWorld {
+    let m = detached_fallback();
+    let base = m.events().len();
+    RigWorld {
+        source: RigSource::External,
+        pause: Pause {
+            serial: m.serial.clone(),
+            gate: None,
+            resume: None,
+        },
+        m,
+        by_id: RIG_BY_ID.into(),
+        path: RIG_OLD.into(),
+        base,
+        attach: None,
+    }
+}
+
+/// V053-decd40e-2：fallback session 的開埠在途時拔除，成功的開埠依 O2 立即關閉（舊 handle 排空中），插回的再偵測被拒絕、
+/// 記下欠重開；回條到達前收到 clear（或 `recover --force`）。clear 的重新 attach 同樣因排空中被拒絕，這時 session 已是
+/// `ATTACHING`（`reattach_pending`），仍要記下欠重開，回條到達後接回（Q1、Q5），不得停在 0 handle 的 ATTACHING。
+#[test]
+fn v053_decd40e_2_clear_during_retired_drain_reattaches_after_close() {
+    let mut table = Table::new("decd40e-2");
+    for (name, request) in [
+        ("clear", SessionRequest::Clear),
+        (
+            "recover --force",
+            SessionRequest::Recover {
+                timeout_s: 1.0,
+                force: true,
+            },
+        ),
+    ] {
+        table.cell(name.into(), || {
+            let w = fallback_world();
+            let mgr = w.m.mgr.clone();
+            let sid = mgr.resolve("COM0").expect("COM0");
+            let device = w.m.device(RIG_OLD);
+            let online = w.m.snapshot();
+            // 正式開埠停在取得 handle 之後。
+            let (opening, opened, resume_open) = gate();
+            mgr.set_open_job_post_commit_hook_for_test(&sid, opening);
+            mgr.update_devices(&online);
+            opened.recv_timeout(RPC).expect("開埠停在取得 handle 之後");
+            wait_until("再偵測作業收尾", || {
+                !mgr.has_inflight_attach_for_test(RIG_BY_ID)
+            });
+            // 拔除：成功交回的 handle 依 O2 立即關閉，停在關閉中（排空回條未到）。
+            mgr.update_devices(&[]);
+            let _release_close = ReleaseClose(device.clone());
+            device.pause_next_close();
+            resume_open.send(()).expect("放行開埠");
+            assert!(device.wait_paused(RPC), "舊 handle 停在關閉中");
+            w.m.wait_state("COM0", "DETACHED");
+            assert_eq!(
+                mgr.retired_drains_for_test(&sid).len(),
+                1,
+                "前置：舊 handle 在排空"
+            );
+            // 插回：再偵測被拒絕（排空中），作業收尾。
+            mgr.update_devices(&online);
+            wait_until("插回的再偵測作業收尾", || {
+                !mgr.has_inflight_attach_for_test(RIG_BY_ID)
+            });
+            w.barrier();
+            // 回條到達前收到 clear：它要求的重新 attach 由 executor 在屏障前起好作業，作業同樣被拒絕後收尾。
+            let mgr_rpc = mgr.clone();
+            let sid_rpc = sid.clone();
+            let rpc = std::thread::spawn(move || mgr_rpc.route(&sid_rpc, request, RPC));
+            wait_until("clear 已由 actor 受理", || w.state() == "ATTACHING");
+            w.barrier();
+            wait_until("clear 的再偵測作業收尾", || {
+                !mgr.has_inflight_attach_for_test(RIG_BY_ID)
+            });
+            w.barrier();
+            assert_eq!(
+                mgr.retired_drains_for_test(&sid).len(),
+                1,
+                "{name}：舊 handle 仍在排空"
+            );
+            device.release_pause();
+            w.wait_final(name, "ATTACHED", "None", 1);
+            let reply = rpc.join().expect("RPC 執行緒").expect("RPC 回覆");
+            assert_eq!(
+                reply.get("ok"),
+                Some(&PyValue::Bool(true)),
+                "{name}：{reply:?}"
+            );
+        });
+    }
+    table.finish();
+}
+
+/// V053-decd40e-3：fallback session 的 W6 再偵測停在開啟舊路徑時裝置改指，舊節點的開啟接著回 NotFound（改指使舊節點消失的
+/// 正常結果）。已被改指取消的作業不得再補送 `DeviceAttached`：收斂在 DETACHED＋DEVICE_REBOUND_REQUIRED、不開新路徑
+/// （issue 384／BC-40 第 4 點，Q6）。拔除後插回新路徑時則由作業收尾統一接回，新路徑恰好開一次（Q5）。
+#[test]
+fn v053_decd40e_3_cancelled_external_attach_does_not_reannounce() {
+    let mut table = Table::new("decd40e-3");
+    for replug in [false, true] {
+        let label = if replug {
+            "拔→插回新路徑"
+        } else {
+            "改指"
+        };
+        table.cell(label.into(), || {
+            let mut w = RigWorld::new(RigSource::External, Window::Opening);
+            if replug {
+                w.m.mgr.update_devices(&[]);
+                w.replug_new();
+            } else {
+                w.m.retarget_by_id_no_wait(&w.by_id, RIG_NEW);
+            }
+            w.barrier();
+            assert_eq!(
+                w.m.serial.open_attempts(RIG_NEW),
+                0,
+                "{label}：結算前不得開新路徑"
+            );
+            w.m.serial.fail_next_open(
+                RIG_OLD,
+                OpenError::NotFound(PalError::plain(PalErrorKind::NotFound, "No such device")),
+            );
+            w.pause.resume();
+            if replug {
+                w.wait_final(label, "ATTACHED", "None", 1);
+                assert_eq!(
+                    w.m.serial.open_attempts(RIG_NEW),
+                    1,
+                    "{label}：新路徑恰好開一次：{:?}",
+                    w.m.events()
+                );
+            } else {
+                w.wait_final(label, "DETACHED", "DEVICE_REBOUND_REQUIRED", 0);
+                assert_eq!(
+                    w.m.serial.open_attempts(RIG_NEW),
+                    0,
+                    "{label}：改指不自動開新路徑：{:?}",
+                    w.m.events()
+                );
+            }
+        });
+    }
+    table.finish();
+}
+
+/// V053-decd40e-4：W6 再偵測被受理、停在開啟舊路徑時裝置改指，作業被取消並結算帳本，停在移出在途表之前；這時操作者 clear。
+/// clear 的重新 attach 撞上這個收尾中的作業，記在它上面；之前受理過的外部 attach 不得吞掉這個要求，作業收尾後以目前的
+/// 路徑接回一次（Q5；clear 是新的使用者操作，Q6 的保護解除）。
+#[test]
+fn v053_decd40e_4_clear_during_cancelled_external_finish_reattaches() {
+    let mut w = RigWorld::new(RigSource::External, Window::Opening);
+    let mgr = w.m.mgr.clone();
+    let sid = mgr.resolve("COM0").expect("COM0");
+    w.m.retarget_by_id_no_wait(&w.by_id, RIG_NEW);
+    w.barrier();
+    assert!(
+        mgr.has_inflight_attach_for_test(RIG_BY_ID),
+        "前置：作業在途"
+    );
+    let (hook, entered, resume) = gate();
+    mgr.set_finish_attach_op_pre_lock_hook_for_test(RIG_BY_ID, hook);
+    w.pause.resume();
+    entered
+        .recv_timeout(RPC)
+        .expect("被取消的作業走到收尾、尚未移出在途表");
+    wait_until("改指後收斂", || {
+        w.state() == "DETACHED" && w.last_error() == "DEVICE_REBOUND_REQUIRED"
+    });
+    assert_eq!(
+        w.m.serial.open_attempts(RIG_NEW),
+        0,
+        "前置：改指不自動開新路徑"
+    );
+    let reply = mgr.route(&sid, SessionRequest::Clear, RPC).expect("clear");
+    assert_eq!(reply.get("ok"), Some(&PyValue::Bool(true)), "{reply:?}");
+    // 屏障：clear 與它要求的重新 attach（executor 執行的效果）都已處理。
+    w.barrier();
+    resume.send(()).expect("放行收尾");
+    // clear 後的重新 attach 以既有 profile 探測 prompt；新路徑的假裝置沒有 prompt 回應，接上後停在 ATTACHED＋PROMPT_UNAVAILABLE。
+    w.wait_final("clear 後接回", "ATTACHED", "PROMPT_UNAVAILABLE", 1);
+    assert_eq!(
+        w.m.serial.open_attempts(RIG_NEW),
+        1,
+        "clear 後以目前路徑接回一次：{:?}",
+        w.m.events()
+    );
+}
+
+/// manager 窮舉加深一層（停住期間 3 個事件）才找到的順序：W6 再偵測停在開啟舊路徑時拔除又插回、接著改指，作業已被取消、
+/// 帳本紀錄還在結算；這時操作者 clear。clear 的再解析撞上還在結算的紀錄（`is_open_blocked`），要和在途去重一樣記在作業上，
+/// 作業收尾後以目前路徑接回一次（Q1、Q5），不得停在 0 handle 的 ATTACHING。
+#[test]
+fn v053_clear_while_cancelled_external_record_settles_reattaches() {
+    let mut w = RigWorld::new(RigSource::External, Window::Opening);
+    let mgr = w.m.mgr.clone();
+    let sid = mgr.resolve("COM0").expect("COM0");
+    let online = w.m.snapshot();
+    mgr.update_devices(&[]);
+    mgr.update_devices(&online);
+    w.m.retarget_by_id_no_wait(&w.by_id, RIG_NEW);
+    w.barrier();
+    assert!(
+        mgr.has_inflight_attach_for_test(RIG_BY_ID),
+        "前置：被取消的作業仍停在開啟"
+    );
+    let reply = mgr.route(&sid, SessionRequest::Clear, RPC).expect("clear");
+    assert_eq!(reply.get("ok"), Some(&PyValue::Bool(true)), "{reply:?}");
+    // 屏障：clear 與它要求的再解析（executor 執行的效果）都已處理。
+    w.barrier();
+    w.pause.resume();
+    // 同 decd40e-4：clear 後的重新 attach 探測 prompt，新路徑的假裝置沒有 prompt 回應。
+    w.wait_final("clear 後接回", "ATTACHED", "PROMPT_UNAVAILABLE", 1);
+    assert_eq!(
+        w.m.serial.open_attempts(RIG_NEW),
+        1,
+        "clear 後以目前路徑接回一次：{:?}",
+        w.m.events()
+    );
+}
+
+// ---------------------------------------------------------------------------
 // manager 層有界窮舉（docs/session-convergence.md 第 7.2 節；rulings v053「收斂規則」Q1～Q7）
 // ---------------------------------------------------------------------------
 
@@ -1778,8 +2075,16 @@ struct MCell {
     post: Option<MEv>,
 }
 
-/// 窮舉的格子：停住期間 1～2 個事件（新路徑最多出現一次、release 只能在最後）；`Opening` 另枚舉 NotFound；worker 作業
-/// （W6 外部 attach、熱插）另枚舉「作業收尾停住時送 clear」。
+/// 停住期間的事件數上限（預設 2）；`SW_V053_MGR_DEPTH` 可覆寫，用於確認「再加一層不再出現新的違反類別」。
+fn mgr_depth() -> usize {
+    std::env::var("SW_V053_MGR_DEPTH")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(2)
+}
+
+/// 窮舉的格子：停住期間 1～[`mgr_depth`] 個事件；`Opening` 另枚舉 NotFound；W6 外部 attach 另枚舉「作業收尾停住時送
+/// clear」。
 fn manager_cells() -> Vec<MCell> {
     let bases = [
         (RigSource::Hotplug, Window::Opening),
@@ -1794,16 +2099,31 @@ fn manager_cells() -> Vec<MCell> {
         (RigSource::External, Window::Opening),
         (RigSource::External, Window::PreTake),
     ];
-    let mut pres: Vec<Vec<MEv>> = MEVENTS.iter().map(|ev| vec![*ev]).collect();
-    for a in MEVENTS {
-        for b in MEVENTS {
-            let new_twice = matches!(a, MEv::ReplugNew | MEv::Retarget)
-                && matches!(b, MEv::ReplugNew | MEv::Retarget);
-            if a == b || a == MEv::Release || new_twice {
+    // 依長度逐層產生：相鄰事件不重複、release 只能在最後、新路徑（插回新路徑或改指）最多出現一次。
+    let mut pres: Vec<Vec<MEv>> = Vec::new();
+    let mut layer: Vec<Vec<MEv>> = vec![Vec::new()];
+    for _ in 0..mgr_depth() {
+        let mut next = Vec::new();
+        for seq in &layer {
+            if seq.last() == Some(&MEv::Release) {
                 continue;
             }
-            pres.push(vec![a, b]);
+            let has_new = seq
+                .iter()
+                .any(|ev| matches!(ev, MEv::ReplugNew | MEv::Retarget));
+            for ev in MEVENTS {
+                if seq.last() == Some(&ev)
+                    || has_new && matches!(ev, MEv::ReplugNew | MEv::Retarget)
+                {
+                    continue;
+                }
+                let mut longer = seq.clone();
+                longer.push(ev);
+                next.push(longer);
+            }
         }
+        pres.extend(next.iter().cloned());
+        layer = next;
     }
     let mut cells = Vec::new();
     for (source, window) in bases {
@@ -1812,7 +2132,7 @@ fn manager_cells() -> Vec<MCell> {
         } else {
             &[MOpen::Ok]
         };
-        let posts: &[Option<MEv>] = if matches!(source, RigSource::External | RigSource::Hotplug) {
+        let posts: &[Option<MEv>] = if source == RigSource::External {
             &[None, Some(MEv::Clear)]
         } else {
             &[None]
@@ -1843,6 +2163,9 @@ struct MBook {
     guard: bool,
     released: bool,
     rpcs: Vec<(&'static str, AttachThread)>,
+    /// 最後一段連續的 clear（RPC 序號、受理時的 Q5 義務），以及這段 clear 之前的（義務、保護）。
+    clears: Vec<(usize, bool)>,
+    before_clears: (bool, bool),
 }
 
 impl RigWorld {
@@ -1853,6 +2176,10 @@ impl RigWorld {
     }
 
     fn apply(&self, ev: MEv, book: &mut MBook) {
+        if ev != MEv::Clear {
+            // 之後的裝置事件或 release 重設義務與保護，之前的 clear 不再影響判定。
+            book.clears.clear();
+        }
         match ev {
             MEv::Unplug => {
                 self.m.mgr.update_devices(&[]);
@@ -1903,14 +2230,31 @@ impl RigWorld {
                     .pause_after_next_request_send_for_test("COM0")
                     .expect("COM0");
                 resume_query.send(()).expect("放行 GetState");
-                // 已 RELEASED 等早退分支不會送出 Clear。
-                if sent.recv_timeout(Duration::from_millis(500)).is_ok() {
-                    resume_sent.send(()).expect("放行 Clear");
-                } else {
-                    drop(resume_sent);
+                // 已 RELEASED 等早退分支不會送出 Clear：等到 Clear 入列或 clear 已結束（兩者必有其一），不以期限判定。
+                let deadline = std::time::Instant::now() + EXPLORE_RPC;
+                loop {
+                    if sent.try_recv().is_ok() {
+                        resume_sent.send(()).expect("放行 Clear");
+                        break;
+                    }
+                    if book.rpcs.last().is_some_and(|(_, rpc)| rpc.is_finished())
+                        || std::time::Instant::now() >= deadline
+                    {
+                        drop(resume_sent);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
                 }
                 self.barrier_soft();
                 if !book.released {
+                    // 被拒絕的 clear（例如改指的停止待決時回 SESSION_RECOVERING，Python `clear_session` 遇待決 drain 同樣
+                    // 拒絕）不是已生效的使用者操作：先照受理記下，回覆取回後再依結果還原（與 actor 層窮舉相同的判定；回覆
+                    // 何時到達不影響結果）。
+                    if book.clears.is_empty() {
+                        book.before_clears = (book.owe, book.guard);
+                    }
+                    book.clears
+                        .push((book.rpcs.len() - 1, book.online.is_some()));
                     book.owe = book.online.is_some();
                     book.guard = false;
                 }
@@ -1944,7 +2288,10 @@ impl RigWorld {
     /// 靜止：沒有 attach 作業、帳本沒有紀錄、狀態不在 ATTACHING／RECOVERING。回傳是否在期限內靜止。
     fn settle_quiet(&self) -> bool {
         let quiet = || {
-            !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
+            // 背景工作（開埠工作者、attach worker）送出最後一個事件之前不算靜止：例如開埠工作已結算帳本紀錄、`BridgeOpened`
+            // 還沒送出的窗口。
+            self.m.mgr.background_idle_for_test()
+                && !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
                 && self.m.mgr.custody_for_test(&self.by_id).is_none()
                 && !matches!(self.state().as_str(), "ATTACHING" | "RECOVERING")
         };
@@ -1973,12 +2320,33 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
         guard: false,
         released: false,
         rpcs: Vec::new(),
+        clears: Vec::new(),
+        before_clears: (false, false),
     };
     if let Some(attach) = w.attach.take() {
         book.rpcs.push(("device_attach", attach));
     }
+    let trace = std::env::var_os("SW_V053_MGR_ONLY").is_some();
+    let traced = std::time::Instant::now();
+    let show = |w: &RigWorld, what: &str| {
+        if trace {
+            w.barrier_soft();
+            eprintln!(
+                "MTRACE {:?} mono={:?} {what}: state={} last_error={} inflight={} custody={:?} events={:?}",
+                traced.elapsed(),
+                Duration::from_nanos(sw_pal::traits::Clock::mono_ns(&*w.m.clock)),
+                w.state(),
+                w.last_error(),
+                w.m.mgr.has_inflight_attach_for_test(&w.by_id),
+                w.m.mgr.custody_for_test(&w.by_id),
+                w.m.events()
+            );
+        }
+    };
+    show(&w, "start");
     for ev in &cell.pre {
         w.apply(*ev, &mut book);
+        show(&w, &format!("{ev:?}"));
     }
     if cell.open == MOpen::NotFound {
         w.m.serial.fail_next_open(
@@ -1987,6 +2355,12 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
         );
     }
     let finish = cell.post.map(|_| {
+        // 收尾停住的格子只用在作業本身就是開埠者的來源（W6 外部 attach）：作業在途、停在開埠閘門或登記前。熱插等來源的
+        // attach worker 只送通知、在停住點之前就已收尾，收尾鉤子會改由之後才起的作業觸發而失去決定性，故不產生這種格子。
+        assert!(
+            w.m.mgr.has_inflight_attach_for_test(&w.by_id),
+            "收尾停住的格子需要在途的 attach 作業"
+        );
         let (hook, entered, resume) = gate();
         w.m.mgr
             .set_finish_attach_op_pre_lock_hook_for_test(&w.by_id, hook);
@@ -1995,13 +2369,25 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
     let new_attempts_at_guard = w.m.serial.open_attempts(RIG_NEW);
     w.pause.resume();
     if let (Some((entered, resume)), Some(post)) = (finish, cell.post) {
-        // 作業收尾停住時送達事件；沒有作業走到收尾（例如作業在停住前已結束）時不送。
-        if entered.recv_timeout(Duration::from_millis(500)).is_ok() {
-            w.apply(post, &mut book);
-        }
+        // 作業收尾停住時送達事件。安裝鉤子時作業必在途（見上方斷言），停在閘門或登記前，放行後必走到收尾。
+        entered
+            .recv_timeout(EXPLORE_RPC)
+            .expect("在途的 attach 作業走到收尾");
+        w.apply(post, &mut book);
         let _ = resume.try_send(());
     }
     let quiet = w.settle_quiet();
+    show(&w, "settled");
+    if trace {
+        eprintln!("MTRACE warnings={:?}", w.m.warnings());
+        let sleeps = w.m.clock.sleeps_s();
+        let slices = sleeps.iter().filter(|s| (**s - 0.01).abs() < 1e-9).count();
+        let others: Vec<_> = sleeps
+            .iter()
+            .filter(|s| (**s - 0.01).abs() >= 1e-9)
+            .collect();
+        eprintln!("MTRACE sleeps: 10ms 片 {slices} 個、其他 {others:?}");
+    }
     let mut violations = Vec::new();
     let detail = |w: &RigWorld| {
         format!(
@@ -2021,12 +2407,23 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
         if w.m.mgr.has_inflight_attach_for_test(&w.by_id) {
             violations.push(("Q4:殘留 attach 作業".into(), detail(&w)));
         }
+        if !w.m.mgr.background_idle_for_test() {
+            violations.push(("Q4:背景工作沒有結束".into(), detail(&w)));
+        }
         if w.m.mgr.custody_for_test(&w.by_id).is_some() {
             violations.push(("Q4:殘留帳本紀錄".into(), detail(&w)));
         }
     }
+    let mut accepted = Vec::new();
     for (label, rpc) in book.rpcs.drain(..) {
-        match rpc.join() {
+        let joined = rpc.join();
+        if std::env::var_os("SW_V053_MGR_ONLY").is_some() {
+            eprintln!("MREPLY {label}: {joined:?}");
+        }
+        accepted.push(
+            matches!(&joined, Ok(Ok(reply)) if reply.get("ok") == Some(&PyValue::Bool(true))),
+        );
+        match joined {
             Ok(Ok(_)) => {}
             // 例外也是回覆（Python 的 ValueError）；只有期限到仍沒有回覆才算遺失。
             Ok(Err(error)) if error.message == "internal timeout" => {
@@ -2034,6 +2431,16 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
             }
             Ok(Err(_)) => {}
             Err(_) => violations.push((format!("Q2:{label} 執行緒 panic"), detail(&w))),
+        }
+    }
+    if !book.clears.is_empty() {
+        // 最後一段連續的 clear 依回覆重算：被拒絕者不改變義務與保護。
+        (book.owe, book.guard) = book.before_clears;
+        for (index, owe) in std::mem::take(&mut book.clears) {
+            if accepted[index] {
+                book.owe = owe;
+                book.guard = false;
+            }
         }
     }
     let (max_live, live) = w.handles();
@@ -2051,20 +2458,41 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
 
 /// manager 層：來源 × 停住位置（登記後開啟中、登記前、作業收尾）× 停住期間的事件 × 開埠結果，放行後推進到靜止再檢查。
 ///
-/// 靜止以明確事件判定（作業表空、帳本空、狀態離開 ATTACHING／RECOVERING，接著 actor 屏障後再確認一次）；期限只用來
-/// 結束停住的格子並記為違反，不以經過的時間判定通過。沒有涵蓋：關閉失敗、落盤失敗、bind 與 OD-63 parked 作業。
+/// 靜止以明確事件判定（背景工作計數歸零、作業表空、帳本空、狀態離開 ATTACHING／RECOVERING，接著 actor 屏障後再確認一次）；
+/// 期限只用來結束停住的格子並記為違反，不以經過的時間判定通過。背景工作計數（`background_idle_for_test`）涵蓋開埠工作者與
+/// attach worker：開埠工作已結算帳本紀錄、`BridgeOpened` 還沒送出的窗口不算靜止。
+///
+/// 檢查：Q1（停在 ATTACHING／RECOVERING）、Q2（RPC 沒有回覆或執行緒 panic）、Q3（時序中同時兩個 handle）、Q4（殘留作業、
+/// 帳本紀錄或背景工作）、Q5（消失又出現或 clear 受理後、裝置在線卻 0 handle）、Q6（改指後沒有新的使用者操作卻開了新路徑）。
+/// 被拒絕的 clear（回覆 `ok:false`）不改變 Q5／Q6 的判定，與 actor 層相同。Q7（移除前比對 token）在這一層只能由結果
+/// 間接觀察（錯移別人的紀錄會表現為 Q3／Q4），沒有直接的格子。
+///
+/// 深度：停住期間預設最多 2 個事件；`SW_V053_MGR_DEPTH=3` 再加一層（見 `docs/session-convergence.md` 第 7.2 節的數字）。
+/// 收尾停住的格子只產生在 W6 外部 attach：熱插等來源的 attach worker 只送通知、在開埠停住點之前就已收尾，收尾鉤子會改由
+/// 之後才起的作業觸發而失去決定性（實測這些格子的收尾事件全部沒有送達）。fallback session 的模板登入等待縮短為 0.2 秒
+/// （[`detached_fallback`]），收斂邏輯不依賴等待長度。
+///
+/// 沒有涵蓋：關閉失敗、落盤失敗、bind、OD-63 parked 作業、recover、`session.attach`（actor 層涵蓋）。
 #[test]
 fn v053_convergence_manager_exhaustive() {
     let begun = std::time::Instant::now();
     let cells = manager_cells();
-    let mut found: std::collections::BTreeMap<String, (String, String)> = Default::default();
+    let mut found: std::collections::BTreeMap<String, (usize, String, String)> = Default::default();
     let mut all = Vec::new();
+    let mut timings = Vec::new();
+    // 除錯用：只跑標籤含此字串的格子（例如重現某個最短順序）。
+    let only = std::env::var("SW_V053_MGR_ONLY").ok();
     for cell in &cells {
         let label = format!(
             "{:?} × {:?} × {:?} × {:?} × post={:?}",
             cell.source, cell.window, cell.pre, cell.open, cell.post
         );
+        if only.as_deref().is_some_and(|only| !label.contains(only)) {
+            continue;
+        }
+        let cell_begun = std::time::Instant::now();
         let result = catch_unwind(AssertUnwindSafe(|| run_manager_cell(cell)));
+        timings.push((cell_begun.elapsed(), label.clone()));
         let violations = match result {
             Ok(violations) => violations,
             Err(panic) => {
@@ -2076,22 +2504,32 @@ fn v053_convergence_manager_exhaustive() {
                 vec![("PANIC".into(), message)]
             }
         };
+        // 每類保留事件最少的一格（停住期間的事件數＋收尾事件）。
+        let length = cell.pre.len() + usize::from(cell.post.is_some());
         for (class, detail) in violations {
             all.push((class.clone(), label.clone()));
-            found
-                .entry(class)
-                .or_insert_with(|| (label.clone(), detail));
+            let shorter = found
+                .get(&class)
+                .is_none_or(|(known, _, _)| length < *known);
+            if shorter {
+                found.insert(class, (length, label.clone(), detail));
+            }
         }
     }
     eprintln!(
-        "manager 窮舉：{} 格、耗時 {:?}",
+        "manager 窮舉：停住期間最多 {} 個事件、{} 格、耗時 {:?}",
+        mgr_depth(),
         cells.len(),
         begun.elapsed()
     );
+    timings.sort();
+    for (spent, label) in timings.iter().rev().take(5) {
+        eprintln!("MSLOW {spent:?} | {label}");
+    }
     for (class, label) in &all {
         eprintln!("MVIOLATION {class} | {label}");
     }
-    for (class, (label, detail)) in &found {
+    for (class, (_, label, detail)) in &found {
         eprintln!("MCLASS {class} | 最短 {label} | {detail}");
     }
     assert!(

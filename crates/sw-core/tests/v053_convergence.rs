@@ -17,7 +17,24 @@
 //!   產生新工作。到深度上限的節點以預設結果（開埠成功、回條成功、落盤成功、offer）推進到靜止後再查。
 //! - 違反類別：Q 編號＋終態簽章，每類只保留第一條順序。
 //!
-//! 上限：每條順序最多 [`MAX_EXTERNAL`] 個外部事件、總長最多 [`MAX_DEPTH`] 步（不含起點的前置順序）。
+//! 上限：每條順序最多 [`MAX_EXTERNAL`] 個外部事件、總長最多 [`MAX_DEPTH`] 步（不含起點的前置順序）。`SW_V053_CONV_DEPTH=4`
+//! 再加一層，用來確認不再出現新的違反類別（數字見 `docs/session-convergence.md` 第 7.1 節）。
+//!
+//! ## 模型的結果限制（依 manager 實作）
+//!
+//! - 開埠結果 CloseBlocked 只在 manager 會回它的時候產生：開埠帶保管紀錄（W6、出生即接管）且紀錄已被取消，或 by_id 已
+//!   登記為未確認關閉（`close_unconfirmed`）。一般開埠自己的紀錄被取消時在提交點回 Cancelled（`session_manager.rs` 的
+//!   `open_bridge`）。
+//! - 被拒絕的 clear、`session.attach`（回覆 `ok:false`）不是已生效的使用者操作，回覆後還原 Q5／Q6 的簿記。
+//! - manager `clear()` 收到 `ok:true` 且 session 為 `DETACHED`（不是 `DEVICE_REBOUND_REQUIRED`）時再解析一次（F98，
+//!   `MgrJob::ClearResolve`）。
+//!
+//! ## 目前保留的紅燈（SPEC-GAP，待編排者裁決）
+//!
+//! bind 等在途工作（退休回條、開埠、落盤中的 attach）期間逾時：actor 回 SESSION_RECOVERING＋`drain_stalled`、停在
+//! `RECOVERING`，在途工作之後結算也不離開（Q1；裝置在線時另有 Q5）。Python 同樣停住，`drain_release.rs` 的
+//! `wp510r_r3_p8_7bb9935_accept_custody_rejected_when_state_would_not_open` 以這個 RECOVERING 為前置斷言；任何讓它離開的
+//! 修法都會改變該斷言，所以照實保持紅燈，不在檢查器加豁免。
 //!
 //! ## 沒有涵蓋的部分（actor 層）
 //!
@@ -31,7 +48,8 @@
 //! ## 規則允許的停留（D1 iii）
 //!
 //! 關閉回條為 `handle_closed:false`（或保管紀錄關閉失敗）時，by_id 登記為未確認關閉，契約要求由人處理：此時 session 可以停在
-//! `RECOVERING`、停止待決與欠重開可以保留、shutdown 可以不結束 actor。等待中的 RPC 仍須恰好回覆一次（Q2）。這項豁免只看
+//! `RECOVERING`、停止待決與欠重開可以保留、shutdown 可以不結束 actor。等待中的 RPC 仍須恰好回覆一次（Q2）；shutdown
+//! （daemon 停止序的內部事件，不是用戶端 RPC）照既有契約 DR-4(b) 可以不回覆，回覆時不得是 ok:true。這項豁免只看
 //! `close_unconfirmed`，列在回報的 SPEC-GAPS 由編排者確認。
 
 #![cfg(feature = "test-fakes")]
@@ -148,6 +166,18 @@ const STARTS: &[StartPoint] = &[
     ),
     // 中間時點：落盤失敗後退休的 bridge 仍在關閉、裝置在線、沒有欠重開。
     (Start::AttachCommit, false, &[Act::Commit(0, false)]),
+    // 中間時點：release 等退休 bridge 的回條、首次期限已過（release 已回 DRAIN_STALLED，停止仍待決）。深度 4 才到得了的
+    // 「之後加入的 shutdown 在關閉未確認時永遠等不到回覆」由此落在預設深度內。
+    (
+        Start::SessionAttach,
+        false,
+        &[
+            Act::Replug,
+            Act::Open(0, OpenRes::Ok),
+            Act::Release,
+            Act::Expire,
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -194,6 +224,8 @@ enum Act {
     W6(bool),
     CustodyClose(u8, bool),
     Login,
+    /// 清單判定消失之後，同一次 `update_devices` 的 `DeviceDetached(Removed)`（見 [`Act::Missing`]）。
+    MissingDetach,
 }
 
 impl Act {
@@ -208,6 +240,7 @@ impl Act {
                 | Act::W6(..)
                 | Act::CustodyClose(..)
                 | Act::Login
+                | Act::MissingDetach
         )
     }
 
@@ -261,6 +294,12 @@ enum MgrJob {
     Plug,
     /// bind 落盤後 manager 補送的 `DeviceOnline`。
     Online(u64),
+    /// bind 收尾由 actor 交 manager 的再解析（`reattach_after_orphaned_bind`：等待者已由期限回覆，`real_path` 為空）。
+    /// 與 `Online` 同屬 bind 這個使用者操作的後續 attach（Q5、Q6 簿記重設）。
+    BindReattach,
+    /// manager `clear()` 收到 `ok:true` 且 session 為 `DETACHED`（不是 `DEVICE_REBOUND_REQUIRED`）時的再解析
+    /// （`SessionManager::clear` 的 F98 分支，`spawn_attach_with(by_id, false, ..)`）。屬同一次 clear，不重設 Q5 簿記。
+    ClearResolve,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -281,6 +320,8 @@ struct Waiter {
     replies: usize,
     /// 第一個回覆是 `ok:true`。
     ok: bool,
+    /// 第一個回覆的 error_code 是 SESSION_RECOVERING（另一個停止待決而被拒絕）。
+    recovering: bool,
 }
 
 /// Q6 的簿記：開埠在途、沒有 bridge 時的改指。
@@ -313,6 +354,14 @@ struct Sim {
     opened: Vec<String>,
     /// Q5：最後一次插回或 clear 時的開埠數與失敗數（`None`＝沒有義務）。
     owe: Option<(usize, usize)>,
+    /// clear 時在途、開往目前路徑的一般開埠（`POpen::id`）。它失敗時，clear 之後的那一次開埠就是它（Python `clear_session`
+    /// 無 bridge 時 `_spawn_attach` 以在途作業去重，作業失敗即停在 DETACHED；既有斷言
+    /// `gpx_pending_open_clear_resets_reprobe`），不再要求另開。
+    clear_open: Option<u32>,
+    /// `Act::Missing` 送出的 `DeviceMissing` 之後，同一次掃描的 `DeviceDetached(Removed)` 尚未送達。
+    missing_detach: bool,
+    /// bind 時在途一般開埠的帳本 token（`register_plain_open` 登記的 `Opening`）→ `POpen::id`。
+    plain_tokens: BTreeMap<u64, u32>,
     open_failures: usize,
     guard: Option<ReboundGuard>,
     shutdown: bool,
@@ -347,6 +396,9 @@ impl Sim {
             bind_gen: 0,
             opened: Vec::new(),
             owe: None,
+            clear_open: None,
+            missing_detach: false,
+            plain_tokens: BTreeMap::new(),
             open_failures: 0,
             guard: None,
             shutdown: false,
@@ -483,11 +535,18 @@ impl Sim {
                 label,
                 replies: 0,
                 ok: false,
+                recovering: false,
             },
             rx,
         ));
         let effects = self.h.feed(ControlEvent::Request { req, reply: tx });
         self.follow(effects);
+    }
+
+    /// Q5 簿記重設（clear 時在途的開埠一併忘記）。
+    fn set_owe(&mut self, owe: Option<(usize, usize)>) {
+        self.owe = owe;
+        self.clear_open = None;
     }
 
     fn note_open(&mut self, path: String, custody: Option<u64>) {
@@ -521,6 +580,25 @@ impl Sim {
     fn follow(&mut self, effects: Vec<Effect>) {
         let mut queue: VecDeque<Effect> = effects.into();
         while let Some(effect) = queue.pop_front() {
+            if TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+                let text = match &effect {
+                    Effect::OpenBridge { dev, .. } => format!("OpenBridge {}", dev.0),
+                    Effect::ClaimCustody { token, .. } => format!("ClaimCustody {token}"),
+                    Effect::ClaimForStop { token, .. } => format!("ClaimForStop {token}"),
+                    Effect::Reattach { real_path, .. } => format!("Reattach {real_path:?}"),
+                    Effect::Persist { commit_id, .. } => format!("Persist {commit_id}"),
+                    Effect::BeginDrain { epoch, .. } => format!("BeginDrain {epoch}"),
+                    Effect::Reply(_, Ok(reply)) => format!(
+                        "Reply ok={:?} error_code={:?}",
+                        reply.get("ok"),
+                        reply.get("error_code")
+                    ),
+                    Effect::Reply(_, Err(error)) => format!("Reply Err {}", error.message),
+                    Effect::Schedule { .. } => "Schedule".to_string(),
+                    _ => "other".to_string(),
+                };
+                eprintln!("    EFFECT {text}");
+            }
             match effect {
                 Effect::OpenBridge { dev, .. } => {
                     self.note_open(dev.0.clone(), None);
@@ -537,6 +615,9 @@ impl Sim {
                         ),
                     }
                     self.note_open(dev.0, Some(token));
+                }
+                Effect::Reattach { real_path, .. } if real_path.is_empty() => {
+                    self.mgr.push(MgrJob::BindReattach)
                 }
                 Effect::Reattach { .. } => self.mgr.push(MgrJob::Reattach),
                 Effect::ClaimForStop { token, .. } => {
@@ -560,7 +641,17 @@ impl Sim {
                             CustodyClaimOutcome::Cancelled
                         }
                         Some(Ledger::Closing) => CustodyClaimOutcome::Closing,
-                        None => CustodyClaimOutcome::Gone,
+                        None => match self.plain_tokens.get(&token).copied() {
+                            Some(id) => {
+                                for open in &mut self.opens {
+                                    if open.id == id {
+                                        open.cancelled = true;
+                                    }
+                                }
+                                CustodyClaimOutcome::Cancelled
+                            }
+                            None => CustodyClaimOutcome::Gone,
+                        },
                     };
                     queue.extend(self.h.feed(ControlEvent::CustodyClaimed { token, outcome }));
                 }
@@ -576,10 +667,32 @@ impl Sim {
     fn count_replies(&mut self) {
         let mut dup = Vec::new();
         let mut online_jobs = 0;
+        let mut clear_jobs = 0;
         for (waiter, rx) in &mut self.waiters {
             for reply in rx.try_iter() {
                 waiter.replies += 1;
                 if waiter.replies == 1 {
+                    waiter.recovering = reply.as_ref().is_ok_and(|r| {
+                        r.get("error_code") == Some(&PyValue::Str("SESSION_RECOVERING".into()))
+                    });
+                    let clear_resolve = waiter.label == "clear"
+                        && reply.as_ref().is_ok_and(|r| {
+                            r.get("ok") == Some(&PyValue::Bool(true))
+                                && match r.get("session") {
+                                    Some(PyValue::Dict(session)) => {
+                                        session.get("state")
+                                            == Some(&PyValue::Str("DETACHED".into()))
+                                            && session.get("last_error")
+                                                != Some(&PyValue::Str(
+                                                    "DEVICE_REBOUND_REQUIRED".into(),
+                                                ))
+                                    }
+                                    _ => false,
+                                }
+                        });
+                    if clear_resolve {
+                        clear_jobs += 1;
+                    }
                     waiter.ok = reply.is_ok_and(|r| r.get("ok") == Some(&PyValue::Bool(true)));
                     if waiter.label == "bind" && waiter.ok {
                         online_jobs += 1;
@@ -596,6 +709,9 @@ impl Sim {
         if self.online.is_some() {
             for _ in 0..online_jobs {
                 self.mgr.push(MgrJob::Online(self.bind_gen));
+            }
+            for _ in 0..clear_jobs {
+                self.mgr.push(MgrJob::ClearResolve);
             }
         }
     }
@@ -649,6 +765,9 @@ impl Sim {
             opens_after: 0,
         });
         self.online = Some(to.into());
+        // 改指在 manager 取消同一 by_id 的 attach 作業（`op.cancel()`，不是裝置消失，不重起）：還沒執行的插回與再解析
+        // 不會再送出；改指本身的通知由下方的 `DeviceAttached` 代表。
+        self.mgr.retain(|job| matches!(job, MgrJob::Online(_)));
         self.feed(ControlEvent::DeviceDetached {
             by_id: DEVICE_BY_ID.into(),
             reason: DetachReason::Rebound,
@@ -665,6 +784,36 @@ impl Sim {
 
     fn settle_open(&mut self, index: usize, result: OpenRes) {
         let open = self.opens.remove(index);
+        let plain_token = self
+            .plain_tokens
+            .iter()
+            .find(|(_, id)| **id == open.id)
+            .map(|(token, _)| *token);
+        if let Some(token) = plain_token {
+            self.plain_tokens.remove(&token);
+        }
+        // 帳本有取消的一般開埠在提交點關閉，不會成功（`open_bridge_with`）。
+        let result = if plain_token.is_some() && open.cancelled && result == OpenRes::Ok {
+            OpenRes::Cancelled
+        } else {
+            result
+        };
+        if self.clear_open == Some(open.id) {
+            self.clear_open = None;
+            if matches!(result, OpenRes::NotFound | OpenRes::Other) {
+                self.owe = None;
+            }
+        }
+        if let Some(token) = plain_token {
+            if result != OpenRes::Ok {
+                // 交給 actor 的紀錄：開埠工作結束時先回報紀錄終態（沒有 handle 或已關閉），再回報開埠終態。
+                self.feed(ControlEvent::CustodyTerminal {
+                    token,
+                    closed: true,
+                    error: None,
+                });
+            }
+        }
         if let Some(guard) = self.guard.as_mut() {
             if result == OpenRes::Ok && guard.pre_opens.contains(&open.id) {
                 guard.handed_over = true;
@@ -768,7 +917,7 @@ impl Sim {
         };
         if let MgrJob::Online(bind_gen) = job {
             // bind 的後續 attach 屬使用者操作（Q5、Q6 簿記重設）。
-            self.owe = None;
+            self.set_owe(None);
             self.guard = None;
             self.request(
                 "device_online",
@@ -779,6 +928,11 @@ impl Sim {
                 },
             );
             return;
+        }
+        if job == MgrJob::BindReattach {
+            // bind 的後續 attach 屬使用者操作（Q5、Q6 簿記重設）；之後同 `Reattach`。
+            self.set_owe(None);
+            self.guard = None;
         }
         let state = self.probe().state;
         let w6 = self.fallback
@@ -878,22 +1032,33 @@ impl Sim {
     }
 
     fn drive_mgr(&mut self) {
-        while !self.mgr.is_empty() {
-            self.manager(0);
+        while let Some(index) = (0..self.mgr.len()).find(|&index| self.mgr_runnable(index)) {
+            self.manager(index);
         }
+    }
+
+    /// manager 的 attach 作業同一 by_id 只有一個（作業表）：W6 作業在途時，之後的插回與再解析由該作業結束後的重起接手
+    /// （`finish_worker_op_and_respawn`），不會與它並行。bind 的 `DeviceOnline` 由 RPC 執行緒送出，不受限。
+    fn mgr_runnable(&self, index: usize) -> bool {
+        matches!(self.mgr[index], MgrJob::Online(_)) || self.w6_token().is_none()
     }
 
     // ---- 動作 ----
 
     fn enabled(&self, externals_used: usize) -> Vec<Act> {
         let mut acts = Vec::new();
+        let close_unconfirmed = self.probe().close_unconfirmed;
         for (index, open) in self.opens.iter().enumerate() {
-            // 取消（Cancelled／CloseBlocked）只在 manager 或停止已寫入取消之後才可能；保管開埠沒有 NotFound／其他失敗
-            // （handle 已在帳本）。
+            // 取消（Cancelled）只在 manager 或停止已寫入取消之後才可能；保管開埠沒有 NotFound／其他失敗（handle 已在帳本）。
+            // CloseBlocked：保管開埠在認領被取消的紀錄時；一般開埠只在 by_id 的關閉未確認時（`OpenCtx::open_bridge` 登記
+            // 失敗或 `unconfirmed_closes` 命中才回 CloseBlocked，`crates/sw-core/src/session_manager.rs` 的 open_bridge；
+            // 自己的紀錄被寫入取消時在提交點回 Cancelled）。
             for result in OPEN_RESULTS {
                 let possible = match result {
                     OpenRes::Ok => true,
-                    OpenRes::Cancelled | OpenRes::CloseBlocked => open.cancelled,
+                    OpenRes::Cancelled => open.cancelled,
+                    OpenRes::CloseBlocked if open.custody.is_some() => open.cancelled,
+                    OpenRes::CloseBlocked => close_unconfirmed,
                     OpenRes::NotFound | OpenRes::Other => open.custody.is_none(),
                 };
                 if possible {
@@ -910,7 +1075,9 @@ impl Sim {
             acts.push(Act::Commit(index as u8, false));
         }
         for index in 0..self.mgr.len() {
-            acts.push(Act::Manager(index as u8));
+            if self.mgr_runnable(index) {
+                acts.push(Act::Manager(index as u8));
+            }
         }
         if self.w6_token().is_some() {
             acts.push(Act::W6(true));
@@ -923,6 +1090,9 @@ impl Sim {
         if self.probe().login_run {
             acts.push(Act::Login);
         }
+        if self.missing_detach {
+            acts.push(Act::MissingDetach);
+        }
         if self.shutdown {
             if self.expires < 2 {
                 acts.push(Act::Expire);
@@ -931,7 +1101,18 @@ impl Sim {
         }
         let bridge = self.probe().bridge;
         for act in EXTERNAL {
+            let device_event = matches!(
+                act,
+                Act::Unplug
+                    | Act::Missing
+                    | Act::Retarget
+                    | Act::Replug
+                    | Act::ReplugNew
+                    | Act::PlugSame
+                    | Act::PlugNew
+            );
             let ok = match act {
+                _ if device_event && self.missing_detach => false,
                 Act::Unplug | Act::Missing | Act::Retarget | Act::Replug | Act::ReplugNew => {
                     self.online.is_some()
                 }
@@ -949,27 +1130,85 @@ impl Sim {
     }
 
     fn step(&mut self, act: Act) {
+        self.step_traced(act);
+        if TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+            let p = self.probe();
+            eprintln!(
+                "  TRACE {act:?} → {} | opens={:?} drains={} mgr={:?} ledger={:?} online={:?} owe={:?} guard={:?}",
+                signature(&p),
+                self.opens,
+                self.drains.len(),
+                self.mgr,
+                self.ledger,
+                self.online,
+                self.owe,
+                self.guard
+            );
+        }
+    }
+
+    fn step_traced(&mut self, act: Act) {
+        // 被立即拒絕的 clear／attach（例如停止中回 SESSION_RECOVERING）什麼都沒做：Q5、Q6 的簿記照舊。release 只在因另一個
+        // 停止待決而回 SESSION_RECOVERING 時算被拒絕（DRAIN_STALLED 的 release 已生效）。
+        let saved = (act.user_attach() || act == Act::Clear || act == Act::Release).then(|| {
+            (
+                self.owe,
+                self.clear_open,
+                self.guard.clone(),
+                self.waiters.len(),
+            )
+        });
+        self.step_inner(act);
+        if let Some((owe, clear_open, guard, before)) = saved {
+            let rejected = self.waiters.get(before).is_some_and(|(waiter, _)| {
+                waiter.replies > 0
+                    && if act == Act::Release {
+                        waiter.recovering
+                    } else {
+                        !waiter.ok
+                    }
+            });
+            if rejected {
+                self.owe = owe;
+                self.clear_open = clear_open;
+                self.guard = guard;
+            }
+        }
+    }
+
+    fn step_inner(&mut self, act: Act) {
         if act.user_attach() {
-            self.owe = None;
+            self.set_owe(None);
             self.guard = None;
         }
         match act {
             Act::Unplug => {
-                self.owe = None;
+                self.set_owe(None);
                 self.guard = None;
                 self.cancel_plain_opens();
                 self.unplug();
             }
             Act::Missing => {
-                self.owe = None;
+                // manager 在同一次 `update_devices` 先送 `DeviceMissing`、再以 `detach_by_id` 送 `DeviceDetached(Removed)`
+                // （`session_manager.rs` 的 `missing`／`removed` 由同一份快照算出）：兩者之間只會插入 actor 信箱裡已排隊的
+                // 項目，不會有下一次掃描的插回。取消在途開埠的是 `detach_by_id`（見 `MissingDetach`）。
+                self.set_owe(None);
                 self.guard = None;
-                self.cancel_plain_opens();
                 self.online = None;
+                self.missing_detach = true;
                 self.feed(ControlEvent::DeviceMissing);
+            }
+            Act::MissingDetach => {
+                self.missing_detach = false;
+                self.cancel_plain_opens();
+                self.feed(ControlEvent::DeviceDetached {
+                    by_id: DEVICE_BY_ID.into(),
+                    reason: DetachReason::Removed,
+                });
             }
             Act::PlugSame | Act::PlugNew => {
                 self.guard = None;
-                self.owe = Some((self.opened.len(), self.open_failures));
+                self.set_owe(Some((self.opened.len(), self.open_failures)));
                 self.plug_event(if act == Act::PlugSame { OLD } else { NEW });
             }
             Act::Replug | Act::ReplugNew => {
@@ -987,20 +1226,31 @@ impl Sim {
                 self.guard = None;
                 self.cancel_plain_opens();
                 self.unplug();
-                self.owe = Some((self.opened.len(), self.open_failures));
+                self.set_owe(Some((self.opened.len(), self.open_failures)));
                 self.plug_event(back);
             }
             Act::Retarget => {
-                self.owe = None;
+                self.set_owe(None);
                 self.cancel_plain_opens();
                 self.retarget();
             }
             Act::Clear => {
                 self.guard = None;
-                self.owe = self
-                    .online
-                    .is_some()
-                    .then_some((self.opened.len(), self.open_failures));
+                self.set_owe(
+                    self.online
+                        .is_some()
+                        .then_some((self.opened.len(), self.open_failures)),
+                );
+                self.clear_open = self
+                    .opens
+                    .iter()
+                    .rev()
+                    .find(|open| {
+                        open.custody.is_none()
+                            && !open.cancelled
+                            && Some(&open.path) == self.online.as_ref()
+                    })
+                    .map(|open| open.id);
                 self.request("clear", SessionRequest::Clear);
             }
             Act::Recover => self.request("recover", recover(false)),
@@ -1011,9 +1261,15 @@ impl Sim {
                 SessionRequest::DeviceAttach { force: false },
             ),
             Act::Release => {
-                self.owe = None;
+                self.set_owe(None);
                 self.guard = None;
-                self.cancel_plain_opens();
+                // manager 只在 actor 發出 `ClaimByIdForRelease`（沒有停止待決）時取消帳本上的開埠；停止待決時 release 併入
+                // 或被拒絕，在途的開埠不受影響（`session_core.rs` 的 `release_request_with_ack`、`session_manager.rs` 的
+                // `route_after_release_settle`）。
+                let p = self.probe();
+                if p.stop.is_none() && p.pending_open_stop.is_none() {
+                    self.cancel_plain_opens();
+                }
                 self.request("release", release());
             }
             Act::Shutdown => {
@@ -1025,6 +1281,7 @@ impl Sim {
                         label: "shutdown",
                         replies: 0,
                         ok: false,
+                        recovering: false,
                     },
                     rx,
                 ));
@@ -1032,14 +1289,25 @@ impl Sim {
                 self.follow(effects);
             }
             Act::Bind => {
-                self.cancel_plain_opens();
+                // manager `bind` 把舊 by_id 尚未交給 actor 的 `Opening` 紀錄 token 交給 actor（`custody.pending_for`），actor 以
+                // `ClaimForStop(Bind)` 寫入取消；開埠工作在提交點看到取消即關閉（`open_bridge_with` 的 `close_or_fail`）。
+                let opening = self
+                    .opens
+                    .iter()
+                    .find(|open| open.custody.is_none() && !open.cancelled)
+                    .map(|open| open.id);
+                let opening_token = opening.map(|id| {
+                    self.next_token += 1;
+                    self.plain_tokens.insert(self.next_token, id);
+                    self.next_token
+                });
                 let (ack, _ack_rx) = bounded(4);
                 self.request(
                     "bind",
                     SessionRequest::BindWithAck {
                         by_id: DEVICE_BY_ID.into(),
                         ack,
-                        opening_token: None,
+                        opening_token,
                     },
                 );
             }
@@ -1066,20 +1334,24 @@ impl Sim {
             || self.w6_token().is_some()
             || !self.closes.is_empty()
             || self.probe().login_run
+            || self.missing_detach
     }
 
     /// 以預設結果推進到靜止；回傳是否在步數上限內靜止。
     fn drive_defaults(&mut self) -> bool {
         let mut idle = 0;
         for _ in 0..60 {
-            let act = if !self.opens.is_empty() {
+            let act = if self.missing_detach {
+                Act::MissingDetach
+            } else if !self.opens.is_empty() {
                 Act::Open(0, OpenRes::Ok)
             } else if !self.drains.is_empty() {
                 Act::Drain(0, true)
             } else if !self.h.pending_state_commit_ids().is_empty() {
                 Act::Commit(0, true)
-            } else if !self.mgr.is_empty() {
-                Act::Manager(0)
+            } else if let Some(index) = (0..self.mgr.len()).find(|&index| self.mgr_runnable(index))
+            {
+                Act::Manager(index as u8)
             } else if self.w6_token().is_some() {
                 Act::W6(true)
             } else if !self.closes.is_empty() {
@@ -1107,7 +1379,16 @@ impl Sim {
         let p = self.probe();
         let sig = signature(&p);
         for (waiter, _) in &self.waiters {
-            if waiter.replies != 1 {
+            // `ControlEvent::Shutdown` 是 daemon 停止序的內部事件、不是用戶端 RPC：關閉未確認（D1 iii）時停止不會完成，
+            // 既有契約規定不回覆（`drain_release.rs` 的 DR-4(b)），manager 停止序以期限判為未排空
+            // （`SessionManager::shutdown_phase2` 只把 ok:true 算排空）。此時只要求最多一次、且不得回 ok:true。
+            let shutdown_unconfirmed = waiter.label == "shutdown" && p.close_unconfirmed;
+            let violated = if shutdown_unconfirmed {
+                waiter.replies > 1 || (waiter.replies == 1 && waiter.ok)
+            } else {
+                waiter.replies != 1
+            };
+            if violated {
                 self.violations.push((
                     format!("Q2:{} 回覆 {} 次", waiter.label, waiter.replies),
                     sig.clone(),
@@ -1115,7 +1396,7 @@ impl Sim {
             }
         }
         if self.shutdown {
-            // 關閉未確認（D1 iii）的 handle 由人處理：actor 不結束，但 shutdown 的等待者仍須恰好回覆一次（上方 Q2）。
+            // 關閉未確認（D1 iii）的 handle 由人處理：actor 不結束（shutdown 的等待者見上方 Q2）。
             if !p.shutdown_complete && !p.close_unconfirmed {
                 self.violations
                     .push(("Q1:停機沒有完成".into(), sig.clone()));
@@ -1238,7 +1519,13 @@ impl Sim {
                     .count(),
             )
         });
-        let _ = write!(out, "|{owe:?}|{guard:?}");
+        let _ = write!(
+            out,
+            "|{owe:?}|{:?}|{guard:?}|{}|{}",
+            self.clear_open.is_some(),
+            self.missing_detach,
+            self.plain_tokens.len()
+        );
         out
     }
 }
@@ -1260,7 +1547,8 @@ fn recover(force: bool) -> SessionRequest {
 fn signature(p: &ConvergenceProbe) -> String {
     format!(
         "state={} last_error={:?} bridge={} open_in_flight={} pending_attach={:?} external={} retired={} owed={:?} \
-         reattach_pending={} stop={:?} pending_open_stop={:?} device_present={}",
+         reattach_pending={} stop={:?} pending_open_stop={:?} device_present={} bind_waits={} custody_opening={} \
+         pending_commit_attach={} close_unconfirmed={}",
         p.state,
         p.last_error,
         p.bridge,
@@ -1272,12 +1560,19 @@ fn signature(p: &ConvergenceProbe) -> String {
         p.reattach_pending,
         p.stop,
         p.pending_open_stop,
-        p.device_present
+        p.device_present,
+        p.bind_waits,
+        p.custody_opening,
+        p.pending_commit_attach,
+        p.close_unconfirmed
     )
 }
 
 /// 違反類別 → （起點、最短順序、終態簽章）。
 type Found = BTreeMap<String, (StartPoint, Vec<Act>, String)>;
+
+/// `SW_V053_CONV_TRACE=1`：違反列出後逐條重播並印出每一步之後的在途標記（除錯用，不影響判定）。
+static TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn replay(start: StartPoint, path: &[Act]) -> (Sim, usize) {
     let mut sim = Sim::new(start.0, start.1);
@@ -1460,8 +1755,15 @@ fn v053_convergence_actor_exhaustive() {
         begun.elapsed()
     );
     all.sort_by(|a, b| (&a.0, a.2.len()).cmp(&(&b.0, b.2.len())));
+    let trace = std::env::var_os("SW_V053_CONV_TRACE").is_some();
     for (class, start, path, sig) in &all {
         eprintln!("VIOLATION {class} | 起點 {start:?} | 順序 {path:?} | {sig}");
+        if trace {
+            TRACE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (mut sim, _) = replay(*start, path);
+            sim.drive_defaults();
+            TRACE.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         found
             .entry(class.clone())
             .or_insert_with(|| (*start, path.clone(), sig.clone()));
