@@ -107,7 +107,7 @@
   "fix/419-interactive-lease": "62fcd3e",
   "feature/272-wal-bounded-read": "30dad30",
   "feature/ci-parallel-rust": "1974469",
-  "feature/v053-bench-harness": "548420e",
+  "feature/v053-bench-harness": "3cde3af",
   "feature/v053-slim-bundle": "f8300ed",
   "feature/ci-blackbox-coverage": "6a82992",
   "feature/171-daemon-log": "1effd71",
