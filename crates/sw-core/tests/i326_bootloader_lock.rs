@@ -974,3 +974,52 @@ fn i326_l4_backspace_echo_restores_bootloader_tail_relocks() {
         },
     );
 }
+
+/// 審查 V053-6705151-1 的負載變體（L3「不算證據：bootloader 命令的回顯」）：解除判斷讀的是處理當下的整個視窗。帶著
+/// kernel 訊息與 `=> ` 的那塊 RX 交給 core 之前，human 的第一個按鍵已進視窗（尾行是 `=> n`）→ 仍不解除、`last_error`
+/// 不變；打完的命令也不會讓自動重探起跑。以 CoreHarness 分開「進視窗」與「交給 core」固定這個先後；CoreHarness 沒有
+/// 執行 effect 的假板，零 TX 以 core 推進 260 秒都沒有產生起跑登入（送出空行）的 `StartLogin` 核對。
+///
+/// 改壞 `quiet_gate::bootloader_exit_evidence`（把命令回顯的排除移回 kernel 訊息判斷之後）即紅：解除為
+/// PROMPT_UNAVAILABLE，尾行 `=> nand erase.chip` 不是 bootloader 尾行，L4 不再鎖定，自動重探起跑。
+#[test]
+fn i326_l3_kernel_message_then_prompt_with_keystroke_in_window_stays_locked() {
+    use sw_core::session_core::Effect;
+    use sw_pal::traits::Clock;
+
+    let mut h = CoreHarness::new(BRCM);
+    h.to_attached(Some("PROMPT_UNAVAILABLE"));
+    let epoch = h.epoch();
+    let mut rx = |h: &mut CoreHarness, seq: u64, bytes: &[u8]| {
+        let now = h.clock.mono_ns();
+        h.rx.append(bytes, now, epoch, seq);
+        h.rx(bytes)
+    };
+    rx(&mut h, 9_001, b"\r\n=> ");
+    let p = h.public();
+    assert_eq!(p["last_error"], PyValue::from(STUCK), "前置（L4 鎖定）：{p:?}");
+    // 兩塊先後進視窗，之後才依序交給 core。
+    let first: &[u8] = b"echo Starting kernel\r\nStarting kernel\r\n=> ";
+    let now = h.clock.mono_ns();
+    h.rx.append(first, now, epoch, 9_002);
+    h.rx.append(b"n", now, epoch, 9_003);
+    h.rx(first);
+    h.rx(b"n");
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("ATTACHED"), "{p:?}");
+    assert_eq!(
+        p["last_error"],
+        PyValue::from(STUCK),
+        "尾行是 `=> n`：板子仍在 bootloader，不得解除：{p:?}"
+    );
+    let mut fx = Vec::new();
+    fx.extend(h.advance(Duration::from_secs(1)));
+    fx.extend(rx(&mut h, 9_004, b"and erase.chip"));
+    fx.extend(h.advance(Duration::from_secs(ZERO_TX_S)));
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::StartLogin { .. })),
+        "鎖定中不得起跑登入（送出空行）"
+    );
+    let p = h.public();
+    assert_eq!(p["last_error"], PyValue::from(STUCK), "{p:?}");
+}

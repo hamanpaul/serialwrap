@@ -661,6 +661,26 @@ fn i326_l3_exit_evidence_shipped_profiles() {
             "  Starting kernel ... (indented by a script)\r\n=> ",
         ),
         ("op3-template", "\r\n$ "),
+        // 審查 V053-6705151-1：同一段文字裡先有 kernel 訊息，尾行卻仍是 bootloader 尾行（U-Boot 的 `echo` 印出、開到一半
+        // 又重開機回到 bootloader）或 bootloader prompt 之後的命令回顯（負載高時 human 的第一個按鍵已進視窗）——板子此刻
+        // 仍在 bootloader，不得解除。
+        (
+            "brcm-template",
+            "echo Starting kernel\r\nStarting kernel\r\n=> ",
+        ),
+        ("brcm-template", "Starting kernel ...\r\n=> n"),
+        (
+            "prpl-template",
+            "boot\r\nStarting kernel ...\r\n\r\nU-Boot 2024.04 (Nov 19 2026)\r\nU-Boot> ",
+        ),
+        (
+            "prpl-template",
+            "[    0.000000] Booting Linux on physical CPU 0x0\r\n=> nand erase.chip",
+        ),
+        (
+            "op3-template",
+            "Linux version 6.1.0 (gcc 12)\r\n\r\nU-Boot 2024.04 (Nov 19 2026)\r\n=>",
+        ),
     ];
     let mut wrong = Vec::new();
     for (profile, text) in not_evidence {
