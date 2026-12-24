@@ -129,11 +129,11 @@ def test_release_transitions_recovering_then_released(tmp_path):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
-    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x", cmd_id="c1"))
+    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x", cmd_id="c1"), daemon=True)
     t.start()
     time.sleep(0.05)
     out: dict = {}
-    rt = threading.Thread(target=lambda: out.update(mgr.release_device("COM0")))
+    rt = threading.Thread(target=lambda: out.update(mgr.release_device("COM0")), daemon=True)
     rt.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
@@ -211,12 +211,12 @@ def test_bridge_down_goes_recovering_then_attaching(tmp_path, long_drain):
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
     mgr._devices[BY_ID] = object()
-    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"))
+    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t.start()
     time.sleep(0.05)
     spawned = []
     mgr._spawn_attach = lambda by_id: spawned.append(by_id)
-    th = threading.Thread(target=lambda: mgr._handle_bridge_down(s.session_id, b, "io error"))
+    th = threading.Thread(target=lambda: mgr._handle_bridge_down(s.session_id, b, "io error"), daemon=True)
     th.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
@@ -231,10 +231,10 @@ def test_device_removed_goes_recovering_then_detached(tmp_path, long_drain):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
-    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"))
+    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t.start()
     time.sleep(0.05)
-    th = threading.Thread(target=lambda: mgr._detach_by_id(BY_ID, reason="DEVICE_REMOVED"))
+    th = threading.Thread(target=lambda: mgr._detach_by_id(BY_ID, reason="DEVICE_REMOVED"), daemon=True)
     th.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
@@ -249,10 +249,10 @@ def test_clear_and_bind_use_recovering_during_drain(tmp_path):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
-    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"))
+    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t.start()
     time.sleep(0.05)
-    th = threading.Thread(target=lambda: mgr.clear_session("COM0"))
+    th = threading.Thread(target=lambda: mgr.clear_session("COM0"), daemon=True)
     th.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
@@ -263,10 +263,10 @@ def test_clear_and_bind_use_recovering_during_drain(tmp_path):
     gate2 = threading.Event()
     port2 = FakePort(block=gate2)
     mgr, s, b = _ready_with_port(tmp_path, port2)
-    t2 = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"))
+    t2 = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t2.start()
     time.sleep(0.05)
-    th2 = threading.Thread(target=lambda: mgr.bind_session("COM0", "/dev/serial/by-id/NEW"))
+    th2 = threading.Thread(target=lambda: mgr.bind_session("COM0", "/dev/serial/by-id/NEW"), daemon=True)
     th2.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
@@ -282,8 +282,8 @@ def test_duplicate_release_starts_single_drain(tmp_path):
     calls = []
     # spy on bridge.begin_drain
     b.begin_drain = lambda *args, **kwargs: calls.append(args)
-    t1 = threading.Thread(target=lambda: mgr.release_device("COM0"))
-    t2 = threading.Thread(target=lambda: mgr.release_device("COM0"))
+    t1 = threading.Thread(target=lambda: mgr.release_device("COM0"), daemon=True)
+    t2 = threading.Thread(target=lambda: mgr.release_device("COM0"), daemon=True)
     t1.start()
     t2.start()
     time.sleep(0.05)
@@ -297,10 +297,10 @@ def test_no_reopen_before_receipt(tmp_path):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
-    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"))
+    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t.start()
     time.sleep(0.05)
-    rt = threading.Thread(target=lambda: mgr.release_device("COM0"))
+    rt = threading.Thread(target=lambda: mgr.release_device("COM0"), daemon=True)
     rt.start()
     time.sleep(0.05)
     assert hasattr(mgr, "_draining_by_ids") and BY_ID in mgr._draining_by_ids
@@ -360,7 +360,7 @@ def test_release_drain_deadline_includes_lock_wait(tmp_path, short_drain):
             lock_held.set()
             time.sleep(0.3)
 
-    threading.Thread(target=hold_lock).start()
+    threading.Thread(target=hold_lock, daemon=True).start()
     assert lock_held.wait(EVENT_WAIT_S)
     t0 = time.monotonic()
     r = mgr.release_device("COM0")
@@ -499,9 +499,9 @@ def test_drain_abort_mapping_survives_settle_race(tmp_path):
     orig_settle = getattr(b, "tx_settle", lambda c: b._tx_accounts.pop(c, None))
     b.tx_settle = lambda c: (settled.append(c), orig_settle(c))
     barrier = threading.Barrier(2)
-    t1 = threading.Thread(target=lambda: (barrier.wait(), b.tx_settle("c_done")))
+    t1 = threading.Thread(target=lambda: (barrier.wait(), b.tx_settle("c_done")), daemon=True)
     out = {}
-    t2 = threading.Thread(target=lambda: (barrier.wait(), out.update(mgr._map_aborted_result("c_fg", {"ok": False}, bridge=b, aborted_by_drain=True))))
+    t2 = threading.Thread(target=lambda: (barrier.wait(), out.update(mgr._map_aborted_result("c_fg", {"ok": False}, bridge=b, aborted_by_drain=True))), daemon=True)
     t1.start()
     t2.start()
     join_or_fail(t1)
@@ -755,7 +755,7 @@ def test_shutdown_waits_inflight_attach_before_wal_close(tmp_path, monkeypatch):
         finally:
             stop_finished.set()
 
-    stopper = threading.Thread(target=stop_service)
+    stopper = threading.Thread(target=stop_service, daemon=True)
     stopper.start()
     try:
         assert shutdown_waiting.wait(EVENT_WAIT_S), "shutdown 未走到等待 attach worker"
@@ -793,7 +793,7 @@ def test_release_persist_failure_keeps_blocking(tmp_path, monkeypatch, long_drai
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
-    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"))
+    t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t.start()
     time.sleep(0.05)
     monkeypatch.setattr(mgr, "_save_state", lambda: (_ for _ in ()).throw(OSError("disk error")))
@@ -805,7 +805,7 @@ def test_release_persist_failure_keeps_blocking(tmp_path, monkeypatch, long_drai
         except OSError as e:
             out["err"] = str(e)
 
-    rt = threading.Thread(target=do_release)
+    rt = threading.Thread(target=do_release, daemon=True)
     rt.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
