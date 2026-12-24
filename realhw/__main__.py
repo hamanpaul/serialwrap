@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from . import cases  # noqa: F401  # import 觸發 case 註冊
-from . import deployed_content, drivers, frontends, harness, preflight
+from . import deployed_content, drivers, frontends, harness, preflight, subject
 
 
 def _sha256_or_none(path: Path) -> str | None:
@@ -101,6 +101,11 @@ def main(argv: list[str] | None = None) -> int:
             cross_os_detail=cross_os_detail,
         )
         ok, problems = preflight.evaluate(checks)
+        # C8：受測 daemon 的身分；設了 candidate_bundle 而與它不同時整場拒跑。
+        daemon_subject, refusals, daemon_live = subject.inspect(cfg, resolved, daemon_status)
+        if refusals:
+            ok = False
+            problems.extend(refusals)
         for p in problems:
             print(f"[preflight] {p}")
         if not ok:
@@ -116,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
                 "daemon_identity": {"pid": daemon_status.get("pid"),
                                     "version": daemon_version,
                                     "image_path": None, "image_sha256": None},
+                "subject": daemon_subject,
                 "contract_revision": None,
                 "cases_yaml_sha256": None,
                 "cross_os_guard": cross_os_guard,
@@ -144,8 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         deployed_start = harness.measure_deployed(resolved)
         install = Path(deployed_start["install_dir"]) if deployed_start.get("install_dir") else None
         pid = daemon_status.get("pid")
-        live = [deployed_content.live_daemon(int(pid), install)] if pid else []
-        daemon_live = live[0] if live else None
+        live = [daemon_live] if daemon_live else []
         meta = {
             "version": version,
             "git": git,
@@ -156,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             "daemon_identity": {"pid": pid, "version": daemon_version,
                                 "image_path": daemon_live.get("image_path") if daemon_live else None,
                                 "image_sha256": daemon_live.get("image_sha256") if daemon_live else None},
+            "subject": daemon_subject,
             "contract_revision": _contract_revision(Path(__file__).resolve().parent.parent),
             "cases_yaml_sha256": _sha256_or_none(
                 Path(__file__).resolve().parent.parent / "tests/acceptance/cases.yaml"),

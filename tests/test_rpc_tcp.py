@@ -7,6 +7,7 @@ import pytest
 
 from sw_core.rpc_win import TcpRpcServer, _parse_tcp
 from sw_core.client import rpc_call
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 pytestmark = [pytest.mark.core_portable]
 
@@ -73,6 +74,6 @@ def test_tcp_rpc_round_trip():
         assert resp["got"] == {"x": 1}
     finally:
         # 先正確關閉 server，再解除 _stop_ev 讓 run() 自然結束
-        asyncio.run_coroutine_threadsafe(server.stop(), loop).result(timeout=2.0)
+        asyncio.run_coroutine_threadsafe(server.stop(), loop).result(timeout=EVENT_WAIT_S)
         loop.call_soon_threadsafe(_stop_ev.set)
-        t.join(timeout=2.0)
+        join_or_fail(t)

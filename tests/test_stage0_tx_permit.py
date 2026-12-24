@@ -7,7 +7,7 @@
 `_expire_interactive_leases_tick()`、`DRAIN_FENCE_ACQUIRE_S`。
 
 規則：
-- 跨 thread 情境一律以 threading.Event 同步，每個等待帶 2 s 上限（`_join`／`_wait_until`）。
+- 跨 thread 情境一律以 threading.Event 同步；等待上限只當安全網（`_join`／`_wait_until`，見 `wait_limits.py`）。
 - seam（`_after_tx_authorize`／`_inside_tx_submit`）以 `_Pause` 停住 writer thread。
 - 「零 TX」以 `port.writes` 與 `dir == "TX"` 的 WAL 記錄同時斷言。
 """
@@ -19,6 +19,7 @@ import base64
 import contextlib
 import errno
 import json
+import math
 import os
 import threading
 import time
@@ -29,6 +30,7 @@ import pytest
 
 import sw_core.uart_io as uio
 from stage0_fakes import FakePort, ScriptedWrite, make_bridge, make_manager, make_profile, wal_records
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail, join_reprobe_or_fail
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -93,7 +95,7 @@ def _spawn(fn: Any, *args: Any, **kwargs: Any) -> tuple[threading.Thread, dict[s
     return t, box
 
 
-def _join(t: threading.Thread, box: dict[str, Any], timeout: float = 2.0) -> dict[str, Any]:
+def _join(t: threading.Thread, box: dict[str, Any], timeout: float = EVENT_WAIT_S) -> dict[str, Any]:
     t.join(timeout)
     assert not t.is_alive(), "執行緒未在時限內返回（疑似死鎖或仍被 seam 阻擋）"
     return box
@@ -107,7 +109,7 @@ def _outcome(box: dict[str, Any]) -> Any:
     return box["ret"]
 
 
-def _wait_until(pred: Any, timeout: float = 2.0) -> None:
+def _wait_until(pred: Any, timeout: float = EVENT_WAIT_S) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if pred():
@@ -133,13 +135,52 @@ class _Pause:
             hit = self._count == self._nth
         if hit:
             self.reached.set()
-            self._go.wait(2.0)
+            self._go.wait(GATE_HOLD_S)
 
     def wait_reached(self) -> None:
-        assert self.reached.wait(2.0), "writer 未抵達 seam"
+        assert self.reached.wait(EVENT_WAIT_S), "writer 未抵達 seam"
 
     def resume(self) -> None:
         self._go.set()
+
+
+class _ContendedLock:
+    """包住 `_tx_fence_lock`：有人嘗試取鎖就設 `contended`，讓「被鎖擋住」有明確事件可等。"""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.contended = threading.Event()
+
+    def acquire(self, *args: Any, **kwargs: Any) -> bool:
+        self.contended.set()
+        return self._inner.acquire(*args, **kwargs)
+
+    def release(self) -> None:
+        self._inner.release()
+
+    def locked(self) -> bool:
+        return self._inner.locked()
+
+    def __enter__(self) -> "_ContendedLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+class _WaitBoundLock(_ContendedLock):
+    """記錄每次取鎖要求的等待上限，以及呼叫端當下是否持有 manager `_lock`；沒有上限記為無限大。"""
+
+    def __init__(self, inner: Any, owner_lock: Any, records: list[tuple[float, bool]]) -> None:
+        super().__init__(inner)
+        self._owner_lock = owner_lock
+        self._records = records
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        bound = 0.0 if not blocking else (math.inf if timeout < 0 else timeout)
+        self._records.append((bound, self._owner_lock._is_owned()))
+        return super().acquire(blocking, timeout)
 
 
 def _ready(
@@ -300,6 +341,19 @@ def _send_system(bridge: Any, permit: Any, cmd: str = "") -> None:
         bridge.send_command(cmd, source="system")
 
 
+def _spy_nonce_waits(bridge: Any) -> list[Any]:
+    """記錄有沒有走到 nonce／prompt 等待（`wait_for_regex_from`）。"""
+    calls: list[Any] = []
+    real = bridge.wait_for_regex_from
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    bridge.wait_for_regex_from = spy
+    return calls
+
+
 def _nonce_responder(holder: dict[str, Any]) -> Any:
     """FakePort on_write：收到 `echo __READY__<nonce>` 即於同步 RX 回應（holder["b"] 於建立後填入）。"""
 
@@ -358,7 +412,7 @@ def test_quiet_armed_by_other_thread_after_authorize_before_submit_zero_tx(tmp_p
     t, box = _spawn(b.send_bytes, ECHO, source="agent:x", cmd_id="c1", permit=_permit("c1", 4, "agent"))
     pause.wait_reached()
     arm, arm_box = _spawn(s.arm_boot_quiet)
-    _join(arm, arm_box, timeout=0.5)  # writer 不持 TX fence 鎖：arm 必須立即返回
+    _join(arm, arm_box)  # writer 不持 TX fence 鎖：seam 仍扣住 writer 時 arm 就要返回
     pause.resume()
     _join(t, box)
     assert _outcome(box) == _tx_result("not_submitted", 0, len(ECHO), "quiet")
@@ -398,7 +452,7 @@ def test_interactive_lease_handoff_after_authorize_before_submit_zero_tx(tmp_pat
         return mgr.interactive_open("COM0", owner="agent:B", timeout_s=30.0)
 
     h, hbox = _spawn(handoff)
-    _join(h, hbox, timeout=1.0)
+    _join(h, hbox)
     assert hbox["ret"]["ok"] is True
     b_id = hbox["ret"]["interactive_id"]
     pause.resume()
@@ -417,13 +471,16 @@ def test_invalidation_during_submit_waits_and_counts_committed(tmp_path: Path) -
     pause = _Pause(b, seam="_inside_tx_submit")
     t, box = _spawn(b.send_bytes, ECHO, source="agent:x", cmd_id="c1", permit=_permit("c1", 4, "agent"))
     pause.wait_reached()
+    fence = b._tx_fence_lock = _ContendedLock(b._tx_fence_lock)
     arm, arm_box = _spawn(s.arm_boot_quiet)
+    assert fence.contended.wait(EVENT_WAIT_S), "arm 未走到取 _tx_fence_lock"
+    # 判準：此處要求「仍在阻塞」，沒有完成事件可等；已先等到明確的進入阻塞點事件，短觀察窗只用來確認
     arm.join(0.2)
     assert arm.is_alive(), "arm 不得在提交臨界區（持 _tx_fence_lock）內返回"
     assert b._gate_quiet is False
     pause.resume()
     _join(t, box)
-    _join(arm, arm_box, timeout=1.0)
+    _join(arm, arm_box)
     assert _outcome(box) == _tx_result("completed", len(ECHO), len(ECHO))
     assert port.writes == [ECHO]
     tx = _tx_records(mgr._wal)
@@ -444,14 +501,14 @@ def test_quiet_between_partial_chunks_stops_tail(tmp_path: Path, monkeypatch: py
 
     def fake_wait(timeout: float | None = None) -> bool:
         in_backoff.set()
-        resume.wait(2.0)
+        resume.wait(GATE_HOLD_S)
         return False
 
     monkeypatch.setattr(b._tx_cancel, "wait", fake_wait)
     t, box = _spawn(b.send_bytes, b"abcdef", source="agent:x", cmd_id="c1", permit=_permit("c1", 4, "agent"))
-    assert in_backoff.wait(2.0), "writer 未進入 EAGAIN backoff"
+    assert in_backoff.wait(EVENT_WAIT_S), "writer 未進入 EAGAIN backoff"
     arm, arm_box = _spawn(s.arm_boot_quiet)
-    _join(arm, arm_box, timeout=0.5)  # backoff 期間不得持 TX 鎖
+    _join(arm, arm_box)  # backoff 期間不得持 TX 鎖：writer 仍扣住時就要返回
     resume.set()
     _join(t, box)
     assert _outcome(box) == _tx_result("completed", 2, 6, "revoked:quiet")
@@ -487,7 +544,9 @@ def test_os_write_always_inside_tx_fence_lock(tmp_path: Path, monkeypatch: pytes
 
         th = threading.Thread(target=try_acquire)
         th.start()
-        th.join(1.0)
+        th.join(EVENT_WAIT_S)
+        if th.is_alive():
+            violations.append("try_acquire 執行緒未結束")
         if probe.get("got"):
             violations.append("其他 thread 取得 _tx_fence_lock")
             b._tx_fence_lock.release()
@@ -513,13 +572,13 @@ def test_tx_fence_lock_not_held_during_backoff(tmp_path: Path, monkeypatch: pyte
 
     def fake_wait(timeout: float | None = None) -> bool:
         in_backoff.set()
-        resume.wait(2.0)
+        resume.wait(GATE_HOLD_S)
         return b._tx_cancel.is_set()  # 與 Event.wait 語意相同：被 drain 設定時回 True
 
     monkeypatch.setattr(b._tx_cancel, "wait", fake_wait)
     t, box = _spawn(b.send_bytes, ECHO, source="agent:x", cmd_id="c1", permit=_permit("c1", 4, "agent"))
-    assert in_backoff.wait(2.0), "writer 未進入 EAGAIN backoff"
-    assert b._tx_fence_lock.acquire(timeout=0.1) is True, "EAGAIN backoff 期間不得持 _tx_fence_lock"
+    assert in_backoff.wait(EVENT_WAIT_S), "writer 未進入 EAGAIN backoff"
+    assert b._tx_fence_lock.acquire(timeout=EVENT_WAIT_S) is True, "EAGAIN backoff 期間不得持 _tx_fence_lock"
     b._tx_fence_lock.release()
     b.begin_drain(5, preserve_consoles=False)
     resume.set()
@@ -533,18 +592,21 @@ def test_windows_guarded_write_stall_reports_drain_stalled_on_time(tmp_path: Pat
     mgr, s, b = _ready(tmp_path, port, generation=4)
     t, box = _spawn(b.send_bytes, b"abc", source="agent:x", cmd_id="c1", permit=_permit("c1", 4, "agent"))
     _wait_until(lambda: port.writes == [b"abc"] and b._tx_fence_lock.locked())
+    # 卡住的 writer 持有這兩個鎖：release 執行緒持 manager _lock 時對它們的等待上限逐筆記下
+    lock_waits: list[tuple[float, bool]] = []
+    b._tx_fence_lock = _WaitBoundLock(b._tx_fence_lock, mgr._lock, lock_waits)
+    b._write_lock = _WaitBoundLock(b._write_lock, mgr._lock, lock_waits)
     timer = threading.Timer(3.5, gate.set)  # 模擬 Windows 寫入卡住 >3 s
     timer.start()
-    probe: dict[str, Any] = {}
+    lock_held_while_draining: list[bool] = []
+    real_finish_drain = b.finish_drain
 
-    def probe_lock() -> None:
-        probe["got"] = mgr._lock.acquire(timeout=0.5)
-        probe["at"] = time.monotonic()
-        if probe["got"]:
-            mgr._lock.release()
+    def observed_finish_drain(*args: Any, **kwargs: Any) -> Any:
+        # release 執行緒走到 drain 等待時，直接查它是否還持有 manager _lock（不靠取鎖耗時推斷）
+        lock_held_while_draining.append(mgr._lock._is_owned())
+        return real_finish_drain(*args, **kwargs)
 
-    probe_timer = threading.Timer(0.2, probe_lock)
-    probe_timer.start()
+    b.finish_drain = observed_finish_drain
     t0 = time.monotonic()
     r = mgr.release_device("COM0")
     el = time.monotonic() - t0
@@ -555,25 +617,31 @@ def test_windows_guarded_write_stall_reports_drain_stalled_on_time(tmp_path: Pat
         "drain_timeout_epoch": 4,
     }
     assert 2.9 <= el < 3.4, f"drain 期限應自請求起算 3 s，實際 {el:.2f}s（舊實作 ≥ 6.5 s）"
-    probe_timer.join(1.0)
-    assert probe.get("got") is True
-    assert probe["at"] - t0 < 0.5, "manager _lock 不得跨 fence 等待"
+    assert lock_held_while_draining == [False], "manager _lock 不得跨 fence 等待"
+    waits_under_lock = [bound for bound, owned in lock_waits if owned]
+    assert waits_under_lock, "release 未在持 manager _lock 時碰過 writer 持有的鎖，下一條檢查會空過"
+    # 判準：持 manager _lock 時允許的取鎖等待總上限不到 0.5 秒（看要求的 timeout，不量耗時）
+    assert sum(waits_under_lock) < 0.5, f"manager _lock 不得跨 fence 等待：{waits_under_lock}"
     assert port.close_calls == 0
     assert b.drain_pending is True
     assert port.cancel_write_calls == 1
     assert mgr.attach_device("COM0")["error_code"] == "SESSION_RECOVERING"
     with pytest.raises(RuntimeError):
         b.start()  # 回條前不得重開 handle
-    _wait_until(lambda: s.state == "RELEASED", timeout=2.0)
+    _wait_until(lambda: s.state == "RELEASED")
     assert port.close_calls == 1
     _join(t, box)
     tx = [x for x in _tx_records(mgr._wal) if x.get("cmd_id") == "c1"]
     assert len(tx) == 1 and tx[0]["len"] == 3  # guard 內已交 OS 的段照實記錄
-    timer.join(1.0)
+    join_or_fail(timer)
 
 
-def test_begin_drain_fence_acquire_bounded_and_freezes_tail(tmp_path: Path) -> None:
+def test_begin_drain_fence_acquire_bounded_and_freezes_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fence_s = _load("sw_core.constants", "DRAIN_FENCE_ACQUIRE_S")
+    # 產品 drain 期限自 begin_drain 起算，中間隔著兩個外層 join；須比外層長。
+    monkeypatch.setattr("sw_core.constants.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
     gate = threading.Event()
     port = FakePort(block=gate, block_in_guard=True)
     b, wal = make_bridge(tmp_path, port=port)
@@ -600,7 +668,7 @@ def test_begin_drain_fence_acquire_bounded_and_freezes_tail(tmp_path: Path) -> N
     _wait_until(lambda: b.owner_gen == owner_gen + 1)
     assert port.writes == [b"abc"]
     assert len(_tx_records(wal)) == 1
-    rec = b.finish_drain(1.0)
+    rec = b.finish_drain(EVENT_WAIT_S)
     assert rec is not None and rec.handle_closed is True
 
 
@@ -620,7 +688,7 @@ def test_pyserial_chunked_write_drain_stops_after_inflight_chunk(tmp_path: Path)
         def write(self, data: bytes) -> int:
             calls.append(bytes(data))
             if len(calls) == 1:
-                release.wait(2.0)  # 第一段阻塞於 pyserial 寫入（持 fence 鎖）
+                release.wait(GATE_HOLD_S)  # 第一段阻塞於 pyserial 寫入（持 fence 鎖）
             return len(data)
 
         def cancel_write(self) -> None:
@@ -684,7 +752,11 @@ def test_posix_partial_cancel_keeps_cancelled_reason(monkeypatch: pytest.MonkeyP
     assert calls == [b"abcdef"]
 
 
-def test_release_after_dequeue_before_write_zero_tx(tmp_path: Path) -> None:
+def test_release_after_dequeue_before_write_zero_tx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 產品 drain 期限包在下面外層等待裡：逾時會改回 DRAIN_STALLED，須比外層長。
+    monkeypatch.setattr("sw_core.session_manager.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
     port = FakePort()
     mgr, s, b = _ready(tmp_path, port)
     pause = _Pause(b)
@@ -765,7 +837,7 @@ def test_cancel_between_dequeue_and_manager_registration_zero_tx(
         completion_regex: str | None = None,
     ) -> dict[str, Any]:
         dequeued.set()
-        assert continue_worker.wait(2.0)
+        assert continue_worker.wait(GATE_HOLD_S)
         return mgr.execute_command(
             session_id,
             command,
@@ -786,7 +858,7 @@ def test_cancel_between_dequeue_and_manager_registration_zero_tx(
         mode=mode,
         timeout_s=0.1,
     )["cmd_id"]
-    assert dequeued.wait(1.0)
+    assert dequeued.wait(EVENT_WAIT_S)
     assert arb.cancel(cmd_id)["status"] == "canceled"
     continue_worker.set()
     _wait_until(lambda: arb._running.get(s.session_id) is None)
@@ -816,6 +888,7 @@ def test_interactive_open_command_expired_before_submit_zero_tx(tmp_path: Path) 
     port = FakePort()
     mgr, s, b = _ready(tmp_path, port)
     b._after_tx_authorize = lambda: mgr._expire_interactive_leases_tick(
+        # 傳給產品的假 now（讓 lease 判定為過期），不是測試等待
         now=time.monotonic() + 1.0
     )
 
@@ -917,7 +990,7 @@ def test_interactive_permit_before_quiet_rearm_rejected_then_resend_ok(tmp_path:
     t, box = _spawn(mgr.interactive_send, a_id, data="ctrl-c", encoding="key")
     pause.wait_reached()
     rearm, rbox = _spawn(s.arm_boot_quiet)  # 模擬倒數行再次 arm quiet（bump owner_gen）
-    _join(rearm, rbox, timeout=1.0)
+    _join(rearm, rbox)
     pause.resume()
     _join(t, box)
     if "exc" in box:
@@ -1123,7 +1196,7 @@ def test_login_probe_quiet_armed_after_precheck_before_submit_zero_tx(tmp_path: 
     t, box = _spawn(_send_system, b, permit)
     pause.wait_reached()
     rx, rbox = _spawn(b._on_rx_data, BANNER)
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     assert s.boot_quiet_active() is True
     assert s.login_gen == 2
     assert b._gate_login_gen_floor == 2
@@ -1143,7 +1216,7 @@ def test_attach_probe_banner_after_precheck_sends_no_login_bytes(tmp_path: Path,
     t, box = _spawn(mgr._probe_existing_bridge, s, b)
     pause.wait_reached()
     rx, rbox = _spawn(b._on_rx_data, BANNER)
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     pause.resume()
     _join(t, box)
     for line in (b"login: ", b"Password: ", b"root@prplOS:/# "):
@@ -1318,7 +1391,7 @@ def test_password_not_sent_when_quiet_arms_before_secret_submit(tmp_path: Path, 
     t, box = _spawn(mgr._probe_existing_bridge, s, b)
     pause.wait_reached()
     rx, rbox = _spawn(b._on_rx_data, BANNER)
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     pause.resume()
     _join(t, box)
     assert port.writes == [b"\n", b"root\n"]
@@ -1337,7 +1410,7 @@ def test_ready_reconfirm_probe_quiet_rearmed_after_precheck_zero_tx(tmp_path: Pa
     t, box = _spawn(mgr._probe_existing_bridge, s, b)
     pause.wait_reached()
     rx, rbox = _spawn(b._on_rx_data, BANNER)  # re-arm
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     pause.resume()
     _join(t, box)
     assert port.writes == []
@@ -1356,7 +1429,7 @@ def test_login_run_superseded_after_precheck_stale_login_gen_zero_tx(tmp_path: P
     ta, boxa = _spawn(_send_system, b, permit_a)
     pause.wait_reached()
     holder, hbox = _spawn(_begin_login, mgr, s)  # 另一 run 持 _lock 取得新 permit
-    _join(holder, hbox, timeout=0.5)
+    _join(holder, hbox)
     permit_b = hbox["ret"]
     assert permit_b.login_gen == 2
     assert b._gate_login_gen_floor == 2
@@ -1402,7 +1475,10 @@ def test_login_probe_quiet_armed_during_submit_counts_committed(tmp_path: Path) 
     t, box = _spawn(_send_system, b, permit)
     pause.wait_reached()
     assert b._gate_probe_quiet_until == 0.0
+    fence = b._tx_fence_lock = _ContendedLock(b._tx_fence_lock)
     rx, rbox = _spawn(b._on_rx_data, BANNER)
+    assert fence.contended.wait(EVENT_WAIT_S), "banner 未走到取 _tx_fence_lock"
+    # 判準：此處要求「仍在阻塞」，沒有完成事件可等；已先等到明確的進入阻塞點事件，短觀察窗只用來確認
     rx.join(0.2)
     assert rx.is_alive(), "banner 不得在提交臨界區內完成（持 _tx_fence_lock）"
     pause.resume()
@@ -1411,7 +1487,7 @@ def test_login_probe_quiet_armed_during_submit_counts_committed(tmp_path: Path) 
     assert port.writes == [b"\n"]
     tx = _tx_records(mgr._wal)
     assert len(tx) == 1 and tx[0]["len"] == 1
-    _join(rx, rbox, timeout=1.0)
+    _join(rx, rbox)
     with pytest.raises(_incomplete_error()) as ei:
         with b.system_permit(permit):
             b.send_command("root", source="system")
@@ -1430,7 +1506,7 @@ def test_console_unlock_login_not_blocked_by_banner(tmp_path: Path) -> None:
     t, box = _spawn(_send_system, b, permit)
     pause.wait_reached()
     rx, rbox = _spawn(b._on_rx_data, b"CFE version 1.0\r\nU-Boot 2024.04\r\n")
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     assert b._gate_probe_quiet_until == 0.0
     assert s.login_gen == g0
     assert b._gate_login_gen_floor == f0
@@ -1506,7 +1582,7 @@ def test_recover_key_quiet_armed_after_precheck_zero_tx(
     )
     pause.wait_reached()  # CTRL-C 通過迴圈內 pre-check 後停在 seam
     rx, rbox = _spawn(b._on_rx_data, BANNER)
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     pause.resume()
     _join(t, box)
     assert port.writes == []  # 無 \x03／\x04 交 OS
@@ -1628,7 +1704,7 @@ def test_reprobe_worker_login_uses_system_probe_permit(
     spy = _spy_bridge(bridge, monkeypatch)
 
     mgr._spawn_reprobe_probe(session.session_id, bridge)
-    mgr.join_reprobe_workers(timeout=2.0)
+    join_reprobe_or_fail(mgr)
 
     assert session.state == "READY"
     assert spy.permits
@@ -1662,8 +1738,9 @@ def test_reboot_recovery_login_uses_system_probe_permit(
     session.recovering = True
     spy = _spy_bridge(bridge, monkeypatch)
 
-    mgr._spawn_reboot_recovery(session.session_id, timeout_s=2.0)
-    _wait_until(lambda: session.state == "READY" and not session.recovering, timeout=2.0)
+    # recovery 期限包在下面外層等待裡：逾時會放棄登入，須比外層長。
+    mgr._spawn_reboot_recovery(session.session_id, timeout_s=GATE_HOLD_S)
+    _wait_until(lambda: session.state == "READY" and not session.recovering)
 
     assert spy.permits
     assert len({permit.login_gen for permit in spy.permits}) == 1
@@ -1792,11 +1869,13 @@ def test_self_test_probe_quiet_armed_after_precheck_before_submit_zero_tx(tmp_pa
     t, box = _spawn(mgr.self_test, "COM0", timeout_s=2.0)
     pause.wait_reached()
     rx, rbox = _spawn(b._on_rx_data, BANNER)
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     assert s.boot_quiet_active() is True
     assert b._gate_self_test_quiet_until == s.boot_quiet_until
+    nonce_waits = _spy_nonce_waits(b)
     pause.resume()
-    _join(t, box, timeout=0.5)  # 不得等待 nonce 的 2 s
+    _join(t, box)
+    assert nonce_waits == []  # 不得等待 nonce 的 2 s
     r = box["ret"]
     assert port.writes == []
     assert [x for x in _tx_records(mgr._wal) if x.get("source") == "system:self_test"] == []
@@ -1826,14 +1905,16 @@ def test_self_test_probe_console_unlock_banner_after_precheck_zero_tx(tmp_path: 
     t, box = _spawn(mgr.self_test, "COM0", timeout_s=2.0)
     pause.wait_reached()
     rx, rbox = _spawn(b._on_rx_data, b"CFE version 1.0\r\nU-Boot 2024.04\r\n")
-    _join(rx, rbox, timeout=0.5)
+    _join(rx, rbox)
     assert s.boot_quiet_active() is True
     assert b._gate_probe_quiet_until == 0.0  # login FSM 不被擋（同 console unlock 基線）
     assert s.login_gen == g0
     assert b._gate_login_gen_floor == f0
     assert b._gate_self_test_quiet_until == s.boot_quiet_until
+    nonce_waits = _spy_nonce_waits(b)
     pause.resume()
-    _join(t, box, timeout=0.5)
+    _join(t, box)
+    assert nonce_waits == []  # 不得等待 nonce 的 2 s
     assert "quiet" in [reason for _permit_obj, reason in guard_records]
     assert port.writes == []
     r = box["ret"]
@@ -1847,13 +1928,16 @@ def test_self_test_probe_quiet_armed_during_submit_counts_committed(tmp_path: Pa
     pause = _Pause(b, seam="_inside_tx_submit")
     t, box = _spawn(mgr.self_test, "COM0", timeout_s=0.3)
     pause.wait_reached()
+    fence = b._tx_fence_lock = _ContendedLock(b._tx_fence_lock)
     rx, rbox = _spawn(b._on_rx_data, BANNER)
+    assert fence.contended.wait(EVENT_WAIT_S), "banner 未走到取 _tx_fence_lock"
+    # 判準：此處要求「仍在阻塞」，沒有完成事件可等；已先等到明確的進入阻塞點事件，短觀察窗只用來確認
     rx.join(0.2)
     assert rx.is_alive(), "banner 不得在提交臨界區內完成"
     assert b._gate_self_test_quiet_until == 0.0
     pause.resume()
     _join(t, box)
-    _join(rx, rbox, timeout=1.0)
+    _join(rx, rbox)
     assert len(port.writes) == 1
     probe = port.writes[0]
     assert probe.startswith(b"echo __READY__")  # 已提交的 probe 照實計、不宣稱撤回
@@ -1871,11 +1955,13 @@ def test_self_test_probe_permit_shape_ok_path_unchanged(tmp_path: Path, monkeypa
     mgr, s, b = _ready(tmp_path, port, state="READY")
     holder["b"] = b
     spy = _spy_bridge(b, monkeypatch)
+    nonce_waits = _spy_nonce_waits(b)
     g0 = s.login_gen
     f0 = b._gate_login_gen_floor
     r = mgr.self_test("COM0", timeout_s=2.0)
     assert r["classification"] == "OK"
     assert r["probe_ok"] is True
+    assert nonce_waits  # 正對照：nonce 確實經由被 spy 的方法等待，其他案例的 `== []` 才有意義
     assert s.ready_reconfirm_pending is False
     assert len(port.writes) == 1
     nonce = port.writes[0][len(b"echo __READY__") : -1].decode()

@@ -162,6 +162,7 @@ fn device(by_id: &str, real_path: &str) -> (String, DeviceInfo) {
         DeviceInfo {
             by_id: by_id.to_string(),
             real_path: real_path.to_string(),
+            aliases: Vec::new(),
         },
     )
 }

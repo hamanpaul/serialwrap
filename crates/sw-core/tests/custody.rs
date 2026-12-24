@@ -1750,6 +1750,15 @@ const DR7_REAL: &str = "/dev/ttyG";
 fn dr7_formal_parked_rig(
     gate: Option<Arc<AdmissionGate>>,
 ) -> (ManagerRig, sw_pal::fakes::serial::FakeDevice, u64) {
+    dr7_formal_parked_rig_with(gate, false)
+}
+
+/// `dr7_formal_parked_rig` 的變體：`com0_placeholder` 時 COM0 的 YAML target 寫佔位值、從未綁定過（不插 usb-A），
+/// 維持 DETACHED；BC-34 起只有這類 target 與動態 session 會被未知裝置（usb-G 的續行作業）改綁。
+fn dr7_formal_parked_rig_with(
+    gate: Option<Arc<AdmissionGate>>,
+    com0_placeholder: bool,
+) -> (ManagerRig, sw_pal::fakes::serial::FakeDevice, u64) {
     use sw_core::state_store::{LoadedState, ReleasedRow};
     let mut loaded = LoadedState::default();
     loaded.released.insert(
@@ -1761,15 +1770,28 @@ fn dr7_formal_parked_rig(
             reason: PyValue::Str("manual".to_string()),
         },
     );
-    let yaml = manager_yaml(&["{com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}"]);
-    let primary = Some(("/s/by-id/usb-A", "/dev/ttyOLD"));
+    let (yaml, primary) = if com0_placeholder {
+        (manager_yaml(&["{com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: placeholder}"]), None)
+    } else {
+        (
+            manager_yaml(&["{com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}"]),
+            Some(("/s/by-id/usb-A", "/dev/ttyOLD")),
+        )
+    };
     let m = match gate {
         Some(gate) => ManagerRig::with_admission_gate(&yaml, loaded, primary, gate),
         None => ManagerRig::with(&yaml, loaded, primary),
     };
     let dev = m.add_device_at(DR7_BY_ID, DR7_REAL);
     install_shell_replies(&dev);
-    let m = m.ready();
+    let m = if com0_placeholder {
+        m.mgr.update_devices(&m.snapshot());
+        m.mgr.bootstrap_attach();
+        m.wait_state("COM0", "DETACHED");
+        m
+    } else {
+        m.ready()
+    };
     let placeholder = m.mgr.resolve(DR7_PLACEHOLDER_SID).expect("B3 的 RELEASED 佔位");
     assert_eq!(m.mgr.released_placeholder(&placeholder), Some(true));
 
@@ -1998,7 +2020,7 @@ fn test_parked_continuation_bind_claims_same_token_and_settles_on_release_close(
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let bind_mgr = m.mgr.clone();
     let bind_sid = full_sid.clone();
@@ -2033,7 +2055,7 @@ fn test_parked_continuation_bind_claims_same_token_and_settles_on_release_close(
         DR7_BY_ID,
         Box::new(move || {
             let _ = fin_entered_tx.send(());
-            let _ = fin_go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &fin_go_rx);
         }),
     );
     let release_mgr = m.mgr.clone();
@@ -2142,7 +2164,7 @@ fn test_parked_continuation_bind_rebind_away_settles_claimed_close() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let bind_mgr = m.mgr.clone();
     let bind_sid = full_sid.clone();
@@ -2225,7 +2247,7 @@ fn test_birth_takeover_handoff_from_ledger_unplug_settles_claimed_close() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let placeholder = m.mgr.resolve(DR7_PLACEHOLDER_SID).expect("B3 的 RELEASED 佔位");
     let attached = m
@@ -2302,7 +2324,7 @@ fn test_parked_continuation_spawn_worker_cancelled_attach_dynamic_settles_taken_
         let on_b3 = std::thread::current().name() == Some(worker_name.as_str());
         if on_b3 && !fired.swap(true, Ordering::SeqCst) {
             let _ = entered_tx.send(());
-            let _ = go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
         }
     }));
     m.mgr.bootstrap_attach();
@@ -2861,7 +2883,7 @@ fn test_dr1_f5_formal_adopt_bridge_unwind_after_claim_reaper_drains() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let placeholder = m.mgr.resolve(DR7_PLACEHOLDER_SID).expect("B3 的 RELEASED 佔位");
     let attached = m
@@ -2929,7 +2951,7 @@ fn test_dr1_a_w2_handoff_new_actor_lane_full_keeps_handle_and_adopts() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let placeholder = m.mgr.resolve(DR7_PLACEHOLDER_SID).expect("B3 的 RELEASED 佔位");
     let attached = m
@@ -2999,7 +3021,7 @@ fn dr1_parked_bound_before_device_online(
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     m.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        let _ = sw_pal::fakes::settle::stall_recv("custody 測試鉤子停住", &go_rx);
     }));
     let bind_mgr = m.mgr.clone();
     let bind_sid = full_sid.clone();
@@ -3482,7 +3504,7 @@ fn dr2_online(m: &ManagerRig) -> Vec<(String, sw_pal::traits::DeviceInfo)> {
     if !snapshot.iter().any(|(k, _)| k == DR7_BY_ID) {
         snapshot.push((
             DR7_BY_ID.to_string(),
-            sw_pal::traits::DeviceInfo { by_id: DR7_BY_ID.to_string(), real_path: DR7_REAL.to_string() },
+            sw_pal::traits::DeviceInfo { by_id: DR7_BY_ID.to_string(), real_path: DR7_REAL.to_string(), aliases: Vec::new() },
         ));
     }
     snapshot
@@ -3937,9 +3959,10 @@ fn wp510r_i20_shutdown_parked_close_pause_respects_budget_and_late_receipt() {
 
 /// P8-849e605-1：parked 續行改綁後、BeginExternalAttach 之前插入正式 route release。
 /// Python 等 attach 作業真正完成關閉才設 done（origin/main:sw_core/session_manager.py:3188-3204、4320-4364）。
+/// BC-34：宣告真實裝置的 YAML target 不再被別的裝置改綁，續行改綁的對象改為從未綁定過的佔位 target COM0。
 fn i20_r2_unoffered_close(fail: bool, late: bool) {
     let _guard = SPAWN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (m, dev, token) = dr7_formal_parked_rig(None);
+    let (m, dev, token) = dr7_formal_parked_rig_with(None, true);
     let sid = m.mgr.resolve("COM0").unwrap();
     let snapshot: Vec<_> = m.snapshot().into_iter().filter(|(id, _)| id == DR7_BY_ID).collect();
     m.mgr.update_devices(&snapshot);

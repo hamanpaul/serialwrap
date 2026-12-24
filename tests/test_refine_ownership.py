@@ -18,6 +18,7 @@ from sw_core.session_manager import SessionManager
 from sw_core.uart_io import UARTBridge
 import sw_core.session_manager as sm_mod
 from sw_core.wal import WalWriter
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail
 import pytest
 
 
@@ -51,7 +52,7 @@ class RecordingBridge:
         self.tx.append(bytes(payload))
         if self.block_tx:
             self.tx_started.set()
-            if not self.release_tx.wait(5.0):
+            if not self.release_tx.wait(GATE_HOLD_S):
                 raise AssertionError(f"{self.name} TX barrier 未釋放")
 
     def send_command(self, command: str, *, source: str, cmd_id: str | None = None) -> None:
@@ -156,7 +157,7 @@ class TestRefineOwnership(unittest.TestCase):
             started.set()
             if len(calls) > 1:
                 return {"ok": True}
-            self.assertTrue(release.wait(5.0))
+            self.assertTrue(release.wait(GATE_HOLD_S))
             bridge.send_command("push-end", source=kwargs["source"])
             return {"ok": True}
 
@@ -167,10 +168,11 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager.file_push(
                         "COM0", local_path="/tmp/src", remote_path="/tmp/dst"
                     )
-                )
+                ),
+                daemon=True,
             )
             first.start()
-            self.assertTrue(started.wait(2.0), "第一個 push 未抵達 bridge barrier")
+            self.assertTrue(started.wait(EVENT_WAIT_S), "第一個 push 未抵達 bridge barrier")
             writes_before = len(self.bridge.tx)
 
             try:
@@ -198,10 +200,11 @@ class TestRefineOwnership(unittest.TestCase):
                 self.manager.execute_command(
                     "p:COM0", "echo first", "agent:a", "cmd-a"
                 )
-            )
+            ),
+            daemon=True,
         )
         first.start()
-        self.assertTrue(self.bridge.tx_started.wait(2.0), "第一個 command 未抵達 bridge barrier")
+        self.assertTrue(self.bridge.tx_started.wait(EVENT_WAIT_S), "第一個 command 未抵達 bridge barrier")
         writes_before = len(self.bridge.tx)
 
         with mock.patch("sw_core.file_transfer.pull_file", return_value={"ok": True}) as pull:
@@ -228,7 +231,7 @@ class TestRefineOwnership(unittest.TestCase):
 
         def hold_inner(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
             entered_inner.set()
-            self.assertTrue(release_inner.wait(5.0))
+            self.assertTrue(release_inner.wait(GATE_HOLD_S))
             return {"ok": True}
 
         def competing_pull(bridge: RecordingBridge, *_args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -242,10 +245,11 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager.execute_command(
                         "p:COM0", "echo first", "agent:a", "cmd-a", mode="interactive"
                     )
-                )
+                ),
+                daemon=True,
             )
             first.start()
-            self.assertTrue(entered_inner.wait(2.0), "command 未進入 inner barrier")
+            self.assertTrue(entered_inner.wait(EVENT_WAIT_S), "command 未進入 inner barrier")
             writes_before = len(self.bridge.tx)
 
             with mock.patch("sw_core.file_transfer.pull_file", side_effect=competing_pull):
@@ -307,7 +311,7 @@ class TestRefineOwnership(unittest.TestCase):
                 "operation 期間新 console 不得宣告已取得 raw ownership",
             )
             entered.set()
-            self.assertTrue(release.wait(5.0), "operation barrier 未釋放")
+            self.assertTrue(release.wait(GATE_HOLD_S), "operation barrier 未釋放")
             if fail_after_release:
                 raise RuntimeError("operation failure")
             return {"ok": True}
@@ -325,10 +329,11 @@ class TestRefineOwnership(unittest.TestCase):
         with mock.patch.object(bridge, "send_bytes", side_effect=record_tx), operation_patch:
             worker = threading.Thread(
                 target=lambda: self._capture_operation(invoke, outcomes, errors),
+                daemon=True,
             )
             worker.start()
             try:
-                if not entered.wait(2.0):
+                if not entered.wait(EVENT_WAIT_S):
                     self.fail(f"操作未抵達新 console barrier：errors={errors!r}")
             finally:
                 release.set()
@@ -528,7 +533,7 @@ class TestRefineOwnership(unittest.TestCase):
 
         def delayed_send(payload: bytes, **kwargs: Any) -> None:
             reached_send.set()
-            self.assertTrue(resume_send.wait(3.0), "raw send barrier 未釋放")
+            self.assertTrue(resume_send.wait(GATE_HOLD_S), "raw send barrier 未釋放")
             original_send(payload, **kwargs)
 
         def receive() -> None:
@@ -543,10 +548,10 @@ class TestRefineOwnership(unittest.TestCase):
             with mock.patch.object(
                 bridge, "_write_all", side_effect=lambda _fd, payload: written.append(payload)
             ), mock.patch.object(bridge, "send_bytes", side_effect=delayed_send):
-                worker = threading.Thread(target=receive)
+                worker = threading.Thread(target=receive, daemon=True)
                 worker.start()
                 try:
-                    self.assertTrue(reached_send.wait(3.0), "raw RX 未抵達 send_bytes barrier")
+                    self.assertTrue(reached_send.wait(EVENT_WAIT_S), "raw RX 未抵達 send_bytes barrier")
                     bridge._set_interactive_admission(False)
                     resume_send.set()
                     self._join(worker)
@@ -602,10 +607,10 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager._lock.release()
                 probe_done.set()
 
-            probe = threading.Thread(target=probe_manager_lock)
+            probe = threading.Thread(target=probe_manager_lock, daemon=True)
             probe.start()
-            self.assertTrue(probe_done.wait(1.0), "replay lock probe 未完成")
-            probe.join(1.0)
+            self.assertTrue(probe_done.wait(EVENT_WAIT_S), "replay lock probe 未完成")
+            join_or_fail(probe)
             if observed == [True]:
                 replay_lock_free.set()
             written.append(payload)
@@ -718,7 +723,7 @@ class TestRefineOwnership(unittest.TestCase):
         def blocking_pull(bridge: RecordingBridge, *_args: Any, **kwargs: Any) -> dict[str, Any]:
             bridge.send_command("pull-start", source=kwargs["source"])
             started.set()
-            self.assertTrue(release.wait(5.0))
+            self.assertTrue(release.wait(GATE_HOLD_S))
             bridge.send_command("pull-end", source=kwargs["source"])
             return {"ok": True}
 
@@ -729,10 +734,11 @@ class TestRefineOwnership(unittest.TestCase):
                     self.manager.file_pull(
                         "COM0", remote_path="/tmp/remote", local_path="/tmp/local"
                     )
-                )
+                ),
+                daemon=True,
             )
             first.start()
-            self.assertTrue(started.wait(2.0), "第一個 pull 未抵達 bridge barrier")
+            self.assertTrue(started.wait(EVENT_WAIT_S), "第一個 pull 未抵達 bridge barrier")
             writes_before = len(self.bridge.tx)
 
             loser = self.manager.execute_command(
@@ -761,7 +767,7 @@ class TestRefineOwnership(unittest.TestCase):
         def blocking_push(bridge: RecordingBridge, *_args: Any, **kwargs: Any) -> dict[str, Any]:
             bridge.send_command("push-start", source=kwargs["source"])
             started.set()
-            self.assertTrue(release.wait(5.0))
+            self.assertTrue(release.wait(GATE_HOLD_S))
             return {"ok": True}
 
         with mock.patch("sw_core.file_transfer.push_file", side_effect=blocking_push):
@@ -769,10 +775,11 @@ class TestRefineOwnership(unittest.TestCase):
             first = threading.Thread(
                 target=lambda: first_result.append(
                     self.manager.file_push("COM0", local_path="/tmp/src", remote_path="/tmp/dst")
-                )
+                ),
+                daemon=True,
             )
             first.start()
-            self.assertTrue(started.wait(2.0), "push 未抵達 barrier")
+            self.assertTrue(started.wait(EVENT_WAIT_S), "push 未抵達 barrier")
             writes_before = len(self.bridge.tx)
 
             opened = self.manager.interactive_open("COM0", owner="agent:other")
@@ -884,10 +891,10 @@ class TestRefineOwnership(unittest.TestCase):
             bridge.send_command(f"{bridge.name}-start", source=kwargs["source"])
             if bridge is old_bridge:
                 old_started.set()
-                self.assertTrue(old_release.wait(5.0))
+                self.assertTrue(old_release.wait(GATE_HOLD_S))
             else:
                 new_started.set()
-                self.assertTrue(new_release.wait(5.0))
+                self.assertTrue(new_release.wait(GATE_HOLD_S))
             bridge.send_command(f"{bridge.name}-end", source=kwargs["source"])
             return {"ok": True}
 
@@ -896,10 +903,11 @@ class TestRefineOwnership(unittest.TestCase):
             old_thread = threading.Thread(
                 target=lambda: old_result.append(
                     self.manager.file_push("COM0", local_path="/tmp/a", remote_path="/tmp/a")
-                )
+                ),
+                daemon=True,
             )
             old_thread.start()
-            self.assertTrue(old_started.wait(2.0), "舊 epoch 未抵達 barrier")
+            self.assertTrue(old_started.wait(EVENT_WAIT_S), "舊 epoch 未抵達 barrier")
 
             # 用 manager 的 detach/re-register 邊界取代任意 sleep：舊 callback 仍在
             # bridge 外執行，新 epoch 取得全新的 bridge 與 operation token。
@@ -914,10 +922,11 @@ class TestRefineOwnership(unittest.TestCase):
             new_thread = threading.Thread(
                 target=lambda: new_result.append(
                     self.manager.file_push("COM0", local_path="/tmp/b", remote_path="/tmp/b")
-                )
+                ),
+                daemon=True,
             )
             new_thread.start()
-            self.assertTrue(new_started.wait(2.0), "新 epoch 未抵達 barrier")
+            self.assertTrue(new_started.wait(EVENT_WAIT_S), "新 epoch 未抵達 barrier")
             self.assertTrue(self.session.foreground_busy)
 
             old_release.set()

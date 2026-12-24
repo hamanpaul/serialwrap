@@ -494,6 +494,11 @@ pub trait Clock: Send + Sync {
             }
         }
     }
+    /// 測試決定性（二）：此時鐘範圍內的靜止判定追蹤器（只在 test-fakes 存在；正式時鐘與未覆寫者為 `None`）。
+    #[cfg(feature = "test-fakes")]
+    fn settle_tracker(&self) -> Option<std::sync::Arc<crate::fakes::settle::SettleTracker>> {
+        None
+    }
     /// Unix wall clock（微秒，Task 0c）。無預設實作：每個 `impl Clock` 必須明確覆寫，漏實作即編譯失敗（P5 Task 0 雙審修正）。
     fn wall_unix_us(&self) -> i64;
     /// 本地 UTC offset（秒，Task 0c）；呼叫端應與 `wall_unix_us()` 在同一時刻取值。
@@ -609,6 +614,20 @@ pub trait ProcessCtl: Send + Sync {
 pub struct DeviceInfo {
     pub by_id: String,
     pub real_path: String,
+    /// 同一次掃描中解析到同一個實體路徑、因去重而略過的其他連結（掃描順序；rulings v053 Y12，BC-34）。POSIX 掃描器
+    /// 先掃 by-id 再掃 by-path，保留第一個、其餘列在這裡；Windows 沒有別名，恆為空清單。
+    pub aliases: Vec<String>,
+}
+
+impl DeviceInfo {
+    /// 沒有別名的裝置資訊。
+    pub fn new(by_id: impl Into<String>, real_path: impl Into<String>) -> DeviceInfo {
+        DeviceInfo {
+            by_id: by_id.into(),
+            real_path: real_path.into(),
+            aliases: Vec::new(),
+        }
+    }
 }
 
 /// 裝置選擇條件（arch §4.3）。

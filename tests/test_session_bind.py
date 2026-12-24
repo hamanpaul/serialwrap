@@ -8,6 +8,7 @@ from sw_core.session_manager import InteractiveLease, SessionManager
 import sw_core.session_manager as sm_mod
 from sw_core.wal import WalWriter
 import pytest
+from wait_limits import wait_until
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -776,12 +777,10 @@ class TestSessionBind(unittest.TestCase):
             mgr.update_devices({real_by_id: real_device})
 
             # 等 spawn_attach 執行緒完成
-            import time
-            for _ in range(50):
-                sessions = mgr.list_sessions()
-                if sessions and sessions[0]["state"] == "READY":
-                    break
-                time.sleep(0.05)
+            wait_until(
+                lambda: bool(mgr.list_sessions()) and mgr.list_sessions()[0]["state"] == "READY",
+                interval=0.05,
+            )
 
         sessions = mgr.list_sessions()
         self.assertEqual(len(sessions), 1)
@@ -946,11 +945,10 @@ class TestSessionBind(unittest.TestCase):
                     )
                 }
             )
-            for _ in range(40):
-                session = mgr.get_session("COM0")
-                if session is not None and session.state == "ATTACHED":
-                    break
-                time.sleep(0.05)
+            wait_until(
+                lambda: getattr(mgr.get_session("COM0"), "state", None) == "ATTACHED",
+                interval=0.05,
+            )
 
         session = mgr.get_session("COM0")
         assert session is not None

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -13,7 +14,7 @@ import time
 from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
 
-from .drivers import strip_ansi
+from .drivers import cfg_endpoint, endpoint_socket_path, strip_ansi
 from .telnet_client import TelnetClientCodec
 
 KEYMAP_TELNET: dict[str, bytes] = {
@@ -28,6 +29,25 @@ KEYMAP_TELNET: dict[str, bytes] = {
 
 class FrontendError(RuntimeError):
     """human frontend 無法建立或使用時回報。"""
+
+
+def minicom_command(cfg: dict[str, Any], com: str) -> str:
+    """開 human console 的命令。設了 ``endpoint`` 時連到那個 socket，並禁止 router 自行另起 daemon。
+
+    端點沒有本機 socket（``tcp://`` 等）時丟 ``FrontendError``，不退回預設 socket。
+    """
+    command = f"serialwrap-minicom {com}"
+    endpoint = cfg_endpoint(cfg)
+    if endpoint is None:
+        return command
+    path = endpoint_socket_path(endpoint)
+    if path is None:
+        raise FrontendError("受測端點沒有本機 socket，serialwrap-minicom 無法連線")
+    exe = os.path.expanduser(str(cfg.get("serialwrap_exe") or "").strip())
+    settings = [f"SERIALWRAP_SOCKET={shlex.quote(path)}", "SERIALWRAP_AUTO_START_DAEMON=0"]
+    if exe:
+        settings.append(f"SERIALWRAP_BIN={shlex.quote(exe)}")
+    return " ".join(["env", *settings, command])
 
 
 class HumanFrontend(Protocol):
@@ -168,8 +188,12 @@ class TmuxMinicomFrontend(_TmuxFrontend):
 
     kind = "tmux-minicom"
 
+    def __init__(self, tmux: Any, tag: str, cfg: dict[str, Any] | None = None) -> None:
+        super().__init__(tmux, tag)
+        self._cfg = cfg or {}
+
     def _command(self) -> str:
-        return "serialwrap-minicom " + self._com
+        return minicom_command(self._cfg, self._com)
 
     def open(self, com: str) -> None:
         self._com = com
@@ -197,8 +221,6 @@ class TmuxReaderFrontend(_TmuxFrontend):
         endpoint = response.get("vtty")
         if not response.get("ok") or not isinstance(endpoint, str) or not endpoint:
             raise FrontendError(f"console-attach 失敗：{response}")
-        import shlex
-
         self._com = com
         self._client = response.get("client_id")
         name = self._tmux.name(self._tag)
@@ -400,7 +422,7 @@ def make_frontend_factory(cfg: dict[str, Any], *, tmux: Any, sw: Any,
         if kind == "telnet":
             return TelnetFrontend(sw, tag, label=str(cfg.get("human_frontend_label") or "realhw"))
         if role == "minicom":
-            return TmuxMinicomFrontend(tmux, tag)
+            return TmuxMinicomFrontend(tmux, tag, cfg)
         return TmuxReaderFrontend(tmux, sw, tag,
                                   label=str(cfg.get("human_frontend_label") or "realhw"))
 
@@ -422,5 +444,5 @@ def frontend_capability(cfg: dict[str, Any], *, os_name: str | None = None,
 __all__ = [
     "FrontendError", "HumanFrontend", "KEYMAP_TELNET", "TelnetFrontend",
     "TmuxMinicomFrontend", "TmuxReaderFrontend", "frontend_capability",
-    "make_frontend_factory", "select_frontend_kind",
+    "make_frontend_factory", "minicom_command", "select_frontend_kind",
 ]

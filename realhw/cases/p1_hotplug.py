@@ -18,6 +18,7 @@ from typing import Callable
 
 from .. import drivers
 from ..harness import Case, CaseResult, register
+from .p1_restart import restart_unproven
 
 
 def _case(id, title, hints=(), requires=(), destructive=True):
@@ -167,7 +168,7 @@ def _attach_with_rescue(ctx, board: dict, log: list[str]) -> tuple[bool, str]:
               "usbipd attach 失敗→自動救援鏈（Windows 端 device release+重試≤2）；"
               "救不回才 FAIL=windows_daemon_holds_device＋attended",
               "config 的 win_serialwrap_exe 為空＝Windows 端不可探測，救援降級裸重試"),
-       requires=("two_boards", "usbipd"))
+       requires=("two_boards", "second_board", "usbipd"))
 def p1_hp_cycle(ctx):
     ready_wait = ctx.cfg["timeouts"]["ready_wait_s"]
     b1 = _board(ctx, "COM1")
@@ -220,7 +221,7 @@ def p1_hp_cycle(ctx):
 @_case("p1-hp-reorder", "兩板反序回插仍各回原 COM，restart 後 rank 不翻轉（#100）",
        hints=("反序 attach 檢驗 DETACHED-rebind 依 by-id 認板、非列舉序",
               "restart 後 startup rank 仍 COM0=AC01QZT0/COM1=AQ00OAQ7 為 #100 核心保證"),
-       requires=("two_boards", "usbipd", "supervisor_runtime"))
+       requires=("two_boards", "second_board", "usbipd", "supervisor_runtime"))
 def p1_hp_reorder(ctx):
     ready_wait = ctx.cfg["timeouts"]["ready_wait_s"]
     reboot_wait = ctx.cfg["timeouts"]["reboot_wait_s"]
@@ -240,6 +241,11 @@ def p1_hp_reorder(ctx):
         _detach(ctx, b0)
         _detach(ctx, b1)
         time.sleep(3)
+        for b in (b0, b1):  # 沒有真的離開過 READY，之後「仍各回原 COM」就什麼都沒證明
+            state = _wait_left_ready(ctx, b["com"], 30)
+            if state == "READY":
+                return CaseResult("FAIL", reason=f"detach 後 {b['com']} 未在 30s 內離開 READY",
+                                  category="test", reason_code="hotunplug_not_detected")
         _attach(ctx, b1)
         time.sleep(2)
         _attach(ctx, b0)
@@ -254,6 +260,7 @@ def p1_hp_reorder(ctx):
                                   category="test", reason_code="com_rank_flipped")
         after = {b["com"]: ctx.sw.session(b["com"]).get("attached_real_path") for b in (b0, b1)}
         ctx.note("realpath.txt", f"before={before} after={after}")
+        pid0 = ctx.systemd.main_pid()
         rc = ctx.systemd.restart()
         if rc != 0:
             return CaseResult("FAIL", reason=f"systemctl restart 回 rc={rc}",
@@ -262,6 +269,9 @@ def p1_hp_reorder(ctx):
             if not ctx.sw.wait_state(b["com"], "READY", timeout_s=reboot_wait):
                 return CaseResult("FAIL", reason=f"restart 後 {b['com']} 未回 READY",
                                   category="test", reason_code="restart_ready_timeout")
+        unproven = restart_unproven(pid0, ctx.systemd.main_pid())
+        if unproven is not None:
+            return unproven
         for b in (b0, b1):
             now = ctx.sw.session(b["com"])
             if b["serial"] not in (now.get("device_by_id") or ""):

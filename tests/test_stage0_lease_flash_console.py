@@ -21,6 +21,7 @@ from sw_core.service import SerialwrapService
 from sw_core.session_manager import SessionManager, SessionRuntime
 from sw_core.uart_io import ConsoleClient, UARTBridge
 from sw_core.wal import WalWriter
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -206,19 +207,19 @@ def test_tick_blocks_new_lease_until_owner_restore_finishes(tmp_path, monkeypatc
     def delayed_resume() -> None:
         original_resume()
         resumed.set()
-        assert allow_finish.wait(2.0), "測試未及時釋放 lease 收尾"
+        assert allow_finish.wait(GATE_HOLD_S), "測試未及時釋放 lease 收尾"
 
     monkeypatch.setattr(bridge, "resume_interactive", delayed_resume)
     tick_results: list[int] = []
     tick_thread = threading.Thread(target=lambda: tick_results.append(mgr._expire_interactive_leases_tick()))
     tick_thread.start()
     try:
-        assert resumed.wait(2.0), "tick 未進入鎖外 ownership 還原"
+        assert resumed.wait(EVENT_WAIT_S), "tick 未進入鎖外 ownership 還原"
         during_close = mgr.interactive_open("COM0", owner="agent:new", timeout_s=10.0)
         console_during_close = mgr.attach_console("COM0")
     finally:
         allow_finish.set()
-        tick_thread.join(2.0)
+        tick_thread.join(EVENT_WAIT_S)
 
     assert not tick_thread.is_alive()
     assert tick_results == [1]

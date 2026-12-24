@@ -1,6 +1,6 @@
 """tier `remote`：serialwrap remote 實機驗證。
 
-第一層 rm-topo ×4：逐拓樸包裝 tools/docker/remote_tunnel_test.sh
+第一層 rm-topo ×5：逐拓樸包裝 tools/docker/remote_tunnel_test.sh
 （容器封閉世界＋假 UART，驗這台機的隧道工具鏈）；exit code＋log 尾段 →
 drivers.classify_topology_run 分桶。image 建置延遲到第一個 rm-topo case。
 
@@ -18,7 +18,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .. import drivers
+from .. import deployed_content, drivers, preflight, subject
 from ..harness import Case, CaseResult, register
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "docker" / "remote_tunnel_test.sh"
@@ -76,10 +76,42 @@ def _sweep_docker(needle: str) -> None:
         subprocess.run(["docker", "network", "rm", *nids], capture_output=True, text=True)
 
 
-def _run_topology(ctx, topo: str) -> CaseResult:
+def _candidate_env(cfg: dict) -> dict[str, str]:
+    """C7：讓拓樸腳本的 CLI 與 daemon 都用候選安裝包的環境變數。
+
+    候選取 ``candidate_bundle``，沒設時取 ``serialwrap_exe`` 所屬的安裝。候選不存在、daemon 不是 Rust、或執行檔與自己的
+    manifest 不符時丟 ``CandidateError``。容器裡實際在跑的 daemon 是不是它，由腳本在第一個斷言之前核對。
+    """
+    root = subject.candidate_root(cfg)
+    if root is None:
+        root = deployed_content.install_dir(Path(preflight.resolve_serialwrap_exe(cfg)[0]))
+    if root is None:
+        raise subject.CandidateError("找不到候選安裝包（沒設 candidate_bundle，serialwrap_exe 也不在安裝包內）")
+    candidate = subject.load_candidate(root)
+    if candidate.implementation != "rust":
+        raise subject.CandidateError(f"候選安裝包的 daemon 不是 Rust（{candidate.implementation or subject.UNKNOWN}）")
+    try:
+        actual = deployed_content.file_sha256(candidate.launcher) if candidate.launcher else None
+    except OSError:
+        actual = None
+    if actual is None or actual != candidate.sha256:
+        raise subject.CandidateError("候選安裝包的 daemon 執行檔與它的 release manifest 不符")
+    return {"SERIALWRAP_CLI_BUNDLE_DIR": str(root.resolve()), "SERIALWRAP_BUNDLE_DAEMON": "1"}
+
+
+def _run_candidate_topology(ctx, topo: str) -> CaseResult:
+    try:
+        env = _candidate_env(ctx.cfg)
+    except subject.CandidateError as exc:
+        return CaseResult("FAIL", reason=str(exc.args[0]), category="configuration",
+                          reason_code="candidate_unusable")
+    return _run_topology(ctx, topo, env)
+
+
+def _run_topology(ctx, topo: str, extra_env: dict[str, str] | None = None) -> CaseResult:
     tag = _resource_tag()
     suffix = f"rhw{os.getpid()}" if tag is None else f"rhw{os.getpid()}-{tag}"
-    env = dict(os.environ, SUFFIX=suffix)
+    env = dict(os.environ, SUFFIX=suffix, **(extra_env or {}))
     try:
         try:
             cp = subprocess.run(["bash", str(_SCRIPT), topo], capture_output=True,
@@ -100,6 +132,8 @@ def _run_topology(ctx, topo: str) -> CaseResult:
 _TOPO_HINTS = (
     "包裝而非移植：斷言細節看 tools/docker/remote_tunnel_test.sh 檔頭①-⑧",
     "FAIL 行含 docker build/harness 逾時＝environment；其餘＝拓樸斷言（test）",
+    "CLI 與 daemon 都掛載候選安裝包（candidate_bundle，沒設時取 serialwrap_exe 所屬安裝）；"
+    "FAIL 行含「候選核對」＝容器裡在跑的 daemon 不是它",
     "殘留容器 sw-rt-*／network net_*：script trap＋wrapper finally 雙防線",
 )
 
@@ -107,31 +141,31 @@ _TOPO_HINTS = (
 @_case("rm-topo-direct", "direct：-R expose＋-L connect＋close/prune 全流程（容器封閉世界）",
        hints=_TOPO_HINTS, requires=("docker",))
 def rm_topo_direct(ctx):
-    return _run_topology(ctx, "direct")
+    return _run_candidate_topology(ctx, "direct")
 
 
 @_case("rm-topo-nat-host", "NAT→host relay＋攻擊者容器隔離斷言",
        hints=_TOPO_HINTS, requires=("docker",))
 def rm_topo_nat_host(ctx):
-    return _run_topology(ctx, "nat_host")
+    return _run_candidate_topology(ctx, "nat_host")
 
 
 @_case("rm-topo-dual-nat", "雙 NAT relay＋兩側繞行隔離斷言",
        hints=_TOPO_HINTS, requires=("docker",))
 def rm_topo_dual_nat(ctx):
-    return _run_topology(ctx, "dual_nat")
+    return _run_candidate_topology(ctx, "dual_nat")
 
 
 @_case("rm-topo-agent-pull", "方向反轉：agent 端 -L 拉 uart 的 serialwrapd.sock（無 -R、無 relay）",
        hints=_TOPO_HINTS, requires=("docker",))
 def rm_topo_agent_pull(ctx):
-    return _run_topology(ctx, "agent_pull")
+    return _run_candidate_topology(ctx, "agent_pull")
 
 
 @_case("rm-topo-gwports", "GatewayPorts/--remote-socket fail-closed＋teardown 複查",
        hints=_TOPO_HINTS, requires=("docker",))
 def rm_topo_gwports(ctx):
-    return _run_topology(ctx, "gwports")
+    return _run_candidate_topology(ctx, "gwports")
 
 
 _LIVE_HINTS = (

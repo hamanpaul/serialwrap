@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .. import wal_oracle
 from ..drivers import strip_ansi
+from ..frontends import minicom_command
 from ..harness import Case, CaseResult, register
 
 
@@ -26,9 +27,17 @@ def p0_doctor(ctx):
     doc = ctx.sw.run("doctor")
     ctx.note("doctor.json", str(doc))
     # 欄位核對（#122）：doctor checks[] 的名稱鍵為 "check"（非 "name"）。
-    bad = [c for c in (doc.get("checks") or []) if not c.get("ok")]
+    checks = doc.get("checks") or []
+    if not checks:
+        return CaseResult("FAIL", reason=f"doctor 沒有回任何檢查項（{doc.get('_error') or doc.get('error_code')}）",
+                          category="test", reason_code="doctor_not_green")
+    failed = [c for c in checks if not c.get("ok")]
+    # C1：``advisory: true`` 的項目不影響 doctor 的整體判定，只列在結果；其餘為 false 一律 FAIL。
+    advisory = [c.get("check") for c in failed if c.get("advisory") is True]
+    noted = f"advisory 未過（不影響判定）：{advisory}" if advisory else ""
+    bad = [c.get("check") for c in failed if c.get("advisory") is not True]
     if bad:
-        return CaseResult("FAIL", reason=f"doctor 未過：{[c.get('check') for c in bad]}",
+        return CaseResult("FAIL", reason="；".join(filter(None, (f"doctor 未過：{bad}", noted))),
                           category="test", reason_code="doctor_not_green")
     for b in ctx.cfg["boards"]:  # COM0=prpl、COM1=brcm/BDK
         s = ctx.sw.session(b["com"])
@@ -38,7 +47,7 @@ def p0_doctor(ctx):
         if b["serial"] not in (s.get("device_by_id") or ""):
             return CaseResult("FAIL", reason=f"{b['com']} by-id 不含預期 serial {b['serial']}",
                               category="configuration", reason_code="testbed_board_mismatch")
-    return CaseResult("PASS")
+    return CaseResult("PASS", reason=noted)
 
 
 @_case("p0-cmd-async", "cmd submit→status async 全流程",
@@ -112,7 +121,7 @@ def p0_selftest(ctx):
 def p0_blog_clean(ctx):
     before = set((Path.home() / "b-log").glob("mini_COM0_*.log"))
     ses = ctx.tmux.name("p0blog")
-    ctx.tmux.new(ses, "serialwrap-minicom COM0")
+    ctx.tmux.new(ses, minicom_command(ctx.cfg, "COM0"))
     time.sleep(6)
     ctx.tmux.kill(ses)
     time.sleep(3)

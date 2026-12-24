@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from wait_limits import EVENT_WAIT_S
+
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
 
@@ -57,7 +59,7 @@ class FakeSerial:
         self.close_calls += 1
 
 
-def _wait_for(predicate, *, timeout: float = 2.0) -> None:
+def _wait_for(predicate, *, timeout: float = EVENT_WAIT_S) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
@@ -76,7 +78,7 @@ def _wait_for(predicate, *, timeout: float = 2.0) -> None:
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + EVENT_WAIT_S
     data = bytearray()
     while len(data) < size and time.monotonic() < deadline:
         try:
@@ -117,7 +119,7 @@ def test_tcp_bridge_transfers_bytes_rejects_second_client_and_reconnects(
 
     monkeypatch.setattr(Path, "read_text", flaky_read_text)
 
-    first = socket.create_connection((host, port), timeout=1)
+    first = socket.create_connection((host, port), timeout=EVENT_WAIT_S)
     first.settimeout(0.1)
     try:
         _wait_for(lambda: json.loads(status_path.read_text(encoding="utf-8"))["connected"])
@@ -126,8 +128,8 @@ def test_tcp_bridge_transfers_bytes_rejects_second_client_and_reconnects(
         serial_port.feed_rx(b"\x00console\r\n\xfe")
         assert _recv_exact(first, len(b"\x00console\r\n\xfe")) == b"\x00console\r\n\xfe"
 
-        second = socket.create_connection((host, port), timeout=1)
-        second.settimeout(1)
+        second = socket.create_connection((host, port), timeout=EVENT_WAIT_S)
+        second.settimeout(EVENT_WAIT_S)
         try:
             assert second.recv(1) == b"", "第二個同時連線必須被拒絕"
         finally:
@@ -138,7 +140,7 @@ def test_tcp_bridge_transfers_bytes_rejects_second_client_and_reconnects(
         _wait_for(lambda: not json.loads(status_path.read_text(encoding="utf-8"))["connected"])
         assert serial_port.close_calls == 0, "TCP 中斷時不得關閉 COM handle"
 
-        reconnected = socket.create_connection((host, port), timeout=1)
+        reconnected = socket.create_connection((host, port), timeout=EVENT_WAIT_S)
         reconnected.settimeout(0.1)
         try:
             _wait_for(lambda: json.loads(status_path.read_text(encoding="utf-8"))["connected"])
@@ -151,7 +153,7 @@ def test_tcp_bridge_transfers_bytes_rejects_second_client_and_reconnects(
     finally:
         first.close()
         bridge.close()
-        server_thread.join(timeout=2)
+        server_thread.join(timeout=EVENT_WAIT_S)
 
     assert not server_thread.is_alive()
     assert serial_port.close_calls == 1

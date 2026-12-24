@@ -32,9 +32,18 @@ fn notify_cell() -> &'static (Mutex<u64>, Condvar) {
     CELL.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
+/// 測試決定性（二）：與 [`notify_cell`] 的世代同步遞增（同一把鎖內），供靜止判定的停放條件使用。
+fn settle_gen() -> &'static Arc<AtomicU64> {
+    static GEN: OnceLock<Arc<AtomicU64>> = OnceLock::new();
+    GEN.get_or_init(|| Arc::new(AtomicU64::new(0)))
+}
+
 fn bump() {
     let (m, cv) = notify_cell();
-    *lock(m) += 1;
+    let mut g = lock(m);
+    *g += 1;
+    settle_gen().store(*g, Ordering::SeqCst);
+    drop(g);
     cv.notify_all();
 }
 
@@ -46,6 +55,10 @@ fn generation() -> u64 {
 fn wait_change(seen: u64, deadline: Option<Instant>) -> bool {
     let (m, cv) = notify_cell();
     let mut g = lock(m);
+    // 停放：世代在呼叫端讀取 `seen` 之後前進即待喚醒（全域世代；其他替身的變更只會讓等待者多醒一次）。
+    let _park = crate::fakes::settle::park(
+        crate::fakes::settle::ParkSpec::new("FakeConsole 等變更").gen(settle_gen(), seen),
+    );
     while *g == seen {
         match deadline {
             None => {

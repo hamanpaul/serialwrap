@@ -224,7 +224,7 @@ pub fn load_state(
     path: &Path,
     fs: &dyn FsOps,
 ) -> Result<(LoadedState, Option<PathBuf>), StateLoadError> {
-    load_state_with_warn(path, fs, &|msg| eprintln!("{msg}"))
+    load_state_with_warn(path, fs, &|msg| crate::daemon_log::line(crate::daemon_log::Level::Warning, &msg))
 }
 
 /// CPython `json.detect_encoding`：BOM 優先（utf-32 → utf-16 → utf-8-sig），否則依前 2／4 bytes 的 NUL 樣式判斷。
@@ -741,17 +741,52 @@ impl StateStore {
         Self::spawn_inner(path, fs, before_commit, after_commit)
     }
 
+    /// 測試決定性（二）：同 [`StateStore::spawn`]，寫入 thread 登記為 `tracker` 的靜止判定單位
+    /// （測試台以此確認 state.json 背景寫入已完成，不再以固定睡眠判定）。
+    #[cfg(feature = "test-fakes")]
+    pub fn spawn_settled(
+        path: PathBuf,
+        fs: Arc<dyn FsOps>,
+        tracker: &Arc<sw_pal::fakes::settle::SettleTracker>,
+    ) -> StateStore {
+        Self::spawn_inner_with(path, fs, None, None, Some(tracker.unit("state-store")))
+    }
+
     fn spawn_inner(
         path: PathBuf,
         fs: Arc<dyn FsOps>,
         before: Option<Hook>,
         after: Option<Hook>,
     ) -> StateStore {
+        Self::spawn_inner_with(
+            path,
+            fs,
+            before,
+            after,
+            #[cfg(feature = "test-fakes")]
+            None,
+        )
+    }
+
+    fn spawn_inner_with(
+        path: PathBuf,
+        fs: Arc<dyn FsOps>,
+        before: Option<Hook>,
+        after: Option<Hook>,
+        #[cfg(feature = "test-fakes")] settle_unit: Option<sw_pal::fakes::settle::Unit>,
+    ) -> StateStore {
         let (tx, rx) = crossbeam_channel::bounded::<CommitJob>(64);
         let handle = std::thread::Builder::new()
             .name("serialwrap-state-store".to_string())
             .spawn(move || {
-                for job in rx.iter() {
+                #[cfg(feature = "test-fakes")]
+                let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+                loop {
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::wait_ready_parked_blocking("state store 等提交", &rx);
+                    let Ok(job) = rx.recv() else {
+                        break;
+                    };
                     if let Some(h) = &before {
                         h();
                     }

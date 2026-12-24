@@ -255,7 +255,8 @@ fn shutdown_discards_suspended_self_test_human_bytes() {
         actor.rx.regex_wait_starts_for_test() > wait_start
     });
     console.push_input(b"k");
-    thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor）取代固定 50 ms。
+    rig.settle("human 按鍵已交給 actor");
     let tx_at_shutdown = rig.dev.tx_len();
     rig.dev.pause_next_close();
     let (shutdown_tx, shutdown_rx) = bounded(1);

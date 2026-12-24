@@ -12,6 +12,7 @@ from sw_core.session_manager import InteractiveLease, SessionManager
 import sw_core.session_manager as sm_mod
 from sw_core.wal import WalWriter
 import pytest
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_reprobe_or_fail
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -122,7 +123,7 @@ class TestReadinessReprobe(unittest.TestCase):
         with mock.patch.object(sm_mod.time, "monotonic", return_value=100.0):
             with mock.patch.object(mgr, "_probe_existing_bridge", side_effect=probe_success) as probe:
                 mgr.reconcile_readiness()
-                mgr.join_reprobe_workers(2.0)
+                join_reprobe_or_fail(mgr)
 
         probe.assert_called_once_with(session, bridge)
         self.assertEqual(session.state, "READY")
@@ -141,7 +142,7 @@ class TestReadinessReprobe(unittest.TestCase):
         with mock.patch.object(sm_mod.time, "monotonic", return_value=100.0):
             with mock.patch.object(mgr, "_probe_existing_bridge") as probe:
                 mgr.reconcile_readiness()
-                mgr.join_reprobe_workers(2.0)
+                join_reprobe_or_fail(mgr)
 
         probe.assert_not_called()
         self.assertEqual(session.reprobe_attempts, 0)
@@ -178,7 +179,7 @@ class TestReadinessReprobe(unittest.TestCase):
                     with mock.patch.object(mgr, "_probe_existing_bridge") as probe:
                         with mock.patch.object(mgr, "_spawn_attach") as spawn:
                             mgr.reconcile_readiness()
-                            mgr.join_reprobe_workers(2.0)
+                            join_reprobe_or_fail(mgr)
 
                 probe.assert_not_called()
                 spawn.assert_not_called()
@@ -202,7 +203,7 @@ class TestReadinessReprobe(unittest.TestCase):
                 session.next_reprobe_at = 0.0
                 with mock.patch.object(sm_mod.time, "monotonic", return_value=now):
                     mgr.reconcile_readiness()
-                    mgr.join_reprobe_workers(2.0)
+                    join_reprobe_or_fail(mgr)
                 self.assertEqual(session.reprobe_attempts, attempt)
 
         self.assertEqual(probe.call_count, constants.REPROBE_MAX_ATTEMPTS)
@@ -210,7 +211,7 @@ class TestReadinessReprobe(unittest.TestCase):
         with mock.patch.object(mgr, "_probe_existing_bridge") as probe_after_limit:
             with mock.patch.object(sm_mod.time, "monotonic", return_value=999.0):
                 mgr.reconcile_readiness()
-                mgr.join_reprobe_workers(2.0)
+                join_reprobe_or_fail(mgr)
         probe_after_limit.assert_not_called()
 
     def test_detached_prompt_timeout_spawns_reprobe_attach(self) -> None:
@@ -243,7 +244,7 @@ class TestReadinessReprobe(unittest.TestCase):
 
         def slow_probe(_session: sm_mod.SessionRuntime, _bridge: FakeBridge) -> dict:
             started.set()
-            release.wait(2.0)
+            release.wait(GATE_HOLD_S)
             session.state = "READY"
             session.last_error = None
             return {"ok": True, "session": session.to_public_dict()}
@@ -251,10 +252,10 @@ class TestReadinessReprobe(unittest.TestCase):
         with mock.patch.object(sm_mod.time, "monotonic", return_value=100.0):
             with mock.patch.object(mgr, "_probe_existing_bridge", side_effect=slow_probe):
                 mgr.reconcile_readiness()  # 必須立即返回，不等 probe 完成
-                self.assertTrue(started.wait(1.0), "probe worker 未在背景啟動")
+                self.assertTrue(started.wait(EVENT_WAIT_S), "probe worker 未在背景啟動")
                 self.assertEqual(session.state, "ATTACHED")  # probe 仍卡住，尚未回 READY
                 release.set()
-                mgr.join_reprobe_workers(2.0)
+                join_reprobe_or_fail(mgr)
 
         self.assertEqual(session.state, "READY")
 
@@ -275,7 +276,7 @@ class TestReadinessReprobe(unittest.TestCase):
             no_overlap.append(active.acquire(blocking=False))
             calls.append(1)
             first_in.set()
-            let_go.wait(2.0)
+            let_go.wait(GATE_HOLD_S)
             try:
                 if no_overlap[-1]:
                     active.release()
@@ -288,11 +289,11 @@ class TestReadinessReprobe(unittest.TestCase):
         with mock.patch.object(sm_mod.time, "monotonic", return_value=100.0):
             with mock.patch.object(mgr, "_probe_existing_bridge", side_effect=probe):
                 mgr.reconcile_readiness()        # spawn worker 1
-                self.assertTrue(first_in.wait(1.0), "第一個 probe worker 未啟動")
+                self.assertTrue(first_in.wait(EVENT_WAIT_S), "第一個 probe worker 未啟動")
                 session.next_reprobe_at = 0.0    # 強制通過 backoff gate
                 mgr.reconcile_readiness()        # worker 1 仍在跑 → 不應再 spawn
                 let_go.set()
-                mgr.join_reprobe_workers(2.0)
+                join_reprobe_or_fail(mgr)
 
         self.assertEqual(len(calls), 1, "in-flight 期間不該重入第二個 probe")
         self.assertTrue(all(no_overlap), "probe 發生重疊")
@@ -338,7 +339,7 @@ class TestReadinessReprobe(unittest.TestCase):
             with mock.patch.object(mgr, "_prepare_reprobe_locked", side_effect=prepare_then_flip):
                 with mock.patch.object(mgr, "_probe_existing_bridge") as probe:
                     mgr.reconcile_readiness()
-                    mgr.join_reprobe_workers(2.0)
+                    join_reprobe_or_fail(mgr)
 
         probe.assert_not_called()
 
@@ -387,7 +388,7 @@ class TestReadinessReprobe(unittest.TestCase):
         with mock.patch.object(sm_mod.time, "monotonic", side_effect=fake_monotonic):
             with mock.patch.object(mgr, "_probe_existing_bridge", side_effect=slow_probe_fail):
                 mgr.reconcile_readiness()
-                mgr.join_reprobe_workers(2.0)
+                join_reprobe_or_fail(mgr)
 
         self.assertEqual(session.reprobe_attempts, 1)
         self.assertFalse(session.reprobe_exhausted)

@@ -15,6 +15,7 @@ pub mod console_pty;
 pub mod console_tcp;
 pub mod device_source;
 pub mod device_watcher;
+pub mod diag;
 #[cfg(feature = "test-fakes")]
 pub mod fakes;
 pub mod fs_ops;
@@ -298,7 +299,7 @@ fn native_console_kind(env: &dyn SysEnv) -> ConsoleKind {
     let (kind, warning) =
         console_mux::select_console_kind(raw.as_deref(), console_pty::native_has_pty());
     if let Some(w) = warning {
-        eprintln!("{w}");
+        diag::warn_line_with_file_text(w, console_mux::PTY_UNSUPPORTED_FILE_TEXT);
     }
     kind
 }

@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 
 from ..harness import Case, CaseResult, register
+from .p1_restart import restart_unproven
 
 
 def _case(id, title, hints=(), requires=(), destructive=True):
@@ -31,7 +32,7 @@ def _force_ready(ctx, com: str, timeout_s: float) -> None:
               "收回後回 READY 靠 login FSM 重登：brcm/BDK 板需 credential（#140）——"
               "deployed daemon 缺 #140 修正時可能靜默送空帳密卡 ATTACHED 不回 READY，"
               "FAIL 時先查 daemon 版本與 profile env_file 帳密"),
-       requires=("two_boards", "tmux"))
+       requires=("two_boards", "second_board", "tmux"))
 def p1_ho_cycle(ctx):
     ready_wait = ctx.cfg["timeouts"]["ready_wait_s"]
     attached = ctx.sw.session("COM1").get("attached_real_path")
@@ -78,8 +79,9 @@ def p1_ho_cycle(ctx):
 
 
 @_case("p1-ho-persist", "RELEASED 跨 daemon restart 持久（不被搶回）",
-       hints=("restart 後 released map 應自 state.json 還原；COM1 保持 RELEASED、COM0 照常 READY",),
-       requires=("two_boards", "supervisor_runtime"))
+       hints=("restart 後 released map 應自 state.json 還原；COM1 保持 RELEASED、COM0 照常 READY",
+              "systemd_restart_ineffective＝MainPID 沒換：daemon 沒重啟過，RELEASED 還在不代表持久"),
+       requires=("two_boards", "second_board", "supervisor_runtime"))
 def p1_ho_persist(ctx):
     ready_wait = ctx.cfg["timeouts"]["ready_wait_s"]
     reboot_wait = ctx.cfg["timeouts"]["reboot_wait_s"]
@@ -90,6 +92,7 @@ def p1_ho_persist(ctx):
         return CaseResult("FAIL", reason="release 後 COM1 非 RELEASED",
                           category="test", reason_code="release_state_wrong")
     try:
+        pid0 = ctx.systemd.main_pid()
         rc = ctx.systemd.restart()
         if rc != 0:
             return CaseResult("FAIL", reason=f"systemctl restart 回 rc={rc}",
@@ -97,6 +100,9 @@ def p1_ho_persist(ctx):
         if not ctx.sw.wait_state("COM0", "READY", timeout_s=reboot_wait):
             return CaseResult("FAIL", reason="restart 後 COM0 未回 READY",
                               category="test", reason_code="restart_ready_timeout")
+        unproven = restart_unproven(pid0, ctx.systemd.main_pid())
+        if unproven is not None:
+            return unproven
         s1 = ctx.sw.session("COM1")
         ctx.note("com1-after-restart.json", str(s1))
         if s1.get("state") != "RELEASED":

@@ -213,7 +213,7 @@ impl HubStatus {
 
     /// 記錄並輸出一筆 WARNING。
     pub fn warn(&self, line: String) {
-        eprintln!("{line}");
+        crate::daemon_log::line(crate::daemon_log::Level::Warning, &line);
         let mut w = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         if w.len() >= HUB_WARNINGS_MAX {
             w.pop_front();
@@ -387,10 +387,22 @@ pub fn spawn_hub_with(
         id_hash: RandomState::new(),
         #[cfg(feature = "test-fakes")]
         stall_next: None,
+        #[cfg(feature = "test-fakes")]
+        settle_waker: Arc::clone(&waker),
     };
+    // 測試決定性（二）：hub 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。
+    #[cfg(feature = "test-fakes")]
+    let settle_unit = hub
+        .clock
+        .settle_tracker()
+        .map(|tracker| tracker.unit(format!("hub {com}")));
     let join = std::thread::Builder::new()
         .name(format!("serialwrap-console-{com}"))
-        .spawn(move || hub.run())
+        .spawn(move || {
+            #[cfg(feature = "test-fakes")]
+            let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+            hub.run()
+        })
         .expect("建立 ConsoleHub thread");
     Ok(HubHandle {
         cmd: cmd_tx,
@@ -457,6 +469,9 @@ struct Hub {
     id_hash: RandomState,
     #[cfg(feature = "test-fakes")]
     stall_next: Option<Arc<StallGate>>,
+    /// 測試決定性（二）：觀察者「戳」停放中的 hub（假時鐘已越過 peer scan 期限時）。
+    #[cfg(feature = "test-fakes")]
+    settle_waker: Arc<dyn IoWaker>,
 }
 
 impl Hub {
@@ -472,6 +487,13 @@ impl Hub {
             if let Some(gate) = self.stall_next.take() {
                 gate.entered.store(true, Ordering::Release);
                 let mut released = gate.released.lock().unwrap_or_else(|e| e.into_inner());
+                // T3：測試刻意停住 hub；放行之前不計入靜止（放行即改旗標，旗標成立即算忙）。
+                let watched = Arc::clone(&gate);
+                let _settle = sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("hub 測試暫停").stall().pending(move || {
+                        watched.released.try_lock().map_or(true, |released| *released)
+                    }),
+                );
                 while !*released {
                     released = gate.cond.wait(released).unwrap_or_else(|e| e.into_inner());
                 }
@@ -487,7 +509,12 @@ impl Hub {
             // D-17(1)：pending 已滿時暫停讀取，背壓留在 OS；不呼叫 level-triggered 的 `mux.wait`（fd 仍可讀時會立即
             // 返回而空轉），改以 10 ms 逾時重試，期間照常處理 critical、cmd、rx 與 pending flush。
             if self.pending.len() >= CONSOLE_HUB_PENDING_EVENTS {
+                // 測試決定性（二）：10 ms 重試睡眠也是停放點（喚醒條件同 mux 等待）。
+                #[cfg(feature = "test-fakes")]
+                let settle_park = sw_pal::fakes::settle::park(self.settle_spec("hub pending 滿載重試"));
                 std::thread::sleep(to_scan.min(Duration::from_millis(10)));
+                #[cfg(feature = "test-fakes")]
+                drop(settle_park);
                 if self.process_critical() {
                     break;
                 }
@@ -510,7 +537,13 @@ impl Hub {
                 self.status.loops.fetch_add(1, Ordering::AcqRel);
                 continue;
             }
-            let events = match self.mux.wait(to_scan.min(idle)) {
+            // 測試決定性（二）：mux 等待點（替身）會停放；另附 hub 自己的喚醒條件：cmd／rx 佇列非空、假時鐘到 peer scan。
+            #[cfg(feature = "test-fakes")]
+            let settle_hint = sw_pal::fakes::settle::hint(self.settle_spec("hub 附加條件"));
+            let waited = self.mux.wait(to_scan.min(idle));
+            #[cfg(feature = "test-fakes")]
+            drop(settle_hint);
+            let events = match waited {
                 Ok(events) => events,
                 Err(_) => {
                     if self.take_critical_shutdown() {
@@ -567,6 +600,32 @@ impl Hub {
     }
 
     /// 回 true＝shutdown。
+    /// 測試決定性（二）：hub 停放時的喚醒條件——cmd／rx 佇列非空、pending 隊首可送出（目標 channel 有空位）、
+    /// 有 critical 請求、假時鐘到 peer scan；觀察者以 waker 戳醒。
+    #[cfg(feature = "test-fakes")]
+    fn settle_spec(&self, what: &'static str) -> sw_pal::fakes::settle::ParkSpec {
+        let (cmd, rx) = (self.cmd_rx.clone(), self.rx_rx.clone());
+        let (data, control) = (self.data.clone(), self.control.clone());
+        let front = self.pending.front().map(|front| matches!(front, Pending::Data(_)));
+        let critical = Arc::clone(&self.critical);
+        let waker = Arc::clone(&self.settle_waker);
+        sw_pal::fakes::settle::ParkSpec::new(what)
+            .wake_at(self.next_scan)
+            .pending(move || {
+                let flushable = match front {
+                    Some(true) => !data.is_full(),
+                    Some(false) => !control.is_full(),
+                    None => false,
+                };
+                // critical 鎖被他人持有時保守視為待處理。
+                let critical = critical.try_lock().map_or(true, |c| {
+                    !c.close.is_empty() || c.close_all || c.close_all_requests > 0 || c.shutdown
+                });
+                !cmd.is_empty() || !rx.is_empty() || flushable || critical
+            })
+            .poke(move || waker.wake())
+    }
+
     fn process_critical(&mut self) -> bool {
         let taken = {
             let mut critical = self.critical.lock().unwrap_or_else(|e| e.into_inner());
@@ -666,6 +725,9 @@ impl Hub {
     }
 
     fn process_cmd(&mut self, cmd: HubCmd) {
+        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
+        #[cfg(feature = "test-fakes")]
+        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);
         match cmd {
             HubCmd::AdoptPty {
                 client_id,
@@ -945,6 +1007,9 @@ impl Hub {
     }
 
     fn fanout(&mut self, chunk: &[u8]) {
+        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
+        #[cfg(feature = "test-fakes")]
+        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         let mut escaped: Option<Vec<u8>> = None;
         for id in ids {
@@ -1001,6 +1066,9 @@ impl Hub {
     }
 
     fn process_mux_event(&mut self, ev: MuxEvent, epoch_snapshot: u64) {
+        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
+        #[cfg(feature = "test-fakes")]
+        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);
         match ev {
             MuxEvent::Woken => {}
             MuxEvent::Acceptable(id) if Some(id) == self.listener => self.accept(id),

@@ -129,6 +129,8 @@ impl ActorLatencyProbe {
             .take();
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
+            // T3：測試刻意停住 actor；放行之前不計入靜止。
+            sw_pal::fakes::settle::stall_until_ready("actor 測試暫停", &pause.resume);
             let _ = pause.resume.recv();
         }
     }
@@ -241,6 +243,8 @@ impl ActorLatencyProbe {
         };
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
+            // T3：測試刻意停住 actor；放行之前不計入靜止。
+            sw_pal::fakes::settle::stall_until_ready("actor 測試暫停", &pause.resume);
             let _ = pause.resume.recv();
         }
     }
@@ -592,9 +596,17 @@ pub fn try_spawn_actor_with_reaper(
         .map(|(_, com)| com.to_string())
         .unwrap_or_else(|| core.session_id().to_string());
     let startup_effects = core.take_startup_effects();
+    // 測試決定性（二）：actor 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。只有停在 mailbox 的阻塞
+    // 等待（期限＝最近的 timer／tick）才算閒。
+    #[cfg(feature = "test-fakes")]
+    let settle_unit = clock
+        .settle_tracker()
+        .map(|tracker| tracker.unit(format!("actor {com}")));
     let join = std::thread::Builder::new()
         .name(format!("serialwrap-session-{com}"))
         .spawn(move || {
+            #[cfg(feature = "test-fakes")]
+            let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
             // S2-PAR-wp510r: ExitReclaim 守衛只在 actor 執行緒 closure 內建立
             let _exit_reclaim = reaper_cmd.map(|tx| crate::custody::ExitReclaim::new(actor, tx));
 
@@ -606,6 +618,9 @@ pub fn try_spawn_actor_with_reaper(
             let mut next_tick = clock.mono_ns().saturating_add(1_000_000_000);
             let mut panic_type: Option<&'static str> = None;
             let mut panic_count = 0u8;
+            // issue 171（L7）：等級只在 actor 啟動時讀一次，RX／Tick 等每筆事件不再讀。啟用時保存上次已記錄的視圖。
+            let mut log_last = crate::daemon_log::enabled(crate::daemon_log::Level::Info)
+                .then(|| core.log_view(clock.mono_ns()));
 
             // 啟動效果在進入 loop 前執行
             for effect in startup_effects {
@@ -643,6 +658,7 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     ) {
                         break;
                     }
@@ -651,6 +667,9 @@ pub fn try_spawn_actor_with_reaper(
 
                 if let Some(index) = timers.iter().position(|(at, _)| *at <= now) {
                     let (_due, event) = timers.remove(index);
+                    // 測試決定性（二）步驟 1：延遲注入點（test-fakes；未設定 `SERIALWRAP_TEST_SETTLE_DELAY_MS` 時為空操作）。
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                     #[cfg(feature = "test-fakes")]
                     thread_probe.before_other(
                         timer_label(&event),
@@ -671,12 +690,15 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     ) {
                         break;
                     }
                     continue;
                 }
                 if now >= next_tick {
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                     #[cfg(feature = "test-fakes")]
                     let tick_due = next_tick;
                     while next_tick <= now {
@@ -702,6 +724,7 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     ) {
                         break;
                     }
@@ -785,6 +808,8 @@ pub fn try_spawn_actor_with_reaper(
                     }
                     thread_probe.pause_before_dispatch(label);
                 }
+                #[cfg(feature = "test-fakes")]
+                sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                 let data_mark = match &item {
                     MailboxItem::Data(DataEvent::UartRxChunk { epoch, rx_seq, .. }) => {
                         Some((*epoch, *rx_seq))
@@ -804,6 +829,7 @@ pub fn try_spawn_actor_with_reaper(
                     &mut panic_type,
                     &mut panic_count,
                     &mut immediate_feedback,
+                    &mut log_last,
                 );
                 #[cfg(feature = "test-fakes")]
                 if is_op_finished {
@@ -844,6 +870,7 @@ pub fn try_spawn_actor_with_reaper(
                         &mut panic_type,
                         &mut panic_count,
                         &mut immediate_feedback,
+                        &mut log_last,
                     );
                 }
             }
@@ -888,6 +915,7 @@ fn dispatch(
     panic_type: &mut Option<&'static str>,
     panic_count: &mut u8,
     feedback: &mut std::collections::VecDeque<ControlEvent>,
+    log_last: &mut Option<crate::daemon_log::SessionLogView>,
 ) -> bool {
     #[cfg(feature = "test-fakes")]
     let data_barrier_reply = match &item {
@@ -916,6 +944,7 @@ fn dispatch(
             (None, "TestHumanLaneSeed")
         }
         MailboxItem::Control(ControlEvent::DeviceAttached { .. }) => (None, "DeviceAttached"),
+        MailboxItem::Control(ControlEvent::DevicePresent { .. }) => (None, "DevicePresent"),
         MailboxItem::Control(ControlEvent::DeviceAttachedRetry { .. }) => {
             (None, "DeviceAttachedRetry")
         }
@@ -961,6 +990,11 @@ fn dispatch(
         MailboxItem::Data(_) => (None, "Data"),
     };
 
+    // issue 171（L4）：INFO 啟用時先比對上次已記錄的視圖（抓到兩次事件之間自然到期的閘門），分派後再比對一次；
+    // 未啟用不取視圖。
+    if let Some(last) = log_last {
+        core.log_view_changes(last, event_name, now);
+    }
     let dispatch_gate = exec.dispatch_gate();
     let dispatch_guard = dispatch_gate.map(|gate| gate.enter_actor_dispatch());
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -1009,6 +1043,7 @@ fn dispatch(
             )
             | MailboxItem::Control(
                 ControlEvent::EvictCapture { .. }
+                | ControlEvent::DevicePresent { .. }
                 | ControlEvent::ConsoleCountChanged { .. }
                 | ControlEvent::UartTxCompleted { .. }
                 | ControlEvent::DrainDataBarrier { .. }
@@ -1087,6 +1122,9 @@ fn dispatch(
                 *panic_type = None;
             }
         }
+    }
+    if let Some(last) = log_last {
+        core.log_view_changes(last, event_name, now);
     }
     // 守衛的登記只取自已完成的狀態轉移輸出；`dispatch_guard` 仍佔住這一步，
     // 逾時判定因此觀察不到 dispatch 做到一半的狀態。

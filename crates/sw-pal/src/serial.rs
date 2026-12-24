@@ -8,6 +8,10 @@ pub mod posix;
 #[cfg(windows)]
 pub mod windows;
 
+/// [`serial_backend_env_warning`] 的 daemon 記錄檔版本（不含環境變數值）。
+pub const SERIAL_BACKEND_WARNING_FILE_TEXT: &str =
+    "serialwrapd: SERIALWRAP_SERIAL_BACKEND 指定的後端在 Rust build 無對應後端，改用原生後端";
+
 /// Rust build 只含當前平台的原生序列埠後端；對已知但不相符的 Python backend alias 回傳明確診斷。
 /// 未知值依 Python `_select_backend` 的 auto fallback 處理，不額外警告。
 pub fn serial_backend_env_warning(raw: Option<&str>, native: crate::BackendKind) -> Option<String> {

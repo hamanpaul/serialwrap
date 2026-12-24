@@ -6,36 +6,14 @@ import re
 import time
 from typing import Any
 
+from realhw import reboot_proof
 from realhw.harness import CaseResult
 
 from .. import guards
 from ..harness import Case, register
 
 
-_BOOT_ID = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
 _SPACED_PROMPT = re.compile(rb"(?:^|[\r\n])[ \t]+[>#][ \t]*(?:\r?\n|$)")
-_TERMINAL = {"done", "error", "timeout"}
-
-
-def _read_boot_id(ctx: Any, com: str) -> tuple[str | None, str]:
-    """只讀 kernel boot_id；不把 console 原文或帳密寫入 evidence。"""
-    sub = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd",
-                     "cat /proc/sys/kernel/random/boot_id", "--source",
-                     "agent:serialwrap-regression", "--mode", "line", "--cmd-timeout", "12")
-    cmd_id = sub.get("cmd_id")
-    if not cmd_id:
-        return None, f"submit:{sub.get('error_code') or sub.get('_stderr') or 'no_cmd_id'}"
-    deadline = time.monotonic() + 25.0
-    while time.monotonic() < deadline:
-        st = ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id))
-        cmd = st.get("command") or {}
-        if cmd.get("status") in _TERMINAL:
-            match = _BOOT_ID.search(str(cmd.get("stdout") or ""))
-            if cmd.get("status") == "done" and match:
-                return match.group(0), str(cmd_id)
-            return None, f"{cmd_id}:{cmd.get('error_code') or cmd.get('status')}"
-        time.sleep(0.5)
-    return None, f"{cmd_id}:status_timeout"
 
 
 def _wal_markers(ctx: Any, com: str, start_seq: int) -> tuple[set[str], list[str], str | None]:
@@ -105,10 +83,9 @@ def f9_brcm_spaced_prompt_reboot_login(ctx: Any) -> CaseResult:
     if session.get("state") != "READY" or session.get("platform") != "bcm":
         return CaseResult("SKIP", reason=f"{com} 尚非 READY 的 bcm session",
                           category="environment", reason_code="bcm_not_ready")
-    before, before_cmd = _read_boot_id(ctx, com)
-    if not before:
-        return CaseResult("SKIP", reason=f"無法取得 reboot 前 boot ID（{before_cmd}）",
-                          category="environment", reason_code="boot_id_unavailable")
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
     wal = ctx.sw.run("wal", "current-seq")
     if not wal.get("ok") or not isinstance(wal.get("seq"), int):
         return CaseResult("SKIP", reason="無法取得 reboot 前 WAL seq", category="environment",
@@ -116,7 +93,8 @@ def f9_brcm_spaced_prompt_reboot_login(ctx: Any) -> CaseResult:
     start_seq = int(wal["seq"])
     submitted = False
     try:
-        reboot = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", "sync; reboot",
+        reboot = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd",
+                            f"sync; {reboot_proof.reboot_cmd(ctx.cfg)}",
                             "--source", "agent:serialwrap-regression", "--mode", "line",
                             "--cmd-timeout", "10")
         reboot_id = reboot.get("cmd_id")
@@ -141,11 +119,10 @@ def f9_brcm_spaced_prompt_reboot_login(ctx: Any) -> CaseResult:
             if (state == "READY" and not s.get("ready_reconfirm_pending")
                     and not s.get("ready_reconfirm_failed")
                     and s.get("boot_quiet_remaining_s") is None):
-                current, current_cmd = _read_boot_id(ctx, com)
-                if current and current != before:
+                if proof.check():
                     ready = True
                     break
-                transitions.append(f"boot_id_check={current_cmd} changed={bool(current and current != before)}")
+                transitions.append(f"boot_id_check={proof.after.info} changed=False")
             time.sleep(3.0)
         transition_path = ctx.note("sta-state-transitions.txt", "\n".join(transitions) + "\n")
         markers, timeline, wal_error = _wal_markers(ctx, com, start_seq)

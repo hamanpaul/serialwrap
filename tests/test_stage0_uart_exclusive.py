@@ -31,6 +31,7 @@ import pytest
 
 from sw_core.config import SessionProfile, UartProfile
 from sw_core import serial_port as sp
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail
 
 
 def _sessions_from_cli(stdout: str) -> list[dict]:
@@ -112,7 +113,7 @@ def pty_shell():
     worker.start()
     yield path
     stop.set()
-    worker.join(timeout=1.0)
+    join_or_fail(worker)
     os.close(master_fd)
 
 
@@ -191,6 +192,8 @@ class TestAttachProbeDrain:
         allow_detect = threading.Event()
         reader_started = threading.Event()
         allow_reader_stop = threading.Event()
+        # 產品 drain 期限是包在下面外層等待裡的內層等待：逾時會改走 DRAIN_STALLED，須比外層長。
+        monkeypatch.setattr(sm_mod, "DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
 
         class BlockingReadPort(FakePort):
             def read(self, max_bytes: int = 8192) -> bytes:
@@ -203,14 +206,14 @@ class TestAttachProbeDrain:
 
         def detect(*_args, **_kwargs):
             detect_started.set()
-            assert allow_detect.wait(2.0)
+            assert allow_detect.wait(GATE_HOLD_S)
             return template
 
         monkeypatch.setattr(sm_mod, "detect_template", detect)
-        attach_thread = threading.Thread(target=mgr._attach_by_id, args=(by_id,))
+        attach_thread = threading.Thread(target=mgr._attach_by_id, args=(by_id,), daemon=True)
         attach_thread.start()
-        assert detect_started.wait(1.0)
-        assert reader_started.wait(1.0)
+        assert detect_started.wait(EVENT_WAIT_S)
+        assert reader_started.wait(EVENT_WAIT_S)
 
         action_result = []
         action_done = threading.Event()
@@ -222,8 +225,20 @@ class TestAttachProbeDrain:
                 action_result.append(mgr.bind_session("COM0", "/dev/serial/by-id/new"))
             action_done.set()
 
-        transition_thread = threading.Thread(target=transition)
+        op = mgr._active_attach_ops.get(by_id) or mgr._attach_ops.get(by_id)
+        assert op is not None
+        transition_waiting = threading.Event()
+        real_done_wait = op.done.wait
+
+        def observed_done_wait(timeout: float | None = None) -> bool:
+            transition_waiting.set()
+            return real_done_wait(timeout)
+
+        op.done.wait = observed_done_wait
+        transition_thread = threading.Thread(target=transition, daemon=True)
         transition_thread.start()
+        assert transition_waiting.wait(EVENT_WAIT_S), f"{action} 未走到等待在途 attach"
+        # 判準：此處要求「仍在阻塞」，沒有完成事件可等；已先等到明確的進入阻塞點事件，短觀察窗只用來確認
         returned_early = action_done.wait(0.1)
         premature_close_calls = port.close_calls
         allow_detect.set()
@@ -267,6 +282,20 @@ class TestAttachProbeDrain:
         allow_detect = threading.Event()
         reader_started = threading.Event()
         allow_reader_stop = threading.Event()
+        # update_devices 以產品 drain 期限等 probe 停止：這是包在外層等待裡的內層等待，須比外層長，
+        # 否則逾時改走背景遲到回條，測試仍會通過。
+        monkeypatch.setattr(sm_mod, "DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+        monkeypatch.setattr("sw_core.constants.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+        # 兩條路徑最後都會關埠，結果相同；記下 finish_drain 的回傳才能證明走的是「直接取得回條」。
+        receipts: list[object] = []
+        real_finish_drain = sm_mod.uart_io_mod.UARTBridge.finish_drain
+
+        def recording_finish_drain(bridge, *args, **kwargs):
+            receipt = real_finish_drain(bridge, *args, **kwargs)
+            receipts.append(receipt)
+            return receipt
+
+        monkeypatch.setattr(sm_mod.uart_io_mod.UARTBridge, "finish_drain", recording_finish_drain)
 
         class BlockingReadPort(FakePort):
             def read(self, max_bytes: int = 8192) -> bytes:
@@ -279,23 +308,24 @@ class TestAttachProbeDrain:
 
         def detect(*_args, **_kwargs):
             detect_started.set()
-            assert allow_detect.wait(2.0)
+            assert allow_detect.wait(GATE_HOLD_S)
             return template
 
         monkeypatch.setattr(sm_mod, "detect_template", detect)
         attach_thread = threading.Thread(
-            target=mgr._attach_by_id_dynamic, args=(by_id,)
+            target=mgr._attach_by_id_dynamic, args=(by_id,), daemon=True
         )
         attach_thread.start()
-        assert detect_started.wait(1.0)
-        assert reader_started.wait(1.0)
+        assert detect_started.wait(EVENT_WAIT_S)
+        assert reader_started.wait(EVENT_WAIT_S)
 
         mgr.update_devices({})
         close_calls_before_probe_stopped = port.close_calls
         allow_detect.set()
         allow_reader_stop.set()
-        attach_thread.join(4.0)
+        join_or_fail(attach_thread)
 
+        assert receipts and all(receipt is not None for receipt in receipts), receipts
         assert close_calls_before_probe_stopped == 0
         assert port.close_calls == 1
         assert not attach_thread.is_alive()
@@ -343,14 +373,14 @@ class TestAttachProbeDrain:
 
         def detect(*_args, **_kwargs):
             detect_started.set()
-            assert allow_detect.wait(2.0)
+            assert allow_detect.wait(GATE_HOLD_S)
             return template
 
         monkeypatch.setattr(sm_mod, "detect_template", detect)
-        attach_thread = threading.Thread(target=mgr._attach_by_id, args=(by_id,))
+        attach_thread = threading.Thread(target=mgr._attach_by_id, args=(by_id,), daemon=True)
         attach_thread.start()
-        assert detect_started.wait(1.0)
-        assert reader_started.wait(1.0)
+        assert detect_started.wait(EVENT_WAIT_S)
+        assert reader_started.wait(EVENT_WAIT_S)
 
         response = mgr.release_device("COM0")
         assert response["ok"] is False
@@ -361,7 +391,7 @@ class TestAttachProbeDrain:
 
         allow_detect.set()
         allow_reader_stop.set()
-        attach_thread.join(2.0)
+        attach_thread.join(EVENT_WAIT_S)
         assert not attach_thread.is_alive()
         assert session.state == "RELEASED"
         assert port.close_calls == 1
@@ -1192,6 +1222,10 @@ class TestManagerAttach:
     def test_attach_op_invalidated_by_release_during_open(self, tmp_path, monkeypatch):
         from sw_core.device_watcher import DeviceInfo
 
+        # release 以產品 drain 期限等在途 open 收尾：這是包在外層等待裡的內層等待，須比外層長，
+        # 否則逾時改回 DRAIN_STALLED，後面的斷言仍會通過。
+        monkeypatch.setattr("sw_core.session_manager.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+        monkeypatch.setattr("sw_core.constants.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
         mgr = _make_manager(tmp_path, [_make_profile()])
         by_id = "/dev/serial/by-id/X"
         session = mgr.get_session("COM0")
@@ -1213,7 +1247,7 @@ class TestManagerAttach:
 
         def slow_open():
             open_started.set()
-            release_done.wait(timeout=2.0)
+            release_done.wait(timeout=GATE_HOLD_S)
 
         candidate_port.open.side_effect = slow_open
         monkeypatch.setattr(sp, "open_serial_port", lambda *a, **k: candidate_port)
@@ -1223,12 +1257,23 @@ class TestManagerAttach:
         def attach_worker():
             res_holder.append(mgr.attach_device("COM0"))
 
-        t = threading.Thread(target=attach_worker)
+        t = threading.Thread(target=attach_worker, daemon=True)
         t.start()
-        assert open_started.wait(timeout=1.0)
-        mgr.release_device("COM0")
-        release_done.set()
-        t.join(timeout=2.0)
+        assert open_started.wait(timeout=EVENT_WAIT_S)
+        # release 登記請求後等 attach op 收尾；走到這個等待點才放行 open
+        op = mgr._active_attach_ops.get(by_id) or mgr._attach_ops.get(by_id)
+        assert op is not None
+        real_done_wait = op.done.wait
+
+        def release_reached_wait(timeout: float | None = None) -> bool:
+            release_done.set()
+            return real_done_wait(timeout)
+
+        op.done.wait = release_reached_wait
+        released = mgr.release_device("COM0")
+        assert release_done.is_set(), "release 未走到等待在途 open"
+        join_or_fail(t)
+        assert released.get("ok") is True, released
 
         assert res_holder
         resp = res_holder[0]
@@ -1255,6 +1300,9 @@ class TestManagerAttach:
             mgr._released_by_ids.add(by_id)
             session.state = "RELEASED"
 
+        # bind 以產品 drain 期限等 attach op 收尾：這是包在外層等待裡的內層等待，須比外層長。
+        monkeypatch.setattr("sw_core.session_manager.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+
         opened = threading.Event()
         allow_open = threading.Event()
         port = mock.MagicMock()
@@ -1263,19 +1311,20 @@ class TestManagerAttach:
 
         def slow_open():
             opened.set()
-            assert allow_open.wait(2.0)
+            assert allow_open.wait(GATE_HOLD_S)
 
         port.open.side_effect = slow_open
         monkeypatch.setattr(sp, "open_serial_port", lambda *a, **k: port)
         attached = []
-        attach_thread = threading.Thread(target=lambda: attached.append(mgr.attach_device("COM0")))
+        attach_thread = threading.Thread(target=lambda: attached.append(mgr.attach_device("COM0")), daemon=True)
         attach_thread.start()
-        assert opened.wait(1.0)
+        assert opened.wait(EVENT_WAIT_S)
 
         invalidated = []
         if invalidate == "bind":
             invalidate_thread = threading.Thread(
-                target=lambda: invalidated.append(mgr.bind_session("COM0", new_by_id))
+                target=lambda: invalidated.append(mgr.bind_session("COM0", new_by_id)),
+                daemon=True
             )
             invalidate_thread.start()
             time.sleep(0.05)
@@ -1286,9 +1335,9 @@ class TestManagerAttach:
             invalidate_thread = None
 
         allow_open.set()
-        attach_thread.join(2.0)
+        attach_thread.join(EVENT_WAIT_S)
         if invalidate_thread is not None:
-            invalidate_thread.join(2.0)
+            invalidate_thread.join(EVENT_WAIT_S)
             assert not invalidate_thread.is_alive()
             assert invalidated and invalidated[0]["ok"] is True
         assert not attach_thread.is_alive()
@@ -1419,7 +1468,7 @@ class TestManagerAttach:
         response = mgr.attach_device("COM0", force=True)
         assert response["ok"] is True
         worker = mgr._attach_threads[by_id]
-        worker.join(2.0)
+        worker.join(EVENT_WAIT_S)
         assert not worker.is_alive()
         assert len(open_calls) == 1
         assert session.profile_source == "detected"

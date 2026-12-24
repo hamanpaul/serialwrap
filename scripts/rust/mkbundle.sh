@@ -400,6 +400,12 @@ if [[ ! -x "$BIN_SRC" || ! -x "$DAEMON_SRC" ]]; then
   echo "mkbundle.sh: cargo build 後仍找不到 $BIN_SRC" >&2
   exit 1
 fi
+# 第三方授權清單（v053 M7）：與這次連結的套件不符就停止，此時還沒動到 --out。
+case "$TARGET" in
+  *-windows-*) LICENSE_PLATFORM=windows ;;
+  *) LICENSE_PLATFORM=linux ;;
+esac
+python3 -I -B "$REPO_ROOT/scripts/rust/third_party_licenses.py" check --platform "$LICENSE_PLATFORM"
 if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   # 測試鉤子檢查先掃剝除前的 cargo 原檔（含符號表與除錯字串，與剝除前同強度），剝除後再掃實際放進 bundle 的檔案。
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
@@ -539,7 +545,7 @@ PY
 }
 
 # Stage 3（Python daemon 已退役）的版本根組裝：版本根只有 bin/serialwrap、bin/serialwrapd、資產檔、
-# release-manifest.json 與 SHA256SUMS；沒有 py/、不建 venv、不出貨任何 Python 檔。
+# THIRD-PARTY-LICENSES.txt、release-manifest.json 與 SHA256SUMS；沒有 py/、不建 venv、不出貨任何 Python 檔。
 # D4 (a)：出貨 assets/skill/SKILL.md、assets/skill/SKILL_WINDOWS.md、assets/profiles/**，位元組與 repo 的 sw_core/assets 相同；
 # components.supervisor.definition_sha256 仍取 sw_core/systemd_units.py 的雜湊，但該檔不出貨。
 # 資產與監管雜湊以主機 python3 -I -B 匯入 repo 內的 sw_core.release_manifest 計算，演算法與輸入檔和 Stage 1／2 完全相同，
@@ -639,6 +645,7 @@ assemble_bundle() {
   cp "$DAEMON_SRC" "$VERSION_DIR/bin/$DAEMON_NAME"
   chmod +x "$VERSION_DIR/bin/$CLI_NAME"
   chmod +x "$VERSION_DIR/bin/$DAEMON_NAME"
+  cp "$REPO_ROOT/packaging/third-party/THIRD-PARTY-LICENSES-$LICENSE_PLATFORM.txt" "$VERSION_DIR/THIRD-PARTY-LICENSES.txt"
 
   HELPER_NAME=sw-com0com-helper
   HELPER_MANIFEST_PATH=""

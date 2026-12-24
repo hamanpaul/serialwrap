@@ -47,7 +47,8 @@ fn release_during_push_aborted_cmd_true() {
     let r = recv(&push, "file.push");
     assert_eq!(code(&r).as_deref(), Some("COMMAND_ABORTED_IN_FLIGHT"), "{r:?}");
     let after = x.peer.tx_len();
-    std::thread::sleep(Duration::from_millis(150));
+    // 測試決定性（二）T5：以靜止判定（TX 與 op lane 都停在等待點）取代固定 150 ms 的負向等待。
+    x.rig.settle("RELEASED 之後");
     let _ = x.rig.get_state();
     assert_eq!(x.peer.tx_len(), after, "RELEASED 後 DUT 零新增 bytes（不重送 chunk、不送 cleanup）");
     assert_eq!(int_of(&x.rig.get_state(), "console_count"), Some(0));
@@ -129,7 +130,11 @@ fn release_drain_stalled_then_completes() {
     let t0 = h.clock.mono_ns();
     let pending = release_async(&h, "stall");
     h.wait_state("RECOVERING");
-    h.clock.advance(Duration::from_millis(3001));
+    {
+        // T3：TX 永久卡住，排空的收尾者等不到 writer；放行（`release_block`）之前不計入靜止。
+        let _stalled_drain = h.clock.settle_tracker().exclude("drain ");
+        h.clock.advance(Duration::from_millis(3001));
+    }
     let resp = recv(&pending, "device.release");
     let elapsed_ms = (h.clock.mono_ns() - t0) / 1_000_000;
     assert!(elapsed_ms >= 3000, "DRAIN_STALLED 不得早於 3,000 ms（實際 {elapsed_ms} ms）");

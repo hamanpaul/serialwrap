@@ -851,8 +851,9 @@ fn self_test_during_flashing_unresponsive() {
             break v.expect("self-test");
         }
         assert!(Instant::now() < deadline, "self-test 未回覆");
+        // 測試決定性（二）T1／T5：推進前等到靜止取代推進後固定 30 ms（維持原寫法只推時鐘、不送 Tick）。
+        rig.settle("self-test 推進前");
         rig.clock.advance(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(30));
     };
     assert_eq!(r.get("classification").and_then(PyValue::as_str), Some("TARGET_UNRESPONSIVE"), "{r:?}");
     assert_eq!(bb::state(&rig), "FLASHING", "不 confirm_ready（RPC-H-07）");
@@ -970,13 +971,12 @@ fn flash_critical_blocks_passthrough_quiet_tick() {
     m.mgr.update_devices(&m.snapshot());
     m.mgr.bootstrap_attach();
     m.wait_state("COM0", "ATTACHED");
-    m.clock.advance(Duration::from_millis(29_500));
-    std::thread::sleep(Duration::from_millis(150));
+    // 測試決定性（二）T1／T5：ManagerRig::advance 推進前後都等到靜止，取代固定 150 ms／200 ms。
+    m.advance(Duration::from_millis(29_500));
     assert_eq!(m.state_of("COM0").as_deref(), Some("ATTACHED"));
     let cands = m.mgr.collect_flash_candidates_and_mark();
     assert_eq!(cands.len(), 1);
-    m.clock.advance(Duration::from_secs(1));
-    std::thread::sleep(Duration::from_millis(200));
+    m.advance(Duration::from_secs(1));
     assert_eq!(m.state_of("COM0").as_deref(), Some("ATTACHED"), "flash 臨界期間不轉 READY");
     m.mgr.unmark_flash_critical("COM0");
     m.clock.advance(Duration::from_secs(1));

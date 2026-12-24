@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import shutil
 import subprocess
 import time
@@ -17,6 +18,10 @@ from serialwrap_reliability.testbed_loader import testbed_to_cfg
 
 class PreflightRefused(RuntimeError):
     """suite-refuse：preflight 缺項時整場拒跑。"""
+
+
+# 使用者指定的 testbed 檔（與 serialwrap_regression 同一個變數）；設了就只讀該檔。
+TESTBED_ENV = "SW_STAGE3_TESTBED"
 
 
 class Plugin(PluginBase):
@@ -50,11 +55,17 @@ class Plugin(PluginBase):
 
     def _load_cfg(self) -> dict[str, Any]:
         if self._cfg is None:
-            raw = yaml.safe_load(
-                (self._plugin_root() / "testbed.yaml.example").read_text(encoding="utf-8")
-            ) or {}
+            raw = yaml.safe_load(self._testbed_path().read_text(encoding="utf-8")) or {}
             self._cfg = testbed_to_cfg(raw)
         return self._cfg
+
+    def _testbed_path(self) -> Path:
+        """``SW_STAGE3_TESTBED`` 指定的檔 → plugin 目錄的 ``testbed.yaml`` → ``testbed.yaml.example``。"""
+        named = os.environ.get(TESTBED_ENV)
+        if named:
+            return Path(named)
+        local = self._plugin_root() / "testbed.yaml"
+        return local if local.is_file() else self._plugin_root() / "testbed.yaml.example"
 
     def discover_cases(self) -> list[dict[str, Any]]:
         return core.build_case_dicts(core.load_registry(), self._load_cfg())
@@ -74,6 +85,12 @@ class Plugin(PluginBase):
         if missing:
             raise ValueError(f"未知 case id：{','.join(missing)}")
 
+        # C8：受測 daemon 的身分；設了 candidate_bundle 而與它不同時整場拒跑。
+        daemon_subject, refusals = core.inspect_subject(cfg, preflight.get("daemon_status"))
+        if refusals:
+            self._release_benchlock()
+            raise PreflightRefused("preflight 拒跑：" + "；".join(refusals))
+
         head = subprocess.run(
             ["git", "-C", str(core.REPO_ROOT), "rev-parse", "--short", "HEAD"],
             check=False,
@@ -83,6 +100,7 @@ class Plugin(PluginBase):
         self.run_meta = {
             "version": str(preflight["deployed_version"]).strip(),
             "git": head,
+            "subject": daemon_subject,
             "tiers": "plugin",
             "started_at": dt.datetime.now().strftime("%y%m%d-%H%M%S"),
             "preflight_notes": list(preflight["problems"]) + list(preflight.get("notes", [])),
@@ -106,6 +124,12 @@ class Plugin(PluginBase):
                 "missing_caps": dict(self._missing_caps),
             },
         )
+
+    def _release_benchlock(self) -> None:
+        """拒跑時放掉 bench 鎖；之後 TestPilot 不會再呼叫任何收尾。"""
+        if self._benchlock_fd is not None:
+            os.close(self._benchlock_fd)
+            self._benchlock_fd = None
 
     def setup_env(self, case: dict[str, Any], topology: Any) -> bool:
         if self.ctx is None:
@@ -215,7 +239,6 @@ class Plugin(PluginBase):
     def verify_install(self) -> list[tuple[bool, str]]:
         cfg: dict[str, Any] | None = None
         checks: list[tuple[bool, str]] = [
-            (shutil.which("serialwrap") is not None, "serialwrap CLI 在 PATH"),
             (shutil.which("tmux") is not None, "tmux 可用"),
             (shutil.which("minicom") is not None, "minicom 可用"),
             ((self._plugin_root() / "agent-config.yaml").is_file(), "agent-config.yaml 存在"),
@@ -223,11 +246,13 @@ class Plugin(PluginBase):
         ]
         try:
             cfg = self._load_cfg()
+            exe = core.resolved_exe(cfg)
+            checks.append((shutil.which(exe) is not None, f"serialwrap CLI 可執行（{exe}）"))
             usbipd = str(cfg.get("usbipd_exe", ""))
             checks.append((bool(usbipd) and Path(usbipd).exists(), f"usbipd 存在（{usbipd or '未設定'}）"))
             checks.append((bool(cfg.get("boards")), "testbed 至少一塊板"))
         except Exception as exc:
-            checks.append((False, f"testbed.yaml.example 載入失敗：{exc!r}"))
+            checks.append((False, f"testbed 載入失敗：{exc!r}"))
         try:
             count = len(core.load_registry())
             checks.append((count >= 29, f"realhw registry 可載入（{count} cases）"))

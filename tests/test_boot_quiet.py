@@ -54,8 +54,10 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
 try:
     import state_iso  # pytest／unittest discover：tests/ 在 sys.path
+    from wait_limits import join_reprobe_or_fail
 except ImportError:  # python3 -m unittest tests.test_x（repo root 跑法，#120）
     from tests import state_iso
+    from tests.wait_limits import join_reprobe_or_fail
 
 
 class FakeBridge:
@@ -301,7 +303,7 @@ class TestReprobeQuietGate(_ManagerMixin):
             with mock.patch.object(mgr, "_probe_existing_bridge") as probe:
                 with mock.patch.object(mgr, "_spawn_attach") as spawn:
                     mgr.reconcile_readiness()
-                    mgr.join_reprobe_workers(2.0)
+                    join_reprobe_or_fail(mgr)
 
         probe.assert_not_called()
         spawn.assert_not_called()
@@ -320,7 +322,7 @@ class TestReprobeQuietGate(_ManagerMixin):
         with mock.patch.object(sm_mod.time, "monotonic", return_value=300.0):
             with mock.patch.object(mgr, "_probe_existing_bridge", side_effect=probe_success) as probe:
                 mgr.reconcile_readiness()
-                mgr.join_reprobe_workers(2.0)
+                join_reprobe_or_fail(mgr)
 
         probe.assert_called_once()
         self.assertEqual(session.state, "READY")

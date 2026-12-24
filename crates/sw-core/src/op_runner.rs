@@ -173,10 +173,24 @@ fn spawn_lane(ctx: OpCtx, lane: &str, line_quiet_ns: u64) -> Sender<(OpGrant, Op
     let (jobs, rx): (Sender<(OpGrant, OpSpec)>, Receiver<(OpGrant, OpSpec)>) =
         crossbeam_channel::unbounded();
     let name = format!("serialwrap-op{lane}-{}", ctx.com);
+    // 測試決定性（二）：op lane 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。工作送入 channel 後
+    // 停放述詞（channel 非空）即成立，交接沒有空窗，不需另計項目。
+    #[cfg(feature = "test-fakes")]
+    let settle_unit = ctx
+        .clock
+        .settle_tracker()
+        .map(|tracker| tracker.unit(format!("op{lane} {}", ctx.com)));
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
-            for (grant, spec) in rx.iter() {
+            #[cfg(feature = "test-fakes")]
+            let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+            loop {
+                #[cfg(feature = "test-fakes")]
+                sw_pal::fakes::settle::wait_ready_parked_blocking("op lane 等工作", &rx);
+                let Ok((grant, spec)) = rx.recv() else {
+                    break;
+                };
                 // issue 419：panic 不得讓 lane 執行緒結束而漏送 `OpFinished`（前景槽會永久占用）；攔下後以
                 // `Panicked` 回報，lane 繼續處理之後的 op。涵蓋兩條 lane 的所有 `OpSpec`。
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1989,7 +2003,19 @@ fn begin_general_recovery(ctx: &OpCtx, grant: &OpGrant) -> Option<OpId> {
         probe_id: None,
     };
     loop {
-        match ack.recv_timeout(Duration::from_millis(20)) {
+        // 測試決定性（二）：以停放狀態等 actor 的 ACK（同樣 20 ms 一片），就緒後回到忙才取出。
+        #[cfg(feature = "test-fakes")]
+        let poll = {
+            let _ = sw_pal::fakes::settle::wait_ready_parked(
+                "op 等 RecoveryStart 回覆",
+                &ack,
+                Duration::from_millis(20),
+            );
+            Duration::ZERO
+        };
+        #[cfg(not(feature = "test-fakes"))]
+        let poll = Duration::from_millis(20);
+        match ack.recv_timeout(poll) {
             Ok(rescue_op) => return rescue_op,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return None,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {

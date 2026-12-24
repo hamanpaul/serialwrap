@@ -11,6 +11,7 @@ from unittest import mock
 
 from sw_core.arbiter import CommandArbiter
 import pytest
+from wait_limits import GATE_HOLD_S, wait_until
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -21,7 +22,7 @@ class TestCommandCancel(unittest.TestCase):
     def _slow_cb(self, session_id, command, source, cmd_id, timeout_s, mode, expected_duration_s=None):
         """模擬慢命令，用 Event 控制完成。"""
         self._exec_started.set()
-        self._exec_gate.wait(timeout=10.0)
+        self._exec_gate.wait(timeout=GATE_HOLD_S)
         return {"ok": True, "stdout": f"done:{command}"}
 
     def setUp(self) -> None:
@@ -70,11 +71,11 @@ class TestCommandCancel(unittest.TestCase):
         cmd_id = r["cmd_id"]
 
         # 等命令完成
-        for _ in range(50):
+        def _done() -> bool:
             info = self.arbiter.get(cmd_id)
-            if info["ok"] and info["command"]["status"] == "done":
-                break
-            time.sleep(0.05)
+            return bool(info["ok"] and info["command"]["status"] == "done")
+
+        self.assertTrue(wait_until(_done, interval=0.05), "命令未在安全網時限內完成")
 
         result = self.arbiter.cancel(cmd_id)
         self.assertFalse(result["ok"])
@@ -118,7 +119,7 @@ class TestCommandCancel(unittest.TestCase):
             call_log.append(command)
             if command == "cmd1":
                 cmd1_started.set()
-                if not cmd1_release.wait(timeout=5.0):
+                if not cmd1_release.wait(timeout=GATE_HOLD_S):
                     raise AssertionError("cmd1 barrier 未釋放")
             if command == "cmd3":
                 cmd3_done.set()

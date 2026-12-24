@@ -19,6 +19,7 @@ from sw_core.config import UartProfile
 from sw_core.uart_io import UARTBridge
 from sw_core.wal import WalWriter
 import pytest
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty, pytest.mark.process_rpc]
 
@@ -36,7 +37,7 @@ class FakeTarget:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=1.0)
+        join_or_fail(self._thread)
         for fd in (self.master_fd, self.slave_fd):
             try:
                 os.close(fd)
@@ -108,7 +109,7 @@ class TestUARTBridgeConsoles(unittest.TestCase):
             fd = os.open(primary, os.O_RDWR | os.O_NOCTTY)
             try:
                 os.write(fd, b"ifconfig\n")
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + EVENT_WAIT_S
                 while time.monotonic() < deadline and not captured:
                     time.sleep(0.05)
             finally:
@@ -141,7 +142,7 @@ class TestUARTBridgeConsoles(unittest.TestCase):
             echoed = b""
             try:
                 os.write(fd, b"abc\x7fd\n")
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + EVENT_WAIT_S
                 while time.monotonic() < deadline and (not captured or b"abc\x08 \x08d\r" not in echoed):
                     try:
                         echoed += os.read(fd, 4096)
@@ -174,7 +175,7 @@ class TestUARTBridgeConsoles(unittest.TestCase):
             fd_second = os.open(attached["vtty"], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             try:
                 target.emit(b"hello\r\n# ")
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + EVENT_WAIT_S
                 primary_data = b""
                 second_data = b""
                 while time.monotonic() < deadline and (not primary_data or not second_data):
@@ -224,7 +225,7 @@ class TestUARTBridgeConsoles(unittest.TestCase):
             fd = os.open(primary, os.O_RDWR | os.O_NOCTTY)
             try:
                 os.write(fd, b"echo still-works\n")
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + EVENT_WAIT_S
                 while time.monotonic() < deadline and not captured:
                     time.sleep(0.05)
             finally:
@@ -252,19 +253,23 @@ class TestUARTBridgeConsoles(unittest.TestCase):
                 [
                     os.environ.get("PYTHON", "python3"),
                     "-c",
-                    "import os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY); time.sleep(1.5); os.close(fd)",
+                    # 以 stdin EOF 為放手訊號：子行程不得自行逾時關閉，否則主執行緒被延遲時觀察窗口會消失
+                    "import os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY); sys.stdin.read(); os.close(fd)",
                     attached["vtty"],
-                ]
+                ],
+                stdin=subprocess.PIPE,
             )
             try:
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + EVENT_WAIT_S
                 while time.monotonic() < deadline and not bridge.console_has_external_peer(client_id):
                     time.sleep(0.05)
                 self.assertTrue(bridge.console_has_external_peer(client_id))
             finally:
-                proc.wait(timeout=3.0)
+                assert proc.stdin is not None
+                proc.stdin.close()
+                proc.wait(timeout=EVENT_WAIT_S)
 
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + EVENT_WAIT_S
             while time.monotonic() < deadline and bridge.console_has_external_peer(client_id):
                 time.sleep(0.05)
             self.assertFalse(bridge.console_has_external_peer(client_id))
@@ -301,7 +306,7 @@ class TestUARTBridgeConsoles(unittest.TestCase):
                 self.assertEqual(consoles[attached["client_id"]], attached["vtty"])
 
                 target.emit(b"after-restart\r\n# ")
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + EVENT_WAIT_S
                 primary_data = b""
                 second_data = b""
                 while time.monotonic() < deadline and (not primary_data or not second_data):

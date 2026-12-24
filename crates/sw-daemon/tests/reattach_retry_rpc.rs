@@ -4,11 +4,13 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use support::*;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
+use sw_pal::fakes::settle::{self, ParkSpec};
 use sw_pal::traits::{DeviceInfo, DevicePath, OpenError, SerialBackend, SerialConfig, SerialHandle};
 use sw_proto::pyjson::{PyDict, PyValue};
 
@@ -16,6 +18,8 @@ use sw_proto::pyjson::{PyDict, PyValue};
 struct RetryOpenGate {
     state: Mutex<RetryOpenGateState>,
     changed: Condvar,
+    /// 放行世代（供靜止判定辨識「已放行、等待者尚未接手」）。
+    released: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -39,6 +43,7 @@ impl RetryOpenGate {
             .unwrap_or_else(|error| error.into_inner())
             .blocked
             .remove(path);
+        self.released.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_all();
     }
 
@@ -57,6 +62,9 @@ impl RetryOpenGate {
         *state.attempts.entry(path.to_string()).or_default() += 1;
         self.changed.notify_all();
         while state.blocked.contains(path) {
+            // T3：測試刻意擋住開埠；`release` 推進世代之前不計入靜止。
+            let seen = self.released.load(Ordering::SeqCst);
+            let _park = settle::park(ParkSpec::new("RetryOpenGate").stall().gen(&self.released, seen));
             state = self
                 .changed
                 .wait(state)
@@ -256,6 +264,7 @@ fn i300_rpc_returned_device_not_found_then_recovers() {
     let returned = [(BY_ID_A.to_string(), DeviceInfo {
         by_id: BY_ID_A.to_string(),
         real_path: REAL_A.to_string(),
+        aliases: Vec::new(),
     })];
     rig.mgr.update_devices(&returned);
     wait_until("回插事件後第二次開埠仍回 NotFound", || {

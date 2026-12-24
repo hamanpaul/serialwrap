@@ -149,6 +149,27 @@ def test_package_name_matches_the_l1_collector(package_id, name):
         sys.modules.pop(spec.name, None)
 
 
+@pytest.mark.memory_only
+def test_result_split_by_stderr_output_still_counts():
+    """libtest 先印名稱、再印結果；其他執行緒直接寫 stderr 的訊息會插在中間，把結果擠到下一行。"""
+    split = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... WAL append 寫入失敗：[Errno 28] No space\nWAL append 第二行\nok\n")
+    newline = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... \n訊息以換行開頭\nok\n")
+    glued = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... okWAL 目錄 /w 消失，已重建並續寫\n\n")
+    assert split != LOG != newline and glued != LOG
+    assert cc.parse_log(glued) == cc.parse_log(LOG)
+    assert cc.parse_log(split) == cc.parse_log(newline) == cc.parse_log(LOG)
+
+
+@pytest.mark.memory_only
+def test_split_result_is_not_guessed():
+    """名稱之後沒有單獨一行的結果：不得補成通過，照樣被核對抓到；沒有名稱的 `ok` 也不算。"""
+    lost = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... WAL append 寫入失敗\n")
+    names = [name for name, _ in cc.parse_log(lost)[0].tests]
+    assert "mod_a::two" not in names and "mod_a::one" in names
+    stray = LOG.replace("test mod_a::two ... ok\n", "test mod_a::two ... ok\nok\n")
+    assert cc.parse_log(stray) == cc.parse_log(LOG)
+
+
 @pytest.mark.process_rpc
 def test_expected_set_comes_from_cargo_and_each_binary(tmp_path, monkeypatch):
     """預期集合：cargo 的 compiler-artifact（只取測試 profile 的執行檔）＋各執行檔 `--list`；取不到就報錯，不當成空集合。"""

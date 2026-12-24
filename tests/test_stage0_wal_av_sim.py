@@ -1,6 +1,7 @@
 """OD-19：模擬端點防毒（scripts/stage0/av_sim.py）對 WAL 的干擾驗收。
 
-驗收項（OD-19 (2)）：記錄不遺失（seq 1..N 連續）、寫入延遲 p99 有上限、rotate 與 unlink 最終完成、
+驗收項（OD-19 (2)）：記錄不遺失（seq 1..N 連續）、寫入延遲 p99 有上限（注入式版本以「寫入路徑零等待、
+零原地重試」的可計數事實證明，實時百分位由 OD-22 的 Spike 3 量測）、rotate 與 unlink 最終完成、
 F12 marker 持續進展。干擾必須實際發生（denied／rotate_retry 皆需大於 0），否則視為空轉、不得通過。
 
 - 注入式版本（``core_portable``＋``memory_only``）：``AvSimWalFs`` 以邏輯時鐘套用同一持有模型，
@@ -21,18 +22,19 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from wait_limits import join_or_fail
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AV_SIM_PATH = REPO_ROOT / "scripts" / "stage0" / "av_sim.py"
 SEED = 20261023
 RECORD_COUNT = 600
 ROTATE_BYTES = 4096
-LATENCY_P99_BOUND_S = 0.05  # 注入式版本不睡眠，單筆 append 的 p99 上限（秒）
 
 
 def _av() -> Any:
@@ -129,6 +131,39 @@ def _timed_append(writer, samples_ms: list[float], **kwargs):
         samples_ms.append((time.perf_counter_ns() - started) / 1_000_000)
 
 
+# 交握取得的持有至少還要剩這麼久，才開始觸發輪替（與 spike3 的 `AV_HELPER_LEASE_SAFETY_NS` 同值）。
+AV_HOLD_SAFETY_NS = 5_000_000
+
+
+def _arm_native_hold(go_file: Path, ack_file: Path, name: str, proc, serial: int, timeout_s: float = 10.0) -> int:
+    """以 helper 的 go/ack 交握重新持有 `name`，回傳持有到期的 `perf_counter_ns`（Windows QPC，跨行程可比）。
+
+    rulings v053「測試的決定性（二）」T7：需要撞上占用窗口的測試，以交握保證窗口重疊，不靠 3 秒內碰巧撞上。
+    """
+    request_id = f"{os.getpid()}-{time.perf_counter_ns()}-{serial}"
+    try:
+        ack_file.unlink()
+    except FileNotFoundError:
+        pass
+    go_file.write_text(json.dumps({"request_id": request_id, "name": name}, sort_keys=True) + "\n",
+                       encoding="utf-8")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            response = json.loads(ack_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            response = None
+        if isinstance(response, dict) and response.get("request_id") == request_id:
+            assert response.get("error") is None, f"helper 重新持有 {name} 失敗：{response!r}"
+            assert response.get("held_file") == name, f"helper 未持有 {name}：{response!r}"
+            until_ns = response.get("until_ns")
+            assert isinstance(until_ns, int) and not isinstance(until_ns, bool), f"ack 缺 until_ns：{response!r}"
+            return until_ns
+        assert proc.poll() is None, f"helper 在交握前結束（exit={proc.returncode}）"
+        time.sleep(0.01)
+    raise AssertionError(f"helper 重新持有 {name} 的交握逾時")
+
+
 @pytest.mark.core_portable
 @pytest.mark.memory_only
 def test_av_sim_hold_schedule_is_seeded_and_bounded():
@@ -166,21 +201,102 @@ def test_av_sim_no_record_loss_seq_continuous_under_interference(tmp_path):
     assert fs.denied >= 1, "干擾必須實際發生，否則驗收為空轉"
 
 
+class _WritePathWaited(BaseException):
+    """append 期間出現睡眠或條件等待。
+
+    繼承 BaseException：輪替失敗屬 best-effort（``except OSError`` 等含住），不得讓突變的等待被產品碼吞掉。
+    """
+
+
 @pytest.mark.core_portable
 @pytest.mark.memory_only
-def test_av_sim_write_latency_p99_is_bounded(tmp_path):
+def test_av_sim_write_latency_p99_is_bounded(tmp_path, monkeypatch):
+    """OD-19 (2)「寫入延遲 p99 有上限」：外部程式占用檔案時，寫入不得被重試或等待拖住。
+
+    rulings v053「測試的決定性（二）」補充 T8（T6 的具名例外，只適用本測試）：原寫法在共用機器上量實時 p99
+    （≤ 50 ms），負載高時會誤紅，且無法分辨慢的原因；准予以可計數的事實取代，下列四項必須同時斷言。延遲上限要成立，前提是寫入路徑不等占用者；本測試改以可計數的事實直接證明：
+
+    1. 每筆 append 期間沒有任何睡眠或條件等待（``time.sleep``、``threading.Event.wait``、``threading.Condition.wait``）。
+    2. 每筆 append 對每個檔案至多嘗試一次 rename（被拒不在寫入路徑上原地重試）。
+    3. 被拒之後的下一次嘗試，邏輯時間至少晚於被拒時刻一個最短退避（``WAL_ROTATE_RETRY_BACKOFF_S[0]``）：
+       退避以時間戳排程，不是忙等。
+    4. 干擾實際發生（denied、rotate_retry 皆 ≥ 1），且被拒之後的 append 仍逐筆完成、記錄不遺失。
+
+    實時延遲（p99 ≤ 100 ms、最大值 ≤ 600 ms）由 OD-22 的 Spike 3（``scripts/stage0/spike3_win_wal.py``）在擁有者
+    Windows host 以原生 helper 實際占用 WAL 量測，不在共用 CI 量測百分位。
+    """
+    from sw_core.wal import WAL_ROTATE_RETRY_BACKOFF_S
+
     clock = _Clock()
-    w, _fs = _injected_writer(tmp_path, clock)
-    samples: list[float] = []
-    for _ in range(RECORD_COUNT):
-        clock.advance(0.001)
-        started = time.perf_counter()
-        w.append(com="COM0", direction="TX", source="av_sim", payload=b"x" * 64)
-        samples.append(time.perf_counter() - started)
-    w.close()
-    ordered = sorted(samples)
-    p99 = ordered[max(0, int(len(ordered) * 0.99) - 1)]
-    assert p99 <= LATENCY_P99_BOUND_S, f"寫入延遲 p99={p99:.6f}s 超過上限 {LATENCY_P99_BOUND_S}s"
+    w, fs = _injected_writer(tmp_path, clock)
+    owner = threading.get_ident()
+    state: dict[str, Any] = {"index": None}
+    waits: list[tuple[int, str]] = []
+    attempts: list[tuple[int, str, float, bool]] = []  # (append 序號, 檔名, 邏輯時間, 是否被拒)
+
+    def _guard(name: str, original):
+        def guarded(*args, **kwargs):
+            if threading.get_ident() == owner and state["index"] is not None:
+                waits.append((state["index"], name))
+                raise _WritePathWaited(f"第 {state['index']} 筆 append 期間呼叫 {name}")
+            return original(*args, **kwargs)
+
+        return guarded
+
+    monkeypatch.setattr(time, "sleep", _guard("time.sleep", time.sleep))
+    monkeypatch.setattr(threading.Event, "wait", _guard("threading.Event.wait", threading.Event.wait))
+    monkeypatch.setattr(threading.Condition, "wait", _guard("threading.Condition.wait", threading.Condition.wait))
+
+    rename = fs.rename_noreplace_or_suffix
+
+    def counted_rename(src: str, base_dst: str) -> str:
+        denied_before = fs.denied
+        try:
+            return rename(src, base_dst)
+        finally:
+            attempts.append((state["index"], os.path.basename(src), clock(), fs.denied > denied_before))
+
+    monkeypatch.setattr(fs, "rename_noreplace_or_suffix", counted_rename)
+
+    written = 0
+    try:
+        for index in range(RECORD_COUNT):
+            clock.advance(0.001)
+            state["index"] = index
+            try:
+                w.append(com="COM0", direction="TX", source="av_sim", payload=b"x" * 64)
+            except _WritePathWaited:
+                break
+            finally:
+                state["index"] = None
+            written += 1
+    finally:
+        health = w.health()
+        w.close()
+
+    assert waits == [], f"寫入路徑不得睡眠或等待占用者：{waits[:5]}"
+    assert written == RECORD_COUNT, f"全部 append 都要完成：{written}/{RECORD_COUNT}"
+    per_append: dict[tuple[int, str], int] = {}
+    for index, name, _at, _denied in attempts:
+        per_append[(index, name)] = per_append.get((index, name), 0) + 1
+    retried = {key: n for key, n in per_append.items() if n > 1}
+    assert retried == {}, f"被拒不得在同一筆 append 內原地重試 rename：{sorted(retried.items())[:5]}"
+    last_denied: dict[str, float] = {}
+    early: list[tuple[int, str, float, float]] = []
+    for index, name, at, denied in attempts:
+        if name in last_denied and at - last_denied[name] < WAL_ROTATE_RETRY_BACKOFF_S[0] - 1e-9:
+            early.append((index, name, last_denied[name], at))
+        if denied:
+            last_denied[name] = at
+        else:
+            last_denied.pop(name, None)
+    assert early == [], f"被拒後的下一次嘗試早於最短退避（以時間戳排程，不得忙等）：{early[:5]}"
+    denied_appends = {index for index, _name, _at, denied in attempts if denied}
+    assert fs.denied >= 1 and denied_appends, "干擾必須實際發生，否則驗收為空轉"
+    assert health["rotate_retry"] >= 1, "干擾應使輪替至少排程一次重試"
+    assert max(denied_appends) < RECORD_COUNT - 1, "被拒之後仍須有後續 append 完成（寫入未被占用者拖住）"
+    data = [r for r in _read_all_rows(tmp_path) if not _is_continuity_meta(r)]
+    assert len(data) == RECORD_COUNT, "被拒期間的記錄不遺失"
 
 
 @pytest.mark.core_portable
@@ -722,9 +838,26 @@ def test_native_av_sim_helper_holds_wal_and_writer_completes(tmp_path):
             "ready 必須表示首次目錄掃描已實際持有啟動前存在的 WAL"
         )
         w = WalWriter(wal_dir=str(wal_dir), rotate_bytes=8192, fs=WindowsWalFs())
-        started = time.monotonic()
         count = 0
         samples_ms: list[float] = []
+        # T7：先以交握保證「輪替嘗試」落在 helper 的持有窗口內。每輪先把 WAL 寫到接近門檻，再要求 helper 重新
+        # 持有現行 WAL；確認持有還剩足夠時間後才寫過門檻觸發輪替。持有在輪替前就到期（seeded 時長最短 10 ms）
+        # 只代表這一輪沒撞上，換下一輪重新交握，不是放寬判定。
+        wal_path = wal_dir / "raw.wal.ndjson"
+        for serial in range(1, 41):
+            if w.health()["rotate_retry"] >= 1:
+                break
+            while not wal_path.exists() or wal_path.stat().st_size < 8192 - 1024:
+                _timed_append(w, samples_ms, com="COM0", direction="TX", source="av_sim", payload=b"x" * 64)
+                count += 1
+            until_ns = _arm_native_hold(tmp_path / "helper.go", tmp_path / "helper.ack", wal_path.name, proc, serial)
+            if time.perf_counter_ns() + AV_HOLD_SAFETY_NS >= until_ns:
+                continue
+            while w.health()["rotate_retry"] == 0 and time.perf_counter_ns() < until_ns:
+                _timed_append(w, samples_ms, com="COM0", direction="TX", source="av_sim", payload=b"x" * 64)
+                count += 1
+        assert w.health()["rotate_retry"] >= 1, "交握確認持有期間觸發的輪替應實際遇到共用違規（rotate_retry ≥ 1）"
+        started = time.monotonic()
         while time.monotonic() - started < 3.0:  # 持續寫入，使多次輪替與持有窗口重疊
             _timed_append(w, samples_ms, com="COM0", direction="TX", source="av_sim", payload=b"x" * 64)
             count += 1
@@ -1313,7 +1446,7 @@ def test_spike3_arm_hold_rearms_expired_ack_before_accepting(monkeypatch, tmp_pa
         assert helper.lease_acquired_ns <= time.perf_counter_ns() < helper.lease_until_ns
     finally:
         stop.set()
-        server.join(1)
+        join_or_fail(server)
 
 
 @pytest.mark.core_portable
@@ -1378,7 +1511,7 @@ def test_spike3_arm_hold_never_accepts_only_expired_acknowledgements(monkeypatch
         assert "逾時" in (helper.launch_error or "")
     finally:
         stop.set()
-        server.join(1)
+        join_or_fail(server)
 
 
 @pytest.mark.core_portable
@@ -1446,7 +1579,7 @@ def test_spike3_arm_hold_rejects_invalid_acknowledgements(monkeypatch, tmp_path,
         assert helper.launch_error
     finally:
         stop.set()
-        server.join(1)
+        join_or_fail(server)
 
 
 @pytest.mark.core_portable

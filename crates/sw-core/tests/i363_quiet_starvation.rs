@@ -64,6 +64,8 @@ impl BatchGate {
         Arc::new(move |classified, snapshot| {
             gate.rx.set_line_quiet_batch_hook_for_test(Some(gate.hook()));
             if gate.seen.send((classified, snapshot.text.clone())).is_ok() {
+                // T3：測試刻意停住完成等待者；放行訊號送入之前不計入靜止，送入之後到真正接手之前算忙。
+                sw_pal::fakes::settle::stall_until_ready("i363 BatchGate", &gate.resume);
                 let _ = gate.resume.recv();
             }
         })
@@ -100,11 +102,16 @@ fn product_rig(profile_yaml: &str, prompt: &str) -> ActorRig {
 }
 
 /// 只推進受控時鐘到 `at` 並送一次 Tick（不等待牆鐘）。
+///
+/// 測試決定性（二）T1：推進之前先等到靜止（刻意停在 BatchGate 的完成等待者不計入，T3）；送出的 Tick 也等它處理完，
+/// 不讓它排到之後才產生的事件（例如前一筆命令的結算）後面，提早派發排隊中的命令。
 fn advance_to(h: &ActorRig, at: u64) {
     let now = h.clock.mono_ns();
     assert!(at >= now, "時鐘不得倒退：now={now}、at={at}");
+    h.settle("i363 advance_to 推進前");
     h.clock.advance(Duration::from_nanos(at - now));
     h.send_control(ControlEvent::Tick);
+    h.settle("i363 advance_to 推進後");
 }
 
 /// 雜訊批第 k 筆：`KDBG:tick:k\r\n`。
@@ -283,6 +290,8 @@ impl Rig {
         let (go_tx, go) = bounded::<()>(1);
         self.h.rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new(move |matched, _: &RxSnapshot| {
             let _ = judged_tx.send(matched);
+            // T3：刻意停在判定點；放行之前不計入靜止。
+            sw_pal::fakes::settle::stall_until_ready("i363 判定點暫停", &go);
             let _ = go.recv();
         })));
         advance_to(&self.h, at);
@@ -1538,14 +1547,17 @@ fn late_candidate_row(flood: usize) {
     for batch in &batches {
         r.h.inject_rx_reader_processed(batch.as_bytes());
     }
+    // T7：前一筆結算後 actor 立刻派發排隊中的命令，「結算當下的 TX 只有前一筆」只能在兩者之間觀察；
+    // 扣住下一次寫入，讓檢查固定發生在派發之後、寫出之前（送的若是救援鍵，同樣會停在這裡而讓後面的斷言失敗）。
+    r.h.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
     let record = r.times_out_at(deadline);
     let work = r.h.rx.line_quiet_deadline_work_for_test();
     assert_eq!(work >= DEADLINE_WORK_LIMIT, flood > 0, "只有加上積壓的一列會用完工作量：{work}");
     // 補得完時照 C-1a 去掉候選字面；沒做完時沒有候選證據，stdout 完整保留。
     let last_line = if flood > 0 { "sh -c a 2>b.log" } else { "b.log" };
     r.assert_uncertain(&record, &format!("{}\n{last_line}", "#".repeat(60_000 + 3 * flood)));
+    assert!(r.h.dev.wait_paused(SAFETY), "排隊中的命令在前一筆結算後派發");
     r.assert_tx_only(b"printf X\n");
-    assert!(r.h.dev.wait_paused(SAFETY), "排隊中的命令在前一筆結算後送出，停在交給裝置之前");
     r.h.dev.release_pause();
     queued_command_completes(&mut r, queued, READY_PROMPT);
 }
@@ -1618,6 +1630,8 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     let (go, go_rx) = unbounded::<()>();
     let hold: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         if entered_tx.send(()).is_ok() {
+            // 測試決定性（二）T3：刻意停住的等待者宣告為 stall，不計入靜止判定。
+            sw_pal::fakes::settle::stall_until_ready("i363 靜默 cutoff 停點", &go_rx);
             let _ = go_rx.recv();
         }
     });

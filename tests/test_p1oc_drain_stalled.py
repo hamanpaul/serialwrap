@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 from tests.stage0_fakes import FakePort
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 BY_ID = "/dev/serial/by-id/X"
@@ -123,10 +124,7 @@ def test_late_receipt_completes_release(tmp_path: Path, short_drain: Any) -> Non
     time.sleep(0.05)
     assert mgr.release_device("COM0")["error_code"] == "DRAIN_STALLED"
     gate.set()
-    for _ in range(100):
-        if mgr.get_session("COM0").state == "RELEASED":
-            break
-        time.sleep(0.02)
+    wait_until(lambda: mgr.get_session("COM0").state == "RELEASED")
     assert mgr.get_session("COM0").state == "RELEASED"
     assert mgr.release_device("COM0")["already_released"] is True and port.close_calls == 1
 
@@ -178,8 +176,8 @@ def test_duplicate_release_before_deadline_shares_deadline(tmp_path: Path, short
     t2 = threading.Thread(target=call2)
     t1.start()
     t2.start()
-    t1.join(2.0)
-    t2.join(2.0)
+    join_or_fail(t1)
+    join_or_fail(t2)
 
     assert res1.get("error_code") == "DRAIN_STALLED"
     assert res2.get("error_code") == "DRAIN_STALLED"
@@ -220,13 +218,11 @@ def test_duplicate_release_during_attach_op_shares_first_deadline(
 
     first = threading.Thread(target=lambda: result1.update(mgr.release_device("COM0")))
     first.start()
-    for _ in range(100):
+    def first_release_accepted() -> bool:
         with mgr._lock:
-            first_accepted = op.release_request is not None
-        if first_accepted:
-            break
-        time.sleep(0.005)
-    assert first_accepted, "第一個 release 未接受 attach op"
+            return op.release_request is not None
+
+    assert wait_until(first_release_accepted, interval=0.005), "第一個 release 未接受 attach op"
     time.sleep(0.3)
 
     def duplicate() -> None:
@@ -236,8 +232,8 @@ def test_duplicate_release_during_attach_op_shares_first_deadline(
 
     second = threading.Thread(target=duplicate)
     second.start()
-    first.join(2.0)
-    second.join(2.0)
+    join_or_fail(first)
+    join_or_fail(second)
 
     assert result1.get("error_code") == "DRAIN_STALLED"
     assert result2.get("error_code") == "DRAIN_STALLED"
@@ -269,11 +265,11 @@ def test_stalled_attach_op_duplicate_keeps_diagnostics_and_expired_deadline(
     started = time.monotonic()
     thread = threading.Thread(target=lambda: result.update(mgr.release_device("COM0")))
     thread.start()
-    assert waiting.wait(1.0), "重複 release 未進入 attach-op 等候"
+    assert waiting.wait(EVENT_WAIT_S), "重複 release 未進入 attach-op 等候"
     with mgr._lock:
         assert session.drain_stalled is True, "重複 release 清除了既有 stalled 診斷"
         assert session.drain_timeout_epoch == 4
-    thread.join(1.0)
+    thread.join(EVENT_WAIT_S)
 
     assert not thread.is_alive(), "已逾期的 attach-op release deadline 被重設"
     assert time.monotonic() - started < 0.1
@@ -348,7 +344,7 @@ def test_session_attach_probe_racing_stalled_release_returns_session_recovering(
 
     def held_probe(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         probe_started.set()
-        assert finish_probe.wait(2.0), "probe 測試閘門逾時"
+        assert finish_probe.wait(GATE_HOLD_S), "probe 測試閘門逾時"
         return {"ok": False, "error_code": "SESSION_NOT_READY", "session": session.to_public_dict()}
 
     monkeypatch.setattr(mgr, "_probe_existing_bridge", held_probe)
@@ -361,15 +357,15 @@ def test_session_attach_probe_racing_stalled_release_returns_session_recovering(
         except Exception as exc:
             attach_errors.append(f"{type(exc).__name__}: {exc}")
 
-    attach_thread = threading.Thread(target=call_attach)
+    attach_thread = threading.Thread(target=call_attach, daemon=True)
     attach_thread.start()
-    assert probe_started.wait(1.0), f"session.attach 未進入同步 probe：{attach_result!r} {attach_errors!r}"
+    assert probe_started.wait(EVENT_WAIT_S), f"session.attach 未進入同步 probe：{attach_result!r} {attach_errors!r}"
 
     threading.Thread(target=lambda: bridge.send_bytes(b"abc", source="agent:x"), daemon=True).start()
     time.sleep(0.05)
     assert mgr.release_device("COM0")["error_code"] == "DRAIN_STALLED"
     finish_probe.set()
-    attach_thread.join(1.0)
+    attach_thread.join(EVENT_WAIT_S)
 
     assert not attach_thread.is_alive()
     assert attach_result.get("ok") is False
@@ -574,7 +570,7 @@ class TestWindowsNativeDrainStalled:
 
             writer = threading.Thread(target=do_write, daemon=True)
             writer.start()
-            block_deadline = time.monotonic() + 2.0
+            block_deadline = time.monotonic() + EVENT_WAIT_S
             native_write_blocked = False
             while time.monotonic() < block_deadline:
                 with write_guard:
@@ -619,9 +615,10 @@ class TestWindowsNativeDrainStalled:
             stop_writer.set()
             peer._ser.rts = True
             if writer is not None:
-                writer.join(1.0)
+                writer.join(EVENT_WAIT_S)
             peer.close()
             try:
                 port.close()
             except Exception:
                 pass
+        assert writer is None or not writer.is_alive(), "背壓寫入執行緒未結束"

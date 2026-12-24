@@ -212,7 +212,12 @@ pub trait MatcherContext: Send + Sync {
     fn counter_for(&self, rule_id: &str) -> Counter;
     /// P7 Task 12：WARNING（Python `logging.warning` 的訊息本文）；預設寫 daemon stderr。
     fn warn(&self, msg: &str) {
-        eprintln!("WARNING {msg}");
+        crate::daemon_log::line(crate::daemon_log::Level::Warning, &format!("WARNING {msg}"));
+    }
+    /// 測試決定性（二）：matcher 執行緒登記為靜止判定單位所用的追蹤器（假時鐘才有）。
+    #[cfg(feature = "test-fakes")]
+    fn settle_tracker(&self) -> Option<Arc<sw_pal::fakes::settle::SettleTracker>> {
+        None
     }
 }
 
@@ -272,11 +277,20 @@ fn compile_all(rules: &[Arc<Rule>]) -> Result<HashMap<String, Arc<PatternMatcher
 }
 
 impl Shared {
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         while !self.stop.load(Ordering::Acquire) {
             let item = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 if q.is_empty() {
+                    // 測試決定性（二）：等工作時停放（佇列非空即待處理；佇列鎖被持有時保守視為待處理）。
+                    #[cfg(feature = "test-fakes")]
+                    let _settle = {
+                        let me = Arc::clone(self);
+                        sw_pal::fakes::settle::park(
+                            sw_pal::fakes::settle::ParkSpec::new("event matcher 等工作")
+                                .pending(move || me.queue.try_lock().map_or(true, |q| !q.is_empty())),
+                        )
+                    };
                     q = self
                         .ready
                         .wait_timeout(q, WORKER_POLL)
@@ -291,6 +305,9 @@ impl Shared {
             if self.stop.load(Ordering::Acquire) {
                 return;
             }
+            // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一行之後、比對之前。
+            #[cfg(feature = "test-fakes")]
+            sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Matcher);
             if catch_unwind(AssertUnwindSafe(|| self.evaluate(&item))).is_err() {
                 self.ctx.warn(&format!(
                     "event matcher 求值失敗，丟棄此 item（selector={}）",
@@ -368,9 +385,17 @@ impl MatcherWorker {
         });
         let (done_tx, done) = crossbeam_channel::bounded(1);
         let worker = Arc::clone(&shared);
+        // 測試決定性（二）：matcher 是靜止判定的單位（RX 行已交付、尚未比對完即算忙）；在交出端登記。
+        #[cfg(feature = "test-fakes")]
+        let settle_unit = shared
+            .ctx
+            .settle_tracker()
+            .map(|tracker| tracker.unit("event matcher"));
         std::thread::Builder::new()
             .name("event-matcher".into())
             .spawn(move || {
+                #[cfg(feature = "test-fakes")]
+                let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
                 worker.run();
                 let _ = done_tx.send(());
             })

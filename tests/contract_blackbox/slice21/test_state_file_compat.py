@@ -20,6 +20,11 @@ pytestmark = [
 ]
 
 
+def _state_files(d):
+    """狀態目錄中與 state.json 有關的檔案（備份、暫存檔都算）；daemon 的記錄檔（issue 171）不算。"""
+    return sorted(p.name for p in d.state_dir.iterdir() if not p.name.startswith("serialwrapd.log"))
+
+
 def test_harness_smoke(slice21_daemon_factory, artifact_identity, tmp_path):
     d = slice21_daemon_factory(tmp_path / "smoke")
     s = d.wait_state("COM0", "READY")
@@ -67,8 +72,7 @@ def test_non_dict_json_not_backed_up(slice21_daemon_factory, tmp_path):
     root = prepare_root(tmp_path / "list", state_json=b"[1,2]")
     d = slice21_daemon_factory(root, reuse_dirs=True)
     d.wait_state("COM0", "READY")
-    names = sorted(p.name for p in d.state_dir.iterdir())
-    assert names == ["state.json"]
+    assert _state_files(d) == ["state.json"]
     obj = json.loads((d.state_dir / "state.json").read_bytes())
     assert list(obj) == ["aliases", "bindings", "profile_detected", "profile_pins", "released"]
     assert obj["released"] == {} and obj["bindings"] == {}
@@ -157,7 +161,7 @@ def test_lone_surrogate_in_unknown_key_starts_normally(slice21_daemon_factory, t
     root = prepare_root(tmp_path / f"unk-{form}", state_json=body)
     d = slice21_daemon_factory(root, reuse_dirs=True)
     d.wait_state("COM0", "READY")
-    assert sorted(p.name for p in d.state_dir.iterdir()) == ["state.json"]
+    assert _state_files(d) == ["state.json"]
     out = json.loads((d.state_dir / "state.json").read_bytes())
     assert list(out) == ["aliases", "bindings", "profile_detected", "profile_pins", "released"]
 

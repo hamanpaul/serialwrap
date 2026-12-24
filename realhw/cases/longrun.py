@@ -477,7 +477,7 @@ def _case(id, title, hints=(), requires=(), destructive=False):
         "snapshot PID 取 daemon status；RSS 使用平台 adapter 觀測",
         "interactive 輪撞到 human raw owner 回 SESSION_INTERACTIVE_BUSY＝benign（不計 error）",
     ),
-    requires=("human_frontend", "two_boards"),
+    requires=("human_frontend", "two_boards", "second_board"),
 )
 def lr_mixed(ctx) -> CaseResult:
     cfg = ctx.cfg

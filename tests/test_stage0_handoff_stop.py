@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from stage0_fakes import FakePort, make_service, wal_records
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail, join_reprobe_or_fail
 from sw_core.daemon import HANDOFF_DRAIN_GRACE_S
 
 def _rpc(svc: Any, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -69,7 +70,7 @@ def test_handoff_file_push_after_last_probe(tmp_path):
         "ack_mode": "none", "chunk_size": 16, "chunk_timeout_s": 2.0,
     })))
     t.start()
-    svc.wait_until_admitted("file.push", "COM0", timeout=1.0)              # 預檢之後才開始的 push
+    svc.wait_until_admitted("file.push", "COM0")              # 預檢之後才開始的 push
     r = _rpc(svc, "daemon.handoff_stop", {"reason": "update"})
     assert (r["ok"], r["error_code"]) == (False, "SESSION_BUSY")
     assert any(row["com"] == "COM0" and row["ops"] == ["file.push"] for row in r["busy"])
@@ -107,7 +108,7 @@ def test_handoff_flash_races_prepare(tmp_path, first):
             barrier = threading.Barrier(2)
             ts = [threading.Thread(target=lambda f=f: (barrier.wait(), f())) for f in (probe, handoff)]
             [x.start() for x in ts]
-            [x.join(5.0) for x in ts]
+            [join_or_fail(x) for x in ts]
         if res["handoff"]["ok"]:                                                       # 交接成立 ⇒ probe 必被拒、MCU 零 byte、未進 FLASHING
             assert res["probe"] == "refused_frozen" and mcu.received == b""
             assert svc.session_state("COM0") != "FLASHING"
@@ -176,7 +177,7 @@ def test_handoff_drain_window_background_engines_zero_tx(tmp_path):
     before_state = fingerprint()
     tx_before = list(port.writes)
     mgr.reconcile_readiness()                                              # DeviceWatcher 背景 tick（重探＋重 attach）
-    mgr.join_reprobe_workers(timeout=2.0)
+    join_reprobe_or_fail(mgr)
     svc._on_console_line(console.session_id, "console-1", "echo window-zero-tx")  # 人工 console 行
     time.sleep(0.5)                                                        # 給 arbiter worker 取件的時間
     assert port.writes == tx_before, f"窗口內背景引擎產生 TX：{port.writes[len(tx_before):]!r}"
@@ -200,8 +201,8 @@ def test_command_submit_races_handoff(tmp_path):
         t2 = threading.Thread(target=lambda: (barrier.wait(), res.update({"handoff": _rpc(svc, "daemon.handoff_stop", {"reason": "update"})})))
         t1.start()
         t2.start()
-        t1.join(5.0)
-        t2.join(5.0)
+        join_or_fail(t1)
+        join_or_fail(t2)
         if res.get("handoff", {}).get("ok"):
             assert res.get("submit", {}).get("error_code") == "FLUSHED_BY_SHUTDOWN"
             assert res.get("submit", {}).get("reason") == "handoff_frozen"
@@ -237,13 +238,13 @@ def test_rpc_human_source_in_flight_blocks_handoff(tmp_path):
         "selector": "COM0", "command": "echo in flight", "source": "human:rpc", "timeout_s": 0.05,
     })))
     request.start()
-    svc.wait_until_admitted("command.submit", "COM0", timeout=1.0)
+    svc.wait_until_admitted("command.submit", "COM0")
     result = _rpc(svc, "daemon.handoff_stop")
     assert result.get("error_code") == "SESSION_BUSY"
     assert "command.submit" in result.get("busy", [{}])[0].get("ops", [])
     assert svc.admission.frozen is False and svc.stop_requested is False
     release_write.set()
-    request.join(2.0)
+    join_or_fail(request)
     assert accepted.get("ok") is True
     svc.close_for_test()
 
@@ -258,13 +259,13 @@ def test_cancelled_queued_command_does_not_leave_handoff_ticket(tmp_path):
     def blocked_send(_session_id, command, *_args, **_kwargs):
         if command == "first":
             worker_started.set()
-            assert release_worker.wait(3.0), "測試未能解除第一筆命令"
+            assert release_worker.wait(GATE_HOLD_S), "測試未能解除第一筆命令"
         return {"ok": True}
 
     svc._arbiter._send_cb = blocked_send
     first = _rpc(svc, "command.submit", {"selector": "COM0", "command": "first"})
     assert first["ok"] is True
-    assert worker_started.wait(1.0), "第一筆命令未進入 worker"
+    assert worker_started.wait(EVENT_WAIT_S), "第一筆命令未進入 worker"
 
     second = _rpc(svc, "command.submit", {"selector": "COM0", "command": "second"})
     assert second["ok"] is True and second["status"] == "accepted"
@@ -274,7 +275,7 @@ def test_cancelled_queued_command_does_not_leave_handoff_ticket(tmp_path):
     )
 
     release_worker.set()
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + EVENT_WAIT_S
     while time.monotonic() < deadline:
         current = _rpc(svc, "command.get", {"cmd_id": first["cmd_id"]})
         if current.get("command", {}).get("done_at"):
@@ -361,7 +362,7 @@ class _GuardHeldPort(FakePort):
             if reason is not None:
                 return TxResult("not_submitted", 0, len(data), reason)
             self.entered.set()
-            assert self._release.wait(5.0), "測試未放行進行中的寫入"
+            assert self._release.wait(GATE_HOLD_S), "測試未放行進行中的寫入"
             with self._mu:
                 self.writes.append(data)
         return TxResult("completed", len(data), len(data))
@@ -384,7 +385,7 @@ def test_handoff_refused_when_background_write_holds_tx_fence(tmp_path):
         target=lambda: bridge.send_bytes(b"probe\n", source="system:probe"), daemon=True,
     )
     background.start()
-    assert port.entered.wait(2.0), "背景寫入未進入 TX fence"
+    assert port.entered.wait(EVENT_WAIT_S), "背景寫入未進入 TX fence"
 
     r = _rpc(svc, "daemon.handoff_stop", {"reason": "update"})
     assert r.get("ok") is False, r
@@ -395,7 +396,7 @@ def test_handoff_refused_when_background_write_holds_tx_fence(tmp_path):
     assert bridge._tx_frozen is False and svc._sessions._handoff_frozen is False
 
     release.set()
-    background.join(2.0)
+    background.join(EVENT_WAIT_S)
     assert not background.is_alive()
     assert port.writes == [b"probe\n"], "交接未成立，已通過提交檢查的寫入照常完成"
 
@@ -508,10 +509,10 @@ def _terminate_daemon(
     if proc.poll() is None:
         proc.terminate()
         try:
-            proc.wait(timeout=3.0)
+            proc.wait(timeout=EVENT_WAIT_S)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait(timeout=3.0)
+            proc.wait(timeout=EVENT_WAIT_S)
     if proc.stderr is not None:
         proc.stderr.close()
     if socket_path is not None:
