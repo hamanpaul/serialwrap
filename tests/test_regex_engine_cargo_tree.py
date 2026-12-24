@@ -1,7 +1,8 @@
 """單一套件解析時 regex-automata 的特徵集合（v053 裁決「執行檔瘦身」R2／R3）。
 
 `cargo build -p sw-cli` 與 `cargo build -p sw-daemon` 各自解析特徵（resolver 2 不合併未選取的成員）：CLI 只留 PikeVM，
-daemon 另開 lazy DFA；`regex-automata` 直接相依（`pyre/line.rs`）與 fancy-regex 的 `perf` 都不得把完整 DFA、backtrack 等引擎帶回來。
+daemon 另開 lazy DFA 與字面前置過濾（R6 停損第一步，不新增比對引擎）；`regex-automata` 直接相依（`pyre/line.rs`）與
+fancy-regex 的 `perf` 都不得把完整 DFA、backtrack 等引擎帶回來。
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
 
 ENGINES_NEVER_WANTED = {"dfa", "dfa-build", "dfa-search", "dfa-onepass", "nfa-backtrack", "nfa"}
+LITERAL_PREFILTER = {"perf", "perf-literal", "perf-literal-substring", "perf-literal-multisubstring", "perf-inline"}
 
 
 @pytest.fixture(autouse=True)
@@ -39,10 +41,10 @@ def _tree_features(*packages: str) -> set[str]:
 def test_cli_resolves_only_the_pikevm_engine():
     features = _tree_features("sw-cli")
     assert {"nfa-pikevm", "meta"} <= features
-    assert not features & ({"hybrid"} | ENGINES_NEVER_WANTED), sorted(features)
+    assert not features & ({"hybrid"} | ENGINES_NEVER_WANTED | LITERAL_PREFILTER), sorted(features)
 
 
-def test_daemon_resolves_lazy_dfa_with_pikevm_fallback_and_nothing_heavier():
+def test_daemon_resolves_lazy_dfa_with_literal_prefilter_pikevm_fallback_and_nothing_heavier():
     features = _tree_features("sw-daemon")
-    assert {"hybrid", "nfa-pikevm", "meta"} <= features
+    assert {"hybrid", "nfa-pikevm", "meta", "perf-literal"} <= features
     assert not features & ENGINES_NEVER_WANTED, sorted(features)

@@ -1,6 +1,6 @@
 """執行檔 regex 引擎核對器（v053 裁決 R2／R3）的守門測試。
 
-daemon 只留 lazy DFA＋PikeVM、CLI 只留 PikeVM；兩支必須分開建置，建包時以 `scripts/rust/check_regex_engine.py`
+daemon 留 lazy DFA＋字面前置過濾（R6 停損第一步）＋PikeVM、CLI 只留 PikeVM；兩支必須分開建置，建包時以 `scripts/rust/check_regex_engine.py`
 核對各自的內嵌標記與引擎程式碼。這裡用合成的位元組檔驗證核對器本身：該擋的都擋下，且不因檔名或路徑格式放行。
 """
 from __future__ import annotations
@@ -20,7 +20,9 @@ HYBRID = b"/cargo/registry/src/index/regex-automata-0.4.18/src/hybrid/dfa.rs"
 FULL_DFA = b"/cargo/registry/src/index/regex-automata-0.4.18/src/dfa/dense.rs"
 BACKTRACK = b"/cargo/registry/src/index/regex-automata-0.4.18/src/nfa/thompson/backtrack.rs"
 PIKEVM = b"/cargo/registry/src/index/regex-automata-0.4.18/src/nfa/thompson/pikevm.rs"
-LAZY_MARKER = b"SW-REGEX-ENGINE=lazy-dfa+pikevm;"
+PREFILTER = b"/cargo/registry/src/index/aho-corasick-1.1.5/src/ahocorasick.rs\x00/cargo/registry/src/index/memchr-2.8.3/src/memmem/mod.rs"
+LAZY_MARKER = b"SW-REGEX-ENGINE=lazy-dfa+perf+pikevm;"
+OLD_LAZY_MARKER = b"SW-REGEX-ENGINE=lazy-dfa+pikevm;"  # R6 之前的 daemon 標記：現在不得放行
 PIKE_MARKER = b"SW-REGEX-ENGINE=pikevm;"
 
 
@@ -47,7 +49,7 @@ def _run(*args: str) -> subprocess.CompletedProcess:
 
 
 def test_daemon_with_lazy_dfa_and_cli_with_pikevm_pass(tmp_path: Path):
-    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, HYBRID, PIKEVM))
+    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, HYBRID, PREFILTER, PIKEVM))
     cli = _write(tmp_path, "serialwrap", _blob(PIKE_MARKER, PIKEVM))
     done = _run("--binary", str(daemon), "--binary", str(cli))
     assert done.returncode == 0, done.stderr
@@ -55,7 +57,7 @@ def test_daemon_with_lazy_dfa_and_cli_with_pikevm_pass(tmp_path: Path):
 
 
 def test_windows_names_are_recognised(tmp_path: Path):
-    daemon = _write(tmp_path, "serialwrapd.exe", _blob(LAZY_MARKER, HYBRID))
+    daemon = _write(tmp_path, "serialwrapd.exe", _blob(LAZY_MARKER, HYBRID, PREFILTER))
     cli = _write(tmp_path, "serialwrap.exe", _blob(PIKE_MARKER))
     assert _run("--binary", str(daemon), "--binary", str(cli)).returncode == 0
 
@@ -64,7 +66,7 @@ def test_daemon_marked_pikevm_is_rejected(tmp_path: Path):
     daemon = _write(tmp_path, "serialwrapd", _blob(PIKE_MARKER, PIKEVM))
     done = _run("--binary", str(daemon))
     assert done.returncode == 1
-    assert "pikevm" in done.stderr and "lazy-dfa+pikevm" in done.stderr
+    assert "pikevm" in done.stderr and "lazy-dfa+perf+pikevm" in done.stderr
 
 
 def test_daemon_marked_pikevm_but_carrying_lazy_dfa_is_rejected(tmp_path: Path):
@@ -77,7 +79,7 @@ def test_cli_marked_lazy_dfa_is_rejected(tmp_path: Path):
     cli = _write(tmp_path, "serialwrap", _blob(LAZY_MARKER, HYBRID))
     done = _run("--binary", str(cli))
     assert done.returncode == 1
-    assert "lazy-dfa+pikevm" in done.stderr and "必須是 pikevm" in done.stderr
+    assert "lazy-dfa+perf+pikevm" in done.stderr and "必須是 pikevm" in done.stderr
 
 
 def test_cli_marked_pikevm_but_carrying_lazy_dfa_is_rejected(tmp_path: Path):
@@ -91,17 +93,45 @@ def test_cli_marked_pikevm_but_carrying_lazy_dfa_is_rejected(tmp_path: Path):
 @pytest.mark.parametrize("extra,name", [(FULL_DFA, "full-dfa"), (BACKTRACK, "backtrack")])
 @pytest.mark.parametrize("filename,marker", [("serialwrap", PIKE_MARKER), ("serialwrapd", LAZY_MARKER)])
 def test_full_dfa_and_backtrack_are_rejected_in_both_roles(tmp_path: Path, filename: str, marker: bytes, extra: bytes, name: str):
-    parts = [marker, extra] + ([HYBRID] if filename == "serialwrapd" else [])
+    parts = [marker, extra] + ([HYBRID, PREFILTER] if filename == "serialwrapd" else [])
     done = _run("--binary", str(_write(tmp_path, filename, _blob(*parts))))
     assert done.returncode == 1
     assert name in done.stderr
 
 
 def test_daemon_marked_lazy_dfa_without_the_engine_code_is_rejected(tmp_path: Path):
-    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, PIKEVM))
+    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, PREFILTER, PIKEVM))
     done = _run("--binary", str(daemon))
     assert done.returncode == 1
     assert "缺少 lazy-dfa" in done.stderr
+
+
+def test_daemon_without_the_literal_prefilter_is_rejected(tmp_path: Path):
+    """R6 之後 daemon 必須帶字面前置過濾：標記與 lazy DFA 都在，但 aho-corasick／memchr 不在就擋下。"""
+    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, HYBRID, PIKEVM))
+    done = _run("--binary", str(daemon))
+    assert done.returncode == 1
+    assert "缺少 literal-prefilter" in done.stderr
+
+
+def test_daemon_with_the_pre_r6_marker_is_rejected(tmp_path: Path):
+    """舊標記（只有 lazy DFA、沒有 perf）不得放行：標記與建置設定要一起前進。"""
+    daemon = _write(tmp_path, "serialwrapd", _blob(OLD_LAZY_MARKER, HYBRID, PREFILTER))
+    done = _run("--binary", str(daemon))
+    assert done.returncode == 1
+    assert "lazy-dfa+pikevm" in done.stderr and "lazy-dfa+perf+pikevm" in done.stderr
+
+
+@pytest.mark.parametrize("prefilter", [
+    b"/cargo/registry/src/index/aho-corasick-1.1.5/src/ahocorasick.rs",
+    b"/cargo/registry/src/index/memchr-2.8.3/src/memmem/mod.rs",
+])
+def test_cli_carrying_the_literal_prefilter_is_rejected(tmp_path: Path, prefilter: bytes):
+    """CLI 不開 perf：標記說 pikevm、aho-corasick／memchr 卻在裡面，代表 perf 被合併進來。"""
+    cli = _write(tmp_path, "serialwrap", _blob(PIKE_MARKER, PIKEVM, prefilter))
+    done = _run("--binary", str(cli))
+    assert done.returncode == 1
+    assert "literal-prefilter" in done.stderr and "分開建置" in done.stderr
 
 
 @pytest.mark.parametrize("filename", ["serialwrap", "serialwrapd"])
@@ -113,12 +143,12 @@ def test_binary_without_marker_is_rejected(tmp_path: Path, filename: str):
 
 
 def test_two_different_markers_in_one_binary_are_rejected(tmp_path: Path):
-    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, PIKE_MARKER, HYBRID))
+    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, PIKE_MARKER, HYBRID, PREFILTER))
     assert _run("--binary", str(daemon)).returncode == 1
 
 
 def test_identical_markers_repeated_are_accepted(tmp_path: Path):
-    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, LAZY_MARKER, HYBRID))
+    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, LAZY_MARKER, HYBRID, PREFILTER))
     assert _run("--binary", str(daemon)).returncode == 0
 
 
@@ -130,7 +160,7 @@ def test_unknown_file_name_needs_an_explicit_role(tmp_path: Path):
 
 
 def test_one_bad_binary_fails_the_whole_run(tmp_path: Path):
-    good = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, HYBRID))
+    good = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, HYBRID, PREFILTER))
     bad = _write(tmp_path, "serialwrap", _blob(LAZY_MARKER, HYBRID))
     done = _run("--binary", str(good), "--binary", str(bad))
     assert done.returncode == 1
@@ -143,7 +173,7 @@ def test_missing_file_is_an_error_not_a_pass(tmp_path: Path):
 
 def test_inspect_bytes_is_the_single_decision_point():
     module = _load()
-    assert module.inspect_bytes(_blob(LAZY_MARKER, HYBRID), "daemon") == []
+    assert module.inspect_bytes(_blob(LAZY_MARKER, HYBRID, PREFILTER), "daemon") == []
     assert module.inspect_bytes(_blob(PIKE_MARKER), "cli") == []
     assert module.inspect_bytes(_blob(PIKE_MARKER), "daemon")
     assert module.inspect_bytes(_blob(LAZY_MARKER, HYBRID), "cli")
