@@ -1,5 +1,5 @@
 ---
-type: chore
+type: change
 scope: tests
 ---
 
@@ -10,4 +10,4 @@ scope: tests
 - 被外層等待包住的產品期限（drain、reboot recovery）在相關案例中一併拉長，只留直接路徑能讓斷言成立。
 - `join` 之後補上存活檢查，卡住的執行緒不再悄悄放過。
 - 上限本身是判準的地方保留短值並註明理由，能改成直接證明的（不等 nonce、不持鎖排空）改用呼叫紀錄斷言。
-- 新增守門測試 `tests/test_wait_limits_guard.py`：`tests/` 內解析得到 3 秒以下的等待必須登記理由；`tests/contract_blackbox/` 在 Stage 3 凍結清單內，本次不修改，只逐檔記筆數。
+- 新增守門測試 `tests/test_wait_limits_guard.py`：`tests/` 內解析得到 3 秒以下的等待（含產品的 `wait_for_regex`／`wait_for_regex_from`、`subprocess` 的 `timeout=`、`range(a, b)` 次數輪詢）必須登記理由；`tests/contract_blackbox/` 在 Stage 3 凍結清單內，本次不修改，只逐檔記筆數。
