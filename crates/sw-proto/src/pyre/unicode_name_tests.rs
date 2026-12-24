@@ -132,6 +132,29 @@ fn aliases_resolve_like_the_current_table() {
 }
 
 #[test]
+fn hash_key_collision_with_a_table_name_is_rejected() {
+    // 離線搜尋所得：`ZQAATAGFQB` 不在名稱表內，但它的 SHA-256 前 8 位元組（big-endian）右移 20 位元
+    // （S1 雜湊表的 44 位元名稱鍵）與表內 `MATHEMATICAL MONOSPACE SMALL O`（U+1D698）相同。
+    // 只比鍵的實作會把它誤認成 U+1D698；精確比對完整名稱必須拒絕（CPython 3.12.3 亦拒絕）。
+    use sha2::{Digest, Sha256};
+
+    let key = |name: &str| {
+        let digest = Sha256::digest(name.as_bytes());
+        u64::from_be_bytes(<[u8; 8]>::try_from(&digest[..8]).expect("8 位元組")) >> 20
+    };
+    let (fake, real) = ("ZQAATAGFQB", "MATHEMATICAL MONOSPACE SMALL O");
+    assert_eq!(key(fake), key(real), "前提：兩個名稱的 44 位元鍵相同");
+    let text = tsv_text();
+    let known: HashSet<&str> = tsv_rows(&text).iter().map(|(name, _)| *name).collect();
+    assert!(known.contains(real), "前提：{real} 在名稱表內");
+    assert!(!known.contains(fake), "前提：{fake} 不在名稱表內");
+    assert_eq!(unicode_name(real), Some('\u{1d698}'));
+    for probe in [fake.to_string(), fake.to_ascii_lowercase()] {
+        assert_eq!(unicode_name(&probe), None, "{probe}");
+    }
+}
+
+#[test]
 fn whitespace_and_underscore_variants_are_rejected() {
     // 現行實作不做空白或底線正規化：只要與表內名稱不逐字相同（忽略 ASCII 大小寫）就拒絕。
     let text = tsv_text();
