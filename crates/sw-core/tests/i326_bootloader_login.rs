@@ -150,6 +150,8 @@ fn listed(profile: &str, prompt: &str) -> bool {
 /// [`i326_screen_outside_profile_list_follows_profile`]。
 #[test]
 fn i326_u2_first_probe_at_bootloader_sends_nothing_more() {
+    // 逐格記錄後一次判定：失敗訊息列出每一格的實際結果（`--nocapture` 另印整張表）。
+    let mut failed = Vec::new();
     for profile in ["brcm-template", "op3-template", "prpl-template"] {
         for s in screens() {
             if !listed(profile, s.prompt) {
@@ -157,42 +159,41 @@ fn i326_u2_first_probe_at_bootloader_sends_nothing_more() {
             }
             let sp = prof(profile);
             let rig = screen_rig(&s).build();
-            assert_eq!(
-                probe(&rig, &sp),
-                stuck_probe(),
-                "probe {profile} × {}",
-                s.name
-            );
-            assert_eq!(
-                tx(&rig),
-                ["\n"],
-                "probe {profile} × {}：U2 之後不得再送任何 TX",
-                s.name
-            );
-            if profile == "brcm-template" {
-                assert!(
-                    rig.virtual_elapsed_s() < TIMEOUT_S,
-                    "brcm × {}：prompt 命中即收斂，不等滿逾時（經過 {} s）",
-                    s.name,
-                    rig.virtual_elapsed_s()
-                );
-            }
-
+            let probe_got = probe(&rig, &sp);
+            let probe_tx = tx(&rig);
+            let probe_elapsed = rig.virtual_elapsed_s();
             let rig = screen_rig(&s).build();
-            assert_eq!(
-                login(&rig, &sp),
-                stuck_login(),
-                "登入 {profile} × {}",
-                s.name
-            );
-            assert_eq!(
-                tx(&rig),
-                ["\n"],
-                "登入 {profile} × {}：帳號、post_login_cmd、ready probe 都不得送進 bootloader",
-                s.name
-            );
+            let login_got = login(&rig, &sp);
+            let login_tx = tx(&rig);
+            let mut why = Vec::new();
+            if probe_got != stuck_probe() {
+                why.push(format!("probe 結果 {probe_got:?}"));
+            }
+            if probe_tx != ["\n"] {
+                why.push(format!("probe TX {probe_tx:?}（U2 之後不得再送任何 TX）"));
+            }
+            // brcm 的 prompt_regex 命中 bootloader prompt：U1 立即收斂，不等滿逾時。
+            if profile == "brcm-template" && probe_elapsed >= TIMEOUT_S {
+                why.push(format!("probe 等了 {probe_elapsed} s"));
+            }
+            if login_got != stuck_login() {
+                why.push(format!("登入結果 {login_got:?}"));
+            }
+            if login_tx != ["\n"] {
+                why.push(format!(
+                    "登入 TX {login_tx:?}（帳號、post_login_cmd、ready probe 都不得送進 bootloader）"
+                ));
+            }
+            let cell = format!("{profile} × {}", s.name);
+            if why.is_empty() {
+                println!("格 {cell}：綠");
+            } else {
+                println!("格 {cell}：紅：{}", why.join("；"));
+                failed.push(format!("{cell}：{}", why.join("；")));
+            }
         }
     }
+    assert!(failed.is_empty(), "紅格：\n{}", failed.join("\n"));
 }
 
 /// 不在 profile 清單內的畫面：依規則（清單由 profile 決定，未設定才用預設清單）不是 bootloader 尾行，結果照舊。
