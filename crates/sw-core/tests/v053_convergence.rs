@@ -36,6 +36,8 @@
 //! - OD-63 佔位 attach、交接凍結（handoff freeze）、`ClaimByIdForRelease` 的非空認領不在起點或動作表內。
 //! - 持有 bridge 時的 `session.recover`（含 `--force`）會先走 TX 作業（`StartOp`），測試台不執行命令作業，所以 recover 只在
 //!   沒有 bridge 時列入動作。
+//! - 一般開埠因 by_id 被別人持有（佔位退休交接中的 handle）而 CloseBlocked：由 manager 層的佔位退休起點與具名回歸
+//!   `v053_attach_notice_absorbed_by_blocked_open_is_not_lost` 涵蓋。
 //! - manager 的作業表、帳本的同步競爭由 manager 層涵蓋。
 //!
 //! ## 規則允許的停留（D1 iii）
@@ -1433,6 +1435,9 @@ impl Sim {
         }
         if p.owed_reopen.is_some() && !stalled {
             residual.push("owed_reopen");
+        }
+        if p.attach_absorbed_by_open {
+            residual.push("attach_absorbed_by_open");
         }
         if p.retired_drains > p.retired_failed {
             residual.push("retired_drains");
