@@ -118,5 +118,6 @@
   "fix/v053-test-settle": "f70c7bc",
   "feature/v053-bc43-44": "f6db124",
   "feature/v053-allocator": "960c082",
-  "fix/v053-pywait": "9031bb6"
+  "fix/v053-pywait": "9031bb6",
+  "fix/v053-single-handle": "decd40e"
 }
