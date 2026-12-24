@@ -18,5 +18,8 @@ crc32fast = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
+# v053 執行檔瘦身 R2／R3：預設（CLI）只留 PikeVM；daemon 開啟後再帶 lazy DFA（放棄或清快取時自動退回 PikeVM）。
+# 只有 sw-daemon 對 sw-proto 的相依會開；cargo 會合併同一次建置的特徵，所以兩支執行檔一律分開建置（scripts/rust/check_regex_engine.py）。
+regex-lazy-dfa = ["fancy-regex/hybrid"]
 # 計畫 C2：regex 編譯入口的次數統計（`pyre::compile_stats`）；僅供測試，不得在產品路徑啟用。
 test-fakes = []

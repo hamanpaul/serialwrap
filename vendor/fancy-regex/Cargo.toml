@@ -42,6 +42,8 @@ default = [
     "perf",
     "std",
 ]
+# serialwrap 副本（v053 裁決「執行檔瘦身」R1）新增：開啟 regex-automata 的 lazy DFA（daemon 用；CLI 不開，只留 PikeVM）。
+hybrid = ["regex-automata/hybrid"]
 perf = ["regex-automata/perf"]
 std = [
     "regex-automata/std",
@@ -105,9 +107,6 @@ features = [
     "alloc",
     "syntax",
     "meta",
-    "nfa",
-    "dfa",
-    "hybrid",
 ]
 default-features = false
 

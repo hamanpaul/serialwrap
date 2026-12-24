@@ -47,6 +47,6 @@
   "features_table": "[features]\ndefault = [\n    \"unicode\",\n    \"perf\",\n    \"std\",\n]\nperf = [\"regex-automata/perf\"]\nstd = [\n    \"regex-automata/std\",\n    \"regex-syntax/std\",\n    \"bit-set/std\",\n]\ntrack_caller = []\nunicode = [\n    \"regex-automata/unicode\",\n    \"regex-syntax/unicode\",\n]\n\n",
   "regex_automata_features": "features = [\n    \"alloc\",\n    \"syntax\",\n    \"meta\",\n    \"nfa\",\n    \"dfa\",\n    \"hybrid\",\n]\n"
  },
- "vendored_cargo_toml_sha256": "2a32e5c09d91263cd8ae399cb6e080f323456cc0e2405d734d7c0d7af3043a04",
+ "vendored_cargo_toml_sha256": "b1787a351039217900efd973744cbfa2522e43fdd81c076db1171efc5dc78c54",
  "version": "0.16.2"
 }

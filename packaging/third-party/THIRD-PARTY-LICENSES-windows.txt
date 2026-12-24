@@ -4,275 +4,208 @@ serialwrap 第三方授權清單（windows）
 授權全文集中在檔案後半，以編號引用，內容相同者只收一份。
 
 由 scripts/rust/third_party_licenses.py 依 Cargo.lock 產生，請勿手動修改。
-Cargo.lock 外部套件摘要（SHA-256）：60df2c982d1d48fc5a9d1d49f46e165e9a20afe20c989dc86520e1d5e4fc19ea
+Cargo.lock 外部套件摘要（SHA-256）：4b2959e15e765b21f079e869ab86c30f37c35c95b6272c3ce594ca322eebb93b
 
-================ 套件（29）================
-
-aho-corasick 1.1.5
-  授權：Unlicense OR MIT
-  來源：https://github.com/rust-lang/crates.io-index
-  校驗碼：c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba
-  用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L01] COPYING、[L02] LICENSE-MIT、[L03] UNLICENSE
+================ 套件（27）================
 
 arraydeque 0.5.1
   授權：MIT/Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L04] LICENSE
+  授權全文：[L01] LICENSE
 
 bit-set 0.8.0
   授權：Apache-2.0 OR MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L05] LICENSE-APACHE、[L06] LICENSE-MIT
+  授權全文：[L02] LICENSE-APACHE、[L03] LICENSE-MIT
 
 bit-vec 0.8.0
   授權：Apache-2.0 OR MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L05] LICENSE-APACHE、[L06] LICENSE-MIT
+  授權全文：[L02] LICENSE-APACHE、[L03] LICENSE-MIT
 
 block-buffer 0.10.4
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L07] LICENSE-APACHE、[L08] LICENSE-MIT
+  授權全文：[L04] LICENSE-APACHE、[L05] LICENSE-MIT
 
 cfg-if 1.0.5
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L09] LICENSE-APACHE、[L10] LICENSE-MIT
+  授權全文：[L06] LICENSE-APACHE、[L07] LICENSE-MIT
 
 cpufeatures 0.2.17
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L07] LICENSE-APACHE、[L11] LICENSE-MIT
+  授權全文：[L04] LICENSE-APACHE、[L08] LICENSE-MIT
 
 crc32fast 1.5.0
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L12] LICENSE-APACHE、[L13] LICENSE-MIT
+  授權全文：[L09] LICENSE-APACHE、[L10] LICENSE-MIT
 
 crossbeam-channel 0.5.15
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2
   用於：serialwrap.exe、serialwrapd.exe、sw-com0com-helper.exe
-  授權全文：[L09] LICENSE-APACHE、[L14] LICENSE-MIT、[L15] LICENSE-THIRD-PARTY
+  授權全文：[L06] LICENSE-APACHE、[L11] LICENSE-MIT、[L12] LICENSE-THIRD-PARTY
 
 crossbeam-utils 0.8.23
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6
   用於：serialwrap.exe、serialwrapd.exe、sw-com0com-helper.exe
-  授權全文：[L09] LICENSE-APACHE、[L14] LICENSE-MIT
+  授權全文：[L06] LICENSE-APACHE、[L11] LICENSE-MIT
 
 crypto-common 0.1.7
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L07] LICENSE-APACHE、[L16] LICENSE-MIT
+  授權全文：[L04] LICENSE-APACHE、[L13] LICENSE-MIT
 
 digest 0.10.7
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L07] LICENSE-APACHE、[L17] LICENSE-MIT
+  授權全文：[L04] LICENSE-APACHE、[L14] LICENSE-MIT
 
 equivalent 1.0.2
   授權：Apache-2.0 OR MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L09] LICENSE-APACHE、[L18] LICENSE-MIT
+  授權全文：[L06] LICENSE-APACHE、[L15] LICENSE-MIT
 
 fancy-regex 0.16.2
   授權：MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：998b056554fbe42e03ae0e152895cd1a7e1002aec800fdc6635d20270260c46f
+  備註：本 repo 的副本（vendor/fancy-regex），與 crates.io 的 fancy-regex 0.16.2 逐檔相同，只有 Cargo.toml 的特徵清單不同；校驗碼為上游 .crate 的 SHA-256
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L19] LICENSE
+  授權全文：[L16] LICENSE
 
 foldhash 0.1.5
   授權：Zlib
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L20] LICENSE
+  授權全文：[L17] LICENSE
 
 generic-array 0.14.7
   授權：MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L21] LICENSE
+  授權全文：[L18] LICENSE
 
 hashbrown 0.15.5
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L09] LICENSE-APACHE、[L22] LICENSE-MIT
+  授權全文：[L06] LICENSE-APACHE、[L19] LICENSE-MIT
 
 hashbrown 0.16.1
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L09] LICENSE-APACHE、[L22] LICENSE-MIT
+  授權全文：[L06] LICENSE-APACHE、[L19] LICENSE-MIT
 
 hashlink 0.10.0
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：7382cf6263419f2d8df38c55d7da83da5c18aef87fc7a7fc1fb1e344edfe14c1
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L05] LICENSE-APACHE、[L23] LICENSE-MIT
+  授權全文：[L02] LICENSE-APACHE、[L20] LICENSE-MIT
 
 indexmap 2.11.4
   授權：Apache-2.0 OR MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：4b0f83760fb341a774ed326568e19f5a863af4a952def8c39f9ab92fd95b88e5
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L09] LICENSE-APACHE、[L24] LICENSE-MIT
+  授權全文：[L06] LICENSE-APACHE、[L21] LICENSE-MIT
 
 md-5 0.10.6
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf
   用於：serialwrapd.exe
-  授權全文：[L07] LICENSE-APACHE、[L25] LICENSE-MIT
-
-memchr 2.8.3
-  授權：Unlicense OR MIT
-  來源：https://github.com/rust-lang/crates.io-index
-  校驗碼：cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98
-  用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L01] COPYING、[L02] LICENSE-MIT、[L03] UNLICENSE
+  授權全文：[L04] LICENSE-APACHE、[L22] LICENSE-MIT
 
 regex-automata 0.4.18
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L09] LICENSE-APACHE、[L26] LICENSE-MIT
+  授權全文：[L06] LICENSE-APACHE、[L23] LICENSE-MIT
 
 regex-syntax 0.8.11
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L09] LICENSE-APACHE、[L26] LICENSE-MIT、[L27] src/unicode_tables/LICENSE-UNICODE
+  授權全文：[L06] LICENSE-APACHE、[L23] LICENSE-MIT、[L24] src/unicode_tables/LICENSE-UNICODE
 
 sha2 0.10.9
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L07] LICENSE-APACHE、[L25] LICENSE-MIT
+  授權全文：[L04] LICENSE-APACHE、[L22] LICENSE-MIT
 
 typenum 1.20.1
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L28] LICENSE、[L29] LICENSE-APACHE、[L30] LICENSE-MIT
+  授權全文：[L25] LICENSE、[L26] LICENSE-APACHE、[L27] LICENSE-MIT
 
 windows-link 0.2.1
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5
   用於：serialwrap.exe、serialwrapd.exe、sw-com0com-helper.exe
-  授權全文：[L31] license-apache-2.0、[L32] license-mit
+  授權全文：[L28] license-apache-2.0、[L29] license-mit
 
 windows-sys 0.61.2
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc
   用於：serialwrap.exe、serialwrapd.exe、sw-com0com-helper.exe
-  授權全文：[L31] license-apache-2.0、[L32] license-mit
+  授權全文：[L28] license-apache-2.0、[L29] license-mit
 
 yaml-rust2 0.10.4
   授權：MIT OR Apache-2.0
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：2462ea039c445496d8793d052e13787f2b90e750b833afee748e601c17621ed9
   用於：serialwrap.exe、serialwrapd.exe
-  授權全文：[L33] Apache-LICENSE、[L34] MIT-LICENSE
+  授權全文：[L30] Apache-LICENSE、[L31] MIT-LICENSE
 
 ================ Rust 標準函式庫 ================
 
 執行檔另外包含 Rust 1.96.1 的標準函式庫（The Rust Project Contributors，https://github.com/rust-lang/rust）。
-授權：MIT OR Apache-2.0；Apache-2.0 全文見 [L05]。
+授權：MIT OR Apache-2.0；Apache-2.0 全文見 [L02]。
 
 ================ 授權全文 ================
 
 ---------------- [L01] ----------------
-This project is dual-licensed under the Unlicense and MIT licenses.
-
-You may use this code under the terms of either license.
-
----------------- [L02] ----------------
-The MIT License (MIT)
-
-Copyright (c) 2015 Andrew Gallant
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
----------------- [L03] ----------------
-This is free and unencumbered software released into the public domain.
-
-Anyone is free to copy, modify, publish, use, compile, sell, or
-distribute this software, either in source code form or as a compiled
-binary, for any purpose, commercial or non-commercial, and by any
-means.
-
-In jurisdictions that recognize copyright laws, the author or authors
-of this software dedicate any and all copyright interest in the
-software to the public domain. We make this dedication for the benefit
-of the public at large and to the detriment of our heirs and
-successors. We intend this dedication to be an overt act of
-relinquishment in perpetuity of all present and future rights to this
-software under copyright law.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
-OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
-ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-
-For more information, please refer to <http://unlicense.org/>
-
----------------- [L04] ----------------
 The MIT License (MIT)
 
 Copyright (c) 2018 Andy Lok <andylokandy@hotmail.com>
@@ -295,7 +228,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----------------- [L05] ----------------
+---------------- [L02] ----------------
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -498,7 +431,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
----------------- [L06] ----------------
+---------------- [L03] ----------------
 Copyright (c) 2023 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -525,7 +458,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L07] ----------------
+---------------- [L04] ----------------
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -728,7 +661,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
----------------- [L08] ----------------
+---------------- [L05] ----------------
 Copyright (c) 2018-2019 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -755,7 +688,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L09] ----------------
+---------------- [L06] ----------------
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -958,7 +891,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
----------------- [L10] ----------------
+---------------- [L07] ----------------
 Copyright (c) 2014 Alex Crichton
 
 Permission is hereby granted, free of charge, to any
@@ -985,7 +918,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L11] ----------------
+---------------- [L08] ----------------
 Copyright (c) 2020-2025 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -1012,7 +945,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L12] ----------------
+---------------- [L09] ----------------
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -1215,7 +1148,7 @@ DEALINGS IN THE SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
----------------- [L13] ----------------
+---------------- [L10] ----------------
 MIT License
 
 Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
@@ -1238,7 +1171,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----------------- [L14] ----------------
+---------------- [L11] ----------------
 The MIT License (MIT)
 
 Copyright (c) 2019 The Crossbeam Project Developers
@@ -1267,7 +1200,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L15] ----------------
+---------------- [L12] ----------------
 ===============================================================================
 
 matching.go
@@ -1862,7 +1795,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
----------------- [L16] ----------------
+---------------- [L13] ----------------
 Copyright (c) 2021 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
@@ -1889,7 +1822,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L17] ----------------
+---------------- [L14] ----------------
 Copyright (c) 2017 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -1916,7 +1849,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L18] ----------------
+---------------- [L15] ----------------
 Copyright (c) 2016--2023
 
 Permission is hereby granted, free of charge, to any
@@ -1943,7 +1876,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L19] ----------------
+---------------- [L16] ----------------
 The MIT License
 
 Copyright 2015 The Fancy Regex Authors.
@@ -1966,7 +1899,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
----------------- [L20] ----------------
+---------------- [L17] ----------------
 Copyright (c) 2024 Orson Peters
 
 This software is provided 'as-is', without any express or implied warranty. In
@@ -1987,7 +1920,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
----------------- [L21] ----------------
+---------------- [L18] ----------------
 The MIT License (MIT)
 
 Copyright (c) 2015 Bartłomiej Kamiński
@@ -2010,7 +1943,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----------------- [L22] ----------------
+---------------- [L19] ----------------
 Copyright (c) 2016 Amanieu d'Antras
 
 Permission is hereby granted, free of charge, to any
@@ -2037,7 +1970,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L23] ----------------
+---------------- [L20] ----------------
 This work is derived in part from the `linked-hash-map` crate, Copyright (c)
 2015 The Rust Project Developers
 
@@ -2065,7 +1998,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L24] ----------------
+---------------- [L21] ----------------
 Copyright (c) 2016--2017
 
 Permission is hereby granted, free of charge, to any
@@ -2092,7 +2025,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L25] ----------------
+---------------- [L22] ----------------
 Copyright (c) 2006-2009 Graydon Hoare
 Copyright (c) 2009-2013 Mozilla Foundation
 Copyright (c) 2016 Artyom Pavlov
@@ -2121,7 +2054,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L26] ----------------
+---------------- [L23] ----------------
 Copyright (c) 2014 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -2148,7 +2081,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
----------------- [L27] ----------------
+---------------- [L24] ----------------
 UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE
 
 Unicode Data Files include all data files under the directories
@@ -2207,10 +2140,10 @@ shall not be used in advertising or otherwise to promote the sale,
 use or other dealings in these Data Files or Software without prior
 written authorization of the copyright holder.
 
----------------- [L28] ----------------
+---------------- [L25] ----------------
 MIT OR Apache-2.0
 
----------------- [L29] ----------------
+---------------- [L26] ----------------
                               Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -2413,7 +2346,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
----------------- [L30] ----------------
+---------------- [L27] ----------------
 The MIT License (MIT)
 
 Copyright (c) 2014 Paho Lurie-Gregg
@@ -2436,7 +2369,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
----------------- [L31] ----------------
+---------------- [L28] ----------------
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -2639,7 +2572,7 @@ SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
----------------- [L32] ----------------
+---------------- [L29] ----------------
     MIT License
 
     Copyright (c) Microsoft Corporation.
@@ -2662,7 +2595,7 @@ SOFTWARE.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
----------------- [L33] ----------------
+---------------- [L30] ----------------
 Copyright (c) 2015 Chen Yuheng
 Copyright (c) 2023 Ethiraric
 
@@ -2856,7 +2789,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
----------------- [L34] ----------------
+---------------- [L31] ----------------
 The MIT License (MIT)
 
 Copyright (c) 2015 Chen Yuheng

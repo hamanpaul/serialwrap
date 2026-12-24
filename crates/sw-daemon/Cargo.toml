@@ -40,8 +40,9 @@ required-features = ["test-fakes"]
 test-fakes = ["sw-pal/test-fakes", "sw-core/test-fakes"]
 
 [dependencies]
-sw-core = { path = "../sw-core" }
-sw-proto = { path = "../sw-proto" }
+# v053 執行檔瘦身 R2：daemon 的大量輸出比對走 lazy DFA（只留 PikeVM 時 CPU 為 1.6～2.1 倍）；CLI 不開。
+sw-core = { path = "../sw-core", features = ["regex-lazy-dfa"] }
+sw-proto = { path = "../sw-proto", features = ["regex-lazy-dfa"] }
 sw-pal = { path = "../sw-pal" }
 # Slice 2.1（framing／ServiceHandler 的停止通道，arch §6.2、§6.3）。
 crossbeam-channel = { workspace = true }

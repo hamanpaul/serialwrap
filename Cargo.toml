@@ -3,6 +3,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# vendor/ 的第三方副本（見下方 [patch.crates-io]）不是成員：放在 workspace 根目錄底下的 path 相依會被自動納入成員，
+# 連同上游的 dev-dependencies 與測試一起進來。
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.5.2"
@@ -14,7 +17,9 @@ publish = false
 [workspace.dependencies]
 indexmap = { version = "=2.11.4" }
 # v053 體積 S2：不帶 Unicode 屬性表；Python `\w \d \s \b` 與 IGNORECASE 由 pyre 展開成明確範圍。
-fancy-regex = { version = "=0.16.2", default-features = false, features = ["std", "perf"] }
+# v053 執行檔瘦身 R2：預設只留 PikeVM（CLI）；daemon 經 sw-proto 的 `regex-lazy-dfa` 特徵再開 lazy DFA（見 [patch.crates-io]）。
+# 不帶 `perf`（字面前置過濾）：R5 量測超標才依 R6 加回。
+fancy-regex = { version = "=0.16.2", default-features = false, features = ["std"] }
 # 與 fancy-regex 內部所用同一版；只取 NFA 編譯，供單行可延續比對（issue 363）。
 regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 yaml-rust2 = { version = "=0.10.4", default-features = false }
@@ -25,6 +30,11 @@ libc = { version = "=0.2.186" }
 windows-sys = { version = "=0.61.2" }
 tempfile = { version = "=3.23.0" }
 md-5 = { version = "=0.10.6" }
+
+# v053 執行檔瘦身 R1：fancy-regex 0.16.2 在自己的 Cargo.toml 固定開啟 regex-automata 的 dfa／hybrid／nfa-backtrack。
+# vendor/fancy-regex 是 crates.io 0.16.2 的逐檔副本，只改 Cargo.toml 的特徵清單（tests/test_vendor_fancy_regex.py 以登記的 SHA-256 核對）。
+[patch.crates-io]
+fancy-regex = { path = "vendor/fancy-regex" }
 
 [profile.release]
 opt-level = 3
