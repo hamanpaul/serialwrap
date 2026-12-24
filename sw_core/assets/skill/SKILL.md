@@ -107,7 +107,7 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
 ## daemon 記錄（issue 171）
 - daemon 的啟停、endpoint、取鎖、session 狀態轉移（含原因代碼）、quiet／reconfirm／bootloader 閘門與裝置出現／消失，寫到 stderr 與 `~/.local/state/serialwrap/serialwrapd.log`（`SERIALWRAP_STATE_DIR` 下的 `serialwrapd.log`；0600、超過 4 MiB 改名為 `.log.1`、只留一代）。
 - 等級 `SERIALWRAP_LOG_LEVEL`＝`ERROR`／`WARNING`（預設）／`INFO`／`DEBUG`。預設等級下 stderr 與舊版相同；`INFO` 看狀態轉移，`DEBUG` 另記每個 RPC 的 method、耗時、結果與 error_code。
-- on-demand：`serialwrap -v daemon start`（`-vv` 為 DEBUG）啟動時帶等級；背景 daemon 的 stderr 丟棄，**排查時看記錄檔**。systemd 模式的 stderr 進 journal（`journalctl --user -u serialwrap`），等級改在 unit 環境設定。
+- on-demand：`serialwrap -v daemon start`（`-vv` 為 DEBUG）啟動時帶等級（其他命令的 `-v` 觸發的自動啟動與 `daemon restart` 不帶）；背景 daemon 的 stderr 丟棄，**排查時看記錄檔**。systemd 模式的 stderr 進 journal（`journalctl --user -u serialwrap`），等級改在 unit 環境設定。
 - 記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值；要看 console 內容仍用 WAL／mirror 或 `session log-start`。
 - CLI 連不到 daemon 時加 `-v`：錯誤行之後會多一行 `serialwrap: 連線失敗 endpoint=... source=... errno=...`，顯示實際連的 endpoint 與其來源。
 
