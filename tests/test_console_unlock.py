@@ -26,7 +26,7 @@ from sw_core.device_watcher import DeviceInfo
 from sw_core.login_fsm import detect_boot_banner, ensure_ready, probe_ready
 from sw_core.session_manager import SessionManager, SessionRuntime, _is_reboot_command
 from sw_core.uart_io import UARTBridge
-from wait_limits import EVENT_WAIT_S, join_or_fail
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail
 
 
 def profile(**overrides) -> SessionProfile:
@@ -435,7 +435,10 @@ def test_initial_attach_unlocks_after_cfe_boot_without_generic_cr(tmp_path, monk
 def test_reboot_recovery_uses_unlock_inside_boot_quiet(hardware, tmp_path, monkeypatch):
     target, bridge, wal = hardware
     monkeypatch.setenv("SMART4R_CONSOLE_UNLOCK", "dummy-unlock")
-    manager, session = make_manager(tmp_path, profile(), target, wal)
+    # 登入各步驟的逾時與 recovery 期限同為包在外層輪詢裡的內層等待，須比外層長。
+    manager, session = make_manager(
+        tmp_path, profile(timeout_s=GATE_HOLD_S, hard_timeout_s=GATE_HOLD_S), target, wal
+    )
     session.bridge = bridge
     session.state = "RECOVERING"
     session.recovering = True
@@ -443,7 +446,8 @@ def test_reboot_recovery_uses_unlock_inside_boot_quiet(hardware, tmp_path, monke
     bridge._on_rx_data = lambda data: manager._on_bridge_rx(session.session_id, data)
     boot = threading.Thread(target=target.boot, daemon=True)
     boot.start()
-    manager._spawn_reboot_recovery(session.session_id, 2.0)
+    # 內層 recovery 期限是包在下面外層輪詢裡的內層等待：逾時會改轉 ATTACHED，須比外層長。
+    manager._spawn_reboot_recovery(session.session_id, GATE_HOLD_S)
     deadline = time.monotonic() + EVENT_WAIT_S
     while session.state == "RECOVERING" and time.monotonic() < deadline:
         time.sleep(0.025)
