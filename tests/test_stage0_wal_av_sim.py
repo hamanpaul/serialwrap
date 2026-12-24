@@ -212,8 +212,8 @@ class _WritePathWaited(BaseException):
 def test_av_sim_write_latency_p99_is_bounded(tmp_path, monkeypatch):
     """OD-19 (2)「寫入延遲 p99 有上限」：外部程式占用檔案時，寫入不得被重試或等待拖住。
 
-    rulings v053「測試的決定性（二）」：原寫法在共用機器上量實時 p99（≤ 50 ms），負載高時會誤紅，且無法分辨
-    慢的原因。延遲上限要成立，前提是寫入路徑不等占用者；本測試改以可計數的事實直接證明：
+    rulings v053「測試的決定性（二）」補充 T8（T6 的具名例外，只適用本測試）：原寫法在共用機器上量實時 p99
+    （≤ 50 ms），負載高時會誤紅，且無法分辨慢的原因；准予以可計數的事實取代，下列四項必須同時斷言。延遲上限要成立，前提是寫入路徑不等占用者；本測試改以可計數的事實直接證明：
 
     1. 每筆 append 期間沒有任何睡眠或條件等待（``time.sleep``、``threading.Event.wait``、``threading.Condition.wait``）。
     2. 每筆 append 對每個檔案至多嘗試一次 rename（被拒不在寫入路徑上原地重試）。
