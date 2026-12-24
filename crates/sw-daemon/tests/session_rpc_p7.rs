@@ -184,13 +184,44 @@ fn unlock_attached() -> ServiceRig {
     rig
 }
 
+/// COM0 目前 actor 的 RX 視窗（等待與診斷用）。
+fn com0_rx(rig: &ServiceRig) -> Arc<sw_core::uart_bridge::RxShared> {
+    let sid = rig.mgr.resolve("COM0").expect("COM0 session id");
+    rig.mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("COM0 actor RX snapshot")
+        .0
+}
+
 fn inject_visible_unlock_prompt(rig: &ServiceRig) {
-    rig.device(REAL_A).push_rx(b"\r\nroot@t:/# ");
+    let prompt = b"\r\nroot@t:/# ";
+    let rx = com0_rx(rig);
+    let base = rx_baseline(&rx);
+    rig.device(REAL_A).push_rx(prompt);
+    // 等「這次推入的位元組已計數、而且已追加進視窗」這個明確事件（issue 383）：attach／recover 的重探要看得到
+    // 這段 prompt。原本只等 `rx_bytes_last_10s > 0`；保留該條件，另加整段發布的等待，條件只會更嚴。
+    wait_reply_published(&rx, &base, prompt, "visible console prompt");
     wait_until("visible console prompt reaches session RX", || {
         rig.session("COM0")
             .and_then(|session| session.get("rx_bytes_last_10s").and_then(PyValue::as_i64))
             .is_some_and(|bytes| bytes > 0)
     });
+}
+
+/// issue 383 的失敗診斷：bc19 attach／recover 未成功時附上 RX 視窗、idle、假時鐘、session 列與裝置收到的 TX。
+/// 原因尚未查明（只在負載下偶發），失敗時要能看出重探當下視窗裡有沒有剛推入的 prompt。
+fn bc19_diag(rig: &ServiceRig) -> String {
+    let rx = com0_rx(rig);
+    let now = sw_pal::traits::Clock::mono_ns(&*rig.clock);
+    format!(
+        "診斷：rx_window={:?}；idle_s={}；total_bytes={}；clock_ns={now}；session={:?}；tx={:?}",
+        rx.text_from(0),
+        rx.idle_s(now),
+        rx.total_bytes(),
+        rig.session("COM0")
+            .map(|session| sw_proto::pyjson::dumps_dict(&session, &sw_proto::pyjson::RPC_WIRE)),
+        String::from_utf8_lossy(&rig.device(REAL_A).tx_since(0)),
+    )
 }
 
 fn assert_rpc_command_completes(rig: &ServiceRig, command: &str) {
@@ -285,8 +316,18 @@ fn bc19_attach_without_unlock_executes_command() {
     let rig = unlock_attached();
     inject_visible_unlock_prompt(&rig);
     let response = rig.call("session.attach", r#"{"selector":"COM0"}"#);
-    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)), "{response:?}");
-    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("READY"));
+    assert_eq!(
+        response.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{response:?}；{}",
+        bc19_diag(&rig)
+    );
+    assert_eq!(
+        rig.session("COM0").unwrap()["state"],
+        PyValue::from("READY"),
+        "{}",
+        bc19_diag(&rig)
+    );
     assert_rpc_command_completes(&rig, "echo bc19-attach");
 }
 
@@ -295,9 +336,24 @@ fn bc19_recover_without_unlock_executes_command() {
     let rig = unlock_attached();
     inject_visible_unlock_prompt(&rig);
     let response = rig.call("session.recover", r#"{"selector":"COM0"}"#);
-    assert_eq!(response.get("action"), Some(&PyValue::from("REPROBE")), "{response:?}");
-    assert_eq!(response.get("recovered"), Some(&PyValue::Bool(true)), "{response:?}");
-    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("READY"));
+    assert_eq!(
+        response.get("action"),
+        Some(&PyValue::from("REPROBE")),
+        "{response:?}；{}",
+        bc19_diag(&rig)
+    );
+    assert_eq!(
+        response.get("recovered"),
+        Some(&PyValue::Bool(true)),
+        "{response:?}；{}",
+        bc19_diag(&rig)
+    );
+    assert_eq!(
+        rig.session("COM0").unwrap()["state"],
+        PyValue::from("READY"),
+        "{}",
+        bc19_diag(&rig)
+    );
     assert_rpc_command_completes(&rig, "echo bc19-recover");
 }
 

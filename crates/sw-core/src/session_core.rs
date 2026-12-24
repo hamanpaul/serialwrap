@@ -803,6 +803,9 @@ pub struct SessionCore {
     tombstones: Tombstones,
     /// 前景 op 的待辦（以 op_id 索引；回覆與狀態副作用於 `OpFinished` 套用）。
     pending_ops: HashMap<OpId, PendingOp>,
+    /// issue 418：逾時救援鍵專用的 op id（命令／recover op → 救援 op）。`RecoveryStart` 時配發，命令取消只撤銷命令
+    /// op、不影響救援鍵；命令 op 的 `OpFinished` 時移除，命令 op 結算（`SettleTx`）處一併結算救援 op。
+    recovery_ops: HashMap<OpId, OpId>,
     /// background capture（`command.result_tail`；05 §1.1）。
     background: IndexMap<String, BackgroundCapture>,
     background_cmd_ids: Vec<String>,
@@ -1201,6 +1204,7 @@ impl SessionCore {
             tcp_mirror_revocations: HashSet::new(),
             tombstones: Tombstones::new(),
             pending_ops: HashMap::new(),
+            recovery_ops: HashMap::new(),
             background: IndexMap::new(),
             background_cmd_ids: Vec::new(),
             background_seq: 0,
@@ -1612,7 +1616,7 @@ impl SessionCore {
                     effects.push(Effect::Reply(reply, Ok(pydict! { "ok" => true })));
                 }
                 MailboxItem::Control(ControlEvent::RecoveryStart { reply, .. }) => {
-                    let _ = reply.try_send(false);
+                    let _ = reply.try_send(None);
                 }
                 _ => {}
             }
@@ -1791,10 +1795,13 @@ impl SessionCore {
                     && self.pending_open_stop.is_none()
                     && self.generations.conn_epoch == Some(epoch)
                     && self.pending_ops.contains_key(&op_id);
-                if current {
+                let rescue_op = if current {
                     self.invalidate_input(InvalidateReason::Recovery, &mut effects.0);
-                }
-                let _ = reply.try_send(current);
+                    Some(self.recovery_op_for(op_id))
+                } else {
+                    None
+                };
+                let _ = reply.try_send(rescue_op);
             }
             MailboxItem::Control(ControlEvent::LoginFinished {
                 epoch,
@@ -8195,6 +8202,33 @@ impl SessionCore {
         effects
     }
 
+    /// issue 418：救援鍵專用的 op id（Python 救援鍵固定以 `system:recover` 送出，與命令的撤銷無關）。與命令 op
+    /// 共用計數器以免撞號；不經 `new_grant`（救援鍵不是新的前景 op，不撤銷回放授權）。同一命令 op 重複詢問時沿用
+    /// 已配發者；先清掉命令 op 已不在途的舊項目（drain／重連移除的 op 不會再收到 `OpFinished` 結算）。
+    fn recovery_op_for(&mut self, op_id: OpId) -> OpId {
+        let pending = &self.pending_ops;
+        self.recovery_ops
+            .retain(|parent, _| pending.contains_key(parent));
+        if let Some(rescue) = self.recovery_ops.get(&op_id) {
+            return *rescue;
+        }
+        self.next_op_id = self.next_op_id.saturating_add(1);
+        let rescue = OpId(self.next_op_id);
+        self.recovery_ops.insert(op_id, rescue);
+        rescue
+    }
+
+    /// 命令 op 結算時一併結算其救援 op（issue 418）。
+    fn push_settle(effects: &mut Vec<Effect>, epoch: u64, op_id: OpId, rescue_op: Option<OpId>) {
+        effects.push(Effect::SettleTx { epoch, op_id });
+        if let Some(rescue) = rescue_op {
+            effects.push(Effect::SettleTx {
+                epoch,
+                op_id: rescue,
+            });
+        }
+    }
+
     fn new_grant(&mut self, cmd_id: Option<String>) -> OpGrant {
         // 07 D-22(4)：任一前景 op 取得 ownership 前先撤銷回放授權。
         self.revoke_replay();
@@ -9073,6 +9107,8 @@ impl SessionCore {
         outcome: OpOutcome,
         now: Mono,
     ) -> Vec<Effect> {
+        // issue 418：救援 op 隨命令 op 結束；提早返回與過期路徑同命令 op 一樣不結算（舊 worker 的帳本隨回條交出）。
+        let rescue_op = self.recovery_ops.remove(&op_id);
         if self.stop.as_ref().is_some_and(|stop| {
             stop.epoch == epoch
                 && stop
@@ -9120,7 +9156,7 @@ impl SessionCore {
                 evidence_is_current,
             );
             self.self_test_suspend_end(suspended, &mut effects);
-            effects.push(Effect::SettleTx { epoch, op_id });
+            Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
         }
@@ -9140,7 +9176,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
-            effects.push(Effect::SettleTx { epoch, op_id });
+            Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
         }
@@ -9239,7 +9275,7 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
-        effects.push(Effect::SettleTx { epoch, op_id });
+        Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
     }

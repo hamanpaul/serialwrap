@@ -6,6 +6,8 @@ mod line;
 mod parse;
 pub mod redos;
 mod translate;
+#[cfg(test)]
+mod unicode_name_tests;
 mod unicode_tables;
 
 use fancy_regex::{Regex, RegexBuilder};

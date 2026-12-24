@@ -101,8 +101,9 @@ fn push_rpc_rx_and_wait(rig: &ServiceRig, dev: &FakeDevice, bytes: &[u8], before
     });
 }
 
+/// 時鐘只由測試推進的 rig：probe 期限不會被等待者在主機忙時自行推進吃掉（issue 358）。
 fn ready_reconfirm_pending_rig() -> ServiceRig {
-    let rig = ServiceRig::build(RigSpec {
+    let rig = ServiceRig::build_controlled_clock(RigSpec {
         yaml: "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    boot_done_regex: 'BOOT_DONE'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, device_by_id: /s/by-id/usb-A}\n".to_string(),
         devices: vec![(BY_ID_A.into(), REAL_A.into())],
         explicit_target_count: 1,
@@ -439,6 +440,8 @@ fn scenario_response(scenario: usize, tx: &[u8], nonce: &str, marker_nonce: &str
 #[test]
 fn rpc_probe_evidence_reports_failure_scenarios_and_pending_state() {
     for scenario in [0, 1, 2, 3] {
+        // 時鐘只由測試推進：0.5 秒 probe 期限不會被等待者在主機忙時自行推進吃掉，只在測試確認等待者已看過
+        // 完整回應後、由下方 `advance_clock_until` 推進到期（issue 358）。
         let rig = Arc::new(ready_reconfirm_pending_rig());
         let dev = rig.device(REAL_A);
         dev.clear_replies();
@@ -505,6 +508,19 @@ fn rpc_probe_evidence_reports_failure_scenarios_and_pending_state() {
         let expected_snapshot = snapshot_before + replied_chars.lock().unwrap().unwrap_or(0);
         wait_for("RPC reader 已把完整情境回應寫入 RX snapshot", || {
             rx_snapshot_len(&rig) >= expected_snapshot
+        });
+        // 回應進入視窗不代表 self-test 等待者已重新檢查過視窗：期限若在它醒來之前到期，證據就以舊視窗判定
+        //（scenario 1 的 execution_marker=false，issue 358）。推進時鐘前先等等待者看過完整回應這個明確事件；
+        // 判定欄位仍由產品依它看到的內容決定，期望值不變。
+        let rx = {
+            let sid = rig.mgr.resolve("COM0").expect("COM0 session id");
+            rig.mgr
+                .actor_snapshot_for_test(&sid)
+                .expect("COM0 actor RX snapshot")
+                .0
+        };
+        wait_for("self-test 等待者已看過完整情境回應", || {
+            rx.regex_wait_snapshot_end_for_test() >= expected_snapshot
         });
 
         let expected = match scenario {

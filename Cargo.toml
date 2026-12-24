@@ -13,9 +13,10 @@ publish = false
 # 全部依賴以 `=` 釘版（arch §1.2）。crate 內以 `{ workspace = true }` 引用。
 [workspace.dependencies]
 indexmap = { version = "=2.11.4" }
-fancy-regex = { version = "=0.16.2", default-features = false, features = ["std", "unicode", "perf"] }
+# v053 體積 S2：不帶 Unicode 屬性表；Python `\w \d \s \b` 與 IGNORECASE 由 pyre 展開成明確範圍。
+fancy-regex = { version = "=0.16.2", default-features = false, features = ["std", "perf"] }
 # 與 fancy-regex 內部所用同一版；只取 NFA 編譯，供單行可延續比對（issue 363）。
-regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "unicode", "nfa-thompson"] }
+regex-automata = { version = "=0.4.18", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 yaml-rust2 = { version = "=0.10.4", default-features = false }
 crc32fast = { version = "=1.5.0" }
 sha2 = { version = "=0.10.9" }

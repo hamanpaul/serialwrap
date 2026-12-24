@@ -206,6 +206,8 @@ jobs:
           gh release upload "$TAG_NAME" \
             "$formal_assets/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
             "$formal_assets/serialwrap-${VERSION}-windows-x86_64.zip" \
+            "$formal_assets/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" \
+            "$formal_assets/serialwrap-${VERSION}-windows-x86_64-debug.zip" \
             "$formal_assets/SHA256SUMS" "$formal_assets/RELEASE-INSTALL.md"
 
       - name: Download and validate uploaded draft bytes before publication
@@ -533,7 +535,10 @@ jobs:
 
       - name: Build release bundle
         id: mkbundle
-        run: scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out "$RUNNER_TEMP/bundle/serialwrap-${VERSION}-linux-x86_64"
+        # v053 S3：執行檔剝除符號，除錯資訊（GNU build-id 配對）另存到 bundle 之外的符號目錄。
+        run: |
+          scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out "$RUNNER_TEMP/bundle/serialwrap-${VERSION}-linux-x86_64" \
+            --symbols-out "$RUNNER_TEMP/symbols/serialwrap-${VERSION}-linux-x86_64-debug"
 
       - name: Package bundle and SHA256SUMS
         id: package
@@ -543,6 +548,19 @@ jobs:
           tar -C "$RUNNER_TEMP/bundle" --exclude=.mkbundle-owner --owner=0 --group=0 --numeric-owner \
             -czf "dist/serialwrap-${VERSION}-linux-x86_64.tar.gz" "serialwrap-${VERSION}-linux-x86_64"
           (cd dist && sha256sum "serialwrap-${VERSION}-linux-x86_64.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Package debug symbols as a separate asset
+        id: symbols
+        run: |
+          # v053 S3：符號另存成獨立資產（不放進安裝包），列進同一份 SHA256SUMS；以 GNU build-id 核對與 bundle 內執行檔配對。
+          symbols_name="serialwrap-${VERSION}-linux-x86_64-debug"
+          tar -C "$RUNNER_TEMP/symbols" --exclude=.mkbundle-owner --owner=0 --group=0 --numeric-owner \
+            -czf "dist/${symbols_name}.tar.gz" "${symbols_name}"
+          (cd dist && sha256sum "${symbols_name}.tar.gz" >> SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS)
+          python3 scripts/rust/release_assets.py verify-symbols --platform linux --version "$VERSION" \
+            --bundle "dist/serialwrap-${VERSION}-linux-x86_64.tar.gz" --symbols "dist/${symbols_name}.tar.gz"
           cat dist/SHA256SUMS
 
       - name: Smoke test extracted bundle
@@ -694,7 +712,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
-        run: gh release upload "$TAG_NAME" "dist/serialwrap-${VERSION}-linux-x86_64.tar.gz" dist/SHA256SUMS --clobber
+        run: |
+          gh release upload "$TAG_NAME" "dist/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
+            "dist/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" dist/SHA256SUMS --clobber
 
   publish-windows-bundle:
     # Windows x86_64 Rust bundle（OD-78）：hosted windows-latest 以 gnu host toolchain 建置，不需擁有者 runner；
@@ -761,14 +781,17 @@ jobs:
           TAG_NAME: ${{ inputs.tag }}
         run: |
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
+          symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
           if ! asset_names="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"; then
             echo "::error::無法確認 release $TAG_NAME 現有資產；拒絕 workflow_dispatch"
             exit 1
           fi
-          if printf '%s\n' "$asset_names" | grep -Fqx "$zip_name"; then
-            echo "::error::release $TAG_NAME 已有 $zip_name；拒絕覆寫或重建已發佈 bundle"
-            exit 1
-          fi
+          for name in "$zip_name" "$symbols_name"; do
+            if printf '%s\n' "$asset_names" | grep -Fqx "$name"; then
+              echo "::error::release $TAG_NAME 已有 $name；拒絕覆寫或重建已發佈 bundle"
+              exit 1
+            fi
+          done
 
       - name: Set up Python 3.12.3 (build host)
         uses: actions/setup-python@v5
@@ -817,8 +840,11 @@ jobs:
           foreach ($name in @('gcc', 'dlltool')) {
             if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { $hasAll = $false }
           }
-          if (-not ((Get-Command x86_64-w64-mingw32-objdump -ErrorAction SilentlyContinue) -or (Get-Command objdump -ErrorAction SilentlyContinue))) {
-            $hasAll = $false
+          # objdump 供 check_win_imports.py；objcopy 供 mkbundle-windows.ps1 剝除並另存符號（v053 S3）。
+          foreach ($tool in @('objdump', 'objcopy')) {
+            if (-not ((Get-Command "x86_64-w64-mingw32-$tool" -ErrorAction SilentlyContinue) -or (Get-Command $tool -ErrorAction SilentlyContinue))) {
+              $hasAll = $false
+            }
           }
           "present=$($hasAll.ToString().ToLower())" | Add-Content -LiteralPath $env:GITHUB_OUTPUT
 
@@ -868,10 +894,14 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $name = "serialwrap-$env:VERSION-windows-x86_64"
           $out = Join-Path $env:RUNNER_TEMP "bundle\$name"
-          .\scripts\rust\mkbundle-windows.ps1 -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -Com0comZip $env:COM0COM_ZIP -ZipPath "dist\$name.zip"
+          # v053 S3：執行檔剝除符號，除錯資訊另存成獨立的 -debug.zip（PE 沒有 build-id，以 SYMBOLS.json 的 SHA-256 配對）。
+          .\scripts\rust\mkbundle-windows.ps1 -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -Com0comZip $env:COM0COM_ZIP -ZipPath "dist\$name.zip" -SymbolsOut "$out-debug" -SymbolsZipPath "dist\$name-debug.zip"
           if (-not $?) { exit 1 }
           # 二進位只允許 allowlist 內的系統 DLL（不得帶 MinGW runtime DLL）。
           python scripts/rust/check_win_imports.py "$out\bin\serialwrap.exe" "$out\bin\serialwrapd.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 符號資產必須與實際要發佈的 zip 內執行檔配對，且 zip 不含符號檔。
+          python scripts/rust/release_assets.py verify-symbols --platform windows --version $env:VERSION --bundle "dist\$name.zip" --symbols "dist\$name-debug.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test extracted bundle
@@ -891,8 +921,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
+          symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
           linux_name="serialwrap-${VERSION}-linux-x86_64.tar.gz"
           test -f "dist/${zip_name}"
+          test -f "dist/${symbols_name}"
           mkdir -p merge
           # 取回 Linux job 已上傳的 SHA256SUMS；沒有 Linux 列代表 Linux bundle 尚未發佈，不能只靠 Windows 列蓋掉它。
           gh release download "$TAG_NAME" --pattern SHA256SUMS --dir merge --clobber
@@ -901,11 +933,12 @@ jobs:
             exit 1
           fi
           sed -i "/  ${zip_name}$/d" merge/SHA256SUMS
+          sed -i "/  ${symbols_name}$/d" merge/SHA256SUMS
           # LF 行尾、兩個空白，與 Linux 列同格式（msys 的 sha256sum 可能輸出 ' *' 二進位標記，一律正規化）。
-          (cd dist && sha256sum "${zip_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
+          (cd dist && sha256sum "${zip_name}" "${symbols_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
           cat merge/SHA256SUMS
-          gh release upload "$TAG_NAME" "dist/${zip_name}" merge/SHA256SUMS --clobber
+          gh release upload "$TAG_NAME" "dist/${symbols_name}" "dist/${zip_name}" merge/SHA256SUMS --clobber
           # 重新下載實際發佈的 bytes 並核對。
           rm -rf verify-dl
-          gh release download "$TAG_NAME" --pattern "${linux_name}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
+          gh release download "$TAG_NAME" --pattern "${linux_name}" --pattern "${zip_name}" --pattern "${symbols_name}" --pattern SHA256SUMS --dir verify-dl
           (cd verify-dl && sha256sum -c --ignore-missing SHA256SUMS)

@@ -388,29 +388,57 @@ fn quiet_between_keys_blocks_second_key() {
     assert_eq!(state_of(&h), "ATTACHED");
 }
 
+/// 命令期限可能在 WAL 記下命令 TX 之後才設好；只推一次 1 s 會早於期限而永遠等不到救援鍵。
+/// 改為小步推進 FakeClock，每步以實際時間等 WAL 跟上；看到第一個鍵即停，最多多推 100 ms，
+/// 第二個鍵還需再 1 s，不會在取消前送出。
+fn step_until_first_recovery_key(h: &ActorRig) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while recovery_keys_sent(h).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "等待逾時：第一個救援鍵 TX");
+        h.advance(Duration::from_millis(100));
+        let settle = std::time::Instant::now() + Duration::from_millis(200);
+        while recovery_keys_sent(h).is_empty() && std::time::Instant::now() < settle {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert_eq!(recovery_keys_sent(h), vec![0x03], "取消前只能送出第一個救援鍵");
+}
+
+/// issue 418 裁決 A7：第一鍵之後、第二鍵之前取消，第二鍵照送（救援鍵用自己的 op id，不受命令取消影響）。
+/// 名稱沿用舊 nodeid（L1 鎖與 BC-09 覆蓋表），期望已依 A7 改為照送；正確名稱的版本見
+/// `cancel_after_first_key_still_sends_remaining_keys`。
 #[test]
 fn cancel_after_first_key_blocks_remaining_keys() {
     let h = ActorRig::new(&shell_profile(Some("[CTRL_C, CTRL_D]"), None)).ready();
     let id = h.submit_with("cat", |req| req.timeout_s = 1.0);
     h.wait_for("命令 TX 寫出", |h| wal_tx_has(h, b"cat\n"));
-    // 命令期限可能在 WAL 記下命令 TX 之後才設好；只推一次 1 s 會早於期限而永遠等不到救援鍵。
-    // 改為小步推進 FakeClock，每步以實際時間等 WAL 跟上；看到第一個鍵即停，最多多推 100 ms，
-    // 第二個鍵還需再 1 s，不會在取消前送出。
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while recovery_keys_sent(&h).is_empty() {
-        assert!(std::time::Instant::now() < deadline, "等待逾時：第一個救援鍵 TX");
-        h.advance(Duration::from_millis(100));
-        let settle = std::time::Instant::now() + Duration::from_millis(200);
-        while recovery_keys_sent(&h).is_empty() && std::time::Instant::now() < settle {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-    assert_eq!(recovery_keys_sent(&h), vec![0x03], "取消前只能送出第一個救援鍵");
+    step_until_first_recovery_key(&h);
 
     let cancelled = h.request(SessionRequest::CancelQueued { cmd_id: id.clone() });
     assert_eq!(cancelled["ok"], PyValue::Bool(true));
     advance_until(&h, "取消後命令收尾", |h| is_done(h, &id));
-    assert_eq!(recovery_keys_sent(&h), vec![0x03]);
+    assert_eq!(recovery_keys_sent(&h), vec![0x03, 0x04], "A7：第二鍵照送");
+    assert_eq!(state_of(&h), "ATTACHED", "兩鍵都救不回：轉 ATTACHED");
+}
+
+/// issue 418 裁決 A7（daemon `command.cancel` 的順序：先改登錄表紀錄、再通知 actor）：第二鍵照送，
+/// 兩鍵都救不回轉 ATTACHED，命令紀錄維持 `canceled`。
+#[test]
+fn cancel_after_first_key_still_sends_remaining_keys() {
+    let h = ActorRig::new(&shell_profile(Some("[CTRL_C, CTRL_D]"), None)).ready();
+    let registry = h.op_ctx_for_test().registry.clone();
+    let id = h.submit_with("cat", |req| req.timeout_s = 1.0);
+    h.wait_for("命令 TX 寫出", |h| wal_tx_has(h, b"cat\n"));
+    step_until_first_recovery_key(&h);
+
+    let record = registry.cancel(&id, "wall-rig");
+    assert_eq!(record["ok"], PyValue::Bool(true), "{record:?}");
+    let cancelled = h.request(SessionRequest::CancelQueued { cmd_id: id.clone() });
+    assert_eq!(cancelled["ok"], PyValue::Bool(true));
+    advance_until(&h, "取消後命令收尾", |_| !registry.is_outstanding(&id));
+    assert_eq!(recovery_keys_sent(&h), vec![0x03, 0x04], "A7：第二鍵照送");
+    assert_eq!(state_of(&h), "ATTACHED", "兩鍵都救不回：轉 ATTACHED");
+    assert_eq!(h.command_get(&id)["status"], PyValue::from("canceled"));
 }
 
 #[test]
@@ -439,7 +467,8 @@ fn stale_recovery_start_does_not_invalidate_new_connection_input() {
         std::thread::sleep(Duration::from_millis(2));
     }
     pause.resume.send(()).unwrap();
-    assert!(!ack.recv_timeout(Duration::from_secs(5)).unwrap());
+    // 過期的 RecoveryStart 不配發救援 op（issue 418 起回覆由 bool 改為 Option<OpId>；語意不變）。
+    assert_eq!(ack.recv_timeout(Duration::from_secs(5)).unwrap(), None);
     h.wait_for("新連線 human input TX", |h| {
         h.dev
             .tx_since(0)

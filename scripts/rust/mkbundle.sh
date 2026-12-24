@@ -8,7 +8,7 @@ usage() {
 用法：
   scripts/rust/mkbundle.sh --dev --out <目錄> [--stage 1|2|3] [--target <triple>] [--profile debug|release] [--version-override <版本>] [--with-com0com <signed zip>] [--with-com0com-fixture <fixture zip>] [--print-dir]
   scripts/rust/mkbundle.sh --dev --delegate-sentinel --out <目錄> [其他選項]
-  scripts/rust/mkbundle.sh --release-bundle --profile release --out <目錄> [其他選項]
+  scripts/rust/mkbundle.sh --release-bundle --profile release --out <目錄> [--symbols-out <目錄>] [其他選項]
   scripts/rust/mkbundle.sh (--dev|--release-bundle) --stage <1|2|3> --plan-only   # 只輸出 bundle_plan JSON，不建置
 
 選項：
@@ -21,7 +21,10 @@ usage() {
                            也不建立或清除 --out（可搭配任何 --stage）；一般建包也先依同一張規則表檢查，
                            不合法的組合（例如退役後的非 Stage 3 正式建包）exit 2，不呼叫 cargo、不寫 --out
   --release-bundle         建立正式候選 bundle，不編入 sw-cli/test-fakes，並將 PyYAML 納入隔離 runtime
-                           須使用乾淨 Git 工作樹（含未追蹤檔案），否則 exit 3；--dev 允許開發中來源
+                           須使用乾淨 Git 工作樹（含未追蹤檔案），否則 exit 3；--dev 允許開發中來源。
+                           正式候選的執行檔一律剝除符號（v053 S3），除錯資訊另存到 --symbols-out
+  --symbols-out <目錄>     僅限 --release-bundle：剝除出的 <執行檔>.debug 與 SYMBOLS.json（GNU build-id 配對）的
+                           輸出目錄，預設 <--out>-debug；不得位於 --out 之內。非空且非 mkbundle 建立者拒絕（exit 2）
   --delegate-sentinel      組成與 dev bundle 相同（扁平佈局於 --out 根目錄），僅將委派入口改為 P4 測試 sentinel
   --target <triple>        指定 Rust target；Windows 正式 bundle 請用 scripts/rust/mkbundle-windows.ps1（OD-78，hosted windows-latest 建置）
   --profile <name>         選擇 debug 或 release，預設為 debug
@@ -47,6 +50,7 @@ OUT="$REPO_ROOT/target/mkbundle-dev"
 VERSION_OVERRIDE=""
 COM0COM_ZIP=""
 COM0COM_FIXTURE=0
+SYMBOLS_OUT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -70,6 +74,14 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       OUT="$2"
+      shift 2
+      ;;
+    --symbols-out)
+      if [[ $# -lt 2 ]]; then
+        echo "mkbundle.sh: --symbols-out 缺少目錄參數" >&2
+        exit 2
+      fi
+      SYMBOLS_OUT="$2"
       shift 2
       ;;
     --target)
@@ -123,6 +135,10 @@ if [[ "$DEV" -eq 1 && "$RELEASE_BUNDLE" -eq 1 ]]; then
 fi
 if [[ "$DEV" -eq 0 && "$RELEASE_BUNDLE" -eq 0 ]]; then
   echo "mkbundle.sh: 必須指定 --dev 或 --release-bundle" >&2
+  exit 2
+fi
+if [[ -n "$SYMBOLS_OUT" && "$RELEASE_BUNDLE" -ne 1 ]]; then
+  echo "mkbundle.sh: --symbols-out 僅適用 --release-bundle（dev bundle 不剝除符號）" >&2
   exit 2
 fi
 if [[ "$SENTINEL" -eq 1 && "$DEV" -ne 1 ]]; then
@@ -208,6 +224,35 @@ refuse_foreign_out() {
 }
 refuse_foreign_out
 
+# v053 體積 S3：正式候選剝除符號，除錯資訊另存到 bundle 之外的符號目錄（預設 <--out>-debug），打包成獨立發布資產。
+# 符號目錄與 --out 相同的所有權規則：非空且無 owner marker 者拒絕。
+refuse_foreign_symbols_out() {
+  if [[ -e "$SYMBOLS_OUT" && ! -d "$SYMBOLS_OUT" ]]; then
+    echo "mkbundle.sh: --symbols-out 已存在且不是目錄：$SYMBOLS_OUT" >&2
+    exit 2
+  fi
+  if [[ -d "$SYMBOLS_OUT" && ! -f "$SYMBOLS_OUT/$OWNER_MARKER" && -n "$(ls -A -- "$SYMBOLS_OUT")" ]]; then
+    echo "mkbundle.sh: 拒絕寫入非空且非 mkbundle 建立的符號目錄：$SYMBOLS_OUT（請改用新目錄，或先自行移除後重試）" >&2
+    exit 2
+  fi
+}
+OBJCOPY="${OBJCOPY:-objcopy}"
+SYMBOL_STAGE=""
+if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  SYMBOLS_OUT="${SYMBOLS_OUT:-${OUT%/}-debug}"
+  out_abs="$(realpath -m -- "$OUT")"
+  symbols_abs="$(realpath -m -- "$SYMBOLS_OUT")"
+  if [[ "$symbols_abs" == "$out_abs" || "$symbols_abs" == "$out_abs"/* || "$out_abs" == "$symbols_abs"/* ]]; then
+    echo "mkbundle.sh: --symbols-out 不得與 --out 相同或互相包含（安裝包不得含符號檔）：$SYMBOLS_OUT" >&2
+    exit 2
+  fi
+  refuse_foreign_symbols_out
+  if ! command -v "$OBJCOPY" > /dev/null; then
+    echo "mkbundle.sh: 正式候選需要 objcopy（binutils）剝除並另存符號：找不到 $OBJCOPY" >&2
+    exit 2
+  fi
+fi
+
 HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
 if [[ -z "$TARGET" ]]; then
   TARGET="$HOST_TRIPLE"
@@ -265,7 +310,32 @@ restore_code_fingerprint_stamp() {
     stamp_active=0
   fi
 }
-trap restore_code_fingerprint_stamp EXIT
+remove_symbol_stage() {
+  if [[ -n "${SYMBOL_STAGE:-}" && -d "$SYMBOL_STAGE" ]]; then
+    rm -rf -- "$SYMBOL_STAGE"
+  fi
+}
+on_exit() {
+  restore_code_fingerprint_stamp
+  remove_symbol_stage
+}
+trap on_exit EXIT
+if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  SYMBOL_STAGE="$(mktemp -d)"
+fi
+
+# 剝除 $1 的符號：除錯資訊另存成 $SYMBOL_STAGE/<名稱>.debug（保留 GNU build-id 以配對），剝除後的執行檔寫到
+# $SYMBOL_STAGE/<名稱> 並以 .gnu_debuglink 指回 .debug。cargo 產物原地不動。
+split_release_symbols() {
+  local src="$1" name
+  name="$(basename -- "$src")"
+  rm -f -- "$SYMBOL_STAGE/$name" "$SYMBOL_STAGE/$name.debug" "$SYMBOL_STAGE/$name.stripped"
+  "$OBJCOPY" --only-keep-debug --compress-debug-sections=zlib -- "$src" "$SYMBOL_STAGE/$name.debug"
+  "$OBJCOPY" --strip-all -- "$src" "$SYMBOL_STAGE/$name.stripped"
+  "$OBJCOPY" --add-gnu-debuglink="$SYMBOL_STAGE/$name.debug" -- "$SYMBOL_STAGE/$name.stripped" "$SYMBOL_STAGE/$name"
+  rm -f -- "$SYMBOL_STAGE/$name.stripped"
+  chmod +x "$SYMBOL_STAGE/$name"
+}
 BUILD_DIR="$BUILD_ROOT"
 if [[ "$TARGET" != "$HOST_TRIPLE" ]]; then
   BUILD_DIR+="/$TARGET"
@@ -278,6 +348,13 @@ if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
   if [[ ! -x "$DAEMON_SRC" ]]; then
     echo "mkbundle.sh: cargo build 後找不到 Rust daemon：$DAEMON_SRC" >&2
     exit 1
+  fi
+  if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+    # 指紋取剝除後、實際放進 bundle 的 daemon：剝除必須在計算指紋之前（v053 S3）。
+    # 剝除前先掃 cargo 原檔（含符號表與除錯字串），測試鉤子檢查不因剝除而變弱。
+    python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$DAEMON_SRC"
+    split_release_symbols "$DAEMON_SRC"
+    DAEMON_SRC="$SYMBOL_STAGE/serialwrapd"
   fi
   EARLY_FP="$(sha256sum -- "$DAEMON_SRC" | cut -c1-12)"
 else
@@ -324,6 +401,16 @@ if [[ ! -x "$BIN_SRC" || ! -x "$DAEMON_SRC" ]]; then
   exit 1
 fi
 if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  # 測試鉤子檢查先掃剝除前的 cargo 原檔（含符號表與除錯字串，與剝除前同強度），剝除後再掃實際放進 bundle 的檔案。
+  python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
+    --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+  # 剝除 CLI（Stage 1 的 daemon 也在這裡剝除；Stage 2／3 的 daemon 已在計算指紋前剝除），檢查與組裝都用剝除後的檔案。
+  split_release_symbols "$BIN_SRC"
+  BIN_SRC="$SYMBOL_STAGE/$CLI_NAME"
+  if [[ "$STAGE" == 1 ]]; then
+    split_release_symbols "$DAEMON_SRC"
+  fi
+  DAEMON_SRC="$SYMBOL_STAGE/$DAEMON_NAME"
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
     --binary "$BIN_SRC" --binary "$DAEMON_SRC"
 fi
@@ -617,6 +704,10 @@ assemble_bundle() {
       echo "mkbundle.sh: cargo build 後仍找不到 com0com helper：$HELPER_SRC" >&2
       exit 1
     fi
+    if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+      split_release_symbols "$HELPER_SRC"
+      HELPER_SRC="$SYMBOL_STAGE/$HELPER_NAME"
+    fi
     cp "$HELPER_SRC" "$VERSION_DIR/bin/$HELPER_NAME"
     chmod +x "$VERSION_DIR/bin/$HELPER_NAME"
     HELPER_MANIFEST_PATH="bin/$HELPER_NAME"
@@ -875,7 +966,28 @@ if errors:
 PY
 }
 
+# 正式候選：版本根 bin/ 每個執行檔的 .debug 與 SYMBOLS.json 寫到符號目錄，並核對 build-id 與雜湊（stdout 只留 bundle 路徑）。
+write_release_symbols() {
+  local binary
+  refuse_foreign_symbols_out
+  if [[ -d "$SYMBOLS_OUT" ]]; then
+    find "$SYMBOLS_OUT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  fi
+  mkdir -p "$SYMBOLS_OUT"
+  printf 'mkbundle.sh 建立的符號目錄；非空且無此檔案者會被拒絕覆寫\n' > "$SYMBOLS_OUT/$OWNER_MARKER"
+  for binary in "$VERSION_DIR"/bin/*; do
+    cp -- "$SYMBOL_STAGE/$(basename -- "$binary").debug" "$SYMBOLS_OUT/"
+  done
+  python3 "$REPO_ROOT/scripts/rust/release_symbols.py" write-manifest --platform linux --version "$VERSION" \
+    --bin-dir "$VERSION_DIR/bin" --symbols-dir "$SYMBOLS_OUT" >&2
+  python3 "$REPO_ROOT/scripts/rust/release_symbols.py" verify-dir --platform linux --version "$VERSION" \
+    --bin-dir "$VERSION_DIR/bin" --symbols-dir "$SYMBOLS_OUT" >&2
+}
+
 assemble_bundle
+if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  write_release_symbols
+fi
 require_clean_release_source
 
 printf '%s\n' "$OUT"

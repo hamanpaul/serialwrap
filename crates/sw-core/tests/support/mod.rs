@@ -1734,6 +1734,32 @@ pub fn teardown_hub(hub: &sw_core::human_console::hub::HubHandle) {
 }
 
 const RIG_WAIT: Duration = Duration::from_secs(5);
+
+/// `Debug` 輸出的前 `limit` 個位元組（不切斷 UTF-8 字元）；超過上限即中止格式化，大型請求也只付出固定成本。
+fn debug_prefix(value: &impl std::fmt::Debug, limit: usize) -> String {
+    struct Prefix {
+        out: String,
+        limit: usize,
+    }
+    impl std::fmt::Write for Prefix {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for ch in s.chars() {
+                if self.out.len() + ch.len_utf8() > self.limit {
+                    return Err(std::fmt::Error);
+                }
+                self.out.push(ch);
+            }
+            Ok(())
+        }
+    }
+    let mut prefix = Prefix {
+        out: String::new(),
+        limit,
+    };
+    let _ = std::fmt::write(&mut prefix, format_args!("{value:?}"));
+    prefix.out
+}
+
 /// 「之後所有 WAL 寫入失敗」的失敗次數（FakeWalFs 逐筆預排；`usize::MAX` 會預配置到 OOM）。
 const WAL_FAIL_FOREVER: usize = 4096;
 
@@ -2380,10 +2406,41 @@ impl ActorRig {
 
     /// 同步 RPC（逾時或 actor 停止即 panic）。
     pub fn request(&self, req: SessionRequest) -> PyDict {
+        let label = debug_prefix(&req, 240);
         match self.actor.request(req, RIG_WAIT) {
             Ok(d) => d,
-            Err(e) => panic!("session RPC 失敗：{}", e.message),
+            Err(e) => panic!(
+                "session RPC 失敗：{}；{}",
+                e.message,
+                self.progress_diag(&label)
+            ),
         }
+    }
+
+    /// issue 351 的失敗診斷：同步 RPC 在 `RIG_WAIT` 內沒有回覆時，附上請求、假時鐘與 actor 的處理進度，
+    /// 供區分「actor 卡在某個屏障或等待」與「主機飽和、actor 沒有被排程」。只讀短暫持有的鎖；
+    /// `sleeps` 用 `try_lock`，避免測試正持有它凍結時鐘時診斷本身卡住。
+    pub fn progress_diag(&self, request: &str) -> String {
+        let probe = &self.actor.probe;
+        let sleeps = match self.clock.sleeps.try_lock() {
+            Ok(sleeps) => format!("{}", sleeps.len()),
+            Err(_) => "被持有（時鐘凍結中）".to_string(),
+        };
+        let labels = [
+            "Request", "Timer", "Tick", "Control", "Release", "WorkerStopped", "Shutdown",
+        ]
+        .iter()
+        .map(|label| format!("{label}={}", probe.entries(label).len()))
+        .collect::<Vec<_>>()
+        .join(",");
+        format!(
+            "診斷：等待={request}；clock_ns={}；fake_sleeps={sleeps}；data_items={}；op_finished={}；\
+             last_rx_dispatched={:?}；已分派事件 {labels}",
+            self.clock.mono_ns(),
+            probe.data_items(),
+            probe.op_finished_count(),
+            probe.last_rx_dispatched(),
+        )
     }
 
     /// 非同步 RPC：回傳接收端（之後以 `try_recv`／`recv_timeout` 取回）。
