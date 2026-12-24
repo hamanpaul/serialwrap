@@ -33,6 +33,7 @@ from realhw.harness import CaseResult
 from .. import guards
 from ..harness import Case, register
 from .f10_login_creds import (
+    _private_throwaway_start_failed_reason,
     _profile_candidates,
     _reclaim_and_ensure_ready,
     _render_profile_yaml,
@@ -267,16 +268,21 @@ def _run_with_handoff(ctx: Any, case_id: str, body) -> CaseResult:
 
     result: CaseResult | None = None
     try:
-        try:
-            ctx.note(f"{case_id}-workdir.txt", "throwaway 的 WAL 與 daemon.log 會有登入內容，不留在報告裡，用完即刪\n")
-            # 帳密可以用別名鍵、字面帳號或執行環境提供，依鍵名判斷會漏，所以一律不放報告目錄。
-            with tempfile.TemporaryDirectory(prefix="swreg-ta-work-") as private:  # 權限 0700
-                with _start_throwaway(ctx, board, ctx.case_dir / "byid", template, Path(private)) as ta:
+        ctx.note(f"{case_id}-workdir.txt", "throwaway 的 WAL 與 daemon.log 會有登入內容，不留在報告裡，用完即刪\n")
+        # 帳密可以用別名鍵、字面帳號或執行環境提供，依鍵名判斷會漏，所以一律不放報告目錄。
+        with tempfile.TemporaryDirectory(prefix="swreg-ta-work-") as private:  # 權限 0700
+            private_dir = Path(private)
+            try:
+                with _start_throwaway(ctx, board, ctx.case_dir / "byid", template, private_dir) as ta:
                     ta_com, skip = _bring_up_ready(ctx, ta, board)
                     result = skip if skip is not None else body(ctx, ta, ta_com, board)
-        except RuntimeError as exc:
-            result = CaseResult("SKIP", reason=f"throwaway daemon 未在時限內就緒：{exc}",
-                                category="environment", reason_code="throwaway_start_failed")
+            except RuntimeError as exc:
+                result = CaseResult(
+                    "SKIP",
+                    reason=_private_throwaway_start_failed_reason(exc, private_dir),
+                    category="environment",
+                    reason_code="throwaway_start_failed",
+                )
     finally:
         reclaim_fail = _reclaim_and_ensure_ready(ctx, com)
         if reclaim_fail is not None:

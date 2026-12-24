@@ -198,7 +198,7 @@ sudo -n systemctl restart serialwrap            # 最後手段（會重偵測所
 
 requires：rm-topo→docker；rm-live→docker＋two_boards＋remote_capability（缺項執行期 SKIP＝FailEnv）。容器前綴：rm-topo＝`sw-rt-*`、rm-live＝`rhwlive-*`，各自 teardown。
 
-**rm-topo 的 CLI 與 daemon 都是候選安裝包**：案例把候選掛進容器（`SERIALWRAP_CLI_BUNDLE_DIR=<候選>`、`SERIALWRAP_BUNDLE_DAEMON=1`；手動執行時自行設這兩個變數）。候選取設定檔鍵 `candidate_bundle`，沒設時取 `serialwrap_exe` 所屬的安裝。執行前核對候選的 daemon 是 Rust、執行檔與自己的 manifest 相符，不符 → FAIL `candidate_unusable`，不啟動容器；容器起來後、第一個拓樸斷言之前，再核對容器內執行中的 daemon 映像、版本、程式碼指紋與內容雜湊，不符 → FAIL，理由含「候選核對」。沒設 `SERIALWRAP_BUNDLE_DAEMON` 時，腳本照舊用映像內建的 daemon。
+**rm-topo 的 CLI 與 daemon 都是候選安裝包（C7／C10）**：案例把候選掛進容器（`SERIALWRAP_CLI_BUNDLE_DIR=<候選>`、`SERIALWRAP_BUNDLE_DAEMON=1`、`SERIALWRAP_EXPECTED_IMPLEMENTATION=<rust|python>`；手動執行時自行設這幾個變數）。候選取設定檔鍵 `candidate_bundle`，沒設時取 `serialwrap_exe` 所屬的安裝；預期實作取 `expected_implementation` 或環境 `SW_STAGE3_DAEMON_IMPLEMENTATION`（未宣告預設 `rust`，Stage 3 A 側宣告 `python`）。執行前核對候選的 daemon 符合宣告實作、執行檔（及 Python runtime）與自己的 manifest 相符，不符 → FAIL `candidate_unusable`，不啟動容器；容器起來後、第一個拓樸斷言之前，再以 `tools.stage3.daemon_identity.classify` 核對容器內執行中的 daemon 實際身分、版本與程式碼指紋，不符或判不出身分 → FAIL，理由含「候選核對」。沒設 `SERIALWRAP_BUNDLE_DAEMON` 時，腳本照舊用映像內建的 daemon。
 
 報表 `report.md` / `report.json` 會帶 `分類`（category/reason_code）欄：case 內斷言失敗預設 `test`，明確外因為 `environment`，組態錯為 `configuration`，未捕捉例外留空分類對應 Inconclusive。
 
@@ -349,6 +349,7 @@ Stage 3 的 L3 adapter（`tools/stage3/suites/l3_realhw.py`）以 `python3 -m re
 | `SW_STAGE3_RUN_CONTEXT` | 凍結 run-context 檔路徑。設了就在選案前以 `tools.stage3.candidate_context` 驗證七欄位，通過時 `meta.stage3_context` 記 `{"sha256","context"}`；不可讀或格式不符 → rc 2，不執行案例、不寫報告（訊息只含例外型別名） |
 | 設定檔鍵 `endpoint` | 本側 daemon 的 explicit endpoint（adapter 寫入 `m.endpoint`，並覆寫 `serialwrap_exe` 為本側 CLI）。有值時不呼叫 `sudo`／`systemctl`，minicom 也只連這個 socket； realhw 本側 CLI 的每一筆呼叫都帶 `--endpoint`，且 3 個重啟案改用 `EndpointDaemon`（見 P1 重啟恢復一節的說明） |
 | `SERIALWRAP_CLI_BUNDLE_DIR` | adapter 設為本側 CLI 所在的版本根（`<dir>/bin/serialwrap`），讓 rm-topo 系列的容器掛載本側 bundle 的 CLI（擁有者 12-19 裁決 D8 (b)）。由 realhw 執行 rm-topo 時，案例會以同一個候選安裝包覆寫這個值，並連同 daemon 一起換掉（見 remote 族一節）。rm-live 的容器端仍使用容器內建的 `serialwrap`，屬已知缺口（SPEC-GAP） |
+| `SW_STAGE3_DAEMON_IMPLEMENTATION` | adapter 依本側 manifest 的 `components.daemon.implementation` 設定（A 側為 `python`、B 側為 `rust`），讓 rm-topo 五支依宣告實作核對候選與容器內 daemon（裁決 C10） |
 
 報告 `meta` 新增或改變的欄位：
 

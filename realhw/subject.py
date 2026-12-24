@@ -26,7 +26,7 @@ class CandidateError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class Candidate:
-    """候選安裝包宣告的 daemon。``sha256`` 是實際執行檔（Rust 為 launcher）的雜湊。"""
+    """候選安裝包宣告的 daemon。``sha256`` 為映像雜湊（Rust 為 launcher、Python 為 runtime），另保留 launcher 與 runtime 欄位。"""
 
     root: Path
     implementation: str | None
@@ -34,6 +34,10 @@ class Candidate:
     code_fingerprint: str | None
     sha256: str | None
     launcher: Path | None
+    launcher_sha256: str | None = None
+    runtime: Path | None = None
+    runtime_sha256: str | None = None
+    entry: tuple[str, ...] = ()
 
 
 def _text(value: Any) -> str | None:
@@ -56,15 +60,32 @@ def load_candidate(root: Path) -> Candidate:
         daemon = (_manifest(root) or {})["components"]["daemon"]
         implementation = _text(daemon.get("implementation"))
         launcher = daemon.get("launcher") or {}
-        image = launcher if implementation == "rust" else daemon.get("runtime") or launcher
-        sha256, relative = _text(image.get("sha256")), _text(launcher.get("path"))
+        runtime = daemon.get("runtime") if isinstance(daemon.get("runtime"), Mapping) else None
+        launcher_rel = _text(launcher.get("path"))
+        launcher_sha = _text(launcher.get("sha256"))
+        runtime_rel = _text(runtime.get("path")) if runtime else None
+        runtime_sha = _text(runtime.get("sha256")) if runtime else None
+        sha256 = launcher_sha if implementation == "rust" else (runtime_sha or launcher_sha)
         fingerprint = _text(daemon.get("code_fingerprint"))
         version = _text(daemon.get("version"))
+        raw_entry = daemon.get("entry")
+        entry = tuple(item for item in raw_entry if isinstance(item, str) and item) if isinstance(raw_entry, list) else ()
     except (KeyError, TypeError, AttributeError):
         raise CandidateError(f"候選安裝包的 {_MANIFEST} 讀不到或格式不符") from None
     if fingerprint is None and implementation == "rust" and sha256:
         fingerprint = sha256[:12]
-    return Candidate(root, implementation, version, fingerprint, sha256, root / relative if relative else None)
+    return Candidate(
+        root,
+        implementation,
+        version,
+        fingerprint,
+        sha256,
+        root / launcher_rel if launcher_rel else None,
+        launcher_sha,
+        root / runtime_rel if runtime_rel else None,
+        runtime_sha,
+        entry,
+    )
 
 
 def candidate_root(cfg: Mapping[str, Any]) -> Path | None:

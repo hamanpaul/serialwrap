@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -149,17 +150,36 @@ def _parse_env_file(path: Path) -> dict[str, str]:
     return env
 
 
-def _resolve_prod_bcm_credentials(template: dict[str, Any], base_dir: Path) -> tuple[str, str] | None:
-    """依 prod bcm template 宣告的 ``env_file``／``user_env``／``pass_env`` 取得目前有效帳密
-    （優先序同 ``sw_core/auth.py``：env_file 內的 key → ``os.environ`` fallback）。
+def _credential_env_names(template: dict[str, Any]) -> tuple[str, str, str]:
+    """依 ``sw_core/config.py`` 規則解析帳號環境變數名、密碼環境變數名與字面帳號（含別名鍵）。"""
+    user_env = str(
+        template.get("user_env") or template.get("username_env") or template.get("login_env") or ""
+    ).strip()
+    pass_env = str(
+        template.get("pass_env") or template.get("password_env") or template.get("pw_env") or ""
+    ).strip()
+    literal_username = str(template.get("username") or "").strip()
+    return user_env, pass_env, literal_username
 
-    回傳值僅供呼叫端寫入 sandbox env_file；呼叫端**絕不得**把回傳值本身落 evidence／note
+
+def _private_throwaway_start_failed_reason(exc: RuntimeError, private_dir: Path) -> str:
+    """5b177e9-4：私有 workdir 用完即刪，不把已刪除的 daemon.log 路徑寫進理由。"""
+    msg = str(exc)
+    if str(private_dir) in msg or "daemon.log" in msg:
+        return "throwaway daemon 未在時限內就緒（daemon.log 與 WAL 因含登入內容未保留）"
+    return f"throwaway daemon 未在時限內就緒（daemon.log 與 WAL 因含登入內容未保留）：{msg}"
+
+
+def _resolve_prod_bcm_credentials(template: dict[str, Any], base_dir: Path) -> tuple[str, str] | None:
+    """依 prod bcm template 宣告的 ``env_file``／帳密環境變數（含別名鍵）與字面 ``username`` 取得目前有效帳密
+    （優先序同 ``sw_core/auth.py``：env_file 內的 key → ``os.environ`` fallback → 字面 ``username``）。
+
+    回傳值僅供呼叫端寫入私有 sandbox env_file；呼叫端**絕不得**把回傳值本身落 evidence／note
     （只能記「已取得，長度 N」）。取不到（env_file 缺失/不可讀/缺 key 且 os.environ 亦缺）
     → None（case 轉 SKIP，``creds_source_unavailable``）。
     """
-    user_env = str(template.get("user_env") or "").strip()
-    pass_env = str(template.get("pass_env") or "").strip()
-    if not user_env or not pass_env:
+    user_env, pass_env, literal_username = _credential_env_names(template)
+    if not pass_env or not (user_env or literal_username):
         return None
     local_env: dict[str, str] = {}
     env_file = template.get("env_file")
@@ -172,7 +192,9 @@ def _resolve_prod_bcm_credentials(template: dict[str, Any], base_dir: Path) -> t
                 local_env = _parse_env_file(env_path)
             except OSError:
                 local_env = {}
-    username = local_env.get(user_env) or os.environ.get(user_env)
+    username = (local_env.get(user_env) or os.environ.get(user_env)) if user_env else None
+    if not username and literal_username:
+        username = literal_username
     password = local_env.get(pass_env) or os.environ.get(pass_env)
     if not username or not password:
         return None
@@ -461,8 +483,7 @@ def f10_creds_fixed_then_ready(ctx: Any) -> CaseResult:
             "SKIP", reason="prod bcm template 宣告的帳密來源（env_file／os.environ）目前取不到有效帳密",
             category="environment", reason_code="creds_source_unavailable")
     username, password = creds
-    user_env = str(bcm_template.get("user_env") or "").strip()
-    pass_env = str(bcm_template.get("pass_env") or "").strip()
+    user_env, pass_env, _literal_username = _credential_env_names(bcm_template)
 
     by_id_dir = ctx.case_dir / "byid"
     try:
@@ -477,70 +498,77 @@ def f10_creds_fixed_then_ready(ctx: Any) -> CaseResult:
         return CaseResult("FAIL", reason=f"prod device release 失敗（selector={com}）：{release!r}",
                           category="environment", reason_code="release_failed")
 
-    # 真帳密檔的寫入必須落在 try/finally 保護內（finally 必刪）——任何早退路徑都不得殘留。
-    creds_path = ctx.case_dir / "creds.env"
-    workdir = ctx.case_dir / "ta"
-
+    # C3：真帳密檔、throwaway WAL 與 daemon.log 一律放在報告目錄外的私有 0700 暫存目錄，用完即刪。
     result: CaseResult | None = None
     try:
-        creds_path.parent.mkdir(parents=True, exist_ok=True)
-        creds_path.write_text(f"{user_env}={username}\n{pass_env}={password}\n", encoding="utf-8")
+        ctx.note(
+            "f10-creds-fixed-workdir.txt",
+            "throwaway 的 creds.env、WAL 與 daemon.log 會有登入內容，不留在報告裡，用完即刪\n",
+        )
         # 脫敏：evidence／note 只記已取得＋長度，絕不記實際帳密值。
+        user_label = user_env or "username"
         ctx.note(
             "creds-source.txt",
-            f"已取得帳密（脫敏，僅記長度）：{user_env} 長度={len(username)}；{pass_env} 長度={len(password)}；"
-            "來源＝prod bcm template 宣告的 env_file 或 os.environ fallback。",
+            f"已取得帳密（脫敏，僅記長度）：{user_label} 長度={len(username)}；{pass_env} 長度={len(password)}；"
+            "來源＝prod bcm template 宣告的 env_file、os.environ fallback 或字面 username。",
         )
-        profile_yaml = _render_profile_yaml(bcm_template, profile_name="bcm-fixedcreds", env_file=str(creds_path))
-        try:
-            with guards.ThrowawayDaemon(
-                exe=str(ctx.cfg["serialwrap_exe"]), workdir=workdir,
-                by_id_dir=by_id_dir, profile_yaml=profile_yaml,
-            ) as ta:
-                listing0 = _wait_dynamic_sessions(ta, timeout_s=20.0)
-                ctx.note("ta-session-list-initial.json", str(listing0))
-                if not (listing0.get("sessions") or []):
-                    result = CaseResult(
-                        "FAIL",
-                        reason=f"throwaway 動態偵測未見任何 session（sandbox by-id 僅放 {by_id_name}）",
-                        category="environment", reason_code="no_dynamic_session",
-                        evidence={"listing_initial": "ta-session-list-initial.json"},
-                    )
-                else:
-                    ta_com = _ta_com(listing0, str(board.get("serial") or ""))  # serial 比對選取（round 3/4 教訓）
-                    attach = ta.run("session", "attach", "--selector", ta_com, timeout=60)
-                    attach_note = ctx.note("ta-attach.json", str(attach))
-
-                    sess = _wait_state(ta, ta_com, "READY", timeout_s=60.0)
-                    sess_note = ctx.note("ta-session-after-wait.json", str(sess))
-                    if sess.get("state") != "READY":
-                        wal_text = ta.wal_text()
-                        wal_note = ctx.note("ta-wal-tail.txt", wal_text[-4000:] if wal_text else "(空)")
+        with tempfile.TemporaryDirectory(prefix="swreg-ta-work-") as private:  # 權限 0700
+            private_dir = Path(private)
+            creds_path = private_dir / "creds.env"
+            lines = []
+            if user_env:
+                lines.append(f"{user_env}={username}\n")
+            lines.append(f"{pass_env}={password}\n")
+            creds_path.write_text("".join(lines), encoding="utf-8")
+            try:
+                creds_path.chmod(0o600)
+            except OSError:
+                pass
+            profile_yaml = _render_profile_yaml(bcm_template, profile_name="bcm-fixedcreds", env_file=str(creds_path))
+            try:
+                with guards.ThrowawayDaemon(
+                    exe=str(ctx.cfg["serialwrap_exe"]), workdir=private_dir,
+                    by_id_dir=by_id_dir, profile_yaml=profile_yaml,
+                ) as ta:
+                    listing0 = _wait_dynamic_sessions(ta, timeout_s=20.0)
+                    ctx.note("ta-session-list-initial.json", str(listing0))
+                    if not (listing0.get("sessions") or []):
                         result = CaseResult(
                             "FAIL",
-                            reason=f"補上有效帳密後 60s 內未見 READY（實得 state={sess.get('state')!r}, "
-                                   f"last_error={sess.get('last_error')!r}，#140 回歸：登入路徑未恢復）",
-                            category="test", reason_code="creds_fixed_still_not_ready",
-                            evidence={"attach": attach_note, "session_after_wait": sess_note, "wal_tail": wal_note},
+                            reason=f"throwaway 動態偵測未見任何 session（sandbox by-id 僅放 {by_id_name}）",
+                            category="environment", reason_code="no_dynamic_session",
+                            evidence={"listing_initial": "ta-session-list-initial.json"},
                         )
                     else:
-                        result = CaseResult(
-                            "PASS",
-                            reason="補上有效帳密後 bcm 登入路徑恢復、session 回 READY",
-                            evidence={"attach": attach_note, "session_after_wait": sess_note},
-                        )
-        except RuntimeError as exc:
-            log_path = workdir / "daemon.log"
-            log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else "(無 daemon.log)"
-            ctx.note("throwaway-start-failed.txt", f"{exc}\n\n--- daemon.log ---\n{log_text}")
-            result = CaseResult("SKIP", reason=f"throwaway daemon 未在時限內就緒：{exc}",
-                                category="environment", reason_code="throwaway_start_failed")
+                        ta_com = _ta_com(listing0, str(board.get("serial") or ""))  # serial 比對選取（round 3/4 教訓）
+                        attach = ta.run("session", "attach", "--selector", ta_com, timeout=60)
+                        attach_note = ctx.note("ta-attach.json", str(attach))
+
+                        sess = _wait_state(ta, ta_com, "READY", timeout_s=60.0)
+                        sess_note = ctx.note("ta-session-after-wait.json", str(sess))
+                        if sess.get("state") != "READY":
+                            result = CaseResult(
+                                "FAIL",
+                                reason=f"補上有效帳密後 60s 內未見 READY（實得 state={sess.get('state')!r}, "
+                                       f"last_error={sess.get('last_error')!r}，#140 回歸：登入路徑未恢復；"
+                                       "throwaway WAL 因含登入內容未保留）",
+                                category="test", reason_code="creds_fixed_still_not_ready",
+                                evidence={"attach": attach_note, "session_after_wait": sess_note},
+                            )
+                        else:
+                            result = CaseResult(
+                                "PASS",
+                                reason="補上有效帳密後 bcm 登入路徑恢復、session 回 READY",
+                                evidence={"attach": attach_note, "session_after_wait": sess_note},
+                            )
+            except RuntimeError as exc:
+                result = CaseResult(
+                    "SKIP",
+                    reason=_private_throwaway_start_failed_reason(exc, private_dir),
+                    category="environment",
+                    reason_code="throwaway_start_failed",
+                )
     finally:
-        # 真帳密檔絕不可留在 evidence 目錄（case_dir 會隨報告留存）——收尾必刪。
-        try:
-            creds_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         reclaim_fail = _reclaim_and_ensure_ready(ctx, com)
         if reclaim_fail is not None:
             result = reclaim_fail
