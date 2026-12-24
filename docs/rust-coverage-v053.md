@@ -1,0 +1,82 @@
+# Rust 產品碼行覆蓋率（0.5.3 A4）
+
+本頁說明 `scripts/rust/coverage_v053/`（Python 標準庫，需 3.11+）怎麼量、怎麼判定、怎麼登記豁免，以及 `.github/workflows/coverage.yml` 怎麼把它接進 CI。規則出自 0.5.3 裁決「覆蓋率量測（A4）」K1～K7。
+
+## 規則與工具對照
+
+| 規則 | 工具怎麼做 |
+|---|---|
+| K1 分母 | 五個 crate（`sw-proto`、`sw-pal`、`sw-cli`、`sw-daemon`、`sw-core`）`src/` 內 LLVM coverage map 有記錄的行，Linux 與 Windows 取聯集。扣除測試碼**只看程式結構**：詞法掃描（略過註解、字串、字元、raw string）後，對每個屬性的 `cfg` 述詞做三值求值——在「`test`＝假、`feature = "test-fakes"`＝假」下，不論 `unix`／`windows` 都不成立者，才是測試碼（`#[cfg(test)]`、`#[cfg(feature = "test-fakes")]`、`any(test, feature = "test-fakes")`、`all(unix, feature = "test-fakes")`、`#[test]`…）。`any(windows, test)`、`not(test)`、`not(feature = "test-fakes")` 仍是產品碼。屬性附掛的節點（項目、`let`、區塊／`if`／`match` 陳述式、match 分支、欄位）以括號平衡決定範圍（區塊陳述式緊接的 `;` 一併扣除；陳述式與 match 分支本體位置的 `if`／`match`／迴圈／裸區塊／大括號巨集，本體的 `}` 之後只接 `else`、`.`、`?`、`;`、`,`，後面的 `*`、`-`、`&`、`|` 屬下一段產品碼；條件式裡的 `unsafe {…}` 不算本體；大寫識別字後的 `<` 只有在配對的 `>` 後面是型別語境時才當泛型，否則當比較）；無法判定時掃描回報錯誤，結果判「證據不足」，不猜。整檔扣除走模組樹：從 lib／bin 根沿 `mod x;` 往下走，被扣除的宣告引入的檔案（含 `fakes/`、`conformance/`、`test_support/`）整檔扣除；`Cargo.toml` 的 `[[bin]]` 有 `required-features = ["test-fakes"]` 者整棵扣除。名為 `fakes` 但沒有 cfg 掛鉤的模組是產品碼。扣除以行為單位，但只扣「整行的 token 都落在扣除區段內」的行：掛鉤後面（或前面）同一行還有產品敘述時整行保留在分母。 |
+| K2 合併 | 每個平台輸出目錄含 `lcov.info` 與 `meta.json`（commit、工作樹是否乾淨、`run_ok`、失敗的 binary、自檢結果、每個原始檔的 sha256、量測時的 coverage map 清單＝檔案 → DA 行數）。下列任一成立即「證據不足」（退出碼 3），不印單一平台數字當總數：缺平台；兩平台 commit 不同；工作樹不乾淨；`run_ok` 為假；自檢未通過或未執行；lcov 損壞（認不得的列、行號或次數不合法的 DA、記錄外的 DA、不成對的 `SF`／`end_of_record`、檔案在記錄中途結束——整份拒收，不丟掉壞列後照算）；lcov 與 coverage map 清單不符；lcov 引用的檔案與目前原始碼的 sha256 對不上或行號超出檔案行數；某平台沒有任何產品碼行；**某平台會編譯**、且含產品碼函式的檔案沒有出現在該平台的 lcov（缺另一平台時照樣檢查）。「會不會編譯」沿模組樹把 `unix`／`windows`／`target_os`／`target_family` 代入平台值求值，只有確定不編譯才免除。 |
+| K3 豁免 | `scripts/rust/coverage_v053/data/exemptions.json`，逐行登記（見下節）。行內容改變即失效；已被執行到的豁免是「過期豁免」；萬用字元、整檔、整函式、未知分類、空說明、重複登記一律拒收；任何問題都使判定失敗。 |
+| K4 門檻 | 100% ＝ 未覆蓋行 − 有效豁免 ＝ 0、豁免 ≤ 分母的 0.25%（`豁免 × 400 ≤ 分母`）。在達到之前，CI 用 `gate`：逐 crate「淨未覆蓋數不得比 `data/thresholds.json` 登記的多」，且該檔相對 base 分支只能往下調。 |
+| K5 輸出 | `judge`／`gate` 永遠列出：未扣豁免的百分比、扣除後的百分比、各平台各自的數字、豁免數；未達 100% 時不印「達標」，退出碼非 0（`gate` 例外：棘輪通過為 0，仍印「未滿 100%」）。 |
+| K6 執行 | 插樁後任何測試 binary 非 0 結束即量測失敗，不重跑、不放寬；仍跑完其餘 binary 以一次露出全部失敗。子行程計數：`LLVM_PROFILE_FILE` 由環境繼承、`%m` 合併、連續模式 `%c`（Linux 與 Windows，編譯加 `-C llvm-args=-runtime-counter-relocation`），被 abort／SIGKILL 的行程與 fork 後 exec 前的程式碼計數也留在檔案內，`selfcheck` 以真的 abort 的子行程驗證；任何平台自檢失敗都讓 `run_ok` 為假、退出碼非 0（Linux 立即停止；Windows 仍跑完建置與測試，讓 CI 看得到工具鏈狀況）。合併用 `llvm-profdata merge --failure-mode=any`，空檔與未歸位的 `default_*.profraw` 都回報。 |
+| K7 CI | `coverage-linux`、`coverage-windows`、`coverage-merge`（見下）。 |
+
+### 計數檔遺失時結果偏高還是偏低
+
+偏低（行被判未覆蓋）。這個方向對門檻是「失敗安全」，但數字不真實，所以做了偵測：連續模式讓被殺的行程不再遺失計數；合併失敗即量測失敗；空檔、`default_*.profraw`（子行程環境被清空時落在 cwd）都列進 `meta.json` 的 `problems`；`selfcheck` 在每次 `run` 開頭驗證計數保留，不通過即量測失敗。仍可能遺失、且沒有逐子行程偵測的情形：子行程在 `LLVM_PROFILE_FILE` 初始化之前就被殺；子行程環境被清空且 cwd 在 `crates/` 與專屬暫存目錄之外（例如寫死 `/tmp`）。
+
+## 本機怎麼跑（Linux）
+
+```bash
+export TMPDIR="$(mktemp -d /tmp/sw.XXXXXX)" CARGO_TARGET_DIR="$HOME/.cache/serialwrap-cargo/cov" CARGO_INCREMENTAL=0
+# handoff_stop 兩項測試需要與 CI 相同的前置（no-fakes CLI、handoff bundle）；沒有它們會紅燈＝量測失敗
+source scripts/rust/gate_prereqs.sh --ci
+# 工作樹必須乾淨（量測結果綁 commit；不乾淨的結果會被 judge 拒收）
+python3 -m scripts.rust.coverage_v053 run --out /path/to/linux-out        # 建置＋執行＋合併＋匯出，單一命令
+python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-dir /path/to/report
+```
+
+- 輸出目錄必須不存在或為空：`lcov.info`、`meta.json`、`run.tsv`（每個 binary 的結果）、`logs/`、`profraw/`、`merged.profdata`。
+- `--skip-selfcheck` 只供開發時迭代：結果的 `run_ok` 為假，`judge`／`gate` 拒收。
+- `run` 每次建立一個專屬暫存目錄作為測試行程的 `TMPDIR`／`TEMP`／`TMP`，結束即刪除；收尾只掃它與 `crates/` 找落單的 `default_*.profraw`，不掃整個系統暫存目錄。
+- `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（呼叫一律記錄；除 `systemctl … show` 回應「單元未啟動」〔`MainPID=0`、`ActiveEnterTimestamp=` 為空，供 `handoff_stop` 前後比對〕外一律失敗），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
+- 一次只執行一個測試 binary。耗資源的建置與測試請自行包在工作站的資源佇列命令之下，例如 `heavy-slot <名稱> nice -n 10 python3 -m scripts.rust.coverage_v053 run …`。
+- 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（缺 Windows 時 `judge` 回「證據不足」，數字標註為僅供參考）。
+- 一般輪的 `RUST_TEST_THREADS` 預設 4（`--threads` 可改）。**目前插樁後有 3 項以假時鐘推進、仍依賴實時處理速度的測試會紅**：`sw-daemon` 的 `dispatch::wp56_rpc_async_reboot_evidence_wait`，`sw-core` 的 `command_exec::wp56_spontaneous_reboot_has_no_evidence_wait` 與 `command_exec::wp73_reboot_clears_rx_for_console_unlock_avoids_stale_prompt_evidence`。預設 4 執行緒的兩次完整量測紅的都是這 3 項，其中 `wp56_spontaneous…` 只跑前綴篩選也會紅；`i363_quiet_starvation` 在較高並行度下另有偶發紅燈。紅燈一律視為量測失敗、不重跑掩蓋，因此這些測試修好之前 `coverage-linux` 會紅、`coverage-merge` 會退出 3（證據不足）。
+- Python 端的 `--ignored-prefix`（預設 Linux 為 `cap_posix_pty__`）會對每個測試 binary 再以 `--ignored <前綴>` 單執行緒跑一輪。
+- 黑箱（`tests/contract_blackbox`）目前不在預設範圍：手工量測顯示它對聯集只多約 0.17%。要納入時，讓 pytest 的環境帶 `LLVM_PROFILE_FILE`（`run` 的計數池樣式）並用插樁過的 `serialwrap`／`serialwrapd`，其子行程計數即會寫進同一個池。
+
+## 輸出怎麼讀（供補測試的人）
+
+`judge`／`gate` 加 `--report-dir DIR` 會寫出：
+
+- `report.json`：每 crate、每檔案的分母／覆蓋／未覆蓋／豁免；`uncovered_blocks`（檔案、起訖行、所在函式、第一行內容）；證據問題、豁免問題；`blind_functions`（函式本體沒有任何 lcov 行，疑似從未實例化的泛型）；`not_test_fakes_sites`（見「已知限制」）。
+- `lines.tsv`：每個 lcov 行一列：`檔案　行　狀態　各平台計數　所在函式　說明`。狀態是 `covered`／`uncovered`／`exempt`／`excluded`；`excluded` 的說明寫扣除理由（例如 `cfg(test) 於 crates/…/lib.rs:123`）。
+- `report.md`：各 crate 表、未覆蓋最多的檔案、未覆蓋區塊清單。
+
+## 登記豁免
+
+只有三種分類，且只能逐行：`closing_brace`（插樁在單獨的 `}` 上留下的假缺口）、`unreachable_defensive`（`unreachable!`、鎖中毒等防禦性、實際不可達的行）、`post_fork`（`fork` 之後、`exec` 之前，計數器寫不出的行；連續模式實測仍可量到時不要登記）。錯誤處理、時序窗口、死碼不得豁免（死碼要刪除）。
+
+```bash
+python3 -m scripts.rust.coverage_v053 suggest --category closing_brace --reason "插樁在 } 上的假缺口" crates/sw-core/src/x.rs:123
+```
+
+印出的條目貼進 `scripts/rust/coverage_v053/data/exemptions.json` 的 `exemptions` 陣列：
+
+```json
+{"file": "crates/sw-core/src/x.rs", "function": "Type::method", "line_sha256": "<行內容去掉頭尾空白的 sha256>", "occurrence": 2, "category": "closing_brace", "reason": "…"}
+```
+
+`occurrence` 是「同一函式內相同內容的行」的第幾次出現（單獨的 `}` 在一個函式內會出現很多次）。行內容或所在函式改變、或該行已被測到時，條目失效／過期，判定失敗，要從登記檔移除或重登。豁免合計不得超過分母的 0.25%。
+
+## 門檻（棘輪）
+
+`data/thresholds.json` 的 `baseline` 以「基準」為鍵：`union`（兩平台都量到）、`linux`（只在 `--allow-missing windows` 時使用）。每個基準逐 crate 登記「淨未覆蓋行數」（未覆蓋 − 有效豁免）。補了測試之後把數字往下調；調高會被 `gate --base-thresholds`（CI 取 base 分支同一檔）擋下，Windows 首次量到時新增 `union` 鍵屬首次登記，不算調高。
+
+## CI（`.github/workflows/coverage.yml`）
+
+- `coverage-linux`：`gate_prereqs.sh --ci` 之後 `run --platform linux`，上傳 `coverage-data-linux`。
+- `coverage-windows`：`x86_64-pc-windows-msvc`（`x86_64-pc-windows-gnu` 的 1.96.1 沒有 profiler runtime），`run --platform windows`，上傳 `coverage-data-windows`。這個 job 尚未被 CI 實跑驗證；在它第一次成功之前不得列為必要檢查，失敗不擋 PR。
+- `coverage-merge`：`gate --allow-missing windows`。缺 Windows 時印出「Windows 未量」與「總數證據不足」，只以 Linux 基準做暫時門檻。Windows 輸入**自己表明量測沒成功**時同樣降為「未量」並印出原因、不併入任何數字；只有兩種算自己表明：輸入目錄存在但沒有 `meta.json`（量測沒有跑完），或欄位完好的 manifest 寫著 `run_ok` 為假。其餘一律是證據不足：宣稱成功卻缺 `lcov.info`、自檢未通過、`failed_binaries` 非空、沒有可用的計數檔或有空檔、lcov 有壞列、`problems` 記有「計數檔未歸位」以外的任何訊息；欄位型別損壞或 manifest 非 UTF-8；`--input` 不是目錄；同一平台提供兩份以上（含失敗的那份）；沒有 `meta.json` 的目錄多於允許缺席的平台；commit 不同、lcov 損壞或對不上原始碼。`judge` 不做任何降級。
+- Windows job 第一次成功時，合併判定會因 `thresholds.json` 沒有 `union` 基準而退出 3：要在同一個 PR 依 CI 的量測資料登記 `union`，並移除 `--allow-missing windows`。
+
+## 已知限制
+
+- **`cfg(not(feature = "test-fakes"))` 產品碼**：`--all-features` 量測不會編譯這些行，所以不在 coverage map 內。工具以結構掃描列出（`not_test_fakes_sites`）並使 100% 判定不成立，不讓它們無聲消失；要量到它們需要另一輪不帶 `test-fakes` 的建置。
+- **盲區函式**：從未實例化的泛型函式沒有 coverage map，行覆蓋率看不出來；工具列為 `blind_functions` 並使 100% 判定不成立。
+- **逐平台缺檔檢查的精度是「檔案」**：同一檔案內少了某些函式不會被這項檢查抓到（兩平台都量到時由 `blind_functions` 補）。無法判定平台的述詞（例如 `target_arch`、`debug_assertions`）與 inline `mod` 區塊內的 `#![cfg(...)]` 一律當作會編譯，可能造成假的「證據不足」，不會造成假的通過。
+- Windows 路徑（msvc 插樁、計數檔、`taskkill` 逾時處理）只有結構性測試，未在本機實跑；以 CI 的第一次結果為準。
