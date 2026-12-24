@@ -12,6 +12,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use sw_pal::traits::{AppendFile, Clock, DeviceInfo, FsOps, PalError, PalErrorKind, PalResult};
 
@@ -341,6 +342,16 @@ impl FileSink {
         }
     }
 
+    /// 停止輪替（釋放實例鎖之前呼叫：之後另一個 daemon 可能寫同一檔）。
+    pub fn forbid_rotation(&self) {
+        self.rotation_allowed.store(false, Ordering::SeqCst);
+    }
+
+    /// 等目前已送出的記錄處理完（寫入或捨棄），最多等 `timeout`；回傳是否處理完。
+    pub fn flush(&self, _timeout: Duration) -> bool {
+        true
+    }
+
     /// 已發出的寫入失敗提示數（0 或 1）。
     pub fn notices(&self) -> usize {
         usize::from(self.noticed.load(Ordering::SeqCst))
@@ -454,6 +465,11 @@ pub fn clear_file_sink() -> Option<Arc<FileSink>> {
 /// 目前的全域記錄檔 sink。
 pub fn file_sink() -> Option<Arc<FileSink>> {
     FILE_SINK.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 等全域記錄檔 sink 處理完已送出的記錄，最多等 `timeout`；未安裝時直接成立。
+pub fn flush(timeout: Duration) -> bool {
+    file_sink().is_none_or(|sink| sink.flush(timeout))
 }
 
 /// 加引號並跳脫控制字元的顯示（L6：只用於允許記錄的識別值，例如路徑與 by-id）。

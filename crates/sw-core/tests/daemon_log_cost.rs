@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use support::{ManagerRig, SHELL_PROFILE};
-use sw_core::daemon_log::{self, counters, set_level, Level};
+use sw_core::daemon_log::{self, counters, set_level, Level, SessionLogView};
 use sw_core::dlog;
 
 /// 只計本執行緒的配置次數（其他執行緒的背景配置不干擾判定）。
@@ -94,6 +94,41 @@ fn l7_enabled_level_formats_once_per_record() {
         "參數只格式化一次（file 與 stderr 共用）"
     );
     assert_eq!(counters::formats() - formats0, 1);
+}
+
+#[test]
+fn l7_info_level_reprobe_change_does_not_format_or_allocate() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let before = SessionLogView {
+        state: "ATTACHED",
+        quiet: false,
+        boot_evidence: false,
+        reconfirm: false,
+        bootloader: false,
+        reprobe_at: None,
+        reprobe_attempts: 0,
+    };
+    let after = SessionLogView {
+        reprobe_at: Some(3_000_000_000),
+        reprobe_attempts: 1,
+        ..before
+    };
+    let log = |a: &SessionLogView, b: &SessionLogView| {
+        daemon_log::log_session_changes("COM2", "p:COM2", a, b, "OpFinished", None, 0);
+    };
+    set_level(Level::Info);
+    let formats0 = counters::formats();
+    let a0 = allocs();
+    log(&before, &after);
+    let a1 = allocs();
+    let formats1 = counters::formats();
+    set_level(Level::Debug);
+    log(&before, &after);
+    let formats2 = counters::formats();
+    set_level(Level::Warning);
+    assert_eq!(formats1 - formats0, 0, "DEBUG 停用時不得格式化重探記錄");
+    assert_eq!(a1 - a0, 0, "DEBUG 停用時不得為重探記錄配置記憶體");
+    assert_eq!(formats2 - formats1, 1, "DEBUG 啟用時照常記錄");
 }
 
 #[test]

@@ -10,13 +10,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use support::*;
-use sw_core::daemon_log::counters;
+use sw_core::daemon_log::{self, counters, FileSink, Level};
 use sw_daemon::framing::{serve_connection, ConnStop, RpcHandler};
 use sw_pal::fakes::mem_stream::MemStream;
+use sw_pal::traits::{AppendFile, FsOps, FsRead, PalResult};
 use sw_proto::pyjson::{PyDict, PyValue};
 
 fn log_path(env: &IsolatedEnv) -> PathBuf {
@@ -304,6 +306,95 @@ fn l3_unwritable_state_dir_notice_precedes_traceback() {
     assert_eq!(fs::read_dir(&env.state_dir).unwrap().count(), 0);
 }
 
+/// 指定非原生後端時的名稱（POSIX 原生為 termios，Windows 原生為 pyserial）。
+fn non_native_serial_backend() -> &'static str {
+    match sw_pal::native().caps.native_backend {
+        sw_pal::BackendKind::Posix => "pyserial",
+        sw_pal::BackendKind::Win => "posix",
+    }
+}
+
+#[test]
+fn l3_warning_before_sink_installed_is_kept_in_file() {
+    let env = isolated_env();
+    let raw = non_native_serial_backend();
+    let mut vars = env.vars.clone();
+    vars.insert("SERIALWRAP_SERIAL_BACKEND".to_string(), raw.to_string());
+    let mut d = DaemonProc::spawn_with(&env, &vars, &[]);
+    wait_socket(&env.socket, SHORT);
+    stop_and_wait(&env, &mut d);
+    // L1：stderr 的內容與順序不變。
+    assert_eq!(
+        d.stderr(),
+        format!(
+            "serialwrapd: SERIALWRAP_SERIAL_BACKEND={raw} 在 Rust build 無對應後端，改用原生後端\nserialwrapd: no profiles loaded\n"
+        )
+    );
+    // on-demand 的 stderr 為 null：記錄檔安裝前的警告須補寫，且不帶環境變數值（L6）。
+    assert_eq!(
+        log_records(&env),
+        [
+            (
+                "WARNING".to_string(),
+                "serialwrapd: SERIALWRAP_SERIAL_BACKEND 指定的後端在 Rust build 無對應後端，改用原生後端".to_string()
+            ),
+            (
+                "WARNING".to_string(),
+                "serialwrapd: no profiles loaded".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn l3_runtime_dir_failure_is_kept_in_file_without_env_value() {
+    let env = isolated_env();
+    // WAL 目錄的上層是一般檔案：`ensure_runtime_dirs` 於 STATE_DIR 之後失敗。
+    let blocker = env.root.join("DirMark-6604");
+    fs::write(&blocker, b"x").unwrap();
+    let mut vars = env.vars.clone();
+    vars.insert(
+        "SERIALWRAP_WAL_DIR".to_string(),
+        blocker.join("wal").display().to_string(),
+    );
+    let out = run_to_exit(&env, &vars, &[]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert_eq!(out.stderr.lines().count(), 1, "{}", out.stderr);
+    let recs = log_records(&env);
+    assert_eq!(recs.len(), 1, "{recs:?}");
+    assert_eq!(recs[0].0, "ERROR");
+    assert!(
+        recs[0]
+            .1
+            .starts_with("serialwrapd: 執行期目錄建立失敗（WAL_DIR）："),
+        "{recs:?}"
+    );
+    assert!(recs[0].1.ends_with(out.stderr.trim_end()), "{recs:?}");
+    assert!(!log_text(&env).contains("DirMark"), "{recs:?}");
+}
+
+/// SC-19：allowlist 判定被拒須零副作用；即使預設 STATE_DIR 已存在，也不得在其中留下記錄檔。
+#[test]
+fn l3_allowlist_rejection_leaves_existing_state_dir_untouched() {
+    let env = isolated_env();
+    let default_state = PathBuf::from(&env.vars["XDG_STATE_HOME"]).join("serialwrap");
+    fs::create_dir_all(&default_state).unwrap();
+    let mut vars = env.vars.clone();
+    vars.insert("SERIALWRAP_STATE_DIR".to_string(), String::new());
+    vars.insert(
+        "SERIALWRAP_TEST_DEVICE_ALLOWLIST".to_string(),
+        "/x/by-id/a".to_string(),
+    );
+    let out = run_to_exit(&env, &vars, &[]);
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("TEST_DEVICE_ALLOWLIST_REJECTED"),
+        "{}",
+        out.stderr
+    );
+    assert!(!default_state.join("serialwrapd.log").exists());
+}
+
 // ---------------------------------------------------------------------------
 // L4：INFO 記錄
 // ---------------------------------------------------------------------------
@@ -438,6 +529,141 @@ fn l6_debug_logs_carry_no_credentials_commands_uart_or_env_values() {
     }
 }
 
+/// 啟動失敗的一格：stderr 照舊含原值（L1），記錄檔以 `file_line` 記錄且不含 `marker`。
+fn assert_startup_error_redacted(
+    vars: &[(&str, &str)],
+    args: &[&str],
+    stderr_line: &str,
+    file_line: &str,
+    marker: &str,
+) {
+    let env = isolated_env();
+    let mut all = env.vars.clone();
+    for (k, v) in vars {
+        all.insert(k.to_string(), v.to_string());
+    }
+    let out = run_to_exit(&env, &all, args);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert_eq!(
+        out.stderr,
+        format!("serialwrapd: no profiles loaded\n{stderr_line}\n"),
+        "stderr 須與改版前逐位元組相同"
+    );
+    let text = log_text(&env);
+    assert_eq!(
+        log_records(&env).last(),
+        Some(&("ERROR".to_string(), file_line.to_string())),
+        "{text}"
+    );
+    assert!(!text.contains(marker), "記錄檔含環境變數值：{text}");
+}
+
+#[test]
+fn l6_unsupported_backend_error_keeps_env_value_out_of_file() {
+    for name in [
+        "SERIALWRAP_DEVICE_BACKEND",
+        "SERIALWRAP_LOCK_BACKEND",
+        "SERIALWRAP_RPC_BACKEND",
+    ] {
+        assert_startup_error_redacted(
+            &[(name, "env-value-marker-171")],
+            &[],
+            "serialwrapd: unsupported backend: 'env-value-marker-171'",
+            &format!("serialwrapd: unsupported backend（{name}）"),
+            "env-value-marker-171",
+        );
+    }
+}
+
+#[test]
+fn l6_unavailable_backend_error_keeps_env_value_out_of_file() {
+    // 大小寫混用的名稱會原樣轉述到 stderr，可辨識為環境變數原值。
+    let raw = match sw_pal::native().caps.native_backend {
+        sw_pal::BackendKind::Posix => "WiN32",
+        sw_pal::BackendKind::Win => "TeRmIoS",
+    };
+    for name in [
+        "SERIALWRAP_DEVICE_BACKEND",
+        "SERIALWRAP_LOCK_BACKEND",
+        "SERIALWRAP_RPC_BACKEND",
+    ] {
+        assert_startup_error_redacted(
+            &[(name, raw)],
+            &[],
+            &format!("serialwrapd: backend '{raw}' is not available in this build"),
+            &format!("serialwrapd: backend not available in this build（{name}）"),
+            raw,
+        );
+    }
+}
+
+#[test]
+fn l6_invalid_endpoint_error_keeps_value_out_of_file() {
+    assert_startup_error_redacted(
+        &[],
+        &["--socket", "tcp://user:EpMark-4410@h"],
+        "serialwrapd: invalid tcp endpoint: 'tcp://user:EpMark-4410@h'",
+        "serialwrapd: invalid RPC endpoint（--socket 或 SERIALWRAP_ENDPOINT）",
+        "EpMark",
+    );
+}
+
+#[test]
+fn l6_profile_yaml_error_keeps_file_content_out_of_file() {
+    let env = isolated_env();
+    let profile_dir = env.root.join("bad-profiles");
+    fs::create_dir_all(&profile_dir).unwrap();
+    // YAML 錯誤訊息會轉述出錯的內容（此處為標籤）；記錄檔只留類別與位置。
+    fs::write(
+        profile_dir.join("a.yaml"),
+        "profiles:\n  p:\n    post_login_cmd: !YamlMark-7731 x\n",
+    )
+    .unwrap();
+    let dir = profile_dir.display().to_string();
+    let out = run_to_exit(&env, &env.vars, &["--profile-dir", &dir]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(out.stderr.contains("YamlMark-7731"), "{}", out.stderr);
+    let recs = log_records(&env);
+    let last = recs.last().expect("記錄檔須有失敗原因");
+    assert_eq!(last.0, "ERROR");
+    assert!(
+        last.1
+            .starts_with("serialwrapd: profile 載入失敗：YamlError（line 3, column "),
+        "{recs:?}"
+    );
+    assert!(!log_text(&env).contains("YamlMark"), "{recs:?}");
+}
+
+#[test]
+fn l6_config_yaml_error_keeps_file_content_out_of_file() {
+    let env = isolated_env();
+    fs::write(
+        env.config_dir.join("config.yaml"),
+        "socket_path: !ConfMark-5512 x\n",
+    )
+    .unwrap();
+    // 隔離實例遇到無法解析的 config.yaml 時，須由環境變數明示允許清單才會啟動。
+    let mut vars = env.vars.clone();
+    vars.insert(
+        "SERIALWRAP_TEST_DEVICE_ALLOWLIST".to_string(),
+        "/x/by-id/a".to_string(),
+    );
+    let mut d = DaemonProc::spawn_with(&env, &vars, &[]);
+    wait_socket(&env.socket, SHORT);
+    stop_and_wait(&env, &mut d);
+    let stderr = d.stderr();
+    assert!(stderr.contains("ConfMark-5512"), "{stderr}");
+    let recs = log_records(&env);
+    assert!(
+        recs.iter().any(|(l, b)| l == "WARNING"
+            && b.starts_with(
+                "serialwrapd: 寫入 config.yaml endpoint 失敗（非致命）: YamlError（line 1, column "
+            )),
+        "{recs:?}"
+    );
+    assert!(!log_text(&env).contains("ConfMark"), "{recs:?}");
+}
+
 // ---------------------------------------------------------------------------
 // L7：RPC 熱路徑每連線只讀一次等級
 // ---------------------------------------------------------------------------
@@ -453,8 +679,12 @@ impl RpcHandler for OkHandler {
     fn request_stop(&self) {}
 }
 
+/// 改動或計數全域記錄器的 in-process 測試共用（等級、sink 與計數器為行程全域）。
+static GLOBAL_LOG: Mutex<()> = Mutex::new(());
+
 #[test]
 fn l7_rpc_connection_reads_level_once_and_formats_nothing_by_default() {
+    let _g = GLOBAL_LOG.lock().unwrap_or_else(|e| e.into_inner());
     let reads0 = counters::level_reads();
     let formats0 = counters::formats();
     let (mut a, b) = MemStream::pair();
@@ -476,5 +706,155 @@ fn l7_rpc_connection_reads_level_once_and_formats_nothing_by_default() {
         counters::formats() - formats0,
         0,
         "預設等級不得格式化 RPC 記錄"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// L3：記錄檔寫入停住時 RPC 仍照常回覆
+// ---------------------------------------------------------------------------
+
+/// 寫入在 `release` 之前停住；安全上限到期即自行放行並記為 `expired`。
+#[derive(Default)]
+struct HeldWrites {
+    released: Mutex<bool>,
+    cv: Condvar,
+    entered: AtomicBool,
+    expired: AtomicBool,
+}
+
+impl HeldWrites {
+    fn pass(&self) {
+        self.entered.store(true, Ordering::SeqCst);
+        let released = self.released.lock().unwrap();
+        let (mut released, timeout) = self
+            .cv
+            .wait_timeout_while(released, Duration::from_secs(20), |r| !*r)
+            .unwrap();
+        if timeout.timed_out() {
+            *released = true;
+            self.expired.store(true, Ordering::SeqCst);
+        }
+    }
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+struct HeldFs {
+    inner: Arc<dyn FsOps>,
+    held: Arc<HeldWrites>,
+}
+
+struct HeldAppend {
+    inner: Box<dyn AppendFile>,
+    held: Arc<HeldWrites>,
+}
+
+impl AppendFile for HeldAppend {
+    fn write_all_flush(&mut self, b: &[u8]) -> PalResult<()> {
+        self.held.pass();
+        self.inner.write_all_flush(b)
+    }
+    fn sync(&mut self) -> PalResult<()> {
+        self.inner.sync()
+    }
+}
+
+impl FsRead for HeldFs {
+    fn read(&self, p: &std::path::Path) -> PalResult<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn exists(&self, p: &std::path::Path) -> bool {
+        self.inner.exists(p)
+    }
+    fn is_dir(&self, p: &std::path::Path) -> bool {
+        self.inner.is_dir(p)
+    }
+    fn is_file(&self, p: &std::path::Path) -> bool {
+        self.inner.is_file(p)
+    }
+    fn list_dir(&self, p: &std::path::Path) -> PalResult<Vec<String>> {
+        self.inner.list_dir(p)
+    }
+}
+
+impl FsOps for HeldFs {
+    fn atomic_write(&self, p: &std::path::Path, data: &[u8], mode: Option<u32>) -> PalResult<()> {
+        self.inner.atomic_write(p, data, mode)
+    }
+    fn set_mode(&self, p: &std::path::Path, mode: u32) -> PalResult<()> {
+        self.inner.set_mode(p, mode)
+    }
+    fn open_append(&self, p: &std::path::Path) -> PalResult<Box<dyn AppendFile>> {
+        Ok(Box::new(HeldAppend {
+            inner: self.inner.open_append(p)?,
+            held: self.held.clone(),
+        }))
+    }
+    fn file_size(&self, p: &std::path::Path) -> PalResult<Option<u64>> {
+        self.inner.file_size(p)
+    }
+}
+
+/// 還原全域記錄器並放行寫入（含 panic 路徑）。
+struct RestoreLog(Arc<HeldWrites>);
+
+impl Drop for RestoreLog {
+    fn drop(&mut self) {
+        self.0.release();
+        daemon_log::set_level(Level::Warning);
+        daemon_log::clear_file_sink();
+    }
+}
+
+#[test]
+fn l3_rpc_replies_while_log_write_is_held() {
+    let _g = GLOBAL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let env = isolated_env();
+    let held = Arc::new(HeldWrites::default());
+    let _restore = RestoreLog(held.clone());
+    daemon_log::install_file_sink(Arc::new(FileSink::new(
+        log_path(&env),
+        Arc::new(HeldFs {
+            inner: sw_pal::native().fs,
+            held: held.clone(),
+        }),
+        sw_pal::native().clock,
+    )));
+    daemon_log::set_level(Level::Debug);
+    let (mut a, b) = MemStream::pair();
+    let stop = Arc::new(ConnStop::new());
+    let s2 = stop.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let j = std::thread::spawn(move || {
+        serve_connection(Box::new(b), &OkHandler, &s2);
+        let _ = done_tx.send(());
+    });
+    for i in 0..3 {
+        a.write_all(format!("{{\"id\":{i},\"method\":\"health.ping\"}}\n").as_bytes())
+            .unwrap();
+    }
+    a.close_write();
+    let served = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    let expired = held.expired.load(Ordering::SeqCst);
+    held.release();
+    j.join().unwrap();
+    assert!(
+        served && !expired,
+        "DEBUG 記錄寫檔停住時 RPC 仍須立即回覆"
+    );
+    let mut out = Vec::new();
+    a.read_to_end(&mut out).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out).lines().count(), 3);
+    assert!(daemon_log::flush(Duration::from_secs(30)));
+    assert!(held.entered.load(Ordering::SeqCst), "寫檔須經過停住點");
+    assert_eq!(
+        log_records(&env)
+            .iter()
+            .filter(|(l, b)| l == "DEBUG" && b.starts_with("rpc method=health.ping "))
+            .count(),
+        3,
+        "放行後記錄仍須完整"
     );
 }

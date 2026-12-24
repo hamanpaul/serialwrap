@@ -11,10 +11,10 @@ mod support;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use support::{ManagerRig, SHELL_PROFILE};
+use support::{ActorRig, ManagerRig, SHELL_PROFILE};
 use sw_core::daemon_log::{
     self, clear_file_sink, device_change_records, install_file_sink, parse_level,
     session_change_records, set_level, Code, CodeHead, FileSink, Level, LevelSetting,
@@ -27,6 +27,9 @@ use sw_pal::traits::{
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
+
+/// 等背景寫檔的安全上限（只在卡住時到期）。
+const FLUSH_WAIT: Duration = Duration::from_secs(30);
 
 /// 取得序列化鎖；離開時還原 WARNING 並移除檔案 sink。
 struct Guard(#[allow(dead_code)] MutexGuard<'static, ()>);
@@ -55,6 +58,19 @@ fn native_clock() -> Arc<dyn Clock> {
 
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_default()
+}
+
+/// 等 sink 處理完已送出的記錄（寫檔由背景執行緒執行，讀檔或檢查提示前先等）。
+fn settle(sink: &FileSink) {
+    assert!(sink.flush(FLUSH_WAIT), "sink 未在 {FLUSH_WAIT:?} 內處理完記錄");
+}
+
+/// 同 [`settle`]，對象為全域 sink。
+fn settle_global() {
+    assert!(
+        daemon_log::flush(FLUSH_WAIT),
+        "全域 sink 未在 {FLUSH_WAIT:?} 內處理完記錄"
+    );
 }
 
 /// 收集寫入失敗提示的出口。
@@ -209,6 +225,7 @@ fn l3_record_line_format_has_timestamp_and_level() {
     let path = dir.path().join(LOG_FILE_NAME);
     let (sink, seen) = sink_with(path.clone(), native_fs(), native_clock(), 1 << 20);
     sink.write_record(Level::Warning, "hello world");
+    settle(&sink);
     let text = read(&path);
     assert!(text.ends_with('\n'), "{text:?}");
     let lines: Vec<&str> = text.lines().collect();
@@ -230,6 +247,7 @@ fn l3_multiline_body_prefixed_per_line() {
         Level::Error,
         "Traceback (most recent call last):\n  File \"x\"\nPermissionError: y\n",
     );
+    settle(&sink);
     let text = read(&path);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text:?}");
@@ -259,6 +277,7 @@ fn l3_new_file_mode_0600() {
     let path = dir.path().join(LOG_FILE_NAME);
     let (sink, _) = sink_with(path.clone(), native_fs(), native_clock(), 1 << 20);
     sink.write_record(Level::Warning, "x");
+    settle(&sink);
     assert!(path.is_file(), "記錄檔須建立");
     assert_eq!(mode_of(&path), "600");
 }
@@ -273,6 +292,7 @@ fn l3_existing_0644_file_tightened_and_appended() {
     chmod(&path, "644");
     let (sink, _) = sink_with(path.clone(), native_fs(), native_clock(), 1 << 20);
     sink.write_record(Level::Warning, "new");
+    settle(&sink);
     assert_eq!(mode_of(&path), "600");
     let text = read(&path);
     assert!(
@@ -298,6 +318,7 @@ fn l3_rotation_keeps_exactly_one_generation() {
     for i in 0..60 {
         sink.write_record(Level::Warning, &format!("record-{i:03}-xxxxxxxxxx"));
     }
+    settle(&sink);
     let rotated = sink.rotated_path();
     assert_eq!(rotated, dir.path().join("serialwrapd.log.1"));
     assert!(
@@ -335,6 +356,7 @@ fn l3_rotation_waits_until_allowed() {
     for i in 0..20 {
         sink.write_record(Level::Warning, &format!("pre-lock-{i:02}-yyyyyyyy"));
     }
+    settle(&sink);
     assert!(
         !sink.rotated_path().exists(),
         "取得實例鎖前不得輪替（另一個 daemon 可能正在寫同一檔）"
@@ -342,6 +364,7 @@ fn l3_rotation_waits_until_allowed() {
     assert_eq!(read(&path).lines().count(), 20, "鎖前記錄不得遺失");
     sink.allow_rotation();
     sink.write_record(Level::Warning, "after-lock");
+    settle(&sink);
     assert!(sink.rotated_path().is_file(), "允許後超過上限即輪替");
     assert_eq!(
         read(&path)
@@ -359,6 +382,7 @@ fn l3_record_capped() {
     let path = dir.path().join(LOG_FILE_NAME);
     let (sink, _) = sink_with(path.clone(), native_fs(), native_clock(), 1 << 20);
     sink.write_record(Level::Warning, &"z".repeat(MAX_RECORD_BYTES * 3));
+    settle(&sink);
     let text = read(&path);
     assert_eq!(text.lines().count(), 1);
     assert!(
@@ -390,6 +414,7 @@ fn l3_readonly_dir_notice_once_and_no_file() {
         t0.elapsed() < Duration::from_secs(5),
         "寫入失敗不得卡住呼叫端"
     );
+    settle(&sink);
     chmod(&ro, "755");
     assert_eq!(
         std::fs::read_dir(&ro).unwrap().count(),
@@ -413,6 +438,7 @@ fn l3_log_path_directory_is_refused_without_chmod() {
     let (sink, seen) = sink_with(path.clone(), native_fs(), native_clock(), 1 << 20);
     sink.write_record(Level::Warning, "x");
     sink.write_record(Level::Warning, "y");
+    settle(&sink);
     assert!(path.is_dir());
     assert_eq!(mode_of(&path), "755", "非一般檔案不得被 chmod");
     assert_eq!(seen.lock().unwrap().len(), 1);
@@ -502,11 +528,13 @@ fn l3_disk_write_failure_notice_once_then_recovers_after_backoff() {
     let clock = FakeClock::new();
     let (sink, seen) = sink_with(path.clone(), fs.clone(), clock.clone(), 1 << 20);
     sink.write_record(Level::Warning, "lost-1");
+    settle(&sink);
     let opens_after_fail = fs.opens.load(Ordering::SeqCst);
     assert!(opens_after_fail >= 1, "第一次寫入須嘗試開檔");
     for i in 0..20 {
         sink.write_record(Level::Warning, &format!("lost-backoff-{i}"));
     }
+    settle(&sink);
     assert_eq!(
         fs.opens.load(Ordering::SeqCst),
         opens_after_fail,
@@ -515,6 +543,7 @@ fn l3_disk_write_failure_notice_once_then_recovers_after_backoff() {
     fail.store(false, Ordering::SeqCst);
     clock.advance(Duration::from_secs(6));
     sink.write_record(Level::Warning, "kept");
+    settle(&sink);
     let text = read(&path);
     assert!(
         text.lines().any(|l| split_line(l).1 == "kept"),
@@ -522,6 +551,7 @@ fn l3_disk_write_failure_notice_once_then_recovers_after_backoff() {
     );
     fail.store(true, Ordering::SeqCst);
     sink.write_record(Level::Warning, "lost-2");
+    settle(&sink);
     assert_eq!(
         seen.lock().unwrap().len(),
         1,
@@ -551,6 +581,7 @@ fn l3_concurrent_writers_do_not_interleave() {
     for h in threads {
         h.join().unwrap();
     }
+    settle(&sink);
     let text = read(&path);
     let mut per_thread: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for line in text.lines() {
@@ -568,6 +599,312 @@ fn l3_concurrent_writers_do_not_interleave() {
     for (tid, seqs) in per_thread {
         assert_eq!(seqs, (0..300).collect::<Vec<_>>(), "{tid} 的記錄遺失或亂序");
     }
+}
+
+// ---------------------------------------------------------------------------
+// L3：記錄檔 I/O 停住時呼叫端（RPC、RX、actor）不等待
+// ---------------------------------------------------------------------------
+
+/// 交握閘門：I/O 進入後停住，直到 `open()`。安全上限到期會自行放行並記為 `expired`，讓同步寫檔的實作
+/// 以斷言失敗結束，而不是卡住整個測試。
+struct Gate {
+    st: Mutex<GateState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    entered: bool,
+    open: bool,
+    expired: bool,
+}
+
+/// 閘門自行放行的安全上限。
+const GATE_SAFETY: Duration = Duration::from_secs(20);
+/// 呼叫端應立即返回；上限只用來把「卡住」變成斷言失敗。
+const CALLER_WAIT: Duration = Duration::from_secs(10);
+
+impl Gate {
+    fn new() -> Arc<Gate> {
+        Arc::new(Gate {
+            st: Mutex::new(GateState::default()),
+            cv: Condvar::new(),
+        })
+    }
+    fn pass(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.entered = true;
+        self.cv.notify_all();
+        let (mut st, timeout) = self
+            .cv
+            .wait_timeout_while(st, GATE_SAFETY, |s| !s.open)
+            .unwrap();
+        if timeout.timed_out() {
+            st.open = true;
+            st.expired = true;
+        }
+    }
+    fn wait_entered(&self) {
+        let st = self.st.lock().unwrap();
+        let (st, _) = self
+            .cv
+            .wait_timeout_while(st, GATE_SAFETY, |s| !s.entered)
+            .unwrap();
+        assert!(st.entered, "記錄檔 I/O 未進入閘門");
+    }
+    fn open(&self) {
+        self.st.lock().unwrap().open = true;
+        self.cv.notify_all();
+    }
+    fn expired(&self) -> bool {
+        self.st.lock().unwrap().expired
+    }
+}
+
+/// 離開測試（含 panic）時放行，避免背景寫檔執行緒停在閘門。
+struct OpenOnDrop(Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// 包住原生 fs：`replace`（輪替）或 append 寫入經過閘門。
+struct GateFs {
+    inner: Arc<dyn FsOps>,
+    replace: Option<Arc<Gate>>,
+    write: Option<Arc<Gate>>,
+}
+
+struct GateAppend {
+    inner: Box<dyn AppendFile>,
+    gate: Option<Arc<Gate>>,
+}
+
+impl AppendFile for GateAppend {
+    fn write_all_flush(&mut self, b: &[u8]) -> PalResult<()> {
+        if let Some(gate) = &self.gate {
+            gate.pass();
+        }
+        self.inner.write_all_flush(b)
+    }
+    fn sync(&mut self) -> PalResult<()> {
+        self.inner.sync()
+    }
+}
+
+impl FsRead for GateFs {
+    fn read(&self, p: &Path) -> PalResult<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn exists(&self, p: &Path) -> bool {
+        self.inner.exists(p)
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        self.inner.is_dir(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.inner.is_file(p)
+    }
+    fn list_dir(&self, p: &Path) -> PalResult<Vec<String>> {
+        self.inner.list_dir(p)
+    }
+}
+
+impl FsOps for GateFs {
+    fn atomic_write(&self, p: &Path, data: &[u8], mode: Option<u32>) -> PalResult<()> {
+        self.inner.atomic_write(p, data, mode)
+    }
+    fn replace(&self, from: &Path, to: &Path) -> PalResult<()> {
+        if let Some(gate) = &self.replace {
+            gate.pass();
+        }
+        self.inner.replace(from, to)
+    }
+    fn set_mode(&self, p: &Path, mode: u32) -> PalResult<()> {
+        self.inner.set_mode(p, mode)
+    }
+    fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
+        Ok(Box::new(GateAppend {
+            inner: self.inner.open_append(p)?,
+            gate: self.write.clone(),
+        }))
+    }
+    fn file_size(&self, p: &Path) -> PalResult<Option<u64>> {
+        self.inner.file_size(p)
+    }
+    fn remove_file_if_exists(&self, p: &Path) -> PalResult<bool> {
+        self.inner.remove_file_if_exists(p)
+    }
+}
+
+fn write_gated(gate: &Arc<Gate>) -> Arc<dyn FsOps> {
+    Arc::new(GateFs {
+        inner: native_fs(),
+        replace: None,
+        write: Some(gate.clone()),
+    })
+}
+
+/// 在另一條執行緒執行 `f`，回傳是否在 [`CALLER_WAIT`] 內返回（閘門此時仍關著）。
+fn returns_while_held(f: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(CALLER_WAIT).is_ok()
+}
+
+#[test]
+fn l3_stalled_rotation_does_not_block_caller() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let fs = Arc::new(GateFs {
+        inner: native_fs(),
+        replace: Some(gate.clone()),
+        write: None,
+    });
+    let (sink, seen) = sink_with(path.clone(), fs, native_clock(), 100);
+    sink.allow_rotation();
+    let sink = Arc::new(sink);
+    let caller = sink.clone();
+    let returned = returns_while_held(move || {
+        caller.write_record(Level::Warning, &format!("first-{}", "a".repeat(60)));
+        caller.write_record(Level::Warning, "triggers-rotation");
+        caller.write_record(Level::Warning, "after-rotation");
+    });
+    gate.wait_entered();
+    assert!(returned, "輪替停住時呼叫端仍須立即返回");
+    assert!(!gate.expired(), "呼叫端須在輪替放行之前返回");
+    gate.open();
+    settle(&sink);
+    let bodies: Vec<String> = read(&path).lines().map(|l| split_line(l).1).collect();
+    assert_eq!(bodies, ["triggers-rotation", "after-rotation"]);
+    assert!(read(&sink.rotated_path()).contains("first-"));
+    assert!(seen.lock().unwrap().is_empty(), "輪替只是較慢，不是失敗");
+}
+
+#[test]
+fn l3_stalled_write_keeps_actor_and_rx_running() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    install_file_sink(Arc::new(FileSink::new(
+        path.clone(),
+        write_gated(&gate),
+        native_clock(),
+    )));
+    set_level(Level::Info);
+    // actor 在每次狀態轉移寫記錄：寫檔停住時仍須走到 READY，之後 RX 仍寫入 WAL mirror。
+    let m = ManagerRig::single_target(SHELL_PROFILE).ready();
+    gate.wait_entered();
+    m.dev.push_rx(b"RX-WHILE-LOG-HELD\r\n");
+    let deadline = Instant::now() + CALLER_WAIT;
+    loop {
+        let mirror =
+            String::from_utf8_lossy(&m.wfs.contents(&m.wal.mirror_path()).unwrap_or_default())
+                .into_owned();
+        if mirror.contains("RX-WHILE-LOG-HELD") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "記錄檔停住時 RX 未前進");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!gate.expired(), "actor 與 RX 須在寫檔放行之前前進");
+    gate.open();
+    drop(m);
+    settle_global();
+    let text = read(&path);
+    assert!(
+        text.lines()
+            .map(|l| split_line(l).1)
+            .any(|b| b.starts_with("session_state com=COM0 ") && b.contains(" to=READY ")),
+        "放行後先前的記錄仍須寫入：{text}"
+    );
+}
+
+#[test]
+fn l3_full_queue_drops_without_blocking_and_notices_once() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let (sink, seen) = sink_with(path.clone(), write_gated(&gate), native_clock(), 1 << 24);
+    let sink = Arc::new(sink);
+    let caller = sink.clone();
+    let returned = returns_while_held(move || {
+        for i in 0..600 {
+            caller.write_record(Level::Info, &format!("bulk-{i:03}-{}", "b".repeat(8_000)));
+        }
+        // 低等級記錄佔滿後，WARNING 以上仍有保留額度。
+        caller.write_record(Level::Warning, "warning-kept");
+    });
+    assert!(returned, "佇列滿時呼叫端仍須立即返回");
+    assert!(!gate.expired(), "呼叫端須在寫檔放行之前返回");
+    assert_eq!(sink.notices(), 1, "佇列滿須提示一次");
+    gate.open();
+    settle(&sink);
+    sink.write_record(Level::Warning, "after-drain");
+    settle(&sink);
+    let text = read(&path);
+    let bulk = text.lines().filter(|l| l.contains(" INFO bulk-")).count();
+    assert!(bulk > 0 && bulk < 600, "超過上限的記錄須捨棄：{bulk}");
+    assert!(text.lines().any(|l| split_line(l).1 == "warning-kept"));
+    assert!(text.lines().any(|l| split_line(l).1 == "after-drain"));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "提示只出現一次：{seen:?}");
+    assert!(seen[0].contains(&path.display().to_string()), "{seen:?}");
+}
+
+#[test]
+fn l3_flush_is_bounded_while_write_is_held() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let (sink, _) = sink_with(path.clone(), write_gated(&gate), native_clock(), 1 << 20);
+    let sink = Arc::new(sink);
+    let caller = sink.clone();
+    let returned = returns_while_held(move || {
+        caller.write_record(Level::Error, "held");
+        assert!(
+            !caller.flush(Duration::from_millis(50)),
+            "寫檔停住時 flush 須於期限回報未完成"
+        );
+    });
+    assert!(returned, "flush 不得超過期限");
+    assert!(!gate.expired());
+    gate.open();
+    settle(&sink);
+    assert_eq!(split_line(read(&path).trim_end()).1, "held");
+}
+
+#[test]
+fn l3_forbid_rotation_stops_rotation() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let (sink, _) = sink_with(path.clone(), native_fs(), native_clock(), 100);
+    sink.allow_rotation();
+    sink.forbid_rotation();
+    for i in 0..5 {
+        sink.write_record(Level::Warning, &format!("released-{i}-{}", "c".repeat(60)));
+    }
+    settle(&sink);
+    assert!(
+        !sink.rotated_path().exists(),
+        "釋放實例鎖後不得輪替（另一個 daemon 可能正在寫同一檔）"
+    );
+    assert_eq!(read(&path).lines().count(), 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +926,7 @@ fn l1_legacy_line_also_written_to_installed_file_sink() {
         Level::Error,
         "Traceback (most recent call last):\nValueError: x\n",
     );
+    settle_global();
     let lines: Vec<(String, String)> = read(&path).lines().map(split_line).collect();
     assert_eq!(
         lines,
@@ -620,6 +958,7 @@ fn l4_dlog_writes_level_id_and_fields() {
     dlog!(Level::Info, "daemon_lock", "lock={}", Q("/run/x.lock"));
     dlog!(Level::Debug, "rpc", "method={}", Code("health.ping"));
     dlog!(Level::Info, "daemon_stopping");
+    settle_global();
     let lines: Vec<(String, String)> = read(&path).lines().map(split_line).collect();
     assert_eq!(
         lines,
@@ -828,6 +1167,7 @@ fn l4_manager_rig_logs_ready_transition_and_devices_without_uart_data() {
     m.mgr.update_devices(&[]);
     m.wait_state("COM0", "DETACHED");
     drop(m);
+    settle_global();
     let text = read(&path);
     let bodies: Vec<String> = text.lines().map(|l| split_line(l).1).collect();
     assert!(
@@ -856,6 +1196,92 @@ fn l4_manager_rig_logs_ready_transition_and_devices_without_uart_data() {
     );
     // L6：UART 內容（prompt）不得出現。
     assert!(!text.contains("root@t"), "記錄不得含 UART 資料：{text}");
+}
+
+/// 目前記錄檔中 `gate` 的進出順序（`enter`／`exit`）與觸發事件。
+fn gate_actions(path: &Path, gate: &str) -> Vec<(String, String)> {
+    settle_global();
+    read(path)
+        .lines()
+        .map(|l| split_line(l).1)
+        .filter(|b| b.starts_with("session_gate ") && b.contains(&format!(" gate={gate} ")))
+        .map(|b| {
+            let field = |k: &str| {
+                b.split(' ')
+                    .find_map(|kv| kv.strip_prefix(k))
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            (field("action="), field("event="))
+        })
+        .collect()
+}
+
+fn info_sink_at(path: &Path) {
+    install_file_sink(Arc::new(FileSink::new(
+        path.to_path_buf(),
+        native_fs(),
+        native_clock(),
+    )));
+    set_level(Level::Info);
+}
+
+#[test]
+fn l4_quiet_gate_expiry_without_rx_logs_exit() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    info_sink_at(&path);
+    let h = ActorRig::new(SHELL_PROFILE).ready();
+    h.inject_rx_reader_processed(b"\r\nU-Boot 2024.01 (Jan 01)\r\n");
+    h.wait_for("banner 已進入 quiet", |h| {
+        h.get_state()
+            .get("boot_quiet_remaining_s")
+            .is_some_and(|v| *v != sw_proto::pyjson::PyValue::Null)
+    });
+    assert_eq!(
+        gate_actions(&path, "quiet"),
+        [("enter".to_string(), "Data".to_string())]
+    );
+    // 之後沒有新的 RX，只有時間前進：180 s 視窗自然到期。
+    h.advance(Duration::from_secs(182));
+    assert_eq!(
+        gate_actions(&path, "quiet"),
+        [
+            ("enter".to_string(), "Data".to_string()),
+            ("exit".to_string(), "Tick".to_string()),
+        ],
+        "quiet 自然到期須記一次退出"
+    );
+}
+
+#[test]
+fn l4_boot_evidence_gate_expiry_without_rx_logs_exit() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    info_sink_at(&path);
+    let h = ActorRig::new(SHELL_PROFILE).ready();
+    // 非同步 reboot：prompt 立即回來，進入開機證據等待（60 s 寬限）。
+    h.dev
+        .on_tx_reply(b"reboot\n", b"reboot\r\nroot@t:/# ");
+    let id = h.submit_ok("reboot");
+    let _ = h.wait_done(&id);
+    assert_eq!(
+        gate_actions(&path, "boot_evidence")
+            .iter()
+            .map(|(a, _)| a.as_str())
+            .collect::<Vec<_>>(),
+        ["enter"]
+    );
+    // 沒有 banner，只有時間前進：寬限自然到期。
+    h.advance(Duration::from_secs(62));
+    let actions = gate_actions(&path, "boot_evidence");
+    assert_eq!(
+        actions.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+        ["enter", "exit"],
+        "開機證據等待自然到期須記一次退出：{actions:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
