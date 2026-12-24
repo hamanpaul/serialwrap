@@ -63,8 +63,8 @@ values:
     terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["ATTACHED"]
-    set_by: ["sw_core/session_manager.py:1488 (_finish_probe_reprobe)", "crates/sw-core/src/login_fsm.rs:416 (reject_bootloader_tail)", "crates/sw-core/src/session_core.rs:11292 (converge_bootloader_stuck)", "crates/sw-core/src/session_core.rs:7371 (動態偵測的 fallback passthrough)"]
-    cleared_by: ["auto:Rust 0.5.3（BC-37 U4）動態偵測的 fallback passthrough 連續 30 秒無 RX 升 READY@crates/sw-core/src/session_core.rs:8221", "auto:Rust 0.5.3（BC-37 U7 改版 L3）鎖定期間出現已離開 bootloader 的正面證據（kernel 開機訊息、login 或 boot_done 尾行、含 名稱@名稱 的 prompt），改為 PROMPT_UNAVAILABLE 重新確認@crates/sw-core/src/session_core.rs:11360", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:1488 (_finish_probe_reprobe)", "crates/sw-core/src/login_fsm.rs:416 (reject_bootloader_tail)", "crates/sw-core/src/session_core.rs:11297 (converge_bootloader_stuck)", "crates/sw-core/src/session_core.rs:7371 (動態偵測的 fallback passthrough)"]
+    cleared_by: ["auto:Rust 0.5.3（BC-37 U4）動態偵測的 fallback passthrough 連續 30 秒無 RX 升 READY@crates/sw-core/src/session_core.rs:8226", "auto:Rust 0.5.3（BC-37 U7 改版 L3）鎖定期間出現已離開 bootloader 的正面證據（kernel 開機訊息、login 或 boot_done 尾行、含 名稱@名稱 的 prompt；尾行仍是 bootloader 尾行或 bootloader 命令的回顯時不算），改為 PROMPT_UNAVAILABLE 重新確認@crates/sw-core/src/session_core.rs:11365", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_boot_quiet.py::TestBootloaderStuckDetection::test_reprobe_failure_on_uboot_prompt_sets_bootloader_stuck"]
