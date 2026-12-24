@@ -1889,6 +1889,53 @@ fn i420_h6_replug_while_old_bridge_closes_still_attaches() {
     });
 }
 
+/// H6（審查 V053-3d126be-1）：override 指向另一塊板（Y7）時沒有「改綁尚未完成」可補。宣告的 A 板在線但偵測不到任何模板
+/// （不回應，或停在 bootloader）→ 只在出現時開埠並探測一次；之後名稱集合不變的掃描不得再開埠、不得再送任何 TX
+/// （U-Boot 的空 Enter 會重複上一個命令）。
+#[test]
+fn i420_h6_override_to_other_board_does_not_reprobe_undetected_board() {
+    let yaml = "profiles:\n  prpl-template:\n    platform: prpl\n    prompt_regex: '(?m)^root@prpl:.*# '\n    timeout_s: 2.0\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: lab, device_by_id: /s/by-id/usb-A}\n";
+    let mut loaded = LoadedState::default();
+    loaded.bindings.insert("t:COM0".into(), B.into());
+    let m = ManagerRig::with(yaml, loaded, None);
+    let dev = m.add_device_at(A, "/dev/ttyA");
+    m.mgr.update_devices(&m.snapshot());
+    wait_until("第一次偵測結束", || dev.open_count() >= 1 && dev.close_count() >= 1);
+    assert!(m.mgr.wait_attach_idle_for_test(A, Duration::from_secs(10)), "第一次偵測的 worker 應收尾");
+    let (first, workers) = ((dev.open_count(), dev.write_calls()), m.mgr.spawned_worker_count());
+    for n in 0..5 {
+        unchanged_scan(&m);
+        assert!(m.mgr.wait_attach_idle_for_test(A, Duration::from_secs(10)), "第 {n} 次掃描");
+    }
+    assert_eq!((dev.open_count(), dev.write_calls()), first, "名稱集合不變的掃描不得重新開埠或送探測");
+    assert_eq!(m.mgr.spawned_worker_count(), workers, "不得重排 attach");
+}
+
+/// H6（同上）的另一個形態：session 已達上限時，「已達 max_sessions」只在板子出現時警告一次（Y8），不隨掃描重複。
+#[test]
+fn i420_h6_override_to_other_board_warns_max_sessions_once() {
+    let yaml = format!("defaults:\n  max_sessions: 1\n{}", yaml_a());
+    let mut loaded = LoadedState::default();
+    loaded.bindings.insert("t:COM0".into(), B.into());
+    let m = ManagerRig::with(&yaml, loaded, None);
+    plug_shell(&m, A, "/dev/ttyA");
+    m.mgr.update_devices(&m.snapshot());
+    let hits = || {
+        m.warnings()
+            .iter()
+            .filter(|w| w.as_str() == "已達 max_sessions=1，忽略裝置 /s/by-id/usb-A")
+            .count()
+    };
+    wait_until("max_sessions WARNING", || hits() >= 1);
+    assert!(m.mgr.wait_attach_idle_for_test(A, Duration::from_secs(10)), "第一次的 worker 應收尾");
+    let (first, workers) = (hits(), m.mgr.spawned_worker_count());
+    for n in 0..5 {
+        unchanged_scan(&m);
+        assert!(m.mgr.wait_attach_idle_for_test(A, Duration::from_secs(10)), "第 {n} 次掃描");
+    }
+    assert_eq!((hits(), m.mgr.spawned_worker_count()), (first, workers), "{:?}", m.warnings());
+}
+
 /// H7（審查 V053-f25ba68-2 的原情境）：COM0 宣告 `/dev/absent`；板子同時有 by-id `A` 與 by-path `DECL_P`，由動態 COM1
 /// 持有且 READY。`session bind COM0` 指定正式名稱或別名都回 `DEVICE_ALREADY_BOUND`，沒有任何副作用：COM1 維持 READY、
 /// 不重新開埠，COM0 的綁定與 state.json 不變。
