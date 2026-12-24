@@ -613,8 +613,12 @@ def test_windows_guarded_write_stall_reports_drain_stalled_on_time(tmp_path: Pat
     join_or_fail(timer)
 
 
-def test_begin_drain_fence_acquire_bounded_and_freezes_tail(tmp_path: Path) -> None:
+def test_begin_drain_fence_acquire_bounded_and_freezes_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fence_s = _load("sw_core.constants", "DRAIN_FENCE_ACQUIRE_S")
+    # 產品 drain 期限自 begin_drain 起算，中間隔著兩個外層 join；須比外層長。
+    monkeypatch.setattr("sw_core.constants.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
     gate = threading.Event()
     port = FakePort(block=gate, block_in_guard=True)
     b, wal = make_bridge(tmp_path, port=port)

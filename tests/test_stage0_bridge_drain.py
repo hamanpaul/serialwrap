@@ -66,6 +66,14 @@ def _capture(errs: list[BaseException], bridge: uio.UARTBridge) -> None:
         errs.append(e)
 
 
+@pytest.fixture
+def long_drain(monkeypatch):
+    """`finish_drain` 實際期限是 min(產品期限, 呼叫端值)；把產品期限拉長，外層安全網才真的是 30 秒。
+    不用 autouse：本檔另有測試驗這個常數本身。"""
+    constants = importlib.import_module("sw_core.constants")
+    monkeypatch.setattr(constants, "DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+
+
 # ---- 行為規格 1、2：begin_drain 凍結新 TX（fence）與 idle 回條 ----
 
 
@@ -84,7 +92,7 @@ def test_begin_drain_freezes_new_tx(tmp_path):
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
-def test_idle_drain_returns_receipt_and_closes_once(tmp_path):
+def test_idle_drain_returns_receipt_and_closes_once(tmp_path, long_drain):
     FakePort, make_bridge, DrainReceipt = _load("FakePort", "make_bridge", "DrainReceipt")
     port = FakePort()
     bridge, _ = make_bridge(tmp_path, port=port)
@@ -129,7 +137,7 @@ def test_inflight_write_delays_receipt_until_converged(tmp_path):
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
-def test_eagain_writer_is_cancelled_by_drain(tmp_path, monkeypatch):
+def test_eagain_writer_is_cancelled_by_drain(tmp_path, monkeypatch, long_drain):
     FakePort, make_bridge, TxIncompleteError = _load("FakePort", "make_bridge", "TxIncompleteError")
     bridge, _ = make_bridge(tmp_path)
     bridge._serial = FakePort()
@@ -170,7 +178,7 @@ def test_stop_twice_closes_port_once(tmp_path):
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
-def test_receipt_lists_unrecorded_when_wal_write_fails(tmp_path):
+def test_receipt_lists_unrecorded_when_wal_write_fails(tmp_path, long_drain):
     FakePort, make_bridge, PosixWalFs = _load("FakePort", "make_bridge", "PosixWalFs")
 
     class _BrokenWalFs(PosixWalFs):
@@ -201,7 +209,7 @@ def test_receipt_lists_unrecorded_when_wal_write_fails(tmp_path):
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
-def test_begin_drain_twice_is_noop(tmp_path):
+def test_begin_drain_twice_is_noop(tmp_path, long_drain):
     FakePort, make_bridge = _load("FakePort", "make_bridge")
     port = FakePort()
     bridge, _ = make_bridge(tmp_path, port=port)
@@ -216,7 +224,7 @@ def test_begin_drain_twice_is_noop(tmp_path):
 
 @pytest.mark.posix_only
 @pytest.mark.posix_pty
-def test_preserve_consoles_returned_in_receipt(tmp_path):
+def test_preserve_consoles_returned_in_receipt(tmp_path, long_drain):
     bridge, master_fd, slave_fd = _pty_bridge(tmp_path)
     preserved_clients: list[Any] = []
     try:
@@ -243,7 +251,7 @@ def test_preserve_consoles_returned_in_receipt(tmp_path):
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
-def test_port_close_error_reports_handle_not_closed(tmp_path):
+def test_port_close_error_reports_handle_not_closed(tmp_path, long_drain):
     FakePort, make_bridge = _load("FakePort", "make_bridge")
     port = FakePort()
 
@@ -323,7 +331,7 @@ def test_finish_drain_deadline_counts_from_begin(tmp_path):
 
 @pytest.mark.posix_only
 @pytest.mark.posix_pty
-def test_reader_callback_can_stop_and_receive_preserved_consoles(tmp_path):
+def test_reader_callback_can_stop_and_receive_preserved_consoles(tmp_path, long_drain):
     bridge, master_fd, slave_fd = _pty_bridge(tmp_path)
     returned: list[Any] = []
     callback_done = threading.Event()

@@ -1280,6 +1280,9 @@ class TestManagerAttach:
             mgr._released_by_ids.add(by_id)
             session.state = "RELEASED"
 
+        # bind 以產品 drain 期限等 attach op 收尾：這是包在外層等待裡的內層等待，須比外層長。
+        monkeypatch.setattr("sw_core.session_manager.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+
         opened = threading.Event()
         allow_open = threading.Event()
         port = mock.MagicMock()
@@ -1300,7 +1303,8 @@ class TestManagerAttach:
         invalidated = []
         if invalidate == "bind":
             invalidate_thread = threading.Thread(
-                target=lambda: invalidated.append(mgr.bind_session("COM0", new_by_id))
+                target=lambda: invalidated.append(mgr.bind_session("COM0", new_by_id)),
+                daemon=True
             )
             invalidate_thread.start()
             time.sleep(0.05)
