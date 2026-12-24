@@ -9,3 +9,4 @@ scope: lease
 - 以新 lease 取代舊 lease 時（例如可信 human 換新 id），一併移除舊 id 的索引。
 - 併修：命令被取消後，不論以 clear、detach、release、daemon 停止或正常結束收尾，命令登錄表的在途指標都會結算；修正前 `pending` 會多算，最終讓下一批命令提早撞到佇列上限。
 - 併修：op 執行緒 panic 時，前景槽釋放、命令以 `error`／`EXCEPTION` 結束（interactive 命令一併關閉自己的 lease）、session 轉 `ATTACHED`，daemon 與其他 session 不受影響；修正前前景槽卡住，之後的命令全部排隊不動。
+- op 執行緒 panic 時的警告照實寫結果：停止流程進行中、`FLASHING`、`RELEASED` 時寫「狀態維持」，其他情況才寫轉 `ATTACHED`。

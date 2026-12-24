@@ -1689,3 +1689,31 @@ fn attached_rescue_uses_manager_bridge_snapshot_for_worker_health() {
     let r = h.rpc(open_req("agent", 60.0, "", true)).unwrap();
     assert_eq!(r.get("recovery_mode"), Some(&true.into()), "{r:?}");
 }
+
+/// op 執行緒 panic 的警告要照實寫結果狀態：FLASHING／RELEASED 由各自流程決定狀態，不得寫成「轉 ATTACHED」。
+#[test]
+fn op_panic_warning_reports_the_resulting_state() {
+    for (forced, expected_state, phrase) in [
+        (None, SessionState::Attached, "session 轉 ATTACHED"),
+        (Some(SessionState::Flashing), SessionState::Flashing, "狀態維持 FLASHING"),
+        (Some(SessionState::Released), SessionState::Released, "狀態維持 RELEASED"),
+    ] {
+        let mut h = ready();
+        let (_rx, grant, _) = rpc_with_op(&mut h, open_req("agent", 60.0, "help", true));
+        let grant = grant.expect("interactive_open 帶初始命令會起一個 op");
+        if let Some(state) = forced {
+            h.force_state(state);
+        }
+        let effects = finish_op(&mut h, &grant, OpOutcome::Panicked { message: "op 執行緒 panic".into() });
+        let warnings: Vec<&str> = effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Warn(m) if m.contains("op 執行緒 panic") => Some(m.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(h.core.state(), expected_state, "{forced:?}");
+        assert_eq!(warnings.len(), 1, "{forced:?}：{warnings:?}");
+        assert!(warnings[0].contains(phrase), "{forced:?}：{}", warnings[0]);
+    }
+}
