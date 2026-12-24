@@ -26,7 +26,7 @@ sys.path.insert(0, str(REPO_ROOT / "regression"))
 sys.path.insert(0, str(REPO_ROOT / "reliability"))
 
 import test_stage3_l23_producers as l23  # noqa: E402
-from realhw import harness, reboot_proof  # noqa: E402
+from realhw import deployed_content, harness, reboot_proof, subject  # noqa: E402
 from realhw.cases import remote  # noqa: E402
 from serialwrap_regression.cases import f09_boot_uboot as f9  # noqa: E402
 from serialwrap_regression.cases import f10_device_handoff as f10_handoff  # noqa: E402
@@ -47,11 +47,17 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _make_python_bundle(root: Path, *, launcher_mode: bool = False) -> tuple[Path, Path, Path, Path]:
-    """建一個 Stage 1/2 形狀的 Python 基線安裝包（支援舊直譯器複本與 v053 E3 啟動檔兩種模式）。"""
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "bin").mkdir(exist_ok=True)
+    """建一個 Stage 1/2 形狀的 Python 基線安裝包（支援舊直譯器複本與 v053 E3 啟動檔兩種模式）；回傳的 CLI 是該平台的安裝入口。
+
+    Windows 的安裝入口在安裝根的 ``bin``，以 ``current-release.json`` 指向 ``versions/<V>``；少了它，
+    ``deployed_content.install_dir`` 找不到安裝包，案例會以別的原因失敗。
+    """
+    entry_bin = root / "bin"
+    if os.name == "nt":
+        root = root / "versions" / "v1"
+    (root / "bin").mkdir(parents=True, exist_ok=True)
     (root / "py" / "bin").mkdir(parents=True, exist_ok=True)
-    cli = root / "bin" / "serialwrap"
+    cli = root / "bin" / ("serialwrap.exe" if os.name == "nt" else "serialwrap")
     launcher = root / "bin" / "serialwrapd"
     runtime = root / "py" / "bin" / "python3"
     script = root / "py" / "serialwrapd.py"
@@ -73,7 +79,7 @@ def _make_python_bundle(root: Path, *, launcher_mode: bool = False) -> tuple[Pat
         "bundle_version": PY_VERSION,
         "stage": "1",
         "components": {
-            "cli": {"implementation": "rust", "version": PY_VERSION, "path": "bin/serialwrap", "sha256": _sha256_bytes(cli.read_bytes())},
+            "cli": {"implementation": "rust", "version": PY_VERSION, "path": f"bin/{cli.name}", "sha256": _sha256_bytes(cli.read_bytes())},
             "daemon": {
                 "implementation": "python",
                 "version": PY_VERSION,
@@ -86,6 +92,11 @@ def _make_python_bundle(root: Path, *, launcher_mode: bool = False) -> tuple[Pat
         "pairing": {"rule": "exact", "cli_version": PY_VERSION, "daemon_version": PY_VERSION},
     }
     (root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    if os.name == "nt":
+        entry_bin.mkdir(parents=True)
+        (entry_bin / cli.name).write_bytes(cli.read_bytes())
+        (entry_bin / "current-release.json").write_text(json.dumps({"dir": "versions/v1"}), encoding="utf-8")
+        cli = entry_bin / cli.name
     return root, cli, launcher, runtime
 
 
@@ -152,7 +163,7 @@ def test_c10_python_declared_rejects_rust_bundle_all_five_topologies(tmp_path: P
     monkeypatch.setenv("SW_STAGE3_DAEMON_IMPLEMENTATION", "python")
     result, env = _run_topo(monkeypatch, tmp_path, name, {"serialwrap_exe": str(cli)})
     assert (result.verdict, result.reason_code) == ("FAIL", "candidate_unusable"), result
-    assert "候選" in result.reason
+    assert "不是宣告的 python" in result.reason
     assert env is None
 
 
@@ -186,7 +197,87 @@ def test_c10_python_tampered_runtime_fails_before_docker(tmp_path: Path, monkeyp
     monkeypatch.setenv("SW_STAGE3_DAEMON_IMPLEMENTATION", "python")
     result, env = _run_topo(monkeypatch, tmp_path, "rm_topo_direct", {"serialwrap_exe": str(cli)})
     assert (result.verdict, result.reason_code) == ("FAIL", "candidate_unusable"), result
+    assert "runtime 與它的 release manifest 不符" in result.reason
     assert env is None
+
+
+# ---------------------------------------------------------------- C8：以啟動檔啟動的 Python daemon 與候選比對
+
+
+_STATUS = {"pid": 4242, "version": PY_VERSION, "code_fingerprint": PY_FINGERPRINT}
+
+
+def _inspect(monkeypatch: pytest.MonkeyPatch, install: tuple[Path, Path, Path, Path], candidate: Path,
+             image: Path | str, image_sha256: str) -> tuple[dict[str, Any], list[str]]:
+    """以合成的 live 量測跑 ``subject.inspect``；argv 一律是 ``install`` 自己的 daemon 進入點。"""
+    bundle, cli, _launcher, runtime = install
+    row = {"pid": 4242, "image_path": os.path.realpath(image), "image_sha256": image_sha256,
+           "argv": [str(runtime), "-I", "-B", str(bundle / "py" / "serialwrapd.py")],
+           "in_install": Path(os.path.realpath(image)).is_relative_to(os.path.realpath(bundle)), "error": None}
+    monkeypatch.setattr(deployed_content, "live_daemon", lambda pid, root, **_kw: row)
+    identity, refusals, _live = subject.inspect({"candidate_bundle": str(candidate)}, str(cli), dict(_STATUS))
+    return identity, refusals
+
+
+@pytest.mark.memory_only
+def test_c8_launcher_mode_python_daemon_matches_its_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """啟動檔模式的 image 是主機直譯器，雜湊不可能等於 bundle 內的啟動檔；身分相符就不得拒跑。"""
+    install = _make_python_bundle(tmp_path / "inst", launcher_mode=True)
+    candidate = _make_python_bundle(tmp_path / "cand", launcher_mode=True)[0]
+    identity, refusals = _inspect(monkeypatch, install, candidate, python_launcher.LAUNCHER_INTERPRETER, "2" * 64)
+    assert refusals == []
+    assert identity["implementation"] == "python"
+    assert identity["image_sha256"] == "2" * 64
+    assert identity["runtime_sha256"] == python_launcher.LAUNCHER_SHA256
+
+
+@pytest.mark.memory_only
+def test_c8_launcher_mode_tampered_launcher_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """啟動檔被改過（manifest 沒變）時，比的是檔案實際的位元組，必須拒跑。"""
+    install = _make_python_bundle(tmp_path / "inst", launcher_mode=True)
+    candidate = _make_python_bundle(tmp_path / "cand", launcher_mode=True)[0]
+    install[3].write_bytes(b"#!/bin/bash\nexec /tmp/other-python \"$@\"\n")
+    _identity, refusals = _inspect(monkeypatch, install, candidate, python_launcher.LAUNCHER_INTERPRETER, "2" * 64)
+    assert len(refusals) == 1 and "執行檔雜湊" in refusals[0], refusals
+
+
+@pytest.mark.memory_only
+def test_c8_launcher_mode_missing_launcher_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """啟動檔讀不到就是量不到，不得退回比主機直譯器。"""
+    install = _make_python_bundle(tmp_path / "inst", launcher_mode=True)
+    candidate = _make_python_bundle(tmp_path / "cand", launcher_mode=True)[0]
+    install[3].unlink()
+    _identity, refusals = _inspect(monkeypatch, install, candidate, python_launcher.LAUNCHER_INTERPRETER,
+                                   python_launcher.LAUNCHER_SHA256)
+    assert len(refusals) == 1 and "執行檔雜湊 候選為" in refusals[0] and "受測為 unknown" in refusals[0], refusals
+
+
+@pytest.mark.memory_only
+def test_c8_launcher_daemon_never_matches_a_copy_runtime_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """候選是 0.5.2 形狀（直譯器複本）時，主機直譯器即使位元組相同，也不是候選那個安裝包的 daemon。"""
+    install = _make_python_bundle(tmp_path / "inst", launcher_mode=True)
+    candidate = _make_python_bundle(tmp_path / "cand")
+    same_as_copy = _sha256_bytes(candidate[3].read_bytes())
+    _identity, refusals = _inspect(monkeypatch, install, candidate[0], python_launcher.LAUNCHER_INTERPRETER,
+                                   same_as_copy)
+    assert len(refusals) == 1 and "執行檔雜湊" in refusals[0], refusals
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("same_runtime", [True, False], ids=["same", "different"])
+def test_c8_copy_runtime_python_daemon_still_compares_the_image(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                                same_runtime: bool):
+    """直譯器複本的安裝照舊比 image 雜湊，也不多出 ``runtime_sha256``。"""
+    install = _make_python_bundle(tmp_path / "inst")
+    candidate, _cli, _launcher, runtime = _make_python_bundle(tmp_path / "cand")
+    if not same_runtime:
+        document = json.loads((candidate / "release-manifest.json").read_text(encoding="utf-8"))
+        document["components"]["daemon"]["runtime"]["sha256"] = "4" * 64
+        (candidate / "release-manifest.json").write_text(json.dumps(document), encoding="utf-8")
+    identity, refusals = _inspect(monkeypatch, install, candidate, install[3],
+                                  _sha256_bytes(install[3].read_bytes()))
+    assert "runtime_sha256" not in identity
+    assert bool(refusals) is not same_runtime, refusals
 
 
 @pytest.mark.core_portable
