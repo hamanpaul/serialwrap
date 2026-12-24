@@ -1,0 +1,1471 @@
+//! 0.5.3「同一塊板同一時間只能有一個 handle」（裁決 v053 的 O1～O5，issue 384 後續）：開埠在途時的拔除與重插。
+//!
+//! 兩層情況表，每格各自執行、失敗不中斷其他格，結尾逐格印出 `CELL … | PASS`／`FAIL` 再一次判定：
+//!
+//! - actor 層（`CoreHarness`）：測試代替 manager 與開埠工作，依正式送達順序餵事件，並由效果與回條推算「開埠在途或已開啟而
+//!   未確認關閉」的 handle 數。manager 的拔除固定依序送 `DeviceMissing` → `DeviceDetached{Removed}`，重插再送
+//!   `DeviceAttached`；改指送 `DeviceDetached{Rebound}` → `DeviceAttached{新路徑}`。
+//! - manager 層（`ManagerRig`）：真的 `SessionManager`＋可暫停開埠的假裝置，由 open／close 時序算同時開啟的 handle 數。
+//!
+//! 「沒有殘留的在途標記」以行為表達：結算後再送一次重插或 attach 恰好開一次，推進超過停止期限（3 s）後狀態不變。
+
+#![cfg(feature = "test-fakes")]
+
+mod common;
+mod support;
+
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::Duration;
+
+use crossbeam_channel::Receiver;
+use support::*;
+use sw_core::mailbox::{ControlEvent, CustodyClaimOutcome, DetachReason, OpenFailure};
+use sw_core::session_core::{Effect, SessionRequest};
+use sw_core::state_store::LoadedState;
+use sw_pal::traits::{HolderReport, HolderScanStatus, OpenError, PalError, PalErrorKind};
+use sw_proto::pyjson::{PyDict, PyValue};
+use sw_proto::yaml11::{safe_load, YValue};
+
+type ReplyRx = Receiver<Result<PyDict, sw_proto::pycompat::PyErr>>;
+
+/// 逐格執行、收集結果，最後一次判定（失敗時列出所有失敗格）。
+struct Table {
+    name: &'static str,
+    rows: Vec<(String, Result<(), String>)>,
+}
+
+impl Table {
+    fn new(name: &'static str) -> Table {
+        Table {
+            name,
+            rows: Vec::new(),
+        }
+    }
+
+    fn cell(&mut self, label: String, body: impl FnOnce()) {
+        let result = catch_unwind(AssertUnwindSafe(body)).map_err(|panic| {
+            panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "panic".into())
+        });
+        self.rows.push((label, result));
+    }
+
+    fn finish(self) {
+        let mut failed = Vec::new();
+        for (label, result) in &self.rows {
+            match result {
+                Ok(()) => eprintln!("CELL {} | {label} | PASS", self.name),
+                Err(message) => {
+                    let line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                    eprintln!("CELL {} | {label} | FAIL | {line}", self.name);
+                    failed.push(format!("{label}: {message}"));
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{}：{} / {} 格失敗：\n{}",
+            self.name,
+            failed.len(),
+            self.rows.len(),
+            failed.join("\n")
+        );
+    }
+}
+
+fn text(value: &PyValue) -> String {
+    match value {
+        PyValue::Str(text) => text.clone(),
+        PyValue::Null => "None".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// actor 層
+// ---------------------------------------------------------------------------
+
+/// 出生即接管／W6 外部 attach 的帳本 token。
+const TOKEN: u64 = 77;
+const MOVED: &str = "/fake/tty-MOVED";
+const MOVED_2: &str = "/fake/tty-MOVED-2";
+
+/// 在途開埠的來源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// 熱插的一般 attach（ATTACHING）。
+    Hotplug,
+    /// `DETACHED` 上的 `device.attach`（開埠結果前維持 DETACHED）。
+    AttachRpc,
+    /// `device.attach` 已開埠、unreleased 落盤中。
+    AttachCommit,
+    /// issue 300 的 NotFound 自動重試。
+    I300Retry,
+    /// sticky 出生即接管（`ClaimCustody`）。
+    StickyBirth,
+    /// READY 改指、舊 bridge 關閉後的重開。
+    StickyReopen,
+    /// W6 外部 attach（worker 開埠／PROBE 中，等 offer）。
+    External,
+}
+
+const SOURCES: [Source; 7] = [
+    Source::Hotplug,
+    Source::AttachRpc,
+    Source::AttachCommit,
+    Source::I300Retry,
+    Source::StickyBirth,
+    Source::StickyReopen,
+    Source::External,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    /// 拔除。
+    Unplug,
+    /// 拔除後插回同路徑。
+    ReplugSame,
+    /// 拔除後插回新路徑。
+    ReplugNew,
+    /// 別名改指。
+    Retarget,
+    /// 清單判定消失（只有 `DeviceMissing`）。
+    MissingOnly,
+}
+
+const EVENTS: [Event; 5] = [
+    Event::Unplug,
+    Event::ReplugSame,
+    Event::ReplugNew,
+    Event::Retarget,
+    Event::MissingOnly,
+];
+
+/// 在途開埠的結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// 成功交給 actor（拔除落在開埠工作提交之後）。
+    Opened,
+    /// 開埠工作看到取消、自行關閉 handle（落盤中者為落盤失敗）。
+    Cancelled,
+}
+
+struct World {
+    h: CoreHarness,
+    source: Source,
+    /// 裝置清單中的路徑（`None`＝不在線）；`Effect::Reattach` 依此送 `DeviceAttached`。
+    online: Option<String>,
+    /// 在途開埠的路徑。
+    path: String,
+    /// 開埠在途或已開啟而未確認關閉的 handle 數。
+    live: usize,
+    max_live: usize,
+    /// 起始開埠之後送出的開埠路徑。
+    opened: Vec<String>,
+    /// 帳本紀錄是否仍由開埠工作／W6 worker 持有。
+    token_live: bool,
+    waiter: Option<ReplyRx>,
+}
+
+impl World {
+    fn new(source: Source) -> World {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        let mut path = REAL_PATH.to_string();
+        let mut waiter = None;
+        match source {
+            Source::Hotplug => h.attach_device(),
+            Source::AttachRpc | Source::AttachCommit => {
+                h.attach_device();
+                h.feed(ControlEvent::BridgeOpened {
+                    epoch_hint: 0,
+                    result: Err(OpenFailure::Other(PalError::io(5, "open failed"))),
+                });
+                assert_eq!(text(&h.public()["state"]), "DETACHED", "前置：首次開埠失敗");
+                if source == Source::AttachCommit {
+                    h.defer_state_commits();
+                }
+                let (rx, effects) = h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+                assert_eq!(
+                    open_paths(&effects),
+                    vec![REAL_PATH.to_string()],
+                    "前置：attach RPC 開埠"
+                );
+                waiter = Some(rx);
+                if source == Source::AttachCommit {
+                    h.bridge_ok();
+                    assert_eq!(h.pending_state_commit_ids().len(), 1, "前置：落盤中");
+                }
+            }
+            Source::I300Retry => {
+                h.to_ready();
+                h.fake_device.remove();
+                h.feed(ControlEvent::UartIoError {
+                    epoch: h.epoch(),
+                    reason: "SERIAL_READ:5".into(),
+                });
+                let (epoch, stop) = h.pending_stop();
+                h.receipt(epoch, stop).feed();
+                h.feed(ControlEvent::BridgeOpened {
+                    epoch_hint: 0,
+                    result: Err(OpenFailure::NotFound),
+                });
+                assert_eq!(
+                    text(&h.public()["last_error"]),
+                    "ATTACH_FAILED:FileNotFoundError",
+                    "前置：issue 300 候選"
+                );
+                h.add_serial_device(REAL_PATH);
+                let effects = h.advance(Duration::from_secs(1));
+                assert_eq!(
+                    open_paths(&effects),
+                    vec![REAL_PATH.to_string()],
+                    "前置：自動重試開埠"
+                );
+            }
+            Source::StickyBirth => {
+                h.core.init_external_attach(TOKEN, REAL_PATH);
+                let startup = h.core.take_startup_effects();
+                assert_eq!(
+                    open_paths(&startup),
+                    vec![REAL_PATH.to_string()],
+                    "前置：出生即接管"
+                );
+            }
+            Source::StickyReopen => {
+                h.to_ready();
+                h.feed(ControlEvent::DeviceDetached {
+                    by_id: DEVICE_BY_ID.into(),
+                    reason: DetachReason::Rebound,
+                });
+                h.feed(ControlEvent::DeviceAttached {
+                    by_id: DEVICE_BY_ID.into(),
+                    real_path: MOVED_2.into(),
+                });
+                let (epoch, stop) = h.pending_stop();
+                let effects = h.receipt(epoch, stop).feed();
+                assert_eq!(
+                    open_paths(&effects),
+                    vec![MOVED_2.to_string()],
+                    "前置：回條後重開"
+                );
+                path = MOVED_2.to_string();
+            }
+            Source::External => {
+                let (reply, _) = h.rpc_full(SessionRequest::BeginExternalAttach {
+                    token: TOKEN,
+                    by_id: DEVICE_BY_ID.into(),
+                    real_path: REAL_PATH.into(),
+                });
+                assert_eq!(
+                    reply.expect("外部 attach").get("ok"),
+                    Some(&PyValue::Bool(true)),
+                    "前置：接受外部 attach"
+                );
+            }
+        }
+        World {
+            h,
+            source,
+            online: Some(path.clone()),
+            path,
+            live: 1,
+            max_live: 1,
+            opened: Vec::new(),
+            token_live: matches!(source, Source::StickyBirth | Source::External),
+            waiter,
+        }
+    }
+
+    /// 自 `RELEASED` 發起的 `device.attach` 開埠在途。
+    fn released_attach() -> World {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        let (_rx, _) = h.rpc_deferred(release());
+        let (epoch, stop) = h.pending_stop();
+        h.receipt(epoch, stop).feed();
+        assert_eq!(text(&h.public()["state"]), "RELEASED", "前置：已釋放");
+        let (rx, effects) = h.rpc_deferred(SessionRequest::DeviceAttach { force: false });
+        assert_eq!(
+            open_paths(&effects),
+            vec![REAL_PATH.to_string()],
+            "前置：開埠在途"
+        );
+        World {
+            h,
+            source: Source::AttachRpc,
+            online: Some(REAL_PATH.into()),
+            path: REAL_PATH.into(),
+            live: 1,
+            max_live: 1,
+            opened: Vec::new(),
+            token_live: false,
+            waiter: Some(rx),
+        }
+    }
+
+    fn state(&self) -> String {
+        text(&self.h.public()["state"])
+    }
+
+    fn last_error(&self) -> String {
+        text(&self.h.public()["last_error"])
+    }
+
+    /// 餵一個事件，並代替 manager／executor 處理效果到沒有後續為止：開埠計數、`Reattach` 依目前清單送 `DeviceAttached`、
+    /// `ClaimForStop` 立即回饋、`BeginDrain` 的 handle 關閉回條（排在同批其他後續之後）。
+    fn feed(&mut self, event: ControlEvent) {
+        let effects = self.h.feed(event);
+        self.follow(effects);
+    }
+
+    fn follow(&mut self, effects: Vec<Effect>) {
+        let mut queue: VecDeque<Effect> = effects.into();
+        let mut drains = VecDeque::new();
+        loop {
+            let Some(effect) = queue.pop_front() else {
+                let Some((epoch, stop_id)) = drains.pop_front() else {
+                    return;
+                };
+                self.live -= 1;
+                queue.extend(self.h.receipt(epoch, stop_id).feed());
+                continue;
+            };
+            match effect {
+                Effect::OpenBridge { dev, .. } => {
+                    self.live += 1;
+                    self.max_live = self.max_live.max(self.live);
+                    self.opened.push(dev.0);
+                }
+                Effect::ClaimCustody { token, dev, .. } => {
+                    // 認領帳本已持有的 handle（W6 的 offer）不是另開一個。
+                    if !(token == TOKEN && self.token_live) {
+                        self.live += 1;
+                        self.max_live = self.max_live.max(self.live);
+                    }
+                    self.opened.push(dev.0);
+                }
+                Effect::Reattach { by_id, .. } => {
+                    if let Some(real_path) = self.online.clone() {
+                        queue.extend(
+                            self.h
+                                .feed(ControlEvent::DeviceAttached { by_id, real_path }),
+                        );
+                    }
+                }
+                Effect::ClaimForStop { token, .. } => {
+                    let outcome = if self.token_live {
+                        CustodyClaimOutcome::Cancelled
+                    } else {
+                        CustodyClaimOutcome::Gone
+                    };
+                    queue.extend(self.h.feed(ControlEvent::CustodyClaimed { token, outcome }));
+                }
+                Effect::BeginDrain { stop_id, epoch } => drains.push_back((epoch, stop_id)),
+                _ => {}
+            }
+        }
+    }
+
+    fn rpc(&mut self, request: SessionRequest) -> ReplyRx {
+        let (rx, effects) = self.h.rpc_deferred(request);
+        self.follow(effects);
+        rx
+    }
+
+    fn missing(&mut self) {
+        self.online = None;
+        self.feed(ControlEvent::DeviceMissing);
+    }
+
+    fn unplug(&mut self) {
+        self.missing();
+        self.removed();
+    }
+
+    fn removed(&mut self) {
+        self.online = None;
+        self.feed(ControlEvent::DeviceDetached {
+            by_id: DEVICE_BY_ID.into(),
+            reason: DetachReason::Removed,
+        });
+    }
+
+    fn plug(&mut self, path: &str) {
+        self.online = Some(path.into());
+        self.feed(ControlEvent::DeviceAttached {
+            by_id: DEVICE_BY_ID.into(),
+            real_path: path.into(),
+        });
+    }
+
+    fn retarget(&mut self, path: &str) {
+        self.online = Some(path.into());
+        self.feed(ControlEvent::DeviceDetached {
+            by_id: DEVICE_BY_ID.into(),
+            reason: DetachReason::Rebound,
+        });
+        self.plug(path);
+    }
+
+    /// 起始的在途開埠結算。
+    fn settle(&mut self, outcome: Outcome) {
+        match (self.source, outcome) {
+            (Source::AttachCommit, _) => {
+                let id = self.h.pending_state_commit_ids()[0];
+                let effects = if outcome == Outcome::Opened {
+                    self.h.complete_state_commit(id)
+                } else {
+                    self.h.feed(ControlEvent::StateCommitted {
+                        commit_id: id,
+                        result: Err(PalError::io(28, "No space left on device")),
+                    })
+                };
+                self.follow(effects);
+            }
+            (Source::External, _) => {
+                if outcome == Outcome::Opened {
+                    // worker 在取消前已把 handle 存回帳本並送出 offer。
+                    self.feed(ControlEvent::CustodyOffer { token: TOKEN });
+                }
+                let claimed = !self.opened.is_empty();
+                self.live -= 1;
+                self.token_live = false;
+                self.feed(ControlEvent::CustodyTerminal {
+                    token: TOKEN,
+                    closed: true,
+                    error: None,
+                });
+                if claimed {
+                    self.feed(ControlEvent::BridgeOpened {
+                        epoch_hint: 0,
+                        result: Err(OpenFailure::CloseBlocked),
+                    });
+                }
+            }
+            (_, Outcome::Opened) => {
+                let opened = self.h.opened_bridge(&self.path.clone());
+                self.token_live = false;
+                self.feed(ControlEvent::BridgeOpened {
+                    epoch_hint: 0,
+                    result: Ok(opened),
+                });
+            }
+            (_, Outcome::Cancelled) => self.settle_failed(OpenFailure::Cancelled),
+        }
+    }
+
+    /// 起始的在途開埠以 `failure` 結束（沒有 handle 交給 actor）。
+    fn settle_failed(&mut self, failure: OpenFailure) {
+        self.live -= 1;
+        if self.token_live {
+            self.token_live = false;
+            self.feed(ControlEvent::CustodyTerminal {
+                token: TOKEN,
+                closed: true,
+                error: None,
+            });
+        }
+        self.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Err(failure),
+        });
+    }
+
+    fn assert_single(&self, what: &str) {
+        assert!(
+            self.max_live <= 1,
+            "{what}：同時最多一個 handle，實際 {}：開埠 {:?}",
+            self.max_live,
+            self.opened
+        );
+    }
+
+    fn assert_detached(&self, what: &str, last_error: &str) {
+        assert_eq!(self.state(), "DETACHED", "{what}：最終狀態");
+        assert_eq!(self.last_error(), last_error, "{what}：last_error");
+        assert_eq!(self.live, 0, "{what}：沒有殘留 handle");
+        assert_eq!(
+            self.h.public()["drain_stalled"],
+            PyValue::Bool(false),
+            "{what}：drain_stalled"
+        );
+    }
+
+    /// 結算並收斂為 DETACHED：沒有新開埠，推進超過停止期限後不變。
+    fn assert_settled_detached(&mut self, what: &str, last_error: &str) {
+        assert_eq!(self.opened, Vec::<String>::new(), "{what}：不得另開");
+        self.assert_detached(what, last_error);
+        let effects = self.h.advance(Duration::from_secs(4));
+        self.follow(effects);
+        assert_eq!(
+            self.opened,
+            Vec::<String>::new(),
+            "{what}：期限過後不得另開"
+        );
+        self.assert_detached(what, last_error);
+    }
+
+    /// 沒有殘留在途標記：重插恰好開一次。
+    fn assert_replug_opens_once(&mut self, what: &str, path: &str) {
+        self.plug(path);
+        assert_eq!(
+            self.opened,
+            vec![path.to_string()],
+            "{what}：重插恰好開一次"
+        );
+        assert_eq!(self.state(), "ATTACHING", "{what}：重插後");
+        assert_eq!(self.last_error(), "None", "{what}：重插後 last_error");
+        self.assert_single(what);
+    }
+
+    /// 插回後的收斂：舊的結算後恰好以 `path` 重開一次，且不再另開。
+    fn assert_reopened_once(&mut self, what: &str, path: &str) {
+        assert_eq!(
+            self.opened,
+            vec![path.to_string()],
+            "{what}：結算後恰好重開一次"
+        );
+        assert_eq!(self.state(), "ATTACHING", "{what}：重開中");
+        assert_eq!(self.last_error(), "None", "{what}：重開後 last_error");
+        assert_eq!(self.live, 1, "{what}：只剩重開的 handle");
+        let effects = self.h.advance(Duration::from_secs(4));
+        self.follow(effects);
+        assert_eq!(
+            self.opened.len(),
+            1,
+            "{what}：期限過後不得再開：{:?}",
+            self.opened
+        );
+        // 重開的那一個正常接手。
+        let opened = self.h.opened_bridge(path);
+        self.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Ok(opened),
+        });
+        assert_eq!(self.live, 1, "{what}：重開的 handle 由 session 接手");
+        assert_eq!(
+            text(&self.h.public()["attached_real_path"]),
+            path,
+            "{what}：接手的路徑"
+        );
+        self.assert_single(what);
+    }
+
+    /// 開埠在途時改指（issue 384 的規則照舊）。被取消的開埠收斂為 DETACHED＋DEVICE_REBOUND_REQUIRED，不自動開新路徑，之後
+    /// 手動 attach 恰好開一次；取消之前就已成功交給 actor 的一般開埠先排空舊 handle，再以新路徑接回一次（0.5.2）。
+    fn assert_retargeted(&mut self, what: &str, outcome: Outcome, path: &str) {
+        let handed_over = self.source == Source::AttachCommit
+            || outcome == Outcome::Opened
+                && !matches!(self.source, Source::StickyBirth | Source::External);
+        if self.waiter.is_some() {
+            let _ = self.take_reply(what);
+        }
+        if handed_over {
+            self.assert_reopened_once(what, path);
+            return;
+        }
+        self.assert_settled_detached(what, "DEVICE_REBOUND_REQUIRED");
+        let _rx = self.rpc(SessionRequest::SessionAttach);
+        assert_eq!(
+            self.opened,
+            vec![path.to_string()],
+            "{what}：手動 attach 開新路徑一次"
+        );
+        self.assert_single(what);
+    }
+
+    fn take_reply(&mut self, what: &str) -> Result<PyDict, String> {
+        self.waiter
+            .as_ref()
+            .expect("attach RPC")
+            .try_recv()
+            .unwrap_or_else(|_| panic!("{what}：等待中的 attach RPC 必須收到回覆"))
+            .map_err(|error| error.message)
+    }
+}
+
+fn open_paths(effects: &[Effect]) -> Vec<String> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::OpenBridge { dev, .. } | Effect::ClaimCustody { dev, .. } => {
+                Some(dev.0.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn release() -> SessionRequest {
+    SessionRequest::Release {
+        source: "cli".into(),
+        reason: PyValue::Null,
+    }
+}
+
+fn error_code(reply: &PyDict) -> String {
+    text(reply.get("error_code").unwrap_or(&PyValue::Null))
+}
+
+/// 主表：在途開埠的來源 × 期間的裝置事件 × 開埠結果。
+#[test]
+fn v053_single_handle_open_in_flight_matrix() {
+    let mut table = Table::new("matrix");
+    for source in SOURCES {
+        for event in EVENTS {
+            for outcome in [Outcome::Opened, Outcome::Cancelled] {
+                let label = format!("{source:?} × {event:?} × {outcome:?}");
+                table.cell(label.clone(), || {
+                    let mut w = World::new(source);
+                    let before = w.state();
+                    let prior = w.last_error();
+                    match event {
+                        Event::Unplug => w.unplug(),
+                        Event::ReplugSame => {
+                            w.unplug();
+                            let path = w.path.clone();
+                            w.plug(&path);
+                        }
+                        Event::ReplugNew => {
+                            w.unplug();
+                            w.plug(MOVED);
+                        }
+                        Event::Retarget => w.retarget(MOVED),
+                        Event::MissingOnly => {
+                            w.missing();
+                            // O5：清單判定消失不得直接改狀態，等在途結算。
+                            assert_eq!(w.state(), before, "{label}：結算前狀態不變");
+                        }
+                    }
+                    // O1／O3：在途開埠結算前不得另開。
+                    assert_eq!(w.opened, Vec::<String>::new(), "{label}：結算前不得另開");
+                    w.settle(outcome);
+                    w.assert_single(&label);
+                    match event {
+                        Event::Unplug => {
+                            w.assert_settled_detached(&label, "DEVICE_REMOVED");
+                            if w.waiter.is_some() && outcome == Outcome::Opened {
+                                let reply = w.take_reply(&label).expect("attach 回覆");
+                                assert_eq!(error_code(&reply), "DEVICE_NOT_PRESENT", "{label}");
+                            } else if w.waiter.is_some() {
+                                let _ = w.take_reply(&label);
+                            }
+                            let path = w.path.clone();
+                            w.assert_replug_opens_once(&label, &path);
+                        }
+                        Event::ReplugSame | Event::ReplugNew => {
+                            if w.waiter.is_some() {
+                                let _ = w.take_reply(&label);
+                            }
+                            let path = w.online.clone().expect("在線");
+                            w.assert_reopened_once(&label, &path);
+                        }
+                        Event::Retarget => {
+                            w.assert_retargeted(&label, outcome, MOVED);
+                        }
+                        Event::MissingOnly => {
+                            let expected = if prior == "None" {
+                                "DEVICE_NOT_FOUND".to_string()
+                            } else {
+                                prior.clone()
+                            };
+                            w.assert_settled_detached(&label, &expected);
+                            // 之後才到的 `DeviceDetached`：O4。
+                            w.removed();
+                            w.assert_detached(&label, "DEVICE_REMOVED");
+                            let path = w.path.clone();
+                            w.assert_replug_opens_once(&label, &path);
+                        }
+                    }
+                });
+            }
+        }
+    }
+    table.finish();
+}
+
+/// 拔除後在途開埠以各種失敗結束：結果相同（O2），不進 issue 300 的重試、不寫 `ATTACH_FAILED`。
+#[test]
+fn v053_single_handle_removed_open_failures_converge() {
+    type Failure = (&'static str, fn() -> OpenFailure);
+    // 等待中的 `device.attach` 回覆（未插回／插回同路徑）見 `replies`，照 Python `attach_device`
+    // （`origin/main:sw_core/session_manager.py:3510-3567`、`:3576-3631`）：取得 handle 後重驗裝置，不在或路徑不同為
+    // DEVICE_NOT_PRESENT，路徑相同但作業已取消為 SESSION_RECOVERING；開埠本身失敗照其原因回覆。
+    let failures: [Failure; 5] = [
+        ("Cancelled", || OpenFailure::Cancelled),
+        ("CloseBlocked", || OpenFailure::CloseBlocked),
+        ("NotFound", || OpenFailure::NotFound),
+        ("Held", || {
+            OpenFailure::Held(HolderReport {
+                pids: vec![4242],
+                holder_unknown: false,
+                status: HolderScanStatus::Ok,
+            })
+        }),
+        ("Other", || {
+            OpenFailure::Other(PalError::io(5, "open failed"))
+        }),
+    ];
+    let replies = |name: &str| match name {
+        "NotFound" => ("DEVICE_NOT_PRESENT", "DEVICE_NOT_PRESENT"),
+        "Held" => ("DEVICE_STILL_HELD", "DEVICE_STILL_HELD"),
+        "Other" => ("SESSION_RECOVERING", "SESSION_RECOVERING"),
+        _ => ("DEVICE_NOT_PRESENT", "SESSION_RECOVERING"),
+    };
+    let mut table = Table::new("failures");
+    for source in [
+        Source::Hotplug,
+        Source::AttachRpc,
+        Source::I300Retry,
+        Source::StickyReopen,
+    ] {
+        for (name, failure) in failures {
+            for replug in [false, true] {
+                let label = format!("{source:?} × {name} × 插回={replug}");
+                table.cell(label.clone(), || {
+                    let mut w = World::new(source);
+                    let path = w.path.clone();
+                    w.unplug();
+                    if replug {
+                        w.plug(&path);
+                    }
+                    w.settle_failed(failure());
+                    if w.waiter.is_some() {
+                        let reply = w.take_reply(&label).expect("attach 回覆");
+                        let (absent, same_path) = replies(name);
+                        let expected = if replug { same_path } else { absent };
+                        assert_eq!(error_code(&reply), expected, "{label}：{reply:?}");
+                    }
+                    if replug {
+                        w.assert_reopened_once(&label, &path);
+                    } else {
+                        w.assert_settled_detached(&label, "DEVICE_REMOVED");
+                        w.assert_replug_opens_once(&label, &path);
+                    }
+                });
+            }
+        }
+    }
+    table.finish();
+}
+
+/// 較長的事件順序，以及與 release、shutdown、clear、其他 attach 入口的交錯。
+#[test]
+fn v053_single_handle_event_sequences() {
+    let mut table = Table::new("sequences");
+    for source in SOURCES {
+        for outcome in [Outcome::Opened, Outcome::Cancelled] {
+            table.cell(
+                format!("{source:?} × 拔→插→拔 × {outcome:?}"),
+                || {
+                    let mut w = World::new(source);
+                    let path = w.path.clone();
+                    w.unplug();
+                    w.plug(&path);
+                    w.unplug();
+                    w.settle(outcome);
+                    w.assert_single("拔→插→拔");
+                    w.assert_settled_detached("拔→插→拔", "DEVICE_REMOVED");
+                    w.assert_replug_opens_once("拔→插→拔", &path);
+                },
+            );
+            table.cell(
+                format!("{source:?} × 拔→插→改指 × {outcome:?}"),
+                || {
+                    let mut w = World::new(source);
+                    let path = w.path.clone();
+                    w.unplug();
+                    w.plug(&path);
+                    w.retarget(MOVED);
+                    w.settle(outcome);
+                    w.assert_retargeted("拔→插→改指", outcome, MOVED);
+                },
+            );
+            table.cell(
+                format!("{source:?} × 改指→拔→插 × {outcome:?}"),
+                || {
+                    let mut w = World::new(source);
+                    w.retarget(MOVED);
+                    w.unplug();
+                    w.plug(MOVED);
+                    assert_eq!(w.opened, Vec::<String>::new(), "結算前不得另開");
+                    w.settle(outcome);
+                    w.assert_reopened_once("改指→拔→插", MOVED);
+                },
+            );
+            for replug in [false, true] {
+                table.cell(
+                    format!("{source:?} × 拔（插回={replug}）→release × {outcome:?}"),
+                    || {
+                        let mut w = World::new(source);
+                        let path = w.path.clone();
+                        w.unplug();
+                        if replug {
+                            w.plug(&path);
+                        }
+                        let rx = w.rpc(release());
+                        w.settle(outcome);
+                        if let Some(id) = w.h.pending_state_commit_ids().last().copied() {
+                            let effects = w.h.complete_state_commit(id);
+                            w.follow(effects);
+                        }
+                        let reply = rx
+                            .try_recv()
+                            .expect("在途結算後 release 必須回覆")
+                            .expect("release 回覆");
+                        assert_eq!(reply.get("ok"), Some(&PyValue::Bool(true)), "{reply:?}");
+                        assert_eq!(w.state(), "RELEASED");
+                        assert_eq!(w.opened, Vec::<String>::new(), "release 後不得另開");
+                        assert_eq!(w.live, 0, "release 後沒有殘留 handle");
+                        w.assert_single("release");
+                    },
+                );
+                table.cell(
+                    format!("{source:?} × 拔（插回={replug}）→shutdown × {outcome:?}"),
+                    || {
+                        let mut w = World::new(source);
+                        let path = w.path.clone();
+                        w.unplug();
+                        if replug {
+                            w.plug(&path);
+                        }
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        w.feed(ControlEvent::Shutdown { reply: tx });
+                        w.settle(outcome);
+                        assert!(rx.try_recv().is_ok(), "在途結算後 shutdown 必須回覆");
+                        assert_eq!(w.opened, Vec::<String>::new(), "shutdown 後不得另開");
+                        assert_eq!(w.live, 0, "shutdown 後沒有殘留 handle");
+                        w.assert_single("shutdown");
+                    },
+                );
+            }
+        }
+    }
+    // clear 在途時拔除再插回：停止結算後以重插接回一次（O3），不得丟掉插回。
+    for source in [Source::Hotplug, Source::I300Retry, Source::StickyReopen] {
+        for outcome in [Outcome::Opened, Outcome::Cancelled] {
+            table.cell(
+                format!("{source:?} × clear→拔→插 × {outcome:?}"),
+                || {
+                    let mut w = World::new(source);
+                    let path = w.path.clone();
+                    let rx = w.rpc(SessionRequest::Clear);
+                    w.unplug();
+                    w.plug(&path);
+                    w.settle(outcome);
+                    assert!(rx.try_recv().is_ok(), "clear 必須回覆");
+                    w.assert_reopened_once("clear→拔→插", &path);
+                },
+            );
+            table.cell(
+                format!("{source:?} × 只有 DeviceDetached→插 × {outcome:?}"),
+                || {
+                    let mut w = World::new(source);
+                    let path = w.path.clone();
+                    w.removed();
+                    w.plug(&path);
+                    assert_eq!(w.opened, Vec::<String>::new(), "結算前不得另開");
+                    w.settle(outcome);
+                    w.assert_reopened_once("只有 DeviceDetached→插", &path);
+                },
+            );
+        }
+    }
+    // 拔除又插回後，其他開埠入口在結算前都不得另開。
+    for source in SOURCES {
+        for (name, request) in [
+            ("session.attach", SessionRequest::SessionAttach),
+            (
+                "device.attach",
+                SessionRequest::DeviceAttach { force: true },
+            ),
+            (
+                "session.recover",
+                SessionRequest::Recover {
+                    timeout_s: 1.0,
+                    force: false,
+                },
+            ),
+        ] {
+            table.cell(format!("{source:?} × 拔→插→{name}"), || {
+                let mut w = World::new(source);
+                let path = w.path.clone();
+                w.unplug();
+                w.plug(&path);
+                let _rx = w.rpc(request);
+                assert_eq!(w.opened, Vec::<String>::new(), "{name}：結算前不得另開");
+                w.settle(Outcome::Opened);
+                w.assert_reopened_once(name, &path);
+            });
+        }
+    }
+    // 沒有拔除、只有重複的在線通知：不得在途中另開，原本的開埠照常接手。
+    for source in [Source::Hotplug, Source::AttachRpc, Source::StickyBirth] {
+        table.cell(format!("{source:?} × 重複 DeviceAttached"), || {
+            let mut w = World::new(source);
+            let path = w.path.clone();
+            w.plug(&path);
+            w.plug(&path);
+            assert_eq!(w.opened, Vec::<String>::new(), "在途時不得另開");
+            w.settle(Outcome::Opened);
+            assert_eq!(w.opened, Vec::<String>::new(), "不得另開");
+            assert_eq!(w.state(), "ATTACHING", "原本的開埠照常接手");
+            assert_eq!(w.live, 1);
+            w.assert_single("重複 DeviceAttached");
+        });
+    }
+    table.finish();
+}
+
+/// `RELEASED` 上發起的 `device.attach`：在途時拔除、改指都不接手（Python `attach_device` 的 `invalid_reason="device"`），
+/// 維持 RELEASED、不自動接回。
+#[test]
+fn v053_single_handle_released_attach_in_flight() {
+    let mut table = Table::new("released");
+    for (name, event) in [
+        ("拔除", Event::Unplug),
+        ("拔除後插回同路徑", Event::ReplugSame),
+        ("拔除後插回新路徑", Event::ReplugNew),
+        ("改指", Event::Retarget),
+        ("只有清單判定消失", Event::MissingOnly),
+    ] {
+        table.cell(name.into(), || {
+            let mut w = World::released_attach();
+            match event {
+                Event::Unplug => w.unplug(),
+                Event::ReplugSame => {
+                    w.unplug();
+                    w.plug(REAL_PATH);
+                }
+                Event::ReplugNew => {
+                    w.unplug();
+                    w.plug(MOVED);
+                }
+                Event::Retarget => w.retarget(MOVED),
+                Event::MissingOnly => w.missing(),
+            }
+            assert_eq!(w.state(), "RELEASED", "{name}：結算前");
+            assert_eq!(w.opened, Vec::<String>::new(), "{name}：結算前不得另開");
+            w.settle(Outcome::Opened);
+            let reply = w.take_reply(name).expect("attach 回覆");
+            assert_eq!(
+                reply.get("ok"),
+                Some(&PyValue::Bool(false)),
+                "{name}：{reply:?}"
+            );
+            assert_eq!(w.state(), "RELEASED", "{name}：最終狀態");
+            assert_eq!(w.last_error(), "RELEASED", "{name}：last_error");
+            assert_eq!(w.live, 0, "{name}：handle 已關閉");
+            assert_eq!(w.opened, Vec::<String>::new(), "{name}：不自動接回");
+            w.assert_single(name);
+        });
+    }
+    // 改指的 `DeviceDetached` 已到、`DeviceAttached` 未到時開埠成功：舊路徑的 handle 不得接手。
+    table.cell("改指兩個事件之間開埠成功".into(), || {
+        let mut w = World::released_attach();
+        w.feed(ControlEvent::DeviceDetached {
+            by_id: DEVICE_BY_ID.into(),
+            reason: DetachReason::Rebound,
+        });
+        w.settle(Outcome::Opened);
+        w.plug(MOVED);
+        assert_eq!(w.state(), "RELEASED");
+        assert_eq!(w.live, 0, "舊路徑的 handle 已關閉");
+        assert_eq!(w.opened, Vec::<String>::new());
+    });
+    table.finish();
+}
+
+/// O4：`DETACHED`（沒有開埠在途）收到拔除寫 `DEVICE_REMOVED`；契約標為終局的錯誤不覆寫。逐一走過契約中允許出現在
+/// `DETACHED` 的每一個值，判準直接取自 `contracts/session_last_errors.yaml` 的 `terminal`，不另列清單。
+#[test]
+fn v053_detached_removal_records_device_removed_unless_terminal() {
+    let contract = common::repo_path("contracts/session_last_errors.yaml");
+    let contract = safe_load(&std::fs::read_to_string(contract).expect("契約檔")).expect("契約");
+    let field = |value: &YValue, key: &str| match value {
+        YValue::Map(map) => map.get_str(key).cloned(),
+        _ => None,
+    };
+    let Some(YValue::Seq(values)) = field(&contract, "values") else {
+        panic!("契約缺少 values");
+    };
+    let mut table = Table::new("detached");
+    let mut seen = [0usize; 2];
+    for value in &values {
+        let Some(YValue::Str(name)) = field(value, "value") else {
+            panic!("契約值缺少 value");
+        };
+        let Some(YValue::Seq(states)) = field(value, "states") else {
+            panic!("{name} 缺少 states");
+        };
+        if !states
+            .iter()
+            .any(|state| matches!(state, YValue::Str(state) if state == "DETACHED"))
+        {
+            continue;
+        }
+        let Some(YValue::Bool(terminal)) = field(value, "terminal") else {
+            panic!("{name} 缺少 terminal");
+        };
+        seen[usize::from(terminal)] += 1;
+        let error = name.replace(":*", ":OSError");
+        table.cell(format!("{error}（terminal={terminal}）"), || {
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            h.attach_device();
+            h.feed(ControlEvent::BridgeOpened {
+                epoch_hint: 0,
+                result: Err(OpenFailure::Other(PalError::io(5, "open failed"))),
+            });
+            h.core.set_last_error_for_test(Some(&error), None);
+            h.feed(ControlEvent::DeviceMissing);
+            h.feed(ControlEvent::DeviceDetached {
+                by_id: DEVICE_BY_ID.into(),
+                reason: DetachReason::Removed,
+            });
+            assert_eq!(text(&h.public()["state"]), "DETACHED");
+            let expected = if terminal { &error } else { "DEVICE_REMOVED" };
+            assert_eq!(text(&h.public()["last_error"]), expected);
+        });
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "兩類都要涵蓋：{seen:?}");
+    table.cell("開埠失敗 ATTACH_FAILED".into(), || {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.attach_device();
+        h.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Err(OpenFailure::NotFound),
+        });
+        h.feed(ControlEvent::DeviceMissing);
+        h.feed(ControlEvent::DeviceDetached {
+            by_id: DEVICE_BY_ID.into(),
+            reason: DetachReason::Removed,
+        });
+        assert_eq!(text(&h.public()["last_error"]), "DEVICE_REMOVED");
+        let effects = h.advance(Duration::from_secs(20));
+        assert_eq!(
+            open_paths(&effects),
+            Vec::<String>::new(),
+            "已拔除不再自動重試"
+        );
+    });
+    table.cell("別的 by_id 的拔除不影響本 session".into(), || {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.attach_device();
+        h.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Err(OpenFailure::Other(PalError::io(5, "open failed"))),
+        });
+        let before = text(&h.public()["last_error"]);
+        h.feed(ControlEvent::DeviceDetached {
+            by_id: "/fake/other".into(),
+            reason: DetachReason::Removed,
+        });
+        assert_eq!(text(&h.public()["last_error"]), before);
+    });
+    table.finish();
+}
+
+// ---------------------------------------------------------------------------
+// manager 層：真的 SessionManager＋可暫停開埠的假裝置
+// ---------------------------------------------------------------------------
+
+const RPC: Duration = Duration::from_secs(5);
+const RIG_BY_ID: &str = "/s/by-id/usb-A";
+const RIG_OLD: &str = "/dev/ttyOLD";
+const RIG_REOPENED: &str = "/dev/ttyREOPENED";
+const RIG_NEW: &str = "/dev/ttyMOVED";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RigSource {
+    /// YAML target 的熱插 attach。
+    Hotplug,
+    /// `device.attach` RPC。
+    AttachRpc,
+    /// issue 300 的 NotFound 自動重試。
+    I300Retry,
+    /// sticky 出生即接管。
+    StickyBirth,
+    /// sticky session 改指後的重開。
+    StickyReopen,
+    /// fallback session 重插時的再偵測（W6 外部 attach）。
+    External,
+}
+
+/// 開埠停在哪裡。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Window {
+    /// 已登記帳本、停在開啟裝置。
+    Opening,
+    /// 開埠效果已發出、尚未登記帳本或取用 handle。
+    PreTake,
+}
+
+/// 可放行的暫停點；測試失敗（unwind）時也會放行，避免開埠執行緒留住。
+struct Pause {
+    serial: std::sync::Arc<RigSerial>,
+    gate: Option<String>,
+    resume: Option<crossbeam_channel::Sender<()>>,
+}
+
+impl Pause {
+    fn resume(&mut self) {
+        if let Some(path) = self.gate.take() {
+            self.serial.release_open(&path);
+        }
+        if let Some(tx) = self.resume.take() {
+            let _ = tx.try_send(());
+        }
+    }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.resume();
+    }
+}
+
+type AttachThread = std::thread::JoinHandle<Result<PyDict, sw_proto::pycompat::PyErr>>;
+
+struct RigWorld {
+    source: RigSource,
+    m: ManagerRig,
+    pause: Pause,
+    by_id: String,
+    /// 在途開埠的路徑。
+    path: String,
+    /// 起始在途開埠之前的 open／close 事件數。
+    base: usize,
+    attach: Option<AttachThread>,
+}
+
+impl RigWorld {
+    /// 安裝暫停點、以 `start` 觸發開埠並等它停住。
+    fn pause_at(
+        m: &ManagerRig,
+        window: Window,
+        source: RigSource,
+        by_id: &str,
+        path: &str,
+        start: impl FnOnce(),
+    ) -> Pause {
+        match window {
+            Window::Opening => {
+                m.serial.block_open(path);
+                let pause = Pause {
+                    serial: m.serial.clone(),
+                    gate: Some(path.into()),
+                    resume: None,
+                };
+                let before = m.serial.open_attempts(path);
+                start();
+                wait_until("開埠停在閘門", || {
+                    m.serial.open_attempts(path) == before + 1
+                });
+                pause
+            }
+            Window::PreTake => {
+                let (enter_tx, enter_rx) = crossbeam_channel::bounded(1);
+                let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+                let hook = Box::new(move || {
+                    let _ = enter_tx.send(());
+                    let _ = resume_rx.recv();
+                });
+                if source == RigSource::External {
+                    m.mgr
+                        .set_external_attach_pre_register_hook_for_test(by_id, hook);
+                } else {
+                    m.mgr.set_open_bridge_pre_take_hook_for_test(hook);
+                }
+                let pause = Pause {
+                    serial: m.serial.clone(),
+                    gate: None,
+                    resume: Some(resume_tx),
+                };
+                start();
+                enter_rx.recv_timeout(RPC).expect("開埠停在登記前");
+                pause
+            }
+        }
+    }
+
+    fn new(source: RigSource, window: Window) -> RigWorld {
+        let sticky = || {
+            let mut loaded = LoadedState::default();
+            loaded
+                .profile_detected
+                .insert(RIG_BY_ID.to_string(), "t".to_string());
+            let m = ManagerRig::with(&manager_yaml(&[]), loaded, None);
+            let device = m.add_device_at(RIG_BY_ID, RIG_OLD);
+            install_shell_replies(&device);
+            m
+        };
+        let mut path = RIG_OLD.to_string();
+        let mut attach = None;
+        let mut base = 0;
+        let (m, pause) = match source {
+            RigSource::Hotplug => {
+                let m = ManagerRig::single_target(SHELL_PROFILE);
+                let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
+                    m.mgr.update_devices(&m.snapshot());
+                });
+                (m, pause)
+            }
+            RigSource::AttachRpc => {
+                let m = ManagerRig::single_target(SHELL_PROFILE);
+                m.serial.fail_next_open(
+                    RIG_OLD,
+                    OpenError::Other(PalError::plain(PalErrorKind::Io, "open failed")),
+                );
+                m.mgr.update_devices(&m.snapshot());
+                m.wait_state("COM0", "DETACHED");
+                let sid = m.mgr.resolve("COM0").expect("COM0");
+                let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
+                    let mgr = m.mgr.clone();
+                    attach = Some(std::thread::spawn(move || {
+                        mgr.route(&sid, SessionRequest::DeviceAttach { force: true }, RPC)
+                    }));
+                });
+                (m, pause)
+            }
+            RigSource::I300Retry => {
+                let m = ManagerRig::single_target(SHELL_PROFILE).ready();
+                m.serial.fail_next_open(
+                    RIG_OLD,
+                    OpenError::NotFound(PalError::plain(PalErrorKind::NotFound, "No such device")),
+                );
+                m.device(RIG_OLD).remove();
+                wait_until("I/O 錯誤後重開得到 NotFound", || {
+                    m.session_last_error("COM0").as_deref()
+                        == Some("ATTACH_FAILED:FileNotFoundError")
+                });
+                let device = m.serial.add_device(RIG_OLD);
+                install_shell_replies(&device);
+                base = m.events().len();
+                let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
+                    m.clock.advance(Duration::from_secs(1));
+                });
+                (m, pause)
+            }
+            RigSource::StickyBirth => {
+                assert_eq!(window, Window::PreTake, "出生即接管的 handle 已由帳本持有");
+                let m = sticky();
+                let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
+                    m.mgr.update_devices(&m.snapshot());
+                });
+                (m, pause)
+            }
+            RigSource::StickyReopen => {
+                let m = sticky();
+                m.mgr.update_devices(&m.snapshot());
+                m.wait_state("COM0", "READY");
+                path = RIG_REOPENED.to_string();
+                let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
+                    m.retarget_by_id_no_wait(RIG_BY_ID, RIG_REOPENED);
+                });
+                (m, pause)
+            }
+            RigSource::External => {
+                let m = ManagerRig::templates_only();
+                m.add_device_at(RIG_BY_ID, RIG_OLD);
+                m.mgr.update_devices(&m.snapshot());
+                assert_eq!(m.wait_profile_source("COM0"), "fallback");
+                m.wait_state("COM0", "ATTACHED");
+                m.mgr.update_devices(&[]);
+                m.wait_state("COM0", "DETACHED");
+                base = m.events().len();
+                let pause = Self::pause_at(&m, window, source, RIG_BY_ID, &path, || {
+                    m.mgr.update_devices(&m.snapshot());
+                });
+                (m, pause)
+            }
+        };
+        RigWorld {
+            source,
+            m,
+            pause,
+            by_id: RIG_BY_ID.into(),
+            path,
+            base,
+            attach,
+        }
+    }
+
+    /// 接回後的狀態：fallback session 的裝置沒有 prompt 回應時停在 ATTACHED，其他來源登入成 READY。
+    fn reconnected(&self) -> &'static str {
+        if self.source == RigSource::External {
+            "ATTACHED"
+        } else {
+            "READY"
+        }
+    }
+
+    /// actor 已處理完先前送出的所有控制事件。
+    fn barrier(&self) {
+        let sid = self.m.mgr.resolve("COM0").expect("COM0");
+        self.m
+            .mgr
+            .route(&sid, SessionRequest::GetState, RPC)
+            .expect("actor 屏障");
+    }
+
+    fn state(&self) -> String {
+        self.m.state_of("COM0").unwrap_or_default()
+    }
+
+    fn last_error(&self) -> String {
+        self.m
+            .session_last_error("COM0")
+            .unwrap_or_else(|| "None".into())
+    }
+
+    /// 起始在途開埠之後，時序中同時開啟的最大 handle 數與結尾仍開啟的數目。
+    fn handles(&self) -> (usize, usize) {
+        let events = self.m.events();
+        let (mut live, mut max) = (0usize, 0usize);
+        for (index, event) in events.iter().enumerate() {
+            if event.starts_with("open:") {
+                live += 1;
+                if index >= self.base {
+                    max = max.max(live);
+                }
+            } else if event.starts_with("close:") {
+                live = live.saturating_sub(1);
+            }
+        }
+        (max, live)
+    }
+
+    /// 等到 `state`／`last_error`、結尾 handle 數與沒有在途作業同時成立。
+    fn wait_final(&self, what: &str, state: &str, last_error: &str, live: usize) {
+        let settled = || {
+            self.state() == state
+                && self.last_error() == last_error
+                && self.handles().1 == live
+                && self.m.mgr.custody_for_test(&self.by_id).is_none()
+                && !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
+        };
+        let deadline = std::time::Instant::now() + RPC;
+        while !settled() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}：等不到 {state}/{last_error}/handle={live}：實際 {}/{}/handle={:?}，時序 {:?}",
+                self.state(),
+                self.last_error(),
+                self.handles(),
+                self.m.events()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.barrier();
+        assert_eq!(self.state(), state, "{what}：屏障後狀態");
+        assert!(
+            self.handles().0 <= 1,
+            "{what}：同時最多一個 handle：{:?}",
+            self.m.events()
+        );
+    }
+}
+
+/// manager 層主表：開埠來源 × 停住的位置 × 期間的裝置事件。
+#[test]
+fn v053_single_handle_manager_matrix() {
+    let mut table = Table::new("manager");
+    for (source, window) in [
+        (RigSource::Hotplug, Window::Opening),
+        (RigSource::Hotplug, Window::PreTake),
+        (RigSource::AttachRpc, Window::Opening),
+        (RigSource::AttachRpc, Window::PreTake),
+        (RigSource::I300Retry, Window::Opening),
+        (RigSource::I300Retry, Window::PreTake),
+        (RigSource::StickyBirth, Window::PreTake),
+        (RigSource::StickyReopen, Window::Opening),
+        (RigSource::StickyReopen, Window::PreTake),
+        (RigSource::External, Window::Opening),
+        (RigSource::External, Window::PreTake),
+    ] {
+        for event in [
+            Event::Unplug,
+            Event::ReplugSame,
+            Event::ReplugNew,
+            Event::Retarget,
+        ] {
+            let label = format!("{source:?} × {window:?} × {event:?}");
+            table.cell(label.clone(), || {
+                let mut w = RigWorld::new(source, window);
+                let before = w.state();
+                let path = w.path.clone();
+                let online = w.m.snapshot();
+                match event {
+                    Event::Unplug => w.m.mgr.update_devices(&[]),
+                    Event::ReplugSame => {
+                        w.m.mgr.update_devices(&[]);
+                        w.m.mgr.update_devices(&online);
+                    }
+                    Event::ReplugNew => {
+                        w.m.mgr.update_devices(&[]);
+                        w.m.retarget_by_id_no_wait(&w.by_id, RIG_NEW);
+                    }
+                    Event::Retarget => w.m.retarget_by_id_no_wait(&w.by_id, RIG_NEW),
+                    Event::MissingOnly => unreachable!("manager 必定接著送 DeviceDetached"),
+                }
+                w.barrier();
+                if event != Event::Retarget {
+                    // O5：在途開埠結算前，清單判定消失不改狀態（出生即接管的 handle 由熱插同步關閉者除外：已結算）。
+                    if source != RigSource::StickyBirth {
+                        assert_eq!(w.state(), before, "{label}：結算前狀態");
+                    }
+                }
+                assert_eq!(
+                    w.m.serial.open_attempts(RIG_NEW),
+                    0,
+                    "{label}：結算前不得開新路徑"
+                );
+                w.pause.resume();
+                match event {
+                    Event::Unplug => w.wait_final(&label, "DETACHED", "DEVICE_REMOVED", 0),
+                    Event::ReplugSame | Event::ReplugNew => {
+                        w.wait_final(&label, w.reconnected(), "None", 1);
+                    }
+                    Event::Retarget => {
+                        w.wait_final(&label, "DETACHED", "DEVICE_REBOUND_REQUIRED", 0);
+                        assert_eq!(
+                            w.m.serial.open_attempts(RIG_NEW),
+                            0,
+                            "{label}：改指不自動開新路徑"
+                        );
+                    }
+                    Event::MissingOnly => unreachable!(),
+                }
+                if let Some(attach) = w.attach.take() {
+                    let reply = attach.join().expect("attach 執行緒").expect("attach 回覆");
+                    assert_eq!(
+                        reply.get("ok"),
+                        Some(&PyValue::Bool(false)),
+                        "{label}：{reply:?}"
+                    );
+                }
+                if event == Event::Unplug {
+                    // 沒有殘留：重插接回一次。
+                    let opens =
+                        w.m.events()
+                            .iter()
+                            .filter(|e| e.starts_with("open:"))
+                            .count();
+                    w.m.mgr.update_devices(&online);
+                    w.wait_final(&label, w.reconnected(), "None", 1);
+                    let after =
+                        w.m.events()
+                            .iter()
+                            .filter(|e| e.starts_with("open:"))
+                            .count();
+                    assert_eq!(after, opens + 1, "{label}：重插只開一次 {path}");
+                }
+            });
+        }
+    }
+    table.finish();
+}
