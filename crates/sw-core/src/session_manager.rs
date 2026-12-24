@@ -3220,8 +3220,8 @@ impl Shared {
         if let Some(new) = logged_devices {
             crate::daemon_log::log_device_changes(&prev, &new);
         }
+        let mut closed_ok = Vec::new();
         if !unconsumed.is_empty() {
-            let mut closed_ok = Vec::new();
             for (by_id, _op, pre) in unconsumed {
                 if let Some(pre) = pre {
                     if self.close_session_preopened(&by_id, pre) {
@@ -3233,9 +3233,9 @@ impl Shared {
             // DR-2(a)：關閉期間到達的重插被 `spawn_attach_with` 擋下；closed:true 之後 by_id 仍在線者補排一次 attach。
             // 已補送逾時 release 的 by_id（審查 P8-add3ca0-1）：補送的 release 在 safety lane、補排的 `DeviceAttached` 在
             // control lane，actor 先完成 RELEASED，之後的 `DeviceAttached` 不開埠。
-            for by_id in closed_ok {
-                if lock(&self.inner).devices.contains_key(&by_id) {
-                    self.spawn_attach(&by_id);
+            for by_id in &closed_ok {
+                if lock(&self.inner).devices.contains_key(by_id) {
+                    self.spawn_attach(by_id);
                 }
             }
         }
@@ -3258,13 +3258,17 @@ impl Shared {
             self.send_control(sid, ControlEvent::DeviceMissing);
         }
         // 0.5.3 收斂（Q5）：裝置表寫入之後、這裡之前（關閉 parked handle 可能很久），clear 或 attach 可能已經以目前路徑開埠。
-        // 改指說的是舊路徑，那次開埠不是它的對象：不取消、也不重複通知。
+        // 改指說的是舊路徑，那次開埠不是它的對象：不取消、也不重複通知。剛由本次更新關閉的未消費預開（`closed_ok`）同理：它的
+        // 紀錄還在時 session 不會有舊路徑的 handle 或開埠在途，沒有東西要停止，上方已以新路徑通知一次；再送改指只會取消剛
+        // 發出的開埠（可能還在等預開關閉、尚未登記到帳本）。
         let changed: Vec<String> = {
             let inner = lock(&self.inner);
             prev.iter()
                 .filter(|(k, v)| {
                     current.get(*k).is_some_and(|n| {
-                        n.real_path != v.real_path && !inner.opening_at(k, &n.real_path)
+                        n.real_path != v.real_path
+                            && !closed_ok.contains(k)
+                            && !inner.opening_at(k, &n.real_path)
                     })
                 })
                 .map(|(k, _)| k.clone())
