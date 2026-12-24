@@ -121,5 +121,6 @@
   "fix/v053-pywait": "d63f04a",
   "fix/v053-single-handle": "14c36d3",
   "feature/v053-size-2": "6f70ebe",
-  "feature/v053-batch-8": "60e79db"
+  "feature/v053-batch-8": "60e79db",
+  "fix/326-uboot": "cdda083"
 }
