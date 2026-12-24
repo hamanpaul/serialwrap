@@ -172,6 +172,7 @@ converge(now):
 | 關閉未確認（D1 iii，停止不會完成） | clear、bind 的停止：等待者立即回 `SESSION_RECOVERING`＋`drain_stalled`；release 的停止：自身 bridge 立即回 `DRAIN_STALLED`，開埠在途或退休 bridge 照 T-1 等首次期限；shutdown 自己的停止與拔除、改指的停止（等待者只會是加入的 shutdown）：照 0.5.2 不回覆 |
 | shutdown 加入既有停止 | 一律排進該停止、隨它收尾（`ControlEvent::Shutdown` 是 daemon 停止序的內部事件，不是用戶端 RPC）。關閉未確認時不回覆，manager 停止序以期限判為未排空（`shutdown_phase2` 只把 `ok:true` 算排空；`drain_release.rs` 的 DR-4(b)）；併入 release 停止者隨 release 回 `DRAIN_STALLED`（與 0.5.2 相同） |
 | 改指的停止待決時收到 clear | 不併入改指，回 `SESSION_RECOVERING`（改指的結果不得被 clear 改寫，Q6） |
+| 已 `RELEASED`（沒有停止待決）時收到 clear | 只回 `ok:true`＋`released:true`，不解除釋出、不開埠。manager 送出前已查過一次，但 release 走優先通道，可能在查完之後才完成，所以 actor 必須再查一次（Python 在同一把鎖內檢查） |
 
 ### 5.3 manager 再解析的回應
 
@@ -237,7 +238,7 @@ bind 遇到在途工作（退休回條、保管紀錄或開埠）時最多等 3 
   - 計時器推進 4 秒（超過停止期限 3 秒、issue 300 重試 1 秒）。
 - **起點**（24 個）：`READY`、`ATTACHED`、`DETACHED`（在線與離線）、`RELEASED`，各來源的開埠在途（熱插、`session.attach`、`device.attach`、落盤中的 `device.attach`、recover、黏著重開、issue 300 重試、出生即接管、W6 外部保管），fallback session 的變體，以及以前置順序推到的中間時點（一般拔除的排空在途、clear 收尾後等再解析、開埠成功後依 O2 退休而舊 handle 仍在關閉、落盤失敗之後、release 等退休回條且首次期限已過、bind 等在途工作而尚未逾時）。
 - **搜尋**：依深度 BFS。每個節點從起點重播，以「actor 在途標記快照＋測試台待送達項目＋檢查器簿記」去重。BFS 給出的就是最短順序。每條順序最多 3 個外部事件、總長最多 3 步（不含前置順序）。
-- **檢查**：Q3 與重複回覆每一步都檢查。Q1、Q2、Q4、Q5、Q6 在靜止時檢查：待送達項目清空、計時器推進到不再產生新工作。到深度上限的節點，以預設結果推進到靜止之後再檢查。被拒絕的 clear、attach、release（回 `SESSION_RECOVERING`）不改變 Q5／Q6 的簿記。
+- **檢查**：Q3 與重複回覆每一步都檢查。Q1、Q2、Q4、Q5、Q6，以及「不在 `RELEASED` 就不得帶 `released_by`／`released_at`／`released_reason`」在靜止時檢查：待送達項目清空、計時器推進到不再產生新工作。到深度上限的節點，以預設結果推進到靜止之後再檢查。被拒絕的 clear、attach、release（回 `SESSION_RECOVERING`）不改變 Q5／Q6 的簿記。
 - **違反類別**：Q 編號＋終態簽章。每個起點、每類只保留第一條（最短）順序。
 
 **未修的程式**（`348feab2` 的 `src/`，與本輪起點 `d973615c` 相同，只加上 manager 背景工作計數；測試檔為 `b0d34c6e` 版，尚無 bind 等待的起點）：23 個起點、42,371 個節點（各深度 23／346／3,966／38,036）、38.4 秒；21 類、159 條（起點×類別）。下表每類列出步數最少的一條（起點寫成「來源、是否 fallback、前置順序」），「解決」欄是對應的設計段落（類別與修正不是一對一追蹤，同一個修正常解掉多類）：

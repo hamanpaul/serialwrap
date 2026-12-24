@@ -4330,6 +4330,20 @@ impl SessionCore {
             SessionRequest::Clear if self.flash_busy() => {
                 vec![Effect::Reply(reply, Ok(self.flash_busy_reply(now)))]
             }
+            // manager 的 clear 先查狀態才送出這筆請求，release 走優先通道、可能在其間完成：已 RELEASED 且沒有停止待決時照
+            // Python `clear_session`（同一把鎖內的檢查）只回覆，不解除釋出、不重新開埠。
+            SessionRequest::Clear
+                if self.state == SessionState::Released
+                    && self.stop.is_none()
+                    && self.pending_open_stop.is_none() =>
+            {
+                let response = pydict! {
+                    "ok" => true,
+                    "released" => true,
+                    "session" => self.public(now, &self.public_ctx())
+                };
+                vec![Effect::Reply(reply, Ok(response))]
+            }
             SessionRequest::Clear => self.begin_stop(StopKind::Clear, Some(reply), now).0,
             SessionRequest::Recover { timeout_s, force } => {
                 self.recover_request(timeout_s, force, reply, now)
