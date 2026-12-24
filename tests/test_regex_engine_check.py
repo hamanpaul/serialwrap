@@ -21,6 +21,8 @@ FULL_DFA = b"/cargo/registry/src/index/regex-automata-0.4.18/src/dfa/dense.rs"
 BACKTRACK = b"/cargo/registry/src/index/regex-automata-0.4.18/src/nfa/thompson/backtrack.rs"
 PIKEVM = b"/cargo/registry/src/index/regex-automata-0.4.18/src/nfa/thompson/pikevm.rs"
 PREFILTER = b"/cargo/registry/src/index/aho-corasick-1.1.5/src/ahocorasick.rs\x00/cargo/registry/src/index/memchr-2.8.3/src/memmem/mod.rs"
+# Rust 標準函式庫自帶的 memchr（backtrace 的 object 相依）：任何執行檔、含剝除前的除錯資訊都可能有，不是 perf 的證據。
+STD_MEMCHR = b"/rust/deps/memchr-2.7.6/src/lib.rs"
 LAZY_MARKER = b"SW-REGEX-ENGINE=lazy-dfa+perf+pikevm;"
 OLD_LAZY_MARKER = b"SW-REGEX-ENGINE=lazy-dfa+pikevm;"  # R6 之前的 daemon 標記：現在不得放行
 PIKE_MARKER = b"SW-REGEX-ENGINE=pikevm;"
@@ -122,16 +124,22 @@ def test_daemon_with_the_pre_r6_marker_is_rejected(tmp_path: Path):
     assert "lazy-dfa+pikevm" in done.stderr and "lazy-dfa+perf+pikevm" in done.stderr
 
 
-@pytest.mark.parametrize("prefilter", [
-    b"/cargo/registry/src/index/aho-corasick-1.1.5/src/ahocorasick.rs",
-    b"/cargo/registry/src/index/memchr-2.8.3/src/memmem/mod.rs",
-])
-def test_cli_carrying_the_literal_prefilter_is_rejected(tmp_path: Path, prefilter: bytes):
-    """CLI 不開 perf：標記說 pikevm、aho-corasick／memchr 卻在裡面，代表 perf 被合併進來。"""
-    cli = _write(tmp_path, "serialwrap", _blob(PIKE_MARKER, PIKEVM, prefilter))
+def test_cli_carrying_the_literal_prefilter_is_rejected(tmp_path: Path):
+    """CLI 不開 perf：標記說 pikevm、aho-corasick 卻在裡面，代表 perf 被合併進來。"""
+    cli = _write(tmp_path, "serialwrap", _blob(PIKE_MARKER, PIKEVM, PREFILTER))
     done = _run("--binary", str(cli))
     assert done.returncode == 1
     assert "literal-prefilter" in done.stderr and "分開建置" in done.stderr
+
+
+def test_standard_library_memchr_is_not_evidence_of_the_prefilter(tmp_path: Path):
+    """標準函式庫自帶 memchr（版本號與 regex-automata 用的不同），CLI 帶著它仍是合法的只有 PikeVM。
+    實測：mkbundle 第一次核對的是帶除錯資訊的 cargo 原檔，裡面就有這條路徑。"""
+    cli = _write(tmp_path, "serialwrap", _blob(PIKE_MARKER, PIKEVM, STD_MEMCHR))
+    assert _run("--binary", str(cli)).returncode == 0
+    daemon = _write(tmp_path, "serialwrapd", _blob(LAZY_MARKER, HYBRID, STD_MEMCHR))
+    done = _run("--binary", str(daemon))
+    assert done.returncode == 1 and "缺少 literal-prefilter" in done.stderr
 
 
 @pytest.mark.parametrize("filename", ["serialwrap", "serialwrapd"])

@@ -7,8 +7,8 @@ cargo 會合併同一次建置的 feature，所以 daemon（lazy DFA＋字面前
 1. **內嵌標記**：`sw_proto::regex_engine` 把 `SW-REGEX-ENGINE=<引擎>;` 編進執行檔，daemon 必須是 `lazy-dfa+perf+pikevm`，
    CLI 必須是 `pikevm`；沒有標記、標記不只一種、或與角色不符一律拒收。
 2. **結構證據**：標記是自述；另掃執行檔內 regex-automata 各引擎原始碼的 panic 位置字串（剝除符號後仍在）。
-   CLI 不得含 lazy DFA、完整 DFA、backtrack 引擎與字面前置過濾（aho-corasick／memchr），
-   daemon 必須含 lazy DFA 與字面前置過濾，且不得含完整 DFA、backtrack 引擎。
+   CLI 不得含 lazy DFA、完整 DFA、backtrack 引擎與字面前置過濾（aho-corasick），
+   daemon 必須含 lazy DFA 與字面前置過濾（aho-corasick），且不得含完整 DFA、backtrack 引擎。
    這一道抓得到「標記跟著 sw-proto 的 feature 走，但引擎從別條相依路徑被帶回來」的情況。
 
 R6 停損的順序：先加回 `perf`（字面前置過濾，已加回 daemon），再不行才加回完整 DFA；
@@ -35,8 +35,10 @@ ENGINE_SOURCES = {
     "lazy-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/hybrid/"),
     "full-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/dfa/"),
     "backtrack": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/nfa/thompson/backtrack\.rs"),
-    # perf-literal：regex-automata 以 aho-corasick／memchr 做字面前置過濾；兩者的原始碼路徑只在開 perf 時才會進執行檔。
-    "literal-prefilter": re.compile(rb"(?:aho-corasick|memchr)-[0-9][0-9A-Za-z.+-]*/src/"),
+    # perf-literal：regex-automata 以 aho-corasick（多字面）與 memchr（單字面）做前置過濾。證據只看 aho-corasick：
+    # Rust 標準函式庫自帶一份 memchr（backtrace 的 object 相依，路徑形如 .../memchr-2.7.6/src/lib.rs），
+    # 帶除錯資訊的 cargo 原檔裡每支執行檔都有，不能當作 perf 的證據；aho-corasick 在本專案只由 regex-automata 的 perf 帶進來。
+    "literal-prefilter": re.compile(rb"aho-corasick-[0-9][0-9A-Za-z.+-]*/src/"),
 }
 REQUIRED = {"daemon": frozenset({"lazy-dfa", "literal-prefilter"}), "cli": frozenset()}
 FORBIDDEN = {
