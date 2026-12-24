@@ -221,6 +221,18 @@ fn wait_tx(h: &ActorRig, payload: &[u8]) {
     h.wait_for("TX 寫出", |h| wal_tx_has(h, payload));
 }
 
+/// 與 [`wait_tx`] 相同的條件與期限，但只讀 WAL、不經 actor RPC。
+///
+/// actor 停在事件屏障（如 `OpFinished` 分派前）時，`wait_tx` 每輪先送的 `get_state` 會被擋到 RPC 逾時；
+/// 背景命令在 `timeout_s = 0` 時送出 TX 後幾乎立刻結束，屏障可能早於 `get_state` 被服務就已生效。
+fn wait_wal_tx(h: &ActorRig, payload: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !wal_tx_has(h, payload) {
+        assert!(Instant::now() < deadline, "等待逾時：TX 寫出");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// 等 reader 收齊累計 `expected_total` 個位元組，並且把它們的文字追加到 RX 視窗（視窗結尾到達
 /// `expected_end`）。
 ///
@@ -25630,7 +25642,7 @@ fn i309_zero_quiet_window_keeps_rx_with_terminal_timestamp_while_watermark_is_pa
         req.timeout_s = 0.0;
     });
     h.wait_running(&id);
-    wait_tx(&h, format!("{command}\n").as_bytes());
+    wait_wal_tx(&h, format!("{command}\n").as_bytes());
     finished_pause
         .entered
         .recv_timeout(Duration::from_secs(5))
@@ -25735,7 +25747,7 @@ fn i309_zero_quiet_window_keeps_rx_sequence_issued_before_wal_and_terminal_snaps
         req.timeout_s = 0.0;
     });
     h.wait_running(&id);
-    wait_tx(&h, format!("{command}\n").as_bytes());
+    wait_wal_tx(&h, format!("{command}\n").as_bytes());
     finished_pause
         .entered
         .recv_timeout(Duration::from_secs(5))
@@ -25790,7 +25802,7 @@ fn i309_zero_quiet_window_uses_rx_sequence_snapshot_after_terminal_time() {
         req.timeout_s = 0.0;
     });
     h.wait_running(&id);
-    wait_tx(&h, format!("{command}\n").as_bytes());
+    wait_wal_tx(&h, format!("{command}\n").as_bytes());
     finished_pause
         .entered
         .recv_timeout(Duration::from_secs(5))
@@ -25911,7 +25923,7 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
             req.timeout_s = 0.0;
         });
         h.wait_running(&id);
-        wait_tx(&h, format!("{command}\n").as_bytes());
+        wait_wal_tx(&h, format!("{command}\n").as_bytes());
         finished_pause
             .entered
             .recv_timeout(Duration::from_secs(5))
@@ -26021,7 +26033,7 @@ fn i309_terminal_snapshot_waits_for_rx_publication() {
         req.timeout_s = 0.0;
     });
     h.wait_running(&id);
-    wait_tx(&h, format!("{command}\n").as_bytes());
+    wait_wal_tx(&h, format!("{command}\n").as_bytes());
     finished_pause
         .entered
         .recv_timeout(Duration::from_secs(5))
@@ -26126,7 +26138,7 @@ fn i309_terminal_snapshot_last_seq_excludes_post_snapshot_rx() {
         req.timeout_s = 0.0;
     });
     h.wait_running(&id);
-    wait_tx(&h, format!("{command}\n").as_bytes());
+    wait_wal_tx(&h, format!("{command}\n").as_bytes());
     finished_pause
         .entered
         .recv_timeout(Duration::from_secs(5))
@@ -31119,7 +31131,7 @@ fn i309_prompt_timeout_keeps_first_terminal_receive_snapshot() {
         req.timeout_s = 0.0;
     });
     h.wait_running(&id);
-    wait_tx(&h, format!("{command}\n").as_bytes());
+    wait_wal_tx(&h, format!("{command}\n").as_bytes());
     finished_pause
         .entered
         .recv_timeout(Duration::from_secs(5))
