@@ -3200,6 +3200,104 @@ fn v053_clear_during_retarget_close_opens_new_path_once() {
     }
 }
 
+/// `session.clear` 先由 manager 查一次狀態、再送進 actor；其間另一個用戶端的 `device.release` 已完成時，clear 不得把剛釋出的
+/// 裝置重新打開（釋出者可能正要燒錄，會變成兩個讀者）。照 Python `clear_session` 在同一把鎖內的檢查：維持 RELEASED，回
+/// `released:true`（`origin/main:sw_core/session_manager.py` 的 `clear_session`）。
+#[test]
+fn v053_clear_racing_release_does_not_reopen_released_device() {
+    let m = ManagerRig::single_target(SHELL_PROFILE).ready();
+    let sid = m.mgr.resolve("COM0").expect("COM0");
+    let (queried, resume_query) = m
+        .mgr
+        .pause_after_next_request_send_for_test("COM0")
+        .expect("COM0");
+    let clear = {
+        let (mgr, sid) = (m.mgr.clone(), sid.clone());
+        std::thread::spawn(move || mgr.route(&sid, SessionRequest::Clear, RPC))
+    };
+    queried.recv_timeout(RPC).expect("clear 的狀態查詢入列");
+    // 查詢已由 actor 依序處理（READY），回覆還沒被 clear 取走；release 在它之後完成。
+    let released = m.mgr.route(&sid, release(), RPC).expect("release 回覆");
+    assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)), "{released:?}");
+    m.wait_state("COM0", "RELEASED");
+    let opened = m.dev.open_count();
+    resume_query.send(()).expect("放行 clear");
+    let cleared = clear.join().expect("clear 執行緒").expect("clear 回覆");
+    wait_until("背景工作結束", || m.mgr.background_idle_for_test());
+    assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
+    assert_eq!(
+        cleared.get("released"),
+        Some(&PyValue::Bool(true)),
+        "{cleared:?}"
+    );
+    assert_eq!(m.state_of("COM0").as_deref(), Some("RELEASED"));
+    assert!(!m.dev.is_open(), "已釋出的裝置不得被重新打開");
+    assert_eq!(m.dev.open_count(), opened);
+}
+
+/// 與 [`v053_clear_racing_release_does_not_reopen_released_device`] 同一條規則，release 更晚一步：clear 已通過 manager 的檢查並
+/// 排進 actor，但 release 走優先通道、先被處理（沒有 bridge 要關，立即 RELEASED）。actor 處理 clear 時必須自己再檢查一次，否則
+/// 會解除釋出，裝置一插回就自動開啟。
+#[test]
+fn v053_clear_queued_behind_release_keeps_device_released() {
+    let m = ManagerRig::single_target(SHELL_PROFILE).ready();
+    let sid = m.mgr.resolve("COM0").expect("COM0");
+    let online = m.snapshot();
+    m.mgr.update_devices(&[]);
+    m.wait_state("COM0", "DETACHED");
+    wait_until("拔除的收尾", || m.mgr.background_idle_for_test());
+    let opened = m.dev.open_count();
+    let route = |req: SessionRequest| {
+        let (mgr, sid) = (m.mgr.clone(), sid.clone());
+        std::thread::spawn(move || mgr.route(&sid, req, RPC))
+    };
+    let pause_send = || {
+        m.mgr
+            .pause_after_next_request_send_for_test("COM0")
+            .expect("COM0")
+    };
+    // clear 的狀態查詢已由 actor 回覆（DETACHED），clear 停在取用回覆之前。
+    let (queried, resume_query) = pause_send();
+    let clear = route(SessionRequest::Clear);
+    queried.recv_timeout(RPC).expect("clear 的狀態查詢入列");
+    m.mgr.session_ids();
+    assert!(m.mgr.wait_data_lane_barrier_for_test("COM0", RPC));
+    // actor 停在下一筆請求之前：之後的 clear 與 release 都只是排隊。
+    let (held, resume_actor) = m
+        .mgr
+        .pause_next_request_for_test("COM0")
+        .expect("COM0");
+    let probe = {
+        let mgr = m.mgr.clone();
+        std::thread::spawn(move || mgr.list_sessions())
+    };
+    held.recv_timeout(RPC).expect("actor 停在查詢之前");
+    let (clear_sent, resume_clear) = pause_send();
+    resume_query.send(()).expect("放行 clear 的檢查");
+    clear_sent.recv_timeout(RPC).expect("clear 已通過檢查並入列");
+    resume_clear.send(()).expect("放行 clear 等回覆");
+    let (release_sent, resume_release) = pause_send();
+    let released = route(release());
+    release_sent.recv_timeout(RPC).expect("release 入列");
+    resume_release.send(()).expect("放行 release 等回覆");
+    resume_actor.send(()).expect("放行 actor");
+    probe.join().expect("查詢執行緒");
+    let released = released.join().expect("release 執行緒").expect("release 回覆");
+    assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)), "{released:?}");
+    let cleared = clear.join().expect("clear 執行緒").expect("clear 回覆");
+    assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
+    assert_eq!(
+        cleared.get("released"),
+        Some(&PyValue::Bool(true)),
+        "{cleared:?}"
+    );
+    m.mgr.update_devices(&online);
+    wait_until("插回的處理結束", || m.mgr.background_idle_for_test());
+    assert_eq!(m.state_of("COM0").as_deref(), Some("RELEASED"));
+    assert!(!m.dev.is_open(), "已釋出的裝置插回後不得自動開啟");
+    assert_eq!(m.dev.open_count(), opened);
+}
+
 /// 0.5.3 收斂（Q5；V053-31e90ff-3，兩塊板）：同一次更新裡，A 板消失、它的 parked handle 還在關閉時，B 板已改指寫入裝置表；
 /// 期間 B 的 clear 以目前路徑開埠。熱插處理接著才輪到 B 的改指通知，它說的是舊路徑，不得取消這次開埠再重開。
 #[test]
