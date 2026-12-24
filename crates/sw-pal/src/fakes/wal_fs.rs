@@ -68,6 +68,8 @@ struct FsInner {
     read_stats: HashMap<PathBuf, WalReadStats>,
     /// 下一次讀取（`read_all` 或帶位移讀取）前的暫停閘門。
     read_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
+    /// 唯讀 handle 取得檔案長度之後的暫停閘門。
+    len_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
 }
 
 /// `FakeWalFs` 對單一路徑的讀取統計（issue 272）。
@@ -173,10 +175,9 @@ impl Drop for WalWritePause {
     }
 }
 
-/// `FakeWalFs` 的一次性讀前暫停閘門（issue 272 W7）。
+/// `FakeWalFs` 的一次性讀取端暫停閘門（issue 272 W7）：讀取內容之前，或取得檔案長度之後。
 ///
-/// 讀取端在取得讀取內容之前、且未持有任何檔案系統鎖時進入暫停；`wait_paused` 等讀取端抵達，
-/// `release` 放行。handle 在放行前被 drop 時自動放行，避免背景執行緒永久卡住。
+/// 讀取端在未持有任何檔案系統鎖時進入暫停；`wait_paused` 等讀取端抵達，`release` 放行。handle 在放行前被 drop 時自動放行，避免背景執行緒永久卡住。
 pub struct WalReadPause {
     state: Arc<WalWritePauseState>,
 }
@@ -316,6 +317,19 @@ impl FakeWalFs {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .read_pauses
+            .entry(path.to_path_buf())
+            .or_default()
+            .push_back(Arc::clone(&pause));
+        WalReadPause { state: pause }
+    }
+
+    /// API 補充：下一次由 `path` 的唯讀 handle 取得檔案長度之後暫停（issue 272 W7）：長度已經取得、還沒交給呼叫端，
+    /// 暫停期間檔案再怎麼變動都不影響這次取得的值。
+    pub fn pause_after_next_len(&self, path: &Path) -> WalReadPause {
+        let pause = Arc::new(WalWritePauseState::new());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .len_pauses
             .entry(path.to_path_buf())
             .or_default()
             .push_back(Arc::clone(&pause));
@@ -498,6 +512,17 @@ fn finish_read(fs: &Mutex<FsInner>, path: &Path, delivered: usize, requested: us
     stats.max_request = stats.max_request.max(requested as u64);
 }
 
+/// 唯讀 handle 取得長度之後呼叫：取出一個暫停閘門並等待放行（不持鎖）。
+fn pause_after_len(fs: &Mutex<FsInner>, path: &Path) {
+    let pause = {
+        let mut inner = fs.lock().unwrap_or_else(|e| e.into_inner());
+        inner.len_pauses.get_mut(path).and_then(VecDeque::pop_front)
+    };
+    if let Some(pause) = pause {
+        pause.notify_paused_and_wait_release();
+    }
+}
+
 struct FakeWalFile {
     path: PathBuf,
     node: FileNode,
@@ -592,7 +617,9 @@ impl WalReadFile for FakeWalReadFile {
     }
 
     fn len(&self) -> PalResult<u64> {
-        Ok(self.node.bytes.lock().unwrap_or_else(|e| e.into_inner()).len() as u64)
+        let len = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        pause_after_len(&self.fs, &self.path);
+        Ok(len)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize> {
@@ -611,7 +638,9 @@ impl WalReadFile for FakeWalReadFile {
     }
 
     fn stamp(&self) -> PalResult<FileStamp> {
-        Ok(self.node.stamp())
+        let stamp = self.node.stamp();
+        pause_after_len(&self.fs, &self.path);
+        Ok(stamp)
     }
 }
 

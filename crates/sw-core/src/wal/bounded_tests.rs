@@ -7,15 +7,18 @@
 //! - 種子數預設為 [`DEFAULT_SEEDS`]；審查時可用環境變數 `SW_WAL_EQ_SEEDS`（數量）與 `SW_WAL_EQ_SEED_BASE`
 //!   （起始種子）放大，例如 `SW_WAL_EQ_SEEDS=2000`。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::wal_fs::FakeWalFs;
-use sw_pal::{PalError, WalFs};
+use sw_pal::{
+    FileIdentity, FileStamp, PalError, PalResult, WalFile, WalFs, WalReadFile, WalWriteError,
+};
 use sw_proto::pycompat::b2a_base64;
 use sw_proto::pyjson::{dumps_dict, loads, PyDict, PyInt, PyValue, RPC_WIRE};
 use sw_proto::wal_types::{crc32_hex, WalRecord};
@@ -1764,4 +1767,574 @@ fn i272_rewrite_then_append_detected_without_path_stamp() {
         }
     }
     assert_available(&writer, &fs, "改寫後再追加");
+}
+
+// ---------------------------------------------------------------------------
+// W7 補充：查詢的長度上限只在查詢開始時取得一次；之後的重試、退回掃描、取得索引都不得擴大它。
+// ---------------------------------------------------------------------------
+
+/// 查詢途中的暫停點。
+#[derive(Clone, Copy, Debug)]
+enum Gate {
+    /// 取得檔案長度之後。
+    AfterLen,
+    /// 第 n 次（由 1 起算）讀取檔案內容之前。
+    BeforeRead(u64),
+}
+
+/// 在另一個執行緒查詢，於 `gate` 暫停時執行 `action` 再放行，回傳查詢結果。查詢必須真的走到該暫停點。
+fn query_with_action<T: Send + 'static>(
+    fs: &FakeWalFs,
+    writer: &Arc<WalWriter>,
+    gate: Gate,
+    query: impl FnOnce(&WalWriter) -> T + Send + 'static,
+    action: impl FnOnce(),
+) -> T {
+    let pause = match gate {
+        Gate::AfterLen => fs.pause_after_next_len(&wal_path()),
+        Gate::BeforeRead(nth) => {
+            for _ in 1..nth {
+                // 已放行的閘門：前面幾次讀取直接通過。
+                fs.pause_next_read(&wal_path()).release();
+            }
+            fs.pause_next_read(&wal_path())
+        }
+    };
+    let reader = {
+        let writer = writer.clone();
+        thread::spawn(move || query(&writer))
+    };
+    assert!(
+        pause.wait_paused(Duration::from_secs(10)),
+        "查詢應到達暫停點 {gate:?}"
+    );
+    action();
+    pause.release();
+    reader.join().unwrap()
+}
+
+/// 審查 V053-30dad30-1：取得長度之後、使用索引之前，寫入端完成一筆 append（含索引更新）。查詢只能看到開始時的內容。
+#[test]
+fn i272_w7_length_fixed_when_append_completes_after_length_is_taken() {
+    let original = bare_rows(10_000, 1_000);
+    for (from_seq, limit) in [
+        (Some(10_999i128), 2i128),
+        (Some(10_500), 100_000),
+        (Some(9_999), 100_000),
+        (None, 50),
+    ] {
+        let fs = FakeWalFs::new();
+        fs.seed(&wal_path(), &original);
+        let writer = Arc::new(open_writer(&fs, tuning(4096, 512, 64), u64::MAX));
+        let actual = query_with_action(
+            &fs,
+            &writer,
+            Gate::AfterLen,
+            move |writer| writer.tail_raw_with_meta(from_seq, None, limit).unwrap(),
+            || assert_eq!(append(&writer, "COM1", b"after-len").seq, 11_000),
+        );
+        if from_seq == Some(10_999) {
+            assert_eq!(
+                (result_seqs(&actual.0), actual.1),
+                (Vec::new(), false),
+                "查詢開始時沒有 seq 大於 10999 的列"
+            );
+        }
+        let expected = reference::tail_raw_with_meta(Some(&original), from_seq, None, limit);
+        assert_same_result(
+            &actual,
+            &expected,
+            &format!("from_seq={from_seq:?} limit={limit}：不得納入查詢開始後追加的列"),
+        );
+    }
+
+    // 開始時是空檔：列與 available_from_seq 都不得取自之後追加的內容。
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), b"");
+    let writer = Arc::new(open_writer(&fs, tuning(4096, 512, 64), u64::MAX));
+    let report = query_with_action(
+        &fs,
+        &writer,
+        Gate::AfterLen,
+        |writer| writer.tail_range_report(0, None, 10).unwrap(),
+        || assert!(append(&writer, "COM1", b"first-row").ok),
+    );
+    assert_eq!(
+        (
+            report.rows.len(),
+            report.truncated,
+            report.available_from_seq
+        ),
+        (0, false, None),
+        "開始時是空檔"
+    );
+}
+
+/// 查詢途中輪替（任一暫停點）：查詢仍只讀開始時開啟的那個檔案，看不到輪替後的新檔，也看不到開始後追加的列。
+#[test]
+fn i272_w7_rotation_midway_keeps_content_at_query_start() {
+    let (content, last) = canonical_wal(19_000);
+    let open = || {
+        let fs = FakeWalFs::new();
+        fs.seed(&wal_path(), &content);
+        let writer = Arc::new(open_writer(&fs, tuning(1024, 512, 64), 20_000));
+        (fs, writer)
+    };
+    for (from_seq, limit) in [
+        (None, 50i128),
+        (Some(i128::from(last) - 5), 100),
+        (Some(3), 100_000),
+    ] {
+        let reads = {
+            let (fs, writer) = open();
+            measure(&fs, || writer.tail_raw_with_meta(from_seq, None, limit))
+                .1
+                .read_at_calls
+        };
+        let gates = std::iter::once(Gate::AfterLen).chain((1..=reads).map(Gate::BeforeRead));
+        for gate in gates {
+            let (fs, writer) = open();
+            let actual = query_with_action(
+                &fs,
+                &writer,
+                gate,
+                move |writer| writer.tail_raw_with_meta(from_seq, None, limit).unwrap(),
+                || {
+                    for _ in 0..12 {
+                        assert!(append(&writer, "COM2", b"rotate-during-query").ok);
+                    }
+                    let new_file = fs.contents(&wal_path()).unwrap();
+                    assert!(new_file.len() < content.len(), "暫停期間應已輪替");
+                },
+            );
+            let expected = reference::tail_raw_with_meta(Some(&content), from_seq, None, limit);
+            assert_same_result(
+                &actual,
+                &expected,
+                &format!("from_seq={from_seq:?} limit={limit} gate={gate:?}：查詢途中輪替"),
+            );
+        }
+    }
+}
+
+/// 索引已放棄、退回整檔掃描時，每讀一塊之前寫入端都追加一筆：只能看到開始時的內容。
+#[test]
+fn i272_w7_full_scan_ignores_rows_appended_midway() {
+    let (fs, writer) = seeded_writer_for_w7();
+    // 外部追加一列 → 寫入端下一筆 append 前發現長度不符而放棄索引。
+    fs.external_append(&wal_path(), b"{\"seq\":1}\n");
+    assert!(append(&writer, "COM0", b"drop-index").ok);
+    assert!(writer.index_entry_offsets().is_empty(), "索引應已放棄");
+    for (from_seq, com) in [(3i128, None), (5, Some("COM1"))] {
+        let snapshot = fs.contents(&wal_path()).unwrap();
+        let reads = measure(&fs, || {
+            writer.tail_raw_with_meta(Some(from_seq), com, 100_000)
+        })
+        .1
+        .read_at_calls;
+        assert!(reads > 10, "整檔掃描應分多塊讀：{reads}");
+        let pauses: Vec<_> = (0..reads)
+            .map(|_| fs.pause_next_read(&wal_path()))
+            .collect();
+        let reader = {
+            let writer = writer.clone();
+            thread::spawn(move || {
+                writer
+                    .tail_raw_with_meta(Some(from_seq), com, 100_000)
+                    .unwrap()
+            })
+        };
+        for pause in &pauses {
+            assert!(
+                pause.wait_paused(Duration::from_secs(10)),
+                "掃描應在每塊之前暫停"
+            );
+            assert!(append(&writer, "COM1", b"appended-during-scan").ok);
+            pause.release();
+        }
+        let actual = reader.join().unwrap();
+        let expected = reference::tail_raw_with_meta(Some(&snapshot), Some(from_seq), com, 100_000);
+        assert_same_result(&actual, &expected, "整檔掃描途中持續 append");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W8、W9：外部動作 × 時點（索引剛建好、正在 append、正在查詢）。結果一律與 0.5.2 相同。
+// ---------------------------------------------------------------------------
+
+const ANCHOR_ROWS: u64 = 40;
+/// W9 被改寫的索引項所在列（seq 10025）。
+const INDEXED_ROW: usize = 25;
+
+/// 40 列寫入端格式的內容（seq 10000 起）；每列都是索引項，整份內容一次讀完。
+fn anchored_writer() -> (Arc<FakeWalFs>, Arc<WalWriter>) {
+    let mut content = Vec::new();
+    for index in 0..ANCHOR_ROWS {
+        content.extend_from_slice(&canonical_line(
+            10_000 + index,
+            COMS[(index % 4) as usize],
+            "RX",
+            b"anchored-row",
+            PyDict::new(),
+        ));
+        content.push(b'\n');
+    }
+    let fs = FakeWalFs::new();
+    fs.seed(&wal_path(), &content);
+    let writer = Arc::new(open_writer(&fs, tuning(65_536, 1, 4096), u64::MAX));
+    assert_eq!(writer.index_stats().0 as u64, ANCHOR_ROWS);
+    (fs, writer)
+}
+
+/// 等長改掉第 `row` 列 `wall_ts` 的年份（該列最後 64 bytes 之內，seq 不變）。
+fn change_row_time(content: &mut [u8], row: usize) {
+    const KEY: &[u8] = b"\"wall_ts\":\"20";
+    let (start, end) = row_spans(content)[row];
+    let at = content[start..end]
+        .windows(KEY.len())
+        .rposition(|window| window == KEY)
+        .expect("寫入端格式的列必有 wall_ts");
+    let year = start + at + KEY.len();
+    content[year..year + 2].copy_from_slice(b"99");
+}
+
+fn assert_all_queries(writer: &WalWriter, fs: &FakeWalFs, context: &str) {
+    for from_seq in [
+        Some(10_000 + INDEXED_ROW as i128),
+        Some(0),
+        Some(10_000),
+        Some(10_010),
+        Some(10_030),
+        Some(10_039),
+        Some(10_042),
+        Some(99_998),
+        None,
+    ] {
+        for (com, limit) in [(None, 2i128), (None, 1_000), (Some("COM1"), 5)] {
+            assert_query(writer, fs, from_seq, com, limit, context);
+        }
+    }
+    assert_available(writer, fs, context);
+}
+
+/// 對一種外部動作逐一檢查三個時點，每個時點之後再 append 一筆並重查。
+/// `same_file`：動作直接改動查詢已開啟的檔案；否則（刪除、改名、替換）進行中的查詢必須仍讀到原檔。
+fn check_external_action(name: &str, same_file: bool, action: impl Fn(&FakeWalFs)) {
+    let requery = |fs: &Arc<FakeWalFs>, writer: &Arc<WalWriter>, context: &str| {
+        assert_all_queries(writer, fs, context);
+        let _ = append(writer, "COM3", b"after-action");
+        assert_all_queries(writer, fs, &format!("{context}，之後再 append"));
+    };
+
+    let (fs, writer) = anchored_writer();
+    action(&fs);
+    requery(&fs, &writer, &format!("{name}：索引剛建好"));
+
+    let (fs, writer) = anchored_writer();
+    assert!(append(&writer, "COM0", b"before-action").ok);
+    let pause = fs.pause_after_next_write(&wal_path());
+    let appender = {
+        let writer = writer.clone();
+        thread::spawn(move || append(&writer, "COM1", b"in-flight").ok)
+    };
+    assert!(
+        pause.wait_paused(Duration::from_secs(10)),
+        "寫入端應在寫完、更新索引之前暫停"
+    );
+    action(&fs);
+    pause.release();
+    assert!(appender.join().unwrap());
+    requery(&fs, &writer, &format!("{name}：正在 append"));
+
+    for (from_seq, limit) in [(10_000 + INDEXED_ROW as i128, 1_000i128), (10_030, 2)] {
+        let reads = {
+            let (fs, writer) = anchored_writer();
+            measure(&fs, || {
+                writer.tail_raw_with_meta(Some(from_seq), None, limit)
+            })
+            .1
+            .read_at_calls
+        };
+        let gates = std::iter::once(Gate::AfterLen).chain((1..=reads).map(Gate::BeforeRead));
+        for gate in gates {
+            let context = format!("{name}：正在查詢 from_seq={from_seq} limit={limit} {gate:?}");
+            let (fs, writer) = anchored_writer();
+            let before = fs.contents(&wal_path()).unwrap();
+            let actual = query_with_action(
+                &fs,
+                &writer,
+                gate,
+                move |writer| {
+                    writer
+                        .tail_raw_with_meta(Some(from_seq), None, limit)
+                        .unwrap()
+                },
+                || action(&fs),
+            );
+            let expected =
+                reference::tail_raw_with_meta(Some(&before), Some(from_seq), None, limit);
+            let after = fs.contents(&wal_path()).unwrap_or_default();
+            let after = &after[..after.len().min(before.len())];
+            let changed = reference::tail_raw_with_meta(Some(after), Some(from_seq), None, limit);
+            // 同一檔案被改動：結果必須完全是改動前或改動後（以開始時的長度為界）的內容，不得混用。
+            let is_changed =
+                same_file && rows_json(&actual.0) == rows_json(&changed.0) && actual.1 == changed.1;
+            if !is_changed {
+                assert_same_result(&actual, &expected, &context);
+            }
+            requery(&fs, &writer, &context);
+        }
+    }
+}
+
+#[test]
+fn i272_w8_external_delete_matches_052() {
+    check_external_action("刪除", false, |fs| fs.external_unlink(&wal_path()));
+}
+
+#[test]
+fn i272_w8_external_rename_matches_052() {
+    check_external_action("改名", false, |fs| {
+        WalFs::rename_noreplace_or_suffix(fs, &wal_path(), &Path::new(WAL_DIR).join("moved"))
+            .unwrap();
+    });
+}
+
+/// 替換成等長的另一個檔案，第一列、索引指到的列與尾端都相同，只有第 2 列的 seq 不同：只有檔案身分能分辨。
+#[test]
+fn i272_w8_external_replace_matches_052() {
+    check_external_action("整檔替換", false, |fs| {
+        let (content, _) = bump_row_seq(&fs.contents(&wal_path()).unwrap(), 1);
+        fs.external_replace(&wal_path(), &content);
+    });
+}
+
+#[test]
+fn i272_w8_external_truncate_matches_052() {
+    for cut_row in [0usize, 1, 30] {
+        for extra in [0usize, 9] {
+            check_external_action(
+                &format!("截斷到第 {cut_row} 列 +{extra}"),
+                true,
+                move |fs| {
+                    let content = fs.contents(&wal_path()).unwrap();
+                    fs.external_truncate(&wal_path(), row_spans(&content)[cut_row].0 + extra);
+                },
+            );
+        }
+    }
+}
+
+/// 截斷後又長回。長回的內容在索引位置之前多出一列 seq 99999，跳過它就會漏列：
+/// - 比原本更長，只有第一列不同（尾端錨點位置的內容、索引指到的列都相同）；
+/// - 比原本更長，第一列與索引指到的列相同，記錄長度之前的尾端不同；
+/// - 恰好等長，尾端不同。查詢察覺後寫入端再追加一筆，不得重新採用原索引。
+#[test]
+fn i272_w8_external_truncate_and_regrow_matches_052() {
+    let mut longer = canonical_line(20_000, "COM1", "RX", b"regrown", PyDict::new());
+    longer.push(b'\n');
+    for (name, bumped_row, tail_changed, extra) in [
+        ("更長且第一列不同", 0usize, false, &longer[..]),
+        ("更長且尾端不同", 1, true, &longer[..]),
+        ("等長且尾端不同", 1, true, &b""[..]),
+    ] {
+        check_external_action(&format!("截斷後長回（{name}）"), true, |fs| {
+            let (mut content, _) = bump_row_seq(&fs.contents(&wal_path()).unwrap(), bumped_row);
+            // 索引位置之後也改一列：混用改動前後的內容時，結果不會剛好等於其中一份。
+            let rows = row_spans(&content).len();
+            change_row_time(&mut content, rows - 2);
+            if tail_changed {
+                change_row_time(&mut content, rows - 1);
+            }
+            content.extend_from_slice(extra);
+            rewrite_same_inode(fs, &content);
+        });
+    }
+}
+
+/// W9：索引指到的列被等長改掉（seq 不同、無法解析、不再是列首），而且它之前有一列的 seq 被改成 99999。
+/// 檔案身分、長度、第一列與尾端都不變，只有索引指到的列能察覺；察覺後放棄索引，其他查詢也必須與 0.5.2 相同。
+#[test]
+fn i272_w9_rewritten_indexed_row_matches_052() {
+    for case in ["seq 不同", "無法解析", "不是列首"] {
+        check_external_action(&format!("索引指到的列{case}"), true, |fs| {
+            let (mut content, _) = bump_row_seq(&fs.contents(&wal_path()).unwrap(), 5);
+            let (start, end) = row_spans(&content)[INDEXED_ROW];
+            match case {
+                "seq 不同" => {
+                    let digits = seq_digits(&content[start..end]).unwrap();
+                    content[start + digits.end - 1] = b'9';
+                }
+                "無法解析" => content[start] = b'x',
+                _ => content[start - 1] = b' ',
+            }
+            let rows = row_spans(&content).len();
+            change_row_time(&mut content, rows - 2);
+            rewrite_same_inode(fs, &content);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 寫入路徑：每筆 append 的檔案系統操作次數與 0.5.2 相同（W10：不得為察覺外部改寫增加系統呼叫）。
+// ---------------------------------------------------------------------------
+
+type OpCounts = Arc<Mutex<BTreeMap<&'static str, u64>>>;
+
+fn count_op(ops: &OpCounts, name: &'static str) {
+    *ops.lock().unwrap().entry(name).or_default() += 1;
+}
+
+/// 逐一計數 [`WalFs`] 與常駐寫入 handle 操作的檔案系統。
+struct CountingFs {
+    inner: Arc<FakeWalFs>,
+    ops: OpCounts,
+}
+
+struct CountingFile {
+    inner: Box<dyn WalFile>,
+    ops: OpCounts,
+}
+
+impl WalFile for CountingFile {
+    fn write_all_flush(&mut self, bytes: &[u8]) -> Result<(), WalWriteError> {
+        count_op(&self.ops, "handle.write_all_flush");
+        self.inner.write_all_flush(bytes)
+    }
+    fn sync(&mut self) -> PalResult<()> {
+        count_op(&self.ops, "handle.sync");
+        self.inner.sync()
+    }
+    fn identity(&self) -> PalResult<FileIdentity> {
+        count_op(&self.ops, "handle.identity");
+        self.inner.identity()
+    }
+    fn unlinked(&self) -> PalResult<bool> {
+        count_op(&self.ops, "handle.unlinked");
+        self.inner.unlinked()
+    }
+    fn close(self: Box<Self>) -> PalResult<()> {
+        count_op(&self.ops, "handle.close");
+        self.inner.close()
+    }
+    fn stamp(&self) -> PalResult<FileStamp> {
+        count_op(&self.ops, "handle.stamp");
+        self.inner.stamp()
+    }
+}
+
+impl WalFs for CountingFs {
+    fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {
+        count_op(&self.ops, "open_append");
+        Ok(Box::new(CountingFile {
+            inner: self.inner.open_append(path)?,
+            ops: self.ops.clone(),
+        }))
+    }
+    fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {
+        count_op(&self.ops, "path_identity");
+        self.inner.path_identity(path)
+    }
+    fn size(&self, path: &Path) -> PalResult<Option<u64>> {
+        count_op(&self.ops, "size");
+        self.inner.size(path)
+    }
+    fn size_stamp(&self, path: &Path) -> PalResult<Option<(u64, Option<FileStamp>)>> {
+        // 與 `size` 同為一次 `stat`。
+        count_op(&self.ops, "size");
+        self.inner.size_stamp(path)
+    }
+    fn tail_needs_termination(&self, path: &Path) -> PalResult<bool> {
+        count_op(&self.ops, "tail_needs_termination");
+        WalFs::tail_needs_termination(&*self.inner, path)
+    }
+    fn read_all(&self, path: &Path) -> PalResult<Option<Vec<u8>>> {
+        count_op(&self.ops, "read_all");
+        self.inner.read_all(path)
+    }
+    fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
+        count_op(&self.ops, "open_read");
+        self.inner.open_read(path)
+    }
+    fn rename_noreplace_or_suffix(&self, from: &Path, to: &Path) -> PalResult<PathBuf> {
+        count_op(&self.ops, "rename");
+        self.inner.rename_noreplace_or_suffix(from, to)
+    }
+    fn sync_dir(&self, dir: &Path) -> PalResult<()> {
+        count_op(&self.ops, "sync_dir");
+        self.inner.sync_dir(dir)
+    }
+    fn ensure_dir(&self, dir: &Path) -> PalResult<()> {
+        count_op(&self.ops, "ensure_dir");
+        self.inner.ensure_dir(dir)
+    }
+    fn dir_writable(&self, dir: &Path) -> bool {
+        count_op(&self.ops, "dir_writable");
+        self.inner.dir_writable(dir)
+    }
+}
+
+/// 期望值由同一套計數在 v0.5.2 的 `WalWriter` 上實測取得。
+#[test]
+fn i272_append_file_ops_match_052() {
+    let ops = OpCounts::default();
+    let clock = FakeClock::at(1_000_000_000, 1_766_534_400_000_000);
+    let writer = WalWriter::open(
+        WalConfig {
+            dir: PathBuf::from(WAL_DIR),
+            rotate_bytes: u64::MAX,
+        },
+        Arc::new(CountingFs {
+            inner: FakeWalFs::new(),
+            ops: ops.clone(),
+        }),
+        clock.clone(),
+    );
+    for (name, appends, step_ms, expected) in [
+        (
+            "第一筆（開檔）",
+            1u64,
+            0u64,
+            &[
+                ("dir_writable", 3u64),
+                ("handle.identity", 2),
+                ("handle.write_all_flush", 2),
+                ("open_append", 2),
+                ("path_identity", 2),
+                ("size", 5),
+            ][..],
+        ),
+        (
+            "穩態",
+            10,
+            0,
+            &[
+                ("dir_writable", 30),
+                ("handle.write_all_flush", 20),
+                ("path_identity", 20),
+                ("size", 30),
+            ][..],
+        ),
+        (
+            "每筆都到檔案身分檢查時間",
+            10,
+            60,
+            &[
+                ("dir_writable", 30),
+                ("handle.identity", 20),
+                ("handle.unlinked", 20),
+                ("handle.write_all_flush", 20),
+                ("path_identity", 40),
+                ("size", 30),
+            ][..],
+        ),
+    ] {
+        ops.lock().unwrap().clear();
+        for _ in 0..appends {
+            clock.advance(Duration::from_millis(step_ms));
+            assert!(append(&writer, "COM0", b"x").ok);
+        }
+        let actual: Vec<_> = ops.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(actual, expected, "{name}：{appends} 筆 append 的操作次數");
+    }
 }
