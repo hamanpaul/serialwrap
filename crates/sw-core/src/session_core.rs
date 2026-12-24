@@ -7973,7 +7973,7 @@ impl SessionCore {
     /// READY 再確認／reboot recovery run，並於同一事件內收斂——banner 之前 run 已取得但尚未套用的成功結果一律
     /// 不得推 READY、不得解除 #162 agent gate（之後抵達的 `LoginFinished` 因 run 已移除而被丟棄）：
     /// attach／既有 bridge 再探且非 READY → ATTACHED＋`PROMPT_UNAVAILABLE`（detail 為 None，同 quiet 擋 probe 的
-    /// 入口）；READY → 不變；自動重探 → 以 quiet 拒絕收斂（記 attempt、pending 保留）；reboot recovery → 回等待迴圈。
+    /// 入口；issue 326（BC-37）：尾行是 bootloader 尾行時改走 `converge_bootloader_stuck`）；READY → 不變；自動重探 → 以 quiet 拒絕收斂（記 attempt、pending 保留）；reboot recovery → 回等待迴圈。
     /// 取消經 `RxShared::cancel_login_runs`（run 端 `RunCancel` 立即轉真）；在途 TX 由 fence 世代（arm 已推進）擋下。
     /// console unlock（`blocks_probe` 為假）不呼叫本函式。Python 基線不取消（P5 F15 期望已依 OD-35 改為本行為）。
     fn sc30_cancel_login_run(&mut self, now: Mono) -> Vec<Effect> {
@@ -8627,6 +8627,7 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         let was_failed = self.quiet.failed;
+        let mut stuck = false;
         if let Some(fin) = crate::reprobe::finish_probe(
             &mut self.reprobe,
             &mut self.quiet,
@@ -8635,11 +8636,17 @@ impl SessionCore {
             now,
         ) {
             if fin.last_error.is_some() {
+                stuck = fin.last_error.as_deref() == Some(crate::login_fsm::BOOTLOADER_STUCK);
                 self.set_last_error(fin.last_error, fin.last_error_detail);
             }
         }
         if !was_failed && self.quiet.failed {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
+        }
+        if stuck {
+            // issue 326（BC-37 U5／U7）：`finish_probe` 的 bootloader 證據分支也走同一出口（記下本 bridge 停在
+            // bootloader，之後的重新確認在送出前再看尾行）。
+            self.converge_bootloader_stuck(now);
         }
         Vec::new()
     }
