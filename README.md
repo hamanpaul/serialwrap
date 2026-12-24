@@ -67,6 +67,7 @@ sudo usermod -aG dialout "$USER" # serial device access (log in again afterwards
 
 - Arguments after `--`, and unknown options such as `--user` or `--on-demand`, are passed to `serialwrap setup`. Setup picks systemd supervision when systemd is available and on-demand otherwise. On WSL, enable systemd in `/etc/wsl.conf` and run `wsl --shutdown`.
 - Offline: `./install.sh --bundle serialwrap-<version>-linux-x86_64.tar.xz` (or `.tar.gz`; an unpacked bundle directory also works). A `.tar.xz` needs `xz`. `--bundle` does not check `SHA256SUMS`, so verify the file yourself.
+- Third-party licenses: every bundle ships `THIRD-PARTY-LICENSES.txt` in the version root, listing each linked Rust package with its version, license and full license text.
 - From a checkout: `scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`. A bare `./install.sh` installs the published release, not the checkout.
 - Configuration is read from `SERIALWRAP_CONFIG`, then `~/.config/serialwrap/config.yaml`, then `/etc/serialwrap/config.yaml`. Unix sockets use mode `0660`; set `SERIALWRAP_SOCKET_GROUP` to choose the socket group.
 - Lifecycle: `serialwrap daemon restart` restarts without two readers (`service restart` under systemd). `serialwrap supervision-mode set <MODE>` switches between `on-demand`, `systemd-user`, `systemd-system`, `windows-task`, and `windows-service`. `serialwrap setup --rollback` restores the previous bundle.
@@ -325,6 +326,7 @@ sudo usermod -aG dialout "$USER" # 取得序列埠權限（之後重新登入）
 
 - `--` 之後的參數，以及 `--user`、`--on-demand` 等未知選項，原樣轉給 `serialwrap setup`。有 systemd 時 setup 選 systemd 監管，否則用 on-demand。WSL 要先在 `/etc/wsl.conf` 啟用 systemd，再執行 `wsl --shutdown`。
 - 離線安裝：`./install.sh --bundle serialwrap-<版本>-linux-x86_64.tar.xz`（或 `.tar.gz`；也接受已解開的 bundle 目錄）。`.tar.xz` 需要 `xz`。`--bundle` 不檢查 `SHA256SUMS`，請自行驗證。
+- 第三方授權：每個安裝包的版本根都有 `THIRD-PARTY-LICENSES.txt`，逐一列出連結的 Rust 套件、版本、授權與授權全文。
 - 從 checkout 安裝：`scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle && ./install.sh --bundle /tmp/sw-bundle`。單純 `./install.sh` 裝的是已發佈的 release，不是 checkout。
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → `/etc/serialwrap/config.yaml`。Unix socket 權限為 `0660`，可設定 `SERIALWRAP_SOCKET_GROUP` 指定 socket 群組。
 - 生命週期：`serialwrap daemon restart` 重啟時不會出現兩個 reader（systemd 模式等同 `service restart`）。`serialwrap supervision-mode set <MODE>` 在 `on-demand`、`systemd-user`、`systemd-system`、`windows-task`、`windows-service` 之間切換。`serialwrap setup --rollback` 還原上一版 bundle。

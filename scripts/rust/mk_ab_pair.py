@@ -313,7 +313,8 @@ def _run_mkbundle(repo: Path, version: str, work: Path) -> Path:
 
 def _is_stripped(rel: str) -> bool:
     """剝除類（不複製、不報錯）：mkbundle 的已知附帶產物。快取規則範圍內的項目在掃描時就略過。"""
-    if rel.startswith(("py/bin/pip", "py/bin/activate", "py/include/")) or rel in ("py/bin/Activate.ps1", "py/include"):
+    if rel.startswith(("py/bin/pip", "py/bin/activate", "py/include/")) or rel in (
+            "py/bin/Activate.ps1", "py/include", "THIRD-PARTY-LICENSES.txt"):
         return True
     match = _SITE_RE.match(rel)
     if match is None or len(rel) == match.end():

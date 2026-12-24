@@ -7,7 +7,7 @@
   產出 <Out>\ 目錄（目錄名請用 serialwrap-<VERSION>-windows-x86_64，zip 的頂層即此名）：
     bin\serialwrap.exe、bin\serialwrapd.exe、bin\current-release.json
     versions\<V>\bin\*.exe、versions\<V>\py\（CPython 3.12.3 embeddable＋PyYAML/pyserial＋sw_core）、
-    versions\<V>\release-manifest.json、versions\<V>\SHA256SUMS
+    versions\<V>\THIRD-PARTY-LICENSES.txt、versions\<V>\release-manifest.json、versions\<V>\SHA256SUMS
   - runtime 為 python.org CPython 3.12.3 embeddable（SHA-256 見 win-python-3.12.3.sha256）；
     python312._pth 只含相對路徑（可搬移），sw_core 位於 py\sw_core（Rust install_layout 固定讀此處）。
   - 依賴以 win-bundle-requirements.txt 的 --require-hashes 安裝 wheel。
@@ -325,6 +325,14 @@ if (-not $PrebuiltBinDir) {
     }
 }
 if ($fingerprint -notmatch '^[0-9a-f]{12}$') { Fail "程式碼指紋格式不符：$fingerprint" }
+
+# ---- 第三方授權清單（v053 M7）：與這次連結的套件不符就停止；預編執行檔的主機可能沒有 cargo，只核對 Cargo.lock 摘要 ----
+$licenseArgs = @('-I', '-B', (Join-Path $ScriptRoot 'third_party_licenses.py'), '--repo', $SourceRoot, 'check', '--platform', 'windows')
+if ($PrebuiltBinDir) { $licenseArgs += '--lock-only' }
+Invoke-Native $HostPython $licenseArgs '第三方授權清單' | Out-Host
+Copy-Item -LiteralPath (Join-Path $SourceRoot 'packaging\third-party\THIRD-PARTY-LICENSES-windows.txt') `
+    -Destination (Join-Path $VersionDir 'THIRD-PARTY-LICENSES.txt') -Force
+
 foreach ($name in 'serialwrap.exe', 'serialwrapd.exe') {
     if (-not (Test-Path -LiteralPath (Join-Path $SymbolStage $name))) { Fail "找不到 $SymbolStage\$name" }
     Copy-Item -LiteralPath (Join-Path $SymbolStage $name) -Destination (Join-Path $VBin $name) -Force

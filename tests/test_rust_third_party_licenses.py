@@ -100,8 +100,8 @@ def test_list_covers_the_dependency_graph(platform, target):
 
 def test_platform_specific_packages():
     linux, windows = _listed("linux"), _listed("windows")
-    assert "用於：serialwrap、serialwrapd" in linux["dlmalloc", "0.2.14"]
-    assert "dlmalloc" not in {name for name, _ in windows}
+    assert "用於：serialwrap、serialwrapd" in linux["libc", "0.2.186"]
+    assert "libc" not in {name for name, _ in windows}
     assert "windows-sys" not in {name for name, _ in linux}
     helper = {name for (name, _), entry in windows.items() if "sw-com0com-helper.exe" in entry}
     assert {"windows-sys", "crossbeam-channel"} <= helper
@@ -137,7 +137,7 @@ def _add_runtime_dependency(root: Path) -> None:
 
 def _drop_dependency(root: Path) -> None:
     path = root / "crates/sw-pal/Cargo.toml"
-    path.write_text(path.read_text(encoding="utf-8").replace("dlmalloc = { workspace = true }\n", ""), encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8").replace("libc = { workspace = true }\n", ""), encoding="utf-8")
 
 
 def _edit_list(root: Path) -> None:
@@ -192,7 +192,7 @@ def test_bundle_scripts_check_before_touching_the_output():
            '"$VERSION_DIR/THIRD-PARTY-LICENSES.txt"' in linux
 
     windows = (ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
-    check = windows.index("'third_party_licenses.py'), 'check', '--platform', 'windows')")
+    check = windows.index("'third_party_licenses.py'), '--repo', $SourceRoot, 'check', '--platform', 'windows')")
     # 沒有 cargo 的預編執行檔路徑只核對 Cargo.lock 摘要；自行編譯時一定做完整比對。
     assert re.search(r"if \(\$PrebuiltBinDir\) \{ \$licenseArgs \+= '--lock-only' \}", windows)
     copy = windows.index("'packaging\\third-party\\THIRD-PARTY-LICENSES-windows.txt'")
