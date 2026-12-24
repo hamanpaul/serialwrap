@@ -2759,3 +2759,36 @@ fn v053_bind_timeout_unconfirmed_close_stays_recovering() {
     assert_eq!(open_paths(&effects).len() + reattaches(&effects), 0);
     assert_eq!(h.public()["state"], PyValue::from("RECOVERING"));
 }
+
+/// bind 等舊 handle 關閉期間拔除又插回，之後改綁的落盤失敗：bind 回例外、不回滾改綁，這次插回仍要交 manager 再解析一次
+/// （Q5）。舊 handle 關閉中的插回記為欠重開 `Direct`，與開埠在途時的 `Reattach` 相同處理。沒有插回時照 0.5.2 停在
+/// `DETACHED`、不再解析（OD-63 parked 的既有前置）。
+#[test]
+fn v053_bind_commit_failure_after_replug_reattaches() {
+    for replugged in [true, false] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        let (epoch, stop) = retired_handle_closing(&mut h);
+        // 正式的 `session.bind`（會落盤）；`SessionRequest::Bind` 是 manager 內部改綁，不落盤。
+        let (ack, _ack_rx) = crossbeam_channel::bounded(4);
+        let (rx, _) = h.rpc_deferred(SessionRequest::BindWithAck {
+            by_id: DEVICE_BY_ID.into(),
+            ack,
+            opening_token: None,
+        });
+        detach(&mut h, DetachReason::Removed);
+        if replugged {
+            plug(&mut h, MOVED_2);
+        }
+        h.state_store
+            .fail_next_commit(PalError::io(28, "[Errno 28] No space left on device"));
+        let effects = h.receipt(epoch, stop).handle_closed(true).feed();
+        assert!(rx.try_recv().expect("落盤失敗應回覆").is_err(), "bind 回例外");
+        assert_eq!(h.public()["state"], PyValue::from("DETACHED"));
+        assert_eq!(
+            reattaches(&effects),
+            usize::from(replugged),
+            "插回={replugged}：再解析次數"
+        );
+        assert_eq!(open_paths(&effects), Vec::<String>::new());
+    }
+}

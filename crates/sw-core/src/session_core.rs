@@ -5183,10 +5183,11 @@ impl SessionCore {
         persist: bool,
     ) -> Vec<Effect> {
         self.cancel_not_found_retry();
-        // 0.5.3 收斂（Q5）：bind 等待期間同一 by_id 拔除又插回（拔除標記記下了插回，或結算已欠一次重開）。成功時由 manager
-        // 的 `DeviceOnline` 接回；落盤失敗時由 `state_committed` 交 manager 再解析。
+        // 0.5.3 收斂（Q5）：bind 等待期間同一 by_id 拔除又插回（拔除標記記下了插回，或已欠一次重開：開埠在途時插回為
+        // `Reattach`、舊 handle 關閉中插回為 `Direct`）。成功時由 manager 的 `DeviceOnline` 接回；落盤失敗時由
+        // `state_committed` 交 manager 再解析。
         let replugged = target == self.profile.device_by_id
-            && (self.owed_reopen == Some(OwedReopen::Reattach)
+            && (self.owed_reopen.is_some()
                 || self
                     .open_removal
                     .as_ref()
