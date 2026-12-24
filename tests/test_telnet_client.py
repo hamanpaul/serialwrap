@@ -2,6 +2,7 @@
 """Windows Telnet console client 與 TelnetClientCodec 協商、過濾與編解碼測試。"""
 from __future__ import annotations
 
+import contextlib
 import pathlib
 import socket
 import sys
@@ -117,6 +118,7 @@ def test_telnet_console_against_fake_server():
     th = threading.Thread(target=server_thread, daemon=True)
     th.start()
 
+    console = None
     try:
         console = TelnetConsole(f"127.0.0.1:{port}", timeout_s=5.0)
         assert console._socket.gettimeout() == 5.0
@@ -132,8 +134,11 @@ def test_telnet_console_against_fake_server():
         # read 得去除指令後的資料
         read_data = console.read(timeout_s=EVENT_WAIT_S)
         assert read_data == b"output1\r\noutput2\r\n"
-        console.close()
     finally:
+        # 先關連線：替身的 recv 在 socket 關閉後才會返回；斷言失敗時不關，join 會白等並遮蔽原始失敗。
+        if console is not None:
+            with contextlib.suppress(Exception):
+                console.close()
         server_done.set()
         join_or_fail(th)
 
