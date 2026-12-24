@@ -17,7 +17,6 @@ pub mod drain;
 pub mod event_engine;
 pub mod deferred;
 pub mod device_declaration;
-pub(crate) mod device_hold;
 pub mod file_transfer;
 pub mod flash_endpoint;
 pub mod generations;

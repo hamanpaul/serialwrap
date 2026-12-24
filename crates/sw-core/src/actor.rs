@@ -19,7 +19,7 @@ use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::PyDict;
 
 use crate::mailbox::{ControlEvent, DataEvent, Mailbox, MailboxItem, TimerEvent};
-use crate::session_core::{Effect, ManagerNote, SessionCore, SessionRequest};
+use crate::session_core::{Effect, SessionCore, SessionRequest};
 use crate::uart_bridge::ActorDispatchGate;
 
 /// actor 的外部控制代碼（RPC 分派與測試共用）。
@@ -963,7 +963,6 @@ fn dispatch(
 
     let dispatch_gate = exec.dispatch_gate();
     let dispatch_guard = dispatch_gate.map(|gate| gate.enter_actor_dispatch());
-    let was_settling = core.bind_settling();
     let result = catch_unwind(AssertUnwindSafe(|| {
         // 只在可能開埠、交還或結算資源的事件讀帳本；RX／Tick 不可因查詢 manager 鎖而堵住唯讀 RPC。
         let observes_custody = match &item {
@@ -1088,13 +1087,6 @@ fn dispatch(
                 *panic_type = None;
             }
         }
-    }
-    // BC-34 Y12d：本事件讓 session 離開 `Bind` 會被拒的過渡狀態（不論哪一條路徑）→ 通知 manager，附在本事件其他效果
-    // 之後。
-    if was_settling && !core.bind_settling() {
-        dispatch_effects.push(Effect::Notify(ManagerNote::SessionSettled {
-            sid: core.session_id().to_string(),
-        }));
     }
     // 守衛的登記只取自已完成的狀態轉移輸出；`dispatch_guard` 仍佔住這一步，
     // 逾時判定因此觀察不到 dispatch 做到一半的狀態。
