@@ -34,6 +34,8 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case
 | `cross_os_probe_argv` | `[]` | regression 根組態與 reliability 的 `serialwrap_reliability` 區段皆可設定；輸出須有 `sessions` 陣列，依實體 serial／`device_by_id` 比對，不依賴 COM 編號；持有時拒跑，無法確認時記錄守衛狀態（OD-10） |
 | `allow_destructive` | `false` | `true` 才實跑 F9（reboot）／F10（throwaway 交接）；否則記 SKIP（`destructive_gated`） |
 | `boards` | COM0=prpl、COM1=bcm | bench 板卡（com／alias／serial／platform） |
+| `candidate_bundle` | 未設定 | 候選安裝包目錄。設了就把受測 daemon 的實作、版本、程式碼指紋、執行檔雜湊與它的 `release-manifest.json` 逐項比對，任一項不同或量不到 → 整場拒跑 |
+| `reboot_cmd` | `reboot` | 宣稱重開的案例送出的板端指令；第一個字不是 `reboot` 時，daemon 不會預先開啟 boot quiet window |
 | `timeouts.ready_wait_s` | 180 | 收尾等 READY 上限 |
 | `timeouts.boot_wait_s` | 240 | reboot 後等開機上限（F9） |
 | `timeouts.cmd_timeout_s` | 12 | 一般命令逾時 |
@@ -63,6 +65,7 @@ TestPilot 逾時後，adapter 仍照平常方式核對本次新出現的 `tp-*` 
 - `plugin_root`：plugin 自己所在的目錄（模組檔位置），只在設了 `SW_STAGE3_RUN_CONTEXT` 時寫。
 - `cli_identity`：`resolve_serialwrap_exe` 的回傳（`configured`、`resolved`、`sha256`、`pinned`）。
 - `started_at_utc`：UTC ISO 8601 開始時間。
+- `subject`：受測 daemon 的 `implementation`、`version`、`code_fingerprint`、`image_sha256`（每次執行都寫；`report.md` 有對應的「受測 daemon」行）。實作由執行中行程的映像與安裝內的 manifest 判定，量不出來寫 `unknown` 並附 `reason`。
 - `daemon_identity`：`{pid, version, image_path, image_sha256}`；`version` 取 preflight 已查到的 daemon 版本，取不到時為 null。
 - `deployed_content`：起訖兩次量測都以同一個解析後的 CLI 為對象；manifest 宣告了 daemon launcher 且該檔存在時補傳 `daemon_argv`，`daemon_sha256` 因此有值。`daemon_live` 由只量起點改為起點、終點各一筆，終點 pid 取當下的 `daemon status`，量不到時記 `error: "image_unavailable"`。
 - `safety`：固定為 `{"checked": false, "source": null}`。擁有者 12-19 裁決 D7 (a)：1.0.0 接受 L2／L3 安全違規「未檢查」，來源另案補；adapter 據此在 notes 記 `l2 safety not checked (s3:32)`，下游不得把空的 `safety_violations` 當成「已檢查無違規」。
@@ -74,7 +77,22 @@ doctor 全綠、testbed 板卡 READY、無殘留 throwaway daemon、無並行 py
 - **版本 gate（#154）**：pinned CLI `--version` 與 daemon 版本（優先讀 `daemon status` 的 `version` 欄位；欄位缺席才落回讀 daemon pid 的 venv `importlib.metadata`）不一致 → 整場拒跑。
 - PATH 上解析到的 serialwrap 若與 pinned 不同版（如 venv stale client），記入 preflight notes（不擋——本 plugin 不使用它）。
 - **平台能力**：`platform_missing_caps` 會依目前平台與 pinned tool 路徑，把工具缺項交給 case `requires` 做能力式 SKIP；Windows 不以全域平台條件略過所有 case。選到 `human_frontend: telnet` 時不需要 tmux/minicom。
+- **需要兩塊板的案例**：testbed 少於兩塊板時，`f6-two-boards-no-starvation`、`f10-creds-fixed-then-ready`、`f10-unresolved-creds-terminal` 不進案例，理由寫「環境不支援：需要兩塊板」（`env_unsupported:second_board`）；verdict 仍是 SKIP，不算通過。
 - `com0com_control_argv` 必須是 argv 字串陣列，不經 shell 執行。helper 介面需接受 `disconnect|reconnect --dut-pair COM20:COM21 --console-pair COM22:COM23`，只切換指定 DUT 虛擬 pair 並保留 console pair。未觀察到同一裝置快照的 `ATTACH_FAILED:FileNotFoundError`、自動 reprobe 嘗試、READY 與後續命令完成時，case 不得回 PASS。
+
+## 宣稱重開、重啟、拔插的案例靠什麼證明
+
+「最後回到 READY」不算證據。重開板子的案例一律用 `realhw/reboot_proof.py`：重開前後各讀一次板端 `boot_id`，值不同才算；沒有 `/proc/sys/kernel/random/boot_id` 的板子改看 `/proc/uptime` 是否變小。每次讀取帶新的隨機標記，舊的 boot log、前一次的回應與命令回顯都不採用；任一次取不到、前後不是同一種證據、或值沒變 → FAIL `reboot_unproven`「無法證明重開」。
+
+| 案例 | 證據 |
+|---|---|
+| `f5-deferred-dropped-after-reboot`、`f9-attach-during-boot-reprobes`、`f9-brcm-spaced-prompt-reboot-login`、`f9-expect-reboot-chained`、`f9-quiet-window-agent-passthrough`、`f9-reboot-autoboot-unmolested`、`f9-reboot-stale-ready`、`f9-spontaneous-reboot-agent-gated`、`f9-uboot-readonly-and-console-kept` | 板端 `boot_id`（或 uptime）前後不同 |
+| `f4-usb-fast-reattach` | 斷線期間觀察到 `DETACHED`／`ATTACH_FAILED:FileNotFoundError` 與自動重試 |
+| `f7-push-stop-midline-clean-restart` | throwaway daemon 結束碼 0、行程群無存活成員，之後才重新啟動 |
+| `f8-legacy-attached-upgrade` | 舊行程樹結束、只剩一個 `serialwrapd`、新 daemon 為候選版本 |
+| `f10-release-*` | 外部 `open(tty)` 成功（handle 真的關閉） |
+
+realhw 的重啟案例以 daemon `MainPID` 前後不同證明，拔插案例以 session 離開 READY 證明，見[檢查清單](func-test/realhw-stability-checklist.md)。
 
 ## 分診契約（serialwrap＝受測物）
 
@@ -125,6 +143,8 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 | `pt-quiet-ready` | F9 | passthrough（真板 U-Boot／MCU 線）attach 至 READY 全程 WAL 零 TX、READY 不早於靜默 30 秒下限，`cmd submit --completion-regex` 完成（SC-35）；板子最後觀測仍有 RX 時判 SKIP `rx_not_quiet`，WAL 證據缺漏判 SKIP `insufficient_evidence` | throwaway（explicit target 釘定 passthrough profile 綁 COM0，sandbox by-id 只放該線；無動態偵測、無 PROBE）＋prod `device release`／`attach` 收尾，`destructive=True` | BLOCKED-OWNER（bench 實跑；OD-14 對應 issue 待擁有者開立，`issues=()` 於 PR 說明） |
 
 執行順序以 case id 排序（`harness.ordered()`）：`f10-release-*` 落在既有 `f10-creds-*` 之後、`f10-unresolved-*` 之前，屬 F10 family 內的 id 排序結果；破壞性 F10 case 彼此皆以 throwaway＋`device release`／`attach` 收尾。
+
+`f10-release-*` 與 `f7-push-stop-midline-clean-restart` 的 sandbox profile 照抄 prod template：`env_file` 是相對路徑時改寫成絕對路徑（規則同 daemon 載入 profile），否則換了目錄就找不到帳密檔。template 宣告了帳密來源時，throwaway 的 WAL 與 `daemon.log` 會有登入內容，因此 workdir 放在報告目錄外、只有本人可讀的暫存目錄，用完即刪，不進報告。
 
 ### 需擁有者實跑的 F7 case（#282）
 
