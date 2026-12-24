@@ -245,20 +245,23 @@ def test_device_removed_goes_recovering_then_detached(tmp_path, long_drain):
     assert mgr.get_session("COM0").last_error == "DEVICE_REMOVED"
 
 
-def test_clear_and_bind_use_recovering_during_drain(tmp_path):
+def test_clear_and_bind_use_recovering_during_drain(tmp_path, long_drain):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
     t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t.start()
     time.sleep(0.05)
-    th = threading.Thread(target=lambda: mgr.clear_session("COM0"), daemon=True)
+    cleared: list[dict[str, Any]] = []
+    th = threading.Thread(target=lambda: cleared.append(mgr.clear_session("COM0")), daemon=True)
     th.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
     gate.set()
     join_or_fail(th)
     join_or_fail(t)
+    # 產品 drain 期限已拉長：回傳 ok 才代表直接取得回條，而不是逾時改走 DRAIN_STALLED。
+    assert cleared and cleared[0].get("ok") is True, cleared
 
     gate2 = threading.Event()
     port2 = FakePort(block=gate2)
@@ -266,13 +269,17 @@ def test_clear_and_bind_use_recovering_during_drain(tmp_path):
     t2 = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t2.start()
     time.sleep(0.05)
-    th2 = threading.Thread(target=lambda: mgr.bind_session("COM0", "/dev/serial/by-id/NEW"), daemon=True)
+    bound: list[dict[str, Any]] = []
+    th2 = threading.Thread(
+        target=lambda: bound.append(mgr.bind_session("COM0", "/dev/serial/by-id/NEW")), daemon=True
+    )
     th2.start()
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
     gate2.set()
     join_or_fail(th2)
     join_or_fail(t2)
+    assert bound and bound[0].get("ok") is True, bound
 
 
 def test_duplicate_release_starts_single_drain(tmp_path):
@@ -293,14 +300,15 @@ def test_duplicate_release_starts_single_drain(tmp_path):
     assert len(calls) == 1
 
 
-def test_no_reopen_before_receipt(tmp_path):
+def test_no_reopen_before_receipt(tmp_path, long_drain):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
     t = threading.Thread(target=lambda: b.send_bytes(b"abc", source="agent:x"), daemon=True)
     t.start()
     time.sleep(0.05)
-    rt = threading.Thread(target=lambda: mgr.release_device("COM0"), daemon=True)
+    released: list[dict[str, Any]] = []
+    rt = threading.Thread(target=lambda: released.append(mgr.release_device("COM0")), daemon=True)
     rt.start()
     time.sleep(0.05)
     assert hasattr(mgr, "_draining_by_ids") and BY_ID in mgr._draining_by_ids
@@ -310,6 +318,7 @@ def test_no_reopen_before_receipt(tmp_path):
     gate.set()
     join_or_fail(rt)
     join_or_fail(t)
+    assert released and released[0].get("ok") is True, released
 
 
 def test_direct_bridge_stop_timeout_blocks_reopen(tmp_path, short_drain):

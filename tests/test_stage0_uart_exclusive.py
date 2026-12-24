@@ -282,6 +282,20 @@ class TestAttachProbeDrain:
         allow_detect = threading.Event()
         reader_started = threading.Event()
         allow_reader_stop = threading.Event()
+        # update_devices 以產品 drain 期限等 probe 停止：這是包在外層等待裡的內層等待，須比外層長，
+        # 否則逾時改走背景遲到回條，測試仍會通過。
+        monkeypatch.setattr(sm_mod, "DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+        monkeypatch.setattr("sw_core.constants.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+        # 兩條路徑最後都會關埠，結果相同；記下 finish_drain 的回傳才能證明走的是「直接取得回條」。
+        receipts: list[object] = []
+        real_finish_drain = sm_mod.uart_io_mod.UARTBridge.finish_drain
+
+        def recording_finish_drain(bridge, *args, **kwargs):
+            receipt = real_finish_drain(bridge, *args, **kwargs)
+            receipts.append(receipt)
+            return receipt
+
+        monkeypatch.setattr(sm_mod.uart_io_mod.UARTBridge, "finish_drain", recording_finish_drain)
 
         class BlockingReadPort(FakePort):
             def read(self, max_bytes: int = 8192) -> bytes:
@@ -309,8 +323,9 @@ class TestAttachProbeDrain:
         close_calls_before_probe_stopped = port.close_calls
         allow_detect.set()
         allow_reader_stop.set()
-        attach_thread.join(4.0)
+        join_or_fail(attach_thread)
 
+        assert receipts and all(receipt is not None for receipt in receipts), receipts
         assert close_calls_before_probe_stopped == 0
         assert port.close_calls == 1
         assert not attach_thread.is_alive()
@@ -1207,6 +1222,10 @@ class TestManagerAttach:
     def test_attach_op_invalidated_by_release_during_open(self, tmp_path, monkeypatch):
         from sw_core.device_watcher import DeviceInfo
 
+        # release 以產品 drain 期限等在途 open 收尾：這是包在外層等待裡的內層等待，須比外層長，
+        # 否則逾時改回 DRAIN_STALLED，後面的斷言仍會通過。
+        monkeypatch.setattr("sw_core.session_manager.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+        monkeypatch.setattr("sw_core.constants.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
         mgr = _make_manager(tmp_path, [_make_profile()])
         by_id = "/dev/serial/by-id/X"
         session = mgr.get_session("COM0")
@@ -1251,9 +1270,10 @@ class TestManagerAttach:
             return real_done_wait(timeout)
 
         op.done.wait = release_reached_wait
-        mgr.release_device("COM0")
+        released = mgr.release_device("COM0")
         assert release_done.is_set(), "release 未走到等待在途 open"
         join_or_fail(t)
+        assert released.get("ok") is True, released
 
         assert res_holder
         resp = res_holder[0]
