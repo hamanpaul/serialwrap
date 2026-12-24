@@ -1,0 +1,13 @@
+{
+ "schema": 1,
+ "baseline": {
+  "linux": {
+   "sw-cli": 2875,
+   "sw-core": 2694,
+   "sw-daemon": 366,
+   "sw-pal": 1532,
+   "sw-proto": 973
+  }
+ },
+ "note": "起始門檻＝2026-12-24 本機 Linux 實跑（commit bf953f01，--all-features，三項插樁後紅燈未計入覆蓋）各 crate 的淨未覆蓋行數；只能往下調（K4）。union 基準待兩平台都量到後再登記。"
+}
