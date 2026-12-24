@@ -5965,8 +5965,8 @@ impl SessionCore {
     /// 有沒有欠重開」決定下一步，停止、clear、改指、拔除不各自另寫收尾。
     ///
     /// 1. 拔除標記：在途的開埠都結算了才收尾（O5），收尾時依是否已插回決定欠重開（O3）。
-    /// 2. 已持有 bridge（且沒有停止）或已 RELEASED：欠重開與等 manager 再解析的標記都已滿足或不再適用，清除（Q4）；
-    ///    不在 ATTACHING 時不再等 manager 再解析。
+    /// 2. 已持有 bridge（且沒有停止）：欠重開與等 manager 再解析的標記都已滿足，清除（Q4）；不在 ATTACHING 時不再等 manager
+    ///    再解析。RELEASED 不必另外處理：release 的停止開始時已清除欠重開，RELEASED 期間也沒有地方會再設。
     /// 3. 等在途工作的 bind：阻擋條件都清空時重新走 bind（`resume_bind_waits`）。
     /// 4. bind 等待逾時後的 `RECOVERING`：在途工作都結算後排寬限計時器離開（`settle_bind_stall`）。
     /// 5. 欠重開：`Reattach` 等舊 handle 都確認關閉後交 manager 再解析；`Direct` 等退休回條、外部 attach 與開埠都結算後
@@ -5984,10 +5984,6 @@ impl SessionCore {
         {
             self.owed_reopen = None;
             self.reattach_pending = false;
-        }
-        if self.state == SessionState::Released {
-            // RELEASED 不再接回（Q5 不適用）：manager 對 RELEASED 不送 `DeviceAttached`，欠重開一併結束。
-            self.owed_reopen = None;
         }
         if self.state != SessionState::Attaching {
             // 等 manager 再解析（`reattach_pending`）只在 clear 收尾的 ATTACHING 有意義（`device_attached`／
