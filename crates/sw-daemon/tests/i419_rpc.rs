@@ -732,6 +732,7 @@ fn run_cancel_then(end: End) {
                 DeviceInfo {
                     by_id: BY_ID_A.into(),
                     real_path: REAL_A.into(),
+                    aliases: Vec::new(),
                 },
             )]);
             r.wait_state("COM0", "READY");

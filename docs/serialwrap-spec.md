@@ -744,7 +744,7 @@ daemon 的啟停、endpoint、取鎖、session 狀態轉移、閘門與裝置變
 | 記錄檔 | `<STATE_DIR>/serialwrapd.log`（預設 `~/.local/state/serialwrap/serialwrapd.log`），權限 0600，超過 4 MiB 改名為 `serialwrapd.log.1`，只留一代 |
 | stderr 行 | 新增記錄為 `<LEVEL> <id> key=value ...`；既有訊息原樣不變 |
 | 記錄檔行 | `<本地時間（毫秒、含時區）> <LEVEL> <內容>` |
-| on-demand | `serialwrap -v daemon start` 以 `INFO`、`-vv` 以 `DEBUG` 啟動 daemon（其他命令的 `-v` 觸發的自動啟動與 `daemon restart` 不傳等級）；背景 daemon 的 stderr 丟棄，記錄改看記錄檔 |
+| on-demand | `serialwrap -v daemon start` 以 `INFO`、`-vv` 以 `DEBUG` 啟動 daemon（其他命令的 `-v` 觸發的自動啟動與 `daemon restart` 不傳等級）；背景 daemon 的 stderr 丟棄，記錄改看記錄檔。daemon 在就緒前結束時還沒有記錄檔：加 `-v` 會多印一行結束碼，以相同參數執行 `serialwrap daemon start --foreground` 可看到原因 |
 | systemd | stderr 進 journal（`journalctl --user -u serialwrap`），記錄檔照寫；等級改由 unit 的 `Environment=SERIALWRAP_LOG_LEVEL=...` 設定 |
 
 預設等級下 stderr 與改版前逐位元組相同；等級只控制新增記錄，既有警告與錯誤訊息不受等級過濾。

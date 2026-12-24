@@ -3047,7 +3047,7 @@ impl Shared {
         let released = self.released_by_ids();
         let idle = self.idle_claimants(snapshot, &released);
         let mut unconsumed: Vec<(String, AttachOp, Option<Preopened>)> = Vec::new();
-        let (prev, settled_now, late_alias_warnings) = {
+        let (prev, settled_now, late_alias_warnings, logged_devices) = {
             let mut inner = lock(&self.inner);
             // BC-34 Y12：裝置表的鍵改用 manager 稱呼該裝置的名稱（同一塊板的其他路徑對回宣告它的 target），與 session 的
             // `device_by_id` 在同一臨界區比對，之後所有以 by_id 字串相等判斷的路徑照常成立。
@@ -3147,13 +3147,16 @@ impl Shared {
             // #100 M2/3a：離線裝置的預配 COM 釋出（#28）。
             let online: HashSet<String> = inner.devices.keys().cloned().collect();
             inner.pending_com.retain(|b, _| online.contains(b));
-            (prev, settled_now, late_alias_warnings)
+            // issue 171（L4、L7）：未啟用 INFO 時只讀一次等級，不複製裝置表。
+            let logged_devices = crate::daemon_log::enabled(crate::daemon_log::Level::Info)
+                .then(|| inner.devices.clone());
+            (prev, settled_now, late_alias_warnings, logged_devices)
         };
         for warn in late_alias_warnings {
             self.warn(warn);
         }
-        // issue 171（L4）：裝置出現／消失／改指（鎖外寫出；未啟用時只讀一次等級）。
-        if crate::daemon_log::enabled(crate::daemon_log::Level::Info) {
+        // issue 171（L4）：裝置出現／消失／改指，鎖外寫出。
+        if let Some(new) = logged_devices {
             crate::daemon_log::log_device_changes(&prev, &new);
         }
         if !unconsumed.is_empty() {

@@ -77,6 +77,37 @@ fn l2_windows_v_daemon_start_passes_info() {
     );
 }
 
+/// L10：daemon 在就緒前結束（參數錯誤、allowlist 拒絕、狀態目錄建不出來）時記錄檔還沒安裝。`-v` 在錯誤行之後多印一行
+/// 結束碼與查看原因的方法；stdout 不變，不帶 `-v` 時 stderr 也不變。
+#[test]
+fn l10_v_daemon_start_explains_exit_before_ready() {
+    for argv in [&["-v", "daemon", "start"][..], &["-vv", "daemon", "start"][..]] {
+        let t = TestEnv::posix().with_manifest_launcher().with_spawn_exits(2);
+        let (rc, out, err) = t.run(argv);
+        assert_eq!(rc, 2);
+        assert!(out.starts_with("{\"error_code\":\"DAEMON_EXITED\",\"ok\":false,\"pid\":"), "{out}");
+        assert!(out.ends_with(",\"returncode\":2}\n"), "stdout 不變：{out}");
+        let lines: Vec<&str> = err.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| *l == "serialwrap: daemon start failed: DAEMON_EXITED")
+            .unwrap_or_else(|| panic!("缺錯誤行：{err}"));
+        assert_eq!(
+            lines[at + 1..],
+            ["serialwrap: daemon 在就緒前結束 returncode=2；以相同參數執行 `serialwrap daemon start --foreground` 可在終端機看到原因"],
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn l10_without_v_exit_before_ready_is_unchanged() {
+    let t = TestEnv::posix().with_manifest_launcher().with_spawn_exits(2);
+    let (rc, _, err) = t.run(&["daemon", "start"]);
+    assert_eq!(rc, 2);
+    assert_eq!(err, "serialwrap: daemon start failed: DAEMON_EXITED\n");
+}
+
 #[test]
 fn l2_v_on_other_command_autostart_does_not_pass_level() {
     // 其他命令的 -v 只影響 CLI：`-v session list` 觸發 on-demand 自動啟動時，啟動的 daemon 不帶等級。

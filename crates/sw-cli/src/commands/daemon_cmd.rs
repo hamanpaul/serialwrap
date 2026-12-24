@@ -280,6 +280,12 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             put_int(&mut resp, "pid", i64::from(child.pid));
             put_int(&mut resp, "returncode", rc);
             emit(ctx, &resp, Some("daemon start"), 2);
+            // issue 171（L10）：daemon 的記錄檔要等取得實例鎖才安裝，這之前結束就沒有記錄可查；只在 `-v` 時多印一行。
+            if ctx.verbose > 0 {
+                let _ = ctx.io.err_str(&format!(
+                    "serialwrap: daemon 在就緒前結束 returncode={rc}；以相同參數執行 `serialwrap daemon start --foreground` 可在終端機看到原因\n"
+                ));
+            }
             return 2;
         }
         let ping_result = rpc(
