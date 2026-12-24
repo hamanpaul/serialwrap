@@ -3,16 +3,18 @@
 //! - 等級：全域原子值，預設 WARNING；[`enabled`] 只做一次原子讀取（L7）。
 //! - 出口：stderr（新增記錄為 `<LEVEL> <id> k=v…`，既有訊息原樣）與檔案 sink（`<STATE_DIR>/serialwrapd.log`，
 //!   0600、4 MiB 一代輪替）。檔案 sink 只由產品 `run()` 安裝；時間與檔案操作經 `Clock`／`FsOps`。
+//!   檔案 I/O 全部在 sink 自己的執行緒：呼叫端（RPC、RX、actor）只格式化並放進有界佇列，不等磁碟（L3）。
 //! - 記錄規格：[`RECORDS`] 與 `contracts/daemon_logging.yaml` 的 `rust_records` 一一對應（L9）。
 //! - 內容限制（L6）：記錄點只帶 COM、by-id、路徑、session id、method 與錯誤碼；字串值經 [`Q`]／[`Code`] 跳脫或過濾。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::io::Write as _;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 use sw_pal::traits::{AppendFile, Clock, DeviceInfo, FsOps, PalError, PalErrorKind, PalResult};
 
@@ -30,6 +32,16 @@ pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 pub const FILE_MODE: u32 = 0o600;
 /// 寫入失敗後再嘗試開檔的間隔。
 pub const RETRY_AFTER_NS: u64 = 5_000_000_000;
+/// 等待寫檔的佇列上限（位元組，每筆另計 [`RECORD_OVERHEAD`]）；磁碟停住時記憶體用量以此為界。
+pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
+/// INFO／DEBUG 可用的佇列額度；其餘留給 WARNING 以上，大量低等級記錄不會擠掉警告。
+const LOW_LEVEL_QUEUE_BYTES: usize = MAX_QUEUE_BYTES / 4 * 3;
+/// 佇列中每筆記錄的固定開銷估計。
+const RECORD_OVERHEAD: usize = 64;
+/// 佇列清空後保留的容量上限（筆）；超過即釋放。
+const IDLE_QUEUE_CAPACITY: usize = 64;
+/// 啟動失敗訊息寫檔的等待上限（見 [`fatal`]）。
+const FATAL_FLUSH: Duration = Duration::from_secs(1);
 
 /// [`Q`] 顯示的字元上限。
 const Q_MAX_CHARS: usize = 256;
@@ -197,12 +209,16 @@ pub fn line_with_file_text(level: Level, msg: &str, file_msg: &str) {
     write_stderr(out.as_bytes());
 }
 
-/// 既有的多行 stderr 文字：stderr 原樣寫出，記錄檔逐行加前綴；不受等級過濾。
-pub fn text(level: Level, s: &str) {
+/// 啟動失敗、行程即將結束的 ERROR：`stderr_text` 原樣寫 stderr（含換行），`file_text` 寫記錄檔。
+///
+/// 先等記錄檔寫完（上限 [`FATAL_FLUSH`]）再寫 stderr：記錄檔無法寫入的提示因此排在失敗原因之前，
+/// stderr 的最後一行仍是失敗原因（L1）。只用在啟動主流程，不得由 RPC、RX、actor 呼叫。
+pub fn fatal(stderr_text: &str, file_text: &str) {
     if let Some(sink) = file_sink() {
-        sink.write_record(level, s);
+        sink.write_record(Level::Error, file_text);
+        let _ = sink.flush(FATAL_FLUSH);
     }
-    write_stderr(s.as_bytes());
+    write_stderr(stderr_text.as_bytes());
 }
 
 /// 一次寫入 stderr（持鎖，與其他 Rust 寫入者不交錯）；寫失敗不影響呼叫端。
@@ -260,11 +276,18 @@ impl Default for SinkOptions {
     }
 }
 
-/// 記錄檔 sink（L3）：第一次寫入時開檔；寫入、輪替皆在同一把鎖內完成，多執行緒不交錯。
+/// 記錄檔 sink（L3）：呼叫端只格式化並放進有界佇列；開檔、輪替、寫入都在 sink 自己的執行緒依序完成，
+/// 因此磁碟停住時呼叫端不等待，多執行緒的記錄也不交錯。
 ///
-/// 失敗（開檔、收緊權限、輪替、寫入）時放掉 handle，於 `retry_after_ns` 內不再嘗試（不拖慢呼叫端），
-/// 並只提示一次；之後恢復寫入不另提示。
+/// 執行緒在第一筆記錄時才建立（預設等級下沒有警告就沒有這條執行緒），閒置時停在條件變數、不輪詢。
+/// 失敗（開檔、收緊權限、輪替、寫入）時放掉 handle，於 `retry_after_ns` 內不再嘗試；佇列滿時捨棄新記錄。
+/// 兩者合計只提示一次；之後恢復寫入不另提示。
 pub struct FileSink {
+    inner: Arc<SinkInner>,
+}
+
+/// 呼叫端與寫檔執行緒共用的部分（執行緒只持有這一份，`FileSink` 因此能在 drop 時通知結束）。
+struct SinkInner {
     path: PathBuf,
     rotated: PathBuf,
     fs: Arc<dyn FsOps>,
@@ -274,9 +297,35 @@ pub struct FileSink {
     notice: Option<NoticeFn>,
     rotation_allowed: AtomicBool,
     noticed: AtomicBool,
-    state: Mutex<SinkState>,
+    queue: Mutex<Queue>,
+    /// 有新記錄或要求結束。
+    work: Condvar,
+    /// 又處理完一筆（[`FileSink::flush`] 等待用）。
+    done: Condvar,
 }
 
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<String>,
+    bytes: usize,
+    /// 已放進佇列／已處理完（寫入或捨棄）的筆數。
+    submitted: u64,
+    processed: u64,
+    writer: Writer,
+    closing: bool,
+}
+
+/// 寫檔執行緒的狀態。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Writer {
+    #[default]
+    NotStarted,
+    Running,
+    /// 無法建立或已結束：之後的記錄直接捨棄。
+    Gone,
+}
+
+/// 寫檔執行緒專用的檔案狀態。
 #[derive(Default)]
 struct SinkState {
     handle: Option<Box<dyn AppendFile>>,
@@ -298,63 +347,187 @@ impl FileSink {
         let mut rotated = path.clone().into_os_string();
         rotated.push(ROTATED_SUFFIX);
         FileSink {
-            path,
-            rotated: PathBuf::from(rotated),
-            fs,
-            clock,
-            max_bytes: opts.max_bytes,
-            retry_after_ns: opts.retry_after_ns,
-            notice: opts.notice,
-            rotation_allowed: AtomicBool::new(false),
-            noticed: AtomicBool::new(false),
-            state: Mutex::new(SinkState::default()),
+            inner: Arc::new(SinkInner {
+                path,
+                rotated: PathBuf::from(rotated),
+                fs,
+                clock,
+                max_bytes: opts.max_bytes,
+                retry_after_ns: opts.retry_after_ns,
+                notice: opts.notice,
+                rotation_allowed: AtomicBool::new(false),
+                noticed: AtomicBool::new(false),
+                queue: Mutex::new(Queue::default()),
+                work: Condvar::new(),
+                done: Condvar::new(),
+            }),
         }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     pub fn rotated_path(&self) -> PathBuf {
-        self.rotated.clone()
+        self.inner.rotated.clone()
     }
 
     /// 取得實例鎖後才允許輪替（鎖前另一個 daemon 可能正在寫同一檔）。
     pub fn allow_rotation(&self) {
-        self.rotation_allowed.store(true, Ordering::SeqCst);
+        self.inner.rotation_allowed.store(true, Ordering::SeqCst);
     }
 
-    /// 寫一筆（`body` 不含時間與等級；多行時逐行加前綴，結尾換行不另成一行）。
+    /// 停止輪替（釋放實例鎖之前呼叫：之後另一個 daemon 可能寫同一檔）。
+    pub fn forbid_rotation(&self) {
+        self.inner.rotation_allowed.store(false, Ordering::SeqCst);
+    }
+
+    /// 送出一筆（`body` 不含時間與等級；多行時逐行加前綴，結尾換行不另成一行）。不等磁碟；佇列滿時捨棄並提示一次。
     pub fn write_record(&self, level: Level, body: &str) {
-        let bytes = self.format_lines(level, body);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let line = self.inner.format_lines(level, body);
+        let cost = line.len() + RECORD_OVERHEAD;
+        let limit = if level >= Level::Warning {
+            MAX_QUEUE_BYTES
+        } else {
+            LOW_LEVEL_QUEUE_BYTES
+        };
+        let mut q = self.inner.queue();
+        if q.writer == Writer::NotStarted {
+            q.writer = self.inner.clone().spawn_writer();
+            if q.writer == Writer::Gone {
+                drop(q);
+                self.inner.notify("無法建立寫檔執行緒");
+                return;
+            }
+        }
+        if q.writer == Writer::Gone {
+            return;
+        }
+        if q.bytes + cost > limit {
+            drop(q);
+            self.inner.notify("寫檔跟不上，佇列已滿，部分記錄未寫入");
+            return;
+        }
+        q.items.push_back(line);
+        q.bytes += cost;
+        q.submitted += 1;
+        drop(q);
+        self.inner.work.notify_one();
+    }
+
+    /// 等目前已送出的記錄處理完（寫入或捨棄），最多等 `timeout`；回傳是否處理完。
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut q = self.inner.queue();
+        let target = q.submitted;
+        while q.processed < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            q = self
+                .inner
+                .done
+                .wait_timeout(q, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    /// 已發出的寫入失敗提示數（0 或 1）。
+    pub fn notices(&self) -> usize {
+        usize::from(self.inner.noticed.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for FileSink {
+    /// 通知寫檔執行緒寫完佇列後結束；不等待。
+    fn drop(&mut self) {
+        self.inner.queue().closing = true;
+        self.inner.work.notify_one();
+    }
+}
+
+/// 寫檔執行緒結束（含 panic）時標記，讓之後的送出與等待立即返回。
+struct WriterGone(Arc<SinkInner>);
+
+impl Drop for WriterGone {
+    fn drop(&mut self) {
+        let mut q = self.0.queue();
+        q.writer = Writer::Gone;
+        q.items = VecDeque::new();
+        q.bytes = 0;
+        q.processed = q.submitted;
+        drop(q);
+        self.0.done.notify_all();
+    }
+}
+
+impl SinkInner {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn spawn_writer(self: Arc<Self>) -> Writer {
+        let spawned = std::thread::Builder::new()
+            .name("daemon-log".to_string())
+            .spawn(move || self.run_writer());
+        match spawned {
+            Ok(_) => Writer::Running,
+            Err(_) => Writer::Gone,
+        }
+    }
+
+    fn run_writer(self: Arc<Self>) {
+        let _gone = WriterGone(self.clone());
+        let mut st = SinkState::default();
+        while let Some(line) = self.next_line() {
+            // 檔案 I/O 期間不持佇列鎖。單筆 panic 視同寫入失敗，執行緒繼續。
+            let wrote = catch_unwind(AssertUnwindSafe(|| self.write_line(&mut st, &line)));
+            if wrote.is_err() {
+                self.fail(&mut st, "寫入時發生內部錯誤");
+            }
+            self.queue().processed += 1;
+            self.done.notify_all();
+        }
+    }
+
+    /// 取下一筆；佇列空時停住等待，要求結束且已寫完時回 `None`。
+    fn next_line(&self) -> Option<String> {
+        let mut q = self.queue();
+        loop {
+            if let Some(line) = q.items.pop_front() {
+                q.bytes -= line.len() + RECORD_OVERHEAD;
+                if q.items.is_empty() && q.items.capacity() > IDLE_QUEUE_CAPACITY {
+                    q.items = VecDeque::new();
+                }
+                return Some(line);
+            }
+            if q.closing {
+                return None;
+            }
+            q = self.work.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn write_line(&self, st: &mut SinkState, line: &str) {
         if let Some(at) = st.retry_at {
             if self.clock.mono_ns() < at {
                 return;
             }
             st.retry_at = None;
         }
-        if let Err(e) = self.write_locked(&mut st, bytes.as_bytes()) {
-            st.handle = None;
-            st.retry_at = Some(self.clock.mono_ns().saturating_add(self.retry_after_ns));
-            drop(st);
-            self.notify(&e);
+        if let Err(e) = self.append(st, line.as_bytes()) {
+            self.fail(st, &e.py_message);
         }
     }
 
-    /// 停止輪替（釋放實例鎖之前呼叫：之後另一個 daemon 可能寫同一檔）。
-    pub fn forbid_rotation(&self) {
-        self.rotation_allowed.store(false, Ordering::SeqCst);
-    }
-
-    /// 等目前已送出的記錄處理完（寫入或捨棄），最多等 `timeout`；回傳是否處理完。
-    pub fn flush(&self, _timeout: Duration) -> bool {
-        true
-    }
-
-    /// 已發出的寫入失敗提示數（0 或 1）。
-    pub fn notices(&self) -> usize {
-        usize::from(self.noticed.load(Ordering::SeqCst))
+    /// 放掉 handle、排定下次嘗試，並提示一次。
+    fn fail(&self, st: &mut SinkState, reason: &str) {
+        st.handle = None;
+        st.retry_at = Some(self.clock.mono_ns().saturating_add(self.retry_after_ns));
+        self.notify(reason);
     }
 
     fn format_lines(&self, level: Level, body: &str) -> String {
@@ -388,9 +561,9 @@ impl FileSink {
         format!("{base}.{ms:03}{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
     }
 
-    fn write_locked(&self, st: &mut SinkState, bytes: &[u8]) -> PalResult<()> {
+    fn append(&self, st: &mut SinkState, bytes: &[u8]) -> PalResult<()> {
         if st.handle.is_none() {
-            self.open_locked(st)?;
+            self.open(st)?;
         }
         let len = bytes.len() as u64;
         if self.rotation_allowed.load(Ordering::SeqCst)
@@ -400,7 +573,7 @@ impl FileSink {
             // 先關閉本代 handle 再改名（Windows 不可改名開啟中的檔案）；`replace` 覆蓋舊的上一代。
             st.handle = None;
             self.fs.replace(&self.path, &self.rotated)?;
-            self.open_locked(st)?;
+            self.open(st)?;
         }
         let handle = st
             .handle
@@ -412,7 +585,7 @@ impl FileSink {
     }
 
     /// 開檔：不存在時以 0600 建立；存在時須為一般檔案（目錄等拒絕，不改其權限），並收緊為 0600。
-    fn open_locked(&self, st: &mut SinkState) -> PalResult<()> {
+    fn open(&self, st: &mut SinkState) -> PalResult<()> {
         if self.fs.exists(&self.path) || self.fs.is_dir(&self.path) {
             if !self.fs.is_file(&self.path) {
                 return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
@@ -427,14 +600,13 @@ impl FileSink {
         Ok(())
     }
 
-    fn notify(&self, e: &PalError) {
+    fn notify(&self, reason: &str) {
         if self.noticed.swap(true, Ordering::SeqCst) {
             return;
         }
         let msg = format!(
-            "serialwrapd: 無法寫入記錄檔 {}：{}（記錄仍寫 stderr；本提示只出現一次）",
+            "serialwrapd: 無法寫入記錄檔 {}：{reason}（記錄仍寫 stderr；本提示只出現一次）",
             self.path.display(),
-            e.py_message
         );
         match &self.notice {
             Some(f) => f(&msg),

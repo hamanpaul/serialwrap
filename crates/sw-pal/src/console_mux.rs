@@ -85,3 +85,6 @@ pub fn select_console_kind(env: Option<&str>, has_pty: bool) -> (ConsoleKind, Op
 
 /// D-11 WARNING 文字。
 pub const PTY_UNSUPPORTED_WARNING: &str = "SERIALWRAP_CONSOLE_BACKEND=pty 在此平台不支援，改用 tcp";
+/// 上一行的 daemon 記錄檔版本（不含環境變數值）。
+pub const PTY_UNSUPPORTED_FILE_TEXT: &str =
+    "SERIALWRAP_CONSOLE_BACKEND 指定的後端在此平台不支援，改用 tcp";

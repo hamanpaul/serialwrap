@@ -769,7 +769,8 @@ fn l3_stalled_rotation_does_not_block_caller() {
         replace: Some(gate.clone()),
         write: None,
     });
-    let (sink, seen) = sink_with(path.clone(), fs, native_clock(), 100);
+    // 第一筆約 100 bytes：第二筆觸發輪替，第三筆與第二筆合計仍在上限內。
+    let (sink, seen) = sink_with(path.clone(), fs, native_clock(), 120);
     sink.allow_rotation();
     let sink = Arc::new(sink);
     let caller = sink.clone();
@@ -922,10 +923,8 @@ fn l1_legacy_line_also_written_to_installed_file_sink() {
         native_clock(),
     )));
     daemon_log::line(Level::Warning, "serialwrapd: legacy warning");
-    daemon_log::text(
-        Level::Error,
-        "Traceback (most recent call last):\nValueError: x\n",
-    );
+    let traceback = "Traceback (most recent call last):\nValueError: x\n";
+    daemon_log::fatal(traceback, traceback);
     settle_global();
     let lines: Vec<(String, String)> = read(&path).lines().map(split_line).collect();
     assert_eq!(
