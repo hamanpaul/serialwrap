@@ -10,8 +10,12 @@
 * ``time.monotonic() + n``（或 ``t0 = time.monotonic()`` 之後的 ``t0 + n``）這類期限、
   ``while time.monotonic() - t0 < n``，以及 ``for _ in range(k): …sleep(x)／wait(x)`` 次數限時輪詢。
 
-常數解析涵蓋字面值、模組與函式內常數、參數預設值、類別屬性、``tests/`` 內模組的匯入與四則運算。
-解析不到的值（產品常數、執行期變數）不在本守門範圍；socket／``select`` 的 I/O 逾時亦同。
+常數解析涵蓋字面值、模組與函式內常數、參數預設值、類別屬性與 ``self.x`` 賦值、``tests/`` 內模組的
+匯入與四則運算；賦值含串接（``a = b = 1.0``）與等長 tuple／list 解包。名稱依 Python 作用域解析：
+巢狀函式的區域變數不影響外層、類別屬性在方法內只能經 ``self.``／``cls.``／類別名取得；同一作用域
+多次賦值（含參數預設值後重新賦值）取解析得到的最小值。
+解析不到的值（產品常數、執行期變數、函式呼叫與條件運算式的結果、迴圈變數、``+=``）不在本守門
+範圍；socket／``select`` 的 I/O 逾時亦同。
 結構性豁免只有輪詢間隔：``while`` 條件內的等待、``while`` 迴圈內只做 ``break``／``return``／
 ``continue`` 的 ``if stop.wait(n):``；``for _ in range(k)`` 輪詢內的等待改以整個迴圈的總預算判定。
 
@@ -78,18 +82,73 @@ def _value(node: ast.expr | None, env: dict[str, float]) -> float | None:
     return None
 
 
-def _assigned(statements: list[ast.stmt], env: dict[str, float], prefixes: tuple[str, ...] = ("",)) -> None:
-    for stmt in statements:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            target, value = stmt.targets[0], stmt.value
-        elif isinstance(stmt, ast.AnnAssign):
-            target, value = stmt.target, stmt.value
-        else:
+#: 另開作用域的節點：裡面綁定的名稱不屬於外層。
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _scope_nodes(statements: list[ast.stmt]):
+    """依原始碼順序走訪目前作用域的節點（含迴圈與分支內，不進入巢狀作用域）。"""
+    for node in statements:
+        if not isinstance(node, _SCOPES):
+            yield node
+            yield from _scope_nodes(list(ast.iter_child_nodes(node)))
+
+
+def _bound_names(statements: list[ast.stmt]) -> set[str]:
+    """本作用域綁定的區域名稱（``global``／``nonlocal`` 宣告者除外）。"""
+    nodes = list(_scope_nodes(statements))
+    declared = {name for node in nodes if isinstance(node, (ast.Global, ast.Nonlocal)) for name in node.names}
+    return {node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)} - declared
+
+
+def _pairs(target: ast.expr, value: ast.expr):
+    """賦值目標與對應的值運算式；tuple／list 解包只在兩邊等長時逐一對應。"""
+    if not isinstance(target, (ast.Tuple, ast.List)):
+        yield target, value
+    elif (isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)
+          and not any(isinstance(item, ast.Starred) for item in (*target.elts, *value.elts))):
+        for inner_target, inner_value in zip(target.elts, value.elts):
+            yield from _pairs(inner_target, inner_value)
+
+
+def _bindings(node: ast.AST):
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            yield from _pairs(target, node.value)
+    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        yield node.target, node.value
+
+
+def _assigned(statements: list[ast.stmt], env: dict[str, float], seeds: dict[str, float] | None = None) -> set[str]:
+    """把本作用域的常數賦值寫進 ``env``；同名多次賦值（含 ``seeds`` 的參數預設值）取最小值。
+
+    回傳有解析到值的名稱。
+    """
+    local = dict(seeds or {})
+    env.update(local)
+    for node in _scope_nodes(statements):
+        # 右側先全部求值再賦值（``a, b = b, a``）
+        for target, number in [(t, _value(v, env)) for t, v in _bindings(node)]:
+            if number is not None and isinstance(target, ast.Name):
+                local[target.id] = env[target.id] = min(number, local.get(target.id, number))
+    return set(local)
+
+
+def _instance_attributes(methods: list[ast.stmt], env: dict[str, float]) -> dict[str, float]:
+    """各方法內 ``self.x = 常數`` 的值；多處賦值取最小值。"""
+    out: dict[str, float] = {}
+    for method in methods:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        number = _value(value, env)
-        if number is not None and isinstance(target, ast.Name):
-            for prefix in prefixes:
-                env[prefix + target.id] = number
+        for node in _scope_nodes(method.body):
+            for target, value in _bindings(node):
+                number = _value(value, env)
+                if (number is not None and isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name) and target.value.id == "self"):
+                    key = f"self.{target.attr}"
+                    out[key] = min(number, out.get(key, number))
+    return out
 
 
 @functools.lru_cache(maxsize=None)
@@ -255,38 +314,48 @@ class _Scanner(ast.NodeVisitor):
         self.polls: set[int] = set()
         self.loops: list[str] = []
         self.clocks: set[str] = set()
+        #: 類別本體的裸名常數：只有方法的參數預設值看得到。
+        self.class_names: dict[str, float] = {}
         self.sites: list[Site] = []
 
     def _add(self, node: ast.AST, code: str) -> None:
         self.sites.append(Site(self.path, node.lineno, ".".join(self.scope) or "<module>", code))
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        outer = dict(self.env)
-        _assigned(node.body, self.env, ("", "self.", "cls.", f"{node.name}."))
+        outer, class_names = dict(self.env), self.class_names
+        body_env = dict(self.env)
+        self.class_names = {name: body_env[name] for name in _assigned(node.body, body_env)}
+        for name, number in self.class_names.items():
+            for prefix in ("self.", "cls.", f"{node.name}."):
+                self.env[prefix + name] = number
+        for key, number in _instance_attributes(node.body, body_env).items():
+            self.env[key] = min(number, self.env.get(key, number))
         self.scope.append(node.name)
         self.generic_visit(node)
         self.scope.pop()
-        self.env = outer
+        self.env, self.class_names = outer, class_names
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        outer, loops, clocks = dict(self.env), self.loops, set(self.clocks)
+        outer, loops, clocks, class_names = dict(self.env), self.loops, set(self.clocks), self.class_names
         args = node.args
         positional = [*args.posonlyargs, *args.args]
         defaults = [*zip(positional[len(positional) - len(args.defaults):], args.defaults),
                     *zip(args.kwonlyargs, args.kw_defaults)]
-        for arg in (*positional, *args.kwonlyargs):
-            self.env.pop(arg.arg, None)
+        bound = _bound_names(node.body) | {arg.arg for arg in (*positional, *args.kwonlyargs)}
+        for name in bound:
+            self.env.pop(name, None)
+        seeds = {}
         for arg, default in defaults:
-            number = _value(default, outer)
+            number = _value(default, {**outer, **class_names})
             if number is not None:
-                self.env[arg.arg] = number
-        _assigned([n for n in ast.walk(node) if isinstance(n, (ast.Assign, ast.AnnAssign))], self.env)
-        self.clocks |= _clock_names(ast.walk(node))
+                seeds[arg.arg] = number
+        _assigned(node.body, self.env, seeds)
+        self.clocks = (self.clocks - bound) | _clock_names(_scope_nodes(node.body))
         self.scope.append(node.name)
-        self.loops = []
+        self.loops, self.class_names = [], {}
         self.generic_visit(node)
         self.scope.pop()
-        self.env, self.loops, self.clocks = outer, loops, clocks
+        self.env, self.loops, self.clocks, self.class_names = outer, loops, clocks, class_names
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
@@ -343,7 +412,7 @@ def scan_source(source: str, path: str, root: Path = TESTS_ROOT) -> list[Site]:
     tree = ast.parse(source)
     signatures = {**_imported_signatures(tree, root), **_local_signatures(tree)}
     scanner = _Scanner(path, _module_env(tree, root), signatures)
-    scanner.clocks = _clock_names(tree.body)
+    scanner.clocks = _clock_names(_scope_nodes(tree.body))
     scanner.visit(tree)
     return scanner.sites
 
@@ -581,6 +650,14 @@ def test_tests_tree_has_no_unlisted_short_waits() -> None:
     "def f():\n    t0 = time.monotonic()\n    end = t0 + 2.0",
     "for _ in range(20):\n    if ev.wait(0.1):\n        break",
     "for attempt in items:\n    if ev.wait(1.0):\n        break",
+    "def f():\n    limit = 1.0\n    def helper():\n        limit = 30.0\n    assert ev.wait(limit)",
+    "def f():\n    first, second = 30.0, 1.0\n    ev.wait(second)",
+    "def f():\n    first = second = 1.0\n    thread.join(second)",
+    "def f():\n    limit = 1.0\n    ev.wait(limit)\n    limit = 30.0",
+    "def f(timeout=1.0):\n    ev.wait(timeout)\n    timeout = 30.0",
+    "T = 1.0\nclass C:\n    T = 30.0\n    def f(self):\n        assert ev.wait(T)",
+    "class C:\n    def setUp(self):\n        self.limit = 1.0\n    def f(self):\n        assert self.ev.wait(self.limit)",
+    "class C:\n    LIMIT = 1.0\n    def f(self, timeout=LIMIT):\n        assert self.ev.wait(timeout)",
 ], ids=[
     "wait", "wait_timeout_kw", "wait_not", "assert_true", "wait_result_var", "wait_if_raise",
     "wait_if_return", "const_name", "const_expr", "default_arg", "local_var", "class_attr", "join",
@@ -589,7 +666,9 @@ def test_tests_tree_has_no_unlisted_short_waits() -> None:
     "clock_deadline", "clock_deadline_default", "poll_for_sleep", "while_if_wait", "finish_drain",
     "finish_drain_kwargs", "finish_drain_kw", "join_reprobe", "flush_for_test", "recv_until",
     "read_until", "shared_join_or_fail", "shared_wait_until", "module_join_or_fail", "clock_while",
-    "clock_name_deadline", "poll_for_wait", "for_items_wait",
+    "clock_name_deadline", "poll_for_wait", "for_items_wait", "nested_local_shadow", "tuple_unpack",
+    "chain_assign", "reassigned_after_use", "default_then_reassigned", "class_attr_not_bare",
+    "instance_attr", "class_const_default",
 ])
 def test_scanner_catches_common_rewrites(source: str) -> None:
     assert scan_source(source, "sample.py")
@@ -613,11 +692,14 @@ def test_scanner_catches_common_rewrites(source: str) -> None:
     "bridge.read_until_prompt(pattern, 1.0)",
     "def f():\n    t0 = time.monotonic()\n    assert time.monotonic() - t0 < 2.0",
     "for _ in range(100):\n    if ev.wait(0.1):\n        break",
+    "def f():\n    limit = 30.0\n    def helper():\n        limit = 1.0\n    ev.wait(limit)",
+    "LIMIT = 1.0\ndef f():\n    LIMIT = compute()\n    ev.wait(LIMIT)",
 ], ids=[
     "shared_const", "shared_module_const", "shared_helper", "long_literal", "no_timeout",
     "dict_get", "str_join", "path_join", "stop_wait_loop", "stop_wait_while_return",
     "long_deadline", "retry_sleep_small", "nested_break", "finish_drain_default",
-    "unrelated_read_until", "elapsed_assert", "poll_long_budget",
+    "unrelated_read_until", "elapsed_assert", "poll_long_budget", "nested_helper_unused",
+    "local_shadows_module",
 ])
 def test_scanner_ignores_safe_forms(source: str) -> None:
     assert scan_source(source, "sample.py") == []
