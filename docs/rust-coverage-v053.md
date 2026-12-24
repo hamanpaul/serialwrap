@@ -69,7 +69,7 @@ python3 -m scripts.rust.coverage_v053 suggest --category closing_brace --reason 
 
 ## CI（`.github/workflows/coverage.yml`）
 
-目前只能手動觸發（`gh workflow run coverage.yml`）：插樁後 `wp56_rpc_async_reboot_evidence_wait`、`wp56_spontaneous_reboot_has_no_evidence_wait`、`wp73_reboot_clears_rx_for_console_unlock_avoids_stale_prompt_evidence` 三支時序測試會紅，量測必然判證據不足。三支修好後加回 `pull_request` 觸發。
+每個 PR 都會執行，也可以手動觸發（`gh workflow run coverage.yml`）。
 
 - `coverage-linux`：`gate_prereqs.sh --ci` 之後 `run --platform linux`，上傳 `coverage-data-linux`。
 - `coverage-windows`：`x86_64-pc-windows-msvc`（`x86_64-pc-windows-gnu` 的 1.96.1 沒有 profiler runtime），`run --platform windows`，上傳 `coverage-data-windows`。這個 job 尚未被 CI 實跑驗證；在它第一次成功之前不得列為必要檢查，失敗不擋 PR。

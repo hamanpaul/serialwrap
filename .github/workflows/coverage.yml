@@ -14,8 +14,8 @@
 name: Coverage
 
 on:
-  # 目前只手動觸發：插樁後還有三支時序測試會紅（docs/rust-coverage-v053.md「CI」），量測必然判證據不足。
-  # 三支修好後在同一個 PR 加回 `pull_request: types: [opened, synchronize, reopened]`。
+  pull_request:
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
