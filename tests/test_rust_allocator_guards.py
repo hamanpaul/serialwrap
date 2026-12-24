@@ -1,7 +1,10 @@
 """daemon 配置器的靜態守門（v053 裁決 M1、M3、M4、M5）。
 
 執行期行為由 `crates/sw-pal/src/heap.rs` 的單元測試、`tests/heap_stress.rs` 與 `tests/alloc_fork_safety.rs` 驗證；
-這裡擋的是「之後的修改」：別的執行檔換了配置器、配置器多出開關，或新增會在 fork 後／訊號 handler 內配置記憶體的程式。
+這裡擋的是「之後的修改」：發布的執行檔換了配置器、配置器多出開關，或新增會在 fork 後／訊號 handler 內配置記憶體的程式。
+
+M6 量測觸發規格 12.12 的停損（8 路全速 RX 的 CPU 超過 1.1 倍，放寬級距後仍不過），`serialwrapd` 退回系統配置器；
+`ProcessHeap` 只由上述兩個專用測試檔宣告。重新啟用要先有新的量測與裁決，屆時改寫本檔的 M1 兩支測試。
 """
 from __future__ import annotations
 
@@ -52,20 +55,18 @@ def _toml(path: str) -> dict:
     return tomllib.loads((ROOT / path).read_text(encoding="utf-8"))
 
 
-# --- M1：只有 Linux 的 serialwrapd 換配置器 -----------------------------------------------------------------------
+# --- M1：停損後沒有任何發布的執行檔換配置器（規格 12.12）-----------------------------------------------------------
 
 
-def test_only_the_daemon_binary_replaces_the_allocator():
+def test_no_shipped_binary_replaces_the_allocator():
     declaring = {path for path, code in _rust_sources("src", "tests", "benches", "examples").items()
                  if re.search(r"\bglobal_allocator\b", code)}
-    assert declaring == ALLOCATOR_TESTS | {DAEMON_MAIN}
+    assert declaring == ALLOCATOR_TESTS
 
 
-def test_daemon_declares_process_heap_outside_test_builds():
+def test_daemon_keeps_the_system_allocator():
     code = _code((ROOT / DAEMON_MAIN).read_text(encoding="utf-8"))
-    assert re.search(
-        r"#\[cfg\(not\(test\)\)\]\s*#\[global_allocator\]\s*"
-        r"static \w+: sw_pal::heap::ProcessHeap = sw_pal::heap::ProcessHeap;", code)
+    assert re.findall(r"\bglobal_allocator\b|\bProcessHeap\b|\bheap\s*::", code) == []
 
 
 def test_dlmalloc_is_a_linux_only_dependency_of_sw_pal():
