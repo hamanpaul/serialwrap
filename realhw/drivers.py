@@ -320,6 +320,12 @@ class Systemd:
             return 0
 
 
+def cfg_endpoint(cfg: dict) -> str | None:
+    """設定的受測端點（非空字串才算）；沒設回 None，代表受測的是部署中的預設 daemon。"""
+    value = cfg.get("endpoint")
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def endpoint_socket_path(endpoint: str) -> str | None:
     """由 explicit endpoint 求本側 Unix socket 路徑（格式同 ``sw-proto`` 的 ``parse_endpoint``）。
 
@@ -340,8 +346,8 @@ def endpoint_socket_path(endpoint: str) -> str | None:
 class EndpointDaemon:
     """本側 daemon 的重啟驅動（Stage 3 P-8；擁有者 12-19 裁決 D1 (a)＋編排者更正）。
 
-    介面與 ``Systemd`` 相同（``restart() -> int``、``main_pid() -> int``），只在 realhw 設定檔有 ``endpoint``
-    鍵時取代 ``Systemd`` 放進 ``ctx.systemd``。重啟改用本側 daemon 的 on-demand ``daemon restart``
+    介面與 ``Systemd`` 相同（``restart() -> int``、``main_pid() -> int``），只在設定（realhw 設定檔或
+    reliability 的 testbed）有 ``endpoint`` 時取代 ``Systemd`` 放進 ``ctx.systemd``。重啟改用本側 daemon 的 on-demand ``daemon restart``
     （CLI 內部 stop → 等舊行程全數退出 → 以同一 socket start），不經 sudo／systemctl。
     """
 

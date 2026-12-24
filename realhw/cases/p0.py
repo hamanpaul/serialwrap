@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .. import wal_oracle
 from ..drivers import strip_ansi
+from ..frontends import minicom_command
 from ..harness import Case, CaseResult, register
 
 
@@ -120,7 +121,7 @@ def p0_selftest(ctx):
 def p0_blog_clean(ctx):
     before = set((Path.home() / "b-log").glob("mini_COM0_*.log"))
     ses = ctx.tmux.name("p0blog")
-    ctx.tmux.new(ses, "serialwrap-minicom COM0")
+    ctx.tmux.new(ses, minicom_command(ctx.cfg, "COM0"))
     time.sleep(6)
     ctx.tmux.kill(ses)
     time.sleep(3)

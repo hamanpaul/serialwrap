@@ -1,5 +1,5 @@
 # serialwrap-reliability bench 事實源。
-# testpilot 每次解析 plugin 時都會以本檔覆蓋 staged testbed；可編輯正本就是這份 example。
+# 優先序：環境變數 SW_STAGE3_TESTBED 指定的檔 → 同目錄的 testbed.yaml（不入版控）→ 本檔。
 testbed:
   name: serialwrap-reliability-bench
   run_backend: serialwrap
@@ -24,6 +24,10 @@ testbed:
   variables: {}
   serialwrap_reliability:
     serialwrap_exe: ~/.local/bin/serialwrap
+    # 受測 daemon 不是部署中的預設 daemon 時才設定（Unix socket 路徑或 unix:///…）。設了之後 CLI、minicom
+    # 與重啟都只連這個 socket，不呼叫 sudo／systemctl，也不探測 Windows 端；熱插拔案例另需各板的 device_by_id。
+    # endpoint: /path/to/side/serialwrapd.sock
+    # reboot_cmd: reboot        # 板端重開指令；第一個字不是 reboot 時，daemon 不會預先開啟 boot quiet window
     bench_lock_path: ~/.local/state/serialwrap/bench.lock
     human_frontend: auto
     cross_os_probe_argv: []

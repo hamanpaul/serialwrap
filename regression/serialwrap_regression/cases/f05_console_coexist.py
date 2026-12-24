@@ -17,6 +17,7 @@ from typing import Any
 
 from realhw import reboot_proof
 from realhw.drivers import strip_ansi
+from realhw.frontends import minicom_command
 from realhw.harness import CaseResult
 
 from ..harness import Case, register
@@ -427,7 +428,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
 
     tag = "rb" if reboot else "ctl"
     ses = ctx.tmux.name(f"f5stale{tag}")
-    ctx.tmux.new(ses, f"serialwrap-minicom {com}")
+    ctx.tmux.new(ses, minicom_command(ctx.cfg, com))
     try:
         time.sleep(6)  # 等 console-attach＋minicom 起來
         if not _has_owner(_console_list(ctx, com)):
