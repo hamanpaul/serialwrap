@@ -2563,6 +2563,17 @@ fn judge_manager_cell(
     }
     // 改綁成功之後 session 已不綁這塊板，之前的義務不再適用（Q5「只要 session 仍綁著它」）。
     let bound = s_of(&w.m.session("COM0"), "device_by_id").as_deref() == Some(w.by_id.as_str());
+    // Q5「以最新路徑」：不論有沒有重開的義務，靜止時存活的 handle 必須開在裝置目前的路徑。
+    if quiet && bound && live > 0 {
+        let last =
+            w.m.events()
+                .iter()
+                .rev()
+                .find_map(|e| e.strip_prefix("open:").map(str::to_owned));
+        if last != book.online {
+            violations.push(("Q5:handle 不在最新路徑".into(), detail(w)));
+        }
+    }
     if let Some(before) = book.owe {
         if bound && !book.guard && !book.released && book.online.is_some() && live == 0 && quiet {
             violations.push(("Q5:插著卻不接".into(), detail(w)));
