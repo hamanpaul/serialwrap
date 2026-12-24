@@ -67,7 +67,6 @@ fn last_chars(text: &str, n: usize) -> &str {
     &text[index..]
 }
 
-
 impl QuietState {
     /// until = now+180 s；tail=""；未 pending → pending、deadline=now+300 s、attempts=0、failed=false。
     /// 重臂不延長 reconfirm 期限（#162）。
