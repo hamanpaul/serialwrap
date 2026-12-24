@@ -2403,7 +2403,7 @@ fn run_manager_cell(cell: &MCell) -> Vec<(String, String)> {
         cell.window == Window::PreTake
             && !matches!(cell.source, RigSource::External | RigSource::StickyBirth),
     );
-    let trace = std::env::var_os("SW_V053_MGR_ONLY").is_some();
+    let trace = std::env::var_os("SW_V053_MGR_TRACE").is_some();
     let traced = std::time::Instant::now();
     let show = |w: &RigWorld, what: &str| {
         if trace {
@@ -2515,7 +2515,7 @@ fn judge_manager_cell(
     let mut accepted = Vec::new();
     for (label, rpc) in book.rpcs.drain(..) {
         let joined = rpc.join();
-        if std::env::var_os("SW_V053_MGR_ONLY").is_some() {
+        if std::env::var_os("SW_V053_MGR_TRACE").is_some() {
             eprintln!("MREPLY {label}: {joined:?}");
         }
         accepted.push(
@@ -2917,7 +2917,7 @@ fn run_parked_cell(cell: &PCell) -> Vec<(String, String)> {
         book.rpcs.push(("placeholder_attach", attach));
         book.owe = Some(w.board_opens());
     }
-    let trace = std::env::var_os("SW_V053_MGR_ONLY").is_some();
+    let trace = std::env::var_os("SW_V053_MGR_TRACE").is_some();
     let show = |w: &RigWorld, what: &str| {
         if trace {
             eprintln!(
@@ -3493,6 +3493,62 @@ fn v053_parked_close_for_bind_keeps_foreign_opening() {
     assert!(violations.is_empty(), "{violations:?}");
 }
 
+/// 0.5.3 收斂（Q6；忙碌主機上的 manager 窮舉找到）：外部 attach 開埠在途時拔除又插回、接著改指。actor 處理得慢，輪到它時被
+/// 取消的開埠已經收尾，看不出改指時還有開埠在途；結果不得因此不同：不自動開新路徑，由使用者操作接回。
+///
+/// 固定順序：actor 停在一筆查詢之前，裝置事件都只排隊；作業收尾並移出在途表之後才放行 actor。
+#[test]
+fn v053_retarget_interrupting_open_is_not_reopened_by_late_actor() {
+    let mut w = RigWorld::new(RigSource::External, Window::Opening);
+    let sid = w.m.mgr.resolve("COM0").expect("COM0");
+    let (held, resume_actor) = w
+        .m
+        .mgr
+        .pause_next_request_for_test("COM0")
+        .expect("COM0");
+    let probe = {
+        let mgr = w.m.mgr.clone();
+        std::thread::spawn(move || mgr.list_sessions())
+    };
+    held.recv_timeout(RPC).expect("actor 停在查詢之前");
+    let mut online = w.m.snapshot();
+    w.m.mgr.update_devices(&[]);
+    w.m.mgr.update_devices(&online);
+    let moved = w.m.serial.add_device(RIG_NEW);
+    install_shell_replies(&moved);
+    for (by_id, info) in &mut online {
+        if *by_id == w.by_id {
+            info.real_path = RIG_NEW.to_string();
+        }
+    }
+    w.m.mgr.update_devices(&online);
+    w.pause.resume();
+    wait_until("被取消的作業收尾並移出在途表", || {
+        !w.m.mgr.has_inflight_attach_for_test(&w.by_id)
+            && w.m.mgr.custody_for_test(&w.by_id).is_none()
+    });
+    resume_actor.send(()).expect("放行 actor");
+    probe.join().expect("查詢執行緒");
+    assert!(w.settle_quiet(), "靜止");
+    assert_eq!(w.state(), "DETACHED");
+    assert_eq!(w.last_error(), "DEVICE_REBOUND_REQUIRED");
+    assert_eq!(w.m.serial.open_attempts(RIG_NEW), 0, "改指後不自動開新路徑");
+    // 使用者操作接回，只開一次。
+    let attached = w
+        .m
+        .mgr
+        .route(&sid, SessionRequest::SessionAttach, RPC)
+        .expect("session.attach 回覆");
+    assert_eq!(
+        attached.get("ok"),
+        Some(&PyValue::Bool(true)),
+        "{attached:?}"
+    );
+    assert!(w.settle_quiet(), "接回後靜止");
+    assert!(moved.is_open());
+    assert_eq!(w.m.serial.open_attempts(RIG_NEW), 1);
+}
+
 /// 測試台自己的回歸：退休的舊 handle 還在關閉時不算靜止。那段期間狀態是 `DETACHED`、沒有背景工作（關閉在 I/O 執行緒，不在
 /// `background_idle_for_test` 的計數內），關閉回條到達後才重開；誤判為靜止時，窮舉會把「正要重開」報成「插著卻不接」。
 #[test]
@@ -3567,7 +3623,8 @@ fn v053_convergence_manager_exhaustive() {
     let mut found: std::collections::BTreeMap<String, (usize, String, String)> = Default::default();
     let mut all = Vec::new();
     let mut timings = Vec::new();
-    // 除錯用：只跑標籤含此字串的格子（例如重現某個最短順序）。
+    // 除錯用：只跑標籤含此字串的格子（例如重現某個最短順序）。`SW_V053_MGR_TRACE=1` 另外印出每一步的狀態，但每一步多一次 actor
+    // 屏障，會改變時序：與 actor 快慢有關的違反要不加它重現。
     let only = std::env::var("SW_V053_MGR_ONLY").ok();
     for (label, length, run) in &cells {
         let (label, length) = (label.clone(), *length);
