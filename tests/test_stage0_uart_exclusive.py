@@ -192,6 +192,8 @@ class TestAttachProbeDrain:
         allow_detect = threading.Event()
         reader_started = threading.Event()
         allow_reader_stop = threading.Event()
+        # 產品 drain 期限是包在下面外層等待裡的內層等待：逾時會改走 DRAIN_STALLED，須比外層長。
+        monkeypatch.setattr(sm_mod, "DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
 
         class BlockingReadPort(FakePort):
             def read(self, max_bytes: int = 8192) -> bytes:

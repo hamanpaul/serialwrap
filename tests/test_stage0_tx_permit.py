@@ -725,7 +725,11 @@ def test_posix_partial_cancel_keeps_cancelled_reason(monkeypatch: pytest.MonkeyP
     assert calls == [b"abcdef"]
 
 
-def test_release_after_dequeue_before_write_zero_tx(tmp_path: Path) -> None:
+def test_release_after_dequeue_before_write_zero_tx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 產品 drain 期限包在下面外層等待裡：逾時會改回 DRAIN_STALLED，須比外層長。
+    monkeypatch.setattr("sw_core.session_manager.DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
     port = FakePort()
     mgr, s, b = _ready(tmp_path, port)
     pause = _Pause(b)
@@ -1707,7 +1711,8 @@ def test_reboot_recovery_login_uses_system_probe_permit(
     session.recovering = True
     spy = _spy_bridge(bridge, monkeypatch)
 
-    mgr._spawn_reboot_recovery(session.session_id, timeout_s=2.0)
+    # recovery 期限包在下面外層等待裡：逾時會放棄登入，須比外層長。
+    mgr._spawn_reboot_recovery(session.session_id, timeout_s=GATE_HOLD_S)
     _wait_until(lambda: session.state == "READY" and not session.recovering)
 
     assert spy.permits

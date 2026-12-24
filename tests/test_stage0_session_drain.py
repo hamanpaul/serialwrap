@@ -102,6 +102,14 @@ def short_drain(monkeypatch):
     monkeypatch.setattr(sm_mod, "DRAIN_TIMEOUT_MS", 150, raising=False)
 
 
+@pytest.fixture
+def long_drain(monkeypatch):
+    """把產品 drain 期限拉到遠大於外層安全網：斷言只能經「直接取得回條」的路徑成立，
+    不會因逾時後的遲到回條而通過，也不會因機器忙超過 3 秒而誤判為 DRAIN_STALLED。"""
+    monkeypatch.setattr(const, "DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+    monkeypatch.setattr(sm_mod, "DRAIN_TIMEOUT_MS", int(GATE_HOLD_S * 1000))
+
+
 def _ready_with_port(tmp_path, port):
     from sw_core.uart_io import UARTBridge
     from sw_core.config import UartProfile
@@ -198,7 +206,7 @@ def test_bc03_abort_mapping(tmp_path, account, expected):
         assert metas[-1]["cmd_id"] == "c1" and metas[-1]["meta"]["confirmed_tx_bytes"] == account[0]
 
 
-def test_bridge_down_goes_recovering_then_attaching(tmp_path):
+def test_bridge_down_goes_recovering_then_attaching(tmp_path, long_drain):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
@@ -219,7 +227,7 @@ def test_bridge_down_goes_recovering_then_attaching(tmp_path):
     assert len(spawned) == 1
 
 
-def test_device_removed_goes_recovering_then_detached(tmp_path):
+def test_device_removed_goes_recovering_then_detached(tmp_path, long_drain):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
@@ -369,7 +377,7 @@ def test_release_drain_deadline_includes_lock_wait(tmp_path, short_drain):
     assert port.close_calls == 1
 
 
-def test_release_waits_for_inflight_attach_handle_receipt(tmp_path, monkeypatch):
+def test_release_waits_for_inflight_attach_handle_receipt(tmp_path, monkeypatch, long_drain):
     from sw_core.device_watcher import DeviceInfo
     from sw_core.uart_io import DrainReceipt
     import sw_core.uart_io as uart_io
@@ -781,7 +789,7 @@ def test_shutdown_timeout_is_reported_not_graceful(tmp_path):
     assert getattr(mgr._wal, "closed", False) is False
 
 
-def test_release_persist_failure_keeps_blocking(tmp_path, monkeypatch):
+def test_release_persist_failure_keeps_blocking(tmp_path, monkeypatch, long_drain):
     gate = threading.Event()
     port = FakePort(block=gate)
     mgr, s, b = _ready_with_port(tmp_path, port)
