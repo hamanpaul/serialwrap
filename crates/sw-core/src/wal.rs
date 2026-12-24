@@ -1,18 +1,17 @@
 //! Rust WAL 寫入器（BC-01、DF-03、DF-17）。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use sw_pal::{
     Clock, FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalWriteError,
 };
 use sw_proto::pycompat::{
-    a2b_base64_lenient, b2a_base64, decode_utf8_replace, iso_utc_now, py_strip, splitlines,
-    strftime_utc, to_printable,
+    a2b_base64_lenient, b2a_base64, iso_utc_now, splitlines, strftime_utc, to_printable,
 };
-use sw_proto::pyjson::{loads, PyDict, PyInt, PyValue};
+use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use sw_proto::wal_types::{crc32_hex, wal_recreated_meta, WalRecord};
 
 const IDENTITY_CHECK_INTERVAL_NS: u64 = 50_000_000;
@@ -44,6 +43,44 @@ struct RotatePending {
 pub struct WalConfig {
     pub dir: PathBuf,
     pub rotate_bytes: u64,
+}
+
+/// 讀取塊大小（issue 272 W1／W2／W4）：每次帶位移讀取最多這麼多 bytes。
+const READ_BLOCK_BYTES: usize = 64 * 1024;
+/// 稀疏索引的初始間距（bytes）。
+const INDEX_INITIAL_STRIDE: u64 = 4096;
+/// 稀疏索引筆數上限：每筆 16 bytes（位移與 seq 各 8 bytes），合計 64 KiB；滿了就隔筆丟棄、間距加倍。
+const INDEX_MAX_ENTRIES: usize = 4096;
+
+/// 讀取參數（issue 272）。
+#[derive(Clone, Copy, Debug)]
+struct ReadParams {
+    block: usize,
+    index_stride: u64,
+    index_max_entries: usize,
+}
+
+const PRODUCTION_READ: ReadParams = ReadParams {
+    block: READ_BLOCK_BYTES,
+    index_stride: INDEX_INITIAL_STRIDE,
+    index_max_entries: INDEX_MAX_ENTRIES,
+};
+
+/// 測試用的讀取參數（issue 272）：讀取塊大小、稀疏索引的初始間距與筆數上限。產品一律用預設值；
+/// 測試把塊設得很小，讓列與塊的邊界一定被踩到。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalReadTuning {
+    pub block: usize,
+    pub index_stride: u64,
+    pub index_max_entries: usize,
+}
+
+/// 範圍查詢的結果（issue 272 W6）：列、是否截斷，以及同一份檔案快照算出的 `available_from_seq`。
+pub struct WalTailReport {
+    pub rows: Vec<PyDict>,
+    pub truncated: bool,
+    pub available_from_seq: Option<i128>,
 }
 
 /// 全域 WAL 健康狀態的接收端。
@@ -340,22 +377,37 @@ pub struct WalWriter {
     health_snapshot: RwLock<WalHealth>,
     health_sink: OnceLock<Arc<WalHealthFanout>>,
     warn_sink: RwLock<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// 帶位移讀取的塊大小（issue 272）。
+    read_block: usize,
+    /// 現行檔的稀疏位移索引（issue 272 W2／W3）。鎖序：`inner` → `index`；查詢端只取 `index`，且檔案 I/O 期間不持有。
+    index: Mutex<read::WalIndex>,
 }
 
 impl WalWriter {
     /// 建立目錄並載入現行檔序號；檔案 handle 延至首次寫入才開啟。
     pub fn open(cfg: WalConfig, fs: Arc<dyn WalFs>, clock: Arc<dyn Clock>) -> WalWriter {
+        WalWriter::open_with(cfg, fs, clock, PRODUCTION_READ)
+    }
+
+    fn open_with(
+        cfg: WalConfig,
+        fs: Arc<dyn WalFs>,
+        clock: Arc<dyn Clock>,
+        params: ReadParams,
+    ) -> WalWriter {
         let dir_result = fs.ensure_dir(&cfg.dir);
         let dir_writable = fs.dir_writable(&cfg.dir);
         let wal_path = cfg.dir.join("raw.wal.ndjson");
         let mirror_path = cfg.dir.join("raw.mirror.log");
-        let initial_wal_result = fs.read_all(&wal_path);
+        // W4：固定大小緩衝串流掃描，同時建立稀疏索引。
+        let mut index = read::WalIndex::new(params.index_stride, params.index_max_entries);
+        let initial_wal_result = read::startup_scan(&*fs, &wal_path, params.block, &mut index);
         let startup_read_error = initial_wal_result.as_ref().err().cloned();
         let initial_wal = initial_wal_result.ok().flatten();
         let dir_identity_known = fs.path_identity(&cfg.dir).ok().flatten().is_some();
         let (seq, file_first_seq, first_nonempty_seen, sequence_overflow) = initial_wal
-            .as_deref()
-            .map(scan_seq_bounds)
+            .as_ref()
+            .map(|scan| (scan.max_seq, scan.first_seq, scan.first_nonempty_seen, scan.overflow))
             .unwrap_or((0, None, false, false));
         let wal_size = fs.size(&wal_path).ok().flatten();
         let mirror_size = fs.size(&mirror_path).ok().flatten();
@@ -397,9 +449,7 @@ impl WalWriter {
                 file_first_seq_pending: !first_nonempty_seen,
                 wal_identity,
                 last_identity_check_ns: None,
-                dirty_wal_tail: initial_wal
-                    .as_deref()
-                    .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n")),
+                dirty_wal_tail: initial_wal.as_ref().is_some_and(|scan| scan.dirty_tail),
                 dirty_mirror_tail: false,
                 pending_recreate: None,
                 recreate_failures: 0,
@@ -433,6 +483,8 @@ impl WalWriter {
             }),
             health_sink: OnceLock::new(),
             warn_sink: RwLock::new(Arc::new(|message| eprintln!("{message}"))),
+            read_block: params.block,
+            index: Mutex::new(index),
         };
         {
             let inner = writer.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -447,6 +499,49 @@ impl WalWriter {
             writer.warn("WAL append 寫入失敗（best-effort 略過）：WAL sequence exceeds u64");
         }
         writer
+    }
+
+    /// 以測試指定的讀取參數開啟（issue 272 等價測試）。
+    #[cfg(test)]
+    pub(crate) fn open_tuned(
+        cfg: WalConfig,
+        fs: Arc<dyn WalFs>,
+        clock: Arc<dyn Clock>,
+        tuning: WalReadTuning,
+    ) -> WalWriter {
+        WalWriter::open_with(
+            cfg,
+            fs,
+            clock,
+            ReadParams {
+                block: tuning.block,
+                index_stride: tuning.index_stride,
+                index_max_entries: tuning.index_max_entries,
+            },
+        )
+    }
+
+    fn index_lock(&self) -> MutexGuard<'_, read::WalIndex> {
+        self.index.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 測試用：目前索引的筆數與 Vec 容量（驗證 64 KiB 上限）。
+    #[cfg(test)]
+    pub(crate) fn index_stats(&self) -> (usize, usize) {
+        let index = self.index_lock();
+        (index.entry_count(), index.entry_capacity())
+    }
+
+    /// 測試用：目前索引項的列首位移（issue 272 W9：構造改到索引項的外部改寫；索引放棄後為空）。
+    #[cfg(test)]
+    pub(crate) fn index_entry_offsets(&self) -> Vec<u64> {
+        self.index_lock().entry_offsets()
+    }
+
+    /// 測試用：索引記錄的檔案長度（索引失效時為 `None`）。
+    #[cfg(test)]
+    pub(crate) fn index_end(&self) -> Option<u64> {
+        self.index_lock().tracked_end()
     }
 
     /// 設定唯一的 session health fanout。
@@ -527,6 +622,10 @@ impl WalWriter {
         let mut rotation_failed = false;
         if inner.pending_recreate.is_none() {
             let sizes = self.observe_sizes();
+            if !sizes.wal_error {
+                // W5：寫入前觀察到的長度與索引不符（外部截斷、追加或替換）→ 放棄索引。
+                self.index_lock().check_observed_size(sizes.wal);
+            }
             let rotation_due = [Target::Wal, Target::Mirror]
                 .into_iter()
                 .filter_map(|target| sizes.get(target))
@@ -580,6 +679,7 @@ impl WalWriter {
         line.push(b'\n');
         let wal_result = self.write_target_locked(&mut inner, Target::Wal, &line);
         let wal_ok = wal_result.is_ok();
+        self.note_wal_row(seq, &line, wal_ok);
         if wal_ok && inner.file_first_seq_pending {
             inner.file_first_seq_pending = false;
             inner.file_first_seq = Some(seq);
@@ -706,6 +806,7 @@ impl WalWriter {
                 Ok(archived) => {
                     renamed = true;
                     if target == Target::Wal {
+                        self.index_lock().detach();
                         wal_suffix = archive_suffix(path, &archived, &timestamp);
                         inner.wal_path_expected = false;
                         inner.wal_identity = None;
@@ -752,53 +853,100 @@ impl WalWriter {
         })
     }
 
+    /// `from_seq` 為 `None` → 最新 `limit` 筆（W1，由檔尾往前讀）；否則為 `seq > from_seq` 的前 `limit` 筆
+    /// （W2，由稀疏索引定位）。結果與 0.5.2 的整檔讀法相同；只讀到查詢開始時的檔案長度，檔案 I/O 期間不持任何鎖（W7）。
     pub fn tail_raw_with_meta(
         &self,
         from_seq: Option<i128>,
         com: Option<&str>,
         limit: i128,
     ) -> PalResult<(Vec<PyDict>, bool)> {
-        let Some(bytes) = self.fs.read_all(&self.wal_path)? else {
-            return Ok((Vec::new(), false));
-        };
         let limit = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
-        let latest = from_seq.is_none();
-        let mut selected = VecDeque::new();
-        let mut truncated = false;
-        for_each_wal_row(&bytes, com, |row, seq| {
-            if from_seq.is_some_and(|from| seq <= from) {
-                return true;
-            }
-            if latest {
-                if limit == 0 {
-                    truncated = true;
-                    return false;
-                }
-                if selected.len() == limit {
-                    selected.pop_front();
-                    truncated = true;
-                }
-                selected.push_back(row);
-                true
-            } else if selected.len() == limit {
-                truncated = true;
-                false
-            } else {
-                selected.push_back(row);
-                true
-            }
-        });
-        Ok((selected.into_iter().collect(), truncated))
+        let Some(from) = from_seq else {
+            let Some(file) = self.fs.open_read(&self.wal_path)? else {
+                return Ok((Vec::new(), false));
+            };
+            let len = file.len()?;
+            return read::tail_latest(&*file, len, com, limit, self.read_block);
+        };
+        self.range_snapshot(from, com, limit, false)
+            .map(|report| (report.rows, report.truncated))
     }
 
-    pub fn available_from_seq(&self) -> Option<i128> {
-        let bytes = self.fs.read_all(&self.wal_path).ok().flatten()?;
-        let mut first = None;
-        for_each_wal_row(&bytes, None, |_, seq| {
-            first = Some(seq);
-            false
+    /// 範圍查詢加上同一份檔案快照的 `available_from_seq`（`wal.range` 與 `log.tail_*` 範圍模式，issue 272 W6）。
+    pub fn tail_range_report(
+        &self,
+        from_seq: i128,
+        com: Option<&str>,
+        limit: i128,
+    ) -> PalResult<WalTailReport> {
+        let limit = usize::try_from(limit.max(0)).unwrap_or(usize::MAX);
+        self.range_snapshot(from_seq, com, limit, true)
+    }
+
+    fn range_snapshot(
+        &self,
+        from: i128,
+        com: Option<&str>,
+        limit: usize,
+        with_available: bool,
+    ) -> PalResult<WalTailReport> {
+        // 索引快照先於開檔與取得長度：之後的 append 只會讓檔案變長，快照仍可用；輪替或替換由檔案身分排除。
+        // 長度只取這一次，索引定位與退回整檔掃描都以它為界（W7）。
+        let (hint, first) = {
+            let index = self.index_lock();
+            (index.hint(from), index.first_anchor())
+        };
+        let Some(file) = self.fs.open_read(&self.wal_path)? else {
+            return Ok(WalTailReport {
+                rows: Vec::new(),
+                truncated: false,
+                available_from_seq: None,
+            });
+        };
+        let len = file.len()?;
+        let mut indexed = None;
+        if let Some(hint) = &hint {
+            if file.identity().is_ok_and(|identity| identity == hint.identity) {
+                indexed =
+                    read::tail_indexed(&*file, len, hint, from, com, limit, self.read_block)?;
+                if indexed.is_none() {
+                    // W8、W9：同一檔案與索引不符是外部改動，之後的查詢與寫入都不得再採用這份索引。
+                    self.index_lock().abandon(&hint.identity);
+                }
+            }
+        }
+        #[cfg(test)]
+        read::count_range_path(match (&indexed, &hint) {
+            (Some(_), _) => 0,
+            (None, Some(_)) => 1,
+            (None, None) => 2,
         });
-        first
+        // 採用索引時第一列剛驗證過，直接用記住的 seq。
+        let verified_first = first.filter(|_| indexed.is_some()).map(|first| first.seq);
+        let (rows, truncated) = match indexed {
+            Some(found) => found,
+            None => read::tail_range(&*file, len, 0, from, com, limit, self.read_block)?,
+        };
+        let available_from_seq = if with_available {
+            verified_first.or_else(|| read::available_with(&*file, len, first, self.read_block))
+        } else {
+            None
+        };
+        Ok(WalTailReport {
+            rows,
+            truncated,
+            available_from_seq,
+        })
+    }
+
+    /// 現行檔第一個會被讀取 API 走訪的列的 seq（W3）。寫入端記住第一列的 seq、長度與內容雜湊；查詢時只讀第一列
+    /// 比對，不符或未記錄時由檔頭掃描。路徑不存在或讀取錯誤回 `None`。
+    pub fn available_from_seq(&self) -> Option<i128> {
+        let first = self.index_lock().first_anchor();
+        let file = self.fs.open_read(&self.wal_path).ok().flatten()?;
+        let len = file.len().ok()?;
+        read::available_with(&*file, len, first, self.read_block)
     }
 
     pub fn wal_path(&self) -> PathBuf {
@@ -832,10 +980,14 @@ impl WalWriter {
     }
 
     fn reload_startup_state_locked(&self, inner: &mut WalInner) -> PalResult<()> {
-        let bytes = self.fs.read_all(&self.wal_path)?;
+        // 掃描期間不持索引鎖：建好再整個換上（查詢端只會短暫取索引鎖）。
+        let mut index = self.index_lock().empty_like();
+        let scanned = read::startup_scan(&*self.fs, &self.wal_path, self.read_block, &mut index);
+        *self.index_lock() = index;
+        let bytes = scanned?;
         let (seq, file_first_seq, first_nonempty_seen, sequence_overflow) = bytes
-            .as_deref()
-            .map(scan_seq_bounds)
+            .as_ref()
+            .map(|scan| (scan.max_seq, scan.first_seq, scan.first_nonempty_seen, scan.overflow))
             .unwrap_or((0, None, false, false));
         inner.seq = seq;
         self.seq.store(seq, Ordering::Release);
@@ -844,9 +996,7 @@ impl WalWriter {
         inner.wal_size = self.fs.size(&self.wal_path).ok().flatten();
         inner.wal_path_expected = bytes.is_some();
         inner.wal_identity = self.fs.path_identity(&self.wal_path).ok().flatten();
-        inner.dirty_wal_tail = bytes
-            .as_deref()
-            .is_some_and(|data| !data.is_empty() && !data.ends_with(b"\n"));
+        inner.dirty_wal_tail = bytes.as_ref().is_some_and(|scan| scan.dirty_tail);
         inner.dir_exists = self.current_dir_exists(inner.dir_exists);
         inner.startup_read_failed = false;
         if sequence_overflow {
@@ -1064,6 +1214,8 @@ impl WalWriter {
             .map(identity_text);
         let file_first_seq = inner.file_first_seq;
         let _ = self.close_handle_locked(inner, Target::Wal, false);
+        // 路徑已不指向索引描述的檔案；重建開檔時再依新檔同步。
+        self.index_lock().detach();
         inner.dirty_wal_tail = false;
         inner.pending_recreate = Some(PendingRecreate {
             reason,
@@ -1140,7 +1292,9 @@ impl WalWriter {
         let record = self.new_meta_record_locked(inner, now_ns, meta);
         let mut line = record.to_line().into_bytes();
         line.push(b'\n');
-        if let Err(error) = self.write_target_locked(inner, Target::Wal, &line) {
+        let written = self.write_target_locked(inner, Target::Wal, &line);
+        self.note_wal_row(record.seq, &line, written.is_ok());
+        if let Err(error) = written {
             let _ = self.close_handle_locked(inner, Target::Wal, false);
             self.schedule_recreate_failure(inner, &error, now_ns);
             return false;
@@ -1258,6 +1412,7 @@ impl WalWriter {
                     inner.set_size(target, None);
                     inner.set_dirty_tail(target, false);
                     if target == Target::Wal {
+                        self.index_lock().detach();
                         inner.wal_path_expected = false;
                         inner.wal_identity = None;
                         inner.file_first_seq = Some(inner.seq.saturating_add(1));
@@ -1364,7 +1519,9 @@ impl WalWriter {
         let record = self.new_meta_record_locked(inner, self.clock.mono_ns(), meta);
         let mut line = record.to_line().into_bytes();
         line.push(b'\n');
-        if let Err(error) = self.write_target_locked(inner, Target::Wal, &line) {
+        let written = self.write_target_locked(inner, Target::Wal, &line);
+        self.note_wal_row(record.seq, &line, written.is_ok());
+        if let Err(error) = written {
             inner.write_failures += 1;
             inner.last_write_error = Some(write_error_text(&error));
             inner.unhealthy_reason = Some("write_failed");
@@ -1390,16 +1547,13 @@ impl WalWriter {
             return Ok(());
         }
         let handle = self.fs.open_append(self.path_for(target))?;
-        let size = self
-            .fs
-            .size(self.path_for(target))
-            .ok()
-            .flatten()
-            .unwrap_or(0);
+        let observed_size = self.fs.size(self.path_for(target)).ok().flatten();
+        let size = observed_size.unwrap_or(0);
         let identity = handle.identity().ok();
         *inner.file_mut(target) = Some(handle);
         inner.set_size(target, Some(size));
         if target == Target::Wal {
+            self.index_lock().sync_open(identity.as_ref(), observed_size);
             inner.wal_path_expected = true;
             inner.wal_identity = identity;
             inner.last_identity_check_ns = Some(self.clock.mono_ns());
@@ -1442,10 +1596,17 @@ impl WalWriter {
         match result {
             Ok(()) => {
                 self.add_size(inner, target, bytes.len());
+                if target == Target::Wal {
+                    self.index_lock().add_written(bytes);
+                }
                 Ok(())
             }
             Err(error) => {
-                self.add_size(inner, target, error.sent.min(bytes.len()));
+                let sent = error.sent.min(bytes.len());
+                self.add_size(inner, target, sent);
+                if target == Target::Wal {
+                    self.index_lock().add_written(&bytes[..sent]);
+                }
                 Err(error)
             }
         }
@@ -1454,6 +1615,16 @@ impl WalWriter {
     fn add_size(&self, inner: &mut WalInner, target: Target, count: usize) {
         let size = inner.size(target).unwrap_or(0).saturating_add(count as u64);
         inner.set_size(target, Some(size));
+    }
+
+    /// 一列 WAL 寫入完成後更新索引：完整寫出 → 記錄列首位移；失敗（可能留下半列）→ 保守處理（issue 272）。
+    fn note_wal_row(&self, seq: u64, line: &[u8], written: bool) {
+        let mut index = self.index_lock();
+        if written {
+            index.note_written_row(seq, line);
+        } else {
+            index.note_failed_row(seq);
+        }
     }
 
     fn write_target_locked(
@@ -1638,89 +1809,6 @@ impl From<Target> for TargetKey {
             Target::Mirror => TargetKey::Mirror,
         }
     }
-}
-
-fn for_each_wal_row(bytes: &[u8], com: Option<&str>, mut visit: impl FnMut(PyDict, i128) -> bool) {
-    for raw_line in bytes.split(|byte| *byte == b'\n') {
-        let decoded = decode_utf8_replace(raw_line);
-        let line = py_strip(&decoded);
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(PyValue::Dict(row)) = loads(&line) else {
-            continue;
-        };
-        let Some(seq) = row.get("seq").and_then(py_int_as_i128) else {
-            continue;
-        };
-        if com.is_some_and(|wanted| {
-            !wanted.is_empty() && row.get("com").and_then(PyValue::as_str) != Some(wanted)
-        }) {
-            continue;
-        }
-        if !visit(row, seq) {
-            break;
-        }
-    }
-}
-
-fn py_int_as_i128(value: &PyValue) -> Option<i128> {
-    match value {
-        PyValue::Int(PyInt::Small(value)) => Some(*value),
-        PyValue::Int(PyInt::Big(value)) => value.parse().ok(),
-        _ => None,
-    }
-}
-
-fn py_int_exceeds_u64(value: &PyValue) -> bool {
-    match value {
-        PyValue::Int(PyInt::Small(value)) => *value > i128::from(u64::MAX),
-        PyValue::Int(PyInt::Big(value)) => !value.starts_with('-') && value.parse::<u64>().is_err(),
-        _ => false,
-    }
-}
-
-fn scan_seq_bounds(bytes: &[u8]) -> (u64, Option<u64>, bool, bool) {
-    let mut maximum = 0_u64;
-    let mut first = None;
-    let mut first_nonempty_seen = false;
-    let mut sequence_overflow = false;
-    for raw_line in bytes.split(|byte| *byte == b'\n') {
-        let decoded = decode_utf8_replace(raw_line);
-        let line = py_strip(&decoded);
-        if line.is_empty() {
-            continue;
-        }
-        let first_nonempty = !first_nonempty_seen;
-        first_nonempty_seen = true;
-        let Ok(PyValue::Dict(row)) = loads(line) else {
-            continue;
-        };
-        let Some(value) = row.get("seq") else {
-            continue;
-        };
-        if py_int_exceeds_u64(value) {
-            sequence_overflow = true;
-            maximum = u64::MAX;
-            continue;
-        }
-        let Some(seq) = py_int_as_i128(value) else {
-            continue;
-        };
-        if seq < 0 {
-            continue;
-        }
-        let Ok(seq) = u64::try_from(seq) else {
-            sequence_overflow = true;
-            maximum = u64::MAX;
-            continue;
-        };
-        maximum = maximum.max(seq);
-        if first_nonempty {
-            first = Some(seq);
-        }
-    }
-    (maximum, first, first_nonempty_seen, sequence_overflow)
 }
 
 fn identity_text(identity: FileIdentity) -> String {
@@ -2111,3 +2199,11 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
     }
     Ok(())
 }
+
+mod read;
+
+#[cfg(test)]
+mod reference;
+
+#[cfg(test)]
+mod bounded_tests;

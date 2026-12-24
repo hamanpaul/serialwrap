@@ -156,6 +156,46 @@ pub fn wal_fs_suite(fs: Arc<dyn WalFs>, dir: &Path, external: &dyn ExternalFsOps
     read_file.write_all_flush(b"a\n").unwrap();
     assert_eq!(fs.read_all(&read_path).unwrap(), Some(b"a\n".to_vec()));
     read_file.close().unwrap();
+
+    // issue 272：唯讀 handle 的帶位移讀取。
+    let open_read_path = dir.join("open-read.wal");
+    assert!(fs.open_read(&open_read_path).unwrap().is_none());
+    let mut open_read_writer = fs.open_append(&open_read_path).unwrap();
+    open_read_writer.write_all_flush(b"0123456789\n").unwrap();
+    let reader = fs
+        .open_read(&open_read_path)
+        .unwrap()
+        .expect("檔案存在時應開得到唯讀 handle");
+    assert_eq!(
+        reader.identity().unwrap(),
+        open_read_writer.identity().unwrap()
+    );
+    assert_eq!(reader.len().unwrap(), 11);
+    let mut buf = [0u8; 4];
+    assert_eq!(reader.read_at(3, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"3456");
+    assert_eq!(reader.read_at(9, &mut buf).unwrap(), 2);
+    assert_eq!(&buf[..2], b"9\n");
+    assert_eq!(reader.read_at(11, &mut buf).unwrap(), 0);
+    assert_eq!(reader.read_at(1_000, &mut buf).unwrap(), 0);
+    // 唯讀 handle 開著時常駐寫入 handle 照常追加，唯讀 handle 看得到新長度與新內容。
+    open_read_writer.write_all_flush(b"abc\n").unwrap();
+    assert_eq!(reader.len().unwrap(), 15);
+    assert_eq!(reader.read_at(11, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"abc\n");
+    // 唯讀 handle 開著時可改名（輪替），handle 仍讀原檔；原路徑不再存在。
+    let archived = fs
+        .rename_noreplace_or_suffix(&open_read_path, &dir.join("open-read.archived"))
+        .unwrap();
+    assert!(fs.open_read(&open_read_path).unwrap().is_none());
+    assert_eq!(reader.read_at(0, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"0123");
+    // 唯讀 handle 開著時外部刪檔不受阻（Windows 分享刪除）。
+    external.unlink(&archived);
+    assert_eq!(reader.read_at(4, &mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"4567");
+    drop(reader);
+    open_read_writer.close().unwrap();
     append_file.close().unwrap();
 
     assert!(fs.dir_writable(dir));

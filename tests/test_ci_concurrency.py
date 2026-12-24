@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 # 含自架 COM bench 的 workflow：不得在 workflow 層級設 concurrency，以免新推送取消進行中的實機測試；改逐 job 設定。
-JOB_LEVEL = ("tests.yml", "rust.yml")
+JOB_LEVEL = ("tests.yml", "rust.yml", "coverage.yml")
 WORKFLOW_LEVEL = ("architecture-html.yml", "package.yml", "policy-check.yml")
 # 發布流程任何情況都不得被取消。
 NEVER = ("release.yml",)

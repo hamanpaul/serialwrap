@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-35 依 OD-111／rulings v053（issue 419）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 67
+revision: 68
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -914,6 +914,32 @@ changes:
     case_ids: ["bc35-interactive-command-busy-vs-lease", "bc35-interactive-command-soft-preempt-idle-human", "bc35-cancel-settles-in-flight", "bc35-op-panic-isolated"]
     compatibility_impact: "Rust 0.5.3 起，command.submit mode=interactive 出列時不再無條件以新 lease 取代既有 lease。舊行為（Python 0.4.x 與 Rust 0.5.2 相同）：出列即開新 lease，既有 agent 或 human 的 lease 被換掉，被換掉的 human 之後不會還原 raw ownership，按鍵不再到達 UART。新規則（裁決 v053 表 B1～B10）：agent 來源與 session.interactive_open 共用同一判斷——沒有 lease 或既有 lease 已過期時開 lease（B1）；既有 agent lease（含同一 owner）或 60 秒內有輸入、沒有行在途的 human lease 時，命令以 error／SESSION_INTERACTIVE_BUSY 結束，紀錄附既有 lease 的 interactive_session_id，零 TX（B3、B4）；human 閒置超過 60 秒時 soft preempt，lease 關閉後 human 還原 raw ownership 並回放 lease 期間的輸入（B5）；human 行在途時照 BC-27 留在佇列（B6），閘門放行後依當下狀態再判斷；tick 到期還原中回 busy（B10）。可信 human（console 或 bare source=human）遇自己的或別的 human lease 照舊換開新 lease、raw owner 暫不變（B7、B8），遇 agent lease 回 SESSION_INTERACTIVE_BUSY（與 line 模式一致，B9）。以新 lease 取代仍存在的舊 lease 時一併移除舊 id 的全域索引，舊 id 之後回 INTERACTIVE_NOT_FOUND。明寫 source=human:<x> 的 RPC 依 DF-02 按 agent 判斷，與 session.interactive_open 的 owner 字首規則相同（不 soft preempt human lease）。受影響的呼叫者：靠 cmd submit --mode interactive 搶 lease 的流程改為收到 busy，應等 lease 結束，或改用 session interactive-open。同一筆併修兩個既有缺陷：(1) 執行中的命令取消後，不論以 session clear、拔插、device release、關機或正常結束收尾，命令登錄表的在途指標都會清除，pending 不再多算、不再提早 SESSION_QUEUE_FULL；(2) op 執行緒 panic 時前景槽釋放、命令以 error／EXCEPTION 結束（回 RPC 的 op 回 framing EXCEPTION；Python 0.4.x 的 worker 例外記為 SEND_FAILED，此為 Rust 端差異），session 轉 ATTACHED（last_error 不另設），daemon 與其他 session 不受影響。RPC schema、錯誤碼全集與 WAL 契約不變；Python 基線不變。"
     approval_conditions: "只修改 Rust sw-core：session_core 出列時的 interactive lease 判斷（共用 interactive_open_branches）、以新 lease 取代舊 lease 時移除舊 id 索引、drain 回條對已取消命令的在途指標結算、op_runner 的 unwind guard 與各結算路徑的 Panicked 分支；Python 基線不變（OD-111）。情況表由 crates/sw-daemon/tests/i419_rpc.rs 經真 Service::rpc 鎖定：i419_b1_*、i419_b3_*、i419_b4_*（之後 human 打字到達 UART）、i419_b5_*（soft preempt 還原並回放恰好一次）、i419_b6_*、i419_b7_*、i419_b8_*、i419_b9_*、i419_b10_*、i419_queued_*；取消後五種收尾 i419_cancel_then_*（在途數與下一批命令的佇列上限）；op 執行緒 panic 三格 i419_op_panic_*。"
+    related_decisions: ["OD-111"]
+  - id: "BC-36"
+    kind: "BC"
+    title: "log.tail_raw／log.tail_text 範圍模式回應加 available_from_seq 與 rotated_out（issue 272）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-23"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 65
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-272"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc36-log-tail-range-rotation-fields", "bc36-log-tail-latest-unchanged"]
+    compatibility_impact: "Rust 0.5.3 起，log.tail_raw 與 log.tail_text 的範圍模式（from_seq 非 null）回應在 wal_file_exists 之後依序多兩個欄位，語意同 wal.range：available_from_seq 為現行 WAL 檔第一筆可見記錄的 seq（檔案為空或沒有可見記錄時為 null），rotated_out 在 from_seq+1 小於 available_from_seq 時為 true（from_seq 之後有記錄已輪替到歸檔檔 raw.wal.ndjson.<ts>，本次結果不含；available_from_seq 為 null 或 from_seq+1 溢位時為 false）。兩欄與 records／lines 取自同一份檔案快照。latest 模式（from_seq 缺省或 null）回應不變，仍為原九個欄位；records、lines、returned、from_seq、last_seq、current_seq、truncated、wal_path、wal_file_exists 的值與 0.5.2 相同；WAL_MISSING 等錯誤分支不變。wal.range 的欄位與 rotated_out 算式不變（available_from_seq 改與 records 取自同一份快照）。同版的 WAL 讀取改寫（由檔尾分塊讀、稀疏位移索引、串流啟動掃描）只改讀法，對外結果與 0.5.2 逐位元組相同，不屬本條。Python 0.4.x 沒有這兩個欄位，不變。"
+    approval_conditions: "只修改 Rust sw-daemon 的 log.tail_raw／log.tail_text 範圍模式回應與 wal.range 的快照來源，以及 sw-core WAL 讀取（WalWriter::tail_range_report）；WAL 寫入格式、fsync 時機、輪替與自我修復（BC-01）不變；Python 基線不變（OD-111）。情況表由 crates/sw-daemon/tests/dispatch.rs 的 i272_ 系列（範圍模式欄位與順序、latest 模式不加、from_seq 早於現行檔時 rotated_out、沒有記錄時 available_from_seq 為 null、WAL 缺失仍回 WAL_MISSING）與 crates/sw-core/src/wal/bounded_tests.rs 的 available_from_seq 等價測試鎖定；contracts/rpc_schema.json 兩個方法的 result 以 x-conditional 描述兩欄（不列入 required）。"
     related_decisions: ["OD-111"]
   - id: "BC-40"
     kind: "BC"

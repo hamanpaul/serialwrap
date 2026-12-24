@@ -9,6 +9,7 @@
 //! `transfer_cmd_id` 由引擎補齊）；等待被取消時以一次零 TX 的 `Fence::admit` 判定「此刻送出會被拒的原因」。
 //! 錯誤碼映射（`AUTOBOOT_QUIET`／`TRANSFER_TIMEOUT` 等）由 session 層（T6）依 reason 決定，本模組不映射。
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use sw_pal::traits::TxOutcome;
@@ -20,6 +21,10 @@ use crate::op_runner::OpCtx;
 use crate::session_core::OpGrant;
 use crate::tx_writer::{AggregateKey, AggregateOp, FenceReject, TxClass, TxJob, TxPermit, TxReport};
 use crate::uart_bridge::{RunCancel, WaitOutcome};
+
+/// 「有任何新 RX」的固定樣式（計畫 C2：行程內編譯一次）。
+static ANY_RX: LazyLock<PyRegex> =
+    LazyLock::new(|| compile(r"[\s\S]", PyFlags(0)).expect("固定 pattern 必可編譯"));
 
 /// 停機時允許目前 echo-paced 行收尾的最長時間。
 const LINE_SETTLE_FINISH_BUDGET: Duration = Duration::from_millis(750);
@@ -41,7 +46,7 @@ pub struct OpTransferPort<'a> {
     /// 本 port 是否成功向 fence 登記目前 echo-paced 行。
     line_open: bool,
     /// 「有任何新 RX」的等待條件（echo 進度以新 RX 喚醒後重算）。
-    any_rx: PyRegex,
+    any_rx: &'static PyRegex,
     /// P8 Task 6：本次傳輸（同一 grant 的 TX operation）累計 OS 確認寫出的 bytes（含聚合的 echo slice；與該 op 的
     /// `TxOpLedger.confirmed_bytes` 同源——兩者都累加每筆 `TxReport` 的確認 bytes，`Finish` 回報 0）。
     /// Python `operation_permit` 的 `_operation_tx_confirmed` tally（OD-62：區分 `COMMAND_ABORTED_IN_FLIGHT` 與
@@ -125,7 +130,7 @@ impl<'a> OpTransferPort<'a> {
             cancel_or_settle,
             settle_seen: std::cell::Cell::new(None),
             line_open: false,
-            any_rx: compile(r"[\s\S]", PyFlags(0)).expect("固定 pattern 必可編譯"),
+            any_rx: &ANY_RX,
             confirmed: std::cell::Cell::new(0),
         }
     }
@@ -249,7 +254,7 @@ impl<'a> OpTransferPort<'a> {
                 &self.cancel_or_settle
             };
             if self.ctx.rx.wait_for_regex_cancellable(
-                &self.any_rx,
+                self.any_rx,
                 Some(seen),
                 remaining,
                 clock,

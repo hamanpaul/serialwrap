@@ -660,6 +660,22 @@ impl ServiceRig {
         ServiceRig::build_with_console(spec, None)
     }
 
+    /// 同 [`ServiceRig::build`]，改用呼叫端的時鐘；供起點不能是 0 的測試使用。
+    pub fn build_with_clock(spec: RigSpec, clock: Arc<FakeClock>) -> ServiceRig {
+        Self::build_with_code_identity_and_observers_and_clock(
+            spec,
+            None,
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+            Vec::new(),
+            Some(clock),
+            RigPathStyle::Posix,
+        )
+    }
+
     pub fn build_with_pty_console(spec: RigSpec) -> ServiceRig {
         let console = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty),

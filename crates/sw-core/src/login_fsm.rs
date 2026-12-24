@@ -18,12 +18,13 @@ use std::time::Duration;
 use sw_pal::traits::{Clock, SysEnv, TxOutcome, TxResult};
 use sw_proto::config_types::{ProfileTemplate, SessionProfile};
 use sw_proto::pycompat::clean_text;
-use sw_proto::pyre::{PyFlags, PyRegex, compile, escape};
+use sw_proto::pyre::{PyFlags, PyRegex, SharedRegex, compile, escape};
 
 use crate::login_wait::{
     LoginMatch, LoginMatchRule, LoginStep, PromptJudge, ReadyStep, StepKind,
 };
 use crate::session_auth::{AuthResolution, SessionAuth, credentials_declared_but_unresolved};
+use crate::template_patterns::TemplatePatterns;
 use crate::tx_writer::{FenceReject, OpId, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{RunCancel, RxShared, SecretEchoGuard, WaitOutcome};
 
@@ -278,16 +279,17 @@ pub fn detect_template<'t>(
         if tpl.platform == "passthrough" || declared(&tpl.console_unlock_env) {
             continue;
         }
-        match compile(&tpl.prompt_regex, PyFlags(0)) {
-            Ok(re) if re.search(&snapshot).is_some() => return Ok(Some(tpl)),
-            Ok(_) => {}
-            Err(_) => continue,
+        let patterns = TemplatePatterns::for_template(tpl);
+        match patterns.prompt.search_ok(&snapshot) {
+            Some(true) => return Ok(Some(tpl)),
+            Some(false) => {}
+            None => continue,
         }
         if login_candidate.is_none() {
-            match compile(&tpl.login_regex, PyFlags(0)) {
-                Ok(re) if re.search(&snapshot).is_some() => login_candidate = Some(tpl),
-                Ok(_) => {}
-                Err(_) => continue,
+            match patterns.login.search_ok(&snapshot) {
+                Some(true) => login_candidate = Some(tpl),
+                Some(false) => {}
+                None => continue,
             }
         }
     }
@@ -302,9 +304,19 @@ pub fn matches_any_bootloader_prompt(text: &str, prompts: &[String]) -> Option<S
 /// `login_fsm._console_at_bootloader`：尾行＝`clean_text(tail).rstrip("\r\n").split("\n")[-1]`；
 /// 無效 regex → `Err(Raised("error"))`（與 `matches_any_bootloader_prompt` 略過不同）。
 pub fn console_at_bootloader(rx_tail: &str, prompts: &[String]) -> Result<bool, LoginOutcome> {
+    let prompts: Vec<SharedRegex> = prompts.iter().map(SharedRegex::from).collect();
+    console_at_bootloader_regex(rx_tail, &prompts)
+}
+
+/// [`console_at_bootloader`] 的已編譯版本（計畫 C2：template 的 bootloader prompt 不再每次編譯）；依序比對，
+/// 遇到不合法的樣式即 raise，與逐一編譯相同。
+fn console_at_bootloader_regex(
+    rx_tail: &str,
+    prompts: &[SharedRegex],
+) -> Result<bool, LoginOutcome> {
     let tail = console_tail_line(rx_tail);
     for pattern in prompts {
-        if compile_or_raise(pattern)?.search(&tail).is_some() {
+        if regex_or_raise(pattern)?.search(&tail).is_some() {
             return Ok(true);
         }
     }
@@ -386,13 +398,15 @@ pub fn matches_login_or_password(text: &str, p: &SessionProfile) -> bool {
         return false;
     }
     let cleaned = clean_text(text);
-    [p.template.login_regex.as_str(), p.template.password_regex.as_str()]
+    let patterns = TemplatePatterns::for_template(&p.template);
+    let matched = [&patterns.login, &patterns.password]
         .into_iter()
         .filter(|pattern| !pattern.is_empty())
-        .any(|pattern| match compile(pattern, PyFlags(0)) {
-            Ok(re) => re.search(&cleaned).is_some() || re.search(text).is_some(),
-            Err(_) => false,
-        })
+        .any(|pattern| match pattern.regex() {
+            Some(re) => re.search(&cleaned).is_some() || re.search(text).is_some(),
+            None => false,
+        });
+    matched
 }
 
 /// `last_error ∈ LOGIN_FSM_DETAIL_ERRORS` 時的 `last_error_detail`：RX tail 經 `clean_text` 後截尾 300 字元（#174）；
@@ -531,8 +545,13 @@ fn compile_raised(err: &sw_proto::pyre::CompileError) -> LoginOutcome {
     }
 }
 
-fn search_or_raise(pattern: &str, text: &str) -> Step<bool> {
-    Ok(compile_or_raise(pattern)?.search(text).is_some())
+/// template 已編好的樣式；編譯失敗時與 [`compile_or_raise`] 相同的例外。
+fn regex_or_raise(pattern: &SharedRegex) -> Step<&PyRegex> {
+    pattern.compiled().map(|re| &**re).map_err(compile_raised)
+}
+
+fn search_or_raise(pattern: &SharedRegex, text: &str) -> Step<bool> {
+    Ok(regex_or_raise(pattern)?.search(text).is_some())
 }
 
 /// 登入 TX 未完整提交（Python `send_command` 拋 `TxIncompleteError` 家族）。
@@ -660,22 +679,24 @@ fn classify_login_secret_tx_failure(report: &TxReport) -> TxFail {
 ///
 /// READY 的 nonce 與 console unlock 流程（OD-121 D6 a）用這個等待。nonce 不需要補評估發布邊界：它沒有錨點，任一中間
 /// 狀態命中時，目前視窗必然也命中。
+///
+/// `pattern` 為本次才產生的樣式（nonce），每次編譯；template 的樣式改用 [`wait_regex_from`] 傳入已編好的 regex。
 fn wait_regex(io: &LoginIo, name: &'static str, pattern: &str, timeout: Duration) -> Step<bool> {
-    wait_regex_from(io, name, pattern, None, timeout)
+    let re = compile_or_raise(pattern)?;
+    wait_regex_from(io, name, &re, None, timeout)
 }
 
 fn wait_regex_from(
     io: &LoginIo,
     name: &'static str,
-    pattern: &str,
+    re: &PyRegex,
     from: Option<u64>,
     timeout: Duration,
 ) -> Step<bool> {
-    let re = compile_or_raise(pattern)?;
     // issue 356（BC-26）：登入流程的等待先比清理後文字再比原文。
     let outcome = io
         .rx
-        .wait_for_regex_cleaned_first_cancellable(&re, from, timeout, io.clock, io.cancel);
+        .wait_for_regex_cleaned_first_cancellable(re, from, timeout, io.clock, io.cancel);
     let rule = (outcome == WaitOutcome::Matched).then_some(LoginMatchRule::Window);
     finish_wait(io, name, outcome, rule, false)
 }
@@ -702,7 +723,8 @@ fn finish_wait(
 /// issue 361：登入流程的一個 prompt／login／password 等待。
 struct StepWait<'a> {
     name: &'static str,
-    pattern: &'a str,
+    /// template 已編好的樣式（計畫 C2）。
+    pattern: &'a SharedRegex,
     /// 目前視窗比對的起點（BC-26，不變）；`None` 為最近一次清空之後的整段視窗。
     from: Option<u64>,
     /// 本步邊界（R361-0）；`None` 只比目前視窗（console unlock 流程）。
@@ -715,17 +737,24 @@ struct StepWait<'a> {
 fn wait_step(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool> {
     let timeout = secs(p.template.timeout_s);
     let Some(step) = wait.step else {
-        return wait_regex_from(io, wait.name, wait.pattern, wait.from, timeout);
+        return wait_regex_from(
+            io,
+            wait.name,
+            regex_or_raise(wait.pattern)?,
+            wait.from,
+            timeout,
+        );
     };
-    let re = compile_or_raise(wait.pattern)?;
-    let shell_prompt = compile_or_raise(&p.template.prompt_regex)?;
+    let re = regex_or_raise(wait.pattern)?;
+    let patterns = TemplatePatterns::for_template(&p.template);
+    let shell_prompt = regex_or_raise(&patterns.prompt)?;
     let mut judge = PromptJudge::new(
         wait.pattern,
-        &re,
+        re,
         step,
-        &p.template.bootloader_prompts,
+        &patterns.bootloader,
         wait.kind,
-        &shell_prompt,
+        shell_prompt,
     );
     let mut rule = None;
     let mut publications_lost = false;
@@ -749,12 +778,13 @@ fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<(bool, LoginStep<'stat
     io.rx.clear();
     let step = LoginStep::begin(io.rx, "");
     send_command(io, "")?;
+    let patterns = TemplatePatterns::for_template(&p.template);
     let ok = wait_step(
         io,
         p,
         StepWait {
             name: "probe_prompt",
-            pattern: &p.template.prompt_regex,
+            pattern: &patterns.prompt,
             from: None,
             step: Some(step),
             kind: StepKind::Prompt,
@@ -782,6 +812,7 @@ fn finalize_ready(
     login_prompt: Option<&str>,
 ) -> Step<Option<String>> {
     let t = &p.template;
+    let patterns = TemplatePatterns::for_template(t);
     let timeout = secs(t.timeout_s);
     // OD-121 D6 a：console unlock 流程不納入 issue 361 的規則。
     let unlock = declared(&t.console_unlock_env);
@@ -793,7 +824,7 @@ fn finalize_ready(
         send_command(io, &t.post_login_cmd)?;
         let wait = StepWait {
             name: "post_login_prompt",
-            pattern: &t.prompt_regex,
+            pattern: &patterns.prompt,
             from: None,
             step,
             kind: StepKind::Prompt,
@@ -835,7 +866,7 @@ fn finalize_ready(
     }
     let wait = StepWait {
         name: "ready_prompt",
-        pattern: &t.prompt_regex,
+        pattern: &patterns.prompt,
         from: None,
         step: (!unlock).then_some(ready_step),
         kind: StepKind::Ready(ReadyStep {
@@ -846,9 +877,9 @@ fn finalize_ready(
     if !wait_step(io, p, wait)? {
         return Ok(Some("READY_PROMPT_TIMEOUT".into()));
     }
-    let prompt = compile_or_raise(&t.prompt_regex)?;
+    let prompt = regex_or_raise(&patterns.prompt)?;
     io.rx.observe_ready_prompt_evidence(
-        &prompt,
+        prompt,
         &probe,
         &nonce,
         &before_probe,
@@ -904,13 +935,14 @@ fn maybe_login(
     probe_step: LoginStep<'_>,
 ) -> Step<(bool, Option<String>, Option<String>)> {
     let t = &p.template;
+    let patterns = TemplatePatterns::for_template(t);
     let (user, _unreachable_err) = resolve_login_user(p, auth, env);
     if user.is_none() && !declared(&t.pass_env) {
         return Ok((false, None, None));
     }
     let wait = StepWait {
         name: "login",
-        pattern: &t.login_regex,
+        pattern: &patterns.login,
         from: None,
         // 沿用 probe 的本步邊界（R361-0 補充）：login 提示通常在 probe 等 prompt 的期間就出現；兩步之間沒有清空視窗，
         // 也沒有其他 TX，邊界之後的內容都是這一輪 `\n` 的回應。
@@ -928,7 +960,7 @@ fn maybe_login(
     let timeout_code = prompt_timeout_error(&t.platform);
     let wait = StepWait {
         name: "password",
-        pattern: &t.password_regex,
+        pattern: &patterns.password,
         from: None,
         // 邊界在送出帳號之前（R361-0 補充）：提示可能在帳號 TX 返回之前就到。
         step: Some(user_step),
@@ -944,7 +976,7 @@ fn maybe_login(
         let from = guard.start_from();
         let wait = StepWait {
             name: "password_prompt",
-            pattern: &t.prompt_regex,
+            pattern: &patterns.prompt,
             from: Some(from),
             step: Some(step.at(from)),
             kind: StepKind::Prompt,
@@ -957,7 +989,7 @@ fn maybe_login(
     // 沒有密碼提示：本步的 TX 就是帳號。
     let wait = StepWait {
         name: "user_prompt",
-        pattern: &t.prompt_regex,
+        pattern: &patterns.prompt,
         from: None,
         step: Some(user_step),
         kind: StepKind::Prompt,
@@ -1004,6 +1036,7 @@ fn ensure_console_unlocked(
     unresolved: Option<(&'static str, &str)>,
 ) -> Step<Option<String>> {
     let t = &p.template;
+    let patterns = TemplatePatterns::for_template(t);
     let Some(secret) = auth.console_unlock.as_deref().filter(|s| !s.is_empty()) else {
         let no_evidence = || match unresolved {
             Some((reason, env_file)) => Err(LoginOutcome::CredentialsUnresolved {
@@ -1038,19 +1071,23 @@ fn ensure_console_unlocked(
     if !wait_console_idle(io, p, deadline)? {
         return Ok(Some("CONSOLE_UNLOCK_IDLE_TIMEOUT".into()));
     }
-    if console_at_bootloader(&io.rx.tail(RX_TAIL_CHARS), &t.bootloader_prompts)? {
+    if console_at_bootloader_regex(&io.rx.tail(RX_TAIL_CHARS), &patterns.bootloader)? {
         return Ok(Some("CONSOLE_UNLOCK_BOOTLOADER".into()));
     }
     // 新 bridge 未必收到早已顯示的 shell prompt；靜默滿額後才送空行辨識。
-    let mut prompt = search_or_raise(&t.prompt_regex, &console_tail_line(&io.rx.tail(RX_TAIL_CHARS)))?;
+    let mut prompt = search_or_raise(
+        &patterns.prompt,
+        &console_tail_line(&io.rx.tail(RX_TAIL_CHARS)),
+    )?;
     if !prompt {
         io.rx.clear();
         send_command(io, "")?;
         let remaining = Duration::from_nanos(deadline.saturating_sub(io.clock.mono_ns()));
-        prompt = wait_regex(
+        prompt = wait_regex_from(
             io,
             "unlock_blank_prompt",
-            &t.prompt_regex,
+            regex_or_raise(&patterns.prompt)?,
+            None,
             BLANK_LINE_PROBE_MAX.min(remaining),
         )?;
     }
@@ -1058,11 +1095,11 @@ fn ensure_console_unlocked(
         if !wait_console_idle(io, p, deadline)? {
             return Ok(Some("CONSOLE_UNLOCK_IDLE_TIMEOUT".into()));
         }
-        if console_at_bootloader(&io.rx.tail(RX_TAIL_CHARS), &t.bootloader_prompts)? {
+        if console_at_bootloader_regex(&io.rx.tail(RX_TAIL_CHARS), &patterns.bootloader)? {
             return Ok(Some("CONSOLE_UNLOCK_BOOTLOADER".into()));
         }
         // 此 buffer 已在空行 probe 前清空；接受等待期間到達的新 prompt。
-        if search_or_raise(&t.prompt_regex, &clean_text(&io.rx.text_from(0)))? {
+        if search_or_raise(&patterns.prompt, &clean_text(&io.rx.text_from(0)))? {
             return finalize_ready(io, p, None);
         }
         if io.rx.idle_s(io.clock.mono_ns()) < t.console_unlock_idle_s {
@@ -1073,7 +1110,7 @@ fn ensure_console_unlocked(
         let prompt = wait_regex_from(
             io,
             "unlock_prompt",
-            &t.prompt_regex,
+            regex_or_raise(&patterns.prompt)?,
             Some(guard.start_from()),
             timeout,
         )?;
@@ -1086,14 +1123,15 @@ fn ensure_console_unlocked(
 
 /// 缺 secret 時，只有目前尾行的合格 shell prompt 才能啟動 idle 與 READY 驗證。
 fn current_unlock_prompt(tail: &str, p: &SessionProfile) -> Result<bool, LoginOutcome> {
-    if console_at_bootloader(tail, &p.template.bootloader_prompts)? {
+    let patterns = TemplatePatterns::for_template(&p.template);
+    if console_at_bootloader_regex(tail, &patterns.bootloader)? {
         return Ok(false);
     }
     let line = passive_console_tail_line(tail);
     if matches_login_or_password(&line, p) {
         return Ok(false);
     }
-    search_or_raise(&p.template.prompt_regex, &line)
+    search_or_raise(&patterns.prompt, &line)
 }
 
 /// 缺 secret 的被動觀察先依原始 RX 切出目前行，再於該行清理 ANSI 與編輯控制字元；

@@ -43,7 +43,7 @@ pub use service::FakeServiceCtl;
 pub use sysenv::{FakeSysEnv, FakeSysEnvBuilder};
 pub use tunnel::FakeTunnel;
 pub use usb::FakeUsb;
-pub use wal_fs::{ExternalHandle, FakeWalFs, WalWritePause};
+pub use wal_fs::{ExternalHandle, FakeWalFs, WalReadPause, WalReadStats, WalWritePause};
 
 static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 

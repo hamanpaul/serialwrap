@@ -191,6 +191,13 @@ jobs:
         run: |
           export PATH="$PWD/target/ci-system-python/bin:$PATH"
           scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out target/s24-bundle
+      - name: "體積上限檢查（剝符號後；目前只警告，E4 定案後改為失敗）"
+        if: ${{ !cancelled() && matrix.shard == 1 }}
+        # 三批建的是同一份 bundle，只在第一批檢查。門檻與 warn／fail 模式都在 scripts/rust/bench_v053/size_limits.json；
+        # 只剝符號「複本」，不動 bundle。
+        run: |
+          export PATH="$PWD/target/ci-system-python/bin:$PATH"
+          python3 -m scripts.rust.bench_v053 size-gate --bin-dir target/s24-bundle/bin
       - name: "黑箱契約 harness 的一批（Stage 2 Rust CLI＋Rust daemon，tests/contract_blackbox）"
         if: ${{ !cancelled() }}
         # 選取寫成「排除 Windows 專用」而不是「列出要跑的標記」：測試漏掛標記時預設會執行，不會悄悄消失。

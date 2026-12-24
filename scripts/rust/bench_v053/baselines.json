@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "baselines": {
+    "0.5.2": {
+      "note": "0.5.2 release 的 SHA256SUMS（bin/serialwrapd、bin/serialwrap）",
+      "sha256": {
+        "serialwrapd": "aec89de8f9761565721e3e4479a340e99a01de8278a05b866bc1a214b2e7f798",
+        "serialwrap": "f10bce552272b64212b83b22f1d245e8f56e2754d56c17d05f891b44c9ce04c0"
+      }
+    }
+  }
+}

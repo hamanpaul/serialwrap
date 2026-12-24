@@ -1,0 +1,970 @@
+{
+ "schema": 1,
+ "plan": "0.5.3 merged-plan §2",
+ "metrics": [
+  {
+   "id": "size.linux_daemon_bytes",
+   "title": "Linux serialwrapd",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 5067526,
+    "text": "≤5,067,526 B（10 倍線）"
+   },
+   "ref_base": 50675264,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.linux_cli_bytes",
+   "title": "Linux serialwrap（CLI）",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 3610910,
+    "text": "≤3,610,910 B（10 倍線）"
+   },
+   "ref_base": 36109104,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.win_daemon_bytes",
+   "title": "Windows serialwrapd.exe",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 5068700,
+    "text": "≤5,068,700 B（10 倍線）"
+   },
+   "ref_base": 50687005,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.win_cli_bytes",
+   "title": "Windows serialwrap.exe（CLI）",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 3623257,
+    "text": "≤3,623,257 B（10 倍線）"
+   },
+   "ref_base": 36232578,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.linux_unpacked_bytes",
+   "title": "Linux 安裝包解開後",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 13040189,
+    "text": "≤13,040,189 B（10 倍線）"
+   },
+   "ref_base": 130401892,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.linux_archive_xz_bytes",
+   "title": "Linux 壓縮包（候選 xz 對基準 gzip 原包）",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 3871152,
+    "text": "≤3,871,152 B（xz；跨格式）"
+   },
+   "ref_base": 38711528,
+   "deterministic": true,
+   "pidns": false,
+   "note": "跨壓縮格式：基準為 0.5.2 發布的 gzip 原包。同格式倍數見後兩列。",
+   "scenario": "size",
+   "cross_format": true
+  },
+  {
+   "id": "size.linux_archive_gzip_same_bytes",
+   "title": "Linux 壓縮包（gzip 對 gzip，同格式）",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "publish",
+    "value": null,
+    "text": "僅公布（同格式）"
+   },
+   "ref_base": 38711528,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.linux_archive_xz_same_bytes",
+   "title": "Linux 壓縮包（xz 對 xz，同格式）",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "publish",
+    "value": null,
+    "text": "僅公布（同格式）"
+   },
+   "ref_base": 22246740,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.linux_daemon_stripped_bytes",
+   "title": "Linux serialwrapd（兩側皆剝符號）",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "publish",
+    "value": null,
+    "text": "僅公布（同格式）"
+   },
+   "ref_base": null,
+   "deterministic": true,
+   "pidns": false,
+   "note": "兩側都以 strip --strip-all 處理後比較；0.5.2 發布檔含除錯資訊，與剝符號後的候選比較會高估倍數。",
+   "scenario": "size"
+  },
+  {
+   "id": "size.linux_cli_stripped_bytes",
+   "title": "Linux serialwrap（兩側皆剝符號）",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "publish",
+    "value": null,
+    "text": "僅公布（同格式）"
+   },
+   "ref_base": null,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.win_unpacked_bytes",
+   "title": "Windows 安裝包解開後",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 24000000,
+    "text": "≤24,000,000 B（保留 py/，預期未達 10 倍）"
+   },
+   "ref_base": 201813682,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "size.win_zip_bytes",
+   "title": "Windows zip",
+   "unit": "bytes",
+   "subcommand": "size",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 12500000,
+    "text": "≤12,500,000 B（保留 py/，預期未達 10 倍）"
+   },
+   "ref_base": 57142414,
+   "deterministic": true,
+   "pidns": false,
+   "scenario": "size"
+  },
+  {
+   "id": "idle.cpu_ms_60s.s0",
+   "title": "閒置 CPU，0 session",
+   "unit": "ms／60 s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 4.3,
+    "text": "≤4.3 ms／60 s（100 倍）"
+   },
+   "ref_base": 428,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s0"
+  },
+  {
+   "id": "idle.cpu_ms_60s.s1",
+   "title": "閒置 CPU，1 session",
+   "unit": "ms／60 s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 14.4,
+    "text": "≤14.4 ms／60 s（100 倍）"
+   },
+   "ref_base": 1440,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s1"
+  },
+  {
+   "id": "idle.cpu_ms_60s.s4",
+   "title": "閒置 CPU，4 session",
+   "unit": "ms／60 s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 50,
+    "text": "≤50 ms／60 s（100 倍）"
+   },
+   "ref_base": 5018,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s4"
+  },
+  {
+   "id": "idle.cpu_ms_60s.s8",
+   "title": "閒置 CPU，8 session",
+   "unit": "ms／60 s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 96,
+    "text": "≤96 ms／60 s（100 倍）"
+   },
+   "ref_base": 9593,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s8"
+  },
+  {
+   "id": "idle.cpu_ms_60s.console1",
+   "title": "閒置 CPU，1 session＋1 個 console 開著",
+   "unit": "ms／60 s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 14.4,
+    "text": "≤14.4 ms／60 s"
+   },
+   "ref_base": 1237,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_console1"
+  },
+  {
+   "id": "idle.cpu_ms_60s.conn4",
+   "title": "閒置 CPU，1 session＋4 條閒置 RPC 連線",
+   "unit": "ms／60 s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 14.4,
+    "text": "≤14.4 ms／60 s"
+   },
+   "ref_base": 1309,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_conn4"
+  },
+  {
+   "id": "idle.wake_per_s.s0",
+   "title": "閒置喚醒，0 session",
+   "unit": "次／s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 1.5,
+    "text": "≤1.5 次／s（100 倍）"
+   },
+   "ref_base": 154,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s0"
+  },
+  {
+   "id": "idle.wake_per_s.s1",
+   "title": "閒置喚醒，1 session",
+   "unit": "次／s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 1.8,
+    "text": "≤1.8 次／s（100 倍）"
+   },
+   "ref_base": 184,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s1"
+  },
+  {
+   "id": "idle.wake_per_s.s4",
+   "title": "閒置喚醒，4 session",
+   "unit": "次／s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 2.8,
+    "text": "≤2.8 次／s（100 倍）"
+   },
+   "ref_base": 276,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s4"
+  },
+  {
+   "id": "idle.wake_per_s.s8",
+   "title": "閒置喚醒，8 session",
+   "unit": "次／s",
+   "subcommand": "idle",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 4.0,
+    "text": "≤4 次／s（100 倍）"
+   },
+   "ref_base": 396,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "idle_s8"
+  },
+  {
+   "id": "rpc.session_list_p50_ms.s1",
+   "title": "session.list p50，1 session",
+   "unit": "ms",
+   "subcommand": "rpc",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 0.37,
+    "text": "≤0.37 ms"
+   },
+   "ref_base": 37.2,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "rpc_s1"
+  },
+  {
+   "id": "rpc.session_list_p50_ms.s8",
+   "title": "session.list p50，8 session",
+   "unit": "ms",
+   "subcommand": "rpc",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 3.0,
+    "text": "≤3.0 ms"
+   },
+   "ref_base": 300,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "rpc_s8"
+  },
+  {
+   "id": "rpc.health_status_p50_ms.s8",
+   "title": "health.status p50，8 session（查詢間隔 ≥5 s）",
+   "unit": "ms",
+   "subcommand": "rpc",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 10,
+    "text": "≤10 ms"
+   },
+   "ref_base": 402,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "rpc_s8"
+  },
+  {
+   "id": "cli.daemon_status_p50_ms.s1",
+   "title": "CLI daemon status p50，1 session",
+   "unit": "ms",
+   "subcommand": "rpc",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 12,
+    "text": "≤12 ms"
+   },
+   "ref_base": 58,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "rpc_s1"
+  },
+  {
+   "id": "cli.daemon_status_p50_ms.s8",
+   "title": "CLI daemon status p50，8 session",
+   "unit": "ms",
+   "subcommand": "rpc",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 12,
+    "text": "≤12 ms"
+   },
+   "ref_base": 430,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "rpc_s8"
+  },
+  {
+   "id": "guard.rpc_ping_p50_us",
+   "title": "守門：RPC ping p50（重用連線）",
+   "unit": "µs",
+   "subcommand": "rpc",
+   "owner_target": null,
+   "threshold": {
+    "kind": "rel_max",
+    "value": 1.1,
+    "text": "≤1.1 倍基準（守門）"
+   },
+   "ref_base": 76,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "rpc_s1"
+  },
+  {
+   "id": "wal.tail50_p50_ms",
+   "title": "64 MiB WAL 最新 50 筆 p50",
+   "unit": "ms",
+   "subcommand": "wal",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 3,
+    "text": "≤3 ms"
+   },
+   "ref_base": 585,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "wal_main"
+  },
+  {
+   "id": "wal.range_tail_p50_ms",
+   "title": "64 MiB WAL 尾端範圍查詢 p50",
+   "unit": "ms",
+   "subcommand": "wal",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 3,
+    "text": "≤3 ms"
+   },
+   "ref_base": 687,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "wal_main"
+  },
+  {
+   "id": "wal.startup_ms",
+   "title": "63 MiB WAL 啟動（spawn→可連線）",
+   "unit": "ms",
+   "subcommand": "wal",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 50,
+    "text": "≤50 ms"
+   },
+   "ref_base": 636,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "wal_main"
+  },
+  {
+   "id": "memory.wal_range_peak_delta_kb",
+   "title": "單次 wal.range 的行程峰值記憶體增量",
+   "unit": "KB",
+   "subcommand": "wal",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 2048,
+    "text": "≤2,048 KB"
+   },
+   "ref_base": 50000,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "wal_main"
+  },
+  {
+   "id": "startup.ready_ms.s1",
+   "title": "到 READY，1 session",
+   "unit": "ms",
+   "subcommand": "startup",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "publish",
+    "value": null,
+    "text": "僅公布"
+   },
+   "ref_base": 107,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "startup_s1"
+  },
+  {
+   "id": "startup.ready_ms.s4",
+   "title": "到 READY，4 session",
+   "unit": "ms",
+   "subcommand": "startup",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "publish",
+    "value": null,
+    "text": "僅公布"
+   },
+   "ref_base": 414,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "startup_s4"
+  },
+  {
+   "id": "startup.ready_ms.s8",
+   "title": "到 READY，8 session",
+   "unit": "ms",
+   "subcommand": "startup",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 150,
+    "text": "≤150 ms"
+   },
+   "ref_base": 773,
+   "deterministic": false,
+   "pidns": true,
+   "scenario": "startup_s8"
+  },
+  {
+   "id": "mixed.cpu_ms_per_min",
+   "title": "混合負載 CPU（2 session、1 console、固定節奏）",
+   "unit": "ms／min",
+   "subcommand": "mixed",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 200,
+    "text": "≤200 ms／min"
+   },
+   "ref_base": 2670,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "mixed_main"
+  },
+  {
+   "id": "rx.cpu_ms_per_mb.baud115200",
+   "title": "RX CPU，115200",
+   "unit": "ms／MB",
+   "subcommand": "rx",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 1500,
+    "text": "≤1,500 ms／MB"
+   },
+   "ref_base": 8500,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "rx_115200"
+  },
+  {
+   "id": "rx.cpu_ms_per_mb.bootquiet",
+   "title": "RX CPU，開機靜默期",
+   "unit": "ms／MB",
+   "subcommand": "rx",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 1700,
+    "text": "≤1,700 ms／MB"
+   },
+   "ref_base": 16594,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "rx_bootquiet"
+  },
+  {
+   "id": "guard.rx_fullspeed_cpu_ms_per_mb",
+   "title": "守門：全速 RX CPU",
+   "unit": "ms／MB",
+   "subcommand": "rx",
+   "owner_target": null,
+   "threshold": {
+    "kind": "rel_max",
+    "value": 1.1,
+    "text": "≤1.1 倍基準（守門）"
+   },
+   "ref_base": 85,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "rx_full"
+  },
+  {
+   "id": "guard.cmd_bigout_cpu_ms_per_mb",
+   "title": "守門：大輸出命令 CPU",
+   "unit": "ms／MB",
+   "subcommand": "rx",
+   "owner_target": null,
+   "threshold": {
+    "kind": "rel_max",
+    "value": 1.1,
+    "text": "≤1.1 倍基準（守門）"
+   },
+   "ref_base": 132,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "rx_full"
+  },
+  {
+   "id": "command.extra_latency_ms",
+   "title": "命令額外延遲 p50（扣 Q）",
+   "unit": "ms",
+   "subcommand": "command",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 0.8,
+    "text": "≤0.8 ms"
+   },
+   "ref_base": 2.06,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "command_latency"
+  },
+  {
+   "id": "command.total_p50_ms",
+   "title": "命令總時間 p50",
+   "unit": "ms",
+   "subcommand": "command",
+   "owner_target": null,
+   "threshold": {
+    "kind": "rel_max",
+    "value": 1.0,
+    "text": "不得變慢（≤1.0 倍基準）"
+   },
+   "ref_base": 57.7,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "command_latency"
+  },
+  {
+   "id": "guard.cmd16k_cpu_ms",
+   "title": "守門：16 KB 輸出命令 CPU",
+   "unit": "ms／筆",
+   "subcommand": "command",
+   "owner_target": null,
+   "threshold": {
+    "kind": "rel_max",
+    "value": 1.1,
+    "text": "≤1.1 倍基準（守門）"
+   },
+   "ref_base": 11.0,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "command_16k"
+  },
+  {
+   "id": "guard.console_echo_ms",
+   "title": "守門：console 回顯延遲 p50",
+   "unit": "ms",
+   "subcommand": "command",
+   "owner_target": null,
+   "threshold": {
+    "kind": "rel_max",
+    "value": 1.1,
+    "text": "≤1.1 倍基準（守門）"
+   },
+   "ref_base": 0.76,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "command_echo"
+  },
+  {
+   "id": "mgmt.daemon_start_ms",
+   "title": "CLI daemon start",
+   "unit": "ms",
+   "subcommand": "mgmt",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 30,
+    "text": "≤30 ms"
+   },
+   "ref_base": 205,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "mgmt_main"
+  },
+  {
+   "id": "mgmt.doctor_ms",
+   "title": "CLI doctor",
+   "unit": "ms",
+   "subcommand": "mgmt",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 40,
+    "text": "≤40 ms"
+   },
+   "ref_base": 150,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "mgmt_main"
+  },
+  {
+   "id": "mgmt.setup_rerun_ms",
+   "title": "CLI setup 重跑",
+   "unit": "ms",
+   "subcommand": "mgmt",
+   "owner_target": 100,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 170,
+    "text": "≤170 ms"
+   },
+   "ref_base": 735,
+   "deterministic": false,
+   "pidns": false,
+   "note": "0.5.2 實測 600～870 ms",
+   "scenario": "mgmt_main"
+  },
+  {
+   "id": "memory.rss_kb.idle0",
+   "title": "RSS，0 session 閒置",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 7300,
+    "text": "≤7,300 KB"
+   },
+   "ref_base": 8252,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_idle0"
+  },
+  {
+   "id": "memory.anon_kb.idle0",
+   "title": "匿名記憶體，0 session 閒置",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 830,
+    "text": "≤830 KB"
+   },
+   "ref_base": 956,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_idle0"
+  },
+  {
+   "id": "memory.rss_kb.ready1",
+   "title": "RSS，1 READY",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 8350,
+    "text": "≤8,350 KB"
+   },
+   "ref_base": 11472,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_ready1"
+  },
+  {
+   "id": "memory.anon_kb.ready1",
+   "title": "匿名記憶體，1 READY",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 1560,
+    "text": "≤1,560 KB"
+   },
+   "ref_base": 2580,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_ready1"
+  },
+  {
+   "id": "memory.rss_kb.ready4",
+   "title": "RSS，4 READY",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 10050,
+    "text": "≤10,050 KB"
+   },
+   "ref_base": 16296,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_ready4"
+  },
+  {
+   "id": "memory.anon_kb.ready4",
+   "title": "匿名記憶體，4 READY",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 3150,
+    "text": "≤3,150 KB"
+   },
+   "ref_base": 7592,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_ready4"
+  },
+  {
+   "id": "memory.rss_kb.ready8",
+   "title": "RSS，8 READY",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 11800,
+    "text": "≤11,800 KB"
+   },
+   "ref_base": 22252,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_ready8"
+  },
+  {
+   "id": "memory.anon_kb.ready8",
+   "title": "匿名記憶體，8 READY",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 4950,
+    "text": "≤4,950 KB"
+   },
+   "ref_base": 13532,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_ready8"
+  },
+  {
+   "id": "memory.rss_kb.cmd1000",
+   "title": "RSS，1,000 筆命令後",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 12060,
+    "text": "≤12,060 KB"
+   },
+   "ref_base": 16256,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_cmd1000"
+  },
+  {
+   "id": "memory.anon_kb.cmd1000",
+   "title": "匿名記憶體，1,000 筆命令後",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 5230,
+    "text": "≤5,230 KB"
+   },
+   "ref_base": 7564,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_cmd1000"
+  },
+  {
+   "id": "memory.rss_kb.capture5",
+   "title": "RSS，background capture 5 份",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "publish",
+    "value": null,
+    "text": "僅公布（計畫無 RSS 門檻）"
+   },
+   "ref_base": 38100,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_capture5"
+  },
+  {
+   "id": "memory.anon_kb.capture5",
+   "title": "匿名記憶體，background capture 5 份",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 2970,
+    "text": "≤2,970 KB"
+   },
+   "ref_base": 29704,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_capture5"
+  },
+  {
+   "id": "memory.rss_kb.restart_peak",
+   "title": "重啟峰值 VmHWM（WAL 約 34 MB）",
+   "unit": "KB",
+   "subcommand": "memory",
+   "owner_target": 10,
+   "threshold": {
+    "kind": "abs_max",
+    "value": 9000,
+    "text": "≤9,000 KB"
+   },
+   "ref_base": 40144,
+   "deterministic": false,
+   "pidns": false,
+   "scenario": "memory_restart"
+  }
+ ]
+}

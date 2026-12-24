@@ -10,9 +10,9 @@
 //! 都不得當成 prompt。所有 regex 都在 [`LoginWindow`] 的副本上執行，不持有 RX 視窗鎖。
 
 use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges};
-use sw_proto::pyre::{compile, compile_open_ended, PyFlags, PyMatch, PyRegex};
+use sw_proto::pyre::{PyMatch, PyRegex, SharedRegex};
 
-use crate::reprobe::UBOOT_FALLBACK_PROMPTS;
+use crate::template_patterns::uboot_fallback;
 use crate::uart_bridge::{prompt_full_literal_matches, HumanTxState, RxShared};
 
 /// 命中的規則。
@@ -145,7 +145,7 @@ pub(crate) enum StepKind<'a> {
 pub(crate) struct PromptJudge<'a> {
     re: &'a PyRegex,
     step: LoginStep<'a>,
-    bootloader: Vec<PyRegex>,
+    bootloader: Vec<&'a PyRegex>,
     /// READY 步的 nonce：它出現之後的發布邊界才評估。
     nonce: Option<&'a str>,
     anchor: Option<ReadyAnchor<'a>>,
@@ -157,11 +157,14 @@ pub(crate) struct PromptJudge<'a> {
 
 impl<'a> PromptJudge<'a> {
     /// `re` 為 `pattern` 編譯的結果；`shell_prompt` 為 prompt_regex，只有 login 與 password 步會用。
+    ///
+    /// `bootloader_prompts` 為 template 已編好的 bootloader prompt（計畫 C2：這裡不再編譯）；空清單時改用 U-Boot 預設清單，
+    /// 編譯失敗者略過（與逐一 `compile(..).ok()` 相同）。
     pub(crate) fn new(
-        pattern: &str,
+        pattern: &'a SharedRegex,
         re: &'a PyRegex,
         step: LoginStep<'a>,
-        bootloader_prompts: &[String],
+        bootloader_prompts: &'a [SharedRegex],
         kind: StepKind<'a>,
         shell_prompt: &'a PyRegex,
     ) -> PromptJudge<'a> {
@@ -169,22 +172,19 @@ impl<'a> PromptJudge<'a> {
             StepKind::Ready(ready) => Some(ready),
             _ => None,
         };
-        let prompts: Vec<&str> = if bootloader_prompts.is_empty() {
-            UBOOT_FALLBACK_PROMPTS.to_vec()
+        let prompts = if bootloader_prompts.is_empty() {
+            uboot_fallback()
         } else {
-            bootloader_prompts.iter().map(String::as_str).collect()
+            bootloader_prompts
         };
         PromptJudge {
             re,
             step,
-            bootloader: prompts
-                .iter()
-                .filter_map(|p| compile(p, PyFlags(0)).ok())
-                .collect(),
+            bootloader: prompts.iter().filter_map(SharedRegex::regex).collect(),
             nonce: ready.map(|r| r.nonce),
             anchor: ready
                 .filter(|r| r.default_probe)
-                .map(|r| ReadyAnchor::new(pattern, re, step.boundary, r.nonce, &prompts)),
+                .map(|r| ReadyAnchor::new(pattern, re, step.boundary, r.nonce, prompts)),
             skip_login_records: matches!(kind, StepKind::Login),
             shell_prompt: matches!(kind, StepKind::Login | StepKind::Password).then_some(shell_prompt),
         }
@@ -353,8 +353,8 @@ struct ReadyAnchor<'a> {
     nonce: &'a str,
     marker: String,
     prompt: &'a PyRegex,
-    bootloader: Vec<PyRegex>,
-    open: Option<OpenForms>,
+    bootloader: Vec<&'a PyRegex>,
+    open: Option<OpenForms<'a>>,
     /// 已讀到的絕對偏移。
     consumed: u64,
     /// 目前這一行已讀到的原文。
@@ -386,22 +386,24 @@ struct TriedPrefixes {
     bootloader: bool,
 }
 
-/// prompt_regex 與 bootloader prompt 去掉結尾錨點的版本（見 `compile_open_ended`）。
-struct OpenForms {
-    prompt: PyRegex,
-    bootloader: Vec<PyRegex>,
+/// prompt_regex 與 bootloader prompt 去掉結尾錨點的版本（見 `compile_open_ended`）；由 [`SharedRegex`] 編譯一次後共用。
+struct OpenForms<'a> {
+    prompt: &'a PyRegex,
+    bootloader: Vec<&'a PyRegex>,
 }
 
-impl OpenForms {
-    /// 任何一個不能證明等價就回 `None`。
-    fn new(pattern: &str, bootloader_prompts: &[&str]) -> Option<OpenForms> {
-        let open = |p: &str| compile_open_ended(p, PyFlags(0)).ok().flatten();
+impl<'a> OpenForms<'a> {
+    /// 任何一個不能證明等價就回 `None`；本身編譯失敗的 bootloader prompt 略過。
+    fn new(
+        pattern: &'a SharedRegex,
+        bootloader_prompts: &'a [SharedRegex],
+    ) -> Option<OpenForms<'a>> {
         Some(OpenForms {
-            prompt: open(pattern)?,
+            prompt: pattern.open_ended()?,
             bootloader: bootloader_prompts
                 .iter()
-                .filter(|p| compile(p, PyFlags(0)).is_ok())
-                .map(|p| open(p))
+                .filter(|p| p.regex().is_some())
+                .map(SharedRegex::open_ended)
                 .collect::<Option<_>>()?,
         })
     }
@@ -431,17 +433,18 @@ impl OpenForms {
 /// 測試用：這組範本的 READY 前綴判定走固定次數 regex 的路徑。
 #[cfg(feature = "test-fakes")]
 pub fn ready_prefix_is_linear_for_test(pattern: &str, bootloader_prompts: &[String]) -> bool {
-    let prompts: Vec<&str> = bootloader_prompts.iter().map(String::as_str).collect();
-    OpenForms::new(pattern, &prompts).is_some()
+    let pattern = SharedRegex::from(pattern);
+    let prompts: Vec<SharedRegex> = bootloader_prompts.iter().map(SharedRegex::from).collect();
+    OpenForms::new(&pattern, &prompts).is_some()
 }
 
 impl<'a> ReadyAnchor<'a> {
     fn new(
-        pattern: &str,
+        pattern: &'a SharedRegex,
         prompt: &'a PyRegex,
         boundary: u64,
         nonce: &'a str,
-        bootloader_prompts: &[&str],
+        bootloader_prompts: &'a [SharedRegex],
     ) -> ReadyAnchor<'a> {
         ReadyAnchor {
             nonce,
@@ -449,7 +452,7 @@ impl<'a> ReadyAnchor<'a> {
             prompt,
             bootloader: bootloader_prompts
                 .iter()
-                .filter_map(|p| compile(p, PyFlags(0)).ok())
+                .filter_map(SharedRegex::regex)
                 .collect(),
             open: OpenForms::new(pattern, bootloader_prompts),
             consumed: boundary,
@@ -653,6 +656,8 @@ fn has_tx_echo(line: &str, payload: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reprobe::UBOOT_FALLBACK_PROMPTS;
+    use sw_proto::pyre::{compile, PyFlags};
 
     fn window(text: &str, publications: &[u64]) -> LoginWindow {
         LoginWindow {
@@ -676,7 +681,15 @@ mod tests {
 
     fn judge(re: &str, step: LoginStep<'_>, w: &LoginWindow) -> Option<LoginMatchRule> {
         let compiled = compile(re, PyFlags(0)).unwrap();
-        PromptJudge::new(re, &compiled, step, &[], StepKind::Prompt, &compiled).judge(w, &|| false)
+        PromptJudge::new(
+            &SharedRegex::from(re),
+            &compiled,
+            step,
+            &[],
+            StepKind::Prompt,
+            &compiled,
+        )
+        .judge(w, &|| false)
     }
 
     const READY: StepKind<'static> = StepKind::Ready(ReadyStep {
@@ -730,7 +743,8 @@ mod tests {
         let end = echo.chars().count() as u64;
         let judge_only_boundary = |text: &str, ends: &[u64]| {
             let compiled = compile(re, PyFlags(0)).unwrap();
-            PromptJudge::new(re, &compiled, step(0, "sh"), &[], StepKind::Prompt, &compiled)
+            let shared = SharedRegex::from(re);
+            PromptJudge::new(&shared, &compiled, step(0, "sh"), &[], StepKind::Prompt, &compiled)
                 .boundary_matches(&window(text, ends), &|| false)
         };
         assert!(!judge_only_boundary(&text, &[end]));
@@ -744,7 +758,8 @@ mod tests {
         let re = compile(pattern, PyFlags(0)).unwrap();
         let hit = |w: &LoginWindow, boundary: u64| {
             let step = step(boundary, "echo __READY__ab12");
-            PromptJudge::new(pattern, &re, step, &[], READY, &re).judge(w, &|| false)
+            PromptJudge::new(&SharedRegex::from(pattern), &re, step, &[], READY, &re)
+                .judge(w, &|| false)
                 == Some(LoginMatchRule::AfterNonce)
         };
         let ok = "__READY__ab12\r\nroot@t:~# LOG\r\n";
@@ -773,7 +788,8 @@ mod tests {
     /// 緊接 nonce 輸出行的一行，每次發布 `chunk` 個位元組；回傳每次評估時的行長與是否命中。
     fn feed_line(pattern: &str, line: &str, chunk: usize) -> (Vec<usize>, bool) {
         let re = compile(pattern, PyFlags(0)).unwrap();
-        let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &UBOOT_FALLBACK_PROMPTS);
+        let shared = SharedRegex::from(pattern);
+        let mut anchor = ReadyAnchor::new(&shared, &re, 0, "ab12", uboot_fallback());
         let mut w = window("__READY__ab12\r\n", &[]);
         assert!(!anchor.feed(&w, &|| false));
         for piece in line.as_bytes().chunks(chunk) {
@@ -851,7 +867,8 @@ mod tests {
                 .iter()
                 .map(|p| compile(p, PyFlags(0)).unwrap())
                 .collect();
-            let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &prompts);
+            let shared = SharedRegex::from(pattern);
+            let mut anchor = ReadyAnchor::new(&shared, &re, 0, "ab12", uboot_fallback());
             for line in &lines {
                 let prefixes: Vec<&str> = (1..=line.len()).map(|n| &line[..n]).collect();
                 let want = !prefixes
@@ -872,7 +889,8 @@ mod tests {
     fn i361_after_nonce_lookaround_prompt_tries_each_prefix_once() {
         // 不能去掉結尾錨點的自訂 regex：逐一試前綴，切法不影響結果。
         let re = compile(LOOKAROUND, PyFlags(0)).unwrap();
-        assert!(ReadyAnchor::new(LOOKAROUND, &re, 0, "ab12", &[]).open.is_none());
+        let lookaround = SharedRegex::from(LOOKAROUND);
+        assert!(ReadyAnchor::new(&lookaround, &re, 0, "ab12", &[]).open.is_none());
         for chunk in [1, 3, usize::MAX] {
             assert!(feed_line(LOOKAROUND, "root@t:~# LOG\r\n", chunk).1, "每批 {chunk} bytes");
             assert!(!feed_line(LOOKAROUND, "=> root@t:~# LOG\r\n", chunk).1);
@@ -881,8 +899,10 @@ mod tests {
         // bootloader prompt 不能去掉結尾錨點時，整行也走逐一試前綴，排除仍有效。
         let pattern = r".*[>#] $";
         let re = compile(pattern, PyFlags(0)).unwrap();
+        let shared = SharedRegex::from(pattern);
+        let boot = [SharedRegex::from(r"^=> (?!.)$")];
         for (line, want) in [("=> LOG\r\n", false), ("=> \r\n", false), ("root# LOG\r\n", true)] {
-            let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &[r"^=> (?!.)$"]);
+            let mut anchor = ReadyAnchor::new(&shared, &re, 0, "ab12", &boot);
             assert!(anchor.open.is_none());
             let text = format!("__READY__ab12\r\n{line}");
             assert_eq!(anchor.feed(&window(&text, &[]), &|| false), want, "{line:?}");
@@ -894,8 +914,9 @@ mod tests {
         // 64 KiB 單行、每批 1 byte：每個前綴只試一次，且只試到上限；次數與發布次數無關。測試把上限縮成 200。
         const MAX: usize = 200;
         let re = compile(LOOKAROUND, PyFlags(0)).unwrap();
+        let lookaround = SharedRegex::from(LOOKAROUND);
         assert_eq!(
-            ReadyAnchor::new(LOOKAROUND, &re, 0, "ab12", &[]).each_prefix_max,
+            ReadyAnchor::new(&lookaround, &re, 0, "ab12", &[]).each_prefix_max,
             4096
         );
         let line = "x".repeat(64 * 1024);
@@ -905,7 +926,7 @@ mod tests {
                 asked.set(asked.get() + 1);
                 asked.get() >= cancel_at
             };
-            let mut anchor = ReadyAnchor::new(LOOKAROUND, &re, 0, "ab12", &[]);
+            let mut anchor = ReadyAnchor::new(&lookaround, &re, 0, "ab12", &[]);
             anchor.each_prefix_max = MAX;
             let mut w = window("__READY__ab12\r\n", &[]);
             assert!(!anchor.feed(&w, &cancelled));
@@ -926,8 +947,9 @@ mod tests {
         // 上限之內的 prompt 找得到，超過就不看。
         let pattern = r"(?m)^x*# (?!.)$";
         let re = compile(pattern, PyFlags(0)).unwrap();
+        let shared = SharedRegex::from(pattern);
         for (len, want) in [(MAX, true), (MAX + 1, false)] {
-            let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &[]);
+            let mut anchor = ReadyAnchor::new(&shared, &re, 0, "ab12", &[]);
             anchor.each_prefix_max = MAX;
             let text = format!("__READY__ab12\r\n{}# LOG\r\n", "x".repeat(len - 2));
             assert_eq!(anchor.feed(&window(&text, &[]), &|| false), want, "prompt 長 {len}");
@@ -963,7 +985,7 @@ mod tests {
             let ends: Vec<u64> = (1..=pieces.len())
                 .map(|n| pieces[..n].concat().chars().count() as u64)
                 .collect();
-            PromptJudge::new("", &login, step(0, ""), &[], StepKind::Login, &prompt)
+            PromptJudge::new(&SharedRegex::from(""), &login, step(0, ""), &[], StepKind::Login, &prompt)
                 .judge(&window(&pieces.concat(), &ends), &|| false)
         };
         let adopted = Some(LoginMatchRule::Boundary);
@@ -995,7 +1017,7 @@ mod tests {
         let asked = std::cell::Cell::new(0);
         let run = |text: &str, ends: &[u64]| {
             asked.set(0);
-            PromptJudge::new("", &login, step(0, ""), &[], StepKind::Login, &prompt)
+            PromptJudge::new(&SharedRegex::from(""), &login, step(0, ""), &[], StepKind::Login, &prompt)
                 .judge(&window(text, ends), &|| {
                     asked.set(asked.get() + 1);
                     false
@@ -1017,7 +1039,8 @@ mod tests {
         // 行首已被視窗修剪掉：不評估，暫存也不超過視窗。下一個 nonce 輸出行之後照常。
         let pattern = r".*[$#] $";
         let re = compile(pattern, PyFlags(0)).unwrap();
-        let mut anchor = ReadyAnchor::new(pattern, &re, 0, "ab12", &[]);
+        let shared = SharedRegex::from(pattern);
+        let mut anchor = ReadyAnchor::new(&shared, &re, 0, "ab12", &[]);
         assert!(!anchor.feed(&window("__READY__ab12\r\nroot@opi", &[]), &|| false));
         let mut w = window("i:~", &[]);
         w.base = 23;
@@ -1042,7 +1065,7 @@ mod tests {
                 default_probe: false,
             };
             let kind = StepKind::Ready(ready);
-            PromptJudge::new(pattern, &re, step(0, "echo OK_ab12"), &[], kind, &re)
+            PromptJudge::new(&SharedRegex::from(pattern), &re, step(0, "echo OK_ab12"), &[], kind, &re)
                 .judge(&window(text, ends), &|| false)
         };
         let prompt = "\r\nroot@t:~# ";
@@ -1070,7 +1093,8 @@ mod tests {
         let mut ends: Vec<u64> = (1..=1000).collect();
         ends.extend([1012, 1017]);
         let asked = std::cell::Cell::new(0);
-        let mut judge = PromptJudge::new(pattern, &re, step(0, ""), &[], StepKind::Prompt, &re);
+        let shared = SharedRegex::from(pattern);
+        let mut judge = PromptJudge::new(&shared, &re, step(0, ""), &[], StepKind::Prompt, &re);
         let cancel_at = |n: usize| {
             asked.set(asked.get() + 1);
             asked.get() >= n

@@ -217,7 +217,7 @@ impl SessionCore {
                     req.chunk_timeout_s
                         .unwrap_or_else(|| t.timeout_s.max(MIN_FILE_CHUNK_TIMEOUT_S)),
                 ),
-                prompt_regex: t.prompt_regex.clone(),
+                prompt_regex: self.patterns.prompt.clone(),
                 source: req.source.clone(),
                 ack_mode: req.ack_mode.clone(),
                 echo_slice_size: DEFAULT_ECHO_SLICE_SIZE,
@@ -231,7 +231,7 @@ impl SessionCore {
                     req.chunk_timeout_s
                         .unwrap_or_else(|| t.timeout_s.max(MIN_FILE_PULL_TIMEOUT_S)),
                 ),
-                prompt_regex: t.prompt_regex.clone(),
+                prompt_regex: self.patterns.prompt.clone(),
                 source: req.source.clone(),
                 max_console_line_chars: budget,
                 path_flavor: match self.path_flavor {
