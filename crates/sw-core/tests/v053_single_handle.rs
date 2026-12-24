@@ -1096,8 +1096,7 @@ fn v053_detached_removal_records_device_removed_unless_terminal() {
                         w.unplug();
                         w.settle(outcome);
                         w.assert_single("在途拔除");
-                        let accepted =
-                            source == Source::AttachCommit && outcome == Outcome::Opened;
+                        let accepted = source == Source::AttachCommit && outcome == Outcome::Opened;
                         let expected = if terminal && !accepted {
                             error.as_str()
                         } else {

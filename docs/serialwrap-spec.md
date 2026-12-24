@@ -165,7 +165,7 @@ sequenceDiagram
 | 情況 | 行為 |
 |---|---|
 | 開埠在途（在途標記同上） | 該次開埠結算（成功、失敗、取消並關閉）之前，任何入口都不為同一裝置另送開埠 |
-| 開埠在途時拔除 | 記下拔除、狀態不變；結算時 handle 一律關閉，收斂為 `DETACHED`＋`DEVICE_REMOVED`（原本的錯誤為 `terminal` 者保留，見下），不進 issue 300 的重試、不寫 `ATTACH_FAILED` |
+| 開埠在途時拔除 | 記下拔除、狀態不變；結算時 handle 一律關閉，收斂為 `DETACHED`＋`DEVICE_REMOVED`（拔除當下仍是 `DETACHED`、這次 attach 尚未生效者，原本的錯誤為 `terminal` 時保留，見下；`device.attach` 落盤成功即已生效，不保留），不進 issue 300 的重試、不寫 `ATTACH_FAILED` |
 | 拔除後又插回（同路徑或新路徑） | 在途的先結算並確認關閉，之後才以目前路徑重新 attach 一次 |
 | `DETACHED`、沒有開埠在途時收到拔除 | `last_error` 改為 `DEVICE_REMOVED`；`contracts/session_last_errors.yaml` 標為 `terminal` 的錯誤不覆寫 |
 | 停止流程或開埠在途時，裝置清單判定裝置消失 | 不直接改成 `DETACHED`，由停止的收尾或在途的結算收斂；只有清單判定、沒有拔除事件時 `last_error` 為 `DEVICE_NOT_FOUND`（原本已有錯誤則保留） |

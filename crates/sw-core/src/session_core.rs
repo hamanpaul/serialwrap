@@ -3110,11 +3110,11 @@ impl SessionCore {
                     self.pending_release = None;
                     self.pending_attach = None;
                     if self.open_removal.is_some() {
-                        // BC-40（O2）：落盤期間裝置已拔除：unreleased 已寫入，離開 RELEASED；handle 只關閉、不接手。
+                        // BC-40（O2）：落盤期間裝置已拔除：unreleased 已寫入，離開 RELEASED；handle 只關閉、不接手。落盤成功即
+                        // attach 生效，與下方正常路徑同樣先清除 last_error（Python `attach_device` 於 `:3599` 清除後才落盤），
+                        // 原本的錯誤（含 DETACHED 上的終局錯誤）不再保留，由拔除的結算寫入原因。
                         let opened_path = opened.real_path.clone();
-                        if self.state == SessionState::Released {
-                            self.set_last_error(None, None);
-                        }
+                        self.set_last_error(None, None);
                         self.set_state(SessionState::Detached, now);
                         let mut effects = self.retire_opened_bridge(opened);
                         self.finish_open_removal(now);
