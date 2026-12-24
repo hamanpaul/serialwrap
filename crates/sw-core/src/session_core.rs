@@ -706,6 +706,9 @@ pub struct SessionCore {
     /// 不是 DETACHED 而未開埠）；同一次改指的 `DeviceAttached` 已經到過，停止收斂時不再吸收下一個。拔除的停止則表示裝置已
     /// 插回，收斂後接回（BC-40 的 O3）。建立 `pending_open_stop`、任何 `DeviceDetached` 與停止收尾時歸零。
     attach_seen_during_open_stop: bool,
+    /// 0.5.3 收斂（Q5）：一般開埠在途時收到同路徑的 `DeviceAttached`，由那次開埠代表而沒有另外處理。那次開埠因 by_id 被占用而
+    /// 沒有開（`CloseBlocked`）時改記欠重開，通知不遺失。設定點：`device_attached`；清除點：該次開埠的 `BridgeOpened`。
+    attach_absorbed_by_open: bool,
     /// BC-40（O2、O3、O5）：開埠在途時裝置被拔除或自清單消失，見 `OpenRemoval`。設定點：`note_open_removal`、
     /// `device_attached`（在途的開埠已不是目前路徑）；清除點：在途結算（`finish_open_removal`）、停止接管（`begin_stop`）、
     /// 改綁（`apply_bind`）。
@@ -1121,6 +1124,7 @@ pub struct ConvergenceProbe {
     pub known_real_path: Option<String>,
     pub rebound_absorb_attach: bool,
     pub attach_seen_during_open_stop: bool,
+    pub attach_absorbed_by_open: bool,
     pub open_cancel_cause_pending: bool,
     pub shutdown_requested: bool,
     pub shutdown_complete: bool,
@@ -1274,6 +1278,7 @@ impl SessionCore {
             open_cancel_cause_pending: false,
             rebound_absorb_attach: false,
             attach_seen_during_open_stop: false,
+            attach_absorbed_by_open: false,
             open_removal: None,
             owed_reopen: None,
             release_wait_rt: None,
@@ -2406,6 +2411,7 @@ impl SessionCore {
             known_real_path: self.known_real_path.clone(),
             rebound_absorb_attach: self.rebound_absorb_attach,
             attach_seen_during_open_stop: self.attach_seen_during_open_stop,
+            attach_absorbed_by_open: self.attach_absorbed_by_open,
             open_cancel_cause_pending: self.open_cancel_cause_pending,
             shutdown_requested: self.shutdown_requested,
             shutdown_complete: self.shutdown_complete,
@@ -5315,6 +5321,8 @@ impl SessionCore {
             {
                 // issue 384：改指的 `DeviceAttached` 在開埠在途的停止期間到達（不開埠）；停止收斂時不再吸收下一個。
                 self.attach_seen_during_open_stop = true;
+            } else if self.open_real_path.as_deref() == Some(real_path) {
+                self.attach_absorbed_by_open = true;
             }
             return Vec::new();
         }
@@ -5394,6 +5402,7 @@ impl SessionCore {
         // 保管紀錄的開埠工作（`ClaimCustody`）回報終態：之後本 session 不再持有該紀錄（已接手、已關閉或已由取消者收尾）。
         // 只看明確記錄的開埠種類（審查 P8-7bb9935-1）：一般開埠的終態不清除保管。
         let custody_open = std::mem::take(&mut self.custody_opening);
+        let attach_absorbed = std::mem::take(&mut self.attach_absorbed_by_open);
         let custody_token = match (&result, &self.custody_observation) {
             (Ok(opened), Some(crate::custody::CustodyBarrier::Pending(rec))) if matches!(rec.phase, crate::custody::CustodyPhaseSnapshot::Bridged { epoch, .. } if epoch == opened.epoch) => {
                 Some(rec.token)
@@ -5448,7 +5457,27 @@ impl SessionCore {
         } else if self.open_removal.is_some() && self.pending_open_stop.is_none() {
             self.removed_open_finished(result, now)
         } else {
-            self.bridge_opened_inner(epoch_hint, result, now)
+            // 開埠因 by_id 被占用而沒有開、期間吸收過同路徑的通知：占用者（佔位退休的交接 handle 等）關閉後要由人推進，改記
+            // 欠重開。有停止接管、關閉未確認（D1 iii）者不適用；改指已送到者有停止接管，裝置表已改指而通知未到者由重驗排除。
+            let owe = attach_absorbed
+                && self.pending_open_stop.is_none()
+                && matches!(result, Err(OpenFailure::CloseBlocked));
+            let path = self.open_real_path.clone().filter(|_| owe);
+            let effects = self.bridge_opened_inner(epoch_hint, result, now);
+            if let Some(path) = path {
+                if self.state == SessionState::Detached
+                    && self.device_present
+                    && !self.close_unconfirmed()
+                    && self.device_delivery_current(
+                        &self.profile.device_by_id,
+                        &path,
+                        self.binding_generation,
+                    )
+                {
+                    self.owe_reopen(OwedReopen::Reattach);
+                }
+            }
+            effects
         };
         if let Some(deadline) = cancelled_custody {
             if let Some(entry) = self
