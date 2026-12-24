@@ -6,6 +6,9 @@ import re
 
 from .rustsrc import DEFAULT_CRATES
 
+# 量測端把 llvm-cov 匯出警告記進 meta.problems 的開頭字串；判定端據此核對 run_ok 是否自相矛盾
+EXPORT_WARNING_PREFIX = "llvm-cov export 有警告"
+
 _DA = re.compile(r"(\d+),(\d+)(?:,[^,]*)?")
 # 不影響行覆蓋、但屬合法 lcov 的欄位；其餘認不得的列一律算損壞
 _IGNORED_KEYS = frozenset("TN VER FN FNL FNA FNDA FNF FNH BRDA BRF BRH MCDC MCF MCH LF LH".split())

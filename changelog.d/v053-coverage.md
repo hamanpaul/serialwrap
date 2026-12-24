@@ -9,3 +9,4 @@ scope: tests
 - **判定**：缺平台、commit 不同、原始碼對不上、量測失敗、lcov 損壞或與量測時的 coverage map 清單不符、平台會編譯的產品檔缺席、子行程計數自檢未通過一律「證據不足」；逐行豁免（檔案、函式、行內容雜湊、第幾次出現、三種分類）、過期／失效豁免失敗、豁免上限分母的 0.25%；`gate` 以逐 crate 未覆蓋數棘輪（只能往下調）當 CI 門檻，永遠印出未扣豁免與扣除後的百分比、各平台數字與豁免數，未達 100% 不印「達標」。
 - **執行**：插樁建置、逐一執行測試 binary、連續模式計數檔（被 abort／SIGKILL 的子行程計數仍保留，`selfcheck` 實證；Windows 由 CI 回答）、合併 `--failure-mode=any`；任何測試紅燈即量測失敗，不重跑。
 - **CI**：`coverage-linux`、`coverage-windows`（`x86_64-pc-windows-msvc`，尚待 CI 實跑驗證）、`coverage-merge`。
+- **審查修正**：`gate --allow-missing` 只把「目錄存在但沒有 `meta.json`」與「完好的 manifest 寫著 `run_ok` 為假」降為未量；宣稱成功卻自我矛盾或型別損壞的 manifest、不存在的輸入路徑、同平台重複輸入與多餘的無 manifest 目錄一律證據不足，不再以 0 退出或拋出 `TypeError`。

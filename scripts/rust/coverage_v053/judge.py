@@ -7,11 +7,12 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import exemptions as ex
-from .lcovfile import parse_lcov
+from .lcovfile import EXPORT_WARNING_PREFIX, parse_lcov
 from .rustsrc import DEFAULT_CRATES, TreeScan, scan_tree
 
 REQUIRED_PLATFORMS = ("linux", "windows")
@@ -107,16 +108,18 @@ def _pct(a: int, b: int) -> str:
 # ---------------------------------------------------------------------------------------
 def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None, list[str]]:
     errs: list[str] = []
+    if not Path(path).is_dir():
+        return None, [f"{path} 不是目錄（輸入路徑不存在？）"]
     lcov_p, meta_p = Path(path) / "lcov.info", Path(path) / "meta.json"
     if not lcov_p.is_file() or not meta_p.is_file():
         return None, [f"{path} 缺少 lcov.info 或 meta.json"]
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (OSError, ValueError) as exc:  # ValueError 含 JSON 與 UTF-8 解碼錯誤
         return None, [f"{meta_p} 不是合法 JSON：{exc}"]
     if not isinstance(meta, dict):
         return None, [f"{meta_p} 頂層必須是物件"]
-    fields = (("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool), ("sources", dict), ("coverage_map", dict))
+    fields = (("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool), ("failed_binaries", list), ("sources", dict), ("coverage_map", dict))
     for k, typ in fields:
         if not isinstance(meta.get(k), typ):
             errs.append(f"{meta_p} 欄位 {k} 缺少或型別不對")
@@ -136,24 +139,51 @@ def _selfcheck_ok(meta: dict) -> bool:
 
 
 def _unmeasured_reason(path: Path) -> tuple[str | None, str | None]:
-    """輸出目錄自己表明「沒有成功的量測」時回傳（平台或 None, 原因）；宣稱成功的資料回傳原因 None（照常驗證）。"""
-    lcov_p, meta_p = path / "lcov.info", path / "meta.json"
+    """輸出目錄「自己表明」沒有成功量測時回傳（平台或 None, 原因），供 gate 降為「未量」；其他情況原因回 None，
+    交由 load_platform 與 evaluate 嚴格驗證。只有兩種算自己表明：目錄存在但沒有 meta.json；完好的 manifest 寫著
+    run_ok 為假。宣稱成功、型別損壞、路徑不存在一律不降級。
+    """
+    if not path.is_dir():
+        return None, None  # 呼叫端的路徑錯誤，不是「未量」
+    meta_p = path / "meta.json"
     if not meta_p.is_file():
         return None, "沒有 meta.json（量測沒有完成）"
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+    except (OSError, ValueError):
         return None, None  # 損壞的 manifest 是證據問題，不是「未量」
-    if not isinstance(meta, dict) or not isinstance(meta.get("platform"), str):
+    if not (
+        isinstance(meta, dict)
+        and meta.get("schema") == 1
+        and meta.get("platform") in REQUIRED_PLATFORMS
+        and meta.get("run_ok") is False
+        and isinstance(meta.get("failed_binaries"), list)
+    ):
         return None, None
-    failed = ", ".join(map(str, meta.get("failed_binaries") or []))
-    if meta.get("run_ok") is False:
-        return meta["platform"], "量測失敗（run_ok 為假" + (f"；失敗項目：{failed}" if failed else "") + "）"
+    why = ["run_ok 為假"]
+    if meta["failed_binaries"]:
+        why.append("失敗項目：" + ", ".join(map(str, meta["failed_binaries"])))
     if not _selfcheck_ok(meta):
-        return meta["platform"], "子行程計數自檢未通過或未執行"
-    if not lcov_p.is_file():
-        return meta["platform"], "沒有 lcov.info"
-    return meta["platform"], None
+        why.append("子行程計數自檢未通過或未執行")
+    if not (path / "lcov.info").is_file():
+        why.append("沒有 lcov.info")
+    return meta["platform"], "量測失敗（" + "；".join(why) + "）"
+
+
+def _success_contradictions(meta: dict) -> list[str]:
+    """run_ok 為真時，manifest 不得同時記著量測端會使它為假的事（自檢另行檢查）。"""
+    out: list[str] = []
+    if meta["failed_binaries"]:
+        out.append(f"列有失敗項目（{', '.join(map(str, meta['failed_binaries']))}）")
+    profraw = meta.get("profraw")
+    if profraw is not None and not (isinstance(profraw, dict) and profraw.get("empty") == 0):
+        out.append("profraw.empty 不為 0（有空的計數檔）")
+    problems = meta.get("problems", [])
+    if not isinstance(problems, list):
+        out.append("problems 欄位型別不對")
+    elif any(str(x).startswith(EXPORT_WARNING_PREFIX) for x in problems):
+        out.append(EXPORT_WARNING_PREFIX)
+    return out
 
 
 # ---------------------------------------------------------------------------------------
@@ -178,13 +208,18 @@ def evaluate(
     # 只有 gate 且明確 --allow-missing 的平台，才可把「自己表明量測沒成功」的輸入降為未量（K7）；judge 一律當證據問題
     allowed = set(allow_missing) if mode == "gate" else set()
     unmeasured: dict[str, str] = {}
+    skipped: Counter[str] = Counter()  # 具名降級的輸入份數
+    anonymous: list[Path] = []  # 沒有 meta.json、無法得知平台的輸入
     for d in inputs:
         if allowed:
             name, why = _unmeasured_reason(Path(d))
             if why is not None and (name is None or name in allowed):
                 v.notes.append(f"不併入 {d} 的資料：{why}")
-                if name is not None:
+                if name is None:
+                    anonymous.append(Path(d))
+                else:
                     unmeasured[name] = why
+                    skipped[name] += 1
                 continue
         p, errs = load_platform(Path(d), crates)
         if p is None:
@@ -202,6 +237,15 @@ def evaluate(
             v.notes.append(f"{LABEL[n]} 未量：{why}；總數證據不足（已 --allow-missing {n}，只做暫時門檻）")
         else:
             v.evidence.append(f"{LABEL[n]} 未量：{why}（缺平台一律證據不足，不得以單一平台數字當總數）")
+    for name, n in sorted(skipped.items()):
+        if n + (name in plats) > 1:
+            v.evidence.append(f"平台 {name} 重複提供（含量測失敗的輸入），不得丟掉其中一份後照常判定")
+    slots = [n for n in v.missing if n in allowed and n not in unmeasured]
+    if len(anonymous) > len(slots):
+        v.evidence.append(
+            f"有 {len(anonymous)} 個沒有 meta.json 的輸入目錄（{', '.join(map(str, anonymous))}），"
+            f"超過允許缺席且尚未交代原因的平台數 {len(slots)}"
+        )
     if not plats:
         v.status = "INSUFFICIENT"
         return v
@@ -212,8 +256,10 @@ def evaluate(
         v.evidence.append("commit 不同：" + "、".join(f"{k}={c[:12]}" for k, c in sorted(commits.items())))
     for p in plats.values():
         if not p.meta["run_ok"]:
-            failed = p.meta.get("failed_binaries") or []
+            failed = p.meta["failed_binaries"]
             v.evidence.append(f"量測失敗（{p.name}）：測試紅燈或未跑完，不得以重跑掩蓋；失敗項目：{', '.join(map(str, failed)) or '（未列出）'}")
+        else:
+            v.evidence.extend(f"manifest 自相矛盾（{p.name}）：run_ok 為真卻{why}" for why in _success_contradictions(p.meta))
         if not _selfcheck_ok(p.meta):
             sc = p.meta.get("selfcheck")
             why = sc.get("message") if isinstance(sc, dict) else "未執行"

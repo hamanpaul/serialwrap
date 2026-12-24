@@ -19,6 +19,7 @@ import importlib
 import importlib.util
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -1720,6 +1721,77 @@ def test_k7_allow_missing_windows_does_not_excuse_other_evidence_problems(tmp_pa
     assert code == 3, out
     reason = {"corrupt_lcov": "lcov.info 損壞", "other_commit": "commit 不同", "no_selfcheck_linux": "自檢", "linux_run_failed": "量測失敗"}
     assert reason[damage] in out, out
+
+
+CONTRADICTIONS = {
+    # 宣稱成功（run_ok 為真）卻自我矛盾：不得降為「未量」，一律證據不足
+    "selfcheck_false_but_run_ok": lambda d: _edit_meta(d, selfcheck={"ok": False, "message": "子行程計數遺失"}),
+    "selfcheck_missing_but_run_ok": lambda d: _edit_meta(d, selfcheck=None),
+    "lcov_missing_but_run_ok": lambda d: (d / "lcov.info").unlink(),
+    "failed_binaries_listed_but_run_ok": lambda d: _edit_meta(d, failed_binaries=["sw-pal::serial"]),
+    "empty_profraw_but_run_ok": lambda d: _edit_meta(d, profraw={"good": 1, "empty": 2, "stray": 0}),
+    "export_warning_but_run_ok": lambda d: _edit_meta(d, problems=["llvm-cov export 有警告（見 logs/export.log）"]),
+    # 型別損壞：不論 run_ok 真假都是證據問題（不得拋例外，也不得當成「未量」）
+    "failed_binaries_not_a_list_run_ok_true": lambda d: _edit_meta(d, failed_binaries=123),
+    "failed_binaries_not_a_list_run_ok_false": lambda d: _edit_meta(d, run_ok=False, failed_binaries=123),
+    "failed_binaries_missing_run_ok_false": lambda d: _edit_meta(d, run_ok=False, failed_binaries=None),
+    "run_ok_not_a_bool": lambda d: _edit_meta(d, run_ok="false"),
+    "unknown_platform_name": lambda d: _edit_meta(d, platform="plan9", run_ok=False),
+    "unknown_schema": lambda d: _edit_meta(d, schema=2, run_ok=False),
+    "manifest_not_utf8": lambda d: (d / "meta.json").write_bytes(b"\xff\xfe{"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CONTRADICTIONS))
+def test_k7_allow_missing_windows_rejects_contradictory_or_malformed_manifests(tmp_path, capsys, name):
+    linux, windows, th = _linux_and_windows(tmp_path)
+    CONTRADICTIONS[name](windows)
+    code, out = _run(_gate_argv(tmp_path, [linux, windows], th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert "門檻（棘輪）：通過" not in out, out
+    code2, out2 = _run(_judge_args(tmp_path, [linux, windows]), capsys)
+    assert code2 == 3, out2
+    assert "判定：達標" not in out2, out2
+
+
+@pytest.mark.parametrize("kind", ["does_not_exist", "is_a_file"])
+def test_k7_an_input_that_is_not_a_directory_is_an_evidence_problem(tmp_path, capsys, kind):
+    """呼叫端拼錯目錄不是「未量」：不得默默略過後放行。"""
+    linux, _windows, th = _linux_and_windows(tmp_path)
+    bogus = tmp_path / "bogus-input"
+    if kind == "is_a_file":
+        bogus.write_text("x", encoding="utf-8")
+    code, out = _run(_gate_argv(tmp_path, [linux, bogus], th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert str(bogus) in out, out
+
+
+@pytest.mark.parametrize("second", ["failed", "failed_twice"])
+def test_k7_a_platform_supplied_twice_is_not_silently_dropped(tmp_path, capsys, second):
+    """同一平台既有成功又有失敗的輸入（或兩份失敗）：不得丟掉其中一份後照常判定。"""
+    linux, windows, th = _linux_and_windows(tmp_path)
+    other = tmp_path / "windows-other"
+    shutil.copytree(windows, other)
+    _edit_meta(other, run_ok=False, failed_binaries=["sw-pal::serial"])
+    inputs = [linux, windows, other]
+    if second == "failed_twice":
+        _edit_meta(windows, run_ok=False)
+    code, out = _run(_gate_argv(tmp_path, inputs, th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert "windows 重複提供" in out, out
+
+
+@pytest.mark.parametrize("extra", ["both_platforms_present", "two_empty_directories"])
+def test_k7_surplus_directories_without_a_manifest_are_not_swallowed(tmp_path, capsys, extra):
+    """沒有 meta.json 的目錄只能對應「允許缺席且實際缺席」的平台；多出來的要列為證據問題。"""
+    linux, windows, th = _linux_and_windows(tmp_path)
+    empties = [tmp_path / "empty-a", tmp_path / "empty-b"]
+    for d in empties:
+        d.mkdir()
+    inputs = [linux, windows, empties[0]] if extra == "both_platforms_present" else [linux, *empties]
+    code, out = _run(_gate_argv(tmp_path, inputs, th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert "沒有 meta.json 的輸入" in out, out
 
 
 def _fake_toolchain(monkeypatch, runner, *, selfcheck_ok: bool, export_text: str) -> list[list[str]]:

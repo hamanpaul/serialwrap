@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .lcovfile import normalize_path, parse_lcov
+from .lcovfile import EXPORT_WARNING_PREFIX, normalize_path, parse_lcov
 from .rustsrc import DEFAULT_CRATES
 
 SELFCHECK_RS = r"""use std::process::Command;
@@ -521,9 +521,9 @@ def cmd_run(args) -> int:  # noqa: C901 - 流程式腳本，逐步印出進度
                             f.write(f"DA:{ln},{c}\n")
                         f.write("end_of_record\n")
             if e.stderr.strip():
-                meta["problems"].append("llvm-cov export 有警告（見 logs/export.log；可能有函式與計數不符）")
+                meta["problems"].append(f"{EXPORT_WARNING_PREFIX}（見 logs/export.log；可能有函式與計數不符）")
     meta["sources"] = _sources(root, crates)
-    warned = any(p.startswith("llvm-cov export 有警告") for p in meta["problems"])
+    warned = any(p.startswith(EXPORT_WARNING_PREFIX) for p in meta["problems"])
     meta["run_ok"] = bool(meta["selfcheck"]["ok"] and merged_ok and not failed and not rep.empty and not warned)
     meta["total_seconds"] = round(time.time() - t_start, 1)
     _write_meta(out, meta)

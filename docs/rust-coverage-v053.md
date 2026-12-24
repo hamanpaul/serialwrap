@@ -70,7 +70,7 @@ python3 -m scripts.rust.coverage_v053 suggest --category closing_brace --reason 
 
 - `coverage-linux`：`gate_prereqs.sh --ci` 之後 `run --platform linux`，上傳 `coverage-data-linux`。
 - `coverage-windows`：`x86_64-pc-windows-msvc`（`x86_64-pc-windows-gnu` 的 1.96.1 沒有 profiler runtime），`run --platform windows`，上傳 `coverage-data-windows`。這個 job 尚未被 CI 實跑驗證；在它第一次成功之前不得列為必要檢查，失敗不擋 PR。
-- `coverage-merge`：`gate --allow-missing windows`。缺 Windows 時印出「Windows 未量」與「總數證據不足」，只以 Linux 基準做暫時門檻。Windows 輸入**自己表明量測沒成功**（沒有 `meta.json` 或 `lcov.info`、`run_ok` 為假、自檢未通過）時同樣降為「未量」並印出原因、不併入任何數字；宣稱成功卻損壞、commit 不同或對不上原始碼的資料仍是證據不足。`judge` 不做這個降級。
+- `coverage-merge`：`gate --allow-missing windows`。缺 Windows 時印出「Windows 未量」與「總數證據不足」，只以 Linux 基準做暫時門檻。Windows 輸入**自己表明量測沒成功**時同樣降為「未量」並印出原因、不併入任何數字；只有兩種算自己表明：輸入目錄存在但沒有 `meta.json`（量測沒有跑完），或欄位完好的 manifest 寫著 `run_ok` 為假。其餘一律是證據不足：宣稱成功卻缺 `lcov.info`、自檢未通過、`failed_binaries` 非空、有空的計數檔或匯出警告；欄位型別損壞或 manifest 非 UTF-8；`--input` 不是目錄；同一平台提供兩份以上（含失敗的那份）；沒有 `meta.json` 的目錄多於允許缺席的平台；commit 不同、lcov 損壞或對不上原始碼。`judge` 不做任何降級。
 - Windows job 第一次成功時，合併判定會因 `thresholds.json` 沒有 `union` 基準而退出 3：要在同一個 PR 依 CI 的量測資料登記 `union`，並移除 `--allow-missing windows`。
 
 ## 已知限制
