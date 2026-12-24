@@ -438,6 +438,9 @@ pub struct ActorDispatchGate {
     prompt_regex: Mutex<Option<Arc<PyRegex>>>,
     #[cfg(feature = "test-fakes")]
     hook: Mutex<Option<ActorDispatchGateHook>>,
+    /// 測試決定性（二）：每次 `changed` 通知前遞增（RX 快照等待者停放的喚醒條件之一）。
+    #[cfg(feature = "test-fakes")]
+    settle_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ActorDispatchGate {
@@ -448,7 +451,16 @@ impl ActorDispatchGate {
             prompt_regex: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            settle_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
+    }
+
+    /// 喚醒 gate 等待者；test-fakes 下先推進靜止判定世代。
+    fn notify_changed(&self) {
+        #[cfg(feature = "test-fakes")]
+        self.settle_gen.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_all();
     }
 
     #[cfg(test)]
@@ -617,7 +629,7 @@ impl Drop for HumanEnqueueGuard {
         let mut state = self.gate.state.lock().unwrap_or_else(|error| error.into_inner());
         state.human_enqueue_active = false;
         drop(state);
-        self.gate.changed.notify_all();
+        self.gate.notify_changed();
     }
 }
 
@@ -636,7 +648,7 @@ impl Drop for ActorDispatchGuard {
             self.gate.event(ActorDispatchGateEvent::ActorExited);
         }
         drop(state);
-        self.gate.changed.notify_all();
+        self.gate.notify_changed();
     }
 }
 
@@ -949,6 +961,12 @@ pub(crate) struct PassiveTxStart {
 /// RX 視窗（絕對偏移；跨 epoch 的 watermark 以 `(epoch, rx_seq)` 表示）。
 pub struct RxShared {
     inner: Mutex<RxWindow>,
+    /// 測試決定性（二）：每次喚醒 RX 等待者前遞增（快照等待者停放的喚醒條件）。
+    #[cfg(feature = "test-fakes")]
+    settle_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// 測試決定性（二）：觀察者「戳」到期等待者時用的自身弱參照。
+    #[cfg(feature = "test-fakes")]
+    settle_self: std::sync::OnceLock<Weak<RxShared>>,
     /// 測試台每個 RX 實例的 line 靜置覆寫；None 保留產品值，尚待 h4c 接線。
     #[cfg(feature = "test-fakes")]
     line_quiet_override_ns: Mutex<Option<u64>>,
@@ -1361,6 +1379,10 @@ impl RxShared {
                 ..RxWindow::default()
             }),
             #[cfg(feature = "test-fakes")]
+            settle_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(feature = "test-fakes")]
+            settle_self: std::sync::OnceLock::new(),
+            #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             line_quiet_hook: Mutex::new(None),
@@ -1473,7 +1495,82 @@ impl RxShared {
                 state.active_rx = Some(Arc::downgrade(&rx));
             }
         }
+        #[cfg(feature = "test-fakes")]
+        let _ = rx.settle_self.set(Arc::downgrade(&rx));
         rx
+    }
+
+    /// 測試決定性（二）：RX 等待者在阻塞前停放（只在 test-fakes；目前執行緒沒有綁定單位時是空操作）。
+    ///
+    /// 必須在持有 gate 狀態與視窗鎖、完成條件檢查之後呼叫：之後的任何狀態變更都會推進世代（[`RxShared::wake_all`]、
+    /// gate 的 `notify_changed`）；假時鐘只要比判定時刻 `now` 前進即視為待喚醒（觀察者會戳醒它重新判定），
+    /// 不必逐一理解各種期限的計算。
+    #[cfg(feature = "test-fakes")]
+    fn settle_park(&self, what: &'static str, now: Mono) -> sw_pal::fakes::settle::ParkGuard {
+        self.settle_park_seen(what, now, self.settle_seen())
+    }
+
+    /// 測試決定性（二）：判定時刻的（RX 世代, gate 世代）；須在持有 gate 狀態與視窗鎖時讀取。
+    #[cfg(feature = "test-fakes")]
+    fn settle_seen(&self) -> (u64, u64) {
+        (
+            self.settle_gen.load(Ordering::SeqCst),
+            self.actor_dispatch_gate.settle_gen.load(Ordering::SeqCst),
+        )
+    }
+
+    /// [`RxShared::settle_park`] 的變體：以先前（判定時刻）讀到的世代停放；判定之後、停放之前曾放掉鎖時使用，
+    /// 期間的任何變更都會讓停放立即視為待喚醒。
+    #[cfg(feature = "test-fakes")]
+    fn settle_park_seen(
+        &self,
+        what: &'static str,
+        now: Mono,
+        (rx_seen, gate_seen): (u64, u64),
+    ) -> sw_pal::fakes::settle::ParkGuard {
+        use sw_pal::fakes::settle::{park, ParkSpec};
+        let weak = self.settle_self.get().cloned();
+        park(
+            ParkSpec::new(what)
+                .wake_at(now.saturating_add(1))
+                .gen(&self.settle_gen, rx_seen)
+                .gen(&self.actor_dispatch_gate.settle_gen, gate_seen)
+                .poke(move || {
+                    // 戳記可能由自推假時鐘的產品執行緒呼叫：只嘗試取鎖，取不到也照常通知；
+                    // 漏掉的通知由觀察者下一次掃描再戳。
+                    if let Some(rx) = weak.as_ref().and_then(Weak::upgrade) {
+                        let _window = rx.inner.try_lock();
+                        rx.changed.notify_all();
+                    }
+                }),
+        )
+    }
+
+    /// 測試決定性（二）：reader 進入讀取等待前的附加喚醒條件。
+    ///
+    /// reader 在讀取逾時後才處理兩種由「讀取以外」觸發的工作：human 密碼窗口到期（假時鐘期限）與延後交付的
+    /// secret echo RX（TX 開始或窗口解除後交付）。兩者存在時，假時鐘到期或 RX 世代前進即視為待喚醒，
+    /// 觀察者等 reader 下一次讀取逾時處理完才算靜止。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn reader_settle_hint_for_test(
+        &self,
+        deferred_rx: bool,
+    ) -> Option<sw_pal::fakes::settle::HintGuard> {
+        use sw_pal::fakes::settle::{hint, ParkSpec};
+        let seen = self.settle_gen.load(Ordering::SeqCst);
+        let deadline = self
+            .secret_echo
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .human_window_deadline;
+        if deadline.is_none() && !deferred_rx {
+            return None;
+        }
+        let mut spec = ParkSpec::new("reader 附加條件").gen(&self.settle_gen, seen);
+        if let Some(deadline) = deadline {
+            spec = spec.wake_at(deadline);
+        }
+        Some(hint(spec))
     }
 
     #[doc(hidden)]
@@ -1729,7 +1826,7 @@ impl RxShared {
         window.revision = window.revision.saturating_add(1);
         drop(window);
         drop(state);
-        self.actor_dispatch_gate.changed.notify_all();
+        self.actor_dispatch_gate.notify_changed();
     }
 
     /// 將 session gate 的 active window 線性化到已接管的 bridge epoch。
@@ -3858,6 +3955,8 @@ impl RxShared {
 
     /// 喚醒所有 `wait_for_regex_cancellable` 等待者（容量 1、滿則略過；已斷線者移除）。
     fn wake_all(&self) {
+        #[cfg(feature = "test-fakes")]
+        self.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_all();
         let mut wakers = self
             .wakers
@@ -3994,7 +4093,7 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         state.prompt_revision = state.prompt_revision.saturating_add(1);
         drop(state);
-        self.actor_dispatch_gate.changed.notify_all();
+        self.actor_dispatch_gate.notify_changed();
         self.wake_all();
     }
 
@@ -5175,6 +5274,8 @@ impl RxShared {
                     let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX));
                     let wait_for = Duration::from_nanos(wake_at.saturating_sub(now))
                         .min(RX_WAIT_CLOCK_SLICE);
+                    #[cfg(feature = "test-fakes")]
+                    let _settle = self.settle_park("RxShared 靜置等待", now);
                     drop(human);
                     let (next, _) = self.changed.wait_timeout(window, wait_for)
                         .unwrap_or_else(|error| error.into_inner());
@@ -5183,8 +5284,11 @@ impl RxShared {
                 }
             }
             if window.tx_submit_pending {
-                let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
+                let checked_at = clock.mono_ns();
+                let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
                 let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+                #[cfg(feature = "test-fakes")]
+                let _settle = self.settle_park("RxShared 等 TX 提交結束", checked_at);
                 drop(human);
                 let (next, _) = self
                     .changed
@@ -5284,8 +5388,11 @@ impl RxShared {
                         continue;
                     }
                 }
-                let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
+                let checked_at = clock.mono_ns();
+                let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
                 let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+                #[cfg(feature = "test-fakes")]
+                let _settle = self.settle_park("RxShared 等 RX 發布", checked_at);
                 drop(human);
                 let (next, _) = self
                     .changed
@@ -5387,15 +5494,31 @@ impl RxShared {
                 self.emit_line_quiet_event_for_test(LineQuietEvent::NoCandidate { at_ns });
                 continue;
             }
-            let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
+            let checked_at = clock.mono_ns();
+            let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
             let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+            // 測試決定性（二）：在仍持有 gate 狀態與視窗鎖時讀取判定時刻的世代並停放。本輪若要先呼叫測試 hook
+            // （會放掉鎖），hook 返回、重新取鎖之後才以同一組世代停放：hook 期間的任何變更都已推進世代，停放即視為
+            // 待喚醒（不會把「判定之後才到的 RX」誤判為靜止）。
+            #[cfg(feature = "test-fakes")]
+            let settle_seen = self.settle_seen();
+            #[cfg(feature = "test-fakes")]
+            let mut _settle = accepted_hook
+                .is_none()
+                .then(|| self.settle_park_seen("RxShared 快照等待", checked_at, settle_seen));
             drop(human);
             #[cfg(feature = "test-fakes")]
             let window = match accepted_hook {
                 Some(hook) => {
                     drop(window);
                     hook(&snapshot);
-                    self.inner.lock().unwrap_or_else(|error| error.into_inner())
+                    let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+                    _settle = Some(self.settle_park_seen(
+                        "RxShared 快照等待（hook 之後）",
+                        checked_at,
+                        settle_seen,
+                    ));
+                    window
                 }
                 None => window,
             };
@@ -5564,8 +5687,11 @@ impl RxShared {
             if window.revision != revision {
                 continue;
             }
-            let remaining = Duration::from_nanos(deadline.saturating_sub(clock.mono_ns()));
+            let checked_at = clock.mono_ns();
+            let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
             let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+            #[cfg(feature = "test-fakes")]
+            let _settle = self.settle_park("RxShared 文字等待", checked_at);
             let (next, _) = self
                 .changed
                 .wait_timeout(window, wait_for)
@@ -5853,7 +5979,7 @@ impl Drop for HumanSubmitRescueGuard {
         let mut state = self.gate.state.lock().unwrap_or_else(|error| error.into_inner());
         state.rescue_pending = state.rescue_pending.saturating_sub(1);
         drop(state);
-        self.gate.changed.notify_all();
+        self.gate.notify_changed();
     }
 }
 
@@ -7240,9 +7366,17 @@ fn spawn_reader_inner(
     observers: Vec<Arc<dyn RxObserver>>,
 ) -> std::thread::JoinHandle<ReaderExit> {
     ctx.rx.set_reader_tick_sender(ctx.control.clone());
+    // 測試決定性（二）：reader 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。
+    #[cfg(feature = "test-fakes")]
+    let settle_unit = ctx
+        .clock
+        .settle_tracker()
+        .map(|tracker| tracker.unit(format!("reader {}#{}", ctx.com, ctx.epoch)));
     std::thread::Builder::new()
         .name(format!("serialwrap-rx-{}-{}", ctx.com, ctx.epoch))
         .spawn(move || {
+            #[cfg(feature = "test-fakes")]
+            let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
             let mut sentinel = std::mem::take(&mut ctx.sentinel);
             let mut buf = [0u8; 8192];
             let mut error = None;
@@ -7277,7 +7411,14 @@ fn spawn_reader_inner(
                 }
                 let human_window_generation = ctx.rx.human_window_generation();
                 let read_in_flight = ctx.rx.begin_reader_read();
-                match reader.read(&mut buf, Some(IO_POLL)) {
+                #[cfg(feature = "test-fakes")]
+                let settle_hint = ctx
+                    .rx
+                    .reader_settle_hint_for_test(!publisher.deferred_rx.is_empty());
+                let read = reader.read(&mut buf, Some(IO_POLL));
+                #[cfg(feature = "test-fakes")]
+                drop(settle_hint);
+                match read {
                     Ok(ReadOutcome::Data(0)) => {
                         drop(read_in_flight);
                         if publisher.flush_secret_echo() {
@@ -7296,6 +7437,9 @@ fn spawn_reader_inner(
                     }
                     Ok(ReadOutcome::Data(count)) => {
                         let raw = &buf[..count.min(buf.len())];
+                        // 測試決定性（二）步驟 1：延遲注入點（test-fakes）。
+                        #[cfg(feature = "test-fakes")]
+                        sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Reader);
                         let should_stop = publisher.publish_raw_rx(raw);
                         drop(read_in_flight);
                         if should_stop {
@@ -7433,6 +7577,9 @@ fn drain_reader_requests(
                 }
                 Ok(ReadOutcome::Data(count)) => {
                     let raw = &buf[..count.min(buf.len())];
+                    // 測試決定性（二）步驟 1：延遲注入點（test-fakes）。
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Reader);
                     let should_stop = publisher.publish_raw_rx(raw);
                     drop(read_in_flight);
                     if should_stop {
@@ -7741,6 +7888,16 @@ impl ReaderPublisher<'_> {
                 }
                 return false;
             }
+            // 測試決定性（二）：data lane 已滿時 reader 在等消費端（actor 或測試台）騰出空位，停放；送出後 lane 內的
+            // 項目本身使消費端待處理，沒有空窗。
+            #[cfg(feature = "test-fakes")]
+            let _settle = self.ctx.data.is_full().then(|| {
+                let data = self.ctx.data.clone();
+                sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("reader 等 data lane 空位")
+                        .pending(move || !data.is_full()),
+                )
+            });
             match self.ctx.data.send_timeout(event, DATA_SEND_POLL) {
                 Ok(()) => {
                     self.queued_rx_seq = rx_seq;
@@ -7877,6 +8034,9 @@ pub struct IoWorker {
     sentinel_keepalive: Option<sw_pal::traits::KeepAlive>,
     /// P8 Task 9：序列線控制（`split` 前自 `SerialHandle::line_control()` 取得；`/dev/ttyMCU` 的 baud 鏡射）。
     line_control: Arc<dyn sw_pal::traits::SerialLineControl>,
+    /// 測試決定性（二）：drain finisher thread 登記為靜止判定單位用。
+    #[cfg(feature = "test-fakes")]
+    settle: Option<Arc<sw_pal::fakes::settle::SettleTracker>>,
 }
 
 /// IoWorker 對外快照（P5-T12 parity-amendments #41）。
@@ -7926,6 +8086,8 @@ impl IoWorker {
         );
         let wal = args.wal.clone();
         let epoch = args.epoch;
+        #[cfg(feature = "test-fakes")]
+        let settle = args.clock.settle_tracker();
         let (tx, tx_stop, writer) = spawn_tx_writer_observed(
             args.com,
             writer,
@@ -7949,6 +8111,8 @@ impl IoWorker {
             epoch,
             sentinel_keepalive: args.sentinel_keepalive,
             line_control,
+            #[cfg(feature = "test-fakes")]
+            settle,
         }
     }
 
@@ -8036,6 +8200,8 @@ impl IoWorker {
             epoch,
             sentinel_keepalive: None,
             line_control: Arc::new(sw_pal::traits::UnsupportedLineControl),
+            #[cfg(feature = "test-fakes")]
+            settle: None,
         }
     }
 
@@ -8078,10 +8244,19 @@ impl IoWorker {
             epoch,
             sentinel_keepalive,
             line_control: _,
+            #[cfg(feature = "test-fakes")]
+            settle,
         } = self;
+        // 測試決定性（二）：drain finisher 是靜止判定的單位（join 與 close 期間算忙），送出 `WorkerStopped` 後結束。
+        #[cfg(feature = "test-fakes")]
+        let settle_unit = settle
+            .as_ref()
+            .map(|tracker| tracker.unit(format!("drain {}#{epoch}", stop_id.0)));
         std::thread::Builder::new()
             .name(format!("serialwrap-drain-{}", stop_id.0))
             .spawn(move || {
+                #[cfg(feature = "test-fakes")]
+                let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
                 let writer_result = writer.join();
                 let reader_result = reader.join();
                 let (ledger, reader_exit, reader_rx_seq, close_receipt) =
@@ -8691,6 +8866,13 @@ fn wait_for_rx_dispatch_with_timeout(
             format!("RX drain barrier 未能送入 actor：{error:?}"),
         ));
     }
+    // 測試決定性（二）：以停放狀態等屏障確認就緒（不取出），就緒後回到忙再取出。
+    #[cfg(feature = "test-fakes")]
+    let _ = sw_pal::fakes::settle::wait_ready_parked(
+        "drain 等 RX dispatch 屏障",
+        &ack,
+        deadline.saturating_duration_since(Instant::now()),
+    );
     match ack.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(()) => Ok(()),
         Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {

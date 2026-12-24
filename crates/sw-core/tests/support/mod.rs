@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+
 use crossbeam_channel::{bounded, Receiver, Sender};
 use indexmap::IndexMap;
 use sw_core::actor::{spawn_actor, ActorHandle, EffectExecutor};
@@ -48,6 +50,7 @@ use sw_core::Mono;
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::env::FakeEnv;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
+use sw_pal::fakes::settle::{self, ParkSpec};
 use sw_pal::fakes::wal_fs::{FakeWalFs, WalWritePause};
 use sw_pal::traits::{
     Clock, DevicePath, FlowControl, OpenError, PalError, Parity, ReadError, SerialBackend,
@@ -70,6 +73,8 @@ pub fn pause_on_snapshot_match(
             matched_tx
                 .send(snapshot.text.clone())
                 .expect("測試仍等待完成 snapshot");
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_until_ready("mod 測試鉤子停住", &resume_rx);
             resume_rx.recv().expect("測試釋放完成 snapshot");
         }
     })));
@@ -92,6 +97,8 @@ impl SnapshotEvaluationWatch {
                     .matched_tx
                     .send(snapshot.text.clone())
                     .expect("測試仍等待已評估的 snapshot");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("mod 測試鉤子停住", &watch.resume_rx);
                 watch
                     .resume_rx
                     .recv()
@@ -121,6 +128,8 @@ impl SnapshotAcceptedWatch {
                     .matched_tx
                     .send(snapshot.text.clone())
                     .expect("測試仍等待已接受的 snapshot");
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_until_ready("mod 測試鉤子停住", &watch.resume_rx);
                 watch
                     .resume_rx
                     .recv()
@@ -797,12 +806,16 @@ impl CoreHarness {
     }
 
     /// 推進 FakeClock（以不超過 1 s 的步長），每步投遞到期 timer 與一次 `Tick`。
+    ///
+    /// 測試決定性（二）T1：每一步推進之前等到靜止（harness 開出的 reader／TX 等執行緒都停在等待點；core 本身在
+    /// 測試執行緒上同步執行）。
     pub fn advance(&mut self, d: Duration) -> Vec<Effect> {
         let mut out = Vec::new();
         let mut left = d;
         while left > Duration::ZERO {
             let step = left.min(Duration::from_secs(1));
             left -= step;
+            self.clock.settle("CoreHarness::advance 推進前");
             self.clock.advance(step);
             let now = self.clock.mono_ns();
             let mut due = Vec::new();
@@ -1392,16 +1405,22 @@ impl EffectExecutor for RigExec {
             | Effect::ClaimOffered { .. }
             | Effect::ClaimByIdForRelease { .. } => {}
             Effect::Schedule { at, ev } => {
-                // 以 FakeClock 輪詢到期後投遞（測試替身；期限一律依 monotonic）。
+                // 以 FakeClock 到期後投遞（測試替身；期限一律依 monotonic）。測試決定性（二）：投遞 thread 是靜止判定
+                // 的單位，停放期限＝`at`；假時鐘推過 `at` 之後到送出 Timer 之前算忙。等待改為訂閱時鐘推進
+                //（`FakeClock::advance` 通知），不再以固定 1 ms 輪詢；收尾旗標以 50 ms 切片檢查（安全網）。
                 let clock = self.clock.clone();
                 let tx = tx.clone();
                 let closed = Arc::clone(&self.closed);
+                let advanced = clock.subscribe();
+                let unit = clock.settle_tracker().unit("rig Schedule");
                 std::thread::spawn(move || {
+                    let _bound = unit.bind();
                     while clock.mono_ns() < at {
                         if closed.load(Ordering::Acquire) {
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(1));
+                        let _park = settle::park(ParkSpec::new("rig Schedule 等期限").wake_at(at));
+                        let _ = advanced.recv_timeout(Duration::from_millis(50));
                     }
                     let _ = tx.send(ControlEvent::Timer(ev));
                 });
@@ -1420,6 +1439,8 @@ impl EffectExecutor for RigExec {
                     .take();
                 if let Some(pause) = pause.as_ref() {
                     let _ = pause.before_entered.send(());
+                    // T3：測試刻意停住 actor；放行之前不計入靜止。
+                    settle::stall_until_ready("rig BeginDrain 暫停（前）", &pause.resume_before);
                     let _ = pause.resume_before.recv();
                 }
                 if let Some(worker) = self.workers.remove(&epoch) {
@@ -1427,6 +1448,7 @@ impl EffectExecutor for RigExec {
                 }
                 if let Some(pause) = pause {
                     let _ = pause.after_entered.send(());
+                    settle::stall_until_ready("rig BeginDrain 暫停（後）", &pause.resume_after);
                     let _ = pause.resume_after.recv();
                 }
             }
@@ -1452,7 +1474,10 @@ impl EffectExecutor for RigExec {
                 let profile = self.profile.clone();
                 let env = self.env.clone();
                 let control = tx.clone();
+                // 測試決定性（二）：login 替身 thread 是靜止判定的單位；送出 LoginFinished 之後才結束。
+                let unit = clock.settle_tracker().unit("rig StartLogin");
                 std::thread::spawn(move || {
+                    let _bound = unit.bind();
                     let send = sw_core::login_fsm::login_tx_sender(
                         handle,
                         epoch,
@@ -1652,6 +1677,8 @@ pub struct ActorRig {
     hub_fake: Option<sw_pal::fakes::console::FakeConsoleFactory>,
     pending_pty: Arc<Mutex<HashMap<u64, sw_pal::PtyPair>>>,
     next_token: std::sync::atomic::AtomicU64,
+    /// 測試決定性（二）T2：本測試台已完成的同步請求數（[`RigDeadline`] 的進展鍵扣除測試台自己的輪詢）。
+    own_requests: std::sync::atomic::AtomicU64,
     /// h4t：收尾旗標（與 `RigExec::closed` 共用）。
     closed: Arc<AtomicBool>,
     /// h4t：ConsoleHub 控制代碼（與 executor 共用）；hub thread 只有 `shutdown()` 會結束，drop 不會。
@@ -1737,6 +1764,49 @@ pub fn teardown_hub(hub: &sw_core::human_console::hub::HubHandle) {
 }
 
 const RIG_WAIT: Duration = Duration::from_secs(5);
+/// [`RigDeadline`] 讀取進展鍵、以及同步請求等待回覆的切片長度。
+const RIG_PROGRESS_POLL: Duration = Duration::from_millis(20);
+
+/// 測試決定性（二）T2：ActorRig 同步等待（請求回覆、`wait_*`）的實時安全網。
+///
+/// 自最後一次觀察到進展起算 [`RIG_WAIT`]，總計以 [`SETTLE_HARD_LIMIT`] 為限：注入延遲（T4）下 actor 逐筆消化積壓時
+/// 不會被誤判為卡住；真的卡住（[`RIG_WAIT`] 內完全沒有進展）仍在原上限失敗。進展見 [`ActorRig::progress_key`]。
+struct RigDeadline {
+    hard: Instant,
+    deadline: Instant,
+    checked: Option<Instant>,
+    last: Option<Vec<u64>>,
+}
+
+impl RigDeadline {
+    fn new() -> RigDeadline {
+        let now = Instant::now();
+        RigDeadline {
+            hard: now + SETTLE_HARD_LIMIT.max(RIG_WAIT),
+            deadline: now + RIG_WAIT,
+            checked: None,
+            last: None,
+        }
+    }
+
+    /// 進展停滯超過 [`RIG_WAIT`]（或總計超過硬上限）時回 `true`。進展鍵每 [`RIG_PROGRESS_POLL`] 最多讀一次；
+    /// 判定逾時之前一律重讀一次，最後一個切片內的進展不會漏看。
+    fn expired(&mut self, h: &ActorRig) -> bool {
+        let now = Instant::now();
+        let stale = self
+            .checked
+            .is_none_or(|at| now.duration_since(at) >= RIG_PROGRESS_POLL);
+        if stale || now >= self.deadline {
+            self.checked = Some(now);
+            let key = h.progress_key();
+            if self.last.as_ref() != Some(&key) {
+                self.last = Some(key);
+                self.deadline = (now + RIG_WAIT).min(self.hard);
+            }
+        }
+        now >= self.deadline
+    }
+}
 
 /// `Debug` 輸出的前 `limit` 個位元組（不切斷 UTF-8 字元）；超過上限即中止格式化，大型請求也只付出固定成本。
 fn debug_prefix(value: &impl std::fmt::Debug, limit: usize) -> String {
@@ -1914,6 +1984,8 @@ impl ActorRig {
         rotate_bytes: u64,
         clock: Arc<FakeClock>,
     ) -> ActorRig {
+        // T1：測試執行緒每次推進假時鐘之前都先等到靜止；刻意不等者用 `advance_now` 並註明窗口由什麼保證。
+        clock.settle_on_advance();
         let profile = profile_of(profile_yaml);
         let fence = Fence::new();
         let reg = CommandRegistry::new();
@@ -2040,6 +2112,7 @@ impl ActorRig {
             hub_fake,
             pending_pty,
             next_token: std::sync::atomic::AtomicU64::new(0),
+            own_requests: std::sync::atomic::AtomicU64::new(0),
             closed,
             hub: rig_hub,
         }
@@ -2099,21 +2172,34 @@ impl ActorRig {
     }
 
     /// 推進 FakeClock（每 1 s 步長投遞一次 `ControlEvent::Tick`），最後以同步 RPC 收斂。
+    ///
+    /// 測試決定性（二）T1：每一步推進之前、全部推進之後都等到靜止（actor、reader、TX、op lane 等都停在等待點），
+    /// 假時間不會跑在處理之前。
     pub fn advance(&self, d: Duration) {
         let mut left = d;
         while left > Duration::ZERO {
             let step = left.min(Duration::from_secs(1));
             left -= step;
+            self.clock.settle("ActorRig::advance 推進前");
             self.clock.advance(step);
             let _ = self.actor.control.send(ControlEvent::Tick);
         }
+        self.clock.settle("ActorRig::advance 推進後");
         let _ = self.get_state();
     }
 
     /// 注入 RX 並等待讀取執行緒消化（reader 非同步；時間戳以注入當下的 FakeClock 為準）。
+    ///
+    /// 測試決定性（二）T1／T5：注入前等到靜止；注入後以靜止判定（reader 已讀完並交付、actor 已處理）取代固定 30 ms。
     pub fn inject_rx(&self, bytes: &[u8]) {
+        self.clock.settle("ActorRig::inject_rx 注入前");
         self.dev.push_rx(bytes);
-        std::thread::sleep(Duration::from_millis(30));
+        self.clock.settle("ActorRig::inject_rx 注入後");
+    }
+
+    /// 等到靜止（T1）：測試自行推進假時鐘或注入 RX 之前呼叫。
+    pub fn settle(&self, what: &str) {
+        self.clock.settle(what);
     }
 
     /// 注入 RX 並以 reader 累計位元組數與 evaluator snapshot 檢查進度作為 processed barrier。
@@ -2123,21 +2209,29 @@ impl ActorRig {
         self.inject_rx_reader_processed(bytes);
         let expected_end =
             base.saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
-        let checked = self.rx.wait_for_snapshot_wait_progress_for_test(checks, expected_end, RIG_WAIT);
+        let checked = self.wait_slices(|slice| {
+            self.rx.wait_for_snapshot_wait_progress_for_test(checks, expected_end, slice)
+        });
         assert!(checked, "evaluator 未檢查注入後的 RX snapshot：expected_end={expected_end}, progress={:?}, rx_end={}", self.rx.snapshot_wait_progress_for_test(), self.rx.snapshot_len());
     }
 
     /// 注入 RX 並等待 reader 已追加完整資料；用於 evaluator 暫停期間安排晚到 RX。
+    ///
+    /// 測試決定性（二）T1：注入前等到靜止（刻意停住的執行緒不計入，T3）；注入後等 reader 的明確事件。
     pub fn inject_rx_reader_processed(&self, bytes: &[u8]) {
+        self.clock.settle("ActorRig::inject_rx_reader_processed 注入前");
         let expected = self.rx.total_bytes().saturating_add(bytes.len() as u64);
         let expected_window_end = self
             .rx
             .snapshot_len()
             .saturating_add(String::from_utf8_lossy(bytes).chars().count() as u64);
         self.dev.push_rx(bytes);
-        assert!(
+        let published = self.wait_slices(|slice| {
             self.rx
-                .wait_for_reader_snapshot_for_test(expected, expected_window_end, RIG_WAIT),
+                .wait_for_reader_snapshot_for_test(expected, expected_window_end, slice)
+        });
+        assert!(
+            published,
             "RX reader 未完成原始 byte 計數與視窗追加：total={expected}, end={expected_window_end}"
         );
     }
@@ -2259,14 +2353,40 @@ impl ActorRig {
 
     /// Task 14：以 RPC 等待條件成立（每輪送一次 GetState，讓 actor 處理積壓事件）。
     pub fn wait_for(&self, what: &str, mut cond: impl FnMut(&ActorRig) -> bool) {
-        let deadline = Instant::now() + RIG_WAIT;
+        let mut deadline = RigDeadline::new();
         loop {
             let _ = self.get_state();
             if cond(self) {
                 return;
             }
-            assert!(Instant::now() < deadline, "等待逾時：{what}");
+            assert!(!deadline.expired(self), "等待逾時：{what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 反覆以短切片呼叫 `wait`（回傳是否已成立）；實時安全網同 `wait_*`，自最後一次進展起算（T2）。大段 RX 分多批交付，
+    /// 注入延遲下整段需要的時間會超過 [`RIG_WAIT`]，但每一批都是進展。
+    fn wait_slices(&self, mut wait: impl FnMut(Duration) -> bool) -> bool {
+        let mut deadline = RigDeadline::new();
+        while !wait(RIG_PROGRESS_POLL) {
+            if deadline.expired(self) {
+                return wait(Duration::ZERO);
+            }
+        }
+        true
+    }
+
+    /// 等產品端送來的明確事件；實時安全網同 `wait_*`，自最後一次進展起算（T2）。
+    pub fn recv_progress<T>(
+        &self,
+        rx: &crossbeam_channel::Receiver<T>,
+    ) -> Result<T, crossbeam_channel::RecvTimeoutError> {
+        let mut deadline = RigDeadline::new();
+        loop {
+            match rx.recv_timeout(RIG_PROGRESS_POLL) {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) if !deadline.expired(self) => {}
+                result => return result,
+            }
         }
     }
 
@@ -2380,14 +2500,14 @@ impl ActorRig {
 
     /// 等命令進入 `running`。
     pub fn wait_running(&self, cmd_id: &str) {
-        let deadline = Instant::now() + RIG_WAIT;
+        let mut deadline = RigDeadline::new();
         loop {
             let cur = self.command_get(cmd_id);
             if cur.get("status").and_then(|v| v.as_str()) == Some("running") {
                 return;
             }
             assert!(
-                Instant::now() < deadline,
+                !deadline.expired(self),
                 "等待 {cmd_id} running 逾時：{cur:?}"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -2396,7 +2516,7 @@ impl ActorRig {
 
     /// 等命令完成（紀錄出現 `done_at`），回傳 `command` dict。
     pub fn wait_done(&self, cmd_id: &str) -> PyDict {
-        let deadline = Instant::now() + RIG_WAIT;
+        let mut deadline = RigDeadline::new();
         loop {
             let cur = self.command_get(cmd_id);
             if cur
@@ -2405,22 +2525,99 @@ impl ActorRig {
             {
                 return cur;
             }
-            assert!(Instant::now() < deadline, "等待 {cmd_id} 完成逾時：{cur:?}");
+            assert!(!deadline.expired(self), "等待 {cmd_id} 完成逾時：{cur:?}");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
 
     /// 同步 RPC（逾時或 actor 停止即 panic）。
+    ///
+    /// 測試決定性（二）T2：lane 選擇與錯誤訊息同 `ActorHandle::request`；實時安全網改為 [`RigDeadline`]（自最後一次
+    /// 進展起算 [`RIG_WAIT`]），注入延遲（T4）下排在積壓事件之後的請求不會被誤判為逾時。
     pub fn request(&self, req: SessionRequest) -> PyDict {
         let label = debug_prefix(&req, 240);
-        match self.actor.request(req, RIG_WAIT) {
+        match self.request_until_stalled(req) {
             Ok(d) => d,
-            Err(e) => panic!(
+            Err(message) => panic!(
                 "session RPC 失敗：{}；{}",
-                e.message,
+                message,
                 self.progress_diag(&label)
             ),
         }
+    }
+
+    fn request_until_stalled(&self, req: SessionRequest) -> Result<PyDict, String> {
+        use crossbeam_channel::{RecvTimeoutError, SendTimeoutError};
+        let (reply, rx) = bounded(1);
+        let sender = if matches!(
+            &req,
+            SessionRequest::Release { .. } | SessionRequest::ReleaseWithAck { .. }
+        ) {
+            &self.actor.safety
+        } else {
+            &self.actor.control
+        };
+        let mut deadline = RigDeadline::new();
+        let mut event = ControlEvent::Request { req, reply };
+        loop {
+            match sender.send_timeout(event, RIG_PROGRESS_POLL) {
+                Ok(()) => break,
+                Err(SendTimeoutError::Timeout(back)) => {
+                    if deadline.expired(self) {
+                        return Err("internal timeout".to_string());
+                    }
+                    event = back;
+                }
+                Err(SendTimeoutError::Disconnected(_)) => {
+                    return Err("session actor stopped".to_string());
+                }
+            }
+        }
+        loop {
+            match rx.recv_timeout(RIG_PROGRESS_POLL) {
+                Ok(result) => {
+                    self.own_requests.fetch_add(1, Ordering::SeqCst);
+                    return result.map_err(|e| e.message);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if deadline.expired(self) {
+                        return Err("internal timeout".to_string());
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    // 同 `ActorHandle::request`：回覆通道斷線而 actor 正在結束時，短暫等它結束再判定。
+                    let until = Instant::now() + Duration::from_millis(500);
+                    while !self.actor.join.is_finished() && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    return Err(if self.actor.join.is_finished() {
+                        "session actor stopped".to_string()
+                    } else {
+                        "internal timeout".to_string()
+                    });
+                }
+            }
+        }
+    }
+
+    /// [`RigDeadline`] 的進展鍵：假時鐘、actor 已分派的事件數（`Request` 扣除本測試台自己完成的同步請求，輪詢本身
+    /// 不算進展）、RX 交付與 op 完成數、假裝置的 TX／RX 位元組數、WAL 序號。任一變動即視為仍有進展。
+    fn progress_key(&self) -> Vec<u64> {
+        let probe = &self.actor.probe;
+        let mut key = vec![
+            self.clock.mono_ns(),
+            probe.data_items(),
+            probe.op_finished_count(),
+            self.dev.tx_len() as u64,
+            self.dev.rx_bytes_read() as u64,
+            self.wal.current_seq(),
+        ];
+        for label in ["Timer", "Tick", "Control", "Release", "WorkerStopped", "Shutdown"] {
+            key.push(probe.entries(label).len() as u64);
+        }
+        let requests = probe.entries("Request").len() as u64;
+        key.push(requests.wrapping_sub(self.own_requests.load(Ordering::SeqCst)));
+        key
     }
 
     /// issue 351 的失敗診斷：同步 RPC 在 `RIG_WAIT` 內沒有回覆時，附上請求、假時鐘與 actor 的處理進度，
@@ -2578,7 +2775,7 @@ impl ActorRig {
 
     /// 等 `session.state` 變為 `s`（逾時 panic，訊息含目前狀態）。
     pub fn wait_state(&self, s: &str) {
-        let deadline = Instant::now() + RIG_WAIT;
+        let mut deadline = RigDeadline::new();
         loop {
             let cur = self
                 .get_state()
@@ -2590,7 +2787,7 @@ impl ActorRig {
                 return;
             }
             assert!(
-                Instant::now() < deadline,
+                !deadline.expired(self),
                 "等待 state={s} 逾時（目前 {cur}）"
             );
             std::thread::sleep(Duration::from_millis(2));
@@ -2657,10 +2854,79 @@ pub fn s_of(d: &PyDict, key: &str) -> Option<String> {
     d.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
-/// 反覆檢查直到條件成立（真實時間；逾時 panic 並附上描述）。
+/// 一次等待中，假時鐘前進多少以內算是進展（產品最長的期限為 30 秒，取其兩倍）。
+const FAKE_PROGRESS_BUDGET_NS: u64 = 60_000_000_000;
+
+/// [`wait_until`] 的進展觀察點（測試決定性（二）T2）：WAL 序號、落盤次數、序列埠替身的開關次數與假時鐘。
+/// 自推時鐘下的登入流程只靠時間一小步一小步前進，注入延遲或主機忙時每一步都要等 actor，固定的實時上限會在流程
+/// 仍在前進時先到；時鐘也可能被自由推進，所以只在 [`FAKE_PROGRESS_BUDGET_NS`] 之內算進展。
+struct ManagerProgress {
+    clock: Arc<FakeClock>,
+    wal: Arc<WalWriter>,
+    fs: Arc<RigFs>,
+    serial: Arc<RigSerial>,
+}
+
+impl ManagerProgress {
+    /// 登記本執行緒建立的 rig；回傳值由 rig 持有。
+    fn track(
+        clock: &Arc<FakeClock>,
+        wal: &Arc<WalWriter>,
+        fs: &Arc<RigFs>,
+        serial: &Arc<RigSerial>,
+    ) -> Arc<ManagerProgress> {
+        let progress = Arc::new(ManagerProgress {
+            clock: clock.clone(),
+            wal: wal.clone(),
+            fs: fs.clone(),
+            serial: serial.clone(),
+        });
+        MANAGER_PROGRESS.with(|rigs| rigs.borrow_mut().push(Arc::downgrade(&progress)));
+        progress
+    }
+
+    fn key(&self) -> [u64; 3] {
+        let writes = self.fs.writes.lock().unwrap_or_else(|e| e.into_inner());
+        [
+            self.wal.current_seq(),
+            writes.values().sum::<usize>() as u64,
+            self.serial.events().len() as u64,
+        ]
+    }
+}
+
+thread_local! {
+    /// 本測試執行緒建立、仍存活的 [`ManagerRig`]（[`wait_until`] 沒有 rig 參數；平行測試互不影響）。
+    static MANAGER_PROGRESS: std::cell::RefCell<Vec<std::sync::Weak<ManagerProgress>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn manager_progress<T>(read: impl Fn(&ManagerProgress) -> T) -> Vec<T> {
+    MANAGER_PROGRESS.with(|rigs| {
+        let mut rigs = rigs.borrow_mut();
+        rigs.retain(|rig| rig.strong_count() > 0);
+        rigs.iter().filter_map(std::sync::Weak::upgrade).map(|rig| read(&rig)).collect()
+    })
+}
+
+/// 反覆檢查直到條件成立（真實時間；逾時 panic 並附上描述）。上限自本執行緒的 [`ManagerRig`] 最後一次進展起算
+/// （見 [`ManagerProgress`]），總計以 [`SETTLE_HARD_LIMIT`] 為限；沒有 rig 或沒有進展時仍在原上限失敗。
 pub fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + RIG_RPC_TIMEOUT;
+    let started = Instant::now();
+    let mut deadline = started + RIG_RPC_TIMEOUT;
+    let clocks_at_start = manager_progress(|rig| rig.clock.mono_ns());
+    let mut last = (manager_progress(ManagerProgress::key), clocks_at_start.clone());
     while !cond() {
+        let clocks = manager_progress(|rig| rig.clock.mono_ns());
+        let in_budget = clocks
+            .iter()
+            .zip(&clocks_at_start)
+            .all(|(now, start)| now.saturating_sub(*start) <= FAKE_PROGRESS_BUDGET_NS);
+        let seen = (manager_progress(ManagerProgress::key), clocks);
+        if seen.0 != last.0 || (in_budget && seen.1 != last.1) {
+            deadline = (Instant::now() + RIG_RPC_TIMEOUT).min(started + SETTLE_HARD_LIMIT);
+            last = seen;
+        }
         assert!(Instant::now() < deadline, "等待逾時：{what}");
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -2976,6 +3242,8 @@ pub struct RigSerial {
     probe_holders: Arc<Mutex<BTreeMap<String, HolderReport>>>,
     gates: Mutex<BTreeSet<String>>,
     gate_cv: Condvar,
+    /// 測試決定性（二）：`release_open` 每次放行前遞增（被閘門擋住的開埠以 stall 停放，T3）。
+    gate_gen: Arc<std::sync::atomic::AtomicU64>,
     excl_fail: Arc<Mutex<BTreeSet<String>>>,
     held: Arc<Mutex<BTreeSet<String>>>,
     devices: Mutex<BTreeMap<String, FakeDevice>>,
@@ -2991,6 +3259,7 @@ impl RigSerial {
             probe_holders: Arc::new(Mutex::new(BTreeMap::new())),
             gates: Mutex::new(BTreeSet::new()),
             gate_cv: Condvar::new(),
+            gate_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             excl_fail: Arc::new(Mutex::new(BTreeSet::new())),
             held: Arc::new(Mutex::new(BTreeSet::new())),
             devices: Mutex::new(BTreeMap::new()),
@@ -3039,6 +3308,7 @@ impl RigSerial {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(real_path);
+        self.gate_gen.fetch_add(1, Ordering::SeqCst);
         self.gate_cv.notify_all();
     }
 
@@ -3100,6 +3370,13 @@ impl SerialBackend for RigSerial {
         {
             let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
             while gates.contains(&key) {
+                // T3：測試刻意擋住開埠；`release_open` 推進世代之前不計入靜止。
+                let seen = self.gate_gen.load(Ordering::SeqCst);
+                let _park = settle::park(
+                    ParkSpec::new("RigSerial block_open")
+                        .stall()
+                        .gen(&self.gate_gen, seen),
+                );
                 gates = self.gate_cv.wait(gates).unwrap_or_else(|e| e.into_inner());
             }
         }
@@ -3190,7 +3467,7 @@ fn assemble_manager(
         caps: sw_pal::fakes::posix_caps(),
         wal: wal.clone(),
         registry: registry.clone(),
-        state: StateStore::spawn(PathBuf::from(STATE_PATH), fs.clone()),
+        state: StateStore::spawn_settled(PathBuf::from(STATE_PATH), fs.clone(), clock.settle_tracker()),
         loaded,
         load,
         clock: clock.clone(),
@@ -3232,6 +3509,8 @@ pub struct ManagerRig {
     device_dirs: sw_core::device_declaration::DeviceDirs,
     /// `ManagerDeps::defer_override_warnings_to_first_scan`（`restart` 沿用）。
     defer_override_warnings: bool,
+    /// 只供持有：rig 結束後 [`wait_until`] 不再列入它的進展。
+    _progress: Arc<ManagerProgress>,
 }
 
 impl Drop for ManagerRig {
@@ -3431,6 +3710,7 @@ impl ManagerRig {
         let fs = RigFs::new();
         let wfs = FakeWalFs::new();
         let clock = FakeClock::new();
+        clock.settle_on_advance();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let (mgr, wal, reg) = assemble_manager(
             yaml,
@@ -3446,6 +3726,7 @@ impl ManagerRig {
             defer_override_warnings,
         );
         ManagerRig {
+            _progress: ManagerProgress::track(&clock, &wal, &fs, &serial),
             mgr,
             dev,
             clock,
@@ -3642,6 +3923,19 @@ impl ManagerRig {
         });
     }
 
+    /// 等到靜止（T1）：manager、actor、reader、TX、op lane、JobQueue 等受追蹤執行緒都停在等待點；測試自行推進假時鐘
+    /// 或注入 RX 之前呼叫。
+    pub fn settle(&self, what: &str) {
+        self.clock.settle(what);
+    }
+
+    /// 推進假時鐘（測試決定性（二）T1）：推進前、推進後都等到靜止；不送 Tick（`on_tick` 由測試按原寫法自行呼叫）。
+    pub fn advance(&self, d: Duration) {
+        self.clock.settle("ManagerRig::advance 推進前");
+        self.clock.advance(d);
+        self.clock.settle("ManagerRig::advance 推進後");
+    }
+
     /// open／close 時序（`RigSerial::events`）。
     pub fn events(&self) -> Vec<String> {
         self.serial.events()
@@ -3740,6 +4034,7 @@ impl ManagerRig {
             self.defer_override_warnings,
         );
         ManagerRig {
+            _progress: ManagerProgress::track(&self.clock, &wal, &self.fs, &self.serial),
             mgr,
             dev: self.dev.clone(),
             clock: self.clock.clone(),

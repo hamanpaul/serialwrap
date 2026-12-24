@@ -4,7 +4,7 @@
 #![cfg(feature = "test-fakes")]
 mod support;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -213,7 +213,9 @@ fn wp510r_i25_rpc_late_delivery_registration_cannot_revert_current_path() {
         let query_mgr = manager.clone();
         let query_sid = hold_sid.clone();
         let query = std::thread::spawn(move || { let _ = query_mgr.session_queue_lens(&query_sid); });
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &entered)
+            .unwrap();
         let control = manager.actor_control_for_test(&hold_sid).unwrap();
         let mut filled = 0;
         while control.try_send(sw_core::mailbox::ControlEvent::ConsoleCountChanged { count: 0 }).is_ok() { filled += 1; }
@@ -224,7 +226,9 @@ fn wp510r_i25_rpc_late_delivery_registration_cannot_revert_current_path() {
     let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_bind_delivery_pre_register_hook_for_test(Box::new(move || {
         entered_tx.send(()).unwrap();
-        resume_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_rx)
+            .unwrap();
     }));
     let bound_r = r.clone();
     let bound = std::thread::spawn(move || bound_r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_A}"}}"#)));
@@ -486,6 +490,8 @@ fn p290_rpc_timeout_uses_effective_profile_keys_for_uart_and_wal() {
         while !handle.is_finished() {
             assert!(Instant::now() < deadline, "p290 session.recover RPC 未回覆");
             r.clock.advance(Duration::from_millis(20));
+            // 測試決定性（二）T5：推進後等到靜止；10 ms 為步速上限（RPC 由未追蹤的 scope 執行緒送入，進 mailbox 之前靜止判定看不到，保留清單）。
+            r.settle();
             std::thread::sleep(Duration::from_millis(10));
         }
         handle.join().unwrap()
@@ -614,6 +620,8 @@ fn p290_rpc_unpinned_dynamic_command_and_recover_use_template_keys_for_uart_and_
                 "p290 dynamic session.recover RPC 未回覆"
             );
             dynamic.clock.advance(Duration::from_millis(20));
+            // 測試決定性（二）T5：推進後等到靜止；10 ms 為步速上限（RPC 由未追蹤的 scope 執行緒送入，進 mailbox 之前靜止判定看不到，保留清單）。
+            dynamic.settle();
             std::thread::sleep(Duration::from_millis(10));
         }
         handle.join().unwrap()
@@ -670,6 +678,8 @@ fn p290_rpc_pinned_dynamic_recover_uses_pin_keys_for_uart_and_wal() {
                 "p290 pinned dynamic session.recover RPC 未回覆"
             );
             dynamic.clock.advance(Duration::from_millis(20));
+            // 測試決定性（二）T5：推進後等到靜止；10 ms 為步速上限（RPC 由未追蹤的 scope 執行緒送入，進 mailbox 之前靜止判定看不到，保留清單）。
+            dynamic.settle();
             std::thread::sleep(Duration::from_millis(10));
         }
         handle.join().unwrap()
@@ -1530,7 +1540,8 @@ fn wp53_rpc_step_flagged(
     wait_until("UART 送出本命令", || {
         dev.tx_since(tx_mark).starts_with(line.as_bytes())
     });
-    std::thread::sleep(Duration::from_millis(150));
+    // 測試決定性（二）T5：等 OpRunner 停在等待迴圈（靜止）取代固定 150 ms。
+    r.settle();
     let start = r.clock.elapsed();
     loop {
         let waited = (r.clock.elapsed() - start).as_secs_f64();
@@ -1545,7 +1556,8 @@ fn wp53_rpc_step_flagged(
             return (cmd_id, None);
         }
         r.clock.advance(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(80));
+        // 測試決定性（二）T5：以靜止判定取代固定 80 ms。
+        r.settle();
     }
 }
 
@@ -1779,7 +1791,8 @@ fn wp53_passthrough_ready() -> ServiceRig {
     wait_until("passthrough 30 s 無 RX 升 READY", || {
         r.clock.advance(Duration::from_secs(1));
         r.mgr.on_tick();
-        std::thread::sleep(Duration::from_millis(5));
+        // 測試決定性（二）T5：以靜止判定取代固定 5 ms。
+        r.settle();
         r.session("COM0")
             .and_then(|s| s.get("state").and_then(PyValue::as_str).map(str::to_string))
             .as_deref()
@@ -1989,7 +2002,8 @@ fn wp53_rpc_flag_route_wal_and_followup_gate() {
     wait_until("UART 送出本命令", || {
         dev.tx_since(tx_mark).starts_with(line.as_bytes())
     });
-    std::thread::sleep(Duration::from_millis(150));
+    // 測試決定性（二）T5：等 OpRunner 停在等待迴圈（靜止）取代固定 150 ms。
+    r.settle();
     let start = r.clock.elapsed();
     while (r.clock.elapsed() - start).as_secs_f64() < 3.0 {
         let record = sub(
@@ -2003,7 +2017,8 @@ fn wp53_rpc_flag_route_wal_and_followup_gate() {
             j(&record)
         );
         r.clock.advance(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(80));
+        // 測試決定性（二）T5：以靜止判定取代固定 80 ms。
+        r.settle();
     }
     dev.push_rx(b"\r\nroot@t:/# ");
     let measured = wp55_wait_done(&r, &cmd_id);
@@ -3077,7 +3092,8 @@ fn wp61_submit_timeout_with(
             j(&record)
         );
         r.clock.advance(Duration::from_millis(100));
-        std::thread::sleep(Duration::from_millis(80));
+        // 測試決定性（二）T5：以靜止判定取代固定 80 ms。
+        r.settle();
     };
 
     Wp61TimeoutEvidence {
@@ -5346,8 +5362,8 @@ fn issue281_parallel_alias_set_after_first_commit_has_one_conflict() {
     rig.mgr
         .set_alias_post_commit_hook_for_test(Box::new(move || {
             first_committed_tx.send(()).expect("第一個 claim 已提交");
-            resume_first_rx
-                .recv_timeout(Duration::from_secs(5))
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_first_rx)
                 .expect("放行第一個 alias.set");
         }));
     let rig = Arc::new(rig);
@@ -5370,8 +5386,8 @@ fn issue281_parallel_alias_set_after_first_commit_has_one_conflict() {
             second_rechecked_tx
                 .send(())
                 .expect("第二個 alias.set 已在鎖內判定 owner 衝突");
-            resume_second_rx
-                .recv_timeout(Duration::from_secs(5))
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_second_rx)
                 .expect("放行第二個 alias.set");
         }));
     let second_rig = rig.clone();
@@ -5521,6 +5537,9 @@ fn issue281_by_id_assignment_does_not_shadow_com_or_session_id() {
 #[test]
 fn issue281_unassign_re_resolves_live_selector_before_and_after_restart() {
     let rig = ServiceRig::build(i281_dynamic_spec());
+    // 測試決定性（二）：動態偵測在背景完成（非 threaded 時鐘自推等待中），以明確事件（session 已建立）等待，
+    // 不依賴建置收尾的靜止時刻；與同檔其他動態偵測案例相同。
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
     let assigned = rig.call(
         "alias.assign",
         &format!(r#"{{"by_id":"{BY_ID_A}","alias":"bench"}}"#),
@@ -5572,6 +5591,9 @@ fn issue281_unassign_re_resolves_live_selector_before_and_after_restart() {
 #[test]
 fn issue281_unassign_same_as_automatic_does_not_reappear_after_restart() {
     let rig = ServiceRig::build(i281_dynamic_spec());
+    // 測試決定性（二）：動態偵測在背景完成（非 threaded 時鐘自推等待中），以明確事件（session 已建立）等待，
+    // 不依賴建置收尾的靜止時刻；與同檔其他動態偵測案例相同。
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
     let assigned = rig.call(
         "alias.set",
         &format!(
@@ -5869,6 +5891,9 @@ fn issue281_alias_unassign_priority_session_not_found_precedes_invalid_args() {
 #[test]
 fn issue281_rust_alias_list_actual_response_validates_rpc_schema() {
     let rig = ServiceRig::build(i281_dynamic_spec());
+    // 測試決定性（二）：動態偵測在背景完成（非 threaded 時鐘自推等待中），以明確事件（session 已建立）等待，
+    // 不依賴建置收尾的靜止時刻；與同檔其他動態偵測案例相同。
+    wait_until("dynamic COM0 session", || rig.session("COM0").is_some());
     let session_id = s(&rig.session("COM0").expect("COM0 session"), "session_id").to_string();
     let assigned = rig.call(
         "alias.set",
@@ -7339,7 +7364,8 @@ fn command_submit_line_mode_wrapped_echo_end_to_end() {
 fn wp56_advance_secs(r: &ServiceRig, secs: u64) {
     for _ in 0..secs {
         r.clock.advance(Duration::from_secs(1));
-        std::thread::sleep(Duration::from_millis(25));
+        // 測試決定性（二）T5：每一秒的 Tick 處理完（靜止）再推下一秒，取代固定 25 ms。
+        r.settle();
     }
     r.settle();
 }
@@ -7564,7 +7590,8 @@ fn df24_rpc_session_list_completes_during_force_recover() {
             break;
         }
         r.clock.advance(Duration::from_secs(1));
-        std::thread::sleep(Duration::from_millis(25));
+        // 測試決定性（二）T5：recover 已在 actor 內（裝置停住之後才進迴圈）；以靜止判定取代固定 25 ms。
+        r.settle();
     }
     let recovered = result
         .unwrap_or_else(|| {
@@ -8441,6 +8468,9 @@ fn wp58_rpc_device_attach_during_clear_drain_returns_session_recovering() {
     wp58_assert_device_attach_recovering(&r, &attach);
     assert_eq!(String::from_utf8_lossy(&dev.tx_since(tx_mark)), "echo wp58-drain\n", "在途 attach 零額外 TX");
 
+    // T3：被 clear 清掉的命令寫完之後仍留在舊連線的完成等待裡；採用重驗看到作用中的 RX 已換成新連線，會一直重試到
+    // 命令自己的期限才停（既有產品行為），不會停到等待點。它與後面的重掛接無關，宣告不計入。
+    let _old_op = r.clock.settle_tracker().exclude("op ");
     dev.release_block();
     let clear_response = clear.join().expect("clear RPC thread");
     assert_eq!(clear_response.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&clear_response));
@@ -8586,6 +8616,20 @@ struct GpxAttachInflightBlockingBackend {
     gate: Arc<(Mutex<bool>, Condvar)>,
 }
 
+/// 測試決定性（二）T3：以 stall 停放宣告「測試刻意扣住的開埠閘門」；閘門打開（旗標為 true）之後即算忙。
+/// 旗標鎖被他人持有時保守視為忙。
+fn stall_until_gate_open(
+    what: &'static str,
+    gate: &Arc<(Mutex<bool>, Condvar)>,
+) -> sw_pal::fakes::settle::ParkGuard {
+    let watched = Arc::clone(gate);
+    sw_pal::fakes::settle::park(
+        sw_pal::fakes::settle::ParkSpec::new(what)
+            .stall()
+            .pending(move || watched.0.try_lock().map_or(true, |open| *open)),
+    )
+}
+
 impl GpxAttachInflightBlockingBackend {
     fn release(&self) {
         let (released, cv) = &*self.gate;
@@ -8603,6 +8647,8 @@ impl SerialBackend for GpxAttachInflightBlockingBackend {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if dev.0 == REAL_A && call == 1 {
             let _ = self.entered.send(());
+            // 測試決定性（二）T3：刻意扣住開埠工作者，宣告為 stall（放行之前不計入靜止）。
+            let _settle = stall_until_gate_open("dispatch gpx 開埠閘門", &self.gate);
             let (released, cv) = &*self.gate;
             let mut open = released.lock().unwrap_or_else(|e| e.into_inner());
             while !*open {
@@ -8836,6 +8882,8 @@ impl SerialBackend for Wp510BlockingOpenBackend {
     ) -> Result<Box<dyn SerialHandle>, OpenError> {
         if dev.0 == self.path {
             let _ = self.entered.send(());
+            // 測試決定性（二）T3：刻意扣住開埠工作者，宣告為 stall（放行之前不計入靜止）。
+            let _settle = stall_until_gate_open("dispatch wp510 開埠閘門", &self.gate);
             let (released, cv) = &*self.gate;
             let mut open = released.lock().unwrap_or_else(|e| e.into_inner());
             while !*open {
@@ -10277,7 +10325,8 @@ fn wp510_review9_bind_paused_before_device_online(
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let bind_rig = Arc::clone(r);
     let bind = std::thread::spawn(move || {
@@ -10481,7 +10530,8 @@ fn wp510_review9_rpc_release_before_bridge_takes_dynamic_handoff_closes_without_
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10674,7 +10724,8 @@ fn wp510_review10_rpc_release_after_revoked_bridge_open_reported_completes() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10723,7 +10774,8 @@ fn wp510_review11_rpc_release_timeout_keeps_revoke_until_bridge_open_reports() {
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10804,7 +10856,8 @@ fn wp510_review11_rpc_release_timeout_late_close_before_bridge_open_keeps_revoke
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10887,7 +10940,8 @@ fn wp510_review12_retired_bridge_closing_after_bind_stall(
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -11015,6 +11069,8 @@ struct Wp510ToggleOpenBackend {
     blocked: Mutex<bool>,
     cv: Condvar,
     attempts: AtomicUsize,
+    /// 測試決定性（二）T3：`unblock` 推進的世代；開埠被擋期間以 stall 停放（推進之前不計入靜止）。
+    unblock_gen: Arc<AtomicU64>,
 }
 
 impl Wp510ToggleOpenBackend {
@@ -11024,6 +11080,7 @@ impl Wp510ToggleOpenBackend {
 
     fn unblock(&self) {
         *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.unblock_gen.fetch_add(1, Ordering::SeqCst);
         self.cv.notify_all();
     }
 
@@ -11042,6 +11099,13 @@ impl SerialBackend for Wp510ToggleOpenBackend {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             let mut blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
             while *blocked {
+                // 測試決定性（二）T3：刻意扣住開埠工作者，宣告為 stall（`unblock` 之前不計入靜止）。
+                let seen = self.unblock_gen.load(Ordering::SeqCst);
+                let _settle = sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("dispatch wp510 開埠切換閘門")
+                        .stall()
+                        .gen(&self.unblock_gen, seen),
+                );
                 blocked = self.cv.wait(blocked).unwrap_or_else(|e| e.into_inner());
             }
         }
@@ -11075,6 +11139,7 @@ fn wp510_review10_rpc_release_timeout_then_late_redetect_finish_completes_releas
         blocked: Mutex::new(false),
         cv: Condvar::new(),
         attempts: AtomicUsize::new(0),
+        unblock_gen: Arc::default(),
     });
     let _unblock = Wp510UnblockOnDrop(Arc::clone(&backend));
     let serial: Arc<dyn SerialBackend> = backend.clone();
@@ -11489,7 +11554,8 @@ fn wp510_review5_rpc_shutdown_before_bridge_takes_preopened_fail_close_reports_s
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
 
     let attached = r.call(
@@ -11552,14 +11618,16 @@ fn wp510_review6_rpc_finish_attach_op_race_keeps_unconfirmed_close_blocking() {
         WP510_PLACEHOLDER_BY_ID,
         Box::new(move || {
             let _ = finish_entered_tx.send(());
-            let _ = finish_go_rx.recv_timeout(Duration::from_secs(10));
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &finish_go_rx);
         }),
     );
     let (bridge_entered_tx, bridge_entered_rx) = crossbeam_channel::bounded(1);
     let (bridge_go_tx, bridge_go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = bridge_entered_tx.send(());
-        let _ = bridge_go_rx.recv_timeout(Duration::from_secs(10));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &bridge_go_rx);
     }));
     dev.fail_configure(PalError::io(5, "[Errno 5] Input/output error"));
     dev.fail_close(PalError::io(5, "[Errno 5] Input/output error"));
@@ -11957,7 +12025,7 @@ fn df27_advance_until(
             return session;
         }
         r.clock.advance(Duration::from_secs(1));
-        std::thread::sleep(Duration::from_millis(25));
+        // 測試決定性（二）T5：下一行的靜止判定取代原本固定 25 ms。
         r.settle();
     }
     panic!(
@@ -12581,7 +12649,8 @@ fn wp510r_r3_pre_take_rig() -> (Arc<ServiceRig>, FakeDevice, crossbeam_channel::
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -12878,7 +12947,8 @@ fn wp510r_r3_p8_14fe592_commit_cancel_closing() -> (Arc<ServiceRig>, FakeDevice,
     let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
     r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -13055,6 +13125,7 @@ fn wp510r_r4_rpc_p8_e25b69c_2_redetect_release_stall_ledger_then_released() {
         blocked: Mutex::new(false),
         cv: Condvar::new(),
         attempts: AtomicUsize::new(0),
+        unblock_gen: Arc::default(),
     });
     let _unblock = Wp510UnblockOnDrop(Arc::clone(&backend));
     let serial: Arc<dyn SerialBackend> = backend.clone();
@@ -13141,7 +13212,8 @@ fn wp510r_r5_rpc_p8_19df186_1_release_after_retirement_returns_not_found() {
         WP510_PLACEHOLDER_SID,
         Box::new(move || {
             let _ = entered_tx.send(());
-            let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_rx);
         }),
     );
     let attach_rig = Arc::clone(&r);
@@ -13704,7 +13776,9 @@ fn wp510r_i23_rpc_offline_invalid_retire_terminal_full_poll_completes_attach() {
     let (retire_go, retire_resume) = crossbeam_channel::bounded(1);
     r.mgr.set_placeholder_retire_pre_commit_hook_for_test(WP510_PLACEHOLDER_SID, Box::new(move || {
         retire_tx.send(()).unwrap();
-        retire_resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &retire_resume)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let (attach_tx, attach_rx) = crossbeam_channel::bounded(1);
@@ -13806,7 +13880,9 @@ fn wp510r_i24_watcher_closing(late: bool, failed: bool) {
     let (retire_go, retire_resume) = crossbeam_channel::bounded(1);
     r.mgr.set_placeholder_retire_pre_commit_hook_for_test(WP510_PLACEHOLDER_SID, Box::new(move || {
         retire_tx.send(()).unwrap();
-        retire_resume.recv_timeout(Duration::from_secs(15)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &retire_resume)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let (attach_tx, attach_rx) = crossbeam_channel::bounded(1);
@@ -13917,7 +13993,9 @@ fn wp510r_i24_rpc_observer_attach_during_hotplug(duplicate: bool, release: bool)
     let (go, resume) = crossbeam_channel::bounded(1);
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered.send(()).unwrap();
-        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume)
+            .unwrap();
     }));
     r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new() })]);
     opened.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -14000,7 +14078,9 @@ fn wp510r_i24_rpc_plain_bridged_release_waits_receipt() {
     let (go, resume) = crossbeam_channel::bounded(1);
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered.send(()).unwrap();
-        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -14054,7 +14134,9 @@ fn wp510r_i21_rpc_bind_bridged(timeout: bool) {
     let (go_tx, go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered_tx.send(()).unwrap();
-        go_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -14148,7 +14230,9 @@ fn wp510r_i21_rpc_bind_release_bridged(late: bool) {
     let (go_tx, go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered_tx.send(()).unwrap();
-        go_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -14275,7 +14359,9 @@ fn wp510r_i22_rpc_shutdown_during_token_epoch_replacement(timeout: bool) {
     let (open_go_tx, open_go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         opened_tx.send(()).unwrap();
-        open_go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &open_go_rx)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -14304,13 +14390,17 @@ fn wp510r_i22_rpc_shutdown_during_token_epoch_replacement(timeout: bool) {
     let (check_go_tx, check_go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_shutdown_pre_retired_check_hook_for_test(&sid, Box::new(move || {
         snapshot_tx.send(()).unwrap();
-        check_go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &check_go_rx)
+            .unwrap();
     }));
     let (window_tx, window_rx) = crossbeam_channel::bounded(1);
     let (replace_go_tx, replace_go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_retired_drain_replace_hook_for_test(&sid, Box::new(move || {
         window_tx.send(()).unwrap();
-        replace_go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &replace_go_rx)
+            .unwrap();
     }));
     let shutdown_rig = Arc::clone(&r);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -15028,6 +15118,8 @@ fn wp510r_i20_r2_rpc_release_waits_for_unoffered_close_receipt() {
     let (resume, go) = crossbeam_channel::bounded(1);
     r.fs.before_next_atomic_write(Box::new(move || {
         entered.send(()).unwrap();
+        // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go);
         go.recv().unwrap();
     }));
     r.mgr.bootstrap_attach();

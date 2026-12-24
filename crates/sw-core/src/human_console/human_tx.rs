@@ -366,12 +366,21 @@ impl HumanTxPump {
         let _ = progress;
         let (sender, receiver) = bounded::<PumpItem>(1);
         let pump_rx = std::sync::Arc::clone(&rx);
+        // 測試決定性（二）：human TX pump 是靜止判定的單位；等工作時停放（工作送入即待處理）。
+        #[cfg(feature = "test-fakes")]
+        let settle_unit = tx
+            .settle_tracker_for_test()
+            .map(|tracker| tracker.unit(format!("human-tx {com}")));
         let join = std::thread::Builder::new()
             .name(format!("serialwrap-human-tx-{com}"))
             .spawn(move || {
+                #[cfg(feature = "test-fakes")]
+                let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
                 loop {
                     #[cfg(feature = "test-fakes")]
                     rx.human_pump_before_take_for_test();
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::wait_ready_parked_blocking("human TX pump 等工作", &receiver);
                     let Ok((tag, permit, payload, mut in_flight)) = receiver.recv() else {
                         break;
                     };

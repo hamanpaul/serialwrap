@@ -45,6 +45,7 @@ impl BridgeQueries for StubBridge {
 
 struct EventRig {
     engine: Arc<EventEngine>,
+    clock: Arc<FakeClock>,
     _dir: tempfile::TempDir,
 }
 
@@ -56,14 +57,24 @@ impl Drop for EventRig {
     }
 }
 
+impl EventRig {
+    /// 建立服務端的假時鐘，並把事件引擎併入它的靜止判定：事件引擎以自己的假時鐘運作，matcher 不在服務端的追蹤器裡；
+    /// 沒有併入時，等 matcher 的 RPC（例如登記 secret 回顯）還沒回來，推進時鐘的一方就以為已靜止而把期限推過去。
+    fn service_clock(&self) -> Arc<FakeClock> {
+        let clock = FakeClock::new();
+        clock.link_settle(&self.clock);
+        clock
+    }
+}
+
 fn event_rig() -> EventRig {
     let dir = tempfile::tempdir().expect("事件目錄位於 TMPDIR");
-    let clock: Arc<dyn Clock> = FakeClock::new();
+    let clock = FakeClock::new();
     let env: Arc<dyn SysEnv> = Arc::new(FakeEnv::default());
     let handlers: Arc<dyn HandlerSpawner> = FakeHandlerSpawner::scripted(vec![]);
     let platform = sw_pal::fakes::platform()
         .fs(sw_pal::native().fs)
-        .clock(clock)
+        .clock(clock.clone() as Arc<dyn Clock>)
         .env(env)
         .handlers(handlers)
         .build();
@@ -81,7 +92,7 @@ fn event_rig() -> EventRig {
         .expect("建立 EventEngine"),
     );
     engine.start().expect("啟動 EventEngine");
-    EventRig { engine, _dir: dir }
+    EventRig { engine, clock, _dir: dir }
 }
 
 struct WindowRig {
@@ -274,7 +285,7 @@ fn build_window_rig_with_additional_observers(
     let mut observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
         vec![event.engine.clone(), rx_observer.clone()];
     observers.extend(additional_observers);
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -285,6 +296,7 @@ fn build_window_rig_with_additional_observers(
         Arc::new(FakeEnv::default()),
         serial as Arc<dyn SerialBackend>,
         observers,
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
@@ -312,7 +324,7 @@ fn build_profile_race_rig() -> WindowRig {
     let rx_observer = Arc::new(RecordingRxObserver::default());
     let observers: Vec<Arc<dyn sw_core::uart_bridge::RxObserver>> =
         vec![event.engine.clone(), rx_observer.clone()];
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -323,6 +335,7 @@ fn build_profile_race_rig() -> WindowRig {
         Arc::new(FakeEnv::default()),
         serial as Arc<dyn SerialBackend>,
         observers,
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
@@ -1229,11 +1242,14 @@ fn issue312_f7_deferred_replay_preserves_each_secret_input_at_all_sinks() {
     wait_tx(&rig, tx_start + b"hold\n".len(), "前景命令先送出 UART");
 
     console.push_input(FIRST);
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
     console.push_input(b"\r");
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
     console.push_input(SECOND);
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
     rig.device
         .script_write(vec![FakeWriteStep::BlockForever]);
     rig.device.push_rx(b"root@t:/# ");
@@ -1441,7 +1457,8 @@ fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
 
     let input = [RAW_SECRET.as_bytes(), b"\rstatus\r"].concat();
     console.push_input(&input);
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
 
     let prompt_rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"root@t:/# ");
@@ -1549,7 +1566,8 @@ fn issue312_f7_raw_actor_decision_survives_writer_window_open() {
     console.push_input(b"alpha");
     rig.device.wait_blocked();
     console.push_input(b"beta");
-    thread::sleep(Duration::from_millis(100));
+    // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+    rig.service.settle();
 
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
@@ -3228,7 +3246,8 @@ fn run_issue311_partial_line_end_during_secret_write(
             Duration::from_secs(3),
             || console.input_pending() == 0,
         );
-        thread::sleep(Duration::from_millis(100));
+        // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
+        rig.service.settle();
     }
     rig.device.script_write(vec![FakeWriteStep::AcceptThenErrorPause(
         accepted_secret_len,
@@ -3566,8 +3585,8 @@ fn issue312_reconnect_prompt_prebuffered_before_reader_masks_retained_console_se
         .mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = open_entered_tx.send(());
-            open_release_rx
-                .recv_timeout(Duration::from_secs(10))
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_recv("issue311_window_regression 測試鉤子停住", &open_release_rx)
                 .expect("測試釋放新 bridge 開埠");
         }));
 
@@ -3699,8 +3718,8 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
             &old_sid,
             Box::new(move || {
                 let _ = profile_entered_tx.send(());
-                profile_release_rx
-                    .recv_timeout(Duration::from_secs(10))
+                // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+                sw_pal::fakes::settle::stall_recv("issue311_window_regression 測試鉤子停住", &profile_release_rx)
                     .expect("測試釋放 SetProfile 後的 manager profile 更新");
             }),
         );
@@ -3711,8 +3730,8 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
         .mgr
         .set_open_bridge_pre_take_hook_for_test(Box::new(move || {
             let _ = open_entered_tx.send(());
-            open_release_rx
-                .recv_timeout(Duration::from_secs(10))
+            // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
+            sw_pal::fakes::settle::stall_recv("issue311_window_regression 測試鉤子停住", &open_release_rx)
                 .expect("測試釋放並行 attach 開埠");
         }));
 

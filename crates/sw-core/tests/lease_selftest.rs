@@ -102,11 +102,11 @@ fn tx_rows(h: &ActorRig) -> Vec<PyDict> {
         .collect()
 }
 
-/// 推進 FakeClock 並投遞 Tick（真實時間讓出，讓 actor 處理）。
+/// 推進 FakeClock 並投遞 Tick；測試決定性（二）T5：以靜止判定（actor 已處理）取代固定 20 ms 讓出。
 fn tick_advance(h: &ActorRig, d: Duration) {
     h.clock.advance(d);
     h.send_control(ControlEvent::Tick);
-    std::thread::sleep(Duration::from_millis(20));
+    h.settle("tick_advance 之後");
     let _ = h.get_state();
 }
 
@@ -922,7 +922,8 @@ fn selftest_quiet_armed_during_submit_counts_committed() {
     while got.lock().unwrap().is_none() {
         assert!(Instant::now() < deadline);
         h.clock.advance(Duration::from_millis(250));
-        std::thread::sleep(Duration::from_millis(60));
+        // 測試決定性（二）T5：以靜止判定取代固定 60 ms。
+        h.settle("self-test 推進後");
         if let Ok(v) = pending.try_recv() {
             *got.lock().unwrap() = Some(v);
         }
@@ -1030,7 +1031,8 @@ fn selftest_unresponsive_counts_attempt() {
             // 本案只驗 self-test 自身不計次，以持續的空白 RX 讓自動重探不介入（Python `_rx_idle_enough` 同樣擋）。
             h.inject_rx(b"\r\n");
             h.clock.advance(Duration::from_millis(250));
-            std::thread::sleep(Duration::from_millis(60));
+            // 測試決定性（二）T5：以靜止判定取代固定 60 ms。
+            h.settle("self-test 推進後");
         };
         assert_eq!(
             class_of(&r),
@@ -1342,7 +1344,8 @@ fn selftest_probe_drain_race_golden() {
             assert!(Instant::now() < deadline, "第 {i} 輪 self-test 未回覆");
             // release 已完成；若 probe 已提交但 nonce 回應被 drain 截斷，再推時鐘使它逾時。
             h.clock.advance(Duration::from_millis(100));
-            std::thread::sleep(Duration::from_millis(1));
+            // 測試決定性（二）T5：以靜止判定取代固定 1 ms 讓出。
+            h.settle("probe 逾時推進後");
         };
         match result {
             Ok(r) => {

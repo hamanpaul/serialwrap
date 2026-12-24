@@ -68,8 +68,8 @@ fn advance_until(h: &ActorRig, what: &str, mut cond: impl FnMut(&ActorRig) -> bo
     let deadline = Instant::now() + Duration::from_secs(10);
     while !cond(h) {
         assert!(Instant::now() < deadline, "等待逾時：{what}");
+        // 測試決定性（二）T5：ActorRig::advance 推進前後都等到靜止，取代固定 2 ms 讓出。
         h.advance(Duration::from_millis(100));
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -88,11 +88,8 @@ fn step_until_first_key(h: &ActorRig) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while recovery_keys_sent(h).is_empty() {
         assert!(Instant::now() < deadline, "等待逾時：第一個救援鍵 TX");
+        // 測試決定性（二）T5：ActorRig::advance 推進後已等到靜止（救援鍵若要送出已寫出），取代每步最多 200 ms 的實時輪詢。
         h.advance(Duration::from_millis(100));
-        let settle = Instant::now() + Duration::from_millis(200);
-        while recovery_keys_sent(h).is_empty() && Instant::now() < settle {
-            std::thread::sleep(Duration::from_millis(2));
-        }
     }
     assert_eq!(recovery_keys_sent(h), vec![0x03], "取消前只能送出第一個救援鍵");
 }
@@ -212,7 +209,8 @@ fn assert_later_submit_not_ready(row: &str, h: &ActorRig) {
     let resp = h.request(SessionRequest::Submit(agent_submit("echo LATER")));
     assert_eq!(resp.get("ok"), Some(&PyValue::Bool(false)), "{row}：{resp:?}");
     assert_eq!(text(&resp, "error_code"), "SESSION_NOT_READY", "{row}：{resp:?}");
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定取代固定 50 ms 的負向等待。
+    h.settle("SESSION_NOT_READY 之後");
     assert!(
         !contains(&h.dev.tx_since(before), b"echo LATER"),
         "{row}：SESSION_NOT_READY 的命令不得送上 UART"
@@ -357,7 +355,8 @@ fn run_candidate_under_q_at_deadline(cut: Cut) -> Run {
     // RX 時間戳取注入當下的受控時鐘（D−10 ms）；再送一次 Tick 讓等待者在未滿 Q 時評估過。
     h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
     h.send_control(ControlEvent::Tick);
-    std::thread::sleep(Duration::from_millis(50));
+    // 測試決定性（二）T5：以靜止判定（等待者已評估這個 Tick）取代固定 50 ms。
+    h.settle("D−10 ms 的 Tick 評估");
     assert!(reg.is_outstanding(&id), "未滿 Q 前命令不得結束：{:?}", h.command_get(&id));
     advance_to(&h, deadline);
     advance_until(&h, "被觀察命令的前景 op 收尾", |_| !reg.is_outstanding(&id));
@@ -553,11 +552,12 @@ fn i418_a10_stop_before_deadline_aborts_without_keys() {
             }
             trigger(&h);
             // 越過原期限（1 s）與救援鍵的 prompt 等待；停止後 actor 可能已結束，只推時鐘不做同步 RPC。
+            // 測試決定性（二）T1／T5：每步推進前與最後都等到靜止，取代每步 5 ms 與最後 150 ms 的固定睡眠。
             for _ in 0..30 {
+                h.settle("停止後推進前");
                 h.clock.advance(Duration::from_millis(100));
-                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(150));
+            h.settle("停止後推進完畢");
             let uart = h.dev.tx_since(mark);
             assert!(
                 !uart.contains(&0x03) && !uart.contains(&0x04),
@@ -592,9 +592,9 @@ fn run_detach_after_first_key(cut: Cut) -> Run {
     advance_until(&h, "下一筆命令結束", |h| is_done(h, &next));
     advance_until(&h, "clear 後重新 READY", |h| state_of(h) == "READY");
     // 越過第二鍵原本的送出時點（第一鍵之後 1 s）。
+    // 測試決定性（二）T5：ActorRig::advance 推進前後都等到靜止，取代固定 2 ms 讓出。
     for _ in 0..20 {
         h.advance(Duration::from_millis(100));
-        std::thread::sleep(Duration::from_millis(2));
     }
     let keys = recovery_keys_sent(&h);
     let uart = h.dev.tx_since(mark);

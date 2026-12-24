@@ -593,7 +593,8 @@ fn scan_does_not_grow_pending_beyond_cap() {
     for _ in 0..10 {
         t.clock.advance(Duration::from_secs(3)); // 每次推進觸發一次 peer scan
         t.hub.waker.wake();
-        std::thread::sleep(Duration::from_millis(30));
+        // 測試決定性（二）T5：以靜止判定（hub 已做完這一輪 scan、回到等待點）取代固定 30 ms。
+        t.clock.settle("console hub peer scan");
     }
     let pending = t.status().pending.load(Ordering::Acquire);
     assert!(

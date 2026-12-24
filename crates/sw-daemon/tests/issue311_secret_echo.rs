@@ -8,9 +8,10 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use support::{RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
+use support::{RecvProgress as _, RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::uart_bridge::{RxObserver, RxShared};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
+use sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner, FakeSerialBackend, FakeWriteStep};
 use sw_pal::traits::{Clock, HandlerSpawner, SerialBackend, SysEnv};
 use sw_proto::pycompat::a2b_base64_lenient;
@@ -265,6 +266,7 @@ impl BridgeQueries for StubBridge {
 
 struct EventRig {
     engine: Arc<EventEngine>,
+    clock: Arc<FakeClock>,
     _dir: tempfile::TempDir,
 }
 
@@ -276,14 +278,24 @@ impl Drop for EventRig {
     }
 }
 
+impl EventRig {
+    /// 建立服務端的假時鐘，並把事件引擎併入它的靜止判定：事件引擎以自己的假時鐘運作，matcher 不在服務端的追蹤器裡；
+    /// 沒有併入時，等 matcher 的 RPC（例如登記 secret 回顯）還沒回來，推進時鐘的一方就以為已靜止而把期限推過去。
+    fn service_clock(&self) -> Arc<FakeClock> {
+        let clock = FakeClock::new();
+        clock.link_settle(&self.clock);
+        clock
+    }
+}
+
 fn event_rig() -> EventRig {
     let dir = tempfile::tempdir().expect("事件目錄位於 TMPDIR");
-    let clock: Arc<dyn Clock> = FakeClock::new();
+    let clock = FakeClock::new();
     let env: Arc<dyn SysEnv> = Arc::new(FakeEnv::default());
     let handlers: Arc<dyn HandlerSpawner> = FakeHandlerSpawner::scripted(vec![]);
     let platform = sw_pal::fakes::platform()
         .fs(sw_pal::native().fs)
-        .clock(clock)
+        .clock(clock.clone() as Arc<dyn Clock>)
         .env(env)
         .handlers(handlers)
         .build();
@@ -301,7 +313,7 @@ fn event_rig() -> EventRig {
         .expect("建立 EventEngine"),
     );
     engine.start().expect("啟動 EventEngine");
-    EventRig { engine, _dir: dir }
+    EventRig { engine, clock, _dir: dir }
 }
 
 // issue 353 第 2 項：fake DUT 扣住 secret 回顯的位置。
@@ -326,13 +338,13 @@ fn arm_secret_block_once(device: &sw_pal::fakes::serial::FakeDevice) -> impl Fn(
 }
 
 /// 放行執行緒：收到測試送來的回顯（可為空）後先放入 fake RX，再解除 secret 寫入的阻塞。測試沒有放行就結束時
-/// （傳送端被丟棄），或 30 秒安全網到期，也解除阻塞，讓登入執行緒與 rig 能收尾；安全網不是判定依據。
+/// （傳送端被丟棄），或安全網（`SETTLE_HARD_LIMIT`）到期，也解除阻塞，讓登入執行緒與 rig 能收尾；安全網不是判定依據。
 fn spawn_secret_echo_release(
     device: sw_pal::fakes::serial::FakeDevice,
     release: crossbeam_channel::Receiver<Vec<u8>>,
 ) {
     std::thread::spawn(move || {
-        if let Ok(echo) = release.recv_timeout(Duration::from_secs(30)) {
+        if let Ok(echo) = release.recv_timeout(SETTLE_HARD_LIMIT) {
             if !echo.is_empty() {
                 device.push_rx(&echo);
             }
@@ -423,7 +435,7 @@ fn build_login_rig(console_unlock: bool) -> LoginRig {
         );
     }
 
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -434,10 +446,11 @@ fn build_login_rig(console_unlock: bool) -> LoginRig {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
-    if let Err(error) = secret_seen.recv_timeout(Duration::from_secs(10)) {
+    if let Err(error) = secret_seen.recv_progress(Duration::from_secs(10)) {
         panic!(
             "未觀察到自動 secret TX：{error}; tx={:?}; session={:?}",
             String::from_utf8_lossy(&device.tx_since(0)),
@@ -523,7 +536,7 @@ fn build_prompt_prefix_overlap_rig(console_unlock: bool) -> LoginRig {
         }),
     );
 
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -534,10 +547,11 @@ fn build_prompt_prefix_overlap_rig(console_unlock: bool) -> LoginRig {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
-    if let Err(error) = secret_seen.recv_timeout(Duration::from_secs(10)) {
+    if let Err(error) = secret_seen.recv_progress(Duration::from_secs(10)) {
         panic!(
             "未觀察到 prompt 前綴 secret TX：{error}; tx={:?}; session={:?}",
             String::from_utf8_lossy(&device.tx_since(0)),
@@ -652,8 +666,8 @@ fn build_controlled_login_rig_with_step(
         Box::new(move |_| {
             let _ = secret_seen_tx.try_send(());
             if hold_echo_in_submit {
-                echo_release_in_submit
-                    .recv_timeout(Duration::from_secs(30))
+                // 測試決定性（二）T3：刻意扣住回顯的 TX 宣告為 stall，不計入靜止判定。
+                sw_pal::fakes::settle::stall_recv("issue311 扣住登入 secret 回顯", &echo_release_in_submit)
                     .expect("測試釋放分段登入 secret 回顯")
             } else {
                 Vec::new()
@@ -680,7 +694,7 @@ fn build_controlled_login_rig_with_step(
         }),
     );
 
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -691,6 +705,7 @@ fn build_controlled_login_rig_with_step(
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
@@ -701,7 +716,7 @@ fn build_controlled_login_rig_with_step(
             String::from_utf8_lossy(&device.tx_since(0)),
             service.session("COM0")
         );
-    } else if let Err(error) = secret_seen.recv_timeout(Duration::from_secs(10)) {
+    } else if let Err(error) = secret_seen.recv_progress(Duration::from_secs(10)) {
         panic!(
             "未觀察到受控登入 secret TX：{error}; tx={:?}; session={:?}",
             String::from_utf8_lossy(&device.tx_since(0)),
@@ -777,7 +792,7 @@ fn build_controlled_console_unlock_rig_with_pause(
             format!("__READY__{token}\r\n{initial_prompt}").into_bytes()
         }),
     );
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -788,6 +803,7 @@ fn build_controlled_console_unlock_rig_with_pause(
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
@@ -819,8 +835,8 @@ fn build_controlled_console_unlock_rig_with_pause(
         Box::new(move |_| {
             let _ = secret_seen_tx.try_send(());
             if pause_secret_tx {
-                echo_release_in_submit
-                    .recv_timeout(Duration::from_secs(30))
+                // 測試決定性（二）T3：刻意扣住回顯的 TX 宣告為 stall，不計入靜止判定。
+                sw_pal::fakes::settle::stall_recv("issue311 扣住 console unlock 回顯", &echo_release_in_submit)
                     .expect("測試釋放分段 console unlock 回顯")
             } else {
                 Vec::new()
@@ -885,7 +901,7 @@ fn build_console_unlock_recovery_rig() -> ConsoleUnlockRig {
             format!("__READY__{token}\r\n{PROMPT}").into_bytes()
         }),
     );
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -896,6 +912,7 @@ fn build_console_unlock_recovery_rig() -> ConsoleUnlockRig {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
@@ -1162,7 +1179,9 @@ fn login_sentinel_console(rig: &ServiceRig) -> sw_pal::fakes::console::FakeConso
         .1
 }
 
+/// 等 reader 讀完受控 RX，且讀到的內容已處理完（T1：讀走之後才發布、遮罩並寫到各出口）。
 fn wait_controlled_rx(
+    service: &ServiceRig,
     device: &sw_pal::fakes::serial::FakeDevice,
     expected_read: usize,
     label: &str,
@@ -1170,6 +1189,7 @@ fn wait_controlled_rx(
     support::wait_until_within(label, Duration::from_secs(2), || {
         device.rx_bytes_read() >= expected_read
     });
+    service.clock.settle(label);
 }
 
 fn assert_no_followup_tx(
@@ -1193,11 +1213,21 @@ fn assert_no_followup_tx(
     );
 }
 
-fn assert_ready_probe_seen(ready_probe_seen: &crossbeam_channel::Receiver<()>, phase: &str) {
+fn assert_ready_probe_seen(
+    service: &ServiceRig,
+    ready_probe_seen: &crossbeam_channel::Receiver<()>,
+    phase: &str,
+) {
     ready_probe_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .unwrap_or_else(|error| {
-            panic!("真正 prompt 後未送出 ready probe（phase={phase}）：{error}")
+            // 診斷（測試決定性（二）步驟 4）：附上 session 狀態、假時鐘與靜止判定尚未處理完的項目。
+            let now = service.clock.mono_ns();
+            panic!(
+                "真正 prompt 後未送出 ready probe（phase={phase}）：{error}；session={:?}；clock_ns={now}；busy={:?}",
+                service.session("COM0"),
+                service.clock.settle_tracker().describe(now)
+            )
         });
 }
 
@@ -1293,9 +1323,7 @@ impl FakeClockDriver {
         let thread_stop = stop.clone();
         let join = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
-                clock.advance(Duration::from_millis(10));
-                manager.on_tick();
-                std::thread::sleep(Duration::from_millis(2));
+                support::drive_clock_step("FakeClockDriver", &clock, &manager);
             }
         });
         Self {
@@ -1319,21 +1347,16 @@ impl Drop for FakeClockDriver {
 }
 
 fn wait_for_session_error(service: &ServiceRig, expected: &str, label: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        if service.session("COM0").is_some_and(|session| {
+    let seen = support::poll_until(Duration::from_secs(5), || {
+        service.session("COM0").is_some_and(|session| {
             session.get("last_error").and_then(PyValue::as_str) == Some(expected)
-        }) {
-            break;
-        }
-        if std::time::Instant::now() >= deadline {
-            panic!(
-                "{label}: 未取得預期錯誤碼 {expected}; session={:?}",
-                service.session("COM0")
-            );
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
+        })
+    });
+    assert!(
+        seen,
+        "{label}: 未取得預期錯誤碼 {expected}; session={:?}",
+        service.session("COM0")
+    );
 }
 
 fn assert_no_secret_leak_since(
@@ -1392,6 +1415,8 @@ fn assert_controlled_outputs(
     prompt_equals_secret: bool,
     baseline: &ControlledOutputBaseline,
 ) {
+    // T1：讀出口之前先等最後一段 RX 處理完（human console 由 hub 執行緒非同步寫出）。
+    service.clock.settle("檢查受控輸出之前");
     let wal_text = String::from_utf8(
         service
             .wfs
@@ -1575,10 +1600,14 @@ fn run_login_secret_echo_while_tx_report_is_pending(
     rig.device.push_rx(&echo);
     rig.device.release_rx_reads();
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before_echo + queued,
         "正式 RX reader 消耗提交前 CRLF 與受控 secret echo",
     );
+    // 測試決定性（二）T1：reader 讀到之後，WAL、mirror、agent log 與 human console（hub 非同步寫出）要等處理完
+    // 才檢查五個出口；刻意暫停的 secret TX 回報宣告為 stall（不計入），登入清理不會因此先發生。
+    rig.service.settle();
     let state = rig.service.session("COM0").expect("登入中的 session");
     assert_eq!(
         state.get("state").and_then(PyValue::as_str),
@@ -1634,6 +1663,7 @@ fn run_controlled_login_case(
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(first_rx);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + first_rx.len(),
         "reader 收到第一段登入 RX",
@@ -1649,6 +1679,7 @@ fn run_controlled_login_case(
         let read_before = rig.device.rx_bytes_read();
         rig.device.push_rx(second_rx);
         wait_controlled_rx(
+            &rig.service,
             &rig.device,
             read_before + second_rx.len(),
             "reader 收到第二段登入 RX",
@@ -1664,11 +1695,12 @@ fn run_controlled_login_case(
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(prompt.as_bytes());
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + prompt.len(),
         "reader 收到真正登入 prompt",
     );
-    assert_ready_probe_seen(&rig.ready_probe_seen, "一般登入");
+    assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "一般登入");
     rig.service.wait_state("COM0", "READY");
     assert_controlled_outputs(
         &rig.service,
@@ -1712,16 +1744,14 @@ fn run_controlled_console_unlock_case(
     let driver_stop = stop_clock.clone();
     let clock_driver = std::thread::spawn(move || {
         while !driver_stop.load(Ordering::SeqCst) {
-            driver_clock.advance(Duration::from_millis(10));
-            driver_manager.on_tick();
-            std::thread::sleep(Duration::from_millis(2));
+            support::drive_clock_step("issue311 時鐘驅動器", &driver_clock, &driver_manager);
         }
     });
     let reboot = rig.service.call(
         "command.submit",
         r#"{"selector":"COM0","cmd":"reboot","timeout_s":1.0}"#,
     );
-    let secret_result = rig.secret_seen.recv_timeout(Duration::from_secs(10));
+    let secret_result = rig.secret_seen.recv_progress(Duration::from_secs(10));
     stop_clock.store(true, Ordering::SeqCst);
     clock_driver.join().expect("停止測試時鐘推進器");
     assert_eq!(reboot.get("ok"), Some(&PyValue::Bool(true)), "{reboot:?}");
@@ -1741,6 +1771,7 @@ fn run_controlled_console_unlock_case(
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(first_rx);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + first_rx.len(),
         "reader 收到第一段 console RX",
@@ -1756,6 +1787,7 @@ fn run_controlled_console_unlock_case(
         let read_before = rig.device.rx_bytes_read();
         rig.device.push_rx(second_rx);
         wait_controlled_rx(
+            &rig.service,
             &rig.device,
             read_before + second_rx.len(),
             "reader 收到第二段 console RX",
@@ -1771,11 +1803,12 @@ fn run_controlled_console_unlock_case(
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(prompt.as_bytes());
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + prompt.len(),
         "reader 收到真正 console prompt",
     );
-    assert_ready_probe_seen(&rig.ready_probe_seen, "console unlock");
+    assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "console unlock");
     support::wait_until("console unlock recovery 完成", || {
         rig.service
             .session("COM0")
@@ -1811,10 +1844,11 @@ fn issue311_login_secret_equals_prompt_without_echo_waits_for_line_boundary() {
     rig.echo_release.send(Vec::new()).expect("DUT 不回顯 secret");
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\n");
-    wait_controlled_rx(&rig.device, read_before + 2, "等於 prompt 的 secret 前行終止符");
+    wait_controlled_rx(&rig.service,&rig.device, read_before + 2, "等於 prompt 的 secret 前行終止符");
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(SECRET.as_bytes());
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + SECRET.len(),
         "不回顯 secret 時的同值 prompt",
@@ -1873,7 +1907,7 @@ fn issue311_console_unlock_secret_equals_prompt_without_echo_waits_for_line_boun
     );
     assert_eq!(reboot.get("ok"), Some(&PyValue::Bool(true)), "{reboot:?}");
     rig.secret_seen
-        .recv_timeout(Duration::from_secs(10))
+        .recv_progress(Duration::from_secs(10))
         .expect("console unlock secret 已送出");
     let baseline = controlled_output_baseline(&rig.service, &log_path, &console);
     rig.echo_release
@@ -1916,7 +1950,7 @@ fn issue311_login_newline_before_secret_submit_does_not_end_echo_guard() {
     let tx_before_secret = rig.device.tx_len();
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\n");
-    wait_controlled_rx(&rig.device, read_before + 2, "登入 secret 提交前的行終止符");
+    wait_controlled_rx(&rig.service,&rig.device, read_before + 2, "登入 secret 提交前的行終止符");
     assert_eq!(
         rig.device.tx_len(),
         tx_before_secret,
@@ -1925,7 +1959,7 @@ fn issue311_login_newline_before_secret_submit_does_not_end_echo_guard() {
 
     rig.device.release_pause();
     rig.secret_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("secret 已越過 OS 提交點");
     let tx_before_echo = tx_before_secret + SECRET.len() + 1;
     let echo = b"# secret\r\n";
@@ -1934,6 +1968,7 @@ fn issue311_login_newline_before_secret_submit_does_not_end_echo_guard() {
         .send(echo.to_vec())
         .expect("送出登入 secret echo");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + echo.len(),
         "reader 收到登入 secret echo",
@@ -1949,9 +1984,9 @@ fn issue311_login_newline_before_secret_submit_does_not_end_echo_guard() {
     let prompt = PROMPT.as_bytes();
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(prompt);
-    wait_controlled_rx(&rig.device, read_before + prompt.len(), "真正登入 prompt");
+    wait_controlled_rx(&rig.service,&rig.device, read_before + prompt.len(), "真正登入 prompt");
     if !early_probe {
-        assert_ready_probe_seen(&rig.ready_probe_seen, "一般登入真實 prompt");
+        assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "一般登入真實 prompt");
     }
     rig.service.wait_state("COM0", "READY");
     assert_controlled_outputs(
@@ -1992,7 +2027,7 @@ fn issue311_login_echo_is_masked_when_crlf_is_buffered_at_secret_submit() {
     rig.device.hold_rx_reads();
     rig.device.release_pause();
     rig.secret_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("secret TX 已抵達 fake OS submit，CRLF 先前已放入 RX buffer");
     assert_eq!(
         rig.device.rx_bytes_read(),
@@ -2006,6 +2041,7 @@ fn issue311_login_echo_is_masked_when_crlf_is_buffered_at_secret_submit() {
     );
     rig.device.release_rx_reads();
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + 2,
         "reader 在 secret submit 後才消耗已緩衝 CRLF",
@@ -2015,6 +2051,7 @@ fn issue311_login_echo_is_masked_when_crlf_is_buffered_at_secret_submit() {
         .send(secret_echo.to_vec())
         .expect("釋放受控 secret echo");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + 2 + secret_echo.len(),
         "reader 消耗 submit 前已緩衝的 CRLF 與 secret echo",
@@ -2028,11 +2065,12 @@ fn issue311_login_echo_is_masked_when_crlf_is_buffered_at_secret_submit() {
     let prompt_before = rig.device.rx_bytes_read();
     rig.device.push_rx(PROMPT.as_bytes());
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         prompt_before + PROMPT.len(),
         "reader 收到真正登入 prompt",
     );
-    assert_ready_probe_seen(&rig.ready_probe_seen, "CRLF buffer 交錯登入");
+    assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "CRLF buffer 交錯登入");
     rig.service.wait_state("COM0", "READY");
     assert_no_secret_leak_since(&rig.service, &log_path, &console, SECRET, &baseline);
     assert_controlled_outputs(
@@ -2099,9 +2137,7 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
     let driver_stop = stop_clock.clone();
     let clock_driver = std::thread::spawn(move || {
         while !driver_stop.load(Ordering::SeqCst) {
-            driver_clock.advance(Duration::from_millis(10));
-            driver_manager.on_tick();
-            std::thread::sleep(Duration::from_millis(2));
+            support::drive_clock_step("issue311 時鐘驅動器", &driver_clock, &driver_manager);
         }
     });
     let rpc_service = rig.service.svc.clone();
@@ -2131,6 +2167,7 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\n");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + 2,
         "console unlock secret 提交前的行終止符",
@@ -2143,7 +2180,7 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
 
     rig.device.release_pause();
     rig.secret_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("console unlock secret 已越過 OS 提交點");
     let tx_before_echo = tx_before_secret + SECRET.len() + 1;
     let echo = b"# secret\r\n";
@@ -2152,6 +2189,7 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
         .send(echo.to_vec())
         .expect("送出 console unlock secret echo");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + echo.len(),
         "reader 收到 console unlock secret echo",
@@ -2168,12 +2206,13 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
     let read_before = rig.device.rx_bytes_read();
     rig.device.push_rx(prompt);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         read_before + prompt.len(),
         "真正 console unlock prompt",
     );
     if !early_probe {
-        assert_ready_probe_seen(&rig.ready_probe_seen, "console unlock 真實 prompt");
+        assert_ready_probe_seen(&rig.service, &rig.ready_probe_seen, "console unlock 真實 prompt");
     }
     support::wait_until("console unlock 回到 READY", || {
         rig.service
@@ -2188,7 +2227,7 @@ fn issue311_console_unlock_newline_before_secret_submit_does_not_end_echo_guard(
             == Some("READY")
     });
     let reboot_ok = reboot_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_progress(Duration::from_secs(10))
         .unwrap_or(false);
     reboot_thread.join().expect("完成 reboot RPC");
     stop_clock.store(true, Ordering::SeqCst);
@@ -2373,7 +2412,7 @@ fn issue311_console_unlock_prompt_prefix_overlapping_secret_does_not_timeout() {
     );
     assert_eq!(reboot.get("ok"), Some(&PyValue::Bool(true)), "{reboot:?}");
     rig.secret_seen
-        .recv_timeout(Duration::from_secs(10))
+        .recv_progress(Duration::from_secs(10))
         .expect("console unlock secret 已送出");
     let baseline = controlled_output_baseline(&rig.service, &log_path, &console);
     rig.echo_release
@@ -2414,16 +2453,14 @@ fn issue311_console_unlock_echo_is_masked_in_human_console() {
     let driver_stop = stop_clock.clone();
     let clock_driver = std::thread::spawn(move || {
         while !driver_stop.load(Ordering::SeqCst) {
-            driver_clock.advance(Duration::from_millis(10));
-            driver_manager.on_tick();
-            std::thread::sleep(Duration::from_millis(2));
+            support::drive_clock_step("issue311 時鐘驅動器", &driver_clock, &driver_manager);
         }
     });
     let reboot = rig.service.call(
         "command.submit",
         r#"{"selector":"COM0","cmd":"reboot","timeout_s":1.0}"#,
     );
-    let secret_result = rig.secret_seen.recv_timeout(Duration::from_secs(10));
+    let secret_result = rig.secret_seen.recv_progress(Duration::from_secs(10));
     stop_clock.store(true, Ordering::SeqCst);
     clock_driver.join().expect("停止測試時鐘推進器");
     assert_eq!(reboot.get("ok"), Some(&PyValue::Bool(true)), "{reboot:?}");
@@ -2742,7 +2779,7 @@ fn build_issue312_human_rig_with_prompt_regex(
     }
     let mut observers = observers;
     observers.push(event.engine.clone());
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -2757,6 +2794,7 @@ fn build_issue312_human_rig_with_prompt_regex(
         env,
         serial as Arc<dyn SerialBackend>,
         observers,
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
@@ -2783,9 +2821,9 @@ impl RxObserver for PasswordPromptBarrier {
             .any(|part| part == b"Password: ")
         {
             let _ = self.seen.send(());
-            self.release
-                .recv_timeout(Duration::from_secs(10))
-                .expect("測試釋放 password prompt reader barrier");
+            // 測試決定性（二）T3：刻意停住的 reader 宣告為 stall。
+            sw_pal::fakes::settle::stall_recv("issue312 password prompt reader barrier", &self.release)
+            .expect("測試釋放 password prompt reader barrier");
         }
     }
 }
@@ -2813,9 +2851,9 @@ impl RxObserver for IsolatedCrBarrier {
     fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
         if data == b"\r" && self.armed.swap(false, Ordering::SeqCst) {
             let _ = self.seen.send(());
-            self.release
-                .recv_timeout(Duration::from_secs(10))
-                .expect("測試釋放 isolated CR reader barrier");
+            // 測試決定性（二）T3：刻意停住的 reader 宣告為 stall。
+            sw_pal::fakes::settle::stall_recv("issue312 isolated CR reader barrier", &self.release)
+            .expect("測試釋放 isolated CR reader barrier");
         }
     }
 }
@@ -3287,6 +3325,8 @@ fn issue312_assert_all_sinks_masked(
     log_path: &str,
 ) {
     issue312_wait_secret_event(rig, needles);
+    // T1：event 已記錄不代表 human console 已寫出（hub 執行緒非同步）。
+    rig.service.clock.settle("檢查所有出口之前");
     issue312_assert_sinks_do_not_contain(rig, needles, consoles, log_path);
 }
 
@@ -3431,7 +3471,7 @@ fn issue312_raw_password_input_is_meta_only_until_enter() {
     issue312_wait_tx(&rig.device, tx_start + b"before-312\r".len(), "raw prompt 外輸入");
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
-    wait_controlled_rx(&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 password prompt");
+    wait_controlled_rx(&rig.service,&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 password prompt");
     issue312_wait_console_prompt(&console, b"Password: ");
     rig.service.settle();
     rig.device.set_loopback(true);
@@ -3468,12 +3508,14 @@ fn issue312_raw_password_input_is_meta_only_until_enter() {
             .any(|window| window == echo_wal)
     });
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_rx_start + ISSUE312_HUMAN_SECRET.len() + 1,
         "DUT 逐鍵回顯到 CR",
     );
     rig.device.push_rx(b"\n");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_rx_start + ISSUE312_HUMAN_SECRET.len() + 2,
         "DUT 回顯行尾 LF，結束 event 行",
@@ -3520,6 +3562,7 @@ fn issue312_console_unlock_prompt_without_password_regex_match_is_meta_only() {
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Unlock passphrase: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before + b"Unlock passphrase: ".len(),
         "reader 收到 console unlock prompt",
@@ -3538,12 +3581,14 @@ fn issue312_console_unlock_prompt_without_password_regex_match_is_meta_only() {
     console.push_input(b"\r");
     issue312_wait_tx(&rig.device, expected, "unlock password 結尾 CR 送出");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_rx_start + ISSUE312_HUMAN_SECRET.len() + 1,
         "DUT 逐鍵回顯到 CR",
     );
     rig.device.push_rx(b"\n");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_rx_start + ISSUE312_HUMAN_SECRET.len() + 2,
         "DUT 回顯行尾 LF，結束 event 行",
@@ -3623,7 +3668,7 @@ fn issue312_line_buffer_password_input_is_meta_only_until_enter() {
     rig.service.settle();
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
-    wait_controlled_rx(&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 line password prompt");
+    wait_controlled_rx(&rig.service,&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 line password prompt");
     issue312_wait_console_prompt(&line_console, b"Password: ");
     rig.service.settle();
 
@@ -3635,6 +3680,7 @@ fn issue312_line_buffer_password_input_is_meta_only_until_enter() {
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(reply.as_bytes());
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before + reply.len(),
         "writer 回報後 fake DUT 才回傳 line-buffer password echo 與 prompt",
@@ -3688,7 +3734,7 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
 
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
-    wait_controlled_rx(&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 password prompt");
+    wait_controlled_rx(&rig.service,&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 password prompt");
     issue312_wait_console_prompt(&line_console, b"Password: ");
     rig.service.settle();
 
@@ -3705,6 +3751,7 @@ fn issue312_line_buffer_command_shaped_password_is_meta_only() {
     let rx_before_echo = rig.device.rx_bytes_read();
     rig.device.push_rx(b"vim\r\nroot@t:/# ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_echo + b"vim\r\nroot@t:/# ".len(),
         "writer 回報後 fake DUT 才回傳 command-shaped password echo 與 prompt",
@@ -3775,6 +3822,7 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
     let rx_before_prompt = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_prompt + b"\r\nPassword: ".len(),
         "reader 收到強制交錯測試的 password prompt",
@@ -3800,6 +3848,7 @@ fn issue312_line_buffer_password_prompt_before_writer_return_completes_next_comm
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"vim\r\nroot@t:/# ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"vim\r\nroot@t:/# ".len(),
         "reader 已處理 writer 尚未回報時的 echo 與 prompt",
@@ -4337,6 +4386,7 @@ fn issue312_assert_forced_prompt_before_writer_report(
     let rx_before_prompt = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_prompt + b"\r\nPassword: ".len(),
         "reader 收到受控交錯測試的 password prompt",
@@ -4366,6 +4416,7 @@ fn issue312_assert_forced_prompt_before_writer_report(
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(password_reply);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + expected_password_reply_len,
         label,
@@ -4384,6 +4435,7 @@ fn issue312_assert_forced_prompt_before_writer_report(
         let tail_text = String::from_utf8_lossy(password_reply_tail).into_owned();
         rig.device.push_rx(password_reply_tail);
         wait_controlled_rx(
+            &rig.service,
             &rig.device,
             tail_rx_start + password_reply_tail.len(),
             "reader 已消耗 writer 回報前的後續 prompt 尾隨空白 chunk",
@@ -4576,7 +4628,8 @@ fn issue312_hold_writer_before_human_report(rx: &RxShared) -> (Receiver<()>, Sen
             return;
         }
         let _ = reached_tx.send(());
-        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        // 測試決定性（二）T3：刻意停住的 writer 宣告為 stall。
+        let _ = sw_pal::fakes::settle::stall_recv("issue312 writer human 回報前停住", &release_rx);
     })));
     (reached_rx, release_tx)
 }
@@ -4728,6 +4781,7 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
     let rx_before_prompt = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_prompt + b"\r\nPassword: ".len(),
         "reader 收到 password prompt",
@@ -4742,7 +4796,7 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
         let total = rx.total_bytes();
         let rx_start = rig.device.rx_bytes_read();
         rig.device.push_rx(bytes);
-        wait_controlled_rx(&rig.device, rx_start + bytes.len(), label);
+        wait_controlled_rx(&rig.service,&rig.device, rx_start + bytes.len(), label);
         assert!(
             rx.wait_for_reader_snapshot_for_test(
                 total + bytes.len() as u64,
@@ -4767,7 +4821,8 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
                 return;
             }
             let _ = os_reached_tx.send(());
-            let _ = os_release_rx.recv_timeout(Duration::from_secs(10));
+            // 測試決定性（二）T3：刻意停在 OS submit 內的 writer 宣告為 stall。
+            let _ = sw_pal::fakes::settle::stall_recv("issue312 OS submit 內停住", &os_release_rx);
         }));
         rig.device
             .script_write(vec![FakeWriteStep::BlockForever]);
@@ -4783,7 +4838,7 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
     // writer 停在 OS submit 內：密碼窗口已開、TX 邊界尚未登錄。
     if hold_before_line_finish {
         os_reached
-            .recv_timeout(Duration::from_secs(3))
+            .recv_progress(Duration::from_secs(3))
             .expect("writer 未進入密碼行的 OS submit");
     } else {
         assert!(
@@ -4842,7 +4897,7 @@ fn issue312_assert_prompt_before_human_tx_boundary(case: Issue312EarlyPromptCase
     }
     // writer 已寫出、行尾已結算，停在回報前。
     report_reached
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("writer 到達 human 回報前停點");
     assert_boundary("writer 回報前");
     issue312_wait_tx(&rig.device, tx_start + b"vim\n".len(), "密碼行已交 OS");
@@ -5231,6 +5286,7 @@ fn issue312_line_buffer_prompt_after_line_finish_before_writer_report_completes_
     let rx_before_prompt = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_prompt + b"\r\nPassword: ".len(),
         "reader 收到 password prompt",
@@ -5244,7 +5300,7 @@ fn issue312_line_buffer_prompt_after_line_finish_before_writer_report_completes_
     line_console.push_input(b"vim\r");
     // writer 已寫出、行尾已結算、post-line drain 已做，停在回報前。
     report_reached
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("writer 到達 human 回報前停點");
     issue312_wait_tx(&rig.device, tx_start + b"vim\n".len(), "密碼行已交 OS");
     let (reply_start, reply_total_start) =
@@ -5256,6 +5312,7 @@ fn issue312_line_buffer_prompt_after_line_finish_before_writer_report_completes_
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(password_reply.as_bytes());
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + password_reply.len(),
         "reader 已處理行尾結算後、writer 回報前的 echo 與 prompt",
@@ -5366,6 +5423,7 @@ fn issue312_line_buffer_batched_vim_after_secret_reopens_interactive_at_executio
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before + b"\r\nPassword: ".len(),
         "reader 收到批次 vim prompt",
@@ -5383,6 +5441,7 @@ fn issue312_line_buffer_batched_vim_after_secret_reopens_interactive_at_executio
     let rx_before_echo = rig.device.rx_bytes_read();
     rig.device.push_rx(b"vim\r\nroot@t:/# ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_echo + b"vim\r\nroot@t:/# ".len(),
         "writer 回報後 fake DUT 才回傳第一個 vim echo 與 prompt",
@@ -5432,6 +5491,7 @@ fn issue312_line_buffer_vim_queued_before_prompt_is_secret_at_execution() {
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"root@t:/# Password: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before + b"root@t:/# Password: ".len(),
         "reader 發布前景完成提示與新密碼窗口",
@@ -5445,6 +5505,7 @@ fn issue312_line_buffer_vim_queued_before_prompt_is_secret_at_execution() {
     let rx_before_echo = rig.device.rx_bytes_read();
     rig.device.push_rx(b"vim\r\nroot@t:/# ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_echo + b"vim\r\nroot@t:/# ".len(),
         "writer 回報後 fake DUT 才回傳排隊 vim echo 與 prompt",
@@ -5480,7 +5541,7 @@ fn issue312_split_utf8_prompt_and_isolated_cr_masking() {
     let device = serial.add_device(REAL_A);
     let event = event_rig();
     support::install_shell_replies(&device);
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -5491,6 +5552,7 @@ fn issue312_split_utf8_prompt_and_isolated_cr_masking() {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        event.service_clock(),
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
@@ -5512,13 +5574,13 @@ fn issue312_split_utf8_prompt_and_isolated_cr_masking() {
     // 跨 chunk 分段 UTF-8："密" 是 0xE5 0xAF 0x86
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\n\xe5");
-    wait_controlled_rx(&rig.device, rx_before + 3, "第一段 utf8 chunk");
+    wait_controlled_rx(&rig.service,&rig.device, rx_before + 3, "第一段 utf8 chunk");
     rig.service.settle();
 
     let rx_before2 = rig.device.rx_bytes_read();
     let chunk2 = [b"\xaf\x86".as_slice(), "碼: ".as_bytes()].concat();
     rig.device.push_rx(&chunk2);
-    wait_controlled_rx(&rig.device, rx_before2 + chunk2.len(), "第二段 utf8 chunk 拼出完整提示");
+    wait_controlled_rx(&rig.service,&rig.device, rx_before2 + chunk2.len(), "第二段 utf8 chunk 拼出完整提示");
     issue312_wait_console_prompt(&console, "密碼: ".as_bytes());
     rig.service.settle();
 
@@ -5539,6 +5601,7 @@ fn issue312_split_utf8_prompt_and_isolated_cr_masking() {
     let rx_before_echo = rig.device.rx_bytes_read();
     issue312_push_secret_echo(&rig, secret);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_echo + secret.len() + 2,
         "reader 收到分段 UTF-8 後的 secret echo",
@@ -5570,7 +5633,7 @@ fn issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx() {
     let mut rx_seen = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     rx_seen += b"\r\nPassword: ".len();
-    wait_controlled_rx(&rig.device, rx_seen, "reader 收到第一個 password prompt");
+    wait_controlled_rx(&rig.service,&rig.device, rx_seen, "reader 收到第一個 password prompt");
     issue312_wait_console_prompt(&console, b"Password: ");
     rig.service.settle();
 
@@ -5583,20 +5646,20 @@ fn issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx() {
     );
     issue312_push_secret_echo(&rig, ISSUE312_HUMAN_SECRET);
     rx_seen += ISSUE312_HUMAN_SECRET.len() + 2;
-    wait_controlled_rx(&rig.device, rx_seen, "reader 收到第一個 secret echo");
+    wait_controlled_rx(&rig.service,&rig.device, rx_seen, "reader 收到第一個 secret echo");
     rig.service.settle();
     issue312_wait_secret_event(&rig, &[ISSUE312_HUMAN_SECRET]);
 
     rig.device.push_rx(b"\r\nPassword: ");
     rx_seen += b"\r\nPassword: ".len();
-    wait_controlled_rx(&rig.device, rx_seen, "reader 收到第二個 password prompt");
+    wait_controlled_rx(&rig.service,&rig.device, rx_seen, "reader 收到第二個 password prompt");
     issue312_wait_console_prompt(&console, b"Password: ");
     rig.service.settle();
 
     armed.store(true, Ordering::SeqCst);
     rig.device.push_rx(b"\r");
     cr_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("reader 已清除提示狀態；actor 尚未收到獨立 CR event");
     let ordinary = b"ordinary-after-reader-cr\r";
     console.push_input(ordinary);
@@ -5609,7 +5672,7 @@ fn issue312_reader_cr_clears_prompt_before_actor_and_preserves_general_tx() {
         .send(())
         .expect("釋放 isolated CR reader barrier");
     rx_seen += 1;
-    wait_controlled_rx(&rig.device, rx_seen, "actor 收到獨立 CR event");
+    wait_controlled_rx(&rig.service,&rig.device, rx_seen, "actor 收到獨立 CR event");
     rig.service.settle();
 
     assert_eq!(
@@ -5638,6 +5701,7 @@ fn issue312_raw_password_without_enter_settles_meta_on_disconnect() {
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before + b"\r\nPassword: ".len(),
         "reader 收到 password prompt",
@@ -5674,6 +5738,7 @@ fn issue312_raw_password_without_enter_settles_meta_on_disconnect() {
     rig.service.settle();
     rig.device.release_rx_reads();
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_rx_start + partial_secret.len() + 2,
         "結算後 reader 遮罩未完成密碼的 echo",
@@ -5736,7 +5801,7 @@ fn issue312_disconnect_halfway_clears_password_state_for_reconnect() {
 
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
-    wait_controlled_rx(&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 password prompt");
+    wait_controlled_rx(&rig.service,&rig.device, rx_before + b"\r\nPassword: ".len(), "reader 收到 password prompt");
     issue312_wait_console_prompt(&console, b"Password: ");
     rig.service.settle();
 
@@ -5769,6 +5834,7 @@ fn issue312_disconnect_halfway_clears_password_state_for_reconnect() {
     rig.service.settle();
     rig.device.release_rx_reads();
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_rx_start + ISSUE312_PARTIAL_SECRET.len() + b"\r\n".len(),
         "detach 結算後 reader 遮罩 partial echo",
@@ -5823,7 +5889,7 @@ fn issue312_reader_actor_console_interleave_masks_raw_password_before_rx_deliver
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     prompt_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("reader 已讀取提示；actor 尚未收到該 RX event");
     release_reader
         .send(())
@@ -5838,6 +5904,7 @@ fn issue312_reader_actor_console_interleave_masks_raw_password_before_rx_deliver
     );
     issue312_push_secret_echo(&rig, ISSUE312_HUMAN_SECRET);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len() + ISSUE312_HUMAN_SECRET.len() + 2,
         "reader 發布 prompt 與遮罩後的 raw password echo",
@@ -5879,7 +5946,7 @@ fn issue312_reader_actor_console_interleave_masks_line_buffer_password_before_rx
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     prompt_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("reader 已讀取提示；actor 尚未收到該 RX event");
     release_reader
         .send(())
@@ -5893,6 +5960,7 @@ fn issue312_reader_actor_console_interleave_masks_line_buffer_password_before_rx
         "reader 發布提示前送出 line-buffer password",
     );
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len() + ISSUE312_HUMAN_SECRET.len() + b"\r\nroot@t:/# ".len(),
         "reader 發布 prompt 與遮罩後的 line-buffer password echo",
@@ -5927,7 +5995,7 @@ fn issue312_invalid_utf8_before_password_prompt_does_not_disable_masking() {
     let prompt = b"\xffPassword: ";
     rig.device.push_rx(prompt);
     prompt_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("reader 已讀取含無效 byte 的提示；actor 尚未收到該 RX event");
     release_reader
         .send(())
@@ -5941,6 +6009,7 @@ fn issue312_invalid_utf8_before_password_prompt_does_not_disable_masking() {
     );
     issue312_push_secret_echo(&rig, ISSUE312_HUMAN_SECRET);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + prompt.len() + ISSUE312_HUMAN_SECRET.len() + 2,
         "reader 收到 password echo",
@@ -5973,6 +6042,7 @@ fn issue312_buffered_crlf_cannot_revoke_human_echo_mask() {
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len(),
         "reader 收到 password prompt",
@@ -6005,6 +6075,7 @@ fn issue312_buffered_crlf_cannot_revoke_human_echo_mask() {
     );
     issue312_push_secret_echo(&rig, ISSUE312_HUMAN_SECRET);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         pending_rx_start + 2 + ISSUE312_HUMAN_SECRET.len() + 2,
         "reader 依序消耗 submit 前 CRLF 與 password echo",
@@ -6041,6 +6112,7 @@ fn issue312_detaching_second_console_does_not_settle_raw_owner_secret() {
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len(),
         "reader 收到雙 console password prompt",
@@ -6072,6 +6144,7 @@ fn issue312_detaching_second_console_does_not_settle_raw_owner_secret() {
     );
     issue312_push_secret_echo(&rig, "first-part-second-part");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len() + b"first-part-second-part\r\n".len(),
         "reader 收到雙 console password echo",
@@ -6109,6 +6182,7 @@ fn issue312_natural_disconnect_settles_meta_with_human_source() {
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len(),
         "reader 收到自然斷線測試的 password prompt",
@@ -6124,6 +6198,7 @@ fn issue312_natural_disconnect_settles_meta_with_human_source() {
     );
     issue312_push_secret_echo(&rig, "natural-secret-312");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len() + b"natural-secret-312\r\n".len(),
         "reader 收到未完成 password 的 echo",
@@ -6175,7 +6250,7 @@ fn issue312_raw_line_latches_prompt_seen_after_first_byte() {
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     prompt_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("reader 已讀取提示；actor 尚未收到該 RX event");
     release_reader
         .send(())
@@ -6190,6 +6265,7 @@ fn issue312_raw_line_latches_prompt_seen_after_first_byte() {
     rig.service.settle();
     issue312_push_secret_echo(&rig, secret);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len() + secret.len() + 2,
         "reader 收到完整 raw password echo",
@@ -6252,7 +6328,7 @@ fn issue312_line_buffer_open_line_latches_prompt_before_enter() {
     });
     rig.device.push_rx(b"\r\nPassword: ");
     prompt_seen
-        .recv_timeout(Duration::from_secs(3))
+        .recv_progress(Duration::from_secs(3))
         .expect("reader 已讀取 password prompt；actor 尚未收到 RX event");
     release_reader
         .send(())
@@ -6266,6 +6342,7 @@ fn issue312_line_buffer_open_line_latches_prompt_before_enter() {
     );
     issue312_push_secret_echo(&rig, secret);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len() + secret.len() + 2,
         "reader 收到 line-buffer password echo",
@@ -6296,6 +6373,7 @@ fn issue312_buffered_prefix_crlf_same_rx_chunk_keeps_echo_mask_armed() {
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len(),
         "reader 收到 password prompt",
@@ -6328,11 +6406,12 @@ fn issue312_buffered_prefix_crlf_same_rx_chunk_keeps_echo_mask_armed() {
         "送出 human password 與 Enter",
     );
     let echo_start = rx_start + b"\r\nPassword: ".len();
-    wait_controlled_rx(&rig.device, echo_start + 3, "reader 先排空密碼 TX 前已緩衝的前綴與 CRLF");
+    wait_controlled_rx(&rig.service,&rig.device, echo_start + 3, "reader 先排空密碼 TX 前已緩衝的前綴與 CRLF");
     rig.service.settle();
     let echo = [ISSUE312_HUMAN_SECRET.as_bytes(), b"\r\n"].concat();
     rig.device.push_rx(&echo);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_start + 3 + echo.len(),
         "密碼窗口遮罩經過 CRLF barrier 後的真正 password echo",
@@ -6368,6 +6447,7 @@ fn issue312_buffered_prefix_crlf_across_rx_chunks_keeps_echo_mask_armed() {
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPassword: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"\r\nPassword: ".len(),
         "reader 收到 password prompt",
@@ -6378,7 +6458,7 @@ fn issue312_buffered_prefix_crlf_across_rx_chunks_keeps_echo_mask_armed() {
     let tx_start = rig.device.tx_len();
     let echo_start = rx_start + b"\r\nPassword: ".len();
     rig.device.push_rx(b"m");
-    wait_controlled_rx(&rig.device, echo_start + 1, "reader 先收到密碼 TX 前的前綴 byte");
+    wait_controlled_rx(&rig.service,&rig.device, echo_start + 1, "reader 先收到密碼 TX 前的前綴 byte");
     rig.device.hold_rx_reads();
     rig.device.push_rx(b"\r\n");
     console.push_input(&[ISSUE312_HUMAN_SECRET.as_bytes(), b"\r"].concat());
@@ -6389,9 +6469,10 @@ fn issue312_buffered_prefix_crlf_across_rx_chunks_keeps_echo_mask_armed() {
     );
     rig.device.release_rx_reads();
     rig.service.settle();
-    wait_controlled_rx(&rig.device, echo_start + 3, "reader 收到前綴後 CRLF");
+    wait_controlled_rx(&rig.service,&rig.device, echo_start + 3, "reader 收到前綴後 CRLF");
     issue312_push_secret_echo(&rig, ISSUE312_HUMAN_SECRET);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         echo_start + 3 + ISSUE312_HUMAN_SECRET.len() + 2,
         "reader 收到跨 chunk 的真正 password echo",
@@ -6439,6 +6520,7 @@ fn issue312_line_buffer_filters_echo_per_line_in_one_input_chunk() {
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"Password: ".len(),
         "reader 收到 line-buffer 多行測試的 password prompt",
@@ -6454,6 +6536,7 @@ fn issue312_line_buffer_filters_echo_per_line_in_one_input_chunk() {
     let response_len = ISSUE312_HUMAN_SECRET.len() + b"\r\nroot@t:/# ".len()
         + b"OK\r\nroot@t:/# ".len();
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_start + b"Password: ".len() + response_len,
         "reader 收到 secret 與一般命令的 DUT echo",
@@ -6494,7 +6577,7 @@ fn issue312_set_profile_updates_password_regex() {
     let serial = FakeSerialBackend::new();
     let device = serial.add_device(REAL_A);
     let event = event_rig();
-    let service = ServiceRig::build_with_env_serial_console_observers_and_paths(
+    let service = ServiceRig::build_with_env_serial_console_observers_clock_and_paths(
         RigSpec {
             yaml: profile,
             devices: vec![(BY_ID_A.into(), REAL_A.into())],
@@ -6505,6 +6588,7 @@ fn issue312_set_profile_updates_password_regex() {
         env,
         serial as Arc<dyn SerialBackend>,
         vec![event.engine.clone()],
+        event.service_clock(),
         RigPathStyle::Native,
     );
     support::wait_until("動態 COM0 session 建立", || {
@@ -6553,6 +6637,7 @@ fn issue312_set_profile_updates_password_regex() {
     let rx_before = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\nPasscode: ");
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before + b"\r\nPasscode: ".len(),
         "reader 收到新 profile 的 passcode prompt",
@@ -6576,6 +6661,7 @@ fn issue312_set_profile_updates_password_regex() {
     let rx_before_echo = rig.device.rx_bytes_read();
     issue312_push_secret_echo(&rig, secret);
     wait_controlled_rx(
+        &rig.service,
         &rig.device,
         rx_before_echo + secret.len() + 2,
         "reader 收到 profile 切換後的 passcode echo",
@@ -6649,6 +6735,7 @@ fn issue311_secret_tx_auto_and_manual_records_match_contract_outer_shapes() {
     let prompt_start = manual.device.rx_bytes_read();
     manual.device.push_rx(b"Password: ");
     wait_controlled_rx(
+        &manual.service,
         &manual.device,
         prompt_start + b"Password: ".len(),
         "reader 收到 line-buffer secret_tx 契約測試提示",

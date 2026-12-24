@@ -262,7 +262,27 @@ impl ConsoleMux for WinConsoleMux {
         } else {
             Some(Duration::ZERO)
         };
-        if !poll_sockets(&mut descriptors, poll_timeout)? {
+        // 測試決定性（二）：真實 WSAPoll 也是靜止判定的停放點（hub 的附加條件經 hint 併入）。以零逾時 WSAPoll 同一組
+        // socket 判斷是否已有事件待處理；com0com 的到達經 mux waker 寫入喚醒 socket，同樣涵蓋。
+        #[cfg(feature = "test-fakes")]
+        let settle_park = {
+            let watched: Vec<_> = descriptors.iter().map(|d| (d.fd, d.events)).collect();
+            crate::fakes::settle::park(crate::fakes::settle::ParkSpec::new("ConsoleMux WSAPoll").pending(
+                move || {
+                    let mut probe: Vec<WSAPOLLFD> = watched
+                        .iter()
+                        .map(|&(fd, events)| WSAPOLLFD { fd, events, revents: 0 })
+                        .collect();
+                    // SAFETY: probe 為有效 WSAPOLLFD 陣列；零逾時不阻塞。停放守衛在 wait 返回前即 drop（drop 與本
+                    // 述詞同在追蹤器鎖下），故 socket 於述詞執行期間仍由 mux 持有。
+                    unsafe { WSAPoll(probe.as_mut_ptr(), probe.len() as u32, 0) > 0 }
+                },
+            ))
+        };
+        let polled = poll_sockets(&mut descriptors, poll_timeout);
+        #[cfg(feature = "test-fakes")]
+        drop(settle_park);
+        if !polled? {
             return Ok(events);
         }
         if descriptors[0].revents != 0 {

@@ -69,6 +69,8 @@ struct WalWritePauseState {
     paused_cond: Condvar,
     released: Mutex<bool>,
     released_cond: Condvar,
+    /// 測試決定性（二）T3：放行旗標的無鎖副本，供靜止判定的 stall 停放述詞讀取（放行之後即算忙）。
+    released_flag: Arc<AtomicBool>,
 }
 
 impl WalWritePauseState {
@@ -78,6 +80,7 @@ impl WalWritePauseState {
             paused_cond: Condvar::new(),
             released: Mutex::new(false),
             released_cond: Condvar::new(),
+            released_flag: Arc::default(),
         }
     }
 
@@ -88,6 +91,13 @@ impl WalWritePauseState {
             self.paused_cond.notify_all();
         }
 
+        // T3：測試刻意停住寫入端（reader／writer），放行之前不計入靜止。
+        let watched = Arc::clone(&self.released_flag);
+        let _settle = crate::fakes::settle::park(
+            crate::fakes::settle::ParkSpec::new("FakeWalFs 寫後暫停")
+                .stall()
+                .pending(move || watched.load(Ordering::SeqCst)),
+        );
         let mut r = self.released.lock().unwrap_or_else(|e| e.into_inner());
         while !*r {
             r = self
@@ -123,6 +133,7 @@ impl WalWritePauseState {
     fn release(&self) {
         let mut r = self.released.lock().unwrap_or_else(|e| e.into_inner());
         *r = true;
+        self.released_flag.store(true, Ordering::SeqCst);
         self.released_cond.notify_all();
     }
 }

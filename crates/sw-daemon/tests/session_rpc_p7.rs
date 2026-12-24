@@ -39,6 +39,8 @@ fn drive_clock(rig: &ServiceRig, stop: Arc<AtomicBool>) -> std::thread::JoinHand
     let mgr = rig.mgr.clone();
     std::thread::spawn(move || {
         while !stop.load(Ordering::SeqCst) {
+            // 測試決定性（二）T1：每一步推進之前先等靜止；20 ms 只是自由推進的步速上限（保留清單），不代表處理完成。
+            clock.settle("session_rpc_p7 drive_clock");
             clock.advance(Duration::from_secs(1));
             mgr.on_tick();
             std::thread::sleep(Duration::from_millis(20));

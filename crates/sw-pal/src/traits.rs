@@ -494,6 +494,11 @@ pub trait Clock: Send + Sync {
             }
         }
     }
+    /// 測試決定性（二）：此時鐘範圍內的靜止判定追蹤器（只在 test-fakes 存在；正式時鐘與未覆寫者為 `None`）。
+    #[cfg(feature = "test-fakes")]
+    fn settle_tracker(&self) -> Option<std::sync::Arc<crate::fakes::settle::SettleTracker>> {
+        None
+    }
     /// Unix wall clock（微秒，Task 0c）。無預設實作：每個 `impl Clock` 必須明確覆寫，漏實作即編譯失敗（P5 Task 0 雙審修正）。
     fn wall_unix_us(&self) -> i64;
     /// 本地 UTC offset（秒，Task 0c）；呼叫端應與 `wall_unix_us()` 在同一時刻取值。

@@ -17,6 +17,7 @@ use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::env::FakeEnv;
 use sw_pal::fakes::proc::FakeProcScan;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
+use sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
 use sw_pal::fakes::wal_fs::FakeWalFs;
 use sw_pal::traits::{
     ConsoleTransportFactory, DeviceInfo, FsOps, FsRead, HolderReport, HolderScanStatus, PalError,
@@ -417,7 +418,108 @@ pub fn install_shell_replies(dev: &FakeDevice) {
     );
 }
 
-/// 反覆檢查直到條件成立（真實時間；逾時 panic）。共用上限 10 秒。
+/// 測試決定性（二）T2：ServiceRig 的進展觀察點（WAL 序號、state 寫入次數、假裝置的 TX／RX 位元組數）。
+///
+/// 等待函式的實時安全網自最後一次進展起算（總計以 [`SETTLE_HARD_LIMIT`] 為限）：注入延遲（T4）或主機忙時，產品
+/// 仍在逐步處理就不算卡住；沒有任何進展時仍在原上限失敗。測試台自己的查詢不改變這些計數，輪詢本身不算進展；
+/// 假時鐘另計（[`FAKE_PROGRESS_BUDGET_NS`]）：只靠時間推進才會發生的事（例如期限）在到點之前沒有其他可觀察的變化，
+/// 而注入延遲下每推進一小步都要等 actor 處理完；但時鐘也可能被自由推進，所以只在預算之內算進展。
+pub struct RigProgress {
+    clock: Arc<FakeClock>,
+    wal: Arc<WalWriter>,
+    fs: Arc<RigFs>,
+    devices: Vec<FakeDevice>,
+}
+
+/// 一次等待中，假時鐘前進多少以內算是進展（產品最長的期限為 30 秒，取其兩倍）。
+const FAKE_PROGRESS_BUDGET_NS: u64 = 60_000_000_000;
+
+impl RigProgress {
+    fn now_ns(&self) -> u64 {
+        sw_pal::traits::Clock::mono_ns(&*self.clock)
+    }
+
+    fn key(&self) -> Vec<u64> {
+        let mut key = vec![self.wal.current_seq() as u64, self.fs.writes() as u64];
+        for dev in &self.devices {
+            key.push(dev.tx_len() as u64);
+            key.push(dev.rx_bytes_read() as u64);
+        }
+        key
+    }
+}
+
+thread_local! {
+    /// 本測試執行緒建立、仍存活的 rig（[`wait_until`] 沒有 rig 參數，由此取得進展觀察點；平行測試互不影響）。
+    static RIG_PROGRESS: std::cell::RefCell<Vec<std::sync::Weak<RigProgress>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 自最後一次進展起算的實時安全網。
+struct ProgressDeadline {
+    limit: Duration,
+    hard: Instant,
+    deadline: Instant,
+    last: Vec<Vec<u64>>,
+    /// 各 rig 開始等待時的假時間與最後一次看到的假時間。
+    clocks: (Vec<u64>, Vec<u64>),
+}
+
+impl ProgressDeadline {
+    fn new(limit: Duration) -> ProgressDeadline {
+        let now = Instant::now();
+        let clocks = rig_progress(RigProgress::now_ns);
+        ProgressDeadline {
+            limit,
+            hard: now + SETTLE_HARD_LIMIT.max(limit),
+            deadline: now + limit,
+            last: rig_progress(RigProgress::key),
+            clocks: (clocks.clone(), clocks),
+        }
+    }
+
+    fn expired(&mut self) -> bool {
+        let now = Instant::now();
+        let progress = rig_progress(RigProgress::key);
+        let clocks = rig_progress(RigProgress::now_ns);
+        let (start, last) = &self.clocks;
+        let clock_moved = clocks != *last
+            && clocks.iter().zip(start).all(|(now, start)| now.saturating_sub(*start) <= FAKE_PROGRESS_BUDGET_NS);
+        if progress != self.last || clock_moved {
+            self.last = progress;
+            self.clocks.1 = clocks;
+            self.deadline = (now + self.limit).min(self.hard);
+        }
+        now >= self.deadline
+    }
+}
+
+fn rig_progress<T>(read: impl Fn(&RigProgress) -> T) -> Vec<T> {
+    RIG_PROGRESS.with(|rigs| {
+        let mut rigs = rigs.borrow_mut();
+        rigs.retain(|rig| rig.strong_count() > 0);
+        rigs.iter().filter_map(std::sync::Weak::upgrade).map(|rig| read(&rig)).collect()
+    })
+}
+
+/// 登記本執行緒建立的 rig；回傳值由 rig 持有，rig 結束即不再列入。
+fn track_progress(
+    clock: &Arc<FakeClock>,
+    wal: &Arc<WalWriter>,
+    fs: &Arc<RigFs>,
+    devices: &BTreeMap<String, FakeDevice>,
+) -> Arc<RigProgress> {
+    let progress = Arc::new(RigProgress {
+        clock: clock.clone(),
+        wal: wal.clone(),
+        fs: fs.clone(),
+        devices: devices.values().cloned().collect(),
+    });
+    RIG_PROGRESS.with(|rigs| rigs.borrow_mut().push(Arc::downgrade(&progress)));
+    progress
+}
+
+/// 反覆檢查直到條件成立（真實時間；逾時 panic）。共用上限 10 秒，自最後一次進展起算（見 [`RigProgress`]）。
 pub fn wait_until(what: &str, cond: impl FnMut() -> bool) {
     wait_until_within(what, Duration::from_secs(10), cond);
 }
@@ -425,12 +527,49 @@ pub fn wait_until(what: &str, cond: impl FnMut() -> bool) {
 /// 同 [`wait_until`]，由呼叫端指定真實時間上限。目前沒有需要較長上限的呼叫點（原本唯一的 60 秒例外，根因是
 /// 測試推 FakeClock 的節奏而非等待太短，已改掉）。等待逾時先查「測試推時鐘的節奏是否把產品的假時間預算吃掉」，
 /// 不要因單次失敗就放寬上限（PR #278 十輪審查：10→60 秒曾一次套用到全部呼叫者）。
-pub fn wait_until_within(what: &str, limit: Duration, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + limit;
+pub fn wait_until_within(what: &str, limit: Duration, cond: impl FnMut() -> bool) {
+    assert!(poll_until(limit, cond), "等待逾時（{limit:?} 內沒有進展）：{what}");
+}
+
+/// 同 [`wait_until_within`]，但逾時回傳 `false`，由呼叫端附上自己的診斷。
+pub fn poll_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    let mut deadline = ProgressDeadline::new(limit);
     while !cond() {
-        assert!(Instant::now() < deadline, "等待逾時（{limit:?}）：{what}");
+        if deadline.expired() {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
+    true
+}
+
+/// 等產品端送來的明確事件；安全網與 [`wait_until_within`] 相同，自最後一次進展起算。
+pub trait RecvProgress<T> {
+    fn recv_progress(&self, limit: Duration) -> Result<T, crossbeam_channel::RecvTimeoutError>;
+}
+
+impl<T> RecvProgress<T> for crossbeam_channel::Receiver<T> {
+    fn recv_progress(&self, limit: Duration) -> Result<T, crossbeam_channel::RecvTimeoutError> {
+        let mut deadline = ProgressDeadline::new(limit);
+        loop {
+            match self.recv_timeout(Duration::from_millis(20)) {
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) if !deadline.expired() => {}
+                result => return result,
+            }
+        }
+    }
+}
+
+/// 自由推進假時鐘的驅動器走一步（T1：推進之前先等靜止）。
+///
+/// 靜止之後停留 2 ms 再推進：這是步速上限，也讓同時在等靜止的測試執行緒看得到這個靜止窗口（注入延遲下，推進之後
+/// 幾乎一直有工作在途）；停留期間測試可能送入新的刺激，所以推進之前再等一次。
+pub fn drive_clock_step(what: &str, clock: &FakeClock, manager: &SessionManager) {
+    clock.settle(what);
+    std::thread::sleep(Duration::from_millis(2));
+    clock.settle(what);
+    clock.advance(Duration::from_millis(10));
+    manager.on_tick();
 }
 
 /// 等整段 RX 發布的安全網（不是判定依據）。
@@ -500,6 +639,8 @@ pub struct ServiceRig {
     pub console: Option<Arc<RigPtyFactory>>,
     /// P8 Task 10：`with_flash` 的 flash 端點組件（其餘建構子為 `None`）。
     pub flash: Option<FlashParts>,
+    /// 測試決定性（二）T2：等待安全網的進展觀察點；持有即代表本 rig 仍列入。
+    _progress: Arc<RigProgress>,
 }
 
 /// h4t：`ServiceRig` 收尾的總等待上限（安全網，不是判定依據）。產品停止序加補送 `Shutdown` 共用這一個期限：
@@ -1266,6 +1407,8 @@ impl ServiceRig {
                 FakeClock::new()
             }
         });
+        // T1：測試執行緒每次推進假時鐘之前都先等到靜止；刻意不等者用 `advance_now` 並註明窗口由什麼保證。
+        clock.settle_on_advance();
         let wal = Arc::new(WalWriter::open(
             WalConfig {
                 dir: PathBuf::from(WAL_DIR),
@@ -1296,7 +1439,7 @@ impl ServiceRig {
             caps,
             wal: wal.clone(),
             registry: registry.clone(),
-            state: StateStore::spawn(PathBuf::from(STATE_PATH), fs.clone()),
+            state: StateStore::spawn_settled(PathBuf::from(STATE_PATH), fs.clone(), clock.settle_tracker()),
             loaded,
             load,
             clock: clock.clone(),
@@ -1337,6 +1480,7 @@ impl ServiceRig {
             test_device_allowlist: spec.allowlist,
             pid: RIG_PID,
         }));
+        let progress = track_progress(&clock, &wal, &fs, &devices);
         let rig = ServiceRig {
             svc,
             mgr,
@@ -1353,9 +1497,20 @@ impl ServiceRig {
             stderr_lines,
             console,
             flash: None,
+            _progress: progress,
         };
         for com in &spec.wait_ready {
             rig.wait_state(com, "READY");
+        }
+        if !rig.clock.is_threaded() {
+            // 動態偵測的 attach worker 在探測等待中自行推進假時鐘，停在等待點時算閒：靜止不代表偵測已完成。
+            // 這種時鐘下 worker 一定會自行走完，先等它們結束（刻意停住的開埠除外），測試才從固定的狀態開始。
+            wait_until("建置期間的 attach worker 結束", || {
+                rig.clock
+                    .settle_tracker()
+                    .running_units("attach ", sw_pal::traits::Clock::mono_ns(&*rig.clock))
+                    .is_empty()
+            });
         }
         rig.settle();
         rig
@@ -1516,19 +1671,28 @@ impl ServiceRig {
     }
 
     /// 等待背景寫入（state.json sticky 持久化、WAL META）穩定。
+    ///
+    /// 測試決定性（二）T1／T5：以靜止判定（actor、reader、TX、op lane、login、開埠與持久化工作者、state store 都停在
+    /// 等待點）取代「150 ms 內沒有新寫入」的固定睡眠；靜止前後的寫入計數相同才返回（安全網見 T2）。
+    ///
+    /// 限制：靜止只代表「目前假時刻沒有待處理的工作」。非 threaded 時鐘下，停在自推等待裡的執行緒（例如動態偵測、
+    /// 登入探測）算閒，返回時它的流程可能還沒走完；custody、event dispatcher、MCU probe 與測試自建的執行緒也不在
+    /// 追蹤範圍。要等某個流程的結果，請用 [`wait_until`] 等該結果本身。
     pub fn settle(&self) {
-        let mut last = (self.fs.writes(), self.wal.current_seq());
-        let mut stable_since = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            let now = (self.fs.writes(), self.wal.current_seq());
-            if now != last {
-                last = now;
-                stable_since = Instant::now();
-            } else if stable_since.elapsed() >= Duration::from_millis(150) {
+        // T2：寫入計數又變了代表仍有進展，重等一次靜止；卡住由內層的靜止等待判定（列出尚未處理完的項目）。
+        // 這裡只以總上限攔「每次靜止之後又有新寫入」的活鎖。
+        let deadline = Instant::now() + SETTLE_HARD_LIMIT;
+        loop {
+            let before = (self.fs.writes(), self.wal.current_seq());
+            self.clock.settle("ServiceRig::settle");
+            let after = (self.fs.writes(), self.wal.current_seq());
+            if after == before {
                 return;
             }
+            assert!(
+                Instant::now() < deadline,
+                "ServiceRig::settle：{SETTLE_HARD_LIMIT:?} 內寫入計數持續變動（state 寫入, WAL seq）{before:?} → {after:?}"
+            );
         }
     }
 
@@ -1548,10 +1712,10 @@ impl ServiceRig {
     }
 
     pub fn wait_state(&self, sel: &str, state: &str) {
-        // 上限與 `wait_until` 相同（10 s 實時安全網）；逾時時附上 session 列（state、last_error、重探欄位）、
+        // 上限與 `wait_until` 相同（10 s 實時安全網，自最後一次進展起算）；逾時時附上 session 列（state、last_error、重探欄位）、
         // 假時鐘與 daemon stderr 尾段，供定位「卡在哪個狀態、假時間是否已耗盡登入期限」（issue 352）。
         let limit = Duration::from_secs(10);
-        let deadline = Instant::now() + limit;
+        let mut deadline = ProgressDeadline::new(limit);
         loop {
             let row = self.session(sel);
             if row
@@ -1561,14 +1725,14 @@ impl ServiceRig {
             {
                 return;
             }
-            if Instant::now() >= deadline {
+            if deadline.expired() {
                 let row = row.map(|s| sw_proto::pyjson::dumps_dict(&s, &sw_proto::pyjson::RPC_WIRE));
                 let stderr_tail = {
                     let lines = self.stderr_lines.lock().unwrap_or_else(|e| e.into_inner());
                     lines[lines.len().saturating_sub(10)..].to_vec()
                 };
                 panic!(
-                    "等待逾時（{limit:?}）：{sel} state={state}；clock_ns={}；session={row:?}；stderr 尾段={stderr_tail:?}",
+                    "等待逾時（{limit:?} 內沒有進展）：{sel} state={state}；clock_ns={}；session={row:?}；stderr 尾段={stderr_tail:?}",
                     sw_pal::traits::Clock::mono_ns(&*self.clock),
                 );
             }
@@ -1841,7 +2005,7 @@ impl ServiceRig {
             windows_serial_console: None,
             wal: wal.clone(),
             registry: registry.clone(),
-            state: StateStore::spawn(PathBuf::from(STATE_PATH), fs.clone()),
+            state: StateStore::spawn_settled(PathBuf::from(STATE_PATH), fs.clone(), clock.settle_tracker()),
             loaded: LoadedState::default(),
             load,
             clock: clock.clone(),
@@ -1907,6 +2071,7 @@ impl ServiceRig {
             coord.set_admission(svc.admission().clone()),
             "set_admission 第一次應成功"
         );
+        let progress = track_progress(&clock, &wal, &fs, &devices);
         let rig = ServiceRig {
             svc,
             mgr,
@@ -1927,6 +2092,7 @@ impl ServiceRig {
                 coord,
                 console,
             }),
+            _progress: progress,
         };
         rig.settle();
         rig
