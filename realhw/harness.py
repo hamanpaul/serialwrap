@@ -91,6 +91,15 @@ def load_cfg(config_path: Path | None = None, *,
     return cfg
 
 
+def _subject_line(subject: Any) -> list[str]:
+    """C8：受測 daemon 的實作、版本、程式碼指紋；沒有量測時不輸出。"""
+    if not isinstance(subject, dict):
+        return []
+    reason = f"；實作無法判定：{subject['reason']}" if subject.get("reason") else ""
+    return [f"- 受測 daemon：{subject.get('implementation')} {subject.get('version')}"
+            f"（程式碼指紋 {subject.get('code_fingerprint')}{reason}）"]
+
+
 def render_report_md(meta: dict[str, Any], results: list[tuple[str, CaseResult]],
                      hints: dict[str, tuple[str, ...]]) -> str:
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
@@ -100,6 +109,7 @@ def render_report_md(meta: dict[str, Any], results: list[tuple[str, CaseResult]]
         "# realhw 實機穩定性報告",
         "",
         f"- 版本：{meta.get('version')}（git {meta.get('git')}）",
+        *_subject_line(meta.get("subject")),
         f"- tiers：{meta.get('tiers')}；開始：{meta.get('started_at')}",
         f"- 結果：PASS: {counts['PASS']}／FAIL: {counts['FAIL']}／SKIP: {counts['SKIP']}",
         "",

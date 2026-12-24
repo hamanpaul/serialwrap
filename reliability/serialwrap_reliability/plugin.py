@@ -85,6 +85,12 @@ class Plugin(PluginBase):
         if missing:
             raise ValueError(f"未知 case id：{','.join(missing)}")
 
+        # C8：受測 daemon 的身分；設了 candidate_bundle 而與它不同時整場拒跑。
+        daemon_subject, refusals = core.inspect_subject(cfg, preflight.get("daemon_status"))
+        if refusals:
+            self._release_benchlock()
+            raise PreflightRefused("preflight 拒跑：" + "；".join(refusals))
+
         head = subprocess.run(
             ["git", "-C", str(core.REPO_ROOT), "rev-parse", "--short", "HEAD"],
             check=False,
@@ -94,6 +100,7 @@ class Plugin(PluginBase):
         self.run_meta = {
             "version": str(preflight["deployed_version"]).strip(),
             "git": head,
+            "subject": daemon_subject,
             "tiers": "plugin",
             "started_at": dt.datetime.now().strftime("%y%m%d-%H%M%S"),
             "preflight_notes": list(preflight["problems"]) + list(preflight.get("notes", [])),
@@ -117,6 +124,12 @@ class Plugin(PluginBase):
                 "missing_caps": dict(self._missing_caps),
             },
         )
+
+    def _release_benchlock(self) -> None:
+        """拒跑時放掉 bench 鎖；之後 TestPilot 不會再呼叫任何收尾。"""
+        if self._benchlock_fd is not None:
+            os.close(self._benchlock_fd)
+            self._benchlock_fd = None
 
     def setup_env(self, case: dict[str, Any], topology: Any) -> bool:
         if self.ctx is None:

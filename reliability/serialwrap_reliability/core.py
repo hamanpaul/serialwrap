@@ -169,6 +169,15 @@ def resolved_exe(cfg: dict[str, Any]) -> str:
     return preflight.resolve_serialwrap_exe(cfg)[0]
 
 
+def inspect_subject(cfg: dict[str, Any], daemon_status: Any) -> tuple[dict[str, Any], list[str]]:
+    """受測 daemon 的身分與拒跑理由（與 ``candidate_bundle`` 不同時才有理由）。"""
+    ensure_realhw_importable()
+    from realhw import subject
+
+    identity, refusals, _live = subject.inspect(cfg, resolved_exe(cfg), daemon_status)
+    return identity, refusals
+
+
 def side_cli(exe: str, endpoint: str | None) -> Any:
     """受測 daemon 的 CLI；設了 ``endpoint`` 時每次呼叫都帶 ``--endpoint``，不會連到預設 socket。"""
     from realhw import drivers
@@ -390,6 +399,7 @@ def run_preflight(cfg: dict[str, Any]) -> dict[str, Any]:
             "missing_caps": missing_caps,
             "deployed_version": deployed_version,
             "daemon_pid": daemon_status.get("pid"),
+            "daemon_status": daemon_status,
             "benchlock_fd": lock_fd,
             "cross_os_guard": cross_os_guard,
             "cross_os_detail": cross_os_detail,
