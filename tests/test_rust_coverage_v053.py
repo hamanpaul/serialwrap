@@ -1856,3 +1856,145 @@ def test_k6_run_rejects_a_damaged_llvm_cov_export_instead_of_cleaning_it(tmp_pat
     assert meta["run_ok"] is False
     assert any("損壞" in p for p in meta["problems"]), meta["problems"]
     assert not (out / "lcov.info").exists()
+
+
+# --------------------------------------------------------------------------------------
+# 扣除邊界：測試掛鉤的語法節點不得吞掉後面的產品碼，也不得把自己的分號或泛型欄位留在分母
+# --------------------------------------------------------------------------------------
+def _scan_one_file(tmp_path: Path, text: str):
+    rel = f"crates/{C1}/src/lib.rs"
+    _write(tmp_path, rel, text)
+    scan = _sub("rustsrc").scan_tree(tmp_path, crates=(C1,))
+    assert not scan.errors, scan.errors
+    return scan, rel
+
+
+def test_k1_trailing_semicolon_of_a_test_only_block_is_excluded_with_it(tmp_path):
+    text = """pub fn f() {
+    #[cfg(any(test, feature = "test-fakes"))] { let _a = 1; };
+    #[cfg(any(test, feature = "test-fakes"))]
+    {
+        let _b = 2;
+    };
+    done();
+}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    for needle in ("let _a = 1;", "let _b = 2;", "    };"):
+        assert scan.exclusion(rel, _ln(text, needle)), needle
+    assert scan.exclusion(rel, _ln(text, "done();")) is None
+
+
+BLOCK_STATEMENTS = {
+    "if": "if x { hook(); }",
+    "if_else": "if x { hook(); } else { hook2(); }",
+    "match": "match x { _ => hook() }",
+    "loop": "loop { break; }",
+    "while": "while x { hook(); }",
+    "for": "for _ in 0..1 { hook(); }",
+    "labelled_loop": "'a: loop { break 'a; }",
+    "unsafe_block": "unsafe { hook(); }",
+    "brace_macro": "trace_hook! { x }",
+}
+PREFIXED_FOLLOWERS = {"deref": "*p = 42;", "negation": "-1", "reference": "&42", "closure": "|a: u8| a"}
+
+
+@pytest.mark.parametrize("layout", ["next_line", "same_line"])
+@pytest.mark.parametrize(
+    "head,follower",
+    [(h, "deref") for h in sorted(BLOCK_STATEMENTS)] + [("if", f) for f in sorted(PREFIXED_FOLLOWERS) if f != "deref"],
+)
+def test_k1_unary_prefix_after_a_block_statement_stays_in_the_denominator(tmp_path, head, follower, layout):
+    """陳述式位置的區塊型運算式不接二元運算子：後面的 `*`、`-`、`&`、`|` 是下一段產品碼。"""
+    stmt, after = BLOCK_STATEMENTS[head], PREFIXED_FOLLOWERS[follower]
+    sep = "\n    " if layout == "next_line" else " "
+    text = f'pub fn f(x: bool, p: &mut i32) {{\n    #[cfg(feature = "test-fakes")]\n    {stmt}{sep}{after}\n}}\n'
+    scan, rel = _scan_one_file(tmp_path, text)
+    assert scan.exclusion(rel, _ln(text, after)) is None, text
+    if layout == "next_line":
+        assert scan.exclusion(rel, _ln(text, stmt)), text
+
+
+def test_k1_block_like_match_arm_body_does_not_swallow_the_next_arm(tmp_path):
+    text = """pub fn f(v: i32, x: bool) -> i32 {
+    match v {
+        #[cfg(feature = "test-fakes")]
+        1 => if x { 0 } else { 1 }
+        -1 => 2,
+        _ => 3,
+    }
+}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    assert scan.exclusion(rel, _ln(text, "1 => if x"))
+    assert scan.exclusion(rel, _ln(text, "-1 => 2,")) is None
+
+
+def test_k1_block_like_element_inside_brackets_still_takes_the_following_operator(tmp_path):
+    """引數／陣列元素位置的 `if` 仍可接二元運算子，整個元素一起扣除。"""
+    text = """pub fn f(x: bool) -> [i32; 2] {
+    [
+        #[cfg(feature = "test-fakes")]
+        if x { 1 } else { 2 }
+        - 1,
+        5,
+    ]
+}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    assert scan.exclusion(rel, _ln(text, "- 1,"))
+    assert scan.exclusion(rel, _ln(text, "5,")) is None
+
+
+def test_k1_statement_with_method_chain_or_struct_literal_is_still_excluded_to_its_semicolon(tmp_path):
+    text = """pub fn f(x: bool) {
+    #[cfg(feature = "test-fakes")]
+    match x { _ => hook() }
+        .finish();
+    #[cfg(feature = "test-fakes")]
+    total = S { a: 1 }
+        - 1;
+    keep();
+}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    assert scan.exclusion(rel, _ln(text, ".finish();"))
+    assert scan.exclusion(rel, _ln(text, "- 1;"))
+    assert scan.exclusion(rel, _ln(text, "keep();")) is None
+
+
+@pytest.mark.parametrize(
+    "following",
+    ["b > 0,", "b > -1,", "b > (0),", "c,"],
+)
+def test_k1_less_than_after_an_upper_case_name_is_a_comparison_not_a_generic(tmp_path, following):
+    text = f"""pub fn g(b: u32, c: bool) {{
+    h([
+        #[cfg(feature = "test-fakes")]
+        MAX < b,
+        {following}
+    ]);
+}}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    assert scan.exclusion(rel, _ln(text, "MAX < b,"))
+    assert scan.exclusion(rel, _ln(text, following)) is None, text
+
+
+def test_k1_generic_field_types_are_still_excluded_whole(tmp_path):
+    text = """pub struct S<'a> {
+    #[cfg(feature = "test-fakes")]
+    m: HashMap<K, Vec<u8>>,
+    #[cfg(feature = "test-fakes")]
+    f: Option<Box<dyn Fn(u8, u8) -> Vec<u8>>>,
+    #[cfg(feature = "test-fakes")]
+    g: Wrapper<'a, [u8; 4], { 1 }>,
+    after: u32,
+    #[cfg(feature = "test-fakes")]
+    last: PhantomData<(K, V)>
+}
+"""
+    scan, rel = _scan_one_file(tmp_path, text)
+    for needle in ("m: HashMap", "f: Option", "g: Wrapper", "last: Phantom"):
+        assert scan.exclusion(rel, _ln(text, needle)), needle
+    assert scan.exclusion(rel, _ln(text, "after: u32,")) is None

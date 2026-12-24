@@ -302,6 +302,12 @@ _BODY_KW = {"fn", "struct", "enum", "union", "trait", "impl", "mod", "macro_rule
 _SEMI_KW = {"use", "static", "type", "crate", "let"}
 _MODIFIERS = {"default", "unsafe", "async", "const", "extern", "safe"}
 _CONT_AFTER_BRACE = {".", "?", ";", ",", "+", "-", "*", "/", "%", "&", "|", "^", "==", "!=", "<", ">", "<=", ">=", "&&", "||"}
+# 區塊型運算式在陳述式／match 分支位置時，`}` 之後不接二元運算子（`*`、`-`、`&`、`|` 是下一段程式碼的開頭）
+_BLOCK_HEADS = {"if", "match", "loop", "while", "for", "unsafe"}
+_AFTER_BLOCK_STMT = {".", "?", ";", ","}
+# 泛型的閉合 `>` 之後只會出現這些；其他（運算元）表示 `<`／`>` 其實是比較運算子
+_AFTER_GENERIC = {",", ")", "]", "}", ";", "=", ">", "+", "::", "{", "|", ":"}
+_AFTER_GENERIC_WORDS = {"for", "where", "as"}
 
 
 class ScanError(Exception):
@@ -329,7 +335,10 @@ def _node_extent(toks: Tokens, j: int) -> int:
         raise ScanError("屬性後沒有可判定的語法節點")
     kw = text[k]
     if kind[k] == PUNCT and kw == "{":
-        return match[k]
+        end = match[k]
+        if end + 1 < n and kind[end + 1] == PUNCT and text[end + 1] == ";":
+            end += 1  # 區塊陳述式緊接的 `;` 屬同一陳述式
+        return end
     if kind[k] == ID and kw in _BODY_KW:
         return _scan_body(toks, k)
     if kind[k] == ID and kw in _SEMI_KW or (kind[k] == ID and kw == "const"):
@@ -373,6 +382,62 @@ def _scan_semi(toks: Tokens, k: int) -> int:
     raise ScanError("陳述式沒有結尾")
 
 
+def _stmt_position(toks: Tokens, j: int) -> bool:
+    """節點（起於 j）跳過前面的屬性後緊接 `{`、`}`、`;` 或檔頭：位於陳述式位置。"""
+    k = j - 1
+    while k >= 0 and toks.kind[k] == PUNCT and toks.text[k] == "]" and k in toks.match:
+        o = toks.match[k] - 1
+        if o >= 0 and toks.text[o] == "!":
+            o -= 1
+        if o < 0 or toks.text[o] != "#":
+            break
+        k = o - 1
+    return k < 0 or (toks.kind[k] == PUNCT and toks.text[k] in ("{", "}", ";"))
+
+
+def _block_like_start(toks: Tokens, s: int) -> bool:
+    """s 起的運算式是否為區塊型：`if`／`match`／迴圈（含標籤）、`unsafe` 與裸區塊、大括號巨集呼叫。"""
+    n, kind, text = len(toks), toks.kind, toks.text
+    if s + 1 < n and kind[s] == LT and text[s + 1] == ":":
+        s += 2
+    if s >= n:
+        return False
+    if (kind[s] == ID and text[s] in _BLOCK_HEADS) or (kind[s] == PUNCT and text[s] == "{"):
+        return True
+    while s + 2 < n and kind[s] == ID and text[s + 1] == "::":
+        s += 2
+    return s + 2 < n and kind[s] == ID and text[s + 1] == "!" and kind[s + 2] == PUNCT and text[s + 2] == "{"
+
+
+def _closes_generic(toks: Tokens, p: int) -> bool:
+    """p 指向 `<`：找得到配對的 `>` 且其後的 token 只會跟在型別後面時才當泛型；否則當比較（少扣不多扣）。"""
+    n, kind, text, match = len(toks), toks.kind, toks.text, toks.match
+    depth, q = 0, p
+    while q < n:
+        if kind[q] == PUNCT:
+            t = text[q]
+            if t in _OPEN and q in match:
+                q = match[q] + 1
+                continue
+            if t == "<":
+                depth += 1
+            elif t == ">":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif t in _CLOSE or t in (";", "=>"):
+                return False
+        q += 1
+    if q >= n:
+        return False
+    nxt = q + 1
+    if nxt >= n:
+        return True
+    if kind[nxt] == PUNCT:
+        return text[nxt] in _AFTER_GENERIC
+    return kind[nxt] == ID and text[nxt] in _AFTER_GENERIC_WORDS
+
+
 def _scan_generic(toks: Tokens, j: int) -> int:
     """陳述式、match 分支、欄位、引數：在深度 0 遇到 `;`、`,`、`=>` 的區塊、或外層閉括號時結束。"""
     n = len(toks)
@@ -380,6 +445,7 @@ def _scan_generic(toks: Tokens, j: int) -> int:
     p = j
     angle = 0
     last = j
+    block_like = _stmt_position(toks, j) and _block_like_start(toks, j)
     while p < n:
         t, kd = text[p], kind[p]
         if kd == PUNCT:
@@ -398,9 +464,12 @@ def _scan_generic(toks: Tokens, j: int) -> int:
                     if end + 1 < n and text[end + 1] == ",":
                         end += 1
                     return end
+                block_like = _block_like_start(toks, q)  # match 分支本體比照陳述式
                 p += 1
                 continue
-            if t == "<" and p > j and (text[p - 1] == "::" or (kind[p - 1] == ID and text[p - 1][:1].isupper())):
+            if t == "<" and p > j and (
+                text[p - 1] == "::" or (kind[p - 1] == ID and text[p - 1][:1].isupper() and _closes_generic(toks, p))
+            ):
                 angle += 1
             elif t == ">" and angle > 0:
                 angle -= 1
@@ -414,7 +483,10 @@ def _scan_generic(toks: Tokens, j: int) -> int:
                     nt, nk = text[nxt], kind[nxt]
                     if nk == PUNCT and nt in _CLOSE:
                         return end
-                    cont = (nk == ID and nt in ("else", "as")) or (nk == PUNCT and nt in _CONT_AFTER_BRACE)
+                    if block_like:
+                        cont = (nk == ID and nt == "else") or (nk == PUNCT and nt in _AFTER_BLOCK_STMT)
+                    else:
+                        cont = (nk == ID and nt in ("else", "as")) or (nk == PUNCT and nt in _CONT_AFTER_BRACE)
                     if not cont:
                         return end
                 p = end + 1
