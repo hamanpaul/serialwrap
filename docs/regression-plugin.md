@@ -5,18 +5,29 @@
 
 ## 安裝與執行
 
-```bash
-# 一次性：裝進 TestPilot venv（editable、dev-only；release wheel 零改動）
-~/.local/share/testpilot/.venv/bin/pip install -e regression/
+需 `testpilot-core` 1.0（SDK 2.0，Python ≥ 3.11）。舊環境（0.x）曾裝過本 plugin 時，1.0.0 的安裝程式會停下來（本套件在子目錄且不發佈，不列進 manifest）；升級請先將舊的 `~/.local/share/testpilot/.venv` 改名備份，執行 1.0.0 安裝程式，再用 `uv pip install` 裝回（新環境沒有 `pip`，原本的 `.venv/bin/pip install` 不能用）：
 
-testpilot list-plugins                    # 應出現 serialwrap_regression
+```bash
+# 舊環境升級才需要：先備份舊 venv 再跑 testpilot 1.0.0 安裝程式
+mv ~/.local/share/testpilot/.venv ~/.local/share/testpilot/.venv.bak-0x
+# （執行 testpilot 1.0.0 安裝程式後）
+
+# 一次性：裝進 TestPilot 1.0 venv（editable、dev-only；release wheel 零改動）
+uv pip install --python ~/.local/share/testpilot/.venv/bin/python -e regression/
+
+testpilot list-plugins                    # 零警告列出 serialwrap_regression
 testpilot list-cases serialwrap_regression
-testpilot run serialwrap_regression                            # 全套（destructive 依 gate 記 SKIP）
-testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case
+testpilot run serialwrap_regression                            # 全套（未解鎖破壞性於 prepare_run 排除並逐支列於報告）
+testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case（點名未解鎖破壞性會丟例外拒跑）
 ```
 
 - **何時跑**：改動 sw_core／daemon 行為後（非破壞集，分鐘級）；發版前（含 destructive 全跑）。
-- **報告**：`~/b-log/regression-reports/tp-<ts>/report.md`／`report.json`，每條列 family、對應 issues、分類與 evidence 連結。Stage 3 A/B 執行時目錄名另以本側資源標記結尾（`tp-<ts>-<標記>`，見下節）。
+- **排除、執行中略過與結束碼（N1／N2／N3／N5）**：
+  - `allow_destructive: false` 預設執行全套時，破壞性案例於 `prepare_run()` 排除並逐支列於報告「未執行：破壞性未解鎖」；以 `--case` 顯式點名未解鎖破壞性案例會丟出例外並以非 0（exit 3）拒跑，絕不顯示通過。
+  - 事先可判定的能力缺項（如缺 `human_frontend`、少於兩塊板 `second_board`、Windows 缺 `posix_throwaway_daemon`）於 `prepare_run()` 排除，列於報告「環境不支援：<能力>」（兩塊板為「環境不支援：需要兩塊板」）；執行中才發現的 SKIP（如缺 `base64`、`broken_by`）維持 `FailEnv` 與失敗的結束碼（exit 1）。
+  - 結束碼只反映實際執行的案例（實際執行全過 → exit 0）；全部案例都被排除時結束碼為非 0（exit 3）且報告標示 FAIL。
+  - 報告總結分開列「通過、失敗、環境不支援、破壞性未解鎖、執行中略過」五類，五類加總必須等於案例總數，否則整場失敗。
+- **報告**：`~/b-log/regression-reports/tp-<ts>/report.md`／`report.json`（不再含 `meta.fw_ver`），每條列 family、對應 issues、分類與 evidence 連結。Stage 3 A/B 執行時目錄名另以本側資源標記結尾（`tp-<ts>-<標記>`，見下節）。
 - **bench 互斥**：regression、reliability 與 wifi_llapi 共用 `bench_lock_path`。Linux 未設定時使用 `~/.local/state/serialwrap/bench.lock`；Windows 必須設定可由所有測試套件共同開啟的 lock 路徑。若測試跨越 WSL 與 Windows，兩邊檔案鎖互不相通；請在 regression 根組態或 reliability 的 `serialwrap_reliability` 區段設定 `cross_os_probe_argv` 執行另一側唯讀 `serialwrap session list`。probe 回報裝置被持有時 preflight 拒跑；無法確認時記錄 `unknown`，由擁有者排程避免重疊（OD-10）。
 - **Windows 能力式執行**：Windows preflight 檢查 pinned CLI、daemon／doctor／WAL／板卡 READY、版本及 bench lock。缺少 `tmux`、`usbipd`、systemd、POSIX throwaway daemon 或 POSIX PTY 孤兒回收能力，會讓相依 case 以 `cap_missing:<capability>` 記為 SKIP；不相依的 case 照常執行。`human_frontend: auto` 在 Windows 選 loopback Telnet frontend，因此一般 F5 console、U-Boot、realhw console 與長跑 human 輸入可使用 Telnet；POSIX PTY 孤兒語意案例會能力式 SKIP。#224 的 WAL range 模式 `truncated=true` 代表**還有下一頁**，不是紀錄遺失。
 - **背景啟動注意**：preflight 以平台行程快照掃描 pytest、serialwrapd 與 testpilot；Windows 使用 ToolHelp 與 CIM／WMIC 命令列資料。相關行程的命令列無法取得時會回報證據不足並拒跑；`testpilot.exe run` 也會辨識為進行中的測試。
@@ -32,7 +43,7 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case
 | `human_frontend` | `auto` | `auto` 在 POSIX 選 tmux/minicom，在 Windows 選 loopback Telnet；亦可指定 `tmux` 或 `telnet` |
 | `com0com_control_argv` | 未設定 | F4 issue 300 的 owner-provided helper argv；須只操作指定 pair，且 `reconnect` 必須冪等，讓 disconnect 逾時／失敗後的 finally 清理可安全重試；缺少時 `f4-usb-fast-reattach` 以 SKIP 結束，不算 PASS |
 | `cross_os_probe_argv` | `[]` | regression 根組態與 reliability 的 `serialwrap_reliability` 區段皆可設定；輸出須有 `sessions` 陣列，依實體 serial／`device_by_id` 比對，不依賴 COM 編號；持有時拒跑，無法確認時記錄守衛狀態（OD-10） |
-| `allow_destructive` | `false` | `true` 才實跑 F9（reboot）／F10（throwaway 交接）；否則記 SKIP（`destructive_gated`） |
+| `allow_destructive` | `false` | `true` 才實跑 F9（reboot）／F10（throwaway 交接）；否則預設執行於 `prepare_run()` 排除並逐支列於「未執行：破壞性未解鎖」，`--case` 點名則丟例外拒跑 |
 | `boards` | COM0=prpl、COM1=bcm | bench 板卡（com／alias／serial／platform） |
 | `candidate_bundle` | 未設定 | 候選安裝包目錄。設了就把受測 daemon 的實作、版本、程式碼指紋、執行檔雜湊與它的 `release-manifest.json` 逐項比對，任一項不同或量不到 → 整場拒跑 |
 | `reboot_cmd` | `reboot` | 宣稱重開的案例送出的板端指令；第一個字不是 `reboot` 時，daemon 不會預先開啟 boot quiet window |

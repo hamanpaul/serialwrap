@@ -63,8 +63,9 @@ VALID_CONTEXT = {
     "run_id": "pd-producers-run",
 }
 MISSING_CAPS = {"human_frontend": "cap_missing:human_frontend", "supervisor_runtime": "cap_missing:supervisor_runtime"}
-# regression 替身案例：非破壞性 PASS／FAIL、需 human_frontend（能力缺項 SKIP）、破壞性（testbed 未解鎖 SKIP）。
-REG_CASES = ("f1-limits-queryable", "f1-newline-rejected", "f5-deferred-bytes-flushed", "f4-usb-fast-reattach")
+# regression 替身案例：非破壞性 PASS／FAIL、需 human_frontend（N2 於 prepare_run 排除為環境不支援）。
+# N1：--case 點名未解鎖破壞性案例時會直接拒跑（不進執行佇列），另由專門測試覆蓋。
+REG_CASES = ("f1-limits-queryable", "f1-newline-rejected", "f5-deferred-bytes-flushed")
 REG_RESULTS = {"f1-newline-rejected": {"verdict": "FAIL", "category": "test", "reason_code": "fake_fail",
                                        "reason": "替身 FAIL"}}
 
@@ -740,8 +741,14 @@ _VOLATILE_META = frozenset({"started_at", "started_at_utc", "deployed_content", 
 _REG_BASELINE_RESULTS = [
     ('f1-limits-queryable', 'PASS', ''),
     ('f1-newline-rejected', 'FAIL', 'fake_fail'),
-    ('f5-deferred-bytes-flushed', 'SKIP', 'cap_missing:human_frontend'),
-    ('f4-usb-fast-reattach', 'SKIP', 'destructive_gated'),
+]
+_REG_BASELINE_EXCLUDED = [
+    {
+        "id": "f5-deferred-bytes-flushed",
+        "kind": "env_unsupported",
+        "reason": "環境不支援：human_frontend",
+        "reason_code": "cap_missing:human_frontend",
+    },
 ]
 _REG_BASELINE_KEYS = frozenset({
     'allow_destructive',
@@ -750,7 +757,6 @@ _REG_BASELINE_KEYS = frozenset({
     'cross_os_guard',
     'daemon_pid',
     'deployed_content',
-    'fw_ver',
     'git',
     'issues_map',
     'pending_issue_cases',
@@ -773,7 +779,6 @@ _REG_BASELINE_STABLE: dict[str, Any] = {
     "cross_os_detail": None,
     "cross_os_guard": "unconfigured",
     "daemon_pid": 4202,
-    "fw_ver": "",
     "git": "abc1234",
     "issues_map": {
         "f1-limits-queryable": [
@@ -782,12 +787,6 @@ _REG_BASELINE_STABLE: dict[str, Any] = {
         ],
         "f1-newline-rejected": [
             "#27"
-        ],
-        "f4-usb-fast-reattach": [
-            "#300"
-        ],
-        "f5-deferred-bytes-flushed": [
-            "#78"
         ]
     },
     "pending_issue_cases": [],
@@ -887,6 +886,16 @@ def test_producers_unset_env_regression_control(bench, plugin_mod, monkeypatch):
         meta = _stable_meta(current["meta"])
         for key, value in stable.items():
             assert meta[key] == value, key
+    assert "fw_ver" not in report["meta"]
+    assert report["excluded"] == _REG_BASELINE_EXCLUDED
+    assert report["summary"] == {
+        "total": 3,
+        "passed": 1,
+        "failed": 1,
+        "env_unsupported": 1,
+        "destructive_locked": 0,
+        "runtime_skipped": 0,
+    }
 
 
 # ---------------------------------------------------------------- P-6 安全欄位

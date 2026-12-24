@@ -791,3 +791,460 @@ def test_reliability_cli_unhandled_teardown_exception_exits_nonzero_and_reports_
     assert "整體結果：FAIL" in rep_md
     assert "## 執行中斷" in rep_md
 
+
+# ---------------------------------------------------------------- Issue 432：regression SDK 2.0（testpilot 1.0.0）
+
+
+def test_regression_cli_list_plugins_and_cases_zero_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """432 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 49 個 case。"""
+    from serialwrap_regression import core as reg_core
+
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(REPO_ROOT / "reliability" / "serialwrap_reliability" / "testbed.yaml.example"))
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(REPO_ROOT / "regression" / "serialwrap_regression" / "testbed.yaml.example"))
+    runner = CliRunner()
+    with caplog.at_level("WARNING", logger="testpilot"):
+        res_plugins = runner.invoke(tp_cli.main, ["--root", str(tmp_path), "list-plugins"])
+    assert res_plugins.exit_code == 0, res_plugins.output
+    assert "serialwrap_regression" in res_plugins.output
+    assert "serialwrap_reliability" in res_plugins.output
+    tp_warnings = [r for r in caplog.records if r.name.startswith("testpilot") and r.levelno >= 30]
+    assert tp_warnings == [], [r.getMessage() for r in tp_warnings]
+
+    res_cases = runner.invoke(tp_cli.main, ["--root", str(tmp_path), "list-cases", "serialwrap_regression"])
+    assert res_cases.exit_code == 0, res_cases.output
+    all_ids = [case.id for case in reg_core.load_registry()]
+    assert len(all_ids) == 49
+    for cid in all_ids:
+        assert cid in res_cases.output, cid
+
+
+def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N1／432 AC#3：預設執行排除 19 支未解鎖破壞性案例且 30 支非破壞性全過 → exit 0；--case 點名未解鎖破壞性 → exit 3。"""
+    from realhw import harness
+    from serialwrap_regression import core as reg_core
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_regression_testbed(tmp_path, bench.cli, allow_destructive=False)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(testbed))
+    executed: list[str] = []
+    monkeypatch.setattr(reg_core, "run_case_blackbox", lambda cid, _ctx: executed.append(cid) or harness.CaseResult("PASS"))
+
+    all_cases = reg_core.load_registry()
+    nondestructive_ids = {c.id for c in all_cases if not c.destructive}
+    destructive_ids = {c.id for c in all_cases if c.destructive}
+    assert len(all_cases) == 49 and len(destructive_ids) > 0
+
+    try:
+        res_default = CliRunner().invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r-def")), "run", "serialwrap_regression"])
+    finally:
+        _close_fds(bench.bench_fds)
+        bench.bench_fds.clear()
+
+    assert res_default.exit_code == 0, res_default.output
+    assert set(executed) == nondestructive_ids
+    rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "regression-reports")
+    assert rep_json["overall"] == "PASS"
+    assert "fw_ver" not in rep_json["meta"]
+    assert rep_json["summary"] == {
+        "total": len(all_cases),
+        "passed": len(nondestructive_ids),
+        "failed": 0,
+        "env_unsupported": 0,
+        "destructive_locked": len(destructive_ids),
+        "runtime_skipped": 0,
+    }
+    assert {row["id"] for row in rep_json["excluded"]} == destructive_ids
+    assert "## 未執行：破壞性未解鎖" in rep_md
+
+    # 點名未解鎖的破壞性案例（即使與非破壞性案例混排）→ 必須拋例外（exit 3）、零案例執行、不寫通過報告
+    home2 = _mkdir(tmp_path / "home2")
+    monkeypatch.setenv("HOME", str(home2))
+    executed.clear()
+    try:
+        res_explicit = CliRunner().invoke(
+            tp_cli.main,
+            [
+                "--root",
+                str(_mkdir(tmp_path / "r-exp")),
+                "run",
+                "serialwrap_regression",
+                "--case",
+                "f1-limits-queryable",
+                "--case",
+                "f9-reboot-autoboot-unmolested",
+            ],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+        bench.bench_fds.clear()
+
+    assert res_explicit.exit_code == 3, res_explicit.output
+    assert executed == []
+    assert list((home2 / "b-log" / "regression-reports").glob("tp-*/report.json")) == []
+
+
+def test_regression_cli_n2_partial_exclusion_and_runtime_skip_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N2/N3/N5：缺能力案例於 prepare_run 排除、實際執行全過 → exit 0；執行中 SKIP → exit 1。"""
+    from realhw import harness, preflight as realhw_preflight
+    from serialwrap_regression import core as reg_core
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_regression_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(testbed))
+    monkeypatch.setattr(realhw_preflight, "platform_missing_caps", lambda *a, **k: {"human_frontend": "cap_missing:human_frontend"})
+    monkeypatch.setattr(reg_core, "run_case_blackbox", lambda _cid, _ctx: harness.CaseResult("PASS"))
+
+    try:
+        res_partial = CliRunner().invoke(
+            tp_cli.main,
+            [
+                "--root",
+                str(_mkdir(tmp_path / "r1")),
+                "run",
+                "serialwrap_regression",
+                "--case",
+                "f1-limits-queryable",
+                "--case",
+                "f5-deferred-bytes-flushed",
+            ],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+        bench.bench_fds.clear()
+    assert res_partial.exit_code == 0, res_partial.output
+    rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "regression-reports")
+    assert rep_json["overall"] == "PASS"
+    assert rep_json["summary"] == {
+        "total": 2,
+        "passed": 1,
+        "failed": 0,
+        "env_unsupported": 1,
+        "destructive_locked": 0,
+        "runtime_skipped": 0,
+    }
+    assert "環境不支援：human_frontend" in rep_md
+
+    # 執行中 SKIP → exit 1，整體 FAIL
+    home2 = _mkdir(tmp_path / "home2")
+    monkeypatch.setenv("HOME", str(home2))
+    monkeypatch.setattr(
+        reg_core,
+        "run_case_blackbox",
+        lambda _cid, _ctx: harness.CaseResult("SKIP", reason="目標缺 base64", category="environment", reason_code="target_tool_missing"),
+    )
+    try:
+        res_skip = CliRunner().invoke(
+            tp_cli.main,
+            ["--root", str(_mkdir(tmp_path / "r2")), "run", "serialwrap_regression", "--case", "f1-limits-queryable"],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+        bench.bench_fds.clear()
+    assert res_skip.exit_code == 1, res_skip.output
+    rep2_json, rep2_md = _find_plugin_report(home2, "regression-reports")
+    assert rep2_json["overall"] == "FAIL"
+    assert rep2_json["summary"]["runtime_skipped"] == 1
+    assert "整體結果：FAIL" in rep2_md
+
+
+def test_regression_cli_n5_all_excluded_exits_nonzero_and_reports_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """N5：regression 全部案例被排除時 exit 3、報告標示 FAIL。"""
+    from realhw import preflight as realhw_preflight
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_regression_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(testbed))
+    monkeypatch.setattr(realhw_preflight, "platform_missing_caps", lambda *a, **k: {"human_frontend": "cap_missing:human_frontend"})
+
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main,
+            ["--root", str(_mkdir(tmp_path / "r")), "run", "serialwrap_regression", "--case", "f5-deferred-bytes-flushed"],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res.exit_code == 3, res.output
+    rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "regression-reports")
+    assert rep_json["overall"] == "FAIL"
+    assert rep_json["summary"]["env_unsupported"] == 1
+    assert rep_json["summary"]["passed"] == 0
+    assert "整體結果：FAIL" in rep_md
+
+
+def test_regression_cli_n3_summary_mismatch_aborts_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """N3：regression 五類加總不符時中止整場、exit 3。"""
+    from realhw import harness
+    from serialwrap_regression import core as reg_core
+    from serialwrap_regression.plugin import Plugin
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_regression_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(testbed))
+    monkeypatch.setattr(reg_core, "run_case_blackbox", lambda _cid, _ctx: harness.CaseResult("PASS"))
+
+    orig_prepare = Plugin.prepare_run
+
+    def tampered_prepare(self: Any, case_ids: Any) -> Any:
+        prepared = orig_prepare(self, case_ids)
+        self.expected_total += 1
+        prepared.artifacts["expected_total"] = self.expected_total
+        return prepared
+
+    monkeypatch.setattr(Plugin, "prepare_run", tampered_prepare)
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main,
+            ["--root", str(_mkdir(tmp_path / "r")), "run", "serialwrap_regression", "--case", "f1-limits-queryable"],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res.exit_code == 3, res.output
+    run_doc = json.loads(sorted((tmp_path / "r").rglob("run.json"))[0].read_text(encoding="utf-8"))
+    assert run_doc["status"] == "aborted"
+    assert run_doc["overall"] == "FAIL"
+    assert run_doc["reason"] == "summary_count_mismatch"
+
+
+def test_regression_cli_preflight_refused_and_unhandled_teardown_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """審查第 1 項：regression preflight 拒跑與 teardown 例外都回 exit 3 且報告不得顯示通過。"""
+    from realhw import harness
+    from serialwrap_regression import core as reg_core, preflight as reg_pf
+    from serialwrap_regression.plugin import Plugin
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_regression_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(testbed))
+
+    # 1) preflight 拒跑
+    entered: list[str] = []
+    monkeypatch.setattr(reg_core, "run_case_blackbox", lambda cid, _ctx: entered.append(cid) or harness.CaseResult("PASS"))
+    fd = os.open(os.devnull, os.O_RDONLY)
+    orig_pf = reg_pf.run_preflight
+    monkeypatch.setattr(
+        reg_pf,
+        "run_preflight",
+        lambda _cfg: {"ok": False, "problems": ["version skew"], "notes": [], "missing_caps": {}, "deployed_version": "", "benchlock_fd": fd},
+    )
+    res_pf = CliRunner().invoke(
+        tp_cli.main, ["--root", str(_mkdir(tmp_path / "r-pf")), "run", "serialwrap_regression", "--case", "f1-limits-queryable"]
+    )
+    assert res_pf.exit_code == 3, res_pf.output
+    assert entered == []
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+    # 2) teardown 未處理例外
+    monkeypatch.setattr(reg_pf, "run_preflight", orig_pf)
+    monkeypatch.setattr(Plugin, "teardown", lambda self, case, topology=None: (_ for _ in ()).throw(RuntimeError("boom")))
+    try:
+        res_td = CliRunner().invoke(
+            tp_cli.main,
+            [
+                "--root",
+                str(_mkdir(tmp_path / "r-td")),
+                "run",
+                "serialwrap_regression",
+                "--case",
+                "f1-limits-queryable",
+                "--case",
+                "f1-newline-rejected",
+            ],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res_td.exit_code == 3, res_td.output
+    assert entered == ["f1-limits-queryable"]
+    rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "regression-reports")
+    assert rep_json["overall"] == "FAIL"
+    assert rep_json["results"][0]["verdict"] == "FAIL"
+    assert "整體結果：FAIL" in rep_md
+    assert "## 執行中斷" in rep_md
+
+
+def test_stage3_l2_adapter_real_testpilot_100_cli_matches_040_baseline(tmp_path: Path):
+    """432 AC#4：Stage 3 L2 adapter 搭配真的 testpilot 1.0.0 CLI 與固定 case 結果，status 與逐案 verdict 同 0.4.0，多 testpilot rc=1 備註。"""
+    import time
+    from tools.stage3 import proc as s3_proc
+    from tools.stage3.suites import l2_regression
+
+    tp_bin = Path(sys.executable).parent / "testpilot"
+    assert tp_bin.is_file(), f"找不到同 venv 的 testpilot CLI：{tp_bin}"
+
+    home = _mkdir(tmp_path / "home")
+    bundle, cli, daemon, fp = _make_fake_bundle(tmp_path)
+    cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
+    daemon_sha = hashlib.sha256(daemon.read_bytes()).hexdigest()
+    manifest_doc = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+
+    # 子行程 sitecustomize 只替身硬體／preflight／固定 case 結果，完全跑真的 testpilot 1.0.0 CLI 與 regression plugin。
+    shim = _mkdir(tmp_path / "shim")
+    (shim / "sitecustomize.py").write_text(
+        f"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+_REPO = Path({str(REPO_ROOT)!r})
+for p in (str(_REPO), str(_REPO / "regression")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+_DAEMON = Path({str(daemon)!r})
+_DAEMON_SHA = {daemon_sha!r}
+_FP = {fp!r}
+
+def _fake_run(argv, *args, **kwargs):
+    cmd = [os.fspath(t) for t in argv]
+    prog = Path(cmd[0]).name if cmd else ""
+    text = bool(kwargs.get("text") or kwargs.get("encoding") or kwargs.get("universal_newlines"))
+    def cp(rc, out):
+        return subprocess.CompletedProcess(cmd, rc, stdout=out if text else out.encode(), stderr="" if text else b"")
+    if prog == "git":
+        return cp(0, "abc1234\\n")
+    if prog in ("tmux", "systemctl", "sudo"):
+        return cp(0, "")
+    if "--version" in cmd[1:]:
+        return cp(0, "serialwrap 0.5.3\\n")
+    words = [t for t in cmd[1:] if not t.startswith("--") and t != "/tmp/sw-l2-side.sock"]
+    if words[:2] == ["daemon", "status"]:
+        return cp(0, json.dumps({{"ok": True, "running": True, "pid": 4242, "version": "0.5.3", "code_fingerprint": _FP, "wal": {{"healthy": True}}}}))
+    if words[:1] == ["doctor"]:
+        return cp(0, json.dumps({{"ok": True, "checks": [{{"name": "ok", "ok": True}}]}}))
+    if words[:2] == ["session", "list"]:
+        return cp(0, json.dumps({{"ok": True, "sessions": [{{"com": "TEST0", "state": "READY"}}]}}))
+    return cp(0, "{{}}")
+
+subprocess.run = _fake_run
+
+from realhw import deployed_content, frontends, harness, preflight as rpf
+from serialwrap_regression import core as rcore, preflight as reg_pf
+
+rpf._git_behind = lambda _r: 0
+rpf._tools_missing = lambda *a, **k: []
+rpf._leaked_daemons = lambda: []
+rpf._other_pytest = lambda: False
+rpf._state_polluted = lambda *a, **k: False
+rpf._external_testpilot = lambda: []
+rpf.platform_missing_caps = lambda *a, **k: {{}}
+rpf.acquire_benchlock = lambda _p: os.open(os.devnull, os.O_RDONLY)
+reg_pf._tools_missing = lambda *a, **k: []
+frontends.frontend_capability = lambda *a, **k: (True, "stub")
+deployed_content.live_daemon = lambda pid, _inst: {{
+    "pid": int(pid), "image_path": str(_DAEMON.resolve()), "image_sha256": _DAEMON_SHA,
+    "in_install": True, "error": None,
+}}
+_fixed = {{
+    "f1-limits-queryable": harness.CaseResult("PASS", reason="ok"),
+    "f1-newline-rejected": harness.CaseResult("FAIL", reason="fixed fail", category="test", reason_code="fake_fail"),
+}}
+rcore.run_case_blackbox = lambda cid, _ctx: _fixed[cid]
+""",
+        encoding="utf-8",
+    )
+
+    tpl = tmp_path / "tpl-testbed.yaml"
+    tpl.write_text(
+        yaml.safe_dump(
+            {
+                "serialwrap_exe": str(cli),
+                "endpoint": "/tmp/sw-l2-side.sock",
+                "bench_lock_path": str(tmp_path / "bench.lock"),
+                "human_frontend": "tmux",
+                "cross_os_probe_argv": [],
+                "allow_destructive": False,
+                "tmux_prefix": "swreg-s3",
+                "boards": [{"com": "TEST0", "alias": "dut", "serial": "S0", "platform": "shell"}],
+                "timeouts": {"ready_wait_s": 1, "boot_wait_s": 1, "cmd_timeout_s": 1},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    ctx_file = tmp_path / "run-context.json"
+    ctx_doc = {
+        "candidate_round_id": "0123456789abcdef0123456789abcdef",
+        "rc_tag": "v1.0.0-rc.1",
+        "platform": "linux",
+        "archive_sha256": "a" * 64,
+        "artifact_id": "b" * 64,
+        "required_cases_sha256": "c" * 64,
+        "run_id": "l2-100-check",
+    }
+    ctx_file.write_text(json.dumps(ctx_doc, sort_keys=True), encoding="utf-8")
+
+    m = SimpleNamespace(
+        layer="l2",
+        platform="linux",
+        repo_root=REPO_ROOT,
+        endpoint="/tmp/sw-l2-side.sock",
+        exit_item_id="S3-L2-FULL-AB-LINUX",
+        case_ids=("f1-limits-queryable", "f1-newline-rejected"),
+        dut=SimpleNamespace(boards=("TEST0",)),
+        authorization=SimpleNamespace(allow_destructive=False, decision_ref=None, boards=()),
+        suite=SimpleNamespace(
+            testbed_template=SimpleNamespace(path=str(tpl), sha256=hashlib.sha256(tpl.read_bytes()).hexdigest()),
+            extra_args=(),
+            timeout_s=120,
+        ),
+        candidate_context=SimpleNamespace(path=str(ctx_file), sha256=hashlib.sha256(ctx_file.read_bytes()).hexdigest()),
+        candidate_context_doc=ctx_doc,
+        case_disposition=None,
+        case_list=SimpleNamespace(path=str(REPO_ROOT / "tests/acceptance/cases.yaml")),
+    )
+    side = SimpleNamespace(
+        label="B",
+        role="candidate",
+        bundle_dir=bundle,
+        cli_exe=cli,
+        daemon_exe=daemon,
+        manifest_doc=manifest_doc,
+    )
+    inst = SimpleNamespace(
+        root=_mkdir(tmp_path / "inst-B"),
+        report_dir=_mkdir(tmp_path / "report-B"),
+        env={
+            "HOME": str(home),
+            "PATH": f"{tp_bin.parent}:{os.environ.get('PATH', '')}",
+            "PYTHONPATH": str(shim),
+            "SERIALWRAP_AB_LABEL": "B",
+        },
+    )
+
+    tp_cwd = _mkdir(tmp_path / "tp-cwd")
+
+    def real_run(argv: Any, *, env: Any, timeout: Any, bytes_output: bool = True, **kwargs: Any) -> Any:
+        cp = subprocess.run(argv, env=env, timeout=timeout, capture_output=True, cwd=tp_cwd)
+        return s3_proc.CmdResult(rc=cp.returncode, stdout=cp.stdout, stderr=cp.stderr, elapsed_s=1.0, timed_out=False)
+
+    res = l2_regression.run(
+        m,
+        side,
+        inst,
+        run=real_run,
+        spawn=None,
+        now=lambda: "2026-12-24T00:00:00Z",
+        probe=None,
+        case_ids=("f1-limits-queryable", "f1-newline-rejected"),
+        started_at=time.monotonic(),
+    )
+    rep = json.loads((Path(res.report_dir) / "testpilot" / "report.json").read_text(encoding="utf-8"))
+    verdicts = [(row["id"], row["verdict"]) for row in rep["results"]]
+    assert res.status == "FAIL", res.notes
+    assert res.rc == 1
+    assert "testpilot rc=1" in res.notes
+    assert verdicts == [("f1-limits-queryable", "PASS"), ("f1-newline-rejected", "FAIL")]
+    assert "fw_ver" not in rep["meta"]
+
+
