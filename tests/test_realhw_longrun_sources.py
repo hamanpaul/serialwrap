@@ -664,6 +664,7 @@ def test_longrun_worker_join_timeout_is_recorded(tmp_path):
     thread.start()
     elog = _elog(tmp_path)
     try:
+        # 判準：0.01 秒是受測輸入（保留不放長）。worker 被 release 扣住，本來就要逾時並記錄事件。
         timed_out = longrun._join_workers([thread], elog, timeout_s=0.01)
         assert timed_out == ["blocked-worker"]
         assert any(event["kind"] == "worker_join_timeout"

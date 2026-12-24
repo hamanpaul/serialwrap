@@ -1694,6 +1694,8 @@ class _NonAtomicAppend:
     def write(self, text: str) -> int:
         end = self._path.stat().st_size
         try:
+            # 判準：0.5 秒是受測輸入（保留不放長）。有互斥時第二個寫入端到不了 barrier，本來就要逾時；
+            # 放長只會讓每次寫入白等。
             self._barrier.wait(timeout=0.5)
         except threading.BrokenBarrierError:
             pass
