@@ -609,6 +609,20 @@ pub trait ProcessCtl: Send + Sync {
 pub struct DeviceInfo {
     pub by_id: String,
     pub real_path: String,
+    /// 同一次掃描中解析到同一個實體路徑、因去重而略過的其他連結（掃描順序；rulings v053 Y12，BC-34）。POSIX 掃描器
+    /// 先掃 by-id 再掃 by-path，保留第一個、其餘列在這裡；Windows 沒有別名，恆為空清單。
+    pub aliases: Vec<String>,
+}
+
+impl DeviceInfo {
+    /// 沒有別名的裝置資訊。
+    pub fn new(by_id: impl Into<String>, real_path: impl Into<String>) -> DeviceInfo {
+        DeviceInfo {
+            by_id: by_id.into(),
+            real_path: real_path.into(),
+            aliases: Vec::new(),
+        }
+    }
 }
 
 /// 裝置選擇條件（arch §4.3）。

@@ -1,17 +1,19 @@
 //! POSIX 裝置掃描（arch §4.3，P5-T5）。
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
 use crate::traits::{DeviceInfo, DeviceSource, PalError, PalResult};
 
-/// 依 `dirs` 順序掃描 by-id／by-path 目錄，回傳 `(by_id 路徑, DeviceInfo)`。
+/// 依 `dirs` 順序掃描 by-id／by-path 目錄，回傳 `(by_id 路徑, DeviceInfo)`。同一個實體路徑只保留第一個連結，之後
+/// 解析到同一實體路徑的連結記在保留項的 `aliases`（rulings v053 Y12）；保留項被 allowlist 濾掉時，別名一起捨棄。
 pub fn posix_scan(
     dirs: &[PathBuf],
     allowlist: Option<&[String]>,
 ) -> PalResult<Vec<(String, DeviceInfo)>> {
-    let mut devices = Vec::new();
-    let mut seen_real = HashSet::new();
+    let mut devices: Vec<(String, DeviceInfo)> = Vec::new();
+    // 實體路徑 → 保留項在 `devices` 的位置（被 allowlist 濾掉者為 `None`）。
+    let mut seen_real: HashMap<String, Option<usize>> = HashMap::new();
 
     for dir in dirs {
         if !dir.is_dir() {
@@ -31,14 +33,19 @@ pub fn posix_scan(
                 continue;
             };
             let real_path = real_path.display().to_string();
-            if !seen_real.insert(real_path.clone()) {
+            if let Some(kept) = seen_real.get(&real_path) {
+                if let Some(idx) = *kept {
+                    devices[idx].1.aliases.push(by_id);
+                }
                 continue;
             }
             if allowlist.is_some_and(|allowed| !allowed.iter().any(|item| item == &by_id)) {
+                seen_real.insert(real_path, None);
                 continue;
             }
 
-            devices.push((by_id.clone(), DeviceInfo { by_id, real_path }));
+            seen_real.insert(real_path.clone(), Some(devices.len()));
+            devices.push((by_id.clone(), DeviceInfo::new(by_id, real_path)));
         }
     }
 

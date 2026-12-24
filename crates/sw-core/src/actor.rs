@@ -916,6 +916,7 @@ fn dispatch(
             (None, "TestHumanLaneSeed")
         }
         MailboxItem::Control(ControlEvent::DeviceAttached { .. }) => (None, "DeviceAttached"),
+        MailboxItem::Control(ControlEvent::DevicePresent { .. }) => (None, "DevicePresent"),
         MailboxItem::Control(ControlEvent::DeviceAttachedRetry { .. }) => {
             (None, "DeviceAttachedRetry")
         }
@@ -1009,6 +1010,7 @@ fn dispatch(
             )
             | MailboxItem::Control(
                 ControlEvent::EvictCapture { .. }
+                | ControlEvent::DevicePresent { .. }
                 | ControlEvent::ConsoleCountChanged { .. }
                 | ControlEvent::UartTxCompleted { .. }
                 | ControlEvent::DrainDataBarrier { .. }

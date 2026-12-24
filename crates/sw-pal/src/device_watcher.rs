@@ -87,6 +87,8 @@ impl DeviceWatcher {
     }
 
     /// 差異演算法照 07 §1.4：`added` 先 sorted(cur−prev)、`changed` 的 cur 接在後；`removed` 先 sorted(prev−cur)、`changed` 的 prev 接在後。
+    /// `changed`＝同一 by_id 的 `real_path` 或 `aliases` 不同（rulings v053 Y12：udev 常先建 by-id、稍後才建 by-path，
+    /// 別名出現或消失也要送 Delta，manager 才能把同一塊板對回宣告它的 target）。
     pub fn diff(
         prev: &[(String, DeviceInfo)],
         cur: &[(String, DeviceInfo)],
@@ -105,7 +107,7 @@ impl DeviceWatcher {
         for (by_id, info) in &cur_by_id {
             match prev_by_id.get(*by_id) {
                 None => added.push((*info).clone()),
-                Some(old) if old.real_path != info.real_path => changed_added.push((*info).clone()),
+                Some(old) if device_changed(old, info) => changed_added.push((*info).clone()),
                 Some(_) => {}
             }
         }
@@ -115,9 +117,7 @@ impl DeviceWatcher {
         for (by_id, info) in &prev_by_id {
             match cur_by_id.get(*by_id) {
                 None => removed.push((*info).clone()),
-                Some(new) if new.real_path != info.real_path => {
-                    changed_removed.push((*info).clone())
-                }
+                Some(new) if device_changed(info, new) => changed_removed.push((*info).clone()),
                 Some(_) => {}
             }
         }
@@ -171,6 +171,18 @@ impl DeviceWatcher {
         }
         send_or_stop(tx, stop_rx, WatcherEvent::Tick)
     }
+}
+
+/// 同一 by_id 的前後兩次掃描是否不同：實體路徑改指，或別名集合不同（順序不計）。
+fn device_changed(old: &DeviceInfo, new: &DeviceInfo) -> bool {
+    if old.real_path != new.real_path {
+        return true;
+    }
+    let mut a: Vec<&String> = old.aliases.iter().collect();
+    let mut b: Vec<&String> = new.aliases.iter().collect();
+    a.sort();
+    b.sort();
+    a != b
 }
 
 fn panic_message(error: &(dyn Any + Send)) -> &str {

@@ -46,6 +46,7 @@ use crate::alias_registry::{
     is_reserved_selector_name, AliasRegistry,
 };
 use crate::arbiter::CommandRegistry;
+use crate::device_declaration::{is_com_name, is_real_device_declaration, DeviceDirs};
 use crate::generations::EpochAllocator;
 use crate::mailbox::{ControlEvent, DataEvent, DetachReason, Mailbox, OpenFailure, OpenedBridge};
 use crate::op_runner::{OpCtx, OpOutcome, OpRunner, OpSpec};
@@ -116,6 +117,13 @@ pub struct ManagerDeps {
     pub env: Arc<dyn SysEnv>,
     pub fs: Arc<dyn FsOps>,
     pub warn: Arc<dyn Fn(String) + Send + Sync>,
+    /// 裝置來源掃描的 by-id／by-path 目錄；BC-34 以此判斷 YAML target 是否為真實裝置宣告（daemon 傳入與裝置來源
+    /// 相同的 `SERIALWRAP_BY_ID_DIR`／`SERIALWRAP_BY_PATH_DIR` 解析結果）。
+    pub device_dirs: DeviceDirs,
+    /// BC-34 Y7／Y12d：建構後緊接著以初次裝置掃描呼叫 `update_devices`（daemon 的啟動順序）時設 `true`：啟動沿用的
+    /// binding override 的 Y7 WARNING 延到第一次 `update_devices`，依該次掃描分類（override 與宣告值是同一塊板的
+    /// 路徑 → 不發 Y7、照宣告值接上並清掉 override；其餘照發）。`false`：建構時立即發（沒有掃描資訊，Y12e）。
+    pub defer_override_warnings_to_first_scan: bool,
 }
 
 /// 動態 COM 排序鍵（#100）：`(by_id, by_path 或空字串)`。`DeviceInfo` 無 by_path，故第二欄恆空（與 Python 同）。
@@ -651,7 +659,11 @@ const THREAD_START_FAILED: &str = "can't start new thread";
 struct Inner {
     /// session_id → 鏡像（插入順序＝建立順序，selector 的 tiebreak 與 DETACHED-rebind 候選都依此）。
     sessions: IndexMap<String, Entry>,
+    /// 裝置表：鍵為 manager 稱呼該裝置的名稱（BC-34 Y12，見 `Shared::device_key_locked`；同一塊板的其他路徑對回宣告
+    /// 它的 target），值為掃描來源的原始資訊（`by_id` 為掃描來源保留的名稱）。
     devices: BTreeMap<String, DeviceInfo>,
+    /// 最近一次 `update_devices` 收到的掃描結果（未改名）；`session bind` 綁到線上裝置的別名時據此重新命名（Y12）。
+    raw_devices: Vec<(String, DeviceInfo)>,
     /// startup 預配 COM（#100）：by_id → COM。
     pending_com: HashMap<String, String>,
     /// by_id → 進行中的 attach 作業（Python `_attach_ops`／`_preopened_ports`（`parked`）／`_active_attach_ops`）。
@@ -677,6 +689,74 @@ struct Inner {
     prepared: HashMap<u64, PreparedHandoff>,
     /// S2-PAR-wp510r：DeviceAttached 送達義務（設計 §3.1.2 C4；由送達者執行緒執行）。
     deliverer: crate::custody::Deliverer,
+    /// BC-34 H1～H4：等待名稱穩定、尚未處理的裝置（鍵：`device_identity`）。只在掃描處理中加入；自動 attach 路徑
+    /// （`spawn_attach`）略過其中的裝置。裝置有了持有者就結束等待，之後的掃描才不會把它當成尚未接上而改歸別的 session：
+    /// 開始 attach 作業（`spawn_attach_with`）、`session bind`（`bind`），以及 session actor 自行開埠的唯一登記點
+    /// （`register_plain_open`，涵蓋 `device.attach`、`session.attach`、`session.recover`；開埠失敗即恢復等待）。
+    settling: HashMap<String, Settling>,
+    /// BC-34：上一次掃描處理時因開埠或停止尚未結算而沿用原名稱的裝置（`DeviceClaim::Attaching` 的鍵）。結算後由
+    /// `scan_completed` 以同一份掃描重新判斷歸屬（watcher 在內容不變時只送 Tick，不會再送 Delta）。
+    recheck_names: HashSet<String>,
+    /// BC-34 H5：已記過「別名晚出現、不在線上換手」WARNING 的（裝置、宣告它的 target sid）；裝置離線即移除。
+    late_alias_warned: HashSet<(String, String)>,
+}
+
+/// BC-34 H3：名稱集合一直改變時，自第一次看到起最多等待的時間。
+const NAME_SETTLE_MAX_NS: u64 = 3_000_000_000;
+
+/// BC-34 H1：名稱集合連續相同幾次掃描才算穩定。
+const NAME_SETTLE_SCANS: u32 = 2;
+
+/// BC-34 H1～H4：一個等待名稱穩定的裝置。
+#[derive(Debug)]
+struct Settling {
+    /// 裝置目前在 `Inner::devices` 的鍵。
+    key: String,
+    /// 最近一次掃描看到的名稱集合（`device_names`，已排序）。
+    names: Vec<String>,
+    /// 第一次看到的時間（manager 時鐘 `mono_ns`）。
+    first_seen_ns: u64,
+    /// 名稱集合維持相同、已完成的掃描次數。
+    stable_scans: u32,
+}
+
+/// BC-34：`Shared::device_key_locked` 判定的裝置歸屬。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceClaim {
+    /// 沒有 session 認領（未知裝置）。
+    Unknown,
+    /// 有 released 列。
+    Released,
+    /// 黏著：裝置表（上一份快照）已用這塊板的某個名稱、且該名稱已有 session 認領。
+    Sticky,
+    /// 裝置表已用這塊板的某個名稱，該名稱的 attach 作業（動態偵測、改綁）、開埠或停止流程在途：可能已持有 handle，沿用
+    /// 原名稱，不撤銷、不由別的 session 另開同一實體裝置；結算後再判斷（`Inner::recheck_names`）。
+    Attaching,
+    /// YAML target 認領。
+    Yaml,
+    /// YAML target 以外的 session 認領。
+    Session,
+}
+
+/// BC-34 H5、H9：認領某名稱的 session 是否持有該裝置的 handle。以保管帳本、attach 作業與 bridge 登記判斷，不由 session
+/// 狀態推斷（手動 attach 開埠在途時狀態仍是 DETACHED）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holding {
+    /// bridge 在線。
+    Held,
+    /// 開埠、交接或停止流程尚未結算。
+    Pending,
+    /// 沒有 handle，也沒有在途工作（例如開埠失敗或登入失敗後停在 DETACHED）。
+    Idle,
+}
+
+/// BC-34 H1～H5：同一塊板跨掃描的識別（實體路徑；掃描來源未提供時用掃描來源保留的名稱）。
+fn device_identity(info: &DeviceInfo) -> &str {
+    if info.real_path.is_empty() {
+        &info.by_id
+    } else {
+        &info.real_path
+    }
 }
 
 /// P8 Task 14：偵測 PROBE 的 fence（每次 `probe_send` 新建）與交接凍結旗標，同一把鎖內登記與讀取：
@@ -712,6 +792,7 @@ impl Inner {
         Self {
             sessions: IndexMap::new(),
             devices: BTreeMap::new(),
+            raw_devices: Vec::new(),
             pending_com: HashMap::new(),
             inflight: HashMap::new(),
             stopping: false,
@@ -724,7 +805,49 @@ impl Inner {
             custody: crate::custody::CustodyLedger::new(unconfirmed),
             prepared: HashMap::new(),
             deliverer: crate::custody::Deliverer::new(admission),
+            settling: HashMap::new(),
+            recheck_names: HashSet::new(),
+            late_alias_warned: HashSet::new(),
         }
+    }
+
+    /// BC-34 H1：`by_id` 有了持有者 → 結束等待名稱穩定，回傳原本的等待（沒有在等待時 `None`）。
+    fn end_name_wait(&mut self, by_id: &str) -> Option<Settling> {
+        let id = self
+            .settling
+            .iter()
+            .find(|(_, s)| s.key == by_id)
+            .map(|(id, _)| id.clone())?;
+        self.settling.remove(&id)
+    }
+
+    /// BC-34 H1：結束等待後開埠失敗、仍沒有持有者 → 恢復等待。期間的掃描把裝置當成黏著，因此同時排入重新判斷歸屬
+    /// （`recheck_names`）；裝置已離線或改指時丟棄（H4）。
+    fn resume_name_wait(&mut self, wait: Settling) {
+        let Some(id) = self
+            .devices
+            .get(&wait.key)
+            .map(|d| device_identity(d).to_string())
+        else {
+            return;
+        };
+        if wait.names.contains(&id) {
+            self.recheck_names.insert(wait.key.clone());
+            self.settling.entry(id).or_insert(wait);
+        }
+    }
+
+    /// `by_id` 有開埠、交接或關閉尚未結算：attach 作業在途，或保管帳本仍有紀錄（登記開埠起，到 actor 接手 bridge 或確認
+    /// 關閉為止；關閉未確認者一直保留）。
+    fn handle_in_transit(&self, by_id: &str) -> bool {
+        self.attach_in_flight(by_id) || self.custody.get_custody(by_id).is_some()
+    }
+
+    /// `by_id` 的 attach 作業在途（有 worker；不含未消費的預開作業 `parked`，其 handle 於改名時由 `update_devices` 關閉）。
+    fn attach_in_flight(&self, by_id: &str) -> bool {
+        self.inflight
+            .get(by_id)
+            .is_some_and(|op| !op.parked.load(Ordering::SeqCst))
     }
 
     fn session_by_id(&self, by_id: &str) -> Option<&Entry> {
@@ -814,6 +937,17 @@ struct Shared {
     /// self-test 的 profile 建議查表時共用同一份。
     template_patterns: Vec<Arc<TemplatePatterns>>,
     max_sessions: usize,
+    /// BC-34：真實裝置宣告的判斷目錄。
+    device_dirs: DeviceDirs,
+    /// BC-34：YAML target 的原始宣告值（sid → YAML `device_by_id`，不含 state.json override）；建構後不變。
+    yaml_declared: HashMap<String, String>,
+    /// BC-34 Y12d：啟動時沿用、與真實宣告不同的 binding override（Y7）的 YAML target sid。之後某次掃描顯示 override
+    /// 與宣告值是同一塊板的路徑時，照宣告值接上、清掉 override 並移出。
+    legacy_overrides: Mutex<HashSet<String>>,
+    /// BC-34 Y7／Y12d：`ManagerDeps::defer_override_warnings_to_first_scan` 時，待第一次 `update_devices` 依掃描結果分類
+    /// 的 Y7 WARNING；`None` 表示建構時已直接發出（未延後）或已分類。葉鎖：持有期間不取其他鎖（bootstrap 在 `inner`
+    /// 鎖內取用，`update_devices` 先取出再鎖 `inner`）。
+    pending_override_warnings: Mutex<Option<Vec<PendingOverrideWarning>>>,
     inner: Mutex<Inner>,
     cv: Condvar,
     note_tx: Sender<ManagerNote>,
@@ -1152,6 +1286,76 @@ fn minimal_passthrough_template(name: &str) -> ProfileTemplate {
         max_console_line_chars: None,
         timeout_recovery_keys: DEFAULT_TIMEOUT_RECOVERY_KEYS.to_vec(),
     }
+}
+
+/// YAML target 的 session id（`{profile}:{COM}`）。
+fn target_sid(p: &SessionProfile) -> String {
+    format!("{}:{}", p.template.profile_name, p.com)
+}
+
+/// BC-34 Y12：同一次掃描中這個裝置的所有名稱——掃描來源保留的 `by_id`、去重時略過的連結（`aliases`）與實體路徑——
+/// 依序去重，空字串不算。只有這些名稱彼此視為同一塊板；manager 不另外解析檔案系統。
+fn device_names(info: &DeviceInfo) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in std::iter::once(info.by_id.as_str())
+        .chain(info.aliases.iter().map(String::as_str))
+        .chain(std::iter::once(info.real_path.as_str()))
+    {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// 掃描項目的名稱集合，以掃描來源的鍵 `by_id` 為首。
+fn scan_names<'a>(by_id: &'a str, info: &'a DeviceInfo) -> Vec<&'a str> {
+    let mut names = device_names(info);
+    if names.first() != Some(&by_id) {
+        names.retain(|n| *n != by_id);
+        names.insert(0, by_id);
+    }
+    names
+}
+
+/// BC-34 Y7 的啟動 WARNING：COM、session id、宣告值、現值與還原命令。宣告不是 COM 名稱時另寫明 override 也可能是
+/// 同一塊板的另一個路徑（Y12e）：`scanned` 為 `false` 時尚未掃描裝置；`true` 時初次掃描無法確認兩者是同一塊板。
+fn stale_override_warning(
+    com: &str,
+    sid: &str,
+    declared: &str,
+    current: &str,
+    scanned: bool,
+) -> String {
+    let alias_note = match (is_com_name(declared), scanned) {
+        (true, _) => "",
+        (false, false) => "；也可能是同一塊板的另一個路徑（啟動時尚未掃描裝置，無法判斷；裝置上線後若確認是同一塊板，會照宣告值接上並清掉 override）",
+        (false, true) => "；也可能是同一塊板的另一個路徑（初次裝置掃描無法確認兩者是同一塊板，例如裝置不在線；之後的掃描若確認是同一塊板，會照宣告值接上並清掉 override）",
+    };
+    format!(
+        "YAML target {com}（session={sid}）宣告 {declared}，state.json 的 binding override 是 {current}：可能是 0.5.2 以前別的裝置占用了這個 COM，也可能是手動 session bind，兩者無法區分，沿用 override{alias_note}；要改回 YAML 宣告，執行 serialwrap session bind --selector {com} --device-by-id {declared}"
+    )
+}
+
+/// BC-34 Y7：延到初次掃描分類的啟動 WARNING（`Shared::pending_override_warnings` 的元素）。
+struct PendingOverrideWarning {
+    sid: String,
+    com: String,
+    /// YAML 原始宣告值。
+    declared: String,
+    /// state.json 沿用的 binding override。
+    current: String,
+}
+
+/// BC-34 Y9 的 released 列搬移結果（`Shared::migrate_released_rows`）。
+#[derive(Default)]
+struct ReleasedMigration {
+    /// 目標 YAML target sid → 搬來的 released 列（目標已有自己的列時不在此）。
+    adopted: HashMap<String, ReleasedRow>,
+    /// 已搬移或丟棄的舊 sid；第二段迴圈不再由它們建立 session。
+    retired: HashSet<String>,
+    /// 因 target 的原始 override 指到別的裝置而不搬移：目標 YAML target sid → 舊 sid（Y9 的「原始 bindings」）。
+    blocked: HashMap<String, String>,
 }
 
 /// `AliasRegistry.set_for_session` 產生的自動 alias 列。
@@ -2755,20 +2959,107 @@ impl Shared {
             }
             // Python `Service._on_watcher_tick`：每輪先非阻塞服務 WAL 延後輪替（OD-19；無新流量時 append 不會發生）。
             // readiness reconcile 屬後續 Slice，不在 2.1 範圍。
+            // BC-34 H1：watcher 每一輪掃描最後送 Tick（有變更時接在 Delta 之後），一次 Tick＝完成一次掃描。
             WatcherEvent::Tick => {
                 self.wal.tick();
+                self.scan_completed(true);
             }
-            WatcherEvent::ScanFailed(e) => self.warn(format!("裝置掃描失敗：{e:?}")),
+            WatcherEvent::ScanFailed(e) => {
+                self.warn(format!("裝置掃描失敗：{e:?}"));
+                // 掃描失敗不算名稱相同的一次掃描，只套用 H3 的等待上限。
+                self.scan_completed(false);
+            }
+        }
+    }
+
+    /// BC-34 H1、H3：一次掃描完成。等待中的裝置名稱集合已連續 `NAME_SETTLE_SCANS` 次掃描相同，或自第一次看到起已滿
+    /// `NAME_SETTLE_MAX_NS` → 以目前的名稱處理（照 Y2～Y4、Y8）。`counted` 為 `false`（掃描失敗）時只看等待上限。
+    ///
+    /// 上一次掃描因開埠或停止在途而沿用原名稱的裝置（`recheck_names`），結算後先以同一份掃描重新判斷歸屬：有 session 持有
+    /// → 黏著（必要時記 H5 的 WARNING）；沒有持有者 → 依目前名稱改歸宣告它的 target（H9）。
+    fn scan_completed(self: &Arc<Self>, counted: bool) {
+        let recheck = {
+            let inner = lock(&self.inner);
+            (!inner.stopping
+                && inner
+                    .recheck_names
+                    .iter()
+                    .any(|name| !inner.handle_in_transit(name)))
+            .then(|| inner.raw_devices.clone())
+        };
+        if let Some(raw) = recheck {
+            self.update_devices(&raw);
+        }
+        let now = self.clock.mono_ns();
+        let ready: Vec<String> = {
+            let mut inner = lock(&self.inner);
+            if inner.stopping {
+                inner.settling.clear();
+                return;
+            }
+            let mut ready = Vec::new();
+            inner.settling.retain(|_, s| {
+                if counted {
+                    s.stable_scans += 1;
+                }
+                let done = s.stable_scans >= NAME_SETTLE_SCANS
+                    || now.saturating_sub(s.first_seen_ns) >= NAME_SETTLE_MAX_NS;
+                if done {
+                    ready.push(s.key.clone());
+                }
+                !done
+            });
+            // BC-34 H6：沿用同板 override 的 target，照宣告值改綁尚未完成（target 當時未 DETACHED 或改綁未被受理）：
+            // 裝置表仍以宣告值為鍵、沒有 session 持有 → 每次掃描後再排一次（同 by_id 的作業去重）。override 指向另一塊板
+            // （Y7）時沒有改綁可補：不得重排，否則會對沒有 session 的宣告板每次掃描都開埠並送探測（BC-12）。
+            let legacy = lock(&self.legacy_overrides);
+            for e in inner.sessions.values() {
+                let Some(declared) = self.yaml_declared.get(&e.sid) else {
+                    continue;
+                };
+                if legacy.contains(&e.sid)
+                    && !e.released_placeholder
+                    && e.profile.device_by_id != *declared
+                    && inner.devices.get(declared).is_some_and(|info| {
+                        device_names(info).contains(&e.profile.device_by_id.as_str())
+                    })
+                    && inner.session_by_id(declared).is_none()
+                    && !ready.contains(declared)
+                {
+                    ready.push(declared.clone());
+                }
+            }
+            drop(legacy);
+            ready
+        };
+        for key in ready {
+            if lock(&self.inner).devices.contains_key(&key) {
+                self.spawn_attach(&key);
+            }
         }
     }
 
     fn update_devices(self: &Arc<Self>, snapshot: &[(String, DeviceInfo)]) {
-        let new: BTreeMap<String, DeviceInfo> = snapshot.iter().cloned().collect();
+        let pending = lock(&self.pending_override_warnings).take();
+        if let Some(pending) = pending {
+            self.classify_override_warnings(pending, snapshot);
+        }
+        let released = self.released_by_ids();
+        let idle = self.idle_claimants(snapshot, &released);
         let mut unconsumed: Vec<(String, AttachOp, Option<Preopened>)> = Vec::new();
-        let prev = {
+        let (prev, settled_now, late_alias_warnings) = {
             let mut inner = lock(&self.inner);
+            // BC-34 Y12：裝置表的鍵改用 manager 稱呼該裝置的名稱（同一塊板的其他路徑對回宣告它的 target），與 session 的
+            // `device_by_id` 在同一臨界區比對，之後所有以 by_id 字串相等判斷的路徑照常成立。
+            let classified = self.classify_devices_locked(&inner, snapshot, &released, &idle);
+            let new: BTreeMap<String, DeviceInfo> = classified
+                .iter()
+                .map(|(key, _, info)| (key.clone(), info.clone()))
+                .collect();
+            inner.raw_devices = snapshot.to_vec();
             if inner.stopping {
                 // SC-11：stopping 後熱插不 open、不建 session（自動路徑只記 log）。
+                inner.settling.clear();
                 let added: Vec<String> = new
                     .keys()
                     .filter(|k| !inner.devices.contains_key(*k))
@@ -2780,7 +3071,14 @@ impl Shared {
                 }
                 return;
             }
-            let prev = std::mem::replace(&mut inner.devices, new.clone());
+            inner.recheck_names = classified
+                .iter()
+                .filter(|(_, claim, _)| *claim == DeviceClaim::Attaching)
+                .map(|(key, _, _)| key.clone())
+                .collect();
+            let settled_now = self.track_settling_locked(&mut inner, &classified);
+            let late_alias_warnings = self.late_alias_warnings_locked(&mut inner, &classified);
+            let prev = std::mem::replace(&mut inner.devices, new);
             // 裝置離線／改指時，同一臨界區撤銷舊路徑的送達義務；逾時後才登記者另於登記點重驗。
             let Inner {
                 deliverer, devices, ..
@@ -2849,8 +3147,11 @@ impl Shared {
             // #100 M2/3a：離線裝置的預配 COM 釋出（#28）。
             let online: HashSet<String> = inner.devices.keys().cloned().collect();
             inner.pending_com.retain(|b, _| online.contains(b));
-            prev
+            (prev, settled_now, late_alias_warnings)
         };
+        for warn in late_alias_warnings {
+            self.warn(warn);
+        }
         if !unconsumed.is_empty() {
             let mut closed_ok = Vec::new();
             for (by_id, _op, pre) in unconsumed {
@@ -2909,9 +3210,552 @@ impl Shared {
         for by_id in &changed {
             self.detach_by_id(by_id, DetachReason::Rebound);
         }
-        for by_id in added.iter().chain(changed.iter()) {
-            self.spawn_attach(by_id);
+        // 等待名稱穩定的裝置由 `spawn_attach` 略過；本次掃描結束等待、鍵未改變的裝置（`settled_now`）在此補排。
+        let mut spawned: HashSet<&String> = HashSet::new();
+        for by_id in added.iter().chain(changed.iter()).chain(settled_now.iter()) {
+            if spawned.insert(by_id) && current.contains_key(by_id) {
+                self.spawn_attach(by_id);
+            }
         }
+    }
+
+    /// BC-34 Y12：掃描結果依 `device_key_locked` 改名後的裝置表（同名者以掃描順序第一個為準）。
+    fn named_devices_locked(
+        &self,
+        inner: &Inner,
+        snapshot: &[(String, DeviceInfo)],
+        released: &HashSet<String>,
+    ) -> BTreeMap<String, DeviceInfo> {
+        self.classify_devices_locked(inner, snapshot, released, &HashSet::new())
+            .into_iter()
+            .map(|(key, _, info)| (key, info))
+            .collect()
+    }
+
+    /// `named_devices_locked` 加上每個裝置的歸屬（`DeviceClaim`），依鍵排序；同名者以掃描順序第一個為準。`idle` 見
+    /// `idle_claimants`。
+    fn classify_devices_locked(
+        &self,
+        inner: &Inner,
+        snapshot: &[(String, DeviceInfo)],
+        released: &HashSet<String>,
+        idle: &HashSet<String>,
+    ) -> Vec<(String, DeviceClaim, DeviceInfo)> {
+        let mut out: BTreeMap<String, (DeviceClaim, DeviceInfo)> = BTreeMap::new();
+        for (by_id, info) in snapshot {
+            let (key, claim) = self.device_key_locked(inner, by_id, info, released, idle);
+            out.entry(key).or_insert_with(|| (claim, info.clone()));
+        }
+        out.into_iter()
+            .map(|(key, (claim, info))| (key, claim, info))
+            .collect()
+    }
+
+    /// BC-34 H1：是否存在離線、以真實裝置宣告的 YAML target：本次掃描沒有任何裝置的名稱（`device_names`）等於它目前的
+    /// `device_by_id` 或 YAML 宣告值。
+    fn offline_declared_target_locked(
+        &self,
+        inner: &Inner,
+        classified: &[(String, DeviceClaim, DeviceInfo)],
+    ) -> bool {
+        let scanned: HashSet<&str> = classified
+            .iter()
+            .flat_map(|(_, _, info)| device_names(info))
+            .collect();
+        inner.sessions.values().any(|e| {
+            e.profile_source == "yaml-target"
+                && self.yaml_declared.get(&e.sid).is_some_and(|d| {
+                    is_real_device_declaration(d, &self.device_dirs)
+                        && !scanned.contains(d.as_str())
+                        && !scanned.contains(e.profile.device_by_id.as_str())
+                })
+        })
+    }
+
+    /// BC-34 H1～H4：依本次掃描更新等待名稱穩定的裝置（呼叫端持 manager 鎖，`inner.devices` 仍是上一份裝置表）。
+    /// - 沒有 YAML target 以外的歸屬可等（YAML target、released、黏著、attach 作業在途）的裝置不等待；已在等待者立即結束
+    ///   等待。
+    /// - 新出現（上一份裝置表沒有同鍵、同實體路徑的項目）的未知裝置、或只由 YAML target 以外的 session 認領的裝置，在有
+    ///   離線、以真實裝置宣告的 YAML target（`offline_declared_target_locked`）時開始等待（H1）；沒有這種 target 時不
+    ///   等待、已在等待者立即結束（H2）。只由其他 session 認領的裝置也等待，拔插後 by-id 先出現時才不會先回原 session、
+    ///   錯過宣告的名稱。只比實體路徑不足以判定「已處理過」：宣告板於一個掃描間隔內重新列舉、沿用同一個 tty 時，新名稱
+    ///   仍是未知裝置。
+    /// - 名稱集合改變即重新計算連續相同次數，第一次看到的時間不變（H3）；裝置消失即丟棄（H4）。
+    ///
+    /// 回傳本次結束等待的裝置鍵（由呼叫端補排 attach）。
+    fn track_settling_locked(
+        &self,
+        inner: &mut Inner,
+        classified: &[(String, DeviceClaim, DeviceInfo)],
+    ) -> Vec<String> {
+        let wait_allowed = self.offline_declared_target_locked(inner, classified);
+        let now = self.clock.mono_ns();
+        let mut old = std::mem::take(&mut inner.settling);
+        let mut still: HashMap<String, Settling> = HashMap::new();
+        let mut settled = Vec::new();
+        for (key, claim, info) in classified {
+            let id = device_identity(info);
+            let waitable =
+                wait_allowed && matches!(claim, DeviceClaim::Unknown | DeviceClaim::Session);
+            let mut names: Vec<String> =
+                device_names(info).into_iter().map(str::to_string).collect();
+            names.sort();
+            match old.remove(id) {
+                Some(mut s) if waitable => {
+                    if s.names != names {
+                        s.names = names;
+                        s.stable_scans = 0;
+                    }
+                    s.key = key.clone();
+                    still.insert(id.to_string(), s);
+                }
+                Some(_) => settled.push(key.clone()),
+                None if waitable
+                    && inner
+                        .devices
+                        .get(key)
+                        .is_none_or(|prev| device_identity(prev) != id) =>
+                {
+                    still.insert(
+                        id.to_string(),
+                        Settling {
+                            key: key.clone(),
+                            names,
+                            first_seen_ns: now,
+                            stable_scans: 0,
+                        },
+                    );
+                }
+                None => {}
+            }
+        }
+        inner.settling = still;
+        settled
+    }
+
+    /// BC-34 H5：YAML target 以外的 session 已持有這塊板（黏著）之後才出現某個 YAML target 宣告的名稱 → 不在線上換手，
+    /// 同一組（板、target）只記一筆 WARNING；裝置離線即可再記。回傳要記的 WARNING。
+    fn late_alias_warnings_locked(
+        &self,
+        inner: &mut Inner,
+        classified: &[(String, DeviceClaim, DeviceInfo)],
+    ) -> Vec<String> {
+        let mut warns = Vec::new();
+        let mut seen: Vec<(String, String)> = Vec::new();
+        for (key, claim, info) in classified {
+            if *claim != DeviceClaim::Sticky {
+                continue;
+            }
+            let names = device_names(info);
+            let Some(holder) = inner.session_by_id(key) else {
+                continue;
+            };
+            if self.yaml_declared.contains_key(&holder.sid) {
+                continue;
+            }
+            let Some(declarer) = inner.sessions.values().find(|e| {
+                e.sid != holder.sid
+                    && self.yaml_declared.contains_key(&e.sid)
+                    && !e.released_placeholder
+                    && e.profile.device_by_id != *key
+                    && names.contains(&e.profile.device_by_id.as_str())
+            }) else {
+                continue;
+            };
+            let pair = (device_identity(info).to_string(), declarer.sid.clone());
+            if !inner.late_alias_warned.contains(&pair) {
+                warns.push(format!(
+                    "裝置 {key}（實體路徑 {real}）由 {hcom}（session={hsid}）持有，它也是 YAML target {dcom}（session={dsid}）宣告的 {declared}（同一次裝置掃描解析到同一個實體裝置；宣告的名稱在 {hcom} 接上之後才出現）。為了不中斷使用中的 session，不在線上換手：{hcom} 照常使用；拔插或重啟 daemon 後會回到宣告的 COM（{dcom}）",
+                    real = info.real_path,
+                    hcom = holder.profile.com,
+                    hsid = holder.sid,
+                    dcom = declarer.profile.com,
+                    dsid = declarer.sid,
+                    declared = declarer.profile.device_by_id,
+                ));
+            }
+            seen.push(pair);
+        }
+        let online: HashSet<&str> = classified
+            .iter()
+            .map(|(_, _, info)| device_identity(info))
+            .collect();
+        inner
+            .late_alias_warned
+            .retain(|(id, _)| online.contains(id.as_str()));
+        inner.late_alias_warned.extend(seen);
+        warns
+    }
+
+    /// 黏著的認領者：裝置表已用 `names` 之一登錄這塊板、不在等待名稱穩定、該名稱已有 session 認領且沒有 released 列。第二個
+    /// 值表示這塊板另有歸屬可去：另一個名稱有 released 列，或認領者是動態 session 而另有 YAML target 以別的名稱認領
+    /// （YAML target 之間不轉手）。
+    fn sticky_claimant_locked<'a>(
+        &self,
+        inner: &'a Inner,
+        names: &[&str],
+        released: &HashSet<String>,
+    ) -> Option<(&'a Entry, bool)> {
+        let e = names
+            .iter()
+            .filter(|n| {
+                !released.contains(**n)
+                    && inner
+                        .devices
+                        .get(**n)
+                        .is_some_and(|d| !inner.settling.contains_key(device_identity(d)))
+            })
+            .find_map(|n| inner.session_by_id(n))?;
+        let contested = names.iter().any(|n| released.contains(*n))
+            || !self.yaml_declared.contains_key(&e.sid)
+                && inner.sessions.values().any(|o| {
+                    self.yaml_declared.contains_key(&o.sid)
+                        && names.contains(&o.profile.device_by_id.as_str())
+                });
+        Some((e, contested))
+    }
+
+    /// `Holding`：先看登記（bridge、保管帳本、attach 作業、未確認的關閉），都沒有時才看 `idle`（actor 已確認沒有停止流程或
+    /// 等待再 attach 的 session，見 `idle_claimants`）；不在其中者視為尚未結算。
+    fn holding_locked(&self, inner: &Inner, e: &Entry, idle: &HashSet<String>) -> Holding {
+        let name = &e.profile.device_by_id;
+        if !lock(&e.workers).is_empty() {
+            Holding::Held
+        } else if inner.handle_in_transit(name)
+            || self.unconfirmed_closes.contains(name)
+            || !idle.contains(&e.sid)
+        {
+            Holding::Pending
+        } else {
+            Holding::Idle
+        }
+    }
+
+    /// BC-34 H9：本次掃描中另有歸屬可去、登記上沒有 handle 的認領者，向 actor 確認為 DETACHED（停止流程與等待再 attach 都已
+    /// 結束）的 sid。排空中的 bridge 不在登記內，因此要問 actor；查詢在 manager 鎖外進行，之後於鎖內再核對登記。
+    fn idle_claimants(
+        &self,
+        snapshot: &[(String, DeviceInfo)],
+        released: &HashSet<String>,
+    ) -> HashSet<String> {
+        let suspects: Vec<String> = {
+            let inner = lock(&self.inner);
+            snapshot
+                .iter()
+                .filter_map(|(by_id, info)| {
+                    self.sticky_claimant_locked(&inner, &scan_names(by_id, info), released)
+                })
+                .filter(|(e, contested)| {
+                    *contested
+                        && lock(&e.workers).is_empty()
+                        && !inner.handle_in_transit(&e.profile.device_by_id)
+                })
+                .map(|(e, _)| e.sid.clone())
+                .collect()
+        };
+        suspects
+            .into_iter()
+            .filter(|sid| self.session_state(sid).as_deref() == Some("DETACHED"))
+            .collect()
+    }
+
+    /// BC-34 Y12（rulings v053）：manager 稱呼這個裝置的名稱（`Inner::devices` 的鍵）與歸屬（`DeviceClaim`）。只比對
+    /// 同一次掃描中解析到同一個實體裝置的名稱（`device_names`），字串相等，不做前綴或檔名推斷；別塊板的路徑永遠不會被
+    /// 當成宣告的板。依序：
+    /// 1. 有 released 列的名稱（掃描來源保留的名稱優先）：裝置維持 released，不經別名被其他 session 開埠。例外：另一個
+    ///    session 已以別的名稱持有這塊板時照第 2 點沿用，不因別名晚出現而停止它（H8）。
+    /// 2. 黏著：裝置表（上一份快照）已用這塊板的某個名稱、且該名稱已有 session 認領時沿用。裝置在線期間不改名、不在線上
+    ///    把板子轉給別的 session（H5、H8：換手須先關閉原 session 的 bridge，兩個 session 以不同名稱同時開同一實體裝置會
+    ///    互搶；與 `session bind` 對已綁裝置回 DEVICE_ALREADY_BOUND 的既有政策一致）。拔插或重啟後依下列規則重新命名。
+    ///    等待名稱穩定（H1）的裝置還沒有持有者，不算黏著。有別的歸屬可去（另有 released 名稱，或動態 session 認領而另有
+    ///    YAML target 宣告）時看是否真的持有（`holding_locked`）：沒有持有者 → 不沿用，照下列規則（H9）；開埠或停止在途 →
+    ///    先沿用、結算後再判斷（`DeviceClaim::Attaching`、`scan_completed`）。尚無 session 認領、但該名稱的 attach 作業
+    ///    在途者同樣先沿用。
+    /// 3. YAML target（建立順序＝YAML 順序）：目前 `device_by_id` 等於掃描來源保留的名稱者優先，其次是等於其他名稱者；
+    ///    其 override 是啟動時沿用的 Y7 override、且宣告值也是這塊板的名稱時，改用宣告值，由 attach 照宣告值接上並
+    ///    清掉 override（Y12d）。兩個 target 分別宣告同一塊板的不同路徑時只有一個取得（Y11）。
+    /// 4. 其他 session：等於掃描來源保留的名稱者優先，其次等於其他名稱者（建立順序）。
+    /// 5. 都沒有：掃描來源保留的名稱（未知裝置，照 Y2～Y8 處理）。
+    fn device_key_locked(
+        &self,
+        inner: &Inner,
+        by_id: &str,
+        info: &DeviceInfo,
+        released: &HashSet<String>,
+        idle: &HashSet<String>,
+    ) -> (String, DeviceClaim) {
+        let names = scan_names(by_id, info);
+        let sticky = self.sticky_claimant_locked(inner, &names, released);
+        let owner_claim = |e: &Entry| {
+            if self.yaml_declared.contains_key(&e.sid) {
+                DeviceClaim::Yaml
+            } else {
+                DeviceClaim::Session
+            }
+        };
+        if names.len() == 1 {
+            let claim = if released.contains(by_id) {
+                DeviceClaim::Released
+            } else if sticky.is_some() {
+                DeviceClaim::Sticky
+            } else {
+                inner
+                    .session_by_id(by_id)
+                    .map_or(DeviceClaim::Unknown, owner_claim)
+            };
+            return (by_id.to_string(), claim);
+        }
+        if let Some((e, contested)) = sticky {
+            let holding = if contested {
+                self.holding_locked(inner, e, idle)
+            } else {
+                Holding::Held
+            };
+            let name = e.profile.device_by_id.clone();
+            match holding {
+                Holding::Held => return (name, DeviceClaim::Sticky),
+                Holding::Pending => return (name, DeviceClaim::Attaching),
+                Holding::Idle => {}
+            }
+        }
+        if let Some(name) = names.iter().find(|n| released.contains(**n)) {
+            return (name.to_string(), DeviceClaim::Released);
+        }
+        if let Some(name) = names.iter().find(|n| {
+            inner.attach_in_flight(n)
+                && inner
+                    .devices
+                    .get(**n)
+                    .is_some_and(|d| device_identity(d) == device_identity(info))
+        }) {
+            return (name.to_string(), DeviceClaim::Attaching);
+        }
+        // 同一群（YAML target 或其他 session）內，等於掃描來源保留的名稱者優先，其次是等於其他名稱者（建立順序）。
+        let pick = |yaml: bool| -> Option<&Entry> {
+            let group = || {
+                inner
+                    .sessions
+                    .values()
+                    .filter(move |e| self.yaml_declared.contains_key(&e.sid) == yaml)
+            };
+            group()
+                .find(|e| e.profile.device_by_id == by_id)
+                .or_else(|| group().find(|e| names.contains(&e.profile.device_by_id.as_str())))
+        };
+        if let Some(e) = pick(true) {
+            if let Some(declared) = self.yaml_declared.get(&e.sid) {
+                if *declared != e.profile.device_by_id
+                    && names.contains(&declared.as_str())
+                    && !e.released_placeholder
+                    && lock(&self.legacy_overrides).contains(&e.sid)
+                {
+                    return (declared.clone(), DeviceClaim::Yaml);
+                }
+            }
+            return (e.profile.device_by_id.clone(), DeviceClaim::Yaml);
+        }
+        if let Some(e) = pick(false) {
+            return (e.profile.device_by_id.clone(), DeviceClaim::Session);
+        }
+        (by_id.to_string(), DeviceClaim::Unknown)
+    }
+
+    /// BC-34 Y12d：線上裝置 `by_id`（已改名為宣告值）是某個 YAML target 的宣告，而該 target 目前用的是啟動時沿用的
+    /// Y7 override、且 override 也是這塊板的名稱 → 回傳該 target 的 sid。
+    fn legacy_alias_target(&self, by_id: &str) -> Option<String> {
+        let inner = lock(&self.inner);
+        let names = device_names(inner.devices.get(by_id)?);
+        let legacy = lock(&self.legacy_overrides);
+        inner
+            .sessions
+            .values()
+            .find(|e| {
+                legacy.contains(&e.sid)
+                    && !e.released_placeholder
+                    && self.yaml_declared.get(&e.sid).map(String::as_str) == Some(by_id)
+                    && e.profile.device_by_id != by_id
+                    && names.contains(&e.profile.device_by_id.as_str())
+            })
+            .map(|e| e.sid.clone())
+    }
+
+    /// BC-34 Y12d：0.5.2 留下的 override 與宣告值是同一塊板的路徑 → 照宣告值改綁、清掉 override，然後 attach。
+    /// 只改綁 DETACHED 的 target（H6：在線者不重新開埠）；尚未 DETACHED（例如舊 bridge 仍在關閉）或改綁未被受理時
+    /// 不做任何事，override 與裝置表的宣告值鍵保留，由下一次裝置掃描（`scan_completed`）再排一次。
+    fn normalize_legacy_override(self: &Arc<Self>, sid: &str, by_id: &str, op: &AttachOp) {
+        let (com, old) = match lock(&self.inner).sessions.get(sid) {
+            Some(e) => (e.profile.com.clone(), e.profile.device_by_id.clone()),
+            None => return,
+        };
+        if self.session_state(sid).as_deref() != Some("DETACHED") {
+            return;
+        }
+        if self.rebind_detached_with(sid, by_id, op, None) {
+            self.legacy_override_cleared(sid, &com, &old, by_id);
+        }
+    }
+
+    fn legacy_override_cleared(&self, sid: &str, com: &str, old: &str, declared: &str) {
+        lock(&self.legacy_overrides).remove(sid);
+        self.warn(format!(
+            "YAML target {com}（session={sid}）的 binding override {old} 與宣告 {declared} 是同一塊板的另一個路徑（同一次裝置掃描解析到同一個實體裝置），已清掉 override、照宣告值接上"
+        ));
+    }
+
+    /// BC-34 H6：YAML target `e` 沿用啟動時的舊 override，裝置表以該 override 登錄的板子同時帶有它的宣告值，且宣告值沒有
+    /// 別的 session 使用 → 回傳宣告值。
+    fn declared_alias_locked(&self, inner: &Inner, e: &Entry) -> Option<String> {
+        let declared = self.yaml_declared.get(&e.sid)?;
+        let current = &e.profile.device_by_id;
+        (!e.released_placeholder
+            && current != declared
+            && lock(&self.legacy_overrides).contains(&e.sid)
+            && inner
+                .devices
+                .get(current)
+                .is_some_and(|info| device_names(info).contains(&declared.as_str()))
+            && inner.session_by_id(declared).is_none())
+        .then(|| declared.clone())
+    }
+
+    /// BC-34 H6：不拔插的重新 attach 在開埠之前把 target 由舊 override 改用宣告值：actor 改綁 → 裝置表同一項改名 → 清掉
+    /// override。呼叫端確認 session 沒有 bridge（DETACHED，或 clear 收尾等待再 attach）；未確認關閉的裝置不改名，否則會
+    /// 繞過以 by_id 登記的開埠阻擋。回傳宣告值；沒有舊 override 或 actor 未受理時 `None`，照目前名稱接上。
+    fn switch_to_declared(&self, sid: &str) -> Option<String> {
+        let (com, old, declared) = {
+            let inner = lock(&self.inner);
+            let e = inner.sessions.get(sid)?;
+            let old = e.profile.device_by_id.clone();
+            if self.unconfirmed_closes.contains(&old) || inner.custody.is_open_blocked(&old) {
+                return None;
+            }
+            (e.profile.com.clone(), old, self.declared_alias_locked(&inner, e)?)
+        };
+        let bound = self.request(
+            sid,
+            SessionRequest::Bind {
+                by_id: declared.clone(),
+            },
+            QUERY_TIMEOUT,
+        );
+        if !bound.as_ref().is_ok_and(is_ok) {
+            return None;
+        }
+        {
+            let mut inner = lock(&self.inner);
+            inner.deliverer.cancel_obligation(sid, None);
+            // 改綁受理後的掃描可能已自行改名；仍是同一塊板時才搬移。
+            if let Some((key, info)) = inner.devices.remove_entry(&old) {
+                let key = if device_names(&info).contains(&declared.as_str()) {
+                    declared.clone()
+                } else {
+                    key
+                };
+                inner.devices.entry(key).or_insert(info);
+            }
+        }
+        if let Err(e) = self.commit_sync(|m| {
+            m.apply(StateDelta::Binding {
+                sid: sid.to_string(),
+                by_id: None,
+            })
+        }) {
+            self.warn(format!("state.json 寫入失敗（binding {sid}）：{e:?}"));
+        }
+        self.legacy_override_cleared(sid, &com, &old, &declared);
+        Some(declared)
+    }
+
+    /// 手動接上（`device.attach`、`session.attach`、`session.recover`）送進 actor 之前（BC-34）：
+    /// - H6：DETACHED 的 target 仍沿用舊同板 override → 先改用宣告值。
+    /// - H1：裝置在等待名稱穩定時，actor 還沒收到裝置在線的通知；`notify` 者先送 `DevicePresent`（與請求同一條 control
+    ///   lane、先進先出），由請求自行開埠，回應不受開埠快慢影響。`device.attach` 自帶裝置快照，不送。等待由開埠的登記點
+    ///   結束（`register_plain_open`）。
+    fn before_manual_attach(&self, sid: &str, notify: bool) {
+        let legacy = {
+            let inner = lock(&self.inner);
+            !inner.stopping
+                && inner.sessions.get(sid).is_some_and(|e| {
+                    !inner.attach_in_flight(&e.profile.device_by_id)
+                        && self.declared_alias_locked(&inner, e).is_some()
+                })
+        };
+        let switched = legacy
+            && self.session_state(sid).as_deref() == Some("DETACHED")
+            && self.switch_to_declared(sid).is_some();
+        if !notify {
+            return;
+        }
+        let present = {
+            let inner = lock(&self.inner);
+            inner.sessions.get(sid).and_then(|e| {
+                let by_id = &e.profile.device_by_id;
+                (switched || inner.settling.values().any(|s| s.key == *by_id))
+                    .then(|| inner.device_path(by_id))
+                    .flatten()
+                    .map(|real| (by_id.clone(), real.to_string()))
+            })
+        };
+        if let Some((by_id, real_path)) = present {
+            self.send_control(sid, ControlEvent::DevicePresent { by_id, real_path });
+        }
+    }
+
+    /// BC-34 Y7／Y12d：以初次掃描分類延後的 Y7 WARNING。依與 `update_devices` 相同的裝置命名（`named_devices_locked`）：
+    /// 這塊板以宣告值命名、override 也是它的名稱，且 target 仍沿用該 override、不是 OD-63 佔位（之後由
+    /// `legacy_alias_target`／`normalize_legacy_override` 照宣告值接上並清掉 override）→ 不發；其餘（裝置不在線、override
+    /// 指向另一塊板、target 有自己的 RELEASED 列而沿用 released 名稱）照發 Y7（Y12e）。
+    fn classify_override_warnings(
+        &self,
+        pending: Vec<PendingOverrideWarning>,
+        snapshot: &[(String, DeviceInfo)],
+    ) {
+        let released = self.released_by_ids();
+        let mut warns = Vec::new();
+        {
+            let inner = lock(&self.inner);
+            let named = self.named_devices_locked(&inner, snapshot, &released);
+            for w in pending {
+                let normalizes = named
+                    .get(&w.declared)
+                    .is_some_and(|info| device_names(info).contains(&w.current.as_str()))
+                    && inner.sessions.get(&w.sid).is_some_and(|e| {
+                        !e.released_placeholder && e.profile.device_by_id == w.current
+                    });
+                if !normalizes {
+                    warns.push(stale_override_warning(
+                        &w.com,
+                        &w.sid,
+                        &w.declared,
+                        &w.current,
+                        true,
+                    ));
+                }
+            }
+        }
+        for warn in warns {
+            self.warn(warn);
+        }
+    }
+
+    /// BC-34 Y12：`session bind` 綁到的 `by_id` 不在裝置表、卻是線上裝置的其他路徑時，以最近一次掃描結果重新命名裝置表
+    /// （裝置改以此 session 的新名稱出現並 attach）。
+    fn rename_for_bound_alias(self: &Arc<Self>, by_id: &str) {
+        let raw = {
+            let inner = lock(&self.inner);
+            if inner.stopping || inner.devices.contains_key(by_id) {
+                return;
+            }
+            if !inner
+                .raw_devices
+                .iter()
+                .any(|(_, info)| device_names(info).contains(&by_id))
+            {
+                return;
+            }
+            inner.raw_devices.clone()
+        };
+        self.update_devices(&raw);
     }
 
     /// `_detach_by_id`：未交給正式 bridge 的預開 handle 立即關閉（#27），並通知 actor drain。交接表的 handle 在 Python
@@ -2938,12 +3782,17 @@ impl Shared {
         );
     }
 
-    /// `_spawn_attach`：stopping gate、released／inflight 去重；需要再解析或尚無 session 時起 attach worker。
+    /// `_spawn_attach`：stopping gate、released／inflight 去重；需要再解析或尚無 session 時起 attach worker。自動路徑
+    /// （掃描、bootstrap、關閉後補排）用；等待名稱穩定（BC-34 H1）的裝置略過，由 `scan_completed` 結束等待時再排。
     fn spawn_attach(self: &Arc<Self>, by_id: &str) {
+        if lock(&self.inner).settling.values().any(|s| s.key == by_id) {
+            return;
+        }
         self.spawn_attach_with(by_id, false, false, None);
     }
 
-    /// `spawn_attach` 本體；`after_clear` 見 `AttachOp::after_clear`。
+    /// `spawn_attach` 本體；`after_clear` 見 `AttachOp::after_clear`。手動路徑（`session clear` 經 actor 的再 attach）直接
+    /// 呼叫：裝置若在等待名稱穩定即結束等待、照目前名稱處理（BC-34 H1）。
     fn spawn_attach_with(
         self: &Arc<Self>,
         by_id: &str,
@@ -2954,6 +3803,7 @@ impl Shared {
         let released = self.released_by_ids();
         let pins = self.model_snapshot().profile_pins;
         let mut inner = lock(&self.inner);
+        inner.end_name_wait(by_id);
         let unused_handle_token = inner.custody.alloc_token();
         if inner.stopping {
             drop(inner);
@@ -3107,6 +3957,7 @@ impl Shared {
             }
             return;
         };
+        let mut legacy_target = false;
         if let Some(e) = inner.session_by_id(by_id) {
             let pin_differs = pins
                 .get(by_id)
@@ -3114,7 +3965,9 @@ impl Shared {
                 .is_some_and(|t| t.profile_name != e.profile.template.profile_name);
             let needs_reresolve = e.profile_source != "yaml-target"
                 && (pin_differs || (e.profile_source == "fallback" && !self.templates.is_empty()));
-            if !needs_reresolve || preopened.is_some() {
+            // BC-34 H6：沿用舊同板 override 的 YAML target，開埠前由 worker 改用宣告值（`reattach_existing`）。
+            legacy_target = self.declared_alias_locked(&inner, e).is_some();
+            if !(needs_reresolve || legacy_target) || preopened.is_some() {
                 let actor = e.actor.clone();
                 drop(inner);
                 if let Some(pre) = preopened {
@@ -3139,7 +3992,7 @@ impl Shared {
             dynamic_only,
             preopened,
         );
-        if existing_session {
+        if existing_session && !legacy_target {
             // 既有 session 的 #181 再解析（W6）：外部 attach 協定，停止由該 session 的 actor 收尾（設計 §3.1.4 W6）。
             op.external.store(true, Ordering::SeqCst);
         }
@@ -3251,8 +4104,16 @@ impl Shared {
             self.reattach_existing(&sid, by_id, op);
             return;
         }
+        if let Some(sid) = self.legacy_alias_target(by_id) {
+            // BC-34 Y12d：照宣告值接上並清掉 0.5.2 留下、指向同一塊板其他路徑的 override。
+            if !op.cancelled.load(Ordering::SeqCst) {
+                self.normalize_legacy_override(&sid, by_id, op);
+            }
+            return;
+        }
         if !op.dynamic_only {
-            // DETACHED-rebind fallback：DETACHED 且其 by_id 離線的 session，取 act_no 最小者。
+            // DETACHED-rebind fallback：DETACHED 且其 by_id 離線的 session，取 act_no 最小者；受 YAML 宣告保護的
+            // target 不在候選內（BC-34，見 `yaml_target_reserved`）。
             let candidates: Vec<(String, i128)> = {
                 let inner = lock(&self.inner);
                 inner
@@ -3261,6 +4122,7 @@ impl Shared {
                     .filter(|e| {
                         !e.released_placeholder
                             && !inner.devices.contains_key(&e.profile.device_by_id)
+                            && !self.yaml_target_reserved(e)
                     })
                     .map(|e| (e.sid.clone(), pyint_i128(&e.profile.act_no)))
                     .collect()
@@ -3292,10 +4154,38 @@ impl Shared {
         self.attach_dynamic(by_id, op);
     }
 
+    /// BC-34（rulings v053 Y3～Y6）：DETACHED 改綁候選是否排除此 session。YAML target 的原始宣告是真實裝置宣告，
+    /// 或目前的 `device_by_id` 已與原始宣告值不同（有 binding override；自動綁定與 `session bind` 寫入的 override
+    /// 無法區分，一律視為使用者的綁定）時不得被未知裝置占用。動態 session 與從未綁定過的佔位 target 照舊是候選。
+    fn yaml_target_reserved(&self, e: &Entry) -> bool {
+        if e.profile_source != "yaml-target" {
+            return false;
+        }
+        match self.yaml_declared.get(&e.sid) {
+            Some(declared) => {
+                is_real_device_declaration(declared, &self.device_dirs)
+                    || e.profile.device_by_id != *declared
+            }
+            None => true,
+        }
+    }
+
     /// DETACHED-rebind：改綁 session 到新 by_id，寫 binding override，然後 attach。作業帶有預開 handle（接手的未消費
     /// 預開作業）時經外部 attach 協定（`BeginExternalAttach` → `Held{Session}` → `CustodyOffer`）交給該 session 的正式
     /// bridge（Python `_attach_by_id` 改綁後沿用 `preopened_op`，`origin/main:sw_core/session_manager.py:4857-4866`、`:4982`）。
     fn rebind_detached(self: &Arc<Self>, sid: &str, by_id: &str, op: &AttachOp) {
+        self.rebind_detached_with(sid, by_id, op, Some(by_id));
+    }
+
+    /// `rebind_detached` 本體；`binding` 為改綁後寫入 state.json 的 binding override（`None`＝移除，BC-34 Y12d 照宣告值
+    /// 改綁時使用）。回傳 actor 是否接受改綁。
+    fn rebind_detached_with(
+        self: &Arc<Self>,
+        sid: &str,
+        by_id: &str,
+        op: &AttachOp,
+        binding: Option<&str>,
+    ) -> bool {
         let r = self.request(
             sid,
             SessionRequest::Bind {
@@ -3304,7 +4194,7 @@ impl Shared {
             QUERY_TIMEOUT,
         );
         if !r.as_ref().is_ok_and(is_ok) {
-            return;
+            return false;
         }
         // 作業帶著預開 handle（接手的未消費預開作業）時，先存入帳本（`Held{Worker}`），改綁落盤後以 `AcceptCustody` 交給
         // 該 session（設計 C7）；已取消者留在作業內由 worker 收尾關閉（Python `_attach_by_id` 見 `cancelled` 中止並
@@ -3333,7 +4223,7 @@ impl Shared {
         if let Err(e) = self.commit_sync(|m| {
             m.apply(StateDelta::Binding {
                 sid: sid.to_string(),
-                by_id: Some(by_id.to_string()),
+                by_id: binding.map(str::to_string),
             })
         }) {
             self.warn(format!("state.json 寫入失敗（binding {sid}）：{e:?}"));
@@ -3364,10 +4254,12 @@ impl Shared {
                     }
                 };
                 match offered {
-                    Some(Ok(())) | Some(Err(crossbeam_channel::TrySendError::Full(_))) => return,
+                    Some(Ok(())) | Some(Err(crossbeam_channel::TrySendError::Full(_))) => {
+                        return true
+                    }
                     Some(Err(crossbeam_channel::TrySendError::Disconnected(_))) => {
                         self.close_unoffered_custody(by_id, token);
-                        return;
+                        return true;
                     }
                     None => {
                         // 已取消或紀錄已變：仍是 `Held` 者由此關閉並結算（`finish_custody_close` 依 by_id 通知本 session）；
@@ -3388,13 +4280,14 @@ impl Shared {
                             Some(false) => self.close_unoffered_custody(by_id, token),
                             None => self.notify_external_terminal(sid, token, true, None),
                         }
-                        return;
+                        return true;
                     }
                 }
             }
             self.close_unoffered_custody(by_id, token);
         }
         self.send_attached(by_id);
+        true
     }
 
     /// 對 by_id 的 session 送 `DeviceAttached`（裝置在線且未 stopping 時）。
@@ -3610,35 +4503,36 @@ impl Shared {
         {
             inner.inflight.remove(by_id);
             let mut external_abort = None;
-            if let Some(rec) = inner.custody.custody.get(by_id) {
-                if matches!(rec.phase, crate::custody::CustodyPhase::Opening { .. }) {
-                    // W6 的紀錄（owner＝session、taker＝worker）在 worker 異常結束時仍是 Opening：以 NoHandle 結算並通知
-                    // 該 session 結束外部 attach（停止在等它的終態時亦一併收斂；設計 C2 持有者須回報終態）。
-                    match (&rec.owner, &rec.phase) {
-                        (
-                            crate::custody::CustodyOwner::Session { actor },
-                            crate::custody::CustodyPhase::Opening {
-                                taker: crate::custody::CustodyTaker::Worker(_),
-                            },
-                        ) if op.custody_token() == Some(rec.token) => {
-                            external_abort = inner
-                                .sessions
-                                .values()
-                                .find(|entry| entry.actor_id == *actor)
-                                .map(|entry| (entry.sid.clone(), rec.token));
-                            let token = rec.token;
-                            inner.custody.settle_close(
-                                token,
-                                crate::custody::Terminal {
-                                    handle: crate::custody::TerminalHandle::NoHandle,
-                                    evidence: crate::custody::TerminalEvidence::Complete,
-                                },
-                            );
-                        }
-                        _ => {
-                            inner.custody.custody.remove(by_id);
-                        }
-                    }
+            if let Some(rec) = inner
+                .custody
+                .custody
+                .get(by_id)
+                .filter(|rec| op.custody_token() == Some(rec.token))
+            {
+                // W6 的紀錄（owner＝session、taker＝worker）在 worker 異常結束時仍是 Opening：以 NoHandle 結算並通知
+                // 該 session 結束外部 attach（停止在等它的終態時亦一併收斂；設計 C2 持有者須回報終態）。
+                // 其他 Opening 都由 session 自己的開埠工作登記（worker 送出 `DeviceAttached` 之後、收尾之前就可能登記），
+                // 由登記者結算；在此移除會讓開埠成功後無從接手，埠被關閉、session 停在 DETACHED。
+                if let (
+                    crate::custody::CustodyOwner::Session { actor },
+                    crate::custody::CustodyPhase::Opening {
+                        taker: crate::custody::CustodyTaker::Worker(_),
+                    },
+                ) = (&rec.owner, &rec.phase)
+                {
+                    external_abort = inner
+                        .sessions
+                        .values()
+                        .find(|entry| entry.actor_id == *actor)
+                        .map(|entry| (entry.sid.clone(), rec.token));
+                    let token = rec.token;
+                    inner.custody.settle_close(
+                        token,
+                        crate::custody::Terminal {
+                            handle: crate::custody::TerminalHandle::NoHandle,
+                            evidence: crate::custody::TerminalEvidence::Complete,
+                        },
+                    );
                 }
             }
             let watch = Self::settle_release_watch_locked(&mut inner, op, true, None);
@@ -4092,6 +4986,14 @@ impl Shared {
                 None => return,
             }
         };
+        if source == "yaml-target" {
+            // BC-34 H6：開埠前改用宣告值；未受理時照目前名稱接上，override 留到下一次。YAML target 不做 profile 再解析。
+            let switched = (!op.cancelled.load(Ordering::SeqCst))
+                .then(|| self.switch_to_declared(sid))
+                .flatten();
+            self.send_attached(switched.as_deref().unwrap_or(by_id));
+            return;
+        }
         let pins = self.model_snapshot().profile_pins;
         if let Some(pinned) = pins.get(by_id).and_then(|p| self.template_by_name(p)) {
             // 可解析的 pin 為最高優先：改用它並繞過偵測（契約即「繞過偵測」）。
@@ -4665,7 +5567,105 @@ impl Shared {
         }
     }
 
-    /// `SessionManager.__init__`：YAML targets（#186 override 清理）、RELEASED 實體化（含動態 session）、啟動存檔。
+    /// BC-34（rulings v053 Y9～Y11）：未實體化的 released 列，其 by_id 恰由一個 sid 不同的 YAML target 以真實宣告值
+    /// 宣告（比對 YAML 原始宣告值），且該 target 沒有 override 或 override 也等於該裝置時，改歸該 target：目標沒有
+    /// 自己的列時搬移（保留 released_by／released_at／reason），已有時保留目標的、丟棄舊列。兩者都移除舊 sid 的
+    /// released、bindings 與自動 alias（自訂 alias 與 profile_pins 不動），並記一筆 WARNING 與一筆 WAL META
+    /// `released_row_migrated`。沒有宣告者、宣告者不只一個或 override 指到別的裝置時不動（照舊由舊列重建）。
+    ///
+    /// override 依啟動時讀到的**原始** `raw_bindings` 判定（rulings v053 Y9 的「原始 bindings」），不用 #186 清理後的
+    /// 值：override 被 #186 清掉時仍不搬移，記在 `blocked`，由 `bootstrap_sessions` 照記 Y7 的 WARNING。
+    fn migrate_released_rows(
+        &self,
+        profiles: &[SessionProfile],
+        unmaterialized: &IndexMap<String, ReleasedRow>,
+        raw_bindings: &IndexMap<String, String>,
+    ) -> ReleasedMigration {
+        let target_sids: HashSet<String> = profiles.iter().map(target_sid).collect();
+        let mut out = ReleasedMigration::default();
+        for (old_sid, row) in unmaterialized {
+            if target_sids.contains(old_sid) {
+                continue;
+            }
+            let Some(by_id) = row.by_id_str() else {
+                continue;
+            };
+            let mut declarers: Vec<(String, &SessionProfile)> = Vec::new();
+            for p in profiles {
+                let sid = target_sid(p);
+                if p.device_by_id == by_id
+                    && is_real_device_declaration(&p.device_by_id, &self.device_dirs)
+                    && !declarers.iter().any(|(s, _)| *s == sid)
+                {
+                    declarers.push((sid, p));
+                }
+            }
+            let [(to_sid, target)] = declarers.as_slice() else {
+                continue;
+            };
+            if raw_bindings.get(to_sid).is_some_and(|o| o != by_id) {
+                out.blocked
+                    .entry(to_sid.clone())
+                    .or_insert_with(|| old_sid.clone());
+                continue;
+            }
+            let action = if unmaterialized.contains_key(to_sid) || out.adopted.contains_key(to_sid) {
+                "discarded"
+            } else {
+                out.adopted.insert(to_sid.clone(), row.clone());
+                "moved"
+            };
+            out.retired.insert(old_sid.clone());
+            self.model_apply(StateDelta::Unreleased {
+                sid: old_sid.clone(),
+            });
+            self.model_apply(StateDelta::Binding {
+                sid: old_sid.clone(),
+                by_id: None,
+            });
+            let old_aliases: Vec<String> = self
+                .model_snapshot()
+                .aliases
+                .into_iter()
+                .filter(|(alias, alias_row)| {
+                    alias_row.get("session_id").and_then(PyValue::as_str) == Some(old_sid.as_str())
+                        && is_automatic_session_alias(alias, alias_row)
+                })
+                .map(|(alias, _)| alias)
+                .collect();
+            for alias in old_aliases {
+                self.model_apply(StateDelta::AliasSet { alias, row: None });
+            }
+            self.warn(if action == "moved" {
+                format!(
+                    "released 列改歸 YAML target：session {old_sid} 的 RELEASED 列（by_id={by_id}）由宣告同一裝置的 {to_sid} 接手並維持 RELEASED，已移除 {old_sid} 的 binding 與自動 alias"
+                )
+            } else {
+                format!(
+                    "released 列改歸 YAML target：{to_sid} 已有自己的 RELEASED 列，丟棄 session {old_sid} 的舊列（by_id={by_id}），已移除 {old_sid} 的 binding 與自動 alias"
+                )
+            });
+            let mut meta = PyDict::new();
+            meta.insert("event", PyValue::from("released_row_migrated"));
+            meta.insert("action", PyValue::from(action));
+            meta.insert("from_session_id", PyValue::from(old_sid.clone()));
+            meta.insert("to_session_id", PyValue::from(to_sid.clone()));
+            meta.insert("device_by_id", PyValue::from(by_id.to_string()));
+            let _ = self.wal.append(WalAppendReq {
+                com: &target.com,
+                dir: "META",
+                source: "system",
+                payload: &[],
+                cmd_id: None,
+                loss_flag: false,
+                meta: Some(meta),
+            });
+        }
+        out
+    }
+
+    /// `SessionManager.__init__`：YAML targets（#186 override 清理、BC-34 的占用紀錄 WARNING）、BC-34 的 released 列
+    /// 搬移、RELEASED 實體化（含動態 session）、啟動存檔。
     fn bootstrap_sessions(self: &Arc<Self>, profiles: &[SessionProfile]) {
         let snap = self.model_snapshot();
         let unmaterialized: IndexMap<String, ReleasedRow> =
@@ -4675,11 +5675,13 @@ impl Shared {
             .map(|p| p.device_by_id.as_str())
             .filter(|b| !b.is_empty())
             .collect();
+        let migration = self.migrate_released_rows(profiles, &unmaterialized, &snap.bindings);
         let now = self.now_iso();
         let mut inner = lock(&self.inner);
         for p in profiles {
-            let sid = format!("{}:{}", p.template.profile_name, p.com);
-            let mut override_by = snap.bindings.get(&sid).cloned();
+            let sid = target_sid(p);
+            let raw_override = snap.bindings.get(&sid).cloned();
+            let mut override_by = raw_override.clone();
             if let Some(o) = &override_by {
                 // #186：override 指向另一 target 宣告的 by_id → 過期，刪除並改用自己的宣告值。
                 if *o != p.device_by_id && declared.contains(o.as_str()) {
@@ -4690,6 +5692,43 @@ impl Shared {
                     override_by = None;
                 }
             }
+            if let Some(o) = raw_override
+                .as_ref()
+                .filter(|o| **o != p.device_by_id)
+                .filter(|_| is_real_device_declaration(&p.device_by_id, &self.device_dirs))
+            {
+                if override_by.is_some() {
+                    // BC-34 Y7：override 與真實宣告不同時無法區分 0.5.2 以前的占用與手動 session bind，沿用並提示還原
+                    // 方式；之後的掃描若顯示兩者是同一塊板的路徑，照宣告值接上並清掉 override（Y12d）。daemon 啟動
+                    // 順序（建構後緊接初次掃描）下，WARNING 延到初次掃描分類：同一塊板者不發（Y12d）。
+                    let mut pending = lock(&self.pending_override_warnings);
+                    match pending.as_mut() {
+                        Some(list) => list.push(PendingOverrideWarning {
+                            sid: sid.clone(),
+                            com: p.com.clone(),
+                            declared: p.device_by_id.clone(),
+                            current: o.clone(),
+                        }),
+                        None => self.warn(stale_override_warning(
+                            &p.com,
+                            &sid,
+                            &p.device_by_id,
+                            o,
+                            false,
+                        )),
+                    }
+                    drop(pending);
+                    lock(&self.legacy_overrides).insert(sid.clone());
+                } else if let Some(old_sid) = migration.blocked.get(&sid) {
+                    // Y9 的「原始 bindings」：override 已由 #186 清掉、改用宣告值，但原本的 override 擋下了 released 列
+                    // 的搬移，照記 Y7 的 WARNING。
+                    self.warn(format!(
+                        "YAML target {com}（session={sid}）宣告 {declared}，state.json 的 binding override 是 {o}：可能是 0.5.2 以前別的裝置占用了這個 COM，也可能是手動 session bind，兩者無法區分；{o} 由另一個 YAML target 宣告，依 issue 186 清掉這筆 override、改用宣告值，但 session {old_sid} 的 RELEASED 列不改歸 {sid}，照舊重建；要改回 YAML 宣告，執行 serialwrap session bind --selector {com} --device-by-id {declared}",
+                        com = p.com,
+                        declared = p.device_by_id,
+                    ));
+                }
+            }
             let by_id = override_by.unwrap_or_else(|| p.device_by_id.clone());
             if by_id.is_empty() {
                 continue;
@@ -4697,7 +5736,9 @@ impl Shared {
             let mut profile = p.clone();
             profile.device_by_id = by_id;
             if !inner.sessions.contains_key(&sid) {
-                let released = unmaterialized.get(&sid);
+                let released = unmaterialized
+                    .get(&sid)
+                    .or_else(|| migration.adopted.get(&sid));
                 self.create_session_locked(
                     &mut inner,
                     profile.clone(),
@@ -4721,7 +5762,7 @@ impl Shared {
             });
         }
         for (sid, row) in &unmaterialized {
-            if inner.sessions.contains_key(sid) {
+            if inner.sessions.contains_key(sid) || migration.retired.contains(sid) {
                 continue;
             }
             let Some(by_id) = row.by_id_str().map(str::to_string) else {
@@ -5001,10 +6042,11 @@ impl OpenCtx {
     }
 
     /// 一般 `OpenBridge` 也走共用 by-id 保管閘門：新開埠先登記 `Opening`；同路徑的 parked handle 以原 token 接手。
+    /// 登記成功即有持有者，於同一臨界區結束裝置的名稱等待（BC-34 H1），原本的等待一併回傳，供開埠失敗時恢復。
     fn register_plain_open(
         &self,
         dev: &DevicePath,
-    ) -> Result<(u64, Option<Preopened>), OpenFailure> {
+    ) -> Result<(u64, Option<Preopened>, Option<Settling>), OpenFailure> {
         let by_id = lock(&self.io.profile).device_by_id.clone();
         let mut inner = lock(&self.shared.inner);
         if inner.stopping {
@@ -5064,6 +6106,7 @@ impl OpenCtx {
             return Ok((
                 claimed_token,
                 Some(Preopened::claimed(dev.0.clone(), parts, claimed_token)),
+                inner.end_name_wait(&by_id),
             ));
         }
         let token = inner
@@ -5079,7 +6122,7 @@ impl OpenCtx {
                 },
             )
             .map_err(|_| OpenFailure::CloseBlocked)?;
-        Ok((token, None))
+        Ok((token, None, inner.end_name_wait(&by_id)))
     }
 
     /// 開埠工作尚未取得 handle 就結束時結算 `Opening`；等待中的 release 會收到配對的 NoHandle 終態。
@@ -5167,8 +6210,8 @@ impl OpenCtx {
                 hook();
             }
         }
-        let (token, pre) = self.register_plain_open(&dev)?;
-        self.open_bridge_with(
+        let (token, pre, waited) = self.register_plain_open(&dev)?;
+        let opened = self.open_bridge_with(
             dev,
             cfg,
             precheck_holders,
@@ -5177,7 +6220,13 @@ impl OpenCtx {
             control,
             pre,
             Some(token),
-        )
+        );
+        if let (Err(failure), Some(wait)) = (&opened, waited) {
+            if !matches!(failure, OpenFailure::CloseUnconfirmed(_)) {
+                lock(&self.shared.inner).resume_name_wait(wait);
+            }
+        }
+        opened
     }
 
     /// `ClaimCustody`（設計 §3.1.4 W3 → W3′）：開埠工作以 `token` 認領本 session 擁有的帳本紀錄（`Held` → `Taken{OpenJob}`；
@@ -7239,6 +8288,8 @@ impl SessionManager {
             env,
             fs,
             warn,
+            device_dirs,
+            defer_override_warnings_to_first_scan,
         } = deps;
         let mut loaded = loaded;
         let mut aliases = AliasRegistry::load(std::mem::take(&mut loaded.aliases));
@@ -7260,6 +8311,13 @@ impl SessionManager {
         // 送達者的凍結狀態取自正式的交接 admission 邊界（命令登錄表的 gate；`Service::handoff_stop` 與 session actor 的
         // 交接延後共用同一物件），正式交接凍結即暫停送達、凍結區間不計入 30 s 總時限（設計 §3.1.7、C4）。
         let admission = registry.admission_gate();
+        // BC-34：同 sid 以第一個 target 為準（與 `bootstrap_sessions` 建立 session 的順序相同）。
+        let mut yaml_declared: HashMap<String, String> = HashMap::new();
+        for p in &load.profiles {
+            yaml_declared
+                .entry(target_sid(p))
+                .or_insert_with(|| p.device_by_id.clone());
+        }
         let shared = Arc::new(Shared {
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
@@ -7286,6 +8344,12 @@ impl SessionManager {
                 .map(TemplatePatterns::for_template)
                 .collect(),
             max_sessions,
+            device_dirs,
+            yaml_declared,
+            legacy_overrides: Mutex::new(HashSet::new()),
+            pending_override_warnings: Mutex::new(
+                defer_override_warnings_to_first_scan.then(Vec::new),
+            ),
             inner: Mutex::new(Inner::new(unconfirmed_closes.clone(), admission)),
             cv: Condvar::new(),
             note_tx: note_tx.clone(),
@@ -7430,10 +8494,40 @@ impl SessionManager {
 
     /// DF-14：於 lock 內依 `device_sort_key` 預先排定動態 COM（在 watcher 啟動前呼叫）。
     /// explicit YAML target／binding override／RELEASED／已有 session 的 by_id 不參與；已用 COM 跳過。
+    /// 只有名稱、沒有別名資訊；daemon 改用 [`SessionManager::prepare_dynamic_rank_devices`]。
     pub fn prepare_dynamic_rank(&self, by_ids: &[String]) {
         let released = self.shared.released_by_ids();
         let snap = self.shared.model_snapshot();
         let mut inner = lock(&self.shared.inner);
+        Self::rank_dynamic_locked(&mut inner, by_ids, &released, &snap);
+    }
+
+    /// DF-14＋BC-34 Y12：以掃描結果排定動態 COM。先依 `update_devices` 的同一規則改名（同一塊板的其他路徑對回宣告它
+    /// 的 target），已有 session 認領的裝置（含 YAML target 經別名宣告的板）不參與排序，其餘同
+    /// [`SessionManager::prepare_dynamic_rank`]。
+    pub fn prepare_dynamic_rank_devices(&self, snapshot: &[(String, DeviceInfo)]) {
+        let released = self.shared.released_by_ids();
+        let snap = self.shared.model_snapshot();
+        let mut inner = lock(&self.shared.inner);
+        let mut keys: Vec<String> = Vec::new();
+        for (by_id, info) in snapshot {
+            let (key, claim) = self
+                .shared
+                .device_key_locked(&inner, by_id, info, &released, &HashSet::new());
+            if claim == DeviceClaim::Unknown && !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        Self::rank_dynamic_locked(&mut inner, &keys, &released, &snap);
+    }
+
+    /// `prepare_dynamic_rank` 本體（呼叫端持 manager 鎖）。
+    fn rank_dynamic_locked(
+        inner: &mut Inner,
+        by_ids: &[String],
+        released: &HashSet<String>,
+        snap: &LoadedState,
+    ) {
         let mut used: HashSet<String> = inner
             .sessions
             .values()
@@ -7478,13 +8572,15 @@ impl SessionManager {
         inner.pending_com.get(by_id).cloned()
     }
 
-    /// 裝置快照變更（added／removed／changed）→ actor 事件與動態 session 建立。
+    /// 一次完整的裝置掃描（daemon 的初次掃描；測試以此代替 watcher 的一輪）：裝置快照變更（added／removed／changed）
+    /// → actor 事件與動態 session 建立，之後算完成一次掃描（BC-34 H1，同 watcher 的 Delta＋Tick）。
     pub fn update_devices(&self, snapshot: &[(String, DeviceInfo)]) {
         self.pump();
         self.shared.update_devices(snapshot);
+        self.shared.scan_completed(true);
     }
 
-    /// 啟動時對快照中所有裝置 attach（stopping 後不動作）。
+    /// 啟動時對快照中所有裝置 attach（stopping 後不動作）；等待名稱穩定（BC-34 H1）的裝置略過，下一次掃描再處理。
     pub fn bootstrap_attach(&self) {
         self.pump();
         let keys: Vec<String> = {
@@ -7604,6 +8700,13 @@ impl SessionManager {
         let release_deadline = matches!(&req, SessionRequest::Release { .. })
             .then(|| Instant::now() + Duration::from_millis(crate::resources::DRAIN_TIMEOUT_MS));
         self.pump();
+        match &req {
+            SessionRequest::DeviceAttach { .. } => self.shared.before_manual_attach(sid, false),
+            SessionRequest::SessionAttach | SessionRequest::Recover { .. } => {
+                self.shared.before_manual_attach(sid, true)
+            }
+            _ => {}
+        }
         let req = match req {
             SessionRequest::DeviceAttach { force } => {
                 // S2-PAR-wp510r R5（G-8、P8-3786805-1）：帶 manager 在鎖內取得的裝置快照與呼叫者原 selector；OD-63 佔位的 W1
@@ -7773,8 +8876,8 @@ impl SessionManager {
             == Some("DETACHED");
         if is_ok(&result) && detached && !by_id.is_empty() {
             // core 判定裝置不在線而 manager 鏡像有裝置（兩者不一致時）：仍經 `_spawn_attach` 再解析，不直接以舊
-            // profile 開埠（審查 F98）。裝置確實不在線時 `spawn_attach` 為 no-op。
-            self.shared.spawn_attach(&by_id);
+            // profile 開埠（審查 F98）。裝置確實不在線時為 no-op。手動路徑：裝置在等待名稱穩定時也照目前名稱處理。
+            self.shared.spawn_attach_with(&by_id, false, false, None);
         }
         Ok(result)
     }
@@ -7974,14 +9077,18 @@ impl SessionManager {
         ack.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
     }
 
-    /// `{by_id, real_path}`，依 by_id 排序。
+    /// `{by_id, real_path}`，依 by_id 排序。`by_id` 照舊是掃描來源保留的名稱（BC-34 Y12 的改名只在 manager 內部，
+    /// 不改變 `device.list` 的輸出）。
     pub fn list_devices(&self) -> Vec<PyDict> {
-        lock(&self.shared.inner)
+        let mut devices: Vec<(String, String)> = lock(&self.shared.inner)
             .devices
-            .iter()
-            .map(|(by_id, d)| {
-                pydict! { "by_id" => by_id.clone(), "real_path" => d.real_path.clone() }
-            })
+            .values()
+            .map(|d| (d.by_id.clone(), d.real_path.clone()))
+            .collect();
+        devices.sort();
+        devices
+            .into_iter()
+            .map(|(by_id, real_path)| pydict! { "by_id" => by_id, "real_path" => real_path })
             .collect()
     }
 
@@ -8104,6 +9211,27 @@ impl SessionManager {
                     "session_id" => other.sid.clone()
                 });
             }
+            // BC-34 H7：指定的名稱是線上裝置的別名（同一次掃描解析到同一個實體裝置），而裝置表以另一個 session 的
+            // `device_by_id` 登錄這塊板 → 與指定正式名稱相同，回 DEVICE_ALREADY_BOUND，不做任何改綁。本 session 改用
+            // 自己所持板子的別名照常允許（下方 `rename_for_bound_alias`）。
+            if let Some(other) = inner
+                .devices
+                .iter()
+                .filter(|(_, info)| device_names(info).contains(&by_id.as_str()))
+                .find_map(|(key, _)| {
+                    inner
+                        .sessions
+                        .values()
+                        .find(|o| o.sid != sid && o.profile.device_by_id == *key)
+                })
+            {
+                return Ok(pydict! {
+                    "ok" => false,
+                    "error_code" => "DEVICE_ALREADY_BOUND",
+                    "device_by_id" => by_id.clone(),
+                    "session_id" => other.sid.clone()
+                });
+            }
             // 改綁受理時即撤銷舊義務；成功改綁後也會以新世代使晚到的登記失效。
             inner.deliverer.cancel_obligation(&sid, None);
             break (sid, io, opening_token);
@@ -8130,6 +9258,18 @@ impl SessionManager {
         };
         if !is_ok(&result) || result.get("already_bound") == Some(&PyValue::Bool(true)) {
             return Ok(result);
+        }
+        // BC-34 H1：改綁到等待名稱穩定的裝置（指定正式名稱或別名）→ 結束等待，照改綁結果處理（手動路徑優先）。
+        {
+            let mut inner = lock(&self.shared.inner);
+            let Inner {
+                settling, devices, ..
+            } = &mut *inner;
+            settling.retain(|_, s| {
+                devices
+                    .get(&s.key)
+                    .is_none_or(|info| !device_names(info).contains(&by_id.as_str()))
+            });
         }
         // 未交給正式 bridge 的預開 handle（舊 by_id）關閉：Python 自 `_preopened_ports` 取出後關閉、例外忽略
         // （`origin/main:sw_core/session_manager.py:3776-3778`、`:3796-3800`）。
@@ -8245,6 +9385,11 @@ impl SessionManager {
                     result.insert("session", PyValue::Dict(live));
                 }
             }
+        } else {
+            // BC-34 Y12：綁到線上裝置的其他路徑（同一次掃描解析到同一實體裝置）時，以最近一次掃描重新命名裝置表，使裝置
+            // 以新名稱出現並 attach；與 watcher 的 Delta 同樣在 pump 鎖內處理，避免以較舊的掃描覆寫。
+            let _guard = lock(&self.pump_lock);
+            self.shared.rename_for_bound_alias(&by_id);
         }
         Ok(result)
     }

@@ -1252,6 +1252,7 @@ impl ServiceRig {
                 DeviceInfo {
                     by_id: by_id.clone(),
                     real_path: real.clone(),
+                    aliases: Vec::new(),
                 },
             ));
         }
@@ -1305,6 +1306,11 @@ impl ServiceRig {
                 let lines = stderr_lines.clone();
                 Arc::new(move |line: String| lines.lock().unwrap_or_else(|e| e.into_inner()).push(line))
             },
+            device_dirs: sw_core::device_declaration::DeviceDirs {
+                by_id_dir: "/s/by-id".to_string(),
+                by_path_dir: "/s/by-path".to_string(),
+            },
+            defer_override_warnings_to_first_scan: false,
         });
         let procs = FakeProcScan::new(Vec::new());
         for observer in observers {
@@ -1807,6 +1813,7 @@ impl ServiceRig {
                 DeviceInfo {
                     by_id: by_id.clone(),
                     real_path: real.clone(),
+                    aliases: Vec::new(),
                 },
             ));
         }
@@ -1841,6 +1848,11 @@ impl ServiceRig {
             env: Arc::new(FakeEnv::default()),
             fs: fs.clone(),
             warn: Arc::new(|_msg: String| {}),
+            device_dirs: sw_core::device_declaration::DeviceDirs {
+                by_id_dir: "/s/by-id".to_string(),
+                by_path_dir: "/s/by-path".to_string(),
+            },
+            defer_override_warnings_to_first_scan: false,
         });
         let console = RigFlashConsole::new();
         let coord = FlashCoordinator::new(
