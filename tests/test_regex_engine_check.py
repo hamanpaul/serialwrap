@@ -14,7 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/rust/check_regex_engine.py"
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
 
 HYBRID = b"/cargo/registry/src/index/regex-automata-0.4.18/src/hybrid/dfa.rs"
 FULL_DFA = b"/cargo/registry/src/index/regex-automata-0.4.18/src/dfa/dense.rs"
