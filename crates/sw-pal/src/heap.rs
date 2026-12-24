@@ -753,6 +753,37 @@ mod linux {
             wait_until(|| probe::live() == baseline);
         }
 
+        /// H2：只負責釋放的執行緒（別人配置、它釋放）快取滿了以後，一次上鎖把快取降到上限的一半，之後的釋放又先進快取；
+        /// 不是每塊各上鎖一次。快取被另一級占滿時也一樣。
+        #[test]
+        fn full_cache_returns_a_batch_under_one_lock() {
+            let _gate = serial();
+            let baseline = probe::live();
+            let count = times(2_000, 200);
+            for (prefill, size) in [(None, 64), (Some(64), 32)] {
+                let blocks = on_fresh_thread(|| (0..count).map(|index| Block::new(size, 8, index as u8)).collect::<Vec<_>>());
+                let held = prefill.map_or_else(Vec::new, |other| {
+                    on_fresh_thread(|| (0..THREAD_BUDGET / other).map(|_| Block::new(other, 8, 1)).collect::<Vec<_>>())
+                });
+                let locks = on_fresh_thread(|| {
+                    if !held.is_empty() {
+                        held.into_iter().for_each(Block::free);
+                        assert_eq!(cached_within_budget(), THREAD_BUDGET, "沒有先用另一級把快取填滿");
+                    }
+                    let before = probe::locks();
+                    for block in blocks {
+                        block.free();
+                        cached_within_budget();
+                    }
+                    probe::locks() - before
+                });
+                // 每次上鎖至少還 (THREAD_BUDGET / 2) / size 塊；第一次之前先要填滿一次快取。
+                let batch = THREAD_BUDGET / 2 / size;
+                assert!(locks <= count / batch + 2, "釋放 {count} 塊 {size} 位元組（先放滿 {prefill:?} 位元組級）上鎖 {locks} 次");
+            }
+            assert_eq!(probe::live(), baseline);
+        }
+
         fn wait_until(done: impl Fn() -> bool) {
             for _ in 0..10_000 {
                 if done() {
