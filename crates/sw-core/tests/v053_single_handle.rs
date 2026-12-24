@@ -2357,44 +2357,31 @@ impl RigWorld {
             .route(&sid, SessionRequest::GetState, Duration::from_millis(300));
     }
 
-    /// 同 [`RigWorld::settle_quiet`]，但背景工作都已結束、經兩次 actor 屏障仍未靜止時立刻回 `false`：之後只有計時器能推進，由
-    /// 呼叫端推進假時鐘，不耗用 RPC 的實際時間期限。
-    fn settle_quiet_or_idle(&self) -> bool {
-        let deadline = std::time::Instant::now() + EXPLORE_RPC;
-        loop {
-            if self.m.mgr.background_idle_for_test() {
-                self.barrier_soft();
-                self.barrier_soft();
-                if self.m.mgr.background_idle_for_test() {
-                    return !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
-                        && self.m.mgr.custody_for_test(&self.by_id).is_none()
-                        && !matches!(self.state().as_str(), "ATTACHING" | "RECOVERING");
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
+    /// 現在是否靜止：沒有背景工作、attach 作業、帳本紀錄與關閉中的舊 handle，狀態不在 ATTACHING／RECOVERING。
+    ///
+    /// 退休的舊 handle 由 I/O 執行緒關閉，不在背景工作的計數內；期間狀態是 `DETACHED`，回條到達後才重開，必須另外查。
+    fn is_quiet(&self) -> bool {
+        let sid = self.m.mgr.resolve("COM0").expect("COM0");
+        self.m.mgr.background_idle_for_test()
+            && !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
+            && self.m.mgr.custody_for_test(&self.by_id).is_none()
+            && self.m.mgr.retired_drains_for_test(&sid).is_empty()
+            && !matches!(self.state().as_str(), "" | "ATTACHING" | "RECOVERING")
     }
 
-    /// 靜止：沒有 attach 作業、帳本沒有紀錄、狀態不在 ATTACHING／RECOVERING。回傳是否在期限內靜止。
+    /// 同 [`RigWorld::settle_quiet`]，但所有執行緒都停在等待點之後仍未靜止時立刻回 `false`：之後只有計時器能推進，由呼叫端
+    /// 推進假時鐘，不耗用 RPC 的實際時間期限。
+    fn settle_quiet_or_idle(&self) -> bool {
+        self.m.settle("manager 窮舉：靜止判定");
+        self.is_quiet()
+    }
+
+    /// 靜止：受追蹤的執行緒（actor、I/O、開埠、attach worker）都停在等待點，且 [`RigWorld::is_quiet`]。回傳是否在期限內靜止。
     fn settle_quiet(&self) -> bool {
-        let quiet = || {
-            // 背景工作（開埠工作者、attach worker）送出最後一個事件之前不算靜止：例如開埠工作已結算帳本紀錄、`BridgeOpened`
-            // 還沒送出的窗口。
-            self.m.mgr.background_idle_for_test()
-                && !self.m.mgr.has_inflight_attach_for_test(&self.by_id)
-                && self.m.mgr.custody_for_test(&self.by_id).is_none()
-                && !matches!(self.state().as_str(), "ATTACHING" | "RECOVERING")
-        };
         let deadline = std::time::Instant::now() + EXPLORE_RPC;
         loop {
-            if quiet() {
-                self.barrier_soft();
-                if quiet() {
-                    return true;
-                }
+            if self.settle_quiet_or_idle() {
+                return true;
             }
             if std::time::Instant::now() >= deadline {
                 return false;
@@ -3506,14 +3493,39 @@ fn v053_parked_close_for_bind_keeps_foreign_opening() {
     assert!(violations.is_empty(), "{violations:?}");
 }
 
+/// 測試台自己的回歸：退休的舊 handle 還在關閉時不算靜止。那段期間狀態是 `DETACHED`、沒有背景工作（關閉在 I/O 執行緒，不在
+/// `background_idle_for_test` 的計數內），關閉回條到達後才重開；誤判為靜止時，窮舉會把「正要重開」報成「插著卻不接」。
+#[test]
+fn v053_rig_is_not_quiet_while_retired_handle_is_closing() {
+    let mut w = RigWorld::new(RigSource::Hotplug, Window::PreTake);
+    let mut book = MBook::new(Some(w.path.clone()));
+    // 停在登記前的那次開埠已發出（同 `run_manager_cell`）。
+    book.issued = 1;
+    let device = w.m.device(RIG_OLD);
+    let _release_close = ReleaseClose(device.clone());
+    device.pause_next_close();
+    w.apply(MEv::Unplug, &mut book);
+    w.apply(MEv::ReplugSame, &mut book);
+    w.pause.resume();
+    assert!(device.wait_paused(RPC), "拔除前的 handle 停在關閉途中");
+    wait_until("背景工作結束，只剩關閉中的舊 handle", || {
+        w.m.mgr.background_idle_for_test() && w.state() == "DETACHED"
+    });
+    assert!(!w.is_quiet(), "關閉中的舊 handle 不算靜止");
+    device.release_pause();
+    assert!(w.settle_quiet(), "關閉後重開並靜止");
+    let violations = judge_manager_cell(&w, book, true, 0, 0, Vec::new());
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
 /// manager 層的兩個乘積，放行後都推進到靜止再檢查：
 /// - 在途開埠：來源 × 停住位置（登記後開啟中、登記前、作業收尾）× 停住期間的事件 × 開埠結果。
 /// - 未消費預開（OD-63，[`parked_cells`]）：parked handle 的關閉者（改綁離開、clear、release、拔除、改指）× 停住位置（關閉中、
 ///   已結算未收尾）× 停住期間的事件，以及佔位退休的落盤已有結果、交接作業收尾之前 × 期間的事件。
 ///
-/// 靜止以明確事件判定（背景工作計數歸零、作業表空、帳本空、狀態離開 ATTACHING／RECOVERING，接著 actor 屏障後再確認一次）；
-/// 期限只用來結束停住的格子並記為違反，不以經過的時間判定通過。背景工作計數（`background_idle_for_test`）涵蓋開埠工作者與
-/// attach worker：開埠工作已結算帳本紀錄、`BridgeOpened` 還沒送出的窗口不算靜止。
+/// 靜止以明確事件判定（[`RigWorld::settle_quiet`]）：先等受追蹤的執行緒（actor、I/O、開埠、attach worker）都停在等待點，再查背景
+/// 工作計數歸零、作業表空、帳本空、沒有關閉中的舊 handle、狀態離開 ATTACHING／RECOVERING。期限只用來結束停住的格子並記為
+/// 違反，不以經過的時間判定通過。
 ///
 /// 檢查：Q1（停在 ATTACHING／RECOVERING）、Q2（RPC 沒有回覆或執行緒 panic）、Q3（時序中同時兩個 handle）、Q4（殘留作業、
 /// 帳本紀錄或背景工作）、Q5（消失又出現或 clear 受理後、裝置在線卻 0 handle）、Q6（改指後沒有新的使用者操作卻開了新路徑）。
