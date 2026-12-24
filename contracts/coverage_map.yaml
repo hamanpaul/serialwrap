@@ -1508,6 +1508,7 @@ entries:
     - cargo:sw-core::v053_single_handle::v053_single_handle_removed_open_failures_converge
     - cargo:sw-core::v053_single_handle::v053_single_handle_replug_during_worker_finish
     - cargo:sw-core::v053_single_handle::v053_single_handle_replug_yields_to_stop
+    - cargo:sw-core::v053_single_handle::v053_reattach_request_between_snapshot_and_consume_is_answered
     owner_phase: P7
   bc:DF-01:
     nodeids:
