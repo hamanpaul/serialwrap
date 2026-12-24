@@ -49,18 +49,30 @@ if [[ -n "${SERIALWRAP_CLI_BUNDLE_DIR:-}" ]]; then
 fi
 
 # SERIALWRAP_BUNDLE_DAEMON=1（realhw 的 rm-topo 案例使用）：uart 容器的 daemon 也換成同一個安裝包的執行檔，並在
-# 第一個拓樸斷言之前核對容器裡真正在跑的就是它。沒設時 daemon 照舊用映像內建的那一支。
+# 第一個拓樸斷言之前核對容器裡真正在跑的就是宣告的實作（C7／C10：未宣告預設 rust；Stage 3 A 側宣告 python）。
+# 沒設時 daemon 照舊用映像內建的那一支。
 UART_DAEMON_ENV=()
-BUNDLE_DAEMON="" BUNDLE_DAEMON_VERSION="" BUNDLE_DAEMON_FINGERPRINT="" BUNDLE_DAEMON_SHA256=""
+BUNDLE_DAEMON="" BUNDLE_DAEMON_VERSION="" BUNDLE_DAEMON_FINGERPRINT="" BUNDLE_DAEMON_SHA256="" BUNDLE_EXPECTED_IMPL=""
 if [[ "${SERIALWRAP_BUNDLE_DAEMON:-}" == "1" ]]; then
   [[ ${#CLI_BUNDLE_MOUNT[@]} -gt 0 ]] || fail "SERIALWRAP_BUNDLE_DAEMON=1 需要同時設定 SERIALWRAP_CLI_BUNDLE_DIR"
+  BUNDLE_EXPECTED_IMPL="${SERIALWRAP_EXPECTED_IMPLEMENTATION:-rust}"
+  case "$BUNDLE_EXPECTED_IMPL" in
+    rust|python) : ;;
+    *) fail "候選核對：宣告的 daemon 實作無效：$BUNDLE_EXPECTED_IMPL" ;;
+  esac
   read -r BUNDLE_DAEMON BUNDLE_DAEMON_VERSION BUNDLE_DAEMON_FINGERPRINT BUNDLE_DAEMON_SHA256 < <(python3 -c '
 import json, sys
+expected = sys.argv[2]
 daemon = json.load(open(sys.argv[1], encoding="utf-8"))["components"]["daemon"]
+impl = daemon.get("implementation")
+if impl != expected:
+    sys.stderr.write(f"manifest implementation={impl!r} != expected {expected!r}\n")
+    sys.exit(2)
 launcher = daemon["launcher"]
-print("/opt/sw-bundle/" + launcher["path"], daemon["version"],
-      daemon.get("code_fingerprint") or launcher["sha256"][:12], launcher["sha256"])
-' "$CLI_BUNDLE_SOURCE/release-manifest.json") || fail "候選安裝包的 release-manifest.json 讀不到或格式不符"
+fp = daemon.get("code_fingerprint") or (launcher["sha256"][:12] if expected == "rust" else "-")
+image_sha = launcher["sha256"] if expected == "rust" else daemon["runtime"]["sha256"]
+print("/opt/sw-bundle/" + launcher["path"], daemon["version"], fp, image_sha)
+' "$CLI_BUNDLE_SOURCE/release-manifest.json" "$BUNDLE_EXPECTED_IMPL") || fail "候選核對：安裝包的 release-manifest.json 讀不到、格式不符或與宣告實作（$BUNDLE_EXPECTED_IMPL）不一致"
   UART_DAEMON_ENV=(-e "SERIALWRAP_DAEMON_EXE=$BUNDLE_DAEMON" -e "SERIALWRAP_CLI_EXE=$CLI_PATH")
 fi
 
@@ -213,17 +225,68 @@ uart_status() { uart_exec "$1" remote status; }
 uart_daemon_pid() { jpath "$(uart_exec "$1" daemon status)" pid; }
 assert_bundle_daemon() {  # assert_bundle_daemon <container> — 沒設 SERIALWRAP_BUNDLE_DAEMON 時不核對
   [[ -n "$BUNDLE_DAEMON" ]] || return 0
-  local c=$1 st pid image sha
+  local c=$1 st pid image sha cmdline_b64 verdict_out
   st=$(uart_exec "$c" daemon status)
   pid=$(jpath "$st" pid)
   [[ "$pid" =~ ^[0-9]+$ ]] || fail "候選核對：$c 取不到 daemon pid：$st"
-  image=$(docker exec -u tester "$c" readlink "/proc/$pid/exe") || image=""
-  [[ "$image" == "$BUNDLE_DAEMON" ]] || fail "候選核對：$c 執行中的 daemon 是 '$image'，不是候選安裝包的 $BUNDLE_DAEMON"
   assert_field_eq "$st" version "$BUNDLE_DAEMON_VERSION" "候選核對：$c 的 daemon 版本"
-  assert_field_eq "$st" code_fingerprint "$BUNDLE_DAEMON_FINGERPRINT" "候選核對：$c 的 daemon 程式碼指紋"
+  if [[ "$BUNDLE_DAEMON_FINGERPRINT" != "-" ]]; then
+    assert_field_eq "$st" code_fingerprint "$BUNDLE_DAEMON_FINGERPRINT" "候選核對：$c 的 daemon 程式碼指紋"
+  fi
+  image=$(docker exec -u tester "$c" readlink "/proc/$pid/exe") || image=""
   sha=$(docker exec -u tester "$c" sha256sum "/proc/$pid/exe" | cut -d' ' -f1) || sha=""
-  [[ "$sha" == "$BUNDLE_DAEMON_SHA256" ]] || fail "候選核對：$c 執行中的 daemon 內容與候選安裝包不同"
-  log "  候選核對 PASS：$c 執行 $BUNDLE_DAEMON_VERSION（指紋 $BUNDLE_DAEMON_FINGERPRINT）"
+  cmdline_b64=""
+  if [[ "$BUNDLE_EXPECTED_IMPL" != "rust" ]]; then
+    cmdline_b64=$(docker exec -u tester "$c" base64 -w0 "/proc/$pid/cmdline" 2>/dev/null) || cmdline_b64=""
+  fi
+  verdict_out=$(python3 -c '
+import base64, json, os, sys
+repo_root, bundle_root, expected, image, sha, cmdline_b64, pid_str = sys.argv[1:8]
+sys.path.insert(0, repo_root)
+from tools.stage3.daemon_identity import classify
+
+def map_path(p: str) -> str:
+    if p == "/opt/sw-bundle":
+        return bundle_root
+    if p.startswith("/opt/sw-bundle/"):
+        return bundle_root + p[len("/opt/sw-bundle"):]
+    return p
+
+manifest = json.load(open(os.path.join(bundle_root, "release-manifest.json"), encoding="utf-8"))
+mapped_image = os.path.realpath(map_path(image)) if image else None
+real_root = os.path.realpath(bundle_root)
+in_install = False
+if mapped_image:
+    try:
+        in_install = mapped_image != real_root and os.path.commonpath([mapped_image, real_root]) == real_root
+    except ValueError:
+        in_install = False
+argv = None
+if cmdline_b64:
+    try:
+        raw = base64.b64decode(cmdline_b64)
+        parts = [part.decode("utf-8", errors="surrogateescape") for part in raw.rstrip(b"\x00").split(b"\x00") if part]
+        argv = [map_path(item) for item in parts]
+    except Exception:
+        argv = None
+measurement = {
+    "pid": int(pid_str),
+    "image_path": mapped_image,
+    "image_sha256": sha or None,
+    "argv": argv,
+    "in_install": in_install,
+    "error": None if mapped_image else "readlink_failed",
+}
+impl, reason = classify(measurement, manifest, bundle_root)
+if impl != expected:
+    got = impl or "unknown"
+    why = reason or "mismatch"
+    sys.stderr.write(f"expected={expected} got={got} reason={why}\n")
+    sys.exit(1)
+print(impl)
+' "$ROOT_DIR" "$CLI_BUNDLE_SOURCE" "$BUNDLE_EXPECTED_IMPL" "$image" "$sha" "$cmdline_b64" "$pid" 2>&1) \
+    || fail "候選核對：$c 容器內執行中的 daemon 與宣告實作（$BUNDLE_EXPECTED_IMPL）不符：$verdict_out（image='$image'）"
+  log "  候選核對 PASS：$c 執行 $BUNDLE_EXPECTED_IMPL $BUNDLE_DAEMON_VERSION（指紋 $BUNDLE_DAEMON_FINGERPRINT）"
 }
 uart_state_files() {
   uart_load_env "$1"

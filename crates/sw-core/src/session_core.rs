@@ -702,9 +702,22 @@ pub struct SessionCore {
     /// （改指的停止、期間沒有收到 `DeviceAttached`）；清除點：吸收一次 `DeviceAttached`、任何 `DeviceDetached`、
     /// `mark_missing_device`、`begin_stop`、attach／recover／bind 請求、接受保管或外部 attach。
     rebound_absorb_attach: bool,
-    /// issue 384：開埠在途的停止（`pending_open_stop`）期間已收到 `DeviceAttached`（狀態不是 DETACHED 而未開埠）；同一次
-    /// 改指的 `DeviceAttached` 已經到過，停止收斂時不再吸收下一個。建立 `pending_open_stop` 與其收尾時歸零。
+    /// issue 384：開埠在途的停止（`pending_open_stop`，或由它轉成的 `StopOp::from_open`）期間已收到 `DeviceAttached`（狀態
+    /// 不是 DETACHED 而未開埠）；同一次改指的 `DeviceAttached` 已經到過，停止收斂時不再吸收下一個。拔除的停止則表示裝置已
+    /// 插回，收斂後接回（BC-40 的 O3）。建立 `pending_open_stop`、任何 `DeviceDetached` 與停止收尾時歸零。
     attach_seen_during_open_stop: bool,
+    /// 0.5.3 收斂（Q5）：一般開埠在途時收到同路徑的 `DeviceAttached`，由那次開埠代表而沒有另外處理。那次開埠因 by_id 被占用而
+    /// 沒有開（`CloseBlocked`）時改記欠重開，通知不遺失。設定點：`device_attached`；清除點：該次開埠的 `BridgeOpened`。
+    attach_absorbed_by_open: bool,
+    /// BC-40（O2、O3、O5）：開埠在途時裝置被拔除或自清單消失，見 `OpenRemoval`。設定點：`note_open_removal`、
+    /// `device_attached`（在途的開埠已不是目前路徑）；清除點：在途結算（`finish_open_removal`）、停止接管（`begin_stop`）、
+    /// 改綁（`apply_bind`）。
+    open_removal: Option<OpenRemoval>,
+    /// 0.5.3 收斂（`docs/session-convergence.md` §3.1）：欠重開。合併原本的兩個旗標——`Reattach`（原
+    /// `reattach_after_settle`，BC-40 O3：在途的結算之後裝置仍插著，交 manager 再解析、重新 attach 一次）與 `Direct`（原
+    /// `reopen_after_retired`，DR-8 單次在途：退休 bridge 的回條到了才以目前路徑重開）。兩者同時成立時 `Direct` 優先；
+    /// 任何停止開始即清除，由 `converge` 在沒有在途工作時執行。
+    owed_reopen: Option<OwedReopen>,
     /// SPEC-GAP 2：目前 release 停止的身分與首次期限（實時，`WaitAck::Release`）。
     release_wait_rt: Option<(StopId, std::time::Instant)>,
     /// release 的 RPC 期限種子，僅在同步建立等待時供 `ensure_release_wait_rt` 消費。
@@ -743,12 +756,6 @@ pub struct SessionCore {
     /// clear 收尾後等 manager 再解析（Python `_spawn_attach` → `_reresolve_profile_on_reattach`）再送
     /// `DeviceAttached`：期間 state 為 ATTACHING、無開埠（審查 F61／F62）。
     reattach_pending: bool,
-    /// S2-PAR-wp510r R3 單次在途（設計 DR-8；擁有者 2026-11-11 SPEC-GAP 1 裁決）：開埠途中裝置改指、舊路徑開埠成功而
-    /// 退休時設定；舊 bridge 的關閉回條（`handle_closed:true`）到了、且沒有停止待決時，才以目前路徑重開
-    /// （`retired_drain_receipt`）。回條前不得送新路徑的 `OpenBridge`（規格 §5.2.4「收到並驗證回條前不得另開同一受管
-    /// 端點」；Python attach worker 同步關閉舊 handle、結束後才重試，by_id 在 `_draining_by_ids` 時不重試，
-    /// `origin/main:sw_core/session_manager.py:4126-4145`）。任何停止開始即清除（release 在途不重開，DR-8 d）。
-    reopen_after_retired: bool,
     open_generation: u64,
     known_real_path: Option<String>,
     device_delivery_validator: Option<DeviceDeliveryValidator>,
@@ -780,6 +787,8 @@ pub struct SessionCore {
     next_stop_id: u64,
     next_commit_id: u64,
     pending_commit: Option<PendingCommit>,
+    /// 開埠失敗的 unreleased 落盤等待（見 [`PendingAttachFailed`]；前一筆未結算時又失敗者依序排隊）。
+    attach_failed_commit: Vec<PendingAttachFailed>,
     /// Bind 存檔可與 release 的快照提交並行；各自依 commit_id 結算，避免互相覆寫等待者。
     pending_bind_commit: Option<PendingBindCommit>,
     release_persist_pending: bool,
@@ -794,6 +803,10 @@ pub struct SessionCore {
     /// `:3727`），逾時或關閉失敗設 RECOVERING＋drain_stalled＋epoch（`:3697-3711`）。審查 P8-566d90b-3。
     bind_waits: Vec<BindWait>,
     next_bind_wait_id: u64,
+    /// 0.5.3 收斂（Q1）：bind 等在途工作逾時後的 `RECOVERING`（`bind_wait_timeout` 設定）。在途工作都結算後由
+    /// `BindStallSettle` 計時器離開（`settle_bind_stall`、`bind_stall_settle`）；其他操作把 session 帶離 `RECOVERING`、
+    /// 停止接手或 shutdown 時清除。
+    bind_stall: Option<BindStall>,
     next_op_id: u64,
     next_uuid: u64,
     quiet_since: Option<Mono>,
@@ -1048,17 +1061,111 @@ enum PendingCommit {
         opened: OpenedBridge,
         reply: Reply,
         previous_state: SessionState,
+        session_attach: bool,
     },
-    AttachFailed {
-        id: u64,
-        reply: Reply,
-    },
+}
+
+/// 開埠失敗後的 unreleased 落盤等待（`attach_open_failed`）。0.5.3 收斂（`docs/session-convergence.md` §3）：與
+/// `pending_commit` 分開保存——落盤期間到達的新 attach 開埠成功時會建立 `PendingCommit::Attach`，同一槽位會把這個
+/// 等待者覆寫掉（回覆遺失）。
+struct PendingAttachFailed {
+    id: u64,
+    reply: Reply,
 }
 
 struct PendingBindCommit {
     id: u64,
     waiters: Vec<Reply>,
     response: PyDict,
+    /// bind 等待期間同一 by_id 拔除又插回（`apply_bind` 清除拔除標記與欠重開之前記下）；落盤失敗時用。
+    replugged: bool,
+}
+
+/// 只供測試（test-fakes）：`SessionCore::convergence_probe` 的快照（docs/session-convergence.md 第 3 節的標記）。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConvergenceProbe {
+    pub state: String,
+    pub last_error: Option<String>,
+    /// `released_by`／`released_at`／`released_reason` 任一還有值。
+    pub released_provenance: bool,
+    pub bridge: bool,
+    pub open_in_flight: bool,
+    pub open_real_path: Option<String>,
+    /// （`session.attach`、OD-63 佔位）
+    pub pending_attach: Option<(bool, bool)>,
+    pub external_attach: bool,
+    pub external_offer_pending: bool,
+    pub external_claimed: bool,
+    pub custody_opening: bool,
+    pub pending_commit_attach: bool,
+    pub pending_commit: bool,
+    /// （等待者數、bind 等待期間曾插回）
+    pub pending_bind_commit: Option<(usize, bool)>,
+    pub attach_failed_commits: usize,
+    pub pending_open_stop: Option<String>,
+    /// （已逾時、關閉失敗、原本已 `RELEASED`、clear 等保管關閉、該關閉的終態）
+    pub pending_open_stop_flags: Option<(bool, bool, bool, bool, Option<bool>)>,
+    pub stop: Option<String>,
+    pub stop_stalled: bool,
+    pub retired_drains: usize,
+    pub retired_failed: usize,
+    pub bind_waits: usize,
+    pub bind_waits_release_joined: bool,
+    /// bind 等待逾時後的 `RECOVERING`（原本 `RELEASED`、寬限計時器已排程）。
+    pub bind_stall: Option<(bool, bool)>,
+    pub custody_clear_retry: bool,
+    /// issue 300 重試與重探的預算（次數、用完）。
+    pub reprobe: (u32, bool),
+    /// （detached、replugged）
+    pub open_removal: Option<(bool, bool)>,
+    /// 欠重開的種類（`Reattach`／`Direct`）。
+    pub owed_reopen: Option<&'static str>,
+    pub reattach_pending: bool,
+    pub device_present: bool,
+    pub known_real_path: Option<String>,
+    pub rebound_absorb_attach: bool,
+    pub attach_seen_during_open_stop: bool,
+    pub attach_absorbed_by_open: bool,
+    pub open_cancel_cause_pending: bool,
+    pub shutdown_requested: bool,
+    pub shutdown_complete: bool,
+    pub drain_stalled: bool,
+    pub close_unconfirmed: bool,
+    pub login_run: bool,
+    pub not_found_retry: bool,
+    pub release_persist_pending: bool,
+    pub pending_bind: bool,
+}
+
+/// 0.5.3 收斂（Q2）：加入既有停止的等待者是否立即回覆。release、clear、bind 在停止已逾時（`stalled`）後立即回覆（Python
+/// `clear_session`／`bind_session` 遇待決 drain 即回 SESSION_RECOVERING，release 回 DRAIN_STALLED）。shutdown 不是用戶端
+/// RPC，照舊排進停止、隨停止收尾（Python `shutdown_drain` 在 drain 期限後仍等到整體期限；關閉未確認時不回覆，manager 停止序
+/// 以期限判為未排空，DR-4(b)）。
+fn joins_stalled_stop(kind: &StopKind, stalled: bool) -> bool {
+    matches!(kind, StopKind::Release | StopKind::Clear | StopKind::Bind) && stalled
+}
+
+/// 欠重開的種類（`SessionCore::owed_reopen`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwedReopen {
+    /// 交 manager 再解析（`request_reattach`）。BC-40（O3）：在途的結算之後裝置仍插著。
+    Reattach,
+    /// 以目前路徑直接重開（`reopen_known_device`）。S2-PAR-wp510r R3 單次在途（設計 DR-8；擁有者 2026-11-11 SPEC-GAP 1
+    /// 裁決）：退休 bridge 或帳本紀錄的 handle 尚未確認關閉時設定，回條（`handle_closed:true`）到了才重開；回條前不得送
+    /// 新路徑的 `OpenBridge`（規格 §5.2.4；Python attach worker 同步關閉舊 handle、結束後才重試，
+    /// `origin/main:sw_core/session_manager.py:4126-4145`）。
+    Direct,
+}
+
+/// BC-40（O2、O3、O5）：開埠在途（`open_in_flight`）時裝置離線的紀錄。在途的開埠結算之前不改狀態、不另開；結算後 handle 一律
+/// 關閉，session 收斂為 DETACHED，期間已插回者等舊 handle 確認關閉後才重新 attach。
+#[derive(Clone, Copy, Debug)]
+struct OpenRemoval {
+    /// 已收到 `DeviceDetached`：收斂時寫 `DEVICE_REMOVED`；只有清單判定消失（`DeviceMissing`）時沿用 `DEVICE_NOT_FOUND`。
+    detached: bool,
+    /// 之後又收到 `DeviceAttached`。
+    replugged: bool,
 }
 
 struct RetiredStop {
@@ -1109,6 +1216,15 @@ struct BindWait {
     /// 等待期間有 release 加入（Python 作業的 `release_request` 已設）：終態到時不改綁、回 SESSION_RECOVERING＋當下的
     /// session（`origin/main:sw_core/session_manager.py:3716-3726`；DR-6 b）。
     release_joined: bool,
+}
+
+/// bind 等在途工作逾時後停在 `RECOVERING` 的紀錄（見 `SessionCore::bind_stall`）。
+#[derive(Clone, Copy, Debug)]
+struct BindStall {
+    /// bind 之前是 `RELEASED`：離開時回到 `RELEASED`，不自動接回（`RELEASED` 保護，Q6）。
+    from_released: bool,
+    /// 已排程的寬限計時器（`TimerEvent::BindStallSettle` 的 `id`）；在途工作還沒都結算時為 `None`。
+    timer: Option<u64>,
 }
 
 /// 退休排空項目的回條狀態（D1 三態：成功回條即移除項目，不留在表內）。
@@ -1164,6 +1280,9 @@ impl SessionCore {
             open_cancel_cause_pending: false,
             rebound_absorb_attach: false,
             attach_seen_during_open_stop: false,
+            attach_absorbed_by_open: false,
+            open_removal: None,
+            owed_reopen: None,
             release_wait_rt: None,
             release_deadline_seed: None,
             release_claim: None,
@@ -1182,7 +1301,6 @@ impl SessionCore {
             custody_release_shapes: Vec::new(),
             custody_clear_retry_token: None,
             reattach_pending: false,
-            reopen_after_retired: false,
             open_generation: 0,
             known_real_path: None,
             device_delivery_validator: None,
@@ -1204,12 +1322,14 @@ impl SessionCore {
             next_stop_id: 0,
             next_commit_id: 0,
             pending_commit: None,
+            attach_failed_commit: Vec::new(),
             pending_bind_commit: None,
             release_persist_pending: false,
             retired_stops: VecDeque::new(),
             retired_drains: Vec::new(),
             bind_waits: Vec::new(),
             next_bind_wait_id: 0,
+            bind_stall: None,
             next_op_id: 0,
             next_uuid: 0,
             quiet_since: None,
@@ -1377,11 +1497,11 @@ impl SessionCore {
             .map(|pending| pending.reply.clone())
             .into_iter()
             .collect();
-        if let Some(
-            PendingCommit::Attach { reply, .. } | PendingCommit::AttachFailed { reply, .. },
-        ) = &self.pending_commit
-        {
+        if let Some(PendingCommit::Attach { reply, .. }) = &self.pending_commit {
             attach_replies.push(reply.clone());
+        }
+        for pending in &self.attach_failed_commit {
+            attach_replies.push(pending.reply.clone());
         }
         // device.attach 的成功回覆須等待 custody 接手確認；Python session.attach 是觀察既有作業，
         // 遇到在途 attach 應立即回覆，不能被同一個開埠作業的 custody barrier 延後。
@@ -1598,7 +1718,7 @@ impl SessionCore {
     ///     ConsoleCountChanged, BridgeOpened, UartIoError, UartTxCompleted, DrainDataBarrier, WorkerStopped,
     ///     WorkerDrainTimeout, OpFinished, LoginFinished, StateCommitted, HumanTxCompleted, FlashSyncProbeStart,
     ///     FlashProbeReleased, FlashSyncMatched, FlashHolderGone}、Timer::{BootQuietExpired, LeaseExpiry,
-    ///     DrainTimeout, ForceRecoverPoll, BindWaitTimeout}、Data::ConsoleDisconnected；S2-PAR-wp510r R5 的
+    ///     DrainTimeout, ForceRecoverPoll, BindWaitTimeout, BindStallSettle}、Data::ConsoleDisconnected；S2-PAR-wp510r R5 的
     ///     `PlaceholderOpened`（Pending 延後；Permanent 只關閉、不退休）。立即回饋 `HandoffWorkerPrepared`、`RetireResult`
     ///     三種狀態都立即處理（凍結時不發 `OpenPlaceholderRaw`、RetirePlaceholder 在鎖內看到凍結即不退休）。Request 中的
     ///     `ReleaseDeadlineElapsed`（wp510r R3）只回覆既有 release waiter，三種狀態都處理。BridgeOpened／LoginFinished 僅結算凍結前已
@@ -1946,6 +2066,8 @@ impl SessionCore {
                 self.arm_panic_on_next_events(count);
             }
         }
+        // BC-40（O2、O3）：所有開埠終態、保管終態與排空回條都在這裡收斂，不逐一列舉來源。
+        effects.0.extend(self.converge(now));
         if !finalize {
             return effects;
         }
@@ -2219,6 +2341,94 @@ impl SessionCore {
         &self.generations
     }
 
+    /// 只供測試（test-fakes）：收斂窮舉（`tests/v053_convergence.rs`）讀取的在途標記快照，同時作為去重指紋。
+    #[cfg(feature = "test-fakes")]
+    pub fn convergence_probe(&self) -> ConvergenceProbe {
+        ConvergenceProbe {
+            state: format!("{:?}", self.state),
+            last_error: self.last_error.clone(),
+            released_provenance: self.released_by.is_some()
+                || self.released_at.is_some()
+                || self.released_reason != PyValue::Null,
+            bridge: self.generations.conn_epoch.is_some(),
+            open_in_flight: self.open_in_flight(),
+            open_real_path: self.open_real_path.clone(),
+            pending_attach: self
+                .pending_attach
+                .as_ref()
+                .map(|pending| (pending.session_attach, pending.placeholder.is_some())),
+            external_attach: self.external_attach.is_some(),
+            external_offer_pending: self.external_offer_pending,
+            external_claimed: self.external_claimed,
+            custody_opening: self.custody_opening,
+            pending_commit_attach: matches!(
+                &self.pending_commit,
+                Some(PendingCommit::Attach { .. })
+            ),
+            pending_commit: self.pending_commit.is_some()
+                || self.pending_bind_commit.is_some()
+                || !self.attach_failed_commit.is_empty(),
+            pending_bind_commit: self
+                .pending_bind_commit
+                .as_ref()
+                .map(|pending| (pending.waiters.len(), pending.replugged)),
+            attach_failed_commits: self.attach_failed_commit.len(),
+            pending_open_stop: self
+                .pending_open_stop
+                .as_ref()
+                .map(|pending| format!("{:?}/{:?}", pending.kind, pending.post_kind)),
+            pending_open_stop_flags: self.pending_open_stop.as_ref().map(|pending| {
+                (
+                    pending.stalled,
+                    pending.close_failed,
+                    pending.already_released,
+                    pending.custody_clear_token.is_some(),
+                    pending.custody_clear_closed,
+                )
+            }),
+            stop: self
+                .stop
+                .as_ref()
+                .map(|stop| format!("{:?}/{:?}/{}", stop.kind, stop.post_kind, stop.from_open)),
+            stop_stalled: self.stop.as_ref().is_some_and(|stop| stop.stalled),
+            retired_drains: self.retired_drains.len(),
+            retired_failed: self
+                .retired_drains
+                .iter()
+                .filter(|entry| entry.receipt == RetiredReceipt::Failed)
+                .count(),
+            bind_waits: self.bind_waits.len(),
+            bind_waits_release_joined: self.bind_waits.iter().any(|wait| wait.release_joined),
+            bind_stall: self
+                .bind_stall
+                .map(|stall| (stall.from_released, stall.timer.is_some())),
+            custody_clear_retry: self.custody_clear_retry_token.is_some(),
+            reprobe: (self.reprobe.attempts, self.reprobe.exhausted),
+            open_removal: self
+                .open_removal
+                .map(|removal| (removal.detached, removal.replugged)),
+            owed_reopen: self.owed_reopen.map(|owed| match owed {
+                OwedReopen::Reattach => "Reattach",
+                OwedReopen::Direct => "Direct",
+            }),
+            reattach_pending: self.reattach_pending,
+            device_present: self.device_present,
+            known_real_path: self.known_real_path.clone(),
+            rebound_absorb_attach: self.rebound_absorb_attach,
+            attach_seen_during_open_stop: self.attach_seen_during_open_stop,
+            attach_absorbed_by_open: self.attach_absorbed_by_open,
+            open_cancel_cause_pending: self.open_cancel_cause_pending,
+            shutdown_requested: self.shutdown_requested,
+            shutdown_complete: self.shutdown_complete,
+            drain_stalled: self.drain_stalled,
+            close_unconfirmed: self.close_unconfirmed(),
+            login_run: self.login_run.is_some(),
+            not_found_retry: self.pending_not_found_retry.is_some(),
+            release_persist_pending: self.release_persist_pending,
+            pending_bind: self.pending_bind.is_some(),
+        }
+    }
+
     /// 只供測試（test-fakes）：直接設定狀態（例如 FLASHING 碼映射）。
     #[cfg(feature = "test-fakes")]
     pub fn force_state(&mut self, s: SessionState) {
@@ -2353,8 +2563,10 @@ impl SessionCore {
         }
         // issue 384（BC-40）：停止本身就是取消原因已到或新的生命週期事件，之前的取消原因與吸收窗口一律結束。
         self.clear_rebound_markers();
-        // 單次在途（DR-8 d）：停止待決時，舊路徑回條到達也不重開。
-        self.reopen_after_retired = false;
+        // BC-40：停止接管在途的開埠，拔除標記由停止的收尾取代；拔除後已插回者只有 clear 需要記得（收尾後接回）。
+        let open_removal = self.open_removal.take();
+        // 欠重開由停止接管；單次在途（DR-8 d）：停止待決時，舊路徑回條到達也不重開。
+        self.owed_reopen = None;
         // P8 Task 8（SC-32）：停止是 flash 結束路徑之一，無條件清 Fence／Ownership 的 flash_mode。
         self.flash_end_for_stop();
         // 再探進行中被 drain 搶進：Attach waiter 照 Python `attach_session` 的 pending drain 分支回 SESSION_RECOVERING。
@@ -2391,13 +2603,46 @@ impl SessionCore {
             // 既有 stop／pending-open 分支的 Fence 已在首次 Phase 1 凍結；仍須在早退前沖刷 Shutdown waiters。
             self.flush_shutdown_phase1_waiters(&mut effects.0);
         }
+        if let Some(stop) = &self.stop {
+            if (kind == stop.kind || kind == StopKind::Shutdown)
+                && joins_stalled_stop(&kind, stop.stalled)
+            {
+                // 0.5.3 收斂（Q2）：停止已逾時或關閉未確認時，新加入的等待者立即照既有錯誤碼回覆，不排進不會完成的停止。
+                if let Some(waiter) = waiter {
+                    let response = self
+                        .stalled_stop_reply(&kind, now)
+                        .unwrap_or_else(|| self.drain_stalled_reply(now));
+                    effects.push(Effect::Reply(waiter, Ok(response)));
+                }
+                return effects;
+            }
+        }
         if let Some(stop) = &mut self.stop {
+            if kind == StopKind::Clear && stop.kind == StopKind::Clear && stop.post_kind.is_some() {
+                // 0.5.3 收斂（Q5、Q6）：clear 期間又有拔除或改指，收尾照最後的裝置事件；之後的 clear 不併入（併入會回 ok 卻
+                // 不接回），照 Python `clear_session` 遇待決 drain 回 SESSION_RECOVERING。
+                if let Some(waiter) = waiter {
+                    effects.push(Effect::Reply(
+                        waiter,
+                        Ok(self.session_recovering_reply(now)),
+                    ));
+                }
+                return effects;
+            }
+            if kind == stop.kind
+                && stop.post_kind.is_some()
+                && matches!(
+                    kind,
+                    StopKind::Removed | StopKind::Rebound | StopKind::IoError
+                )
+            {
+                // 0.5.3 收斂（Q6 優先於 Q5）：停止期間的裝置事件以最後一個為準；例如改指 → 拔除又插回 → 再改指，收尾
+                // 照改指，不因中間的插回而接回新路徑。
+                stop.post_kind = Some(kind);
+                return effects;
+            }
             if kind == stop.kind || kind == StopKind::Shutdown {
-                if kind == StopKind::Release && stop.stalled {
-                    if let Some(waiter) = waiter {
-                        effects.push(Effect::Reply(waiter, Ok(self.drain_stalled_reply(now))));
-                    }
-                } else if let Some(waiter) = waiter {
+                if let Some(waiter) = waiter {
                     stop.waiters.push(waiter);
                 }
             } else if matches!(
@@ -2413,13 +2658,50 @@ impl SessionCore {
             }
             return effects;
         }
+        if let Some(pending) = &self.pending_open_stop {
+            if (kind == pending.kind || kind == StopKind::Shutdown)
+                && joins_stalled_stop(
+                    &kind,
+                    pending.stalled || (pending.close_failed && pending.kind != StopKind::Release),
+                )
+            {
+                // 同上（Q2）：停止已逾時或關閉未確認時，新加入的等待者立即回覆（release 的關閉未確認照 T-1 等首次期限）。
+                if let Some(waiter) = waiter {
+                    let response = self
+                        .stalled_stop_reply(&kind, now)
+                        .unwrap_or_else(|| self.drain_stalled_reply(now));
+                    effects.push(Effect::Reply(waiter, Ok(response)));
+                }
+                return effects;
+            }
+        }
         if let Some(pending) = &mut self.pending_open_stop {
+            if kind == StopKind::Clear
+                && pending.kind == StopKind::Clear
+                && pending.post_kind.is_some()
+            {
+                // 同上：拔除或改指之後的 clear 不併入開埠在途的 clear（Q5、Q6）。
+                if let Some(waiter) = waiter {
+                    effects.push(Effect::Reply(
+                        waiter,
+                        Ok(self.session_recovering_reply(now)),
+                    ));
+                }
+                return effects;
+            }
+            if kind == pending.kind
+                && pending.post_kind.is_some()
+                && matches!(
+                    kind,
+                    StopKind::Removed | StopKind::Rebound | StopKind::IoError
+                )
+            {
+                // 同上：停止期間的裝置事件以最後一個為準（Q6 優先於 Q5）。
+                pending.post_kind = Some(kind);
+                return effects;
+            }
             if kind == pending.kind || kind == StopKind::Shutdown {
-                if kind == StopKind::Release && pending.stalled {
-                    if let Some(waiter) = waiter {
-                        effects.push(Effect::Reply(waiter, Ok(self.drain_stalled_reply(now))));
-                    }
-                } else if let Some(waiter) = waiter {
+                if let Some(waiter) = waiter {
                     pending.waiters.push(waiter);
                 }
             } else if matches!(
@@ -2449,6 +2731,11 @@ impl SessionCore {
                 && !matches!(&self.pending_commit, Some(PendingCommit::Attach { .. }))
                 && self.retired_drains.is_empty();
             if w6_clear {
+                // clear 不取消 W6 作業：拔除標記留到該作業結算，`CLEARED` 不改寫成 `DEVICE_REMOVED`。
+                self.open_removal = open_removal.map(|removal| OpenRemoval {
+                    detached: false,
+                    ..removal
+                });
                 return Effects(self.finish_stop_without_worker(
                     kind,
                     waiter.into_iter().collect(),
@@ -2472,7 +2759,8 @@ impl SessionCore {
                 self.next_stop_id = self.next_stop_id.saturating_add(1);
                 let id = StopId(self.next_stop_id);
                 let generation = self.generations.bridge_generation;
-                self.attach_seen_during_open_stop = false;
+                self.attach_seen_during_open_stop = kind == StopKind::Clear
+                    && open_removal.is_some_and(|removal| removal.replugged);
                 self.pending_open_stop = Some(PendingOpenStop {
                     id,
                     generation,
@@ -2578,9 +2866,11 @@ impl SessionCore {
                 ) {
                     self.quiet.boot_evidence_wait_until = 0;
                 }
-                // issue 384（BC-40）：改指取消 DETACHED 上等待中的 attach RPC（`device_detached`）時同 release 回
-                // SESSION_RECOVERING；開埠終態仍由停止等待。
-                if matches!(kind, StopKind::Release | StopKind::Rebound) && self
+                // issue 384（BC-40）；0.5.3 收斂（V053-decd40e-1，`docs/session-convergence.md` §5.2）：停止接管在途開埠時，
+                // 等待中的 attach RPC 不論停止種類（release、改指、clear、shutdown、拔除等）一律回 SESSION_RECOVERING
+                // （對齊落盤中的 `state_committed` 與 Python `attach_device` `:3581-3631`）；開埠終態仍由停止等待。之後的
+                // 開埠結算不會再碰 `pending_attach`，不在此回覆就會永久殘留。
+                if self
                     .pending_attach
                     .as_ref()
                     .is_some_and(|pending| pending.placeholder.is_none())
@@ -2591,6 +2881,16 @@ impl SessionCore {
                             Ok(self.session_recovering_reply(now)),
                         ));
                     }
+                }
+                if self.close_unconfirmed()
+                    || self
+                        .retired_drains
+                        .iter()
+                        .any(|entry| entry.receipt == RetiredReceipt::Failed)
+                {
+                    // 0.5.3 收斂（Q2）：要等的舊 handle 已是關閉未確認（D1 iii），這個停止不會完成；clear、bind 的等待者
+                    // 立即回覆，release 照 T-1 等首次期限，shutdown 照舊不回覆（DR-4(b)）。
+                    effects.0.extend(self.pending_open_close_unconfirmed(now));
                 }
                 effects.push(Effect::Schedule {
                     at: now.saturating_add(
@@ -2637,6 +2937,7 @@ impl SessionCore {
             already_released,
             aborted_op,
             post_kind: None,
+            from_open: false,
         });
         self.invalidate_self_test_evidence();
         self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
@@ -2863,7 +3164,8 @@ impl SessionCore {
             for waiter in waiters {
                 effects.push(Effect::Reply(waiter, Ok(self.ok_session(now))));
             }
-            if kind == StopKind::Shutdown {
+            // 開埠失敗的落盤還在等時先不結束：actor 結束會丟掉該 RPC 的回覆（Q2），落盤結算後完成。
+            if kind == StopKind::Shutdown && self.attach_failed_commit.is_empty() {
                 self.shutdown_complete = true;
             }
         }
@@ -2988,31 +3290,61 @@ impl SessionCore {
                 .take()
                 .expect("已確認的 bind commit");
             let PendingBindCommit {
-                waiters, response, ..
+                waiters,
+                response,
+                replugged,
+                ..
             } = pending;
-            if self.shutdown_requested && self.pending_commit.is_none() {
+            if self.shutdown_requested
+                && self.pending_commit.is_none()
+                && self.attach_failed_commit.is_empty()
+            {
                 self.shutdown_complete = true;
             }
             return match result {
-                Ok(()) => waiters
-                    .into_iter()
-                    .map(|reply| Effect::Reply(reply, Ok(response.clone())))
-                    .collect(),
-                Err(error) => waiters
-                    .into_iter()
-                    .map(|reply| {
-                        Effect::Reply(reply, Err(PyErr::value_error(error.py_message.clone())))
-                    })
-                    .collect(),
+                Ok(()) => {
+                    let orphaned = waiters.is_empty();
+                    let mut effects: Vec<Effect> = waiters
+                        .into_iter()
+                        .map(|reply| Effect::Reply(reply, Ok(response.clone())))
+                        .collect();
+                    if orphaned {
+                        effects.extend(self.reattach_after_orphaned_bind());
+                    }
+                    effects
+                }
+                Err(error) => {
+                    let mut effects: Vec<Effect> = waiters
+                        .into_iter()
+                        .map(|reply| {
+                            Effect::Reply(reply, Err(PyErr::value_error(error.py_message.clone())))
+                        })
+                        .collect();
+                    // 落盤失敗不回滾記憶體中的改綁（Python `bind_session` 同），manager 收到例外不送 `DeviceOnline`，session
+                    // 照 0.5.2 停在 DETACHED、由使用者的下一次操作或熱插接回（OD-63 parked 的既有契約以此為前置）。0.5.3
+                    // 收斂（Q5）：bind 等待期間同一 by_id 曾拔除又插回時，這次插回不會再通知，由 actor 交 manager 再解析一次。
+                    if replugged {
+                        effects.extend(self.reattach_after_orphaned_bind());
+                    }
+                    effects
+                }
             };
+        }
+        if let Some(index) = self
+            .attach_failed_commit
+            .iter()
+            .position(|pending| pending.id == commit_id)
+        {
+            let pending = self.attach_failed_commit.remove(index);
+            return self.attach_failed_committed(pending.reply, result, now);
         }
         let Some(pending) = self.pending_commit.take() else {
             return Vec::new();
         };
         let matches = match &pending {
-            PendingCommit::Release { id, .. }
-            | PendingCommit::Attach { id, .. }
-            | PendingCommit::AttachFailed { id, .. } => *id == commit_id,
+            PendingCommit::Release { id, .. } | PendingCommit::Attach { id, .. } => {
+                *id == commit_id
+            }
         };
         if !matches {
             self.pending_commit = Some(pending);
@@ -3024,7 +3356,10 @@ impl SessionCore {
                 match result {
                     Ok(()) => {
                         self.release_persist_pending = false;
-                        if self.shutdown_requested && self.pending_bind_commit.is_none() {
+                        if self.shutdown_requested
+                            && self.pending_bind_commit.is_none()
+                            && self.attach_failed_commit.is_empty()
+                        {
                             self.shutdown_complete = true;
                         }
                         let mut effects = Vec::new();
@@ -3052,7 +3387,10 @@ impl SessionCore {
                             effects.extend(self.persist_release(
                                 std::iter::once(next_owner).chain(waiters).collect(),
                             ));
-                        } else if self.shutdown_requested && self.pending_bind_commit.is_none() {
+                        } else if self.shutdown_requested
+                            && self.pending_bind_commit.is_none()
+                            && self.attach_failed_commit.is_empty()
+                        {
                             self.shutdown_complete = true;
                         }
                         effects
@@ -3063,6 +3401,7 @@ impl SessionCore {
                 opened,
                 reply,
                 previous_state,
+                session_attach,
                 ..
             } => match result {
                 Ok(()) => {
@@ -3089,6 +3428,20 @@ impl SessionCore {
                     self.released_reason = PyValue::Null;
                     self.pending_release = None;
                     self.pending_attach = None;
+                    if self.open_removal.is_some() {
+                        // BC-40（O2）：落盤期間裝置已拔除：unreleased 已寫入，離開 RELEASED；handle 只關閉、不接手。落盤成功即
+                        // attach 生效，與下方正常路徑同樣先清除 last_error（Python `attach_device` 於 `:3599` 清除後才落盤），
+                        // 原本的錯誤（含 DETACHED 上的終局錯誤）不再保留，由拔除的結算寫入原因。
+                        let opened_path = opened.real_path.clone();
+                        self.set_last_error(None, None);
+                        self.set_state(SessionState::Detached, now);
+                        let mut effects = self.retire_opened_bridge(opened);
+                        self.finish_open_removal(now);
+                        let response =
+                            self.removed_attach_reply(session_attach, &opened_path, None, now);
+                        effects.push(Effect::Reply(reply, Ok(response)));
+                        return effects;
+                    }
                     // Python `attach_device` 於 `:3599` 設 ATTACHING，setter 寫入當下時間（`:617-620`）後才產生回應（`:3602`）。
                     // Python 同處清除 last_error（契約：RELEASED 由 device.attach 清除），須早於回應。
                     self.set_last_error(None, None);
@@ -3122,29 +3475,46 @@ impl SessionCore {
                     effects
                 }
             },
-            PendingCommit::AttachFailed { reply, .. } => match result {
-                Ok(()) => {
+        }
+    }
+
+    /// 開埠失敗的 unreleased 落盤結算（`attach_open_failed`）。落盤期間 session 已由別的事件接手（新的開埠、bridge、
+    /// 停止）時只回覆，不把狀態改回 DETACHED（0.5.3 收斂：DETACHED 卻持有 bridge 會讓登入結果被丟棄）。released 欄位已在
+    /// 開埠失敗當下清除（`attach_open_failed`），這裡不再碰。
+    fn attach_failed_committed(
+        &mut self,
+        reply: Reply,
+        result: Result<(), PalError>,
+        now: Mono,
+    ) -> Vec<Effect> {
+        let moved_on = self.generations.conn_epoch.is_some()
+            || self.open_in_flight()
+            || self.drain_in_progress()
+            || self.state != SessionState::Detached;
+        let effects = match result {
+            Ok(()) => {
+                if !moved_on {
                     self.release_persist_pending = false;
-                    self.released_by = None;
-                    self.released_at = None;
-                    self.released_reason = PyValue::Null;
                     self.pending_release = None;
                     self.set_state(SessionState::Detached, now);
-                    vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
                 }
-                Err(error) => {
-                    // Python `attach_device` 先在記憶體設 DETACHED 並清除 released provenance，再呼叫
-                    // `_save_state()`；落盤失敗拋出時不回滾這些記憶體變更（`origin/main:sw_core/session_manager.py:3528-3560`）。
-                    self.released_by = None;
-                    self.released_at = None;
-                    self.released_reason = PyValue::Null;
-                    vec![Effect::Reply(
-                        reply,
-                        Err(PyErr::value_error(error.py_message.clone())),
-                    )]
-                }
-            },
+                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            Err(error) => vec![Effect::Reply(
+                reply,
+                Err(PyErr::value_error(error.py_message.clone())),
+            )],
+        };
+        if self.shutdown_requested
+            && self.pending_commit.is_none()
+            && self.pending_bind_commit.is_none()
+            && self.attach_failed_commit.is_empty()
+            && self.stop.is_none()
+            && self.pending_open_stop.is_none()
+        {
+            self.shutdown_complete = true;
         }
+        effects
     }
 }
 
@@ -3163,10 +3533,15 @@ impl SessionCore {
         // issue 384：裝置已不在快照，改指的 `DeviceAttached` 不會再來；取消原因留給隨後的 `DeviceDetached`。
         self.rebound_absorb_attach = false;
         self.cancel_not_found_retry();
-        if self.state == SessionState::Released
-            || self.generations.conn_epoch.is_some()
-            || self.stop.is_some()
-        {
+        // BC-40（O5）：停止流程或開埠在途時不直接改成 DETACHED，由停止的收尾或在途的結算收斂。
+        if self.generations.conn_epoch.is_some() || self.drain_in_progress() {
+            return;
+        }
+        if self.removable_open_in_flight() {
+            self.note_open_removal(false);
+            return;
+        }
+        if self.state == SessionState::Released {
             return;
         }
         self.reattach_pending = false;
@@ -3181,20 +3556,37 @@ impl SessionCore {
 
     /// `DeviceDetached` 的套用（Python `_detach_by_id`）：非 RELEASED／DETACHED 時設 last_error 並進 drain。
     fn device_detached(&mut self, by_id: &str, reason: DetachReason, now: Mono) -> Vec<Effect> {
-        if by_id != self.profile.device_by_id || self.state == SessionState::Released {
+        if by_id != self.profile.device_by_id {
+            return Vec::new();
+        }
+        if self.state == SessionState::Released {
+            if self.removable_open_in_flight() {
+                // BC-40（O2）：RELEASED 上的 `device.attach` 開埠在途：拔除或改指後不接手，結算時關閉 handle、維持 RELEASED
+                // （Python `attach_device` 取得 handle 後重驗裝置，`origin/main:sw_core/session_manager.py:3576-3631`）。
+                self.note_open_removal(true);
+            }
             return Vec::new();
         }
         // issue 384（BC-40）：任何 `DeviceDetached` 都結束上一次改指的吸收窗口；之後要吸收的是這一次改指隨後的
         // `DeviceAttached`，開埠停止期間先前收到的 `DeviceAttached` 不再算數。
         self.rebound_absorb_attach = false;
         self.attach_seen_during_open_stop = false;
+        // 0.5.3 收斂（`docs/session-convergence.md` §5）：欠重開 `Direct` 是「以目前路徑重開」；裝置消失或改指後目前路徑已不
+        // 成立，由之後的插回（`DeviceAttached` 或 W6）重新記下欠重開。
+        self.cancel_owed(OwedReopen::Direct);
+        if matches!(reason, DetachReason::Removed)
+            && self.removable_open_in_flight()
+            && (self.state == SessionState::Detached || self.open_removal.is_some())
+        {
+            return self.open_removed();
+        }
         if self.state == SessionState::Detached {
             if std::mem::take(&mut self.open_cancel_cause_pending) {
                 // 開埠被取消後已收斂為 DETACHED，取消原因此時才到：照 Python `_detach_by_id` 對沒有 bridge 的 session 寫入
                 // 原因（`origin/main:sw_core/session_manager.py:4443-4473`）。改指另開吸收窗口：同一次改指的
                 // `DeviceAttached` 不再開埠（Python `_spawn_attach` 遇同 by_id 在途作業即去重，`:4115-4116`）。
                 match reason {
-                    DetachReason::Rebound => {
+                    DetachReason::Rebound | DetachReason::ReboundInterrupted => {
                         self.set_last_error(Some("DEVICE_REBOUND_REQUIRED".into()), None);
                         self.rebound_absorb_attach = true;
                     }
@@ -3204,18 +3596,36 @@ impl SessionCore {
                 }
                 return Vec::new();
             }
-            // issue 384（BC-40）：改指時 DETACHED 上的 attach RPC 仍在等開埠結果（`pending_attach`＋`open_real_path`）。
+            let interrupted = matches!(reason, DetachReason::ReboundInterrupted);
+            if (interrupted || matches!(reason, DetachReason::Rebound))
+                && !self.removable_open_in_flight()
+                && (interrupted
+                    || self.open_removal.is_some()
+                    || !self.retired_drains.is_empty())
+            {
+                // 0.5.3 收斂（Q6 優先於 Q5）：被取消的開埠還在結算（拔除標記未結算，或 W6／退休 bridge 的舊 handle 仍在關閉）時
+                // 改指；或改指取消了在途的 attach 作業，但輪到這裡時它已經收尾（`ReboundInterrupted`）。最後的裝置事件是改指，之前的拔除與插回不再算數：照 Python `_detach_by_id` 對沒有 bridge 的 session 寫入
+                // 原因，同一次改指的 `DeviceAttached` 不開埠（`update_devices` 的 `_spawn_attach` 遇同 by_id 在途作業即去重，作業
+                // 收尾時 session 不是 ATTACHING、不重試，`origin/main:sw_core/session_manager.py:4031-4078`、`:4115-4116`、
+                // `:4126-4145`）。
+                self.open_removal = None;
+                self.owed_reopen = None;
+                self.set_last_error(Some("DEVICE_REBOUND_REQUIRED".into()), None);
+                self.rebound_absorb_attach = true;
+                return Vec::new();
+            }
+            // issue 384（BC-40）：改指時 DETACHED 上仍有開埠在途（等開埠結果或落盤的 attach RPC、W6 外部 attach）。
             // Python `_detach_by_id` 對 DETACHED session 照樣以 `_begin_drain_locked` 等在途的 attach 作業
             // （`origin/main:sw_core/session_manager.py:4443-4473`）；照一般停止等開埠終態，同一次改指隨後的
-            // `DeviceAttached` 不在舊開埠在途時另開新路徑。拔除維持 0.5.2（在途 attach 期間的 `device.attach` 回
-            // DEVICE_NOT_PRESENT，審查 P8-140c92e-1）；OD-63 佔位的 attach 不在此列。
-            let attach_waiting = matches!(reason, DetachReason::Rebound)
-                && self.open_real_path.is_some()
-                && self
-                    .pending_attach
-                    .as_ref()
-                    .is_some_and(|pending| pending.placeholder.is_none());
-            if !attach_waiting {
+            // `DeviceAttached` 不在舊開埠在途時另開新路徑。拔除由 `open_removed` 處理：在途期間的 `device.attach` 仍回
+            // DEVICE_NOT_PRESENT（審查 P8-140c92e-1）。OD-63 佔位的 attach 不在此列。
+            if matches!(reason, DetachReason::Removed) {
+                // BC-40（O4）：沒有 bridge 也沒有開埠在途的 DETACHED 收到拔除，照 Python `_detach_session_locked` 寫入原因
+                // （`:2706`、`:4469-4470`）。
+                self.record_device_removed();
+                return Vec::new();
+            }
+            if !self.removable_open_in_flight() {
                 return Vec::new();
             }
         }
@@ -3224,7 +3634,9 @@ impl SessionCore {
                 (StopKind::Removed, "DEVICE_REMOVED_DURING_ATTACH")
             }
             DetachReason::Removed => (StopKind::Removed, "DEVICE_REMOVED"),
-            DetachReason::Rebound => (StopKind::Rebound, "DEVICE_REBOUND_REQUIRED"),
+            DetachReason::Rebound | DetachReason::ReboundInterrupted => {
+                (StopKind::Rebound, "DEVICE_REBOUND_REQUIRED")
+            }
         };
         self.set_last_error(Some(error.to_string()), None);
         self.begin_stop(kind, None, now).0
@@ -3335,6 +3747,18 @@ impl SessionCore {
             "drain_stalled" => self.drain_stalled,
             "drain_timeout_epoch" => self.drain_timeout_epoch.map(|epoch| py_int(epoch as i128)).unwrap_or(PyValue::Null),
             "session" => self.public(now, &self.public_ctx())
+        }
+    }
+
+    /// 停止的 drain 逾時或關閉未確認時，等待者的回覆（Q2：不得等到用戶端逾時）。release 回 DRAIN_STALLED（併入 release
+    /// 停止的 shutdown 同回，與 0.5.2 相同）；clear 與 bind 照 Python `_await_drain` 回 None 時的
+    /// `SESSION_RECOVERING`＋`drain_stalled:true`（`origin/main:sw_core/session_manager.py:3067-3075`、`:3800-3808`）。
+    /// 其他停止種類（含 shutdown 自己的停止）沒有對應的回覆，留給停止的收尾（`joins_stalled_stop`）。
+    fn stalled_stop_reply(&self, kind: &StopKind, now: Mono) -> Option<PyDict> {
+        match kind {
+            StopKind::Release => Some(self.drain_stalled_reply(now)),
+            StopKind::Clear | StopKind::Bind => Some(self.session_recovering_reply(now)),
+            _ => None,
         }
     }
 
@@ -3911,6 +4335,20 @@ impl SessionCore {
             SessionRequest::Clear if self.flash_busy() => {
                 vec![Effect::Reply(reply, Ok(self.flash_busy_reply(now)))]
             }
+            // manager 的 clear 先查狀態才送出這筆請求，release 走優先通道、可能在其間完成：已 RELEASED 且沒有停止待決時照
+            // Python `clear_session`（同一把鎖內的檢查）只回覆，不解除釋出、不重新開埠。
+            SessionRequest::Clear
+                if self.state == SessionState::Released
+                    && self.stop.is_none()
+                    && self.pending_open_stop.is_none() =>
+            {
+                let response = pydict! {
+                    "ok" => true,
+                    "released" => true,
+                    "session" => self.public(now, &self.public_ctx())
+                };
+                vec![Effect::Reply(reply, Ok(response))]
+            }
             SessionRequest::Clear => self.begin_stop(StopKind::Clear, Some(reply), now).0,
             SessionRequest::Recover { timeout_s, force } => {
                 self.recover_request(timeout_s, force, reply, now)
@@ -4357,6 +4795,13 @@ impl SessionCore {
                 self.set_state(SessionState::Attaching, now);
                 self.set_last_error(None, None);
                 self.reset_reprobe_budget();
+                if self.actor_open_path().is_none() {
+                    // 0.5.3 收斂（已知未修 B，`docs/session-convergence.md` §6）：在途的只有退休 bridge 的關閉、W6 外部 attach
+                    // （或沒有在途工作的 ATTACHING）時，沒有任何作業會在結束後把這次 ATTACHING 接回；記下欠重開，在途的都結算
+                    // 後以目前路徑開一次（外部 attach 成功接上時由 `converge` 取消；Python `_spawn_attach` 的作業結束後重試，
+                    // `:4126-4145`）。
+                    self.owe_reopen(OwedReopen::Direct);
+                }
                 return vec![Effect::Reply(reply, Ok(self.ok_session(now)))];
             }
             // S1X-a-3（G13）：`device.attach` 遇單純 attach 進行中回 `{"ok":true,"session"}`
@@ -4621,7 +5066,92 @@ impl SessionCore {
             return Vec::new();
         };
         let wait = self.bind_waits.remove(index);
+        if self.bind_stall.is_none() {
+            // 0.5.3 收斂（Q1）：記下這個 RECOVERING 由 bind 逾時造成，在途工作結算後要離開（`settle_bind_stall`）。關閉未確認
+            // 的路徑（`fail_bind_waits`、`bind_wait_retired_drains`）不記：D1 iii 由人處理。
+            self.bind_stall = Some(BindStall {
+                from_released: self.state == SessionState::Released,
+                timer: None,
+            });
+        }
         vec![Effect::Reply(wait.reply, Ok(self.bind_stalled_reply(now)))]
+    }
+
+    /// bind 逾時後仍有在途工作（與 `resume_bind_waits` 相同的阻擋條件，加上還沒走完的 bind 與開埠失敗的落盤）。
+    fn bind_stall_blocked(&self) -> bool {
+        !self.retired_drains.is_empty()
+            || self.open_in_flight()
+            || self.custody_opening
+            || self.pending_bind_commit.is_some()
+            || !self.attach_failed_commit.is_empty()
+            || !self.bind_waits.is_empty()
+            || self.close_unconfirmed()
+    }
+
+    /// 0.5.3 收斂（Q1，`docs/session-convergence.md` §5.5）：bind 等在途工作逾時後停在 `RECOVERING`；在途工作都結算後排一次
+    /// 寬限計時器，到期才離開（`bind_stall_settle`）。
+    ///
+    /// 不在結算當下離開：呼叫端剛收到 SESSION_RECOVERING，下一步通常是重試 bind 或 recover。立即以舊綁定重新開埠，重試的
+    /// bind 又要取消並等待這次開埠，可能再次逾時。寬限沿用 bind 的等待期限（`DRAIN_TIMEOUT_MS`），不另設數值。Python
+    /// `bind_session` 逾時後沒有後續、一直停在 RECOVERING（`origin/main:sw_core/session_manager.py:3697-3711`）。
+    fn settle_bind_stall(&mut self, now: Mono) -> Vec<Effect> {
+        let Some(stall) = self.bind_stall else {
+            return Vec::new();
+        };
+        if self.state != SessionState::Recovering
+            || self.generations.conn_epoch.is_some()
+            || self.drain_in_progress()
+            || self.shutdown_requested
+        {
+            // 已被其他操作帶離 RECOVERING，或由停止、shutdown 接手收尾。
+            self.bind_stall = None;
+            return Vec::new();
+        }
+        if stall.timer.is_some() || self.bind_stall_blocked() {
+            return Vec::new();
+        }
+        self.next_bind_wait_id = self.next_bind_wait_id.saturating_add(1);
+        let id = self.next_bind_wait_id;
+        self.bind_stall = Some(BindStall {
+            timer: Some(id),
+            ..stall
+        });
+        vec![Effect::Schedule {
+            at: now.saturating_add(crate::resources::DRAIN_TIMEOUT_MS.saturating_mul(1_000_000)),
+            ev: TimerEvent::BindStallSettle { id },
+        }]
+    }
+
+    /// 寬限到期：離開 bind 逾時的 `RECOVERING`。原本 `RELEASED` 者回到 `RELEASED`；其餘為 `DETACHED`，裝置在線時記為欠重開
+    /// （`converge` 隨後交 manager 再解析，Q5），最後的裝置事件是改指時不自動開新路徑（Q6，issue 384）。
+    fn bind_stall_settle(&mut self, id: u64, now: Mono) {
+        let Some(stall) = self.bind_stall.filter(|stall| stall.timer == Some(id)) else {
+            return;
+        };
+        if self.bind_stall_blocked() {
+            // 寬限期間又有新的在途工作：它結算後由 `settle_bind_stall` 重排。
+            self.bind_stall = Some(BindStall {
+                timer: None,
+                ..stall
+            });
+            return;
+        }
+        self.bind_stall = None;
+        self.drain_stalled = false;
+        self.drain_timeout_epoch = None;
+        if stall.from_released {
+            self.set_state(SessionState::Released, now);
+            return;
+        }
+        self.set_state(SessionState::Detached, now);
+        if self.last_error.as_deref() == Some("DEVICE_REBOUND_REQUIRED") {
+            return;
+        }
+        if self.device_present {
+            self.owe_reopen(OwedReopen::Reattach);
+        } else if self.last_error.is_none() {
+            self.record_device_removed();
+        }
     }
 
     /// retired drain 收到失敗回條：所有 bind waiter 立即回 SESSION_RECOVERING＋stalled（bind 收到終態即回）。
@@ -4672,6 +5202,18 @@ impl SessionCore {
         persist: bool,
     ) -> Vec<Effect> {
         self.cancel_not_found_retry();
+        // 0.5.3 收斂（Q5）：bind 等待期間同一 by_id 拔除又插回（拔除標記記下了插回，或已欠一次重開：開埠在途時插回為
+        // `Reattach`、舊 handle 關閉中插回為 `Direct`）。成功時由 manager 的 `DeviceOnline` 接回；落盤失敗時由
+        // `state_committed` 交 manager 再解析。
+        let replugged = target == self.profile.device_by_id
+            && (self.owed_reopen.is_some()
+                || self
+                    .open_removal
+                    .as_ref()
+                    .is_some_and(|removal| removal.replugged));
+        // BC-40：拔除標記屬於舊綁定。
+        self.open_removal = None;
+        self.cancel_owed(OwedReopen::Reattach);
         if self.state == SessionState::Released {
             self.release_persist_pending = false;
             self.pending_release = None;
@@ -4687,19 +5229,25 @@ impl SessionCore {
         let published = self.publish_binding();
         let response = self.ok_session(now);
         if !persist {
-            return std::iter::once(published)
+            let orphaned = waiters.is_empty();
+            let mut effects: Vec<Effect> = std::iter::once(published)
                 .chain(
                     waiters
                         .into_iter()
                         .map(|reply| Effect::Reply(reply, Ok(response.clone()))),
                 )
                 .collect();
+            if orphaned {
+                effects.extend(self.reattach_after_orphaned_bind());
+            }
+            return effects;
         }
         let id = self.next_commit();
         self.pending_bind_commit = Some(PendingBindCommit {
             id,
             waiters,
             response,
+            replugged,
         });
         vec![
             published,
@@ -4711,6 +5259,21 @@ impl SessionCore {
                 },
             },
         ]
+    }
+
+    /// 0.5.3 收斂（Q5）：改綁在 bind 的等待者都已回覆（停止期限回 SESSION_RECOVERING）之後才完成，或 bind 等待期間曾插回
+    /// 而改綁的落盤失敗時，manager 的 bind 執行緒已結束或收到例外、不會再送 `DeviceOnline`；由 actor 交 manager 再解析目標 by_id 一次（裝置
+    /// 在線即 `DeviceAttached`）。`real_path` 留空：目標 by_id 的路徑由 manager 解析（actor 改綁後不知道）。
+    /// Python `_complete_drain` 的 bind 分支同樣不依賴 RPC 回覆，自行 `_spawn_attach(target)`
+    /// （`origin/main:sw_core/session_manager.py:2955-2988`）。
+    fn reattach_after_orphaned_bind(&self) -> Vec<Effect> {
+        if self.shutdown_requested || self.profile.device_by_id.is_empty() {
+            return Vec::new();
+        }
+        vec![Effect::Reattach {
+            by_id: self.profile.device_by_id.clone(),
+            real_path: String::new(),
+        }]
     }
 
     /// 綁定世代只由 actor 產生；manager 以效果同步，不依 RPC 是否收到回覆另行推算。
@@ -4750,14 +5313,29 @@ impl SessionCore {
         if self.shutdown_requested {
             return Vec::new();
         }
+        if self.open_removal.is_some() && self.removable_open_in_flight() {
+            // BC-40（O1、O3）：拔除前送出的開埠還沒結算，只記下已插回；結算並關閉後才開新的（`resume_after_removal`）。
+            self.note_open_replugged(real_path);
+            return Vec::new();
+        }
         if self.state == SessionState::Released {
             return Vec::new();
         }
         let awaiting = self.reattach_pending && self.state == SessionState::Attaching;
         if self.state != SessionState::Detached && !awaiting {
-            if self.pending_open_stop.is_some() {
+            // BC-45（0.5.3，Q5）：一般 READY／ATTACHED 拔除的排空期間（`from_open == false`）插回，同樣記下，排空完成後接回；
+            // 0.5.2 與 Python 在這裡遺失通知（插著卻不接）。只限停止的最後一個裝置事件是拔除：改指照 issue 384 不接回。
+            let removed_drain = self.stop.as_ref().is_some_and(|stop| {
+                stop.post_kind.clone().unwrap_or(stop.kind.clone()) == StopKind::Removed
+            });
+            if self.pending_open_stop.is_some()
+                || self.stop.as_ref().is_some_and(|s| s.from_open)
+                || removed_drain
+            {
                 // issue 384：改指的 `DeviceAttached` 在開埠在途的停止期間到達（不開埠）；停止收斂時不再吸收下一個。
                 self.attach_seen_during_open_stop = true;
+            } else if self.open_real_path.as_deref() == Some(real_path) {
+                self.attach_absorbed_by_open = true;
             }
             return Vec::new();
         }
@@ -4775,9 +5353,22 @@ impl SessionCore {
             // `origin/main:sw_core/session_manager.py:4115-4116`）。之後由 `session.attach` 等操作或下一次裝置事件接回。
             return Vec::new();
         }
+        if let Some(in_flight) = self.actor_open_path().map(str::to_string) {
+            // BC-40（O1）：DETACHED 上的 attach RPC 還在等開埠結果或落盤，不另送開埠。路徑相同者由該次開埠接手；路徑已變者
+            // 結算時關閉舊 handle，再以目前路徑開（O3）。
+            if in_flight != real_path {
+                self.open_removal = Some(OpenRemoval {
+                    detached: true,
+                    replugged: true,
+                });
+            }
+            return Vec::new();
+        }
         if self.close_unconfirmed() {
             // wp510 第 13 項：未確認關閉的 by_id 不開埠。Python `_spawn_attach`／`_attach_by_id` 早退、不改狀態
             // （`origin/main:sw_core/session_manager.py:4113-4114`、`:4847-4848`）；bind 已先設 ATTACHING。
+            // 再解析的結果已送到（只是被未確認關閉擋下，D1 iii 由人處理），不再等它（Q4）。
+            self.reattach_pending = false;
             if bind_online {
                 self.set_last_error(None, None);
                 self.set_state(SessionState::Attaching, now);
@@ -4799,7 +5390,7 @@ impl SessionCore {
             // 回條（handle_closed:true）到了才以目前路徑開（`retired_drain_receipt`）。Python 的 `_spawn_attach` 遇同
             // by_id 在途作業即去重、由該作業結束後的重試開埠（`origin/main:sw_core/session_manager.py:4114`、`:4126-4145`）。
             self.set_state(SessionState::Attaching, now);
-            self.reopen_after_retired = true;
+            self.owe_reopen(OwedReopen::Direct);
             return Vec::new();
         }
         self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
@@ -4824,6 +5415,7 @@ impl SessionCore {
         // 保管紀錄的開埠工作（`ClaimCustody`）回報終態：之後本 session 不再持有該紀錄（已接手、已關閉或已由取消者收尾）。
         // 只看明確記錄的開埠種類（審查 P8-7bb9935-1）：一般開埠的終態不清除保管。
         let custody_open = std::mem::take(&mut self.custody_opening);
+        let attach_absorbed = std::mem::take(&mut self.attach_absorbed_by_open);
         let custody_token = match (&result, &self.custody_observation) {
             (Ok(opened), Some(crate::custody::CustodyBarrier::Pending(rec))) if matches!(rec.phase, crate::custody::CustodyPhaseSnapshot::Bridged { epoch, .. } if epoch == opened.epoch) => {
                 Some(rec.token)
@@ -4875,8 +5467,30 @@ impl SessionCore {
             let mut effects = self.reply_cancelled_attach(now);
             effects.extend(self.retire_opened_bridge(result.expect("已確認成功的開埠")));
             effects
+        } else if self.open_removal.is_some() && self.pending_open_stop.is_none() {
+            self.removed_open_finished(result, now)
         } else {
-            self.bridge_opened_inner(epoch_hint, result, now)
+            // 開埠因 by_id 被占用而沒有開、期間吸收過同路徑的通知：占用者（佔位退休的交接 handle 等）關閉後要由人推進，改記
+            // 欠重開。有停止接管、關閉未確認（D1 iii）者不適用；改指已送到者有停止接管，裝置表已改指而通知未到者由重驗排除。
+            let owe = attach_absorbed
+                && self.pending_open_stop.is_none()
+                && matches!(result, Err(OpenFailure::CloseBlocked));
+            let path = self.open_real_path.clone().filter(|_| owe);
+            let effects = self.bridge_opened_inner(epoch_hint, result, now);
+            if let Some(path) = path {
+                if self.state == SessionState::Detached
+                    && self.device_present
+                    && !self.close_unconfirmed()
+                    && self.device_delivery_current(
+                        &self.profile.device_by_id,
+                        &path,
+                        self.binding_generation,
+                    )
+                {
+                    self.owe_reopen(OwedReopen::Reattach);
+                }
+            }
+            effects
         };
         if let Some(deadline) = cancelled_custody {
             if let Some(entry) = self
@@ -4955,7 +5569,7 @@ impl SessionCore {
                         // （`handle_closed:true`）到了才以目前 known_real_path 重開（`retired_drain_receipt`）；回條前不送
                         // 新路徑的 `OpenBridge`，同一 session 任何時刻最多一個 handle。
                         self.open_real_path = None;
-                        self.reopen_after_retired = true;
+                        self.owe_reopen(OwedReopen::Direct);
                     } else if self.state != SessionState::Attaching
                         && self.open_real_path.as_deref() == Some(opened_path.as_str())
                     {
@@ -4982,6 +5596,7 @@ impl SessionCore {
                         opened,
                         reply: pending.reply,
                         previous_state: pending.previous_state,
+                        session_attach: pending.session_attach,
                     });
                     return vec![Effect::Persist {
                         commit_id: id,
@@ -5135,6 +5750,7 @@ impl SessionCore {
             already_released,
             aborted_op: None,
             post_kind,
+            from_open: true,
         });
         self.deps.fence.with(|f| {
             f.active_epoch = None;
@@ -5177,12 +5793,307 @@ impl SessionCore {
     /// | `external_attach` | 出生即接管、`AcceptCustody`、`BeginExternalAttach` | 保管開埠的 `BridgeOpened`、`CustodyClaimed`（沒有保管開埠在途時）、W6 worker 的 `CustodyTerminal` |
     /// | `PendingCommit::Attach` | 開埠成功、落盤中 | 落盤回條 |
     ///
-    /// 每個清除點之後都會收斂停止（`finish_pending_open_stop` 或 `try_converge`），沒有任何標記時不建立停止。
+    /// 每個清除點之後都會收斂停止（`finish_pending_open_stop` 或 `try_converge`）與在途時的拔除（`converge`），
+    /// 沒有任何標記時不建立停止。
     fn open_in_flight(&self) -> bool {
-        self.open_real_path.is_some()
-            || self.pending_attach.is_some()
+        self.actor_open_path().is_some() || self.external_attach.is_some()
+    }
+
+    /// 本 session 自己送出、尚未結算的開埠（含等落盤的 attach）所用的路徑；不含等 offer 的外部保管。
+    fn actor_open_path(&self) -> Option<&str> {
+        self.open_real_path
+            .as_deref()
+            .or_else(|| {
+                self.pending_attach
+                    .as_ref()
+                    .map(|pending| pending.real_path.as_str())
+            })
+            .or(match &self.pending_commit {
+                Some(PendingCommit::Attach { opened, .. }) => Some(opened.real_path.as_str()),
+                _ => None,
+            })
+    }
+
+    // BC-40（擁有者 0.5.3「同一塊板同一時間只能有一個 handle」）：開埠在途時的拔除與重插。
+    //
+    // | 規則 | 位置 |
+    // |---|---|
+    // | O1 在途結算前不另送開埠 | `device_attached`、`attach_request`、`recover_request`、`reprobe_tick`、`begin_external_attach` |
+    // | O2 在途時拔除：成功的 handle 立即關閉，收斂 DETACHED＋DEVICE_REMOVED | `open_removed` → `removed_open_finished`／`state_committed`／`custody_offer` |
+    // | O3 拔除後插回：舊的結算並關閉後才開新的 | `note_open_replugged` → `resume_after_removal` |
+    // | O4 DETACHED 收到拔除 | `record_device_removed` |
+    // | O5 清單判定消失不直接改狀態 | `mark_missing_device` |
+    //
+    // 停止流程（release、shutdown、clear、改指、改綁）一旦開始就接管在途的開埠，標記由 `begin_stop`／`apply_bind` 取走。
+
+    /// 可由拔除標記處理的開埠在途：沒有 bridge、沒有停止流程接管，也不是 OD-63 佔位（其開埠由 `RetirePlaceholder` 重驗裝置）。
+    fn removable_open_in_flight(&self) -> bool {
+        self.open_in_flight()
+            && self.generations.conn_epoch.is_none()
+            && !self.drain_in_progress()
+            && self
+                .pending_attach
+                .as_ref()
+                .is_none_or(|pending| pending.placeholder.is_none())
+    }
+
+    /// 記下開埠在途時的離線；同一次拔除依序有 `DeviceMissing` 與 `DeviceDetached`，之前的插回不再算數。
+    fn note_open_removal(&mut self, detached: bool) {
+        self.open_removal = Some(OpenRemoval {
+            detached: detached || self.open_removal.is_some_and(|removal| removal.detached),
+            replugged: false,
+        });
+    }
+
+    /// 拔除標記存在而裝置已插回：更新裝置事實，不開埠。
+    fn note_open_replugged(&mut self, real_path: &str) {
+        self.device_present = true;
+        self.known_real_path = Some(real_path.to_string());
+        self.open_cancel_cause_pending = false;
+        if let Some(removal) = self.open_removal.as_mut() {
+            removal.replugged = true;
+        }
+    }
+
+    /// O2：開埠在途時的拔除。只留標記並取消本 session 的保管紀錄；結算由 `converge` 收斂。
+    fn open_removed(&mut self) -> Vec<Effect> {
+        self.open_cancel_cause_pending = false;
+        self.note_open_removal(true);
+        // G8（#243）：拔除在沒有 bridge 時歸零非同步 reboot 的證據等待（同 `begin_stop` 的拔除）。
+        self.quiet.boot_evidence_wait_until = 0;
+        if self.state == SessionState::Detached {
+            self.record_device_removed();
+        }
+        self.claim_removed_custody()
+    }
+
+    /// 對仍由本 session 持有的保管紀錄發一次 `ClaimForStop{Device}`（C5、C6）。
+    fn claim_removed_custody(&mut self) -> Vec<Effect> {
+        let Some(token) = self.external_attach.filter(|_| !self.external_claimed) else {
+            return Vec::new();
+        };
+        self.external_claimed = true;
+        vec![Effect::ClaimForStop {
+            token,
+            cancel: crate::custody::CustodyCancel::Device,
+            release_deadline: None,
+        }]
+    }
+
+    /// O4：寫入 `DEVICE_REMOVED`；契約標為終局的錯誤（要人處理才會清除）比「裝置不在」更具體，不覆寫。
+    fn record_device_removed(&mut self) {
+        let terminal = self
+            .last_error
+            .as_deref()
+            .and_then(sw_proto::session_last_errors::SessionLastError::parse)
+            .is_some_and(|error| error.is_terminal());
+        if !terminal {
+            self.set_last_error(Some("DEVICE_REMOVED".into()), None);
+        }
+    }
+
+    /// O2：拔除後，在途的開埠回報終態。成功的 handle 立即關閉；失敗不進 issue 300 的重試、不寫 `ATTACH_FAILED`。
+    fn removed_open_finished(
+        &mut self,
+        result: Result<OpenedBridge, OpenFailure>,
+        now: Mono,
+    ) -> Vec<Effect> {
+        let open_path = self.open_real_path.take();
+        self.cancel_not_found_retry();
+        let pending = self.pending_attach.take();
+        let (mut effects, failure) = match result {
+            Ok(opened) => (self.retire_opened_bridge(opened), None),
+            Err(failure) => (Vec::new(), Some(failure)),
+        };
+        self.finish_open_removal(now);
+        if let Some(pending) = pending {
+            let open_path = open_path.as_deref().unwrap_or(&pending.real_path);
+            let response =
+                self.removed_attach_reply(pending.session_attach, open_path, failure, now);
+            effects.push(Effect::Reply(pending.reply, Ok(response)));
+        }
+        effects
+    }
+
+    /// 拔除後等待中的 attach RPC 的回覆，照 Python `attach_device`：開埠本身失敗依原因回覆
+    /// （`origin/main:sw_core/session_manager.py:3510-3567`）；取得 handle 或被取消後重驗裝置，不在或路徑不同回
+    /// DEVICE_NOT_PRESENT，路徑相同但作業已取消回 SESSION_RECOVERING（`:3576-3631`）。`session.attach` 在裝置不在時回
+    /// DEVICE_NOT_FOUND（`attach_session`）。
+    fn removed_attach_reply(
+        &self,
+        session_attach: bool,
+        open_path: &str,
+        failure: Option<OpenFailure>,
+        now: Mono,
+    ) -> PyDict {
+        let com = &self.profile.com;
+        let current = self.device_present
+            && self
+                .known_real_path
+                .as_deref()
+                .is_some_and(|path| path == open_path);
+        match failure {
+            Some(OpenFailure::Held(holder) | OpenFailure::AccessDenied(holder)) => {
+                Self::still_held_reply(com, holder.pids)
+            }
+            _ if session_attach && !self.device_present => {
+                self.error_session("DEVICE_NOT_FOUND", now)
+            }
+            _ if session_attach => self.session_recovering_reply(now),
+            Some(OpenFailure::NotFound) => self.device_not_present_reply(com),
+            None | Some(OpenFailure::Cancelled | OpenFailure::CloseBlocked) if !current => {
+                self.device_not_present_reply(com)
+            }
+            _ => self.session_recovering_reply(now),
+        }
+    }
+
+    /// 拔除標記的結算：在途的開埠已到終態。`RELEASED` 不變；其餘收斂為 DETACHED，期間已插回者排定重新 attach。
+    fn finish_open_removal(&mut self, now: Mono) {
+        let Some(removal) = self.open_removal.take() else {
+            return;
+        };
+        if self.state == SessionState::Released
+            || self.bind_stall.is_some_and(|stall| stall.from_released)
+        {
+            // bind 逾時前是 RELEASED 者同樣維持 RELEASED 保護，由 `bind_stall_settle` 收尾。
+            return;
+        }
+        self.reattach_pending = false;
+        self.attached_real_path = None;
+        if removal.detached {
+            self.record_device_removed();
+        } else if self.last_error.is_none() {
+            self.set_last_error(Some("DEVICE_NOT_FOUND".into()), None);
+        }
+        self.set_state(SessionState::Detached, now);
+        if self.detached_at.is_none() {
+            self.detached_at = Some(self.wall_iso());
+        }
+        self.owed_reopen =
+            (removal.replugged && self.device_present).then_some(OwedReopen::Reattach);
+    }
+
+    /// 0.5.3 收斂的單一結算函式（`docs/session-convergence.md` §5）：每個事件處理完都經過這裡，依「目前還有哪些在途工作、
+    /// 有沒有欠重開」決定下一步，停止、clear、改指、拔除不各自另寫收尾。
+    ///
+    /// 1. 拔除標記：在途的開埠都結算了才收尾（O5），收尾時依是否已插回決定欠重開（O3）。
+    /// 2. 已持有 bridge（且沒有停止）：欠重開與等 manager 再解析的標記都已滿足，清除（Q4）；不在 ATTACHING 時不再等 manager
+    ///    再解析。RELEASED 不必另外處理：release 的停止開始時已清除欠重開，RELEASED 期間也沒有地方會再設。
+    /// 3. 等在途工作的 bind：阻擋條件都清空時重新走 bind（`resume_bind_waits`）。
+    /// 4. bind 等待逾時後的 `RECOVERING`：在途工作都結算後排寬限計時器離開（`settle_bind_stall`）。
+    /// 5. 欠重開：`Reattach` 等舊 handle 都確認關閉後交 manager 再解析；`Direct` 等退休回條、外部 attach 與開埠都結算後
+    ///    以目前路徑重開。被停止、改綁、離線或已有 bridge 取代者取消。
+    ///
+    /// 等待中的 RPC 由各在途工作的結算回覆（`begin_stop`、`bridge_opened`、`state_committed`、`attach_failed_committed`、
+    /// 停止的期限與關閉未確認）；這裡不另外回覆。
+    fn converge(&mut self, now: Mono) -> Vec<Effect> {
+        if self.open_removal.is_some() && !self.open_in_flight() {
+            self.finish_open_removal(now);
+        }
+        if self.generations.conn_epoch.is_some()
+            && self.stop.is_none()
+            && self.pending_open_stop.is_none()
+        {
+            self.owed_reopen = None;
+            self.reattach_pending = false;
+        }
+        if self.state != SessionState::Attaching {
+            // 等 manager 再解析（`reattach_pending`）只在 clear 收尾的 ATTACHING 有意義（`device_attached`／
+            // `can_accept_external` 都只在 ATTACHING 讀它）：停止、改指、開埠結算等已把 session 帶離 ATTACHING 時結束（Q4）。
+            self.reattach_pending = false;
+        }
+        let mut effects = Vec::new();
+        if !self.bind_waits.is_empty() {
+            // 3. 等在途工作的 bind：阻擋條件（退休回條、保管紀錄、開埠、落盤中的 attach 或前一次 bind）都清空時重新走 bind；
+            //    例如前一次 bind 的落盤剛完成，不等到 BindWaitTimeout 才回 SESSION_RECOVERING（Q1、Q2）。條件不足時
+            //    `resume_bind_waits` 不動。
+            effects.extend(self.resume_bind_waits(now));
+        }
+        effects.extend(self.settle_bind_stall(now));
+        effects.extend(match self.owed_reopen {
+            Some(OwedReopen::Reattach) => self.resume_after_removal(now),
+            Some(OwedReopen::Direct) => self.resume_direct(now),
+            None => Vec::new(),
+        });
+        effects
+    }
+
+    /// 記下欠重開；`Direct` 優先於 `Reattach`（直接重開時不必再交 manager 再解析）。
+    fn owe_reopen(&mut self, kind: OwedReopen) {
+        if !(kind == OwedReopen::Reattach && self.owed_reopen == Some(OwedReopen::Direct)) {
+            self.owed_reopen = Some(kind);
+        }
+    }
+
+    /// 取消指定種類的欠重開（其他種類不動）。
+    fn cancel_owed(&mut self, kind: OwedReopen) {
+        if self.owed_reopen == Some(kind) {
+            self.owed_reopen = None;
+        }
+    }
+
+    /// 欠重開 `Direct` 的唯一結算處：退休回條、外部 attach、開埠與落盤都結算後，以目前路徑重開一次（單次在途 DR-8 b、
+    /// recover 撞上等 offer 的 W6 外部 attach、已知未修 B）。只在真正被取代時取消；暫時不能開時保留到下一個事件出口。
+    fn resume_direct(&mut self, now: Mono) -> Vec<Effect> {
+        if !self.retired_drains.is_empty()
             || self.external_attach.is_some()
-            || matches!(&self.pending_commit, Some(PendingCommit::Attach { .. }))
+            || self.actor_open_path().is_some()
+            || self.custody_opening
+        {
+            return Vec::new();
+        }
+        // 被取代：已離開這次 ATTACHING（停止、改綁、開埠失敗、bind 逾時等）、已有 bridge、shutdown 或離線。
+        let superseded = self.state != SessionState::Attaching
+            || self.stop.is_some()
+            || self.pending_open_stop.is_some()
+            || self.generations.conn_epoch.is_some()
+            || self.shutdown_requested
+            || !self.device_present;
+        if superseded {
+            self.cancel_owed(OwedReopen::Direct);
+            return Vec::new();
+        }
+        // 暫時不能開：bind 等待中（由 bind 決定）、交接凍結（撤銷後重播的事件出口再結算）。
+        if !self.bind_waits.is_empty()
+            || !matches!(
+                self.handoff_freeze_state(),
+                crate::admission::HandoffFreezeState::Open
+            )
+        {
+            return Vec::new();
+        }
+        self.cancel_owed(OwedReopen::Direct);
+        self.reopen_known_device(SessionState::Attaching, now)
+    }
+
+    /// O3：裝置已插回，舊的開埠已結算；等舊 handle 確認關閉後交 manager 再解析、重新 attach 一次。其他操作已接手（新的開埠、
+    /// 停止、release）或裝置又離線者不再接回。
+    fn resume_after_removal(&mut self, now: Mono) -> Vec<Effect> {
+        let superseded = self.open_in_flight()
+            || self.reattach_pending
+            || self.generations.conn_epoch.is_some()
+            || self.drain_in_progress()
+            || self.shutdown_requested
+            || !self.device_present
+            || !matches!(self.state, SessionState::Attaching | SessionState::Detached);
+        if superseded {
+            self.cancel_owed(OwedReopen::Reattach);
+            return Vec::new();
+        }
+        if !self.retired_drains.is_empty()
+            || !self.bind_waits.is_empty()
+            || self.close_unconfirmed()
+            || !matches!(
+                self.handoff_freeze_state(),
+                crate::admission::HandoffFreezeState::Open
+            )
+        {
+            return Vec::new();
+        }
+        self.cancel_owed(OwedReopen::Reattach);
+        self.set_last_error(None, None);
+        self.request_reattach(now)
     }
 
     /// issue 384：結束開埠取消後的取消原因等待與改指吸收窗口（新的 attach／recover／bind／停止等生命週期事件）。
@@ -5246,15 +6157,35 @@ impl SessionCore {
     /// Python `_finish_attach_op` 關閉失敗即回 False、保留作業且不設 `done`（`origin/main:sw_core/session_manager.py:4322-4332`）。
     /// D1 + T-1: 處理失敗回條時只標記 stalled 並保留，不立即回覆 release waiter，也不改 session 的 drain 欄位；
     /// 留由既有的期限計時器（`mark_drain_timeout`）回 DRAIN_STALLED，期限已過之後的 release 才立即回。
-    fn pending_open_close_unconfirmed(&mut self, _now: Mono) -> Vec<Effect> {
+    fn pending_open_close_unconfirmed(&mut self, now: Mono) -> Vec<Effect> {
+        let mut waiters = Vec::new();
+        let mut kind = None;
         if let Some(pending) = &mut self.pending_open_stop {
             pending.close_failed = true;
             if pending.kind != StopKind::Release {
                 self.drain_stalled = true;
                 self.drain_timeout_epoch = Some(self.generations.bridge_generation);
             }
+            if matches!(pending.kind, StopKind::Clear | StopKind::Bind) {
+                // 關閉未確認（D1 iii）：停止不會完成，clear、bind 的等待者立即回覆（Q2）。release 照 T-1 等首次期限（期限
+                // 已過之後還在等的只有加入的 shutdown）；shutdown 自己的停止與拔除、改指等停止（等待者只會是加入的 shutdown）
+                // 照舊不回覆，manager 停止序以期限判為未排空（DR-4(b)）。
+                kind = Some(pending.kind.clone());
+                waiters.extend(pending.waiters.drain(..));
+            }
         }
-        Vec::new()
+        match kind {
+            Some(kind) => {
+                let response = self
+                    .stalled_stop_reply(&kind, now)
+                    .unwrap_or_else(|| self.drain_stalled_reply(now));
+                waiters
+                    .into_iter()
+                    .map(|waiter| Effect::Reply(waiter, Ok(response.clone())))
+                    .collect()
+            }
+            None => Vec::new(),
+        }
     }
 
     fn finish_pending_open_stop(&mut self, pending: PendingOpenStop, now: Mono) -> Vec<Effect> {
@@ -5318,6 +6249,15 @@ impl SessionCore {
         }
         if pending.kind == StopKind::Bind {
             self.open_real_path = None;
+            // 0.5.3 收斂（Q5）：bind 接手在途開埠期間同一 by_id 拔除又插回，與其他停止相同記為欠重開，交 `apply_bind` 判斷
+            // （成功時由 manager 的 `DeviceOnline` 接回，落盤失敗時由 actor 交 manager 再解析）。
+            if attach_seen
+                && pending.post_kind == Some(StopKind::Removed)
+                && self.device_present
+                && !self.shutdown_requested
+            {
+                self.owe_reopen(OwedReopen::Reattach);
+            }
             let target = self
                 .pending_bind
                 .take()
@@ -5330,11 +6270,18 @@ impl SessionCore {
         self.queue_registered = false;
         let kind = pending.post_kind.unwrap_or(pending.kind);
         let mut effects = Vec::new();
+        // 停止期間最後一次拔除或改指之後裝置又插回。
+        let replugged = attach_seen && self.device_present && !self.shutdown_requested;
         match kind {
             StopKind::Removed => {
-                self.device_present = false;
-                self.known_real_path = None;
-                self.set_last_error(Some("DEVICE_REMOVED".into()), None)
+                self.set_last_error(Some("DEVICE_REMOVED".into()), None);
+                if replugged {
+                    // BC-40（O3）：保留插回的裝置事實，收斂後接回。
+                    self.owe_reopen(OwedReopen::Reattach);
+                } else {
+                    self.device_present = false;
+                    self.known_real_path = None;
+                }
             }
             StopKind::Rebound => {
                 self.set_last_error(Some("DEVICE_REBOUND_REQUIRED".into()), None);
@@ -5365,6 +6312,12 @@ impl SessionCore {
                     }
                 } else {
                     self.set_last_error(Some("CLEARED".into()), None);
+                    // BC-40（O3）：clear 前後拔除又插回的裝置在收斂後接回，插回通知不會再來一次。
+                    if replugged {
+                        self.owe_reopen(OwedReopen::Reattach);
+                    } else {
+                        self.cancel_owed(OwedReopen::Reattach);
+                    }
                 }
             }
             _ => {}
@@ -5437,7 +6390,7 @@ impl SessionCore {
             self.deps.unconfirmed_closes.insert(&entry.by_id);
             // 單次在途：舊 handle 關閉未確認時不重開（Python by_id 留在 `_draining_by_ids`，attach worker finally 不再
             // 重試，`origin/main:sw_core/session_manager.py:4126-4145`），session 停在 ATTACHING。
-            self.reopen_after_retired = false;
+            self.cancel_owed(OwedReopen::Direct);
             if let Some(warn) = warn {
                 effects.push(Effect::Warn(warn));
             }
@@ -5462,7 +6415,7 @@ impl SessionCore {
     }
 
     /// 收斂規則（設計 §3.1.3）：retired drain（含保管紀錄）、開埠在途、落盤中的 attach 都已收斂時，完成停止待決或重新走
-    /// bind；單次在途的重開也在此（DR-8 b）。
+    /// bind（單次在途的重開由 `converge` 結算，DR-8 b）。
     fn try_converge(&mut self, now: Mono) -> Vec<Effect> {
         let (_, mut effects) = self.await_observed_custody(now);
         if !self.retired_drains.is_empty() {
@@ -5484,18 +6437,8 @@ impl SessionCore {
             }
             return effects;
         }
-        // 單次在途（DR-8 b）：改指時退休的舊路徑 bridge 確認關閉後，才以目前路徑重開；期間有停止（release 等）或已
-        // 離開 ATTACHING（bind 改綁等）者不重開。
-        if std::mem::take(&mut self.reopen_after_retired)
-            && self.state == SessionState::Attaching
-            && self.stop.is_none()
-            && self.generations.conn_epoch.is_none()
-            && self.open_real_path.is_none()
-            && self.pending_attach.is_none()
-            && !self.shutdown_requested
-        {
-            effects.extend(self.reopen_known_device(SessionState::Attaching, now));
-        }
+        // 單次在途（DR-8 b）的欠重開 `Direct` 由事件出口的 `converge` → `resume_direct` 統一結算（0.5.3 收斂：不在這裡另寫
+        // 一份先清除再判斷的收尾）。
         effects
     }
 
@@ -5649,6 +6592,26 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         if !self.can_accept_external(&by_id) {
+            if self.open_removal.is_some()
+                && self.removable_open_in_flight()
+                && self.device_delivery_current(&by_id, &real_path, self.binding_generation)
+            {
+                // BC-40（O3）：舊的在途開埠還沒結算，不接受新的外部 attach；記下裝置已插回，結算後再接回。
+                self.note_open_replugged(&real_path);
+            } else if (self.state == SessionState::Detached
+                || (self.reattach_pending && self.state == SessionState::Attaching))
+                && !self.open_in_flight()
+                && !self.retired_drains.is_empty()
+                && self.device_delivery_current(&by_id, &real_path, self.binding_generation)
+            {
+                // 同上，但在途的開埠已結算、舊 handle 還沒確認關閉。clear／`recover --force` 收尾後等 manager 再解析
+                // （ATTACHING＋reattach_pending）時同樣記下（V053-decd40e-2）：這次再解析已被拒絕，改由欠重開在舊 handle
+                // 確認關閉後重新 attach；`reattach_pending` 交給欠重開，否則 `resume_after_removal` 會把它當成已被取代。
+                self.device_present = true;
+                self.known_real_path = Some(real_path.clone());
+                self.reattach_pending = false;
+                self.owe_reopen(OwedReopen::Reattach);
+            }
             let mut result = self.ok_session(now);
             result.insert("ok", PyValue::Bool(false));
             return vec![Effect::Reply(reply, Ok(result))];
@@ -5728,6 +6691,10 @@ impl SessionCore {
             return Vec::new();
         }
         self.external_offer_pending = false;
+        if self.open_removal.is_some() {
+            // BC-40（O2）：等 offer 期間裝置已拔除：不開埠，只關閉紀錄；終態後由 `converge` 收斂。
+            return self.claim_removed_custody();
+        }
         if !matches!(
             self.handoff_freeze_state(),
             crate::admission::HandoffFreezeState::Open
@@ -5758,10 +6725,10 @@ impl SessionCore {
             .is_some_and(|ph| ph.token == token && ph.phase == phase)
     }
 
-    /// 佔位 attach 的 DEVICE_STILL_HELD（Python `attach_device`：預掃 holder `holder_unknown:false`，開埠 Held 時
+    /// `device.attach` 的 DEVICE_STILL_HELD（一般與佔位 attach 共用；Python `attach_device`：預掃 holder `holder_unknown:false`，開埠 Held 時
     /// `holder_unknown` 為 pids 是否為空，`origin/main:sw_core/session_manager.py:3444-3453`、`:3510-3518`；鍵序
     /// ok／error_code／pids／holder_unknown／selector）。預掃只在 pids 非空時回覆，兩者皆等於 `pids.is_empty()`。
-    fn placeholder_held_reply(selector: &str, pids: Vec<u32>) -> PyDict {
+    fn still_held_reply(selector: &str, pids: Vec<u32>) -> PyDict {
         let holder_unknown = pids.is_empty();
         pydict! {
             "ok" => false,
@@ -5934,7 +6901,7 @@ impl SessionCore {
                 };
                 let response = match failure {
                     OpenFailure::Held(holder) | OpenFailure::AccessDenied(holder) => {
-                        Self::placeholder_held_reply(&echo, holder.pids)
+                        Self::still_held_reply(&echo, holder.pids)
                     }
                     OpenFailure::NotFound => self.device_not_present_reply(&echo),
                     OpenFailure::Other(error) if !stopping && !frozen && cancel.is_none() => {
@@ -6265,20 +7232,7 @@ impl SessionCore {
         match failure {
             OpenFailure::Held(holder) | OpenFailure::AccessDenied(holder) => {
                 self.set_state(pending.previous_state, now);
-                let holder_unknown = holder.pids.is_empty();
-                let response = pydict! {
-                    "ok" => false,
-                    "error_code" => "DEVICE_STILL_HELD",
-                    "pids" => PyValue::List(
-                        holder
-                            .pids
-                            .into_iter()
-                            .map(|pid| py_int(pid as i128))
-                            .collect(),
-                    ),
-                    "holder_unknown" => holder_unknown,
-                    "selector" => self.profile.com.clone()
-                };
+                let response = Self::still_held_reply(&self.profile.com, holder.pids);
                 vec![Effect::Reply(pending.reply, Ok(response))]
             }
             OpenFailure::NotFound => {
@@ -6301,8 +7255,15 @@ impl SessionCore {
                 self.attached_real_path = None;
                 self.set_last_error(Some(failure_error), None);
                 self.set_state(SessionState::Detached, now);
+                // Python `attach_device` 先在記憶體設 DETACHED 並清除 released provenance，再呼叫 `_save_state()`；落盤失敗
+                // 拋出時不回滾（`origin/main:sw_core/session_manager.py:3528-3560`）。不得留到落盤回條才清：其間 session 可能
+                // 已由別的事件接手（插回後重開、新的 release），那時清除會漏清或清掉別人的值。
+                self.released_by = None;
+                self.released_at = None;
+                self.released_reason = PyValue::Null;
                 let id = self.next_commit();
-                self.pending_commit = Some(PendingCommit::AttachFailed {
+                // 前一次失敗的落盤可能還在等（其間又有 attach 開埠失敗）：各自排隊，各自回覆（Q2）。
+                self.attach_failed_commit.push(PendingAttachFailed {
                     id,
                     reply: pending.reply,
                 });
@@ -7084,6 +8045,10 @@ impl SessionCore {
             }
             TimerEvent::ForceRecoverPoll { id, n } => self.force_recover_poll(id, n, now),
             TimerEvent::BindWaitTimeout { id } => self.bind_wait_timeout(id, now),
+            TimerEvent::BindStallSettle { id } => {
+                self.bind_stall_settle(id, now);
+                Vec::new()
+            }
             TimerEvent::CustodyPoll => self.custody_poll(now),
             TimerEvent::HumanGateExpiry { at } => self.human_gate_timer(at),
             TimerEvent::OrphanInputExpiry { at } => self.orphan_input_timer(at),
@@ -7210,8 +8175,7 @@ impl SessionCore {
         if self.shutdown_requested
             || self.stop.is_some()
             || self.pending_open_stop.is_some()
-            || self.pending_attach.is_some()
-            || self.open_real_path.is_some()
+            || self.actor_open_path().is_some()
         {
             return Vec::new();
         }
@@ -7244,9 +8208,10 @@ impl SessionCore {
                 || self.external_offer_pending
                 || self.custody_opening
                 || !self.retired_drains.is_empty()
-                || self.reopen_after_retired
+                || self.owed_reopen == Some(OwedReopen::Direct)
                 || self.reattach_pending
                 || self.pending_commit.is_some()
+                || !self.attach_failed_commit.is_empty()
                 || self.pending_bind_commit.is_some()
                 || self.close_unconfirmed()
                 || self.handoff_frozen()
@@ -7336,6 +8301,12 @@ impl SessionCore {
                     // （`origin/main:sw_core/session_manager.py:2248-2252`），`reconcile_readiness` 的 `_spawn_attach` 因
                     // by_id 在 `_draining_by_ids` 早退（`:2513-2515`、`:4113-4114`）。
                     self.set_state(SessionState::Attaching, now);
+                    return Vec::new();
+                }
+                if !self.retired_drains.is_empty() {
+                    // BC-40（O1）：前一次開埠的 handle 尚未確認關閉，同 `device_attached` 與 recover：回條到了才重開。
+                    self.set_state(SessionState::Attaching, now);
+                    self.owe_reopen(OwedReopen::Direct);
                     return Vec::new();
                 }
                 self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
@@ -7695,9 +8666,17 @@ impl SessionCore {
                 stop.stalled = true;
                 self.drain_stalled = true;
                 self.drain_timeout_epoch = Some(stalled_epoch);
-                if stop.kind == StopKind::Release {
+                // 首次期限：release、clear、bind 的等待者照既有錯誤碼回覆（Q2）。shutdown 不在期限回覆：Python 停止序在
+                // drain 期限後仍等到整體期限（`shutdown_drain` 的 `job.done.wait`），回條在那之前到達仍算排空。
+                if matches!(
+                    stop.kind,
+                    StopKind::Release | StopKind::Clear | StopKind::Bind
+                ) {
+                    let kind = stop.kind.clone();
                     let waiters: Vec<_> = stop.waiters.drain(..).collect();
-                    let response = self.drain_stalled_reply(now);
+                    let Some(response) = self.stalled_stop_reply(&kind, now) else {
+                        return Vec::new();
+                    };
                     return waiters
                         .into_iter()
                         .map(|waiter| Effect::Reply(waiter, Ok(response.clone())))
@@ -7724,6 +8703,18 @@ impl SessionCore {
                     };
                     self.abandon_failed_claim_release();
                     return effects;
+                }
+                if matches!(pending.kind, StopKind::Clear | StopKind::Bind) {
+                    // 開埠在途的 clear／bind 到首次期限仍未結算：同停止的期限回覆（Q2）。
+                    let kind = pending.kind.clone();
+                    let waiters: Vec<_> = pending.waiters.drain(..).collect();
+                    let Some(response) = self.stalled_stop_reply(&kind, now) else {
+                        return Vec::new();
+                    };
+                    return waiters
+                        .into_iter()
+                        .map(|waiter| Effect::Reply(waiter, Ok(response.clone())))
+                        .collect();
                 }
             }
         }
@@ -7775,9 +8766,17 @@ impl SessionCore {
                 return effects;
             }
             let mut reply_waiters = Vec::new();
+            let mut stop_kind = None;
             if let Some(stop) = &mut self.stop {
                 stop.stalled = true;
-                if stop.kind == StopKind::Release {
+                // 關閉未確認（D1 iii）：停止不會完成，release、clear、bind 的等待者立即照既有錯誤碼回覆（Q2；Python
+                // `_await_drain` 遇不安全回條回 None）。shutdown 自己的停止與拔除、改指等停止（等待者只會是加入的 shutdown）
+                // 照舊不回覆：manager 停止序以期限判為未排空（DR-4(b)）。
+                if matches!(
+                    stop.kind,
+                    StopKind::Release | StopKind::Clear | StopKind::Bind
+                ) {
+                    stop_kind = Some(stop.kind.clone());
                     reply_waiters.extend(stop.waiters.drain(..));
                 }
             }
@@ -7790,11 +8789,16 @@ impl SessionCore {
                     self.profile.com
                 )));
             }
-            effects.extend(
-                reply_waiters
-                    .into_iter()
-                    .map(|waiter| Effect::Reply(waiter, Ok(self.drain_stalled_reply(now)))),
-            );
+            if let Some(kind) = stop_kind {
+                let response = self
+                    .stalled_stop_reply(&kind, now)
+                    .unwrap_or_else(|| self.drain_stalled_reply(now));
+                effects.extend(
+                    reply_waiters
+                        .into_iter()
+                        .map(|waiter| Effect::Reply(waiter, Ok(response.clone()))),
+                );
+            }
             return effects;
         }
 
@@ -7840,6 +8844,13 @@ impl SessionCore {
         }));
 
         self.recovering = false;
+        // 開埠在途時就建立的停止（`drain_opened_bridge`）期間，最後一次拔除之後裝置又插回。
+        // BC-45（0.5.3）：一般拔除的排空（`from_open == false`）期間插回也算；改指與其他停止只看開埠在途建立的停止。
+        let replugged = std::mem::take(&mut self.attach_seen_during_open_stop)
+            && (stop.from_open
+                || stop.post_kind.clone().unwrap_or(stop.kind.clone()) == StopKind::Removed)
+            && self.device_present
+            && !self.shutdown_requested;
         if matches!(stop.kind, StopKind::Release | StopKind::Shutdown) {
             effects.extend(self.await_observed_custody(now).1);
         }
@@ -7920,8 +8931,13 @@ impl SessionCore {
                 }
             }
             StopKind::Removed => {
-                self.device_present = false;
-                self.known_real_path = None;
+                if replugged {
+                    // BC-40（O3）：保留插回的裝置事實，收斂後接回（`resume_after_removal`）。
+                    self.owe_reopen(OwedReopen::Reattach);
+                } else {
+                    self.device_present = false;
+                    self.known_real_path = None;
+                }
                 self.set_last_error(Some("DEVICE_REMOVED".into()), None);
                 self.set_state(SessionState::Detached, now);
                 for waiter in stop.waiters {
@@ -7994,6 +9010,7 @@ impl SessionCore {
         if self.shutdown_requested
             && self.pending_commit.is_none()
             && self.pending_bind_commit.is_none()
+            && self.attach_failed_commit.is_empty()
         {
             self.shutdown_complete = true;
         }
@@ -9901,8 +10918,7 @@ impl SessionCore {
                         "session" => core.session_value(now),
                     }
                 };
-                if self.open_real_path.is_some()
-                    || self.pending_attach.is_some()
+                if self.actor_open_path().is_some()
                     || self.close_unconfirmed()
                     // W6 worker 開埠／PROBE 中（等 offer）：同在途 attach（Python `_spawn_attach` 去重，`:4115-4116`）。
                     || self.external_offer_pending
@@ -9912,6 +10928,11 @@ impl SessionCore {
                     // `_spawn_attach` 早退（`origin/main:sw_core/session_manager.py:7970-7976`、`:4113-4114`）。
                     self.set_last_error(None, None);
                     self.set_state(SessionState::Attaching, now);
+                    if !self.close_unconfirmed() {
+                        // 0.5.3 收斂（Q1）：在途的開埠或 W6 外部 attach 若沒有留下 bridge（失敗、被取消），沒有人會再把 ATTACHING
+                        // 推進；記下欠重開，在途結算後以目前路徑重開一次（有 bridge 時由 `converge` 取消）。
+                        self.owe_reopen(OwedReopen::Direct);
+                    }
                     return vec![Effect::Reply(reply, Ok(reattach_reply(self)))];
                 }
                 let real_path = self
@@ -9926,7 +10947,7 @@ impl SessionCore {
                     self.set_last_error(None, None);
                     if self.external_claimed {
                         self.set_state(SessionState::Attaching, now);
-                        self.reopen_after_retired = true;
+                        self.owe_reopen(OwedReopen::Direct);
                         return vec![Effect::Reply(reply, Ok(reattach_reply(self)))];
                     }
                     let open = self.custody_open_effect(token, &real_path, now);
@@ -9938,7 +10959,7 @@ impl SessionCore {
                     // 遇同 by_id 在途作業即去重，由該作業結束後的重試開埠（`:4115-4116`、`:4126-4145`）。
                     self.set_last_error(None, None);
                     self.set_state(SessionState::Attaching, now);
-                    self.reopen_after_retired = true;
+                    self.owe_reopen(OwedReopen::Direct);
                     return vec![Effect::Reply(reply, Ok(reattach_reply(self)))];
                 }
                 self.set_last_error(None, None);

@@ -852,6 +852,37 @@ jobs:
       - name: 執行 uart_stdio_bridge 免驅動 Windows L1 自測
         run: python -m pytest -q tools/uart_stdio_bridge/tests -m "not posix_pty and not docker and not windows_com"
 
+  testpilot-plugins:
+    # issue 431／432：以 SHA-256 釘住 testpilot-core 1.0.0 release wheel，在獨立環境真實載入
+    # serialwrap_reliability 與 serialwrap_regression 兩個 plugin 並驗證 CLI 結束碼與報告；缺 testpilot 即失敗，不得略過。
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-testpilot-plugins-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+      - name: 下載並以 SHA-256 驗證 testpilot-core 1.0.0 wheel（獨立安裝）
+        run: |
+          set -euo pipefail
+          WHL="$RUNNER_TEMP/testpilot_core-1.0.0-py3-none-any.whl"
+          curl -fsSL -o "$WHL" "https://github.com/hamanpaul/testpilot-core/releases/download/v1.0.0/testpilot_core-1.0.0-py3-none-any.whl"
+          printf '%s  %s\n' "06eac66753fccbe0e22dc2b06459c0c2b444ede9253d59a077fc68bd1435233a" "$WHL" | sha256sum -c -
+          python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 jsonschema==4.10.3 pyserial==3.5 "$WHL"
+          python3 -m pip install --disable-pip-version-check --no-deps -e reliability/ -e regression/
+      - name: 驗證已安裝 testpilot-core 1.0.0 並執行兩個 plugin 真實載入測試
+        run: |
+          set -euo pipefail
+          python3 -c 'import importlib.metadata as m; v = m.version("testpilot-core"); assert v == "1.0.0", v'
+          python3 -m pytest -q tests_testpilot/test_testpilot_plugins.py
+
   pytest-windows-shard:
     # §11.5「每個 PR 雙平台 L1」：hosted Windows 免驅動 L1（core_portable 與 windows_native）。
     # 只證明免驅動 Windows L1，不得計為 windows_com（原生 COM 證據見 windows-com-selfhosted）。
