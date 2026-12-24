@@ -213,6 +213,8 @@ fn i420_y3_hotplug_other_board_gets_next_free_com_and_original_returns() {
     m.wait_state("COM0", "DETACHED");
     plug_shell(&m, B, "/dev/ttyB");
     only(&m, &[B]);
+    // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
+    only(&m, &[B]);
     let com_b = wait_com(&m, B);
     assert_eq!(com_b, "COM1", "usb-B 不得占用 YAML 宣告給 usb-A 的 COM0：{:?}", sessions_view(&m));
     assert_ne!(
@@ -244,6 +246,8 @@ fn i420_y3_startup_with_only_other_board_then_restart_twice_is_stable() {
     m.mgr.prepare_dynamic_rank(&m.device_keys());
     m.mgr.update_devices(&m.snapshot());
     m.mgr.bootstrap_attach();
+    // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
+    m.mgr.update_devices(&m.snapshot());
     assert_eq!(wait_com(&m, B), "COM1", "啟動時的 usb-B 不得占用 COM0：{:?}", sessions_view(&m));
     plug_shell(&m, A, "/dev/ttyA");
     m.mgr.update_devices(&m.snapshot());
@@ -276,6 +280,8 @@ fn i420_y3_by_path_declaration_is_not_taken() {
     let m = ManagerRig::with(&yaml, LoadedState::default(), None);
     plug_shell(&m, B, "/dev/ttyB");
     m.mgr.update_devices(&m.snapshot());
+    // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
+    m.mgr.update_devices(&m.snapshot());
     assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(
         s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(),
@@ -297,6 +303,8 @@ fn i420_y4_unknown_board_picks_dynamic_slot_not_yaml_target() {
     m.wait_state("COM0", "DETACHED");
     m.wait_state("COM1", "DETACHED");
     plug_shell(&m, N, "/dev/ttyN");
+    only(&m, &[N]);
+    // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
     only(&m, &[N]);
     assert_eq!(wait_com(&m, N), "COM1", "只能繼承動態 session 的空槽：{:?}", sessions_view(&m));
     assert_eq!(s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(), Some(A));
@@ -329,6 +337,8 @@ fn i420_y6_session_bound_target_offline_is_not_taken() {
     let r = m.mgr.bind("COM0", C).expect("bind 不應回 Err");
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
     plug_shell(&m, N, "/dev/ttyN");
+    m.mgr.update_devices(&m.snapshot());
+    // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
     m.mgr.update_devices(&m.snapshot());
     assert_eq!(wait_com(&m, N), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(), Some(C));
@@ -429,6 +439,8 @@ fn i420_y8_max_sessions_full_ignores_board_instead_of_yaml_slot() {
     only(&m, &[D]);
     m.wait_state("COM0", "DETACHED");
     plug_shell(&m, N, "/dev/ttyN");
+    only(&m, &[D, N]);
+    // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
     only(&m, &[D, N]);
     wait_until("max_sessions WARNING", || {
         m.warnings()
@@ -1034,6 +1046,8 @@ mod y12 {
         let scan = s.scan();
         plug_scanned(&m, &scan);
         start_scanned(&m, &scan);
+        // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
+        m.mgr.update_devices(&scan);
         assert_eq!(wait_com(&m, &by_id_other), "COM1", "{:?}", sessions_view(&m));
         assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
         assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(declared.as_str()));
@@ -1509,6 +1523,47 @@ fn i420_h1_startup_unknown_board_waits_exactly_one_more_scan() {
     assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
 }
 
+/// H1（手動路徑）：未知裝置等待名稱穩定期間，`session bind` 把它綁給 COM0 → 不等下一次掃描即接上；之後的掃描不再
+/// 開第二次、不另建動態 session。
+#[test]
+fn i420_h1_session_bind_to_waiting_board_attaches_without_waiting() {
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    shell_device(&m, REAL_B);
+    start_with(&m, &[]);
+    m.wait_state("COM0", "DETACHED");
+    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    assert_eq!(m.serial.open_attempts(REAL_B), 0, "第一次掃描仍在等待");
+    let r = ok_reply(m.mgr.bind("COM0", B));
+    assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
+    m.wait_state("COM0", "READY");
+    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    assert_eq!(m.state_of("COM0").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
+    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(B));
+    assert_eq!(m.serial.open_attempts(REAL_B), 1, "實體裝置只開一次");
+    assert_eq!(m.mgr.counts().0, 1, "不得另建動態 session：{:?}", sessions_view(&m));
+}
+
+/// H2（離線判定）：宣告的 target 以舊 override（同一塊板的 by-id）在線、宣告名稱也在同一次掃描中 → target 不算離線，
+/// daemon 啟動時同時插著的另一塊板在初次掃描就開始 attach（`bootstrap_attach` 為兩塊板各起一個 worker）。
+#[test]
+fn i420_h2_target_online_by_legacy_override_does_not_delay_other_board() {
+    let mut loaded = LoadedState::default();
+    loaded.bindings.insert("t:COM0".into(), A.into());
+    let m = ManagerRig::with(&yaml_p(), loaded, None);
+    shell_device(&m, REAL_A);
+    shell_device(&m, REAL_B);
+    let workers = m.mgr.spawned_worker_count();
+    start_with(&m, &[board(A, &[DECL_P], REAL_A), board(B, &[], REAL_B)]);
+    assert!(
+        m.mgr.spawned_worker_count() >= workers + 2,
+        "另一塊板在初次掃描就要開始 attach：{:?}",
+        sessions_view(&m)
+    );
+    assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
+    m.wait_state("COM0", "READY");
+}
+
 /// H2：沒有離線的真實宣告 target（只有模板，或 YAML target 已在線）→ 未知裝置第一次掃描就開始 attach（以掃描次數
 /// 斷言：只掃一次），不增加延遲。
 #[test]
@@ -1720,8 +1775,8 @@ fn i420_h6_late_declared_name_on_legacy_override_does_not_reopen() {
 }
 
 /// H6（下次 attach）：同上，之後拔除時舊 bridge 的關閉停在暫停點（session 仍在收尾），期間板子帶著宣告名稱插回 →
-/// 照宣告值改綁可能被拒，但板子不得停在未接上：關閉完成後 COM0 仍接上同一塊板、只有一個 reader；重啟後照宣告值接上、
-/// override 清掉。
+/// 照宣告值改綁可能被拒，但板子不得停在未接上：關閉完成後的掃描（watcher 約每秒一輪）照宣告值接上同一塊板、清掉
+/// override，只有一個 reader；重啟後照宣告值接上、沒有 override。
 #[test]
 fn i420_h6_replug_while_old_bridge_closes_still_attaches() {
     let mut loaded = LoadedState::default();
@@ -1736,7 +1791,16 @@ fn i420_h6_replug_while_old_bridge_closes_still_attaches() {
     assert!(dev.wait_paused(Duration::from_secs(10)), "{:?}", sessions_view(&m));
     m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
     dev.release_pause();
-    m.wait_state("COM0", "READY");
+    // 之後的 watcher 掃描（裝置集合不變）。
+    wait_until("COM0 照宣告值接上", || {
+        std::thread::sleep(Duration::from_millis(50));
+        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        m.state_of("COM0").as_deref() == Some("READY")
+    });
+    assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
+    wait_until("override 清掉並落盤", || {
+        !m.load_state_now().bindings.contains_key("t:COM0")
+    });
     assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
     assert_eq!(dev.open_attempts(), dev.open_count(), "同一實體裝置只有一個 reader");
 
@@ -1846,6 +1910,8 @@ fn i420_windows_com_declaration_is_not_taken() {
     for (by_id, info) in scan(&["COM5"]) {
         plug_shell(&m, &by_id, &info.real_path);
     }
+    m.mgr.update_devices(&scan(&["COM5"]));
+    // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
     m.mgr.update_devices(&scan(&["COM5"]));
     assert_eq!(wait_com(&m, "COM5"), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(), Some("COM3"));
