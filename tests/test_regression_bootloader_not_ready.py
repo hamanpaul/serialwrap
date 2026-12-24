@@ -5,8 +5,10 @@
 | 中斷後 session | WAL（中斷之後的 TX） | reset 之後 | 結果 |
 |---|---|---|---|
 | 過渡 READY → ATTACHED＋BOOTLOADER_STUCK | 只有人類按鍵 | 自動 READY | PASS，不呼叫 recover |
+| quiet 還在的過渡 READY 持續 200 s，之後再確認自己收斂為 STUCK | 只有人類按鍵 | 自動 READY | PASS，不呼叫 recover |
 | 已確認的 READY | — | — | FAIL `ready_at_bootloader`，收尾仍送 reset |
-| 一直是過渡 READY，recover 後才 STUCK | 只有人類按鍵 | 自動 READY | PASS，recover 恰一次 |
+| 再確認結束（READY＋ready_reconfirm_failed），recover 後 STUCK | 只有人類按鍵 | 自動 READY | PASS，再確認一結束就 recover |
+| 一直是過渡 READY，到上限才 recover，之後 STUCK | 只有人類按鍵 | 自動 READY | PASS，recover 恰一次 |
 | 一直沒有 BOOTLOADER_STUCK（recover 後也沒有） | — | — | FAIL `bootloader_not_reported` |
 | STUCK | 有 ``sh`` 或 ``echo __READY__…`` | — | FAIL `cmd_typed_into_bootloader` |
 | STUCK | WAL 讀不到 | — | SKIP `wal_unavailable` |
@@ -39,6 +41,8 @@ STUCK = {"state": "ATTACHED", "ready_reconfirm_pending": False, "ready_reconfirm
          "boot_quiet_remaining_s": None, "last_error": "BOOTLOADER_STUCK"}
 OTHER = {"state": "ATTACHED", "ready_reconfirm_pending": False, "ready_reconfirm_failed": False,
          "boot_quiet_remaining_s": None, "last_error": "PROMPT_UNAVAILABLE"}
+UNCONFIRMED = {"state": "READY", "ready_reconfirm_pending": False, "ready_reconfirm_failed": True,
+               "boot_quiet_remaining_s": None, "last_error": None}
 
 
 class _Clock:
@@ -124,6 +128,7 @@ class _Sw:
             return {"ok": True, "truncated": False, "wal_file_exists": True, "records": records}
         if args[:2] == ("session", "recover"):
             self.recovers += 1
+            self.recover_at = self.clock.now
             return {"ok": True}
         raise AssertionError(args)
 
@@ -139,6 +144,7 @@ class _Proof:
 
 def _run(monkeypatch, sw: _Sw, *, autoboot_stops: bool = True):
     clock = _Clock()
+    sw.clock = clock
     monkeypatch.setattr(f9, "time", clock)
     monkeypatch.setattr(guards, "time", clock)
     proof = _Proof()
@@ -177,6 +183,23 @@ def test_daemon_converges_by_itself_passes(monkeypatch):
     assert sw.recovers == 0
     assert human.lines == ["reboot", "reset"]
     assert proof.waited and human.closed
+
+
+def test_reconfirm_after_long_quiet_converges_without_recover(monkeypatch):
+    """boot quiet 期間（180 s）不得提早 recover：等 daemon 自己的 READY 再確認收斂。"""
+    sw = _Sw([PENDING] * 100 + [STUCK], records=[_tx(101, b"\r")])
+    result, _human, _proof = _run(monkeypatch, sw)
+    assert result.verdict == "PASS", result
+    assert sw.recovers == 0
+
+
+def test_recover_right_after_reconfirm_ends_without_stuck(monkeypatch):
+    """再確認已結束（READY＋ready_reconfirm_failed）卻沒有 BOOTLOADER_STUCK：立刻手動 recover，不等到上限。"""
+    sw = _Sw([PENDING, UNCONFIRMED], after_recover=STUCK)
+    result, _human, _proof = _run(monkeypatch, sw)
+    assert result.verdict == "PASS", result
+    assert sw.recovers == 1
+    assert sw.recover_at < 1000.0 + 240, sw.recover_at
 
 
 def test_confirmed_ready_at_bootloader_fails(monkeypatch):

@@ -561,8 +561,9 @@ def f9_uboot_interrupt_not_ready(ctx):
     """issue 326（BC-37）：板子停在 U-Boot 時 session 不得判 READY。
 
     oracle：
-    1. 中斷 autoboot 後的觀察期內，session 一次都不能是「已確認的 READY」；
-       daemon 自己的 READY 再確認沒有收斂時，以 ``session recover``（U5 的手動入口）觸發一次。
+    1. 中斷 autoboot 後先等 daemon 自己的 READY 再確認跑完（boot quiet 過期、待決清掉，上限 ``boot_wait_s``），
+       期間 session 一次都不能是「已確認的 READY」；確認點結束仍沒收斂時，以 ``session recover``（U5 的手動入口）
+       觸發一次，再觀察 60 秒。
     2. 收斂結果必須是 ``ATTACHED``＋``last_error=BOOTLOADER_STUCK``。
     3. 中斷之後的 WAL 不得有 daemon 送出的 ``sh`` 或 ``echo __READY__…``（U2）。
     4. ``reset`` 離開 U-Boot 後，不經人工恢復即自動回 READY（U7），且 boot_id 證明真的重開過。
@@ -600,19 +601,22 @@ def f9_uboot_interrupt_not_ready(ctx):
         timeline: list[str] = []
         sess: dict = {}
         recovered = False
-        deadline = time.monotonic() + observe_s
+        # 先等 daemon 自己的 READY 再確認（boot quiet 過期後的確認點，U5 入口之一）跑完，上限 boot_wait_s；
+        # 確認點結束仍沒收斂、或等到上限，才手動觸發一次 recover（另一個入口），再觀察 observe_s。
+        deadline = time.monotonic() + boot_wait_s
         while True:
             sess = ctx.sw.session(com)
             timeline.append(f"state={sess.get('state')} last_error={sess.get('last_error')} "
-                            f"pending={sess.get('ready_reconfirm_pending')}")
-            if _confirmed_ready(sess):
+                            f"pending={sess.get('ready_reconfirm_pending')} "
+                            f"quiet={sess.get('boot_quiet_remaining_s')}")
+            if _confirmed_ready(sess) or _stuck(sess):
                 break
-            if _stuck(sess):
+            reconfirm_done = (not sess.get("boot_quiet_remaining_s") and not sess.get("ready_reconfirm_pending")
+                              and sess.get("state") != "RECOVERING")
+            expired = time.monotonic() >= deadline
+            if recovered and expired:
                 break
-            if time.monotonic() >= deadline:
-                if recovered:
-                    break
-                # daemon 自己沒有收斂：手動觸發一次 recover（U5 的入口之一），再觀察一輪。
+            if not recovered and (reconfirm_done or expired):
                 ctx.note("session-recover.json", str(ctx.sw.run("session", "recover", "--selector", com)))
                 recovered = True
                 deadline = time.monotonic() + observe_s
