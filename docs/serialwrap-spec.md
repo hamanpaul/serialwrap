@@ -161,15 +161,15 @@ sequenceDiagram
 - `idle_for_ms`：上述收、送兩者中較近的一次距今多久。
 - `last_probe_at`：最後一次連線收尾或 readiness 探測（兩版不同，見下表）。
 
-**判斷板子有沒有反應看 `last_rx_age_s`，不要看 `idle_for_ms`。** 送出會把 `idle_for_ms` 拉小：有人持續打字（或 daemon 在探測）時，就算板子完全沒回應，它仍然很小。閒置的板子本來就可能很久沒有輸出，所以 `last_rx_age_s` 大本身不代表故障；剛送過命令或按鍵之後 `last_rx_age_s` 仍持續增加，才值得懷疑，再以 `session self-test` 確認。`last_tx_age_s` 小也不保證真的有位元組上線。
+**判斷板子有沒有反應看 `last_rx_age_s`，不要看 `idle_for_ms`。** 送出會把 `idle_for_ms` 拉小：有人持續打字（或 daemon 在探測）時，就算板子完全沒回應，它仍然很小。閒置的板子本來就可能很久沒有輸出，所以 `last_rx_age_s` 大本身不代表故障；剛送過命令或按鍵之後 `last_rx_age_s` 仍是 `null`（從沒收過資料）或持續增加，才值得懷疑，再以 `session self-test` 確認。`last_tx_age_s` 小也不保證真的有位元組上線。
 
 Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 
 | 項目 | Rust 0.5.0 起 | Python 0.4.x |
 |---|---|---|
-| `last_tx_at`、`last_tx_age_s` | 寫入執行緒每結算一個 TX 工作就更新：登入探測、human 打字、逾時救援鍵、檔案傳輸都算；送出前被擋下、寫出 0 byte 也算 | 只有命令佇列執行的命令（含 reboot）、逾時救援、`interactive-open`／`interactive-send`、self-test 會更新（self-test 在送出前就記） |
-| `last_probe_at` | attach 收尾（含完全不送探測的情形：passthrough、只供 console 的 profile、boot quiet、帳密未解析）、登入與重探的結果、reboot 恢復到 `READY`、self-test | 只有 self-test |
-| `ATTACHING` 期間（首次接上與重新接上） | 開埠後即公開 `attached_real_path`、`vtty`／`console_count`（PTY console）或 `console_endpoint`（TCP console）、`rx_bytes_last_10s`、`rx_rate_bps` | 登入探測結束才公開；例外是熱插拔重新接上時沿用原 console，`vtty`／`console_count` 仍顯示 |
+| `last_tx_at`、`last_tx_age_s` | 寫入執行緒每結算一個 TX 工作就更新：登入探測、human 打字、逾時救援鍵都算；送出前被擋下、寫出 0 byte 也算 | 只有命令佇列執行的命令（含 reboot）、逾時救援、`interactive-open`／`interactive-send`、self-test 會更新（self-test 在送出前就記） |
+| `last_probe_at` | attach 收尾（含完全不送探測的情形：passthrough、只供 console 的 profile、boot quiet、帳密未解析）、登入與重探的結果、reboot 恢復到 `READY`、self-test 實際送出探測時 | 只有 self-test 實際送出探測時 |
+| `ATTACHING` 期間（首次接上與重新接上） | 開埠後即公開 `attached_real_path`、`vtty`／`console_count`（PTY console）或 `console_endpoint`（TCP console）、`rx_bytes_last_10s`、`rx_rate_bps` | 登入探測結束才公開。熱插拔後重新接上時，`vtty`／`console_count` 沿用原 console、開埠前就有值（Rust 相同） |
 
 兩版在 `ATTACHING` 期間 `session.console_attach` 都回 `SESSION_NOT_READY`，看到 `vtty` 不代表能接。
 
