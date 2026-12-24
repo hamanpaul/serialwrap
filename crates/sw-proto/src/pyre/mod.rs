@@ -8,6 +8,9 @@ pub mod redos;
 mod translate;
 #[cfg(test)]
 mod unicode_name_tests;
+mod unicode_names;
+#[cfg(test)]
+mod unicode_names_tests;
 mod unicode_tables;
 
 use fancy_regex::{Regex, RegexBuilder};

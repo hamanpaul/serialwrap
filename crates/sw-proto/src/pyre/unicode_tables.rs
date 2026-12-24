@@ -6604,8 +6604,8 @@ pub(super) fn case_group(codepoint: u32) -> Option<&'static [u32]> {
     Some(CASE_GROUPS[CASE_MEMBER_GROUPS[index].1 as usize])
 }
 
-// v053 體積 S1：名稱表不再以 .tsv 原文內嵌；資料由 gen_pyre_names.py 產生。
-include!("unicode_names_table.rs");
+// v053：規則以外的名稱改由 unicode_names.rs 的精確資料（gen_pyre_names.py 產生）逐塊解壓比對完整名稱。
+use super::unicode_names::{CJK_UNIFIED_RANGES, MAX_NAME_LEN};
 
 const CJK_UNIFIED_PREFIX: &str = "CJK UNIFIED IDEOGRAPH-";
 const HANGUL_SYLLABLE_PREFIX: &str = "HANGUL SYLLABLE ";
@@ -6613,8 +6613,6 @@ const HANGUL_SYLLABLE_PREFIX: &str = "HANGUL SYLLABLE ";
 const HANGUL_LEADS: [&str; 19] = ["G", "GG", "N", "D", "DD", "R", "M", "B", "BB", "S", "SS", "", "J", "JJ", "C", "K", "T", "P", "H"];
 const HANGUL_VOWELS: [&str; 21] = ["A", "AE", "YA", "YAE", "EO", "E", "YEO", "YE", "O", "WA", "WAE", "OE", "YO", "U", "WEO", "WE", "WI", "YU", "EU", "YI", "I"];
 const HANGUL_TAILS: [&str; 28] = ["", "G", "GG", "GS", "N", "NJ", "NH", "D", "L", "LG", "LM", "LB", "LS", "LT", "LP", "LH", "M", "B", "BS", "S", "SS", "NG", "J", "C", "K", "T", "P", "H"];
-/// `NAME_TABLE` 每筆的低位元放碼位，高位元放名稱鍵。
-const NAME_CODEPOINT_BITS: u32 = 20;
 
 /// 韓文音節：名稱必須恰好是某個「初聲＋中聲＋終聲」組合；Unicode 名稱唯一，所以至多一種拆法成立。
 fn hangul_syllable(rest: &str) -> Option<char> {
@@ -6631,11 +6629,9 @@ fn hangul_syllable(rest: &str) -> Option<char> {
 }
 
 /// `\N{名稱}`：結果與 `unicode_names.tsv` 逐一相同（只做 ASCII 大寫化，不做空白或底線正規化）。
-/// CJK 統一漢字與韓文音節以規則計算；其餘名稱以 SHA-256 前 44 位元為鍵查 `NAME_TABLE`。
-/// 不在表內的名稱只有在鍵恰好等於表內某一鍵時才會誤認，機率 ≤ 表筆數 / 2^44。
+/// CJK 統一漢字與韓文音節以規則計算；其餘名稱交給 `unicode_names::lookup` 在精確資料中比對完整名稱，
+/// 不在表內的名稱一律拒絕。
 pub(super) fn unicode_name(name: &str) -> Option<char> {
-    use sha2::{Digest, Sha256};
-
     let name = name.to_ascii_uppercase();
     let allowed = |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b' ' || byte == b'-';
     if name.is_empty() || name.len() > MAX_NAME_LEN || !name.bytes().all(allowed) {
@@ -6651,8 +6647,5 @@ pub(super) fn unicode_name(name: &str) -> Option<char> {
     if let Some(rest) = name.strip_prefix(HANGUL_SYLLABLE_PREFIX) {
         return hangul_syllable(rest);
     }
-    let digest = Sha256::digest(name.as_bytes());
-    let key = u64::from_be_bytes(<[u8; 8]>::try_from(&digest[..8]).ok()?) >> NAME_CODEPOINT_BITS;
-    let index = NAME_TABLE.binary_search_by_key(&key, |entry| entry >> NAME_CODEPOINT_BITS).ok()?;
-    char::from_u32((NAME_TABLE[index] & ((1 << NAME_CODEPOINT_BITS) - 1)) as u32)
+    char::from_u32(super::unicode_names::lookup(name.as_bytes())?)
 }
