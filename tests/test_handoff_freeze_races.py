@@ -20,6 +20,7 @@ import pytest
 import sw_core.session_manager as sm
 from sw_core.device_watcher import DeviceInfo
 from stage0_fakes import FakePort, make_service
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -47,7 +48,7 @@ def test_probe_completing_after_handoff_freeze_does_not_mark_ready(tmp_path, mon
 
     def slow_probe_ok(_bridge: Any, _profile: Any, *_args: Any, **_kwargs: Any) -> tuple[bool, None]:
         probe_started.set()
-        assert release_probe.wait(5.0), "測試未放行 probe"
+        assert release_probe.wait(GATE_HOLD_S), "測試未放行 probe"
         return True, None
 
     monkeypatch.setattr(sm, "probe_ready", slow_probe_ok)
@@ -58,7 +59,7 @@ def test_probe_completing_after_handoff_freeze_does_not_mark_ready(tmp_path, mon
         target=lambda: out.update(mgr._probe_existing_bridge(session, bridge)), daemon=True,
     )
     worker.start()
-    assert probe_started.wait(2.0), "probe 未開始"
+    assert probe_started.wait(EVENT_WAIT_S), "probe 未開始"
     mgr.freeze_for_handoff()             # 無在途寫入：凍結立即成立，probe 仍在鎖外執行
     release_probe.set()
     worker.join(5.0)

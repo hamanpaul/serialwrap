@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from wait_limits import join_or_fail
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AV_SIM_PATH = REPO_ROOT / "scripts" / "stage0" / "av_sim.py"
@@ -1313,7 +1314,7 @@ def test_spike3_arm_hold_rearms_expired_ack_before_accepting(monkeypatch, tmp_pa
         assert helper.lease_acquired_ns <= time.perf_counter_ns() < helper.lease_until_ns
     finally:
         stop.set()
-        server.join(1)
+        join_or_fail(server)
 
 
 @pytest.mark.core_portable
@@ -1378,7 +1379,7 @@ def test_spike3_arm_hold_never_accepts_only_expired_acknowledgements(monkeypatch
         assert "逾時" in (helper.launch_error or "")
     finally:
         stop.set()
-        server.join(1)
+        join_or_fail(server)
 
 
 @pytest.mark.core_portable
@@ -1446,7 +1447,7 @@ def test_spike3_arm_hold_rejects_invalid_acknowledgements(monkeypatch, tmp_path,
         assert helper.launch_error
     finally:
         stop.set()
-        server.join(1)
+        join_or_fail(server)
 
 
 @pytest.mark.core_portable

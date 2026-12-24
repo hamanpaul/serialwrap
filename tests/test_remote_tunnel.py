@@ -8,6 +8,7 @@ import subprocess
 import pytest
 
 from sw_core import remote_tunnel as rt
+from wait_limits import EVENT_WAIT_S
 
 
 @pytest.mark.core_portable
@@ -414,7 +415,7 @@ def test_open_tunnel_fail_closed_removes_state_on_bind_unverified(tmp_path):
         assert rt.Registry(str(tmp_path)).read(7777) is None  # 拆除、不留暴露隧道
     finally:
         with contextlib.suppress(Exception):
-            spawn.procs["p"].wait(timeout=2)
+            spawn.procs["p"].wait(timeout=EVENT_WAIT_S)
 
 
 @pytest.mark.core_portable
@@ -575,4 +576,4 @@ def test_open_tunnel_teardown_on_nontunnel_exception(tmp_path):
         assert rt.Registry(str(tmp_path)).read(7777) is None  # state 已移除，fail-closed
     finally:
         with contextlib.suppress(Exception):
-            spawn.procs["p"].wait(timeout=2)
+            spawn.procs["p"].wait(timeout=EVENT_WAIT_S)

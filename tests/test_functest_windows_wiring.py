@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import yaml
+from wait_limits import EVENT_WAIT_S
 
 pytestmark = [pytest.mark.core_portable]
 
@@ -119,12 +120,13 @@ def test_windows_wait_endpoint_tcp_probe() -> None:
     h = daemon_harness.DaemonHarness(daemon_harness.HarnessConfig(mode="bridge"))
     h.endpoint = f"tcp://127.0.0.1:{port}"
 
-    h.wait_endpoint(timeout_s=1.0)
+    h.wait_endpoint(timeout_s=EVENT_WAIT_S)
     server_sock.close()
 
     free_p = daemon_harness.free_port() if hasattr(daemon_harness, "free_port") else port
     h.endpoint = f"tcp://127.0.0.1:{free_p}"
     with pytest.raises(TimeoutError):
+        # 判準：端點已關閉，本來就要逾時；上限是被測函式的輸入
         h.wait_endpoint(timeout_s=0.2)
 
 

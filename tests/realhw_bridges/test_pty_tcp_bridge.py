@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from wait_limits import EVENT_WAIT_S, join_or_fail
+
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.posix_pty, pytest.mark.process_rpc]
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,13 +50,13 @@ class LocalPeer:
             conn.settimeout(0.1)
             self.accepted.put(conn)
 
-    def next_connection(self, timeout: float = 2.0) -> socket.socket:
+    def next_connection(self, timeout: float = EVENT_WAIT_S) -> socket.socket:
         return self.accepted.get(timeout=timeout)
 
     def close(self) -> None:
         self.stop_event.set()
         self.listener.close()
-        self.thread.join(timeout=1)
+        join_or_fail(self.thread)
         while True:
             try:
                 self.accepted.get_nowait().close()
@@ -62,7 +64,7 @@ class LocalPeer:
                 break
 
 
-def _wait_for(predicate, *, timeout: float = 2.0) -> None:
+def _wait_for(predicate, *, timeout: float = EVENT_WAIT_S) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -72,7 +74,7 @@ def _wait_for(predicate, *, timeout: float = 2.0) -> None:
 
 
 def _read_exact(fd: int, size: int) -> bytes:
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + EVENT_WAIT_S
     data = bytearray()
     while len(data) < size and time.monotonic() < deadline:
         ready, _, _ = select.select([fd], [], [], 0.05)
@@ -89,7 +91,7 @@ def _read_exact(fd: int, size: int) -> bytes:
 
 
 def _recv_exact(sock: socket.socket, size: int) -> bytes:
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + EVENT_WAIT_S
     data = bytearray()
     while len(data) < size and time.monotonic() < deadline:
         try:
@@ -150,7 +152,7 @@ def test_python_pty_bridge_keeps_the_same_pty_across_tcp_reconnect(tmp_path: Pat
         if slave_fd >= 0:
             os.close(slave_fd)
         bridge.close()
-        bridge_thread.join(timeout=2)
+        bridge_thread.join(timeout=EVENT_WAIT_S)
         peer.close()
 
     assert not bridge_thread.is_alive()
@@ -167,15 +169,15 @@ def test_launcher_uses_loopback_and_provides_pty_transport(tmp_path: Path) -> No
     slave_fd = -1
     connections: list[socket.socket] = []
     try:
-        _wait_for(lambda: link.is_symlink(), timeout=3.0)
+        _wait_for(lambda: link.is_symlink())
         slave_fd = os.open(link, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         pty_target = os.readlink(link)
-        first = peer.next_connection(timeout=3.0)
+        first = peer.next_connection()
         connections.append(first)
         _exercise_round(slave_fd, first, b"launcher-first")
 
         first.close()
-        second = peer.next_connection(timeout=3.0)
+        second = peer.next_connection()
         connections.append(second)
         assert process.poll() is None, "TCP 斷線後 PTY bridge 必須保留行程與原 PTY"
         assert link.is_symlink() and os.readlink(link) == pty_target
@@ -187,10 +189,10 @@ def test_launcher_uses_loopback_and_provides_pty_transport(tmp_path: Path) -> No
             os.close(slave_fd)
         process.terminate()
         try:
-            process.wait(timeout=3)
+            process.wait(timeout=EVENT_WAIT_S)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.wait(timeout=3)
+            process.wait(timeout=EVENT_WAIT_S)
         peer.close()
         if process.stdout is not None:
             process.stdout.close()

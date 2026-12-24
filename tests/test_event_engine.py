@@ -8,6 +8,7 @@ import unittest
 from sw_core.event_engine.engine import EventEngine, EngineDeps
 from sw_core.event_engine.counter import CounterStore
 import pytest
+from wait_limits import EVENT_WAIT_S
 
 
 class _FakeBridgeQueries:
@@ -69,7 +70,7 @@ class TestEventEngine(unittest.TestCase):
         status = self.engine.com_status("COM0")
         self.assertTrue(status["enabled"])
         self.engine.feed_line("COM0", "Kernel panic - not syncing", wal_seq=1)
-        self._wait_for_file(marker, timeout=3.0)
+        self._wait_for_file(marker, timeout=EVENT_WAIT_S)
 
     @pytest.mark.posix_only
     @pytest.mark.process_rpc
@@ -78,10 +79,10 @@ class TestEventEngine(unittest.TestCase):
         self._add_rule("o", "x", marker)
         self.engine.start()
         self.engine.feed_line("COM0", "panic", wal_seq=1)
-        self._wait_for_file(marker, timeout=3.0)
+        self._wait_for_file(marker, timeout=EVENT_WAIT_S)
         # handler 先建立 marker，counter 要等 dispatcher 完成 post-fire save 才可讀。
         assert self.engine._dispatcher is not None
-        self.engine._dispatcher.flush_for_test(timeout=3.0)
+        self.engine._dispatcher.flush_for_test(timeout=EVENT_WAIT_S)
         store = CounterStore(self.runtime_dir)
         self.assertGreater(store.load("o.x").fires, 0)
         self.engine.com_disable("COM0")
@@ -142,7 +143,7 @@ class TestBridgeWiring(unittest.TestCase):
             bridge.start()
             try:
                 _os.write(master, b"panic now\n")
-                end = time.time() + 2.0
+                end = time.time() + EVENT_WAIT_S
                 while time.time() < end and not received:
                     time.sleep(0.02)
                 self.assertTrue(len(received) > 0)

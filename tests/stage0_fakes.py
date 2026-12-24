@@ -18,6 +18,7 @@ from sw_core.config import SessionProfile, UartProfile
 from sw_core.session_manager import SessionManager
 from sw_core.uart_io import UARTBridge
 from sw_core.wal import WalWriter
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, wait_until
 
 
 class ScriptedWrite:
@@ -271,7 +272,7 @@ def make_service(
         session._push_tx_gate(bridge)
         svc._arbiter.register_session(session.session_id)
 
-    def wait_until_admitted(method: str, com: str, timeout: float = 1.0) -> None:
+    def wait_until_admitted(method: str, com: str, timeout: float = EVENT_WAIT_S) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with svc.admission._lock:
@@ -319,6 +320,7 @@ def make_service(
                 self.received = b""
                 self.started = threading.Event()
                 self.release = threading.Event()
+                self.refused = threading.Event()  # sync 抵達端點但被凍結的 admission 拒絕
                 self.link_path = str(tmp_path / "ttyMCU")
 
             def write_sync(self, sync_bytes: bytes) -> str:
@@ -329,19 +331,28 @@ def make_service(
                     os.write(fd, sync_bytes)
                 finally:
                     os.close(fd)
-                if self.started.wait(0.15):
+                wait_until(lambda: self.started.is_set() or self.refused.is_set())
+                if self.started.is_set():
                     return "admitted"
-                if svc.admission.frozen:
-                    time.sleep(0.05)
+                if self.refused.is_set():
                     return "refused_frozen"
                 return "not_observed"
 
         mcu = FakeMcu()
+        real_admit = svc.admission.admit
+
+        def observed_admit(kind: str, com: str | None) -> Any:
+            ticket = real_admit(kind, com)
+            if ticket is None and kind == "flash.sync_probe":
+                mcu.refused.set()
+            return ticket
+
+        svc.admission.admit = observed_admit
 
         def on_flash_open(_master_fd: int, _slave_fd: int, first_bytes: bytes) -> None:
             mcu.received += first_bytes
             mcu.started.set()
-            mcu.release.wait(2.0)
+            mcu.release.wait(GATE_HOLD_S)
 
         svc._flash_endpoint._on_flash_open = on_flash_open
         svc._flash_endpoint._grace = 0.005

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 pytestmark = [pytest.mark.memory_only]
 
@@ -47,15 +48,25 @@ def test_scripted_write_consumes_actions_in_order():
 def test_fake_port_blocks_until_event_set():
     (FakePort,) = _load("stage0_fakes", "FakePort")
     gate = threading.Event()
+    entered = threading.Event()
+    original_wait = gate.wait
+
+    def observed_wait(timeout=None):
+        entered.set()
+        return original_wait(timeout)
+
+    gate.wait = observed_wait
     port = FakePort(block=gate)
     done = threading.Event()
     t = threading.Thread(target=lambda: (port.write(b"x"), done.set()), daemon=True)
     t.start()
+    assert entered.wait(EVENT_WAIT_S)  # write 已走到阻塞點，之後的觀察窗才有意義
+    # 判準：阻塞點在 gate 放行前不得返回；沒有「仍在阻塞」的完成事件可等，保留短觀察窗
     assert not done.wait(0.1)
     gate.set()
-    assert done.wait(1.0)
+    assert done.wait(EVENT_WAIT_S)
     assert port.writes == [b"x"]
-    t.join(1.0)
+    join_or_fail(t)
 
 
 @pytest.mark.core_portable

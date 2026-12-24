@@ -10,6 +10,7 @@ from sw_core.arbiter import CommandArbiter
 from sw_core.config import SessionProfile
 from sw_core.service import SerialwrapService
 from stage0_fakes import FakePort, make_bridge, wal_records
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -52,7 +53,7 @@ def stage0_service(tmp_path):
 
 def _wait_for_terminal(arbiter: CommandArbiter, cmd_id: str) -> dict[str, object]:
     """等待命令進入終態，並回傳 command.get 的命令紀錄。"""
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + EVENT_WAIT_S
     while time.monotonic() < deadline:
         result = arbiter.get(cmd_id)
         if result["ok"] and result["command"]["status"] in {"done", "error", "canceled"}:
@@ -159,14 +160,14 @@ def test_canceled_but_running_counts_toward_pending():
     """SC-06：pending 計數必須納入已 cancel 但 worker 仍在執行的命令。"""
     gate = threading.Event()
     arb = CommandArbiter(
-        send_cb=lambda *a, **k: (gate.wait(5), {"ok": True, "stdout": ""})[1]
+        send_cb=lambda *a, **k: (gate.wait(GATE_HOLD_S), {"ok": True, "stdout": ""})[1]
     )
     arb.register_session("s")
     try:
         first = arb.submit(
             session_id="s", command="c0", source="t", mode="fg", timeout_s=1.0
         )
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + EVENT_WAIT_S
         running = False
         while time.monotonic() < deadline:
             with arb._lock:
@@ -174,7 +175,7 @@ def test_canceled_but_running_counts_toward_pending():
             if running:
                 break
             time.sleep(0.01)
-        assert running, "worker 未在 2 s 內取件"
+        assert running, "worker 未在安全網時限內取件"
         arb.cancel(first["cmd_id"])
         with arb._lock:
             assert arb._count_pending_locked("s") == 1
@@ -192,7 +193,7 @@ def test_canceled_running_record_survives_cross_session_history_eviction(monkeyp
 
     def send_cb(session_id: str, *args, **kwargs) -> dict[str, object]:
         if session_id == "a":
-            running_gate.wait(5.0)
+            running_gate.wait(GATE_HOLD_S)
         return {"ok": True, "stdout": "done"}
 
     arbiter = CommandArbiter(send_cb=send_cb)
@@ -203,14 +204,14 @@ def test_canceled_running_record_survives_cross_session_history_eviction(monkeyp
             session_id="a", command="blocked", source="test", mode="fg", timeout_s=5.0
         )
         assert canceled["ok"] is True
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + EVENT_WAIT_S
         while time.monotonic() < deadline:
             with arbiter._lock:
                 is_running = arbiter._running.get("a") == canceled["cmd_id"]
             if is_running:
                 break
             time.sleep(0.01)
-        assert is_running, "session a worker 未在 2 s 內進入執行"
+        assert is_running, "session a worker 未在安全網時限內進入執行"
         assert arbiter.cancel(canceled["cmd_id"])["ok"] is True
 
         for index in range(8):
@@ -388,7 +389,7 @@ def test_queue_full_counts_canceled_running():
     """SC-06：255 accepted 加上 1 canceled-running 達到上限，下一筆拒絕 SESSION_QUEUE_FULL。"""
     gate = threading.Event()
     arb = CommandArbiter(
-        send_cb=lambda *a, **k: (gate.wait(5), {"ok": True, "stdout": ""})[1]
+        send_cb=lambda *a, **k: (gate.wait(GATE_HOLD_S), {"ok": True, "stdout": ""})[1]
     )
     arb.register_session("s")
     try:
@@ -396,7 +397,7 @@ def test_queue_full_counts_canceled_running():
             session_id="s", command="c0", source="t", mode="fg", timeout_s=10.0
         )
         assert first["ok"] is True
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + EVENT_WAIT_S
         running = False
         while time.monotonic() < deadline:
             with arb._lock:
@@ -405,7 +406,7 @@ def test_queue_full_counts_canceled_running():
                     running = True
                     break
             time.sleep(0.01)
-        assert running, "worker 未在 2 s 內取件"
+        assert running, "worker 未在安全網時限內取件"
         arb.cancel(first["cmd_id"])
         for i in range(255):
             res = arb.submit(
@@ -482,7 +483,7 @@ def test_worker_omits_trusted_human_kwarg_for_rpc():
             session_id="s", command="ls", source="agent", mode="fg", timeout_s=5.0
         )
         assert res["ok"] is True
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + EVENT_WAIT_S
         while time.monotonic() < deadline:
             info = arb.get(res["cmd_id"])
             if info["ok"] and info["command"]["status"] in ("done", "error"):
@@ -539,7 +540,7 @@ def test_console_line_reaches_uart_during_quiet_with_real_bridge(stage0_service,
     sess.bridge = bridge
     sess.ready_reconfirm_pending = True
     svc._on_console_line(sess.session_id, "client-1", "ls")
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + EVENT_WAIT_S
     record = None
     while time.monotonic() < deadline:
         matches = [

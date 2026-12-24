@@ -22,6 +22,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from wait_limits import join_or_fail
 
 REPO = Path(__file__).resolve().parents[1]
 MKBUNDLE = REPO / "scripts" / "rust" / "mkbundle.sh"
@@ -434,7 +435,7 @@ def test_s1m_x2_copied_cli_setup_matches_python_daemon_code(bundle, tmp_path: Pa
                 srv.close()
             except OSError:
                 pass
-            thread.join(timeout=2.0)
+            join_or_fail(thread)
         assert proc.returncode == 0, f"{label} stderr={proc.stderr} stdout={proc.stdout}"
         results[label] = _normalize_setup_text(proc.stdout, work)
 

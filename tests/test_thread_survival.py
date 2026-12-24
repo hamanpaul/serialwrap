@@ -12,6 +12,7 @@ import time
 from sw_core.device_watcher import DeviceWatcher
 from sw_core.wal import WalWriter
 import pytest
+from wait_limits import join_or_fail
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -72,4 +73,4 @@ def test_device_watcher_loop_survives_poll_exception(tmp_path):
     finally:
         w._stop_event.set()
         if w._thread is not None:
-            w._thread.join(timeout=1.0)
+            join_or_fail(w._thread)

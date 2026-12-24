@@ -18,6 +18,7 @@ import pytest
 
 import sw_core.session_manager as sm_mod
 from stage0_fakes import FakePort, make_manager, make_profile
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -40,7 +41,7 @@ def _detached(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any
     return mgr, session
 
 
-def _wait(cond: Any, timeout: float = 3.0) -> bool:
+def _wait(cond: Any, timeout: float = EVENT_WAIT_S) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if cond():
@@ -59,14 +60,14 @@ def test_second_attach_during_login_returns_ok_session(
 
     def slow_probe(_bridge: Any, _profile: Any) -> tuple[bool, str]:
         probe_started.set()
-        probe_continue.wait(3.0)
+        probe_continue.wait(GATE_HOLD_S)
         return False, "PROMPT_TIMEOUT"
 
     monkeypatch.setattr(sm_mod, "probe_ready", slow_probe)
     try:
         first = mgr.attach_device("COM0")
         assert first["ok"] is True, first
-        assert probe_started.wait(3.0), "attach worker 未進入 probe"
+        assert probe_started.wait(EVENT_WAIT_S), "attach worker 未進入 probe"
         assert BY_ID in mgr._attach_bridges or BY_ID in mgr._active_attach_ops
 
         second = mgr.attach_device("COM0")

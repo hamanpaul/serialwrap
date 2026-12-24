@@ -34,6 +34,7 @@ from sw_core.uart_io import ConsoleClient, UARTBridge
 from sw_core.util import now_iso
 from sw_core.wal import WalWriter
 import pytest
+from wait_limits import join_or_fail
 
 
 class FakeTarget:
@@ -68,7 +69,7 @@ class FakeTarget:
 
     def close(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=1.0)
+        join_or_fail(self._thread)
         os.close(self.master_fd)
         os.close(self.slave_fd)
 

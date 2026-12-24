@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from realhw.cases import longrun
+from wait_limits import EVENT_WAIT_S, join_or_fail
 
 pytestmark = [pytest.mark.core_portable]
 
@@ -458,14 +459,14 @@ def test_bg_pending_bounded_backpressure(tmp_path):
     clock.read_seen.clear()
     th = threading.Thread(target=_fifth, daemon=True)
     th.start()
-    assert clock.read_seen.wait(2.0)  # 第五筆已在 add 內讀取 started，之後才推進假時鐘
+    assert clock.read_seen.wait(EVENT_WAIT_S)  # 第五筆已在 add 內讀取 started，之後才推進假時鐘
     time.sleep(0.2)
     assert not fifth_done.is_set()  # 滿載時 add 阻塞（測試端背壓）
     clock.advance(0.25)  # 模擬等待 0.25 s；tracker 只透過注入的假時鐘量測
     sw.set("c1", _done())
     tracker.poll_once()  # c1 終態 → 移出 pending，騰出位置
-    assert fifth_done.wait(2.0)
-    th.join(2.0)
+    assert fifth_done.wait(EVENT_WAIT_S)
+    join_or_fail(th)
 
     assert tracker.max_pending_seen <= 4
     assert tracker.pending_count() <= 4
@@ -663,13 +664,14 @@ def test_longrun_worker_join_timeout_is_recorded(tmp_path):
     thread.start()
     elog = _elog(tmp_path)
     try:
+        # 判準：0.01 秒是受測輸入（保留不放長）。worker 被 release 扣住，本來就要逾時並記錄事件。
         timed_out = longrun._join_workers([thread], elog, timeout_s=0.01)
         assert timed_out == ["blocked-worker"]
         assert any(event["kind"] == "worker_join_timeout"
                    for event in _events(tmp_path))
     finally:
         release.set()
-        thread.join(timeout=1.0)
+        join_or_fail(thread)
 
 
 @pytest.mark.memory_only

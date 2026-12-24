@@ -23,6 +23,7 @@ import sw_core.session_manager as sm_mod
 from sw_core.session_manager import DeviceInfo
 from sw_core.uart_io import UARTBridge
 from tests.stage0_fakes import FakePort, make_bridge, make_manager, make_profile
+from wait_limits import EVENT_WAIT_S
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -269,7 +270,7 @@ def test_execute_worker_sends_ready_passthrough_command_during_reconfirm(tmp_pat
         )
         assert accepted["ok"] is True
         cmd_id = accepted["cmd_id"]
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + EVENT_WAIT_S
         command = None
         while time.monotonic() < deadline:
             command = svc.rpc("command.get", {"cmd_id": cmd_id})["command"]

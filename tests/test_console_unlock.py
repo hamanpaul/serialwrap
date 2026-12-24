@@ -26,6 +26,7 @@ from sw_core.device_watcher import DeviceInfo
 from sw_core.login_fsm import detect_boot_banner, ensure_ready, probe_ready
 from sw_core.session_manager import SessionManager, SessionRuntime, _is_reboot_command
 from sw_core.uart_io import UARTBridge
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail
 
 
 def profile(**overrides) -> SessionProfile:
@@ -125,7 +126,7 @@ class Target:
 
     def close(self):
         self.stop.set()
-        self.thread.join(1)
+        join_or_fail(self.thread)
         os.close(self.master)
         os.close(self.slave)
 
@@ -228,7 +229,7 @@ def test_existing_shell_prompt_skips_unlock(hardware):
     target, bridge, _ = hardware
     target.locked = False
     target.prompt()
-    assert bridge.wait_for_regex(profile().prompt_regex, 0.5)
+    assert bridge.wait_for_regex(profile().prompt_regex, EVENT_WAIT_S)
     assert ensure_ready(bridge, profile(), SessionAuth(console_unlock="dummy-unlock")) == (True, None)
     assert b"dummy-unlock" not in target.lines
 
@@ -272,9 +273,9 @@ def test_prompt_arriving_during_second_idle_wait_skips_unlock(hardware, monkeypa
 def test_history_prompt_before_boot_cannot_skip_unlock(hardware):
     target, bridge, _ = hardware
     target.prompt()
-    assert bridge.wait_for_regex(profile().prompt_regex, 0.5)
+    assert bridge.wait_for_regex(profile().prompt_regex, EVENT_WAIT_S)
     target.emit(b"\r\nCFE version 1.0\r\nLinux console locked\r\n")
-    assert bridge.wait_for_regex("console locked", 0.5)
+    assert bridge.wait_for_regex("console locked", EVENT_WAIT_S)
     assert ensure_ready(bridge, profile(), SessionAuth(console_unlock="dummy-unlock")) == (True, None)
     assert target.lines.count(b"dummy-unlock") == 1
 
@@ -332,7 +333,7 @@ def test_cfe_prompt_blocks_all_tx(hardware):
     target, bridge, _ = hardware
     target.bootloader = True
     target.emit(b"\r\nCFE> ")
-    assert bridge.wait_for_regex(r"CFE>", 0.5)
+    assert bridge.wait_for_regex(r"CFE>", EVENT_WAIT_S)
     ok, err = ensure_ready(bridge, profile(), SessionAuth(console_unlock="dummy-unlock"))
     assert not ok and err == "CONSOLE_UNLOCK_BOOTLOADER"
     assert target.received == []
@@ -363,7 +364,7 @@ def test_continuous_rx_timeout_never_transmits(hardware):
         assert target.received == []
     finally:
         done.set()
-        thread.join(1)
+        join_or_fail(thread)
 
 
 @pytest.mark.core_portable
@@ -422,10 +423,11 @@ def test_initial_attach_unlocks_after_cfe_boot_without_generic_cr(tmp_path, monk
         assert target.lines.count(b"dummy-unlock") == 1
         assert all(at >= target.last_boot + 0.075 for at, _ in target.received)
     finally:
-        boot.join(1)
+        boot.join(EVENT_WAIT_S)
         if session.bridge is not None:
             session.bridge.stop()
         target.close()
+        assert not boot.is_alive(), "boot 執行緒未在安全網時限內結束"
 
 
 @pytest.mark.posix_only
@@ -433,7 +435,10 @@ def test_initial_attach_unlocks_after_cfe_boot_without_generic_cr(tmp_path, monk
 def test_reboot_recovery_uses_unlock_inside_boot_quiet(hardware, tmp_path, monkeypatch):
     target, bridge, wal = hardware
     monkeypatch.setenv("SMART4R_CONSOLE_UNLOCK", "dummy-unlock")
-    manager, session = make_manager(tmp_path, profile(), target, wal)
+    # 登入各步驟的逾時與 recovery 期限同為包在外層輪詢裡的內層等待，須比外層長。
+    manager, session = make_manager(
+        tmp_path, profile(timeout_s=GATE_HOLD_S, hard_timeout_s=GATE_HOLD_S), target, wal
+    )
     session.bridge = bridge
     session.state = "RECOVERING"
     session.recovering = True
@@ -441,11 +446,12 @@ def test_reboot_recovery_uses_unlock_inside_boot_quiet(hardware, tmp_path, monke
     bridge._on_rx_data = lambda data: manager._on_bridge_rx(session.session_id, data)
     boot = threading.Thread(target=target.boot, daemon=True)
     boot.start()
-    manager._spawn_reboot_recovery(session.session_id, 2.0)
-    deadline = time.monotonic() + 3
+    # 內層 recovery 期限是包在下面外層輪詢裡的內層等待：逾時會改轉 ATTACHED，須比外層長。
+    manager._spawn_reboot_recovery(session.session_id, GATE_HOLD_S)
+    deadline = time.monotonic() + EVENT_WAIT_S
     while session.state == "RECOVERING" and time.monotonic() < deadline:
         time.sleep(0.025)
-    boot.join(1)
+    join_or_fail(boot)
     assert session.state == "READY", session.last_error
     assert target.lines.count(b"dummy-unlock") == 1
     assert all(at >= target.last_boot + 0.075 for at, _ in target.received)
@@ -561,7 +567,7 @@ def test_invalid_regex_raises_immediately(hardware):
     target, bridge, _ = hardware
     target.locked = False
     target.prompt()
-    assert bridge.wait_for_regex(profile().prompt_regex, 0.5)
+    assert bridge.wait_for_regex(profile().prompt_regex, EVENT_WAIT_S)
 
     started = time.monotonic()
     with pytest.raises(re.error):
