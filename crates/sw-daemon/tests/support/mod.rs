@@ -1200,6 +1200,9 @@ impl sw_pal::traits::WalFile for SyncFailFile {
     fn close(self: Box<Self>) -> sw_pal::traits::PalResult<()> {
         self.0.close()
     }
+    fn stamp(&self) -> sw_pal::traits::PalResult<sw_pal::traits::FileStamp> {
+        self.0.stamp()
+    }
 }
 
 impl sw_pal::traits::WalFs for SyncFailWalFs {
@@ -1217,6 +1220,12 @@ impl sw_pal::traits::WalFs for SyncFailWalFs {
     }
     fn size(&self, path: &Path) -> sw_pal::traits::PalResult<Option<u64>> {
         self.0.size(path)
+    }
+    fn size_stamp(
+        &self,
+        path: &Path,
+    ) -> sw_pal::traits::PalResult<Option<(u64, Option<sw_pal::traits::FileStamp>)>> {
+        self.0.size_stamp(path)
     }
     fn tail_needs_termination(&self, path: &Path) -> sw_pal::traits::PalResult<bool> {
         self.0.tail_needs_termination(path)
