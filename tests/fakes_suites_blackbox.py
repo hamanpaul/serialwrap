@@ -125,6 +125,7 @@ BLACKBOX_TOOL_FILES = (
     # v053 E3：mkbundle.sh 組 py/ 的工具。
     "scripts/rust/bundle_python_runtime.py",
     "scripts/rust/third_party_licenses.py",
+    "scripts/rust/check_regex_engine.py",
 )
 
 PASS_STDOUT = '{"ok":true,"state":"READY"}'
