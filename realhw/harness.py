@@ -16,6 +16,132 @@ class UnknownCaseError(Exception):
     pass
 
 
+class SummaryCountMismatchError(ValueError):
+    """N3：五類加總不等於案例總數，整場必須失敗。"""
+
+
+_EXCLUDED_KINDS = frozenset({"env_unsupported", "destructive_locked"})
+
+
+def build_run_summary(
+    results: list[tuple[str, CaseResult]],
+    excluded: list[dict[str, Any]],
+    *,
+    total_cases: int,
+    aborted: bool = False,
+) -> dict[str, int]:
+    """N3：分開計數五類（通過／失敗／環境不支援／破壞性未解鎖／執行中略過）。
+
+    正常結束時五類加總必須精確等於 ``total_cases`` 且不得有重複案例 id，否則拋出
+    :class:`SummaryCountMismatchError`。中斷執行（``aborted=True``）時容許未執行案例存在，
+    但仍不得重複計數或超出總數。
+    """
+    passed = 0
+    failed = 0
+    runtime_skipped = 0
+    seen_ids: set[str] = set()
+    duplicates: list[str] = []
+
+    for cid, res in results:
+        if cid in seen_ids:
+            duplicates.append(cid)
+        seen_ids.add(cid)
+        verdict = str(getattr(res, "verdict", "") or "")
+        if verdict == "PASS":
+            passed += 1
+        elif verdict == "SKIP":
+            runtime_skipped += 1
+        else:
+            failed += 1
+
+    env_unsupported = 0
+    destructive_locked = 0
+    for item in excluded:
+        cid = str(item.get("id", "") or "")
+        kind = str(item.get("kind", "") or "")
+        if not cid or kind not in _EXCLUDED_KINDS:
+            raise SummaryCountMismatchError(f"排除紀錄格式無效：{item!r}")
+        if cid in seen_ids:
+            duplicates.append(cid)
+        seen_ids.add(cid)
+        if kind == "env_unsupported":
+            env_unsupported += 1
+        else:
+            destructive_locked += 1
+
+    if duplicates:
+        raise SummaryCountMismatchError(f"案例重複計數：{sorted(set(duplicates))}")
+
+    bucket_sum = passed + failed + env_unsupported + destructive_locked + runtime_skipped
+    if not aborted and bucket_sum != total_cases:
+        raise SummaryCountMismatchError(
+            f"五類加總（{bucket_sum}）不等於案例總數（{total_cases}）："
+            f"通過={passed} 失敗={failed} 環境不支援={env_unsupported} "
+            f"破壞性未解鎖={destructive_locked} 執行中略過={runtime_skipped}"
+        )
+    if aborted and bucket_sum > total_cases:
+        raise SummaryCountMismatchError(
+            f"中斷執行時五類加總（{bucket_sum}）超出案例總數（{total_cases}）"
+        )
+
+    return {
+        "total": int(total_cases),
+        "passed": passed,
+        "failed": failed,
+        "env_unsupported": env_unsupported,
+        "destructive_locked": destructive_locked,
+        "runtime_skipped": runtime_skipped,
+    }
+
+
+def reconcile_results_with_run(
+    results: list[tuple[str, CaseResult]],
+    run_result: Any,
+) -> list[tuple[str, CaseResult]]:
+    """將 testpilot RunResult 的終態（例如 teardown 例外覆寫為 FailEnv/aborted）同步回結果清單。
+
+    避免案例在 evaluate 回 PASS、但 teardown 拋出未處理例外被 core 中斷時，plugin 報告仍顯示 PASS。
+    """
+    records = getattr(run_result, "cases", None) or []
+    failed_by_id: dict[str, tuple[str, str]] = {}
+    for rec in records:
+        retry = getattr(rec, "retry", None)
+        cid = str(getattr(rec, "case_id", "") or "")
+        if not cid or retry is None:
+            continue
+        verdict = getattr(retry, "verdict", True)
+        abort_run = bool(getattr(retry, "abort_run", False))
+        if verdict is False or abort_run:
+            reason_code = str(getattr(retry, "abort_reason", "") or "")
+            if not reason_code:
+                snap = getattr(retry, "failure_snapshot", None)
+                if isinstance(snap, dict):
+                    reason_code = str(snap.get("reason_code", "") or "")
+            comment = str(getattr(retry, "comment", "") or "testpilot 執行失敗")
+            failed_by_id[cid] = (reason_code or "teardown_error", comment)
+
+    out: list[tuple[str, CaseResult]] = []
+    for cid, res in results:
+        if cid in failed_by_id and getattr(res, "verdict", "") == "PASS":
+            reason_code, comment = failed_by_id[cid]
+            out.append(
+                (
+                    cid,
+                    CaseResult(
+                        "FAIL",
+                        reason=f"執行／收尾失敗：{comment}",
+                        evidence=dict(getattr(res, "evidence", {}) or {}),
+                        duration_s=float(getattr(res, "duration_s", 0.0) or 0.0),
+                        category="environment",
+                        reason_code=reason_code,
+                    ),
+                )
+            )
+        else:
+            out.append((cid, res))
+    return out
+
+
 @dataclasses.dataclass
 class CaseResult:
     verdict: str  # PASS | FAIL | SKIP
@@ -105,13 +231,35 @@ def render_report_md(meta: dict[str, Any], results: list[tuple[str, CaseResult]]
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     for _, r in results:
         counts[r.verdict] = counts.get(r.verdict, 0) + 1
+    summary = meta.get("summary") if isinstance(meta.get("summary"), dict) else None
+    excluded = meta.get("excluded") if isinstance(meta.get("excluded"), list) else []
+    overall = meta.get("overall")
+    run_abort = meta.get("run_abort") if isinstance(meta.get("run_abort"), dict) else None
+
     lines = [
         "# realhw 實機穩定性報告",
         "",
         f"- 版本：{meta.get('version')}（git {meta.get('git')}）",
         *_subject_line(meta.get("subject")),
         f"- tiers：{meta.get('tiers')}；開始：{meta.get('started_at')}",
-        f"- 結果：PASS: {counts['PASS']}／FAIL: {counts['FAIL']}／SKIP: {counts['SKIP']}",
+    ]
+    if overall:
+        overall_note = ""
+        if run_abort:
+            overall_note = f"（執行中斷：{run_abort.get('reason') or run_abort.get('reason_code') or 'aborted'}）"
+        elif summary and (summary["passed"] + summary["failed"] + summary["runtime_skipped"]) == 0:
+            overall_note = "（所有案例皆被排除，未執行任何案例）"
+        lines.append(f"- 整體結果：{overall}{overall_note}")
+    lines.append(f"- 結果：PASS: {counts['PASS']}／FAIL: {counts['FAIL']}／SKIP: {counts['SKIP']}")
+    if summary is not None:
+        lines.append(
+            f"- 總結（共 {summary['total']} 案）："
+            f"通過 {summary['passed']}／失敗 {summary['failed']}／"
+            f"環境不支援 {summary['env_unsupported']}／"
+            f"破壞性未解鎖 {summary['destructive_locked']}／"
+            f"執行中略過 {summary['runtime_skipped']}"
+        )
+    lines += [
         "",
         "| case | verdict | 分類 | 時間(s) | 說明 |",
         "|---|---|---|---|---|",
@@ -121,6 +269,29 @@ def render_report_md(meta: dict[str, Any], results: list[tuple[str, CaseResult]]
         if r.reason_code:
             cat = f"{cat}/{r.reason_code}"
         lines.append(f"| {cid} | {r.verdict} | {cat} | {r.duration_s:.1f} | {r.reason} |")
+
+    env_excluded = [item for item in excluded if item.get("kind") == "env_unsupported"]
+    if env_excluded:
+        lines += ["", "## 未執行：環境不支援", "", "| case | 原因碼 | 說明 |", "|---|---|---|"]
+        for item in env_excluded:
+            lines.append(f"| {item.get('id', '')} | {item.get('reason_code', '-')} | {item.get('reason', '')} |")
+
+    dest_excluded = [item for item in excluded if item.get("kind") == "destructive_locked"]
+    if dest_excluded:
+        lines += ["", "## 未執行：破壞性未解鎖", "", "| case | 原因碼 | 說明 |", "|---|---|---|"]
+        for item in dest_excluded:
+            lines.append(f"| {item.get('id', '')} | {item.get('reason_code', '-')} | {item.get('reason', '')} |")
+
+    if run_abort:
+        unexecuted = run_abort.get("unexecuted_case_ids") or []
+        lines += [
+            "",
+            "## 執行中斷",
+            f"- 中斷原因：{run_abort.get('reason') or run_abort.get('reason_code') or 'aborted'}",
+            f"- 觸發案例：{run_abort.get('case_id') or '-'}",
+            f"- 未執行案例（{len(unexecuted)}）：{', '.join(str(x) for x in unexecuted) if unexecuted else '-'}",
+        ]
+
     fails = [(cid, r) for cid, r in results if r.verdict == "FAIL"]
     if fails:
         lines += ["", "## 失敗案例"]
@@ -138,10 +309,16 @@ def render_report_md(meta: dict[str, Any], results: list[tuple[str, CaseResult]]
 def write_reports(report_dir: Path, meta: dict[str, Any], results: list[tuple[str, CaseResult]],
                   hints: dict[str, tuple[str, ...]]) -> None:
     report_dir.mkdir(parents=True, exist_ok=True)
-    payload = {"meta": meta, "results": [
+    payload: dict[str, Any] = {"meta": meta, "results": [
         {"id": cid, "verdict": r.verdict, "reason": r.reason,
          "category": r.category, "reason_code": r.reason_code,
          "duration_s": r.duration_s, "evidence": r.evidence} for cid, r in results]}
+    if "overall" in meta:
+        payload["overall"] = meta["overall"]
+    if "summary" in meta:
+        payload["summary"] = meta["summary"]
+    if "excluded" in meta:
+        payload["excluded"] = meta["excluded"]
     (report_dir / "report.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     (report_dir / "report.md").write_text(render_report_md(meta, results, hints), encoding="utf-8")
@@ -176,6 +353,22 @@ def capability_note(req: str) -> str:
     return UNSUPPORTED_CAPS.get(req, f"能力缺項：{req}")
 
 
+def env_unsupported_reason(req: str) -> str:
+    """N2：prepare_run 事先排除缺能力案例時的「環境不支援：<能力>」說明。"""
+    return UNSUPPORTED_CAPS.get(req, f"環境不支援：{req}")
+
+
+def pick_missing_capability(requires: Any, missing_caps: dict[str, str]) -> str | None:
+    """5b177e9-3：從缺項中挑選單一代表能力（優先 bench 本身條件 UNSUPPORTED_CAPS），確保理由與 reason_code 一致。"""
+    lacking = [str(req) for req in (requires or ()) if str(req) in missing_caps]
+    if not lacking:
+        return None
+    for req in lacking:
+        if req in UNSUPPORTED_CAPS:
+            return req
+    return lacking[0]
+
+
 def recovery_command(state: str | None) -> tuple[str, ...]:
     """依 session 狀態選語意正確的恢復動詞（對齊 CLI help，勿一律 device attach）：
 
@@ -205,14 +398,18 @@ def run_cases(cases: list[Case], ctx: Ctx, *, boards: list[str],
                 "SKIP", reason=f"前置不滿足（{broken_by} 後板卡未恢復）",
                 category="environment", reason_code=f"broken_by:{broken_by}")))
             continue
-        lacking = [req for req in case.requires if req in caps_missing]
-        if lacking:
-            unsupported = [capability_note(r) for r in lacking if r in UNSUPPORTED_CAPS]
+        chosen = pick_missing_capability(case.requires, caps_missing)
+        if chosen is not None:
+            lacking = [req for req in case.requires if req in caps_missing]
+            reason = (
+                capability_note(chosen)
+                if chosen in UNSUPPORTED_CAPS
+                else f"能力缺項（family-gate）：{','.join(caps_missing[r] for r in lacking)}"
+            )
             results.append((case.id, CaseResult(
                 "SKIP",
-                reason="；".join(unsupported)
-                or f"能力缺項（family-gate）：{','.join(caps_missing[r] for r in lacking)}",
-                category="environment", reason_code=caps_missing[lacking[0]])))
+                reason=reason,
+                category="environment", reason_code=caps_missing[chosen])))
             continue
         t0 = time.monotonic()
         try:

@@ -76,27 +76,65 @@ def _sweep_docker(needle: str) -> None:
         subprocess.run(["docker", "network", "rm", *nids], capture_output=True, text=True)
 
 
-def _candidate_env(cfg: dict) -> dict[str, str]:
-    """C7：讓拓樸腳本的 CLI 與 daemon 都用候選安裝包的環境變數。
+_EXPECTED_IMPL_ENV = "SW_STAGE3_DAEMON_IMPLEMENTATION"
+_VALID_IMPLS = frozenset({"rust", "python"})
 
-    候選取 ``candidate_bundle``，沒設時取 ``serialwrap_exe`` 所屬的安裝。候選不存在、daemon 不是 Rust、或執行檔與自己的
-    manifest 不符時丟 ``CandidateError``。容器裡實際在跑的 daemon 是不是它，由腳本在第一個斷言之前核對。
+
+def _expected_implementation(cfg: dict) -> str:
+    """C10：依宣告決定本次受測 daemon 的預期實作；未宣告時預設 ``rust``，無效或衝突一律 fail-closed。"""
+    cfg_raw = cfg.get("expected_implementation")
+    env_raw = os.environ.get(_EXPECTED_IMPL_ENV)
+    cfg_val = str(cfg_raw).strip() if isinstance(cfg_raw, str) and cfg_raw.strip() else None
+    env_val = str(env_raw).strip() if isinstance(env_raw, str) and env_raw.strip() else None
+    if cfg_val is not None and env_val is not None and cfg_val != env_val:
+        raise subject.CandidateError(
+            f"候選受測實作宣告衝突：設定為 {cfg_val}、環境 {_EXPECTED_IMPL_ENV} 為 {env_val}"
+        )
+    declared = cfg_val or env_val or "rust"
+    if declared not in _VALID_IMPLS:
+        raise subject.CandidateError(f"候選受測實作宣告無效（{declared}）")
+    return declared
+
+
+def _candidate_env(cfg: dict) -> dict[str, str]:
+    """C7／C10：讓拓樸腳本的 CLI 與 daemon 都用候選安裝包的環境變數。
+
+    候選取 ``candidate_bundle``，沒設時取 ``serialwrap_exe`` 所屬的安裝。預期實作依 C10 由宣告決定
+    （未宣告預設 ``rust``；Stage 3 A 側宣告 ``python``）。候選不存在、實作不符宣告、或執行檔／runtime
+    與自己的 manifest 不符時丟 ``CandidateError``。容器裡實際在跑的 daemon 是不是它，由腳本在第一個斷言之前核對。
     """
+    expected = _expected_implementation(cfg)
     root = subject.candidate_root(cfg)
     if root is None:
         root = deployed_content.install_dir(Path(preflight.resolve_serialwrap_exe(cfg)[0]))
     if root is None:
         raise subject.CandidateError("找不到候選安裝包（沒設 candidate_bundle，serialwrap_exe 也不在安裝包內）")
     candidate = subject.load_candidate(root)
-    if candidate.implementation != "rust":
-        raise subject.CandidateError(f"候選安裝包的 daemon 不是 Rust（{candidate.implementation or subject.UNKNOWN}）")
+    if candidate.implementation != expected:
+        raise subject.CandidateError(
+            f"候選安裝包的 daemon 不是宣告的 {expected}（實得 {candidate.implementation or subject.UNKNOWN}）"
+        )
+    expected_launcher_sha = candidate.launcher_sha256 or (candidate.sha256 if expected == "rust" else None)
     try:
-        actual = deployed_content.file_sha256(candidate.launcher) if candidate.launcher else None
+        actual_launcher = deployed_content.file_sha256(candidate.launcher) if candidate.launcher else None
     except OSError:
-        actual = None
-    if actual is None or actual != candidate.sha256:
+        actual_launcher = None
+    if actual_launcher is None or actual_launcher != expected_launcher_sha:
         raise subject.CandidateError("候選安裝包的 daemon 執行檔與它的 release manifest 不符")
-    return {"SERIALWRAP_CLI_BUNDLE_DIR": str(root.resolve()), "SERIALWRAP_BUNDLE_DAEMON": "1"}
+    if expected == "python":
+        if not candidate.entry or candidate.runtime is None or not candidate.runtime_sha256:
+            raise subject.CandidateError("候選安裝包的 Python daemon manifest 缺少 entry 或 runtime")
+        try:
+            actual_runtime = deployed_content.file_sha256(candidate.runtime)
+        except OSError:
+            actual_runtime = None
+        if actual_runtime is None or actual_runtime != candidate.runtime_sha256:
+            raise subject.CandidateError("候選安裝包的 Python daemon runtime 與它的 release manifest 不符")
+    return {
+        "SERIALWRAP_CLI_BUNDLE_DIR": str(root.resolve()),
+        "SERIALWRAP_BUNDLE_DAEMON": "1",
+        "SERIALWRAP_EXPECTED_IMPLEMENTATION": expected,
+    }
 
 
 def _run_candidate_topology(ctx, topo: str) -> CaseResult:

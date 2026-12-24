@@ -1901,3 +1901,111 @@ def test_golden_corpus_checkout_preserves_lf():
     attributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
     rules = [line.split() for line in attributes.splitlines() if line and not line.startswith("#")]
     assert ["scripts/rust/goldens/pyre_corpus.txt", "text", "eol=lf"] in rules
+
+
+TESTPILOT_WHEEL_NAME = "testpilot_core-1.0.0-py3-none-any.whl"
+TESTPILOT_WHEEL_SHA256 = "06eac66753fccbe0e22dc2b06459c0c2b444ede9253d59a077fc68bd1435233a"
+TESTPILOT_PYTEST_CMD = "python3 -m pytest -q tests_testpilot/test_testpilot_plugins.py"
+
+
+def _assert_testpilot_plugins_job(doc: dict[str, Any]) -> None:
+    """tests.yml 的 testpilot-plugins job 不變式：以 SHA-256 釘住 1.0.0 wheel、真跑兩 plugin、限時 ≤10 分、不得略過。"""
+    jobs = doc.get("jobs", {})
+    assert "testpilot-plugins" in jobs, "tests.yml 缺少 testpilot-plugins job"
+    job = jobs["testpilot-plugins"]
+    assert job.get("if") == NOT_LABELED, job.get("if")
+    assert job.get("runs-on") == "ubuntu-24.04", job.get("runs-on")
+    timeout = job.get("timeout-minutes")
+    assert type(timeout) is int and 1 <= timeout <= 10, f"testpilot-plugins 逾時必須為 1..10 分鐘：{timeout!r}"
+    assert "continue-on-error" not in job, "testpilot-plugins job 不得設定 continue-on-error"
+    steps = job.get("steps", [])
+    assert steps, "testpilot-plugins 缺少 steps"
+    for step in steps:
+        assert "continue-on-error" not in step, f"testpilot-plugins 步驟不得設定 continue-on-error：{step}"
+
+    setup_steps = [s for s in steps if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/setup-python@")]
+    assert len(setup_steps) == 1 and setup_steps[0].get("with", {}).get("python-version") == "3.12.3", setup_steps
+
+    run_steps = [s for s in steps if isinstance(s, dict) and "run" in s]
+    install_idx = next(
+        (i for i, s in enumerate(run_steps) if TESTPILOT_WHEEL_NAME in str(s["run"])),
+        None,
+    )
+    assert install_idx is not None, f"testpilot-plugins 必須下載並安裝 {TESTPILOT_WHEEL_NAME}"
+    install_cmd = str(run_steps[install_idx]["run"])
+    assert TESTPILOT_WHEEL_SHA256 in install_cmd, "testpilot-plugins 必須以 SHA-256 釘住 testpilot-core 1.0.0 wheel"
+    assert "sha256sum -c" in install_cmd, "testpilot-plugins 必須驗證 wheel SHA-256"
+    assert "-e reliability/" in install_cmd and "-e regression/" in install_cmd, install_cmd
+
+    test_idx = next(
+        (i for i, s in enumerate(run_steps) if TESTPILOT_PYTEST_CMD in str(s["run"])),
+        None,
+    )
+    assert test_idx is not None and test_idx > install_idx, "testpilot-plugins 必須在安裝 1.0.0 後執行真實 plugin 測試"
+    test_step = run_steps[test_idx]
+    assert "if" not in test_step, "執行 testpilot plugin 測試的步驟不得設條件略過"
+    assert "|| true" not in str(test_step["run"]), "執行 testpilot plugin 測試不得吞掉失敗"
+
+
+def test_tests_workflow_testpilot_plugins_job():
+    """驗證 tests.yml 含 testpilot-plugins job，且測試檔硬依賴 testpilot（未安裝時不得 skip）。"""
+    _assert_testpilot_plugins_job(_load_yaml(TESTS_YML))
+    tree = ast.parse((REPO_ROOT / "tests_testpilot" / "test_testpilot_plugins.py").read_text(encoding="utf-8"))
+    top_imports = {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    assert "testpilot" in top_imports, "test_testpilot_plugins.py 必須在頂層硬 import testpilot"
+    call_names = {_call_name(node) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    assert not any(name.endswith("importorskip") for name in call_names), call_names
+
+
+def _tpmut_drop_job(doc: dict[str, Any]) -> None:
+    del doc["jobs"]["testpilot-plugins"]
+
+
+def _tpmut_timeout_over_10(doc: dict[str, Any]) -> None:
+    doc["jobs"]["testpilot-plugins"]["timeout-minutes"] = 11
+
+
+def _tpmut_continue_on_error(doc: dict[str, Any]) -> None:
+    doc["jobs"]["testpilot-plugins"]["steps"][-1]["continue-on-error"] = True
+
+
+def _tpmut_drop_sha_check(doc: dict[str, Any]) -> None:
+    step = next(s for s in doc["jobs"]["testpilot-plugins"]["steps"] if TESTPILOT_WHEEL_NAME in str(s.get("run", "")))
+    step["run"] = step["run"].replace("sha256sum -c", "echo skip-sha")
+
+
+def _tpmut_wrong_wheel_version(doc: dict[str, Any]) -> None:
+    step = next(s for s in doc["jobs"]["testpilot-plugins"]["steps"] if TESTPILOT_WHEEL_NAME in str(s.get("run", "")))
+    step["run"] = step["run"].replace("1.0.0", "0.4.0")
+
+
+def _tpmut_swallow_pytest_failure(doc: dict[str, Any]) -> None:
+    step = next(s for s in doc["jobs"]["testpilot-plugins"]["steps"] if TESTPILOT_PYTEST_CMD in str(s.get("run", "")))
+    step["run"] = step["run"] + " || true"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        _tpmut_drop_job,
+        _tpmut_timeout_over_10,
+        _tpmut_continue_on_error,
+        _tpmut_drop_sha_check,
+        _tpmut_wrong_wheel_version,
+        _tpmut_swallow_pytest_failure,
+    ],
+    ids=lambda fn: fn.__name__.removeprefix("_tpmut_"),
+)
+def test_testpilot_plugins_job_invariants_reject_mutation(mutation):
+    original = _load_yaml(TESTS_YML)
+    _assert_testpilot_plugins_job(original)
+    mutated = copy.deepcopy(original)
+    mutation(mutated)
+    assert mutated != original
+    with pytest.raises(AssertionError):
+        _assert_testpilot_plugins_job(mutated)

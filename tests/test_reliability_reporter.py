@@ -47,12 +47,12 @@ def _mk_run(tmp_path: Path):
     )
     run_result = SimpleNamespace(
         run_id="20260720T120000000000",
-        fw_ver="serialwrap 0.2.3",
+        status="ok",
         artifact_dir=artifact_dir,
         artifacts={"realhw_meta": dict(plugin.run_meta)},
         cases=[
-            SimpleNamespace(retry=SimpleNamespace(diagnostic_status="Pass")),
-            SimpleNamespace(retry=SimpleNamespace(diagnostic_status="FailTest")),
+            SimpleNamespace(case_id="p0-doctor", retry=SimpleNamespace(verdict=True, diagnostic_status="Pass")),
+            SimpleNamespace(case_id="p0-cmd-async", retry=SimpleNamespace(verdict=False, diagnostic_status="FailTest")),
         ],
     )
     return plugin, run_result, report_dir, artifact_dir
@@ -69,8 +69,16 @@ def test_build_reports_writes_md_json_and_copies(tmp_path):
 
     data = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
     assert data["meta"]["version"] == "serialwrap 0.2.3"
-    assert data["meta"]["fw_ver"] == "serialwrap 0.2.3"
+    assert "fw_ver" not in data["meta"]
     assert data["meta"]["run_id"] == "20260720T120000000000"
+    assert data["summary"] == {
+        "total": 2,
+        "passed": 1,
+        "failed": 1,
+        "env_unsupported": 0,
+        "destructive_locked": 0,
+        "runtime_skipped": 0,
+    }
     ids = [result["id"] for result in data["results"]]
     assert ids == ["p0-doctor", "p0-cmd-async"]
 

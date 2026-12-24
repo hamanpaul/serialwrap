@@ -53,6 +53,8 @@ MERGED_SCHEMA = "stage3-l3-merged.v1"
 RUN_RECORD = "realhw-run.json"
 RETENTION_CODE = "HARNESS_FAILURE_RETENTION_UNVERIFIED"
 CLI_BUNDLE_ENV = "SERIALWRAP_CLI_BUNDLE_DIR"
+# C10：本側 manifest 宣告的 daemon 實作（A 側為 python、B 側為 rust），供 rm-topo 五支核對容器內受測身分。
+DAEMON_IMPLEMENTATION_ENV = "SW_STAGE3_DAEMON_IMPLEMENTATION"
 # RS-2：本側的隨機標記（16 個小寫十六進位字元）；realhw 的 remote 案用它命名與清掃容器、網路。
 RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
 _RESOURCE_TAG_RE = re.compile(r"[0-9a-f]{16}")
@@ -305,6 +307,17 @@ def _cli_bundle_dir(side: Any) -> str | None:
     return str(root) if root / "bin" / cli.name == cli else None
 
 
+def _declared_daemon_implementation(side: Any) -> str | None:
+    """C10：取本側 manifest 宣告的 daemon 實作（``python``／``rust``）；缺值回 None。"""
+    doc = getattr(side, "manifest_doc", None)
+    if not isinstance(doc, Mapping):
+        return None
+    components = doc.get("components")
+    daemon = components.get("daemon") if isinstance(components, Mapping) else None
+    impl = daemon.get("implementation") if isinstance(daemon, Mapping) else None
+    return impl.strip() if isinstance(impl, str) and impl.strip() else None
+
+
 def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -400,6 +413,11 @@ def run(
             child_env[CLI_BUNDLE_ENV] = bundle_dir
         else:
             child_env.pop(CLI_BUNDLE_ENV, None)
+        declared_impl = _declared_daemon_implementation(side)
+        if declared_impl is not None:
+            child_env[DAEMON_IMPLEMENTATION_ENV] = declared_impl
+        else:
+            child_env.pop(DAEMON_IMPLEMENTATION_ENV, None)
         record.update({
             "engine": sys.executable,
             "cwd": str(Path(m.repo_root)),

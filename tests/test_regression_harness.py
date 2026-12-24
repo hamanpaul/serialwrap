@@ -114,11 +114,17 @@ def test_failure_payload_fills_category():
 
 
 def test_filter_for_run_keeps_destructive_for_gate():
-    """未點名時不預先剔除 destructive——由 runtime_skip 記 SKIP（gate 可見）。"""
+    """filter_for_run 維持子集篩選；N1 由 partition_for_run 在 prepare_run 排除未解鎖破壞性案例，點名時丟例外。"""
     harness.register(_mk("f9-y", family="F9", destructive=True))
     dicts = core.build_case_dicts(list(harness.REGISTRY), CFG)
     assert [c["id"] for c in core.filter_for_run(dicts, set())] == ["f9-y"]
     assert core.filter_for_run(dicts, {"nope"}) == []
+    selected, excluded = core.partition_for_run(dicts, set(), allow_destructive=False)
+    assert selected == []
+    assert [row["id"] for row in excluded] == ["f9-y"]
+    assert excluded[0]["kind"] == "destructive_locked"
+    with pytest.raises(core.DestructiveLockedError):
+        core.partition_for_run(dicts, {"f9-y"}, allow_destructive=False)
 
 
 def test_load_testbed_defaults(tmp_path):

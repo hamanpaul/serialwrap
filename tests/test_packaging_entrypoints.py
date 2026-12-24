@@ -66,8 +66,8 @@ def test_reliability_dev_only_dist_contract():
     project = data["project"]
     assert project["name"] == "serialwrap-reliability"
     assert project["version"] == "0.1.0"
-    assert project["requires-python"] == ">=3.10"
-    assert project["dependencies"] == ["testpilot-core>=0.3.4,<1.0"]
+    assert project["requires-python"] == ">=3.11"
+    assert project["dependencies"] == ["testpilot-core>=1.0,<2.0"]
     assert project["entry-points"]["testpilot.plugins"] == {
         "serialwrap_reliability": "serialwrap_reliability.plugin:Plugin"
     }
@@ -84,7 +84,7 @@ def test_reliability_dev_only_dist_contract():
     try:
         pkg = importlib.import_module("serialwrap_reliability")
         assert pkg.__version__ == "0.1.0"
-        assert pkg.PLUGIN_API_VERSION == "1.1"
+        assert pkg.PLUGIN_API_VERSION == "2.0"
         plugin_py = repo_root / "reliability" / "serialwrap_reliability" / "plugin.py"
         assert plugin_py.is_file()
     finally:
