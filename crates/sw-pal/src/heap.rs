@@ -1,6 +1,9 @@
-//! `serialwrapd` 的行程配置器（v053 裁決 M1～M5）。
+//! 為 `serialwrapd` 準備的行程配置器（v053 裁決 M1～M5）。
 //!
-//! 只有 `crates/sw-daemon/src/main.rs` 以 `#[global_allocator]` 採用；CLI 與測試執行檔維持系統配置器。
+//! **目前沒有任何發布的執行檔採用。** M6 量測觸發規格 12.12 的停損：8 路全速 RX 的 CPU 為系統配置器的 1.16 倍，
+//! 放寬級距後仍不過，所以 `serialwrapd` 維持系統配置器。只有 `tests/heap_stress.rs` 與 `tests/alloc_fork_safety.rs`
+//! 以 `#[global_allocator]` 宣告它。重新啟用要先重量（例如 D1 合併後）並取得裁決，再在 `crates/sw-daemon/src/main.rs`
+//! 加回宣告；`tests/test_rust_allocator_guards.py` 的 M1 守門也要一起改。
 //!
 //! # Linux
 //!
@@ -26,7 +29,7 @@
 //!
 //! 逐一轉給 `std::alloc::System`，行為與沒有宣告 `#[global_allocator]` 相同。
 
-/// `serialwrapd` 的 `#[global_allocator]`；沒有環境變數或執行期開關（M5）。
+/// 可當 `#[global_allocator]` 的配置器；沒有環境變數或執行期開關（M5）。
 pub struct ProcessHeap;
 
 #[cfg(target_os = "linux")]
