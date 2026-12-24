@@ -1,6 +1,7 @@
 """發布執行檔的建置設定守門（v053 裁決「執行檔瘦身」R7、R8）。
 
-R7：fat LTO、`codegen-units=1`、ICF、RELR；`sw-proto`、`sw-core` 用 `opt-level="s"`，其餘用 `"z"`。
+R7：fat LTO、`codegen-units=1`、ICF、RELR；分 crate 最佳化等級（預設 `"z"`；原訂 `sw-proto`、`sw-core` 用 `"s"`，
+實測 R5 的 CPU 列過不了，熱路徑改為 sw-proto 用 3、regex 搜尋相關 crate 用 `"s"`，見 docs/rust-link-size.md）。
 **不得改 `panic="abort"`**（op lane 靠 unwind 攔 panic），不得提高執行所需的 glibc 版本（與 0.5.2 的安裝包比較符號版本）。
 R8：同一 commit 建兩次位元組相同。
 
@@ -57,9 +58,19 @@ def test_release_profile_is_fat_lto_single_codegen_unit_unwind():
     assert release["opt-level"] == "z"
 
 
-def test_only_proto_and_core_use_opt_level_s():
+def test_per_crate_opt_levels_are_the_measured_ones():
+    """預設 "z"；熱路徑的 crate 另設。裁決 R7 原訂 sw-proto、sw-core 為 "s"，實測 R5 的 CPU 列過不了（docs/rust-link-size.md），
+    所以 sw-proto 用 3、regex 搜尋相關的 crate 用 "s"；任何改動都要連同量測一起進來，不得只為了縮小體積調低。"""
     packages = _cargo()["profile"]["release"].get("package", {})
-    assert {name: cfg["opt-level"] for name, cfg in packages.items()} == {"sw-proto": "s", "sw-core": "s"}
+    assert {name: cfg["opt-level"] for name, cfg in packages.items()} == {
+        "sw-proto": 3,
+        "sw-core": "s",
+        "regex-automata": "s",
+        "regex-syntax": "s",
+        "aho-corasick": "s",
+        "memchr": "s",
+        "fancy-regex": "s",
+    }
 
 
 def test_no_panic_abort_anywhere():
