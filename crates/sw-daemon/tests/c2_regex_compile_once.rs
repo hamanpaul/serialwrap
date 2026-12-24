@@ -300,13 +300,18 @@ fn c2_file_transfer_reuses_profile_prompt() {
             format!("{output}\r\n{PROMPT}").into_bytes()
         }),
     );
+    // 明確指定暫存的 `local_path`：省略時會寫到目前目錄（工作樹）。
+    let dir = tempfile::tempdir().expect("暫存目錄");
+    let local = dir.path().join("c2.bin");
+    let params = format!(
+        r#"{{"selector":"COM0","remote_path":"/tmp/c2.bin","local_path":{},"source":"agent:c2"}}"#,
+        dumps(&PyValue::from(local.to_string_lossy().into_owned()), &RPC_WIRE)
+    );
     let pull = || {
-        let reply = r.call(
-            "file.pull",
-            r#"{"selector":"COM0","remote_path":"/tmp/c2.bin","source":"agent:c2"}"#,
-        );
+        let reply = r.call("file.pull", &params);
         assert_eq!(reply.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&reply));
         assert_eq!(reply.get("bytes"), Some(&PyValue::from(11)), "{}", j(&reply));
+        assert_eq!(std::fs::read(&local).expect("讀取拉回的檔案"), BODY);
     };
     // 第一次傳輸初始化檔案傳輸的固定樣式（行程內一次）。
     pull();
