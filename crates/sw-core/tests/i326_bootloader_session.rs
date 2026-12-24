@@ -6,7 +6,7 @@
 //! 同一出口（不再每秒送空行）。
 //!
 //! 一律使用 `ActorRig::new_with_controlled_clock`，FakeClock 只由測試推進；只等明確事件（state、last_error、WAL TX、
-//! quiet 欄位），實時上限只當安全網。
+//! quiet 欄位），實時上限只當安全網。唯一例外是自動重探結果晚到的競態：以 CoreHarness 逐一投遞事件固定先後。
 #![cfg(feature = "test-fakes")]
 
 mod support;

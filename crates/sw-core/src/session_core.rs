@@ -8515,6 +8515,7 @@ impl SessionCore {
             return Vec::new();
         }
         let mut effects = Vec::new();
+        let mut stuck = false;
         if let Some((exc, _)) = login_exception(&result) {
             // `_spawn_reprobe_probe` 的 except：ATTACHED＋REPROBE_FAILED:<型別>、記一次 attempt（不經 finish）。
             self.reprobe.inflight = false;
@@ -8569,14 +8570,18 @@ impl SessionCore {
                 self.pending_auto_login = false;
                 self.last_probe_at = Some(self.wall_iso());
                 let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
+                stuck = error == crate::login_fsm::BOOTLOADER_STUCK;
                 self.set_last_error(Some(error), detail);
                 self.set_state(SessionState::Attached, now);
             }
         }
-        // issue 326（BC-37 U5）：自動重探的 BOOTLOADER_STUCK 由既有的 `_finish_probe_reprobe`（`finish_probe` 的
-        // bootloader 證據分支）收斂，欄位與 `converge_bootloader_stuck` 相同（detail、重探耗盡、quiet 以失敗結束）。
+        // issue 326（BC-37 U5）：自動重探的 BOOTLOADER_STUCK 通常由既有的 `_finish_probe_reprobe`（`finish_probe` 的
+        // bootloader 證據分支）收斂；結果送回前尾行已變時該分支不成立，照計次之後仍走同一出口。
         let became_ready = self.state == SessionState::Ready;
         effects.extend(self.finish_auto_reprobe(became_ready, now));
+        if stuck {
+            self.converge_bootloader_stuck(now);
+        }
         effects
     }
 
