@@ -171,4 +171,27 @@ impl SessionLastError {
             }
         }
     }
+
+    /// 契約的 `terminal`：只由人工操作清除、不會自動重試的終局錯誤。
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            SessionLastError::BootloaderStuck
+                | SessionLastError::ConsoleUnlockBootloader
+                | SessionLastError::ConsoleUnlockIdleTimeout
+                | SessionLastError::CredentialsUnresolved
+                | SessionLastError::LoginRequired
+                | SessionLastError::LoginUserRequired
+                | SessionLastError::PassEnvMissing
+                | SessionLastError::PassEnvRequired
+                | SessionLastError::PostLoginCmdTimeout
+                | SessionLastError::ReadyNonceTimeout
+                | SessionLastError::Rebooting
+                | SessionLastError::RecoveryError
+                | SessionLastError::RecoveryTimeout
+                | SessionLastError::Released
+                | SessionLastError::UserEnvMissing
+                | SessionLastError::ReprobeFailed(_)
+        )
+    }
 }
