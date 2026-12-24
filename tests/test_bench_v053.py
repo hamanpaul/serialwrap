@@ -1250,13 +1250,18 @@ def test_rejudge_replaces_unusable_raw_limits_with_plan_limits(limits, gate):
 @pytest.mark.parametrize("what", ["load", "procs"])
 @pytest.mark.parametrize("bad", [math.nan, math.inf, -1.0])
 def test_non_finite_load_or_process_records_are_missing_evidence_not_a_pass(what, bad):
-    kw = {"load": 1.0, "procs": 600.0}
-    cand = [judge.RoundSample(2.0, (1.0,), 600.0) for _ in range(3)]
-    cand[1] = judge.RoundSample(2.0, (bad,) if what == "load" else (1.0,), bad if what == "procs" else 600.0)
-    base = samples([600.0] * 3, **kw)
-    r = judge.judge_metric(SPECS[WAL_ID], base, cand, profile=judge.PROFILE_FULL)
-    assert r.verdict in (judge.VERDICT_INSUFFICIENT, judge.VERDICT_INVALID) and r.ratio is None
-    assert r.verdict != judge.VERDICT_ACHIEVED
+    def run(load, procs):
+        cand = [judge.RoundSample(2.0, (1.0,), 600.0) for _ in range(4)]
+        cand[1] = judge.RoundSample(2.0, (load,), procs)
+        base = samples([600.0] * 4, load=1.0, procs=600.0)
+        # 其他條件（profile、參數快照、輪數）都齊全：不通過的唯一原因只能是這一輪的紀錄無效。
+        return judge.judge_metric(SPECS[WAL_ID], base, cand, profile=judge.PROFILE_FULL, params=params_for(judge.PROFILE_FULL))
+
+    control = run(1.0, 600.0)
+    assert control.verdict == judge.VERDICT_ACHIEVED and control.ratio is not None, control.reasons
+    r = run(bad if what == "load" else 1.0, bad if what == "procs" else 600.0)
+    assert r.verdict == judge.VERDICT_INSUFFICIENT and r.ratio is None, r
+    assert any(("load" if what == "load" else "行程") in reason for reason in r.reasons), r.reasons
 
 
 # ---- V053-548420e-4：沒有量測設定檔（profile）的資料不作產品判定
