@@ -212,8 +212,8 @@ fn wp510r_i25_rpc_late_delivery_registration_cannot_revert_current_path() {
         let query_sid = hold_sid.clone();
         let query = std::thread::spawn(move || { let _ = query_mgr.session_queue_lens(&query_sid); });
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &entered);
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &entered)
+            .unwrap();
         let control = manager.actor_control_for_test(&hold_sid).unwrap();
         let mut filled = 0;
         while control.try_send(sw_core::mailbox::ControlEvent::ConsoleCountChanged { count: 0 }).is_ok() { filled += 1; }
@@ -225,8 +225,8 @@ fn wp510r_i25_rpc_late_delivery_registration_cannot_revert_current_path() {
     r.mgr.set_bind_delivery_pre_register_hook_for_test(Box::new(move || {
         entered_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &resume_rx);
-        resume_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_rx)
+            .unwrap();
     }));
     let bound_r = r.clone();
     let bound = std::thread::spawn(move || bound_r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_A}"}}"#)));
@@ -5232,9 +5232,7 @@ fn issue281_parallel_alias_set_after_first_commit_has_one_conflict() {
         .set_alias_post_commit_hook_for_test(Box::new(move || {
             first_committed_tx.send(()).expect("第一個 claim 已提交");
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &resume_first_rx);
-            resume_first_rx
-                .recv_timeout(Duration::from_secs(5))
+            sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_first_rx)
                 .expect("放行第一個 alias.set");
         }));
     let rig = Arc::new(rig);
@@ -5258,9 +5256,7 @@ fn issue281_parallel_alias_set_after_first_commit_has_one_conflict() {
                 .send(())
                 .expect("第二個 alias.set 已在鎖內判定 owner 衝突");
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &resume_second_rx);
-            resume_second_rx
-                .recv_timeout(Duration::from_secs(5))
+            sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_second_rx)
                 .expect("放行第二個 alias.set");
         }));
     let second_rig = rig.clone();
@@ -8338,6 +8334,9 @@ fn wp58_rpc_device_attach_during_clear_drain_returns_session_recovering() {
     wp58_assert_device_attach_recovering(&r, &attach);
     assert_eq!(String::from_utf8_lossy(&dev.tx_since(tx_mark)), "echo wp58-drain\n", "在途 attach 零額外 TX");
 
+    // T3：被 clear 清掉的命令寫完之後仍留在舊連線的完成等待裡；採用重驗看到作用中的 RX 已換成新連線，會一直重試到
+    // 命令自己的期限才停（既有產品行為），不會停到等待點。它與後面的重掛接無關，宣告不計入。
+    let _old_op = r.clock.settle_tracker().exclude("op ");
     dev.release_block();
     let clear_response = clear.join().expect("clear RPC thread");
     assert_eq!(clear_response.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&clear_response));
@@ -10178,8 +10177,7 @@ fn wp510_review9_bind_paused_before_device_online(
     r.mgr.set_bind_pre_device_online_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let bind_rig = Arc::clone(r);
     let bind = std::thread::spawn(move || {
@@ -10384,8 +10382,7 @@ fn wp510_review9_rpc_release_before_bridge_takes_dynamic_handoff_closes_without_
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10579,8 +10576,7 @@ fn wp510_review10_rpc_release_after_revoked_bridge_open_reported_completes() {
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10630,8 +10626,7 @@ fn wp510_review11_rpc_release_timeout_keeps_revoke_until_bridge_open_reports() {
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10713,8 +10708,7 @@ fn wp510_review11_rpc_release_timeout_late_close_before_bridge_open_keeps_revoke
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -10798,8 +10792,7 @@ fn wp510_review12_retired_bridge_closing_after_bind_stall(
     r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -11412,8 +11405,7 @@ fn wp510_review5_rpc_shutdown_before_bridge_takes_preopened_fail_close_reports_s
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
 
     let attached = r.call(
@@ -11477,8 +11469,7 @@ fn wp510_review6_rpc_finish_attach_op_race_keeps_unconfirmed_close_blocking() {
         Box::new(move || {
             let _ = finish_entered_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &finish_go_rx);
-            let _ = finish_go_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &finish_go_rx);
         }),
     );
     let (bridge_entered_tx, bridge_entered_rx) = crossbeam_channel::bounded(1);
@@ -11486,8 +11477,7 @@ fn wp510_review6_rpc_finish_attach_op_race_keeps_unconfirmed_close_blocking() {
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = bridge_entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &bridge_go_rx);
-        let _ = bridge_go_rx.recv_timeout(Duration::from_secs(10));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &bridge_go_rx);
     }));
     dev.fail_configure(PalError::io(5, "[Errno 5] Input/output error"));
     dev.fail_close(PalError::io(5, "[Errno 5] Input/output error"));
@@ -12509,8 +12499,7 @@ fn wp510r_r3_pre_take_rig() -> (Arc<ServiceRig>, FakeDevice, crossbeam_channel::
     r.mgr.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -12808,8 +12797,7 @@ fn wp510r_r3_p8_14fe592_commit_cancel_closing() -> (Arc<ServiceRig>, FakeDevice,
     r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
         let _ = entered_tx.send(());
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        let _ = go_rx.recv_timeout(Duration::from_secs(20));
+        let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx);
     }));
     let attached = r.call(
         "device.attach",
@@ -13073,8 +13061,7 @@ fn wp510r_r5_rpc_p8_19df186_1_release_after_retirement_returns_not_found() {
         Box::new(move || {
             let _ = entered_tx.send(());
             // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-            sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &resume_rx);
-            let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+            let _ = sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume_rx);
         }),
     );
     let attach_rig = Arc::clone(&r);
@@ -13638,8 +13625,8 @@ fn wp510r_i23_rpc_offline_invalid_retire_terminal_full_poll_completes_attach() {
     r.mgr.set_placeholder_retire_pre_commit_hook_for_test(WP510_PLACEHOLDER_SID, Box::new(move || {
         retire_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &retire_resume);
-        retire_resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &retire_resume)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let (attach_tx, attach_rx) = crossbeam_channel::bounded(1);
@@ -13742,8 +13729,8 @@ fn wp510r_i24_watcher_closing(late: bool, failed: bool) {
     r.mgr.set_placeholder_retire_pre_commit_hook_for_test(WP510_PLACEHOLDER_SID, Box::new(move || {
         retire_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &retire_resume);
-        retire_resume.recv_timeout(Duration::from_secs(15)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &retire_resume)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let (attach_tx, attach_rx) = crossbeam_channel::bounded(1);
@@ -13855,8 +13842,8 @@ fn wp510r_i24_rpc_observer_attach_during_hotplug(duplicate: bool, release: bool)
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &resume);
-        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume)
+            .unwrap();
     }));
     r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: REAL_A.into() })]);
     opened.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -13940,8 +13927,8 @@ fn wp510r_i24_rpc_plain_bridged_release_waits_receipt() {
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &resume);
-        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -13996,8 +13983,8 @@ fn wp510r_i21_rpc_bind_bridged(timeout: bool) {
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        go_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -14092,8 +14079,8 @@ fn wp510r_i21_rpc_bind_release_bridged(late: bool) {
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         entered_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &go_rx);
-        go_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &go_rx)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -14221,8 +14208,8 @@ fn wp510r_i22_rpc_shutdown_during_token_epoch_replacement(timeout: bool) {
     r.mgr.set_open_job_post_commit_hook_for_test(&sid, Box::new(move || {
         opened_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &open_go_rx);
-        open_go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &open_go_rx)
+            .unwrap();
     }));
     let attach_rig = Arc::clone(&r);
     let attach = std::thread::spawn(move || attach_rig.call("device.attach", r#"{"selector":"COM0"}"#));
@@ -14252,16 +14239,16 @@ fn wp510r_i22_rpc_shutdown_during_token_epoch_replacement(timeout: bool) {
     r.mgr.set_shutdown_pre_retired_check_hook_for_test(&sid, Box::new(move || {
         snapshot_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &check_go_rx);
-        check_go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &check_go_rx)
+            .unwrap();
     }));
     let (window_tx, window_rx) = crossbeam_channel::bounded(1);
     let (replace_go_tx, replace_go_rx) = crossbeam_channel::bounded(1);
     r.mgr.set_retired_drain_replace_hook_for_test(&sid, Box::new(move || {
         window_tx.send(()).unwrap();
         // 測試決定性（二）T3：刻意扣住產品執行緒，宣告為 stall（放行之前不計入靜止）。
-        sw_pal::fakes::settle::stall_until_ready("dispatch 測試鉤子停住", &replace_go_rx);
-        replace_go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &replace_go_rx)
+            .unwrap();
     }));
     let shutdown_rig = Arc::clone(&r);
     let deadline = Instant::now() + Duration::from_secs(2);
