@@ -1304,6 +1304,9 @@ fn selftest_probe_drain_race_golden() {
     let h = ActorRig::new(SHELL_PROFILE).ready();
     let (mut committed, mut refused) = (0usize, 0usize);
     for i in 0..iterations {
+        // 每輪是獨立的競態試驗：先把假時鐘推過 RX 速率窗口（10 s），前幾輪 reattach 與 probe 回應的 RX 不得
+        // 累積成 RX_FLOOD。假時鐘只在等待 self-test 回覆時推進，回覆越快、窗口內累積的輪數越多。
+        h.clock.advance(Duration::from_secs(11));
         let _ = h.dev.take_tx();
         let submits = h.dev.os_submits();
         let probe_rx = h.request_async(self_test());
