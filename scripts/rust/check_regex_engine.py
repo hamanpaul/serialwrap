@@ -31,14 +31,17 @@ ROLE_BY_NAME = {
 # 角色 → 內嵌標記的值。
 EXPECTED = {"daemon": "lazy-dfa+perf+pikevm", "cli": "pikevm"}
 # 引擎 → regex-automata 原始碼路徑（panic 位置字串，以 crate 目錄名開頭，不含 CARGO_HOME 前綴）。
+# 路徑分隔符 `[/\\]`：Linux（含交叉編譯）嵌入 `/`，原生 Windows 的 rustc 嵌入 `\`；只認 `/` 會讓合法的原生 daemon 被誤擋、
+# 帶了禁止引擎的原生 CLI 反而放行（V053-14473df-1）。
+SEP = rb"[/\\]"
 ENGINE_SOURCES = {
-    "lazy-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/hybrid/"),
-    "full-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/dfa/"),
-    "backtrack": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*/src/nfa/thompson/backtrack\.rs"),
+    "lazy-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*" + SEP + rb"src" + SEP + rb"hybrid" + SEP),
+    "full-dfa": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*" + SEP + rb"src" + SEP + rb"dfa" + SEP),
+    "backtrack": re.compile(rb"regex-automata-[0-9][0-9A-Za-z.+-]*" + SEP + rb"src" + SEP + rb"nfa" + SEP + rb"thompson" + SEP + rb"backtrack\.rs"),
     # perf-literal：regex-automata 以 aho-corasick（多字面）與 memchr（單字面）做前置過濾。證據只看 aho-corasick：
     # Rust 標準函式庫自帶一份 memchr（backtrace 的 object 相依，路徑形如 .../memchr-2.7.6/src/lib.rs），
     # 帶除錯資訊的 cargo 原檔裡每支執行檔都有，不能當作 perf 的證據；aho-corasick 在本專案只由 regex-automata 的 perf 帶進來。
-    "literal-prefilter": re.compile(rb"aho-corasick-[0-9][0-9A-Za-z.+-]*/src/"),
+    "literal-prefilter": re.compile(rb"aho-corasick-[0-9][0-9A-Za-z.+-]*" + SEP + rb"src" + SEP),
 }
 REQUIRED = {"daemon": frozenset({"lazy-dfa", "literal-prefilter"}), "cli": frozenset()}
 FORBIDDEN = {
