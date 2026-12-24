@@ -116,5 +116,6 @@
   "feature/v053-exact-names": "8831a2d",
   "feature/v053-testpilot": "5b177e9",
   "fix/v053-test-settle": "f70c7bc",
-  "feature/v053-bc43-44": "f6db124"
+  "feature/v053-bc43-44": "f6db124",
+  "feature/v053-allocator": "960c082"
 }
