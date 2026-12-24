@@ -105,6 +105,7 @@ class SessionEntry:
     reachable: bool
     meaning: str
     namespace: str  # error_code_namespace：allowed_shared 或 forbidden
+    terminal: bool  # 契約推導：只由人工操作清除、不會自動重試
 
 
 def _camel_to_upper_snake(name: str) -> str:
@@ -260,6 +261,9 @@ def _parse_session_last_errors(doc: Any) -> tuple[int, list[SessionEntry]]:
         namespace = item.get("error_code_namespace")
         if namespace not in NAMESPACE_VALUES:
             raise GenError(f"{where}.error_code_namespace 不合法：{namespace!r}")
+        terminal = item.get("terminal", False)
+        if not isinstance(terminal, bool):
+            raise GenError(f"{where}.terminal 必須為 bool")
         entries.append(
             SessionEntry(
                 value=name,
@@ -268,6 +272,7 @@ def _parse_session_last_errors(doc: Any) -> tuple[int, list[SessionEntry]]:
                 reachable=reachable,
                 meaning=meaning,
                 namespace=namespace,
+                terminal=terminal,
             )
         )
     return int(root["revision"]), entries
@@ -440,6 +445,22 @@ def render_session_last_errors(revision: int, entries: list[SessionEntry]) -> st
     out.append("                }")
     out.append("            }")
     out.append("        }")
+    out.append("    }")
+    out.append("")
+
+    out.append("    /// 契約的 `terminal`：只由人工操作清除、不會自動重試的終局錯誤。")
+    out.append("    pub fn is_terminal(&self) -> bool {")
+    terminal = [
+        f"SessionLastError::{e.variant}" + ("(_)" if e.dynamic else "") for e in named + dynamic if e.terminal
+    ]
+    if terminal:
+        out.append("        matches!(")
+        out.append("            self,")
+        out.append(f"            {terminal[0]}")
+        out += [f"                | {pattern}" for pattern in terminal[1:]]
+        out.append("        )")
+    else:
+        out.append("        false")
     out.append("    }")
     out.append("}")
     return "\n".join(out) + "\n"

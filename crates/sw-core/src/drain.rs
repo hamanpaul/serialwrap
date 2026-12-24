@@ -38,6 +38,8 @@ pub struct StopOp {
     pub aborted_op: Option<(OpId, String)>,
     /// drain 中到達的 Removed／Rebound／IoError。
     pub post_kind: Option<StopKind>,
+    /// 開埠在途時建立、開埠成功後才轉成的停止（bridge 從未接手）：期間插回的裝置在收斂後接回（BC-40 的 O3）。
+    pub from_open: bool,
 }
 
 /// IoWorker 收尾回條（BC-03 映射的唯一來源；只含未結算 op）。
