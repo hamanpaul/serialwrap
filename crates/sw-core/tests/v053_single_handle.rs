@@ -674,7 +674,10 @@ fn v053_single_handle_open_in_flight_matrix() {
                             w.assert_retargeted(&label, outcome, MOVED);
                         }
                         Event::MissingOnly => {
-                            let expected = if prior == "None" {
+                            // 落盤成功即 attach 生效、清除原本的錯誤（同正常路徑），之後沒有原本的錯誤可保留。
+                            let accepted =
+                                source == Source::AttachCommit && outcome == Outcome::Opened;
+                            let expected = if prior == "None" || accepted {
                                 "DEVICE_NOT_FOUND".to_string()
                             } else {
                                 prior.clone()
@@ -1028,7 +1031,8 @@ fn v053_single_handle_released_attach_in_flight() {
 }
 
 /// O4：`DETACHED`（沒有開埠在途）收到拔除寫 `DEVICE_REMOVED`；契約標為終局的錯誤不覆寫。逐一走過契約中允許出現在
-/// `DETACHED` 的每一個值，判準直接取自 `contracts/session_last_errors.yaml` 的 `terminal`，不另列清單。
+/// `DETACHED` 的每一個值，判準直接取自 `contracts/session_last_errors.yaml` 的 `terminal`，不另列清單。同一組值另走
+/// `DETACHED` 上開埠在途時的拔除（O2 與 O4 重疊）。
 #[test]
 fn v053_detached_removal_records_device_removed_unless_terminal() {
     let contract = common::repo_path("contracts/session_last_errors.yaml");
@@ -1077,6 +1081,33 @@ fn v053_detached_removal_records_device_removed_unless_terminal() {
             let expected = if terminal { &error } else { "DEVICE_REMOVED" };
             assert_eq!(text(&h.public()["last_error"]), expected);
         });
+        // 開埠在途時拔除（O2 與 O4 重疊之處）：只有拔除當下仍是 DETACHED 的來源才可能帶著終局錯誤（進入 ATTACHING／
+        // RECOVERING 的路徑都先清除 last_error）。這次 attach 沒有生效者照 O4 保留；`device.attach` 已開埠、落盤成功者
+        // attach 已生效（正常路徑同時清除 last_error，Python `attach_device` 也在 `:3599` 清除後才落盤），沒有原本的錯誤
+        // 可保留，照 O2 寫 `DEVICE_REMOVED`。
+        for source in [Source::AttachRpc, Source::AttachCommit, Source::External] {
+            for outcome in [Outcome::Opened, Outcome::Cancelled] {
+                table.cell(
+                    format!("{error}（terminal={terminal}）× {source:?} 在途 × {outcome:?}"),
+                    || {
+                        let mut w = World::new(source);
+                        assert_eq!(w.state(), "DETACHED", "前置：開埠在途時仍為 DETACHED");
+                        w.h.core.set_last_error_for_test(Some(&error), None);
+                        w.unplug();
+                        w.settle(outcome);
+                        w.assert_single("在途拔除");
+                        let accepted =
+                            source == Source::AttachCommit && outcome == Outcome::Opened;
+                        let expected = if terminal && !accepted {
+                            error.as_str()
+                        } else {
+                            "DEVICE_REMOVED"
+                        };
+                        w.assert_settled_detached("在途拔除", expected);
+                    },
+                );
+            }
+        }
     }
     assert!(seen[0] > 0 && seen[1] > 0, "兩類都要涵蓋：{seen:?}");
     table.cell("開埠失敗 ATTACH_FAILED".into(), || {
