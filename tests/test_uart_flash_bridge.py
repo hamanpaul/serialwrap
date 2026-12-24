@@ -8,6 +8,7 @@ import time
 from sw_core.uart_io import UARTBridge
 from sw_core.config import UartProfile
 import pytest
+from wait_limits import join_or_fail
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -106,6 +107,6 @@ def test_set_flash_mode_serializes_with_in_flight_write(monkeypatch):
     assert done == []              # set_flash_mode 被 _write_lock 擋住，旗標尚未翻轉
     assert b._flash_mode is False
     b._write_lock.release()
-    t.join(2.0)
+    join_or_fail(t)
     assert done == [True]
     assert b._flash_mode is True

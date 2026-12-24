@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import sw_core.constants as const
 import sw_core.session_manager as sm_mod
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail, wait_until
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
@@ -132,7 +133,7 @@ def test_release_transitions_recovering_then_released(tmp_path):
     gate.set()
     # release_device 的 drain deadline 本身就是 3 秒；join 另留 2 秒供排程及 state persistence 收尾。
     rt.join(const.DRAIN_TIMEOUT_MS / 1000 + 2.0)
-    t.join(1.0)
+    t.join(EVENT_WAIT_S)
     assert not rt.is_alive(), "release_device 未在 drain 上限與收尾裕度內返回"
     assert not t.is_alive(), "UART writer 在 release_device 返回後仍存活"
     assert out.get("ok") is True, f"release_device thread 未回傳成功結果：{out!r}"
@@ -159,10 +160,7 @@ def test_release_drain_timeout_shape(tmp_path, short_drain):
     recovery = mgr.recover_session("COM0")
     assert recovery["ok"] is False and recovery["error_code"] == "SESSION_RECOVERING"
     gate.set()
-    for _ in range(100):
-        if mgr.get_session("COM0").state == "RELEASED":
-            break
-        time.sleep(0.02)
+    wait_until(lambda: mgr.get_session("COM0").state == "RELEASED")
     assert mgr.get_session("COM0").state == "RELEASED"
     assert mgr.get_session("COM0").to_public_dict()["drain_stalled"] is False
     assert mgr.get_session("COM0").to_public_dict()["drain_timeout_epoch"] == 4
@@ -215,8 +213,8 @@ def test_bridge_down_goes_recovering_then_attaching(tmp_path):
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
     gate.set()
-    th.join(2.0)
-    t.join(1.0)
+    join_or_fail(th)
+    join_or_fail(t)
     assert mgr.get_session("COM0").state == "ATTACHING"
     assert len(spawned) == 1
 
@@ -233,8 +231,8 @@ def test_device_removed_goes_recovering_then_detached(tmp_path):
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
     gate.set()
-    th.join(2.0)
-    t.join(1.0)
+    join_or_fail(th)
+    join_or_fail(t)
     assert mgr.get_session("COM0").state == "DETACHED"
     assert mgr.get_session("COM0").last_error == "DEVICE_REMOVED"
 
@@ -251,8 +249,8 @@ def test_clear_and_bind_use_recovering_during_drain(tmp_path):
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
     gate.set()
-    th.join(2.0)
-    t.join(1.0)
+    join_or_fail(th)
+    join_or_fail(t)
 
     gate2 = threading.Event()
     port2 = FakePort(block=gate2)
@@ -265,8 +263,8 @@ def test_clear_and_bind_use_recovering_during_drain(tmp_path):
     time.sleep(0.05)
     assert mgr.get_session("COM0").state == "RECOVERING"
     gate2.set()
-    th2.join(2.0)
-    t2.join(1.0)
+    join_or_fail(th2)
+    join_or_fail(t2)
 
 
 def test_duplicate_release_starts_single_drain(tmp_path):
@@ -282,8 +280,8 @@ def test_duplicate_release_starts_single_drain(tmp_path):
     t2.start()
     time.sleep(0.05)
     gate.set()
-    t1.join(2.0)
-    t2.join(2.0)
+    join_or_fail(t1)
+    join_or_fail(t2)
     assert len(calls) == 1
 
 
@@ -302,8 +300,8 @@ def test_no_reopen_before_receipt(tmp_path):
     mgr._attach_by_id(BY_ID)
     assert s.bridge is old_bridge or s.bridge is None
     gate.set()
-    rt.join(2.0)
-    t.join(1.0)
+    join_or_fail(rt)
+    join_or_fail(t)
 
 
 def test_direct_bridge_stop_timeout_blocks_reopen(tmp_path, short_drain):
@@ -355,7 +353,7 @@ def test_release_drain_deadline_includes_lock_wait(tmp_path, short_drain):
             time.sleep(0.3)
 
     threading.Thread(target=hold_lock).start()
-    assert lock_held.wait(1.0)
+    assert lock_held.wait(EVENT_WAIT_S)
     t0 = time.monotonic()
     r = mgr.release_device("COM0")
     elapsed = time.monotonic() - t0
@@ -366,10 +364,7 @@ def test_release_drain_deadline_includes_lock_wait(tmp_path, short_drain):
     assert port.close_calls == 0
     assert mgr.attach_device("COM0")["error_code"] == "SESSION_RECOVERING"
     gate.set()
-    for _ in range(100):
-        if mgr.get_session("COM0").state == "RELEASED":
-            break
-        time.sleep(0.02)
+    wait_until(lambda: mgr.get_session("COM0").state == "RELEASED")
     assert mgr.get_session("COM0").state == "RELEASED"
     assert port.close_calls == 1
 
@@ -387,6 +382,7 @@ def test_release_waits_for_inflight_attach_handle_receipt(tmp_path, monkeypatch)
     probe_started = threading.Event()
     probe_continue = threading.Event()
     drain_started = threading.Event()
+    finish_entered = threading.Event()
     close_receipt = threading.Event()
 
     class AttachingBridge:
@@ -418,7 +414,8 @@ def test_release_waits_for_inflight_attach_handle_receipt(tmp_path, monkeypatch)
 
         def finish_drain(self, _timeout_s: float, **_kwargs: Any) -> Any | None:
             self.finish_calls += 1
-            if not close_receipt.wait(2.0):
+            finish_entered.set()
+            if not close_receipt.wait(GATE_HOLD_S):
                 return None
             return DrainReceipt(
                 epoch=session.bridge_generation,
@@ -436,16 +433,16 @@ def test_release_waits_for_inflight_attach_handle_receipt(tmp_path, monkeypatch)
 
     def blocked_probe(_bridge: AttachingBridge, _profile: Any) -> tuple[bool, str]:
         probe_started.set()
-        assert probe_continue.wait(2.0)
+        assert probe_continue.wait(GATE_HOLD_S)
         with pytest.raises(RuntimeError, match="drain 已凍結 TX"):
             _bridge.send_command("echo late probe")
         return False, "PROMPT_TIMEOUT"
 
     monkeypatch.setattr(sm_mod, "probe_ready", blocked_probe)
     monkeypatch.setattr(mgr, "_refine_probe_failure", lambda *_args: ("PROMPT_TIMEOUT", None))
-    attach = threading.Thread(target=mgr._attach_by_id, args=(BY_ID,))
+    attach = threading.Thread(target=mgr._attach_by_id, args=(BY_ID,), daemon=True)
     attach.start()
-    assert probe_started.wait(1.0)
+    assert probe_started.wait(EVENT_WAIT_S)
 
     release_result: dict[str, Any] = {}
     release_done = threading.Event()
@@ -454,18 +451,20 @@ def test_release_waits_for_inflight_attach_handle_receipt(tmp_path, monkeypatch)
         release_result.update(mgr.release_device("COM0"))
         release_done.set()
 
-    release_thread = threading.Thread(target=release)
+    release_thread = threading.Thread(target=release, daemon=True)
     release_thread.start()
-    assert drain_started.wait(1.0)
+    assert drain_started.wait(EVENT_WAIT_S)
+    assert finish_entered.wait(EVENT_WAIT_S), "release 未走到等待關閉回條"
+    # 判準：此處要求「仍在阻塞」，沒有完成事件可等；已先等到明確的進入阻塞點事件，短觀察窗只用來確認
     assert not release_done.wait(0.05)
     close_receipt.set()
-    assert release_done.wait(1.0)
+    assert release_done.wait(EVENT_WAIT_S)
     assert release_result["ok"] is True
     assert mgr.get_session("COM0").state == "RELEASED"
 
     probe_continue.set()
-    release_thread.join(1.0)
-    attach.join(1.0)
+    join_or_fail(release_thread)
+    attach.join(EVENT_WAIT_S)
     assert not attach.is_alive()
     assert bridge.begin_calls == 1 and bridge.finish_calls == 1
     assert bridge.writes == []
@@ -497,8 +496,8 @@ def test_drain_abort_mapping_survives_settle_race(tmp_path):
     t2 = threading.Thread(target=lambda: (barrier.wait(), out.update(mgr._map_aborted_result("c_fg", {"ok": False}, bridge=b, aborted_by_drain=True))))
     t1.start()
     t2.start()
-    t1.join(2.0)
-    t2.join(2.0)
+    join_or_fail(t1)
+    join_or_fail(t2)
     assert out.get("error_code") == "COMMAND_ABORTED_IN_FLIGHT"
     metas = [r for r in wal_records(mgr._wal) if r.get("dir") == "META"]
     assert metas[-1]["meta"]["confirmed_tx_bytes"] == 2
@@ -568,7 +567,7 @@ def test_reject_paths_have_zero_side_effects(tmp_path, short_drain):
     assert len([r for r in wal_records(mgr._wal) if r.get("dir") == "TX"]) == tx_before
     assert os.path.getmtime(mgr._state_path) == state_mtime
     gate.set()
-    writer.join(1.0)
+    join_or_fail(writer)
 
 
 def test_shutdown_drains_then_closes_wal(tmp_path):
@@ -697,7 +696,7 @@ def test_shutdown_waits_inflight_attach_before_wal_close(tmp_path, monkeypatch):
     class BlockingPort(FakePort):
         def open(self):
             port_open_started.set()
-            if not allow_port_open.wait(3.0):
+            if not allow_port_open.wait(GATE_HOLD_S):
                 raise TimeoutError("測試未釋放隔離 serial port open")
             super().open()
 
@@ -729,7 +728,16 @@ def test_shutdown_waits_inflight_attach_before_wal_close(tmp_path, monkeypatch):
     service._wal.close = tracked_wal_close
     service._running = True
     manager._spawn_attach(by_id)
-    assert port_open_started.wait(2.0), "production _attach_by_id 未進入隔離 port.open"
+    assert port_open_started.wait(EVENT_WAIT_S), "production _attach_by_id 未進入隔離 port.open"
+    attach_worker = manager._attach_threads[by_id]
+    shutdown_waiting = threading.Event()
+    real_join = attach_worker.join
+
+    def observed_join(timeout: float | None = None) -> None:
+        shutdown_waiting.set()
+        real_join(timeout)
+
+    attach_worker.join = observed_join
 
     def stop_service() -> None:
         try:
@@ -742,6 +750,8 @@ def test_shutdown_waits_inflight_attach_before_wal_close(tmp_path, monkeypatch):
     stopper = threading.Thread(target=stop_service)
     stopper.start()
     try:
+        assert shutdown_waiting.wait(EVENT_WAIT_S), "shutdown 未走到等待 attach worker"
+        # 判準：此處要求「仍在阻塞」，沒有完成事件可等；已先等到明確的進入阻塞點事件，短觀察窗只用來確認
         assert not stop_finished.wait(0.05), "shutdown 未等待被 gate 阻塞的獨占開埠"
     finally:
         allow_port_open.set()
@@ -793,8 +803,8 @@ def test_release_persist_failure_keeps_blocking(tmp_path, monkeypatch):
     assert mgr.get_session("COM0").state == "RECOVERING"
     assert "err" not in out
     gate.set()
-    rt.join(2.0)
-    t.join(1.0)
+    join_or_fail(rt)
+    join_or_fail(t)
     assert out.get("err") == "disk error"
     assert mgr.get_session("COM0").state == "RELEASED"
     assert BY_ID in mgr._released_by_ids
@@ -844,14 +854,24 @@ def test_duplicate_release_waits_for_persist_completion(tmp_path, monkeypatch):
         calls += 1
         if calls == 1:
             save_started.set()
-            assert allow_save.wait(2.0)
+            assert allow_save.wait(GATE_HOLD_S)
         original_save()
 
     monkeypatch.setattr(mgr, "_save_state", blocked_save)
     results: dict[str, Any] = {}
-    first = threading.Thread(target=lambda: results.update(first=mgr.release_device("COM0")))
+    first = threading.Thread(target=lambda: results.update(first=mgr.release_device("COM0")), daemon=True)
     first.start()
-    assert save_started.wait(1.0)
+    assert save_started.wait(EVENT_WAIT_S)
+
+    persist_event = mgr._release_persist_events[_session.session_id]
+    second_waiting = threading.Event()
+    real_wait = persist_event.wait
+
+    def observed_wait(timeout: float | None = None) -> bool:
+        second_waiting.set()
+        return real_wait(timeout)
+
+    persist_event.wait = observed_wait
 
     second_done = threading.Event()
 
@@ -859,12 +879,14 @@ def test_duplicate_release_waits_for_persist_completion(tmp_path, monkeypatch):
         results["second"] = mgr.release_device("COM0")
         second_done.set()
 
-    second = threading.Thread(target=duplicate_release)
+    second = threading.Thread(target=duplicate_release, daemon=True)
     second.start()
+    assert second_waiting.wait(EVENT_WAIT_S), "第二個 release 未走到等待首個持久化"
+    # 判準：此處要求「仍在阻塞」，沒有完成事件可等；已先等到明確的進入阻塞點事件，短觀察窗只用來確認
     assert not second_done.wait(0.05)
     allow_save.set()
-    first.join(1.0)
-    second.join(1.0)
+    first.join(EVENT_WAIT_S)
+    second.join(EVENT_WAIT_S)
     assert not first.is_alive() and not second.is_alive()
     assert results["first"]["ok"] is True
     assert results["second"]["ok"] is True and results["second"]["already_released"] is True

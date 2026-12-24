@@ -27,6 +27,7 @@ from typing import Any
 
 import pytest
 import sw_core.uart_io as uio
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S
 
 pytestmark = [pytest.mark.memory_only]
 
@@ -158,7 +159,7 @@ def test_partial_writes_from_two_sources_do_not_interleave(tmp_path, monkeypatch
     monkeypatch.setattr(uio.os, "write", w)
     ta = threading.Thread(target=bridge.send_bytes, args=(b"AAAAA",), kwargs={"source": "agent:a"})
     ta.start()
-    gate.wait(1.0)
+    assert gate.wait(EVENT_WAIT_S)
     tb = threading.Thread(target=bridge.send_bytes, args=(b"BB",), kwargs={"source": "agent:b"})
     tb.start()
     ta.join()
@@ -693,15 +694,15 @@ def test_echo_wait_returns_current_progress_when_tx_cancelled(tmp_path):
     def wait_for_echo():
         started.set()
         result.append(
-            bridge._await_echo_progress(["not echoed"], bridge.rx_snapshot_len(), 5.0)
+            bridge._await_echo_progress(["not echoed"], bridge.rx_snapshot_len(), GATE_HOLD_S)
         )
 
     worker = threading.Thread(target=wait_for_echo, daemon=True)
     worker.start()
-    assert started.wait(1.0)
+    assert started.wait(EVENT_WAIT_S)
     time.sleep(0.03)
     bridge._tx_cancel.set()
-    worker.join(0.25)
+    worker.join(EVENT_WAIT_S)
 
     assert not worker.is_alive()
     assert result == [0]
