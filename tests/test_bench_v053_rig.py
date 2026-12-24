@@ -150,6 +150,10 @@ def test_board_flood_delivers_exact_byte_count_then_prompt():
         boards.flood(0, 20000, then_prompt=True)
         out = _read_until(fd, rig.PROMPT)
         assert len(out) == 20000 + len(rig.PROMPT) and out.endswith(rig.PROMPT)
+        # 讀端收到提示字元時，假板執行緒可能還沒做完寫出後的簿記（del out[:n]）；與 scenarios 一樣輪詢等它收尾
+        end = time.monotonic() + 5.0
+        while not boards.idle(0) and time.monotonic() < end:
+            time.sleep(0.005)
         assert boards.idle(0)
     finally:
         os.close(fd)
