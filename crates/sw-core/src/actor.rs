@@ -129,6 +129,8 @@ impl ActorLatencyProbe {
             .take();
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
+            // T3：測試刻意停住 actor；放行之前不計入靜止。
+            sw_pal::fakes::settle::stall_until_ready("actor 測試暫停", &pause.resume);
             let _ = pause.resume.recv();
         }
     }
@@ -241,6 +243,8 @@ impl ActorLatencyProbe {
         };
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
+            // T3：測試刻意停住 actor；放行之前不計入靜止。
+            sw_pal::fakes::settle::stall_until_ready("actor 測試暫停", &pause.resume);
             let _ = pause.resume.recv();
         }
     }
@@ -592,9 +596,17 @@ pub fn try_spawn_actor_with_reaper(
         .map(|(_, com)| com.to_string())
         .unwrap_or_else(|| core.session_id().to_string());
     let startup_effects = core.take_startup_effects();
+    // 測試決定性（二）：actor 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。只有停在 mailbox 的阻塞
+    // 等待（期限＝最近的 timer／tick）才算閒。
+    #[cfg(feature = "test-fakes")]
+    let settle_unit = clock
+        .settle_tracker()
+        .map(|tracker| tracker.unit(format!("actor {com}")));
     let join = std::thread::Builder::new()
         .name(format!("serialwrap-session-{com}"))
         .spawn(move || {
+            #[cfg(feature = "test-fakes")]
+            let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
             // S2-PAR-wp510r: ExitReclaim 守衛只在 actor 執行緒 closure 內建立
             let _exit_reclaim = reaper_cmd.map(|tx| crate::custody::ExitReclaim::new(actor, tx));
 

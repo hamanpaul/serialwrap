@@ -1391,6 +1391,9 @@ pub struct TxWriterHandle {
     capacity: Arc<TxQueueCapacity>,
     /// P8 Task 5：本 writer 的 Fence（只供 [`TxWriterHandle::fence_verdict`] 分類拒絕原因，不作授權）。
     fence: Arc<Fence>,
+    /// 測試決定性（二）：本 writer 所屬時鐘的靜止判定（human TX pump 等 TX 的提交端登記單位用）。
+    #[cfg(feature = "test-fakes")]
+    settle_tracker: Option<Arc<sw_pal::fakes::settle::SettleTracker>>,
 }
 
 impl TxWriterHandle {
@@ -1406,7 +1409,15 @@ impl TxWriterHandle {
             gauge,
             capacity: TxQueueCapacity::new(),
             fence,
+            #[cfg(feature = "test-fakes")]
+            settle_tracker: None,
         }
+    }
+
+    /// 測試決定性（二）：本 writer 所屬時鐘的靜止判定追蹤器。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn settle_tracker_for_test(&self) -> Option<Arc<sw_pal::fakes::settle::SettleTracker>> {
+        self.settle_tracker.clone()
     }
 
     pub(crate) fn try_enqueue_job(
@@ -1512,7 +1523,19 @@ impl TxWriterHandle {
     /// P5-T14：等待某筆 job 的 `TxReport`；writer 已結束（stop 後才排入、未被回覆）時回 `None`，不會永久阻塞。
     pub fn wait_report(&self, report: &crossbeam_channel::Receiver<TxReport>) -> Option<TxReport> {
         loop {
-            match report.recv_timeout(std::time::Duration::from_millis(20)) {
+            // 測試決定性（二）：以停放狀態等 report 就緒（同樣 20 ms 一片），就緒後回到忙才取出。
+            #[cfg(feature = "test-fakes")]
+            let poll = {
+                let _ = sw_pal::fakes::settle::wait_ready_parked(
+                    "等 TX report",
+                    report,
+                    std::time::Duration::from_millis(20),
+                );
+                std::time::Duration::ZERO
+            };
+            #[cfg(not(feature = "test-fakes"))]
+            let poll = std::time::Duration::from_millis(20);
+            match report.recv_timeout(poll) {
                 Ok(report) => return Some(report),
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return None,
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -1722,6 +1745,25 @@ impl TxWriter {
         }
     }
 
+    /// 測試決定性（二）：以停放狀態等三個 channel 任一就緒（不取出），就緒後回到忙再由 `select_biased!` 取出，
+    /// 沒有「已取出、仍記為停放」的空窗。停放述詞為任一 channel 非空。
+    #[cfg(feature = "test-fakes")]
+    fn settle_wait_ready(&self) {
+        use sw_pal::fakes::settle::{bound, park, ParkSpec};
+        if !bound() {
+            return;
+        }
+        let (jobs, settle, stop) = (self.jobs.clone(), self.settle.clone(), self.stop.clone());
+        let _park = park(ParkSpec::new("TxWriter 等 job").pending(move || {
+            !jobs.is_empty() || !settle.is_empty() || !stop.is_empty()
+        }));
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(&self.stop);
+        select.recv(&self.settle);
+        select.recv(&self.jobs);
+        let _ = select.ready();
+    }
+
     fn run(mut self) -> (Box<dyn SerialWriter>, TxLedger) {
         let mut close_guard = TxWriterCloseGuard::new(
             Arc::clone(&self.gauge),
@@ -1732,6 +1774,8 @@ impl TxWriter {
             ..TxLedger::default()
         };
         loop {
+            #[cfg(feature = "test-fakes")]
+            self.settle_wait_ready();
             let job = crossbeam_channel::select_biased! {
                 recv(self.stop) -> _ => break,
                 recv(self.settle) -> settled => match settled {
@@ -2370,6 +2414,8 @@ fn spawn_tx_writer_inner(
         gauge: gauge.clone(),
         capacity: capacity.clone(),
         fence: fence.clone(),
+        #[cfg(feature = "test-fakes")]
+        settle_tracker: clock.settle_tracker(),
     };
     let stop = TxWriterStop(stop_tx);
     let worker = TxWriter {
@@ -2390,6 +2436,16 @@ fn spawn_tx_writer_inner(
         clock,
         aggregates: IndexMap::new(),
     };
-    let join = std::thread::spawn(move || worker.run());
+    // 測試決定性（二）：TxWriter 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。
+    #[cfg(feature = "test-fakes")]
+    let settle_unit = worker
+        .clock
+        .settle_tracker()
+        .map(|tracker| tracker.unit(format!("tx {}#{}", worker.com, worker.epoch)));
+    let join = std::thread::spawn(move || {
+        #[cfg(feature = "test-fakes")]
+        let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+        worker.run()
+    });
     (handle, stop, join)
 }

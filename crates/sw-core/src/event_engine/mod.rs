@@ -164,6 +164,10 @@ impl MatcherContext for Ctx {
     fn warn(&self, msg: &str) {
         (self.0.warn)(msg.to_string());
     }
+    #[cfg(feature = "test-fakes")]
+    fn settle_tracker(&self) -> Option<Arc<sw_pal::fakes::settle::SettleTracker>> {
+        self.0.clock.settle_tracker()
+    }
 }
 
 pub struct EventEngine {

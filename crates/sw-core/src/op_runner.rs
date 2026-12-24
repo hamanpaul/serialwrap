@@ -165,10 +165,24 @@ fn spawn_lane(ctx: OpCtx, lane: &str, line_quiet_ns: u64) -> Sender<(OpGrant, Op
     let (jobs, rx): (Sender<(OpGrant, OpSpec)>, Receiver<(OpGrant, OpSpec)>) =
         crossbeam_channel::unbounded();
     let name = format!("serialwrap-op{lane}-{}", ctx.com);
+    // 測試決定性（二）：op lane 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。工作送入 channel 後
+    // 停放述詞（channel 非空）即成立，交接沒有空窗，不需另計項目。
+    #[cfg(feature = "test-fakes")]
+    let settle_unit = ctx
+        .clock
+        .settle_tracker()
+        .map(|tracker| tracker.unit(format!("op{lane} {}", ctx.com)));
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
-            for (grant, spec) in rx.iter() {
+            #[cfg(feature = "test-fakes")]
+            let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+            loop {
+                #[cfg(feature = "test-fakes")]
+                sw_pal::fakes::settle::wait_ready_parked_blocking("op lane 等工作", &rx);
+                let Ok((grant, spec)) = rx.recv() else {
+                    break;
+                };
                 let outcome = execute(&ctx, &grant, spec, line_quiet_ns);
                 #[cfg(feature = "test-fakes")]
                 ctx.rx.pause_before_op_finished_watermark_for_test();

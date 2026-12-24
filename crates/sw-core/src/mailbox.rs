@@ -361,6 +361,9 @@ pub struct Mailbox {
     full_backlog_notified: bool,
     #[cfg(feature = "test-fakes")]
     witness: Witness,
+    /// 測試決定性（二）：觀察者「戳」停放中的 actor（假時鐘已越過期限時，不必等 50 ms 輪詢切片）。
+    #[cfg(feature = "test-fakes")]
+    settle_wake: (Sender<()>, Receiver<()>),
 }
 
 /// 測試用（方法審閱 [High]，2026-10-29）：逐事件的 data 見證數——事件送入 mailbox 後、被取出前，mailbox 回傳了幾個
@@ -433,6 +436,8 @@ impl Mailbox {
             full_backlog_notified: false,
             #[cfg(feature = "test-fakes")]
             witness: Witness::default(),
+            #[cfg(feature = "test-fakes")]
+            settle_wake: bounded(1),
         }
     }
 
@@ -729,10 +734,21 @@ impl Mailbox {
             } else {
                 self.data_rx.clone()
             };
-            if self.pending_control.is_some()
+            let full_backlog = self.pending_control.is_some()
                 && self.stash.len() >= crate::resources::MAILBOX_STASH_MAX
-                && self.deferred_control.len() >= self.deferred_control_cap
-            {
+                && self.deferred_control.len() >= self.deferred_control_cap;
+            // 測試決定性（二）：以停放狀態等 lane 就緒（不取出），就緒後回到忙再由下方 select 立即取出。
+            #[cfg(feature = "test-fakes")]
+            let wait = settle_wait_lanes(
+                &safety_rx,
+                &data_rx,
+                (!full_backlog).then_some(&control_rx),
+                self.drain_barrier_expiry_for_test(),
+                &self.settle_wake,
+                deadline,
+                wait,
+            );
+            if full_backlog {
                 #[cfg(feature = "test-fakes")]
                 if !self.full_backlog_notified {
                     if let Some(notifier) = &self.full_backlog_notifier {
@@ -867,6 +883,64 @@ impl Mailbox {
                 .iter()
                 .any(|ev| dependency_epoch(ev) == Some(epoch))
     }
+    /// 測試決定性（二）：等待中的 drain barrier 逾時旗標（由其他執行緒設定；設定後 actor 需要重新判定）。
+    #[cfg(feature = "test-fakes")]
+    fn drain_barrier_expiry_for_test(&self) -> Vec<Arc<AtomicBool>> {
+        self.drain_barriers
+            .iter()
+            .filter_map(|ev| match ev {
+                ControlEvent::DrainDataBarrier { expired, .. } => Some(Arc::clone(expired)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// 測試決定性（二）：actor 在 mailbox 阻塞等待前停放；期限＝最近的 timer／tick，述詞＝任一 lane 非空或 drain
+/// barrier 已逾時。只等就緒、不取出：就緒後回到忙，回傳零等待讓呼叫端的 select 立即取出。目前執行緒沒有綁定
+/// 單位時維持原本的等待。
+#[cfg(feature = "test-fakes")]
+fn settle_wait_lanes(
+    safety: &Receiver<ControlEvent>,
+    data: &Receiver<DataEvent>,
+    control: Option<&Receiver<ControlEvent>>,
+    expiry: Vec<Arc<AtomicBool>>,
+    wake: &(Sender<()>, Receiver<()>),
+    deadline: Option<Mono>,
+    wait: Duration,
+) -> Duration {
+    use sw_pal::fakes::settle::{bound, park, ParkSpec};
+    if !bound() {
+        return wait;
+    }
+    let (s, d, c) = (safety.clone(), data.clone(), control.cloned());
+    let mut spec = ParkSpec::new("actor mailbox").pending(move || {
+        !s.is_empty()
+            || !d.is_empty()
+            || c.as_ref().is_some_and(|c| !c.is_empty())
+            || expiry
+                .iter()
+                .any(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    });
+    if let Some(at) = deadline {
+        let poke = wake.0.clone();
+        spec = spec.wake_at(at).poke(move || {
+            let _ = poke.try_send(());
+        });
+    }
+    let park = park(spec);
+    let mut select = crossbeam_channel::Select::new();
+    select.recv(safety);
+    select.recv(data);
+    if let Some(control) = control {
+        select.recv(control);
+    }
+    select.recv(&wake.1);
+    let _ = select.ready_timeout(wait);
+    drop(park);
+    // 戳記只用來提前醒來；醒來後由呼叫端重新判定期限。
+    let _ = wake.1.try_recv();
+    Duration::ZERO
 }
 
 fn dependency_epoch(ev: &ControlEvent) -> Option<u64> {

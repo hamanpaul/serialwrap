@@ -2612,8 +2612,8 @@ impl Shared {
             serial_console_port,
             pumps: HashMap::new(),
             listener_epoch: None,
-            open_jobs: JobQueue::new("open"),
-            persist_jobs: JobQueue::new("persist"),
+            open_jobs: JobQueue::new("open", &self.clock),
+            persist_jobs: JobQueue::new("persist", &self.clock),
             opened_rx: Arc::new(Mutex::new(HashMap::new())),
             opened_listener: Arc::new(Mutex::new(HashSet::new())),
             actor_id,
@@ -3202,12 +3202,22 @@ impl Shared {
         let injected = self.fail_next_attach_spawn.swap(false, Ordering::SeqCst);
         #[cfg(not(feature = "test-fakes"))]
         let injected = false;
+        // 測試決定性（二）：attach worker 是靜止判定的單位；等放行時停放（放行訊號送入即待處理），結束時才移除。
+        #[cfg(feature = "test-fakes")]
+        let settle_unit = self
+            .clock
+            .settle_tracker()
+            .map(|tracker| tracker.unit(format!("attach {by_id}")));
         let spawned = if injected {
             Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
         } else {
             std::thread::Builder::new()
                 .name(format!("serialwrap-attach-{by_id}"))
                 .spawn(move || {
+                    #[cfg(feature = "test-fakes")]
+                    let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+                    #[cfg(feature = "test-fakes")]
+                    sw_pal::fakes::settle::wait_ready_parked_blocking("attach worker 等放行", &go_rx);
                     if go_rx.recv().is_err() {
                         return;
                     }
@@ -4893,23 +4903,46 @@ struct ManagerExec {
 struct JobQueue {
     name: &'static str,
     tx: Option<Sender<Box<dyn FnOnce() + Send>>>,
+    /// 測試決定性（二）：工作者 thread 登記為靜止判定單位用。
+    #[cfg(feature = "test-fakes")]
+    settle: Option<Arc<sw_pal::fakes::settle::SettleTracker>>,
 }
 
 /// 每個 session 的開埠／持久化工作者佇列上限（actor 同時只會有一個 pending open；commit 依序完成）。
 const JOB_QUEUE_CAP: usize = 16;
 
 impl JobQueue {
-    fn new(name: &'static str) -> JobQueue {
-        JobQueue { name, tx: None }
+    fn new(name: &'static str, clock: &Arc<dyn Clock>) -> JobQueue {
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = clock;
+        JobQueue {
+            name,
+            tx: None,
+            #[cfg(feature = "test-fakes")]
+            settle: clock.settle_tracker(),
+        }
     }
 
     fn submit(&mut self, job: Box<dyn FnOnce() + Send>) -> bool {
         if self.tx.is_none() {
             let (tx, rx) = crossbeam_channel::bounded::<Box<dyn FnOnce() + Send>>(JOB_QUEUE_CAP);
+            // 測試決定性（二）：工作者是靜止判定的單位；等工作時停放（工作送入即待處理）。
+            #[cfg(feature = "test-fakes")]
+            let settle_unit = self
+                .settle
+                .as_ref()
+                .map(|tracker| tracker.unit(format!("job {}", self.name)));
             let spawned = std::thread::Builder::new()
                 .name(format!("serialwrap-{}", self.name))
                 .spawn(move || {
-                    for job in rx {
+                    #[cfg(feature = "test-fakes")]
+                    let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+                    loop {
+                        #[cfg(feature = "test-fakes")]
+                        sw_pal::fakes::settle::wait_ready_parked_blocking("job queue 等工作", &rx);
+                        let Ok(job) = rx.recv() else {
+                            break;
+                        };
                         let _ = catch_unwind(AssertUnwindSafe(job));
                     }
                 });
@@ -5873,9 +5906,16 @@ impl ManagerExec {
             .fence
             .with(|f| f.login_yields_to_human_line == Some((epoch, fsm_gen)));
         let control = control.clone();
+        // 測試決定性（二）：login thread 是靜止判定的單位；在交出端登記，送出 `LoginFinished` 之後才結束。
+        #[cfg(feature = "test-fakes")]
+        let settle_unit = clock
+            .settle_tracker()
+            .map(|tracker| tracker.unit(format!("login {}", profile.com)));
         let _ = std::thread::Builder::new()
             .name(format!("serialwrap-login-{}", profile.com))
             .spawn(move || {
+                #[cfg(feature = "test-fakes")]
+                let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
                 let send = crate::login_fsm::login_tx_sender(
                     handle,
                     epoch,
@@ -6925,9 +6965,18 @@ impl EffectExecutor for ManagerExec {
                     // bind 與已暫停的 release 提交並行：release hook 在取得 StateStore 寫入槽前等待，bind 必須能先
                     // 提交目前 model 並回覆，之後 release 再讀取同一最新快照（Python `origin/main:sw_core/session_manager.py:3810`）。
                     let failed = tx.clone();
+                    // 測試決定性（二）：bind 持久化 thread 是靜止判定的單位，送出 `StateCommitted` 後才結束。
+                    #[cfg(feature = "test-fakes")]
+                    let settle_unit = shared
+                        .clock
+                        .settle_tracker()
+                        .map(|tracker| tracker.unit("bind-persist"));
                     let submitted = std::thread::Builder::new()
                         .name("serialwrap-bind-persist".into())
                         .spawn(move || {
+                            #[cfg(feature = "test-fakes")]
+                            let _settle_bound =
+                                settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
                             let result = shared.commit_sync_kind(|_| {}, false);
                             let _ =
                                 control.send(ControlEvent::StateCommitted { commit_id, result });
@@ -7388,15 +7437,34 @@ impl SessionManager {
             _caps: caps,
         });
         let pump_lock = mgr.pump_lock.clone();
+        // 測試決定性（二）：manager thread 是靜止判定的單位；等事件時停放（事件排入即待處理）。
+        #[cfg(feature = "test-fakes")]
+        let settle_unit = shared
+            .clock
+            .settle_tracker()
+            .map(|tracker| tracker.unit("session-manager"));
         let _ = std::thread::Builder::new()
             .name("serialwrap-session-manager".to_string())
             .spawn(move || {
+                #[cfg(feature = "test-fakes")]
+                let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
                 while !shared.closed.load(Ordering::SeqCst) {
                     // 只等「有事件可讀」，不在等待期間持鎖（std Mutex 非公平，持鎖等待會餓死同步呼叫端的 pump）。
                     let mut sel = crossbeam_channel::Select::new();
                     sel.recv(&watcher_rx);
                     sel.recv(&note_rx);
-                    if sel.ready_timeout(PUMP_POLL).is_err() {
+                    #[cfg(feature = "test-fakes")]
+                    let settle_park = {
+                        let (watcher, note) = (watcher_rx.clone(), note_rx.clone());
+                        sw_pal::fakes::settle::park(
+                            sw_pal::fakes::settle::ParkSpec::new("session-manager 等事件")
+                                .pending(move || !watcher.is_empty() || !note.is_empty()),
+                        )
+                    };
+                    let ready = sel.ready_timeout(PUMP_POLL);
+                    #[cfg(feature = "test-fakes")]
+                    drop(settle_park);
+                    if ready.is_err() {
                         continue;
                     }
                     let handled = {
