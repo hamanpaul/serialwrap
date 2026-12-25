@@ -763,7 +763,7 @@ background mode 的 `command.result_tail` 在 capture 尚未建立時，會回�
 
 background capture 的每段 RX，以及完成命令超過門檻的 `stdout`，改放 daemon 自己的落地檔；記憶體只留索引（每段的檔案、位置、bytes 與字元數）、計數與尚未寫出的段。讀取端（`command.result_tail`、`command.get`、`result.tail`）的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行完全照舊，只換存放位置。Python 0.4.x 不變（全放記憶體）。
 
-- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
+- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。WAL 目錄改放別處時（`SERIALWRAP_WAL_DIR` 或 `wal_dir`）改為 `<wal_dir>/spool/`：落地內容和 WAL 同源，不會多寫到 WAL 所在以外的磁碟。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
 - **檔名**：`swsp-<實例 hex>-<c|o><序號 hex>.spool`（`c`＝capture 的段，約 1 MiB 換一個檔；`o`＝一筆命令輸出）。同一實例的序號只增不減，前後實例的實例標記不同，檔名不重用。
 - **門檻**：`stdout` 為字串且 UTF-8 超過 1024 bytes 才落地；等於或小於者、非字串者照舊放記憶體。
 - **目錄鎖**：目錄內 `lock` 檔的非阻塞獨占鎖（POSIX `flock`、Windows `LockFileEx`）。拿不到鎖（另一個 daemon 共用同一個 state 目錄）就不寫、不清、不刪，本 daemon 的內容全部留記憶體，並記一次 WARNING。daemon 停止時清完落地檔即交出目錄鎖（不等行程結束），交出後不再建立、刪除或列出目錄內的檔案。

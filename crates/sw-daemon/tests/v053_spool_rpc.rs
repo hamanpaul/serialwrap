@@ -188,7 +188,8 @@ fn real_daemon_spool_lifecycle_and_no_secret() {
     use sw_pal::spool_fs::fault::mode_bits;
     let password = "PwMark-d2-5e17";
     let env = isolated_env_with_pty_target_password(password);
-    let dir = env.state_dir.join("spool");
+    // 測試環境的 WAL 目錄不在 `<state_dir>/wal`，等同使用者把 WAL 改放別處：落地檔跟著 WAL，state 目錄不得出現。
+    let dir = env.wal_dir.join("spool");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("swsp-abc-c1.spool"), b"leftover").unwrap();
     std::fs::write(dir.join("notes.txt"), b"foreign").unwrap();
@@ -261,6 +262,7 @@ fn real_daemon_spool_lifecycle_and_no_secret() {
     let mut d3 = DaemonProc::spawn(&env, &[]);
     wait_socket(&env.socket, SHORT);
     assert!(spool_files(&dir).is_empty(), "重啟時清掉：{:?}", spool_files(&dir));
+    assert!(!env.state_dir.join("spool").exists(), "WAL 改放別處時 state 目錄不得有落地檔目錄");
     assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"foreign");
     rpc_once(&env.socket, STOP);
     assert_eq!(d3.wait(LONG).code(), Some(0), "{}", d3.stderr());

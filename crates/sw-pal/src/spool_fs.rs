@@ -74,6 +74,7 @@ pub trait SpoolDir: Send + Sync {
 }
 
 /// 目錄鎖的持有狀態（POSIX 與 Windows 共用）：釋放後拒絕建立、刪除與列出。
+/// 釋放當下仍在進行的那一次操作不在保證內（卡在慢磁碟上的建檔可能在釋放後才完成；留下的檔由下次啟動清掉）。
 pub(crate) struct HeldLock(std::sync::Mutex<Option<FileLockGuard>>);
 
 impl HeldLock {
