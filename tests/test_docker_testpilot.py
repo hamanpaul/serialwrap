@@ -2943,7 +2943,7 @@ def _acl_env(tmp_path: Path, *, setfacl_ok: bool, py_hook: bool) -> tuple[dict[s
     acl_log = tmp_path / "setfacl.log"
     rt_log = tmp_path / "rm-topo-invoked.log"
     (fake_bin / "setfacl").write_text(
-        f'#!/bin/sh\necho "$@" >> {acl_log}\nexit {0 if setfacl_ok else 1}\n', encoding="utf-8")
+        f'#!/bin/sh\necho "$@" >> {shlex.quote(str(acl_log))}\nexit {0 if setfacl_ok else 1}\n', encoding="utf-8")
     (fake_bin / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     if py_hook:
         (fake_bin / "python3").write_text(
@@ -2999,7 +2999,7 @@ def test_v053_3d2ea9a_2_container_suite_still_refuses_when_acl_unavailable(tmp_p
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
 def test_v053_3d2ea9a_2_container_suite_new_out_dir_is_0700_then_acl_for_uid_1000_only(tmp_path: Path):
-    """容器分片：新目錄從 0700 建立（umask 000 也一樣），只對 UID 1000 加 ACL。"""
+    """容器分片：新目錄從 0700 建立（umask 000 也一樣），先清掉繼承的 ACL，再只對 UID 1000 加一筆。"""
     bundle, _manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
     out = tmp_path / "out"
     env, acl_log, _rt_log = _acl_env(tmp_path, setfacl_ok=True, py_hook=False)
@@ -3011,4 +3011,19 @@ def test_v053_3d2ea9a_2_container_suite_new_out_dir_is_0700_then_acl_for_uid_100
         os.umask(old)
     assert (out.stat().st_mode & 0o777) == 0o700, oct(out.stat().st_mode)
     calls = acl_log.read_text(encoding="utf-8").splitlines()
-    assert calls == [f"-m u:1000:rwx {out}"], calls
+    assert calls == [f"-b -k {out}", f"-m u:1000:rwx {out}"], calls
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_de417cc_container_suite_existing_out_dir_keeps_its_acl(tmp_path: Path):
+    """既有輸出目錄是使用者的：不清 ACL、不改權限，只加 UID 1000 一筆。"""
+    bundle, _manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    out = tmp_path / "out"
+    out.mkdir()
+    out.chmod(0o750)
+    env, acl_log, _rt_log = _acl_env(tmp_path, setfacl_ok=True, py_hook=False)
+    _run_sh("--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+            "--out", str(out), env=env)
+    assert (out.stat().st_mode & 0o777) == 0o750, oct(out.stat().st_mode)
+    assert acl_log.read_text(encoding="utf-8").splitlines() == [f"-m u:1000:rwx {out}"]
