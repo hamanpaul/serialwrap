@@ -20,27 +20,7 @@ fn main() {
         eprintln!("{}", e.py_message);
         std::process::exit(1);
     }
-    std::panic::set_hook(Box::new(|info| {
-        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "Box<dyn Any>".to_string()
-        };
-        let location = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
-            .unwrap_or_default();
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("<unnamed>");
-        // issue 171：stderr 內容不變；記錄檔不轉述 panic 訊息本文（可能含任意資料，L6），只留執行緒與位置。
-        sw_core::daemon_log::line_with_file_text(
-            sw_core::daemon_log::Level::Error,
-            &format!("serialwrapd: panic in thread '{name}' at {location}: {msg}"),
-            &format!("serialwrapd: panic in thread '{name}' at {location}"),
-        );
-    }));
+    sw_daemon::daemon_main::install_panic_hook();
     let args: Vec<String> = argv
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())

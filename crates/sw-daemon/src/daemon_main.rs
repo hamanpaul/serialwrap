@@ -1253,6 +1253,32 @@ impl Drop for InstanceLockHold {
     }
 }
 
+/// 產品 panic hook（`serialwrapd` 入口安裝；F3 端到端測試安裝同一個函式）：只把訊息與位置寫到 stderr、不 exit，
+/// 讓 framing／actor／reader 的 `catch_unwind` 能各自隔離。
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Box<dyn Any>".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        // issue 171：stderr 內容不變；記錄檔不轉述 panic 訊息本文（可能含任意資料，L6），只留執行緒與位置。
+        daemon_log::line_with_file_text(
+            daemon_log::Level::Error,
+            &format!("serialwrapd: panic in thread '{name}' at {location}: {msg}"),
+            &format!("serialwrapd: panic in thread '{name}' at {location}"),
+        );
+    }));
+}
+
 /// 產品入口：解析 argv、組裝 daemon、回傳 exit code（0／1／2／3）。未攔截 panic → 1（arch §6.1）。
 pub fn run(argv: Vec<String>, platform: Platform) -> i32 {
     let hooks = Hooks {
