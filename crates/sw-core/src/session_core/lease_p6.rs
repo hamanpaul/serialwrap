@@ -745,7 +745,12 @@ impl SessionCore {
     /// - tick 還原的回放 hold（#56）與前景 op 照 READY 分支回 busy。
     /// - R8：既有 human lease 且 human 活躍（未卡住）→ `SESSION_INTERACTIVE_BUSY`（READY 分支的 human 優先規則）；否則
     ///   stash human lease 並 suspend（與 soft preempt 同一套還原，回應同樣帶 `soft_preempted:true`）。既有 agent lease → busy。
-    fn boot_interrupt_open(&mut self, owner: &str, timeout_s: f64, now: Mono) -> Result<PyDict, PyDict> {
+    fn boot_interrupt_open(
+        &mut self,
+        owner: &str,
+        timeout_s: f64,
+        now: Mono,
+    ) -> Result<PyDict, PyDict> {
         if self.tick_close_hold.is_some() {
             return Err(self.busy_reply());
         }
