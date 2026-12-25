@@ -672,6 +672,13 @@ fn send_command(io: &LoginIo, cmd: &str) -> Step<()> {
     send(io, cmd, "system", true)
 }
 
+/// 登入步驟（帳號、`post_login_cmd`、ready probe）的 TX：送出前再看一次尾行（issue 326，BC-37 U2）——上一步命中之後、送出
+/// 之前到達的 bootloader prompt 也不得再收到任何登入步驟。
+fn send_step(io: &LoginIo, p: &SessionProfile, cmd: &str) -> Step<()> {
+    reject_bootloader_tail(io, p)?;
+    send_command(io, cmd)
+}
+
 fn send_secret(io: &LoginIo<'_>, secret: &str) -> Step<SecretEchoGuard> {
     let guard = io.rx.arm_secret_echo(secret.as_bytes());
     let secret_len = secret.as_bytes().len();
@@ -891,7 +898,7 @@ fn finalize_ready(
             return Ok(Some("LOGIN_REQUIRED".into()));
         }
         let step = (!unlock).then(|| LoginStep::begin(io.rx, &t.post_login_cmd));
-        send_command(io, &t.post_login_cmd)?;
+        send_step(io, p, &t.post_login_cmd)?;
         let wait = StepWait {
             name: "post_login_prompt",
             pattern: &patterns.prompt,
@@ -922,7 +929,7 @@ fn finalize_ready(
     };
     let ready_step = LoginStep::begin(io.rx, &probe);
     let before_probe_offset = ready_step.boundary;
-    send_command(io, &probe)?;
+    send_step(io, p, &probe)?;
     let nonce_pattern = if unlock && t.ready_probe == DEFAULT_READY_PROBE {
         format!("(?m)^__READY__{}\\r?$", escape(&nonce))
     } else {
@@ -1028,7 +1035,7 @@ fn maybe_login(
         return Ok((false, Some("LOGIN_USER_REQUIRED".into()), None));
     };
     let user_step = LoginStep::begin(io.rx, &user);
-    send_command(io, &user)?;
+    send_step(io, p, &user)?;
     let timeout_code = prompt_timeout_error(&t.platform);
     let wait = StepWait {
         name: "password",
@@ -1043,6 +1050,7 @@ fn maybe_login(
             Ok(password) => password,
             Err(code) => return Ok((false, Some(code.into()), None)),
         };
+        reject_bootloader_tail(io, p)?;
         let step = LoginStep::begin(io.rx, "");
         let guard = send_secret(io, &password)?;
         let from = guard.start_from();
