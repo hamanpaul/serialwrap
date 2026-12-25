@@ -31,8 +31,9 @@ SHA256_ROW_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<name>[A-Za-z0-9][A-Za-z
 BUNDLE_PLATFORMS = ("linux", "windows")
 # v053 定案第 5 點（G3）：0.5.3 起正式版一律經由可驗證同版 RC 升級，找不到 RC 時不得走舊流程。
 RC_REQUIRED_MIN_VERSION = (0, 5, 3)
-# G4／G5：Windows Stage 2 補傳最舊支援 v0.5.0；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
+# G4／G5：Windows Stage 2 補傳最舊支援 v0.5.0；0.5.1 起含 com0com；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
 MIN_BACKFILL_VERSION = (0, 5, 0)
+COM0COM_BACKFILL_MIN_VERSION = (0, 5, 1)
 V053_ASSET_FORMAT_MIN_VERSION = (0, 5, 3)
 # v053 E3 P4：Linux 安裝包同時發布 xz（體積小）與 gzip（0.5.2 以前的 install.sh 只認 gzip），兩者逐檔相同。
 LINUX_XZ_SUFFIX = ".tar.xz"
@@ -102,6 +103,84 @@ def backfill_required_assets(version: str) -> dict[str, list[str]]:
         linux.append(symbol_asset_name(version, "linux"))
         windows.append(symbol_asset_name(version, "windows"))
     return {"linux": linux, "windows": windows}
+
+
+def resolve_backfill_plan(*, tag: str, source_root: Path) -> dict[str, Any]:
+    """依目標 tag 與來源樹決定 Windows 補傳的版本規則；不支援或缺少該版必要檔時於開頭拒絕（G5）。"""
+    parsed = parse_tag(tag)
+    if parsed.kind != "release":
+        raise ReleaseValidationError(f"Windows 補傳只接受正式版 tag：{tag}")
+    min_ver_text = ".".join(str(part) for part in MIN_BACKFILL_VERSION)
+    ver_tuple = parse_version_tuple(parsed.version)
+    if ver_tuple < MIN_BACKFILL_VERSION:
+        raise ReleaseValidationError(
+            f"不支援補傳 {tag}；最舊可補傳的版本為 v{min_ver_text}"
+        )
+    if source_root.is_symlink() or not source_root.is_dir():
+        raise ReleaseValidationError(f"補傳來源目錄不存在或不是一般目錄：{source_root}")
+    source_version = read_version_file(source_root / "VERSION")
+    if source_version != parsed.version:
+        raise ReleaseValidationError(
+            f"來源樹 VERSION ({source_version}) 與目標 tag {tag} 不符"
+        )
+
+    has_v053 = ver_tuple >= V053_ASSET_FORMAT_MIN_VERSION
+    has_com0com = ver_tuple >= COM0COM_BACKFILL_MIN_VERSION
+    use_source_scripts = not has_v053
+    profile = (
+        "v053-stage2"
+        if has_v053
+        else ("legacy-stage2-com0com" if has_com0com else "legacy-stage2-no-com0com")
+    )
+
+    required_files = ["contracts/release_manifest.schema.json"]
+    if use_source_scripts:
+        required_files.extend([
+            "scripts/rust/mkbundle-windows.ps1",
+            "scripts/rust/mkbundle_windows.py",
+            "scripts/rust/smoke-windows-bundle.ps1",
+            "scripts/rust/check_win_imports.py",
+            "scripts/rust/check_test_hook_markers.py",
+            "scripts/rust/win-python-3.12.3.sha256",
+            "scripts/rust/win-bundle-requirements.txt",
+        ])
+    if has_com0com:
+        required_files.append("packaging/com0com/PROVENANCE.json")
+        if use_source_scripts:
+            required_files.extend([
+                "scripts/rust/extract_com0com.py",
+                "scripts/rust/com0com_digest.py",
+            ])
+    if has_v053:
+        required_files.append("packaging/third-party/THIRD-PARTY-LICENSES-windows.txt")
+
+    missing = [rel for rel in required_files if not (source_root / rel).is_file()]
+    if missing:
+        raise ReleaseValidationError(
+            f"{tag} 來源樹缺少該版補傳必要檔案（最舊可補傳的版本為 v{min_ver_text}）：{missing}"
+        )
+
+    if use_source_scripts and has_com0com:
+        builder_text = (source_root / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
+        if "[string]$Com0comZip" not in builder_text:
+            raise ReleaseValidationError(
+                f"{tag} 來源樹的 mkbundle-windows.ps1 未支援 -Com0comZip（最舊可補傳的版本為 v{min_ver_text}）"
+            )
+
+    assets = backfill_required_assets(parsed.version)
+    return {
+        "tag": parsed.tag,
+        "version": parsed.version,
+        "min_backfill_version": min_ver_text,
+        "profile": profile,
+        "use_source_scripts": use_source_scripts,
+        "has_com0com": has_com0com,
+        "has_symbols": has_v053,
+        "has_linux_xz": has_v053,
+        "requires_v053_checks": has_v053,
+        "required_linux_assets": assets["linux"],
+        "windows_assets": assets["windows"],
+    }
 
 
 def check_windows_backfill_prereqs(
@@ -1023,6 +1102,21 @@ def _cmd_verify_backfill_assets(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_backfill_plan(args: argparse.Namespace) -> int:
+    plan = resolve_backfill_plan(tag=args.tag, source_root=args.source_root)
+    _write_github_output(
+        args.github_env,
+        {
+            "BACKFILL_PROFILE": plan["profile"],
+            "BACKFILL_USE_SOURCE_SCRIPTS": "true" if plan["use_source_scripts"] else "false",
+            "BACKFILL_HAS_COM0COM": "true" if plan["has_com0com"] else "false",
+            "BACKFILL_HAS_SYMBOLS": "true" if plan["has_symbols"] else "false",
+        },
+    )
+    print(json.dumps(plan, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def _cmd_list_rc(args: argparse.Namespace) -> int:
     version = read_version_file(args.version_file)
     try:
@@ -1116,6 +1210,12 @@ def build_parser() -> argparse.ArgumentParser:
     backfill_verify.add_argument("--version", required=True)
     backfill_verify.add_argument("--dir", type=Path, required=True)
     backfill_verify.set_defaults(handler=_cmd_verify_backfill_assets)
+
+    backfill_plan = commands.add_parser("backfill-plan", help="依 tag 與來源樹決定 Windows 補傳規則並檢查最低支援版本（G5）")
+    backfill_plan.add_argument("--tag", required=True)
+    backfill_plan.add_argument("--source-root", type=Path, required=True)
+    backfill_plan.add_argument("--github-env", type=Path)
+    backfill_plan.set_defaults(handler=_cmd_backfill_plan)
 
     list_rc = commands.add_parser("list-rc", help="從 gh release list JSON 選出同版已發布 prerelease")
     list_rc.add_argument("--version-file", type=Path, required=True)

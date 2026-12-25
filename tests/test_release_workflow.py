@@ -628,7 +628,7 @@ def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool
     version = FAKE_VERSION
     tag = f"v{version}"
     release = tmp_path / "release"
-    release.mkdir()
+    release.mkdir(parents=True)
     work = tmp_path / "work"
     (work / "dist").mkdir(parents=True)
     for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py"):
@@ -1112,7 +1112,7 @@ def _stage_upload_work(
     tamper_asset: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     release = tmp_path / "release"
-    release.mkdir()
+    release.mkdir(parents=True)
     work = tmp_path / "work"
     (work / "dist").mkdir(parents=True)
     for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py"):
