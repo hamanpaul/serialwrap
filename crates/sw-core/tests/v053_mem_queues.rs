@@ -267,11 +267,6 @@ fn m1_mixed_lane_priority_order_unchanged() {
 // M2：按需成長、上限不變、用完歸還
 // ---------------------------------------------------------------------------------------------------------------
 
-#[cfg(unix)]
-use sw_pal::clock::posix::NativeClock;
-#[cfg(windows)]
-use sw_pal::clock::windows::NativeClock;
-
 /// 依賴 RX（epoch 1、rx_seq 100）的登入結果：在 current_epoch 為 1、processed 未到 100 時進入 stash／pending／deferred。
 fn dependent(n: u64) -> ControlEvent {
     ControlEvent::LoginFinished {
@@ -284,10 +279,10 @@ fn dependent(n: u64) -> ControlEvent {
 
 /// 以實際時鐘收到期限為止（依賴未就緒的事件被收進暫存佇列；期限到回 `None`）。回傳期間取出的項目數。
 fn absorb_until_idle(mb: &mut Mailbox, ms: u64) -> usize {
-    let clock = NativeClock;
+    let clock = sw_pal::native().clock;
     let mut n = 0;
     while mb
-        .recv_next((1, 0), Some(1), Some(clock.mono_ns() + ms * 1_000_000), &clock)
+        .recv_next((1, 0), Some(1), Some(clock.mono_ns() + ms * 1_000_000), &*clock)
         .is_some()
     {
         n += 1;
@@ -426,9 +421,9 @@ fn m2_deferred_control_grows_to_cap_and_returns_capacity() {
     assert!(matches!(ctl.try_send(tick_count(1)), Err(TrySendError::Full(_))), "lane 滿載應回 Full");
 
     // 換 epoch：舊 epoch 依賴立即釋放；全部取出（不得丟棄）。
-    let clock = NativeClock;
+    let clock = sw_pal::native().clock;
     let mut released = 0;
-    while let Some(item) = mb.recv_next((1, 0), Some(2), Some(clock.mono_ns() + 30_000_000), &clock) {
+    while let Some(item) = mb.recv_next((1, 0), Some(2), Some(clock.mono_ns() + 30_000_000), &*clock) {
         assert!(matches!(item, MailboxItem::Control(ControlEvent::LoginFinished { .. })));
         released += 1;
     }
