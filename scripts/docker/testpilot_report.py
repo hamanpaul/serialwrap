@@ -1,4 +1,4 @@
-"""容器假板 TestPilot 候選核對（C8）與 86 支逐支結果彙整（純邏輯，可單測）。
+"""容器假板 TestPilot 候選核對（C8）與逐支結果彙整（純邏輯，可單測）。
 
 契約要點（v0.5.3 裁決「TestPilot 與實機案例（A6）」）：
 - 動態自 ``serialwrap_regression`` 與 ``serialwrap_reliability`` 兩個 registry 盤點全部案例
@@ -74,6 +74,14 @@ CONTAINER_UNSUPPORTED_REASONS: dict[str, tuple[str, str]] = {
     "f9-brcm-spaced-prompt-reboot-login": (
         "env_unsupported:container_no_real_reboot",
         "環境不支援：需要 BRCM 實板重開證明（容器內 boot_id 不變，C4）",
+    ),
+    "f9-uboot-interrupt-not-ready": (
+        "env_unsupported:container_no_uboot",
+        "環境不支援：需要實板重開並中斷 autoboot 停在 U-Boot（容器內 boot_id 不變，C4）",
+    ),
+    "f9-reboot-boot-interrupt-lease": (
+        "env_unsupported:container_no_uboot",
+        "環境不支援：需要實板重開並在倒數窗內中斷 autoboot（容器內 boot_id 不變，C4）",
     ),
     "p1-rst-reboot": (
         "env_unsupported:container_no_real_reboot",
@@ -479,7 +487,7 @@ def verify_topology_profiles(profiles: Any, expected_sha: str) -> list[str]:
 
 
 def discover_case_catalog() -> list[dict[str, Any]]:
-    """動態載入兩個 TestPilot plugin registry，回傳完整案例目錄（不寫死 86 支）。"""
+    """動態載入兩個 TestPilot plugin registry，回傳完整案例目錄（不寫死數量）。"""
     from serialwrap_regression import core as reg_core
     from serialwrap_reliability import core as rel_core
 

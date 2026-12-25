@@ -34,10 +34,10 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case（�
 
 ## 沒有實機時怎麼跑（容器假板）
 
-沒有接上真實板卡，或不想中斷主機正式 `serialwrap` daemon 時，可使用封閉容器假板對任一候選 release bundle（例如 0.5.2＋）重複執行 `serialwrap_regression`、`serialwrap_reliability`（realhw）與 `rm-topo` 全部 86 支案例彙整：
+沒有接上真實板卡，或不想中斷主機正式 `serialwrap` daemon 時，可使用封閉容器假板對任一候選 release bundle（例如 0.5.2＋）重複執行 `serialwrap_regression`、`serialwrap_reliability`（realhw）與 `rm-topo` 全部案例並彙整：
 
 ```bash
-# 完整 86 支（自動分片執行容器假板與主機側 rm-topo 五拓樸，產出 JSON 與 Markdown 總報表）
+# 全部案例（自動分片執行容器假板與主機側 rm-topo 五拓樸，產出 JSON 與 Markdown 總報表）
 scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --out <報告目錄>
 
 # 只跑單一套件或指定案例（支援重複帶 --case）
