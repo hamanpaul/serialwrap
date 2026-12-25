@@ -1778,6 +1778,37 @@ fn i325_r7_recover_end_evaluates_before_starting_queue() {
     assert_eq!(error_code_of(&h, &cmd).as_deref(), Some("FLUSHED_BY_RECOVERY"));
 }
 
+/// V053-e8ed05a-1（R7）：lease 已過期、收回它的 Tick 還沒到（續約後 `LeaseExpiry` timer 不重排，視窗最長約 1 秒）時送達的
+/// 可信 human 命令——出列之前先結束過期的 lease 並評估，板子停在 `=> ` 就沖刷，不送進 U-Boot。改壞 `start_next` 開頭的到期
+/// 檢查即紅。
+#[test]
+fn i325_r7_expired_lease_evaluated_before_dequeue() {
+    let mut h = async_rebooted();
+    let r = open(&mut h, "agent", 30.0, true);
+    let id = s(&r, "interactive_id").expect("interactive_id");
+    feed_rx(&mut h, BANNER);
+    feed_rx(&mut h, COUNTDOWN);
+    let grant = send_grant(&mut h, &id, " ");
+    let epoch = h.epoch();
+    h.feed(ControlEvent::OpFinished {
+        op_id: grant.op_id,
+        epoch,
+        outcome: OpOutcome::Sent { bytes: 1 },
+        after_rx_seq: None,
+    });
+    feed_rx(&mut h, UBOOT_PROMPT);
+    let deadline = h.core.active_lease().expect("lease 已開").deadline();
+    let now = h.clock.mono_ns();
+    h.clock
+        .advance(Duration::from_nanos(deadline.saturating_sub(now) + 1));
+    assert!(h.core.active_lease().is_some(), "前置：過期但還沒收回");
+    let (cmd, mut fx) = human_command(&mut h, "echo hi");
+    fx.extend(h.advance(Duration::from_secs(260)));
+    assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "零 TX");
+    assert_eq!(h.public()["last_error"], PyValue::from(STUCK));
+    assert_eq!(error_code_of(&h, &cmd).as_deref(), Some("FLUSHED_BY_RECOVERY"));
+}
+
 /// V053-258d873-2（BC-37 U5）：READY 再確認發現板子停在 `=> ` 而收斂時，排隊的 human 命令沖刷，之後板子開到 Linux 回 READY
 /// 也不得重放；正在跑的命令不受影響。改壞 `converge_bootloader_stuck` 的沖刷（只看收斂前是不是 READY）即紅。
 #[test]
