@@ -549,3 +549,45 @@ fn stop_for_revert_with_no_daemon_returns_the_hold_for_the_caller_to_release() {
     let actions: Vec<String> = t.service().actions().into_iter().map(|a| a.1).collect();
     assert_eq!(actions, ["hold_autostart"], "沒有 daemon 時 hold 仍由呼叫端負責撤銷");
 }
+
+// ---- run_update／run_rollback 的直接成功路徑 -----------------------------------------------------
+
+fn current_version_of(t: &TestEnv) -> String {
+    sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version
+}
+
+#[test]
+fn run_update_completes_directly_and_reports_each_step_with_a_complete_backup() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let bundle = t.bundle_dir();
+    let report = t.with_cli_ctx(|ctx| sw_cli::rollback::run_update(ctx, &bundle, &SupervisionMode::WindowsTask, false, false));
+    assert!(report.ok, "{report:?}");
+    assert_eq!((report.op, report.from_version.as_deref(), report.to_version.as_str()), ("update", Some("0.4.0"), CURRENT_VERSION));
+    let steps: Vec<&str> = report.steps.iter().map(|st| st.step.as_str()).collect();
+    assert_eq!(
+        steps,
+        ["lock", "verify", "safety_check", "stop_supervisor", "confirm_released", "backup_and_switch", "start_and_verify"]
+    );
+    assert!(report.steps.iter().all(|st| st.ok));
+    assert_eq!(current_version_of(&t), CURRENT_VERSION);
+    assert!(report.backup_dir.as_ref().is_some_and(|dir| dir.join("manifest.json").exists()), "備份必須完整寫入");
+}
+
+#[test]
+fn run_rollback_without_a_previous_version_reports_unavailable_through_the_locked_wrapper() {
+    let t = TestEnv::windows().with_install_root().with_current("0.4.0", None);
+    let report = t.with_cli_ctx(|ctx| sw_cli::rollback::run_rollback(ctx, false, false));
+    assert!(!report.ok);
+    assert_eq!(report.op, "rollback");
+    assert_eq!(report.error_code, Some("INVALID_ARGS"));
+    assert_eq!(report.reason.as_deref(), Some("rollback_unavailable"));
+    assert_eq!(report.message.as_deref(), Some("沒有可回滾的 Previous 版本（未記錄 previous）"));
+    assert_eq!(current_version_of(&t), "0.4.0");
+}

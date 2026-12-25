@@ -852,3 +852,107 @@ fn on_demand_update_times_out_when_autostart_lock_is_held_while_stopping() {
     assert_eq!(current_version(&t), "0.4.0");
     assert!(t.journal_json().is_none());
 }
+
+// ---- 回滾所依據的 Previous 備份被改壞 --------------------------------------------------------------
+
+fn previous_backup_dir(t: &TestEnv) -> std::path::PathBuf {
+    std::path::PathBuf::from(sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().backup_dir.unwrap())
+}
+
+fn rewrite_json(path: &std::path::Path, edit: impl FnOnce(&mut sw_proto::pyjson::PyDict)) {
+    let PyValue::Dict(mut d) = sw_proto::pyjson::loads(&std::fs::read_to_string(path).unwrap()).unwrap() else { panic!("不是物件") };
+    edit(&mut d);
+    std::fs::write(path, sw_proto::pyjson::dumps_dict(&d, &sw_proto::pyjson::DISK_STABLE)).unwrap();
+}
+
+/// 依備份目錄裡實際的檔案內容重寫 manifest 的雜湊（讓「只有目標欄位壞掉」的案例不先被雜湊檢查擋下）。
+fn rehash_manifest(dir: &std::path::Path) {
+    rewrite_json(&dir.join("manifest.json"), |d| {
+        if let Some(PyValue::List(files)) = d.0.get_mut("files") {
+            for item in files.iter_mut() {
+                if let PyValue::Dict(entry) = item {
+                    let relative = entry.get("relative").and_then(|v| v.as_str()).unwrap().to_string();
+                    entry.insert("sha256", PyValue::Str(sha256_hex(std::fs::read(dir.join(&relative)).unwrap())));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn rollback_refuses_each_kind_of_damaged_previous_backup_without_touching_anything() {
+    type Damage = fn(&TestEnv, &std::path::Path);
+    let cases: Vec<(&str, Damage, &str)> = vec![
+        ("manifest 頂層不是物件", |_, dir| std::fs::write(dir.join("manifest.json"), "[1]").unwrap(), "備份 manifest 頂層必須為物件"),
+        ("manifest 缺 files", |_, dir| rewrite_json(&dir.join("manifest.json"), |d| { d.0.shift_remove("files"); }), "備份 manifest 缺少 files 清單"),
+        ("files 項目不是物件", |_, dir| rewrite_json(&dir.join("manifest.json"), |d| d.insert("files", PyValue::List(vec![PyValue::Str("x".into())]))), "備份 manifest files 項目必須為物件"),
+        (
+            "files 項目路徑越界",
+            |_, dir| rewrite_json(&dir.join("manifest.json"), |d| {
+                d.insert("files", PyValue::List(vec![PyValue::Dict(sw_proto::pyjson::PyDict::from_pairs(vec![
+                    ("relative".into(), PyValue::Str("../escape".into())),
+                    ("sha256".into(), PyValue::Str("0".repeat(64))),
+                ]))]));
+            }),
+            "備份 manifest 含有越界檔案路徑",
+        ),
+        ("備份檔案被改", |_, dir| std::fs::write(dir.join("config.yaml"), b"tampered").unwrap(), "備份檔案雜湊不符："),
+        (
+            "registration.json 不是物件",
+            |_, dir| {
+                std::fs::write(dir.join("registration.json"), "[1]").unwrap();
+                rehash_manifest(dir);
+            },
+            "registration.json 頂層必須為物件",
+        ),
+        (
+            "registration.json 缺 mode",
+            |_, dir| {
+                rewrite_json(&dir.join("registration.json"), |d| { d.0.shift_remove("mode"); });
+                rehash_manifest(dir);
+            },
+            "journal 欄位 mode 缺少或非字串",
+        ),
+        (
+            "registration.json 的 running 不是布林",
+            |_, dir| {
+                rewrite_json(&dir.join("registration.json"), |d| d.insert("running", PyValue::Str("yes".into())));
+                rehash_manifest(dir);
+            },
+            "journal 欄位 running 缺少或非布林",
+        ),
+        (
+            "registration.json 的 enabled 型別錯",
+            |_, dir| {
+                rewrite_json(&dir.join("registration.json"), |d| d.insert("enabled", PyValue::Str("yes".into())));
+                rehash_manifest(dir);
+            },
+            "journal 欄位 enabled 必須為布林或 null",
+        ),
+        ("備份目錄不在 backups 底下", |t, _| {
+            let outside = t.home().join("elsewhere-backup");
+            std::fs::create_dir_all(&outside).unwrap();
+            let current = std::fs::read_to_string(&t.root().current_file).unwrap();
+            let old = previous_backup_dir(t).to_string_lossy().replace('\\', "\\\\");
+            let new = outside.to_string_lossy().replace('\\', "\\\\");
+            t.write_file(&t.root().current_file, current.replace(&old, &new).as_bytes());
+        }, "Previous 備份目錄不在 install root/backups 內"),
+    ];
+    for (name, damage, message) in cases {
+        let t = rb();
+        let dir = previous_backup_dir(&t);
+        damage(&t, &dir);
+        let current_before = std::fs::read(&t.root().current_file).unwrap();
+        let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+        assert_eq!(rc, 2, "{name}：{j:?}");
+        assert_eq!(
+            (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+            ("CHECKSUM_VERIFY_FAILED", "rollback_verify", "backup_incomplete"),
+            "{name}"
+        );
+        assert!(s(&j, "message").contains(message), "{name}：訊息應含「{message}」：{j:?}");
+        assert!(acts(&t).is_empty(), "{name}：不得動監管項");
+        assert_eq!(std::fs::read(&t.root().current_file).unwrap(), current_before, "{name}：current 不得被改");
+        assert!(t.journal_json().is_none(), "{name}");
+    }
+}
