@@ -475,3 +475,77 @@ fn restore_systemd_system_unit_goes_through_sudo_and_reports_each_failing_step()
     let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
     assert_eq!(message, "systemd-system daemon-reload 失敗");
 }
+
+// ---- stop_for_revert -------------------------------------------------------------------------
+
+use sw_cli::graceful_stop::StopFailure;
+use sw_cli::rollback::RevertStop;
+
+fn revert_stop(t: &TestEnv, mode: SupervisionMode, endpoint: &str) -> Result<RevertStop, StopFailure> {
+    t.with_cli_ctx(|ctx| sw_cli::rollback::stop_for_revert(ctx, &mode, endpoint, false, "update_revert"))
+}
+
+#[test]
+fn stop_for_revert_on_demand_fails_when_autostart_lock_is_held_by_someone_else() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_supervisor_state("on-demand", false, false)
+        .with_autostart_lock_holder(None);
+    let socket = t.default_socket();
+    let err = revert_stop(&t, SupervisionMode::OnDemand, &socket).expect_err("拿不到 autostart.lock 不得回退");
+    match err {
+        StopFailure::Hold(result) => {
+            assert_eq!(result.error_code, Some("TIMEOUT"));
+            assert_eq!(result.action, "hold_autostart");
+            assert_eq!(result.hint.as_deref(), Some("無法取得 autostart.lock；請稍後重試"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(t.clock().elapsed() >= std::time::Duration::from_secs(15), "必須等滿鎖逾時");
+}
+
+#[test]
+fn stop_for_revert_with_unknown_daemon_presence_releases_the_hold_and_refuses() {
+    let t = TestEnv::posix().with_install_root().with_supervisor_state("systemd-user", true, true);
+    let socket = t.default_socket();
+    let t = t.with_rpc_refused(&socket);
+    t.procs().fail();
+    let err = revert_stop(&t, SupervisionMode::SystemdUser, &socket).expect_err("狀態不明不得當成已釋放");
+    match err {
+        StopFailure::Handoff(sw_cli::graceful_stop::HandoffError::Unconfirmed { code, probe, outcome, pids }) => {
+            assert_eq!((code.as_str(), probe, outcome), ("DEVICE_STILL_HELD", "proc_scan", "unknown"));
+            assert!(pids.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    let actions: Vec<String> = t.service().actions().into_iter().map(|a| a.1).collect();
+    assert_eq!(actions, ["hold_autostart", "release_autostart:true"], "取得的 hold 必須在拒絕前撤銷");
+}
+
+#[test]
+fn stop_for_revert_reports_hold_release_failure_instead_of_the_unknown_presence() {
+    let t = TestEnv::posix().with_install_root().with_supervisor_state("systemd-user", true, true);
+    let socket = t.default_socket();
+    let t = t.with_rpc_refused(&socket);
+    t.procs().fail();
+    t.service().respond(ServiceResult { ok: true, mode: "systemd-user".into(), action: "hold_autostart".into(), rc: Some(0), stdout: None, stderr: None, error_code: None, hint: None, phase: None });
+    t.service().respond(ServiceResult { ok: false, mode: "systemd-user".into(), action: "release_autostart".into(), rc: Some(1), stdout: None, stderr: None, error_code: Some("INTERNAL_ERROR"), hint: Some("cannot release".into()), phase: None });
+    let err = revert_stop(&t, SupervisionMode::SystemdUser, &socket).expect_err("撤銷 hold 失敗必須回報");
+    match err {
+        StopFailure::Hold(result) => assert_eq!(result.hint.as_deref(), Some("cannot release")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn stop_for_revert_with_no_daemon_returns_the_hold_for_the_caller_to_release() {
+    let t = TestEnv::posix().with_install_root().with_supervisor_state("systemd-user", true, true);
+    let socket = t.default_socket();
+    let t = t.with_rpc_refused(&socket);
+    match revert_stop(&t, SupervisionMode::SystemdUser, &socket).unwrap() {
+        RevertStop::Absent { hold: Some(hold) } => assert_eq!(hold.mode, SupervisionMode::SystemdUser),
+        other => panic!("{other:?}"),
+    }
+    let actions: Vec<String> = t.service().actions().into_iter().map(|a| a.1).collect();
+    assert_eq!(actions, ["hold_autostart"], "沒有 daemon 時 hold 仍由呼叫端負責撤銷");
+}

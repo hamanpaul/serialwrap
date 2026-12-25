@@ -532,3 +532,74 @@ fn update_reverts_when_supervisor_refuses_to_start_the_new_version() {
     assert_eq!((s(&j, "error_code"), s(&j, "message")), ("INTERNAL_ERROR", "task start refused"));
     assert_reverted_to_old(&t, &j, "supervisor_start_failed");
 }
+
+// ---- 安全檢查階段的 endpoint 與快照失敗 --------------------------------------------------------
+
+fn win_idle_update() -> TestEnv {
+    TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, false)
+}
+
+#[test]
+fn windows_update_refuses_when_no_default_loopback_port_can_be_bound() {
+    let t = win_idle_update().with_rpc_listen(std::sync::Arc::new(MockRpcListenerFactory::with_filter(|_| false)));
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INVALID_ARGS", "update_safety_check", "no_available_default_port")
+    );
+    assert!(s(&j, "message").starts_with("TCP 埠 48700–49151 都無法 bind"), "{j:?}");
+    assert!(acts(&t).is_empty(), "拒絕前不得動監管項");
+    assert!(t.journal_json().is_none(), "拒絕後 journal 必須清除");
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+#[test]
+fn update_refuses_non_loopback_endpoint_before_any_effect() {
+    let t = win_idle_update();
+    let (rc, j, _) = run_json(&t, &["--endpoint", "tcp://10.1.2.3:48700", "setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("REMOTE_NOT_SUPPORTED", "update_safety_check", "endpoint_not_local")
+    );
+    assert!(s(&j, "message").contains("tcp://10.1.2.3:48700"), "{j:?}");
+    assert!(acts(&t).is_empty());
+    assert!(t.journal_json().is_none());
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+#[test]
+fn update_snapshot_write_failure_is_reported_as_journal_failure_and_keeps_the_journal() {
+    let t = win_idle_update().with_fs_fault_write_suffix("original.json");
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "journal_step")),
+        ("INTERNAL_ERROR", "update_journal", "journal_write_failed", "snapshot_taken")
+    );
+    assert!(s(&j, "message").contains("original.json"), "{j:?}");
+    assert!(acts(&t).is_empty());
+    assert_eq!(current_version(&t), "0.4.0");
+    assert!(t.journal_json().is_some(), "交易已開始：journal 留給下次 setup 復原");
+}
+
+#[test]
+fn update_refuses_to_overwrite_a_corrupt_existing_version_directory() {
+    let t = win_idle_update();
+    let dir = t.root().versions.join(CURRENT_VERSION);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("bin/serialwrap.exe"), b"corrupt").unwrap();
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase")), ("CHECKSUM_VERIFY_FAILED", "update_verify"));
+    assert_eq!(s(&j, "message"), "已存在的版本目錄驗證失敗，拒絕覆寫");
+    assert_eq!(std::fs::read(dir.join("bin/serialwrap.exe")).unwrap(), b"corrupt", "既有目錄不得被覆寫");
+    assert!(acts(&t).is_empty());
+    assert_eq!(current_version(&t), "0.4.0");
+}
