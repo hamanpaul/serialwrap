@@ -282,6 +282,9 @@ pub struct CommandRegistry {
     admission: OnceLock<Arc<AdmissionGate>>,
     /// 0.5.3 D2 P6：完成命令的大量輸出落地檔目錄（未掛上＝全部留記憶體，同修正前）。
     spool: OnceLock<Arc<Spool>>,
+    /// 測試替身：`complete` 寫入結果並放鎖之後（呼叫端已查得到終態）呼叫，用來在這一刻注入 RX。
+    #[cfg(feature = "test-fakes")]
+    completed_hook: OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
 /// 驗證原始 `expect_reboot` RPC 值，並拒絕 interactive lease 模式。
@@ -319,7 +322,15 @@ impl CommandRegistry {
             inner: Mutex::new(RegistryInner::default()),
             admission: OnceLock::new(),
             spool: OnceLock::new(),
+            #[cfg(feature = "test-fakes")]
+            completed_hook: OnceLock::new(),
         })
+    }
+
+    /// 測試替身：設定命令終結後的回呼（只可一次）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_completed_hook_for_test(&self, hook: Box<dyn Fn(&str) + Send + Sync>) {
+        assert!(self.completed_hook.set(hook).is_ok(), "completed hook 只可設定一次");
     }
 
     /// 0.5.3 D2 P6：掛上落地檔目錄（只可一次；之後完成的命令才落地）。
@@ -654,6 +665,13 @@ impl CommandRegistry {
             .in_flight
             .retain(|_, active_cmd_id| active_cmd_id != cmd_id);
         evict_history_locked(&mut inner);
+        #[cfg(feature = "test-fakes")]
+        {
+            drop(inner);
+            if let Some(hook) = self.completed_hook.get() {
+                hook(cmd_id);
+            }
+        }
     }
 
     /// 取消命令；取消只更新紀錄，不中止正在執行的 worker。

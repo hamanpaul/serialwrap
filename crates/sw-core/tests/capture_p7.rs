@@ -246,6 +246,38 @@ fn foreground_rx_is_not_captured_and_counts_match_python_rules() {
     );
 }
 
+/// 呼叫端一查得到命令完成，之後到達的 RX 就不是前景輸出，必須記進 agent log。原本先寫入完成結果、事件結尾才發布
+/// 「非前景」：actor 剛好在兩者之間被排程暫停時（黑箱 `test_capture_skips_foreground` 偶發紅），這段 RX 會漏記。
+/// 這裡在結果寫入後、actor 繼續之前注入一行，重現最壞的順序。
+#[test]
+fn rx_right_after_command_is_visibly_done_is_captured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logs").to_string_lossy().into_owned();
+    let h = rig_with_log_dir(&dir);
+    let start = h.request(SessionRequest::LogStart);
+    let path = start["log_path"].as_str().unwrap().to_string();
+    h.dev
+        .on_tx_reply(b"echo fg\n", b"echo fg\r\nSECRET-FG\r\nroot@t:/# ");
+    let (dev, rx) = (h.dev.clone(), h.rx.clone());
+    h.registry_for_test().set_completed_hook_for_test(Box::new(move |_cmd_id| {
+        let before = rx.total_bytes();
+        dev.push_rx(b"after-done\r\n");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rx.total_bytes() == before {
+            assert!(std::time::Instant::now() < deadline, "reader 沒有處理注入的 RX");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }));
+    let id = h.submit_ok("echo fg");
+    h.wait_done(&id);
+    let _ = h.request(SessionRequest::LogStop);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        sw_pal::fs_ops::text_mode_bytes("after-done\n"),
+        "完成之後的 RX 要記、命令期間的輸出不記"
+    );
+}
+
 #[test]
 fn no_drop_under_burst() {
     // 10000 個 chunk 連續 RX：檔案內容＝byte_count＝輸入 clean_text 總長（reader 端同步寫入，不經 actor 佇列）。

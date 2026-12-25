@@ -2126,12 +2126,7 @@ impl SessionCore {
         self.drain_fx_buf(&mut effects.0);
         // P7 Task 10／16-wire：發布命令或有效 replay_hold 的忙碌狀態（合併裁決 D8、EVT-D-L1）。
         // interactive open／send 本身不計前景命令；狀態供 reader agent log 與 EventEngine 共用。
-        let busy = self.foreground_busy();
-        self.capture_observer.set_foreground_busy(busy);
-        if busy != self.published_foreground_busy {
-            self.published_foreground_busy = busy;
-            self.deps.fence.with(|f| f.foreground_busy = busy);
-        }
+        self.publish_foreground_busy();
         effects
     }
 
@@ -10679,6 +10674,9 @@ impl SessionCore {
         }
         let grant = self.foreground.take().expect("已確認前景");
         self.foreground_reboot = false;
+        // 結果一寫進 registry，呼叫端就查得到「完成」並可能接著產生輸出：先發布「非前景」再結算，否則 actor 在兩者之間
+        // 被排程暫停時，這段 RX 會被當成命令輸出而漏記 agent log（也不觸發事件規則）。之後若建立回放 hold，事件結尾會再發布。
+        self.publish_foreground_busy();
         let suspended = PendingOp::self_test_suspend_token(pending.as_ref());
         let mut effects = Vec::new();
         match pending {
@@ -10771,6 +10769,16 @@ impl SessionCore {
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
+    }
+
+    /// 發布命令或有效 `replay_hold` 的忙碌狀態給 reader 端的 agent log 與 EventEngine（P7 Task 10／16-wire）。
+    fn publish_foreground_busy(&mut self) {
+        let busy = self.foreground_busy();
+        self.capture_observer.set_foreground_busy(busy);
+        if busy != self.published_foreground_busy {
+            self.published_foreground_busy = busy;
+            self.deps.fence.with(|f| f.foreground_busy = busy);
+        }
     }
 
     /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別，見 `PendingOp::class_label`；F3 起不帶 panic 本文）記一筆警告並轉
