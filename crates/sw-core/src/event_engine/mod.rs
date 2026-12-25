@@ -336,6 +336,17 @@ impl EventEngine {
         }
     }
 
+    /// 只供測試（test-fakes）：目前 dispatcher 的 worker 執行緒觀察點；未啟動或已停止時 `None`（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    pub fn dispatcher_worker_probe_for_test(&self) -> Option<dispatcher::WorkerProbe> {
+        self.core
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(Dispatcher::worker_probe_for_test)
+    }
+
     /// close_intake（若未呼叫）→ dispatcher.stop(deadline)（SC-11 細化）；逾時終止者經 `deps.warn` WARNING。
     pub fn stop(&self, deadline: std::time::Instant) -> DispatcherStopReport {
         self.close_intake();

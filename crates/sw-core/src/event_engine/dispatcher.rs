@@ -155,6 +155,52 @@ struct Shared {
     env: Arc<dyn SysEnv>,
     clock: Arc<dyn Clock>,
     max: usize,
+    /// 只供測試（test-fakes）：存活的 worker 執行緒數與峰值（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    probe: WorkerProbe,
+    /// 只供測試（test-fakes）：下一次建立 worker 執行緒時模擬 `Builder::spawn()` 失敗（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    fail_next_spawn: std::sync::atomic::AtomicBool,
+}
+
+/// 只供測試（test-fakes）：worker 執行緒的存活數與峰值；dispatcher 停止後仍可讀（v053 M4）。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Default)]
+pub struct WorkerProbe(Arc<WorkerCounts>);
+
+#[cfg(feature = "test-fakes")]
+#[derive(Default)]
+struct WorkerCounts {
+    live: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "test-fakes")]
+impl WorkerProbe {
+    /// 目前存活（已進入執行緒主體、尚未結束）的 worker 數。
+    pub fn live(&self) -> usize {
+        self.0.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// 曾同時存活的 worker 數最大值。
+    pub fn peak(&self) -> usize {
+        self.0.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn enter(&self) -> WorkerGuard {
+        use std::sync::atomic::Ordering;
+        let now = self.0.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        WorkerGuard(self.clone())
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+struct WorkerGuard(WorkerProbe);
+
+#[cfg(feature = "test-fakes")]
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        (self.0).0.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 可回報失敗的 emit（Python `event_emit=self._log.write`：寫檔例外穿出 `_emit`）。`Err` 內容僅供診斷。
@@ -361,6 +407,10 @@ impl Dispatcher {
             env,
             clock,
             max: per_daemon_max,
+            #[cfg(feature = "test-fakes")]
+            probe: WorkerProbe::default(),
+            #[cfg(feature = "test-fakes")]
+            fail_next_spawn: std::sync::atomic::AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::sync_channel::<Job>(max);
         let rx = Arc::new(Mutex::new(rx));
@@ -369,16 +419,21 @@ impl Dispatcher {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name(format!("event-dispatch-{n}"))
-                .spawn(move || loop {
-                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    match job {
-                        Ok(job) => {
-                            let shared = &shared;
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                shared.run_handler(job.fire, job.line)
-                            }));
+                .spawn(move || {
+                    #[cfg(feature = "test-fakes")]
+                    let _guard = shared.probe.enter();
+                    loop {
+                        let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        match job {
+                            Ok(job) => {
+                                let shared = &shared;
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        shared.run_handler(job.fire, job.line)
+                                    }));
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
                 })
                 .expect("spawn event-dispatch worker");
@@ -429,6 +484,36 @@ impl Dispatcher {
         if !matches!(sent, Some(Ok(()))) {
             self.shared.release(&rule_id);
         }
+    }
+
+    /// 只供測試（test-fakes）：同 [`Dispatcher::start`]，閒置 worker 的收回期限改為 `idle_ttl`（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    pub fn start_with_idle_ttl_for_test(
+        per_daemon_max: usize,
+        spawner: Arc<dyn HandlerSpawner>,
+        counters: Arc<CounterStore>,
+        emit: Arc<dyn Fn(PyDict) + Send + Sync>,
+        env: Arc<dyn SysEnv>,
+        clock: Arc<dyn Clock>,
+        idle_ttl: Duration,
+    ) -> Self {
+        // 紅燈前置：修正前的 dispatcher 啟動即建滿 worker、從不收回，`idle_ttl` 無作用。
+        let _ = idle_ttl;
+        Self::start(per_daemon_max, spawner, counters, emit, env, clock)
+    }
+
+    /// 只供測試（test-fakes）：worker 執行緒的存活數觀察點（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    pub fn worker_probe_for_test(&self) -> WorkerProbe {
+        self.shared.probe.clone()
+    }
+
+    /// 只供測試（test-fakes）：下一次建立 worker 執行緒時模擬 `Builder::spawn()` 失敗（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    pub fn fail_next_worker_spawn_for_test(&self) {
+        self.shared
+            .fail_next_spawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 冪等；之後 `dispatch()` 直接丟棄（不 spawn、不計 fire_count），已在跑的 handler 不受影響（R1-F2）。
