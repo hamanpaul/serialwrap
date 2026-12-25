@@ -9473,8 +9473,9 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         // issue 325（BC-38 R3、R4）：reboot 恢復的被動等待段（沒有 login run）帶 allow_attached 走 boot_interrupt 救援
-        // 判定；其他 RECOVERING 照舊回 SESSION_RECOVERING。
-        if self.state == SessionState::Recovering && !(allow_attached && self.reboot_passive_wait())
+        // 判定；其他 RECOVERING 與 human owner（R9）照舊回 SESSION_RECOVERING。
+        if self.state == SessionState::Recovering
+            && !(allow_attached && !owner.starts_with("human:") && self.reboot_passive_wait())
         {
             return vec![Effect::Reply(
                 reply,

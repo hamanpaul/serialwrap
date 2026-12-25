@@ -757,7 +757,7 @@ impl SessionCore {
     }
 
     /// BC-38 R1／R3：開機週期內帶 allow_attached 的 open 走救援判定——回 `recovery_mode:true`、`boot_interrupt:true`，期限
-    /// 上限 [`MAX_RECOVERY_LEASE_S`]。不看 RX 尾行：開機證據等待中（還沒有 banner）也授予，倒數窗內不必等 banner 才開。
+    /// 上限 [`MAX_RECOVERY_LEASE_S`]。只給 agent（呼叫端已排除 human owner，R9）。不看 RX 尾行：開機證據等待中（還沒有 banner）也授予，倒數窗內不必等 banner 才開。
     ///
     /// - READY 再確認的 login run 在途（R1）→ `SESSION_INTERACTIVE_BUSY`（同 ATTACHED 的 readiness run 規則，不讓 lease 的
     ///   按鍵與 probe 交錯）；RECOVERING 有 login run 時由呼叫端回 `SESSION_RECOVERING`（R4）。
@@ -787,16 +787,13 @@ impl SessionCore {
             return Err(self.selector_error("SESSION_BUSY"));
         }
         let clamped = timeout_s.min(MAX_RECOVERY_LEASE_S);
-        let revoke = !owner.starts_with("human:");
         let mut soft_preempted = false;
         let id = match self.lease.as_ref() {
             None => {
-                if revoke {
-                    self.revoke_replay();
-                }
+                self.revoke_replay();
                 self.open_lease_full(owner, clamped, true, false, now)
             }
-            Some(existing) if existing.is_human() && !owner.starts_with("human:") => {
+            Some(existing) if existing.is_human() => {
                 let human_active = self
                     .lease_context_now(now)
                     .get("human_active")
@@ -921,8 +918,10 @@ impl SessionCore {
         now: Mono,
     ) -> Result<PyDict, PyDict> {
         // issue 325（BC-38 R1、R3）：開機週期內帶 allow_attached → boot_interrupt 救援 lease；沒有開機週期狀態的 READY
-        // （R2）與不帶 allow_attached（R9）照舊。
-        if allow_attached && (self.ready_boot_cycle(now) || self.state == SessionState::Recovering)
+        // （R2）、不帶 allow_attached 與 human owner（R9）照舊：lease 期間的保護只給 agent 的救援 lease。
+        if allow_attached
+            && !owner.starts_with("human:")
+            && (self.ready_boot_cycle(now) || self.state == SessionState::Recovering)
         {
             return self.boot_interrupt_open(owner, timeout_s, now);
         }
