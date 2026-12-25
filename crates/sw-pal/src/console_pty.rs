@@ -14,6 +14,7 @@ use crate::ConsoleKind;
 
 #[cfg(unix)]
 pub mod posix;
+pub mod scan_gate;
 #[cfg(windows)]
 pub mod windows;
 
