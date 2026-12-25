@@ -827,6 +827,26 @@ fn bc46_p4_probe_and_md5_keep_total_timeout() {
     assert!(files.get("blob.bin").is_none());
 }
 
+/// 長傳輸之後的 md5 仍是一次 N 秒的總時限，從 md5 送出才開始算：接收階段的閒置計時不延續到 md5，md5 期間的
+/// log 也不延長。256 KiB＠115200 的接收超過 N（修正前在接收階段就回 TRANSFER_TIMEOUT，到不了 md5）。
+#[test]
+fn bc46_p4_md5_after_long_receive_keeps_total_timeout() {
+    let data = data_n(256 * 1024);
+    // 基準：同一傳輸、md5 立即完成時，md5 送出的虛擬時刻＝結束時刻。
+    let (r, base, _) = run_pull(uart_caps(), Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), ok_pull(&data));
+    assert!(base.now_ns > ns_of(IDLE_N), "前提：接收時間超過 N（虛擬 {} ns）", base.now_ns);
+    // md5 停住且期間持續有 log：N 秒到即放棄。
+    let mut caps = uart_caps();
+    caps.drop_prompt_on = Some("-md5");
+    caps.log_per_wait = Some(("-md5", KLOG.to_string()));
+    let (r, sh, files) = run_pull(caps, Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"CHECKSUM_VERIFY_FAILED"}"#);
+    assert_eq!(sh.cmd_ids(), ["ft-eeeeeeee-probe", "ft-eeeeeeee-b64", "ft-eeeeeeee-md5"]);
+    assert_eq!(sh.now_ns, base.now_ns + ns_of(IDLE_N), "md5 自送出起單次等待 N 秒");
+    assert!(files.get("blob.bin").is_none());
+}
+
 /// 傳輸超過舊的總時限之後才被取消（release／recover／關機在 port 端都表現為等待被取消）：引擎在被取消的那次等待
 /// 立即返回，不再等待、不再送任何命令。
 #[test]
