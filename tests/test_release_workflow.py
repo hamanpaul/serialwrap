@@ -1223,6 +1223,39 @@ def test_g4_windows_backfill_succeeds_when_all_required_assets_present_and_verif
         assert f"  {name}\n" in sums and (release / name).is_file()
 
 
+@pytest.mark.process_rpc
+def test_g4_legacy_tag_with_listed_linux_xz_still_requires_the_xz_asset(tmp_path: Path) -> None:
+    """G4（第 2 輪）：0.5.2 的 SHA256SUMS 已宣告 Linux xz 時，缺 xz 資產必須在上傳前失敗（不得被 0.5.2 的最小集合放行）。"""
+    res, release, log = _stage_upload_work(
+        tmp_path, version="0.5.2", include_linux_xz=False, list_linux_xz_row=True, list_linux_debug_row=False,
+    )
+    assert res.returncode != 0, f"舊版已列 xz 卻缺檔必須失敗：\n{res.stdout}\n{res.stderr}"
+    assert "release upload" not in log.read_text(encoding="utf-8")
+    assert not (release / "serialwrap-0.5.2-windows-x86_64.zip").exists()
+
+
+@pytest.mark.process_rpc
+def test_g4_legacy_tag_with_listed_linux_xz_verifies_its_hash_after_upload(tmp_path: Path) -> None:
+    """G4（第 2 輪）：0.5.2 宣告了 Linux xz 且資產存在時，上傳後必須下載並核對雜湊，雜湊不符必須失敗。"""
+    ok, _release, _log = _stage_upload_work(tmp_path / "ok", version="0.5.2", list_linux_debug_row=False)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    bad, _release2, _log2 = _stage_upload_work(
+        tmp_path / "bad", version="0.5.2", list_linux_debug_row=False,
+        tamper_asset="serialwrap-0.5.2-linux-x86_64.tar.xz",
+    )
+    assert bad.returncode != 0, f"舊版 xz 雜湊不符必須失敗：\n{bad.stdout}\n{bad.stderr}"
+
+
+@pytest.mark.process_rpc
+def test_g4_legacy_tag_without_any_xz_row_still_succeeds(tmp_path: Path) -> None:
+    """G4（第 2 輪）：0.5.2 沒有 xz 列也沒有 xz 資產（舊版的正常情況）維持成功。"""
+    res, release, _log = _stage_upload_work(
+        tmp_path, version="0.5.2", include_linux_xz=False, list_linux_xz_row=False, list_linux_debug_row=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (release / "serialwrap-0.5.2-windows-x86_64.zip").is_file()
+
+
 # ---- G5：舊 tag 補傳依該版自己的規則，不支援版本於開頭拒絕並寫明最舊可補傳版本 ----
 
 
