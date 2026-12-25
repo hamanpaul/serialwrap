@@ -1887,6 +1887,60 @@ fn i415_ctrl_u_after_redisplay_within_q_reopens_after_quiet() {
     });
 }
 
+/// V053-404692d-1（issue 415 G2）：prompt 之後、靜置 Q 之內重新顯示先打的 `ec`（或換行後出現未完成的雜訊行），尾端
+/// 候選重新分類後不足；human 接著在這個 prompt 上按 Enter 送出新命令。這筆 TX 比照觀察中處理：先結掉舊行，以這筆 TX
+/// 的位置開新行，板端回顯的整行（`root@t:/# echo hi; sleep 10`）不算新行的候選。閘門關到新命令結束後的 prompt，
+/// 自該 prompt 起靜置滿 Q 才開，期間零 agent TX。Enter 在飢餓上限 C 之前、之後各一格。
+#[test]
+fn i415_enter_after_reclassified_tail_opens_new_line() {
+    // （名稱, 命令執行中先打 `ec`, 第二批距 prompt, 第二批, Enter 距 prompt, human 送出, 板端回顯）。
+    type Cell = (bool, u64, &'static str, u64, &'static [u8], &'static [u8]);
+    let cells: [(&str, Cell); 4] = [
+        ("重新顯示後 C 之後按 Enter", (true, 2 * MS, "ec", SEC, b"ho hi; sleep 10\r", b"ho hi; sleep 10\r\nhi\r\n")),
+        ("重新顯示後 C 之內按 Enter", (true, 2 * MS, "ec", 20 * MS, b"ho hi; sleep 10\r", b"ho hi; sleep 10\r\nhi\r\n")),
+        ("換行後未完成的雜訊行、C 之後按 Enter", (false, 10 * MS, "\r\nKDBG:tick:", SEC, b"sleep 10\r", b"sleep 10\r\n")),
+        ("換行後未完成的雜訊行、C 之內按 Enter", (false, 10 * MS, "\r\nKDBG:tick:", 30 * MS, b"sleep 10\r", b"sleep 10\r\n")),
+    ];
+    let cells = cells.into_iter().map(|(name, cell)| (name.to_string(), cell));
+    each_cell(cells, |what, (typed, after, batch, enter, line, echo)| {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        advance_to(h, th + SEC);
+        if typed {
+            g.human(b"ec");
+        }
+        advance_to(h, th + SEC + MS);
+        let id = submit(h, "printf X");
+        let tp = th + 5 * SEC;
+        advance_to(h, tp);
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        advance_to(h, tp + after);
+        h.inject_rx_reader_processed(batch.as_bytes());
+        advance_to(h, tp + enter);
+        let tn = g.human(line);
+        let te = tn + MS;
+        advance_to(h, te);
+        h.inject_rx_reader_processed(echo);
+        assert_eq!(h.rx.human_lines_open_for_test(), 1, "{what}：新命令的行在途");
+        assert_eq!(human_gate_timer_at(h), Some(tn + w_ns()), "{what}：計時器排在新命令的 W，沒有觀察");
+        advance_to(h, te + 900 * MS);
+        assert_waiting(h, &id, &format!("{what}：回顯＋900 ms（新命令執行中）"));
+        let tf = te + SEC;
+        advance_to(h, tf);
+        h.inject_rx_reader_processed(b"root@t:/# ");
+        advance_to(h, tf + q_ns() - 1);
+        assert_waiting(h, &id, &format!("{what}：新命令結束後的 prompt＋Q−1 ns"));
+        advance_to(h, tf + q_ns());
+        wait_agent_tx(h, &id);
+        assert_eq!(h.clock.mono_ns(), tf + q_ns(), "{what}：新命令結束後的 prompt 靜置滿 Q 開閘");
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：{record:?}");
+        assert_eq!(stdout_of(&record), "X", "{what}");
+        wait_arbitration(h, &id, "opened");
+    });
+}
+
 /// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
 ///
 /// issue 415（BC-27）：結案改在 prompt 發布後靜置滿 Q 時（不等下一批 RX）；Q−1 ns 時仍在途。
