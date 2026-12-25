@@ -695,3 +695,24 @@ fn safety_check_treats_a_dropped_probe_connection_as_an_empty_response_and_refus
     assert_eq!(detail.get("health"), Some(&PyValue::Str("unknown".into())));
     assert_eq!(detail.get("reason"), Some(&PyValue::Str("malformed_response".into())), "{detail:?}");
 }
+
+#[test]
+fn backup_state_copies_nested_profile_directories_and_hashes_every_file() {
+    let t = win();
+    let profiles = t.config_dir().join("profiles");
+    std::fs::create_dir_all(profiles.join("sub")).unwrap();
+    std::fs::write(profiles.join("top.yaml"), "a: 1\n").unwrap();
+    std::fs::write(profiles.join("sub/nested.yaml"), "b: 2\n").unwrap();
+    let root = t.root();
+    let dir = root.backups.join("run-nested");
+    t.with_cli_ctx(|ctx| sw_cli::rollback::backup_state(ctx, &root, &dir, sup(SupervisionMode::OnDemand, None, false, "ep"))).unwrap();
+    let files = manifest_files(&dir);
+    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    for expected in ["profiles/top.yaml", "profiles/sub/nested.yaml"] {
+        assert!(names.contains(&expected), "{expected} 必須入列：{names:?}");
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("profiles/sub/nested.yaml")).unwrap(), "b: 2\n");
+    for (relative, sha) in files {
+        assert_eq!(sha, sha256_hex(std::fs::read(dir.join(&relative)).unwrap()), "{relative}");
+    }
+}
