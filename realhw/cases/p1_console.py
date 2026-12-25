@@ -1,11 +1,126 @@
 """P1 console 對抗（human console 與 agent 命令共存的邊界）。"""
 from __future__ import annotations
 
+import json
 import random
+import subprocess
 import time
+from typing import Any
 
 from ..drivers import find_marker, strip_ansi
 from ..harness import Case, CaseResult, register
+
+
+def _wait_human_console_ready(ctx, human, com: str, *, timeout_s: float = 15.0, poll_s: float = 0.2) -> bool:
+    """等 human console 取得 raw interactive ownership（tmux-minicom 另確認 minicom 已繪出畫面就緒）。"""
+    deadline = time.monotonic() + timeout_s
+    owner_since: float | None = None
+    is_tmux_minicom = getattr(human, "kind", "") == "tmux-minicom"
+    while time.monotonic() < deadline:
+        cl = ctx.sw.run("session", "console-list", "--selector", com)
+        consoles = cl.get("consoles") or []
+        if any(c.get("interactive_owner") for c in consoles):
+            if not is_tmux_minicom:
+                return True
+            if owner_since is None:
+                owner_since = time.monotonic()
+            capture_fn = getattr(human, "capture", None)
+            pane = capture_fn() if callable(capture_fn) else ""
+            lower = pane.lower()
+            if "ctrl-a" in lower or "welcome to minicom" in lower or "meta-z" in lower:
+                return True
+            if (time.monotonic() - owner_since) >= 3.0 and pane.strip():
+                return True
+        time.sleep(poll_s)
+    return False
+
+
+# p1-con-busy 的判定期限（秒）：單一截止時間，涵蓋「按下 Enter」之後的所有 interactive-open 呼叫。
+BUSY_PROBE_BUDGET_S = 30.0
+BUSY_PROBE_POLL_S = 0.2
+
+
+def _busy_probe(ctx, *, budget_s: float = BUSY_PROBE_BUDGET_S, poll_s: float = BUSY_PROBE_POLL_S) -> tuple[bool, dict[str, Any]]:
+    """反覆呼叫 ``session interactive-open``，只憑 daemon 的回覆判定 human 使用中時 agent 拿不到操作權。
+
+    不讀 WAL、不查 profile、不自己判斷 prompt：human 行是否已結案由 daemon 決定。
+    回傳 ``(passed, diag)``；``diag`` 一定含 ``reply``（最後一次原始回覆）、``attempts``、``elapsed_s``，
+    FAIL 時另有 ``reason_code``／``reason``，拿到 lease 時帶 ``interactive_id``（呼叫端須收回）。
+
+    | daemon 回覆 | 處理 |
+    |---|---|
+    | ``SESSION_INTERACTIVE_BUSY``（``ok`` 非 true） | PASS（回覆處理時須仍在期限內，否則 FAIL） |
+    | ``SESSION_BUSY``，``detail.reason`` 為 ``human_line_in_flight`` 或沒有附原因 | 等 ``poll_s`` 再問；到期 → FAIL |
+    | ``ok: true`` | FAIL（agent 搶到操作權） |
+    | 其他 | FAIL，附原始回覆 |
+
+    每次呼叫的逾時不超過剩餘時間；呼叫本身逾時視為 FAIL。
+    """
+    t0 = time.monotonic()
+    deadline = t0 + budget_s
+    attempts = 0
+    reply: dict[str, Any] = {}
+    iid = ""
+
+    def _diag(**extra: Any) -> dict[str, Any]:
+        out: dict[str, Any] = {"attempts": attempts, "elapsed_s": round(time.monotonic() - t0, 3), "reply": reply}
+        if iid:
+            out["interactive_id"] = iid
+        out.update(extra)
+        return out
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, _diag(
+                reason_code="human_line_not_completed",
+                reason=f"human 行沒有結束：{budget_s:.1f}s 內 interactive-open 一直回 SESSION_BUSY",
+            )
+        attempts += 1
+        try:
+            reply = ctx.sw.run("session", "interactive-open", "--selector", "COM0",
+                               "--owner", "agent:realhw", "--timeout", "10", timeout=remaining)
+        except subprocess.TimeoutExpired:
+            reply = {}
+            return False, _diag(
+                reason_code="interactive_open_timeout",
+                reason=f"interactive-open 呼叫在剩餘 {remaining:.1f}s 的期限內沒有回覆",
+            )
+        if not isinstance(reply, dict):
+            reply = {"_raw": repr(reply)}
+        iid = str(reply.get("interactive_id") or "")
+        code = reply.get("error_code")
+        if reply.get("ok") is True:
+            return False, _diag(
+                reason_code="busy_gate_bypassed",
+                reason=f"human_active 窗內 agent 竟奪權（ok=true，interactive_id={iid or '無'}）",
+            )
+        if code == "SESSION_INTERACTIVE_BUSY":
+            # 呼叫的子行程逾時只涵蓋等待 stdout；回覆到達判定點時仍須再核對同一個截止時間，
+            # 逾期才處理到的拒絕不能算在 30 秒期限內（V053-3d2ea9a-1）。
+            if time.monotonic() >= deadline:
+                return False, _diag(
+                    reason_code="human_line_not_completed",
+                    reason=f"human 行沒有結束：拒絕回覆在 {budget_s:.1f}s 期限之後才處理到：{reply!r}",
+                )
+            return True, _diag()
+        if code == "SESSION_BUSY":
+            detail = reply.get("detail")
+            if not detail:
+                reason = None
+            elif isinstance(detail, dict):
+                reason = detail.get("reason") or None
+            else:
+                reason = f"<無法解析的 detail：{detail!r}>"
+            if reason in (None, "human_line_in_flight"):
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(poll_s, remaining))
+                continue
+        return False, _diag(
+            reason_code="busy_gate_unexpected_reply",
+            reason=f"interactive-open 回覆不在預期內（error_code={code} ok={reply.get('ok')}）：{reply!r}",
+        )
 
 
 def _case(id, title, hints=(), requires=(), destructive=False):
@@ -125,17 +240,22 @@ def p1_con_busy(ctx):
     human = _open_human(ctx, "conbusy")
     iid = ""
     try:
-        time.sleep(6)
-        human.send_text("echo BUSYCHK")  # 造 human_active（半行、不送出）
-        time.sleep(1)
-        res = ctx.sw.run("session", "interactive-open", "--selector", "COM0",
-                         "--owner", "agent:realhw", "--timeout", "10")
-        ctx.note("interactive-open.json", str(res))
-        iid = res.get("interactive_id") or ""
-        if res.get("error_code") != "SESSION_INTERACTIVE_BUSY":
-            return CaseResult("FAIL",
-                              reason=f"human_active 窗內 agent 竟奪權（error_code={res.get('error_code')} ok={res.get('ok')}）",
-                              category="test", reason_code="busy_gate_bypassed")
+        if not _wait_human_console_ready(ctx, human, "COM0", timeout_s=15.0):
+            return CaseResult("FAIL", reason="human console 未於 15s 內取得 raw interactive ownership",
+                              category="environment", reason_code="raw_ownership_not_granted")
+        # 完整送出（不留半行）：BC-27（issue 364/264）下 human 行由板子回到 prompt 結案，
+        # 結案與否完全由 daemon 判定：送出 `echo …`＋Enter 後反覆呼叫 interactive-open，
+        # SESSION_BUSY（human 行在途）就等，SESSION_INTERACTIVE_BUSY 才是 PASS（V053-87074e6-2/3）。
+        # 按鍵沒送進去時 agent 會搶到操作權（ok=true），判 FAIL 並收回 lease。
+        token = f"{random.randint(10000, 99999)}"
+        human.send_text(f"echo BUSYCHK''_{token}")
+        human.send_key("Enter")
+        passed, diag = _busy_probe(ctx)
+        iid = str(diag.get("interactive_id") or "")
+        ctx.note("interactive-open.json", json.dumps(diag, ensure_ascii=False, indent=2, default=str))
+        if not passed:
+            return CaseResult("FAIL", reason=str(diag.get("reason")), category="test",
+                              reason_code=str(diag.get("reason_code")))
         return CaseResult("PASS")
     finally:
         _close_lease(ctx, iid)  # 萬一意外拿到 lease，收回

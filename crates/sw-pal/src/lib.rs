@@ -35,6 +35,8 @@ pub mod select;
 pub mod serial;
 pub mod service_ctl;
 pub mod signal;
+pub mod spool;
+pub mod spool_fs;
 pub mod sysenv;
 #[cfg(feature = "test-fakes")]
 pub mod test_support;
@@ -307,4 +309,19 @@ fn native_console_kind(env: &dyn SysEnv) -> ConsoleKind {
 /// P3 名稱保留：`native_client()` 與 `native()` 相同（P4-T1 起的 client 組裝點）。
 pub fn native_client() -> ClientPlatform {
     native()
+}
+
+/// 計畫 C1：daemon 的組裝點——同 [`native`]，另在 POSIX 把 console 工廠包上 console 持有者掃描的事件開關
+/// （[`console_pty::GatedConsoleFactory`]）。只有 `serialwrapd` 的入口呼叫；CLI 走 [`native_client`]，不連結事件開關
+/// （CLI 體積守門，編排者 12-26 裁決）。Windows 與 [`native`] 相同。
+pub fn native_daemon() -> Platform {
+    let p = native();
+    #[cfg(unix)]
+    let p = Platform {
+        console: Arc::new(console_pty::GatedConsoleFactory::new(console_pty::NativeConsoleFactory::new(
+            p.caps.console_kind,
+        ))),
+        ..p
+    };
+    p
 }

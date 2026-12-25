@@ -328,6 +328,12 @@ pub trait FsOps: FsRead {
     fn remove_file_if_exists(&self, p: &Path) -> PalResult<bool> {
         todo!("P7 Task 6")
     }
+    /// 0.5.3 D2：是否把 background capture 與大量命令輸出放到落地檔（daemon 此時以 [`crate::spool_fs::native`]
+    /// 開啟目錄）；`false`＝不落地（全部留在記憶體，同修正前），測試替身預設如此。只回能力而不回後端物件：
+    /// 後端若經 vtable 回傳，用到 `FsOps` 的每個執行檔（含 CLI）都會連進整套落地檔程式。
+    fn spools_to_disk(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(all(test, unix))]

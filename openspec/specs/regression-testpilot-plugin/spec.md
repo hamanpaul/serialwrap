@@ -87,7 +87,7 @@ F9 的 U-Boot 互動 SHALL 經由 harness 的 `UBootConsole` API，僅允許：�
 
 #### Scenario: 五類加總不符即失敗
 - **WHEN** 五類加總不等於案例總數
-- **THEN** runner 中止且 reporter 拋出 `SummaryCountMismatchError`，結束碼非 0
+- **THEN** runner 以 `summary_count_mismatch` 中止執行（結束碼非 0、報告標示 `overall=FAIL` 與 `run_status=aborted`）；於非中斷狀態（或重複／超額）呼叫 reporter 時則直接拋出 `SummaryCountMismatchError`
 
 ### Requirement: 回歸 case 覆蓋（10 family）
 plugin SHALL 覆蓋 #155 定案的 10 個 family：F1 命令契約、F2 背壓、F3 失敗可觀測性、F4 狀態語義、F5 console 共存、F6 RPC 不凍結、F7 檔案傳輸、F8 daemon 單一性、F9 開機/U-Boot、F10 登入帳密；每 family 至少一個 case，oracle 一律為「對應 issue 當初的錯誤行為不得再現」。板卡能力不具備（如 COM1 無 U-Boot banner、板缺 `base64`）SHALL SKIP 而非 FAIL。

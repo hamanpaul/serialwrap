@@ -96,6 +96,10 @@ impl FsRead for NativeFsOps {
 }
 
 impl FsOps for NativeFsOps {
+    fn spools_to_disk(&self) -> bool {
+        true
+    }
+
     fn atomic_write(&self, path: &Path, data: &[u8], _mode: Option<u32>) -> PalResult<()> {
         let (mut file, temp_path) = create_temp_file(path)?;
         let mut cleanup = TempPath::new(temp_path.clone());

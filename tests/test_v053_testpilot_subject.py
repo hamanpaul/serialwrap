@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import dataclasses
+import base64
 import hashlib
 import importlib
 import json
@@ -487,6 +488,8 @@ case "$*" in
   *"cat "*"/sw-uart.env"*) echo "export SERIALWRAP_RUN_DIR=/tmp/run" ;;
   *"daemon status"*) printf '%s\n' "$FAKE_STATUS" ;;
   *"readlink"*"/exe"*) printf '%s\n' "$FAKE_IMAGE" ;;
+  *"base64 -w0 /proc/"*"/cmdline"*) printf '%s' "$FAKE_CMDLINE_B64" ;;
+  *"sha256sum -- *"*) printf '%s  func-test.yaml\n' "$FAKE_PROFILE_SHA256" ;;
   *"sha256sum"*) printf '%s  -\n' "$FAKE_SHA256" ;;
 esac
 exit 0
@@ -500,6 +503,17 @@ def test_c7_container_daemon_is_checked_before_the_first_assertion(tmp_path, wro
     """容器裡真正在跑的 daemon 必須是候選包那一支：映像、版本、指紋、內容任一不符，第一個拓樸斷言之前就 FAIL。"""
     bundle, cli, launcher = l23._make_install(tmp_path / "inst")
     _rust_manifest(bundle)
+    # V053-5d631ff-2：每個拓樸另量測 profiles——候選包自帶出貨 profiles，daemon 命令列帶 --profile-dir。
+    shipped = bundle / "py" / "sw_core" / "assets" / "profiles"
+    shipped.mkdir(parents=True)
+    (shipped / "default.yaml").write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+    # V053-87074e6-1：候選必須宣告出貨 profiles 樹摘要，量測才會被接受。
+    from sw_core import release_manifest as sw_manifest
+
+    manifest_path = bundle / "release-manifest.json"
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    doc["components"]["assets"] = {"profiles_sha256": sw_manifest.tree_sha256(str(shipped))}
+    manifest_path.write_text(json.dumps(doc), encoding="utf-8")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     docker = fake_bin / "docker"
@@ -518,7 +532,10 @@ def test_c7_container_daemon_is_checked_before_the_first_assertion(tmp_path, wro
     captured.update(
         PATH=f"{fake_bin}:{os.environ['PATH']}", FAKE_DOCKER_LOG=str(log), FAKE_STATUS=json.dumps(status),
         FAKE_IMAGE="/usr/local/bin/python3.11" if wrong == "image" else "/opt/sw-bundle/bin/serialwrapd",
-        FAKE_SHA256="0" * 64 if wrong == "sha256" else hashlib.sha256(launcher.read_bytes()).hexdigest())
+        FAKE_SHA256="0" * 64 if wrong == "sha256" else hashlib.sha256(launcher.read_bytes()).hexdigest(),
+        FAKE_CMDLINE_B64=base64.b64encode(
+            b"/opt/sw-bundle/bin/serialwrapd\x00--profile-dir\x00/tmp/sw-harness/config/profiles\x00").decode("ascii"),
+        FAKE_PROFILE_SHA256="7" * 64)
     done = subprocess.run(["bash", str(remote._SCRIPT), "direct"], env=captured, capture_output=True, text=True,
                           timeout=60, check=False)
     calls = log.read_text(encoding="utf-8").splitlines()

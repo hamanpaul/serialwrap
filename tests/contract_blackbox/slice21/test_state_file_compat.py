@@ -21,8 +21,13 @@ pytestmark = [
 
 
 def _state_files(d):
-    """狀態目錄中與 state.json 有關的檔案（備份、暫存檔都算）；daemon 的記錄檔（issue 171）不算。"""
-    return sorted(p.name for p in d.state_dir.iterdir() if not p.name.startswith("serialwrapd.log"))
+    """狀態目錄中與 state.json 有關的檔案（備份、暫存檔都算）；daemon 的記錄檔（issue 171）與 0.5.3 D2 的落地檔目錄
+    `spool/`（background capture 與大輸出的落地檔，與 state.json 無關）不算。`spool` 只在是真正的目錄時才排除。"""
+    return sorted(
+        p.name
+        for p in d.state_dir.iterdir()
+        if not p.name.startswith("serialwrapd.log") and not (p.name == "spool" and p.is_dir() and not p.is_symlink())
+    )
 
 
 def test_harness_smoke(slice21_daemon_factory, artifact_identity, tmp_path):

@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；BC-47 依 OD-111／rulings v053（收斂規則 Q2；0.5.3 整包審查 core 份 FR-core-1、FR-core-2 與佇列只在 READY 註冊的通則，編排者配號）；BC-48 依 OD-111／rulings v053（console 持有者掃描 S1～S5）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -1200,6 +1200,58 @@ changes:
     case_ids: ["bc46-pull-at-115200-succeeds", "bc46-no-progress-times-out", "bc46-interleaved-log-verdict-unchanged", "bc46-probe-md5-total-timeout", "bc46-abort-unchanged", "bc46-cli-default-waits-daemon", "bc46-pull-peak-unchanged"]
     compatibility_impact: "Rust 0.5.3 起，file pull 的接收階段（送出 pull 命令之後、等到 prompt 之前）的時限改為距上次有效進展多久（P1），秒數來源不變：file.pull 的 chunk_timeout_s，未給時 max(profile timeout_s, 30)；115200 鮑率的 256 KiB、1 MiB 都能傳完。有效進展（P2）＝本輪新搬進本地緩衝的文字中，含開始標記 ===SW_XFER_BEGIN=== 或結束標記 ===SW_XFER_END=== 的行，或位於兩標記之間、去掉前後空白後非空、只含 base64 字母表、= 只在結尾且至多 2 個、長度為 4 的倍數的行（強制搬走的無換行超長片段不檢查長度）；開始標記之前與結束標記之後的任何輸出，以及本體中含其他字元的行（kernel log、prompt 重畫、別的程式輸出）不重設計時；命令回顯以引號拆開標記，不算開始。完全沒有輸出、只有 log、傳到一半停住之後只有 log，都在最後一次進展後 N 秒（誤差至多一個 250 ms 輪詢片段）回 TRANSFER_TIMEOUT。計時以輪詢片段累計（沒命中 prompt 的等待一律等滿片段才返回），timeout 為 0 時照舊只檢查一次（EVT-D-F1）。總上限：接收階段另以同一套片段自送出 pull 命令起累計，滿 max(N, 600 秒)（600 秒＝sw_proto 的 FILE_TRANSFER_REPLY_TIMEOUT_S，daemon 端 file.* 回覆上限）即回 TRANSFER_TIMEOUT、不送 md5、不寫本地檔，即使一直有進展；來源不會結束（例如 /dev/zero）、停住後週期性出現形如 base64 的行、內容極慢地滴入，都一定在總上限結束；取 max 使任何設定下都不比修正前的總時限 N 早結束。內容夾雜 log 時的成功或失敗判定不變（P3）：本判定只決定何時放棄等待，成功與否仍由兩標記之間的完整內容解碼與 md5 比對決定。encoder 探測、md5、清理等前後步驟仍是一次 N 秒的總時限，期間的 log 或慢慢滴入的輸出都不延長（P4）。中止照舊（P5）：release 與 shutdown 的 drain 取消傳輸等待，引擎在被取消的那次等待立即返回，回 COMMAND_ABORTED_IN_FLIGHT、不送 md5、不寫本地檔；READY 的 session recover 照舊不取消傳輸，而是與傳輸並行送救援鍵（預設 CTRL_C），shell 回到 prompt 時 pull 以命中 prompt 結束（缺結束標記回 PULL_PARSE_FAILED）；中止所需時間與修正前相同，不受閒置計時影響（超過舊的總時限之後才取消也一樣立即返回）。CLI（P6）：file pull 沒有指定 --timeout 時等 630 秒（sw_proto 的 FILE_PULL_CLI_TIMEOUT_S＝daemon 端 file.* 回覆上限 FILE_TRANSFER_REPLY_TIMEOUT_S 600 秒＋30 秒餘裕），原本是 DEFAULT_RPC_TIMEOUT_S 5 秒；有指定時照使用者的值；daemon 停止或連線中斷時連線關閉或出錯，CLI 照舊立即返回（例如 EMPTY_RESPONSE）；daemon 卡住而連線不斷時至多等 630 秒，不會無限期卡住。file push 與其他方法不變；cli_schema.json 的 x-timeouts.known_gap_methods 記錄的是 Python 基線（5 秒，issue 123），不改。記憶體（P7）：判定只掃本輪新搬進緩衝的文字、不另外配置，1 MiB 的整段與接收階段配置峰值與修正前相同；本地緩衝至多是總上限內收到的內容（max(N, 600 秒) × 鮑率），不隨來源持續的時間成長（預設 N 下此上限大於修正前的 N × 鮑率）。已知限制：(1) 本體中剛好形如 base64 的 log 行（例如全英數且長度為 4 的倍數）會被當成進展而延長等待，至多到總上限；這種行同時混進內容，解碼或 md5 比對失敗（例如 CHECKSUM_MISMATCH），不會靜默成功。(2) 接收階段需要超過 600 秒的 pull（預設 N 下 115200 鮑率約 5 MiB 以上）：daemon 端 file.* 回覆上限 600 秒照舊，呼叫端到期收到 internal timeout 錯誤；N ≤ 600 秒時傳輸隨後在總上限回 TRANSFER_TIMEOUT、不寫本地檔，N 大於 600 秒時在 N 秒內收完者仍在背景完成並寫檔；總上限之前要停止可用 device release 中止。(3) --chunk-timeout 的 help 文字（整段 base64 讀取的逾時秒數）受 Python CLI help golden 約束，未改字；語意以 README 與 docs/design-file-transfer.md 為準。錯誤碼、RPC 與 CLI 的 JSON 欄位、file push 與 Python 0.4.x 不變。"
     approval_conditions: "只修改 Rust：sw-core file_transfer 的 collect_until_prompt（閒置計時、總上限 max(N, FILE_TRANSFER_REPLY_TIMEOUT_S) 與 PullProgress 判定）、sw-proto constants 新增 FILE_TRANSFER_REPLY_TIMEOUT_S 與 FILE_PULL_CLI_TIMEOUT_S、sw-core session_manager 的 file.* 回覆上限改引用同一常數、sw-cli effective_timeout_s 的 file.pull 預設。由 crates/sw-core/tests/file_transfer_engine.rs 的 bc46_*（P1～P5 與總上限 bc46_cap_*，假時鐘與 115200 速率）、crates/sw-core/tests/file_transfer_session.rs 的 bc46_p5_*（release、recover、shutdown）、crates/sw-core/tests/file_pull_idle_mem.rs（P7 整段與接收階段配置峰值，對照 e38a45a5 釘住的基準）與 crates/sw-cli/tests/file_pull_wait.rs（P6，含真實執行檔連到測試自己的 loopback TCP endpoint）驗證；錯誤碼、JSON 欄位、file push 與 Python 0.4.x 不變。"
+    related_decisions: ["OD-111"]
+  - id: "BC-47"
+    kind: "BC"
+    title: "登入 run 的等待者恰好回覆一次；佇列註冊等同於 READY（rulings v053 收斂規則 Q2；整包審查 FR-core-1、FR-core-2）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-25"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc47-auto-reprobe-joiners-replied-once", "bc47-unapplied-login-run-taken", "bc47-queue-registered-only-in-ready"]
+    compatibility_impact: "Rust 0.5.3 起，登入 run（首次 attach、手動重探、自動重探、reboot 恢復）結束時不論 session 當下的狀態，都取走該 run 並以現況回覆所有等待者，login_run 只在真的有登入工作時存在。與 0.5.2 可觀察的差異：（1）ATTACHED 的自動重探在途時下 session recover（不帶 --force）或 session attach，自動重探以 READY 結束：0.5.2 在 READY 上另起一次 probe 並在其結果因狀態不是 ATTACHED 而被丟棄，兩個 RPC 永遠收不到回覆、login_run 永久殘留，之後 self-test 一直回 SESSION_BUSY、命令逾時後不再自動重探、BC-37 L4 不再鎖定、ATTACHED 救援 lease 回 SESSION_INTERACTIVE_BUSY，只有 clear、recover --force、拔插或開機 banner 能清掉；改為直接以現況回覆（attach 回 ok＋session、recover 回 REPROBE＋recovered:true），不再送 probe（Python _probe_existing_bridge 在這個順序下同樣回 ok＋READY）。自動重探結束後仍是 ATTACHED 時照舊以新世代重新 probe。（2）手動重探或首次 attach 的登入結束時 session 已離開 ATTACHED／ATTACHING（例如 bind 的 attach 作業逾時寫成 RECOVERING）：結果照舊不套用，但 run 取走、等待者以現況回覆，不再殘留。（3）佇列註冊等同於 READY：註冊只在狀態切換點改變，轉入 READY 即註冊；離開 READY 時佇列中尚未開始的命令以 FLUSHED_BY_RECOVERY 結束並解除註冊，正在執行的命令不受影響。0.5.2 只在命令逾時、op panic、reboot、human reboot、停在 bootloader 與停止流程沖刷；READY 再確認以 NotReady／Failed／例外／帳密失效轉 ATTACHED、再確認起跑時帳密失效、bind 的 attach 作業逾時（MarkAttachStalled）與 bind 遇退休 bridge 回條逾時或關閉失敗轉 RECOVERING 時佇列仍註冊：佇列中的命令停在 accepted，console 整行照樣被收下卻不執行，之後回到 READY 才送出，或一直留在 accepted；改為立即以 FLUSHED_BY_RECOVERY 結束，非 READY 時 console 整行立即以 SESSION_NOT_READY 被拒並記 WARNING（同一般 ATTACHED）。原本就會沖刷的轉換結束碼不變（停止流程照舊依種類為 FLUSHED_BY_RECOVERY 或 FLUSHED_BY_SHUTDOWN，且只沖刷一次）。轉 FLASHING 也解除註冊，佇列中的命令以 FLASHING_BUSY 結束：flash probe 授權後、Matched 之前 session 仍是 READY，這段期間收下的第二筆命令會排在佇列；0.5.2 保留到 flash 結束回 READY 後送出，Python enter_flashing 不解除註冊、命令在 FLASHING 期間出列時由 execute_command 回 FLASHING_BUSY，Rust 改為轉 FLASHING 時即以 FLASHING_BUSY 結束（不跨 flash 保留）。FLASHING 期間 agent 提交照舊回 FLASHING_BUSY、console 輸入照舊依 flash 丟棄。新增沖刷的轉換照既有沖刷規則處理其餘在途項目：已出列、停放等回放 hold 結算的命令（replay_parked，只在 READY 時送出）修正前留到回 READY 才送出，改為以 NotSubmitted 結束（紀錄 error／FLUSHED_BY_RECOVERY，FLASHING 亦同）；排隊中的孤兒整行只記一次丟棄（FLUSHED_BY_* 由 settle_orphan_lines 記 recovery；轉 FLASHING 時照 BC-02 的失效點記 flash，命令紀錄為 FLASHING_BUSY）；file transfer 的 RPC 等待者不在佇列內，不受影響。RPC schema、錯誤碼全集、JSON 欄位、WAL 契約不變。Python 0.4.x 不變。"
+    approval_conditions: "只修改 Rust sw-core 的 SessionCore（login_finished、auto_reprobe_finished 的結果不套用路徑一律取走 run 並回覆等待者；自動重探收斂後不是 ATTACHED 時不再重派 probe）；Python 基線與 golden 不變（OD-111）。由 crates/sw-core/tests/v053_fr_core.rs 的 c1_* 測試鎖定（自動重探在途時加入 recover、attach 與兩者，以 Ready、NotReady、Failed、例外、撤銷結束的 15 格矩陣，及手動重探在途時拔除、attach run 結束時已離開 ATTACHING、reboot 恢復的 run）。佇列註冊只在 SessionCore::set_state_with 改變（移除各處零散的沖刷與註冊；停止流程以 LeaveReadyQueue::StopFlushed 表達已依停止種類沖刷，轉 FLASHING 以 LeaveReadyQueue::FlashingBusy 表達以 FLASHING_BUSY 結束；test-fakes 的 force_state／ForceStateForTest 不動註冊），由同檔 c2_* 測試逐一鎖定離開 READY 的轉換（READY 再確認失敗四種、再確認起跑時帳密失效、MarkAttachStalled、bind stall 兩種、前景命令逾時、op panic、reboot、human reboot、停止流程三種、FLASHING 還原 READY 與 probe 窗口排隊的命令）：佇列命令恰好結算一次、結束碼、佇列清空、console 整行的去向、回到 READY 後不送出舊命令、pending 歸零。"
+    related_decisions: ["OD-111"]
+  - id: "BC-48"
+    kind: "BC"
+    title: "Linux console 外部持有者改為有事件才掃描；保底掃描在有持有者時 60 秒、沒有持有者時 600 秒（rulings v053 console 掃描規則）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-26"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md"]
+    reconciliation_refs: []
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc48-backstop-held-60s", "bc48-backstop-idle-600s", "bc48-missed-close-pruned"]
+    compatibility_impact: "Rust 0.5.3 起，Linux 的 serialwrapd 判斷 human console 的 vtty 有沒有外部程式開著（影響 peer_present、console 回收、human 優先與 console_count）時，以 inotify 的開關事件決定要不要掃描 /proc，誰持有仍由掃描決定；0.5.2 每個 session 每 3 秒與每次 RPC 前各掃一次全機。沒有事件時沿用上次結果，有事件時掃到穩定（100 毫秒）；保底掃描在任何被監看的 vtty 有人持有時為 60 秒，否則 600 秒，全 daemon 共用。事件來源不可用、溢位或監看失敗時退回每次都掃。可觀察差異：（1）多執行緒程式在另一條執行緒卡在 read() 時關閉 vtty：0.5.2 約 3 秒內看到，改為有 UART 資料進來時或最長約 60 秒加一個 3 秒週期；minicom、picocom、screen、tio 為單執行緒，不受影響。（2）以 SCM_RIGHTS 傳遞 fd 的途中剛好觸發掃描時，可能暫時記成沒有人持有；保底掃描發現不一致後，下一次查詢再掃一次確認。（3）新增 WARNING 行：事件監看退回與恢復、保底掃描與事件結果不一致（同一次差異只記一次）。health.status 與 session.list 每次請求最多各掃一次持有者，次數不隨 session 數增加。錯誤碼、JSON 欄位、WAL 契約不變。Windows（TCP console、com0com）、CLI 與 Python 0.4.x 不變。"
+    approval_conditions: "只修改 Rust sw-pal 的 console_pty（scan_gate、inotify）與 sw-daemon 的組裝點；0.5.2 的判定函式（全機掃描）不變，事件只決定要不要掃。由 crates/sw-pal/tests/console_scan_gate.rs 鎖定（事件、穩定窗口、退回與恢復、保底 60／600 秒邊界、不一致後再確認、WARNING 不重複，以及真 PTY 隨機開關與每次都掃的結果逐次相同），由 crates/sw-daemon/tests/c1_console_gate_rpc.rs 鎖定 daemon 層的閒置不掃描、漏事件由保底補上並回收 console、human 優先的反應時間，由 c1_console_scan_rpc.rs 鎖定每次請求的掃描次數與 session 數無關。"
     related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"

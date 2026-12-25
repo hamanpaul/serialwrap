@@ -246,6 +246,7 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
 #### 其他
 
 - 若 session 僅為 `ATTACHED`，`session.console_attach` 仍可使用，且該 console 會自動拿到 raw human ownership，方便手動登入或觀察 boot/log
+- **外部持有者判斷（Rust 0.5.3 起，效率計畫 C1）**：「console 有沒有外部程式（minicom 等）開著」仍由全機 `/proc/*/fd` 掃描決定（`peer_present`、reap／prune、human 優先與 `console_count` 的判準不變），但 Linux 以 inotify 監看 daemon 自己建立的 vtty，沒有開啟／關閉事件時沿用上次掃描結果；有事件時當下掃一次，100 ms 後再掃一次才算穩定；事件不可靠（inotify 建立失敗、佇列溢位、監看被非預期移除、讀取失敗）時退回每次都掃，退回與恢復各記一行 WARNING；沒有事件時仍保底掃描：上次結果中有 daemon 監看的 vtty 有人開著時每 60 秒一次，否則每 600 秒一次（全 daemon 合計，不隨 session 數增加）；結果與事件推得的不同時記一行 WARNING，同一次差異只記一次。`session.list`、`health.status`（`daemon status`）一次請求的持有者掃描最多一次、serialwrapd 列舉最多一次，不隨 session 數增加。Windows（TCP console、com0com）不受影響。已知限制：(1) 多執行緒程式在另一條執行緒卡在 `read()` 時關閉 vtty，fd 立刻從 `/proc` 消失，但關閉事件要等那個 `read` 返回（UART 有資料進來）才送出，這段期間仍算有人開著；0.5.2 在 3 秒內就會看到已關閉，0.5.3 要等到有 RX，或最長約 60 秒的保底（再加最多一個 3 秒的 hub 週期）。minicom、picocom、screen、tio 是單執行緒，不受影響。(2) 以 SCM_RIGHTS 把 vtty 的 fd 傳給別的行程時，傳遞途中沒有行程持有、接收端取得時也沒有開啟事件；途中剛好有別的事件觸發掃描時，會記成沒有人持有，直到下一個事件或保底掃描（此時已記成沒有持有者，保底為 600 秒）。
 - `platform=passthrough` 的 session attach 後不做 prompt/login/ready 探測（即使設定 `ready_probe`，SC-35），經 explicit target／pin 選定時零 TX 停在 `ATTACHED`（動態偵測仍先送一個 `\n` 探測），供未知設備走純 bridge/passthrough 路徑；連續 30 秒無 RX 後自動升 `READY` 並可下命令
 
 ### 5.3 Command record
@@ -448,6 +449,8 @@ session 因 recovery/re-attach 離開 `READY`（`_on_detached` → `arbiter.unre
 語意：該命令**未被執行**（從未送進 UART），client 對這些 `cmd_id` 的 `command.get` 收到此終端態即應於 session 回 `READY` 後重送。in-flight（`running`/`interactive`）命令不重複標記，由 worker 以真實結果終結。flush 使記錄轉為可淘汰並即刻釋放 `CMD_PENDING_MAX` pending 額度——修掉 stale accepted 記錄永久佔額度、導致該 session 直到 daemon 重啟前一律 `SESSION_QUEUE_FULL` 的洩漏。
 
 所有 detach 類路徑（含 recovery、`session clear`、device release、rebind、熱拔、re-attach 等 `_on_detached` 上游）皆以 `FLUSHED_BY_RECOVERY` 終結未啟動命令；daemon shutdown（`service.stop()`）則用 `FLUSHED_BY_SHUTDOWN`。Rust 0.5.1 起，排隊中、未送出的命令可在 `READY` 後重送；停機時在途的 `self_test`、`recover`、`interactive open`／`send` 也可能回此碼，bytes 可能已送出，須先確認副作用，不得只憑此碼自動重送（BC-06）。
+
+**BC-47（Rust 0.5.3 起）佇列只在 `READY` 註冊**：session 不論因何離開 `READY`，尚未啟動的命令都在離開當下結束並釋放 `pending` 額度，回到 `READY` 後不會補送。除上列路徑外，READY 再確認失敗、bind 的 attach 作業逾時與 bind stall 也以 `FLUSHED_BY_RECOVERY` 終結；轉 `FLASHING` 時以 `FLASHING_BUSY` 終結。非 `READY` 時 console 打的整行立即以 `SESSION_NOT_READY` 拒絕並記 WARNING，不再收下後延後送出。`session recover`／`session attach` 併入進行中的自動重探時，一定會收到恰好一次回覆。
 
 ### 6.5 長命令 keepalive hint
 
@@ -755,6 +758,20 @@ Agent 可透過 `session.log_start` / `session.log_stop` 對特定 session 啟�
 line mode 的 `stdout` 會剝掉命令本身的回顯。回顯打到終端寬度（serial console 常見 80 欄）時 shell 會把它折成多行（BusyBox ash 插入 `\r\r\n`、bash readline 補 `" \r"`），此時把開頭幾行接回，只接受「命令原文加上折行插入的字元」：命令本身的每個字元（含空白）都必須依序出現，只有換行或多出的一個空白可以跳過，插入點彼此至少相隔 20 個字元，回顯須從第一行開始（容許前面殘留 prompt）並結束在行尾；單行回顯已剝掉時不再重複比對。因此 echo 關閉時，輸出剛好等於命令去掉空白（例如 `cat file` 印出 `catfile`）不會被誤當回顯。
 
 background mode 的 `command.result_tail` 在 capture 尚未建立時，會回傳 `from_seq=0, last_seq=0` sentinel（詳見 6.2 fallback 說明）。
+
+#### 10.3.1 background capture 與大輸出的落地檔（Rust 0.5.3 起）
+
+background capture 的每段 RX，以及完成命令超過門檻的 `stdout`，改放 daemon 自己的落地檔；記憶體只留索引（每段的檔案、位置、bytes 與字元數）、計數與尚未寫出的段。讀取端（`command.result_tail`、`command.get`、`result.tail`）的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行完全照舊，只換存放位置。Python 0.4.x 不變（全放記憶體）。
+
+- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。WAL 目錄改放別處時（`SERIALWRAP_WAL_DIR` 或 `wal_dir`）改為 `<wal_dir>/spool/`：落地內容和 WAL 同源，不會多寫到 WAL 所在以外的磁碟。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
+- **檔名**：`swsp-<實例 hex>-<c|o><序號 hex>.spool`（`c`＝capture 的段，約 1 MiB 換一個檔；`o`＝一筆命令輸出）。同一實例的序號只增不減，前後實例的實例標記不同，檔名不重用。
+- **門檻**：`stdout` 為字串且 UTF-8 超過 1024 bytes 才落地；等於或小於者、非字串者照舊放記憶體。
+- **目錄鎖**：目錄內 `lock` 檔的非阻塞獨占鎖（POSIX `flock`、Windows `LockFileEx`）。拿不到鎖（另一個 daemon 共用同一個 state 目錄）就不寫、不清、不刪，本 daemon 的內容全部留記憶體，並記一次 WARNING。daemon 停止時清完落地檔即交出目錄鎖（不等行程結束），交出後不再建立、刪除或列出目錄內的檔案。
+- **寫入**：只在一條寫入執行緒上做（建檔、寫入、刪檔），有工作才建立、閒置 10 秒收回並關閉所有 handle。RX reader 與 session actor 只把內容放進記憶體並排工作，不碰檔案；慢磁碟時來不及寫的內容留在記憶體，仍受 capture 原本的環形上限約束（被丟掉的段不再寫出），寫入執行緒一次只多留住一段正在寫的內容。不做 fsync（daemon 停止即刪除，不需跨重啟保存）。內容搬到檔案後釋放的記憶體，glibc 通常留在 arena 內：寫入執行緒在佇列清空、且上次整理後搬出至少 1 MiB 時（兩次至少隔 1 秒），以及閒置收回前（有搬出內容時），以 `malloc_trim(0)` 把空頁還給系統（其他平台不做事）。
+- **寫入失敗**：磁碟滿、目錄不可寫、寫到一半失敗時，該份 capture 之後全留記憶體（上限不變），已寫出的段照舊從檔案讀；每份 capture 只記一次 WARNING，命令輸出連續失敗只記一次（成功一次後重新計）。
+- **讀取失敗**：`command.result_tail` 與 `command.get` 回 RPC 例外（framing 的 `EXCEPTION`，訊息含 OS 錯誤），不回 `ok:true` 加空內容。
+- **刪除（保留方式）**：落地檔的最後一個參考消失時刪除——capture 的環形上限丟掉整個檔的段、capture 被全域上限（64 份）淘汰或 session 結束、命令紀錄被 512 筆上限淘汰；daemon 停止時（WAL 收尾之後、釋放實例鎖之前）刪除目錄內全部落地檔；被強制終止留下的檔由下一次啟動（取得目錄鎖之後、任何 attach 之前）清掉；下一次啟動的是不含落地檔的舊版（0.5.2 以前或 Python）或改用別的 state 目錄時，殘留檔不會自動清掉。`wal reset` 與 `session clear` 不刪：修正前這兩個時點也不清 capture，`command.result_tail` 照舊讀得到。清理只刪目錄內**名稱完全符合上述規則、屬於本人的一般檔案**；其他名稱、目錄、符號連結與別人的檔案一律不動。Windows 上刪檔前一律先關閉寫入 handle；刪不掉（例如被其他程式開著）時於寫入執行緒閒置時重試一次，仍失敗者記 WARNING，留待停止或下次啟動再清。
+- **敏感內容**：落地檔只含 capture 的段與 `stdout` 本身——兩者都來自已遮蔽的 RX（與 WAL 相同的密碼回顯遮蔽），沒有中繼資料或其他來源，不會出現 WAL 以外的內容。
 
 ### 10.6 daemon 控制平面記錄（issue 171）
 

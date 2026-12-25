@@ -988,6 +988,25 @@ struct LoginRun {
     waiters: Vec<(Reply, ReprobeWaiter)>,
 }
 
+/// C2（BC-47）：離開 READY 時佇列的處置（[`SessionCore::set_state_with`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveReadyQueue {
+    /// 預設：以 `FLUSHED_BY_RECOVERY` 沖刷（[`SessionCore::flush_queue`]）。
+    Flush,
+    /// 停止流程（drain Phase 1，SC-04）已在轉 RECOVERING 之前依停止種類沖刷佇列（shutdown 為 `FLUSHED_BY_SHUTDOWN`），
+    /// 而且照既有規則不清 file transfer 的延後拒絕；這裡只解除註冊，不再沖刷一次。
+    StopFlushed,
+    /// READY → FLASHING：以 `FLASHING_BUSY` 沖刷。依據：Python `enter_flashing` 不解除 arbiter 註冊，佇列中的命令在
+    /// FLASHING 期間出列時由 `execute_command` 回 `FLASHING_BUSY`（`origin/main:sw_core/session_manager.py:6561-6562`）；
+    /// 這裡在轉 FLASHING 時就以同一碼結束，佇列不跨 flash 保留（flash probe 授權後、Matched 之前仍是 READY，這段期間
+    /// 收下的命令可能排在佇列裡）。
+    FlashingBusy,
+    /// 只供測試掛鉤（`force_state`、`ForceStateForTest`）：維持修正前的語意，只改狀態、完全不動佇列註冊（轉入 READY 也
+    /// 不註冊），讓測試能造出生產路徑不會出現的組合（例如 READY 但未註冊，`bc44_submit_reject_session`）。
+    #[cfg(feature = "test-fakes")]
+    Untouched,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoginRunKind {
     /// bridge 開啟後的 attach 登入（`_attach_by_id`）。
@@ -2237,7 +2256,7 @@ impl SessionCore {
                 grant
                     .cmd_id
                     .as_deref()
-                    .and_then(|id| self.deps.registry.get(id))
+                    .and_then(|id| self.deps.registry.get_meta(id))
                     .and_then(|record| record.get("expected_duration_s").cloned())
                     .filter(|v| !v.is_null())
             })
@@ -2459,7 +2478,7 @@ impl SessionCore {
     /// 只供測試（test-fakes）：直接設定狀態（例如 FLASHING 碼映射）。
     #[cfg(feature = "test-fakes")]
     pub fn force_state(&mut self, s: SessionState) {
-        self.set_state(s, 0);
+        self.set_state_with(s, 0, LeaveReadyQueue::Untouched);
     }
 
     /// 只供測試（test-fakes）：下一個事件處理時 panic（actor panic 隔離測試用）。
@@ -3001,7 +3020,8 @@ impl SessionCore {
             .flush_session(&self.sid, code, &self.wall_iso());
         self.clear_interactive();
         if !already_released {
-            self.set_state(SessionState::Recovering, now);
+            // C2：上方已依停止種類沖刷佇列（Phase 1 不論原本的狀態都沖刷），轉 RECOVERING 只解除註冊。
+            self.set_state_with(SessionState::Recovering, now, LeaveReadyQueue::StopFlushed);
         }
         self.phase1_detach(&kind, already_released);
         effects.push(Effect::BeginDrain { stop_id, epoch });
@@ -3156,7 +3176,6 @@ impl SessionCore {
         } else {
             self.attached_real_path = None;
             self.generations.conn_epoch = None;
-            self.queue_registered = false;
             self.foreground = None;
             self.side_ops.clear();
             self.console_count = 0;
@@ -3675,6 +3694,14 @@ impl SessionCore {
     }
 
     fn set_state(&mut self, state: SessionState, now: Mono) {
+        self.set_state_with(state, now, LeaveReadyQueue::Flush);
+    }
+
+    /// C2（BC-47）：佇列註冊等同於 READY，只在這個切換點改變。轉入 READY 即註冊；離開 READY 時依 `leave` 處置佇列
+    /// 並解除註冊（Python `_on_detached` 的 `unregister_session`：沖刷到重新 READY 為止）。非 READY 時 console 整行因此
+    /// 立即以 `SESSION_NOT_READY` 被拒並記 WARNING，佇列中的命令也不會在日後回 READY 時誤送。正在執行的命令（前景槽、
+    /// `running`）不在佇列內，不受影響。
+    fn set_state_with(&mut self, state: SessionState, now: Mono, leave: LeaveReadyQueue) {
         if self.state != state {
             self.last_state_change_at = Some(self.wall_iso());
             if state == SessionState::Detached {
@@ -3708,6 +3735,22 @@ impl SessionCore {
             self.deps.rx.stop_transport_monitoring();
         }
         self.sync_tcp_console_lease(now);
+        #[cfg(feature = "test-fakes")]
+        if leave == LeaveReadyQueue::Untouched {
+            return;
+        }
+        if state == SessionState::Ready {
+            self.queue_registered = true;
+        } else if self.queue_registered {
+            match leave {
+                LeaveReadyQueue::Flush => self.flush_queue(),
+                LeaveReadyQueue::FlashingBusy => self.flush_queue_as("FLASHING_BUSY"),
+                LeaveReadyQueue::StopFlushed => {}
+                #[cfg(feature = "test-fakes")]
+                LeaveReadyQueue::Untouched => {}
+            }
+            self.queue_registered = false;
+        }
     }
 
     fn set_last_error(&mut self, error: Option<String>, detail: Option<String>) {
@@ -4529,7 +4572,7 @@ impl SessionCore {
             }
             #[cfg(feature = "test-fakes")]
             SessionRequest::ForceStateForTest(state) => {
-                self.set_state(state, now);
+                self.set_state_with(state, now, LeaveReadyQueue::Untouched);
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
             }
             #[cfg(feature = "test-fakes")]
@@ -4581,7 +4624,7 @@ impl SessionCore {
             } => vec![Effect::Reply(
                 reply,
                 match self.background.get(&cmd_id) {
-                    Some(capture) => capture.result(from_chunk, limit),
+                    Some(capture) => capture_reply(capture, from_chunk, limit),
                     None => Ok(
                         pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id },
                     ),
@@ -6302,7 +6345,6 @@ impl SessionCore {
         }
         self.attached_real_path = None;
         self.generations.conn_epoch = None;
-        self.queue_registered = false;
         let kind = pending.post_kind.unwrap_or(pending.kind);
         let mut effects = Vec::new();
         // 停止期間最後一次拔除或改指之後裝置又插回。
@@ -7575,6 +7617,22 @@ impl SessionCore {
         }
     }
 
+    /// C1（BC-47）：登入 run 已結束但結果不套用時，取走 run 並以現況回覆所有等待者（rulings v053 Q2：每個已受理的
+    /// RPC 恰好回覆一次；`login_run` 只在真的有登入工作時存在）。自動重探的在途旗標一併放下。
+    fn take_login_run_replying(&mut self, now: Mono) -> Vec<Effect> {
+        let Some(run) = self.login_run.take() else {
+            return Vec::new();
+        };
+        if run.kind == LoginRunKind::AutoReprobe {
+            self.reprobe.inflight = false;
+        }
+        let mut effects = Vec::new();
+        for (waiter, kind) in run.waiters {
+            effects.extend(self.reprobe_reply(waiter, kind, now));
+        }
+        effects
+    }
+
     fn login_finished(
         &mut self,
         epoch: u64,
@@ -7613,7 +7671,9 @@ impl SessionCore {
             .as_ref()
             .is_some_and(|run| run.epoch == epoch && run.kind == LoginRunKind::Reprobe);
         if self.generations.conn_epoch != Some(epoch) {
-            return Vec::new();
+            // C1（BC-47）：run 已確認屬於本事件，結果不套用也要取走 run、回覆等待者。停止流程通常已先取走，這裡是防禦；
+            // 舊連線的 probe 保護已隨停止重設，不經 `finish_login_probe_guard`。
+            return self.take_login_run_replying(now);
         }
         if reprobe && self.state == SessionState::Attached {
             if let Some((_, message)) = login_exception(&result) {
@@ -7649,7 +7709,11 @@ impl SessionCore {
         if reprobe {
             // 既有 bridge 再探（attach_session ATTACHED 分支）：結果一律回填，quiet 撤銷造成的拒絕亦然（Python 同步 probe）。
             if self.state != SessionState::Attached {
-                return self.finish_login_probe_guard(epoch, fsm_gen, now);
+                // C1（BC-47，FR-core-1）：session 已不是 ATTACHED（例如期間轉 FLASHING）時結果不套用，但 run 已結束：取走
+                // run、以現況回覆所有等待者，`login_run` 不得殘留。
+                let mut effects = self.take_login_run_replying(now);
+                effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+                return effects;
             }
         } else if self.state != SessionState::Attaching
             || !self.login_run.as_ref().is_some_and(|run| {
@@ -7658,7 +7722,17 @@ impl SessionCore {
         {
             // 只丟棄「不屬於現行 attach run」的事件（已被新 run 取代或世代不符）；quiet arm 推進的 core
             // `fsm_gen` 不使現行 run 失效（審查 F15；Python `_attach_by_id` 照常寫 ATTACHED／READY／DETACHED）。
-            return self.finish_login_probe_guard(epoch, fsm_gen, now);
+            // C1（BC-47）：函式開頭已確認事件屬於現行 run；session 已離開 ATTACHING（例如 bind 的 attach 作業逾時寫成
+            // RECOVERING，#26）時結果不套用，run 仍要取走。
+            let mut effects = if self.login_run.as_ref().is_some_and(|run| {
+                run.epoch == epoch && run.kind == LoginRunKind::Attach && run.fsm_gen == fsm_gen
+            }) {
+                self.take_login_run_replying(now)
+            } else {
+                Vec::new()
+            };
+            effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+            return effects;
         }
         let run = self.login_run.take();
         let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
@@ -7691,7 +7765,6 @@ impl SessionCore {
                 self.set_last_error(None, None);
                 self.set_state(SessionState::Ready, now);
                 self.last_ready_at = Some(self.wall_iso());
-                self.queue_registered = true;
                 self.recovering = false;
                 if reprobe {
                     self.pending_auto_login = false;
@@ -8252,7 +8325,6 @@ impl SessionCore {
             self.set_last_error(None, None);
             self.set_state(SessionState::Ready, now);
             self.last_ready_at = Some(self.wall_iso());
-            self.queue_registered = true;
             effects.push(Effect::Notify(ManagerNote::SessionReady {
                 sid: self.sid.clone(),
                 via_attach: false,
@@ -8548,13 +8620,16 @@ impl SessionCore {
         result: crate::login_fsm::LoginOutcome,
         now: Mono,
     ) -> Vec<Effect> {
-        if self.generations.conn_epoch != Some(epoch)
-            || !self
-                .login_run
-                .as_ref()
-                .is_some_and(|run| run.epoch == epoch && run.fsm_gen == fsm_gen)
+        if !self
+            .login_run
+            .as_ref()
+            .is_some_and(|run| run.epoch == epoch && run.fsm_gen == fsm_gen)
         {
             return Vec::new();
+        }
+        if self.generations.conn_epoch != Some(epoch) {
+            // C1（BC-47）：屬於本 run 的結果，連線已換掉時不套用，但仍取走 run、回覆等待者（停止流程通常已先取走）。
+            return self.take_login_run_replying(now);
         }
         if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Permanent {
             return self.discard_handoff_login_run(now);
@@ -8583,9 +8658,15 @@ impl SessionCore {
         } else {
             self.auto_reprobe_converge(result, now, probe_failed_after_tx)
         };
-        // 等在 auto run 上的手動 attach／recover：以新世代重新 probe（第一個起 run，其餘加入等待）。
+        // 等在 auto run 上的手動 attach／recover：仍是 ATTACHED 時以新世代重新 probe（第一個起 run，其餘加入等待）。
+        // C1（BC-47，FR-core-1）：自動重探收斂後已不是 ATTACHED（READY 等）就直接回覆現況，不再起一次 probe——READY 上
+        // 起的 Reprobe run 結果不會套用，等待者因此永遠收不到回覆（Python `_probe_existing_bridge` 此時回 ok＋READY）。
         for (reply, kind) in deferred {
-            effects.extend(self.reprobe_existing_bridge(reply, kind, now));
+            if self.state == SessionState::Attached {
+                effects.extend(self.reprobe_existing_bridge(reply, kind, now));
+            } else {
+                effects.extend(self.reprobe_reply(reply, kind, now));
+            }
         }
         effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
         effects
@@ -8635,7 +8716,6 @@ impl SessionCore {
                 self.set_last_error(None, None);
                 self.set_state(SessionState::Ready, now);
                 self.last_ready_at = Some(self.wall_iso());
-                self.queue_registered = true;
                 self.confirm_ready();
                 // 自動重探不是動態 attach 本身（P5 6aafe8f：sticky 只在 attach 到 READY 時寫入）。
                 effects.push(Effect::Notify(ManagerNote::SessionReady {
@@ -8964,7 +9044,7 @@ impl SessionCore {
         self.foreground = None;
         self.side_ops.clear();
         self.console_count = 0;
-        self.queue_registered = false;
+        // C2：佇列已在 begin_stop 轉 RECOVERING 時沖刷並解除註冊；這裡只換新的佇列結構。
         self.queue = SessionQueue::new();
         self.abort_parked_command();
         self.clear_interactive();
@@ -9171,7 +9251,7 @@ impl SessionCore {
         let Some((op_id, cmd_id)) = aborted_op else {
             return;
         };
-        let Some(record) = self.deps.registry.get(cmd_id) else {
+        let Some(record) = self.deps.registry.get_meta(cmd_id) else {
             return;
         };
         let terminal = record.get("done_at").is_some_and(|value| !value.is_null())
@@ -10075,7 +10155,7 @@ impl SessionCore {
 
     /// 停在 `replay_parked` 的命令已被其他路徑終結（cancel 等）時不再送出。
     fn parked_terminal(&self, cmd_id: &str) -> bool {
-        self.deps.registry.get(cmd_id).is_none_or(|record| {
+        self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("done_at").is_some_and(|value| !value.is_null())
                 || record.get("status").and_then(PyValue::as_str) != Some("running")
         })
@@ -10084,7 +10164,7 @@ impl SessionCore {
     /// 已終結（取消）的停放命令：只結算 registry 在途指標。`complete()` 不覆寫 canceled 紀錄；紀錄已淘汰時
     /// 同樣只清指標（Python worker 收尾 `_running.pop`）。其他終態已由其完成者結算，不重複寫入。
     fn settle_parked_terminal(&mut self, cmd_id: &str) {
-        let canceled_or_gone = self.deps.registry.get(cmd_id).is_none_or(|record| {
+        let canceled_or_gone = self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("status").and_then(PyValue::as_str) == Some("canceled")
         });
         if canceled_or_gone {
@@ -10135,7 +10215,8 @@ impl SessionCore {
             self.wall_iso(),
             now,
             self.background_seq,
-        );
+        )
+        .spooled(self.deps.bg_index.spool());
         let created_at = capture.created_at.clone();
         self.background.insert(cmd_id.to_string(), capture);
         // `_evict_background_locked`：全域（manager 層）上限，依 `created_at` 淘汰最舊的已終結 capture；
@@ -10264,7 +10345,7 @@ impl SessionCore {
 
     fn result_tail(&self, cmd_id: &str, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
         if let Some(capture) = self.background.get(cmd_id) {
-            return capture.result(from_chunk, limit);
+            return capture_reply(capture, from_chunk, limit);
         }
         Ok(bg_fallback_from_registry(
             &self.deps.registry,
@@ -10559,7 +10640,7 @@ impl SessionCore {
                 evidence_is_current,
             );
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked, &mut effects, now);
+            self.attach_after_op_panic(panicked, epoch, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10580,7 +10661,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked, &mut effects, now);
+            self.attach_after_op_panic(panicked, epoch, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10686,29 +10767,35 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
-        self.attach_after_op_panic(panicked, &mut effects, now);
+        self.attach_after_op_panic(panicked, epoch, &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
     }
 
-    /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別，見 `PendingOp::class_label`；F3 起不帶 panic 本文）
-    /// 記一筆警告並轉 `ATTACHED`：結果不明，不再自動送命令（READY 時沖刷佇列，同 `transition_to_attached`）。
-    /// last_error 不另設（目錄沒有對應值）。停止流程進行中、FLASHING／RELEASED 時只記警告。
+    /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別，見 `PendingOp::class_label`；F3 起不帶 panic 本文）記一筆警告並轉
+    /// `ATTACHED`：結果不明，不再自動送命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有
+    /// 對應值）。停止流程進行中、FLASHING／RELEASED 時只記警告。`epoch` 為該 op 所屬的連線：C3（FR-core-3）op 結果只影響
+    /// 產生它的那條連線，與目前連線不符（停止已完成、或已換成新連線）時只記警告，不改 session 狀態、不沖刷佇列。
     fn attach_after_op_panic(
         &mut self,
         panicked: Option<&'static str>,
+        epoch: u64,
         effects: &mut Vec<Effect>,
         now: Mono,
     ) {
         let Some(class) = panicked else {
             return;
         };
+        let stale = self.generations.conn_epoch != Some(epoch);
         // 停止流程、FLASHING、RELEASED 由各自的流程決定狀態，這裡不改；警告照實寫目前狀態。
-        let keeps_state = self.stop.is_some()
+        let keeps_state = stale
+            || self.stop.is_some()
             || self.pending_open_stop.is_some()
             || matches!(self.state, SessionState::Flashing | SessionState::Released);
-        let next = if keeps_state {
+        let next = if stale {
+            format!("op 屬於已結束的連線，狀態維持 {}", self.state.as_str())
+        } else if keeps_state {
             format!("狀態維持 {}", self.state.as_str())
         } else {
             "session 轉 ATTACHED".to_string()
@@ -10720,13 +10807,10 @@ impl SessionCore {
         if keeps_state {
             return;
         }
-        let was_ready = self.state == SessionState::Ready;
+        // C2：READY 時的佇列沖刷與解除註冊由 `set_state` 處理。
         self.set_state(SessionState::Attached, now);
         self.recovering = false;
         self.pending_auto_login = false;
-        if was_ready {
-            self.on_detached_flush();
-        }
     }
 
     fn answer_stale_op(
@@ -10955,9 +11039,9 @@ impl SessionCore {
             OpOutcome::RebootExpected => {
                 self.pending_auto_login = true;
                 self.recovering = true;
+                // C2：佇列沖刷與解除註冊由 `set_state` 處理（同 `_on_detached`）。
                 self.set_state(SessionState::Recovering, now);
                 self.set_last_error(None, None);
-                self.on_detached_flush();
                 let timeout_ns = secs_ns(self.profile.template.hard_timeout_s);
                 self.reboot_recovery = Some(RebootRecovery {
                     deadline: now.saturating_add(timeout_ns),
@@ -11005,18 +11089,17 @@ impl SessionCore {
 
     /// `_on_command_flush`／`_on_detached` 的佇列終結（FLUSHED_BY_RECOVERY）。
     fn flush_queue(&mut self) {
+        self.flush_queue_as("FLUSHED_BY_RECOVERY");
+    }
+
+    /// 佇列沖刷（尚未開始的命令以 `code` 結束；停放的命令以 NotSubmitted 結束）。
+    fn flush_queue_as(&mut self, code: &str) {
         let _ = self.queue.drain_all();
         self.deferred_file_transfer_rejections.clear();
         self.abort_parked_command();
         self.deps
             .registry
-            .flush_session(&self.sid, "FLUSHED_BY_RECOVERY", &self.wall_iso());
-    }
-
-    /// `_on_detached`：arbiter `unregister_session`（佇列 flush＋解除註冊直到重新 READY）。
-    fn on_detached_flush(&mut self) {
-        self.flush_queue();
-        self.queue_registered = false;
+            .flush_session(&self.sid, code, &self.wall_iso());
     }
 
     /// `_transition_to_attached`：READY → ATTACHED（drain 中或 FLASHING／RELEASED 不覆寫）。
@@ -11027,14 +11110,11 @@ impl SessionCore {
         if matches!(self.state, SessionState::Flashing | SessionState::Released) {
             return;
         }
-        let was_ready = self.state == SessionState::Ready;
+        // C2：READY 時的佇列沖刷與解除註冊由 `set_state` 處理。
         self.set_state(SessionState::Attached, now);
         self.set_last_error(Some(reason.to_string()), None);
         self.recovering = false;
         self.pending_auto_login = false;
-        if was_ready {
-            self.on_detached_flush();
-        }
     }
 
     // ---------------- recover ----------------
@@ -11394,12 +11474,9 @@ impl SessionCore {
             detail.clone(),
         );
         if self.state != SessionState::Attached {
+            // C2：由 READY 轉來時佇列在 `set_state` 沖刷並解除註冊（不留在 `accepted`，也不在日後回 READY 時誤送）；READY
+            // 再確認在走到這裡之前已先轉 ATTACHED，同樣已由那次 `set_state` 沖刷。
             self.set_state(SessionState::Attached, now);
-        }
-        if self.queue_registered {
-            // 停在 bootloader 時佇列一律沖刷（同 `transition_to_attached`）：不留在 `accepted`，也不在日後回 READY 時誤送。看
-            // 佇列是否仍註冊，不看原本的 state——READY 再確認在走到這裡之前已先轉 ATTACHED。
-            self.on_detached_flush();
         }
         self.reprobe.exhausted = true;
         self.reprobe.next_reprobe_at = None;
@@ -11667,7 +11744,6 @@ impl SessionCore {
                 self.last_probe_at = Some(self.wall_iso());
                 self.recovering = false;
                 self.pending_auto_login = false;
-                self.queue_registered = true;
                 self.reboot_recovery = None;
                 vec![Effect::Notify(ManagerNote::SessionReady {
                     sid: self.sid.clone(),
@@ -12568,6 +12644,15 @@ fn py_int(value: i128) -> PyValue {
     PyValue::Int(PyInt::Small(value))
 }
 
+/// capture 的 `result_tail` 回覆；落地內容讀不到時回 [`crate::capture::spool_read_failure_reply`]（0.5.3 D2 P3），
+/// 由 service 轉成 RPC 例外，不當成查無。
+fn capture_reply(capture: &BackgroundCapture, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+    match capture.result_checked(from_chunk, limit) {
+        Ok(result) => result,
+        Err(e) => Ok(crate::capture::spool_read_failure_reply(&e)),
+    }
+}
+
 /// Python `_bg_fallback_from_arbiter`：capture 尚未建立（或已不在任何 session）時以命令紀錄合成 result_tail 回應；
 /// 非 background、done、已開始的 canceled 回 CMD_NOT_FOUND（審查 F76：service 於全域 capture 查無後才呼叫）。
 pub fn bg_fallback_from_registry(
@@ -12576,7 +12661,7 @@ pub fn bg_fallback_from_registry(
     from_chunk: i128,
 ) -> PyDict {
     let not_found = pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id };
-    let Some(record) = registry.get(cmd_id) else {
+    let Some(record) = registry.get_meta(cmd_id) else {
         return not_found;
     };
     if record.get("execution_mode").and_then(PyValue::as_str) != Some("background") {

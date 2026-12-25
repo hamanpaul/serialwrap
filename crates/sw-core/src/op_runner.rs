@@ -148,7 +148,7 @@ pub struct OpCtx {
     pub tx: TxWriterHandle,
     pub wal: Arc<WalWriter>,
     pub clock: Arc<dyn Clock>,
-    pub control: crossbeam_channel::Sender<ControlEvent>,
+    pub control: crate::mailbox::ControlSender,
     pub rng: Arc<dyn Fn(&mut [u8]) + Send + Sync>,
     /// `command_aborted_in_flight` META 寫入權（與 drain 回條互斥；`CommandRegistry::claim_abort_meta`）。
     pub registry: Arc<crate::arbiter::CommandRegistry>,

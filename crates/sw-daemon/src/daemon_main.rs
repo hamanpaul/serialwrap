@@ -1227,13 +1227,22 @@ const LOG_FLUSH: Duration = Duration::from_secs(2);
 struct InstanceLockHold {
     guard: Option<Box<dyn InstanceLockGuard>>,
     log_sink: Option<Arc<FileSink>>,
+    /// 0.5.3 D2：落地檔目錄；釋放實例鎖前先停止寫入並刪掉本 daemon 的落地檔（含提前結束的路徑）。
+    spool: Option<Arc<sw_core::spool::Spool>>,
 }
 
 impl InstanceLockHold {
     fn release(mut self) {
+        self.stop_spool();
         self.stop_rotation();
         if let Some(guard) = self.guard.take() {
             guard.release();
+        }
+    }
+
+    fn stop_spool(&mut self) {
+        if let Some(spool) = self.spool.take() {
+            spool.shutdown();
         }
     }
 
@@ -1247,6 +1256,7 @@ impl InstanceLockHold {
 
 impl Drop for InstanceLockHold {
     fn drop(&mut self) {
+        self.stop_spool();
         if self.guard.is_some() {
             self.stop_rotation();
         }
@@ -1461,10 +1471,11 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         backend_env_error(&e);
         return 1;
     }
-    let lock = match p.instance_lock.acquire(&args.lock, &ep) {
+    let mut lock = match p.instance_lock.acquire(&args.lock, &ep) {
         Ok(g) => InstanceLockHold {
             guard: Some(g),
             log_sink: log_sink.clone(),
+            spool: None,
         },
         Err(InstanceLockError::AlreadyRunning) => {
             startup_error(&format!("{PROG}: DAEMON_ALREADY_RUNNING"));
@@ -1570,6 +1581,21 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         let _ = wal.shutdown();
         lock.release();
         return 1;
+    }
+    // 0.5.3 D2：background capture 與大量命令輸出的落地檔目錄（[`spool_parent`] 之下的 `spool`）。在實例鎖與啟動存檔之後、
+    // 任何 attach 之前開啟；取得目錄鎖後先清掉前一次留下的落地檔。不可用時（替身平台、另一個 daemon 持有目錄鎖、
+    // 目錄不安全）全部留在記憶體，同修正前。
+    if p.fs.spools_to_disk() {
+        let parent = spool_parent(Path::new(&paths.state_dir), Path::new(&paths.wal_dir));
+        let _ = p.fs.mkdirs(&parent);
+        let spool_fs = sw_pal::spool_fs::native();
+        if let Some(spool) =
+            sw_core::spool::Spool::open(&*spool_fs, &sw_core::spool::spool_dir_for(&parent), warn.clone())
+        {
+            registry.set_spool(spool.clone());
+            manager.set_capture_spool(spool.clone());
+            lock.spool = Some(spool);
+        }
     }
     // `SessionManager::new` 已完成建構子尾端的啟動存檔（Python `_save_state()`，其內呼叫一次 kill 鉤子(False)）。
     stage0.kill_after_save(false);
@@ -1917,6 +1943,16 @@ fn write_endpoint(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform, endpoin
     }
 }
 
+/// 落地檔目錄的上層：WAL 在預設位置（`<state_dir>/wal`）時為 state 目錄；WAL 改放別處（例如加密磁碟）時跟著 WAL 目錄。
+/// 落地檔的內容和 WAL 同源，不得因此多寫到 WAL 所在以外的磁碟。
+fn spool_parent(state_dir: &Path, wal_dir: &Path) -> PathBuf {
+    if wal_dir == state_dir.join("wal") {
+        state_dir.to_path_buf()
+    } else {
+        wal_dir.to_path_buf()
+    }
+}
+
 /// 解析 system fallback 複本中的 `wal_dir`；複本建立後不再追溯來源 config。
 fn system_config_copy_wal_dir(
     raw: &str,
@@ -2244,6 +2280,14 @@ mod tests {
         fn user_home(&self, _: &str) -> Option<String> {
             None
         }
+    }
+
+    #[test]
+    fn spool_follows_wal_only_when_wal_is_relocated() {
+        let state = Path::new("/home/u/.local/state/serialwrap");
+        assert_eq!(super::spool_parent(state, &state.join("wal")), state, "預設：放在 state 目錄");
+        let wal = Path::new("/mnt/encrypted/sw-wal");
+        assert_eq!(super::spool_parent(state, wal), wal, "WAL 改放別處時跟著 WAL");
     }
 
     #[test]

@@ -24,7 +24,19 @@ set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE_TAG="${IMAGE_TAG:-serialwrap:remote-tunnel-test}"
+DOCKERFILE="${DOCKERFILE:-}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
+CONTAINER_PREFIX="${CONTAINER_PREFIX:-sw-rt}"
+NETWORK_PREFIX="${NETWORK_PREFIX:-net}"
+DOCKER_PIDS_LIMIT="${DOCKER_PIDS_LIMIT:-}"
+DOCKER_MEMORY_LIMIT="${DOCKER_MEMORY_LIMIT:-}"
+DOCKER_LABEL="${DOCKER_LABEL:-}"
 SUFFIX="${SUFFIX:-$$}"
+DOCKER_LIMIT_ARGS=()
+[[ -n "$DOCKER_PIDS_LIMIT" ]] && DOCKER_LIMIT_ARGS+=(--pids-limit "$DOCKER_PIDS_LIMIT")
+[[ -n "$DOCKER_MEMORY_LIMIT" ]] && DOCKER_LIMIT_ARGS+=(--memory "$DOCKER_MEMORY_LIMIT")
+DOCKER_LABEL_ARGS=()
+[[ -n "$DOCKER_LABEL" ]] && DOCKER_LABEL_ARGS=(--label "$DOCKER_LABEL")
 
 log() { echo "[serialwrap] $*"; }
 fail() { echo "[serialwrap] FAIL: $*" >&2; exit 1; }
@@ -52,7 +64,7 @@ fi
 # 第一個拓樸斷言之前核對容器裡真正在跑的就是宣告的實作（C7／C10：未宣告預設 rust；Stage 3 A 側宣告 python）。
 # 沒設時 daemon 照舊用映像內建的那一支。
 UART_DAEMON_ENV=()
-BUNDLE_DAEMON="" BUNDLE_DAEMON_VERSION="" BUNDLE_DAEMON_FINGERPRINT="" BUNDLE_DAEMON_SHA256="" BUNDLE_EXPECTED_IMPL=""
+BUNDLE_DAEMON="" BUNDLE_DAEMON_VERSION="" BUNDLE_DAEMON_FINGERPRINT="" BUNDLE_EXPECTED_IMPL=""
 if [[ "${SERIALWRAP_BUNDLE_DAEMON:-}" == "1" ]]; then
   [[ ${#CLI_BUNDLE_MOUNT[@]} -gt 0 ]] || fail "SERIALWRAP_BUNDLE_DAEMON=1 需要同時設定 SERIALWRAP_CLI_BUNDLE_DIR"
   BUNDLE_EXPECTED_IMPL="${SERIALWRAP_EXPECTED_IMPLEMENTATION:-rust}"
@@ -60,7 +72,7 @@ if [[ "${SERIALWRAP_BUNDLE_DAEMON:-}" == "1" ]]; then
     rust|python) : ;;
     *) fail "候選核對：宣告的 daemon 實作無效：$BUNDLE_EXPECTED_IMPL" ;;
   esac
-  read -r BUNDLE_DAEMON BUNDLE_DAEMON_VERSION BUNDLE_DAEMON_FINGERPRINT BUNDLE_DAEMON_SHA256 < <(python3 -c '
+  read -r BUNDLE_DAEMON BUNDLE_DAEMON_VERSION BUNDLE_DAEMON_FINGERPRINT < <(python3 -c '
 import json, sys
 expected = sys.argv[2]
 daemon = json.load(open(sys.argv[1], encoding="utf-8"))["components"]["daemon"]
@@ -70,8 +82,7 @@ if impl != expected:
     sys.exit(2)
 launcher = daemon["launcher"]
 fp = daemon.get("code_fingerprint") or (launcher["sha256"][:12] if expected == "rust" else "-")
-image_sha = launcher["sha256"] if expected == "rust" else daemon["runtime"]["sha256"]
-print("/opt/sw-bundle/" + launcher["path"], daemon["version"], fp, image_sha)
+print("/opt/sw-bundle/" + launcher["path"], daemon["version"], fp)
 ' "$CLI_BUNDLE_SOURCE/release-manifest.json" "$BUNDLE_EXPECTED_IMPL") || fail "候選核對：安裝包的 release-manifest.json 讀不到、格式不符或與宣告實作（$BUNDLE_EXPECTED_IMPL）不一致"
   UART_DAEMON_ENV=(-e "SERIALWRAP_DAEMON_EXE=$BUNDLE_DAEMON" -e "SERIALWRAP_CLI_EXE=$CLI_PATH")
 fi
@@ -144,19 +155,25 @@ assert_field_eq() {  # assert_field_eq <json> <field> <expected> <desc>
 # ── docker 資源 helper ──
 mk_net() {
   docker network rm "$1" >/dev/null 2>&1 || true
-  docker network create "$1" >/dev/null
+  docker network create ${DOCKER_LABEL_ARGS[@]+"${DOCKER_LABEL_ARGS[@]}"} "$1" >/dev/null
   NETWORKS+=("$1")
 }
 
 start_plain() {  # start_plain <name> <network>
   docker rm -f "$1" >/dev/null 2>&1 || true
-  docker run -d --init --name "$1" --network "$2" ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} "${IMAGE_TAG}" sleep infinity >/dev/null
+  docker run -d --init --name "$1" --network "$2" \
+    ${DOCKER_LABEL_ARGS[@]+"${DOCKER_LABEL_ARGS[@]}"} \
+    ${DOCKER_LIMIT_ARGS[@]+"${DOCKER_LIMIT_ARGS[@]}"} \
+    ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} "${IMAGE_TAG}" sleep infinity >/dev/null
   CONTAINERS+=("$1")
 }
 
 start_uart() {  # start_uart <name> <network> — 容器主行程即 uart_harness.py（fake target + serialwrapd）
   docker rm -f "$1" >/dev/null 2>&1 || true
-  docker run -d --init --name "$1" --network "$2" -u tester ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} \
+  docker run -d --init --name "$1" --network "$2" -u tester \
+    ${DOCKER_LABEL_ARGS[@]+"${DOCKER_LABEL_ARGS[@]}"} \
+    ${DOCKER_LIMIT_ARGS[@]+"${DOCKER_LIMIT_ARGS[@]}"} \
+    ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} \
     ${UART_DAEMON_ENV[@]+"${UART_DAEMON_ENV[@]}"} "${IMAGE_TAG}" \
     python3 /opt/serialwrap/tools/docker/uart_harness.py >/dev/null
   CONTAINERS+=("$1")
@@ -240,10 +257,11 @@ assert_bundle_daemon() {  # assert_bundle_daemon <container> — 沒設 SERIALWR
     cmdline_b64=$(docker exec -u tester "$c" base64 -w0 "/proc/$pid/cmdline" 2>/dev/null) || cmdline_b64=""
   fi
   verdict_out=$(python3 -c '
-import base64, json, os, sys
-repo_root, bundle_root, expected, image, sha, cmdline_b64, pid_str = sys.argv[1:8]
+import base64, hashlib, json, os, sys
+repo_root, bundle_root, expected, image, sha, cmdline_b64, pid_str, cli_path, ver, fp = sys.argv[1:11]
 sys.path.insert(0, repo_root)
 from tools.stage3.daemon_identity import classify
+from tools.stage3 import python_launcher
 
 def map_path(p: str) -> str:
     if p == "/opt/sw-bundle":
@@ -251,6 +269,16 @@ def map_path(p: str) -> str:
     if p.startswith("/opt/sw-bundle/"):
         return bundle_root + p[len("/opt/sw-bundle"):]
     return p
+
+def file_sha256(p: str) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 manifest = json.load(open(os.path.join(bundle_root, "release-manifest.json"), encoding="utf-8"))
 mapped_image = os.path.realpath(map_path(image)) if image else None
@@ -283,10 +311,60 @@ if impl != expected:
     why = reason or "mismatch"
     sys.stderr.write(f"expected={expected} got={got} reason={why}\n")
     sys.exit(1)
-print(impl)
-' "$ROOT_DIR" "$CLI_BUNDLE_SOURCE" "$BUNDLE_EXPECTED_IMPL" "$image" "$sha" "$cmdline_b64" "$pid" 2>&1) \
+
+mapped_cli = os.path.realpath(map_path(cli_path))
+cli_sha = file_sha256(mapped_cli)
+declared_cli_sha = (manifest.get("components") or {}).get("cli", {}).get("sha256")
+if not cli_sha or (declared_cli_sha and cli_sha != declared_cli_sha):
+    sys.stderr.write(f"cli_sha_mismatch expected={declared_cli_sha} got={cli_sha}\n")
+    sys.exit(1)
+
+out = {
+    "implementation": impl,
+    "version": ver,
+    "code_fingerprint": fp,
+    "image_sha256": sha,
+    "cli_sha256": cli_sha,
+}
+declared_rt = ((manifest.get("components") or {}).get("daemon") or {}).get("runtime")
+if impl == "python" and isinstance(declared_rt, dict) and declared_rt.get("sha256") == python_launcher.LAUNCHER_SHA256:
+    mapped_rt = os.path.realpath(argv[0]) if argv else ""
+    rt_sha = file_sha256(mapped_rt) if mapped_rt else None
+    if not rt_sha or rt_sha != python_launcher.LAUNCHER_SHA256:
+        sys.stderr.write(f"runtime_launcher_sha_mismatch expected={python_launcher.LAUNCHER_SHA256} got={rt_sha}\n")
+        sys.exit(1)
+    out["runtime_sha256"] = rt_sha
+print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+' "$ROOT_DIR" "$CLI_BUNDLE_SOURCE" "$BUNDLE_EXPECTED_IMPL" "$image" "$sha" "$cmdline_b64" "$pid" "$CLI_PATH" "$(jpath "$st" version)" "$(jpath "$st" code_fingerprint)" 2>&1) \
     || fail "候選核對：$c 容器內執行中的 daemon 與宣告實作（$BUNDLE_EXPECTED_IMPL）不符：$verdict_out（image='$image'）"
   log "  候選核對 PASS：$c 執行 $BUNDLE_EXPECTED_IMPL $BUNDLE_DAEMON_VERSION（指紋 $BUNDLE_DAEMON_FINGERPRINT）"
+  log "  候選核對量測：${verdict_out}"
+  assert_bundle_profiles "$c" "$pid"
+}
+# V053-5d631ff-2：每個拓樸各自量測「候選出貨 profiles 樹摘要」與「daemon 實際使用的測試 profile」。
+# 實際使用的目錄取自該 daemon 的 /proc/<pid>/cmdline（--profile-dir），不是從別處推測；量不到就 fail。
+assert_bundle_profiles() {  # assert_bundle_profiles <container> <daemon_pid>
+  local c=$1 pid=$2 prof_cmdline_b64 prof_dir listing prof_out
+  prof_cmdline_b64=$(docker exec -u tester "$c" base64 -w0 "/proc/$pid/cmdline" 2>/dev/null) || prof_cmdline_b64=""
+  prof_dir=$(python3 -c '
+import base64, sys
+raw = base64.b64decode(sys.argv[1]) if sys.argv[1] else b""
+parts = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\x00") if p]
+for i, part in enumerate(parts):
+    if part == "--profile-dir" and i + 1 < len(parts):
+        print(parts[i + 1])
+        break
+    if part.startswith("--profile-dir="):
+        print(part.split("=", 1)[1])
+        break
+' "$prof_cmdline_b64") || prof_dir=""
+  [[ -n "$prof_dir" ]] || fail "候選核對：$c 的 daemon 命令列沒有 --profile-dir，無法量測實際生效的 profiles"
+  listing=$(docker exec -u tester "$c" sh -c 'cd "$1" && sha256sum -- *' _ "$prof_dir" 2>&1) \
+    || fail "候選核對：$c 讀不到 daemon 實際使用的 profile 目錄 $prof_dir：$listing"
+  prof_out=$(printf '%s\n' "$listing" \
+    | python3 "$ROOT_DIR/scripts/docker/testpilot_report.py" measure-profiles --bundle "$CLI_BUNDLE_SOURCE" 2>&1) \
+    || fail "候選核對：$c profiles 量測不成立：$prof_out"
+  log "  候選 profiles 量測：${prof_out}"
 }
 uart_state_files() {
   uart_load_env "$1"
@@ -412,8 +490,8 @@ assert_session_and_cmd() {  # assert_session_and_cmd <endpoint_container> <user>
 # ══════════════════════════ 拓樸 1／direct ══════════════════════════
 topology_direct() {
   log "=== 拓樸 1／direct：uart + agent 同網段（net_direct）==="
-  local net="net_direct_${SUFFIX}"
-  local uart="sw-rt-uart1-${SUFFIX}" agent="sw-rt-agent1-${SUFFIX}" attacker="sw-rt-attacker1-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_direct_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uart1-${SUFFIX}" agent="${CONTAINER_PREFIX}-agent1-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attacker1-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
 
   mk_net "$net"
@@ -455,8 +533,8 @@ topology_direct() {
 # ══════════════════════════ 拓樸 2／NAT→host ══════════════════════════
 topology_nat_host() {
   log "=== 拓樸 2／NAT→host：uart(NAT) + relay 同網段（net_a），agent CLI colocate 在 relay ==="
-  local net="net_a_${SUFFIX}"
-  local uart="sw-rt-uart2-${SUFFIX}" relay="sw-rt-relay2-${SUFFIX}" attacker="sw-rt-attacker2-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_a_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uart2-${SUFFIX}" relay="${CONTAINER_PREFIX}-relay2-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attacker2-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
   local sock=/home/tester/.sw-relay/relay-sw.sock
 
@@ -528,8 +606,8 @@ topology_nat_host() {
 # ══════════════════════════ 拓樸 3／NAT←client（雙 NAT relay）══════════════════════════
 topology_dual_nat() {
   log "=== 拓樸 3／NAT←client：net_a=uart+relay、net_b=agent+relay，uart 與 agent 無共網段 ==="
-  local neta="net_a_${SUFFIX}" netb="net_b_${SUFFIX}"
-  local uart="sw-rt-uart3-${SUFFIX}" relay="sw-rt-relay3-${SUFFIX}" agent="sw-rt-agent3-${SUFFIX}" attacker="sw-rt-attacker3-${SUFFIX}"
+  local neta="${NETWORK_PREFIX}_a_${SUFFIX}" netb="${NETWORK_PREFIX}_b_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uart3-${SUFFIX}" relay="${CONTAINER_PREFIX}-relay3-${SUFFIX}" agent="${CONTAINER_PREFIX}-agent3-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attacker3-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
   local sock=/home/tester/.sw-relay/relay-sw.sock
 
@@ -634,8 +712,8 @@ except OSError:
 # ══════════════════════════ 拓樸 4／agent_pull（方向反轉：agent -L 拉 uart）══════════════════════════
 topology_agent_pull() {
   log "=== 拓樸 4／agent_pull：uart + agent 同網段，agent 端主動 -L 拉 uart 的 serialwrapd.sock（無 -R、無 relay）==="
-  local net="net_agent_pull_${SUFFIX}"
-  local uart="sw-rt-uartap-${SUFFIX}" agent="sw-rt-agentap-${SUFFIX}" attacker="sw-rt-attackerap-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_agent_pull_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uartap-${SUFFIX}" agent="${CONTAINER_PREFIX}-agentap-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attackerap-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
 
   mk_net "$net"
@@ -683,8 +761,8 @@ topology_agent_pull() {
 # ══════════════════════════ 額外／斷言⑦：GatewayPorts yes fail-closed ══════════════════════════
 topology_gatewayports_failclosed() {
   log "=== 額外／斷言⑦：GatewayPorts yes relay 的 fail-closed 驗證 ==="
-  local net="net_gw_${SUFFIX}"
-  local uart="sw-rt-uartgw-${SUFFIX}" relay="sw-rt-relaygw-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_gw_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uartgw-${SUFFIX}" relay="${CONTAINER_PREFIX}-relaygw-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
   local sock=/home/tester/.sw-relay/gw.sock
 
@@ -742,8 +820,16 @@ main() {
     *) fail "未知拓樸參數：${sel}（可用：direct|nat_host|dual_nat|agent_pull|gwports|all）" ;;
   esac
 
-  log "build image: ${IMAGE_TAG}"
-  DOCKER_BUILDKIT=1 docker build --progress=plain -t "${IMAGE_TAG}" "${ROOT_DIR}" || fail "docker build 失敗"
+  if [[ "$SKIP_BUILD" != "1" ]]; then
+    log "build image: ${IMAGE_TAG}"
+    local build_args=(--progress=plain -t "${IMAGE_TAG}")
+    if [[ -n "$DOCKERFILE" ]]; then
+      build_args+=(-f "${DOCKERFILE}")
+    fi
+    DOCKER_BUILDKIT=1 docker build "${build_args[@]}" "${ROOT_DIR}" || fail "docker build 失敗"
+  else
+    log "use prebuilt image: ${IMAGE_TAG}"
+  fi
 
   case "$sel" in
     direct)     topology_direct ;;

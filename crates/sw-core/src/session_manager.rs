@@ -48,7 +48,9 @@ use crate::alias_registry::{
 use crate::arbiter::CommandRegistry;
 use crate::device_declaration::{is_com_name, is_real_device_declaration, DeviceDirs};
 use crate::generations::EpochAllocator;
-use crate::mailbox::{ControlEvent, DataEvent, DetachReason, Mailbox, OpenFailure, OpenedBridge};
+#[cfg(feature = "test-fakes")]
+use crate::mailbox::DataEvent;
+use crate::mailbox::{ControlEvent, ControlSender, DetachReason, Mailbox, OpenFailure, OpenedBridge};
 use crate::op_runner::{OpCtx, OpOutcome, OpRunner, OpSpec};
 use crate::resources::{
     DRAIN_TIMEOUT_MS, MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP, RX_WINDOW_MAX_CHARS,
@@ -475,7 +477,7 @@ static NEXT_ATTACH_OP_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// `wp510_review11_open_failure_after_release_stalled_lets_late_settle_release`、
 /// `wp510_review11_open_success_after_release_stalled_lets_late_settle_release`（sw-core；第九次審查 High P8-8463b22-1）。
 /// 作業收尾時要送出的等待通知：(等待 token, 是否確認關閉, 關閉錯誤, 等待者 control sender)。
-type ReleaseWatchNotice = (u64, bool, Option<String>, Vec<Sender<ControlEvent>>);
+type ReleaseWatchNotice = (u64, bool, Option<String>, Vec<ControlSender>);
 
 /// `AttachOp::release_watch` 的內容：等待作業收尾的 release（S2-PAR-wp510r 第 15 項）。
 #[derive(Clone, Debug, Default)]
@@ -1048,6 +1050,9 @@ struct Shared {
     /// 只供測試（test-fakes）：alias.set 進入序列化操作鎖前的受控交錯點。
     #[cfg(feature = "test-fakes")]
     alias_pre_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 只供測試（test-fakes）：計畫 C1（Q6）——RPC 路徑送給各 actor 的 `ConsoleScan{source: Rpc}`（sid, taken_at）紀錄。
+    #[cfg(feature = "test-fakes")]
+    rpc_console_scans: Mutex<Vec<(String, crate::Mono)>>,
     /// 只供測試（test-fakes）：`alias.set` 已更新 actor、尚未持久化前的競態暫停點（佔位退休交錯）。
     #[cfg(feature = "test-fakes")]
     alias_pre_commit_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -1182,7 +1187,7 @@ pub struct SessionManager {
 #[cfg(feature = "test-fakes")]
 pub type ActorSnapshotForTest = (
     Arc<RxShared>,
-    crossbeam_channel::Sender<crate::mailbox::DataEvent>,
+    crate::mailbox::DataSender,
     Arc<crate::actor::ActorLatencyProbe>,
     Option<u64>,
 );
@@ -1675,7 +1680,7 @@ impl Shared {
         inner: &mut Inner,
         by_id: &str,
         token: Option<u64>,
-    ) -> Vec<Sender<ControlEvent>> {
+    ) -> Vec<ControlSender> {
         let sids = match inner.custody.custody.get_mut(by_id) {
             Some(rec) if token.is_none_or(|token| rec.token == token) => {
                 std::mem::take(&mut rec.watchers)
@@ -1695,7 +1700,7 @@ impl Shared {
     /// 以 `CustodyTerminal` 通知等待者（鎖外、`try_send`；Full 或 actor 已結束時略過，終態已留在帳本，actor 的
     /// `CustodyPoll` 補收，設計 C4）。
     fn notify_custody_watchers(
-        watchers: &[Sender<ControlEvent>],
+        watchers: &[ControlSender],
         token: u64,
         closed: bool,
         error: Option<String>,
@@ -1876,7 +1881,7 @@ impl Shared {
         by_id: &str,
         token: u64,
         receipt: CloseReceipt,
-        notify: Option<Sender<ControlEvent>>,
+        notify: Option<ControlSender>,
     ) {
         let terminal = crate::custody::Terminal {
             handle: if receipt.closed {
@@ -2068,7 +2073,7 @@ impl Shared {
         by_id: String,
         token: u64,
         parts: HandleParts,
-        notify: Option<Sender<ControlEvent>>,
+        notify: Option<ControlSender>,
     ) {
         let shared = Arc::clone(self);
         let key = by_id.clone();
@@ -2114,7 +2119,7 @@ impl Shared {
             let shared = self.clone();
             std::thread::spawn(move || {
                 drop(lock(&shared.inner));
-                shared.dispatch_custody_job(*job, &crossbeam_channel::unbounded().0);
+                shared.dispatch_custody_job(*job, &crate::mailbox::control_channel_unbounded().0);
             });
         }
     }
@@ -2122,7 +2127,7 @@ impl Shared {
     fn dispatch_custody_job(
         self: &Arc<Self>,
         job: crate::custody::ActorExitedJob,
-        event_tx: &Sender<ControlEvent>,
+        event_tx: &ControlSender,
     ) -> usize {
         match job {
             crate::custody::ActorExitedJob::CloseHeld {
@@ -2618,22 +2623,55 @@ impl Shared {
     /// 07 D-09：RPC handler thread 取 `/proc` 持有者快照，經同一條 control sender 先於 request 送
     /// `ConsoleScan{source: Rpc}`（FIFO 保證 core 處理 request 前已更新 peer 判定）。lane 滿時略過。
     fn send_console_scan(&self, sid: &str) {
+        if self.actor_of(sid).is_none() {
+            return;
+        }
+        let scan = self.console_snapshot();
+        self.send_console_scan_with(sid, &scan);
+    }
+
+    /// 計畫 C1（Q6；07 D-09「先取一次快照」）：一次 `/proc` 持有者快照，供同一個請求內的所有 session 共用。
+    fn console_snapshot(&self) -> crate::human_console::ConsoleScanSnapshot {
+        crate::human_console::ConsoleScanSnapshot {
+            held: self.console.held_slave_paths(),
+            taken_at: self.clock.mono_ns(),
+        }
+    }
+
+    /// 把既有快照以 `ConsoleScan{source: Rpc}` 送給 `sid` 的 actor（同 [`Self::send_console_scan`]，但不重掃）。
+    fn send_console_scan_with(&self, sid: &str, scan: &crate::human_console::ConsoleScanSnapshot) {
         let Some(actor) = self.actor_of(sid) else {
             return;
         };
-        let scan = crate::human_console::ConsoleScanSnapshot {
-            held: self.console.held_slave_paths(),
-            taken_at: self.clock.mono_ns(),
-        };
+        #[cfg(feature = "test-fakes")]
+        lock(&self.rpc_console_scans).push((sid.to_string(), scan.taken_at));
         let _ = actor.control.try_send(ControlEvent::ConsoleScan {
-            scan,
+            scan: scan.clone(),
             source: crate::human_console::ScanSource::Rpc,
         });
+    }
+
+    /// 計畫 C1（Q6）：同一份快照先送給全部 `sids`，之後才逐一查狀態。邊送邊查會讓後面的 session 收到更早取的快照，
+    /// 並可能覆蓋 hub 在這段期間送進去、較新的掃描結果。沒有 session 時不掃描。
+    fn send_console_scan_all(&self, sids: &[String]) {
+        // 與 0.5.2 的 `send_console_scan` 相同：沒有 actor 的 session 不需要快照；全部都沒有（沒有 session、開機中）就不掃。
+        if !sids.iter().any(|sid| self.actor_of(sid).is_some()) {
+            return;
+        }
+        let scan = self.console_snapshot();
+        for sid in sids {
+            self.send_console_scan_with(sid, &scan);
+        }
     }
 
     /// actor 的 `session` 公開欄位（GetState）。
     fn session_public(&self, sid: &str) -> Option<PyDict> {
         self.send_console_scan(sid);
+        self.session_public_scanned(sid)
+    }
+
+    /// 同 [`Self::session_public`]，但呼叫端已先送過本次請求的 `ConsoleScan`（Q6）。
+    fn session_public_scanned(&self, sid: &str) -> Option<PyDict> {
         let actor = self.actor_of(sid)?;
         let r = actor
             .request(SessionRequest::GetState, self.query_timeout())
@@ -2646,8 +2684,8 @@ impl Shared {
         Some(s)
     }
 
-    fn session_public_checked(&self, sid: &str) -> Result<PyDict, PyErr> {
-        self.send_console_scan(sid);
+    /// 同 [`Self::session_public_scanned`]，查詢失敗回錯誤（交接專用）。呼叫端已先送過本次請求的 `ConsoleScan`（Q6）。
+    fn session_public_checked_scanned(&self, sid: &str) -> Result<PyDict, PyErr> {
         let actor = self
             .actor_of(sid)
             .ok_or_else(|| PyErr::value_error(format!("session actor unavailable: {sid}")))?;
@@ -4154,7 +4192,7 @@ impl Shared {
     fn custody_owner_attached_locked(
         inner: &Inner,
         by_id: &str,
-    ) -> Option<(Sender<ControlEvent>, ControlEvent)> {
+    ) -> Option<(ControlSender, ControlEvent)> {
         let crate::custody::CustodyOwner::Session { actor } =
             &inner.custody.get_custody(by_id)?.owner
         else {
@@ -5115,7 +5153,7 @@ impl Shared {
             }
         }
         let writer = std::mem::replace(&mut parts.writer, Box::new(DetachedWriter));
-        let (control_tx, _control_rx) = crossbeam_channel::unbounded();
+        let (control_tx, _control_rx) = crate::mailbox::control_channel_unbounded();
         let cancel = CancelToken::new(parts.waker.clone());
         {
             // 先登錄再重讀旗標：取消者若早於登錄，這裡自行取消；晚於登錄則由 `AttachOp::cancel()` 取消。
@@ -6218,7 +6256,7 @@ struct ManagerExec {
     io: Arc<SessionIo>,
     rx: Arc<RxShared>,
     fence: Arc<Fence>,
-    data: Sender<DataEvent>,
+    data: crate::mailbox::DataSender,
     /// 各 epoch 的 IoWorker；與 self-test 的 bridge 快照探針共用（審查 F32：`snapshot()` 的 running／serial_alive）。
     workers: Arc<Mutex<HashMap<u64, IoWorker>>>,
     runners: HashMap<u64, OpRunner>,
@@ -6316,7 +6354,7 @@ struct OpenCtx {
     shared: Arc<Shared>,
     io: Arc<SessionIo>,
     fence: Arc<Fence>,
-    data: Sender<DataEvent>,
+    data: crate::mailbox::DataSender,
     com: String,
     /// P6 Task 9：該 session 的 ConsoleHub（reader tap、哨兵／TCP listener 交給 hub）。
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,
@@ -6471,7 +6509,7 @@ impl OpenCtx {
     }
 
     /// 開埠工作尚未取得 handle 就結束時結算 `Opening`；等待中的 release 會收到配對的 NoHandle 終態。
-    fn settle_open_no_handle(&self, by_id: &str, token: u64, control: &Sender<ControlEvent>) {
+    fn settle_open_no_handle(&self, by_id: &str, token: u64, control: &ControlSender) {
         let watchers = {
             let mut inner = lock(&self.shared.inner);
             if !inner
@@ -6541,7 +6579,7 @@ impl OpenCtx {
         precheck_holders: bool,
         password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
         unlock_env: Option<String>,
-        control: &Sender<ControlEvent>,
+        control: &ControlSender,
     ) -> Result<OpenedBridge, OpenFailure> {
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = lock(&self.shared.open_bridge_pre_take_hook).take() {
@@ -6585,7 +6623,7 @@ impl OpenCtx {
         cfg: SerialConfig,
         password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
         unlock_env: Option<String>,
-        control: &Sender<ControlEvent>,
+        control: &ControlSender,
     ) -> Result<OpenedBridge, OpenFailure> {
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = lock(&self.shared.open_bridge_pre_take_hook).take() {
@@ -6696,7 +6734,7 @@ impl OpenCtx {
         dev: DevicePath,
         cfg: SerialConfig,
         precheck_holders: bool,
-        control: &Sender<ControlEvent>,
+        control: &ControlSender,
     ) -> (
         Result<(), OpenFailure>,
         Option<crate::custody::CustodyCancel>,
@@ -6828,7 +6866,7 @@ impl OpenCtx {
         precheck_holders: bool,
         password_regex: Option<Arc<sw_proto::pyre::PyRegex>>,
         unlock_env: Option<String>,
-        control: &Sender<ControlEvent>,
+        control: &ControlSender,
         pre: Option<Preopened>,
         custody_token: Option<u64>,
     ) -> Result<OpenedBridge, OpenFailure> {
@@ -7122,7 +7160,7 @@ impl ManagerExec {
         tag: crate::human_console::human_tx::HumanTxTag,
         permit: TxPermit,
         payload: Vec<u8>,
-        control: &Sender<ControlEvent>,
+        control: &ControlSender,
     ) {
         #[cfg(feature = "test-fakes")]
         if let Some(hub) = &self.hub {
@@ -7203,7 +7241,7 @@ impl ManagerExec {
     }
 
     /// `StartOp`：交給該 epoch 的 `OpRunner`（Task 14）；無法啟動時以 `SendFailed` 結束 op，避免 actor 永久等待。
-    fn start_op(&mut self, grant: OpGrant, spec: OpSpec, control: &Sender<ControlEvent>) {
+    fn start_op(&mut self, grant: OpGrant, spec: OpSpec, control: &ControlSender) {
         let epoch = grant.epoch;
         let op_id = grant.op_id;
         let ran = catch_unwind(AssertUnwindSafe(|| {
@@ -7247,7 +7285,7 @@ impl ManagerExec {
         epoch: u64,
         fsm_gen: u64,
         plan: crate::login_fsm::LoginPlan,
-        control: &Sender<ControlEvent>,
+        control: &ControlSender,
     ) {
         if matches!(
             plan,
@@ -7363,7 +7401,7 @@ enum OpenJobKind {
 
 impl ManagerExec {
     /// 把開埠工作交給本 session 的開埠工作者；結果以 `BridgeOpened` 回送（actor 已結束時交回收者排空）。
-    fn submit_open_job(&mut self, tx: &Sender<ControlEvent>, kind: OpenJobKind) {
+    fn submit_open_job(&mut self, tx: &ControlSender, kind: OpenJobKind) {
         let ctx = OpenCtx {
             shared: self.shared.clone(),
             io: self.io.clone(),
@@ -7479,7 +7517,7 @@ impl ManagerExec {
     /// 時，存回帳本的 handle 由開埠工作自行轉 Closing 並關閉（設計 §3.1.5 W1 Raw、DR-1 h）。
     fn submit_placeholder_open_job(
         &mut self,
-        tx: &Sender<ControlEvent>,
+        tx: &ControlSender,
         token: u64,
         dev: DevicePath,
         cfg: SerialConfig,
@@ -7582,7 +7620,7 @@ impl ManagerExec {
         token: u64,
         kind: crate::session_core::RetireKind,
         real_path: &str,
-        tx: &Sender<ControlEvent>,
+        tx: &ControlSender,
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         use crate::mailbox::RetireOutcome;
@@ -7996,8 +8034,8 @@ impl EffectExecutor for ManagerExec {
     fn execute_with_feedback(
         &mut self,
         e: Effect,
-        tx: &Sender<ControlEvent>,
-        safety: &Sender<ControlEvent>,
+        tx: &ControlSender,
+        safety: &ControlSender,
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         match e {
@@ -8130,7 +8168,7 @@ impl EffectExecutor for ManagerExec {
         }
     }
 
-    fn execute(&mut self, e: Effect, tx: &Sender<ControlEvent>, safety: &Sender<ControlEvent>) {
+    fn execute(&mut self, e: Effect, tx: &ControlSender, safety: &ControlSender) {
         #[cfg(feature = "test-fakes")]
         {
             // 先在鎖內取出（只取 sid 相符者）再於鎖外呼叫：鉤子 panic 時不持有 guard，也不影響其他 session。
@@ -8472,7 +8510,7 @@ impl Shared {
     fn handle_cmd(
         self: &Arc<Self>,
         cmd: crate::custody::ReaperCmd,
-        event_tx: &crossbeam_channel::Sender<ControlEvent>,
+        event_tx: &crate::mailbox::ControlSender,
     ) -> usize {
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = lock(&self.reaper_cmd_hook).take() {
@@ -8605,7 +8643,7 @@ impl crate::custody::ReaperCallback for WeakSharedReaper {
     fn handle_cmd(
         &self,
         cmd: crate::custody::ReaperCmd,
-        event_tx: &crossbeam_channel::Sender<ControlEvent>,
+        event_tx: &crate::mailbox::ControlSender,
     ) -> usize {
         if let Some(shared) = self.0.upgrade() {
             shared.handle_cmd(cmd, event_tx)
@@ -8694,7 +8732,7 @@ impl SessionManager {
         let (note_tx, note_rx) = crossbeam_channel::unbounded();
         let (watcher_tx, watcher_rx) = crossbeam_channel::unbounded();
         let (reaper_cmd_tx, reaper_cmd_rx) = crossbeam_channel::unbounded();
-        let (reaper_event_tx, reaper_event_rx) = crossbeam_channel::unbounded();
+        let (reaper_event_tx, reaper_event_rx) = crate::mailbox::control_channel_unbounded();
         let max_sessions = pyint_usize(&load.max_sessions, 16);
         let unconfirmed_closes = UnconfirmedCloses::new();
         // 送達者的凍結狀態取自正式的交接 admission 邊界（命令登錄表的 gate；`Service::handoff_stop` 與 session actor 的
@@ -8782,6 +8820,8 @@ impl SessionManager {
             placeholder_retire_post_persist_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             alias_pre_lock_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            rpc_console_scans: Mutex::new(Vec::new()),
             #[cfg(feature = "test-fakes")]
             alias_pre_commit_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -9309,8 +9349,10 @@ impl SessionManager {
     pub fn list_sessions(&self) -> Vec<PyDict> {
         let mut sids: Vec<String> = lock(&self.shared.inner).sessions.keys().cloned().collect();
         sids.sort();
+        // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
+        self.shared.send_console_scan_all(&sids);
         sids.iter()
-            .filter_map(|sid| self.shared.session_public(sid))
+            .filter_map(|sid| self.shared.session_public_scanned(sid))
             .collect()
     }
 
@@ -9322,9 +9364,12 @@ impl SessionManager {
             .map(|entry| (entry.sid.clone(), entry.profile.com.clone()))
             .collect();
         sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        // 計畫 C1（Q6）：同 `list_sessions`，一次快照共用。
+        let sids: Vec<String> = sessions.iter().map(|(sid, _)| sid.clone()).collect();
+        self.shared.send_console_scan_all(&sids);
         sessions
             .into_iter()
-            .map(|(sid, com)| self.shared.session_public_checked(&sid).map_err(|_| com))
+            .map(|(sid, com)| self.shared.session_public_checked_scanned(&sid).map_err(|_| com))
             .collect()
     }
 
@@ -11000,7 +11045,7 @@ impl SessionManager {
     pub fn actor_control_for_test(
         &self,
         sid: &str,
-    ) -> Option<crossbeam_channel::Sender<crate::mailbox::ControlEvent>> {
+    ) -> Option<crate::mailbox::ControlSender> {
         let inner = lock(&self.shared.inner);
         inner.sessions.get(sid).map(|e| e.actor.control.clone())
     }
@@ -11040,7 +11085,7 @@ impl SessionManager {
     pub fn actor_safety_for_test(
         &self,
         sid: &str,
-    ) -> Option<crossbeam_channel::Sender<crate::mailbox::ControlEvent>> {
+    ) -> Option<crate::mailbox::ControlSender> {
         let inner = lock(&self.shared.inner);
         inner.sessions.get(sid).map(|e| e.actor.safety.clone())
     }
@@ -11449,10 +11494,21 @@ impl SessionManager {
         *lock(&entry.io.profile) = entry.profile.clone();
     }
 
+    /// 只供測試（test-fakes）：計畫 C1（Q6）——取出並清空 RPC 路徑送出的 `ConsoleScan`（sid, taken_at）紀錄。
+    #[cfg(feature = "test-fakes")]
+    pub fn take_rpc_console_scans_for_test(&self) -> Vec<(String, crate::Mono)> {
+        std::mem::take(&mut *lock(&self.shared.rpc_console_scans))
+    }
+
     /// 只供測試（test-fakes）：設定 alias.set 進入操作鎖前的受控交錯點。
     #[cfg(feature = "test-fakes")]
     pub fn set_alias_pre_lock_hook_for_test(&self, hook: Box<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.alias_pre_lock_hook) = Some(Arc::from(hook));
+    }
+
+    /// 0.5.3 D2：設定 background capture 的落地檔目錄（daemon 組裝點於 `new()` 之後、任何 attach 之前呼叫；只生效一次）。
+    pub fn set_capture_spool(&self, spool: Arc<crate::spool::Spool>) {
+        self.shared.bg_index.set_spool(spool);
     }
 
     /// 設定 state.json 持久化觀察者（P5-T19 #3／#4／#68；daemon 組裝點於 `new()` 之後、任何 attach 之前呼叫）。
@@ -12174,7 +12230,7 @@ impl SessionManager {
     pub fn safety_receiver_for_test(
         &self,
         selector: &str,
-    ) -> Option<crossbeam_channel::Receiver<ControlEvent>> {
+    ) -> Option<crate::mailbox::ControlReceiver> {
         let sid = self.resolve(selector)?;
         let actor = self.shared.actor_of(&sid)?;
         Some(actor.safety_observer.clone())

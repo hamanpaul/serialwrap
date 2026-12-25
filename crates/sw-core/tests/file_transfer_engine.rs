@@ -952,3 +952,22 @@ fn bc46_cap_not_shorter_than_n() {
     assert_eq!(sh.wait_calls, 1 + cap_slices);
     assert!(files.get("blob.bin").is_none());
 }
+
+/// 合法的長傳輸跨過 600 s 的兩個結果（6 MiB＠115200 約需 12 分鐘）：N 夠大就收完並寫檔；N 較小時到總上限即逾時、不寫檔。
+#[test]
+fn bc46_cap_legit_pull_beyond_600s_depends_on_n() {
+    let data = data_n(6 * 1024 * 1024);
+    let n = Duration::from_secs(900);
+    let (r, sh, files) = run_pull(uart_caps(), Some(&data), |p| p.timeout = n);
+    assert_eq!(j(r.unwrap()), ok_pull(&data));
+    assert!(files.get("blob.bin").unwrap() == data, "內容逐位元組相同");
+    assert!(
+        sh.now_ns > ns_of(REPLY_CAP) && sh.now_ns < ns_of(n),
+        "前提：傳輸時間介於 600 s 與 N 之間（虛擬 {} ns）",
+        sh.now_ns
+    );
+    let (r, sh, files) = run_pull(uart_caps(), Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), TIMEOUT_JSON);
+    assert_eq!(sh.now_ns, ns_of(REPLY_CAP), "N＝30 s：總上限為 600 s");
+    assert!(files.get("blob.bin").is_none());
+}
