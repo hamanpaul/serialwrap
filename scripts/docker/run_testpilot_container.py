@@ -92,21 +92,20 @@ def _resolve_bundle_profiles(bundle_dir: Path) -> tuple[Path, dict[str, str], li
     }
     errors: list[str] = []
     manifest_path = bundle_dir / "release-manifest.json"
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            declared = (
-                ((manifest.get("components") or {}).get("assets") or {}).get("profiles_sha256")
-                if isinstance(manifest, dict)
-                else None
-            )
-            if declared and str(declared) != tree_sha:
-                errors.append(
-                    f"容器載入之 profiles 樹摘要（{tree_sha[:16]}，來源 {chosen_source}）"
-                    f"與候選 manifest 的 assets.profiles_sha256（{str(declared)[:16]}）不符"
-                )
-        except (OSError, ValueError):
-            pass
+    declared: Any = None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        declared = tp_rep.declared_profiles_sha256(manifest)
+    except (OSError, ValueError):
+        declared = None
+    # V053-87074e6-1：候選必須宣告 64 碼小寫十六進位的 profiles 摘要；缺漏本身就是錯，不再當作「沒有基準可比」。
+    if not tp_rep.is_sha256_hex(declared):
+        errors.append(tp_rep.PROFILES_SHA_MISSING_MSG)
+    elif str(declared) != tree_sha:
+        errors.append(
+            f"容器載入之 profiles 樹摘要（{tree_sha[:16]}，來源 {chosen_source}）"
+            f"與候選 manifest 的 assets.profiles_sha256（{str(declared)[:16]}）不符"
+        )
     return default_yaml, meta, errors
 
 

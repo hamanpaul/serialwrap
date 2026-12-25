@@ -112,6 +112,8 @@ def _make_bundle(root: Path, *, version: str = "0.5.2", impl: str = "rust") -> t
                 "launcher": {"path": "bin/serialwrapd", "sha256": daemon_sha},
                 "runtime": {"path": "py/bin/python3", "python_version": "3.12.3", "sha256": zeros64},
             },
+            # 候選必須宣告 profiles 摘要（V053-87074e6-1）；需要真實樹摘要的測試自行覆寫。
+            "assets": {"profiles_sha256": "a" * 64},
         },
         "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
     }
@@ -1984,6 +1986,7 @@ def _make_python_launcher_bundle(root: Path, *, version: str = "0.5.3") -> tuple
                 "runtime": {"path": "py/bin/python3", "python_version": "3.12.3", "sha256": runtime_sha},
                 "entry": ["py/bin/python3", "-I", "-B", "py/serialwrapd.py"],
             },
+            "assets": {"profiles_sha256": "a" * 64},  # 候選必須宣告 profiles 摘要（V053-87074e6-1）
         },
         "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
     }
@@ -2792,3 +2795,162 @@ def test_v053_5d631ff_6_pane_holder_scan_sees_real_fd_holder_in_tree_only(tmp_pa
         for proc in (in_tree, bystander):
             proc.kill()
             proc.wait(timeout=5)
+
+
+# ---------------------------------------------------------------- 10. 第四輪（V053-87074e6-1：候選漏 profiles_sha256 在每個入口都 FAIL）
+
+
+def _fix4_bundle_with_profiles(tmp_path: Path, *, declare: str | None = "tree") -> tuple[Path, str]:
+    """候選包帶真實出貨 profiles 樹；``declare``：``tree``＝宣告正確摘要、``None``＝漏欄、其他字串＝原樣宣告。"""
+    from sw_core import release_manifest as sw_manifest  # noqa: PLC0415
+
+    bundle, manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    manifest["components"].pop("assets", None)
+    shipped = bundle / "py" / "sw_core" / "assets" / "profiles"
+    shipped.mkdir(parents=True)
+    (shipped / "default.yaml").write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+    tree_sha = sw_manifest.tree_sha256(str(shipped))
+    if declare == "tree":
+        manifest["components"]["assets"] = {"profiles_sha256": tree_sha}
+    elif declare is not None:
+        manifest["components"]["assets"] = {"profiles_sha256": declare}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return bundle, tree_sha
+
+
+_FIX4_BAD_DECLARATIONS = [None, "", "A" * 64, "a" * 63, "a" * 65, "g" * 64, 12345]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("declared", _FIX4_BAD_DECLARATIONS)
+def test_v053_87074e6_1_verify_bundle_rejects_missing_or_malformed_profiles_sha256(tmp_path: Path, declared):
+    mod = _load_report_mod()
+    bundle, _tree = _fix4_bundle_with_profiles(tmp_path, declare=None)
+    manifest = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+    if declared is not None:
+        manifest["components"]["assets"] = {"profiles_sha256": declared}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="profiles_sha256"):
+        mod.verify_bundle_dir(bundle)
+    assert mod.main(["verify-bundle", "--bundle", str(bundle)]) == 2
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_87074e6_1_verify_bundle_accepts_64_hex_declaration(tmp_path: Path):
+    mod = _load_report_mod()
+    bundle, tree = _fix4_bundle_with_profiles(tmp_path)
+    assert mod.verify_bundle_dir(bundle)["profiles_sha256"] == tree
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("declared", _FIX4_BAD_DECLARATIONS)
+def test_v053_87074e6_1_measure_profiles_alone_rejects_missing_declaration(tmp_path: Path, declared, monkeypatch, capsys):
+    """`measure-profiles` 單獨執行：量測本身完整（出貨樹、生效 profile 清單都在），只有候選漏欄也要拒絕。"""
+    mod = _load_report_mod()
+    bundle, _tree = _fix4_bundle_with_profiles(tmp_path, declare=None)
+    manifest = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+    if declared is not None:
+        manifest["components"]["assets"] = {"profiles_sha256": declared}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    listing = f"{'b' * 64}  func-test.yaml\n"
+    with pytest.raises(ValueError, match="profiles_sha256"):
+        mod.measure_topology_profiles(bundle, listing)
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(listing))
+    assert mod.main(["measure-profiles", "--bundle", str(bundle)]) == 2
+    assert "profiles_sha256" in capsys.readouterr().err
+    # 對照：宣告正確時同樣的量測成功
+    good_bundle, tree = _fix4_bundle_with_profiles(tmp_path / "good")
+    assert mod.measure_topology_profiles(good_bundle, listing)["profiles_tree_sha256"] == tree
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("expected", ["", "A" * 64, "short"])
+def test_v053_87074e6_1_topology_verification_fails_on_empty_expected(expected: str):
+    """核對時預期值為空（或格式不符）一律 FAIL，即使量測本身完整。"""
+    mod = _load_report_mod()
+    measured = {
+        "profiles_source": "bundle:py", "profiles_tree_sha256": "c" * 64,
+        "effective_profile_source": "generated:func-test/lib/daemon_harness.py",
+        "effective_profile_sha256": "e" * 64,
+    }
+    assert mod.verify_topology_profiles(measured, "c" * 64) == []
+    errs = mod.verify_topology_profiles(measured, expected)
+    assert errs and any("profiles_sha256" in e for e in errs), errs
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_87074e6_1_aggregate_fails_when_candidate_omits_profiles_sha256_but_measurements_complete(tmp_path: Path):
+    """量測完整、只有候選漏欄：正式彙整入口與 load_sub_reports 都必須 FAIL，不得全過。"""
+    mod = _load_report_mod()
+    bundle, manifest, sha = _fix3_setup(tmp_path)
+    # 對照組：候選宣告正常 → PASS
+    rc_ok, rep_ok = _fix3_aggregate(tmp_path, bundle, _fix3_docs(manifest, sha, "run-fix3"), name="ok")
+    assert rc_ok == 0 and rep_ok["overall"] == "PASS", rep_ok
+    # 漏欄：移除 assets
+    manifest["components"].pop("assets")
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    omit_docs = _fix3_docs(manifest, sha, "run-fix3")
+    try:
+        rc, rep = _fix3_aggregate(tmp_path, bundle, omit_docs, name="omit")
+    except FileNotFoundError:  # 入口在候選核對就拒絕、沒有產生報告，也是 FAIL
+        rc, rep = 2, {}
+    assert rc != 0, "候選漏 profiles_sha256 卻判 PASS"
+    assert rep.get("overall") != "PASS", rep
+    # 直接以「候選資訊缺欄」呼叫 load_sub_reports：每個分片與拓樸都要有錯
+    docs = _fix3_docs(manifest, sha, "run-fix3")
+    in_dir = tmp_path / "direct-in"
+    in_dir.mkdir()
+    paths = []
+    for key, doc in docs.items():
+        fname = "rm-topo-results.json" if key == "rm-topo" else f"container-results-{key}.json"
+        (in_dir / fname).write_text(json.dumps(doc), encoding="utf-8")
+        paths.append(in_dir / fname)
+    scope = mod.select_catalog_scope(mod.discover_case_catalog(), suite="all", requested_cases=["f1-limits-queryable", "p0-doctor", "rm-topo-direct"])
+    cand = {"implementation": "rust", "runtime_sha256": "", "profiles_sha256": ""}
+    _o, _s, _a, errors = mod.load_sub_reports(paths, run_id="run-fix3", scope=scope, bundle_dir=bundle, candidate=cand)
+    assert any("profiles_sha256" in e for e in errors), errors
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_87074e6_1_container_runner_flags_missing_declaration(tmp_path: Path):
+    runner = _load_container_runner_mod()
+    bundle, _tree = _fix4_bundle_with_profiles(tmp_path, declare=None)
+    _yaml, _meta, errs = runner._resolve_bundle_profiles(bundle)
+    assert any("profiles_sha256" in e for e in errs), errs
+    good, _ = _fix4_bundle_with_profiles(tmp_path / "good")
+    assert runner._resolve_bundle_profiles(good)[2] == []
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_87074e6_1_run_rm_topo_refuses_candidate_without_declaration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """run_rm_topo 入口：漏欄的候選不得跑出 PASS 子報告（量測完整也不行）。"""
+    rm_mod = _load_rm_topo_mod()
+    bundle, _tree = _fix4_bundle_with_profiles(tmp_path, declare=None)
+    called: list[str] = []
+    monkeypatch.setattr(rm_mod.remote, "_run_candidate_topology", lambda ctx, topo: called.append(topo))
+    out = tmp_path / "out"
+    rc = rm_mod.main(["--bundle", str(bundle), "--out", str(out), "--image-tag", "sw-v053-tp-img",
+                      "--container-prefix", "sw-v053-tp-x", "--network-prefix", "sw-v053-tp-x",
+                      "--run-id", "run-omit", "--case", "rm-topo-direct"])
+    assert rc != 0 and called == []
+    doc_path = out / "rm-topo-results.json"
+    if doc_path.exists():
+        doc = json.loads(doc_path.read_text(encoding="utf-8"))
+        assert doc["candidate_errors"] or doc["runner_errors"], doc
+        assert all(o["status"] != "PASS" for o in doc["observations"]), doc
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_87074e6_7_11_entry_script_uses_least_privilege_out_dir_and_has_no_unused_plan_json():
+    """V053-767220f-7／11：輸出目錄不再 chmod 0777；沒有人讀的 plan.json 不再寫出。"""
+    text = RUN_TESTPILOT.read_text(encoding="utf-8")
+    assert "0777" not in text, "輸出目錄不得放寬為全域可寫"
+    assert "plan.json" not in text, "plan.json 沒有任何讀者，不得再寫出"

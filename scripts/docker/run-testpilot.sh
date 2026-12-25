@@ -167,16 +167,21 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   exit 3
 fi
 
+# 容器內以 swtest（UID 1000）寫入 /out，輸出目錄只給最小必要權限（V053-767220f-7）：
+#   - 本機 UID 1000：只有擁有者可存取（0700），且只對本次新建的目錄設定，不改動既有目錄的權限；
+#   - 其他 UID：只對 UID 1000 加一筆 ACL（u:1000:rwx），不開放給其他人；沒有 setfacl 或失敗就明確結束。
+OUT_CREATED=0
+[[ -d "$OUT_ABS" ]] || OUT_CREATED=1
 mkdir -p "$OUT_ABS"
-# 容器內非 root swtest（UID 1000）需可寫入 /out；本機 UID 1000 時收斂為 0755（V053-767220f-7）。
 if [[ "$(id -u)" == "1000" ]]; then
-  chmod 0755 "$OUT_ABS" 2>/dev/null || true
-else
-  chmod 0777 "$OUT_ABS" 2>/dev/null || true
+  if ((OUT_CREATED == 1)); then
+    chmod 0700 "$OUT_ABS"
+  fi
+elif ! command -v setfacl >/dev/null 2>&1 || ! setfacl -m u:1000:rwx "$OUT_ABS" 2>/dev/null; then
+  echo "無法讓容器內 UID 1000 寫入輸出目錄 $OUT_ABS：請改以 UID 1000 執行，或安裝 setfacl 並使用支援 ACL 的檔案系統" >&2
+  exit 3
 fi
 
-TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sw-v053-tp-work.XXXXXX")"
-printf '%s\n' "$PLAN_JSON" > "$TMP_WORK/plan.json"
 CREATED_CONTAINERS=()
 CREATED_IMAGES=()
 
@@ -203,9 +208,6 @@ cleanup() {
     for img in ${CREATED_IMAGES[@]+"${CREATED_IMAGES[@]}"}; do
       docker image rm -f "$img" >/dev/null 2>&1 || true
     done
-  fi
-  if [[ -n "$TMP_WORK" && -d "$TMP_WORK" ]]; then
-    rm -rf -- "$TMP_WORK"
   fi
   exit "$rc"
 }

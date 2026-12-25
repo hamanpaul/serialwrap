@@ -507,6 +507,13 @@ def test_c7_container_daemon_is_checked_before_the_first_assertion(tmp_path, wro
     shipped = bundle / "py" / "sw_core" / "assets" / "profiles"
     shipped.mkdir(parents=True)
     (shipped / "default.yaml").write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+    # V053-87074e6-1：候選必須宣告出貨 profiles 樹摘要，量測才會被接受。
+    from sw_core import release_manifest as sw_manifest
+
+    manifest_path = bundle / "release-manifest.json"
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    doc["components"]["assets"] = {"profiles_sha256": sw_manifest.tree_sha256(str(shipped))}
+    manifest_path.write_text(json.dumps(doc), encoding="utf-8")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     docker = fake_bin / "docker"

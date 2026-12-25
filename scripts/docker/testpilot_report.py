@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -216,6 +217,24 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def is_sha256_hex(value: Any) -> bool:
+    """64 碼小寫十六進位字串（V053-87074e6-1：候選的 profiles 摘要不得缺漏或格式不符）。"""
+    return isinstance(value, str) and _SHA256_HEX.fullmatch(value) is not None
+
+
+def declared_profiles_sha256(manifest: Any) -> Any:
+    assets = ((manifest.get("components") or {}).get("assets")) if isinstance(manifest, Mapping) else None
+    return assets.get("profiles_sha256") if isinstance(assets, Mapping) else None
+
+
+PROFILES_SHA_MISSING_MSG = (
+    "候選 release-manifest.json 缺少或格式不符的 components.assets.profiles_sha256（須為 64 碼小寫十六進位）"
+)
+
+
 def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
     """C8 進場核對：確認候選目錄含有效 release-manifest.json，且 CLI／daemon 執行檔與摘要逐項相符。"""
     root = Path(bundle_dir).expanduser().resolve()
@@ -278,7 +297,9 @@ def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
                 f"bundle {label} SHA-256 摘要不符（manifest={expected_sha}，實際={actual_sha}）"
             )
 
-    assets_meta = components.get("assets") if isinstance(components.get("assets"), Mapping) else {}
+    profiles_declared = declared_profiles_sha256(manifest)
+    if not is_sha256_hex(profiles_declared):
+        raise ValueError(PROFILES_SHA_MISSING_MSG)
     return {
         "bundle_dir": str(root),
         "implementation": impl,
@@ -292,7 +313,7 @@ def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
         "runtime_path": runtime_rel,
         "runtime_sha256": runtime_expected_sha,
         "manifest_sha256": _file_sha256(manifest_path),
-        "profiles_sha256": str(assets_meta.get("profiles_sha256") or ""),
+        "profiles_sha256": str(profiles_declared),
     }
 
 
@@ -408,10 +429,12 @@ def measure_topology_profiles(bundle_dir: Path, effective_listing: str) -> dict[
     tree_sha = sw_manifest.tree_sha256(str(shipped_dir))
     try:
         manifest = json.loads((Path(bundle_dir) / "release-manifest.json").read_text(encoding="utf-8"))
-        declared = str(((manifest.get("components") or {}).get("assets") or {}).get("profiles_sha256") or "")
+        declared = declared_profiles_sha256(manifest)
     except (OSError, ValueError, AttributeError):
-        declared = ""
-    if declared and declared != tree_sha:
+        declared = None
+    if not is_sha256_hex(declared):
+        raise ValueError(PROFILES_SHA_MISSING_MSG)
+    if declared != tree_sha:
         raise ValueError(
             f"候選出貨 profiles 樹摘要 {tree_sha[:16]}（{label}）與 manifest 宣告 {declared[:16]} 不符"
         )
@@ -444,7 +467,9 @@ def verify_topology_profiles(profiles: Any, expected_sha: str) -> list[str]:
     shipped = str(profiles.get("profiles_tree_sha256") or "")
     if not shipped or profiles.get("profiles_source") in (None, "", "missing"):
         errors.append("缺少出貨 profiles 樹摘要量測")
-    elif expected_sha and shipped != expected_sha:
+    elif not is_sha256_hex(expected_sha):
+        errors.append(f"無法核對出貨 profiles 樹摘要：{PROFILES_SHA_MISSING_MSG}")
+    elif shipped != expected_sha:
         errors.append(f"出貨 profiles 樹摘要不符候選 manifest：預期 {expected_sha[:16]}，實得 {shipped[:16]}")
     if not str(profiles.get("effective_profile_sha256") or ""):
         errors.append("缺少實際生效測試 profile 的雜湊量測")
@@ -901,6 +926,8 @@ def load_sub_reports(
     assets: dict[str, Any] = {}
     errors: list[str] = []
     expected_profiles_sha = str((candidate or {}).get("profiles_sha256") or "")
+    if candidate is not None and not is_sha256_hex(expected_profiles_sha):
+        errors.append(PROFILES_SHA_MISSING_MSG)
     launcher_mode: bool | None = (
         candidate_uses_launcher(candidate.get("implementation"), candidate.get("runtime_sha256"))
         if candidate else None
@@ -1016,7 +1043,11 @@ def load_sub_reports(
                 errors.append(f"子報告 {path.name}（分片 {shard_name}）缺少 profiles 資產量測（T2）")
             else:
                 sub_assets_dict = dict(sub_assets)
-                if expected_profiles_sha and str(sub_assets_dict.get("profiles_tree_sha256") or "") != expected_profiles_sha:
+                if not is_sha256_hex(expected_profiles_sha):
+                    errors.append(
+                        f"子報告 {path.name}（分片 {shard_name}）無法核對 profiles 樹摘要：{PROFILES_SHA_MISSING_MSG}"
+                    )
+                elif str(sub_assets_dict.get("profiles_tree_sha256") or "") != expected_profiles_sha:
                     errors.append(
                         f"子報告 {path.name}（分片 {shard_name}）profiles 樹摘要不符候選 manifest："
                         f"預期 {expected_profiles_sha[:16]}，實得 {str(sub_assets_dict.get('profiles_tree_sha256') or '')[:16]}"
@@ -1044,7 +1075,11 @@ def _cli_aggregate(args: argparse.Namespace) -> int:
     catalog = discover_case_catalog()
     scope = select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
     bundle_path = Path(args.bundle)
-    candidate = verify_bundle_dir(bundle_path)
+    try:
+        candidate = verify_bundle_dir(bundle_path)
+    except ValueError as exc:
+        print(f"bundle 核對失敗：{exc}", file=sys.stderr)
+        return 2
     steps, candidate_errors = parse_step_args(args.step or [])
     candidate_errors.extend(check_required_steps(scope, steps))
     observations, subject, assets, sub_errors = load_sub_reports(
