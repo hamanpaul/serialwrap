@@ -1029,9 +1029,54 @@ struct ConnWriteAudit {
     first_write_at: Mutex<Option<Instant>>,
 }
 
+/// 首次寫入閘門：每條連線在第一次 `write` 前先登記「已進入寫入」並等待放行，
+/// 讓測試能要求「全部連線同時卡在首次寫入」才放行，藉此區分並行與（共用鎖）串行的寫入實作。
+struct WriteGate {
+    arrived: AtomicUsize,
+    open: std::sync::atomic::AtomicBool,
+}
+impl WriteGate {
+    fn new() -> Arc<WriteGate> {
+        Arc::new(WriteGate {
+            arrived: AtomicUsize::new(0),
+            open: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+    /// 有界等待至少 `n` 條連線進入首次寫入；回傳是否達成（不達成時由呼叫端在斷言前先放行清理）。
+    fn wait_arrived(&self, n: usize, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while self.arrived.load(Ordering::SeqCst) < n {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+    /// 進入首次寫入：登記後最多等 10 秒放行（逾時視同放行，避免測試失敗時執行緒懸掛）。
+    fn enter_and_wait(&self) {
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.open.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+/// 離開測試（含 panic）時一律放行閘門，確保伺服端執行緒不被卡住。
+struct GateOpenOnDrop(Arc<WriteGate>);
+impl Drop for GateOpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
 struct WriteAuditStream {
     inner: Box<dyn RpcServerStream>,
     audit: Arc<ConnWriteAudit>,
+    gate: Option<Arc<WriteGate>>,
 }
 impl Read for WriteAuditStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -1041,6 +1086,9 @@ impl Read for WriteAuditStream {
 impl Write for WriteAuditStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if self.audit.write_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if let Some(gate) = &self.gate {
+                gate.enter_and_wait();
+            }
             *self.audit.first_write_at.lock().unwrap() = Some(Instant::now());
         }
         let result = self.inner.write(buf);
@@ -1065,6 +1113,7 @@ impl RpcServerStream for WriteAuditStream {
 struct WriteAuditListener {
     inner: Box<dyn RpcListener>,
     audits: Arc<Mutex<Vec<Arc<ConnWriteAudit>>>>,
+    gate: Option<Arc<WriteGate>>,
 }
 impl RpcListener for WriteAuditListener {
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
@@ -1075,7 +1124,7 @@ impl RpcListener for WriteAuditListener {
                 first_write_at: Mutex::new(None),
             });
             self.audits.lock().unwrap().push(Arc::clone(&audit));
-            Box::new(WriteAuditStream { inner, audit }) as Box<dyn RpcServerStream>
+            Box::new(WriteAuditStream { inner, audit, gate: self.gate.clone() }) as Box<dyn RpcServerStream>
         }))
     }
     fn close(self: Box<Self>) {
@@ -1086,6 +1135,13 @@ impl RpcListener for WriteAuditListener {
 fn tcp_server_with_write_audits(
     handler: Arc<dyn RpcHandler>,
 ) -> (RpcServer, u16, Arc<Mutex<Vec<Arc<ConnWriteAudit>>>>) {
+    tcp_server_with_gated_write_audits(handler, None)
+}
+
+fn tcp_server_with_gated_write_audits(
+    handler: Arc<dyn RpcHandler>,
+    gate: Option<Arc<WriteGate>>,
+) -> (RpcServer, u16, Arc<Mutex<Vec<Arc<ConnWriteAudit>>>>) {
     let port = free_port();
     let ep = EndpointSpec::Tcp { host: "127.0.0.1".into(), port };
     let opts = ListenOptions { mode: 0o660, group: None, ensure_dir_mode: None };
@@ -1094,6 +1150,7 @@ fn tcp_server_with_write_audits(
     let listener = Box::new(WriteAuditListener {
         inner: listener,
         audits: Arc::clone(&audits),
+        gate,
     });
     (RpcServer::start(listener, handler), port, audits)
 }
@@ -1248,12 +1305,15 @@ fn r2_large_response_past_stop_deadline_closes_after_single_write_when_peer_neve
 
 /// R2（多連線）：多條連線同時在停止後 2.5 秒完成大回應（各 256 KiB＝4× WRITE_CHUNK_MAX）且對端皆不收，
 /// 各連線並行只嘗試一次即關線，停止總耗時維持有界、不隨連線數線性累積。
+/// 以首次寫入閘門要求「全部連線在尚未放行任何一條時都已進入首次寫入」，才能辨別並行與共用鎖串行的實作。
 #[test]
 fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
     const CONNS: usize = 8;
     let blob_len = 256 * 1024;
     let h = DelayedReplyHandler::new(blob_len);
-    let (server, port, audits) = tcp_server_with_write_audits(h.clone());
+    let gate = WriteGate::new();
+    let _open_on_exit = GateOpenOnDrop(Arc::clone(&gate));
+    let (server, port, audits) = tcp_server_with_gated_write_audits(h.clone(), Some(Arc::clone(&gate)));
     let mut clients = Vec::with_capacity(CONNS);
     for i in 0..CONNS {
         let mut c = connect(port);
@@ -1264,9 +1324,17 @@ fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
     h.wait_entered(CONNS);
     server.stop_accept();
     std::thread::sleep(Duration::from_millis(2500));
-    let t_release = Instant::now();
     h.release();
-    let pending = server.join_handlers(t_release + Duration::from_secs(5));
+    let all_arrived = gate.wait_arrived(CONNS, Duration::from_secs(5));
+    let arrived = gate.arrived.load(Ordering::SeqCst);
+    // 先放行再斷言：失敗時也不讓伺服端執行緒懸掛。
+    let t_open = Instant::now();
+    gate.open();
+    assert!(
+        all_arrived,
+        "R2（多連線）：{CONNS} 條連線須在尚未放行任何一條時同時進入首次寫入（並行），實際僅 {arrived} 條（疑似寫入被串行化）"
+    );
+    let pending = server.join_handlers(t_open + Duration::from_secs(5));
     let joined_at = Instant::now();
     assert!(pending.is_empty(), "R2（多連線）：所有連線須在單次嘗試後收斂：{pending:?}");
     let list: Vec<Arc<ConnWriteAudit>> = audits.lock().unwrap().clone();
@@ -1293,10 +1361,11 @@ fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
             "R2（多連線）：第 {i} 條連線單次寫出須在 1..={WRITE_CHUNK_MAX}，實寫 {written} bytes"
         );
     }
-    let write_to_close = joined_at.saturating_duration_since(earliest_write.unwrap());
+    let _ = earliest_write;
+    let write_to_close = joined_at.saturating_duration_since(t_open);
     assert!(
         write_to_close < Duration::from_secs(1),
-        "R2（多連線）：{CONNS} 條大回應連線須並行於單次寫入後收斂，實測首寫至全數收斂耗時 {write_to_close:?}"
+        "R2（多連線）：{CONNS} 條大回應連線須並行於單次寫入後收斂，實測放行至全數收斂耗時 {write_to_close:?}"
     );
     for (i, c) in clients.iter_mut().enumerate() {
         let drained = drain_until_closed(c);
