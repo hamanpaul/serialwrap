@@ -1645,6 +1645,26 @@ entries:
     - cargo:sw-core::v053_fr_core::c3_stale_op_panic_after_new_connection_ready_keeps_ready_and_queue
     - cargo:sw-core::v053_fr_core::c3_stale_op_panic_after_stop_keeps_detached
     owner_phase: P7
+  bc:BC-48:
+    nodeids:
+    - cargo:sw-daemon::c1_console_gate_rpc::q2_idle_ten_minutes_no_scan_through_hub_and_rpc_free_idle
+    - cargo:sw-daemon::c1_console_gate_rpc::q5_missed_event_caught_by_backstop_with_warning
+    - cargo:sw-daemon::c1_console_gate_rpc::q7_console_count_update_not_later_than_scan_every_time
+    - cargo:sw-daemon::c1_console_gate_rpc::q7_hub_scan_follows_minicom_open_close_not_later_than_scan_every_time
+    - cargo:sw-daemon::c1_console_gate_rpc::q7_human_priority_when_minicom_opens_later_not_later_than_scan_every_time
+    - cargo:sw-daemon::c1_console_gate_rpc::q7_lease_release_after_minicom_closes_not_later_than_scan_every_time
+    - cargo:sw-daemon::c1_console_scan_rpc::q6_health_status_scans_proc_once_regardless_of_session_count
+    - cargo:sw-daemon::c1_console_scan_rpc::q6_session_list_rows_match_get_state_field_by_field
+    - cargo:sw-daemon::c1_console_scan_rpc::q6_session_list_scans_proc_at_most_once_and_shares_snapshot
+    - cargo:sw-daemon::c1_console_scan_rpc::q6_session_list_without_sessions_does_not_scan
+    - cargo:sw-pal::console_scan_gate::q5_backstop_change_during_scan_with_event_is_not_reported_as_miss
+    - cargo:sw-pal::console_scan_gate::q5_backstop_ignores_unwatched_paths
+    - cargo:sw-pal::console_scan_gate::q5_backstop_mismatch_is_confirmed_by_next_query
+    - cargo:sw-pal::console_scan_gate::q5_backstop_rescans_and_warns_on_missed_event
+    - cargo:sw-pal::console_scan_gate::q5_backstop_with_holder_does_not_repeat_warnings
+    - cargo:sw-pal::console_scan_gate::q5_backstop_with_holder_rescans_after_60s
+    - cargo:sw-pal::console_scan_gate::q5_backstop_without_holder_stays_600s
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4309,6 +4329,7 @@ l1_only_approvals:
   "bc:BC-44": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-44 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-45": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-45 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-47": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-47 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-48": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-48 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
