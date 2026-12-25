@@ -61,6 +61,29 @@ impl HeldEventSource for ScriptSource {
     }
 }
 
+thread_local! {
+    /// 這條執行緒下一次讀時鐘時停住（模擬讀完時鐘後被排程延遲或 major page fault 停住；審查 V053-ecf0850-1）。
+    static STALL_NEXT_CLOCK_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 時鐘停頓掛鉤：被標記的執行緒讀完時鐘後通知 `entered`，等 `release` 放行才回傳（回傳停住前讀到的值）。
+#[derive(Default)]
+struct StallHook {
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl StallHook {
+    fn pause(&self) {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self.release.lock().unwrap().take() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
+}
+
 struct Harness {
     gate: Arc<ScanGate>,
     now: Arc<AtomicU64>,
@@ -70,6 +93,7 @@ struct Harness {
     scans: Arc<AtomicU64>,
     warns: Arc<Mutex<Vec<String>>>,
     fail_open: Arc<AtomicBool>,
+    stall: Arc<StallHook>,
 }
 
 impl Harness {
@@ -100,9 +124,17 @@ impl Harness {
         };
         let clock = Arc::clone(&now);
         let sink = Arc::clone(&warns);
+        let stall = Arc::new(StallHook::default());
+        let hook = Arc::clone(&stall);
         let gate = ScanGate::new(
             supported.then(|| Box::new(factory) as sw_pal::console_pty::scan_gate::SourceFactory),
-            Box::new(move || clock.load(Ordering::SeqCst)),
+            Box::new(move || {
+                let v = clock.load(Ordering::SeqCst);
+                if STALL_NEXT_CLOCK_READ.with(|s| s.replace(false)) {
+                    hook.pause();
+                }
+                v
+            }),
             Box::new(move |line: &str| sink.lock().unwrap().push(line.to_string())),
         );
         Harness {
@@ -113,7 +145,17 @@ impl Harness {
             scans: Arc::new(AtomicU64::new(0)),
             warns,
             fail_open,
+            stall,
         }
+    }
+
+    /// 布置一次時鐘停頓：回（停住通知, 放行）。被停住的執行緒須先設 `STALL_NEXT_CLOCK_READ`。
+    fn arm_stall(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self.stall.entered.lock().unwrap() = Some(entered_tx);
+        *self.stall.release.lock().unwrap() = Some(release_rx);
+        (entered_rx, release_tx)
     }
 
     fn query(&self) -> HashSet<String> {
@@ -685,6 +727,139 @@ fn older_scan_finishing_late_does_not_overwrite_newer_result() {
     let base = h.scans();
     assert!(h.query().contains(VTTY), "快取保留較新的結果");
     assert_eq!(h.scans() - base, 0, "較新的掃描已穩定，之後無事件不再掃");
+}
+
+/// 停頓情境的共用部分：開一條執行緒做第二次掃描（掃描閉包先取快照，等放行才回傳），回（掃描已開始, 放行, join）。
+fn spawn_second_scan(
+    h: &Arc<Harness>,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<Option<HashSet<String>>>,
+) {
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let h = Arc::clone(h);
+    let join = std::thread::spawn(move || {
+        let held = Arc::clone(&h.held);
+        h.gate.held_with(&move || {
+            let snap = held.lock().unwrap().clone();
+            let _ = started_tx.send(());
+            let _ = go_rx.recv_timeout(std::time::Duration::from_secs(10));
+            Some(snap)
+        })
+    });
+    (started_rx, go_tx, join)
+}
+
+/// 審查 V053-ecf0850-1（Medium）：查詢 T1 讀完時鐘之後、取鎖之前被停住 ≥ 延遲。這段期間另一次查詢 T3 開始第二次掃描
+/// （已走過 minicom 的 pid），minicom 開啟 vtty；T1 恢復後讀出開啟事件。事件戳記若用停住前讀的時鐘，T3 結束時會
+/// 誤判已穩定，把「沒有人持有」寫進快取，之後每次查詢都回錯的結果，直到下一個事件或 600 s 保底。
+///
+/// 時鐘改在鎖內讀之後，停頓點落在鎖內：T3 等 T1 放開鎖才開始掃描（短暫等待後照常進行）。兩種順序都必須回報持有。
+#[test]
+fn stalled_query_between_clock_read_and_lock_keeps_open_event() {
+    let h = Arc::new(Harness::new());
+    let _g = h.watch_settled(VTTY);
+    // 先前的一筆事件（別人開關過一次），讓接下來的查詢需要第二次掃描。
+    h.notify(VTTY);
+    h.query();
+    let (entered, release) = h.arm_stall();
+    let t1 = {
+        let h = Arc::clone(&h);
+        std::thread::spawn(move || {
+            STALL_NEXT_CLOCK_READ.with(|s| s.set(true));
+            h.query()
+        })
+    };
+    entered.recv_timeout(std::time::Duration::from_secs(5)).expect("T1 已讀時鐘並停住");
+    h.advance(SETTLE_DELAY_NS + 20 * MS);
+    let (started, go, t3) = spawn_second_scan(&h);
+    let t3_first = started.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
+    // minicom 開啟 vtty：fd 立即可見、IN_OPEN 進佇列。
+    h.open(VTTY);
+    release.send(()).unwrap();
+    assert!(t1.join().unwrap().contains(VTTY), "T1 自己的掃描看得到");
+    if !t3_first {
+        started.recv_timeout(std::time::Duration::from_secs(5)).expect("T3 在 T1 放開鎖後開始掃描");
+    }
+    go.send(()).unwrap();
+    t3.join().unwrap();
+    for i in 0..5 {
+        h.advance(HUB_TICK);
+        assert!(
+            h.query().contains(VTTY),
+            "第 {i} 次 hub 查詢：minicom 開著卻回報沒有人持有（T3 先於 T1 開始掃描：{t3_first}）；stats={:?}",
+            h.gate.stats()
+        );
+    }
+}
+
+/// 審查 V053-ecf0850-1 的同類情境（編排者 12-26 裁決：其他先讀時鐘再取鎖的地方一併檢查）：建立 vtty 的 `watch` 讀完
+/// 時鐘後、取鎖之前被停住；這段期間另一次查詢開始第二次掃描，新 vtty 被外部程式開啟（監看還沒加上，不會有事件）。
+/// 註冊的戳記若用停住前讀的時鐘，那次掃描結束時會誤判已穩定，之後一直回「沒有人持有」。
+#[test]
+fn stalled_watch_between_clock_read_and_lock_keeps_registration_unsettled() {
+    let h = Arc::new(Harness::new());
+    let _g = h.watch_settled(VTTY);
+    h.notify(VTTY);
+    h.query();
+    let (entered, release) = h.arm_stall();
+    let tw = {
+        let h = Arc::clone(&h);
+        std::thread::spawn(move || {
+            STALL_NEXT_CLOCK_READ.with(|s| s.set(true));
+            h.gate.watch(VTTY2)
+        })
+    };
+    entered.recv_timeout(std::time::Duration::from_secs(5)).expect("watch 已讀時鐘並停住");
+    h.advance(SETTLE_DELAY_NS + 20 * MS);
+    let (started, go, t3) = spawn_second_scan(&h);
+    let t3_first = started.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
+    // 外部程式開啟新 vtty（監看尚未加上，沒有事件）。
+    h.set_silently(VTTY2, true);
+    release.send(()).unwrap();
+    let _g2 = tw.join().unwrap();
+    if !t3_first {
+        started.recv_timeout(std::time::Duration::from_secs(5)).expect("第二次掃描在 watch 放開鎖後開始");
+    }
+    go.send(()).unwrap();
+    t3.join().unwrap();
+    for i in 0..5 {
+        h.advance(HUB_TICK);
+        assert!(
+            h.query().contains(VTTY2),
+            "第 {i} 次 hub 查詢：新 vtty 有人開著卻回報沒有人持有（掃描先於註冊開始：{t3_first}）；stats={:?}",
+            h.gate.stats()
+        );
+    }
+}
+
+/// Q5（審查 V053-ecf0850-2）：保底掃描進行中剛好有人開啟被監看的 vtty——掃描看到了 fd、IN_OPEN 還在佇列。這不是漏掉
+/// 的事件，不得記 WARNING、不得計入 `backstop_mismatches`；該事件照常讓下一次查詢補掃到穩定。
+#[test]
+fn q5_backstop_change_during_scan_with_event_is_not_reported_as_miss() {
+    let h = Harness::new();
+    let _g = h.watch_settled(VTTY);
+    h.advance(BACKSTOP_NS + HUB_TICK);
+    let got = h
+        .gate
+        .held_with(&|| {
+            h.scans.fetch_add(1, Ordering::SeqCst);
+            h.open(VTTY); // 掃描途中 minicom 開啟：掃描看得到 fd，事件進佇列
+            Some(h.held.lock().unwrap().clone())
+        })
+        .unwrap();
+    assert!(got.contains(VTTY));
+    assert!(h.warns().is_empty(), "掃描途中有事件的變化不是漏事件：{:?}", h.warns());
+    assert_eq!(h.gate.stats().backstop_mismatches, 0);
+    let base = h.scans();
+    h.advance(HUB_TICK);
+    assert!(h.query().contains(VTTY));
+    assert_eq!(h.scans() - base, 1, "掃描途中的事件讓下一次查詢補掃");
+    h.advance(HUB_TICK);
+    assert!(h.query().contains(VTTY));
+    assert_eq!(h.scans() - base, 1, "補掃後穩定");
 }
 
 /// Q1：真 PTY＋真 inotify＋真 `/proc` 掃描的隨機等價比對（`cap:posix_pty`）。
