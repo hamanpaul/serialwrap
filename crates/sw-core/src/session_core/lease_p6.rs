@@ -362,9 +362,14 @@ impl SessionCore {
     }
 
     /// TCP self-heal 與 lease mirror 必須在同一組 lifecycle／flash／handoff 條件下才可授權或建帳。
+    ///
+    /// issue 325（BC-38 R8，V053-f8730cc-4）：同步 reboot 的 RECOVERING（reboot 恢復進行中）也保留鏡像，與 PTY human lease
+    /// 一致：這段期間 agent 可以開 boot_interrupt lease，human 優先的判定與 soft preempt 的還原都要看得到 TCP raw owner。
+    /// self-heal 另有 READY／ATTACHED 的狀態條件，RECOVERING 不新授 raw owner。
     fn tcp_mirror_guard_allows_new(&self) -> bool {
         self.generations.conn_epoch.is_some()
-            && matches!(self.state, SessionState::Ready | SessionState::Attached)
+            && (matches!(self.state, SessionState::Ready | SessionState::Attached)
+                || (self.state == SessionState::Recovering && self.reboot_recovery.is_some()))
             && self.stop.is_none()
             && self.pending_open_stop.is_none()
             && !self.shutdown_requested
