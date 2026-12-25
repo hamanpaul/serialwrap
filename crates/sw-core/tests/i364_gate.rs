@@ -1750,3 +1750,78 @@ fn i415_three_lines_style_line_in_second_output() {
     assert_eq!(stdout_of(&record), "X", "{record:?}");
     wait_arbitration(h, &id, "opened");
 }
+
+/// agent 命令在沒有 human 行時立即送出；其 TX 寫出後 1 ms 以 `record_human_tx_for_test` 登記一筆以換行結尾的 human TX
+/// （BC-22 pending_human，不開 human 行、不留半行）。回傳（cmd_id，human TX 時刻）。
+fn agent_running_with_pending_human(h: &ActorRig, cmd: &str) -> (String, u64) {
+    let id = submit(h, cmd);
+    wait_agent_tx(h, &id);
+    advance_tick(h, Duration::from_millis(1));
+    let th = h.clock.mono_ns();
+    h.rx.record_human_tx_for_test(b"echo H\n", &*h.clock);
+    assert!(h.rx.human_tx_state().pending_human, "登記後 pending_human");
+    (id, th)
+}
+
+/// human 狀態事件中的 `PromptSettled` 時刻。
+fn prompt_settled_at(h: &ActorRig) -> Vec<u64> {
+    h.rx.human_state_events_for_test()
+        .into_iter()
+        .filter(|(_, kind)| *kind == sw_core::uart_bridge::HumanStateEventKind::PromptSettled)
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Q6（G4：與 op_runner 完成判定的先後順序）：BC-22 pending_human 與 human 行同一時機結清。prompt 發布後 Q−1 ns 仍在
+/// pending、agent 命令仍在執行；滿 Q 時結清，agent 命令在同一時刻照常完成（完成判定看得到這次結清）。
+#[test]
+fn i415_pending_human_settled_at_quiet_due() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (id, _) = agent_running_with_pending_human(h, "printf X");
+    advance_tick(h, Duration::from_millis(1));
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert!(h.rx.human_tx_state().pending_human, "prompt＋Q−1 ns 仍在 pending");
+    assert_eq!(h.command_get(&id).get("status"), Some(&PyValue::from("running")), "prompt＋Q−1 ns 命令仍在執行");
+    advance_to(h, tp + q_ns());
+    let record = h.wait_done(&id);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    assert_eq!(h.clock.mono_ns(), tp + q_ns(), "在到期時刻完成");
+    assert!(!h.rx.human_tx_state().pending_human, "滿 Q 結清");
+}
+
+/// Q7（G4：`PromptSettled` 的事件時間）：human TX 之後先發布一個沒有 agent 回顯的 prompt（結清 pending_human，但不結束
+/// agent 命令，human 狀態事件在命令結束前可讀）。prompt 之後 (a) 時鐘逐步推到到期時刻，(b) 時鐘一次推過到期時刻
+/// 100 ms、中間沒有任何事件（結清在處理當下才做）：兩者的事件時間都恰為到期時刻，排在 human TX 之後。
+#[test]
+fn i415_pending_human_settle_time_survives_processing_delay() {
+    for delay in [0, 100 * MS] {
+        let g = gate_rig();
+        let h = &g.h;
+        let (id, th) = agent_running_with_pending_human(h, "printf X");
+        advance_tick(h, Duration::from_millis(1));
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"H\r\nroot@t:/# ");
+        if delay == 0 {
+            advance_to(h, tp + q_ns() - 1);
+            assert!(h.rx.human_tx_state().pending_human, "prompt＋Q−1 ns 仍在 pending");
+            assert!(prompt_settled_at(h).is_empty(), "到期前沒有 PromptSettled");
+            advance_to(h, tp + q_ns());
+        } else {
+            advance_without_tick(h, Duration::from_nanos(q_ns() + delay));
+            let _ = h.get_state();
+        }
+        assert!(!h.rx.human_tx_state().pending_human, "延遲 {delay} ns：已結清");
+        assert_eq!(h.command_get(&id).get("status"), Some(&PyValue::from("running")), "延遲 {delay} ns：命令仍在執行");
+        let events = h.rx.human_state_events_for_test();
+        assert_eq!(prompt_settled_at(h), vec![tp + q_ns()], "延遲 {delay} ns：事件時間為到期時刻：{events:?}");
+        assert_eq!(events.first().map(|event| event.0), Some(th), "第一筆為 human TX：{events:?}");
+        assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0), "事件依時間排序：{events:?}");
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+        assert_eq!(stdout_of(&record), "X", "{record:?}");
+    }
+}

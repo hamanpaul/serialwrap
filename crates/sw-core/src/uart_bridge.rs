@@ -4639,6 +4639,19 @@ impl RxShared {
             .map(|event| event.kind)
     }
 
+    /// 測試用（test-fakes，issue 415 G4）：human 狀態事件（事件時間、種類），依記錄順序。
+    #[cfg(feature = "test-fakes")]
+    pub fn human_state_events_for_test(&self) -> Vec<(Mono, HumanStateEventKind)> {
+        self.actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .human_state_events
+            .iter()
+            .map(|event| (event.mono_ns, event.kind))
+            .collect()
+    }
+
     /// 測試控制尚未完成的 submit 窗口；用於重現 OS submit 與 human TX observer 登錄間的交錯。
     #[cfg(feature = "test-fakes")]
     pub fn set_tx_submit_pending_for_test(&self, pending: bool) {
