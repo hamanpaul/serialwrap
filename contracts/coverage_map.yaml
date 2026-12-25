@@ -1481,6 +1481,44 @@ entries:
     - cargo:sw-core::i326_bootloader_login::i326_u2_bootloader_arrives_just_before_password_not_sent
     - cargo:sw-core::i326_bootloader_login::i326_u2_bootloader_arrives_just_before_ready_probe_not_sent
     owner_phase: P7
+  bc:BC-38:
+    nodeids:
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_no_daemon_tx_while_boot_interrupt_lease_open
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r10_attached_rescue_lease_survives_bootloader_output
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r11_lease_end_keeps_bootloader_lock_zero_tx
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r12_console_unlock_and_passthrough_recovery_unchanged
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r12_reboot_recovery_checks_bootloader_tail_before_first_probe
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r1_r3_allow_attached_in_boot_cycle_grants_boot_interrupt_lease
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r1_reconfirm_run_in_flight_busy
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r2_ready_without_boot_cycle_general_lease
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r4_other_recovering_refused
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r5_banner_and_countdown_do_not_revoke_boot_interrupt_lease
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r5_inflight_key_survives_countdown_line
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r6_pre_boot_lease_invalidated_inflight_key_fenced
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r6_rescue_lease_after_confirmed_ready_invalidated_by_next_boot
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_failed_reconfirm_does_not_converge_during_lease
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_failed_reconfirm_lease_end_converges_within_same_event
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_force_recover_while_lease_open_matches_attached_force
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_lease_end_at_bootloader_converges_stuck_zero_tx
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_lease_end_converges_within_same_event
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_lease_end_not_at_bootloader_resumes_confirmation
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_lease_end_with_send_in_flight_converges_after_op_finished
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_passthrough_recover_with_send_in_flight_unchanged
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_passthrough_recovery_deadline_restarts_after_lease
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_queued_human_command_flushed_not_typed_into_bootloader
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_ready_reconfirm_deadline_paused_during_long_lease
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_reconfirm_stuck_flushes_queue_and_never_replays
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_recover_end_evaluates_before_starting_queue
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_recover_with_send_in_flight_at_bootloader_zero_tx
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_recovery_deadline_restarts_after_lease
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_send_in_flight_after_quiet_ended_no_recovery_tx
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r8_human_priority_in_recovering_tcp_and_pty
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r8_human_priority_unchanged
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r9_without_allow_attached_unchanged
+    - cargo:sw-core::i326_bootloader_session::i325_r12_reboot_recovery_uboot_prompt_already_shown_zero_tx
+    - cargo:sw-daemon::i325_boot_interrupt_pty_daemon::i325_daemon_async_reboot_to_uboot_prompt
+    - cargo:sw-daemon::i325_boot_interrupt_pty_daemon::i325_daemon_sync_reboot_to_uboot_prompt
+    owner_phase: P7
   bc:BC-40:
     nodeids:
     - cargo:sw-core::i384_rebound_convergence::i384_close_blocked_alone_never_parks_attaching
@@ -4239,6 +4277,7 @@ l1_only_approvals:
   "bc:BC-35": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-35 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-36": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-36 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-37": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-37 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-38": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-38 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-40": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-40 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
