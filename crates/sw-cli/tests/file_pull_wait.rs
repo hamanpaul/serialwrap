@@ -5,7 +5,7 @@
 //! 時連線關閉或出錯，CLI 立即返回。
 //!
 //! 假 RPC 替身不會依 socket 逾時值讓 recv 逾時，故「等多久」以替身記錄的 socket 逾時值斷言；「超過預設 RPC 逾時
-//! 仍等到回覆」「指定 1 秒即逾時」「daemon 關閉連線立即返回」另以真實執行檔連到測試自己的 Unix socket 驗證。
+//! 仍等到回覆」「指定 1 秒即逾時」「daemon 關閉連線立即返回」另以真實執行檔連到測試自己的 loopback TCP endpoint 驗證。
 mod support;
 
 use support::TestEnv;
@@ -57,11 +57,11 @@ fn bc46_p6_push_default_timeout_unchanged() {
     assert_eq!(timeouts, vec![5.0], "file push 不變：{out}");
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 mod real_socket {
-    //! 以真實執行檔連到測試自己的 Unix socket（不碰任何 production daemon；HOME 與 socket 都在暫存目錄）。
+    //! 以真實執行檔連到測試自己的 loopback TCP endpoint（不碰任何 production daemon；HOME 在暫存目錄、port 由 OS 配發）。
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
+    use std::net::TcpListener;
     use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -73,9 +73,10 @@ mod real_socket {
         CloseWithoutReply,
     }
 
-    /// 背景接受連線：health.* 立即回覆；file.pull 依 `pull` 處理。
-    fn serve(sock: &Path, pull: Pull) {
-        let listener = UnixListener::bind(sock).expect("bind 測試 socket");
+    /// 背景接受連線：health.* 立即回覆；file.pull 依 `pull` 處理。回傳 endpoint。
+    fn serve(pull: Pull) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 測試 endpoint");
+        let endpoint = format!("tcp://{}", listener.local_addr().expect("local_addr"));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -100,12 +101,12 @@ mod real_socket {
                 });
             }
         });
+        endpoint
     }
 
-    fn real_pull(home: &Path, sock: &Path, extra: &[&str]) -> (i32, String, String, Duration) {
-        let sock = sock.display().to_string();
+    fn real_pull(home: &Path, endpoint: &str, extra: &[&str]) -> (i32, String, String, Duration) {
         let mut args = extra.to_vec();
-        args.extend(["--socket", &sock, "file", "pull", "--selector", "COM0", "--remote", "/tmp/big.bin"]);
+        args.extend(["--socket", endpoint, "file", "pull", "--selector", "COM0", "--remote", "/tmp/big.bin"]);
         let started = Instant::now();
         let out = Command::new(env!("CARGO_BIN_EXE_serialwrap"))
             .args(&args)
@@ -126,9 +127,8 @@ mod real_socket {
     #[test]
     fn bc46_p6_real_pull_without_timeout_waits_past_default_rpc_timeout() {
         let home = tempfile::tempdir().unwrap();
-        let sock = home.path().join("d.sock");
-        serve(&sock, Pull::ReplyAfter(Duration::from_secs(6)));
-        let (rc, out, err, elapsed) = real_pull(home.path(), &sock, &[]);
+        let endpoint = serve(Pull::ReplyAfter(Duration::from_secs(6)));
+        let (rc, out, err, elapsed) = real_pull(home.path(), &endpoint, &[]);
         assert_eq!(rc, 0, "{out}\n{err}");
         assert!(out.contains(r#""ok":true"#), "{out}");
         assert!(elapsed >= Duration::from_secs(6), "確實等到 6 s 後的回覆：{elapsed:?}");
@@ -138,9 +138,8 @@ mod real_socket {
     #[test]
     fn bc46_p6_real_pull_with_timeout_one_second_times_out() {
         let home = tempfile::tempdir().unwrap();
-        let sock = home.path().join("d.sock");
-        serve(&sock, Pull::ReplyAfter(Duration::from_secs(6)));
-        let (rc, out, err, elapsed) = real_pull(home.path(), &sock, &["--timeout", "1"]);
+        let endpoint = serve(Pull::ReplyAfter(Duration::from_secs(6)));
+        let (rc, out, err, elapsed) = real_pull(home.path(), &endpoint, &["--timeout", "1"]);
         assert_eq!(rc, 2, "{out}\n{err}");
         assert!(out.contains(r#""error_code":"TIMEOUT""#), "{out}");
         assert!(elapsed < Duration::from_secs(5), "1 秒逾時（含探測），實際 {elapsed:?}");
@@ -150,9 +149,8 @@ mod real_socket {
     #[test]
     fn bc46_p6_real_pull_connection_closed_returns_immediately() {
         let home = tempfile::tempdir().unwrap();
-        let sock = home.path().join("d.sock");
-        serve(&sock, Pull::CloseWithoutReply);
-        let (rc, out, err, elapsed) = real_pull(home.path(), &sock, &[]);
+        let endpoint = serve(Pull::CloseWithoutReply);
+        let (rc, out, err, elapsed) = real_pull(home.path(), &endpoint, &[]);
         assert_eq!(rc, 2, "{out}\n{err}");
         assert!(out.contains(r#""error_code":"EMPTY_RESPONSE""#), "{out}");
         assert!(elapsed < Duration::from_secs(5), "連線關閉即返回，實際 {elapsed:?}");
