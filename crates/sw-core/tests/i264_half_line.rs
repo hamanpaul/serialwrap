@@ -1847,6 +1847,46 @@ fn i415_reclassified_within_q_keeps_line_open() {
     });
 }
 
+/// issue 415（G2）：prompt 之後、靜置 Q 之內重新顯示先打好的 `ec`，重新分類後 human 行仍在途；human 按 Ctrl-U、
+/// 板端照 shell 的方式回顯（readline 退格加清到行尾、BusyBox 重畫 prompt）之後，prompt 重新成為候選，自回顯起
+/// 靜置滿 Q 開閘（C 自首個候選起算、未重設，此時尚未到）。文件教的 Ctrl-U 清行在這個時序仍走得通。
+#[test]
+fn i415_ctrl_u_after_redisplay_within_q_reopens_after_quiet() {
+    let echoes: [(&str, &[u8]); 2] = [("readline", b"\x08\x08\x1b[K"), ("busybox", b"\rroot@t:/# \x1b[J")];
+    let cells = echoes.into_iter().map(|(shell, echo)| (shell.to_string(), echo));
+    each_cell(cells, |what, echo| {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        advance_to(h, th + SEC);
+        g.human(b"ec");
+        advance_to(h, th + SEC + MS);
+        let id = submit(h, "printf X");
+        let tp = th + 5 * SEC;
+        advance_to(h, tp);
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        advance_to(h, tp + 2 * MS);
+        h.inject_rx_reader_processed(b"ec");
+        advance_to(h, tp + 300 * MS);
+        assert_eq!(h.rx.human_lines_open_for_test(), 1, "{what}：重新顯示後 human 行仍在途");
+        assert_waiting(h, &id, &format!("{what}：Ctrl-U 之前"));
+        g.human(b"\x15");
+        let te = tp + 301 * MS;
+        advance_to(h, te);
+        h.inject_rx_reader_processed(echo);
+        assert!(te + q_ns() < tp + sw_core::line_quiet::starvation_cap_ns(q_ns()), "{what}：本格須早於 C");
+        advance_to(h, te + q_ns() - 1);
+        assert_waiting(h, &id, &format!("{what}：回顯後 Q−1 ns"));
+        advance_to(h, te + q_ns());
+        wait_agent_tx(h, &id);
+        assert_eq!(h.clock.mono_ns(), te + q_ns(), "{what}：自回顯起靜置滿 Q 開閘");
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：{record:?}");
+        assert_eq!(stdout_of(&record), "X", "{what}");
+        wait_arbitration(h, &id, "opened");
+    });
+}
+
 /// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
 ///
 /// issue 415（BC-27）：結案改在 prompt 發布後靜置滿 Q 時（不等下一批 RX）；Q−1 ns 時仍在途。
