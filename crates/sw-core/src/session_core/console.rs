@@ -639,7 +639,8 @@ impl SessionCore {
                 self.orphan_lines.push(line);
                 continue;
             }
-            let flushed = self.deps.registry.get(&line.cmd_id).is_some_and(|record| {
+            // 只看狀態欄：用 `get_meta`，不在 actor 上讀落地的 stdout（D2）。
+            let flushed = self.deps.registry.get_meta(&line.cmd_id).is_some_and(|record| {
                 record
                     .get("error_code")
                     .and_then(PyValue::as_str)
