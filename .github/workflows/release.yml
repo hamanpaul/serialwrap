@@ -577,10 +577,12 @@ jobs:
       - name: Package debug symbols as a separate asset
         id: symbols
         run: |
-          # v053 S3：符號另存成獨立資產（不放進安裝包），列進同一份 SHA256SUMS；以 GNU build-id 核對與 bundle 內執行檔配對。
+          # v053 S3／G7：符號另存成獨立資產（不放進安裝包），與安裝包共用 release_assets.py 的可重現壓縮實作（固定時間、權限、擁有者與 gzip header）。
           symbols_name="serialwrap-${VERSION}-linux-x86_64-debug"
-          tar -C "$RUNNER_TEMP/symbols" --exclude=.mkbundle-owner --owner=0 --group=0 --numeric-owner \
-            -czf "dist/${symbols_name}.tar.gz" "${symbols_name}"
+          python3 scripts/rust/release_assets.py package-symbols --platform linux --version "$VERSION" \
+            --symbols "$RUNNER_TEMP/symbols/${symbols_name}" \
+            --bundle "$RUNNER_TEMP/bundle/serialwrap-${VERSION}-linux-x86_64" \
+            --out-dir dist
           (cd dist && sha256sum "${symbols_name}.tar.gz" >> SHA256SUMS)
           (cd dist && sha256sum -c SHA256SUMS)
           python3 scripts/rust/release_assets.py verify-symbols --platform linux --version "$VERSION" \

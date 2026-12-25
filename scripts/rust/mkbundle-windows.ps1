@@ -439,6 +439,6 @@ if ($ZipPath) {
 }
 
 if ($SymbolsZipPath) {
-    Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $SymbolsOut, '--output', $SymbolsZipPath) 'symbols zip' | Out-Host
+    Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $SymbolsOut, '--epoch-from', $Out, '--output', $SymbolsZipPath) 'symbols zip' | Out-Host
 }
 Write-Output $Out

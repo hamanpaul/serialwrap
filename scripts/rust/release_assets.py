@@ -21,9 +21,13 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
 
-from com0com_digest import digest_records
-from extract_com0com import REQUIRED_FILES as COM0COM_REQUIRED_FILES
-import release_symbols
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from com0com_digest import digest_records  # noqa: E402
+from extract_com0com import REQUIRED_FILES as COM0COM_REQUIRED_FILES  # noqa: E402
+import release_symbols  # noqa: E402
 
 TAG_RE = re.compile(r"^v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.(?P<rc>[1-9][0-9]*))?$")
 VERSION_RE = re.compile(r"^(?P<major>[0-9]+)\.(?P<minor>[0-9]+)\.(?P<patch>[0-9]+)$")
@@ -788,7 +792,9 @@ def _bundle_epoch(root: Path) -> int:
     return max(0, int(moment.timestamp()))
 
 
-def _normalized_tarinfo(tar: tarfile.TarFile, entry: Path, arcname: str, epoch: int) -> tarfile.TarInfo:
+def _normalized_tarinfo(
+    tar: tarfile.TarFile, entry: Path, arcname: str, epoch: int, *, forced_mode: int | None = None,
+) -> tarfile.TarInfo:
     """固定時間、擁有者與權限（目錄 0755、可執行檔 0755、其他一般檔 0644），不受建置主機 umask 與檔案時間影響。"""
     info = tar.gettarinfo(str(entry), arcname)
     if info.islnk() or not (info.isfile() or info.isdir() or info.issym()):
@@ -796,13 +802,36 @@ def _normalized_tarinfo(tar: tarfile.TarFile, entry: Path, arcname: str, epoch: 
     info.mtime = epoch
     info.uid = info.gid = 0
     info.uname = info.gname = ""
-    if info.issym():
+    if forced_mode is not None:
+        info.mode = forced_mode
+    elif info.issym():
         info.mode = 0o777
     elif info.isdir() or info.mode & stat.S_IXUSR:
         info.mode = 0o755
     else:
         info.mode = 0o644
     return info
+
+
+def _write_reproducible_tar(
+    items: Sequence[tuple[Path, str, int | None]], raw_path: Path, *, epoch: int,
+) -> None:
+    """安裝包與符號檔共用的可重現 PAX tar 寫入器：固定時間、權限與擁有者。"""
+    with tarfile.open(raw_path, mode="x", format=tarfile.PAX_FORMAT) as tar:
+        for entry, arcname, forced_mode in items:
+            info = _normalized_tarinfo(tar, entry, arcname, epoch, forced_mode=forced_mode)
+            if info.isfile():
+                with entry.open("rb") as handle:
+                    tar.addfile(info, handle)
+            else:
+                tar.addfile(info)
+
+
+def _compress_reproducible_gzip(raw_path: Path, destination_gz: Path) -> None:
+    """固定 gzip header（無檔名、mtime=0、compresslevel=9）。"""
+    with raw_path.open("rb") as source, destination_gz.open("xb") as target:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=target, compresslevel=9, mtime=0) as packed:
+            shutil.copyfileobj(source, packed, 1024 * 1024)
 
 
 def _deliver_file_no_overwrite(staged: Path, dest: Path) -> None:
@@ -873,20 +902,13 @@ def package_linux_bundle(bundle: Path, out_dir: Path, *, name: str | None = None
         raw_path = stage_dir / f"{top}.tar"
         staged_gz = stage_dir / f"{top}.tar.gz"
         staged_xz = stage_dir / f"{top}{LINUX_XZ_SUFFIX}"
-        with tarfile.open(raw_path, mode="x", format=tarfile.PAX_FORMAT) as tar:
-            for entry in entries:
-                if entry == root / ".mkbundle-owner":
-                    continue
-                arcname = top if entry == root else f"{top}/{entry.relative_to(root).as_posix()}"
-                info = _normalized_tarinfo(tar, entry, arcname, epoch)
-                if info.isfile():
-                    with entry.open("rb") as handle:
-                        tar.addfile(info, handle)
-                else:
-                    tar.addfile(info)
-        with raw_path.open("rb") as source, staged_gz.open("xb") as target:
-            with gzip.GzipFile(filename="", mode="wb", fileobj=target, compresslevel=9, mtime=0) as packed:
-                shutil.copyfileobj(source, packed, 1024 * 1024)
+        tar_items = [
+            (entry, top if entry == root else f"{top}/{entry.relative_to(root).as_posix()}", None)
+            for entry in entries
+            if entry != root / ".mkbundle-owner"
+        ]
+        _write_reproducible_tar(tar_items, raw_path, epoch=epoch)
+        _compress_reproducible_gzip(raw_path, staged_gz)
         with raw_path.open("rb") as source, staged_xz.open("xb") as target:
             with lzma.LZMAFile(target, mode="wb", format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=XZ_PRESET) as packed:
                 shutil.copyfileobj(source, packed, 1024 * 1024)
@@ -911,20 +933,45 @@ def _zip_date_time(epoch: int) -> tuple[int, int, int, int, int, int]:
     return (moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second)
 
 
+def write_reproducible_zip(
+    entries: Sequence[tuple[Path, str]],
+    destination: Path,
+    *,
+    epoch: int,
+    normalize_exec_by_ext: bool = True,
+) -> Path:
+    """安裝包與符號檔共用的可重現 zip 寫入器：固定時間、權限（不受 umask 影響）與平台欄位，獨占暫存不覆寫交付。"""
+    if destination.exists() or destination.is_symlink():
+        raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    date_time = _zip_date_time(epoch)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{destination.name}.tmp.", dir=destination.parent))
+    try:
+        staged = stage_dir / destination.name
+        with zipfile.ZipFile(staged, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
+            for entry, arcname in sorted(entries, key=lambda item: item[1]):
+                info = zipfile.ZipInfo(filename=arcname, date_time=date_time)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                is_exec = normalize_exec_by_ext and entry.suffix.lower() in {".exe", ".bat", ".cmd"}
+                info.external_attr = (0o100755 if is_exec else 0o100644) << 16
+                zipped.writestr(info, entry.read_bytes(), compresslevel=9)
+        _deliver_file_no_overwrite(staged, destination)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    return destination
+
+
 def _package_windows_bundle(bundle: Path, destination: Path) -> None:
     root = bundle.resolve()
     entries = _ensure_bundle_paths_in_root(root, root, "windows")
-    # v053 E3 P7：條目時間取 manifest 的 created_at，不取檔案 mtime；同內容的樹重組後再打包，zip 位元組相同。
-    date_time = _zip_date_time(_bundle_epoch(root))
-    with zipfile.ZipFile(destination, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
-        for entry in entries[1:]:
-            if entry == root / ".mkbundle-owner" or entry.is_dir():
-                continue
-            arcname = f"{root.name}/{entry.relative_to(root).as_posix()}"
-            info = zipfile.ZipInfo.from_file(entry, arcname)
-            info.date_time = date_time
-            info.compress_type = zipfile.ZIP_DEFLATED
-            zipped.writestr(info, entry.read_bytes(), compresslevel=9)
+    # v053 E3 P7／G7：與符號檔及 mkbundle_windows.py 共用可重現 zip 實作，時間取 manifest created_at，權限固定。
+    file_entries = [
+        (entry, f"{root.name}/{entry.relative_to(root).as_posix()}")
+        for entry in entries[1:]
+        if entry != root / ".mkbundle-owner" and not entry.is_dir()
+    ]
+    write_reproducible_zip(file_entries, destination, epoch=_bundle_epoch(root), normalize_exec_by_ext=True)
 
 
 def _symbols_source(symbols: Path, *, version: str, platform: str) -> list[Path]:
@@ -943,21 +990,47 @@ def _symbols_source(symbols: Path, *, version: str, platform: str) -> list[Path]
     return files
 
 
-def _package_symbols(symbols: Path, destination: Path, *, version: str, platform: str) -> None:
+def package_symbols(
+    symbols: Path, out_dir: Path, *, version: str, platform: str, epoch: int = 0,
+) -> Path:
+    """把符號目錄打包成可重現的獨立資產（Linux tar.gz／Windows zip），與安裝包共用同一可重現壓縮實作（G7）。"""
     top = _symbol_dir_name(version, platform)
     files = _symbols_source(symbols, version=version, platform=platform)
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ReleaseValidationError(f"輸出位置不是目錄：{out_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    destination = out_dir / symbol_asset_name(version, platform)
+    if destination.exists() or destination.is_symlink():
+        raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{destination}")
     if platform == "linux":
-        with tarfile.open(destination, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
-            directory = tarfile.TarInfo(top)
-            directory.type = tarfile.DIRTYPE
-            directory.mode = 0o755
-            tar.addfile(directory)
-            for path in files:
-                tar.add(path, arcname=f"{top}/{path.name}", recursive=False)
-    else:
-        with zipfile.ZipFile(destination, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
-            for path in files:
-                zipped.write(path, f"{top}/{path.name}")
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".{top}.tmp.", dir=out_dir))
+        try:
+            raw_path = stage_dir / f"{top}.tar"
+            staged_gz = stage_dir / destination.name
+            tar_items = [
+                (symbols.resolve(), top, 0o755),
+                *((path, f"{top}/{path.name}", 0o644) for path in files),
+            ]
+            _write_reproducible_tar(tar_items, raw_path, epoch=epoch)
+            _compress_reproducible_gzip(raw_path, staged_gz)
+            _deliver_file_no_overwrite(staged_gz, destination)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        return destination
+    return write_reproducible_zip(
+        [(path, f"{top}/{path.name}") for path in files],
+        destination,
+        epoch=epoch,
+        normalize_exec_by_ext=False,
+    )
+
+
+def _package_symbols(
+    symbols: Path, destination: Path, *, version: str, platform: str, epoch: int = 0,
+) -> None:
+    produced = package_symbols(symbols, destination.parent, version=version, platform=platform, epoch=epoch)
+    if produced != destination:
+        raise ReleaseValidationError(f"符號資產檔名與預期不符：{produced} != {destination}")
 
 
 def prepare_rc_assets(
@@ -992,9 +1065,17 @@ def prepare_rc_assets(
         windows_name = _bundle_asset_name(parsed.version, "windows")
         package_linux_bundle(linux_bundle, stage_dir)
         _package_windows_bundle(windows_bundle, stage_dir / windows_name)
+        platform_epochs = {
+            "linux": _bundle_epoch(linux_bundle.resolve()),
+            "windows": _bundle_epoch(windows_bundle.resolve()),
+        }
         for platform, symbols in (("linux", linux_symbols), ("windows", windows_symbols)):
-            _package_symbols(
-                symbols, stage_dir / symbol_asset_name(parsed.version, platform), version=parsed.version, platform=platform
+            package_symbols(
+                symbols,
+                stage_dir,
+                version=parsed.version,
+                platform=platform,
+                epoch=platform_epochs[platform],
             )
         shutil.copyfile(guide, stage_dir / "RC-INSTALL.md")
         asset_names = sorted(expected_asset_names(parsed.version, "rc") - {"SHA256SUMS"})
@@ -1163,6 +1244,20 @@ def _cmd_package_linux(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_package_symbols(args: argparse.Namespace) -> int:
+    if args.bundle is not None:
+        epoch = _bundle_epoch(args.bundle.resolve())
+    elif args.epoch is not None:
+        epoch = max(0, int(args.epoch))
+    else:
+        epoch = 0
+    archive = package_symbols(
+        args.symbols, args.out_dir, version=args.version, platform=args.platform, epoch=epoch,
+    )
+    print(json.dumps({"archive": str(archive), "epoch": epoch, "platform": args.platform}, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def _cmd_verify_symbols(args: argparse.Namespace) -> int:
     report = verify_symbol_assets(
         version=args.version, platform=args.platform, bundle_archive=args.bundle, symbols_archive=args.symbols
@@ -1260,6 +1355,17 @@ def build_parser() -> argparse.ArgumentParser:
     package_linux.add_argument("--out-dir", type=Path, required=True)
     package_linux.add_argument("--name", help="頂層目錄與檔名（預設為 bundle 目錄名稱）")
     package_linux.set_defaults(handler=_cmd_package_linux)
+
+    pkg_symbols = commands.add_parser(
+        "package-symbols", help="把符號目錄打成可重現的獨立符號資產（與安裝包共用同一壓縮實作，G7）",
+    )
+    pkg_symbols.add_argument("--platform", choices=BUNDLE_PLATFORMS, required=True)
+    pkg_symbols.add_argument("--version", required=True)
+    pkg_symbols.add_argument("--symbols", type=Path, required=True)
+    pkg_symbols.add_argument("--out-dir", type=Path, required=True)
+    pkg_symbols.add_argument("--bundle", type=Path, help="對應的 bundle 根目錄（取 manifest created_at 作為固定時間）")
+    pkg_symbols.add_argument("--epoch", type=int, help="未指定 --bundle 時明確給固定 Unix epoch")
+    pkg_symbols.set_defaults(handler=_cmd_package_symbols)
 
     verify_symbols = commands.add_parser(
         "verify-symbols", help="核對符號資產與同版安裝包配對（Linux build-id／Windows SHA-256），且安裝包不含符號檔",

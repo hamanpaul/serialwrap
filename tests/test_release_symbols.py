@@ -507,7 +507,7 @@ def test_linux_tag_job_packages_verifies_and_uploads_symbols() -> None:
     symbols = _job_step("publish-linux-bundle", "symbols")["run"]
     for needle in (
         'symbols_name="serialwrap-${VERSION}-linux-x86_64-debug"',
-        "--exclude=.mkbundle-owner",
+        "release_assets.py package-symbols --platform linux",
         '>> SHA256SUMS',
         "sha256sum -c SHA256SUMS",
         "release_assets.py verify-symbols --platform linux",

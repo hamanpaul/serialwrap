@@ -44,6 +44,7 @@ def _load_adjacent_module(name: str):
     if spec is None or spec.loader is None:
         raise ImportError(f"無法載入相鄰工具：{module_path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -751,21 +752,14 @@ def cmd_zip(args: argparse.Namespace) -> int:
             if path.name == OWNER_MARKER and path.parent == root:
                 continue
             entries.append((path, f"{top}/{path.relative_to(root).as_posix()}"))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    date_time = _zip_date_time(root)
-    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=out.parent))
+    # G7：與 release_assets.py 的 Windows 安裝包／符號包共用同一可重現 zip 實作（固定時間、權限、不覆寫交付）。
+    release_assets = _load_adjacent_module("release_assets")
+    epoch_root = pathlib.Path(args.epoch_from).resolve() if args.epoch_from else root
+    epoch = release_assets._bundle_epoch(epoch_root)
     try:
-        staged = stage_dir / out.name
-        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for path, arcname in entries:
-                info = zipfile.ZipInfo.from_file(path, arcname)
-                info.date_time = date_time
-                info.compress_type = zipfile.ZIP_DEFLATED
-                with path.open("rb") as handle:
-                    archive.writestr(info, handle.read(), compresslevel=9)
-        _deliver_file_no_overwrite(staged, out)
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        release_assets.write_reproducible_zip(entries, out, epoch=epoch, normalize_exec_by_ext=True)
+    except release_assets.ReleaseValidationError as exc:
+        raise SystemExit(str(exc)) from None
     print(f"zip ok: {out} ({len(entries)} entries)")
     return 0
 
@@ -822,6 +816,7 @@ def main() -> int:
     p = sub.add_parser("zip")
     p.add_argument("--bundle-root", required=True)
     p.add_argument("--output", required=True)
+    p.add_argument("--epoch-from", help="從指定 bundle 根目錄讀取 manifest created_at 作為固定時間（供符號 zip 共用）")
     p.set_defaults(func=cmd_zip)
     args = parser.parse_args()
     return args.func(args)
