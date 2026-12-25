@@ -24,6 +24,7 @@ LABEL = {"linux": "Linux", "windows": "Windows"}
 EXEMPT_RATIO_DENOM = 400  # 0.25% ＝ 1/400；以整數比較 n * 400 <= 分母 避免浮點
 TARGET_TOTAL_PCT = 95  # K1：兩平台合併、未扣豁免
 TARGET_CRATE_PCT = 90  # K2：每個 crate 各自
+_SHA40 = re.compile(r"\A[0-9a-f]{40}\Z")
 META_FIELDS = (
     ("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool),
     ("failed_binaries", list), ("sources", dict), ("coverage_map", dict),
@@ -86,7 +87,8 @@ class Verdict:
     crates: dict[str, Counts] = field(default_factory=dict)
     total: Counts = field(default_factory=Counts)
     platform_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
-    platform_commits: dict[str, str] = field(default_factory=dict)  # 各已載入平台 manifest 的受測 commit SHA
+    platform_commits: dict[str, str] = field(default_factory=dict)  # 各平台 manifest 的受測 commit SHA（含失敗／未併入者）
+    platform_commit_conflict: bool = False  # 同一平台重複輸入且 commit 不同時為真，不得捏造共同 SHA
     exempt_valid: int = 0
     exempt_cap: int = 0
     blind: list[tuple[str, str, int, int]] = field(default_factory=list)
@@ -133,11 +135,13 @@ class Verdict:
 
     @property
     def commit(self) -> str | None:
-        """兩平台皆已載入且受測 commit 一致時回傳共同 SHA；缺平台或不一致一律回 None（不捏造共同 SHA）。"""
-        if self.missing or not self.platform_commits:
+        """兩平台皆已載入且兩者 commit 皆為合法、非空的 40 碼小寫十六進位 SHA 且相等時回傳共同 SHA；否則一律回 None。"""
+        if self.missing or self.platform_commit_conflict:
             return None
-        uniq = {c for c in self.platform_commits.values() if c}
-        return next(iter(uniq)) if len(uniq) == 1 and len(self.platform_commits) == len(REQUIRED_PLATFORMS) else None
+        vals = [self.platform_commits.get(n) for n in REQUIRED_PLATFORMS]
+        if not all(is_valid_sha40(c) for c in vals):
+            return None
+        return vals[0] if vals[0] == vals[1] else None
 
     @property
     def target_met(self) -> bool:
@@ -152,6 +156,11 @@ class Verdict:
             failed = self.exemption_problems or self.ratchet_status == "失敗" or self.floor_status == "失敗" or self.k3_violations
             return 1 if failed else 0
         return {"PASS": 0, "FAIL": 1}.get(self.status, 3)
+
+
+def is_valid_sha40(value: object) -> bool:
+    """檢查是否為合法、非空的 40 碼小寫十六進位 git commit SHA。"""
+    return isinstance(value, str) and bool(_SHA40.match(value))
 
 
 def _pct(a: int, b: int) -> str:
@@ -201,6 +210,24 @@ def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None,
     if stats["bad_lines"]:
         return None, [f"{lcov_p} lcov.info 損壞：{stats['bad_lines']} 列無法解析或記錄不完整（整份拒收，不清洗後當證據）"]
     return Platform(meta["platform"], Path(path), lcov, meta), []
+
+
+def _peek_platform_commit(path: Path) -> tuple[str | None, str | None]:
+    """在判斷輸入有效與否之前，先從 meta.json 讀取（平台名, commit）；失敗或殘缺的平台也留作診斷紀錄。"""
+    meta_p = path / "meta.json"
+    if not path.is_dir() or not meta_p.is_file():
+        return None, None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(meta, dict):
+        return None, None
+    plat = meta.get("platform")
+    commit = meta.get("commit")
+    if plat in REQUIRED_PLATFORMS and isinstance(commit, str):
+        return plat, commit
+    return None, None
 
 
 def _selfcheck_ok(meta: dict) -> bool:
@@ -283,8 +310,10 @@ def evaluate(
     allow_missing: tuple[str, ...] = (),
     scan: TreeScan | None = None,
     base_ref: str | None = None,
-    head_ref: str = "HEAD",
+    head_ref: str | None = None,
 ) -> Verdict:
+    if head_ref is not None and not base_ref:
+        raise ValueError("--head-ref 只能搭配 --base-ref（PR 模式 K3）使用")
     v = Verdict(mode=mode)
     missing_crates = [c for c in DEFAULT_CRATES if c not in crates]
     extra_crates = [c for c in crates if c not in DEFAULT_CRATES]
@@ -308,6 +337,12 @@ def evaluate(
     skipped: Counter[str] = Counter()  # 具名降級的輸入份數
     anonymous: list[Path] = []  # 沒有 meta.json、無法得知平台的輸入
     for d in inputs:
+        seen_plat, seen_commit = _peek_platform_commit(Path(d))
+        if seen_plat is not None and seen_commit is not None:
+            if seen_plat in v.platform_commits and v.platform_commits[seen_plat] != seen_commit:
+                v.platform_commit_conflict = True
+            else:
+                v.platform_commits[seen_plat] = seen_commit
         if allowed:
             name, why = _unmeasured_reason(Path(d))
             if why is not None and (name is None or name in allowed):
@@ -327,7 +362,8 @@ def evaluate(
             plats[p.name] = p
     v.present = [n for n in REQUIRED_PLATFORMS if n in plats]
     v.missing = [n for n in REQUIRED_PLATFORMS if n not in plats]
-    v.platform_commits = {n: plats[n].meta["commit"] for n in v.present}
+    for n in v.present:
+        v.platform_commits.setdefault(n, plats[n].meta["commit"])
     for n in v.missing:
         why = unmeasured.get(n, f"沒有 {n} 平台的 lcov 與 manifest")
         if n in allowed:
@@ -349,9 +385,14 @@ def evaluate(
         return v
     for e in scan.errors:
         v.evidence.append(f"原始碼結構掃描失敗：{e}")
+    for p in plats.values():
+        if not is_valid_sha40(p.meta["commit"]):
+            v.evidence.append(
+                f"commit 無效（{p.name}）：manifest 的 commit 必須是 40 碼小寫十六進位 SHA，實際為 {p.meta['commit']!r}"
+            )
     commits = {p.name: p.meta["commit"] for p in plats.values()}
     if len(set(commits.values())) > 1:
-        v.evidence.append("commit 不同：" + "、".join(f"{k}={c[:12]}" for k, c in sorted(commits.items())))
+        v.evidence.append("commit 不同：" + "、".join(f"{k}={(c[:12] if c else '（空）')}" for k, c in sorted(commits.items())))
     for p in plats.values():
         if not p.meta["run_ok"]:
             failed = p.meta["failed_binaries"]
@@ -503,7 +544,7 @@ def evaluate(
                     v.blind.append((rel, f.name, f.start, f.end))
     v.not_fakes = [(s.file, s.start, s.end) for s in scan.not_test_fakes]
     if base_ref:
-        _k3(v, root, base_ref, head_ref, crates, scan, plats, counts, covered, valid)
+        _k3(v, root, base_ref, head_ref or "HEAD", crates, scan, plats, counts, covered, valid)
     if plats:
         for c in crates:
             if v.crates[c].denominator == 0:
@@ -761,9 +802,11 @@ def render(v: Verdict) -> str:
     for n in REQUIRED_PLATFORMS:
         if n in v.platform_counts:
             a, b = v.platform_counts[n]
-            out.append(f"平台 {n}：覆蓋 {a}/{b}（{_pct(a, b)}）")
+            c_txt = f"；commit {v.platform_commits[n] or '（空）'}" if n in v.platform_commits else ""
+            out.append(f"平台 {n}：覆蓋 {a}/{b}（{_pct(a, b)}）{c_txt}")
         else:
-            out.append(f"平台 {n}：未量")
+            c_txt = f"（commit {v.platform_commits[n] or '（空）'}）" if n in v.platform_commits else ""
+            out.append(f"平台 {n}：未量{c_txt}")
     out.append(f"豁免：{v.exempt_valid} 行（上限 {v.exempt_cap} 行＝分母 0.25%）")
     for p in v.exemption_problems:
         out.append(f"  ! {p}")

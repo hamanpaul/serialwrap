@@ -577,3 +577,123 @@ def test_k5_list_records_per_platform_commits_and_never_fabricates_a_common_sha(
     assert sha_a in md_miss
 
 
+# --------------------------------------------------------------------------------------
+# 第 3 輪審查回歸：雙平台 40 碼 commit 核對（75265e4-4 與既有待辦）、孤立 --head-ref（75265e4-5）、
+# 失敗平台先記 commit 並列出（6639887-11）
+# --------------------------------------------------------------------------------------
+@pytest.mark.parametrize("bad_commit", ["", "abc123", "g" * 40, "A" * 40, "1" * 40 + "\n"])
+def test_empty_or_invalid_platform_commit_never_fabricates_common_sha(tmp_path, capsys, bad_commit):
+    """V053-75265e4-4：任一平台 commit 非合法非空 40 碼時回 3，共同 commit 必為 null，不得捏造共同 SHA。"""
+    sha_a = "1" * 40
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
+    in_lin = _platform(tmp_path / "in-l", tmp_path, "linux", lcov, commit=sha_a)
+    in_win = _platform(tmp_path / "in-w", tmp_path, "windows", lcov, commit=bad_commit)
+    rd = tmp_path / "rd"
+    code, out = _run(_judge(tmp_path, [in_lin, in_win], None, "--report-dir", str(rd)), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+    assert "commit 無效" in out, out
+    j_k5 = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    j_rep = json.loads((rd / "report.json").read_text(encoding="utf-8"))
+    md_k5 = (rd / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert j_k5["commit"] is None
+    assert j_rep["commit"] is None
+    assert j_k5["commits"] == {"linux": sha_a, "windows": bad_commit}
+    assert j_rep["commits"] == {"linux": sha_a, "windows": bad_commit}
+    assert f"- 受測 commit：`{sha_a}`" not in md_k5, md_k5
+    assert "commit 無效" in md_k5, md_k5
+
+
+@pytest.mark.parametrize("bad_commit", ["", "deadbeef", "Z" * 40])
+def test_non_pr_mode_rejects_two_empty_or_invalid_commits_as_insufficient(tmp_path, capsys, bad_commit):
+    """既有待辦：非 PR 模式下兩平台 commit 皆為空字串或非合法 40 碼時，不得視為相同而判達標。"""
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
+    in_lin = _platform(tmp_path / "in-l", tmp_path, "linux", lcov, commit=bad_commit)
+    in_win = _platform(tmp_path / "in-w", tmp_path, "windows", lcov, commit=bad_commit)
+    rd = tmp_path / "rd"
+    code, out = _run(_judge(tmp_path, [in_lin, in_win], None, "--report-dir", str(rd)), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+    assert "判定：證據不足" in out
+    assert "commit 無效" in out
+    j_k5 = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    md_k5 = (rd / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert j_k5["commit"] is None
+    assert j_k5["commits"] == {"linux": bad_commit, "windows": bad_commit}
+    assert "commit 無效" in md_k5 and "缺平台" not in md_k5, md_k5
+    # gate 模式亦必回 3
+    th = _flagged(tmp_path / "t.json", {"union": {C1: 0, C2: 0}}, reached=True)
+    code_g, out_g = _run(_gate(tmp_path, [in_lin, in_win], th), capsys)
+    assert code_g == 3, out_g
+    assert "達標" not in out_g
+
+
+def test_head_ref_without_base_ref_is_a_cli_usage_error(tmp_path, capsys):
+    """V053-75265e4-5：只給 `--head-ref` 沒給 `--base-ref` 時直接報用法錯誤（rc 2），不得靜默忽略受測版本。"""
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
+    inputs = _both(tmp_path, tmp_path, lcov)
+    cli = base._sub("cli")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(_judge(tmp_path, inputs, None, "--head-ref", "not-a-revision"))
+    assert exc.value.code == 2
+    cap = capsys.readouterr()
+    assert "達標" not in cap.out
+    assert "--base-ref" in cap.err and "--head-ref" in cap.err
+    # 即使傳預設值字面 "HEAD"，未給 --base-ref 仍應拒絕（gate 亦同）
+    th = _flagged(tmp_path / "t.json", {"union": {C1: 0, C2: 0}}, reached=True)
+    with pytest.raises(SystemExit) as exc_g:
+        cli.main(_gate(tmp_path, inputs, th, "--head-ref", "HEAD"))
+    assert exc_g.value.code == 2
+    cap_g = capsys.readouterr()
+    assert "--base-ref" in cap_g.err
+    # 直接呼叫 evaluate 亦不得靜默忽略
+    judge_mod = base._sub("judge")
+    with pytest.raises(ValueError, match="--base-ref"):
+        judge_mod.evaluate(tmp_path, inputs, head_ref="not-a-revision")
+
+
+def test_failed_platform_commit_is_recorded_before_validity_check_and_printed(tmp_path, capsys):
+    """V053-6639887-11：每個平台的 commit 在判斷有效與否之前就先記下，失敗／降級／缺 lcov 的平台也要列出。"""
+    sha_w = "e" * 40
+    sha_l = "f" * 40
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
+    # 情境一：單獨送入 run_ok=False 的 Windows manifest 走 gate --allow-missing windows（原審查反例）
+    win_fail = _platform(tmp_path / "win-fail", tmp_path, "windows", lcov, commit=sha_w, run_ok=False, failed=["sw-core::t"])
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 10, C2: 10}})
+    rd1 = tmp_path / "rd1"
+    code1, out1 = _run(_gate(tmp_path, [win_fail], th, "--allow-missing", "windows", "--report-dir", str(rd1)), capsys)
+    assert code1 == 3, out1
+    assert sha_w in out1, out1
+    j1 = json.loads((rd1 / "k5-uncovered.json").read_text(encoding="utf-8"))
+    r1 = json.loads((rd1 / "report.json").read_text(encoding="utf-8"))
+    md1 = (rd1 / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert j1["commit"] is None and r1["commit"] is None
+    assert j1["commits"] == {"windows": sha_w} and r1["commits"] == {"windows": sha_w}
+    assert sha_w in md1
+    # 情境二：Linux 成功＋Windows 合併失敗（run_ok=False 且沒有 lcov.info）走 gate --allow-missing windows
+    lin_ok = _platform(tmp_path / "lin-ok", tmp_path, "linux", lcov, commit=sha_l, run_ok=True)
+    win_no_lcov = _platform(tmp_path / "win-nolcov", tmp_path, "windows", lcov, commit=sha_w, run_ok=False)
+    (win_no_lcov / "lcov.info").unlink()
+    rd2 = tmp_path / "rd2"
+    code2, out2 = _run(_gate(tmp_path, [lin_ok, win_no_lcov], th, "--allow-missing", "windows", "--report-dir", str(rd2)), capsys)
+    assert code2 == 0, out2
+    assert sha_l in out2 and sha_w in out2, out2
+    j2 = json.loads((rd2 / "k5-uncovered.json").read_text(encoding="utf-8"))
+    assert j2["commit"] is None
+    assert j2["commits"] == {"linux": sha_l, "windows": sha_w}
+    # 情境三：judge 模式下 Linux 失敗（有 lcov）＋Windows 失敗（無 lcov，同真實 CI a1）→ 回 3 並印兩平台 commit
+    lin_fail = _platform(tmp_path / "lin-fail", tmp_path, "linux", lcov, commit=sha_l, run_ok=False, failed=["sw-core::command_exec"])
+    win_no_lcov_same = _platform(tmp_path / "win-nolcov-same", tmp_path, "windows", lcov, commit=sha_l, run_ok=False)
+    (win_no_lcov_same / "lcov.info").unlink()
+    rd3 = tmp_path / "rd3"
+    code3, out3 = _run(_judge(tmp_path, [lin_fail, win_no_lcov_same], None, "--report-dir", str(rd3)), capsys)
+    assert code3 == 3, out3
+    assert "判定：證據不足" in out3
+    assert f"平台 linux：覆蓋" in out3 and sha_l in out3
+    assert f"平台 windows：未量（commit {sha_l}）" in out3, out3
+    j3 = json.loads((rd3 / "k5-uncovered.json").read_text(encoding="utf-8"))
+    assert j3["commit"] is None
+    assert j3["commits"] == {"linux": sha_l, "windows": sha_l}
+
+
+

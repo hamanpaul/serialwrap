@@ -23,7 +23,7 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--allow-dirty", action="store_true", help="容許量測時工作樹不乾淨（僅開發用；CI 不得使用）")
     p.add_argument("--report-dir", help="寫出 report.json／lines.tsv／report.md／k5-uncovered.{json,md}")
     p.add_argument("--base-ref", help="PR 模式（K3）：與此 base 參照比對，改動的可執行行未覆蓋又沒有登記理由即失敗；不給則不檢查 K3")
-    p.add_argument("--head-ref", default="HEAD", help="PR 模式（K3）受測 commit 參照（預設 HEAD；離線判定歷史資料可指定該次受測 SHA）")
+    p.add_argument("--head-ref", default=None, help="PR 模式（K3）受測 commit 參照（須搭配 --base-ref，預設 HEAD；離線判定歷史資料可指定該次受測 SHA）")
 
 
 def _default(root: Path, given: str | None, name: str) -> Path | None:
@@ -112,7 +112,16 @@ def _utf8_console() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _utf8_console()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd in ("judge", "gate"):
+        if args.base_ref is not None and not args.base_ref.strip():
+            parser.error("--base-ref 不得為空")
+        if args.head_ref is not None:
+            if not args.head_ref.strip():
+                parser.error("--head-ref 不得為空")
+            if not args.base_ref:
+                parser.error("--head-ref 只能搭配 --base-ref（PR 模式 K3）使用")
     if args.cmd == "judge":
         return _judge_like(args, "judge")
     if args.cmd == "gate":

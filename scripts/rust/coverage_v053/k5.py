@@ -12,7 +12,7 @@ import json
 import re
 from pathlib import Path
 
-from .judge import LineRow, Verdict, _pct
+from .judge import LineRow, Verdict, _pct, is_valid_sha40
 
 # （分組名稱, 路徑規則）：規則以 `crates/<crate>/src/` 之後的相對路徑比對
 GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -149,21 +149,27 @@ def build(v: Verdict) -> dict:
     }
 
 
+def _fmt_commit(c: str) -> str:
+    return f"`{c}`" if c else "（空）"
+
+
 def _commit_line(data: dict) -> str:
     commits: dict[str, str] = data.get("commits") or {}
     common = data.get("commit")
     if common:
-        return f"- 受測 commit：`{common}`（" + "；".join(f"{k}=`{c}`" for k, c in sorted(commits.items())) + "）"
+        return f"- 受測 commit：`{common}`（" + "；".join(f"{k}={_fmt_commit(c)}" for k, c in sorted(commits.items())) + "）"
+    if not commits:
+        return "- 受測 commit：（無）"
+    detail = "；".join(f"{k}={_fmt_commit(c)}" for k, c in sorted(commits.items()))
+    miss = data.get("missing_platforms") or []
+    miss_suffix = f"；未量：{', '.join(miss)}" if miss else ""
+    if any(not is_valid_sha40(c) for c in commits.values()):
+        return f"- 受測 commit：commit 無效或缺失（{detail}{miss_suffix}）"
     if len(set(commits.values())) > 1:
-        return "- 受測 commit：各平台不一致（" + "；".join(f"{k}=`{c}`" for k, c in sorted(commits.items())) + "）"
-    if commits:
-        miss = ", ".join(data.get("missing_platforms") or ()) or "無"
-        return (
-            "- 受測 commit：缺平台未確認共同版本（"
-            + "；".join(f"{k}=`{c}`" for k, c in sorted(commits.items()))
-            + f"；未量：{miss}）"
-        )
-    return "- 受測 commit：（無）"
+        return f"- 受測 commit：各平台不一致（{detail}{miss_suffix}）"
+    if miss:
+        return f"- 受測 commit：缺平台未確認共同版本（{detail}{miss_suffix}）"
+    return f"- 受測 commit：未確認共同版本（{detail}）"
 
 
 def render_md(data: dict) -> str:
