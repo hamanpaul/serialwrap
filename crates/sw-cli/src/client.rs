@@ -22,6 +22,8 @@ pub enum ClientCrash {
 pub struct RpcOutcome {
     pub resp: PyDict,
     pub meta: TraceMeta,
+    /// 最後一次嘗試的失敗階段（F8，FR-io-08）：只給 `-v` 提示選字用，見 [`FailStage`]。
+    pub fail_stage: Option<FailStage>,
 }
 
 /// RPC 參數的來源（Q-19 (b)）。
@@ -207,10 +209,11 @@ fn rpc_call_origin_with_failure(
     let mut retry_count = 0_i64;
     let mut last_errno = None;
     let mut last_failure = None;
+    let mut last_stage = None;
     let mut response = PyDict::new();
 
     for attempt in 0..attempts {
-        let (current, errno, failure) = rpc_call_once_capped_origin_meta(
+        let (current, errno, failure, stage) = rpc_call_once_capped_origin_meta(
             p,
             endpoint,
             method,
@@ -223,6 +226,7 @@ fn rpc_call_origin_with_failure(
         response = current;
         last_errno = errno;
         last_failure = failure;
+        last_stage = stage;
 
         let transient = matches!(response.get("error_code"), Some(PyValue::Str(code))
             if TRANSIENT_ERROR_CODES.contains(&code.as_str()));
@@ -260,6 +264,7 @@ fn rpc_call_origin_with_failure(
                 errno: last_errno,
                 errno_name,
             },
+            fail_stage: last_stage,
         },
         last_failure,
     ))
@@ -302,7 +307,7 @@ fn rpc_call_once_capped_origin(
     rpc_call_once_capped_origin_meta(
         p, endpoint, method, params, req_id, timeout_s, max_bytes, origin,
     )
-    .map(|(resp, errno, _)| (resp, errno))
+    .map(|(resp, errno, _, _)| (resp, errno))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -315,10 +320,17 @@ fn rpc_call_once_capped_origin_meta(
     timeout_s: f64,
     max_bytes: usize,
     origin: ParamOrigin,
-) -> Result<(PyDict, Option<i64>, Option<RpcFailure>), ClientCrash> {
+) -> Result<(PyDict, Option<i64>, Option<RpcFailure>, Option<FailStage>), ClientCrash> {
     let parsed = match parse_endpoint(endpoint) {
         Ok(parsed) => parsed,
-        Err(error) => return Ok((failure(ErrorCode::InvalidEndpoint, Some(error.0)), None, None)),
+        Err(error) => {
+            return Ok((
+                failure(ErrorCode::InvalidEndpoint, Some(error.0)),
+                None,
+                None,
+                Some(FailStage::InvalidEndpoint),
+            ));
+        }
     };
 
     let (spec, timeout) = match parsed {
@@ -333,11 +345,8 @@ fn rpc_call_once_capped_origin_meta(
                         )),
                     ),
                     None,
-                    Some(RpcFailure {
-                        phase: FailPhase::Connect,
-                        pal_kind: Some(PalErrorKind::Unsupported),
-                        maybe_sent: false,
-                    }),
+                    None,
+                    Some(FailStage::AfUnixUnavailable),
                 ));
             }
             (
@@ -353,16 +362,11 @@ fn rpc_call_once_capped_origin_meta(
                 ));
             }
             if let Err(error) = p.rpc.resolve_tcp(&host, port) {
-                let kind = error.kind;
-                let errno = error.os_code.map(i64::from);
                 return Ok((
-                    socket_error(error),
-                    errno,
-                    Some(RpcFailure {
-                        phase: FailPhase::Connect,
-                        pal_kind: Some(kind),
-                        maybe_sent: false,
-                    }),
+                    socket_error(error.clone()),
+                    error.os_code.map(i64::from),
+                    None,
+                    Some(FailStage::ResolveEndpoint),
                 ));
             }
             (EndpointSpec::Tcp { host, port }, sock_timeout(timeout_s)?)
@@ -380,6 +384,7 @@ fn rpc_call_once_capped_origin_meta(
                     pal_kind: Some(error.kind),
                     maybe_sent: false,
                 }),
+                Some(FailStage::Connect),
             ));
         }
         Err(error) => {
@@ -393,6 +398,7 @@ fn rpc_call_once_capped_origin_meta(
                     pal_kind: Some(kind),
                     maybe_sent: false,
                 }),
+                Some(FailStage::Connect),
             ));
         }
     };
@@ -417,6 +423,7 @@ fn rpc_call_once_capped_origin_meta(
                     pal_kind: Some(error.kind),
                     maybe_sent: true,
                 }),
+                Some(FailStage::Send),
             ));
         }
         let errno = error.os_code.map(i64::from);
@@ -429,6 +436,7 @@ fn rpc_call_once_capped_origin_meta(
                 pal_kind: Some(kind),
                 maybe_sent: true,
             }),
+            Some(FailStage::Send),
         ));
     }
 
@@ -446,6 +454,7 @@ fn rpc_call_once_capped_origin_meta(
                         pal_kind: Some(error.kind),
                         maybe_sent: true,
                     }),
+                    Some(FailStage::Recv),
                 ));
             }
             Err(error) => {
@@ -459,6 +468,7 @@ fn rpc_call_once_capped_origin_meta(
                         pal_kind: Some(kind),
                         maybe_sent: true,
                     }),
+                    Some(FailStage::Recv),
                 ));
             }
         };
@@ -471,7 +481,12 @@ fn rpc_call_once_capped_origin_meta(
             break;
         }
         if bytes.len() > max_bytes {
-            return Ok((failure(ErrorCode::InvalidResponse, None), None, None));
+            return Ok((
+                failure(ErrorCode::InvalidResponse, None),
+                None,
+                None,
+                Some(FailStage::Recv),
+            ));
         }
     }
 
@@ -481,13 +496,23 @@ fn rpc_call_once_capped_origin_meta(
         .unwrap_or(bytes.len());
     let line = trim_ascii(&bytes[..line_end]);
     if line.is_empty() {
-        return Ok((failure(ErrorCode::EmptyResponse, None), None, None));
+        return Ok((
+            failure(ErrorCode::EmptyResponse, None),
+            None,
+            None,
+            Some(FailStage::Recv),
+        ));
     }
 
     let decoded = String::from_utf8_lossy(line);
     match loads(&decoded) {
-        Ok(PyValue::Dict(response)) => Ok((response, None, None)),
-        Ok(_) | Err(_) => Ok((failure(ErrorCode::InvalidResponse, None), None, None)),
+        Ok(PyValue::Dict(response)) => Ok((response, None, None, None)),
+        Ok(_) | Err(_) => Ok((
+            failure(ErrorCode::InvalidResponse, None),
+            None,
+            None,
+            Some(FailStage::Recv),
+        )),
     }
 }
 
@@ -570,6 +595,27 @@ pub struct RpcFailure {
     pub phase: FailPhase,
     pub pal_kind: Option<sw_pal::PalErrorKind>,
     pub maybe_sent: bool,
+}
+
+/// 單次 RPC 嘗試失敗的階段，**只給顯示層用**（F8，FR-io-08：`-v` 下選連線提示或「請求可能已送達」）。
+///
+/// 自動啟動、重試、rollback 健康判定、停止序等行為一律讀 [`RpcFailure`]，不得讀本值。
+/// 「端點格式錯誤」「端點無法解析」「AF_UNIX 不可用」各有獨立的值、不併入 `Connect`：
+/// 這三種情況 `RpcFailure` 維持 `None`（請求尚未建立連線，與修正前相同）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailStage {
+    /// endpoint 字串格式錯誤（`INVALID_ENDPOINT`）。
+    InvalidEndpoint,
+    /// TCP 主機名解析失敗。
+    ResolveEndpoint,
+    /// 本平台沒有 AF_UNIX，無法連 unix endpoint。
+    AfUnixUnavailable,
+    /// connect 失敗或逾時（尚未送出請求）。
+    Connect,
+    /// send 失敗或逾時（請求可能已部分或全部送達）。
+    Send,
+    /// 送出後接收回應失敗：recv 錯誤或逾時、連線關閉（空回應）、回應過大或無法解析。
+    Recv,
 }
 
 /// 同 `call`，另回傳型別化失敗 metadata（SC-18 判斷依據）。

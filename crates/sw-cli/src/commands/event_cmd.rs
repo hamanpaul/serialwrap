@@ -115,7 +115,7 @@ pub fn dispatch_event(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
         Err(message) => return print_internal_error(&mut ctx.io, &context, &message),
     };
 
-    let (mut outcome, mut failure) = match client::call_with_failure_origin(
+    let (mut outcome, failure) = match client::call_with_failure_origin(
         ctx,
         &resolved.endpoint,
         method,
@@ -150,19 +150,17 @@ pub fn dispatch_event(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
                 "serialwrap: on-demand：預設 endpoint {} 沒有 daemon，已自動啟動{pid_text}\n",
                 resolved.endpoint,
             ));
-            match client::call_with_failure_origin(
-                ctx,
+            match client::rpc_call_origin(
+                ctx.p,
                 &resolved.endpoint,
                 method,
                 &params,
+                1,
                 timeout_s,
                 &PyInt::Small(0),
                 origin,
             ) {
-                Ok((retry, retry_failure)) => {
-                    outcome = retry;
-                    failure = retry_failure;
-                }
+                Ok(retry) => outcome = retry,
                 Err(ClientCrash::InvalidTimeout(_)) => {
                     return print_internal_error(
                         &mut ctx.io,
@@ -177,19 +175,17 @@ pub fn dispatch_event(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
             }
         }
         AutostartDecision::AlreadyUp => {
-            match client::call_with_failure_origin(
-                ctx,
+            match client::rpc_call_origin(
+                ctx.p,
                 &resolved.endpoint,
                 method,
                 &params,
+                1,
                 timeout_s,
                 &PyInt::Small(0),
                 origin,
             ) {
-                Ok((retry, retry_failure)) => {
-                    outcome = retry;
-                    failure = retry_failure;
-                }
+                Ok(retry) => outcome = retry,
                 Err(ClientCrash::InvalidTimeout(_)) => {
                     return print_internal_error(
                         &mut ctx.io,
@@ -247,9 +243,8 @@ pub fn dispatch_event(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
             ctx,
             &resolved.endpoint,
             resolved.source,
-            &resp,
             &outcome.meta,
-            failure.as_ref(),
+            outcome.fail_stage,
         );
     }
     if resp.get_truthy("ok") {

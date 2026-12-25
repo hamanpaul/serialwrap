@@ -310,6 +310,26 @@ fn f8_connect_refused_and_resolve_failure_print_connect_hint() {
     assert!(!err2.contains("請求可能已送達"), "{err2}");
 }
 
+/// F8：AF_UNIX 不可用（獨立的失敗階段，不併入 connect）同樣在送出前失敗，印連線提示、不印「請求可能已送達」。
+#[test]
+fn f8_no_af_unix_prints_connect_hint() {
+    let t = TestEnv::windows();
+    let (rc, out, err) = t.run(&[
+        "-v",
+        "--endpoint",
+        "unix:///run/sw-f8/serialwrapd.sock",
+        "session",
+        "list",
+    ]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("\"error_code\":\"SOCKET_ERROR\""), "{out}");
+    assert!(
+        err.contains("serialwrap: 連線失敗 endpoint=") && err.contains("transport=unix"),
+        "AF_UNIX 不可用須印連線提示：{err}"
+    );
+    assert!(!err.contains("請求可能已送達"), "{err}");
+}
+
 /// F8：send 失敗（SOCKET_ERROR 與 TIMEOUT）必須寫明「請求可能已送達」，不得顯示為連線失敗。
 #[test]
 fn f8_send_failure_prints_maybe_sent_not_connect_failed() {
