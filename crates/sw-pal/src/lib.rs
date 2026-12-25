@@ -308,3 +308,18 @@ fn native_console_kind(env: &dyn SysEnv) -> ConsoleKind {
 pub fn native_client() -> ClientPlatform {
     native()
 }
+
+/// 計畫 C1：daemon 的組裝點——同 [`native`]，另在 POSIX 把 console 工廠包上 console 持有者掃描的事件開關
+/// （[`console_pty::GatedConsoleFactory`]）。只有 `serialwrapd` 的入口呼叫；CLI 走 [`native_client`]，不連結事件開關
+/// （CLI 體積守門，編排者 12-26 裁決）。Windows 與 [`native`] 相同。
+pub fn native_daemon() -> Platform {
+    let p = native();
+    #[cfg(unix)]
+    let p = Platform {
+        console: Arc::new(console_pty::GatedConsoleFactory::new(console_pty::NativeConsoleFactory::new(
+            p.caps.console_kind,
+        ))),
+        ..p
+    };
+    p
+}

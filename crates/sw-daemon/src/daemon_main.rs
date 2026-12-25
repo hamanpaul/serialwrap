@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sw_core::arbiter::CommandRegistry;
-use sw_core::daemon_log::{self, Code, FileSink, Level, LevelSetting, Q};
+use sw_core::daemon_log::{self, Code, FileSink, Level, LevelSetting, StderrSink, Q};
 use sw_core::dlog;
 use sw_core::event_engine::{EngineDeps, EventEngine};
 use sw_core::flash_endpoint::{EndpointShutdown, FlashCoordinator, FlashEndpoint, ENDPOINT_GRACE};
@@ -1253,6 +1253,32 @@ impl Drop for InstanceLockHold {
     }
 }
 
+/// 產品 panic hook（`serialwrapd` 入口安裝；F3 端到端測試安裝同一個函式）：只把訊息與位置寫到 stderr、不 exit，
+/// 讓 framing／actor／reader 的 `catch_unwind` 能各自隔離。
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Box<dyn Any>".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        // issue 171：stderr 內容不變；記錄檔不轉述 panic 訊息本文（可能含任意資料，L6），只留執行緒與位置。
+        daemon_log::line_with_file_text(
+            daemon_log::Level::Error,
+            &format!("serialwrapd: panic in thread '{name}' at {location}: {msg}"),
+            &format!("serialwrapd: panic in thread '{name}' at {location}"),
+        );
+    }));
+}
+
 /// 產品入口：解析 argv、組裝 daemon、回傳 exit code（0／1／2／3）。未攔截 panic → 1（arch §6.1）。
 pub fn run(argv: Vec<String>, platform: Platform) -> i32 {
     let hooks = Hooks {
@@ -1272,6 +1298,7 @@ fn install_daemon_log(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform) -> 
     if let LevelSetting::Valid(level) = setting {
         daemon_log::set_level(level);
     }
+    daemon_log::install_stderr_sink(Arc::new(StderrSink::new_os()));
     let sink = Arc::new(FileSink::new(
         daemon_log::log_path(Path::new(&paths.state_dir)),
         p.fs.clone(),
@@ -2074,7 +2101,11 @@ pub fn run_with_hooks(argv: Vec<String>, platform: Platform, hooks: DaemonHooks)
         // in-process 測試不改全域記錄器（等級與記錄檔只由產品 `run()` 設定）。
         install_log: false,
     };
-    run_guarded(argv, platform, inner)
+    let rc = run_guarded(argv, platform, inner);
+    // 與 `run()` 相同：回傳前有界等記錄檔與非同步 stderr 佇列寫完（FR-io-04）。child 測試隨即
+    // `std::process::exit`，不等就會丟掉 `shutdown incomplete` 等最後幾行（stderr 整段為空）。
+    let _ = daemon_log::flush(LOG_FLUSH);
+    rc
 }
 
 /// `DaemonHooks::block_flash_endpoint_stop` 的 console 包裝（僅 test-fakes）：`create_pty` 產生的 master 在

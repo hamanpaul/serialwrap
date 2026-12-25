@@ -484,7 +484,10 @@ pub(crate) fn create_pty() -> PalResult<PtyPair> {
             waker,
             slave_path: slave_path.clone(),
         }),
-        slave_keepalive: KeepAlive { _fd: Some(keepalive) },
+        slave_keepalive: KeepAlive {
+            _watch: None,
+            _fd: Some(keepalive),
+        },
         slave_ref: PtySlaveRef {
             path: slave_path.clone(),
         },

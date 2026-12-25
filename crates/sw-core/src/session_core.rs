@@ -10772,10 +10772,10 @@ impl SessionCore {
         effects
     }
 
-    /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
-    /// 命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有對應值）。停止流程進行中、
-    /// FLASHING／RELEASED 時只記警告。`epoch` 為該 op 所屬的連線：C3（FR-core-3）op 結果只影響產生它的那條連線，
-    /// 與目前連線不符（停止已完成、或已換成新連線）時只記警告，不改 session 狀態、不沖刷佇列。
+    /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別，見 `PendingOp::class_label`；F3 起不帶 panic 本文）記一筆警告並轉
+    /// `ATTACHED`：結果不明，不再自動送命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有
+    /// 對應值）。停止流程進行中、FLASHING／RELEASED 時只記警告。`epoch` 為該 op 所屬的連線：C3（FR-core-3）op 結果只影響
+    /// 產生它的那條連線，與目前連線不符（停止已完成、或已換成新連線）時只記警告，不改 session 狀態、不沖刷佇列。
     fn attach_after_op_panic(
         &mut self,
         panicked: Option<&'static str>,
