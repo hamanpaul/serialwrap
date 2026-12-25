@@ -308,11 +308,12 @@ def test_v053_linux_bundle_job_packages_gzip_and_xz_with_release_assets():
 
 @pytest.mark.memory_only
 def test_v053_windows_merge_keeps_and_verifies_linux_xz_row():
-    """P4：Windows 合併 SHA256SUMS 時保留 Linux xz 列；列了 xz 就必須實際下載核對（補傳舊 tag 沒有 xz 也可通過）。"""
+    """P4／G4：Windows 合併 SHA256SUMS 時保留 Linux xz 列；依版本檢查必要資產齊全並逐一核對雜湊。"""
     run = _win_step("upload")["run"]
     assert 'linux_xz="serialwrap-${VERSION}-linux-x86_64.tar.xz"' in run
     assert '--pattern "${linux_xz}"' in run
-    assert 'grep -q "  ${linux_xz}$" verify-dl/SHA256SUMS' in run
+    assert "check-backfill-prereqs" in run and "verify-backfill-assets" in run
+    assert "--ignore-missing" not in run
     assert '/  ${linux_xz}$/d' not in run, "不得刪除 Linux xz 列"
 
 
@@ -508,9 +509,11 @@ def test_windows_bundle_job_uploads_zip_with_merged_sha256sums():
         "linux-x86_64.tar.gz",
         'sed -i "/  ${zip_name}$/d"',
         '"dist/${zip_name}" merge/SHA256SUMS --clobber',
-        "sha256sum -c --ignore-missing SHA256SUMS",
+        "check-backfill-prereqs",
+        "verify-backfill-assets",
     ):
         assert needle in run, f"upload 步驟缺少 {needle!r}"
+    assert "--ignore-missing" not in run, "G4 禁止以 --ignore-missing 略過缺檔"
     assert "windows-x86_64.zip" in run
 
 
@@ -598,6 +601,11 @@ def _fake_gh(bin_dir: Path, release_dir: Path, log: Path) -> None:
         "#!/bin/bash\n"
         f'echo "$@" >> "{log}"\n'
         'sub="$1 $2"; shift 2; tag="$1"; shift\n'
+        f'rel="{release_dir}"\n'
+        'if [ "$sub" = "release view" ]; then\n'
+        '  for f in "$rel"/*; do [ -f "$f" ] && basename "$f"; done | sort\n'
+        '  exit 0\n'
+        'fi\n'
         'patterns=(); dest=.\n'
         'files=()\n'
         'while [ $# -gt 0 ]; do case "$1" in\n'
@@ -606,7 +614,6 @@ def _fake_gh(bin_dir: Path, release_dir: Path, log: Path) -> None:
         '  --clobber) shift;;\n'
         '  *) files+=("$1"); shift;; esac; done\n'
         'mkdir -p "$dest"\n'
-        f'rel="{release_dir}"\n'
         'if [ "$sub" = "release download" ]; then\n'
         '  for pat in "${patterns[@]}"; do for f in "$rel"/$pat; do [ -e "$f" ] && cp "$f" "$dest/"; done; done\n'
         'elif [ "$sub" = "release upload" ]; then\n'
@@ -624,14 +631,26 @@ def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool
     release.mkdir()
     work = tmp_path / "work"
     (work / "dist").mkdir(parents=True)
+    for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py"):
+        dst = work / "scripts" / "rust" / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((REPO_ROOT / "scripts" / "rust" / name).read_bytes())
     linux_name = f"serialwrap-{version}-linux-x86_64.tar.gz"
+    linux_xz = f"serialwrap-{version}-linux-x86_64.tar.xz"
+    linux_debug = f"serialwrap-{version}-linux-x86_64-debug.tar.gz"
     zip_name = f"serialwrap-{version}-windows-x86_64.zip"
     symbols_name = f"serialwrap-{version}-windows-x86_64-debug.zip"
     linux_bytes = b"linux-bundle"
+    linux_xz_bytes = b"linux-bundle-xz"
+    linux_debug_bytes = b"linux-debug-symbols"
     (release / linux_name).write_bytes(linux_bytes)
+    (release / linux_xz).write_bytes(linux_xz_bytes)
+    (release / linux_debug).write_bytes(linux_debug_bytes)
     rows = []
     if linux_row:
         rows.append(f"{hashlib.sha256(linux_bytes).hexdigest()}  {linux_name}\n")
+        rows.append(f"{hashlib.sha256(linux_xz_bytes).hexdigest()}  {linux_xz}\n")
+        rows.append(f"{hashlib.sha256(linux_debug_bytes).hexdigest()}  {linux_debug}\n")
     rows.append(f"{'0' * 64}  serialwrap-{version}-py3-none-any.whl\n")
     if stale_windows_row:
         rows.append(f"{'f' * 64}  {zip_name}\n")

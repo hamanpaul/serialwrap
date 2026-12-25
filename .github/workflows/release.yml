@@ -948,29 +948,48 @@ jobs:
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
           symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
           linux_name="serialwrap-${VERSION}-linux-x86_64.tar.gz"
-          # v053 E3：0.5.3 起 Linux 另有 tar.xz；其列由 Linux job 寫入，本步驟只保留不改。補傳 0.5.2 以前的 tag 沒有 xz 列也照常通過。
+          # v053 E3／S3（G4）：依版本列舉必要資產；0.5.3 起另含 Linux tar.xz 與雙平台 debug 符號資產。
           linux_xz="serialwrap-${VERSION}-linux-x86_64.tar.xz"
+          linux_debug="serialwrap-${VERSION}-linux-x86_64-debug.tar.gz"
           test -f "dist/${zip_name}"
-          test -f "dist/${symbols_name}"
+          has_symbols="$(python3 -c 'import sys; sys.path.insert(0, "scripts/rust"); import release_assets as ra; print("1" if ra.symbol_asset_name(sys.argv[1], "windows") in ra.backfill_required_assets(sys.argv[1])["windows"] else "0")' "$VERSION")"
+          if [ "$has_symbols" = "1" ]; then
+            test -f "dist/${symbols_name}"
+          fi
           mkdir -p merge
-          # 取回 Linux job 已上傳的 SHA256SUMS；沒有 Linux 列代表 Linux bundle 尚未發佈，不能只靠 Windows 列蓋掉它。
+          # 上傳前先核對既有 Release 資產與 SHA256SUMS 皆齊全，缺任一必要 Linux 資產立即中止。
+          if ! gh release view "$TAG_NAME" --json assets --jq '.assets[].name' > merge/release-assets.txt; then
+            echo "::error::無法取得 release ${TAG_NAME} 現有資產清單；拒絕上傳 Windows 資產"
+            exit 1
+          fi
           gh release download "$TAG_NAME" --pattern SHA256SUMS --dir merge --clobber
-          if ! grep -q "  ${linux_name}$" merge/SHA256SUMS; then
-            echo "::error::release ${TAG_NAME} 的 SHA256SUMS 沒有 ${linux_name} 的列；請先完成 Linux bundle"
+          if ! python3 scripts/rust/release_assets.py check-backfill-prereqs \
+            --version "$VERSION" --sums merge/SHA256SUMS --release-assets-file merge/release-assets.txt; then
+            echo "::error::release ${TAG_NAME} 的既有 Linux 資產或 SHA256SUMS 不齊全；請先完成 Linux bundle"
             exit 1
           fi
           sed -i "/  ${zip_name}$/d" merge/SHA256SUMS
-          sed -i "/  ${symbols_name}$/d" merge/SHA256SUMS
-          # LF 行尾、兩個空白，與 Linux 列同格式（msys 的 sha256sum 可能輸出 ' *' 二進位標記，一律正規化）。
-          (cd dist && sha256sum "${zip_name}" "${symbols_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
-          cat merge/SHA256SUMS
-          gh release upload "$TAG_NAME" "dist/${symbols_name}" "dist/${zip_name}" merge/SHA256SUMS --clobber
-          # 重新下載實際發佈的 bytes 並核對。
-          rm -rf verify-dl
-          gh release download "$TAG_NAME" --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern "${symbols_name}" --pattern SHA256SUMS --dir verify-dl
-          # SHA256SUMS 列了 xz 就必須真的下載到並核對（--ignore-missing 不得替缺檔放行）。
-          if grep -q "  ${linux_xz}$" verify-dl/SHA256SUMS && [ ! -f "verify-dl/${linux_xz}" ]; then
-            echo "::error::release ${TAG_NAME} 的 SHA256SUMS 列了 ${linux_xz}，但下載不到該資產"
-            exit 1
+          if [ "$has_symbols" = "1" ]; then
+            sed -i "/  ${symbols_name}$/d" merge/SHA256SUMS
+            # LF 行尾、兩個空白，與 Linux 列同格式（msys 的 sha256sum 可能輸出 ' *' 二進位標記，一律正規化）。
+            (cd dist && sha256sum "${zip_name}" "${symbols_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
+          else
+            (cd dist && sha256sum "${zip_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
           fi
-          (cd verify-dl && sha256sum -c --ignore-missing SHA256SUMS)
+          cat merge/SHA256SUMS
+          if [ "$has_symbols" = "1" ]; then
+            gh release upload "$TAG_NAME" "dist/${symbols_name}" "dist/${zip_name}" merge/SHA256SUMS --clobber
+          else
+            gh release upload "$TAG_NAME" "dist/${zip_name}" merge/SHA256SUMS --clobber
+          fi
+          # 重新下載該版本全部必要資產並逐一核對存在性與雜湊。
+          rm -rf verify-dl
+          if [ "$has_symbols" = "1" ]; then
+            gh release download "$TAG_NAME" \
+              --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${linux_debug}" \
+              --pattern "${zip_name}" --pattern "${symbols_name}" --pattern SHA256SUMS --dir verify-dl
+          else
+            gh release download "$TAG_NAME" \
+              --pattern "${linux_name}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
+          fi
+          python3 scripts/rust/release_assets.py verify-backfill-assets --version "$VERSION" --dir verify-dl

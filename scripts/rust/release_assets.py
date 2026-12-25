@@ -31,6 +31,9 @@ SHA256_ROW_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<name>[A-Za-z0-9][A-Za-z
 BUNDLE_PLATFORMS = ("linux", "windows")
 # v053 定案第 5 點（G3）：0.5.3 起正式版一律經由可驗證同版 RC 升級，找不到 RC 時不得走舊流程。
 RC_REQUIRED_MIN_VERSION = (0, 5, 3)
+# G4／G5：Windows Stage 2 補傳最舊支援 v0.5.0；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
+MIN_BACKFILL_VERSION = (0, 5, 0)
+V053_ASSET_FORMAT_MIN_VERSION = (0, 5, 3)
 # v053 E3 P4：Linux 安裝包同時發布 xz（體積小）與 gzip（0.5.2 以前的 install.sh 只認 gzip），兩者逐檔相同。
 LINUX_XZ_SUFFIX = ".tar.xz"
 XZ_PRESET = 9 | lzma.PRESET_EXTREME
@@ -83,6 +86,75 @@ def check_legacy_fallback(tag: str, version_file: Path) -> ReleaseTag:
             f"{parsed.tag} 為 0.5.3 起正式版，找不到可驗證的同版 RC 時禁止退回舊流程"
         )
     return parsed
+
+
+def backfill_required_assets(version: str) -> dict[str, list[str]]:
+    """依版本回傳 Windows 補傳時必要的 Linux 與 Windows 資產清單（G4／G5）。"""
+    parsed = parse_version_tuple(version)
+    if parsed < MIN_BACKFILL_VERSION:
+        raise ReleaseValidationError(
+            f"不支援補傳低於 v0.5.0 的版本：v{version}（最舊可補傳的版本為 v0.5.0）"
+        )
+    linux = [_bundle_asset_name(version, "linux")]
+    windows = [_bundle_asset_name(version, "windows")]
+    if parsed >= V053_ASSET_FORMAT_MIN_VERSION:
+        linux.append(linux_xz_asset_name(version))
+        linux.append(symbol_asset_name(version, "linux"))
+        windows.append(symbol_asset_name(version, "windows"))
+    return {"linux": linux, "windows": windows}
+
+
+def check_windows_backfill_prereqs(
+    *, version: str, sums_path: Path, release_asset_names: Iterable[str],
+) -> list[str]:
+    """Windows 補傳上傳前：依版本確認所有必要 Linux 資產同時存在於 Release 與 SHA256SUMS（G4）。"""
+    required_linux = backfill_required_assets(version)["linux"]
+    present = {name.strip() for name in release_asset_names if name.strip()}
+    missing_release = [name for name in ("SHA256SUMS", *required_linux) if name not in present]
+    if missing_release:
+        raise ReleaseValidationError(
+            f"v{version} Release 缺少必要既有資產，拒絕上傳 Windows 資產：{missing_release}"
+        )
+    sums = _parse_sums(sums_path)
+    missing_sums = [name for name in required_linux if name not in sums]
+    if missing_sums:
+        raise ReleaseValidationError(
+            f"v{version} SHA256SUMS 缺少必要 Linux 資產列，拒絕上傳 Windows 資產：{missing_sums}"
+        )
+    return required_linux
+
+
+def verify_windows_backfill_downloads(*, version: str, download_dir: Path) -> list[str]:
+    """Windows 補傳上傳後：逐一確認該版本所有必要資產皆已下載且與 SHA256SUMS 相符（不用 --ignore-missing，G4）。"""
+    if download_dir.is_symlink() or not download_dir.is_dir():
+        raise ReleaseValidationError(f"驗證下載目錄不存在或不是一般目錄：{download_dir}")
+    spec = backfill_required_assets(version)
+    required = [*spec["linux"], *spec["windows"]]
+    sums = _parse_sums(download_dir / "SHA256SUMS")
+    missing_rows = [name for name in required if name not in sums]
+    if missing_rows:
+        raise ReleaseValidationError(f"v{version} SHA256SUMS 缺少必要資產列：{missing_rows}")
+    for name in required:
+        path = download_dir / name
+        if path.is_symlink() or not path.is_file():
+            raise ReleaseValidationError(f"v{version} 上傳後下載缺少必要資產：{name}")
+        actual_sha = sha256_file(path)
+        if actual_sha != sums[name]:
+            raise ReleaseValidationError(
+                f"v{version} 資產雜湊不符：{name} expected={sums[name]} actual={actual_sha}"
+            )
+    # 下載目錄內若有其他列在 SHA256SUMS 的檔案，一併核對雜湊。
+    for name, expected_sha in sorted(sums.items()):
+        if name in required:
+            continue
+        path = download_dir / name
+        if path.is_file() and not path.is_symlink():
+            actual_sha = sha256_file(path)
+            if actual_sha != expected_sha:
+                raise ReleaseValidationError(
+                    f"v{version} 既有資產雜湊不符：{name} expected={expected_sha} actual={actual_sha}"
+                )
+    return required
 
 
 def read_version_file(path: Path) -> str:
@@ -933,6 +1005,24 @@ def _cmd_check_legacy_fallback(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_backfill_prereqs(args: argparse.Namespace) -> int:
+    try:
+        names = args.release_assets_file.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ReleaseValidationError(f"無法讀取 Release 資產清單：{exc}") from exc
+    required_linux = check_windows_backfill_prereqs(
+        version=args.version, sums_path=args.sums, release_asset_names=names,
+    )
+    print(json.dumps({"required_linux": required_linux, "version": args.version}, sort_keys=True))
+    return 0
+
+
+def _cmd_verify_backfill_assets(args: argparse.Namespace) -> int:
+    verified = verify_windows_backfill_downloads(version=args.version, download_dir=args.dir)
+    print(json.dumps({"verified": verified, "version": args.version}, sort_keys=True))
+    return 0
+
+
 def _cmd_list_rc(args: argparse.Namespace) -> int:
     version = read_version_file(args.version_file)
     try:
@@ -1015,6 +1105,17 @@ def build_parser() -> argparse.ArgumentParser:
     legacy.add_argument("--tag", required=True)
     legacy.add_argument("--version-file", type=Path, required=True)
     legacy.set_defaults(handler=_cmd_check_legacy_fallback)
+
+    backfill_pre = commands.add_parser("check-backfill-prereqs", help="Windows 補傳上傳前檢查既有 Linux 資產與 SHA256SUMS 齊全")
+    backfill_pre.add_argument("--version", required=True)
+    backfill_pre.add_argument("--sums", type=Path, required=True)
+    backfill_pre.add_argument("--release-assets-file", type=Path, required=True)
+    backfill_pre.set_defaults(handler=_cmd_check_backfill_prereqs)
+
+    backfill_verify = commands.add_parser("verify-backfill-assets", help="Windows 補傳上傳後逐一核對必要資產存在與雜湊")
+    backfill_verify.add_argument("--version", required=True)
+    backfill_verify.add_argument("--dir", type=Path, required=True)
+    backfill_verify.set_defaults(handler=_cmd_verify_backfill_assets)
 
     list_rc = commands.add_parser("list-rc", help="從 gh release list JSON 選出同版已發布 prerelease")
     list_rc.add_argument("--version-file", type=Path, required=True)
