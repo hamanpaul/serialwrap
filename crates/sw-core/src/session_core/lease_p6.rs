@@ -857,6 +857,32 @@ impl SessionCore {
         {
             return;
         }
+        self.evaluate_boot_lease_end(now);
+    }
+
+    /// READY 的 `session recover` 使 boot_interrupt lease 失效而 `interactive_send` 仍在途：[`Self::resume_after_boot_lease`]
+    /// 會延後，但尾行已是 bootloader 尾行時不等它——救援鍵不得送進 bootloader，鎖定後也不再有任何自動 TX
+    /// （V053-5ed3fed-2）。在途的是前景命令或檔案傳輸時照舊等它結束。
+    pub(super) fn converge_boot_lease_end_before_rescue(&mut self, now: Mono) {
+        let lease_op_in_flight = self.foreground.as_ref().is_some_and(|grant| {
+            matches!(
+                self.pending_ops.get(&grant.op_id),
+                Some(PendingOp::InteractiveSend { .. } | PendingOp::InteractiveOpen { .. })
+            )
+        });
+        if self.boot_lease_resume
+            && lease_op_in_flight
+            && self.login_run.is_none()
+            && !self.ready_recover_in_flight()
+            && !self.handoff_frozen()
+            && self.bootloader_evidence().is_some()
+        {
+            self.evaluate_boot_lease_end(now);
+        }
+    }
+
+    /// R7 的評估本身（見 [`Self::resume_after_boot_lease`]）；呼叫端已確認可以評估。
+    fn evaluate_boot_lease_end(&mut self, now: Mono) {
         self.boot_lease_resume = false;
         if self.shutdown_requested
             || self.stop.is_some()

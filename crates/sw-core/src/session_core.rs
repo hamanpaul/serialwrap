@@ -10678,6 +10678,8 @@ impl SessionCore {
         self.self_test_suspend_end(suspended, &mut effects);
         self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
+        // issue 325（BC-38 R7）：等這個 op 結束的評估要先做——板子停在 bootloader 時沖刷佇列，不把排隊的命令送進去。
+        self.resume_after_boot_lease(now);
         effects.extend(self.start_next(now));
         effects
     }
@@ -11156,16 +11158,7 @@ impl SessionCore {
                 // bootloader 即收斂為 BOOTLOADER_STUCK，這次 recover 改照 ATTACHED 的分支處理：不帶 `--force` 走重探出口
                 // （鎖定中、尾行不像 prompt → BOOTLOADER_STUCK、零 TX），不把救援鍵送進 bootloader；`--force` 不變（Force）。
                 self.resume_after_boot_lease(now);
-                // `interactive_send` 仍在途時上面會延後；尾行已是 bootloader 尾行就不等它，直接收斂（鎖定後不送任何位元組）。
-                if self.state == SessionState::Ready
-                    && self.boot_lease_resume
-                    && self.login_run.is_none()
-                    && !self.ready_recover_in_flight()
-                    && self.bootloader_evidence().is_some()
-                {
-                    self.boot_lease_resume = false;
-                    self.converge_bootloader_stuck(now);
-                }
+                self.converge_boot_lease_end_before_rescue(now);
                 if self.state != SessionState::Ready {
                     if force {
                         return self.start_force_recover(reply, ForceKind::Direct, now);
@@ -11387,8 +11380,13 @@ impl SessionCore {
             Some(crate::login_fsm::BOOTLOADER_STUCK.into()),
             detail.clone(),
         );
+        let was_ready = self.state == SessionState::Ready;
         if self.state != SessionState::Attached {
             self.set_state(SessionState::Attached, now);
+        }
+        if was_ready {
+            // 同 `transition_to_attached`：排隊的命令沖刷，不留在 `accepted`，也不在日後回 READY 時誤送。
+            self.on_detached_flush();
         }
         self.reprobe.exhausted = true;
         self.reprobe.next_reprobe_at = None;
@@ -11582,8 +11580,17 @@ impl SessionCore {
         let plan = match recovery_plan {
             plan @ LoginPlan::VerifyUnlockedConsole { .. } => plan,
             // issue 325（BC-38 R12）：probe 的第一個位元組就是空 Enter，U-Boot 會重跑上一個命令；尾行已是 bootloader 尾行時
-            // 不送，直接收斂。console unlock 流程另有自己的 bootloader 判斷。
-            _ if self.bootloader_evidence().is_some() => {
+            // 不送，直接收斂。排除條件同 `login_fsm::at_bootloader`：passthrough（`=> ` 就是正常 prompt）與 console unlock
+            // （另有自己的 bootloader 判斷）不變。
+            _ if !self.is_passthrough()
+                && !self
+                    .profile
+                    .template
+                    .console_unlock_env
+                    .as_deref()
+                    .is_some_and(|name| !name.is_empty())
+                && self.bootloader_evidence().is_some() =>
+            {
                 self.converge_bootloader_stuck(now);
                 return Vec::new();
             }
