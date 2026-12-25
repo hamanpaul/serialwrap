@@ -296,3 +296,176 @@ def test_k3_gate_fails_on_violations_even_when_the_ratchet_passes(tmp_path, caps
     assert f"{core_rel}:{ln}" in out
 
 
+# --------------------------------------------------------------------------------------
+# 第 2 輪審查回歸：K3 記號刪除（#3）、raw string（#4）、一對一搬移與複製（#5）、短敘述純搬移（#6）
+# --------------------------------------------------------------------------------------
+def test_k3_inline_operator_deletion_on_surviving_line_fails_gate(tmp_path, capsys):
+    """V053-6639887-3：存續行刪掉運算子（如 `if !ok` → `if ok`）必須命中 K3；整行刪除則不得誤判相鄰行。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files()
+    files[core_rel] = (
+        CORE_BASE
+        + "pub fn guard(ok: bool) {\n"
+        + "    let dead = 1;\n"
+        + "    let keep = foo(1, 2);\n"
+        + "    if !ok { deny(); }\n"
+        + "    let y = keep + 1;\n"
+        + "}\n"
+    )
+    _k3_setup(tmp_path, files)
+    core = tmp_path / core_rel
+    # 整行刪掉 dead、把 keep 單純重新換行、把 if !ok 刪掉 `!`、把 y = keep + 1 刪掉 `+ 1`
+    core.write_text(
+        CORE_BASE
+        + "pub fn guard(ok: bool) {\n"
+        + "    let keep = foo(\n"
+        + "        1,\n"
+        + "        2\n"
+        + "    );\n"
+        + "    if ok { deny(); }\n"
+        + "    let y = keep;\n"
+        + "}\n",
+        encoding="utf-8",
+    )
+    _k3_commit(tmp_path)
+    lines = core.read_text(encoding="utf-8").split("\n")
+    ln_keep = next(i for i, t in enumerate(lines, 1) if "let keep = foo(" in t)
+    ln_if = next(i for i, t in enumerate(lines, 1) if "if ok { deny(); }" in t)
+    ln_y = next(i for i, t in enumerate(lines, 1) if "let y = keep;" in t)
+    # 設為達標前棘輪（sw-core 留 10 行既有未覆蓋），且 guard 內全部未覆蓋
+    base_cov = _lcov_of(tmp_path, core_rel)
+    cov = {k: (0 if k in set(sorted(base_cov)[10:20]) | {ln_keep, ln_y} else v) for k, v in base_cov.items()}
+    cov[ln_if] = 0
+    lcov = _k3_lcov(tmp_path, core_rel, cov)
+    th = _thresholds(tmp_path / "t.json", {"union": {C1: 100, C2: 100}})
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th, "--base-ref", "base"), capsys)
+    assert code == 1, out
+    flagged = _violations(out)
+    assert f"{core_rel}:{ln_if}" in flagged, out
+    assert f"{core_rel}:{ln_y}" in flagged, out
+    assert f"{core_rel}:{ln_keep}" not in flagged, "整行刪除與相鄰行的單純換行不得誤判為改動"
+
+
+@pytest.mark.parametrize(
+    ("old_lit", "new_lit"),
+    [
+        ('r"^yes$"', 'r"^no$"'),
+        ('r#"a"yes"b"#', 'r#"a"no"b"#'),
+        ('r#"\n        ^yes$\n    "#', 'r#"\n        ^no$\n    "#'),
+    ],
+    ids=["plain_raw", "hash_raw", "multiline_raw"],
+)
+def test_k3_raw_string_content_changes_are_flagged(tmp_path, capsys, old_lit, new_lit):
+    """V053-6639887-4：一般 raw string、帶 `#` 與跨行 raw string 改內容必須命中新版產品行。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files()
+    files[core_rel] = CORE_BASE + f"pub fn pat() -> &'static str {{\n    let re = {old_lit};\n    re\n}}\n"
+    _k3_setup(tmp_path, files)
+    core = tmp_path / core_rel
+    core.write_text(CORE_BASE + f"pub fn pat() -> &'static str {{\n    let re = {new_lit};\n    re\n}}\n", encoding="utf-8")
+    _k3_commit(tmp_path)
+    lines = core.read_text(encoding="utf-8").split("\n")
+    ln_start = next(i for i, t in enumerate(lines, 1) if "let re =" in t)
+    ln_end = next(i for i in range(ln_start, len(lines) + 1) if lines[i - 1].rstrip().endswith(";"))
+    # 同時測試 DA 落在起始行與（跨行時）結尾行
+    for da_line in sorted({ln_start, ln_end}):
+        cov = {**_lcov_of(tmp_path, core_rel), ln_start: 1, da_line: 0}
+        if da_line != ln_start:
+            cov.pop(ln_start, None)
+        lcov = _k3_lcov(tmp_path, core_rel, cov)
+        code, out = _k3_judge(tmp_path / f"run-{da_line}", tmp_path, lcov, capsys)
+        assert code == 1, out
+        assert f"{core_rel}:{da_line}" in _violations(out), out
+
+
+def test_k3_one_deleted_block_cannot_exempt_two_added_copies(tmp_path, capsys):
+    """V053-6639887-5：一份刪除區塊不得替多份新增副本取得搬移豁免；不能唯一辨認時保留為改動。"""
+    files = _k3_files()
+    old_rel = f"crates/{C2}/src/old_part.rs"
+    files[f"crates/{C2}/src/lib.rs"] = "mod old_part;\n" + CORE_BASE
+    files[old_rel] = (
+        _fn("stay", _stmts("st", 10))
+        + "pub fn old_run() {\n    let a = one_step();\n    let b = next_step(a);\n}\n"
+    )
+    _k3_setup(tmp_path, files)
+    # 從 old_part.rs 刪除兩行（檔案保留，不觸發 git -M 改名），在 new_a.rs（有覆蓋）與 new_b.rs（未覆蓋）各加一份副本
+    _write(tmp_path, old_rel, _fn("stay", _stmts("st", 10)))
+    rel_a = f"crates/{C2}/src/new_a.rs"
+    rel_b = f"crates/{C2}/src/new_b.rs"
+    body = "pub fn dup_run() {\n    let a = one_step();\n    let b = next_step(a);\n}\n"
+    _write(tmp_path, rel_a, body)
+    _write(tmp_path, rel_b, body)
+    (tmp_path / f"crates/{C2}/src/lib.rs").write_text("mod old_part;\nmod new_a;\nmod new_b;\n" + CORE_BASE, encoding="utf-8")
+    _k3_commit(tmp_path)
+    lcov = _k3_lcov(
+        tmp_path,
+        f"crates/{C2}/src/lib.rs",
+        **{old_rel: _lcov_of(tmp_path, old_rel), rel_a: _lcov_of(tmp_path, rel_a), rel_b: _all_uncovered(tmp_path, rel_b)},
+    )
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
+    assert code == 1, out
+    assert _violations(out) == [f"{rel_b}:2", f"{rel_b}:3"], out
+    # 兩份都未覆蓋時，兩份都不得取得搬移豁免
+    lcov_both_uncov = _k3_lcov(
+        tmp_path,
+        f"crates/{C2}/src/lib.rs",
+        **{old_rel: _lcov_of(tmp_path, old_rel), rel_a: _all_uncovered(tmp_path, rel_a), rel_b: _all_uncovered(tmp_path, rel_b)},
+    )
+    code2, out2 = _k3_judge(tmp_path / "both_uncov", tmp_path, lcov_both_uncov, capsys)
+    assert code2 == 1, out2
+    assert _violations(out2) == [f"{rel_a}:2", f"{rel_a}:3", f"{rel_b}:2", f"{rel_b}:3"], out2
+
+
+def test_k3_short_unique_two_line_move_is_not_flagged(tmp_path, capsys):
+    """V053-6639887-6：短且唯一的兩行純搬移（如 `a();`、`b();`）應以一對一定位判為搬移，不受字元長度門檻誤擋。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files()
+    files[core_rel] = (
+        "pub fn first() {\n    a();\n    b();\n}\n"
+        "pub fn second() {\n    let s0 = 1;\n    let s1 = 2;\n}\n"
+    )
+    _k3_setup(tmp_path, files)
+    (tmp_path / core_rel).write_text(
+        "pub fn first() {\n}\n"
+        "pub fn second() {\n    let s0 = 1;\n    let s1 = 2;\n    a();\n    b();\n}\n",
+        encoding="utf-8",
+    )
+    _k3_commit(tmp_path)
+    lines = (tmp_path / core_rel).read_text(encoding="utf-8").split("\n")
+    da = {i: 0 for i, t in enumerate(lines, 1) if any(k in t for k in ("let ", "a();", "b();"))}
+    code, out = _k3_judge(tmp_path, tmp_path, _k3_lcov(tmp_path, core_rel, da), capsys)
+    assert _violations(out) == [], out
+    assert re.search(r"略過搬移 [2-9]\d* 行", out), out
+
+
+def test_k3_consumed_source_block_cannot_also_exempt_a_second_partial_copy(tmp_path, capsys):
+    """V053-6639887-5：來源區塊已被一對一認領後，不得再替第二份部分副本取得搬移豁免。"""
+    files = _k3_files()
+    old_rel = f"crates/{C2}/src/old_part.rs"
+    files[f"crates/{C2}/src/lib.rs"] = "mod old_part;\n" + CORE_BASE
+    files[old_rel] = (
+        _fn("stay", _stmts("st", 10))
+        + "pub fn run() {\n    let x = init();\n    let a = one_step(x);\n    let b = next_step(a);\n}\n"
+    )
+    _k3_setup(tmp_path, files)
+    _write(tmp_path, old_rel, _fn("stay", _stmts("st", 10)))
+    rel_a = f"crates/{C2}/src/new_a.rs"
+    rel_b = f"crates/{C2}/src/new_b.rs"
+    _write(tmp_path, rel_a, "pub fn moved_run() {\n    let x = init();\n    let a = one_step(x);\n    let b = next_step(a);\n}\n")
+    _write(tmp_path, rel_b, "pub fn dup() {\n    let a = one_step(x);\n    let b = next_step(a);\n}\n")
+    (tmp_path / f"crates/{C2}/src/lib.rs").write_text("mod old_part;\nmod new_a;\nmod new_b;\n" + CORE_BASE, encoding="utf-8")
+    _k3_commit(tmp_path)
+    lcov = _k3_lcov(
+        tmp_path,
+        f"crates/{C2}/src/lib.rs",
+        **{old_rel: _lcov_of(tmp_path, old_rel), rel_a: _all_uncovered(tmp_path, rel_a), rel_b: _all_uncovered(tmp_path, rel_b)},
+    )
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
+    assert code == 1, out
+    flagged = _violations(out)
+    assert f"{rel_b}:2" in flagged and f"{rel_b}:3" in flagged, out
+    assert f"{rel_a}:2" not in flagged and f"{rel_a}:3" not in flagged and f"{rel_a}:4" not in flagged, out
+
+
+
+
