@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -698,6 +697,64 @@ def _wipe_dir_contents(path: Path) -> None:
             child.unlink(missing_ok=True)
 
 
+def _remove_tree_strict(path: Path) -> list[str]:
+    """移除整個目錄樹；只容忍「本來就不存在」，其他刪除錯誤與刪後仍在都回報（不使用 ignore_errors）。"""
+    if not os.path.lexists(path):
+        return []
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return [f"無法移除 {path}：{type(exc).__name__}: {exc}"]
+    if os.path.lexists(path):
+        return [f"移除後 {path} 仍存在"]
+    return []
+
+
+def _list_tmux_sessions(env: dict[str, str]) -> tuple[list[str], str | None]:
+    """以 plugin 實際使用的環境（TMUX_TMPDIR）列出 tmux session；回傳（名稱, 無法確認的原因）。
+
+    沒有 tmux 執行檔、或該 socket 下沒有 server，皆代表沒有任何 session；其他失敗一律視為無法確認。
+    """
+    try:
+        cp = subprocess.run(
+            ["tmux", "ls", "-F", "#{session_name}"], env=env, capture_output=True, text=True, timeout=15, check=False
+        )
+    except FileNotFoundError:
+        return [], None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"tmux ls 無法執行：{type(exc).__name__}: {exc}"
+    if cp.returncode == 0:
+        return [ln.strip() for ln in (cp.stdout or "").splitlines() if ln.strip()], None
+    err = (cp.stderr or "").strip()
+    if "no server running" in err or "No such file or directory" in err or "error connecting to" in err:
+        return [], None
+    return [], f"tmux ls 失敗（rc={cp.returncode}）：{err or '(無訊息)'}"
+
+
+def _sweep_tmux_checked(env: dict[str, str], prefix: str) -> list[str]:
+    """清掉 plugin 的 tmux server 內 ``<prefix>-`` 開頭的 session，再列舉確認；回傳問題清單（空＝乾淨）。"""
+    names, why = _list_tmux_sessions(env)
+    if why:
+        return [why]
+    for name in names:
+        if name.startswith(f"{prefix}-"):
+            try:
+                subprocess.run(["tmux", "kill-session", "-t", name], env=env, capture_output=True,
+                               text=True, timeout=15, check=False)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    names, why = _list_tmux_sessions(env)
+    if why:
+        return [why]
+    left = [n for n in names if n.startswith(f"{prefix}-")]
+    return [f"殘留 tmux session 清不掉：{'、'.join(left)}"] if left else []
+
+
 def _leftovers(paths: list[Path]) -> list[str]:
     return [str(p) for p in paths if p.is_dir() and any(p.iterdir())]
 
@@ -706,6 +763,8 @@ def _bench_lock_held(lock_path: Path) -> bool:
     """bench 鎖是否仍被某行程持有（沒有鎖檔視為未持有）。"""
     if not lock_path.exists():
         return False
+    import fcntl  # noqa: PLC0415 - 只有 Linux 容器會走到；延遲匯入使 Windows 仍可載入本模組的純邏輯
+
     try:
         fd = os.open(lock_path, os.O_RDWR)
     except OSError:
@@ -762,17 +821,13 @@ def _reset_stack(
     """把假板與 daemon 整組換新到與基準相同的起點（F2）；回傳問題清單，空清單表示已恢復並核對指紋相同。
 
     做法：停 daemon 與假板、掃除 tmux、清空 daemon 狀態／WAL／執行目錄與兩板的家目錄與雜訊控制檔，
-    再以同一份設定檔重新啟動；任何一步做不到、殘留未清、bench 鎖仍被持有、或重啟後指紋與基準不同都回傳問題。
+    再以同一份設定檔重新啟動；tmux 以 plugin 同一個 TMUX_TMPDIR 列舉、清理後再確認；
+    任何一步做不到、殘留未清、bench 鎖仍被持有、或重啟後指紋與基準不同都回傳問題。
     """
     problems: list[str] = []
     try:
         stack.stop(env, sock_path)
-        try:
-            from serialwrap_reliability import core as rel_core  # noqa: PLC0415
-
-            rel_core.sweep_tmux("swtp-rel")
-        except Exception as exc:  # noqa: BLE001
-            problems.append(f"清掃殘留 tmux 失敗：{type(exc).__name__}: {exc}")
+        problems.extend(_sweep_tmux_checked(env, "swtp-rel"))
         state_dirs = [
             Path(env["SERIALWRAP_STATE_DIR"]),
             Path(env["SERIALWRAP_RUN_DIR"]),
@@ -783,7 +838,7 @@ def _reset_stack(
         for d in state_dirs:
             _wipe_dir_contents(d)
         for name in ("dut-home-0", "dut-home-1"):
-            shutil.rmtree(work / name, ignore_errors=True)
+            problems.extend(_remove_tree_strict(work / name))
         for name in ("board0-ready.json", "board1-ready.json", "board0-noise.ctrl", "board1-noise.ctrl"):
             (work / name).unlink(missing_ok=True)
         for link in (BOARD0_BY_ID_NAME, BOARD1_BY_ID_NAME):
@@ -903,6 +958,15 @@ def _run_standalone_cases(
         return {"observations": [], "errors": errors, "rows": None, "meta": None}
     requires_by_id = {str(i["id"]): list(i.get("requires") or []) for i in catalog}
     rows = tp_rep.standalone_frontend_rows(doc, requires_by_id=requires_by_id)
+    # 結束碼必須與逐列結果相符（0＝無 FAIL、1＝有 FAIL）；JSON 已寫出但行程非零／被訊號終止仍不得放行。
+    rc = int(cp.returncode)
+    has_fail = any(r["status"] == "FAIL" for r in rows)
+    if rc < 0:
+        errors.append(f"standalone realhw 被訊號 {-rc} 終止（結束碼 {rc}），報告可能不完整")
+    elif rc not in (0, 1):
+        errors.append(f"standalone realhw 結束碼 {rc} 不是 0／1（逐列 FAIL={has_fail}），不得視為通過")
+    elif (rc == 1) != has_fail:
+        errors.append(f"standalone realhw 結束碼 {rc} 與逐列結果不符（逐列{'有' if has_fail else '無'} FAIL）")
     durations = {str(r.get("id")): float(r.get("duration_s") or 0.0) for r in doc.get("results") or []}
     return {
         "observations": _standalone_observations(rows, durations),

@@ -560,3 +560,207 @@ def test_f1_validate_args_cli_rejects_both_outside_realhw():
         cwd=REPO, env=env, capture_output=True, text=True, timeout=60,
     )
     assert bad.returncode == 2 and "realhw" in bad.stderr, bad.stderr
+
+
+# ---------------------------------------------------------------- 審查 V053-d0b1a75：起點與結束碼的假通過
+
+
+_STD_DOC = {
+    "meta": {"version": "0.5.2"},
+    "results": [{"id": "p0-doctor", "verdict": "PASS", "category": "", "reason_code": "", "reason": "", "duration_s": 1.0}],
+}
+_STD_CATALOG = [{"id": "p0-doctor", "plugin": "serialwrap_reliability", "group": "p0", "requires": []}]
+
+
+def _run_std(monkeypatch, tmp_path: Path, *, rc: int, doc: dict[str, Any]) -> dict[str, Any]:
+    runner = _runner()
+
+    def fake_run(argv, **kw):
+        report_dir = Path(argv[argv.index("--report-dir") + 1])
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "report.json").write_text(json.dumps(doc), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, rc, "", "")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    return runner._run_standalone_cases(
+        case_ids=["p0-doctor"], env={}, work=tmp_path, raw_out=tmp_path / "raw",
+        cfg_json=tmp_path / "c.json", duration="1s", catalog=_STD_CATALOG,
+    )
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("rc", [1, 2, -9, 137])
+def test_standalone_nonzero_exit_with_all_pass_json_is_runner_error(monkeypatch, tmp_path: Path, rc: int):
+    """V053-d0b1a75-1：JSON 已寫出全 PASS，但子行程非零／被訊號終止 → 不得放行。"""
+    phase = _run_std(monkeypatch, tmp_path, rc=rc, doc=_STD_DOC)
+    assert phase["errors"], f"rc={rc} 卻無任何 runner error"
+    assert any(str(rc) in e for e in phase["errors"]), phase["errors"]
+    assert phase["rows"] is not None, "JSON 保留作診斷"
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_standalone_exit_code_must_match_rows(monkeypatch, tmp_path: Path):
+    assert _run_std(monkeypatch, tmp_path, rc=0, doc=_STD_DOC)["errors"] == []
+    failing = {"meta": {}, "results": [dict(_STD_DOC["results"][0], verdict="FAIL", category="test", reason_code="x")]}
+    assert _run_std(monkeypatch, tmp_path, rc=1, doc=failing)["errors"] == [], "rc 1 且有 FAIL 列＝可解釋"
+    assert _run_std(monkeypatch, tmp_path, rc=0, doc=failing)["errors"], "有 FAIL 列卻 rc 0 要報錯"
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_standalone_nonzero_exit_makes_orchestrated_both_fail():
+    def std(ids):
+        return _phase(ids, errors=["standalone realhw 結束碼 1 與逐列結果不符"])
+
+    (obs, errs, doc), _ = _orch("both", standalone=std)
+    assert errs and any("standalone" in e for e in errs)
+
+
+_FAKE_TMUX = """#!/bin/bash
+d="${TMUX_TMPDIR:-/nonexistent-default-socket}"
+f="$d/sessions"
+case "$1" in
+  ls)
+    if [ -f "$f" ]; then cat "$f"; else echo "no server running on $d/default" >&2; exit 1; fi ;;
+  kill-session)
+    [ -n "$FAKE_TMUX_NOKILL" ] && exit 0
+    grep -vx -- "$3" "$f" > "$f.n"; mv "$f.n" "$f" ;;
+  *) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"""
+
+
+def _reset_fixture(monkeypatch, tmp_path: Path):
+    runner = _runner()
+    work = tmp_path / "work"
+    env = {"PATH": f"{tmp_path / 'fakebin'}:{os.environ['PATH']}", "TMUX_TMPDIR": str(work / "tmux")}
+    for key, name in (("SERIALWRAP_STATE_DIR", "state"), ("SERIALWRAP_RUN_DIR", "run"),
+                      ("SERIALWRAP_EVENTS_DIR", "events"), ("SERIALWRAP_EVENTS_RUNTIME_DIR", "events-rt"),
+                      ("SERIALWRAP_BY_PATH_DIR", "bypath"), ("SERIALWRAP_WAL_DIR", "wal")):
+        env[key] = str(work / name)
+        (work / name).mkdir(parents=True)
+    (work / "tmux").mkdir()
+    (tmp_path / "fakebin").mkdir()
+    tmux = tmp_path / "fakebin" / "tmux"
+    tmux.write_text(_FAKE_TMUX, encoding="utf-8")
+    tmux.chmod(0o755)
+    started: list[str] = []
+    monkeypatch.setattr(runner, "BY_ID_DIR", tmp_path / "byid")
+    (tmp_path / "byid").mkdir()
+    monkeypatch.setattr(runner, "_cli_json", lambda *a, **k: {})
+    monkeypatch.setattr(runner, "_bench_lock_held", lambda p: False)
+    monkeypatch.setattr(runner, "_start_fake_boards", lambda *a, **k: (started.append("boards") or [], []))
+    monkeypatch.setattr(runner, "_start_daemon_and_wait", lambda *a, **k: started.append("daemon"))
+    monkeypatch.setattr(runner, "_start_fingerprint", lambda *a, **k: {})
+    monkeypatch.setattr(runner, "_fingerprint_problems", lambda *a, **k: [])
+
+    def reset():
+        return runner._reset_stack(runner._Stack(), env=env, sock_path=work / "s.sock", work=work,
+                                   brcm_pass="x", cpr_query="", baseline={})
+
+    return work, env, started, reset
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_reset_sweeps_the_tmux_server_the_plugin_used(monkeypatch, tmp_path: Path):
+    """V053-d0b1a75-2：預設 socket 為空、plugin 的 TMUX_TMPDIR 有殘留 session → 必須清掉才算恢復。"""
+    work, env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    sessions = work / "tmux" / "sessions"
+    sessions.write_text("swtp-rel-abc\nunrelated\n", encoding="utf-8")
+    assert reset() == []
+    assert sessions.read_text(encoding="utf-8").split() == ["unrelated"]
+    assert started == ["boards", "daemon"]
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_reset_fails_when_residual_tmux_session_cannot_be_killed(monkeypatch, tmp_path: Path):
+    work, env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    (work / "tmux" / "sessions").write_text("swtp-rel-abc\n", encoding="utf-8")
+    env["FAKE_TMUX_NOKILL"] = "1"
+    problems = reset()
+    assert problems and any("swtp-rel-abc" in p for p in problems), problems
+    assert started == [], "仍有本輪 session 不得重啟假板／daemon（更不得跑 standalone）"
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_reset_fails_when_tmux_listing_is_unreadable(monkeypatch, tmp_path: Path):
+    work, env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    (tmp_path / "fakebin" / "tmux").write_text("#!/bin/bash\necho 'boom: permission denied' >&2\nexit 1\n", encoding="utf-8")
+    problems = reset()
+    assert problems and started == [], problems
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_reset_succeeds_when_no_tmux_server_is_running(monkeypatch, tmp_path: Path):
+    _work, _env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    assert reset() == [] and started == ["boards", "daemon"]
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_reset_fails_when_board_home_cannot_be_removed(monkeypatch, tmp_path: Path):
+    """V053-d0b1a75-3：假板家目錄刪不乾淨不得被 ignore_errors 吞掉。"""
+    runner = _runner()
+    work, env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    (work / "dut-home-0").mkdir()
+    (work / "dut-home-0" / "leftover").write_text("x", encoding="utf-8")
+    real = runner.shutil.rmtree
+
+    def fake_rmtree(path, *a, **k):
+        if Path(path).name.startswith("dut-home-"):
+            if k.get("ignore_errors"):
+                return  # 模擬刪除失敗被 ignore_errors 吞掉：目錄仍在
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(runner.shutil, "rmtree", fake_rmtree)
+    problems = reset()
+    assert problems and any("dut-home-0" in p for p in problems), problems
+    assert started == []
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受目錄權限限制，無法製造刪不掉的殘檔")
+def test_reset_fails_for_real_read_only_leftover_in_board_home(monkeypatch, tmp_path: Path):
+    work, env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    sub = work / "dut-home-1" / "ro"
+    sub.mkdir(parents=True)
+    (sub / "f").write_text("x", encoding="utf-8")
+    sub.chmod(0o555)
+    try:
+        problems = reset()
+    finally:
+        sub.chmod(0o755)
+    assert problems and any("dut-home-1" in p for p in problems), problems
+    assert started == []
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_reset_removes_board_home_when_it_does_not_exist_is_fine(monkeypatch, tmp_path: Path):
+    work, _env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    (work / "dut-home-1").mkdir()
+    assert reset() == [] and not (work / "dut-home-0").exists() and not (work / "dut-home-1").exists()
+
+
+@pytest.mark.core_portable
+@pytest.mark.process_rpc
+def test_runner_imports_without_fcntl(tmp_path: Path):
+    """V053-d0b1a75-4：Windows 沒有 fcntl，匯入執行器與用到的純邏輯不得失敗。"""
+    code = (
+        "import sys; sys.modules['fcntl'] = None\n"
+        f"sys.path.insert(0, {str(REPO)!r})\n"
+        "from scripts.docker import run_testpilot_container as r\n"
+        "a = r._build_parser().parse_args(['--suite','realhw','--shard','realhw','--run-id','x','--frontend','both'])\n"
+        "assert a.frontend == 'both'\n"
+        "print('ok')\n"
+    )
+    cp = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert cp.returncode == 0 and "ok" in cp.stdout, cp.stderr

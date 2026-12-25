@@ -68,7 +68,7 @@ scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --dry-run
   # 同一個容器、同一組假板與設定下，plugin 與 `python3 -m realhw` 各跑一次 P0＋P1 非破壞性案例並逐案比對
   scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite realhw --frontend both --out <報告目錄>
   ```
-  - **執行方式**：`both` 先以 `testpilot run serialwrap_reliability` 跑 P0＋P1 非破壞性案例，接著整組換新（停 daemon 與假板、清空 daemon 狀態／WAL／執行目錄與兩板家目錄、掃除殘留 tmux、確認 bench 鎖已放開，再以同一份設定檔重啟）並核對 session 與設定檔指紋與基準相同，才以 `python3 -m realhw --tier p0,p1 --config <同一份 testbed 導出的 JSON>` 跑同一批案例；其餘（破壞性等）案例在第二次換新後仍由 plugin 執行，每案在總報表恰一列。做不到相同起點就不比對、整體 `FAIL`。`standalone` 則只讓這批案例走 `python3 -m realhw`。
+  - **執行方式**：`both` 先以 `testpilot run serialwrap_reliability` 跑 P0＋P1 非破壞性案例，接著整組換新（停 daemon 與假板、清空 daemon 狀態／WAL／執行目錄與兩板家目錄（刪不乾淨即視為未恢復）、以 plugin 同一個 `TMUX_TMPDIR` 掃除殘留 tmux 並再列舉確認、確認 bench 鎖已放開，再以同一份設定檔重啟）並核對 session 與設定檔指紋與基準相同，才以 `python3 -m realhw --tier p0,p1 --config <同一份 testbed 導出的 JSON>` 跑同一批案例；其餘（破壞性等）案例在第二次換新後仍由 plugin 執行，每案在總報表恰一列。做不到相同起點就不比對、整體 `FAIL`；`python3 -m realhw` 的結束碼須與逐列結果相符（0＝無 `FAIL`、1＝有 `FAIL`），非零而逐列無 `FAIL`、或被訊號終止，一律整體 `FAIL`（報告 JSON 保留作診斷）。`standalone` 則只讓這批案例走 `python3 -m realhw`。
   - **比對規則**：逐案比對 `verdict`、`category`、`reason_code`；不一致、少一案、多一案、重複列、兩邊受測 daemon 版本或身分不同，都使整體 `FAIL`，報告「雙前端一致性」段列出兩邊的值。兩邊都是環境不支援視為一致並列出數量；容器本來就不執行的環境不支援案例兩邊套用同一條規則。相依與略過規則兩邊相同，差異一律照實列出，不改案例、不放寬判定。
   - **結果位置**：`testpilot-report.json` 的 `frontend`（含逐案兩邊的值與起點核對）與 `testpilot-report.md`；兩邊原始報告在 `<報告目錄>/raw-realhw/realhw-frontend-plugin/` 與 `realhw-frontend-standalone/`。`both` 約多一倍 P0＋P1 的執行時間，單片仍須在 20 分鐘上限內。
 - **容器環境先天不支援的 18 支案例**：
