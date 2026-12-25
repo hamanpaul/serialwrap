@@ -956,3 +956,100 @@ fn rollback_refuses_each_kind_of_damaged_previous_backup_without_touching_anythi
         assert!(t.journal_json().is_none(), "{name}");
     }
 }
+
+// ---- 首次安裝在 WSL 沒有 systemd 時的指引；備份寫入失敗 -------------------------------------------
+
+fn fresh_wsl_without_systemd() -> TestEnv {
+    TestEnv::posix()
+        .with_install_root()
+        .with_bundle(CURRENT_VERSION)
+        .with_var("USER", "alice")
+        .with_supervisor_state("on-demand", false, false)
+        .with_process()
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_wsl(true)
+        .with_systemd(false)
+}
+
+#[test]
+fn first_install_on_wsl_without_systemd_lists_the_wsl_conf_command_it_did_not_run() {
+    let t = fresh_wsl_without_systemd();
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--user"]);
+    assert_eq!(rc, 0, "{out}");
+    let j = json(&out);
+    let staged = t.home().join(".local/share/serialwrap/wsl.conf").to_string_lossy().into_owned();
+    assert_eq!(
+        j["wsl_pending"],
+        PyValue::List(vec![PyValue::List(
+            ["sudo", "install", "-m", "0644", staged.as_str(), "/etc/wsl.conf"].iter().map(|p| PyValue::Str((*p).into())).collect()
+        )]),
+        "沒有 --with-sudo 時只列出待執行命令"
+    );
+    assert_eq!((j["wsl_systemd_enabled"].clone(), j["needs_restart"].clone()), (PyValue::Bool(false), PyValue::Bool(false)));
+    assert!(j.get_key("hint").is_none());
+    assert!(!t.calls().iter().any(|c| c.get(1).map(String::as_str) == Some("install")), "不得自行執行 sudo：{:?}", t.calls());
+}
+
+#[test]
+fn first_install_on_wsl_with_sudo_writes_wsl_conf_and_asks_for_a_restart() {
+    let t = fresh_wsl_without_systemd();
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--user", "--with-sudo"]);
+    assert_eq!(rc, 0, "{out}");
+    let j = json(&out);
+    assert_eq!((j["wsl_systemd_enabled"].clone(), j["needs_restart"].clone()), (PyValue::Bool(true), PyValue::Bool(true)));
+    assert!(s(&j, "hint").contains("wsl --shutdown"), "{j:?}");
+    assert!(j.get_key("wsl_pending").is_none());
+    assert!(
+        t.calls().iter().any(|c| c.first().map(String::as_str) == Some("sudo") && c.last().map(String::as_str) == Some("/etc/wsl.conf")),
+        "{:?}",
+        t.calls()
+    );
+}
+
+#[test]
+fn update_backup_write_failure_reports_the_journal_phase_and_releases_the_hold() {
+    let t = upd().with_fs_fault_replace_source_contains(".partial");
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "message")),
+        ("INTERNAL_ERROR", "update_journal", "journal_write_failed", "fake replace fault")
+    );
+    assert!(s(&j, "path").contains("backups"), "{j:?}");
+    assert_eq!(acts(&t), ["hold_autostart", "release_autostart:true"], "備份失敗：撤銷 hold，不得切換");
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+// ---- 回退時新版 daemon 停不下來 ------------------------------------------------------------------
+
+#[test]
+fn failed_update_marks_revert_pending_when_the_new_daemon_cannot_be_stopped() {
+    // 新版驗證失敗；回退時新版 daemon 收下交接卻不結束，且 hard stop 也失敗：不得宣稱已回退。
+    let probe = upd_full();
+    let rpc = std::sync::Arc::clone(probe.rpc());
+    let endpoint = probe.isolated_endpoint(TestEnv::win_endpoint());
+    let ok = |action: &str| ServiceResult {
+        ok: true, mode: "windows-task".into(), action: action.into(), rc: Some(0), stdout: None, stderr: None, error_code: None, hint: None, phase: None,
+    };
+    // 依序消耗：hold、釋放 hold、start（更新流程）；回退再 hold，最後 hard_stop 失敗。
+    for action in ["hold_autostart", "release_autostart", "start", "hold_autostart"] {
+        probe.service().respond(ok(action));
+    }
+    probe.service().respond(ServiceResult {
+        ok: false, mode: "windows-task".into(), action: "hard_stop".into(), rc: Some(1), stdout: None, stderr: None,
+        error_code: Some("INTERNAL_ERROR"), hint: Some("cannot end task".into()), phase: None,
+    });
+    let t = probe
+        .with_rpc_after_relaunch_seq("health.status", &[health_unhealthy().as_str(), health("0.4.0").as_str()])
+        .with_hook_at("start_and_verify:daemon_ready", move || rpc.clear_stop_after_send(&endpoint, "daemon.handoff_stop"));
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(s(&j, "reason"), "wal_unhealthy");
+    assert_eq!(j["update"]["reverted"], false, "{j:?}");
+    assert_eq!(j["update"]["revert_pending"], true, "{j:?}");
+    let revert = &j["update"]["revert_error"];
+    assert_eq!(s(revert, "message"), "cannot end task", "{j:?}");
+    assert!(acts(&t).iter().any(|a| a == "hard_stop"), "{:?}", acts(&t));
+    assert_eq!(current_version(&t), CURRENT_VERSION, "新版停不下來：current 不得回退");
+    assert!(t.journal_json().is_some(), "必須保留 journal");
+}

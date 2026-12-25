@@ -254,3 +254,26 @@ fn hold_record_kinds_are_rebuilt_and_non_boolean_prior_enabled_means_unknown() {
         assert!(acts(&t).iter().any(|a| a == expected_release), "{kind}：應執行 {expected_release}：{:?}", acts(&t));
     }
 }
+
+#[test]
+fn switch_refuses_when_the_restart_policy_of_the_unit_cannot_be_read() {
+    let base = TestEnv::posix().with_systemd(true).with_var("USER", "alice").with_supervisor_state("systemd-user", true, true);
+    let ep = base.default_socket();
+    let t = base.with_idle_daemon(&ep, 4242).with_command(
+        &["systemctl", "--user", "show", "serialwrap", "-p", "Restart", "--value"],
+        1,
+        "",
+        "Unit serialwrap.service could not be found.\n",
+    );
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "previous_mode")),
+        ("INTERNAL_ERROR", "supervision_set_safety_check", "autostart_hold_plan_failed", "systemd-user")
+    );
+    assert_eq!(s(&j, "message"), "讀取監管 Restart 設定失敗（exit 1）：Unit serialwrap.service could not be found.");
+    assert!(!hold_file(&t).exists());
+    assert!(t.rpc().requests().iter().all(|r| r.1 != "daemon.handoff_stop"), "計畫寫不出來就不得要求交接");
+    assert!(acts(&t).is_empty(), "不得動監管項");
+}

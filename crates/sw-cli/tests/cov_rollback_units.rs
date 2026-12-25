@@ -591,3 +591,18 @@ fn run_rollback_without_a_previous_version_reports_unavailable_through_the_locke
     assert_eq!(report.message.as_deref(), Some("沒有可回滾的 Previous 版本（未記錄 previous）"));
     assert_eq!(current_version_of(&t), "0.4.0");
 }
+
+#[test]
+fn run_install_reports_install_lock_contention_as_failed_lock_step() {
+    let t = TestEnv::windows().with_install_root().with_bundle(CURRENT_VERSION).with_install_lock_holder();
+    let bundle = t.bundle_dir();
+    let ns = sw_cli::argparse::Namespace::default();
+    let report = t.with_cli_ctx(|ctx| sw_cli::rollback::run_install(ctx, &bundle, &ns));
+    assert!(!report.ok);
+    assert_eq!(report.op, "install");
+    assert_eq!(report.error_code, Some("TIMEOUT"), "{report:?}");
+    assert!(report.message.as_deref().unwrap_or("").contains("正在進行"), "{report:?}");
+    let step = report.steps.last().expect("必須記錄 lock 步驟");
+    assert_eq!((step.step.as_str(), step.ok), ("lock", false));
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "沒拿到鎖就不得安裝");
+}

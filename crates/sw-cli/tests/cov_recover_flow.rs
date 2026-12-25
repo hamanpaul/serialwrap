@@ -263,3 +263,62 @@ fn recover_reports_failed_hard_stop_as_unverified_hold() {
     assert!(report.journal_kept);
     assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
 }
+
+// ---- 尚未切換的復原：撤銷 hold／驗證還原結果失敗 --------------------------------------------------
+
+#[test]
+fn recover_pre_switch_keeps_journal_when_the_autostart_hold_cannot_be_released() {
+    let t = crashed_at(PRE_SWITCH);
+    t.service().respond(ServiceResult {
+        ok: false, mode: "windows-task".into(), action: "release_autostart".into(), rc: Some(1), stdout: None, stderr: None,
+        error_code: Some("INTERNAL_ERROR"), hint: Some("cannot release".into()), phase: None,
+    });
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!((report.error_code, report.reason.as_deref()), (Some("INTERNAL_ERROR"), Some("autostart_release_failed")));
+    assert_eq!(report.message.as_deref(), Some("cannot release"));
+    assert_eq!(acts(&t)[before.len()..], ["release_autostart:true"]);
+    assert!(report.journal_kept);
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+}
+
+#[test]
+fn recover_pre_switch_reports_verification_failure_when_the_original_daemon_is_unhealthy() {
+    let t = crashed_at(PRE_SWITCH);
+    t.rpc().respond(TestEnv::win_endpoint(), "health.status", r#"{"ok":false,"error_code":"INTERNAL_ERROR"}"#);
+    let report = t.recover().unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!((report.error_code, report.reason.as_deref()), (Some("INTERNAL_ERROR"), Some("restore_verify_failed")));
+    assert!(report.journal_kept);
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+}
+
+#[test]
+fn recover_refuses_when_the_transaction_config_cannot_be_read() {
+    let t = crashed_at(PRE_SWITCH).with_fs_fault_read_suffix("config.yaml");
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("config_ownership_unknown"));
+    assert!(report.message.as_deref().unwrap_or("").starts_with("無法確認交易 config："), "{report:?}");
+    assert_eq!(acts(&t), before, "讀不到 config 就不得動任何東西");
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+}
+
+#[test]
+fn recover_reports_config_that_changed_after_the_registration_was_restored() {
+    // 還原監管註冊之後、驗證之前 config 被改：還原結果與原始 SHA-256 不一致。
+    let mut t = crashed_at(POST_SWITCH).with_config_changed_at(
+        "restore_supervisor_and_daemon:after_registration",
+        b"supervision_mode: on-demand\n# changed during restore\n",
+    );
+    t.clear_crash();
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    let j = json(&out);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(j["recovered_journal"]["ok"], false);
+    assert_eq!(j["recovered_journal"]["reason"], "restore_verify_failed");
+    assert_eq!(s(dict(&j, "recovered_journal"), "message"), "還原後的 config.yaml 與原始 SHA-256 不一致");
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"), "必須保留 journal");
+}
