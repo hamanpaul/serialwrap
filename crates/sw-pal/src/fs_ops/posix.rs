@@ -92,6 +92,10 @@ impl FsRead for NativeFsOps {
 }
 
 impl FsOps for NativeFsOps {
+    fn spool_fs(&self) -> Option<std::sync::Arc<dyn crate::spool_fs::SpoolFs>> {
+        Some(crate::spool_fs::native())
+    }
+
     fn atomic_write(&self, p: &Path, data: &[u8], mode: Option<u32>) -> PalResult<()> {
         let parent = parent_dir(p);
         let (mut file, temp_path) = create_temp_file(p)?;

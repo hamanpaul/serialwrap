@@ -319,6 +319,11 @@ pub trait FsOps: FsRead {
     fn remove_file_if_exists(&self, p: &Path) -> PalResult<bool> {
         todo!("P7 Task 6")
     }
+    /// 0.5.3 D2：background capture 與大量命令輸出的落地檔後端；`None`＝不落地（全部留在記憶體，同修正前）。
+    /// 原生實作回本平台的 [`crate::spool_fs::native`]；測試替身預設不落地。
+    fn spool_fs(&self) -> Option<std::sync::Arc<dyn crate::spool_fs::SpoolFs>> {
+        None
+    }
 }
 
 #[cfg(all(test, unix))]
