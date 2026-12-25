@@ -18,7 +18,9 @@ use crate::endpoint_resolve::{
 use crate::output::{
     error_resp, format_err_line, print_json, warn_version_mismatch_with_fingerprint,
 };
-use sw_proto::constants::{DEFAULT_RPC_TIMEOUT_S, LONG_RPC_METHODS, LONG_RPC_TIMEOUT_FLOOR_S};
+use sw_proto::constants::{
+    DEFAULT_RPC_TIMEOUT_S, FILE_PULL_CLI_TIMEOUT_S, LONG_RPC_METHODS, LONG_RPC_TIMEOUT_FLOOR_S,
+};
 use sw_proto::error_codes::ErrorCode;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use sw_proto::pyre::{completion_regex_check, CompletionCheck};
@@ -230,11 +232,16 @@ pub fn request_for(ns: &Namespace) -> Option<(&'static str, PyValue)> {
 }
 
 /// Q-30：`--timeout`（全域）有給就用；否則長操作 floor 45.0、其餘 5.0。
+///
+/// issue 441（BC-46 P6，Rust-only）：`file.pull` 沒有指定時改等 [`FILE_PULL_CLI_TIMEOUT_S`]（daemon 回覆上限＋餘裕），
+/// 等到 daemon 回覆；`file.push` 與其他方法不變。
 pub fn effective_timeout_s(ns: &Namespace, method: &str) -> f64 {
     match ns.get("timeout_s") {
         ArgValue::Float(value) => *value,
         _ => {
-            if LONG_RPC_METHODS.contains(&method) {
+            if method == "file.pull" {
+                FILE_PULL_CLI_TIMEOUT_S
+            } else if LONG_RPC_METHODS.contains(&method) {
                 LONG_RPC_TIMEOUT_FLOOR_S
             } else {
                 DEFAULT_RPC_TIMEOUT_S

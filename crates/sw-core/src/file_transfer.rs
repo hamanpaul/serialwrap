@@ -470,16 +470,21 @@ pub fn push_file(
 
 /// 分段收集 pull 的輸出（OD-80）：不依賴 RX 視窗，逐輪把已到達的完整行搬進本地緩衝。
 ///
-/// 回 `Ok(None)` 表示在 `timeout` 內沒等到 prompt。
+/// 回 `Ok(None)` 表示距上次有效進展已滿 `timeout` 仍沒等到 prompt（issue 441，BC-46：時限是「多久沒有進展」，
+/// 不是總時間；有效進展見 [`PullProgress`]）。`timeout` 為 0 時照舊只檢查一次（EVT-D-F1）。
+///
+/// 計時以輪詢的等待片段累計：沒命中 prompt 的等待一律等滿整個片段才返回（`TransferPort::wait_for_regex_from`
+/// 只在命中或到期時返回），所以累計值不會比實際經過的時間長。進展在片段結束時才看到，閒置時間的誤差至多一個片段。
 /// 取捨：若引擎輪詢慢於視窗被填滿的速度，被修剪的資料會漏掉；這會讓後續 md5 比對失敗
 /// （`CHECKSUM_MISMATCH`），不會靜默成功。
 fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>> {
     let mut acc = String::new();
     let mut offset = pre;
-    let mut remaining = sess.timeout;
+    let mut idle_left = sess.timeout;
+    let mut progress = PullProgress::default();
     let re = sess.re()?;
     loop {
-        let slice = remaining.min(PULL_POLL_SLICE);
+        let slice = idle_left.min(PULL_POLL_SLICE);
         let hit = sess.port.wait_for_regex_from(re, offset, slice);
         let hit = hit.map_err(|e| sess.tag.with(e, None))?;
         let text = sess.port.rx_text_from(offset);
@@ -493,13 +498,71 @@ fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>>
             None if text.chars().count() > PULL_FORCE_DRAIN_CHARS => text.len(),
             None => 0,
         };
-        acc.push_str(&text[..keep]);
-        offset += text[..keep].chars().count() as u64;
-        remaining = remaining.saturating_sub(slice);
-        if remaining.is_zero() {
+        let moved = &text[..keep];
+        if progress.feed(moved) {
+            idle_left = sess.timeout;
+        } else {
+            idle_left = idle_left.saturating_sub(slice);
+        }
+        acc.push_str(moved);
+        offset += moved.chars().count() as u64;
+        if idle_left.is_zero() {
             return Ok(None);
         }
     }
+}
+
+/// issue 441（BC-46 P2）：pull 接收階段的「有效進展」判定，只看每輪新搬進本地緩衝的文字，不另外配置記憶體。
+///
+/// 有效進展＝含開始或結束標記的行，或位於兩標記之間、形如 base64 內容的行。其他輸出（kernel log、prompt 重畫、
+/// 別的程式輸出）不算：開始標記之前與結束標記之後的任何行，以及本體中含 base64 字母表以外字元的行。命令回顯以
+/// 引號拆開標記（`'===SW_XFER_'BEGIN'==='`），不含完整標記，不會被當成開始。
+///
+/// 本體中剛好形如 base64 的 log 行會被當成進展而延長等待；它同時會混進內容，之後的解碼或 md5 比對失敗，不會
+/// 靜默成功。本判定只決定「何時放棄等待」，成功與否仍由標記之間的完整內容與 md5 決定（P3）。
+#[derive(Default)]
+struct PullProgress {
+    /// 已看到開始標記、尚未看到結束標記。
+    in_body: bool,
+}
+
+impl PullProgress {
+    /// `moved` 由完整行組成；最後一段沒有換行時是強制搬走的超長片段。回傳其中是否有有效進展。
+    fn feed(&mut self, moved: &str) -> bool {
+        let mut progressed = false;
+        for piece in moved.split_inclusive('\n') {
+            let begin = piece.rfind(t::SENTINEL_BEGIN);
+            let end = piece.rfind(t::SENTINEL_END);
+            if begin.is_some() || end.is_some() {
+                // 同一行兩者都有時以較後出現者為準（與 `extract_between_sentinels` 取最後一組標記一致）。
+                self.in_body = match (begin, end) {
+                    (Some(b), Some(e)) => b > e,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                progressed = true;
+            } else if self.in_body && looks_like_base64(piece) {
+                progressed = true;
+            }
+        }
+        progressed
+    }
+}
+
+/// 一段輸出是否形如 encoder 的 base64 內容：去掉前後空白後非空，只含 base64 字母表，`=` 只在結尾且至多 2 個。
+/// 完整的行（`base64`／`openssl enc -base64` 逐行輸出完整的 4 字元組）另須長度為 4 的倍數；強制搬走的無換行片段
+/// 可能在任意位置切開，不檢查長度。
+fn looks_like_base64(piece: &str) -> bool {
+    let complete = piece.ends_with('\n');
+    let body = piece.trim_matches(sw_proto::pycompat::py_is_space);
+    let data = body.trim_end_matches('=');
+    let pad = body.len() - data.len();
+    !body.is_empty()
+        && pad <= 2
+        && data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        && (!complete || body.len() % 4 == 0)
 }
 
 /// `pull_file`：target → host。

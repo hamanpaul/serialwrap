@@ -831,8 +831,9 @@ fn bc46_p4_probe_and_md5_keep_total_timeout() {
 /// 立即返回，不再等待、不再送任何命令。
 #[test]
 fn bc46_p5_cancel_after_old_total_limit_aborts_at_that_wait() {
-    let data = data_n(256 * 1024);
-    // 第 1 次等待是 probe；之後每次 250 ms。第 141 次＝送出 pull 後 34.75 s（已超過 N）。
+    // 1 MiB＠115200 約需 122 s 才傳完；第 1 次等待是 probe，之後每次 250 ms。第 141 次＝送出 pull 後 34.75 s：
+    // 已超過 N（舊的總時限在此之前就回 TRANSFER_TIMEOUT），且遠早於傳完。
+    let data = data_n(1024 * 1024);
     for reason in [RejectReason::Cancelled, RejectReason::Draining] {
         let mut caps = uart_caps();
         caps.reject_wait_on_n = Some((141, rej(reason, 0)));

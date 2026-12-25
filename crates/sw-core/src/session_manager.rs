@@ -73,7 +73,9 @@ use crate::wal::{WalAppendReq, WalHealthFanout, WalWriter};
 
 /// P8 Task 6：`file.push`／`file.pull` 的回覆等待上限（arch §6.3 的 600 s）。shutdown 時 drain Phase 1 取消傳輸等待，
 /// 引擎盡快返回，不以此上限阻塞停止序。
-const FILE_TRANSFER_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
+/// 秒數與 CLI 的 `file pull` 預設等待（BC-46）共用 `sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S`。
+const FILE_TRANSFER_REPLY_TIMEOUT: Duration =
+    Duration::from_secs(sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S);
 
 #[cfg(not(feature = "test-fakes"))]
 static MISSING_DISPATCH_HUMAN_GUARD_WARNED: AtomicBool = AtomicBool::new(false);

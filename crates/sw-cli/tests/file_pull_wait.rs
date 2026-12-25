@@ -11,7 +11,7 @@ mod support;
 use support::TestEnv;
 
 /// daemon 端 file.* 的回覆等待上限（秒）。
-const DAEMON_REPLY_CAP_S: f64 = 600.0;
+const DAEMON_REPLY_CAP_S: f64 = sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S as f64;
 
 fn pull_argv<'a>(extra: &[&'a str]) -> Vec<&'a str> {
     let mut argv = extra.to_vec();
