@@ -11,8 +11,8 @@
 | K3 豁免 | `scripts/rust/coverage_v053/data/exemptions.json`，逐行登記（見下節）。行內容改變即失效；已被執行到的豁免是「過期豁免」；萬用字元、整檔、整函式、未知分類、空說明、重複登記一律拒收；任何問題都使判定失敗。 |
 | K4 門檻 | 100% ＝ 未覆蓋行 − 有效豁免 ＝ 0、豁免 ≤ 分母的 0.25%（`豁免 × 400 ≤ 分母`）。在達到之前，CI 用 `gate`：逐 crate「淨未覆蓋數不得比 `data/thresholds.json` 登記的多」，且該檔相對 base 分支只能往下調。 |
 | K5 輸出 | `judge`／`gate` 永遠列出：未扣豁免的百分比、扣除後的百分比、各平台各自的數字、豁免數；未達 100% 時不印「達標」，退出碼非 0（`gate` 例外：棘輪通過為 0，仍印「未滿 100%」）。 |
-| K6 執行 | 插樁後任何測試 binary 非 0 結束即量測失敗，不重跑、不放寬；仍跑完其餘 binary 以一次露出全部失敗。子行程計數：`LLVM_PROFILE_FILE` 由環境繼承、`%m` 合併、連續模式 `%c`（Linux 與 Windows，編譯加 `-C llvm-args=-runtime-counter-relocation`），被 abort／SIGKILL 的行程與 fork 後 exec 前的程式碼計數也留在檔案內，`selfcheck` 以真的 abort 的子行程驗證；任何平台自檢失敗都讓 `run_ok` 為假、退出碼非 0（Linux 立即停止；Windows 仍跑完建置與測試，讓 CI 看得到工具鏈狀況）。合併用 `llvm-profdata merge --failure-mode=any`，空檔與未歸位的 `default_*.profraw` 都回報。 |
-| K7 CI | `coverage-linux`、`coverage-windows`、`coverage-merge`（見下）。 |
+| K6 執行 | 透過 `RUSTC_WORKSPACE_WRAPPER` 原生包裝程式只對工作區五個 crate 維持 `opt-level=0` 並加上連續模式覆蓋率插樁（旗標由 `rustflags()` 單一事實來源產生，略過 `rustc` 探測、`build_script_build` 與 `proc-macro`）；非 K1 分母的外部相依不插樁並以 `profile.dev.package."*".opt-level=3` 編譯（工作區改 `opt-level=1` 實測會讓 `llvm-cov` 出現 6307 個函式計數不符）。插樁後任何測試 binary 非 0 結束即量測失敗，不重跑、不放寬；仍跑完其餘 binary 以一次露出全部失敗。單一 binary 逾時預設 900 秒，僅窮舉類 lib（`sw-proto::lib::sw_proto`、`sw-core::lib::sw_core`）下限 2400 秒（`v053_convergence` 實測 121.5 秒已回到預設 900 秒）。執行測試 binary 時另帶 `SW_COVERAGE_INSTRUMENTED=1`（一般 CI 不設），供 2026-12-25 裁決 1（T9）的 `console_input_flood_keeps_control_latency` 切換為可計數不變量並照印延遲數字。子行程計數：`LLVM_PROFILE_FILE` 由環境繼承、`%m` 合併、連續模式 `%c`（Linux 與 Windows，編譯加 `-C llvm-args=-runtime-counter-relocation`），被 abort／SIGKILL 的行程與 fork 後 exec 前的程式碼計數也留在檔案內，`selfcheck` 以真的 abort 的子行程驗證；任何平台自檢失敗都讓 `run_ok` 為假、退出碼非 0（Linux 立即停止；Windows 仍跑完建置與測試，讓 CI 看得到工具鏈狀況）。合併用 `llvm-profdata merge --failure-mode=any`，空檔與未歸位的 `default_*.profraw` 都回報。支援 `--shard I/N` 平衡分批與 `merge-shards` 合併核對（檢查批數、commit、target、toolchain、rustflags、sources、coverage_map、涵蓋全部 binary 無重複無漏跑）。 |
+| K7 CI | `coverage-linux`、`coverage-windows`（4 批矩陣分片）、`coverage-merge`（見下）。 |
 
 ### 計數檔遺失時結果偏高還是偏低
 
@@ -35,7 +35,9 @@ python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-
 - `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（呼叫一律記錄；除 `systemctl … show` 回應「單元未啟動」〔`MainPID=0`、`ActiveEnterTimestamp=` 為空，供 `handoff_stop` 前後比對〕外一律失敗），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
 - 一次只執行一個測試 binary。耗資源的建置與測試請自行包在工作站的資源佇列命令之下，例如 `heavy-slot <名稱> nice -n 10 python3 -m scripts.rust.coverage_v053 run …`。
 - 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（缺 Windows 時 `judge` 回「證據不足」，數字標註為僅供參考）。
-- 一般輪的 `RUST_TEST_THREADS` 預設 4（`--threads` 可改）。**目前插樁後有 3 項以假時鐘推進、仍依賴實時處理速度的測試會紅**：`sw-daemon` 的 `dispatch::wp56_rpc_async_reboot_evidence_wait`，`sw-core` 的 `command_exec::wp56_spontaneous_reboot_has_no_evidence_wait` 與 `command_exec::wp73_reboot_clears_rx_for_console_unlock_avoids_stale_prompt_evidence`。預設 4 執行緒的兩次完整量測紅的都是這 3 項，其中 `wp56_spontaneous…` 只跑前綴篩選也會紅；`i363_quiet_starvation` 在較高並行度下另有偶發紅燈。紅燈一律視為量測失敗、不重跑掩蓋，因此這些測試修好之前 `coverage-linux` 會紅、`coverage-merge` 會退出 3（證據不足）。
+- 一般輪的 `RUST_TEST_THREADS` 預設 4（`--threads` 可改）；單一 binary 逾時預設 900 秒，僅 `sw-proto::lib::sw_proto` 與 `sw-core::lib::sw_core` 兩支窮舉 lib 下限為 2400 秒。Linux 量測已可全程 `run_ok=true`（例如 CI run 51724412772 全綠、約 12.5 分鐘）。
+- 支援 `--shard I/N` 依實測權重（LPT）將測試 binary 平衡分批（格式在建置前即驗證），再由 `python3 -m scripts.rust.coverage_v053 merge-shards --expected-shards N --platform <平台> --out <合併目錄> --input <批1> ...` 合併並核對 `platform`／`commit`／`target`／`toolchain`／`rustflags`／`sources`／`coverage_map`、全批自檢與 `run_ok`、以及全部測試 binary 恰好涵蓋一次。
+- 執行測試 binary 時工具會設定 `SW_COVERAGE_INSTRUMENTED=1`（一般 CI 不設）；2026-12-25 裁決 1（T9）授權 `console_echo_latency::console_input_flood_keeps_control_latency` 在此變數為 `1` 時改以可計數產品不變量判定並照印延遲數字，一般建置的 20 ms p99 門檻一毫秒不改。
 - Python 端的 `--ignored-prefix`（預設 Linux 為 `cap_posix_pty__`）會對每個測試 binary 再以 `--ignored <前綴>` 單執行緒跑一輪。
 - 黑箱（`tests/contract_blackbox`）目前不在預設範圍：手工量測顯示它對聯集只多約 0.17%。要納入時，讓 pytest 的環境帶 `LLVM_PROFILE_FILE`（`run` 的計數池樣式）並用插樁過的 `serialwrap`／`serialwrapd`，其子行程計數即會寫進同一個池。
 
@@ -69,16 +71,16 @@ python3 -m scripts.rust.coverage_v053 suggest --category closing_brace --reason 
 
 ## CI（`.github/workflows/coverage.yml`）
 
-目前只能手動觸發（`gh workflow run coverage.yml`）。Linux 已能完成量測；Windows 還缺測試前置（`jsonschema`、no-fakes CLI 等，見 `rust.yml` 的 Windows job），窮舉類測試在插樁後也超過單檔時限。兩個平台都能完成後加回 `pull_request` 觸發。
+目前採手動觸發（`gh workflow run coverage.yml`）。Linux 已全程 `run_ok=true`；Windows 的測試前置（`scripts/rust/gate_prereqs_windows.py`）、工作區專用插樁包裝程式（外部相依 `opt-level=3`）與 4 批矩陣分片皆已就位並由 CI 實測驗證（`selfcheck` 連續模式 `%c` 通過、4 批涵蓋全部 257 個測試 binary），尚待 `sw-daemon::framing` 在 Windows 的停止寫入產品問題修復並取得兩平台皆 `run_ok=true` 後，再登記 `union` 基準、移除 `--allow-missing windows` 並加回 `pull_request` 觸發。
 
 - `coverage-linux`：`gate_prereqs.sh --ci` 之後 `run --platform linux`，上傳 `coverage-data-linux`。
-- `coverage-windows`：`x86_64-pc-windows-msvc`（`x86_64-pc-windows-gnu` 的 1.96.1 沒有 profiler runtime），`run --platform windows`，上傳 `coverage-data-windows`。這個 job 尚未被 CI 實跑驗證；在它第一次成功之前不得列為必要檢查，失敗不擋 PR。
-- `coverage-merge`：`gate --allow-missing windows`。缺 Windows 時印出「Windows 未量」與「總數證據不足」，只以 Linux 基準做暫時門檻。Windows 輸入**自己表明量測沒成功**時同樣降為「未量」並印出原因、不併入任何數字；只有兩種算自己表明：輸入目錄存在但沒有 `meta.json`（量測沒有跑完），或欄位完好的 manifest 寫著 `run_ok` 為假。其餘一律是證據不足：宣稱成功卻缺 `lcov.info`、自檢未通過、`failed_binaries` 非空、沒有可用的計數檔或有空檔、lcov 有壞列、`problems` 記有「計數檔未歸位」以外的任何訊息；欄位型別損壞或 manifest 非 UTF-8；`--input` 不是目錄；同一平台提供兩份以上（含失敗的那份）；沒有 `meta.json` 的目錄多於允許缺席的平台；commit 不同、lcov 損壞或對不上原始碼。`judge` 不做任何降級。
-- Windows job 第一次成功時，合併判定會因 `thresholds.json` 沒有 `union` 基準而退出 3：要在同一個 PR 依 CI 的量測資料登記 `union`，並移除 `--allow-missing windows`。
+- `coverage-windows`：`x86_64-pc-windows-msvc`（`x86_64-pc-windows-gnu` 的 1.96.1 沒有 profiler runtime），先裝齊 `pyyaml`／`jsonschema` 釘版並執行 `scripts/rust/gate_prereqs_windows.py --ci --github-env`（建置 no-fakes CLI 與與 Linux 同形狀的 Stage 2 Windows dev bundle；其中 `py/python.exe` 僅供 manifest／`SHA256SUMS` 雜湊核對、不可執行），再以 4 批矩陣（`--shard 1/4..4/4`）各自執行 `run --platform windows` 並上傳 `coverage-data-windows-shard-<N>`。（註：K7 字面為「各一個 job」，Windows 採 4 批矩陣分片以維持單批低於 90 分鐘並符合 K7 不拖慢 PR 的要求。）在取得首次兩平台全綠並登記 `union` 之前不得列為必要檢查，失敗不擋 PR。
+- `coverage-merge`：先以 `merge-shards --expected-shards 4 --platform windows` 合併 Windows 四批產物並核對涵蓋完整度，再執行 `gate --allow-missing windows`（先 `mkdir -p target/coverage` 再 `tee target/coverage-gate.txt`）。缺 Windows 或任一批失敗時印出「Windows 未量」與「總數證據不足」，只以 Linux 基準做暫時門檻。Windows 輸入**自己表明量測沒成功**時同樣降為「未量」並印出原因、不併入任何數字；只有兩種算自己表明：輸入目錄存在但沒有 `meta.json`（量測沒有跑完），或欄位完好的 manifest 寫著 `run_ok` 為假。其餘一律是證據不足：宣稱成功卻缺 `lcov.info`、自檢未通過、`failed_binaries` 非空、沒有可用的計數檔或有空檔、lcov 有壞列、`problems` 記有「計數檔未歸位」以外的任何訊息；欄位型別損壞或 manifest 非 UTF-8；`--input` 不是目錄；同一平台提供兩份以上（含失敗的那份）；沒有 `meta.json` 的目錄多於允許缺席的平台；commit 不同、lcov 損壞或對不上原始碼。`judge` 不做任何降級。
+- 兩平台首次皆 `run_ok=true` 時，合併判定會因 `thresholds.json` 沒有 `union` 基準而退出 3：在同一個收尾 PR 依 CI 的量測資料登記 `union`、移除 `--allow-missing windows` 並加回 `pull_request` 觸發。
 
 ## 已知限制
 
 - **`cfg(not(feature = "test-fakes"))` 產品碼**：`--all-features` 量測不會編譯這些行，所以不在 coverage map 內。工具以結構掃描列出（`not_test_fakes_sites`）並使 100% 判定不成立，不讓它們無聲消失；要量到它們需要另一輪不帶 `test-fakes` 的建置。
 - **盲區函式**：從未實例化的泛型函式沒有 coverage map，行覆蓋率看不出來；工具列為 `blind_functions` 並使 100% 判定不成立。
 - **逐平台缺檔檢查的精度是「檔案」**：同一檔案內少了某些函式不會被這項檢查抓到（兩平台都量到時由 `blind_functions` 補）。無法判定平台的述詞（例如 `target_arch`、`debug_assertions`）與 inline `mod` 區塊內的 `#![cfg(...)]` 一律當作會編譯，可能造成假的「證據不足」，不會造成假的通過。
-- Windows 路徑（msvc 插樁、計數檔、`taskkill` 逾時處理）只有結構性測試，未在本機實跑；以 CI 的第一次結果為準。
+- Windows 路徑已由 GitHub Actions `windows-latest`（`x86_64-pc-windows-msvc`）實測證實連續模式 `%c` 自檢通過、4 批分片覆蓋全部 257 個 binary；目前尚餘 `sw-daemon::framing::stop_bounds_total_write_time_with_trickle_reader` 揭露的產品停止寫入路徑問題待產品碼修復後完成兩平台合併收斂。

@@ -1,21 +1,26 @@
 # 0.5.3 A4：Rust 產品碼行覆蓋率量測（規則 K1～K7，見 docs/rust-coverage-v053.md）。
 #
-# 三個 job（與 rust.yml 分開，插樁造成的時序失敗不會混進正式測試結果）：
-#   - coverage-linux：插樁建置＋逐一執行全部測試 binary（含 `--ignored cap_posix_pty__`），輸出 lcov 與 manifest。
-#   - coverage-windows：同上，Windows 工具鏈用 x86_64-pc-windows-msvc（windows-gnu 的 1.96.1 沒有 profiler runtime）。
-#     這個 job 尚未被 CI 證實能跑；跑不起來時不列為必要檢查，因此不擋 PR，合併判定會印出「Windows 未量」。
-#     不使用 continue-on-error：失敗以紅燈呈現，不默默放行（是否擋 PR 由「必要檢查」清單決定，不要把本 job 加進去，
-#     直到它第一次實跑成功）。
-#   - coverage-merge：合併兩平台資料、套豁免、與 base 分支的門檻比對（只能往下調）。缺 Windows 時以 Linux 暫時門檻判定，
-#     明確印出「Windows 未量」與「總數證據不足」，不把單一平台的數字當總數。Windows 證實可用後，移除
-#     `--allow-missing windows` 並在 thresholds.json 登記 union 基準。
+# 三組 job（與 rust.yml 分開，插樁造成的時序差異不會混進正式測試結果）：
+#   - coverage-linux：透過 RUSTC_WORKSPACE_WRAPPER 對工作區五個 crate 以 opt-level=0 插樁（外部相依不插樁、
+#     opt-level=3），逐一執行全部測試 binary（含 `--ignored cap_posix_pty__`），輸出 lcov 與 manifest。
+#   - coverage-windows：同上，Windows 工具鏈用 x86_64-pc-windows-msvc（windows-gnu 的 1.96.1 沒有 profiler runtime），
+#     先由 scripts/rust/gate_prereqs_windows.py 備齊 Stage 2 dev bundle 與 Python 釘版相依，再以 4 批矩陣分片
+#     （--shard 1/4..4/4）並行量測，使單批執行落在 90 分鐘內；四批產物在 coverage-merge 由 merge-shards 合併並
+#     嚴格核對涵蓋全部 257 個測試 binary、無重複、無漏跑、全批自檢與 run_ok 皆通過。
+#     不使用 continue-on-error：失敗以紅燈呈現，不默默放行（是否擋 PR 由「必要檢查」清單決定，在取得兩平台皆
+#     run_ok=true 並登記 union 基準前不列為必要檢查）。
+#   - coverage-merge：先合併 Windows 四批資料，再合併兩平台資料、套豁免、與 base 分支門檻比對（只能往下調）。
+#     缺 Windows 或 Windows 任一批失敗時，以 Linux 暫時門檻判定並明確印出「Windows 未量」與「總數證據不足」，
+#     不把單一平台數字當總數。待 sw-daemon::framing Windows 停止路徑產品問題修復且兩平台皆 run_ok=true 後，
+#     登記 union 基準、移除 `--allow-missing windows` 並加回 `pull_request` 觸發。
 #
 # 量測失敗（任何測試 binary 非 0、計數檔空檔或合併失敗）一律視為證據不足，不重跑。
 name: Coverage
 
 on:
-  # 目前只手動觸發：Windows job 還沒有備齊測試前置，窮舉類測試在插樁後也超過時限（docs/rust-coverage-v053.md「CI」）。
-  # 兩個平台都能完成量測後加回 `pull_request: types: [opened, synchronize, reopened]`。
+  # 目前手動觸發：Windows 測試前置（gate_prereqs_windows.py）、工作區專用插樁包裝程式與 4 批分片皆已就位；
+  # 尚待 sw-daemon::framing Windows 停止寫入產品問題修復並取得兩平台皆 run_ok=true 的實跑後，再登記 union 基準、
+  # 移除 `--allow-missing windows` 並加回 `pull_request: types: [opened, synchronize, reopened]`。
   workflow_dispatch:
 
 permissions:
