@@ -33,6 +33,10 @@ pub struct InteractiveLease {
     /// p279：soft-preempt 的 agent lease 記下被 stash TCP mirror 的來源 lifetime；
     /// A EOF 清掉 stash 後仍須辨識 B 接班屬 TCP mirror 情境，不能外溢到 PTY stash。
     pub preempted_tcp_mirror_lifetime: Option<u64>,
+    /// issue 325（BC-38 R1、R3）：開機週期內（READY 再確認待決／開機證據等待／quiet armed，或 RECOVERING 的 reboot 恢復
+    /// 被動等待段）以 allow_attached 開的 boot_interrupt lease。其間 READY 再確認、自動重探與 reboot 恢復都不起跑，結束後
+    /// 才重新評估（R7）。只供 actor 內部判斷，不加入 LeaseContext 或任何 RPC/state 輸出。
+    pub boot_interrupt: bool,
 }
 
 impl InteractiveLease {
@@ -57,6 +61,7 @@ impl InteractiveLease {
             peer_lost_at: None,
             mirror_client_lifetime: None,
             preempted_tcp_mirror_lifetime: None,
+            boot_interrupt: false,
         }
     }
 

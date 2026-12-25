@@ -858,6 +858,9 @@ pub struct SessionCore {
     capture_env: CaptureEnv,
     /// reboot 後自動恢復（`_spawn_reboot_recovery` 的 actor 驅動版）。
     reboot_recovery: Option<RebootRecovery>,
+    /// issue 325（BC-38 R7）：開機週期內（READY 再確認待決或 reboot 恢復的被動等待段）開過 boot_interrupt lease，lease
+    /// 結束後的第一個 tick 要重新評估（停在 bootloader 即收斂、否則恢復確認）。
+    boot_lease_resume: bool,
     /// file.* 的 admission ticket 保留至完成回放的 HumanTx 結算（P8 Task 14 handoff busy）。
     replay_admission: Option<Arc<AdmissionTicket>>,
     /// force recover（clear＋reattach＋等待 READY 10 s）的等待者。
@@ -1376,6 +1379,7 @@ impl SessionCore {
             capture_observer: crate::capture::CaptureObserver::new(),
             capture_env: CaptureEnv::default(),
             reboot_recovery: None,
+            boot_lease_resume: false,
             replay_admission: None,
             force_recover: Vec::new(),
             next_force_id: 0,
@@ -2088,6 +2092,9 @@ impl SessionCore {
         }
         // BC-40（O2、O3）：所有開埠終態、保管終態與排空回條都在這裡收斂，不逐一列舉來源。
         effects.0.extend(self.converge(now));
+        // issue 325（BC-38 R7，V053-f8730cc-2、-5）：boot_interrupt lease 不論由哪條路徑結束（close、到期 timer、tick、
+        // 惰性到期、DF-20），或結束時在途的 op／登入 run／READY recover 剛結束，都在同一個事件內重新評估，不逐一列舉來源。
+        self.resume_after_boot_lease(now);
         if !finalize {
             return effects;
         }
@@ -7933,6 +7940,9 @@ impl SessionCore {
             }
             return Vec::new();
         }
+        // issue 325（BC-38 R6，V053-f8730cc-1）：這塊 RX 之前 session 已是開機週期外的已確認 READY。要在 quiet arm 之前判斷：
+        // arm 會把再確認待決設起來，之後再看就一律落在開機週期內。
+        let confirmed_ready = self.confirmed_ready_outside_boot_cycle(now);
         let transition = self
             .quiet
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
@@ -7948,11 +7958,18 @@ impl SessionCore {
             QuietTransition::Armed => {
                 // 增補 #13：banner／quiet arm 為 BC-02 失效點（07 D-02）。
                 let mut fx = Vec::new();
+                // issue 325（BC-38 R5、R10）：作用中的救援 lease（帶 allow_attached 在開機週期或 ATTACHED 開的）是 agent
+                // 正在操作 bootloader，banner、倒數行與 bootloader 自己的輸出不撤銷它，也不遞增 owner_gen（在途按鍵照送）。
+                // 豁免只到開機週期結束：session 已確認 READY 之後才來的 banner 是下一次開機，照 R6 失效（V053-f8730cc-1）。
+                let keep_rescue = self.rescue_lease_active() && !confirmed_ready;
                 self.invalidate_self_test_evidence();
                 self.invalidate_input(InvalidateReason::BootBanner, &mut fx);
-                // DF-20（OD-37 範圍）：重新開機 banner 使既有 agent interactive lease 失效（Rust-only）。
-                self.invalidate_agent_lease_df20();
-                fx.extend(self.apply_quiet_armed(now));
+                // DF-20（OD-37 範圍）：重新開機 banner 使既有 agent interactive lease 失效（Rust-only）；開機前就開著的
+                // 一般 lease 照舊失效（BC-38 R6）。
+                if !keep_rescue {
+                    self.invalidate_agent_lease_df20();
+                }
+                fx.extend(self.apply_quiet_armed(now, !keep_rescue));
                 fx
             }
             QuietTransition::Cleared => {
@@ -7967,8 +7984,9 @@ impl SessionCore {
         }
     }
 
-    /// quiet 已 arm（`QuietState::arm`）後的同步：世代遞增、fence 旗標、到期 timer。
-    fn apply_quiet_armed(&mut self, now: Mono) -> Vec<Effect> {
+    /// quiet 已 arm（`QuietState::arm`）後的同步：世代遞增、fence 旗標、到期 timer。`bump_owner` 為假時不遞增
+    /// owner_gen（issue 325 BC-38 R5：救援 lease 作用中，其在途按鍵不得因 banner／倒數行失效）。
+    fn apply_quiet_armed(&mut self, now: Mono, bump_owner: bool) -> Vec<Effect> {
         let Some(epoch) = self.generations.conn_epoch else {
             return Vec::new();
         };
@@ -7977,7 +7995,9 @@ impl SessionCore {
         // 撤銷在途 login run（Python `_update_boot_quiet_locked` 對 console unlock 不遞增 login_gen、probe gate quiet_until=0）。
         let blocks_probe = boot_quiet_blocks_probe(&self.quiet, &self.profile, now);
         self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
-        self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
+        if bump_owner {
+            self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
+        }
         let pending = self.quiet.pending;
         self.deps.fence.with(|f| {
             f.quiet_active = true;
@@ -8086,7 +8106,7 @@ impl SessionCore {
         // 這是出列前 `RebootCommand` 之外的第二個 BC-02 失效點（reboot 在途期間擷取的 human 輸入不得回放）。
         let mut fx = Vec::new();
         self.invalidate_input(InvalidateReason::QuietRearm, &mut fx);
-        fx.extend(self.apply_quiet_armed(now));
+        fx.extend(self.apply_quiet_armed(now, true));
         fx
     }
 
@@ -8211,6 +8231,7 @@ impl SessionCore {
         {
             self.close_lease_tick();
         }
+        self.resume_after_boot_lease(now);
         effects.extend(self.reboot_recovery_tick(now));
         effects.extend(self.reprobe_tick(now));
         // P8 Task 8（SC-35）：probe 窗口與 manager 標記的 flash-critical 期間都不升 READY（Python `_flash_busy_locked`）。
@@ -8275,6 +8296,13 @@ impl SessionCore {
             // issue 353 第 1 項（BC-41）：READY recover（side op）還在送救援鍵、等 prompt：自動重探不起跑，不送換行、
             // 不清 RX 視窗，也不移動退避期限、不計次數（`prepare_with_busy` 不執行）。recover 的 OpFinished 移除 side op
             // 之後（或停止、關機清掉 side op），下一個 tick 照原本的條件重新評估。
+            return Vec::new();
+        }
+        if self.boot_lease_holds() {
+            // issue 325（BC-38 R3、R7）：開機週期內開的 boot_interrupt lease 作用中，READY 再確認與自動重探都不起跑（不送
+            // 換行、不移動退避期限、不計次數）：登入 run 的 probe guard 會擋下 lease 的按鍵，daemon 的空 Enter 也會與 agent
+            // 的按鍵交錯。lease 結束後由 `resume_after_boot_lease` 先評估（結束時 op 仍在途則等它結束，V053-f8730cc-2），
+            // 之後照原本的條件重新評估。
             return Vec::new();
         }
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
@@ -8687,6 +8715,10 @@ impl SessionCore {
     }
 
     fn expire_reconfirm(&mut self, now: Mono) {
+        if self.boot_lease_holds() {
+            // issue 325（BC-38 R7，V053-f8730cc-3）：boot_interrupt lease 期間 READY 再確認的期限暫停，lease 結束後重新起算。
+            return;
+        }
         if self.quiet.expire(now, false) {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
         }
@@ -9440,7 +9472,10 @@ impl SessionCore {
         reply: Reply,
         now: Mono,
     ) -> Vec<Effect> {
-        if self.state == SessionState::Recovering {
+        // issue 325（BC-38 R3、R4）：reboot 恢復的被動等待段（沒有 login run）帶 allow_attached 走 boot_interrupt 救援
+        // 判定；其他 RECOVERING 照舊回 SESSION_RECOVERING。
+        if self.state == SessionState::Recovering && !(allow_attached && self.reboot_passive_wait())
+        {
             return vec![Effect::Reply(
                 reply,
                 Ok(self.selector_error("SESSION_RECOVERING")),
@@ -9707,8 +9742,7 @@ impl SessionCore {
         if !human && !self.is_passthrough() {
             // `_agent_gate_reject_locked`＋SC-03（execute 層）；expire 翻轉時同步 fence。
             let was_failed = self.quiet.failed;
-            let reject =
-                crate::quiet_gate::execute_gate_reject(&mut self.quiet, &self.profile.com, now);
+            let reject = self.agent_execute_gate_reject(now);
             if !was_failed && self.quiet.failed {
                 self.deps.fence.with(|f| f.reconfirm_pending = false);
             }
@@ -9720,6 +9754,20 @@ impl SessionCore {
             return Some(pydict! { "ok" => false, "error_code" => "SESSION_RECOVERING" });
         }
         None
+    }
+
+    /// execute 層的 agent quiet gate（`_agent_gate_reject_locked`＋SC-03）。issue 325（BC-38 R7，V053-f8730cc-3）：
+    /// boot_interrupt lease 期間 READY 再確認的期限暫停，只依目前狀態判定、不落有界化終態。
+    fn agent_execute_gate_reject(&mut self, now: Mono) -> Option<PyDict> {
+        if self.boot_lease_holds() {
+            crate::quiet_gate::execute_gate_reject_without_expiry(
+                &self.quiet,
+                &self.profile.com,
+                now,
+            )
+        } else {
+            crate::quiet_gate::execute_gate_reject(&mut self.quiet, &self.profile.com, now)
+        }
     }
 
     /// execute-time 順序的 lease 段（`_refresh_interactive_locked` → 非 interactive 遇 lease：agent 遇 human lease 放行）。
@@ -9744,7 +9792,11 @@ impl SessionCore {
 
     /// 出列並啟動下一筆命令。issue 355：出列時惰性結束過期 lease 會走到回放點，孤兒整行由此提交而重入；命令啟動鎖
     /// 不可重入，內層只留在佇列，由外層同一輪（或下一次出列）處理。
+    ///
+    /// issue 325（BC-38 R7）：boot_interrupt lease 結束後還沒做的評估一律先於出列——板子停在 bootloader 時沖刷佇列，不把
+    /// 排隊的命令送進去。所有出列入口（op 結束、READY recover 結束、新命令）都經過這裡。
     fn start_next(&mut self, now: Mono) -> Vec<Effect> {
+        self.resume_after_boot_lease(now);
         if std::mem::replace(&mut self.start_next_active, true) {
             return Vec::new();
         }
@@ -11104,6 +11156,21 @@ impl SessionCore {
             RecoverPlan::ReadyKeys => {
                 // DF-20／D3：READY 救援鍵送出前使舊 agent lease 失效。
                 self.invalidate_agent_lease_df20();
+                // issue 325（BC-38 R7、BC-37 U5／L5）：剛失效的若是 boot_interrupt lease，送救援鍵之前先依 R7 評估。停在
+                // bootloader 即收斂為 BOOTLOADER_STUCK，這次 recover 改照 ATTACHED 的分支處理：不帶 `--force` 走重探出口
+                // （鎖定中、尾行不像 prompt → BOOTLOADER_STUCK、零 TX），不把救援鍵送進 bootloader；`--force` 不變（Force）。
+                self.resume_after_boot_lease(now);
+                self.converge_boot_lease_end_before_rescue(now);
+                if self.state != SessionState::Ready {
+                    if force {
+                        return self.start_force_recover(reply, ForceKind::Direct, now);
+                    }
+                    return self.reprobe_existing_bridge(
+                        reply,
+                        ReprobeWaiter::Recover { force: false },
+                        now,
+                    );
+                }
                 // Python `recover_session` READY 分支不看 `foreground_busy`：救援鍵與在途命令並行（審查 F25）。
                 let grant = self.new_grant(None);
                 self.pending_ops
@@ -11318,6 +11385,11 @@ impl SessionCore {
         if self.state != SessionState::Attached {
             self.set_state(SessionState::Attached, now);
         }
+        if self.queue_registered {
+            // 停在 bootloader 時佇列一律沖刷（同 `transition_to_attached`）：不留在 `accepted`，也不在日後回 READY 時誤送。看
+            // 佇列是否仍註冊，不看原本的 state——READY 再確認在走到這裡之前已先轉 ATTACHED。
+            self.on_detached_flush();
+        }
         self.reprobe.exhausted = true;
         self.reprobe.next_reprobe_at = None;
         self.busy_reprobe.cancel_planned();
@@ -11389,7 +11461,10 @@ impl SessionCore {
     /// 看狀態而不看「本次翻轉」：期限可能先由 submit／execute 的 gate 判定，之後每個 tick 仍會補收斂。登入、前景命令或
     /// READY recover 在途時等它們自己結束。
     fn converge_failed_reconfirm_at_bootloader(&mut self, now: Mono) {
+        // issue 325（BC-38 R7，V053-f8730cc-3）：boot_interrupt lease 期間（含結束後尚未重新評估）不收斂，lease 結束時由
+        // `resume_after_boot_lease` 評估。
         if self.state == SessionState::Ready
+            && !self.boot_lease_holds()
             && self.quiet.failed
             && !self.is_passthrough()
             && !self.shutdown_requested
@@ -11451,6 +11526,15 @@ impl SessionCore {
     /// `_spawn_reboot_recovery` 的 actor 驅動版：quiet 期間被動等待（延伸期限至 cap）、其後每 1 s 以
     /// `ensure_ready` 嘗試；期限到 → ATTACHED／`RECOVERY_TIMEOUT`。
     fn reboot_recovery_tick(&mut self, now: Mono) -> Vec<Effect> {
+        if self.reboot_recovery.is_some()
+            && self.state == SessionState::Recovering
+            && self.recovering
+            && self.boot_lease_holds()
+        {
+            // issue 325（BC-38 R3）：boot_interrupt lease 期間 reboot 恢復不送 TX、不判逾時；lease 結束後由
+            // `resume_after_boot_lease` 重新評估並重設期限（結束時 op 仍在途則等它結束，V053-f8730cc-2）。
+            return Vec::new();
+        }
         let Some(rr) = self.reboot_recovery.as_mut() else {
             return Vec::new();
         };
@@ -11497,6 +11581,21 @@ impl SessionCore {
         }
         let plan = match recovery_plan {
             plan @ LoginPlan::VerifyUnlockedConsole { .. } => plan,
+            // issue 325（BC-38 R12）：probe 的第一個位元組就是空 Enter，U-Boot 會重跑上一個命令；尾行已是 bootloader 尾行時
+            // 不送，直接收斂。排除條件同 `login_fsm::at_bootloader`：passthrough（`=> ` 就是正常 prompt）與 console unlock
+            // （另有自己的 bootloader 判斷）不變。
+            _ if !self.is_passthrough()
+                && !self
+                    .profile
+                    .template
+                    .console_unlock_env
+                    .as_deref()
+                    .is_some_and(|name| !name.is_empty())
+                && self.bootloader_evidence().is_some() =>
+            {
+                self.converge_bootloader_stuck(now);
+                return Vec::new();
+            }
             _ => LoginPlan::EnsureReady { auth: auth.0 },
         };
         self.begin_login_generation(now);

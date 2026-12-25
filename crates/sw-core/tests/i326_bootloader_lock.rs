@@ -305,8 +305,12 @@ fn t2(st: &Stuck) {
     st.inject(b"sf erase 0 +0x2000000\r\n");
 }
 
-/// T3：agent 以 `--allow-attached` 開 lease 送 `printenv ver`（輸出含 `U-Boot`，DF-20 使該 lease 失效），重開 lease 送
-/// `sf erase …`（板子只回顯）。回傳 agent 送出的位元組。
+/// T3：agent 以 `--allow-attached` 開 lease 送 `printenv ver`（輸出含 `U-Boot`），重開 lease 送 `sf erase …`（板子只回顯）。
+/// 回傳 agent 送出的位元組。
+///
+/// issue 325（BC-38 R10）起，ATTACHED 的救援 lease 不因 bootloader 自己的輸出（含 `U-Boot` 字樣的命令輸出）而被 DF-20
+/// 撤銷：原本靠 DF-20 讓第一個 lease 失效後再開第二個，改為每輪結束時由 agent 明確 close，並斷言 `printenv ver` 的輸出
+/// 之後 lease 仍有效（規則改變結果；T3 的「agent 的位元組照送，其餘零 TX」不變）。
 fn t3(st: &Stuck) -> String {
     st.h.dev.on_tx_match(
         "^printenv ver$",
@@ -348,6 +352,18 @@ fn t3(st: &Stuck) -> String {
         });
         st.processed();
         st.h.advance(Duration::from_secs(1));
+        let status = st.h.request(status_req(&id, 64));
+        assert_eq!(
+            status.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "BC-38 R10：bootloader 自己的輸出不撤銷救援 lease（第 {round} 個）：{status:?}"
+        );
+        let closed = st.h.request(close_req(&id));
+        assert_eq!(
+            closed.get("ok"),
+            Some(&PyValue::Bool(true)),
+            "第 {round} 個 lease 由 agent 關閉：{closed:?}"
+        );
     }
     format!("{first}{second}")
 }
