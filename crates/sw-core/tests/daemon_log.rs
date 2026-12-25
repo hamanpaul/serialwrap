@@ -1864,6 +1864,56 @@ fn f4_stderr_sink_drops_when_blocked_and_reports_exact_count_on_recovery() {
     }
 }
 
+/// V053-bbf36f6-4：丟棄提示行寫在第一筆被捨棄的行原本的位置——丟棄前已入佇的行先寫完才寫提示，
+/// 丟棄之後才入佇的行排在提示之後。
+#[test]
+fn f4_stderr_drop_notice_written_at_position_of_first_dropped_line() {
+    let _g = serial();
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let gate_w = gate.clone();
+    let out_w = out.clone();
+    let first_only = Arc::new(AtomicBool::new(false));
+    let first_w = first_only.clone();
+    // 上限 512 bytes：WARNING 以上可用 512、INFO／DEBUG 只能用到 384，故 DEBUG 先被丟、之後的 WARNING 仍可入佇。
+    let sink = daemon_log::StderrSink::with_writer(
+        Arc::new(move |bytes: &[u8]| {
+            if !first_w.swap(true, Ordering::SeqCst) {
+                gate_w.pass();
+            }
+            out_w
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(bytes).into_owned());
+        }),
+        512,
+    );
+
+    // 第一筆停在寫入閘門（已出佇），之後的行全留在佇列。
+    sink.write_line(Level::Warning, "WARNING first\n".to_string());
+    gate.wait_entered();
+    for i in 0..40 {
+        sink.write_line(Level::Debug, format!("DEBUG bulk-{i:02}-{}\n", "x".repeat(40)));
+    }
+    sink.write_line(Level::Warning, "WARNING after-drop\n".to_string());
+
+    gate.open();
+    assert!(sink.flush(FLUSH_WAIT), "恢復後 flush 須完成");
+    assert!(!gate.expired());
+    let lines = out.lock().unwrap().clone();
+    let kept: Vec<&String> = lines.iter().filter(|l| l.starts_with("DEBUG bulk-")).collect();
+    assert!(!kept.is_empty() && kept.len() < 40, "須有保留也有丟棄：{lines:?}");
+    let mut expected: Vec<String> = vec!["WARNING first\n".to_string()];
+    expected.extend(kept.iter().map(|l| (*l).clone()));
+    expected.push(format!(
+        "serialwrapd: stderr 寫入阻塞，已捨棄 {} 行診斷記錄\n",
+        40 - kept.len()
+    ));
+    expected.push("WARNING after-drop\n".to_string());
+    assert_eq!(lines, expected, "提示行須排在丟棄前已入佇的行之後、丟棄後入佇的行之前");
+}
+
 #[test]
 fn f4_file_sink_full_queue_notice_does_not_block_caller_when_stderr_stalled() {
     let _g = serial();
