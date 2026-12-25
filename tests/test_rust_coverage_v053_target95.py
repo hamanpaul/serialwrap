@@ -362,7 +362,7 @@ def _k3_lcov(root: Path, core_rel: str | None = None, core: dict[int, int] | Non
 
 
 def _violations(out: str) -> list[str]:
-    return re.findall(r"^  ! K3 違規 (\S+)$", out, re.M)
+    return re.findall(r"^  ! 目標 K3 違規 (\S+)$", out, re.M)
 
 
 def test_k3_comment_only_and_whitespace_only_changes_are_not_flagged(tmp_path, capsys):
@@ -580,3 +580,14 @@ def test_k3_workflow_passes_the_pull_request_base_to_the_gate_only_for_pull_requ
     assert "${{ steps.base.outputs.k3 }}" in text
     # 非 PR 事件不帶 --base-ref（沒有 base 可比）
     assert re.search(r'echo "k3=" >> "\$GITHUB_OUTPUT"', text)
+
+
+def test_no_hundred_percent_judgement_wording_remains_in_tool_docs_or_workflow():
+    pkg = base.PKG_DIR
+    files = [*sorted(pkg.glob("*.py")), base.COVERAGE_YML, base.ROOT / "docs" / "rust-coverage-v053.md"]
+    stale = ("未滿 100%", "100% 判定", "達標（100%）", "未達 100%", "達到 100%", "100% ＝", "判 100%")
+    for f in files:
+        text = f.read_text(encoding="utf-8")
+        for phrase in stale:
+            assert phrase not in text, f"{f.name} 仍有舊的 100% 判定文字：{phrase}"
+    assert "0.25%" in (base.ROOT / "docs" / "rust-coverage-v053.md").read_text(encoding="utf-8"), "豁免上限 0.25% 不變"

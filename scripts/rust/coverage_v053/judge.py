@@ -1,4 +1,4 @@
-"""K1～K6（2026-12-25 擁有者改為 95%）：合併兩個平台的 lcov、套用豁免、與目標及門檻比較，輸出判定。
+"""目標規則 K1～K6（2026-12-25 擁有者改為 95%；與量測規則 K1～K7 分屬不同裁決）：合併兩個平台的 lcov、套用豁免、與目標及門檻比較，輸出判定。
 
 判定三態：PASS（兩平台合併 ≥95% 且每個 crate ≥90%，皆未扣豁免）、FAIL（未達 95%／90%、豁免不合規或 K3 違規）、
 INSUFFICIENT（證據不足：缺平台、commit 不同、原始碼對不上、量測失敗、lcov 損壞或不完整…）。
@@ -528,9 +528,9 @@ def _k3(
     if v.missing and (v.k3_violations or undecidable):
         names = "、".join(LABEL[n] for n in v.missing)
         why = f"改動行未覆蓋的有 {len(v.k3_violations)} 行" if v.k3_violations else f"改動的檔案 {', '.join(undecidable[:3])} 不在已量到的平台資料內"
-        v.evidence.append(f"K3 無法判定：{names} 未量，{why}（缺平台一律證據不足）")
+        v.evidence.append(f"目標 K3 無法判定：{names} 未量，{why}（缺平台一律證據不足）")
     if not cs.touched_src:
-        v.notes.append("K3：沒有改到 crates/*/src 的產品行，不適用")
+        v.notes.append("目標 K3：沒有改到 crates/*/src 的產品行，不適用")
 
 
 def _load_thresholds(path: Path | None) -> tuple[dict[str, dict[str, int]] | None, list[str]]:
@@ -672,7 +672,7 @@ def _gate(v: Verdict, crates: tuple[str, ...], thresholds_path: Path | None, bas
 # ---------------------------------------------------------------------------------------
 def render(v: Verdict) -> str:
     out: list[str] = []
-    out.append(f"覆蓋率判定（{v.mode}；規則 K1～K6）")
+    out.append(f"覆蓋率判定（{v.mode}；量測規則 K1～K7、目標規則 K1～K6）")
     label = {
         "PASS": f"判定：達標（合併 ≥{TARGET_TOTAL_PCT}% 且每個 crate ≥{TARGET_CRATE_PCT}%）",
         "FAIL": f"判定：未達 {TARGET_TOTAL_PCT}%／{TARGET_CRATE_PCT}% 目標",
@@ -723,13 +723,13 @@ def render(v: Verdict) -> str:
         )
     if v.base_ref:
         if v.k3_changed == 0 and not v.k3_violations and not v.k3_moved and not v.evidence:
-            out.append(f"K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 0 行，未登記理由 0 行")
+            out.append(f"目標 K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 0 行，未登記理由 0 行")
         else:
             out.append(
-                f"K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 {v.k3_changed} 行，略過搬移 {v.k3_moved} 行，"
+                f"目標 K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 {v.k3_changed} 行，略過搬移 {v.k3_moved} 行，"
                 f"未覆蓋且未登記理由 {len(v.k3_violations)} 行"
             )
-        out.extend(f"  ! K3 違規 {f}:{ln}" for f, ln in v.k3_violations)
+        out.extend(f"  ! 目標 K3 違規 {f}:{ln}" for f, ln in v.k3_violations)
     if v.gap:
         out.append("分母缺口（以未覆蓋計入上列行數）：" + "、".join(f"{c} {n} 行" for c, n in sorted(v.gap.items())))
     if v.blind:

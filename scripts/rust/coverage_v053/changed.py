@@ -114,16 +114,16 @@ def compute(root: Path, base_ref: str, crates: tuple[str, ...], sha_of: dict[str
     cs = ChangeSet()
     rc, out, err = _git(root, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}")
     if rc != 0:
-        cs.errors.append(f"K3：無法解析 base 參照 {base_ref!r}（{err or '不是有效的 commit'}）")
+        cs.errors.append(f"目標 K3：無法解析 base 參照 {base_ref!r}（{err or '不是有效的 commit'}）")
         return cs
     rc, out, err = _git(root, "merge-base", base_ref, "HEAD")
     if rc != 0:
-        cs.errors.append(f"K3：base 參照 {base_ref!r} 與 HEAD 沒有共同祖先（{err or 'merge-base 失敗'}）")
+        cs.errors.append(f"目標 K3：base 參照 {base_ref!r} 與 HEAD 沒有共同祖先（{err or 'merge-base 失敗'}）")
         return cs
     mb = out.decode().strip()
     rc, out, err = _git(root, "diff", "--name-status", "-z", "-M", "--no-ext-diff", mb, "HEAD", "--", "crates")
     if rc != 0:
-        cs.errors.append(f"K3：git diff 失敗：{err}")
+        cs.errors.append(f"目標 K3：git diff 失敗：{err}")
         return cs
     fields = out.decode("utf-8", "replace").split("\0")
     entries: list[tuple[str, str | None, str]] = []  # (狀態, 舊路徑, 新路徑)
@@ -148,7 +148,7 @@ def compute(root: Path, base_ref: str, crates: tuple[str, ...], sha_of: dict[str
         if st in ("M", "R", "D", "T", "C") and old_path:
             raw, why = _show(root, mb, old_path)
             if raw is None:
-                cs.errors.append(f"K3：讀不到 base 的 {old_path}：{why}")
+                cs.errors.append(f"目標 K3：讀不到 base 的 {old_path}：{why}")
                 continue
             old_src = _decode(raw)
         if st == "D":
@@ -160,17 +160,17 @@ def compute(root: Path, base_ref: str, crates: tuple[str, ...], sha_of: dict[str
             continue
         raw, why = _show(root, "HEAD", new_path)
         if raw is None:
-            cs.errors.append(f"K3：讀不到 HEAD 的 {new_path}：{why}")
+            cs.errors.append(f"目標 K3：讀不到 HEAD 的 {new_path}：{why}")
             continue
         if sha_of is not None and new_path in sha_of and hashlib.sha256(raw).hexdigest() != sha_of[new_path]:
-            cs.errors.append(f"K3：{new_path} 與量測時的內容不同（工作樹與 HEAD 不一致），行號對不上")
+            cs.errors.append(f"目標 K3：{new_path} 與量測時的內容不同（工作樹與 HEAD 不一致），行號對不上")
             continue
         new_src = _decode(raw)
         if st in ("A", "C") or (st == "R" and not old_src_path):
             old_src = ""
         runs, removed, lex_err = _changed_in_file(old_src, new_src)
         if lex_err:
-            cs.errors.append(f"K3：{new_path} 詞法掃描有錯誤，無法可靠比對")
+            cs.errors.append(f"目標 K3：{new_path} 詞法掃描有錯誤，無法可靠比對")
         cs.lines[new_path] = {ln for run in runs for ln, _ in run}
         added_runs[new_path] = runs
         removed_runs.extend(removed)
