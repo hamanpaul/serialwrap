@@ -2510,3 +2510,84 @@ fn f6_long_first_row_uses_sparse_index_for_tail_query() {
         reference::available_from_seq(Some(&mutated))
     );
 }
+
+/// F5 補充：串流分類器在 1-byte／3-byte 切塊下，對跳脫鍵、代理對、非法 UTF-8、Unicode 空白、NaN／Infinity 與深層巢狀
+/// 與 0.5.2 `slow_line` 完全一致。
+#[test]
+fn f5_stream_classifier_matches_slow_line_on_tricky_inputs() {
+    use super::read::{py_int_as_i128, slow_line, SeqTok, SlowLine, StreamClass, StreamLineClassifier};
+
+    let deep_ok = format!(
+        "{{\"seq\":7,\"a\":{}{}}}",
+        "[".repeat(2899),
+        "]".repeat(2899)
+    );
+    let deep_over = format!(
+        "{{\"seq\":7,\"a\":{}{}}}",
+        "[".repeat(2900),
+        "]".repeat(2900)
+    );
+    let big_pos = format!("{{\"seq\":{}}}", "9".repeat(60));
+    let big_neg = format!("{{\"seq\":-{}}}", "9".repeat(60));
+    let big_float = format!("{{\"seq\":{}.0}}", "9".repeat(60));
+    let cases: Vec<Vec<u8>> = vec![
+        b"  \t\r  ".to_vec(),
+        "\u{00a0}\u{3000}".as_bytes().to_vec(),
+        "\u{00a0}{\"\\u0073eq\":42,\"\\u0063om\":\"\\u0043OM0\"}\u{3000}".as_bytes().to_vec(),
+        b"{\"seq\":1,\"seq\":\"not-int\",\"com\":\"COM0\"}".to_vec(),
+        b"{\"seq\":1,\"com\":\"COM0\",\"com\":\"COM1\"}".to_vec(),
+        b"{\"seq\":-0,\"com\":\"COM0\"}".to_vec(),
+        b"{\"seq\":NaN,\"x\":-Infinity,\"y\":Infinity}".to_vec(),
+        b"{\"seq\":1,\"com\":\"a\\uD83D\\uDE00b\"}".to_vec(),
+        b"{\"seq\":1,\"com\":\"a\\uD800b\"}".to_vec(),
+        b"{\"seq\":1,\"com\":\"a\xffb\"}".to_vec(),
+        b"{\"seq\":1,\"bad\":1.}".to_vec(),
+        b"{\"seq\":1,\"bad\":1e}".to_vec(),
+        b"{\"seq\":1,\"bad\":01}".to_vec(),
+        b"{\"seq\":1} trailing".to_vec(),
+        b"[1,2,3]".to_vec(),
+        b"\xff{\"seq\":1}".to_vec(),
+        deep_ok.into_bytes(),
+        deep_over.into_bytes(),
+        big_pos.into_bytes(),
+        big_neg.into_bytes(),
+        big_float.into_bytes(),
+    ];
+    for raw in &cases {
+        for com in [None, Some("COM0"), Some("a😀b"), Some("a\u{fffd}b")] {
+            for chunk_len in [1usize, 3, raw.len().max(1)] {
+                let mut cls = StreamLineClassifier::new(com);
+                for ch in raw.chunks(chunk_len) {
+                    cls.feed(ch);
+                }
+                let got = cls.finish();
+                let want = match slow_line(raw) {
+                    SlowLine::Empty => StreamClass::Empty,
+                    SlowLine::NotDict => StreamClass::NotDict,
+                    SlowLine::Dict(row) => {
+                        let seq = match row.get("seq") {
+                            None => SeqTok::Missing,
+                            Some(PyValue::Int(PyInt::Small(v))) => SeqTok::Small(*v),
+                            Some(PyValue::Int(PyInt::Big(s))) if s.starts_with('-') => SeqTok::BigNeg,
+                            Some(PyValue::Int(PyInt::Big(_))) => SeqTok::BigPos,
+                            Some(other) => {
+                                assert!(py_int_as_i128(other).is_none());
+                                SeqTok::NotInt
+                            }
+                        };
+                        let com_matches = match com {
+                            None => true,
+                            Some(w) => row.get("com").and_then(PyValue::as_str) == Some(w),
+                        };
+                        StreamClass::Dict { seq, com_matches }
+                    }
+                };
+                assert_eq!(
+                    got, want,
+                    "raw={:?} com={com:?} chunk={chunk_len}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+        }
+    }
+}
