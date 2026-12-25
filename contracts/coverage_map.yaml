@@ -1623,6 +1623,28 @@ entries:
     - cargo:sw-core::v053_single_handle::v053_rig_is_not_quiet_while_retired_handle_is_closing
     - cargo:sw-core::v053_single_handle::v053_retarget_interrupting_open_is_not_reopened_by_late_actor
     owner_phase: P7
+  bc:BC-47:
+    nodeids:
+    - cargo:sw-core::v053_fr_core::c1_after_joined_auto_reprobe_rescue_lease_opens
+    - cargo:sw-core::v053_fr_core::c1_after_joined_auto_reprobe_self_test_is_usable
+    - cargo:sw-core::v053_fr_core::c1_after_ready_auto_reprobe_later_prompt_timeout_reprobes_again
+    - cargo:sw-core::v053_fr_core::c1_attach_run_finished_after_state_left_attaching_is_taken
+    - cargo:sw-core::v053_fr_core::c1_auto_reprobe_joiners_replied_once_and_no_residual_run
+    - cargo:sw-core::v053_fr_core::c1_manual_reprobe_in_flight_then_stop_replies_once
+    - cargo:sw-core::v053_fr_core::c1_reboot_recovery_run_never_residual
+    - cargo:sw-core::v053_fr_core::c2_bind_stall_from_ready_flushes_queue_keeps_running_command
+    - cargo:sw-core::v053_fr_core::c2_command_outcomes_leaving_ready_flush_once
+    - cargo:sw-core::v053_fr_core::c2_flashing_flushes_probe_window_queue_as_flashing_busy
+    - cargo:sw-core::v053_fr_core::c2_flashing_unregisters_and_ready_restore_reregisters
+    - cargo:sw-core::v053_fr_core::c2_human_reboot_promote_flushes_queue
+    - cargo:sw-core::v053_fr_core::c2_mark_attach_stalled_from_ready_flushes_queue_keeps_running_command
+    - cargo:sw-core::v053_fr_core::c2_ready_reconfirm_credentials_unresolved_at_start_unregisters_queue
+    - cargo:sw-core::v053_fr_core::c2_ready_reconfirm_failure_unregisters_queue
+    - cargo:sw-core::v053_fr_core::c2_stop_from_ready_flushes_once_and_rejects_lines_during_drain
+    - cargo:sw-core::v053_fr_core::c3_same_connection_op_panic_still_attaches
+    - cargo:sw-core::v053_fr_core::c3_stale_op_panic_after_new_connection_ready_keeps_ready_and_queue
+    - cargo:sw-core::v053_fr_core::c3_stale_op_panic_after_stop_keeps_detached
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4286,6 +4308,7 @@ l1_only_approvals:
   "bc:BC-43": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-43 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-44": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-44 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-45": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-45 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-47": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-47 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

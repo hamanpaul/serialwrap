@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use sw_core::arbiter::CommandRegistry;
 use sw_core::drain::{StopId, WorkerStoppedReceipt};
 use sw_core::file_transfer::templates as t;
 use sw_core::file_transfer::OpTransferPort;
-use sw_core::mailbox::{ControlEvent, DataEvent};
+use sw_core::mailbox::ControlEvent;
 use sw_core::op_runner::OpCtx;
 use sw_core::resources::RX_WINDOW_MAX_CHARS;
 use sw_core::session_core::OpGrant;
@@ -262,7 +262,7 @@ pub struct PortRig {
     pub grant: OpGrant,
     pub cancel: RunCancel,
     worker: Option<IoWorker>,
-    ctl_tx: Sender<ControlEvent>,
+    ctl_tx: sw_core::mailbox::ControlSender,
     receipts: Receiver<ReceiptAt>,
     stop: Arc<AtomicBool>,
 }
@@ -427,9 +427,9 @@ impl PortRig {
         let fence = Fence::new();
         fence.with(|f| f.active_epoch = Some(EPOCH));
 
-        let (data_tx, data_rx) = crossbeam_channel::bounded::<DataEvent>(1024);
+        let (data_tx, data_rx) = sw_core::mailbox::data_channel(1024);
         std::thread::spawn(move || for _ in data_rx.iter() {});
-        let (ctl_tx, ctl_rx) = crossbeam_channel::bounded::<ControlEvent>(1024);
+        let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(1024);
         let (receipt_tx, receipts) = crossbeam_channel::bounded::<ReceiptAt>(4);
         {
             let wal = Arc::clone(&wal);

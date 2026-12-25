@@ -9,8 +9,8 @@
 //!   外部原地改寫中間的列而上述各項都不變時不保證察覺（W10）。
 
 use sw_pal::{FileIdentity, PalResult, WalFs, WalReadFile};
-use sw_proto::pycompat::{decode_utf8_replace, py_strip};
-use sw_proto::pyjson::{loads, PyDict, PyInt, PyValue};
+use sw_proto::pycompat::{decode_utf8_replace, py_is_space, py_strip};
+use sw_proto::pyjson::{loads, PyDict, PyInt, PyValue, JSON_MAX_DEPTH};
 
 use std::path::Path;
 
@@ -547,23 +547,912 @@ fn selected_row(raw: &[u8], com: Option<&str>) -> Option<(PyDict, i128)> {
 }
 
 // ---------------------------------------------------------------------------
-// 分塊讀取器。
+// ---------------------------------------------------------------------------
+// 固定記憶體串流列分類器（FR-io-05／W4）：跨塊維護 JSON 驗證、頂層 seq 與 com，
+// 配置大小與單列長度無關，語意與 0.5.2 `decode_utf8_replace`＋`py_strip`＋`loads` 完全相同。
 // ---------------------------------------------------------------------------
 
-/// 由 `start` 往後讀到 `end`（查詢開始時的長度），逐列交出 `(列位移, 列內容, 是否以 \n 結尾)`；列不含 `\n`。
-/// 檔尾沒有 `\n` 的段落也是一列（同 `split(b'\n')`），空的最後段落略過（空列本來就不走訪）。
+/// 串流分類結果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StreamClass {
+    Empty,
+    NotDict,
+    Dict {
+        seq: SeqTok,
+        /// `wanted_com` 為 `None` 時恆為 `true`；否則為頂層 `com` 是否為字串且等於 `wanted_com`。
+        com_matches: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StrMode {
+    KeyTop,
+    KeyNested,
+    ValCom,
+    ValDiscard,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopField {
+    None,
+    Seq,
+    Com,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumKind {
+    Minus,
+    Zero,
+    Int,
+    Dot,
+    Frac,
+    ExpSign,
+    ExpDigitReq,
+    ExpDigits,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SState {
+    LeadingWs,
+    ObjFirstKeyOrEnd,
+    ObjKey,
+    ObjColon,
+    ArrFirstValOrEnd,
+    Value,
+    AfterValue,
+    InString(StrMode),
+    InEscape(StrMode),
+    InUnicode { mode: StrMode, digits: u8, value: u16 },
+    InNumber(NumKind),
+    InLiteral { lit: &'static [u8], pos: u8 },
+    TrailingWs,
+    Invalid,
+}
+
+/// 巢狀容器位元堆疊的 64-bit 字數（涵蓋 `JSON_MAX_DEPTH = 2900`）。
+const DEPTH_WORDS: usize = JSON_MAX_DEPTH / 64 + 1;
+/// 足以容納 `i128::MIN`（40 字元）與緩衝餘裕。
+const NUM_BUF_CAP: usize = 44;
+
+pub(super) struct StreamLineClassifier<'a> {
+    wanted_com: Option<&'a str>,
+    state: SState,
+    stack: [u64; DEPTH_WORDS],
+    depth: usize,
+    top_field: TopField,
+    seq: SeqTok,
+    com_matches: bool,
+    // UTF-8 串流解碼緩衝（僅在 LeadingWs、TrailingWs、KeyTop、ValCom 使用）。
+    utf8_buf: [u8; 4],
+    utf8_len: u8,
+    // 頂層鍵比對（只需要辨識 "seq"／"com"，最多 3 bytes）。
+    key_buf: [u8; 4],
+    key_len: u8,
+    key_over: bool,
+    // 頂層 com 值串流比對。
+    com_pos: usize,
+    com_failed: bool,
+    // 字串 \uXXXX 高代理等待配對。
+    pending_hi: Option<u16>,
+    // 頂層 seq 數字擷取。
+    capture_seq: bool,
+    num_buf: [u8; NUM_BUF_CAP],
+    num_len: u8,
+    num_neg: bool,
+    num_is_float: bool,
+    num_overflow: bool,
+}
+
+impl<'a> StreamLineClassifier<'a> {
+    pub(super) fn new(com: Option<&'a str>) -> Self {
+        let wanted = wanted_com(com);
+        Self {
+            wanted_com: wanted,
+            state: SState::LeadingWs,
+            stack: [0; DEPTH_WORDS],
+            depth: 0,
+            top_field: TopField::None,
+            seq: SeqTok::Missing,
+            com_matches: wanted.is_none(),
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            key_buf: [0; 4],
+            key_len: 0,
+            key_over: false,
+            com_pos: 0,
+            com_failed: false,
+            pending_hi: None,
+            capture_seq: false,
+            num_buf: [0; NUM_BUF_CAP],
+            num_len: 0,
+            num_neg: false,
+            num_is_float: false,
+            num_overflow: false,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_invalid(&self) -> bool {
+        self.state == SState::Invalid
+    }
+
+    #[inline]
+    fn push_container(&mut self, is_object: bool) -> bool {
+        if self.depth >= JSON_MAX_DEPTH {
+            return false;
+        }
+        let idx = self.depth;
+        let bit = 1u64 << (idx & 63);
+        if is_object {
+            self.stack[idx >> 6] |= bit;
+        } else {
+            self.stack[idx >> 6] &= !bit;
+        }
+        self.depth += 1;
+        true
+    }
+
+    #[inline]
+    fn top_is_object(&self) -> bool {
+        let idx = self.depth - 1;
+        (self.stack[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    fn finish_non_str_non_num_value(&mut self) {
+        if self.depth == 1 {
+            match self.top_field {
+                TopField::Seq => self.seq = SeqTok::NotInt,
+                TopField::Com if self.wanted_com.is_some() => self.com_matches = false,
+                _ => {}
+            }
+            self.top_field = TopField::None;
+        }
+    }
+
+    fn finish_number_value(&mut self) {
+        if self.depth == 1 {
+            match self.top_field {
+                TopField::Seq => {
+                    self.seq = if self.num_is_float {
+                        SeqTok::NotInt
+                    } else if !self.num_overflow {
+                        match std::str::from_utf8(&self.num_buf[..self.num_len as usize])
+                            .ok()
+                            .and_then(|s| s.parse::<i128>().ok())
+                        {
+                            Some(v) => SeqTok::Small(v),
+                            None if self.num_neg => SeqTok::BigNeg,
+                            None => SeqTok::BigPos,
+                        }
+                    } else if self.num_neg {
+                        SeqTok::BigNeg
+                    } else {
+                        SeqTok::BigPos
+                    };
+                }
+                TopField::Com if self.wanted_com.is_some() => self.com_matches = false,
+                _ => {}
+            }
+            self.top_field = TopField::None;
+        }
+        self.capture_seq = false;
+    }
+
+    #[inline]
+    fn push_num_byte(&mut self, b: u8) {
+        if self.capture_seq && !self.num_is_float && !self.num_overflow {
+            let len = self.num_len as usize;
+            if len < NUM_BUF_CAP {
+                self.num_buf[len] = b;
+                self.num_len += 1;
+            } else {
+                self.num_overflow = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn emit_captured_char(&mut self, mode: StrMode, ch: char) {
+        let mut tmp = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+        match mode {
+            StrMode::KeyTop => {
+                if !self.key_over {
+                    let len = self.key_len as usize;
+                    if len + encoded.len() <= 3 {
+                        self.key_buf[len..len + encoded.len()].copy_from_slice(encoded);
+                        self.key_len += encoded.len() as u8;
+                    } else {
+                        self.key_over = true;
+                    }
+                }
+            }
+            StrMode::ValCom => {
+                if !self.com_failed {
+                    if let Some(wanted) = self.wanted_com {
+                        let wb = wanted.as_bytes();
+                        if self.com_pos + encoded.len() <= wb.len()
+                            && &wb[self.com_pos..self.com_pos + encoded.len()] == encoded
+                        {
+                            self.com_pos += encoded.len();
+                        } else {
+                            self.com_failed = true;
+                        }
+                    }
+                }
+            }
+            StrMode::KeyNested | StrMode::ValDiscard => {}
+        }
+    }
+
+    #[inline]
+    fn flush_pending_hi(&mut self, mode: StrMode) {
+        if self.pending_hi.take().is_some() {
+            self.emit_captured_char(mode, char::REPLACEMENT_CHARACTER);
+        }
+    }
+
+    /// 沖刷 UTF-8 緩衝；`flush_incomplete` 為真時把未完成序列也視為 U+FFFD（遇跳脫或結束引號時）。
+    fn drain_utf8_in_string(&mut self, mode: StrMode, flush_incomplete: bool) {
+        while self.utf8_len > 0 {
+            let len = self.utf8_len as usize;
+            let copy = self.utf8_buf;
+            match std::str::from_utf8(&copy[..len]) {
+                Ok(s) => {
+                    self.utf8_len = 0;
+                    for ch in s.chars() {
+                        self.emit_captured_char(mode, ch);
+                    }
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        self.utf8_buf.copy_within(valid..len, 0);
+                        self.utf8_len = (len - valid) as u8;
+                        for ch in std::str::from_utf8(&copy[..valid]).unwrap().chars() {
+                            self.emit_captured_char(mode, ch);
+                        }
+                        continue;
+                    }
+                    let Some(skip) = e.error_len().or(flush_incomplete.then_some(len)) else {
+                        break;
+                    };
+                    self.utf8_buf.copy_within(skip..len, 0);
+                    self.utf8_len = (len - skip) as u8;
+                    self.emit_captured_char(mode, char::REPLACEMENT_CHARACTER);
+                }
+            }
+        }
+    }
+
+    fn flush_utf8_in_string(&mut self, mode: StrMode) {
+        self.drain_utf8_in_string(mode, true);
+    }
+
+    /// 在 `KeyTop`／`ValCom` 模式下送入一個 >= 0x80 的原始位元組，比照 `decode_utf8_replace` 串流解碼。
+    fn feed_utf8_byte_in_string(&mut self, mode: StrMode, b: u8) {
+        self.flush_pending_hi(mode);
+        let len = self.utf8_len as usize;
+        self.utf8_buf[len] = b;
+        self.utf8_len += 1;
+        self.drain_utf8_in_string(mode, false);
+    }
+
+    /// 在 `LeadingWs`／`TrailingWs` 狀態處理一個位元組（支援 `py_strip` 的全部 Unicode 空白）。
+    fn feed_outer_ws(&mut self, b: u8, leading: bool) {
+        if self.utf8_len == 0 && b < 0x80 {
+            if py_is_space(b as char) {
+                return;
+            }
+            if leading && b == b'{' {
+                let _ = self.push_container(true);
+                self.state = SState::ObjFirstKeyOrEnd;
+            } else {
+                self.state = SState::Invalid;
+            }
+            return;
+        }
+        let len = self.utf8_len as usize;
+        if len >= 4 {
+            self.state = SState::Invalid;
+            return;
+        }
+        self.utf8_buf[len] = b;
+        self.utf8_len += 1;
+        match std::str::from_utf8(&self.utf8_buf[..self.utf8_len as usize]) {
+            Ok(s) => {
+                let ch = s.chars().next().unwrap();
+                self.utf8_len = 0;
+                if !py_is_space(ch) {
+                    self.state = SState::Invalid;
+                }
+            }
+            Err(e) => {
+                if e.error_len().is_some() {
+                    // 非法 UTF-8 轉為 U+FFFD，非空白也非 `{`。
+                    self.state = SState::Invalid;
+                }
+            }
+        }
+    }
+
+    fn finish_string(&mut self, mode: StrMode) {
+        match mode {
+            StrMode::KeyTop => {
+                self.flush_utf8_in_string(mode);
+                self.flush_pending_hi(mode);
+                self.top_field = if !self.key_over {
+                    match &self.key_buf[..self.key_len as usize] {
+                        b"seq" => TopField::Seq,
+                        b"com" => TopField::Com,
+                        _ => TopField::Other,
+                    }
+                } else {
+                    TopField::Other
+                };
+                self.state = SState::ObjColon;
+            }
+            StrMode::KeyNested => {
+                self.state = SState::ObjColon;
+            }
+            StrMode::ValCom => {
+                self.flush_utf8_in_string(mode);
+                self.flush_pending_hi(mode);
+                if let Some(wanted) = self.wanted_com {
+                    self.com_matches = !self.com_failed && self.com_pos == wanted.len();
+                }
+                self.top_field = TopField::None;
+                self.state = SState::AfterValue;
+            }
+            StrMode::ValDiscard => {
+                self.finish_non_str_non_num_value();
+                self.state = SState::AfterValue;
+            }
+        }
+    }
+
+    fn start_key_string(&mut self) {
+        if self.depth == 1 {
+            self.key_len = 0;
+            self.key_over = false;
+            self.utf8_len = 0;
+            self.pending_hi = None;
+            self.state = SState::InString(StrMode::KeyTop);
+        } else {
+            self.state = SState::InString(StrMode::KeyNested);
+        }
+    }
+
+    pub(super) fn feed(&mut self, chunk: &[u8]) {
+        if self.state == SState::Invalid {
+            return;
+        }
+        let mut i = 0usize;
+        while i < chunk.len() {
+            // 熱路徑：不需擷取內容的字串以 8-byte SWAR 一次跳過一般位元組。
+            if let SState::InString(mode @ (StrMode::ValDiscard | StrMode::KeyNested)) = self.state
+            {
+                while i + 8 <= chunk.len() {
+                    let mask = string_special_mask(word(chunk, i));
+                    if mask != 0 {
+                        i += (mask.trailing_zeros() / 8) as usize;
+                        break;
+                    }
+                    i += 8;
+                }
+                if i >= chunk.len() {
+                    break;
+                }
+                let b = chunk[i];
+                i += 1;
+                match b {
+                    b'"' => self.finish_string(mode),
+                    b'\\' => self.state = SState::InEscape(mode),
+                    0..=0x1f => {
+                        self.state = SState::Invalid;
+                        return;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            let b = chunk[i];
+            i += 1;
+            self.step(b);
+            if self.state == SState::Invalid {
+                return;
+            }
+        }
+    }
+
+    fn step(&mut self, b: u8) {
+        loop {
+            match self.state {
+                SState::Invalid => return,
+                SState::LeadingWs => {
+                    self.feed_outer_ws(b, true);
+                    return;
+                }
+                SState::TrailingWs => {
+                    self.feed_outer_ws(b, false);
+                    return;
+                }
+                SState::ObjFirstKeyOrEnd => {
+                    if matches!(b, b' ' | b'\t' | b'\r') {
+                        return;
+                    }
+                    match b {
+                        b'}' => {
+                            self.depth -= 1;
+                            if self.depth == 0 {
+                                self.utf8_len = 0;
+                                self.state = SState::TrailingWs;
+                            } else {
+                                self.finish_non_str_non_num_value();
+                                self.state = SState::AfterValue;
+                            }
+                        }
+                        b'"' => self.start_key_string(),
+                        _ => self.state = SState::Invalid,
+                    }
+                    return;
+                }
+                SState::ObjKey => {
+                    if matches!(b, b' ' | b'\t' | b'\r') {
+                        return;
+                    }
+                    if b == b'"' {
+                        self.start_key_string();
+                    } else {
+                        self.state = SState::Invalid;
+                    }
+                    return;
+                }
+                SState::ObjColon => {
+                    if matches!(b, b' ' | b'\t' | b'\r') {
+                        return;
+                    }
+                    if b == b':' {
+                        self.state = SState::Value;
+                    } else {
+                        self.state = SState::Invalid;
+                    }
+                    return;
+                }
+                SState::ArrFirstValOrEnd => {
+                    if matches!(b, b' ' | b'\t' | b'\r') {
+                        return;
+                    }
+                    if b == b']' {
+                        self.depth -= 1;
+                        self.finish_non_str_non_num_value();
+                        self.state = SState::AfterValue;
+                        return;
+                    }
+                    self.state = SState::Value;
+                    // 以 Value 狀態重處理同一個 byte。
+                }
+                SState::Value => {
+                    if matches!(b, b' ' | b'\t' | b'\r') {
+                        return;
+                    }
+                    match b {
+                        b'"' => {
+                            if self.depth == 1
+                                && self.top_field == TopField::Com
+                                && self.wanted_com.is_some()
+                            {
+                                self.com_pos = 0;
+                                self.com_failed = false;
+                                self.utf8_len = 0;
+                                self.pending_hi = None;
+                                self.state = SState::InString(StrMode::ValCom);
+                            } else {
+                                self.state = SState::InString(StrMode::ValDiscard);
+                            }
+                        }
+                        b'{' => {
+                            if self.push_container(true) {
+                                self.state = SState::ObjFirstKeyOrEnd;
+                            } else {
+                                self.state = SState::Invalid;
+                            }
+                        }
+                        b'[' => {
+                            if self.push_container(false) {
+                                self.state = SState::ArrFirstValOrEnd;
+                            } else {
+                                self.state = SState::Invalid;
+                            }
+                        }
+                        b't' => self.state = SState::InLiteral { lit: b"rue", pos: 0 },
+                        b'f' => self.state = SState::InLiteral { lit: b"alse", pos: 0 },
+                        b'n' => self.state = SState::InLiteral { lit: b"ull", pos: 0 },
+                        b'N' => self.state = SState::InLiteral { lit: b"aN", pos: 0 },
+                        b'I' => {
+                            self.state = SState::InLiteral {
+                                lit: b"nfinity",
+                                pos: 0,
+                            }
+                        }
+                        b'-' => {
+                            self.capture_seq = self.depth == 1 && self.top_field == TopField::Seq;
+                            self.num_len = 0;
+                            self.num_neg = true;
+                            self.num_is_float = false;
+                            self.num_overflow = false;
+                            self.push_num_byte(b'-');
+                            self.state = SState::InNumber(NumKind::Minus);
+                        }
+                        b'0' => {
+                            self.capture_seq = self.depth == 1 && self.top_field == TopField::Seq;
+                            self.num_len = 0;
+                            self.num_neg = false;
+                            self.num_is_float = false;
+                            self.num_overflow = false;
+                            self.push_num_byte(b'0');
+                            self.state = SState::InNumber(NumKind::Zero);
+                        }
+                        b'1'..=b'9' => {
+                            self.capture_seq = self.depth == 1 && self.top_field == TopField::Seq;
+                            self.num_len = 0;
+                            self.num_neg = false;
+                            self.num_is_float = false;
+                            self.num_overflow = false;
+                            self.push_num_byte(b);
+                            self.state = SState::InNumber(NumKind::Int);
+                        }
+                        _ => self.state = SState::Invalid,
+                    }
+                    return;
+                }
+                SState::AfterValue => {
+                    if matches!(b, b' ' | b'\t' | b'\r') {
+                        return;
+                    }
+                    let is_obj = self.top_is_object();
+                    match b {
+                        b',' => {
+                            self.state = if is_obj { SState::ObjKey } else { SState::Value };
+                        }
+                        b'}' if is_obj => {
+                            self.depth -= 1;
+                            if self.depth == 0 {
+                                self.utf8_len = 0;
+                                self.state = SState::TrailingWs;
+                            } else {
+                                self.finish_non_str_non_num_value();
+                                self.state = SState::AfterValue;
+                            }
+                        }
+                        b']' if !is_obj => {
+                            self.depth -= 1;
+                            self.finish_non_str_non_num_value();
+                            self.state = SState::AfterValue;
+                        }
+                        _ => self.state = SState::Invalid,
+                    }
+                    return;
+                }
+                SState::InString(mode) => {
+                    match b {
+                        b'"' => self.finish_string(mode),
+                        b'\\' => {
+                            if matches!(mode, StrMode::KeyTop | StrMode::ValCom) {
+                                self.flush_utf8_in_string(mode);
+                            }
+                            self.state = SState::InEscape(mode);
+                        }
+                        0..=0x1f => self.state = SState::Invalid,
+                        0x20..=0x7f => {
+                            if matches!(mode, StrMode::KeyTop | StrMode::ValCom) {
+                                self.flush_utf8_in_string(mode);
+                                self.flush_pending_hi(mode);
+                                self.emit_captured_char(mode, b as char);
+                                // 超過比對目標即切回快速略過，避免對超長鍵或非目標 com 做多餘工作。
+                                if mode == StrMode::KeyTop && self.key_over {
+                                    self.state = SState::InString(StrMode::KeyNested);
+                                    // 仍須把頂層欄位標成 Other（KeyNested 結束會直接進 ObjColon）。
+                                    self.top_field = TopField::Other;
+                                } else if mode == StrMode::ValCom && self.com_failed {
+                                    self.com_matches = false;
+                                    self.top_field = TopField::None;
+                                    self.state = SState::InString(StrMode::ValDiscard);
+                                }
+                            }
+                        }
+                        _ => {
+                            if matches!(mode, StrMode::KeyTop | StrMode::ValCom) {
+                                self.feed_utf8_byte_in_string(mode, b);
+                            }
+                        }
+                    }
+                    return;
+                }
+                SState::InEscape(mode) => {
+                    if b == b'u' {
+                        self.state = SState::InUnicode {
+                            mode,
+                            digits: 0,
+                            value: 0,
+                        };
+                        return;
+                    }
+                    let unescaped = match b {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\x08',
+                        b'f' => '\x0c',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        _ => {
+                            self.state = SState::Invalid;
+                            return;
+                        }
+                    };
+                    if matches!(mode, StrMode::KeyTop | StrMode::ValCom) {
+                        self.flush_pending_hi(mode);
+                        self.emit_captured_char(mode, unescaped);
+                    }
+                    self.state = SState::InString(mode);
+                    return;
+                }
+                SState::InUnicode {
+                    mode,
+                    digits,
+                    value,
+                } => {
+                    let nibble = match b {
+                        b'0'..=b'9' => b - b'0',
+                        b'a'..=b'f' => b - b'a' + 10,
+                        b'A'..=b'F' => b - b'A' + 10,
+                        _ => {
+                            self.state = SState::Invalid;
+                            return;
+                        }
+                    };
+                    let next = (value << 4) | u16::from(nibble);
+                    if digits + 1 < 4 {
+                        self.state = SState::InUnicode {
+                            mode,
+                            digits: digits + 1,
+                            value: next,
+                        };
+                        return;
+                    }
+                    if matches!(mode, StrMode::KeyTop | StrMode::ValCom) {
+                        if let Some(hi) = self.pending_hi.take() {
+                            if (0xDC00..=0xDFFF).contains(&next) {
+                                let cp = 0x10000
+                                    + (((u32::from(hi) - 0xD800) << 10)
+                                        | (u32::from(next) - 0xDC00));
+                                self.emit_captured_char(mode, char::from_u32(cp).unwrap());
+                            } else {
+                                self.emit_captured_char(mode, char::REPLACEMENT_CHARACTER);
+                                if (0xD800..=0xDBFF).contains(&next) {
+                                    self.pending_hi = Some(next);
+                                } else {
+                                    self.emit_captured_char(
+                                        mode,
+                                        char::from_u32(u32::from(next))
+                                            .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                    );
+                                }
+                            }
+                        } else if (0xD800..=0xDBFF).contains(&next) {
+                            self.pending_hi = Some(next);
+                        } else if (0xDC00..=0xDFFF).contains(&next) {
+                            self.emit_captured_char(mode, char::REPLACEMENT_CHARACTER);
+                        } else {
+                            self.emit_captured_char(
+                                mode,
+                                char::from_u32(u32::from(next))
+                                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+                            );
+                        }
+                    }
+                    self.state = SState::InString(mode);
+                    return;
+                }
+                SState::InLiteral { lit, pos } => {
+                    if b != lit[pos as usize] {
+                        self.state = SState::Invalid;
+                        return;
+                    }
+                    let next = pos + 1;
+                    if usize::from(next) == lit.len() {
+                        self.finish_non_str_non_num_value();
+                        self.state = SState::AfterValue;
+                    } else {
+                        self.state = SState::InLiteral { lit, pos: next };
+                    }
+                    return;
+                }
+                SState::InNumber(kind) => match kind {
+                    NumKind::Minus => match b {
+                        b'I' => {
+                            self.capture_seq = false;
+                            self.state = SState::InLiteral {
+                                lit: b"nfinity",
+                                pos: 0,
+                            };
+                            return;
+                        }
+                        b'0' => {
+                            self.push_num_byte(b'0');
+                            self.state = SState::InNumber(NumKind::Zero);
+                            return;
+                        }
+                        b'1'..=b'9' => {
+                            self.push_num_byte(b);
+                            self.state = SState::InNumber(NumKind::Int);
+                            return;
+                        }
+                        _ => {
+                            self.state = SState::Invalid;
+                            return;
+                        }
+                    },
+                    NumKind::Zero => match b {
+                        b'.' => {
+                            self.num_is_float = true;
+                            self.state = SState::InNumber(NumKind::Dot);
+                            return;
+                        }
+                        b'e' | b'E' => {
+                            self.num_is_float = true;
+                            self.state = SState::InNumber(NumKind::ExpSign);
+                            return;
+                        }
+                        _ => {
+                            self.finish_number_value();
+                            self.state = SState::AfterValue;
+                            // 重處理分隔位元組。
+                        }
+                    },
+                    NumKind::Int => match b {
+                        b'0'..=b'9' => {
+                            self.push_num_byte(b);
+                            return;
+                        }
+                        b'.' => {
+                            self.num_is_float = true;
+                            self.state = SState::InNumber(NumKind::Dot);
+                            return;
+                        }
+                        b'e' | b'E' => {
+                            self.num_is_float = true;
+                            self.state = SState::InNumber(NumKind::ExpSign);
+                            return;
+                        }
+                        _ => {
+                            self.finish_number_value();
+                            self.state = SState::AfterValue;
+                        }
+                    },
+                    NumKind::Dot => {
+                        if b.is_ascii_digit() {
+                            self.state = SState::InNumber(NumKind::Frac);
+                        } else {
+                            self.state = SState::Invalid;
+                        }
+                        return;
+                    }
+                    NumKind::Frac => match b {
+                        b'0'..=b'9' => return,
+                        b'e' | b'E' => {
+                            self.state = SState::InNumber(NumKind::ExpSign);
+                            return;
+                        }
+                        _ => {
+                            self.finish_number_value();
+                            self.state = SState::AfterValue;
+                        }
+                    },
+                    NumKind::ExpSign => match b {
+                        b'+' | b'-' => {
+                            self.state = SState::InNumber(NumKind::ExpDigitReq);
+                            return;
+                        }
+                        b'0'..=b'9' => {
+                            self.state = SState::InNumber(NumKind::ExpDigits);
+                            return;
+                        }
+                        _ => {
+                            self.state = SState::Invalid;
+                            return;
+                        }
+                    },
+                    NumKind::ExpDigitReq => {
+                        if b.is_ascii_digit() {
+                            self.state = SState::InNumber(NumKind::ExpDigits);
+                        } else {
+                            self.state = SState::Invalid;
+                        }
+                        return;
+                    }
+                    NumKind::ExpDigits => {
+                        if b.is_ascii_digit() {
+                            return;
+                        }
+                        self.finish_number_value();
+                        self.state = SState::AfterValue;
+                    }
+                },
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> StreamClass {
+        match self.state {
+            SState::LeadingWs if self.utf8_len == 0 => StreamClass::Empty,
+            SState::TrailingWs if self.utf8_len == 0 && self.depth == 0 => StreamClass::Dict {
+                seq: self.seq,
+                com_matches: self.com_matches,
+            },
+            _ => StreamClass::NotDict,
+        }
+    }
+}
+
+fn stream_row_seq(class: StreamClass) -> Option<i128> {
+    match class {
+        StreamClass::Dict {
+            seq: SeqTok::Small(seq),
+            com_matches: true,
+        } => Some(seq),
+        _ => None,
+    }
+}
+
+fn stream_visible_seq_any_com(class: StreamClass) -> Option<i128> {
+    match class {
+        StreamClass::Dict {
+            seq: SeqTok::Small(seq),
+            ..
+        } => Some(seq),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 固定緩衝分塊讀取器（FR-io-05）。
+// ---------------------------------------------------------------------------
+
+/// `Forward` 產出的單列：短列零拷貝借用緩衝區，超長跨塊列改以串流分類回傳，緩衝區永遠不超過 `block`。
+pub(super) enum ForwardLine<'a> {
+    Inline {
+        offset: u64,
+        bytes: &'a [u8],
+        terminated: bool,
+    },
+    Streamed {
+        offset: u64,
+        len: u64,
+        terminated: bool,
+        /// `track_first_hash` 為真且 `offset == 0` 時為含結尾 `\n` 的 FNV-1a 雜湊。
+        hash: u64,
+        class: StreamClass,
+    },
+}
+
+/// 由 `start` 往後讀到 `end`（查詢開始時的長度），緩衝上限固定為 `block`（FR-io-05／W4）。
 pub(super) struct Forward<'a> {
     file: &'a dyn WalReadFile,
     block: usize,
     pos: u64,
     end: u64,
-    /// 重複使用的緩衝；只有 `buf[..filled]` 是有效資料（避免每塊重新填零）。
+    /// 固定上限 `block` 的重複使用緩衝；只有 `buf[..filled]` 是有效資料。
     buf: Vec<u8>,
     filled: usize,
     /// `buf[0]` 對應的檔案位移。
     buf_start: u64,
     head: usize,
-    scanned: usize,
     eof: bool,
     /// 最後讀到的至多 [`TAIL_ANCHOR_BYTES`] 個 byte。
     tail: Vec<u8>,
@@ -580,7 +1469,6 @@ impl<'a> Forward<'a> {
             filled: 0,
             buf_start: start,
             head: 0,
-            scanned: 0,
             eof: start >= end,
             tail: Vec::new(),
         }
@@ -596,73 +1484,161 @@ impl<'a> Forward<'a> {
         &self.tail
     }
 
-    pub(super) fn next_line(&mut self) -> PalResult<Option<(u64, &[u8], bool)>> {
+    fn read_more_into_buf(&mut self, offset_in_buf: usize) -> PalResult<usize> {
+        let space = self.block - offset_in_buf;
+        let want = usize::try_from(self.end - self.pos)
+            .unwrap_or(usize::MAX)
+            .min(space);
+        if want == 0 {
+            self.eof = true;
+            return Ok(0);
+        }
+        let target_len = offset_in_buf + want;
+        if self.buf.len() < target_len {
+            self.buf.resize(target_len, 0);
+        }
+        let count = self
+            .file
+            .read_at(self.pos, &mut self.buf[offset_in_buf..target_len])?;
+        self.pos += count as u64;
+        push_tail(&mut self.tail, &self.buf[offset_in_buf..offset_in_buf + count]);
+        if count == 0 || self.pos >= self.end {
+            self.eof = true;
+        }
+        Ok(count)
+    }
+
+    pub(super) fn next_line(
+        &mut self,
+        com: Option<&str>,
+        track_first_hash: bool,
+    ) -> PalResult<Option<ForwardLine<'_>>> {
         loop {
-            let data = &self.buf[..self.filled];
-            if let Some(newline) = find_newline(data, self.scanned.max(self.head)) {
-                let start = self.head;
-                self.head = newline + 1;
-                self.scanned = self.head;
-                return Ok(Some((
-                    self.buf_start + start as u64,
-                    &self.buf[start..newline],
-                    true,
-                )));
-            }
-            self.scanned = self.filled;
-            if self.eof {
-                if self.head < self.filled {
+            if self.head < self.filled {
+                if let Some(newline) = find_newline(&self.buf[..self.filled], self.head) {
+                    let start = self.head;
+                    self.head = newline + 1;
+                    return Ok(Some(ForwardLine::Inline {
+                        offset: self.buf_start + start as u64,
+                        bytes: &self.buf[start..newline],
+                        terminated: true,
+                    }));
+                }
+                if self.eof {
                     let start = self.head;
                     self.head = self.filled;
-                    self.scanned = self.head;
-                    return Ok(Some((
-                        self.buf_start + start as u64,
-                        &self.buf[start..self.filled],
-                        false,
-                    )));
+                    return Ok(Some(ForwardLine::Inline {
+                        offset: self.buf_start + start as u64,
+                        bytes: &self.buf[start..self.filled],
+                        terminated: false,
+                    }));
                 }
+                if self.head > 0 {
+                    // 跨塊的短列先壓縮到緩衝開頭，讓長度 <= block 的列仍走 Inline 快速路徑。
+                    self.buf.copy_within(self.head..self.filled, 0);
+                    self.filled -= self.head;
+                    self.buf_start += self.head as u64;
+                    self.head = 0;
+                    let added = self.read_more_into_buf(self.filled)?;
+                    self.filled += added;
+                    continue;
+                }
+                if self.filled < self.block {
+                    let added = self.read_more_into_buf(self.filled)?;
+                    self.filled += added;
+                    continue;
+                }
+                // 整列已超過 `block` 仍未遇到 `\n`：切換串流模式，絕不擴張緩衝區。
+                return self.stream_long_line(com, track_first_hash).map(Some);
+            }
+            if self.eof {
                 return Ok(None);
             }
-            if self.head > 0 {
-                self.buf.copy_within(self.head..self.filled, 0);
-                self.filled -= self.head;
-                self.buf_start += self.head as u64;
-                self.scanned -= self.head;
-                self.head = 0;
-            }
-            let want = usize::try_from(self.end - self.pos)
-                .unwrap_or(usize::MAX)
-                .min(self.block);
-            let old = self.filled;
-            if self.buf.len() < old + want {
-                // 只在需要更大空間（第一塊或跨塊的長列）時才擴充並填零。
-                self.buf.resize(old + want, 0);
-            }
-            let count = self
-                .file
-                .read_at(self.pos, &mut self.buf[old..old + want])?;
-            self.filled = old + count;
-            self.pos += count as u64;
-            push_tail(&mut self.tail, &self.buf[old..old + count]);
-            if count == 0 || self.pos >= self.end {
-                self.eof = true;
-            }
+            self.buf_start = self.pos;
+            self.head = 0;
+            self.filled = self.read_more_into_buf(0)?;
         }
+    }
+
+    fn stream_long_line(
+        &mut self,
+        com: Option<&str>,
+        track_first_hash: bool,
+    ) -> PalResult<ForwardLine<'_>> {
+        let line_offset = self.buf_start;
+        let hash_this = track_first_hash && line_offset == 0;
+        let mut cls = StreamLineClassifier::new(com);
+        let mut line_len = self.filled as u64;
+        let mut hash = if hash_this {
+            fnv1a(FNV_OFFSET, &self.buf[..self.filled])
+        } else {
+            FNV_OFFSET
+        };
+        cls.feed(&self.buf[..self.filled]);
+        self.head = 0;
+        self.filled = 0;
+
+        while !self.eof {
+            let chunk_start = self.pos;
+            let count = self.read_more_into_buf(0)?;
+            if count == 0 {
+                break;
+            }
+            if let Some(newline) = find_newline(&self.buf[..count], 0) {
+                let seg = &self.buf[..newline];
+                line_len += newline as u64;
+                if hash_this {
+                    hash = fnv1a(fnv1a(hash, seg), b"\n");
+                }
+                cls.feed(seg);
+                self.buf_start = chunk_start;
+                self.filled = count;
+                self.head = newline + 1;
+                return Ok(ForwardLine::Streamed {
+                    offset: line_offset,
+                    len: line_len,
+                    terminated: true,
+                    hash,
+                    class: cls.finish(),
+                });
+            }
+            let seg = &self.buf[..count];
+            line_len += count as u64;
+            if hash_this {
+                hash = fnv1a(hash, seg);
+            }
+            cls.feed(seg);
+        }
+
+        Ok(ForwardLine::Streamed {
+            offset: line_offset,
+            len: line_len,
+            terminated: false,
+            hash,
+            class: cls.finish(),
+        })
     }
 }
 
-/// 由 `end` 往前分塊讀，逐列（由後往前）交出列內容；跨塊的列以片段清單串接。
+/// `Backward` 產出的單列：短列借用緩衝區，跨塊列只交出位移範圍 `[start, end)`，不累積 carry 緩衝（FR-io-05）。
+enum BackwardLine<'a> {
+    Inline(&'a [u8]),
+    Span { start: u64, end: u64 },
+}
+
+/// 由 `end` 往前分塊讀，緩衝區固定不超過 `block`。
 struct Backward<'a> {
     file: &'a dyn WalReadFile,
     block: usize,
     /// `[0, pos)` 尚未讀取。
     pos: u64,
     buf: Vec<u8>,
+    /// `buf[0]` 對應的檔案位移。
+    buf_start: u64,
     /// `buf[..cut]` 尚未交出。
     cut: usize,
-    /// 正在組合的列由右而左的片段。
-    carry: Vec<Vec<u8>>,
-    line: Vec<u8>,
+    /// 跨塊列的結尾檔案位移（不含 `\n`）。
+    pending_end: Option<u64>,
     done: bool,
     /// 已讀到內容。
     seen: bool,
@@ -677,69 +1653,131 @@ impl<'a> Backward<'a> {
             block: block.max(1),
             pos: end,
             buf: Vec::new(),
+            buf_start: end,
             cut: 0,
-            carry: Vec::new(),
-            line: Vec::new(),
+            pending_end: None,
             done: false,
             seen: false,
             gap: false,
         }
     }
 
-    fn assemble(&mut self, head: std::ops::Range<usize>) -> &[u8] {
-        self.line.clear();
-        self.line.extend_from_slice(&self.buf[head]);
-        for piece in self.carry.iter().rev() {
-            self.line.extend_from_slice(piece);
-        }
-        self.carry.clear();
-        &self.line
-    }
-
-    fn next_line(&mut self) -> PalResult<Option<&[u8]>> {
+    fn next_line(&mut self) -> PalResult<Option<BackwardLine<'_>>> {
         loop {
             if let Some(newline) = rfind_newline(&self.buf[..self.cut]) {
-                let segment = newline + 1..self.cut;
+                let seg_start = newline + 1;
+                let seg_end = self.cut;
                 self.cut = newline;
-                if self.carry.is_empty() {
-                    return Ok(Some(&self.buf[segment]));
+                if let Some(span_end) = self.pending_end.take() {
+                    return Ok(Some(BackwardLine::Span {
+                        start: self.buf_start + seg_start as u64,
+                        end: span_end,
+                    }));
                 }
-                return Ok(Some(self.assemble(segment)));
+                return Ok(Some(BackwardLine::Inline(&self.buf[seg_start..seg_end])));
             }
             if self.cut > 0 {
-                self.carry.push(self.buf[..self.cut].to_vec());
+                if self.pos == 0 && self.pending_end.is_none() {
+                    let seg_end = self.cut;
+                    self.cut = 0;
+                    self.done = true;
+                    return Ok(Some(BackwardLine::Inline(&self.buf[..seg_end])));
+                }
+                if self.pending_end.is_none() {
+                    self.pending_end = Some(self.buf_start + self.cut as u64);
+                }
                 self.cut = 0;
             }
             if self.pos == 0 {
-                if self.done || self.carry.is_empty() {
-                    self.done = true;
+                if self.done {
                     return Ok(None);
                 }
                 self.done = true;
-                return Ok(Some(self.assemble(0..0)));
+                if let Some(span_end) = self.pending_end.take() {
+                    return Ok(Some(BackwardLine::Span {
+                        start: 0,
+                        end: span_end,
+                    }));
+                }
+                return Ok(None);
             }
             let start = self.pos.saturating_sub(self.block as u64);
             let want = (self.pos - start) as usize;
-            self.buf.clear();
-            self.buf.resize(want, 0);
+            if self.buf.len() < want {
+                self.buf.resize(want, 0);
+            }
             let mut filled = 0;
             while filled < want {
                 let count = self
                     .file
-                    .read_at(start + filled as u64, &mut self.buf[filled..])?;
+                    .read_at(start + filled as u64, &mut self.buf[filled..want])?;
                 if count == 0 {
                     break;
                 }
                 filled += count;
             }
             // 檔案已被外部截短：缺的部分視為不存在。
-            self.buf.truncate(filled);
             self.gap |= self.seen && filled < want;
             self.seen |= filled > 0;
             self.pos = start;
-            self.cut = self.buf.len();
+            self.buf_start = start;
+            self.cut = filled;
         }
     }
+}
+
+/// 以固定 `block` 緩衝串流分類 `[start, end)`；讀取途中檔案被截短（讀不足預期長度）回 `Ok(None)`。
+fn classify_span(
+    file: &dyn WalReadFile,
+    start: u64,
+    end: u64,
+    com: Option<&str>,
+    block: usize,
+) -> PalResult<Option<StreamClass>> {
+    let total = end - start;
+    let chunk_size = usize::try_from(total)
+        .unwrap_or(usize::MAX)
+        .min(block.max(1));
+    let mut buf = vec![0u8; chunk_size];
+    let mut cls = StreamLineClassifier::new(com);
+    let mut offset = start;
+    while offset < end {
+        if cls.is_invalid() {
+            return Ok(Some(StreamClass::NotDict));
+        }
+        let want = usize::try_from(end - offset)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let got = read_full(file, offset, &mut buf[..want])?;
+        if got < want {
+            return Ok(None);
+        }
+        cls.feed(&buf[..got]);
+        offset += got as u64;
+    }
+    Ok(Some(cls.finish()))
+}
+
+/// 依 `block` 分塊讀出已選中的單列 `[start, end)`；讀不足預期長度回 `Ok(None)`。
+fn read_span(
+    file: &dyn WalReadFile,
+    start: u64,
+    end: u64,
+    block: usize,
+) -> PalResult<Option<Vec<u8>>> {
+    let total = usize::try_from(end - start).unwrap_or(usize::MAX);
+    let mut out = vec![0u8; total];
+    let step = block.max(1);
+    let mut filled = 0usize;
+    while filled < total {
+        let want = (total - filled).min(step);
+        let got = read_full(file, start + filled as u64, &mut out[filled..filled + want])?;
+        if got < want {
+            return Ok(None);
+        }
+        filled += got;
+    }
+    Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -758,7 +1796,7 @@ pub(super) fn tail_latest(
 ) -> PalResult<(Vec<PyDict>, bool)> {
     loop {
         let mut back = Backward::new(file, len, block);
-        let found = collect_latest(&mut back, com, limit)?;
+        let found = collect_latest(file, &mut back, com, limit, block)?;
         if !back.gap {
             return Ok(found);
         }
@@ -766,24 +1804,72 @@ pub(super) fn tail_latest(
 }
 
 fn collect_latest(
+    file: &dyn WalReadFile,
     back: &mut Backward<'_>,
     com: Option<&str>,
     limit: usize,
+    block: usize,
 ) -> PalResult<(Vec<PyDict>, bool)> {
     let mut rows = Vec::new();
     let mut truncated = false;
-    while let Some(raw) = back.next_line()? {
-        if row_seq(raw, com).is_none() {
-            continue;
+    while let Some(item) = back.next_line()? {
+        match item {
+            BackwardLine::Inline(raw) => {
+                if row_seq(raw, com).is_none() {
+                    continue;
+                }
+                let Some((row, _)) = selected_row(raw, com) else {
+                    continue;
+                };
+                if rows.len() == limit {
+                    truncated = true;
+                    break;
+                }
+                rows.push(row);
+            }
+            BackwardLine::Span { start, end } => {
+                let span_len = end - start;
+                if span_len <= block as u64 {
+                    // 僅跨塊邊界的短列：一次讀入（上限 block），免重複讀檔。
+                    let Some(raw) = read_span(file, start, end, block)? else {
+                        back.gap = true;
+                        break;
+                    };
+                    if row_seq(&raw, com).is_none() {
+                        continue;
+                    }
+                    let Some((row, _)) = selected_row(&raw, com) else {
+                        continue;
+                    };
+                    if rows.len() == limit {
+                        truncated = true;
+                        break;
+                    }
+                    rows.push(row);
+                } else {
+                    // 超長列（如 64 MiB 損壞尾列或 1 MiB 合法列）：先以固定緩衝分類，確定選中才具現化。
+                    let Some(class) = classify_span(file, start, end, com, block)? else {
+                        back.gap = true;
+                        break;
+                    };
+                    if stream_row_seq(class).is_none() {
+                        continue;
+                    }
+                    if rows.len() == limit {
+                        truncated = true;
+                        break;
+                    }
+                    let Some(raw) = read_span(file, start, end, block)? else {
+                        back.gap = true;
+                        break;
+                    };
+                    let Some((row, _)) = selected_row(&raw, com) else {
+                        continue;
+                    };
+                    rows.push(row);
+                }
+            }
         }
-        let Some((row, _)) = selected_row(raw, com) else {
-            continue;
-        };
-        if rows.len() == limit {
-            truncated = true;
-            break;
-        }
-        rows.push(row);
     }
     rows.reverse();
     Ok((rows, truncated))
@@ -799,23 +1885,82 @@ pub(super) fn tail_range(
     limit: usize,
     block: usize,
 ) -> PalResult<(Vec<PyDict>, bool)> {
+    let (rows, truncated, _) =
+        tail_range_with_first(file, len, start, from, com, limit, block, false)?;
+    Ok((rows, truncated))
+}
+
+/// W2＋FR-io-07：同 [`tail_range`]；`track_first` 為真（須由檔頭 `start == 0` 起掃）時順便記錄第一個
+/// 可見列的 seq（無視 `com` 篩選），供 BC-36 `available_from_seq` 使用而不重複讀檔。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tail_range_with_first(
+    file: &dyn WalReadFile,
+    len: u64,
+    start: u64,
+    from: i128,
+    com: Option<&str>,
+    limit: usize,
+    block: usize,
+    track_first: bool,
+) -> PalResult<(Vec<PyDict>, bool, Option<i128>)> {
     let mut fwd = Forward::new(file, start, len, block);
     let mut rows = Vec::new();
     let mut truncated = false;
-    while let Some((_, raw, _)) = fwd.next_line()? {
-        if row_seq(raw, com).is_none_or(|seq| seq <= from) {
-            continue;
+    let mut first_seen = None;
+    while let Some(item) = fwd.next_line(com, false)? {
+        match item {
+            ForwardLine::Inline { bytes: raw, .. } => {
+                let mut parsed_first: Option<(PyDict, i128)> = None;
+                if track_first && first_seen.is_none() && row_seq(raw, None).is_some() {
+                    if let Some((row, seq)) = selected_row(raw, None) {
+                        first_seen = Some(seq);
+                        parsed_first = Some((row, seq));
+                    }
+                }
+                if row_seq(raw, com).is_none_or(|seq| seq <= from) {
+                    continue;
+                }
+                let Some((row, _)) = parsed_first
+                    .filter(|(row, _)| slow_visible(row, com).is_some())
+                    .or_else(|| selected_row(raw, com))
+                else {
+                    continue;
+                };
+                if rows.len() == limit {
+                    truncated = true;
+                    break;
+                }
+                rows.push(row);
+            }
+            ForwardLine::Streamed {
+                offset,
+                len: line_len,
+                class,
+                ..
+            } => {
+                if track_first && first_seen.is_none() {
+                    if let Some(seq) = stream_visible_seq_any_com(class) {
+                        first_seen = Some(seq);
+                    }
+                }
+                if stream_row_seq(class).is_none_or(|seq| seq <= from) {
+                    continue;
+                }
+                if rows.len() == limit {
+                    truncated = true;
+                    break;
+                }
+                let Some(raw) = read_span(file, offset, offset + line_len, block)? else {
+                    break;
+                };
+                let Some((row, _)) = selected_row(&raw, com) else {
+                    continue;
+                };
+                rows.push(row);
+            }
         }
-        let Some((row, _)) = selected_row(raw, com) else {
-            continue;
-        };
-        if rows.len() == limit {
-            truncated = true;
-            break;
-        }
-        rows.push(row);
     }
-    Ok((rows, truncated))
+    Ok((rows, truncated, first_seen))
 }
 
 /// 由檔頭找第一個會被 0.5.2 走訪的列（`available_from_seq` 的退回掃描）。
@@ -825,10 +1970,19 @@ pub(super) fn first_visible(
     block: usize,
 ) -> PalResult<Option<i128>> {
     let mut fwd = Forward::new(file, 0, len, block);
-    while let Some((_, raw, _)) = fwd.next_line()? {
-        if row_seq(raw, None).is_some() {
-            if let Some((_, seq)) = selected_row(raw, None) {
-                return Ok(Some(seq));
+    while let Some(item) = fwd.next_line(None, false)? {
+        match item {
+            ForwardLine::Inline { bytes: raw, .. } => {
+                if row_seq(raw, None).is_some() {
+                    if let Some((_, seq)) = selected_row(raw, None) {
+                        return Ok(Some(seq));
+                    }
+                }
+            }
+            ForwardLine::Streamed { class, .. } => {
+                if let Some(seq) = stream_visible_seq_any_com(class) {
+                    return Ok(Some(seq));
+                }
             }
         }
     }
@@ -884,6 +2038,18 @@ fn startup_line(raw: &[u8]) -> (bool, Bound, Option<i128>) {
     }
 }
 
+fn startup_stream_class(class: StreamClass) -> (bool, Bound, Option<i128>) {
+    match class {
+        StreamClass::Empty => (false, Bound::None, None),
+        StreamClass::NotDict => (true, Bound::None, None),
+        StreamClass::Dict { seq, .. } => match seq {
+            SeqTok::Missing | SeqTok::NotInt | SeqTok::BigNeg => (true, Bound::None, None),
+            SeqTok::BigPos => (true, Bound::Overflow, None),
+            SeqTok::Small(value) => (true, small_bound(value), Some(value)),
+        },
+    }
+}
+
 fn small_bound(value: i128) -> Bound {
     if value < 0 {
         Bound::None
@@ -892,7 +2058,7 @@ fn small_bound(value: i128) -> Bound {
     }
 }
 
-/// W4：以固定大小緩衝串流掃描現行檔，不建 JSON 物件（壞列等需完整解析者除外），同時建立稀疏索引。
+/// W4：以固定大小緩衝串流掃描現行檔，不建 JSON 物件，配置峰值與單列長度無關，同時建立稀疏索引。
 /// 路徑不存在回 `Ok(None)`；任何讀取錯誤回 `Err`（同 0.5.2 `read_all` 失敗）。
 pub(super) fn startup_scan(
     fs: &dyn WalFs,
@@ -917,7 +2083,7 @@ pub(super) fn startup_scan(
     };
     let mut fwd = Forward::new(&*file, 0, len, block);
     loop {
-        let line = match fwd.next_line() {
+        let line = match fwd.next_line(None, true) {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(error) => {
@@ -925,11 +2091,38 @@ pub(super) fn startup_scan(
                 return Err(error);
             }
         };
-        let (offset, raw, terminated) = line;
-        let (nonempty, bound, visible) = startup_line(raw);
-        if let Some(seq) = visible {
-            index.observe_row(offset, seq, raw, terminated);
-        }
+        let (nonempty, bound) = match line {
+            ForwardLine::Inline {
+                offset,
+                bytes: raw,
+                terminated,
+            } => {
+                let (nonempty, bound, visible) = startup_line(raw);
+                if let Some(seq) = visible {
+                    index.observe_row(offset, seq, raw, terminated);
+                }
+                (nonempty, bound)
+            }
+            ForwardLine::Streamed {
+                offset,
+                len: line_len,
+                terminated,
+                hash,
+                class,
+            } => {
+                let (nonempty, bound, visible) = startup_stream_class(class);
+                if let Some(seq) = visible {
+                    index.observe_row_anchored(
+                        offset,
+                        seq,
+                        line_len + u64::from(terminated),
+                        hash,
+                        terminated,
+                    );
+                }
+                (nonempty, bound)
+            }
+        };
         if !nonempty {
             continue;
         }
@@ -962,8 +2155,6 @@ pub(super) fn startup_scan(
 const TAIL_ANCHOR_BYTES: usize = 64;
 /// 驗證索引位置那一列時的讀取塊大小（一般的列一次就讀完）。
 const ENTRY_BLOCK_BYTES: usize = 4096;
-/// 第一列錨點的長度上限：超過時不記錄，`available_from_seq` 改由檔頭掃描。
-const FIRST_ANCHOR_MAX_BYTES: usize = 64 * 1024;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1006,7 +2197,7 @@ pub(super) struct IndexHint {
     end: u64,
     /// `[0, end)` 最後至多 [`TAIL_ANCHOR_BYTES`] 個 byte。
     tail: Vec<u8>,
-    first: FirstAnchor,
+    pub(super) first: FirstAnchor,
     /// `seq <= from` 的最後一筆索引項 `(位移, seq)`。
     entry: (u64, u64),
 }
@@ -1142,13 +2333,39 @@ impl WalIndex {
         if !self.valid {
             return;
         }
+        let hash = if self.first_pending && offset == 0 && terminated {
+            fnv1a(fnv1a(FNV_OFFSET, line), b"\n")
+        } else {
+            FNV_OFFSET
+        };
+        self.observe_row_anchored(
+            offset,
+            seq,
+            line.len() as u64 + u64::from(terminated),
+            hash,
+            terminated,
+        );
+    }
+
+    /// 觀察到位於 `offset` 的可見列（已由串流掃描算好含 `\n` 長度與雜湊，避免為超長首列配置整列緩衝）。
+    pub(super) fn observe_row_anchored(
+        &mut self,
+        offset: u64,
+        seq: i128,
+        len_with_nl: u64,
+        hash_with_nl: u64,
+        terminated: bool,
+    ) {
+        if !self.valid {
+            return;
+        }
         if self.first_pending {
             self.first_pending = false;
-            if offset == 0 && terminated && line.len() < FIRST_ANCHOR_MAX_BYTES {
+            if offset == 0 && terminated {
                 self.first = Some(FirstAnchor {
                     seq,
-                    len: line.len() as u64 + 1,
-                    hash: fnv1a(fnv1a(FNV_OFFSET, line), b"\n"),
+                    len: len_with_nl,
+                    hash: hash_with_nl,
                 });
             }
         }
@@ -1260,10 +2477,27 @@ fn read_full(file: &dyn WalReadFile, offset: u64, buf: &mut [u8]) -> PalResult<u
     Ok(filled)
 }
 
-/// `[0, first.len)` 的內容是否仍是寫入端記住的第一列。
-fn first_row_matches(file: &dyn WalReadFile, first: FirstAnchor) -> PalResult<bool> {
-    let mut head = vec![0u8; first.len as usize];
-    Ok(read_full(file, 0, &mut head)? == head.len() && fnv1a(FNV_OFFSET, &head) == first.hash)
+/// `[0, first.len)` 的內容是否仍是寫入端記住的第一列：以固定塊大小分塊讀取並累加雜湊，
+/// 不配置與列等長的記憶體（FR-io-06）。
+fn first_row_matches(file: &dyn WalReadFile, first: FirstAnchor, block: usize) -> PalResult<bool> {
+    let chunk_size = usize::try_from(first.len)
+        .unwrap_or(usize::MAX)
+        .min(block.max(1));
+    let mut buf = vec![0u8; chunk_size];
+    let mut offset = 0u64;
+    let mut hash = FNV_OFFSET;
+    while offset < first.len {
+        let want = usize::try_from(first.len - offset)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let got = read_full(file, offset, &mut buf[..want])?;
+        if got < want {
+            return Ok(false);
+        }
+        hash = fnv1a(hash, &buf[..got]);
+        offset += got as u64;
+    }
+    Ok(hash == first.hash)
 }
 
 /// W9：索引位置必須是列首，該列必須能解析且 seq 與索引記錄相同。由前一個 byte（必須是 `\n`）讀起。
@@ -1271,12 +2505,30 @@ fn entry_matches(file: &dyn WalReadFile, hint: &IndexHint, block: usize) -> PalR
     let (offset, seq) = hint.entry;
     let start = offset.saturating_sub(1);
     let mut fwd = Forward::new(file, start, hint.end, block.min(ENTRY_BLOCK_BYTES));
-    if offset > 0 && !matches!(fwd.next_line()?, Some((_, [], true))) {
-        return Ok(false);
+    if offset > 0 {
+        let prev_is_nl = matches!(
+            fwd.next_line(None, false)?,
+            Some(ForwardLine::Inline {
+                bytes: [],
+                terminated: true,
+                ..
+            }) | Some(ForwardLine::Streamed {
+                len: 0,
+                terminated: true,
+                ..
+            })
+        );
+        if !prev_is_nl {
+            return Ok(false);
+        }
     }
-    Ok(fwd
-        .next_line()?
-        .is_some_and(|(_, raw, _)| row_seq(raw, None) == Some(i128::from(seq))))
+    Ok(match fwd.next_line(None, false)? {
+        Some(ForwardLine::Inline { bytes, .. }) => row_seq(bytes, None) == Some(i128::from(seq)),
+        Some(ForwardLine::Streamed { class, .. }) => {
+            stream_row_seq(class) == Some(i128::from(seq))
+        }
+        None => false,
+    })
 }
 
 /// W8：記錄長度之前的尾端是否逐位元組相同。
@@ -1304,7 +2556,7 @@ pub(super) fn tail_indexed(
         return Ok(None);
     }
     let found = tail_range(file, len, hint.entry.0, from, com, limit, block)?;
-    let intact = first_row_matches(file, hint.first)?
+    let intact = first_row_matches(file, hint.first, block)?
         && entry_matches(file, hint, block)?
         && tail_matches(file, hint)?;
     Ok(intact.then_some(found))
@@ -1325,17 +2577,18 @@ pub(super) fn count_range_path(kind: usize) {
     });
 }
 
-/// `available_from_seq`（W3）：第一列的內容仍是寫入端記住的那一列時只讀該列，否則由檔頭掃描；讀取錯誤回 `None`。
+/// `available_from_seq`（W3）：第一列的內容仍是寫入端記住的那一列時只讀該列，否則由檔頭掃描；
+/// 讀取錯誤以 `Err` 傳回，不偽裝成 `Ok(None)`（FR-io-07）。
 pub(super) fn available_with(
     file: &dyn WalReadFile,
     len: u64,
     first: Option<FirstAnchor>,
     block: usize,
-) -> Option<i128> {
+) -> PalResult<Option<i128>> {
     if let Some(first) = first.filter(|first| first.len <= len) {
-        if first_row_matches(file, first).ok()? {
-            return Some(first.seq);
+        if first_row_matches(file, first, block)? {
+            return Ok(Some(first.seq));
         }
     }
-    first_visible(file, len, block).ok().flatten()
+    first_visible(file, len, block)
 }

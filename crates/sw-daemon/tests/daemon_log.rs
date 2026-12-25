@@ -792,6 +792,20 @@ impl FsOps for HeldFs {
             held: self.held.clone(),
         }))
     }
+    fn open_append_private(
+        &self,
+        p: &std::path::Path,
+        mode: u32,
+    ) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        let (inner, size) = self.inner.open_append_private(p, mode)?;
+        Ok((
+            Box::new(HeldAppend {
+                inner,
+                held: self.held.clone(),
+            }),
+            size,
+        ))
+    }
     fn file_size(&self, p: &std::path::Path) -> PalResult<Option<u64>> {
         self.inner.file_size(p)
     }

@@ -1415,7 +1415,7 @@ mod issue311_tests {
         ));
         let fence = Fence::new();
         fence.with(|state| state.active_epoch = Some(EPOCH));
-        let (data_tx, data_rx) = crossbeam_channel::bounded(1);
+        let (data_tx, data_rx) = crate::mailbox::data_channel(1);
         data_tx
             .send(DataEvent::UartRxChunk {
                 epoch: EPOCH,
@@ -1425,7 +1425,7 @@ mod issue311_tests {
                 bytes: vec![0],
             })
             .expect("先填滿 data lane");
-        let (control_tx, control_rx) = crossbeam_channel::bounded::<ControlEvent>(16);
+        let (control_tx, control_rx) = crate::mailbox::control_channel(16);
         let worker = IoWorker::start(
             handle,
             IoWorkerArgs {

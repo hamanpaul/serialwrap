@@ -302,6 +302,15 @@ pub trait FsOps: FsRead {
     fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
         todo!("P7 Task 6")
     }
+    /// 以單一步驟開啟僅限擁有者存取的 append 記錄檔：不存在時以限制權限建立，存在時不取代、不截斷並收緊權限；
+    /// 拒絕符號連結與非一般檔案（目錄、FIFO、裝置等）。回傳 `(handle, 目前檔案大小)`。
+    fn open_append_private(
+        &self,
+        p: &Path,
+        mode: u32,
+    ) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        unimplemented!("open_append_private")
+    }
     /// `open(p, "w")` 截斷後寫入並 close（counter／registry 的 `<path>.tmp`：殘留 tmp 必須被覆寫，不得續寫）。
     fn create_truncate(&self, p: &Path, bytes: &[u8]) -> PalResult<()> {
         todo!("P7 Task 6")

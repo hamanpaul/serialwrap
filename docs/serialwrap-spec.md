@@ -449,6 +449,8 @@ session 因 recovery/re-attach 離開 `READY`（`_on_detached` → `arbiter.unre
 
 所有 detach 類路徑（含 recovery、`session clear`、device release、rebind、熱拔、re-attach 等 `_on_detached` 上游）皆以 `FLUSHED_BY_RECOVERY` 終結未啟動命令；daemon shutdown（`service.stop()`）則用 `FLUSHED_BY_SHUTDOWN`。Rust 0.5.1 起，排隊中、未送出的命令可在 `READY` 後重送；停機時在途的 `self_test`、`recover`、`interactive open`／`send` 也可能回此碼，bytes 可能已送出，須先確認副作用，不得只憑此碼自動重送（BC-06）。
 
+**BC-47（Rust 0.5.3 起）佇列只在 `READY` 註冊**：session 不論因何離開 `READY`，尚未啟動的命令都在離開當下結束並釋放 `pending` 額度，回到 `READY` 後不會補送。除上列路徑外，READY 再確認失敗、bind 的 attach 作業逾時與 bind stall 也以 `FLUSHED_BY_RECOVERY` 終結；轉 `FLASHING` 時以 `FLASHING_BUSY` 終結。非 `READY` 時 console 打的整行立即以 `SESSION_NOT_READY` 拒絕並記 WARNING，不再收下後延後送出。`session recover`／`session attach` 併入進行中的自動重探時，一定會收到恰好一次回覆。
+
 ### 6.5 長命令 keepalive hint
 
 `command.submit` 支援選填的 `expected_duration_s` 參數，用於延長長命令的**總期限**。機制（`SessionManager._execute_command_inner`，`line` 與 `background` 共用）：
