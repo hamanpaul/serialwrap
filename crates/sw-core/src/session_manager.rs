@@ -48,9 +48,9 @@ use crate::alias_registry::{
 use crate::arbiter::CommandRegistry;
 use crate::device_declaration::{is_com_name, is_real_device_declaration, DeviceDirs};
 use crate::generations::EpochAllocator;
-#[cfg(feature = "test-fakes")]
-use crate::mailbox::DataEvent;
-use crate::mailbox::{ControlEvent, ControlSender, DetachReason, Mailbox, OpenFailure, OpenedBridge};
+use crate::mailbox::{
+    ControlEvent, ControlSender, DataEvent, DetachReason, Mailbox, OpenFailure, OpenedBridge,
+};
 use crate::op_runner::{OpCtx, OpOutcome, OpRunner, OpSpec};
 use crate::resources::{
     DRAIN_TIMEOUT_MS, MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP, RX_WINDOW_MAX_CHARS,
