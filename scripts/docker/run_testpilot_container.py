@@ -503,25 +503,81 @@ def _parse_plugin_report(report_json: Path) -> tuple[list[dict[str, Any]], str]:
     return obs, overall
 
 
-def _copy_report_tree(src: Path, dst: Path) -> None:
-    """只複製一般檔與目錄，略過指向 /dev/pts 的 symlink、Unix socket 與裝置節點。"""
-    for root, dirs, files in os.walk(src, followlinks=False):
-        rel = Path(root).relative_to(src)
+def _is_excluded_special(mode: int) -> bool:
+    """只排除已辨認的 symlink、Unix socket、裝置節點與 FIFO（V053-dab4b0c-4）。"""
+    return (
+        stat.S_ISLNK(mode)
+        or stat.S_ISSOCK(mode)
+        or stat.S_ISCHR(mode)
+        or stat.S_ISBLK(mode)
+        or stat.S_ISFIFO(mode)
+    )
+
+
+def _copy_report_tree(src: Path, dst: Path) -> list[str]:
+    """複製報告樹內一般檔與目錄，回傳帶相對路徑的錯誤清單（空清單表示完整匯出）。
+
+    只排除已辨認的 symlink、Unix socket、裝置節點與 FIFO；一般檔或目錄的走訪、stat、建立或複製錯誤
+    一律帶相對路徑記入回傳清單，由呼叫端併入 ``runner_errors`` 令整場彙整 FAIL（V053-dab4b0c-4／T1）。
+    """
+    errors: list[str] = []
+
+    def _rel_str(p: Path) -> str:
+        try:
+            return p.relative_to(src).as_posix()
+        except ValueError:
+            return str(p)
+
+    def _on_walk_error(exc: OSError) -> None:
+        bad = Path(exc.filename) if exc.filename else src
+        errors.append(f"證據目錄走訪失敗（{_rel_str(bad)}）：{type(exc).__name__}: {exc}")
+
+    for root, dirs, files in os.walk(src, followlinks=False, onerror=_on_walk_error):
+        root_path = Path(root)
+        rel = root_path.relative_to(src)
         target_dir = dst / rel
-        target_dir.mkdir(parents=True, exist_ok=True)
-        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            errors.append(f"證據目錄建立失敗（{rel.as_posix()}）：{type(exc).__name__}: {exc}")
+            dirs[:] = []
+            continue
+
+        kept_dirs: list[str] = []
+        for dname in dirs:
+            dpath = root_path / dname
+            try:
+                dst_st = os.lstat(dpath)
+            except OSError as exc:
+                errors.append(f"證據子目錄狀態讀取失敗（{_rel_str(dpath)}）：{type(exc).__name__}: {exc}")
+                continue
+            if _is_excluded_special(dst_st.st_mode):
+                continue
+            if stat.S_ISDIR(dst_st.st_mode):
+                kept_dirs.append(dname)
+            else:
+                errors.append(f"證據項目型別非預期（{_rel_str(dpath)}，mode={oct(dst_st.st_mode)}）")
+        dirs[:] = kept_dirs
+
         for fname in files:
-            src_f = Path(root) / fname
+            src_f = root_path / fname
+            rel_f = _rel_str(src_f)
             try:
                 st = os.lstat(src_f)
-            except OSError:
+            except OSError as exc:
+                errors.append(f"證據檔案狀態讀取失敗（{rel_f}）：{type(exc).__name__}: {exc}")
+                continue
+            if _is_excluded_special(st.st_mode):
                 continue
             if not stat.S_ISREG(st.st_mode):
+                errors.append(f"證據項目型別非預期（{rel_f}，mode={oct(st.st_mode)}）")
                 continue
             try:
                 shutil.copy2(src_f, target_dir / fname)
-            except OSError:
-                continue
+            except OSError as exc:
+                errors.append(f"證據檔案複製失敗（{rel_f}）：{type(exc).__name__}: {exc}")
+
+    return errors
 
 
 def _run_plugin_cases(
@@ -565,9 +621,17 @@ def _run_plugin_cases(
     dst_dir = raw_out / "plugin-report"
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
-    _copy_report_tree(rep_dir, dst_dir)
-    obs, rep_overall = _parse_plugin_report(after[0])
-    errs: list[str] = []
+    copy_errs = _copy_report_tree(rep_dir, dst_dir)
+    errs: list[str] = list(copy_errs)
+    exported_report = dst_dir / "report.json"
+    if not exported_report.is_file():
+        errs.append(f"{plugin_name} 匯出報告缺少 report.json（未完成匯出，拒絕改讀容器原檔）")
+        return [], int(cp.returncode) or 3, errs
+    try:
+        obs, rep_overall = _parse_plugin_report(exported_report)
+    except (OSError, ValueError) as exc:
+        errs.append(f"{plugin_name} 匯出報告 report.json 無法解析：{type(exc).__name__}: {exc}")
+        return [], int(cp.returncode) or 3, errs
     has_bad_row = any(o.get("status") in ("FAIL", "SKIP") for o in obs)
     if (int(cp.returncode) != 0 or (rep_overall and rep_overall != "PASS")) and not has_bad_row:
         errs.append(
@@ -760,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
             observations.extend(rel_obs)
             runner_errors.extend(rel_errs)
 
-        rc = 0
+        rc = 1 if runner_errors else 0
         return rc
     except Exception as exc:  # noqa: BLE001 - 執行器自身的任何失敗都要寫進子報告
         runner_errors.append(f"{type(exc).__name__}: {exc}")

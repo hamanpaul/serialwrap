@@ -2057,3 +2057,166 @@ sys.exit(0)
     assert rc_bad == 1
     rep_bad = json.loads((out_bad / "testpilot-report.json").read_text(encoding="utf-8"))
     assert rep_bad["overall"] == "FAIL", rep_bad
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_dab4b0c_4_copy_report_tree_reports_regular_and_walk_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-dab4b0c-4：_copy_report_tree 只略過已辨認特殊節點；一般檔複製／stat／目錄走訪錯誤須帶相對路徑回報。"""
+    import stat
+
+    runner = _load_container_runner_mod()
+    src = tmp_path / "src"
+    (src / "p0-doctor").mkdir(parents=True)
+    (src / "report.json").write_text('{"overall": "PASS"}\n', encoding="utf-8")
+    (src / "p0-doctor" / "doctor.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (src / "p0-doctor" / "pts-link").write_text("placeholder", encoding="utf-8")
+    (src / "p0-doctor" / "sock-node").write_text("placeholder", encoding="utf-8")
+    (src / "p0-doctor" / "chr-node").write_text("placeholder", encoding="utf-8")
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path):
+        name = Path(path).name
+        st = real_lstat(path)
+        if name == "pts-link":
+            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777)
+        if name == "sock-node":
+            return SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600)
+        if name == "chr-node":
+            return SimpleNamespace(st_mode=stat.S_IFCHR | 0o600)
+        return st
+
+    monkeypatch.setattr(runner.os, "lstat", fake_lstat)
+
+    # 1) 正常複製：一般檔複製成功，已辨認 symlink／socket／char device 靜默略過且零錯誤
+    dst_ok = tmp_path / "dst-ok"
+    errs_ok = runner._copy_report_tree(src, dst_ok)
+    assert errs_ok == [], errs_ok
+    assert (dst_ok / "report.json").is_file()
+    assert (dst_ok / "p0-doctor" / "doctor.json").is_file()
+    assert not (dst_ok / "p0-doctor" / "pts-link").exists()
+    assert not (dst_ok / "p0-doctor" / "sock-node").exists()
+    assert not (dst_ok / "p0-doctor" / "chr-node").exists()
+
+    # 2) 注入一般檔複製 PermissionError → 必須帶相對路徑回報錯誤
+    real_copy2 = runner.shutil.copy2
+
+    def deny_files(src_f, dst_f, *a, **k):
+        if Path(src_f).name in ("report.json", "doctor.json"):
+            raise PermissionError(13, "Permission denied", str(src_f))
+        return real_copy2(src_f, dst_f, *a, **k)
+
+    monkeypatch.setattr(runner.shutil, "copy2", deny_files)
+    dst_bad = tmp_path / "dst-bad"
+    errs_bad = runner._copy_report_tree(src, dst_bad)
+    assert any("report.json" in e and "PermissionError" in e for e in errs_bad), errs_bad
+    assert any("p0-doctor/doctor.json" in e and "PermissionError" in e for e in errs_bad), errs_bad
+
+    # 3) 目錄走訪錯誤（os.walk onerror）→ 必須帶相對路徑回報
+    def walk_with_err(top, *, followlinks=False, onerror=None):
+        if onerror is not None:
+            onerror(PermissionError(13, "Permission denied", str(Path(top) / "locked-dir")))
+        return []
+
+    monkeypatch.setattr(runner.os, "walk", walk_with_err)
+    errs_walk = runner._copy_report_tree(src, tmp_path / "dst-walk")
+    assert any("locked-dir" in e and "PermissionError" in e for e in errs_walk), errs_walk
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("fail_target", ["report.json", "doctor.json"])
+def test_v053_dab4b0c_4_run_plugin_cases_fails_aggregate_when_evidence_copy_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_target: str
+):
+    """V053-dab4b0c-4：report.json 或其他一般證據檔複製失敗時，不得改讀容器原檔過關，必須進 runner_errors 並令彙整 FAIL。"""
+    runner = _load_container_runner_mod()
+    rep_mod = _load_report_mod()
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+
+    home_dir = tmp_path / "home"
+    work_dir = tmp_path / "work"
+    raw_out = tmp_path / "out" / "raw-realhw" / "realhw"
+    work_dir.mkdir(parents=True)
+    env = {"HOME": str(home_dir)}
+
+    def fake_run(argv, **kwargs):
+        rep_dir = home_dir / "b-log" / "realhw-reports" / "tp-run1"
+        (rep_dir / "p0-doctor").mkdir(parents=True)
+        (rep_dir / "p0-doctor" / "doctor.json").write_text('{"ok": true}\n', encoding="utf-8")
+        (rep_dir / "report.json").write_text(
+            json.dumps({
+                "overall": "PASS",
+                "results": [{"id": "p0-doctor", "verdict": "PASS", "category": "", "reason_code": "", "reason": "", "duration_s": 0.2}],
+                "excluded": [],
+            }),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    real_copy2 = runner.shutil.copy2
+
+    def deny_target(src_f, dst_f, *a, **k):
+        if Path(src_f).name == fail_target:
+            raise PermissionError(13, "Permission denied", str(src_f))
+        return real_copy2(src_f, dst_f, *a, **k)
+
+    monkeypatch.setattr(runner.shutil, "copy2", deny_target)
+    obs, _cli_rc, runner_errs = runner._run_plugin_cases(
+        plugin_name="serialwrap_reliability",
+        report_subdir="realhw-reports",
+        case_ids=["p0-doctor"],
+        env=env,
+        work=work_dir,
+        raw_out=raw_out,
+    )
+    assert runner_errs, f"複製 {fail_target} 失敗卻沒有記入 runner_errors"
+    assert any(fail_target in e for e in runner_errs), runner_errs
+    if fail_target == "report.json":
+        assert obs == [], f"report.json 匯出失敗卻偷讀容器內原檔產出 obs：{obs}"
+
+    subj = {
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+        "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+        "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    sub_file = tmp_path / "container-results-realhw.json"
+    sub_file.write_text(
+        json.dumps({
+            "run_id": "run-copy-fail",
+            "shard": "realhw",
+            "subject": subj,
+            "assets": {
+                "profiles_source": "bundle:py",
+                "profiles_tree_sha256": "a" * 64,
+                "default_yaml_sha256": "b" * 64,
+                "tools_source": "bundle:py",
+            },
+            "candidate_errors": [],
+            "runner_errors": runner_errs,
+            "observations": obs,
+        }),
+        encoding="utf-8",
+    )
+    agg_out = tmp_path / f"agg-{fail_target}"
+    rc = rep_mod.main([
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "realhw",
+        "--case", "p0-doctor",
+        "--input", str(sub_file),
+        "--out", str(agg_out),
+        "--run-id", "run-copy-fail",
+        "--step", "build-testpilot=0",
+        "--step", "container-realhw=0",
+    ])
+    assert rc == 1
+    rep = json.loads((agg_out / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rep["overall"] == "FAIL", rep
+    assert any(fail_target in e for e in rep["integrity_errors"]), rep["integrity_errors"]
