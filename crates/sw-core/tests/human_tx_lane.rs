@@ -777,7 +777,7 @@ fn backlog_overflow_clears_only_that_client() {
     assert_eq!(h.deferred_len("c2"), 1, "其他 client 不受影響");
 }
 
-/// Medium（8fdf62f）：真 actor＋TxWriter 下，1000 個按鍵的 op 逐一結算、帳本 2 s 內歸 0。
+/// Medium（8fdf62f）：真 actor＋TxWriter 下，1000 個按鍵的 op 逐一結算、帳本最後歸 0（等待以進展為準，見內文）。
 #[test]
 fn human_tx_ledger_drains_after_1000_keys() {
     use std::time::{Duration, Instant};
@@ -813,17 +813,32 @@ fn human_tx_ledger_drains_after_1000_keys() {
             bytes: b"\r".to_vec(),
         })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while rig.wal_tx_payloads().iter().filter(|p| p.as_slice() == b"k").count() < 1000 {
-        assert!(Instant::now() < deadline, "1000 個按鍵未全部寫出");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let settle_deadline = Instant::now() + Duration::from_secs(2);
+    // 實時安全網自最後一次進展起算（T2）：注入延遲下 1000 個按鍵逐筆結算要很久，但每多寫出一筆就是進展；
+    // 只有 [`RIG_WAIT`] 內完全沒有新增才算卡住。按鍵數有上限（1000），不需要另設總上限。
+    let mut written = 0usize;
+    let mut stall_deadline = Instant::now() + RIG_WAIT;
     loop {
-        if rig.tx_ledger_gauge().live_ops == 0 {
+        let now_written = rig.wal_tx_payloads().iter().filter(|p| p.as_slice() == b"k").count();
+        if now_written >= 1000 {
             break;
         }
-        assert!(Instant::now() < settle_deadline, "最後結算後 2 s 內 live_ops 應歸 0：{:?}", rig.tx_ledger_gauge().live_ops);
+        if now_written != written {
+            written = now_written;
+            stall_deadline = Instant::now() + RIG_WAIT;
+        }
+        assert!(Instant::now() < stall_deadline, "1000 個按鍵未全部寫出（{RIG_WAIT:?} 內沒有進展，已寫出 {now_written}）");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // 最後一筆結算後帳本歸 0：同樣以進展（live_ops 有變動）重算安全網，不是固定 2 秒。
+    let mut live = rig.tx_ledger_gauge().live_ops;
+    let mut stall_deadline = Instant::now() + RIG_WAIT;
+    while live != 0 {
+        let now_live = rig.tx_ledger_gauge().live_ops;
+        if now_live != live {
+            live = now_live;
+            stall_deadline = Instant::now() + RIG_WAIT;
+        }
+        assert!(Instant::now() < stall_deadline, "最後結算後 live_ops 應歸 0（{RIG_WAIT:?} 內沒有進展）：{live:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

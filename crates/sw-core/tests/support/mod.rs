@@ -4004,6 +4004,11 @@ impl ManagerRig {
             .unwrap_or_else(|| panic!("找不到 session {sel}"))
     }
 
+    /// 同 [`ManagerRig::session`]，但查不到時回 `None`（actor 忙到快照查詢逾時時用於輪詢）。
+    pub fn try_session(&self, sel: &str) -> Option<PyDict> {
+        self.find_session(sel)
+    }
+
     fn find_session(&self, sel: &str) -> Option<PyDict> {
         let sid = self.mgr.resolve(sel)?;
         self.mgr

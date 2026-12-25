@@ -6990,8 +6990,11 @@ fn wp510r_r18_repeated_panic_claims_real_w6_held_handle() {
         "停止收尾不得再送出登入 TX"
     );
     let renamed_sid = m.mgr.resolve("t:COM0").expect("W6 已正式改名");
+    // actor 仍在逐筆處理灌滿的 control lane 時，manager 的公開快照查詢可能逾時而查無 session（`session()` 會 panic）；
+    // 等到查得到且狀態收斂為止，不是「查不到就失敗」。
     wait_until("actor 由 panic 停止機制收斂", || {
-        s_of(&m.session(&renamed_sid), "state").as_deref() == Some("DETACHED")
+        m.try_session(&renamed_sid)
+            .is_some_and(|session| s_of(&session, "state").as_deref() == Some("DETACHED"))
     });
 }
 
