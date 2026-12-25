@@ -23,6 +23,7 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--allow-dirty", action="store_true", help="容許量測時工作樹不乾淨（僅開發用；CI 不得使用）")
     p.add_argument("--report-dir", help="寫出 report.json／lines.tsv／report.md／k5-uncovered.{json,md}")
     p.add_argument("--base-ref", help="PR 模式（K3）：與此 base 參照比對，改動的可執行行未覆蓋又沒有登記理由即失敗；不給則不檢查 K3")
+    p.add_argument("--head-ref", default="HEAD", help="PR 模式（K3）受測 commit 參照（預設 HEAD；離線判定歷史資料可指定該次受測 SHA）")
 
 
 def _default(root: Path, given: str | None, name: str) -> Path | None:
@@ -46,6 +47,7 @@ def _judge_like(args: argparse.Namespace, mode: str) -> int:
         allow_dirty=args.allow_dirty,
         allow_missing=tuple(getattr(args, "allow_missing", None) or ()),
         base_ref=args.base_ref,
+        head_ref=args.head_ref,
     )
     sys.stdout.write(render(v))
     if args.report_dir:

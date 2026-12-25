@@ -36,6 +36,7 @@ class ChangeSet:
     moved: dict[str, set[int]] = field(default_factory=dict)  # 檔案 → 被判定為搬移而略過的行號
     errors: list[str] = field(default_factory=list)
     touched_src: bool = False  # 這份 diff 有沒有碰到任何 crates/*/src 的 .rs 檔（含刪除與改名）
+    head_commit: str = ""  # 實際比較的受測 commit SHA（由 head_ref 解析；預設 HEAD）
 
 
 def _git(root: Path, *args: str) -> tuple[int, bytes, str]:
@@ -237,24 +238,37 @@ def _match_moves(
     return a_used
 
 
-def compute(root: Path, base_ref: str, crates: tuple[str, ...], sha_of: dict[str, str] | None = None) -> ChangeSet:
-    """計算 `base_ref` 與 HEAD 之間，`crates/*/src` 內新增或修改（排除搬移）的行。
+def compute(
+    root: Path,
+    base_ref: str,
+    crates: tuple[str, ...],
+    sha_of: dict[str, str] | None = None,
+    *,
+    head_ref: str = "HEAD",
+) -> ChangeSet:
+    """計算 `base_ref` 與 `head_ref`（預設 HEAD）之間，`crates/*/src` 內新增或修改（排除搬移）的行。
 
-    `sha_of`：檔案 → 量測所對應原始碼的 sha256；與 HEAD 內容不同的檔案無法對應行號，回報錯誤。
+    `sha_of`：檔案 → 量測所對應原始碼的 sha256；與受測 commit 內容不同的檔案無法對應行號，回報錯誤。
     """
     import hashlib
 
     cs = ChangeSet()
+    rc, out, err = _git(root, "rev-parse", "--verify", "--quiet", f"{head_ref}^{{commit}}")
+    if rc != 0:
+        cs.errors.append(f"目標 K3：無法解析受測參照 {head_ref!r}（{err or '不是有效的 commit'}）")
+        return cs
+    head_sha = out.decode().strip()
+    cs.head_commit = head_sha
     rc, out, err = _git(root, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}")
     if rc != 0:
         cs.errors.append(f"目標 K3：無法解析 base 參照 {base_ref!r}（{err or '不是有效的 commit'}）")
         return cs
-    rc, out, err = _git(root, "merge-base", base_ref, "HEAD")
+    rc, out, err = _git(root, "merge-base", base_ref, head_sha)
     if rc != 0:
-        cs.errors.append(f"目標 K3：base 參照 {base_ref!r} 與 HEAD 沒有共同祖先（{err or 'merge-base 失敗'}）")
+        cs.errors.append(f"目標 K3：base 參照 {base_ref!r} 與 {head_ref} 沒有共同祖先（{err or 'merge-base 失敗'}）")
         return cs
     mb = out.decode().strip()
-    rc, out, err = _git(root, "diff", "--name-status", "-z", "-M", "--no-ext-diff", mb, "HEAD", "--", "crates")
+    rc, out, err = _git(root, "diff", "--name-status", "-z", "-M", "--no-ext-diff", mb, head_sha, "--", "crates")
     if rc != 0:
         cs.errors.append(f"目標 K3：git diff 失敗：{err}")
         return cs
@@ -291,12 +305,12 @@ def compute(root: Path, base_ref: str, crates: tuple[str, ...], sha_of: dict[str
             continue
         if not new_src_path or st == "T":
             continue
-        raw, why = _show(root, "HEAD", new_path)
+        raw, why = _show(root, head_sha, new_path)
         if raw is None:
-            cs.errors.append(f"目標 K3：讀不到 HEAD 的 {new_path}：{why}")
+            cs.errors.append(f"目標 K3：讀不到 {head_ref} 的 {new_path}：{why}")
             continue
         if sha_of is not None and new_path in sha_of and hashlib.sha256(raw).hexdigest() != sha_of[new_path]:
-            cs.errors.append(f"目標 K3：{new_path} 與量測時的內容不同（工作樹與 HEAD 不一致），行號對不上")
+            cs.errors.append(f"目標 K3：{new_path} 與量測時的內容不同（工作樹與 {head_ref} 不一致），行號對不上")
             continue
         new_src = _decode(raw)
         if st in ("A", "C") or (st == "R" and not old_src_path):

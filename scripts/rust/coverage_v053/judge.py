@@ -105,6 +105,7 @@ class Verdict:
     k3_changed: int = 0  # K3：改動且在分母內的行數
     k3_moved: int = 0  # K3：被判定為搬移而略過的行數
     k3_violations: list[tuple[str, int]] = field(default_factory=list)  # 改動、未覆蓋、沒有登記理由的行
+    k3_undecidable: list[tuple[str, int]] = field(default_factory=list)  # 缺平台且無法證明為非可執行／已覆蓋的改動行
     target_reached_flag: bool = False  # 門檻檔宣告目標已達成（gate 改以 K1、K2 為下限）
     floor_status: str = ""  # "" | 通過 | 失敗（gate 在 target_reached 時的 K1／K2 下限判定）
     floor_problems: list[str] = field(default_factory=list)
@@ -274,6 +275,7 @@ def evaluate(
     allow_missing: tuple[str, ...] = (),
     scan: TreeScan | None = None,
     base_ref: str | None = None,
+    head_ref: str = "HEAD",
 ) -> Verdict:
     v = Verdict(mode=mode)
     missing_crates = [c for c in DEFAULT_CRATES if c not in crates]
@@ -492,7 +494,7 @@ def evaluate(
                     v.blind.append((rel, f.name, f.start, f.end))
     v.not_fakes = [(s.file, s.start, s.end) for s in scan.not_test_fakes]
     if base_ref:
-        _k3(v, root, base_ref, crates, scan, counts, covered, valid, union_files)
+        _k3(v, root, base_ref, head_ref, crates, scan, plats, counts, covered, valid)
     if plats:
         for c in crates:
             if v.crates[c].denominator == 0:
@@ -513,38 +515,70 @@ def _k3(
     v: Verdict,
     root: Path,
     base_ref: str,
+    head_ref: str,
     crates: tuple[str, ...],
     scan: TreeScan,
+    plats: dict[str, Platform],
     counts: dict,
     covered: dict,
     valid: dict,
-    union_files: set[str],
 ) -> None:
     """K3：相對 base 新增或修改的產品行必須被測到，測不到的要逐行登記理由（沿用豁免格式）。"""
     v.base_ref = base_ref
-    cs = chg.compute(root, base_ref, crates, {rel: scan.sha256(rel) for rel in scan.files})
+    cs = chg.compute(root, base_ref, crates, {rel: scan.sha256(rel) for rel in scan.files}, head_ref=head_ref)
+    if cs.head_commit:
+        for p in plats.values():
+            if p.meta["commit"] != cs.head_commit:
+                v.evidence.append(
+                    f"目標 K3：{p.name} 的量測 commit（{p.meta['commit'][:12]}）與受測 commit（{cs.head_commit[:12]}）不同，"
+                    f"不得把其他版本的覆蓋次數套用到本次 PR 差異"
+                )
     v.evidence.extend(cs.errors)
     if cs.errors:
         return
     v.k3_moved = sum(len(x) for x in cs.moved.values())
-    undecidable: list[str] = []
+    have_da: dict[str, list[int]] = {}
+    for rel, ln in counts:
+        have_da.setdefault(rel, []).append(ln)
     for rel in sorted(cs.lines):
-        if rel not in scan.files:
+        changed_lns = cs.lines[rel]
+        if not changed_lns:
+            continue  # 該檔沒有任何產品記號改動（例如只改註解／空白），缺平台時亦不誤擋
+        if rel not in scan.files or scan.file_excluded(rel):
             continue
-        if v.missing and rel not in union_files and not scan.file_excluded(rel):
-            undecidable.append(rel)  # 有改動的產品檔不在已量到的平台 lcov 內：缺的平台也許才會編譯它
-        for ln in sorted(cs.lines[rel]):
+        for ln in sorted(changed_lns):
+            if scan.exclusion(rel, ln) is not None:
+                continue  # 結構扣除的測試碼
             key = (rel, ln)
-            if key not in counts:
-                continue  # 註解、測試碼或非可執行行
-            v.k3_changed += 1
-            if covered[key] or key in valid:
+            if key in counts:
+                v.k3_changed += 1
+                if covered[key] or key in valid:
+                    continue
+                v.k3_violations.append(key)
                 continue
-            v.k3_violations.append(key)
-    if v.missing and (v.k3_violations or undecidable):
+            if not v.missing:
+                continue  # 兩平台皆已量測且不在任何平台 coverage map 內 → 非可執行行
+            # 缺平台：若缺席平台可能編譯該行，且已量到的平台無法證明它是非可執行行，逐行標為無法判定
+            if not any(scan.line_compiled_on(rel, ln, m) for m in v.missing):
+                continue
+            present_compiled = any(scan.line_compiled_on(rel, ln, p_name) for p_name in v.present)
+            in_unmeasured_fn = False
+            if present_compiled:
+                fn_r = scan.function_range_at(rel, ln)
+                if fn_r is not None and not any(fn_r.start <= d <= fn_r.end for d in have_da.get(rel, ())):
+                    in_unmeasured_fn = True
+            if not present_compiled or in_unmeasured_fn or scan.not_fakes_contains(rel, ln):
+                v.k3_undecidable.append(key)
+    if v.missing and (v.k3_violations or v.k3_undecidable):
         names = "、".join(LABEL[n] for n in v.missing)
-        why = f"改動行未覆蓋的有 {len(v.k3_violations)} 行" if v.k3_violations else f"改動的檔案 {', '.join(undecidable[:3])} 不在已量到的平台資料內"
-        v.evidence.append(f"目標 K3 無法判定：{names} 未量，{why}（缺平台一律證據不足）")
+        parts: list[str] = []
+        if v.k3_violations:
+            parts.append(f"改動行未覆蓋的有 {len(v.k3_violations)} 行")
+        if v.k3_undecidable:
+            sample = "、".join(f"{f}:{ln}" for f, ln in v.k3_undecidable[:5])
+            more = f" 等 {len(v.k3_undecidable)} 行" if len(v.k3_undecidable) > 5 else ""
+            parts.append(f"無法判定是否為可執行行或已覆蓋的改動行：{sample}{more}")
+        v.evidence.append(f"目標 K3 無法判定：{names} 未量，{'；'.join(parts)}（缺平台一律證據不足）")
     if not cs.touched_src:
         v.notes.append("目標 K3：沒有改到 crates/*/src 的產品行，不適用")
 
@@ -748,14 +782,16 @@ def render(v: Verdict) -> str:
             f"距 {TARGET_CRATE_PCT}% 還差 {lines_short(cc.covered, den, TARGET_CRATE_PCT)} 行"
         )
     if v.base_ref:
-        if v.k3_changed == 0 and not v.k3_violations and not v.k3_moved and not v.evidence:
+        if v.k3_changed == 0 and not v.k3_violations and not v.k3_undecidable and not v.k3_moved and not v.evidence:
             out.append(f"目標 K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 0 行，未登記理由 0 行")
         else:
+            undec = f"，無法判定 {len(v.k3_undecidable)} 行" if v.k3_undecidable else ""
             out.append(
                 f"目標 K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 {v.k3_changed} 行，略過搬移 {v.k3_moved} 行，"
-                f"未覆蓋且未登記理由 {len(v.k3_violations)} 行"
+                f"未覆蓋且未登記理由 {len(v.k3_violations)} 行{undec}"
             )
         out.extend(f"  ! 目標 K3 違規 {f}:{ln}" for f, ln in v.k3_violations)
+        out.extend(f"  ! 目標 K3 無法判定 {f}:{ln}" for f, ln in v.k3_undecidable)
     if v.blind:
         out.append(f"未被 coverage map 記錄的產品碼函式：{len(v.blind)} 個（疑似從未實例化的泛型，不在 LLVM coverage map 內，未計入上列分母）")
         out.extend(f"  - {f}:{a}-{b} {n}" for f, n, a, b in v.blind[:20])

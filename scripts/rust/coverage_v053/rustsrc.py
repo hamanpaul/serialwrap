@@ -552,6 +552,7 @@ class FileScan:
     errors: list[str] = field(default_factory=list)
     shared_lines: set[int] = field(default_factory=set)  # 有扣除區段以外 token 的行
     absent: frozenset[str] = frozenset()  # 檔頭屬性確定使整檔不編譯的平台
+    absent_lines: dict[str, set[int]] = field(default_factory=dict)  # 平台 → 該平台確定不編譯其記號的行號
     _excl_by_line: dict[int, str] | None = None
     _fn_by_line: list[str] | None = None
 
@@ -664,6 +665,7 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
     ctx_stack: list[tuple[int, str, str]] = []  # (閉括號索引, 種類, 名稱)
     path_for: dict[int, str] = {}  # `mod` 關鍵字索引 → #[path] 值
     excluded_ranges: list[tuple[int, int]] = []  # 扣除區段的 token 起訖索引
+    absent_ranges: list[tuple[int, int, frozenset[str]]] = []  # 平台限定區段的 token 起訖索引與不編譯的平台
     gates: list[tuple[int, frozenset[str]]] = []  # (節點最後索引, 確定不編譯的平台)
 
     def gated() -> frozenset[str]:
@@ -712,6 +714,7 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
             absent = frozenset().union(*(a.absent_on() for a in attrs))
             if absent:
                 gates.append((end_idx, absent))
+                absent_ranges.append((p, end_idx, absent))
             if path_attr is not None:
                 mk = q
                 if mk < n and text[mk] == "pub":
@@ -774,6 +777,17 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
         for a, b in excluded_ranges:
             inside[a : b + 1] = b"\x01" * (b - a + 1)
         fs.shared_lines = {ln for i in range(n) if not inside[i] for ln in range(tline[i], tend[i] + 1)}
+    for plat in PLATFORM_FAMILY:
+        if plat in fs.absent:
+            fs.absent_lines[plat] = set(range(1, fs.n_lines + 1))
+        elif absent_ranges:
+            al: set[int] = set()
+            for a, b, ab in absent_ranges:
+                if plat in ab:
+                    for i in range(a, b + 1):
+                        al.update(range(tline[i], tend[i] + 1))
+            if al:
+                fs.absent_lines[plat] = al
     return fs
 
 
@@ -867,6 +881,29 @@ class TreeScan:
         if fs is None or rel in self.whole:
             return []
         return [f for f in fs.fns if f.body]
+
+    def line_compiled_on(self, rel: str, line: int, platform: str) -> bool:
+        """回傳 `platform` 是否可能編譯 `(rel, line)`（保守：無法證明確定不編譯時回 True）。"""
+        if rel in self.whole or rel not in self.compiled.get(platform, ()):
+            return False
+        fs = self.files.get(rel)
+        if fs is None or fs.line_exclusion(line) is not None:
+            return False
+        return line not in fs.absent_lines.get(platform, ())
+
+    def function_range_at(self, rel: str, line: int) -> FnRange | None:
+        """包含 `line` 的最內層產品碼函式本體範圍；不在函式本體內時回傳 None。"""
+        fs = self.files.get(rel)
+        if fs is None or rel in self.whole:
+            return None
+        cands = [f for f in fs.fns if f.body and f.start <= line <= f.end]
+        if not cands:
+            return None
+        return min(cands, key=lambda f: (f.end - f.start, -f.start))
+
+    def not_fakes_contains(self, rel: str, line: int) -> bool:
+        fs = self.files.get(rel)
+        return fs is not None and any(a <= line <= b for a, b in fs.not_fakes)
 
 
 def _discover_roots(root: Path, crate: str) -> list[Root]:

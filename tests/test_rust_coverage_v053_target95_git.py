@@ -56,7 +56,8 @@ def _k3_commit(root: Path) -> None:
 
 
 def _k3_judge(tmp: Path, root: Path, lcov: dict, capsys, *extra: str, platforms: str = "both") -> tuple[int, str]:
-    inputs = _both(tmp, root, lcov) if platforms == "both" else [_platform(tmp / "in-linux", root, "linux", lcov)]
+    head = _git(root, "rev-parse", "HEAD").strip()
+    inputs = _both(tmp, root, lcov, commit=head) if platforms == "both" else [_platform(tmp / "in-linux", root, "linux", lcov, commit=head)]
     return _run(_judge(root, inputs, None, "--base-ref", "base", *extra), capsys)
 
 
@@ -270,8 +271,9 @@ def test_k3_cannot_be_decided_with_a_missing_platform_when_changed_lines_are_unc
 
 def test_k3_unresolvable_base_ref_is_insufficient_not_silently_skipped(tmp_path, capsys):
     _k3_setup(tmp_path, _k3_files())
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
     lcov = _k3_lcov(tmp_path, f"crates/{C2}/src/lib.rs")
-    inputs = _both(tmp_path, tmp_path, lcov)
+    inputs = _both(tmp_path, tmp_path, lcov, commit=head)
     code, out = _run(_judge(tmp_path, inputs, None, "--base-ref", "no-such-ref"), capsys)
     assert code == 3, out
     assert "達標" not in out
@@ -284,13 +286,14 @@ def test_k3_gate_fails_on_violations_even_when_the_ratchet_passes(tmp_path, caps
     core = tmp_path / core_rel
     core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
     _k3_commit(tmp_path)
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
     ln = next(i for i, t in enumerate(core.read_text(encoding="utf-8").split("\n"), 1) if "let k3" in t)
     # 留 10 行既有未覆蓋（sw-core < 90%），確保在達標前棘輪階段驗證 K3 獨立攔截
     base_cov = _lcov_of(tmp_path, core_rel)
     uncovered = {ln, *sorted(base_cov)[10:20]}
     lcov = _k3_lcov(tmp_path, core_rel, {k: (0 if k in uncovered else v) for k, v in base_cov.items()})
     th = _thresholds(tmp_path / "t.json", {"union": {C1: 100, C2: 100}})
-    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th, "--base-ref", "base"), capsys)
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov, commit=head), th, "--base-ref", "base"), capsys)
     assert code == 1, out
     assert "門檻（棘輪）：通過" in out
     assert f"{core_rel}:{ln}" in out
@@ -337,8 +340,9 @@ def test_k3_inline_operator_deletion_on_surviving_line_fails_gate(tmp_path, caps
     cov = {k: (0 if k in set(sorted(base_cov)[10:20]) | {ln_keep, ln_y} else v) for k, v in base_cov.items()}
     cov[ln_if] = 0
     lcov = _k3_lcov(tmp_path, core_rel, cov)
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
     th = _thresholds(tmp_path / "t.json", {"union": {C1: 100, C2: 100}})
-    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th, "--base-ref", "base"), capsys)
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov, commit=head), th, "--base-ref", "base"), capsys)
     assert code == 1, out
     flagged = _violations(out)
     assert f"{core_rel}:{ln_if}" in flagged, out
@@ -465,6 +469,121 @@ def test_k3_consumed_source_block_cannot_also_exempt_a_second_partial_copy(tmp_p
     flagged = _violations(out)
     assert f"{rel_b}:2" in flagged and f"{rel_b}:3" in flagged, out
     assert f"{rel_a}:2" not in flagged and f"{rel_a}:3" not in flagged and f"{rel_a}:4" not in flagged, out
+
+
+# --------------------------------------------------------------------------------------
+# 第 2 輪審查回歸：K3 PR 版本綁定（#2）與缺平台逐行判定（#7）
+# --------------------------------------------------------------------------------------
+def test_k3_rejects_manifests_measured_at_an_older_commit_even_when_source_hashes_match(tmp_path, capsys):
+    """V053-6639887-2：PR 模式兩份 manifest 的 commit 必須等於實際比較的 HEAD；舊 SHA 即使產品檔雜湊吻合也回 3。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    _k3_setup(tmp_path, _k3_files())
+    # commit A：改產品行，假設舊測試測到了它
+    core = tmp_path / core_rel
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    sha_a = _git(tmp_path, "rev-parse", "HEAD").strip()
+    # commit B（HEAD）：只改測試檔，產品碼雜湊與 commit A 完全相同，但舊報告不可當作 HEAD 的命中
+    _write(tmp_path, f"crates/{C2}/tests/it.rs", "// 刪掉覆蓋該路徑的測試\n")
+    _k3_commit(tmp_path)
+    sha_head = _git(tmp_path, "rev-parse", "HEAD").strip()
+    assert sha_a != sha_head
+    lcov = _k3_lcov(tmp_path, core_rel)
+    stale_inputs = _both(tmp_path / "stale", tmp_path, lcov, commit=sha_a)
+    locked = t95._flagged(tmp_path / "locked.json", {"union": {C1: 0, C2: 0}}, reached=True)
+    code, out = _run(_gate(tmp_path, stale_inputs, locked, "--base-ref", "base"), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+    assert "判定：證據不足" in out
+    assert sha_a[:12] in out and sha_head[:12] in out, out
+    # 離線判定歷史 commit A 時，以 --head-ref 明確指定受測 SHA 即可放行
+    code_hist, out_hist = _run(
+        _gate(tmp_path, stale_inputs, locked, "--base-ref", "base", "--head-ref", sha_a),
+        capsys,
+    )
+    assert code_hist == 0, out_hist
+    assert "門檻（下限）：通過" in out_hist
+    # 即使本 PR 完全沒改到 crates/*/src，拿舊 SHA 的 manifest 當 HEAD 報告仍必回 3
+    doc_root = tmp_path / "doc_only"
+    _k3_setup(doc_root, _k3_files())
+    sha_base = _git(doc_root, "rev-parse", "HEAD").strip()
+    (doc_root / "docs/readme.md").write_text("新文件\n", encoding="utf-8")
+    _k3_commit(doc_root)
+    doc_lcov = _k3_lcov(doc_root, core_rel)
+    doc_stale = _both(tmp_path / "doc_stale", doc_root, doc_lcov, commit=sha_base)
+    code_doc, out_doc = _run(_judge(doc_root, doc_stale, None, "--base-ref", "base"), capsys)
+    assert code_doc == 3, out_doc
+    assert "達標" not in out_doc
+
+
+def test_k3_missing_platform_catches_windows_only_edit_in_shared_file_with_line_number(tmp_path, capsys):
+    """V053-6639887-7（方向一）：共用檔有 Linux DA，改的是 Windows 專屬敘述；缺 Windows 時必列出檔名與行號並回 3。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files(
+        extra_c2=(
+            "\n#[cfg(windows)]\n"
+            "pub fn only_win() -> u32 {\n"
+            "    let win_v = 1;\n"
+            "    win_v\n"
+            "}\n"
+            "pub fn mixed() -> u32 {\n"
+            "    let shared_v = 1;\n"
+            "    #[cfg(windows)]\n"
+            "    { let win_inner = 1; }\n"
+            "    shared_v\n"
+            "}\n"
+        )
+    )
+    _k3_setup(tmp_path, files)
+    core = tmp_path / core_rel
+    core.write_text(
+        core.read_text(encoding="utf-8").replace("let win_v = 1;", "let win_v = 2;").replace("let win_inner = 1;", "let win_inner = 2;"),
+        encoding="utf-8",
+    )
+    _k3_commit(tmp_path)
+    sha_head = _git(tmp_path, "rev-parse", "HEAD").strip()
+    lines = core.read_text(encoding="utf-8").split("\n")
+    ln_win = next(i for i, t in enumerate(lines, 1) if "let win_v = 2;" in t)
+    ln_inner = next(i for i, t in enumerate(lines, 1) if "let win_inner = 2;" in t)
+    # Linux lcov 只含 Linux 編譯的敘述（不含兩個 #[cfg(windows)] 行）
+    linux_cov = {ln: c for ln, c in _lcov_of(tmp_path, core_rel).items() if ln not in (ln_win, ln_inner)}
+    lcov = _k3_lcov(tmp_path, core_rel, linux_cov)
+    only_linux = [_platform(tmp_path / "in-linux", tmp_path, "linux", lcov, commit=sha_head)]
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 100, C2: 100}})
+    code, out = _run(_gate(tmp_path, only_linux, th, "--allow-missing", "windows", "--base-ref", "base"), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+    assert f"{core_rel}:{ln_win}" in out, out
+    assert f"{core_rel}:{ln_inner}" in out, out
+
+
+def test_k3_missing_platform_allows_comment_only_edit_in_windows_only_file(tmp_path, capsys):
+    """V053-6639887-7（方向二）：Windows 專屬檔只改註解時，不應擋下 Linux 棘輪；改了產品行則列檔名行號並回 3。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    win_rel = f"crates/{C2}/src/win_only.rs"
+    files = _k3_files()
+    files[core_rel] = "#[cfg(windows)]\npub mod win_only;\n" + CORE_BASE
+    files[win_rel] = "pub fn win_step() -> u32 {\n    let w = 1; // 舊註解\n    w\n}\n"
+    _k3_setup(tmp_path, files)
+    # 只改 Windows 專屬檔的註解
+    _write(tmp_path, win_rel, "pub fn win_step() -> u32 {\n    let w = 1; // 新註解\n    w\n}\n")
+    _k3_commit(tmp_path)
+    sha1 = _git(tmp_path, "rev-parse", "HEAD").strip()
+    lcov1 = _k3_lcov(tmp_path, core_rel)  # 注意：不含 win_only.rs（Linux 不編譯它）
+    only_linux1 = [_platform(tmp_path / "in-linux-1", tmp_path, "linux", lcov1, commit=sha1)]
+    th = _thresholds(tmp_path / "t.json", {"linux": {C1: 100, C2: 100}})
+    code1, out1 = _run(_gate(tmp_path, only_linux1, th, "--allow-missing", "windows", "--base-ref", "base"), capsys)
+    assert code1 == 0, out1
+    assert "門檻（棘輪）：通過" in out1
+    # 接著改動 win_only.rs 的產品行 → 無法於缺 Windows 下判定，必列檔名與行號並回 3
+    _write(tmp_path, win_rel, "pub fn win_step() -> u32 {\n    let w = 2; // 新註解\n    w\n}\n")
+    _k3_commit(tmp_path)
+    sha2 = _git(tmp_path, "rev-parse", "HEAD").strip()
+    only_linux2 = [_platform(tmp_path / "in-linux-2", tmp_path, "linux", lcov1, commit=sha2)]
+    code2, out2 = _run(_gate(tmp_path, only_linux2, th, "--allow-missing", "windows", "--base-ref", "base"), capsys)
+    assert code2 == 3, out2
+    assert f"{win_rel}:2" in out2, out2
+
 
 
 
