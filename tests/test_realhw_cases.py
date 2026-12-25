@@ -450,6 +450,30 @@ def _b64_bytes(text: str) -> str:
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
+def _shipped_prompt_regex(profile: str) -> str:
+    """讀出貨 default.yaml 的 prompt_regex（測試替身用；案例本身不讀 YAML、一律經 `profile test` 詢問部署的 CLI）。"""
+    import yaml
+
+    doc = yaml.safe_load((Path(__file__).resolve().parents[1] / "sw_core" / "assets" / "profiles" / "default.yaml")
+                         .read_text(encoding="utf-8"))
+    return str(doc["profiles"][profile]["prompt_regex"])
+
+
+def _fake_profile_test(args, profile_by_name=None):
+    """`serialwrap profile test --profile P --sample FILE` 的替身：以出貨 profile 的 prompt_regex 對樣本做 re.search。"""
+    import re
+
+    profile = args[args.index("--profile") + 1]
+    sample = Path(args[args.index("--sample") + 1]).read_text(encoding="utf-8")
+    try:
+        pattern = _shipped_prompt_regex(profile)
+    except KeyError:
+        return {"ok": False, "error_code": "UNKNOWN_PROFILE", "profile": profile}
+    matched = re.compile(pattern).search(sample)
+    return {"ok": True, "profile": profile, "checks": {"prompt_regex": {
+        "pattern": pattern, "matched": bool(matched), "matched_line": None, "error": None}}}
+
+
 @pytest.mark.core_portable
 def test_v053_dab4b0c_5_p1_con_busy_waits_for_delayed_prompt_after_tx(tmp_path, monkeypatch):
     """V053-dab4b0c-5／T3：板子在 Enter 後延遲 >2s 才回 prompt；p1-con-busy 必須等到新 RX 輸出與新 prompt 才呼單次 interactive-open。"""
@@ -533,8 +557,13 @@ def test_v053_dab4b0c_5_p1_con_busy_waits_for_delayed_prompt_after_tx(tmp_path, 
             prompt_delivered[0] = True
 
     class FakeSw:
-        def run(self, *args: str) -> dict:
+        def session(self, com: str) -> dict:
+            return {"com": com, "profile": "prpl-template", "state": "READY"}
+
+        def run(self, *args: str, **_kw) -> dict:
             _deliver_up_to_now()
+            if args[:2] == ("profile", "test"):
+                return _fake_profile_test(args)
             if args[:2] == ("session", "console-list"):
                 return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
             if args[:2] == ("wal", "current-seq"):
@@ -595,7 +624,12 @@ def test_v053_dab4b0c_5_p1_con_busy_fails_when_prompt_never_arrives(tmp_path, mo
         def close(self) -> None: pass
 
     class FakeSw:
-        def run(self, *args: str) -> dict:
+        def session(self, com: str) -> dict:
+            return {"com": com, "profile": "prpl-template", "state": "READY"}
+
+        def run(self, *args: str, **_kw) -> dict:
+            if args[:2] == ("profile", "test"):
+                return _fake_profile_test(args)
             if args[:2] == ("session", "console-list"):
                 return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
             if args[:2] == ("wal", "current-seq"):
@@ -622,26 +656,207 @@ def test_v053_dab4b0c_5_p1_con_busy_fails_when_prompt_never_arrives(tmp_path, mo
 
 @pytest.mark.core_portable
 @pytest.mark.parametrize(
-    "line, expected",
+    "profile, tail, expected",
     [
-        ("root@prplOS:/# ", True),
-        ("root@OpenWrt:~# ", True),
-        ("root@Speedport Smart 4 Typ A:/# [ 42.1] kmsg", True),
-        ("paul@op3:~$ ", True),
-        ("/ # ", True),
-        ("# ", True),
-        ("$ ", True),
-        ("root@prplOS:/#", False),  # 尚缺尾隨空白
-        ("##### ", False),  # 裝飾線
-        ("BUSYCHK_12345", False),
-        ("[  12.345] eth0: link up", False),
+        ("prpl-template", "root@prplOS:/# ", True),
+        ("prpl-template", "[  1.0] kmsg\nroot@prplOS:~# ", True),
+        ("prpl-template", "root@prplOS:/#", False),  # prpl 規則要求尾隨空白：尚未收完
+        ("prpl-template", "##### \n[  12.345] eth0: link up\n", False),
+        # V053-5d631ff-5：Smart4R 的規則不要求尾隨空白，健康板回完 prompt 就安靜時必須算完成。
+        ("smart4R-profile", "root@Speedport Smart 4 Typ A:/#", True),
+        ("smart4R-profile", "root@Speedport Smart 4 Typ B:/# [ 42.1] kmsg", True),
+        ("smart4R-profile", "[  12.345] eth0: link up\n", False),
+        ("op3-template", "paul@op3:~$ ", True),
+        ("op3-template", "paul@op3:~$", False),
+        ("brcm-template", " > ", True),
+        ("brcm-template", "#####\n", False),
     ],
 )
-def test_v053_dab4b0c_5_shell_prompt_matcher_covers_real_boards(line: str, expected: bool):
-    """審查第 2 項：確認新 prompt 辨識規則涵蓋各實板提示符且不誤判裝飾線或半截提示符。"""
+def test_v053_5d631ff_5_prompt_rule_comes_from_the_boards_profile(tmp_path, profile, tail, expected):
+    """V053-5d631ff-5：新 prompt 的判斷用該板 profile 的 prompt_regex（經 `profile test`），不對各板套同一條硬編碼規則。"""
     from realhw.cases import p1_console
 
-    assert bool(p1_console._SHELL_PROMPT_LINE_RE.match(line)) is expected
+    asked: list[tuple] = []
+
+    class FakeSw:
+        def session(self, com):
+            return {"com": com, "profile": profile}
+
+        def run(self, *args, **_kw):
+            asked.append(args)
+            return _fake_profile_test(args)
+
+    matches = p1_console._profile_prompt_matcher(SimpleNamespace(sw=FakeSw()), "COM0")
+    assert matches(tail) is expected
+    assert all(a[:2] == ("profile", "test") and a[a.index("--profile") + 1] == profile for a in asked), asked
+
+
+@pytest.mark.core_portable
+@pytest.mark.parametrize("scenario", ["no_profile_name", "unknown_profile", "bad_regex_reported", "cli_error"])
+def test_v053_5d631ff_5_prompt_rule_unavailable_fails_before_typing(tmp_path, monkeypatch, scenario):
+    """V053-5d631ff-5：拿不到該板的 prompt 規則就在輸入任何東西之前 FAIL 並寫明，不退回猜測規則。"""
+    from realhw.cases import p1_console
+
+    typed: list[str] = []
+    sw_calls: list[tuple] = []
+
+    class FakeHuman:
+        kind = "telnet"
+        def open(self, _com): pass
+        def send_text(self, text): typed.append(text)
+        def send_key(self, key): typed.append(f"<{key}>")
+        def close(self): pass
+
+    class FakeSw:
+        def session(self, com):
+            return {"com": com} if scenario == "no_profile_name" else {"com": com, "profile": "nope-template"}
+
+        def run(self, *args, **_kw):
+            sw_calls.append(args)
+            if args[:2] == ("session", "console-list"):
+                return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
+            if args[:2] == ("profile", "test"):
+                if scenario == "bad_regex_reported":
+                    return {"ok": True, "checks": {"prompt_regex": {"pattern": "(", "matched": False, "error": "bad"}}}
+                if scenario == "cli_error":
+                    return {"_rc": 2, "_raw": "boom"}
+                return _fake_profile_test(args)
+            return {"ok": True}
+
+    ctx = SimpleNamespace(cfg={"timeouts": {}}, human=lambda *_a: FakeHuman(), sw=FakeSw(),
+                          note=lambda *_a: None)
+    monkeypatch.setattr(p1_console.time, "sleep", lambda _dt: None)
+    res = p1_console.p1_con_busy(ctx)
+    assert res.verdict == "FAIL" and res.reason_code == "prompt_rule_unavailable", res
+    assert "prompt" in res.reason
+    assert typed == [] or typed == ["<C-u>"], typed
+    assert not any(a[:2] in (("session", "interactive-open"), ("wal", "export")) for a in sw_calls), sw_calls
+
+
+class _PagedWal:
+    """分頁的假 WAL 與時鐘：每次 export 回傳最多 ``page`` 筆，並可在每次呼叫時追加另一塊板的新紀錄。"""
+
+    def __init__(self, monkeypatch, p1_console, *, profile="prpl-template", page=2, call_cost_s=0.5, noise_forever=False):
+        self.clock = [0.0]
+        self.records: list[dict] = []
+        self.page = page
+        self.call_cost_s = call_cost_s
+        self.noise_forever = noise_forever
+        self.profile = profile
+        self.export_calls = 0
+        self.export_timeouts: list[float] = []
+        self._seq = 100
+        monkeypatch.setattr(p1_console.time, "monotonic", lambda: self.clock[0])
+        monkeypatch.setattr(p1_console.time, "sleep", lambda dt: self.clock.__setitem__(0, self.clock[0] + dt))
+
+    def add(self, com, direction, text):
+        self._seq += 1
+        self.records.append({"seq": self._seq, "com": com, "dir": direction, "source": "t",
+                             "payload_b64": _b64_bytes(text)})
+
+    def session(self, com):
+        return {"com": com, "profile": self.profile}
+
+    def run(self, *args, timeout=30.0, **_kw):
+        self.clock[0] += self.call_cost_s
+        if args[:2] == ("profile", "test"):
+            return _fake_profile_test(args)
+        if args[:2] == ("wal", "export"):
+            self.export_calls += 1
+            self.export_timeouts.append(float(timeout))
+            if self.noise_forever:
+                self.add("COM1", "RX", "noise\r\n")
+            from_seq = int(args[args.index("--from-seq") + 1])
+            return {"ok": True, "records": [r for r in self.records if r["seq"] > from_seq][: self.page]}
+        return {"ok": True}
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_4_prompt_already_seen_is_not_delayed_by_other_boards_wal_traffic(tmp_path, monkeypatch):
+    """V053-5d631ff-4：COM0 已收到輸出與 prompt 後，另一塊板持續產生紀錄也不得拖到逾時；每頁處理完就判斷。"""
+    from realhw.cases import p1_console
+
+    wal = _PagedWal(monkeypatch, p1_console, noise_forever=True)
+    start_seq = wal._seq
+    wal.add("COM0", "TX", "echo BUSYCHK''_42\r")
+    wal.add("COM0", "RX", "BUSYCHK_42\r\n[  1.0] kmsg\r\nroot@prplOS:/# ")
+    ctx = SimpleNamespace(sw=wal)
+    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
+    ok, diag = p1_console._wait_human_line_complete(
+        ctx, com="COM0", start_seq=start_seq, tx_token="42", output_marker="BUSYCHK_42",
+        timeout_s=30.0, prompt_matches=matches,
+    )
+    assert ok is True, diag
+    assert wal.clock[0] < 10.0, f"prompt 早已就緒卻拖到 {wal.clock[0]}s（疑似等 WAL 讀空）"
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_4_deadline_is_enforced_while_wal_never_drains(tmp_path, monkeypatch):
+    """V053-5d631ff-4：另一塊板持續產生紀錄且本板沒有 prompt 時，必須在期限內結束（先檢查期限再等待）。"""
+    from realhw.cases import p1_console
+
+    wal = _PagedWal(monkeypatch, p1_console, noise_forever=True)
+    start_seq = wal._seq
+    wal.add("COM0", "TX", "echo BUSYCHK''_43\r")
+    wal.add("COM0", "RX", "BUSYCHK_43\r\nstill running\r\n")
+    ctx = SimpleNamespace(sw=wal)
+    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
+    t0 = wal.clock[0]
+    ok, diag = p1_console._wait_human_line_complete(
+        ctx, com="COM0", start_seq=start_seq, tx_token="43", output_marker="BUSYCHK_43",
+        timeout_s=20.0, prompt_matches=matches,
+    )
+    assert ok is False and diag["saw_marker"] is True, diag
+    elapsed = wal.clock[0] - t0
+    assert elapsed <= 20.0 + wal.call_cost_s * 3, f"期限 20s 卻跑了 {elapsed}s"
+    assert wal.export_timeouts and all(t <= 30.0 for t in wal.export_timeouts)
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_4_export_timeout_never_exceeds_remaining_budget(tmp_path, monkeypatch):
+    """V053-5d631ff-4：單次 export 的逾時不得超過剩餘期限，避免一次卡住就吃掉整個預算。"""
+    from realhw.cases import p1_console
+
+    wal = _PagedWal(monkeypatch, p1_console, noise_forever=False)
+    start_seq = wal._seq
+    ctx = SimpleNamespace(sw=wal)
+    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
+    ok, _diag = p1_console._wait_human_line_complete(
+        ctx, com="COM0", start_seq=start_seq, tx_token="44", output_marker="BUSYCHK_44",
+        timeout_s=5.0, prompt_matches=matches,
+    )
+    assert ok is False
+    assert max(wal.export_timeouts) <= 5.0, wal.export_timeouts
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_5_quiet_smart4r_prompt_without_trailing_space_completes(tmp_path, monkeypatch):
+    """V053-5d631ff-5：Smart4R 回完 marker 與無尾隨空白的 prompt 後保持安靜，必須判定完成而非 human_line_not_completed。"""
+    from realhw.cases import p1_console
+
+    wal = _PagedWal(monkeypatch, p1_console, profile="smart4R-profile")
+    start_seq = wal._seq
+    wal.add("COM0", "TX", "echo BUSYCHK''_45\r")
+    wal.add("COM0", "RX", "BUSYCHK_45\r\nroot@Speedport Smart 4 Typ A:/#")
+    ctx = SimpleNamespace(sw=wal)
+    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
+    ok, diag = p1_console._wait_human_line_complete(
+        ctx, com="COM0", start_seq=start_seq, tx_token="45", output_marker="BUSYCHK_45",
+        timeout_s=10.0, prompt_matches=matches,
+    )
+    assert ok is True, diag
+    assert diag["matched_prompt"], diag
+    # 同樣的 RX 在 prpl 規則下仍須等尾隨空白（保留原本的負例，不放寬）。
+    wal_prpl = _PagedWal(monkeypatch, p1_console, profile="prpl-template")
+    start2 = wal_prpl._seq
+    wal_prpl.add("COM0", "TX", "echo BUSYCHK''_46\r")
+    wal_prpl.add("COM0", "RX", "BUSYCHK_46\r\nroot@prplOS:/#")
+    ctx2 = SimpleNamespace(sw=wal_prpl)
+    ok2, _ = p1_console._wait_human_line_complete(
+        ctx2, com="COM0", start_seq=start2, tx_token="46", output_marker="BUSYCHK_46",
+        timeout_s=3.0, prompt_matches=p1_console._profile_prompt_matcher(ctx2, "COM0"),
+    )
+    assert ok2 is False
 
 
 # ---------------------------------------------------------------- v0.5.3 第二輪審查回歸（V053-dab4b0c-6：p1-ho-cycle）
@@ -902,3 +1117,48 @@ def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_falls_back_to_pane_tree_and_fails
     assert res_b.verdict == "FAIL", res_b
     assert res_b.reason_code == "holder_pid_unknown", res_b
     assert len(attach_times) == 1, attach_times
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_5_rule_lost_while_waiting_fails_with_reason_and_no_interactive_open(tmp_path, monkeypatch):
+    """V053-5d631ff-5：等待途中 `profile test` 突然問不到規則時，寫明原因 FAIL，且不呼叫 interactive-open。"""
+    from realhw.cases import p1_console
+
+    wal = _PagedWal(monkeypatch, p1_console)
+    opened: list[tuple] = []
+    calls = {"profile_test": 0}
+
+    typed: list[str] = []
+
+    class FakeHuman:
+        kind = "telnet"
+        def open(self, _com): pass
+        def send_text(self, text): typed.append(text)
+        def send_key(self, key):
+            if key == "Enter":
+                cmd = "".join(typed)
+                token = cmd.rsplit("_", 1)[-1]
+                wal.add("COM0", "TX", cmd + "\r")
+                wal.add("COM0", "RX", f"BUSYCHK_{token}\r\nroot@prplOS:/# ")
+        def close(self): pass
+
+    class Sw:
+        session = staticmethod(wal.session)
+
+        def run(self, *args, **kw):
+            if args[:2] == ("profile", "test"):
+                calls["profile_test"] += 1
+                if calls["profile_test"] > 1:  # 第一次（預先驗證）可用，之後壞掉
+                    return {"_rc": 2, "_raw": "boom"}
+            if args[:2] == ("session", "console-list"):
+                return {"ok": True, "consoles": [{"client_id": "c", "interactive_owner": True}]}
+            if args[:2] == ("wal", "current-seq"):
+                return {"ok": True, "seq": wal._seq}
+            if args[:2] == ("session", "interactive-open"):
+                opened.append(args)
+            return wal.run(*args, **kw)
+
+    ctx = SimpleNamespace(cfg={"timeouts": {}}, human=lambda *_a: FakeHuman(), sw=Sw(), note=lambda *_a: None)
+    res = p1_console.p1_con_busy(ctx)
+    assert res.verdict == "FAIL" and res.reason_code == "prompt_rule_unavailable", res
+    assert opened == []

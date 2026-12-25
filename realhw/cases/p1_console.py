@@ -3,23 +3,50 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import random
 import re
+import tempfile
 import time
 from typing import Any
 
 from ..drivers import find_marker, strip_ansi
 from ..harness import Case, CaseResult, register
 
-# 匹配 COM0 常見 shell 提示符（prplOS／OpenWrt／op3／Smart4R／BusyBox），
-# 要求提示符字元（# 或 $）後至少有一個空白，避免在 `root@prplOS:/#` 尚未收到尾隨空白前過早命中
-# （prpl-template／op3-template 的 prompt_regex 皆要求尾隨空白才關閉 human 行）。
-_SHELL_PROMPT_LINE_RE = re.compile(
-    r"^(?:"
-    r"[A-Za-z0-9_.-]+@[A-Za-z0-9_. -]+:[^\r\n#$]*[#$][ \t]+"
-    r"|(?:[^\r\n#$]*[^#$>\s]|)[ \t]*[#$][ \t]+$"
-    r")"
-)
+class PromptRuleUnavailable(Exception):
+    """拿不到該板 profile 的 prompt 規則；``args[0]`` 是可直接寫進報告的說明。"""
+
+
+def _profile_prompt_matcher(ctx, com: str):
+    """回傳 ``matches(text) -> bool``：以該板 session 實際使用的 profile 之 prompt_regex 判斷文字是否含新 prompt。
+
+    不在案例內硬編碼 prompt 規則（各板規則不同：prpl 要求尾隨空白、Smart4R 不要求）；
+    也不 import sw_core（realhw 測部署後系統）。規則由部署的 CLI 回答：``serialwrap profile test``
+    以 session 的 profile 名稱載入實際的 prompt_regex 對樣本做搜尋。拿不到就丟 ``PromptRuleUnavailable``。
+    """
+    session = ctx.sw.session(com) or {}
+    profile = session.get("profile")
+    if not isinstance(profile, str) or not profile:
+        raise PromptRuleUnavailable(f"{com} 的 session 沒有 profile 名稱，無法取得該板的 prompt 規則")
+
+    def matches(text: str) -> bool:
+        with tempfile.TemporaryDirectory(prefix="sw-realhw-prompt-") as tmp:
+            sample = os.path.join(tmp, "sample.txt")
+            with open(sample, "w", encoding="utf-8", newline="") as fh:
+                fh.write(text)
+            res = ctx.sw.run("profile", "test", "--profile", profile, "--sample", sample)
+        check = ((res or {}).get("checks") or {}).get("prompt_regex")
+        if not (res or {}).get("ok") or not isinstance(check, dict):
+            raise PromptRuleUnavailable(
+                f"`profile test` 無法回答 profile {profile} 的 prompt 規則"
+                f"（error_code={(res or {}).get('error_code')} rc={(res or {}).get('_rc')}）"
+            )
+        if check.get("error") or not check.get("pattern"):
+            raise PromptRuleUnavailable(f"profile {profile} 的 prompt_regex 無法使用：{check.get('error') or '空規則'}")
+        return bool(check.get("matched"))
+
+    matches("\n")  # 先問一次：profile 不存在、CLI 不支援等問題在輸入任何按鍵之前就暴露
+    return matches
 
 
 def _decode_wal_payload(rec: dict[str, Any]) -> str:
@@ -64,9 +91,15 @@ def _wait_human_line_complete(
     tx_token: str,
     output_marker: str,
     timeout_s: float,
+    prompt_matches,
     poll_s: float = 0.2,
 ) -> tuple[bool, dict[str, Any]]:
-    """以 WAL 事件確認本次 human TX（含 Enter）之後的新 RX 已出現命令輸出與新 prompt（V053-dab4b0c-5／T3）。"""
+    """以 WAL 事件確認本次 human TX（含 Enter）之後的新 RX 已出現命令輸出與新 prompt（V053-dab4b0c-5／T3）。
+
+    V053-5d631ff-4：每處理完一頁就判斷本板是否完成，不等 WAL 讀空（別塊板持續寫入時永遠讀不空）；
+    每輪先檢查期限再做任何等待，單次 export 的逾時不超過剩餘期限，期限內一定結束。
+    ``prompt_matches`` 由該板 profile 的 prompt 規則提供（V053-5d631ff-5）。
+    """
     t0 = time.monotonic()
     deadline = t0 + timeout_s
     cursor = int(start_seq)
@@ -75,40 +108,53 @@ def _wait_human_line_complete(
     rx_after_tx = ""
     saw_marker = False
     matched_prompt = ""
+    last_checked_tail: str | None = None
+
+    def _diag(**extra: Any) -> dict[str, Any]:
+        out = {
+            "start_seq": start_seq,
+            "tx_enter_seq": tx_enter_seq,
+            "cursor_seq": cursor,
+            "saw_marker": saw_marker,
+            "matched_prompt": matched_prompt,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+        out.update(extra)
+        return out
 
     while True:
-        while True:
-            exp = ctx.sw.run("wal", "export", "--from-seq", str(cursor))
-            records = exp.get("records") or []
-            if not records:
-                break
-            progressed = False
-            for rec in records:
-                seq = rec.get("seq")
-                if not isinstance(seq, int) or seq <= cursor:
-                    continue
-                cursor = seq
-                progressed = True
-                rec_com = rec.get("com")
-                if rec_com and rec_com != com:
-                    continue
-                direction = str(rec.get("dir") or "").upper()
-                text = _decode_wal_payload(rec)
-                if not text:
-                    continue
-                if direction == "TX":
-                    tx_buf += text
-                    if tx_enter_seq is None:
-                        tok_idx = tx_buf.find(tx_token)
-                        if tok_idx >= 0:
-                            after_tok = tx_buf[tok_idx + len(tx_token) :]
-                            if "\r" in after_tok or "\n" in after_tok:
-                                tx_enter_seq = seq
-                elif direction == "RX" and tx_enter_seq is not None and seq > tx_enter_seq:
-                    rx_after_tx += text
-            if not progressed:
-                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, _diag(rx_tail=strip_ansi(rx_after_tx)[-400:])
 
+        exp = ctx.sw.run("wal", "export", "--from-seq", str(cursor), timeout=max(1.0, min(30.0, remaining)))
+        records = exp.get("records") or []
+        progressed = False
+        for rec in records:
+            seq = rec.get("seq")
+            if not isinstance(seq, int) or seq <= cursor:
+                continue
+            cursor = seq
+            progressed = True
+            rec_com = rec.get("com")
+            if rec_com and rec_com != com:
+                continue
+            direction = str(rec.get("dir") or "").upper()
+            text = _decode_wal_payload(rec)
+            if not text:
+                continue
+            if direction == "TX":
+                tx_buf += text
+                if tx_enter_seq is None:
+                    tok_idx = tx_buf.find(tx_token)
+                    if tok_idx >= 0:
+                        after_tok = tx_buf[tok_idx + len(tx_token) :]
+                        if "\r" in after_tok or "\n" in after_tok:
+                            tx_enter_seq = seq
+            elif direction == "RX" and tx_enter_seq is not None and seq > tx_enter_seq:
+                rx_after_tx += text
+
+        # 每頁處理完就判斷：命中即返回，不以 WAL 讀空為條件。
         if tx_enter_seq is not None and rx_after_tx:
             clean_rx = re.sub(r"\r\n|\r", "\n", strip_ansi(rx_after_tx))
             m_idx = clean_rx.find(output_marker)
@@ -116,29 +162,19 @@ def _wait_human_line_complete(
                 saw_marker = True
                 after_marker = clean_rx[m_idx + len(output_marker) :]
                 if "\n" in after_marker:
-                    for line in after_marker.split("\n")[1:]:
-                        if _SHELL_PROMPT_LINE_RE.match(line):
-                            matched_prompt = line
-                            return True, {
-                                "start_seq": start_seq,
-                                "tx_enter_seq": tx_enter_seq,
-                                "cursor_seq": cursor,
-                                "saw_marker": True,
-                                "matched_prompt": matched_prompt,
-                                "elapsed_s": round(time.monotonic() - t0, 3),
-                            }
+                    tail = after_marker.split("\n", 1)[1]
+                    if tail != last_checked_tail:
+                        last_checked_tail = tail
+                        if prompt_matches(tail):
+                            matched_prompt = tail.rstrip("\n").rsplit("\n", 1)[-1]
+                            return True, _diag()
 
-        if time.monotonic() >= deadline:
-            return False, {
-                "start_seq": start_seq,
-                "tx_enter_seq": tx_enter_seq,
-                "cursor_seq": cursor,
-                "saw_marker": saw_marker,
-                "matched_prompt": matched_prompt,
-                "rx_tail": strip_ansi(rx_after_tx)[-400:],
-                "elapsed_s": round(time.monotonic() - t0, 3),
-            }
-        time.sleep(poll_s)
+        if progressed:
+            continue  # 還有紀錄可讀：不睡覺，但下一輪開頭會先檢查期限
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, _diag(rx_tail=strip_ansi(rx_after_tx)[-400:])
+        time.sleep(min(poll_s, remaining))
 
 
 def _case(id, title, hints=(), requires=(), destructive=False):
@@ -265,6 +301,12 @@ def p1_con_busy(ctx):
         # 以 POSIX 空引號拼接 `echo BUSYCHK''_<token>` 區分命令回顯與實際輸出，並自 WAL 觀測本次 TX
         # 之後的新 RX 出現輸出與新 prompt，再於 60s human_active 視窗內做單次 interactive-open 斷言
         # （V053-dab4b0c-5／T3）。
+        # V053-5d631ff-5：prompt 規則取自 COM0 實際 profile；拿不到就在輸入任何東西之前 FAIL 並寫明。
+        try:
+            prompt_matches = _profile_prompt_matcher(ctx, "COM0")
+        except PromptRuleUnavailable as exc:
+            return CaseResult("FAIL", reason=f"無法取得 COM0 的 prompt 規則，不能判斷 human 行是否結案：{exc.args[0]}",
+                              category="environment", reason_code="prompt_rule_unavailable")
         start_seq = int((ctx.sw.run("wal", "current-seq") or {}).get("seq") or 0)
         token = f"{random.randint(10000, 99999)}"
         marker = f"BUSYCHK_{token}"
@@ -274,14 +316,19 @@ def p1_con_busy(ctx):
         timeouts = (getattr(ctx, "cfg", None) or {}).get("timeouts") or {}
         active_window_s = float(timeouts.get("human_active_window_s", 60))
         wait_budget_s = min(30.0, max(5.0, active_window_s - 15.0))
-        completed, diag = _wait_human_line_complete(
-            ctx,
-            com="COM0",
-            start_seq=start_seq,
-            tx_token=token,
-            output_marker=marker,
-            timeout_s=wait_budget_s,
-        )
+        try:
+            completed, diag = _wait_human_line_complete(
+                ctx,
+                com="COM0",
+                start_seq=start_seq,
+                tx_token=token,
+                output_marker=marker,
+                timeout_s=wait_budget_s,
+                prompt_matches=prompt_matches,
+            )
+        except PromptRuleUnavailable as exc:  # 等待途中規則突然問不到：照樣寫明原因、不呼叫 interactive-open
+            return CaseResult("FAIL", reason=f"等待 human 行結案時無法取得 COM0 的 prompt 規則：{exc.args[0]}",
+                              category="environment", reason_code="prompt_rule_unavailable")
         ctx.note("human-line-wait.json", json.dumps(diag, ensure_ascii=False, indent=2))
         if not completed:
             return CaseResult(

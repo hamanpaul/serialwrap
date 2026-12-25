@@ -1306,8 +1306,15 @@ def test_p1_con_busy_completes_line_before_interactive_open_for_bc27(monkeypatch
             events.append(("close", ""))
 
     class FakeSw:
-        def run(self, *args: str) -> dict[str, Any]:
+        def session(self, com: str) -> dict[str, Any]:
+            return {"com": com, "profile": "prpl-template"}
+
+        def run(self, *args: str, **_kw: Any) -> dict[str, Any]:
             events.append(("sw", " ".join(args[:2])))
+            if args[:2] == ("profile", "test"):
+                sample = Path(args[args.index("--sample") + 1]).read_text(encoding="utf-8")
+                hit = re.search(r"(?m)^root@prplOS:.*# ", sample) is not None
+                return {"ok": True, "checks": {"prompt_regex": {"pattern": "x", "matched": hit, "error": None}}}
             if args[:2] == ("session", "console-list"):
                 return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
             if args[:2] == ("wal", "current-seq"):
