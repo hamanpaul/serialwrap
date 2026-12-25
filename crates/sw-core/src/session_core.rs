@@ -10692,9 +10692,9 @@ impl SessionCore {
         effects
     }
 
-    /// issue 419：op 執行緒 panic 後（`panicked` 為 panic 訊息）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
-    /// 命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有對應值）。停止流程進行中、
-    /// FLASHING／RELEASED 時只記警告。
+    /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別，見 `PendingOp::class_label`；F3 起不帶 panic 本文）
+    /// 記一筆警告並轉 `ATTACHED`：結果不明，不再自動送命令（READY 時沖刷佇列，同 `transition_to_attached`）。
+    /// last_error 不另設（目錄沒有對應值）。停止流程進行中、FLASHING／RELEASED 時只記警告。
     fn attach_after_op_panic(
         &mut self,
         panicked: Option<&'static str>,
