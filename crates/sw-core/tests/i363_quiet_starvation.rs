@@ -24,6 +24,7 @@
 
 mod support;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,10 @@ struct Rig {
     t0: u64,
     /// 等待者目前停在某一批的分類事件上。
     held: bool,
+    /// 已收到的批次分類事件數（逾時診斷用）。
+    seen_count: usize,
+    /// 已觀察到的靜置事件歷程（逾時診斷用）。
+    events_seen: RefCell<Vec<LineQuietEvent>>,
 }
 
 fn profile_with_baud(baud: u32) -> String {
@@ -175,7 +180,63 @@ impl Rig {
         });
         entered.recv_timeout(SAFETY).expect("命令已送出、完成等待已開始");
         let t0 = h.clock.mono_ns();
-        Rig { resume, seen, events, h, cap: CAP.max(2 * q), tx_count, id, t0, held: false }
+        Rig {
+            resume,
+            seen,
+            events,
+            h,
+            cap: CAP.max(2 * q),
+            tx_count,
+            id,
+            t0,
+            held: false,
+            seen_count: 0,
+            events_seen: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// 決定性規則第 3 點：安全網逾時時回報掃描工作量、已分類批數、已見靜置事件、命令與 actor 狀態，便於區分慢與卡死。
+    fn timeout_diag(&self, what: &str, elapsed: Duration) -> String {
+        let record = self.h.command_get(&self.id);
+        let actor_state = match self
+            .h
+            .request_async(SessionRequest::GetState)
+            .recv_timeout(Duration::from_secs(2))
+        {
+            Ok(Ok(resp)) => match resp.get("session") {
+                Some(PyValue::Dict(s)) => format!(
+                    "state={:?} last_error={:?} fg_busy={:?}",
+                    s.get("state"),
+                    s.get("last_error"),
+                    s.get("foreground_busy"),
+                ),
+                other => format!("unexpected={other:?}"),
+            },
+            Ok(Err(err)) => format!("rpc_err={err:?}"),
+            Err(_) => "GetState 2s 逾時（actor 可能忙於處理或卡住）".to_string(),
+        };
+        let mut recent_events = self.events_seen.borrow().clone();
+        while let Ok(ev) = self.events.try_recv() {
+            recent_events.push(ev);
+        }
+        let tail_events: Vec<_> = recent_events.iter().rev().take(8).rev().collect();
+        format!(
+            "elapsed={elapsed:?} t0={} clock_ns={} deadline_work={} rx_bytes={} rx_len={} wait_progress={:?} \
+             seen_batches={} seen_queued={} events_total={} tail_events={tail_events:?} \
+             cmd_status={:?} cmd_done_at={:?} actor=({actor_state}) | {}",
+            self.t0,
+            self.h.clock.mono_ns(),
+            self.h.rx.line_quiet_deadline_work_for_test(),
+            self.h.rx.total_bytes(),
+            self.h.rx.snapshot_len(),
+            self.h.rx.snapshot_wait_progress_for_test(),
+            self.seen_count,
+            self.seen.len(),
+            recent_events.len(),
+            record.get("status"),
+            record.get("done_at"),
+            self.h.progress_diag(what),
+        )
     }
 
     fn status(&self) -> PyValue {
@@ -209,10 +270,12 @@ impl Rig {
     /// 等到以 `suffix` 結尾的批次完成分類；等待者停在該批（尚未提交），回傳是否有合格候選。
     fn wait_batch(&mut self, suffix: &[u8]) -> bool {
         let suffix = String::from_utf8(suffix.to_vec()).expect("測試刺激為 UTF-8");
-        let hard = Instant::now() + SAFETY;
+        let started = Instant::now();
+        let hard = started + SAFETY;
         loop {
             match self.seen.recv_timeout(Duration::from_millis(20)) {
                 Ok((classified, text)) => {
+                    self.seen_count += 1;
                     self.held = true;
                     if text.ends_with(&suffix) {
                         return classified;
@@ -221,7 +284,11 @@ impl Rig {
                 }
                 Err(_) => {
                     self.fail_if_finished("該批的靜置分類事件");
-                    assert!(Instant::now() < hard, "等待批次分類逾時：{suffix:?}");
+                    assert!(
+                        Instant::now() < hard,
+                        "等待批次分類逾時：{suffix:?}；{}",
+                        self.timeout_diag("wait_batch", started.elapsed())
+                    );
                 }
             }
         }
@@ -250,19 +317,32 @@ impl Rig {
 
     /// 等下一個靜置事件；命令提早結束或在此之前就採用者直接失敗。
     fn wait_event(&self, wanted: LineQuietEvent) {
-        let hard = Instant::now() + SAFETY;
+        let started = Instant::now();
+        let hard = started + SAFETY;
         loop {
             match self.events.recv_timeout(Duration::from_millis(20)) {
-                Ok(event) if event == wanted => return,
-                Ok(event @ (LineQuietEvent::Committed { .. } | LineQuietEvent::DeadlineClassified { .. })) => {
-                    panic!("等待 {wanted:?} 時先收到終態事件 {event:?}（t0={}）", self.t0)
+                Ok(event) => {
+                    self.events_seen.borrow_mut().push(event);
+                    if event == wanted {
+                        return;
+                    }
+                    if matches!(
+                        event,
+                        LineQuietEvent::Committed { .. } | LineQuietEvent::DeadlineClassified { .. }
+                    ) {
+                        panic!("等待 {wanted:?} 時先收到終態事件 {event:?}（t0={}）", self.t0);
+                    }
                 }
-                Ok(_) => {}
                 Err(_) => {
                     if !matches!(wanted, LineQuietEvent::Committed { .. } | LineQuietEvent::DeadlineClassified { .. }) {
                         self.fail_if_finished("靜置事件");
                     }
-                    assert!(Instant::now() < hard, "等待靜置事件逾時：{wanted:?}（t0={}）", self.t0);
+                    assert!(
+                        Instant::now() < hard,
+                        "等待靜置事件逾時：{wanted:?}（t0={}）；{}",
+                        self.t0,
+                        self.timeout_diag("wait_event", started.elapsed())
+                    );
                 }
             }
         }
@@ -1640,7 +1720,13 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     advance_to(&r.h, t0 + 700 * MS);
     r.release();
     r.resume = unbounded().0;
-    entered.recv_timeout(SAFETY).expect("第一段期間有新 RX，續等");
+    let t_enter1 = Instant::now();
+    entered.recv_timeout(SAFETY).unwrap_or_else(|e| {
+        panic!(
+            "第一段期間有新 RX，續等：{e}；{}",
+            r.timeout_diag("silence_cutoff_round1", t_enter1.elapsed())
+        )
+    });
     // 鉤子執行期間不能重設自己，改在第二段到期時掛上第三段的停點。
     let rx = Arc::clone(&r.h.rx);
     r.h.rx.set_snapshot_wait_before_deadline_snapshot_hook_for_test(Some(Arc::new(move || {
@@ -1648,7 +1734,13 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     })));
     advance_to(&r.h, t0 + 1_400 * MS);
     go.send(()).expect("放行第二段等待");
-    entered.recv_timeout(SAFETY).expect("第二段全程靜默而到期，但補檢查沒做完：不結案，續等");
+    let t_enter2 = Instant::now();
+    entered.recv_timeout(SAFETY).unwrap_or_else(|e| {
+        panic!(
+            "第二段全程靜默而到期，但補檢查沒做完：不結案，續等：{e}；{}",
+            r.timeout_diag("silence_cutoff_round2", t_enter2.elapsed())
+        )
+    });
     r.assert_running("靜默 cutoff 之後");
     advance_to(&r.h, t0 + 2_000 * MS);
     go.send(()).expect("放行第三段等待");

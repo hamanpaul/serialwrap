@@ -2348,16 +2348,30 @@ fn i272_read_fallback_and_error_edges() {
     assert_eq!(scan.max_seq, u64::MAX);
     assert!(scan.first_nonempty_seen);
 
-    // 2. 索引 sync_open(None, _) 失聯後 observe_row 不記錄；note_written_row 長度超過 end 時索引失效
+    // 2. 先建立有效索引（tracked_end 與 hint(1) 皆為 Some），再分別驗證 sync_open(None) 失聯與 note_written_row 失效。
+    let prime_valid = |idx: &mut WalIndex| {
+        let row1 = b"{\"seq\":1}\n";
+        idx.reset_fresh(FileIdentity(7, 9));
+        idx.add_written(row1);
+        idx.note_written_row(1, row1);
+        assert_eq!(idx.tracked_end(), Some(row1.len() as u64), "前置：索引須處於有效狀態");
+        assert!(idx.hint(1).is_some(), "前置：索引須對 from=1 產出提示");
+    };
+
+    prime_valid(&mut idx);
     idx.sync_open(None, Some(0));
-    idx.observe_row(0, 1, b"{\"seq\":1}", true);
-    assert!(idx.hint(0).is_none(), "detach 後不得產出索引提示");
+    assert_eq!(idx.tracked_end(), None, "sync_open(None) 須 detach 索引");
+    assert!(idx.hint(1).is_none(), "detach 後原 hint(1) 須消失");
+    idx.observe_row(0, 2, b"{\"seq\":2}", true);
+    assert_eq!(idx.tracked_end(), None, "detach 後 observe_row 不得恢復索引");
+    assert!(idx.hint(2).is_none(), "detach 後 observe_row 不得產出新提示");
 
-    idx.reset_fresh(FileIdentity(7, 9));
-    idx.note_written_row(1, b"{\"seq\":1}\n");
-    assert!(idx.hint(0).is_none(), "end 小於列長時 note_written_row 須使索引失效");
+    prime_valid(&mut idx);
+    idx.note_written_row(2, b"{\"seq\":2,\"pad\":\"1234567890\"}\n");
+    assert_eq!(idx.tracked_end(), None, "end 小於列長時 note_written_row 須使索引失效");
+    assert!(idx.hint(1).is_none(), "索引失效後原 hint(1) 須消失");
 
-    // 3. startup_scan 讀取中途發生 I/O 錯誤 → 回傳 Err 並 detach 索引
+    // 3. startup_scan 先讀到第一列（使索引建立有效狀態與 hint(1)），第二塊發生 I/O 錯誤 → 回傳 Err 並 detach 索引
     struct FailReadHandle;
     impl WalReadFile for FailReadHandle {
         fn len(&self) -> PalResult<u64> {
@@ -2366,7 +2380,13 @@ fn i272_read_fallback_and_error_edges() {
         fn identity(&self) -> PalResult<FileIdentity> {
             Ok(FileIdentity(1, 1))
         }
-        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> PalResult<usize> {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize> {
+            let row1 = b"{\"seq\":1}\n";
+            if offset == 0 {
+                let n = row1.len().min(buf.len());
+                buf[..n].copy_from_slice(&row1[..n]);
+                return Ok(n);
+            }
             Err(PalError::io(5, "[Errno 5] read_at failed"))
         }
     }
@@ -2413,5 +2433,6 @@ fn i272_read_fallback_and_error_edges() {
         Ok(_) => panic!("read_at 失敗須中止啟動掃描"),
     };
     assert!(err.py_message.contains("read_at failed"), "{}", err.py_message);
-    assert!(idx.hint(0).is_none(), "掃描失敗後索引須處於 detach 狀態");
+    assert_eq!(idx.tracked_end(), None, "掃描中途失敗後索引須處於 detach 狀態");
+    assert!(idx.hint(1).is_none(), "掃描中途失敗後已觀察到的 hint(1) 須清除");
 }

@@ -1563,7 +1563,8 @@ fn l3_writer_panic_is_contained_and_queue_overflow_drops_low_level_first() {
         "退避後寫檔執行緒須持續運作"
     );
 
-    // 2. 寫檔停住且佇列灌滿超過 LOW_LEVEL_QUEUE_BYTES：低等級（INFO）先被捨棄並提示一次，WARNING 仍可入列
+    // 2. 寫檔停住且佇列灌滿超過 LOW_LEVEL_QUEUE_BYTES（3/4 MAX_QUEUE_BYTES）：低等級（INFO）先被捨棄並提示一次，
+    //    之後連續寫入總量遠超殘餘空間、但小於預留 1/4 額度的 WARNING 須全數落檔，而追加的 INFO 仍須被捨棄。
     let dir2 = tempfile::tempdir().unwrap();
     let path2 = dir2.path().join(LOG_FILE_NAME);
     let gate = Gate::new();
@@ -1581,11 +1582,28 @@ fn l3_writer_panic_is_contained_and_queue_overflow_drops_low_level_first() {
         "{:?}",
         seen2.lock().unwrap()
     );
-    sink2.write_record(Level::Warning, "reserved-warning-still-fits");
+    // 40 筆 × ~4000 bytes ≈ 160 KiB：遠大於 LOW_LEVEL_QUEUE_BYTES 殘餘空間（< 4 KiB），且落在預留的 256 KiB 額度內。
+    let warn_pad = "w".repeat(3970);
+    for i in 0..40 {
+        sink2.write_record(Level::Warning, &format!("reserved-warning-{i:02}-{warn_pad}"));
+    }
+    sink2.write_record(Level::Info, "info-still-dropped-in-warning-reserve");
+    assert_eq!(sink2.notices(), 1, "預留額度內的 WARNING 不得觸發新的提示");
     gate.open();
     settle(&sink2);
+    let content = read(&path2);
+    let bodies: Vec<String> = content.lines().map(|l| split_line(l).1).collect();
+    let landed_big_info = bodies.iter().filter(|b| b.as_str() == big).count();
+    assert!(landed_big_info < 260, "超額 INFO 須被捨棄，實際落檔 {landed_big_info}");
     assert!(
-        read(&path2).lines().any(|l| split_line(l).1 == "reserved-warning-still-fits"),
-        "預留給 WARNING 的 1/4 佇列額度須保留高優先級記錄"
+        !bodies.iter().any(|b| b == "info-still-dropped-in-warning-reserve"),
+        "超過 LOW_LEVEL_QUEUE_BYTES 後的 INFO 仍須被捨棄"
     );
+    for i in 0..40 {
+        let prefix = format!("reserved-warning-{i:02}-");
+        assert!(
+            bodies.iter().any(|b| b.starts_with(&prefix)),
+            "預留給 WARNING 的 1/4 佇列額度須完整保留第 {i} 筆高優先級記錄"
+        );
+    }
 }

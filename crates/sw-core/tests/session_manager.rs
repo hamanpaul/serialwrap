@@ -8969,7 +8969,17 @@ fn alias_set_pre_commit_conflict_rolls_back_actor_alias() {
     assert_eq!(
         s_of(&m.session("COM0"), "alias").as_deref(),
         Some(old_alias.as_str()),
-        "衝突後 COM0 actor alias 須還原為原值"
+        "衝突後 COM0 manager 列的 alias 須維持原值"
+    );
+    let actor_state = rpc(m.mgr.route(&sid0, SessionRequest::GetState, RPC));
+    let actor_alias = match actor_state.get("session") {
+        Some(PyValue::Dict(session)) => s_of(session, "alias"),
+        other => panic!("COM0 actor GetState 須回傳 session dict：{other:?}"),
+    };
+    assert_eq!(
+        actor_alias.as_deref(),
+        Some(old_alias.as_str()),
+        "衝突後 COM0 actor 自身的 alias 須退回原值"
     );
     assert_eq!(
         s_of(&m.session("COM1"), "alias").as_deref(),

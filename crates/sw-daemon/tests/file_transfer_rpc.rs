@@ -231,14 +231,19 @@ fn session_log_dir_create_error_matches_python_via_rpc() {
 
     if sw_pal::native().caps.path_flavor == sw_pal::PalPathFlavor::Windows {
         // Windows 的 WinError 183 訊息由 OS FormatMessageW 依系統語系產生（繁中與英文 hosted runner 文字不同）；
-        // 直接向同機 Python 取得同一路徑的 os.makedirs OSError 字串逐字元比對，確保與 Python 基線一致。
-        let python = std::env::var_os("SW_TEST_PYTHON")
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| std::ffi::OsString::from("python"));
+        // 直接向同機 Python 取得同一路徑的 os.makedirs OSError 字串逐字元比對，確保與 Python 基線一致，
+        // 並強制 UTF-8 輸出以免繁中 Windows（cp950）管線解碼失敗；同語系時一併比對 golden。
+        let python = std::env::var("SW_TEST_PYTHON")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "python3".to_string());
         let out = std::process::Command::new(&python)
+            .env("PYTHONUTF8", "1")
             .args([
+                "-X",
+                "utf8",
                 "-c",
-                "import os, sys\ntry:\n os.makedirs(sys.argv[1], exist_ok=True)\nexcept OSError as e:\n print(str(e), end='')",
+                "import os, sys\ntry:\n os.makedirs(sys.argv[1], exist_ok=True)\nexcept OSError as e:\n sys.stdout.buffer.write(str(e).encode('utf-8'))",
                 &log_dir,
             ])
             .output()
@@ -253,6 +258,18 @@ fn session_log_dir_create_error_matches_python_via_rpc() {
             py_expected.starts_with("[WinError 183] "),
             "Python 須回傳 WinError 183，實際：{py_expected:?}"
         );
+        let root = json_string(&tmp.0.to_string_lossy());
+        let root = &root[1..root.len() - 1];
+        let golden = pyjson::loads(include_str!("../../../contracts/golden/p7/windows_os_errors.json"))
+            .expect("Python 3.12 Windows OSError golden");
+        let golden_msg = golden["log_dir_create_error"].as_str().unwrap();
+        if py_expected.replace(root, "<tmp>") == golden_msg {
+            assert_eq!(
+                error.message.replace(root, "<tmp>"),
+                golden_msg,
+                "同語系 Windows 的 session.log_start 應同時符合 golden"
+            );
+        }
         assert_eq!(
             error.message, py_expected,
             "session.log_start 的 os.makedirs 應保留同機 Python WinError、訊息與 filename repr"

@@ -19,6 +19,12 @@ fn p99(mut v: Vec<Duration>) -> Duration {
     v[(v.len() * 99 / 100).min(v.len() - 1)]
 }
 
+fn latency_summary(mut v: Vec<Duration>) -> (Duration, Duration, Duration, Duration) {
+    v.sort();
+    let at = |num: usize, den: usize| v[(v.len() * num / den).min(v.len() - 1)];
+    (at(50, 100), at(95, 100), at(99, 100), *v.last().unwrap())
+}
+
 /// 一個按鍵樣本：必須先經 UART TX（DUT 收到該 byte），console 才可接受回顯；本地回顯（line mode）不算。
 /// 回 `Err` 表示 deadline 內 UART 未收到該按鍵或 console 未見回顯。
 fn echo_sample(
@@ -87,6 +93,7 @@ fn console_keystroke_echo_p99_under_10ms() {
 /// 證明上面的 SLO 測試不會把本地回顯量成 DUT 回顯。
 #[test]
 fn console_echo_sample_rejects_local_echo() {
+    let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let _c1 = rig.attach_pty_console("c1");
     let c2 = rig.attach_pty_console("c2");
@@ -125,6 +132,9 @@ fn console_input_flood_keeps_control_latency() {
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     flood.join().unwrap();
-    let p = p99(lat);
-    assert!(p <= Duration::from_millis(20), "輸入洪流下 get_state p99={p:?}");
+    let (p50, p95, p, max) = latency_summary(lat);
+    assert!(
+        p <= Duration::from_millis(20),
+        "輸入洪流下 get_state p99={p:?}（p50={p50:?} p95={p95:?} max={max:?}）"
+    );
 }

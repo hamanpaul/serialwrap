@@ -278,7 +278,7 @@ fn begin_stop_not_blocked_by_inflight_completion_wait() {
     thread::sleep(Duration::from_millis(20));
     let start = Instant::now();
     worker.begin_stop();
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_millis(50));
     assert!(h.fence.with(|state| state.frozen));
     assert!(rx.try_recv().is_err());
     assert_eq!(device.close_count(), 0);

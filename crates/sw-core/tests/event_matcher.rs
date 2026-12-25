@@ -416,7 +416,7 @@ fn max_fires_bool_unknown_scope_and_default_warn() {
     assert!(!apply_scope(&r, None));
     assert!(!apply_scope(&r, Some("cmd-1")));
 
-    // MatcherContext::warn 預設實作呼叫 daemon_log::line 不會 panic
+    // MatcherContext::warn 預設實作須以 WARNING 等級寫出 `WARNING <msg>`
     struct DefaultWarnCtx;
     impl MatcherContext for DefaultWarnCtx {
         fn active_cmd_id(&self, _com: &str) -> Option<String> { None }
@@ -428,5 +428,32 @@ fn max_fires_bool_unknown_scope_and_default_warn() {
             counter(0, None, false)
         }
     }
+    struct ClearSinkOnDrop;
+    impl Drop for ClearSinkOnDrop {
+        fn drop(&mut self) {
+            let _ = sw_core::daemon_log::clear_file_sink();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join(sw_core::daemon_log::LOG_FILE_NAME);
+    let native = sw_pal::native();
+    let sink = Arc::new(sw_core::daemon_log::FileSink::new(
+        log_path.clone(),
+        native.fs.clone(),
+        native.clock.clone(),
+    ));
+    sw_core::daemon_log::install_file_sink(Arc::clone(&sink));
+    let _clear = ClearSinkOnDrop;
     DefaultWarnCtx.warn("default warn path check");
+    assert!(
+        sink.flush(Duration::from_secs(5)),
+        "FileSink 須在期限內沖刷 DefaultWarnCtx.warn 記錄"
+    );
+    let written = std::fs::read_to_string(&log_path).expect("DefaultWarnCtx.warn 須寫入記錄檔");
+    assert!(
+        written
+            .lines()
+            .any(|line| line.ends_with(" WARNING WARNING default warn path check")),
+        "預設 warn 須寫出 WARNING 記錄，實際內容：{written:?}"
+    );
 }
