@@ -744,7 +744,7 @@ impl SessionCore {
     ///   按鍵與 probe 交錯）；RECOVERING 有 login run 時由呼叫端回 `SESSION_RECOVERING`（R4）。
     /// - tick 還原的回放 hold（#56）與前景 op 照 READY 分支回 busy。
     /// - R8：既有 human lease 且 human 活躍（未卡住）→ `SESSION_INTERACTIVE_BUSY`（READY 分支的 human 優先規則）；否則
-    ///   stash human lease 並 suspend（與 soft preempt 同一套還原）。既有 agent lease → busy。
+    ///   stash human lease 並 suspend（與 soft preempt 同一套還原，回應同樣帶 `soft_preempted:true`）。既有 agent lease → busy。
     fn boot_interrupt_open(&mut self, owner: &str, timeout_s: f64, now: Mono) -> Result<PyDict, PyDict> {
         if self.tick_close_hold.is_some() {
             return Err(self.busy_reply());
@@ -764,6 +764,7 @@ impl SessionCore {
         }
         let clamped = timeout_s.min(MAX_RECOVERY_LEASE_S);
         let revoke = !owner.starts_with("human:");
+        let mut soft_preempted = false;
         let id = match self.lease.as_ref() {
             None => {
                 if revoke {
@@ -785,6 +786,7 @@ impl SessionCore {
                 let stashed_tcp_lifetime = self.stash_human_and_suspend();
                 let id = self.open_lease_full(owner, clamped, true, true, now);
                 self.mark_preempted_tcp_mirror(stashed_tcp_lifetime);
+                soft_preempted = true;
                 id
             }
             Some(_) => return Err(self.busy_reply()),
@@ -799,6 +801,10 @@ impl SessionCore {
             "session" => self.session_value(now),
             "recovery_mode" => true,
         };
+        if soft_preempted {
+            // R8：與 READY 分支的 soft preempt 同一回應欄位（human 輸入進 deferred，close 後還原並回放）。
+            result.insert("soft_preempted", PyValue::Bool(true));
+        }
         result.insert("boot_interrupt", PyValue::Bool(true));
         Ok(result)
     }

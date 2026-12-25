@@ -661,6 +661,11 @@ fn i325_r8_human_priority_unchanged() {
             } else {
                 let id = assert_boot_interrupt_lease(&h, &r, name);
                 assert_eq!(
+                    b(&r, "soft_preempted"),
+                    Some(true),
+                    "{name}：與 READY 分支的 soft preempt 同一回應欄位：{r:?}"
+                );
+                assert_eq!(
                     h.core
                         .stashed_human_lease()
                         .map(|l| l.interactive_id.clone()),
