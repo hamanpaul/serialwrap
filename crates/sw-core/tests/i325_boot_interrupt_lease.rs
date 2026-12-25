@@ -1714,6 +1714,178 @@ fn i325_r7_queued_human_command_flushed_not_typed_into_bootloader() {
     );
 }
 
+/// 可信 human 命令（bare `human` 經 service 正規化後的形狀）；回傳 cmd_id 與效果。
+fn human_command(h: &mut CoreHarness, cmd: &str) -> (String, Vec<Effect>) {
+    let mut req = agent_submit(cmd);
+    req.source = "human:cli".into();
+    req.trusted_human = true;
+    let (response, fx) = h.rpc_full(SessionRequest::Submit(req));
+    let id = s(&response.expect("human 命令受理"), "cmd_id").expect("cmd_id");
+    (id, fx)
+}
+
+fn error_code_of(h: &CoreHarness, cmd: &str) -> Option<String> {
+    s(&h.reg.get(cmd).expect("命令紀錄"), "error_code")
+}
+
+fn start_op_id(fx: &[Effect]) -> sw_core::tx_writer::OpId {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::StartOp { grant, .. } => Some(grant.op_id),
+            _ => None,
+        })
+        .expect("StartOp")
+}
+
+/// V053-258d873-1（R7）：lease 失效後照舊送出的 READY recover 結束時，板子已停在 `=> `——佇列起跑之前先評估，零 TX 收斂，
+/// 排隊的 human 命令沖刷。改壞 `start_next` 開頭的評估即紅。
+#[test]
+fn i325_r7_recover_end_evaluates_before_starting_queue() {
+    let mut h = async_rebooted();
+    let r = open(&mut h, "agent", 30.0, true);
+    let id = s(&r, "interactive_id").expect("interactive_id");
+    feed_rx(&mut h, BANNER);
+    feed_rx(&mut h, COUNTDOWN);
+    let grant = send_grant(&mut h, &id, " ");
+    // 還沒看到 `=> `：recover 照舊送救援鍵（side op），lease 依 DF-20 失效。
+    let (_reply, fx) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    let recover = start_op_id(&fx);
+    let epoch = h.epoch();
+    h.feed(ControlEvent::OpFinished {
+        op_id: grant.op_id,
+        epoch,
+        outcome: OpOutcome::Sent { bytes: 1 },
+        after_rx_seq: None,
+    });
+    feed_rx(&mut h, UBOOT_PROMPT);
+    let (cmd, fx) = human_command(&mut h, "echo hi");
+    assert!(!has_start_op(&fx), "前置：recover 在途，命令排隊");
+    let mut fx = h.feed(ControlEvent::OpFinished {
+        op_id: recover,
+        epoch,
+        outcome: OpOutcome::CommandResult(pydict! {
+            "ok" => false,
+            "error_code" => "FLUSHED_BY_RECOVERY",
+        }),
+        after_rx_seq: None,
+    });
+    fx.extend(h.advance(Duration::from_secs(260)));
+    assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "零 TX");
+    assert_eq!(h.public()["last_error"], PyValue::from(STUCK));
+    assert_eq!(error_code_of(&h, &cmd).as_deref(), Some("FLUSHED_BY_RECOVERY"));
+}
+
+/// V053-258d873-2（BC-37 U5）：READY 再確認發現板子停在 `=> ` 而收斂時，排隊的 human 命令沖刷，之後板子開到 Linux 回 READY
+/// 也不得重放；正在跑的命令不受影響。改壞 `converge_bootloader_stuck` 的沖刷（只看收斂前是不是 READY）即紅。
+#[test]
+fn i325_r7_reconfirm_stuck_flushes_queue_and_never_replays() {
+    let mut h = async_rebooted();
+    let mut run = None;
+    for _ in 0..90 {
+        let fx = h.advance(Duration::from_secs(1));
+        run = start_login_of(&fx);
+        if run.is_some() {
+            break;
+        }
+    }
+    let (epoch, fsm_gen) = run.expect("前置：READY 再確認起跑");
+    let (running, fx) = human_command(&mut h, "echo 1");
+    let running_op = start_op_id(&fx);
+    let (queued, fx) = human_command(&mut h, "echo 2");
+    assert!(!has_start_op(&fx), "前置：第二筆排隊");
+    feed_rx(&mut h, b"\r\n=> ");
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::NotReady(STUCK.into()),
+        after_rx_seq: None,
+    });
+    assert_eq!(h.public()["last_error"], PyValue::from(STUCK), "前置：收斂");
+    assert_eq!(error_code_of(&h, &queued).as_deref(), Some("FLUSHED_BY_RECOVERY"));
+    assert_eq!(error_code_of(&h, &running), None, "正在跑的命令不受影響");
+    h.feed(ControlEvent::OpFinished {
+        op_id: running_op,
+        epoch,
+        outcome: OpOutcome::CommandResult(pydict! {
+            "ok" => true,
+            "execution_mode" => "line",
+            "stdout" => "",
+            "partial" => false,
+        }),
+        after_rx_seq: None,
+    });
+    // 板子開到 Linux：解除鎖定、確認成功回 READY，不得送出舊命令。
+    let mut fx = feed_rx(&mut h, b"boot\r\nStarting kernel ...\r\nroot@prplOS:/# ");
+    let mut run = start_login_of(&fx);
+    for _ in 0..30 {
+        if run.is_some() {
+            break;
+        }
+        let more = h.advance(Duration::from_secs(1));
+        run = start_login_of(&more);
+        fx.extend(more);
+    }
+    let (epoch, fsm_gen) = run.expect("解除後重新確認");
+    fx.extend(h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    }));
+    assert_eq!(h.core.state(), SessionState::Ready);
+    assert!(!has_start_op(&fx), "回 READY 後不得重放舊命令");
+}
+
+/// R3、R7：passthrough 的同步 reboot 恢復期間開的 lease 超過恢復期限——lease 結束時期限重新起算，下一個 tick 照常起登入，
+/// 不直接以逾時結束。改壞 `evaluate_boot_lease_end`（passthrough 在重設期限之前就返回）即紅。
+#[test]
+fn i325_r7_passthrough_recovery_deadline_restarts_after_lease() {
+    let mut h = passthrough_uboot_ready();
+    let mut req = agent_submit("reset");
+    req.expect_reboot = true;
+    let (response, fx) = h.rpc_full(SessionRequest::Submit(req));
+    response.expect("重開機命令受理");
+    let op_id = start_op_id(&fx);
+    let epoch = h.epoch();
+    h.feed(ControlEvent::UartTxCompleted {
+        epoch,
+        op_id,
+        confirmed_bytes: 6,
+        unknown: false,
+    });
+    let fx = h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch,
+        outcome: OpOutcome::RebootExpected,
+        after_rx_seq: None,
+    });
+    // passthrough 沒有 quiet 的被動等待段：第一次登入 run 失敗後，重試之前開 lease。
+    if let Some((epoch, fsm_gen)) = start_login_of(&fx) {
+        h.feed(ControlEvent::LoginFinished {
+            epoch,
+            fsm_gen,
+            result: LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
+            after_rx_seq: None,
+        });
+    }
+    assert_eq!(h.core.state(), SessionState::Recovering, "前置");
+    let r = open(&mut h, "agent", 120.0, true);
+    let id = assert_boot_interrupt_lease(&h, &r, "passthrough RECOVERING");
+    feed_rx(&mut h, b"\r\nU-Boot 2024.04 (Nov 19 2026)\r\n=> ");
+    for _ in 0..20 {
+        h.advance(Duration::from_secs(30));
+        assert!(lease_alive(&mut h, &id), "前置：lease 續約");
+    }
+    h.rpc(close_req(&id)).unwrap();
+    let fx = h.advance(Duration::from_secs(2));
+    let p = h.public();
+    assert!(has_start_login(&fx), "照常起登入 run：{p:?}");
+    assert_eq!(p["state"], PyValue::from("RECOVERING"), "{p:?}");
+}
+
 /// `session recover --force` 的觀察：(StartOp, StartLogin, 同步回覆, state)。
 fn force_recover_observation(h: &mut CoreHarness) -> (bool, bool, bool, String) {
     let (reply, fx) = h.rpc_deferred(SessionRequest::Recover {
