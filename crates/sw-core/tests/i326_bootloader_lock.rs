@@ -1033,7 +1033,7 @@ fn i326_l3_kernel_message_then_prompt_with_keystroke_in_window_stays_locked() {
     let mut h = CoreHarness::new(BRCM);
     h.to_attached(Some("PROMPT_UNAVAILABLE"));
     let epoch = h.epoch();
-    let mut rx = |h: &mut CoreHarness, seq: u64, bytes: &[u8]| {
+    let rx = |h: &mut CoreHarness, seq: u64, bytes: &[u8]| {
         let now = h.clock.mono_ns();
         h.rx.append(bytes, now, epoch, seq);
         h.rx(bytes)
