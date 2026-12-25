@@ -764,6 +764,42 @@ pub fn delay(point: DelayPoint) {
     }
 }
 
+/// 注入下已設定、且落在 `points` 內的延遲點（毫秒為 0 者不算）。純函式，供 [`not_applicable_under_injection`] 與單元測試共用。
+fn injected_among(
+    delays: &BTreeMap<DelayPoint, Duration>,
+    points: &[DelayPoint],
+) -> Vec<(DelayPoint, Duration)> {
+    points
+        .iter()
+        .filter_map(|point| delays.get(point).map(|d| (*point, *d)))
+        .filter(|(_, d)| !d.is_zero())
+        .collect()
+}
+
+/// 登記「本測試本來就在量延遲或吞吐，對 `points` 這幾個來源的注入不適用」（規則甲）。
+///
+/// 回 `true` 表示目前的 [`DELAY_ENV`] 對 `points` 之一設了非零延遲，呼叫端應立即 `return`：在那樣的注入下，被量測的
+/// 路徑本來就變慢，測試必然紅燈，這不是產品或測試台的問題。判準數字一律不改、也不放寬；沒有注入、或注入的是其他來源時
+/// 回 `false`，測試照常完整執行。
+///
+/// 只比對呼叫端明列的來源，不維護任何全域清單：未登記的測試不受影響，登記的測試也只在被列出的來源之下略過。
+/// 略過時在 stderr 留一行（含測試執行緒名稱、原因與注入值），掃描記錄可以統計；不使用 `#[ignore]`，因此
+/// 一般執行與覆蓋率量測都不受影響。`reason` 必填，寫明為何此來源的注入與測試的目的互斥。
+pub fn not_applicable_under_injection(points: &[DelayPoint], reason: &str) -> bool {
+    let hit = injected_among(delays(), points);
+    if hit.is_empty() {
+        return false;
+    }
+    let injected = hit
+        .iter()
+        .map(|(point, d)| format!("{point:?}={}ms", d.as_millis()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let name = std::thread::current().name().unwrap_or("?").to_string();
+    eprintln!("settle: 略過 {name}：不適用此來源的注入（{injected}）：{reason}");
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1018,6 +1054,24 @@ mod tests {
         }));
         let message = *caught.expect_err("逾時必須失敗").downcast::<String>().expect("panic 訊息");
         assert!(message.contains("永不放行"), "{message}");
+    }
+
+    #[test]
+    fn injected_among_only_matches_listed_nonzero_points() {
+        let delays = parse_delays("actor=30,hub=0,reader=100").unwrap();
+        // 列出的來源有非零注入才命中。
+        assert_eq!(
+            injected_among(&delays, &[DelayPoint::Actor, DelayPoint::Tx]),
+            vec![(DelayPoint::Actor, Duration::from_millis(30))]
+        );
+        // 零毫秒不算注入。
+        assert!(injected_among(&delays, &[DelayPoint::Hub]).is_empty());
+        // 有注入但不在登記範圍內：不命中（未登記的來源不受影響）。
+        assert!(injected_among(&delays, &[DelayPoint::Matcher, DelayPoint::Tx]).is_empty());
+        // 沒有注入。
+        assert!(injected_among(&BTreeMap::new(), &[DelayPoint::Actor, DelayPoint::Hub]).is_empty());
+        // 沒有列出任何來源就永遠不命中。
+        assert!(injected_among(&delays, &[]).is_empty());
     }
 
     #[test]
