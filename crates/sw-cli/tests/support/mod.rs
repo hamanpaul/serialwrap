@@ -1895,6 +1895,14 @@ impl TestEnv {
         self
     }
 
+    /// 以 `FaultFs` 包住 fs；之後的 `copy_tree` 一律失敗（平台中立的「目錄樹複製失敗」）。
+    pub fn with_fs_fault_copy_tree(mut self) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_copy_tree();
+        self.fs = faulty;
+        self
+    }
+
     /// 以測試替身注入線上 profile 的讀取錯誤，不依賴檔案權限。
     pub fn with_fs_fault_read_suffix(self, suffix: &str) -> Self {
         self.with_fs_read_error_suffix(suffix, PalErrorKind::Io)

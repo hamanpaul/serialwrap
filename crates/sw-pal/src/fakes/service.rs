@@ -64,6 +64,8 @@ pub struct FakeServiceCtl {
     stop_signal: Arc<AtomicBool>,
     main_pids: Mutex<std::collections::BTreeMap<String, Result<Option<u32>, String>>>,
     strict_dropin: AtomicBool,
+    /// `install`／`uninstall`／`set_enabled` 的腳本化命令失敗（動作名稱 → 非 0 結束碼）。
+    record_failures: Mutex<std::collections::BTreeMap<String, i32>>,
 }
 
 /// 有狀態監管模型的快照（`FakeServiceCtl::set_model`／`query_now`）：`enabled` 為 `None` 表示未註冊。
@@ -85,6 +87,30 @@ impl FakeServiceCtl {
     /// （對齊 `SystemdCtl::release_named`）。預設關閉，既有替身行為不變。
     pub fn set_strict_dropin(&self, strict: bool) {
         self.strict_dropin.store(strict, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 讓之後的 `install`／`uninstall`／`set_enabled:*`（以記錄用的動作名稱指定，例如 `"install"`、
+    /// `"set_enabled:true"`）回傳一筆結束碼為 `rc` 的失敗命令紀錄；預設仍回空清單（成功）。
+    pub fn fail_records(&self, action: &str, rc: i32) {
+        self.record_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(action.to_string(), rc);
+    }
+
+    fn scripted_records(&self, action: &str) -> Vec<CmdRecord> {
+        match self
+            .record_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(action)
+        {
+            Some(rc) => vec![CmdRecord {
+                argv: vec!["fake-supervisor-cmd".to_string(), action.to_string()],
+                rc: *rc,
+            }],
+            None => Vec::new(),
+        }
     }
 
     /// 依呼叫順序回傳記錄 `(mode, action, with_sudo)`。
@@ -326,7 +352,7 @@ impl ServiceCtl for FakeServiceCtl {
 
     fn install(&self, def: &SupervisorDefinition, with_sudo: bool) -> Vec<CmdRecord> {
         self.log(&def.mode, "install", with_sudo);
-        Vec::new()
+        self.scripted_records("install")
     }
 
     fn install_plan(&self, _def: &SupervisorDefinition) -> Vec<Vec<String>> {
@@ -335,7 +361,7 @@ impl ServiceCtl for FakeServiceCtl {
 
     fn uninstall(&self, mode: &SupervisionMode, with_sudo: bool) -> Vec<CmdRecord> {
         self.log(mode, "uninstall", with_sudo);
-        Vec::new()
+        self.scripted_records("uninstall")
     }
 
     fn uninstall_named(
@@ -355,7 +381,7 @@ impl ServiceCtl for FakeServiceCtl {
         with_sudo: bool,
     ) -> Vec<CmdRecord> {
         self.log(mode, &format!("set_enabled:{enabled}"), with_sudo);
-        Vec::new()
+        self.scripted_records(&format!("set_enabled:{enabled}"))
     }
 
     fn query(&self, _mode: &SupervisionMode) -> TaskQuery {
