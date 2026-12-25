@@ -59,6 +59,10 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// （Python `writer.drain()` 無逾時；審查 F06）。PAL 只設短輪詢的 send 逾時，讓寫迴圈能定期檢查停止旗標。
 pub const STOP_WRITE_BUDGET: Duration = Duration::from_secs(2);
 
+/// 單次 `stream.write` 分塊上限（S1／S3）：避免單次送出數十 MiB 回應時，因對端持續慢讀使阻塞寫入
+/// 跨過 [`STOP_WRITE_BUDGET`]；64 KiB 讓迴圈每寫出一小塊即重檢停止期限，同時平時大回應吞吐幾乎零損耗（S4）。
+pub const WRITE_CHUNK_MAX: usize = 64 * 1024;
+
 /// 連線停止旗標與「本連線是否正在 handler 內」（stop 時的分級關閉依據）。
 pub struct ConnStop {
     stopping: AtomicBool,
@@ -85,9 +89,13 @@ impl ConnStop {
     /// 要求本連線結束：閒置／半行時讀迴圈醒來即結束；handler 內的請求寫完回應後結束（寫出總期限
     /// [`STOP_WRITE_BUDGET`]，自第一次要求停止起算）。
     pub fn request(&self) {
+        self.request_at(Instant::now());
+    }
+
+    fn request_at(&self, when: Instant) {
         let mut at = self.stopped_at.lock().unwrap_or_else(|e| e.into_inner());
         if at.is_none() {
-            *at = Some(Instant::now());
+            *at = Some(when);
         }
         self.stopping.store(true, Ordering::SeqCst);
     }
@@ -172,6 +180,11 @@ fn write_line(stream: &mut dyn RpcServerStream, bytes: &[u8], stop: &ConnStop) -
 }
 
 /// `write_line` 本體；`timeout_retryable` 為 false 時 `TimedOut` 即放棄（Winsock 逾時後 socket 狀態未定義，審查 F102）。
+///
+/// S1～S4：每次送出不超過 [`WRITE_CHUNK_MAX`]，且於呼叫前、部分寫出後與可重試暫停時都檢查
+/// `stop.write_deadline()`；一旦停止期限到達即回 `false` 由呼叫端關閉連線，不因對端持續少量讀取
+/// （每次 `write` 回 `Ok(n)`）而把整個大回應寫完。無停止要求時 `write_deadline()` 為 `None`，
+/// 行為與平時吞吐不變。
 fn write_line_with(
     stream: &mut dyn RpcServerStream,
     bytes: &[u8],
@@ -180,9 +193,20 @@ fn write_line_with(
 ) -> bool {
     let mut off = 0;
     while off < bytes.len() {
-        match stream.write(&bytes[off..]) {
+        if stop.write_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        let end = (off + WRITE_CHUNK_MAX).min(bytes.len());
+        match stream.write(&bytes[off..end]) {
             Ok(0) => return false,
-            Ok(n) => off += n,
+            Ok(n) => {
+                off += n;
+                if off < bytes.len()
+                    && stop.write_deadline().is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return false;
+                }
+            }
             Err(e)
                 if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
                     || (timeout_retryable && e.kind() == ErrorKind::TimedOut) =>
@@ -597,9 +621,10 @@ impl Drop for RpcServer {
 
 #[cfg(test)]
 mod tests {
-    use super::{trim_py_bytes, write_line_with, ConnStop};
+    use super::{trim_py_bytes, write_line_with, ConnStop, STOP_WRITE_BUDGET, WRITE_CHUNK_MAX};
     use std::io::{ErrorKind, Read, Write};
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use sw_pal::traits::{PalResult, RpcServerStream};
 
     #[test]
@@ -653,5 +678,97 @@ mod tests {
         assert!(!write_line_with(&mut no_retry, b"{\"ok\":true}\n", &stop, false));
         assert_eq!(no_retry.calls, 1, "不可重試時逾時即放棄、不再寫");
         assert!(no_retry.out.is_empty());
+    }
+
+    /// 每次 `write` 都成功回 `Ok(buf.len())`，記錄每次分塊大小與 flush 次數，並可在第 1 次寫入後觸發回呼。
+    struct ChunkAuditStream {
+        chunk_lens: Vec<usize>,
+        out: Vec<u8>,
+        flushed: usize,
+        on_first_write: Option<Box<dyn FnOnce() + Send>>,
+    }
+    impl Read for ChunkAuditStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl Write for ChunkAuditStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.chunk_lens.push(buf.len());
+            self.out.extend_from_slice(buf);
+            if let Some(cb) = self.on_first_write.take() {
+                cb();
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushed += 1;
+            Ok(())
+        }
+    }
+    impl RpcServerStream for ChunkAuditStream {
+        fn shutdown_read(&mut self) -> PalResult<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_line_enforces_chunk_cap_and_deadline_on_ok_writes() {
+        let payload = vec![b'a'; WRITE_CHUNK_MAX * 4 + 17];
+
+        // 1. S3／S4：無停止要求時完整寫出，且每次 write 分塊皆不超過 WRITE_CHUNK_MAX。
+        let stop_none = ConnStop::new();
+        let mut s_ok = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: None,
+        };
+        assert!(write_line_with(&mut s_ok, &payload, &stop_none, false));
+        assert_eq!(s_ok.out, payload);
+        assert_eq!(s_ok.flushed, 1);
+        assert!(
+            s_ok.chunk_lens.len() >= 5 && s_ok.chunk_lens.iter().all(|&n| n <= WRITE_CHUNK_MAX),
+            "每次 write 分塊須不超過 WRITE_CHUNK_MAX（{WRITE_CHUNK_MAX}）：{:?}",
+            s_ok.chunk_lens
+        );
+
+        // 2. S1：即使每次 write 都回 Ok(n)，只要寫完第一塊時停止期限已到，立即中止並回 false（不寫完整筆）。
+        let stop_expired = Arc::new(ConnStop::new());
+        let stop_cb = Arc::clone(&stop_expired);
+        let mut s_cut = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: Some(Box::new(move || {
+                // 以已過期的停止時刻模擬寫入期間越過停止時刻 + 2 s 總期限。
+                stop_cb.request_at(Instant::now() - STOP_WRITE_BUDGET - Duration::from_millis(1));
+            })),
+        };
+        assert!(
+            !write_line_with(&mut s_cut, &payload, &stop_expired, false),
+            "S1：期限到達時即使每次 write 皆 Ok(n) 也須中止並關閉連線"
+        );
+        assert_eq!(s_cut.chunk_lens, vec![WRITE_CHUNK_MAX], "到期後不得再發起下一次 write");
+        assert_eq!(s_cut.flushed, 0, "中止寫入不應 flush");
+
+        // 3. S2：停止要求已發出但仍在 2 s 期限內，回應須完整送達。
+        let stop_within = ConnStop::new();
+        stop_within.request();
+        let mut s_in_budget = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: None,
+        };
+        assert!(
+            write_line_with(&mut s_in_budget, &payload, &stop_within, false),
+            "S2：期限內寫得完的回應須完整送達"
+        );
+        assert_eq!(s_in_budget.out, payload);
+        assert_eq!(s_in_budget.flushed, 1);
     }
 }

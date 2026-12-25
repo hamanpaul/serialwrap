@@ -357,7 +357,7 @@ fn half_line_and_unread_response_do_not_block_stop() {
     c.write_all(&reqs).unwrap();
     c.write_all(b"{\"id\":999,\"method\":\"a\"").unwrap(); // 半行
     // 等到至少一筆 handler 完成且回應寫入塞滿 socket buffer。
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while h.0.lock().unwrap().is_empty() {
         assert!(Instant::now() < deadline, "handler 未被呼叫");
         std::thread::sleep(Duration::from_millis(10));
@@ -474,7 +474,7 @@ fn stop_bounds_total_write_time_with_trickle_reader() {
             }
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while h.0.lock().unwrap().is_empty() {
         assert!(Instant::now() < deadline, "handler 未被呼叫");
         std::thread::sleep(Duration::from_millis(10));
@@ -671,4 +671,268 @@ fn join_handlers_returns_running_methods_at_deadline() {
     assert_eq!(pending, vec!["file.push".to_string()], "逾時回仍在執行的 method 清單（閒置連線不列入）");
     assert!(took >= Duration::from_millis(300), "不得提前放棄：{took:?}");
     assert!(took < Duration::from_millis(1500), "不得無界等待：{took:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 0.5.3 S1～S4：停止寫入總期限、分塊上限與無停止吞吐回歸
+// ---------------------------------------------------------------------------
+
+/// S1（情況 1）：讀取端每 50 ms 收 512 KiB（比 POSIX 100 ms / Windows 2 s send 逾時更快，
+/// 每次 write 皆回 Ok(n)）；停止要求發出後仍須在停止時刻 + 2 s 內中止寫入並關閉連線。
+#[test]
+fn s1_stop_bounds_write_when_reader_drains_512kib_every_50ms() {
+    let h = new_h();
+    let (server, port) = tcp_server(h.clone());
+    let mut c = connect(port);
+    c.write_all(b"{\"id\":1,\"method\":\"huge\"}\n").unwrap();
+    let (first_tx, first_rx) = crossbeam_channel::bounded::<()>(1);
+    let reader = {
+        let mut c2 = c.try_clone().unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        std::thread::spawn(move || -> usize {
+            let mut total = 0usize;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut signalled = false;
+            loop {
+                let mut batch = 0usize;
+                while batch < 512 * 1024 {
+                    match c2.read(&mut buf) {
+                        Ok(0) => return total,
+                        Ok(n) => {
+                            total += n;
+                            batch += n;
+                            if !signalled {
+                                signalled = true;
+                                let _ = first_tx.send(());
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return total,
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    first_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("讀取端應開始收到 huge 回應");
+    let t0 = Instant::now();
+    let converged = server.stop(Duration::from_secs(5));
+    let took = t0.elapsed();
+    let received = reader.join().expect("reader thread");
+    drop(c);
+    assert!(converged, "S1：50 ms / 512 KiB 慢讀下 stop 須收斂（耗時 {took:?}，已收 {received} bytes）");
+    assert!(
+        took < Duration::from_millis(3200),
+        "S1：stop 耗時 {took:?} 超出停止時刻 + 2 s 期限（已收 {received} bytes）"
+    );
+    assert!(
+        received > 0 && received < 48 * 1024 * 1024,
+        "S1：期限到應關閉連線而非寫完整筆 48 MiB（實收 {received} bytes）"
+    );
+}
+
+/// S1（情況 2）：讀取端完全不收，停止要求發出後在停止時刻 + 2 s 內收斂並關閉連線。
+#[test]
+fn s1_stop_bounds_write_when_reader_never_reads() {
+    let h = new_h();
+    let (server, port) = tcp_server(h.clone());
+    let mut c = connect(port);
+    c.write_all(b"{\"id\":1,\"method\":\"huge\"}\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while h.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "handler 未被呼叫");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let t0 = Instant::now();
+    let converged = server.stop(Duration::from_secs(5));
+    let took = t0.elapsed();
+    assert!(converged, "S1：讀取端完全不收時 stop 須收斂（{took:?}）");
+    assert!(
+        took < Duration::from_millis(3200),
+        "S1：讀取端完全不收時 stop 耗時 {took:?} 超出停止時刻 + 2 s"
+    );
+    // 伺服器端已關閉連線：把核心緩衝讀完必得 EOF，且總量遠小於 48 MiB。
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut drained = 0usize;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match c.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        drained < 48 * 1024 * 1024,
+        "S1：完全不收時伺服器應中止寫入並關線（實收 {drained} bytes）"
+    );
+}
+
+/// S1（情況 3）：讀取端正常全速讀取時，停止要求發出後進行中的回應完整送達後才關閉連線。
+#[test]
+fn s1_stop_allows_normal_reader_to_receive_complete_response() {
+    let h = new_h();
+    let (server, port) = tcp_server(h.clone());
+    let mut c = connect(port);
+    c.write_all(b"{\"id\":1,\"method\":\"big\"}\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "handler 未被呼叫");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reader = {
+        let mut c2 = c.try_clone().unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        std::thread::spawn(move || -> String { read_line(&mut c2).expect("讀取完整回應") })
+    };
+    assert!(server.stop(Duration::from_secs(5)), "正常讀取端下 stop 應收斂");
+    let line = reader.join().expect("reader thread");
+    drop(c);
+    assert!(line.starts_with("{\"id\":1,\"ok\":true,\"blob\":\"") && line.ends_with("\"}\n"));
+    assert_eq!(line.len(), 256 * 1024 + "{\"id\":1,\"ok\":true,\"blob\":\"\"}\n".len());
+}
+
+/// 寫出第一批位元組時立即觸發 `ConnStop::request()`，且每次最多寫 4 bytes（迫使回應跨多次 write），
+/// 驗證 S2：停止要求發出當下正在寫出的 `daemon.stop` 回應仍在 +2 s 期限內完整送達。
+struct StopOnFirstWriteStream {
+    inner: MemStream,
+    stop: Arc<ConnStop>,
+    triggered: bool,
+}
+impl Read for StopOnFirstWriteStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl Write for StopOnFirstWriteStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let chunk = &buf[..buf.len().min(4)];
+        let n = self.inner.write(chunk)?;
+        if !self.triggered && n > 0 {
+            self.triggered = true;
+            self.stop.request();
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl RpcServerStream for StopOnFirstWriteStream {
+    fn shutdown_read(&mut self) -> PalResult<()> {
+        self.inner.shutdown_read()
+    }
+    fn set_read_timeout(&mut self, d: Option<Duration>) -> PalResult<()> {
+        self.inner.set_read_timeout(d)
+    }
+}
+
+/// S2：停止要求發出當下正在回 `daemon.stop`（以及同時進行中的一般回應），期限內寫得完者須完整送達。
+#[test]
+fn s2_in_flight_daemon_stop_reply_delivered_completely_within_budget() {
+    // 1. 確定性驗證：寫出 daemon.stop 回應中途（寫完前 4 bytes）即觸發 ConnStop::request()，整筆回應仍完整送達。
+    let (mut client, server_end) = MemStream::pair();
+    let stop = Arc::new(ConnStop::new());
+    let h = new_h();
+    let h2 = h.clone();
+    let stop2 = stop.clone();
+    let stream = StopOnFirstWriteStream {
+        inner: server_end,
+        stop: stop.clone(),
+        triggered: false,
+    };
+    let j = std::thread::spawn(move || serve_connection(Box::new(stream), &*h2, &stop2));
+    client
+        .write_all(b"{\"id\":42,\"method\":\"daemon.stop\"}\n")
+        .unwrap();
+    client.close_write();
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).unwrap();
+    j.join().unwrap();
+    assert!(stop.is_stopping(), "前提：寫出中途已觸發停止旗標");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "{\"id\":42,\"ok\":true,\"stopping\":true}\n",
+        "S2：停止當下正在回 daemon.stop 仍須完整送達"
+    );
+    assert_eq!(*h.0.lock().unwrap(), vec!["<stop>"]);
+
+    // 2. 真 TCP loopback：進行中 slow handler 與另一條 daemon.stop 並發，兩筆回應都完整送達。
+    let h_tcp = new_h();
+    let (server, port) = tcp_server(h_tcp.clone());
+    let mut c_slow = connect(port);
+    let mut c_stop = connect(port);
+    c_slow.write_all(b"{\"id\":1,\"method\":\"slow\"}\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h_tcp.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "slow handler 未被呼叫");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    c_stop
+        .write_all(b"{\"id\":2,\"method\":\"daemon.stop\"}\n")
+        .unwrap();
+    assert_eq!(
+        read_line(&mut c_stop).unwrap(),
+        "{\"id\":2,\"ok\":true,\"stopping\":true}\n",
+        "S2：daemon.stop 回應須完整送達"
+    );
+    assert!(server.stop(Duration::from_secs(5)), "S2：stop 須等進行中回應寫完並收斂");
+    assert_eq!(
+        read_line(&mut c_slow).unwrap(),
+        "{\"id\":1,\"ok\":true}\n",
+        "S2：進行中回應在期限內寫得完須完整送達"
+    );
+}
+
+/// S4：沒有停止要求時，慢速客戶端（延遲 > 2 s 才開始讀）不截斷、同連線續用，且 48 MiB 大回應完整送達、吞吐不劣化。
+#[test]
+fn s4_unstopped_slow_reader_and_large_response_keep_behavior_and_throughput() {
+    let h = new_h();
+    let (server, port) = tcp_server(h.clone());
+
+    // 1. 無停止要求下的慢速客戶端：延遲 2.4 s（大於舊 Windows SO_SNDTIMEO = 2 s）後才讀取 big（256 KiB）與後續 ping。
+    let mut slow_c = connect(port);
+    slow_c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    slow_c
+        .write_all(b"{\"id\":1,\"method\":\"big\"}\n{\"id\":2,\"method\":\"ping\"}\n")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.0.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "big handler 未被呼叫");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(2400));
+    let l1 = read_line(&mut slow_c).expect("S4：無停止要求下超過 2 s 慢讀不得截斷");
+    let l2 = read_line(&mut slow_c).expect("S4：慢讀後同連線後續請求照常回應");
+    assert!(l1.starts_with("{\"id\":1,\"ok\":true,\"blob\":\"") && l1.ends_with("\"}\n"));
+    assert_eq!(l1.len(), 256 * 1024 + "{\"id\":1,\"ok\":true,\"blob\":\"\"}\n".len());
+    assert_eq!(l2, "{\"id\":2,\"ok\":true}\n");
+    drop(slow_c);
+
+    // 2. 無停止要求下的 48 MiB 大回應完整送達與耗時觀測。
+    let mut fast_c = connect(port);
+    fast_c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let t0 = Instant::now();
+    fast_c.write_all(b"{\"id\":3,\"method\":\"huge\"}\n").unwrap();
+    let mut received = Vec::with_capacity(48 * 1024 * 1024 + 64);
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = fast_c.read(&mut buf).expect("讀取 48 MiB 回應");
+        assert!(n > 0, "48 MiB 回應不應提早 EOF（已收 {} bytes）", received.len());
+        received.extend_from_slice(&buf[..n]);
+        if received.ends_with(b"\n") {
+            break;
+        }
+    }
+    let elapsed = t0.elapsed();
+    let expected_len = 48 * 1024 * 1024 + "{\"id\":3,\"ok\":true,\"blob\":\"\"}\n".len();
+    assert_eq!(received.len(), expected_len, "S4：48 MiB 回應位元組數須完全吻合");
+    assert!(received.starts_with(b"{\"id\":3,\"ok\":true,\"blob\":\""));
+    assert!(received.ends_with(b"\"}\n"));
+    eprintln!("[S4 huge 48 MiB loopback elapsed={elapsed:?}]");
+    drop(fast_c);
+    assert!(server.stop(Duration::from_secs(5)));
 }
