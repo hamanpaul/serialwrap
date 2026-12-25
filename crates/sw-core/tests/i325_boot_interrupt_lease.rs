@@ -69,16 +69,32 @@ fn has_start_login(fx: &[Effect]) -> bool {
 fn async_rebooted() -> CoreHarness {
     let mut h = CoreHarness::new(PRPL);
     h.to_ready();
-    let started = h.start_foreground_command("reboot");
+    async_reboot_of(&mut h, "reboot", false);
+    h
+}
+
+/// 已在 READY 的測試台送出重開機命令而 prompt 立刻回來（見 [`async_rebooted`]）。
+fn async_reboot_of(h: &mut CoreHarness, cmd: &str, expect_reboot: bool) {
+    let mut req = agent_submit(cmd);
+    req.expect_reboot = expect_reboot;
+    let (response, fx) = h.rpc_full(SessionRequest::Submit(req));
+    response.expect("重開機命令受理");
+    let op_id = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::StartOp { grant, .. } => Some(grant.op_id),
+            _ => None,
+        })
+        .expect("重開機命令起跑");
     let epoch = h.epoch();
     h.feed(ControlEvent::UartTxCompleted {
         epoch,
-        op_id: started.op_id,
+        op_id,
         confirmed_bytes: 7,
         unknown: false,
     });
     h.feed(ControlEvent::OpFinished {
-        op_id: started.op_id,
+        op_id,
         epoch,
         outcome: OpOutcome::CommandResult(pydict! {
             "ok" => true,
@@ -103,7 +119,6 @@ fn async_rebooted() -> CoreHarness {
         !p["boot_evidence_wait_remaining_s"].is_null(),
         "前置：開機證據等待中：{p:?}"
     );
-    h
 }
 
 /// READY 下送出 `reboot`，prompt 沒有回來（同步 reboot）：RECOVERING，reboot 恢復在 quiet 中被動等待（沒有 login run）。
@@ -1540,6 +1555,161 @@ fn i325_r12_reboot_recovery_checks_bootloader_tail_before_first_probe() {
             let p = h.public();
             assert_eq!(p["state"], PyValue::from("ATTACHED"), "{name}：{p:?}");
             assert_eq!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+        },
+    );
+}
+
+/// console unlock 的 profile（出貨 smart4R 的形狀），秘鑰已設定。
+const UNLOCK: &str = "profiles:\n  c:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    console_unlock_env: SW_T_UNLOCK\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: c, act_no: 1, alias: c+1, device_by_id: /s/by-id/usb-A}\n";
+
+/// 直接操作 U-Boot 的 passthrough（出貨 uboot-template 的形狀，prompt 就是 `=> `），已 READY。
+fn passthrough_uboot_ready() -> CoreHarness {
+    let mut h = CoreHarness::new(UBOOT_PASSTHROUGH_PROFILE);
+    h.to_attached(None);
+    h.advance(Duration::from_secs(31));
+    assert_eq!(h.core.state(), SessionState::Ready, "前置：passthrough READY");
+    h
+}
+
+/// R12 的不變部分（V053-9f73750-1）：console unlock（秘鑰已設定，走 EnsureReady）與 passthrough 的 reboot 恢復不看
+/// bootloader 尾行，照舊起登入 run、留在 RECOVERING。改壞 `reboot_recovery_tick` 的排除條件即紅。
+#[test]
+fn i325_r12_console_unlock_and_passthrough_recovery_unchanged() {
+    each_cell(
+        [
+            ("console unlock".to_string(), true),
+            ("passthrough".to_string(), false),
+        ],
+        |name, unlock| {
+            let (mut h, screen): (CoreHarness, &[u8]) = if unlock {
+                let mut h = CoreHarness::new(UNLOCK);
+                h.set_env("SW_T_UNLOCK", "k");
+                h.to_ready();
+                (h, b"\r\nCFE version 1.0\r\nCFE> ")
+            } else {
+                (passthrough_uboot_ready(), b"\r\nU-Boot 2024.04 (Nov 19 2026)\r\n=> ")
+            };
+            let mut req = agent_submit("reset");
+            req.expect_reboot = true;
+            let (response, fx) = h.rpc_full(SessionRequest::Submit(req));
+            response.expect("reboot 命令受理");
+            let grant = fx
+                .iter()
+                .find_map(|e| match e {
+                    Effect::StartOp { grant, .. } => Some(grant.clone()),
+                    _ => None,
+                })
+                .expect("reboot 命令起跑");
+            let epoch = h.epoch();
+            h.feed(ControlEvent::UartTxCompleted {
+                epoch,
+                op_id: grant.op_id,
+                confirmed_bytes: 6,
+                unknown: false,
+            });
+            feed_rx(&mut h, screen);
+            let mut fx = h.feed(ControlEvent::OpFinished {
+                op_id: grant.op_id,
+                epoch,
+                outcome: OpOutcome::RebootExpected,
+                after_rx_seq: None,
+            });
+            fx.extend(h.advance(Duration::from_secs(1)));
+            assert!(
+                has_start_login(&fx),
+                "{name}：照舊起登入 run：{:?}",
+                h.public()
+            );
+            let p = h.public();
+            assert_eq!(p["state"], PyValue::from("RECOVERING"), "{name}：{p:?}");
+            assert_ne!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+        },
+    );
+}
+
+/// V053-9f73750-2（BC-37 U8）：passthrough 的 `=> ` 是正常 prompt——`interactive_send` 在途時的 `session recover` 照舊送
+/// READY 救援鍵，與沒有 op 在途時相同，不鎖定。改壞 recover 的 ReadyKeys 分支（不排除 passthrough）即紅。
+#[test]
+fn i325_r7_passthrough_recover_with_send_in_flight_unchanged() {
+    each_cell(
+        [("沒有在途".to_string(), false), ("在途".to_string(), true)],
+        |name, in_flight| {
+            let mut h = passthrough_uboot_ready();
+            async_reboot_of(&mut h, "reset", true);
+            let r = open(&mut h, "agent", 30.0, true);
+            assert_eq!(b(&r, "boot_interrupt"), Some(true), "前置：{r:?}");
+            let id = s(&r, "interactive_id").expect("interactive_id");
+            feed_rx(&mut h, b"\r\n=> ");
+            if in_flight {
+                send_grant(&mut h, &id, "x");
+            }
+            let (_reply, fx) = h.rpc_deferred(SessionRequest::Recover {
+                timeout_s: 2.0,
+                force: false,
+            });
+            assert!(has_start_op(&fx), "{name}：照舊送救援鍵");
+            let p = h.public();
+            assert_eq!(p["state"], PyValue::from("READY"), "{name}：{p:?}");
+            assert_ne!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+        },
+    );
+}
+
+/// V053-9f73750-2：板子停在 `=> `、`interactive_send` 在途時排隊的可信 human 命令，session 由 READY 收斂為 ATTACHED 時比照
+/// 其他 READY → ATTACHED 沖刷（`FLUSHED_BY_RECOVERY`），不得送進 U-Boot，也不得留在 `accepted`。兩個出口：lease 作用中
+/// `session recover`；lease 關閉後在途的 op 結束（評估先於佇列起跑）。改壞 `converge_bootloader_stuck` 的沖刷，或
+/// `op_finished` 先起跑佇列再評估，即紅。
+#[test]
+fn i325_r7_queued_human_command_flushed_not_typed_into_bootloader() {
+    each_cell(
+        [
+            ("recover".to_string(), true),
+            ("close 後 op 結束".to_string(), false),
+        ],
+        |name, recover| {
+            let mut h = async_rebooted();
+            let r = open(&mut h, "agent", 30.0, true);
+            let id = s(&r, "interactive_id").expect("interactive_id");
+            feed_rx(&mut h, BANNER);
+            feed_rx(&mut h, COUNTDOWN);
+            feed_rx(&mut h, UBOOT_PROMPT);
+            let grant = send_grant(&mut h, &id, " ");
+            let mut req = agent_submit("echo hi");
+            req.source = "human:cli".into();
+            req.trusted_human = true;
+            let (response, fx) = h.rpc_full(SessionRequest::Submit(req));
+            let cmd = s(&response.expect("human 命令受理"), "cmd_id").expect("cmd_id");
+            assert!(!has_start_op(&fx), "前置：op 在途，命令排隊");
+            let mut fx = Vec::new();
+            if recover {
+                let (_reply, more) = h.rpc_deferred(SessionRequest::Recover {
+                    timeout_s: 2.0,
+                    force: false,
+                });
+                fx.extend(more);
+            } else {
+                h.rpc(close_req(&id)).unwrap();
+            }
+            let epoch = h.epoch();
+            fx.extend(h.feed(ControlEvent::OpFinished {
+                op_id: grant.op_id,
+                epoch,
+                outcome: OpOutcome::Sent { bytes: 1 },
+                after_rx_seq: None,
+            }));
+            fx.extend(h.advance(Duration::from_secs(260)));
+            assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "{name}：零 TX");
+            assert_eq!(
+                h.public()["last_error"],
+                PyValue::from(STUCK),
+                "{name}：收斂"
+            );
+            let record = h.reg.get(&cmd).expect("命令紀錄");
+            assert_eq!(
+                s(&record, "error_code").as_deref(),
+                Some("FLUSHED_BY_RECOVERY"),
+                "{name}：排隊的命令已沖刷：{record:?}"
+            );
         },
     );
 }
