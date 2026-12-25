@@ -1895,6 +1895,28 @@ impl TestEnv {
         self
     }
 
+    /// 以 `FaultFs` 包住 fs；`mkdirs` 的路徑以 `suffix` 結尾時失敗。
+    pub fn with_fs_fault_mkdirs_suffix(mut self, suffix: &str) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_mkdirs_when_path_ends_with(suffix);
+        self.fs = faulty;
+        self
+    }
+
+    /// 以 `FaultFs` 包住 fs；取檔案鎖一律以 `kind`（非 `WouldBlock`）失敗。
+    pub fn with_fs_fault_lock(mut self, kind: PalErrorKind) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_lock_with(kind);
+        self.fs = faulty;
+        self
+    }
+
+    /// 把 `SysEnv.current_exe()` 改成指定路徑（`classify_exe`／`locate_manifest` 用）。
+    pub fn with_current_exe_path(self, exe: &Path) -> Self {
+        let exe = exe.to_path_buf();
+        self.push_env_op(Box::new(move |builder| builder.current_exe(&exe)))
+    }
+
     /// 以 `FaultFs` 包住 fs；之後的 `copy_tree` 一律失敗（平台中立的「目錄樹複製失敗」）。
     pub fn with_fs_fault_copy_tree(mut self) -> Self {
         let faulty = FaultFs::wrap(Arc::clone(&self.fs));

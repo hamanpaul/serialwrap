@@ -86,6 +86,8 @@ pub struct FaultFs {
     replace_fault_contains: Mutex<Option<String>>,
     write_target_fault_suffix: Mutex<Option<String>>,
     copy_tree_fault: Mutex<bool>,
+    mkdirs_fault_suffix: Mutex<Option<String>>,
+    lock_error_kind: Mutex<Option<PalErrorKind>>,
     lock_block: Mutex<
         Option<(
             PathBuf,
@@ -111,6 +113,8 @@ impl FaultFs {
             replace_fault_contains: Mutex::new(None),
             write_target_fault_suffix: Mutex::new(None),
             copy_tree_fault: Mutex::new(false),
+            mkdirs_fault_suffix: Mutex::new(None),
+            lock_error_kind: Mutex::new(None),
             lock_block: Mutex::new(None),
         })
     }
@@ -147,6 +151,22 @@ impl FaultFs {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         matches!(fault, Some(suffix) if target.to_string_lossy().ends_with(&suffix))
+    }
+
+    /// `mkdirs(p)` 的 `p` 以此後綴結尾時回 `Io` 錯誤。
+    pub fn fail_mkdirs_when_path_ends_with(&self, suffix: &str) {
+        *self
+            .mkdirs_fault_suffix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(suffix.to_string());
+    }
+
+    /// 之後的 `file_lock_exclusive` 一律以 `kind` 失敗（非 `WouldBlock` 的鎖錯誤）。
+    pub fn fail_lock_with(&self, kind: PalErrorKind) {
+        *self
+            .lock_error_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(kind);
     }
 
     /// 之後的 `copy_tree` 一律失敗。
@@ -219,6 +239,14 @@ impl crate::fs_ops::FsOps for FaultFs {
         self.inner.write_file(p, data)
     }
     fn mkdirs(&self, p: &Path) -> PalResult<()> {
+        let fault = self
+            .mkdirs_fault_suffix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(fault, Some(suffix) if p.to_string_lossy().ends_with(&suffix)) {
+            return Err(PalError::plain(PalErrorKind::Io, "fake mkdirs fault"));
+        }
         self.inner.mkdirs(p)
     }
     fn replace(&self, from: &Path, to: &Path) -> PalResult<()> {
@@ -295,6 +323,13 @@ impl crate::fs_ops::FsOps for FaultFs {
         p: &Path,
         blocking: bool,
     ) -> PalResult<crate::fs_ops::FileLockGuard> {
+        if let Some(kind) = *self
+            .lock_error_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return Err(PalError::plain(kind, "fake lock fault"));
+        }
         let mut lock_block = self.lock_block.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((path, clock, release_at_ns, file, created)) = lock_block.as_mut() {
             if path == p && release_at_ns.is_none_or(|release| clock.mono_ns() < release) {
