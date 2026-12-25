@@ -3,8 +3,10 @@
 //! **判定不變（Q1）**：誰持有 vtty 一律由原本的全機掃描（`held_fd_targets`）決定；事件只回答「上次掃描之後，有沒有人
 //! 開過或關過被監看的 vtty」。沒有事件時沿用上次掃描結果（Q2）；有事件時事件取出當下掃一次，並在
 //! [`SETTLE_DELAY_NS`] 之後的下一次查詢再掃一次，才算穩定（Q3）。事件不可靠（建立失敗、佇列溢位、監看被非預期移除、
-//! 不支援的平台）時退回每次都掃（Q4）。即使沒有事件，距上次掃描超過 [`BACKSTOP_NS`] 也重掃一次；保底掃描與快取對被監看
-//! 的路徑結果不同時記 WARNING（Q5）。
+//! 不支援的平台）時退回每次都掃（Q4）。即使沒有事件，距上次掃描超過保底間隔也重掃一次：上次結果中有被監看的 vtty
+//! 有人持有時為 [`BACKSTOP_HELD_NS`]（60 s），否則為 [`BACKSTOP_NS`]（600 s）；保底掃描與快取對被監看的路徑結果不同時
+//! 記 WARNING（Q5）。持有中的間隔較短，是因為有一種關閉核心不會即時送事件：多執行緒程式在另一條執行緒卡在 `read()`
+//! 時關閉，fd 先從 `/proc` 消失，IN_CLOSE 要等 `read` 返回（編排者 12-26 裁決，BC-48）。
 //!
 //! 拉取式：只在呼叫端（hub 每 3 s、RPC 前）查詢時讀乾事件並決定要不要掃，不另開執行緒，全 daemon 共用一個開關。
 //! 快取只對「被監看的路徑」保證與掃描相同；未監看的路徑（別的終端機、ttyUSB 等）可能過期——消費端只查自己建立的 vtty。
@@ -21,8 +23,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Q3：事件之後至少要有一次「開始時間不早於最後事件加上此延遲」的掃描，才視為穩定（涵蓋 IN_OPEN 先於 fd 出現在
 /// `/proc`、關閉後 fd 稍晚才消失）。
 pub const SETTLE_DELAY_NS: u64 = 100_000_000;
-/// Q5：沒有事件時的保底掃描間隔（距上次掃描「超過」此值的下一次查詢才掃）。
+/// Q5：沒有事件時的保底掃描間隔（距上次掃描「超過」此值的下一次查詢才掃）；上次結果中沒有被監看的 vtty 有人持有時適用。
 pub const BACKSTOP_NS: u64 = 600_000_000_000;
+/// Q5（BC-48）：上次結果中有被監看的 vtty 有人持有時的保底間隔。未監看的路徑（別的終端機）有人持有不算。
+pub const BACKSTOP_HELD_NS: u64 = 60_000_000_000;
 /// Q4：退回後重新嘗試建立監看的間隔（佇列溢位不等待，下一次查詢即重建）。
 pub const RETRY_NS: u64 = 30_000_000_000;
 
@@ -267,6 +271,16 @@ impl ScanGate {
     }
 
     /// 標為未穩定：戳記在鎖內、於呼叫端涵蓋的動作之後讀，且只往後不往前（見模組說明的時間戳規則）。
+    /// 保底間隔（Q5、BC-48）：`held`（上次掃描結果）中有任何被監看的路徑有人持有時為 [`BACKSTOP_HELD_NS`]，否則為
+    /// [`BACKSTOP_NS`]。
+    fn backstop_interval(regs: &[Reg], held: &HashSet<String>) -> u64 {
+        if regs.iter().any(|reg| held.contains(&reg.path)) {
+            BACKSTOP_HELD_NS
+        } else {
+            BACKSTOP_NS
+        }
+    }
+
     fn mark_unsettled(&self, st: &mut State) {
         let now = (self.now)();
         st.unsettled_since = Some(st.unsettled_since.map_or(now, |since| since.max(now)));
@@ -288,7 +302,7 @@ impl ScanGate {
             let backstop_due = st
                 .cache
                 .as_ref()
-                .is_some_and(|(_, at)| now.saturating_sub(*at) > BACKSTOP_NS);
+                .is_some_and(|(held, at)| now.saturating_sub(*at) > Self::backstop_interval(&st.regs, held));
             let must_scan =
                 st.fallback.is_some() || st.cache.is_none() || st.unsettled_since.is_some() || backstop_due;
             if !must_scan {
