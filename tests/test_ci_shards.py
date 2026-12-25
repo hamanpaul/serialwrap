@@ -975,3 +975,33 @@ def test_g6_forbid_skips_rejects_junit_collection_skip_even_without_shard_field(
     assert problems, "forbid_skips=True 不得放行 junit 收集階段整檔跳過"
     joined = "\n".join(problems)
     assert "tests.test_opt_probe" in joined and "probe_xyz" in joined
+
+
+@pytest.mark.memory_only
+def test_g6_cross_shard_collect_skip_comparison_ignores_reason_text_and_is_strict_only(tmp_path):
+    """G6（第 2 輪）：同一個模組在各批的跳過原因文字（依賴路徑等）不同不得誤紅；一般批次不比對收集階段跳過；
+    嚴格模式只以模組集合比對各批，模組不同仍失敗。"""
+    module = "tests/test_optional.py"
+    docs = _shard_docs()
+    for index, doc in enumerate(docs, start=1):
+        doc["collect_skips"] = [{"nodeid": module, "reason": f"missing dep at /runner-{index}/site-packages"}]
+    base = _write(tmp_path, docs)
+    inputs = st.load_shard_inputs(base)
+
+    # 一般批次（舊政策）：不因收集階段跳過的原因文字而失敗。
+    assert st.verify(inputs, _expect(forbid_skips=False)).problems == []
+
+    # 嚴格模式：模組列入排除清單後，各批原因文字不同仍通過。
+    listed = _expect(forbid_skips=True, excluded=(*EXCLUDED, module))
+    assert st.verify(st.load_shard_inputs(base), listed).problems == []
+
+    # 嚴格模式：各批的模組集合不同必須失敗。
+    docs2 = _shard_docs()
+    docs2[0]["collect_skips"] = [{"nodeid": module, "reason": "x"}]
+    for doc in docs2[1:]:
+        doc["collect_skips"] = []
+    problems = st.verify(
+        st.load_shard_inputs(_write(tmp_path / "diff", docs2)),
+        _expect(forbid_skips=True, excluded=(*EXCLUDED, module)),
+    ).problems
+    assert any("收集階段整檔跳過的模組不同" in p for p in problems), problems
