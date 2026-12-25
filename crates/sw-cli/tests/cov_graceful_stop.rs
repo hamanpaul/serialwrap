@@ -327,3 +327,15 @@ fn on_demand_handoff_reports_unexpected_autostart_lock_errors() {
     assert_eq!(t.rpc().requests().iter().filter(|r| r.1 == "daemon.handoff_stop").count(), 0);
     let _ = Arc::strong_count(t.rpc());
 }
+
+#[test]
+fn wait_handoff_gone_ignores_a_non_numeric_pid_in_health_status() {
+    // health.status 回的 pid 不是整數：不能當成「換了一個 pid」而誤判為被重新拉起。
+    let t = TestEnv::posix()
+        .with_procs(vec![record(4242, POSIX_EP, vec![4242])])
+        .with_rpc_ok(POSIX_EP, "health.ping", r#"{"ok":true}"#)
+        .with_rpc_ok(POSIX_EP, "health.status", r#"{"ok":true,"pid":"4242"}"#);
+    let old = DaemonIdentity { pid: Some(4242), tree: vec![ProcIdentity { pid: 4242, start_ticks: Some(4242) }], known: true };
+    let outcome = t.with_cli_ctx(|ctx| wait_handoff_gone(ctx, POSIX_EP, &old, Duration::ZERO));
+    assert_eq!(outcome, HandoffWait::TimedOut);
+}

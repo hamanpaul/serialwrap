@@ -166,6 +166,17 @@ fn journal_entry_and_current_shape_errors_are_refused() {
                 }
             }
         }, "entry size 必須為非負整數"),
+        ("daemon pid 超出範圍", |d| {
+            if let Some(PyValue::Dict(daemon)) = nested(d, &["original"]).0.get_mut("daemon") {
+                if let Some(PyValue::Dict(id)) = daemon.0.get_mut("id") {
+                    if let Some(PyValue::List(tree)) = id.0.get_mut("tree") {
+                        if let Some(PyValue::Dict(first)) = tree.first_mut() {
+                            first.insert("pid", PyValue::Int(sw_proto::pyjson::PyInt::Big("99999999999999999999999999999999999999999".into())));
+                        }
+                    }
+                }
+            }
+        }, "daemon pid 無效"),
         ("current.previous 型別錯", |d| {
             set(d, &["original"], "current", PyValue::Dict(PyDict::from_pairs(vec![
                 ("bundle_version".into(), s_("0.4.0")),
@@ -227,6 +238,14 @@ fn journal_whose_written_config_record_disagrees_with_disk_is_refused() {
 fn journal_whose_config_permissions_changed_is_refused() {
     let t = crashed();
     put(&t, |d| set(d, &["original"], "config_written_metadata", s_("uid=0;gid=0;mode=0600")));
+    assert_refused(&t, "config_ownership_unknown", "目前 config owner/group/mode 與交易記錄不一致");
+}
+
+#[test]
+fn journal_whose_config_permission_record_is_unparsable_is_refused() {
+    // 記錄的 owner/group/mode 讀不出來：與實際檔案無法比對，一律視為不一致。
+    let t = crashed();
+    put(&t, |d| set(d, &["original"], "config_written_metadata", s_("garbage")));
     assert_refused(&t, "config_ownership_unknown", "目前 config owner/group/mode 與交易記錄不一致");
 }
 

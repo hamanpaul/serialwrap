@@ -277,3 +277,30 @@ fn switch_refuses_when_the_restart_policy_of_the_unit_cannot_be_read() {
     assert!(t.rpc().requests().iter().all(|r| r.1 != "daemon.handoff_stop"), "計畫寫不出來就不得要求交接");
     assert!(acts(&t).is_empty(), "不得動監管項");
 }
+
+#[test]
+fn switch_reports_config_that_becomes_unreadable_while_resolving_endpoints_or_reconciling() {
+    // 第 4 次讀取：解析目標模式 endpoint → 在安全檢查階段拒絕，附 previous_mode。
+    let t = wintask_env()
+        .with_idle_daemon(EP, 4242)
+        .with_config("supervision_mode: windows-task\n")
+        .with_config_rewritten_on_nth_read(4, b"supervision_mode: [bad\n");
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase"), s(&j, "previous_mode")), ("INTERNAL_ERROR", "supervision_set_safety_check", "windows-task"));
+    assert!(s(&j, "message").starts_with("config.yaml 讀取失敗："), "{j:?}");
+    assert!(acts(&t).is_empty(), "拒絕前不得動監管項");
+    assert!(!hold_file(&t).exists());
+
+    // 第 5 次讀取：reconcile 階段 → phase=supervision_set_reconcile，並說明 YAML 解析錯誤。
+    let t = wintask_env()
+        .with_idle_daemon(EP, 4242)
+        .with_config("supervision_mode: windows-task\n")
+        .with_config_rewritten_on_nth_read(5, b"supervision_mode: [bad\n");
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase"), s(&j, "previous_mode")), ("INTERNAL_ERROR", "supervision_set_reconcile", "windows-task"));
+    assert!(s(&j, "message").contains("YamlError"), "{j:?}");
+}

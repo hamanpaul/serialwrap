@@ -606,3 +606,17 @@ fn run_install_reports_install_lock_contention_as_failed_lock_step() {
     assert_eq!((step.step.as_str(), step.ok), ("lock", false));
     assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "沒拿到鎖就不得安裝");
 }
+
+#[test]
+fn safety_check_busy_session_with_text_counter_lists_only_the_interactive_reason() {
+    // 互動 console 使 session 忙碌；字串型的命令數不得被當成「有在途命令」而多列一個原因。
+    let item = r#"{"com":"COM2","state":"READY","foreground_busy":false,"outstanding_commands":"3","interactive_session_id":"console-1","recovering":false}"#;
+    let t = ping_then(win(), "session.list", &sessions(item));
+    let (code, detail) = check(&t).unwrap_err();
+    assert_eq!(code, "SESSION_BUSY");
+    let busy = detail.get("busy").and_then(|v| v.as_array().cloned()).unwrap();
+    assert_eq!(busy.len(), 1);
+    let reasons = busy[0]["reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert_eq!(reasons[0]["reason"], "interactive_console");
+}

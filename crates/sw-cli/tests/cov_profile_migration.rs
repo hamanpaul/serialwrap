@@ -186,3 +186,20 @@ fn migration_refuses_templates_it_cannot_locate_unambiguously_in_the_text() {
         "profiles mapping 重複，拒絕不確定遷移",
     );
 }
+
+#[test]
+fn migration_handles_list_items_whose_mapping_starts_on_the_next_line() {
+    // "-" 單獨一行、欄位在下一行縮排：欄位縮排取自下一行，補入的鍵與其他欄位對齊。
+    migrated(
+        "profiles:\n  -\n    name: b\n    platform: prpl\n",
+        &format!("profiles:\n  -\n    name: b\n    platform: prpl\n    {KEY}\n"),
+    );
+}
+
+#[test]
+fn migration_of_top_level_template_skips_document_markers_and_refuses_flow_style_roots() {
+    // 文件起始標記不是 mapping 鍵，不得被當成最後一個頂層鍵。
+    migrated("---\nplatform: prpl\nprompt_regex: x\n", &format!("---\nplatform: prpl\nprompt_regex: x\n{KEY}\n"));
+    // 整份是 flow mapping：沒有可定位的頂層鍵，拒絕而不是亂插。
+    refused("{platform: prpl, prompt_regex: x}\n", "頂層 template 沒有可定位的 mapping");
+}

@@ -1053,3 +1053,88 @@ fn failed_update_marks_revert_pending_when_the_new_daemon_cannot_be_stopped() {
     assert_eq!(current_version(&t), CURRENT_VERSION, "新版停不下來：current 不得回退");
     assert!(t.journal_json().is_some(), "必須保留 journal");
 }
+
+// ---- 跨模式更新：設定在不同階段變成讀不到 -----------------------------------------------------------
+
+fn cross_mode_update() -> TestEnv {
+    TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_config("supervision_mode: on-demand\n")
+        .with_supervisor_state("on-demand", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+}
+
+#[test]
+fn cross_mode_update_refuses_when_the_target_instance_endpoint_cannot_be_resolved() {
+    // 第 4 次讀取：解析目標模式（windows-task）的 instance endpoint 時設定壞掉。
+    let t = cross_mode_update().with_config_rewritten_on_nth_read(4, b"supervision_mode: [bad\n");
+    let (rc, j, _) = run_json(&t, &["setup", "--windows-task"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "update_safety_check", "target_endpoint_not_local")
+    );
+    assert!(s(&j, "message").starts_with("config.yaml 讀取失敗："), "{j:?}");
+    assert!(acts(&t).is_empty(), "拒絕前不得動監管項");
+    assert!(t.journal_json().is_none());
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+#[test]
+fn cross_mode_update_reverts_when_the_config_cannot_be_loaded_to_record_the_new_mode() {
+    // 第 5 次讀取：切換完成後載入設定以寫入新模式失敗 → 回退，config 內容不變。
+    let t = cross_mode_update().with_config_rewritten_on_nth_read(5, b"supervision_mode: [bad\n");
+    let (rc, j, _) = run_json(&t, &["setup", "--windows-task"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "update_start_and_verify", "config_update_failed")
+    );
+    assert!(s(&j, "message").contains("YamlError"), "{j:?}");
+    assert_reverted_to_old(&t, &j, "config_update_failed");
+}
+
+// ---- 快照階段：沒有註冊的監管項、找不到 systemd unit -------------------------------------------------
+
+#[test]
+fn update_snapshot_skips_task_export_when_no_task_is_registered() {
+    let t = win_idle_update();
+    t.service().query_script(vec![sw_pal::service_ctl::TaskQuery::NotFound]);
+    let (_rc, _j, _) = run_json(&t, &["setup"]);
+    assert!(
+        !t.calls().iter().any(|c| c.first().map(String::as_str) == Some("schtasks") && c.get(1).map(String::as_str) == Some("/Query")),
+        "沒有註冊也沒在跑：不得匯出 Task XML：{:?}",
+        t.calls()
+    );
+    assert!(
+        !t.install_root().join("install-journal.snapshot").join("registered.task.xml").exists(),
+        "快照裡不得有 Task XML"
+    );
+}
+
+#[test]
+fn update_refuses_snapshot_when_the_systemd_unit_that_should_exist_is_missing() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_systemd(true)
+        .with_var("USER", "alice")
+        .with_supervisor_state("systemd-user", true, true)
+        .with_idle_daemon_default(4242);
+    let unit = t.home().join(".config/systemd/user/serialwrap.service");
+    let _ = std::fs::remove_file(&unit);
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")), ("INTERNAL_ERROR", "update_journal", "journal_write_failed"));
+    assert!(s(&j, "message").contains("監管狀態存在但找不到已註冊的 systemd unit"), "{j:?}");
+    assert!(t.rpc().requests().iter().all(|r| r.1 != "daemon.handoff_stop" && r.1 != "daemon.stop"), "快照失敗就不得停 daemon");
+    assert_eq!(current_version(&t), "0.4.0");
+}
