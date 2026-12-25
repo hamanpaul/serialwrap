@@ -463,6 +463,11 @@ fn tx_since(h: &ActorRig, n: usize) -> Vec<Vec<u8>> {
 
 /// H3(d) 的判定等待（常數，不可設定）。
 const SETTLE: u64 = 200 * MS;
+
+/// issue 415（BC-27）：閘門的靜置 Q，取自 `line_quiet.rs`（測試台為 115200 8N1）。
+fn q_ns() -> u64 {
+    sw_core::line_quiet::quiet_ns(115_200, 8, false, 1)
+}
 const PENDING_HUMAN: &str = "pending_human";
 
 fn w_ns() -> u64 {
@@ -572,6 +577,13 @@ fn interactive_close(h: &ActorRig, lease: &str) {
         interactive_id: lease.to_string(),
     });
     assert_eq!(closed.get("ok"), Some(&PyValue::Bool(true)), "{closed:?}");
+}
+
+/// issue 415：同步兩次後回傳 actor 排定中最早的 `HumanGateExpiry` 時刻。
+fn human_gate_timer_at(h: &ActorRig) -> Option<u64> {
+    let _ = h.get_state();
+    let _ = h.get_state();
+    h.actor_probe().human_gate_timer_at()
 }
 
 /// 同步兩次後回傳（目前排定的 `HumanGateExpiry` 筆數，累計已分派的 `HumanGateExpiry` 次數）。
@@ -1362,8 +1374,9 @@ fn i264_type_ahead_ending_like_prompt_is_kept() {
 #[test]
 fn i264_quit_key_cleared_for_all_shipped_prompts() {
     assert_shipped_prompt_regexes();
-    // （名稱, 與 prompt 同一批的後綴, 10 ms 後另一批）。未完成的雜訊行必須另一批發布：與 prompt 同一批時，
-    // human 行依 issue 364 R2 暫緩結案，走不到 200 ms 的判定。
+    // （名稱, 與 prompt 同一批的後綴, Q＋10 ms 後另一批）。未完成的雜訊行必須在 human 行結案之後另一批發布：與
+    // prompt 同一批時，human 行依 issue 364 R2 暫緩結案，走不到 200 ms 的判定；issue 415 起落在靜置 Q 之內的下一批
+    // 也重新分類（G2），效果與同一批相同（見 `i415_reclassified_within_q_keeps_line_open`）。
     let tails: [(&str, &str, &str); 4] = [
         ("只有 prompt", "", ""),
         ("ESC[6n", "\x1b[6n", ""),
@@ -1382,7 +1395,8 @@ fn i264_quit_key_cleared_for_all_shipped_prompts() {
         let tp = tq + MS;
         h.inject_rx_reader_processed(format!("\r\n{prompt}{same}").as_bytes());
         if !later.is_empty() {
-            advance_to(h, tp + 10 * MS);
+            advance_to(h, tp + q_ns() + 10 * MS);
+            assert_eq!(h.rx.human_lines_open_for_test(), 0, "{what}：human 行已在 tp+Q 結案");
             h.inject_rx_reader_processed(later.as_bytes());
         }
         advance_to(h, tp + SETTLE - 1);
@@ -1700,6 +1714,9 @@ fn i264_tty_echo_before_prompt_for_all_shipped_prompts() {
 
 /// V052-49c3201-1：先打的 `ec` 在 prompt 之後重新顯示，隨即又被 shell 以清除字元（ECH）或游標儲存／還原擦掉。畫面上
 /// 只剩 prompt 就在滿 200 ms 時結束半行，命令開始並完成；只要還有字留在畫面上，就等到 W 到期。
+///
+/// issue 415：重新顯示在 human 行結案（prompt 發布後靜置 Q）之後才發布；落在 Q 之內時 human 行重新分類（G2），見
+/// `i415_reclassified_within_q_keeps_line_open`。
 #[test]
 fn i264_erased_redisplay_judged_by_screen_for_all_shipped_prompts() {
     assert_shipped_prompt_regexes();
@@ -1725,7 +1742,8 @@ fn i264_erased_redisplay_judged_by_screen_for_all_shipped_prompts() {
         let tp = th + 5 * SEC;
         advance_to(h, tp);
         h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
-        advance_to(h, tp + MS);
+        advance_to(h, tp + q_ns() + MS);
+        assert_eq!(h.rx.human_lines_open_for_test(), 0, "{what}：human 行已在 tp+Q 結案");
         h.inject_rx_reader_processed(tail.as_bytes());
         advance_to(h, tp + SETTLE - 1);
         assert_waiting(h, &id, &format!("{what}：tp+200 ms−1 ns"));
@@ -1746,7 +1764,56 @@ fn i264_erased_redisplay_judged_by_screen_for_all_shipped_prompts() {
     });
 }
 
+/// issue 415（G2、G6）：prompt 之後、靜置 Q 之內又有 RX，重新分類後候選不足：human 行維持在途（與 0.5.2 同一批
+/// 發布時相同），計時器改排到原期限 W，到期回 SESSION_BUSY。畫面上只剩 prompt 的重新顯示（已擦掉）與換行後未完成
+/// 的雜訊行都屬此類（已知限制：真的 prompt 因此失去候選資格，見 `docs/command-completion.md`）。
+#[test]
+fn i415_reclassified_within_q_keeps_line_open() {
+    assert_shipped_prompt_regexes();
+    // （名稱, 是否走 less／q 前段, prompt 之後多久, 第二批）。
+    let batches = [
+        ("重新顯示後以 ECH 全部清除", false, MS, "ec\x1b[2D\x1b[2X"),
+        ("重新顯示後還原游標清到行尾", false, MS, "\x1b7ec\x1b8\x1b[K"),
+        ("換行後未完成的雜訊行", true, 10 * MS, "\r\nKDBG:tick:"),
+    ];
+    let cells = SHIPPED_PROMPTS.into_iter().flat_map(|(template, regex, prompt)| {
+        batches.into_iter().map(move |(name, less, after, batch)| {
+            (format!("{template}／{name}"), (regex, prompt, less, after, batch))
+        })
+    });
+    each_cell(cells, |what, (regex, prompt, less, after, batch)| {
+        let g = shipped_rig(regex, prompt);
+        let h = &g.h;
+        let (tp, id, deadline) = if less {
+            let (tq, id) = less_quit_waiting(&g);
+            (tq + MS, id, tq + w_ns())
+        } else {
+            let th = g.human(b"sleep 5\r");
+            advance_to(h, th + SEC);
+            g.human(b"ec");
+            advance_to(h, th + SEC + MS);
+            let id = submit(h, "printf X");
+            let tp = th + 5 * SEC;
+            advance_to(h, tp);
+            (tp, id, th + SEC + w_ns())
+        };
+        h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
+        advance_to(h, tp + after);
+        h.inject_rx_reader_processed(batch.as_bytes());
+        assert_eq!(human_gate_timer_at(h), Some(deadline), "{what}：計時器改排到原期限");
+        advance_to(h, tp + SETTLE + 900 * MS);
+        assert_eq!(h.rx.human_lines_open_for_test(), 1, "{what}：human 行仍在途（候選不足）");
+        assert_waiting(h, &id, &format!("{what}：tp+1100 ms"));
+        advance_to(h, deadline - 1);
+        assert_waiting(h, &id, &format!("{what}：期限−1 ns"));
+        advance_to(h, deadline);
+        assert_busy(h, &id, &format!("{what}：到期"), deadline);
+    });
+}
+
 /// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
+///
+/// issue 415（BC-27）：結案改在 prompt 發布後靜置滿 Q 時（不等下一批 RX）；Q−1 ns 時仍在途。
 ///
 /// 只有「writer 未返回」一格。submit 返回之前到達的 prompt 可能早於 Enter，issue 364 的既有規則不拿它結案（既有測試
 /// `i294_r19_stale_pending_timeout_consumes_after_one_partial` 釘住同一個交錯），本項不改該規則。
@@ -1757,7 +1824,10 @@ fn i264_enter_prompt_before_write_result() {
         let g = gate_rig();
         let h = &g.h;
         let rx = b"ls\r\nfile1\r\nroot@t:/# ";
-        human_with_rx_before_report(&g, point, b"ls\r", 3, rx, 0, |_| {});
+        let tp = human_with_rx_before_report(&g, point, b"ls\r", 3, rx, 0, |_| {});
+        advance_to(h, tp + q_ns() - 1);
+        assert_eq!(h.rx.human_lines_open_for_test(), 1, "{what}：tp+Q−1 ns human 行仍在途");
+        advance_to(h, tp + q_ns());
         assert_eq!(h.rx.human_lines_open_for_test(), 0, "{what}：human 行應已結案");
         assert!(!h.rx.human_tx_state().raw_line_open, "{what}：Enter 不留半行");
         submit_not_waiting_done(h, what);

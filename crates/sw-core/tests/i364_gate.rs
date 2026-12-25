@@ -8,9 +8,11 @@
 //! - human 列：`ActorRig::new_with_hub` 的 hub 不使用受控時鐘，因此比照 `i363_364_guards.rs` 的寫法，在受控時鐘
 //!   測試台旁接上一個以 `h.clock` 建立的 ConsoleHub（PTY 替身），raw owner console 以 `SessionRequest::ConsoleAttach`
 //!   登記後由 `HubCmd::AdoptPty` 交給該 hub；human 按鍵一律由 `console.push_input` 經 hub 送進 actor。
-//! - 後續批次（issue 363）會恢復靜置觀察期 Q 並加 500 ms 上限，所以本檔**不斷言閘門打開或命令完成的確切時刻**：
-//!   證明「還在等」就在條件成立前的某一刻斷言等待中；證明「已開始」「已完成」就把時鐘推進到該條件之後 900 ms 以上
-//!   再斷言。W 與 Cmax 的到期邊界是例外：精確斷言到期前 1 ns 仍在等待、到期當下為 BUSY。
+//! - 0.5.2 起 agent line 命令有靜置觀察期 Q 與 500 ms 上限（issue 363），所以 issue 364 的列**不斷言閘門打開或命令
+//!   完成的確切時刻**：證明「還在等」就在條件成立前的某一刻斷言等待中；證明「已開始」「已完成」就把時鐘推進到該條件
+//!   之後 900 ms 以上再斷言。W 與 Cmax 的到期邊界是例外：精確斷言到期前 1 ns 仍在等待、到期當下為 BUSY。
+//! - issue 415（BC-27 擴充）的列例外：閘門的結案觀察與 agent line 命令同一套 Q、C（`line_quiet.rs`），這些列精確斷言
+//!   開閘時刻（到期前 1 ns 仍在等待、到期當下送出 agent TX）。
 //! - 凡斷言 `command_human_arbitration` META，都以 `contracts/wal_meta_events.schema.json` 驗證。
 
 #![cfg(feature = "test-fakes")]
@@ -1148,8 +1150,11 @@ fn i364_replay_line_opens_gate() {
     wait_agent_tx(h, &b);
 }
 
-/// G22（已知限制）：human 輸出中途出現 prompt 樣式行（`root@t:/# ls` 後面還有完整行）時，分類器把它判為
-/// 中間候選，閘門會提早打開；agent TX 早於 human 真正的 prompt（th+500 ms）送出。
+/// G22（issue 415 驗收一，BC-27 擴充）：human `cat` 的輸出中途出現 prompt 樣式行（`root@t:/# ls` 後面還有完整行），
+/// 分類器把它判為中間候選；但輸出持續、間隔短於靜置 Q，且連續輸出短於飢餓上限 C，閘門維持關閉，agent 命令等到
+/// 真正的 prompt 之後靜置滿 Q 才送出（0.5.2 在樣式行當下就開閘，是已知限制）。
+///
+/// 測試名稱沿用 L1 鎖與 coverage_map 的登記名（改名須擁有者裁決移除舊名，見 issue 415 回報的 SPEC-GAPS）。
 #[test]
 fn i364_human_cat_prompt_like_line_opens_gate_early() {
     let g = gate_rig();
@@ -1159,11 +1164,24 @@ fn i364_human_cat_prompt_like_line_opens_gate_early() {
     let id = submit(h, "printf X");
     advance_to(h, th + MS);
     h.inject_rx_reader_processed(b"cat log.txt\r\nline1\r\nroot@t:/# ls\r\nline2\r\n");
-    advance_to(h, th + 500 * MS - 1);
-    wait_agent_tx(h, &id);
-    assert!(h.clock.mono_ns() < th + 500 * MS, "agent TX 應早於 th+500 ms");
-    advance_to(h, th + 500 * MS);
+    // 45 ms 一批的 log（短於 Q），直到 th+300 ms（短於 C）。
+    let mut noise = Noise::starting(th + 46 * MS, 0);
+    noise.advance_to(h, th + 300 * MS);
+    assert_waiting(h, &id, "th+300 ms（樣式行之後輸出持續）");
+    let tp = th + 300 * MS;
+    let seq_before_prompt = last_seq(h);
     h.inject_rx_reader_processed(b"line3\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "真正的 prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    let tx_seq = wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), tp + q_ns(), "真正的 prompt 之後靜置滿 Q 即送出");
+    let prompt_seq = rx_seq_after(h, seq_before_prompt, READY_PROMPT).expect("真正 prompt 的 RX 列");
+    assert!(tx_seq > prompt_seq, "agent TX 應晚於真正的 prompt：tx={tx_seq} prompt={prompt_seq}");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    wait_arbitration(h, &id, "opened");
 }
 
 fn interactive_open_agent(h: &ActorRig) -> PyDict {
@@ -1569,4 +1587,104 @@ fn i364_adopted_tail_not_recounted_after_held_candidate_settles() {
     h.inject_rx_reader_processed(b"echo C\r\nC\r\nroot@t:/# ");
     advance_to(h, third + 900 * MS);
     wait_agent_tx(h, &id);
+}
+
+// ---------------------------------------------------------------------------
+// issue 415（BC-27 擴充）：human 行的結案觀察（靜置 Q、飢餓上限 C，與 BC-30 同一套時機）
+// ---------------------------------------------------------------------------
+
+/// SHELL_PROFILE（115200 8N1）的產品 Q。
+fn q_ns() -> u64 {
+    sw_core::line_quiet::quiet_ns(115_200, 8, false, 1)
+}
+
+/// 飢餓上限 C（不小於 2Q）。
+fn c_ns() -> u64 {
+    sw_core::line_quiet::starvation_cap_ns(q_ns())
+}
+
+/// 同步兩次後回傳 actor 排定中最早的 `HumanGateExpiry` 時刻（見 [`human_gate_timers`]）。
+fn human_gate_timer_at(h: &ActorRig) -> Option<u64> {
+    let _ = h.get_state();
+    let _ = h.get_state();
+    h.actor_probe().human_gate_timer_at()
+}
+
+/// 只推進受控時鐘、不送 Tick：之後的開閘只能來自 actor 計時器（`HumanGateExpiry`）。
+fn advance_without_tick(h: &ActorRig, d: Duration) {
+    h.clock.advance(d);
+}
+
+/// 共同前段：human 送 `echo H\r`、agent 在 th+0.5 ms 提交，時鐘停在 th+1 ms。回傳（th，cmd_id）。
+fn echo_waiting(g: &GateRig) -> (u64, String) {
+    let h = &g.h;
+    let th = g.human(b"echo H\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    (th, id)
+}
+
+/// Q1（G1：靜置剛好 Q）：最後一條 human 行的 prompt 之後靜置滿 Q 才開閘；到期前 1 ns 仍在等待。開閘由排在到期
+/// 時刻的 `HumanGateExpiry` 觸發（只推時鐘、不送 Tick），計時器清單恰一筆。
+#[test]
+fn i415_gate_opens_after_quiet_q() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (_, id) = echo_waiting(&g);
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "prompt＋Q−1 ns");
+    assert_eq!(human_gate_timer_at(h), Some(tp + q_ns()), "計時器排在 prompt＋Q");
+    assert_eq!(human_gate_timers(h).0, 1, "計時器清單恰一筆");
+    advance_without_tick(h, Duration::from_nanos(1));
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), tp + q_ns(), "靜置剛好 Q 時送出");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q2（G1：差 1 ns；G2：新 RX 重算靜置起點）：prompt 與 log 黏在同一批（中間候選），Q−1 ns 後又來一行 log：
+/// 靜置自該批重新起算，原本的 prompt＋Q 仍在等待，新的到期前 1 ns 也還在等，到期當下送出。
+#[test]
+fn i415_gate_quiet_restarts_on_rx() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (_, id) = echo_waiting(&g);
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# KDBG:tick:0\r\n");
+    advance_to(h, tp + q_ns() - 1);
+    let t2 = h.clock.mono_ns();
+    h.inject_rx_reader_processed(noise(1).as_bytes());
+    advance_to(h, tp + q_ns());
+    assert_waiting(h, &id, "prompt＋Q（靜置已被 Q−1 ns 的 RX 重設）");
+    advance_to(h, t2 + q_ns() - 1);
+    assert_waiting(h, &id, "最後一批 RX＋Q−1 ns");
+    advance_to(h, t2 + q_ns());
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), t2 + q_ns(), "最後一批 RX 之後靜置滿 Q 送出");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q3（G1：持續 log 時在 C 結案；差 1 ns）：prompt 之後 log 持續、間隔短於 Q，靜置永遠不滿；自首個足夠的候選起滿
+/// C 結案，C−1 ns 仍在等待。開閘由排在 prompt＋C 的計時器觸發。
+#[test]
+fn i415_gate_starvation_cap_c() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (_, id) = echo_waiting(&g);
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# KDBG:tick:0\r\n");
+    let mut noise = Noise::starting(tp + NOISE_PERIOD.as_nanos() as u64, 1);
+    noise.advance_to(h, tp + c_ns() - 1);
+    assert_waiting(h, &id, "prompt＋C−1 ns（log 持續）");
+    assert_eq!(human_gate_timer_at(h), Some(tp + c_ns()), "計時器排在 prompt＋C");
+    advance_without_tick(h, Duration::from_nanos(1));
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), tp + c_ns(), "持續 log 時在 C 結案");
+    let record = h.command_get(&id);
+    assert_ne!(record.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{record:?}");
 }

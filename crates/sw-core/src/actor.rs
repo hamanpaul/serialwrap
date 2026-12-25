@@ -54,6 +54,8 @@ pub struct ActorLatencyProbe {
     human_tx_completed_handled: AtomicU64,
     /// issue 364（唯讀觀察）：actor 計時器清單中目前排定的 `HumanGateExpiry` 筆數。
     human_gate_timers_scheduled: AtomicUsize,
+    /// issue 415（唯讀觀察）：排定中最早的 `HumanGateExpiry` 時刻加 1（0＝沒有；`Default` 的初值即為沒有）。
+    human_gate_timer_at: AtomicU64,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -170,6 +172,11 @@ impl ActorLatencyProbe {
     /// 已分派的次數見 `entries("HumanGateExpiry")`。
     pub fn human_gate_timers_scheduled(&self) -> usize {
         self.human_gate_timers_scheduled.load(Ordering::Acquire)
+    }
+
+    /// 測試用（issue 415，唯讀）：排定中最早的 `HumanGateExpiry` 時刻；更新時點同 [`Self::human_gate_timers_scheduled`]。
+    pub fn human_gate_timer_at(&self) -> Option<u64> {
+        self.human_gate_timer_at.load(Ordering::Acquire).checked_sub(1)
     }
 
     /// 指定標籤的紀錄（`Release`、`CancelQueued`、`LeaseExpiry`、`Shutdown`、`WorkerStopped`、`Request`、`Timer`、`Tick`、`Control`）。
@@ -642,6 +649,16 @@ pub fn try_spawn_actor_with_reaper(
                         .iter()
                         .filter(|(_, ev)| matches!(ev, TimerEvent::HumanGateExpiry { .. }))
                         .count(),
+                    Ordering::Release,
+                );
+                #[cfg(feature = "test-fakes")]
+                thread_probe.human_gate_timer_at.store(
+                    timers
+                        .iter()
+                        .filter(|(_, ev)| matches!(ev, TimerEvent::HumanGateExpiry { .. }))
+                        .map(|(at, _)| *at)
+                        .min()
+                        .map_or(0, |at| at.saturating_add(1)),
                     Ordering::Release,
                 );
 
