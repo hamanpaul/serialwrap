@@ -1363,3 +1363,46 @@ fn i325_r7_failed_reconfirm_does_not_converge_during_lease() {
     fx.extend(h.advance(Duration::from_secs(260)));
     assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "daemon 零 TX");
 }
+
+/// `session recover --force` 的觀察：(StartOp, StartLogin, 同步回覆, state)。
+fn force_recover_observation(h: &mut CoreHarness) -> (bool, bool, bool, String) {
+    let (reply, fx) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: true,
+    });
+    let sync = reply.try_recv().is_ok();
+    let state = s(&h.public(), "state").unwrap_or_default();
+    (has_start_op(&fx), has_start_login(&fx), sync, state)
+}
+
+/// R7、BC-37 L5（recover --force 不變）：READY 開機週期內 lease 作用中、板子停在 `=> ` 時 `session recover --force`——
+/// DF-20 使 lease 失效、收斂為 ATTACHED＋BOOTLOADER_STUCK 之後，與 ATTACHED 鎖定中直接 `session recover --force` 走同一個
+/// Force 出口（不送 READY 救援鍵、不同步回 REPROBE、進入 clear）。基準取自同一份測試台的 ATTACHED 鎖定狀態，不寫死 Force
+/// 出口的細節。改壞 recover 的 ReadyKeys 分支（`--force` 改走重探出口，或不先收斂、照送救援鍵）即紅。
+#[test]
+fn i325_r7_force_recover_while_lease_open_matches_attached_force() {
+    let baseline = force_recover_observation(&mut attached_locked());
+    assert!(
+        !baseline.0 && !baseline.1,
+        "前置：ATTACHED 的 Force 出口不送救援鍵：{baseline:?}"
+    );
+    let cells = boot_cells()
+        .into_iter()
+        .filter(|(_, boot)| !matches!(boot, Boot::Recovering));
+    each_cell(cells, |name, boot| {
+        let mut h = boot_state(boot);
+        let r = open(&mut h, "agent", 30.0, true);
+        let id = s(&r, "interactive_id").expect("interactive_id");
+        feed_rx(&mut h, BANNER);
+        feed_rx(&mut h, COUNTDOWN);
+        feed_rx(&mut h, UBOOT_PROMPT);
+        let got = force_recover_observation(&mut h);
+        assert_eq!(got, baseline, "{name}：與 ATTACHED 的 recover --force 相同");
+        let st = h.rpc(status_req(&id, 64)).unwrap();
+        assert_eq!(
+            s(&st, "error_code").as_deref(),
+            Some("INTERACTIVE_NOT_FOUND"),
+            "{name}：受理的 recover 使 lease 失效（DF-20）：{st:?}"
+        );
+    });
+}
