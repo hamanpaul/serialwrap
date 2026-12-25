@@ -120,4 +120,23 @@ fn q6_health_status_scans_proc_once_regardless_of_session_count() {
         counts.iter().all(|&(_, held, inst, multi)| held <= 1 && inst <= 1 && multi == 0),
         "health.status 的掃描次數（session 數, console 持有者≤1, serialwrapd 列舉≤1, 重新列舉 multi_open=0）：{counts:?}"
     );
+    // 編排者 12-26 裁決（Q6 health）：每次請求的持有者掃描最多一次、serialwrapd 列舉最多一次，兩者都不隨 session 數
+    // 增加——1、4、8 個 session 的各項次數必須完全相同。
+    let first = (counts[0].1, counts[0].2, counts[0].3);
+    assert!(
+        counts.iter().all(|&(_, held, inst, multi)| (held, inst, multi) == first),
+        "health.status 的掃描次數隨 session 數改變（session 數, 持有者掃描, serialwrapd 列舉, multi_open）：{counts:?}"
+    );
+}
+
+/// Q6（審查 V053-ecf0850-4）：沒有任何 session（開機中、全部移除）時 `session.list` 不掃描 `/proc`——同 0.5.2，
+/// 沒有 actor 的 session 不取快照。
+#[test]
+fn q6_session_list_without_sessions_does_not_scan() {
+    let r = rig(0);
+    let before = held_calls(&r);
+    let out = r.call("session.list", "{}");
+    assert_eq!(out.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&out));
+    assert!(sessions(&out).is_empty(), "{}", j(&out));
+    assert_eq!(held_calls(&r) - before, 0, "沒有 session 時 session.list 不得掃描 /proc");
 }

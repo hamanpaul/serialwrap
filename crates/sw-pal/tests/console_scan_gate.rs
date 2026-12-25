@@ -367,6 +367,43 @@ fn q4_init_failure_falls_back_then_recovers() {
     assert_eq!((s.fallbacks, s.recoveries), (1, 1));
 }
 
+/// Q4（恢復的穩定窗口，ecf08500；審查 V053-ecf0850-4）：恢復時監看在掃描「結束後」才重新加上，穩定窗口要從那一刻
+/// 起算。退回期間沒有監看，掃描末段發生的開啟不會有事件；若從掃描開始起算，恢復後 100 ms 內那次（fd 還沒出現在
+/// `/proc`）的掃描就會被當成穩定，之後一直回「沒有人持有」。
+#[test]
+fn q4_recovery_settle_window_starts_after_rewatch() {
+    let h = Harness::new();
+    h.fail_open.store(true, Ordering::SeqCst);
+    let _g = h.gate.watch(VTTY);
+    h.advance(HUB_TICK);
+    h.query();
+    assert!(matches!(h.gate.fallback_reason(), Some(FallbackReason::InitFailed(_))));
+    h.fail_open.store(false, Ordering::SeqCst);
+    h.advance(RETRY_NS);
+    // 掃描費時 `dur`（掃描閉包推進假時鐘），回傳「沒有人持有」。
+    let scan_taking = |dur: u64| {
+        let now = Arc::clone(&h.now);
+        move || {
+            now.fetch_add(dur, Ordering::SeqCst);
+            Some(HashSet::new())
+        }
+    };
+    // 恢復前最後一次掃描費時 150 ms；minicom 在掃描末段開啟（沒有監看、沒有事件），fd 還沒出現。
+    assert!(!h.gate.held_with(&scan_taking(150 * MS)).unwrap().contains(VTTY));
+    assert!(h.gate.fallback_reason().is_none(), "掃描後重新監看即恢復");
+    // 重新監看後 10 ms 的查詢：仍看不到 fd；距重新監看未滿延遲，不得算穩定。
+    h.advance(10 * MS);
+    assert!(!h.gate.held_with(&scan_taking(0)).unwrap().contains(VTTY));
+    // fd 出現；開啟發生在重新監看之前，之後不會再有事件。
+    h.set_silently(VTTY, true);
+    h.advance(HUB_TICK);
+    assert!(
+        h.query().contains(VTTY),
+        "恢復後的穩定窗口須從重新監看起算；stats={:?}",
+        h.gate.stats()
+    );
+}
+
 /// Q4：佇列溢位 → 退回並一定補掃；恢復後先補掃到穩定，之後才回快取。
 #[test]
 fn q4_overflow_falls_back_and_always_rescans() {
