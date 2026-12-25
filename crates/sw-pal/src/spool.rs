@@ -43,6 +43,11 @@ pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 const READ_COALESCE_MAX: u64 = 1 << 20;
 /// 寫入執行緒處理一份 capture 的一個工作最多寫這麼多 bytes，還有剩就排回佇列尾端。
 const FLUSH_BATCH_BYTES: u64 = 1 << 20;
+/// 佇列清空時，若這段期間搬到檔案的內容至少這麼多，就把 malloc 留著的空頁還給系統
+/// （[`crate::spool_fs::release_free_heap`]）。內容搬出後釋放的記憶體，glibc 通常留在 arena 內、匿名記憶體不降。
+pub const HEAP_TRIM_AFTER_BYTES: u64 = 1 << 20;
+/// 兩次整理 heap 至少間隔（全速 RX 時不會每清空一次佇列就整理）。
+pub const HEAP_TRIM_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 佇列中等待寫出的命令輸出上限：sw-core 命令紀錄保留筆數（`CMD_HISTORY_MAX`＝512）的兩倍，超過時先清掉已被
 /// 淘汰的紀錄（sw-core 以編譯期斷言核對兩者）。
@@ -152,6 +157,7 @@ pub struct Spool {
     /// 只供測試：下一次建立寫入執行緒失敗。
     fail_next_spawn: AtomicBool,
     spawned: AtomicU64,
+    heap_trims: AtomicU64,
 }
 
 impl std::fmt::Debug for Spool {
@@ -219,6 +225,7 @@ impl Spool {
             output_warned: AtomicBool::new(false),
             fail_next_spawn: AtomicBool::new(false),
             spawned: AtomicU64::new(0),
+            heap_trims: AtomicU64::new(0),
         });
         spool.sweep("啟動");
         Some(spool)
@@ -347,6 +354,9 @@ impl Spool {
     fn writer_main(self: Arc<Self>) {
         // 寫入中的 capture 段（只在本執行緒使用；刪檔前先關閉）。
         let mut handles = Handles::new();
+        // 上次整理 heap 之後搬到檔案的 bytes 與上次整理的時間（只在本執行緒使用）。
+        let mut moved = 0u64;
+        let mut last_trim: Option<Instant> = None;
         loop {
             let job = {
                 let mut q = lock(&self.q);
@@ -374,13 +384,39 @@ impl Spool {
                         q = lock(&self.q);
                         continue;
                     }
+                    // 佇列清空：搬出的內容夠多時把 malloc 留著的空頁還給系統，至多每 HEAP_TRIM_MIN_INTERVAL 一次；
+                    // 還沒到間隔就等到間隔滿了再整理（之後沒有新工作時也會整理）。
+                    let mut wait = self.opts.writer_idle;
+                    if moved >= HEAP_TRIM_AFTER_BYTES {
+                        match last_trim.map(|t| t.elapsed()) {
+                            Some(since) if since < HEAP_TRIM_MIN_INTERVAL => wait = HEAP_TRIM_MIN_INTERVAL - since,
+                            _ => {
+                                drop(q);
+                                crate::spool_fs::release_free_heap();
+                                self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                                last_trim = Some(Instant::now());
+                                moved = 0;
+                                q = lock(&self.q);
+                                continue;
+                            }
+                        }
+                    }
                     self.cv.notify_all();
-                    let (guard, timeout) = self
-                        .cv
-                        .wait_timeout(q, self.opts.writer_idle)
-                        .unwrap_or_else(|e| e.into_inner());
+                    let (guard, timeout) = self.cv.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner());
                     q = guard;
-                    if timeout.timed_out() && q.jobs.is_empty() && !self.is_closed() {
+                    if timeout.timed_out() && q.jobs.is_empty() && !self.is_closed() && moved < HEAP_TRIM_AFTER_BYTES {
+                        // 閒置收工前：灌入結束後其他執行緒才釋放的暫存（RX 佇列等）也一併還給系統。整理期間若又有
+                        // 新工作就繼續處理（`running` 仍為 true，新工作不會另建執行緒）。
+                        if moved > 0 {
+                            drop(q);
+                            crate::spool_fs::release_free_heap();
+                            self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                            moved = 0;
+                            q = lock(&self.q);
+                            if !q.jobs.is_empty() || self.is_closed() {
+                                continue;
+                            }
+                        }
                         q.running = false;
                         self.cv.notify_all();
                         return;
@@ -390,12 +426,12 @@ impl Spool {
             match job {
                 Job::Flush(w) => {
                     if let Some(cap) = w.upgrade() {
-                        self.flush_capture(&cap, &mut handles);
+                        moved += self.flush_capture(&cap, &mut handles);
                     }
                 }
                 Job::Output(w) => {
                     if let Some(blob) = w.upgrade() {
-                        self.write_output(&blob);
+                        moved += self.write_output(&blob);
                     }
                 }
                 Job::Delete(name) => self.delete(&name, &mut handles, true),
@@ -418,11 +454,12 @@ impl Spool {
     /// 把一份 capture 尚未寫出的段逐段寫到落地檔。鎖內只複製一段的參考、不做 I/O：寫入時被環形上限丟掉的段
     /// 不再被本執行緒留住，慢磁碟時記憶體仍受原上限約束（至多多一段正在寫的）。每個工作最多寫
     /// [`FLUSH_BATCH_BYTES`]，還有剩就排到佇列尾端，其他 capture 與命令輸出不被一份持續輸出的 capture 餓死。
-    fn flush_capture(self: &Arc<Self>, cap: &Arc<CaptureInner>, handles: &mut Handles) {
+    /// 回傳這次搬到檔案的 bytes。
+    fn flush_capture(self: &Arc<Self>, cap: &Arc<CaptureInner>, handles: &mut Handles) -> u64 {
         let mut st = lock(&cap.st);
         if st.fallback {
             st.queued = false;
-            return;
+            return 0;
         }
         let mut seg = st.segment.take();
         let mut batch = 0u64;
@@ -451,7 +488,7 @@ impl Spool {
                     // 全部寫完：在同一個鎖內清掉 queued，之後加入的段會重新排工作。
                     st.queued = false;
                     st.segment = seg;
-                    return;
+                    return batch;
                 }
             };
             if batch >= FLUSH_BATCH_BYTES || self.is_closed() {
@@ -459,7 +496,7 @@ impl Spool {
                 st.segment = seg;
                 drop(st);
                 self.enqueue(Job::Flush(Arc::downgrade(cap)));
-                return;
+                return batch;
             }
             drop(st);
             match self.write_slot(&mut seg, &text, chars, handles) {
@@ -487,6 +524,7 @@ impl Spool {
                 "）；之後的內容留在記憶體（上限不變）",
             ]);
         }
+        batch
     }
 
     /// 把一段接到 `seg` 的檔案（段已滿或沒有 handle 時換新檔）；回傳換進索引的 [`Slot::Disk`]。寫入失敗時 handle
@@ -534,13 +572,14 @@ impl Spool {
         Ok(disk)
     }
 
-    fn write_output(self: &Arc<Self>, blob: &Arc<OutputBlob>) {
+    /// 回傳搬到檔案的 bytes（沒寫出為 0）。
+    fn write_output(self: &Arc<Self>, blob: &Arc<OutputBlob>) -> u64 {
         let text = match &*lock(&blob.st) {
             BlobState::Mem(text) => text.clone(),
-            BlobState::Disk { .. } => return,
+            BlobState::Disk { .. } => return 0,
         };
         if self.is_closed() {
-            return;
+            return 0;
         }
         let name = self.new_name('o');
         let result = self.dir.create(&name).and_then(|mut w| {
@@ -559,6 +598,7 @@ impl Spool {
                     *st = BlobState::Disk { file };
                 }
                 self.output_warned.store(false, Ordering::SeqCst);
+                text.len() as u64
             }
             Err(e) => {
                 // 建了檔但沒寫完：本執行緒直接刪掉（還沒有任何索引參考它）。
@@ -566,6 +606,7 @@ impl Spool {
                 if !self.output_warned.swap(true, Ordering::SeqCst) {
                     self.say(&["serialwrapd: 命令輸出寫不進落地檔（", &e.py_message, "）；留在記憶體（上限不變）"]);
                 }
+                0
             }
         }
     }
@@ -611,6 +652,11 @@ impl Spool {
     /// 只供測試：下一次建立寫入執行緒時模擬失敗。
     pub fn fail_next_spawn_for_test(&self) {
         self.fail_next_spawn.store(true, Ordering::SeqCst);
+    }
+
+    /// 只供測試：整理 heap 的次數。
+    pub fn heap_trims(&self) -> u64 {
+        self.heap_trims.load(Ordering::SeqCst)
     }
 
     /// 只供測試：佇列中的工作數。

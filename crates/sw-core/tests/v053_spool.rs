@@ -4,7 +4,7 @@
 //!
 //! | 規則 | 測試 |
 //! |---|---|
-//! | P1 位置與權限、記憶體只留索引 | `p1_*` |
+//! | P1 位置與權限、記憶體只留索引（搬出的內容還給系統） | `p1_*` |
 //! | P3 寫不進磁碟退回記憶體、讀取失敗回明確錯誤 | `p3_*`（另見 parity 檔的 `p3_*` golden 比對） |
 //! | P4 慢磁碟不拖住 RX、其他 session 不受影響 | `p4_*` |
 //! | P5 只刪自己的檔：淘汰、停止、強制終止後重啟、別人的檔、共用 state 目錄 | `p5_*` |
@@ -26,7 +26,10 @@ use sw_core::capture::{
     BG_CAPTURE_MAX_BYTES, BackgroundCapture, BackgroundIndex, spool_read_failure_message, spool_read_failure_reply,
 };
 use sw_core::session_core::SessionRequest;
-use sw_core::spool::{OUTPUT_SPOOL_MIN_BYTES, SPOOL_DIR_NAME, Spool, SpoolOptions, is_spool_file_name, spool_dir_for};
+use sw_core::spool::{
+    HEAP_TRIM_AFTER_BYTES, HEAP_TRIM_MIN_INTERVAL, OUTPUT_SPOOL_MIN_BYTES, SPOOL_DIR_NAME, Spool, SpoolOptions,
+    is_spool_file_name, spool_dir_for,
+};
 use sw_pal::spool_fs::fault::{FaultPlan, FaultSpoolFs, mode_bits};
 use sw_proto::constants::CMD_HISTORY_MAX;
 use sw_proto::pyjson::{self, PyDict, PyValue};
@@ -241,6 +244,48 @@ fn p1_capture_lands_in_state_spool_dir_with_private_perms_and_memory_keeps_only_
     let chunks = all_chunks(&cap);
     assert_eq!(chunks.len(), 400);
     assert!(chunks.iter().all(|c| c == &chunk));
+}
+
+/// 內容搬到檔案後釋放的記憶體要還給系統（glibc 通常把它留在 arena 內，匿名記憶體不會下降）：寫入執行緒在佇列
+/// 清空、且這段期間搬出至少 [`HEAP_TRIM_AFTER_BYTES`] 時整理一次 heap；搬得少時不做，整理之間至少隔
+/// [`HEAP_TRIM_MIN_INTERVAL`]（全速 RX 時不會每清空一次就整理）。
+#[test]
+fn p1_freed_content_memory_is_returned_after_drain() {
+    let env = Env::new("p1trim");
+    let wait_trims = |want: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while env.spool.heap_trims() < want {
+            assert!(Instant::now() < deadline, "等不到第 {want} 次整理：{}", env.spool.heap_trims());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let chunk = "y".repeat(4000);
+    let per_mib = (HEAP_TRIM_AFTER_BYTES as usize).div_ceil(chunk.len());
+    let mut cap = env.capture("bg-trim");
+    for _ in 0..per_mib / 2 {
+        cap.add_chunk(&chunk, BG_CAPTURE_MAX_BYTES);
+    }
+    env.idle();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(env.spool.heap_trims(), 0, "搬出不到門檻不整理");
+    for _ in 0..per_mib {
+        cap.add_chunk(&chunk, BG_CAPTURE_MAX_BYTES);
+    }
+    wait_trims(1);
+    let first = Instant::now();
+    // 命令輸出同樣計入；第二次整理至少隔 HEAP_TRIM_MIN_INTERVAL。
+    let r = env.registry();
+    let out = "z".repeat(4096);
+    for i in 0..(HEAP_TRIM_AFTER_BYTES as usize).div_ceil(out.len()) + 1 {
+        complete_with(&r, &format!("c{i:04}"), PyValue::from(out.as_str()));
+    }
+    wait_trims(2);
+    assert!(
+        first.elapsed() >= HEAP_TRIM_MIN_INTERVAL - Duration::from_millis(20),
+        "兩次整理間隔 {:?}",
+        first.elapsed()
+    );
+    assert_eq!(cap.chunks.residency().mem, 0, "內容已在檔案");
 }
 
 /// `spool` 的位置不是目錄（例如被換成一般檔案）：拒用並記一次 WARNING，全部留記憶體、行為同修正前。
@@ -1060,6 +1105,8 @@ fn p8_idle_writer_exits_and_closes_handles() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(env.plan.open_writer_count(), 0, "收回時關閉 handle");
+    // 收工前把這段期間釋放的記憶體還給系統一次（有搬出內容時；見 p1_freed_content_memory_is_returned_after_drain）。
+    assert_eq!(env.spool.heap_trims(), 1, "閒置收工時整理一次 heap");
     cap.add_chunk("second", BG_CAPTURE_MAX_BYTES);
     env.idle();
     assert_eq!(env.spool.writer_spawn_count(), 2);

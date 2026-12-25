@@ -100,6 +100,17 @@ impl SpoolFs for Unsupported {
     }
 }
 
+/// 把 malloc 已釋放、整頁空著的記憶體還給系統（glibc 的 `malloc_trim(0)`，涵蓋所有 arena；其他平台不做事）。
+/// 落地檔寫入執行緒在佇列清空、且這段期間搬到檔案的內容夠多時呼叫：內容搬到檔案後釋放的記憶體，glibc 通常
+/// 留在 arena 內，匿名記憶體不會下降。
+pub fn release_free_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim 沒有前置條件；只把空著的頁還給系統，不影響仍在使用的配置。
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// 檔名只能是單一名稱：不得為空、`.`、`..`，不得含路徑分隔符或 NUL。
 pub(crate) fn check_name(name: &str) -> PalResult<()> {
     if name.is_empty()
