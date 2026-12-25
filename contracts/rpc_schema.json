@@ -2311,6 +2311,7 @@
           "already_released",
           "session",
           "closed_consoles",
+          "retained_consoles",
           "aborted_cmd",
           "source",
           "source_normalized_from"
@@ -2329,6 +2330,11 @@
           },
           "closed_consoles": {
             "type": "integer"
+          },
+          "retained_consoles": {
+            "type": "integer",
+            "minimum": 1,
+            "x-conditional": "Rust 0.5.3 起（issue 329）：release 保留外部仍開著的 PTY console 時才回傳保留數；closed_consoles 只算真的關掉的"
           },
           "aborted_cmd": {
             "type": "boolean"

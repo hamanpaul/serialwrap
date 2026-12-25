@@ -1584,6 +1584,20 @@ impl EffectExecutor for RigExec {
                     hub.close_all();
                 }
             }
+            Effect::ConsoleCloseAllExcept { keep } => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.close_all_except(&keep);
+                }
+            }
+            Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
+                Some(hub) => hub.input_barrier(token),
+                None => {
+                    let _ = self.data.try_send(DataEvent::ConsoleInputBarrier {
+                        token,
+                        dropped: Vec::new(),
+                    });
+                }
+            },
             Effect::ConsoleAdopt {
                 token,
                 client_id,
@@ -4121,6 +4135,9 @@ pub struct P6HarnessState {
     warns: Vec<String>,
     kinds: Vec<&'static str>,
     lease_ops: Vec<LeaseIndexOp>,
+    /// issue 329：core 要求的輸入屏障 token（`Effect::ConsoleInputBarrier`；CoreHarness 沒有 hub，由測試以
+    /// `deliver_input_barrier` 投遞）。
+    input_barriers: Vec<u64>,
     next_token: u64,
     next_lifetime: u64,
     peers: std::collections::BTreeSet<String>,
@@ -4138,6 +4155,7 @@ impl P6HarnessState {
             warns: Vec::new(),
             kinds: Vec::new(),
             lease_ops: Vec::new(),
+            input_barriers: Vec::new(),
             next_token: 0,
             next_lifetime: 1000,
             peers: std::collections::BTreeSet::new(),
@@ -4164,6 +4182,8 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::ConsoleOut { .. } => "ConsoleOut",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
+        Effect::ConsoleCloseAllExcept { .. } => "ConsoleCloseAllExcept",
+        Effect::ConsoleInputBarrier { .. } => "ConsoleInputBarrier",
         Effect::ConsoleAdopt { .. } => "ConsoleAdopt",
         Effect::ConsoleDiscard { .. } => "ConsoleDiscard",
         Effect::HumanTx { .. } => "HumanTx",
@@ -4219,6 +4239,7 @@ impl CoreHarness {
         match effect {
             Effect::Warn(w) => self.p6.warns.push(w.clone()),
             Effect::LeaseIndex(op) => self.p6.lease_ops.push(op.clone()),
+            Effect::ConsoleInputBarrier { token } => self.p6.input_barriers.push(*token),
             Effect::StartOp { spec, .. } => {
                 if let Some(tx) = start_op_tx(spec) {
                     self.p6.tx_order.push(tx);
@@ -4362,6 +4383,15 @@ impl CoreHarness {
             client_id: cid.into(),
             client_lifetime: lifetime,
         })
+    }
+    /// issue 329：core 要求過的輸入屏障 token（依序）。
+    pub fn input_barrier_tokens(&self) -> Vec<u64> {
+        self.p6.input_barriers.clone()
+    }
+    /// issue 329：投遞最後一個要求的輸入屏障（hub 在屏障前讀到的輸入為 `dropped`）。
+    pub fn deliver_input_barrier(&mut self, dropped: Vec<sw_core::mailbox::BarrierDrop>) -> Vec<Effect> {
+        let token = *self.p6.input_barriers.last().expect("core 尚未要求輸入屏障");
+        self.data(DataEvent::ConsoleInputBarrier { token, dropped })
     }
     /// `ControlEvent::ConsoleScan{source: Hub}`。
     pub fn scan(&mut self, held: Option<&[&str]>) -> Vec<Effect> {

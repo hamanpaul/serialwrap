@@ -460,6 +460,16 @@ pub enum Effect {
     },
     /// P6 增補 #10：release 時關閉全部 console。
     ConsoleCloseAll,
+    /// issue 329（BC-39 L1）：release 時關閉 `keep` 以外的全部 console；`keep` 為外部仍開著（或掃描失敗而不知道）的
+    /// PTY console，fd、路徑與 client id 不變。close 世代照 `ConsoleCloseAll` 遞增。沒有任何保留時仍送 `ConsoleCloseAll`。
+    ConsoleCloseAllExcept {
+        keep: Vec<String>,
+    },
+    /// issue 329（BC-39 L3）：收回 release 保留的 console 時，請 hub 讀完各 console 當下可讀的輸入後在 data lane 送
+    /// `DataEvent::ConsoleInputBarrier{token}`（hub critical 旁路，永不阻塞）；沒有 hub 時 executor 直接送該事件。
+    ConsoleInputBarrier {
+        token: u64,
+    },
     /// P6 增補 #10（07 Task 10）：executor 把 `pending_pty[token]` 交給 hub（`HubCmd::AdoptPty`）。
     ConsoleAdopt {
         token: u64,
@@ -877,6 +887,12 @@ pub struct SessionCore {
     /// Tick 遇到 reader 在途或尚未 dispatch 的 RX 後，等 reader／data lane 事件重新判斷收尾。
     capture_finalize_pending: bool,
     pending_release: Option<PendingRelease>,
+    /// issue 329（BC-39 L1）：release 受理時算好的保留 console，交給同一事件的 Phase 1（`human_phase1`）取用。
+    release_keep: Option<Vec<String>>,
+    /// issue 329（BC-39 L3）：release 保留 console 後的輸入閘門（RELEASED 期間與收回後到 hub 屏障之前一律丟棄並記錄）。
+    released_input_gate: ReleasedInputGate,
+    /// issue 329（BC-39 L3）：上一個送出的輸入屏障 token（單調遞增）。
+    last_input_barrier: u64,
     pending_auto_login: bool,
     shutdown_requested: bool,
     shutdown_complete: bool,
@@ -1037,10 +1053,23 @@ struct PendingReleaseClaim {
     release_deadline: std::time::Instant,
 }
 
+/// issue 329（BC-39 L3）：release 保留 console 時的輸入閘門。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleasedInputGate {
+    /// 沒有保留的 console（或已收回且屏障已到）：輸入照一般規則處理。
+    Off,
+    /// release Phase 1 保留了 console、尚未收回：輸入一律丟棄並記錄。
+    Released,
+    /// 已收回（新 bridge 已接上），等 hub 讀完收回前的輸入並送回同一 token 的屏障；之前到的輸入一律丟棄並記錄。
+    AwaitBarrier(u64),
+}
+
 struct PendingRelease {
     source: String,
     reason: PyValue,
     closed_consoles: i128,
+    /// issue 329（BC-39 L7）：保留的 console 數；0 時回覆不出現 `retained_consoles`。
+    retained_consoles: i128,
     aborted_cmd: bool,
 }
 
@@ -1407,6 +1436,9 @@ impl SessionCore {
             last_rx_dispatched: (0, 0),
             capture_finalize_pending: false,
             pending_release: None,
+            release_keep: None,
+            released_input_gate: ReleasedInputGate::Off,
+            last_input_barrier: 0,
             pending_auto_login: false,
             shutdown_requested: false,
             shutdown_complete: false,
@@ -2050,6 +2082,9 @@ impl SessionCore {
                 effects
                     .0
                     .extend(self.console_disconnected(&client_id, client_lifetime));
+            }
+            MailboxItem::Data(DataEvent::ConsoleInputBarrier { token, dropped }) => {
+                effects.0.extend(self.console_input_barrier(token, dropped));
             }
             #[cfg(feature = "test-fakes")]
             MailboxItem::Data(DataEvent::TestBarrier { .. }) => {}
@@ -2764,7 +2799,7 @@ impl SessionCore {
             return effects;
         }
         // P6 增補 #11（07 Task 6 Step 3 第 7 點）：回放撤銷、BC-02 失效、ownership 重設與 retained human。
-        self.human_phase1(&kind, &mut effects.0);
+        self.human_phase1(&kind, now, &mut effects.0);
         let Some(epoch) = self.generations.conn_epoch else {
             // S2-PAR-wp510r R4：W6 worker 仍在開埠／PROBE（等 offer、handle 尚未交出）時的 clear 不取消該作業，照無 bridge
             // 的 clear 收尾（裝置在線 → ATTACHING＋`last_error=None`，再解析由在途作業續行）：Python `clear_session` 無 bridge
@@ -4036,17 +4071,22 @@ impl SessionCore {
                 "session" => self.public(now, &self.public_ctx())
             };
         }
-        let (closed_consoles, aborted_cmd) = self
+        let (closed_consoles, retained_consoles, aborted_cmd) = self
             .pending_release
             .as_ref()
-            .map(|release| (release.closed_consoles, release.aborted_cmd))
-            .unwrap_or((0, false));
-        pydict! {
+            .map(|release| (release.closed_consoles, release.retained_consoles, release.aborted_cmd))
+            .unwrap_or((0, 0, false));
+        let mut reply = pydict! {
             "ok" => true,
             "session" => self.public(now, &self.public_ctx()),
-            "closed_consoles" => py_int(closed_consoles),
-            "aborted_cmd" => aborted_cmd
+            "closed_consoles" => py_int(closed_consoles)
+        };
+        // issue 329（BC-39 L7）：有保留才出現，鍵序在 closed_consoles 之後；沒有保留時回應與修正前逐位元組相同。
+        if retained_consoles > 0 {
+            reply.insert("retained_consoles", py_int(retained_consoles));
         }
+        reply.insert("aborted_cmd", PyValue::Bool(aborted_cmd));
+        reply
     }
 
     fn handle_request(&mut self, req: SessionRequest, reply: Reply, now: Mono) -> Vec<Effect> {
@@ -4337,15 +4377,22 @@ impl SessionCore {
                 if self.stop.is_some() || self.pending_open_stop.is_some() {
                     return self.begin_stop(StopKind::Release, Some(reply), now).0;
                 }
+                // issue 329（BC-39 L1）：保留判定只做一次，回覆的計數與 Phase 1 的關閉共用同一份結果。
+                let keep = self.release_retain_set(now);
+                let retained = keep.len();
                 self.pending_release = Some(PendingRelease {
                     source,
                     reason,
-                    // 增補 #11：取進入 Phase 1 時的 console 數（human.consoles 含 internal 哨兵）。
-                    closed_consoles: (self.console_count + self.human.consoles.len()) as i128,
+                    // 增補 #11：取進入 Phase 1 時的 console 數（human.consoles 含 internal 哨兵）；issue 329：只算真的關掉的。
+                    closed_consoles: (self.console_count + self.human.consoles.len() - retained) as i128,
+                    retained_consoles: retained as i128,
                     aborted_cmd: self.foreground_busy(),
                 });
                 self.console_count = 0;
-                self.begin_stop(StopKind::Release, Some(reply), now).0
+                self.release_keep = Some(keep);
+                let effects = self.begin_stop(StopKind::Release, Some(reply), now).0;
+                self.release_keep = None;
+                effects
             }
         }
     }
@@ -7398,10 +7445,14 @@ impl SessionCore {
             worker,
             real_path,
         }];
+        // issue 329（BC-39 L4、L6）：release 保留的 console 依最新判定沿用或關閉，並請 hub 送輸入屏障。
+        let release_reclaim = self.released_input_gate == ReleasedInputGate::Released;
+        effects.extend(self.reclaim_released_consoles(now));
         // uart_io.py `start()`：沒有保留 console 時以 internal 哨兵為 primary；與 bridge adopt 同一事件登記，
-        // 之後任何 ATTACHED／READY 發布與 console_attach 都看得到它（Python 同一把鎖內完成）。
+        // 之後任何 ATTACHED／READY 發布與 console_attach 都看得到它（Python 同一把鎖內完成）。release 收回時保留者
+        // 沒有哨兵也照常登記（審查 V053-fbf0baa-1），READY 的 session 恆有 internal 哨兵。
         if let Some(pty) = sentinel {
-            effects.extend(self.register_sentinel(pty, now));
+            effects.extend(self.register_sentinel(pty, release_reclaim, now));
         }
         if quiet_active {
             // 跨 detach 保留的 quiet：為新 epoch 排到期計時器，到期解除 fence（Python 時間式 gate；審查 92e0223_76de0cf bea2d8e-1）。
@@ -9374,6 +9425,8 @@ impl SessionCore {
         self.reset_reprobe_for_lifecycle();
         self.drain_stalled = false;
         self.set_state(SessionState::Released, now);
+        // issue 329（BC-39 L3）：保留的 console 顯示一行說明（已 RELEASED 的冪等 release 不經此處、不重送）。
+        self.notify_released_consoles();
     }
 
     // -----------------------------------------------------------------------

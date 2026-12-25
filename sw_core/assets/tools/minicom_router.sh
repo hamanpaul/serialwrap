@@ -37,6 +37,12 @@ if [[ -v MINICOM_CAPTURE_WRAPPER ]]; then
 fi
 MINICOM_CAPTURE_WRAPPER="${MINICOM_CAPTURE_WRAPPER:-}"
 MINICOM_CAPTURE_MODE="${MINICOM_CAPTURE_MODE:-}"
+# issue 329：broker console 的 vtty 消失（daemon 重啟或 console 被關閉）時的重接設定。
+MINICOM_RECONNECT_TIMEOUT_S="${SERIALWRAP_MINICOM_RECONNECT_TIMEOUT_S:-60}"
+MINICOM_WATCH_INTERVAL_S="${SERIALWRAP_MINICOM_WATCH_INTERVAL_S:-1}"
+MINICOM_RECONNECT_MAX="${SERIALWRAP_MINICOM_RECONNECT_MAX:-20}"
+# 非空時 `_exec_minicom` 把啟動的子行程 PID 寫入此檔（只有 broker 路徑會設）。
+_MINICOM_PIDFILE=""
 
 _shell_join() {
   local -a quoted
@@ -226,7 +232,7 @@ _exec_minicom() {
     if command -v script >/dev/null 2>&1; then
       local cmdline
       cmdline="$(_shell_join "${cmd[@]}")"
-      script -qef -c "${cmdline}" "${logfile}"
+      _run_recorded script -qef -c "${cmdline}" "${logfile}"
       return $?
     fi
     echo "minicom_router: warning: MINICOM_CAPTURE_MODE=script requested but 'script' command not found; auto transcript disabled" >&2
@@ -234,7 +240,69 @@ _exec_minicom() {
   if [[ -n "${logfile}" && "${capture_mode}" == "minicom" ]]; then
     cmd+=("-C" "${logfile}")
   fi
-  "${cmd[@]}"
+  _run_recorded "${cmd[@]}"
+}
+
+# issue 329：在前景執行指令；`_MINICOM_PIDFILE` 非空時先把子行程 PID 寫入該檔再 exec（PID 即 minicom／script 本身，
+# 父行程為本 router）。前景執行讓 minicom 照舊取得終端機輸入與訊號。
+_run_recorded() {
+  if [[ -n "${_MINICOM_PIDFILE}" ]]; then
+    "${BASH:-bash}" -c 'printf "%s\n" "$$" > "$0" && exec "$@"' "${_MINICOM_PIDFILE}" "$@"
+  else
+    "$@"
+  fi
+}
+
+# issue 329：PID 是否為指定父行程（本 router）的直接子行程；只結束自己啟動的 minicom，不碰別人的。
+_is_own_child() {
+  local pid="$1"
+  local parent="$2"
+  local stat=""
+  local rest=""
+  local ppid=""
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+  if [[ -r "/proc/${pid}/stat" ]]; then
+    stat="$(<"/proc/${pid}/stat")" || return 1
+    rest="${stat##*) }"
+    read -r _ ppid _ <<<"${rest}"
+  else
+    ppid="$(ps -o ppid= -p "${pid}" 2>/dev/null | tr -d ' ')" || return 1
+  fi
+  [[ -n "${ppid}" && "${ppid}" == "${parent}" ]]
+}
+
+# issue 329：背景監看 broker console 的 vtty。啟動時存在、之後消失（PTY master 已關閉：daemon 重啟或 console 被關閉；
+# minicom 仍開著 slave 時該編號不會被重用）時寫入旗標檔，並以 SIGTERM 結束 PID 檔記錄、且確為本 router 子行程的
+# minicom。minicom 已結束或 router 已不在時即停止。
+_watch_minicom() {
+  local vtty="$1"
+  local pidfile="$2"
+  local flag="$3"
+  local parent="$4"
+  local pid=""
+  local vanished=0
+  set +e
+  [[ -e "${vtty}" ]] || return 0
+  while kill -0 "${parent}" 2>/dev/null; do
+    if [[ -z "${pid}" && -s "${pidfile}" ]]; then
+      pid="$(<"${pidfile}")"
+    fi
+    if [[ -n "${pid}" ]] && ! kill -0 "${pid}" 2>/dev/null; then
+      return 0
+    fi
+    if [[ "${vanished}" == "0" && ! -e "${vtty}" ]]; then
+      vanished=1
+      printf 'vanished\n' > "${flag}"
+    fi
+    if [[ "${vanished}" == "1" && -n "${pid}" ]]; then
+      if _is_own_child "${pid}" "${parent}"; then
+        kill -TERM "${pid}" 2>/dev/null
+      fi
+      return 0
+    fi
+    sleep "${MINICOM_WATCH_INTERVAL_S}"
+  done
+  return 0
 }
 
 _ensure_daemon() {
@@ -391,39 +459,162 @@ _attach_console_json() {
   SW session console-attach --selector "${sel}" --label "minicom:$$" 2>/dev/null || true
 }
 
+_BROKER_SEL=""
+_BROKER_CID=""
+_BROKER_VTTY=""
+_BROKER_TMP=""
+_BROKER_INTERRUPTED=0
+_BROKER_LAST_STATE=""
+
+# 向 daemon 要一個 console；成功時設 `_BROKER_CID`／`_BROKER_VTTY`。
+_broker_attach() {
+  local sel="$1"
+  local attach_json
+  local cid
+  local vt
+  attach_json="$(_attach_console_json "${sel}")"
+  if [[ "$(printf '%s' "${attach_json}" | jq -r '.ok // false')" != "true" ]]; then
+    return 1
+  fi
+  cid="$(printf '%s' "${attach_json}" | jq -r '.client_id // ""')"
+  vt="$(printf '%s' "${attach_json}" | jq -r '.vtty // ""')"
+  if [[ -z "${cid}" || -z "${vt}" ]]; then
+    return 1
+  fi
+  _BROKER_CID="${cid}"
+  _BROKER_VTTY="${vt}"
+}
+
+_broker_detach() {
+  if [[ -n "${_BROKER_SEL}" && -n "${_BROKER_CID}" ]]; then
+    SW session console-detach --selector "${_BROKER_SEL}" --client-id "${_BROKER_CID}" >/dev/null 2>&1 || true
+  fi
+  _BROKER_CID=""
+}
+
+_broker_cleanup() {
+  _broker_detach
+  if [[ -n "${_BROKER_TMP}" && -d "${_BROKER_TMP}" ]]; then
+    rm -rf -- "${_BROKER_TMP}"
+  fi
+  _BROKER_TMP=""
+}
+
+# issue 329：vtty 消失後，在 `MINICOM_RECONNECT_TIMEOUT_S` 內等 session 進入 READY／ATTACHED 並取得新的 console。
+_broker_reattach_wait() {
+  local sel="$1"
+  local deadline=$((SECONDS + MINICOM_RECONNECT_TIMEOUT_S))
+  local state_json=""
+  local row=""
+  local state=""
+  _BROKER_LAST_STATE="unavailable"
+  while ((SECONDS < deadline)); do
+    if [[ "${_BROKER_INTERRUPTED}" != "0" ]]; then
+      return 1
+    fi
+    state_json="$(_get_sessions_json)"
+    if _json_ok "${state_json}" 2>/dev/null; then
+      row="$(_find_row_by_selector "${state_json}" "${sel}")"
+      if [[ -n "${row}" ]]; then
+        state="$(printf '%s' "${row}" | jq -r '.state // ""')"
+        _BROKER_LAST_STATE="${state:-unknown}"
+        if [[ "${state}" == "READY" || "${state}" == "ATTACHED" ]] && _broker_attach "${sel}"; then
+          if [[ -e "${_BROKER_VTTY}" ]]; then
+            return 0
+          fi
+          _broker_detach
+        fi
+      else
+        _BROKER_LAST_STATE="session missing"
+      fi
+    else
+      _BROKER_LAST_STATE="daemon unavailable"
+    fi
+    sleep "${MINICOM_WATCH_INTERVAL_S}"
+  done
+  return 1
+}
+
 _run_broker_minicom() {
   local row="$1"
   shift
   local sel
   local com_name
-  local attach_json
-  local client_id
   local vtty
+  local rc=0
+  local watcher=""
+  local pidfile=""
+  local flag=""
+  local reconnects=0
+  local existed=0
 
   sel="$(printf '%s' "${row}" | jq -r '.com // .session_id')"
   com_name="$(printf '%s' "${row}" | jq -r '.com // "COMX"')"
-  attach_json="$(_attach_console_json "${sel}")"
-  if [[ "$(printf '%s' "${attach_json}" | jq -r '.ok // false')" != "true" ]]; then
+  _BROKER_SEL="${sel}"
+  if ! _broker_attach "${sel}"; then
     return 1
   fi
-  client_id="$(printf '%s' "${attach_json}" | jq -r '.client_id // ""')"
-  vtty="$(printf '%s' "${attach_json}" | jq -r '.vtty // ""')"
-  if [[ -z "${client_id}" || -z "${vtty}" ]]; then
-    return 1
-  fi
+  _BROKER_INTERRUPTED=0
+  _BROKER_TMP="$(mktemp -d "${TMPDIR:-/tmp}/serialwrap-minicom.XXXXXX" 2>/dev/null)" || _BROKER_TMP=""
 
-  cleanup() {
-    SW session console-detach --selector "${sel}" --client-id "${client_id}" >/dev/null 2>&1 || true
-  }
-  trap cleanup EXIT INT TERM
-  local rc
-  if _exec_minicom "${vtty}" "${com_name}" "$@"; then
-    rc=0
-  else
-    rc=$?
-  fi
+  trap _broker_cleanup EXIT
+  trap '_BROKER_INTERRUPTED=130' INT
+  trap '_BROKER_INTERRUPTED=143' TERM
+  while :; do
+    vtty="${_BROKER_VTTY}"
+    watcher=""
+    # 只有啟動時存在、之後消失的 vtty 才算消失（不存在的路徑照舊交給 minicom 自行回報）。
+    existed=0
+    if [[ -e "${vtty}" ]]; then
+      existed=1
+    fi
+    if [[ -n "${_BROKER_TMP}" ]]; then
+      pidfile="${_BROKER_TMP}/minicom.pid"
+      flag="${_BROKER_TMP}/vanished"
+      rm -f -- "${pidfile}" "${flag}"
+      _watch_minicom "${vtty}" "${pidfile}" "${flag}" "$$" &
+      watcher=$!
+      _MINICOM_PIDFILE="${pidfile}"
+    fi
+    if _exec_minicom "${vtty}" "${com_name}" "$@"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    _MINICOM_PIDFILE=""
+    if [[ -n "${watcher}" ]]; then
+      kill "${watcher}" 2>/dev/null || true
+      wait "${watcher}" 2>/dev/null || true
+    fi
+    if [[ "${_BROKER_INTERRUPTED}" != "0" ]]; then
+      rc="${_BROKER_INTERRUPTED}"
+      break
+    fi
+    # 正常退出（vtty 仍在、監看未見消失）：照舊結束，不重接。沒有暫存目錄（無法監看）時同樣不重接。
+    if [[ -z "${_BROKER_TMP}" || "${existed}" == "0" ]] || [[ ! -s "${flag}" && -e "${vtty}" ]]; then
+      break
+    fi
+    reconnects=$((reconnects + 1))
+    echo "minicom_router: ${vtty} 已消失（daemon 重啟或 console 已被關閉），已結束本工具啟動的 minicom；等待 ${sel} 可用後接上新的 vtty（上限 ${MINICOM_RECONNECT_TIMEOUT_S} 秒）" >&2
+    _broker_detach
+    if ((reconnects > MINICOM_RECONNECT_MAX)); then
+      echo "minicom_router: ${sel} 的 vtty 已連續消失 ${reconnects} 次（上限 ${MINICOM_RECONNECT_MAX}）；結束，不再重接" >&2
+      rc=3
+      break
+    fi
+    if ! _broker_reattach_wait "${sel}"; then
+      if [[ "${_BROKER_INTERRUPTED}" != "0" ]]; then
+        rc="${_BROKER_INTERRUPTED}"
+        break
+      fi
+      echo "minicom_router: ${MINICOM_RECONNECT_TIMEOUT_S} 秒內 ${sel} 沒有可用的 console（最後狀態：${_BROKER_LAST_STATE}）；結束。daemon 恢復後請重新執行 serialwrap-minicom，或以 '${SERIALWRAP_BIN} session list' 查看新的 vtty" >&2
+      rc=3
+      break
+    fi
+    echo "minicom_router: 已接上 ${sel} 的新 vtty：${_BROKER_VTTY}" >&2
+  done
   trap - EXIT INT TERM
-  cleanup
+  _broker_cleanup
   return "${rc}"
 }
 

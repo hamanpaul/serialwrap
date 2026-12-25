@@ -1042,7 +1042,8 @@ fn dispatch(
             MailboxItem::Data(
                 DataEvent::UartRxChunk { .. }
                 | DataEvent::ConsoleInputBytes { .. }
-                | DataEvent::ConsoleDisconnected { .. },
+                | DataEvent::ConsoleDisconnected { .. }
+                | DataEvent::ConsoleInputBarrier { .. },
             )
             | MailboxItem::Control(
                 ControlEvent::EvictCapture { .. }

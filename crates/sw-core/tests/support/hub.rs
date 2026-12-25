@@ -382,6 +382,10 @@ fn clone_data(e: &DataEvent) -> DataEvent {
             client_id: client_id.clone(),
             client_lifetime: *client_lifetime,
         },
+        DataEvent::ConsoleInputBarrier { token, dropped } => DataEvent::ConsoleInputBarrier {
+            token: *token,
+            dropped: dropped.clone(),
+        },
         #[cfg(feature = "test-fakes")]
         DataEvent::TestBarrier { reply } => DataEvent::TestBarrier {
             reply: reply.clone(),

@@ -14892,7 +14892,9 @@ fn wp510r_r6_rpc_late_release_uses_snapshot_when_first_stall_reply_pending() {
     unplug.join().expect("拔除執行緒不應 panic");
     assert!(r.mgr.custody_for_test(WP510_PLACEHOLDER_BY_ID).is_none());
     let (duplicate_rx, duplicate_release) = wp510r_i15_spawn_release(&r);
-    wait_until("第二次 release 已排入 safety lane", || safety_observer.len() == 2);
+    // issue 329（BC-39 L1）：release 之前先經 safety lane 送一次 console 持有者快照（`ConsoleScan{Rpc}`），
+    // 故第二次 release 排入後是「期限通知＋快照＋release」三筆。
+    wait_until("第二次 release 已排入 safety lane", || safety_observer.len() == 3);
     assert!(first_rx.try_recv().is_err(), "actor 暫停期間首次 release 不被回覆");
     assert!(
         duplicate_rx.recv_timeout(Duration::from_millis(300)).is_err(),

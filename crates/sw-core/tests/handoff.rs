@@ -16,6 +16,7 @@ use support::file_transfer_session::{code, int_of, wait_real, XferRig};
 use support::flash_core::bb;
 use support::handoff::*;
 use support::{ActorRig, SHELL_PROFILE};
+use sw_core::mailbox::ControlEvent;
 use sw_core::session_core::FlashReject;
 use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::traits::Clock;
@@ -35,6 +36,18 @@ fn release_during_push_aborted_cmd_true() {
     let c2 = x.rig.attach_pty_console("c2");
     let consoles = int_of(&x.rig.get_state(), "console_count").expect("console_count");
     assert!(consoles >= 2, "兩個 human console 已掛上：{consoles}");
+    // issue 329（BC-39 L1）：release 只關閉外部沒人開著的 PTY console；本列驗關閉，先讓兩者過 attach grace 且快照看不到
+    // holder（RPC 快照不做 reap）。有人開著而保留的情境見 sw-core `i329_release_keeps_pty.rs`。
+    x.rig.advance(Duration::from_secs(3));
+    let now = x.rig.clock.mono_ns();
+    x.rig.send_control(ControlEvent::ConsoleScan {
+        scan: sw_core::human_console::ConsoleScanSnapshot {
+            held: Some(Default::default()),
+            taken_at: now,
+        },
+        source: sw_core::human_console::ScanSource::Rpc,
+    });
+    x.rig.settle("console 快照");
     let push = push_held_in_chunk_loop(&x);
     x.wait_peer_holding();
     let rel = release(&x.rig, "push");

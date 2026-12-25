@@ -1207,7 +1207,7 @@ impl SessionCore {
     // ---------------- console_detach／console_list ----------------
 
     /// `session.vtty_path = bridge.vtty_path`（primary 的 slave path；D-20 快取更新點）。
-    fn recompute_vtty_cache(&mut self) {
+    pub(super) fn recompute_vtty_cache(&mut self) {
         self.human.vtty_cache = self
             .human
             .primary_client_id

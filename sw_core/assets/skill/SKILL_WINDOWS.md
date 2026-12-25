@@ -265,6 +265,8 @@ serialwrap device release --selector COM0 --source agent:flash --reason "flash M
 serialwrap device attach --selector COM0
 ```
 
+- **console 處理**：Windows 的 TCP console（TeraTerm／PuTTY 連入）在 `device release` 時照舊全部關閉，`device attach` 後需重新連入。Rust 0.5.3 起（BC-39，issue 329）保留人開著的 console 只適用 POSIX PTY，Windows 不變。
+
 ### COM 獨占與設定（BC-04、SC-09）
 
 - **COM 獨占（BC-04）**：daemon 持有某 COM 時，其他程式（TeraTerm 直連 `COMx`、燒錄工具）**不可再直接開該 COM**——Windows 回 `ERROR_ACCESS_DENIED`，serialwrap 對應為 `DEVICE_STILL_HELD`（`pids: []`、`holder_unknown: true`，原因不明時不可視為可收回）。人類 console 走第 5～8 節的 serialwrap console 端口；外部工具獨佔先 `device release`，用完再 `device attach`。
