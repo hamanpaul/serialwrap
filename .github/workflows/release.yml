@@ -98,11 +98,21 @@ jobs:
               echo "::error::最新同版 RC 資產未通過 SHA256／Stage 2／版本／tag commit 驗證，拒絕退回舊 RC 或重建：$rc_tag"
               exit 1
             fi
+            release_commit="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}" 2>/dev/null || true)"
+            if [ -z "$release_commit" ] || ! python3 scripts/rust/release_promote_guard.py \
+              --repo . --rc-commit "$rc_commit" --release-commit "$release_commit"; then
+              echo "::error::最新同版 RC 與正式 tag 提交不相容，拒絕退回舊流程或重建：$rc_tag -> $TAG_NAME"
+              exit 1
+            fi
             echo "has_rc=true" >> "$GITHUB_OUTPUT"
             echo "rc_tag=$rc_tag" >> "$GITHUB_OUTPUT"
             echo "rc_commit=$rc_commit" >> "$GITHUB_OUTPUT"
             exit 0
           done < "$RUNNER_TEMP/rc-tags.txt"
+          if ! python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION; then
+            echo "::error::${TAG_NAME} 找不到可驗證的同版 RC，0.5.3 起禁止退回舊流程"
+            exit 1
+          fi
           echo "has_rc=false" >> "$GITHUB_OUTPUT"
           echo "rc_tag=" >> "$GITHUB_OUTPUT"
           echo "rc_commit=" >> "$GITHUB_OUTPUT"
@@ -395,6 +405,7 @@ jobs:
             echo "::error::release tag ${TAG_NAME} does not match v${file_version} (VERSION file)"
             exit 1
           fi
+          python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION
           echo "release tag ${TAG_NAME} matches VERSION ${file_version}"
 
       - name: Generate release notes from CHANGELOG (fails before any Release is created)

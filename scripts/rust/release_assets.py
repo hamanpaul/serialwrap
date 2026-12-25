@@ -24,8 +24,11 @@ from extract_com0com import REQUIRED_FILES as COM0COM_REQUIRED_FILES
 import release_symbols
 
 TAG_RE = re.compile(r"^v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.(?P<rc>[1-9][0-9]*))?$")
+VERSION_RE = re.compile(r"^(?P<major>[0-9]+)\.(?P<minor>[0-9]+)\.(?P<patch>[0-9]+)$")
 SHA256_ROW_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)$")
 BUNDLE_PLATFORMS = ("linux", "windows")
+# v053 定案第 5 點（G3）：0.5.3 起正式版一律經由可驗證同版 RC 升級，找不到 RC 時不得走舊流程。
+RC_REQUIRED_MIN_VERSION = (0, 5, 3)
 # v053 E3 P4：Linux 安裝包同時發布 xz（體積小）與 gzip（0.5.2 以前的 install.sh 只認 gzip），兩者逐檔相同。
 LINUX_XZ_SUFFIX = ".tar.xz"
 XZ_PRESET = 9 | lzma.PRESET_EXTREME
@@ -54,6 +57,30 @@ def parse_tag(tag: str) -> ReleaseTag:
         kind="rc" if rc_text is not None else "release",
         rc_number=int(rc_text) if rc_text is not None else None,
     )
+
+
+def parse_version_tuple(version: str) -> tuple[int, int, int]:
+    match = VERSION_RE.fullmatch(version)
+    if match is None:
+        raise ReleaseValidationError(f"版本格式不合法：{version!r}")
+    return int(match.group("major")), int(match.group("minor")), int(match.group("patch"))
+
+
+def allows_legacy_no_rc_fallback(version: str) -> bool:
+    """0.5.2 以前允許無 RC 時退回舊流程；0.5.3 起一律要求可驗證的同版 RC。"""
+    return parse_version_tuple(version) < RC_REQUIRED_MIN_VERSION
+
+
+def check_legacy_fallback(tag: str, version_file: Path) -> ReleaseTag:
+    """核對正式 tag 是否允許在沒有 RC 時進入舊流程；0.5.3 起拒絕。"""
+    parsed = check_tag_version(tag, version_file)
+    if parsed.kind != "release":
+        raise ReleaseValidationError(f"只有正式版 tag 才能檢查舊流程回退：{tag}")
+    if not allows_legacy_no_rc_fallback(parsed.version):
+        raise ReleaseValidationError(
+            f"{parsed.tag} 為 0.5.3 起正式版，找不到可驗證的同版 RC 時禁止退回舊流程"
+        )
+    return parsed
 
 
 def read_version_file(path: Path) -> str:
@@ -846,6 +873,12 @@ def _cmd_check_tag(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_legacy_fallback(args: argparse.Namespace) -> int:
+    parsed = check_legacy_fallback(args.tag, args.version_file)
+    print(json.dumps({"allowed": True, "tag": parsed.tag, "version": parsed.version}, sort_keys=True))
+    return 0
+
+
 def _cmd_list_rc(args: argparse.Namespace) -> int:
     version = read_version_file(args.version_file)
     try:
@@ -923,6 +956,11 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--version-file", type=Path, required=True)
     check.add_argument("--github-output", type=Path)
     check.set_defaults(handler=_cmd_check_tag)
+
+    legacy = commands.add_parser("check-legacy-fallback", help="檢查正式 tag 在無 RC 時是否允許退回舊流程（0.5.3 起拒絕）")
+    legacy.add_argument("--tag", required=True)
+    legacy.add_argument("--version-file", type=Path, required=True)
+    legacy.set_defaults(handler=_cmd_check_legacy_fallback)
 
     list_rc = commands.add_parser("list-rc", help="從 gh release list JSON 選出同版已發布 prerelease")
     list_rc.add_argument("--version-file", type=Path, required=True)
