@@ -1260,9 +1260,9 @@ fn session_attach_paths() {
     // merge P7：原以 Slice 2.1 能力閘（post_login_cmd：不自動登入、不送 TX）取得「ATTACHED 且 last_error 為 None」；
     // P7 Task 3 依 08 §0.6 退役該閘後，post_login_cmd profile 與 Python 相同會送 probe 並寫入失敗碼（Python 無此閘，
     // 無 human lease 的 capable ATTACHED 不會停在 last_error None）。改斷言 Python 實際輸出；null 分支待 P6 human lease 可用時補回。
-    // probe 逾時為實時等待：實測此步驟 timeout_s=2.0 時耗時 2.06 s，佔 5 s RPC 輸入期限 40%，慢速／插樁 runner 餘裕不足；
-    // 縮短為 0.5 s（情境仍是「不回應 prompt → PROMPT_UNAVAILABLE」，斷言與 RPC 輸入期限皆不變，V053-04c1eff-5）。
-    const POST_LOGIN_PROFILE: &str = "profiles:\n  g:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    post_login_cmd: sh\n    timeout_s: 0.5\ntargets:\n  - {com: COM0, profile: g, act_no: 1, alias: g+1, device_by_id: /s/by-id/usb-A}\n";
+    // 保留原輸入組合 `timeout_s: 2.0` 搭配 5 s RPC 期限（舊 Windows CI 的 internal timeout 發生在此測試，未證實是哪一步，不更換輸入）；
+    // 以 `attach_step` 的起訖標籤與耗時定位停滯步驟，不縮短 profile（V053-f6e4bdf-4）。
+    const POST_LOGIN_PROFILE: &str = "profiles:\n  g:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    post_login_cmd: sh\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: g, act_no: 1, alias: g+1, device_by_id: /s/by-id/usb-A}\n";
     let m = rig_s(POST_LOGIN_PROFILE);
     let dev = m.add_device_at("/s/by-id/usb-A", "/dev/ttyOLD");
     let _ = dev;
