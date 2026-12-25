@@ -6762,11 +6762,12 @@ fn note_human_line_bytes_locked(
     if job.opens {
         let opened = count_line_terminators(bytes, &mut job.last_cr);
         if opened > 0 {
-            // issue 415：結案觀察中的最後一條，human 已在它的 prompt 上送出新的一行：先結掉它（與 0.5.2 在候選當下
-            // 結案相同），新行的邊界取這筆 TX 的位置，候選之後、這筆 TX 之前的 RX 不算新行的候選。閘門在同一個臨界區內
-            // 由新行接著關閉，不會打開。
-            if observing_last_line(human) {
+            // issue 415：最後一條曾有足夠的候選（觀察中，或其候選經重新分類後不足，V053-404692d-1），human 已在它的
+            // prompt 上送出新的一行：先結掉它（與 0.5.2 在候選當下結案相同），新行的邊界取這筆 TX 的位置，候選之後、這筆
+            // TX 之前的 RX 不算新行的候選。閘門在同一個臨界區內由新行接著關閉，不會打開。
+            if last_line_settled_for_tx(human) {
                 close_observed_line_locked(human);
+                sync_quiet_hint(human);
             }
             if human.human_lines == 0 {
                 human.human_line_boundary = Some(boundary);
@@ -7029,12 +7030,23 @@ fn observing_last_line(human: &ActorDispatchGateState) -> bool {
             .is_some_and(|quiet| quiet.candidate.is_some())
 }
 
-/// issue 415：human TX 看到的在途行數。觀察中的最後一條視同已結案，與 0.5.2 在候選當下結案時相同：新的終止符照常
-/// 開行（R1）、其後的位元組不算給執行中程式的輸入（issue 264 H3(d)）。閘門本身仍等觀察結案才開。
+/// issue 415：最後一條 human 行曾有足夠的候選（觀察中，或觀察中的候選經重新分類後不足；`line_quiet` 只在採用候選時
+/// 建立），0.5.2 會在該候選當下結案。只給 human TX 判斷在途行數用；閘門與到期一律看 [`observing_last_line`]。
+///
+/// V053-404692d-1：重新分類後不足時也算，否則 human 在這個 prompt 上按 Enter 不開新行，板端回顯的整行
+/// （`root@t:/# <命令>`）會成為舊行的中間候選而在新命令執行中開閘。從頭就被暫緩的中間候選（`cat` 印出的樣式行）
+/// 不建立觀察，不受影響。
+fn last_line_settled_for_tx(human: &ActorDispatchGateState) -> bool {
+    human.human_lines == 1 && human.line_quiet.is_some()
+}
+
+/// issue 415：human TX 看到的在途行數。最後一條曾有足夠的候選（[`last_line_settled_for_tx`]）時視同已結案，與 0.5.2
+/// 在候選當下結案時相同：新的終止符照常開行（R1）、其後的位元組不算給執行中程式的輸入（issue 264 H3(d)）。閘門本身仍
+/// 等觀察結案才開（重新分類後不足時照 W／Cmax 到期）。
 fn lines_open_for_tx(human: &ActorDispatchGateState) -> usize {
     human
         .human_lines
-        .saturating_sub(usize::from(observing_last_line(human)))
+        .saturating_sub(usize::from(last_line_settled_for_tx(human)))
 }
 
 /// issue 415：結案觀察的到期時刻（最後一條 human 行；不在觀察期時為 `None`）。
@@ -7087,7 +7099,8 @@ fn settle_due_quiet_locked(human: &mut ActorDispatchGateState, window: &RxWindow
     changed
 }
 
-/// issue 415：結案觀察中的最後一條 human 行（issue 364 的「最後一條結案」處理）。
+/// issue 415：結案觀察中的最後一條 human 行（issue 364 的「最後一條結案」處理）。human 在它的 prompt 上送出新的一行時，
+/// 候選經重新分類後不足者也由此結掉（V053-404692d-1，沒有採用的 prompt 交給半行判定）。
 ///
 /// issue 264 H3(d)：目前的半行（或正在送出的 raw human 位元組）是給執行中程式的輸入時，交出採用的 prompt；200 ms 的判定
 /// 由該 prompt 的發布時刻起算（G5）。
@@ -7305,9 +7318,9 @@ fn apply_half_line_bytes_locked(
     }
     let closed = submit.closed.clone().filter(|_| human.human_lines == 0);
     human.human_raw_line_open = true;
-    // issue 415：觀察中的最後一條視同已結案；但送出時它尚未進入觀察（`submit.lines_in_flight`）、回報前才進入者，
+    // issue 415：曾有足夠候選的最後一條視同已結案；但送出時它尚未有候選（`submit.lines_in_flight`）、回報前才有者，
     // 這些位元組仍是給執行中程式的輸入，觀察結案時由採用的 prompt 起算 200 ms（與 0.5.2 在送出期間結案時相同）。
-    let observed_since_submit = observing_last_line(human) && submit.lines_in_flight;
+    let observed_since_submit = last_line_settled_for_tx(human) && submit.lines_in_flight;
     human.half_line.program_input =
         lines_open_for_tx(human) > 0 || observed_since_submit || closed.is_some();
     human.half_line.settled = closed;
