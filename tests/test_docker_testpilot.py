@@ -2658,3 +2658,103 @@ def test_v053_5d631ff_2_run_rm_topo_measures_profiles_per_topology(tmp_path: Pat
 
     doc2 = _run_rm_topo_with_fake(tmp_path, monkeypatch, bundle, {"direct": log(bad)}, "mismatch")
     assert any("rm-topo-direct" in e and "profiles" in e for e in doc2["candidate_errors"]), doc2
+
+
+def _fix3_python_copy_bundle(root: Path) -> tuple[Path, dict[str, Any], str]:
+    """宣告為「Python 直譯器複本」模式（runtime 雜湊不是固定啟動檔）的候選包；回傳 (bundle, manifest, 複本 SHA)。"""
+    bundle, manifest = _make_python_launcher_bundle(root, version="0.5.2")
+    runtime = bundle / "py" / "bin" / "python3"
+    runtime.write_bytes("#!/bin/sh\n# 直譯器複本（非固定啟動檔）\n".encode("utf-8"))
+    runtime.chmod(0o755)
+    copy_sha = hashlib.sha256(runtime.read_bytes()).hexdigest()
+    manifest["components"]["daemon"]["runtime"]["sha256"] = copy_sha
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return bundle, manifest, copy_sha
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    "mutation, expect_error",
+    [
+        ("correct_copy_subject", False),
+        ("wrong_image_but_candidate_runtime_field", True),
+        ("correct_image_but_extra_runtime_field", True),
+    ],
+)
+def test_v053_5d631ff_3_copy_mode_is_decided_by_candidate_manifest(
+    tmp_path: Path, mutation: str, expect_error: bool
+):
+    """V053-5d631ff-3：比對欄位由受測 bundle 的 manifest 決定；子報告多帶 runtime_sha256 不得改變判準（模式不符就是錯）。"""
+    mod = _load_report_mod()
+    bundle, manifest, copy_sha = _fix3_python_copy_bundle(tmp_path / "copy-bundle")
+    daemon = manifest["components"]["daemon"]
+    subject = {
+        "implementation": "python", "version": "0.5.2", "code_fingerprint": daemon["code_fingerprint"],
+        "image_sha256": copy_sha, "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    if mutation == "wrong_image_but_candidate_runtime_field":
+        subject["image_sha256"] = "1" * 64
+        subject["runtime_sha256"] = copy_sha
+    elif mutation == "correct_image_but_extra_runtime_field":
+        subject["runtime_sha256"] = copy_sha
+    errors = mod.verify_live_subject(subject, bundle, require_cli_sha=True)
+    assert bool(errors) is expect_error, errors
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_5d631ff_3_launcher_mode_requires_runtime_sha_field(tmp_path: Path):
+    """V053-5d631ff-3：候選為固定啟動檔時，受測身分必須帶 runtime_sha256；少了就是模式不符。"""
+    mod = _load_report_mod()
+    bundle, manifest = _make_python_launcher_bundle(tmp_path / "launcher-bundle", version="0.5.2")
+    daemon = manifest["components"]["daemon"]
+    launcher_sha = daemon["runtime"]["sha256"]
+    subject = {
+        "implementation": "python", "version": "0.5.2", "code_fingerprint": daemon["code_fingerprint"],
+        "image_sha256": launcher_sha, "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    errors = mod.verify_live_subject(subject, bundle, require_cli_sha=True)
+    assert any("runtime_sha256" in e for e in errors), errors
+    assert mod.verify_live_subject({**subject, "runtime_sha256": launcher_sha}, bundle, require_cli_sha=True) == []
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_5d631ff_3_aggregate_rejects_child_report_that_switches_mode(tmp_path: Path):
+    """V053-5d631ff-3：彙整入口對 Python 複本候選，拒收自行改成啟動檔模式（錯映像＋正確 runtime 欄位）的子報告。"""
+    bundle, manifest, copy_sha = _fix3_python_copy_bundle(tmp_path / "copy-bundle")
+    from sw_core import release_manifest as sw_manifest  # noqa: PLC0415
+
+    shipped = bundle / "py" / "sw_core" / "assets" / "profiles"
+    shipped.mkdir(parents=True)
+    (shipped / "default.yaml").write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+    profiles_sha = sw_manifest.tree_sha256(str(shipped))
+    manifest["components"]["assets"] = {"profiles_sha256": profiles_sha}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    daemon = manifest["components"]["daemon"]
+    good = {
+        "implementation": "python", "version": "0.5.2", "code_fingerprint": daemon["code_fingerprint"],
+        "image_sha256": copy_sha, "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    switched = dict(good, image_sha256="1" * 64, runtime_sha256=copy_sha)
+    prof = {
+        "profiles_source": "bundle:py", "profiles_tree_sha256": profiles_sha,
+        "effective_profile_source": "generated:func-test/lib/daemon_harness.py", "effective_profile_sha256": "e" * 64,
+    }
+    results: dict[str, int] = {}
+    for name, subj in (("good", good), ("switched", switched)):
+        doc = {
+            "run_id": "run-mode", "shard": "rm-topo", "subject": dict(subj),
+            "topology_subjects": {"rm-topo-direct": dict(subj)}, "topology_profiles": {"rm-topo-direct": prof},
+            "candidate_errors": [], "runner_errors": [],
+            "observations": [{"id": "rm-topo-direct", "status": "PASS", "duration_s": 0.1}],
+        }
+        in_file = tmp_path / f"rm-topo-results-{name}.json"
+        in_file.write_text(json.dumps(doc), encoding="utf-8")
+        results[name] = _load_report_mod().main([
+            "aggregate", "--bundle", str(bundle), "--suite", "rm-topo", "--case", "rm-topo-direct",
+            "--input", str(in_file), "--out", str(tmp_path / f"out-{name}"), "--run-id", "run-mode",
+            "--step", "build-rm-topo=0", "--step", "rm-topo=0",
+        ])
+    assert results == {"good": 0, "switched": 1}, results

@@ -323,6 +323,13 @@ def check_path_only_bundle_binaries(bundle_dir: Path, *, env_path: str | None = 
     return list(dict.fromkeys(errors))
 
 
+def candidate_uses_launcher(implementation: str | None, runtime_sha256: str | None) -> bool:
+    """候選的 daemon 是否以固定啟動檔（E3）啟動；只看候選 manifest 宣告，不看受測身分。"""
+    from tools.stage3 import python_launcher
+
+    return implementation == "python" and bool(runtime_sha256) and runtime_sha256 == python_launcher.LAUNCHER_SHA256
+
+
 def verify_live_subject(
     subject: Mapping[str, Any] | None,
     bundle_dir: Path,
@@ -339,9 +346,20 @@ def verify_live_subject(
     except rhw_subject.CandidateError as exc:
         return [str(exc.args[0])]
     errors: list[str] = []
-    if "runtime_sha256" in subject and candidate.implementation != "python":
-        errors.append("非 Python 候選包的受測身分不得夾帶 runtime_sha256")
-    errors.extend(rhw_subject.mismatches(subject, candidate))
+    # V053-5d631ff-3：比對哪個欄位由候選 manifest 決定，不由受測身分自述。
+    # 固定啟動檔（runtime 雜湊等於 LAUNCHER_SHA256）要比 runtime_sha256；其餘（Rust、Python 直譯器複本）比 image_sha256。
+    launcher_mode = candidate_uses_launcher(candidate.implementation, candidate.runtime_sha256)
+    has_runtime = "runtime_sha256" in subject
+    if launcher_mode and not has_runtime:
+        errors.append("候選為固定啟動檔模式，受測身分缺 runtime_sha256")
+    elif not launcher_mode and has_runtime:
+        errors.append(
+            f"候選（{candidate.implementation}）不是固定啟動檔模式，受測身分卻夾帶 runtime_sha256；模式不符"
+        )
+    judged = dict(subject)
+    if not launcher_mode:
+        judged.pop("runtime_sha256", None)
+    errors.extend(rhw_subject.mismatches(judged, candidate))
     if require_cli_sha or "cli_sha256" in subject:
         try:
             bundle_info = verify_bundle_dir(Path(bundle_dir))
@@ -842,25 +860,19 @@ def _subject_has_identity(sub_subject: Any) -> bool:
     )
 
 
-def _compare_shard_subjects(label: str, ref: Mapping[str, Any], other: Mapping[str, Any]) -> list[str]:
+def _compare_shard_subjects(
+    label: str, ref: Mapping[str, Any], other: Mapping[str, Any], *, launcher_mode: bool | None = None,
+) -> list[str]:
+    """跨分片比較受測身分；比對 runtime 或 image 欄位由候選 manifest 決定（``launcher_mode``），不看子報告自述。"""
     errors: list[str] = []
     for key in ("implementation", "version", "code_fingerprint"):
         if other.get(key) != ref.get(key):
             errors.append(f"{label} 受測物 {key} 不一致：{ref.get(key)!r} vs {other.get(key)!r}")
-    ref_launcher = "runtime_sha256" in ref
-    other_launcher = "runtime_sha256" in other
-    if ref_launcher != other_launcher:
-        errors.append(f"{label} 受測物啟動檔模式不一致（runtime_sha256 存在與否不同）")
-    elif ref_launcher:
-        if other.get("runtime_sha256") != ref.get("runtime_sha256"):
-            errors.append(
-                f"{label} 受測物 runtime_sha256 不一致：{ref.get('runtime_sha256')!r} vs {other.get('runtime_sha256')!r}"
-            )
-    else:
-        if other.get("image_sha256") != ref.get("image_sha256"):
-            errors.append(
-                f"{label} 受測物 image_sha256 不一致：{ref.get('image_sha256')!r} vs {other.get('image_sha256')!r}"
-            )
+    if launcher_mode is None:  # 沒有候選可依據（僅單元測試直接呼叫）時才退回比較兩者自身
+        launcher_mode = "runtime_sha256" in ref
+    key = "runtime_sha256" if launcher_mode else "image_sha256"
+    if other.get(key) != ref.get(key):
+        errors.append(f"{label} 受測物 {key} 不一致：{ref.get(key)!r} vs {other.get(key)!r}")
     if "cli_sha256" in ref or "cli_sha256" in other:
         if other.get("cli_sha256") != ref.get("cli_sha256"):
             errors.append(
@@ -889,6 +901,10 @@ def load_sub_reports(
     assets: dict[str, Any] = {}
     errors: list[str] = []
     expected_profiles_sha = str((candidate or {}).get("profiles_sha256") or "")
+    launcher_mode: bool | None = (
+        candidate_uses_launcher(candidate.get("implementation"), candidate.get("runtime_sha256"))
+        if candidate else None
+    )
     expected_cases = expected_shard_cases(scope)
     case_owner = {cid: name for name, ids in expected_cases.items() for cid in ids}
     seen_shards: dict[str, str] = {}
@@ -962,7 +978,9 @@ def load_sub_reports(
             if not subject:
                 subject = sub_subject_dict
             else:
-                errors.extend(_compare_shard_subjects(f"子報告 {path.name}（分片 {shard_name}）", subject, sub_subject_dict))
+                errors.extend(_compare_shard_subjects(
+                    f"子報告 {path.name}（分片 {shard_name}）", subject, sub_subject_dict, launcher_mode=launcher_mode,
+                ))
 
         # rm-topo 分片：每個 PASS 拓樸皆須在 topology_subjects 有獨立量測並逐一核對候選（V053-dab4b0c-2／T2）。
         rm_topo_obs = [o for o in doc_obs if str(o.get("id") or "").startswith("rm-topo-")]
@@ -979,7 +997,9 @@ def load_sub_reports(
                         for err in verify_live_subject(t_subj_dict, bundle_dir, require_cli_sha=True):
                             errors.append(f"子報告 {path.name} 拓樸 {cid} C8 核對失敗：{err}")
                     if subject:
-                        errors.extend(_compare_shard_subjects(f"子報告 {path.name} 拓樸 {cid}", subject, t_subj_dict))
+                        errors.extend(_compare_shard_subjects(
+                            f"子報告 {path.name} 拓樸 {cid}", subject, t_subj_dict, launcher_mode=launcher_mode,
+                        ))
                 elif st == "PASS":
                     errors.append(f"子報告 {path.name} 拓樸 {cid} 通過但缺少獨立受測身分量測（C8）")
                 # V053-5d631ff-2：每個未失敗的拓樸各自帶 profiles 量測，不借用旁案或其他分片的資產證據。
