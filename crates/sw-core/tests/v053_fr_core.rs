@@ -445,3 +445,558 @@ fn c1_reboot_recovery_run_never_residual() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// C2：佇列註冊等同於 READY（FR-core-2）
+// ---------------------------------------------------------------------------
+
+const LOGIN_CREDENTIALS_PROFILE: &str = "profiles:\n  c:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    login_regex: '(?m)login: $'\n    password_regex: '$^'\n    ready_probe: 'echo __READY__${nonce}'\n    user_env: SW_T_USER\n    pass_env: SW_T_PASS\n    env_file: /nonexistent/i268.env\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: c, act_no: 1, alias: c+1, device_by_id: /s/by-id/usb-A}\n";
+
+const STALE_LINE: &str = "echo stale";
+
+fn session_id(h: &CoreHarness) -> String {
+    h.public()["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_string()
+}
+
+fn cmd_id_of(resp: &PyDict) -> String {
+    resp.get("cmd_id")
+        .and_then(PyValue::as_str)
+        .expect("回應含 cmd_id")
+        .to_string()
+}
+
+fn record_field(h: &CoreHarness, cmd_id: &str, key: &str) -> Option<String> {
+    h.reg
+        .get(cmd_id)
+        .and_then(|rec| rec.get(key).and_then(PyValue::as_str).map(str::to_string))
+}
+
+/// 已受理、還在佇列裡（前景槽被占用）的 agent 命令。
+fn submit_queued(h: &mut CoreHarness, cmd: &str) -> String {
+    let resp = h
+        .rpc(SessionRequest::Submit(agent_submit(cmd)))
+        .expect("submit 不應是例外");
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    let cmd_id = cmd_id_of(&resp);
+    assert_eq!(
+        record_field(h, &cmd_id, "status").as_deref(),
+        Some("accepted")
+    );
+    cmd_id
+}
+
+fn queue_len(h: &mut CoreHarness) -> i64 {
+    h.rpc(SessionRequest::QueueLensForTest).expect("佇列長度")["len"]
+        .as_i64()
+        .expect("len")
+}
+
+/// `StartOp` 帶的 cmd_id（命令 op）；沒有 cmd_id 的 op（self-test、recover）記為空字串。
+fn started_cmds(fx: &[Effect]) -> Vec<String> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::StartOp { grant, .. } => Some(grant.cmd_id.clone().unwrap_or_default()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// c1、c2 兩個 TCP console：c1 取得 raw ownership，c2 走整行路徑。
+fn connect_consoles(h: &mut CoreHarness) {
+    use sw_core::human_console::ConsoleTransportKind;
+    h.connect_stream_console("c1", ConsoleTransportKind::TcpTelnet);
+    h.connect_stream_console("c2", ConsoleTransportKind::TcpTelnet);
+}
+
+/// 離開 READY 之後 console 整行的去向。`Rejected`：line 路徑進 arbiter，未註冊而以 `SESSION_NOT_READY` 被拒並記
+/// WARNING（C2）。`Dropped`：在進 line 路徑之前就依既有規則丟棄並記 WARNING（停止排空的 SC-31(a) `no_active_epoch`、
+/// flash 的 `flash`）。`Deferred`：reboot 恢復的登入 guard 期間由 BC-20 暫存、probe 收尾後才回放（既有規則）。
+#[derive(Clone, Copy, Debug)]
+enum LineCheck {
+    Rejected(&'static str),
+    Dropped(&'static str),
+    Deferred,
+}
+
+/// C2 的共同檢查（離開 READY 之後）：佇列中的命令（若有）恰好結算一次、結束碼為 `code`，佇列清空；console 打的整行
+/// 依 `line` 的規則處理，不留下 accepted 紀錄，也不起 op。
+fn assert_left_ready(
+    h: &mut CoreHarness,
+    queued: Option<&str>,
+    code: &str,
+    line: LineCheck,
+    ctx: &str,
+) {
+    assert_ne!(h.core.state(), SessionState::Ready, "{ctx}：應已離開 READY");
+    if let Some(cmd_id) = queued {
+        assert_eq!(
+            record_field(h, cmd_id, "status").as_deref(),
+            Some("error"),
+            "{ctx}：佇列中的命令應已結算"
+        );
+        assert_eq!(
+            record_field(h, cmd_id, "error_code").as_deref(),
+            Some(code),
+            "{ctx}：結束碼"
+        );
+    }
+    assert_eq!(queue_len(h), 0, "{ctx}：佇列應清空");
+    let client = match line {
+        LineCheck::Rejected(client) => client,
+        LineCheck::Dropped(_) | LineCheck::Deferred => "c2",
+    };
+    let warns_before = h.warns().len();
+    let deferred_before = h.core.human_console().deferred_len_for(client);
+    let fx = h.input(client, format!("{STALE_LINE}\r").as_bytes());
+    assert!(
+        started_cmds(&fx).is_empty(),
+        "{ctx}：非 READY 的 console 整行不得起 op"
+    );
+    let accepted: Vec<PyDict> = h
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|r| {
+            r.get("command").and_then(PyValue::as_str) == Some(STALE_LINE)
+                && r.get("status").and_then(PyValue::as_str) == Some("accepted")
+        })
+        .collect();
+    assert!(
+        accepted.is_empty(),
+        "{ctx}：非 READY 的 console 整行不得被收下：{accepted:?}（state={:?}）",
+        h.core.state()
+    );
+    let new_warns = h.warns()[warns_before..].to_vec();
+    match line {
+        LineCheck::Rejected(client) => assert!(
+            new_warns.iter().any(|w| {
+                w.contains("console line 被拒")
+                    && w.contains(&format!("client_id={client}"))
+                    && w.contains("error_code=SESSION_NOT_READY")
+            }),
+            "{ctx}：被拒的整行應記 WARNING：{new_warns:?}"
+        ),
+        LineCheck::Dropped(reason) => assert!(
+            new_warns.iter().any(|w| {
+                w.contains("console 輸入因上下文失效丟棄")
+                    && w.contains("client_id=c2")
+                    && w.contains(&format!("reason={reason}"))
+            }),
+            "{ctx}：丟棄的輸入應記 WARNING：{new_warns:?}"
+        ),
+        LineCheck::Deferred => assert!(
+            h.core.human_console().deferred_len_for(client) > deferred_before,
+            "{ctx}：登入 guard 期間的輸入應暫存（BC-20）：{new_warns:?}"
+        ),
+    }
+}
+
+/// 回到 READY 之後：沒有任何舊命令被送出（`fx` 為回到 READY 那一刻的效果）；新命令照常出列；pending 歸零。
+fn assert_back_ready_clean(h: &mut CoreHarness, fx: &[Effect], ctx: &str) {
+    assert_eq!(h.core.state(), SessionState::Ready, "{ctx}：應回到 READY");
+    assert!(
+        started_cmds(fx).is_empty(),
+        "{ctx}：回到 READY 時不得送出舊命令：{:?}",
+        started_cmds(fx)
+    );
+    assert_eq!(queue_len(h), 0, "{ctx}：回到 READY 時佇列應為空");
+    let (resp, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("echo new")));
+    let new_id = cmd_id_of(&resp.expect("submit"));
+    assert_eq!(
+        started_cmds(&fx),
+        vec![new_id.clone()],
+        "{ctx}：回到 READY 後新命令照常出列"
+    );
+    let epoch = h.epoch();
+    let op_id = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::StartOp { grant, .. } => Some(grant.op_id),
+            _ => None,
+        })
+        .expect("StartOp");
+    h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch,
+        outcome: sw_core::op_runner::OpOutcome::CommandResult(
+            sw_proto::pydict! { "ok" => true, "stdout" => "" },
+        ),
+        after_rx_seq: None,
+    });
+    let sid = session_id(h);
+    assert_eq!(h.reg.pending(&sid), 0, "{ctx}：pending 應歸零");
+}
+
+/// ATTACHED 之後以 `session recover`（不帶 `--force`）重探回 READY；回傳回到 READY 那一刻的效果。
+fn recover_to_ready(h: &mut CoreHarness, ctx: &str) -> Vec<Effect> {
+    let (rx, fx) = request(h, recover());
+    let run = start_login(&fx).unwrap_or_else(|| panic!("{ctx}：recover 應起 probe"));
+    let fx = finish_login(h, run, LoginOutcome::Ready);
+    assert_eq!(drain(&rx).len(), 1, "{ctx}：recover 恰好回覆一次");
+    fx
+}
+
+/// READY＋c1／c2，開機 banner 後出現 prompt：READY 再確認待決，4 秒後起確認 probe（自動重探 run）。
+fn ready_reconfirm_probe(h: &mut CoreHarness, prompt: &[u8]) -> (u64, u64) {
+    connect_consoles(h);
+    h.rx(b"\r\nU-Boot 2024.04\r\n");
+    h.rx(prompt);
+    assert_eq!(h.public()["ready_reconfirm_pending"], PyValue::Bool(true));
+    let fx = advance_collect(h, 4);
+    start_login(&fx).expect("READY＋再確認待決 → 確認 probe")
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReconfirmEnd {
+    NotReady,
+    Failed,
+    Raised,
+    CredentialsUnresolved,
+}
+
+/// FR-core-2：READY 再確認以非 bootloader 的失敗結束（`auto_reprobe_converge` 由 READY 轉 ATTACHED 的四個分支）：之後
+/// console 的整行立即被拒，回到 READY 也不會送出。
+#[test]
+fn c2_ready_reconfirm_failure_unregisters_queue() {
+    for end in [
+        ReconfirmEnd::NotReady,
+        ReconfirmEnd::Failed,
+        ReconfirmEnd::Raised,
+        ReconfirmEnd::CredentialsUnresolved,
+    ] {
+        let ctx = format!("再確認 {end:?}");
+        let mut h = CoreHarness::new(PRPL_PROFILE);
+        h.to_ready();
+        let run = ready_reconfirm_probe(&mut h, b"root@prplOS:~# ");
+        let result = match end {
+            ReconfirmEnd::NotReady => LoginOutcome::NotReady("PRPL_PROMPT_TIMEOUT".into()),
+            ReconfirmEnd::Failed => LoginOutcome::Failed("PRPL_PROMPT_TIMEOUT".into()),
+            ReconfirmEnd::Raised => LoginOutcome::Raised {
+                exc: "RuntimeError".into(),
+                message: "probe 例外".into(),
+            },
+            ReconfirmEnd::CredentialsUnresolved => LoginOutcome::CredentialsUnresolved {
+                reason: "missing".into(),
+                env_file: String::new(),
+            },
+        };
+        finish_login(&mut h, run, result);
+        assert_eq!(h.core.state(), SessionState::Attached, "{ctx}");
+        assert_left_ready(
+            &mut h,
+            None,
+            "FLUSHED_BY_RECOVERY",
+            LineCheck::Rejected("c2"),
+            &ctx,
+        );
+        let fx = recover_to_ready(&mut h, &ctx);
+        assert_back_ready_clean(&mut h, &fx, &ctx);
+    }
+}
+
+/// READY 再確認起跑時帳密已解析不到（`start_auto_reprobe` 的 CredentialsUnresolved 分支，由 READY 轉 ATTACHED）。
+#[test]
+fn c2_ready_reconfirm_credentials_unresolved_at_start_unregisters_queue() {
+    let ctx = "再確認起跑時帳密失效";
+    let mut h = CoreHarness::new(LOGIN_CREDENTIALS_PROFILE);
+    h.set_env("SW_T_USER", "root");
+    h.set_env("SW_T_PASS", "pw");
+    h.to_ready();
+    connect_consoles(&mut h);
+    h.env.vars.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    h.rx(b"\r\nU-Boot 2024.04\r\n");
+    h.rx(b"root@t:~# ");
+    assert_eq!(h.public()["ready_reconfirm_pending"], PyValue::Bool(true));
+    let fx = advance_collect(&mut h, 4);
+    assert!(start_login(&fx).is_none(), "{ctx}：帳密失效不起 probe");
+    assert_eq!(
+        h.public()["last_error"],
+        PyValue::from("CREDENTIALS_UNRESOLVED")
+    );
+    assert_left_ready(
+        &mut h,
+        None,
+        "FLUSHED_BY_RECOVERY",
+        LineCheck::Rejected("c2"),
+        ctx,
+    );
+}
+
+/// 原本就會沖刷的路徑：前景命令逾時轉 ATTACHED（`transition_to_attached`）、op 執行緒 panic（issue 419）、reboot 命令
+/// 轉 RECOVERING、human reboot 轉 ATTACHED 開 human lease。佇列中的命令照舊以 `FLUSHED_BY_RECOVERY` 結束。
+#[test]
+fn c2_command_outcomes_leaving_ready_flush_once() {
+    use sw_core::op_runner::OpOutcome;
+    for (name, outcome) in [
+        (
+            "PromptTimeout",
+            OpOutcome::PromptTimeout {
+                stdout: String::new(),
+                last_rx_wal_seq: None,
+            },
+        ),
+        (
+            "Panicked",
+            OpOutcome::Panicked {
+                message: "boom".into(),
+            },
+        ),
+        ("RebootExpected", OpOutcome::RebootExpected),
+    ] {
+        let ctx = format!("前景命令 {name}");
+        let mut h = CoreHarness::new(PRPL_PROFILE);
+        h.to_ready();
+        connect_consoles(&mut h);
+        let fg = h.start_foreground_command("sleep 9");
+        let queued = submit_queued(&mut h, "echo queued");
+        let epoch = h.epoch();
+        if matches!(outcome, OpOutcome::RebootExpected) {
+            h.feed(ControlEvent::UartTxCompleted {
+                epoch,
+                op_id: fg.op_id,
+                confirmed_bytes: 7,
+                unknown: false,
+            });
+        }
+        let fx = h.feed(ControlEvent::OpFinished {
+            op_id: fg.op_id,
+            epoch,
+            outcome,
+            after_rx_seq: None,
+        });
+        assert!(started_cmds(&fx).is_empty(), "{ctx}：佇列中的命令不得出列");
+        assert_eq!(
+            h.reg
+                .get(&queued)
+                .and_then(|r| r
+                    .get("status")
+                    .and_then(PyValue::as_str)
+                    .map(str::to_string))
+                .as_deref(),
+            Some("error"),
+            "{ctx}"
+        );
+        let line = if name == "RebootExpected" {
+            LineCheck::Deferred
+        } else {
+            LineCheck::Rejected("c2")
+        };
+        assert_left_ready(&mut h, Some(&queued), "FLUSHED_BY_RECOVERY", line, &ctx);
+        if h.core.state() == SessionState::Attached {
+            let fx = recover_to_ready(&mut h, &ctx);
+            assert_back_ready_clean(&mut h, &fx, &ctx);
+        }
+    }
+}
+
+/// human（可信 console）的 reboot 轉 ATTACHED 並開 human lease（`human_reboot_promote`）：佇列照舊沖刷。
+#[test]
+fn c2_human_reboot_promote_flushes_queue() {
+    use sw_core::op_runner::OpOutcome;
+    let ctx = "human reboot";
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_ready();
+    connect_consoles(&mut h);
+    h.connect_stream_console(
+        "c3",
+        sw_core::human_console::ConsoleTransportKind::TcpTelnet,
+    );
+    // 比照 session_core_lease.rs `human_reboot_opens_lease`：先關掉 c1 的 TCP raw mirror lease，c2 的整行才會出列。
+    let interactive_id = h
+        .core
+        .active_lease()
+        .expect("TCP raw owner mirror lease")
+        .interactive_id
+        .clone();
+    let resp = h
+        .rpc(SessionRequest::InteractiveClose { interactive_id })
+        .expect("interactive-close RPC");
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    let fx = h.input("c2", b"reboot\r");
+    let (op_id, human_cmd) = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::StartOp { grant, .. } => Some((grant.op_id, grant.cmd_id.clone())),
+            _ => None,
+        })
+        .expect("c2 的 reboot 整行起 op");
+    assert!(human_cmd.is_some());
+    let queued = submit_queued(&mut h, "echo queued");
+    let epoch = h.epoch();
+    h.feed(ControlEvent::UartTxCompleted {
+        epoch,
+        op_id,
+        confirmed_bytes: 7,
+        unknown: false,
+    });
+    h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch,
+        outcome: OpOutcome::RebootExpected,
+        after_rx_seq: None,
+    });
+    assert_eq!(h.public()["last_error"], PyValue::from("REBOOTING"));
+    assert_eq!(h.core.state(), SessionState::Attached, "{ctx}");
+    // c2 持有 human lease（raw 路徑），以另一個 line console（c3）驗整行被拒。
+    assert_left_ready(
+        &mut h,
+        Some(&queued),
+        "FLUSHED_BY_RECOVERY",
+        LineCheck::Rejected("c3"),
+        ctx,
+    );
+}
+
+/// 停止流程（drain Phase 1）：拔除、clear 以 `FLUSHED_BY_RECOVERY`、shutdown 以 `FLUSHED_BY_SHUTDOWN` 沖刷（結束碼不變，
+/// 恰好一次）；排空期間 console 輸入依 SC-31(a) 丟棄並記 WARNING；收據到達後不得留下 accepted、pending 歸零。
+#[test]
+fn c2_stop_from_ready_flushes_once_and_rejects_lines_during_drain() {
+    for (name, code) in [
+        ("拔除", "FLUSHED_BY_RECOVERY"),
+        ("clear", "FLUSHED_BY_RECOVERY"),
+        ("shutdown", "FLUSHED_BY_SHUTDOWN"),
+    ] {
+        let ctx = format!("停止 {name}");
+        let mut h = CoreHarness::new(PRPL_PROFILE);
+        h.to_ready();
+        connect_consoles(&mut h);
+        let _fg = h.start_foreground_command("sleep 9");
+        let queued = submit_queued(&mut h, "echo queued");
+        match name {
+            "拔除" => {
+                h.feed(ControlEvent::DeviceDetached {
+                    by_id: DEVICE_BY_ID.into(),
+                    reason: sw_core::mailbox::DetachReason::Removed,
+                });
+            }
+            "clear" => {
+                let _ = request(&mut h, SessionRequest::Clear);
+            }
+            _ => {
+                let (tx, _rx) = bounded(8);
+                let _ = h.feed(ControlEvent::Shutdown { reply: tx });
+            }
+        }
+        assert_eq!(h.core.state(), SessionState::Recovering, "{ctx}");
+        assert_left_ready(
+            &mut h,
+            Some(&queued),
+            code,
+            LineCheck::Dropped("no_active_epoch"),
+            &ctx,
+        );
+        let (epoch, stop_id) = h.pending_stop();
+        h.receipt(epoch, stop_id).feed();
+        let sid = session_id(&h);
+        let leaked: Vec<PyDict> = h
+            .reg
+            .records_for_test()
+            .into_iter()
+            .filter(|r| r.get("status").and_then(PyValue::as_str) == Some("accepted"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "{ctx}：排空後不得留下 accepted：{leaked:?}"
+        );
+        assert_eq!(h.reg.pending(&sid), 0, "{ctx}：排空後 pending 應歸零");
+    }
+}
+
+/// bind 的 attach 作業逾時把 READY session 寫成 RECOVERING（#26，`MarkAttachStalled`）：佇列沖刷、前景命令不受影響。
+#[test]
+fn c2_mark_attach_stalled_from_ready_flushes_queue_keeps_running_command() {
+    let ctx = "MarkAttachStalled";
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_ready();
+    connect_consoles(&mut h);
+    let fg = h.start_foreground_command("sleep 9");
+    let queued = submit_queued(&mut h, "echo queued");
+    let generation = h.core.generations().bridge_generation;
+    let (rx, _) = request(
+        &mut h,
+        SessionRequest::MarkAttachStalled {
+            epoch: Some(generation),
+        },
+    );
+    assert_eq!(drain(&rx).len(), 1);
+    assert_eq!(h.core.state(), SessionState::Recovering);
+    assert_eq!(
+        record_field(&h, &fg.cmd_id, "status").as_deref(),
+        Some("running"),
+        "{ctx}：正在執行的命令不得被沖刷"
+    );
+    assert_left_ready(
+        &mut h,
+        Some(&queued),
+        "FLUSHED_BY_RECOVERY",
+        LineCheck::Rejected("c2"),
+        ctx,
+    );
+}
+
+/// READY → FLASHING（`flash_sync_matched`）：離開 READY 解除註冊；flash 結束還原 READY 後重新註冊、照常出列。
+#[test]
+fn c2_flashing_unregisters_and_ready_restore_reregisters() {
+    use support::flash_core::kit;
+    let ctx = "FLASHING";
+    // flash 只授權給非 command-capable 的 profile，且前景忙碌時拒絕 probe（`flash_probe_verdict`），故進 FLASHING 時
+    // 佇列必為空；FLASHING 期間 agent 提交回 `FLASHING_BUSY`、console 輸入依 `flash` 丟棄（皆為既有規則）。
+    let mut h = kit::ready_passthrough();
+    connect_consoles(&mut h);
+    kit::probe_start(&mut h, 1).expect("probe");
+    kit::matched(&mut h, 1).expect("matched");
+    assert_eq!(h.core.state(), SessionState::Flashing);
+    assert_left_ready(&mut h, None, "", LineCheck::Dropped("flash"), ctx);
+    let fx = kit::holder_gone(&mut h, 1);
+    assert_back_ready_clean(&mut h, &fx, ctx);
+}
+
+/// bind 遇到退休 bridge 的回條逾時或關閉失敗（`bind_stalled_reply`）：READY session 寫成 RECOVERING＋stalled，佇列沖刷、
+/// 前景命令不受影響（前置比照 drain_release.rs `wp510r_r3_p8_566d90b_ready_with_retired_bridge_attach_stays_idempotent`）。
+#[test]
+fn c2_bind_stall_from_ready_flushes_queue_keeps_running_command() {
+    for close_failed in [false, true] {
+        let ctx = format!("bind stall（close_failed={close_failed}）");
+        let mut h = CoreHarness::new(PRPL_PROFILE);
+        h.to_ready();
+        connect_consoles(&mut h);
+        let stale = h.opened_bridge("/fake/tty-stale");
+        h.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Ok(stale),
+        });
+        let (r_epoch, r_stop) = h.pending_stop();
+        assert_eq!(h.core.state(), SessionState::Ready, "{ctx}：前置");
+        let fg = h.start_foreground_command("sleep 9");
+        let queued = submit_queued(&mut h, "echo queued");
+        let (rx, _) = request(
+            &mut h,
+            SessionRequest::Bind {
+                by_id: "/s/by-id/usb-bind-target".into(),
+            },
+        );
+        assert!(drain(&rx).is_empty(), "{ctx}：回條前 bind 不回覆");
+        if close_failed {
+            h.receipt(r_epoch, r_stop).handle_closed(false).feed();
+        } else {
+            h.advance(Duration::from_millis(3100));
+        }
+        assert_eq!(drain(&rx).len(), 1, "{ctx}：bind 恰好回覆一次");
+        assert_eq!(h.core.state(), SessionState::Recovering, "{ctx}");
+        assert_eq!(
+            record_field(&h, &fg.cmd_id, "status").as_deref(),
+            Some("running"),
+            "{ctx}：正在執行的命令不得被沖刷"
+        );
+        assert_left_ready(
+            &mut h,
+            Some(&queued),
+            "FLUSHED_BY_RECOVERY",
+            LineCheck::Rejected("c2"),
+            &ctx,
+        );
+    }
+}
