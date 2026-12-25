@@ -18,6 +18,8 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
 base = importlib.import_module("test_rust_coverage_v053")
 C1, C2 = base.C1, base.C2
+OTHER_CRATES = base.OTHER_CRATES
+FIVE_CRATES = ("sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core")
 _write, _platform, _run, _thresholds, _exemptions, _entry = base._write, base._platform, base._run, base._thresholds, base._exemptions, base._entry
 
 
@@ -32,10 +34,16 @@ def _sized_tree(root: Path, sizes: dict[str, tuple[int, int]]) -> dict[str, dict
     return out
 
 
-def _judge(root: Path, inputs: list[Path], crates: tuple[str, ...] = (C1, C2), *extra: str) -> list[str]:
+def _five(c1: tuple[int, int], c2: tuple[int, int], *, filler: tuple[int, int] = (100, 100)) -> dict[str, tuple[int, int]]:
+    """組完整五個 K1 crate 的大小配置，供目標邊界測試使用。"""
+    return {C1: c1, "sw-pal": filler, "sw-cli": filler, "sw-daemon": filler, C2: c2}
+
+
+def _judge(root: Path, inputs: list[Path], crates: tuple[str, ...] | None = None, *extra: str) -> list[str]:
     argv = ["judge", "--root", str(root)]
-    for c in crates:
-        argv += ["--crate", c]
+    if crates is not None:
+        for c in crates:
+            argv += ["--crate", c]
     for d in inputs:
         argv += ["--input", str(d)]
     return argv + list(extra)
@@ -49,7 +57,7 @@ def _both(tmp: Path, root: Path, lcov: dict, **kw) -> list[Path]:
 # 步驟 1：judge 判定 95%／90%
 # --------------------------------------------------------------------------------------
 def test_exactly_95_percent_total_and_90_percent_crate_passes(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (90, 100), C2: (860, 900)})  # 合計 950/1000，sw-proto 剛好 90%
+    lcov = _sized_tree(tmp_path, _five((90, 100), (560, 600)))  # 合計 950/1000，sw-proto 剛好 90%
     code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov)), capsys)
     assert code == 0, out
     assert "判定：達標" in out
@@ -57,7 +65,7 @@ def test_exactly_95_percent_total_and_90_percent_crate_passes(tmp_path, capsys):
 
 
 def test_one_line_short_of_95_percent_fails_and_says_how_many_lines_are_missing(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (90, 100), C2: (859, 900)})  # 合計 949/1000
+    lcov = _sized_tree(tmp_path, _five((90, 100), (559, 600)))  # 合計 949/1000
     code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov)), capsys)
     assert code == 1, out
     assert "達標" not in out
@@ -66,7 +74,7 @@ def test_one_line_short_of_95_percent_fails_and_says_how_many_lines_are_missing(
 
 
 def test_single_crate_at_89_99_percent_fails_even_if_the_total_is_far_above_95(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (8999, 10000), C2: (90000, 90000)})  # 合計 98999/100000，但 sw-proto 89.99%
+    lcov = _sized_tree(tmp_path, _five((8999, 10000), (89700, 89700)))  # 合計 98999/100000，但 sw-proto 89.99%
     code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov)), capsys)
     assert code == 1, out
     assert "達標" not in out
@@ -75,7 +83,7 @@ def test_single_crate_at_89_99_percent_fails_even_if_the_total_is_far_above_95(t
 
 
 def test_a_missing_platform_is_never_a_pass_even_with_full_coverage(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (100, 100), C2: (900, 900)})
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
     only_linux = [_platform(tmp_path / "in-linux", tmp_path, "linux", lcov)]
     code, out = _run(_judge(tmp_path, only_linux), capsys)
     assert code == 3, out
@@ -88,8 +96,8 @@ def test_a_missing_platform_is_never_a_pass_even_with_full_coverage(tmp_path, ca
 
 
 def test_rounding_never_prints_the_target_value_when_the_actual_value_is_below(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C2: (37999, 40000)})  # 94.9975%：四捨五入到兩位會變 95.00%
-    code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov), (C2,)), capsys)
+    lcov = _sized_tree(tmp_path, _five((100, 100), (37599, 39600)))  # 合計 37999/40000＝94.9975%：四捨五入到兩位會變 95.00%
+    code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov)), capsys)
     assert code == 1, out
     assert "達標" not in out
     assert "95.00%" not in out
@@ -97,7 +105,7 @@ def test_rounding_never_prints_the_target_value_when_the_actual_value_is_below(t
 
 
 def test_a_crate_without_any_executable_line_is_insufficient_not_a_pass(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C2: (900, 900)})
+    lcov = _sized_tree(tmp_path, {"sw-pal": (100, 100), "sw-cli": (100, 100), "sw-daemon": (100, 100), C2: (600, 600)})
     _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn empty() {}\n")
     code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov)), capsys)
     assert code != 0, out
@@ -106,7 +114,7 @@ def test_a_crate_without_any_executable_line_is_insufficient_not_a_pass(tmp_path
 
 
 def test_two_platforms_measured_at_different_commits_are_insufficient(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (100, 100), C2: (900, 900)})
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
     linux = _platform(tmp_path / "in-linux", tmp_path, "linux", lcov, commit="a" * 40)
     windows = _platform(tmp_path / "in-windows", tmp_path, "windows", lcov, commit="b" * 40)
     code, out = _run(_judge(tmp_path, [linux, windows]), capsys)
@@ -117,57 +125,45 @@ def test_two_platforms_measured_at_different_commits_are_insufficient(tmp_path, 
 
 def test_exemptions_do_not_count_toward_the_95_percent_target(tmp_path, capsys):
     """K1 明寫「未扣豁免」：豁免只影響 K3 與 0.25% 上限，不能用來把 94.9% 墊成 95%。"""
-    lcov = _sized_tree(tmp_path, {C1: (90, 100), C2: (859, 900)})
+    lcov = _sized_tree(tmp_path, _five((90, 100), (559, 600)))
     uncovered_line = next(ln for ln, c in sorted(lcov[f"crates/{C2}/src/lib.rs"].items()) if c == 0)
     text = (tmp_path / f"crates/{C2}/src/lib.rs").read_text(encoding="utf-8").split("\n")[uncovered_line - 1]
     ex = _exemptions(tmp_path / "ex.json", [_entry(f"crates/{C2}/src/lib.rs", "big", text, occurrence=1, category="unreachable_defensive", reason="示範")])
-    code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov), (C1, C2), "--exemptions", str(ex)), capsys)
+    code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov), None, "--exemptions", str(ex)), capsys)
     assert code == 1, out
     assert "達標" not in out
-
-
-def test_denominator_gap_counts_as_uncovered_so_it_cannot_hide_a_miss(tmp_path, capsys):
-    """cfg(not(feature = "test-fakes")) 產品碼不在 --all-features 的分母內；目標判定以最壞情況（當未覆蓋）計入。"""
-    lcov = _sized_tree(tmp_path, {C1: (90, 100), C2: (860, 900)})  # 剛好 950/1000
-    lib = tmp_path / f"crates/{C2}/src/lib.rs"
-    text = lib.read_text(encoding="utf-8")
-    # 加在函式尾端、閉括號之前：只有 `}` 行（非可執行行）被挪動，既有 lcov 的行號不變
-    gap = '    #[cfg(not(feature = "test-fakes"))]\n    {\n        let _only_real = 1;\n    }\n'
-    lib.write_text(text[: text.rindex("}")] + gap + "}\n", encoding="utf-8")
-    code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov)), capsys)
-    assert code == 1, out
-    assert "達標" not in out
-    assert "分母缺口" in out
 
 
 def test_judge_output_lists_every_crate_with_total_uncovered_percent_and_distance_to_both_targets(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (80, 100), C2: (900, 900)})
+    lcov = _sized_tree(tmp_path, _five((80, 100), (600, 600)))
     code, out = _run(_judge(tmp_path, _both(tmp_path, tmp_path, lcov)), capsys)
     assert code == 1, out
     assert re.search(rf"crate {C1}：總行數 100，覆蓋 80，未覆蓋 20.*覆蓋率 80\.00%.*距 95% 還差 15 行.*距 90% 還差 10 行", out), out
-    assert re.search(rf"crate {C2}：總行數 900，覆蓋 900，未覆蓋 0.*覆蓋率 100\.00%.*距 95% 還差 0 行.*距 90% 還差 0 行", out), out
+    assert re.search(rf"crate {C2}：總行數 600，覆蓋 600，未覆蓋 0.*覆蓋率 100\.00%.*距 95% 還差 0 行.*距 90% 還差 0 行", out), out
     assert "100%" not in out.replace("100.00%", ""), "判定文字不得再出現 100% 目標"
 
 
 # --------------------------------------------------------------------------------------
 # 步驟 2：gate——達標前逐 crate 棘輪不放寬；達標後以 K1、K2 為下限
 # --------------------------------------------------------------------------------------
-def _gate(root: Path, inputs: list[Path], thresholds: Path, *extra: str, crates: tuple[str, ...] = (C1, C2)) -> list[str]:
+def _gate(root: Path, inputs: list[Path], thresholds: Path, *extra: str, crates: tuple[str, ...] | None = None) -> list[str]:
     argv = ["gate", "--root", str(root), "--thresholds", str(thresholds)]
-    for c in crates:
-        argv += ["--crate", c]
+    if crates is not None:
+        for c in crates:
+            argv += ["--crate", c]
     for d in inputs:
         argv += ["--input", str(d)]
     return argv + list(extra)
 
 
 def _flagged(path: Path, baseline: dict, reached: object = True) -> Path:
-    path.write_text(json.dumps({"schema": 1, "baseline": baseline, "target_reached": reached}), encoding="utf-8")
+    norm = {b: {**{c: 0 for c in OTHER_CRATES}, **per} for b, per in baseline.items()}
+    path.write_text(json.dumps({"schema": 1, "baseline": norm, "target_reached": reached}), encoding="utf-8")
     return path
 
 
 def test_gate_before_the_target_is_reached_still_ratchets_per_crate(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (80, 100), C2: (800, 900)})  # 兩者都低於 90%
+    lcov = _sized_tree(tmp_path, _five((80, 100), (500, 600)))  # 兩者都低於 90%
     inputs = _both(tmp_path, tmp_path, lcov)
     ok = _thresholds(tmp_path / "ok.json", {"union": {C1: 20, C2: 100}})
     code, out = _run(_gate(tmp_path, inputs, ok), capsys)
@@ -181,7 +177,7 @@ def test_gate_before_the_target_is_reached_still_ratchets_per_crate(tmp_path, ca
 
 
 def test_gate_after_the_target_is_reached_uses_k1_k2_as_the_floor_instead_of_the_ratchet(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (95, 100), C2: (860, 900)})  # 955/1000＝95.5%，sw-proto 95%，sw-core 95.55%
+    lcov = _sized_tree(tmp_path, _five((95, 100), (560, 600)))  # 955/1000＝95.5%，sw-proto 95%，sw-core 93.33%
     inputs = _both(tmp_path, tmp_path, lcov)
     # 登記的淨未覆蓋數比實測更小（棘輪會失敗），但目標已達成：改以下限判定，通過
     th = _flagged(tmp_path / "t.json", {"union": {C1: 1, C2: 1}})
@@ -194,8 +190,8 @@ def test_gate_after_the_target_is_reached_uses_k1_k2_as_the_floor_instead_of_the
 @pytest.mark.parametrize(
     "sizes",
     [
-        {C1: (90, 100), C2: (859, 900)},  # 合計 949/1000：少一行
-        {C1: (8999, 10000), C2: (90000, 90000)},  # 單一 crate 89.99%
+        _five((90, 100), (559, 600)),  # 合計 949/1000：少一行
+        _five((8999, 10000), (89700, 89700)),  # 單一 crate 89.99%
     ],
 )
 def test_gate_after_the_target_is_reached_fails_below_the_floor_even_if_a_ratchet_would_pass(tmp_path, capsys, sizes):
@@ -209,7 +205,7 @@ def test_gate_after_the_target_is_reached_fails_below_the_floor_even_if_a_ratche
 
 
 def test_gate_target_reached_flag_cannot_be_withdrawn_relative_to_base(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (95, 100), C2: (860, 900)})
+    lcov = _sized_tree(tmp_path, _five((95, 100), (560, 600)))
     inputs = _both(tmp_path, tmp_path, lcov)
     base_th = _flagged(tmp_path / "base.json", {"union": {C1: 5, C2: 40}})
     cur = _thresholds(tmp_path / "cur.json", {"union": {C1: 5, C2: 40}})  # 拿掉旗標＝退回棘輪，等於放寬
@@ -219,7 +215,7 @@ def test_gate_target_reached_flag_cannot_be_withdrawn_relative_to_base(tmp_path,
 
 
 def test_gate_claiming_the_target_reached_without_meeting_it_fails(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (50, 100), C2: (800, 900)})
+    lcov = _sized_tree(tmp_path, _five((50, 100), (500, 600)))
     th = _flagged(tmp_path / "t.json", {"union": {C1: 50, C2: 100}})
     code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th), capsys)
     assert code == 1, out
@@ -227,7 +223,7 @@ def test_gate_claiming_the_target_reached_without_meeting_it_fails(tmp_path, cap
 
 
 def test_gate_target_reached_flag_with_a_missing_platform_is_insufficient(tmp_path, capsys):
-    lcov = _sized_tree(tmp_path, {C1: (100, 100), C2: (900, 900)})
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
     only_linux = [_platform(tmp_path / "in-linux", tmp_path, "linux", lcov)]
     th = _flagged(tmp_path / "t.json", {"union": {C1: 0, C2: 0}, "linux": {C1: 0, C2: 0}})
     code, out = _run(_gate(tmp_path, only_linux, th, "--allow-missing", "windows"), capsys)
@@ -237,7 +233,7 @@ def test_gate_target_reached_flag_with_a_missing_platform_is_insufficient(tmp_pa
 
 @pytest.mark.parametrize("bad", ["yes", 1, None, []])
 def test_gate_target_reached_flag_must_be_a_boolean(tmp_path, capsys, bad):
-    lcov = _sized_tree(tmp_path, {C1: (100, 100), C2: (900, 900)})
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
     th = _flagged(tmp_path / "t.json", {"union": {C1: 0, C2: 0}}, reached=bad)
     code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th), capsys)
     assert code == 3, out
@@ -266,6 +262,10 @@ def _k5_tree(root: Path) -> dict[str, dict[int, int]]:
     lib.write_text("pub mod arbiter;\npub mod login_fsm;\npub mod wal;\npub mod custody;\n" + lib.read_text(encoding="utf-8"), encoding="utf-8")
     out[f"crates/{C2}/src/lib.rs"] = {ln + 4: c for ln, c in out[f"crates/{C2}/src/lib.rs"].items()}
     _write(root, f"crates/{C2}/src/wal.rs", "pub mod read;\n")
+    for c in (C1, *OTHER_CRATES):
+        rel = f"crates/{c}/src/lib.rs"
+        _write(root, rel, base.FILLER_RS)
+        out[rel] = {2: 1}
     return out
 
 
@@ -273,7 +273,7 @@ def test_k5_list_is_written_per_file_and_function_with_line_numbers_grouped_by_p
     lcov = _k5_tree(tmp_path)
     inputs = _both(tmp_path, tmp_path, lcov)
     rd = tmp_path / "report"
-    code, out = _run(_judge(tmp_path, inputs, (C2,), "--report-dir", str(rd)), capsys)
+    code, out = _run(_judge(tmp_path, inputs, None, "--report-dir", str(rd)), capsys)
     assert code == 1, out
     data = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
     groups = [g["name"] for g in data["groups"]]
@@ -296,7 +296,7 @@ def test_k5_list_excludes_covered_lines(tmp_path, capsys):
     lcov = _k5_tree(tmp_path)
     inputs = _both(tmp_path, tmp_path, lcov)
     rd = tmp_path / "report"
-    _run(_judge(tmp_path, inputs, (C2,), "--report-dir", str(rd)), capsys)
+    _run(_judge(tmp_path, inputs, None, "--report-dir", str(rd)), capsys)
     data = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
     listed = {(f["file"], ln) for g in data["groups"] for f in g["files"] for fn in f["functions"] for ln in fn["lines"]}
     assert (f"crates/{C2}/src/arbiter.rs", 4) not in listed, "已覆蓋的行不得列入"
@@ -325,3 +325,139 @@ def test_no_hundred_percent_judgement_wording_remains_in_tool_docs_or_workflow()
         for phrase in stale:
             assert phrase not in text, f"{f.name} 仍有舊的 100% 判定文字：{phrase}"
     assert "0.25%" in (base.ROOT / "docs" / "rust-coverage-v053.md").read_text(encoding="utf-8"), "豁免上限 0.25% 不變"
+
+
+# --------------------------------------------------------------------------------------
+# 第 2 輪審查回歸：子集合不得宣稱達標（#1）、首次達標須鎖定下限（#8）、分母不以實體行距灌水（#9）
+# --------------------------------------------------------------------------------------
+
+
+def test_subset_crate_selection_never_declares_pass_and_marks_partial_result(tmp_path, capsys):
+    """V053-6639887-1：正式達標判定須核對完整五個 crate；子集合保留診斷但明標「局部結果」、不發 PASS。"""
+    # sw-proto 96/100，sw-core 80/100（低於 K2 90%），其餘 100/100：整包 476/500（95.20%），但 sw-core 未過 K2
+    sizes_fail = {
+        "sw-proto": (96, 100),
+        "sw-pal": (100, 100),
+        "sw-cli": (100, 100),
+        "sw-daemon": (100, 100),
+        "sw-core": (80, 100),
+    }
+    lcov = _sized_tree(tmp_path, sizes_fail)
+    inputs = _both(tmp_path, tmp_path, lcov)
+    # 同一份輸入走完整五個 crate（不帶 --crate）→ 未達目標
+    code_full, out_full = _run(["judge", "--root", str(tmp_path), "--input", str(inputs[0]), "--input", str(inputs[1])], capsys)
+    assert code_full == 1, out_full
+    assert "達標" not in out_full
+    assert "判定：未達 95%／90% 目標" in out_full
+    assert re.search(r"crate sw-core：.*覆蓋率 80\.00%.*距 90% 還差 10 行", out_full), out_full
+    # 同一份輸入走子集合（--crate sw-proto）→ 不可發 PASS，必須明標局部結果，但保留該 crate 的診斷數字
+    code_sub, out_sub = _run(
+        ["judge", "--root", str(tmp_path), "--crate", "sw-proto", "--input", str(inputs[0]), "--input", str(inputs[1])],
+        capsys,
+    )
+    assert code_sub == 3, out_sub
+    assert "達標" not in out_sub
+    assert "局部結果" in out_sub
+    assert "判定：證據不足" in out_sub
+    assert re.search(r"crate sw-proto：總行數 100，覆蓋 96，未覆蓋 4.*覆蓋率 96\.00%", out_sub), out_sub
+    # 即使整包五個 crate 全過，子集合呼叫仍不得發整包 PASS，gate 亦同
+    ok_root = tmp_path / "all_pass"
+    sizes_pass = {**sizes_fail, "sw-core": (90, 100)}  # 486/500＝97.20%，所有 crate ≥90%
+    lcov_pass = _sized_tree(ok_root, sizes_pass)
+    inputs_pass = _both(tmp_path / "pass_in", ok_root, lcov_pass)
+    c_full_ok, o_full_ok = _run(["judge", "--root", str(ok_root), "--input", str(inputs_pass[0]), "--input", str(inputs_pass[1])], capsys)
+    assert c_full_ok == 0, o_full_ok
+    assert "判定：達標" in o_full_ok
+    c_sub_ok, o_sub_ok = _run(
+        ["judge", "--root", str(ok_root), "--crate", "sw-proto", "--input", str(inputs_pass[0]), "--input", str(inputs_pass[1])],
+        capsys,
+    )
+    assert c_sub_ok == 3, o_sub_ok
+    assert "達標" not in o_sub_ok
+    assert "局部結果" in o_sub_ok
+    th_sub = _flagged(tmp_path / "th_sub.json", {"union": {c: 10 for c in FIVE_CRATES}}, reached=True)
+    c_gate_sub, o_gate_sub = _run(
+        ["gate", "--root", str(ok_root), "--crate", "sw-proto", "--thresholds", str(th_sub), "--input", str(inputs_pass[0]), "--input", str(inputs_pass[1])],
+        capsys,
+    )
+    assert c_gate_sub == 3, o_gate_sub
+    assert "達標" not in o_gate_sub
+    assert "局部結果" in o_gate_sub
+
+
+def test_gate_first_time_reaching_target_requires_registering_target_reached_flag(tmp_path, capsys):
+    """V053-6639887-8：兩平台完整且首次達標時，未登記 target_reached:true 不得放行，防止下一版刪覆蓋行跌破 95%。"""
+    sizes_95 = {c: (95, 100) for c in FIVE_CRATES}  # 475/500＝95.00%，每個 crate 95%
+    lcov = _sized_tree(tmp_path, sizes_95)
+    inputs = _both(tmp_path, tmp_path, lcov)
+    unflagged = _thresholds(tmp_path / "unflagged.json", {"union": {c: 5 for c in FIVE_CRATES}})
+    code, out = _run(
+        ["gate", "--root", str(tmp_path), "--thresholds", str(unflagged), "--input", str(inputs[0]), "--input", str(inputs[1])],
+        capsys,
+    )
+    assert code == 1, out
+    assert "target_reached" in out
+    assert "門檻（棘輪）：失敗" in out
+    # 同一變更登記 target_reached: true → 放行
+    locked = _flagged(tmp_path / "locked.json", {"union": {c: 5 for c in FIVE_CRATES}}, reached=True)
+    code_ok, out_ok = _run(
+        ["gate", "--root", str(tmp_path), "--thresholds", str(locked), "--input", str(inputs[0]), "--input", str(inputs[1])],
+        capsys,
+    )
+    assert code_ok == 0, out_ok
+    assert "門檻（下限）：通過" in out_ok
+    # 下一版刪一條已覆蓋行（474/499＝94.98%，未覆蓋數仍為 5）→ 鎖住後必失敗
+    next_root = tmp_path / "next"
+    sizes_drop = {**sizes_95, "sw-core": (94, 99)}
+    lcov_drop = _sized_tree(next_root, sizes_drop)
+    inputs_drop = _both(tmp_path / "next_in", next_root, lcov_drop)
+    code_drop, out_drop = _run(
+        ["gate", "--root", str(next_root), "--thresholds", str(locked), "--input", str(inputs_drop[0]), "--input", str(inputs_drop[1])],
+        capsys,
+    )
+    assert code_drop == 1, out_drop
+    assert "門檻（下限）：失敗" in out_drop
+    assert "達標" not in out_drop
+
+
+def test_denominator_uses_llvm_executable_lines_and_still_names_blind_and_not_test_fakes(tmp_path, capsys):
+    """V053-6639887-9：正式分母為 LLVM coverage map 可執行行聯集；盲區與 cfg(not(test-fakes)) 具名列出但不以實體行距灌水。"""
+    sizes = {
+        "sw-proto": (90, 100),
+        "sw-pal": (100, 100),
+        "sw-cli": (100, 100),
+        "sw-daemon": (100, 100),
+        "sw-core": (560, 600),
+    }  # 合計恰好 950/1000＝95.00%，每個 crate ≥90%
+    lcov = _sized_tree(tmp_path, sizes)
+    lib = tmp_path / "crates/sw-core/src/lib.rs"
+    text = lib.read_text(encoding="utf-8")
+    # 加上未進 --all-features map 的 cfg(not(test-fakes)) 區塊（含註解）與未實例化的泛型盲區函式
+    gap = (
+        '    #[cfg(not(feature = "test-fakes"))]\n'
+        "    {\n"
+        "        // 區塊內多寫註解不應拉低正式覆蓋率\n"
+        "        // 第二行註解\n"
+        "        let _only_real = 1;\n"
+        "    }\n"
+    )
+    blind = "\npub fn blind_generic<T>(x: T) -> T {\n    // 未實例化泛型\n    x\n}\n"
+    lib.write_text(text[: text.rindex("}")] + gap + "}\n" + blind, encoding="utf-8")
+    inputs = _both(tmp_path, tmp_path, lcov)
+    rd = tmp_path / "report"
+    code, out = _run(
+        ["judge", "--root", str(tmp_path), "--input", str(inputs[0]), "--input", str(inputs[1]), "--report-dir", str(rd)],
+        capsys,
+    )
+    assert code == 0, out
+    assert "判定：達標" in out
+    assert "合計：總行數 1000，覆蓋 950，未覆蓋 50，覆蓋率 95.00%，距 95% 還差 0 行" in out, out
+    assert "blind_generic" in out
+    assert 'cfg(not(feature = "test-fakes"))' in out
+    rep = json.loads((rd / "report.json").read_text(encoding="utf-8"))
+    k5_data = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    assert rep["numbers"]["denominator"] == 1000
+    assert k5_data["totals"]["denominator"] == 1000
+    assert any(b["function"] == "blind_generic" for b in rep["blind_functions"])
+    assert len(rep["not_test_fakes_sites"]) == 1
+

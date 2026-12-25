@@ -135,7 +135,7 @@ def render_md(data: dict) -> str:
             lines.append("")
     gap = data["denominator_gap"]
     if gap["blind_functions"] or gap["not_test_fakes_sites"]:
-        lines += ["## 分母缺口（量不到，以未覆蓋計入目標判定）", ""]
+        lines += ["## 未納入分母的區段（不在 --all-features coverage map 內，具名列出供追蹤）", ""]
         lines += [f"- 盲區函式 `{b['file']}:{b['start']}-{b['end']}` `{b['function']}`" for b in gap["blind_functions"]]
         lines += [f"- cfg(not(test-fakes)) 產品碼 `{s['file']}:{s['start']}-{s['end']}`" for s in gap["not_test_fakes_sites"]]
         lines.append("")

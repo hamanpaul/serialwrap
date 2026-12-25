@@ -98,7 +98,9 @@ class Verdict:
     ratchet_problems: list[str] = field(default_factory=list)
     basis: str = ""
     have_numbers: bool = False
-    gap: dict[str, int] = field(default_factory=dict)  # crate → 分母缺口行數（盲區函式＋cfg(not(test-fakes)) 產品碼；以未覆蓋計）
+    partial_crates: bool = False  # True＝只評估了五個 K1 crate 的子集合（或含非 K1 crate），僅供局部診斷、不得發整包 PASS
+    missing_crates: list[str] = field(default_factory=list)
+    extra_crates: list[str] = field(default_factory=list)
     base_ref: str = ""  # K3：PR 模式的 base 參照（空字串＝非 PR 模式，不檢查 K3）
     k3_changed: int = 0  # K3：改動且在分母內的行數
     k3_moved: int = 0  # K3：被判定為搬移而略過的行數
@@ -108,24 +110,29 @@ class Verdict:
     floor_problems: list[str] = field(default_factory=list)
 
     def crate_denominator(self, crate: str) -> int:
-        """目標判定用的分母：量到的可執行行＋分母缺口（缺口一律當未覆蓋，寧可判未達也不讓它無聲變成達標）。"""
+        """目標判定用的分母：LLVM coverage map 記錄的可執行行聯集（與 K1、K5 同分母）。"""
         cc = self.crates.get(crate)
-        return (cc.denominator if cc else 0) + self.gap.get(crate, 0)
+        return cc.denominator if cc else 0
 
     @property
     def total_denominator(self) -> int:
-        return self.total.denominator + sum(self.gap.values())
+        return self.total.denominator
 
     @property
     def k1_met(self) -> bool:
         return target_met(self.total.covered, self.total_denominator, TARGET_TOTAL_PCT)
 
     def k2_unmet(self) -> list[str]:
-        return [c for c, cc in self.crates.items() if not target_met(cc.covered, self.crate_denominator(c), TARGET_CRATE_PCT)]
+        check = DEFAULT_CRATES if not self.partial_crates else tuple(self.crates)
+        return [
+            c
+            for c in check
+            if not target_met(self.crates[c].covered if c in self.crates else 0, self.crate_denominator(c), TARGET_CRATE_PCT)
+        ]
 
     @property
     def target_met(self) -> bool:
-        return self.have_numbers and self.k1_met and not self.k2_unmet()
+        return not self.partial_crates and self.have_numbers and self.k1_met and not self.k2_unmet()
 
     @property
     def exit_code(self) -> int:
@@ -269,6 +276,20 @@ def evaluate(
     base_ref: str | None = None,
 ) -> Verdict:
     v = Verdict(mode=mode)
+    missing_crates = [c for c in DEFAULT_CRATES if c not in crates]
+    extra_crates = [c for c in crates if c not in DEFAULT_CRATES]
+    v.missing_crates = missing_crates
+    v.extra_crates = extra_crates
+    v.partial_crates = bool(missing_crates or extra_crates)
+    if v.partial_crates:
+        parts: list[str] = []
+        if missing_crates:
+            parts.append(f"缺少 {'、'.join(missing_crates)}")
+        if extra_crates:
+            parts.append(f"含非 K1 crate {'、'.join(extra_crates)}")
+        v.evidence.append(
+            f"局部結果（僅納入 {'、'.join(crates) or '無'}；{'，'.join(parts)}）：正式通過判定須核對完整五個 crate，不作整包 PASS"
+        )
     scan = scan or scan_tree(root, crates)
     plats: dict[str, Platform] = {}
     # 只有 gate 且明確 --allow-missing 的平台，才可把「自己表明量測沒成功」的輸入降為未量（K7）；judge 一律當證據問題
@@ -472,11 +493,6 @@ def evaluate(
     v.not_fakes = [(s.file, s.start, s.end) for s in scan.not_test_fakes]
     if base_ref:
         _k3(v, root, base_ref, crates, scan, counts, covered, valid, union_files)
-    # 分母缺口（盲區函式、cfg(not(test-fakes)) 產品碼）不在 coverage map 內：以未覆蓋計入目標判定的分母（最壞情況）
-    for rel, _name, a, b in v.blind:
-        v.gap[rel.split("/")[1]] = v.gap.get(rel.split("/")[1], 0) + (b - a + 1)
-    for rel, a, b in v.not_fakes:
-        v.gap[rel.split("/")[1]] = v.gap.get(rel.split("/")[1], 0) + (b - a + 1)
     if plats:
         for c in crates:
             if v.crates[c].denominator == 0:
@@ -646,6 +662,12 @@ def _gate(v: Verdict, crates: tuple[str, ...], thresholds_path: Path | None, bas
                 v.ratchet.append(f"crate {c}：淨未覆蓋 {net} 超過登記的 {reg}")
             else:
                 v.ratchet.append(f"crate {c}：淨未覆蓋 {net} ≤ 登記的 {reg}" + ("（可往下調）" if net < reg else ""))
+        if not v.provisional and not v.partial_crates and v.target_met:
+            failed = True
+            v.ratchet_problems.append(
+                f"兩平台完整覆蓋率已達 {TARGET_TOTAL_PCT}%／{TARGET_CRATE_PCT}% 目標，"
+                f"必須於同一變更在門檻檔登記 target_reached: true 以鎖定下限（K4），不得維持棘輪放行"
+            )
     if base_path is not None:
         base, berr = _load_thresholds(base_path)
         if base is None:
@@ -676,7 +698,7 @@ def render(v: Verdict) -> str:
     label = {
         "PASS": f"判定：達標（合併 ≥{TARGET_TOTAL_PCT}% 且每個 crate ≥{TARGET_CRATE_PCT}%）",
         "FAIL": f"判定：未達 {TARGET_TOTAL_PCT}%／{TARGET_CRATE_PCT}% 目標",
-        "INSUFFICIENT": "判定：證據不足",
+        "INSUFFICIENT": "判定：證據不足（局部結果）" if v.partial_crates else "判定：證據不足",
     }[v.status]
     out.append(label)
     for n in v.missing:
@@ -687,7 +709,11 @@ def render(v: Verdict) -> str:
         out.append("證據問題：")
         out.extend(f"  - {e}" for e in v.evidence)
     scope = ""
-    if v.provisional:
+    if v.partial_crates and v.provisional:
+        scope = f"[局部結果，僅含 {'＋'.join(v.crates) or '無'}；僅 {'＋'.join(v.present)}，非整包總數]"
+    elif v.partial_crates:
+        scope = f"[局部結果，僅含 {'＋'.join(v.crates) or '無'}，非整包總數]"
+    elif v.provisional:
         scope = f"[僅 {'＋'.join(v.present)}，非總數]"
     elif v.status == "INSUFFICIENT":
         scope = "[證據不足，僅供參考，不是總數]"
@@ -730,14 +756,12 @@ def render(v: Verdict) -> str:
                 f"未覆蓋且未登記理由 {len(v.k3_violations)} 行"
             )
         out.extend(f"  ! 目標 K3 違規 {f}:{ln}" for f, ln in v.k3_violations)
-    if v.gap:
-        out.append("分母缺口（以未覆蓋計入上列行數）：" + "、".join(f"{c} {n} 行" for c, n in sorted(v.gap.items())))
     if v.blind:
-        out.append(f"未被 coverage map 記錄的產品碼函式：{len(v.blind)} 個（疑似從未實例化的泛型，覆蓋率看不出來；函式範圍的行數以未覆蓋計入目標判定）")
+        out.append(f"未被 coverage map 記錄的產品碼函式：{len(v.blind)} 個（疑似從未實例化的泛型，不在 LLVM coverage map 內，未計入上列分母）")
         out.extend(f"  - {f}:{a}-{b} {n}" for f, n, a, b in v.blind[:20])
     if v.not_fakes:
         lines = sum(b - a + 1 for _, a, b in v.not_fakes)
-        out.append(f"分母缺口：{len(v.not_fakes)} 處 cfg(not(feature = \"test-fakes\")) 產品碼（約 {lines} 行）在 --all-features 量測下不會編譯，未納入分母；以未覆蓋計入目標判定")
+        out.append(f"未納入分母：{len(v.not_fakes)} 處 cfg(not(feature = \"test-fakes\")) 產品碼（約 {lines} 實體行）在 --all-features 量測下不會編譯，具名列出供另行建置量測")
     if v.mode == "gate":
         if v.floor_status:
             out.append(f"門檻（下限）：{v.floor_status}（目標已達成，改以 K1 合併 ≥{TARGET_TOTAL_PCT}%、K2 每個 crate ≥{TARGET_CRATE_PCT}% 為下限）")

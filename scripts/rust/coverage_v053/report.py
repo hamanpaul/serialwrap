@@ -18,6 +18,7 @@ def write_report(v: Verdict, out_dir: Path) -> list[Path]:
         "present_platforms": v.present,
         "missing_platforms": v.missing,
         "provisional": v.provisional,
+        "partial_crates": v.partial_crates,
         "numbers": {
             "denominator": v.total.denominator,
             "covered": v.total.covered,

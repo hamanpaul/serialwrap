@@ -57,7 +57,7 @@ def _k3_commit(root: Path) -> None:
 
 def _k3_judge(tmp: Path, root: Path, lcov: dict, capsys, *extra: str, platforms: str = "both") -> tuple[int, str]:
     inputs = _both(tmp, root, lcov) if platforms == "both" else [_platform(tmp / "in-linux", root, "linux", lcov)]
-    return _run(_judge(root, inputs, (C1, C2), "--base-ref", "base", *extra), capsys)
+    return _run(_judge(root, inputs, None, "--base-ref", "base", *extra), capsys)
 
 
 PAD = _fn("pad", _stmts("pad", 995))  # 墊高分母：整體覆蓋率與 0.25% 豁免上限不受單行影響
@@ -65,20 +65,24 @@ CORE_BASE = _fn("keep", _stmts("k", 60))
 
 
 def _k3_files(extra_c2: str = "") -> dict[str, str]:
-    return {
+    files = {
         f"crates/{C1}/src/lib.rs": PAD,
         f"crates/{C2}/src/lib.rs": CORE_BASE + extra_c2,
         "docs/readme.md": "舊\n",
     }
+    for c in base.OTHER_CRATES:
+        files[f"crates/{c}/src/lib.rs"] = _fn("ok", "    let o = 1;\n")
+    return files
 
 
 def test_k3_changed_uncovered_executable_line_without_a_reason_fails_and_names_file_and_line(tmp_path, capsys):
     _k3_setup(tmp_path, _k3_files())
-    core = tmp_path / f"crates/{C2}/src/lib.rs"
+    core_rel = f"crates/{C2}/src/lib.rs"
+    core = tmp_path / core_rel
     core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
     _k3_commit(tmp_path)
     ln = next(i for i, t in enumerate(core.read_text(encoding="utf-8").split("\n"), 1) if "let k3" in t)
-    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), f"crates/{C2}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C2}/src/lib.rs", {ln})}
+    lcov = _k3_lcov(tmp_path, core_rel, _lcov_of(tmp_path, core_rel, {ln}))
     code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
     assert code == 1, out
     assert "達標" not in out
@@ -88,10 +92,11 @@ def test_k3_changed_uncovered_executable_line_without_a_reason_fails_and_names_f
 
 def test_k3_changed_line_that_is_covered_passes(tmp_path, capsys):
     _k3_setup(tmp_path, _k3_files())
-    core = tmp_path / f"crates/{C2}/src/lib.rs"
+    core_rel = f"crates/{C2}/src/lib.rs"
+    core = tmp_path / core_rel
     core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
     _k3_commit(tmp_path)
-    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), f"crates/{C2}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C2}/src/lib.rs")}
+    lcov = _k3_lcov(tmp_path, core_rel)
     code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
     assert code == 0, out
     assert "判定：達標" in out
@@ -99,13 +104,14 @@ def test_k3_changed_line_that_is_covered_passes(tmp_path, capsys):
 
 def test_k3_changed_uncovered_line_with_a_registered_reason_passes(tmp_path, capsys):
     _k3_setup(tmp_path, _k3_files())
-    core = tmp_path / f"crates/{C2}/src/lib.rs"
+    core_rel = f"crates/{C2}/src/lib.rs"
+    core = tmp_path / core_rel
     core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
     _k3_commit(tmp_path)
     text = core.read_text(encoding="utf-8").split("\n")
     ln = next(i for i, t in enumerate(text, 1) if "let k3" in t)
-    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), f"crates/{C2}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C2}/src/lib.rs", {ln})}
-    ex = _exemptions(tmp_path / "ex.json", [_entry(f"crates/{C2}/src/lib.rs", "keep", text[ln - 1], category="unreachable_defensive", reason="示範：不可達的防禦行")])
+    lcov = _k3_lcov(tmp_path, core_rel, _lcov_of(tmp_path, core_rel, {ln}))
+    ex = _exemptions(tmp_path / "ex.json", [_entry(core_rel, "keep", text[ln - 1], category="unreachable_defensive", reason="示範：不可達的防禦行")])
     code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys, "--exemptions", str(ex))
     assert code == 0, out
     assert "K3" in out and "未登記理由 0 行" in out
@@ -116,7 +122,7 @@ def test_k3_pr_without_any_change_under_crates_src_is_not_affected(tmp_path, cap
     (tmp_path / "docs/readme.md").write_text("新\n", encoding="utf-8")
     _k3_commit(tmp_path)
     core_rel = f"crates/{C2}/src/lib.rs"
-    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), core_rel: _lcov_of(tmp_path, core_rel, {2, 3})}  # 既有未覆蓋行不算本 PR 的錯
+    lcov = _k3_lcov(tmp_path, core_rel, _lcov_of(tmp_path, core_rel, {2, 3}))  # 既有未覆蓋行不算本 PR 的錯
     code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
     assert code == 0, out
     assert "沒有改到 crates/*/src" in out
@@ -128,6 +134,9 @@ def _all_uncovered(root: Path, rel: str) -> dict[int, int]:
 
 def _k3_lcov(root: Path, core_rel: str | None = None, core: dict[int, int] | None = None, **others: dict[int, int]) -> dict:
     lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(root, f"crates/{C1}/src/lib.rs")}
+    for c in base.OTHER_CRATES:
+        rel = f"crates/{c}/src/lib.rs"
+        lcov[rel] = _lcov_of(root, rel)
     if core_rel is not None:
         lcov[core_rel] = core if core is not None else _lcov_of(root, core_rel)
     for rel, cov in others.items():
@@ -263,7 +272,7 @@ def test_k3_unresolvable_base_ref_is_insufficient_not_silently_skipped(tmp_path,
     _k3_setup(tmp_path, _k3_files())
     lcov = _k3_lcov(tmp_path, f"crates/{C2}/src/lib.rs")
     inputs = _both(tmp_path, tmp_path, lcov)
-    code, out = _run(_judge(tmp_path, inputs, (C1, C2), "--base-ref", "no-such-ref"), capsys)
+    code, out = _run(_judge(tmp_path, inputs, None, "--base-ref", "no-such-ref"), capsys)
     assert code == 3, out
     assert "達標" not in out
     assert "no-such-ref" in out
@@ -276,7 +285,10 @@ def test_k3_gate_fails_on_violations_even_when_the_ratchet_passes(tmp_path, caps
     core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
     _k3_commit(tmp_path)
     ln = next(i for i, t in enumerate(core.read_text(encoding="utf-8").split("\n"), 1) if "let k3" in t)
-    lcov = _k3_lcov(tmp_path, core_rel, {**_lcov_of(tmp_path, core_rel), ln: 0})
+    # 留 10 行既有未覆蓋（sw-core < 90%），確保在達標前棘輪階段驗證 K3 獨立攔截
+    base_cov = _lcov_of(tmp_path, core_rel)
+    uncovered = {ln, *sorted(base_cov)[10:20]}
+    lcov = _k3_lcov(tmp_path, core_rel, {k: (0 if k in uncovered else v) for k, v in base_cov.items()})
     th = _thresholds(tmp_path / "t.json", {"union": {C1: 100, C2: 100}})
     code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th, "--base-ref", "base"), capsys)
     assert code == 1, out
