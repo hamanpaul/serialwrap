@@ -21,7 +21,8 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--input", action="append", default=[], help="平台輸出目錄（內含 lcov.info 與 meta.json；可重複）")
     p.add_argument("--exemptions", help="豁免登記檔（預設 <root>/%s/exemptions.json，不存在則視為沒有豁免）" % DATA_DIR)
     p.add_argument("--allow-dirty", action="store_true", help="容許量測時工作樹不乾淨（僅開發用；CI 不得使用）")
-    p.add_argument("--report-dir", help="寫出 report.json／lines.tsv／report.md")
+    p.add_argument("--report-dir", help="寫出 report.json／lines.tsv／report.md／k5-uncovered.{json,md}")
+    p.add_argument("--base-ref", help="PR 模式（K3）：與此 base 參照比對，改動的可執行行未覆蓋又沒有登記理由即失敗；不給則不檢查 K3")
 
 
 def _default(root: Path, given: str | None, name: str) -> Path | None:
@@ -44,6 +45,7 @@ def _judge_like(args: argparse.Namespace, mode: str) -> int:
         base_thresholds_path=Path(args.base_thresholds) if getattr(args, "base_thresholds", None) else None,
         allow_dirty=args.allow_dirty,
         allow_missing=tuple(getattr(args, "allow_missing", None) or ()),
+        base_ref=args.base_ref,
     )
     sys.stdout.write(render(v))
     if args.report_dir:

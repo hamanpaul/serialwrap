@@ -14,6 +14,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import changed as chg
 from . import exemptions as ex
 from .lcovfile import STRAY_PROBLEM_MARK, parse_lcov
 from .rustsrc import DEFAULT_CRATES, TreeScan, scan_tree
@@ -265,6 +266,7 @@ def evaluate(
     allow_dirty: bool = False,
     allow_missing: tuple[str, ...] = (),
     scan: TreeScan | None = None,
+    base_ref: str | None = None,
 ) -> Verdict:
     v = Verdict(mode=mode)
     scan = scan or scan_tree(root, crates)
@@ -468,6 +470,8 @@ def evaluate(
                 if not any(f.start <= ln <= f.end for ln in lines_sorted):
                     v.blind.append((rel, f.name, f.start, f.end))
     v.not_fakes = [(s.file, s.start, s.end) for s in scan.not_test_fakes]
+    if base_ref:
+        _k3(v, root, base_ref, crates, scan, counts, covered, valid, union_files)
     # 分母缺口（盲區函式、cfg(not(test-fakes)) 產品碼）不在 coverage map 內：以未覆蓋計入目標判定的分母（最壞情況）
     for rel, _name, a, b in v.blind:
         v.gap[rel.split("/")[1]] = v.gap.get(rel.split("/")[1], 0) + (b - a + 1)
@@ -483,10 +487,50 @@ def evaluate(
     elif v.provisional:
         v.status = "INSUFFICIENT"  # 缺平台：總數不成立
     else:
-        v.status = "PASS" if (not v.exemption_problems and v.target_met) else "FAIL"
+        v.status = "PASS" if (not v.exemption_problems and not v.k3_violations and v.target_met) else "FAIL"
     if mode == "gate":
         _gate(v, crates, thresholds_path, base_thresholds_path)
     return v
+
+
+def _k3(
+    v: Verdict,
+    root: Path,
+    base_ref: str,
+    crates: tuple[str, ...],
+    scan: TreeScan,
+    counts: dict,
+    covered: dict,
+    valid: dict,
+    union_files: set[str],
+) -> None:
+    """K3：相對 base 新增或修改的產品行必須被測到，測不到的要逐行登記理由（沿用豁免格式）。"""
+    v.base_ref = base_ref
+    cs = chg.compute(root, base_ref, crates, {rel: scan.sha256(rel) for rel in scan.files})
+    v.evidence.extend(cs.errors)
+    if cs.errors:
+        return
+    v.k3_moved = sum(len(x) for x in cs.moved.values())
+    undecidable: list[str] = []
+    for rel in sorted(cs.lines):
+        if rel not in scan.files:
+            continue
+        if v.missing and rel not in union_files and not scan.file_excluded(rel):
+            undecidable.append(rel)  # 有改動的產品檔不在已量到的平台 lcov 內：缺的平台也許才會編譯它
+        for ln in sorted(cs.lines[rel]):
+            key = (rel, ln)
+            if key not in counts:
+                continue  # 註解、測試碼或非可執行行
+            v.k3_changed += 1
+            if covered[key] or key in valid:
+                continue
+            v.k3_violations.append(key)
+    if v.missing and (v.k3_violations or undecidable):
+        names = "、".join(LABEL[n] for n in v.missing)
+        why = f"改動行未覆蓋的有 {len(v.k3_violations)} 行" if v.k3_violations else f"改動的檔案 {', '.join(undecidable[:3])} 不在已量到的平台資料內"
+        v.evidence.append(f"K3 無法判定：{names} 未量，{why}（缺平台一律證據不足）")
+    if not cs.touched_src:
+        v.notes.append("K3：沒有改到 crates/*/src 的產品行，不適用")
 
 
 def _load_thresholds(path: Path | None) -> tuple[dict[str, dict[str, int]] | None, list[str]]:
@@ -677,6 +721,15 @@ def render(v: Verdict) -> str:
             f"覆蓋率 {_pct(cc.covered, den)}，距 {TARGET_TOTAL_PCT}% 還差 {lines_short(cc.covered, den, TARGET_TOTAL_PCT)} 行，"
             f"距 {TARGET_CRATE_PCT}% 還差 {lines_short(cc.covered, den, TARGET_CRATE_PCT)} 行"
         )
+    if v.base_ref:
+        if v.k3_changed == 0 and not v.k3_violations and not v.k3_moved and not v.evidence:
+            out.append(f"K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 0 行，未登記理由 0 行")
+        else:
+            out.append(
+                f"K3（PR 模式，base {v.base_ref}）：改動且在分母內的可執行行 {v.k3_changed} 行，略過搬移 {v.k3_moved} 行，"
+                f"未覆蓋且未登記理由 {len(v.k3_violations)} 行"
+            )
+        out.extend(f"  ! K3 違規 {f}:{ln}" for f, ln in v.k3_violations)
     if v.gap:
         out.append("分母缺口（以未覆蓋計入上列行數）：" + "、".join(f"{c} {n} 行" for c, n in sorted(v.gap.items())))
     if v.blind:
