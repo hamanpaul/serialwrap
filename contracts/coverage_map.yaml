@@ -1521,6 +1521,51 @@ entries:
     - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_expired_lease_evaluated_before_dequeue
     - cargo:sw-core::i325_boot_interrupt_lease::i325_r9_human_owner_unchanged_with_allow_attached
     owner_phase: P7
+  bc:BC-39:
+    nodeids:
+    - cargo:sw-core::i329_hub_keep::l1_close_all_except_keeps_listed_console
+    - cargo:sw-core::i329_hub_keep::l1_kept_console_adopted_after_close_all_except
+    - cargo:sw-core::i329_hub_keep::l1_kept_console_closed_by_later_close_all
+    - cargo:sw-core::i329_hub_keep::l1_plain_close_all_after_except_closes_everything
+    - cargo:sw-core::i329_hub_keep::l1_two_except_requests_intersect
+    - cargo:sw-core::i329_hub_keep::l2_close_all_except_never_blocks_on_stalled_hub
+    - cargo:sw-core::i329_hub_keep::l3_input_barrier_drains_unread_pty_input
+    - cargo:sw-core::i329_hub_keep::l3_input_barrier_without_consoles_and_coalesced
+    - cargo:sw-core::i329_release_keeps_pty::l1_console_within_attach_grace_retained
+    - cargo:sw-core::i329_release_keeps_pty::l1_held_kept_unheld_closed
+    - cargo:sw-core::i329_release_keeps_pty::l1_one_held_console_retained_unchanged
+    - cargo:sw-core::i329_release_keeps_pty::l1_rerelease_while_released_keeps_retained
+    - cargo:sw-core::i329_release_keeps_pty::l1_scan_failure_retains_all_pty
+    - cargo:sw-core::i329_release_keeps_pty::l1_two_held_consoles_retained_in_order
+    - cargo:sw-core::i329_release_keeps_pty::l3_idempotent_release_does_not_resend_notice
+    - cargo:sw-core::i329_release_keeps_pty::l3_notice_fields_sanitized_and_capped
+    - cargo:sw-core::i329_release_keeps_pty::l3_released_console_notice_and_input_dropped_not_replayed
+    - cargo:sw-core::i329_release_keeps_pty::l4_attach_fails_then_succeeds_console_kept
+    - cargo:sw-core::i329_release_keeps_pty::l4_attach_oserror_then_success_keeps_console
+    - cargo:sw-core::i329_release_keeps_pty::l4_attach_reuses_retained_pty_and_vtty
+    - cargo:sw-core::i329_release_keeps_pty::l4_held_sentinel_keeps_vtty_and_discards_new_sentinel
+    - cargo:sw-core::i329_release_keeps_pty::l4_sentinel_detached_before_release_registers_new_sentinel_on_reclaim
+    - cargo:sw-core::i329_release_keeps_pty::l4_session_attach_in_released_leaves_retained_console
+    - cargo:sw-core::i329_release_keeps_pty::l4_unheld_sentinel_kept_with_held_console_vtty_unchanged
+    - cargo:sw-core::i329_release_keeps_pty::l5_old_lease_invalid_and_raw_owner_restored_on_same_console
+    - cargo:sw-core::i329_release_keeps_pty::l6_all_leave_while_released_then_attach_same_as_today
+    - cargo:sw-core::i329_release_keeps_pty::l6_leave_and_reopen_same_pts_kept
+    - cargo:sw-core::i329_release_keeps_pty::l6_retained_console_reaped_after_reclaim_leaves_live_vtty
+    - cargo:sw-core::i329_release_keeps_pty::l6_sentinel_left_while_released_kept_with_other_held_console
+    - cargo:sw-core::i329_release_keeps_pty::l7_no_console_release_and_attach_json_unchanged
+    - cargo:sw-core::i329_release_keeps_pty::l7_unheld_sentinel_release_and_attach_json_unchanged
+    - cargo:sw-core::i329_release_keeps_pty::l8_clear_and_hotplug_while_released_keep_retained
+    - cargo:sw-core::i329_release_keeps_pty::l8_clear_with_preserved_non_internal_console_still_discards_sentinel
+    - cargo:sw-core::i329_release_keeps_pty::l8_nonrelease_paths_console_handling_unchanged
+    - cargo:sw-core::i329_release_keeps_pty::l9_tcp_console_still_closed_on_release
+    - cargo:sw-daemon::i329_release_keeps_pty_daemon::i329_daemon_release_attach_keeps_same_pty_fd_bidirectional
+    - cargo:sw-daemon::i329_release_keeps_pty_daemon::i329_daemon_retained_console_killed_after_reclaim_leaves_live_vtty
+    - cargo:sw-daemon::i329_release_keeps_pty_daemon::i329_daemon_unheld_sentinel_kept_with_router_console_vtty_unchanged
+    - cargo:sw-daemon::i329_release_keeps_pty_rig::l1_l4_release_before_adopt_keeps_held_pty_and_reclaims
+    - cargo:sw-daemon::i329_release_keeps_pty_rig::l2_release_completes_while_console_hub_stalled
+    - cargo:sw-daemon::i329_release_keeps_pty_rig::l3_input_typed_while_released_never_reaches_uart
+    - cargo:sw-daemon::i329_release_keeps_pty_rig::l8_clear_and_replug_while_released_no_fd_or_hub_leak
+    owner_phase: P7
   bc:BC-40:
     nodeids:
     - cargo:sw-core::i384_rebound_convergence::i384_close_blocked_alone_never_parks_attaching
@@ -4348,6 +4393,7 @@ l1_only_approvals:
   "bc:BC-36": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-36 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-37": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-37 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-38": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-38 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-39": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-39 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-40": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-40 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
