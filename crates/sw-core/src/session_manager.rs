@@ -2649,6 +2649,21 @@ impl Shared {
         });
     }
 
+    /// issue 329（BC-39 L1）：release 前的 console 持有者判定。release 走 safety lane（優先於 control lane），快照必須同樣
+    /// 經 safety lane 送出才會排在 release 之前；送不出去（lane 滿）時沿用既有判定（從未掃描視為有人開著，保留）。
+    fn send_console_scan_before_release(&self, sid: &str) {
+        let Some(actor) = self.actor_of(sid) else {
+            return;
+        };
+        let scan = self.console_snapshot();
+        #[cfg(feature = "test-fakes")]
+        lock(&self.rpc_console_scans).push((sid.to_string(), scan.taken_at));
+        let _ = actor.safety.try_send(ControlEvent::ConsoleScan {
+            scan,
+            source: crate::human_console::ScanSource::Rpc,
+        });
+    }
+
     /// 計畫 C1（Q6）：同一份快照先送給全部 `sids`，之後才逐一查狀態。邊送邊查會讓後面的 session 收到更早取的快照，
     /// 並可能覆蓋 hub 在這段期間送進去、較新的掃描結果。沒有 session 時不掃描。
     fn send_console_scan_all(&self, sids: &[String]) {
@@ -8482,6 +8497,11 @@ impl EffectExecutor for ManagerExec {
                     hub.close_all();
                 }
             }
+            Effect::ConsoleCloseAllExcept { keep } => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.close_all_except(&keep);
+                }
+            }
             Effect::ConsoleAdopt {
                 ..
             } => unreachable!("ConsoleAdopt 必須經 execute_with_feedback 處理"),
@@ -9257,10 +9277,15 @@ impl SessionManager {
                 | SessionRequest::InteractiveOpen { .. }
                 | SessionRequest::FileTransfer(_)
                 | SessionRequest::FileTransferAdmitted { .. }
+                | SessionRequest::DeviceAttachRouted { .. }
         ) {
             // 07 D-09：session 摘要與 interactive_open（Python `_refresh_interactive_locked` 即時掃 peer）前先更新 console peer 判定。
             // P8 Task 6：file.* 的 manager 層同樣先 `_refresh_interactive_locked`（human lease 的 peer 判定）。
+            // issue 329（BC-39 L4、L6）：device.attach 收回時依最新判定處理 release 保留的 console。
             self.shared.send_console_scan(sid);
+        }
+        if is_release {
+            self.shared.send_console_scan_before_release(sid);
         }
         let result = if is_release {
             // T-1：RPC 進入時先算絕對期限，隨 request 傳入 actor，再記在被等待的對象上；actor 受理較晚不會重設期限。

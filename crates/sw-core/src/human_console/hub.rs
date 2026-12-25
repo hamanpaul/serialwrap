@@ -92,6 +92,9 @@ pub struct HubCritical {
     /// ≤ console 數。
     pub close: Vec<String>,
     pub close_all: bool,
+    /// issue 329（BC-39 L1）：待處理的 close-all 要保留的 client（`None`＝全部關閉）。多筆請求合併：任一筆不保留即全部
+    /// 關閉，都帶保留清單時取交集。
+    pub close_all_keep: Option<Vec<String>>,
     /// 自上次取出以來的 close_all 請求數（hub 累加為已處理的 close 世代）。
     pub close_all_requests: u64,
     /// 單調遞增的已提出 close-all 世代；不隨 pending 請求取出而歸零。
@@ -254,6 +257,23 @@ impl HubHandle {
     pub fn close_all(&self) {
         self.critical(|c| {
             c.close_all = true;
+            c.close_all_keep = None;
+            c.close_all_requests += 1;
+            c.close_generation += 1;
+        });
+    }
+
+    /// issue 329（BC-39 L1、L2）：關閉 `keep` 以外的全部 console，close 世代照 [`Self::close_all`] 遞增；寫 critical＋wake，
+    /// 永不阻塞（不等 hub 處理，UART 的釋放不受 console 影響）。
+    pub fn close_all_except(&self, keep: &[String]) {
+        self.critical(|c| {
+            c.close_all_keep = match (c.close_all, c.close_all_keep.take()) {
+                // 已有不保留的 close-all 待處理：照舊全部關閉。
+                (true, None) => None,
+                (true, Some(pending)) => Some(pending.into_iter().filter(|cid| keep.contains(cid)).collect()),
+                (false, _) => Some(keep.to_vec()),
+            };
+            c.close_all = true;
             c.close_all_requests += 1;
             c.close_generation += 1;
         });
@@ -383,6 +403,7 @@ pub fn spawn_hub_with(
         next_scan: now.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)),
         stream_lifetime: 1 << 40,
         close_gen: 0,
+        keep_unadopted: HashMap::new(),
         id_seq: 0,
         id_hash: RandomState::new(),
         #[cfg(feature = "test-fakes")]
@@ -465,6 +486,10 @@ struct Hub {
     stream_lifetime: u64,
     /// 已處理的 close-all 次數（`ConsoleConnected.close_gen`；sol 補審 High #2）。
     close_gen: u64,
+    /// issue 329（BC-39 L1）：保留的 close-all 處理當下尚未收養（`AdoptPty` 仍在控制佇列）的 client 與該次 close 世代。
+    /// 世代仍相同（之後沒有新的 close-all）時，該 client 的收養不受世代核對阻擋；收養後或下一次 close-all 時移除。
+    /// 筆數 ≤ 保留的 console 數。
+    keep_unadopted: HashMap<String, u64>,
     id_seq: u64,
     id_hash: RandomState,
     #[cfg(feature = "test-fakes")]
@@ -632,6 +657,7 @@ impl Hub {
             HubCritical {
                 close: std::mem::take(&mut critical.close),
                 close_all: std::mem::replace(&mut critical.close_all, false),
+                close_all_keep: critical.close_all_keep.take(),
                 close_all_requests: std::mem::replace(&mut critical.close_all_requests, 0),
                 close_generation: critical.close_generation,
                 shutdown: critical.shutdown,
@@ -641,7 +667,13 @@ impl Hub {
             return true;
         }
         if taken.close_all {
-            self.close_everything();
+            match taken.close_all_keep.as_deref() {
+                Some(keep) => self.close_everything_except(keep, taken.close_generation),
+                None => {
+                    self.keep_unadopted.clear();
+                    self.close_everything();
+                }
+            }
         }
         self.close_gen = taken.close_generation;
         for cid in taken.close {
@@ -665,6 +697,26 @@ impl Hub {
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         for id in ids {
             self.remove_client(id, false);
+        }
+    }
+
+    /// issue 329（BC-39 L1）：保留 `keep` 的 console（fd、路徑、ring 不動），其餘照 [`Self::close_everything`] 關閉；`keep`
+    /// 中尚未收養者記下 `generation`，讓已排入的收養越過這次 close-all。
+    fn close_everything_except(&mut self, keep: &[String], generation: u64) {
+        let ids: Vec<MuxId> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| !keep.contains(&client.cid))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.remove_client(id, false);
+        }
+        self.keep_unadopted.retain(|cid, _| keep.contains(cid));
+        for cid in keep {
+            if !self.by_cid.contains_key(cid) {
+                self.keep_unadopted.insert(cid.clone(), generation);
+            }
         }
     }
 
@@ -745,7 +797,12 @@ impl Hub {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .close_generation;
-                if close_generation != self.close_gen || close_generation != requested_generation {
+                let kept = self.keep_unadopted.get(&client_id) == Some(&self.close_gen)
+                    && self.close_gen == requested_generation;
+                self.keep_unadopted.remove(&client_id);
+                if !kept
+                    && (close_generation != self.close_gen || close_generation != requested_generation)
+                {
                     return;
                 }
                 if let Some(pos) = self.closed_before_adopt.iter().position(|c| c == &client_id) {

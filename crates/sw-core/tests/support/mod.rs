@@ -1584,6 +1584,11 @@ impl EffectExecutor for RigExec {
                     hub.close_all();
                 }
             }
+            Effect::ConsoleCloseAllExcept { keep } => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.close_all_except(&keep);
+                }
+            }
             Effect::ConsoleAdopt {
                 token,
                 client_id,
@@ -4146,6 +4151,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::ConsoleOut { .. } => "ConsoleOut",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
+        Effect::ConsoleCloseAllExcept { .. } => "ConsoleCloseAllExcept",
         Effect::ConsoleAdopt { .. } => "ConsoleAdopt",
         Effect::ConsoleDiscard { .. } => "ConsoleDiscard",
         Effect::HumanTx { .. } => "HumanTx",

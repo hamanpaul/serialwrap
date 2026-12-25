@@ -2222,8 +2222,27 @@ impl SessionCore {
         }]
     }
 
-    /// drain Phase 1 差量（增補 #11）：回放撤銷、BC-02 失效、ownership 重設、retained human、Release 關閉全部 console。
-    pub(super) fn human_phase1(&mut self, kind: &StopKind, fx: &mut Vec<Effect>) {
+    /// issue 329（BC-39 L1）：release 時保留的 console。只限 PTY（TCP、com0com 照舊關閉）；外部有人開著（`peer_present`，
+    /// 最近一次掃描；從未掃描或掃描失敗視為有人），或非 internal 且仍在 `STALE_CONSOLE_GRACE_S` 內（剛 attach、掃描還
+    /// 看不到 holder）。已在延後移除中的不保留。回傳順序與 `consoles` 相同。
+    pub(super) fn release_retain_set(&self, now: Mono) -> Vec<String> {
+        let grace = super::lease_p6::secs_to_ns(sw_proto::constants::STALE_CONSOLE_GRACE_S);
+        self.human
+            .consoles
+            .values()
+            .filter(|c| c.kind == ConsoleTransportKind::Pty)
+            .filter(|c| !self.is_console_removal_pending(&c.client_id))
+            .filter(|c| {
+                self.human.peer_present.get(&c.client_id).copied().unwrap_or(true)
+                    || (!c.internal && now.saturating_sub(c.attached_at) < grace)
+            })
+            .map(|c| c.client_id.clone())
+            .collect()
+    }
+
+    /// drain Phase 1 差量（增補 #11）：回放撤銷、BC-02 失效、ownership 重設、retained human、Release 關閉 console
+    /// （issue 329：外部仍開著的 PTY console 保留，見 [`Self::release_retain_set`]）。
+    pub(super) fn human_phase1(&mut self, kind: &StopKind, now: Mono, fx: &mut Vec<Effect>) {
         self.deps.fence.with(|f| f.login_probe_guard = None);
         self.revoke_replay();
         self.deps.fence.with(|f| f.replay_auth = None);
@@ -2263,15 +2282,51 @@ impl SessionCore {
         self.human.ownership.reset_for_stop();
         self.after_owner_change(before);
         if *kind == StopKind::Release {
-            // 一律送出（含 core 尚無 console 時）：hub 可能已 accept、事件仍在途（sol 補審 High #2）。
-            fx.push(Effect::ConsoleCloseAll);
-            self.human.close_gen += 1;
-            self.human.consoles.clear();
-            self.pending_console_removals.clear();
-            self.prune_tcp_mirror_revocations();
-            self.human.peer_present.clear();
-            self.human.primary_client_id = None;
-            self.retained_human = None;
+            // issue 329：保留判定在 release 受理時算一次（回覆的 closed／retained 與此處一致）；已 RELEASED 再 release
+            // 等沒有預先判定的路徑於此判定。
+            let keep = self
+                .release_keep
+                .take()
+                .unwrap_or_else(|| self.release_retain_set(now));
+            if keep.is_empty() {
+                // 一律送出（含 core 尚無 console 時）：hub 可能已 accept、事件仍在途（sol 補審 High #2）。
+                fx.push(Effect::ConsoleCloseAll);
+                self.human.close_gen += 1;
+                self.human.consoles.clear();
+                self.pending_console_removals.clear();
+                self.prune_tcp_mirror_revocations();
+                self.human.peer_present.clear();
+                self.human.primary_client_id = None;
+                self.retained_human = None;
+            } else {
+                // 其餘 console 與已 accept、尚未登記的連線照樣撤銷（close 世代照常遞增）；保留者的 fd、路徑、client id、
+                // label、順序不變，primary 不在保留之列時轉給第一個保留者（`remove_console`）。
+                fx.push(Effect::ConsoleCloseAllExcept { keep: keep.clone() });
+                self.human.close_gen += 1;
+                let closed: Vec<String> = self
+                    .human
+                    .consoles
+                    .keys()
+                    .filter(|cid| !keep.contains(cid))
+                    .cloned()
+                    .collect();
+                for cid in closed {
+                    self.human.remove_console(&cid);
+                }
+                self.pending_console_removals.clear();
+                self.prune_tcp_mirror_revocations();
+                self.human.peer_present.retain(|cid, _| keep.contains(cid));
+                // DF-20：舊 lease 已於上方失效；owner 的 console 有保留時，收回後以新 id 重建（`restore_retained_human`）。
+                let owner_kept = self.retained_human.as_ref().is_some_and(|(owner, _, tcp)| {
+                    tcp.is_none()
+                        && owner
+                            .strip_prefix("human:")
+                            .is_some_and(|cid| keep.iter().any(|k| k == cid))
+                });
+                if !owner_kept {
+                    self.retained_human = None;
+                }
+            }
         }
         // Python drain：`session.vtty_path = preserved.primary_vtty()`；release 時 console 全關 → None。
         self.human.vtty_cache = self

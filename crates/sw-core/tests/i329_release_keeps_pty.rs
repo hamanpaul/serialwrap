@@ -16,7 +16,7 @@ use sw_core::human_console::out_ring::OutItem;
 use sw_core::login_fsm::LoginOutcome;
 use sw_core::mailbox::{ControlEvent, OpenFailure, OpenedBridge};
 use sw_core::session_core::*;
-use sw_pal::traits::{HolderReport, HolderScanStatus};
+use sw_pal::traits::{Clock, HolderReport, HolderScanStatus};
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::{PyDict, PyValue};
 
@@ -333,4 +333,147 @@ fn l4_attach_fails_then_succeeds_console_kept() {
     assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"));
     assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleAdopt { .. })), 0);
     assert!(!uart_saw(&h, b"oops"));
+}
+
+// ---------------- L1：release 時保留有人開著的 PTY console ----------------
+
+/// `ControlEvent::ConsoleScan{source: Rpc}`（manager 在 release 前經 safety lane 送的快照；不做 reap）。
+fn rpc_scan(h: &mut CoreHarness, held: Option<&[&str]>) -> Vec<Effect> {
+    let now = h.clock.mono_ns();
+    h.feed(ControlEvent::ConsoleScan {
+        scan: sw_core::human_console::ConsoleScanSnapshot {
+            held: held.map(|h| h.iter().map(|s| s.to_string()).collect()),
+            taken_at: now,
+        },
+        source: sw_core::human_console::ScanSource::Rpc,
+    })
+}
+
+/// (client_id, lifetime, label, vtty, internal) 依 consoles 順序；以及 primary。
+fn console_rows(h: &CoreHarness) -> (Vec<(String, u64, String, String, bool)>, Option<String>) {
+    let hc = h.core.human_console();
+    (
+        hc.consoles
+            .values()
+            .map(|c| (c.client_id.clone(), c.client_lifetime, c.label.clone(), c.vtty.clone(), c.internal))
+            .collect(),
+        hc.primary_client_id.clone(),
+    )
+}
+
+fn keep_of(fx: &[Effect]) -> Option<Vec<String>> {
+    fx.iter().find_map(|e| match e {
+        Effect::ConsoleCloseAllExcept { keep } => Some(keep.clone()),
+        _ => None,
+    })
+}
+
+/// L1：一個 minicom 開著：保留，client id、lifetime、label、路徑、順序與 primary 都不變；hub 只關閉保留以外的。
+#[test]
+fn l1_one_held_console_retained_unchanged() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    let before = console_rows(&h);
+    let gen = h.core.human_console().close_gen;
+    let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(keep_of(&phase1), Some(vec!["c1".to_string()]));
+    assert_eq!(count(&phase1, |e| matches!(e, Effect::ConsoleCloseAll | Effect::ConsoleClose { .. })), 0);
+    assert_eq!(h.core.human_console().close_gen, gen + 1, "close 世代照常遞增，撤銷在途的 accept");
+    assert_eq!(console_rows(&h), before);
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(0)));
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(1)));
+    assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"), "RELEASED 期間 vtty 仍指向保留的 primary");
+}
+
+/// L1：兩個 minicom 開著：都保留，順序與 primary 不變。
+#[test]
+fn l1_two_held_consoles_retained_in_order() {
+    let mut h = ready_with_sentinel();
+    h.attach_pty_console("c1", true);
+    h.attach_pty_console("c2", true);
+    h.scan(Some(&[SENTINEL_PTS, "/dev/pts/101", "/dev/pts/102"]));
+    let before = console_rows(&h);
+    assert_eq!(before.1.as_deref(), Some(SENTINEL_CID));
+    let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(
+        keep_of(&phase1),
+        Some(vec![SENTINEL_CID.to_string(), "c1".to_string(), "c2".to_string()])
+    );
+    assert_eq!(console_rows(&h), before);
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(0)));
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(3)));
+}
+
+/// L1：一個有人、一個沒人（含沒人開著的 internal 哨兵）：只保留有人的；primary 轉給保留者；計數只算真的關掉的。
+#[test]
+fn l1_held_kept_unheld_closed() {
+    let mut h = ready_with_sentinel();
+    h.attach_pty_console("c2", false);
+    h.attach_pty_console("c1", true);
+    h.advance(Duration::from_secs(3));
+    // RPC 快照不做 reap：沒人開著的 c2（human lease owner，reap 也會保護）與哨兵仍在、但 peer 為 false。
+    rpc_scan(&mut h, Some(&["/dev/pts/102"]));
+    assert_eq!(h.core.human_console().consoles.len(), 3);
+    let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(keep_of(&phase1), Some(vec!["c1".to_string()]));
+    let (rows, primary) = console_rows(&h);
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["c1"]);
+    assert_eq!(primary.as_deref(), Some("c1"));
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(2)));
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(1)));
+    assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/102"));
+    assert_eq!(h.core.retained_human_owner(), None, "owner 的 console 已關閉，不保留 human lease");
+}
+
+/// L1：掃描失敗（不知道有沒有人開著）視為有人：全部 PTY console（含 internal 哨兵）保留。
+#[test]
+fn l1_scan_failure_retains_all_pty() {
+    let mut h = ready_with_sentinel();
+    h.attach_pty_console("c1", false);
+    h.advance(Duration::from_secs(3));
+    rpc_scan(&mut h, None);
+    let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(keep_of(&phase1), Some(vec![SENTINEL_CID.to_string(), "c1".to_string()]));
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(2)));
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(0)));
+}
+
+/// L1：剛 attach、還在 `STALE_CONSOLE_GRACE_S` 內（minicom 尚未開啟 slave）的 console 照一般回收規則視為可能有人，保留。
+#[test]
+fn l1_console_within_attach_grace_retained() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", false);
+    rpc_scan(&mut h, Some(&[]));
+    let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(keep_of(&phase1), Some(vec!["c1".to_string()]));
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(1)));
+}
+
+/// L1：已 RELEASED（attach 開埠在途）再 release：再跑一次 Phase 1，有人開著的保留 console 不被關閉。
+#[test]
+fn l1_rerelease_while_released_keeps_retained() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    release_full(&mut h, "agent:t", PyValue::Null);
+    let (_attach_rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
+    let (_rx, phase1) = h.rpc_deferred(release_req("agent:u", PyValue::Null));
+    assert_eq!(keep_of(&phase1), Some(vec!["c1".to_string()]));
+    assert!(h.core.human_console().consoles.contains_key("c1"));
+}
+
+/// L9：TCP console 不在保留之列（照舊 close-all，回應不出現 retained_consoles）。
+#[test]
+fn l9_tcp_console_still_closed_on_release() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.connect_stream_console("t1", sw_core::human_console::ConsoleTransportKind::TcpTelnet);
+    let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(count(&phase1, |e| matches!(e, Effect::ConsoleCloseAll)), 1);
+    assert_eq!(keep_of(&phase1), None);
+    assert!(h.core.human_console().consoles.is_empty());
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(1)));
+    assert_eq!(reply.get("retained_consoles"), None);
 }
