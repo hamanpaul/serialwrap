@@ -125,7 +125,7 @@ prompt 後的完整非同步行可由上述中間候選保留；未完成的尾�
   3. 半行（issue 264）：用退格把字全部刪掉、或按方向鍵叫出歷史命令後，仍算半行在途（serialwrap 不解讀板端的行編輯），要按 Enter 或 Ctrl-U 才結束。
   4. 半行（issue 264）：human 在命令執行時先打了下一行的前半，而該 shell 不會在 prompt 之後重新顯示它時，200 ms 的判定會認為半行已結束，agent 命令仍可能接在後面。
   5. 半行（issue 264）：終端機自動送出的回覆（例如游標位置查詢的回應）也算 human 按鍵，會開啟或延續半行。
-  6. 結案觀察（Rust 0.5.3 起，issue 415）：prompt 之後 Q 之內同一行接著出現文字（例如 shell 重新顯示先打好的內容，之後即使又被擦掉），或換行後出現未完成的行（例如 kernel log 印到一半），重新分類後這個真的 prompt 不再是候選，human 行維持在途，不走 200 ms 的判定。human 在這個 prompt 上按 Enter 時，這筆 TX 照常開新行（起點為這筆 TX 的位置，舊的 prompt 與板端回顯的整行都不計入），閘門等新命令之後的 prompt 靜置滿 Q；human 以 Ctrl-U 清行、板端回顯把畫面還原成 prompt 時，自回顯起靜置滿 Q 開閘（以退格刪除時照第 3 點仍算半行，等 Enter、Ctrl-U 或 W）；都沒有時等 W 到期回 `SESSION_BUSY`。0.5.2 只有這些內容與 prompt 在同一批 RX 發布時才不走 200 ms 的判定。內容在 Q 之後才到時照 issue 264 的 200 ms 判定。這些內容與 prompt 在同一批發布時（0.5.2 起即如此），這個 prompt 從未成為候選，human 在它上面按 Enter 不開新行，板端回顯的整行（`root@t:/# <命令>`）成為中間候選，閘門在回顯之後靜置滿 Q 就打開（0.5.2 在回顯當下），agent 命令可能在新命令執行中送出。
+  6. 結案觀察（Rust 0.5.3 起，issue 415）：prompt 之後 Q 之內同一行接著出現文字（例如 shell 重新顯示先打好的內容，之後即使又被擦掉），或換行後出現未完成的行（例如 kernel log 印到一半），重新分類後這個真的 prompt 不再是候選，human 行維持在途，不走 200 ms 的判定。human 在這個 prompt 上按 Enter 時，這筆 TX 照常開新行（起點為這筆 TX 的位置，舊的 prompt 與板端回顯的整行都不計入），閘門等新命令之後的 prompt 靜置滿 Q；human 以 Ctrl-U 清行、板端回顯把畫面還原成 prompt 時，自回顯起靜置滿 Q 開閘。重新分類之後才送出、不含 Enter 的其他按鍵一律算這個 prompt 上的半行，不算給執行中程式的輸入（例如以退格刪除，或這個候選其實是 `less` 執行中的畫面、human 按 `q` 離開）：等 Enter、Ctrl-U 或 W，W 到期回 `SESSION_BUSY`。0.5.2 只有這些內容與 prompt 在同一批 RX 發布時才不走 200 ms 的判定。內容在 Q 之後才到時照 issue 264 的 200 ms 判定。這些內容與 prompt 在同一批發布時（0.5.2 起即如此），這個 prompt 從未成為候選，human 在它上面按 Enter 不開新行，板端回顯的整行（`root@t:/# <命令>`）成為中間候選，閘門在回顯之後靜置滿 Q 就打開（0.5.2 在回顯當下），agent 命令可能在新命令執行中送出。
 
 ### human 行卡住時的 agent 命令（pending_human）
 
