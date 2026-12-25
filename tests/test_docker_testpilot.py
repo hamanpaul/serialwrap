@@ -30,6 +30,7 @@ REPO = Path(__file__).resolve().parents[1]
 RUN_TESTPILOT = REPO / "scripts" / "docker" / "run-testpilot.sh"
 REPORT_MOD_PATH = REPO / "scripts" / "docker" / "testpilot_report.py"
 FAKE_BOARD_PATH = REPO / "scripts" / "docker" / "fake_board.py"
+FAKE_BOARD_CORE_PATH = REPO / "scripts" / "docker" / "fake_board_core.py"
 CONTAINER_RUNNER_PATH = REPO / "scripts" / "docker" / "run_testpilot_container.py"
 RM_TOPO_RUNNER_PATH = REPO / "scripts" / "docker" / "run_rm_topo.py"
 TP_DOCKERFILE = REPO / "tools" / "docker" / "testpilot.Dockerfile"
@@ -62,6 +63,15 @@ def _load_fake_board_mod():
     from scripts.docker import fake_board  # noqa: PLC0415
 
     return fake_board
+
+
+def _load_fake_board_core_mod():
+    _require(FAKE_BOARD_CORE_PATH)
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from scripts.docker import fake_board_core  # noqa: PLC0415
+
+    return fake_board_core
 
 
 def _make_bundle(root: Path, *, version: str = "0.5.2", impl: str = "rust") -> tuple[Path, dict[str, Any]]:
@@ -559,7 +569,7 @@ def test_scripts_use_no_wildcard_rm():
 @pytest.mark.memory_only
 def test_fake_board_baud_pacer_115200_rate():
     """假板 115200 鮑率節流（10 bits/byte = 11520 B/s）：小突發無延遲、持續流量精準限速。"""
-    fb = _load_fake_board_mod()
+    fb = _load_fake_board_core_mod()
     now = [0.0]
     slept: list[float] = []
 
@@ -581,7 +591,7 @@ def test_fake_board_baud_pacer_115200_rate():
 @pytest.mark.memory_only
 def test_fake_board_login_gate_rejects_bad_creds_and_enters_bdk_then_shell():
     """登入型假板狀態機：錯誤帳密回 Login incorrect、正確帳密進帶前導空白 BDK prompt，收 sh 才進 shell。"""
-    fb = _load_fake_board_mod()
+    fb = _load_fake_board_core_mod()
     gate = fb.LoginGate(username="brcmuser", password="secret99", hostname="brcm")
     out0 = gate.feed(b"\r")
     assert b"login: " in out0
@@ -1209,8 +1219,8 @@ def test_v053_767220f_10_container_runner_prefers_bundle_profiles_and_verifies_s
 @pytest.mark.core_portable
 @pytest.mark.memory_only
 def test_fake_board_strip_cpr_queries_and_bounded_wire_drop(monkeypatch: pytest.MonkeyPatch):
-    """假板過濾 ash 游標查詢（含跨 chunk 切分），且無讀者時 _write_wire 有界丟棄不無限卡鎖（V053-767220f-11）。"""
-    fb = _load_fake_board_mod()
+    """假板過濾 ash 游標查詢（含跨 chunk 切分），且無讀者時 write_wire_bounded 有界丟棄不無限卡鎖（V053-767220f-11／V053-dab4b0c-7）。"""
+    fb = _load_fake_board_core_mod()
     out1, pend1 = fb.strip_cpr_queries(b"root@prplOS:/# \x1b[")
     assert out1 == b"root@prplOS:/# "
     assert pend1 == b"\x1b["
@@ -1218,25 +1228,27 @@ def test_fake_board_strip_cpr_queries_and_bounded_wire_drop(monkeypatch: pytest.
     assert out2 == b"hello\x1b[31mred"
     assert pend2 == b""
 
-    # 測試 _write_wire 遇到持續 BlockingIOError（無讀者）時有界返回，不無限阻塞持鎖
-    board = fb.FakeBoard.__new__(fb.FakeBoard)
-    board._wire_master = 999
-    board._stop = fb.threading.Event()
-    board._wire_write_lock = fb.threading.Lock()
-    board._rx_pacer = fb.BaudPacer(baud=115200, burst_bytes=1024, clock=lambda: 0.0, sleeper=lambda _: None)
-
+    # 測試 write_wire_bounded 遇到持續 BlockingIOError（無讀者）時有界返回，不無限阻塞持鎖（無 POSIX 相依）
+    stop = fb.threading.Event()
+    lock = fb.threading.Lock()
+    pacer = fb.BaudPacer(baud=115200, burst_bytes=1024, clock=lambda: 0.0, sleeper=lambda _: None)
     writes = 0
 
-    def always_block(_fd: int, _buf: object) -> int:
+    def always_block(_buf: memoryview) -> int:
         nonlocal writes
         writes += 1
         raise BlockingIOError(11, "Resource temporarily unavailable")
 
-    monkeypatch.setattr(fb.os, "write", always_block)
-    monkeypatch.setattr(fb.select, "select", lambda r, w, x, t=None: ([], [], []))
-    board._write_wire(b"noise-without-reader\n")
+    fb.write_wire_bounded(
+        b"noise-without-reader\n",
+        write_fn=always_block,
+        wait_writable_fn=lambda _timeout: False,
+        pacer=pacer,
+        stop=stop,
+        lock=lock,
+    )
     assert 1 <= writes <= 10, f"無讀者時應有界放棄而非無限重試：{writes}"
-    assert not board._wire_write_lock.locked()
+    assert not lock.locked()
 
 
 @pytest.mark.core_portable
@@ -2265,3 +2277,89 @@ def test_v053_dab4b0c_4_run_plugin_cases_fails_aggregate_when_evidence_copy_fail
     rep = json.loads((agg_out / "testpilot-report.json").read_text(encoding="utf-8"))
     assert rep["overall"] == "FAIL", rep
     assert any(fail_target in e for e in rep["integrity_errors"]), rep["integrity_errors"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_dab4b0c_7_fake_board_core_loads_and_runs_without_posix_modules(monkeypatch: pytest.MonkeyPatch):
+    """V053-dab4b0c-7／T4：模擬原生 Windows（無 fcntl／pty／termios）時，所有可攜假板單元與測試皆可載入執行。"""
+    import importlib
+
+    # 封鎖全部 POSIX 專用標準庫模組，模擬原生 Windows 環境
+    posix_only_mods = ("fcntl", "pty", "termios", "grp", "pwd", "resource")
+    for mod_name in posix_only_mods:
+        monkeypatch.setitem(sys.modules, mod_name, None)
+    for mod_name in list(sys.modules):
+        if mod_name in ("scripts.docker.fake_board", "scripts.docker.fake_board_core", "fake_board_core"):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    core_mod = importlib.import_module("scripts.docker.fake_board_core")
+    assert hasattr(core_mod, "BaudPacer")
+    assert hasattr(core_mod, "LoginGate")
+    assert hasattr(core_mod, "strip_cpr_queries")
+    assert hasattr(core_mod, "write_wire_bounded")
+
+    # 直接在無 POSIX 模組狀態下執行三支 core_portable 假板測試（避免假陽性）
+    test_fake_board_baud_pacer_115200_rate()
+    test_fake_board_login_gate_rejects_bad_creds_and_enters_bdk_then_shell()
+    test_fake_board_strip_cpr_queries_and_bounded_wire_drop(monkeypatch)
+
+
+@pytest.mark.posix_only
+@pytest.mark.posix_pty
+def test_v053_dab4b0c_7_fake_board_posix_pty_wire_write_and_bounded_drop(monkeypatch: pytest.MonkeyPatch):
+    """V053-dab4b0c-7／T4：POSIX 真實 PTY 接線測試（FakeBoard._write_wire 實寫與無讀者有界放棄）。"""
+    import pty
+
+    fb = _load_fake_board_mod()
+    m_fd, s_fd = pty.openpty()
+    try:
+        os.set_blocking(m_fd, False)
+        os.set_blocking(s_fd, False)
+        board = fb.FakeBoard.__new__(fb.FakeBoard)
+        board._wire_master = m_fd
+        board._stop = fb.threading.Event()
+        board._wire_write_lock = fb.threading.Lock()
+        board._rx_pacer = fb.BaudPacer(baud=115200, burst_bytes=1024, clock=lambda: 0.0, sleeper=lambda _: None)
+
+        board._write_wire(b"hello-pty-wire\n")
+        got = os.read(s_fd, 4096)
+        assert b"hello-pty-wire" in got, got
+        assert not board._wire_write_lock.locked()
+
+        # 持續 BlockingIOError（無讀者滿緩衝）時有界放棄並釋放鎖
+        writes = 0
+
+        def always_block(_fd: int, _buf: object) -> int:
+            nonlocal writes
+            writes += 1
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+
+        monkeypatch.setattr(fb.os, "write", always_block)
+        monkeypatch.setattr(fb.select, "select", lambda r, w, x, t=None: ([], [], []))
+        board._write_wire(b"noise-without-reader\n")
+        assert 1 <= writes <= 10, writes
+        assert not board._wire_write_lock.locked()
+    finally:
+        for fd in (m_fd, s_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_dab4b0c_7_fake_board_standalone_script_cli_help():
+    """V053-dab4b0c-7：容器內以腳本路徑直接執行 scripts/docker/fake_board.py 時仍可正常載入 fake_board_core。"""
+    cp = subprocess.run(
+        [sys.executable, str(FAKE_BOARD_PATH), "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert cp.returncode == 0, _tail(cp)
+    assert "--cpr-query" in cp.stdout, cp.stdout
