@@ -432,6 +432,35 @@ pub(crate) fn tighten_private_fd(file: &File, requested: u32) -> PalResult<()> {
     Ok(())
 }
 
+/// 收緊後以同一個 fd 核對實際權限位元（只在開檔時做一次，不進寫入熱路徑）。
+///
+/// 有些檔案系統（例如固定 `file_mode` 的 CIFS、無中繼資料的 drvfs）會讓 `chmod` 回報成功卻不改變實際模式；
+/// 只看 `set_permissions` 的返回值會把「其他帳號仍可讀」誤判成已收緊（issue 444 W3）。
+pub(crate) fn verify_private_fd(file: &File, requested: u32) -> PalResult<()> {
+    let actual = file.metadata().map_err(posix_io_error)?.mode() & 0o777;
+    let wanted = requested & 0o777;
+    if actual != wanted {
+        return Err(PalError::plain(
+            PalErrorKind::Io,
+            format!("收緊後實際權限為 {actual:04o}，預期 {wanted:04o}（檔案系統可能忽略 chmod）"),
+        ));
+    }
+    Ok(())
+}
+
+/// 收緊並核對實際結果：先執行 `tighten`（成功才算數），再以 [`verify_private_fd`] 核對。
+pub(crate) fn tighten_and_verify_private_fd<F>(
+    file: &File,
+    requested: u32,
+    tighten: F,
+) -> PalResult<()>
+where
+    F: FnOnce(&File, u32) -> PalResult<()>,
+{
+    tighten(file, requested)?;
+    verify_private_fd(file, requested)
+}
+
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())

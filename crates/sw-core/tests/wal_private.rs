@@ -139,10 +139,6 @@ mod posix_wal_private {
     }
 
     fn rejected(dir: &Path, name: &str, why: &str) {
-        rejected_with_path(dir, name, why, true)
-    }
-
-    fn rejected_with_path(dir: &Path, name: &str, why: &str, path_in_message: bool) {
         let (w, _, warnings) = writer(dir, 64 * 1024 * 1024);
         let appended = w.append(req(b"x"));
         assert!(!appended.ok && appended.loss_flag, "{name}：寫入必須走既有的開檔失敗處理");
@@ -151,9 +147,7 @@ mod posix_wal_private {
         assert!(health.write_failures >= 1, "{name}");
         let all = warnings.lock().unwrap().join("\n");
         assert!(all.contains(why), "{name}：{all}");
-        if path_in_message {
-            assert!(all.contains(&dir.join(name).display().to_string()), "{name}：{all}");
-        }
+        assert!(all.contains(&dir.join(name).display().to_string()), "{name}：{all}");
         assert_eq!(health.wal_path, dir.join(name).to_string_lossy(), "{name}：health 帶出路徑");
     }
 
@@ -192,8 +186,8 @@ mod posix_wal_private {
     fn wal_directory_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(wal(dir.path())).unwrap();
-        // 目錄在啟動掃描就以既有的 EISDIR 失敗（既有行為與 read_all 一致，訊息為 Python 風格不含路徑）。
-        rejected_with_path(dir.path(), "raw.wal.ndjson", "Is a directory", false);
+        // 目錄在啟動掃描就以 EISDIR 失敗；錯誤為 Python 風格 `[Errno 21] Is a directory: '<path>'`，寫明路徑與原因。
+        rejected(dir.path(), "raw.wal.ndjson", "Is a directory");
     }
 
     /// W4：WAL 檔本身是 FIFO → 拒絕，daemon 啟動掃描與寫入都不阻塞。
@@ -225,5 +219,62 @@ mod posix_wal_private {
         assert!(warnings.lock().unwrap().is_empty());
         assert_eq!(mode(&wal(&real)), 0o600);
         assert_eq!(mode(&mirror(&real)), 0o600);
+    }
+    /// W4：WAL 檔本身是符號連結（指向另一份有效 WAL）→ 啟動掃描不採用其 seq，寫入端與讀取端都拒絕。
+    #[test]
+    fn wal_symlink_to_valid_wal_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other.wal");
+        let other_body: &[u8] = b"{\"seq\":41,\"dir\":\"RX\",\"com\":\"COM0\",\"source\":\"uart\",\"payload_b64\":\"eA==\",\"len\":1,\"crc32\":\"00000000\"}\n";
+        fs::write(&other, other_body).unwrap();
+        symlink(&other, &wal(dir.path()));
+        let (w, _, warnings) = writer(dir.path(), 64 * 1024 * 1024);
+        assert_eq!(w.current_seq(), 0, "不得採用連結指向的另一份 WAL 的 seq");
+        assert!(!w.append(req(b"x")).ok, "寫入必須拒絕");
+        assert!(w.tail_raw_with_meta(None, None, 10).is_err(), "讀取（wal export 入口）必須拒絕");
+        let all = warnings.lock().unwrap().join("\n");
+        assert!(all.contains("符號連結"), "{all}");
+        assert_eq!(fs::read(&other).unwrap(), other_body, "被指向的檔案不得被寫入");
+    }
+
+    /// W2：升級後尚未追加就 `wal reset`：非空且 0644 的現行 WAL／mirror 在歸檔前先收緊，歸檔檔為 0600；
+    /// 不建立缺席的檔案，歸檔命名與內容不變。
+    #[test]
+    fn reset_before_first_append_tightens_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = wal(dir.path());
+        let mirror_path = mirror(dir.path());
+        let wal_body: &[u8] = b"{\"seq\":1,\"dir\":\"RX\",\"com\":\"COM0\",\"source\":\"uart\",\"payload_b64\":\"eA==\",\"len\":1,\"crc32\":\"00000000\"}\n";
+        fs::write(&wal_path, wal_body).unwrap();
+        fs::write(&mirror_path, b"mirror-old\n").unwrap();
+        for p in [&wal_path, &mirror_path] {
+            chmod(p, "644");
+        }
+        let (w, _, warnings) = writer(dir.path(), 64 * 1024 * 1024);
+        let reset = w.reset().expect("reset 成功");
+        let mut archives: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                n.starts_with("raw.wal.ndjson.") || n.starts_with("raw.mirror.log.")
+            })
+            .collect();
+        archives.sort();
+        assert_eq!(archives.len(), 2, "WAL 與 mirror 都應歸檔：{archives:?}");
+        for archived in &archives {
+            assert_eq!(mode(archived), 0o600, "{archived:?} 不得保留可被其他帳號讀取的權限");
+        }
+        assert!(
+            archives.iter().any(|p| p.to_string_lossy().ends_with(&reset.rotated_suffix)),
+            "歸檔命名不變"
+        );
+        let wal_archive = archives
+            .iter()
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("raw.wal.ndjson."))
+            .unwrap();
+        assert_eq!(fs::read(wal_archive).unwrap(), wal_body, "歸檔內容不變");
+        assert!(!wal_path.exists() && !mirror_path.exists(), "reset 不建立缺席的現行檔");
+        assert!(warnings.lock().unwrap().is_empty(), "收緊成功不應告警");
     }
 }

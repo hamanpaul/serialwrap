@@ -2826,7 +2826,45 @@ fn command_prompt_decision_meta_rejects_invalid_cross_field_coordinates() {
     }
 }
 
+/// 蒐集目前 WAL（歸檔＋現行檔）所有 RX 列的 `(seq, payload)`，依 seq 排序；META 列另回傳其 `event`。
+fn collect_wal_rows(fs: &FakeWalFs) -> (Vec<(i64, Vec<u8>)>, Vec<String>) {
+    let mut paths: Vec<PathBuf> = fs
+        .list_dir(p(DIR))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("raw.wal.ndjson"))
+        })
+        .collect();
+    paths.sort();
+    let mut rx = Vec::new();
+    let mut metas = Vec::new();
+    for path in paths {
+        let text = String::from_utf8_lossy(&fs.contents(&path).unwrap_or_default()).into_owned();
+        for row in dict_lines(&text) {
+            let seq = seq_of(&row).expect("每列都有 seq");
+            match str_of(&row, "dir") {
+                Some("META") => {
+                    metas.push(str_of(meta_of(&row), "event").unwrap_or("").to_string());
+                }
+                Some("RX") => {
+                    let payload = sw_proto::pycompat::a2b_base64_lenient(
+                        str_of(&row, "payload_b64").unwrap_or("").as_bytes(),
+                    )
+                    .expect("payload_b64 應為合法 base64");
+                    rx.push((seq, payload));
+                }
+                _ => {}
+            }
+        }
+    }
+    rx.sort_by_key(|(seq, _)| *seq);
+    (rx, metas)
+}
+
 /// issue 444 W3：收緊 WAL／mirror 權限失敗不得停止記錄；整個 writer 生命週期（含輪替重開）只告警一次。
+/// 逐筆核對 `(seq, payload)`：每一筆可區分的 RX 都必須寫進歸檔或現行檔，外部刪檔重建後仍須看見 META 與後續的 RX。
 #[test]
 fn tighten_failure_keeps_recording_and_warns_once() {
     let (w, fs, clock) = writer(ROTATE_200);
@@ -2837,12 +2875,29 @@ fn tighten_failure_keeps_recording_and_warns_once() {
     }));
     // 每次開檔（WAL、mirror、輪替後重開、外部刪檔重建）都回報收緊失敗。
     fs.fail_next_tightens(100, PalError::io(1, "[Errno 1] Operation not permitted"));
-    for _ in 0..3 {
-        assert!(w.append(req("RX", "uart", b"x")).ok, "收緊失敗不得讓記錄失敗");
+    let mut expected: Vec<(i64, Vec<u8>)> = Vec::new();
+    for payload in [b"r1".as_slice(), b"r2", b"r3"] {
+        let res = w.append(req("RX", "uart", payload));
+        assert!(res.ok, "收緊失敗不得讓記錄失敗");
+        expected.push((res.seq as i64, payload.to_vec()));
     }
+    // 外部刪檔前，已寫入的列（歸檔＋現行檔）逐筆核對。
+    let (before, _) = collect_wal_rows(&fs);
+    assert_eq!(before, expected, "刪檔前每一筆都必須已寫入");
+    // 刪除的那份現行檔內容在此之前已核對；其後的重建只看重建之後的列。
     fs.external_unlink(p(WAL));
     clock.advance(MS_60);
-    assert!(w.append(req("RX", "uart", b"y")).ok);
+    let res = w.append(req("RX", "uart", b"y-after-recreate"));
+    assert!(res.ok);
+    let (after, metas) = collect_wal_rows(&fs);
+    assert!(
+        metas.iter().any(|event| event == "WAL_RECREATED_AFTER_EXTERNAL_UNLINK"),
+        "重建後必須看見重建 META：{metas:?}"
+    );
+    assert!(
+        after.contains(&(res.seq as i64, b"y-after-recreate".to_vec())),
+        "重建後的 RX 必須寫入：{after:?}"
+    );
 
     let health = w.health();
     assert!(health.healthy, "{:?}", health.last_write_error);
@@ -2857,9 +2912,6 @@ fn tighten_failure_keeps_recording_and_warns_once() {
         .collect();
     assert_eq!(tighten_warnings.len(), 1, "{tighten_warnings:?}");
     assert!(tighten_warnings[0].contains("Operation not permitted"));
-    // 所有記錄都寫進檔案（歸檔＋現行檔合計 4 筆 RX 之外含重建 META）。
-    let current = read_text(&fs, WAL);
-    assert!(current.contains("\"seq\":"), "{current}");
 }
 
 /// issue 444 W3：收緊成功時不產生任何收緊告警。

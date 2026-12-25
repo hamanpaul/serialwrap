@@ -18,6 +18,16 @@ fn write_line(file: &mut Box<dyn WalFile>, bytes: &[u8]) {
     file.write_all_flush(bytes).unwrap();
 }
 
+/// 測試必要能力缺少（例如檔案系統不支援 POSIX ACL）：預設讓測試失敗，避免「情境根本沒執行」卻顯示 PASS；
+/// 只有明知環境不支援、並設定 `SW_TEST_ALLOW_MISSING_CAPS=1` 時才略過，且輸出機器可辨的 `INSUFFICIENT-EVIDENCE` 標記。
+fn missing_capability(what: &str, error: std::io::Error) {
+    if std::env::var("SW_TEST_ALLOW_MISSING_CAPS").as_deref() == Ok("1") {
+        eprintln!("INSUFFICIENT-EVIDENCE: 缺少測試必要能力，情境未執行：{what}：{error}");
+        return;
+    }
+    panic!("缺少測試必要能力（情境無法執行，不得視為通過）：{what}：{error}；明知環境不支援時可設 SW_TEST_ALLOW_MISSING_CAPS=1 略過");
+}
+
 /// 切換 umask 的測試互斥（umask 為行程全域狀態）。
 static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -80,7 +90,8 @@ fn w1_new_file_ignores_directory_default_acl() {
         )
     };
     if rc != 0 {
-        eprintln!("檔案系統不支援 POSIX ACL，略過：{}", std::io::Error::last_os_error());
+        // 必要能力缺少不得讓測試以 PASS 收場：預設失敗；明知環境不支援才以環境變數明確允許略過（輸出機器可辨標記）。
+        missing_capability("POSIX 預設 ACL（setxattr system.posix_acl_default）", std::io::Error::last_os_error());
         return;
     }
     let wal = sub.join("raw.wal.ndjson");
@@ -291,4 +302,53 @@ fn w4_symlinked_directory_still_works() {
     write_line(&mut f, b"x\n");
     assert_eq!(fs::read(real.join("raw.wal.ndjson")).unwrap(), b"x\n");
     assert_eq!(mode(&real.join("raw.wal.ndjson")), 0o600);
+}
+
+/// W4（讀取端）：檔案本身是符號連結 → 唯讀開檔也拒絕，不採用連結指向的另一份 WAL（啟動掃描與 `wal export` 的入口）。
+#[test]
+fn w4_open_read_rejects_symlink_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("other.wal");
+    fs::write(&target, b"{\"seq\":41}\n").unwrap();
+    let link = dir.path().join("raw.wal.ndjson");
+    symlink(&target, &link).unwrap();
+    let err = native()
+        .wal_fs
+        .open_read(&link)
+        .map(|_| ())
+        .expect_err("符號連結不得被當成 WAL 讀取");
+    assert!(err.py_message.contains("符號連結"), "{err:?}");
+    assert!(err.py_message.contains(&link.display().to_string()), "{err:?}");
+
+    // 懸空連結同樣拒絕（不得當成「檔案不存在」）。
+    let dangling = dir.path().join("raw.mirror.log");
+    symlink(dir.path().join("missing"), &dangling).unwrap();
+    assert!(native().wal_fs.open_read(&dangling).is_err());
+}
+
+/// W4（讀取端）：目錄 → 錯誤寫明路徑與原因（Python 風格 `[Errno 21] Is a directory: '<path>'`）；父目錄是符號連結照常可讀。
+#[test]
+fn w4_open_read_directory_error_names_path_and_symlinked_parent_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("raw.wal.ndjson");
+    fs::create_dir(&sub).unwrap();
+    let err = native()
+        .wal_fs
+        .open_read(&sub)
+        .map(|_| ())
+        .expect_err("目錄必須拒絕");
+    assert!(err.py_message.contains("Is a directory"), "{err:?}");
+    assert!(err.py_message.contains(&sub.display().to_string()), "{err:?}");
+
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::write(real.join("raw.wal.ndjson"), b"x\n").unwrap();
+    let link = dir.path().join("link");
+    symlink(&real, &link).unwrap();
+    let file = native()
+        .wal_fs
+        .open_read(&link.join("raw.wal.ndjson"))
+        .unwrap()
+        .expect("父目錄是符號連結時應可讀");
+    assert_eq!(file.len().unwrap(), 2);
 }

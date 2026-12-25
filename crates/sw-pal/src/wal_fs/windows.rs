@@ -12,9 +12,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileAttributesW,
     GetFileInformationByHandleEx, MoveFileExW, ReadFile, SetFilePointerEx, WriteFile,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STANDARD_INFO, OPEN_EXISTING,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
 };
 
 use crate::traits::{
@@ -254,18 +254,36 @@ impl WalFs for WindowsWalFs {
         match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(file_error(error)),
+            Err(error) => Err(read_open_error(error, path)),
         }
     }
 
     fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         // 與 `read_all` 的 `fs::read` 同一種開檔方式與錯誤對映：不存在 → `None`；classic DeletePending、
-        // 目錄等 → `ERROR_ACCESS_DENIED` 經 `file_error` 轉成 CRT errno。
-        match fs::File::open(path) {
-            Ok(file) => Ok(Some(Box::new(WindowsWalReadFile { file }))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(file_error(error)),
+        // 目錄等 → `ERROR_ACCESS_DENIED` 經 `file_error` 轉成 CRT errno（目錄改回 EISDIR 並帶檔名）。
+        // `FILE_FLAG_OPEN_REPARSE_POINT`：檔案本身是符號連結或 junction 時開到連結本身而非目標，隨即拒絕
+        // （與寫入端一致，issue 444 W4；父目錄是符號連結不受影響）。
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(read_open_error(error, path)),
+        };
+        let attributes = file
+            .metadata()
+            .map_err(|error| read_open_error(error, path))?
+            .file_attributes();
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(PalError::plain(
+                PalErrorKind::InvalidInput,
+                format!("不是一般檔案（符號連結或 junction）：{}", path.display()),
+            ));
         }
+        Ok(Some(Box::new(WindowsWalReadFile { file })))
     }
 
     fn rename_noreplace_or_suffix(&self, from: &Path, base_to: &Path) -> PalResult<PathBuf> {
@@ -366,6 +384,21 @@ fn wal_win32_error(code: u32) -> PalError {
         error.kind = PalErrorKind::AccessDenied;
     }
     error
+}
+
+/// 讀取端開檔錯誤：Python 風格帶檔名；路徑是目錄時（Windows 以 `ERROR_ACCESS_DENIED` 失敗）改回 EISDIR，寫明原因。
+fn read_open_error(error: io::Error, path: &Path) -> PalError {
+    let is_dir = wide_path(path).is_ok_and(|wide| {
+        // 安全性：路徑 NUL 結尾且呼叫期間有效；GetFileAttributesW 不保留指標。
+        let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        attributes != u32::MAX && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    });
+    let base = if is_dir {
+        windows_crt_error(21)
+    } else {
+        file_error(error)
+    };
+    crate::fs_ops::with_filename(base, path)
 }
 
 fn file_error(error: io::Error) -> PalError {
