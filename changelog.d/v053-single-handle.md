@@ -18,7 +18,7 @@ scope: session
   - `RELEASED` 佔位的 `device.attach` 落盤期間，這塊板改綁到既有 session 時，交接中的 handle 交給該 session，不再永久殘留、擋住之後的開埠。
   - 改綁落盤失敗後，`session.attach` 可以接手留下的預開 handle；bind 關閉舊的預開 handle 期間到達的 release 會隨關閉完成，不再等到 `DRAIN_STALLED`。
   - 改指時正在關閉預開 handle、期間又收到 clear 的 session，以新路徑只開一次，不再開了又關、再開。
-  - 改指後不自動開新路徑的規則（issue 384）延伸到被取消開埠的結算期間與 manager 的 clear。
+  - 改指後不自動開新路徑的規則（issue 384）延伸到被取消開埠的結算期間與 manager 的 clear；改指打斷開埠時，結果不隨主機忙碌程度而不同。
   - BC-34 H9：板子改歸宣告的 target 後，原動態 session 的 `last_error` 改為 `DEVICE_REMOVED`。
 - **clear 不再解除別人剛完成的 release**：`session clear` 先查狀態、再執行，`device release` 若在兩者之間完成，0.5.2 會把剛釋出的裝置重新打開（釋出者正要燒錄時會變成兩個讀者）。現在維持 `RELEASED`，回 `released:true`，與 Python 相同。
 - `RELEASED` 上的 `device.attach` 開埠失敗後，`released_by` 等欄位立即清除，不會留在之後的 `READY`。

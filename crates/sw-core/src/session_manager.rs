@@ -3099,7 +3099,7 @@ impl Shared {
         let released = self.released_by_ids();
         let idle = self.idle_claimants(snapshot, &released);
         let mut unconsumed: Vec<(String, AttachOp, Option<Preopened>)> = Vec::new();
-        let (prev, settled_now, late_alias_warnings, logged_devices) = {
+        let (prev, settled_now, late_alias_warnings, logged_devices, interrupted) = {
             let mut inner = lock(&self.inner);
             // BC-34 Y12：裝置表的鍵改用 manager 稱呼該裝置的名稱（同一塊板的其他路徑對回宣告它的 target），與 session 的
             // `device_by_id` 在同一臨界區比對，之後所有以 by_id 字串相等判斷的路徑照常成立。
@@ -3170,6 +3170,12 @@ impl Shared {
                 )
                 .map(|(b, op)| (b.clone(), op.clone()))
                 .collect();
+            // 改指（裝置還在）取消了在途的作業：通知 actor 時說明，結果才不會隨它處理得快慢而不同（Q6）。
+            let interrupted: HashSet<String> = invalid_ops
+                .iter()
+                .filter(|(by_id, _)| inner.devices.contains_key(by_id))
+                .map(|(by_id, _)| by_id.clone())
+                .collect();
             for (by_id, op) in invalid_ops {
                 op.cancel();
                 op.device_gone
@@ -3217,7 +3223,13 @@ impl Shared {
             // issue 171（L4、L7）：未啟用 INFO 時只讀一次等級，不複製裝置表。
             let logged_devices = crate::daemon_log::enabled(crate::daemon_log::Level::Info)
                 .then(|| inner.devices.clone());
-            (prev, settled_now, late_alias_warnings, logged_devices)
+            (
+                prev,
+                settled_now,
+                late_alias_warnings,
+                logged_devices,
+                interrupted,
+            )
         };
         for warn in late_alias_warnings {
             self.warn(warn);
@@ -3294,7 +3306,12 @@ impl Shared {
             self.detach_by_id(by_id, DetachReason::Removed);
         }
         for by_id in &changed {
-            self.detach_by_id(by_id, DetachReason::Rebound);
+            let reason = if interrupted.contains(by_id) {
+                DetachReason::ReboundInterrupted
+            } else {
+                DetachReason::Rebound
+            };
+            self.detach_by_id(by_id, reason);
         }
         // 等待名稱穩定的裝置由 `spawn_attach` 略過；本次掃描結束等待、鍵未改變的裝置（`settled_now`）在此補排。
         let mut spawned: HashSet<&String> = HashSet::new();

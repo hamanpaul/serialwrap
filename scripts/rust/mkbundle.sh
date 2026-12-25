@@ -270,26 +270,23 @@ if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
-BUILD_ARGS=(build -p sw-cli -p sw-daemon)
+# v053 R3：daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）一律各自呼叫 cargo；cargo 會合併同一次建置的 feature，
+# 合併建置會讓 CLI 跟著帶上 lazy DFA。建完後以 check_regex_engine.py 核對兩支執行檔的引擎標記。
 DAEMON_BUILD_ARGS=(build -p sw-daemon)
 CLI_BUILD_ARGS=(build -p sw-cli)
 # 更新 race barrier 與安裝故障注入僅編入 `--dev` bundle；正式候選不帶測試 feature。
 if [[ "$DEV" -eq 1 ]]; then
-  BUILD_ARGS+=(--features test-fakes)
   DAEMON_BUILD_ARGS+=(--features test-fakes)
   CLI_BUILD_ARGS+=(--features test-fakes)
 fi
 if [[ -n "$COM0COM_ZIP" ]]; then
-  BUILD_ARGS+=(-p sw-com0com-helper)
   CLI_BUILD_ARGS+=(-p sw-com0com-helper)
 fi
 if [[ "$PROFILE" == release ]]; then
-  BUILD_ARGS+=(--release)
   DAEMON_BUILD_ARGS+=(--release)
   CLI_BUILD_ARGS+=(--release)
 fi
 if [[ "$TARGET" != "$HOST_TRIPLE" ]]; then
-  BUILD_ARGS+=(--target "$TARGET")
   DAEMON_BUILD_ARGS+=(--target "$TARGET")
   CLI_BUILD_ARGS+=(--target "$TARGET")
 fi
@@ -297,6 +294,43 @@ fi
 BUILD_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 if [[ "$BUILD_ROOT" != /* ]]; then
   BUILD_ROOT="$REPO_ROOT/$BUILD_ROOT"
+fi
+
+# v053 R8：除錯資訊（DW_AT_comp_dir、行號表）會寫入絕對路徑，不同目錄建出的位元組就不同（V053-16bb798-1）。
+# 正式候選把工作樹換成 /workspace、target 目錄換成 /target，兩支執行檔的每次 cargo 呼叫都帶同一組設定。
+# - 用 `--config` 設 `target.<host>.rustflags`：與 .cargo/config.toml 的 ICF／RELR 同一個鍵，來源不同的陣列會合併；
+#   `build.rustflags` 的優先序低於 `target.<triple>.rustflags`，會被後者蓋掉而等於沒加。
+# - 工作樹在前、target 目錄在後：target 目錄在工作樹之內時（預設的 target/），rustc 取最後符合的那條，較窄的才不被工作樹吃掉。
+# - 邏輯路徑與實體路徑（符號連結解開後）都放：cargo 的工作目錄是實體路徑，呼叫端傳進來的可能是邏輯路徑；相同的只放一次。
+# - 路徑含雙引號、反斜線或換行時無法安全放進 TOML 字串，直接停止，不默默略過 remap。
+# 同一組路徑也交給 check_link_profile.py 當 --forbid-path，核對剝除後的執行檔與分離的 .debug 都不含它們。
+REMAP_FORBID=()
+if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  remap_entries=()
+  add_remap() { # <來源路徑> <代換字串>
+    local from="$1" to="$2" entry
+    case "$from" in
+      *\"*|*\\*|*$'\n'*)
+        echo "mkbundle.sh: 路徑含雙引號、反斜線或換行，無法放進 remap 設定（--remap-path-prefix）：$from" >&2
+        exit 2
+        ;;
+    esac
+    for entry in "${remap_entries[@]+"${remap_entries[@]}"}"; do
+      [[ "$entry" == "$from=$to" ]] && return 0
+    done
+    remap_entries+=("$from=$to")
+    REMAP_FORBID+=(--forbid-path "$from")
+  }
+  add_remap "$REPO_ROOT" /workspace
+  add_remap "$(cd "$REPO_ROOT" && pwd -P)" /workspace
+  add_remap "$BUILD_ROOT" /target
+  add_remap "$(realpath -m -- "$BUILD_ROOT")" /target
+  remap_toml=""
+  for entry in "${remap_entries[@]}"; do
+    remap_toml+="${remap_toml:+,}\"--remap-path-prefix=${entry}\""
+  done
+  DAEMON_BUILD_ARGS+=(--config "target.${TARGET}.rustflags=[${remap_toml}]")
+  CLI_BUILD_ARGS+=(--config "target.${TARGET}.rustflags=[${remap_toml}]")
 fi
 
 # Stage 1 編譯期嵌入 Python daemon 的程式碼指紋（#241）；Stage 2／3 先建 Rust daemon，
@@ -352,7 +386,7 @@ if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
   if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
     # 指紋取剝除後、實際放進 bundle 的 daemon：剝除必須在計算指紋之前（v053 S3）。
     # 剝除前先掃 cargo 原檔（含符號表與除錯字串），測試鉤子檢查不因剝除而變弱。
-    python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$DAEMON_SRC"
+    python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$DAEMON_SRC" >&2
     split_release_symbols "$DAEMON_SRC"
     DAEMON_SRC="$SYMBOL_STAGE/serialwrapd"
   fi
@@ -378,11 +412,11 @@ if [[ -n "$EARLY_FP" ]]; then
   printf 'SWFP1:%s' "$EARLY_FP" > "$STAMP_FILE"
   stamp_active=1
 fi
-if [[ "$STAGE" == 2 || "$STAGE" == 3 ]]; then
-  (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${CLI_BUILD_ARGS[@]}" --quiet)
-else
-  (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${BUILD_ARGS[@]}" --quiet)
+if [[ "$STAGE" == 1 ]]; then
+  # Stage 2／3 的 daemon 已在計算指紋前建好；Stage 1 在這裡建，仍與 CLI 分開呼叫。
+  (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${DAEMON_BUILD_ARGS[@]}" --quiet)
 fi
+(cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${CLI_BUILD_ARGS[@]}" --quiet)
 restore_code_fingerprint_stamp
 require_clean_release_source
 
@@ -405,11 +439,13 @@ case "$TARGET" in
   *-windows-*) LICENSE_PLATFORM=windows ;;
   *) LICENSE_PLATFORM=linux ;;
 esac
-python3 -I -B "$REPO_ROOT/scripts/rust/third_party_licenses.py" check --platform "$LICENSE_PLATFORM"
+python3 -I -B "$REPO_ROOT/scripts/rust/third_party_licenses.py" check --platform "$LICENSE_PLATFORM" >&2
+# regex 引擎核對（v053 R2／R3）：cargo 原檔先核對；daemon 必須是 lazy DFA＋字面前置過濾＋PikeVM、CLI 只能是 PikeVM，不符就中止（此時還沒動到 --out）。
+python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
 if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   # 測試鉤子檢查先掃剝除前的 cargo 原檔（含符號表與除錯字串，與剝除前同強度），剝除後再掃實際放進 bundle 的檔案。
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
-    --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+    --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
   # 剝除 CLI（Stage 1 的 daemon 也在這裡剝除；Stage 2／3 的 daemon 已在計算指紋前剝除），檢查與組裝都用剝除後的檔案。
   split_release_symbols "$BIN_SRC"
   BIN_SRC="$SYMBOL_STAGE/$CLI_NAME"
@@ -418,7 +454,14 @@ if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   fi
   DAEMON_SRC="$SYMBOL_STAGE/$DAEMON_NAME"
   python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" \
-    --binary "$BIN_SRC" --binary "$DAEMON_SRC"
+    --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
+  # 引擎標記與引擎程式碼在剝除符號後仍須成立：核對的是實際放進安裝包的檔案。
+  python3 -I -B "$REPO_ROOT/scripts/rust/check_regex_engine.py" --binary "$BIN_SRC" --binary "$DAEMON_SRC" >&2
+  # 連結設定核對（v053 R7／R8）：符號版本不高於 0.5.2、RELR 已啟用、panic 仍是 unwind、建置路徑沒有外洩；核對放進安裝包的（剝除後）檔案。
+  # 除錯符號檔（<名稱>.debug，zlib 壓縮）也要核對：路徑只會留在那裡（DW_AT_comp_dir、行號表）。
+  python3 -I -B "$REPO_ROOT/scripts/rust/check_link_profile.py" --platform linux \
+    "${REMAP_FORBID[@]}" --binary "$BIN_SRC" --binary "$DAEMON_SRC" \
+    --debug-file "$SYMBOL_STAGE/$CLI_NAME.debug" --debug-file "$SYMBOL_STAGE/$DAEMON_NAME.debug" >&2
 fi
 if [[ -n "$EARLY_FP" ]]; then
   # 複製到沒有 manifest 的目錄再問 --version，確認指紋在執行檔裡，而不是靠旁邊的 manifest。

@@ -53,10 +53,35 @@ def committed_path(repo: Path, platform: str) -> Path:
     return repo / DIRECTORY / f"THIRD-PARTY-LICENSES-{platform}.txt"
 
 
+VENDOR = Path("vendor")
+
+
+def vendored_packages(repo: Path) -> dict[tuple[str, str], dict]:
+    """``vendor/<名稱>/`` 的第三方副本（v053 執行檔瘦身 R1）→ ``vendor/<名稱>.upstream.json`` 的登記。
+
+    副本以 ``[patch.crates-io]`` 取代 registry 的同版套件，``Cargo.lock`` 因此沒有它的 ``source`` 與 ``checksum``；
+    授權清單照列，來源註明是副本，校驗碼取上游 .crate 的 SHA-256（登記檔的 ``crate_sha256``）。
+    """
+    found: dict[tuple[str, str], dict] = {}
+    for registry in sorted((repo / VENDOR).glob("*.upstream.json")):
+        entry = json.loads(registry.read_text(encoding="utf-8"))
+        found[(entry["package"], entry["version"])] = entry
+    return found
+
+
 def locked_packages(repo: Path) -> dict[tuple[str, str], dict]:
-    """``Cargo.lock`` 的外部套件；工作區自己的套件沒有 ``source``。"""
+    """``Cargo.lock`` 的外部套件；工作區自己的套件沒有 ``source``。vendor 副本也算外部套件。"""
     lock = tomllib.loads((repo / "Cargo.lock").read_text(encoding="utf-8"))
-    return {(entry["name"], entry["version"]): entry for entry in lock["package"] if "source" in entry}
+    vendored = vendored_packages(repo)
+    packages: dict[tuple[str, str], dict] = {}
+    for entry in lock["package"]:
+        key = entry["name"], entry["version"]
+        if "source" in entry:
+            packages[key] = entry
+        elif key in vendored:
+            packages[key] = {**entry, "source": f"vendor+{vendored[key]['directory']}", "checksum": vendored[key]["crate_sha256"],
+                             "vendored": vendored[key]}
+    return packages
 
 
 def lock_digest(repo: Path) -> str:
@@ -118,7 +143,8 @@ def render(repo: Path, platform: str) -> str:
     metadata = {}
     for target in PLATFORMS[platform][0]:
         resolved = json.loads(_cargo(repo, "metadata", "--locked", "--format-version", "1", "--filter-platform", target))
-        metadata.update({(p["name"], p["version"]): p for p in resolved["packages"] if p["source"]})
+        metadata.update({(p["name"], p["version"]): p for p in resolved["packages"]
+                         if p["source"] or (p["name"], p["version"]) in locked})
 
     ids: dict[str, str] = {}
     entries = []
@@ -129,14 +155,21 @@ def render(repo: Path, platform: str) -> str:
         if not package["license"] or not any(len(text) >= MIN_FULL_TEXT for _, text in texts):
             raise LicenseError(f"{key[0]} {key[1]} 缺少授權欄位或授權全文，請人工確認後再納入")
         references = [f"[{ids.setdefault(text, f'L{len(ids) + 1:02d}')}] {name}" for name, text in texts]
-        entries.append("\n".join([
+        vendored = locked[key].get("vendored")
+        lines = [
             f"{key[0]} {key[1]}",
             f"  授權：{package['license']}",
-            f"  來源：{locked[key]['source'].removeprefix('registry+')}",
+            f"  來源：{'https://github.com/rust-lang/crates.io-index' if vendored else locked[key]['source'].removeprefix('registry+')}",
             f"  校驗碼：{locked[key].get('checksum', '無')}",
+        ]
+        if vendored:
+            lines.append(f"  備註：本 repo 的副本（{vendored['directory']}），與 crates.io 的 {key[0]} {key[1]} 逐檔相同，"
+                         "只有 Cargo.toml 的特徵清單不同；校驗碼為上游 .crate 的 SHA-256")
+        lines += [
             f"  用於：{'、'.join(sorted(linked[key]))}",
             f"  授權全文：{'、'.join(references)}",
-        ]))
+        ]
+        entries.append("\n".join(lines))
     apache = next((f"[{number}]" for text, number in ids.items()
                    if re.match(r"\s*Apache License\s+Version 2\.0, January 2004", text)
                    and "END OF TERMS AND CONDITIONS" in text), None)
