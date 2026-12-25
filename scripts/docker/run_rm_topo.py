@@ -44,7 +44,7 @@ RM_TOPO_MAP: dict[str, str] = {
 
 
 def _normalize_measured_subject(raw: dict[str, Any]) -> dict[str, Any]:
-    """保留容器實測身分欄位（含 cli_sha256；絕不以 manifest 補值）。"""
+    """保留容器實測身分欄位（含 cli_sha256 與啟動檔模式之 runtime_sha256；絕不以 manifest 補值）。"""
     out: dict[str, Any] = {
         "implementation": str(raw.get("implementation") or ""),
         "version": str(raw.get("version") or ""),
@@ -53,15 +53,33 @@ def _normalize_measured_subject(raw: dict[str, Any]) -> dict[str, Any]:
     }
     if "cli_sha256" in raw:
         out["cli_sha256"] = raw.get("cli_sha256")
+    if "runtime_sha256" in raw:
+        out["runtime_sha256"] = raw.get("runtime_sha256")
     return out
 
 
 def _compare_subjects(label: str, ref: dict[str, Any], other: dict[str, Any]) -> list[str]:
     errors: list[str] = []
-    for key in ("implementation", "version", "code_fingerprint", "image_sha256", "cli_sha256"):
-        if key in ref or key in other:
-            if ref.get(key) != other.get(key):
-                errors.append(f"{label} 實測受測物 {key} 不一致：{ref.get(key)!r} vs {other.get(key)!r}")
+    for key in ("implementation", "version", "code_fingerprint"):
+        if ref.get(key) != other.get(key):
+            errors.append(f"{label} 實測受測物 {key} 不一致：{ref.get(key)!r} vs {other.get(key)!r}")
+    ref_launcher = "runtime_sha256" in ref
+    other_launcher = "runtime_sha256" in other
+    if ref_launcher != other_launcher:
+        errors.append(f"{label} 實測受測物啟動檔模式不一致（runtime_sha256 存在與否不同）")
+    elif ref_launcher:
+        if ref.get("runtime_sha256") != other.get("runtime_sha256"):
+            errors.append(
+                f"{label} 實測受測物 runtime_sha256 不一致：{ref.get('runtime_sha256')!r} vs {other.get('runtime_sha256')!r}"
+            )
+    else:
+        if ref.get("image_sha256") != other.get("image_sha256"):
+            errors.append(
+                f"{label} 實測受測物 image_sha256 不一致：{ref.get('image_sha256')!r} vs {other.get('image_sha256')!r}"
+            )
+    if "cli_sha256" in ref or "cli_sha256" in other:
+        if ref.get("cli_sha256") != other.get("cli_sha256"):
+            errors.append(f"{label} 實測受測物 cli_sha256 不一致：{ref.get('cli_sha256')!r} vs {other.get('cli_sha256')!r}")
     return errors
 
 

@@ -228,10 +228,21 @@ def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
     if not version:
         raise ValueError("release-manifest.json 缺少版本號")
 
-    for label, rel, expected_sha in (
+    checks: list[tuple[str, str, str]] = [
         ("cli", cli_rel, cli_expected_sha),
         ("daemon", daemon_rel, daemon_expected_sha),
-    ):
+    ]
+    runtime_meta = daemon_meta.get("runtime") if isinstance(daemon_meta.get("runtime"), Mapping) else None
+    runtime_rel = ""
+    runtime_expected_sha = ""
+    if impl == "python":
+        if not runtime_meta or not runtime_meta.get("path") or not runtime_meta.get("sha256"):
+            raise ValueError("Python 候選包 release-manifest.json 缺少 components.daemon.runtime 路徑或雜湊")
+        runtime_rel = str(runtime_meta["path"])
+        runtime_expected_sha = str(runtime_meta["sha256"])
+        checks.append(("runtime", runtime_rel, runtime_expected_sha))
+
+    for label, rel, expected_sha in checks:
         target = (root / rel).resolve()
         if not target.is_relative_to(root):
             raise ValueError(f"bundle {label} 路徑越界：{rel}")
@@ -254,6 +265,8 @@ def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
         "cli_sha256": cli_expected_sha,
         "daemon_path": daemon_rel,
         "daemon_sha256": daemon_expected_sha,
+        "runtime_path": runtime_rel,
+        "runtime_sha256": runtime_expected_sha,
         "manifest_sha256": _file_sha256(manifest_path),
         "profiles_sha256": str(assets_meta.get("profiles_sha256") or ""),
     }

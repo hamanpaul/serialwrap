@@ -1871,3 +1871,189 @@ def test_v053_dab4b0c_2_t2_per_shard_and_topo_identity_conditions(tmp_path: Path
         return
     assert rc == 1 and rep["overall"] == "FAIL", f"突變 {mutation} 竟判 PASS：{rep}"
     assert rep["integrity_errors"], rep
+
+
+def _make_python_launcher_bundle(root: Path, *, version: str = "0.5.3") -> tuple[Path, dict[str, Any]]:
+    """建立含固定啟動檔（E3）的 Python 候選安裝包。"""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from tools.stage3 import python_launcher  # noqa: PLC0415
+
+    (root / "bin").mkdir(parents=True, exist_ok=True)
+    (root / "py" / "bin").mkdir(parents=True, exist_ok=True)
+    cli = root / "bin" / "serialwrap"
+    launcher = root / "bin" / "serialwrapd"
+    runtime = root / "py" / "bin" / "python3"
+    script = root / "py" / "serialwrapd.py"
+
+    cli.write_bytes(f"#!/bin/sh\necho serialwrap {version}\n".encode("utf-8"))
+    launcher.write_bytes(b"#!/bin/sh\nexec \"$(dirname \"$0\")/../py/bin/python3\" -I -B \"$(dirname \"$0\")/../py/serialwrapd.py\"\n")
+    runtime.write_bytes((REPO / "scripts" / "rust" / "bundle-python3-launcher").read_bytes())
+    script.write_bytes(b"# fake python daemon\n")
+    for p in (cli, launcher, runtime):
+        p.chmod(0o755)
+
+    cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
+    launcher_sha = hashlib.sha256(launcher.read_bytes()).hexdigest()
+    runtime_sha = hashlib.sha256(runtime.read_bytes()).hexdigest()
+    assert runtime_sha == python_launcher.LAUNCHER_SHA256
+    fp = "a1b2c3d4e5f6"
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "bundle_version": version,
+        "stage": "1",
+        "git_revision": "0" * 40,
+        "components": {
+            "cli": {"implementation": "rust", "version": version, "path": "bin/serialwrap", "sha256": cli_sha},
+            "daemon": {
+                "implementation": "python",
+                "version": version,
+                "code_fingerprint": fp,
+                "launcher": {"path": "bin/serialwrapd", "sha256": launcher_sha},
+                "runtime": {"path": "py/bin/python3", "python_version": "3.12.3", "sha256": runtime_sha},
+                "entry": ["py/bin/python3", "-I", "-B", "py/serialwrapd.py"],
+            },
+        },
+        "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
+    }
+    (root / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return root, manifest
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_dab4b0c_3_python_launcher_rm_topo_flows_runtime_sha_to_aggregate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-dab4b0c-3：ok_launcher 實測 runtime_sha256 從 remote_tunnel_test.sh 一路傳到 run_rm_topo 與最終彙整 PASS。"""
+    import base64
+
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from tools.stage3 import python_launcher  # noqa: PLC0415
+
+    rm_mod = _load_rm_topo_mod()
+    rep_mod = _load_report_mod()
+    bundle, manifest = _make_python_launcher_bundle(tmp_path / "py-bundle", version="0.5.3")
+    fp = manifest["components"]["daemon"]["code_fingerprint"]
+    cli_sha = manifest["components"]["cli"]["sha256"]
+    host_py = python_launcher.interpreter_realpath()
+    host_py_fake_sha = "1" * 64  # 與 LAUNCHER_SHA256 刻意不同
+    cmdline_b64 = base64.b64encode(
+        b"/opt/sw-bundle/py/bin/python3\x00-I\x00-B\x00/opt/sw-bundle/py/serialwrapd.py\x00"
+    ).decode("ascii")
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+joined = " ".join(args)
+if not args or args[0] in ("info", "build", "rm", "network", "run", "ps"):
+    sys.exit(0)
+if args[0] == "exec":
+    if "test -f " in joined and "/sw-uart.env" in joined:
+        sys.exit(0)
+    if "cat " in joined and "/sw-uart.env" in joined:
+        print("export SERIALWRAP_RUN_DIR=/tmp/run")
+        sys.exit(0)
+    if "readlink /proc/88/exe" in joined:
+        print({host_py!r})
+        sys.exit(0)
+    if "sha256sum /proc/88/exe" in joined:
+        print("{host_py_fake_sha}  -")
+        sys.exit(0)
+    if "base64 -w0 /proc/88/cmdline" in joined:
+        sys.stdout.write({cmdline_b64!r})
+        sys.exit(0)
+    if "--endpoint" in args and "daemon" in args and "status" in args:
+        print(json.dumps({{"ok": False, "error_code": "SOCKET_ERROR"}}))
+        sys.exit(0)
+    if "daemon" in args and "status" in args:
+        print(json.dumps({{"ok": True, "pid": 88, "version": "0.5.3", "code_fingerprint": {fp!r}}}))
+        sys.exit(0)
+    if "remote" in args and "status" in args:
+        print(json.dumps({{"ok": True, "tunnels": []}}))
+        sys.exit(0)
+    if "remote" in args and "close" in args:
+        print(json.dumps({{"ok": True}}))
+        sys.exit(0)
+    if "remote" in args:
+        print(json.dumps({{"ok": True, "status": "active"}}))
+        sys.exit(0)
+    if "session" in args and "list" in args:
+        if "tcp://127.0.0.1:7777" in joined:
+            print(json.dumps({{"ok": True, "sessions": [{{"com": "COM0", "state": "READY"}}]}}))
+        else:
+            print(json.dumps({{"ok": False, "error_code": "SOCKET_ERROR"}}))
+        sys.exit(0)
+    if "cmd" in args and "submit" in args:
+        print(json.dumps({{"ok": True, "cmd_id": "c1"}}))
+        sys.exit(0)
+    if "cmd" in args and "status" in args:
+        print(json.dumps({{"ok": True, "command": {{"status": "done", "stdout": "RESULT:uname -a:OK"}}}}))
+        sys.exit(0)
+    if "ss" in args and "-ltn" in args:
+        print("LISTEN 0 128 127.0.0.1:7777 0.0.0.0:*")
+        sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    out_dir = tmp_path / "out-py-launcher"
+    rc_rm = rm_mod.main([
+        "--bundle", str(bundle),
+        "--out", str(out_dir),
+        "--image-tag", "sw-v053-tp-py-img",
+        "--container-prefix", "sw-v053-tp-py",
+        "--network-prefix", "sw-v053-tp-py",
+        "--case", "rm-topo-direct",
+        "--run-id", "run-py-launcher",
+    ])
+    assert rc_rm == 0
+    sub_doc = json.loads((out_dir / "rm-topo-results.json").read_text(encoding="utf-8"))
+    assert sub_doc["observations"][0]["status"] == "PASS", sub_doc
+    assert sub_doc["subject"].get("runtime_sha256") == python_launcher.LAUNCHER_SHA256, sub_doc
+    assert sub_doc["subject"].get("cli_sha256") == cli_sha, sub_doc
+    assert sub_doc["topology_subjects"]["rm-topo-direct"].get("runtime_sha256") == python_launcher.LAUNCHER_SHA256, sub_doc
+
+    rc_agg = rep_mod.main([
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "rm-topo",
+        "--case", "rm-topo-direct",
+        "--input", str(out_dir / "rm-topo-results.json"),
+        "--out", str(out_dir),
+        "--run-id", "run-py-launcher",
+        "--step", "build-rm-topo=0",
+        "--step", "rm-topo=0",
+    ])
+    rep = json.loads((out_dir / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rc_agg == 0 and rep["overall"] == "PASS", rep
+
+    # 反例：若啟動檔 runtime_sha256 遭竄改或遺失，彙整必判 FAIL
+    bad_sub = tmp_path / "rm-topo-results-bad.json"
+    tampered = json.loads((out_dir / "rm-topo-results.json").read_text(encoding="utf-8"))
+    tampered["subject"]["runtime_sha256"] = "0" * 64
+    tampered["topology_subjects"]["rm-topo-direct"]["runtime_sha256"] = "0" * 64
+    bad_sub.write_text(json.dumps(tampered), encoding="utf-8")
+    out_bad = tmp_path / "out-py-bad"
+    rc_bad = rep_mod.main([
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "rm-topo",
+        "--case", "rm-topo-direct",
+        "--input", str(bad_sub),
+        "--out", str(out_bad),
+        "--run-id", "run-py-launcher",
+        "--step", "build-rm-topo=0",
+        "--step", "rm-topo=0",
+    ])
+    assert rc_bad == 1
+    rep_bad = json.loads((out_bad / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rep_bad["overall"] == "FAIL", rep_bad

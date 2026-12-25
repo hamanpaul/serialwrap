@@ -261,6 +261,7 @@ import base64, hashlib, json, os, sys
 repo_root, bundle_root, expected, image, sha, cmdline_b64, pid_str, cli_path, ver, fp = sys.argv[1:11]
 sys.path.insert(0, repo_root)
 from tools.stage3.daemon_identity import classify
+from tools.stage3 import python_launcher
 
 def map_path(p: str) -> str:
     if p == "/opt/sw-bundle":
@@ -325,6 +326,14 @@ out = {
     "image_sha256": sha,
     "cli_sha256": cli_sha,
 }
+declared_rt = ((manifest.get("components") or {}).get("daemon") or {}).get("runtime")
+if impl == "python" and isinstance(declared_rt, dict) and declared_rt.get("sha256") == python_launcher.LAUNCHER_SHA256:
+    mapped_rt = os.path.realpath(argv[0]) if argv else ""
+    rt_sha = file_sha256(mapped_rt) if mapped_rt else None
+    if not rt_sha or rt_sha != python_launcher.LAUNCHER_SHA256:
+        sys.stderr.write(f"runtime_launcher_sha_mismatch expected={python_launcher.LAUNCHER_SHA256} got={rt_sha}\n")
+        sys.exit(1)
+    out["runtime_sha256"] = rt_sha
 print(json.dumps(out, ensure_ascii=False, sort_keys=True))
 ' "$ROOT_DIR" "$CLI_BUNDLE_SOURCE" "$BUNDLE_EXPECTED_IMPL" "$image" "$sha" "$cmdline_b64" "$pid" "$CLI_PATH" "$(jpath "$st" version)" "$(jpath "$st" code_fingerprint)" 2>&1) \
     || fail "候選核對：$c 容器內執行中的 daemon 與宣告實作（$BUNDLE_EXPECTED_IMPL）不符：$verdict_out（image='$image'）"
