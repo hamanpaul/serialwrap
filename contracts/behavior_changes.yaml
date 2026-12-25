@@ -1279,6 +1279,32 @@ changes:
     compatibility_impact: "Rust 0.5.3 起，Linux 的 serialwrapd 判斷 human console 的 vtty 有沒有外部程式開著（影響 peer_present、console 回收、human 優先與 console_count）時，以 inotify 的開關事件決定要不要掃描 /proc，誰持有仍由掃描決定；0.5.2 每個 session 每 3 秒與每次 RPC 前各掃一次全機。沒有事件時沿用上次結果，有事件時掃到穩定（100 毫秒）；保底掃描在任何被監看的 vtty 有人持有時為 60 秒，否則 600 秒，全 daemon 共用。事件來源不可用、溢位或監看失敗時退回每次都掃。可觀察差異：（1）多執行緒程式在另一條執行緒卡在 read() 時關閉 vtty：0.5.2 約 3 秒內看到，改為有 UART 資料進來時或最長約 60 秒加一個 3 秒週期；minicom、picocom、screen、tio 為單執行緒，不受影響。（2）以 SCM_RIGHTS 傳遞 fd 的途中剛好觸發掃描時，可能暫時記成沒有人持有；保底掃描發現不一致後，下一次查詢再掃一次確認。（3）新增 WARNING 行：事件監看退回與恢復、保底掃描與事件結果不一致（同一次差異只記一次）。health.status 與 session.list 每次請求最多各掃一次持有者，次數不隨 session 數增加。錯誤碼、JSON 欄位、WAL 契約不變。Windows（TCP console、com0com）、CLI 與 Python 0.4.x 不變。"
     approval_conditions: "只修改 Rust sw-pal 的 console_pty（scan_gate、inotify）與 sw-daemon 的組裝點；0.5.2 的判定函式（全機掃描）不變，事件只決定要不要掃。由 crates/sw-pal/tests/console_scan_gate.rs 鎖定（事件、穩定窗口、退回與恢復、保底 60／600 秒邊界、不一致後再確認、WARNING 不重複，以及真 PTY 隨機開關與每次都掃的結果逐次相同），由 crates/sw-daemon/tests/c1_console_gate_rpc.rs 鎖定 daemon 層的閒置不掃描、漏事件由保底補上並回收 console、human 優先的反應時間，由 c1_console_scan_rpc.rs 鎖定每次請求的掃描次數與 session 數無關。"
     related_decisions: ["OD-111"]
+  - id: "BC-49"
+    kind: "BC"
+    title: "WAL 與 mirror 檔只有擁有者可讀（issue 444，rulings v053 V1～V5）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-26"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md", "README.md"]
+    reconciliation_refs: ["issue-444"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc49-new-file-private-at-creation", "bc49-existing-file-tightened-in-place", "bc49-tighten-failure-keeps-recording-warns-once", "bc49-posix-non-regular-refused", "bc49-windows-two-stage-open", "bc49-reset-and-readers-unchanged"]
+    compatibility_impact: "Rust 0.5.3 起，raw.wal.ndjson、raw.mirror.log 與輪替、外部刪檔後重建的新檔只有擁有者可讀：POSIX 建檔當下即為 0600（不受 umask 與目錄預設 ACL 影響，V1）；Windows 第一級開檔建立的新檔為只含目前使用者、SYSTEM、Administrators 的受保護 DACL。WAL 會記錄人在登入提示輸入的密碼，之前同機其他帳號可直接讀取。既有檔在 daemon 開檔時就地收緊，內容與 inode 不變；收緊失敗（擁有者不同、檔案系統不支援）照常寫入，daemon 生命週期只記一筆 WARNING（V2）。POSIX 的檔案本身是符號連結、FIFO 或目錄時拒絕，沿用既有的開檔失敗處理與 errno（V3）。Windows 只有兩級：先以能收緊權限的存取權開檔，被拒絕時改用 0.5.2 原本的開檔參數照常寫入並記為收緊失敗（V4）。已知限制（V5）：升級後尚未追加就執行 wal reset 時，現行檔以原權限歸檔；升級前已存在的歸檔不改；讀取端、wal export、wal reset、WAL 格式與寫入熱路徑不變。行為變更：同機其他帳號不能再直接讀 WAL，需要時由擁有者用 serialwrap wal export 匯出。Python 0.4.x 基線不改。"
+    approval_conditions: "只修改 Rust：sw-pal 的 WalFs 新增 open_append_private（POSIX、Windows 與測試替身）、與 serialwrapd.log 共用的私有開檔函式，sw-core WalWriter 的開檔與一次性告警。由 crates/sw-pal/tests/wal_fs_private.rs、crates/sw-core/tests/wal_private.rs 與 wal_writer.rs 的 tighten_* 驗證；Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
