@@ -2052,3 +2052,22 @@ fn i415_entries_busy_during_observation() {
         }
     }
 }
+
+/// Q12（G7）：沒有 human TX（沒有在途 human 行、沒有 pending_human）時，含 prompt 樣式行的 RX 與一般 agent 命令都不
+/// 開始結案觀察、不排 HumanGateExpiry（零成本路徑不變）；有命令等待的觀察期間計時器清單恰一筆，見 Q1。
+#[test]
+fn i415_no_human_zero_cost() {
+    let g = gate_rig();
+    let h = &g.h;
+    h.inject_rx_reader_processed(b"KDBG:tick:0\r\nroot@t:/# ls\r\nroot@t:/# ");
+    assert_eq!(h.rx.human_gate_quiet_for_test(), [None, None], "沒有 human 時 RX 不開始觀察");
+    let at = h.clock.mono_ns();
+    let id = submit(h, "printf X");
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), at, "一般 agent 命令不等待");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(h.rx.human_gate_quiet_for_test(), [None, None], "agent 命令不開始觀察");
+    assert_eq!(human_gate_timers(h), (0, 0), "不排 HumanGateExpiry");
+    assert_no_arbitration(h, &id, "沒有 human 的命令");
+}
