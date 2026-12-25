@@ -262,6 +262,8 @@ pub type StderrWriteFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
 ///
 /// - 執行緒在第一筆寫出時才建立（預設等級無警告就不建執行緒），閒置停在條件變數、不輪詢。
 /// - 佇列滿時直接捨棄並累計行數；寫入端恢復後自動補一行 `serialwrapd: stderr 寫入阻塞，已捨棄 <N> 行診斷記錄`。
+///   提示行寫在第一筆被捨棄的行原本的位置：丟棄前已入佇的行先寫完，之後入佇的行排在提示之後；
+///   `<N>` 為提示寫出前累計的捨棄行數。
 /// - Drop 時通知寫入執行緒寫完佇列後結束，不永久殘留。
 pub struct StderrSink {
     inner: Arc<StderrInner>,
@@ -282,7 +284,11 @@ struct StderrQueue {
     bytes: usize,
     submitted: u64,
     processed: u64,
+    /// 已從佇列取出的行數（`submitted - popped` 即佇列中的行數）。
+    popped: u64,
     dropped: u64,
+    /// 第一筆尚未報告的捨棄發生時的 `submitted`：`popped` 到達此值才寫丟棄提示。
+    drop_mark: u64,
     writing_drop_notice: bool,
     writer: Writer,
     closing: bool,
@@ -302,6 +308,7 @@ impl Drop for StderrWriterGone {
         q.items = VecDeque::new();
         q.bytes = 0;
         q.processed = q.submitted;
+        q.popped = q.submitted;
         q.dropped = 0;
         q.writing_drop_notice = false;
         drop(q);
@@ -361,11 +368,10 @@ impl StderrSink {
         if q.writer == Writer::NotStarted {
             q.writer = self.inner.clone().spawn_writer();
         }
-        if q.writer == Writer::Gone {
-            q.dropped = q.dropped.saturating_add(1);
-            return;
-        }
-        if q.bytes.saturating_add(cost) > limit {
+        if q.writer == Writer::Gone || q.bytes.saturating_add(cost) > limit {
+            if q.dropped == 0 {
+                q.drop_mark = q.submitted;
+            }
             q.dropped = q.dropped.saturating_add(1);
             return;
         }
@@ -455,13 +461,15 @@ impl StderrInner {
     fn next_item(&self) -> Option<StderrItem> {
         let mut q = self.queue();
         loop {
-            if q.dropped > 0 {
+            // 丟棄前已入佇的行（`popped` 未達 `drop_mark`）先寫，提示行排在它們之後。
+            if q.dropped > 0 && (q.popped >= q.drop_mark || q.items.is_empty()) {
                 let count = q.dropped;
                 q.dropped = 0;
                 q.writing_drop_notice = true;
                 return Some(StderrItem::Dropped(count));
             }
             if let Some(line) = q.items.pop_front() {
+                q.popped += 1;
                 q.bytes = q
                     .bytes
                     .saturating_sub(line.len().saturating_add(RECORD_OVERHEAD));
