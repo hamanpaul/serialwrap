@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::Sender;
+#[cfg(feature = "test-fakes")]
+use crossbeam_channel::{bounded, Receiver};
 
 use crate::lane::{box_bounded, box_unbounded, gated, BoxReceiver, BoxSender, GatedReceiver, GatedSender};
 use sw_pal::traits::{Clock, HolderReport, PalError};
