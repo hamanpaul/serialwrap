@@ -1221,3 +1221,108 @@ def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v
             assert res.returncode == 0, res.stdout + res.stderr
         else:
             assert res.returncode != 0, f"publish 不得放行 v{version}：\n{res.stdout}\n{res.stderr}"
+
+
+# ---------------------------------------------------------------- G1：建包獨占暫存目錄與不覆寫交付
+
+
+@pytest.mark.memory_only
+def test_g1_preexisting_partial_file_is_preserved_on_success_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1(a)：別人的 .tar.partial 已存在時，建包使用獨占暫存目錄，無論成功或失敗都不得刪除別人的 partial 檔。"""
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    foreign_partial = out_dir / f".{bundle.name}.tar.partial"
+    foreign_partial.write_bytes(b"other-caller-partial")
+
+    gz_path, xz_path = release_assets.package_linux_bundle(bundle, out_dir)
+    assert gz_path.is_file() and xz_path.is_file()
+    assert foreign_partial.is_file(), "別人的 .tar.partial 不得被刪除"
+    assert foreign_partial.read_bytes() == b"other-caller-partial"
+
+    out_fail = tmp_path / "out-fail"
+    out_fail.mkdir()
+    foreign_partial_fail = out_fail / f".{bundle.name}.tar.partial"
+    foreign_partial_fail.write_bytes(b"other-caller-partial-2")
+    monkeypatch.setattr(
+        release_assets, "compare_linux_archives", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        release_assets.package_linux_bundle(bundle, out_fail)
+    assert foreign_partial_fail.is_file(), "失敗路徑也不得刪除別人的 .tar.partial"
+    assert foreign_partial_fail.read_bytes() == b"other-caller-partial-2"
+    assert sorted(p.name for p in out_fail.iterdir()) == [foreign_partial_fail.name]
+
+
+@pytest.mark.memory_only
+def test_g1_existing_destination_is_refused_without_overwrite_or_delete_on_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1(b)：目的檔已存在（含前置與競態出現）時必須拒絕覆寫、保留既有檔，且不殘留半成品。"""
+    bundle = _bundle(tmp_path / "input", "linux")
+    # 1. 前置即存在
+    out_pre = tmp_path / "out-pre"
+    out_pre.mkdir()
+    existing_gz = out_pre / f"{bundle.name}.tar.gz"
+    existing_gz.write_bytes(b"preexisting-gz")
+    with pytest.raises(release_assets.ReleaseValidationError, match="已存在"):
+        release_assets.package_linux_bundle(bundle, out_pre)
+    assert existing_gz.read_bytes() == b"preexisting-gz"
+    assert sorted(p.name for p in out_pre.iterdir()) == [existing_gz.name]
+
+    # 2. 競態：檢查過後、交付前，另一呼叫把 xz 寫到目的路徑
+    out_race = tmp_path / "out-race"
+    out_race.mkdir()
+    race_xz = out_race / f"{bundle.name}.tar.xz"
+    real_gzip = release_assets.gzip.GzipFile
+
+    class _RaceGzipFile:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_gzip(*args, **kwargs)
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                return self._inner.__exit__(exc_type, exc, tb)
+            finally:
+                if not race_xz.exists():
+                    race_xz.write_bytes(b"concurrent-caller-xz")
+
+    monkeypatch.setattr(release_assets.gzip, "GzipFile", _RaceGzipFile)
+    with pytest.raises(release_assets.ReleaseValidationError, match="已存在"):
+        release_assets.package_linux_bundle(bundle, out_race)
+    assert race_xz.is_file(), "競態下既有的目的檔絕不能被 except 分支刪掉"
+    assert race_xz.read_bytes() == b"concurrent-caller-xz"
+    assert sorted(p.name for p in out_race.iterdir()) == [race_xz.name]
+
+
+@pytest.mark.memory_only
+def test_g1_mid_packaging_failure_and_interrupt_leave_output_dir_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1(c)：壓縮或校驗中途失敗／中斷時，目的目錄乾淨、不留下看似成品的檔案或暫存目錄。"""
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    keep = out_dir / "keep.txt"
+    keep.write_bytes(b"keep-me")
+
+    # 校驗（compare_linux_archives）執行當下，最終檔名尚未落進 out_dir，且中斷後目錄完全乾淨。
+    seen_final_during_compare: list[str] = []
+
+    def _interrupt_compare(gz: Path, xz: Path) -> int:
+        for name in (f"{bundle.name}.tar.gz", f"{bundle.name}.tar.xz"):
+            if (out_dir / name).exists():
+                seen_final_during_compare.append(name)
+        raise KeyboardInterrupt("simulated-interrupt")
+
+    monkeypatch.setattr(release_assets, "compare_linux_archives", _interrupt_compare)
+    with pytest.raises(KeyboardInterrupt, match="simulated-interrupt"):
+        release_assets.package_linux_bundle(bundle, out_dir)
+    assert seen_final_during_compare == [], f"校驗完成前不應把成品名寫到目的目錄：{seen_final_during_compare}"
+    assert sorted(p.name for p in out_dir.iterdir()) == ["keep.txt"]
+    assert keep.read_bytes() == b"keep-me"
