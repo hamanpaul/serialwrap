@@ -101,7 +101,7 @@ primary 已被 `console-detach` 移除時，收回 SHALL 另建新的 internal p
 
 #### Scenario: attach 沿用保留的 console（Rust 0.5.3 起，BC-39）
 
-- **WHEN** session 為 `RELEASED`，release 時保留了人開著的 PTY console
+- **WHEN** session 為 `RELEASED`，release 時保留了人開著的 PTY console 與 internal primary console
 - **AND** caller 呼叫 `device.attach` 成功
 - **THEN** `session list` 的 vtty 與 release 前相同，不建新的 console
 - **AND** UART 輸出送到原本開著的 minicom，console 顯示一行已收回
