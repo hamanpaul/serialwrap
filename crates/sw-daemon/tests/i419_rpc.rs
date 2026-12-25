@@ -959,3 +959,29 @@ fn i419_op_panic_interactive_send_replies_exception() {
     wait_until("COM0 轉 ATTACHED", || state(&r, "COM0") == "ATTACHED");
     assert_eq!(session_field(&r, "foreground_busy"), PyValue::Bool(false));
 }
+
+/// F3（FR-io-03）：前景命令 op 執行緒 panic 的結算警告（會寫進記錄檔的那一條）不得含 panic 本文。
+#[test]
+fn f3_op_panic_settlement_warning_omits_payload() {
+    const MARKER: &str = "F3-SECRET-MARKER-9f3a";
+    let r = ServiceRig::ready_shell();
+    r.settle();
+    current_rx(&r).set_before_op_finished_watermark_hook_for_test(Some(Arc::new(|_| {
+        panic!("{}", "F3-SECRET-MARKER-9f3a");
+    })));
+    let dev = r.device(REAL_A).clone();
+    dev.on_tx_reply(b"echo hi\n", b"echo hi\r\nhi\r\nroot@t:/# ");
+    let resp = r.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"echo hi","timeout_s":60}"#,
+    );
+    let id = text(&resp, "cmd_id");
+    wait_until("panic 的命令結案", || done(&r, &id));
+    wait_until("COM0 轉 ATTACHED", || state(&r, "COM0") == "ATTACHED");
+    let lines = r.stderr_lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let panic_lines: Vec<&String> = lines.iter().filter(|l| l.contains("op 執行緒 panic")).collect();
+    assert_eq!(panic_lines.len(), 1, "{lines:?}");
+    for l in &lines {
+        assert!(!l.contains(MARKER), "結算警告（會落檔）不得含 panic 本文：{l}");
+    }
+}

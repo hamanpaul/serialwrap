@@ -78,7 +78,7 @@ fn rig() -> Rig {
     let fence = Fence::new();
     fence.with(|s| s.active_epoch = Some(7));
     let cancel = CancelToken::new(waker);
-    let (ctl_tx, ctl_rx) = crossbeam_channel::bounded::<ControlEvent>(256);
+    let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(256);
     let ctl = Arc::new(Mutex::new(Vec::new()));
     {
         let ctl = ctl.clone();

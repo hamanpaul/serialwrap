@@ -144,7 +144,8 @@ impl SessionCore {
             return Vec::new();
         }
         self.flash_prev_state = Some(self.state);
-        self.set_state(SessionState::Flashing, now);
+        // C2（BC-47）：由 READY 轉來時佇列以 FLASHING_BUSY 結束並解除註冊（依據見 `LeaveReadyQueue::FlashingBusy`）。
+        self.set_state_with(SessionState::Flashing, now, LeaveReadyQueue::FlashingBusy);
         self.deps.fence.with(|f| f.flash_mode = FlashMode::Flashing);
         let mut fx = Effects(Vec::new());
         self.invalidate_human_input(InvalidateReason::Flash, &mut fx);

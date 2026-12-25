@@ -79,17 +79,34 @@ class Plugin(PluginBase):
             self._cfg = testbed_to_cfg(raw)
         return self._cfg
 
+    def _default_testbed_path(self) -> Path:
+        local = self._plugin_root() / "testbed.yaml"
+        return local if local.is_file() else self._plugin_root() / "testbed.yaml.example"
+
     def _testbed_path(self) -> Path:
         """``SW_RELIABILITY_TESTBED`` → ``SW_STAGE3_TESTBED`` → plugin 目錄的 ``testbed.yaml`` → ``testbed.yaml.example``。"""
         for env_name in (RELIABILITY_TESTBED_ENV, TESTBED_ENV):
             named = os.environ.get(env_name)
             if named:
                 return Path(named)
-        local = self._plugin_root() / "testbed.yaml"
-        return local if local.is_file() else self._plugin_root() / "testbed.yaml.example"
+        return self._default_testbed_path()
+
+    def _load_cfg_for_discover(self) -> dict[str, Any]:
+        """V053-e6a6562-4：``list-cases`` 只設共用 ``SW_STAGE3_TESTBED`` 且為 regression 格式時改退回預設範本，
+        不快取進 ``self._cfg``，保留 ``prepare_run()`` 對錯誤格式 testbed 的拒跑防線。
+        """
+        if self._cfg is not None:
+            return self._cfg
+        try:
+            return self._load_cfg()
+        except ValueError:
+            if not os.environ.get(RELIABILITY_TESTBED_ENV) and os.environ.get(TESTBED_ENV):
+                raw = yaml.safe_load(self._default_testbed_path().read_text(encoding="utf-8")) or {}
+                return testbed_to_cfg(raw)
+            raise
 
     def discover_cases(self) -> list[dict[str, Any]]:
-        return core.build_case_dicts(core.load_registry(), self._load_cfg())
+        return core.build_case_dicts(core.load_registry(), self._load_cfg_for_discover())
 
     def prepare_run(self, case_ids: Sequence[str] | None) -> PreparedRun:
         self.run_results = []

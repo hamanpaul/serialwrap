@@ -341,6 +341,9 @@ class Plugin(PluginBase):
         """N5：所有案例皆被排除（cases 為空）時，仍寫出標示 FAIL 與排除清單的 plugin 報告。"""
         from types import SimpleNamespace
 
+        core.ensure_realhw_importable()
+        from realhw import harness as rh
+
         if self.ctx is None:
             ts = self.run_meta.get("started_at") or dt.datetime.now().strftime("%y%m%d-%H%M%S")
             tag = self._resource_tag()
@@ -360,7 +363,7 @@ class Plugin(PluginBase):
         )
         try:
             self.create_reporter().build_reports(run_stub)
-        except Exception:
+        except rh.SummaryCountMismatchError:
             # 加總異常交由 _check_summary_counts() 觸發 context.stop("summary_count_mismatch")
             return
 

@@ -239,7 +239,7 @@ def _artifact_dir(plugins_dir: Path, plugin_name: str, payload: dict[str, Any]) 
 
 
 def _read_case_traces(artifact_dir: Path) -> dict[str, dict[str, Any]]:
-    """讀 testpilot 寫出的每案 agent_trace JSON（0.4.0 與 1.0.0 通用）。"""
+    """讀 testpilot 1.0.0 寫出的每案 agent_trace JSON。"""
     trace_dir = artifact_dir / "agent_trace"
     out: dict[str, dict[str, Any]] = {}
     if not trace_dir.is_dir():
@@ -937,7 +937,7 @@ def test_reliability_cli_unhandled_teardown_exception_exits_nonzero_and_reports_
 def test_regression_cli_list_plugins_and_cases_zero_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
-    """432 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 49 個 case。"""
+    """432 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 51 個 case。"""
     from serialwrap_regression import core as reg_core
 
     monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(REPO_ROOT / "reliability" / "serialwrap_reliability" / "testbed.yaml.example"))
@@ -954,7 +954,7 @@ def test_regression_cli_list_plugins_and_cases_zero_warnings(
     res_cases = runner.invoke(tp_cli.main, ["--root", str(tmp_path), "list-cases", "serialwrap_regression"])
     assert res_cases.exit_code == 0, res_cases.output
     all_ids = [case.id for case in reg_core.load_registry()]
-    assert len(all_ids) == 49
+    assert len(all_ids) == 51
     for cid in all_ids:
         assert cid in res_cases.output, cid
 
@@ -962,7 +962,7 @@ def test_regression_cli_list_plugins_and_cases_zero_warnings(
 def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """N1／432 AC#3：預設執行排除 19 支未解鎖破壞性案例且 30 支非破壞性全過 → exit 0；--case 點名未解鎖破壞性 → exit 3。"""
+    """N1／432 AC#3：預設執行排除 21 支未解鎖破壞性案例且 30 支非破壞性全過 → exit 0；--case 點名未解鎖破壞性 → exit 3。"""
     from realhw import harness
     from serialwrap_regression import core as reg_core
 
@@ -975,7 +975,7 @@ def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_ra
     all_cases = reg_core.load_registry()
     nondestructive_ids = {c.id for c in all_cases if not c.destructive}
     destructive_ids = {c.id for c in all_cases if c.destructive}
-    assert len(all_cases) == 49 and len(destructive_ids) > 0
+    assert len(all_cases) == 51 and len(destructive_ids) > 0
 
     try:
         res_default = CliRunner().invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r-def")), "run", "serialwrap_regression"])
@@ -1213,29 +1213,27 @@ def test_regression_cli_preflight_refused_and_unhandled_teardown_fail(
     assert "## 執行中斷" in rep_md
 
 
-def test_stage3_l2_adapter_real_testpilot_100_cli_matches_040_baseline(tmp_path: Path):
-    """432 AC#4：Stage 3 L2 adapter 搭配真的 testpilot 1.0.0 CLI 與固定 case 結果，status 與逐案 verdict 同 0.4.0，多 testpilot rc=1 備註。"""
-    import time
-    from tools.stage3 import proc as s3_proc
-    from tools.stage3.suites import l2_regression
+def _write_l2_sitecustomize(
+    shim_dir: Path,
+    *,
+    repo_root: Path,
+    daemon: Path,
+    daemon_sha: str,
+    fp: str,
+) -> Path:
+    """產出 Stage 3 L2 真實 testpilot 1.0.0 子行程共用的 sitecustomize.py。
 
-    tp_bin = Path(sys.executable).parent / "testpilot"
-    assert tp_bin.is_file(), f"找不到同 venv 的 testpilot CLI：{tp_bin}"
-
-    home = _mkdir(tmp_path / "home")
-    bundle, cli, daemon, fp = _make_fake_bundle(tmp_path)
-    cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
-    daemon_sha = hashlib.sha256(daemon.read_bytes()).hexdigest()
-    manifest_doc = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
-
-    # 子行程 sitecustomize 只替身硬體／preflight／固定 case 結果，完全跑真的 testpilot 1.0.0 CLI 與 regression plugin。
-    shim = _mkdir(tmp_path / "shim")
-    (shim / "sitecustomize.py").write_text(
+    子行程只替身硬體／preflight／固定 case 結果，完整驗證 plugin 與 realhw 來源必須落在
+    ``repo_root`` 底下；來源不符時以 ``raise SystemExit(2)`` 直接中止（不可用 ``assert``，
+    否則 ``site.py`` 會吞掉 ``AssertionError``）。
+    """
+    target = shim_dir / "sitecustomize.py"
+    target.write_text(
         f"""
 import json, os, subprocess, sys
 from pathlib import Path
 
-_REPO = Path({str(REPO_ROOT)!r})
+_REPO = Path({str(repo_root)!r})
 for p in (str(_REPO / "regression"), str(_REPO / "reliability"), str(_REPO)):
     while p in sys.path:
         sys.path.remove(p)
@@ -1271,8 +1269,12 @@ subprocess.run = _fake_run
 from realhw import deployed_content, frontends, harness, preflight as rpf
 from serialwrap_regression import core as rcore, plugin as rplugin, preflight as reg_pf
 
-assert Path(rplugin.__file__).resolve().is_relative_to((_REPO / "regression").resolve()), rplugin.__file__
-assert Path(rpf.__file__).resolve().is_relative_to((_REPO / "realhw").resolve()), rpf.__file__
+if not Path(rplugin.__file__).resolve().is_relative_to((_REPO / "regression").resolve()):
+    sys.stderr.write(f"plugin 載入自受測樹之外：{{rplugin.__file__}}\\n")
+    raise SystemExit(2)
+if not Path(rpf.__file__).resolve().is_relative_to((_REPO / "realhw").resolve()):
+    sys.stderr.write(f"realhw 載入自受測樹之外：{{rpf.__file__}}\\n")
+    raise SystemExit(2)
 
 rpf._git_behind = lambda _r: 0
 rpf._tools_missing = lambda *a, **k: []
@@ -1296,6 +1298,29 @@ rcore.run_case_blackbox = lambda cid, _ctx: _fixed[cid]
 """,
         encoding="utf-8",
     )
+    return target
+
+
+def test_stage3_l2_adapter_real_testpilot_100_cli_verdict_and_rc_note(tmp_path: Path):
+    """432 AC#4（V053-e6a6562-2）：Stage 3 L2 adapter 搭配真的 testpilot 1.0.0 CLI 與固定 case 結果，
+    驗證 status、逐案 verdict、testpilot rc=1 備註與無 fw_ver。
+    """
+    import time
+    from tools.stage3 import proc as s3_proc
+    from tools.stage3.suites import l2_regression
+
+    tp_bin = Path(sys.executable).parent / "testpilot"
+    assert tp_bin.is_file(), f"找不到同 venv 的 testpilot CLI：{tp_bin}"
+
+    home = _mkdir(tmp_path / "home")
+    bundle, cli, daemon, fp = _make_fake_bundle(tmp_path)
+    cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
+    daemon_sha = hashlib.sha256(daemon.read_bytes()).hexdigest()
+    manifest_doc = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+
+    # 子行程 sitecustomize 只替身硬體／preflight／固定 case 結果，完全跑真的 testpilot 1.0.0 CLI 與 regression plugin。
+    shim = _mkdir(tmp_path / "shim")
+    _write_l2_sitecustomize(shim, repo_root=REPO_ROOT, daemon=daemon, daemon_sha=daemon_sha, fp=fp)
 
     tpl = tmp_path / "tpl-testbed.yaml"
     tpl.write_text(
@@ -1389,5 +1414,88 @@ rcore.run_case_blackbox = lambda cid, _ctx: _fixed[cid]
     assert "testpilot rc=1" in res.notes
     assert verdicts == [("f1-limits-queryable", "PASS"), ("f1-newline-rejected", "FAIL")]
     assert "fw_ver" not in rep["meta"]
+
+
+def test_4bf5dda_1_sitecustomize_source_mismatch_halts_subprocess(tmp_path: Path):
+    """V053-4bf5dda-1／V053-767220f-6：共用真實 sitecustomize.py 遇來源目錄不符時，子行程必須真的以非 0 中止。"""
+    shim = _mkdir(tmp_path / "shim-fail")
+    wrong_repo = _mkdir(tmp_path / "other-tree")
+    dummy_daemon = tmp_path / "fake-daemon"
+    dummy_daemon.write_text("#!/bin/sh\n", encoding="utf-8")
+    _write_l2_sitecustomize(
+        shim,
+        repo_root=wrong_repo,
+        daemon=dummy_daemon,
+        daemon_sha="0" * 64,
+        fp="0" * 12,
+    )
+    env = _clean_python_env(tmp_path)
+    # 讓 plugin 與 realhw 確實由 REPO_ROOT 載入，與 shim 內 _REPO=other-tree 不符，觸發真正的來源檢查。
+    env["PYTHONPATH"] = os.pathsep.join([
+        str(shim),
+        str(REPO_ROOT / "regression"),
+        str(REPO_ROOT / "reliability"),
+        str(REPO_ROOT),
+    ])
+    cp = subprocess.run(
+        [sys.executable, "-c", "print('SHOULD_NOT_RUN')"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert cp.returncode != 0, f"stdout={cp.stdout!r} stderr={cp.stderr!r}"
+    assert "SHOULD_NOT_RUN" not in cp.stdout
+    assert "載入自受測樹之外" in cp.stderr
+
+
+def test_e6a6562_3_adapter_no_result_appears_in_plugin_report_real_testpilot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-e6a6562-3：execute_step 未寫回 plugin.run_results、由 core 判失敗的案例，必須仍出現在 plugin report.json。"""
+    from realhw import harness
+    from serialwrap_reliability.plugin import Plugin
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(testbed))
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [harness.Case("c-empty", "p0", "empty", lambda _c: harness.CaseResult("PASS"))],
+    )
+    monkeypatch.setattr(Plugin, "execute_step", lambda self, case, step, topology=None: {"success": True, "captured": {}})
+
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main,
+            ["--root", str(_mkdir(tmp_path / "r")), "run", "serialwrap_reliability", "--case", "c-empty"],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res.exit_code != 0, res.output
+    rep_json, _rep_md = _find_plugin_report(Path(os.environ["HOME"]), "realhw-reports")
+    assert rep_json["overall"] == "FAIL"
+    assert [row["id"] for row in rep_json["results"]] == ["c-empty"]
+    assert rep_json["results"][0]["verdict"] == "FAIL"
+    assert rep_json["results"][0]["reason_code"] == "adapter_no_result"
+
+
+def test_e6a6562_4_list_cases_reliability_succeeds_with_regression_stage3_testbed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-e6a6562-4：只設 SW_STAGE3_TESTBED=<regression 格式> 時，testpilot list-cases serialwrap_reliability 仍正常列出 37 案。"""
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    reg_tb = _write_regression_testbed(tmp_path, bench.cli)
+    monkeypatch.delenv("SW_RELIABILITY_TESTBED", raising=False)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(reg_tb))
+
+    res = CliRunner().invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r")), "list-cases", "serialwrap_reliability"])
+    assert res.exit_code == 0, res.output
+    assert "p0-doctor" in res.output
+    assert "rm-topo-direct" in res.output
+
 
 

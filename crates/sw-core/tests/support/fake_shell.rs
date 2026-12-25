@@ -41,6 +41,24 @@ pub struct ShellCaps {
     pub drop_end_marker: bool,
     /// 取代 pull 輸出的 base64 本體。
     pub pull_payload: Option<String>,
+    /// issue 441：以虛擬時間模擬固定速率的 UART（字元／秒）。命令輸出（echo 之外）不立即進 RX，每次
+    /// `wait_for_regex_from` 依等待長度釋出 `timeout × 速率` 個字元；只對 `release_only_suffix` 符合的命令套用。
+    pub chars_per_s: Option<u64>,
+    /// issue 441：pull 只輸出 BEGIN 與前 n 行內容，之後不再輸出（沒有 END、沒有 prompt）。
+    pub pull_stall_after_lines: Option<usize>,
+    /// issue 441：pull 完全沒有輸出（沒有 BEGIN、沒有 prompt）。
+    pub pull_silent: bool,
+    /// issue 441：pull 輸出在 BEGIN 之前先印這段文字（例如像 base64 的其他程式輸出）。
+    pub pull_preamble: Option<String>,
+    /// issue 441：pull 內容每 n 行之後整行插入一行文字（內容行之間夾著 log）。
+    pub pull_interleave: Option<(usize, String)>,
+    /// issue 441：log 洪流 `(cmd_id 後綴, 文字)`：最近一筆命令的 cmd_id 以該後綴結尾、且待釋出的命令輸出已全部進 RX
+    /// 之後，每次 `wait_for_regex_from` 都在 RX 追加這段文字。
+    pub log_per_wait: Option<(&'static str, String)>,
+    /// issue 441：`log_per_wait` 改為每 n 次洪流等待才追加一次（週期性出現的輸出）；`None` 為每次都追加。
+    pub log_period_waits: Option<usize>,
+    /// issue 441：第 n 次（1 起算）`wait_for_regex_from` 回 `TxRejected`（等待被取消）。
+    pub reject_wait_on_n: Option<(usize, TxRejection)>,
 }
 
 impl ShellCaps {
@@ -64,6 +82,14 @@ impl ShellCaps {
             decoder_fails_chunk: None,
             drop_end_marker: false,
             pull_payload: None,
+            chars_per_s: None,
+            pull_stall_after_lines: None,
+            pull_silent: false,
+            pull_preamble: None,
+            pull_interleave: None,
+            log_per_wait: None,
+            log_period_waits: None,
+            reject_wait_on_n: None,
         }
     }
     pub fn openssl_only() -> Self {
@@ -103,6 +129,16 @@ pub struct FakeShell {
     raw_tx: Vec<Vec<u8>>,
     chunk_seen: usize,
     pub wait_calls: usize,
+    /// issue 441：虛擬單調時鐘（ns）。沒命中的等待推進整個 `timeout`；速率模式下命中的等待推進釋出所需的時間。
+    pub now_ns: u64,
+    /// issue 441：待釋出的命令輸出最後一次被清空（最後一個字元進 RX）時的虛擬時間。
+    pub pending_drained_at_ns: Option<u64>,
+    /// `log_per_wait` 洪流期間（待釋出的命令輸出已全部進 RX）經過的等待次數。
+    flood_waits: usize,
+    /// issue 441（P7）：預先產生的命令輸出 `(命令, cmd_id, 輸出)`；送出相同命令時以搬移取代重新產生與複製。
+    prerendered: Option<(String, String, String)>,
+    /// 目前這一行命令不回 prompt（`run` 內設定，`execute` 讀取後清除）。
+    suppress_prompt: bool,
 }
 
 impl FakeShell {
@@ -120,6 +156,11 @@ impl FakeShell {
             raw_tx: vec![],
             chunk_seen: 0,
             wait_calls: 0,
+            now_ns: 0,
+            pending_drained_at_ns: None,
+            flood_waits: 0,
+            prerendered: None,
+            suppress_prompt: false,
         }
     }
     pub fn put_file(&mut self, path: &str, data: &[u8]) {
@@ -145,6 +186,18 @@ impl FakeShell {
         self.raw_tx.iter().filter(|b| b.as_slice() == bytes).count()
     }
 
+    /// issue 441（P7）：先產生 `cmd`（cmd_id 為 `cmd_id`）送出後的輸出（含 prompt），供配置量測把替身自己產生輸出的
+    /// 配置移到量測區間之外；送出時整段搬進 RX 或待釋出緩衝，不再複製。
+    pub fn prerender(&mut self, cmd: &str, cmd_id: &str) {
+        let out = self.render(cmd, Some(cmd_id));
+        self.prerendered = Some((cmd.to_string(), cmd_id.to_string(), out));
+    }
+
+    /// 預先產生的輸出是否仍未被送出的命令取用。
+    pub fn prerendered_unused(&self) -> bool {
+        self.prerendered.is_some()
+    }
+
     fn append_rx(&mut self, s: &str) {
         self.rx.push_str(s);
         if let Some(max) = self.caps.rx_max_chars {
@@ -162,18 +215,36 @@ impl FakeShell {
         }
     }
 
-    fn release(&mut self) {
-        let Some(n) = self.caps.release_per_wait else {
-            return;
+    /// 釋出待送的命令輸出；回傳實際釋出的字元數。速率模式下依 `timeout` 決定本次可釋出的字元數。
+    fn release(&mut self, timeout: Duration) -> usize {
+        let n = match (self.caps.chars_per_s, self.caps.release_per_wait) {
+            (Some(cps), _) => (u128::from(cps) * timeout.as_nanos() / 1_000_000_000) as usize,
+            (None, Some(n)) => n,
+            (None, None) => return 0,
         };
-        let take = self.pending.chars().count().min(n);
+        if self.pending.is_empty() {
+            return 0;
+        }
         let byte = self
             .pending
             .char_indices()
-            .nth(take)
+            .nth(n)
             .map_or(self.pending.len(), |(i, _)| i);
         let part: String = self.pending.drain(..byte).collect();
+        let take = part.chars().count();
         self.append_rx(&part);
+        if self.pending.is_empty() {
+            self.pending_drained_at_ns = Some(self.now_ns + self.release_ns(take));
+        }
+        take
+    }
+
+    /// 速率模式下釋出 `chars` 個字元所需的虛擬時間（ns）；非速率模式為 0。
+    fn release_ns(&self, chars: usize) -> u64 {
+        match self.caps.chars_per_s {
+            Some(cps) if cps > 0 => (chars as u128 * 1_000_000_000 / u128::from(cps)) as u64,
+            _ => 0,
+        }
     }
 
     fn check_reject(&mut self) -> Result<(), TransferAbort> {
@@ -199,29 +270,47 @@ impl FakeShell {
             }
         }
         self.append_rx(&format!("{cmd}\r\n"));
-        let mut out = String::new();
-        if let Some(noise) = &self.caps.inject_noise {
-            out.push_str(noise);
-        }
-        out.push_str(&self.run(cmd));
-        let dropped = match (self.caps.drop_prompt_on, cmd_id) {
-            (Some(suffix), Some(id)) => id.ends_with(suffix),
-            _ => false,
+        let out = match self.prerendered.take() {
+            Some((c, id, out)) if c == cmd && cmd_id == Some(id.as_str()) => out,
+            other => {
+                self.prerendered = other;
+                self.render(cmd, cmd_id)
+            }
         };
-        if !dropped {
-            out.push_str("# ");
-        }
-        let slow = self.caps.release_per_wait.is_some()
+        let slow = (self.caps.release_per_wait.is_some() || self.caps.chars_per_s.is_some())
             && match (self.caps.release_only_suffix, cmd_id) {
                 (None, _) => true,
                 (Some(suffix), Some(id)) => id.ends_with(suffix),
                 (Some(_), None) => false,
             };
         if slow {
-            self.pending.push_str(&out);
+            if self.pending.is_empty() {
+                self.pending = out;
+            } else {
+                self.pending.push_str(&out);
+            }
         } else {
             self.append_rx(&out);
         }
+    }
+
+    /// 命令送出後的輸出（echo 之外）：雜訊、命令本身的輸出，以及 prompt（被抑制時不加）。
+    fn render(&mut self, cmd: &str, cmd_id: Option<&str>) -> String {
+        let mut out = String::new();
+        if let Some(noise) = &self.caps.inject_noise {
+            out.push_str(noise);
+        }
+        out.push_str(&self.run(cmd));
+        let suppressed = std::mem::take(&mut self.suppress_prompt);
+        let dropped = suppressed
+            || match (self.caps.drop_prompt_on, cmd_id) {
+                (Some(suffix), Some(id)) => id.ends_with(suffix),
+                _ => false,
+            };
+        if !dropped {
+            out.push_str("# ");
+        }
+        out
     }
 
     fn run(&mut self, cmd: &str) -> String {
@@ -349,6 +438,10 @@ impl FakeShell {
         let Some(data) = self.files.get(&path) else {
             return format!("{begin}sh: can't open '{path}': No such file or directory\n{fail}");
         };
+        if self.caps.pull_silent {
+            self.suppress_prompt = true;
+            return String::new();
+        }
         let b64 = self
             .caps
             .pull_payload
@@ -356,14 +449,27 @@ impl FakeShell {
             .unwrap_or_else(|| t::b64encode(data));
         let mut body = String::new();
         let chars: Vec<char> = b64.chars().collect();
-        for line in chars.chunks(wrap) {
+        for (idx, line) in chars.chunks(wrap).enumerate() {
+            if self.caps.pull_stall_after_lines == Some(idx) {
+                break;
+            }
             body.extend(line);
             body.push('\n');
+            if let Some((every, log)) = &self.caps.pull_interleave {
+                if (idx + 1) % every == 0 {
+                    body.push_str(log);
+                }
+            }
+        }
+        let preamble = self.caps.pull_preamble.clone().unwrap_or_default();
+        if self.caps.pull_stall_after_lines.is_some_and(|n| n * wrap < chars.len()) {
+            self.suppress_prompt = true;
+            return format!("{preamble}{begin}{body}");
         }
         if self.caps.drop_end_marker {
-            return format!("{begin}{body}");
+            return format!("{preamble}{begin}{body}");
         }
-        format!("{begin}{body}{}\n", t::SENTINEL_END)
+        format!("{preamble}{begin}{body}{}\n", t::SENTINEL_END)
     }
 }
 
@@ -485,11 +591,31 @@ impl TransferPort for FakeShell {
         timeout: Duration,
     ) -> Result<bool, TransferAbort> {
         self.wait_calls += 1;
+        if let Some((n, r)) = self.caps.reject_wait_on_n {
+            if n == self.wait_calls {
+                return Err(TransferAbort::rejected(r));
+            }
+        }
         if timeout.is_zero() {
             return Ok(false);
         }
-        self.release();
-        Ok(re.search(&self.rx_text_from(from_offset)).is_some())
+        let released = self.release(timeout);
+        if let Some((suffix, log)) = self.caps.log_per_wait.clone() {
+            let flooding = self.cmd_ids.last().is_some_and(|id| id.ends_with(suffix));
+            if flooding && self.pending.is_empty() {
+                self.flood_waits += 1;
+                if self.caps.log_period_waits.is_none_or(|k| self.flood_waits % k == 0) {
+                    self.append_rx(&log);
+                }
+            }
+        }
+        let hit = re.search(&self.rx_text_from(from_offset)).is_some();
+        self.now_ns += if hit {
+            self.release_ns(released)
+        } else {
+            timeout.as_nanos().min(u128::from(u64::MAX)) as u64
+        };
+        Ok(hit)
     }
 }
 

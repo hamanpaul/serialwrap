@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "source": "0.5.2 安裝包 versions/0.5.2/bin 的 readelf -V：每個程式庫標籤取數值最大的版本需求。check_link_profile.py 以此為上限（R7：不得提高執行所需的 glibc 版本）。",
+  "linux": {
+    "serialwrapd": {"GLIBC": "2.39", "GCC": "4.2.0"},
+    "serialwrap": {"GLIBC": "2.39", "GCC": "4.2.0"}
+  }
+}

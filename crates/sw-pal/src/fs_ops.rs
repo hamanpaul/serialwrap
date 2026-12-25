@@ -302,6 +302,15 @@ pub trait FsOps: FsRead {
     fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
         todo!("P7 Task 6")
     }
+    /// 以單一步驟開啟僅限擁有者存取的 append 記錄檔：不存在時以限制權限建立，存在時不取代、不截斷並收緊權限；
+    /// 拒絕符號連結與非一般檔案（目錄、FIFO、裝置等）。回傳 `(handle, 目前檔案大小)`。
+    fn open_append_private(
+        &self,
+        p: &Path,
+        mode: u32,
+    ) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        unimplemented!("open_append_private")
+    }
     /// `open(p, "w")` 截斷後寫入並 close（counter／registry 的 `<path>.tmp`：殘留 tmp 必須被覆寫，不得續寫）。
     fn create_truncate(&self, p: &Path, bytes: &[u8]) -> PalResult<()> {
         todo!("P7 Task 6")
@@ -318,6 +327,12 @@ pub trait FsOps: FsRead {
     /// 刪除單一檔案；`false`＝不存在（P4 `remove_file` 簽章不變）。
     fn remove_file_if_exists(&self, p: &Path) -> PalResult<bool> {
         todo!("P7 Task 6")
+    }
+    /// 0.5.3 D2：是否把 background capture 與大量命令輸出放到落地檔（daemon 此時以 [`crate::spool_fs::native`]
+    /// 開啟目錄）；`false`＝不落地（全部留在記憶體，同修正前），測試替身預設如此。只回能力而不回後端物件：
+    /// 後端若經 vtable 回傳，用到 `FsOps` 的每個執行檔（含 CLI）都會連進整套落地檔程式。
+    fn spools_to_disk(&self) -> bool {
+        false
     }
 }
 

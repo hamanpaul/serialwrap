@@ -37,8 +37,8 @@ use crate::op_runner::{
     encode_interactive_payload, reject_reason, self_test_probe_payload, OpOutcome, OpSpec,
 };
 use crate::quiet_gate::{
-    boot_quiet_blocks_probe, existing_bridge_probe_blocked, is_reboot_command,
-    matches_any_bootloader_regex, QuietState, QuietTransition,
+    boot_quiet_blocks_probe, existing_bridge_probe_blocked, is_reboot_command, QuietState,
+    QuietTransition,
 };
 use crate::self_test::{NeedProbe, SelfTestBase, SelfTestCtx, SelfTestProbes};
 use crate::session_auth::{credentials_declared_but_unresolved, resolve_session_auth};
@@ -823,6 +823,12 @@ pub struct SessionCore {
     /// S2-PAR-wp510r R5：OD-63 RELEASED 佔位（template 不存在、保留持久化阻擋；manager 於 spawn 前 `init_placeholder`）。
     /// `device.attach` 改走 W1：先準備交接 worker（D3），再以 PlaceholderRaw 開埠，開埠成功後由本 actor 執行緒退休。
     placeholder: bool,
+    /// issue 326（BC-37 U4）：動態偵測時 RX 尾行是 bootloader 尾行（命中的樣式）；fallback 的 passthrough 接上 bridge 時
+    /// 以此設 `last_error=BOOTLOADER_STUCK`（manager 於 spawn 前 `init_detect_bootloader`）。
+    detect_bootloader: Option<String>,
+    /// issue 326（BC-37 U7 改版 L1）：本連線停在 bootloader 的鎖定。任何入口收斂為 BOOTLOADER_STUCK 時建立；L3 的正面
+    /// 證據、READY 或換 bridge 才解除。見 [`BootloaderLock`]。
+    bootloader_lock: Option<BootloaderLock>,
     /// S2-PAR-wp510r R5（設計 §3.1.3）：佔位已退休的終態；之後的請求一律回 SESSION_NOT_FOUND，actor 隨即結束。
     retired: bool,
     released_by: Option<String>,
@@ -852,6 +858,9 @@ pub struct SessionCore {
     capture_env: CaptureEnv,
     /// reboot 後自動恢復（`_spawn_reboot_recovery` 的 actor 驅動版）。
     reboot_recovery: Option<RebootRecovery>,
+    /// issue 325（BC-38 R7）：開機週期內（READY 再確認待決或 reboot 恢復的被動等待段）開過 boot_interrupt lease，lease
+    /// 結束後的第一個 tick 要重新評估（停在 bootloader 即收斂、否則恢復確認）。
+    boot_lease_resume: bool,
     /// file.* 的 admission ticket 保留至完成回放的 HumanTx 結算（P8 Task 14 handoff busy）。
     replay_admission: Option<Arc<AdmissionTicket>>,
     /// force recover（clear＋reattach＋等待 READY 10 s）的等待者。
@@ -956,6 +965,18 @@ struct PendingOpenStop {
     custody_clear_closed: Option<bool>,
 }
 
+/// issue 326（BC-37 U7 改版 L1）：本連線停在 bootloader 的鎖定。鎖定期間 daemon 不主動送出任何位元組（L2），只有 L3 的
+/// 正面證據、READY 或換 bridge 才解除。
+struct BootloaderLock {
+    /// 鎖定的 bridge（`conn_epoch`）；不跨連線（L7）。
+    epoch: u64,
+    /// 下一次解除判斷的起點（RX 視窗的絕對字元 offset，恆為某一行的開頭）：鎖定當下的最後一行，之後每塊 RX 移到當時的
+    /// 最後一行開頭。被切成多塊 RX 的一行因此在後一塊到達時以完整的一行判斷，鎖定之前的歷史行不參與。
+    scan_from: u64,
+    /// 鎖定時命中的樣式（`matched_prompt=<樣式>`）；手動確認失敗而尾行已不是 bootloader 尾行時沿用。
+    detail: Option<String>,
+}
+
 /// 進行中的登入 run（`Effect::StartLogin` 已發出）。
 struct LoginRun {
     epoch: u64,
@@ -965,6 +986,25 @@ struct LoginRun {
     fsm_gen: u64,
     /// `SessionAttach`／`Recover` 再探的等待者（attach 路徑無）。
     waiters: Vec<(Reply, ReprobeWaiter)>,
+}
+
+/// C2（BC-47）：離開 READY 時佇列的處置（[`SessionCore::set_state_with`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveReadyQueue {
+    /// 預設：以 `FLUSHED_BY_RECOVERY` 沖刷（[`SessionCore::flush_queue`]）。
+    Flush,
+    /// 停止流程（drain Phase 1，SC-04）已在轉 RECOVERING 之前依停止種類沖刷佇列（shutdown 為 `FLUSHED_BY_SHUTDOWN`），
+    /// 而且照既有規則不清 file transfer 的延後拒絕；這裡只解除註冊，不再沖刷一次。
+    StopFlushed,
+    /// READY → FLASHING：以 `FLASHING_BUSY` 沖刷。依據：Python `enter_flashing` 不解除 arbiter 註冊，佇列中的命令在
+    /// FLASHING 期間出列時由 `execute_command` 回 `FLASHING_BUSY`（`origin/main:sw_core/session_manager.py:6561-6562`）；
+    /// 這裡在轉 FLASHING 時就以同一碼結束，佇列不跨 flash 保留（flash probe 授權後、Matched 之前仍是 READY，這段期間
+    /// 收下的命令可能排在佇列裡）。
+    FlashingBusy,
+    /// 只供測試掛鉤（`force_state`、`ForceStateForTest`）：維持修正前的語意，只改狀態、完全不動佇列註冊（轉入 READY 也
+    /// 不註冊），讓測試能造出生產路徑不會出現的組合（例如 READY 但未註冊，`bc44_submit_reject_session`）。
+    #[cfg(feature = "test-fakes")]
+    Untouched,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1340,6 +1380,8 @@ impl SessionCore {
             drain_stalled: false,
             drain_timeout_epoch: None,
             placeholder: false,
+            detect_bootloader: None,
+            bootloader_lock: None,
             retired: false,
             released_by: None,
             released_at: None,
@@ -1356,6 +1398,7 @@ impl SessionCore {
             capture_observer: crate::capture::CaptureObserver::new(),
             capture_env: CaptureEnv::default(),
             reboot_recovery: None,
+            boot_lease_resume: false,
             replay_admission: None,
             force_recover: Vec::new(),
             next_force_id: 0,
@@ -2068,6 +2111,9 @@ impl SessionCore {
         }
         // BC-40（O2、O3）：所有開埠終態、保管終態與排空回條都在這裡收斂，不逐一列舉來源。
         effects.0.extend(self.converge(now));
+        // issue 325（BC-38 R7，V053-f8730cc-2、-5）：boot_interrupt lease 不論由哪條路徑結束（close、到期 timer、tick、
+        // 惰性到期、DF-20），或結束時在途的 op／登入 run／READY recover 剛結束，都在同一個事件內重新評估，不逐一列舉來源。
+        self.resume_after_boot_lease(now);
         if !finalize {
             return effects;
         }
@@ -2210,7 +2256,7 @@ impl SessionCore {
                 grant
                     .cmd_id
                     .as_deref()
-                    .and_then(|id| self.deps.registry.get(id))
+                    .and_then(|id| self.deps.registry.get_meta(id))
                     .and_then(|record| record.get("expected_duration_s").cloned())
                     .filter(|v| !v.is_null())
             })
@@ -2432,7 +2478,7 @@ impl SessionCore {
     /// 只供測試（test-fakes）：直接設定狀態（例如 FLASHING 碼映射）。
     #[cfg(feature = "test-fakes")]
     pub fn force_state(&mut self, s: SessionState) {
-        self.set_state(s, 0);
+        self.set_state_with(s, 0, LeaveReadyQueue::Untouched);
     }
 
     /// 只供測試（test-fakes）：下一個事件處理時 panic（actor panic 隔離測試用）。
@@ -2529,6 +2575,11 @@ impl SessionCore {
     /// S2-PAR-wp510r R5：標記本 session 為 OD-63 RELEASED 佔位（spawn 前呼叫；manager 的 `Entry::released_placeholder`）。
     pub fn init_placeholder(&mut self) {
         self.placeholder = true;
+    }
+
+    /// issue 326（BC-37 U4）：動態偵測看到 bootloader 尾行、未選任何 template（spawn 前呼叫）。
+    pub fn init_detect_bootloader(&mut self, matched_prompt: String) {
+        self.detect_bootloader = Some(matched_prompt);
     }
 
     pub fn init_detached_error(&mut self, last_error: String, detached_at: String) {
@@ -2969,7 +3020,8 @@ impl SessionCore {
             .flush_session(&self.sid, code, &self.wall_iso());
         self.clear_interactive();
         if !already_released {
-            self.set_state(SessionState::Recovering, now);
+            // C2：上方已依停止種類沖刷佇列（Phase 1 不論原本的狀態都沖刷），轉 RECOVERING 只解除註冊。
+            self.set_state_with(SessionState::Recovering, now, LeaveReadyQueue::StopFlushed);
         }
         self.phase1_detach(&kind, already_released);
         effects.push(Effect::BeginDrain { stop_id, epoch });
@@ -3124,7 +3176,6 @@ impl SessionCore {
         } else {
             self.attached_real_path = None;
             self.generations.conn_epoch = None;
-            self.queue_registered = false;
             self.foreground = None;
             self.side_ops.clear();
             self.console_count = 0;
@@ -3643,6 +3694,14 @@ impl SessionCore {
     }
 
     fn set_state(&mut self, state: SessionState, now: Mono) {
+        self.set_state_with(state, now, LeaveReadyQueue::Flush);
+    }
+
+    /// C2（BC-47）：佇列註冊等同於 READY，只在這個切換點改變。轉入 READY 即註冊；離開 READY 時依 `leave` 處置佇列
+    /// 並解除註冊（Python `_on_detached` 的 `unregister_session`：沖刷到重新 READY 為止）。非 READY 時 console 整行因此
+    /// 立即以 `SESSION_NOT_READY` 被拒並記 WARNING，佇列中的命令也不會在日後回 READY 時誤送。正在執行的命令（前景槽、
+    /// `running`）不在佇列內，不受影響。
+    fn set_state_with(&mut self, state: SessionState, now: Mono, leave: LeaveReadyQueue) {
         if self.state != state {
             self.last_state_change_at = Some(self.wall_iso());
             if state == SessionState::Detached {
@@ -3659,7 +3718,10 @@ impl SessionCore {
         self.state = state;
         // R361-4：登入、重探與 reboot recovery 的失敗都經此落在 ATTACHED，每次都重新計滿 `T_busy`；READY 結束這一段。
         match state {
-            SessionState::Ready => self.busy_reprobe = crate::reprobe::BusyReprobe::default(),
+            SessionState::Ready => {
+                self.busy_reprobe = crate::reprobe::BusyReprobe::default();
+                self.bootloader_lock = None;
+            }
             SessionState::Attached => self.busy_reprobe.note_failure(now),
             _ => {}
         }
@@ -3673,6 +3735,22 @@ impl SessionCore {
             self.deps.rx.stop_transport_monitoring();
         }
         self.sync_tcp_console_lease(now);
+        #[cfg(feature = "test-fakes")]
+        if leave == LeaveReadyQueue::Untouched {
+            return;
+        }
+        if state == SessionState::Ready {
+            self.queue_registered = true;
+        } else if self.queue_registered {
+            match leave {
+                LeaveReadyQueue::Flush => self.flush_queue(),
+                LeaveReadyQueue::FlashingBusy => self.flush_queue_as("FLASHING_BUSY"),
+                LeaveReadyQueue::StopFlushed => {}
+                #[cfg(feature = "test-fakes")]
+                LeaveReadyQueue::Untouched => {}
+            }
+            self.queue_registered = false;
+        }
     }
 
     fn set_last_error(&mut self, error: Option<String>, detail: Option<String>) {
@@ -4494,7 +4572,7 @@ impl SessionCore {
             }
             #[cfg(feature = "test-fakes")]
             SessionRequest::ForceStateForTest(state) => {
-                self.set_state(state, now);
+                self.set_state_with(state, now, LeaveReadyQueue::Untouched);
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
             }
             #[cfg(feature = "test-fakes")]
@@ -4546,7 +4624,7 @@ impl SessionCore {
             } => vec![Effect::Reply(
                 reply,
                 match self.background.get(&cmd_id) {
-                    Some(capture) => capture.result(from_chunk, limit),
+                    Some(capture) => capture_reply(capture, from_chunk, limit),
                     None => Ok(
                         pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id },
                     ),
@@ -6267,7 +6345,6 @@ impl SessionCore {
         }
         self.attached_real_path = None;
         self.generations.conn_epoch = None;
-        self.queue_registered = false;
         let kind = pending.post_kind.unwrap_or(pending.kind);
         let mut effects = Vec::new();
         // 停止期間最後一次拔除或改指之後裝置又插回。
@@ -7343,7 +7420,14 @@ impl SessionCore {
         }
 
         if self.is_passthrough() || !self.profile.template.command_capable() {
-            self.set_last_error(None, None);
+            // issue 326（BC-37 U4）：動態偵測停在 bootloader 時，fallback 的 passthrough 記下 BOOTLOADER_STUCK；其餘 U8 不變。
+            match self.detect_bootloader.take() {
+                Some(matched) => self.set_last_error(
+                    Some(crate::login_fsm::BOOTLOADER_STUCK.into()),
+                    Some(format!("matched_prompt={matched}")),
+                ),
+                None => self.set_last_error(None, None),
+            }
             self.adopt_bridge(now);
             self.set_state(SessionState::Attached, now);
             return effects;
@@ -7533,6 +7617,22 @@ impl SessionCore {
         }
     }
 
+    /// C1（BC-47）：登入 run 已結束但結果不套用時，取走 run 並以現況回覆所有等待者（rulings v053 Q2：每個已受理的
+    /// RPC 恰好回覆一次；`login_run` 只在真的有登入工作時存在）。自動重探的在途旗標一併放下。
+    fn take_login_run_replying(&mut self, now: Mono) -> Vec<Effect> {
+        let Some(run) = self.login_run.take() else {
+            return Vec::new();
+        };
+        if run.kind == LoginRunKind::AutoReprobe {
+            self.reprobe.inflight = false;
+        }
+        let mut effects = Vec::new();
+        for (waiter, kind) in run.waiters {
+            effects.extend(self.reprobe_reply(waiter, kind, now));
+        }
+        effects
+    }
+
     fn login_finished(
         &mut self,
         epoch: u64,
@@ -7571,7 +7671,9 @@ impl SessionCore {
             .as_ref()
             .is_some_and(|run| run.epoch == epoch && run.kind == LoginRunKind::Reprobe);
         if self.generations.conn_epoch != Some(epoch) {
-            return Vec::new();
+            // C1（BC-47）：run 已確認屬於本事件，結果不套用也要取走 run、回覆等待者。停止流程通常已先取走，這裡是防禦；
+            // 舊連線的 probe 保護已隨停止重設，不經 `finish_login_probe_guard`。
+            return self.take_login_run_replying(now);
         }
         if reprobe && self.state == SessionState::Attached {
             if let Some((_, message)) = login_exception(&result) {
@@ -7607,7 +7709,11 @@ impl SessionCore {
         if reprobe {
             // 既有 bridge 再探（attach_session ATTACHED 分支）：結果一律回填，quiet 撤銷造成的拒絕亦然（Python 同步 probe）。
             if self.state != SessionState::Attached {
-                return self.finish_login_probe_guard(epoch, fsm_gen, now);
+                // C1（BC-47，FR-core-1）：session 已不是 ATTACHED（例如期間轉 FLASHING）時結果不套用，但 run 已結束：取走
+                // run、以現況回覆所有等待者，`login_run` 不得殘留。
+                let mut effects = self.take_login_run_replying(now);
+                effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+                return effects;
             }
         } else if self.state != SessionState::Attaching
             || !self.login_run.as_ref().is_some_and(|run| {
@@ -7616,11 +7722,23 @@ impl SessionCore {
         {
             // 只丟棄「不屬於現行 attach run」的事件（已被新 run 取代或世代不符）；quiet arm 推進的 core
             // `fsm_gen` 不使現行 run 失效（審查 F15；Python `_attach_by_id` 照常寫 ATTACHED／READY／DETACHED）。
-            return self.finish_login_probe_guard(epoch, fsm_gen, now);
+            // C1（BC-47）：函式開頭已確認事件屬於現行 run；session 已離開 ATTACHING（例如 bind 的 attach 作業逾時寫成
+            // RECOVERING，#26）時結果不套用，run 仍要取走。
+            let mut effects = if self.login_run.as_ref().is_some_and(|run| {
+                run.epoch == epoch && run.kind == LoginRunKind::Attach && run.fsm_gen == fsm_gen
+            }) {
+                self.take_login_run_replying(now)
+            } else {
+                Vec::new()
+            };
+            effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+            return effects;
         }
         let run = self.login_run.take();
         let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
         let mut effects = Vec::new();
+        // issue 326（BC-37 U7 改版 L2／L5）：鎖定中的手動確認沒有到 READY 時，`last_error` 維持 BOOTLOADER_STUCK、鎖定不變。
+        let locked_reprobe = reprobe && self.bootloader_locked();
         match result {
             // 審查 F16：非 quiet／非 stale_login_gen 的 TX 失敗＝Python 例外上拋。
             crate::login_fsm::LoginOutcome::Raised { exc, message } => {
@@ -7647,7 +7765,6 @@ impl SessionCore {
                 self.set_last_error(None, None);
                 self.set_state(SessionState::Ready, now);
                 self.last_ready_at = Some(self.wall_iso());
-                self.queue_registered = true;
                 self.recovering = false;
                 if reprobe {
                     self.pending_auto_login = false;
@@ -7676,27 +7793,38 @@ impl SessionCore {
                 }
                 self.last_probe_at = Some(self.wall_iso());
                 let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
+                let stuck = error == crate::login_fsm::BOOTLOADER_STUCK;
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
                 }
                 self.set_state(SessionState::Attached, now);
+                if stuck {
+                    self.converge_bootloader_stuck(now);
+                }
             }
             crate::login_fsm::LoginOutcome::Failed(error) => {
                 let (error, detail) =
                     self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
                 let retain_bridge = !reprobe
                     && crate::login_fsm::retains_bridge_after_attach_failure(&error);
+                let stuck = error == crate::login_fsm::BOOTLOADER_STUCK;
                 self.set_last_error(Some(error), detail);
                 if reprobe {
                     self.pending_auto_login = false;
                     // `_probe_existing_bridge`：ensure_ready 失敗仍停 ATTACHED（不 drain）。
                     self.last_probe_at = Some(self.wall_iso());
                     self.set_state(SessionState::Attached, now);
+                    if stuck {
+                        self.converge_bootloader_stuck(now);
+                    }
                 } else if retain_bridge {
                     // BC-20：只保留核准的 readiness 終態；有效初次 attach run 已核對 epoch，沿用同一 bridge。
                     self.adopt_bridge(now);
                     self.set_state(SessionState::Attached, now);
+                    if stuck {
+                        self.converge_bootloader_stuck(now);
+                    }
                 } else {
                     // `_attach_by_id`：ensure_ready 失敗 → 關 bridge、DETACHED（05 T5）。
                     effects.extend(self.begin_stop(StopKind::LoginFailed, None, now).0);
@@ -7704,6 +7832,12 @@ impl SessionCore {
             }
             // 已由 `legacy_login_outcome` 收斂，不會到達（P7 Task 7 以收斂表取代）。
             crate::login_fsm::LoginOutcome::Aborted(_) => {}
+        }
+        if locked_reprobe
+            && self.state == SessionState::Attached
+            && self.last_error.as_deref() != Some(crate::login_fsm::BOOTLOADER_STUCK)
+        {
+            self.converge_bootloader_stuck(now);
         }
         for (waiter, kind) in waiters {
             effects.extend(self.reprobe_reply(waiter, kind, now));
@@ -7766,11 +7900,18 @@ impl SessionCore {
         if self.is_passthrough() || !self.profile.template.command_capable() {
             return self.reprobe_reply(reply, kind, now);
         }
+        let locked = self.bootloader_locked();
+        if locked && !self.prompt_like_tail() {
+            // issue 326（BC-37 U7 改版 L5）：鎖定中而尾行不像 prompt（打到一半的命令、命令輸出、bootloader prompt）→
+            // 回 BOOTLOADER_STUCK、零 TX，不開新登入世代。recover 受理時已清掉重探進度，回到同一出口（耗盡、鎖定不變）。
+            self.converge_bootloader_stuck(now);
+            return self.reprobe_reply(reply, kind, now);
+        }
         // `_probe_existing_bridge`（`session_manager.py:4746`）：quiet 或非同步 reboot 的證據等待（G8，#243）有效時
         // 走同一零 TX 返回；不開新登入世代、不排 backoff、不加 attempts。
         if existing_bridge_probe_blocked(&self.quiet, &self.profile, now) {
-            // #130 Finding 2／#162：不送 probe TX；READY 不以合成碼覆寫 last_error。
-            if self.state != SessionState::Ready {
+            // #130 Finding 2／#162：不送 probe TX；READY 不以合成碼覆寫 last_error。鎖定中維持 BOOTLOADER_STUCK（L2）。
+            if self.state != SessionState::Ready && !locked {
                 self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
             }
             return self.reprobe_reply(reply, kind, now);
@@ -7865,8 +8006,16 @@ impl SessionCore {
             if self.capture_finalize_pending {
                 self.finalize_due_background_captures(received_at);
             }
+            // issue 326（BC-37 L4）：這塊單獨清理後是空的（例如 U-Boot 的退格回顯 `\x08 \x08`），視窗的尾行仍可能因此
+            // 變回 bootloader 尾行；同樣只在 ATTACHED 判斷。
+            if self.state == SessionState::Attached {
+                self.bootloader_lock_on_rx(now);
+            }
             return Vec::new();
         }
+        // issue 325（BC-38 R6，V053-f8730cc-1）：這塊 RX 之前 session 已是開機週期外的已確認 READY。要在 quiet arm 之前判斷：
+        // arm 會把再確認待決設起來，之後再看就一律落在開機週期內。
+        let confirmed_ready = self.confirmed_ready_outside_boot_cycle(now);
         let transition = self
             .quiet
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
@@ -7874,15 +8023,26 @@ impl SessionCore {
         if self.capture_finalize_pending {
             self.finalize_due_background_captures(received_at);
         }
+        // issue 326（BC-37 U7 改版 L3／L4）：只在 ATTACHED 計算；READY 與其他狀態的每塊 RX 不多做任何正規化或比對。
+        if self.state == SessionState::Attached {
+            self.bootloader_lock_on_rx(now);
+        }
         match transition {
             QuietTransition::Armed => {
                 // 增補 #13：banner／quiet arm 為 BC-02 失效點（07 D-02）。
                 let mut fx = Vec::new();
+                // issue 325（BC-38 R5、R10）：作用中的救援 lease（帶 allow_attached 在開機週期或 ATTACHED 開的）是 agent
+                // 正在操作 bootloader，banner、倒數行與 bootloader 自己的輸出不撤銷它，也不遞增 owner_gen（在途按鍵照送）。
+                // 豁免只到開機週期結束：session 已確認 READY 之後才來的 banner 是下一次開機，照 R6 失效（V053-f8730cc-1）。
+                let keep_rescue = self.rescue_lease_active() && !confirmed_ready;
                 self.invalidate_self_test_evidence();
                 self.invalidate_input(InvalidateReason::BootBanner, &mut fx);
-                // DF-20（OD-37 範圍）：重新開機 banner 使既有 agent interactive lease 失效（Rust-only）。
-                self.invalidate_agent_lease_df20();
-                fx.extend(self.apply_quiet_armed(now));
+                // DF-20（OD-37 範圍）：重新開機 banner 使既有 agent interactive lease 失效（Rust-only）；開機前就開著的
+                // 一般 lease 照舊失效（BC-38 R6）。
+                if !keep_rescue {
+                    self.invalidate_agent_lease_df20();
+                }
+                fx.extend(self.apply_quiet_armed(now, !keep_rescue));
                 fx
             }
             QuietTransition::Cleared => {
@@ -7897,8 +8057,9 @@ impl SessionCore {
         }
     }
 
-    /// quiet 已 arm（`QuietState::arm`）後的同步：世代遞增、fence 旗標、到期 timer。
-    fn apply_quiet_armed(&mut self, now: Mono) -> Vec<Effect> {
+    /// quiet 已 arm（`QuietState::arm`）後的同步：世代遞增、fence 旗標、到期 timer。`bump_owner` 為假時不遞增
+    /// owner_gen（issue 325 BC-38 R5：救援 lease 作用中，其在途按鍵不得因 banner／倒數行失效）。
+    fn apply_quiet_armed(&mut self, now: Mono, bump_owner: bool) -> Vec<Effect> {
         let Some(epoch) = self.generations.conn_epoch else {
             return Vec::new();
         };
@@ -7907,7 +8068,9 @@ impl SessionCore {
         // 撤銷在途 login run（Python `_update_boot_quiet_locked` 對 console unlock 不遞增 login_gen、probe gate quiet_until=0）。
         let blocks_probe = boot_quiet_blocks_probe(&self.quiet, &self.profile, now);
         self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
-        self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
+        if bump_owner {
+            self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
+        }
         let pending = self.quiet.pending;
         self.deps.fence.with(|f| {
             f.quiet_active = true;
@@ -7935,7 +8098,7 @@ impl SessionCore {
     /// READY 再確認／reboot recovery run，並於同一事件內收斂——banner 之前 run 已取得但尚未套用的成功結果一律
     /// 不得推 READY、不得解除 #162 agent gate（之後抵達的 `LoginFinished` 因 run 已移除而被丟棄）：
     /// attach／既有 bridge 再探且非 READY → ATTACHED＋`PROMPT_UNAVAILABLE`（detail 為 None，同 quiet 擋 probe 的
-    /// 入口）；READY → 不變；自動重探 → 以 quiet 拒絕收斂（記 attempt、pending 保留）；reboot recovery → 回等待迴圈。
+    /// 入口；issue 326（BC-37）：尾行是 bootloader 尾行時改走 `converge_bootloader_stuck`）；READY → 不變；自動重探 → 以 quiet 拒絕收斂（記 attempt、pending 保留）；reboot recovery → 回等待迴圈。
     /// 取消經 `RxShared::cancel_login_runs`（run 端 `RunCancel` 立即轉真）；在途 TX 由 fence 世代（arm 已推進）擋下。
     /// console unlock（`blocks_probe` 為假）不呼叫本函式。Python 基線不取消（P5 F15 期望已依 OD-35 改為本行為）。
     fn sc30_cancel_login_run(&mut self, now: Mono) -> Vec<Effect> {
@@ -7964,8 +8127,21 @@ impl SessionCore {
                     self.adopt_bridge(now);
                 }
                 if self.state != SessionState::Ready {
-                    self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
-                    self.set_state(SessionState::Attached, now);
+                    let locked = self.bootloader_locked();
+                    match self.bootloader_abort_as_stuck(refused) {
+                        // issue 326（BC-37 U1／U5）：被撤銷的 probe 尾行是 bootloader 尾行 → 同一出口。
+                        LoginOutcome::NotReady(error) => {
+                            self.set_last_error(Some(error), None);
+                            self.set_state(SessionState::Attached, now);
+                            self.converge_bootloader_stuck(now);
+                        }
+                        // U7 改版 L2：鎖定中的手動確認被撤銷 → 維持 BOOTLOADER_STUCK。
+                        _ if locked => self.converge_bootloader_stuck(now),
+                        _ => {
+                            self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
+                            self.set_state(SessionState::Attached, now);
+                        }
+                    }
                 }
                 let mut effects = Vec::new();
                 for (waiter, waiter_kind) in run.waiters {
@@ -8003,7 +8179,7 @@ impl SessionCore {
         // 這是出列前 `RebootCommand` 之外的第二個 BC-02 失效點（reboot 在途期間擷取的 human 輸入不得回放）。
         let mut fx = Vec::new();
         self.invalidate_input(InvalidateReason::QuietRearm, &mut fx);
-        fx.extend(self.apply_quiet_armed(now));
+        fx.extend(self.apply_quiet_armed(now, true));
         fx
     }
 
@@ -8119,6 +8295,7 @@ impl SessionCore {
         }
         let mut effects = Vec::new();
         self.expire_reconfirm(now);
+        self.converge_failed_reconfirm_at_bootloader(now);
         // SC-13：1 s tick 主動收回到期的 agent lease（`_expire_interactive_leases_tick`，留 tombstone）。
         if self
             .lease
@@ -8127,6 +8304,7 @@ impl SessionCore {
         {
             self.close_lease_tick();
         }
+        self.resume_after_boot_lease(now);
         effects.extend(self.reboot_recovery_tick(now));
         effects.extend(self.reprobe_tick(now));
         // P8 Task 8（SC-35）：probe 窗口與 manager 標記的 flash-critical 期間都不升 READY（Python `_flash_busy_locked`）。
@@ -8147,7 +8325,6 @@ impl SessionCore {
             self.set_last_error(None, None);
             self.set_state(SessionState::Ready, now);
             self.last_ready_at = Some(self.wall_iso());
-            self.queue_registered = true;
             effects.push(Effect::Notify(ManagerNote::SessionReady {
                 sid: self.sid.clone(),
                 via_attach: false,
@@ -8193,9 +8370,20 @@ impl SessionCore {
             // 之後（或停止、關機清掉 side op），下一個 tick 照原本的條件重新評估。
             return Vec::new();
         }
+        if self.boot_lease_holds() {
+            // issue 325（BC-38 R3、R7）：開機週期內開的 boot_interrupt lease 作用中，READY 再確認與自動重探都不起跑（不送
+            // 換行、不移動退避期限、不計次數）：登入 run 的 probe guard 會擋下 lease 的按鍵，daemon 的空 Enter 也會與 agent
+            // 的按鍵交錯。lease 結束後由 `resume_after_boot_lease` 先評估（結束時 op 仍在途則等它結束，V053-f8730cc-2），
+            // 之後照原本的條件重新評估。
+            return Vec::new();
+        }
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
         // `next_reprobe_at`），worker 取不到 probe 鎖才跳過（審查 c11aa89_92e0223 L-3）。
         let probe_busy = self.login_run.is_some() || self.foreground.is_some();
+        if self.bootloader_locked() {
+            // issue 326（BC-37 U7 改版 L2）：鎖定期間不自動重探（含 log 不停時的重探路徑），也不移動退避期限。
+            return Vec::new();
+        }
         let state = self.state.as_str();
         let last_error = self.last_error.clone();
         let i300_retry_candidate = state == "DETACHED"
@@ -8357,6 +8545,17 @@ impl SessionCore {
                 if !valid {
                     self.busy_reprobe.cancel_planned();
                     self.reprobe.inflight = false;
+                    // issue 326（BC-37 U5）：READY 再確認結束時尾行是 bootloader 尾行 → 同一出口，不維持 READY、零 TX。
+                    self.converge_failed_reconfirm_at_bootloader(now);
+                    return Vec::new();
+                }
+                // issue 326（BC-37 U7 改版 L4）：送出第一個 TX 之前尾行是 bootloader 尾行 → 不送空 Enter（會執行打到一半的
+                // 命令或重複上一個命令），收斂並鎖定。與每塊 RX 之後的再鎖定共用同一個 `bootloader_tail`（含剛解除者、也含
+                // 從未鎖定者）。
+                if self.state == SessionState::Attached && self.bootloader_evidence().is_some() {
+                    self.busy_reprobe.cancel_planned();
+                    self.reprobe.inflight = false;
+                    self.converge_bootloader_stuck(now);
                     return Vec::new();
                 }
                 self.start_auto_reprobe(now)
@@ -8421,13 +8620,16 @@ impl SessionCore {
         result: crate::login_fsm::LoginOutcome,
         now: Mono,
     ) -> Vec<Effect> {
-        if self.generations.conn_epoch != Some(epoch)
-            || !self
-                .login_run
-                .as_ref()
-                .is_some_and(|run| run.epoch == epoch && run.fsm_gen == fsm_gen)
+        if !self
+            .login_run
+            .as_ref()
+            .is_some_and(|run| run.epoch == epoch && run.fsm_gen == fsm_gen)
         {
             return Vec::new();
+        }
+        if self.generations.conn_epoch != Some(epoch) {
+            // C1（BC-47）：屬於本 run 的結果，連線已換掉時不套用，但仍取走 run、回覆等待者（停止流程通常已先取走）。
+            return self.take_login_run_replying(now);
         }
         if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Permanent {
             return self.discard_handoff_login_run(now);
@@ -8456,9 +8658,15 @@ impl SessionCore {
         } else {
             self.auto_reprobe_converge(result, now, probe_failed_after_tx)
         };
-        // 等在 auto run 上的手動 attach／recover：以新世代重新 probe（第一個起 run，其餘加入等待）。
+        // 等在 auto run 上的手動 attach／recover：仍是 ATTACHED 時以新世代重新 probe（第一個起 run，其餘加入等待）。
+        // C1（BC-47，FR-core-1）：自動重探收斂後已不是 ATTACHED（READY 等）就直接回覆現況，不再起一次 probe——READY 上
+        // 起的 Reprobe run 結果不會套用，等待者因此永遠收不到回覆（Python `_probe_existing_bridge` 此時回 ok＋READY）。
         for (reply, kind) in deferred {
-            effects.extend(self.reprobe_existing_bridge(reply, kind, now));
+            if self.state == SessionState::Attached {
+                effects.extend(self.reprobe_existing_bridge(reply, kind, now));
+            } else {
+                effects.extend(self.reprobe_reply(reply, kind, now));
+            }
         }
         effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
         effects
@@ -8476,6 +8684,7 @@ impl SessionCore {
             return Vec::new();
         }
         let mut effects = Vec::new();
+        let mut stuck = false;
         if let Some((exc, _)) = login_exception(&result) {
             // `_spawn_reprobe_probe` 的 except：ATTACHED＋REPROBE_FAILED:<型別>、記一次 attempt（不經 finish）。
             self.reprobe.inflight = false;
@@ -8507,7 +8716,6 @@ impl SessionCore {
                 self.set_last_error(None, None);
                 self.set_state(SessionState::Ready, now);
                 self.last_ready_at = Some(self.wall_iso());
-                self.queue_registered = true;
                 self.confirm_ready();
                 // 自動重探不是動態 attach 本身（P5 6aafe8f：sticky 只在 attach 到 READY 時寫入）。
                 effects.push(Effect::Notify(ManagerNote::SessionReady {
@@ -8530,12 +8738,18 @@ impl SessionCore {
                 self.pending_auto_login = false;
                 self.last_probe_at = Some(self.wall_iso());
                 let (error, detail) = self.refine_login_failure(error, now, &mut effects, probe_failed_after_tx);
+                stuck = error == crate::login_fsm::BOOTLOADER_STUCK;
                 self.set_last_error(Some(error), detail);
                 self.set_state(SessionState::Attached, now);
             }
         }
+        // issue 326（BC-37 U5）：自動重探的 BOOTLOADER_STUCK 通常由既有的 `_finish_probe_reprobe`（`finish_probe` 的
+        // bootloader 證據分支）收斂；結果送回前尾行已變時該分支不成立，照計次之後仍走同一出口。
         let became_ready = self.state == SessionState::Ready;
         effects.extend(self.finish_auto_reprobe(became_ready, now));
+        if stuck {
+            self.converge_bootloader_stuck(now);
+        }
         effects
     }
 
@@ -8556,6 +8770,7 @@ impl SessionCore {
         now: Mono,
     ) -> Vec<Effect> {
         let was_failed = self.quiet.failed;
+        let mut stuck = false;
         if let Some(fin) = crate::reprobe::finish_probe(
             &mut self.reprobe,
             &mut self.quiet,
@@ -8564,16 +8779,26 @@ impl SessionCore {
             now,
         ) {
             if fin.last_error.is_some() {
+                stuck = fin.last_error.as_deref() == Some(crate::login_fsm::BOOTLOADER_STUCK);
                 self.set_last_error(fin.last_error, fin.last_error_detail);
             }
         }
         if !was_failed && self.quiet.failed {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
         }
+        if stuck {
+            // issue 326（BC-37 U5／U7）：`finish_probe` 的 bootloader 證據分支也走同一出口（記下本 bridge 停在
+            // bootloader，之後的重新確認在送出前再看尾行）。
+            self.converge_bootloader_stuck(now);
+        }
         Vec::new()
     }
 
     fn expire_reconfirm(&mut self, now: Mono) {
+        if self.boot_lease_holds() {
+            // issue 325（BC-38 R7，V053-f8730cc-3）：boot_interrupt lease 期間 READY 再確認的期限暫停，lease 結束後重新起算。
+            return;
+        }
         if self.quiet.expire(now, false) {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
         }
@@ -8819,7 +9044,7 @@ impl SessionCore {
         self.foreground = None;
         self.side_ops.clear();
         self.console_count = 0;
-        self.queue_registered = false;
+        // C2：佇列已在 begin_stop 轉 RECOVERING 時沖刷並解除註冊；這裡只換新的佇列結構。
         self.queue = SessionQueue::new();
         self.abort_parked_command();
         self.clear_interactive();
@@ -9026,7 +9251,7 @@ impl SessionCore {
         let Some((op_id, cmd_id)) = aborted_op else {
             return;
         };
-        let Some(record) = self.deps.registry.get(cmd_id) else {
+        let Some(record) = self.deps.registry.get_meta(cmd_id) else {
             return;
         };
         let terminal = record.get("done_at").is_some_and(|value| !value.is_null())
@@ -9327,7 +9552,11 @@ impl SessionCore {
         reply: Reply,
         now: Mono,
     ) -> Vec<Effect> {
-        if self.state == SessionState::Recovering {
+        // issue 325（BC-38 R3、R4）：reboot 恢復的被動等待段（沒有 login run）帶 allow_attached 走 boot_interrupt 救援
+        // 判定；其他 RECOVERING 與 human owner（R9）照舊回 SESSION_RECOVERING。
+        if self.state == SessionState::Recovering
+            && !(allow_attached && !owner.starts_with("human:") && self.reboot_passive_wait())
+        {
             return vec![Effect::Reply(
                 reply,
                 Ok(self.selector_error("SESSION_RECOVERING")),
@@ -9594,8 +9823,7 @@ impl SessionCore {
         if !human && !self.is_passthrough() {
             // `_agent_gate_reject_locked`＋SC-03（execute 層）；expire 翻轉時同步 fence。
             let was_failed = self.quiet.failed;
-            let reject =
-                crate::quiet_gate::execute_gate_reject(&mut self.quiet, &self.profile.com, now);
+            let reject = self.agent_execute_gate_reject(now);
             if !was_failed && self.quiet.failed {
                 self.deps.fence.with(|f| f.reconfirm_pending = false);
             }
@@ -9607,6 +9835,20 @@ impl SessionCore {
             return Some(pydict! { "ok" => false, "error_code" => "SESSION_RECOVERING" });
         }
         None
+    }
+
+    /// execute 層的 agent quiet gate（`_agent_gate_reject_locked`＋SC-03）。issue 325（BC-38 R7，V053-f8730cc-3）：
+    /// boot_interrupt lease 期間 READY 再確認的期限暫停，只依目前狀態判定、不落有界化終態。
+    fn agent_execute_gate_reject(&mut self, now: Mono) -> Option<PyDict> {
+        if self.boot_lease_holds() {
+            crate::quiet_gate::execute_gate_reject_without_expiry(
+                &self.quiet,
+                &self.profile.com,
+                now,
+            )
+        } else {
+            crate::quiet_gate::execute_gate_reject(&mut self.quiet, &self.profile.com, now)
+        }
     }
 
     /// execute-time 順序的 lease 段（`_refresh_interactive_locked` → 非 interactive 遇 lease：agent 遇 human lease 放行）。
@@ -9631,7 +9873,17 @@ impl SessionCore {
 
     /// 出列並啟動下一筆命令。issue 355：出列時惰性結束過期 lease 會走到回放點，孤兒整行由此提交而重入；命令啟動鎖
     /// 不可重入，內層只留在佇列，由外層同一輪（或下一次出列）處理。
+    ///
+    /// issue 325（BC-38 R7）：boot_interrupt lease 結束後還沒做的評估一律先於出列——板子停在 bootloader 時沖刷佇列，不把
+    /// 排隊的命令送進去。所有出列入口（op 結束、READY recover 結束、新命令）都經過這裡。
+    /// 已過期而還沒被 Tick 收回的 lease 先在這裡結束，否則要到出列途中才惰性到期，評估就落在命令之後。
     fn start_next(&mut self, now: Mono) -> Vec<Effect> {
+        if self.boot_interrupt_lease_active()
+            && self.lease.as_ref().is_some_and(|lease| lease.expired(now))
+        {
+            self.refresh_lease(now);
+        }
+        self.resume_after_boot_lease(now);
         if std::mem::replace(&mut self.start_next_active, true) {
             return Vec::new();
         }
@@ -9903,7 +10155,7 @@ impl SessionCore {
 
     /// 停在 `replay_parked` 的命令已被其他路徑終結（cancel 等）時不再送出。
     fn parked_terminal(&self, cmd_id: &str) -> bool {
-        self.deps.registry.get(cmd_id).is_none_or(|record| {
+        self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("done_at").is_some_and(|value| !value.is_null())
                 || record.get("status").and_then(PyValue::as_str) != Some("running")
         })
@@ -9912,7 +10164,7 @@ impl SessionCore {
     /// 已終結（取消）的停放命令：只結算 registry 在途指標。`complete()` 不覆寫 canceled 紀錄；紀錄已淘汰時
     /// 同樣只清指標（Python worker 收尾 `_running.pop`）。其他終態已由其完成者結算，不重複寫入。
     fn settle_parked_terminal(&mut self, cmd_id: &str) {
-        let canceled_or_gone = self.deps.registry.get(cmd_id).is_none_or(|record| {
+        let canceled_or_gone = self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("status").and_then(PyValue::as_str) == Some("canceled")
         });
         if canceled_or_gone {
@@ -9963,7 +10215,8 @@ impl SessionCore {
             self.wall_iso(),
             now,
             self.background_seq,
-        );
+        )
+        .spooled(self.deps.bg_index.spool());
         let created_at = capture.created_at.clone();
         self.background.insert(cmd_id.to_string(), capture);
         // `_evict_background_locked`：全域（manager 層）上限，依 `created_at` 淘汰最舊的已終結 capture；
@@ -10092,7 +10345,7 @@ impl SessionCore {
 
     fn result_tail(&self, cmd_id: &str, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
         if let Some(capture) = self.background.get(cmd_id) {
-            return capture.result(from_chunk, limit);
+            return capture_reply(capture, from_chunk, limit);
         }
         Ok(bg_fallback_from_registry(
             &self.deps.registry,
@@ -10336,11 +10589,6 @@ impl SessionCore {
     ) -> Vec<Effect> {
         // issue 418：救援 op 隨命令 op 結束；提早返回與過期路徑同命令 op 一樣不結算（舊 worker 的帳本隨回條交出）。
         let rescue_op = self.recovery_ops.remove(&op_id);
-        // issue 419：op 執行緒 panic。各種 op 的結算照下方原路徑（明確的 `Panicked` 分支），收尾時 session 轉 ATTACHED。
-        let panicked = match &outcome {
-            OpOutcome::Panicked { message } => Some(message.clone()),
-            _ => None,
-        };
         if self.stop.as_ref().is_some_and(|stop| {
             stop.epoch == epoch
                 && stop
@@ -10352,6 +10600,10 @@ impl SessionCore {
             return Vec::new();
         }
         let pending = self.pending_ops.remove(&op_id);
+        // issue 419：op 執行緒 panic。各種 op 的結算照下方原路徑（明確的 `Panicked` 分支），收尾時 session 轉 ATTACHED。
+        // F3（FR-io-03）：結算警告會被持久化到記錄檔，只帶 op 類別；panic 本文只在 RPC 結果（`message`）與 stderr（hook）。
+        let panicked = matches!(outcome, OpOutcome::Panicked { .. })
+            .then(|| PendingOp::class_label(pending.as_ref()));
         if let Some(PendingOp::SelfTest {
             epoch: start_epoch,
             owner_gen,
@@ -10388,7 +10640,7 @@ impl SessionCore {
                 evidence_is_current,
             );
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
+            self.attach_after_op_panic(panicked, epoch, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10409,7 +10661,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
+            self.attach_after_op_panic(panicked, epoch, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10515,42 +10767,50 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
-        self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
+        self.attach_after_op_panic(panicked, epoch, &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
     }
 
-    /// issue 419：op 執行緒 panic 後（`panicked` 為 panic 訊息）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
-    /// 命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有對應值）。停止流程進行中、
-    /// FLASHING／RELEASED 時只記警告。
-    fn attach_after_op_panic(&mut self, panicked: Option<&str>, effects: &mut Vec<Effect>, now: Mono) {
-        let Some(message) = panicked else {
+    /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別，見 `PendingOp::class_label`；F3 起不帶 panic 本文）記一筆警告並轉
+    /// `ATTACHED`：結果不明，不再自動送命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有
+    /// 對應值）。停止流程進行中、FLASHING／RELEASED 時只記警告。`epoch` 為該 op 所屬的連線：C3（FR-core-3）op 結果只影響
+    /// 產生它的那條連線，與目前連線不符（停止已完成、或已換成新連線）時只記警告，不改 session 狀態、不沖刷佇列。
+    fn attach_after_op_panic(
+        &mut self,
+        panicked: Option<&'static str>,
+        epoch: u64,
+        effects: &mut Vec<Effect>,
+        now: Mono,
+    ) {
+        let Some(class) = panicked else {
             return;
         };
+        let stale = self.generations.conn_epoch != Some(epoch);
         // 停止流程、FLASHING、RELEASED 由各自的流程決定狀態，這裡不改；警告照實寫目前狀態。
-        let keeps_state = self.stop.is_some()
+        let keeps_state = stale
+            || self.stop.is_some()
             || self.pending_open_stop.is_some()
             || matches!(self.state, SessionState::Flashing | SessionState::Released);
-        let next = if keeps_state {
+        let next = if stale {
+            format!("op 屬於已結束的連線，狀態維持 {}", self.state.as_str())
+        } else if keeps_state {
             format!("狀態維持 {}", self.state.as_str())
         } else {
             "session 轉 ATTACHED".to_string()
         };
         effects.push(Effect::Warn(format!(
-            "WARNING session {} {message}；{next}",
+            "WARNING session {} op 執行緒 panic（{class}）；{next}",
             self.profile.com
         )));
         if keeps_state {
             return;
         }
-        let was_ready = self.state == SessionState::Ready;
+        // C2：READY 時的佇列沖刷與解除註冊由 `set_state` 處理。
         self.set_state(SessionState::Attached, now);
         self.recovering = false;
         self.pending_auto_login = false;
-        if was_ready {
-            self.on_detached_flush();
-        }
     }
 
     fn answer_stale_op(
@@ -10779,9 +11039,9 @@ impl SessionCore {
             OpOutcome::RebootExpected => {
                 self.pending_auto_login = true;
                 self.recovering = true;
+                // C2：佇列沖刷與解除註冊由 `set_state` 處理（同 `_on_detached`）。
                 self.set_state(SessionState::Recovering, now);
                 self.set_last_error(None, None);
-                self.on_detached_flush();
                 let timeout_ns = secs_ns(self.profile.template.hard_timeout_s);
                 self.reboot_recovery = Some(RebootRecovery {
                     deadline: now.saturating_add(timeout_ns),
@@ -10829,18 +11089,17 @@ impl SessionCore {
 
     /// `_on_command_flush`／`_on_detached` 的佇列終結（FLUSHED_BY_RECOVERY）。
     fn flush_queue(&mut self) {
+        self.flush_queue_as("FLUSHED_BY_RECOVERY");
+    }
+
+    /// 佇列沖刷（尚未開始的命令以 `code` 結束；停放的命令以 NotSubmitted 結束）。
+    fn flush_queue_as(&mut self, code: &str) {
         let _ = self.queue.drain_all();
         self.deferred_file_transfer_rejections.clear();
         self.abort_parked_command();
         self.deps
             .registry
-            .flush_session(&self.sid, "FLUSHED_BY_RECOVERY", &self.wall_iso());
-    }
-
-    /// `_on_detached`：arbiter `unregister_session`（佇列 flush＋解除註冊直到重新 READY）。
-    fn on_detached_flush(&mut self) {
-        self.flush_queue();
-        self.queue_registered = false;
+            .flush_session(&self.sid, code, &self.wall_iso());
     }
 
     /// `_transition_to_attached`：READY → ATTACHED（drain 中或 FLASHING／RELEASED 不覆寫）。
@@ -10851,14 +11110,11 @@ impl SessionCore {
         if matches!(self.state, SessionState::Flashing | SessionState::Released) {
             return;
         }
-        let was_ready = self.state == SessionState::Ready;
+        // C2：READY 時的佇列沖刷與解除註冊由 `set_state` 處理。
         self.set_state(SessionState::Attached, now);
         self.set_last_error(Some(reason.to_string()), None);
         self.recovering = false;
         self.pending_auto_login = false;
-        if was_ready {
-            self.on_detached_flush();
-        }
     }
 
     // ---------------- recover ----------------
@@ -10991,6 +11247,21 @@ impl SessionCore {
             RecoverPlan::ReadyKeys => {
                 // DF-20／D3：READY 救援鍵送出前使舊 agent lease 失效。
                 self.invalidate_agent_lease_df20();
+                // issue 325（BC-38 R7、BC-37 U5／L5）：剛失效的若是 boot_interrupt lease，送救援鍵之前先依 R7 評估。停在
+                // bootloader 即收斂為 BOOTLOADER_STUCK，這次 recover 改照 ATTACHED 的分支處理：不帶 `--force` 走重探出口
+                // （鎖定中、尾行不像 prompt → BOOTLOADER_STUCK、零 TX），不把救援鍵送進 bootloader；`--force` 不變（Force）。
+                self.resume_after_boot_lease(now);
+                self.converge_boot_lease_end_before_rescue(now);
+                if self.state != SessionState::Ready {
+                    if force {
+                        return self.start_force_recover(reply, ForceKind::Direct, now);
+                    }
+                    return self.reprobe_existing_bridge(
+                        reply,
+                        ReprobeWaiter::Recover { force: false },
+                        now,
+                    );
+                }
                 // Python `recover_session` READY 分支不看 `foreground_busy`：救援鍵與在途命令並行（審查 F25）。
                 let grant = self.new_grant(None);
                 self.pending_ops
@@ -11182,11 +11453,160 @@ impl SessionCore {
         }
     }
 
+    /// issue 326（BC-37 U1／U5）：板子停在 bootloader 的唯一出口——首次 attach、`session recover`、自動重探、READY
+    /// 再確認與 reboot 恢復共用。`ATTACHED`、`last_error=BOOTLOADER_STUCK`、`last_error_detail=matched_prompt=<樣式>`；
+    /// 重探次數耗盡、不排下一次，READY 再確認以失敗結束。U7 改版 L1：鎖定本連線（[`BootloaderLock`]）；已鎖定時沿用
+    /// 原本的判斷起點與命中的樣式（尾行已不是 bootloader 尾行時，例如手動確認失敗）。
+    fn converge_bootloader_stuck(&mut self, now: Mono) {
+        let held = self
+            .bootloader_lock
+            .take()
+            .filter(|lock| Some(lock.epoch) == self.generations.conn_epoch);
+        let detail = self
+            .bootloader_evidence()
+            .map(|matched| format!("matched_prompt={matched}"))
+            .or_else(|| held.as_ref().and_then(|lock| lock.detail.clone()));
+        self.recovering = false;
+        self.pending_auto_login = false;
+        self.reboot_recovery = None;
+        self.set_last_error(
+            Some(crate::login_fsm::BOOTLOADER_STUCK.into()),
+            detail.clone(),
+        );
+        if self.state != SessionState::Attached {
+            // C2：由 READY 轉來時佇列在 `set_state` 沖刷並解除註冊（不留在 `accepted`，也不在日後回 READY 時誤送）；READY
+            // 再確認在走到這裡之前已先轉 ATTACHED，同樣已由那次 `set_state` 沖刷。
+            self.set_state(SessionState::Attached, now);
+        }
+        self.reprobe.exhausted = true;
+        self.reprobe.next_reprobe_at = None;
+        self.busy_reprobe.cancel_planned();
+        if let Some(epoch) = self.generations.conn_epoch {
+            self.bootloader_lock = Some(BootloaderLock {
+                epoch,
+                scan_from: held
+                    .map_or_else(|| self.deps.rx.last_line_start(), |lock| lock.scan_from),
+                detail,
+            });
+        }
+        if self.quiet.expire(now, true) {
+            self.deps.fence.with(|f| f.reconfirm_pending = false);
+        }
+    }
+
+    /// issue 326（BC-37 U7 改版 L1／L2）：本連線鎖定中——鎖定屬於目前的 bridge、session 為 `ATTACHED` 且 `last_error`
+    /// 仍是 BOOTLOADER_STUCK。`recover --force` 等明確覆寫 `last_error` 的路徑即視同解除。
+    fn bootloader_locked(&self) -> bool {
+        self.state == SessionState::Attached
+            && self.last_error.as_deref() == Some(crate::login_fsm::BOOTLOADER_STUCK)
+            && self
+                .bootloader_lock
+                .as_ref()
+                .is_some_and(|lock| Some(lock.epoch) == self.generations.conn_epoch)
+    }
+
+    /// issue 326（BC-37 U7 改版 L3／L4）：`ATTACHED` 時每塊 RX 處理完的鎖定判斷（呼叫端已限定 `ATTACHED`）。
+    ///
+    /// - 鎖定中：以 [`crate::quiet_gate::bootloader_exit_evidence`] 判斷自上次判斷起點以後的文字；有正面證據即解除並
+    ///   重新開始確認（`PROMPT_UNAVAILABLE`、重探進度歸零），否則把起點移到目前最後一行的開頭。
+    /// - 未鎖定、可自動重探的 `last_error`、沒有登入在途且沒有停止待決：尾行是 bootloader 尾行 → 立即收斂並鎖定，
+    ///   不等到送出前才看、不先送空行（L4、L8）。
+    fn bootloader_lock_on_rx(&mut self, now: Mono) {
+        if self.bootloader_locked() {
+            let Some(lock) = self.bootloader_lock.as_mut() else {
+                return;
+            };
+            let (text, next) = self.deps.rx.text_since_last_line(lock.scan_from);
+            let evidence = crate::quiet_gate::bootloader_exit_evidence(
+                &text,
+                &self.patterns,
+                self.patterns.bootloader_or_fallback(),
+            );
+            if evidence.is_none() {
+                lock.scan_from = next;
+                return;
+            }
+            self.bootloader_lock = None;
+            self.set_last_error(Some("PROMPT_UNAVAILABLE".into()), None);
+            self.reset_reprobe_progress();
+            // 不提前返回：L4「含剛解除者」——同一塊 RX 處理完尾行若是 bootloader 尾行，下面立即再鎖定。解除判斷已先排除
+            // 這種尾行，這裡只在兩處讀到的視窗範圍不同時才會再鎖定。
+        }
+        if !self.shutdown_requested
+            && self.stop.is_none()
+            && self.pending_open_stop.is_none()
+            && self.login_run.is_none()
+            && !self.is_passthrough()
+            && crate::reprobe::is_reprobe_prompt_error("ATTACHED", self.last_error.as_deref())
+            && self.bootloader_evidence().is_some()
+        {
+            self.reprobe.inflight = false;
+            self.converge_bootloader_stuck(now);
+        }
+    }
+
+    /// issue 326（BC-37 U5）：READY 再確認已以失敗結束（期限、次數或強制），尾行是 bootloader 尾行 → 同一出口、零 TX。
+    /// 看狀態而不看「本次翻轉」：期限可能先由 submit／execute 的 gate 判定，之後每個 tick 仍會補收斂。登入、前景命令或
+    /// READY recover 在途時等它們自己結束。
+    fn converge_failed_reconfirm_at_bootloader(&mut self, now: Mono) {
+        // issue 325（BC-38 R7，V053-f8730cc-3）：boot_interrupt lease 期間（含結束後尚未重新評估）不收斂，lease 結束時由
+        // `resume_after_boot_lease` 評估。
+        if self.state == SessionState::Ready
+            && !self.boot_lease_holds()
+            && self.quiet.failed
+            && !self.is_passthrough()
+            && !self.shutdown_requested
+            && self.stop.is_none()
+            && self.login_run.is_none()
+            && self.foreground.is_none()
+            && !self.ready_recover_in_flight()
+            && self.bootloader_evidence().is_some()
+        {
+            self.converge_bootloader_stuck(now);
+        }
+    }
+
+    /// issue 326（BC-37 U1／U5）：登入 run 被 quiet 或新世代撤銷（`Aborted`，非例外），而尾行是 bootloader 尾行 → 改判
+    /// `NotReady(BOOTLOADER_STUCK)`，與其他入口同一出口。U-Boot 的 `U-Boot> ` prompt 本身含開機 banner 字樣，probe 的
+    /// 回應一到就 arm quiet，SC-30 隨即撤銷這次 probe；不改判時首次 attach 與 recover 記成 PROMPT_UNAVAILABLE（quiet
+    /// 期滿後的自動重探會再送一個空 Enter），reboot 恢復則一直等到逾時。用於 SC-30 的撤銷與 reboot 恢復的結果；其餘結果
+    /// 原樣回傳。
+    fn bootloader_abort_as_stuck(
+        &self,
+        result: crate::login_fsm::LoginOutcome,
+    ) -> crate::login_fsm::LoginOutcome {
+        use crate::login_fsm::{LoginAbort, LoginOutcome};
+        let revoked = matches!(
+            result,
+            LoginOutcome::Aborted(LoginAbort::Refused(_) | LoginAbort::Cancelled)
+        ) && login_exception(&result).is_none();
+        // U7 改版 L8：shutdown 或有停止待決時不改判（V053-30b717b-1）。
+        let stopping =
+            self.shutdown_requested || self.stop.is_some() || self.pending_open_stop.is_some();
+        if revoked && !stopping && self.bootloader_evidence().is_some() {
+            LoginOutcome::NotReady(crate::login_fsm::BOOTLOADER_STUCK.into())
+        } else {
+            result
+        }
+    }
+
+    /// issue 326（BC-37 U7 改版 L5）：鎖定中的手動確認只在尾行像 prompt 時送出（[`crate::quiet_gate::prompt_like_tail`]）。
+    fn prompt_like_tail(&self) -> bool {
+        crate::quiet_gate::prompt_like_tail(
+            &self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS),
+            &self.patterns,
+            self.patterns.bootloader_or_fallback(),
+        )
+    }
+
     /// `_bootloader_evidence`：RX tail 尾行命中 bootloader prompt（缺配置時退回 `UBOOT_FALLBACK_PROMPTS`）。
+    /// issue 326：判斷本身為共用函式 [`crate::quiet_gate::bootloader_tail`]。
     fn bootloader_evidence(&self) -> Option<String> {
         self.generations.conn_epoch?;
-        let tail = clean_text(&self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS));
-        matches_any_bootloader_regex(&tail, self.patterns.bootloader_or_fallback())
+        crate::quiet_gate::bootloader_tail(
+            &self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS),
+            self.patterns.bootloader_or_fallback(),
+        )
     }
 
     // ---------------- reboot recovery ----------------
@@ -11194,6 +11614,15 @@ impl SessionCore {
     /// `_spawn_reboot_recovery` 的 actor 驅動版：quiet 期間被動等待（延伸期限至 cap）、其後每 1 s 以
     /// `ensure_ready` 嘗試；期限到 → ATTACHED／`RECOVERY_TIMEOUT`。
     fn reboot_recovery_tick(&mut self, now: Mono) -> Vec<Effect> {
+        if self.reboot_recovery.is_some()
+            && self.state == SessionState::Recovering
+            && self.recovering
+            && self.boot_lease_holds()
+        {
+            // issue 325（BC-38 R3）：boot_interrupt lease 期間 reboot 恢復不送 TX、不判逾時；lease 結束後由
+            // `resume_after_boot_lease` 重新評估並重設期限（結束時 op 仍在途則等它結束，V053-f8730cc-2）。
+            return Vec::new();
+        }
         let Some(rr) = self.reboot_recovery.as_mut() else {
             return Vec::new();
         };
@@ -11240,6 +11669,21 @@ impl SessionCore {
         }
         let plan = match recovery_plan {
             plan @ LoginPlan::VerifyUnlockedConsole { .. } => plan,
+            // issue 325（BC-38 R12）：probe 的第一個位元組就是空 Enter，U-Boot 會重跑上一個命令；尾行已是 bootloader 尾行時
+            // 不送，直接收斂。排除條件同 `login_fsm::at_bootloader`：passthrough（`=> ` 就是正常 prompt）與 console unlock
+            // （另有自己的 bootloader 判斷）不變。
+            _ if !self.is_passthrough()
+                && !self
+                    .profile
+                    .template
+                    .console_unlock_env
+                    .as_deref()
+                    .is_some_and(|name| !name.is_empty())
+                && self.bootloader_evidence().is_some() =>
+            {
+                self.converge_bootloader_stuck(now);
+                return Vec::new();
+            }
             _ => LoginPlan::EnsureReady { auth: auth.0 },
         };
         self.begin_login_generation(now);
@@ -11291,7 +11735,7 @@ impl SessionCore {
             effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
             return effects;
         }
-        let mut effects = match result {
+        let mut effects = match self.bootloader_abort_as_stuck(result) {
             crate::login_fsm::LoginOutcome::Ready => {
                 self.set_state(SessionState::Ready, now);
                 self.confirm_ready();
@@ -11300,7 +11744,6 @@ impl SessionCore {
                 self.last_probe_at = Some(self.wall_iso());
                 self.recovering = false;
                 self.pending_auto_login = false;
-                self.queue_registered = true;
                 self.reboot_recovery = None;
                 vec![Effect::Notify(ManagerNote::SessionReady {
                     sid: self.sid.clone(),
@@ -11317,7 +11760,12 @@ impl SessionCore {
             }
             crate::login_fsm::LoginOutcome::NotReady(error)
             | crate::login_fsm::LoginOutcome::Failed(error) => {
+                let stuck = error == crate::login_fsm::BOOTLOADER_STUCK;
                 self.set_last_error(Some(error), None);
+                if stuck {
+                    // issue 326（BC-37 U1）：停在 bootloader 立即收斂，不再每秒送空行（U7）。
+                    self.converge_bootloader_stuck(now);
+                }
                 Vec::new()
             }
             // quiet／新世代撤銷（`_login_tx_refused`）：continue，不記錯（例外已於上方收斂）。
@@ -11815,9 +12263,13 @@ impl SessionCore {
             } else if self.last_error.as_deref() == Some("REBOOTING") {
                 ("REBOOTING", "wait_or_console_attach")
             } else {
-                let tail = clean_text(&self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS));
-                let mut matched =
-                    matches_any_bootloader_regex(&tail, self.patterns.bootloader_or_fallback());
+                let raw_tail = self.deps.rx.tail(BOOTLOADER_RX_TAIL_CHARS);
+                let tail = clean_text(&raw_tail);
+                // issue 326：與登入、重探同一個尾行判斷。
+                let mut matched = crate::quiet_gate::bootloader_tail(
+                    &raw_tail,
+                    self.patterns.bootloader_or_fallback(),
+                );
                 if matched.is_none() && self.last_error.as_deref() == Some("BOOTLOADER_STUCK") {
                     let detail = self
                         .last_error_detail
@@ -12010,6 +12462,20 @@ enum PendingOp {
 }
 
 impl PendingOp {
+    /// op 類別（寫進記錄檔的警告用；固定字串，不含任何執行期資料）。
+    fn class_label(op: Option<&PendingOp>) -> &'static str {
+        match op {
+            Some(PendingOp::Command { .. }) => "command",
+            Some(PendingOp::InteractiveCmd { .. }) => "interactive_command",
+            Some(PendingOp::Recover { .. }) => "recover",
+            Some(PendingOp::SelfTest { .. }) => "self_test",
+            Some(PendingOp::InteractiveSend { .. }) => "interactive_send",
+            Some(PendingOp::InteractiveOpen { .. }) => "interactive_open",
+            Some(PendingOp::FileTransfer { .. }) => "file_transfer",
+            _ => "other",
+        }
+    }
+
     /// self-test probe 的 suspend 憑證（其他 op 為 `None`）。
     fn self_test_suspend_token(op: Option<&PendingOp>) -> Option<u64> {
         match op {
@@ -12178,6 +12644,15 @@ fn py_int(value: i128) -> PyValue {
     PyValue::Int(PyInt::Small(value))
 }
 
+/// capture 的 `result_tail` 回覆；落地內容讀不到時回 [`crate::capture::spool_read_failure_reply`]（0.5.3 D2 P3），
+/// 由 service 轉成 RPC 例外，不當成查無。
+fn capture_reply(capture: &BackgroundCapture, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+    match capture.result_checked(from_chunk, limit) {
+        Ok(result) => result,
+        Err(e) => Ok(crate::capture::spool_read_failure_reply(&e)),
+    }
+}
+
 /// Python `_bg_fallback_from_arbiter`：capture 尚未建立（或已不在任何 session）時以命令紀錄合成 result_tail 回應；
 /// 非 background、done、已開始的 canceled 回 CMD_NOT_FOUND（審查 F76：service 於全域 capture 查無後才呼叫）。
 pub fn bg_fallback_from_registry(
@@ -12186,7 +12661,7 @@ pub fn bg_fallback_from_registry(
     from_chunk: i128,
 ) -> PyDict {
     let not_found = pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id };
-    let Some(record) = registry.get(cmd_id) else {
+    let Some(record) = registry.get_meta(cmd_id) else {
         return not_found;
     };
     if record.get("execution_mode").and_then(PyValue::as_str) != Some("background") {

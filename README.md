@@ -179,7 +179,7 @@ For chained or self-rebooting commands such as `firstboot -y && reboot` or
 ### Diagnostics and recovery
 
 - `serialwrap session self-test --selector COM0` classifies the session (`OK`, `DEVICE_MISSING`, `TARGET_UNRESPONSIVE`, `LOGIN_REQUIRED`, `AUTOBOOT_QUIET`, ...) and returns a `recommended_action`; see [self-test](docs/self-test.md). `serialwrap session recover --selector COM0` re-probes, sends control keys, or re-attaches. Since 0.5.2 (issue 362), when the RPC returns `ok:true` but the session did not reach `READY` (`recovered:false`, `action=REATTACH`, or `released:true`), the CLI exits with code `2`; `platform=passthrough` sessions keep exit code `0` for every `ok:true` response.
-- When a session does not reach `READY`, read `last_error` and `last_error_detail` (in `session list` and in attach or recover errors) before retrying. Do not retry terminal values such as `CREDENTIALS_UNRESOLVED` or `BOOTLOADER_STUCK` blindly.
+- When a session does not reach `READY`, read `last_error` and `last_error_detail` (in `session list` and in attach or recover errors) before retrying. Do not blindly retry values that need a human, such as `CREDENTIALS_UNRESOLVED` or `BOOTLOADER_STUCK` (since 0.5.3 a board stopped at a bootloader prompt is never judged `READY`; see the self-test `BOOTLOADER` classification).
 - **Where the credentials file goes:** a relative `env_file` in a profile is resolved against the daemon's profile directory, not your own config directory (`/etc/serialwrap/profiles/` for a systemd-system install, `~/.config/serialwrap/profiles/` for an XDG install).
 - `serialwrap doctor` checks the installation. `serialwrap daemon status` also reports a second daemon or tty holder on the same machine (`multi_open`).
 
@@ -199,6 +199,7 @@ commands may get a retryable `AUTOBOOT_QUIET` until `READY` is confirmed again.
 
 - `raw.wal.ndjson` (authoritative) and `raw.mirror.log` default to `~/.local/state/serialwrap/wal/`. Query them with `serialwrap log tail-text` and the `wal` group.
 - `serialwrap session log-start` / `log-stop` capture plain RX text to `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`.
+- Spool files (Rust 0.5.3+): background-command captures and completed-command output larger than 1024 bytes are kept on disk under `<state_dir>/spool/` (default `~/.local/state/serialwrap/spool/`, or `<wal_dir>/spool/` when the WAL directory is moved elsewhere; directory 0700, files 0600, named `swsp-*.spool`); memory keeps only an index and the part not yet written. `command.result_tail` and `command.get` return the same bytes as before. A file is deleted when its capture or command record is evicted (64 captures / 4 MiB characters per capture / 512 command records) or its session goes away, and all of them when the daemon stops; leftovers from a killed daemon are removed at the next start (not when the next start is an older version without spool files, 0.5.2 or earlier or Python, or uses a different state directory). `wal reset` and `session clear` do not delete them (the captures stay readable, as before). If the directory cannot be used or a write fails, the content stays in memory with the same limits and one WARNING per capture; a failed read returns an RPC error instead of empty output. A second daemon sharing the same state directory keeps everything in memory and never touches the directory.
 
 - Set the top-level `wal_dir` in `config.yaml` to move the WAL to another directory for every launch mode. `serialwrap daemon status` and `serialwrap doctor` show the live path.
 - Passwords are not written to the WAL in plain text: auto-login and console-unlock secrets, and lines typed at a password prompt, are recorded as length-only META, and their echo is masked. For manual password echo, five seconds is a monotonic threshold: the mask can close only after the same reader observes an idle result. Non-empty RX stays masked, so continuous data can extend masking beyond five seconds. The masking rules and limits are in BC-16 (`contracts/behavior_changes.yaml`).
@@ -232,6 +233,7 @@ and `serialwrap benches` lists the codes. Details: [previous README](https://git
 ### Other features
 
 - `serialwrap file push` / `file pull` move files over the UART in checksummed base64 chunks; see [file transfer](docs/design-file-transfer.md).
+  - `file pull` timeout (Rust 0.5.3+, BC-46): `--chunk-timeout` (default `max(profile timeout_s, 30)` seconds) is how long the pull may go **without progress**, not a total limit. Only base64 content lines of this pull and its begin/end markers count as progress; kernel logs, prompt redraws and other output do not. A pull that stalls times out N seconds after its last progress with `TRANSFER_TIMEOUT`, so a 256 KiB or 1 MiB pull at 115200 baud completes. Without `--timeout`, the CLI waits for the daemon reply (up to 630 seconds: the daemon's 600-second file.* reply cap plus 30 seconds); with `--timeout` it uses your value. The receive phase also stops at a total cap of `max(N, 600)` seconds after the pull command is sent, even while progress continues, so a source that never ends or periodic base64-like output cannot keep it waiting forever; a pull that needs longer (roughly 5 MiB at 115200 baud with the default N) fails with `TRANSFER_TIMEOUT` and writes no local file, after the caller has already received the daemon's internal timeout at its 600-second file.* reply cap. Python 0.4.x is unchanged.
 - `serialwrap event add --file rule.json` runs a bounded handler when an RX line matches a JSON rule; see [event triggers](docs/design-event-trigger.md).
 
 ### Testing
@@ -418,7 +420,7 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 ### 診斷與恢復
 
 - `serialwrap session self-test --selector COM0` 判別 session 狀態（`OK`、`DEVICE_MISSING`、`TARGET_UNRESPONSIVE`、`LOGIN_REQUIRED`、`AUTOBOOT_QUIET` 等）並回 `recommended_action`，見 [Self-test 行為與回應](docs/self-test.md)。`serialwrap session recover --selector COM0` 依序重探、送控制鍵或重新 attach。0.5.2 起（issue 362），RPC 回 `ok:true` 但 session 未進入 `READY`（`recovered:false`、`action=REATTACH` 或 `released:true`）時，CLI 結束碼為 `2`；`platform=passthrough` 的 session 其所有 `ok:true` 回應結束碼維持 `0`。
-- session 進不了 `READY` 時，先看 `last_error` 與 `last_error_detail`（`session list` 與 attach／recover 的錯誤回應都有）再決定是否重試。`CREDENTIALS_UNRESOLVED`、`BOOTLOADER_STUCK` 這類終態不要盲目重試。
+- session 進不了 `READY` 時，先看 `last_error` 與 `last_error_detail`（`session list` 與 attach／recover 的錯誤回應都有）再決定是否重試。`CREDENTIALS_UNRESOLVED`、`BOOTLOADER_STUCK` 這類要人處理的值不要盲目重試（0.5.3 起板子停在 bootloader prompt 一律不判 `READY`，見 self-test 的 `BOOTLOADER` 分類）。
 - **關鍵排查點——帳密檔要放哪**：profile 內的相對 `env_file` 依 daemon 的 profile-dir 解析，不是你自己的設定目錄（systemd-system 安裝為 `/etc/serialwrap/profiles/`，XDG 安裝為 `~/.config/serialwrap/profiles/`）。
 - `serialwrap doctor` 檢查安裝。`serialwrap daemon status` 也會回報同機的第二個 daemon 或 tty 持有者（`multi_open`）。
 
@@ -436,6 +438,7 @@ serialwrap-minicom COM0          # 經 broker 開 human console
 
 - `raw.wal.ndjson`（權威記錄）與 `raw.mirror.log` 預設在 `~/.local/state/serialwrap/wal/`，以 `serialwrap log tail-text` 與 `wal` 群組查詢。
 - `serialwrap session log-start`／`log-stop` 把純文字 RX 擷取到 `~/b-log/<COM>_<YYMMDD>-<HHMMSS>.log`。
+- 落地檔（Rust 0.5.3 起）：background 命令的擷取內容，以及超過 1024 bytes 的完成命令輸出，放在 `<state_dir>/spool/`（預設 `~/.local/state/serialwrap/spool/`；WAL 目錄改放別處時為 `<wal_dir>/spool/`；目錄 0700、檔案 0600、檔名 `swsp-*.spool`），記憶體只留索引與尚未寫出的部分；`command.result_tail` 與 `command.get` 回傳的內容與修正前逐位元組相同。擷取或命令紀錄被淘汰（最多 64 份擷取、每份 4 MiB 字元、512 筆命令紀錄）或 session 結束時刪除對應的檔，daemon 停止時全部刪除，被強制終止留下的檔由下一次啟動清掉（下一次啟動的是不含落地檔的舊版，0.5.2 以前或 Python，或改用別的 state 目錄時，殘留檔不會自動清掉）。`wal reset` 與 `session clear` 不刪（擷取照舊讀得到）。目錄不可用或寫入失敗時內容留在記憶體、上限不變，每份擷取只記一次 WARNING；讀取失敗回 RPC 錯誤，不回空內容。共用同一個 state 目錄的第二個 daemon 全部留在記憶體、不碰這個目錄。
 
 - 在 `config.yaml` 設定頂層的 `wal_dir`，可讓所有啟動方式都把 WAL 寫到另一個目錄；`serialwrap daemon status` 與 `serialwrap doctor` 會顯示 daemon 實際使用的路徑。
 - 密碼不會以明文寫進 WAL：自動登入與 console unlock 的 secret，以及在密碼提示下輸入的那一行，都只記長度 META，回顯也會遮罩。手動密碼回顯的五秒值是單調時鐘門檻；達到門檻後，還要等同一 reader 觀測到讀空才可結束遮罩。非空 RX 會繼續遮罩，因此資料持續到來時，遮罩可能超過五秒。規則與限制見 BC-16（`contracts/behavior_changes.yaml`）。
@@ -459,6 +462,7 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 ### 其他功能
 
 - `serialwrap file push`／`file pull` 以附校驗的 base64 分塊經 UART 傳檔，見[檔案傳輸設計](docs/design-file-transfer.md)。
+  - `file pull` 的時限（Rust 0.5.3 起，BC-46）：`--chunk-timeout`（預設 `max(profile timeout_s, 30)` 秒）是**多久沒有進展**就放棄，不是總時間。只有這次 pull 的 base64 內容行與開始、結束標記算進展，kernel log、prompt 重畫與其他輸出不算；停住的 pull 在最後一次進展後 N 秒回 `TRANSFER_TIMEOUT`，因此 115200 鮑率的 256 KiB、1 MiB 都能傳完。沒有指定 `--timeout` 時 CLI 等到 daemon 回覆（最多 630 秒：daemon 端 file.* 回覆上限 600 秒加 30 秒）；有指定時照你的值。接收階段另有總上限：自送出 pull 命令起 `max(N, 600)` 秒，即使一直有進展也到此為止，來源不會結束或週期性出現形如 base64 的輸出時也一定結束；需要更久的 pull（預設 N 下 115200 鮑率約 5 MiB 以上）回 `TRANSFER_TIMEOUT`、不寫本地檔，呼叫端此前已在 daemon 端 file.* 回覆上限 600 秒收到 internal timeout。Python 0.4.x 不變。
 - `serialwrap event add --file rule.json` 在 RX 行符合 JSON 規則時執行有時限的 handler，見 [event trigger 設計](docs/design-event-trigger.md)。
 
 ### 測試

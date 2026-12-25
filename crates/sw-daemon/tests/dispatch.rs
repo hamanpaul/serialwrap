@@ -3953,6 +3953,86 @@ fn i272_log_tail_range_missing_wal_keeps_wal_missing() {
     }
 }
 
+/// F7(a)（FR-io-07）：取第一個 seq 時注入 I/O 錯誤，RPC 不得偽裝成 `ok:true`＋`available_from_seq:null`。
+#[test]
+fn f7_rpc_range_propagates_first_seq_io_error_instead_of_null() {
+    use sw_pal::traits::{PalError, PalErrorKind};
+
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    let mut content = String::new();
+    for seq in 100..=105 {
+        content.push_str(&format!(
+            "{{\"seq\":{seq},\"com\":\"COM0\",\"dir\":\"RX\",\"payload_b64\":\"YQ==\"}}\n"
+        ));
+    }
+    r.wfs.external_replace(&path, content.as_bytes());
+
+    for (method, params) in [
+        ("log.tail_raw", r#"{"com":"COM0","from_seq":0,"limit":1}"#),
+        ("log.tail_text", r#"{"com":"COM0","from_seq":0,"limit":1}"#),
+        ("wal.range", r#"{"from_seq":0,"limit":1}"#),
+    ] {
+        // 放行第 1 次 read_at（掃描資料），在第 2 次 read_at（若為 available_from_seq 另讀首列）注入 I/O 錯誤。
+        r.wfs.fail_read_at_after(
+            &path,
+            1,
+            PalError::plain(PalErrorKind::Io, "injected first-seq read io error"),
+        );
+        match r.call_raw(method, params) {
+            Ok(resp) => {
+                assert_eq!(
+                    resp.get("available_from_seq"),
+                    Some(&PyValue::from(100i64)),
+                    "{method}：不可把首列讀取錯誤偽裝成 null：{resp:?}"
+                );
+                assert_eq!(
+                    resp.get("rotated_out"),
+                    Some(&PyValue::Bool(true)),
+                    "{method}：{resp:?}"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.message.contains("injected first-seq read io error"),
+                    "{method}：I/O 錯誤應直接傳回 RPC：{err:?}"
+                );
+            }
+        }
+
+        // 清空可能殘留的注入（若單次讀取已完成則第 2 次未被消耗），改為第 1 次讀取即失敗，確認 I/O 錯誤傳回 RPC（framing 轉 EXCEPTION）。
+        r.wfs.external_replace(&path, content.as_bytes());
+        r.wfs.fail_read_at_after(
+            &path,
+            0,
+            PalError::plain(PalErrorKind::Io, "injected read io error"),
+        );
+        let err = r.call_err(method, params);
+        assert!(
+            err.message.contains("injected read io error"),
+            "{method}：{err:?}"
+        );
+    }
+}
+
+/// F7(b)（FR-io-07）：空檔仍回 `available_from_seq:null`、`rotated_out:false`。
+#[test]
+fn f7_rpc_range_empty_file_still_returns_null() {
+    let r = ServiceRig::ready_shell();
+    let path = Path::new(support::WAL_DIR).join("raw.wal.ndjson");
+    r.wfs.external_replace(&path, b"");
+    for (method, params) in [
+        ("log.tail_raw", r#"{"com":"COM0","from_seq":0,"limit":10}"#),
+        ("log.tail_text", r#"{"com":"COM0","from_seq":0,"limit":10}"#),
+        ("wal.range", r#"{"from_seq":0,"limit":10}"#),
+    ] {
+        let resp = r.call(method, params);
+        assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{method}：{resp:?}");
+        assert_eq!(resp.get("available_from_seq"), Some(&PyValue::Null), "{method}");
+        assert_eq!(resp.get("rotated_out"), Some(&PyValue::Bool(false)), "{method}");
+    }
+}
+
 #[test]
 fn wal_current_seq_shape() {
     let r = ServiceRig::ready_shell();

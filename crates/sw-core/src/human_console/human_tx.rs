@@ -13,7 +13,7 @@ use crossbeam_channel::{bounded, Sender};
 use sw_pal::traits::{TxOutcome, TxResult};
 use sw_proto::constants::HUMAN_TX_BACKLOG_MAX_BYTES;
 
-use crate::mailbox::ControlEvent;
+use crate::mailbox::{ControlEvent, ControlSender};
 use crate::human_console::hub::HubStatus;
 use crate::tx_writer::{SecretTx, TxClass, TxJob, TxPermit, TxReport, TxWriterHandle};
 use crate::uart_bridge::{HumanInFlightGuard, RxShared};
@@ -350,7 +350,7 @@ impl HumanTxPump {
         com: &str,
         tx: TxWriterHandle,
         rx: std::sync::Arc<RxShared>,
-        control: Sender<ControlEvent>,
+        control: ControlSender,
     ) -> HumanTxPump {
         Self::spawn_with_progress(com, tx, rx, control, None)
     }
@@ -359,7 +359,7 @@ impl HumanTxPump {
         com: &str,
         tx: TxWriterHandle,
         rx: std::sync::Arc<RxShared>,
-        control: Sender<ControlEvent>,
+        control: ControlSender,
         progress: Option<Arc<HubStatus>>,
     ) -> HumanTxPump {
         #[cfg(not(feature = "test-fakes"))]
@@ -544,7 +544,7 @@ mod tests {
             resume_rx.recv().expect("釋放 pump 取件屏障");
         })));
 
-        let (writer_jobs, writer_receiver) = bounded::<TxJob>(1);
+        let (writer_jobs, writer_receiver) = crate::lane::box_bounded::<TxJob>(1);
         drop(writer_receiver);
         let (settle, _settle_receiver) = bounded(1);
         let writer = TxWriterHandle::new(
@@ -553,7 +553,7 @@ mod tests {
             Arc::new(LedgerGaugeCells::default()),
             Fence::new(),
         );
-        let (control, control_receiver) = bounded(1);
+        let (control, control_receiver) = crate::mailbox::control_channel(1);
         drop(control_receiver);
         let mut pump = HumanTxPump::spawn("i294-r12", writer, Arc::clone(&rx), control);
         pause_rx

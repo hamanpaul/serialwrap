@@ -817,7 +817,7 @@ impl Service {
     /// 命令紀錄所屬的 session_id。
     fn cmd_owner(&self, cmd_id: &str) -> Option<String> {
         self.registry
-            .get(cmd_id)
+            .get_meta(cmd_id)
             .and_then(|r| r.get("session_id").and_then(PyValue::as_str).map(str::to_string))
     }
 
@@ -843,6 +843,10 @@ impl Service {
             let Ok(r) = self.manager.route(&sid, req(), ROUTE_TIMEOUT) else {
                 continue;
             };
+            // 0.5.3 D2 P3：找到 capture 但落地內容讀不到：回 RPC 例外，不得改查別處或回 fallback 的空內容。
+            if let Some(message) = sw_core::capture::spool_read_failure_message(&r) {
+                return Err(PyErr::value_error(message));
+            }
             if is_ok(&r) {
                 return Ok(r);
             }
@@ -1231,7 +1235,12 @@ impl Service {
             }
             "command.get" => {
                 let cmd_id = p.str_or("cmd_id", "")?;
-                Ok(match self.registry.get(&cmd_id) {
+                // 0.5.3 D2 P3：落地的 stdout 讀不到時回 RPC 例外（framing 的 EXCEPTION），不回空內容。
+                let record = self
+                    .registry
+                    .get_checked(&cmd_id)
+                    .map_err(|e| PyErr::value_error(e.message))?;
+                Ok(match record {
                     Some(mut rec) => {
                         let source = rec.get("source").and_then(PyValue::as_str).unwrap_or("");
                         rec.insert(

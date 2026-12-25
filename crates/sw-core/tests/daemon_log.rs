@@ -38,6 +38,7 @@ impl Drop for Guard {
     fn drop(&mut self) {
         set_level(Level::Warning);
         clear_file_sink();
+        daemon_log::clear_stderr_sink();
     }
 }
 
@@ -45,6 +46,7 @@ fn serial() -> Guard {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     set_level(Level::Warning);
     clear_file_sink();
+    daemon_log::clear_stderr_sink();
     Guard(g)
 }
 
@@ -506,6 +508,17 @@ impl FsOps for FlakyFs {
             fail: self.fail.clone(),
         }))
     }
+    fn open_append_private(&self, p: &Path, mode: u32) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let (inner, size) = self.inner.open_append_private(p, mode)?;
+        Ok((
+            Box::new(FlakyAppend {
+                inner,
+                fail: self.fail.clone(),
+            }),
+            size,
+        ))
+    }
     fn file_size(&self, p: &Path) -> PalResult<Option<u64>> {
         self.inner.file_size(p)
     }
@@ -730,6 +743,16 @@ impl FsOps for GateFs {
             inner: self.inner.open_append(p)?,
             gate: self.write.clone(),
         }))
+    }
+    fn open_append_private(&self, p: &Path, mode: u32) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        let (inner, size) = self.inner.open_append_private(p, mode)?;
+        Ok((
+            Box::new(GateAppend {
+                inner,
+                gate: self.write.clone(),
+            }),
+            size,
+        ))
     }
     fn file_size(&self, p: &Path) -> PalResult<Option<u64>> {
         self.inner.file_size(p)
@@ -1534,11 +1557,12 @@ fn l3_writer_panic_is_contained_and_queue_overflow_drops_low_level_first() {
             self.inner.atomic_write(p, d, m)
         }
         fn set_mode(&self, p: &Path, m: u32) -> PalResult<()> { self.inner.set_mode(p, m) }
-        fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
+        fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> { self.inner.open_append(p) }
+        fn open_append_private(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
             if self.should_panic.swap(false, Ordering::SeqCst) {
-                panic!("測試注入 open_append panic");
+                panic!("測試注入 open_append_private panic");
             }
-            self.inner.open_append(p)
+            self.inner.open_append_private(p)
         }
         fn file_size(&self, p: &Path) -> PalResult<Option<u64>> { self.inner.file_size(p) }
     }
@@ -1606,4 +1630,526 @@ fn l3_writer_panic_is_contained_and_queue_overflow_drops_low_level_first() {
             "預留給 WARNING 的 1/4 佇列額度須完整保留第 {i} 筆高優先級記錄"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// F1（FR-io-01）：單一步驟開檔——不取代、不截斷、拒寫符號連結與非一般檔案、輪替照舊
+// ---------------------------------------------------------------------------
+
+/// 交錯首次開檔用包裝：落敗者在首次開檔流程中停在 `gate`，等勝方完成首寫後再續行。
+struct RaceOpenFs {
+    inner: Arc<dyn FsOps>,
+    gate: Arc<Gate>,
+    tripped: AtomicBool,
+    atomic_writes: AtomicUsize,
+}
+
+impl RaceOpenFs {
+    fn new(inner: Arc<dyn FsOps>, gate: Arc<Gate>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            gate,
+            tripped: AtomicBool::new(false),
+            atomic_writes: AtomicUsize::new(0),
+        })
+    }
+
+    fn pause_once(&self) {
+        if !self.tripped.swap(true, Ordering::SeqCst) {
+            self.gate.pass();
+        }
+    }
+}
+
+impl FsRead for RaceOpenFs {
+    fn read(&self, p: &Path) -> PalResult<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn exists(&self, p: &Path) -> bool {
+        let ex = self.inner.exists(p);
+        if !ex {
+            self.pause_once();
+        }
+        ex
+    }
+    fn is_dir(&self, p: &Path) -> bool {
+        self.inner.is_dir(p)
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        self.inner.is_file(p)
+    }
+    fn list_dir(&self, p: &Path) -> PalResult<Vec<String>> {
+        self.inner.list_dir(p)
+    }
+}
+
+impl FsOps for RaceOpenFs {
+    fn atomic_write(&self, p: &Path, data: &[u8], mode: Option<u32>) -> PalResult<()> {
+        self.atomic_writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.atomic_write(p, data, mode)
+    }
+    fn replace(&self, from: &Path, to: &Path) -> PalResult<()> {
+        self.inner.replace(from, to)
+    }
+    fn set_mode(&self, p: &Path, mode: u32) -> PalResult<()> {
+        self.inner.set_mode(p, mode)
+    }
+    fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
+        self.inner.open_append(p)
+    }
+    fn open_append_private(&self, p: &Path, mode: u32) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        self.pause_once();
+        self.inner.open_append_private(p, mode)
+    }
+    fn file_size(&self, p: &Path) -> PalResult<Option<u64>> {
+        self.inner.file_size(p)
+    }
+    fn remove_file_if_exists(&self, p: &Path) -> PalResult<bool> {
+        self.inner.remove_file_if_exists(p)
+    }
+}
+
+/// F1(a)：兩個 sink 交錯首次開檔；落敗者退出後，勝方先寫與續寫的內容仍須都在正式路徑。
+#[test]
+fn f1_interleaved_first_open_keeps_winner_records_at_official_path() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let loser_fs = RaceOpenFs::new(native_fs(), gate.clone());
+    let (loser, loser_seen) = sink_with(path.clone(), loser_fs.clone(), native_clock(), 1 << 20);
+    let (winner, winner_seen) = sink_with(path.clone(), native_fs(), native_clock(), 1 << 20);
+
+    // 落敗者先開始開檔，看到尚未建檔後停在閘門。
+    loser.write_record(Level::Info, "loser-start");
+    gate.wait_entered();
+
+    // 勝方此時建檔並寫入第一筆記錄（模擬取得實例鎖的 daemon）。
+    winner.write_record(Level::Info, "winner-before");
+    settle(&winner);
+
+    // 放行落敗者完成寫入並退出（模擬收到 DAEMON_ALREADY_RUNNING 後結束）。
+    gate.open();
+    settle(&loser);
+    drop(loser);
+
+    // 勝方以既有的常駐 handle 繼續寫入。
+    winner.write_record(Level::Info, "winner-after");
+    settle(&winner);
+
+    let bodies: Vec<String> = read(&path).lines().map(|l| split_line(l).1).collect();
+    assert!(
+        bodies.iter().any(|b| b == "winner-before"),
+        "勝方先寫的記錄不應被落敗者覆蓋遺失：{bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b == "winner-after"),
+        "落敗者退出後，勝方續寫的記錄仍須落在正式路徑：{bodies:?}"
+    );
+    assert!(
+        bodies.iter().any(|b| b == "loser-start"),
+        "落敗者在退出前寫入的記錄也應保留：{bodies:?}"
+    );
+    assert_eq!(
+        loser_fs.atomic_writes.load(Ordering::SeqCst),
+        0,
+        "開檔不得走 atomic_write 覆蓋路徑"
+    );
+    assert!(winner_seen.lock().unwrap().is_empty());
+    assert!(loser_seen.lock().unwrap().is_empty());
+}
+
+/// F1(b)：既有檔內容保留、不取代 inode、不截斷。
+#[test]
+fn f1_existing_file_preserved_without_replace_or_truncate() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let prefix = "preexisting-line-1\npreexisting-line-2\n";
+    std::fs::write(&path, prefix).unwrap();
+    #[cfg(all(test, unix))]
+    let inode_before = {
+        let out = std::process::Command::new("stat")
+            .arg("-c")
+            .arg("%i")
+            .arg(&path)
+            .output()
+            .expect("執行 stat");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let gate = Gate::new();
+    gate.open();
+    let fs = RaceOpenFs::new(native_fs(), gate);
+    let (sink, seen) = sink_with(path.clone(), fs.clone(), native_clock(), 1 << 20);
+    sink.write_record(Level::Warning, "appended-after-existing");
+    settle(&sink);
+
+    let text = read(&path);
+    assert!(
+        text.starts_with(prefix),
+        "既有檔內容必須完整保留：{text:?}"
+    );
+    let tail_lines: Vec<String> = text[prefix.len()..]
+        .lines()
+        .map(|l| split_line(l).1)
+        .collect();
+    assert_eq!(tail_lines, ["appended-after-existing"]);
+    assert_eq!(fs.atomic_writes.load(Ordering::SeqCst), 0);
+    assert!(seen.lock().unwrap().is_empty());
+    #[cfg(all(test, unix))]
+    {
+        let out = std::process::Command::new("stat")
+            .arg("-c")
+            .arg("%i")
+            .arg(&path)
+            .output()
+            .expect("執行 stat");
+        let inode_after = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(inode_after, inode_before, "既有檔不得被替換為新 inode");
+        assert_eq!(mode_of(&path), "600");
+    }
+}
+
+/// F1(c)：符號連結（含懸空與指向既有檔）與 FIFO 等非一般檔案一律拒絕，不動目標並照契約提示一次。
+#[cfg(all(test, unix))]
+#[test]
+fn f1_symlink_and_non_regular_refused_with_contract_notice() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+
+    // (1) 懸空符號連結：不得被 atomic_write 替換，也不得建立目標檔。
+    let dangling_target = dir.path().join("dangling-target.txt");
+    let dangling_link = dir.path().join("dangling.log");
+    assert!(std::process::Command::new("ln")
+        .arg("-s")
+        .arg(&dangling_target)
+        .arg(&dangling_link)
+        .status()
+        .expect("執行 ln -s")
+        .success());
+    let (sink1, seen1) = sink_with(dangling_link.clone(), native_fs(), native_clock(), 1 << 20);
+    sink1.write_record(Level::Warning, "must-not-write");
+    sink1.write_record(Level::Warning, "must-not-write-2");
+    settle(&sink1);
+    assert!(
+        !dangling_target.exists(),
+        "懸空符號連結的目標檔不得被建立"
+    );
+    assert!(
+        std::fs::symlink_metadata(&dangling_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "懸空符號連結不得被覆蓋為一般檔案"
+    );
+    let notices1 = seen1.lock().unwrap().clone();
+    assert_eq!(notices1.len(), 1, "應照契約只提示一次：{notices1:?}");
+    assert!(
+        notices1[0].starts_with("serialwrapd: 無法寫入記錄檔 ")
+            && notices1[0].contains(&dangling_link.display().to_string()),
+        "提示格式須符合契約：{notices1:?}"
+    );
+
+    // (2) 指向既有一般檔的符號連結：目標內容與權限皆不動，照契約提示一次。
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, "untouched\n").unwrap();
+    chmod(&victim, "644");
+    let live_link = dir.path().join("live.log");
+    assert!(std::process::Command::new("ln")
+        .arg("-s")
+        .arg(&victim)
+        .arg(&live_link)
+        .status()
+        .expect("執行 ln -s")
+        .success());
+    let (sink2, seen2) = sink_with(live_link.clone(), native_fs(), native_clock(), 1 << 20);
+    sink2.write_record(Level::Warning, "must-not-follow");
+    settle(&sink2);
+    assert_eq!(read(&victim), "untouched\n", "符號連結目標內容不得被寫入");
+    assert_eq!(mode_of(&victim), "644", "符號連結目標權限不得被改動");
+    assert!(std::fs::symlink_metadata(&live_link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let notices2 = seen2.lock().unwrap().clone();
+    assert_eq!(notices2.len(), 1, "{notices2:?}");
+    assert!(notices2[0].starts_with("serialwrapd: 無法寫入記錄檔 "));
+
+    // (3) FIFO（非一般檔案且無讀取端）：必須立即拒絕且不阻塞，照契約提示一次。
+    let fifo = dir.path().join("pipe.log");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("執行 mkfifo")
+        .success());
+    let (sink3, seen3) = sink_with(fifo.clone(), native_fs(), native_clock(), 1 << 20);
+    sink3.write_record(Level::Warning, "must-not-block-fifo");
+    settle(&sink3);
+    assert!(!std::fs::symlink_metadata(&fifo).unwrap().file_type().is_file());
+    let notices3 = seen3.lock().unwrap().clone();
+    assert_eq!(notices3.len(), 1, "{notices3:?}");
+    assert!(notices3[0].starts_with("serialwrapd: 無法寫入記錄檔 "));
+}
+
+/// F1(d)：單一步驟開檔後，輪替行為與新檔權限照舊。
+#[test]
+fn f1_rotation_still_works_and_preserves_0600() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let (sink, seen) = sink_with(path.clone(), native_fs(), native_clock(), 240);
+    sink.allow_rotation();
+    for i in 0..30 {
+        sink.write_record(Level::Warning, &format!("rot-{i:02}-xxxxxxxxxx"));
+    }
+    settle(&sink);
+    let rotated = sink.rotated_path();
+    assert!(path.is_file() && rotated.is_file());
+    assert!(seen.lock().unwrap().is_empty());
+    let cur: Vec<String> = read(&path).lines().map(|l| split_line(l).1).collect();
+    let old: Vec<String> = read(&rotated).lines().map(|l| split_line(l).1).collect();
+    assert_eq!(cur.last().map(String::as_str), Some("rot-29-xxxxxxxxxx"));
+    let joined: Vec<String> = old.iter().chain(cur.iter()).cloned().collect();
+    let first: usize = joined[0][4..6].parse().unwrap();
+    for (k, b) in joined.iter().enumerate() {
+        assert_eq!(b, &format!("rot-{:02}-xxxxxxxxxx", first + k));
+    }
+    #[cfg(all(test, unix))]
+    {
+        assert_eq!(mode_of(&path), "600");
+        assert_eq!(mode_of(&rotated), "600");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F4（FR-io-04）：stderr 獨立有界非同步寫入（丟棄計數、恢復補行、檔案滿載隔離、fatal 順序）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f4_stderr_sink_drops_when_blocked_and_reports_exact_count_on_recovery() {
+    let _g = serial();
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let gate_w = gate.clone();
+    let out_w = out.clone();
+    let first_only = Arc::new(AtomicBool::new(false));
+    let first_w = first_only.clone();
+    // 佇列上限 512 bytes（INFO／DEBUG 上限 384 bytes），足以容納少數行並讓後續行明確丟棄。
+    let sink = Arc::new(daemon_log::StderrSink::with_writer(
+        Arc::new(move |bytes: &[u8]| {
+            if !first_w.swap(true, Ordering::SeqCst) {
+                gate_w.pass();
+            }
+            out_w
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(bytes).into_owned());
+        }),
+        512,
+    ));
+
+    // 第一筆會停在寫入閘門；呼叫端隨即塞入 40 筆 DEBUG 記錄，不得阻塞。
+    let s = sink.clone();
+    let returned = returns_while_held(move || {
+        s.write_line(Level::Debug, "DEBUG first\n".to_string());
+        for i in 0..40 {
+            s.write_line(
+                Level::Debug,
+                format!("DEBUG bulk-{i:02}-{}\n", "x".repeat(40)),
+            );
+        }
+    });
+    gate.wait_entered();
+    assert!(returned, "stderr 寫入停住時呼叫端不得阻塞");
+    assert!(!gate.expired());
+    assert!(
+        !sink.flush(Duration::from_millis(30)),
+        "stderr 仍卡住時 flush 須於期限返回 false"
+    );
+
+    // 放行恢復寫入並沖刷。
+    gate.open();
+    assert!(sink.flush(FLUSH_WAIT), "恢復後 flush 須完成");
+    let lines = out.lock().unwrap().clone();
+    let kept_bulk = lines
+        .iter()
+        .filter(|l| l.starts_with("DEBUG bulk-"))
+        .count();
+    let expected_dropped = 40usize - kept_bulk;
+    assert!(expected_dropped > 0, "必須確實觸發丟棄：{lines:?}");
+    let drop_line = lines
+        .iter()
+        .find(|l| l.contains("已捨棄"))
+        .unwrap_or_else(|| panic!("恢復後必須補一行丟棄計數：{lines:?}"));
+    assert!(
+        drop_line.contains(&format!("已捨棄 {expected_dropped} 行")),
+        "丟棄計數須與實際捨棄筆數一致（預期 {expected_dropped}）：{drop_line:?}"
+    );
+
+    // Drop 後寫入執行緒須自然結束，不得永久殘留（以 write_fn 持有的弱參考判定）。
+    let weak = Arc::downgrade(&out);
+    drop(out);
+    drop(sink);
+    let deadline = Instant::now() + FLUSH_WAIT;
+    while weak.strong_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "StderrSink 釋放後 daemon-stderr 執行緒未在期限內結束"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// V053-bbf36f6-4：丟棄提示行寫在第一筆被捨棄的行原本的位置——丟棄前已入佇的行先寫完才寫提示，
+/// 丟棄之後才入佇的行排在提示之後。
+#[test]
+fn f4_stderr_drop_notice_written_at_position_of_first_dropped_line() {
+    let _g = serial();
+    let gate = Gate::new();
+    let _open = OpenOnDrop(gate.clone());
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let gate_w = gate.clone();
+    let out_w = out.clone();
+    let first_only = Arc::new(AtomicBool::new(false));
+    let first_w = first_only.clone();
+    // 上限 512 bytes：WARNING 以上可用 512、INFO／DEBUG 只能用到 384，故 DEBUG 先被丟、之後的 WARNING 仍可入佇。
+    let sink = daemon_log::StderrSink::with_writer(
+        Arc::new(move |bytes: &[u8]| {
+            if !first_w.swap(true, Ordering::SeqCst) {
+                gate_w.pass();
+            }
+            out_w
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(bytes).into_owned());
+        }),
+        512,
+    );
+
+    // 第一筆停在寫入閘門（已出佇），之後的行全留在佇列。
+    sink.write_line(Level::Warning, "WARNING first\n".to_string());
+    gate.wait_entered();
+    for i in 0..40 {
+        sink.write_line(Level::Debug, format!("DEBUG bulk-{i:02}-{}\n", "x".repeat(40)));
+    }
+    sink.write_line(Level::Warning, "WARNING after-drop\n".to_string());
+
+    gate.open();
+    assert!(sink.flush(FLUSH_WAIT), "恢復後 flush 須完成");
+    assert!(!gate.expired());
+    let lines = out.lock().unwrap().clone();
+    let kept: Vec<&String> = lines.iter().filter(|l| l.starts_with("DEBUG bulk-")).collect();
+    assert!(!kept.is_empty() && kept.len() < 40, "須有保留也有丟棄：{lines:?}");
+    let mut expected: Vec<String> = vec!["WARNING first\n".to_string()];
+    expected.extend(kept.iter().map(|l| (*l).clone()));
+    expected.push(format!(
+        "serialwrapd: stderr 寫入阻塞，已捨棄 {} 行診斷記錄\n",
+        40 - kept.len()
+    ));
+    expected.push("WARNING after-drop\n".to_string());
+    assert_eq!(lines, expected, "提示行須排在丟棄前已入佇的行之後、丟棄後入佇的行之前");
+}
+
+#[test]
+fn f4_file_sink_full_queue_notice_does_not_block_caller_when_stderr_stalled() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let file_gate = Gate::new();
+    let _open_f = OpenOnDrop(file_gate.clone());
+    let err_gate = Gate::new();
+    let _open_e = OpenOnDrop(err_gate.clone());
+    let err_out = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let eg = err_gate.clone();
+    let eo = err_out.clone();
+    let err_sink = Arc::new(daemon_log::StderrSink::with_writer(
+        Arc::new(move |bytes: &[u8]| {
+            eg.pass();
+            eo.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(bytes).into_owned());
+        }),
+        4096,
+    ));
+    daemon_log::install_stderr_sink(err_sink);
+    // 先把 stderr 寫入執行緒卡在閘門。
+    daemon_log::line(Level::Warning, "occupy-stderr");
+    err_gate.wait_entered();
+
+    // 不給自訂 notice（走預設 stderr 路徑）：塞滿 FileSink 佇列觸發 notify，呼叫端仍不得被塞住的 stderr 擋住。
+    let fsink = Arc::new(FileSink::new(
+        path.clone(),
+        write_gated(&file_gate),
+        native_clock(),
+    ));
+    let f = fsink.clone();
+    let returned = returns_while_held(move || {
+        for i in 0..600 {
+            f.write_record(Level::Info, &format!("f4-fill-{i:03}-{}", "y".repeat(8_000)));
+        }
+    });
+    assert!(
+        returned,
+        "FileSink 滿載觸發預設 stderr 提示時，不得在呼叫端同步寫入已塞滿的 stderr"
+    );
+    assert!(!err_gate.expired());
+    assert!(!file_gate.expired());
+    assert_eq!(fsink.notices(), 1);
+
+    err_gate.open();
+    file_gate.open();
+    assert!(fsink.flush(FLUSH_WAIT));
+    assert!(daemon_log::flush(FLUSH_WAIT));
+    let _ = daemon_log::clear_stderr_sink();
+    let lines = err_out.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|l| l.contains("無法寫入記錄檔")),
+        "恢復後滿載提示須出現在 stderr：{lines:?}"
+    );
+}
+
+#[test]
+fn f4_fatal_flushes_preceding_stderr_lines_before_sync_fatal_text() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(LOG_FILE_NAME);
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let out_w = out.clone();
+    let err_sink = Arc::new(daemon_log::StderrSink::with_writer(
+        Arc::new(move |bytes: &[u8]| {
+            out_w
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(bytes).into_owned());
+        }),
+        4096,
+    ));
+    daemon_log::install_stderr_sink(err_sink);
+    install_file_sink(Arc::new(FileSink::new(
+        path.clone(),
+        native_fs(),
+        native_clock(),
+    )));
+
+    daemon_log::line(Level::Warning, "serialwrapd: no profiles loaded");
+    daemon_log::fatal(
+        "serialwrapd: DAEMON_ALREADY_RUNNING\n",
+        "serialwrapd: DAEMON_ALREADY_RUNNING",
+    );
+    let _ = daemon_log::clear_stderr_sink();
+    let _ = clear_file_sink();
+
+    let lines = out.lock().unwrap().clone();
+    assert_eq!(
+        lines,
+        [
+            "serialwrapd: no profiles loaded\n",
+            "serialwrapd: DAEMON_ALREADY_RUNNING\n",
+        ],
+        "fatal 須先沖刷先前排隊的 stderr 行再同步寫出致命訊息"
+    );
 }

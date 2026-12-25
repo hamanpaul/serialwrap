@@ -63,12 +63,16 @@ fn detect_multi_open(
             status = st;
         }
     };
+    // 計畫 C1（Q6）：serialwrapd 只在上面列舉一次，逐 tty 查詢沿用同一份 pid（判準不變，health 不隨 tty 數重掃 `/proc`）。
+    let daemon_pids: Vec<u32> = daemons.iter().map(|d| d.pid).collect();
     if tty_paths.is_empty() {
-        let (_, st) = svc.procs.multi_open_tty_holders(&[]);
+        let (_, st) = svc.procs.multi_open_tty_holders_among(&daemon_pids, &[]);
         merge(st);
     }
     for tty in tty_paths {
-        let (pids, st) = svc.procs.multi_open_tty_holders(std::slice::from_ref(tty));
+        let (pids, st) = svc
+            .procs
+            .multi_open_tty_holders_among(&daemon_pids, std::slice::from_ref(tty));
         merge(st);
         // Python `holders[tty] = pid`：同一 tty 多個持有者時保留最後一個（pid 升冪掃描）。
         if let Some(pid) = pids.iter().max() {

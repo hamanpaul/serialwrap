@@ -31,6 +31,15 @@ use sw_proto::pypath::PathFlavor;
 
 /// 測試用 profile 目錄（只存在於記憶體 ProfileFs）。
 const PROFILE_DIR: &str = "/fake/profiles";
+
+/// V053-bbf36f6-3（F3 端到端）：開啟後 rig 的 warn 除了推進 `stderr_lines`，另照產品 `daemon_main` 的路由交給
+/// `daemon_log::line(Level::Warning, …)`。全行程共用，只在獨立的測試執行檔（`f3_panic_log_file.rs`）開啟。
+static WARN_VIA_DAEMON_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 開啟 [`WARN_VIA_DAEMON_LOG`]（不可關回；呼叫的測試執行檔只放需要它的測試）。
+pub fn route_warn_via_daemon_log() {
+    WARN_VIA_DAEMON_LOG.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 /// `RigPathStyle::Native` 在 Windows 主機上的記憶體 profile 目錄（`ntpath` 絕對路徑）。
 const WINDOWS_PROFILE_DIR: &str = r"C:\fake\profiles";
 /// state.json 路徑（只存在於 RigFs）。
@@ -1025,6 +1034,41 @@ impl ServiceRig {
         )
     }
 
+    /// 計畫 C1（Q7）：同 `with_console_backend("pty")`，但 console 持有者掃描經事件開關（以本 rig 的假時鐘計時）；
+    /// `fake.set_held` 對被監看的 vtty 送開關事件，`fake.set_held_silently` 模擬漏掉的事件。
+    pub fn with_gated_pty_console_backend() -> ServiceRig {
+        let clock = FakeClock::new();
+        let fake = sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty);
+        let gate_clock = clock.clone();
+        fake.enable_scan_gate(Box::new(move || sw_pal::traits::Clock::mono_ns(&*gate_clock)));
+        let factory = Arc::new(RigPtyFactory {
+            fake,
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        Self::build_with_code_identity_and_observers_and_clock(
+            RigSpec {
+                yaml: format!("{TEMPLATES}targets:\n{}", target_line("COM0", BY_ID_A)),
+                devices: vec![(BY_ID_A.into(), REAL_A.into())],
+                explicit_target_count: 1,
+                allowlist: None,
+                wait_ready: vec!["COM0".into()],
+            },
+            Some(factory),
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+            Vec::new(),
+            Some(clock),
+            RigPathStyle::Posix,
+        )
+    }
+
     /// 原生 loopback TCP listener 與 ConsoleMux，UART 仍使用 FakeSerialBackend。
     pub fn with_native_tcp_console() -> ServiceRig {
         Self::with_native_tcp_console_config(None, false)
@@ -1470,7 +1514,13 @@ impl ServiceRig {
             fs: fs.clone(),
             warn: {
                 let lines = stderr_lines.clone();
-                Arc::new(move |line: String| lines.lock().unwrap_or_else(|e| e.into_inner()).push(line))
+                Arc::new(move |line: String| {
+                    if WARN_VIA_DAEMON_LOG.load(std::sync::atomic::Ordering::SeqCst) {
+                        // 同產品 `daemon_main` 的 warn 路由：寫進已安裝的記錄檔 sink 與 stderr 寫入端。
+                        sw_core::daemon_log::line(sw_core::daemon_log::Level::Warning, &line);
+                    }
+                    lines.lock().unwrap_or_else(|e| e.into_inner()).push(line)
+                })
             },
             device_dirs: sw_core::device_declaration::DeviceDirs {
                 by_id_dir: "/s/by-id".to_string(),

@@ -14,7 +14,7 @@
 # logging、detail 等描述欄位之模板字串逐字取自程式 format 字串；T16 以 contracts/daemon_logging.yaml 核對。
 # states 含 RECOVERING 者：值由 reboot 恢復迴圈（sw_core/session_manager.py:3430、3466、3432）經 ensure_ready 寫入時，state 仍為 RECOVERING；該迴圈成功收斂（:3454）的清除記為 operator:command.submit。
 schema_version: 1
-revision: 4
+revision: 6
 namespace: session_last_error
 values:
   - value: "ATTACH_FAILED:*"
@@ -55,16 +55,16 @@ values:
     kind: named
     reason_forms: []
     reachable: true
-    meaning: "ATTACHED 狀態下自動重探命中 U-Boot 或 bootloader 提示且重探已耗盡；session 停在 ATTACHED，不再自動重探"
-    agent_action: "以 session self-test 取得 classification BOOTLOADER 與 recommended_action recover_interactive，依其指示以 interactive-open --allow-attached 脫困後，再以 session attach 重新進入流程"
-    manual_recovery: "人工經 interactive-open --allow-attached 脫困後，以 session attach 或 session recover 重新進入流程"
+    meaning: "板子停在 bootloader。Python 0.4.x：ATTACHED 狀態下自動重探命中 U-Boot 或 bootloader 提示且重探已耗盡；session 停在 ATTACHED，不再自動重探。Rust 0.5.3 起（BC-37）：目前視窗最後一個非空行符合 profile 的 bootloader_prompts（未設定時用 UBOOT_FALLBACK_PROMPTS）即為 bootloader 尾行，首次 attach、session recover、自動重探、READY 再確認與 reboot 恢復的登入流程不採用此時的 prompt 命中，立即收斂為 ATTACHED 並設此值、不再自動重探；動態偵測看到 bootloader 尾行時不選 template，fallback 的 passthrough session 也設此值。U7 改版起，設此值時同時鎖定本連線：鎖定期間 daemon 不主動送出任何位元組（不自動重探、不送空 Enter、不做 READY 再確認），此值維持不變，直到出現已離開 bootloader 的正面證據（kernel 開機訊息、login 或 boot_done 尾行、含 名稱@名稱 的 prompt）或手動確認到 READY"
+    agent_action: "以 session self-test 取得 classification BOOTLOADER 與 recommended_action recover_interactive，依其指示以 interactive-open --allow-attached 脫困後，再以 session attach 重新進入流程；Rust 0.5.3 起鎖定期間 daemon 不自動送出任何字元，之後出現 kernel 開機訊息、login 或 boot_done 提示、或含 名稱@名稱 的 shell prompt 時才改回 PROMPT_UNAVAILABLE 並自動重新確認；板子開到只有 # 之類、沒有 名稱@名稱 的 prompt 時維持此值，需自行執行 session recover 確認"
+    manual_recovery: "人工經 interactive-open --allow-attached 脫困後，以 session attach 或 session recover 重新進入流程；Rust 0.5.3 起鎖定中的 session recover（不帶 --force）與 session attach 只在尾行像 prompt 時送出，尾行是 bootloader prompt、打到一半的命令或命令輸出時回 BOOTLOADER_STUCK、零 TX"
     logging: "無"
     detail: "matched_prompt=<pattern>（同時寫入 last_error_detail）"
-    terminal: true
+    terminal: false
     auto_reprobe: {attached: false, detached: false}
     states: ["ATTACHED"]
-    set_by: ["sw_core/session_manager.py:1488 (_finish_probe_reprobe)"]
-    cleared_by: ["operator:session.attach", "operator:session.recover", "operator:daemon restart"]
+    set_by: ["sw_core/session_manager.py:1488 (_finish_probe_reprobe)", "crates/sw-core/src/login_fsm.rs:416 (reject_bootloader_tail)", "crates/sw-core/src/session_core.rs:11297 (converge_bootloader_stuck)", "crates/sw-core/src/session_core.rs:7371 (動態偵測的 fallback passthrough)"]
+    cleared_by: ["auto:Rust 0.5.3（BC-37 U4）動態偵測的 fallback passthrough 連續 30 秒無 RX 升 READY@crates/sw-core/src/session_core.rs:8226", "auto:Rust 0.5.3（BC-37 U7 改版 L3）鎖定期間出現已離開 bootloader 的正面證據（kernel 開機訊息、login 或 boot_done 尾行、含 名稱@名稱 的 prompt；尾行仍是 bootloader 尾行或 bootloader 命令的回顯時不算），改為 PROMPT_UNAVAILABLE 重新確認@crates/sw-core/src/session_core.rs:11365", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_boot_quiet.py::TestBootloaderStuckDetection::test_reprobe_failure_on_uboot_prompt_sets_bootloader_stuck"]
@@ -369,7 +369,7 @@ values:
     terminal: false
     auto_reprobe: {attached: true, detached: false}
     states: ["ATTACHED"]
-    set_by: ["sw_core/login_fsm.py:137", "sw_core/session_manager.py:2473 (_probe_existing_bridge)", "sw_core/session_manager.py:2628 (_attach_by_id)"]
+    set_by: ["sw_core/login_fsm.py:137", "sw_core/session_manager.py:2473 (_probe_existing_bridge)", "sw_core/session_manager.py:2628 (_attach_by_id)", "crates/sw-core/src/session_core.rs:7905 (BC-37 U7：BOOTLOADER_STUCK 之後重新開始確認)"]
     cleared_by: ["auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:session.attach", "operator:session.recover", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared

@@ -17,7 +17,7 @@ use sw_pal::{
 };
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
-use crate::mailbox::ControlEvent;
+use crate::mailbox::{ControlEvent, ControlSender};
 use crate::uart_bridge::{RunCancel, RxShared};
 use crate::wal::{WalAppend, WalAppendReq, WalHealthSink, WalWriter};
 
@@ -1193,7 +1193,7 @@ impl TxQueueCapacity {
 
     fn try_enqueue(
         &self,
-        jobs: &Sender<TxJob>,
+        jobs: &TxJobSender,
         job: TxJob,
     ) -> Result<(), QueueEnqueueError<TxJob>> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -1382,10 +1382,14 @@ impl LedgerGaugeCells {
     }
 }
 
+/// TX 工作佇列的送出端（0.5.3 D1 M1：每格只放 `Box<TxJob>`；容量 64、FIFO 與滿載行為同
+/// `crossbeam_channel::bounded(64)`，錯誤帶回原 job）。
+pub type TxJobSender = crate::lane::BoxSender<TxJob>;
+
 #[derive(Clone)]
 pub struct TxWriterHandle {
     /// bounded(64)；可由 OpCtx 複製持有，writer 結束後送出會因接收端關閉而失敗。
-    pub jobs: Sender<TxJob>,
+    pub jobs: TxJobSender,
     settle: Sender<OpId>,
     gauge: Arc<LedgerGaugeCells>,
     capacity: Arc<TxQueueCapacity>,
@@ -1398,7 +1402,7 @@ pub struct TxWriterHandle {
 
 impl TxWriterHandle {
     pub(crate) fn new(
-        jobs: Sender<TxJob>,
+        jobs: TxJobSender,
         settle: Sender<OpId>,
         gauge: Arc<LedgerGaugeCells>,
         fence: Arc<Fence>,
@@ -1596,9 +1600,9 @@ struct TxWriter {
     fence: Arc<Fence>,
     wal: Arc<WalWriter>,
     epoch: u64,
-    control: Sender<ControlEvent>,
+    control: ControlSender,
     passive_rx: Option<Arc<RxShared>>,
-    jobs: Receiver<TxJob>,
+    jobs: crate::lane::BoxReceiver<TxJob>,
     settle: Receiver<OpId>,
     stop: Receiver<()>,
     gauge: Arc<LedgerGaugeCells>,
@@ -1760,7 +1764,7 @@ impl TxWriter {
         let mut select = crossbeam_channel::Select::new();
         select.recv(&self.stop);
         select.recv(&self.settle);
-        select.recv(&self.jobs);
+        select.recv(self.jobs.raw());
         let _ = select.ready();
     }
 
@@ -1786,12 +1790,12 @@ impl TxWriter {
                     }
                     Err(_) => break,
                 },
-                recv(self.jobs) -> queued => match queued {
+                recv(self.jobs.raw()) -> queued => match queued {
                     Ok(job) => {
                         #[cfg(feature = "test-fakes")]
                         self.capacity.panic_before_capacity_notify_for_test();
                         self.capacity.notify_capacity();
-                        job
+                        *job
                     }
                     Err(_) => break,
                 },
@@ -2331,7 +2335,7 @@ fn is_raw_human_input(class: TxClass) -> bool {
 pub struct TxWriterContext {
     pub rx: Arc<crate::uart_bridge::RxShared>,
     pub epoch: u64,
-    pub control: Sender<ControlEvent>,
+    pub control: ControlSender,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -2358,7 +2362,7 @@ pub fn spawn_tx_writer_observed(
     fence: Arc<Fence>,
     wal: Arc<WalWriter>,
     epoch: u64,
-    control: Sender<ControlEvent>,
+    control: ControlSender,
     passive_rx: Arc<RxShared>,
     clock: Arc<dyn Clock>,
 ) -> (
@@ -2397,7 +2401,7 @@ fn spawn_tx_writer_inner(
     TxWriterStop,
     JoinHandle<(Box<dyn SerialWriter>, TxLedger)>,
 ) {
-    let (job_tx, job_rx) = crossbeam_channel::bounded(64);
+    let (job_tx, job_rx) = crate::lane::box_bounded(64);
     let (settle_tx, settle_rx) = crossbeam_channel::bounded(TX_SETTLE_QUEUE_MAX);
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
     let gauge = Arc::new(LedgerGaugeCells::default());

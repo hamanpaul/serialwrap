@@ -74,13 +74,13 @@ fn job(
     report
 }
 
-fn finish(worker: IoWorker, stop_id: u64) -> Receiver<ControlEvent> {
-    let (tx, rx) = bounded(1);
+fn finish(worker: IoWorker, stop_id: u64) -> sw_core::mailbox::ControlReceiver {
+    let (tx, rx) = sw_core::mailbox::control_channel(1);
     worker.finish_async(StopId(stop_id), tx);
     rx
 }
 
-fn stopped(rx: &Receiver<ControlEvent>, timeout: Duration) -> WorkerStoppedReceipt {
+fn stopped(rx: &sw_core::mailbox::ControlReceiver, timeout: Duration) -> WorkerStoppedReceipt {
     match rx.recv_timeout(timeout).expect("應收到 WorkerStopped") {
         ControlEvent::WorkerStopped(receipt) => receipt,
         _ => panic!("預期 WorkerStopped 事件"),
@@ -97,7 +97,7 @@ fn assert_snapshot(worker: &IoWorker, expected: WorkerSnapshot) {
 fn idle_worker_finishes_with_receipt() {
     let (_h, worker, device, epoch) = worker_fixture();
     let _tx_opctx_clone = worker.tx().clone();
-    let (tx, rx) = bounded(1);
+    let (tx, rx) = sw_core::mailbox::control_channel(1);
     worker.begin_stop();
     worker.finish_async(StopId(1), tx);
 
@@ -138,7 +138,7 @@ fn blocked_forever_writer_never_sends_receipt() {
     assert!(wait_until(Duration::from_secs(2), || device.os_submits() == 1));
 
     worker.begin_stop();
-    let (tx, rx) = bounded(1);
+    let (tx, rx) = sw_core::mailbox::control_channel(1);
     worker.finish_async(StopId(3), tx);
     assert!(rx.recv_timeout(Duration::from_secs(3)).is_err());
     assert_eq!(device.close_count(), 0);
@@ -179,7 +179,7 @@ fn writer_panic_wakes_full_queue_human_waiter_and_keeps_panic_receipt() {
     tx.set_capacity_wait_hook_for_test(Some(Arc::new(move || {
         wait_tx.send(()).expect("human pump is waiting for queue capacity");
     })));
-    let (pump_control_tx, pump_control_rx) = bounded(1);
+    let (pump_control_tx, pump_control_rx) = sw_core::mailbox::control_channel(1);
     let pump = HumanTxPump::spawn("i294-r16", tx.clone(), Arc::clone(&h.rx), pump_control_tx);
     pump.try_submit(
         HumanTxTag::new_for_test(1, "i294-r16", 1, 0, TxClass::HumanRaw, 1),
@@ -216,7 +216,7 @@ fn writer_panic_wakes_full_queue_human_waiter_and_keeps_panic_receipt() {
         .recv_timeout(Duration::from_secs(2))
         .expect("writer dequeues the first queued job and panics");
 
-    let (stopped_tx, stopped_rx) = bounded(1);
+    let (stopped_tx, stopped_rx) = sw_core::mailbox::control_channel(1);
     worker.finish_async(StopId(16_294_001), stopped_tx);
     let receipt = stopped(&stopped_rx, Duration::from_secs(2));
     let panic_message = "UART worker thread panicked before returning its handle";
@@ -273,7 +273,7 @@ fn begin_stop_not_blocked_by_inflight_completion_wait() {
         "writer 不得在完成等待期間持有 Fence"
     );
 
-    let (tx, rx) = bounded(1);
+    let (tx, rx) = sw_core::mailbox::control_channel(1);
     h.fence.with(|state| state.frozen = true);
     thread::sleep(Duration::from_millis(20));
     let start = Instant::now();
@@ -305,7 +305,7 @@ fn wal_unwritable_during_drain_lists_gap() {
     assert!(wait_until(Duration::from_secs(2), || h.rx.total_bytes() == 1));
 
     // 不回覆 actor barrier，確認有界逾時仍會交付 receipt，並明確留下排序證據缺口。
-    let (stopped_tx, stopped_rx) = bounded(2);
+    let (stopped_tx, stopped_rx) = sw_core::mailbox::control_channel(2);
     worker.finish_async(StopId(5), stopped_tx);
     let (reply, expired) = match stopped_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
         ControlEvent::DrainDataBarrier { reply, expired, .. } => (reply, expired),

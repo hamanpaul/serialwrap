@@ -686,3 +686,288 @@ fn id_order_is_tmp_then_prefix() {
     assert!(sh.commands().iter().any(|c| c.contains("/tmp/.sw_upload_0123456789ab")));
     assert!(sh.cmd_ids()[0].starts_with("ft-bbbbbbbb-"));
 }
+
+// ── issue 441（BC-46）：pull 接收階段的時限是「距上次有效進展多久」──
+//
+// FakeShell 的虛擬時鐘：沒命中的等待推進整個 timeout；速率模式依等待長度釋出字元（115200 8N1＝每秒 11520 字元）。
+// 引擎以 250 ms 的輪詢切片計時（真實 port 上沒命中的等待一定耗滿整個切片），所以虛擬時間就是引擎看到的時間。
+
+/// 115200 8N1 每秒最多 11520 字元。
+const CPS_115200: u64 = 11_520;
+/// 沒有 `chunk_timeout_s` 時 pull 的秒數：`max(profile.timeout_s, 30)`（秒數來源不變，P1）。
+const IDLE_N: Duration = Duration::from_secs(30);
+/// 引擎單次輪詢的等待上限（`PULL_POLL_SLICE`）。
+const SLICE_NS: u64 = 250_000_000;
+/// 一般的 kernel log 行（含空白與標點，不是 base64 內容行，也不符合 prompt）。
+const KLOG: &str = "[  123.456789] usb 1-1: reset high-speed USB device number 2 using xhci_hcd\n";
+const TIMEOUT_JSON: &str = r#"{"ok":false,"error_code":"TRANSFER_TIMEOUT"}"#;
+
+fn ns_of(d: Duration) -> u64 {
+    d.as_nanos() as u64
+}
+
+/// 115200 的 UART：只有 pull 本體（`-b64`）以固定速率抵達；RX 視窗 131072 字元。
+fn uart_caps() -> ShellCaps {
+    let mut caps = ShellCaps::busybox_base64();
+    caps.rx_max_chars = Some(131_072);
+    caps.chars_per_s = Some(CPS_115200);
+    caps.release_only_suffix = Some("-b64");
+    caps
+}
+
+fn ok_pull(data: &[u8]) -> String {
+    format!(r#"{{"ok":true,"bytes":{},"md5":"{}","local_path":"blob.bin"}}"#, data.len(), md5_hex(data))
+}
+
+#[test]
+fn bc46_p1_pull_256k_at_115200_succeeds() {
+    let data = data_n(256 * 1024);
+    let (r, sh, files) = run_pull(uart_caps(), Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), ok_pull(&data));
+    assert_eq!(files.get("blob.bin").unwrap(), data, "內容逐位元組相同");
+    assert_eq!(sh.cmd_ids(), ["ft-eeeeeeee-probe", "ft-eeeeeeee-b64", "ft-eeeeeeee-md5"]);
+    assert!(sh.now_ns > ns_of(IDLE_N), "前提：純傳輸時間超過 N（虛擬 {} ns）", sh.now_ns);
+}
+
+#[test]
+fn bc46_p1_pull_1m_at_115200_succeeds() {
+    let data = data_n(1024 * 1024);
+    let (r, sh, files) = run_pull(uart_caps(), Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), ok_pull(&data));
+    assert_eq!(files.get("blob.bin").unwrap(), data, "內容逐位元組相同");
+    assert!(sh.now_ns > 4 * ns_of(IDLE_N), "前提：純傳輸時間遠超過 N（虛擬 {} ns）", sh.now_ns);
+}
+
+#[test]
+fn bc46_p2a_no_output_times_out_n_after_send() {
+    let mut caps = uart_caps();
+    caps.pull_silent = true;
+    let (r, sh, files) = run_pull(caps, Some(&data_n(4096)), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), TIMEOUT_JSON);
+    assert_eq!(sh.now_ns, ns_of(IDLE_N), "probe 立即命中、不耗時；自送出 pull 起 N 秒逾時");
+    assert_eq!(sh.cmd_ids(), ["ft-eeeeeeee-probe", "ft-eeeeeeee-b64"]);
+    assert!(files.get("blob.bin").is_none());
+}
+
+#[test]
+fn bc46_p2b_log_flood_only_times_out_n_after_send() {
+    // kernel log，以及 BEGIN 之前看起來像 base64 的其他程式輸出：都不算這次 pull 的進展。
+    for flood in [KLOG, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"] {
+        let mut caps = uart_caps();
+        caps.pull_silent = true;
+        caps.log_per_wait = Some(("-b64", flood.to_string()));
+        let (r, sh, _) = run_pull(caps, Some(&data_n(4096)), |p| p.timeout = IDLE_N);
+        assert_eq!(j(r.unwrap()), TIMEOUT_JSON, "{flood:?}");
+        assert_eq!(sh.now_ns, ns_of(IDLE_N), "{flood:?}：log 洪流不重設時限，自送出起 N 秒逾時");
+        assert!(sh.wait_calls > 100, "{flood:?}：洪流確實持續送達（每次輪詢一行）");
+    }
+}
+
+#[test]
+fn bc46_p2c_stall_midway_then_logs_times_out_n_after_last_content() {
+    let mut caps = uart_caps();
+    // 約 20 s 的內容（3000 行 × 77 字元）後停住，之後只有 log。
+    caps.pull_stall_after_lines = Some(3000);
+    caps.log_per_wait = Some(("-b64", KLOG.to_string()));
+    let (r, sh, files) = run_pull(caps, Some(&data_n(256 * 1024)), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), TIMEOUT_JSON);
+    let last = sh.pending_drained_at_ns.expect("停住前的內容已全部抵達");
+    assert!(last > ns_of(IDLE_N) / 2, "前提：停住前已傳送一段時間（{last} ns）");
+    let idle = sh.now_ns - last;
+    assert!(
+        idle >= ns_of(IDLE_N) && idle <= ns_of(IDLE_N) + SLICE_NS,
+        "最後一行內容之後 N 秒（容許一個輪詢切片）逾時：idle={idle} ns"
+    );
+    assert!(files.get("blob.bin").is_none());
+}
+
+/// 內容行之間夾著 log：判定與「時間足夠」（600 s，舊的總時限也收得完）相同；不含 base64 字元的雜訊行照舊成功，
+/// 含字母的 log 行照舊汙染內容而失敗（不因本項改變成功或失敗）。
+#[test]
+fn bc46_p3_interleaved_logs_keep_verdict_of_unlimited_budget() {
+    let data = data_n(256 * 1024);
+    for (log, expect_ok) in [("--- ** ---\n", true), ("\n", true), (KLOG, false)] {
+        let run = |timeout: Duration| {
+            let mut caps = uart_caps();
+            caps.pull_interleave = Some((100, log.to_string()));
+            let (r, _, files) = run_pull(caps, Some(&data), |p| p.timeout = timeout);
+            (j(r.unwrap()), files.get("blob.bin").map(|d| md5_hex(&d)))
+        };
+        let idle = run(IDLE_N);
+        let unlimited = run(Duration::from_secs(600));
+        assert_eq!(idle, unlimited, "{log:?}：判定與時間足夠時相同");
+        if expect_ok {
+            assert_eq!(idle.0, ok_pull(&data), "{log:?}");
+            assert_eq!(idle.1, Some(md5_hex(&data)), "{log:?}：本地檔內容正確");
+        } else {
+            assert!(!idle.0.starts_with(r#"{"ok":true"#), "{log:?}：{}", idle.0);
+            assert_ne!(idle.0, TIMEOUT_JSON, "{log:?}");
+        }
+    }
+}
+
+/// 前後步驟的時限不變：encoder probe 與 md5 仍是一次 N 秒的總時限；期間的 log 或慢慢滴入的輸出都不延長。
+#[test]
+fn bc46_p4_probe_and_md5_keep_total_timeout() {
+    let data = data_n(4096);
+    // probe 停住、期間持續有 log。
+    let mut caps = ShellCaps::busybox_base64();
+    caps.drop_prompt_on = Some("-probe");
+    caps.log_per_wait = Some(("-probe", KLOG.to_string()));
+    let (r, sh, _) = run_pull(caps, Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), TIMEOUT_JSON);
+    assert_eq!((sh.wait_calls, sh.now_ns), (1, ns_of(IDLE_N)), "probe 單次等待 N 秒");
+    // md5 輸出每秒 1 字元（約 50 字元，超過 N）：N 秒到即放棄。
+    let mut caps = ShellCaps::busybox_base64();
+    caps.chars_per_s = Some(1);
+    caps.release_only_suffix = Some("-md5");
+    let (r, sh, files) = run_pull(caps, Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"CHECKSUM_VERIFY_FAILED"}"#);
+    assert_eq!(sh.now_ns, ns_of(IDLE_N), "probe、pull 立即完成；md5 單次等待 N 秒");
+    assert!(files.get("blob.bin").is_none());
+}
+
+/// 長傳輸之後的 md5 仍是一次 N 秒的總時限，從 md5 送出才開始算：接收階段的閒置計時不延續到 md5，md5 期間的
+/// log 也不延長。256 KiB＠115200 的接收超過 N（修正前在接收階段就回 TRANSFER_TIMEOUT，到不了 md5）。
+#[test]
+fn bc46_p4_md5_after_long_receive_keeps_total_timeout() {
+    let data = data_n(256 * 1024);
+    // 基準：同一傳輸、md5 立即完成時，md5 送出的虛擬時刻＝結束時刻。
+    let (r, base, _) = run_pull(uart_caps(), Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), ok_pull(&data));
+    assert!(base.now_ns > ns_of(IDLE_N), "前提：接收時間超過 N（虛擬 {} ns）", base.now_ns);
+    // md5 停住且期間持續有 log：N 秒到即放棄。
+    let mut caps = uart_caps();
+    caps.drop_prompt_on = Some("-md5");
+    caps.log_per_wait = Some(("-md5", KLOG.to_string()));
+    let (r, sh, files) = run_pull(caps, Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"CHECKSUM_VERIFY_FAILED"}"#);
+    assert_eq!(sh.cmd_ids(), ["ft-eeeeeeee-probe", "ft-eeeeeeee-b64", "ft-eeeeeeee-md5"]);
+    assert_eq!(sh.now_ns, base.now_ns + ns_of(IDLE_N), "md5 自送出起單次等待 N 秒");
+    assert!(files.get("blob.bin").is_none());
+}
+
+/// 傳輸超過舊的總時限之後才被取消（release／recover／關機在 port 端都表現為等待被取消）：引擎在被取消的那次等待
+/// 立即返回，不再等待、不再送任何命令。
+#[test]
+fn bc46_p5_cancel_after_old_total_limit_aborts_at_that_wait() {
+    // 1 MiB＠115200 約需 122 s 才傳完；第 1 次等待是 probe，之後每次 250 ms。第 141 次＝送出 pull 後 34.75 s：
+    // 已超過 N（舊的總時限在此之前就回 TRANSFER_TIMEOUT），且遠早於傳完。
+    let data = data_n(1024 * 1024);
+    for reason in [RejectReason::Cancelled, RejectReason::Draining] {
+        let mut caps = uart_caps();
+        caps.reject_wait_on_n = Some((141, rej(reason, 0)));
+        let (r, sh, files) = run_pull(caps, Some(&data), |p| p.timeout = IDLE_N);
+        let Err(TransferAbort::TxRejected { rej: got, chunks, transfer_cmd_id }) = r else {
+            panic!("{reason:?}：{r:?}")
+        };
+        assert_eq!(got, rej(reason, 0));
+        assert_eq!((chunks, transfer_cmd_id.as_str()), (None, "ft-eeeeeeee"));
+        assert_eq!(sh.wait_calls, 141, "被取消的那次等待之後不再等待");
+        assert_eq!(sh.now_ns, 139 * SLICE_NS, "虛擬時間停在取消當下");
+        assert_eq!(sh.send_attempts(), 2, "不再送 md5 或任何命令");
+        assert!(files.get("blob.bin").is_none());
+    }
+}
+
+// ── issue 441 第 2 輪（審查 V053-39a5ea6-1）：接收階段另有總上限 max(N, 600 s) ──
+//
+// 閒置計時只在沒有有效進展時倒數。來源不會結束（例如 `/dev/zero`），或傳到一半停住、之後週期性出現形如 base64 的行
+// 時，每次都算進展：沒有總上限就永遠不結束，本地緩衝無上限成長，前景槽一直被占住（修正前在 N 秒就結束）。總上限
+// 以同一套輪詢片段自送出 pull 起累計，到達即回 TRANSFER_TIMEOUT；取 max(N, daemon 回覆上限 600 s)，不比修正前的
+// 總時限 N 早結束。
+//
+// 測試以 `reject_wait_on_n` 當保險絲：上限失效時，引擎在保險絲那次等待被取消而回 Err，測試以紅燈失敗，不會卡住。
+
+/// daemon 端 file.* 的回覆上限（`sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S`）。
+const REPLY_CAP: Duration = Duration::from_secs(600);
+
+/// 涵蓋 `d` 所需的輪詢片段數。
+fn slices_in(d: Duration) -> usize {
+    (ns_of(d) / SLICE_NS) as usize
+}
+
+/// 形如 base64 的不結束來源（`base64 < /dev/zero`）：每次輪詢（250 ms）37 行 76 字元＝2849 字元，接近 115200 的速率。
+fn endless_zero_b64() -> String {
+    format!("{}\n", "A".repeat(76)).repeat(37)
+}
+
+/// 跑一次永遠不回 prompt 的 pull，保險絲設在第 `fuse` 次等待；回（結果 JSON, shell, 本地檔）。
+fn run_pull_with_fuse(mut caps: ShellCaps, timeout: Duration, fuse: usize) -> (String, FakeShell, MemFiles) {
+    caps.reject_wait_on_n = Some((fuse, rej(RejectReason::Cancelled, 0)));
+    let (r, sh, files) = run_pull(caps, Some(&data_n(256 * 1024)), |p| p.timeout = timeout);
+    match r {
+        Ok(d) => (j(d), sh, files),
+        Err(e) => panic!(
+            "接收階段沒有在總上限結束：第 {} 次等待（虛擬 {} ns）撞到保險絲：{e:?}",
+            sh.wait_calls, sh.now_ns
+        ),
+    }
+}
+
+#[test]
+fn bc46_cap_endless_base64_source_times_out_at_reply_cap() {
+    let mut caps = uart_caps();
+    // pull 只輸出 BEGIN，之後每次輪詢都湧入形如內容的行，永遠沒有 END 與 prompt。
+    caps.pull_stall_after_lines = Some(0);
+    caps.log_per_wait = Some(("-b64", endless_zero_b64()));
+    let cap_slices = slices_in(REPLY_CAP);
+    let (r, sh, files) = run_pull_with_fuse(caps, IDLE_N, 1 + cap_slices + 200);
+    assert_eq!(r, TIMEOUT_JSON);
+    assert_eq!(sh.now_ns, ns_of(REPLY_CAP), "自送出 pull 起 600 s 回 TRANSFER_TIMEOUT");
+    assert_eq!(sh.wait_calls, 1 + cap_slices, "probe 一次，之後每 250 ms 一次直到上限");
+    assert_eq!(sh.cmd_ids(), ["ft-eeeeeeee-probe", "ft-eeeeeeee-b64"], "不送 md5");
+    assert!(files.get("blob.bin").is_none());
+}
+
+#[test]
+fn bc46_cap_stall_then_periodic_base64_like_line_times_out_at_reply_cap() {
+    // 約 20 s 的內容（3000 行 × 77 字元）後停住；之後每 20 s（短於 N＝30 s）出現一行形如 base64 的其他輸出。
+    for line in ["deadbeef\n", "QUJDREVG\n"] {
+        let mut caps = uart_caps();
+        caps.pull_stall_after_lines = Some(3000);
+        caps.log_per_wait = Some(("-b64", line.to_string()));
+        caps.log_period_waits = Some(slices_in(Duration::from_secs(20)));
+        let cap_slices = slices_in(REPLY_CAP);
+        let (r, sh, files) = run_pull_with_fuse(caps, IDLE_N, 1 + cap_slices + 200);
+        assert_eq!(r, TIMEOUT_JSON, "{line:?}");
+        let last = sh.pending_drained_at_ns.expect("停住前的內容已全部抵達");
+        assert!(last > ns_of(IDLE_N) / 2, "{line:?}：前提：停住前已傳送一段時間（{last} ns）");
+        assert_eq!(sh.now_ns, ns_of(REPLY_CAP), "{line:?}：自送出 pull 起 600 s 回 TRANSFER_TIMEOUT");
+        assert!(files.get("blob.bin").is_none(), "{line:?}");
+    }
+}
+
+#[test]
+fn bc46_cap_not_shorter_than_n() {
+    // N 大於 daemon 回覆上限時，總上限取 N：不比修正前的總時限早結束。
+    let n = Duration::from_secs(900);
+    let mut caps = uart_caps();
+    caps.pull_stall_after_lines = Some(0);
+    caps.log_per_wait = Some(("-b64", endless_zero_b64()));
+    let cap_slices = slices_in(n);
+    let (r, sh, files) = run_pull_with_fuse(caps, n, 1 + cap_slices + 200);
+    assert_eq!(r, TIMEOUT_JSON);
+    assert_eq!(sh.now_ns, ns_of(n), "N＝900 s：自送出 pull 起 900 s 回 TRANSFER_TIMEOUT");
+    assert_eq!(sh.wait_calls, 1 + cap_slices);
+    assert!(files.get("blob.bin").is_none());
+}
+
+/// 合法的長傳輸跨過 600 s 的兩個結果（6 MiB＠115200 約需 12 分鐘）：N 夠大就收完並寫檔；N 較小時到總上限即逾時、不寫檔。
+#[test]
+fn bc46_cap_legit_pull_beyond_600s_depends_on_n() {
+    let data = data_n(6 * 1024 * 1024);
+    let n = Duration::from_secs(900);
+    let (r, sh, files) = run_pull(uart_caps(), Some(&data), |p| p.timeout = n);
+    assert_eq!(j(r.unwrap()), ok_pull(&data));
+    assert!(files.get("blob.bin").unwrap() == data, "內容逐位元組相同");
+    assert!(
+        sh.now_ns > ns_of(REPLY_CAP) && sh.now_ns < ns_of(n),
+        "前提：傳輸時間介於 600 s 與 N 之間（虛擬 {} ns）",
+        sh.now_ns
+    );
+    let (r, sh, files) = run_pull(uart_caps(), Some(&data), |p| p.timeout = IDLE_N);
+    assert_eq!(j(r.unwrap()), TIMEOUT_JSON);
+    assert_eq!(sh.now_ns, ns_of(REPLY_CAP), "N＝30 s：總上限為 600 s");
+    assert!(files.get("blob.bin").is_none());
+}

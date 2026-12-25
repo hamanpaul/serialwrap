@@ -203,3 +203,78 @@ def test_failure_spec_maps_empty_category_to_inconclusive():
         "缺",
         "base64_missing",
     )
+
+
+def test_e6a6562_3_reconcile_appends_core_failed_case_missing_from_plugin_results():
+    """V053-e6a6562-3：core 判失敗但 plugin.run_results 沒有該案列時，reconcile 必須補回 FAIL 列。"""
+    run_result = SimpleNamespace(
+        cases=[
+            SimpleNamespace(
+                case_id="c-pass",
+                retry=SimpleNamespace(verdict=True, abort_run=False, diagnostic_status="Pass", comment="", failure_snapshot=None),
+            ),
+            SimpleNamespace(
+                case_id="c-missing-fail",
+                retry=SimpleNamespace(
+                    verdict=False,
+                    abort_run=False,
+                    diagnostic_status="Inconclusive",
+                    comment="execute_step 未產出 realhw 結果",
+                    failure_snapshot={"reason_code": "adapter_no_result"},
+                ),
+            ),
+        ]
+    )
+    reconciled = harness.reconcile_results_with_run(
+        [("c-pass", harness.CaseResult("PASS"))],
+        run_result,
+    )
+    by_id = dict(reconciled)
+    assert list(by_id) == ["c-pass", "c-missing-fail"]
+    assert by_id["c-pass"].verdict == "PASS"
+    assert by_id["c-missing-fail"].verdict == "FAIL"
+    assert by_id["c-missing-fail"].reason_code == "adapter_no_result"
+    assert by_id["c-missing-fail"].category == ""
+
+
+def test_e6a6562_4_reliability_discover_cases_tolerates_regression_stage3_testbed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-e6a6562-4：只設 SW_STAGE3_TESTBED=<regression 格式> 時，discover_cases 不噴 traceback；_load_cfg 仍拒收。"""
+    import types
+
+    reg_tb = tmp_path / "reg-testbed.yaml"
+    reg_tb.write_text(
+        yaml.safe_dump(
+            {
+                "serialwrap_exe": "/opt/sw/bin/serialwrap",
+                "allow_destructive": False,
+                "boards": [{"com": "COM0", "alias": "dut", "serial": "S0", "platform": "prpl"}],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("SW_RELIABILITY_TESTBED", raising=False)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(reg_tb))
+
+    # 以極簡假 testpilot.api 載入 plugin.py（本單測不要求安裝 testpilot-core）。
+    fake_api = types.ModuleType("testpilot.api")
+    fake_api.PluginBase = object
+    fake_api.PreparedRun = SimpleNamespace
+    fake_api.fail = lambda *a, **k: False
+    fake_tp = types.ModuleType("testpilot")
+    fake_tp.api = fake_api
+    monkeypatch.setitem(sys.modules, "testpilot", fake_tp)
+    monkeypatch.setitem(sys.modules, "testpilot.api", fake_api)
+    sys.modules.pop("serialwrap_reliability.plugin", None)
+
+    from serialwrap_reliability.plugin import Plugin  # noqa: PLC0415
+
+    plugin = Plugin()
+    cases = plugin.discover_cases()
+    assert len(cases) == 37
+    # prepare_run 使用的 _load_cfg 仍必須拒絕 regression 格式 testbed（維持 5b177e9-2）。
+    with pytest.raises(ValueError, match="serialwrap_reliability"):
+        plugin._load_cfg()
+

@@ -239,12 +239,12 @@ pub fn dispatch_event(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
     );
     let _ = mirror_err(&mut ctx.io, &resp, Some(&context));
     if trace_enabled(&level) && !resp.get_truthy("ok") {
-        crate::commands::rpc_cmds::emit_connect_failure(
+        crate::commands::rpc_cmds::emit_rpc_failure_hint(
             ctx,
             &resolved.endpoint,
             resolved.source,
-            &resp,
             &outcome.meta,
+            outcome.fail_stage,
         );
     }
     if resp.get_truthy("ok") {

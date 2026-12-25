@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
 use sw_core::mailbox::DataEvent;
 use sw_core::uart_bridge::{spawn_reader_observed, ReaderCtx, RxObserver, RxShared};
 use sw_core::wal::{WalAppendReq, WalConfig, WalWriter};
@@ -50,7 +49,7 @@ impl RxObserver for Panicker {
 struct Setup {
     dev: sw_pal::fakes::serial::FakeDevice,
     wal: Arc<WalWriter>,
-    data_rx: crossbeam_channel::Receiver<DataEvent>,
+    data_rx: sw_core::mailbox::DataReceiver,
     stop: Arc<AtomicBool>,
     waker: Arc<dyn sw_pal::traits::IoWaker>,
     worker: std::thread::JoinHandle<sw_core::uart_bridge::ReaderExit>,
@@ -76,8 +75,8 @@ fn setup(observers: Vec<Arc<dyn RxObserver>>) -> Setup {
         )
         .unwrap();
     let (reader, _writer, waker, close) = handle.split();
-    let (data_tx, data_rx) = bounded(64);
-    let (control_tx, _control_rx) = bounded(64);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(64);
+    let (control_tx, _control_rx) = sw_core::mailbox::control_channel(64);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader_observed(
         reader,
@@ -106,7 +105,7 @@ fn setup(observers: Vec<Arc<dyn RxObserver>>) -> Setup {
     }
 }
 
-fn chunk_seq(rx: &crossbeam_channel::Receiver<DataEvent>) -> (Vec<u8>, u64) {
+fn chunk_seq(rx: &sw_core::mailbox::DataReceiver) -> (Vec<u8>, u64) {
     match rx.recv_timeout(Duration::from_secs(5)).expect("data lane") {
         DataEvent::UartRxChunk { bytes, wal_seq, .. } => (bytes, wal_seq),
         other => panic!("{other:?}"),

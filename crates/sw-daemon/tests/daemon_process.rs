@@ -22,6 +22,15 @@ use sw_proto::pyjson::{self, PyValue};
 
 const ALLOWLIST: &str = "SERIALWRAP_TEST_DEVICE_ALLOWLIST";
 
+/// 計畫 C1：console 持有者的事件開關只靠入口這一行接上。改回 `native_client()` 時其他測試仍全綠（它們用替身或
+/// `sw_pal::native()`），所以在原始碼層守住。
+#[test]
+fn serialwrapd_entry_uses_native_daemon_platform() {
+    let main = include_str!("../src/main.rs");
+    assert!(main.contains("sw_pal::native_daemon()"), "serialwrapd 入口必須用 native_daemon()");
+    assert!(!main.contains("sw_pal::native_client()"), "serialwrapd 入口不得用 native_client()");
+}
+
 #[test]
 fn windows_caps_support_env_allowlist_is_com250() {
     assert_eq!(

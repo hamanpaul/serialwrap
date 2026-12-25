@@ -189,7 +189,7 @@ fn op_runner_api(ctx: OpCtx) {
     let _: TxWriterHandle = tx;
     let _: Arc<WalWriter> = wal;
     let _: Arc<dyn Clock> = clock;
-    let _: Sender<ControlEvent> = control;
+    let _: sw_core::mailbox::ControlSender = control;
     let _: Arc<dyn Fn(&mut [u8]) + Send + Sync> = rng;
     let _: Arc<CommandRegistry> = registry;
     let _: fn(OpCtx) -> OpRunner = OpRunner::spawn;

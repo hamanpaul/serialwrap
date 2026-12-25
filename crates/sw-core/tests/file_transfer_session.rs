@@ -719,3 +719,88 @@ fn shutdown_settle_midline_never_leaves_half_line() {
         assert_eq!(int_of(&response, "chunks_sent"), Some(1));
     }
 }
+
+// ── issue 441（BC-46 P5）：pull 停在接收階段時，release／recover／關機照舊立即中止 ──
+
+/// pull 只輸出 BEGIN 與前 3 行內容，之後沒有 END、沒有 prompt（停在接收階段）。
+fn stalled_pull_caps() -> ShellCaps {
+    let mut caps = ShellCaps::busybox_base64();
+    caps.pull_stall_after_lines = Some(3);
+    caps
+}
+
+/// 送出 pull 並等它停在接收階段。時鐘只由測試推進（本節的測試都不推進），傳輸不可能以逾時結束；
+/// 之後的回覆只能來自中止機制的即時喚醒。
+fn pull_held_in_receive(x: &XferRig) -> crossbeam_channel::Receiver<Result<PyDict, sw_proto::pycompat::PyErr>> {
+    let data: Vec<u8> = (0..4096u32).map(|i| (i * 13 % 251) as u8).collect();
+    x.peer.put_file("/tmp/big.bin", &data);
+    let rx = x.transfer_async(pull_req("/tmp/big.bin", Some(&x.tmp.join("big.out"))));
+    wait_real("pull 命令已在 DUT 執行", || x.peer.lines_containing("'===SW_XFER_'BEGIN'===") == 1);
+    wait_real("BEGIN 與部分內容已進 RX", || x.rig.rx.text_from(0).contains(t::SENTINEL_BEGIN));
+    x.wait_foreground_busy(true);
+    rx
+}
+
+/// 中止後的共同斷言：回覆、時鐘未推進、之後零 TX（不送 md5）、不寫本地檔。
+fn assert_pull_aborted(
+    x: &XferRig,
+    rx: &crossbeam_channel::Receiver<Result<PyDict, sw_proto::pycompat::PyErr>>,
+    t0: u64,
+    written: usize,
+    what: &str,
+) -> PyDict {
+    let r = rx.recv_timeout(XFER_WAIT).expect("傳輸回覆").expect("回覆字典");
+    assert_eq!(x.rig.clock.mono_ns(), t0, "{what}：時鐘未推進，回覆來自中止的即時喚醒而不是逾時");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(x.peer.tx_len(), written, "{what}：中止後 DUT 零新增 bytes（不送 md5）");
+    assert_eq!(x.peer.lines_containing("md5sum"), 0, "{what}：不送 md5");
+    assert!(!std::path::Path::new(&x.tmp.join("big.out")).exists(), "{what}：不寫本地檔");
+    r
+}
+
+#[test]
+fn bc46_p5_release_during_pull_receive_aborts_immediately() {
+    let x = XferRig::ready_with_controlled_clock(SHELL_PROFILE, stalled_pull_caps());
+    let rx = pull_held_in_receive(&x);
+    let (t0, written) = (x.rig.clock.mono_ns(), x.peer.tx_len());
+    let rel = release(&x);
+    assert_eq!(rel.get("ok"), Some(&PyValue::Bool(true)), "{rel:?}");
+    let r = assert_pull_aborted(&x, &rx, t0, written, "release");
+    assert_eq!(r, pydict! { "ok" => false, "error_code" => "COMMAND_ABORTED_IN_FLIGHT" });
+}
+
+#[test]
+fn bc46_p5_recover_during_pull_receive_aborts_immediately() {
+    // READY 的 recover 不走傳輸的取消機制：救援鍵（預設 CTRL_C）與傳輸並行送出（Python `recover_session` 的 READY
+    // 分支，`_recover_after_failure`）；DUT 的 shell 被中斷後回到 prompt，pull 以「命中 prompt」結束，缺 END 標記而回
+    // PULL_PARSE_FAILED。本項不改這條路徑；替身在 CTRL_C 送達後扮演 shell 回 prompt，驗證 pull 在 prompt 回來的
+    // 當下結束，不等閒置時限（時鐘全程未推進）。
+    let x = XferRig::ready_with_controlled_clock(SHELL_PROFILE, stalled_pull_caps());
+    let rx = pull_held_in_receive(&x);
+    let (t0, before) = (x.rig.clock.mono_ns(), x.peer.tx_len());
+    let rec = x.rig.request_async(SessionRequest::Recover { timeout_s: 2.0, force: false });
+    wait_real("救援鍵 CTRL_C 已送到 DUT", || x.peer.dut_bytes()[before..].contains(&0x03));
+    let written = x.peer.tx_len();
+    x.peer.emit(format!("^C\r\n{PEER_PROMPT}").as_bytes());
+    let r = assert_pull_aborted(&x, &rx, t0, written, "recover");
+    assert_eq!(r, pydict! { "ok" => false, "error_code" => "PULL_PARSE_FAILED" });
+    let rec = rec.recv_timeout(XFER_WAIT).expect("recover 回覆").expect("recover 回覆字典");
+    assert_eq!(rec.get("ok"), Some(&PyValue::Bool(true)), "{rec:?}");
+    assert_eq!(
+        rec.get("error_code"),
+        Some(&PyValue::from("PROMPT_TIMEOUT_RECOVERED")),
+        "{rec:?}"
+    );
+}
+
+#[test]
+fn bc46_p5_shutdown_during_pull_receive_aborts_immediately() {
+    let x = XferRig::ready_with_controlled_clock(SHELL_PROFILE, stalled_pull_caps());
+    let rx = pull_held_in_receive(&x);
+    let (t0, written) = (x.rig.clock.mono_ns(), x.peer.tx_len());
+    let (reply, stopped) = crossbeam_channel::bounded(1);
+    x.rig.send_control(sw_core::mailbox::ControlEvent::Shutdown { reply });
+    let r = assert_pull_aborted(&x, &rx, t0, written, "shutdown");
+    assert_eq!(r, pydict! { "ok" => false, "error_code" => "COMMAND_ABORTED_IN_FLIGHT" });
+    let _ = stopped.recv_timeout(XFER_WAIT);
+}
