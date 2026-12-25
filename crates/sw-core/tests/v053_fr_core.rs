@@ -1000,3 +1000,214 @@ fn c2_bind_stall_from_ready_flushes_queue_keeps_running_command() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// C3：op 結果只影響產生它的那條連線（FR-core-3）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum PanicOp {
+    SelfTest,
+    Command,
+    InteractiveSend,
+}
+
+const PANIC_OPS: [PanicOp; 3] = [
+    PanicOp::SelfTest,
+    PanicOp::Command,
+    PanicOp::InteractiveSend,
+];
+
+/// 逐一跑三種 op，收集各格失敗後一次報告（不在第一格就停）。
+fn for_each_panic_op(name: &str, cell: impl Fn(PanicOp)) {
+    let mut failed = Vec::new();
+    for kind in PANIC_OPS {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cell(kind)));
+        if let Err(payload) = result {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            failed.push(format!("  {kind:?}：{message}"));
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{name}：{}／{} 格失敗\n{}",
+        failed.len(),
+        PANIC_OPS.len(),
+        failed.join("\n")
+    );
+}
+
+/// READY 上起一個 `kind` 的 op；回傳 (op_id, 該 op 的連線 epoch, RPC 回覆通道)。前景命令沒有延後回覆的 RPC。
+fn start_panic_op(
+    h: &mut CoreHarness,
+    kind: PanicOp,
+) -> (sw_core::tx_writer::OpId, u64, Option<ReplyRx>) {
+    let epoch = h.epoch();
+    let grant_of = |fx: &[Effect]| {
+        fx.iter()
+            .find_map(|e| match e {
+                Effect::StartOp { grant, .. } => Some(grant.op_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{kind:?} 應起 op"))
+    };
+    match kind {
+        PanicOp::SelfTest => {
+            let (rx, fx) = request(
+                h,
+                SessionRequest::SelfTest {
+                    timeout_s: 2.0,
+                    strict_human_lock: false,
+                },
+            );
+            (grant_of(&fx), epoch, Some(rx))
+        }
+        PanicOp::Command => (h.start_foreground_command("sleep 9").op_id, epoch, None),
+        PanicOp::InteractiveSend => {
+            let opened = h
+                .rpc(open_req("agent", 60.0, "", false))
+                .expect("interactive_open");
+            let id = opened
+                .get("interactive_id")
+                .and_then(PyValue::as_str)
+                .expect("interactive_id")
+                .to_string();
+            let (rx, fx) = request(h, send_req(&id, "ab", "plain"));
+            (grant_of(&fx), epoch, Some(rx))
+        }
+    }
+}
+
+/// 舊連線的 op 回報 panic。
+fn stale_panic(h: &mut CoreHarness, op_id: sw_core::tx_writer::OpId, epoch: u64) -> Vec<Effect> {
+    h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch,
+        outcome: sw_core::op_runner::OpOutcome::Panicked {
+            message: "boom".into(),
+        },
+        after_rx_seq: None,
+    })
+}
+
+fn panic_warnings(fx: &[Effect]) -> Vec<String> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Warn(m) if m.contains("op 執行緒 panic") => Some(m.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 拔除＋排空回條：連線結束、DETACHED＋DEVICE_REMOVED。
+fn remove_and_settle(h: &mut CoreHarness, ctx: &str) {
+    h.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: sw_core::mailbox::DetachReason::Removed,
+    });
+    let (epoch, stop_id) = h.pending_stop();
+    h.receipt(epoch, stop_id).feed();
+    assert_eq!(h.core.state(), SessionState::Detached, "{ctx}：前置");
+}
+
+/// FR-core-3：op 在停止完成後才回報 panic：只回覆 RPC 與記警告，session 維持 DETACHED（不變成沒有 bridge 的
+/// ATTACHED），插回照常開埠。
+#[test]
+fn c3_stale_op_panic_after_stop_keeps_detached() {
+    for_each_panic_op("c3_stale_op_panic_after_stop_keeps_detached", |kind| {
+        let ctx = format!("{kind:?} 停止完成後 panic");
+        let mut h = CoreHarness::new(PRPL_PROFILE);
+        h.to_ready();
+        let (op_id, epoch, rx) = start_panic_op(&mut h, kind);
+        remove_and_settle(&mut h, &ctx);
+        let fx = stale_panic(&mut h, op_id, epoch);
+        let probe = h.core.convergence_probe();
+        assert_eq!(h.core.state(), SessionState::Detached, "{ctx}：狀態不變");
+        assert!(!probe.bridge, "{ctx}");
+        assert_eq!(
+            h.public()["last_error"],
+            PyValue::from("DEVICE_REMOVED"),
+            "{ctx}"
+        );
+        if let Some(rx) = rx {
+            assert_eq!(drain(&rx).len(), 1, "{ctx}：RPC 恰好回覆一次");
+        }
+        let warns = panic_warnings(&fx);
+        assert!(
+            warns.iter().all(|w| !w.contains("session 轉 ATTACHED")),
+            "{ctx}：警告不得寫轉 ATTACHED：{warns:?}"
+        );
+        h.attach_device();
+        h.bridge_ok();
+        assert_eq!(
+            h.core.state(),
+            SessionState::Attaching,
+            "{ctx}：插回照常開埠、進入登入"
+        );
+    });
+}
+
+/// op 在新連線已 READY 之後才回報 panic：不把健康的 READY 打成 ATTACHED、不沖刷佇列、不動前景命令。
+#[test]
+fn c3_stale_op_panic_after_new_connection_ready_keeps_ready_and_queue() {
+    for_each_panic_op(
+        "c3_stale_op_panic_after_new_connection_ready_keeps_ready_and_queue",
+        |kind| {
+            let ctx = format!("{kind:?} 新連線 READY 後 panic");
+            let mut h = CoreHarness::new(PRPL_PROFILE);
+            h.to_ready();
+            let (op_id, epoch, rx) = start_panic_op(&mut h, kind);
+            remove_and_settle(&mut h, &ctx);
+            h.to_ready();
+            assert_ne!(h.epoch(), epoch, "{ctx}：前置（新連線）");
+            let fg = h.start_foreground_command("sleep 9");
+            let queued = submit_queued(&mut h, "echo queued");
+            let fx = stale_panic(&mut h, op_id, epoch);
+            assert_eq!(h.core.state(), SessionState::Ready, "{ctx}：狀態不變");
+            assert_eq!(
+                record_field(&h, &fg.cmd_id, "status").as_deref(),
+                Some("running"),
+                "{ctx}：新連線的前景命令不受影響"
+            );
+            assert_eq!(
+                record_field(&h, &queued, "status").as_deref(),
+                Some("accepted"),
+                "{ctx}：佇列不沖刷"
+            );
+            assert_eq!(queue_len(&mut h), 1, "{ctx}");
+            assert!(started_cmds(&fx).is_empty(), "{ctx}：不得出列新命令");
+            if let Some(rx) = rx {
+                assert_eq!(drain(&rx).len(), 1, "{ctx}：RPC 恰好回覆一次");
+            }
+            let warns = panic_warnings(&fx);
+            assert!(
+                warns.iter().all(|w| !w.contains("session 轉 ATTACHED")),
+                "{ctx}：警告不得寫轉 ATTACHED：{warns:?}"
+            );
+        },
+    );
+}
+
+/// 對照（issue 419）：同一連線內 op 真的 panic 時照舊轉 ATTACHED，並記「session 轉 ATTACHED」。
+#[test]
+fn c3_same_connection_op_panic_still_attaches() {
+    for_each_panic_op("c3_same_connection_op_panic_still_attaches", |kind| {
+        let ctx = format!("{kind:?} 同連線 panic");
+        let mut h = CoreHarness::new(PRPL_PROFILE);
+        h.to_ready();
+        let (op_id, epoch, rx) = start_panic_op(&mut h, kind);
+        let fx = stale_panic(&mut h, op_id, epoch);
+        assert_eq!(h.core.state(), SessionState::Attached, "{ctx}");
+        assert!(h.core.convergence_probe().bridge, "{ctx}");
+        if let Some(rx) = rx {
+            assert_eq!(drain(&rx).len(), 1, "{ctx}：RPC 恰好回覆一次");
+        }
+        let warns = panic_warnings(&fx);
+        assert_eq!(warns.len(), 1, "{ctx}：{warns:?}");
+        assert!(warns[0].contains("session 轉 ATTACHED"), "{ctx}：{warns:?}");
+    });
+}
