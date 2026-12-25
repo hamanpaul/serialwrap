@@ -716,3 +716,139 @@ fn rollback_refuses_to_start_daemon_when_config_changed_after_restore() {
     assert!(t.process().spawns().is_empty(), "config 不一致時不得啟動 daemon");
     assert!(t.journal_json().is_some());
 }
+
+// ---- 首次安裝（install）切換後的設定讀取失敗 ------------------------------------------------------
+
+fn fresh_windows() -> TestEnv {
+    TestEnv::windows()
+        .with_install_root()
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", false, false)
+        .with_process()
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+}
+
+#[test]
+fn first_install_reverts_when_config_cannot_be_read_after_the_switch() {
+    // 第 4 次讀取：首次安裝在切換後載入設定以決定 socket_path；讀不到就整個回退。
+    let t = fresh_windows()
+        .with_config("supervision_mode: windows-task\n")
+        .with_config_rewritten_on_nth_read(4, b"supervision_mode: [bad\n");
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "update_start_and_verify", "config_update_failed")
+    );
+    assert!(s(&j, "message").contains("YamlError"), "{j:?}");
+    assert_eq!(j["install"]["op"], "install");
+    assert_eq!(j["install"]["reverted"], true, "{j:?}");
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "首次安裝回退後不得留下 current");
+    assert!(t.journal_json().is_none());
+}
+
+#[test]
+fn first_install_reports_reconcile_config_failure_with_its_message() {
+    // 第 7 次讀取：reconcile 讀設定失敗 → reason=reconcile_failed，訊息為 YAML 解析錯誤。
+    let t = fresh_windows()
+        .with_config("supervision_mode: windows-task\n")
+        .with_config_rewritten_on_nth_read(7, b"supervision_mode: [bad\n");
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "update_start_and_verify", "reconcile_failed")
+    );
+    assert!(s(&j, "message").contains("YamlError"), "{j:?}");
+    assert_eq!(j["install"]["op"], "install");
+}
+
+#[test]
+fn first_install_to_systemd_system_records_the_fixed_system_socket() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_bundle(CURRENT_VERSION)
+        .with_systemd(true)
+        .with_var("USER", "alice")
+        .with_supervisor_state("on-demand", false, false)
+        .with_process()
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--system", "--with-sudo"]);
+    assert_eq!(rc, 0, "{out}");
+    let config = String::from_utf8(t.config_bytes()).unwrap();
+    assert!(config.contains("supervision_mode: systemd-system"), "{config}");
+    assert!(config.contains("/run/serialwrap/serialwrapd.sock"), "systemd-system 的 socket 固定為系統 socket：{config}");
+    assert!(acts(&t).iter().any(|a| a == "install"), "{:?}", acts(&t));
+}
+
+// ---- journal 寫入中途失敗：把 journal 路徑換成目錄，讓後續的原子寫入失敗 ----------------------------
+
+fn break_journal(t: &TestEnv) -> impl Fn() + Send + Sync + 'static {
+    let journal = t.root().root.join("install-journal.json");
+    move || {
+        let _ = std::fs::remove_file(&journal);
+        std::fs::create_dir_all(&journal).unwrap();
+    }
+}
+
+#[test]
+fn update_journal_write_failure_while_stopping_releases_the_hold_and_reports_journal_error() {
+    let probe = upd();
+    let hook = break_journal(&probe);
+    let t = probe.with_hook_at("stop_supervisor:after_hold", hook);
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "update_journal", "journal_write_failed")
+    );
+    assert_eq!(acts(&t), ["hold_autostart", "release_autostart:true"], "拿到的 hold 必須撤銷，且沒有停止任何東西");
+    assert!(t.rpc().requests().iter().all(|r| r.1 != "daemon.handoff_stop" && r.1 != "daemon.stop"), "journal 寫不進去就不得要求 daemon 停止");
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+#[test]
+fn update_failure_with_unwritable_journal_marks_the_revert_as_pending() {
+    // 新版驗證失敗、回退時要記錄 revert_to_previous 卻寫不進 journal：不得宣稱已回退。
+    let probe = upd_full();
+    let hook = break_journal(&probe);
+    let t = probe
+        .with_rpc_after_relaunch_seq("health.status", &[health_unhealthy().as_str(), health("0.4.0").as_str()])
+        .with_hook_at("start_and_verify:daemon_ready", hook);
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!((s(&j, "reason"), s(&j, "phase")), ("wal_unhealthy", "update_start_and_verify"));
+    assert_eq!(j["update"]["reverted"], false, "{j:?}");
+    assert_eq!(j["update"]["revert_pending"], true, "{j:?}");
+    assert_eq!(current_version(&t), CURRENT_VERSION, "回退沒開始：current 仍是新版");
+}
+
+fn health_unhealthy() -> String {
+    format!(r#"{{"ok":true,"pid":5252,"version":"{CURRENT_VERSION}","wal":{{"healthy":false}}}}"#)
+}
+
+#[test]
+fn on_demand_update_times_out_when_autostart_lock_is_held_while_stopping() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("on-demand", true, true)
+        .with_idle_daemon_default(4242)
+        .with_autostart_lock_holder(None);
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("TIMEOUT", "update_autostart_hold", "autostart_lock_timeout")
+    );
+    assert_eq!(s(&j, "message"), "無法取得 autostart.lock；請稍後重試");
+    assert!(t.rpc().requests().iter().all(|r| r.1 != "daemon.handoff_stop" && r.1 != "daemon.stop"), "拿不到鎖就不得停 daemon");
+    assert!(t.clock().elapsed() >= std::time::Duration::from_secs(15), "必須等滿鎖逾時");
+    assert_eq!(current_version(&t), "0.4.0");
+    assert!(t.journal_json().is_none());
+}
