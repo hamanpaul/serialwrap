@@ -219,35 +219,65 @@ fn q7_hub_scan_follows_minicom_open_close_not_later_than_scan_every_time() {
     eprintln!("hub 掃描：掃描次數 0.5.2={plain} 開關={gated}；{trace:?}");
 }
 
-/// Q2（rig 層）：閒置 10 分鐘（假時鐘，hub 每 3 s 一次）掃描 0 次；計數以替身取得。
+/// Q2（rig 層）：閒置 10 分鐘（假時鐘，hub 每 3 s 一次）；計數以替身取得。被監看的 vtty 沒有持有者時掃描 0 次。
+/// 有持有者（minicom 開著）時依編排者 12-26 裁決（BC-48）只有 60 s 保底：10 分鐘內最多 10 次、至少 1 次，不記
+/// WARNING（60 s 前後的邊界見 sw-pal `console_scan_gate` 的 Q5 案例）。
 #[test]
 fn q2_idle_ten_minutes_no_scan_through_hub_and_rpc_free_idle() {
-    let r = ServiceRig::with_gated_pty_console_backend();
-    let a = r.call("session.console_attach", r#"{"selector":"COM0"}"#);
-    fake(&r).set_held(held(&[&s(&a, "vtty")]));
-    // 先讓開關穩定（事件取出掃一次、延遲後再掃一次）。
-    for _ in 0..3 {
-        r.clock.advance(Duration::from_secs(3));
-        r.settle();
+    for minicom_open in [false, true] {
+        let r = ServiceRig::with_gated_pty_console_backend();
+        let vtty = if minicom_open {
+            let a = r.call("session.console_attach", r#"{"selector":"COM0"}"#);
+            let vtty = s(&a, "vtty");
+            fake(&r).set_held(held(&[&vtty]));
+            vtty
+        } else {
+            // 沒有 minicom 的 human console 會在 peer grace 後被 hub 回收（0.5.2 行為，回收時的 unwatch 本身會觸發
+            // 一次掃描），閒置的穩態是只剩 session 自己的 primary vtty 被監看、沒有人持有。
+            fake(&r).set_held(held(&[]));
+            s(&r.session("COM0").expect("session"), "vtty")
+        };
+        // 先讓開關穩定（事件取出掃一次、延遲後再掃一次）。
+        for _ in 0..3 {
+            r.clock.advance(Duration::from_secs(3));
+            r.settle();
+        }
+        let base = fake(&r).held_calls();
+        let mut elapsed = Duration::ZERO;
+        // 穩定前的最後一次掃描最早在第一個 hub tick（3 s），沒有持有者的保底為「超過」600 s 才掃；
+        // 所以從 rig 起算（前面穩定用的 9 s 也算進去）整段要短於 600 s。
+        let settle_ticks = Duration::from_secs(9);
+        let mut scan_at = Vec::new();
+        while settle_ticks + elapsed + Duration::from_secs(3) < Duration::from_secs(600) {
+            let before = fake(&r).held_calls();
+            r.clock.advance(Duration::from_secs(3));
+            elapsed += Duration::from_secs(3);
+            r.settle();
+            if fake(&r).held_calls() != before {
+                scan_at.push(elapsed);
+            }
+        }
+        let scans = fake(&r).held_calls() - base;
+        let stats = fake(&r).scan_gate_stats().unwrap();
+        if minicom_open {
+            assert!(
+                (1..=10).contains(&scans),
+                "minicom 開著、閒置 {elapsed:?}：只有 60 s 保底（1～10 次），實際 {scans} 次（{scan_at:?}）：{stats:?}"
+            );
+        } else {
+            assert_eq!(scans, 0, "沒有持有者、閒置 {elapsed:?} 內掃了 {scans} 次（{scan_at:?}）：{stats:?}");
+        }
+        assert!(stats.cached > 0, "hub 仍照常拉取，只是回快取：{stats:?}");
+        assert!(fake(&r).scan_gate_warnings().is_empty(), "{:?}", fake(&r).scan_gate_warnings());
+        // 狀態仍正確：被監看的 vtty 仍在 console 清單。
+        let l = r.call("session.console_list", r#"{"selector":"COM0"}"#);
+        assert!(j(&l).contains(&vtty), "{}", j(&l));
     }
-    let base = fake(&r).held_calls();
-    let mut elapsed = Duration::ZERO;
-    // 最後一次掃描起 600 s 內（保底為「超過」600 s 才掃）。
-    while elapsed + Duration::from_secs(3) < Duration::from_secs(600) {
-        r.clock.advance(Duration::from_secs(3));
-        elapsed += Duration::from_secs(3);
-        r.settle();
-    }
-    let scans = fake(&r).held_calls() - base;
-    let stats = fake(&r).scan_gate_stats().unwrap();
-    assert_eq!(scans, 0, "閒置 {elapsed:?} 內掃了 {scans} 次：{stats:?}");
-    assert!(stats.cached > 0, "hub 仍照常拉取，只是回快取：{stats:?}");
-    // 狀態仍正確：minicom 仍開著。
-    let l = r.call("session.console_list", r#"{"selector":"COM0"}"#);
-    assert!(j(&l).contains(&s(&a, "vtty")), "{}", j(&l));
 }
 
-/// Q5（rig 層）：漏掉的事件由 600 s 保底補上，並記 WARNING。
+/// Q5（rig 層）：漏掉的事件由保底補上，並記一次 WARNING。有持有者時保底 60 s（編排者 12-26 裁決，BC-48）：
+/// 漏掉關閉事件後，超過 60 s 的第一個 hub tick（最後一次掃描最晚在穩定期 t=9 s，所以 22 個 tick＝66 s 內）一定看到
+/// 關閉；之後沒有人持有的 console 照 0.5.2 的 peer grace 被回收。
 #[test]
 fn q5_missed_event_caught_by_backstop_with_warning() {
     let r = ServiceRig::with_gated_pty_console_backend();
@@ -259,14 +289,26 @@ fn q5_missed_event_caught_by_backstop_with_warning() {
         r.settle();
     }
     fake(&r).set_held_silently(held(&[])); // minicom 關閉，但事件漏掉
-    for _ in 0..203 {
+    for _ in 0..22 {
         r.clock.advance(Duration::from_secs(3));
         r.settle();
     }
     let warnings = fake(&r).scan_gate_warnings();
     assert!(
         warnings.iter().any(|w| w.contains("保底") && w.contains(&vtty)),
-        "{warnings:?}"
+        "漏掉關閉事件 66 s 後仍未由保底補上：{warnings:?} {:?}",
+        fake(&r).scan_gate_stats()
     );
     assert_eq!(fake(&r).scan_gate_stats().unwrap().backstop_mismatches, 1);
+    let mut pruned = false;
+    for _ in 0..5 {
+        r.clock.advance(Duration::from_secs(3));
+        r.settle();
+        if !j(&r.call("session.console_list", r#"{"selector":"COM0"}"#)).contains(&vtty) {
+            pruned = true;
+            break;
+        }
+    }
+    assert!(pruned, "保底看到關閉後，沒有人持有的 console 應照 peer grace 回收");
+    assert_eq!(fake(&r).scan_gate_stats().unwrap().backstop_mismatches, 1, "同一次漏失只記一次");
 }

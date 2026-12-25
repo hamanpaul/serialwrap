@@ -574,6 +574,86 @@ fn q5_backstop_rescans_and_warns_on_missed_event() {
     assert_eq!(h.gate.stats().backstop_mismatches, 1);
 }
 
+/// 編排者 12-26 裁決（BC-48）：被監看的 vtty 目前有持有者時，保底間隔 60 s（沒有持有者時維持 [`BACKSTOP_NS`]）。
+const HELD_BACKSTOP: u64 = 60 * S;
+
+/// 監看 `path` 並讓它在快取中「有人持有」：開啟事件取出掃一次、延遲後再掃一次，最後一次掃描就在此刻。
+fn watch_held_settled(h: &Harness, path: &str) -> WatchGuard {
+    let guard = h.watch_settled(path);
+    h.open(path);
+    h.query();
+    h.advance(SETTLE_DELAY_NS);
+    assert!(h.query().contains(path));
+    guard
+}
+
+/// Q5（編排者 12-26 裁決，BC-48）：被監看的 vtty 有持有者時保底 60 s。多執行緒程式在另一條執行緒卡在 `read()` 時
+/// 關閉，fd 先從 `/proc` 消失、IN_CLOSE 要等 `read` 返回才送出；沒有任何事件時，距上次掃描剛好 60 s 仍沿用快取，
+/// 超過 60 s 的下一次查詢重掃並更新，差異照 Low 2 的規則記一次 WARNING。
+#[test]
+fn q5_backstop_with_holder_rescans_after_60s() {
+    let h = Harness::new();
+    let _g = watch_held_settled(&h, VTTY);
+    let base = h.scans();
+    h.set_silently(VTTY, false); // 已關閉，但沒有事件
+    h.advance(HELD_BACKSTOP);
+    assert!(h.query().contains(VTTY), "距上次掃描剛好 60 s：還沒到保底，沿用快取");
+    assert_eq!(h.scans() - base, 0);
+    h.advance(MS);
+    assert!(!h.query().contains(VTTY), "超過 60 s：保底重掃看到已關閉；stats={:?}", h.gate.stats());
+    assert_eq!(h.scans() - base, 1);
+    let warns = h.warns();
+    assert_eq!(warns.len(), 1, "{warns:?}");
+    assert!(warns[0].contains(VTTY), "{warns:?}");
+    assert_eq!(h.gate.stats().backstop_mismatches, 1);
+}
+
+/// Q5（同上）：被監看的 vtty 沒有持有者時維持 600 s——60 s 剛過不掃，剛好 600 s 不掃，超過 600 s 才掃。未監看的路徑
+/// （別的終端機）有人持有不算「目前有持有者」。
+#[test]
+fn q5_backstop_without_holder_stays_600s() {
+    let h = Harness::new();
+    h.set_silently("/dev/pts/99", true); // 未監看的終端機一直有人開著
+    let _g = h.watch_settled(VTTY);
+    let base = h.scans();
+    h.advance(HELD_BACKSTOP + MS);
+    h.query();
+    assert_eq!(h.scans() - base, 0, "沒有持有者時 60 s 不掃");
+    h.advance(BACKSTOP_NS - HELD_BACKSTOP - MS);
+    h.query();
+    assert_eq!(h.scans() - base, 0, "剛好 600 s 不掃");
+    h.advance(MS);
+    h.query();
+    assert_eq!(h.scans() - base, 1, "超過 600 s 才掃");
+    assert!(h.warns().is_empty(), "{:?}", h.warns());
+}
+
+/// Q5（同上）：持有者一直開著、沒有變化時，60 s 保底照常掃但不記 WARNING；漏掉的關閉只記一次，之後沒有持有者即回到
+/// 600 s，不會每 60 s 重複洗版。
+#[test]
+fn q5_backstop_with_holder_does_not_repeat_warnings() {
+    let h = Harness::new();
+    let _g = watch_held_settled(&h, VTTY);
+    let base = h.scans();
+    for i in 1..=10 {
+        h.advance(HELD_BACKSTOP + MS);
+        assert!(h.query().contains(VTTY));
+        assert_eq!(h.scans() - base, i, "有持有者時每次超過 60 s 保底掃一次");
+    }
+    assert!(h.warns().is_empty(), "持有者沒有變化不記 WARNING：{:?}", h.warns());
+    h.set_silently(VTTY, false); // 漏掉的關閉
+    h.advance(HELD_BACKSTOP + MS);
+    assert!(!h.query().contains(VTTY));
+    let after = h.scans();
+    for _ in 0..201 {
+        h.advance(HUB_TICK);
+        h.query();
+    }
+    assert_eq!(h.scans() - after, 1, "沒有持有者後回到 600 s 保底");
+    assert_eq!(h.warns().len(), 1, "漏掉的關閉只記一次：{:?}", h.warns());
+    assert_eq!(h.gate.stats().backstop_mismatches, 1);
+}
+
 /// Q5：未監看的路徑（別的終端機、ttyUSB）在保底時不同不算漏事件，不記 WARNING。
 #[test]
 fn q5_backstop_ignores_unwatched_paths() {
