@@ -155,8 +155,12 @@ pub struct Spool {
     /// 命令輸出寫入失敗的 WARNING 只在連續失敗的第一筆記一次（成功一次後重新計）。
     output_warned: AtomicBool,
     /// 只供測試：下一次建立寫入執行緒失敗。
+    #[cfg(feature = "test-fakes")]
     fail_next_spawn: AtomicBool,
+    /// 只供測試：寫入執行緒建立次數與整理 heap 的次數。
+    #[cfg(feature = "test-fakes")]
     spawned: AtomicU64,
+    #[cfg(feature = "test-fakes")]
     heap_trims: AtomicU64,
 }
 
@@ -223,15 +227,19 @@ impl Spool {
             warn,
             opts,
             output_warned: AtomicBool::new(false),
+            #[cfg(feature = "test-fakes")]
             fail_next_spawn: AtomicBool::new(false),
+            #[cfg(feature = "test-fakes")]
             spawned: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
             heap_trims: AtomicU64::new(0),
         });
         spool.sweep("啟動");
         Some(spool)
     }
 
-    /// 目錄路徑。
+    /// 只供測試：目錄路徑。
+    #[cfg(feature = "test-fakes")]
     pub fn dir_path(&self) -> &Path {
         self.dir.path()
     }
@@ -330,6 +338,7 @@ impl Spool {
             self.cv.notify_all();
             return;
         }
+        #[cfg(feature = "test-fakes")]
         if self.fail_next_spawn.swap(false, Ordering::SeqCst) {
             // 建立失敗：工作留在佇列，下一次排工作時再試；內容仍在記憶體。
             return;
@@ -342,6 +351,7 @@ impl Spool {
             .spawn(move || me.writer_main());
         match spawned {
             Ok(_) => {
+                #[cfg(feature = "test-fakes")]
                 self.spawned.fetch_add(1, Ordering::SeqCst);
             }
             Err(e) => {
@@ -393,6 +403,7 @@ impl Spool {
                             _ => {
                                 drop(q);
                                 crate::spool_fs::release_free_heap();
+                                #[cfg(feature = "test-fakes")]
                                 self.heap_trims.fetch_add(1, Ordering::SeqCst);
                                 last_trim = Some(Instant::now());
                                 moved = 0;
@@ -410,6 +421,7 @@ impl Spool {
                         if moved > 0 {
                             drop(q);
                             crate::spool_fs::release_free_heap();
+                            #[cfg(feature = "test-fakes")]
                             self.heap_trims.fetch_add(1, Ordering::SeqCst);
                             moved = 0;
                             q = lock(&self.q);
@@ -617,9 +629,10 @@ impl Spool {
             .map_err(|e| SpoolReadError::from_pal(file, &e))
     }
 
-    // ---- 測試觀察 ----
+    // ---- 測試觀察（test-fakes）----
 
     /// 只供測試：等到佇列清空且寫入執行緒沒有在處理工作。
+    #[cfg(feature = "test-fakes")]
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut q = lock(&self.q);
@@ -640,28 +653,27 @@ impl Spool {
     }
 
     /// 只供測試：寫入執行緒是否存在。
+    #[cfg(feature = "test-fakes")]
     pub fn writer_running(&self) -> bool {
         lock(&self.q).running
     }
 
     /// 只供測試：寫入執行緒建立過的次數。
+    #[cfg(feature = "test-fakes")]
     pub fn writer_spawn_count(&self) -> u64 {
         self.spawned.load(Ordering::SeqCst)
     }
 
     /// 只供測試：下一次建立寫入執行緒時模擬失敗。
+    #[cfg(feature = "test-fakes")]
     pub fn fail_next_spawn_for_test(&self) {
         self.fail_next_spawn.store(true, Ordering::SeqCst);
     }
 
     /// 只供測試：整理 heap 的次數。
+    #[cfg(feature = "test-fakes")]
     pub fn heap_trims(&self) -> u64 {
         self.heap_trims.load(Ordering::SeqCst)
-    }
-
-    /// 只供測試：佇列中的工作數。
-    pub fn queued_jobs(&self) -> usize {
-        lock(&self.q).jobs.len()
     }
 }
 
@@ -679,12 +691,6 @@ fn instance_tag() -> String {
 pub struct SpoolFile {
     name: String,
     spool: Arc<Spool>,
-}
-
-impl SpoolFile {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
 }
 
 impl Drop for SpoolFile {
@@ -897,6 +903,7 @@ impl ChunkStore {
     }
 
     /// 只供測試：已寫出到檔案的段數、仍在記憶體的段數、是否已退回記憶體、記憶體內容的 bytes。
+    #[cfg(feature = "test-fakes")]
     pub fn residency(&self) -> ChunkResidency {
         let st = lock(&self.inner.st);
         let mut r = ChunkResidency {
@@ -921,7 +928,8 @@ impl ChunkStore {
     }
 }
 
-/// [`ChunkStore::residency`] 的結果。
+/// [`ChunkStore::residency`] 的結果（只供測試）。
+#[cfg(feature = "test-fakes")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChunkResidency {
     pub mem: usize,
@@ -989,6 +997,7 @@ impl OutputBlob {
     }
 
     /// 只供測試：落地檔名（尚未寫出為 `None`）。
+    #[cfg(feature = "test-fakes")]
     pub fn file_name(&self) -> Option<String> {
         match &*lock(&self.st) {
             BlobState::Mem(_) => None,

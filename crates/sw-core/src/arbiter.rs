@@ -858,7 +858,8 @@ impl CommandRegistry {
         Some((record.to_dict(cmd_id), blob))
     }
 
-    /// 只供測試：stdout 的落地狀態（`None`＝未落地；`Some(None)`＝已排寫入、尚未寫出；`Some(Some(檔名))`＝已寫出）。
+    /// 只供測試（test-fakes）：stdout 的落地狀態（`None`＝未落地；`Some(None)`＝已排寫入、尚未寫出；`Some(Some(檔名))`＝已寫出）。
+    #[cfg(feature = "test-fakes")]
     pub fn stdout_spool_state(&self, cmd_id: &str) -> Option<Option<String>> {
         let inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
         match &inner.records.get(cmd_id)?.stdout {
