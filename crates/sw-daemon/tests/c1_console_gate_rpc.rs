@@ -220,8 +220,8 @@ fn q7_hub_scan_follows_minicom_open_close_not_later_than_scan_every_time() {
 }
 
 /// Q2（rig 層）：閒置 10 分鐘（假時鐘，hub 每 3 s 一次）；計數以替身取得。被監看的 vtty 沒有持有者時掃描 0 次。
-/// 有持有者（minicom 開著）時依編排者 12-26 裁決（BC-48）只有 60 s 保底：10 分鐘內最多 10 次、至少 1 次，不記
-/// WARNING（60 s 前後的邊界見 sw-pal `console_scan_gate` 的 Q5 案例）。
+/// 有持有者（minicom 開著）時依編排者 12-26 裁決（BC-48）只有 60 s 保底：每次相隔超過 60 s、不超過 60 s 加一個
+/// hub tick（3 s），每個 tick 最多掃一次，不記 WARNING（60 s 前後的邊界見 sw-pal `console_scan_gate` 的 Q5 案例）。
 #[test]
 fn q2_idle_ten_minutes_no_scan_through_hub_and_rpc_free_idle() {
     for minicom_open in [false, true] {
@@ -260,9 +260,12 @@ fn q2_idle_ten_minutes_no_scan_through_hub_and_rpc_free_idle() {
         let scans = fake(&r).held_calls() - base;
         let stats = fake(&r).scan_gate_stats().unwrap();
         if minicom_open {
+            let (min_gap, max_gap) = (Duration::from_secs(60), Duration::from_secs(63));
+            let gaps_ok = scan_at.first().is_some_and(|first| *first <= max_gap)
+                && scan_at.windows(2).all(|w| w[1] - w[0] > min_gap && w[1] - w[0] <= max_gap);
             assert!(
-                (1..=10).contains(&scans),
-                "minicom 開著、閒置 {elapsed:?}：只有 60 s 保底（1～10 次），實際 {scans} 次（{scan_at:?}）：{stats:?}"
+                gaps_ok && scans == scan_at.len() as u64,
+                "minicom 開著、閒置 {elapsed:?}：只有 60 s 保底（每次相隔 60～63 s），實際 {scans} 次（{scan_at:?}）：{stats:?}"
             );
         } else {
             assert_eq!(scans, 0, "沒有持有者、閒置 {elapsed:?} 內掃了 {scans} 次（{scan_at:?}）：{stats:?}");
