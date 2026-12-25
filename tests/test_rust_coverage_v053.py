@@ -1293,6 +1293,22 @@ def test_k6_selfcheck_source_calls_abort_in_the_child_to_prove_counters_survive(
     assert "Command" in src
 
 
+def test_k6_slow_exhaustive_libs_get_extended_timeout_while_others_keep_default():
+    """opt-level=1 在 Linux 實證造成函式計數不符，故維持 opt-level=0，只調高 sw-proto／sw-core 兩個 lib 的逾時。"""
+    runner = _sub("runner")
+    for platform in ("linux", "windows"):
+        assert "opt-level" not in runner.rustflags(platform)
+    proto_lib = runner.TestBinary(crate="sw-proto", name="sw_proto", path=Path("/x/sw_proto"), kind="lib")
+    core_lib = runner.TestBinary(crate="sw-core", name="sw_core", path=Path("/x/sw_core"), kind="lib")
+    core_it = runner.TestBinary(crate="sw-core", name="wal_writer", path=Path("/x/wal_writer"), kind="test")
+    cli_lib = runner.TestBinary(crate="sw-cli", name="sw_cli", path=Path("/x/sw_cli"), kind="lib")
+    assert runner.binary_timeout(proto_lib, 900) == 1800
+    assert runner.binary_timeout(core_lib, 900) == 1800
+    assert runner.binary_timeout(core_lib, 2400) == 2400
+    assert runner.binary_timeout(core_it, 900) == 900
+    assert runner.binary_timeout(cli_lib, 900) == 900
+
+
 def test_k4_registered_thresholds_file_is_valid_and_covers_the_five_crates():
     """起始門檻檔必須能被 gate 載入：linux 基準登記五個 crate 的淨未覆蓋數（非負整數）；不登記未量到的 union 基準。"""
     judge = _sub("judge")

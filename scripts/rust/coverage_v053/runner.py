@@ -361,6 +361,22 @@ def cmd_selfcheck(args) -> int:
 # ---------------------------------------------------------------------------------------
 # run
 # ---------------------------------------------------------------------------------------
+DEFAULT_BIN_TIMEOUT = 900
+# 窮舉類單元測試（sw-proto 的 Unicode 名稱表、sw-core 的 WAL 有界讀取等價比對）在 Windows MSVC 插樁
+# （opt-level=0）下會超過一般 900 秒單檔時限；opt-level=1 在 Linux 實證會造成 llvm-cov 6307 個函式計數不符與
+# 90 行已覆蓋產品碼遺失計數，故維持 opt-level=0，只針對這兩個 lib binary 調高單檔逾時。
+SLOW_LIB_TIMEOUTS: dict[tuple[str, str, str], int] = {
+    ("sw-proto", "lib", "sw_proto"): 1800,
+    ("sw-core", "lib", "sw_core"): 1800,
+}
+
+
+def binary_timeout(b: TestBinary, default_timeout: int) -> int:
+    """回傳該測試 binary 的逾時秒數；僅指定的兩個窮舉 lib binary 調高下限，其餘維持預設值。"""
+    override = SLOW_LIB_TIMEOUTS.get((b.crate, b.kind, b.name))
+    return max(default_timeout, override) if override is not None else default_timeout
+
+
 def add_run_arguments(p) -> None:
     p.add_argument("--root", default=".")
     p.add_argument("--out", required=True, help="輸出目錄（lcov.info、meta.json、run.tsv、logs/）；必須不存在或為空")
@@ -369,7 +385,7 @@ def add_run_arguments(p) -> None:
     p.add_argument("--crate", action="append", dest="crates", help="納入 lcov 的 crate（預設 K1 的五個）")
     p.add_argument("--ignored-prefix", action="append", default=None, help="另以 `--ignored <前綴>` 再跑一輪（預設 Linux 為 cap_posix_pty__；給空字串關閉）")
     p.add_argument("--threads", default="4", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）。預設 4＝GitHub 託管 runner 的核心數；依賴實時處理速度的測試插樁後仍可能紅燈（目前清單見 docs/rust-coverage-v053.md）")
-    p.add_argument("--bin-timeout", type=int, default=900, help="單一 binary 逾時秒數")
+    p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core 的 lib 窮舉測試下限 1800 秒）")
     p.add_argument("--no-isolate", action="store_true", help="不建立拋棄式 HOME／XDG 與替身（不建議）")
     p.add_argument("--skip-selfcheck", action="store_true", help="略過子行程計數自檢（僅開發用；run_ok 為假，judge／gate 拒收）")
     p.add_argument("--allow-dirty", action="store_true", help="允許工作樹不乾淨（結果在 meta 標記 dirty，judge 預設不接受）")
@@ -469,7 +485,8 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
 
     def do(b: TestBinary, ignored: str | None) -> BinaryResult:
         threads = "1" if ignored else args.threads
-        r = run_binary(b, run_env, logs, timeout=args.bin_timeout, ignored=ignored, threads=threads)
+        timeout = args.bin_timeout if ignored else binary_timeout(b, args.bin_timeout)
+        r = run_binary(b, run_env, logs, timeout=timeout, ignored=ignored, threads=threads)
         tag = f"{b.crate}::{b.name}" + (f"[--ignored {ignored}]" if ignored else "")
         print(f"  {'OK ' if r.returncode == 0 else 'FAIL'} {tag} rc={r.returncode} {r.seconds:.1f}s passed={r.passed} failed={r.failed}", flush=True)
         return r
