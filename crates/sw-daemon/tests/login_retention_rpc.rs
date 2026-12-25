@@ -102,6 +102,10 @@ fn verify_rpc_path(explicit: bool) {
             .windows(b"manual-login\r\n".len())
             .any(|w| w == b"manual-login\r\n")
     });
+    // 位元組出現在 UART 上只代表 writer 已寫出；writer 的結算回報（TX ledger）可能尚未回到 actor。TX 路徑每筆被
+    // 延遲時，緊接著的 recover 會碰上仍在結算的 human 工作而不重探（recovered:false）。先等這個明確的結算事件，
+    // 再進入「人工輸入之後的 recover」。
+    wait_human_tx_lane_quiescent(&rig, "人工輸入的 writer 結算完成");
     let before_rejected_agent = dev.tx_len();
     let rejected = rig.call(
         "command.submit",

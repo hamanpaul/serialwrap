@@ -620,19 +620,27 @@ fn rpc_newline_prefixed_prompt_after_marker_confirms_ready() {
 
 #[test]
 fn rpc_any_line_prompt_after_marker_confirms_ready() {
-    let rig = Arc::new(ready_any_line_prompt_rig());
+    let rig = ready_any_line_prompt_rig();
     let dev = rig.device(REAL_A);
     dev.clear_replies();
-    let rx_before = rx_window_bytes(&rig);
     let tx_start = dev.tx_len();
-    let rpc_rig = Arc::clone(&rig);
-    let handle = thread::spawn(move || {
-        rpc_rig.call(
-            "session.self_test",
-            r#"{"selector":"COM0","timeout_s":2.0}"#,
-        )
-    });
-    wait_for("any-line prompt RPC probe TX", || dev.tx_len() > tx_start);
+    // DUT 回覆在完整 probe 行寫出的當下觸發（同 `rpc_newline_prefixed_prompt_after_marker_confirms_ready`），不再由測試
+    // 執行緒觀察 TX 後才補推 RX：自行推進的假時鐘不會因測試執行緒的排程或 reader 被延遲而先耗盡 2 秒 probe 視窗。
+    // 回覆沿用 probe 指令真正的輸出形狀：`printf '\n__SW_ST_%s_OK__\n'` 先輸出換行，所以 marker 一定在行首；
+    // 原本的回覆省略了這個換行，只在「probe 起點之後的第一個位元組就是 marker」時才成立——reader 每筆被延遲時，
+    // 起點之後會先收進前一輪遺留的位元組，marker 落在行中而不被 `(?m)^` 比對到。marker 與 any-line prompt 仍在同一個 chunk。
+    dev.on_tx_match(
+        r"__SW_ST_",
+        Box::new(|line: &[u8]| {
+            let tx_text = String::from_utf8_lossy(line);
+            let marker_nonce = framework_marker_nonce_from_tx(&tx_text);
+            format!("\r\n__SW_ST_{marker_nonce}_OK__\r\nroot@t:/# ").into_bytes()
+        }),
+    );
+    let reply = rig.call(
+        "session.self_test",
+        r#"{"selector":"COM0","timeout_s":2.0}"#,
+    );
     let tx = dev.tx_since(tx_start);
     let tx_text = String::from_utf8_lossy(&tx);
     let nonce = tx_text
@@ -649,19 +657,6 @@ fn rpc_any_line_prompt_after_marker_confirms_ready() {
         32,
         "框架 marker nonce 應獨立產生：{tx_text:?}"
     );
-
-    let response = format!("__SW_ST_{marker_nonce}_OK__\r\nroot@t:/# ").into_bytes();
-    push_rpc_rx_and_wait(
-        &rig,
-        dev,
-        &response,
-        rx_before,
-        "RPC reader 已處理同 chunk marker 與 any-line prompt",
-    );
-    wait_for("any-line prompt RPC self-test 回覆", || {
-        handle.is_finished()
-    });
-    let reply = handle.join().unwrap();
     assert_eq!(reply["probe_ok"], PyValue::Bool(true), "{reply:?}");
     assert_eq!(
         reply["probe_evidence"],
