@@ -996,6 +996,11 @@ enum LeaveReadyQueue {
     /// 停止流程（drain Phase 1，SC-04）已在轉 RECOVERING 之前依停止種類沖刷佇列（shutdown 為 `FLUSHED_BY_SHUTDOWN`），
     /// 而且照既有規則不清 file transfer 的延後拒絕；這裡只解除註冊，不再沖刷一次。
     StopFlushed,
+    /// READY → FLASHING：以 `FLASHING_BUSY` 沖刷。依據：Python `enter_flashing` 不解除 arbiter 註冊，佇列中的命令在
+    /// FLASHING 期間出列時由 `execute_command` 回 `FLASHING_BUSY`（`origin/main:sw_core/session_manager.py:6561-6562`）；
+    /// 這裡在轉 FLASHING 時就以同一碼結束，佇列不跨 flash 保留（flash probe 授權後、Matched 之前仍是 READY，這段期間
+    /// 收下的命令可能排在佇列裡）。
+    FlashingBusy,
     /// 只供測試掛鉤（`force_state`、`ForceStateForTest`）：維持修正前的語意，只改狀態、完全不動佇列註冊（轉入 READY 也
     /// 不註冊），讓測試能造出生產路徑不會出現的組合（例如 READY 但未註冊，`bc44_submit_reject_session`）。
     #[cfg(feature = "test-fakes")]
@@ -3737,8 +3742,12 @@ impl SessionCore {
         if state == SessionState::Ready {
             self.queue_registered = true;
         } else if self.queue_registered {
-            if leave == LeaveReadyQueue::Flush {
-                self.flush_queue();
+            match leave {
+                LeaveReadyQueue::Flush => self.flush_queue(),
+                LeaveReadyQueue::FlashingBusy => self.flush_queue_as("FLASHING_BUSY"),
+                LeaveReadyQueue::StopFlushed => {}
+                #[cfg(feature = "test-fakes")]
+                LeaveReadyQueue::Untouched => {}
             }
             self.queue_registered = false;
         }
@@ -11079,12 +11088,17 @@ impl SessionCore {
 
     /// `_on_command_flush`／`_on_detached` 的佇列終結（FLUSHED_BY_RECOVERY）。
     fn flush_queue(&mut self) {
+        self.flush_queue_as("FLUSHED_BY_RECOVERY");
+    }
+
+    /// 佇列沖刷（尚未開始的命令以 `code` 結束；停放的命令以 NotSubmitted 結束）。
+    fn flush_queue_as(&mut self, code: &str) {
         let _ = self.queue.drain_all();
         self.deferred_file_transfer_rejections.clear();
         self.abort_parked_command();
         self.deps
             .registry
-            .flush_session(&self.sid, "FLUSHED_BY_RECOVERY", &self.wall_iso());
+            .flush_session(&self.sid, code, &self.wall_iso());
     }
 
     /// `_transition_to_attached`：READY → ATTACHED（drain 中或 FLASHING／RELEASED 不覆寫）。
