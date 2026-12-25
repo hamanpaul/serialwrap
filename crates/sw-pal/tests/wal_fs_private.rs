@@ -174,15 +174,13 @@ fn v2_existing_0600_file_is_unchanged() {
     assert_eq!(fs::read(&wal).unwrap(), b"old+");
 }
 
-fn expect_rejected(path: &Path, why: &str) {
+/// 以 0.5.2 的開檔失敗處理拒絕：保留原始 errno（`posix_io_error`），不改寫成自訂訊息。
+fn expect_rejected(path: &Path, errno: i32) {
     let err = match native().wal_fs.open_append(path) {
-        Ok(_) => panic!("{why}：必須拒絕"),
+        Ok(_) => panic!("errno {errno}：必須拒絕"),
         Err(e) => e,
     };
-    assert!(
-        err.py_message.contains(why),
-        "{why}：錯誤須寫明原因，實際 {err:?}"
-    );
+    assert_eq!(err.os_code, Some(errno), "必須保留原始 errno，實際 {err:?}");
 }
 
 /// V3：檔案本身是符號連結（指向既有檔或懸空）→ 拒絕，且不動被指向的檔案。
@@ -194,13 +192,13 @@ fn v3_symlink_file_is_rejected() {
     fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
     let link = dir.path().join("raw.wal.ndjson");
     symlink(&target, &link).unwrap();
-    expect_rejected(&link, "不是一般檔案");
+    expect_rejected(&link, libc::ELOOP);
     assert_eq!(fs::read(&target).unwrap(), b"keep");
     assert_eq!(mode(&target), 0o644, "被指向的檔案不得被收緊或寫入");
 
     let dangling = dir.path().join("raw.mirror.log");
     symlink(dir.path().join("missing"), &dangling).unwrap();
-    expect_rejected(&dangling, "不是一般檔案");
+    expect_rejected(&dangling, libc::ELOOP);
     assert!(!dir.path().join("missing").exists(), "不得透過懸空連結建檔");
 }
 
@@ -210,7 +208,7 @@ fn v3_directory_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let sub = dir.path().join("raw.wal.ndjson");
     fs::create_dir(&sub).unwrap();
-    expect_rejected(&sub, "不是一般檔案");
+    expect_rejected(&sub, libc::EISDIR);
 }
 
 fn mkfifo(path: &Path) {
@@ -237,7 +235,7 @@ fn v3_fifo_is_rejected_without_blocking() {
         .recv_timeout(Duration::from_secs(10))
         .expect("開啟 FIFO 不得阻塞");
     let err = result.expect_err("FIFO 必須拒絕");
-    assert!(err.py_message.contains("不是一般檔案"), "{err:?}");
+    assert_eq!(err.os_code, Some(libc::ENXIO), "{err:?}");
 
     // 有讀取端時 open 會成功，之後以型別檢查拒絕。
     let reader = fs::OpenOptions::new()

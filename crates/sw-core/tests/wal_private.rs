@@ -157,7 +157,7 @@ mod posix_wal_private {
         let target = dir.path().join("elsewhere.txt");
         fs::write(&target, b"keep").unwrap();
         symlink(&target, &wal(dir.path()));
-        rejected(dir.path(), "raw.wal.ndjson", "不是一般檔案");
+        rejected(dir.path(), "raw.wal.ndjson", "Too many levels of symbolic links");
         assert_eq!(fs::read(&target).unwrap(), b"keep");
     }
 
@@ -173,7 +173,7 @@ mod posix_wal_private {
         assert!(appended.seq == 1);
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         let all = warnings.lock().unwrap().join("\n");
-        assert!(all.contains("不是一般檔案"), "{all}");
+        assert!(all.contains("Too many levels of symbolic links"), "{all}");
         assert!(
             fs::read_to_string(wal(dir.path())).unwrap().contains("\"seq\":1"),
             "WAL 仍須記錄"
@@ -201,7 +201,7 @@ mod posix_wal_private {
             let (w, _, warnings) = writer(&path, 64 * 1024 * 1024);
             assert_eq!(w.append(req(b"x")).seq, 1);
             let all = warnings.lock().unwrap().join("\n");
-            assert!(all.contains("不是一般檔案"), "{all}");
+            assert!(all.contains("No such device or address"), "{all}");
             assert!(fs::read_to_string(wal(&path)).unwrap().contains("\"seq\":1"), "WAL 仍須記錄");
             tx.send(()).ok();
         });
@@ -218,6 +218,14 @@ mod posix_wal_private {
         assert_eq!(w.append(req(b"x")).seq, 1);
         let all = warnings.lock().unwrap().join("\n");
         assert!(all.contains("寫入失敗"), "{all}");
+        // V5：errno 必須保留（0.5.2 的 `posix_io_error`），不得被改寫成沒有 errno 的自訂訊息。
+        assert!(all.contains("Is a directory") && all.contains("21"), "{all}");
+        assert_eq!(
+            w.health().last_write_error.as_deref().map(|e| e.contains("Errno 21")),
+            Some(true),
+            "{:?}",
+            w.health().last_write_error
+        );
         assert!(fs::read_to_string(wal(dir.path())).unwrap().contains("\"seq\":1"), "WAL 仍須記錄");
     }
 

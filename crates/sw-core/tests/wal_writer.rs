@@ -2826,6 +2826,48 @@ fn command_prompt_decision_meta_rejects_invalid_cross_field_coordinates() {
     }
 }
 
+/// 蒐集 `paths` 內所有列：回傳依檔案順序的 `(dir, seq, event, payload)`（META 列的 `event` 有值、payload 為空；RX 列相反）。
+fn collect_wal_rows_from(fs: &FakeWalFs, paths: &[PathBuf]) -> Vec<(String, i64, String, Vec<u8>)> {
+    let mut rows = Vec::new();
+    for path in paths {
+        let text = String::from_utf8_lossy(&fs.contents(path).unwrap_or_default()).into_owned();
+        for row in dict_lines(&text) {
+            let seq = seq_of(&row).expect("每列都有 seq");
+            let dir = str_of(&row, "dir").unwrap_or("").to_string();
+            let event = if dir == "META" {
+                str_of(meta_of(&row), "event").unwrap_or("").to_string()
+            } else {
+                String::new()
+            };
+            let payload = if dir == "RX" {
+                sw_proto::pycompat::a2b_base64_lenient(
+                    str_of(&row, "payload_b64").unwrap_or("").as_bytes(),
+                )
+                .expect("payload_b64 應為合法 base64")
+            } else {
+                Vec::new()
+            };
+            rows.push((dir, seq, event, payload));
+        }
+    }
+    rows
+}
+
+/// 目前 WAL 歸檔＋現行檔的路徑（歸檔名依字典序排在現行檔之前或之後皆可，呼叫端以 seq 排序比對）。
+fn all_wal_paths(fs: &FakeWalFs) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = fs
+        .list_dir(p(DIR))
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("raw.wal.ndjson"))
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
 /// issue 444 V2：收緊 WAL／mirror 權限失敗不得停止記錄；整個 writer 生命週期（含輪替重開、外部刪檔重建）只告警一次。
 /// 外部刪檔重建後，現行檔必須含重建 META 與重建後的 RX。
 #[test]
@@ -2838,19 +2880,33 @@ fn tighten_failure_keeps_recording_and_warns_once() {
     }));
     // 每次開檔（WAL、mirror、輪替後重開、外部刪檔重建）都回報收緊失敗。
     fs.fail_next_tightens(100, PalError::io(1, "[Errno 1] Operation not permitted"));
+    let mut expected: Vec<(i64, Vec<u8>)> = Vec::new();
     for payload in [b"r1".as_slice(), b"r2", b"r3"] {
-        assert!(w.append(req("RX", "uart", payload)).ok, "收緊失敗不得讓記錄失敗");
+        let res = w.append(req("RX", "uart", payload));
+        assert!(res.ok, "收緊失敗不得讓記錄失敗");
+        expected.push((res.seq as i64, payload.to_vec()));
     }
+    // 外部刪檔前：歸檔＋現行檔的 RX 必須逐筆（seq、payload）與寫入的一致，不漏、不重。
+    let mut before: Vec<(i64, Vec<u8>)> = collect_wal_rows_from(&fs, &all_wal_paths(&fs))
+        .into_iter()
+        .filter(|(dir, ..)| dir == "RX")
+        .map(|(_, seq, _, payload)| (seq, payload))
+        .collect();
+    before.sort_by_key(|(seq, _)| *seq);
+    assert_eq!(before, expected, "刪檔前每一筆都必須已寫入且不重複");
     fs.external_unlink(p(WAL));
     clock.advance(MS_60);
-    assert!(w.append(req("RX", "uart", b"y-after-recreate")).ok);
-    let current = read_text(&fs, WAL);
-    assert!(
-        current.contains("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"),
-        "現行檔必須含重建 META：{current}"
+    let res = w.append(req("RX", "uart", b"y-after-recreate"));
+    assert!(res.ok);
+    // 外部刪檔重建後：只看現行檔，依序恰為「重建 META、後續 RX」，含序號與 payload。
+    let after = collect_wal_rows_from(&fs, &[p(WAL).to_path_buf()]);
+    assert_eq!(after.len(), 2, "現行檔應只有重建 META 與後續 RX：{after:?}");
+    assert_eq!(after[0].0, "META");
+    assert_eq!(after[0].2, "WAL_RECREATED_AFTER_EXTERNAL_UNLINK");
+    assert_eq!(
+        (after[1].0.as_str(), after[1].1, after[1].3.as_slice()),
+        ("RX", res.seq as i64, b"y-after-recreate".as_slice())
     );
-    let b64 = sw_proto::pycompat::b2a_base64(b"y-after-recreate");
-    assert!(current.contains(&b64), "現行檔必須含重建後的 RX：{current}");
 
     let health = w.health();
     assert!(health.healthy, "{:?}", health.last_write_error);

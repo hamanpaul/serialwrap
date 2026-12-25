@@ -306,8 +306,11 @@ fn open_append_private_with<F>(
 where
     F: FnOnce(&File, u32) -> PalResult<()>,
 {
-    let (file, size) = open_private_file(p, mode, tighten, |e, p| {
-        crate::fs_ops::with_filename(posix_io_error(e), p)
+    let (file, size) = open_private_file(p, mode, tighten, |e, p| match e.raw_os_error() {
+        Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
+            PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
+        }
+        _ => crate::fs_ops::with_filename(posix_io_error(e), p),
     })?;
     Ok((
         Box::new(crate::fs_ops::StdAppendFile {
@@ -320,7 +323,8 @@ where
 
 /// 私有附加開檔：log 檔（收緊失敗即拒絕）與 WAL／mirror（issue 444，收緊失敗由呼叫端決定如何處理）共用。
 ///
-/// `map_open` 把一般開檔錯誤（非型別拒絕）轉成 `PalError`：log 檔附 Python 風格檔名，WAL 維持 0.5.2 既有的訊息。
+/// `map_open` 把所有開檔錯誤轉成 `PalError`：log 檔把型別拒絕統一成「不是一般檔案」並附 Python 風格檔名；
+/// WAL 維持 0.5.2 既有的 `posix_io_error`（保留 errno，例如目錄為 21）。
 pub(crate) fn open_private_file<F, M>(
     p: &Path,
     mode: u32,
@@ -342,12 +346,7 @@ where
         .mode(requested)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(p)
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
-                PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
-            }
-            _ => map_open(e, p),
-        })?;
+        .map_err(|e| map_open(e, p))?;
     let meta = file.metadata().map_err(posix_io_error)?;
     if !meta.file_type().is_file() {
         return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
