@@ -74,8 +74,9 @@ RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-${RAND_HEX}"
 RUN_LABEL="sw.v053.tp.run_id=${RUN_ID}"
 TP_IMAGE="sw-v053-tp-${RUN_ID}-img"
 RT_IMAGE="sw-v053-tp-${RUN_ID}-rt-img"
-RT_CONTAINER_PREFIX="sw-v053-tp-${RUN_ID}-rt"
-RT_NETWORK_PREFIX="sw-v053-tp-${RUN_ID}-net"
+# rm-topo 容器名會加上 -attackerap-rhw<pid>-<16碼tag>；前綴控制在 19 字元內以符合 63 字元 DNS 標籤上限。
+RT_CONTAINER_PREFIX="sw-v053-tp-${RAND_HEX}"
+RT_NETWORK_PREFIX="sw-v053-tp-${RAND_HEX}"
 
 BUNDLE_ABS="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$BUNDLE")"
 # 預設輸出落在 repo 工作樹之外，避免弄髒工作樹（V053-767220f-7）。

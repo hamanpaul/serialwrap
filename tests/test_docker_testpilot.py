@@ -650,6 +650,12 @@ def test_v053_767220f_1_dry_run_names_tags_lowercase_and_shard_flags(tmp_path: P
                 checked_names.append(val)
                 assert val.startswith("sw-v053-tp-"), f"名稱未帶 sw-v053-tp- 前綴：{val}"
                 assert _DOCKER_NAME_RE.fullmatch(val), f"不合法或含大寫的 Docker 名稱／tag：{val}"
+                if tok == "--container-prefix":
+                    # Docker 內嵌 DNS 標籤上限 63 字元：前綴＋最長角色（-attackerap-）＋rhw<8位pid>-<16碼tag>
+                    max_hostname_len = len(val) + len("-attackerap-rhw99999999-") + 16
+                    assert max_hostname_len <= 63, (
+                        f"rm-topo 容器主機名可能超過 63 字元 DNS 上限（{max_hostname_len}）：{val}"
+                    )
     assert len(checked_names) >= 5, checked_names
     assert len(docker_run_lines) >= 2, f"全量套件應切分多個容器分片：{docker_run_lines}"
     for tokens in docker_run_lines:
