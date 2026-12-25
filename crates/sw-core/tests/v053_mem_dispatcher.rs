@@ -193,6 +193,20 @@ fn hold_live(probe: &WorkerProbe, want: usize, hold: Duration, what: &str) {
     }
 }
 
+/// 等到在途 job 數降到 `want`：`fire_completed` 寫在 handler 收尾釋放名額之前（Python 亦同：worker 跑完
+/// `_run_handler` 才標為閒置），要確認上一條 worker 已閒置須等名額歸還，不能只等 fire_completed。
+fn wait_inflight(d: &Dispatcher, want: usize) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while d.inflight_for_test() != want {
+        assert!(
+            Instant::now() < end,
+            "逾時等待在途 job 降到 {want}：{}",
+            d.inflight_for_test()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn wait_spawn_count(sp: &FakeHandlerSpawner, n: usize) {
     let end = Instant::now() + Duration::from_secs(10);
     while sp.spawn_count() < n {
@@ -263,11 +277,13 @@ fn m4_first_event_spawns_exactly_one_worker() {
     hold_live(&probe, 0, Duration::from_millis(100), "尚無事件");
     d.dispatch(fire("o.a", "COM0", 1), "x".into());
     r.emit.wait_for("fire_completed", 1);
+    wait_inflight(&d, 0);
     wait_live(&probe, 1, "第一個事件之後");
-    // 依序來的事件重用閒置的 worker，不另建。
+    // 依序來的事件（上一個已收尾）重用閒置的 worker，不另建。
     for seq in 2..=5 {
         d.dispatch(fire(&format!("o.s{seq}"), "COM0", seq), "x".into());
         r.emit.wait_for("fire_completed", seq as usize);
+        wait_inflight(&d, 0);
     }
     hold_live(&probe, 1, Duration::from_millis(50), "依序事件");
     assert_eq!(probe.peak(), 1, "依序事件只需要一條 worker");
@@ -295,6 +311,7 @@ fn m4_first_event_latency_close_to_warm_dispatch() {
         d.dispatch(fire("o.a", "COM0", 1), "x".into());
         r.emit.wait_for("fire_completed", 1);
         cold.push(started.lock().unwrap().take().unwrap() - t0);
+        wait_inflight(&d, 0);
         wait_live(&d.worker_probe_for_test(), 1, "冷啟動之後");
         let t1 = Instant::now();
         d.dispatch(fire("o.b", "COM0", 2), "x".into());
@@ -421,6 +438,7 @@ fn m4_stuck_handler_holds_one_worker_others_proceed() {
     for seq in 2..=6u64 {
         d.dispatch(fire(&format!("o.n{seq}"), "COM0", seq), "x".into());
         r.emit.wait_for("fire_completed", (seq - 1) as usize);
+        wait_inflight(&d, 1);
     }
     d.dispatch(fire("o.stuck", "COM1", 7), "x".into());
     assert_eq!(r.emit.count("event_dropped", Some("per_rule_busy")), 1);
