@@ -227,3 +227,307 @@ fn l8_without_v_stderr_has_no_extra_line() {
     assert_eq!(err.lines().count(), 1, "未加 -v 時 stderr 不變：{err}");
     assert!(!err.contains("連線失敗 endpoint="), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// F8（FR-io-08）：CLI 提示依最後一次嘗試的失敗階段決定
+// ---------------------------------------------------------------------------
+
+fn conn_reset_err() -> sw_pal::traits::PalError {
+    sw_pal::traits::PalError::new(
+        sw_pal::PalErrorKind::Io,
+        Some(104),
+        None,
+        "Connection reset by peer",
+        "[Errno 104] Connection reset by peer",
+    )
+}
+
+fn broken_pipe_err() -> sw_pal::traits::PalError {
+    sw_pal::traits::PalError::new(
+        sw_pal::PalErrorKind::BrokenPipe,
+        Some(32),
+        None,
+        "Broken pipe",
+        "[Errno 32] Broken pipe",
+    )
+}
+
+/// F8：connect 逾時（error_code=TIMEOUT，階段=Connect）必須印連線提示，不得印「請求可能已送達」。
+#[test]
+fn f8_connect_timeout_prints_connect_hint_not_maybe_sent() {
+    let t = TestEnv::posix();
+    let sock = t.default_socket();
+    let t = t.with_rpc_refused_kind(&sock, sw_pal::PalErrorKind::TimedOut);
+    let (rc, out, err) = t.run(&["-v", "session", "list"]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("\"error_code\":\"TIMEOUT\""), "{out}");
+    assert!(
+        err.contains("serialwrap: 連線失敗 endpoint="),
+        "connect 逾時須印連線提示：{err}"
+    );
+    assert!(
+        !err.contains("請求可能已送達"),
+        "connect 逾時尚未送出請求：{err}"
+    );
+}
+
+/// F8：connect 拒絕與解析端點失敗（resolve_tcp）印連線提示，不印「請求可能已送達」。
+#[test]
+fn f8_connect_refused_and_resolve_failure_print_connect_hint() {
+    // (1) connect 拒絕
+    let t = TestEnv::posix();
+    let sock = t.default_socket();
+    let t = t.with_rpc_refused(&sock);
+    let (rc, out, err) = t.run(&["-v", "session", "list"]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(err.contains("serialwrap: 連線失敗 endpoint="), "{err}");
+    assert!(!err.contains("請求可能已送達"), "{err}");
+
+    // (2) TCP 解析失敗
+    let t2 = TestEnv::posix();
+    t2.rpc().fail_resolve(
+        "unresolvable.invalid",
+        sw_pal::traits::PalError::new(
+            sw_pal::PalErrorKind::Io,
+            Some(-2),
+            None,
+            "Name or service not known",
+            "[Errno -2] Name or service not known",
+        ),
+    );
+    let (rc2, out2, err2) = t2.run(&[
+        "-v",
+        "--endpoint",
+        "tcp://unresolvable.invalid:48700",
+        "session",
+        "list",
+    ]);
+    assert_eq!(rc2, 2, "{out2}\n{err2}");
+    assert!(
+        err2.contains("serialwrap: 連線失敗 endpoint="),
+        "端點解析失敗須印連線提示：{err2}"
+    );
+    assert!(!err2.contains("請求可能已送達"), "{err2}");
+}
+
+/// F8：AF_UNIX 不可用（獨立的失敗階段，不併入 connect）同樣在送出前失敗，印連線提示、不印「請求可能已送達」。
+#[test]
+fn f8_no_af_unix_prints_connect_hint() {
+    let t = TestEnv::windows();
+    let (rc, out, err) = t.run(&[
+        "-v",
+        "--endpoint",
+        "unix:///run/sw-f8/serialwrapd.sock",
+        "session",
+        "list",
+    ]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("\"error_code\":\"SOCKET_ERROR\""), "{out}");
+    assert!(
+        err.contains("serialwrap: 連線失敗 endpoint=") && err.contains("transport=unix"),
+        "AF_UNIX 不可用須印連線提示：{err}"
+    );
+    assert!(!err.contains("請求可能已送達"), "{err}");
+}
+
+/// F8：send 失敗（SOCKET_ERROR 與 TIMEOUT）必須寫明「請求可能已送達」，不得顯示為連線失敗。
+#[test]
+fn f8_send_failure_prints_maybe_sent_not_connect_failed() {
+    // (1) send BrokenPipe（error_code=SOCKET_ERROR）
+    let t = TestEnv::posix();
+    let sock = t.default_socket();
+    t.rpc().send_error(&sock, "command.submit", broken_pipe_err());
+    let (rc, out, err) = t.run(&["-v", "cmd", "submit", "--selector", "COM0", "--cmd", "echo f8"]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("\"error_code\":\"SOCKET_ERROR\""), "{out}");
+    assert!(
+        err.contains("請求可能已送達"),
+        "send 失敗須寫明請求可能已送達：{err}"
+    );
+    assert!(
+        !err.contains("serialwrap: 連線失敗"),
+        "send 失敗不得顯示為連線失敗：{err}"
+    );
+
+    // (2) send TimedOut（error_code=TIMEOUT）
+    let t2 = TestEnv::posix();
+    let sock2 = t2.default_socket();
+    t2.rpc().send_error(
+        &sock2,
+        "command.submit",
+        sw_pal::traits::PalError::plain(sw_pal::PalErrorKind::TimedOut, "timed out"),
+    );
+    let (rc2, out2, err2) = t2.run(&["-v", "cmd", "submit", "--selector", "COM0", "--cmd", "echo f8"]);
+    assert_eq!(rc2, 2, "{out2}\n{err2}");
+    assert!(out2.contains("\"error_code\":\"TIMEOUT\""), "{out2}");
+    assert!(
+        err2.contains("請求可能已送達"),
+        "send 逾時須寫明請求可能已送達：{err2}"
+    );
+    assert!(
+        !err2.contains("serialwrap: 連線失敗"),
+        "send 逾時不得顯示為連線失敗：{err2}"
+    );
+}
+
+/// F8：recv 失敗（connection reset、逾時、EOF 空回應）必須寫明「請求可能已送達」，不得顯示為連線失敗。
+#[test]
+fn f8_recv_failure_prints_maybe_sent_not_connect_failed() {
+    // (1) recv ConnectionReset（error_code=SOCKET_ERROR，正是 FR-io-08 報告情境）
+    let t = TestEnv::posix();
+    let sock = t.default_socket();
+    t.rpc().recv_error(&sock, "command.submit", conn_reset_err());
+    let (rc, out, err) = t.run(&["-v", "cmd", "submit", "--selector", "COM0", "--cmd", "echo f8"]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(out.contains("\"error_code\":\"SOCKET_ERROR\""), "{out}");
+    assert!(
+        err.contains("請求可能已送達"),
+        "recv reset 須寫明請求可能已送達：{err}"
+    );
+    assert!(
+        !err.contains("serialwrap: 連線失敗"),
+        "recv reset 不得顯示為連線失敗：{err}"
+    );
+
+    // (2) recv TimedOut（error_code=TIMEOUT）
+    let t2 = TestEnv::posix();
+    let sock2 = t2.default_socket();
+    let t2 = t2
+        .with_rpc_ok(&sock2, "command.submit", r#"{"ok":true}"#)
+        .with_rpc_recv_timeout(&sock2, "command.submit");
+    let (rc2, out2, err2) = t2.run(&["-v", "cmd", "submit", "--selector", "COM0", "--cmd", "echo f8"]);
+    assert_eq!(rc2, 2, "{out2}\n{err2}");
+    assert!(out2.contains("\"error_code\":\"TIMEOUT\""), "{out2}");
+    assert!(
+        err2.contains("請求可能已送達"),
+        "recv 逾時須寫明請求可能已送達：{err2}"
+    );
+    assert!(
+        !err2.contains("serialwrap: 連線失敗"),
+        "recv 逾時不得顯示為連線失敗：{err2}"
+    );
+
+    // (3) send 成功後連線關閉（EMPTY_RESPONSE）
+    let t3 = TestEnv::posix();
+    let sock3 = t3.default_socket();
+    let t3 = t3
+        .with_rpc_ok(&sock3, "command.submit", r#"{"ok":true}"#)
+        .with_rpc_fail_after_send(&sock3, "command.submit");
+    let (rc3, out3, err3) = t3.run(&["-v", "cmd", "submit", "--selector", "COM0", "--cmd", "echo f8"]);
+    assert_eq!(rc3, 2, "{out3}\n{err3}");
+    assert!(out3.contains("\"error_code\":\"EMPTY_RESPONSE\""), "{out3}");
+    assert!(
+        err3.contains("請求可能已送達"),
+        "送出後收到空回應須寫明請求可能已送達：{err3}"
+    );
+    assert!(!err3.contains("serialwrap: 連線失敗"), "{err3}");
+}
+
+/// F8：event RPC 同樣依最後一次失敗階段決定提示（connect 逾時→連線提示；recv／send 失敗→請求可能已送達）。
+#[test]
+fn f8_event_rpc_uses_last_fail_phase_for_hint() {
+    // (1) event list connect timeout
+    let t1 = TestEnv::posix();
+    let sock1 = t1.default_socket();
+    let t1 = t1.with_rpc_refused_kind(&sock1, sw_pal::PalErrorKind::TimedOut);
+    let (rc1, out1, err1) = t1.run(&["-v", "event", "list"]);
+    assert_eq!(rc1, 2, "{out1}\n{err1}");
+    assert!(
+        err1.contains("serialwrap: 連線失敗 endpoint="),
+        "event connect 逾時須印連線提示：{err1}"
+    );
+    assert!(!err1.contains("請求可能已送達"), "{err1}");
+
+    // (2) event list recv reset
+    let t2 = TestEnv::posix();
+    let sock2 = t2.default_socket();
+    t2.rpc().recv_error(&sock2, "event.rule_list", conn_reset_err());
+    let (rc2, out2, err2) = t2.run(&["-v", "event", "list"]);
+    assert_eq!(rc2, 2, "{out2}\n{err2}");
+    assert!(
+        err2.contains("請求可能已送達"),
+        "event recv 失敗須寫明請求可能已送達：{err2}"
+    );
+    assert!(
+        !err2.contains("serialwrap: 連線失敗"),
+        "event recv 失敗不得印成連線失敗：{err2}"
+    );
+}
+
+/// F8：自動啟動後的重試以「最後一次嘗試」的失敗階段為準，不得沿用首次嘗試的 Connect 失敗。
+#[test]
+fn f8_autostart_retry_uses_last_attempt_phase() {
+    let ep = TestEnv::win_endpoint();
+
+    // (1) 一般 RPC：首次 Connect refused 觸發自動啟動，重試時在 recv reset 失敗 → 須印「請求可能已送達」，不得印「連線失敗」。
+    let t1 = TestEnv::windows()
+        .with_manifest_launcher()
+        .with_process()
+        .with_rpc_after_spawn(ep, &["health.ping", "health.status"]);
+    t1.rpc().recv_error(ep, "command.submit", conn_reset_err());
+    let (rc1, out1, err1) = t1.run(&[
+        "-v",
+        "cmd",
+        "submit",
+        "--selector",
+        "COM0",
+        "--cmd",
+        "echo f8-retry",
+    ]);
+    assert_eq!(rc1, 2, "{out1}\n{err1}");
+    assert!(err1.contains("已自動啟動"), "須經過自動啟動：{err1}");
+    assert!(
+        err1.contains("請求可能已送達"),
+        "自動啟動後重試 recv 失敗須寫明請求可能已送達：{err1}"
+    );
+    assert!(
+        !err1.contains("serialwrap: 連線失敗"),
+        "自動啟動後重試 recv 失敗不得沿用首次連線失敗：{err1}"
+    );
+
+    // (2) event RPC：首次 Connect refused 觸發自動啟動，重試時在 recv reset 失敗 → 須印「請求可能已送達」。
+    let t2 = TestEnv::windows()
+        .with_manifest_launcher()
+        .with_process()
+        .with_rpc_after_spawn(ep, &["health.ping", "health.status"]);
+    t2.rpc().recv_error(ep, "event.rule_list", conn_reset_err());
+    let (rc2, out2, err2) = t2.run(&["-v", "event", "list"]);
+    assert_eq!(rc2, 2, "{out2}\n{err2}");
+    assert!(err2.contains("已自動啟動"), "須經過自動啟動：{err2}");
+    assert!(
+        err2.contains("請求可能已送達"),
+        "event 自動啟動後重試 recv 失敗須寫明請求可能已送達：{err2}"
+    );
+    assert!(!err2.contains("serialwrap: 連線失敗"), "{err2}");
+
+    // (3) 自動啟動後重試遭遇 connect 逾時 → 最後一次嘗試是 Connect 逾時，須印連線提示。
+    let t3 = TestEnv::windows()
+        .with_manifest_launcher()
+        .with_process()
+        .with_rpc_after_spawn(ep, &["health.ping", "health.status"]);
+    // connect 1: session.list (refused -> autostart); 2: pre-spawn ping (refused); 3: health.ping (ok); 4: health.status (ok); 5: retry session.list -> TimedOut
+    t3.rpc()
+        .refuse_from_connect_with(ep, 5, sw_pal::PalErrorKind::TimedOut);
+    let (rc3, out3, err3) = t3.run(&["-v", "session", "list"]);
+    assert_eq!(rc3, 2, "{out3}\n{err3}");
+    assert!(err3.contains("已自動啟動"), "須經過自動啟動：{err3}");
+    assert!(out3.contains("\"error_code\":\"TIMEOUT\""), "{out3}");
+    assert!(
+        err3.contains("serialwrap: 連線失敗 endpoint="),
+        "自動啟動後重試 connect 逾時須印連線提示：{err3}"
+    );
+    assert!(!err3.contains("請求可能已送達"), "{err3}");
+
+    // (4) 自動啟動後重試收到業務錯誤（無傳輸失敗）→ 不得印任何傳輸提示。
+    let t4 = TestEnv::windows()
+        .with_manifest_launcher()
+        .with_process()
+        .with_rpc_after_spawn(ep, &["health.ping", "health.status"]);
+    t4.rpc()
+        .respond(ep, "session.list", r#"{"ok":false,"error_code":"SESSION_NOT_FOUND"}"#);
+    let (rc4, out4, err4) = t4.run(&["-v", "session", "list"]);
+    assert_eq!(rc4, 2, "{out4}\n{err4}");
+    assert!(err4.contains("已自動啟動"), "須經過自動啟動：{err4}");
+    assert!(!err4.contains("serialwrap: 連線失敗"), "{err4}");
+    assert!(!err4.contains("請求可能已送達"), "{err4}");
+}

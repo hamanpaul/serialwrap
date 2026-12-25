@@ -6,9 +6,10 @@
 
 use crate::argparse::{ArgValue, Namespace};
 use crate::cli_trace::{
-    describe_connect_failure, format_trace_line, resolve_cli_trace_level, trace_enabled, TraceMeta,
+    describe_connect_failure, describe_post_send_failure, format_trace_line,
+    resolve_cli_trace_level, trace_enabled, TraceMeta,
 };
-use crate::client::{self, ClientCrash};
+use crate::client::{self, ClientCrash, FailStage};
 use crate::commands::daemon_cmd::{self, AutostartDecision};
 use crate::ctx::CliCtx;
 use crate::endpoint_resolve::{
@@ -360,7 +361,13 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
             .io
             .err_str(&format!("{}\n", format_err_line(&resp, Some(method))));
         if trace_enabled(&level) {
-            emit_connect_failure(ctx, &resolved.endpoint, resolved.source, &resp, &outcome.meta);
+            emit_rpc_failure_hint(
+                ctx,
+                &resolved.endpoint,
+                resolved.source,
+                &outcome.meta,
+                outcome.fail_stage,
+            );
         }
     }
     let cli_fingerprint = crate::install_layout::code_fingerprint(ctx).ok().flatten();
@@ -385,29 +392,47 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
     }
 }
 
-/// issue 171（L8）：trace 啟用且連線失敗（`SOCKET_ERROR`）時，在錯誤行之後補一行實際 endpoint、來源與 errno。
-pub(crate) fn emit_connect_failure(
+/// issue 171（L8）＋F8（FR-io-08）：trace 啟用時依最後一次嘗試的失敗階段（[`FailStage`]，只給顯示層用）補一行提示。
+///
+/// - 送出前失敗（端點格式錯誤、端點無法解析、AF_UNIX 不可用、connect 失敗或逾時）→ 連線提示；
+/// - 送出後失敗（send、recv、空回應、回應無效）→ 明確寫出「請求可能已送達」，不印成連線失敗；
+/// - daemon 回的一般錯誤（沒有傳輸失敗）→ 不印。
+pub(crate) fn emit_rpc_failure_hint(
     ctx: &mut CliCtx<'_>,
     endpoint: &str,
     source: &str,
-    resp: &PyDict,
     meta: &TraceMeta,
+    stage: Option<FailStage>,
 ) {
-    let socket_error = matches!(
-        resp.get("error_code"),
-        Some(PyValue::Str(code)) if code == ErrorCode::SocketError.as_str()
-    );
-    if !socket_error {
-        return;
-    }
+    let post_send = match stage {
+        None => return,
+        Some(
+            FailStage::InvalidEndpoint
+            | FailStage::ResolveEndpoint
+            | FailStage::AfUnixUnavailable
+            | FailStage::Connect,
+        ) => None,
+        Some(FailStage::Send) => Some("send"),
+        Some(FailStage::Recv) => Some("recv"),
+    };
     let home = daemon_cmd::context_home(ctx);
-    let line = describe_connect_failure(
-        endpoint,
-        source,
-        home.as_deref(),
-        meta.errno,
-        meta.errno_name.as_deref(),
-    );
+    let line = match post_send {
+        None => describe_connect_failure(
+            endpoint,
+            source,
+            home.as_deref(),
+            meta.errno,
+            meta.errno_name.as_deref(),
+        ),
+        Some(phase) => describe_post_send_failure(
+            phase,
+            endpoint,
+            source,
+            home.as_deref(),
+            meta.errno,
+            meta.errno_name.as_deref(),
+        ),
+    };
     let _ = ctx.io.err_str(&format!("{line}\n"));
 }
 

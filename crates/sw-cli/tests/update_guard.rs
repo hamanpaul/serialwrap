@@ -371,6 +371,47 @@ fn guard_ping_socket_error_other_than_refused_refuses() {
     assert_untouched(&t, Entry::Rollback, "permission denied");
 }
 
+/// V053-bbf36f6-1（規則 1）：端點無法解析（`resolve_tcp` 失敗）或 AF_UNIX 不可用時，`health.ping` 沒有
+/// 型別化的連線失敗（`RpcFailure` 為 `None`，與 dded13da 相同），健康不明的原因維持 `probe_failed`。
+/// F8 的失敗階段只給 `-v` 提示用，不得把這兩種情況變成連線階段失敗而改走 `rpc_error`。
+#[test]
+fn guard_ping_unresolvable_or_no_af_unix_keeps_probe_failed_reason() {
+    let unresolvable = base(Entry::Rollback);
+    unresolvable.rpc().fail_resolve(
+        "127.0.0.1",
+        sw_pal::traits::PalError::new(
+            PalErrorKind::Io,
+            Some(11001),
+            None,
+            "No such host is known.",
+            "[Errno 11001] getaddrinfo failed",
+        ),
+    );
+    let no_af_unix = base(Entry::Rollback)
+        .with_var("SERIALWRAP_ENDPOINT", "unix:///run/sw-f8/serialwrapd.sock");
+    for (label, t) in [("unresolvable", unresolvable), ("no_af_unix", no_af_unix)] {
+        let (rc, j, err) = run(&t, Entry::Rollback, false);
+        assert_eq!(rc, 2, "{label}：{j:?}\n{err}");
+        assert_eq!(
+            (
+                s(&j, "error_code"),
+                s(&j, "phase"),
+                s(&j, "probe"),
+                s(&j, "health"),
+                s(&j, "reason")
+            ),
+            ("SOCKET_ERROR", "update_safety_check", "health.ping", "unknown", "probe_failed"),
+            "{label}：{j:?}"
+        );
+        assert_eq!(
+            step_names(&j, Entry::Rollback).last().map(String::as_str),
+            Some("safety_check"),
+            "{label}：{j:?}"
+        );
+        assert_untouched(&t, Entry::Rollback, label);
+    }
+}
+
 #[test]
 fn guard_daemon_absent_passes() {
     // 連線被拒或端點不存在，且無 serialwrapd 行程：確認不存在 → 放行進第 3 步。
