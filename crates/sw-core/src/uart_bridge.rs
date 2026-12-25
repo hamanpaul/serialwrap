@@ -326,6 +326,20 @@ struct ActorDispatchGateState {
     /// 測試用（issue 264 H7）：閘門忽略半行（human 行照常），`human_raw_line_open` 保留給 BC-22。
     #[cfg(feature = "test-fakes")]
     half_line_gate_ignored_for_test: bool,
+    /// issue 415（BC-27）：閘門的靜置 Q（ns），取自 `line_quiet.rs` 的產品值（session 的 UART 設定）；飢餓上限 C 由
+    /// [`crate::line_quiet::starvation_cap_ns`] 算出。未設定時為 0（候選當下結案，與 0.5.2 相同）。
+    line_quiet_ns: u64,
+    /// 測試台的靜置覆寫（與 agent line 命令共用 `RxShared::set_line_quiet_override_for_test` 的值）。
+    #[cfg(feature = "test-fakes")]
+    line_quiet_override_for_test: Option<u64>,
+    /// issue 415（G1～G3）：最後一條 human 行的結案觀察（只在 `human_lines == 1` 時有效）。
+    line_quiet: Option<GateQuiet>,
+    /// issue 415（G6）：觀察中的候選經重新分類後不足的時刻；原期限落在觀察期內的命令延到此時再判到期。
+    line_quiet_rejudged_at: Option<Mono>,
+    /// issue 415（G4）：BC-22 `pending_human` 的結清觀察。
+    pending_quiet: Option<GateQuiet>,
+    /// issue 415（G7）：有結案觀察時為 true（actor 沒有等待命令時以此判斷要不要取鎖補判）。只在持有 state 鎖時寫入。
+    quiet_hint: Arc<AtomicBool>,
     prompt_revision: u64,
     /// 此 session 當前接管的 RX window；舊 writer 的晚到回報也在這個 window 線性化。
     active_rx: Option<Weak<RxShared>>,
@@ -379,6 +393,55 @@ struct SettledPrompt {
 impl SettledPrompt {
     fn due(&self) -> Mono {
         self.published_at.saturating_add(HALF_LINE_SETTLE_NS)
+    }
+}
+
+/// issue 415（BC-27）：候選已足以結案時的結案觀察，與一般 agent line 命令同一套時機（BC-30）：
+/// `現在 ≥ 最近一批 RX 的到達時刻＋Q`，或 `現在 ≥ 首個足夠的候選所在批的發布時刻＋C`，才結案。
+///
+/// 觀察期間每批 RX 都重算靜置起點並重新分類（G2）；`first_at` 不重設。重新分類後候選不足時 `candidate` 為 `None`：
+/// 不在觀察期（閘門照常關閉、照常判到期），之後的 RX 再分類為足夠時沿用原 `first_at`。
+#[derive(Clone, Debug)]
+struct GateQuiet {
+    /// 觀察所屬的 RX 世代。
+    epoch: u64,
+    /// 首個足夠的候選所在批的發布時刻（飢餓上限 C 的起點）。
+    first_at: Mono,
+    /// 最近一批 RX 的到達時刻（靜置 Q 的起點）。
+    last_rx_at: Mono,
+    /// 最近一次分類採用的候選；`None`＝候選不足。
+    candidate: Option<QuietCandidate>,
+}
+
+#[derive(Clone, Debug)]
+struct QuietCandidate {
+    /// 候選所在段的起點（絕對字元偏移）。
+    segment_start: u64,
+    /// issue 264 H3(d)：結案時交給半行判定的 prompt（發布時刻為此候選成為可採用的那批發布時刻，G5）。
+    settled: Option<SettledPrompt>,
+    /// 此候選成為可採用的那批 RX 的到達時刻；結案時刻不早於此（飢餓上限已滿之後才足夠者，以此時照 Q=0 結案）。
+    since: Mono,
+}
+
+impl GateQuiet {
+    fn new(epoch: u64, first_at: Mono, last_rx_at: Mono) -> GateQuiet {
+        GateQuiet {
+            epoch,
+            first_at,
+            last_rx_at,
+            candidate: None,
+        }
+    }
+
+    /// 結案時刻：候選足夠時為 `min(最近 RX＋Q, 首個候選＋C)`；候選不足時為 `None`。
+    fn due(&self, quiet_ns: u64) -> Option<Mono> {
+        self.candidate.as_ref()?;
+        let cap = crate::line_quiet::starvation_cap_ns(quiet_ns);
+        Some(
+            self.last_rx_at
+                .saturating_add(quiet_ns)
+                .min(self.first_at.saturating_add(cap)),
+        )
     }
 }
 
@@ -436,6 +499,8 @@ pub struct ActorDispatchGate {
     state: Mutex<ActorDispatchGateState>,
     changed: Condvar,
     prompt_regex: Mutex<Option<Arc<PyRegex>>>,
+    /// issue 415（G7）：與 `ActorDispatchGateState::quiet_hint` 同一個旗標；沒有結案觀察時不取 state 鎖。
+    quiet_hint: Arc<AtomicBool>,
     #[cfg(feature = "test-fakes")]
     hook: Mutex<Option<ActorDispatchGateHook>>,
     /// 測試決定性（二）：每次 `changed` 通知前遞增（RX 快照等待者停放的喚醒條件之一）。
@@ -445,10 +510,13 @@ pub struct ActorDispatchGate {
 
 impl ActorDispatchGate {
     fn new() -> Arc<Self> {
+        let state = ActorDispatchGateState::default();
+        let quiet_hint = Arc::clone(&state.quiet_hint);
         Arc::new(Self {
-            state: Mutex::new(ActorDispatchGateState::default()),
+            state: Mutex::new(state),
             changed: Condvar::new(),
             prompt_regex: Mutex::new(None),
+            quiet_hint,
             #[cfg(feature = "test-fakes")]
             hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -1325,9 +1393,26 @@ impl RxShared {
     }
 
     /// 僅保存測試台選擇；不改變目前產品的完成判定。
+    ///
+    /// issue 415：人機仲裁閘門的 Q 與 agent line 命令同源，同一個覆寫也套用到 session 共用的閘門（同一 session 的各
+    /// RX 實例由測試台以同一個值設定）。
     #[cfg(feature = "test-fakes")]
     pub fn set_line_quiet_override_for_test(&self, value: Option<u64>) {
         *self.line_quiet_override_ns.lock().unwrap() = value;
+        self.actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .line_quiet_override_for_test = value;
+    }
+
+    /// issue 415（BC-27）：設定閘門的靜置 Q（session 的 UART 設定經 `line_quiet::product_quiet_ns_for_uart` 算出）。
+    pub(crate) fn set_human_gate_line_quiet_ns(&self, quiet_ns: u64) {
+        self.actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .line_quiet_ns = quiet_ns;
     }
 
     /// 供測試台與後續 line 等待策略讀取每實例的覆寫值。
@@ -1588,7 +1673,7 @@ impl RxShared {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if self.judge_half_line_if_due(&mut human, now) {
+        if self.settle_due_quiet_if_due(&mut human, now) || self.judge_half_line_if_due(&mut human, now) {
             drop(human);
             self.wake_all();
             return self.human_line_snapshot(now);
@@ -1610,9 +1695,21 @@ impl RxShared {
         let gate_ignored = false;
         let half_line = (human.human_raw_line_open || submitting.is_some()) && !gate_ignored;
         let settling = half_line && human.human_lines == 0;
+        // issue 415（G6）：最後一條 human 行在結案觀察中：判定時刻為觀察的到期時刻（尚未發布的 raw 讓到期延後時不排）。
+        let observing = observing_last_line(&human);
+        let settle_due = if observing {
+            line_quiet_due(&human)
+        } else {
+            settle_due.filter(|_| settling)
+        };
+        let rejudged_at = human
+            .line_quiet_rejudged_at
+            .filter(|_| human.human_lines > 0);
+        let half_line_settled_at = human.half_line.settled_at.filter(|_| half_line);
         HumanLineSnapshot {
             lines: human.human_lines,
             half_line,
+            observing,
             client_id: if human.human_lines > 0 {
                 human.human_line_client.clone()
             } else if half_line {
@@ -1622,9 +1719,68 @@ impl RxShared {
                 None
             },
             last_human_tx_mono: human.last_human_tx_mono,
-            settle_due: settle_due.filter(|due| settling && now < *due),
-            settled_at: human.half_line.settled_at.filter(|_| half_line),
+            settle_due: settle_due.filter(|due| now < *due),
+            settled_at: half_line_settled_at.max(rejudged_at),
         }
+    }
+
+    /// issue 415：`now` 已到期的結案觀察在到期時刻結案；沒有到期的觀察時不取 RX window。回傳狀態是否改變。
+    fn settle_due_quiet_if_due(&self, human: &mut ActorDispatchGateState, now: Mono) -> bool {
+        let due = line_quiet_due(human)
+            .into_iter()
+            .chain(pending_quiet_due(human))
+            .min();
+        if due.is_none_or(|due| now < due) {
+            return false;
+        }
+        let active_rx = human.active_rx.as_ref().and_then(Weak::upgrade);
+        let mut window = active_rx
+            .as_deref()
+            .unwrap_or(self)
+            .inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let changed = settle_due_quiet_locked(human, &window, now);
+        if changed {
+            window.revision = window.revision.saturating_add(1);
+        }
+        changed
+    }
+
+    /// issue 415（G4、G7）：actor 沒有等待命令時，於事件結尾補判已到期的結案觀察（沒有觀察時只讀一個旗標）。
+    pub(crate) fn settle_due_human_quiet(&self, now: Mono) {
+        if !self.actor_dispatch_gate.quiet_hint.load(Ordering::Acquire) {
+            return;
+        }
+        let mut human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.settle_due_quiet_if_due(&mut human, now) {
+            drop(human);
+            self.wake_all();
+        }
+    }
+
+    /// 測試用（test-fakes，issue 415）：目前的結案觀察（human 行、pending_human）：
+    /// （首個足夠候選的發布時刻，最近一批 RX 的到達時刻，到期時刻；候選不足時為 `None`）。
+    #[cfg(feature = "test-fakes")]
+    pub fn human_gate_quiet_for_test(&self) -> [Option<(Mono, Mono, Option<Mono>)>; 2] {
+        let human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let line = human
+            .line_quiet
+            .as_ref()
+            .map(|quiet| (quiet.first_at, quiet.last_rx_at, line_quiet_due(&human)));
+        let pending = human
+            .pending_quiet
+            .as_ref()
+            .map(|quiet| (quiet.first_at, quiet.last_rx_at, pending_quiet_due(&human)));
+        [line, pending]
     }
 
     /// 測試用（test-fakes）：目前在途 human 行數（issue 364）。
@@ -1747,7 +1903,9 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         let prompt = prompt_regex.as_deref();
         let epoch = human.active_rx_epoch.unwrap_or(window.watermark.0);
-        settle_human_lines_locked(&mut human, &window, prompt, epoch, window.last_rx_mono);
+        let rx_at = window.last_rx_mono;
+        settle_human_lines_locked(&mut human, &window, prompt, epoch, rx_at, window.line_published_mono);
+        settle_due_quiet_locked(&mut human, &window, rx_at);
         settle_half_line_ctrl_c_locked(&mut human, &window, prompt, epoch);
         window.revision = window.revision.saturating_add(1);
         drop(window);
@@ -1858,7 +2016,9 @@ impl RxShared {
         window.prompt_evidence_barrier_offset = end_offset;
         window.revision = window.revision.saturating_add(1);
         let now = window.last_rx_mono;
-        settle_pending_human_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
+        let published_at = window.line_published_mono;
+        settle_pending_human_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now, published_at);
+        settle_due_quiet_locked(&mut human, &window, now);
         drop(window);
         drop(human);
         self.wake_all();
@@ -1946,13 +2106,16 @@ impl RxShared {
         window.revision = window.revision.saturating_add(1);
         let now = window.last_rx_mono;
         let epoch = human.active_rx_epoch.unwrap_or(window.watermark.0);
+        let published_at = window.line_published_mono;
         settle_pending_human_locked(
             &mut human,
             &window,
             prompt_regex.as_deref(),
             epoch,
             now,
+            published_at,
         );
+        settle_due_quiet_locked(&mut human, &window, now);
         drop(window);
         drop(human);
         self.wake_all();
@@ -2034,6 +2197,8 @@ impl RxShared {
             .inner
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        // issue 415（G4）：決策前先結清已到期的 pending_human 觀察（事件時間為到期時刻）。
+        settle_due_quiet_locked(&mut state, &window, mono_ns);
         let current_boundary = state
             .pending_human_epoch
             .zip(state.pending_human_rx_offset);
@@ -2057,6 +2222,8 @@ impl RxShared {
             state.pending_human = false;
             state.pending_human_epoch = None;
             state.pending_human_rx_offset = None;
+            state.pending_quiet = None;
+            sync_quiet_hint(&state);
             push_human_state_event(&mut state, mono_ns, HumanStateEventKind::TimeoutConsumed);
             window.revision = window.revision.saturating_add(1);
             pending_consumed = true;
@@ -4160,8 +4327,10 @@ impl RxShared {
             human.active_rx_epoch = Some(epoch);
         }
         let now = event_time();
+        let mut line_published_at = now;
         if !data.is_empty() || !window_data.is_empty() {
             let published_at = publication_time();
+            line_published_at = published_at;
             // 有在途登記者，到達時已記過無活動時間；讀到與發布之間不算靜置。
             if publication.is_none() {
                 window.note_line_quiet_gap(published_at);
@@ -4187,6 +4356,8 @@ impl RxShared {
         }
         window.revision = window.revision.saturating_add(1);
         if !window_data.is_empty() {
+            // issue 415：到期的結案觀察先以到期時刻結案（依追加前的 RX），再定下已期滿的半行判定。
+            settle_due_quiet_locked(&mut human, &window, now);
             freeze_due_half_line_judgement_locked(&mut human, &window, now);
             let decoded = decode_utf8_replace(window_data);
             let start_offset = window
@@ -4223,9 +4394,12 @@ impl RxShared {
             }
         }
         if !window_data.is_empty() {
-            settle_human_lines_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
-            settle_half_line_ctrl_c_locked(&mut human, &window, prompt_regex.as_deref(), epoch);
-            settle_pending_human_locked(&mut human, &window, prompt_regex.as_deref(), epoch, now);
+            let prompt = prompt_regex.as_deref();
+            settle_human_lines_locked(&mut human, &window, prompt, epoch, now, line_published_at);
+            settle_half_line_ctrl_c_locked(&mut human, &window, prompt, epoch);
+            settle_pending_human_locked(&mut human, &window, prompt, epoch, now, line_published_at);
+            // Q＝0（或飢餓上限已滿）時在這批 RX 當下結案。
+            settle_due_quiet_locked(&mut human, &window, now);
         }
         drop(window);
         drop(human);
@@ -4486,6 +4660,7 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let event_mono = clock.mono_ns();
+        settle_due_quiet_locked(&mut human, &window, event_mono);
         let epoch = human.active_rx_epoch.unwrap_or(window.watermark.0);
         let rx_offset = window
             .trimmed
@@ -4534,12 +4709,14 @@ impl RxShared {
                 human.raw_human_submit = Some(RawHumanSubmit {
                     op_id: line.op_id,
                     boundary: human_boundary_after_submit(self, &human, writer_epoch),
-                    lines_in_flight: human.human_lines > 0,
+                    lines_in_flight: lines_open_for_tx(&human) > 0,
                     closed: None,
                     client: line.client_id.map(str::to_string),
                 });
             }
             let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            // issue 415（G4）：命令邊界的 human 狀態以送出當下為準，已到期的結案觀察先結案。
+            settle_due_quiet_locked(&mut human, &window, clock.mono_ns());
             let mut boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
                 command_boundary(&human, &window)
             });
@@ -4585,6 +4762,8 @@ impl RxShared {
             {
                 let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
                 let event_mono = clock.mono_ns();
+                // issue 415：登記這筆 TX 之前，已到期的結案觀察先以到期時刻結案（事件依時間排序）。
+                settle_due_quiet_locked(&mut human, &window, event_mono);
                 if let (Some(op_id), Some(boundary)) = (command_op_id, candidate_boundary) {
                     if !command_boundary_recorded {
                         window.command_tx_boundary = Some((op_id, boundary));
@@ -4656,7 +4835,7 @@ impl RxShared {
                                 (epoch, rx_offset),
                             );
                             // 同一筆 TX 自己開了行：其後的位元組是給該行所啟動程式的輸入。
-                            let in_flight = human.human_lines > 0;
+                            let in_flight = lines_open_for_tx(&human) > 0;
                             if let Some(submit) = human
                                 .raw_human_submit
                                 .as_mut()
@@ -5202,7 +5381,7 @@ impl RxShared {
         #[cfg(feature = "test-fakes")]
         let mut publication_pending_at = None;
         loop {
-            let human = self
+            let mut human = self
                 .actor_dispatch_gate
                 .state
                 .lock()
@@ -5211,6 +5390,8 @@ impl RxShared {
             let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             // 同一輪的期限與靜置以同一次時鐘讀數判斷，期限已到就不會再判成「靜置未滿」。
             let now = clock.mono_ns();
+            // issue 415（G4）：快照的 human 狀態以本輪時刻為準，已到期的結案觀察先結案。
+            settle_due_quiet_locked(&mut human, &window, now);
             if now >= deadline {
                 drop(window);
                 drop(human);
@@ -5562,13 +5743,15 @@ impl RxShared {
             hook();
         }
         let (deadline_snapshot, unscreened) = {
-            let human = self
+            let mut human = self
                 .actor_dispatch_gate
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
             let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            // issue 415（G4）：期限結算看得到期限前已到期的結清（事件時間為到期時刻，依期限篩選）。
+            settle_due_quiet_locked(&mut human, &window, clock.mono_ns());
             let unscreened = quiet.filter(|wait| wait.quiet_ns != 0).map(|wait| {
                 let evidence = snapshot_prompt_evidence(&window, window.watermark, human.prompt_revision)
                     .map(|evidence| evidence.literal);
@@ -6455,6 +6638,9 @@ fn advance_pending_human_boundary(
     let latest = current.map_or(candidate, |current| current.max(candidate));
     if current != Some(latest) {
         human.pending_human_scan = None;
+        // issue 415（G8）：邊界移動（新的 human TX、連線世代變更）時結清觀察作廢。
+        human.pending_quiet = None;
+        sync_quiet_hint(human);
     }
     human.pending_human_epoch = Some(latest.0);
     human.pending_human_rx_offset = Some(latest.1);
@@ -6471,10 +6657,21 @@ fn record_human_tx_locked(
     human.human_tx_generation = human.human_tx_generation.saturating_add(1);
     human.pending_human = true;
     human.last_human_tx_mono = Some(mono_ns);
+    // issue 415：新的 human TX 要等它自己之後的 prompt；先前的結清觀察作廢。
+    human.pending_quiet = None;
     let (boundary_epoch, boundary_offset) =
         advance_pending_human_boundary(human, epoch, rx_offset);
     human.human_tx_epoch = Some(boundary_epoch);
     human.last_human_tx_rx_offset = boundary_offset;
+    sync_quiet_hint(human);
+}
+
+/// issue 415：結案觀察旗標與 state 一致（只在持有 state 鎖時呼叫）。
+fn sync_quiet_hint(human: &ActorDispatchGateState) {
+    human.quiet_hint.store(
+        human.line_quiet.is_some() || human.pending_quiet.is_some(),
+        Ordering::Release,
+    );
 }
 
 /// issue 364 R1：計算 human TX 位元組中的行終止符數（CR、LF 各算一條，相鄰 CR LF 只算一條）。
@@ -6513,7 +6710,7 @@ fn note_human_line_bytes_locked(
         Some(job) if job.op_id == line.op_id => job,
         _ => HumanLineJob {
             op_id: line.op_id,
-            opens: human.human_lines == 0,
+            opens: lines_open_for_tx(human) == 0,
             counted: 0,
             last_cr: false,
         },
@@ -6521,6 +6718,12 @@ fn note_human_line_bytes_locked(
     if job.opens {
         let opened = count_line_terminators(bytes, &mut job.last_cr);
         if opened > 0 {
+            // issue 415：結案觀察中的最後一條，human 已在它的 prompt 上送出新的一行：先結掉它（與 0.5.2 在候選當下
+            // 結案相同），新行的邊界取這筆 TX 的位置，候選之後、這筆 TX 之前的 RX 不算新行的候選。閘門在同一個臨界區內
+            // 由新行接著關閉，不會打開。
+            if observing_last_line(human) {
+                close_observed_line_locked(human);
+            }
             if human.human_lines == 0 {
                 human.human_line_boundary = Some(boundary);
                 human.human_line_scan = None;
@@ -6541,6 +6744,10 @@ fn clear_human_lines_locked(human: &mut ActorDispatchGateState) {
     human.human_line_adopted.clear();
     human.human_line_client = None;
     human.human_line_job = None;
+    // issue 415（G8）：觀察中的狀態一起清掉，不得留到之後開的行。
+    human.line_quiet = None;
+    human.line_quiet_rejudged_at = None;
+    sync_quiet_hint(human);
     // issue 264 H3(e)：正在送出的按鍵也不再是給先前程式的輸入。
     if let Some(submit) = human.raw_human_submit.as_mut() {
         submit.lines_in_flight = false;
@@ -6656,13 +6863,16 @@ fn scan_prompt_candidates(
 
 /// issue 364 R2：RX 發布時依序以 prompt 候選關閉在途 human 行；同一候選不重複關閉。
 ///
-/// issue 264 H3(d)：最後一條結案、而目前的半行（或正在送出的 raw human 位元組）是給執行中程式的輸入時，記下採用的
-/// prompt 與發布時刻 `published_at`，200 ms 的判定由此起算。
+/// issue 415（BC-27）：最後一條以外的行照舊在候選當下關閉（G3）；最後一條的候選只開始（或延續）結案觀察
+/// （[`GateQuiet`]），由 [`settle_due_quiet_locked`] 在靜置 Q 或飢餓上限 C 滿時結案。`rx_at` 為這批 RX 的到達時刻
+/// （Q 的起點），`published_at` 為發布時刻（C 的起點，與半行 200 ms 的起點，G5）；不是 RX 發布的補判以最近一次 RX
+/// 的時刻代替，只會多等、不會提早。
 fn settle_human_lines_locked(
     human: &mut ActorDispatchGateState,
     window: &RxWindow,
     prompt: Option<&PyRegex>,
     epoch: u64,
+    rx_at: Mono,
     published_at: Mono,
 ) {
     if human.human_lines == 0 {
@@ -6675,84 +6885,256 @@ fn settle_human_lines_locked(
     if boundary_epoch != epoch || window.watermark.0 != epoch {
         return;
     }
+    // G3：最後一條以外的行，每個候選依序立即關閉一條；最後一條換人時觀察重新開始。
+    if human.human_lines > 1 {
+        human.line_quiet = None;
+        human.line_quiet_rejudged_at = None;
+        let scan = scan_prompt_candidates(
+            window,
+            boundary,
+            human.human_line_scan,
+            &human.human_line_adopted,
+            prompt,
+            human.human_lines - 1,
+        );
+        human.human_lines = human.human_lines.saturating_sub(scan.adopted.len());
+        apply_open_line_scan_locked(human, boundary_epoch, scan);
+        if human.human_lines > 1 {
+            return;
+        }
+    }
+    let Some((_, boundary)) = human.human_line_boundary else {
+        return;
+    };
     let scan = scan_prompt_candidates(
         window,
         boundary,
         human.human_line_scan,
         &human.human_line_adopted,
         prompt,
-        human.human_lines,
+        1,
     );
-    human.human_lines = human.human_lines.saturating_sub(scan.adopted.len());
-    if human.human_lines == 0 {
-        let half_line = human.human_raw_line_open && human.half_line.program_input;
-        let submitting = human
+    let Some(&segment_start) = scan.adopted.first() else {
+        // G2：重新分類後候選不足，觀察暫停（閘門照常關閉）；續掃記帳照舊。
+        if let Some(quiet) = human.line_quiet.as_mut() {
+            quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
+            if quiet.candidate.take().is_some() {
+                human.line_quiet_rejudged_at = Some(rx_at);
+            }
+        }
+        apply_open_line_scan_locked(human, boundary_epoch, scan);
+        return;
+    };
+    // issue 264 H3(d)：結案時要交給半行判定的 prompt；目前的半行（或正在送出的位元組）不是給執行中程式的輸入時不需要。
+    let needs_settled = (human.human_raw_line_open && human.half_line.program_input)
+        || human
             .raw_human_submit
             .as_ref()
             .is_some_and(|submit| submit.lines_in_flight && submit.boundary.0 == epoch);
-        if half_line || submitting {
-            let settled = scan.adopted.last().and_then(|segment_start| {
-                settled_prompt(window, *segment_start, prompt, epoch, published_at)
-            });
-            if let Some(submit) = human.raw_human_submit.as_mut().filter(|_| submitting) {
-                submit.closed = settled.clone();
-            }
-            if half_line {
-                human.half_line.settled = settled;
-            }
-        }
-        human.human_line_boundary = None;
-        human.human_line_scan = None;
-        human.human_line_adopted.clear();
-        human.human_line_client = None;
-    } else if scan.held {
+    let quiet = human
+        .line_quiet
+        .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
+    quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
+    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+        quiet.candidate = Some(QuietCandidate {
+            segment_start,
+            settled: needs_settled
+                .then(|| settled_prompt(window, segment_start, prompt, epoch, published_at))
+                .flatten(),
+            since: rx_at,
+        });
+    }
+    human.quiet_hint.store(true, Ordering::Release);
+}
+
+/// issue 364 R2：沒有讓在途 human 行全部結案的掃描結果記帳（邊界、續掃起點、已採用的暫緩後候選）。
+fn apply_open_line_scan_locked(
+    human: &mut ActorDispatchGateState,
+    boundary_epoch: u64,
+    scan: PromptCandidateScan,
+) {
+    if scan.held {
         // 前方仍有被暫緩的中間候選：邊界不動、續掃起點停在它之前，記下其後已採用的候選以免重掃時重算。
         human.human_line_scan = scan.resume;
         human.human_line_adopted.extend(scan.adopted);
     } else if let Some(settled) = scan.settled_end {
         human.human_line_boundary = Some((boundary_epoch, settled));
         human.human_line_scan = None;
-        human.human_line_adopted.clear();
+        // issue 415（G3）：掃描可能因只關到倒數第二條而停在已採用的尾端候選之前；新邊界之後已採用者仍不得重算。
+        human.human_line_adopted.retain(|start| *start >= settled);
     } else {
         human.human_line_scan = scan.resume;
     }
 }
 
+/// issue 415：閘門採用的 Q（測試台覆寫優先）。
+fn gate_quiet_ns(human: &ActorDispatchGateState) -> u64 {
+    #[cfg(feature = "test-fakes")]
+    if let Some(value) = human.line_quiet_override_for_test {
+        return value;
+    }
+    human.line_quiet_ns
+}
+
+/// issue 415：最後一條 human 行正在結案觀察（候選足夠）。
+fn observing_last_line(human: &ActorDispatchGateState) -> bool {
+    human.human_lines == 1
+        && human
+            .line_quiet
+            .as_ref()
+            .is_some_and(|quiet| quiet.candidate.is_some())
+}
+
+/// issue 415：human TX 看到的在途行數。觀察中的最後一條視同已結案，與 0.5.2 在候選當下結案時相同：新的終止符照常
+/// 開行（R1）、其後的位元組不算給執行中程式的輸入（issue 264 H3(d)）。閘門本身仍等觀察結案才開。
+fn lines_open_for_tx(human: &ActorDispatchGateState) -> usize {
+    human
+        .human_lines
+        .saturating_sub(usize::from(observing_last_line(human)))
+}
+
+/// issue 415：結案觀察的到期時刻（最後一條 human 行；不在觀察期時為 `None`）。
+fn line_quiet_due(human: &ActorDispatchGateState) -> Option<Mono> {
+    if human.human_lines != 1 {
+        return None;
+    }
+    let quiet = human.line_quiet.as_ref()?;
+    let due = quiet.due(gate_quiet_ns(human))?;
+    Some(due.max(quiet.candidate.as_ref()?.since))
+}
+
+/// issue 415（G4）：pending_human 結清觀察的到期時刻。
+fn pending_quiet_due(human: &ActorDispatchGateState) -> Option<Mono> {
+    if !human.pending_human {
+        return None;
+    }
+    let quiet = human.pending_quiet.as_ref()?;
+    let due = quiet.due(gate_quiet_ns(human))?;
+    Some(due.max(quiet.candidate.as_ref()?.since))
+}
+
+/// issue 415（G1、G4、G7）：`now` 之前已到期的結案觀察，以到期時刻結案（human 行、BC-22 pending_human）。
+///
+/// 仍有已讀到、尚未發布的 raw 時不結案：那批 RX 在到期前就到了，發布時會重新分類並重算靜置。沒有觀察時只做旗標檢查。
+/// 回傳狀態是否改變。
+fn settle_due_quiet_locked(human: &mut ActorDispatchGateState, window: &RxWindow, now: Mono) -> bool {
+    if human.line_quiet.is_none() && human.pending_quiet.is_none() {
+        return false;
+    }
+    if window.raw_publication_pending > 0 {
+        return false;
+    }
+    let mut changed = false;
+    if line_quiet_due(human).is_some_and(|due| now >= due) {
+        close_observed_line_locked(human);
+        changed = true;
+    }
+    if let Some(due) = pending_quiet_due(human).filter(|due| now >= *due) {
+        settle_pending_at_locked(human, due);
+        changed = true;
+    }
+    if human.human_lines != 1 {
+        human.line_quiet = None;
+    }
+    if !human.pending_human {
+        human.pending_quiet = None;
+    }
+    sync_quiet_hint(human);
+    changed
+}
+
+/// issue 415：結案觀察中的最後一條 human 行（issue 364 的「最後一條結案」處理）。
+///
+/// issue 264 H3(d)：目前的半行（或正在送出的 raw human 位元組）是給執行中程式的輸入時，交出採用的 prompt；200 ms 的判定
+/// 由該 prompt 的發布時刻起算（G5）。
+fn close_observed_line_locked(human: &mut ActorDispatchGateState) {
+    let quiet = human.line_quiet.take();
+    let epoch = quiet.as_ref().map(|quiet| quiet.epoch);
+    let settled = quiet
+        .and_then(|quiet| quiet.candidate)
+        .and_then(|candidate| candidate.settled);
+    human.human_lines = 0;
+    let half_line = human.human_raw_line_open && human.half_line.program_input;
+    let submitting = human
+        .raw_human_submit
+        .as_ref()
+        .is_some_and(|submit| submit.lines_in_flight && Some(submit.boundary.0) == epoch);
+    if let Some(submit) = human.raw_human_submit.as_mut().filter(|_| submitting) {
+        submit.closed = settled.clone();
+    }
+    if half_line {
+        human.half_line.settled = settled;
+    }
+    human.human_line_boundary = None;
+    human.human_line_scan = None;
+    human.human_line_adopted.clear();
+    human.human_line_client = None;
+    human.line_quiet_rejudged_at = None;
+}
+
+/// issue 415（G4）：pending_human 在到期時刻 `at` 結清；`PromptSettled` 的事件時間為到期時刻（不早於已記錄的事件）。
+fn settle_pending_at_locked(human: &mut ActorDispatchGateState, at: Mono) {
+    human.pending_quiet = None;
+    human.pending_human = false;
+    human.pending_human_epoch = None;
+    human.pending_human_rx_offset = None;
+    human.pending_human_scan = None;
+    let at = human
+        .human_state_events
+        .back()
+        .map_or(at, |event| at.max(event.mono_ns));
+    push_human_state_event(human, at, HumanStateEventKind::PromptSettled);
+}
+
+/// BC-22：human TX 之後的 prompt 候選讓 pending_human 結清。
+///
+/// issue 415（G4）：候選只開始（或延續）結清觀察，與 human 行同一套時機；實際結清在 [`settle_due_quiet_locked`]。
 fn settle_pending_human_locked(
     human: &mut ActorDispatchGateState,
     window: &RxWindow,
     prompt: Option<&PyRegex>,
     epoch: u64,
-    mono_ns: Mono,
-) -> bool {
+    rx_at: Mono,
+    published_at: Mono,
+) {
     if human.human_in_flight != 0 || !human.pending_human {
-        return false;
+        return;
     }
     let Some(boundary_epoch) = human.pending_human_epoch else {
-        return false;
+        return;
     };
     let Some(rx_offset) = human.pending_human_rx_offset else {
-        return false;
+        return;
     };
     let Some(prompt) = prompt else {
-        return false;
+        return;
     };
     if boundary_epoch != epoch || window.watermark.0 != boundary_epoch {
-        return false;
+        return;
     }
     // G-11：與 human 行結案（R2）同一個 prompt 候選分類器、同一個 RX 發布時點。
     // 只需一個候選即結清（limit=1），不必記錄已採用的候選。
     let scan = scan_prompt_candidates(window, rx_offset, human.pending_human_scan, &[], prompt, 1);
-    if scan.adopted.is_empty() {
+    let Some(&segment_start) = scan.adopted.first() else {
         human.pending_human_scan = scan.resume;
-        return false;
+        if let Some(quiet) = human.pending_quiet.as_mut() {
+            quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
+            quiet.candidate = None;
+        }
+        return;
+    };
+    let quiet = human
+        .pending_quiet
+        .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
+    quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
+    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+        quiet.candidate = Some(QuietCandidate {
+            segment_start,
+            settled: None,
+            since: rx_at,
+        });
     }
-    human.pending_human = false;
-    human.pending_human_epoch = None;
-    human.pending_human_rx_offset = None;
-    human.pending_human_scan = None;
-    push_human_state_event(human, mono_ns, HumanStateEventKind::PromptSettled);
-    true
+    human.quiet_hint.store(true, Ordering::Release);
 }
 
 fn record_human_tx_unknown_locked(
@@ -6766,10 +7148,12 @@ fn record_human_tx_unknown_locked(
     human.human_tx_generation = human.human_tx_generation.saturating_add(1);
     human.pending_human = true;
     human.last_human_tx_mono = Some(mono_ns);
+    human.pending_quiet = None;
     let (boundary_epoch, boundary_offset) =
         advance_pending_human_boundary(human, epoch, rx_offset);
     human.human_tx_epoch = Some(boundary_epoch);
     human.last_human_tx_rx_offset = boundary_offset;
+    sync_quiet_hint(human);
     if raw_input {
         open_half_line_unknown_locked(human, client_id);
     }
@@ -6843,7 +7227,7 @@ fn raw_human_submit_locked(
         .unwrap_or(RawHumanSubmit {
             op_id,
             boundary: reported,
-            lines_in_flight: human.human_lines > 0,
+            lines_in_flight: lines_open_for_tx(human) > 0,
             closed: None,
             client: None,
         })
@@ -6877,7 +7261,11 @@ fn apply_half_line_bytes_locked(
     }
     let closed = submit.closed.clone().filter(|_| human.human_lines == 0);
     human.human_raw_line_open = true;
-    human.half_line.program_input = human.human_lines > 0 || closed.is_some();
+    // issue 415：觀察中的最後一條視同已結案；但送出時它尚未進入觀察（`submit.lines_in_flight`）、回報前才進入者，
+    // 這些位元組仍是給執行中程式的輸入，觀察結案時由採用的 prompt 起算 200 ms（與 0.5.2 在送出期間結案時相同）。
+    let observed_since_submit = observing_last_line(human) && submit.lines_in_flight;
+    human.half_line.program_input =
+        lines_open_for_tx(human) > 0 || observed_since_submit || closed.is_some();
     human.half_line.settled = closed;
     human.half_line.ctrl_c = (tail.last() == Some(&CTRL_C)).then_some(submit.boundary);
     human.half_line.ctrl_c_scan = None;
@@ -6918,7 +7306,20 @@ fn freeze_due_half_line_judgement_locked(
         .raw_human_submit
         .as_mut()
         .and_then(|submit| submit.closed.as_mut());
-    for settled in human.half_line.settled.as_mut().into_iter().chain(closed) {
+    // issue 415（G5）：結案觀察中的候選也一樣；觀察以飢餓上限 C 結案時，判定仍只依 prompt 發布＋200 ms 當下的 RX。
+    let observed = human
+        .line_quiet
+        .as_mut()
+        .and_then(|quiet| quiet.candidate.as_mut())
+        .and_then(|candidate| candidate.settled.as_mut());
+    for settled in human
+        .half_line
+        .settled
+        .as_mut()
+        .into_iter()
+        .chain(closed)
+        .chain(observed)
+    {
         if settled.redisplayed.is_none()
             && settled.epoch == window.watermark.0
             && now >= settled.due()
@@ -7276,12 +7677,14 @@ pub(crate) struct HumanLineSnapshot {
     pub(crate) lines: usize,
     /// issue 264：半行在途（閘門用；H7 的測試 hook 可讓閘門忽略）。
     pub(crate) half_line: bool,
+    /// issue 415（G6）：最後一條 human 行在結案觀察中（候選已足夠、靜置 Q 或飢餓上限 C 未滿）。
+    pub(crate) observing: bool,
     /// 在途 human 行的開行 client；沒有 human 行、只有半行時為開啟半行的 client（H2）。
     pub(crate) client_id: Option<String>,
     pub(crate) last_human_tx_mono: Option<Mono>,
-    /// H3(d)：半行正在等 200 ms 判定時的判定時刻（尚未到期）。
+    /// H3(d)：半行正在等 200 ms 判定時的判定時刻（尚未到期）；issue 415：結案觀察中為觀察的到期時刻。
     pub(crate) settle_due: Option<Mono>,
-    /// H3(d)：最近一次判定半行仍在途的判定時刻。
+    /// H3(d)：最近一次判定半行仍在途的判定時刻；issue 415：結案觀察經重新分類而中止的時刻（取兩者較晚者）。
     pub(crate) settled_at: Option<Mono>,
 }
 

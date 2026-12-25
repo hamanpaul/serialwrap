@@ -1286,6 +1286,10 @@ impl SessionCore {
             password_regex.clone(),
             profile.template.console_unlock_env.clone(),
         );
+        // issue 415（BC-27）：人機仲裁閘門的靜置 Q 與一般 line 命令同源（`line_quiet.rs`）。
+        deps.rx.set_human_gate_line_quiet_ns(crate::line_quiet::product_quiet_ns_for_uart(
+            &profile.template.uart,
+        ));
         SessionCore {
             profile,
             patterns,
@@ -4478,6 +4482,9 @@ impl SessionCore {
                 self.deps
                     .rx
                     .set_human_prompt_regex_shared(shared_or_never(&patterns.prompt));
+                self.deps.rx.set_human_gate_line_quiet_ns(
+                    crate::line_quiet::product_quiet_ns_for_uart(&profile.template.uart),
+                );
                 self.sid = format!("{}:{}", profile.template.profile_name, profile.com);
                 self.password_regex = patterns.password_regex();
                 self.patterns = patterns;

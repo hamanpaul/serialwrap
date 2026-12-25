@@ -14,6 +14,12 @@
 //! 唯一例外是 H3(d) 的 200 ms 判定期間（程式執行中按的鍵在 human 行結案後等待判定）：閘門維持關閉，但不算卡住、
 //! 不判到期，原期限落在這段期間的命令延到判定後再處理；有命令等待時計時器排在判定時刻。
 //!
+//! 結案觀察（issue 415，BC-27 擴充）：最後一條 human 行的候選出現後不立即結案；自最近一批 RX 起靜置滿 Q，或自首個
+//! 足夠的候選起滿飢餓上限 C 才結案（Q、C 取自 `line_quiet.rs`，與一般 line 命令的 BC-30 同一套時機）。觀察期間閘門
+//! 維持關閉、不算卡住、不判到期（與 200 ms 判定期間相同），有命令等待時計時器排在觀察的到期時刻；觀察期間的新 RX
+//! 重算靜置並重新分類，候選不足時回到一般的關閉狀態，原期限落在觀察期內者延到重新分類的時刻。最後一條以外的行
+//! 仍在候選當下關閉。
+//!
 //! 卡住（issue 364 第二張，OD-122 第 3 點，S1～S4）：human 行在途、最後一次 human TX 已知、且
 //! `現在 − 最後一次 human TX ≥ W` 時，新送到的受管命令在 admission 之後立即結束為 `pending_human`
 //! （不入列、零 TX、不寫完成 META，寫一筆 `outcome=pending` 的稽核 META）；已在等待的命令不受影響，照 R6 到期。
@@ -91,8 +97,8 @@ impl SessionCore {
             return None;
         }
         let snapshot = self.deps.rx.human_line_snapshot(now);
-        // issue 264 H3(d)：200 ms 判定期間不算卡住。
-        if !Self::gate_closed(&snapshot) || snapshot.settle_due.is_some() {
+        // issue 264 H3(d)：200 ms 判定期間不算卡住；issue 415（G6）：結案觀察期間同樣不算卡住。
+        if !Self::gate_closed(&snapshot) || snapshot.settle_due.is_some() || snapshot.observing {
             return None;
         }
         let idle = now.saturating_sub(snapshot.last_human_tx_mono?);
@@ -219,6 +225,8 @@ impl SessionCore {
         if self.human_gate.waits.is_empty() && !self.human_gate.deferred {
             self.human_gate.flush_outcome = None;
             self.set_human_gate_timer(None);
+            // issue 415（G4）：沒有等待命令時，已到期的結案觀察在事件結尾補判（沒有觀察時只讀一個旗標）。
+            self.deps.rx.settle_due_human_quiet(now);
             return Vec::new();
         }
         let mut effects = Vec::new();
@@ -228,8 +236,9 @@ impl SessionCore {
         let snapshot = self.deps.rx.human_line_snapshot(now);
         let closed = !self.is_passthrough() && Self::gate_closed(&snapshot);
         if closed {
-            // issue 264 H3(d)：判定期間不判到期，原期限落在這段期間的命令延到判定後再處理。
-            if snapshot.settle_due.is_none() {
+            // issue 264 H3(d)：判定期間不判到期，原期限落在這段期間的命令延到判定後再處理；issue 415（G6）：結案觀察
+            // 期間同樣不判到期，延到結案或重新分類之後。
+            if snapshot.settle_due.is_none() && !snapshot.observing {
                 self.expire_human_gate_waits(&snapshot, now, &mut effects);
             }
         } else if self.human_gate.deferred
@@ -240,11 +249,14 @@ impl SessionCore {
             self.reconcile_human_gate_waits(now, &mut effects);
         }
         // R9：到期計時只在閘門關閉且有命令等待時存在；每次重算以最早的期限取代舊的計時。半行的 200 ms 判定期間
-        // 排在判定時刻（issue 264 H3(d)）。
+        // 排在判定時刻（issue 264 H3(d)）；結案觀察期間排在觀察的到期時刻（issue 415 G7）。觀察已到期、只因尚未發布的
+        // RX 而延後時不排：那批 RX 發布後的事件會重新判定。
         let desired = if closed && self.human_gate.waits.is_empty() {
             None
         } else if let Some(due) = snapshot.settle_due.filter(|_| closed) {
             Some(due)
+        } else if closed && snapshot.observing {
+            None
         } else if closed {
             self.next_human_gate_deadline(&snapshot)
                 .filter(|at| *at > now)
