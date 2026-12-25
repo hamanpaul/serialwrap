@@ -20,7 +20,7 @@ use sw_proto::pyre::PyRegex;
 use crate::command_completion::CandidateScreen;
 use crate::drain::StopId;
 use crate::login_wait::{LoginMatch, LoginWindow};
-use crate::mailbox::{ControlEvent, DataEvent};
+use crate::mailbox::{ControlEvent, ControlSender, DataEvent};
 use crate::tx_writer::{
     spawn_tx_writer_observed, EvidenceGap, Fence, HumanSecretRange, HumanTxWindowSnapshot,
     TxLedger, TxWriterHandle, TxWriterStop,
@@ -793,7 +793,7 @@ struct RxReaderGate {
     finalizing: bool,
     finalize_pending: bool,
     finalize_wake_sent: bool,
-    reader_tick: Option<Sender<ControlEvent>>,
+    reader_tick: Option<ControlSender>,
 }
 
 /// reader 的一筆 RX 發布區段；actor 的終態快照只讀取原子接收序號，不等待此鎖。
@@ -2658,7 +2658,7 @@ impl RxShared {
         RxReaderInFlight { rx: self }
     }
 
-    fn set_reader_tick_sender(&self, sender: Sender<ControlEvent>) {
+    fn set_reader_tick_sender(&self, sender: ControlSender) {
         self.reader_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -7299,8 +7299,8 @@ pub struct ReaderCtx {
     pub wal: Arc<WalWriter>,
     pub rx: Arc<RxShared>,
     pub sentinel: Option<Box<dyn ConsoleIo>>,
-    pub data: Sender<crate::mailbox::DataEvent>,
-    pub control: Sender<crate::mailbox::ControlEvent>,
+    pub data: crate::mailbox::DataSender,
+    pub control: crate::mailbox::ControlSender,
     pub clock: Arc<dyn Clock>,
     /// P6 增補 #21：RX 於 WAL 之後 `try_send` 給 ConsoleHub（`None`＝無 hub；P6 起 `sentinel` 一律 `None`）。
     pub hub: Option<crate::human_console::hub::HubTap>,
@@ -8037,8 +8037,8 @@ pub struct IoWorkerArgs {
     pub sentinel: Option<Box<dyn ConsoleIo>>,
     /// 哨兵 PTY slave 的 keepalive（與 master 同生命週期；worker 收尾關閉 master 後一併釋放）。
     pub sentinel_keepalive: Option<sw_pal::traits::KeepAlive>,
-    pub data: Sender<DataEvent>,
-    pub control: Sender<ControlEvent>,
+    pub data: crate::mailbox::DataSender,
+    pub control: ControlSender,
     pub clock: Arc<dyn Clock>,
     /// P6 增補 #21：ConsoleHub tap（見 `ReaderCtx.hub`）。
     pub hub: Option<crate::human_console::hub::HubTap>,
@@ -8190,7 +8190,7 @@ impl IoWorker {
             }
         }
 
-        let (job_tx, _) = crossbeam_channel::bounded(1);
+        let (job_tx, _) = crate::lane::box_bounded(1);
         let (settle_tx, _) = crossbeam_channel::bounded(1);
         let (stop_tx, _) = crossbeam_channel::bounded(1);
         let gauge = Arc::new(crate::tx_writer::LedgerGaugeCells::default());
@@ -8254,7 +8254,7 @@ impl IoWorker {
     }
 
     /// thread：join writer（取 TxLedger）→ join reader → close → 等 RX dispatch barrier → `WorkerStopped`。
-    pub fn finish_async(self, stop_id: StopId, control: Sender<ControlEvent>) {
+    pub fn finish_async(self, stop_id: StopId, control: ControlSender) {
         self.begin_stop();
         let Self {
             tx: _,
@@ -8854,7 +8854,7 @@ pub trait RxObserver: Send + Sync {
 
 /// 等 actor 排空 reader 已成功排入 data lane 的同 epoch RX；到期後保留 receipt 並回報排序證據缺口。
 fn wait_for_rx_dispatch(
-    safety: &Sender<ControlEvent>,
+    safety: &ControlSender,
     epoch: u64,
     rx_seq: u64,
 ) -> Result<(), PalError> {
@@ -8867,7 +8867,7 @@ fn wait_for_rx_dispatch(
 }
 
 fn wait_for_rx_dispatch_with_timeout(
-    safety: &Sender<ControlEvent>,
+    safety: &ControlSender,
     epoch: u64,
     rx_seq: u64,
     timeout: Duration,
@@ -8919,7 +8919,7 @@ fn wait_for_rx_dispatch_with_timeout(
 
 #[doc(hidden)]
 pub fn wait_for_rx_dispatch_with_timeout_for_test(
-    safety: &Sender<ControlEvent>,
+    safety: &ControlSender,
     epoch: u64,
     rx_seq: u64,
     timeout: Duration,

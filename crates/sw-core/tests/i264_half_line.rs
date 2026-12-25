@@ -48,12 +48,12 @@ const ARBITRATION: &str = "command_human_arbitration";
 /// 以 `h.clock` 建立、接在受控時鐘測試台旁的 ConsoleHub（PTY 替身）；drop 時讓 hub thread 結束。
 struct GuardHub {
     hub: HubHandle,
-    control: crossbeam_channel::Receiver<ControlEvent>,
+    control: sw_core::mailbox::ControlReceiver,
 }
 
 impl GuardHub {
     fn spawn(h: &ActorRig, fake: &FakeConsoleFactory) -> GuardHub {
-        let (control_tx, control) = crossbeam_channel::unbounded();
+        let (control_tx, control) = sw_core::mailbox::control_channel_unbounded();
         let input_epoch = Arc::new(AtomicU64::new(h.fence.with(|f| f.input_epoch)));
         let hub = spawn_hub_with(
             "COM0".into(),

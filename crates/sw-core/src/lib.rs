@@ -22,6 +22,7 @@ pub mod file_transfer;
 pub mod flash_endpoint;
 pub mod generations;
 pub mod human_console;
+pub mod lane;
 pub mod lease;
 pub mod login_fsm;
 pub mod login_run;

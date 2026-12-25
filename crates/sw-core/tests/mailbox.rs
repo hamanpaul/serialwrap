@@ -379,8 +379,8 @@ impl sw_core::actor::EffectExecutor for ReadyNotifyExec {
     fn execute(
         &mut self,
         effect: Effect,
-        _tx: &crossbeam_channel::Sender<ControlEvent>,
-        _safety: &crossbeam_channel::Sender<ControlEvent>,
+        _tx: &sw_core::mailbox::ControlSender,
+        _safety: &sw_core::mailbox::ControlSender,
     ) {
         match effect {
             Effect::Notify(ManagerNote::SessionReady { .. }) => {

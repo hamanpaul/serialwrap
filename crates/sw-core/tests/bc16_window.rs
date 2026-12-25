@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use support::{CoreHarness, SHELL_PROFILE};
-use sw_core::mailbox::{ControlEvent, DataEvent};
+use sw_core::mailbox::DataEvent;
 use sw_core::uart_bridge::{
     spawn_reader, spawn_reader_with_r2f4_pre_mask_hook, ReaderCtx, ReaderExit,
 };
@@ -76,7 +76,7 @@ struct ReaderRig {
     gate_release: Sender<()>,
     sleep_requested: Receiver<Duration>,
     sleep_release: Sender<()>,
-    data: Receiver<DataEvent>,
+    data: sw_core::mailbox::DataReceiver,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<ReaderExit>>,
 }
@@ -138,8 +138,8 @@ fn reader_rig_with_options(
     let (gate_release, gate) = bounded(1);
     let (sleep_requested_tx, sleep_requested) = bounded(1);
     let (sleep_release, sleep_release_rx) = bounded(1);
-    let (data_tx, data) = bounded(32);
-    let (control_tx, _control_rx) = bounded::<ControlEvent>(32);
+    let (data_tx, data) = sw_core::mailbox::data_channel(32);
+    let (control_tx, _control_rx) = sw_core::mailbox::control_channel(32);
     let stop = Arc::new(AtomicBool::new(false));
     let reader = Box::new(ScriptedReader {
         steps: step_rx,

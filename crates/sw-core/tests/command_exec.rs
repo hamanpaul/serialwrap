@@ -20033,7 +20033,7 @@ fn i294_r13_actor_effect_barrier_covers_timeout_entries_and_echo_states() {
                 h.clock.clone(),
             ));
             let op_wal_ref = Arc::clone(&op_wal);
-            let (op_tx, op_rx) = crossbeam_channel::bounded(1);
+            let (op_tx, op_rx) = sw_core::mailbox::control_channel(1);
             let profile = profile_of(SHELL_PROFILE);
             let runner = OpRunner::spawn(OpCtx {
                 com: "COM0".into(),

@@ -101,9 +101,166 @@ pub enum CmdOutcome {
     Aborted(AbortClass),
 }
 
+/// 命令紀錄的 `status`（紀錄只會出現這幾個值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Accepted,
+    Running,
+    Done,
+    Error,
+    Canceled,
+    Interactive,
+    PendingHuman,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Status::Accepted => "accepted",
+            Status::Running => "running",
+            Status::Done => "done",
+            Status::Error => "error",
+            Status::Canceled => "canceled",
+            Status::Interactive => "interactive",
+            Status::PendingHuman => PENDING_HUMAN_STATUS,
+        }
+    }
+
+    /// 已到終態：`done`／`error`／`canceled`／`pending_human`（interactive 不算）。
+    fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Status::Done | Status::Error | Status::Canceled | Status::PendingHuman
+        )
+    }
+}
+
+/// 紀錄欄位值的精簡表示（v053 M3）：常見的 null／布林／字串直接存，其餘型別原樣裝箱。每格 24 bytes，
+/// `PyValue` 則是 80 bytes；組回字典時得到與原值相同的 `PyValue`。
+#[derive(Clone, Debug)]
+enum Val {
+    Null,
+    Bool(bool),
+    Static(&'static str),
+    Str(Box<str>),
+    Other(Box<PyValue>),
+}
+
+impl Val {
+    fn from_value(value: &PyValue) -> Val {
+        match value {
+            PyValue::Null => Val::Null,
+            PyValue::Bool(b) => Val::Bool(*b),
+            PyValue::Str(text) => Val::Str(text.as_str().into()),
+            other => Val::Other(Box::new(other.clone())),
+        }
+    }
+
+    fn to_value(&self) -> PyValue {
+        match self {
+            Val::Null => PyValue::Null,
+            Val::Bool(b) => PyValue::Bool(*b),
+            Val::Static(text) => PyValue::from(*text),
+            Val::Str(text) => PyValue::from(&**text),
+            Val::Other(value) => (**value).clone(),
+        }
+    }
+
+    /// 字串值（`PyValue::as_str` 語意：非字串為 `None`）。
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Val::Static(text) => Some(text),
+            Val::Str(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// 命令紀錄（v053 M3：固定欄位，`command.get` 等回應時才組成字典）。欄位與 Python `arbiter.py` rec 的 22 個鍵
+/// 一一對應（`cmd_id` 為登錄表的鍵；`accepted_at` 恆等於 `created_at`），`detail` 只在 human gate 到期與
+/// `pending_human` 時出現、接在最後。
+#[derive(Clone, Debug)]
+struct CommandRecord {
+    session_id: Box<str>,
+    command: Box<str>,
+    source: Box<str>,
+    mode: Box<str>,
+    execution_mode: Val,
+    timeout_s: f64,
+    expected_duration_s: Option<f64>,
+    completion_regex: Option<Box<str>>,
+    expect_reboot: bool,
+    priority: i128,
+    status: Status,
+    created_at: Box<str>,
+    started_at: Option<Box<str>>,
+    done_at: Option<Box<str>>,
+    error_code: Val,
+    stdout: Val,
+    partial: Val,
+    background_capture_id: Val,
+    interactive_session_id: Val,
+    recovery_action: Val,
+    detail: Option<Box<PyDict>>,
+}
+
+impl CommandRecord {
+    /// `bool(rec["done_at"])`（空字串為假）。
+    fn done_truthy(&self) -> bool {
+        self.done_at.as_deref().is_some_and(|at| !at.is_empty())
+    }
+
+    /// `rec["done_at"] is not None`。
+    fn done_set(&self) -> bool {
+        self.done_at.is_some()
+    }
+
+    /// 依 Python rec 的插入序組成字典（與修正前存放的 `PyDict` 逐鍵相同）。
+    fn to_dict(&self, cmd_id: &str) -> PyDict {
+        let opt_str = |value: &Option<Box<str>>| value.as_deref().map_or(PyValue::Null, PyValue::from);
+        let mut map = IndexMap::with_capacity(22 + usize::from(self.detail.is_some()));
+        map.insert("cmd_id".to_string(), PyValue::from(cmd_id));
+        map.insert("session_id".to_string(), PyValue::from(&*self.session_id));
+        map.insert("command".to_string(), PyValue::from(&*self.command));
+        map.insert("source".to_string(), PyValue::from(&*self.source));
+        map.insert("mode".to_string(), PyValue::from(&*self.mode));
+        map.insert("execution_mode".to_string(), self.execution_mode.to_value());
+        map.insert("timeout_s".to_string(), PyValue::from(self.timeout_s));
+        map.insert(
+            "expected_duration_s".to_string(),
+            self.expected_duration_s.map_or(PyValue::Null, PyValue::from),
+        );
+        map.insert("completion_regex".to_string(), opt_str(&self.completion_regex));
+        map.insert("expect_reboot".to_string(), PyValue::from(self.expect_reboot));
+        map.insert("priority".to_string(), PyValue::from(PyInt::Small(self.priority)));
+        map.insert("status".to_string(), PyValue::from(self.status.as_str()));
+        map.insert("created_at".to_string(), PyValue::from(&*self.created_at));
+        map.insert("accepted_at".to_string(), PyValue::from(&*self.created_at));
+        map.insert("started_at".to_string(), opt_str(&self.started_at));
+        map.insert("done_at".to_string(), opt_str(&self.done_at));
+        map.insert("error_code".to_string(), self.error_code.to_value());
+        map.insert("stdout".to_string(), self.stdout.to_value());
+        map.insert("partial".to_string(), self.partial.to_value());
+        map.insert(
+            "background_capture_id".to_string(),
+            self.background_capture_id.to_value(),
+        );
+        map.insert(
+            "interactive_session_id".to_string(),
+            self.interactive_session_id.to_value(),
+        );
+        map.insert("recovery_action".to_string(), self.recovery_action.to_value());
+        if let Some(detail) = &self.detail {
+            map.insert("detail".to_string(), PyValue::Dict((**detail).clone()));
+        }
+        PyDict(map)
+    }
+}
+
 #[derive(Default)]
 struct RegistryInner {
-    records: IndexMap<String, PyDict>,
+    /// cmd_id → 紀錄（admission 順序）；紀錄裝箱，使 IndexMap 成長後的空位只佔指標大小。
+    records: IndexMap<String, Box<CommandRecord>>,
     counter: u64,
     in_flight: HashMap<String, String>,
     /// 已寫出 `command_aborted_in_flight` META 的 cmd_id（FIFO，≤ `CMD_HISTORY_MAX`）。
@@ -314,40 +471,40 @@ impl CommandRegistry {
             "bg" => "background",
             other => other,
         };
-        let expected_duration = req
-            .expected_duration_s
-            .map(PyValue::from)
-            .unwrap_or(PyValue::Null);
-        let completion_regex = req
-            .completion_regex
-            .as_ref()
-            .map(|pattern| PyValue::from(pattern.pattern()))
-            .unwrap_or(PyValue::Null);
+        let execution_mode = match execution_mode {
+            "line" => Val::Static("line"),
+            "background" => Val::Static("background"),
+            "interactive" => Val::Static("interactive"),
+            other => Val::Str(other.into()),
+        };
 
-        let mut record = PyDict::new();
-        record.insert("cmd_id", PyValue::from(cmd_id.clone()));
-        record.insert("session_id", PyValue::from(req.session_id.clone()));
-        record.insert("command", PyValue::from(req.command.clone()));
-        record.insert("source", PyValue::from(req.source.clone()));
-        record.insert("mode", PyValue::from(req.mode.clone()));
-        record.insert("execution_mode", PyValue::from(execution_mode));
-        record.insert("timeout_s", PyValue::from(req.timeout_s));
-        record.insert("expected_duration_s", expected_duration);
-        record.insert("completion_regex", completion_regex);
-        record.insert("expect_reboot", PyValue::from(req.expect_reboot));
-        record.insert("priority", PyValue::from(PyInt::Small(req.priority)));
-        record.insert("status", PyValue::from("accepted"));
-        record.insert("created_at", PyValue::from(now_iso));
-        record.insert("accepted_at", PyValue::from(now_iso));
-        record.insert("started_at", PyValue::Null);
-        record.insert("done_at", PyValue::Null);
-        record.insert("error_code", PyValue::Null);
-        record.insert("stdout", PyValue::from(""));
-        record.insert("partial", PyValue::from(false));
-        record.insert("background_capture_id", PyValue::Null);
-        record.insert("interactive_session_id", PyValue::Null);
-        record.insert("recovery_action", PyValue::Null);
-        inner.records.insert(cmd_id.clone(), record);
+        let record = CommandRecord {
+            session_id: req.session_id.as_str().into(),
+            command: req.command.as_str().into(),
+            source: req.source.as_str().into(),
+            mode: req.mode.as_str().into(),
+            execution_mode,
+            timeout_s: req.timeout_s,
+            expected_duration_s: req.expected_duration_s,
+            completion_regex: req
+                .completion_regex
+                .as_ref()
+                .map(|pattern| pattern.pattern().into()),
+            expect_reboot: req.expect_reboot,
+            priority: req.priority,
+            status: Status::Accepted,
+            created_at: now_iso.into(),
+            started_at: None,
+            done_at: None,
+            error_code: Val::Null,
+            stdout: Val::Static(""),
+            partial: Val::Bool(false),
+            background_capture_id: Val::Null,
+            interactive_session_id: Val::Null,
+            recovery_action: Val::Null,
+            detail: None,
+        };
+        inner.records.insert(cmd_id.clone(), Box::new(record));
         if let Some(ticket) = ticket {
             if let Some(old) = inner.admission_tickets.insert(cmd_id.clone(), ticket) {
                 release(Some(old));
@@ -386,21 +543,12 @@ impl CommandRegistry {
             let Some(record) = inner.records.get_mut(cmd_id) else {
                 return RunDecision::Skip;
             };
-            if record.get("status").and_then(PyValue::as_str) != Some("accepted")
-                || record.get_truthy("done_at")
-            {
+            if record.status != Status::Accepted || record.done_truthy() {
                 return RunDecision::Skip;
             }
-            let Some(session_id) = record
-                .get("session_id")
-                .and_then(PyValue::as_str)
-                .map(str::to_owned)
-            else {
-                return RunDecision::Skip;
-            };
-            record.insert("status", PyValue::from("running"));
-            record.insert("started_at", PyValue::from(now_iso));
-            session_id
+            record.status = Status::Running;
+            record.started_at = Some(now_iso.into());
+            record.session_id.to_string()
         };
         // 與 running 轉移共用鎖，避免 cancel/history 觀察到尚未登記的在途命令；保留該 session 既有指標。
         inner
@@ -426,42 +574,42 @@ impl CommandRegistry {
     pub fn complete(&self, cmd_id: &str, outcome: CmdOutcome, now_iso: &str) {
         let mut inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
         if let Some(record) = inner.records.get_mut(cmd_id) {
-            if record.get("status").and_then(PyValue::as_str) != Some("canceled") {
+            if record.status != Status::Canceled {
                 match outcome {
                     CmdOutcome::Result(result) => {
-                        for key in [
-                            "stdout",
-                            "partial",
-                            "background_capture_id",
-                            "interactive_session_id",
-                            "recovery_action",
-                            "execution_mode",
+                        for (key, slot) in [
+                            ("stdout", &mut record.stdout),
+                            ("partial", &mut record.partial),
+                            ("background_capture_id", &mut record.background_capture_id),
+                            ("interactive_session_id", &mut record.interactive_session_id),
+                            ("recovery_action", &mut record.recovery_action),
+                            ("execution_mode", &mut record.execution_mode),
                         ] {
                             if let Some(value) = result.get(key) {
-                                record.insert(key, value.clone());
+                                *slot = Val::from_value(value);
                             }
                         }
 
                         let failed = result.get("ok").is_some() && !result.get_truthy("ok");
                         if failed {
-                            let error_code = result
-                                .get("error_code")
-                                .filter(|_| result.get_truthy("error_code"))
-                                .cloned()
-                                .unwrap_or_else(|| PyValue::from("COMMAND_FAILED"));
-                            record.insert("status", PyValue::from("error"));
-                            record.insert("error_code", error_code);
+                            record.error_code = match result.get("error_code") {
+                                Some(value) if result.get_truthy("error_code") => {
+                                    Val::from_value(value)
+                                }
+                                _ => Val::Static("COMMAND_FAILED"),
+                            };
+                            record.status = Status::Error;
                         } else if result.get("status").and_then(PyValue::as_str)
                             == Some("interactive")
                         {
-                            record.insert("status", PyValue::from("interactive"));
+                            record.status = Status::Interactive;
                         } else {
-                            record.insert("status", PyValue::from("done"));
+                            record.status = Status::Done;
                         }
                     }
                     CmdOutcome::SendFailed => {
-                        record.insert("status", PyValue::from("error"));
-                        record.insert("error_code", PyValue::from("SEND_FAILED"));
+                        record.status = Status::Error;
+                        record.error_code = Val::Static("SEND_FAILED");
                     }
                     CmdOutcome::Aborted(class) => {
                         let error_code = match class {
@@ -469,11 +617,11 @@ impl CommandRegistry {
                             AbortClass::NotSubmitted => "FLUSHED_BY_RECOVERY",
                             AbortClass::Unknown => "SEND_FAILED",
                         };
-                        record.insert("status", PyValue::from("error"));
-                        record.insert("error_code", PyValue::from(error_code));
+                        record.status = Status::Error;
+                        record.error_code = Val::Static(error_code);
                     }
                 }
-                record.insert("done_at", PyValue::from(now_iso));
+                record.done_at = Some(now_iso.into());
             }
         }
 
@@ -494,9 +642,11 @@ impl CommandRegistry {
             };
         };
 
-        let status = record.get("status").and_then(PyValue::as_str);
         // issue 364（BC-27）S2：`pending_human` 是終態，與 done／error 同樣不可取消、不改寫紀錄。
-        if matches!(status, Some("done" | "error" | PENDING_HUMAN_STATUS)) {
+        if matches!(
+            record.status,
+            Status::Done | Status::Error | Status::PendingHuman
+        ) {
             return pydict! {
                 "ok" => false,
                 "error_code" => "CMD_NOT_CANCELABLE",
@@ -504,8 +654,8 @@ impl CommandRegistry {
             };
         }
 
-        record.insert("status", PyValue::from("canceled"));
-        record.insert("done_at", PyValue::from(now_iso));
+        record.status = Status::Canceled;
+        record.done_at = Some(now_iso.into());
         evict_history_locked(&mut inner);
         pydict! {
             "ok" => true,
@@ -519,18 +669,13 @@ impl CommandRegistry {
         let mut inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
         let mut flushed = Vec::new();
         for (cmd_id, record) in inner.records.iter_mut() {
-            let belongs_to_session =
-                record.get("session_id").and_then(PyValue::as_str) == Some(session_id);
-            let has_done_at = record
-                .get("done_at")
-                .is_some_and(|value| !matches!(value, PyValue::Null));
-            if belongs_to_session
-                && !has_done_at
-                && record.get("status").and_then(PyValue::as_str) == Some("accepted")
+            if &*record.session_id == session_id
+                && !record.done_set()
+                && record.status == Status::Accepted
             {
-                record.insert("status", PyValue::from("error"));
-                record.insert("error_code", PyValue::from(code));
-                record.insert("done_at", PyValue::from(now_iso));
+                record.status = Status::Error;
+                record.error_code = Val::Str(code.into());
+                record.done_at = Some(now_iso.into());
                 flushed.push(cmd_id.clone());
             }
         }
@@ -544,16 +689,13 @@ impl CommandRegistry {
         let Some(record) = inner.records.get_mut(cmd_id) else {
             return false;
         };
-        let has_done_at = record
-            .get("done_at")
-            .is_some_and(|value| !matches!(value, PyValue::Null));
-        if has_done_at || record.get("status").and_then(PyValue::as_str) != Some("accepted") {
+        if record.done_set() || record.status != Status::Accepted {
             return false;
         }
-        record.insert("status", PyValue::from("error"));
-        record.insert("error_code", PyValue::from("SESSION_BUSY"));
-        record.insert("detail", PyValue::Dict(detail));
-        record.insert("done_at", PyValue::from(now_iso));
+        record.status = Status::Error;
+        record.error_code = Val::Static("SESSION_BUSY");
+        record.detail = Some(Box::new(detail));
+        record.done_at = Some(now_iso.into());
         inner
             .in_flight
             .retain(|_, active_cmd_id| active_cmd_id != cmd_id);
@@ -570,15 +712,12 @@ impl CommandRegistry {
         let Some(record) = inner.records.get_mut(cmd_id) else {
             return false;
         };
-        let has_done_at = record
-            .get("done_at")
-            .is_some_and(|value| !matches!(value, PyValue::Null));
-        if has_done_at || record.get("status").and_then(PyValue::as_str) != Some("accepted") {
+        if record.done_set() || record.status != Status::Accepted {
             return false;
         }
-        record.insert("status", PyValue::from(PENDING_HUMAN_STATUS));
-        record.insert("detail", PyValue::Dict(detail));
-        record.insert("done_at", PyValue::from(now_iso));
+        record.status = Status::PendingHuman;
+        record.detail = Some(Box::new(detail));
+        record.done_at = Some(now_iso.into());
         inner
             .in_flight
             .retain(|_, active_cmd_id| active_cmd_id != cmd_id);
@@ -592,14 +731,11 @@ impl CommandRegistry {
     pub fn finish_unstarted(&self, cmd_id: &str, error_code: &str, now_iso: &str) {
         let mut inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
         if let Some(record) = inner.records.get_mut(cmd_id) {
-            let has_done_at = record
-                .get("done_at")
-                .is_some_and(|value| !matches!(value, PyValue::Null));
-            if !has_done_at {
-                record.insert("status", PyValue::from("error"));
-                record.insert("error_code", PyValue::from(error_code));
-                record.insert("started_at", PyValue::Null);
-                record.insert("done_at", PyValue::from(now_iso));
+            if !record.done_set() {
+                record.status = Status::Error;
+                record.error_code = Val::Str(error_code.into());
+                record.started_at = None;
+                record.done_at = Some(now_iso.into());
             }
         }
         inner
@@ -616,14 +752,11 @@ impl CommandRegistry {
         let Some(record) = inner.records.get_mut(cmd_id) else {
             return false;
         };
-        let has_done_at = record
-            .get("done_at")
-            .is_some_and(|value| !matches!(value, PyValue::Null));
-        if has_done_at || record.get("status").and_then(PyValue::as_str) != Some("running") {
+        if record.done_set() || record.status != Status::Running {
             return false;
         }
-        record.insert("status", PyValue::from("accepted"));
-        record.insert("started_at", PyValue::Null);
+        record.status = Status::Accepted;
+        record.started_at = None;
         inner
             .in_flight
             .retain(|_, active_cmd_id| active_cmd_id != cmd_id);
@@ -640,7 +773,7 @@ impl CommandRegistry {
             .records
             .get_mut(cmd_id)
         {
-            record.insert("session_id", PyValue::from(session_id));
+            record.session_id = session_id.into();
         }
     }
 
@@ -654,20 +787,27 @@ impl CommandRegistry {
             .expect("命令登錄表鎖 poisoned")
             .records
             .get(cmd_id)
-            .and_then(|record| record.get("status").and_then(PyValue::as_str))
-            .is_some_and(|status| {
-                matches!(status, "done" | "error" | "canceled" | PENDING_HUMAN_STATUS)
-            })
+            .is_some_and(|record| record.status.is_terminal())
     }
 
-    /// 取得命令紀錄副本。
+    /// 取得命令紀錄副本（依 Python rec 的鍵序組成字典）。
     pub fn get(&self, cmd_id: &str) -> Option<PyDict> {
         self.inner
             .lock()
             .expect("命令登錄表鎖 poisoned")
             .records
             .get(cmd_id)
-            .cloned()
+            .map(|record| record.to_dict(cmd_id))
+    }
+
+    /// 紀錄是否仍為 accepted（不組字典；佇列判斷 busy 與 compact 用）。
+    fn is_accepted(&self, cmd_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("命令登錄表鎖 poisoned")
+            .records
+            .get(cmd_id)
+            .is_some_and(|record| record.status == Status::Accepted)
     }
 
     /// 測試用：依建立順序的全部命令紀錄（P6 harness 查 human console 命令）。
@@ -677,8 +817,8 @@ impl CommandRegistry {
             .lock()
             .expect("命令登錄表鎖 poisoned")
             .records
-            .values()
-            .cloned()
+            .iter()
+            .map(|(cmd_id, record)| record.to_dict(cmd_id))
             .collect()
     }
 
@@ -693,10 +833,7 @@ impl CommandRegistry {
             .map(|(cmd_id, record)| {
                 (
                     cmd_id.clone(),
-                    record
-                        .get("error_code")
-                        .and_then(PyValue::as_str)
-                        .map(str::to_string),
+                    record.error_code.as_str().map(str::to_string),
                 )
             })
             .collect()
@@ -761,7 +898,7 @@ impl CommandRegistry {
 fn outstanding_locked(inner: &RegistryInner, cmd_id: &str) -> bool {
     match inner.records.get(cmd_id) {
         None => false,
-        Some(record) => !record.get_truthy("done_at") || inner.in_flight.values().any(|active| active == cmd_id),
+        Some(record) => !record.done_truthy() || inner.in_flight.values().any(|active| active == cmd_id),
     }
 }
 
@@ -769,16 +906,12 @@ fn pending_locked(inner: &RegistryInner, session_id: &str) -> usize {
     let mut pending = inner
         .records
         .values()
-        .filter(|record| {
-            record.get("session_id").and_then(PyValue::as_str) == Some(session_id)
-                && !record.get_truthy("done_at")
-        })
+        .filter(|record| &*record.session_id == session_id && !record.done_truthy())
         .count();
 
     if let Some(cmd_id) = inner.in_flight.get(session_id) {
         if inner.records.get(cmd_id).is_some_and(|record| {
-            record.get("session_id").and_then(PyValue::as_str) == Some(session_id)
-                && record.get("status").and_then(PyValue::as_str) == Some("canceled")
+            &*record.session_id == session_id && record.status == Status::Canceled
         }) {
             pending += 1;
         }
@@ -794,12 +927,8 @@ fn evict_history_locked(inner: &mut RegistryInner) {
     let in_flight: HashSet<String> = inner.in_flight.values().cloned().collect();
     let mut completed = Vec::new();
     for (cmd_id, record) in &inner.records {
-        if record.get_truthy("done_at") && !in_flight.contains(cmd_id) {
-            let done_at = record
-                .get("done_at")
-                .and_then(PyValue::as_str)
-                .unwrap_or_default()
-                .to_string();
+        if record.done_truthy() && !in_flight.contains(cmd_id) {
+            let done_at = record.done_at.as_deref().unwrap_or_default().to_string();
             completed.push((done_at, cmd_id.clone()));
         }
     }
@@ -890,11 +1019,9 @@ impl SessionQueue {
 
     /// 佇列內仍為 accepted 的有效命令（不依物理長度判斷，避免 stale heap 非同步造成假 busy）。
     pub fn has_accepted(&self, registry: &CommandRegistry) -> bool {
-        self.queued.values().any(|command| {
-            registry
-                .get(&command.cmd_id)
-                .is_some_and(|record| record.get("status").and_then(PyValue::as_str) == Some("accepted"))
-        })
+        self.queued
+            .values()
+            .any(|command| registry.is_accepted(&command.cmd_id))
     }
 
     /// heap 的實體項目數，包含尚未 compact 的惰性項目。
@@ -908,11 +1035,7 @@ impl SessionQueue {
     }
 
     fn compact(&mut self, registry: &CommandRegistry) {
-        self.queued.retain(|cmd_id, _| {
-            registry.get(cmd_id).is_some_and(|record| {
-                record.get("status").and_then(PyValue::as_str) == Some("accepted")
-            })
-        });
+        self.queued.retain(|cmd_id, _| registry.is_accepted(cmd_id));
         self.heap = self
             .queued
             .values()
