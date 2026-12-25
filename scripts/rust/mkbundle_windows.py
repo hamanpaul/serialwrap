@@ -18,14 +18,18 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime
+import errno
 import hashlib
 import importlib.util
 import json
+import ntpath
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 OWNER_MARKER = ".mkbundle-owner"
@@ -544,9 +548,198 @@ def _zip_date_time(root: pathlib.Path) -> tuple[int, int, int, int, int, int]:
     return (1980, 1, 1, 0, 0, 0)
 
 
+def _win_path_key(raw: str, *, base_dir: str | None = None, check_fs: bool = False) -> str:
+    """以 Windows 路徑規則（不區分大小寫、正規化 . / .. 與分隔符）產生可比對鍵。"""
+    text = raw.strip()
+    if not text:
+        raise ValueError("路徑不得為空")
+    is_win_drive = len(text) >= 2 and text[0].isalpha() and text[1] == ":"
+    is_unc = text.startswith("\\\\") or text.startswith("//")
+    if check_fs and not (is_win_drive and os.name != "nt") and not is_unc:
+        anchor = base_dir or os.getcwd()
+        text = os.path.realpath(os.path.join(anchor, text))
+    else:
+        converted = text.replace("/", "\\")
+        if not (is_win_drive or is_unc or converted.startswith("\\")):
+            anchor = (base_dir or os.getcwd()).replace("/", "\\")
+            converted = ntpath.join(anchor, converted)
+        text = converted
+    norm = ntpath.normpath(text.replace("/", "\\"))
+    key = norm.casefold()
+    if len(key) > 3 or (len(key) > 1 and not (len(key) == 3 and key[1:] == ":\\")):
+        key = key.rstrip("\\")
+    return key
+
+
+def _is_same_or_inside(child_key: str, parent_key: str) -> bool:
+    if child_key == parent_key:
+        return True
+    prefix = parent_key if parent_key.endswith("\\") else parent_key + "\\"
+    return child_key.startswith(prefix)
+
+
+def validate_output_paths(
+    *,
+    out: str,
+    symbols_out: str,
+    source_root: str,
+    prebuilt_bin_dir: str | None = None,
+    com0com_zip: str | None = None,
+    python_embed_archive: str | None = None,
+    zip_path: str | None = None,
+    symbols_zip_path: str | None = None,
+    base_dir: str | None = None,
+    check_fs: bool = True,
+) -> list[str]:
+    """在任何刪除或寫入之前檢查所有輸出／輸入路徑關係與兩邊目錄所有權（G2）。"""
+    errors: list[str] = []
+    anchor = base_dir or os.getcwd()
+    try:
+        out_key = _win_path_key(out, base_dir=anchor, check_fs=check_fs)
+        symbols_key = _win_path_key(symbols_out, base_dir=anchor, check_fs=check_fs)
+        source_key = _win_path_key(source_root, base_dir=anchor, check_fs=check_fs)
+        zip_key = _win_path_key(zip_path, base_dir=anchor, check_fs=check_fs) if zip_path else None
+        symbols_zip_key = (
+            _win_path_key(symbols_zip_path, base_dir=anchor, check_fs=check_fs) if symbols_zip_path else None
+        )
+        prebuilt_key = (
+            _win_path_key(prebuilt_bin_dir, base_dir=anchor, check_fs=check_fs) if prebuilt_bin_dir else None
+        )
+        com0com_key = _win_path_key(com0com_zip, base_dir=anchor, check_fs=check_fs) if com0com_zip else None
+        embed_key = (
+            _win_path_key(python_embed_archive, base_dir=anchor, check_fs=check_fs) if python_embed_archive else None
+        )
+    except ValueError as exc:
+        return [str(exc)]
+
+    # 1. Out 與 SymbolsOut 不可相同或互相包含。
+    if _is_same_or_inside(symbols_key, out_key) or _is_same_or_inside(out_key, symbols_key):
+        errors.append(f"SymbolsOut 不得與 Out 相同或互相包含：{symbols_out}（Out={out}）")
+
+    # 2. 兩個 zip 輸出必須互異（以 Windows 路徑規則判斷，含大小寫、.、..、正反斜線）。
+    if zip_key is not None and symbols_zip_key is not None and zip_key == symbols_zip_key:
+        errors.append(f"ZipPath 與 SymbolsZipPath 解析為同一路徑：{zip_path} vs {symbols_zip_path}")
+
+    # 3. zip 輸出不得與 Out 或 SymbolsOut 相同或重疊。
+    zip_outputs = [
+        (label, raw, key)
+        for label, raw, key in (
+            ("ZipPath", zip_path, zip_key),
+            ("SymbolsZipPath", symbols_zip_path, symbols_zip_key),
+        )
+        if raw is not None and key is not None
+    ]
+    for label, raw, zkey in zip_outputs:
+        if _is_same_or_inside(zkey, out_key) or _is_same_or_inside(out_key, zkey):
+            errors.append(f"{label} 不得與 Out 相同或位於 Out 之下：{raw}")
+        if _is_same_or_inside(zkey, symbols_key) or _is_same_or_inside(symbols_key, zkey):
+            errors.append(f"{label} 不得與 SymbolsOut 相同或位於 SymbolsOut 之下：{raw}")
+
+    # 4. 任何輸出都不得位於輸入樹內；目錄輸出亦不得包含輸入樹。
+    input_trees = [("SourceRoot", source_key)]
+    if prebuilt_key is not None:
+        input_trees.append(("PrebuiltBinDir", prebuilt_key))
+    all_outputs: list[tuple[str, str, str, bool]] = [
+        ("Out", out, out_key, True),
+        ("SymbolsOut", symbols_out, symbols_key, True),
+        *((label, raw, key, False) for label, raw, key in zip_outputs),
+    ]
+    for in_label, in_key in input_trees:
+        for out_label, raw, okey, is_dir_out in all_outputs:
+            if _is_same_or_inside(okey, in_key):
+                errors.append(f"{out_label} 不得位於輸入樹 {in_label} 內：{raw}")
+            elif is_dir_out and _is_same_or_inside(in_key, okey):
+                errors.append(f"{out_label} 不得包含輸入樹 {in_label}：{raw}")
+
+    # 5. 輸出不得與輸入檔衝突。
+    input_files = [
+        (label, key)
+        for label, key in (("Com0comZip", com0com_key), ("PythonEmbedArchive", embed_key))
+        if key is not None
+    ]
+    for in_label, in_key in input_files:
+        for out_label, raw, okey, is_dir_out in all_outputs:
+            if okey == in_key or (is_dir_out and _is_same_or_inside(in_key, okey)):
+                errors.append(f"{out_label} 不得與輸入檔 {in_label} 衝突：{raw}")
+
+    # 6. 檔案系統所有權與型別檢查（兩邊目錄皆於任何刪除之前確認）。
+    if check_fs:
+        for label, raw in (("Out", out), ("SymbolsOut", symbols_out)):
+            path = pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(anchor) / raw
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                errors.append(f"{label} 必須是目錄且不得為 symlink 或一般檔：{path}")
+            elif path.is_dir():
+                existing = list(path.iterdir())
+                if existing and not (path / OWNER_MARKER).is_file():
+                    errors.append(f"{label} 非空且不是 mkbundle 建立（缺少 {OWNER_MARKER}）：{path}")
+        for label, raw, _key in zip_outputs:
+            path = pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(anchor) / raw
+            if path.is_dir():
+                errors.append(f"{label} 指向既有目錄，無法寫入 zip：{path}")
+            elif path.exists() or path.is_symlink():
+                errors.append(f"{label} 已存在，拒絕覆寫：{path}")
+
+    return errors
+
+
+def cmd_check_paths(args: argparse.Namespace) -> int:
+    errors = validate_output_paths(
+        out=args.out,
+        symbols_out=args.symbols_out,
+        source_root=args.source_root,
+        prebuilt_bin_dir=args.prebuilt_bin_dir,
+        com0com_zip=args.com0com_zip,
+        python_embed_archive=args.python_embed_archive,
+        zip_path=args.zip_path,
+        symbols_zip_path=args.symbols_zip_path,
+        check_fs=not args.no_fs_check,
+    )
+    if errors:
+        for message in errors:
+            print(f"check-paths: {message}", file=sys.stderr)
+        return 1
+    print("check-paths ok")
+    return 0
+
+
+def _deliver_file_no_overwrite(staged: pathlib.Path, dest: pathlib.Path) -> None:
+    """以不覆寫既有檔案的方式交付暫存檔；衝突時保留原檔不改動。"""
+    try:
+        os.link(staged, dest)
+        return
+    except FileExistsError:
+        raise SystemExit(f"輸出 zip 已存在，拒絕覆寫：{dest}") from None
+    except OSError as exc:
+        if exc.errno not in {errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP}:
+            raise
+    created = False
+    try:
+        with staged.open("rb") as src, dest.open("xb") as dst:
+            created = True
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+    except FileExistsError:
+        raise SystemExit(f"輸出 zip 已存在，拒絕覆寫：{dest}") from None
+    except BaseException:
+        if created:
+            dest.unlink(missing_ok=True)
+        raise
+
+
 def cmd_zip(args: argparse.Namespace) -> int:
-    root = pathlib.Path(args.bundle_root).resolve()
+    raw_root = pathlib.Path(args.bundle_root)
+    if raw_root.is_symlink() or not raw_root.is_dir():
+        raise SystemExit(f"輸入目錄不存在或為 symlink：{raw_root}")
+    root = raw_root.resolve()
     out = pathlib.Path(args.output).resolve()
+    root_key = _win_path_key(str(root), check_fs=True)
+    out_key = _win_path_key(str(out), check_fs=True)
+    if _is_same_or_inside(out_key, root_key):
+        raise SystemExit(f"輸出 zip 不得位於輸入樹內：{out}（輸入={root}）")
+    if out.is_dir():
+        raise SystemExit(f"輸出路徑為既有目錄，無法寫入 zip：{out}")
+    if out.exists() or out.is_symlink():
+        raise SystemExit(f"輸出 zip 已存在，拒絕覆寫：{out}")
+
     top = root.name
     entries = []
     for directory, names, files in os.walk(root, followlinks=False):
@@ -559,16 +752,20 @@ def cmd_zip(args: argparse.Namespace) -> int:
                 continue
             entries.append((path, f"{top}/{path.relative_to(root).as_posix()}"))
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        out.unlink()
     date_time = _zip_date_time(root)
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for path, arcname in entries:
-            info = zipfile.ZipInfo.from_file(path, arcname)
-            info.date_time = date_time
-            info.compress_type = zipfile.ZIP_DEFLATED
-            with path.open("rb") as handle:
-                archive.writestr(info, handle.read(), compresslevel=9)
+    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=out.parent))
+    try:
+        staged = stage_dir / out.name
+        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+            for path, arcname in entries:
+                info = zipfile.ZipInfo.from_file(path, arcname)
+                info.date_time = date_time
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with path.open("rb") as handle:
+                    archive.writestr(info, handle.read(), compresslevel=9)
+        _deliver_file_no_overwrite(staged, out)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
     print(f"zip ok: {out} ({len(entries)} entries)")
     return 0
 
@@ -611,6 +808,17 @@ def main() -> int:
     p.add_argument("--version", required=True)
     p.add_argument("--require-com0com", action="store_true")
     p.set_defaults(func=cmd_validate)
+    p = sub.add_parser("check-paths")
+    p.add_argument("--out", required=True)
+    p.add_argument("--symbols-out", required=True)
+    p.add_argument("--source-root", required=True)
+    p.add_argument("--prebuilt-bin-dir")
+    p.add_argument("--com0com-zip")
+    p.add_argument("--python-embed-archive")
+    p.add_argument("--zip-path")
+    p.add_argument("--symbols-zip-path")
+    p.add_argument("--no-fs-check", action="store_true")
+    p.set_defaults(func=cmd_check_paths)
     p = sub.add_parser("zip")
     p.add_argument("--bundle-root", required=True)
     p.add_argument("--output", required=True)
