@@ -135,6 +135,8 @@ pub struct FakeShell {
     pub pending_drained_at_ns: Option<u64>,
     /// `log_per_wait` 洪流期間（待釋出的命令輸出已全部進 RX）經過的等待次數。
     flood_waits: usize,
+    /// issue 441（P7）：預先產生的命令輸出 `(命令, cmd_id, 輸出)`；送出相同命令時以搬移取代重新產生與複製。
+    prerendered: Option<(String, String, String)>,
     /// 目前這一行命令不回 prompt（`run` 內設定，`execute` 讀取後清除）。
     suppress_prompt: bool,
 }
@@ -157,6 +159,7 @@ impl FakeShell {
             now_ns: 0,
             pending_drained_at_ns: None,
             flood_waits: 0,
+            prerendered: None,
             suppress_prompt: false,
         }
     }
@@ -181,6 +184,18 @@ impl FakeShell {
     }
     pub fn raw_tx_count(&self, bytes: &[u8]) -> usize {
         self.raw_tx.iter().filter(|b| b.as_slice() == bytes).count()
+    }
+
+    /// issue 441（P7）：先產生 `cmd`（cmd_id 為 `cmd_id`）送出後的輸出（含 prompt），供配置量測把替身自己產生輸出的
+    /// 配置移到量測區間之外；送出時整段搬進 RX 或待釋出緩衝，不再複製。
+    pub fn prerender(&mut self, cmd: &str, cmd_id: &str) {
+        let out = self.render(cmd, Some(cmd_id));
+        self.prerendered = Some((cmd.to_string(), cmd_id.to_string(), out));
+    }
+
+    /// 預先產生的輸出是否仍未被送出的命令取用。
+    pub fn prerendered_unused(&self) -> bool {
+        self.prerendered.is_some()
     }
 
     fn append_rx(&mut self, s: &str) {
@@ -255,6 +270,32 @@ impl FakeShell {
             }
         }
         self.append_rx(&format!("{cmd}\r\n"));
+        let out = match self.prerendered.take() {
+            Some((c, id, out)) if c == cmd && cmd_id == Some(id.as_str()) => out,
+            other => {
+                self.prerendered = other;
+                self.render(cmd, cmd_id)
+            }
+        };
+        let slow = (self.caps.release_per_wait.is_some() || self.caps.chars_per_s.is_some())
+            && match (self.caps.release_only_suffix, cmd_id) {
+                (None, _) => true,
+                (Some(suffix), Some(id)) => id.ends_with(suffix),
+                (Some(_), None) => false,
+            };
+        if slow {
+            if self.pending.is_empty() {
+                self.pending = out;
+            } else {
+                self.pending.push_str(&out);
+            }
+        } else {
+            self.append_rx(&out);
+        }
+    }
+
+    /// 命令送出後的輸出（echo 之外）：雜訊、命令本身的輸出，以及 prompt（被抑制時不加）。
+    fn render(&mut self, cmd: &str, cmd_id: Option<&str>) -> String {
         let mut out = String::new();
         if let Some(noise) = &self.caps.inject_noise {
             out.push_str(noise);
@@ -269,17 +310,7 @@ impl FakeShell {
         if !dropped {
             out.push_str("# ");
         }
-        let slow = (self.caps.release_per_wait.is_some() || self.caps.chars_per_s.is_some())
-            && match (self.caps.release_only_suffix, cmd_id) {
-                (None, _) => true,
-                (Some(suffix), Some(id)) => id.ends_with(suffix),
-                (Some(_), None) => false,
-            };
-        if slow {
-            self.pending.push_str(&out);
-        } else {
-            self.append_rx(&out);
-        }
+        out
     }
 
     fn run(&mut self, cmd: &str) -> String {
