@@ -282,11 +282,28 @@ def test_k5_list_is_written_per_file_and_function_with_line_numbers_grouped_by_p
     arb = by_name["命令送出"]["files"][0]
     assert arb["file"] == f"crates/{C2}/src/arbiter.rs"
     assert arb["uncovered"] == 2
-    assert arb["functions"] == [{"function": "submit", "uncovered": 2, "lines": [2, 3], "ranges": ["2-3"]}]
+    assert arb["unexempt"] == 2
+    assert arb["exempt"] == 0
+    assert arb["functions"] == [
+        {
+            "function": "submit",
+            "uncovered": 2,
+            "unexempt": 2,
+            "exempt": 0,
+            "lines": [2, 3],
+            "ranges": ["2-3"],
+            "entries": [
+                {"line": 2, "status": "uncovered", "exempt": False, "reason": ""},
+                {"line": 3, "status": "uncovered", "exempt": False, "reason": ""},
+            ],
+        }
+    ]
     assert by_name["WAL"]["files"][0]["file"] == f"crates/{C2}/src/wal/read.rs"
     assert by_name["交接"]["files"][0]["file"] == f"crates/{C2}/src/custody.rs"
     assert by_name["其他"]["files"][0]["file"] == f"crates/{C2}/src/lib.rs"
     assert data["totals"]["uncovered"] == 2 + 1 + 3 + 1 + 1
+    assert data["totals"]["unexempt"] == 2 + 1 + 3 + 1 + 1
+    assert data["totals"]["exempt"] == 0
     md = (rd / "k5-uncovered.md").read_text(encoding="utf-8")
     assert "## 命令送出" in md and "`submit`" in md and "2-3" in md
     assert md.index("## 命令送出") < md.index("## 登入與帳密") < md.index("## WAL") < md.index("## 交接") < md.index("## 其他")
@@ -460,4 +477,103 @@ def test_denominator_uses_llvm_executable_lines_and_still_names_blind_and_not_te
     assert k5_data["totals"]["denominator"] == 1000
     assert any(b["function"] == "blind_generic" for b in rep["blind_functions"])
     assert len(rep["not_test_fakes_sites"]) == 1
+
+
+# --------------------------------------------------------------------------------------
+# 第 2 輪審查回歸：K5 納入已豁免未命中行（#10）與受測 commit（#11）
+# --------------------------------------------------------------------------------------
+def test_k5_list_includes_exempt_uncovered_lines_with_reason_and_separate_unexempt_subtotal(tmp_path, capsys):
+    """V053-6639887-10：400 分母、399 覆蓋、1 行有效豁免時，K5 仍須計入未覆蓋總數 1 並單獨列待補測、未豁免 0 與理由。"""
+    sizes = {
+        "sw-proto": (297, 297),
+        "sw-pal": (1, 1),
+        "sw-cli": (1, 1),
+        "sw-daemon": (1, 1),
+    }
+    lcov = _sized_tree(tmp_path, sizes)
+    arb_rel = f"crates/{C2}/src/arbiter.rs"
+    core_body = "".join(f"    let ok{i} = {i};\n" for i in range(99))
+    _write(tmp_path, f"crates/{C2}/src/lib.rs", f"pub mod arbiter;\npub fn core_ok() {{\n{core_body}}}\n")
+    _write(tmp_path, arb_rel, "pub fn submit() {\n    let guard = 1;\n}\n")
+    lcov[f"crates/{C2}/src/lib.rs"] = {i + 3: 1 for i in range(99)}
+    lcov[arb_rel] = {2: 0}  # 分母合計 400（sw-core 99/100），399 覆蓋，1 行未覆蓋且登記有效豁免（剛好 0.25%）
+    ex = _exemptions(
+        tmp_path / "ex.json",
+        [_entry(arb_rel, "submit", "let guard = 1;", occurrence=1, category="unreachable_defensive", reason="防禦分支不可達")],
+    )
+    inputs = _both(tmp_path, tmp_path, lcov)
+    rd = tmp_path / "report"
+    code, out = _run(_judge(tmp_path, inputs, None, "--exemptions", str(ex), "--report-dir", str(rd)), capsys)
+    assert code == 0, out
+    data = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    assert data["totals"] == {"denominator": 400, "covered": 399, "uncovered": 1, "unexempt": 0, "exempt": 1}
+    by_name = {g["name"]: g for g in data["groups"]}
+    cmd_g = by_name["命令送出"]
+    assert (cmd_g["uncovered"], cmd_g["unexempt"], cmd_g["exempt"]) == (1, 0, 1)
+    assert len(cmd_g["files"]) == 1
+    f0 = cmd_g["files"][0]
+    assert f0["file"] == arb_rel
+    assert (f0["uncovered"], f0["unexempt"], f0["exempt"]) == (1, 0, 1)
+    fn0 = f0["functions"][0]
+    assert fn0["function"] == "submit"
+    assert fn0["lines"] == [2]
+    assert fn0["entries"] == [{"line": 2, "status": "exempt", "exempt": True, "reason": "unreachable_defensive：防禦分支不可達"}]
+    md = (rd / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert "未覆蓋 1" in md and "待補測、未豁免 0" in md and "已登記豁免 1" in md
+    assert arb_rel in md and "防禦分支不可達" in md
+    # 同函式同時含 1 行未豁免與 1 行已豁免未命中時，兩種行與理由都必須列出
+    _write(tmp_path, arb_rel, "pub fn submit() {\n    let missing = 0;\n    let guard = 1;\n}\n")
+    lcov[arb_rel] = {2: 0, 3: 0}
+    inputs_mix = _both(tmp_path / "in-mix", tmp_path, lcov)
+    rd_mix = tmp_path / "report-mix"
+    _run(_judge(tmp_path, inputs_mix, None, "--exemptions", str(ex), "--report-dir", str(rd_mix)), capsys)
+    data_mix = json.loads((rd_mix / "k5-uncovered.json").read_text(encoding="utf-8"))
+    assert data_mix["totals"] == {"denominator": 401, "covered": 399, "uncovered": 2, "unexempt": 1, "exempt": 1}
+    fn_mix = {g["name"]: g for g in data_mix["groups"]}["命令送出"]["files"][0]["functions"][0]
+    assert (fn_mix["uncovered"], fn_mix["unexempt"], fn_mix["exempt"]) == (2, 1, 1)
+    assert fn_mix["entries"] == [
+        {"line": 2, "status": "uncovered", "exempt": False, "reason": ""},
+        {"line": 3, "status": "exempt", "exempt": True, "reason": "unreachable_defensive：防禦分支不可達"},
+    ]
+    md_mix = (rd_mix / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert "待補測、未豁免：2" in md_mix and "第 3 行：已登記豁免（unreachable_defensive：防禦分支不可達）" in md_mix
+
+
+def test_k5_list_records_per_platform_commits_and_never_fabricates_a_common_sha(tmp_path, capsys):
+    """V053-6639887-11：兩種 K5 檔須記錄各平台 manifest SHA；缺平台或 commit 不一致時不得捏造共同 SHA。"""
+    sha_a = "1" * 40
+    sha_b = "2" * 40
+    lcov = _k5_tree(tmp_path)
+    # 情況一：兩平台同 SHA
+    rd_same = tmp_path / "rd-same"
+    inputs_same = _both(tmp_path / "in-same", tmp_path, lcov, commit=sha_a)
+    _run(_judge(tmp_path, inputs_same, None, "--report-dir", str(rd_same)), capsys)
+    j_same = json.loads((rd_same / "k5-uncovered.json").read_text(encoding="utf-8"))
+    md_same = (rd_same / "k5-uncovered.md").read_text(encoding="utf-8")
+    rep_same = json.loads((rd_same / "report.json").read_text(encoding="utf-8"))
+    assert j_same["commit"] == sha_a
+    assert j_same["commits"] == {"linux": sha_a, "windows": sha_a}
+    assert rep_same["commit"] == sha_a and rep_same["commits"] == {"linux": sha_a, "windows": sha_a}
+    assert sha_a in md_same
+    # 情況二：兩平台 SHA 不同（證據不足）→ 各列各自 SHA、commit 為 null
+    rd_diff = tmp_path / "rd-diff"
+    in_lin = _platform(tmp_path / "diff-l", tmp_path, "linux", lcov, commit=sha_a)
+    in_win = _platform(tmp_path / "diff-w", tmp_path, "windows", lcov, commit=sha_b)
+    code_diff, _ = _run(_judge(tmp_path, [in_lin, in_win], None, "--report-dir", str(rd_diff)), capsys)
+    assert code_diff == 3
+    j_diff = json.loads((rd_diff / "k5-uncovered.json").read_text(encoding="utf-8"))
+    md_diff = (rd_diff / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert j_diff["commit"] is None
+    assert j_diff["commits"] == {"linux": sha_a, "windows": sha_b}
+    assert sha_a in md_diff and sha_b in md_diff and "不一致" in md_diff
+    # 情況三：缺 Windows（證據不足）→ 仍列 linux SHA、commit 為 null
+    rd_miss = tmp_path / "rd-miss"
+    code_miss, _ = _run(_judge(tmp_path, [in_lin], None, "--report-dir", str(rd_miss)), capsys)
+    assert code_miss == 3
+    j_miss = json.loads((rd_miss / "k5-uncovered.json").read_text(encoding="utf-8"))
+    md_miss = (rd_miss / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert j_miss["commit"] is None
+    assert j_miss["commits"] == {"linux": sha_a}
+    assert sha_a in md_miss
+
 

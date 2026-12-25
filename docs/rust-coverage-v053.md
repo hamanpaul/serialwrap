@@ -34,7 +34,7 @@ python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-
 - `run` 每次建立一個專屬暫存目錄作為測試行程的 `TMPDIR`／`TEMP`／`TMP`，結束即刪除；收尾只掃它與 `crates/` 找落單的 `default_*.profraw`，不掃整個系統暫存目錄。
 - `run` 對測試行程使用拋棄式 HOME／XDG 與 `systemctl`、`loginctl`、`sudo`、`systemd-run`、`docker` 替身（呼叫一律記錄；除 `systemctl … show` 回應「單元未啟動」〔`MainPID=0`、`ActiveEnterTimestamp=` 為空，供 `handoff_stop` 前後比對〕外一律失敗），PATH 去掉 `/mnt/*`；`--no-isolate` 關閉。
 - 一次只執行一個測試 binary。耗資源的建置與測試請自行包在工作站的資源佇列命令之下，例如 `heavy-slot <名稱> nice -n 10 python3 -m scripts.rust.coverage_v053 run …`。
-- 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（缺 Windows 時 `judge` 回「證據不足」，數字標註為僅供參考）。
+- 只量單一 package：`run --package sw-proto --crate sw-proto --out …`，再 `judge --crate sw-proto --input …`（子集合僅供局部診斷，一律標示「局部結果」並回傳證據不足，不作整包通過判定）。
 - 一般輪的 `RUST_TEST_THREADS` 預設 4（`--threads` 可改）；單一 binary 逾時預設 900 秒，僅 `sw-proto::lib::sw_proto` 與 `sw-core::lib::sw_core` 兩支窮舉 lib 下限為 2400 秒。Linux 量測已可全程 `run_ok=true`（例如 CI run 51724412772 全綠、約 12.5 分鐘）。
 - 支援 `--shard I/N` 依實測權重（LPT）將測試 binary 平衡分批（格式在建置前即驗證），再由 `python3 -m scripts.rust.coverage_v053 merge-shards --expected-shards N --platform <平台> --out <合併目錄> --input <批1> ...` 合併並核對 `platform`／`commit`／`target`／`toolchain`／`rustflags`／`sources`／`coverage_map`、全批自檢與 `run_ok`、以及全部測試 binary 恰好涵蓋一次。
 - 執行測試 binary 時工具會設定 `SW_COVERAGE_INSTRUMENTED=1`（一般 CI 不設）；2026-12-25 裁決 1（T9）授權 `console_echo_latency::console_input_flood_keeps_control_latency` 在此變數為 `1` 時改以可計數產品不變量判定並照印延遲數字，一般建置的 20 ms p99 門檻一毫秒不改。
@@ -47,19 +47,19 @@ python3 -m scripts.rust.coverage_v053 judge --input /path/to/linux-out --report-
 
 | 目標規則 | 工具怎麼做 |
 |---|---|
-| K1 | `judge`：`crates/*/src` 可執行行，Linux 與 Windows 同一 commit 合併後覆蓋率 ≥95%，**未扣豁免**（豁免不能用來把 94.9% 墊成 95%）。`install.sh` 不併入。 |
+| K1 | `judge`：`crates/*/src` 可執行行（LLVM coverage map 聯集），Linux 與 Windows 同一 commit 合併後覆蓋率 ≥95%，**未扣豁免**（豁免不能用來把 94.9% 墊成 95%）。正式通過判定必須核對完整五個 crate；指定 `--crate` 子集合僅輸出「局部結果」供診斷、回傳證據不足（退出碼 3）。`install.sh` 不併入。 |
 | K2 | 每個 crate 各自 ≥90%，不得以高的平均掉低的。分母為 0 的 crate 是證據不足，不是達標。 |
-| K3 | PR 模式（`--base-ref <ref>`）：與 `merge-base(ref, HEAD)` 比對，新增或修改的可執行行未覆蓋又沒有逐行登記理由（沿用豁免格式與 0.25% 上限）即失敗，列出檔案與行號。比對以記號（token）進行：註解、空白、縮排、重新換行、純改名都不算改動；連續兩行以上的搬移略過（輸出「略過搬移 N 行」），搬移區塊中被改過的行仍算；單行與別處被移除的行相同不算搬移。沒有改到 `crates/*/src` 的 PR 不受影響。base 無法解析、行號與量測時的原始碼對不上、缺平台而改動行未覆蓋，都是證據不足（退出碼 3），不默默略過。 |
-| K4 | 只升不降：達標前 `gate` 以逐 crate 未覆蓋數棘輪；達標後（`thresholds.json` 的布林 `target_reached` 為真）改以 K1、K2 為下限，不再看棘輪。`target_reached` 為真但實測未達 95%／90% 即失敗；base 已宣告者不得撤銷；缺平台或型別不對是證據不足。 |
-| K5 | 未覆蓋行清單：`--report-dir` 另寫 `k5-uncovered.json` 與 `k5-uncovered.md`（逐檔、逐函式、行號、連續行範圍），依「命令送出、登入與帳密、WAL、交接」與其他分組（規則在 `k5.py` 的 `GROUPS`），CI 以 `coverage-k5-list` 獨立上傳。 |
+| K3 | PR 模式（`--base-ref <ref>`，受測 commit 預設 `HEAD`、離線歷史資料可用 `--head-ref <sha>` 指定）：與 `merge-base(ref, head)` 比對，並要求兩平台 manifest 的 `commit` 等於該受測 commit（不符一律證據不足）。新增或修改的可執行行未覆蓋又沒有逐行登記理由（沿用豁免格式與 0.25% 上限）即失敗，列出檔案與行號。比對以記號（token）進行：註解、空白、縮排、重新換行、純改名不算改動；存續行內刪掉記號／運算子（如 `if !ok` → `if ok`）仍算改動，整行刪除不誤連帶標記相鄰行；raw string 保留來源字面內容與跨行行範圍；搬移採最長優先、一對一、唯一可辨認的來源／目的配對（至少連續兩行且含兩行非純標點程式碼記號，不依字元長度門檻；已消耗來源不可重用，一份刪除對多份新增副本不發豁免），搬移區塊中被改過的行仍算。缺平台時先略過無產品記號改動的檔案（Windows 專屬檔只改註解不擋 Linux 棘輪），其餘改動逐行判定，無法證明非可執行或已覆蓋者列檔名行號並回證據不足。沒有改到 `crates/*/src` 的 PR 不受影響（但 manifest commit 仍須與受測 commit 一致）。 |
+| K4 | 只升不降：達標前 `gate` 以逐 crate 未覆蓋數棘輪；兩平台完整且首次達標時，必須於同一變更在 `thresholds.json` 登記布林 `target_reached: true` 鎖定下限，未登記者 `gate` 失敗（退出碼 1）。登記後改以 K1、K2 為下限，不再看棘輪；實測未達 95%／90% 即失敗；base 已宣告者不得撤銷；缺平台、子集合或型別不對是證據不足。 |
+| K5 | 未覆蓋行清單：`--report-dir` 另寫 `k5-uncovered.json` 與 `k5-uncovered.md`（逐檔、逐函式、行號、連續行範圍），同時列出未豁免（`uncovered`）與已登記豁免（`exempt`）兩種未命中行、逐行標註豁免狀態與理由，並另列「待補測、未豁免」小計而不取代未覆蓋總數；同步記錄各平台 manifest 的受測 commit SHA（缺平台或不一致時 `commit` 為 `null`，不捏造共同 SHA）。依「命令送出、登入與帳密、WAL、交接」與其他分組（規則在 `k5.py` 的 `GROUPS`），CI 以 `coverage-k5-list` 獨立上傳。 |
 | K6 | 不得以刪測試、排除檔案、放寬斷言或寫沒有斷言的呼叫達標；沒有引用的產品函式逐一確認後刪除。這是審查規則，工具以「不接受排除清單、行為不放寬」落實：分母由 LLVM coverage map 與程式結構決定，沒有任何參數可縮小它。 |
 
 判定規則與邊界：
 
-- `judge` 退出碼 `0` 達標（合併 ≥95% 且每個 crate ≥90%）、`1` 未達或豁免／K3 不合規、`3` 證據不足。缺任一平台、兩平台 commit 不同、任一平台量測失敗、lcov 損壞、原始碼對不上都只能印「證據不足」，不得印達標。
+- `judge` 退出碼 `0` 達標（完整五個 crate、兩平台合併 ≥95% 且每個 crate ≥90%）、`1` 未達或豁免／K3 不合規、`3` 證據不足。缺任一平台、只選子集合 crate、兩平台 commit 不同、任一平台量測失敗、lcov 損壞、原始碼對不上都只能印「證據不足」，不得印達標。
 - 比較用整數：`covered × 100 ≥ 95 × 分母`；顯示的百分比無條件捨去到小數第二位。
-- 分母缺口（盲區函式、`cfg(not(feature = "test-fakes"))` 產品碼）以未覆蓋計入分母，所以它們只會讓判定更嚴，不會讓差一點的數字變成達標。
-- 達標後把 `target_reached` 設為 `true` 與調整 `thresholds.json` 數字屬同一個登記動作；`gate` 會驗證實測確實達標才放行。
+- 正式百分比、逐 crate 差距、`report.json` 與 K5 清單共用同一份 LLVM coverage map 可執行行分母；盲區函式與 `cfg(not(feature = "test-fakes"))` 產品碼繼續具名列出，不以實體行距 `end - start + 1` 灌進分母。
+- 首次達標時必須在同一變更把 `target_reached` 設為 `true` 才放行；`gate` 會驗證實測確實達標才通過。
 
 ## 輸出怎麼讀（供補測試的人）
 
@@ -100,7 +100,7 @@ python3 -m scripts.rust.coverage_v053 suggest --category closing_brace --reason 
 
 ## 已知限制
 
-- **`cfg(not(feature = "test-fakes"))` 產品碼**：`--all-features` 量測不會編譯這些行，所以不在 coverage map 內。工具以結構掃描列出（`not_test_fakes_sites`），並把它們的行數以「未覆蓋」計入目標判定的分母（最壞情況），不讓它們無聲消失；要量到它們需要另一輪不帶 `test-fakes` 的建置。
-- **盲區函式**：從未實例化的泛型函式沒有 coverage map，行覆蓋率看不出來；工具列為 `blind_functions`，並把函式範圍的行數以「未覆蓋」計入目標判定的分母（最壞情況）。
+- **`cfg(not(feature = "test-fakes"))` 產品碼**：`--all-features` 量測不會編譯這些行，所以不在 coverage map 內。工具以結構掃描具名列出（`not_test_fakes_sites`），不以實體行距加入分母；要納入數字需要另一輪不帶 `test-fakes` 的建置與其 coverage map。
+- **盲區函式**：從未實例化的泛型函式沒有 coverage map，行覆蓋率看不出來；工具具名列為 `blind_functions`，不以實體行距加入分母。
 - **逐平台缺檔檢查的精度是「檔案」**：同一檔案內少了某些函式不會被這項檢查抓到（兩平台都量到時由 `blind_functions` 補）。無法判定平台的述詞（例如 `target_arch`、`debug_assertions`）與 inline `mod` 區塊內的 `#![cfg(...)]` 一律當作會編譯，可能造成假的「證據不足」，不會造成假的通過。
 - Windows 路徑已由 GitHub Actions `windows-latest`（`x86_64-pc-windows-msvc`）實測證實連續模式 `%c` 自檢通過、4 批分片覆蓋全部 257 個 binary；`sw-daemon::framing` 停止寫入總期限與 Windows 非阻塞短輪詢（S1～S4）已修正，待下一輪 CI 驗證兩平台皆 `run_ok=true` 後完成合併收斂。

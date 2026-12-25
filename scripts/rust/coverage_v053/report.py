@@ -15,6 +15,8 @@ def write_report(v: Verdict, out_dir: Path) -> list[Path]:
     data = {
         "mode": v.mode,
         "status": v.status,
+        "commit": v.commit,
+        "commits": dict(v.platform_commits),
         "present_platforms": v.present,
         "missing_platforms": v.missing,
         "provisional": v.provisional,

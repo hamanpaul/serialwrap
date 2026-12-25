@@ -86,6 +86,7 @@ class Verdict:
     crates: dict[str, Counts] = field(default_factory=dict)
     total: Counts = field(default_factory=Counts)
     platform_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    platform_commits: dict[str, str] = field(default_factory=dict)  # 各已載入平台 manifest 的受測 commit SHA
     exempt_valid: int = 0
     exempt_cap: int = 0
     blind: list[tuple[str, str, int, int]] = field(default_factory=list)
@@ -130,6 +131,14 @@ class Verdict:
             for c in check
             if not target_met(self.crates[c].covered if c in self.crates else 0, self.crate_denominator(c), TARGET_CRATE_PCT)
         ]
+
+    @property
+    def commit(self) -> str | None:
+        """兩平台皆已載入且受測 commit 一致時回傳共同 SHA；缺平台或不一致一律回 None（不捏造共同 SHA）。"""
+        if self.missing or not self.platform_commits:
+            return None
+        uniq = {c for c in self.platform_commits.values() if c}
+        return next(iter(uniq)) if len(uniq) == 1 and len(self.platform_commits) == len(REQUIRED_PLATFORMS) else None
 
     @property
     def target_met(self) -> bool:
@@ -319,6 +328,7 @@ def evaluate(
             plats[p.name] = p
     v.present = [n for n in REQUIRED_PLATFORMS if n in plats]
     v.missing = [n for n in REQUIRED_PLATFORMS if n not in plats]
+    v.platform_commits = {n: plats[n].meta["commit"] for n in v.present}
     for n in v.missing:
         why = unmeasured.get(n, f"沒有 {n} 平台的 lcov 與 manifest")
         if n in allowed:
