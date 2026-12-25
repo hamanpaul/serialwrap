@@ -1433,6 +1433,17 @@ def test_k6_run_validates_shard_before_building(tmp_path, capsys):
     assert "shard" in capsys.readouterr().err.lower()
 
 
+def test_k6_run_rejects_explicit_empty_shard(tmp_path, capsys):
+    """顯式 `--shard ''`（含只有空白）不得被當成未指定而跑全部測試；須以退出碼 2 失敗。"""
+    cli = _sub("cli")
+    for spec in ("", "  "):
+        out = tmp_path / ("out" + str(len(spec)))
+        rc = cli.main(["run", "--root", str(tmp_path), "--out", str(out), "--shard", spec])
+        assert rc == 2, spec
+        assert "shard" in capsys.readouterr().err.lower()
+        assert not out.exists(), "格式錯誤須在建立輸出目錄之前失敗"
+
+
 def test_k6_shard_partition_covers_every_binary_once_and_separates_heavy_targets():
     runner = _sub("runner")
     bins = [

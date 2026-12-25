@@ -600,7 +600,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     platform = args.platform
     crates = tuple(args.crates) if args.crates else DEFAULT_CRATES
     try:
-        shard = parse_shard(args.shard) if getattr(args, "shard", None) else None
+        shard = parse_shard(args.shard) if getattr(args, "shard", None) is not None else None
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
