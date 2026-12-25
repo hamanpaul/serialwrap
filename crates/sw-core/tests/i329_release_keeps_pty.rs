@@ -549,3 +549,99 @@ fn l9_tcp_console_still_closed_on_release() {
     assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(1)));
     assert_eq!(reply.get("retained_consoles"), None);
 }
+
+// ---------------- L4（其餘路徑）、L5：DF-20 與 raw 操作權 ----------------
+
+/// L4：RELEASED 時 `session.attach` 只回 `released:true`（沒有另一條收回路徑），保留的 console 與輸入閘門不變。
+#[test]
+fn l4_session_attach_in_released_leaves_retained_console() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    release_full(&mut h, "agent:t", PyValue::Null);
+    let (resp, fx) = h.rpc_full(SessionRequest::SessionAttach);
+    let resp = resp.unwrap();
+    assert_eq!(resp.get("released"), Some(&PyValue::Bool(true)), "{resp:?}");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { .. } | Effect::ConsoleCloseAll | Effect::OpenBridge { .. })), 0);
+    assert!(h.core.human_console().consoles.contains_key("c1"));
+    h.input("c1", b"q");
+    assert_eq!(release_rejected_metas(&h, "c1").len(), 1, "閘門仍開著");
+}
+
+/// L4：收回開埠遇 OSError（照 Python 轉 DETACHED）時 console 照樣保留、輸入照樣丟棄；之後 attach 成功再沿用同一個 PTY。
+#[test]
+fn l4_attach_oserror_then_success_keeps_console() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    release_full(&mut h, "agent:t", PyValue::Null);
+    let (rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Err(OpenFailure::Other(sw_pal::traits::PalError::io(5, "[Errno 5] Input/output error"))),
+    });
+    let _ = rx.try_recv();
+    assert_eq!(h.core.state(), SessionState::Detached);
+    assert!(h.core.human_console().consoles.contains_key("c1"));
+    h.input("c1", b"oops\r");
+    assert_eq!(release_rejected_metas(&h, "c1").len(), 1);
+    let (_attach, fx) = reclaim_ready(&mut h);
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleAdopt { .. })), 0);
+    assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"));
+    h.deliver_input_barrier(Vec::new());
+    assert!(!uart_saw(&h, b"oops"));
+}
+
+fn lease_id(h: &CoreHarness) -> Option<String> {
+    h.core.active_lease().map(|l| l.interactive_id.clone())
+}
+
+/// L5（DF-20）：release 前的 interactive_id 失效（RELEASED 期間與收回後都拒絕）；收回後以新 id 重建 human 的 raw 操作權，
+/// 仍由原本的 console 取得，不落到另一個保留的 console；方向鍵等即時按鍵可用。
+#[test]
+fn l5_old_lease_invalid_and_raw_owner_restored_on_same_console() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let reply = h.attach_pty_console("c1", true);
+    h.attach_pty_console("c2", true);
+    let old = reply
+        .get("interactive_session_id")
+        .and_then(PyValue::as_str)
+        .expect("第一個 console 取得 human lease")
+        .to_string();
+    assert_eq!(lease_id(&h).as_deref(), Some(old.as_str()));
+    release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(lease_id(&h), None, "release 使舊 lease 失效");
+    let r = h.rpc(send_req(&old, "x", "utf8")).unwrap();
+    assert_ne!(r.get("ok"), Some(&PyValue::Bool(true)), "RELEASED 期間舊 id 被拒：{r:?}");
+
+    reclaim_ready(&mut h);
+    h.deliver_input_barrier(Vec::new());
+    let lease = h.core.active_lease().expect("收回後重建 human lease");
+    assert_eq!(lease.owner, "human:c1", "仍由原本的 console 取得");
+    assert_ne!(lease.interactive_id, old, "以新 id 重建");
+    assert_eq!(
+        h.core.human_console().ownership.interactive_owner.as_deref(),
+        Some("human:c1")
+    );
+    let r = h.rpc(send_req(&old, "x", "utf8")).unwrap();
+    assert_eq!(r.get("error_code"), Some(&PyValue::from("INTERACTIVE_NOT_FOUND")), "收回後舊 id 仍被拒：{r:?}");
+    assert!(
+        h.lease_index_ops().iter().any(|op| matches!(
+            op,
+            LeaseIndexOp::Remove { interactive_id } if *interactive_id == old
+        )),
+        "舊 id 自全域索引移除"
+    );
+    let fx = h.input("c1", b"\x1b[A");
+    let raw: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::HumanTx { permit, payload, .. } => Some((permit.class, payload.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(raw, vec![(sw_core::tx_writer::TxClass::HumanRaw, b"\x1b[A".to_vec())], "方向鍵即時送出");
+    let fx = h.input("c2", b"\x1b[A");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::HumanTx { .. })), 0, "操作權不落到另一個 console");
+}
