@@ -126,7 +126,7 @@
   "fix/325-bootlease": "e8ed05a",
   "feature/v053-coverage-2": "7d5b4fe",
   "fix/v053-fr-core": "70a7f4c",
-  "fix/v053-fr-io": "9b4046f",
+  "fix/v053-fr-io": "494dc48",
   "feature/v053-d1-memory": "bf9f9f8",
   "feature/v053-c1-console-scan": "8afdb82",
   "feature/329-release-keeps-pty": "fbf0baa"
