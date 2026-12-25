@@ -11,7 +11,7 @@ scope: console
 - **只有 daemon 掛事件開關**：開關由 `serialwrapd` 的組裝點注入，`serialwrap` CLI 不連結這段程式，CLI 的持有者查詢照舊每次都掃。
 - **已知限制**：IN_CLOSE 在核心放掉最後一個 file 參照時才送出。(1) 多執行緒程式在另一條執行緒卡在 `read()` 時關閉 vtty，fd 立刻從 `/proc` 消失，關閉事件要等那個 `read` 返回（UART 有資料進來）才送出，這段期間仍算有人開著；0.5.2 在 3 秒內看到已關閉，本版要等到有 RX，或最長約 60 秒的保底（再加最多一個 3 秒的 hub 週期）；這是與 0.5.2 仍有的差異。minicom、picocom、screen、tio 是單執行緒，不受影響。(2) 以 SCM_RIGHTS 把 vtty 的 fd 傳給別的行程時，傳遞途中沒有行程持有、接收端取得時也沒有開啟事件；途中剛好有別的事件觸發掃描時，會記成沒有人持有，直到下一個事件或保底掃描（此時已記成沒有持有者，保底為 600 秒）。
 - 錯誤碼、JSON 欄位、WAL 不變。Windows（TCP console、com0com）不受影響。
-- **體積**（40fa7b77，release、`strip` 後，對 main dded13da 同法建置）：daemon 6,080,784 bytes，多 16,576 bytes；CLI 3,611,480 bytes，少 208 bytes（`nm` 查無 ScanGate、inotify 符號）。
+- **體積**（ff19ef75，release、`strip` 後，對 main dded13da 同法建置）：daemon 6,081,120 bytes，多 16,912 bytes；CLI 3,611,480 bytes，少 208 bytes（`nm` 查無 ScanGate、inotify 符號，只有 trait 預設方法 `scan_gate_stats`，回 `None`）。
 
 **量測**（2026-12-25 23:01～23:51；release、剝符號；本分支 022e3dc0、main dded13da、0.5.2 三方交錯，逐輪對調先後；依編排者裁決，load ≤ 10 的輪次採計，量測期間 load 5～10、行程數 588～619。倍數為逐輪配對比值的中位數。有效輪少於 5 輪的列標為**初步**，正式數字由編排者在發布前的安靜時段以最終版本統一重量。之後的修正只動鎖內的時間戳讀取、保底比對前多讀一次事件、daemon 端的組裝與有持有者時的 60 秒保底，未重量時間類數字。表中閒置情境沒有 console 也沒有持有者，60 秒保底不會觸發）：
 
