@@ -1879,3 +1879,176 @@ fn i415_deadline_inside_observation_then_rx() {
         wait_arbitration(h, &id, "opened");
     }
 }
+
+/// G8 的收斂動作。
+#[derive(Clone, Copy, Debug)]
+enum Converge {
+    Recover,
+    Clear,
+    Release,
+    Removed,
+    RebootBanner,
+    Bootloader,
+}
+
+/// 執行收斂動作；回傳之後是否回到 READY（可再開 human 行）。
+fn converge(g: &GateRig, action: Converge) -> bool {
+    let h = &g.h;
+    let _ = h.dev.take_tx();
+    match action {
+        Converge::Recover => {
+            h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+            let reply = h.request_async(SessionRequest::Recover { timeout_s: 2.0, force: false });
+            reply
+                .recv_timeout(Duration::from_secs(5))
+                .expect("recover 應回覆")
+                .expect("recover 不應穿越例外");
+            // 本測試台在 recover 之後 raw owner console 的按鍵不再寫出（bb32b2b5 相同），不驗下一條 human 行。
+            false
+        }
+        Converge::Clear => {
+            h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
+            let cleared = h.request(SessionRequest::Clear);
+            assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
+            h.wait_state("READY");
+            true
+        }
+        Converge::Release => {
+            let released = h.request(SessionRequest::Release {
+                source: "agent:a".into(),
+                reason: PyValue::Null,
+            });
+            assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)), "{released:?}");
+            h.wait_state("RELEASED");
+            false
+        }
+        Converge::Removed => {
+            h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
+            h.send_control(ControlEvent::DeviceDetached {
+                by_id: DEVICE_BY_ID.into(),
+                reason: sw_core::mailbox::DetachReason::Removed,
+            });
+            h.wait_state("DETACHED");
+            h.send_control(ControlEvent::DeviceAttached {
+                by_id: DEVICE_BY_ID.into(),
+                real_path: REAL_PATH.into(),
+            });
+            h.wait_state("READY");
+            true
+        }
+        Converge::RebootBanner => {
+            h.inject_rx_reader_processed(b"\r\nCFE version 1.0\r\n");
+            false
+        }
+        Converge::Bootloader => {
+            h.inject_rx_reader_processed(b"\r\nU-Boot 2020.01\r\nHit any key to stop autoboot:  0\r\n=> ");
+            false
+        }
+    }
+}
+
+/// Q10（G8）：human 行與 pending_human 都在結案觀察中時（到期之前），recover、clear、release、拔除、板端重開（banner）、
+/// 重開進 bootloader 都把 human 行的觀察一起清掉；換了連線者舊的 pending_human 觀察也不留（BC-22 的 pending_human 本身
+/// 不因 R3 結清，新連線自己的 prompt 可另起觀察）。之後回到 READY 的格子，新命令不等待即送出。
+#[test]
+fn i415_converge_clears_quiet_observation() {
+    let actions = [
+        ("recover", Converge::Recover, false),
+        ("clear", Converge::Clear, true),
+        ("release", Converge::Release, true),
+        ("拔除後重接", Converge::Removed, true),
+        ("板端重開 banner", Converge::RebootBanner, false),
+        ("重開進 bootloader", Converge::Bootloader, false),
+    ];
+    for (name, action, new_connection) in actions {
+        let g = gate_rig();
+        let h = &g.h;
+        let (_, id) = echo_waiting(&g);
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert_eq!(line.and_then(|quiet| quiet.2), Some(tp + q_ns()), "{name}：human 行在觀察中");
+        assert_eq!(pending.and_then(|quiet| quiet.2), Some(tp + q_ns()), "{name}：pending_human 在觀察中");
+        // 收斂發生在觀察期中（到期之前）。
+        let ta = tp + q_ns() / 2;
+        advance_to(h, ta);
+        let ready = converge(&g, action);
+        // banner 由 actor 處理 RX 事件時才歸零（與 reader 發布不同 lane），等這個明確事件。
+        h.wait_for("在途 human 行歸零", |h| h.rx.human_lines_open_for_test() == 0);
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert_eq!(line, None, "{name}：human 行的觀察已清掉");
+        if new_connection {
+            // 新連線自己的 prompt 可另起觀察；舊連線的（首個候選在收斂之前者）不得留下。
+            assert!(
+                pending.is_none_or(|quiet| quiet.0 >= ta),
+                "{name}：換連線後舊的 pending_human 觀察不留：{pending:?}"
+            );
+        }
+        let record = h.wait_done(&id);
+        assert_ne!(record.get("status"), Some(&PyValue::from("accepted")), "{name}：等待中的命令已結束：{record:?}");
+        if !ready {
+            continue;
+        }
+        // 回到 READY 之後沒有殘留的觀察讓閘門關著：新命令不等待即送出。
+        let at = h.clock.mono_ns();
+        let next = submit(h, "printf Y");
+        wait_agent_tx(h, &next);
+        assert_eq!(h.clock.mono_ns(), at, "{name}：新命令不需等待即送出");
+    }
+}
+
+
+/// G9 的入口請求。
+fn entry_request(entry: &str) -> SessionRequest {
+    use support::file_transfer_session::push_req;
+    match entry {
+        "self-test" => SessionRequest::SelfTest {
+            timeout_s: 2.0,
+            strict_human_lock: false,
+        },
+        "file.push" => SessionRequest::FileTransfer(push_req("/tmp/i415-local", "/tmp/i415-remote")),
+        _ => SessionRequest::InteractiveOpen {
+            owner: "agent:a".into(),
+            timeout_s: 3.0,
+            command: String::new(),
+            allow_attached: false,
+        },
+    }
+}
+
+/// Q11（G9）：self-test、file.push、interactive_open 看到的「在途」與閘門一致：觀察期間（prompt＋Q−1 ns）立即回
+/// SESSION_BUSY（human_line_in_flight）、零 TX；滿 Q 結案之後不再因 human 行回 SESSION_BUSY：interactive_open 改由
+/// #53 的 human 活躍規則決定，self-test 與 file.push 送出自己的 TX 或回覆其他結果（不等其完成）。
+#[test]
+fn i415_entries_busy_during_observation() {
+    for entry in ["self-test", "file.push", "interactive_open"] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"echo H\r");
+        advance_to(h, th + MS);
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+        advance_to(h, tp + q_ns() - 1);
+        let tx0 = h.wal_tx_payloads().len();
+        let busy = h.request(entry_request(entry));
+        assert_eq!(busy.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{entry}：{busy:?}");
+        let reason = busy.get("detail").and_then(|d| d.get("reason")).and_then(PyValue::as_str);
+        assert_eq!(reason, Some("human_line_in_flight"), "{entry}：{busy:?}");
+        let _ = h.get_state();
+        assert_eq!(h.wal_tx_payloads().len(), tx0, "{entry}：觀察期間零 TX");
+        advance_to(h, tp + q_ns());
+        assert_eq!(h.rx.human_lines_open_for_test(), 0, "{entry}：滿 Q 已結案");
+        if entry == "interactive_open" {
+            // human 仍是 raw owner 且剛活躍，lease 由 #53 的規則決定（SESSION_INTERACTIVE_BUSY），不再是 human 行。
+            let opened = h.request(entry_request(entry));
+            assert_ne!(opened.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{entry}：{opened:?}");
+            continue;
+        }
+        let reply = h.request_async(entry_request(entry));
+        h.wait_for("入口送出自己的 TX 或回覆", |h| h.wal_tx_payloads().len() > tx0 || !reply.is_empty());
+        if let Ok(Ok(result)) = reply.try_recv() {
+            let reason = result.get("detail").and_then(|d| d.get("reason")).and_then(PyValue::as_str);
+            assert_ne!(reason, Some("human_line_in_flight"), "{entry}：結案後不得因 human 行回 BUSY：{result:?}");
+        }
+    }
+}
