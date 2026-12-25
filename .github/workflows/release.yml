@@ -98,11 +98,21 @@ jobs:
               echo "::error::最新同版 RC 資產未通過 SHA256／Stage 2／版本／tag commit 驗證，拒絕退回舊 RC 或重建：$rc_tag"
               exit 1
             fi
+            release_commit="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}" 2>/dev/null || true)"
+            if [ -z "$release_commit" ] || ! python3 scripts/rust/release_promote_guard.py \
+              --repo . --rc-commit "$rc_commit" --release-commit "$release_commit"; then
+              echo "::error::最新同版 RC 與正式 tag 提交不相容，拒絕退回舊流程或重建：$rc_tag -> $TAG_NAME"
+              exit 1
+            fi
             echo "has_rc=true" >> "$GITHUB_OUTPUT"
             echo "rc_tag=$rc_tag" >> "$GITHUB_OUTPUT"
             echo "rc_commit=$rc_commit" >> "$GITHUB_OUTPUT"
             exit 0
           done < "$RUNNER_TEMP/rc-tags.txt"
+          if ! python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION; then
+            echo "::error::${TAG_NAME} 找不到可驗證的同版 RC，0.5.3 起禁止退回舊流程"
+            exit 1
+          fi
           echo "has_rc=false" >> "$GITHUB_OUTPUT"
           echo "rc_tag=" >> "$GITHUB_OUTPUT"
           echo "rc_commit=" >> "$GITHUB_OUTPUT"
@@ -275,7 +285,9 @@ jobs:
 
       - name: Build Rust CLI and daemon (prerequisite of some black-box tests)
         # 理由見 tests.yml 的 pytest-shard。
-        run: cargo build --locked -p sw-daemon -p sw-cli
+        run: |-
+          cargo build --locked -p sw-daemon
+          cargo build --locked -p sw-cli
 
       - name: Run one shard of the test suite (default install, no re2 -> fail-closed)
         run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
@@ -353,7 +365,9 @@ jobs:
 
       - name: Build Rust CLI and daemon (prerequisite of some black-box tests)
         # 理由見 tests.yml 的 pytest-shard。
-        run: cargo build --locked -p sw-daemon -p sw-cli
+        run: |-
+          cargo build --locked -p sw-daemon
+          cargo build --locked -p sw-cli
 
       - name: Run re2-related tests (re2 linear engine)
         # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
@@ -391,6 +405,7 @@ jobs:
             echo "::error::release tag ${TAG_NAME} does not match v${file_version} (VERSION file)"
             exit 1
           fi
+          python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION
           echo "release tag ${TAG_NAME} matches VERSION ${file_version}"
 
       - name: Generate release notes from CHANGELOG (fails before any Release is created)
@@ -533,7 +548,12 @@ jobs:
 
       - name: Build Rust workspace (release)
         id: cargo-build
-        run: cargo build --release --workspace --locked
+        # v053 R3：daemon（lazy DFA＋字面前置過濾＋PikeVM）與 CLI（只留 PikeVM）各自建置；cargo 會合併同一次建置的 feature，
+        # `--workspace` 一次建會讓 CLI 跟著帶上 lazy DFA。其餘成員另建一次，維持整個 workspace 都能以 release 編譯。
+        run: |
+          cargo build --release --locked -p sw-daemon
+          cargo build --release --locked -p sw-cli
+          cargo build --release --locked --workspace --exclude sw-daemon --exclude sw-cli
 
       - name: Build release bundle
         id: mkbundle
@@ -557,10 +577,12 @@ jobs:
       - name: Package debug symbols as a separate asset
         id: symbols
         run: |
-          # v053 S3：符號另存成獨立資產（不放進安裝包），列進同一份 SHA256SUMS；以 GNU build-id 核對與 bundle 內執行檔配對。
+          # v053 S3／G7：符號另存成獨立資產（不放進安裝包），與安裝包共用 release_assets.py 的可重現壓縮實作（固定時間、權限、擁有者與 gzip header）。
           symbols_name="serialwrap-${VERSION}-linux-x86_64-debug"
-          tar -C "$RUNNER_TEMP/symbols" --exclude=.mkbundle-owner --owner=0 --group=0 --numeric-owner \
-            -czf "dist/${symbols_name}.tar.gz" "${symbols_name}"
+          python3 scripts/rust/release_assets.py package-symbols --platform linux --version "$VERSION" \
+            --symbols "$RUNNER_TEMP/symbols/${symbols_name}" \
+            --bundle "$RUNNER_TEMP/bundle/serialwrap-${VERSION}-linux-x86_64" \
+            --out-dir dist
           (cd dist && sha256sum "${symbols_name}.tar.gz" >> SHA256SUMS)
           (cd dist && sha256sum -c SHA256SUMS)
           python3 scripts/rust/release_assets.py verify-symbols --platform linux --version "$VERSION" \
@@ -756,6 +778,11 @@ jobs:
           path: release-src
           persist-credentials: false
 
+      - name: Set up Python 3.12.3 (build host)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
       - name: Verify tag matches VERSION and Cargo workspace version
         id: verify-version
         shell: pwsh
@@ -771,9 +798,11 @@ jobs:
             exit 1
           }
           if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and [version]$fileVersion -lt [version]'0.5.0') {
-            Write-Error "Stage 2 bundle 補傳不得指定低於 v0.5.0 的 Stage 1 tag：$env:TAG_NAME"
+            Write-Error "Stage 2 bundle 補傳不得指定低於 v0.5.0 的 Stage 1 tag：$env:TAG_NAME（最舊可補傳的版本為 v0.5.0）"
             exit 1
           }
+          python scripts/rust/release_assets.py backfill-plan --tag $env:TAG_NAME --source-root $env:SOURCE_DIR --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "release tag $env:TAG_NAME matches VERSION $fileVersion"
           "VERSION=$fileVersion" | Add-Content -LiteralPath $env:GITHUB_ENV
 
@@ -791,17 +820,16 @@ jobs:
             echo "::error::無法確認 release $TAG_NAME 現有資產；拒絕 workflow_dispatch"
             exit 1
           fi
-          for name in "$zip_name" "$symbols_name"; do
+          check_names=("$zip_name")
+          if [ "${BACKFILL_HAS_SYMBOLS:-false}" = "true" ]; then
+            check_names+=("$symbols_name")
+          fi
+          for name in "${check_names[@]}"; do
             if printf '%s\n' "$asset_names" | grep -Fqx "$name"; then
               echo "::error::release $TAG_NAME 已有 $name；拒絕覆寫或重建已發佈 bundle"
               exit 1
             fi
           done
-
-      - name: Set up Python 3.12.3 (build host)
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12.3"
 
       - name: Install build host Python dependencies
         # jsonschema 驗 release-manifest.json（與 Linux job 同版）；bundle 內的依賴由 mkbundle-windows.ps1 以雜湊釘版的 wheel 安裝。
@@ -812,6 +840,7 @@ jobs:
 
       - name: Download com0com upstream archive
         id: download-com0com
+        if: ${{ env.BACKFILL_HAS_COM0COM != 'false' }}
         shell: pwsh
         run: |
           $provenancePath = Join-Path $env:SOURCE_DIR 'packaging/com0com/PROVENANCE.json'
@@ -899,14 +928,18 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $name = "serialwrap-$env:VERSION-windows-x86_64"
           $out = Join-Path $env:RUNNER_TEMP "bundle\$name"
-          # v053 S3：執行檔剝除符號，除錯資訊另存成獨立的 -debug.zip（PE 沒有 build-id，以 SYMBOLS.json 的 SHA-256 配對）。
-          .\scripts\rust\mkbundle-windows.ps1 -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -Com0comZip $env:COM0COM_ZIP -ZipPath "dist\$name.zip" -SymbolsOut "$out-debug" -SymbolsZipPath "dist\$name-debug.zip"
-          if (-not $?) { exit 1 }
-          # 二進位只允許 allowlist 內的系統 DLL（不得帶 MinGW runtime DLL）。
-          python scripts/rust/check_win_imports.py "$out\bin\serialwrap.exe" "$out\bin\serialwrapd.exe"
+          # G5：建包器、imports 檢查與符號驗證的程式與完整參數由 release_assets.py backfill-run 依版本規則選出並執行
+          # （0.5.2 以前用該版來源樹自己的腳本；0.5.3 起用觸發 ref 的腳本並含符號資產），workflow 只負責執行。
+          $common = @('--tag', $env:TAG_NAME, '--source-root', $env:SOURCE_DIR, '--repo-root', '.')
+          $com0com = @()
+          if ($env:COM0COM_ZIP) { $com0com = @('--com0com-zip', $env:COM0COM_ZIP) }
+          python scripts/rust/release_assets.py backfill-run --kind build @common --out $out @com0com --zip-path "dist\$name.zip" --symbols-out "$out-debug" --symbols-zip-path "dist\$name-debug.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # 符號資產必須與實際要發佈的 zip 內執行檔配對，且 zip 不含符號檔。
-          python scripts/rust/release_assets.py verify-symbols --platform windows --version $env:VERSION --bundle "dist\$name.zip" --symbols "dist\$name-debug.zip"
+          # 二進位只允許 allowlist 內的系統 DLL（不得帶 MinGW runtime DLL）。
+          python scripts/rust/release_assets.py backfill-run --kind imports @common --out $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 0.5.3 起：符號資產必須與實際要發佈的 zip 內執行檔配對，且 zip 不含符號檔（舊版沒有符號資產，直接通過）。
+          python scripts/rust/release_assets.py backfill-run --kind verify-symbols @common --zip-path "dist\$name.zip" --symbols-zip-path "dist\$name-debug.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test extracted bundle
@@ -916,8 +949,8 @@ jobs:
           # 在 throwaway 根目錄解開實際要發佈的 zip：--version／--help、內層 SHA256SUMS、manifest 版本、._pth 無絕對路徑、
           # 共用 validator 的逐名測試鉤子政策、runtime 隔離（yaml／serial／sw_core 皆由 bundle 載入）、setup／doctor、daemon start／status／stop。
           # 全程使用隔離目錄與 SERIALWRAP_TEST_DEVICE_ALLOWLIST=COM999，不開任何 COM 埠。
-          .\scripts\rust\smoke-windows-bundle.ps1 -Zip "dist\serialwrap-$env:VERSION-windows-x86_64.zip" -Version $env:VERSION -HostPython python -SourceRoot $env:SOURCE_DIR
-          if (-not $?) { exit 1 }
+          python scripts/rust/release_assets.py backfill-run --kind smoke --tag $env:TAG_NAME --source-root $env:SOURCE_DIR --repo-root . --zip-path "dist\serialwrap-$env:VERSION-windows-x86_64.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Merge SHA256SUMS and upload bundle to release
         id: upload
@@ -928,29 +961,48 @@ jobs:
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
           symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
           linux_name="serialwrap-${VERSION}-linux-x86_64.tar.gz"
-          # v053 E3：0.5.3 起 Linux 另有 tar.xz；其列由 Linux job 寫入，本步驟只保留不改。補傳 0.5.2 以前的 tag 沒有 xz 列也照常通過。
+          # v053 E3／S3（G4）：依版本列舉必要資產；0.5.3 起另含 Linux tar.xz 與雙平台 debug 符號資產。
           linux_xz="serialwrap-${VERSION}-linux-x86_64.tar.xz"
+          linux_debug="serialwrap-${VERSION}-linux-x86_64-debug.tar.gz"
           test -f "dist/${zip_name}"
-          test -f "dist/${symbols_name}"
+          has_symbols="$(python3 -c 'import sys; sys.path.insert(0, "scripts/rust"); import release_assets as ra; print("1" if ra.symbol_asset_name(sys.argv[1], "windows") in ra.backfill_required_assets(sys.argv[1])["windows"] else "0")' "$VERSION")"
+          if [ "$has_symbols" = "1" ]; then
+            test -f "dist/${symbols_name}"
+          fi
           mkdir -p merge
-          # 取回 Linux job 已上傳的 SHA256SUMS；沒有 Linux 列代表 Linux bundle 尚未發佈，不能只靠 Windows 列蓋掉它。
+          # 上傳前先核對既有 Release 資產與 SHA256SUMS 皆齊全，缺任一必要 Linux 資產立即中止。
+          if ! gh release view "$TAG_NAME" --json assets --jq '.assets[].name' > merge/release-assets.txt; then
+            echo "::error::無法取得 release ${TAG_NAME} 現有資產清單；拒絕上傳 Windows 資產"
+            exit 1
+          fi
           gh release download "$TAG_NAME" --pattern SHA256SUMS --dir merge --clobber
-          if ! grep -q "  ${linux_name}$" merge/SHA256SUMS; then
-            echo "::error::release ${TAG_NAME} 的 SHA256SUMS 沒有 ${linux_name} 的列；請先完成 Linux bundle"
+          if ! python3 scripts/rust/release_assets.py check-backfill-prereqs \
+            --version "$VERSION" --sums merge/SHA256SUMS --release-assets-file merge/release-assets.txt; then
+            echo "::error::release ${TAG_NAME} 的既有 Linux 資產或 SHA256SUMS 不齊全；請先完成 Linux bundle"
             exit 1
           fi
           sed -i "/  ${zip_name}$/d" merge/SHA256SUMS
-          sed -i "/  ${symbols_name}$/d" merge/SHA256SUMS
-          # LF 行尾、兩個空白，與 Linux 列同格式（msys 的 sha256sum 可能輸出 ' *' 二進位標記，一律正規化）。
-          (cd dist && sha256sum "${zip_name}" "${symbols_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
-          cat merge/SHA256SUMS
-          gh release upload "$TAG_NAME" "dist/${symbols_name}" "dist/${zip_name}" merge/SHA256SUMS --clobber
-          # 重新下載實際發佈的 bytes 並核對。
-          rm -rf verify-dl
-          gh release download "$TAG_NAME" --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern "${symbols_name}" --pattern SHA256SUMS --dir verify-dl
-          # SHA256SUMS 列了 xz 就必須真的下載到並核對（--ignore-missing 不得替缺檔放行）。
-          if grep -q "  ${linux_xz}$" verify-dl/SHA256SUMS && [ ! -f "verify-dl/${linux_xz}" ]; then
-            echo "::error::release ${TAG_NAME} 的 SHA256SUMS 列了 ${linux_xz}，但下載不到該資產"
-            exit 1
+          if [ "$has_symbols" = "1" ]; then
+            sed -i "/  ${symbols_name}$/d" merge/SHA256SUMS
+            # LF 行尾、兩個空白，與 Linux 列同格式（msys 的 sha256sum 可能輸出 ' *' 二進位標記，一律正規化）。
+            (cd dist && sha256sum "${zip_name}" "${symbols_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
+          else
+            (cd dist && sha256sum "${zip_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
           fi
-          (cd verify-dl && sha256sum -c --ignore-missing SHA256SUMS)
+          cat merge/SHA256SUMS
+          if [ "$has_symbols" = "1" ]; then
+            gh release upload "$TAG_NAME" "dist/${symbols_name}" "dist/${zip_name}" merge/SHA256SUMS --clobber
+          else
+            gh release upload "$TAG_NAME" "dist/${zip_name}" merge/SHA256SUMS --clobber
+          fi
+          # 重新下載該版本全部必要資產並逐一核對存在性與雜湊。
+          rm -rf verify-dl
+          if [ "$has_symbols" = "1" ]; then
+            gh release download "$TAG_NAME" \
+              --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${linux_debug}" \
+              --pattern "${zip_name}" --pattern "${symbols_name}" --pattern SHA256SUMS --dir verify-dl
+          else
+            gh release download "$TAG_NAME" \
+              --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
+          fi
+          python3 scripts/rust/release_assets.py verify-backfill-assets --version "$VERSION" --dir verify-dl

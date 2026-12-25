@@ -1165,6 +1165,63 @@ def test_formal_stage2_build_passes_version_to_rust_daemon(tmp_path: Path) -> No
     assert result.returncode != 0, "fake cargo 未產生 daemon，後續 bundle 組裝應 fail-closed"
 
 
+def _run_release_bundle_stage1_with_fake_cargo(tmp_path: Path, target_dir: str) -> tuple[subprocess.CompletedProcess, Path]:
+    """Stage 1 正式候選依序呼叫 daemon、CLI 兩次 cargo；假 cargo 不產生執行檔，只留下逐次的 argv 軌跡。"""
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    trace = tmp_path / "cargo-trace"
+    (fake_bin / "rustc").write_text("#!/bin/sh\nprintf 'host: x86_64-unknown-linux-gnu\\n'\n", encoding="utf-8")
+    (fake_bin / "git").write_text(
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        "  *'status --porcelain --untracked-files=all'*) exit 0 ;;\n"
+        "  *'rev-parse HEAD:contracts'*) printf '1111111111111111111111111111111111111111\\n' ;;\n"
+        "  *'rev-parse HEAD'*) printf '2222222222222222222222222222222222222222\\n' ;;\n"
+        "  *) exec /usr/bin/git \"$@\" ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "cargo").write_text("#!/bin/sh\nprintf 'ARGV=%s\\n' \"$*\" >> \"$SW_CARGO_TRACE\"\nexit 0\n", encoding="utf-8")
+    for name in ("rustc", "git", "cargo"):
+        (fake_bin / name).chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}", SW_CARGO_TRACE=str(trace), CARGO_TARGET_DIR=target_dir)
+    result = subprocess.run(
+        [str(MKBUNDLE), "--release-bundle", "--profile", "release", "--stage", "1", "--out", str(tmp_path / "release-stage1")],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    return result, trace
+
+
+def test_release_bundle_remaps_workspace_and_target_paths_in_every_cargo_call(tmp_path: Path) -> None:
+    """R8（V053-16bb798-1）：除錯資訊（DW_AT_comp_dir 與行號表）會寫入絕對路徑，不同目錄建出的位元組因此不同。
+    正式候選的每一次 cargo 呼叫（daemon、CLI 各一）都要以 `--config` 把工作樹換成 /workspace、target 目錄換成 /target；
+    設定用 `target.<host>.rustflags`（與 .cargo/config.toml 的 ICF／RELR 同一個鍵，陣列會合併；`build.rustflags` 會被前者蓋掉），
+    且工作樹先於 target 目錄（target 在工作樹之內時，rustc 取最後符合的那條，較窄的 target 才不被工作樹吃掉）。"""
+    target_dir = str(tmp_path / "cargo-target")
+    result, trace = _run_release_bundle_stage1_with_fake_cargo(tmp_path, target_dir)
+    assert trace.is_file(), result.stderr
+    calls = trace.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 2, calls
+    expected = (
+        "--config target.x86_64-unknown-linux-gnu.rustflags="
+        f'["--remap-path-prefix={REPO}=/workspace","--remap-path-prefix={target_dir}=/target"]'
+    )
+    for call, package in zip(calls, ("sw-daemon", "sw-cli")):
+        assert call.startswith(f"ARGV=build -p {package} --release"), call
+        assert expected in call, call
+
+
+def test_release_bundle_rejects_paths_that_cannot_be_quoted_in_the_remap_config(tmp_path: Path) -> None:
+    """路徑含雙引號或反斜線時無法安全放進 TOML 字串：在任何 cargo 呼叫之前就停止，不得默默略過 remap。"""
+    result, trace = _run_release_bundle_stage1_with_fake_cargo(tmp_path, str(tmp_path / 'cargo"target'))
+    assert result.returncode == 2, result.stderr
+    assert not trace.exists(), "不得已呼叫 cargo"
+    assert "remap" in result.stderr
+
+
 @pytest.fixture(scope="module")
 def version_probe_target(tmp_path_factory) -> Path:
     """版本探測專用的 cargo target：反覆切換 SW_BUNDLE_VERSION，不得弄髒外層共用的 target。"""

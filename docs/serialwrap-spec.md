@@ -208,6 +208,16 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 - `session.console_attach` 會再建立一個專屬 PTY
 - 所有 console 都收到同一份 RX fan-out
 
+#### device release／attach 與開著的 console（Rust 0.5.3 起，BC-39，issue 329）
+
+- **release 保留人開著的 PTY console**：`device release` 只關閉沒人開著的 console；外部程式（minicom 等）仍開著的 POSIX PTY console 保留，fd、路徑、client id、label、順序不變。只要有任一個 console 保留，internal primary console（`session list` 的 vtty）即使沒人開著也一起保留，vtty 不變：`serialwrap-minicom` 開的是自己 attach 的 console，不是 primary。都沒有人開著時全部關閉。剛 attach、仍在 2 秒 grace 內的，或持有者掃描失敗、不知道有沒有人開著的，都視為有人開著。Windows 的 TCP console 照舊關閉。UART fd 的釋放順序、期限與 `released` 的時點不因保留而改變。
+- **回應**：有保留時多一個選填欄位 `retained_consoles`（保留數），`closed_consoles` 只算真的關掉的；沒有保留時不出現該欄位，release 與 attach 的回應與修正前逐位元組相同。
+- **RELEASED 期間**：保留的 console 收到一行說明「`[serialwrap] <COM> 已由 <source> 釋出（原因：<reason>）。收回前在此輸入的內容不會送出。`」（source 與 reason 清掉控制字元、各以 64 字元為上限）；人打的字（半行、整行、連打）一律丟棄，每段記一筆 WARNING 與 `console_input_rejected` WAL META（reason=release，BC-28），收回後不補送。minicom 不會斷線，只是沒有 UART 資料。
+- **收回**：`device attach` 沿用保留的 PTY、不為它們另建 console；`session list` 的 vtty 與 release 前相同。收回時再依最新持有者用同一規則判定：關閉已沒人開著的，全部沒人開著時全部關閉並建新的 primary。release 之前 primary 已被 `console-detach` 移除時，收回另建新的 internal primary console 並由它接手 vtty。hub 先讀完收回前還留在 PTY 內的輸入（同樣丟棄並記錄）才開放輸入，console 顯示一行「`[serialwrap] <COM> 已收回，此 console 恢復輸入。`」；之後 UART 輸出照常送到原本的 minicom。release 前的 `interactive_id` 失效（DF-20 不變），收回後以新 id 把 human 的 raw 操作權交還原本的 console。attach 失敗（外部仍占用、裝置不在）期間仍是 `RELEASED`，console 照樣保留。
+- **人離開**：`RELEASED` 期間人離開 minicom，照一般回收規則處理；全部離開後再 attach，行為與今天相同（新建 primary console）。`clear`、`recover`、拔除、停止 daemon、`FLASHING` 的 console 處理不變；`RELEASED` 期間再下 `session clear`、拔插時保留的 console 照該操作原本的規則不動，停止 daemon 時隨行程關閉。
+- **daemon 重啟**：PTY 必然換號、無法保留。`serialwrap-minicom` 發現自己開的 vtty 消失時，結束自己啟動的 minicom、印出原因，session 可用時自動接上新的 vtty 並印出新路徑；`SERIALWRAP_MINICOM_RECONNECT_TIMEOUT_S`（預設 60 秒）內等不到就以非 0 結束並說明。正常退出 minicom 或 Ctrl-C 時不重接，別人的 minicom 不受影響。直接 `minicom -D <vtty>` 開的不在此列，需自行以 `serialwrap session list` 查新的 vtty。
+- Python 0.4.x 不變：release 照舊關閉所有 console，attach 建新的 primary console。
+
 #### Raw Interactive（預設行為）
 
 - **`console-attach` 在 `ATTACHED` 或 `READY` 狀態下，會自動授予第一個 human console raw interactive ownership**。minicom 連上即可使用方向鍵、Tab、ESC 序列等特殊按鍵，不需手動 `interactive-open`。
@@ -229,11 +239,12 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 - 現象：板端輸入緩衝若已有半行（例如 `echo BUSYCHK`），agent 再送出 `echo MODE_LINE`，板端實際執行的是 `echo BUSYCHKecho MODE_LINE`。
 - 成因：suspend／deferred 只延後 agent 命令執行期間才到達的 human 按鍵；命令提交之前所打的半行，在 raw 模式下已即時送到 UART。
 - Python 0.4.x：照舊會黏行，沒有閘門；命令狀態可能仍回 `done`，結果卻是黏接後那一行的輸出，不易察覺。讓 agent 送命令之前，human 先按 Enter 送出，或先用 Ctrl-U 清掉手上的半行。
-- Rust 0.5.2 起（BC-27）：由人機仲裁閘門擋下。非 passthrough 的 session 有半行在途時，視同 human 行在途：agent 命令等待、到期回 `SESSION_BUSY`、卡住回 `pending_human`，self-test、`file.push`、`file.pull`、`interactive_open` 立即回 `SESSION_BUSY`，規則全部沿用（見 `docs/command-completion.md`「human 行在途時的 agent 命令」）。半行在按 Enter、按 Ctrl-U（立即生效）、按 Ctrl-C 之後出現 prompt、遇到會把 human 行歸零的事件時結束；程式執行中按的鍵在該程式的 prompt 出現後 200 ms 判定。agent 可用 `interactive-send` 送 Ctrl-U（或 Ctrl-C 並等 prompt）清行。BC-22 對半行的完成判定不變：命令開始時若仍有半行，仍不回 `done`。
+- Rust 0.5.2 起（BC-27）：由人機仲裁閘門擋下。非 passthrough 的 session 有半行在途時，視同 human 行在途：agent 命令等待、到期回 `SESSION_BUSY`、卡住回 `pending_human`，self-test、`file.push`、`file.pull`、`interactive_open` 立即回 `SESSION_BUSY`，規則全部沿用（見 `docs/command-completion.md`「human 行在途時的 agent 命令」）。半行在按 Enter、按 Ctrl-U（立即生效）、按 Ctrl-C 之後出現 prompt、遇到會把 human 行歸零的事件時結束；程式執行中按的鍵在該程式的 prompt 出現後 200 ms 判定。Rust 0.5.3 起（issue 415）最後一條 human 行在 prompt 之後靜置 Q（或自首個候選起滿飢餓上限 C，與 BC-30 同一組）才結案，200 ms 仍從該 prompt 的發布時刻起算，開閘取兩者較晚者。agent 可用 `interactive-send` 送 Ctrl-U（或 Ctrl-C 並等 prompt）清行。BC-22 對半行的完成判定不變：命令開始時若仍有半行，仍不回 `done`。
 - Rust 0.5.2 的已知限制：
   1. 用退格把字全部刪掉、或按方向鍵叫出歷史命令後，仍算半行在途，要按 Enter 或 Ctrl-U。
   2. human 在命令執行時先打了下一行的前半，而該 shell 不會在 prompt 之後重新顯示它時，agent 命令仍可能接在後面。
   3. 終端機自動送出的回覆（例如游標位置查詢的回應）也算 human 按鍵。
+  4. Rust 0.5.3 起（issue 415）：prompt 之後 Q 之內就重新顯示先打好的內容（即使隨後擦掉），或換行後出現未完成的行時，human 行重新分類後仍在途，不走 200 ms 的判定（0.5.2 只有與 prompt 同一批發布時如此）。human 在這個 prompt 上按 Enter 時照常開新行，閘門等新命令之後的 prompt；human 以 Ctrl-U 清行、板端回顯把畫面還原成 prompt 時自回顯起靜置 Q 開閘（重新分類之後才送出、不含 Enter 的其他按鍵一律算 prompt 上的半行，例如以退格刪除或按 `q` 離開 `less`）；都沒有時等 W 到期回 `SESSION_BUSY`。這些內容與 prompt 同一批發布時，按 Enter 的回顯整行仍會被當成候選，閘門可能在新命令執行中打開（0.5.2 起即如此）。human 輸出中的 prompt 樣式行之後停頓超過 Q，或輸出連續超過 C 時，閘門仍可能提早打開（見 `docs/command-completion.md` 的已知限制）。
 
 Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifetime mirror lease，讓 self-test、human activity reprobe 暫緩與 agent interactive arbitration 看見 TCP human；EOF 僅移除該 client lifetime 的鏡像，不清除替換後 owner。鏡像只在內部 LeaseIndex 標記，不產生 `AdmissionFlag::Lease`，因此 handoff 不會只因 TCP console 持續連線而被阻擋。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease；既有 mirror 簿記由同步路徑撤除，raw ownership、admission、suspend／resume、deferred input、回放及 raw／line 輸入路由維持修前 Rust 基線。guard 開放至下一次同步之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。此鏡像不改變 agent 命令與 human 命令的來源政策：已有 human lease 時，bare `source: "human"` 的預設 line `command.submit` 在執行 gate 回 `SESSION_INTERACTIVE_BUSY` 且零 TX；`file.push`／`file.pull` 仍沿 RPC agent 路徑與既有傳輸 gate 執行。Windows 原生與 Tera Term smoke 不由此 Rust Linux 測試證明。
 
@@ -246,6 +257,7 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
 #### 其他
 
 - 若 session 僅為 `ATTACHED`，`session.console_attach` 仍可使用，且該 console 會自動拿到 raw human ownership，方便手動登入或觀察 boot/log
+- **外部持有者判斷（Rust 0.5.3 起，效率計畫 C1）**：「console 有沒有外部程式（minicom 等）開著」仍由全機 `/proc/*/fd` 掃描決定（`peer_present`、reap／prune、human 優先與 `console_count` 的判準不變），但 Linux 以 inotify 監看 daemon 自己建立的 vtty，沒有開啟／關閉事件時沿用上次掃描結果；有事件時當下掃一次，100 ms 後再掃一次才算穩定；事件不可靠（inotify 建立失敗、佇列溢位、監看被非預期移除、讀取失敗）時退回每次都掃，退回與恢復各記一行 WARNING；沒有事件時仍保底掃描：上次結果中有 daemon 監看的 vtty 有人開著時每 60 秒一次，否則每 600 秒一次（全 daemon 合計，不隨 session 數增加）；結果與事件推得的不同時記一行 WARNING，同一次差異只記一次。`session.list`、`health.status`（`daemon status`）一次請求的持有者掃描最多一次、serialwrapd 列舉最多一次，不隨 session 數增加。Windows（TCP console、com0com）不受影響。已知限制：(1) 多執行緒程式在另一條執行緒卡在 `read()` 時關閉 vtty，fd 立刻從 `/proc` 消失，但關閉事件要等那個 `read` 返回（UART 有資料進來）才送出，這段期間仍算有人開著；0.5.2 在 3 秒內就會看到已關閉，0.5.3 要等到有 RX，或最長約 60 秒的保底（再加最多一個 3 秒的 hub 週期）。minicom、picocom、screen、tio 是單執行緒，不受影響。(2) 以 SCM_RIGHTS 把 vtty 的 fd 傳給別的行程時，傳遞途中沒有行程持有、接收端取得時也沒有開啟事件；途中剛好有別的事件觸發掃描時，會記成沒有人持有，直到下一個事件或保底掃描（此時已記成沒有持有者，保底為 600 秒）。
 - `platform=passthrough` 的 session attach 後不做 prompt/login/ready 探測（即使設定 `ready_probe`，SC-35），經 explicit target／pin 選定時零 TX 停在 `ATTACHED`（動態偵測仍先送一個 `\n` 探測），供未知設備走純 bridge/passthrough 路徑；連續 30 秒無 RX 後自動升 `READY` 並可下命令
 
 ### 5.3 Command record
@@ -405,6 +417,8 @@ Agent 收到 sentinel 後應短暫 sleep 後重試，而非視為錯誤。
 
 > **#174 續補（login recovery lease）**：bootloader prompt 與 boot banner 皆未命中時，`allow_attached=True` 再檢查 RX tail 是否命中該 session 的 `login_regex` 或 `password_regex`（`login_fsm.matches_login_or_password`）——board 完全健康、只差有人打帳密，語意上比 bootloader recovery 更安全（不必整個 `device release` 出去）。命中則同樣授予 recovery lease（`recovery_mode=True`），回應標 `login_required: true`（比照 `boot_interrupt` 欄位模式，additive），供呼叫端用 `interactive-send` 打帳密把 session 救回 `READY`。三者（bootloader prompt／boot banner／login-password）皆未命中才回 `SESSION_NOT_READY` + `NOT_BOOTLOADER`。詳見 canonical 規格 [`openspec/specs/session-interactive/spec.md`](../openspec/specs/session-interactive/spec.md)。
 
+> **issue 325（BC-38，Rust 0.5.3 起）**：reboot 之後的開機週期內——`READY` 而 quiet armed、`ready_reconfirm_pending` 或非同步 reboot 的開機證據等待中，或 `RECOVERING` 而在 reboot 恢復的被動等待段（沒有 login run）——`allow_attached=True` 不看 RX 尾行直接授予救援 lease（`recovery_mode=True`、`boot_interrupt: true`，期限 clamp 到 `MAX_RECOVERY_LEASE_S`）。READY 再確認的 login run 在途回 `SESSION_INTERACTIVE_BUSY`；其他 `RECOVERING` 仍回 `SESSION_RECOVERING`；沒有開機週期狀態的 `READY` 仍為一般 lease。作用中的救援 lease（含 `ATTACHED` 開的）遇到之後的 banner、autoboot 倒數行與 bootloader 輸出不被 DF-20 撤銷，quiet arm 也不遞增 owner 世代；豁免只到開機週期結束（session 已確認 `READY` 之後的 banner 照 DF-20 使它失效）；開機前就開著的一般 lease 照 DF-20 失效。開機週期內開的 lease 期間 READY 再確認、自動重探與 reboot 恢復都不送 TX、不判逾時（READY 再確認的期限也暫停）；lease 結束的同一個事件內（結束時 op 仍在途則等它結束）評估：板子仍停在 bootloader 尾行即依 BC-37 零 TX 收斂為 `ATTACHED`＋`BOOTLOADER_STUCK` 並鎖定，否則恢復確認（READY 再確認期限延到 quiet 結束後 120 秒、reboot 恢復期限自此重新起算）。READY 的 `recover` 使 lease 失效後先做同一個評估，停在 bootloader 時照 `ATTACHED` 分支處理（不帶 `force` 零 TX 回 `BOOTLOADER_STUCK`）。reboot 恢復每次起登入之前也先看尾行，已是 bootloader 尾行就不送空 Enter、直接收斂（不論有沒有開過 lease）。human console 正在使用時 human 優先（`SESSION_INTERACTIVE_BUSY`；reboot 恢復期間 TCP console 的鏡像也保留），閒置時 stash human lease 並回 `soft_preempted: true`。
+
 ### 6.4 recover
 
 適用：
@@ -446,6 +460,8 @@ session 因 recovery/re-attach 離開 `READY`（`_on_detached` → `arbiter.unre
 語意：該命令**未被執行**（從未送進 UART），client 對這些 `cmd_id` 的 `command.get` 收到此終端態即應於 session 回 `READY` 後重送。in-flight（`running`/`interactive`）命令不重複標記，由 worker 以真實結果終結。flush 使記錄轉為可淘汰並即刻釋放 `CMD_PENDING_MAX` pending 額度——修掉 stale accepted 記錄永久佔額度、導致該 session 直到 daemon 重啟前一律 `SESSION_QUEUE_FULL` 的洩漏。
 
 所有 detach 類路徑（含 recovery、`session clear`、device release、rebind、熱拔、re-attach 等 `_on_detached` 上游）皆以 `FLUSHED_BY_RECOVERY` 終結未啟動命令；daemon shutdown（`service.stop()`）則用 `FLUSHED_BY_SHUTDOWN`。Rust 0.5.1 起，排隊中、未送出的命令可在 `READY` 後重送；停機時在途的 `self_test`、`recover`、`interactive open`／`send` 也可能回此碼，bytes 可能已送出，須先確認副作用，不得只憑此碼自動重送（BC-06）。
+
+**BC-47（Rust 0.5.3 起）佇列只在 `READY` 註冊**：session 不論因何離開 `READY`，尚未啟動的命令都在離開當下結束並釋放 `pending` 額度，回到 `READY` 後不會補送。除上列路徑外，READY 再確認失敗、bind 的 attach 作業逾時與 bind stall 也以 `FLUSHED_BY_RECOVERY` 終結；轉 `FLASHING` 時以 `FLASHING_BUSY` 終結。非 `READY` 時 console 打的整行立即以 `SESSION_NOT_READY` 拒絕並記 WARNING，不再收下後延後送出。`session recover`／`session attach` 併入進行中的自動重探時，一定會收到恰好一次回覆。
 
 ### 6.5 長命令 keepalive hint
 
@@ -683,7 +699,9 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 
 **#162 bootloader 卡死的可診斷終態**：readiness probe 失敗且 RX tail 尾行命中 bootloader prompt 時，`_finish_probe_reprobe` 落`last_error=BOOTLOADER_STUCK`（附 `last_error_detail=matched_prompt=<pattern>`）＋`reprobe_exhausted=True`＋`expire_ready_reconfirm(force=True)`，取代舊版「第 10 次靜默 exhausted、state/last_error 不變、不發事件」；`self_test`／`recover_session` 據此回 `classification="BOOTLOADER"` ＋ `recommended_action="recover_interactive"`。比對樣式優先 `profile.bootloader_prompts`，缺配置時退回 `UBOOT_FALLBACK_PROMPTS`（`^=> $`／`^U-Boot> $`／`^CFE> $`），使線上 profile 漂移下偵測仍成立；漂移由 `serialwrap doctor` 的 advisory 檢查 `profile_bootloader_prompts` 指出。READY 再確認 probe 於寫 bytes 前亦先驗 bootloader 證據，命中即不送、直接落終態。
 
-另 `prpl-template` 資產已定義 `bootloader_prompts`（`^=> $`、`^U-Boot> $`），卡 bootloader 時 `interactive-open --allow-attached` 的 recovery lease 可匹配進入。#114 進一步讓同一 lease 可在 **autoboot 倒數當下**開啟（RX tail 命中 boot banner 而尚未停在 `bootloader_prompts` 時，`interactive-open --allow-attached` 授予 lease 並回 `boot_interrupt: true`）：lease TX 不受本節 quiet window gate（human/lease 送鍵永不 gate），agent 可於倒數窗連打按鍵刻意中斷 autoboot 停在 `=>`。見 §6.3 與 [`openspec/specs/session-interactive/spec.md`](../openspec/specs/session-interactive/spec.md)。
+**BC-37（issue 326，Rust 0.5.3 起）bootloader 尾行不確認 READY**：「bootloader 尾行」＝目前 RX 視窗（尾段 512 字元，經 `clean_text`）最後一個非空行符合該 profile 的 `bootloader_prompts`，未設定時用 `UBOOT_FALLBACK_PROMPTS`；視窗以還沒換行、沒有結尾空白的半行結尾時（`=>` 已到、空白還沒到），另以補上一個空白的行比對。判斷只有一個函式（`quiet_gate::bootloader_tail`），登入狀態機各步、動態偵測、自動重探、READY 再確認、recover 與 self-test 的分類共用。U1：probe、login／password 等待、密碼後與無密碼時的 prompt、post_login_cmd 後的 prompt、READY 的 nonce 與 prompt 各步命中時，尾行是 bootloader 尾行就不採用，立即收斂為 `ATTACHED`、`last_error=BOOTLOADER_STUCK`、`last_error_detail=matched_prompt=<pattern>`，不等滿逾時；prompt／登入類逾時與 `LOGIN_REQUIRED` 結束時尾行是 bootloader 尾行也改為 `BOOTLOADER_STUCK`。U2：第一個 probe 不論是否命中，尾行是 bootloader 尾行就不再送帳號、`post_login_cmd` 與 ready probe；每個登入步驟（含密碼）送出前也再看一次尾行。U3：bootloader 自己的 `echo` 印出 nonce 完整行仍依 U1。U4：`detect_template` 時尾行是任一候選 template 的 bootloader 尾行，不選 template、不寫 sticky，fallback 的 passthrough session 記 `last_error=BOOTLOADER_STUCK`（之後照 passthrough 原規則 30 秒無 RX 升 READY 並清除）。U5：首次 attach、`session recover`、自動重探、READY 再確認（quiet 期滿後的確認點，以及以期限或次數結束時；後者在每個 tick 依狀態判斷，期限先由 submit 的 gate 判定也一樣，零 TX）與 reboot 恢復都走同一出口：`ATTACHED`、`BOOTLOADER_STUCK`、`reprobe_exhausted=true`、不排下一次重探、READY 再確認以失敗結束；probe 被 quiet 撤銷（SC-30；例如 `U-Boot> ` 的回應本身含開機 banner 字樣 `U-Boot`）而尾行是 bootloader 尾行時，首次 attach、`session recover` 與 reboot 恢復同樣走這個出口，不記 `PROMPT_UNAVAILABLE`。U6：shell 輸出中間出現 `=> `、尾行是正常 prompt，照舊 READY。U7（改版 L1～L10，取代第一版「收到開機 banner 或像 prompt 的尾行即重新開始確認」）：L1 任何入口收斂為 `BOOTLOADER_STUCK` 時鎖定本連線（bridge epoch，`SessionCore` 的 `BootloaderLock`，由 `converge_bootloader_stuck` 建立）。L2 鎖定期間 daemon 不主動送出任何位元組——自動重探（含 log 不停時的重探路徑）、READY 再確認、quiet 期滿後的動作、post_login 與 ready probe 都不送——`last_error` 一直是 `BOOTLOADER_STUCK`。L3 只有「已離開 bootloader」的正面證據解除鎖定（判斷集中在純函式 `quiet_gate::bootloader_exit_evidence`）：(a) 行首（可先有 kernel 時間戳）的 `Starting kernel`、`Linux version` 接數字、`Booting Linux on`，或整行以 kernel 時間戳 `[ 秒.六位小數]` 開頭；(b) 尾行符合 `login_regex` 或 `boot_done_regex`；(c) 尾行符合 `prompt_regex` 且含 `名稱@名稱`；(a)(b)(c) 都要求尾行不是 bootloader 尾行，也不是 bootloader prompt 之後的命令回顯（行首到某個空白為止的前綴符合 `bootloader_prompts`）——尾行如此表示板子此刻仍在 bootloader，同一段文字裡較早的 kernel 訊息（U-Boot 的 `echo` 印出的、開到一半又重開機的）不採用，等同解除後在同一塊 RX 內立即再鎖定，但 `last_error` 不在兩個值之間來回。U-Boot／CFE 的 banner、autoboot 倒數、prompt 重畫、bootloader 命令的回顯、輸出與進度（如 tftp 的 `Loading: ###`、`printenv` 中的 `bootcmd=…; echo Starting kernel`），以及只以 `#`、`$`、`>` 結尾而沒有 `名稱@名稱` 的尾行都不是證據。解除後改為 `PROMPT_UNAVAILABLE`、重置重探次數並重新開始確認，板子已在 shell 時自動回到 READY。解除判斷只在鎖定期間、`ATTACHED` 時計算：自鎖定當下的最後一行起，之後每塊 RX 從上一塊處理完時的最後一行開頭重新判斷（`RxShared::text_since_last_line`），一行被切成多塊 RX 時以累積的文字判斷，鎖定之前的歷史行不參與。L4 `ATTACHED`、`last_error` 可自動重探（含剛解除者、也含從未鎖定者）、沒有登入在途、沒有停止待決時，任何一塊 RX（含單獨清理後為空的一塊，例如 U-Boot 的退格回顯 `\x08 \x08`）處理完尾行是 bootloader 尾行即收斂並鎖定，不先送空行；自動重探送出第一個 TX 之前以同一個 `bootloader_tail` 再看一次。L5 鎖定中的 `session recover`（不帶 `--force`）與 `session attach`：尾行不像 prompt（`quiet_gate::prompt_like_tail` 為假：不符 `prompt_regex`／`login_regex`／`boot_done_regex`，或是 bootloader 尾行、命令回顯）→ 回 `BOOTLOADER_STUCK`、零 TX；尾行像 prompt → 照常確認，沒有到 READY 時維持 `BOOTLOADER_STUCK` 與鎖定；`self-test` 在 `ATTACHED` 只分類、不送出；`recover --force` 不變。L6 human 與 agent lease 的輸入照常送出，不解除鎖定。L7 鎖定不跨連線：重新開埠後的第一個 probe 仍送一個空行（已知限制）；沒有 kernel 訊息、沒有登入提示、prompt 只有 `# ` 的板子開機後停在 `BOOTLOADER_STUCK`，由 L5 手動確認。L8 shutdown 或有停止待決時不把撤銷的結果改判為 `BOOTLOADER_STUCK`，也不再鎖定。L9 出貨的可執行命令 profile 的 `bootloader_prompts` 至少含內建三式加各自原有的（`prpl-template` 補 `^CFE> $`、`brcm-template` 補 `^U-Boot> $`、`smart4R-profile` 補三式；`op3-template` 未設、用內建三式）；自訂 profile 照使用者寫的，不強制補。L10 SC-30 的例外見 `contracts/behavior_changes.yaml`。效能：未鎖定且 `READY`（或其他非 `ATTACHED` 狀態）時每塊 RX 不多做任何正規化或比對；鎖定中每塊 RX 多一次自上一行開頭起的清理與比對；`ATTACHED` 未鎖定而 `last_error` 可自動重探時每塊 RX 多一次 512 字元的尾行比對。U8：passthrough 不變；console unlock profile 另有 `CONSOLE_UNLOCK_BOOTLOADER`，不套用。因為 U7 改版的正面證據會解除鎖定，`BOOTLOADER_STUCK` 在契約中不再是終局錯誤（此值只出現在 `ATTACHED`，BC-45 O4 的 `DETACHED` 拔除規則看不到它，結果不變）。已知限制：清單由 profile 決定（自訂 profile 照使用者寫的，不自動補內建三式）；鎖定判斷讀的是處理該塊 RX 當下的視窗，負載高時 prompt 與第一個按鍵若都已進視窗（尾行已是 `=> n`），這一行不算 bootloader 尾行，未鎖定的 session 不會因此再鎖定，送出前的檢查也看不到（鎖定中的 session 不受影響）；自訂清單涵蓋 shell prompt 時正常 shell 也會判為 bootloader；非 passthrough 的 profile 若以 `=> `、`U-Boot> `、`CFE> ` 當命令 prompt 且未設 `bootloader_prompts`，內建清單會把它判為 bootloader 尾行，session 永遠停在 `ATTACHED`＋`BOOTLOADER_STUCK`；要操作 bootloader 請用 passthrough 的 `uboot-template`，或明確設定不含該 prompt 的 `bootloader_prompts`；fallback 再偵測（既有 session 重新 attach 前的再解析）看到 bootloader 尾行時同樣不選 template，但不改 `last_error`。沒有 bootloader 輸出時結果不變。
+
+另 `prpl-template` 資產已定義 `bootloader_prompts`（`^=> $`、`^U-Boot> $`、`^CFE> $`），卡 bootloader 時 `interactive-open --allow-attached` 的 recovery lease 可匹配進入。#114 進一步讓同一 lease 可在 **autoboot 倒數當下**開啟（RX tail 命中 boot banner 而尚未停在 `bootloader_prompts` 時，`interactive-open --allow-attached` 授予 lease 並回 `boot_interrupt: true`）：lease TX 不受本節 quiet window gate（human/lease 送鍵永不 gate），agent 可於倒數窗連打按鍵刻意中斷 autoboot 停在 `=>`。見 §6.3 與 [`openspec/specs/session-interactive/spec.md`](../openspec/specs/session-interactive/spec.md)。
 
 ## 10. Logging 與輸出層
 
@@ -715,6 +733,14 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 - **讀法（Rust 0.5.3 起，issue 272）**：latest 模式由檔尾往前分塊讀，湊滿 N 筆即停；範圍模式由寫入端維護的稀疏位移索引（上限 64 KiB）定位後循序讀；`available_from_seq` 只讀現行檔第一列驗證；daemon 啟動以固定緩衝串流掃描取 seq 範圍。查詢開始時取得一次檔案長度，之後（含退回整檔掃描）都以它為界，看不到開始之後追加的記錄；讀檔期間不持有 WAL 寫入鎖。對外結果與 0.5.2 相同（上述 BC-36 兩欄除外）。
 - **外部改動（issue 272）**：WAL 是 daemon 專有、只往後加的檔案。範圍查詢採用索引時，由讀取端驗證檔案身分、長度、第一列、索引指到的那一列（列首、能解析、seq 相同）與記錄長度之前 64 bytes 的尾端；任何一項不符就放棄索引、從檔頭掃描，直到下一個新檔。寫入端另以每次寫入前既有的路徑 `stat` 比對長度，不符即放棄索引。因此外部刪除、改名、整檔替換、截斷，以及截斷後又長回（下列限制的情形除外），結果都與 0.5.2 相同。
   - **限制**：外部以同一個 inode 原地改寫中間的列，而長度、第一列、索引指到的列與尾端都不變時，不保證察覺，範圍查詢可能漏掉被改寫的列。外部截斷後長回到**恰好原長度**、第一列與索引指到的列也相同，且寫入端在下一次採用索引的範圍查詢之前又追加了記錄，同樣不保證察覺：記住的尾端已換成新追加的內容。寫入路徑不為此增加任何系統呼叫；需要確認時，直接讀 WAL 檔或重啟 daemon（啟動會重新掃描整檔）。
+
+- **檔案權限（Rust 0.5.3 起，BC-49，issue 444）**：WAL 會記錄 console 上送出的所有位元組（含人在登入提示輸入的密碼），所以 `raw.wal.ndjson`、`raw.mirror.log` 與輪替後的新檔只有擁有者可讀寫：POSIX 為 `0600`（建檔時直接以 `0600` 建立，不受 umask 與目錄預設 ACL 影響，建檔與收緊之間沒有空窗）；Windows 為受保護的 DACL（建檔當下套用），只含目前使用者、`SYSTEM`、`Administrators`。**其他帳號不能再直接讀 WAL**，需要時請用 `serialwrap wal export`（由 daemon 代為讀取）。
+  - **既有檔案**：daemon 開檔時就地收緊（同一個 fd／handle，內容與 inode 不變）；此前輪替出去的歸檔檔不會被追溯修改。
+  - **收緊失敗**（例如檔案擁有者不是目前使用者、檔案系統不支援）：照常寫入，整個 daemon 生命週期只記一筆 WARNING，WAL 不因此停止記錄。
+  - **非一般檔案（POSIX）**：路徑本身是符號連結、FIFO、目錄時拒絕，走既有的 WAL 開檔失敗處理；WAL 目錄本身是符號連結則照常可用。
+  - **Windows 只有兩級**：先以能收緊權限的存取權開檔；被拒絕時改用 0.5.2 原本的開檔參數照常寫入，並記為收緊失敗。
+  - **已知限制**：升級後尚未追加就執行 `wal reset`，尚未開過寫入 handle 的非空現行檔以原權限歸檔（`wal reset` 與讀取端行為不變）。
+  - **不變**：WAL 格式、輪替、外部刪檔後重建、讀取與 `wal export`、`wal reset` 的行為與錯誤類別不變；收緊只在開檔時做一次，寫入熱路徑不增加系統呼叫。Python 0.4.x 不改（維持 `0666` 扣 umask）。
 
 ### 10.2 Mirror
 
@@ -751,6 +777,20 @@ Agent 可透過 `session.log_start` / `session.log_stop` 對特定 session 啟�
 line mode 的 `stdout` 會剝掉命令本身的回顯。回顯打到終端寬度（serial console 常見 80 欄）時 shell 會把它折成多行（BusyBox ash 插入 `\r\r\n`、bash readline 補 `" \r"`），此時把開頭幾行接回，只接受「命令原文加上折行插入的字元」：命令本身的每個字元（含空白）都必須依序出現，只有換行或多出的一個空白可以跳過，插入點彼此至少相隔 20 個字元，回顯須從第一行開始（容許前面殘留 prompt）並結束在行尾；單行回顯已剝掉時不再重複比對。因此 echo 關閉時，輸出剛好等於命令去掉空白（例如 `cat file` 印出 `catfile`）不會被誤當回顯。
 
 background mode 的 `command.result_tail` 在 capture 尚未建立時，會回傳 `from_seq=0, last_seq=0` sentinel（詳見 6.2 fallback 說明）。
+
+#### 10.3.1 background capture 與大輸出的落地檔（Rust 0.5.3 起）
+
+background capture 的每段 RX，以及完成命令超過門檻的 `stdout`，改放 daemon 自己的落地檔；記憶體只留索引（每段的檔案、位置、bytes 與字元數）、計數與尚未寫出的段。讀取端（`command.result_tail`、`command.get`、`result.tail`）的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行完全照舊，只換存放位置。Python 0.4.x 不變（全放記憶體）。
+
+- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。WAL 目錄改放別處時（`SERIALWRAP_WAL_DIR` 或 `wal_dir`）改為 `<wal_dir>/spool/`：落地內容和 WAL 同源，不會多寫到 WAL 所在以外的磁碟。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
+- **檔名**：`swsp-<實例 hex>-<c|o><序號 hex>.spool`（`c`＝capture 的段，約 1 MiB 換一個檔；`o`＝一筆命令輸出）。同一實例的序號只增不減，前後實例的實例標記不同，檔名不重用。
+- **門檻**：`stdout` 為字串且 UTF-8 超過 1024 bytes 才落地；等於或小於者、非字串者照舊放記憶體。
+- **目錄鎖**：目錄內 `lock` 檔的非阻塞獨占鎖（POSIX `flock`、Windows `LockFileEx`）。拿不到鎖（另一個 daemon 共用同一個 state 目錄）就不寫、不清、不刪，本 daemon 的內容全部留記憶體，並記一次 WARNING。daemon 停止時清完落地檔即交出目錄鎖（不等行程結束），交出後不再建立、刪除或列出目錄內的檔案。
+- **寫入**：只在一條寫入執行緒上做（建檔、寫入、刪檔），有工作才建立、閒置 10 秒收回並關閉所有 handle。RX reader 與 session actor 只把內容放進記憶體並排工作，不碰檔案；慢磁碟時來不及寫的內容留在記憶體，仍受 capture 原本的環形上限約束（被丟掉的段不再寫出），寫入執行緒一次只多留住一段正在寫的內容。不做 fsync（daemon 停止即刪除，不需跨重啟保存）。內容搬到檔案後釋放的記憶體，glibc 通常留在 arena 內：寫入執行緒在佇列清空、且上次整理後搬出至少 1 MiB 時（兩次至少隔 1 秒），以及閒置收回前（有搬出內容時），以 `malloc_trim(0)` 把空頁還給系統（其他平台不做事）。
+- **寫入失敗**：磁碟滿、目錄不可寫、寫到一半失敗時，該份 capture 之後全留記憶體（上限不變），已寫出的段照舊從檔案讀；每份 capture 只記一次 WARNING，命令輸出連續失敗只記一次（成功一次後重新計）。
+- **讀取失敗**：`command.result_tail` 與 `command.get` 回 RPC 例外（framing 的 `EXCEPTION`，訊息含 OS 錯誤），不回 `ok:true` 加空內容。
+- **刪除（保留方式）**：落地檔的最後一個參考消失時刪除——capture 的環形上限丟掉整個檔的段、capture 被全域上限（64 份）淘汰或 session 結束、命令紀錄被 512 筆上限淘汰；daemon 停止時（WAL 收尾之後、釋放實例鎖之前）刪除目錄內全部落地檔；被強制終止留下的檔由下一次啟動（取得目錄鎖之後、任何 attach 之前）清掉；下一次啟動的是不含落地檔的舊版（0.5.2 以前或 Python）或改用別的 state 目錄時，殘留檔不會自動清掉。`wal reset` 與 `session clear` 不刪：修正前這兩個時點也不清 capture，`command.result_tail` 照舊讀得到。清理只刪目錄內**名稱完全符合上述規則、屬於本人的一般檔案**；其他名稱、目錄、符號連結與別人的檔案一律不動。Windows 上刪檔前一律先關閉寫入 handle；刪不掉（例如被其他程式開著）時於寫入執行緒閒置時重試一次，仍失敗者記 WARNING，留待停止或下次啟動再清。
+- **敏感內容**：落地檔只含 capture 的段與 `stdout` 本身——兩者都來自已遮蔽的 RX（與 WAL 相同的密碼回顯遮蔽），沒有中繼資料或其他來源，不會出現 WAL 以外的內容。
 
 ### 10.6 daemon 控制平面記錄（issue 171）
 

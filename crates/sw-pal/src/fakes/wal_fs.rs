@@ -7,7 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::traits::{
-    FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalReadFile, WalWriteError,
+    FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalOpened, WalReadFile,
+    WalWriteError,
 };
 
 #[derive(Clone)]
@@ -35,6 +36,8 @@ struct FsInner {
     open_attempts: HashMap<PathBuf, usize>,
     sync_calls: HashMap<PathBuf, usize>,
     fail_opens: HashMap<PathBuf, VecDeque<PalError>>,
+    /// 下 N 次 `open_append_private` 回報「收緊權限失敗」（仍回傳可寫 handle）。
+    fail_tightens: VecDeque<PalError>,
     fail_renames: VecDeque<PalError>,
     fail_sync_dirs: VecDeque<PalError>,
     fail_handle_syncs: HashMap<PathBuf, VecDeque<PalError>>,
@@ -49,6 +52,8 @@ struct FsInner {
     read_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
     /// 唯讀 handle 取得檔案長度之後的暫停閘門。
     len_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
+    /// `read_at` 的故障注入佇列：`None` 放行一次，`Some(err)` 該次失敗並回傳 `err`。
+    fail_read_ats: HashMap<PathBuf, VecDeque<Option<PalError>>>,
 }
 
 /// `FakeWalFs` 對單一路徑的讀取統計（issue 272）。
@@ -433,11 +438,30 @@ impl FakeWalFs {
         }
     }
 
+    /// 測試用：設定 `read_at` 失敗排程（覆蓋前次殘留）——先放行 `ok_calls` 次 `read_at`，下一次回傳 `err`。
+    pub fn fail_read_at_after(&self, path: &Path, ok_calls: usize, err: PalError) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let q = inner.fail_read_ats.entry(path.to_path_buf()).or_default();
+        q.clear();
+        for _ in 0..ok_calls {
+            q.push_back(None);
+        }
+        q.push_back(Some(err));
+    }
+
     pub fn fail_next_opens(&self, path: &Path, n: usize, err: PalError) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let q = inner.fail_opens.entry(path.to_path_buf()).or_default();
         for _ in 0..n {
             q.push_back(err.clone());
+        }
+    }
+
+    /// issue 444 V2：接下來 `n` 次 `open_append_private` 以 `err` 回報收緊權限失敗（handle 仍可寫入）。
+    pub fn fail_next_tightens(&self, n: usize, err: PalError) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..n {
+            inner.fail_tightens.push_back(err.clone());
         }
     }
 
@@ -611,6 +635,15 @@ impl WalReadFile for FakeWalReadFile {
         if let Some(pause) = begin_read(&self.fs, &self.path, false) {
             pause.notify_paused_and_wait_release();
         }
+        if let Some(Some(err)) = {
+            let mut inner = self.fs.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .fail_read_ats
+                .get_mut(&self.path)
+                .and_then(VecDeque::pop_front)
+        } {
+            return Err(err);
+        }
         let delivered = {
             let data = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner());
             let start = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
@@ -693,6 +726,20 @@ impl WalFs for FakeWalFs {
             node,
             fs: Arc::clone(&self.inner),
         }))
+    }
+
+    fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
+        let file = self.open_append(path)?;
+        let tighten_error = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_tightens
+            .pop_front();
+        Ok(WalOpened {
+            file,
+            tighten_error,
+        })
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {

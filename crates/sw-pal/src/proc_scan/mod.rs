@@ -497,6 +497,12 @@ pub trait ProcScan: Send + Sync {
     fn multi_open_tty_holders(&self, paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
         self.serialwrapd_tty_holders(paths)
     }
+    /// 計畫 C1（Q6）：[`Self::multi_open_tty_holders`] 的「serialwrapd 已列舉」版。`daemon_pids` 由呼叫端以同一個請求內
+    /// 唯一一次 [`Self::serialwrapd_instances`] 取得，逐 tty 查詢時不再各自重新列舉 `/proc`；判準與狀態規則不變。
+    /// 預設沿用 [`Self::multi_open_tty_holders`]（替身與 Windows 不受影響）。
+    fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        self.multi_open_tty_holders(paths)
+    }
     fn pid_alive(&self, pid: u32) -> bool;
     fn identity_alive(&self, id: &ProcIdentity) -> bool;
     /// OD-48 D1／D3：指定 pid 的辨識資訊；行程不存在或平台不支援 → `None`。

@@ -39,24 +39,24 @@ def _symbols_dir(bundle: Path) -> Path:
     return bundle.with_name(bundle.name + "-debug")
 
 
-def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str = COMMIT) -> Path:
-    name = f"serialwrap-{VERSION}-{platform}-x86_64"
-    version_root = root / name / "versions" / VERSION
+def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str = COMMIT, version: str = VERSION) -> Path:
+    name = f"serialwrap-{version}-{platform}-x86_64"
+    version_root = root / name / "versions" / version
     (version_root / "bin").mkdir(parents=True)
     # v053 S3：版本根的執行檔是剝除後的假 ELF／PE，符號檔與 SYMBOLS.json 另放在 bundle 旁。
     if platform == "linux":
-        write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd"), VERSION)
+        write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd"), version)
     else:
         write_windows_pair(
-            version_root, root / f"{name}-debug", ("serialwrap.exe", "serialwrapd.exe", "sw-com0com-helper.exe"), VERSION
+            version_root, root / f"{name}-debug", ("serialwrap.exe", "serialwrapd.exe", "sw-com0com-helper.exe"), version
         )
     manifest = {
-        "bundle_version": VERSION,
+        "bundle_version": version,
         "stage": stage,
         "git_revision": revision,
         "components": {
-            "cli": {"implementation": "rust", "version": VERSION},
-            "daemon": {"implementation": "rust", "version": VERSION},
+            "cli": {"implementation": "rust", "version": version},
+            "daemon": {"implementation": "rust", "version": version},
         },
     }
     if platform == "windows":
@@ -84,27 +84,34 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
     root_bin = root / name / "bin"
     root_bin.mkdir()
     if platform == "linux":
-        (root_bin / "serialwrap").symlink_to(f"../versions/{VERSION}/bin/serialwrap")
-        (root_bin / "serialwrapd").symlink_to(f"../versions/{VERSION}/bin/serialwrapd")
+        (root_bin / "serialwrap").symlink_to(f"../versions/{version}/bin/serialwrap")
+        (root_bin / "serialwrapd").symlink_to(f"../versions/{version}/bin/serialwrapd")
     else:
         shutil.copyfile(version_root / "bin" / "serialwrap.exe", root_bin / "serialwrap.exe")
         shutil.copyfile(version_root / "bin" / "serialwrapd.exe", root_bin / "serialwrapd.exe")
         (root_bin / "current-release.json").write_text(
-            json.dumps({"bundle_version": VERSION, "dir": f"versions/{VERSION}"}), encoding="utf-8"
+            json.dumps({"bundle_version": version, "dir": f"versions/{version}"}), encoding="utf-8"
         )
     return root / name
 
 
-def _assets(tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT) -> Path:
-    linux = _bundle(tmp_path / "input", "linux", stage=stage, revision=revision)
-    windows = _bundle(tmp_path / "input", "windows", stage=stage, revision=revision)
+def _assets(
+    tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT, version: str = VERSION, tag_commit: str | None = None
+) -> Path:
+    effective_commit = COMMIT if tag_commit is None else tag_commit
+    linux = _bundle(tmp_path / "input", "linux", stage=stage, revision=revision, version=version)
+    windows = _bundle(tmp_path / "input", "windows", stage=stage, revision=revision, version=version)
     guide = tmp_path / "guide.md"
     guide.write_text("試裝說明\n", encoding="utf-8")
+    version_file = ROOT / "VERSION"
+    if version != VERSION:
+        version_file = tmp_path / "VERSION"
+        version_file.write_text(f"{version}\n", encoding="utf-8")
     out = tmp_path / "assets"
     release_assets.prepare_rc_assets(
-        tag=f"v{VERSION}-rc.1",
-        version_file=ROOT / "VERSION",
-        tag_commit=COMMIT,
+        tag=f"v{version}-rc.1",
+        version_file=version_file,
+        tag_commit=effective_commit,
         linux_bundle=linux,
         windows_bundle=windows,
         linux_symbols=_symbols_dir(linux),
@@ -468,7 +475,8 @@ def test_every_release_bundle_build_explicitly_selects_stage2() -> None:
     linux = "\n".join(step.get("run", "") for step in jobs["publish-linux-bundle"]["steps"])
     windows = "\n".join(step.get("run", "") for step in jobs["publish-windows-bundle"]["steps"])
     assert "mkbundle.sh --release-bundle --stage 2" in linux
-    assert "-Stage 2" in windows
+    # Windows 建包命令由 backfill-run 選出並執行（含 -Stage 2，見 test_g5_backfill_argv_*）；workflow 必須實際呼叫它。
+    assert "backfill-run --kind build" in windows
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -815,3 +823,649 @@ def test_v053_rc_publish_and_promotion_upload_linux_xz() -> None:
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
     promote = "\n".join(step.get("run", "") for step in workflow["jobs"]["promote-rc-assets"]["steps"])
     assert '"$formal_assets/serialwrap-${VERSION}-linux-x86_64.tar.xz"' in promote
+
+
+# ---------------------------------------------------------------- G3：0.5.3 起無可驗證 RC 時不得走舊流程
+
+
+def _parse_github_output(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            out[key] = value
+    return out
+
+
+def _eval_gha_if(expr: str | None, *, event_name: str, direct_needs: list[str], state: dict[str, dict]) -> bool:
+    """求值 release.yml 的 job 層 if 條件（含 GitHub Actions 隱含 success() 規則）。"""
+    import re as _re
+
+    raw = (expr or "").strip()
+    if raw.startswith("${{") and raw.endswith("}}"):
+        raw = raw[3:-2].strip()
+    status_fn = _re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", _re.IGNORECASE)
+    if not raw:
+        return all(state[dep]["result"] == "success" for dep in direct_needs)
+    if not status_fn.search(raw):
+        if not all(state[dep]["result"] == "success" for dep in direct_needs):
+            return False
+
+    tokens = _re.findall(r"&&|\|\||==|!=|[()!]|'[^']*'|[A-Za-z0-9_.-]+", raw)
+    pos = 0
+
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def consume(expected: str | None = None) -> str:
+        nonlocal pos
+        tok = tokens[pos]
+        if expected is not None and tok != expected:
+            raise AssertionError(f"預期 {expected!r}，得到 {tok!r}（{raw!r}）")
+        pos += 1
+        return tok
+
+    def parse_or():
+        left = parse_and()
+        while peek() == "||":
+            consume("||")
+            right = parse_and()
+            left = bool(left) or bool(right)
+        return left
+
+    def parse_and():
+        left = parse_not()
+        while peek() == "&&":
+            consume("&&")
+            right = parse_not()
+            left = bool(left) and bool(right)
+        return left
+
+    def parse_not():
+        if peek() == "!":
+            consume("!")
+            return not bool(parse_not())
+        return parse_cmp()
+
+    def parse_cmp():
+        left = parse_atom()
+        if peek() in {"==", "!="}:
+            op = consume()
+            right = parse_atom()
+            return (left == right) if op == "==" else (left != right)
+        return left
+
+    def parse_atom():
+        tok = peek()
+        if tok == "(":
+            consume("(")
+            val = parse_or()
+            consume(")")
+            return val
+        tok = consume()
+        if tok.startswith("'") and tok.endswith("'"):
+            return tok[1:-1]
+        if peek() == "(":
+            consume("(")
+            consume(")")
+            fn = tok.lower()
+            if fn == "cancelled":
+                return False
+            if fn == "always":
+                return True
+            if fn == "success":
+                return all(state[dep]["result"] == "success" for dep in direct_needs)
+            if fn == "failure":
+                return any(state[dep]["result"] == "failure" for dep in direct_needs)
+            raise AssertionError(f"未支援函式：{tok}()")
+        if tok == "github.event_name":
+            return event_name
+        if tok.startswith("needs."):
+            parts = tok.split(".")
+            dep = parts[1]
+            if parts[2] == "result":
+                return state[dep]["result"]
+            if parts[2] == "outputs" and len(parts) == 4:
+                return state[dep]["outputs"].get(parts[3], "")
+        raise AssertionError(f"未支援識別字：{tok!r}（{raw!r}）")
+
+    value = bool(parse_or())
+    assert pos == len(tokens), f"殘留未解析符號：{tokens[pos:]}"
+    return value
+
+
+def _simulate_release_workflow(
+    *,
+    event_name: str,
+    classify_outputs: dict[str, str],
+    find_rc_result: str,
+    find_rc_outputs: dict[str, str],
+) -> dict[str, dict]:
+    """展開 release.yml 全部 job 的 needs 與 if，回傳各 job 的 result 與 outputs。"""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+    state: dict[str, dict] = {}
+    pending = dict(jobs)
+    while pending:
+        progressed = False
+        for name, job in list(pending.items()):
+            raw_needs = job.get("needs", [])
+            direct = [raw_needs] if isinstance(raw_needs, str) else list(raw_needs)
+            if any(dep not in state for dep in direct):
+                continue
+            runs = _eval_gha_if(job.get("if"), event_name=event_name, direct_needs=direct, state=state)
+            if not runs:
+                state[name] = {"result": "skipped", "outputs": {}}
+            elif name == "classify-tag":
+                state[name] = {"result": "success", "outputs": dict(classify_outputs)}
+            elif name == "find-rc-assets":
+                state[name] = {"result": find_rc_result, "outputs": dict(find_rc_outputs)}
+            else:
+                state[name] = {"result": "success", "outputs": {}}
+            del pending[name]
+            progressed = True
+        assert progressed, f"release.yml job 依賴循環：{sorted(pending)}"
+    return state
+
+
+def _release_mutating_jobs() -> set[str]:
+    """列出 release.yml 中任何會建立、編輯或上傳 GitHub Release 的 job。"""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+    mutating: set[str] = set()
+    for name, job in jobs.items():
+        text = "\n".join(str(step.get("run", "")) for step in job.get("steps", []))
+        if any(cmd in text for cmd in ("gh release create", "gh release edit", "gh release upload")):
+            mutating.add(name)
+    return mutating
+
+
+def _stage_repo_for_find_rc(tmp_path: Path, *, version: str) -> Path:
+    """建立含 VERSION、scripts/rust 腳本與 Git 歷史的隔離 repo，供實跑 find-rc-assets 步驟。"""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "rust").mkdir(parents=True)
+    for name in (
+        "release_assets.py", "release_symbols.py", "release_promote_guard.py",
+        "com0com_digest.py", "extract_com0com.py",
+    ):
+        shutil.copyfile(ROOT / "scripts" / "rust" / name, repo / "scripts" / "rust" / name)
+    (repo / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+    (repo / "crates" / "sw-core").mkdir(parents=True)
+    (repo / "crates" / "sw-core" / "runtime.rs").write_text("// initial\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "note.md").write_text("initial\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    _commit(repo, "初始提交")
+    return repo
+
+
+def _run_find_rc_in_repo(
+    tmp_path: Path,
+    *,
+    repo: Path,
+    tag_name: str,
+    releases: list[dict],
+    asset_dirs: dict[str, Path],
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    newline = chr(10)
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir(exist_ok=True)
+    releases_json = tmp_path / "fake-releases.json"
+    releases_json.write_text(json.dumps(releases), encoding="utf-8")
+    asset_map = tmp_path / "fake-asset-map.json"
+    asset_map.write_text(json.dumps({k: str(v) for k, v in asset_dirs.items()}), encoding="utf-8")
+    fake_gh = fakebin / "gh"
+    fake_gh.write_text(newline.join([
+        f"#!{sys.executable}",
+        "import json, os, shutil, sys",
+        "from pathlib import Path",
+        "args = sys.argv[1:]",
+        "releases = json.loads(Path(os.environ['FAKE_RELEASES']).read_text(encoding='utf-8'))",
+        "asset_map = json.loads(Path(os.environ['FAKE_ASSET_MAP']).read_text(encoding='utf-8'))",
+        "if args[:2] == ['release', 'list']:",
+        "    print(json.dumps(releases))",
+        "elif args[:2] == ['release', 'view']:",
+        "    tag = args[2]",
+        "    hit = next((r for r in releases if r['tagName'] == tag), None)",
+        "    if hit is None: raise SystemExit(1)",
+        "    print('true' if hit.get('isPrerelease') else 'false')",
+        "elif args[:2] == ['release', 'download']:",
+        "    tag = args[2]",
+        "    if tag not in asset_map: raise SystemExit(1)",
+        "    dest = Path(args[args.index('--dir') + 1]); dest.mkdir(parents=True, exist_ok=True)",
+        "    shutil.copytree(Path(asset_map[tag]), dest, dirs_exist_ok=True)",
+        "else:",
+        "    raise SystemExit(9)",
+        "",
+    ]), encoding="utf-8")
+    fake_gh.chmod(0o755)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir(exist_ok=True)
+    output = tmp_path / "github-output"
+    if output.exists():
+        output.unlink()
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", _find_rc_run_step()],
+        cwd=repo,
+        env={
+            **os.environ,
+            "PATH": f"{fakebin}:{os.environ['PATH']}",
+            "GH_TOKEN": "test-token",
+            "FAKE_RELEASES": str(releases_json),
+            "FAKE_ASSET_MAP": str(asset_map),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(output),
+            "TAG_NAME": tag_name,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return result, _parse_github_output(output)
+
+
+@pytest.mark.process_rpc
+def test_g3_v053_formal_tag_without_rc_fails_and_blocks_all_release_jobs(tmp_path: Path) -> None:
+    """G3(a)：0.5.3 正式 tag 沒有 RC 時，find-rc-assets 必須失敗，不得走舊流程、不得建立或公開任何 Release。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.3")
+    subprocess.run(["git", "tag", "v0.5.3"], cwd=repo, check=True)
+
+    result, outputs = _run_find_rc_in_repo(
+        tmp_path, repo=repo, tag_name="v0.5.3", releases=[], asset_dirs={},
+    )
+    assert result.returncode != 0, f"0.5.3 無 RC 時 find-rc-assets 必須失敗：\n{result.stdout}\n{result.stderr}"
+    assert outputs.get("has_rc") != "false", f"0.5.3 無 RC 時不得輸出 has_rc=false：{outputs}"
+
+    state = _simulate_release_workflow(
+        event_name="push",
+        classify_outputs={"kind": "release", "version": "0.5.3", "rc_number": ""},
+        find_rc_result="failure" if result.returncode != 0 else "success",
+        find_rc_outputs=outputs,
+    )
+    mutating = _release_mutating_jobs()
+    assert mutating == {"promote-rc-assets", "publish", "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"}
+    executed_mutating = [name for name in sorted(mutating) if state[name]["result"] != "skipped"]
+    assert executed_mutating == [], f"0.5.3 無 RC 時不得執行任何發布 job：{executed_mutating}"
+    for legacy_test in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2"):
+        assert state[legacy_test]["result"] == "skipped"
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("mode", ["missing-asset", "draft-only-rc"])
+def test_g3_v053_formal_tag_with_incomplete_rc_fails_and_blocks_release(tmp_path: Path, mode: str) -> None:
+    """G3(b)：0.5.3 有同版 RC 但資產不全（或僅有草稿 RC）時，必須在建立 Release 前失敗，不得退回舊流程。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.3")
+    head = _git(repo, "rev-parse", "HEAD")
+    subprocess.run(["git", "tag", "v0.5.3-rc.1"], cwd=repo, check=True)
+    subprocess.run(["git", "tag", "v0.5.3"], cwd=repo, check=True)
+    rc_assets = _assets(tmp_path / "rc-build", version="0.5.3", revision=head, tag_commit=head)
+    if mode == "missing-asset":
+        (rc_assets / "serialwrap-0.5.3-linux-x86_64.tar.xz").unlink()
+        releases = [{"tagName": "v0.5.3-rc.1", "isPrerelease": True, "isDraft": False}]
+    else:
+        releases = [{"tagName": "v0.5.3-rc.1", "isPrerelease": True, "isDraft": True}]
+
+    result, outputs = _run_find_rc_in_repo(
+        tmp_path, repo=repo, tag_name="v0.5.3", releases=releases, asset_dirs={"v0.5.3-rc.1": rc_assets},
+    )
+    assert result.returncode != 0, f"mode={mode} 必須失敗：\n{result.stdout}\n{result.stderr}"
+    state = _simulate_release_workflow(
+        event_name="push",
+        classify_outputs={"kind": "release", "version": "0.5.3", "rc_number": ""},
+        find_rc_result="failure" if result.returncode != 0 else "success",
+        find_rc_outputs=outputs,
+    )
+    assert [name for name in sorted(_release_mutating_jobs()) if state[name]["result"] != "skipped"] == []
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("mode", ["rc-tag-vs-release-tag-code-diff", "rc-tag-vs-bundle-manifest-diff"])
+def test_g3_v053_formal_tag_with_rc_on_other_commit_fails_before_release(tmp_path: Path, mode: str) -> None:
+    """G3(c)：0.5.3 的 RC 指向另一個 commit（與正式 tag 不同提交或 bundle manifest 不符）時，必須失敗且不得發布。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.3")
+    rc_commit = _git(repo, "rev-parse", "HEAD")
+    subprocess.run(["git", "tag", "v0.5.3-rc.1"], cwd=repo, check=True)
+
+    if mode == "rc-tag-vs-release-tag-code-diff":
+        rc_assets = _assets(tmp_path / "rc-build", version="0.5.3", revision=rc_commit, tag_commit=rc_commit)
+        (repo / "crates" / "sw-core" / "runtime.rs").write_text("// changed after rc\n", encoding="utf-8")
+        _commit(repo, "RC 後修改程式碼")
+        subprocess.run(["git", "tag", "v0.5.3"], cwd=repo, check=True)
+    else:
+        other_commit = "b" * 40
+        rc_assets = _assets(tmp_path / "rc-build", version="0.5.3", revision=other_commit, tag_commit=other_commit)
+        subprocess.run(["git", "tag", "v0.5.3"], cwd=repo, check=True)
+
+    releases = [{"tagName": "v0.5.3-rc.1", "isPrerelease": True, "isDraft": False}]
+    result, outputs = _run_find_rc_in_repo(
+        tmp_path, repo=repo, tag_name="v0.5.3", releases=releases, asset_dirs={"v0.5.3-rc.1": rc_assets},
+    )
+    assert result.returncode != 0, f"mode={mode} 必須失敗：\n{result.stdout}\n{result.stderr}"
+    state = _simulate_release_workflow(
+        event_name="push",
+        classify_outputs={"kind": "release", "version": "0.5.3", "rc_number": ""},
+        find_rc_result="failure" if result.returncode != 0 else "success",
+        find_rc_outputs=outputs,
+    )
+    assert [name for name in sorted(_release_mutating_jobs()) if state[name]["result"] != "skipped"] == []
+
+
+@pytest.mark.process_rpc
+def test_g3_v053_valid_rc_promotion_path_still_runs_and_skips_legacy_jobs(tmp_path: Path) -> None:
+    """G3 正向對照：0.5.3 有同提交（或僅文件更新）的可驗證 RC 時，promote-rc-assets 正常執行且不跑舊流程。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.3")
+    rc_commit = _git(repo, "rev-parse", "HEAD")
+    subprocess.run(["git", "tag", "v0.5.3-rc.1"], cwd=repo, check=True)
+    rc_assets = _assets(tmp_path / "rc-build", version="0.5.3", revision=rc_commit, tag_commit=rc_commit)
+    (repo / "docs" / "note.md").write_text("release notes doc\n", encoding="utf-8")
+    _commit(repo, "正式版前文件更新")
+    subprocess.run(["git", "tag", "v0.5.3"], cwd=repo, check=True)
+
+    releases = [{"tagName": "v0.5.3-rc.1", "isPrerelease": True, "isDraft": False}]
+    result, outputs = _run_find_rc_in_repo(
+        tmp_path, repo=repo, tag_name="v0.5.3", releases=releases, asset_dirs={"v0.5.3-rc.1": rc_assets},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert outputs == {"has_rc": "true", "rc_tag": "v0.5.3-rc.1", "rc_commit": rc_commit}
+
+    state = _simulate_release_workflow(
+        event_name="push",
+        classify_outputs={"kind": "release", "version": "0.5.3", "rc_number": ""},
+        find_rc_result="success",
+        find_rc_outputs=outputs,
+    )
+    assert state["promote-rc-assets"]["result"] == "success"
+    for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2", "publish",
+                   "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"):
+        assert state[legacy]["result"] == "skipped"
+
+
+@pytest.mark.process_rpc
+def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v053(tmp_path: Path) -> None:
+    """G3(d)：0.5.2 以前的舊 tag 無 RC 時行為不變（回 has_rc=false 走舊流程）；publish 本身也拒絕 0.5.3。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.2")
+    subprocess.run(["git", "tag", "v0.5.2"], cwd=repo, check=True)
+
+    result, outputs = _run_find_rc_in_repo(
+        tmp_path, repo=repo, tag_name="v0.5.2", releases=[], asset_dirs={},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert outputs == {"has_rc": "false", "rc_tag": "", "rc_commit": ""}
+
+    state = _simulate_release_workflow(
+        event_name="push",
+        classify_outputs={"kind": "release", "version": "0.5.2", "rc_number": ""},
+        find_rc_result="success",
+        find_rc_outputs=outputs,
+    )
+    assert state["promote-rc-assets"]["result"] == "skipped"
+    for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2", "publish",
+                   "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"):
+        assert state[legacy]["result"] == "success"
+
+    # 縱深防線：publish 的 Verify tag matches VERSION 步驟對 0.5.2 放行、對 0.5.3 拒絕。
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    verify_step = next(
+        step["run"] for step in workflow["jobs"]["publish"]["steps"] if step.get("name") == "Verify tag matches VERSION"
+    )
+    for version, should_pass in (("0.5.2", True), ("0.5.3", False)):
+        sub = _stage_repo_for_find_rc(tmp_path / f"pub-{version}", version=version)
+        res = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", verify_step],
+            cwd=sub,
+            env={**os.environ, "TAG_NAME": f"v{version}"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if should_pass:
+            assert res.returncode == 0, res.stdout + res.stderr
+        else:
+            assert res.returncode != 0, f"publish 不得放行 v{version}：\n{res.stdout}\n{res.stderr}"
+
+
+# ---------------------------------------------------------------- G1：建包獨占暫存目錄與不覆寫交付
+
+
+@pytest.mark.memory_only
+def test_g1_preexisting_partial_file_is_preserved_on_success_and_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1(a)：別人的 .tar.partial 已存在時，建包使用獨占暫存目錄，無論成功或失敗都不得刪除別人的 partial 檔。"""
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    foreign_partial = out_dir / f".{bundle.name}.tar.partial"
+    foreign_partial.write_bytes(b"other-caller-partial")
+
+    gz_path, xz_path = release_assets.package_linux_bundle(bundle, out_dir)
+    assert gz_path.is_file() and xz_path.is_file()
+    assert foreign_partial.is_file(), "別人的 .tar.partial 不得被刪除"
+    assert foreign_partial.read_bytes() == b"other-caller-partial"
+
+    out_fail = tmp_path / "out-fail"
+    out_fail.mkdir()
+    foreign_partial_fail = out_fail / f".{bundle.name}.tar.partial"
+    foreign_partial_fail.write_bytes(b"other-caller-partial-2")
+    monkeypatch.setattr(
+        release_assets, "compare_linux_archives", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        release_assets.package_linux_bundle(bundle, out_fail)
+    assert foreign_partial_fail.is_file(), "失敗路徑也不得刪除別人的 .tar.partial"
+    assert foreign_partial_fail.read_bytes() == b"other-caller-partial-2"
+    assert sorted(p.name for p in out_fail.iterdir()) == [foreign_partial_fail.name]
+
+
+@pytest.mark.memory_only
+def test_g1_existing_destination_is_refused_without_overwrite_or_delete_on_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1(b)：目的檔已存在（含前置與競態出現）時必須拒絕覆寫、保留既有檔，且不殘留半成品。"""
+    bundle = _bundle(tmp_path / "input", "linux")
+    # 1. 前置即存在
+    out_pre = tmp_path / "out-pre"
+    out_pre.mkdir()
+    existing_gz = out_pre / f"{bundle.name}.tar.gz"
+    existing_gz.write_bytes(b"preexisting-gz")
+    with pytest.raises(release_assets.ReleaseValidationError, match="已存在"):
+        release_assets.package_linux_bundle(bundle, out_pre)
+    assert existing_gz.read_bytes() == b"preexisting-gz"
+    assert sorted(p.name for p in out_pre.iterdir()) == [existing_gz.name]
+
+    # 2. 競態：檢查過後、交付前，另一呼叫把 xz 寫到目的路徑
+    out_race = tmp_path / "out-race"
+    out_race.mkdir()
+    race_xz = out_race / f"{bundle.name}.tar.xz"
+    real_gzip = release_assets.gzip.GzipFile
+
+    class _RaceGzipFile(real_gzip):
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                return super().__exit__(exc_type, exc, tb)
+            finally:
+                if self.mode == release_assets.gzip.WRITE and not race_xz.exists():
+                    race_xz.write_bytes(b"concurrent-caller-xz")
+
+    monkeypatch.setattr(release_assets.gzip, "GzipFile", _RaceGzipFile)
+    with pytest.raises(release_assets.ReleaseValidationError, match="已存在"):
+        release_assets.package_linux_bundle(bundle, out_race)
+    assert race_xz.is_file(), "競態下既有的目的檔絕不能被 except 分支刪掉"
+    assert race_xz.read_bytes() == b"concurrent-caller-xz"
+    assert sorted(p.name for p in out_race.iterdir()) == [race_xz.name]
+
+
+@pytest.mark.memory_only
+def test_g1_mid_packaging_failure_and_interrupt_leave_output_dir_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1(c)：壓縮或校驗中途失敗／中斷時，目的目錄乾淨、不留下看似成品的檔案或暫存目錄。"""
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    keep = out_dir / "keep.txt"
+    keep.write_bytes(b"keep-me")
+
+    # 校驗（compare_linux_archives）執行當下，最終檔名尚未落進 out_dir，且中斷後目錄完全乾淨。
+    seen_final_during_compare: list[str] = []
+
+    def _interrupt_compare(gz: Path, xz: Path) -> int:
+        for name in (f"{bundle.name}.tar.gz", f"{bundle.name}.tar.xz"):
+            if (out_dir / name).exists():
+                seen_final_during_compare.append(name)
+        raise KeyboardInterrupt("simulated-interrupt")
+
+    monkeypatch.setattr(release_assets, "compare_linux_archives", _interrupt_compare)
+    with pytest.raises(KeyboardInterrupt, match="simulated-interrupt"):
+        release_assets.package_linux_bundle(bundle, out_dir)
+    assert seen_final_during_compare == [], f"校驗完成前不應把成品名寫到目的目錄：{seen_final_during_compare}"
+    assert sorted(p.name for p in out_dir.iterdir()) == ["keep.txt"]
+    assert keep.read_bytes() == b"keep-me"
+
+
+# ---------------------------------------------------------------- G1 補強（第 2 輪審查）：交付當下的衝突與不支援 hard link
+
+
+def _rc_prepare_kwargs(tmp_path: Path, out: Path) -> dict:
+    linux = _bundle(tmp_path / "input", "linux")
+    windows = _bundle(tmp_path / "input", "windows")
+    guide = tmp_path / "guide.md"
+    guide.write_text("試裝說明\n", encoding="utf-8")
+    return dict(
+        tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT,
+        linux_bundle=linux, windows_bundle=windows,
+        linux_symbols=_symbols_dir(linux), windows_symbols=_symbols_dir(windows),
+        guide=guide, out_dir=out,
+    )
+
+
+@pytest.mark.memory_only
+def test_g1_delivery_time_conflict_never_deletes_foreign_files_in_destination_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：目的目錄在交付當下被別的呼叫者占用時，只拒絕、不得遞迴刪除目的目錄內不是自己放的檔案。
+
+    不依賴單一實作：目錄交付前後的兩個可能的關鍵動作（mkdir 與原子改名）都在落地當下植入別人的檔案。
+    """
+    out = tmp_path / "assets"
+    kwargs = _rc_prepare_kwargs(tmp_path, out)
+    foreign_name = "RC-INSTALL.md"
+    foreign_bytes = b"concurrent-caller-file"
+
+    def _plant() -> None:
+        out.mkdir(exist_ok=True)
+        (out / foreign_name).write_bytes(foreign_bytes)
+
+    real_mkdir = os.mkdir
+
+    def _mkdir_then_plant(path, *args, **kw):
+        real_mkdir(path, *args, **kw)
+        if Path(path) == out:
+            _plant()
+
+    monkeypatch.setattr(release_assets.os, "mkdir", _mkdir_then_plant)
+    real_rename = getattr(release_assets, "_rename_noreplace", None)
+
+    def _plant_then_rename(src, dst):
+        if Path(dst) == out:
+            _plant()
+        return real_rename(src, dst)
+
+    if real_rename is not None:
+        monkeypatch.setattr(release_assets, "_rename_noreplace", _plant_then_rename)
+
+    with pytest.raises(release_assets.ReleaseValidationError):
+        release_assets.prepare_rc_assets(**kwargs)
+    assert (out / foreign_name).read_bytes() == foreign_bytes, "別人放進目的目錄的檔案不得被刪除"
+    assert sorted(p.name for p in out.iterdir()) == [foreign_name], "不得在別人占用的目錄留下自己的半成品"
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".assets.tmp.")], "暫存目錄須清除"
+
+
+@pytest.mark.memory_only
+def test_g1_directory_is_delivered_by_one_atomic_noreplace_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：目的目錄名下不得出現不完整的資產集合：交付前不存在，交付當下一次出現且已齊全。"""
+    out = tmp_path / "assets"
+    kwargs = _rc_prepare_kwargs(tmp_path, out)
+    seen: list[list[str]] = []
+    real_link, real_mkdir = os.link, os.mkdir
+
+    def _spy_link(src, dst, *a, **kw):
+        seen.append(sorted(p.name for p in out.iterdir()) if out.is_dir() else [])
+        return real_link(src, dst, *a, **kw)
+
+    monkeypatch.setattr(release_assets.os, "link", _spy_link)
+    monkeypatch.setattr(release_assets.os, "mkdir", lambda p, *a, **k: (_ for _ in ()).throw(AssertionError("不得先建空的公開目錄再逐檔填入")) if Path(p) == out else real_mkdir(p, *a, **k))
+    release_assets.prepare_rc_assets(**kwargs)
+    assert all(names == [] for names in seen), f"逐檔交付時目的目錄已公開部分檔案：{seen}"
+    assert (out / "SHA256SUMS").is_file()
+    assert [p.name for p in out.parent.iterdir() if p.name.startswith(".assets.tmp.")] == [], "外層暫存目錄須清掉"
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("umask", [0o077, 0o022, 0o027])
+def test_g1_delivered_directory_mode_follows_umask(tmp_path: Path, umask: int) -> None:
+    """交付目錄的權限和同一位置直接 mkdir 相同：umask 077 時不得變成其他帳號可列舉。"""
+    out = tmp_path / "assets"
+    kwargs = _rc_prepare_kwargs(tmp_path, out)
+    old = os.umask(umask)
+    try:
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        release_assets.prepare_rc_assets(**kwargs)
+    finally:
+        os.umask(old)
+    assert oct(out.stat().st_mode & 0o7777) == oct(plain.stat().st_mode & 0o7777)
+
+
+@pytest.mark.memory_only
+def test_g1_no_hardlink_fallback_never_exposes_partial_final_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：檔案系統不支援 hard link 時，不得以最終檔名逐步寫入；複製期間最終檔名不存在。"""
+    import errno
+
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    finals = [out_dir / f"{bundle.name}.tar.gz", out_dir / f"{bundle.name}.tar.xz"]
+    visible_during_copy: list[str] = []
+    real_copy = release_assets.shutil.copyfileobj
+
+    def _spy_copy(*a, **kw):
+        visible_during_copy.extend(p.name for p in finals if p.exists())
+        return real_copy(*a, **kw)
+
+    def _no_link(*_a, **_kw):
+        raise OSError(errno.ENOTSUP, "hard link 不支援")
+
+    monkeypatch.setattr(release_assets.os, "link", _no_link)
+    monkeypatch.setattr(release_assets.shutil, "copyfileobj", _spy_copy)
+    release_assets.package_linux_bundle(bundle, out_dir)
+    assert visible_during_copy == [], f"複製過程中最終檔名已存在（截斷風險）：{visible_during_copy}"
+    assert all(p.is_file() and p.stat().st_size > 0 for p in finals)
+    assert sorted(p.name for p in out_dir.iterdir()) == sorted(p.name for p in finals)
+
+
+@pytest.mark.memory_only
+def test_g1_no_hardlink_and_no_atomic_primitive_refuses_before_final_name_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：hard link 與原子不覆寫改名都不可用時，建立最終檔名之前就報錯，不留下任何檔案。"""
+    import errno
+
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def _no_link(*_a, **_kw):
+        raise OSError(errno.ENOTSUP, "hard link 不支援")
+
+    monkeypatch.setattr(release_assets.os, "link", _no_link)
+    monkeypatch.setattr(release_assets, "_renameat2_noreplace", lambda *_a: errno.ENOSYS, raising=False)
+    monkeypatch.setattr(release_assets.os, "name", "posix")
+    with pytest.raises(release_assets.ReleaseValidationError):
+        release_assets.package_linux_bundle(bundle, out_dir)
+    assert list(out_dir.iterdir()) == [], "拒絕交付後目的目錄必須乾淨"

@@ -3,9 +3,7 @@
 
 use sw_proto::config_types::SessionProfile;
 
-use sw_proto::pycompat::clean_text;
-
-use crate::quiet_gate::{boot_quiet_blocks_probe, matches_any_bootloader_regex, QuietState};
+use crate::quiet_gate::{boot_quiet_blocks_probe, QuietState};
 use crate::template_patterns::TemplatePatterns;
 use crate::Mono;
 
@@ -382,11 +380,11 @@ pub fn finish_probe(
     Some(fin)
 }
 
-/// `_bootloader_evidence`：`clean_text(rx_tail(512))` 尾行命中 `bootloader_prompts`（空時 `UBOOT_FALLBACK_PROMPTS`）。
+/// `_bootloader_evidence`：`clean_text(rx_tail(512))` 尾行命中 `bootloader_prompts`（空時 `UBOOT_FALLBACK_PROMPTS`）；
+/// 判斷本身為 issue 326 的共用函式 [`crate::quiet_gate::bootloader_tail`]。
 ///
 /// 計畫 C2：樣式取自 template 已編好的版本（[`TemplatePatterns`]），不再每次編譯。
 pub fn bootloader_evidence(rx_tail_512: &str, sp: &SessionProfile) -> Option<String> {
-    let tail = clean_text(rx_tail_512);
     let patterns = TemplatePatterns::for_template(&sp.template);
-    matches_any_bootloader_regex(&tail, patterns.bootloader_or_fallback())
+    crate::quiet_gate::bootloader_tail(rx_tail_512, patterns.bootloader_or_fallback())
 }

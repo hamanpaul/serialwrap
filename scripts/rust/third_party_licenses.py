@@ -27,15 +27,22 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIRECTORY = Path("packaging/third-party")
-# 平台 →（cargo target，出貨執行檔所屬的 workspace 套件與檔名）。Windows 兩種工具鏈都展開，取聯集。
+# 平台 →（cargo target，出貨執行檔所屬的 workspace 套件 → (檔名, 正式建置額外 feature 參數)）。Windows 兩種工具鏈都展開，取聯集。
 PLATFORMS = {
     "linux": (
         ("x86_64-unknown-linux-gnu",),
-        {"sw-cli": "serialwrap", "sw-daemon": "serialwrapd"},
+        {
+            "sw-cli": ("serialwrap", ()),
+            "sw-daemon": ("serialwrapd", ()),
+        },
     ),
     "windows": (
         ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
-        {"sw-cli": "serialwrap.exe", "sw-daemon": "serialwrapd.exe", "sw-com0com-helper": "sw-com0com-helper.exe"},
+        {
+            "sw-cli": ("serialwrap.exe", ()),
+            "sw-daemon": ("serialwrapd.exe", ()),
+            "sw-com0com-helper": ("sw-com0com-helper.exe", ()),
+        },
     ),
 }
 LICENSE_NAME = re.compile(r"licen[cs]e|^copying|^copyright|^notice|^unlicense", re.IGNORECASE)
@@ -53,10 +60,35 @@ def committed_path(repo: Path, platform: str) -> Path:
     return repo / DIRECTORY / f"THIRD-PARTY-LICENSES-{platform}.txt"
 
 
+VENDOR = Path("vendor")
+
+
+def vendored_packages(repo: Path) -> dict[tuple[str, str], dict]:
+    """``vendor/<名稱>/`` 的第三方副本（v053 執行檔瘦身 R1）→ ``vendor/<名稱>.upstream.json`` 的登記。
+
+    副本以 ``[patch.crates-io]`` 取代 registry 的同版套件，``Cargo.lock`` 因此沒有它的 ``source`` 與 ``checksum``；
+    授權清單照列，來源註明是副本，校驗碼取上游 .crate 的 SHA-256（登記檔的 ``crate_sha256``）。
+    """
+    found: dict[tuple[str, str], dict] = {}
+    for registry in sorted((repo / VENDOR).glob("*.upstream.json")):
+        entry = json.loads(registry.read_text(encoding="utf-8"))
+        found[(entry["package"], entry["version"])] = entry
+    return found
+
+
 def locked_packages(repo: Path) -> dict[tuple[str, str], dict]:
-    """``Cargo.lock`` 的外部套件；工作區自己的套件沒有 ``source``。"""
+    """``Cargo.lock`` 的外部套件；工作區自己的套件沒有 ``source``。vendor 副本也算外部套件。"""
     lock = tomllib.loads((repo / "Cargo.lock").read_text(encoding="utf-8"))
-    return {(entry["name"], entry["version"]): entry for entry in lock["package"] if "source" in entry}
+    vendored = vendored_packages(repo)
+    packages: dict[tuple[str, str], dict] = {}
+    for entry in lock["package"]:
+        key = entry["name"], entry["version"]
+        if "source" in entry:
+            packages[key] = entry
+        elif key in vendored:
+            packages[key] = {**entry, "source": f"vendor+{vendored[key]['directory']}", "checksum": vendored[key]["crate_sha256"],
+                             "vendored": vendored[key]}
+    return packages
 
 
 def lock_digest(repo: Path) -> str:
@@ -73,28 +105,39 @@ def _cargo(repo: Path, *args: str) -> str:
 
 
 def linked_packages(repo: Path, platform: str) -> dict[tuple[str, str], set[str]]:
-    """連結進出貨執行檔的外部套件 → 用到它的執行檔。"""
+    """連結進出貨執行檔的外部套件 → 用到它的執行檔。
+
+    依每個 (target, 出貨執行檔) 以正式建置的 feature 分開執行 ``cargo tree``，再合併歸屬（G8），
+    避免 cargo 把多支執行檔的 feature 取聯集而錯標給未啟用該 feature 的執行檔。
+    """
     targets, binaries = PLATFORMS[platform]
     external = locked_packages(repo)
     linked: dict[tuple[str, str], set[str]] = {}
     for target in targets:
-        # 所有執行檔一起展開，feature 取聯集；分開建置時只會更少。
-        selected = [arg for crate in binaries for arg in ("-p", crate)]
-        tree = _cargo(repo, "tree", "--locked", "--target", target, *selected, "--edges", "normal,no-proc-macro",
-                      "--prefix", "depth", "--no-dedupe", "--format", "{p}")
-        root = None
-        for line in filter(None, tree.splitlines()):
-            match = TREE_LINE.fullmatch(line)
-            if match is None:
-                raise LicenseError(f"看不懂 cargo tree 的輸出：{line!r}")
-            if match["depth"] == "0":
-                root = binaries[match["name"]]
-                continue
-            key = match["name"], match["version"]
-            if key in external:
-                linked.setdefault(key, set()).add(root)
-            elif not (repo / "crates" / match["name"] / "Cargo.toml").is_file():
-                raise LicenseError(f"{key[0]} {key[1]} 不在 Cargo.lock 的外部套件，也不是本 repo 的套件")
+        for crate, (binary_name, feature_args) in binaries.items():
+            tree = _cargo(
+                repo, "tree", "--locked", "--target", target, "-p", crate, *feature_args,
+                "--edges", "normal,no-proc-macro", "--prefix", "depth", "--no-dedupe", "--format", "{p}",
+            )
+            seen_root = False
+            for line in filter(None, tree.splitlines()):
+                match = TREE_LINE.fullmatch(line)
+                if match is None:
+                    raise LicenseError(f"看不懂 cargo tree 的輸出：{line!r}")
+                if match["depth"] == "0":
+                    if match["name"] != crate:
+                        raise LicenseError(f"cargo tree 根節點為 {match['name']!r}，預期 {crate!r}")
+                    seen_root = True
+                    continue
+                if not seen_root:
+                    raise LicenseError(f"cargo tree 缺少根節點 {crate}")
+                key = match["name"], match["version"]
+                if key in external:
+                    linked.setdefault(key, set()).add(binary_name)
+                elif not (repo / "crates" / match["name"] / "Cargo.toml").is_file():
+                    raise LicenseError(f"{key[0]} {key[1]} 不在 Cargo.lock 的外部套件，也不是本 repo 的套件")
+            if not seen_root:
+                raise LicenseError(f"cargo tree 未輸出根套件 {crate}")
     if not linked:
         raise LicenseError("沒有任何外部套件，cargo tree 的輸出不可信")
     return linked
@@ -118,7 +161,8 @@ def render(repo: Path, platform: str) -> str:
     metadata = {}
     for target in PLATFORMS[platform][0]:
         resolved = json.loads(_cargo(repo, "metadata", "--locked", "--format-version", "1", "--filter-platform", target))
-        metadata.update({(p["name"], p["version"]): p for p in resolved["packages"] if p["source"]})
+        metadata.update({(p["name"], p["version"]): p for p in resolved["packages"]
+                         if p["source"] or (p["name"], p["version"]) in locked})
 
     ids: dict[str, str] = {}
     entries = []
@@ -129,14 +173,21 @@ def render(repo: Path, platform: str) -> str:
         if not package["license"] or not any(len(text) >= MIN_FULL_TEXT for _, text in texts):
             raise LicenseError(f"{key[0]} {key[1]} 缺少授權欄位或授權全文，請人工確認後再納入")
         references = [f"[{ids.setdefault(text, f'L{len(ids) + 1:02d}')}] {name}" for name, text in texts]
-        entries.append("\n".join([
+        vendored = locked[key].get("vendored")
+        lines = [
             f"{key[0]} {key[1]}",
             f"  授權：{package['license']}",
-            f"  來源：{locked[key]['source'].removeprefix('registry+')}",
+            f"  來源：{'https://github.com/rust-lang/crates.io-index' if vendored else locked[key]['source'].removeprefix('registry+')}",
             f"  校驗碼：{locked[key].get('checksum', '無')}",
+        ]
+        if vendored:
+            lines.append(f"  備註：本 repo 的副本（{vendored['directory']}），與 crates.io 的 {key[0]} {key[1]} 逐檔相同，"
+                         "只有 Cargo.toml 的特徵清單不同；校驗碼為上游 .crate 的 SHA-256")
+        lines += [
             f"  用於：{'、'.join(sorted(linked[key]))}",
             f"  授權全文：{'、'.join(references)}",
-        ]))
+        ]
+        entries.append("\n".join(lines))
     apache = next((f"[{number}]" for text, number in ids.items()
                    if re.match(r"\s*Apache License\s+Version 2\.0, January 2004", text)
                    and "END OF TERMS AND CONDITIONS" in text), None)

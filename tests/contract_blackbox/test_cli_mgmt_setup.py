@@ -108,6 +108,9 @@ def test_setup_ab_on_demand_isolated(tmp_path: Path) -> None:
 
 
 def test_setup_ab_user_with_stub_systemctl(tmp_path: Path) -> None:
+    # setup 會確認舊 daemon 的 pid 已不在才繼續。寫死的號碼可能剛好屬於機器上的真行程而等到逾時（回 1）；
+    # 行程編號一律小於 pid_max，拿 pid_max 本身當舊 daemon 的 pid 保證不存在。
+    dead_pid = int(Path("/proc/sys/kernel/pid_max").read_text(encoding="ascii"))
     results: dict[str, tuple[int, str, str]] = {}
     for label in ("python", "cli"):
         work = tmp_path / label
@@ -137,7 +140,7 @@ def test_setup_ab_user_with_stub_systemctl(tmp_path: Path) -> None:
                     if b"health.ping" in data:
                         conn.sendall(b"{\"ok\":true}\n")
                     elif b"health.status" in data:
-                        conn.sendall(b"{\"ok\":true,\"pid\":4321}\n")
+                        conn.sendall(b'{"ok":true,"pid":%d}\n' % dead_pid)
                     elif b"mcu.status" in data:
                         conn.sendall(b"{\"ok\":true,\"flashing\":false}\n")
                     elif b"daemon.stop" in data:

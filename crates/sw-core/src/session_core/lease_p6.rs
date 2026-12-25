@@ -362,9 +362,14 @@ impl SessionCore {
     }
 
     /// TCP self-heal 與 lease mirror 必須在同一組 lifecycle／flash／handoff 條件下才可授權或建帳。
+    ///
+    /// issue 325（BC-38 R8，V053-f8730cc-4）：同步 reboot 的 RECOVERING（reboot 恢復進行中）也保留鏡像，與 PTY human lease
+    /// 一致：這段期間 agent 可以開 boot_interrupt lease，human 優先的判定與 soft preempt 的還原都要看得到 TCP raw owner。
+    /// self-heal 另有 READY／ATTACHED 的狀態條件，RECOVERING 不新授 raw owner。
     fn tcp_mirror_guard_allows_new(&self) -> bool {
         self.generations.conn_epoch.is_some()
-            && matches!(self.state, SessionState::Ready | SessionState::Attached)
+            && (matches!(self.state, SessionState::Ready | SessionState::Attached)
+                || (self.state == SessionState::Recovering && self.reboot_recovery.is_some()))
             && self.stop.is_none()
             && self.pending_open_stop.is_none()
             && !self.shutdown_requested
@@ -698,6 +703,213 @@ impl SessionCore {
         }
     }
 
+    // ---------------- issue 325（BC-38）：開機週期的 boot_interrupt lease ----------------
+
+    /// 作用中的 lease 是 agent 的救援 lease（`recovery_mode`：ATTACHED 救援、或開機週期內以 allow_attached 開的
+    /// boot_interrupt lease）。BC-38 R5／R10：banner、倒數行與 bootloader 自己的輸出不撤銷它；R3／R7：其間 daemon 不起
+    /// READY 再確認、自動重探與 reboot 恢復的 TX。
+    pub(super) fn rescue_lease_active(&self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| !lease.is_human() && lease.recovery_mode)
+    }
+
+    /// 作用中的 lease 是開機週期內開的 boot_interrupt lease（BC-38 R1、R3）。其間 daemon 不起 READY 再確認、自動重探與
+    /// reboot 恢復的 TX（R3、R7；審查第 3 項）。ATTACHED 救援 lease（R10）不在此列，自動重探照既有規則（issue 361 守門）。
+    pub(super) fn boot_interrupt_lease_active(&self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| !lease.is_human() && lease.recovery_mode && lease.boot_interrupt)
+    }
+
+    /// BC-38 R7：boot_interrupt lease 作用中，或已結束但還沒重新評估（[`Self::resume_after_boot_lease`]）。其間 READY 再確認
+    /// 的期限暫停：非強制的 `QuietState::expire` 一律不執行（tick、submit／execute 的 gate、file 傳輸的 gate），也不因已判
+    /// 失敗而在 lease 期間收斂（V053-f8730cc-3）。
+    pub(super) fn boot_lease_holds(&self) -> bool {
+        self.boot_lease_resume || self.boot_interrupt_lease_active()
+    }
+
+    /// BC-38 R1：READY 但仍在開機週期——quiet armed、`ready_reconfirm_pending` 或非同步 reboot 的開機證據等待中。
+    fn ready_boot_cycle(&self, now: Mono) -> bool {
+        self.state == SessionState::Ready
+            && (self.quiet.quiet_active(now)
+                || self.quiet.pending
+                || self.quiet.boot_evidence_wait_active(now))
+    }
+
+    /// BC-38 R6（V053-f8730cc-1）：已確認 READY 且不在開機週期內——沒有 quiet、READY 再確認待決或開機證據等待，再確認也
+    /// 沒有以失敗結束（`READY_UNCONFIRMED` 不算已確認）。這時還開著的救援 lease（例如 ATTACHED 開的、之後自動重探或手動
+    /// attach 確認為 READY）已不屬於任何開機週期，之後的重開機照 DF-20 使它失效。
+    pub(super) fn confirmed_ready_outside_boot_cycle(&self, now: Mono) -> bool {
+        self.state == SessionState::Ready && !self.ready_boot_cycle(now) && !self.quiet.failed
+    }
+
+    /// BC-38 R3：RECOVERING 且在 reboot 恢復的被動等待段（沒有 login run、沒有停止待決）。
+    pub(super) fn reboot_passive_wait(&self) -> bool {
+        self.state == SessionState::Recovering
+            && self.recovering
+            && self.reboot_recovery.is_some()
+            && self.login_run.is_none()
+            && self.stop.is_none()
+            && self.pending_open_stop.is_none()
+            && !self.shutdown_requested
+            && self.generations.conn_epoch.is_some()
+    }
+
+    /// BC-38 R1／R3：開機週期內帶 allow_attached 的 open 走救援判定——回 `recovery_mode:true`、`boot_interrupt:true`，期限
+    /// 上限 [`MAX_RECOVERY_LEASE_S`]。只給 agent（呼叫端已排除 human owner，R9）。不看 RX 尾行：開機證據等待中（還沒有 banner）也授予，倒數窗內不必等 banner 才開。
+    ///
+    /// - READY 再確認的 login run 在途（R1）→ `SESSION_INTERACTIVE_BUSY`（同 ATTACHED 的 readiness run 規則，不讓 lease 的
+    ///   按鍵與 probe 交錯）；RECOVERING 有 login run 時由呼叫端回 `SESSION_RECOVERING`（R4）。
+    /// - tick 還原的回放 hold（#56）與前景 op 照 READY 分支回 busy。
+    /// - R8：既有 human lease 且 human 活躍（未卡住）→ `SESSION_INTERACTIVE_BUSY`（READY 分支的 human 優先規則）；否則
+    ///   stash human lease 並 suspend（與 soft preempt 同一套還原，回應同樣帶 `soft_preempted:true`）。既有 agent lease → busy。
+    fn boot_interrupt_open(
+        &mut self,
+        owner: &str,
+        timeout_s: f64,
+        now: Mono,
+    ) -> Result<PyDict, PyDict> {
+        if self.tick_close_hold.is_some() {
+            return Err(self.busy_reply());
+        }
+        if self.fg_slot_busy() {
+            return Err(self.selector_error("SESSION_BUSY"));
+        }
+        if self.login_run.is_some() {
+            return Err(self.busy_reply());
+        }
+        self.refresh_lease_p6(now);
+        if self.tick_close_hold.is_some() {
+            return Err(self.busy_reply());
+        }
+        if self.fg_slot_busy() {
+            return Err(self.selector_error("SESSION_BUSY"));
+        }
+        let clamped = timeout_s.min(MAX_RECOVERY_LEASE_S);
+        let mut soft_preempted = false;
+        let id = match self.lease.as_ref() {
+            None => {
+                self.revoke_replay();
+                self.open_lease_full(owner, clamped, true, false, now)
+            }
+            Some(existing) if existing.is_human() => {
+                let human_active = self
+                    .lease_context_now(now)
+                    .get("human_active")
+                    .and_then(PyValue::as_bool)
+                    .unwrap_or(false);
+                let stuck = self.human_line_stuck(now).is_some();
+                if human_active && !stuck {
+                    return Err(self.busy_reply());
+                }
+                self.revoke_replay();
+                let stashed_tcp_lifetime = self.stash_human_and_suspend();
+                let id = self.open_lease_full(owner, clamped, true, true, now);
+                self.mark_preempted_tcp_mirror(stashed_tcp_lifetime);
+                soft_preempted = true;
+                id
+            }
+            Some(_) => return Err(self.busy_reply()),
+        };
+        if let Some(lease) = self.lease.as_mut() {
+            lease.boot_interrupt = true;
+        }
+        self.boot_lease_resume = true;
+        let mut result = pydict! {
+            "ok" => true,
+            "interactive_id" => id,
+            "session" => self.session_value(now),
+            "recovery_mode" => true,
+        };
+        if soft_preempted {
+            // R8：與 READY 分支的 soft preempt 同一回應欄位（human 輸入進 deferred，close 後還原並回放）。
+            result.insert("soft_preempted", PyValue::Bool(true));
+        }
+        result.insert("boot_interrupt", PyValue::Bool(true));
+        Ok(result)
+    }
+
+    /// BC-38 R7：開機週期內開的 boot_interrupt lease 結束（close、到期、撤銷）之後的重新評估。每個事件分派結束時（含
+    /// tick）呼叫，lease 結束的同一個事件內就評估（V053-f8730cc-5），不留到下一個 tick。
+    ///
+    /// - lease 的 op（interactive_send、open 帶命令）、登入 run 或 READY recover 仍在途時先不評估：旗標保留，其間 READY
+    ///   再確認的期限照樣暫停、reboot 恢復與自動重探照樣不起跑；等它們結束的那個事件再評估（V053-f8730cc-2）。交接凍結
+    ///   期間同樣延後（tick 也不跑）。
+    ///
+    /// - 仍在開機週期（READY 且再確認待決或已以失敗結束，或 RECOVERING 的 reboot 恢復），尾行是 bootloader 尾行 → 依 U1／U5 立即收斂為
+    ///   ATTACHED＋`BOOTLOADER_STUCK` 並鎖定，零 TX（不先送空 Enter：U-Boot 會重複上一個命令）。
+    /// - 否則恢復確認：READY 由 `reprobe_tick` 照原條件再確認，READY 再確認的期限自此重新起算（lease 期間暫停，見
+    ///   [`Self::boot_lease_holds`]、`QuietState::restart_reconfirm_deadline`）；RECOVERING 的 reboot 恢復期限同樣重新起算
+    ///   （lease 期間不判逾時），並立即可再試。
+    /// - 已轉為 ATTACHED（例如 lease 期間再確認以期限結束而鎖定）時不動：R11 維持鎖定、零 TX。停止中或 shutdown 不動（L8）。
+    pub(super) fn resume_after_boot_lease(&mut self, now: Mono) {
+        if !self.boot_lease_resume || self.boot_interrupt_lease_active() {
+            return;
+        }
+        if self.login_run.is_some()
+            || self.foreground.is_some()
+            || self.ready_recover_in_flight()
+            || self.handoff_frozen()
+        {
+            return;
+        }
+        self.evaluate_boot_lease_end(now);
+    }
+
+    /// READY 的 `session recover` 使 boot_interrupt lease 失效而 `interactive_send` 仍在途：[`Self::resume_after_boot_lease`]
+    /// 會延後，但尾行已是 bootloader 尾行時不等它——救援鍵不得送進 bootloader，鎖定後也不再有任何自動 TX
+    /// （V053-5ed3fed-2）。在途的是前景命令或檔案傳輸時照舊等它結束。
+    pub(super) fn converge_boot_lease_end_before_rescue(&mut self, now: Mono) {
+        let lease_op_in_flight = self.foreground.as_ref().is_some_and(|grant| {
+            matches!(
+                self.pending_ops.get(&grant.op_id),
+                Some(PendingOp::InteractiveSend { .. } | PendingOp::InteractiveOpen { .. })
+            )
+        });
+        if self.boot_lease_resume
+            && lease_op_in_flight
+            && self.login_run.is_none()
+            && !self.ready_recover_in_flight()
+            && !self.handoff_frozen()
+            && self.bootloader_evidence().is_some()
+        {
+            self.evaluate_boot_lease_end(now);
+        }
+    }
+
+    /// R7 的評估本身（見 [`Self::resume_after_boot_lease`]）；呼叫端已確認可以評估。
+    fn evaluate_boot_lease_end(&mut self, now: Mono) {
+        self.boot_lease_resume = false;
+        if self.shutdown_requested
+            || self.stop.is_some()
+            || self.pending_open_stop.is_some()
+            || self.generations.conn_epoch.is_none()
+        {
+            return;
+        }
+        let ready_cycle =
+            self.state == SessionState::Ready && (self.quiet.pending || self.quiet.failed);
+        let recovering = self.state == SessionState::Recovering && self.reboot_recovery.is_some();
+        if !(ready_cycle || recovering) {
+            return;
+        }
+        // passthrough 的 bootloader prompt 就是正常 prompt（BC-37 U8）：不收斂，但期限照樣重新起算。
+        if !self.is_passthrough() && self.bootloader_evidence().is_some() {
+            self.converge_bootloader_stuck(now);
+            return;
+        }
+        self.quiet.restart_reconfirm_deadline(now);
+        if let Some(rr) = self.reboot_recovery.as_mut() {
+            rr.deadline = rr.deadline.max(now.saturating_add(rr.timeout_ns));
+            rr.cap = rr.cap.max(
+                now.saturating_add(BOOT_QUIET_WINDOW_NS)
+                    .saturating_add(rr.timeout_ns),
+            );
+            rr.next_attempt = rr.next_attempt.min(now);
+        }
+    }
+
     pub(super) fn interactive_open_branches(
         &mut self,
         owner: &str,
@@ -705,6 +917,14 @@ impl SessionCore {
         allow_attached: bool,
         now: Mono,
     ) -> Result<PyDict, PyDict> {
+        // issue 325（BC-38 R1、R3）：開機週期內帶 allow_attached → boot_interrupt 救援 lease；沒有開機週期狀態的 READY
+        // （R2）、不帶 allow_attached 與 human owner（R9）照舊：lease 期間的保護只給 agent 的救援 lease。
+        if allow_attached
+            && !owner.starts_with("human:")
+            && (self.ready_boot_cycle(now) || self.state == SessionState::Recovering)
+        {
+            return self.boot_interrupt_open(owner, timeout_s, now);
+        }
         if self.state == SessionState::Ready {
             // #56：tick 到期還原的 hold 期間回 SESSION_INTERACTIVE_BUSY（Python 此時前景 token 未持有）。
             if self.tick_close_hold.is_some() {
@@ -968,11 +1188,11 @@ impl SessionCore {
             Ok(id) => id,
             Err(busy) => return busy,
         };
+        // C2（BC-47）：READY 時的佇列沖刷與解除註冊由 `set_state` 處理。
         self.set_state(SessionState::Attached, now);
         self.set_last_error(Some("REBOOTING".to_string()), None);
         self.recovering = false;
         self.pending_auto_login = false;
-        self.on_detached_flush();
         pydict! {
             "ok" => true,
             "execution_mode" => "interactive",
@@ -987,7 +1207,7 @@ impl SessionCore {
     // ---------------- console_detach／console_list ----------------
 
     /// `session.vtty_path = bridge.vtty_path`（primary 的 slave path；D-20 快取更新點）。
-    fn recompute_vtty_cache(&mut self) {
+    pub(super) fn recompute_vtty_cache(&mut self) {
         self.human.vtty_cache = self
             .human
             .primary_client_id

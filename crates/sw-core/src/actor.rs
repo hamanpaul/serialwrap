@@ -18,25 +18,25 @@ use sw_pal::traits::Clock;
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::PyDict;
 
-use crate::mailbox::{ControlEvent, DataEvent, Mailbox, MailboxItem, TimerEvent};
+use crate::mailbox::{ControlEvent, ControlSender, DataEvent, Mailbox, MailboxItem, TimerEvent};
 use crate::session_core::{Effect, SessionCore, SessionRequest};
 use crate::uart_bridge::ActorDispatchGate;
 
 /// actor 的外部控制代碼（RPC 分派與測試共用）。
 pub struct ActorHandle {
-    pub control: Sender<ControlEvent>,
-    pub safety: Sender<ControlEvent>,
-    pub data: Sender<DataEvent>,
+    pub control: ControlSender,
+    pub safety: ControlSender,
+    pub data: crate::mailbox::DataSender,
     pub join: JoinHandle<()>,
     /// 測試用（Task 12b）：事件延遲探針（`resource_limits.event_latency.l1_bound`）。
     #[cfg(feature = "test-fakes")]
     pub probe: Arc<ActorLatencyProbe>,
     /// 測試用：觀察 mailbox data lane 積壓，不取走事件。
     #[cfg(feature = "test-fakes")]
-    pub data_observer: Receiver<DataEvent>,
+    pub data_observer: crate::mailbox::DataReceiver,
     /// 測試用：觀察 safety lane 積壓，不取走事件。
     #[cfg(feature = "test-fakes")]
-    pub safety_observer: Receiver<ControlEvent>,
+    pub safety_observer: crate::mailbox::ControlReceiver,
 }
 
 /// 測試用（Task 12b）：記錄非 data 事件「在 lane 中等待期間」actor 又處理了幾個 data item。
@@ -54,6 +54,8 @@ pub struct ActorLatencyProbe {
     human_tx_completed_handled: AtomicU64,
     /// issue 364（唯讀觀察）：actor 計時器清單中目前排定的 `HumanGateExpiry` 筆數。
     human_gate_timers_scheduled: AtomicUsize,
+    /// issue 415（唯讀觀察）：排定中最早的 `HumanGateExpiry` 時刻加 1（0＝沒有；`Default` 的初值即為沒有）。
+    human_gate_timer_at: AtomicU64,
 }
 
 #[cfg(feature = "test-fakes")]
@@ -170,6 +172,11 @@ impl ActorLatencyProbe {
     /// 已分派的次數見 `entries("HumanGateExpiry")`。
     pub fn human_gate_timers_scheduled(&self) -> usize {
         self.human_gate_timers_scheduled.load(Ordering::Acquire)
+    }
+
+    /// 測試用（issue 415，唯讀）：排定中最早的 `HumanGateExpiry` 時刻；更新時點同 [`Self::human_gate_timers_scheduled`]。
+    pub fn human_gate_timer_at(&self) -> Option<u64> {
+        self.human_gate_timer_at.load(Ordering::Acquire).checked_sub(1)
     }
 
     /// 指定標籤的紀錄（`Release`、`CancelQueued`、`LeaseExpiry`、`Shutdown`、`WorkerStopped`、`Request`、`Timer`、`Tick`、`Control`）。
@@ -470,7 +477,7 @@ pub trait EffectExecutor: Send {
     fn prepare_effects(&mut self, _effects: &[Effect]) {}
     /// 釋放沒有轉交給 effect 的暫存 guard（例如 event 未產生 HumanTx 或 transition panic）。
     fn finish_event(&mut self) {}
-    fn execute(&mut self, e: Effect, tx: &Sender<ControlEvent>, safety: &Sender<ControlEvent>);
+    fn execute(&mut self, e: Effect, tx: &ControlSender, safety: &ControlSender);
     /// S2-PAR-wp510r R1: 效果立即回饋佇列（executor 推回的事件先於下一次 mailbox 收取被處理）。
     ///
     /// 預設實作：沒有保管帳本的 executor 對 `ClaimByIdForRelease`（S2-PAR-wp510r 第 15 項）回空認領（by_id 上沒有其他
@@ -478,8 +485,8 @@ pub trait EffectExecutor: Send {
     fn execute_with_feedback(
         &mut self,
         e: Effect,
-        tx: &Sender<ControlEvent>,
-        safety: &Sender<ControlEvent>,
+        tx: &ControlSender,
+        safety: &ControlSender,
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         if let Effect::ClaimByIdForRelease { by_id, .. } = e {
@@ -642,6 +649,16 @@ pub fn try_spawn_actor_with_reaper(
                         .iter()
                         .filter(|(_, ev)| matches!(ev, TimerEvent::HumanGateExpiry { .. }))
                         .count(),
+                    Ordering::Release,
+                );
+                #[cfg(feature = "test-fakes")]
+                thread_probe.human_gate_timer_at.store(
+                    timers
+                        .iter()
+                        .filter(|(_, ev)| matches!(ev, TimerEvent::HumanGateExpiry { .. }))
+                        .map(|(at, _)| *at)
+                        .min()
+                        .map_or(0, |at| at.saturating_add(1)),
                     Ordering::Release,
                 );
 
@@ -908,8 +925,8 @@ fn dispatch(
     core: &mut SessionCore,
     item: MailboxItem,
     now: u64,
-    control: &Sender<ControlEvent>,
-    safety: &Sender<ControlEvent>,
+    control: &ControlSender,
+    safety: &ControlSender,
     clock: &Arc<dyn Clock>,
     exec: &mut Box<dyn EffectExecutor>,
     timers: &mut Vec<(u64, TimerEvent)>,
@@ -1042,7 +1059,8 @@ fn dispatch(
             MailboxItem::Data(
                 DataEvent::UartRxChunk { .. }
                 | DataEvent::ConsoleInputBytes { .. }
-                | DataEvent::ConsoleDisconnected { .. },
+                | DataEvent::ConsoleDisconnected { .. }
+                | DataEvent::ConsoleInputBarrier { .. },
             )
             | MailboxItem::Control(
                 ControlEvent::EvictCapture { .. }

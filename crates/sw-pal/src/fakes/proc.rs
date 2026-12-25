@@ -177,9 +177,23 @@ pub struct FakeProcScan {
     current_uid: Mutex<Option<u32>>,
     uart_holders: Mutex<Option<Vec<HolderScan>>>,
     cgroups: Mutex<BTreeMap<u32, String>>,
+    /// 計畫 C1（Q6）：`serialwrapd_instances` 被呼叫的次數（原生版每次列舉整個 `/proc`）。
+    instances_calls: std::sync::atomic::AtomicU64,
+    /// 計畫 C1（Q6）：`multi_open_tty_holders` 被呼叫的次數（原生版每次先重新列舉 serialwrapd，即一次 `/proc` 掃描）。
+    multi_open_calls: std::sync::atomic::AtomicU64,
 }
 
 impl FakeProcScan {
+    /// 計畫 C1（Q6）：`serialwrapd_instances` 累計呼叫次數。
+    pub fn instances_calls(&self) -> u64 {
+        self.instances_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 計畫 C1（Q6）：`multi_open_tty_holders` 累計呼叫次數。
+    pub fn multi_open_calls(&self) -> u64 {
+        self.multi_open_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn new(v: Vec<DaemonProc>) -> Arc<Self> {
         Arc::new(Self {
             base: Mutex::new(v),
@@ -392,8 +406,24 @@ impl FakeProcScan {
     }
 }
 
+impl FakeProcScan {
+    /// `multi_open_tty_holders` 的結果：已設定 `multi_open_holders` 時用它，否則沿用 `serialwrapd_tty_holders`。
+    fn multi_open_result(&self, paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        let preset = self
+            .multi_open_holders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match preset {
+            Some(v) => v,
+            None => self.serialwrapd_tty_holders(paths),
+        }
+    }
+}
+
 impl ProcScan for FakeProcScan {
     fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
+        self.instances_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.apply_replacement();
         if *self.failing.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(ScanFailure);
@@ -446,15 +476,13 @@ impl ProcScan for FakeProcScan {
     }
 
     fn multi_open_tty_holders(&self, paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
-        let preset = self
-            .multi_open_holders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        match preset {
-            Some(v) => v,
-            None => self.serialwrapd_tty_holders(paths),
-        }
+        self.multi_open_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.multi_open_result(paths)
+    }
+
+    /// 結果與 `multi_open_tty_holders` 相同，但不計入 `multi_open_calls`（原生版不重新列舉 `/proc`）。
+    fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        self.multi_open_result(paths)
     }
 
     fn pid_alive(&self, pid: u32) -> bool {

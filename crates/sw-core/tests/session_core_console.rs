@@ -387,11 +387,27 @@ fn drain_phase1_resets_console_state_keeps_consoles() {
     assert_eq!(h.core.retained_human_owner(), Some("human:c1"));
 }
 
+/// issue 329（BC-39 L1）：外部沒人開著（已過 attach grace、RPC 快照看不到 holder）的 PTY console 在 Release 照舊關閉。
+/// 有人開著的保留情境見 `i329_release_keeps_pty.rs`。
+fn make_unheld_past_grace(h: &mut CoreHarness) {
+    h.advance(std::time::Duration::from_secs(3));
+    let now = sw_pal::traits::Clock::mono_ns(&*h.clock);
+    h.feed(ControlEvent::ConsoleScan {
+        scan: sw_core::human_console::ConsoleScanSnapshot {
+            held: Some(Default::default()),
+            taken_at: now,
+        },
+        source: sw_core::human_console::ScanSource::Rpc,
+    });
+}
+
 #[test]
 fn release_phase1_closes_all_consoles() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_ready();
-    h.attach_pty_console("c1", true);
+    h.attach_pty_console("c1", false);
+    make_unheld_past_grace(&mut h);
+    assert!(h.core.human_console().consoles.contains_key("c1"));
     let (rx, fx) = h.rpc_deferred(SessionRequest::Release {
         source: "agent".into(),
         reason: PyValue::Null,
@@ -946,11 +962,13 @@ fn sentinel_registered_in_same_event_as_adopt() {
 }
 
 /// Medium（e2e8a57）：Release 後 SessionPublic 的 vtty 為 null（Python release 關閉全部 console，vtty_path=None）。
+/// issue 329（BC-39 L1）：只限沒人開著的 console；有人開著而保留時 vtty 指向保留的 primary（`i329_release_keeps_pty.rs`）。
 #[test]
 fn release_clears_public_vtty() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_ready();
-    h.attach_pty_console("c1", true);
+    h.attach_pty_console("c1", false);
+    make_unheld_past_grace(&mut h);
     h.begin_stop(StopKind::Release);
     let st = h.rpc(SessionRequest::GetState).unwrap();
     let PyValue::Dict(session) = &st["session"] else {

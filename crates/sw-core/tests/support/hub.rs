@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
 use sw_core::human_console::hub::{spawn_hub, HubCmd, HubHandle, HubStatus, HubTap, StallGate};
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_pal::fakes::clock::FakeClock;
@@ -27,7 +26,7 @@ pub struct HubHarness {
     /// data pump 已觀察到 blocked 並停在 `recv` 之外。
     paused: Arc<AtomicBool>,
     /// block 時填滿 data channel 的入口（佔位事件）。
-    data_fill: crossbeam_channel::Sender<DataEvent>,
+    data_fill: sw_core::mailbox::DataSender,
     pumps_stop: Arc<AtomicBool>,
     tap: HubTap,
     reader_warnings: Arc<Mutex<Vec<String>>>,
@@ -47,8 +46,31 @@ impl Drop for HubHarness {
 /// `block_mailbox` 佔位事件的 client id（不會與 12-hex client id 衝突）。
 const FILL_CID: &str = "__mailbox_fill__";
 
+/// `pump` 可讀的接收端（crossbeam 原生通道與 0.5.3 D1 的 lane 包裝）。
+trait PumpRecv<T>: Send + 'static {
+    fn recv_for(&self, timeout: Duration) -> Option<T>;
+}
+
+impl<T: Send + 'static> PumpRecv<T> for crossbeam_channel::Receiver<T> {
+    fn recv_for(&self, timeout: Duration) -> Option<T> {
+        self.recv_timeout(timeout).ok()
+    }
+}
+
+impl<T: Send + 'static> PumpRecv<T> for sw_core::lane::BoxReceiver<T> {
+    fn recv_for(&self, timeout: Duration) -> Option<T> {
+        self.recv_timeout(timeout).ok()
+    }
+}
+
+impl<T: Send + 'static> PumpRecv<T> for sw_core::lane::GatedReceiver<T> {
+    fn recv_for(&self, timeout: Duration) -> Option<T> {
+        self.recv_timeout(timeout).ok()
+    }
+}
+
 fn pump<T: Send + 'static>(
-    rx: crossbeam_channel::Receiver<T>,
+    rx: impl PumpRecv<T>,
     sink: Arc<Mutex<Vec<T>>>,
     blocked: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -62,7 +84,7 @@ fn pump<T: Send + 'static>(
                 continue;
             }
             paused.store(false, Ordering::Release);
-            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(2)) {
+            if let Some(ev) = rx.recv_for(Duration::from_millis(2)) {
                 sink.lock().unwrap().push(ev);
             }
         }
@@ -77,8 +99,8 @@ impl HubHarness {
             .console(Arc::new(fake.clone()))
             .clock(clock.clone())
             .build();
-        let (ctl_tx, ctl_rx) = bounded::<ControlEvent>(1);
-        let (data_tx, data_rx) = bounded::<DataEvent>(1);
+        let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(1);
+        let (data_tx, data_rx) = sw_core::mailbox::data_channel(1);
         let data_fill = data_tx.clone();
         let control = Arc::new(Mutex::new(Vec::new()));
         let data = Arc::new(Mutex::new(Vec::new()));
@@ -359,6 +381,10 @@ fn clone_data(e: &DataEvent) -> DataEvent {
         } => DataEvent::ConsoleDisconnected {
             client_id: client_id.clone(),
             client_lifetime: *client_lifetime,
+        },
+        DataEvent::ConsoleInputBarrier { token, dropped } => DataEvent::ConsoleInputBarrier {
+            token: *token,
+            dropped: dropped.clone(),
         },
         #[cfg(feature = "test-fakes")]
         DataEvent::TestBarrier { reply } => DataEvent::TestBarrier {

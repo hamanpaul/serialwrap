@@ -71,12 +71,12 @@ const PASSWORD_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt
 /// 以 `h.clock` 建立、接在受控時鐘測試台旁的 ConsoleHub（PTY 替身）；drop 時讓 hub thread 結束。
 struct GuardHub {
     hub: HubHandle,
-    control: crossbeam_channel::Receiver<ControlEvent>,
+    control: sw_core::mailbox::ControlReceiver,
 }
 
 impl GuardHub {
     fn spawn(h: &ActorRig, fake: &FakeConsoleFactory) -> GuardHub {
-        let (control_tx, control) = crossbeam_channel::unbounded();
+        let (control_tx, control) = sw_core::mailbox::control_channel_unbounded();
         let input_epoch = Arc::new(AtomicU64::new(h.fence.with(|f| f.input_epoch)));
         let hub = spawn_hub_with(
             "COM0".into(),
@@ -819,10 +819,13 @@ fn i355_orphan_secret_masked() {
             human_tx_rows(h).iter().any(|r| row_payload(r).ends_with(b"echo P\r"))
         });
         h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
-        // 板子回顯密碼（明文）與一般輸出；等 RX 已處理且 human 行結案（明確事件）。
+        // 板子回顯密碼（明文）與一般輸出；等 RX 已處理且 human 行結案（明確事件）。issue 415（BC-27）：prompt 之後
+        // 靜置滿 Q 才結清，時鐘推進 Q。
         let mut echo = SECRET.to_vec();
         echo.extend_from_slice(b"\r\nroot@t:/# echo P\r\nP\r\nroot@t:/# ");
+        let tp = h.clock.mono_ns();
         h.inject_rx_reader_processed(&echo);
+        advance_to(h, tp + sw_core::line_quiet::quiet_ns(115_200, 8, false, 1));
         h.wait_for("human 行結案", |h| !h.rx.human_tx_state().pending_human);
         h.wait_for("觀察 console 已收到回顯", |_| observer.written().ends_with(b"P\r\nroot@t:/# "));
         let _ = h.get_state();

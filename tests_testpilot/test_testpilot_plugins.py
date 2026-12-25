@@ -937,7 +937,7 @@ def test_reliability_cli_unhandled_teardown_exception_exits_nonzero_and_reports_
 def test_regression_cli_list_plugins_and_cases_zero_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
-    """432 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 49 個 case。"""
+    """432 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 51 個 case。"""
     from serialwrap_regression import core as reg_core
 
     monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(REPO_ROOT / "reliability" / "serialwrap_reliability" / "testbed.yaml.example"))
@@ -954,7 +954,7 @@ def test_regression_cli_list_plugins_and_cases_zero_warnings(
     res_cases = runner.invoke(tp_cli.main, ["--root", str(tmp_path), "list-cases", "serialwrap_regression"])
     assert res_cases.exit_code == 0, res_cases.output
     all_ids = [case.id for case in reg_core.load_registry()]
-    assert len(all_ids) == 49
+    assert len(all_ids) == 51
     for cid in all_ids:
         assert cid in res_cases.output, cid
 
@@ -962,7 +962,7 @@ def test_regression_cli_list_plugins_and_cases_zero_warnings(
 def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """N1／432 AC#3：預設執行排除 19 支未解鎖破壞性案例且 30 支非破壞性全過 → exit 0；--case 點名未解鎖破壞性 → exit 3。"""
+    """N1／432 AC#3：預設執行排除 21 支未解鎖破壞性案例且 30 支非破壞性全過 → exit 0；--case 點名未解鎖破壞性 → exit 3。"""
     from realhw import harness
     from serialwrap_regression import core as reg_core
 
@@ -975,7 +975,7 @@ def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_ra
     all_cases = reg_core.load_registry()
     nondestructive_ids = {c.id for c in all_cases if not c.destructive}
     destructive_ids = {c.id for c in all_cases if c.destructive}
-    assert len(all_cases) == 49 and len(destructive_ids) > 0
+    assert len(all_cases) == 51 and len(destructive_ids) > 0
 
     try:
         res_default = CliRunner().invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r-def")), "run", "serialwrap_regression"])

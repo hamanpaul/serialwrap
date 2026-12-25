@@ -14,7 +14,7 @@
 #   - s24-*（P8 Task 1）：suite 新增 rust-l1、family 新增 S24（schema 列舉只增不改）；SC-33 依 OD-79 撤回，原列 SC-33 的案例改列 SC-03；
 #     s24-xfer-abort-on-release 依 OD-62 比照 BC-03；source_ref／evidence 中尚未建立的節點由承接 Task 依此命名建立。
 schema_version: 1
-revision: 2026-12-06.1
+revision: 2026-12-25.2
 spec: docs/rust-refactor/serialwrap-rust-spec-final.md
 invariant_ids: [zero_tx_on_reject, no_forbidden_interleave, no_stale_context_replay, no_reopen_before_handoff, no_auto_resend, insufficient_evidence_not_pass]
 features:
@@ -845,6 +845,56 @@ cases:
   necessity: conditional
   issues: ['#130']
   behavior_changes: []
+  destructive: true
+  expected: PASS
+  sentinel: null
+  evidence: [report.json, report.md]
+  implemented_by: existing
+  cross_slice_reason: null
+- case_id: f9-uboot-interrupt-not-ready
+  suite: regression
+  source_ref: regression/serialwrap_regression/cases/f09_boot_uboot.py:548
+  family: F9
+  title: 中斷 autoboot 停在 U-Boot 時不得判 READY，離開後自動回 READY
+  contract: '#326：板子停在 bootloader prompt 時 session 收斂為 ATTACHED＋BOOTLOADER_STUCK，不得判 READY，daemon 不得把 post_login_cmd 或 ready probe 送進 bootloader；reset 離開並開機完成後自動回 READY，且能證明真的重開過。'
+  invariants: [zero_tx_on_reject, insufficient_evidence_not_pass]
+  layer: L2
+  platforms: [linux, windows]
+  windows_status: gap
+  windows_gap_reason: human console 前端以 POSIX PTY（minicom）驅動，Windows 沒有對應的自動化前端
+  capabilities: [physical_uart, uboot_board]
+  cli_stage: 1A
+  daemon_slice: '2.3'
+  stage0_required: false
+  prerequisites: [quiet_gate_min, quiet_reconfirm]
+  necessity: conditional
+  issues: ['#326']
+  behavior_changes: [BC-37]
+  destructive: true
+  expected: PASS
+  sentinel: null
+  evidence: [report.json, report.md]
+  implemented_by: existing
+  cross_slice_reason: null
+- case_id: f9-reboot-boot-interrupt-lease
+  suite: regression
+  source_ref: regression/serialwrap_regression/cases/f09_boot_uboot.py:739
+  family: F9
+  title: agent 送 reboot 後以 boot_interrupt lease 中斷 autoboot，結束後收斂為 BOOTLOADER_STUCK
+  contract: '#325：開機週期內 interactive-open --allow-attached 回 recovery_mode／boot_interrupt；banner 與倒數行不撤銷 lease；lease 期間與結束後停在 bootloader 時 daemon 零 TX，收斂為 ATTACHED＋BOOTLOADER_STUCK；離開後自動回 READY。'
+  invariants: [zero_tx_on_reject, insufficient_evidence_not_pass]
+  layer: L2
+  platforms: [linux, windows]
+  windows_status: gap
+  windows_gap_reason: 案例需要可重開並可中斷 autoboot 的實體板；Windows 測試台目前沒有這類板子
+  capabilities: [physical_uart, uboot_board]
+  cli_stage: 1A
+  daemon_slice: '2.3'
+  stage0_required: false
+  prerequisites: [quiet_gate_min, quiet_reconfirm]
+  necessity: conditional
+  issues: ['#325']
+  behavior_changes: [BC-38]
   destructive: true
   expected: PASS
   sentinel: null

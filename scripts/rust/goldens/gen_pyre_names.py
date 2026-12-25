@@ -87,6 +87,8 @@ def build(names: dict[str, int]) -> tuple[list[tuple[int, int]], list[tuple[byte
     for name, codepoint in names.items():
         if NAME_RE.fullmatch(name) is None:
             raise SystemExit(f"名稱含表外字元或空白結構不符：{name!r}")
+        if not (0 <= codepoint <= 0x10FFFF) or 0xD800 <= codepoint <= 0xDFFF:
+            raise SystemExit(f"碼位不是合法 Unicode scalar value（surrogate 或超界）：{name} U+{codepoint:X}")
         if name.startswith(CJK_PREFIX):
             if name[len(CJK_PREFIX):] != f"{codepoint:X}":
                 raise SystemExit(f"CJK 名稱與碼位不符：{name}")
@@ -96,8 +98,6 @@ def build(names: dict[str, int]) -> tuple[list[tuple[int, int]], list[tuple[byte
                 raise SystemExit(f"韓文音節名稱與碼位不符：{name}")
             hangul[codepoint] = name
         else:
-            if not 0 <= codepoint <= 0x10FFFF:
-                raise SystemExit(f"碼位超出 Unicode：{name} U+{codepoint:X}")
             exact.append((name.encode("ascii"), codepoint))
     if len(hangul) != 11172:
         raise SystemExit(f"韓文音節應有 11,172 個，實際 {len(hangul)}")

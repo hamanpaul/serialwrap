@@ -61,6 +61,24 @@ def _run(observer, sw, out: Path, *, interval_s: float = 0.05, duration_s: float
                                  duration_s=duration_s, **kwargs)
 
 
+class _VirtualStop:
+    """以虛擬時鐘等待的停止旗標：每次等待把時鐘往前推，等滿 ``rounds`` 次後停止。取樣次數因此固定，不受主機快慢影響。"""
+
+    def __init__(self, observer, monkeypatch, *, rounds: int):
+        self.now = 0.0
+        self.waits = 0
+        self.rounds = rounds
+        monkeypatch.setattr(observer.time, "monotonic", lambda: self.now)
+
+    def is_set(self):
+        return self.waits >= self.rounds
+
+    def wait(self, timeout):
+        self.now += timeout
+        self.waits += 1
+        return self.is_set()
+
+
 def _read_rows(path: Path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
 
@@ -122,14 +140,13 @@ def test_observer_writes_samples(tmp_path, monkeypatch):
     assert all("wall_ts" in row and "pid" in row["daemon"] and "sessions" in row for row in samples)
 
 
-def test_observer_survives_rpc_error(tmp_path):
+def test_observer_survives_rpc_error(tmp_path, monkeypatch):
     observer = _observer()
     out = tmp_path / "observer.ndjson"
-    _run(observer, StubSwCli(fail_on_daemon_call=2), out)
-    rows = _read_rows(out)
-    failed = [row for row in rows if row.get("kind") == "sample" and row["daemon"].get("ok") is False]
-    assert failed
-    assert len([row for row in rows if row.get("kind") == "sample"]) >= 4
+    _run(observer, StubSwCli(fail_on_daemon_call=2), out, duration_s=None,
+         stop=_VirtualStop(observer, monkeypatch, rounds=6))
+    samples = [row for row in _read_rows(out) if row.get("kind") == "sample"]
+    assert [row["daemon"].get("ok") for row in samples] == [True, False, True, True, True, True]
 
 
 def test_observer_header_supervision():
@@ -158,8 +175,8 @@ def test_observer_windows_excl_probes(tmp_path, monkeypatch):
 
     monkeypatch.setattr(observer, "second_open_probe", fake_probe, raising=False)
     out = tmp_path / "observer.ndjson"
-    # 即時性測試：hosted Windows 排程粒度粗，時間窗要留足讓 4 次探測跑完，斷言門檻不變
-    _run(observer, sw, out, interval_s=0.05, duration_s=1.0,
+    _run(observer, sw, out, interval_s=0.05, duration_s=None,
+         stop=_VirtualStop(observer, monkeypatch, rounds=6),
          excl_dir=tmp_path, excl_probe_interval_s=0.05)
     probes = _read_rows(tmp_path / "probes.ndjson")
     assert all(sum(row.get("com") == com and row.get("kind") == "excl_probe" for row in probes) >= 4

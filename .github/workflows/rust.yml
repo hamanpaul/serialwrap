@@ -86,6 +86,20 @@ jobs:
         if: ${{ !cancelled() }}
         # 被標成 #[ignore] 的測試必須逐支列在 cargo_ignored.json 並附理由；多一支少一支都失敗。
         run: python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log --expect-ignored scripts/ci/cargo_ignored.json -- --workspace --all-features
+      - name: "cargo test（Linux，PikeVM 引擎：sw-proto）"
+        if: ${{ !cancelled() }}
+        # v053 R4：同一套 pyre_*、redos、golden 測試在兩種 regex 引擎下各跑一次。上面的 --workspace --all-features 會把 daemon 的
+        # lazy DFA 併進 sw-proto（cargo 合併特徵），所以 CLI 出貨的組合（只留 PikeVM）要單獨解析再跑一次。輸出另存別的檔，
+        # 不併入「每支恰好執行一次」的核對（那一步只看上一輪）。CI 時間增加：重編 sw-proto 與 regex 相依一次，加上它的測試約數十秒。
+        run: |
+          mkdir -p target/ci-cargo
+          set -o pipefail
+          cargo test --locked -p sw-proto --features test-fakes --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test-pikevm.log
+      - name: "cargo test（Linux，放慢 actor：session 收斂的 manager 窮舉）"
+        if: ${{ !cancelled() }}
+        # V053-60e79db-2：每格放慢 actor 10 ms。「裝置事件已由 manager 處理、actor 晚一步才輪到」的順序在預設時序下撞不到，只在忙碌
+        # 主機偶發；這裡固定跑一次。不併入「每支恰好執行一次」的核對（那一步只看 --workspace 那一輪）。CI 時間增加約 7～10 分鐘。
+        run: SERIALWRAP_TEST_SETTLE_DELAY_MS=actor=10 cargo test --locked -p sw-core --features test-fakes --test v053_single_handle -- v053_convergence_manager_exhaustive
       - name: "錯誤碼生成檔與 contracts 一致性"
         if: ${{ !cancelled() }}
         run: python3 scripts/rust/gen_error_codes.py --check

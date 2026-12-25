@@ -51,7 +51,7 @@ fn wp510r_i24_actor_tick_and_get_state_do_not_wait_for_custody_query() {
             }
             None
         }
-        fn execute(&mut self, effect: sw_core::session_core::Effect, _: &crossbeam_channel::Sender<ControlEvent>, _: &crossbeam_channel::Sender<ControlEvent>) {
+        fn execute(&mut self, effect: sw_core::session_core::Effect, _: &sw_core::mailbox::ControlSender, _: &sw_core::mailbox::ControlSender) {
             if let sw_core::session_core::Effect::Reply(reply, result) = effect { let _ = reply.send(result); }
         }
     }
@@ -328,14 +328,14 @@ fn test_reaper_worker_stopped_separate_handle_and_evidence() {
 #[test]
 fn test_reaper_drain_data_barrier_not_confirmed_and_expires() {
     let (_reaper_cmd_tx, reaper_cmd_rx) = unbounded();
-    let (reaper_event_tx, reaper_event_rx) = unbounded();
+    let (reaper_event_tx, reaper_event_rx) = sw_core::mailbox::control_channel_unbounded();
 
     struct DummyCb;
     impl ReaperCallback for DummyCb {
         fn handle_cmd(
             &self,
             _cmd: ReaperCmd,
-            _event_tx: &crossbeam_channel::Sender<ControlEvent>,
+            _event_tx: &sw_core::mailbox::ControlSender,
         ) -> usize {
             0
         }
@@ -378,7 +378,7 @@ fn wp510r_r19_reaper_timeout_detach_does_not_spin_and_still_settles_receipt() {
         fn handle_cmd(
             &self,
             _cmd: ReaperCmd,
-            _event_tx: &crossbeam_channel::Sender<ControlEvent>,
+            _event_tx: &sw_core::mailbox::ControlSender,
         ) -> usize {
             1
         }
@@ -391,7 +391,7 @@ fn wp510r_r19_reaper_timeout_detach_does_not_spin_and_still_settles_receipt() {
     }
 
     let (cmd_tx, cmd_rx) = unbounded();
-    let (event_tx, event_rx) = unbounded();
+    let (event_tx, event_rx) = sw_core::mailbox::control_channel_unbounded();
     let (settled_tx, settled_rx) = bounded(1);
     let mut reaper = ReaperThread::start(
         cmd_rx,
@@ -514,8 +514,8 @@ fn test_exit_reclaim_triggers_on_normal_exit_panic_and_unwind_but_not_spawn_fail
             fn execute(
                 &mut self,
                 _effect: sw_core::session_core::Effect,
-                _control: &crossbeam_channel::Sender<ControlEvent>,
-                _safety: &crossbeam_channel::Sender<ControlEvent>,
+                _control: &sw_core::mailbox::ControlSender,
+                _safety: &sw_core::mailbox::ControlSender,
             ) {
                 panic!("unwind inside actor thread closure");
             }
@@ -693,7 +693,7 @@ fn wp510r_i25_ignored_device_attached_does_not_overwrite_diagnostic_path() {
 fn wp510r_i25_deliverer_does_not_retry_before_backoff_deadline() {
     let t0 = Instant::now();
     let mut deliverer = Deliverer::default();
-    let (tx, rx) = bounded(1);
+    let (tx, rx) = sw_core::mailbox::control_channel(1);
     deliverer.add_obligation_at("COM0", "by-id", "/fake/old", 7, ActorId::for_test(1), t0);
     tx.send(ControlEvent::Tick).unwrap();
     assert_eq!(deliverer.step_delivery("COM0", ActorId::for_test(1), &tx, t0), DeliveryStepResult::Backoff);
@@ -714,7 +714,7 @@ fn wp510r_i25_deliverer_does_not_retry_before_backoff_deadline() {
 
 #[test]
 fn test_deliverer_backoff_cancellation_freeze_and_timeout() {
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
     let gate = Arc::new(AdmissionGate::new());
     let mut deliverer = Deliverer::new(gate.clone());
 
@@ -785,7 +785,7 @@ fn test_deliverer_pending_duration_excluded_from_30s_timeout() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM1";
     let by_id = "by-id-freeze";
@@ -837,7 +837,7 @@ fn test_deliverer_unaccounted_open_duration_before_freeze_leads_to_timeout() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM1";
     let by_id = "by-id-freeze-unaccounted";
@@ -889,7 +889,7 @@ fn test_deliverer_delayed_poll_after_thaw_leads_to_timeout() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM2";
     let by_id = "by-id-freeze-delayed-poll";
@@ -938,7 +938,7 @@ fn test_deliverer_delayed_first_pending_poll_does_not_timeout_prematurely() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM3";
     let by_id = "by-id-freeze-delayed-first-poll";
@@ -994,7 +994,7 @@ fn test_deliverer_multiple_freeze_thaw_cycles() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid1 = "COM10";
     let by_id1 = "by-id-multi-freeze-1";
@@ -1052,7 +1052,7 @@ fn test_deliverer_obligation_created_during_pending() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     // t=10s 進入 Pending
     let t_10 = t0 + Duration::from_secs(10);
@@ -1104,7 +1104,7 @@ fn test_deliverer_obligation_cancelled_when_pending_becomes_permanent() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, _actor_rx) = bounded(1);
+    let (actor_tx, _actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM30";
     let by_id = "by-id-perm";
@@ -1134,7 +1134,7 @@ fn test_deliverer_times_out_when_effective_open_exceeds_30s() {
     let t0 = Instant::now();
     let gate = Arc::new(AdmissionGate::new());
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM40";
     let by_id = "by-id-pure-timeout";
@@ -1163,7 +1163,7 @@ fn test_deliverer_time_sample_before_freeze_thaw_interleave_times_out() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM50";
     let by_id = "by-id-sample-interleave";
@@ -1200,7 +1200,7 @@ fn test_deliverer_snapshot_before_freeze_thaw_interleave_times_out() {
     let clock = FakeInstantClock::new(t0);
     let gate = clock.gate();
     let mut deliverer = Deliverer::new(gate.clone());
-    let (actor_tx, actor_rx) = bounded(1);
+    let (actor_tx, actor_rx) = sw_core::mailbox::control_channel(1);
 
     let sid = "COM51";
     let by_id = "by-id-snapshot-interleave";
@@ -1389,7 +1389,7 @@ fn test_handle_actor_exited_takes_resources_and_produces_close_jobs() {
     assert!(dev_worker.is_open(), "serial device 應保持開啟");
 
     // 4b. 提供通道時：成功排空，驗證只 close 一次，收到配對回條並結算
-    let (reaper_event_tx, reaper_event_rx) = unbounded();
+    let (reaper_event_tx, reaper_event_rx) = sw_core::mailbox::control_channel_unbounded();
     let res_ok = returned_job.execute_and_settle(&mut ledger, Some(&reaper_event_tx));
     assert!(res_ok.is_ok(), "提供通道時執行應成功");
 
@@ -1546,7 +1546,7 @@ fn test_generation_inc_prevents_stale_command() {
 #[test]
 fn test_wait_for_rx_dispatch_distinguishes_disconnect_and_timeout() {
     // 1. Disconnected -> 回收者收到 DrainDataBarrier 丟棄 reply -> "回收者排空，無 actor 確認 RX dispatch"
-    let (safety_tx, safety_rx) = unbounded();
+    let (safety_tx, safety_rx) = sw_core::mailbox::control_channel_unbounded();
     let reaper_mock = std::thread::spawn(move || {
         if let Ok(ControlEvent::DrainDataBarrier { reply, expired, .. }) = safety_rx.recv() {
             expired.store(true, Ordering::Release);
@@ -1567,7 +1567,7 @@ fn test_wait_for_rx_dispatch_distinguishes_disconnect_and_timeout() {
     );
 
     // 2. Timeout -> "RX drain barrier 等待逾時，capture 順序未確認"
-    let (tx_timeout, _rx_timeout) = bounded(1); // 接收端不處理也不關閉
+    let (tx_timeout, _rx_timeout) = sw_core::mailbox::control_channel(1); // 接收端不處理也不關閉
     let err_timeout = sw_core::uart_bridge::wait_for_rx_dispatch_with_timeout_for_test(
         &tx_timeout,
         1,
@@ -2545,7 +2545,7 @@ fn test_dr1_f5_reclaim_drain_after_adopt_bridge_claim_unwind() {
     // AdoptBridge 取出後發生 unwind，Reclaim 守衛送出 reclaim 請求轉由回收者排空
     let jobs = ledger.claim_for_stop(actor, CustodyCancel::Release);
     assert_eq!(jobs.len(), 1);
-    let (reaper_tx, _reaper_rx) = crossbeam_channel::unbounded();
+    let (reaper_tx, _reaper_rx) = sw_core::mailbox::control_channel_unbounded();
     let term_opt = jobs.into_iter().next().unwrap().execute_and_settle(&mut ledger, Some(&reaper_tx)).unwrap();
     assert!(term_opt.is_none(), "DrainBridge 轉入 BridgeDraining，等待回條");
     let receipt = WorkerStoppedReceipt {

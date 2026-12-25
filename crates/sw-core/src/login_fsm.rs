@@ -107,6 +107,8 @@ pub(crate) fn retains_bridge_after_attach_failure(error: &str) -> bool {
             | "CONSOLE_UNLOCK_PROMPT_TIMEOUT"
             | "RX_FLOOD"
             | "TRANSPORT_STALL"
+            // issue 326（BC-37 U1）：停在 bootloader 時保留 bridge，交給 human console 處理。
+            | "BOOTLOADER_STUCK"
     )
 }
 
@@ -274,11 +276,23 @@ pub fn detect_template<'t>(
     send_command(io, "")?;
     io.clock.sleep(secs(probe_timeout_s));
     let snapshot = io.rx.tail(RX_TAIL_CHARS);
+    let candidates = || {
+        templates
+            .iter()
+            .filter(|tpl| tpl.platform != "passthrough" && !declared(&tpl.console_unlock_env))
+    };
+    // issue 326（BC-37 U4）：尾行是任一候選 template 的 bootloader 尾行時不選任何 template。
+    if candidates().any(|tpl| {
+        crate::quiet_gate::bootloader_tail(
+            &snapshot,
+            TemplatePatterns::for_template(tpl).bootloader_or_fallback(),
+        )
+        .is_some()
+    }) {
+        return Ok(None);
+    }
     let mut login_candidate = None;
-    for tpl in templates {
-        if tpl.platform == "passthrough" || declared(&tpl.console_unlock_env) {
-            continue;
-        }
+    for tpl in candidates() {
         let patterns = TemplatePatterns::for_template(tpl);
         match patterns.prompt.search_ok(&snapshot) {
             Some(true) => return Ok(Some(tpl)),
@@ -331,10 +345,10 @@ pub fn probe_ready(io: &LoginIo, p: &SessionProfile) -> LoginOutcome {
 fn probe_ready_inner(io: &LoginIo, p: &SessionProfile) -> Step<Option<String>> {
     if !probe_prompt(io, p)?.0 {
         let code = classify_non_ready_state(io, p).to_string();
-        return Ok(maybe_reclassify_flood(io, Some(code)));
+        return Ok(classify_failure(io, p, Some(code)));
     }
     let err = finalize_ready(io, p, None)?;
-    Ok(maybe_reclassify_flood(io, err))
+    Ok(classify_failure(io, p, err))
 }
 
 /// 完整登入：login → password → prompt → post_login_cmd → nonce 驗證；console unlock profile 改走
@@ -372,15 +386,54 @@ fn ensure_ready_inner(
         let (ok, err, observed_prompt) = maybe_login(io, p, auth, env, probe_step)?;
         login_prompt = observed_prompt;
         if err.is_some() {
-            return Ok(maybe_reclassify_flood(io, err));
+            return Ok(classify_failure(io, p, err));
         }
         if !ok {
             let code = prompt_timeout_error(&p.template.platform).to_string();
-            return Ok(maybe_reclassify_flood(io, Some(code)));
+            return Ok(classify_failure(io, p, Some(code)));
         }
     }
     let err = finalize_ready(io, p, login_prompt.as_deref())?;
-    Ok(maybe_reclassify_flood(io, err))
+    Ok(classify_failure(io, p, err))
+}
+
+/// issue 326（BC-37）：板子停在 bootloader 的失敗碼。
+pub const BOOTLOADER_STUCK: &str = "BOOTLOADER_STUCK";
+
+/// bootloader 尾行判斷所看的 RX 尾段字元數（與重探的 `_bootloader_evidence` 相同）。
+const BOOTLOADER_TAIL_CHARS: usize = 512;
+
+/// issue 326（BC-37）：目前視窗尾行是否為 bootloader 尾行（共用判斷 [`crate::quiet_gate::bootloader_tail`]）。
+/// passthrough（U8，例如 prompt 就是 `=> ` 的 `uboot-template`）不變；console unlock 流程另有
+/// `CONSOLE_UNLOCK_BOOTLOADER`，不套用。
+fn at_bootloader(io: &LoginIo, p: &SessionProfile) -> bool {
+    p.template.platform != "passthrough"
+        && !declared(&p.template.console_unlock_env)
+        && crate::reprobe::bootloader_evidence(&io.rx.tail(BOOTLOADER_TAIL_CHARS), p).is_some()
+}
+
+/// U1／U2：尾行是 bootloader 尾行就立即以 `BOOTLOADER_STUCK` 結束這次登入，不採用命中、不等逾時、不再送任何 TX。
+fn reject_bootloader_tail(io: &LoginIo, p: &SessionProfile) -> Step<()> {
+    if at_bootloader(io, p) {
+        return Err(LoginOutcome::NotReady(BOOTLOADER_STUCK.to_string()));
+    }
+    Ok(())
+}
+
+/// 失敗碼的最後分類：prompt／登入類的逾時與 `LOGIN_REQUIRED` 在尾行是 bootloader 尾行時改為 `BOOTLOADER_STUCK`（U5：
+/// 與自動重探同一個 last_error），其餘再照 #153 檢查 RX_FLOOD。
+fn classify_failure(io: &LoginIo, p: &SessionProfile, err: Option<String>) -> Option<String> {
+    let err = err.map(|code| {
+        let maskable = FLOOD_MASKABLE_ERRORS.contains(&code.as_str())
+            || is_prompt_timeout_error(&code)
+            || code == "LOGIN_REQUIRED";
+        if maskable && at_bootloader(io, p) {
+            BOOTLOADER_STUCK.to_string()
+        } else {
+            code
+        }
+    });
+    maybe_reclassify_flood(io, err)
 }
 
 /// 依 platform 回傳 prompt 逾時碼（bcm→BCM_PROMPT_TIMEOUT、shell→SHELL_PROMPT_TIMEOUT、其他→PRPL_PROMPT_TIMEOUT）。
@@ -509,6 +562,8 @@ fn finish(step: Step<Option<String>>, ensure: bool) -> LoginOutcome {
         Ok(None) => LoginOutcome::Ready,
         Ok(Some(code)) if ensure => LoginOutcome::Failed(code),
         Ok(Some(code)) => LoginOutcome::NotReady(code),
+        // issue 326：`reject_bootloader_tail` 中途結束時以 `NotReady` 傳遞，完整登入改回 `Failed`。
+        Err(LoginOutcome::NotReady(code)) if ensure => LoginOutcome::Failed(code),
         Err(outcome) => outcome,
     }
 }
@@ -615,6 +670,13 @@ fn send(io: &LoginIo, payload: &str, source: &str, log: bool) -> Step<()> {
 
 fn send_command(io: &LoginIo, cmd: &str) -> Step<()> {
     send(io, cmd, "system", true)
+}
+
+/// 登入步驟（帳號、`post_login_cmd`、ready probe）的 TX：送出前再看一次尾行（issue 326，BC-37 U2）——上一步命中之後、送出
+/// 之前到達的 bootloader prompt 也不得再收到任何登入步驟。
+fn send_step(io: &LoginIo, p: &SessionProfile, cmd: &str) -> Step<()> {
+    reject_bootloader_tail(io, p)?;
+    send_command(io, cmd)
 }
 
 fn send_secret(io: &LoginIo<'_>, secret: &str) -> Step<SecretEchoGuard> {
@@ -734,7 +796,17 @@ struct StepWait<'a> {
 
 /// 目前視窗（BC-26）之外，再逐一評估本步邊界之後每次 RX 發布結束時的視窗狀態（R361-1，BC-31）；READY 步另接受
 /// nonce 輸出行之後的 prompt 前綴（R361-2，BC-32）。
+///
+/// issue 326（BC-37 U1）：命中時目前視窗尾行是 bootloader 尾行就不採用，立即以 `BOOTLOADER_STUCK` 結束。
 fn wait_step(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool> {
+    let hit = wait_step_window(io, p, wait)?;
+    if hit {
+        reject_bootloader_tail(io, p)?;
+    }
+    Ok(hit)
+}
+
+fn wait_step_window(io: &LoginIo, p: &SessionProfile, wait: StepWait<'_>) -> Step<bool> {
     let timeout = secs(p.template.timeout_s);
     let Some(step) = wait.step else {
         return wait_regex_from(
@@ -790,6 +862,11 @@ fn probe_prompt(io: &LoginIo, p: &SessionProfile) -> Step<(bool, LoginStep<'stat
             kind: StepKind::Prompt,
         },
     )?;
+    // issue 326（BC-37 U2）：沒有命中也看尾行——第一個 probe 已看到 bootloader 尾行時不再送帳號、post_login_cmd 與
+    // ready probe。
+    if !ok {
+        reject_bootloader_tail(io, p)?;
+    }
     Ok((ok, step))
 }
 
@@ -821,7 +898,7 @@ fn finalize_ready(
             return Ok(Some("LOGIN_REQUIRED".into()));
         }
         let step = (!unlock).then(|| LoginStep::begin(io.rx, &t.post_login_cmd));
-        send_command(io, &t.post_login_cmd)?;
+        send_step(io, p, &t.post_login_cmd)?;
         let wait = StepWait {
             name: "post_login_prompt",
             pattern: &patterns.prompt,
@@ -852,7 +929,7 @@ fn finalize_ready(
     };
     let ready_step = LoginStep::begin(io.rx, &probe);
     let before_probe_offset = ready_step.boundary;
-    send_command(io, &probe)?;
+    send_step(io, p, &probe)?;
     let nonce_pattern = if unlock && t.ready_probe == DEFAULT_READY_PROBE {
         format!("(?m)^__READY__{}\\r?$", escape(&nonce))
     } else {
@@ -864,6 +941,8 @@ fn finalize_ready(
         }
         return Ok(Some("READY_NONCE_TIMEOUT".into()));
     }
+    // issue 326（BC-37 U1／U3）：bootloader 自己的 `echo` 也會印出 nonce 完整行；命中當下尾行是 bootloader 尾行就不採用。
+    reject_bootloader_tail(io, p)?;
     let wait = StepWait {
         name: "ready_prompt",
         pattern: &patterns.prompt,
@@ -956,7 +1035,7 @@ fn maybe_login(
         return Ok((false, Some("LOGIN_USER_REQUIRED".into()), None));
     };
     let user_step = LoginStep::begin(io.rx, &user);
-    send_command(io, &user)?;
+    send_step(io, p, &user)?;
     let timeout_code = prompt_timeout_error(&t.platform);
     let wait = StepWait {
         name: "password",
@@ -971,6 +1050,7 @@ fn maybe_login(
             Ok(password) => password,
             Err(code) => return Ok((false, Some(code.into()), None)),
         };
+        reject_bootloader_tail(io, p)?;
         let step = LoginStep::begin(io.rx, "");
         let guard = send_secret(io, &password)?;
         let from = guard.start_from();
@@ -1335,7 +1415,7 @@ mod issue311_tests {
         ));
         let fence = Fence::new();
         fence.with(|state| state.active_epoch = Some(EPOCH));
-        let (data_tx, data_rx) = crossbeam_channel::bounded(1);
+        let (data_tx, data_rx) = crate::mailbox::data_channel(1);
         data_tx
             .send(DataEvent::UartRxChunk {
                 epoch: EPOCH,
@@ -1345,7 +1425,7 @@ mod issue311_tests {
                 bytes: vec![0],
             })
             .expect("先填滿 data lane");
-        let (control_tx, control_rx) = crossbeam_channel::bounded::<ControlEvent>(16);
+        let (control_tx, control_rx) = crate::mailbox::control_channel(16);
         let worker = IoWorker::start(
             handle,
             IoWorkerArgs {

@@ -286,12 +286,12 @@ pub struct CoreHarness {
     scheduled: Vec<(Mono, TimerEvent)>,
     rx_seq: u64,
     wal_seq: u64,
-    data_tx: Sender<DataEvent>,
-    ctl_tx: Sender<ControlEvent>,
-    _keep: (Receiver<DataEvent>, Receiver<ControlEvent>),
+    data_tx: sw_core::mailbox::DataSender,
+    ctl_tx: sw_core::mailbox::ControlSender,
+    _keep: (sw_core::mailbox::DataReceiver, sw_core::mailbox::ControlReceiver),
     workers: HarnessWorkers,
-    finish_tx: Sender<ControlEvent>,
-    finish_rx: Receiver<ControlEvent>,
+    finish_tx: sw_core::mailbox::ControlSender,
+    finish_rx: sw_core::mailbox::ControlReceiver,
     last_stop: Option<(u64, StopId)>,
     wal_metas: Vec<PyDict>,
     defer_state_commits: bool,
@@ -309,11 +309,11 @@ pub struct CoreHarness {
 
 struct HarnessWorkers {
     items: HashMap<u64, IoWorker>,
-    finish_tx: Sender<ControlEvent>,
+    finish_tx: sw_core::mailbox::ControlSender,
 }
 
 impl HarnessWorkers {
-    fn new(finish_tx: Sender<ControlEvent>) -> HarnessWorkers {
+    fn new(finish_tx: sw_core::mailbox::ControlSender) -> HarnessWorkers {
         HarnessWorkers {
             items: HashMap::new(),
             finish_tx,
@@ -378,9 +378,9 @@ impl CoreHarness {
         let credential_files = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
         let files_for_read = Arc::clone(&credential_files);
         let wall_us = Arc::new(AtomicI64::new(START_WALL_US));
-        let (data_tx, data_rx) = bounded::<DataEvent>(1024);
-        let (ctl_tx, ctl_rx) = bounded::<ControlEvent>(256);
-        let (finish_tx, finish_rx) = bounded::<ControlEvent>(16);
+        let (data_tx, data_rx) = sw_core::mailbox::data_channel(1024);
+        let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(256);
+        let (finish_tx, finish_rx) = sw_core::mailbox::control_channel(16);
 
         let wall_for_iso = Arc::clone(&wall_us);
         let input_epoch_pub = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1057,7 +1057,7 @@ impl ReceiptBuilder<'_> {
 pub struct ReplyExec;
 
 impl sw_core::actor::EffectExecutor for ReplyExec {
-    fn execute(&mut self, e: Effect, _tx: &Sender<ControlEvent>, _safety: &Sender<ControlEvent>) {
+    fn execute(&mut self, e: Effect, _tx: &sw_core::mailbox::ControlSender, _safety: &sw_core::mailbox::ControlSender) {
         if let Effect::Reply(reply, result) = e {
             let _ = reply.try_send(result);
         }
@@ -1068,7 +1068,7 @@ impl sw_core::actor::EffectExecutor for ReplyExec {
 pub struct SilentExec;
 
 impl sw_core::actor::EffectExecutor for SilentExec {
-    fn execute(&mut self, _e: Effect, _tx: &Sender<ControlEvent>, _safety: &Sender<ControlEvent>) {}
+    fn execute(&mut self, _e: Effect, _tx: &sw_core::mailbox::ControlSender, _safety: &sw_core::mailbox::ControlSender) {}
 }
 
 /// 以指定 reason 組成 `WorkerStopped` 收據（BC-03 帳本為空、handle 已關閉）。
@@ -1235,7 +1235,7 @@ struct RigExec {
     fence: Arc<Fence>,
     epochs: Arc<EpochAllocator>,
     clock: Arc<FakeClock>,
-    data: Sender<DataEvent>,
+    data: sw_core::mailbox::DataSender,
     stderr: Arc<Mutex<Vec<String>>>,
     state: FakeStateStore,
     workers: HashMap<u64, IoWorker>,
@@ -1327,7 +1327,7 @@ impl EffectExecutor for RigExec {
         self.prepared_human_guards.clear();
     }
 
-    fn execute(&mut self, e: Effect, tx: &Sender<ControlEvent>, safety: &Sender<ControlEvent>) {
+    fn execute(&mut self, e: Effect, tx: &sw_core::mailbox::ControlSender, safety: &sw_core::mailbox::ControlSender) {
         match e {
             Effect::Reply(reply, result) => {
                 let _ = reply.try_send(result);
@@ -1584,6 +1584,20 @@ impl EffectExecutor for RigExec {
                     hub.close_all();
                 }
             }
+            Effect::ConsoleCloseAllExcept { keep } => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.close_all_except(&keep);
+                }
+            }
+            Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
+                Some(hub) => hub.input_barrier(token),
+                None => {
+                    let _ = self.data.try_send(DataEvent::ConsoleInputBarrier {
+                        token,
+                        dropped: Vec::new(),
+                    });
+                }
+            },
             Effect::ConsoleAdopt {
                 token,
                 client_id,
@@ -1908,6 +1922,14 @@ impl ActorRig {
         )
     }
 
+    /// 0.5.3 D2：附 ConsoleHub 並注入共用的 background capture 索引（落地檔目錄掛在索引上）。
+    pub fn new_with_hub_and_bg_index(
+        profile_yaml: &str,
+        bg_index: Arc<sw_core::capture::BackgroundIndex>,
+    ) -> ActorRig {
+        ActorRig::new_inner(profile_yaml, |_| {}, true, bg_index, 67_108_864)
+    }
+
     /// issue 355 D10：附 ConsoleHub（reader 的 RX 經 hub 送到 console）且時鐘只由測試推進的 actor rig。
     pub fn new_with_hub_controlled_clock(profile_yaml: &str) -> ActorRig {
         Self::new_inner_with_clock(
@@ -1968,6 +1990,21 @@ impl ActorRig {
             false,
             sw_core::capture::BackgroundIndex::new(),
             67_108_864,
+        )
+    }
+
+    /// 同 `new_with_controlled_clock`，但在 actor 啟動前可調整 `SessionCore`（issue 326：掛 `last_error` 觀察者）。
+    pub fn new_with_controlled_clock_and(
+        profile_yaml: &str,
+        setup: impl FnOnce(&mut SessionCore),
+    ) -> ActorRig {
+        Self::new_inner_with_clock(
+            profile_yaml,
+            setup,
+            false,
+            sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
+            FakeClock::at(0, 0),
         )
     }
 
@@ -2298,13 +2335,23 @@ impl ActorRig {
         self.wal.health()
     }
 
+    /// 0.5.3 D2：`wal.reset`（`WalWriter::reset`；service 的 `wal.reset` RPC 只呼叫這一個）。
+    pub fn wal_reset_for_test(&self) {
+        self.wal.reset().expect("wal.reset");
+    }
+
+    /// 0.5.3 D2：本測試台的命令登錄表（掛上落地檔目錄、查 stdout 的落地狀態）。
+    pub fn registry_for_test(&self) -> Arc<CommandRegistry> {
+        self.reg.clone()
+    }
+
     /// Task 12b：actor 事件延遲探針（test-fakes）。
     pub fn actor_probe(&self) -> Arc<sw_core::actor::ActorLatencyProbe> {
         self.actor.probe.clone()
     }
 
     /// Task 12b：actor data lane 的送出端（滿載測試直接注入 RX chunk）。
-    pub fn data_sender(&self) -> Sender<DataEvent> {
+    pub fn data_sender(&self) -> sw_core::mailbox::DataSender {
         self.actor.data.clone()
     }
 
@@ -4088,6 +4135,9 @@ pub struct P6HarnessState {
     warns: Vec<String>,
     kinds: Vec<&'static str>,
     lease_ops: Vec<LeaseIndexOp>,
+    /// issue 329：core 要求的輸入屏障 token（`Effect::ConsoleInputBarrier`；CoreHarness 沒有 hub，由測試以
+    /// `deliver_input_barrier` 投遞）。
+    input_barriers: Vec<u64>,
     next_token: u64,
     next_lifetime: u64,
     peers: std::collections::BTreeSet<String>,
@@ -4105,6 +4155,7 @@ impl P6HarnessState {
             warns: Vec::new(),
             kinds: Vec::new(),
             lease_ops: Vec::new(),
+            input_barriers: Vec::new(),
             next_token: 0,
             next_lifetime: 1000,
             peers: std::collections::BTreeSet::new(),
@@ -4131,6 +4182,8 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::ConsoleOut { .. } => "ConsoleOut",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
+        Effect::ConsoleCloseAllExcept { .. } => "ConsoleCloseAllExcept",
+        Effect::ConsoleInputBarrier { .. } => "ConsoleInputBarrier",
         Effect::ConsoleAdopt { .. } => "ConsoleAdopt",
         Effect::ConsoleDiscard { .. } => "ConsoleDiscard",
         Effect::HumanTx { .. } => "HumanTx",
@@ -4186,6 +4239,7 @@ impl CoreHarness {
         match effect {
             Effect::Warn(w) => self.p6.warns.push(w.clone()),
             Effect::LeaseIndex(op) => self.p6.lease_ops.push(op.clone()),
+            Effect::ConsoleInputBarrier { token } => self.p6.input_barriers.push(*token),
             Effect::StartOp { spec, .. } => {
                 if let Some(tx) = start_op_tx(spec) {
                     self.p6.tx_order.push(tx);
@@ -4329,6 +4383,15 @@ impl CoreHarness {
             client_id: cid.into(),
             client_lifetime: lifetime,
         })
+    }
+    /// issue 329：core 要求過的輸入屏障 token（依序）。
+    pub fn input_barrier_tokens(&self) -> Vec<u64> {
+        self.p6.input_barriers.clone()
+    }
+    /// issue 329：投遞最後一個要求的輸入屏障（hub 在屏障前讀到的輸入為 `dropped`）。
+    pub fn deliver_input_barrier(&mut self, dropped: Vec<sw_core::mailbox::BarrierDrop>) -> Vec<Effect> {
+        let token = *self.p6.input_barriers.last().expect("core 尚未要求輸入屏障");
+        self.data(DataEvent::ConsoleInputBarrier { token, dropped })
     }
     /// `ControlEvent::ConsoleScan{source: Hub}`。
     pub fn scan(&mut self, held: Option<&[&str]>) -> Vec<Effect> {
@@ -4546,7 +4609,7 @@ pub struct TxRig {
     handle: TxWriterHandle,
     wfs: Arc<FakeWalFs>,
     next_op: std::sync::atomic::AtomicU64,
-    _ctl: Receiver<ControlEvent>,
+    _ctl: sw_core::mailbox::ControlReceiver,
 }
 
 const TXRIG_EPOCH: u64 = 7;
@@ -4574,7 +4637,7 @@ impl TxRig {
         let fence = Fence::new();
         fence.with(|s| s.active_epoch = Some(TXRIG_EPOCH));
         let cancel = sw_pal::CancelToken::new(waker);
-        let (ctl_tx, ctl_rx) = bounded::<ControlEvent>(1024);
+        let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(1024);
         let (handle, _stop, _join) = sw_core::tx_writer::spawn_tx_writer(
             "COM0".into(),
             w,

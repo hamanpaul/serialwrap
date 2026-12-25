@@ -55,6 +55,8 @@ def repo_copy(tmp_path: Path) -> Path:
         root.mkdir(exist_ok=True)
         shutil.copy2(ROOT / name, root / name)
     shutil.copytree(ROOT / "packaging/third-party", root / "packaging/third-party")
+    # [patch.crates-io] 指向的第三方副本（v053 R1）：cargo 解析相依圖時需要它的 Cargo.toml 與目標檔。
+    shutil.copytree(ROOT / "vendor", root / "vendor")
     for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
         crate = root / "crates" / manifest.parent.name
         crate.mkdir(parents=True)
@@ -72,6 +74,29 @@ def test_committed_list_is_current(platform):
     done = subprocess.run([sys.executable, "-B", str(SCRIPT), "check", "--platform", platform],
                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=120)
     assert done.returncode == 0, done.stderr
+
+
+def _optional_dependencies(package: dict) -> set[str]:
+    return {dep["name"] for dep in package["dependencies"] if dep["optional"] and dep["kind"] is None}
+
+
+def _active_optional_dependencies(package: dict, node: dict) -> set[str]:
+    """這次解析實際啟用的可選相依。
+
+    `cargo metadata` 的邊也包含沒有被任何已啟用特徵帶入的可選相依（例如 regex-automata 沒開 `perf-literal` 時的
+    aho-corasick、memchr），沿著邊走會把根本沒連結的套件算進去；這裡依節點的已啟用特徵與 `dep:`／`相依/特徵` 寫法排除。
+    """
+    optional = _optional_dependencies(package)
+    active: set[str] = set()
+    for feature in node["features"]:
+        specs = package["features"].get(feature, [])
+        if feature in optional and not specs:
+            active.add(feature)  # 沒有以 `dep:` 隱藏時，可選相依本身就是同名的隱含特徵
+        for spec in specs:
+            name = spec.removeprefix("dep:").split("/", 1)[0]
+            if "?/" not in spec and name in optional:
+                active.add(name)
+    return active
 
 
 @pytest.mark.parametrize(("platform", "target"), [
@@ -92,10 +117,26 @@ def test_list_covers_the_dependency_graph(platform, target):
         if ident in linked:
             continue
         linked.add(ident)
+        active = _active_optional_dependencies(packages[ident], nodes[ident])
         pending += [dep["pkg"] for dep in nodes[ident]["deps"]
-                    if any(kind["kind"] is None for kind in dep["dep_kinds"])]
-    expected = {(packages[i]["name"], packages[i]["version"]) for i in linked if packages[i]["source"]}
+                    if any(kind["kind"] is None for kind in dep["dep_kinds"])
+                    and (packages[dep["pkg"]]["name"] not in _optional_dependencies(packages[ident])
+                         or packages[dep["pkg"]]["name"] in active)]
+    # vendor 副本沒有 registry 來源，但屬第三方套件，授權清單照列。
+    vendored = (ROOT / "vendor").resolve()
+    expected = {(packages[i]["name"], packages[i]["version"]) for i in linked
+                if packages[i]["source"] or vendored in Path(packages[i]["manifest_path"]).resolve().parents}
     assert set(_listed(platform)) == expected
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_vendored_copy_is_listed_and_labelled_as_a_copy(platform):
+    """fancy-regex 以 vendor 副本取代 registry 的同版套件：授權清單照列，來源註明是副本，校驗碼取上游 .crate。"""
+    entry = _listed(platform)["fancy-regex", "0.16.2"]
+    registry = json.loads((ROOT / "vendor/fancy-regex.upstream.json").read_text(encoding="utf-8"))
+    assert f"校驗碼：{registry['crate_sha256']}\n" in entry
+    assert "備註：本 repo 的副本（vendor/fancy-regex）" in entry and "只有 Cargo.toml 的特徵清單不同" in entry
+    assert "授權：MIT" in entry
 
 
 def test_platform_specific_packages():
@@ -187,7 +228,7 @@ def test_bundle_scripts_check_before_touching_the_output():
     """清單不符時要在清空輸出目錄之前停止，並把核對過的同一份檔案放進版本根。"""
     linux = (ROOT / "scripts/rust/mkbundle.sh").read_text(encoding="utf-8")
     check = linux.index('third_party_licenses.py" check --platform "$LICENSE_PLATFORM"')
-    assert linux.index('cargo "${BUILD_ARGS[@]}"') < check < linux.index('find "$OUT" -mindepth 1')
+    assert linux.index('cargo "${CLI_BUILD_ARGS[@]}"') < check < linux.index('find "$OUT" -mindepth 1')
     assert 'cp "$REPO_ROOT/packaging/third-party/THIRD-PARTY-LICENSES-$LICENSE_PLATFORM.txt" ' \
            '"$VERSION_DIR/THIRD-PARTY-LICENSES.txt"' in linux
 
@@ -197,3 +238,60 @@ def test_bundle_scripts_check_before_touching_the_output():
     assert re.search(r"if \(\$PrebuiltBinDir\) \{ \$licenseArgs \+= '--lock-only' \}", windows)
     copy = windows.index("'packaging\\third-party\\THIRD-PARTY-LICENSES-windows.txt'")
     assert check < copy < windows.index("'manifest', '--version-dir'")
+
+
+@pytest.mark.parametrize(
+    ("platform", "targets", "binaries"),
+    [
+        ("linux", ("x86_64-unknown-linux-gnu",), {"sw-cli": "serialwrap", "sw-daemon": "serialwrapd"}),
+        (
+            "windows",
+            ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
+            {"sw-cli": "serialwrap.exe", "sw-daemon": "serialwrapd.exe", "sw-com0com-helper": "sw-com0com-helper.exe"},
+        ),
+    ],
+)
+def test_g8_binary_attribution_matches_independent_cargo_tree_per_binary(platform, targets, binaries):
+    """G8／FR-proto-09：以獨立的單一執行檔 cargo tree 核對每個外部套件的「用於」歸屬，不得因合併 feature 錯標 sw-cli。"""
+    module = _load()
+    external = set(module.locked_packages(ROOT))
+    expected_by_pkg: dict[tuple[str, str], set[str]] = {}
+    line_re = re.compile(r"^(?P<name>[A-Za-z_][\w-]*) v(?P<version>\S+)(?: .*)?$")
+    for target in targets:
+        for crate, binary_name in binaries.items():
+            done = subprocess.run(
+                [
+                    "cargo", "tree", "--offline", "--locked", "--target", target, "-p", crate,
+                    "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+                timeout=120,
+            )
+            for raw in done.stdout.splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                matched = line_re.fullmatch(raw)
+                assert matched is not None, f"無法解析 cargo tree 行：{raw!r}"
+                key = (matched.group("name"), matched.group("version"))
+                if key in external:
+                    expected_by_pkg.setdefault(key, set()).add(binary_name)
+
+    actual_by_pkg: dict[tuple[str, str], set[str]] = {}
+    for key, entry in _listed(platform).items():
+        used_match = re.search(r"^  用於：(.+)$", entry, re.M)
+        assert used_match is not None, f"{key} 缺少「用於」列"
+        actual_by_pkg[key] = set(used_match.group(1).split("、"))
+
+    assert actual_by_pkg == expected_by_pkg
+    daemon_bin = binaries["sw-daemon"]
+    cli_bin = binaries["sw-cli"]
+    for daemon_only in ("aho-corasick", "memchr"):
+        matches = {k: v for k, v in actual_by_pkg.items() if k[0] == daemon_only}
+        assert matches, f"預期 {daemon_only} 在清單內"
+        for pkg_key, owners in matches.items():
+            assert owners == {daemon_bin}, f"{pkg_key} 不應標給 {cli_bin}：{owners}"

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "cases_revision": "2026-12-06.1",
+  "cases_revision": "2026-12-25.2",
   "sets": {
     "stage0": [
       "brcm-01-login-flow",
@@ -171,7 +171,9 @@
       "f9-prpl-timeout-ctrl-c-no-logout",
       "f9-quiet-window-agent-passthrough",
       "f9-reboot-autoboot-unmolested",
+      "f9-reboot-boot-interrupt-lease",
       "f9-reboot-stale-ready",
+      "f9-uboot-interrupt-not-ready",
       "ha-05-concurrent-submit",
       "l15-delayed-reply",
       "l15-dut-silent",
@@ -355,8 +357,10 @@
       "f9-prpl-timeout-ctrl-c-no-logout",
       "f9-quiet-window-agent-passthrough",
       "f9-reboot-autoboot-unmolested",
+      "f9-reboot-boot-interrupt-lease",
       "f9-reboot-stale-ready",
       "f9-spontaneous-reboot-agent-gated",
+      "f9-uboot-interrupt-not-ready",
       "f9-uboot-readonly-and-console-kept",
       "ha-01-human-then-agent",
       "ha-05-concurrent-submit",
@@ -2202,6 +2206,19 @@
       "cli_stage": "1A",
       "stage0_required": false
     },
+    "f9-reboot-boot-interrupt-lease": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
+      "stage0_required": false
+    },
     "f9-reboot-stale-ready": {
       "suite": "regression",
       "layer": "L2",
@@ -2226,6 +2243,19 @@
       "necessity": "conditional",
       "daemon_slice": "2.3",
       "cli_stage": "1B",
+      "stage0_required": false
+    },
+    "f9-uboot-interrupt-not-ready": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
       "stage0_required": false
     },
     "f9-uboot-readonly-and-console-kept": {

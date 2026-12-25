@@ -34,10 +34,10 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case（�
 
 ## 沒有實機時怎麼跑（容器假板）
 
-沒有接上真實板卡，或不想中斷主機正式 `serialwrap` daemon 時，可使用封閉容器假板對任一候選 release bundle（例如 0.5.2＋）重複執行 `serialwrap_regression`、`serialwrap_reliability`（realhw）與 `rm-topo` 全部 86 支案例彙整：
+沒有接上真實板卡，或不想中斷主機正式 `serialwrap` daemon 時，可使用封閉容器假板對任一候選 release bundle（例如 0.5.2＋）重複執行 `serialwrap_regression`、`serialwrap_reliability`（realhw）與 `rm-topo` 全部案例並彙整：
 
 ```bash
-# 完整 86 支（自動分片執行容器假板與主機側 rm-topo 五拓樸，產出 JSON 與 Markdown 總報表）
+# 全部案例（自動分片執行容器假板與主機側 rm-topo 五拓樸，產出 JSON 與 Markdown 總報表）
 scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --out <報告目錄>
 
 # 只跑單一套件或指定案例（支援重複帶 --case）
@@ -71,11 +71,11 @@ scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --dry-run
   - **執行方式**：`both` 先以 `testpilot run serialwrap_reliability` 跑 P0＋P1 非破壞性案例，接著整組換新（停 daemon 與假板、清空 daemon 狀態／WAL／執行目錄與兩板家目錄（刪不乾淨即視為未恢復）、以 plugin 同一個 `TMUX_TMPDIR` 掃除殘留 tmux 並再列舉確認、確認 bench 鎖已放開，再以同一份設定檔重啟）並核對 session 與設定檔指紋與基準相同，才以 `python3 -m realhw --tier p0,p1 --config <同一份 testbed 導出的 JSON>` 跑同一批案例；其餘（破壞性等）案例在第二次換新後仍由 plugin 執行，每案在總報表恰一列。做不到相同起點就不比對、整體 `FAIL`；`python3 -m realhw` 的結束碼須與逐列結果相符（0＝無 `FAIL`、1＝有 `FAIL`），非零而逐列無 `FAIL`、或被訊號終止，一律整體 `FAIL`（報告 JSON 保留作診斷）。`standalone` 則只讓這批案例走 `python3 -m realhw`。
   - **比對規則**：逐案比對 `verdict`、`category`、`reason_code`；不一致、少一案、多一案、重複列、兩邊受測 daemon 版本或身分不同，都使整體 `FAIL`，報告「雙前端一致性」段列出兩邊的值。兩邊都是環境不支援視為一致並列出數量；容器本來就不執行的環境不支援案例兩邊套用同一條規則。相依與略過規則兩邊相同，差異一律照實列出，不改案例、不放寬判定。
   - **結果位置**：`testpilot-report.json` 的 `frontend`（含逐案兩邊的值與起點核對）與 `testpilot-report.md`；兩邊原始報告在 `<報告目錄>/raw-realhw/realhw-frontend-plugin/` 與 `realhw-frontend-standalone/`。`both` 約多一倍 P0＋P1 的執行時間，單片仍須在 20 分鐘上限內。
-- **容器環境先天不支援的 18 支案例**：
-  - 需要真實核心重開（`boot_id` 改變，C4 禁止假造）或 U-Boot 提示符（11 支）：`f5-deferred-dropped-after-reboot`、F9 重開機 8 支、`p1-rst-reboot`、`p1-rst-bootwindow`。
+- **容器環境先天不支援的 20 支案例**：
+  - 需要真實核心重開（`boot_id` 改變，C4 禁止假造）或 U-Boot 提示符（13 支）：`f5-deferred-dropped-after-reboot`、F9 重開機 10 支、`p1-rst-reboot`、`p1-rst-bootwindow`。
   - 需要實體硬體／Windows／舊版 systemd（4 支）：`f4-usb-fast-reattach`（Windows com0com）、`f8-legacy-attached-upgrade`（0.3.x＋真實 `systemd --user`）、`p1-hp-cycle`／`p1-hp-reorder`（USB-UART＋`usbipd`）。
   - 受 `--network none` 與禁掛 `docker.sock` 隔離限制（3 支）：`rm-live-e2e`、`rm-live-orphan`、`rm-live-cycle`。
-  - 上述 18 支之外，其餘 68 支皆於容器內實跑；執行中發生的 `SKIP` 維持 `SKIP（未通過）`，絕不改寫成環境不支援。
+  - 上述 20 支之外，其餘 68 支皆於容器內實跑；執行中發生的 `SKIP` 維持 `SKIP（未通過）`，絕不改寫成環境不支援。
 
 ## testbed 組態
 
@@ -142,7 +142,7 @@ doctor 全綠、testbed 板卡 READY、無殘留 throwaway daemon、無並行 py
 
 | 案例 | 證據 |
 |---|---|
-| `f5-deferred-dropped-after-reboot`、`f9-attach-during-boot-reprobes`、`f9-brcm-spaced-prompt-reboot-login`、`f9-expect-reboot-chained`、`f9-quiet-window-agent-passthrough`、`f9-reboot-autoboot-unmolested`、`f9-reboot-stale-ready`、`f9-spontaneous-reboot-agent-gated`、`f9-uboot-readonly-and-console-kept` | 板端 `boot_id`（或 uptime）前後不同 |
+| `f5-deferred-dropped-after-reboot`、`f9-attach-during-boot-reprobes`、`f9-brcm-spaced-prompt-reboot-login`、`f9-expect-reboot-chained`、`f9-quiet-window-agent-passthrough`、`f9-reboot-autoboot-unmolested`、`f9-reboot-boot-interrupt-lease`、`f9-reboot-stale-ready`、`f9-spontaneous-reboot-agent-gated`、`f9-uboot-interrupt-not-ready`、`f9-uboot-readonly-and-console-kept` | 板端 `boot_id`（或 uptime）前後不同 |
 | `f4-usb-fast-reattach` | 斷線期間觀察到 `DETACHED`／`ATTACH_FAILED:FileNotFoundError` 與自動重試 |
 | `f7-push-stop-midline-clean-restart` | throwaway daemon 結束碼 0、行程群無存活成員，之後才重新啟動 |
 | `f8-legacy-attached-upgrade` | 舊行程樹結束、只剩一個 `serialwrapd`、新 daemon 為候選版本 |
@@ -172,7 +172,7 @@ realhw 的重啟案例以 daemon `MainPID` 前後不同證明，拔插案例以 
 | F6 RPC 不凍結 | #80 #52 | 長操作中 `daemon status` 往返不凍結、雙板互不餓死 | 否 |
 | F7 檔案傳輸 | #21 #32 #161 #166 #282（`f7-push-stop-midline-clean-restart`，見下方需擁有者實跑案例） | binary round-trip md5 一致、不靜默截斷；可用 base64 或 OpenSSL 搭配 md5sum，不因只缺 base64 就 SKIP；明確 `CHECKSUM_MISMATCH` 一律為 `FAIL/test/binary_roundtrip_mismatch`，不受工具探測值影響；`PULL_PARSE_FAILED`、`MOVE_FAILED`、逾時等未完成傳輸維持環境 `SKIP`；push 預設走 #161 echo-ACK 節流（echo 停滯獨立 reason_code `transfer_echo_stall`）；停機切在 echo-paced 半行時 DUT 輸入列清除、重啟不執行殘留命令 | **部分（#282 真板相容性）** |
 | F8 daemon 單一性 | #101 #53 #257（`f8-legacy-attached-upgrade`，見下方「需擁有者實跑的 F8 case」） | `multi_open`／`foreign_holders` 正確回報第二 daemon 與 tty 持有者；0.3.x daemon attach 實體 UART 且有 systemd user session 時，0.4.x `setup` 在有界時間內切換、無 two-reader（SC-39 D5.2，PR 250） | **部分（`f8-legacy-attached-upgrade` 替換部署中的安裝）** |
-| F9 開機/U-Boot／BRCM 登入 | #69 #130 #139 #44 #14 #20 #224 #242 #243 #308 | autoboot 窗不被 probe 打斷、quiet window 不擋 human／真 READY 後的 agent 命令、自發重開機過渡態 agent 命令被 `AUTOBOOT_QUIET` 攔下（#139）、開機中 attach 自動 reprobe、U-Boot 停留不踢 console；BRCM 重開後帶前導空白的 BDK prompt 能自動登入、切 `sh` 並回 READY；passthrough 真板 attach 零 TX、靜默 30 秒升 READY 並以 `--completion-regex` 完成（SC-35，`pt-quiet-ready`）；`cmd submit --expect-reboot` 的串接 reboot（`f9-expect-reboot-chained`）；prpl 命令逾時只送 Ctrl-C、不登出 ash（BC-09，`f9-prpl-timeout-ctrl-c-no-logout`，需 owner 實板驗證） | **是（reboot 與 prpl timeout recovery；需 owner／硬體證據）** |
+| F9 開機/U-Boot／BRCM 登入 | #69 #130 #139 #44 #14 #20 #224 #242 #243 #308 #325 #326 | autoboot 窗不被 probe 打斷、quiet window 不擋 human／真 READY 後的 agent 命令、自發重開機過渡態 agent 命令被 `AUTOBOOT_QUIET` 攔下（#139）、開機中 attach 自動 reprobe、U-Boot 停留不踢 console；中斷 autoboot 停在 U-Boot 時不判 READY、收斂為 `ATTACHED`＋`BOOTLOADER_STUCK` 且沒有 `sh`／ready probe 打進 U-Boot，`reset` 後自動回 READY（BC-37，`f9-uboot-interrupt-not-ready`，需要可重開的板子）；agent 送 reboot 後立即以 `interactive-open --allow-attached` 取得 `boot_interrupt` lease、banner 與倒數行不撤銷、倒數窗內停在 U-Boot，lease 結束收斂為 `ATTACHED`＋`BOOTLOADER_STUCK`，以救援 lease 送 `reset` 後自動回 READY（BC-38，`f9-reboot-boot-interrupt-lease`，需要可重開的板子；寫成後尚未上板跑過）；BRCM 重開後帶前導空白的 BDK prompt 能自動登入、切 `sh` 並回 READY；passthrough 真板 attach 零 TX、靜默 30 秒升 READY 並以 `--completion-regex` 完成（SC-35，`pt-quiet-ready`）；`cmd submit --expect-reboot` 的串接 reboot（`f9-expect-reboot-chained`）；prpl 命令逾時只送 Ctrl-C、不登出 ash（BC-09，`f9-prpl-timeout-ctrl-c-no-logout`，需 owner 實板驗證） | **是（reboot 與 prpl timeout recovery；需 owner／硬體證據）** |
 | F10 登入帳密 | #140 #19 | 帳密解析空→`CREDENTIALS_UNRESOLVED` 終態不送空帳密、補帳密後恢復 | **是（throwaway＋release）** |
 | F10 裝置交接（`f10_device_handoff.py`） | Stage 0 待補（`f10-release-drain-receipt`、`f10-release-aborts-inflight-command`，見下節） | release 的 ok 回條只在 handle 關閉後送出（BC-04／SC-04）；在途命令於 release 後 `COMMAND_ABORTED_IN_FLIGHT` 且 TX 不重送（BC-03） | **是（throwaway＋release）** |
 | F11 RX 洪水/傳輸層 | #153 #150 | 洪水下 probe 失敗分類為 `RX_FLOOD`（等排空、排空後自癒回 READY）、`rx_bytes_last_10s`／`last_rx_age_s`／`last_tx_age_s`／`last_error_detail` 觀測面存在且合理（真 usbip stall 需人工操作、排除自動化，heuristic 由 pytest 覆蓋） | **部分（flood case 佔用 COM0 數十秒）** |

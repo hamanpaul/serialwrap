@@ -1,9 +1,9 @@
-"""容器假板 TestPilot 執行器與 86 支彙整契約測試（v0.5.3 A6 第二段）。
+"""容器假板 TestPilot 執行器與逐支彙整契約測試（v0.5.3 A6 第二段）。
 
 涵蓋：
 - 入口腳本 ``scripts/docker/run-testpilot.sh`` 的參數、bundle 驗證、dry-run 隔離約束；
 - C8 候選核對與不可繞過防線（PATH 競爭 CLI／daemon、live subject 與 manifest 比對）；
-- 86 支結果彙整不變量（恰好一列、漏跑／重跑／多餘／SKIP 均不得通過、動態跟隨案例清單變更）；
+- 逐支結果彙整不變量（恰好一列、漏跑／重跑／多餘／SKIP 均不得通過、動態跟隨案例清單變更）；
 - 容器／網路／暫存路徑的精確清理（無萬用字元）；
 - Dockerfile 釘選基底 digest 與 testpilot-core 1.0.0 wheel SHA-256；
 - 假板 115200 鮑率節流與登入狀態機行為。
@@ -328,7 +328,7 @@ def test_c8_path_guard_rejects_competing_cli_on_path(tmp_path: Path):
     assert errors_back, "PATH 後段出現另一份 serialwrap 卻未攔截"
 
 
-# ---------------------------------------------------------------- 4. 86 支逐支彙整契約（審查第 2 項）
+# ---------------------------------------------------------------- 4. 逐支彙整契約（審查第 2 項）
 
 
 def _all_entries(mod) -> list[dict[str, Any]]:
@@ -360,13 +360,27 @@ def _make_full_pass_observations(catalog: list[dict[str, Any]], unsupported_ids:
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
-def test_aggregator_discovers_86_cases_and_renders_exact_one_row_each(tmp_path: Path):
-    """預設動態盤點 86 支（49 regression + 37 realhw）；全數為 PASS 或附理由 ENV_UNSUPPORTED 時才 overall=PASS。"""
+def test_container_unsupported_list_only_names_known_cases_and_covers_boot_family():
+    """需要實體設備的清單只能列現有案例；開機類（F9）除了不重開板子的一支以外都需要實板，新增案例時不得漏列而在容器內被當成失敗。"""
+    mod = _load_report_mod()
+    ids = {c["id"] for c in _all_entries(mod)}
+    listed = set(mod.CONTAINER_UNSUPPORTED_REASONS)
+    assert listed <= ids, sorted(listed - ids)
+    runs_without_reboot = {"f9-prpl-timeout-ctrl-c-no-logout"}
+    assert runs_without_reboot <= ids and not runs_without_reboot & listed
+    boot = {i for i in ids if i.startswith("f9-")} - runs_without_reboot
+    assert boot <= listed, sorted(boot - listed)
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_aggregator_discovers_every_case_and_renders_exact_one_row_each(tmp_path: Path):
+    """預設動態盤點 88 支（51 regression + 37 realhw）；全數為 PASS 或附理由 ENV_UNSUPPORTED 時才 overall=PASS。"""
     mod = _load_report_mod()
     catalog = _all_entries(mod)
-    assert len(catalog) == 86
-    assert len({c["id"] for c in catalog}) == 86
-    assert sum(1 for c in catalog if c["plugin"] == "serialwrap_regression") == 49
+    assert len(catalog) == 88
+    assert len({c["id"] for c in catalog}) == 88
+    assert sum(1 for c in catalog if c["plugin"] == "serialwrap_regression") == 51
     assert sum(1 for c in catalog if c["plugin"] == "serialwrap_reliability") == 37
 
     unsupported = {"f4-usb-fast-reattach", "p1-hp-cycle"}
@@ -383,11 +397,11 @@ def test_aggregator_discovers_86_cases_and_renders_exact_one_row_each(tmp_path: 
     )
     assert report["overall"] == "PASS"
     assert report["integrity_errors"] == []
-    assert len(report["cases"]) == 86
-    assert len({r["id"] for r in report["cases"]}) == 86
+    assert len(report["cases"]) == 88
+    assert len({r["id"] for r in report["cases"]}) == 88
     assert report["summary"] == {
-        "total": 86,
-        "passed": 84,
+        "total": 88,
+        "passed": 86,
         "failed": 0,
         "skipped": 0,
         "env_unsupported": 2,
@@ -458,12 +472,12 @@ def test_aggregator_fails_closed_on_missing_duplicate_skip_or_invalid_rows(mutat
 @pytest.mark.core_portable
 @pytest.mark.memory_only
 def test_aggregator_tracks_dynamic_registry_changes(monkeypatch: pytest.MonkeyPatch):
-    """審查第 2 項：案例清單改變時（新增或移除案例），彙整必須跟著變、不得寫死 86 支。"""
+    """審查第 2 項：案例清單改變時（新增或移除案例），彙整必須跟著變、不得寫死數量。"""
     mod = _load_report_mod()
     base_catalog = _all_entries(mod)
     base_obs = _make_full_pass_observations(base_catalog, set())
 
-    # 1) 模擬 registry 新增第 87 支案例：舊的 86 支結果送進去必須因漏跑第 87 支而 FAIL
+    # 1) 模擬 registry 新增一支案例：舊的結果送進去必須因漏跑新案例而 FAIL
     from serialwrap_regression import core as reg_core  # noqa: PLC0415
 
     orig_reg = reg_core.load_registry()
@@ -490,7 +504,7 @@ def test_aggregator_tracks_dynamic_registry_changes(monkeypatch: pytest.MonkeyPa
     assert rep_grown["summary"]["total"] == len(base_catalog) + 1
     assert rep_grown["summary"]["missing"] == 1
 
-    # 2) 模擬 registry 移除 1 支案例：舊的 86 支結果送進去必須因多出未知案例而 FAIL
+    # 2) 模擬 registry 移除 1 支案例：舊的結果送進去必須因多出未知案例而 FAIL
     monkeypatch.setattr(reg_core, "load_registry", lambda: list(orig_reg[:-1]))
     shrunk_catalog = mod.discover_case_catalog()
     assert len(shrunk_catalog) == len(base_catalog) - 1

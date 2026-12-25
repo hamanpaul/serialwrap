@@ -124,6 +124,8 @@ Rust daemon 中，profile 設了 `max_console_line_chars` 的 session，`cmd sub
 
 human 行在途時（Rust 0.5.2 起，BC-27，issue 364；Python 0.4.x 沒有）：命令以 `error`／`SESSION_BUSY` 結束且 `detail.reason=human_line_in_flight`，表示 human 在 console 上的命令還沒回到 prompt，稍後重試。`cmd submit` 回 `ok:true`、`status:"pending_human"`（`detail.reason=human_line_stuck`，附 `idle_s` 與 `recommended_action:"resolve_human_line"`；CLI 結束碼 2）表示 human 已有 10 秒以上沒有輸入、板子沒有回到 prompt（例如停在 `vi`、`top`）：命令沒有執行也不在佇列，不必 cancel；先用 `serialwrap session interactive-open --selector COM0` 開 lease，以 `interactive-send` 送 Ctrl-Z、`:q` 加 Enter 等按鍵讓板子回到 prompt 再 `interactive-close`，或執行 `serialwrap session recover --selector COM0` 清除在途行，再重送原命令。human 只留下半行（已打、尚未按 Enter 的字；issue 264）時，用 `interactive-send` 送 Ctrl-U 清行即可。卡住時（human 最後一次輸入已達 10 秒）`interactive-open` 即以 soft preempt 取得 lease（`soft_preempted:true`），不必等 human 的 60 秒活躍視窗；沒有 human 行在途時，60 秒的 human 活躍保護照舊（human 60 秒內有鍵入時 `interactive-open` 回 `SESSION_INTERACTIVE_BUSY`）。輪詢命令終態時把 `pending_human` 當成已結束。
 
+`file pull` 的時限是「多久沒有進展」（Rust 0.5.3 起，BC-46）：`--chunk-timeout`（預設 `max(profile timeout_s, 30)` 秒）內只要持續收到這次 pull 的 base64 內容行或開始、結束標記就繼續等；kernel log、prompt 重畫等其他輸出不算進展，停住後 N 秒回 `TRANSFER_TIMEOUT`。沒有指定 `--timeout` 時 CLI 等到 daemon 回覆（最多 630 秒），有指定時照該值；接收階段另有總上限（自送出起 `max(N, 600)` 秒），來源不會結束時也一定結束；預設 N 下 115200 鮑率約 5 MiB 以上會先在 600 秒收到 daemon 的 internal timeout，傳輸隨後以 `TRANSFER_TIMEOUT` 結束、不寫本地檔。
+
 ### Dynamic session alias
 
 - `serialwrap alias set --session-id <session_id> --alias <name>` 設定 session 自訂名稱；`serialwrap alias assign --by-id <COM 名稱> --alias <name>` 將名稱綁到實體 COM 對應的 by-id。
@@ -263,6 +265,8 @@ serialwrap device release --selector COM0 --source agent:flash --reason "flash M
 serialwrap device attach --selector COM0
 ```
 
+- **console 處理**：Windows 的 TCP console（TeraTerm／PuTTY 連入）在 `device release` 時照舊全部關閉，`device attach` 後需重新連入。Rust 0.5.3 起（BC-39，issue 329）保留人開著的 console 只適用 POSIX PTY，Windows 不變。
+
 ### COM 獨占與設定（BC-04、SC-09）
 
 - **COM 獨占（BC-04）**：daemon 持有某 COM 時，其他程式（TeraTerm 直連 `COMx`、燒錄工具）**不可再直接開該 COM**——Windows 回 `ERROR_ACCESS_DENIED`，serialwrap 對應為 `DEVICE_STILL_HELD`（`pids: []`、`holder_unknown: true`，原因不明時不可視為可收回）。人類 console 走第 5～8 節的 serialwrap console 端口；外部工具獨佔先 `device release`，用完再 `device attach`。
@@ -287,6 +291,22 @@ serialwrap device attach --selector COM0
   `SERIALWRAP_LOG_LEVEL`（其他命令的 `-v` 觸發的自動啟動與 `daemon restart` 不帶等級）。記錄不含帳密、命令內容與 UART 資料。
 - 連線失敗時加 `-v`：錯誤行之後多一行 `serialwrap: 連線失敗 endpoint=127.0.0.1:<port> ...`，
   顯示實際連的 endpoint、來源與 errno。
+
+### 板子停在 bootloader（BC-37，issue 326）
+
+- Rust 0.5.3 起，RX 視窗最後一個非空行符合該 profile 的 `bootloader_prompts`（未設定時用內建 `^=> $`、`^U-Boot> $`、`^CFE> $`；出貨的 `prpl-template`、`brcm-template`、`smart4R-profile` 都含這三式加各自原有的）時，attach、`session recover`、自動重探與 READY 再確認都不會判 READY：session 停在 `ATTACHED`、`last_error=BOOTLOADER_STUCK`（`last_error_detail=matched_prompt=<pattern>`），不再送帳號、`post_login_cmd` 或 ready probe。`ATTACHED` 且 `last_error` 可自動重探時，任何一塊 RX 處理完尾行是 bootloader 尾行也立即改為 `BOOTLOADER_STUCK`。
+- **鎖定期間 daemon 不會自動送任何字元**：自動重探、READY 再確認、quiet 期滿後的動作、`post_login_cmd`、ready probe 一律不送（U-Boot 的空 Enter 會重複上一個命令，或執行打到一半的命令），`last_error` 一直是 `BOOTLOADER_STUCK`。banner、autoboot 倒數、prompt 重畫、命令回顯、`printenv` 等輸出與 `Loading: ###` 進度都不會解除。TeraTerm／PuTTY console 與 `interactive-open --allow-attached` lease 的輸入照常送出，也不會解除。
+- **自動解除**只認已離開 bootloader 的證據：kernel 開機訊息（行首的 `Starting kernel`、`Linux version <數字>`、`Booting Linux on`，或以 `[    1.234567]` 這種 kernel 時間戳開頭的行）、尾行是 login 提示或 `boot_done_regex`、尾行是含 `名稱@名稱`（如 `root@prplOS:/# `）的 shell prompt。出現後改回 `PROMPT_UNAVAILABLE` 重新確認，板子已在 shell 時自動回到 READY。kernel 訊息之後尾行又是 bootloader prompt 或 bootloader 命令的回顯時（例如 U-Boot 的 `echo Starting kernel`，或開到一半又重開機回到 `=> `）不算，仍維持鎖定。
+- **要自己 `serialwrap session recover --selector COM0` 確認的情況**：板子開到 shell 但沒有上述證據（沒有 kernel 訊息、沒有登入提示、prompt 只有 `# ` 或 `$ `）時會一直停在 `BOOTLOADER_STUCK`。鎖定中 `session recover`（不帶 `--force`）與 `session attach` 只在尾行像 prompt（符合 `prompt_regex`／`login_regex`／`boot_done_regex`，且不是 bootloader 尾行或 bootloader 命令的回顯）時才送出確認；尾行仍是 `=> `、打到一半的命令或 bootloader 輸出時回 `BOOTLOADER_STUCK`、零 TX。`session recover --force` 不變。鎖定只對本次連線有效：daemon 重開或重新開埠後的第一個 probe 仍會送一個空行。
+- 脫困：`serialwrap session self-test --selector COM0` 會回 `classification: "BOOTLOADER"`；以 `serialwrap session interactive-open --selector COM0 --allow-attached` 打 `boot`。自己送 `reboot` 之後想中斷 autoboot，見下方「reboot 後中斷 autoboot」。
+- shell 輸出中間出現 `=> `、尾行是正常 prompt 時照舊 READY；passthrough（含 `others-template`）不變。自訂 `bootloader_prompts` 照你寫的判斷、不會自動補內建三式，不要涵蓋 shell prompt。
+- 非 passthrough 的 profile 若以 `=> `、`U-Boot> `、`CFE> ` 當命令 prompt 且未設 `bootloader_prompts`，內建清單會把它判為 bootloader 尾行，session 永遠停在 `ATTACHED`＋`BOOTLOADER_STUCK`；要操作 bootloader 請用 passthrough 的 `uboot-template`，或明確設定不含該 prompt 的 `bootloader_prompts`。
+
+### reboot 後中斷 autoboot（BC-38，issue 325）
+
+- Rust 0.5.3 起，agent 送出 `reboot` 之後，session 名義上可能仍是 `READY`（非同步 reboot：`session list` 的 `ready_reconfirm_pending`、`boot_evidence_wait_remaining_s` 或 `boot_quiet_remaining_s` 有值），或是 `RECOVERING`（同步 reboot，daemon 在 quiet 中被動等待）。這段開機週期內 `serialwrap session interactive-open --selector COM0 --allow-attached` 直接授予救援 lease：回 `recovery_mode: true`、`boot_interrupt: true`，期限上限 120 秒，不必等 banner 或倒數行出現。其他時候的 `READY` 帶 `--allow-attached` 仍開一般 lease。
+- 完整流程：(1) `cmd submit --cmd reboot` 回來後立刻 `interactive-open --allow-attached --timeout 120`；(2) 以 `interactive-send --interactive-id <id> --data enter --encoding key` 每 0.3 秒左右送一次，`interactive-status` 的 `screen` 尾行出現 `=> `／`U-Boot> ` 即停手；(3) 在 `=> ` 逐字驅動 U-Boot；(4) `interactive-close`（或到期）的當下（還有 `interactive-send` 在途時等它結束）板子仍停在 U-Boot → 收斂為 `ATTACHED`、`last_error=BOOTLOADER_STUCK` 並鎖定，daemon 不送空 Enter；板子已開到 Linux → 照常再確認回 `READY`（期限自 lease 結束重新起算）；lease 開著時下 `session recover`，板子停在 U-Boot 時不帶 `--force` 回 `BOOTLOADER_STUCK`、零 TX；同步 reboot 的恢復送第一個空 Enter 之前也先看尾行，已停在 U-Boot 就不送；(5) 離開 U-Boot：再以 `interactive-open --allow-attached` 開 ATTACHED 救援 lease 送 `reset`（或 `boot`）加 Enter，看到 kernel 開機訊息即自動回 `READY`。
+- lease 期間 U-Boot banner、autoboot 倒數行、又一次重開機都不撤銷 lease，已送出的按鍵不失效；daemon 不做 READY 再確認、自動重探與 reboot 恢復，不送任何字元，也不判逾時（`cmd submit` 仍回可重試的 `AUTOBOOT_QUIET`）。開機前就開著的一般 lease 在 banner 出現時照舊失效（DF-20，舊 `interactive_id` 回 `INTERACTIVE_NOT_FOUND`）；session 已確認回到 `READY` 之後，下一次重開機的 banner 也使救援 lease 失效。TeraTerm／PuTTY console 60 秒內有鍵入時 human 優先、回 `SESSION_INTERACTIVE_BUSY`（同步 reboot 的恢復期間也一樣），閒置時 human lease 先 stash、回應帶 `soft_preempted: true`，close 後還原 console 的 raw ownership；reboot 恢復的登入已在跑時回 `SESSION_RECOVERING`、`READY` 再確認的登入在跑時回 `SESSION_INTERACTIVE_BUSY`，稍候再開。
 
 ### 怎麼判斷板子沒反應（BC-43）
 
@@ -417,7 +437,7 @@ serialwrap device attach --selector COM0
 |---|---|---|---|---|
 | `ATTACH_FAILED:*` | 非終態 | 僅 DETACHED 自動重探 | Python 0.4.x 基線中，attach 過程的例外會使 session 回到 DETACHED，實際值為 ATTACH_FAILED:<例外類別名>。Rust 0.5.1 僅在裝置仍於清單、狀態為 DETACHED 且值精確等於 ATTACH_FAILED:FileNotFoundError 時自動重試；其他 ATTACH_FAILED 變體不因本項取得重試資格 | Rust 0.5.1 對仍在清單且 last_error 精確為 ATTACH_FAILED:FileNotFoundError 的 DETACHED session，沿既有 reprobe 預算最多自動重試 10 次；耗盡後或其他錯誤時，以 session attach 或 session recover 人工介入。Python 0.4.x 不具此自動重試 |
 | `BCM_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | platform 為 bcm 時等待 BCM CLI 提示（>）逾時 | 檢查 profile 的 prompt_regex 與 timeout_s（bcm 建議 15 秒以上）後以 session attach 重試；裝置未回應時先排除線材與 USB 問題 |
-| `BOOTLOADER_STUCK` | 終態 | 不自動重探 | ATTACHED 狀態下自動重探命中 U-Boot 或 bootloader 提示且重探已耗盡；session 停在 ATTACHED，不再自動重探 | 以 session self-test 取得 classification BOOTLOADER 與 recommended_action recover_interactive，依其指示以 interactive-open --allow-attached 脫困後，再以 session attach 重新進入流程 |
+| `BOOTLOADER_STUCK` | 非終態 | 不自動重探 | 板子停在 bootloader。Python 0.4.x：ATTACHED 狀態下自動重探命中 U-Boot 或 bootloader 提示且重探已耗盡；session 停在 ATTACHED，不再自動重探。Rust 0.5.3 起（BC-37）：目前視窗最後一個非空行符合 profile 的 bootloader_prompts（未設定時用 UBOOT_FALLBACK_PROMPTS）即為 bootloader 尾行，首次 attach、session recover、自動重探、READY 再確認與 reboot 恢復的登入流程不採用此時的 prompt 命中，立即收斂為 ATTACHED 並設此值、不再自動重探；動態偵測看到 bootloader 尾行時不選 template，fallback 的 passthrough session 也設此值。U7 改版起，設此值時同時鎖定本連線：鎖定期間 daemon 不主動送出任何位元組（不自動重探、不送空 Enter、不做 READY 再確認），此值維持不變，直到出現已離開 bootloader 的正面證據（kernel 開機訊息、login 或 boot_done 尾行、含 名稱@名稱 的 prompt）或手動確認到 READY | 以 session self-test 取得 classification BOOTLOADER 與 recommended_action recover_interactive，依其指示以 interactive-open --allow-attached 脫困後，再以 session attach 重新進入流程；Rust 0.5.3 起鎖定期間 daemon 不自動送出任何字元，之後出現 kernel 開機訊息、login 或 boot_done 提示、或含 名稱@名稱 的 shell prompt 時才改回 PROMPT_UNAVAILABLE 並自動重新確認；板子開到只有 # 之類、沒有 名稱@名稱 的 prompt 時維持此值，需自行執行 session recover 確認 |
 | `BRIDGE_DOWN:*` | 非終態 | 不自動重探 | UART 讀取或 select 失敗，bridge 已斷，session 轉為 DETACHED；實際值為 BRIDGE_DOWN:<reason> | 以 session list 確認裝置在線後執行 session attach 或 session recover；裝置不在線時先排除線材或 USB 問題 |
 | `CLEARED` | 非終態 | 不自動重探 | operator 執行 session clear 後，session 解除綁定並以此值記錄 | 裝置在線時會立即清除；否則以 session attach 或 device attach 重新附掛後再操作 |
 | `CONSOLE_UNLOCK_BOOTLOADER` | 終態 | 不自動重探 | console_unlock 步驟遇到 CFE 或 bootloader 提示，不送 secret 並停止後續 TX；空行 probe 之前判定者為零 TX，之後判定者該處之前已送出一次空行 probe | 以 interactive-open --allow-attached 手動進入 bootloader 處理，完成後以 session attach 重試 |

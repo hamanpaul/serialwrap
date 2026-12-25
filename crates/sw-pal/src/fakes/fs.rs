@@ -313,6 +313,16 @@ impl crate::fs_ops::FsOps for FaultFs {
         drop(lock_block);
         self.inner.file_lock_exclusive(p, blocking)
     }
+    fn open_append_private(
+        &self,
+        p: &Path,
+        mode: u32,
+    ) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)> {
+        if self.write_target_faulted(p) {
+            return Err(PalError::plain(PalErrorKind::Io, "fake write fault"));
+        }
+        self.inner.open_append_private(p, mode)
+    }
 }
 
 impl crate::fs_ops::FsOps for MemFs {

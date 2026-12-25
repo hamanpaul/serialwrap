@@ -367,6 +367,8 @@ impl SizeSnapshot {
 pub struct WalWriter {
     dir: PathBuf,
     dir_identity_known: AtomicBool,
+    /// issue 444：收緊 WAL／mirror 權限失敗的 WARNING 在整個 writer（daemon）生命週期只記一次。
+    tighten_warned: AtomicBool,
     wal_path: PathBuf,
     mirror_path: PathBuf,
     rotate_bytes: u64,
@@ -432,6 +434,7 @@ impl WalWriter {
         let writer = WalWriter {
             dir: cfg.dir.clone(),
             dir_identity_known: AtomicBool::new(dir_identity_known),
+            tighten_warned: AtomicBool::new(false),
             wal_path: wal_path.clone(),
             mirror_path,
             rotate_bytes: cfg.rotate_bytes,
@@ -895,10 +898,7 @@ impl WalWriter {
     ) -> PalResult<WalTailReport> {
         // 索引快照先於開檔與取得長度：之後的 append 只會讓檔案變長，快照仍可用；輪替或替換由檔案身分排除。
         // 長度只取這一次，索引定位與退回整檔掃描都以它為界（W7）。
-        let (hint, first) = {
-            let index = self.index_lock();
-            (index.hint(from), index.first_anchor())
-        };
+        let hint = self.index_lock().hint(from);
         let Some(file) = self.fs.open_read(&self.wal_path)? else {
             return Ok(WalTailReport {
                 rows: Vec::new(),
@@ -924,17 +924,22 @@ impl WalWriter {
             (None, Some(_)) => 1,
             (None, None) => 2,
         });
-        // 採用索引時第一列剛驗證過，直接用記住的 seq。
-        let verified_first = first.filter(|_| indexed.is_some()).map(|first| first.seq);
-        let (rows, truncated) = match indexed {
-            Some(found) => found,
-            None => read::tail_range(&*file, len, 0, from, com, limit, self.read_block)?,
+        // 採用索引時第一列剛驗證過，直接用記住的 seq；由檔頭掃描時順便記下第一個可見 seq，
+        // 避免重複讀檔且確保任何讀取錯誤直接以 Err 傳回 RPC（FR-io-07）。
+        let (rows, truncated, scanned_first) = match indexed {
+            Some((rows, truncated)) => (rows, truncated, hint.as_ref().map(|h| h.first.seq)),
+            None => read::tail_range_with_first(
+                &*file,
+                len,
+                0,
+                from,
+                com,
+                limit,
+                self.read_block,
+                with_available,
+            )?,
         };
-        let available_from_seq = if with_available {
-            verified_first.or_else(|| read::available_with(&*file, len, first, self.read_block))
-        } else {
-            None
-        };
+        let available_from_seq = if with_available { scanned_first } else { None };
         Ok(WalTailReport {
             rows,
             truncated,
@@ -949,6 +954,8 @@ impl WalWriter {
         let file = self.fs.open_read(&self.wal_path).ok().flatten()?;
         let len = file.len().ok()?;
         read::available_with(&*file, len, first, self.read_block)
+            .ok()
+            .flatten()
     }
 
     pub fn wal_path(&self) -> PathBuf {
@@ -1548,7 +1555,18 @@ impl WalWriter {
         if inner.file(target).is_some() {
             return Ok(());
         }
-        let handle = self.fs.open_append(self.path_for(target))?;
+        let opened = self.fs.open_append_private(self.path_for(target))?;
+        let handle = opened.file;
+        // 收緊權限失敗不阻擋記錄，handle 照常使用；整個生命週期只告警一次。
+        if let Some(error) = opened.tighten_error {
+            if !self.tighten_warned.swap(true, Ordering::Relaxed) {
+                self.warn(&format!(
+                    "WAL／mirror 檔無法收緊為只有擁有者可讀（照常寫入，整個生命週期只告警一次）：{}：{}",
+                    self.path_for(target).display(),
+                    error.py_message
+                ));
+            }
+        }
         let observed_size = self.fs.size(self.path_for(target)).ok().flatten();
         let size = observed_size.unwrap_or(0);
         let identity = handle.identity().ok();

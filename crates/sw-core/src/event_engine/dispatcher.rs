@@ -4,9 +4,12 @@
 //! worker 執行 `_run_handler`：讀 counter → payload／env → spawn → `fire_completed`／`fire_timeout`／`fire_failed`
 //! → `_post_fire_counter_update`（fires＝新值、`last_fire_ts`＝完成時刻）。關機：`close_intake` 後等到期限，
 //! 逾時 abort 仍在跑者並再等 100 ms（Rust 細化；Python `shutdown(wait=True)` 無期限）。
+//!
+//! worker 執行緒按需建立（v053 M4，同 Python `ThreadPoolExecutor` 只在沒有閒置 worker 時才建）：上限仍為
+//! `per_daemon_max`，沒有事件就一條也不建；閒置超過 [`WORKER_IDLE_TTL`] 的 worker 結束（Python 不收回）。
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{mpsc, Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sw_pal::traits::{
@@ -23,6 +26,12 @@ use super::pyops::{py_time_ms, py_time_s};
 const STDIO_TAIL_BYTES: usize = 4096;
 /// abort 後等待 worker 的 `run` 回收子行程樹返回的寬限。
 const ABORT_GRACE: Duration = Duration::from_millis(100);
+/// 閒置 worker 收回期限（v053 M4）。取 60 秒：週期性事件（心跳、定時 log，常見間隔 ≤30 秒）會一直重用同一條
+/// worker、不反覆建立；一陣大量事件過後一分鐘內把多出的執行緒（堆疊與 TLS）還回去。重建一條執行緒只多約數十 µs，
+/// 期限再短省不了多少、再長則閒置執行緒留得更久。
+pub const WORKER_IDLE_TTL: Duration = Duration::from_secs(60);
+/// worker 建立失敗時 `fire_failed.reason`（Python `threading.Thread.start()` 的 RuntimeError 字串）。
+const THREAD_START_FAILED: &str = "can't start new thread";
 
 fn int_str(i: &PyInt) -> String {
     match i {
@@ -142,10 +151,22 @@ struct State {
     busy: HashSet<String>,
     inflight: usize,
     running: HashMap<String, HandlerAbort>,
+    /// 等閒置 worker 取走的 job；只在有閒置 worker 時排入（否則 job 直接交給新建的 worker）。
+    queue: VecDeque<Job>,
+    /// 存活（含剛建立、尚未開始執行）的 worker 數。恆 `inflight <= workers <= max`：每個在途 job（排隊中、
+    /// 交給新 worker、執行中）各對應一條不同的 worker，所以排入 `queue` 的 job 一定有 worker 會取走。
+    workers: usize,
+    /// 使用中的執行緒名稱編號（`event-dispatch-N`，N 取最小的空號，恆 < max）。
+    names: Vec<bool>,
+    /// stop／drop 後為真：worker 取完 `queue` 後結束。
+    stopped: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
+    /// 有 job 排入或 stop 時喚醒閒置 worker。
+    work: Condvar,
+    idle_ttl: Duration,
     /// `inflight` 歸零時喚醒 stop 的 deadline 等待。
     idle_tx: crossbeam_channel::Sender<()>,
     idle_rx: crossbeam_channel::Receiver<()>,
@@ -155,6 +176,52 @@ struct Shared {
     env: Arc<dyn SysEnv>,
     clock: Arc<dyn Clock>,
     max: usize,
+    /// 只供測試（test-fakes）：存活的 worker 執行緒數與峰值（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    probe: WorkerProbe,
+    /// 只供測試（test-fakes）：下一次建立 worker 執行緒時模擬 `Builder::spawn()` 失敗（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    fail_next_spawn: std::sync::atomic::AtomicBool,
+}
+
+/// 只供測試（test-fakes）：worker 執行緒的存活數與峰值；dispatcher 停止後仍可讀（v053 M4）。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Default)]
+pub struct WorkerProbe(Arc<WorkerCounts>);
+
+#[cfg(feature = "test-fakes")]
+#[derive(Default)]
+struct WorkerCounts {
+    live: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "test-fakes")]
+impl WorkerProbe {
+    /// 目前存活（已進入執行緒主體、尚未結束）的 worker 數。
+    pub fn live(&self) -> usize {
+        self.0.live.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// 曾同時存活的 worker 數最大值。
+    pub fn peak(&self) -> usize {
+        self.0.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn enter(&self) -> WorkerGuard {
+        use std::sync::atomic::Ordering;
+        let now = self.0.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        WorkerGuard(self.clone())
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+struct WorkerGuard(WorkerProbe);
+
+#[cfg(feature = "test-fakes")]
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        (self.0).0.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 可回報失敗的 emit（Python `event_emit=self._log.write`：寫檔例外穿出 `_emit`）。`Err` 內容僅供診斷。
@@ -165,10 +232,9 @@ struct Job {
     line: String,
 }
 
-/// `per_daemon_max` 條 worker thread `event-dispatch-N`＋有界 job channel（`dispatch` 先以 inflight 檢查，送出不阻塞）。
+/// 至多 `per_daemon_max` 條按需建立的 worker thread `event-dispatch-N`（`dispatch` 先以 inflight 檢查，不阻塞）。
 pub struct Dispatcher {
     shared: Arc<Shared>,
-    jobs: Mutex<Option<mpsc::SyncSender<Job>>>,
 }
 
 fn event(pairs: Vec<(&str, PyValue)>) -> PyDict {
@@ -180,6 +246,14 @@ fn event(pairs: Vec<(&str, PyValue)>) -> PyDict {
 }
 
 impl Shared {
+    fn halt_workers(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = true;
+        self.work.notify_all();
+    }
+
     fn release(&self, rule_id: &str) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.busy.remove(rule_id);
@@ -321,6 +395,39 @@ impl Shared {
         counter.last_fire_ts = Some(PyInt::Small(i128::from(py_time_ms(&*self.clock))));
         let _ = self.counters.save(rule_id, &counter);
     }
+
+    /// worker 主體：先跑交給它的 job，之後取 `queue`；閒置超過 `idle_ttl` 或 stop 後（`queue` 已空）結束。
+    /// 結束的判定與 `dispatch` 的「是否新建」判定都在 `state` 鎖內，兩者不會同時以為對方會接手。
+    fn worker_main(self: Arc<Self>, slot: usize, first: Job) {
+        #[cfg(feature = "test-fakes")]
+        let _guard = self.probe.enter();
+        let mut job = Some(first);
+        while let Some(j) = job.take() {
+            // run_inner panic 時名額已由 RAII 釋放，worker 存活（審查 sol-backfill p7-20261028 #1）。
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.run_handler(j.fire, j.line)
+            }));
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut timed_out = false;
+            job = loop {
+                if let Some(next) = st.queue.pop_front() {
+                    break Some(next);
+                }
+                // 此時本 worker 不在執行，其餘在途 job 各有自己的 worker，故結束後仍有 inflight <= workers。
+                if st.stopped || timed_out {
+                    st.workers -= 1;
+                    st.names[slot] = false;
+                    break None;
+                }
+                let (guard, res) = self
+                    .work
+                    .wait_timeout(st, self.idle_ttl)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                timed_out = res.timed_out();
+            };
+        }
+    }
 }
 
 impl Dispatcher {
@@ -349,10 +456,31 @@ impl Dispatcher {
         env: Arc<dyn SysEnv>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let max = per_daemon_max.max(1);
+        Self::with_idle_ttl(
+            per_daemon_max,
+            spawner,
+            counters,
+            emit,
+            env,
+            clock,
+            WORKER_IDLE_TTL,
+        )
+    }
+
+    fn with_idle_ttl(
+        per_daemon_max: usize,
+        spawner: Arc<dyn HandlerSpawner>,
+        counters: Arc<CounterStore>,
+        emit: FallibleEmit,
+        env: Arc<dyn SysEnv>,
+        clock: Arc<dyn Clock>,
+        idle_ttl: Duration,
+    ) -> Self {
         let (idle_tx, idle_rx) = crossbeam_channel::bounded(1);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
+            work: Condvar::new(),
+            idle_ttl,
             idle_tx,
             idle_rx,
             spawner,
@@ -361,31 +489,42 @@ impl Dispatcher {
             env,
             clock,
             max: per_daemon_max,
+            #[cfg(feature = "test-fakes")]
+            probe: WorkerProbe::default(),
+            #[cfg(feature = "test-fakes")]
+            fail_next_spawn: std::sync::atomic::AtomicBool::new(false),
         });
-        let (tx, rx) = mpsc::sync_channel::<Job>(max);
-        let rx = Arc::new(Mutex::new(rx));
-        for n in 0..max {
-            let rx = Arc::clone(&rx);
-            let shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name(format!("event-dispatch-{n}"))
-                .spawn(move || loop {
-                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                    match job {
-                        Ok(job) => {
-                            let shared = &shared;
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                shared.run_handler(job.fire, job.line)
-                            }));
-                        }
-                        Err(_) => break,
-                    }
-                })
-                .expect("spawn event-dispatch worker");
+        Self { shared }
+    }
+
+    /// 在 `state` 鎖內建立一條 worker 並把 `first` 交給它；失敗時（執行緒資源耗盡）回 `Err`，`first` 丟棄。
+    fn spawn_worker(&self, st: &mut State, first: Job) -> Result<(), ()> {
+        #[cfg(feature = "test-fakes")]
+        if self
+            .shared
+            .fail_next_spawn
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(());
         }
-        Self {
-            shared,
-            jobs: Mutex::new(Some(tx)),
+        let slot = match st.names.iter().position(|used| !used) {
+            Some(slot) => slot,
+            None => {
+                st.names.push(false);
+                st.names.len() - 1
+            }
+        };
+        let shared = Arc::clone(&self.shared);
+        let spawned = std::thread::Builder::new()
+            .name(format!("event-dispatch-{slot}"))
+            .spawn(move || shared.worker_main(slot, first));
+        match spawned {
+            Ok(_) => {
+                st.names[slot] = true;
+                st.workers += 1;
+                Ok(())
+            }
+            Err(_) => Err(()),
         }
     }
 
@@ -414,21 +553,79 @@ impl Dispatcher {
             }
             st.busy.insert(rule_id.clone());
             st.inflight += 1;
-        }
-        let sent = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|tx| {
-                tx.try_send(Job {
+            if st.workers >= st.inflight {
+                // 有閒置（或剛跑完、正要回頭取 job）的 worker：排入並喚醒一條。
+                st.queue.push_back(Job {
                     fire,
                     line: matched_line,
-                })
-            });
-        if !matches!(sent, Some(Ok(()))) {
-            self.shared.release(&rule_id);
+                });
+                self.shared.work.notify_one();
+                return;
+            }
+            let selector = fire.selector.clone();
+            let job = Job {
+                fire,
+                line: matched_line,
+            };
+            if self.spawn_worker(&mut st, job).is_ok() {
+                return;
+            }
+            // Python `submit` 例外：釋放名額後（鎖外）寫 fire_failed，不跑 handler、不動 counter。
+            st.busy.remove(&rule_id);
+            st.inflight -= 1;
+            if st.inflight == 0 {
+                let _ = self.shared.idle_tx.try_send(());
+            }
+            drop(st);
+            let _ = (self.shared.emit)(event(vec![
+                ("type", PyValue::from("fire_failed")),
+                ("rule_id", PyValue::from(rule_id.as_str())),
+                ("selector", PyValue::from(selector.as_str())),
+                ("reason", PyValue::from(THREAD_START_FAILED)),
+            ]));
         }
+    }
+
+    /// 只供測試（test-fakes）：同 [`Dispatcher::start`]，閒置 worker 的收回期限改為 `idle_ttl`（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    pub fn start_with_idle_ttl_for_test(
+        per_daemon_max: usize,
+        spawner: Arc<dyn HandlerSpawner>,
+        counters: Arc<CounterStore>,
+        emit: Arc<dyn Fn(PyDict) + Send + Sync>,
+        env: Arc<dyn SysEnv>,
+        clock: Arc<dyn Clock>,
+        idle_ttl: Duration,
+    ) -> Self {
+        let emit: FallibleEmit = Arc::new(move |ev| {
+            emit(ev);
+            Ok(())
+        });
+        Self::with_idle_ttl(per_daemon_max, spawner, counters, emit, env, clock, idle_ttl)
+    }
+
+    /// 只供測試（test-fakes）：worker 執行緒的存活數觀察點（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    pub fn worker_probe_for_test(&self) -> WorkerProbe {
+        self.shared.probe.clone()
+    }
+
+    /// 只供測試（test-fakes）：在途 job 數（排隊、交給新 worker、執行中，到 handler 收尾釋放名額為止）。
+    #[cfg(feature = "test-fakes")]
+    pub fn inflight_for_test(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inflight
+    }
+
+    /// 只供測試（test-fakes）：下一次建立 worker 執行緒時模擬 `Builder::spawn()` 失敗（v053 M4）。
+    #[cfg(feature = "test-fakes")]
+    pub fn fail_next_worker_spawn_for_test(&self) {
+        self.shared
+            .fail_next_spawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 冪等；之後 `dispatch()` 直接丟棄（不 spawn、不計 fire_count），已在跑的 handler 不受影響（R1-F2）。
@@ -443,8 +640,8 @@ impl Dispatcher {
     /// 先 close_intake；等到 deadline；逾時 `HandlerAbort::trigger()`，之後最多再等 100 ms。
     pub fn stop(self, deadline: Instant) -> DispatcherStopReport {
         self.close_intake();
-        // 關閉 job channel：閒置 worker 收到 Err 後結束；忙碌 worker 跑完當前 handler 後結束。
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // 閒置 worker 立即結束；忙碌 worker 跑完當前 handler（與已排入的 job）後結束。
+        self.shared.halt_workers();
         let shared = &self.shared;
         let wait_idle = |until: Instant| {
             // 從 Instant 期限取剩餘時間，再映射至注入的單調 Clock；FakeClock 因而能確定性推進 deadline。
@@ -494,6 +691,13 @@ impl Dispatcher {
             .collect();
         unreaped.sort();
         DispatcherStopReport { aborted, unreaped }
+    }
+}
+
+impl Drop for Dispatcher {
+    /// 未經 `stop` 就丟棄時（或 `stop` 返回後）讓閒置 worker 結束，不等閒置期限。
+    fn drop(&mut self) {
+        self.shared.halt_workers();
     }
 }
 

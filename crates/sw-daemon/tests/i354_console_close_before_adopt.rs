@@ -121,6 +121,15 @@ fn i354_rpc_release_before_adopt_closes_pty() {
     let gate = stall_hub(&rig);
     let gen_before = hub.close_generation();
     let (_client_id, io) = attach_console(&rig);
+    // issue 329（BC-39 L1）：release 只關閉外部沒人開著的 PTY console。本列驗「關閉早於收養」，先讓 console 過 attach
+    // grace、持有者快照看不到它（有人開著而保留的情境見 i329_release_keeps_pty_rig.rs）。
+    rig.service
+        .console
+        .as_ref()
+        .expect("fake PTY factory")
+        .fake
+        .set_held(Some(Default::default()));
+    rig.service.clock.advance(Duration::from_secs(3));
     let released = rig.service.call(
         "device.release",
         r#"{"selector":"COM0","source":"agent:i354","reason":"close before adopt"}"#,

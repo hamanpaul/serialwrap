@@ -253,6 +253,49 @@ fn stop_daemon_unreachable_task_not_running_no_end() {
     assert!(fbool(&j, "graceful"));
 }
 
+/// V053-bbf36f6-1（規則 1）：`daemon.stop` 因端點無法解析（`resolve_tcp` 失敗）或 AF_UNIX 不可用而沒有送出時，
+/// 沒有型別化的連線失敗（`RpcFailure` 為 `None`，與 dded13da 相同），停止序照舊視為「已送達」：
+/// 查不到 daemon 即結束，不查排程工作、不 `/End`，回報 graceful。F8 的失敗階段只給 `-v` 提示用，
+/// 不得把這兩種情況變成「RPC 不可達」而硬停排程工作。
+#[test]
+fn stop_unresolvable_or_no_af_unix_endpoint_never_ends_task() {
+    let unresolvable = wintask()
+        .with_command(&TASK_QUERY, 0, "Running\r\n", "")
+        .with_command(&END, 0, "", "");
+    unresolvable.rpc().fail_resolve(
+        "127.0.0.1",
+        sw_pal::traits::PalError::new(
+            sw_pal::PalErrorKind::Io,
+            Some(11001),
+            None,
+            "No such host is known.",
+            "[Errno 11001] getaddrinfo failed",
+        ),
+    );
+    let no_af_unix = wintask()
+        .with_var("SERIALWRAP_ENDPOINT", "unix:///run/sw-f8/serialwrapd.sock")
+        .with_command(&TASK_QUERY, 0, "Running\r\n", "")
+        .with_command(&END, 0, "", "");
+    for (label, t) in [("unresolvable", unresolvable), ("no_af_unix", no_af_unix)] {
+        let (rc, out, err) = t.run(&["service", "stop"]);
+        assert_eq!(rc, 0, "{label}：out={out} err={err}");
+        assert!(!ran_task_query(&t), "{label}：不得查詢排程工作：{:?}", t.calls());
+        assert!(!ran_end(&t), "{label}：不得 /End：{:?}", t.calls());
+        assert_eq!(count_event(&t, RUN_DISABLE), 1, "{label}");
+        assert_eq!(count_event(&t, RUN_ENABLE), 1, "{label}");
+        let j = json(&out);
+        assert_eq!(
+            keys(&j),
+            set_of(&["action", "graceful", "mode", "ok"]),
+            "{label}：P4 形狀：{out}"
+        );
+        assert!(fbool(&j, "ok"), "{label}：{out}");
+        assert!(fbool(&j, "graceful"), "{label}：{out}");
+        assert_eq!(fstr(&j, "action"), "stop", "{label}");
+        assert_eq!(fstr(&j, "mode"), "windows-task", "{label}");
+    }
+}
+
 #[test]
 fn stop_wait_timeout_then_end() {
     for (end_rc, want_ok) in [(0, true), (1, false)] {

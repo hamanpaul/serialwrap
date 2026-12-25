@@ -221,6 +221,7 @@ struct RpcState {
     post_relaunch_responses: BTreeMap<(String, String), VecDeque<String>>,
     refused: BTreeMap<String, PalErrorKind>,
     refuse_from_connect: BTreeMap<String, usize>,
+    refuse_from_connect_kind: BTreeMap<String, (usize, PalErrorKind)>,
     refused_connect_labels: BTreeMap<String, String>,
     refused_connect_events: Vec<(u64, String)>,
     refuse_first: BTreeMap<String, usize>,
@@ -240,6 +241,9 @@ struct RpcState {
     ignore_supervisor_hold: bool,
     live: BTreeSet<String>,
     fail_after_send: BTreeSet<(String, String)>,
+    send_error: BTreeMap<(String, String), PalError>,
+    recv_error: BTreeMap<(String, String), PalError>,
+    resolve_failures: BTreeMap<String, PalError>,
     recv_timeout: BTreeSet<(String, String)>,
     recv_timeout_once_after: BTreeMap<(String, String), usize>,
     requests: Vec<(String, String, String)>,
@@ -586,6 +590,40 @@ impl FakeRpcConnector {
             .insert(canonical_endpoint(ep), n);
     }
 
+    /// `ep` 的第 `n` 次連線（1 起算，含）起以指定 `kind` 拒絕。
+    pub fn refuse_from_connect_with(&self, ep: &str, n: usize, kind: PalErrorKind) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refuse_from_connect_kind
+            .insert(canonical_endpoint(ep), (n, kind));
+    }
+
+    /// `(ep, method)` 在 `send_all` 階段回傳指定錯誤（連線先成功，送出階段失敗）。
+    pub fn send_error(&self, ep: &str, method: &str, err: PalError) {
+        let ep = canonical_endpoint(ep);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.live.insert(ep.clone());
+        st.send_error.insert((ep, method.to_string()), err);
+    }
+
+    /// `(ep, method)` 在 `recv` 階段回傳指定錯誤（連線與送出皆成功，讀取回應階段失敗）。
+    pub fn recv_error(&self, ep: &str, method: &str, err: PalError) {
+        let ep = canonical_endpoint(ep);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.live.insert(ep.clone());
+        st.recv_error.insert((ep, method.to_string()), err);
+    }
+
+    /// TCP 主機名解析失敗。
+    pub fn fail_resolve(&self, host: &str, err: PalError) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_failures
+            .insert(host.to_string(), err);
+    }
+
     /// 將 endpoint 下一次失敗的連線標記為指定 RPC 的 gone 事件（測試事件序用）。
     pub fn refused_connect_as(&self, ep: &str, method: &str) {
         self.state
@@ -719,6 +757,12 @@ impl RpcConnector for FakeRpcConnector {
                 "fake endpoint gone",
             ));
         }
+        if let Some((n, kind)) = st.refuse_from_connect_kind.get(&key).copied() {
+            if count >= n {
+                record_refused_connect(&mut st, &key);
+                return Err(PalError::plain(kind, "fake endpoint refused from connect"));
+            }
+        }
         if st.refuse_first.get(&key).is_some_and(|n| count <= *n) {
             record_refused_connect(&mut st, &key);
             return Err(PalError::plain(
@@ -761,8 +805,14 @@ impl RpcConnector for FakeRpcConnector {
         }))
     }
 
-    fn resolve_tcp(&self, _host: &str, _port: u16) -> PalResult<()> {
-        Ok(())
+    fn resolve_tcp(&self, host: &str, _port: u16) -> PalResult<()> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_failures
+            .get(host)
+            .cloned()
+            .map_or(Ok(()), Err)
     }
 }
 
@@ -775,6 +825,9 @@ impl RpcStream for FakeRpcStream {
             st.requests.push((self.key.clone(), method.clone(), params));
             st.request_seq.push(super::next_event_seq());
             let slot = (self.key.clone(), method.clone());
+            if let Some(err) = st.send_error.get(&slot).cloned() {
+                return Err(err);
+            }
             let method_call = {
                 let count = st.method_calls.entry(slot.clone()).or_insert(0);
                 *count += 1;
@@ -879,6 +932,9 @@ impl RpcStream for FakeRpcStream {
         if let Some(method) = &self.last_method {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let slot = (self.key.clone(), method.clone());
+            if let Some(err) = st.recv_error.get(&slot).cloned() {
+                return Err(err);
+            }
             if st.recv_timeout.contains(&slot) {
                 return Err(crate::traits::timed_out());
             }

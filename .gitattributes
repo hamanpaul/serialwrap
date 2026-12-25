@@ -37,6 +37,9 @@ scripts/rust/goldens/pyre_corpus.txt text eol=lf
 docs/architecture/** -text
 tools/architecture_overlay.py -text
 
+# Python 執行環境的固定啟動檔以 SHA-256 釘住內容（tools/stage3/python_launcher.py）；Windows checkout 不得轉 CRLF。
+scripts/rust/bundle-python3-launcher text eol=lf
+
 # Stage 3 L1.5 將 func-test 全樹列為凍結工具；Windows checkout 保留 Git blob 原始位元組。
 func-test/** -text
 # Stage 3 凍結工具、公開證據與退役 metadata 以原始位元組計算雜湊；Windows checkout 不做任何 EOL 轉換。
@@ -45,3 +48,5 @@ docs/rust-refactor/evidence/** -text
 packaging/python_daemon_retirement.json -text
 # 第三方授權清單建包時逐位元組比對；全文照原樣收錄，不做空白檢查。
 packaging/third-party/** text eol=lf -whitespace
+# vendor/fancy-regex 是 crates.io 0.16.2 的逐檔副本，SHA-256 登記在 vendor/fancy-regex.upstream.json；任何行尾轉換都會讓核對失敗。
+vendor/fancy-regex/** -text
