@@ -552,6 +552,239 @@ def select_catalog_scope(
     return out
 
 
+# ---------------------------------------------------------------- 雙前端一致性（issue 431，F1～F4）
+
+FRONTENDS: tuple[str, ...] = ("plugin", "standalone", "both")
+# 與 ``python3 -m realhw --tier p0,p1`` 對應的 realhw 層級；破壞性案例不在比對範圍。
+FRONTEND_TIERS = frozenset({"p0", "p1"})
+_FRONTEND_COMPARE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("verdict", "status"),
+    ("category", "category"),
+    ("reason_code", "reason_code"),
+)
+
+
+def frontend_scope(scope: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """範圍內可做雙前端比對的案例：realhw 的 P0＋P1 非破壞性案例（保持 catalog 順序）。"""
+    return [
+        dict(item)
+        for item in scope
+        if str(item.get("suite") or "") == "realhw"
+        and str(item.get("group") or "") in FRONTEND_TIERS
+        and not item.get("destructive")
+    ]
+
+
+def frontend_arg_errors(frontend: str, suite: str, scope: Sequence[Mapping[str, Any]]) -> list[str]:
+    """``--frontend`` 的參數核對；回傳錯誤清單（空清單表示可用）。"""
+    if frontend not in FRONTENDS:
+        return [f"不支援的 --frontend：{frontend}（僅接受 {'|'.join(FRONTENDS)}）"]
+    if frontend == "plugin":
+        return []
+    if suite != "realhw":
+        return [f"--frontend {frontend} 只適用 --suite realhw（目前為 {suite}）"]
+    if not frontend_scope(scope):
+        return [f"--frontend {frontend} 需要至少一支 P0＋P1 非破壞性 realhw 案例，選定範圍內沒有可比較的案例"]
+    return []
+
+
+def _frontend_row(raw: Mapping[str, Any], *, status: str | None = None) -> dict[str, Any]:
+    return {
+        "id": str(raw.get("id") or ""),
+        "status": status if status is not None else str(raw.get("verdict") or raw.get("status") or "").strip().upper(),
+        "category": str(raw.get("category") or ""),
+        "reason_code": str(raw.get("reason_code") or ""),
+        "reason": str(raw.get("reason") or ""),
+    }
+
+
+def plugin_frontend_rows(report_doc: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """plugin 的 ``report.json`` → 逐案比對列。prepare_run 排除的「環境不支援」列為 ENV_UNSUPPORTED。"""
+    rows = [_frontend_row(r) for r in (report_doc.get("results") or []) if isinstance(r, Mapping)]
+    for ex in report_doc.get("excluded") or []:
+        if not isinstance(ex, Mapping):
+            continue
+        kind = str(ex.get("kind") or "").strip()
+        row = _frontend_row(ex, status="ENV_UNSUPPORTED" if kind == "env_unsupported" else f"EXCLUDED:{kind or '?'}")
+        row["category"] = row["category"] or "environment"
+        rows.append(row)
+    return rows
+
+
+def standalone_frontend_rows(
+    report_doc: Mapping[str, Any], *, requires_by_id: Mapping[str, Sequence[str]]
+) -> list[dict[str, Any]]:
+    """standalone 的 ``report.json`` → 逐案比對列。
+
+    只有「案例需要的能力在本次 preflight 缺項、且原因碼等於缺項原因碼」的環境 SKIP 才視為環境不支援
+    （與 plugin 的 prepare_run 排除規則同一個判斷式）；其他 SKIP（例如前置不滿足）維持 SKIP。
+    """
+    from realhw import harness  # noqa: PLC0415
+
+    meta = report_doc.get("meta") if isinstance(report_doc.get("meta"), Mapping) else {}
+    caps = dict(meta.get("capabilities_missing") or {})
+    rows: list[dict[str, Any]] = []
+    for raw in report_doc.get("results") or []:
+        if not isinstance(raw, Mapping):
+            continue
+        row = _frontend_row(raw)
+        if row["status"] == "SKIP" and row["category"] == "environment":
+            chosen = harness.pick_missing_capability(requires_by_id.get(row["id"]) or (), caps)
+            if chosen is not None and row["reason_code"] == str(caps[chosen]):
+                row["status"] = "ENV_UNSUPPORTED"
+        rows.append(row)
+    return rows
+
+
+def frontend_identity_problems(plugin_meta: Mapping[str, Any] | None, standalone_meta: Mapping[str, Any] | None) -> list[str]:
+    """兩個前端報告的版本與受測 daemon 身分必須相同；任一邊量不到都算不同。"""
+    problems: list[str] = []
+    pm = plugin_meta if isinstance(plugin_meta, Mapping) else {}
+    sm = standalone_meta if isinstance(standalone_meta, Mapping) else {}
+    if not pm or not sm:
+        return ["兩個前端的報告都必須帶 meta 才能核對版本與受測 daemon 身分"
+                f"（plugin={'有' if pm else '缺'}、standalone={'有' if sm else '缺'}）"]
+    if str(pm.get("version") or "") != str(sm.get("version") or ""):
+        problems.append(f"部署版本不同：plugin={pm.get('version')!r}、standalone={sm.get('version')!r}")
+    ps = pm.get("subject") if isinstance(pm.get("subject"), Mapping) else None
+    ss = sm.get("subject") if isinstance(sm.get("subject"), Mapping) else None
+    if ps is None or ss is None:
+        problems.append(
+            f"受測 daemon 身分缺漏：plugin={'有' if ps is not None else '缺'}、standalone={'有' if ss is not None else '缺'}"
+        )
+        return problems
+    for key in ("implementation", "version", "code_fingerprint", "image_sha256", "runtime_sha256"):
+        if ps.get(key) != ss.get(key):
+            problems.append(f"受測 daemon {key} 不同：plugin={ps.get(key)!r}、standalone={ss.get(key)!r}")
+    return problems
+
+
+def _side(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {"verdict": row.get("status", ""), "category": row.get("category", ""),
+            "reason_code": row.get("reason_code", ""), "reason": row.get("reason", "")}
+
+
+def _fmt_side(side: Mapping[str, Any] | None) -> str:
+    if side is None:
+        return "（無此列）"
+    return f"verdict={side['verdict']} category={side['category'] or '-'} reason_code={side['reason_code'] or '-'}"
+
+
+def compare_frontends(
+    expected_ids: Sequence[str],
+    plugin_rows: Sequence[Mapping[str, Any]],
+    standalone_rows: Sequence[Mapping[str, Any]],
+    *,
+    extra_problems: Sequence[str] = (),
+) -> dict[str, Any]:
+    """逐案比對兩個前端的 verdict／category／reason_code（F3）。
+
+    不一致、少一案、多一案、重複列、預期集合為空、``extra_problems`` 非空都令 ``consistent=False``；
+    兩邊都是 ENV_UNSUPPORTED（且三欄相同）算一致，數量列在 ``counts.env_unsupported_both``。
+    """
+    expected = [str(i) for i in expected_ids]
+    expected_set = set(expected)
+    problems: list[str] = [str(p) for p in extra_problems]
+
+    def group(rows: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+        out: dict[str, list[Mapping[str, Any]]] = {}
+        for row in rows:
+            out.setdefault(str(row.get("id") or ""), []).append(row)
+        return out
+
+    sides = {"plugin": group(plugin_rows), "standalone": group(standalone_rows)}
+    counts = {
+        "expected": len(expected), "matched": 0, "mismatched": 0,
+        "missing_plugin": 0, "missing_standalone": 0,
+        "unexpected_plugin": 0, "unexpected_standalone": 0,
+        "duplicate": 0, "env_unsupported_both": 0,
+    }
+    if not expected:
+        problems.append("沒有任何預期比對的案例（不得以空集合判一致）")
+
+    cases: list[dict[str, Any]] = []
+    for cid in expected:
+        entry: dict[str, Any] = {"id": cid, "plugin": None, "standalone": None, "fields": [], "consistent": False}
+        chosen: dict[str, Mapping[str, Any] | None] = {}
+        dup = False
+        for name in ("plugin", "standalone"):
+            rows = sides[name].get(cid) or []
+            if not rows:
+                counts[f"missing_{name}"] += 1
+                problems.append(f"{cid}：{name} 沒有這一案的結果（少一案）")
+                chosen[name] = None
+            else:
+                if len(rows) > 1:
+                    dup = True
+                    counts["duplicate"] += 1
+                    problems.append(f"{cid}：{name} 回報了 {len(rows)} 列（重複）")
+                chosen[name] = rows[-1]
+        entry["plugin"], entry["standalone"] = _side(chosen["plugin"]), _side(chosen["standalone"])
+        if chosen["plugin"] is not None and chosen["standalone"] is not None and not dup:
+            diff = [label for label, key in _FRONTEND_COMPARE_FIELDS
+                    if str(chosen["plugin"].get(key) or "") != str(chosen["standalone"].get(key) or "")]
+            entry["fields"] = diff
+            if diff:
+                counts["mismatched"] += 1
+                problems.append(
+                    f"{cid}：{'、'.join(diff)} 不一致 — plugin：{_fmt_side(entry['plugin'])}；"
+                    f"standalone：{_fmt_side(entry['standalone'])}"
+                )
+            else:
+                entry["consistent"] = True
+                counts["matched"] += 1
+                if str(chosen["plugin"].get("status")) == "ENV_UNSUPPORTED":
+                    counts["env_unsupported_both"] += 1
+        cases.append(entry)
+
+    for name in ("plugin", "standalone"):
+        for cid in sides[name]:
+            if cid not in expected_set:
+                counts[f"unexpected_{name}"] += 1
+                problems.append(f"{cid}：{name} 多回報了預期範圍外的案例（多一案）")
+
+    return {
+        "compared": True,
+        "consistent": not problems,
+        "counts": counts,
+        "problems": problems,
+        "cases": cases,
+    }
+
+
+def render_frontend_section(frontend: Mapping[str, Any]) -> list[str]:
+    """雙前端比對的 Markdown 段落（已含空行起首）。"""
+    lines = ["", "## 雙前端一致性（plugin vs `python3 -m realhw`）", "",
+             f"- 要求的前端：`{frontend.get('requested')}`"]
+    cmp = frontend.get("comparison")
+    if not isinstance(cmp, Mapping):
+        lines.append("- 只以單一前端執行，沒有逐案比對。")
+        return lines
+    counts = cmp.get("counts") or {}
+    lines.append(
+        f"- 比對結果：**{'一致' if cmp.get('consistent') else '不一致'}**；預期 {counts.get('expected', 0)} 案、"
+        f"一致 {counts.get('matched', 0)}、不一致 {counts.get('mismatched', 0)}、"
+        f"plugin 缺 {counts.get('missing_plugin', 0)}／standalone 缺 {counts.get('missing_standalone', 0)}、"
+        f"plugin 多 {counts.get('unexpected_plugin', 0)}／standalone 多 {counts.get('unexpected_standalone', 0)}、"
+        f"重複 {counts.get('duplicate', 0)}；兩邊都環境不支援 {counts.get('env_unsupported_both', 0)} 案"
+    )
+    state = frontend.get("start_state")
+    if isinstance(state, Mapping):
+        lines.append(f"- 兩次執行的起點：{'相同' if state.get('equal') else '不同'}（{state.get('note') or '-'}）")
+    for p in cmp.get("problems") or []:
+        lines.append(f"- 問題：{p}")
+    if cmp.get("cases"):
+        lines += ["", "| case | plugin | standalone | 一致 |", "|---|---|---|---|"]
+        for case in cmp["cases"]:
+            lines.append(
+                f"| `{case.get('id')}` | {_fmt_side(case.get('plugin'))} | {_fmt_side(case.get('standalone'))} "
+                f"| {'是' if case.get('consistent') else '否'} |"
+            )
+    return lines
+
+
 def aggregate_results(
     *,
     catalog: Sequence[Mapping[str, Any]],
@@ -566,6 +799,7 @@ def aggregate_results(
     steps: Sequence[Mapping[str, Any]] = (),
     repo_commit: str = "",
     assets: Mapping[str, Any] | None = None,
+    frontend: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """彙整所有觀測結果，強制每支預期案例恰好一列；任何缺漏、重複、未知、FAIL、SKIP 都判 FAIL。"""
     scope = select_catalog_scope(catalog, suite=suite, requested_cases=requested_cases)
@@ -668,7 +902,7 @@ def aggregate_results(
         else "FAIL"
     )
 
-    return {
+    report: dict[str, Any] = {
         "schema_version": 2,
         "run_id": run_id,
         "repo_commit": repo_commit or detect_repo_commit(),
@@ -693,6 +927,9 @@ def aggregate_results(
         "integrity_errors": integrity_errors,
         "cases": rows_out,
     }
+    if frontend:
+        report["frontend"] = dict(frontend)
+    return report
 
 
 def _status_label(status: str) -> str:
@@ -746,6 +983,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         lines += ["", "## 完整性／核對錯誤", ""]
         for err in errors:
             lines.append(f"- {err}")
+    if report.get("frontend"):
+        lines += render_frontend_section(report["frontend"])
 
     lines += [
         "",
@@ -803,6 +1042,10 @@ def _cli_validate_args(args: argparse.Namespace) -> int:
         scope = select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
     except ValueError as exc:
         print(f"參數錯誤：{exc}", file=sys.stderr)
+        return 2
+    frontend_errs = frontend_arg_errors(getattr(args, "frontend", "plugin"), args.suite, scope)
+    if frontend_errs:
+        print("參數錯誤：" + "；".join(frontend_errs), file=sys.stderr)
         return 2
     needs_container = any(item["suite"] in ("regression", "realhw") for item in scope)
     needs_rm_topo = any(item["suite"] == "rm-topo" for item in scope)
@@ -914,6 +1157,27 @@ def _compare_shard_subjects(
     return errors
 
 
+def _check_frontend_doc(name: str, fdoc: Any, requested: str) -> list[str]:
+    """realhw 分片子報告的前端宣告必須與本次要求相同；``both`` 另須帶一致的逐案比對（fail-closed）。"""
+    declared = str(fdoc.get("requested") or "") if isinstance(fdoc, Mapping) else "plugin"
+    if fdoc is not None and not isinstance(fdoc, Mapping):
+        return [f"子報告 {name} 的 frontend 欄位格式無效"]
+    if declared != requested:
+        return [f"子報告 {name} 宣告的前端（{declared or '未宣告'}）與本次要求的前端（{requested}）不符"]
+    if requested != "both":
+        return []
+    cmp = fdoc.get("comparison") if isinstance(fdoc, Mapping) else None
+    if not isinstance(cmp, Mapping) or not cmp.get("compared"):
+        reason = ""
+        if isinstance(cmp, Mapping) and cmp.get("problems"):
+            reason = "：" + "；".join(str(p) for p in cmp["problems"])
+        return [f"子報告 {name} 沒有完成雙前端逐案比對{reason}"]
+    if cmp.get("consistent") is not True:
+        probs = [str(p) for p in cmp.get("problems") or []] or ["comparison.consistent 不是 true"]
+        return [f"雙前端比對不一致：{p}" for p in probs]
+    return []
+
+
 def load_sub_reports(
     inputs: Sequence[str],
     *,
@@ -921,6 +1185,8 @@ def load_sub_reports(
     scope: Sequence[Mapping[str, Any]],
     bundle_dir: Path | None = None,
     candidate: Mapping[str, Any] | None = None,
+    frontend: str = "plugin",
+    frontend_out: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], list[str]]:
     """讀取子報告並逐分片、逐拓樸核對身分與資產（T1／T2／V053-dab4b0c-2）。
 
@@ -986,6 +1252,10 @@ def load_sub_reports(
         if shard_name in seen_shards:
             errors.append(f"分片 {shard_name} 重複回報（{seen_shards[shard_name]} 與 {path.name}）")
         seen_shards.setdefault(shard_name, path.name)
+        if shard_name == "realhw":
+            errors.extend(_check_frontend_doc(path.name, doc.get("frontend"), frontend))
+            if isinstance(doc.get("frontend"), Mapping) and frontend_out is not None:
+                frontend_out.update(dict(doc["frontend"]))
         reported_ids = [str(o.get("id") or "") for o in doc_obs]
         for cid in dict.fromkeys(reported_ids):
             if cid not in expected_cases[shard_name]:
@@ -1090,12 +1360,17 @@ def _cli_aggregate(args: argparse.Namespace) -> int:
         return 2
     steps, candidate_errors = parse_step_args(args.step or [])
     candidate_errors.extend(check_required_steps(scope, steps))
+    frontend = str(getattr(args, "frontend", "plugin") or "plugin")
+    candidate_errors.extend(frontend_arg_errors(frontend, args.suite, scope))
+    frontend_doc: dict[str, Any] = {}
     observations, subject, assets, sub_errors = load_sub_reports(
         args.input or [],
         run_id=args.run_id,
         scope=scope,
         bundle_dir=bundle_path,
         candidate=candidate,
+        frontend=frontend,
+        frontend_out=frontend_doc,
     )
     candidate_errors.extend(sub_errors)
 
@@ -1115,6 +1390,7 @@ def _cli_aggregate(args: argparse.Namespace) -> int:
         steps=steps,
         repo_commit=args.repo_commit or detect_repo_commit(),
         assets=assets,
+        frontend=(frontend_doc or {"requested": frontend, "comparison": None}) if frontend != "plugin" else None,
     )
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1151,6 +1427,7 @@ def main(argv: list[str] | None = None) -> int:
     p_va = sub.add_parser("validate-args")
     p_va.add_argument("--suite", required=True)
     p_va.add_argument("--case", action="append", default=[])
+    p_va.add_argument("--frontend", default="plugin", help="plugin|standalone|both（後兩者只適用 realhw）")
     p_va.set_defaults(func=_cli_validate_args)
 
     p_ag = sub.add_parser("aggregate")
@@ -1163,6 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--run-id", required=True, help="本次執行代號；子報告的 run_id 必須相同")
     p_ag.add_argument("--repo-commit", default="", help="測試台 repo HEAD commit")
     p_ag.add_argument("--step", action="append", default=[], help="子步驟結束碼，格式 名稱=結束碼")
+    p_ag.add_argument("--frontend", default="plugin", help="本次要求的前端（plugin|standalone|both）")
     p_ag.set_defaults(func=_cli_aggregate)
 
     ns = parser.parse_args(argv)
