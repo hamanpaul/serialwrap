@@ -9795,7 +9795,13 @@ impl SessionCore {
     ///
     /// issue 325（BC-38 R7）：boot_interrupt lease 結束後還沒做的評估一律先於出列——板子停在 bootloader 時沖刷佇列，不把
     /// 排隊的命令送進去。所有出列入口（op 結束、READY recover 結束、新命令）都經過這裡。
+    /// 已過期而還沒被 Tick 收回的 lease 先在這裡結束，否則要到出列途中才惰性到期，評估就落在命令之後。
     fn start_next(&mut self, now: Mono) -> Vec<Effect> {
+        if self.boot_interrupt_lease_active()
+            && self.lease.as_ref().is_some_and(|lease| lease.expired(now))
+        {
+            self.refresh_lease(now);
+        }
         self.resume_after_boot_lease(now);
         if std::mem::replace(&mut self.start_next_active, true) {
             return Vec::new();
