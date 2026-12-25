@@ -1046,6 +1046,9 @@ struct Shared {
     /// 只供測試（test-fakes）：alias.set 進入序列化操作鎖前的受控交錯點。
     #[cfg(feature = "test-fakes")]
     alias_pre_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 只供測試（test-fakes）：計畫 C1（Q6）——RPC 路徑送給各 actor 的 `ConsoleScan{source: Rpc}`（sid, taken_at）紀錄。
+    #[cfg(feature = "test-fakes")]
+    rpc_console_scans: Mutex<Vec<(String, crate::Mono)>>,
     /// 只供測試（test-fakes）：`alias.set` 已更新 actor、尚未持久化前的競態暫停點（佔位退休交錯）。
     #[cfg(feature = "test-fakes")]
     alias_pre_commit_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -2623,6 +2626,8 @@ impl Shared {
             held: self.console.held_slave_paths(),
             taken_at: self.clock.mono_ns(),
         };
+        #[cfg(feature = "test-fakes")]
+        lock(&self.rpc_console_scans).push((sid.to_string(), scan.taken_at));
         let _ = actor.control.try_send(ControlEvent::ConsoleScan {
             scan,
             source: crate::human_console::ScanSource::Rpc,
@@ -8781,6 +8786,8 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             alias_pre_lock_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            rpc_console_scans: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-fakes")]
             alias_pre_commit_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             alias_post_commit_hook: Mutex::new(None),
@@ -11445,6 +11452,12 @@ impl SessionManager {
             .expect("測試 session 更新期間不應消失");
         entry.profile.alias = alias.to_string();
         *lock(&entry.io.profile) = entry.profile.clone();
+    }
+
+    /// 只供測試（test-fakes）：計畫 C1（Q6）——取出並清空 RPC 路徑送出的 `ConsoleScan`（sid, taken_at）紀錄。
+    #[cfg(feature = "test-fakes")]
+    pub fn take_rpc_console_scans_for_test(&self) -> Vec<(String, crate::Mono)> {
+        std::mem::take(&mut *lock(&self.shared.rpc_console_scans))
     }
 
     /// 只供測試（test-fakes）：設定 alias.set 進入操作鎖前的受控交錯點。

@@ -360,6 +360,8 @@ pub struct FakeConsoleFactory {
     next_port: Arc<AtomicU64>,
     next_pty: Arc<AtomicU64>,
     held: Arc<Mutex<Option<HashSet<String>>>>,
+    /// 計畫 C1（Q6）：`held_slave_paths` 被呼叫的次數（每次即一次 `/proc` 全機掃描）。
+    held_calls: Arc<AtomicU64>,
     fail_com0com: Arc<AtomicBool>,
     com0com: Arc<Mutex<Vec<(String, FakeConsoleRef)>>>,
     /// P6 Task 9（#37）：之後幾次 `ConsoleMux::wait` 回錯誤。
@@ -386,6 +388,7 @@ impl FakeConsoleFactory {
             next_port: Arc::new(AtomicU64::new(40000)),
             next_pty: Arc::new(AtomicU64::new(0)),
             held: Arc::new(Mutex::new(None)),
+            held_calls: Arc::new(AtomicU64::new(0)),
             fail_com0com: Arc::new(AtomicBool::new(false)),
             com0com: Arc::new(Mutex::new(Vec::new())),
             mux_wait_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -460,6 +463,11 @@ impl FakeConsoleFactory {
     pub fn set_held(&self, held: Option<HashSet<String>>) {
         *lock(&self.held) = held;
     }
+
+    /// 計畫 C1（Q6）：`held_slave_paths` 累計被呼叫的次數（替身上每次呼叫對應原生版的一次 `/proc` 掃描）。
+    pub fn held_calls(&self) -> u64 {
+        self.held_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl ConsoleTransportFactory for FakeConsoleFactory {
@@ -501,6 +509,7 @@ impl ConsoleTransportFactory for FakeConsoleFactory {
     }
 
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
+        self.held_calls.fetch_add(1, Ordering::SeqCst);
         lock(&self.held).clone()
     }
 

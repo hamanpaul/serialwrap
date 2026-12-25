@@ -177,9 +177,23 @@ pub struct FakeProcScan {
     current_uid: Mutex<Option<u32>>,
     uart_holders: Mutex<Option<Vec<HolderScan>>>,
     cgroups: Mutex<BTreeMap<u32, String>>,
+    /// 計畫 C1（Q6）：`serialwrapd_instances` 被呼叫的次數（原生版每次列舉整個 `/proc`）。
+    instances_calls: std::sync::atomic::AtomicU64,
+    /// 計畫 C1（Q6）：`multi_open_tty_holders` 被呼叫的次數（原生版每次先重新列舉 serialwrapd，即一次 `/proc` 掃描）。
+    multi_open_calls: std::sync::atomic::AtomicU64,
 }
 
 impl FakeProcScan {
+    /// 計畫 C1（Q6）：`serialwrapd_instances` 累計呼叫次數。
+    pub fn instances_calls(&self) -> u64 {
+        self.instances_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 計畫 C1（Q6）：`multi_open_tty_holders` 累計呼叫次數。
+    pub fn multi_open_calls(&self) -> u64 {
+        self.multi_open_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn new(v: Vec<DaemonProc>) -> Arc<Self> {
         Arc::new(Self {
             base: Mutex::new(v),
@@ -394,6 +408,7 @@ impl FakeProcScan {
 
 impl ProcScan for FakeProcScan {
     fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
+        self.instances_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.apply_replacement();
         if *self.failing.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(ScanFailure);
@@ -446,6 +461,7 @@ impl ProcScan for FakeProcScan {
     }
 
     fn multi_open_tty_holders(&self, paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        self.multi_open_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let preset = self
             .multi_open_holders
             .lock()
