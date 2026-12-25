@@ -1364,6 +1364,186 @@ fn i325_r7_failed_reconfirm_does_not_converge_during_lease() {
     assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "daemon 零 TX");
 }
 
+/// READY 再確認在 lease 開之前就以期限結束、lease 開到 quiet 也結束，板子停在 `=> `：READY、`ready_reconfirm_failed`、
+/// 沒有 pending 也沒有 quiet。回傳仍作用中的 lease。
+fn failed_reconfirm_lease_after_quiet() -> (CoreHarness, String) {
+    let mut h = async_rebooted();
+    feed_rx(&mut h, BANNER);
+    h.advance(Duration::from_secs(170));
+    feed_rx(&mut h, BANNER);
+    feed_rx(&mut h, COUNTDOWN);
+    h.advance(Duration::from_secs(131));
+    let r = open(&mut h, "agent", 120.0, true);
+    let id = assert_boot_interrupt_lease(&h, &r, "再確認已失敗、quiet 仍有效");
+    feed_rx(&mut h, UBOOT_PROMPT);
+    for _ in 0..4 {
+        h.advance(Duration::from_secs(30));
+        assert!(lease_alive(&mut h, &id), "前置：lease 續約");
+    }
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("READY"), "前置：{p:?}");
+    assert_eq!(
+        p["ready_reconfirm_failed"],
+        PyValue::Bool(true),
+        "前置：{p:?}"
+    );
+    assert!(
+        p["boot_quiet_remaining_s"].is_null(),
+        "前置：quiet 已結束：{p:?}"
+    );
+    (h, id)
+}
+
+/// 不帶 `--force` 的 `session recover`：零 TX、同步回 `recovered:false`＋BOOTLOADER_STUCK，session 已收斂，之後 260 秒零 TX。
+fn assert_recover_stuck_zero_tx(h: &mut CoreHarness, name: &str) {
+    let (reply, fx) = h.rpc_deferred(SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: false,
+    });
+    assert_eq!(
+        daemon_tx(&fx),
+        Vec::<String>::new(),
+        "{name}：recover 不得把救援鍵送進 bootloader"
+    );
+    let reply = reply
+        .try_recv()
+        .expect("recover 同步回覆")
+        .expect("recover 不得丟例外");
+    assert_eq!(b(&reply, "recovered"), Some(false), "{name}：{reply:?}");
+    assert_eq!(
+        s(&reply, "last_error").as_deref(),
+        Some(STUCK),
+        "{name}：{reply:?}"
+    );
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("ATTACHED"), "{name}：{p:?}");
+    let fx = h.advance(Duration::from_secs(260));
+    assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "{name}：之後零 TX");
+}
+
+/// V053-5ed3fed-1（R7、BC-37 U5）：READY 再確認已先以失敗結束（沒有 pending）時，lease 結束的同一個事件內同樣零 TX 收斂；
+/// 緊接著或 lease 仍作用中的 `session recover` 不送救援鍵。改壞 `resume_after_boot_lease`（只看 pending、不看 failed）即紅。
+#[test]
+fn i325_r7_failed_reconfirm_lease_end_converges_within_same_event() {
+    each_cell(
+        [
+            ("close".to_string(), Ending::Close),
+            ("timer 到期".to_string(), Ending::ExpiryTimer),
+            (
+                "lease 作用中 recover".to_string(),
+                Ending::RecoverWhileOpen,
+            ),
+        ],
+        |name, ending| {
+            let (mut h, id) = failed_reconfirm_lease_after_quiet();
+            let ended = !matches!(ending, Ending::RecoverWhileOpen);
+            match ending {
+                Ending::Close => {
+                    h.rpc(close_req(&id)).unwrap();
+                }
+                Ending::ExpiryTimer => {
+                    let lease = h.core.active_lease().expect("lease 已開").clone();
+                    let deadline = lease.deadline();
+                    let now = h.clock.mono_ns();
+                    h.clock
+                        .advance(Duration::from_nanos(deadline.saturating_sub(now) + 1));
+                    h.feed(ControlEvent::Timer(TimerEvent::LeaseExpiry {
+                        lease_id: lease.interactive_id.clone(),
+                        deadline,
+                    }));
+                }
+                Ending::RecoverWhileOpen => {}
+            }
+            if ended {
+                let p = h.public();
+                assert_eq!(
+                    p["state"],
+                    PyValue::from("ATTACHED"),
+                    "{name}：同一個事件內收斂：{p:?}"
+                );
+                assert_eq!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+            }
+            assert_recover_stuck_zero_tx(&mut h, name);
+        },
+    );
+}
+
+/// V053-5ed3fed-2（BC-37 L5）：lease 作用中、`interactive_send` 仍在途、尾行是 `=> ` 時 `session recover`——lease 依 DF-20
+/// 失效，不等在途的 op 結束就收斂，零 TX。改壞 recover 的 ReadyKeys 分支（op 在途時照送救援鍵）即紅。
+#[test]
+fn i325_r7_recover_with_send_in_flight_at_bootloader_zero_tx() {
+    each_cell(
+        [
+            ("開機證據等待中".to_string(), Boot::EvidenceWait),
+            ("quiet armed".to_string(), Boot::QuietArmed),
+            (
+                "只有 ready_reconfirm_pending".to_string(),
+                Boot::PendingOnly,
+            ),
+        ],
+        |name, boot| {
+            let mut h = boot_state(boot);
+            let r = open(&mut h, "agent", 30.0, true);
+            let id = s(&r, "interactive_id").expect("interactive_id");
+            feed_rx(&mut h, BANNER);
+            feed_rx(&mut h, COUNTDOWN);
+            feed_rx(&mut h, UBOOT_PROMPT);
+            let grant = send_grant(&mut h, &id, "x");
+            let epoch = h.epoch();
+            assert_recover_stuck_zero_tx(&mut h, name);
+            let fx = h.feed(ControlEvent::OpFinished {
+                op_id: grant.op_id,
+                epoch,
+                outcome: OpOutcome::Sent { bytes: 1 },
+                after_rx_seq: None,
+            });
+            assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "{name}：op 結束零 TX");
+            assert_eq!(
+                h.public()["last_error"],
+                PyValue::from(STUCK),
+                "{name}：維持鎖定"
+            );
+        },
+    );
+}
+
+/// R12：RECOVERING 的 reboot 恢復在送出第一個 probe 之前，尾行是 bootloader 尾行 → 零 TX 收斂。U-Boot 收到空 Enter 會重跑
+/// 上一個命令（例如 `sf erase`），不能靠 probe 的回應才發現。三格：lease 關閉之後 `=> ` 才到（同一秒內、下一個 tick 之後），
+/// 以及沒有開過 lease、由 human 停在 U-Boot。改壞 `reboot_recovery_tick` 的送出前檢查即紅。
+#[test]
+fn i325_r12_reboot_recovery_checks_bootloader_tail_before_first_probe() {
+    each_cell(
+        [
+            ("close 後同一秒內才到".to_string(), Some(0)),
+            ("close 後過一個 tick 才到".to_string(), Some(1)),
+            ("沒有開過 lease".to_string(), None),
+        ],
+        |name, after_close: Option<u64>| {
+            let mut h = sync_rebooted();
+            let mut fx = Vec::new();
+            let lease = after_close.map(|_| {
+                let r = open(&mut h, "agent", 500.0, true);
+                assert_boot_interrupt_lease(&h, &r, name)
+            });
+            feed_rx(&mut h, BANNER);
+            feed_rx(&mut h, COUNTDOWN);
+            if let Some(id) = &lease {
+                feed_rx(&mut h, b"\x08\x08\x08 0 \r\n=> sf erase 0 +0x2000000\r\n");
+                h.rpc(close_req(id)).unwrap();
+                fx.extend(h.advance(Duration::from_secs(after_close.unwrap_or(0))));
+                feed_rx(&mut h, b"SF: 33554432 bytes @ 0x0 Erased: OK\r\n=> ");
+            } else {
+                feed_rx(&mut h, UBOOT_PROMPT);
+            }
+            fx.extend(h.advance(Duration::from_secs(400)));
+            assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "{name}：零 TX");
+            let p = h.public();
+            assert_eq!(p["state"], PyValue::from("ATTACHED"), "{name}：{p:?}");
+            assert_eq!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+        },
+    );
+}
+
 /// `session recover --force` 的觀察：(StartOp, StartLogin, 同步回覆, state)。
 fn force_recover_observation(h: &mut CoreHarness) -> (bool, bool, bool, String) {
     let (reply, fx) = h.rpc_deferred(SessionRequest::Recover {
