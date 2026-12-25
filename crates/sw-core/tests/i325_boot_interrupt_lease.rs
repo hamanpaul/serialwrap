@@ -1233,3 +1233,76 @@ fn i325_r7_lease_end_converges_within_same_event() {
         assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "{name}：之後零 TX");
     });
 }
+
+/// V053-f8730cc-2（R3、審查第 3 項）：同 [`i325_r7_lease_end_with_send_in_flight_converges_after_op_finished`]，但 lease
+/// 已開超過 quiet 窗（180 秒），lease 結束時 quiet 已結束——在途的 op 結束之前，reboot 恢復（RECOVERING）與 READY 再確認
+/// 都不得起 login run（不送空 Enter 進 U-Boot，也不與在途的 op 並行）；op 結束當下零 TX 收斂。改壞 `reboot_recovery_tick`
+/// 的判斷（只看 lease 是否作用中、不看結束後是否已重新評估）即紅 RECOVERING 兩格。
+#[test]
+fn i325_r7_send_in_flight_after_quiet_ended_no_recovery_tx() {
+    let mut cells = Vec::new();
+    for (bn, boot) in [
+        ("READY 只有 pending", Boot::PendingOnly),
+        ("RECOVERING 被動等待段", Boot::Recovering),
+    ] {
+        for (en, end) in [("close", End::Close), ("到期", End::Expire)] {
+            cells.push((format!("{bn}／{en}"), (boot, end)));
+        }
+    }
+    each_cell(cells, |name, (boot, end)| {
+        let mut h = boot_state(boot);
+        let r = open(&mut h, "agent", 30.0, true);
+        let id = s(&r, "interactive_id").expect("interactive_id");
+        feed_rx(&mut h, BANNER);
+        feed_rx(&mut h, COUNTDOWN);
+        feed_rx(&mut h, UBOOT_PROMPT);
+        let mut fx = Vec::new();
+        for sec in 1..=185u32 {
+            fx.extend(h.advance(Duration::from_secs(1)));
+            if sec % 20 == 0 {
+                assert!(lease_alive(&mut h, &id), "{name}：第 {sec} 秒 lease 仍有效");
+            }
+        }
+        assert!(
+            h.public()["boot_quiet_remaining_s"].is_null(),
+            "{name}：前置：quiet 已結束"
+        );
+        let grant = send_grant(&mut h, &id, "printenv\r");
+        match end {
+            End::Close => {
+                let c = h.rpc(close_req(&id)).unwrap();
+                assert_eq!(b(&c, "ok"), Some(true), "{name}：{c:?}");
+                fx.extend(h.advance(Duration::from_secs(3)));
+            }
+            End::Expire => {
+                fx.extend(h.advance(Duration::from_secs(32)));
+                assert!(h.core.active_lease().is_none(), "{name}：lease 已到期收回");
+            }
+        }
+        assert_eq!(
+            daemon_tx(&fx),
+            Vec::<String>::new(),
+            "{name}：lease 期間與 op 在途期間零 TX"
+        );
+        let epoch = h.epoch();
+        let mut after = h.feed(ControlEvent::OpFinished {
+            op_id: grant.op_id,
+            epoch,
+            outcome: OpOutcome::Sent { bytes: 9 },
+            after_rx_seq: None,
+        });
+        let p = h.public();
+        assert_eq!(
+            p["state"],
+            PyValue::from("ATTACHED"),
+            "{name}：op 結束當下收斂：{p:?}"
+        );
+        assert_eq!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+        after.extend(h.advance(Duration::from_secs(260)));
+        assert_eq!(
+            daemon_tx(&after),
+            Vec::<String>::new(),
+            "{name}：收斂後零 TX"
+        );
+    });
+}
