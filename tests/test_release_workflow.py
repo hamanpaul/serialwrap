@@ -1046,3 +1046,159 @@ def test_container_smoke_fails_when_container_check_fails(tmp_path, run_script):
     res, _ = _container_smoke(tmp_path, run_script)
     assert res.returncode != 0, res.stdout + res.stderr
     assert "::error::" in res.stdout + res.stderr
+
+
+# ---- G4：Windows 補傳上傳前確認 Linux 資產齊全、上傳後逐一核對存在與雜湊（不用 --ignore-missing）----
+
+
+def _fake_gh_with_view(bin_dir: Path, release_dir: Path, log: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "gh"
+    script.write_text(
+        "#!/bin/bash\n"
+        f'echo "$@" >> "{log}"\n'
+        'sub="$1 $2"; shift 2; tag="$1"; shift\n'
+        f'rel="{release_dir}"\n'
+        'if [ "$sub" = "release view" ]; then\n'
+        '  for f in "$rel"/*; do [ -f "$f" ] && basename "$f"; done | sort\n'
+        '  exit 0\n'
+        'fi\n'
+        'patterns=(); dest=.; files=()\n'
+        'while [ $# -gt 0 ]; do case "$1" in\n'
+        '  --pattern) patterns+=("$2"); shift 2;;\n'
+        '  --dir) dest="$2"; shift 2;;\n'
+        '  --clobber) shift;;\n'
+        '  *) files+=("$1"); shift;; esac; done\n'
+        'mkdir -p "$dest"\n'
+        'if [ "$sub" = "release download" ]; then\n'
+        '  for pat in "${patterns[@]}"; do for f in "$rel"/$pat; do [ -e "$f" ] && cp "$f" "$dest/"; done; done\n'
+        'elif [ "$sub" = "release upload" ]; then\n'
+        '  for f in "${files[@]}"; do cp "$f" "$rel/"; done\n'
+        'else exit 9; fi\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+
+def _stage_upload_work(
+    tmp_path: Path,
+    *,
+    version: str = "0.5.3",
+    include_linux_gz: bool = True,
+    include_linux_xz: bool = True,
+    include_linux_debug: bool = True,
+    list_linux_gz_row: bool = True,
+    list_linux_xz_row: bool = True,
+    list_linux_debug_row: bool = True,
+    tamper_asset: str | None = None,
+) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    release = tmp_path / "release"
+    release.mkdir()
+    work = tmp_path / "work"
+    (work / "dist").mkdir(parents=True)
+    for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py"):
+        dst = work / "scripts" / "rust" / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((REPO_ROOT / "scripts" / "rust" / name).read_bytes())
+
+    gz_name = f"serialwrap-{version}-linux-x86_64.tar.gz"
+    xz_name = f"serialwrap-{version}-linux-x86_64.tar.xz"
+    dbg_name = f"serialwrap-{version}-linux-x86_64-debug.tar.gz"
+    win_zip = f"serialwrap-{version}-windows-x86_64.zip"
+    win_dbg = f"serialwrap-{version}-windows-x86_64-debug.zip"
+
+    payloads = {
+        gz_name: b"linux-gz-payload",
+        xz_name: b"linux-xz-payload",
+        dbg_name: b"linux-debug-payload",
+    }
+    if include_linux_gz:
+        (release / gz_name).write_bytes(payloads[gz_name])
+    if include_linux_xz:
+        (release / xz_name).write_bytes(payloads[xz_name])
+    if include_linux_debug:
+        (release / dbg_name).write_bytes(payloads[dbg_name])
+
+    rows = []
+    if list_linux_gz_row:
+        rows.append(f"{hashlib.sha256(payloads[gz_name]).hexdigest()}  {gz_name}\n")
+    if list_linux_xz_row:
+        rows.append(f"{hashlib.sha256(payloads[xz_name]).hexdigest()}  {xz_name}\n")
+    if list_linux_debug_row:
+        rows.append(f"{hashlib.sha256(payloads[dbg_name]).hexdigest()}  {dbg_name}\n")
+    (release / "SHA256SUMS").write_text("".join(rows), encoding="utf-8")
+
+    if tamper_asset is not None and (release / tamper_asset).exists():
+        (release / tamper_asset).write_bytes(payloads[tamper_asset] + b"-tampered")
+
+    (work / "dist" / win_zip).write_bytes(b"windows-zip-payload")
+    (work / "dist" / win_dbg).write_bytes(b"windows-debug-payload")
+
+    log = tmp_path / "gh.log"
+    _fake_gh_with_view(tmp_path / "fakebin", release, log)
+    res = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", _win_step("upload")["run"]],
+        cwd=work,
+        env={
+            "PATH": f"{tmp_path / 'fakebin'}:{os.environ['PATH']}",
+            "VERSION": version,
+            "TAG_NAME": f"v{version}",
+            "GH_TOKEN": "x",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return res, release, log
+
+
+@pytest.mark.process_rpc
+def test_g4_windows_backfill_fails_before_upload_when_linux_gzip_missing(tmp_path: Path) -> None:
+    """G4(a)：SHA256SUMS 仍留有 Linux gzip 列但實際資產已被刪除時，必須在上傳前就失敗，不得以 --ignore-missing 放行。"""
+    res, release, log = _stage_upload_work(tmp_path, include_linux_gz=False, list_linux_gz_row=True)
+    assert res.returncode != 0, f"缺 Linux gzip 必須失敗：\n{res.stdout}\n{res.stderr}"
+    assert "release upload" not in log.read_text(encoding="utf-8"), "缺 Linux gzip 時不得先上傳 Windows 資產"
+    assert not (release / "serialwrap-0.5.3-windows-x86_64.zip").exists()
+    assert "--ignore-missing" not in _win_step("upload")["run"], "G4 禁止使用 sha256sum --ignore-missing"
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("list_row", [True, False], ids=["listed-but-missing", "omitted-from-sums-and-missing"])
+def test_g4_windows_backfill_fails_before_upload_when_linux_xz_missing(tmp_path: Path, list_row: bool) -> None:
+    """G4(b)：0.5.3 缺少 Linux xz（無論 SHA256SUMS 有無列）時，必須在上傳前失敗，不得上傳 Windows 資產。"""
+    res, release, log = _stage_upload_work(tmp_path, include_linux_xz=False, list_linux_xz_row=list_row)
+    assert res.returncode != 0, f"缺 Linux xz 必須失敗：\n{res.stdout}\n{res.stderr}"
+    assert "release upload" not in log.read_text(encoding="utf-8"), "缺 Linux xz 時不得先上傳 Windows 資產"
+    assert not (release / "serialwrap-0.5.3-windows-x86_64.zip").exists()
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    "tamper_asset",
+    [
+        "serialwrap-0.5.3-linux-x86_64.tar.gz",
+        "serialwrap-0.5.3-linux-x86_64.tar.xz",
+        "serialwrap-0.5.3-linux-x86_64-debug.tar.gz",
+    ],
+)
+def test_g4_windows_backfill_fails_on_hash_mismatch(tmp_path: Path, tamper_asset: str) -> None:
+    """G4(c)：任一必要資產（含 Linux debug）雜湊與 SHA256SUMS 不符時，上傳後核對必須失敗。"""
+    res, _release, _log = _stage_upload_work(tmp_path, tamper_asset=tamper_asset)
+    assert res.returncode != 0, f"{tamper_asset} 雜湊不符必須失敗：\n{res.stdout}\n{res.stderr}"
+
+
+@pytest.mark.process_rpc
+def test_g4_windows_backfill_succeeds_when_all_required_assets_present_and_verified(tmp_path: Path) -> None:
+    """G4(d)：所有必要 Linux 與 Windows 資產齊全且雜湊相符時成功，且不使用 --ignore-missing。"""
+    assert "--ignore-missing" not in _win_step("upload")["run"]
+    res, release, _log = _stage_upload_work(tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    sums = (release / "SHA256SUMS").read_text(encoding="utf-8")
+    for name in (
+        "serialwrap-0.5.3-linux-x86_64.tar.gz",
+        "serialwrap-0.5.3-linux-x86_64.tar.xz",
+        "serialwrap-0.5.3-linux-x86_64-debug.tar.gz",
+        "serialwrap-0.5.3-windows-x86_64.zip",
+        "serialwrap-0.5.3-windows-x86_64-debug.zip",
+    ):
+        assert f"  {name}\n" in sums and (release / name).is_file()
