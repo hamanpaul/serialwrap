@@ -360,6 +360,20 @@ def _make_full_pass_observations(catalog: list[dict[str, Any]], unsupported_ids:
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
+def test_container_unsupported_list_only_names_known_cases_and_covers_boot_family():
+    """需要實體設備的清單只能列現有案例；開機類（F9）除了不重開板子的一支以外都需要實板，新增案例時不得漏列而在容器內被當成失敗。"""
+    mod = _load_report_mod()
+    ids = {c["id"] for c in _all_entries(mod)}
+    listed = set(mod.CONTAINER_UNSUPPORTED_REASONS)
+    assert listed <= ids, sorted(listed - ids)
+    runs_without_reboot = {"f9-prpl-timeout-ctrl-c-no-logout"}
+    assert runs_without_reboot <= ids and not runs_without_reboot & listed
+    boot = {i for i in ids if i.startswith("f9-")} - runs_without_reboot
+    assert boot <= listed, sorted(boot - listed)
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_aggregator_discovers_every_case_and_renders_exact_one_row_each(tmp_path: Path):
     """預設動態盤點 88 支（51 regression + 37 realhw）；全數為 PASS 或附理由 ENV_UNSUPPORTED 時才 overall=PASS。"""
     mod = _load_report_mod()

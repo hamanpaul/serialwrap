@@ -75,6 +75,14 @@ CONTAINER_UNSUPPORTED_REASONS: dict[str, tuple[str, str]] = {
         "env_unsupported:container_no_real_reboot",
         "環境不支援：需要 BRCM 實板重開證明（容器內 boot_id 不變，C4）",
     ),
+    "f9-uboot-interrupt-not-ready": (
+        "env_unsupported:container_no_uboot",
+        "環境不支援：需要實板重開並中斷 autoboot 停在 U-Boot（容器內 boot_id 不變，C4）",
+    ),
+    "f9-reboot-boot-interrupt-lease": (
+        "env_unsupported:container_no_uboot",
+        "環境不支援：需要實板重開並在倒數窗內中斷 autoboot（容器內 boot_id 不變，C4）",
+    ),
     "p1-rst-reboot": (
         "env_unsupported:container_no_real_reboot",
         "環境不支援：需要實板重開證明（容器內 boot_id 不變，C4）",
