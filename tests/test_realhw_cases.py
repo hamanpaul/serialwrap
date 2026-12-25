@@ -441,422 +441,212 @@ def test_hotplug_rechecks_before_each_action(tmp_path, monkeypatch, phase):
     assert observed == expected
 
 
-# ---------------------------------------------------------------- v0.5.3 第二輪審查回歸（V053-dab4b0c-5：p1-con-busy）
+# ---------------------------------------------------------------- v0.5.3 第四輪（V053-87074e6-2/3、5d631ff-4/5：p1-con-busy 只看 daemon 回覆）
 
 
-def _b64_bytes(text: str) -> str:
-    import base64
+class _BusyBench:
+    """p1-con-busy 的替身工作台：假時鐘＋依腳本回覆 ``interactive-open``；案例不得讀 WAL 或查 profile。"""
 
-    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+    def __init__(self, monkeypatch, p1_console, replies, *, call_cost_s=0.0, timeout_after=None):
+        self.clock = [0.0]
+        self.replies = list(replies)  # 每次呼叫取一個；最後一個重複使用
+        self.call_cost_s = call_cost_s
+        self.timeout_after = timeout_after  # 第 N 次呼叫（1 起算）直接逾時
+        self.open_calls: list[dict] = []
+        self.forbidden: list[tuple] = []
+        self.closed: list[str] = []
+        self.typed: list[str] = []
+        monkeypatch.setattr(p1_console.time, "monotonic", lambda: self.clock[0])
+        monkeypatch.setattr(p1_console.time, "sleep", lambda dt: self.clock.__setitem__(0, self.clock[0] + dt))
+
+    def ctx(self, tmp_path):
+        bench = self
+
+        class FakeHuman:
+            kind = "telnet"
+            def open(self, _com): pass
+            def send_text(self, text): bench.typed.append(text)
+            def send_key(self, key): bench.typed.append(f"<{key}>")
+            def close(self): pass
+
+        class FakeSw:
+            def run(self, *args, timeout=30.0, **_kw):
+                if args[:2] == ("session", "console-list"):
+                    return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
+                if args[:2] == ("session", "interactive-open"):
+                    bench.open_calls.append({"at": bench.clock[0], "timeout": timeout, "args": args})
+                    bench.clock[0] += bench.call_cost_s
+                    if bench.timeout_after is not None and len(bench.open_calls) >= bench.timeout_after:
+                        import subprocess
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    idx = min(len(bench.open_calls) - 1, len(bench.replies) - 1)
+                    return dict(bench.replies[idx])
+                if args[:2] == ("session", "interactive-close"):
+                    bench.closed.append(args[args.index("--interactive-id") + 1])
+                    return {"ok": True}
+                bench.forbidden.append(args)  # wal export、profile test、session 查詢等一律不該出現
+                return {"ok": True}
+
+            def session(self, _com):
+                bench.forbidden.append(("session()",))
+                return {}
+
+        return SimpleNamespace(cfg={"timeouts": {}}, human=lambda *_a: FakeHuman(), sw=FakeSw(),
+                               note=lambda name, content: None)
 
 
-def _shipped_prompt_regex(profile: str) -> str:
-    """讀出貨 default.yaml 的 prompt_regex（測試替身用；案例本身不讀 YAML、一律經 `profile test` 詢問部署的 CLI）。"""
-    import yaml
-
-    doc = yaml.safe_load((Path(__file__).resolve().parents[1] / "sw_core" / "assets" / "profiles" / "default.yaml")
-                         .read_text(encoding="utf-8"))
-    return str(doc["profiles"][profile]["prompt_regex"])
-
-
-def _fake_profile_test(args, profile_by_name=None):
-    """`serialwrap profile test --profile P --sample FILE` 的替身：以出貨 profile 的 prompt_regex 對樣本做 re.search。"""
-    import re
-
-    profile = args[args.index("--profile") + 1]
-    sample = Path(args[args.index("--sample") + 1]).read_text(encoding="utf-8")
-    try:
-        pattern = _shipped_prompt_regex(profile)
-    except KeyError:
-        return {"ok": False, "error_code": "UNKNOWN_PROFILE", "profile": profile}
-    matched = re.compile(pattern).search(sample)
-    return {"ok": True, "profile": profile, "checks": {"prompt_regex": {
-        "pattern": pattern, "matched": bool(matched), "matched_line": None, "error": None}}}
+_BUSY = {"ok": False, "error_code": "SESSION_BUSY", "detail": {"reason": "human_line_in_flight"}}
+_IBUSY = {"ok": False, "error_code": "SESSION_INTERACTIVE_BUSY"}
 
 
 @pytest.mark.core_portable
-def test_v053_dab4b0c_5_p1_con_busy_waits_for_delayed_prompt_after_tx(tmp_path, monkeypatch):
-    """V053-dab4b0c-5／T3：板子在 Enter 後延遲 >2s 才回 prompt；p1-con-busy 必須等到新 RX 輸出與新 prompt 才呼單次 interactive-open。"""
-    import re
+def test_p1_con_busy_session_interactive_busy_passes_and_never_reads_wal_or_profile(tmp_path, monkeypatch):
     from realhw.cases import p1_console
 
-    clock = [0.0]
-
-    def fake_monotonic() -> float:
-        return clock[0]
-
-    def fake_sleep(dt: float) -> None:
-        clock[0] += dt
-
-    monkeypatch.setattr(p1_console.time, "monotonic", fake_monotonic)
-    monkeypatch.setattr(p1_console.time, "sleep", fake_sleep)
-
-    sent_chunks: list[str] = []
-    wal_records: list[dict] = []
-    open_calls: list[float] = []
-    prompt_delivered = [False]
-    tx_sent_at: list[float] = []
-
-    class FakeHuman:
-        kind = "telnet"
-
-        def open(self, _com: str) -> None:
-            pass
-
-        def alive(self) -> bool:
-            return True
-
-        def send_text(self, text: str) -> None:
-            sent_chunks.append(text)
-
-        def send_key(self, key: str) -> None:
-            if key == "Enter":
-                tx_sent_at.append(clock[0])
-                cmd = "".join(sent_chunks)
-                wal_records.append({
-                    "seq": 101, "com": "COM0", "dir": "TX", "source": "human:minicom",
-                    "payload_b64": _b64_bytes(cmd + "\r"),
-                })
-
-        def capture(self) -> str:
-            return ""
-
-        def close(self) -> None:
-            pass
-
-    def _deliver_up_to_now() -> None:
-        if not tx_sent_at:
-            return
-        dt = clock[0] - tx_sent_at[0]
-        cmd = "".join(sent_chunks)
-        # 解析真實命令執行輸出（移除 POSIX 空引號拼接 '' / ""）
-        m = re.search(r"echo\s+(.+)", cmd)
-        expected_out = m.group(1).replace("''", "").replace('""', "") if m else "BUSYCHK"
-        have = {r["seq"] for r in wal_records}
-        if dt >= 0.4 and 102 not in have:
-            wal_records.append({
-                "seq": 102, "com": "COM0", "dir": "RX", "source": "device",
-                "payload_b64": _b64_bytes(cmd + "\r\n"),
-            })
-        if dt >= 1.8 and 103 not in have:
-            wal_records.append({
-                "seq": 103, "com": "COM0", "dir": "RX", "source": "device",
-                "payload_b64": _b64_bytes(f"{expected_out}\r\n[  12.345] bg kmsg\r\n"),
-            })
-        if dt >= 2.0 and 104 not in have:
-            # 尚缺尾隨空白的半截提示符
-            wal_records.append({
-                "seq": 104, "com": "COM0", "dir": "RX", "source": "device",
-                "payload_b64": _b64_bytes("root@prplOS:/#"),
-            })
-        if dt >= 2.2 and 105 not in have:
-            wal_records.append({
-                "seq": 105, "com": "COM0", "dir": "RX", "source": "device",
-                "payload_b64": _b64_bytes(" "),
-            })
-            prompt_delivered[0] = True
-
-    class FakeSw:
-        def session(self, com: str) -> dict:
-            return {"com": com, "profile": "prpl-template", "state": "READY"}
-
-        def run(self, *args: str, **_kw) -> dict:
-            _deliver_up_to_now()
-            if args[:2] == ("profile", "test"):
-                return _fake_profile_test(args)
-            if args[:2] == ("session", "console-list"):
-                return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
-            if args[:2] == ("wal", "current-seq"):
-                return {"ok": True, "seq": wal_records[-1]["seq"] if wal_records else 100}
-            if args[:2] == ("wal", "export"):
-                from_seq = int(args[args.index("--from-seq") + 1]) if "--from-seq" in args else 0
-                return {"ok": True, "records": [r for r in wal_records if r["seq"] > from_seq]}
-            if args[:2] == ("session", "interactive-open"):
-                open_calls.append(clock[0])
-                if not prompt_delivered[0]:
-                    # BC-27：prompt 尚未到達時 human 行仍在途，必須回 SESSION_BUSY
-                    return {"ok": False, "error_code": "SESSION_BUSY", "detail": {"reason": "human_line_in_flight"}}
-                return {"ok": False, "error_code": "SESSION_INTERACTIVE_BUSY"}
-            return {"ok": True}
-
-    ctx = SimpleNamespace(
-        cfg={"timeouts": {"human_active_window_s": 60}},
-        human=lambda *_a: FakeHuman(),
-        sw=FakeSw(),
-        note=lambda name, content: (tmp_path / name).write_text(content, encoding="utf-8") and name,
-    )
-    res = p1_console.p1_con_busy(ctx)
+    bench = _BusyBench(monkeypatch, p1_console, [_IBUSY])
+    res = p1_console.p1_con_busy(bench.ctx(tmp_path))
     assert res.verdict == "PASS", res
-    assert len(open_calls) == 1, f"應在 prompt 結案後做原本的單次斷言，實際呼叫次數={len(open_calls)}"
-    assert prompt_delivered[0], "interactive-open 呼叫前應已觀測到延後的 prompt"
-    assert tx_sent_at and (open_calls[0] - tx_sent_at[0]) >= 2.2, (tx_sent_at, open_calls)
+    assert len(bench.open_calls) == 1
+    assert bench.forbidden == [], f"案例不得讀 WAL、查 profile 或自行查 session：{bench.forbidden}"
+    assert bench.closed == []
 
 
 @pytest.mark.core_portable
-def test_v053_dab4b0c_5_p1_con_busy_fails_when_prompt_never_arrives(tmp_path, monkeypatch):
-    """V053-dab4b0c-5／T3：Enter 後輸出到達但 prompt 始終未回時，必須明確 FAIL 且不呼叫 interactive-open。"""
+@pytest.mark.parametrize("busy_reply", [
+    {"ok": False, "error_code": "SESSION_BUSY", "detail": {"reason": "human_line_in_flight"}},
+    {"ok": False, "error_code": "SESSION_BUSY"},
+    {"ok": False, "error_code": "SESSION_BUSY", "detail": {}},
+])
+def test_p1_con_busy_waits_while_session_busy_then_passes_on_interactive_busy(tmp_path, monkeypatch, busy_reply):
+    """先 BUSY 數次（含無原因）再 INTERACTIVE_BUSY：每次間隔 0.2s，最後 PASS。"""
     from realhw.cases import p1_console
+
+    bench = _BusyBench(monkeypatch, p1_console, [busy_reply, busy_reply, busy_reply, _IBUSY])
+    res = p1_console.p1_con_busy(bench.ctx(tmp_path))
+    assert res.verdict == "PASS", res
+    assert len(bench.open_calls) == 4
+    gaps = [round(b["at"] - a["at"], 3) for a, b in zip(bench.open_calls, bench.open_calls[1:])]
+    assert gaps == [0.2, 0.2, 0.2], gaps
+    assert bench.forbidden == []
+
+
+@pytest.mark.core_portable
+def test_p1_con_busy_session_busy_until_deadline_fails_human_line_not_finished(tmp_path, monkeypatch):
+    from realhw.cases import p1_console
+
+    bench = _BusyBench(monkeypatch, p1_console, [_BUSY], call_cost_s=0.05)
+    res = p1_console.p1_con_busy(bench.ctx(tmp_path))
+    assert res.verdict == "FAIL" and res.reason_code == "human_line_not_completed", res
+    assert "human 行沒有結束" in res.reason
+    first = bench.open_calls[0]["at"]
+    assert all(c["at"] - first < 30.0 for c in bench.open_calls), "期限後不得再呼叫"
+    assert all(c["timeout"] <= 30.0 - (c["at"] - first) + 1e-9 for c in bench.open_calls)
+
+
+@pytest.mark.core_portable
+def test_p1_con_busy_ok_true_fails_and_lease_is_closed(tmp_path, monkeypatch):
+    """agent 搶到操作權（ok=true）→ FAIL 並收回 lease；即使 error_code 欄位看起來像 busy 也不得 PASS。"""
+    from realhw.cases import p1_console
+
+    for reply in ({"ok": True, "interactive_id": "iid-1"},
+                  {"ok": True, "interactive_id": "iid-2", "error_code": "SESSION_INTERACTIVE_BUSY"}):
+        bench = _BusyBench(monkeypatch, p1_console, [reply])
+        res = p1_console.p1_con_busy(bench.ctx(tmp_path))
+        assert res.verdict == "FAIL" and res.reason_code == "busy_gate_bypassed", res
+        assert bench.closed == [reply["interactive_id"]], bench.closed
+
+
+@pytest.mark.core_portable
+def test_p1_con_busy_ok_true_after_session_busy_also_fails(tmp_path, monkeypatch):
+    """前幾次 BUSY、之後 human 行卡住使 agent 拿到 lease（ok=true）：FAIL 並收回。"""
+    from realhw.cases import p1_console
+
+    bench = _BusyBench(monkeypatch, p1_console, [_BUSY, _BUSY, {"ok": True, "interactive_id": "iid-9"}])
+    res = p1_console.p1_con_busy(bench.ctx(tmp_path))
+    assert res.verdict == "FAIL" and res.reason_code == "busy_gate_bypassed", res
+    assert bench.closed == ["iid-9"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.parametrize("reply", [
+    {"ok": False, "error_code": "SESSION_NOT_FOUND"},
+    {"ok": False, "error_code": "INTERACTIVE_EXPIRED"},
+    {"ok": False, "error_code": "SESSION_BUSY", "detail": {"reason": "human_line_stuck"}},
+    {"ok": False, "error_code": "SESSION_BUSY", "detail": "x"},
+    {"_rc": 2, "_raw": "boom"},
+    {},
+])
+def test_p1_con_busy_other_reply_fails_with_raw_reply(tmp_path, monkeypatch, reply):
+    from realhw.cases import p1_console
+
+    bench = _BusyBench(monkeypatch, p1_console, [reply])
+    res = p1_console.p1_con_busy(bench.ctx(tmp_path))
+    assert res.verdict == "FAIL" and res.reason_code == "busy_gate_unexpected_reply", res
+    assert repr(reply) in res.reason, res.reason
+    assert len(bench.open_calls) == 1, "未知回覆不得重試"
+
+
+@pytest.mark.core_portable
+def test_p1_con_busy_call_timeout_never_exceeds_remaining_budget(tmp_path, monkeypatch):
+    """逐次核對：每次呼叫的逾時都不超過當下剩餘時間；剩 0.1s 時的呼叫逾時 → FAIL（不拋例外）。"""
+    from realhw.cases import p1_console
+
+    # 每次呼叫耗時 9.95s：第 3 次呼叫開始時剩 30-29.85=0.15 → 再等 0.2 不得超過剩餘，剩 0.1 時再呼叫即逾時。
+    bench = _BusyBench(monkeypatch, p1_console, [_BUSY], call_cost_s=9.95, timeout_after=4)
+    res = p1_console.p1_con_busy(bench.ctx(tmp_path))
+    assert res.verdict == "FAIL", res
+    first = bench.open_calls[0]["at"]
+    for call in bench.open_calls:
+        assert call["timeout"] <= 30.0 - (call["at"] - first) + 1e-9, call
+    assert res.reason_code in ("interactive_open_timeout", "human_line_not_completed"), res
+
+
+@pytest.mark.core_portable
+def test_p1_con_busy_call_with_only_tenth_second_left_is_bounded_and_timeout_fails(tmp_path, monkeypatch):
+    from realhw.cases import p1_console
+
 
     clock = [0.0]
     monkeypatch.setattr(p1_console.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(p1_console.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+    seen: list[float] = []
 
-    wal_records: list[dict] = []
-    open_calls: list[float] = []
-    sent: list[str] = []
+    class Sw:
+        def run(self, *args, timeout=30.0, **_kw):
+            import subprocess
+            seen.append(timeout)
+            if len(seen) == 1:
+                clock[0] = 29.7  # 第一次回覆後剩 0.3s，睡 0.2s 後剩 0.1s
+                return dict(_BUSY)
+            raise subprocess.TimeoutExpired(args, timeout)
 
-    class FakeHuman:
-        kind = "telnet"
-        def open(self, _com: str) -> None: pass
-        def alive(self) -> bool: return True
-        def send_text(self, text: str) -> None: sent.append(text)
-        def send_key(self, key: str) -> None:
-            if key == "Enter":
-                wal_records.append({
-                    "seq": 201, "com": "COM0", "dir": "TX", "source": "human:minicom",
-                    "payload_b64": _b64_bytes("".join(sent) + "\r"),
-                })
-                wal_records.append({
-                    "seq": 202, "com": "COM0", "dir": "RX", "source": "device",
-                    "payload_b64": _b64_bytes("#####\r\nstill running...\r\n"),
-                })
-        def capture(self) -> str: return ""
-        def close(self) -> None: pass
+    passed, diag = p1_console._busy_probe(SimpleNamespace(sw=Sw()))
+    assert passed is False and diag["reason_code"] == "interactive_open_timeout", diag
+    assert seen[0] == 30.0 and 0 < seen[1] <= 0.1 + 1e-9, seen
 
-    class FakeSw:
-        def session(self, com: str) -> dict:
-            return {"com": com, "profile": "prpl-template", "state": "READY"}
 
-        def run(self, *args: str, **_kw) -> dict:
-            if args[:2] == ("profile", "test"):
-                return _fake_profile_test(args)
-            if args[:2] == ("session", "console-list"):
-                return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
-            if args[:2] == ("wal", "current-seq"):
-                return {"ok": True, "seq": 200}
-            if args[:2] == ("wal", "export"):
-                from_seq = int(args[args.index("--from-seq") + 1]) if "--from-seq" in args else 0
-                return {"ok": True, "records": [r for r in wal_records if r["seq"] > from_seq]}
-            if args[:2] == ("session", "interactive-open"):
-                open_calls.append(clock[0])
-                return {"ok": False, "error_code": "SESSION_INTERACTIVE_BUSY"}
-            return {"ok": True}
+@pytest.mark.core_portable
+def test_p1_con_busy_removed_wal_and_profile_helpers():
+    """V053-87074e6-2/3：案例不再自己解析 WAL 或 prompt 規則。"""
+    from realhw.cases import p1_console
 
-    ctx = SimpleNamespace(
-        cfg={"timeouts": {"human_active_window_s": 60}},
-        human=lambda *_a: FakeHuman(),
-        sw=FakeSw(),
-        note=lambda name, content: (tmp_path / name).write_text(content, encoding="utf-8") and name,
-    )
+    for name in ("_wait_human_line_complete", "_profile_prompt_matcher", "_decode_wal_payload", "PromptRuleUnavailable"):
+        assert not hasattr(p1_console, name), name
+
+
+@pytest.mark.core_portable
+def test_p1_con_busy_still_requires_minicom_attached_before_typing(tmp_path, monkeypatch):
+    """送出按鍵前照舊確認 console 已取得 raw interactive ownership；沒接上就不打字。"""
+    from realhw.cases import p1_console
+
+    bench = _BusyBench(monkeypatch, p1_console, [_IBUSY])
+    ctx = bench.ctx(tmp_path)
+    ctx.sw.run_orig = ctx.sw.run
+    ctx.sw.run = lambda *a, **k: ({"ok": True, "consoles": []} if a[:2] == ("session", "console-list") else ctx.sw.run_orig(*a, **k))
     res = p1_console.p1_con_busy(ctx)
-    assert res.verdict == "FAIL", res
-    assert res.reason_code == "human_line_not_completed", res
-    assert open_calls == [], f"human 行未完成前不得呼叫 interactive-open：{open_calls}"
-
-
-@pytest.mark.core_portable
-@pytest.mark.parametrize(
-    "profile, tail, expected",
-    [
-        ("prpl-template", "root@prplOS:/# ", True),
-        ("prpl-template", "[  1.0] kmsg\nroot@prplOS:~# ", True),
-        ("prpl-template", "root@prplOS:/#", False),  # prpl 規則要求尾隨空白：尚未收完
-        ("prpl-template", "##### \n[  12.345] eth0: link up\n", False),
-        # V053-5d631ff-5：Smart4R 的規則不要求尾隨空白，健康板回完 prompt 就安靜時必須算完成。
-        ("smart4R-profile", "root@Speedport Smart 4 Typ A:/#", True),
-        ("smart4R-profile", "root@Speedport Smart 4 Typ B:/# [ 42.1] kmsg", True),
-        ("smart4R-profile", "[  12.345] eth0: link up\n", False),
-        ("op3-template", "paul@op3:~$ ", True),
-        ("op3-template", "paul@op3:~$", False),
-        ("brcm-template", " > ", True),
-        ("brcm-template", "#####\n", False),
-    ],
-)
-def test_v053_5d631ff_5_prompt_rule_comes_from_the_boards_profile(tmp_path, profile, tail, expected):
-    """V053-5d631ff-5：新 prompt 的判斷用該板 profile 的 prompt_regex（經 `profile test`），不對各板套同一條硬編碼規則。"""
-    from realhw.cases import p1_console
-
-    asked: list[tuple] = []
-
-    class FakeSw:
-        def session(self, com):
-            return {"com": com, "profile": profile}
-
-        def run(self, *args, **_kw):
-            asked.append(args)
-            return _fake_profile_test(args)
-
-    matches = p1_console._profile_prompt_matcher(SimpleNamespace(sw=FakeSw()), "COM0")
-    assert matches(tail) is expected
-    assert all(a[:2] == ("profile", "test") and a[a.index("--profile") + 1] == profile for a in asked), asked
-
-
-@pytest.mark.core_portable
-@pytest.mark.parametrize("scenario", ["no_profile_name", "unknown_profile", "bad_regex_reported", "cli_error"])
-def test_v053_5d631ff_5_prompt_rule_unavailable_fails_before_typing(tmp_path, monkeypatch, scenario):
-    """V053-5d631ff-5：拿不到該板的 prompt 規則就在輸入任何東西之前 FAIL 並寫明，不退回猜測規則。"""
-    from realhw.cases import p1_console
-
-    typed: list[str] = []
-    sw_calls: list[tuple] = []
-
-    class FakeHuman:
-        kind = "telnet"
-        def open(self, _com): pass
-        def send_text(self, text): typed.append(text)
-        def send_key(self, key): typed.append(f"<{key}>")
-        def close(self): pass
-
-    class FakeSw:
-        def session(self, com):
-            return {"com": com} if scenario == "no_profile_name" else {"com": com, "profile": "nope-template"}
-
-        def run(self, *args, **_kw):
-            sw_calls.append(args)
-            if args[:2] == ("session", "console-list"):
-                return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
-            if args[:2] == ("profile", "test"):
-                if scenario == "bad_regex_reported":
-                    return {"ok": True, "checks": {"prompt_regex": {"pattern": "(", "matched": False, "error": "bad"}}}
-                if scenario == "cli_error":
-                    return {"_rc": 2, "_raw": "boom"}
-                return _fake_profile_test(args)
-            return {"ok": True}
-
-    ctx = SimpleNamespace(cfg={"timeouts": {}}, human=lambda *_a: FakeHuman(), sw=FakeSw(),
-                          note=lambda *_a: None)
-    monkeypatch.setattr(p1_console.time, "sleep", lambda _dt: None)
-    res = p1_console.p1_con_busy(ctx)
-    assert res.verdict == "FAIL" and res.reason_code == "prompt_rule_unavailable", res
-    assert "prompt" in res.reason
-    assert typed == [] or typed == ["<C-u>"], typed
-    assert not any(a[:2] in (("session", "interactive-open"), ("wal", "export")) for a in sw_calls), sw_calls
-
-
-class _PagedWal:
-    """分頁的假 WAL 與時鐘：每次 export 回傳最多 ``page`` 筆，並可在每次呼叫時追加另一塊板的新紀錄。"""
-
-    def __init__(self, monkeypatch, p1_console, *, profile="prpl-template", page=2, call_cost_s=0.5, noise_forever=False):
-        self.clock = [0.0]
-        self.records: list[dict] = []
-        self.page = page
-        self.call_cost_s = call_cost_s
-        self.noise_forever = noise_forever
-        self.profile = profile
-        self.export_calls = 0
-        self.export_timeouts: list[float] = []
-        self._seq = 100
-        monkeypatch.setattr(p1_console.time, "monotonic", lambda: self.clock[0])
-        monkeypatch.setattr(p1_console.time, "sleep", lambda dt: self.clock.__setitem__(0, self.clock[0] + dt))
-
-    def add(self, com, direction, text):
-        self._seq += 1
-        self.records.append({"seq": self._seq, "com": com, "dir": direction, "source": "t",
-                             "payload_b64": _b64_bytes(text)})
-
-    def session(self, com):
-        return {"com": com, "profile": self.profile}
-
-    def run(self, *args, timeout=30.0, **_kw):
-        self.clock[0] += self.call_cost_s
-        if args[:2] == ("profile", "test"):
-            return _fake_profile_test(args)
-        if args[:2] == ("wal", "export"):
-            self.export_calls += 1
-            self.export_timeouts.append(float(timeout))
-            if self.noise_forever:
-                self.add("COM1", "RX", "noise\r\n")
-            from_seq = int(args[args.index("--from-seq") + 1])
-            return {"ok": True, "records": [r for r in self.records if r["seq"] > from_seq][: self.page]}
-        return {"ok": True}
-
-
-@pytest.mark.core_portable
-def test_v053_5d631ff_4_prompt_already_seen_is_not_delayed_by_other_boards_wal_traffic(tmp_path, monkeypatch):
-    """V053-5d631ff-4：COM0 已收到輸出與 prompt 後，另一塊板持續產生紀錄也不得拖到逾時；每頁處理完就判斷。"""
-    from realhw.cases import p1_console
-
-    wal = _PagedWal(monkeypatch, p1_console, noise_forever=True)
-    start_seq = wal._seq
-    wal.add("COM0", "TX", "echo BUSYCHK''_42\r")
-    wal.add("COM0", "RX", "BUSYCHK_42\r\n[  1.0] kmsg\r\nroot@prplOS:/# ")
-    ctx = SimpleNamespace(sw=wal)
-    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
-    ok, diag = p1_console._wait_human_line_complete(
-        ctx, com="COM0", start_seq=start_seq, tx_token="42", output_marker="BUSYCHK_42",
-        timeout_s=30.0, prompt_matches=matches,
-    )
-    assert ok is True, diag
-    assert wal.clock[0] < 10.0, f"prompt 早已就緒卻拖到 {wal.clock[0]}s（疑似等 WAL 讀空）"
-
-
-@pytest.mark.core_portable
-def test_v053_5d631ff_4_deadline_is_enforced_while_wal_never_drains(tmp_path, monkeypatch):
-    """V053-5d631ff-4：另一塊板持續產生紀錄且本板沒有 prompt 時，必須在期限內結束（先檢查期限再等待）。"""
-    from realhw.cases import p1_console
-
-    wal = _PagedWal(monkeypatch, p1_console, noise_forever=True)
-    start_seq = wal._seq
-    wal.add("COM0", "TX", "echo BUSYCHK''_43\r")
-    wal.add("COM0", "RX", "BUSYCHK_43\r\nstill running\r\n")
-    ctx = SimpleNamespace(sw=wal)
-    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
-    t0 = wal.clock[0]
-    ok, diag = p1_console._wait_human_line_complete(
-        ctx, com="COM0", start_seq=start_seq, tx_token="43", output_marker="BUSYCHK_43",
-        timeout_s=20.0, prompt_matches=matches,
-    )
-    assert ok is False and diag["saw_marker"] is True, diag
-    elapsed = wal.clock[0] - t0
-    assert elapsed <= 20.0 + wal.call_cost_s * 3, f"期限 20s 卻跑了 {elapsed}s"
-    assert wal.export_timeouts and all(t <= 30.0 for t in wal.export_timeouts)
-
-
-@pytest.mark.core_portable
-def test_v053_5d631ff_4_export_timeout_never_exceeds_remaining_budget(tmp_path, monkeypatch):
-    """V053-5d631ff-4：單次 export 的逾時不得超過剩餘期限，避免一次卡住就吃掉整個預算。"""
-    from realhw.cases import p1_console
-
-    wal = _PagedWal(monkeypatch, p1_console, noise_forever=False)
-    start_seq = wal._seq
-    ctx = SimpleNamespace(sw=wal)
-    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
-    ok, _diag = p1_console._wait_human_line_complete(
-        ctx, com="COM0", start_seq=start_seq, tx_token="44", output_marker="BUSYCHK_44",
-        timeout_s=5.0, prompt_matches=matches,
-    )
-    assert ok is False
-    assert max(wal.export_timeouts) <= 5.0, wal.export_timeouts
-
-
-@pytest.mark.core_portable
-def test_v053_5d631ff_5_quiet_smart4r_prompt_without_trailing_space_completes(tmp_path, monkeypatch):
-    """V053-5d631ff-5：Smart4R 回完 marker 與無尾隨空白的 prompt 後保持安靜，必須判定完成而非 human_line_not_completed。"""
-    from realhw.cases import p1_console
-
-    wal = _PagedWal(monkeypatch, p1_console, profile="smart4R-profile")
-    start_seq = wal._seq
-    wal.add("COM0", "TX", "echo BUSYCHK''_45\r")
-    wal.add("COM0", "RX", "BUSYCHK_45\r\nroot@Speedport Smart 4 Typ A:/#")
-    ctx = SimpleNamespace(sw=wal)
-    matches = p1_console._profile_prompt_matcher(ctx, "COM0")
-    ok, diag = p1_console._wait_human_line_complete(
-        ctx, com="COM0", start_seq=start_seq, tx_token="45", output_marker="BUSYCHK_45",
-        timeout_s=10.0, prompt_matches=matches,
-    )
-    assert ok is True, diag
-    assert diag["matched_prompt"], diag
-    # 同樣的 RX 在 prpl 規則下仍須等尾隨空白（保留原本的負例，不放寬）。
-    wal_prpl = _PagedWal(monkeypatch, p1_console, profile="prpl-template")
-    start2 = wal_prpl._seq
-    wal_prpl.add("COM0", "TX", "echo BUSYCHK''_46\r")
-    wal_prpl.add("COM0", "RX", "BUSYCHK_46\r\nroot@prplOS:/#")
-    ctx2 = SimpleNamespace(sw=wal_prpl)
-    ok2, _ = p1_console._wait_human_line_complete(
-        ctx2, com="COM0", start_seq=start2, tx_token="46", output_marker="BUSYCHK_46",
-        timeout_s=3.0, prompt_matches=p1_console._profile_prompt_matcher(ctx2, "COM0"),
-    )
-    assert ok2 is False
+    assert res.verdict == "FAIL" and res.reason_code == "raw_ownership_not_granted", res
+    assert [t for t in bench.typed if t != "<C-u>"] == []
+    assert bench.open_calls == []
 
 
 # ---------------------------------------------------------------- v0.5.3 第二輪審查回歸（V053-dab4b0c-6：p1-ho-cycle）
@@ -1122,51 +912,6 @@ def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_uses_observed_holder_and_fails_if
     assert res_b.verdict == "FAIL", res_b
     assert res_b.reason_code == "minicom_not_holding_tty", res_b
     assert attach_times == [], f"證明不了 minicom 持有 tty 時不得開始交接：{attach_times}"
-
-
-@pytest.mark.core_portable
-def test_v053_5d631ff_5_rule_lost_while_waiting_fails_with_reason_and_no_interactive_open(tmp_path, monkeypatch):
-    """V053-5d631ff-5：等待途中 `profile test` 突然問不到規則時，寫明原因 FAIL，且不呼叫 interactive-open。"""
-    from realhw.cases import p1_console
-
-    wal = _PagedWal(monkeypatch, p1_console)
-    opened: list[tuple] = []
-    calls = {"profile_test": 0}
-
-    typed: list[str] = []
-
-    class FakeHuman:
-        kind = "telnet"
-        def open(self, _com): pass
-        def send_text(self, text): typed.append(text)
-        def send_key(self, key):
-            if key == "Enter":
-                cmd = "".join(typed)
-                token = cmd.rsplit("_", 1)[-1]
-                wal.add("COM0", "TX", cmd + "\r")
-                wal.add("COM0", "RX", f"BUSYCHK_{token}\r\nroot@prplOS:/# ")
-        def close(self): pass
-
-    class Sw:
-        session = staticmethod(wal.session)
-
-        def run(self, *args, **kw):
-            if args[:2] == ("profile", "test"):
-                calls["profile_test"] += 1
-                if calls["profile_test"] > 1:  # 第一次（預先驗證）可用，之後壞掉
-                    return {"_rc": 2, "_raw": "boom"}
-            if args[:2] == ("session", "console-list"):
-                return {"ok": True, "consoles": [{"client_id": "c", "interactive_owner": True}]}
-            if args[:2] == ("wal", "current-seq"):
-                return {"ok": True, "seq": wal._seq}
-            if args[:2] == ("session", "interactive-open"):
-                opened.append(args)
-            return wal.run(*args, **kw)
-
-    ctx = SimpleNamespace(cfg={"timeouts": {}}, human=lambda *_a: FakeHuman(), sw=Sw(), note=lambda *_a: None)
-    res = p1_console.p1_con_busy(ctx)
-    assert res.verdict == "FAIL" and res.reason_code == "prompt_rule_unavailable", res
-    assert opened == []
 
 
 def _handoff_bench(monkeypatch, p1_handoff, *, observed, rpc_pids, bystander_exit_s=5.0):
