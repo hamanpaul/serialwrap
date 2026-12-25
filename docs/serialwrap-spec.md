@@ -756,6 +756,20 @@ line mode 的 `stdout` 會剝掉命令本身的回顯。回顯打到終端寬度
 
 background mode 的 `command.result_tail` 在 capture 尚未建立時，會回傳 `from_seq=0, last_seq=0` sentinel（詳見 6.2 fallback 說明）。
 
+#### 10.3.1 background capture 與大輸出的落地檔（Rust 0.5.3 起）
+
+background capture 的每段 RX，以及完成命令超過門檻的 `stdout`，改放 daemon 自己的落地檔；記憶體只留索引（每段的檔案、位置、bytes 與字元數）、計數與尚未寫出的段。讀取端（`command.result_tail`、`command.get`、`result.tail`）的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行完全照舊，只換存放位置。Python 0.4.x 不變（全放記憶體）。
+
+- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
+- **檔名**：`swsp-<實例 hex>-<c|o><序號 hex>.spool`（`c`＝capture 的段，約 1 MiB 換一個檔；`o`＝一筆命令輸出）。同一實例的序號只增不減，前後實例的實例標記不同，檔名不重用。
+- **門檻**：`stdout` 為字串且 UTF-8 超過 1024 bytes 才落地；等於或小於者、非字串者照舊放記憶體。
+- **目錄鎖**：目錄內 `lock` 檔的非阻塞獨占鎖（POSIX `flock`、Windows `LockFileEx`）。拿不到鎖（另一個 daemon 共用同一個 state 目錄）就不寫、不清、不刪，本 daemon 的內容全部留記憶體，並記一次 WARNING。
+- **寫入**：只在一條寫入執行緒上做（建檔、寫入、刪檔），有工作才建立、閒置 10 秒收回並關閉所有 handle。RX reader 與 session actor 只把內容放進記憶體並排工作，不碰檔案；慢磁碟時來不及寫的內容留在記憶體，仍受 capture 原本的環形上限約束（被丟掉的段不再寫出），寫入執行緒一次只多留住一段正在寫的內容。不做 fsync（daemon 停止即刪除，不需跨重啟保存）。
+- **寫入失敗**：磁碟滿、目錄不可寫、寫到一半失敗時，該份 capture 之後全留記憶體（上限不變），已寫出的段照舊從檔案讀；每份 capture 只記一次 WARNING，命令輸出連續失敗只記一次（成功一次後重新計）。
+- **讀取失敗**：`command.result_tail` 與 `command.get` 回 RPC 例外（framing 的 `EXCEPTION`，訊息含 OS 錯誤），不回 `ok:true` 加空內容。
+- **刪除（保留方式）**：落地檔的最後一個參考消失時刪除——capture 的環形上限丟掉整個檔的段、capture 被全域上限（64 份）淘汰或 session 結束、命令紀錄被 512 筆上限淘汰；daemon 停止時（WAL 收尾之後、釋放實例鎖之前）刪除目錄內全部落地檔；被強制終止留下的檔由下一次啟動（取得目錄鎖之後、任何 attach 之前）清掉。`wal reset` 與 `session clear` 不刪：修正前這兩個時點也不清 capture，`command.result_tail` 照舊讀得到。清理只刪目錄內**名稱完全符合上述規則、屬於本人的一般檔案**；其他名稱、目錄、符號連結與別人的檔案一律不動。Windows 上刪檔前一律先關閉寫入 handle；刪不掉（例如被其他程式開著）時於寫入執行緒閒置時重試一次，仍失敗者記 WARNING，留待停止或下次啟動再清。
+- **敏感內容**：落地檔只含 capture 的段與 `stdout` 本身——兩者都來自已遮蔽的 RX（與 WAL 相同的密碼回顯遮蔽），沒有中繼資料或其他來源，不會出現 WAL 以外的內容。
+
 ### 10.6 daemon 控制平面記錄（issue 171）
 
 daemon 的啟停、endpoint、取鎖、session 狀態轉移、閘門與裝置變動等控制平面事件寫到 stderr 與記錄檔；
