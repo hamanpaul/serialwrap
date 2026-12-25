@@ -287,7 +287,7 @@ serialwrap file pull --selector COM0 --remote /etc/config/wireless --local ./wir
 ```
 - `--remote`／`--local` 必填於 push；pull 省略 `--local` 時寫到 daemon 工作目錄的 `basename(remote)`，回應附 `local_path`。
 - `--chunk-size` 預設 512（push）。
-- **`file pull` 的時限是「多久沒有進展」（Rust 0.5.3 起，BC-46）**：`--chunk-timeout`（預設 `max(profile timeout_s, 30)` 秒）內只要持續收到這次 pull 的 base64 內容行或開始、結束標記就繼續等；kernel log、prompt 重畫等其他輸出不算進展，停住後 N 秒回 `TRANSFER_TIMEOUT`。沒有指定 `--timeout` 時 CLI 等到 daemon 回覆（最多 630 秒），有指定時照該值；daemon 端最多 600 秒就回覆 file.*，115200 鮑率約 5 MiB 以上會收到 internal timeout（傳輸在背景做完）。Python 0.4.x 仍是總時間、CLI 預設等 5 秒。
+- **`file pull` 的時限是「多久沒有進展」（Rust 0.5.3 起，BC-46）**：`--chunk-timeout`（預設 `max(profile timeout_s, 30)` 秒）內只要持續收到這次 pull 的 base64 內容行或開始、結束標記就繼續等；kernel log、prompt 重畫等其他輸出不算進展，停住後 N 秒回 `TRANSFER_TIMEOUT`。沒有指定 `--timeout` 時 CLI 等到 daemon 回覆（最多 630 秒），有指定時照該值；接收階段另有總上限（自送出起 `max(N, 600)` 秒），來源不會結束時也一定結束；預設 N 下 115200 鮑率約 5 MiB 以上會先在 600 秒收到 daemon 的 internal timeout，傳輸隨後以 `TRANSFER_TIMEOUT` 結束、不寫本地檔。Python 0.4.x 仍是總時間、CLI 預設等 5 秒。
 - remote 模式下 `--local` 指 daemon 所在 host 的路徑。
 - **適用範圍＝小檔（設定檔、腳本、探針等，數十 KB 內）**。UART 115200 baud 的原始上限約 11 KB/s，echo-ACK 節流後更低（1 MB 約 10–17 分鐘）——`file push` 的設計目標本來就不是大檔。
 - **大檔走網路通道，不走 UART**：firmware image 這類檔案，只要 DUT 有 SSH／TFTP／HTTP 可達，一律用 SCP／TFTP 傳輸，serialwrap 只負責控制面（以 `cmd submit` 觸發板端的 `scp`／`tftp`／`wget` 並觀察結果）。實測一顆 81 MB image 走 SCP 經 LAN 數秒完成；同一顆走 UART 即使通道完全穩定也需兩小時以上。
