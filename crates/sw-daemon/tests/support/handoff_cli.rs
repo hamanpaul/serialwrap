@@ -499,15 +499,36 @@ fn host_supervisor_state(label: &str, edge: &str) -> Vec<u8> {
     let platform = sw_pal::native();
     let state = if platform.caps.native_device == sw_pal::DeviceBackendKind::Win {
         // Windows 的原生監管項是 Task Scheduler 工作；只查詢狀態，不呼叫變更命令。
-        // 以產品的唯讀 WindowsTaskCtl 查詢對應 \\serialwrap 工作，保留前後相同斷言。
-        match platform.service.query(&SupervisionMode::WindowsTask) {
-            TaskQuery::Running => b"Running".to_vec(),
-            TaskQuery::NotRunning(state) => format!("NotRunning:{state}").into_bytes(),
-            TaskQuery::NotFound => b"NotFound".to_vec(),
-            TaskQuery::QueryFailed(error) => {
-                panic!("查詢 Windows serialwrap 排程工作失敗（{label}/{edge}）：{error}")
+        // 以產品的唯讀 WindowsTaskCtl 查詢對應 \\serialwrap 工作，保留前後相同斷言；
+        // hosted VM 高負載下單次 schtasks 可能超過 5 秒 QUERY_TIMEOUT，僅對 TIMEOUT 重試。
+        let mut last_error = String::new();
+        let mut resolved = None;
+        for attempt in 0..6 {
+            match platform.service.query(&SupervisionMode::WindowsTask) {
+                TaskQuery::Running => {
+                    resolved = Some(b"Running".to_vec());
+                    break;
+                }
+                TaskQuery::NotRunning(state) => {
+                    resolved = Some(format!("NotRunning:{state}").into_bytes());
+                    break;
+                }
+                TaskQuery::NotFound => {
+                    resolved = Some(b"NotFound".to_vec());
+                    break;
+                }
+                TaskQuery::QueryFailed(error) if error.contains("TIMEOUT") && attempt + 1 < 6 => {
+                    last_error = error;
+                    thread::sleep(Duration::from_millis(250));
+                }
+                TaskQuery::QueryFailed(error) => {
+                    panic!("查詢 Windows serialwrap 排程工作失敗（{label}/{edge}）：{error}");
+                }
             }
         }
+        resolved.unwrap_or_else(|| {
+            panic!("查詢 Windows serialwrap 排程工作重試後仍逾時（{label}/{edge}）：{last_error}")
+        })
     } else {
         // Linux 的既有安全檢查維持唯讀比對正式 systemd unit 的 PID 與啟動時間。
         let output = Command::new("systemctl")
