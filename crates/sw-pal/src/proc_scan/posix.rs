@@ -180,6 +180,21 @@ impl ProcScan for PosixProcScan {
         }
     }
 
+    /// 計畫 C1（Q6）：與 [`Self::multi_open_tty_holders`] 相同的判準（`tty_holders_with`），只是 serialwrapd 由呼叫端
+    /// 先列舉一次傳入。
+    fn multi_open_tty_holders_among(&self, daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        #[cfg(unix)]
+        {
+            tty_holders_with(&RealHolderFs, &self.proc_root, daemon_pids, paths)
+        }
+        // 非 unix 無 inode 身分可比（`/proc` 掃描器在 Windows 不會走到此處）：證據不足即 Unknown。
+        #[cfg(not(unix))]
+        {
+            let _ = (daemon_pids, paths);
+            (Vec::new(), HolderScanStatus::Unknown)
+        }
+    }
+
     fn proc_details(&self, pid: u32) -> Option<ProcDetails> {
         let dir = self.proc_root.join(pid.to_string());
         let ProcStatRead::Parsed(stat) = read_proc_stat(&self.proc_root, pid) else {
