@@ -9792,7 +9792,11 @@ impl SessionCore {
 
     /// 出列並啟動下一筆命令。issue 355：出列時惰性結束過期 lease 會走到回放點，孤兒整行由此提交而重入；命令啟動鎖
     /// 不可重入，內層只留在佇列，由外層同一輪（或下一次出列）處理。
+    ///
+    /// issue 325（BC-38 R7）：boot_interrupt lease 結束後還沒做的評估一律先於出列——板子停在 bootloader 時沖刷佇列，不把
+    /// 排隊的命令送進去。所有出列入口（op 結束、READY recover 結束、新命令）都經過這裡。
     fn start_next(&mut self, now: Mono) -> Vec<Effect> {
+        self.resume_after_boot_lease(now);
         if std::mem::replace(&mut self.start_next_active, true) {
             return Vec::new();
         }
@@ -10678,8 +10682,6 @@ impl SessionCore {
         self.self_test_suspend_end(suspended, &mut effects);
         self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
-        // issue 325（BC-38 R7）：等這個 op 結束的評估要先做——板子停在 bootloader 時沖刷佇列，不把排隊的命令送進去。
-        self.resume_after_boot_lease(now);
         effects.extend(self.start_next(now));
         effects
     }
@@ -11380,12 +11382,12 @@ impl SessionCore {
             Some(crate::login_fsm::BOOTLOADER_STUCK.into()),
             detail.clone(),
         );
-        let was_ready = self.state == SessionState::Ready;
         if self.state != SessionState::Attached {
             self.set_state(SessionState::Attached, now);
         }
-        if was_ready {
-            // 同 `transition_to_attached`：排隊的命令沖刷，不留在 `accepted`，也不在日後回 READY 時誤送。
+        if self.queue_registered {
+            // 停在 bootloader 時佇列一律沖刷（同 `transition_to_attached`）：不留在 `accepted`，也不在日後回 READY 時誤送。看
+            // 佇列是否仍註冊，不看原本的 state——READY 再確認在走到這裡之前已先轉 ATTACHED。
             self.on_detached_flush();
         }
         self.reprobe.exhausted = true;

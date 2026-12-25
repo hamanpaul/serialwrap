@@ -888,7 +888,6 @@ impl SessionCore {
             || self.stop.is_some()
             || self.pending_open_stop.is_some()
             || self.generations.conn_epoch.is_none()
-            || self.is_passthrough()
         {
             return;
         }
@@ -898,7 +897,8 @@ impl SessionCore {
         if !(ready_cycle || recovering) {
             return;
         }
-        if self.bootloader_evidence().is_some() {
+        // passthrough 的 bootloader prompt 就是正常 prompt（BC-37 U8）：不收斂，但期限照樣重新起算。
+        if !self.is_passthrough() && self.bootloader_evidence().is_some() {
             self.converge_bootloader_stuck(now);
             return;
         }
