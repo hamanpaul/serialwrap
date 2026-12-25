@@ -208,3 +208,57 @@ fn l3_input_typed_while_released_never_reaches_uart() {
     io.push_input(b"after");
     support::wait_until("收回後的輸入照常送出", || contains(&rig.device.tx_since(tx_at_release), b"after"));
 }
+
+/// L8（經真實 RPC 與 hub）：`RELEASED` 期間 `session clear`（照今天只回 `released:true`）與拔插（照今天維持 RELEASED）
+/// 不動保留的 console、不另建 hub；之後 `device attach` 沿用同一個 PTY，除了保留者以外的 console fd 全部關閉（新開的
+/// 哨兵由 hub 丟棄），不殘留 fd 或 hub thread。
+#[test]
+fn l8_clear_and_replug_while_released_no_fd_or_hub_leak() {
+    use sw_pal::traits::DeviceInfo;
+    let rig = build_rig();
+    let (_cid, slave, io) = attach_console(&rig);
+    set_held(&rig, &[&slave]);
+    settle_hub(&rig);
+    let hub = rig.service.mgr.console_hub_for_test("COM0").expect("COM0 ConsoleHub");
+    let released = rig.service.call(
+        "device.release",
+        r#"{"selector":"COM0","source":"agent:i329","reason":"l8"}"#,
+    );
+    assert_eq!(int(&released, "retained_consoles"), Some(PyValue::from(1)), "{released:?}");
+
+    let cleared = rig.service.call("session.clear", r#"{"selector":"COM0"}"#);
+    assert_eq!(cleared.get("released"), Some(&PyValue::Bool(true)), "{cleared:?}");
+    rig.service.mgr.update_devices(&[]);
+    rig.service.settle();
+    assert_eq!(rig.service.session("COM0").and_then(|s| s.get("state").cloned()), Some(PyValue::from("RELEASED")));
+    rig.service.mgr.update_devices(&[(
+        BY_ID_A.into(),
+        DeviceInfo {
+            by_id: BY_ID_A.into(),
+            real_path: REAL_A.into(),
+            aliases: Vec::new(),
+        },
+    )]);
+    rig.service.settle();
+    settle_hub(&rig);
+    assert_eq!(rig.service.session("COM0").and_then(|s| s.get("state").cloned()), Some(PyValue::from("RELEASED")));
+    assert!(!io.closed(), "clear／拔插不關閉保留的 console");
+    assert!(!rig.device.is_open(), "RELEASED 期間不重新開埠");
+
+    let attached = rig.service.call("device.attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
+    rig.service.wait_state("COM0", "ATTACHED");
+    settle_hub(&rig);
+    let after = rig.service.mgr.console_hub_for_test("COM0").expect("COM0 ConsoleHub");
+    assert!(Arc::ptr_eq(&hub, &after), "同一個 hub，沒有另建 hub thread");
+    assert!(!hub.status.exited.load(Ordering::Acquire));
+    assert_eq!(vtty(&rig), PyValue::from(slave.clone()), "收回後 vtty 不變");
+    assert!(!io.closed());
+    let created = rig.service.console.as_ref().expect("factory").created();
+    let open: Vec<&String> = created
+        .iter()
+        .filter(|(path, c)| *path != slave && !c.closed())
+        .map(|(path, _)| path)
+        .collect();
+    assert!(open.is_empty(), "保留者以外的 console fd 都已關閉：{open:?}");
+}

@@ -747,3 +747,120 @@ fn l6_sentinel_left_while_released_closed_at_attach() {
     assert_eq!(primary.as_deref(), Some("c1"));
     assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"));
 }
+
+// ---------------- L8：其他停止路徑的 console 處理 ----------------
+
+/// 本輪新增的保留／閘門機制是否出現在這批效果裡（release 保留、輸入屏障、說明行）。
+fn touched_by_retain(fx: &[Effect]) -> bool {
+    fx.iter().any(|e| {
+        matches!(e, Effect::ConsoleCloseAllExcept { .. } | Effect::ConsoleInputBarrier { .. })
+            || matches!(e, Effect::ConsoleOut { item: OutItem::Display { bytes, .. }, .. }
+                if String::from_utf8_lossy(bytes).contains("[serialwrap]"))
+    })
+}
+
+/// 停止排空、worker 回條、重新開埠與登入（clear、recover 共用的收尾）。
+fn finish_stop_and_reattach(h: &mut CoreHarness, rx: &Receiver<Result<PyDict, PyErr>>, mut fx: Vec<Effect>) -> Vec<Effect> {
+    // READY 的 recover 不一定排空（Python 照狀態走再探）；有 drain 才送回條。
+    if count(&fx, |e| matches!(e, Effect::BeginDrain { .. })) > 0 {
+        let (epoch, stop) = h.pending_stop();
+        fx.extend(h.receipt(epoch, stop).feed());
+    }
+    if h.core.state() == SessionState::Attaching {
+        // clear／recover 交 manager 再解析裝置（`Reattach`），再由 DeviceAttached 開埠。
+        h.attach_device();
+        fx.extend(h.bridge_ok());
+        fx.extend(login_ready(h));
+    }
+    let _ = rx.try_recv();
+    fx
+}
+
+/// L8：`clear`、`recover`、拔除、`FLASHING` 的 console 處理不變：不走保留路徑、不送說明行、不丟棄輸入；console 照今天的
+/// drain 規則保留（只有 release 會關閉 console），停止後 vtty 與 console 列不變。
+#[test]
+fn l8_nonrelease_paths_console_handling_unchanged() {
+    // clear 與 recover。
+    for (name, req) in [
+        ("clear", SessionRequest::Clear),
+        ("recover", SessionRequest::Recover { timeout_s: 5.0, force: true }),
+    ] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        h.attach_pty_console("c1", true);
+        let before = console_rows(&h);
+        let (rx, fx) = h.rpc_deferred(req);
+        let fx = finish_stop_and_reattach(&mut h, &rx, fx);
+        assert!(!touched_by_retain(&fx), "{name} 不走保留路徑");
+        assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleCloseAll | Effect::ConsoleClose { .. })), 0, "{name}");
+        assert_eq!(console_rows(&h), before, "{name} 照今天保留 console 列");
+        assert_eq!(h.core.state(), SessionState::Ready, "{name}");
+        let n = h.wal_meta_events().len();
+        h.input("c1", b"k");
+        assert!(
+            h.wal_meta_events()[n..].iter().all(|m| m.get("reason") != Some(&PyValue::from("release"))),
+            "{name} 後不以 release 理由丟棄輸入"
+        );
+    }
+
+    // 拔除：照今天進 DETACHED、console 列保留；插回後照常重新 attach。
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    let before = console_rows(&h);
+    let mut fx = h.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: sw_core::mailbox::DetachReason::Removed,
+    });
+    let (epoch, stop) = h.pending_stop();
+    fx.extend(h.receipt(epoch, stop).feed());
+    assert_eq!(h.core.state(), SessionState::Detached);
+    assert!(!touched_by_retain(&fx), "拔除不走保留路徑");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleCloseAll | Effect::ConsoleClose { .. })), 0);
+    assert_eq!(console_rows(&h), before);
+
+    // FLASHING：release 照今天回 FLASHING_BUSY，console 不動。
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    h.force_state(SessionState::Flashing);
+    let before = console_rows(&h);
+    let (reply, fx) = h.rpc_full(release_req("agent:t", PyValue::Null));
+    assert_eq!(reply.unwrap().get("error_code"), Some(&PyValue::from("FLASHING_BUSY")));
+    assert!(!touched_by_retain(&fx));
+    assert_eq!(console_rows(&h), before);
+}
+
+/// L8：`RELEASED` 期間再下 `session clear`（照今天只回 `released:true`）、拔插（照今天維持 RELEASED）時，保留的 console
+/// 照該操作原本的規則不動、輸入照樣丟棄；之後 `device attach` 收回沿用同一個 PTY。
+#[test]
+fn l8_clear_and_hotplug_while_released_keep_retained() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    release_full(&mut h, "agent:t", PyValue::Null);
+    let before = console_rows(&h);
+
+    let (reply, fx) = h.rpc_full(SessionRequest::Clear);
+    assert_eq!(reply.unwrap().get("released"), Some(&PyValue::Bool(true)));
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { .. } | Effect::ConsoleCloseAll | Effect::OpenBridge { .. })), 0);
+    assert_eq!(h.core.state(), SessionState::Released);
+
+    let mut fx = h.feed(ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason: sw_core::mailbox::DetachReason::Removed,
+    });
+    assert_eq!(h.core.state(), SessionState::Released);
+    fx.extend(h.input("c1", b"x"));
+    h.attach_device();
+    assert_eq!(h.core.state(), SessionState::Released, "插回照今天維持 RELEASED 保護");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { .. } | Effect::ConsoleCloseAll)), 0);
+    assert_eq!(console_rows(&h), before);
+    assert_eq!(release_rejected_metas(&h, "c1").len(), 1, "拔插期間輸入照樣丟棄");
+
+    let (_attach, fx) = reclaim_ready(&mut h);
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleAdopt { .. } | Effect::ConsoleClose { .. })), 0);
+    assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"));
+    h.deliver_input_barrier(Vec::new());
+    assert!(!uart_saw(&h, b"x"));
+}
