@@ -626,6 +626,56 @@ def test_p1_con_busy_call_with_only_tenth_second_left_is_bounded_and_timeout_fai
 
 
 @pytest.mark.core_portable
+@pytest.mark.parametrize("arrive_at", [30.11, 31.0])
+def test_p1_con_busy_refusal_processed_after_deadline_fails_not_passes(monkeypatch, arrive_at):
+    """V053-3d2ea9a-1：最後一次呼叫正常返回，但拒絕回覆到達判定點時已逾 30 秒 → FAIL，保留原始回覆。"""
+    from realhw.cases import p1_console
+
+    clock = [0.0]
+    monkeypatch.setattr(p1_console.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_console.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+    seen: list[float] = []
+
+    class Sw:
+        def run(self, *args, timeout=30.0, **_kw):
+            seen.append(timeout)
+            if len(seen) == 1:
+                clock[0] = 29.7
+                return dict(_BUSY)
+            clock[0] = arrive_at  # 呼叫在剩餘時間內返回，但呼叫端恢復排程時已逾期
+            return dict(_IBUSY)
+
+    passed, diag = p1_console._busy_probe(SimpleNamespace(sw=Sw()))
+    assert passed is False, diag
+    assert diag["reason_code"] == "human_line_not_completed", diag
+    assert diag["reply"] == _IBUSY and diag["elapsed_s"] >= 30.0, diag
+    assert seen[1] <= 0.1 + 1e-9, seen
+
+
+@pytest.mark.core_portable
+def test_p1_con_busy_refusal_exactly_at_deadline_still_passes(monkeypatch):
+    """邊界：拒絕回覆恰在截止時間內（< 30s）到達仍 PASS，不誤殺。"""
+    from realhw.cases import p1_console
+
+    clock = [0.0]
+    monkeypatch.setattr(p1_console.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_console.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+    n = [0]
+
+    class Sw:
+        def run(self, *args, timeout=30.0, **_kw):
+            n[0] += 1
+            if n[0] == 1:
+                clock[0] = 29.7
+                return dict(_BUSY)
+            clock[0] = 29.99
+            return dict(_IBUSY)
+
+    passed, diag = p1_console._busy_probe(SimpleNamespace(sw=Sw()))
+    assert passed is True, diag
+
+
+@pytest.mark.core_portable
 def test_p1_con_busy_removed_wal_and_profile_helpers():
     """V053-87074e6-2/3：案例不再自己解析 WAL 或 prompt 規則。"""
     from realhw.cases import p1_console

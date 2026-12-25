@@ -49,7 +49,7 @@ def _busy_probe(ctx, *, budget_s: float = BUSY_PROBE_BUDGET_S, poll_s: float = B
 
     | daemon 回覆 | 處理 |
     |---|---|
-    | ``SESSION_INTERACTIVE_BUSY``（``ok`` 非 true） | PASS |
+    | ``SESSION_INTERACTIVE_BUSY``（``ok`` 非 true） | PASS（回覆處理時須仍在期限內，否則 FAIL） |
     | ``SESSION_BUSY``，``detail.reason`` 為 ``human_line_in_flight`` 或沒有附原因 | 等 ``poll_s`` 再問；到期 → FAIL |
     | ``ok: true`` | FAIL（agent 搶到操作權） |
     | 其他 | FAIL，附原始回覆 |
@@ -96,6 +96,13 @@ def _busy_probe(ctx, *, budget_s: float = BUSY_PROBE_BUDGET_S, poll_s: float = B
                 reason=f"human_active 窗內 agent 竟奪權（ok=true，interactive_id={iid or '無'}）",
             )
         if code == "SESSION_INTERACTIVE_BUSY":
+            # 呼叫的子行程逾時只涵蓋等待 stdout；回覆到達判定點時仍須再核對同一個截止時間，
+            # 逾期才處理到的拒絕不能算在 30 秒期限內（V053-3d2ea9a-1）。
+            if time.monotonic() >= deadline:
+                return False, _diag(
+                    reason_code="human_line_not_completed",
+                    reason=f"human 行沒有結束：拒絕回覆在 {budget_s:.1f}s 期限之後才處理到：{reply!r}",
+                )
             return True, _diag()
         if code == "SESSION_BUSY":
             detail = reply.get("detail")
