@@ -157,6 +157,29 @@ fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// 等 A、B 兩個替身都收到 `needle`；逾時時附上兩邊收到內容的結尾，方便判斷是沒送到還是送到別處。
+fn wait_both(what: &str, a: &mut FakeMinicom, b: &mut FakeMinicom, needle: &str) {
+    let deadline = Instant::now() + LONG;
+    loop {
+        let (ra, rb) = (a.rx_text(), b.rx_text());
+        if ra.contains(needle) && rb.contains(needle) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}：逾時；A 收到結尾 {:?}；B 收到結尾 {:?}",
+            tail(&ra),
+            tail(&rb)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn tail(s: &str) -> String {
+    let n = s.chars().count();
+    s.chars().skip(n.saturating_sub(300)).collect()
+}
+
 fn session_vtty(env: &IsolatedEnv) -> PyValue {
     get_state(&env.socket, "COM0")["vtty"].clone()
 }
@@ -190,7 +213,9 @@ fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
     assert_eq!(released["ok"], true, "{released:?}；stderr={}", daemon.stderr());
     assert_eq!(keys(&released), ["ok", "session", "closed_consoles", "aborted_cmd"], "{released:?}");
     assert_eq!(released["closed_consoles"], count, "{released:?}");
-    assert!(!Path::new(&first_primary).exists(), "沒人開著的 primary 在 release 回覆前已關閉");
+    // release 的回覆不等 hub 處理 critical close（修正前後相同；L2 不得延後交出 UART），hub 被拖慢時
+    // （`SERIALWRAP_TEST_SETTLE_DELAY_MS=hub=…`）節點會在回覆後才消失，故在期限內等它消失。
+    wait_until("沒人開著的 primary 在 release 後關閉", || !Path::new(&first_primary).exists());
     let attached = rpc_value(&env.socket, "device.attach", r#"{"selector":"COM0"}"#);
     assert_eq!(attached["ok"], true, "{attached:?}");
     assert_eq!(keys(&attached), ["ok", "session"], "{attached:?}");
@@ -207,9 +232,7 @@ fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
 
     let before = submit(&env.socket, "COM0", "echo before329");
     assert_eq!(before["ok"], true, "{before:?}");
-    wait_until("release 前 UART 輸出送到兩個 console", || {
-        a.rx_text().contains("before329") && b.rx_text().contains("before329")
-    });
+    wait_both("release 前 UART 輸出送到兩個 console", &mut a, &mut b, "before329");
 
     // release：兩個 console 都有人開著 → 保留；回應只多 retained_consoles。
     let started = Instant::now();
@@ -227,9 +250,7 @@ fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
     );
     assert_eq!(released["retained_consoles"], 2, "{released:?}");
     assert_eq!(released["closed_consoles"], 0, "{released:?}");
-    wait_until("兩個 console 收到釋出說明", || {
-        a.rx_text().contains("已由 agent:i329 釋出") && b.rx_text().contains("已由 agent:i329 釋出")
-    });
+    wait_both("兩個 console 收到釋出說明", &mut a, &mut b, "已由 agent:i329 釋出");
     assert_eq!(session_vtty(&env), list_vtty, "RELEASED 期間 vtty 不變");
     let mark = env.target_rx().len();
     b.tx(b"typed-while-released\r");
@@ -242,16 +263,12 @@ fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
     assert_eq!(attached["ok"], true, "{attached:?}；stderr={}", daemon.stderr());
     wait_ready(&env, "COM0");
     assert_eq!(session_vtty(&env), list_vtty, "收回後 session list 的 vtty 與 release 前相同");
-    wait_until("console 顯示已收回", || {
-        a.rx_text().contains("已收回") && b.rx_text().contains("已收回")
-    });
+    wait_both("console 顯示已收回", &mut a, &mut b, "已收回");
 
     // 同一個 fd 雙向：UART 輸出到原本的 fd；B（raw 操作權）打的字送到 UART。
     let after = submit(&env.socket, "COM0", "echo after329");
     assert_eq!(after["ok"], true, "{after:?}");
-    wait_until("收回後 UART 輸出送到原本的 fd", || {
-        a.rx_text().contains("after329") && b.rx_text().contains("after329")
-    });
+    wait_both("收回後 UART 輸出送到原本的 fd", &mut a, &mut b, "after329");
     b.tx(b"zz-after-reclaim");
     wait_until("收回後 B 打的字送到 UART", || {
         contains(&env.target_rx()[mark..], b"zz-after-reclaim")

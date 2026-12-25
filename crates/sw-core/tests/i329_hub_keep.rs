@@ -111,7 +111,9 @@ fn l2_close_all_except_never_blocks_on_stalled_hub() {
     let h = HubHarness::pty("COM0");
     let stuck = h.adopt_pty_with(FakeIo::stalled());
     h.settle();
-    for _ in 0..64 {
+    // 讓 console 有塞住的待寫輸出。筆數不多：hub 每處理一筆 RX 都會被 `SERIALWRAP_TEST_SETTLE_DELAY_MS=hub=…`
+    // 拖慢，筆數多時 hub 走不到 `stall()` 的 2 s 上限之內。
+    for _ in 0..8 {
         assert!(h.reader_push(&[b'x'; 4096]));
     }
     h.stall();
