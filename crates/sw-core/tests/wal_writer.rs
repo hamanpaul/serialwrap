@@ -2825,3 +2825,52 @@ fn command_prompt_decision_meta_rejects_invalid_cross_field_coordinates() {
         );
     }
 }
+
+/// issue 444 W3：收緊 WAL／mirror 權限失敗不得停止記錄；整個 writer 生命週期（含輪替重開）只告警一次。
+#[test]
+fn tighten_failure_keeps_recording_and_warns_once() {
+    let (w, fs, clock) = writer(ROTATE_200);
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let warning_sink = warnings.clone();
+    w.set_warn_sink(Arc::new(move |line| {
+        warning_sink.lock().unwrap().push(line.to_string());
+    }));
+    // 每次開檔（WAL、mirror、輪替後重開、外部刪檔重建）都回報收緊失敗。
+    fs.fail_next_tightens(100, PalError::io(1, "[Errno 1] Operation not permitted"));
+    for _ in 0..3 {
+        assert!(w.append(req("RX", "uart", b"x")).ok, "收緊失敗不得讓記錄失敗");
+    }
+    fs.external_unlink(p(WAL));
+    clock.advance(MS_60);
+    assert!(w.append(req("RX", "uart", b"y")).ok);
+
+    let health = w.health();
+    assert!(health.healthy, "{:?}", health.last_write_error);
+    assert_eq!(health.write_failures, 0);
+    assert!(fs.open_calls(p(WAL)) >= 3, "輪替與重建都應重開檔案");
+    let tighten_warnings: Vec<String> = warnings
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("收緊"))
+        .cloned()
+        .collect();
+    assert_eq!(tighten_warnings.len(), 1, "{tighten_warnings:?}");
+    assert!(tighten_warnings[0].contains("Operation not permitted"));
+    // 所有記錄都寫進檔案（歸檔＋現行檔合計 4 筆 RX 之外含重建 META）。
+    let current = read_text(&fs, WAL);
+    assert!(current.contains("\"seq\":"), "{current}");
+}
+
+/// issue 444 W3：收緊成功時不產生任何收緊告警。
+#[test]
+fn no_tighten_warning_when_tighten_succeeds() {
+    let (w, _fs, _) = writer(DEFAULT_ROTATE);
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    let warning_sink = warnings.clone();
+    w.set_warn_sink(Arc::new(move |line| {
+        warning_sink.lock().unwrap().push(line.to_string());
+    }));
+    assert!(w.append(req("RX", "uart", b"x")).ok);
+    assert!(warnings.lock().unwrap().is_empty());
+}

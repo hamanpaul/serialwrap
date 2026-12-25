@@ -7,7 +7,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::traits::{
-    FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalReadFile, WalWriteError,
+    FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalOpened, WalReadFile,
+    WalWriteError,
 };
 
 #[derive(Clone)]
@@ -35,6 +36,8 @@ struct FsInner {
     open_attempts: HashMap<PathBuf, usize>,
     sync_calls: HashMap<PathBuf, usize>,
     fail_opens: HashMap<PathBuf, VecDeque<PalError>>,
+    /// 下 N 次 `open_append_private` 回報「收緊權限失敗」（仍回傳可寫 handle）。
+    fail_tightens: VecDeque<PalError>,
     fail_renames: VecDeque<PalError>,
     fail_sync_dirs: VecDeque<PalError>,
     fail_handle_syncs: HashMap<PathBuf, VecDeque<PalError>>,
@@ -454,6 +457,14 @@ impl FakeWalFs {
         }
     }
 
+    /// issue 444 W3：接下來 `n` 次 `open_append_private` 以 `err` 回報收緊權限失敗（handle 仍可寫入）。
+    pub fn fail_next_tightens(&self, n: usize, err: PalError) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..n {
+            inner.fail_tightens.push_back(err.clone());
+        }
+    }
+
     /// API 補充（持續性）：之後所有 `path_identity` 查詢回 `err`，直到替身重置。
     pub fn fail_identity_queries(&self, path: &Path, err: PalError) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -715,6 +726,20 @@ impl WalFs for FakeWalFs {
             node,
             fs: Arc::clone(&self.inner),
         }))
+    }
+
+    fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
+        let file = self.open_append(path)?;
+        let tighten_error = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fail_tightens
+            .pop_front();
+        Ok(WalOpened {
+            file,
+            tighten_error,
+        })
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {

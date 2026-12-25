@@ -12,15 +12,15 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileAttributesW,
     GetFileInformationByHandleEx, MoveFileExW, ReadFile, SetFilePointerEx, WriteFile,
-    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_STANDARD_INFO, OPEN_ALWAYS, OPEN_EXISTING,
+    FILE_STANDARD_INFO, OPEN_EXISTING,
 };
 
 use crate::traits::{
     windows_crt_errno, windows_crt_error, windows_win32_error, PalError, PalErrorKind, PalResult,
 };
-use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
+use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalOpened, WalReadFile, WalWriteError};
 
 /// Windows WAL 檔案系統。
 pub struct WindowsWalFs;
@@ -142,25 +142,27 @@ impl WalReadFile for WindowsWalReadFile {
 
 impl WalFs for WindowsWalFs {
     fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {
-        let path = wide_path(path)?;
-        // 安全性：路徑 NUL 結尾且呼叫期間有效；handle 成功後交由 WindowsWalFile 唯一持有。
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                FILE_APPEND_DATA | windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(last_error());
-        }
-        Ok(Box::new(WindowsWalFile {
-            handle: Some(handle),
-        }))
+        Ok(self.open_append_private(path)?.file)
+    }
+
+    /// issue 444（BC-49）：與 log 檔共用 `fs_ops::windows::open_private_file`——建檔當下即帶受保護的 DACL
+    /// （目前使用者、SYSTEM、Administrators；建檔與權限間無空窗）、不跟隨符號連結與 junction、拒絕目錄與非磁碟檔、
+    /// 既有檔於同一 handle 上就地收緊。收緊失敗（含沒有 `WRITE_DAC` 權限）不阻擋記錄，`tighten_error` 交呼叫端告警。
+    fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
+        use std::os::windows::io::IntoRawHandle;
+        wide_path(path)?;
+        let opened = crate::fs_ops::windows::open_private_file(
+            path,
+            crate::fs_ops::windows::apply_owner_dacl_to_handle,
+            false,
+            wal_win32_error,
+        )?;
+        Ok(WalOpened {
+            file: Box::new(WindowsWalFile {
+                handle: Some(opened.file.into_raw_handle() as HANDLE),
+            }),
+            tighten_error: opened.tighten_error,
+        })
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {

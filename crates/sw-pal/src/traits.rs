@@ -1001,8 +1001,19 @@ pub trait SerialWriter: Send {
 
 /// WAL 檔案系統（arch §4.5）。
 pub trait WalFs: Send + Sync {
-    /// POSIX：`O_WRONLY|O_APPEND|O_CREAT|O_CLOEXEC`；Windows：share-delete 常駐 handle。
+    /// 開啟常駐寫入 handle：新建檔 POSIX `0600`、Windows 受保護的擁有者限定 DACL；既有檔於開檔時就地收緊
+    /// （內容與 inode 不變）；符號連結、FIFO、目錄等非一般檔案一律拒絕（issue 444，BC-49）。
+    /// 收緊失敗時仍回傳可寫 handle，但經 [`WalFs::open_append_private`] 才取得失敗原因；此方法吞掉該原因。
+    /// POSIX 開檔旗標含 `O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW|O_CLOEXEC`；Windows：share-delete 常駐 handle。
     fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>>;
+    /// 同 [`WalFs::open_append`]，另回報「收緊權限失敗」的原因（`WalOpened::tighten_error`）：收緊失敗不得停止
+    /// 記錄，由呼叫端決定如何告警。預設實作委派 `open_append`、不回報收緊失敗（供不具備權限概念的替身使用）。
+    fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
+        Ok(WalOpened {
+            file: self.open_append(path)?,
+            tighten_error: None,
+        })
+    }
     /// `None` = 路徑不存在；Windows classic DeletePending 的 `ERROR_ACCESS_DENIED` 以 `(0, 0)` identity 哨兵回報。
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>>;
     fn size(&self, path: &Path) -> PalResult<Option<u64>>;
@@ -1019,6 +1030,12 @@ pub trait WalFs: Send + Sync {
     fn ensure_dir(&self, dir: &Path) -> PalResult<()>;
     /// `os.access(W_OK|X_OK)` 等價。
     fn dir_writable(&self, dir: &Path) -> bool;
+}
+
+/// [`WalFs::open_append_private`] 的結果：可寫 handle，加上收緊權限失敗的原因（成功為 `None`）。
+pub struct WalOpened {
+    pub file: Box<dyn WalFile>,
+    pub tighten_error: Option<PalError>,
 }
 
 pub trait WalFile: Send {

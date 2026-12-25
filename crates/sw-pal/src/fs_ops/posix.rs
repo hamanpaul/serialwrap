@@ -306,6 +306,55 @@ fn open_append_private_with<F>(
 where
     F: FnOnce(&File, u32) -> PalResult<()>,
 {
+    let opened = open_private_file(
+        p,
+        mode,
+        tighten,
+        true,
+        |e, p| crate::fs_ops::with_filename(posix_io_error(e), p),
+    )?;
+    Ok((
+        Box::new(crate::fs_ops::StdAppendFile {
+            file: opened.file,
+            map: posix_io_error,
+        }),
+        opened.size,
+    ))
+}
+
+/// [`open_private_file`] 的結果。
+pub(crate) struct PrivateOpen {
+    pub(crate) file: File,
+    /// 開檔當下的檔案長度。
+    pub(crate) size: u64,
+    /// 收緊權限失敗的原因（僅 `fail_closed == false` 時可能為 `Some`）。
+    pub(crate) tighten_error: Option<PalError>,
+}
+
+/// 非一般檔案的拒絕錯誤：寫明路徑與原因（符號連結、目錄、FIFO、其他）。
+fn not_regular_file_error(p: &Path, why: &str) -> PalError {
+    PalError::plain(
+        PalErrorKind::InvalidInput,
+        format!("不是一般檔案（{why}）：{}", p.display()),
+    )
+}
+
+/// 以私有模式附加開檔的共用實作（log 檔與 WAL／mirror 共用同一套開檔、型別檢查與收緊）。
+///
+/// `fail_closed == true`（log 檔）：收緊失敗即關檔並回傳錯誤；`false`（WAL／mirror）：收緊失敗不阻擋記錄，
+/// 以 `tighten_error` 回報，handle 照常可寫。`map_open` 把一般開檔錯誤（非型別拒絕）轉成 `PalError`，
+/// 由呼叫端決定是否附檔名（log 檔附 Python 風格檔名；WAL 維持既有不含檔名的訊息）。
+pub(crate) fn open_private_file<F, M>(
+    p: &Path,
+    mode: u32,
+    tighten: F,
+    fail_closed: bool,
+    map_open: M,
+) -> PalResult<PrivateOpen>
+where
+    F: FnOnce(&File, u32) -> PalResult<()>,
+    M: FnOnce(io::Error, &Path) -> PalError,
+{
     let requested = mode & 0o7777;
     // 單一步驟 O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK：
     // - 不存在時直接以 requested 建立，建檔與權限間無空檔；
@@ -318,17 +367,34 @@ where
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(p)
         .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
-                PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
-            }
-            _ => crate::fs_ops::with_filename(posix_io_error(e), p),
+            Some(libc::ELOOP) => not_regular_file_error(p, "符號連結"),
+            Some(libc::EISDIR) => not_regular_file_error(p, "目錄"),
+            Some(libc::ENXIO) => not_regular_file_error(p, "沒有讀取端的 FIFO 或裝置"),
+            _ => map_open(e, p),
         })?;
     let meta = file.metadata().map_err(posix_io_error)?;
-    if !meta.file_type().is_file() {
-        return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+    let file_type = meta.file_type();
+    if !file_type.is_file() {
+        use std::os::unix::fs::FileTypeExt;
+        let why = if file_type.is_fifo() {
+            "FIFO"
+        } else if file_type.is_dir() {
+            "目錄"
+        } else if file_type.is_symlink() {
+            "符號連結"
+        } else {
+            "裝置、socket 或其他特殊檔案"
+        };
+        return Err(not_regular_file_error(p, why));
     }
-    // 在同一個已開啟 fd 上收緊權限（零 TOCTOU；同時處理既有檔與繼承／延伸 POSIX ACL）；失敗即關檔拒絕寫入。
-    tighten(&file, requested)?;
+    // 在同一個已開啟 fd 上收緊權限（零 TOCTOU；同時處理既有檔與繼承／延伸 POSIX ACL）。
+    let mut tighten_error = None;
+    if let Err(error) = tighten(&file, requested) {
+        if fail_closed {
+            return Err(error);
+        }
+        tighten_error = Some(error);
+    }
     // 確認為一般檔案後清除開檔防 FIFO 阻塞用的 O_NONBLOCK。
     // SAFETY: fd 由仍存活的 `file` 持有；F_GETFL／F_SETFL 只調整此開啟檔案描述的狀態旗標。
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
@@ -338,18 +404,15 @@ where
             libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK)
         };
     }
-    let size = meta.len();
-    Ok((
-        Box::new(crate::fs_ops::StdAppendFile {
-            file,
-            map: posix_io_error,
-        }),
-        size,
-    ))
+    Ok(PrivateOpen {
+        file,
+        size: meta.len(),
+        tighten_error,
+    })
 }
 
 /// 在同一個已開啟 fd 上收緊模式為 `requested`（0600），於 Linux 並移除繼承或既有的延伸 `system.posix_acl_access`。
-fn tighten_private_fd(file: &File, requested: u32) -> PalResult<()> {
+pub(crate) fn tighten_private_fd(file: &File, requested: u32) -> PalResult<()> {
     file.set_permissions(fs::Permissions::from_mode(requested))
         .map_err(posix_io_error)?;
     #[cfg(target_os = "linux")]

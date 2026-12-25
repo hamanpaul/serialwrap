@@ -367,6 +367,8 @@ impl SizeSnapshot {
 pub struct WalWriter {
     dir: PathBuf,
     dir_identity_known: AtomicBool,
+    /// issue 444 W3：收緊 WAL／mirror 權限失敗的 WARNING 在整個 writer（daemon）生命週期只記一次。
+    tighten_warned: AtomicBool,
     wal_path: PathBuf,
     mirror_path: PathBuf,
     rotate_bytes: u64,
@@ -432,6 +434,7 @@ impl WalWriter {
         let writer = WalWriter {
             dir: cfg.dir.clone(),
             dir_identity_known: AtomicBool::new(dir_identity_known),
+            tighten_warned: AtomicBool::new(false),
             wal_path: wal_path.clone(),
             mirror_path,
             rotate_bytes: cfg.rotate_bytes,
@@ -1552,7 +1555,18 @@ impl WalWriter {
         if inner.file(target).is_some() {
             return Ok(());
         }
-        let handle = self.fs.open_append(self.path_for(target))?;
+        let opened = self.fs.open_append_private(self.path_for(target))?;
+        let handle = opened.file;
+        // W3：收緊權限失敗不阻擋記錄，handle 照常使用；整個生命週期只告警一次。
+        if let Some(error) = opened.tighten_error {
+            if !self.tighten_warned.swap(true, Ordering::Relaxed) {
+                self.warn(&format!(
+                    "WAL／mirror 檔無法收緊為只有擁有者可讀（照常寫入，整個生命週期只告警一次）：{}：{}",
+                    self.path_for(target).display(),
+                    error.py_message
+                ));
+            }
+        }
         let observed_size = self.fs.size(self.path_for(target)).ok().flatten();
         let size = observed_size.unwrap_or(0);
         let identity = handle.identity().ok();

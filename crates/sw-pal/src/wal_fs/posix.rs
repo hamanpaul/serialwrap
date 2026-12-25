@@ -3,13 +3,13 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::traits::{posix_io_error, PalError, PalResult};
-use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
+use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalOpened, WalReadFile, WalWriteError};
 
 /// POSIX WAL 檔案系統。
 pub struct PosixWalFs;
@@ -144,21 +144,25 @@ impl WalReadFile for PosixWalReadFile {
 
 impl WalFs for PosixWalFs {
     fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {
-        let path = path_cstring(path)?;
-        // 安全性：路徑 NUL 結尾且呼叫期間有效；open 成功後 fd 所有權立即交給 File。
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC,
-                0o666,
-            )
-        };
-        if fd < 0 {
-            return Err(posix_io_error(io::Error::last_os_error()));
-        }
-        // 安全性：fd 是剛取得且尚未交給其他物件的有效描述符。
-        let file = unsafe { File::from_raw_fd(fd) };
-        Ok(Box::new(PosixWalFile::new(file)))
+        Ok(self.open_append_private(path)?.file)
+    }
+
+    /// issue 444（BC-49）：與 log 檔共用 `fs_ops::posix::open_private_file`——新建 `0600`（不受 umask 與目錄預設
+    /// ACL 影響）、不跟隨符號連結、拒絕 FIFO／目錄等非一般檔案、既有檔於同一 fd 上就地收緊（內容與 inode 不變）。
+    /// 收緊失敗不阻擋記錄（`tighten_error` 交呼叫端告警）。收緊只在開檔時做一次，寫入熱路徑不增加系統呼叫。
+    fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
+        path_cstring(path)?;
+        let opened = crate::fs_ops::posix::open_private_file(
+            path,
+            0o600,
+            crate::fs_ops::posix::tighten_private_fd,
+            false,
+            |error, _| posix_io_error(error),
+        )?;
+        Ok(WalOpened {
+            file: Box::new(PosixWalFile::new(opened.file)),
+            tighten_error: opened.tighten_error,
+        })
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {
@@ -202,14 +206,34 @@ impl WalFs for PosixWalFs {
 
     fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
         // 與 `fs::read` 相同的開檔方式（`O_RDONLY|O_CLOEXEC`），錯誤對映也與 `read_all` 一致。
-        let file = match File::open(path) {
+        // 加 `O_NONBLOCK`：路徑若是沒有寫入端的 FIFO，普通 `open(O_RDONLY)` 會永遠阻塞（daemon 啟動掃描會卡死）；
+        // 對一般檔案無影響。
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(posix_io_error(error)),
         };
         // `fs::read` 對目錄在 read 時回 EISDIR；此處在開檔時就回同一個錯誤，避免把目錄長度當成內容。
-        if file.metadata().map_err(posix_io_error)?.is_dir() {
+        let metadata = file.metadata().map_err(posix_io_error)?;
+        if metadata.is_dir() {
             return Err(posix_io_error(io::Error::from_raw_os_error(libc::EISDIR)));
+        }
+        // FIFO、裝置等非一般檔案不是 WAL（寫入側同樣拒絕，issue 444 W4）；明確報錯而非讀出無意義內容。
+        if !metadata.is_file() {
+            use std::os::unix::fs::FileTypeExt;
+            let why = if metadata.file_type().is_fifo() {
+                "FIFO"
+            } else {
+                "裝置、socket 或其他特殊檔案"
+            };
+            return Err(PalError::plain(
+                crate::traits::PalErrorKind::InvalidInput,
+                format!("不是一般檔案（{why}）：{}", path.display()),
+            ));
         }
         Ok(Some(Box::new(PosixWalReadFile { file })))
     }
@@ -546,5 +570,41 @@ mod tests {
                 "rollback-destination"
             ]
         );
+    }
+
+    /// issue 444 W3：收緊失敗時 WAL 路徑（`fail_closed == false`）仍回傳可寫 handle、內容不動、原因經 `tighten_error` 回報；
+    /// 同一個失敗在 log 檔路徑（`fail_closed == true`）則拒絕開檔。
+    #[test]
+    fn w3_tighten_failure_keeps_handle_writable_for_wal() {
+        use crate::fs_ops::posix::open_private_file;
+        use crate::traits::{PalError, PalErrorKind};
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("raw.wal.ndjson");
+        std::fs::write(&path, b"old\n").unwrap();
+        let inject = |_: &std::fs::File, _: u32| -> Result<(), PalError> {
+            Err(PalError::plain(
+                PalErrorKind::PermissionDenied,
+                "injected fchmod failure",
+            ))
+        };
+        let opened = open_private_file(&path, 0o600, inject, false, |e, _| {
+            crate::traits::posix_io_error(e)
+        })
+        .unwrap();
+        let reason = opened.tighten_error.as_ref().expect("應回報收緊失敗");
+        assert_eq!(reason.py_message, "injected fchmod failure");
+        assert_eq!(opened.size, 4);
+        let mut file = opened.file;
+        file.write_all(b"new\n").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old\nnew\n");
+
+        let closed = open_private_file(&path, 0o600, inject, true, |e, _| {
+            crate::traits::posix_io_error(e)
+        });
+        assert!(closed.is_err(), "log 檔路徑收緊失敗必須拒絕");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old\nnew\n");
     }
 }
