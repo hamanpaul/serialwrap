@@ -1025,6 +1025,41 @@ impl ServiceRig {
         )
     }
 
+    /// 計畫 C1（Q7）：同 `with_console_backend("pty")`，但 console 持有者掃描經事件開關（以本 rig 的假時鐘計時）；
+    /// `fake.set_held` 對被監看的 vtty 送開關事件，`fake.set_held_silently` 模擬漏掉的事件。
+    pub fn with_gated_pty_console_backend() -> ServiceRig {
+        let clock = FakeClock::new();
+        let fake = sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::Pty);
+        let gate_clock = clock.clone();
+        fake.enable_scan_gate(Box::new(move || sw_pal::traits::Clock::mono_ns(&*gate_clock)));
+        let factory = Arc::new(RigPtyFactory {
+            fake,
+            created: Mutex::new(Vec::new()),
+            native_tcp: false,
+            native_com0com: false,
+            serial_console: None,
+            opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        Self::build_with_code_identity_and_observers_and_clock(
+            RigSpec {
+                yaml: format!("{TEMPLATES}targets:\n{}", target_line("COM0", BY_ID_A)),
+                devices: vec![(BY_ID_A.into(), REAL_A.into())],
+                explicit_target_count: 1,
+                allowlist: None,
+                wait_ready: vec!["COM0".into()],
+            },
+            Some(factory),
+            None,
+            Some("/fake/bundle".to_string()),
+            None,
+            LoadedState::default(),
+            None,
+            Vec::new(),
+            Some(clock),
+            RigPathStyle::Posix,
+        )
+    }
+
     /// 原生 loopback TCP listener 與 ConsoleMux，UART 仍使用 FakeSerialBackend。
     pub fn with_native_tcp_console() -> ServiceRig {
         Self::with_native_tcp_console_config(None, false)

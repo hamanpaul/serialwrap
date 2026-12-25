@@ -13,6 +13,7 @@ use crate::console_mux::{ConsoleMux, MuxEntry, MuxEvent, MuxHandle, MuxHandleInn
 use crate::console_pty::{
     ConsoleIo, ConsoleListener, ConsoleTransportFactory, ConsoleWriteHalf, KeepAlive, PtyPair, PtySlaveRef, Readiness, TermSpeed,
 };
+use crate::console_pty::scan_gate::{GateStats, HeldEvent, HeldEventSource, ScanGate};
 use crate::traits::{IoWaker, PalError, PalErrorKind, PalResult, ReadOutcome};
 use crate::ConsoleKind;
 
@@ -347,6 +348,51 @@ struct FactoryShared {
     pending: Mutex<VecDeque<FakeIo>>,
 }
 
+/// 計畫 C1：替身事件來源的共用狀態（同一路徑監看期間回同一 wd；自己 `rm_watch` 後仍送 IN_IGNORED，同核心）。
+#[derive(Default)]
+struct FakeGateEvents {
+    next_wd: i32,
+    live: HashMap<String, i32>,
+    queue: Vec<HeldEvent>,
+}
+
+struct FakeGateSource(Arc<Mutex<FakeGateEvents>>);
+
+impl HeldEventSource for FakeGateSource {
+    fn add_watch(&mut self, path: &str) -> Result<i32, String> {
+        let mut ev = lock(&self.0);
+        if let Some(wd) = ev.live.get(path) {
+            return Ok(*wd);
+        }
+        ev.next_wd += 1;
+        let wd = ev.next_wd;
+        ev.live.insert(path.to_string(), wd);
+        Ok(wd)
+    }
+
+    fn rm_watch(&mut self, wd: i32) {
+        let mut ev = lock(&self.0);
+        let before = ev.live.len();
+        ev.live.retain(|_, w| *w != wd);
+        if ev.live.len() != before {
+            ev.queue.push(HeldEvent::Removed(wd));
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<HeldEvent>) -> Result<(), String> {
+        out.append(&mut lock(&self.0).queue);
+        Ok(())
+    }
+}
+
+/// 計畫 C1：替身工廠上啟用的掃描事件開關。
+#[derive(Clone)]
+struct FakeGate {
+    gate: Arc<ScanGate>,
+    events: Arc<Mutex<FakeGateEvents>>,
+    warnings: Arc<Mutex<Vec<String>>>,
+}
+
 /// 記憶體 console 工廠（`ConsoleTransportFactory` 替身）。
 /// `Clone` 共用全部狀態（P6 Task 9：hub harness 與 `Platform.console` 持有同一個替身）。
 #[derive(Clone)]
@@ -360,8 +406,10 @@ pub struct FakeConsoleFactory {
     next_port: Arc<AtomicU64>,
     next_pty: Arc<AtomicU64>,
     held: Arc<Mutex<Option<HashSet<String>>>>,
-    /// 計畫 C1（Q6）：`held_slave_paths` 被呼叫的次數（每次即一次 `/proc` 全機掃描）。
+    /// 計畫 C1（Q6）：實際掃描的次數（每次即原生版的一次 `/proc` 全機掃描；啟用事件開關時只計開關放行的掃描）。
     held_calls: Arc<AtomicU64>,
+    /// 計畫 C1（Q7）：啟用時 `held_slave_paths` 經事件開關，`set_held` 對被監看路徑的變化送事件。
+    gate: Arc<Mutex<Option<FakeGate>>>,
     fail_com0com: Arc<AtomicBool>,
     com0com: Arc<Mutex<Vec<(String, FakeConsoleRef)>>>,
     /// P6 Task 9（#37）：之後幾次 `ConsoleMux::wait` 回錯誤。
@@ -389,6 +437,7 @@ impl FakeConsoleFactory {
             next_pty: Arc::new(AtomicU64::new(0)),
             held: Arc::new(Mutex::new(None)),
             held_calls: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(Mutex::new(None)),
             fail_com0com: Arc::new(AtomicBool::new(false)),
             com0com: Arc::new(Mutex::new(Vec::new())),
             mux_wait_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -435,12 +484,61 @@ impl FakeConsoleFactory {
         let n = self.next_pty.fetch_add(1, Ordering::Relaxed);
         let path = format!("/fake/pts/{n}");
         io.set_pty_path(&path);
+        let mut slave_keepalive = KeepAlive::detached();
+        if let Some(gate) = self.fake_gate() {
+            slave_keepalive._watch = Some(gate.gate.watch(&path));
+        }
         PtyPair {
             master: Box::new(io),
-            slave_keepalive: KeepAlive::detached(),
+            slave_keepalive,
             slave_ref: PtySlaveRef { path: path.clone() },
             slave_path: path,
         }
+    }
+
+    /// 計畫 C1（Q7）：之後 `held_slave_paths` 經掃描事件開關（以 `now` 計時）；之後建立的 PTY 都註冊監看，`set_held`
+    /// 對被監看路徑的持有變化送出開關事件（模擬核心的 IN_OPEN／IN_CLOSE）。須在建立任何 PTY 之前呼叫。
+    pub fn enable_scan_gate(&self, now: Box<dyn Fn() -> u64 + Send + Sync>) {
+        let events = Arc::new(Mutex::new(FakeGateEvents::default()));
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let source_events = Arc::clone(&events);
+        let sink = Arc::clone(&warnings);
+        let gate = ScanGate::new(
+            Some(Box::new(move || {
+                Ok(Box::new(FakeGateSource(Arc::clone(&source_events))) as Box<dyn HeldEventSource>)
+            })),
+            now,
+            Box::new(move |line: &str| lock(&sink).push(line.to_string())),
+        );
+        *lock(&self.gate) = Some(FakeGate {
+            gate,
+            events,
+            warnings,
+        });
+    }
+
+    fn fake_gate(&self) -> Option<FakeGate> {
+        lock(&self.gate).clone()
+    }
+
+    /// 計畫 C1：事件開關的累計數字（未啟用為 `None`）。
+    pub fn scan_gate_stats(&self) -> Option<GateStats> {
+        self.fake_gate().map(|g| g.gate.stats())
+    }
+
+    /// 計畫 C1：事件開關記下的 WARNING 行。
+    pub fn scan_gate_warnings(&self) -> Vec<String> {
+        self.fake_gate().map(|g| lock(&g.warnings).clone()).unwrap_or_default()
+    }
+
+    /// 計畫 C1（Q5）：只改變掃描結果、不送任何事件（漏掉的事件）。
+    pub fn set_held_silently(&self, held: Option<HashSet<String>>) {
+        *lock(&self.held) = held;
+    }
+
+    fn scan_held(&self) -> Option<HashSet<String>> {
+        self.held_calls.fetch_add(1, Ordering::SeqCst);
+        lock(&self.held).clone()
     }
 
     /// 下一次 `open_com0com_console` 失敗。
@@ -460,8 +558,22 @@ impl FakeConsoleFactory {
     }
 
     /// `held_slave_paths` 的回傳值。
+    ///
+    /// 啟用事件開關時，被監看路徑的持有狀態有變化者各送一筆開關事件（`None`＝掃描失敗，與任何集合互換時全部送）。
     pub fn set_held(&self, held: Option<HashSet<String>>) {
-        *lock(&self.held) = held;
+        let old = std::mem::replace(&mut *lock(&self.held), held.clone());
+        let Some(gate) = self.fake_gate() else {
+            return;
+        };
+        let member = |set: &Option<HashSet<String>>, path: &str| set.as_ref().map(|s| s.contains(path));
+        let mut ev = lock(&gate.events);
+        let changed: Vec<i32> = ev
+            .live
+            .iter()
+            .filter(|(path, _)| member(&old, path) != member(&held, path))
+            .map(|(_, wd)| *wd)
+            .collect();
+        ev.queue.extend(changed.into_iter().map(HeldEvent::Activity));
     }
 
     /// 計畫 C1（Q6）：`held_slave_paths` 累計被呼叫的次數（替身上每次呼叫對應原生版的一次 `/proc` 掃描）。
@@ -509,8 +621,10 @@ impl ConsoleTransportFactory for FakeConsoleFactory {
     }
 
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
-        self.held_calls.fetch_add(1, Ordering::SeqCst);
-        lock(&self.held).clone()
+        match self.fake_gate() {
+            Some(gate) => gate.gate.held_with(&|| self.scan_held()),
+            None => self.scan_held(),
+        }
     }
 
     fn new_mux(&self) -> PalResult<Box<dyn ConsoleMux>> {
