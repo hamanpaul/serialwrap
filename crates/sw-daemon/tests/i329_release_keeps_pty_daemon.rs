@@ -316,10 +316,10 @@ fn console_list_rows(env: &IsolatedEnv) -> Vec<(String, String)> {
 }
 
 /// 審查 V053-fbf0baa-1（真 daemon、真 `/proc` 掃描）：`serialwrap-minicom` 的預設流程——只有 console_attach 開的 B 有人開著，
-/// `session list` 的哨兵沒人開。release 依 L1 關閉哨兵、保留 B；收回時登記新的 internal 哨兵並由它當 primary。過了 2 秒
-/// grace 的 `console_list` 不得清掉沒人開的新哨兵；B 正常離開（console-detach）後 session 仍 READY、vtty 有效。
+/// `session list` 的哨兵沒人開。哨兵跟著 B 一起保留：release、RELEASED 期間與收回後 vtty 都不變。過了 2 秒 grace 的
+/// `console_list` 不得清掉它；B 正常離開（console-detach）後 session 仍 READY、vtty 有效。
 #[test]
-fn i329_daemon_unheld_sentinel_with_router_console_registers_new_sentinel() {
+fn i329_daemon_unheld_sentinel_kept_with_router_console_vtty_unchanged() {
     unheld_sentinel_flow(true);
 }
 
@@ -349,10 +349,10 @@ fn unheld_sentinel_flow(detach: bool) {
         r#"{"selector":"COM0","source":"agent:i329","reason":"router"}"#,
     );
     assert_eq!(released["ok"], true, "{released:?}；stderr={}", daemon.stderr());
-    assert_eq!(released["closed_consoles"], 1, "沒人開著的哨兵照舊關閉：{released:?}");
-    assert_eq!(released["retained_consoles"], 1, "{released:?}");
-    wait_until("沒人開著的哨兵在 release 後關閉", || !Path::new(&sentinel_path).exists());
-    assert_eq!(session_vtty(&env), PyValue::from(b_path.as_str()), "RELEASED 期間 vtty 跟著保留者");
+    assert_eq!(released["closed_consoles"], 0, "{released:?}");
+    assert_eq!(released["retained_consoles"], 2, "哨兵一起保留：{released:?}");
+    assert_eq!(session_vtty(&env), PyValue::from(sentinel_path.as_str()), "RELEASED 期間 vtty 不變");
+    assert!(Path::new(&sentinel_path).exists());
 
     let attached = rpc_value(&env.socket, "device.attach", r#"{"selector":"COM0"}"#);
     assert_eq!(attached["ok"], true, "{attached:?}；stderr={}", daemon.stderr());
@@ -360,14 +360,10 @@ fn unheld_sentinel_flow(detach: bool) {
     // 等過 STALE_CONSOLE_GRACE_S（2 秒）：`console_list` 會清掉過期且沒人開的非 primary console。
     std::thread::sleep(Duration::from_millis(2_500));
     let rows = console_list_rows(&env);
-    let new_sentinel = rows
-        .iter()
-        .find(|(label, _)| label == "primary")
-        .map(|(_, vtty)| vtty.clone())
-        .unwrap_or_else(|| panic!("收回後應登記新的哨兵：{rows:?}"));
-    assert!(Path::new(&new_sentinel).exists(), "新哨兵的 PTY 節點應存在：{new_sentinel}");
     assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(session_vtty(&env), PyValue::from(new_sentinel.as_str()), "新哨兵是 primary");
+    assert!(rows.contains(&("primary".to_string(), sentinel_path.clone())), "哨兵不得被清掉：{rows:?}");
+    assert!(Path::new(&sentinel_path).exists());
+    assert_eq!(session_vtty(&env), PyValue::from(sentinel_path.as_str()), "收回後 vtty 與 release 前相同");
     assert!(Path::new(&b_path).exists(), "保留的 console 路徑不變");
     wait_until("B 顯示已收回", || b.rx_text().contains("已收回"));
 
@@ -386,8 +382,8 @@ fn unheld_sentinel_flow(detach: bool) {
     }
     let state = get_state(&env.socket, "COM0");
     assert_eq!(state["state"], "READY", "{state:?}");
-    assert_eq!(state["vtty"], PyValue::from(new_sentinel.as_str()), "{state:?}");
-    assert_eq!(console_list_rows(&env), vec![("primary".to_string(), new_sentinel.clone())]);
+    assert_eq!(state["vtty"], PyValue::from(sentinel_path.as_str()), "{state:?}");
+    assert_eq!(console_list_rows(&env), vec![("primary".to_string(), sentinel_path.clone())]);
 
     rpc_once(&env.socket, STOP);
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());

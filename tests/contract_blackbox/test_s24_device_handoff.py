@@ -342,9 +342,9 @@ def test_release_closes_consoles_count(sw_env, shell_target):
         labels = sorted(c["label"] for c in listing["consoles"])
         assert labels == ["c1", "c2", "primary"], listing
         rel = _release(sw_env)
-        # 沒人開著的 primary 關閉；測試開著的 c1、c2 保留。
-        assert rel["closed_consoles"] == 1, rel
-        assert rel["retained_consoles"] == 2, rel
+        # 測試開著的 c1、c2 保留；有人開著任一個 console 時，沒人開著的 primary（`session list` 的 vtty）一起保留。
+        assert rel["closed_consoles"] == 0, rel
+        assert rel["retained_consoles"] == 3, rel
         assert rel["aborted_cmd"] is False, rel
         notice = "釋出".encode()
         for fd in fds:
