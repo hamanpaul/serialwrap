@@ -47,6 +47,21 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 3. 解碼並寫入本地
 4. 校驗 checksum
 
+### Pull 的時限（Rust 0.5.3 起，BC-46，issue 441）
+
+- **接收階段（送出 pull 命令之後、等到 prompt 之前）的時限是「距上次有效進展多久」**，不是總時間。秒數來源不變：`chunk_timeout_s`（CLI `--chunk-timeout`），未給時 `max(profile timeout_s, 30)`。原本以總時間計，115200 鮑率拉 256 KiB 純傳輸約需 31 秒，必定 `TRANSFER_TIMEOUT`。
+- **有效進展**：含開始標記 `===SW_XFER_BEGIN===` 或結束標記 `===SW_XFER_END===` 的行；或位於兩標記之間、去掉前後空白後非空、只含 base64 字母表、`=` 只在結尾且至多 2 個、長度為 4 的倍數的行（強制搬走的無換行超長片段不檢查長度）。開始標記之前、結束標記之後的任何輸出，以及本體中含其他字元的行（kernel log、prompt 重畫、別的程式輸出）不重設計時；命令回顯以引號拆開標記，不算開始。判定只掃每輪新搬進本地緩衝的文字，不另外配置記憶體。
+- **逾時**：完全沒有輸出、只有 log、傳到一半停住之後只有 log，都在最後一次進展後 N 秒回 `TRANSFER_TIMEOUT`（誤差至多一個 250 ms 輪詢片段）。計時以輪詢片段累計：沒命中 prompt 的等待一律等滿片段才返回，所以累計值不會比實際經過的時間長。`timeout` 為 0 時照舊只檢查一次。
+- **總上限**：接收階段另以同一套片段自送出 pull 命令起累計，滿 `max(N, 600 秒)`（600 秒＝daemon 端 file.* 回覆上限 `sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S`）即回 `TRANSFER_TIMEOUT`、不寫本地檔，即使一直有進展。來源不會結束（例如 `/dev/zero`）、停住後週期性出現形如 base64 的行、內容極慢地滴入，都一定在總上限結束；本地緩衝至多是總上限內收到的內容（固定秒數 × 鮑率），不隨來源持續的時間成長。取 max 使任何設定下都不比修正前的總時限 N 早結束。
+- **判定不變**：本判定只決定何時放棄等待；成功與否仍由兩標記之間的完整內容解碼與 md5 比對決定，內容夾雜 log 時的結果與修正前相同。encoder 探測、md5 與清理等前後步驟仍是一次 N 秒的總時限。
+- **中止不變**：release 與 shutdown 的 drain 取消傳輸等待，引擎在被取消的那次等待立即返回（`COMMAND_ABORTED_IN_FLIGHT`，不送 md5、不寫本地檔）；READY 的 `session recover` 照舊與傳輸並行送救援鍵，shell 回到 prompt 時 pull 以命中 prompt 結束（缺結束標記回 `PULL_PARSE_FAILED`）。
+- **CLI 等待**：`file pull` 沒有指定 `--timeout` 時等 630 秒（daemon 端 file.* 回覆上限 600 秒加 30 秒餘裕，`sw_proto::constants::FILE_PULL_CLI_TIMEOUT_S`），daemon 的回覆一定先到；有指定時照使用者的值。daemon 停止或連線中斷時連線關閉或出錯，CLI 立即返回；daemon 卡住而連線不斷時至多等 630 秒。`file push` 不變（5 秒）。
+- **已知限制**：
+  - 本體中剛好形如 base64 的 log 行（例如全英數且長度為 4 的倍數）會被當成進展而延長等待，至多到總上限；這種行同時混進內容，解碼或 md5 比對失敗，不會靜默成功。
+  - 接收階段需要超過 600 秒的 pull（預設 N 下 115200 鮑率約 5 MiB 以上）：呼叫端在 600 秒收到 daemon 的 internal timeout 錯誤；N ≤ 600 秒時傳輸隨後在總上限回 `TRANSFER_TIMEOUT`、不寫本地檔，N 大於 600 秒時在 N 秒內收完者仍在背景完成並寫檔。總上限之前要停止可用 `device release` 中止。
+  - `--chunk-timeout` 的 help 文字（「整段 base64 讀取的逾時秒數」）受 Python CLI help golden（`contracts/cli_help/`）約束，未改字；語意以本節與 README 為準。
+- Python 0.4.x 不變（仍是總時間，CLI 預設等 5 秒）。
+
 ### 設計要點
 
 - **Chunk size**：須控制在 UART buffer 上限內（每行 ~2KB 安全）

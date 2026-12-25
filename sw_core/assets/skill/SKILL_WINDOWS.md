@@ -124,6 +124,8 @@ Rust daemon 中，profile 設了 `max_console_line_chars` 的 session，`cmd sub
 
 human 行在途時（Rust 0.5.2 起，BC-27，issue 364；Python 0.4.x 沒有）：命令以 `error`／`SESSION_BUSY` 結束且 `detail.reason=human_line_in_flight`，表示 human 在 console 上的命令還沒回到 prompt，稍後重試。`cmd submit` 回 `ok:true`、`status:"pending_human"`（`detail.reason=human_line_stuck`，附 `idle_s` 與 `recommended_action:"resolve_human_line"`；CLI 結束碼 2）表示 human 已有 10 秒以上沒有輸入、板子沒有回到 prompt（例如停在 `vi`、`top`）：命令沒有執行也不在佇列，不必 cancel；先用 `serialwrap session interactive-open --selector COM0` 開 lease，以 `interactive-send` 送 Ctrl-Z、`:q` 加 Enter 等按鍵讓板子回到 prompt 再 `interactive-close`，或執行 `serialwrap session recover --selector COM0` 清除在途行，再重送原命令。human 只留下半行（已打、尚未按 Enter 的字；issue 264）時，用 `interactive-send` 送 Ctrl-U 清行即可。卡住時（human 最後一次輸入已達 10 秒）`interactive-open` 即以 soft preempt 取得 lease（`soft_preempted:true`），不必等 human 的 60 秒活躍視窗；沒有 human 行在途時，60 秒的 human 活躍保護照舊（human 60 秒內有鍵入時 `interactive-open` 回 `SESSION_INTERACTIVE_BUSY`）。輪詢命令終態時把 `pending_human` 當成已結束。
 
+`file pull` 的時限是「多久沒有進展」（Rust 0.5.3 起，BC-46）：`--chunk-timeout`（預設 `max(profile timeout_s, 30)` 秒）內只要持續收到這次 pull 的 base64 內容行或開始、結束標記就繼續等；kernel log、prompt 重畫等其他輸出不算進展，停住後 N 秒回 `TRANSFER_TIMEOUT`。沒有指定 `--timeout` 時 CLI 等到 daemon 回覆（最多 630 秒），有指定時照該值；接收階段另有總上限（自送出起 `max(N, 600)` 秒），來源不會結束時也一定結束；預設 N 下 115200 鮑率約 5 MiB 以上會先在 600 秒收到 daemon 的 internal timeout，傳輸隨後以 `TRANSFER_TIMEOUT` 結束、不寫本地檔。
+
 ### Dynamic session alias
 
 - `serialwrap alias set --session-id <session_id> --alias <name>` 設定 session 自訂名稱；`serialwrap alias assign --by-id <COM 名稱> --alias <name>` 將名稱綁到實體 COM 對應的 by-id。
