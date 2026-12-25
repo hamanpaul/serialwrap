@@ -1688,3 +1688,65 @@ fn i415_gate_starvation_cap_c() {
     let record = h.command_get(&id);
     assert_ne!(record.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{record:?}");
 }
+
+/// Q4（G3：貼上兩行）：human 一次送 `echo A\recho B\r`。第一個 prompt 當下關閉第一條（不等 Q），第二個 prompt 在
+/// 10 ms 後（短於 Q）發布，只有最後一條要觀察：開閘恰在第二個 prompt＋Q，不是各等一次。
+#[test]
+fn i415_pasted_two_lines_observe_only_last() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo A\recho B\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"echo A\r\nA\r\nroot@t:/# ");
+    assert_eq!(h.rx.human_lines_open_for_test(), 1, "第一個 prompt 當下關閉第一條");
+    let t2 = th + 11 * MS;
+    advance_to(h, t2);
+    h.inject_rx_reader_processed(b"echo B\r\nB\r\nroot@t:/# ");
+    advance_to(h, t2 + q_ns() - 1);
+    assert_waiting(h, &id, "第二個 prompt＋Q−1 ns");
+    assert_eq!(human_gate_timer_at(h), Some(t2 + q_ns()), "計時器排在第二個 prompt＋Q");
+    advance_without_tick(h, Duration::from_nanos(1));
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), t2 + q_ns(), "只有最後一條等 Q");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q5（G3：三行中第二行輸出含樣式行）：human 一次送 `echo 1\rcat log\recho 3\r`。第一個 prompt 關閉第一條；`cat`
+/// 輸出中的 `root@t:/# ls` 照現行分類器關閉第二條（不是最後一條，不觀察）；第三條仍在途，`cat` 持續輸出期間閘門
+/// 關閉。最後的 prompt 發布後靜置滿 Q 才開閘。
+#[test]
+fn i415_three_lines_style_line_in_second_output() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo 1\rcat log\recho 3\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"echo 1\r\n1\r\nroot@t:/# ");
+    assert_eq!(h.rx.human_lines_open_for_test(), 2, "第一個 prompt 當下關閉第一條");
+    advance_to(h, th + 11 * MS);
+    h.inject_rx_reader_processed(b"cat log\r\nline1\r\nroot@t:/# ls\r\nline2\r\n");
+    assert_eq!(h.rx.human_lines_open_for_test(), 1, "樣式行關閉第二條");
+    let mut at = th + 11 * MS;
+    for index in 0..6 {
+        at += 45 * MS;
+        advance_to(h, at);
+        h.inject_rx_reader_processed(format!("line{}\r\n", index + 3).as_bytes());
+        assert_waiting(h, &id, &format!("cat 輸出第 {index} 批"));
+    }
+    let tp = at + 45 * MS;
+    advance_to(h, tp);
+    h.inject_rx_reader_processed(b"root@t:/# echo 3\r\n3\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "最後的 prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    wait_agent_tx(h, &id);
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
