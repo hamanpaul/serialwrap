@@ -1161,3 +1161,58 @@ fn update_snapshot_fails_when_the_registered_task_cannot_be_exported_or_is_malfo
         assert_eq!(current_version(&t), "0.4.0");
     }
 }
+
+// ---- 首次安裝換埠後的狀態相容驗證：停止前沒有 daemon，改依 state.json 的 RELEASED 紀錄 -----------------
+
+fn fresh_install_on_selected_port(sessions_after_start: &str) -> TestEnv {
+    let endpoint = "tcp://127.0.0.1:48716";
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port >= 48716));
+    let t = TestEnv::windows()
+        .with_config("supervision_mode: on-demand\n")
+        .with_bundle(CURRENT_VERSION)
+        .with_process()
+        .with_rpc_listen(mock_listen);
+    t.write_file(
+        &t.state_dir().join("state.json"),
+        br#"{"released":{"COM3":{"reason":"flash"}}}"#,
+    );
+    let counter = t.process().spawn_counter();
+    t.service().set_start_spawn_counter(std::sync::Arc::clone(&counter));
+    t.rpc().gate_on_spawn(endpoint, std::sync::Arc::clone(&counter));
+    t.rpc().respond(endpoint, "health.ping", &format!(r#"{{"ok":true,"pid":1234,"version":"{CURRENT_VERSION}"}}"#));
+    t.rpc().respond(endpoint, "health.status", &format!(r#"{{"ok":true,"pid":1234,"version":"{CURRENT_VERSION}","wal":{{"healthy":true}}}}"#));
+    t.rpc().respond(endpoint, "session.list", sessions_after_start);
+    t.rpc().respond(endpoint, "alias.list", r#"{"ok":true,"aliases":[]}"#);
+    t.rpc().respond(endpoint, "device.list", r#"{"ok":true,"devices":[]}"#);
+    t.rpc().revive_after_spawn(endpoint, counter, 1234);
+    // 回退時新啟動的 daemon 接受交接並結束。
+    t.rpc().respond(endpoint, "daemon.handoff_stop", r#"{"ok":true,"stopping":true,"handoff_token":"0123456789abcdef0123456789abcdef"}"#);
+    t.rpc().stop_after_send(endpoint, "daemon.handoff_stop");
+    t
+}
+
+#[test]
+fn first_install_on_a_selected_port_accepts_released_sessions_recorded_in_state_json() {
+    let t = fresh_install_on_selected_port(r#"{"ok":true,"sessions":[{"com":"COM3","state":"RELEASED"}]}"#);
+    let (rc, out, err) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(rc, 0, "stdout={out} stderr={err}");
+    assert!(err.contains("selected port 48716"), "必須告知改用的埠：{err}");
+    let config = String::from_utf8(t.config_bytes()).unwrap();
+    assert!(config.contains("48716"), "自動選用的埠必須寫入 socket_path：{config}");
+}
+
+#[test]
+fn first_install_on_a_selected_port_reverts_when_a_released_session_is_not_listed_by_the_new_daemon() {
+    let t = fresh_install_on_selected_port(r#"{"ok":true,"sessions":[]}"#);
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INVALID_RESPONSE", "update_start_and_verify", "state_incompatible")
+    );
+    assert!(s(&j, "message").contains("COM3"), "訊息必須點名遺失的 session：{j:?}");
+    assert_eq!(j["install"]["reverted"], true, "{j:?}");
+    assert_eq!(j["install"]["revert_pending"], false, "{j:?}");
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "首次安裝驗證失敗必須回退");
+}
