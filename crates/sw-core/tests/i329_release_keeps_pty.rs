@@ -414,6 +414,20 @@ fn l4_unheld_sentinel_with_held_console_registers_new_sentinel_on_reclaim() {
     assert_eq!(primary.as_deref(), Some("c1"), "保留者維持 primary");
     assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"), "vtty 與 RELEASED 期間相同");
     assert_eq!(console_list_labels(&mut h), vec!["c1".to_string(), "primary".to_string()]);
+    // L5：raw 操作權以新 lease 交還原本的 console，不落到新登記的哨兵。
+    let lease = h.core.active_lease().expect("收回後重建 human lease");
+    assert_eq!(lease.owner, "human:c1");
+    let fx = h.input("c1", b"\x1b[A");
+    let raw: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::HumanTx { permit, payload, .. } => Some((permit.class, payload.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(raw, vec![(sw_core::tx_writer::TxClass::HumanRaw, b"\x1b[A".to_vec())], "方向鍵即時送出");
+    let fx = h.input("sentinel0002", b"\x1b[A");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::HumanTx { .. })), 0, "操作權不落到新哨兵");
 
     // 保留者正常離開（router 退出時的 console-detach）：primary 轉給新哨兵，READY 的 session 不會沒有 vtty。
     let resp = h.rpc(SessionRequest::ConsoleDetach { client_id: "c1".into() }).unwrap();
