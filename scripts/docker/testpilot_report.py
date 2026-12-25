@@ -286,17 +286,38 @@ def check_path_only_bundle_binaries(bundle_dir: Path, *, env_path: str | None = 
     return list(dict.fromkeys(errors))
 
 
-def verify_live_subject(subject: Mapping[str, Any] | None, bundle_dir: Path) -> list[str]:
-    """C8 live 核對：執行中 daemon 的實作、版本、程式碼指紋、執行檔雜湊必須與候選 manifest 逐項相等。"""
+def verify_live_subject(
+    subject: Mapping[str, Any] | None,
+    bundle_dir: Path,
+    *,
+    require_cli_sha: bool = False,
+) -> list[str]:
+    """C8／T2 live 核對：執行中 daemon（與 CLI）的實作、版本、程式碼指紋、執行檔雜湊必須與候選 manifest 逐項相等。"""
     from realhw import subject as rhw_subject
 
-    if not isinstance(subject, Mapping):
-        return ["缺少受測 daemon 身分量測（subject 為空）"]
+    if not isinstance(subject, Mapping) or not subject.get("implementation") or subject.get("implementation") == "unknown":
+        return ["缺少受測 daemon 身分量測（subject 為空或 unknown）"]
     try:
         candidate = rhw_subject.load_candidate(Path(bundle_dir))
     except rhw_subject.CandidateError as exc:
         return [str(exc.args[0])]
-    return rhw_subject.mismatches(subject, candidate)
+    errors: list[str] = []
+    if "runtime_sha256" in subject and candidate.implementation != "python":
+        errors.append("非 Python 候選包的受測身分不得夾帶 runtime_sha256")
+    errors.extend(rhw_subject.mismatches(subject, candidate))
+    if require_cli_sha or "cli_sha256" in subject:
+        try:
+            bundle_info = verify_bundle_dir(Path(bundle_dir))
+        except ValueError as exc:
+            errors.append(str(exc))
+        else:
+            expected_cli = bundle_info.get("cli_sha256") or ""
+            actual_cli = subject.get("cli_sha256")
+            if not isinstance(actual_cli, str) or not actual_cli:
+                errors.append("缺少受測 CLI 雜湊量測（cli_sha256）")
+            elif expected_cli and actual_cli != expected_cli:
+                errors.append(f"CLI 雜湊候選為 {expected_cli}、受測為 {actual_cli}")
+    return errors
 
 
 def discover_case_catalog() -> list[dict[str, Any]]:
@@ -688,14 +709,59 @@ def parse_step_args(raw_steps: Sequence[str]) -> tuple[list[dict[str, Any]], lis
     return steps, errors
 
 
+def _subject_has_identity(sub_subject: Any) -> bool:
+    return (
+        isinstance(sub_subject, Mapping)
+        and bool(sub_subject.get("implementation"))
+        and sub_subject.get("implementation") != "unknown"
+    )
+
+
+def _compare_shard_subjects(label: str, ref: Mapping[str, Any], other: Mapping[str, Any]) -> list[str]:
+    errors: list[str] = []
+    for key in ("implementation", "version", "code_fingerprint"):
+        if other.get(key) != ref.get(key):
+            errors.append(f"{label} 受測物 {key} 不一致：{ref.get(key)!r} vs {other.get(key)!r}")
+    ref_launcher = "runtime_sha256" in ref
+    other_launcher = "runtime_sha256" in other
+    if ref_launcher != other_launcher:
+        errors.append(f"{label} 受測物啟動檔模式不一致（runtime_sha256 存在與否不同）")
+    elif ref_launcher:
+        if other.get("runtime_sha256") != ref.get("runtime_sha256"):
+            errors.append(
+                f"{label} 受測物 runtime_sha256 不一致：{ref.get('runtime_sha256')!r} vs {other.get('runtime_sha256')!r}"
+            )
+    else:
+        if other.get("image_sha256") != ref.get("image_sha256"):
+            errors.append(
+                f"{label} 受測物 image_sha256 不一致：{ref.get('image_sha256')!r} vs {other.get('image_sha256')!r}"
+            )
+    if "cli_sha256" in ref or "cli_sha256" in other:
+        if other.get("cli_sha256") != ref.get("cli_sha256"):
+            errors.append(
+                f"{label} 受測物 cli_sha256 不一致：{ref.get('cli_sha256')!r} vs {other.get('cli_sha256')!r}"
+            )
+    return errors
+
+
 def load_sub_reports(
-    inputs: Sequence[str], *, run_id: str
+    inputs: Sequence[str],
+    *,
+    run_id: str,
+    bundle_dir: Path | None = None,
+    candidate: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], list[str]]:
-    """讀取子報告；缺檔、無法解析、或不屬於本次執行（run_id 不符）者一律列錯誤且不採用其結果。"""
+    """讀取子報告並逐分片、逐拓樸核對身分與資產（T1／T2／V053-dab4b0c-2）。
+
+    缺檔、無法解析、或不屬於本次執行（run_id 不符）者一律列錯誤且不採用其結果；
+    任何有 PASS／非 FAIL 結果的分片或 rm-topo 拓樸缺少獨立量測或與候選不符時一律 FAIL，絕不借用旁片身分。
+    """
     observations: list[dict[str, Any]] = []
     subject: dict[str, Any] = {}
     assets: dict[str, Any] = {}
     errors: list[str] = []
+    expected_profiles_sha = str((candidate or {}).get("profiles_sha256") or "")
+
     for src in inputs:
         path = Path(src)
         if not path.is_file():
@@ -713,36 +779,96 @@ def load_sub_reports(
         if not run_id or got != run_id:
             errors.append(f"子報告 {path.name} 不屬於本次執行（run_id={got!r}，預期 {run_id!r}），其結果不採用")
             continue
-        observations.extend(doc.get("observations") or [])
+
+        shard_name = str(doc.get("shard") or path.stem)
+        doc_obs = [o for o in (doc.get("observations") or []) if isinstance(o, Mapping)]
+        observations.extend(doc_obs)
         for err in doc.get("runner_errors") or []:
-            errors.append(f"子報告 {path.name} 執行器錯誤：{err}")
-        errors.extend(doc.get("candidate_errors") or [])
-        sub_assets = doc.get("assets")
-        if isinstance(sub_assets, dict) and sub_assets and not assets:
-            assets = dict(sub_assets)
+            errors.append(f"子報告 {path.name}（分片 {shard_name}）執行器錯誤：{err}")
+        for err in doc.get("candidate_errors") or []:
+            errors.append(str(err))
+
+        has_pass = any(str(o.get("status") or "").strip().upper() == "PASS" for o in doc_obs)
+        has_fail = any(str(o.get("status") or "").strip().upper() == "FAIL" for o in doc_obs)
+        needs_identity = has_pass or (bool(doc_obs) and not has_fail)
+
         sub_subject = doc.get("subject")
-        if sub_subject and not subject:
-            subject = dict(sub_subject)
-        elif sub_subject and subject:
-            for key in ("implementation", "version", "code_fingerprint", "image_sha256"):
-                if sub_subject.get(key) != subject.get(key):
+        if not _subject_has_identity(sub_subject):
+            if needs_identity:
+                errors.append(f"子報告 {path.name}（分片 {shard_name}）缺少有效的受測 daemon 身分量測（C8）")
+        else:
+            sub_subject_dict = dict(sub_subject)
+            if bundle_dir is not None:
+                for err in verify_live_subject(sub_subject_dict, bundle_dir, require_cli_sha=True):
+                    errors.append(f"子報告 {path.name}（分片 {shard_name}）C8 核對失敗：{err}")
+            if not subject:
+                subject = sub_subject_dict
+            else:
+                errors.extend(_compare_shard_subjects(f"子報告 {path.name}（分片 {shard_name}）", subject, sub_subject_dict))
+
+        # rm-topo 分片：每個 PASS 拓樸皆須在 topology_subjects 有獨立量測並逐一核對候選（V053-dab4b0c-2／T2）。
+        rm_topo_obs = [o for o in doc_obs if str(o.get("id") or "").startswith("rm-topo-")]
+        if shard_name == "rm-topo" or rm_topo_obs:
+            topo_subjects = doc.get("topology_subjects")
+            for obs in rm_topo_obs:
+                cid = str(obs.get("id") or "")
+                st = str(obs.get("status") or "").strip().upper()
+                t_subj = topo_subjects.get(cid) if isinstance(topo_subjects, Mapping) else None
+                if _subject_has_identity(t_subj):
+                    t_subj_dict = dict(t_subj)
+                    if bundle_dir is not None:
+                        for err in verify_live_subject(t_subj_dict, bundle_dir, require_cli_sha=True):
+                            errors.append(f"子報告 {path.name} 拓樸 {cid} C8 核對失敗：{err}")
+                    if subject:
+                        errors.extend(_compare_shard_subjects(f"子報告 {path.name} 拓樸 {cid}", subject, t_subj_dict))
+                elif st == "PASS":
+                    errors.append(f"子報告 {path.name} 拓樸 {cid} 通過但缺少獨立受測身分量測（C8）")
+
+        # 容器分片：每個分片各自核對 profiles 資產量測與跨分片一致性（T2）。
+        is_container_shard = shard_name in SHARD_ORDER
+        sub_assets = doc.get("assets")
+        if is_container_shard and needs_identity:
+            if not isinstance(sub_assets, Mapping) or not sub_assets.get("profiles_tree_sha256") or sub_assets.get("profiles_source") in (None, "", "missing"):
+                errors.append(f"子報告 {path.name}（分片 {shard_name}）缺少 profiles 資產量測（T2）")
+            else:
+                sub_assets_dict = dict(sub_assets)
+                if expected_profiles_sha and str(sub_assets_dict.get("profiles_tree_sha256") or "") != expected_profiles_sha:
                     errors.append(
-                        f"子報告受測物 {key} 不一致：{subject.get(key)!r} vs {sub_subject.get(key)!r}"
+                        f"子報告 {path.name}（分片 {shard_name}）profiles 樹摘要不符候選 manifest："
+                        f"預期 {expected_profiles_sha[:16]}，實得 {str(sub_assets_dict.get('profiles_tree_sha256') or '')[:16]}"
                     )
+                if not assets:
+                    assets = sub_assets_dict
+                else:
+                    for akey in ("profiles_tree_sha256", "default_yaml_sha256"):
+                        if sub_assets_dict.get(akey) != assets.get(akey):
+                            errors.append(
+                                f"子報告 {path.name}（分片 {shard_name}）資產 {akey} 與其他分片不一致："
+                                f"{assets.get(akey)!r} vs {sub_assets_dict.get(akey)!r}"
+                            )
+        elif isinstance(sub_assets, Mapping) and sub_assets and not assets:
+            assets = dict(sub_assets)
+
     return observations, subject, assets, errors
 
 
 def _cli_aggregate(args: argparse.Namespace) -> int:
     catalog = discover_case_catalog()
     scope = select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
-    candidate = verify_bundle_dir(Path(args.bundle))
+    bundle_path = Path(args.bundle)
+    candidate = verify_bundle_dir(bundle_path)
     steps, candidate_errors = parse_step_args(args.step or [])
     candidate_errors.extend(check_required_steps(scope, steps))
-    observations, subject, assets, sub_errors = load_sub_reports(args.input or [], run_id=args.run_id)
+    observations, subject, assets, sub_errors = load_sub_reports(
+        args.input or [],
+        run_id=args.run_id,
+        bundle_dir=bundle_path,
+        candidate=candidate,
+    )
     candidate_errors.extend(sub_errors)
 
     if subject:
-        candidate_errors.extend(verify_live_subject(subject, Path(args.bundle)))
+        candidate_errors.extend(verify_live_subject(subject, bundle_path, require_cli_sha=True))
 
     report = aggregate_results(
         catalog=catalog,

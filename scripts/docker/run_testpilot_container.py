@@ -671,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
         board_procs, secret_files = _start_fake_boards(work, brcm_pass, cpr_query=args.cpr_query)
         daemon_proc = _start_daemon_and_wait(env, sock_path, work)
 
-        # 2. C8 live daemon 身分核對
+        # 2. C8 live daemon 與 CLI 身分核對（T2：每個分片各自實測 CLI 與 daemon 雜湊）
         from realhw import subject as rhw_subject  # noqa: PLC0415
 
         daemon_status = _cli_json(env, sock_path, "daemon", "status")
@@ -680,8 +680,13 @@ def main(argv: list[str] | None = None) -> int:
             str(CLI_BIN),
             daemon_status,
         )
+        try:
+            subject_doc["cli_sha256"] = _sha256_file(CLI_BIN)
+        except OSError as exc:
+            subject_doc["cli_sha256"] = None
+            candidate_errors.append(f"容器內 CLI 無法量測雜湊：{type(exc).__name__}: {exc}")
         candidate_errors.extend(refusals)
-        candidate_errors.extend(tp_rep.verify_live_subject(subject_doc, BUNDLE_DIR))
+        candidate_errors.extend(tp_rep.verify_live_subject(subject_doc, BUNDLE_DIR, require_cli_sha=True))
         candidate_errors[:] = list(dict.fromkeys(candidate_errors))
 
         doctor_doc = _cli_json(env, sock_path, "doctor")

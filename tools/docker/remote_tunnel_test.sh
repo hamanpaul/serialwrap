@@ -257,8 +257,8 @@ assert_bundle_daemon() {  # assert_bundle_daemon <container> — 沒設 SERIALWR
     cmdline_b64=$(docker exec -u tester "$c" base64 -w0 "/proc/$pid/cmdline" 2>/dev/null) || cmdline_b64=""
   fi
   verdict_out=$(python3 -c '
-import base64, json, os, sys
-repo_root, bundle_root, expected, image, sha, cmdline_b64, pid_str = sys.argv[1:8]
+import base64, hashlib, json, os, sys
+repo_root, bundle_root, expected, image, sha, cmdline_b64, pid_str, cli_path, ver, fp = sys.argv[1:11]
 sys.path.insert(0, repo_root)
 from tools.stage3.daemon_identity import classify
 
@@ -268,6 +268,16 @@ def map_path(p: str) -> str:
     if p.startswith("/opt/sw-bundle/"):
         return bundle_root + p[len("/opt/sw-bundle"):]
     return p
+
+def file_sha256(p: str) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 manifest = json.load(open(os.path.join(bundle_root, "release-manifest.json"), encoding="utf-8"))
 mapped_image = os.path.realpath(map_path(image)) if image else None
@@ -300,22 +310,26 @@ if impl != expected:
     why = reason or "mismatch"
     sys.stderr.write(f"expected={expected} got={got} reason={why}\n")
     sys.exit(1)
-print(impl)
-' "$ROOT_DIR" "$CLI_BUNDLE_SOURCE" "$BUNDLE_EXPECTED_IMPL" "$image" "$sha" "$cmdline_b64" "$pid" 2>&1) \
-    || fail "候選核對：$c 容器內執行中的 daemon 與宣告實作（$BUNDLE_EXPECTED_IMPL）不符：$verdict_out（image='$image'）"
-  local measured_json
-  measured_json=$(python3 -c '
-import json, sys
-impl, ver, fp, sha = sys.argv[1:5]
-print(json.dumps({
+
+mapped_cli = os.path.realpath(map_path(cli_path))
+cli_sha = file_sha256(mapped_cli)
+declared_cli_sha = (manifest.get("components") or {}).get("cli", {}).get("sha256")
+if not cli_sha or (declared_cli_sha and cli_sha != declared_cli_sha):
+    sys.stderr.write(f"cli_sha_mismatch expected={declared_cli_sha} got={cli_sha}\n")
+    sys.exit(1)
+
+out = {
     "implementation": impl,
     "version": ver,
     "code_fingerprint": fp,
     "image_sha256": sha,
-}, ensure_ascii=False, sort_keys=True))
-' "$verdict_out" "$(jpath "$st" version)" "$(jpath "$st" code_fingerprint)" "$sha")
+    "cli_sha256": cli_sha,
+}
+print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+' "$ROOT_DIR" "$CLI_BUNDLE_SOURCE" "$BUNDLE_EXPECTED_IMPL" "$image" "$sha" "$cmdline_b64" "$pid" "$CLI_PATH" "$(jpath "$st" version)" "$(jpath "$st" code_fingerprint)" 2>&1) \
+    || fail "候選核對：$c 容器內執行中的 daemon 與宣告實作（$BUNDLE_EXPECTED_IMPL）不符：$verdict_out（image='$image'）"
   log "  候選核對 PASS：$c 執行 $BUNDLE_EXPECTED_IMPL $BUNDLE_DAEMON_VERSION（指紋 $BUNDLE_DAEMON_FINGERPRINT）"
-  log "  候選核對量測：${measured_json}"
+  log "  候選核對量測：${verdict_out}"
 }
 uart_state_files() {
   uart_load_env "$1"

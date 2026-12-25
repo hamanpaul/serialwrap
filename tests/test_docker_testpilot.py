@@ -1573,3 +1573,301 @@ def test_v053_dab4b0c_1_missing_required_step_exit_code_fails_aggregate(tmp_path
     rep = json.loads((tmp_path / f"out-{drop_step}" / "testpilot-report.json").read_text(encoding="utf-8"))
     assert rep["overall"] == "FAIL", rep
     assert any(drop_step in e for e in rep["integrity_errors"]), rep["integrity_errors"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("unmeasured_shard", ["rm-topo", "realhw"])
+def test_v053_dab4b0c_2_unmeasured_shard_cannot_borrow_other_shard_identity(
+    tmp_path: Path, unmeasured_shard: str
+):
+    """V053-dab4b0c-2：任一分片無受測身分量測（subject={}）時，絕不得借用其他分片的身分過關。"""
+    mod = _load_report_mod()
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+    subj = {
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+        "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+        "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    good_assets = {
+        "profiles_source": "bundle:py",
+        "profiles_tree_sha256": "a" * 64,
+        "default_yaml_sha256": "b" * 64,
+        "tools_source": "bundle:py",
+    }
+    sub_reg = tmp_path / "container-results-regression.json"
+    sub_reg.write_text(
+        json.dumps({
+            "run_id": "run-c8-borrow",
+            "shard": "regression",
+            "subject": subj,
+            "assets": good_assets,
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [{"id": "f1-limits-queryable", "status": "PASS", "duration_s": 0.1}],
+        }),
+        encoding="utf-8",
+    )
+    if unmeasured_shard == "rm-topo":
+        sub2 = tmp_path / "rm-topo-results.json"
+        sub2.write_text(
+            json.dumps({
+                "run_id": "run-c8-borrow",
+                "shard": "rm-topo",
+                "subject": {},
+                "candidate_errors": [],
+                "runner_errors": [],
+                "observations": [{"id": "rm-topo-direct", "status": "PASS", "duration_s": 0.1}],
+            }),
+            encoding="utf-8",
+        )
+        case2 = "rm-topo-direct"
+        steps = ["build-testpilot=0", "container-regression=0", "build-rm-topo=0", "rm-topo=0"]
+    else:
+        sub2 = tmp_path / "container-results-realhw.json"
+        sub2.write_text(
+            json.dumps({
+                "run_id": "run-c8-borrow",
+                "shard": "realhw",
+                "subject": {},
+                "assets": good_assets,
+                "candidate_errors": [],
+                "runner_errors": [],
+                "observations": [{"id": "p0-doctor", "status": "PASS", "duration_s": 0.1}],
+            }),
+            encoding="utf-8",
+        )
+        case2 = "p0-doctor"
+        steps = ["build-testpilot=0", "container-regression=0", "container-realhw=0"]
+
+    out_dir = tmp_path / f"out-{unmeasured_shard}"
+    argv = [
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "all",
+        "--case", "f1-limits-queryable",
+        "--case", case2,
+        "--input", str(sub_reg),
+        "--input", str(sub2),
+        "--out", str(out_dir),
+        "--run-id", "run-c8-borrow",
+    ]
+    for st in steps:
+        argv.extend(["--step", st])
+    rc = mod.main(argv)
+    assert rc == 1
+    rep = json.loads((out_dir / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rep["overall"] == "FAIL", rep
+    assert any(unmeasured_shard in e for e in rep["integrity_errors"]), rep["integrity_errors"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_dab4b0c_2_rm_topo_pass_topology_without_own_measurement_is_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-dab4b0c-2：rm-topo 多拓樸中若有一個 PASS 拓樸缺獨立量測，必判 FAIL；既有 FAIL 缺量測不借用旁案身分。"""
+    rm_mod = _load_rm_topo_mod()
+    rep_mod = _load_report_mod()
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+    measured = {
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+        "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+        "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    monkeypatch.setattr(
+        rm_mod.subprocess,
+        "run",
+        lambda argv, *a, **k: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+    )
+
+    # 情境 A：direct 有量測 PASS，nat-host 沒印量測卻 PASS → 必須指出 rm-topo-nat-host 並令彙整 FAIL
+    def fake_pass_missing(ctx, topo: str):
+        if topo == "direct":
+            ctx.note(f"{topo}.log", f"[serialwrap]   候選核對量測：{json.dumps(measured, sort_keys=True)}\n")
+        else:
+            ctx.note(f"{topo}.log", "[serialwrap] === 拓樸 2／NAT→host：PASS ===\n")
+        return rm_mod.harness.CaseResult("PASS", reason="ok")
+
+    monkeypatch.setattr(rm_mod.remote, "_run_candidate_topology", fake_pass_missing)
+    out_a = tmp_path / "out-a"
+    rc = rm_mod.main([
+        "--bundle", str(bundle),
+        "--out", str(out_a),
+        "--image-tag", "sw-v053-tp-img",
+        "--container-prefix", "sw-v053-tp-aa",
+        "--network-prefix", "sw-v053-tp-aa",
+        "--case", "rm-topo-direct",
+        "--case", "rm-topo-nat-host",
+        "--run-id", "run-rm-unmeasured-pass",
+    ])
+    assert rc == 0
+    sub_a = json.loads((out_a / "rm-topo-results.json").read_text(encoding="utf-8"))
+    assert sub_a.get("topology_subjects", {}).get("rm-topo-direct") == measured, sub_a
+    assert sub_a.get("topology_subjects", {}).get("rm-topo-nat-host") == {}, sub_a
+    assert any("rm-topo-nat-host" in e for e in sub_a.get("candidate_errors", [])), sub_a
+
+    agg_rc = rep_mod.main([
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "rm-topo",
+        "--case", "rm-topo-direct",
+        "--case", "rm-topo-nat-host",
+        "--input", str(out_a / "rm-topo-results.json"),
+        "--out", str(out_a),
+        "--run-id", "run-rm-unmeasured-pass",
+        "--step", "build-rm-topo=0",
+        "--step", "rm-topo=0",
+    ])
+    assert agg_rc == 1
+    rep_a = json.loads((out_a / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rep_a["overall"] == "FAIL", rep_a
+    assert any("rm-topo-nat-host" in e for e in rep_a["integrity_errors"]), rep_a["integrity_errors"]
+
+    # 情境 B：direct 有量測 PASS，nat-host 原本就 FAIL 且未量測 → 保留 FAIL 且不借用 direct 身分
+    def fake_fail_unmeasured(ctx, topo: str):
+        if topo == "direct":
+            ctx.note(f"{topo}.log", f"[serialwrap]   候選核對量測：{json.dumps(measured, sort_keys=True)}\n")
+            return rm_mod.harness.CaseResult("PASS", reason="ok")
+        ctx.note(f"{topo}.log", "[serialwrap] FAIL: uart harness timeout\n")
+        return rm_mod.harness.CaseResult("FAIL", reason="timeout", category="environment", reason_code="harness_not_ready")
+
+    monkeypatch.setattr(rm_mod.remote, "_run_candidate_topology", fake_fail_unmeasured)
+    out_b = tmp_path / "out-b"
+    rm_mod.main([
+        "--bundle", str(bundle),
+        "--out", str(out_b),
+        "--image-tag", "sw-v053-tp-img",
+        "--container-prefix", "sw-v053-tp-bb",
+        "--network-prefix", "sw-v053-tp-bb",
+        "--case", "rm-topo-direct",
+        "--case", "rm-topo-nat-host",
+        "--run-id", "run-rm-fail-keep",
+    ])
+    sub_b = json.loads((out_b / "rm-topo-results.json").read_text(encoding="utf-8"))
+    assert sub_b.get("topology_subjects", {}).get("rm-topo-nat-host") == {}, sub_b
+    assert not any("rm-topo-nat-host" in e for e in sub_b.get("candidate_errors", [])), sub_b
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "none",
+        "missing_cli_sha_in_container",
+        "wrong_cli_sha_in_topo",
+        "missing_profiles_in_second_shard",
+        "wrong_profiles_sha_in_second_shard",
+        "missing_topology_subjects_map",
+        "wrong_daemon_fp_in_second_shard",
+    ],
+)
+def test_v053_dab4b0c_2_t2_per_shard_and_topo_identity_conditions(tmp_path: Path, mutation: str):
+    """T1／T2／審查第 1 項：報告得到 PASS 的每一項身分證據（CLI、daemon、profiles、逐拓樸）逐一拿掉皆必 FAIL。"""
+    mod = _load_report_mod()
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+    profiles_sha = "c" * 64
+    manifest["components"]["assets"] = {"profiles_sha256": profiles_sha}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    base_subj = {
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+        "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+        "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    base_assets = {
+        "profiles_source": "bundle:py",
+        "profiles_tree_sha256": profiles_sha,
+        "default_yaml_sha256": "d" * 64,
+        "tools_source": "bundle:py",
+    }
+    reg_subj = dict(base_subj)
+    realhw_subj = dict(base_subj)
+    realhw_assets = dict(base_assets)
+    topo_subj = dict(base_subj)
+    include_topo_map = True
+
+    if mutation == "missing_cli_sha_in_container":
+        reg_subj.pop("cli_sha256")
+    elif mutation == "wrong_cli_sha_in_topo":
+        topo_subj["cli_sha256"] = "0" * 64
+    elif mutation == "missing_profiles_in_second_shard":
+        realhw_assets = {}
+    elif mutation == "wrong_profiles_sha_in_second_shard":
+        realhw_assets["profiles_tree_sha256"] = "e" * 64
+    elif mutation == "missing_topology_subjects_map":
+        include_topo_map = False
+    elif mutation == "wrong_daemon_fp_in_second_shard":
+        realhw_subj["code_fingerprint"] = "000000000000"
+
+    sub_reg = tmp_path / "container-results-regression.json"
+    sub_reg.write_text(
+        json.dumps({
+            "run_id": "run-t2",
+            "shard": "regression",
+            "subject": reg_subj,
+            "assets": base_assets,
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [{"id": "f1-limits-queryable", "status": "PASS", "duration_s": 0.1}],
+        }),
+        encoding="utf-8",
+    )
+    sub_realhw = tmp_path / "container-results-realhw.json"
+    sub_realhw.write_text(
+        json.dumps({
+            "run_id": "run-t2",
+            "shard": "realhw",
+            "subject": realhw_subj,
+            "assets": realhw_assets,
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [{"id": "p0-doctor", "status": "PASS", "duration_s": 0.1}],
+        }),
+        encoding="utf-8",
+    )
+    rm_doc: dict[str, Any] = {
+        "run_id": "run-t2",
+        "shard": "rm-topo",
+        "subject": dict(base_subj),
+        "candidate_errors": [],
+        "runner_errors": [],
+        "observations": [{"id": "rm-topo-direct", "status": "PASS", "duration_s": 0.1}],
+    }
+    if include_topo_map:
+        rm_doc["topology_subjects"] = {"rm-topo-direct": topo_subj}
+    sub_rm = tmp_path / "rm-topo-results.json"
+    sub_rm.write_text(json.dumps(rm_doc), encoding="utf-8")
+
+    out_dir = tmp_path / f"out-{mutation}"
+    rc = mod.main([
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "all",
+        "--case", "f1-limits-queryable",
+        "--case", "p0-doctor",
+        "--case", "rm-topo-direct",
+        "--input", str(sub_reg),
+        "--input", str(sub_realhw),
+        "--input", str(sub_rm),
+        "--out", str(out_dir),
+        "--run-id", "run-t2",
+        "--step", "build-testpilot=0",
+        "--step", "container-regression=0",
+        "--step", "container-realhw=0",
+        "--step", "build-rm-topo=0",
+        "--step", "rm-topo=0",
+    ])
+    rep = json.loads((out_dir / "testpilot-report.json").read_text(encoding="utf-8"))
+    if mutation == "none":
+        assert rc == 0 and rep["overall"] == "PASS", rep
+        return
+    assert rc == 1 and rep["overall"] == "FAIL", f"突變 {mutation} 竟判 PASS：{rep}"
+    assert rep["integrity_errors"], rep

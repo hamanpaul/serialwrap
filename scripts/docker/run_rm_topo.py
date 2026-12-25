@@ -43,6 +43,28 @@ RM_TOPO_MAP: dict[str, str] = {
 }
 
 
+def _normalize_measured_subject(raw: dict[str, Any]) -> dict[str, Any]:
+    """保留容器實測身分欄位（含 cli_sha256；絕不以 manifest 補值）。"""
+    out: dict[str, Any] = {
+        "implementation": str(raw.get("implementation") or ""),
+        "version": str(raw.get("version") or ""),
+        "code_fingerprint": str(raw.get("code_fingerprint") or ""),
+        "image_sha256": str(raw.get("image_sha256") or ""),
+    }
+    if "cli_sha256" in raw:
+        out["cli_sha256"] = raw.get("cli_sha256")
+    return out
+
+
+def _compare_subjects(label: str, ref: dict[str, Any], other: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    for key in ("implementation", "version", "code_fingerprint", "image_sha256", "cli_sha256"):
+        if key in ref or key in other:
+            if ref.get(key) != other.get(key):
+                errors.append(f"{label} 實測受測物 {key} 不一致：{ref.get(key)!r} vs {other.get(key)!r}")
+    return errors
+
+
 def _extract_measured_subjects(log_path: Path) -> list[dict[str, Any]]:
     """從 remote_tunnel_test.sh 的執行 log 抽出容器內實測的 daemon 身分 JSON（V053-767220f-8）。"""
     if not log_path.is_file():
@@ -58,7 +80,7 @@ def _extract_measured_subjects(log_path: Path) -> list[dict[str, Any]]:
         except ValueError:
             continue
         if isinstance(doc, dict) and doc.get("implementation"):
-            out.append(doc)
+            out.append(_normalize_measured_subject(doc))
     return out
 
 
@@ -110,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     candidate_errors: list[str] = []
     runner_errors: list[str] = []
     subject_doc: dict[str, Any] = {}
+    topology_subjects: dict[str, dict[str, Any]] = {}
     rc = 1
     try:
         cand_info = tp_rep.verify_bundle_dir(bundle)
@@ -118,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             if cid not in RM_TOPO_MAP:
                 raise ValueError(f"未知 rm-topo 案例：{cid}")
 
-        measured_all: list[dict[str, Any]] = []
+        measured_by_topo: list[tuple[str, dict[str, Any]]] = []
         # 隔離環境變數：絕不讀取主機 ~/.config/serialwrap 或 ~/.local/state/serialwrap。
         with tempfile.TemporaryDirectory(prefix="sw-tp-rmtopo-") as iso_tmp:
             iso_root = Path(iso_tmp)
@@ -168,27 +191,34 @@ def main(argv: list[str] | None = None) -> int:
                         "reason": str(res.reason or ""),
                         "duration_s": round(dur, 3),
                     })
-                    measured_all.extend(_extract_measured_subjects(case_dir / f"{topo}.log"))
+                    # V053-dab4b0c-2／T2：每個拓樸各自從自己的 log 量測並獨立核對，絕不借用旁案身分。
+                    topo_measured = _extract_measured_subjects(case_dir / f"{topo}.log")
+                    if not topo_measured:
+                        topology_subjects[cid] = {}
+                        if status == "PASS":
+                            candidate_errors.append(
+                                f"rm-topo 案例 {cid}（topo={topo}）通過但 log 缺少獨立受測身分量測（C8）"
+                            )
+                    else:
+                        first_t = topo_measured[0]
+                        for extra_t in topo_measured[1:]:
+                            candidate_errors.extend(_compare_subjects(f"rm-topo {cid}", first_t, extra_t))
+                        for err in tp_rep.verify_live_subject(first_t, bundle, require_cli_sha=True):
+                            candidate_errors.append(f"rm-topo {cid} C8 核對失敗：{err}")
+                        topology_subjects[cid] = first_t
+                        measured_by_topo.append((cid, first_t))
             finally:
                 os.environ.clear()
                 os.environ.update(old_env)
                 _sweep_by_label(run_label)
 
-        # V053-767220f-8：只採用 remote_tunnel_test.sh 實測到的 daemon 身分，絕不從 manifest 抄寫。
-        if measured_all:
-            first = measured_all[0]
-            subject_doc = {
-                "implementation": str(first.get("implementation") or ""),
-                "version": str(first.get("version") or ""),
-                "code_fingerprint": str(first.get("code_fingerprint") or ""),
-                "image_sha256": str(first.get("image_sha256") or ""),
-            }
-            for other in measured_all[1:]:
-                for key in ("implementation", "version", "code_fingerprint", "image_sha256"):
-                    if str(other.get(key) or "") != subject_doc[key]:
-                        candidate_errors.append(
-                            f"rm-topo 實測受測物 {key} 不一致：{subject_doc[key]!r} vs {other.get(key)!r}"
-                        )
+        # V053-767220f-8／V053-dab4b0c-2：只採用各拓樸實測到的身分，絕不從 manifest 抄寫。
+        if measured_by_topo:
+            first_cid, subject_doc = measured_by_topo[0]
+            for other_cid, other_subj in measured_by_topo[1:]:
+                candidate_errors.extend(
+                    _compare_subjects(f"rm-topo（{first_cid} vs {other_cid}）", subject_doc, other_subj)
+                )
         rc = 0
     except Exception as exc:  # noqa: BLE001 - 執行器自身的任何失敗都要寫進子報告
         runner_errors.append(f"{type(exc).__name__}: {exc}")
@@ -201,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
                     "run_id": args.run_id,
                     "shard": "rm-topo",
                     "subject": subject_doc,
+                    "topology_subjects": topology_subjects,
                     "candidate_errors": list(dict.fromkeys(candidate_errors)),
                     "runner_errors": runner_errors,
                     "observations": observations,
