@@ -1,4 +1,4 @@
-"""F9 開機時序與 U-Boot 保護（#69 #130 #139 #44 #14 #20 #326）——全 destructive，收尾必回 READY。
+"""F9 開機時序與 U-Boot 保護（#69 #130 #139 #44 #14 #20 #325 #326）——全 destructive，收尾必回 READY。
 
 本檔 case 都固定操作 COM0（bench 事實：prpl 板、U-Boot 2024.04、autoboot 窗實測 3
 秒）；COM1（bcm）的 U-Boot 具備性未確認，#224 BRCM 登入回歸另見
@@ -692,6 +692,210 @@ def f9_uboot_interrupt_not_ready(ctx):
             except Exception:
                 human.send_line("reset")  # 護欄異常時的最後手段，仍只送 reset
         human.close()
+        guards.ensure_ready(ctx, com, timeout_s=boot_wait_s)
+
+
+_RESET_B64 = base64.b64encode(b"reset\r").decode("ascii")  # operator 裁示：脫困一律 reset
+
+
+def _in_boot_cycle(sess: dict) -> bool:
+    """BC-38 R1／R3：reboot 之後的開機週期——RECOVERING，或 READY 而再確認待決、quiet 未過或開機證據等待中。"""
+    if sess.get("state") == "RECOVERING":
+        return True
+    return sess.get("state") == "READY" and bool(
+        sess.get("ready_reconfirm_pending") or sess.get("boot_quiet_remaining_s")
+        or sess.get("boot_evidence_wait_remaining_s"))
+
+
+def _lease_screen(ctx, interactive_id: str) -> tuple[bool, str]:
+    """(lease 仍有效, daemon 視窗尾段)；只回最後一行，不把整段 RX 原文寫進報告。"""
+    st = ctx.sw.run("session", "interactive-status", "--interactive-id", interactive_id,
+                    "--screen-chars", "512")
+    if not st.get("ok"):
+        return False, ""
+    return True, str(st.get("screen") or "")
+
+
+def _at_uboot_prompt(screen: str) -> bool:
+    last = screen.replace("\r", "\n").split("\n")[-1]
+    return last in ("=> ", "U-Boot> ")
+
+
+def _leave_uboot_via_rescue_lease(ctx, com: str) -> dict:
+    """停在 BOOTLOADER_STUCK 時以 ATTACHED 救援 lease 送 ``reset``（BC-37 L6：lease 的輸入照送、不解除鎖定；
+    reset 之後的 kernel 訊息才解除）。"""
+    opened = ctx.sw.run("session", "interactive-open", "--selector", com, "--owner", "agent:f9-325-leave",
+                        "--timeout", "30", "--allow-attached")
+    rid = str(opened.get("interactive_id") or "")
+    if opened.get("ok") and rid:
+        try:
+            ctx.sw.run("session", "interactive-send", "--interactive-id", rid,
+                       "--data", _RESET_B64, "--encoding", "base64")
+        finally:
+            ctx.sw.run("session", "interactive-close", "--interactive-id", rid)
+    return opened
+
+
+@_case(
+    "f9-reboot-boot-interrupt-lease",
+    "agent 送 reboot 後立即取得 boot_interrupt lease，倒數窗內中斷 autoboot 停在 U-Boot，"
+    "lease 結束收斂為 BOOTLOADER_STUCK（issue 325，BC-38）",
+    issues=("#325",),
+    hints=(
+        "需要可重開的板子：本案以 agent 的 cmd submit 送重開指令，再以 agent 的 interactive lease 中斷 autoboot，"
+        "讓板子停在 U-Boot prompt；不需要 human console。",
+        "issue 325 的回歸是『reboot 之後 session 名義上仍是 READY（或 RECOVERING），`interactive-open --allow-attached` "
+        "只拿到一般 lease 或 SESSION_RECOVERING，banner 一到 lease 就被 DF-20 撤銷，按鍵送不進 autoboot 倒數窗』；"
+        "BC-38 起回 `recovery_mode:true`＋`boot_interrupt:true`，banner 與倒數行不撤銷，lease 期間 daemon 零 TX。",
+        "停在 U-Boot 期間本案只送 Enter；離開只經 ATTACHED 救援 lease 送 `reset`。",
+    ),
+)
+def f9_reboot_boot_interrupt_lease(ctx):
+    """issue 325（BC-38）：reboot 之後可取得並保有中斷 autoboot 用的 lease。
+
+    oracle：
+    1. agent 送重開指令後，session 進入開機週期（READY 再確認待決／開機證據等待／quiet，或 RECOVERING）時
+       ``interactive-open --allow-attached`` 回 ``recovery_mode:true`` 與 ``boot_interrupt:true``（R1、R3）。
+    2. 之後的 banner 與倒數行不撤銷 lease（R5）：以 lease 週期送 Enter，autoboot 窗內停在 U-Boot prompt。
+    3. close lease 後收斂為 ``ATTACHED``＋``last_error=BOOTLOADER_STUCK``，不判 READY（R7），lease 開啟之後的
+       WAL 沒有 daemon 的 ``sh`` 或 ``echo __READY__…``（lease 期間與鎖定中零 TX）。
+    4. 以 ATTACHED 救援 lease 送 ``reset`` 離開後，不經人工恢復即自動回 READY，且 boot_id 證明真的重開過。
+    """
+    com = ctx.cfg["boards"][0]["com"]
+    boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
+    lease_id = ""
+    interrupted = False
+    left = False
+
+    try:
+        reboot_resp = ctx.sw.submit_and_wait(com, reboot_proof.reboot_cmd(ctx.cfg), cmd_timeout=8.0)
+        ctx.note("reboot-submit.json", str(reboot_resp))  # 板子重開，回應可能不完整，容忍
+        sess: dict = {}
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            sess = ctx.sw.session(com)
+            if _in_boot_cycle(sess):
+                break
+            time.sleep(0.1)
+        ctx.note("boot-cycle-session.txt",
+                 f"state={sess.get('state')} pending={sess.get('ready_reconfirm_pending')} "
+                 f"quiet={sess.get('boot_quiet_remaining_s')} "
+                 f"evidence_wait={sess.get('boot_evidence_wait_remaining_s')}")
+        if not _in_boot_cycle(sess):
+            return CaseResult("FAIL", reason="送出重開指令後 10s 內 session 未進入開機週期（READY 再確認待決或 RECOVERING）",
+                              category="test", reason_code="no_boot_cycle")
+        opened = ctx.sw.run("session", "interactive-open", "--selector", com, "--owner", "agent:f9-325",
+                            "--timeout", "120", "--allow-attached")
+        ctx.note("interactive-open.json", str(opened))
+        lease_id = str(opened.get("interactive_id") or "")
+        if not (opened.get("ok") and lease_id and opened.get("recovery_mode") is True
+                and opened.get("boot_interrupt") is True):
+            return CaseResult(
+                "FAIL",
+                reason=f"開機週期內 interactive-open --allow-attached 未取得 boot_interrupt lease"
+                f"（ok={opened.get('ok')!r}、recovery_mode={opened.get('recovery_mode')!r}、"
+                f"boot_interrupt={opened.get('boot_interrupt')!r}、error_code={opened.get('error_code')!r}；issue 325 回歸）",
+                category="test", reason_code="boot_interrupt_lease_refused",
+            )
+        wal = ctx.sw.run("wal", "current-seq")
+        if not wal.get("ok") or not isinstance(wal.get("seq"), int):
+            return CaseResult("SKIP", reason="無法取得開 lease 後的 WAL seq", category="environment",
+                              reason_code="wal_unavailable")
+        start_seq = int(wal["seq"])
+
+        alive, screen = True, ""
+        deadline = time.monotonic() + 90.0
+        while time.monotonic() < deadline:
+            # 任意鍵即停 autoboot；停在 `=> ` 之後還沒有上一個命令，空行不執行任何命令。
+            sent = ctx.sw.run("session", "interactive-send", "--interactive-id", lease_id,
+                              "--data", "enter", "--encoding", "key")
+            alive, screen = _lease_screen(ctx, lease_id)
+            if not sent.get("ok") or not alive:
+                alive = False
+                break
+            if _at_uboot_prompt(screen):
+                interrupted = True
+                break
+            time.sleep(0.3)
+        last_line = screen.replace("\r", "\n").split("\n")[-1]
+        ctx.note("interrupt-autoboot.txt", f"interrupted={interrupted} lease_alive={alive} last_line={last_line!r}")
+        if not alive:
+            return CaseResult(
+                "FAIL",
+                reason="boot_interrupt lease 在中斷 autoboot 之前失效（banner 或倒數行撤銷了 lease；issue 325 回歸）",
+                category="test", reason_code="lease_revoked_during_boot",
+            )
+        if not interrupted:
+            return CaseResult(
+                "FAIL",
+                reason="90s 內以 boot_interrupt lease 送鍵仍未停在 U-Boot prompt（板子沒有 U-Boot prompt，或按鍵沒送進倒數窗）",
+                category="test", reason_code="autoboot_interrupt_failed",
+            )
+
+        ctx.sw.run("session", "interactive-close", "--interactive-id", lease_id)
+        lease_id = ""
+        timeline: list[str] = []
+        deadline = time.monotonic() + 30.0
+        while True:
+            sess = ctx.sw.session(com)
+            timeline.append(f"state={sess.get('state')} last_error={sess.get('last_error')} "
+                            f"pending={sess.get('ready_reconfirm_pending')}")
+            if _confirmed_ready(sess) or _stuck(sess) or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+        timeline_path = ctx.note("session-timeline.txt", "\n".join(timeline))
+        if not _stuck(sess):
+            return CaseResult(
+                "FAIL",
+                reason=f"lease 結束時板子停在 U-Boot，30s 內未收斂為 ATTACHED＋{_BOOTLOADER_STUCK}"
+                f"（末態 state={sess.get('state')!r}、last_error={sess.get('last_error')!r}；BC-38 R7）",
+                category="test", reason_code="bootloader_not_reported",
+                evidence={"session-timeline": timeline_path},
+            )
+        typed, wal_error = _bootloader_typed(ctx, com, start_seq)
+        typed_path = ctx.note("bootloader-tx.txt", "\n".join(typed))
+        if wal_error:
+            return CaseResult("SKIP", reason=f"WAL 讀取失敗（{wal_error}），無法判定是否有命令打進 U-Boot",
+                              category="environment", reason_code=wal_error,
+                              evidence={"session-timeline": timeline_path})
+        if typed:
+            return CaseResult(
+                "FAIL",
+                reason=f"lease 期間或停在 U-Boot 時 daemon 送出登入步驟（{', '.join(typed)}）",
+                category="test", reason_code="cmd_typed_into_bootloader",
+                evidence={"session-timeline": timeline_path, "bootloader-tx": typed_path},
+            )
+
+        ctx.note("leave-lease.json", str(_leave_uboot_via_rescue_lease(ctx, com)))
+        left = True
+        if not ctx.sw.wait_state(com, "READY", timeout_s=boot_wait_s):
+            final = ctx.sw.session(com)
+            return CaseResult(
+                "FAIL",
+                reason=f"reset 離開 U-Boot 後 {boot_wait_s:.0f}s 內未自動回 READY"
+                f"（末態 state={final.get('state')!r}、last_error={final.get('last_error')!r}）",
+                category="test", reason_code="not_ready_after_reset",
+                evidence={"session-timeline": timeline_path},
+            )
+        unproven = proof.wait(time.monotonic() + boot_wait_s)
+        if unproven is not None:
+            unproven.evidence["session-timeline"] = timeline_path
+            return unproven
+        return CaseResult("PASS", reason="開機週期內取得 boot_interrupt lease、倒數窗內停在 U-Boot，lease 結束收斂為 "
+                          "ATTACHED＋BOOTLOADER_STUCK、沒有命令打進 U-Boot，reset 後自動回 READY",
+                          evidence={"session-timeline": timeline_path})
+    finally:
+        if lease_id:
+            ctx.sw.run("session", "interactive-close", "--interactive-id", lease_id)
+        # 早退路徑板子可能還停在 U-Boot prompt——ensure_ready 的 recover 不會替板子下 reset。
+        if interrupted and not left:
+            try:
+                _leave_uboot_via_rescue_lease(ctx, com)
+            except Exception as exc:  # 收尾不得蓋掉原判定；仍交給 ensure_ready
+                ctx.note("leave-error.txt", repr(exc))
         guards.ensure_ready(ctx, com, timeout_s=boot_wait_s)
 
 

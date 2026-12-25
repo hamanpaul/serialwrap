@@ -599,6 +599,17 @@ fn i326_u5_recover_uboot_prompt_revoked_by_own_banner_text() {
 /// 改壞 `reboot_login_finished` 裡的 `bootloader_abort_as_stuck` 即紅（以 RECOVERY_TIMEOUT 之類結束，或多送空行）。
 #[test]
 fn i326_u5_reboot_recovery_uboot_prompt_revoked_by_own_banner_text() {
+    // 恢復迴圈起跑時還沒看到 prompt（倒數行結束）：probe 送出一個空行，回應才帶出 `U-Boot> `。
+    reboot_recovery_at_uboot_prompt(b"Hit any key to stop autoboot:  0 \r\n", &["\n"]);
+}
+
+/// issue 325（BC-38 R12）：恢復迴圈起跑時尾行已是 `U-Boot> ` → 不送空行（U-Boot 會重跑上一個命令），直接走同一出口。
+#[test]
+fn i325_r12_reboot_recovery_uboot_prompt_already_shown_zero_tx() {
+    reboot_recovery_at_uboot_prompt(b"Hit any key to stop autoboot:  0 \r\nU-Boot> ", &[]);
+}
+
+fn reboot_recovery_at_uboot_prompt(after_banner: &[u8], expected_tx: &[&str]) {
     let h = ActorRig::new_with_controlled_clock(PRPL);
     h.advance(Duration::from_secs(1));
     prpl_shell(&h.dev);
@@ -621,7 +632,7 @@ fn i326_u5_reboot_recovery_uboot_prompt_revoked_by_own_banner_text() {
     uboot_upper(&h.dev);
     let before = tx(&h).len();
     h.inject_rx_reader_processed(BANNER);
-    h.inject_rx_reader_processed(b"Hit any key to stop autoboot:  0 \r\nU-Boot> ");
+    h.inject_rx_reader_processed(after_banner);
     let mut waited = 0;
     while s(&h.get_state(), "state").as_deref() == Some("RECOVERING") {
         assert!(waited < 300, "reboot 恢復未在上限內結束");
@@ -633,11 +644,11 @@ fn i326_u5_reboot_recovery_uboot_prompt_revoked_by_own_banner_text() {
         &format!("reboot 恢復（`U-Boot> `，{waited} s）"),
         "^U-Boot> $",
     );
-    assert_eq!(&tx(&h)[before..], ["\n"], "只送過一個空行");
+    assert_eq!(&tx(&h)[before..], expected_tx, "到收斂為止的 TX");
     h.advance(Duration::from_secs(200));
     assert_eq!(
         &tx(&h)[before..],
-        ["\n"],
+        expected_tx,
         "BOOTLOADER_STUCK 之後不得再送空行（U7）"
     );
 }

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "cases_revision": "2026-12-25.1",
+  "cases_revision": "2026-12-25.2",
   "sets": {
     "stage0": [
       "brcm-01-login-flow",
@@ -171,6 +171,7 @@
       "f9-prpl-timeout-ctrl-c-no-logout",
       "f9-quiet-window-agent-passthrough",
       "f9-reboot-autoboot-unmolested",
+      "f9-reboot-boot-interrupt-lease",
       "f9-reboot-stale-ready",
       "f9-uboot-interrupt-not-ready",
       "ha-05-concurrent-submit",
@@ -356,6 +357,7 @@
       "f9-prpl-timeout-ctrl-c-no-logout",
       "f9-quiet-window-agent-passthrough",
       "f9-reboot-autoboot-unmolested",
+      "f9-reboot-boot-interrupt-lease",
       "f9-reboot-stale-ready",
       "f9-spontaneous-reboot-agent-gated",
       "f9-uboot-interrupt-not-ready",
@@ -2192,6 +2194,19 @@
       "stage0_required": false
     },
     "f9-reboot-autoboot-unmolested": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
+      "stage0_required": false
+    },
+    "f9-reboot-boot-interrupt-lease": {
       "suite": "regression",
       "layer": "L2",
       "platforms": [

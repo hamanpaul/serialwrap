@@ -116,6 +116,23 @@ impl QuietState {
         true
     }
 
+    /// issue 325（BC-38 R7）：boot_interrupt lease 結束後重新起算 READY 再確認的期限。lease 期間呼叫端不做非強制的
+    /// [`QuietState::expire`]（期限暫停）；結束時期限至少延到「quiet 結束（仍在 quiet 中時）或現在」之後 120 秒，即
+    /// `READY_RECONFIRM_MAX_S` 扣掉 quiet 窗的部分，與 reboot 恢復在 lease 結束後以 hard timeout 重新起算一致。未 pending
+    /// 時不動；不延長已在更晚的期限、不動 attempts。
+    pub fn restart_reconfirm_deadline(&mut self, now: Mono) {
+        if !self.pending {
+            return;
+        }
+        let base = if self.quiet_active(now) {
+            self.boot_quiet_until
+        } else {
+            now
+        };
+        let restarted = base.saturating_add(READY_RECONFIRM_MAX_NS - BOOT_QUIET_WINDOW_NS);
+        self.deadline = self.deadline.max(restarted);
+    }
+
     /// quiet 視窗仍有效（`now < boot_quiet_until`）。
     pub fn quiet_active(&self, now: Mono) -> bool {
         self.boot_quiet_until > 0 && now < self.boot_quiet_until
@@ -570,6 +587,12 @@ pub fn submit_gate_reject(public_session: &PyDict, _source: &str) -> Option<PyDi
 /// `_agent_gate_reject_locked`＋SC-03（execute 層；passthrough 由呼叫端排除）：先落有界化終態，再判 gate。
 pub fn execute_gate_reject(q: &mut QuietState, com: &str, now: Mono) -> Option<PyDict> {
     q.expire(now, false);
+    execute_gate_reject_without_expiry(q, com, now)
+}
+
+/// 同 [`execute_gate_reject`]，但不先落 READY 再確認的有界化終態（不呼叫 [`QuietState::expire`]）。issue 325（BC-38
+/// R7）：boot_interrupt lease 期間 READY 再確認的期限暫停，execute 層的 gate 只依目前狀態判定。
+pub fn execute_gate_reject_without_expiry(q: &QuietState, com: &str, now: Mono) -> Option<PyDict> {
     if q.failed {
         return Some(pydict! {
             "ok" => false,
@@ -579,7 +602,7 @@ pub fn execute_gate_reject(q: &mut QuietState, com: &str, now: Mono) -> Option<P
             "recommended_action" => "self_test"
         });
     }
-    if q.agent_gate_active(now) {
+    if q.quiet_active(now) || q.pending {
         let retry_after_s = if q.quiet_active(now) {
             py_round(
                 q.boot_quiet_until.saturating_sub(now) as f64 / 1_000_000_000.0,
