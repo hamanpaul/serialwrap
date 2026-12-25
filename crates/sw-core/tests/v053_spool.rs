@@ -912,6 +912,68 @@ fn p7_capture_during_console_password_entry_never_lands_the_secret() {
     assert_spool_within_wal(&env, &wal_text, SECRET);
 }
 
+/// console unlock（`console_unlock_env`）解鎖、DUT 回顯解鎖密碼，並在 background capture 之後重開機、由 recovery
+/// 重新解鎖過的 session：落地檔（capture 與大輸出）與 WAL 一樣不含解鎖密碼，且每一行都在 WAL RX 裡（審查 V053-aba4d8d-9；同
+/// `p7_password_login_*`，換成 console unlock）。
+#[test]
+fn p7_console_unlock_session_spools_nothing_beyond_wal() {
+    const SECRET: &str = "Unl0ck-d2-5c1e";
+    const PROFILE: &str = "profiles:\n  cu:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    console_unlock_env: SW_T_UNLOCK\n    console_unlock_idle_s: 0.05\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: cu, act_no: 1, alias: cu+1, device_by_id: /s/by-id/usb-A}\n";
+    let env = Env::new("p7u");
+    let index = BackgroundIndex::new();
+    assert!(index.set_spool(env.spool.clone()));
+    let h = ActorRig::new_with_bg_index(PROFILE, |_| {}, index);
+    h.set_env("SW_T_UNLOCK", SECRET);
+    // 板子對空行不回 prompt，只在收到解鎖密碼時回顯密碼（遮蔽要處理的情況）再回 prompt。
+    h.dev.on_tx_match(SECRET, Box::new(|_| format!("{SECRET}\r\nroot@t:/# ").into_bytes()));
+    answer_ready_nonce(&h.dev);
+    let h = h.attach();
+    let wait_ready = |h: &ActorRig, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.get_state().get("state").and_then(PyValue::as_str) != Some("READY") {
+            assert!(Instant::now() < deadline, "{what}：未進 READY：{:?}", h.get_state());
+            h.advance(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_ready(&h, "第一次解鎖");
+    assert!(h.registry_for_test().set_spool(env.spool.clone()));
+
+    h.dev.on_tx_reply(b"dmesg\n", b"dmesg\r\nboot line\r\nroot@t:/# ");
+    let id = h.submit_with("dmesg", |r| r.mode = "bg".into());
+    let _ = h.wait_done(&id);
+    // 重開機：板子靜默，recovery 重新走解鎖流程（再送一次密碼、DUT 再回顯一次），background capture 已有內容。
+    let reboot = h.submit_with("reboot", |_| {});
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.get_state().get("state").and_then(PyValue::as_str) != Some("RECOVERING") {
+        assert!(Instant::now() < deadline, "reboot 後未進 RECOVERING：{:?}", h.get_state());
+        h.advance(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wait_ready(&h, "reboot 後重新解鎖");
+    let _ = h.wait_done(&reboot);
+    let big: String = (0..40).map(|i| format!("out-{i:03} {}\r\n", "u".repeat(40))).collect();
+    h.dev.on_tx_reply(b"cat big\n", format!("cat big\r\n{big}root@t:/# ").as_bytes());
+    let fg = h.submit_with("cat big", |_| {});
+    let _ = h.wait_done(&fg);
+    env.idle();
+
+    let tx = String::from_utf8_lossy(&h.dev.take_tx()).into_owned();
+    assert_eq!(tx.matches(SECRET).count(), 2, "前提：attach 與重開機後的 recovery 各送一次解鎖密碼：{tx:?}");
+    let wal_text = wal_rx_text(&h);
+    assert!(!wal_text.contains(SECRET), "前提：WAL 已遮蔽解鎖密碼的回顯");
+    let files = env.files();
+    assert!(files.iter().any(|n| n.contains("-c")), "capture 已落地：{files:?}");
+    assert!(files.iter().any(|n| n.contains("-o")), "大輸出已落地：{files:?}");
+    assert_spool_within_wal(&env, &wal_text, SECRET);
+    let tail = h.request(SessionRequest::ResultTail {
+        cmd_id: id,
+        from_chunk: 0,
+        limit: 100_000,
+    });
+    assert!(!reply_chunks(&tail).concat().contains(SECRET), "capture 不含解鎖密碼");
+}
+
 /// WAL 全部 RX payload 依序串起來（lossy UTF-8）。
 fn wal_rx_text(h: &ActorRig) -> String {
     h.wal_rows()
