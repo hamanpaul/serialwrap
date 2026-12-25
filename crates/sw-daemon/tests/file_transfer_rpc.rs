@@ -230,18 +230,34 @@ fn session_log_dir_create_error_matches_python_via_rpc() {
     let error = rig.call_err("session.log_start", r#"{"selector":"COM0"}"#);
 
     if sw_pal::native().caps.path_flavor == sw_pal::PalPathFlavor::Windows {
-        let root = json_string(&tmp.0.to_string_lossy());
-        let root = &root[1..root.len() - 1];
-        let got = error.message.replace(root, "<tmp>");
-        let golden = pyjson::loads(include_str!("../../../contracts/golden/p7/windows_os_errors.json"))
-            .expect("Python 3.12 Windows OSError golden");
-        assert_eq!(
-            got,
-            golden["log_dir_create_error"].as_str().unwrap(),
-            "session.log_start 的 os.makedirs 應保留 Python WinError、訊息與 filename repr"
+        // Windows 的 WinError 183 訊息由 OS FormatMessageW 依系統語系產生（繁中與英文 hosted runner 文字不同）；
+        // 直接向同機 Python 取得同一路徑的 os.makedirs OSError 字串逐字元比對，確保與 Python 基線一致。
+        let python = std::env::var_os("SW_TEST_PYTHON")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| std::ffi::OsString::from("python"));
+        let out = std::process::Command::new(&python)
+            .args([
+                "-c",
+                "import os, sys\ntry:\n os.makedirs(sys.argv[1], exist_ok=True)\nexcept OSError as e:\n print(str(e), end='')",
+                &log_dir,
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("啟動 Python ({python:?}) 比對 Windows os.makedirs 錯誤失敗：{e}"));
+        assert!(
+            out.status.success(),
+            "Python 比對命令非零退出：{}",
+            String::from_utf8_lossy(&out.stderr)
         );
-    }
-    else {
+        let py_expected = String::from_utf8(out.stdout).expect("Python OSError 須為 UTF-8");
+        assert!(
+            py_expected.starts_with("[WinError 183] "),
+            "Python 須回傳 WinError 183，實際：{py_expected:?}"
+        );
+        assert_eq!(
+            error.message, py_expected,
+            "session.log_start 的 os.makedirs 應保留同機 Python WinError、訊息與 filename repr"
+        );
+    } else {
         assert!(
             error.message.contains("File exists") && error.message.contains(&log_dir),
             "{}",
@@ -384,7 +400,16 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
                 std::thread::spawn(move || {
                     for chunk in full_bytes.chunks(8192) {
                         dev_thread.push_rx(chunk);
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        // 等 reader 讀走本塊並留給緩慢插樁環境的 collect_until_prompt 輪詢排空，
+                        // 避免以遠高於視窗搬移速度盲灌而把開頭 SW_XFER_BEGIN 修剪掉。
+                        let wait_limit =
+                            std::time::Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+                        while dev_thread.rx_bytes_pending() > 0
+                            && std::time::Instant::now() < wait_limit
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150));
                     }
                 });
                 return Vec::new();

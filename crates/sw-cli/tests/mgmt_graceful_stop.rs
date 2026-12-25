@@ -120,11 +120,24 @@ fn daemon_record(pid: u32, socket: &str) -> DaemonProc {
 }
 
 #[cfg(feature = "test-fakes")]
-fn with_update_test_scope(t: TestEnv) -> (TestEnv, String, String) {
-    let socket = t.default_socket();
-    let endpoint = t.isolated_endpoint(&socket);
+const SCOPED_HOME: &str = "/tmp/sw-t7-scope/home";
+#[cfg(feature = "test-fakes")]
+const SCOPED_RUN_DIR: &str = "/tmp/sw-t7-scope/run";
+#[cfg(feature = "test-fakes")]
+const SCOPED_SOCKET: &str = "/tmp/sw-t7-scope/run/serialwrapd.sock";
+
+/// 以純 POSIX 虛擬路徑建立帶測試更新範圍的閒置 daemon 環境（避免 Windows 主機把 `D:\...` 拼進 `unix://`）。
+#[cfg(feature = "test-fakes")]
+fn with_scoped_idle_daemon(pid: u32) -> (TestEnv, String, String) {
+    let t = TestEnv::posix()
+        .with_var("HOME", SCOPED_HOME)
+        .with_var("XDG_RUNTIME_DIR", "")
+        .with_var("XDG_STATE_HOME", "")
+        .with_var("SERIALWRAP_RUN_DIR", SCOPED_RUN_DIR)
+        .with_idle_daemon(SCOPED_SOCKET, pid);
+    let endpoint = t.isolated_endpoint(SCOPED_SOCKET);
     let t = t.with_var("SERIALWRAP_TEST_UPDATE_SOCKET", &endpoint);
-    (t, socket, endpoint)
+    (t, SCOPED_SOCKET.to_string(), endpoint)
 }
 
 #[cfg(feature = "test-fakes")]
@@ -614,12 +627,11 @@ fn graceful_handoff_relaunched_instance_rehandoff_no_hard_stop() {
 #[cfg(feature = "test-fakes")]
 #[test]
 fn scoped_handoff_ignores_foreign_daemons_but_rehandoffs_successor() {
-    let t = TestEnv::posix()
-        .with_idle_daemon_default(4242)
+    let (t, socket, endpoint) = with_scoped_idle_daemon(4242);
+    let t = t
         .with_restart_on_failure()
         .with_daemon_exit_code_after_handoff(1)
         .with_new_daemon_handoff_pids(&[9000]);
-    let (t, socket, endpoint) = with_update_test_scope(t);
     let foreign = DaemonProc {
         pid: 31337,
         socket: None,
@@ -706,8 +718,7 @@ fn scoped_handoff_without_scope_rejects_unknown_daemon() {
 #[cfg(feature = "test-fakes")]
 #[test]
 fn scoped_handoff_still_rejects_busy_target() {
-    let (t, socket, endpoint) =
-        with_update_test_scope(TestEnv::posix().with_idle_daemon_default(4242));
+    let (t, socket, endpoint) = with_scoped_idle_daemon(4242);
     t.procs().add_instance(daemon_record(4242, &endpoint));
     t.rpc().respond(&endpoint, "daemon.handoff_stop", BUSY);
 
@@ -740,7 +751,7 @@ fn scoped_handoff_still_rejects_busy_target() {
 #[cfg(feature = "test-fakes")]
 #[test]
 fn scoped_handoff_still_rejects_process_scan_failure() {
-    let (t, socket, _) = with_update_test_scope(TestEnv::posix().with_idle_daemon_default(4242));
+    let (t, socket, _) = with_scoped_idle_daemon(4242);
     t.procs().fail();
 
     let mut chain = Vec::new();
@@ -769,8 +780,7 @@ fn scoped_handoff_still_rejects_process_scan_failure() {
 #[cfg(feature = "test-fakes")]
 #[test]
 fn scoped_handoff_still_rejects_invalid_grant() {
-    let (t, socket, endpoint) =
-        with_update_test_scope(TestEnv::posix().with_idle_daemon_default(4242));
+    let (t, socket, endpoint) = with_scoped_idle_daemon(4242);
     t.procs().add_instance(daemon_record(4242, &endpoint));
     t.rpc().respond(
         &endpoint,

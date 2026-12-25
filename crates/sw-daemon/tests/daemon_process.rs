@@ -1020,9 +1020,13 @@ fn in_process_wal_dir_dotdot_follows_filesystem_semantics_through_config_symlink
         "SERIALWRAP_CONFIG".to_string(),
         config_link.join("config.yaml").display().to_string(),
     );
-    let expected_dir = match link_kind {
-        sw_pal::fs_ops::LinkKind::Symlink => env.root.join("vault").join("wal"),
-        sw_pal::fs_ops::LinkKind::Copied => env.root.join("wal"),
+    // POSIX 先解開 symlink 再套用 `..`（<root>/vault/wal）；Windows Win32 路徑正規化先詞法折疊
+    // `linked-config\..\wal` 再解析（<root>/wal，見 mgmt_doctor.rs）；無法建 symlink 而改用複本時同為 <root>/wal。
+    let expected_dir = match (sw_pal::native().caps.path_flavor, link_kind) {
+        (sw_pal::PalPathFlavor::Posix, sw_pal::fs_ops::LinkKind::Symlink) => {
+            env.root.join("vault").join("wal")
+        }
+        _ => env.root.join("wal"),
     };
     fs::create_dir_all(&expected_dir).expect("建立預期 WAL 目錄");
     let daemon_cwd = env.root.join("daemon-cwd");
