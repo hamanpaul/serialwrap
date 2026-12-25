@@ -111,7 +111,7 @@ def _k3_lcov(root: Path, core_rel: str | None = None, core: dict[int, int] | Non
 
 
 def _violations(out: str) -> list[str]:
-    return re.findall(r"^  ! 目標 K3 違規 (\S+)$", out, re.M)
+    return re.findall(r"^  ! 目標 K3 違規 (.+)$", out, re.M)
 
 
 # --------------------------------------------------------------------------------------
@@ -697,3 +697,217 @@ def test_counterexample_6639887_7_target_env_msvc_edit_with_missing_platform_is_
     assert code == 3, out
     assert "達標" not in out
     assert "無法判定" in out and "Windows" in out, out
+
+
+# --------------------------------------------------------------------------------------
+# 第 4 輪審查回歸：空白上下文行吞檔（7486365-1）、引號目的路徑消失（7486365-2）、
+# PR 模式下單次讀取 manifest 與受測 commit 一致性（7486365-3）
+# --------------------------------------------------------------------------------------
+def test_counterexample_7486365_1_blank_inter_hunk_context_never_drops_next_file(tmp_path, capsys, monkeypatch):
+    """V053-7486365-1：diff.interHunkContext=6 與 diff.suppressBlankEmpty=true 造成空白上下文行時，
+    不得吞掉下一個產品檔使 gate 從 1 變 0；解析器遇到 hunk 內異常行亦須回證據不足。
+    """
+    core_rel = f"crates/{C2}/src/lib.rs"
+    first_rel = f"crates/{C2}/src/a_first.rs"
+    second_rel = f"crates/{C2}/src/b_second.rs"
+    files = _k3_files()
+    files[core_rel] = "pub mod a_first;\npub mod b_second;\n" + CORE_BASE
+    files[first_rel] = (
+        "pub fn first() {\n"
+        "    let x1 = 1;\n"
+        "    let gap1 = 10;\n"
+        "\n"
+        "    let gap2 = 20;\n"
+        "    let x2 = 2;\n"
+        "}\n"
+    )
+    files[second_rel] = "pub fn second() {\n    let y0 = 1;\n}\n"
+    _k3_setup(tmp_path, files)
+    # 同時在 repo config 與環境變數打開 diff.interHunkContext=6、diff.suppressBlankEmpty=true
+    _git(tmp_path, "config", "diff.interHunkContext", "6")
+    _git(tmp_path, "config", "diff.suppressBlankEmpty", "true")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'diff.interHunkContext=6' 'diff.suppressBlankEmpty=true'")
+    _write(
+        tmp_path,
+        first_rel,
+        (
+            "pub fn first() {\n"
+            "    let x1 = 100;\n"
+            "    let gap1 = 10;\n"
+            "\n"
+            "    let gap2 = 20;\n"
+            "    let x2 = 200;\n"
+            "}\n"
+        ),
+    )
+    _write(tmp_path, second_rel, "pub fn second() {\n    let y0 = 1;\n    let y_uncovered = 2;\n}\n")
+    _k3_commit(tmp_path)
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
+    ln_second = 3
+    lcov = _k3_lcov(
+        tmp_path,
+        core_rel,
+        **{
+            first_rel: _lcov_of(tmp_path, first_rel),
+            second_rel: _lcov_of(tmp_path, second_rel, {ln_second}),
+        },
+    )
+    th = t95._flagged(tmp_path / "t.json", {"union": {C1: 100, C2: 100}}, reached=True)
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov, commit=head), th, "--base-ref", "base"), capsys)
+    assert code == 1, out
+    assert "達標" not in out
+    assert _violations(out) == [f"{second_rel}:{ln_second}"], out
+
+    # 解析器本身亦須 fail-closed：直接餵入含空白上下文行的 diff（模擬未帶旗標的輸出）必回解析錯誤、不吞檔
+    bad_diff = _git(
+        tmp_path,
+        "-c", "diff.interHunkContext=6",
+        "-c", "diff.suppressBlankEmpty=true",
+        "diff", "--find-renames", "--unified=0", "--no-ext-diff", "--no-color",
+        "--src-prefix=a/", "--dst-prefix=b/", "base", "HEAD", "--", f"crates/{C2}/src",
+    )
+    assert "\n\n" in bad_diff, "測試前題：git 應在合併 hunk 內輸出空白上下文行"
+    changed_mod = base._sub("changed")
+    _, parse_errs = changed_mod._parse_added_lines(bad_diff, t95.FIVE_CRATES)
+    assert parse_errs, "hunk 未結束卻遇到空白上下文行／異常行時，解析器必須報錯（證據不足），不得繼續吞行"
+
+
+def test_counterexample_7486365_2_quoted_destination_path_is_decoded_and_flagged(tmp_path, capsys):
+    """V053-7486365-2：Git 對含雙引號或 Tab 的路徑做 C-style quoting 時，不得把目的路徑當成範圍外無聲吞掉。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    quoted_rel = f'crates/{C2}/src/bin/q"/main.rs'
+    tabbed_rel = f"crates/{C2}/src/bin/a\tb.rs"
+    qspace_rel = f'crates/{C2}/src/bin/q" a.rs'
+    files = _k3_files()
+    files[quoted_rel] = "pub fn main() {\n    let q = 1;\n}\n"
+    files[tabbed_rel] = "pub fn main() {\n    let t = 1;\n}\n"
+    files[qspace_rel] = "pub fn main() {\n    let s = 1;\n}\n"
+    _k3_setup(tmp_path, files)
+    _write(tmp_path, quoted_rel, "pub fn main() {\n    let q = 1;\n    let q_new = 2;\n}\n")
+    _write(tmp_path, tabbed_rel, "pub fn main() {\n    let t = 1;\n    let t_new = 2;\n}\n")
+    _write(tmp_path, qspace_rel, "pub fn main() {\n    let s = 1;\n    let s_new = 2;\n}\n")
+    _k3_commit(tmp_path)
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
+    lcov = _k3_lcov(
+        tmp_path,
+        core_rel,
+        **{
+            quoted_rel: _lcov_of(tmp_path, quoted_rel, {3}),
+            tabbed_rel: _lcov_of(tmp_path, tabbed_rel, {3}),
+            qspace_rel: _lcov_of(tmp_path, qspace_rel, {3}),
+        },
+    )
+    th = t95._flagged(tmp_path / "t.json", {"union": {C1: 100, C2: 100}}, reached=True)
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov, commit=head), th, "--base-ref", "base"), capsys)
+    assert code == 1, out
+    assert "達標" not in out
+    flagged = _violations(out)
+    assert f"{quoted_rel}:3" in flagged, out
+    assert f"{tabbed_rel}:3" in flagged, out
+    assert f"{qspace_rel}:3" in flagged, out
+
+    # 直接以審查者原始反例格式（含雙引號與巢狀 crates/sw-core/src）測試解析器：必須解出具體檔名與行號
+    changed_mod = base._sub("changed")
+    nested_rel = 'crates/sw-pal/src/q"/crates/sw-core/src/lib.rs'
+    quoted_diff = (
+        'diff --git "a/crates/sw-pal/src/q\\"/crates/sw-core/src/lib.rs" "b/crates/sw-pal/src/q\\"/crates/sw-core/src/lib.rs"\n'
+        "index 1111111..2222222 100644\n"
+        '--- "a/crates/sw-pal/src/q\\"/crates/sw-core/src/lib.rs"\n'
+        '+++ "b/crates/sw-pal/src/q\\"/crates/sw-core/src/lib.rs"\n'
+        "@@ -1,0 +2,2 @@\n"
+        "+    let x = 1;\n"
+        "+    let y = 2;\n"
+    )
+    parsed, errs = changed_mod._parse_added_lines(quoted_diff, t95.FIVE_CRATES)
+    assert errs == [], errs
+    assert parsed == {nested_rel: {2, 3}}, parsed
+
+    # 無法解碼或缺少 b/ 前綴的 +++ 標頭必報錯誤（證據不足），不得當作零新增行放行
+    broken_diff = (
+        'diff --git "a/crates/sw-core/src/x.rs" "b/crates/sw-core/src/x.rs"\n'
+        '--- "a/crates/sw-core/src/x.rs"\n'
+        '+++ "b/crates/sw-core/src/unclosed\n'
+        "@@ -1,0 +2,1 @@\n"
+        "+    let x = 1;\n"
+    )
+    _, broken_errs = changed_mod._parse_added_lines(broken_diff, t95.FIVE_CRATES)
+    assert broken_errs, "無法解碼的 +++ 引號路徑必須回報錯誤"
+
+    # 八進位 UTF-8 跳脫路徑（如外部 git core.quotepath=true 產生的 diff）也能正確解碼
+    oct_diff = (
+        'diff --git "a/crates/sw-core/src/\\344\\270\\255.rs" "b/crates/sw-core/src/\\344\\270\\255.rs"\n'
+        '--- "a/crates/sw-core/src/\\344\\270\\255.rs"\n'
+        '+++ "b/crates/sw-core/src/\\344\\270\\255.rs"\n'
+        "@@ -1,0 +2,1 @@\n"
+        "+    let z = 1;\n"
+    )
+    oct_parsed, oct_errs = changed_mod._parse_added_lines(oct_diff, t95.FIVE_CRATES)
+    assert oct_errs == [], oct_errs
+    assert oct_parsed == {"crates/sw-core/src/中.rs": {2}}, oct_parsed
+
+    # 含引號的二進位 .rs 檔亦會解碼並回報錯誤（無法取得新增側行號）
+    bin_diff = (
+        'diff --git "a/crates/sw-core/src/q\\"bin.rs" "b/crates/sw-core/src/q\\"bin.rs"\n'
+        'Binary files "a/crates/sw-core/src/q\\"bin.rs" and "b/crates/sw-core/src/q\\"bin.rs" differ\n'
+    )
+    _, bin_errs = changed_mod._parse_added_lines(bin_diff, t95.FIVE_CRATES)
+    assert any('crates/sw-core/src/q"bin.rs' in e and "二進位" in e for e in bin_errs), bin_errs
+
+
+def test_k3_handles_no_newline_eof_mode_only_and_empty_new_file_cleanly(tmp_path, capsys):
+    """邊界防回歸：無結尾換行（`\\ No newline at end of file`）、純權限變更與新建 0-byte 空檔不得造成誤判或解析錯誤。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    nonl_rel = f"crates/{C2}/src/nonl.rs"
+    mode_rel = f"crates/{C2}/src/mode_only.rs"
+    empty_rel = f"crates/{C2}/src/empty_new.rs"
+    files = _k3_files()
+    files[core_rel] = "pub mod nonl;\npub mod mode_only;\n" + CORE_BASE
+    files[nonl_rel] = "pub fn nonl() {\n    let a = 1; }"  # 刻意在最後一行改動且無結尾換行
+    files[mode_rel] = "pub fn mode_only() {\n    let m = 1;\n}\n"
+    _k3_setup(tmp_path, files)
+    _write(tmp_path, nonl_rel, "pub fn nonl() {\n    let a = 2; }")  # 觸發 hunk 內與 hunk 後兩次 `\ No newline at end of file`
+    (tmp_path / mode_rel).chmod(0o755)
+    _write(tmp_path, empty_rel, "")
+    (tmp_path / core_rel).write_text(
+        "pub mod nonl;\npub mod mode_only;\npub mod empty_new;\n" + CORE_BASE,
+        encoding="utf-8",
+    )
+    _k3_commit(tmp_path)
+    lcov = _k3_lcov(
+        tmp_path,
+        core_rel,
+        **{
+            nonl_rel: _lcov_of(tmp_path, nonl_rel, {2}),  # nonl 第 2 行未覆蓋，應被 K3 準確點出
+            mode_rel: _lcov_of(tmp_path, mode_rel, {2}),  # mode_only 未改內容，不應被 K3 誤標
+        },
+    )
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
+    assert code == 1, out
+    assert _violations(out) == [f"{nonl_rel}:2"], out
+
+
+def test_counterexample_7486365_2_missing_patch_header_for_modified_src_file_returns_3(tmp_path, capsys, monkeypatch):
+    """V053-7486365-2：第一階段 raw -z 已看到產品 .rs 有內容變更，但第二階段 patch 缺該檔標頭時，K3 必回 3，不得零新增放行。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    _k3_setup(tmp_path, _k3_files())
+    core = tmp_path / core_rel
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    head = _git(tmp_path, "rev-parse", "HEAD").strip()
+    changed_mod = base._sub("changed")
+    orig_git = changed_mod._git
+
+    def drop_unified_diff(root: Path, *args: str):
+        if "--unified=0" in args:
+            return 0, b"", ""  # 模擬第二階段無聲遺失檔頭與 hunk
+        return orig_git(root, *args)
+
+    monkeypatch.setattr(changed_mod, "_git", drop_unified_diff)
+    lcov = _k3_lcov(tmp_path, core_rel)
+    th = t95._flagged(tmp_path / "t.json", {"union": {C1: 100, C2: 100}}, reached=True)
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov, commit=head), th, "--base-ref", "base"), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+    assert core_rel in out
+
+
