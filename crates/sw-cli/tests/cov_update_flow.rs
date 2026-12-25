@@ -7,6 +7,7 @@
 mod support;
 
 use support::*;
+use sw_proto::pyjson::PyValue;
 
 fn health(version: &str) -> String {
     format!(r#"{{"ok":true,"pid":5252,"version":"{version}","wal":{{"healthy":true}}}}"#)
@@ -26,7 +27,6 @@ fn upd() -> TestEnv {
         .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
 }
 
-#[allow(dead_code)]
 fn rb() -> TestEnv {
     let t = TestEnv::windows()
         .with_install_root()
@@ -226,4 +226,171 @@ fn update_instance_busy_before_start_defers_revert_and_keeps_journal() {
     assert!(t.process().spawns().is_empty(), "不得啟動任何版本");
     assert!(!acts(&t).iter().any(|a| a == "start"));
     assert_eq!(t.journal_json().expect("回退延後須保留 journal")["step"], "start_and_verify");
+}
+
+// ---- 其他 update 失敗：監管查詢、釋放確認 --------------------------------------------
+
+#[test]
+fn update_supervisor_enabled_query_failure_refuses_before_any_effect() {
+    let t = upd();
+    t.service().set_enabled_query(Some(EnabledQuery::Failed("boom".into())));
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "message")),
+        ("INTERNAL_ERROR", "update_safety_check", "supervisor_query_failed", "boom")
+    );
+    assert!(acts(&t).is_empty(), "查不到 enabled 就不得停止或 hold：{:?}", acts(&t));
+    assert!(t.journal_json().is_none());
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+#[test]
+fn update_refuses_when_tty_holder_remains_even_if_holder_scan_is_unsupported() {
+    // 有 session 持有 COM20 且 holder 掃描「不支援」但仍回報了持有者：不得當成已釋放。
+    let t = upd().with_rpc_ok(
+        TestEnv::win_endpoint(),
+        "session.list",
+        r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY","attached_real_path":"COM20","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false}]}"#,
+    );
+    t.procs().holders(vec![77], sw_pal::proc_scan::HolderScanStatus::Unsupported);
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "holders_status")),
+        ("DEVICE_STILL_HELD", "update_confirm_released", "unsupported")
+    );
+    assert_eq!(j["pids"][0], 77);
+    assert_eq!(j["holder_unknown"], false);
+    assert_eq!(acts(&t), ["hold_autostart", "release_autostart:true"], "失敗後必須撤銷 hold");
+    assert_eq!(t.journal_json().expect("確認釋放失敗須保留 journal")["step"], "confirm_released");
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+// ---- rollback 驗證階段 ----------------------------------------------------------------
+
+#[test]
+fn rollback_with_unparsable_current_reports_verify_failure() {
+    let t = rb();
+    t.write_file(&t.root().current_file, b"{x");
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase")), ("INVALID_ARGS", "rollback_verify"));
+    assert_eq!(j["rollback"]["op"], "rollback");
+    assert_eq!(j["rollback"]["steps"][0]["step"], "verify");
+    assert_eq!(j["rollback"]["steps"][0]["ok"], false);
+    assert!(acts(&t).is_empty());
+    assert_eq!(std::fs::read(t.root().current_file).unwrap(), b"{x");
+}
+
+#[test]
+fn rollback_without_recorded_previous_backup_is_unavailable() {
+    let t = rb();
+    let current = std::fs::read_to_string(&t.root().current_file).unwrap();
+    let PyValue::Dict(mut d) = sw_proto::pyjson::loads(&current).unwrap() else { panic!() };
+    d.0.shift_remove("backup_dir");
+    t.write_file(&t.root().current_file, sw_proto::pyjson::dumps_dict(&d, &sw_proto::pyjson::DISK_STABLE).as_bytes());
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "message")),
+        ("INVALID_ARGS", "rollback_verify", "rollback_unavailable", "沒有可回滾的 Previous 版本（Current 未記錄 Previous 完整備份）")
+    );
+    assert_eq!(j["rollback"]["from_version"], CURRENT_VERSION);
+    assert!(acts(&t).is_empty());
+    assert_eq!(current_version(&t), CURRENT_VERSION);
+}
+
+#[test]
+fn rollback_with_incomplete_previous_backup_reports_backup_incomplete() {
+    let t = rb();
+    let backup = sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().backup_dir.unwrap();
+    std::fs::remove_file(std::path::Path::new(&backup).join("manifest.json")).unwrap();
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("CHECKSUM_VERIFY_FAILED", "rollback_verify", "backup_incomplete")
+    );
+    assert_eq!(j["rollback"]["to_version"], "0.4.0");
+    assert!(acts(&t).is_empty());
+    assert_eq!(current_version(&t), CURRENT_VERSION);
+    assert!(t.journal_json().is_none());
+}
+
+#[test]
+fn rollback_with_tampered_previous_bundle_lists_checksum_diffs() {
+    let t = rb();
+    t.write_file(&t.root().versions.join("0.4.0").join("bin").join("serialwrap.exe"), b"tampered");
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase")), ("CHECKSUM_VERIFY_FAILED", "rollback_verify"));
+    let diffs = j["diffs"].as_array().expect("必須列出差異");
+    assert!(diffs.iter().any(|d| s(d, "field") == "sha256:bin/serialwrap.exe"), "{diffs:?}");
+    assert!(acts(&t).is_empty(), "驗證失敗前不得動監管項");
+    assert_eq!(current_version(&t), CURRENT_VERSION);
+}
+
+#[test]
+fn rollback_with_unparsable_previous_manifest_is_invalid() {
+    let t = rb();
+    t.write_file(&t.root().versions.join("0.4.0").join("release-manifest.json"), b"{bad");
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INVALID_ARGS", "rollback_verify", "manifest_invalid")
+    );
+    assert!(s(&j, "message").starts_with("manifest JSON 無效"), "{j:?}");
+    assert_eq!(j["rollback"]["from_version"], CURRENT_VERSION);
+    assert_eq!(current_version(&t), CURRENT_VERSION);
+}
+
+#[test]
+fn rollback_without_previous_manifest_is_refused_as_incompatible_schema() {
+    // 缺 manifest 就沒有 state schema 可比對，一律視為不相容（fail closed）。
+    let t = rb();
+    std::fs::remove_dir_all(t.root().versions.join("0.4.0")).unwrap();
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INVALID_ARGS", "rollback_verify", "state_schema_incompatible")
+    );
+    assert_eq!(j["target_state_schema"], PyValue::Null);
+    assert_eq!(j["rollback"]["to_version"], "0.4.0");
+    assert_eq!(current_version(&t), CURRENT_VERSION);
+}
+
+#[test]
+fn rollback_config_turning_unreadable_after_entry_fails_in_verify_phase() {
+    let t = rb().with_config_rewritten_on_nth_read(2, b"supervision_mode: [unclosed\n");
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "rollback_verify", "config_read_failed")
+    );
+    assert_eq!(j["rollback"]["steps"][0]["step"], "verify");
+    assert!(acts(&t).is_empty());
+    assert_eq!(current_version(&t), CURRENT_VERSION);
+}
+
+#[test]
+fn rollback_records_previous_dir_outside_versions_prefix_using_the_versions_directory() {
+    // current 記錄的 previous.dir 不是 versions/ 開頭的相對路徑時，仍以 <root>/versions/<版本> 為準。
+    let t = rb();
+    let current = std::fs::read_to_string(&t.root().current_file).unwrap();
+    let PyValue::Dict(mut d) = sw_proto::pyjson::loads(&current).unwrap() else { panic!() };
+    if let Some(PyValue::Dict(previous)) = d.0.get_mut("previous") {
+        previous.insert("dir", PyValue::Str("elsewhere/0.4.0".into()));
+    }
+    t.write_file(&t.root().current_file, sw_proto::pyjson::dumps_dict(&d, &sw_proto::pyjson::DISK_STABLE).as_bytes());
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 0, "{j:?}");
+    assert_eq!(current_version(&t), "0.4.0");
+    assert_eq!(
+        j["rollback"]["steps"][1]["detail"]["version_dir"].as_str().map(|p| p.replace('\\', "/")),
+        Some(format!("{}/0.4.0", t.root().versions.display().to_string().replace('\\', "/")))
+    );
 }

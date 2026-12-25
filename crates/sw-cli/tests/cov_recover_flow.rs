@@ -1,0 +1,217 @@
+//! 0.5.3 覆蓋補測（sw-cli 一）：中斷後的 `recover_journal` 還原路徑與各失敗點。
+//!
+//! 先以中斷注入留下真實 journal，再製造單一失敗條件（備份被改、current 被改、config 被改、監管註冊失敗…），
+//! 斷言復原報告的 `ok`／`reason`／`message`、journal 是否保留、current 指標與復原期間的新增服務動作。
+
+mod support;
+
+use support::*;
+use sw_proto::pyjson::{dumps_dict, PyDict, PyValue, DISK_STABLE};
+
+fn health(version: &str) -> String {
+    format!(r#"{{"ok":true,"pid":5252,"version":"{version}","wal":{{"healthy":true}}}}"#)
+}
+
+fn crashed_at(point: &str) -> TestEnv {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+        .with_crash_at(point);
+    assert_eq!(t.run_from_bundle(&["setup"]).0, 137, "中斷注入必須留下交易 journal");
+    t
+}
+
+const POST_SWITCH: &str = "entries_switching:after_first_rename";
+const PRE_SWITCH: &str = "stop_supervisor:before_effect";
+
+fn acts(t: &TestEnv) -> Vec<String> {
+    t.service().actions().into_iter().map(|a| a.1).collect()
+}
+
+fn current_version(t: &TestEnv) -> String {
+    sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap().bundle_version
+}
+
+fn journal_step(t: &TestEnv) -> Option<String> {
+    t.journal_json().map(|j| j["step"].as_str().unwrap().to_string())
+}
+
+fn edit_journal(t: &TestEnv, f: impl FnOnce(&mut PyDict)) {
+    let path = t.install_root().join("install-journal.json");
+    let PyValue::Dict(mut d) = sw_proto::pyjson::loads(&std::fs::read_to_string(&path).unwrap()).unwrap() else {
+        panic!("journal 不是物件")
+    };
+    f(&mut d);
+    std::fs::write(path, dumps_dict(&d, &DISK_STABLE)).unwrap();
+}
+
+#[test]
+fn recover_post_switch_with_tampered_backup_refuses_and_keeps_everything() {
+    let t = crashed_at(POST_SWITCH);
+    let backup = t.backup_dir_of(&t.journal_json().unwrap());
+    std::fs::write(backup.join("config.yaml"), b"tampered").unwrap();
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!((report.error_code, report.reason.as_deref()), (Some("INTERNAL_ERROR"), Some("backup_incomplete")));
+    assert!(report.message.unwrap().starts_with("備份檔案雜湊不符："));
+    assert!(report.journal_kept);
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
+    assert_eq!(acts(&t), before, "備份不可信就不得動監管項");
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+#[test]
+fn recover_pre_switch_with_changed_current_and_no_backup_refuses() {
+    let t = crashed_at(PRE_SWITCH);
+    t.write_file(&t.root().current_file, br#"{"bundle_version":"9.9.9","dir":"versions/9.9.9"}"#);
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("backup_incomplete"));
+    assert_eq!(
+        report.message.as_deref(),
+        Some("尚未切換的 journal 卻發現安裝入口、current 或 config 已變更；沒有完整備份可供還原")
+    );
+    assert_eq!(report.from_step, "stop_supervisor");
+    assert_eq!(acts(&t), before);
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+    assert_eq!(current_version(&t), "9.9.9", "不明來源的 current 不得被改寫");
+}
+
+#[test]
+fn recover_refuses_when_daemon_presence_cannot_be_determined() {
+    let t = crashed_at(PRE_SWITCH);
+    t.procs().fail();
+    t.rpc().refuse_with(TestEnv::win_endpoint(), sw_pal::PalErrorKind::ConnectionRefused);
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!((report.error_code, report.reason.as_deref()), (Some("DEVICE_STILL_HELD"), Some("daemon_presence_unknown")));
+    assert!(report.message.unwrap().contains("無法確認 daemon 行程是否存在"));
+    assert_eq!(acts(&t), before, "狀態未知時不得切換或啟動任何版本");
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+}
+
+#[test]
+fn recover_pre_switch_releases_hold_restores_supervisor_and_clears_journal() {
+    let t = crashed_at(PRE_SWITCH);
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.from_step, "stop_supervisor");
+    assert!(!report.backup_used, "尚未切換不需要備份");
+    assert!(!report.journal_kept);
+    assert_eq!(report.restored["supervisor"]["mode"], "windows-task");
+    assert_eq!(report.restored["daemon_version"], "0.4.0");
+    assert_eq!(acts(&t)[before.len()..], ["release_autostart:true"]);
+    assert!(t.journal_json().is_none());
+    assert!(!t.install_root().join("install-journal.snapshot").exists(), "快照必須一併清除");
+    assert_eq!(current_version(&t), "0.4.0");
+}
+
+#[test]
+fn recover_refuses_when_config_snapshot_permissions_disagree_with_journal() {
+    let t = crashed_at(PRE_SWITCH);
+    edit_journal(&t, |d| {
+        if let Some(PyValue::Dict(o)) = d.0.get_mut("original") {
+            o.insert("config_original_metadata", PyValue::Str("uid=0;gid=0;mode=0600;mtime=1".into()));
+        }
+    });
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("snapshot_mismatch"));
+    assert_eq!(report.message.as_deref(), Some("原始 config snapshot owner/group/mode 與 journal 不一致"));
+    assert_eq!(acts(&t), before);
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+}
+
+#[test]
+fn recover_reports_restore_failed_when_a_file_cannot_be_replaced() {
+    let t = crashed_at(POST_SWITCH).with_fs_fault_replace_suffix(".restore.tmp");
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("restore_failed"));
+    assert!(report.message.unwrap().contains("fake replace fault"));
+    assert!(report.journal_kept);
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"), "還原失敗必須保留 journal 供重試");
+}
+
+#[test]
+fn recover_reports_failed_task_reregistration_and_keeps_journal() {
+    let t = crashed_at(POST_SWITCH);
+    let backup = t.backup_dir_of(&t.journal_json().unwrap());
+    let held = backup.join("registered.task.held.xml");
+    let t = t.with_command(
+        &["schtasks", "/Create", "/XML", &held.to_string_lossy(), "/TN", "serialwrap", "/F"],
+        1,
+        "",
+        "denied",
+    );
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("restore_verify_failed"));
+    assert!(report.message.unwrap().contains("還原 Windows 工作註冊失敗（rc=1）：denied"));
+    assert!(report.journal_kept);
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
+}
+
+#[test]
+fn recover_post_switch_fails_when_config_is_unreadable_during_recovery() {
+    let t = crashed_at(POST_SWITCH).with_config_rewritten_on_nth_read(3, b"supervision_mode: [unclosed\n");
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("config_read_failed"));
+    assert!(report.message.unwrap().contains("YamlError"));
+    assert_eq!(acts(&t), before);
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
+}
+
+#[test]
+fn recover_refuses_to_start_daemon_when_config_changed_right_before_start() {
+    // 還原完成、即將啟動舊 daemon 的前一刻 config 被別人改了：不得啟動，journal 保留。
+    let mut t = crashed_at(POST_SWITCH).with_config_changed_at("restore_config:before_start", b"supervision_mode: on-demand\n# changed\n");
+    t.clear_crash();
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    let j = json(&out);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(j["recovered_journal"]["ok"], false);
+    assert_eq!(j["recovered_journal"]["reason"], "restore_verify_failed");
+    assert!(
+        s(dict(&j, "recovered_journal"), "message").starts_with("啟動前 config 內容與 journal 不一致："),
+        "{j:?}"
+    );
+    assert!(t.process().spawns().is_empty(), "config 不一致時不得啟動 daemon");
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
+}
+
+#[test]
+fn recover_restores_install_where_config_never_existed() {
+    // 原始安裝沒有 config.yaml：復原後仍不得出現 config，journal 清除。
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+        .with_crash_at(PRE_SWITCH);
+    let _ = std::fs::remove_file(t.config_path());
+    assert_eq!(t.run_from_bundle(&["setup"]).0, 137);
+    let journal = t.journal_json().expect("必須有 journal");
+    assert_eq!(journal["original"]["config_existed"], false);
+    let report = t.recover().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(!t.config_path().exists(), "原本沒有的 config 不得被建出來");
+    assert!(t.journal_json().is_none());
+}
