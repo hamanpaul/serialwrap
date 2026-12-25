@@ -495,40 +495,58 @@ fn repository_root() -> PathBuf {
         .unwrap_or(cwd)
 }
 
+// 依據編排者裁決（2026-12-25，a4-win 第三段裁決 3）：
+// Windows 端主機監管項唯讀查詢允許重試，但只限「命令本身逾時且沒有任何輸出」
+// （`WindowsTaskCtl::query_task_recorded` 對應 `CapturedOutput::TimedOut` 產出的精確值 `"rc=-1 stderr=TIMEOUT"`），
+// 最多 3 次，每次重試皆印出原因；其餘失敗立即失敗。
+const WIN_TASK_QUERY_MAX_ATTEMPTS: usize = 3;
+const WIN_TASK_QUERY_PURE_TIMEOUT: &str = "rc=-1 stderr=TIMEOUT";
+
+fn query_windows_task_with_retry<F, S>(
+    label: &str,
+    edge: &str,
+    mut sleep_fn: S,
+    mut query_fn: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut() -> TaskQuery,
+    S: FnMut(Duration),
+{
+    for attempt in 1..=WIN_TASK_QUERY_MAX_ATTEMPTS {
+        match query_fn() {
+            TaskQuery::Running => return Ok(b"Running".to_vec()),
+            TaskQuery::NotRunning(state) => return Ok(format!("NotRunning:{state}").into_bytes()),
+            TaskQuery::NotFound => return Ok(b"NotFound".to_vec()),
+            TaskQuery::QueryFailed(error)
+                if error == WIN_TASK_QUERY_PURE_TIMEOUT && attempt < WIN_TASK_QUERY_MAX_ATTEMPTS =>
+            {
+                eprintln!(
+                    "handoff_stop: 查詢 Windows serialwrap 排程工作逾時且無任何輸出（{label}/{edge}，第 {attempt}/{WIN_TASK_QUERY_MAX_ATTEMPTS} 次：{error}），準備重試"
+                );
+                sleep_fn(Duration::from_millis(250));
+            }
+            TaskQuery::QueryFailed(error) => {
+                return Err(format!(
+                    "查詢 Windows serialwrap 排程工作失敗（{label}/{edge}，第 {attempt}/{WIN_TASK_QUERY_MAX_ATTEMPTS} 次）：{error}"
+                ));
+            }
+        }
+    }
+    unreachable!("重試迴圈必於最後一次結束")
+}
+
 fn host_supervisor_state(label: &str, edge: &str) -> Vec<u8> {
     let platform = sw_pal::native();
     let state = if platform.caps.native_device == sw_pal::DeviceBackendKind::Win {
         // Windows 的原生監管項是 Task Scheduler 工作；只查詢狀態，不呼叫變更命令。
-        // 以產品的唯讀 WindowsTaskCtl 查詢對應 \\serialwrap 工作，保留前後相同斷言；
-        // hosted VM 高負載下單次 schtasks 可能超過 5 秒 QUERY_TIMEOUT，僅對 TIMEOUT 重試。
-        let mut last_error = String::new();
-        let mut resolved = None;
-        for attempt in 0..6 {
-            match platform.service.query(&SupervisionMode::WindowsTask) {
-                TaskQuery::Running => {
-                    resolved = Some(b"Running".to_vec());
-                    break;
-                }
-                TaskQuery::NotRunning(state) => {
-                    resolved = Some(format!("NotRunning:{state}").into_bytes());
-                    break;
-                }
-                TaskQuery::NotFound => {
-                    resolved = Some(b"NotFound".to_vec());
-                    break;
-                }
-                TaskQuery::QueryFailed(error) if error.contains("TIMEOUT") && attempt + 1 < 6 => {
-                    last_error = error;
-                    thread::sleep(Duration::from_millis(250));
-                }
-                TaskQuery::QueryFailed(error) => {
-                    panic!("查詢 Windows serialwrap 排程工作失敗（{label}/{edge}）：{error}");
-                }
-            }
-        }
-        resolved.unwrap_or_else(|| {
-            panic!("查詢 Windows serialwrap 排程工作重試後仍逾時（{label}/{edge}）：{last_error}")
-        })
+        // 以產品的唯讀 WindowsTaskCtl 查詢對應 \\serialwrap 工作，保留前後相同斷言。
+        query_windows_task_with_retry(
+            label,
+            edge,
+            thread::sleep,
+            || platform.service.query(&SupervisionMode::WindowsTask),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
     } else {
         // Linux 的既有安全檢查維持唯讀比對正式 systemd unit 的 PID 與啟動時間。
         let output = Command::new("systemctl")
@@ -776,4 +794,68 @@ fn is_product_daemon_executable(pid: u32, exe: &Path, versions: &Path) -> bool {
         && args[2] == "-B"
         && Path::new(args[3].as_ref()).starts_with(versions)
         && Path::new(args[3].as_ref()).file_name().and_then(|name| name.to_str()) == Some("serialwrapd.py")
+}
+
+#[test]
+fn host_windows_task_query_retry_respects_ruling_3() {
+    // 1. 純逾時無輸出：前 2 次逾時、第 3 次成功 → 允許（恰呼叫 3 次，睡 2 次）。
+    let mut calls = 0usize;
+    let mut sleeps = 0usize;
+    let ok = query_windows_task_with_retry(
+        "t1",
+        "before",
+        |_| sleeps += 1,
+        || {
+            calls += 1;
+            if calls < 3 {
+                TaskQuery::QueryFailed(WIN_TASK_QUERY_PURE_TIMEOUT.to_string())
+            } else {
+                TaskQuery::NotFound
+            }
+        },
+    );
+    assert_eq!(ok.unwrap(), b"NotFound");
+    assert_eq!(calls, 3);
+    assert_eq!(sleeps, 2);
+
+    // 2. 純逾時超過上限（連續 3 次逾時）→ 立即失敗，不再做第 4 次。
+    let mut calls_cap = 0usize;
+    let mut sleeps_cap = 0usize;
+    let err = query_windows_task_with_retry(
+        "t2",
+        "before",
+        |_| sleeps_cap += 1,
+        || {
+            calls_cap += 1;
+            TaskQuery::QueryFailed(WIN_TASK_QUERY_PURE_TIMEOUT.to_string())
+        },
+    )
+    .expect_err("連續 3 次逾時必須失敗");
+    assert!(err.contains("rc=-1 stderr=TIMEOUT"), "{err}");
+    assert_eq!(calls_cap, 3, "最多嘗試 3 次");
+    assert_eq!(sleeps_cap, 2);
+
+    // 3. 其他失敗（即使訊息夾帶 TIMEOUT 字樣或非零 rc 有輸出）→ 立即失敗，零重試。
+    for non_pure in [
+        "rc=3 stderr=TIMEOUT",
+        "rc=-1 stderr=TIMEOUT extra output",
+        "rc=1 stderr=access denied",
+        "spawn failed",
+    ] {
+        let mut c = 0usize;
+        let mut s = 0usize;
+        let e = query_windows_task_with_retry(
+            "t3",
+            "after",
+            |_| s += 1,
+            || {
+                c += 1;
+                TaskQuery::QueryFailed(non_pure.to_string())
+            },
+        )
+        .expect_err("非純逾時失敗必須立即失敗");
+        assert!(e.contains(non_pure), "{e}");
+        assert_eq!(c, 1, "不得對 {non_pure:?} 重試");
+        assert_eq!(s, 0, "不得對 {non_pure:?} 睡眠等待重試");
+    }
 }

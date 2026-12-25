@@ -262,14 +262,21 @@ fn session_log_dir_create_error_matches_python_via_rpc() {
         let root = &root[1..root.len() - 1];
         let golden = pyjson::loads(include_str!("../../../contracts/golden/p7/windows_os_errors.json"))
             .expect("Python 3.12 Windows OSError golden");
-        let golden_msg = golden["log_dir_create_error"].as_str().unwrap();
-        if py_expected.replace(root, "<tmp>") == golden_msg {
-            assert_eq!(
-                error.message.replace(root, "<tmp>"),
-                golden_msg,
-                "同語系 Windows 的 session.log_start 應同時符合 golden"
-            );
-        }
+        let golden_msg = golden["log_dir_create_error"]
+            .as_str()
+            .expect("golden 須包含 log_dir_create_error 字串");
+        // golden 保留 WinError 碼前綴與路徑 repr 後綴的結構契約（中間文字依 Windows 語系由 FormatMessageW 產生），
+        // 避免條件式斷言淪為空斷言；完整語系逐字元比對以同機 Python os.makedirs 為權威。
+        let golden_suffix = ": '<tmp>\\\\not-a-directory'";
+        assert!(
+            golden_msg.starts_with("[WinError 183] ") && golden_msg.ends_with(golden_suffix),
+            "golden log_dir_create_error 結構契約異常：{golden_msg:?}"
+        );
+        let normalized = error.message.replace(root, "<tmp>");
+        assert!(
+            normalized.starts_with("[WinError 183] ") && normalized.ends_with(golden_suffix),
+            "session.log_start 錯誤應維持與 golden 相同的 WinError 碼與路徑 repr 後綴：{normalized:?}"
+        );
         assert_eq!(
             error.message, py_expected,
             "session.log_start 的 os.makedirs 應保留同機 Python WinError、訊息與 filename repr"
@@ -396,13 +403,17 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
     let fs: Fs = Arc::new(Mutex::new(BTreeMap::new()));
     let f = Arc::clone(&fs);
     let d = dev.clone();
+    let feeder_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let feeder_slot = Arc::clone(&feeder_handle);
     dev.on_tx_match(
         "SW_XFER_",
         Box::new(move |line: &[u8]| {
             let cmd = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
             let w = words(&cmd);
             if w.first().map(String::as_str) == Some("printf") && w.iter().any(|x| x == "<") {
-                // 大檔 pull：背景 thread 分段送出，間隔留給原生 Windows reader 排空 RX；總回應仍超過 RX 視窗。
+                // 大檔 pull：FakeDevice 沒有 baudrate 限速，而產品 collect_until_prompt 以 PULL_POLL_SLICE（250 ms）
+                // 輪詢搬移 RX 視窗（131072 字元，詳見 crates/sw-core/src/file_transfer.rs 設計取捨）；
+                // 故背景 thread 分段送出並等 reader 讀空，模擬實體序列埠流速，總回應仍超過 RX 視窗。
                 let at = w.iter().position(|x| x == "<").expect("pull 命令含 <");
                 let data = f.lock().unwrap().get(&w[at + 1]).cloned().unwrap_or_default();
                 let b64 = t::b64encode(&data);
@@ -414,11 +425,9 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
                 let full = format!("{}\r\n{body}{}\r\nroot@t:/# ", t::SENTINEL_BEGIN, t::SENTINEL_END);
                 let full_bytes = full.into_bytes();
                 let dev_thread = d.clone();
-                std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     for chunk in full_bytes.chunks(8192) {
                         dev_thread.push_rx(chunk);
-                        // 等 reader 讀走本塊並留給緩慢插樁環境的 collect_until_prompt 輪詢排空，
-                        // 避免以遠高於視窗搬移速度盲灌而把開頭 SW_XFER_BEGIN 修剪掉。
                         let wait_limit =
                             std::time::Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
                         while dev_thread.rx_bytes_pending() > 0
@@ -426,9 +435,16 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
                         {
                             std::thread::sleep(std::time::Duration::from_millis(10));
                         }
+                        assert_eq!(
+                            dev_thread.rx_bytes_pending(),
+                            0,
+                            "背景餵流等待 reader 讀空逾時（仍殘留 {} bytes）",
+                            dev_thread.rx_bytes_pending()
+                        );
                         std::thread::sleep(std::time::Duration::from_millis(150));
                     }
                 });
+                *feeder_slot.lock().unwrap() = Some(handle);
                 return Vec::new();
             }
             format!("{}root@t:/# ", mini_shell(&f, &cmd)).into_bytes()
@@ -444,6 +460,9 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
         "file.pull",
         &format!(r#"{{"selector":"COM0","remote_path":"/tmp/large.bin","local_path":{}}}"#, json_string(&out)),
     );
+    if let Some(handle) = feeder_handle.lock().unwrap().take() {
+        handle.join().expect("大檔 pull 背景餵流執行緒不得逾時或 panic");
+    }
     assert_eq!(keys(&r), ["ok", "bytes", "md5", "local_path", "version"], "{}", wire(&r));
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)));
     assert_eq!(r.get("bytes"), Some(&PyValue::Int(PyInt::Small(data.len() as i128))));

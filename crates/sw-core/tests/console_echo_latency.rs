@@ -4,15 +4,33 @@
 #![cfg(feature = "test-fakes")]
 mod support;
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use support::*;
+use sw_core::resources::MAILBOX_DATA_CHUNKS_CAP;
 use sw_core::session_core::SessionRequest;
+use sw_proto::constants::CONSOLE_HUB_PENDING_EVENTS;
 use sw_proto::pyjson::PyValue;
 
 /// 本檔的實時延遲測試串行執行，避免 1 MiB/s 輸入洪流測試與 10 ms 按鍵回顯 SLO 測試在同一 binary 內互搶 CPU。
 static LATENCY_SERIAL: Mutex<()> = Mutex::new(());
+
+/// 一般 CI（非插樁）下輸入洪流期間的 `get_state` p99 延遲門檻（一毫秒都不改；2026-12-25 編排者裁決 1／T9）。
+const CONTROL_FLOOD_P99_LIMIT: Duration = Duration::from_millis(20);
+/// 單筆控制要求等待回應的硬性逾時上限。
+const CONTROL_FLOOD_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// 覆蓋率量測執行端（`scripts/rust/coverage_v053/runner.py`）設定的環境變數；一般 CI 不設。
+const COVERAGE_INSTRUMENTED_ENV: &str = "SW_COVERAGE_INSTRUMENTED";
+
+fn is_coverage_instrumented_val(val: Option<&str>) -> bool {
+    val == Some("1")
+}
+
+fn is_coverage_instrumented() -> bool {
+    is_coverage_instrumented_val(std::env::var(COVERAGE_INSTRUMENTED_ENV).ok().as_deref())
+}
 
 fn p99(mut v: Vec<Duration>) -> Duration {
     v.sort();
@@ -23,6 +41,276 @@ fn latency_summary(mut v: Vec<Duration>) -> (Duration, Duration, Duration, Durat
     v.sort();
     let at = |num: usize, den: usize| v[(v.len() * num / den).min(v.len() - 1)];
     (at(50, 100), at(95, 100), at(99, 100), *v.last().unwrap())
+}
+
+#[derive(Debug, Clone)]
+struct FloodControlObservation {
+    latencies: Vec<Duration>,
+    expected_requests: usize,
+    responded_requests: usize,
+    timed_out_requests: usize,
+    max_data_while_waiting: u64,
+    max_data_backlog: usize,
+    max_hub_pending: u64,
+    max_tx_in_flight: u64,
+    flood_chunks_sent: u64,
+    enqueued_bytes: u64,
+    tx_bytes: usize,
+    /// 覆蓋率量測模式（T9）：在 data lane 滿載＋ConsoleHub pending 達上限下的確定性背壓與控制優先權觀測。
+    /// `(burst_data_backlog, burst_hub_pending, burst_ctrl_witness, burst_ctrl_backlog)`。
+    saturated_check: Option<(usize, u64, u64, usize)>,
+}
+
+/// 依 2026-12-25 編排者裁決 1（T9）判定輸入洪流下的控制回應結果：
+/// - 一般建置（`instrumented == false`）：照舊以絕對毫秒門檻（`p99 <= p99_limit`）與每筆成功回應判定。
+/// - 覆蓋率量測建置（`instrumented == true`，由量測工具設 `SW_COVERAGE_INSTRUMENTED=1`）：
+///   改判可計數事實（每筆控制要求都有回應、零逾時、`data_while_waiting <= 1` 保有控制優先權、
+///   在途洪流項目數受產品有界上限節制、滿載洪流下控制要求仍不被 data 搶先且洪流確實經過 hub→actor→TX），
+///   延遲數字照印。
+fn evaluate_flood_control_verdict(
+    obs: &FloodControlObservation,
+    instrumented: bool,
+    p99_limit: Duration,
+) -> Result<String, String> {
+    if obs.responded_requests != obs.expected_requests || obs.timed_out_requests > 0 {
+        return Err(format!(
+            "輸入洪流期間控制要求未全數回應：responded={}/{} timed_out={}",
+            obs.responded_requests, obs.expected_requests, obs.timed_out_requests
+        ));
+    }
+    if obs.latencies.len() != obs.expected_requests {
+        return Err(format!(
+            "延遲樣本筆數不符：{} != {}",
+            obs.latencies.len(),
+            obs.expected_requests
+        ));
+    }
+    let (p50, p95, p, max) = latency_summary(obs.latencies.clone());
+    let summary = format!(
+        "輸入洪流下 get_state p99={p:?}（p50={p50:?} p95={p95:?} max={max:?}；responded={}/{} timed_out={} \
+         max_data_while_waiting={} max_data_backlog={}/{} max_hub_pending={}/{} max_tx_in_flight={}/1 \
+         flood_chunks={} enqueued_bytes={} tx_bytes={} saturated={:?}）",
+        obs.responded_requests,
+        obs.expected_requests,
+        obs.timed_out_requests,
+        obs.max_data_while_waiting,
+        obs.max_data_backlog,
+        MAILBOX_DATA_CHUNKS_CAP,
+        obs.max_hub_pending,
+        CONSOLE_HUB_PENDING_EVENTS,
+        obs.max_tx_in_flight,
+        obs.flood_chunks_sent,
+        obs.enqueued_bytes,
+        obs.tx_bytes,
+        obs.saturated_check,
+    );
+    if !instrumented {
+        if p > p99_limit {
+            return Err(format!("{summary}；超過一般建置門檻 {p99_limit:?}"));
+        }
+        return Ok(summary);
+    }
+    // 覆蓋率插樁模式：驗證可計數產品不變量，不放寬一般 CI 的毫秒門檻。
+    if obs.flood_chunks_sent == 0 || obs.enqueued_bytes == 0 || obs.tx_bytes == 0 {
+        return Err(format!("輸入洪流未實際進入產品管線：{summary}"));
+    }
+    if obs.max_data_while_waiting > 1 {
+        return Err(format!(
+            "控制要求在 mailbox 等待期間遭超過 1 筆 data 超越（control 優先權退化）：{summary}"
+        ));
+    }
+    if obs.max_data_backlog > MAILBOX_DATA_CHUNKS_CAP {
+        return Err(format!(
+            "mailbox data lane 積壓超過產品上限 {MAILBOX_DATA_CHUNKS_CAP}：{summary}"
+        ));
+    }
+    if obs.max_hub_pending > CONSOLE_HUB_PENDING_EVENTS as u64 {
+        return Err(format!(
+            "ConsoleHub pending 超過產品上限 {CONSOLE_HUB_PENDING_EVENTS}：{summary}"
+        ));
+    }
+    if obs.max_tx_in_flight > 1 {
+        return Err(format!(
+            "human TX pump 在途筆數超過單筆上限 1：{summary}"
+        ));
+    }
+    let Some((sat_data, sat_pending, sat_witness, sat_ctrl_backlog)) = obs.saturated_check else {
+        return Err(format!("量測模式缺少滿載背壓與控制優先權驗證：{summary}"));
+    };
+    if sat_data != MAILBOX_DATA_CHUNKS_CAP {
+        return Err(format!(
+            "滿載洪流應恰好填滿 data lane（{MAILBOX_DATA_CHUNKS_CAP}），實測 {sat_data}：{summary}"
+        ));
+    }
+    if sat_pending > CONSOLE_HUB_PENDING_EVENTS as u64 {
+        return Err(format!(
+            "滿載洪流下 ConsoleHub pending 超過產品上限 {CONSOLE_HUB_PENDING_EVENTS}（實測 {sat_pending}）：{summary}"
+        ));
+    }
+    if sat_pending == 0 {
+        return Err(format!("滿載洪流未觸及 ConsoleHub pending 背壓：{summary}"));
+    }
+    if sat_witness > 1 {
+        return Err(format!(
+            "滿載洪流下控制要求遭 {sat_witness} 筆 data 超越（control 優先權失效）：{summary}"
+        ));
+    }
+    if sat_ctrl_backlog < 100 {
+        return Err(format!(
+            "滿載驗證的控制要求未在 data lane 深度積壓下分派（backlog={sat_ctrl_backlog}）：{summary}"
+        ));
+    }
+    Ok(summary)
+}
+
+fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -> FloodControlObservation {
+    let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let c1 = rig.attach_pty_console("c1");
+    let hub_status = rig.hub_status();
+    let probe = rig.actor_probe();
+    let req_before = probe.entries("Request").len();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flood_chunks = Arc::new(AtomicU64::new(0));
+    let flood = {
+        let c1 = c1.clone();
+        let stop = stop.clone();
+        let flood_chunks = flood_chunks.clone();
+        std::thread::spawn(move || {
+            // 約 1 MiB/s：每 8 ms 8 KiB
+            let chunk = vec![b'f'; 8192];
+            while !stop.load(Ordering::Relaxed) {
+                c1.push_input(&chunk);
+                flood_chunks.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        })
+    };
+
+    let mut lat = Vec::with_capacity(rounds);
+    let mut responded = 0usize;
+    let mut timed_out = 0usize;
+    let mut max_data_backlog = 0usize;
+    let mut max_hub_pending = 0u64;
+    let mut max_tx_in_flight = 0u64;
+
+    for _ in 0..rounds {
+        let t = Instant::now();
+        let rx = rig.request_async(SessionRequest::GetState);
+        match rx.recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT) {
+            Ok(Ok(resp)) => {
+                let state = resp
+                    .get("session")
+                    .and_then(|v| match v {
+                        PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
+                        _ => None,
+                    });
+                assert_eq!(state, Some("READY"), "洪流期間 GetState 回應狀態須為 READY：{resp:?}");
+                lat.push(t.elapsed());
+                responded += 1;
+            }
+            Ok(Err(err)) => panic!("洪流期間 GetState 回傳錯誤：{err:?}"),
+            Err(_) => {
+                timed_out += 1;
+            }
+        }
+        max_data_backlog = max_data_backlog.max(rig.data_backlog());
+        max_hub_pending = max_hub_pending.max(hub_status.pending.load(Ordering::Acquire));
+        max_tx_in_flight = max_tx_in_flight.max(hub_status.human_tx_pump_in_flight.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    flood.join().unwrap();
+
+    let entries = probe.entries("Request");
+    let flood_entries = &entries[req_before.min(entries.len())..];
+    assert!(
+        flood_entries.len() >= responded,
+        "探針紀錄的 Request 筆數（{}）少於已完成筆數（{responded}）",
+        flood_entries.len()
+    );
+    let max_data_while_waiting = flood_entries
+        .iter()
+        .map(|entry| entry.data_while_waiting)
+        .max()
+        .unwrap_or(0);
+    let enqueued_bytes = hub_status.console_input_bytes_enqueued.load(Ordering::Acquire);
+    let tx_bytes = rig.dev.tx_len();
+
+    // T9 量測模式：暫停 actor 後灌入超過 data lane＋hub pending 總和的洪流，確定性驗證：
+    // (1) ConsoleHub 在 pending 達 CONSOLE_HUB_PENDING_EVENTS 時暫停讀取（不超限）；
+    // (2) Mailbox::recv_next 在 data lane 1024/1024 滿載時仍優先分派控制請求（data_while_waiting <= 1）。
+    let saturated_check = if include_saturated_check {
+        let pause = rig.pause_before_event("Request");
+        let hold_rx = rig.request_async(SessionRequest::GetState);
+        pause
+            .entered
+            .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+            .expect("actor 須於安全網內進入 Request 暫停點");
+
+        // 每次 ConsoleHub 最多讀 8192 bytes；推入足夠填滿 1024（data lane）＋64（hub pending）＋32（超額）塊。
+        let burst_chunks = MAILBOX_DATA_CHUNKS_CAP + CONSOLE_HUB_PENDING_EVENTS + 32;
+        c1.push_input(&vec![b'g'; 8192 * burst_chunks]);
+
+        let wait_limit = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+        while (rig.data_backlog() < MAILBOX_DATA_CHUNKS_CAP
+            || hub_status.pending.load(Ordering::Acquire) < CONSOLE_HUB_PENDING_EVENTS as u64)
+            && Instant::now() < wait_limit
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // 多等 hub 跑完至少兩輪，若產品拿掉 CONSOLE_HUB_PENDING_EVENTS 上限，額外 32 塊必會衝破上限。
+        let loops_at_full = hub_status.loops.load(Ordering::Acquire);
+        let settle_loop_limit = Instant::now() + Duration::from_millis(200);
+        while hub_status.loops.load(Ordering::Acquire) < loops_at_full + 2
+            && Instant::now() < settle_loop_limit
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sat_data = rig.data_backlog();
+        let sat_pending = hub_status.pending.load(Ordering::Acquire);
+
+        let before_ctrl = probe.entries("Request").len();
+        let ctrl_rx = rig.request_async(SessionRequest::GetState);
+        let _ = pause.resume.send(());
+        let _ = hold_rx
+            .recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT)
+            .expect("暫停解除後 hold GetState 須回應")
+            .expect("hold GetState 不得回錯");
+        let ctrl_resp = ctrl_rx
+            .recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT)
+            .expect("滿載洪流下 GetState 不得逾時")
+            .expect("滿載洪流下 GetState 不得回錯");
+        let ctrl_state = ctrl_resp.get("session").and_then(|v| match v {
+            PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
+            _ => None,
+        });
+        assert_eq!(ctrl_state, Some("READY"), "滿載洪流下 GetState 須為 READY：{ctrl_resp:?}");
+
+        let after_entries = probe.entries("Request");
+        let ctrl_entry = after_entries
+            .get(before_ctrl)
+            .expect("滿載洪流下的 GetState 須留下探針紀錄");
+        Some((sat_data, sat_pending, ctrl_entry.data_while_waiting, ctrl_entry.data_backlog))
+    } else {
+        None
+    };
+
+    FloodControlObservation {
+        latencies: lat,
+        expected_requests: rounds,
+        responded_requests: responded,
+        timed_out_requests: timed_out,
+        max_data_while_waiting,
+        max_data_backlog,
+        max_hub_pending,
+        max_tx_in_flight,
+        flood_chunks_sent: flood_chunks.load(Ordering::Relaxed),
+        enqueued_bytes,
+        tx_bytes,
+        saturated_check,
+    }
 }
 
 /// 一個按鍵樣本：必須先經 UART TX（DUT 收到該 byte），console 才可接受回顯；本地回顯（line mode）不算。
@@ -108,33 +396,86 @@ fn console_echo_sample_rejects_local_echo() {
 #[test]
 fn console_input_flood_keeps_control_latency() {
     let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
-    let c1 = rig.attach_pty_console("c1");
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flood = {
-        let c1 = c1.clone();
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            // 約 1 MiB/s：每 8 ms 8 KiB
-            let chunk = vec![b'f'; 8192];
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                c1.push_input(&chunk);
-                std::thread::sleep(Duration::from_millis(8));
-            }
-        })
-    };
-    let mut lat = Vec::new();
-    for _ in 0..100 {
-        let t = Instant::now();
-        let _ = rig.get_state();
-        lat.push(t.elapsed());
-        std::thread::sleep(Duration::from_millis(10));
+    let instrumented = is_coverage_instrumented();
+    let obs = run_console_input_flood_probe(100, instrumented);
+    match evaluate_flood_control_verdict(&obs, instrumented, CONTROL_FLOOD_P99_LIMIT) {
+        Ok(summary) => {
+            // 裁決 1：覆蓋率量測模式下延遲數字照印（一般模式印出亦無害，供診斷）。
+            eprintln!("[T9 instrumented={instrumented}] {summary}");
+        }
+        Err(msg) => panic!("{msg}"),
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    flood.join().unwrap();
-    let (p50, p95, p, max) = latency_summary(lat);
+}
+
+/// 2026-12-25 編排者裁決 1（T9）回歸測試：
+/// 1. 未設定 `SW_COVERAGE_INSTRUMENTED=1` 時仍以毫秒門檻判定（把門檻設為 0 必紅）。
+/// 2. 覆蓋率量測模式照印延遲數字並驗證所有可計數事實，任一產品不變量被破壞皆轉紅。
+#[test]
+fn console_input_flood_uninstrumented_enforces_ms_threshold() {
+    let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!is_coverage_instrumented_val(None));
+    assert!(!is_coverage_instrumented_val(Some("")));
+    assert!(!is_coverage_instrumented_val(Some("0")));
+    assert!(!is_coverage_instrumented_val(Some("true")));
+    assert!(is_coverage_instrumented_val(Some("1")));
+    if std::env::var_os(COVERAGE_INSTRUMENTED_ENV).is_none() {
+        assert!(!is_coverage_instrumented(), "未設環境變數時不得進入量測模式");
+    }
+
+    let obs = run_console_input_flood_probe(10, true);
+    // 一般模式：把門檻設成 0 ms 必紅（證明未設環境變數時仍確實以毫秒門檻判定）。
+    let zero_err = evaluate_flood_control_verdict(&obs, false, Duration::ZERO)
+        .expect_err("一般建置模式把毫秒門檻設成 0 必須失敗");
     assert!(
-        p <= Duration::from_millis(20),
-        "輸入洪流下 get_state p99={p:?}（p50={p50:?} p95={p95:?} max={max:?}）"
+        zero_err.contains("超過一般建置門檻"),
+        "失敗訊息須標明超過毫秒門檻：{zero_err}"
     );
+
+    // 量測模式：即使毫秒門檻傳 0 仍改判可計數事實並照印延遲數字。
+    let summary = evaluate_flood_control_verdict(&obs, true, Duration::ZERO)
+        .expect("真實洪流下可計數事實應通過");
+    for needle in ["p50=", "p95=", "p99=", "max="] {
+        assert!(summary.contains(needle), "量測模式摘要缺少 {needle}：{summary}");
+    }
+
+    // 量測模式負對照：任一可計數不變量不成立必紅。
+    let mut bad_timeout = obs.clone();
+    bad_timeout.timed_out_requests = 1;
+    assert!(evaluate_flood_control_verdict(&bad_timeout, true, Duration::ZERO).is_err());
+
+    let mut bad_missing = obs.clone();
+    bad_missing.responded_requests -= 1;
+    assert!(evaluate_flood_control_verdict(&bad_missing, true, Duration::ZERO).is_err());
+
+    let mut bad_witness = obs.clone();
+    bad_witness.max_data_while_waiting = 2;
+    assert!(evaluate_flood_control_verdict(&bad_witness, true, Duration::ZERO).is_err());
+
+    let mut bad_backlog = obs.clone();
+    bad_backlog.max_data_backlog = MAILBOX_DATA_CHUNKS_CAP + 1;
+    assert!(evaluate_flood_control_verdict(&bad_backlog, true, Duration::ZERO).is_err());
+
+    let mut bad_pending = obs.clone();
+    bad_pending.max_hub_pending = CONSOLE_HUB_PENDING_EVENTS as u64 + 1;
+    assert!(evaluate_flood_control_verdict(&bad_pending, true, Duration::ZERO).is_err());
+
+    let mut bad_tx_flight = obs.clone();
+    bad_tx_flight.max_tx_in_flight = 2;
+    assert!(evaluate_flood_control_verdict(&bad_tx_flight, true, Duration::ZERO).is_err());
+
+    let mut bad_no_enqueue = obs.clone();
+    bad_no_enqueue.enqueued_bytes = 0;
+    assert!(evaluate_flood_control_verdict(&bad_no_enqueue, true, Duration::ZERO).is_err());
+
+    let mut bad_no_tx = obs.clone();
+    bad_no_tx.tx_bytes = 0;
+    assert!(evaluate_flood_control_verdict(&bad_no_tx, true, Duration::ZERO).is_err());
+
+    let mut bad_sat_witness = obs.clone();
+    bad_sat_witness.saturated_check = Some((MAILBOX_DATA_CHUNKS_CAP, CONSOLE_HUB_PENDING_EVENTS as u64, 2, 1024));
+    assert!(evaluate_flood_control_verdict(&bad_sat_witness, true, Duration::ZERO).is_err());
+
+    let mut bad_sat_pending = obs.clone();
+    bad_sat_pending.saturated_check = Some((MAILBOX_DATA_CHUNKS_CAP, CONSOLE_HUB_PENDING_EVENTS as u64 + 1, 0, 1024));
+    assert!(evaluate_flood_control_verdict(&bad_sat_pending, true, Duration::ZERO).is_err());
 }
