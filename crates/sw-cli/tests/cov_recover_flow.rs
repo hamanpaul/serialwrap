@@ -365,3 +365,159 @@ fn recover_reports_config_that_appeared_although_the_original_install_had_none()
     assert_eq!(s(dict(&j, "recovered_journal"), "message"), "原始安裝沒有 config.yaml，但回復後檔案仍存在");
     assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
 }
+
+// ---- 舊格式 journal 與帶 previous 的 current -------------------------------------------------------
+
+fn crashed_without_config_at(point: &str) -> TestEnv {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+        .with_crash_at(point);
+    let _ = std::fs::remove_file(t.config_path());
+    assert_eq!(t.run_from_bundle(&["setup"]).0, 137);
+    t
+}
+
+#[test]
+fn legacy_journal_of_an_install_without_config_recovers_without_creating_one() {
+    // 舊格式沒有 config_written_existed：原始沒有 config 且沒有寫入後的雜湊／權限，視為「寫入後仍不存在」。
+    let t = crashed_without_config_at(PRE_SWITCH);
+    edit_journal(&t, |d| {
+        if let Some(PyValue::Dict(original)) = d.0.get_mut("original") {
+            original.0.shift_remove("config_written_existed");
+        }
+    });
+    let report = t.recover().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert!(!t.config_path().exists(), "原本沒有的 config 不得被建出來");
+    assert!(t.journal_json().is_none());
+}
+
+#[test]
+fn legacy_journal_with_an_unrecorded_written_config_state_is_refused() {
+    // 有原始 config 卻沒有「寫入後」的任何紀錄：無法確認 config 的擁有者，保留 journal。
+    let t = crashed_at(PRE_SWITCH);
+    edit_journal(&t, |d| {
+        if let Some(PyValue::Dict(original)) = d.0.get_mut("original") {
+            original.0.shift_remove("config_written_existed");
+            original.0.shift_remove("config_written_sha256");
+            original.0.shift_remove("config_written_metadata");
+        }
+    });
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("config_ownership_unknown"));
+    assert!(report.message.as_deref().unwrap_or("").contains("journal 未記錄"), "{report:?}");
+    assert_eq!(acts(&t), before);
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+}
+
+#[test]
+fn recovery_keeps_the_previous_release_pointer_of_the_original_install() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.3.0")
+        .with_installed("0.4.0")
+        .with_current("0.4.0", Some("0.3.0"))
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+        .with_crash_at(POST_SWITCH);
+    assert_eq!(t.run_from_bundle(&["setup"]).0, 137);
+    let original = std::fs::read(t.root().current_file).unwrap();
+    let journal = t.journal_json().unwrap();
+    assert_eq!(journal["original"]["current"]["previous"]["bundle_version"], "0.3.0", "journal 必須記下原本的 previous");
+    let report = t.recover().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(std::fs::read(t.root().current_file).unwrap(), original, "current-release.json（含 previous）必須逐位元組回到原值");
+}
+
+#[test]
+fn recover_pre_switch_reports_unreadable_install_state_as_incomplete_snapshot() {
+    let t = crashed_at(PRE_SWITCH);
+    t.write_file(&t.root().current_file, b"{x");
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("snapshot_incomplete"));
+    assert!(report.message.as_deref().unwrap_or("").contains("current-release.json"), "{report:?}");
+    assert_eq!(acts(&t), before);
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
+}
+
+#[test]
+fn recover_post_switch_fails_when_config_becomes_unreadable_right_after_the_ownership_check() {
+    let t = crashed_at(POST_SWITCH).with_config_rewritten_on_nth_read(2, b"supervision_mode: [unclosed\n");
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.reason.as_deref(), Some("config_read_failed"));
+    assert!(report.message.as_deref().unwrap_or("").contains("YamlError"), "{report:?}");
+    assert_eq!(acts(&t), before);
+}
+
+#[test]
+fn recover_reports_journal_cleanup_failure_after_a_successful_restore() {
+    // 還原本身成功，但最後移除 journal 失敗：必須回報，不得宣稱已清乾淨。
+    let probe = crashed_at(POST_SWITCH);
+    let journal = probe.install_root().join("install-journal.json");
+    let mut t = probe.with_hook_at("restore_supervisor_and_daemon:after_registration", move || {
+        let _ = std::fs::remove_file(&journal);
+        std::fs::create_dir_all(journal.join("keep")).unwrap();
+    });
+    t.clear_crash();
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    let j = json(&out);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(j["recovered_journal"]["reason"], "journal_cleanup_failed");
+    assert_eq!(j["recovered_journal"]["ok"], false);
+    assert_eq!(current_version(&t), "0.4.0", "還原已完成");
+}
+
+#[test]
+fn recover_restores_symlink_entries_of_a_posix_install() {
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_systemd(true)
+        .with_var("USER", "alice")
+        .with_supervisor_state("systemd-user", true, true)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+        .with_crash_at(POST_SWITCH);
+    let root = t.root();
+    // 穩定入口改成指向 0.4.0 版本檔的 symlink（POSIX 的實際佈局）。
+    for name in &root.entry_names {
+        let entry = root.bin.join(name);
+        let _ = std::fs::remove_file(&entry);
+        std::os::unix::fs::symlink(root.versions.join("0.4.0").join("bin").join(name), &entry).unwrap();
+    }
+    assert_eq!(t.run_from_bundle(&["setup"]).0, 137);
+    // 中斷時入口已有一個被切到新版：確認真的被動過，才有「還原」可言。
+    let moved = root.entry_names.iter().any(|name| {
+        std::fs::read_link(root.bin.join(name)).map(|target| target != root.versions.join("0.4.0").join("bin").join(name)).unwrap_or(true)
+    });
+    assert!(moved, "中斷注入點應發生在入口切換之後");
+    let report = t.recover().unwrap();
+    assert!(report.ok, "{report:?}");
+    for name in &root.entry_names {
+        assert_eq!(
+            std::fs::read_link(root.bin.join(name)).unwrap(),
+            root.versions.join("0.4.0").join("bin").join(name),
+            "{name} 必須還原成指向 0.4.0 的 symlink"
+        );
+        assert!(!root.bin.join(format!("{name}.restore.tmp")).exists(), "不得殘留暫存連結");
+    }
+}

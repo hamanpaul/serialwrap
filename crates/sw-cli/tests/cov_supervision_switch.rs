@@ -304,3 +304,30 @@ fn switch_reports_config_that_becomes_unreadable_while_resolving_endpoints_or_re
     assert_eq!((s(&j, "error_code"), s(&j, "phase"), s(&j, "previous_mode")), ("INTERNAL_ERROR", "supervision_set_reconcile", "windows-task"));
     assert!(s(&j, "message").contains("YamlError"), "{j:?}");
 }
+
+#[test]
+fn switch_reports_failed_hard_stop_after_a_handoff_the_daemon_never_honours() {
+    let base = TestEnv::posix()
+        .with_systemd(true)
+        .with_var("USER", "alice")
+        .with_supervisor_state("systemd-user", true, true);
+    let ep = base.default_socket();
+    let t = base.with_daemon_alive_forever(&ep, 4242);
+    t.rpc().respond(
+        &t.isolated_endpoint(&ep),
+        "daemon.handoff_stop",
+        r#"{"ok":true,"stopping":true,"handoff_token":"0123456789abcdef0123456789abcdef"}"#,
+    );
+    t.service().respond(refusal("systemd-user", "hold_autostart", true));
+    t.service().respond(refusal("systemd-user", "hard_stop", false));
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "reason"), s(&j, "message"), s(&j, "phase"), s(&j, "previous_mode")),
+        ("INTERNAL_ERROR", "autostart_hold_unverified", "service refused", "supervision_set_safety_check", "systemd-user")
+    );
+    assert!(acts(&t).iter().any(|a| a == "hard_stop"), "必須真的嘗試過 hard stop：{:?}", acts(&t));
+    assert!(acts(&t).iter().any(|a| a.starts_with("release_autostart")), "失敗後必須撤銷 hold：{:?}", acts(&t));
+    assert!(!hold_file(&t).exists(), "撤銷成功後 hold 紀錄必須清掉");
+}
