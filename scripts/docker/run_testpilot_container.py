@@ -731,7 +731,11 @@ def _list_tmux_sessions(env: dict[str, str]) -> tuple[list[str], str | None]:
     if cp.returncode == 0:
         return [ln.strip() for ln in (cp.stdout or "").splitlines() if ln.strip()], None
     err = (cp.stderr or "").strip()
-    if "no server running" in err or "No such file or directory" in err or "error connecting to" in err:
+    # tmux 3.x 的實際訊息：殘留 socket 為「no server running on <路徑>」、socket 不存在為「error connecting to <路徑>
+    # (No such file or directory)」。同樣以 error connecting to 開頭的 Permission denied 等代表看不到，不得當成沒有。
+    if err.startswith("no server running on ") or (
+        err.startswith("error connecting to ") and err.endswith("(No such file or directory)")
+    ):
         return [], None
     return [], f"tmux ls 失敗（rc={cp.returncode}）：{err or '(無訊息)'}"
 

@@ -688,11 +688,36 @@ def test_reset_fails_when_residual_tmux_session_cannot_be_killed(monkeypatch, tm
 
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
-def test_reset_fails_when_tmux_listing_is_unreadable(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "error connecting to /tmp/t/tmux-1000/default (Permission denied)",
+        "error connecting to /tmp/t/tmux-1000/default (Connection timed out)",
+        "boom: permission denied",
+        "",
+    ],
+)
+def test_reset_fails_when_tmux_listing_is_unreadable(monkeypatch, tmp_path: Path, stderr: str):
+    """列不出 session 不等於沒有 session（V053-4beb6ca-1）；前兩筆是 tmux 3.4 真實訊息的格式。"""
     work, env, started, reset = _reset_fixture(monkeypatch, tmp_path)
-    (tmp_path / "fakebin" / "tmux").write_text("#!/bin/bash\necho 'boom: permission denied' >&2\nexit 1\n", encoding="utf-8")
+    (tmp_path / "fakebin" / "tmux").write_text(f"#!/bin/bash\necho '{stderr}' >&2\nexit 1\n", encoding="utf-8")
     problems = reset()
     assert problems and started == [], problems
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "no server running on /tmp/t/tmux-1000/default",
+        "error connecting to /tmp/t/tmux-1000/default (No such file or directory)",
+    ],
+)
+def test_reset_accepts_only_messages_that_prove_no_server(monkeypatch, tmp_path: Path, stderr: str):
+    _work, _env, started, reset = _reset_fixture(monkeypatch, tmp_path)
+    (tmp_path / "fakebin" / "tmux").write_text(f"#!/bin/bash\necho '{stderr}' >&2\nexit 1\n", encoding="utf-8")
+    assert reset() == [] and started == ["boards", "daemon"]
 
 
 @pytest.mark.posix_only
@@ -727,7 +752,7 @@ def test_reset_fails_when_board_home_cannot_be_removed(monkeypatch, tmp_path: Pa
 
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
-@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受目錄權限限制，無法製造刪不掉的殘檔")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root 不受目錄權限限制，無法製造刪不掉的殘檔")
 def test_reset_fails_for_real_read_only_leftover_in_board_home(monkeypatch, tmp_path: Path):
     work, env, started, reset = _reset_fixture(monkeypatch, tmp_path)
     sub = work / "dut-home-1" / "ro"
