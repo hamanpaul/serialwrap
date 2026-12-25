@@ -28,17 +28,19 @@ pub struct PtySlaveRef {
 
 /// 保持 PTY slave 開啟的 keepalive（daemon 同時持有 master 與 slave，避免閒置時 master 一直 EOF；arch §4.7）。
 ///
-/// 計畫 C1：`_watch` 是 console 持有者事件開關的監看註冊，宣告在 `_fd` 之前——欄位依宣告順序 drop，監看先移除、
-/// slave 才關閉（自己的關閉不產生事件）；誰丟掉 keepalive 誰就移除監看，session 釋出、停止、vtty 重建不必另外追蹤。
+/// 計畫 C1：`_watch` 是 console 持有者事件開關的監看註冊（[`scan_gate::WatchGuard`]），宣告在 `_fd` 之前——欄位依
+/// 宣告順序 drop，監看先移除、slave 才關閉（自己的關閉不產生事件）；誰丟掉 keepalive 誰就移除監看，session 釋出、
+/// 停止、vtty 重建不必另外追蹤。型別抹除成 `Box<dyn Send + Sync>`：沒有掛開關的行程（CLI）連結 keepalive 的 drop
+/// 時不會帶進開關的實作（CLI 體積守門，編排者 12-26 裁決）。
 #[cfg(unix)]
 pub struct KeepAlive {
-    pub(crate) _watch: Option<scan_gate::WatchGuard>,
+    pub(crate) _watch: Option<Box<dyn Send + Sync>>,
     pub(crate) _fd: Option<std::os::fd::OwnedFd>,
 }
 
 #[cfg(not(unix))]
 pub struct KeepAlive {
-    pub(crate) _watch: Option<scan_gate::WatchGuard>,
+    pub(crate) _watch: Option<Box<dyn Send + Sync>>,
     _priv: (),
 }
 
@@ -141,6 +143,10 @@ pub trait ConsoleTransportFactory: Send + Sync {
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         None
     }
+    /// 計畫 C1：console 持有者掃描事件開關的累計數字（診斷與測試）；沒有掛開關（CLI、Windows、替身）為 `None`。
+    fn scan_gate_stats(&self) -> Option<scan_gate::GateStats> {
+        None
+    }
     /// P6（07 D-04，Task 8）：建立此 PAL 的 `ConsoleMux`；預設 `Unsupported`（既有只實作 `kind` 的替身仍可編譯）。
     fn new_mux(&self) -> PalResult<Box<dyn ConsoleMux>> {
         Err(unsupported("new_mux"))
@@ -179,19 +185,35 @@ fn unsupported(name: &str) -> PalError {
     )
 }
 
-/// 原生 console 工廠：`kind` 由 `native()` 依 SC-28（`select_console_kind`）決定。
+/// 原生 console 工廠：`kind` 由 `native()` 依 SC-28（`select_console_kind`）決定。持有者查詢每次都掃（CLI 與一般用途）；
+/// daemon 另以 [`GatedConsoleFactory`] 包上事件開關（計畫 C1）。
 pub struct NativeConsoleFactory {
     kind: ConsoleKind,
-    /// 計畫 C1：全 daemon 共用的 console 持有者掃描事件開關（事件來源第一次使用時才建立）。
-    #[cfg(unix)]
-    gate: Arc<scan_gate::ScanGate>,
 }
 
 impl NativeConsoleFactory {
     pub fn new(kind: ConsoleKind) -> NativeConsoleFactory {
-        NativeConsoleFactory {
-            kind,
-            #[cfg(unix)]
+        NativeConsoleFactory { kind }
+    }
+}
+
+/// 計畫 C1：原生 console 工廠包上 console 持有者掃描的事件開關（[`scan_gate::ScanGate`]，全 daemon 共用一個）。
+///
+/// 只有 daemon 的組裝點 [`crate::native_daemon`] 建立：CLI 不建立這個型別，連結器就不會帶進開關與 inotify 的程式，
+/// [`NativeConsoleFactory`] 也和未掛開關前相同（CLI 體積守門，編排者 12-26 裁決）。只改兩個方法：`create_pty` 對新的
+/// vtty 註冊監看（註冊放進 [`KeepAlive`]），`held_slave_paths` 經開關；其餘方法逐一委派給內層工廠——trait 方法多半有
+/// 預設實作，漏掉委派會靜默落到預設的 `Unsupported`，由 `console_scan_gate` 的委派測試逐一比對。
+#[cfg(unix)]
+pub struct GatedConsoleFactory {
+    inner: NativeConsoleFactory,
+    gate: Arc<scan_gate::ScanGate>,
+}
+
+#[cfg(unix)]
+impl GatedConsoleFactory {
+    pub fn new(inner: NativeConsoleFactory) -> GatedConsoleFactory {
+        GatedConsoleFactory {
+            inner,
             gate: scan_gate::ScanGate::new(
                 scan_gate::native_source_factory(),
                 Box::new(|| crate::traits::Clock::mono_ns(&crate::clock::posix::NativeClock)),
@@ -199,17 +221,62 @@ impl NativeConsoleFactory {
             ),
         }
     }
+}
 
-    /// 計畫 C1：事件開關的累計數字（診斷與測試）。Windows 沒有開關，回 `None`。
-    pub fn scan_gate_stats(&self) -> Option<scan_gate::GateStats> {
-        #[cfg(unix)]
-        {
-            Some(self.gate.stats())
-        }
-        #[cfg(not(unix))]
-        {
-            None
-        }
+#[cfg(unix)]
+impl ConsoleTransportFactory for GatedConsoleFactory {
+    fn kind(&self) -> ConsoleKind {
+        self.inner.kind()
+    }
+
+    /// 每個 PTY（hub console、哨兵 primary、ttyMCU 端點）都監看；ttyMCU 只在燒錄時有開關，多出的掃描有上限（受查詢
+    /// 頻率限制），不監看則可能漏掉會被消費的 vtty。
+    fn create_pty(&self) -> PalResult<PtyPair> {
+        let mut pair = self.inner.create_pty()?;
+        pair.slave_keepalive._watch = Some(Box::new(self.gate.watch(&pair.slave_path)));
+        Ok(pair)
+    }
+
+    fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
+        self.inner.bind_tcp_console()
+    }
+
+    fn open_com0com_console(&self, port: &str) -> PalResult<Box<dyn ConsoleIo>> {
+        self.inner.open_com0com_console(port)
+    }
+
+    /// 經事件開關：上次掃描後被監看的 vtty 沒有開關事件時沿用上次結果，否則（或事件不可靠時）照舊全機掃描
+    /// （內層的 `held_slave_paths`）。
+    fn held_slave_paths(&self) -> Option<HashSet<String>> {
+        self.gate.held_with(&|| self.inner.held_slave_paths())
+    }
+
+    fn scan_gate_stats(&self) -> Option<scan_gate::GateStats> {
+        Some(self.gate.stats())
+    }
+
+    fn new_mux(&self) -> PalResult<Box<dyn ConsoleMux>> {
+        self.inner.new_mux()
+    }
+
+    fn slave_path_exists(&self, path: &str) -> bool {
+        self.inner.slave_path_exists(path)
+    }
+
+    fn link(&self, slave_path: &str, link: &Path) -> PalResult<()> {
+        self.inner.link(slave_path, link)
+    }
+
+    fn unlink(&self, link: &Path) -> PalResult<()> {
+        self.inner.unlink(link)
+    }
+
+    fn tty_setraw(&self, slave: &PtySlaveRef) -> PalResult<()> {
+        self.inner.tty_setraw(slave)
+    }
+
+    fn tcgetattr_speed(&self, slave: &PtySlaveRef) -> PalResult<TermSpeed> {
+        self.inner.tcgetattr_speed(slave)
     }
 }
 
@@ -226,11 +293,7 @@ impl ConsoleTransportFactory for NativeConsoleFactory {
     fn create_pty(&self) -> PalResult<PtyPair> {
         #[cfg(unix)]
         {
-            // 計畫 C1：每個 PTY（hub console、哨兵 primary、ttyMCU 端點）都監看；ttyMCU 只在燒錄時有開關，多出的掃描
-            // 有上限（受查詢頻率限制），不監看則可能漏掉會被消費的 vtty。
-            let mut pair = posix::create_pty()?;
-            pair.slave_keepalive._watch = Some(self.gate.watch(&pair.slave_path));
-            Ok(pair)
+            posix::create_pty()
         }
         #[cfg(windows)]
         {
@@ -249,13 +312,10 @@ impl ConsoleTransportFactory for NativeConsoleFactory {
     /// `/proc/<pid>/fd/*` 中與本 daemon 所見為同一 tty 的 readlink 目標（排除自身 pid；`tty_identity::same_tty`，
     /// 他 mount namespace 同名 `/dev/pts/N` 不計入，#40／#64）；`/proc` 不可讀或 Windows 回 `None`
     /// （uart_io.py `_enumerate_all_held_paths` #R2 版）。
-    ///
-    /// 計畫 C1：經事件開關——上次掃描後被監看的 vtty 沒有開關事件時沿用上次結果，否則（或事件不可靠時）照舊全機掃描。
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         #[cfg(unix)]
         {
-            self.gate
-                .held_with(&|| crate::proc_scan::PosixProcScan::new().held_fd_targets())
+            crate::proc_scan::PosixProcScan::new().held_fd_targets()
         }
         #[cfg(windows)]
         {

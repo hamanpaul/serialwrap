@@ -862,6 +862,18 @@ fn q5_backstop_change_during_scan_with_event_is_not_reported_as_miss() {
     assert_eq!(h.scans() - base, 1, "補掃後穩定");
 }
 
+/// 計畫 C1（編排者 12-26 裁決：事件開關由 daemon 注入）：daemon 的組裝點 `native_daemon` 在 POSIX 掛上開關，CLI 的
+/// `native_client` 不掛（CLI 不連結開關的實作）；Windows 兩者都不掛（Q8）。只建立工廠，不建立 PTY、不讀事件。
+#[test]
+fn native_daemon_has_scan_gate_and_native_client_does_not() {
+    assert!(sw_pal::native_client().console.scan_gate_stats().is_none(), "CLI 的組裝點不掛開關");
+    assert_eq!(
+        sw_pal::native_daemon().console.scan_gate_stats().is_some(),
+        cfg!(unix),
+        "daemon 的組裝點在 POSIX 掛開關"
+    );
+}
+
 /// Q1：真 PTY＋真 inotify＋真 `/proc` 掃描的隨機等價比對（`cap:posix_pty`）。
 ///
 /// 執行：`cargo test -p sw-pal --features test-fakes --test console_scan_gate -- --ignored cap_posix_pty__`。
@@ -876,7 +888,7 @@ mod real_pty {
     use std::time::Duration;
 
     use sw_pal::console_pty::scan_gate::SETTLE_DELAY_NS;
-    use sw_pal::console_pty::{ConsoleTransportFactory, NativeConsoleFactory, PtyPair};
+    use sw_pal::console_pty::{ConsoleTransportFactory, GatedConsoleFactory, NativeConsoleFactory, PtyPair};
     use sw_pal::proc_scan::PosixProcScan;
     use sw_pal::ConsoleKind;
 
@@ -987,7 +999,7 @@ mod real_pty {
         let rounds = env_u64("SW_C1_Q1_ROUNDS", 400) as usize;
         eprintln!("Q1 隨機比對：seed=0x{seed:x} rounds={rounds}");
         let mut rng = Rng(seed.max(1));
-        let factory = NativeConsoleFactory::new(ConsoleKind::Pty);
+        let factory = GatedConsoleFactory::new(NativeConsoleFactory::new(ConsoleKind::Pty));
         let pairs: Vec<PtyPair> = (0..4).map(|_| factory.create_pty().expect("openpty")).collect();
         let paths: Vec<String> = pairs.iter().map(|p| p.slave_path.clone()).collect();
         let settle = Duration::from_nanos(SETTLE_DELAY_NS) + Duration::from_millis(20);
@@ -1066,7 +1078,7 @@ mod real_pty {
     #[test]
     #[ignore = "cap:posix_pty"]
     fn cap_posix_pty__rebuild_same_pts_number_keeps_tracking() {
-        let factory = NativeConsoleFactory::new(ConsoleKind::Pty);
+        let factory = GatedConsoleFactory::new(NativeConsoleFactory::new(ConsoleKind::Pty));
         let settle = Duration::from_nanos(SETTLE_DELAY_NS) + Duration::from_millis(20);
         let a = factory.create_pty().unwrap();
         let path = a.slave_path.clone();
@@ -1096,5 +1108,58 @@ mod real_pty {
         eprintln!("重建同編號：reused={reused} path={path} stats={stats:?}");
         assert_eq!(stats.fallbacks, 0, "舊監看的 IN_IGNORED 是預期的：{stats:?}");
         drop(spare);
+    }
+
+    /// 錯誤的可比較部分（種類與 Python 訊息）。
+    fn err_key(e: &sw_pal::traits::PalError) -> String {
+        format!("{:?}|{}", e.kind, e.py_message)
+    }
+
+    /// 計畫 C1（編排者 12-26 裁決：開關改由 daemon 注入）：`GatedConsoleFactory` 除了 `create_pty` 加監看、
+    /// `held_slave_paths` 經開關之外，每個 trait 方法都與內層 `NativeConsoleFactory` 結果相同。trait 方法多半有預設
+    /// 實作（`Unsupported`／`None`），漏掉委派會靜默落到預設值，這裡逐一比對。
+    #[test]
+    #[ignore = "cap:posix_pty"]
+    fn cap_posix_pty__gated_factory_delegates_every_method() {
+        let inner = NativeConsoleFactory::new(ConsoleKind::Pty);
+        let gated = GatedConsoleFactory::new(NativeConsoleFactory::new(ConsoleKind::Pty));
+        assert_eq!(gated.kind(), inner.kind());
+        // create_pty：兩者都建得出真 PTY。
+        let pa = inner.create_pty().expect("內層 create_pty");
+        let pb = gated.create_pty().expect("包裝 create_pty");
+        // held_slave_paths：兩者都讀得到 /proc（內容依時間不同，只比是否可讀）；開關只在包裝層。
+        assert_eq!(gated.held_slave_paths().is_some(), inner.held_slave_paths().is_some());
+        assert!(inner.scan_gate_stats().is_none());
+        assert!(gated.scan_gate_stats().is_some());
+        // bind_tcp_console、new_mux：都成功。
+        assert!(inner.bind_tcp_console().is_ok());
+        assert!(gated.bind_tcp_console().is_ok(), "bind_tcp_console 未委派");
+        assert!(inner.new_mux().is_ok());
+        assert!(gated.new_mux().is_ok(), "new_mux 未委派");
+        // open_com0com_console：不存在的埠，錯誤相同（預設實作的錯誤訊息不同）。
+        let (ea, eb) = (
+            inner.open_com0com_console("/nonexistent/c1-com").err().expect("內層應失敗"),
+            gated.open_com0com_console("/nonexistent/c1-com").err().expect("包裝應失敗"),
+        );
+        assert_eq!(err_key(&eb), err_key(&ea), "open_com0com_console 未委派");
+        // slave_path_exists。
+        for path in [pb.slave_path.as_str(), "/nonexistent/c1-pts"] {
+            assert_eq!(gated.slave_path_exists(path), inner.slave_path_exists(path), "{path}");
+        }
+        // link／unlink。
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("ttyMCU");
+        gated.link(&pb.slave_path, &link).expect("link 未委派");
+        assert_eq!(std::fs::read_link(&link).unwrap().to_str().unwrap(), pb.slave_path);
+        gated.unlink(&link).expect("unlink 未委派");
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        // tty_setraw、tcgetattr_speed：對包裝層建立的 slave 結果與內層相同。
+        gated.tty_setraw(&pb.slave_ref).expect("tty_setraw 未委派");
+        inner.tty_setraw(&pa.slave_ref).expect("內層 tty_setraw");
+        assert_eq!(
+            gated.tcgetattr_speed(&pb.slave_ref).expect("tcgetattr_speed 未委派"),
+            inner.tcgetattr_speed(&pb.slave_ref).expect("內層 tcgetattr_speed")
+        );
+        drop((pa, pb));
     }
 }

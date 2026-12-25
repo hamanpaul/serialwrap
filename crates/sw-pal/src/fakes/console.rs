@@ -486,7 +486,7 @@ impl FakeConsoleFactory {
         io.set_pty_path(&path);
         let mut slave_keepalive = KeepAlive::detached();
         if let Some(gate) = self.fake_gate() {
-            slave_keepalive._watch = Some(gate.gate.watch(&path));
+            slave_keepalive._watch = Some(Box::new(gate.gate.watch(&path)));
         }
         PtyPair {
             master: Box::new(io),
