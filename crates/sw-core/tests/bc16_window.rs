@@ -76,7 +76,7 @@ struct ReaderRig {
     gate_release: Sender<()>,
     sleep_requested: Receiver<Duration>,
     sleep_release: Sender<()>,
-    data: Receiver<DataEvent>,
+    data: sw_core::mailbox::DataReceiver,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<ReaderExit>>,
 }
@@ -138,7 +138,7 @@ fn reader_rig_with_options(
     let (gate_release, gate) = bounded(1);
     let (sleep_requested_tx, sleep_requested) = bounded(1);
     let (sleep_release, sleep_release_rx) = bounded(1);
-    let (data_tx, data) = bounded(32);
+    let (data_tx, data) = sw_core::mailbox::data_channel(32);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(32);
     let stop = Arc::new(AtomicBool::new(false));
     let reader = Box::new(ScriptedReader {

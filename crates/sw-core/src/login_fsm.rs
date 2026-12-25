@@ -1415,7 +1415,7 @@ mod issue311_tests {
         ));
         let fence = Fence::new();
         fence.with(|state| state.active_epoch = Some(EPOCH));
-        let (data_tx, data_rx) = crossbeam_channel::bounded(1);
+        let (data_tx, data_rx) = crate::mailbox::data_channel(1);
         data_tx
             .send(DataEvent::UartRxChunk {
                 epoch: EPOCH,

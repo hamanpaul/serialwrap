@@ -26,14 +26,14 @@ use crate::uart_bridge::ActorDispatchGate;
 pub struct ActorHandle {
     pub control: ControlSender,
     pub safety: ControlSender,
-    pub data: Sender<DataEvent>,
+    pub data: crate::mailbox::DataSender,
     pub join: JoinHandle<()>,
     /// 測試用（Task 12b）：事件延遲探針（`resource_limits.event_latency.l1_bound`）。
     #[cfg(feature = "test-fakes")]
     pub probe: Arc<ActorLatencyProbe>,
     /// 測試用：觀察 mailbox data lane 積壓，不取走事件。
     #[cfg(feature = "test-fakes")]
-    pub data_observer: Receiver<DataEvent>,
+    pub data_observer: crate::mailbox::DataReceiver,
     /// 測試用：觀察 safety lane 積壓，不取走事件。
     #[cfg(feature = "test-fakes")]
     pub safety_observer: crate::mailbox::ControlReceiver,

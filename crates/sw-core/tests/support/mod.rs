@@ -286,9 +286,9 @@ pub struct CoreHarness {
     scheduled: Vec<(Mono, TimerEvent)>,
     rx_seq: u64,
     wal_seq: u64,
-    data_tx: Sender<DataEvent>,
+    data_tx: sw_core::mailbox::DataSender,
     ctl_tx: sw_core::mailbox::ControlSender,
-    _keep: (Receiver<DataEvent>, sw_core::mailbox::ControlReceiver),
+    _keep: (sw_core::mailbox::DataReceiver, sw_core::mailbox::ControlReceiver),
     workers: HarnessWorkers,
     finish_tx: sw_core::mailbox::ControlSender,
     finish_rx: sw_core::mailbox::ControlReceiver,
@@ -378,7 +378,7 @@ impl CoreHarness {
         let credential_files = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
         let files_for_read = Arc::clone(&credential_files);
         let wall_us = Arc::new(AtomicI64::new(START_WALL_US));
-        let (data_tx, data_rx) = bounded::<DataEvent>(1024);
+        let (data_tx, data_rx) = sw_core::mailbox::data_channel(1024);
         let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(256);
         let (finish_tx, finish_rx) = sw_core::mailbox::control_channel(16);
 
@@ -1235,7 +1235,7 @@ struct RigExec {
     fence: Arc<Fence>,
     epochs: Arc<EpochAllocator>,
     clock: Arc<FakeClock>,
-    data: Sender<DataEvent>,
+    data: sw_core::mailbox::DataSender,
     stderr: Arc<Mutex<Vec<String>>>,
     state: FakeStateStore,
     workers: HashMap<u64, IoWorker>,
@@ -2319,7 +2319,7 @@ impl ActorRig {
     }
 
     /// Task 12b：actor data lane 的送出端（滿載測試直接注入 RX chunk）。
-    pub fn data_sender(&self) -> Sender<DataEvent> {
+    pub fn data_sender(&self) -> sw_core::mailbox::DataSender {
         self.actor.data.clone()
     }
 

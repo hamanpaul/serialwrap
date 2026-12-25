@@ -34,7 +34,7 @@ use crate::Mono;
 /// hub→mailbox control lane 送端。
 pub use crate::mailbox::ControlSender;
 /// hub→mailbox data lane 送端（`ConsoleInputBytes`／`ConsoleDisconnected` 同一條 FIFO，07 D-17(3)）。
-pub type DataSender = Sender<DataEvent>;
+pub use crate::mailbox::DataSender;
 
 /// `ConsoleIo` 每次讀取的上限（`SERIAL_READ_CHUNK`）。
 const SERIAL_READ_CHUNK: usize = 8192;

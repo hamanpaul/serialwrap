@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 
-use crate::lane::{box_bounded, box_unbounded, BoxReceiver, BoxSender};
+use crate::lane::{box_bounded, box_unbounded, gated, BoxReceiver, BoxSender, GatedReceiver, GatedSender};
 use sw_pal::traits::{Clock, HolderReport, PalError};
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::PyDict;
@@ -44,6 +44,18 @@ pub fn control_channel(cap: usize) -> (ControlSender, ControlReceiver) {
 /// 建立無上限的 control 通道（同 `crossbeam_channel::unbounded()`）。
 pub fn control_channel_unbounded() -> (ControlSender, ControlReceiver) {
     box_unbounded()
+}
+
+/// data lane 的送出端（0.5.3 D1 M2：按需成長，上限不變；滿載 `try_send` 回 `Full`、`send_timeout` 阻塞到騰出空位、
+/// 期限到或接收端關閉，錯誤帶回原事件）。
+pub type DataSender = GatedSender<DataEvent>;
+
+/// data lane 的接收端。
+pub type DataReceiver = GatedReceiver<DataEvent>;
+
+/// 建立上限 `cap` 的 data 通道（`cap` 須大於 0）。
+pub fn data_channel(cap: usize) -> (DataSender, DataReceiver) {
+    gated(cap)
 }
 
 /// 資料 lane（RX chunk）。
@@ -376,8 +388,8 @@ pub struct Mailbox {
     control_rx: ControlReceiver,
     safety_tx: ControlSender,
     safety_rx: ControlReceiver,
-    data_tx: Sender<DataEvent>,
-    data_rx: Receiver<DataEvent>,
+    data_tx: DataSender,
+    data_rx: DataReceiver,
     // 0.5.3 D1 M1：暫存佇列同樣只放指標（事件本體 784 bytes）。
     stash: VecDeque<Box<ControlEvent>>,
     pending_control: Option<Box<ControlEvent>>,
@@ -446,7 +458,7 @@ impl Mailbox {
     pub fn new(control_cap: usize, data_cap: usize) -> Mailbox {
         let (control_tx, control_rx) = box_bounded(control_cap);
         let (safety_tx, safety_rx) = box_bounded(control_cap);
-        let (data_tx, data_rx) = bounded(data_cap);
+        let (data_tx, data_rx) = gated(data_cap);
         Mailbox {
             control_tx,
             control_rx,
@@ -456,7 +468,8 @@ impl Mailbox {
             data_rx,
             stash: VecDeque::with_capacity(crate::resources::MAILBOX_STASH_MAX),
             pending_control: None,
-            deferred_control: VecDeque::with_capacity(control_cap.max(1)),
+            // 0.5.3 D1 M2：按需成長；上限仍由 `deferred_control_cap` 判定（滿載後不再讀 control lane）。
+            deferred_control: VecDeque::new(),
             deferred_control_cap: control_cap.max(1),
             drain_barriers: VecDeque::new(),
             stopped: VecDeque::new(),
@@ -501,7 +514,7 @@ impl Mailbox {
 
     /// 測試用：觀察 data lane 積壓，不取走事件。
     #[cfg(feature = "test-fakes")]
-    pub fn data_receiver_for_test(&self) -> Receiver<DataEvent> {
+    pub fn data_receiver_for_test(&self) -> DataReceiver {
         self.data_rx.clone()
     }
 
@@ -548,7 +561,7 @@ impl Mailbox {
         self.data_rx.len()
     }
 
-    pub fn data_sender(&self) -> Sender<DataEvent> {
+    pub fn data_sender(&self) -> DataSender {
         self.data_tx.clone()
     }
 
@@ -673,6 +686,7 @@ impl Mailbox {
 
             if self.stash.len() < crate::resources::MAILBOX_STASH_MAX {
                 if let Some(ev) = self.deferred_control.pop_front() {
+                    self.return_deferred_capacity();
                     if dependency_ready(&ev, processed, current_epoch) {
                         return Some(MailboxItem::Control(*ev));
                     }
@@ -735,6 +749,7 @@ impl Mailbox {
                     .position(|ev| dependency_epoch(ev) == Some(receipt.epoch))
                 {
                     if let Some(ev) = self.deferred_control.remove(index) {
+                        self.return_deferred_capacity();
                         return Some(MailboxItem::Control(*ev));
                     }
                 }
@@ -771,7 +786,7 @@ impl Mailbox {
             let data_rx = if self.data_closed {
                 crossbeam_channel::never()
             } else {
-                self.data_rx.clone()
+                self.data_rx.raw().clone()
             };
             let full_backlog = self.pending_control.is_some()
                 && self.stash.len() >= crate::resources::MAILBOX_STASH_MAX
@@ -822,7 +837,10 @@ impl Mailbox {
                         }
                     },
                     recv(data_rx) -> data => match data {
-                        Ok(data) => return Some(MailboxItem::Data(data)),
+                        Ok(data) => {
+                            self.data_rx.mark_received();
+                            return Some(MailboxItem::Data(data));
+                        }
                         Err(_) => {
                             self.data_closed = true;
                             if self.control_closed && self.safety_closed { return None; }
@@ -900,7 +918,10 @@ impl Mailbox {
                         }
                     },
                     recv(data_rx) -> data => match data {
-                        Ok(data) => return Some(MailboxItem::Data(data)),
+                        Ok(data) => {
+                            self.data_rx.mark_received();
+                            return Some(MailboxItem::Data(data));
+                        }
                         Err(_) => {
                             self.data_closed = true;
                             if self.control_closed && self.safety_closed {
@@ -924,6 +945,17 @@ impl Mailbox {
                 LaneKind::Dependent
             }
             _ => LaneKind::Ready,
+        }
+    }
+
+    /// 0.5.3 D1 M2：`deferred_control` 清空時把超過 stash 上限（16 格）的容量還回去。
+    ///
+    /// 只在清空時歸還、且 16 格以內的容量不動：偶發的少量延伸（≤16 筆）不會每次配置／釋放；超過的部分只在一陣依賴 RX
+    /// 的積壓（stash 與 pending 都滿）消化完之後歸還一次，下一陣積壓再依倍增成長。元素是指標（8 bytes），歸還的是佇列
+    /// 本身的格子；事件本體在取出時就已釋放。
+    fn return_deferred_capacity(&mut self) {
+        if self.deferred_control.is_empty() && self.deferred_control.capacity() > crate::resources::MAILBOX_STASH_MAX {
+            self.deferred_control.shrink_to_fit();
         }
     }
 

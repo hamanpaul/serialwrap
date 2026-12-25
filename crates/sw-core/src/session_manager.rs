@@ -1180,7 +1180,7 @@ pub struct SessionManager {
 #[cfg(feature = "test-fakes")]
 pub type ActorSnapshotForTest = (
     Arc<RxShared>,
-    crossbeam_channel::Sender<crate::mailbox::DataEvent>,
+    crate::mailbox::DataSender,
     Arc<crate::actor::ActorLatencyProbe>,
     Option<u64>,
 );
@@ -6216,7 +6216,7 @@ struct ManagerExec {
     io: Arc<SessionIo>,
     rx: Arc<RxShared>,
     fence: Arc<Fence>,
-    data: Sender<DataEvent>,
+    data: crate::mailbox::DataSender,
     /// 各 epoch 的 IoWorker；與 self-test 的 bridge 快照探針共用（審查 F32：`snapshot()` 的 running／serial_alive）。
     workers: Arc<Mutex<HashMap<u64, IoWorker>>>,
     runners: HashMap<u64, OpRunner>,
@@ -6314,7 +6314,7 @@ struct OpenCtx {
     shared: Arc<Shared>,
     io: Arc<SessionIo>,
     fence: Arc<Fence>,
-    data: Sender<DataEvent>,
+    data: crate::mailbox::DataSender,
     com: String,
     /// P6 Task 9：該 session 的 ConsoleHub（reader tap、哨兵／TCP listener 交給 hub）。
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,

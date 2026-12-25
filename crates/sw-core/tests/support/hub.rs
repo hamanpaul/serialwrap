@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::bounded;
 use sw_core::human_console::hub::{spawn_hub, HubCmd, HubHandle, HubStatus, HubTap, StallGate};
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_pal::fakes::clock::FakeClock;
@@ -27,7 +26,7 @@ pub struct HubHarness {
     /// data pump 已觀察到 blocked 並停在 `recv` 之外。
     paused: Arc<AtomicBool>,
     /// block 時填滿 data channel 的入口（佔位事件）。
-    data_fill: crossbeam_channel::Sender<DataEvent>,
+    data_fill: sw_core::mailbox::DataSender,
     pumps_stop: Arc<AtomicBool>,
     tap: HubTap,
     reader_warnings: Arc<Mutex<Vec<String>>>,
@@ -64,6 +63,12 @@ impl<T: Send + 'static> PumpRecv<T> for sw_core::lane::BoxReceiver<T> {
     }
 }
 
+impl<T: Send + 'static> PumpRecv<T> for sw_core::lane::GatedReceiver<T> {
+    fn recv_for(&self, timeout: Duration) -> Option<T> {
+        self.recv_timeout(timeout).ok()
+    }
+}
+
 fn pump<T: Send + 'static>(
     rx: impl PumpRecv<T>,
     sink: Arc<Mutex<Vec<T>>>,
@@ -95,7 +100,7 @@ impl HubHarness {
             .clock(clock.clone())
             .build();
         let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(1);
-        let (data_tx, data_rx) = bounded::<DataEvent>(1);
+        let (data_tx, data_rx) = sw_core::mailbox::data_channel(1);
         let data_fill = data_tx.clone();
         let control = Arc::new(Mutex::new(Vec::new()));
         let data = Arc::new(Mutex::new(Vec::new()));

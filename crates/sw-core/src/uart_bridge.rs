@@ -7299,7 +7299,7 @@ pub struct ReaderCtx {
     pub wal: Arc<WalWriter>,
     pub rx: Arc<RxShared>,
     pub sentinel: Option<Box<dyn ConsoleIo>>,
-    pub data: Sender<crate::mailbox::DataEvent>,
+    pub data: crate::mailbox::DataSender,
     pub control: crate::mailbox::ControlSender,
     pub clock: Arc<dyn Clock>,
     /// P6 增補 #21：RX 於 WAL 之後 `try_send` 給 ConsoleHub（`None`＝無 hub；P6 起 `sentinel` 一律 `None`）。
@@ -8037,7 +8037,7 @@ pub struct IoWorkerArgs {
     pub sentinel: Option<Box<dyn ConsoleIo>>,
     /// 哨兵 PTY slave 的 keepalive（與 master 同生命週期；worker 收尾關閉 master 後一併釋放）。
     pub sentinel_keepalive: Option<sw_pal::traits::KeepAlive>,
-    pub data: Sender<DataEvent>,
+    pub data: crate::mailbox::DataSender,
     pub control: ControlSender,
     pub clock: Arc<dyn Clock>,
     /// P6 增補 #21：ConsoleHub tap（見 `ReaderCtx.hub`）。

@@ -73,7 +73,7 @@ fn reader_ctx(
     wal: Arc<WalWriter>,
     rx: Arc<RxShared>,
     sentinel: Option<Box<dyn ConsoleIo>>,
-    data: Sender<DataEvent>,
+    data: sw_core::mailbox::DataSender,
     control: sw_core::mailbox::ControlSender,
     clock: Arc<dyn Clock>,
 ) -> ReaderCtx {
@@ -107,7 +107,7 @@ fn reader_stop_with_secret_echo_prefix_records_an_evidence_gap() {
     let (wal, _wfs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
     let rx = RxShared::new(64, 0);
     let guard = rx.arm_secret_echo(b"abcdef");
-    let (data_tx, _data_rx) = bounded(16);
+    let (data_tx, _data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader(
@@ -240,7 +240,7 @@ struct SecretEchoReaderRig {
     wal: Arc<WalWriter>,
     wal_fs: Arc<FakeWalFs>,
     rx: Arc<RxShared>,
-    data_rx: crossbeam_channel::Receiver<DataEvent>,
+    data_rx: sw_core::mailbox::DataReceiver,
     console: Arc<Mutex<ConsoleState>>,
     capture_bytes: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
@@ -266,7 +266,7 @@ impl SecretEchoReaderRig {
         rx.set_capture(Some(capture));
         let console = Arc::new(Mutex::new(ConsoleState::default()));
         let sentinel: Box<dyn ConsoleIo> = Box::new(TestConsole::new(Arc::clone(&console)));
-        let (data_tx, data_rx) = bounded(16);
+        let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
         let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
         let stop = Arc::new(AtomicBool::new(false));
         let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -361,7 +361,7 @@ impl SecretEchoReaderRig {
     }
 
     fn disconnect_events(&mut self) {
-        let (_, receiver) = bounded(1);
+        let (_, receiver) = sw_core::mailbox::data_channel(1);
         self.data_rx = receiver;
     }
 
@@ -752,7 +752,7 @@ fn rx_is_in_wal_before_actor_sees_it_with_exact_seq() {
         loss_flag: false,
         meta: None,
     });
-    let (data_tx, data_rx) = bounded(1024);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(1024);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(256);
     let rx = RxShared::new(131_072, 1);
     let port = fake_port();
@@ -990,7 +990,7 @@ fn completion_cannot_overtake_its_rx_chunk() {
     let clock: Arc<dyn Clock> = FakeClock::at(1, 0);
     let (wal, _wfs) = fake_wal(Arc::clone(&clock));
     let rx = RxShared::new(64, 0);
-    let (data_tx, data_rx) = bounded(1);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(1);
     let (control_tx, control_rx) = sw_core::mailbox::control_channel(1);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader(
@@ -1050,7 +1050,7 @@ fn op_finished_waits_for_reader_rx_match_watermark() {
     let clock: Arc<dyn Clock> = fake_clock;
     let (wal, _wfs) = fake_wal(Arc::clone(&clock));
     let rx = RxShared::new(64, 0);
-    let (data_tx, data_rx) = bounded(16);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, control_rx) = sw_core::mailbox::control_channel(16);
     let reader = script_reader([
         ScriptStep::Bytes(b"x"),
@@ -1122,7 +1122,7 @@ fn rx_handler_panic_skips_chunk_keeps_reader() {
     let clock = FakeClock::at(1, 0);
     let (wal, _wfs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
     let rx = RxShared::new(64, 0);
-    let (data_tx, data_rx) = bounded(16);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let panic_once = Arc::new(AtomicBool::new(true));
@@ -1201,7 +1201,7 @@ fn read_error_reports_serial_read_errno() {
     let port = fake_port();
     let clock = FakeClock::at(1, 0);
     let (wal, _wfs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
-    let (data_tx, _data_rx) = bounded(16);
+    let (data_tx, _data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, control_rx) = sw_core::mailbox::control_channel(16);
     let worker = spawn_reader(
         port.reader,
@@ -1232,7 +1232,7 @@ fn reader_wait_error_reason_is_select_errno() {
     let reader = script_reader([ScriptStep::Error(sw_pal::traits::ReadError::Wait(
         error.clone(),
     ))]);
-    let (data_tx, _data_rx) = bounded(16);
+    let (data_tx, _data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, control_rx) = sw_core::mailbox::control_channel(16);
     let worker = spawn_reader(
         reader,
@@ -1258,7 +1258,7 @@ fn eof_does_not_report_bridge_down() {
             .collect(),
         calls: Some(calls_tx),
     });
-    let (data_tx, _data_rx) = bounded(16);
+    let (data_tx, _data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader(
@@ -1301,7 +1301,7 @@ fn woken_and_stop_flag_exits() {
     let port = fake_port();
     let clock = FakeClock::at(1, 0);
     let (wal, _wfs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
-    let (data_tx, _data_rx) = bounded(16);
+    let (data_tx, _data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader(
@@ -1323,7 +1323,7 @@ fn sentinel_receives_raw_bytes_and_eagain_drops() {
         ..ConsoleState::default()
     }));
     let console: Box<dyn ConsoleIo> = Box::new(TestConsole::new(Arc::clone(&state)));
-    let (data_tx, data_rx) = bounded(16);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader(
@@ -1354,7 +1354,7 @@ fn data_lane_backpressure_blocks_reader_after_wal() {
     let fake_clock = FakeClock::at(1, 0);
     let clock: Arc<dyn Clock> = fake_clock;
     let (wal, _wfs) = fake_wal(Arc::clone(&clock));
-    let (data_tx, data_rx) = bounded(1);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(1);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
     let (reader, calls_rx) = script_reader_with_calls([
         ScriptStep::Outcome(ReadOutcome::Data(1)),
@@ -1419,7 +1419,7 @@ fn sentinel_input_discarded() {
         ..ConsoleState::default()
     }));
     let console: Box<dyn ConsoleIo> = Box::new(TestConsole::new(Arc::clone(&state)));
-    let (data_tx, data_rx) = bounded(16);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader(
@@ -1470,7 +1470,7 @@ fn rx_observer_panic_isolated_reader_continues() {
         ..ConsoleState::default()
     }));
     let console: Box<dyn ConsoleIo> = Box::new(TestConsole::new(Arc::clone(&state)));
-    let (data_tx, data_rx) = bounded(16);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1542,7 +1542,7 @@ fn reader_sends_to_hub_after_wal() {
     let clock = FakeClock::at(1, 0);
     let (wal, wfs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
     let (tap, hub_rx, _status) = hub_tap(16);
-    let (data_tx, data_rx) = bounded(16);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let mut ctx = reader_ctx(wal, RxShared::new(64, 0), None, data_tx, control_tx, clock);
@@ -1579,7 +1579,7 @@ fn reader_hub_full_does_not_block() {
     let clock = FakeClock::at(1, 0);
     let (wal, _wfs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
     let (tap, _hub_rx, status) = hub_tap(1);
-    let (data_tx, data_rx) = bounded(16);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
     let (control_tx, _control_rx) = sw_core::mailbox::control_channel(16);
     let stop = Arc::new(AtomicBool::new(false));
     let mut ctx = reader_ctx(wal, RxShared::new(64, 0), None, data_tx, control_tx, clock);

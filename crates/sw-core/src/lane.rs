@@ -461,6 +461,11 @@ impl<T> GatedReceiver<T> {
         std::iter::from_fn(move || self.try_recv().ok())
     }
 
+    /// 阻塞地依序取值（每取一筆歸還一個名額），直到所有送出端關閉。
+    pub fn iter(&self) -> impl Iterator<Item = T> + '_ {
+        std::iter::from_fn(move || self.recv().ok())
+    }
+
     /// 已排入、尚未取出的筆數。
     #[inline]
     pub fn len(&self) -> usize {
@@ -492,5 +497,99 @@ impl<T> GatedReceiver<T> {
     #[inline]
     pub fn mark_received(&self) {
         self.gate.unreserve();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M2 閘門：多個送出端併發時排入的筆數不超過上限；每筆取出（含經 `raw()`＋`mark_received`）恰好歸還一個名額；
+    /// 每個送出端的值依送出順序到達；全部取完後計數歸零。
+    #[test]
+    fn gated_concurrent_senders_never_exceed_cap_and_release_exactly_once() {
+        const CAP: usize = 8;
+        const PER: u64 = 5_000;
+        let (tx, rx) = gated::<(u64, u64)>(CAP);
+        let producers: Vec<_> = (0..4u64)
+            .map(|p| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for i in 0..PER {
+                        let mut msg = (p, i);
+                        loop {
+                            match if i % 2 == 0 {
+                                tx.try_send(msg).map_err(|e| match e {
+                                    TrySendError::Full(m) => m,
+                                    TrySendError::Disconnected(_) => panic!("接收端仍在"),
+                                })
+                            } else {
+                                tx.send_timeout(msg, Duration::from_millis(5)).map_err(|e| match e {
+                                    SendTimeoutError::Timeout(m) => m,
+                                    SendTimeoutError::Disconnected(_) => panic!("接收端仍在"),
+                                })
+                            } {
+                                Ok(()) => break,
+                                Err(m) => msg = m,
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        drop(tx);
+        let mut next = [0u64; 4];
+        let mut received = 0u64;
+        let mut max_len = 0usize;
+        let mut toggle = false;
+        while received < 4 * PER {
+            max_len = max_len.max(rx.len());
+            toggle = !toggle;
+            let got = if toggle {
+                rx.recv_timeout(Duration::from_secs(5)).ok()
+            } else {
+                let msg = rx.raw().recv_timeout(Duration::from_secs(5)).ok();
+                if msg.is_some() {
+                    rx.mark_received();
+                }
+                msg
+            };
+            let (p, i) = got.expect("送出端仍在送");
+            assert_eq!(i, next[p as usize], "送出端 {p} 的值應依序到達");
+            next[p as usize] += 1;
+            received += 1;
+        }
+        for h in producers {
+            h.join().unwrap();
+        }
+        assert!(max_len <= CAP, "排入筆數 {max_len} 超過上限 {CAP}");
+        assert_eq!(rx.gate.count.load(Ordering::SeqCst), 0, "全部取完後名額應全數歸還");
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    /// M2 閘門：送出端全部關閉後接收端仍可取完已排入的值，再回 Disconnected（與 crossbeam 相同）。
+    #[test]
+    fn gated_receiver_drains_after_senders_drop() {
+        let (tx, rx) = gated::<u32>(4);
+        for i in 0..4 {
+            tx.try_send(i).unwrap();
+        }
+        drop(tx);
+        let got: Vec<u32> = rx.try_iter().collect();
+        assert_eq!(got, [0, 1, 2, 3]);
+        assert!(matches!(rx.recv(), Err(RecvError)));
+    }
+
+    /// M1：無上限版本與 crossbeam `unbounded()` 相同——永不回 Full；接收端關閉後回 Disconnected 並帶回原值。
+    #[test]
+    fn box_unbounded_never_full_and_returns_value_on_disconnect() {
+        let (tx, rx) = box_unbounded::<u32>();
+        for i in 0..10_000 {
+            tx.try_send(i).unwrap();
+        }
+        assert_eq!(rx.len(), 10_000);
+        drop(rx);
+        assert!(matches!(tx.try_send(7), Err(TrySendError::Disconnected(7))));
+        assert!(matches!(tx.send(8), Err(SendError(8))));
     }
 }
