@@ -97,6 +97,15 @@ def junit_key(nodeid: str) -> tuple[str, str]:
     return ".".join(parts[:-1]), _xml_escape(parts[-1])
 
 
+def _junit_module_name(nodeid: str) -> str:
+    """模組層收集跳過在 junit `<testcase classname="" name="...">` 中的名稱。"""
+    file, names, params = _split(nodeid)
+    parts = [re.sub(r"\.py$", "", file.replace("/", ".")), *names]
+    if params:
+        parts[-1] += params
+    return ".".join(parts)
+
+
 # ---------------------------------------------------------------- 權重與分批
 
 
@@ -263,6 +272,13 @@ def _valid_report(report: Any) -> str | None:
         if not isinstance(row, dict) or not isinstance(row.get("nodeid"), str) or not isinstance(row.get("outcome"), str) \
                 or isinstance(row.get("duration"), bool) or not isinstance(row.get("duration"), (int, float)):
             return "欄位 results 格式不符"
+    if "collect_skips" in report:
+        skips = report["collect_skips"]
+        if not isinstance(skips, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("nodeid"), str) or not isinstance(row.get("reason"), str)
+            for row in skips
+        ):
+            return "欄位 collect_skips 格式不符"
     return None
 
 
@@ -331,19 +347,48 @@ def _missing(expected: Iterable[str], actual: Iterable[str]) -> list[str]:
     return list((Counter(expected) - Counter(actual)).elements())
 
 
-def _junit_problems(label: str, item: ShardInput, executed: list[str]) -> list[str]:
+def _allowed_collect_skip_modules(expect: Expectation) -> frozenset[str]:
+    """只有明確以模組路徑（不含 `::`）列入排除清單者，才允許收集階段整檔跳過；排除單一測試項目不得藏匿整檔跳過。"""
+    if expect.excluded is None:
+        return frozenset()
+    return frozenset(item.replace("\\", "/") for item in expect.excluded if "::" not in item)
+
+
+def _collect_skip_entries(report: dict[str, Any]) -> list[tuple[str, str]]:
+    return [
+        (row["nodeid"].replace("\\", "/"), row["reason"])
+        for row in report.get("collect_skips", [])
+    ]
+
+
+def _junit_problems(label: str, item: ShardInput, executed: list[str], expect: Expectation) -> list[str]:
     if item.junit is None:
         return [f"{label}沒有可用的 junit"]
     problems: list[str] = []
     actual: Counter[tuple[str, str]] = Counter()
+    junit_collect_skips: list[tuple[str, str]] = []
     for case in item.junit.iter("testcase"):
         kinds = {child.tag for child in case}
         key = (case.get("classname") or "", case.get("name") or "")
         if kinds & {"failure", "error"}:
             problems.append(f"{label}的 junit 有失敗或錯誤：{'.'.join(filter(None, key))}")
         elif not key[0] and kinds == {"skipped"}:
+            skip_el = case.find("skipped")
+            reason = ((skip_el.text or "").strip() if skip_el is not None else "") or (
+                (skip_el.get("message") or "").strip() if skip_el is not None else ""
+            ) or "collection skipped"
+            junit_collect_skips.append((key[1], reason))
             continue  # 模組層 importorskip：整個檔案在收集階段略過，不是一支測試
         actual[key] += 1
+    if expect.forbid_skips and junit_collect_skips:
+        allowed_nodes = _allowed_collect_skip_modules(expect)
+        recorded_nodes = {nodeid for nodeid, _ in _collect_skip_entries(item.report or {})}
+        allowed_junit = {_junit_module_name(nodeid) for nodeid in (allowed_nodes & recorded_nodes)}
+        for mod_name, reason in junit_collect_skips:
+            if mod_name not in allowed_junit:
+                problems.append(
+                    f"{label}的 junit 記錄了未列入排除清單的收集階段整檔跳過：{mod_name}（原因：{reason}）"
+                )
     expected = Counter(junit_key(n) for n in executed)
     if expected != actual:
         fewer = [f"{c}::{n}" for c, n in (expected - actual).elements()]
@@ -366,6 +411,11 @@ def _shard_problems(label: str, item: ShardInput, expect: Expectation) -> list[s
         problems.append(f"{label}的 re2 安裝狀態是 {report['re2_installed']}，應為 {expect.re2_installed}")
     for error in report["collect_errors"]:
         problems.append(f"{label}收集階段錯誤：{error.get('nodeid') if isinstance(error, dict) else error}")
+    if expect.forbid_skips:
+        allowed_modules = _allowed_collect_skip_modules(expect)
+        for nodeid, reason in _collect_skip_entries(report):
+            if nodeid not in allowed_modules:
+                problems.append(f"{label}收集階段整檔跳過（未列入排除清單）：{nodeid}（原因：{reason}）")
     if not report["finished"] or report["exit_status"] != 0:
         problems.append(f"{label}的 pytest 沒有正常結束（finished={report['finished']}、結束碼 {report['exit_status']}）")
     if not report["assigned"]:
@@ -385,7 +435,7 @@ def _shard_problems(label: str, item: ShardInput, expect: Expectation) -> list[s
         problems.append(f"{label}分到但沒有執行：{_some(fewer)}")
     if more:
         problems.append(f"{label}執行了不屬於本批或重複的測試：{_some(more)}")
-    return problems + _junit_problems(label, item, executed)
+    return problems + _junit_problems(label, item, executed, expect)
 
 
 def _selection_problems(reports: dict[int, dict[str, Any]], expect: Expectation) -> tuple[list[str], list[str]]:
@@ -393,20 +443,28 @@ def _selection_problems(reports: dict[int, dict[str, Any]], expect: Expectation)
     problems: list[str] = []
     first_index = min(reports)
     first = reports[first_index]
+    first_collect_skips = sorted(_collect_skip_entries(first))
     for index, report in sorted(reports.items()):
         for name, text in (("full", "收集到的測試"), ("selected", "選取的測試"), ("excluded", "被命令列排除的測試")):
             if report[name] != first[name]:
                 fewer, more = _missing(first[name], report[name]), _missing(report[name], first[name])
                 problems.append(
                     f"第 {index} 批與第 {first_index} 批{text}不同（{len(report[name])}／{len(first[name])}）：少了 [{_some(fewer)}]，多了 [{_some(more)}]")
+        if sorted(_collect_skip_entries(report)) != first_collect_skips:
+            problems.append(f"第 {index} 批與第 {first_index} 批收集階段整檔跳過的模組不同")
     full = first["full"]
     repeated = [n for n, count in Counter(full).items() if count > 1]
     if repeated:
         problems.append(f"收集結果有重複的 nodeid：{_some(repeated)}")
-    if expect.excluded is not None and Counter(first["excluded"]) != Counter(expect.excluded):
+    actual_excluded = (
+        [*first["excluded"], *(nodeid for nodeid, _ in _collect_skip_entries(first))]
+        if expect.forbid_skips
+        else list(first["excluded"])
+    )
+    if expect.excluded is not None and Counter(actual_excluded) != Counter(expect.excluded):
         problems.append(
-            f"被命令列排除的測試與預期不同：多排除 [{_some(_missing(first['excluded'], expect.excluded))}]，"
-            f"未排除 [{_some(_missing(expect.excluded, first['excluded']))}]")
+            f"被命令列排除的測試與預期不同：多排除 [{_some(_missing(actual_excluded, expect.excluded))}]，"
+            f"未排除 [{_some(_missing(expect.excluded, actual_excluded))}]")
     if expect.scope == "all":
         wanted = full
     else:
