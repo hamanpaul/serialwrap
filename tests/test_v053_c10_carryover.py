@@ -31,6 +31,7 @@ from realhw.cases import remote  # noqa: E402
 from serialwrap_regression.cases import f09_boot_uboot as f9  # noqa: E402
 from serialwrap_regression.cases import f10_device_handoff as f10_handoff  # noqa: E402
 from serialwrap_regression.cases import f10_login_creds as f10_login  # noqa: E402
+from sw_core import release_manifest  # noqa: E402
 from sw_core.auth import resolve_session_auth  # noqa: E402
 from sw_core.config import load_profiles  # noqa: E402
 from tools.stage3 import python_launcher  # noqa: E402
@@ -310,6 +311,7 @@ case "$*" in
   *"cat "*"/sw-uart.env"*) echo "export SERIALWRAP_RUN_DIR=/tmp/run" ;;
   *"daemon status"*) printf '%s\n' "$FAKE_STATUS" ;;
   *"readlink"*"/exe"*) printf '%s\n' "$FAKE_IMAGE" ;;
+  *"sha256sum -- "*) [ -n "$FAKE_PROFILE_LISTING" ] || exit 1; printf '%s\n' "$FAKE_PROFILE_LISTING" ;;
   *"sha256sum"*) printf '%s  -\n' "$FAKE_SHA256" ;;
   *"base64"*"/cmdline"*) printf '%s' "$FAKE_CMDLINE_B64" ;;
 esac
@@ -321,12 +323,25 @@ exit 0
 @pytest.mark.process_rpc
 @pytest.mark.parametrize(
     "scenario",
-    ["ok_copy", "ok_launcher", "wrong_rust_image", "wrong_script_argv", "missing_cmdline", "wrong_version", "wrong_sha"],
+    [
+        "ok_copy", "ok_launcher", "wrong_rust_image", "wrong_script_argv", "missing_cmdline", "wrong_version", "wrong_sha",
+        "no_profile_dir", "no_effective_profile",
+    ],
 )
 def test_c10_remote_tunnel_script_verifies_python_container_daemon(tmp_path: Path, scenario: str):
-    """C10：remote_tunnel_test.sh 在宣告 Python 時用共用分類器驗證容器 daemon，實際是 Rust 或未知一律於首斷言前 FAIL。"""
+    """C10：remote_tunnel_test.sh 在宣告 Python 時用共用分類器驗證容器 daemon，實際是 Rust 或未知一律於首斷言前 FAIL。
+
+    身分相符之後還要量 profiles（V053-5d631ff-2）：daemon 命令列沒有 ``--profile-dir``、或該目錄沒有測試 profile 時一樣
+    在首斷言前 FAIL。
+    """
     launcher_mode = scenario == "ok_launcher"
     bundle, cli, launcher, runtime = _make_python_bundle(tmp_path / "inst-py", launcher_mode=launcher_mode)
+    shipped = bundle / "py" / "sw_core" / "assets" / "profiles"
+    shipped.mkdir(parents=True)
+    (shipped / "default.yaml").write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+    document = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+    document["components"]["assets"] = {"profiles_sha256": release_manifest.tree_sha256(str(shipped))}
+    (bundle / "release-manifest.json").write_text(json.dumps(document), encoding="utf-8")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     docker = fake_bin / "docker"
@@ -347,7 +362,8 @@ def test_c10_remote_tunnel_script_verifies_python_container_daemon(tmp_path: Pat
         "version": "0.9.9" if scenario == "wrong_version" else PY_VERSION,
         "code_fingerprint": PY_FINGERPRINT,
     }
-    good_cmdline = b"/opt/sw-bundle/py/bin/python3\x00-I\x00-B\x00/opt/sw-bundle/py/serialwrapd.py\x00"
+    bare_cmdline = b"/opt/sw-bundle/py/bin/python3\x00-I\x00-B\x00/opt/sw-bundle/py/serialwrapd.py\x00"
+    good_cmdline = bare_cmdline + b"--profile-dir\x00/tmp/run/profiles\x00"
     if scenario == "ok_launcher":
         fake_image = python_launcher.interpreter_realpath()
         fake_sha = "1" * 64  # E3 啟動檔分支不比對主機直譯器 SHA
@@ -367,7 +383,7 @@ def test_c10_remote_tunnel_script_verifies_python_container_daemon(tmp_path: Pat
     else:
         fake_image = "/opt/sw-bundle/py/bin/python3"
         fake_sha = "0" * 64 if scenario == "wrong_sha" else _sha256_bytes(runtime.read_bytes())
-        cmdline_bytes = good_cmdline
+        cmdline_bytes = bare_cmdline if scenario == "no_profile_dir" else good_cmdline
 
     captured.update(
         PATH=f"{fake_bin}:{os.environ['PATH']}",
@@ -376,6 +392,7 @@ def test_c10_remote_tunnel_script_verifies_python_container_daemon(tmp_path: Pat
         FAKE_IMAGE=fake_image,
         FAKE_SHA256=fake_sha,
         FAKE_CMDLINE_B64=base64.b64encode(cmdline_bytes).decode("ascii") if cmdline_bytes else "",
+        FAKE_PROFILE_LISTING="" if scenario == "no_effective_profile" else f"{'c' * 64}  func-test.yaml",
     )
     done = subprocess.run(
         ["bash", str(remote._SCRIPT), "direct"],
