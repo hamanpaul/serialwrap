@@ -715,6 +715,57 @@ mod tests {
         }
     }
 
+    /// 第一次 `write` 內觸發「停止期限已過」並回 `WouldBlock`（模擬 Windows 短輪詢等待可寫跨過期限）；
+    /// 之後若再被呼叫就會成功，用來證明 framing 不會在期限後再發起一次傳送。
+    struct WouldBlockPastDeadline {
+        calls: usize,
+        out: Vec<u8>,
+        stop: Arc<ConnStop>,
+    }
+    impl Read for WouldBlockPastDeadline {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl Write for WouldBlockPastDeadline {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                self.stop
+                    .request_at(Instant::now() - STOP_WRITE_BUDGET - Duration::from_millis(1));
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl RpcServerStream for WouldBlockPastDeadline {
+        fn shutdown_read(&mut self) -> PalResult<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_line_does_not_resend_after_deadline_passed_during_would_block() {
+        // V053-04c1eff-1：等待可寫期間越過停止期限後，PAL 以 WouldBlock 交回控制權；framing 必須重查期限並放棄，
+        // 不得再發起第二次 write（即使對端此時已可寫）。
+        let stop = Arc::new(ConnStop::new());
+        let mut stream = WouldBlockPastDeadline {
+            calls: 0,
+            out: Vec::new(),
+            stop: Arc::clone(&stop),
+        };
+        assert!(!write_line_with(&mut stream, b"{\"ok\":true}\n", &stop, true));
+        assert_eq!(stream.calls, 1, "期限後不得再發起第二次 write");
+        assert!(stream.out.is_empty());
+    }
+
     #[test]
     fn write_line_enforces_chunk_cap_and_deadline_on_ok_writes() {
         let payload = vec![b'a'; WRITE_CHUNK_MAX * 4 + 17];

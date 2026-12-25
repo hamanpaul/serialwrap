@@ -305,6 +305,79 @@ fn tcp_server(handler: Arc<dyn RpcHandler>) -> (RpcServer, u16) {
     (RpcServer::start(listener, handler), port)
 }
 
+/// 包住真實 accepted stream：第一次 `write` 遇到背壓（`WouldBlock`／`TimedOut`）時送出一個事件，
+/// 讓測試能「確認送端確實被擋住」後才發停止或開始讀取（V053-04c1eff-2），而不是靠固定睡眠猜測。
+struct BackpressureStream {
+    inner: Box<dyn RpcServerStream>,
+    event: crossbeam_channel::Sender<()>,
+    signalled: bool,
+}
+impl Read for BackpressureStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl Write for BackpressureStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let result = self.inner.write(buf);
+        if let Err(error) = &result {
+            if !self.signalled
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            {
+                self.signalled = true;
+                let _ = self.event.send(());
+            }
+        }
+        result
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl RpcServerStream for BackpressureStream {
+    fn shutdown_read(&mut self) -> PalResult<()> {
+        self.inner.shutdown_read()
+    }
+    fn set_read_timeout(&mut self, d: Option<Duration>) -> PalResult<()> {
+        self.inner.set_read_timeout(d)
+    }
+}
+
+struct BackpressureListener {
+    inner: Box<dyn RpcListener>,
+    event: crossbeam_channel::Sender<()>,
+}
+impl RpcListener for BackpressureListener {
+    fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        Ok(self.inner.accept(timeout)?.map(|inner| {
+            Box::new(BackpressureStream {
+                inner,
+                event: self.event.clone(),
+                signalled: false,
+            }) as Box<dyn RpcServerStream>
+        }))
+    }
+    fn close(self: Box<Self>) {
+        self.inner.close();
+    }
+}
+
+/// 同 [`tcp_server`]，另回傳「第一次寫入遇到背壓」事件通道。
+fn tcp_server_with_backpressure_events(
+    handler: Arc<dyn RpcHandler>,
+) -> (RpcServer, u16, crossbeam_channel::Receiver<()>) {
+    let port = free_port();
+    let ep = EndpointSpec::Tcp { host: "127.0.0.1".into(), port };
+    let opts = ListenOptions { mode: 0o660, group: None, ensure_dir_mode: None };
+    let listener = sw_pal::native().rpc_listen.bind(&ep, &opts).expect("bind tcp loopback");
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let listener = Box::new(BackpressureListener { inner: listener, event: tx });
+    (RpcServer::start(listener, handler), port, rx)
+}
+
 fn connect(port: u16) -> TcpStream {
     let s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -734,18 +807,16 @@ fn s1_stop_bounds_write_when_reader_drains_512kib_every_50ms() {
 }
 
 /// S1（情況 2）：讀取端完全不收，停止要求發出後在停止時刻 + 2 s 內收斂並關閉連線。
+/// 先等到伺服器端實際遇到寫入背壓才發停止（V053-04c1eff-2），確保期限是對「已被擋住的寫入」生效。
 #[test]
 fn s1_stop_bounds_write_when_reader_never_reads() {
     let h = new_h();
-    let (server, port) = tcp_server(h.clone());
+    let (server, port, backpressure) = tcp_server_with_backpressure_events(h.clone());
     let mut c = connect(port);
     c.write_all(b"{\"id\":1,\"method\":\"huge\"}\n").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while h.0.lock().unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "handler 未被呼叫");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(200));
+    backpressure
+        .recv_timeout(Duration::from_secs(15))
+        .expect("S1：48 MiB 回應在讀取端不收時，伺服器端必須遇到寫入背壓");
     let t0 = Instant::now();
     let converged = server.stop(Duration::from_secs(5));
     let took = t0.elapsed();
@@ -754,7 +825,7 @@ fn s1_stop_bounds_write_when_reader_never_reads() {
         took < Duration::from_millis(3200),
         "S1：讀取端完全不收時 stop 耗時 {took:?} 超出停止時刻 + 2 s"
     );
-    // 伺服器端已關閉連線：把核心緩衝讀完必得 EOF，且總量遠小於 48 MiB。
+    // 伺服器端已關閉連線：把核心緩衝讀完必須以 EOF（或連線重設）結束，不得是讀取逾時；總量遠小於 48 MiB。
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut drained = 0usize;
     let mut buf = vec![0u8; 64 * 1024];
@@ -762,7 +833,11 @@ fn s1_stop_bounds_write_when_reader_never_reads() {
         match c.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => drained += n,
-            Err(_) => break,
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => break,
+            Err(e) => panic!("S1：伺服器應關閉連線（EOF／重設），實際 {e:?}（已收 {drained} bytes）"),
         }
     }
     assert!(
@@ -891,26 +966,32 @@ fn s2_in_flight_daemon_stop_reply_delivered_completely_within_budget() {
 #[test]
 fn s4_unstopped_slow_reader_and_large_response_keep_behavior_and_throughput() {
     let h = new_h();
-    let (server, port) = tcp_server(h.clone());
+    let (server, port, backpressure) = tcp_server_with_backpressure_events(h.clone());
 
-    // 1. 無停止要求下的慢速客戶端：延遲 2.4 s（大於舊 Windows SO_SNDTIMEO = 2 s）後才讀取 big（256 KiB）與後續 ping。
+    // 1. 無停止要求下的慢速客戶端：48 MiB 回應遠大於 loopback 收送緩衝，伺服器端必然遇到寫入背壓；
+    //    確認背壓事件後讓客戶端再停讀 2.4 s（大於舊 Windows SO_SNDTIMEO = 2 s），之後必須完整收到回應，
+    //    且同連線後續 ping 照常回應（V053-04c1eff-2：以事件而非固定睡眠建立「送端確實被擋住」的前提）。
     let mut slow_c = connect(port);
-    slow_c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    slow_c.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     slow_c
-        .write_all(b"{\"id\":1,\"method\":\"big\"}\n{\"id\":2,\"method\":\"ping\"}\n")
+        .write_all(b"{\"id\":1,\"method\":\"huge\"}\n{\"id\":2,\"method\":\"ping\"}\n")
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.0.lock().unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "big handler 未被呼叫");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    backpressure
+        .recv_timeout(Duration::from_secs(15))
+        .expect("S4：慢讀客戶端下伺服器端必須先遇到寫入背壓");
     std::thread::sleep(Duration::from_millis(2400));
-    let l1 = read_line(&mut slow_c).expect("S4：無停止要求下超過 2 s 慢讀不得截斷");
-    let l2 = read_line(&mut slow_c).expect("S4：慢讀後同連線後續請求照常回應");
+    // 48 MiB 單行不能逐位元組讀：改用大緩衝 BufRead。
+    let mut slow_reader = std::io::BufReader::with_capacity(256 * 1024, slow_c);
+    let mut l1 = String::new();
+    std::io::BufRead::read_line(&mut slow_reader, &mut l1)
+        .expect("S4：無停止要求下超過 2 s 慢讀不得截斷");
+    let mut l2 = String::new();
+    std::io::BufRead::read_line(&mut slow_reader, &mut l2)
+        .expect("S4：慢讀後同連線後續請求照常回應");
     assert!(l1.starts_with("{\"id\":1,\"ok\":true,\"blob\":\"") && l1.ends_with("\"}\n"));
-    assert_eq!(l1.len(), 256 * 1024 + "{\"id\":1,\"ok\":true,\"blob\":\"\"}\n".len());
+    assert_eq!(l1.len(), 48 * 1024 * 1024 + "{\"id\":1,\"ok\":true,\"blob\":\"\"}\n".len());
     assert_eq!(l2, "{\"id\":2,\"ok\":true}\n");
-    drop(slow_c);
+    drop(slow_reader);
 
     // 2. 無停止要求下的 48 MiB 大回應完整送達與耗時觀測。
     let mut fast_c = connect(port);

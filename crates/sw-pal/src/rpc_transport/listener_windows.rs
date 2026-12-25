@@ -214,8 +214,10 @@ impl Write for WinRpcServerStream {
                 Err(error) => return Err(error),
             }
         }
-        // 緩衝已滿：短輪詢等待可寫（100 ms）；到期回 WouldBlock（不設 SO_SNDTIMEO，socket 完好無損），
-        // 讓 sw-daemon framing 定期檢查停止總期限（S1／S3），無停止時則持續重試不截斷（S4）。
+        // 緩衝已滿：短輪詢等待可寫（100 ms）。不論是到期或已可寫，等待之後一律以 WouldBlock 交回控制權，
+        // 由 sw-daemon framing 先重查停止總期限（S1／S3）再決定是否發起下一次 write；若在此直接再寫，
+        // 輪詢醒來時已越過期限仍會多送一次（V053-04c1eff-1）。無停止要求時 framing 立即重試，不截斷（S4）；
+        // 多一次 loop 迭代只在緩衝滿載時發生，快路徑吞吐不受影響。不設 SO_SNDTIMEO，socket 完好無損。
         let socket = self.stream.as_raw_socket() as SOCKET;
         let deadline = Instant::now().checked_add(SERVER_WRITE_TIMEOUT);
         let Some(revents) = poll_single_socket(socket, POLLWRNORM, deadline)? else {
@@ -224,22 +226,14 @@ impl Write for WinRpcServerStream {
         if revents & POLLNVAL != 0 {
             return Err(io::Error::from(ErrorKind::InvalidInput));
         }
-        loop {
-            match self.stream.write(buf) {
-                Ok(n) => return Ok(n),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    if revents & (POLLERR | POLLHUP) != 0 {
-                        return Err(match socket_so_error(socket) {
-                            Some(code) => io::Error::from_raw_os_error(code),
-                            None => io::Error::from(ErrorKind::BrokenPipe),
-                        });
-                    }
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
-            }
+        if revents & (POLLERR | POLLHUP) != 0 {
+            // 對端已斷或 socket 出錯：直接回報錯誤，避免 WouldBlock 與立即返回的 poll 形成忙迴圈。
+            return Err(match socket_so_error(socket) {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::from(ErrorKind::BrokenPipe),
+            });
         }
+        Err(io::Error::from(ErrorKind::WouldBlock))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -345,6 +339,46 @@ mod tests {
             }
         }
         assert!(saw_would_block, "應在填滿緩衝後觀測到短輪詢 WouldBlock");
+    }
+
+    #[test]
+    fn win_rpc_server_stream_write_hands_back_would_block_even_when_socket_becomes_writable() {
+        // V053-04c1eff-1：等待可寫醒來後不得在 PAL 內再送一次，必須回 WouldBlock 讓 framing 重查停止期限。
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let mut peer = TcpStream::connect(addr).expect("connect loopback");
+        let (stream, _) = listener.accept().expect("accept");
+        stream.set_nonblocking(true).expect("set_nonblocking");
+        let mut server = WinRpcServerStream {
+            stream,
+            read_timeout: None,
+            read_shutdown: false,
+        };
+        let chunk = vec![b'x'; 64 * 1024];
+        let started = Instant::now();
+        loop {
+            match server.stream.write(&chunk) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) => panic!("填滿緩衝時不應失敗：{error}"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "無法填滿核心傳送緩衝");
+        }
+        // 對端在 50 ms 後開始排空（晚於快路徑、早於 100 ms 輪詢到期），使輪詢期間 socket 變成可寫。
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut sink = vec![0u8; 256 * 1024];
+            peer.set_read_timeout(Some(Duration::from_millis(300))).expect("peer timeout");
+            while peer.read(&mut sink).is_ok_and(|n| n > 0) {}
+        });
+        let result = server.write(b"MARK");
+        let kind = result.as_ref().err().map(io::Error::kind);
+        drainer.join().expect("drainer");
+        assert_eq!(
+            kind,
+            Some(ErrorKind::WouldBlock),
+            "可寫後也必須回 WouldBlock、不得 Ok（實際 {result:?}）"
+        );
     }
 
     #[test]
