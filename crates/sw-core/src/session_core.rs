@@ -2256,7 +2256,7 @@ impl SessionCore {
                 grant
                     .cmd_id
                     .as_deref()
-                    .and_then(|id| self.deps.registry.get(id))
+                    .and_then(|id| self.deps.registry.get_meta(id))
                     .and_then(|record| record.get("expected_duration_s").cloned())
                     .filter(|v| !v.is_null())
             })
@@ -4624,7 +4624,7 @@ impl SessionCore {
             } => vec![Effect::Reply(
                 reply,
                 match self.background.get(&cmd_id) {
-                    Some(capture) => capture.result(from_chunk, limit),
+                    Some(capture) => capture_reply(capture, from_chunk, limit),
                     None => Ok(
                         pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id },
                     ),
@@ -9251,7 +9251,7 @@ impl SessionCore {
         let Some((op_id, cmd_id)) = aborted_op else {
             return;
         };
-        let Some(record) = self.deps.registry.get(cmd_id) else {
+        let Some(record) = self.deps.registry.get_meta(cmd_id) else {
             return;
         };
         let terminal = record.get("done_at").is_some_and(|value| !value.is_null())
@@ -10155,7 +10155,7 @@ impl SessionCore {
 
     /// 停在 `replay_parked` 的命令已被其他路徑終結（cancel 等）時不再送出。
     fn parked_terminal(&self, cmd_id: &str) -> bool {
-        self.deps.registry.get(cmd_id).is_none_or(|record| {
+        self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("done_at").is_some_and(|value| !value.is_null())
                 || record.get("status").and_then(PyValue::as_str) != Some("running")
         })
@@ -10164,7 +10164,7 @@ impl SessionCore {
     /// 已終結（取消）的停放命令：只結算 registry 在途指標。`complete()` 不覆寫 canceled 紀錄；紀錄已淘汰時
     /// 同樣只清指標（Python worker 收尾 `_running.pop`）。其他終態已由其完成者結算，不重複寫入。
     fn settle_parked_terminal(&mut self, cmd_id: &str) {
-        let canceled_or_gone = self.deps.registry.get(cmd_id).is_none_or(|record| {
+        let canceled_or_gone = self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("status").and_then(PyValue::as_str) == Some("canceled")
         });
         if canceled_or_gone {
@@ -10215,7 +10215,8 @@ impl SessionCore {
             self.wall_iso(),
             now,
             self.background_seq,
-        );
+        )
+        .spooled(self.deps.bg_index.spool());
         let created_at = capture.created_at.clone();
         self.background.insert(cmd_id.to_string(), capture);
         // `_evict_background_locked`：全域（manager 層）上限，依 `created_at` 淘汰最舊的已終結 capture；
@@ -10344,7 +10345,7 @@ impl SessionCore {
 
     fn result_tail(&self, cmd_id: &str, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
         if let Some(capture) = self.background.get(cmd_id) {
-            return capture.result(from_chunk, limit);
+            return capture_reply(capture, from_chunk, limit);
         }
         Ok(bg_fallback_from_registry(
             &self.deps.registry,
@@ -12643,6 +12644,15 @@ fn py_int(value: i128) -> PyValue {
     PyValue::Int(PyInt::Small(value))
 }
 
+/// capture 的 `result_tail` 回覆；落地內容讀不到時回 [`crate::capture::spool_read_failure_reply`]（0.5.3 D2 P3），
+/// 由 service 轉成 RPC 例外，不當成查無。
+fn capture_reply(capture: &BackgroundCapture, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+    match capture.result_checked(from_chunk, limit) {
+        Ok(result) => result,
+        Err(e) => Ok(crate::capture::spool_read_failure_reply(&e)),
+    }
+}
+
 /// Python `_bg_fallback_from_arbiter`：capture 尚未建立（或已不在任何 session）時以命令紀錄合成 result_tail 回應；
 /// 非 background、done、已開始的 canceled 回 CMD_NOT_FOUND（審查 F76：service 於全域 capture 查無後才呼叫）。
 pub fn bg_fallback_from_registry(
@@ -12651,7 +12661,7 @@ pub fn bg_fallback_from_registry(
     from_chunk: i128,
 ) -> PyDict {
     let not_found = pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id };
-    let Some(record) = registry.get(cmd_id) else {
+    let Some(record) = registry.get_meta(cmd_id) else {
         return not_found;
     };
     if record.get("execution_mode").and_then(PyValue::as_str) != Some("background") {

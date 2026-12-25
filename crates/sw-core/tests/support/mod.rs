@@ -1908,6 +1908,14 @@ impl ActorRig {
         )
     }
 
+    /// 0.5.3 D2：附 ConsoleHub 並注入共用的 background capture 索引（落地檔目錄掛在索引上）。
+    pub fn new_with_hub_and_bg_index(
+        profile_yaml: &str,
+        bg_index: Arc<sw_core::capture::BackgroundIndex>,
+    ) -> ActorRig {
+        ActorRig::new_inner(profile_yaml, |_| {}, true, bg_index, 67_108_864)
+    }
+
     /// issue 355 D10：附 ConsoleHub（reader 的 RX 經 hub 送到 console）且時鐘只由測試推進的 actor rig。
     pub fn new_with_hub_controlled_clock(profile_yaml: &str) -> ActorRig {
         Self::new_inner_with_clock(
@@ -2311,6 +2319,16 @@ impl ActorRig {
     /// Task 12b：WAL 健康快照（`healthy` 等斷言用）。
     pub fn wal_health(&self) -> sw_core::wal::WalHealth {
         self.wal.health()
+    }
+
+    /// 0.5.3 D2：`wal.reset`（`WalWriter::reset`；service 的 `wal.reset` RPC 只呼叫這一個）。
+    pub fn wal_reset_for_test(&self) {
+        self.wal.reset().expect("wal.reset");
+    }
+
+    /// 0.5.3 D2：本測試台的命令登錄表（掛上落地檔目錄、查 stdout 的落地狀態）。
+    pub fn registry_for_test(&self) -> Arc<CommandRegistry> {
+        self.reg.clone()
     }
 
     /// Task 12b：actor 事件延遲探針（test-fakes）。

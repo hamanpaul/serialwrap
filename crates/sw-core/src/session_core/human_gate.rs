@@ -282,7 +282,7 @@ impl SessionCore {
             let Some(wait) = self.human_gate.waits.remove(&cmd_id) else {
                 continue;
             };
-            let record = self.deps.registry.get(&cmd_id);
+            let record = self.deps.registry.get_meta(&cmd_id);
             let status = record
                 .as_ref()
                 .and_then(|record| record.get("status").and_then(PyValue::as_str).map(str::to_string));
