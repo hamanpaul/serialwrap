@@ -2101,7 +2101,11 @@ pub fn run_with_hooks(argv: Vec<String>, platform: Platform, hooks: DaemonHooks)
         // in-process 測試不改全域記錄器（等級與記錄檔只由產品 `run()` 設定）。
         install_log: false,
     };
-    run_guarded(argv, platform, inner)
+    let rc = run_guarded(argv, platform, inner);
+    // 與 `run()` 相同：回傳前有界等記錄檔與非同步 stderr 佇列寫完（FR-io-04）。child 測試隨即
+    // `std::process::exit`，不等就會丟掉 `shutdown incomplete` 等最後幾行（stderr 整段為空）。
+    let _ = daemon_log::flush(LOG_FLUSH);
+    rc
 }
 
 /// `DaemonHooks::block_flash_endpoint_stop` 的 console 包裝（僅 test-fakes）：`create_pty` 產生的 master 在
