@@ -519,7 +519,7 @@ def test_linux_tag_job_packages_verifies_and_uploads_symbols() -> None:
     assert '"dist/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz"' in upload
 
 
-@pytest.mark.memory_only
+@pytest.mark.process_rpc
 def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols(tmp_path: Path) -> None:
     job = "publish-windows-bundle"
     mkbundle = _job_step(job, "mkbundle")["run"]
