@@ -35,6 +35,7 @@ pub mod select;
 pub mod serial;
 pub mod service_ctl;
 pub mod signal;
+pub mod spool;
 pub mod spool_fs;
 pub mod sysenv;
 #[cfg(feature = "test-fakes")]

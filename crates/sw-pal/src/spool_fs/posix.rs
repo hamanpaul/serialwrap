@@ -82,10 +82,9 @@ impl SpoolFs for PosixSpoolFs {
         if raw < 0 {
             let e = last_error();
             return Err(match e.raw_os_error() {
-                Some(libc::ELOOP) | Some(libc::ENOTDIR) => SpoolOpenError::Rejected(format!(
-                    "{} 是符號連結或不是目錄",
-                    dir.display()
-                )),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                    SpoolOpenError::Rejected([&*dir.to_string_lossy(), " 是符號連結或不是目錄"].concat())
+                }
                 _ => SpoolOpenError::Io(map_file_error(e)),
             });
         }
@@ -95,11 +94,9 @@ impl SpoolFs for PosixSpoolFs {
         // SAFETY: geteuid 沒有前置條件。
         let euid = unsafe { libc::geteuid() };
         if st.st_uid != euid {
-            return Err(SpoolOpenError::Rejected(format!(
-                "{} 的擁有者不是本人（uid {}）",
-                dir.display(),
-                st.st_uid
-            )));
+            return Err(SpoolOpenError::Rejected(
+                [&*dir.to_string_lossy(), " 的擁有者不是本人（uid ", &st.st_uid.to_string(), "）"].concat(),
+            ));
         }
         if st.st_mode & 0o7777 != 0o700 {
             // SAFETY: 對自己擁有的目錄 fd 設定權限。
@@ -117,13 +114,11 @@ impl SpoolFs for PosixSpoolFs {
                 0o600 as libc::c_uint,
             )
         };
+        let lock_path = join(dir, LOCK_FILE_NAME);
         if lock_raw < 0 {
             let e = last_error();
             return Err(match e.raw_os_error() {
-                Some(libc::ELOOP) => SpoolOpenError::Rejected(format!(
-                    "{} 是符號連結",
-                    join(dir, LOCK_FILE_NAME).display()
-                )),
+                Some(libc::ELOOP) => SpoolOpenError::Rejected([&*lock_path.to_string_lossy(), " 是符號連結"].concat()),
                 _ => SpoolOpenError::Io(map_file_error(e)),
             });
         }
@@ -131,10 +126,9 @@ impl SpoolFs for PosixSpoolFs {
         let lock_file = unsafe { File::from_raw_fd(lock_raw) };
         let lst = fstat(lock_file.as_raw_fd()).map_err(|e| SpoolOpenError::Io(map_file_error(e)))?;
         if !is_regular(&lst) || lst.st_uid != euid {
-            return Err(SpoolOpenError::Rejected(format!(
-                "{} 不是本人擁有的一般檔案",
-                join(dir, LOCK_FILE_NAME).display()
-            )));
+            return Err(SpoolOpenError::Rejected(
+                [&*lock_path.to_string_lossy(), " 不是本人擁有的一般檔案"].concat(),
+            ));
         }
         // SAFETY: fd 由 lock_file 持有。
         if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
