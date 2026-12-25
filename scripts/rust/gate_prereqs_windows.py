@@ -13,6 +13,8 @@
 - bundle 採與 Linux `gate_prereqs.sh` 相同的 Stage 2 形狀（`stage: "rust-2-dev"`、含 `components.daemon.state_schema`、
   `py/python.exe` 與 `py/sw_core`），manifest 產生直接重用 `scripts/rust/mkbundle_windows.py` 的 `build_stage_manifest`，
   並以 `contracts/release_manifest.schema.json` 驗證後才寫出。
+- 注意：此測試前置 dev bundle 的 `py/python.exe` 僅複製宿主直譯器執行檔本體（不含完整 DLL 與標準函式庫），
+  僅供 manifest 與 `SHA256SUMS` 雜湊核對，不可作為獨立嵌入式 Python 執行；需要執行 Python 的測試改讀 `SW_TEST_PYTHON`。
 """
 
 from __future__ import annotations
@@ -87,7 +89,10 @@ def _prepare_owned_dir(path: pathlib.Path) -> None:
 
 
 def _stage_stage2_py_tree(repo: pathlib.Path, version_dir: pathlib.Path, python_exe: pathlib.Path) -> pathlib.Path:
-    """佈署 Stage 2 dev bundle 的 `py/python.exe`、`py/sw_core` 與第三方授權檔，回傳 `py/sw_core`。"""
+    """佈署 Stage 2 dev bundle 的 `py/python.exe`、`py/sw_core` 與第三方授權檔，回傳 `py/sw_core`。
+
+    `py/python.exe` 僅複製直譯器本體供雜湊核對（不含完整 DLL／stdlib，不可直接執行）。
+    """
     py_dir = version_dir / "py"
     py_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(python_exe, py_dir / "python.exe")

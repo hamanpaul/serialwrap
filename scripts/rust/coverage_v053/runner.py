@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -60,14 +61,17 @@ SELFCHECK_CHILD_LINES = (7, 8, 9)  # child_only 函式本體（abort 前執行�
 # RUSTC_WORKSPACE_WRAPPER 維持 opt-level=0 並加上連續模式覆蓋率插樁（避免 opt-level=1 造成函式計數不符）。
 EXTERNAL_DEPS_OPT_LEVEL = 3
 
-WORKSPACE_WRAPPER_RS = r"""use std::env;
-use std::process::{Command, exit};
+# 覆蓋率量測執行期設給測試 binary 的環境變數（2026-12-25 編排者裁決 1／T9）；一般 CI 不設。
+COVERAGE_INSTRUMENTED_ENV = "SW_COVERAGE_INSTRUMENTED"
 
-fn main() {
+_WORKSPACE_WRAPPER_TEMPLATE = r"""use std::env;
+use std::process::{{Command, exit}};
+
+fn main() {{
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
+    if args.is_empty() {{
         exit(2);
-    }
+    }}
     let rustc = &args[0];
     let rest = &args[1..];
     // Cargo 會經由 RUSTC_WORKSPACE_WRAPPER 呼叫 `rustc -vV` 與 `--print=...` 探測；
@@ -87,19 +91,33 @@ fn main() {
         .any(|a| a == "--crate-name" || a.starts_with("@"));
     let mut cmd = Command::new(rustc);
     cmd.args(rest);
-    if has_target && !is_probe && !is_build_script && !is_proc_macro {
-        cmd.arg("-C").arg("instrument-coverage");
-        cmd.arg("-C").arg("llvm-args=-runtime-counter-relocation");
-    }
-    match cmd.status() {
+    if has_target && !is_probe && !is_build_script && !is_proc_macro {{
+{flag_lines}
+    }}
+    match cmd.status() {{
         Ok(status) => exit(status.code().unwrap_or(1)),
-        Err(err) => {
-            eprintln!("ws-cov-wrap 啟動 rustc 失敗：{err}");
+        Err(err) => {{
+            eprintln!("ws-cov-wrap 啟動 rustc 失敗：{{err}}");
             exit(1);
-        }
-    }
-}
+        }}
+    }}
+}}
 """
+
+
+def rustflags(platform: str) -> str:
+    """連續模式在 Linux 與 windows-msvc 都需要 runtime counter relocation（目前兩個平台旗標相同）。"""
+    return "-C instrument-coverage -C llvm-args=-runtime-counter-relocation"
+
+
+def workspace_wrapper_source(platform: str) -> str:
+    """由 rustflags(platform) 單一事實來源產生 RUSTC_WORKSPACE_WRAPPER 原始碼。"""
+    tokens = shlex.split(rustflags(platform))
+    flag_lines = "\n".join(f"        cmd.arg({json.dumps(tok)});" for tok in tokens)
+    return _WORKSPACE_WRAPPER_TEMPLATE.format(flag_lines=flag_lines)
+
+
+WORKSPACE_WRAPPER_RS = workspace_wrapper_source("linux")
 
 
 def build_workspace_wrapper(workdir: Path, platform: str) -> Path:
@@ -107,7 +125,7 @@ def build_workspace_wrapper(workdir: Path, platform: str) -> Path:
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     src = workdir / "ws_cov_wrap.rs"
-    src.write_text(WORKSPACE_WRAPPER_RS, encoding="utf-8")
+    src.write_text(workspace_wrapper_source(platform), encoding="utf-8")
     exe = workdir / ("ws-cov-wrap.exe" if platform == "windows" else "ws-cov-wrap")
     r = subprocess.run(["rustc", "-O", str(src), "-o", str(exe)], capture_output=True, text=True)
     if r.returncode != 0:
@@ -115,9 +133,28 @@ def build_workspace_wrapper(workdir: Path, platform: str) -> Path:
     return exe
 
 
-def rustflags(platform: str) -> str:
-    """連續模式在 Linux 與 windows-msvc 都需要 runtime counter relocation（目前兩個平台旗標相同）。"""
-    return "-C instrument-coverage -C llvm-args=-runtime-counter-relocation"
+def build_invocation(
+    wrapper_exe: Path,
+    packages: list[str] | None = None,
+    base_env: dict[str, str] | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    """組出插樁建置的環境與 cargo 命令（工作區經 wrapper 以 opt-level=0 插樁，外部相依不插樁且 opt-level=3）。"""
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    env["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper_exe)
+    cmd = [
+        "cargo",
+        "test",
+        "--all-features",
+        "--no-run",
+        "--message-format",
+        "json",
+        "--config",
+        f'profile.dev.package."*".opt-level={EXTERNAL_DEPS_OPT_LEVEL}',
+    ]
+    cmd += [x for p in packages for x in ("-p", p)] if packages else ["--workspace"]
+    return env, cmd
 
 
 def profile_env(pool: Path, platform: str) -> dict[str, str]:
@@ -333,15 +370,27 @@ def _summ(log: Path) -> tuple[int, int]:
     return passed, failed
 
 
-def run_binary(b: TestBinary, env: dict[str, str], log_dir: Path, *, timeout: int, ignored: str | None, threads: str) -> BinaryResult:
-    suffix = f".ign-{ignored}" if ignored else ""
-    log = log_dir / f"{b.crate}.{b.kind or 'bin'}.{b.name}{suffix}.log"
-    e = dict(env, CARGO_PKG_NAME=b.crate, RUST_BACKTRACE="0", RUST_TEST_THREADS=threads)
+def binary_env(env: dict[str, str], b: TestBinary, *, threads: str) -> dict[str, str]:
+    """組出單一測試 binary 的執行環境（帶覆蓋率量測標記並清除建置期旗標）。"""
+    e = dict(
+        env,
+        CARGO_PKG_NAME=b.crate,
+        RUST_BACKTRACE="0",
+        RUST_TEST_THREADS=threads,
+        **{COVERAGE_INSTRUMENTED_ENV: "1"},
+    )
     if b.cwd:
         e["CARGO_MANIFEST_DIR"] = str(b.cwd)
     e.pop("RUSTFLAGS", None)
     e.pop("CARGO_ENCODED_RUSTFLAGS", None)
     e.pop("RUSTC_WORKSPACE_WRAPPER", None)
+    return e
+
+
+def run_binary(b: TestBinary, env: dict[str, str], log_dir: Path, *, timeout: int, ignored: str | None, threads: str) -> BinaryResult:
+    suffix = f".ign-{ignored}" if ignored else ""
+    log = log_dir / f"{b.crate}.{b.kind or 'bin'}.{b.name}{suffix}.log"
+    e = binary_env(env, b, threads=threads)
     args = [str(b.path)] + (["--ignored", ignored] if ignored else [])
     t0 = time.time()
     posix = os.name == "posix"
@@ -422,30 +471,34 @@ def cmd_selfcheck(args) -> int:
 # ---------------------------------------------------------------------------------------
 DEFAULT_BIN_TIMEOUT = 900
 # 工作區五個 crate 維持 opt-level=0（opt-level=1 在 Linux 實證造成 llvm-cov 6307 個函式計數不符與 90 行已覆蓋產品碼
-# 遺失計數），外部相依則改為不插樁並以 opt-level=3 編譯；對窮舉類 binary 另維持較高單檔逾時：
-# - sw_proto／sw_core：Windows MSVC 插樁實測分別約 1640 秒與 1348 秒（run 51709227552），給 2400 秒。
-# - v053_convergence：先前外部相依未最佳化時於 2400 秒逾時，先給 3600 秒取得首次 Windows 實測完成時間後再校正。
+# 遺失計數），外部相依則改為不插樁並以 opt-level=3 編譯；對窮舉類 lib binary 維持較高單檔逾時：
+# - sw_proto／sw_core：Windows MSVC 工作區插樁實測分別約 1482 秒與 1493 秒（run 51724412772），給 2400 秒。
+# - v053_convergence：run 51724412772 實測 121.5 秒，已移出加長逾時清單並回到預設 900 秒。
 SLOW_LIB_TIMEOUTS: dict[tuple[str, str, str], int] = {
     ("sw-proto", "lib", "sw_proto"): 2400,
     ("sw-core", "lib", "sw_core"): 2400,
-    ("sw-core", "test", "v053_convergence"): 3600,
 }
 # 分批權重（LPT 貪婪分配，讓重型 binary 分散到不同 shard）：
-# sw_proto／sw_core／v053_single_handle／command_exec／arbiter／i361／custody／handoff_stop／drain_release_e2e／
-# i264_half_line 依 Windows MSVC 插樁 run 51709227552 實測秒數；v053_convergence 暫設高權重以獨立分流、待首次完成後校正。
+# 依 Windows MSVC 工作區插樁 run 51724412772 各批 run.tsv 實測秒數校正（四捨五入至整數）。
 SHARD_WEIGHTS: dict[tuple[str, str, str], int] = {
-    ("sw-proto", "lib", "sw_proto"): 1640,
-    ("sw-core", "lib", "sw_core"): 1350,
-    ("sw-core", "test", "v053_convergence"): 1300,
-    ("sw-core", "test", "v053_single_handle"): 684,
-    ("sw-core", "test", "command_exec"): 447,
-    ("sw-core", "test", "arbiter"): 372,
-    ("sw-core", "test", "i363_quiet_starvation"): 200,
-    ("sw-core", "test", "i361_login_prompt_under_log"): 121,
-    ("sw-core", "test", "custody"): 86,
-    ("sw-daemon", "test", "handoff_stop"): 79,
-    ("sw-core", "test", "drain_release_e2e"): 72,
-    ("sw-core", "test", "i264_half_line"): 57,
+    ("sw-core", "lib", "sw_core"): 1493,
+    ("sw-proto", "lib", "sw_proto"): 1482,
+    ("sw-core", "test", "v053_convergence"): 122,
+    ("sw-core", "test", "command_exec"): 106,
+    ("sw-core", "test", "custody"): 54,
+    ("sw-daemon", "test", "dispatch"): 46,
+    ("sw-core", "test", "i361_login_prompt_under_log"): 44,
+    ("sw-core", "test", "lease_selftest"): 43,
+    ("sw-core", "test", "drain_release_e2e"): 34,
+    ("sw-core", "test", "i363_quiet_starvation"): 33,
+    ("sw-core", "test", "v053_single_handle"): 33,
+    ("sw-daemon", "test", "handoff_stop"): 28,
+    ("sw-core", "test", "session_manager"): 26,
+    ("sw-core", "test", "bc16_window"): 24,
+    ("sw-core", "test", "arbiter"): 23,
+    ("sw-core", "test", "login_quiet"): 19,
+    ("sw-daemon", "test", "daemon_log"): 18,
+    ("sw-pal", "test", "fakes_selftest"): 16,
 }
 
 
@@ -496,7 +549,7 @@ def add_run_arguments(p) -> None:
     p.add_argument("--crate", action="append", dest="crates", help="納入 lcov 的 crate（預設 K1 的五個）")
     p.add_argument("--ignored-prefix", action="append", default=None, help="另以 `--ignored <前綴>` 再跑一輪（預設 Linux 為 cap_posix_pty__；給空字串關閉）")
     p.add_argument("--threads", default="4", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）。預設 4＝GitHub 託管 runner 的核心數；依賴實時處理速度的測試插樁後仍可能紅燈（目前清單見 docs/rust-coverage-v053.md）")
-    p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core lib 與 v053_convergence 下限 2400 秒）")
+    p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core lib 下限 2400 秒）")
     p.add_argument("--shard", default=None, help="分批執行，格式 I/N（1 起算）；省略則執行全部測試 binary")
     p.add_argument("--no-isolate", action="store_true", help="不建立拋棄式 HOME／XDG 與替身（不建議）")
     p.add_argument("--skip-selfcheck", action="store_true", help="略過子行程計數自檢（僅開發用；run_ok 為假，judge／gate 拒收）")
@@ -529,6 +582,11 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     out = Path(args.out).resolve()
     platform = args.platform
     crates = tuple(args.crates) if args.crates else DEFAULT_CRATES
+    try:
+        shard = parse_shard(args.shard) if getattr(args, "shard", None) else None
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     if out.exists() and any(out.iterdir()):
         print(f"輸出目錄 {out} 非空；請換一個新目錄（避免舊計數混入）", file=sys.stderr)
         return 2
@@ -580,21 +638,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         _write_meta(out, meta)
         print(meta["problems"][-1], file=sys.stderr)
         return 4
-    env = dict(os.environ)
-    env.pop("RUSTFLAGS", None)
-    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    env["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper_exe)
-    cmd = [
-        "cargo",
-        "test",
-        "--all-features",
-        "--no-run",
-        "--message-format",
-        "json",
-        "--config",
-        f'profile.dev.package."*".opt-level={EXTERNAL_DEPS_OPT_LEVEL}',
-    ]
-    cmd += [x for p in args.packages for x in ("-p", p)] if args.packages else ["--workspace"]
+    env, cmd = build_invocation(wrapper_exe, args.packages)
     print("建置：" + " ".join(cmd), flush=True)
     t0 = time.time()
     with open(out / "cargo-build.jsonl", "wb") as jf, open(out / "logs" / "build.log", "wb") as ef:
@@ -606,7 +650,6 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         print(meta["problems"][-1], file=sys.stderr)
         return 4
     plan = plan_binaries((out / "cargo-build.jsonl").read_text(encoding="utf-8", errors="replace").splitlines())
-    shard = parse_shard(args.shard) if getattr(args, "shard", None) else None
     all_test_ids = sorted(binary_id(b) for b in plan.tests)
     selected_tests = select_shard_binaries(plan.tests, shard[0], shard[1]) if shard else list(plan.tests)
     if shard is not None:
@@ -833,6 +876,12 @@ def merge_shards(
             problems.append(f"{tag} platform 不一致：{m.get('platform')!r} != {platform!r}")
         if m.get("commit") != commit:
             problems.append(f"{tag} commit 不一致：{m.get('commit')!r} != {commit!r}")
+        if str(m.get("target") or "") != target:
+            problems.append(f"{tag} target 不一致：{m.get('target')!r} != {target!r}")
+        if str(m.get("toolchain") or "") != toolchain:
+            problems.append(f"{tag} toolchain 不一致：{m.get('toolchain')!r} != {toolchain!r}")
+        if str(m.get("rustflags") or "") != flags:
+            problems.append(f"{tag} rustflags 不一致：{m.get('rustflags')!r} != {flags!r}")
         if m.get("sources") != ref_sources:
             problems.append(f"{tag} sources 雜湊與 {ref_dir.name} 不一致")
         if m.get("coverage_map") != ref_cov_map:

@@ -1294,7 +1294,7 @@ def test_k6_selfcheck_source_calls_abort_in_the_child_to_prove_counters_survive(
 
 
 def test_k6_slow_exhaustive_libs_get_extended_timeout_while_others_keep_default():
-    """opt-level=1 在 Linux 實證造成函式計數不符，故維持 opt-level=0，只調高窮舉 binary 的逾時。"""
+    """opt-level=1 在 Linux 實證造成函式計數不符，故維持 opt-level=0，只調高窮舉 binary 的逾時；v053_convergence 實測 121.5 秒已回到預設。"""
     runner = _sub("runner")
     for platform in ("linux", "windows"):
         assert "opt-level" not in runner.rustflags(platform)
@@ -1305,26 +1305,82 @@ def test_k6_slow_exhaustive_libs_get_extended_timeout_while_others_keep_default(
     cli_lib = runner.TestBinary(crate="sw-cli", name="sw_cli", path=Path("/x/sw_cli"), kind="lib")
     assert runner.binary_timeout(proto_lib, 900) == 2400
     assert runner.binary_timeout(core_lib, 900) == 2400
-    assert runner.binary_timeout(conv, 900) == 3600
+    assert runner.binary_timeout(conv, 900) == 900
     assert runner.binary_timeout(core_lib, 3000) == 3000
-    assert runner.binary_timeout(conv, 4000) == 4000
     assert runner.binary_timeout(core_it, 900) == 900
     assert runner.binary_timeout(cli_lib, 900) == 900
 
 
 def test_k6_workspace_wrapper_source_targets_only_workspace_crates_at_opt_level_0():
-    """工作區插樁包裝程式原始碼與 runner 設定：只對工作區 crate 加插樁、略過探測／build_script／proc-macro，外部相依 opt-level=3。"""
+    """工作區插樁包裝程式原始碼由 rustflags() 產生，且 build_invocation 正確接線 wrapper、清掉 RUSTFLAGS 並對外部相依設 opt-level=3。"""
+    import shlex
+
     runner = _sub("runner")
     assert runner.EXTERNAL_DEPS_OPT_LEVEL == 3
-    src = runner.WORKSPACE_WRAPPER_RS
-    assert "instrument-coverage" in src
-    assert "-runtime-counter-relocation" in src
-    assert "build_script_build" in src
-    assert "proc-macro" in src
-    assert "--print" in src
-    runner_src = (PKG_DIR / "runner.py").read_text(encoding="utf-8")
-    assert "RUSTC_WORKSPACE_WRAPPER" in runner_src
-    assert 'profile.dev.package."*".opt-level=' in runner_src
+    for platform in ("linux", "windows"):
+        src = runner.workspace_wrapper_source(platform)
+        assert "build_script_build" in src
+        assert "proc-macro" in src
+        assert "--print" in src
+        # 包裝程式植入的插樁旗標須與 rustflags(platform) 完全一致（單一事實來源）
+        embedded = re.findall(r'cmd\.arg\("([^"]+)"\)', src)
+        assert embedded == shlex.split(runner.rustflags(platform)), (platform, embedded)
+
+    wrapper_exe = Path("/tmp/fake-wrap/ws-cov-wrap")
+    dirty_env = {
+        "PATH": "/usr/bin",
+        "RUSTFLAGS": "-C opt-level=1",
+        "CARGO_ENCODED_RUSTFLAGS": "-C\x1fopt-level=1",
+    }
+    env, cmd = runner.build_invocation(wrapper_exe, None, base_env=dirty_env)
+    assert env.get("RUSTC_WORKSPACE_WRAPPER") == str(wrapper_exe)
+    assert "RUSTFLAGS" not in env
+    assert "CARGO_ENCODED_RUSTFLAGS" not in env
+    assert "--config" in cmd
+    cfg_idx = cmd.index("--config")
+    assert cmd[cfg_idx + 1] == f'profile.dev.package."*".opt-level={runner.EXTERNAL_DEPS_OPT_LEVEL}'
+    assert "--workspace" in cmd
+
+    env_pkg, cmd_pkg = runner.build_invocation(wrapper_exe, ["sw-proto", "sw-core"], base_env=dirty_env)
+    assert env_pkg.get("RUSTC_WORKSPACE_WRAPPER") == str(wrapper_exe)
+    assert "RUSTFLAGS" not in env_pkg
+    assert "CARGO_ENCODED_RUSTFLAGS" not in env_pkg
+    assert "--workspace" not in cmd_pkg
+    assert cmd_pkg[-4:] == ["-p", "sw-proto", "-p", "sw-core"]
+
+    # 確保 _run 實際呼叫 build_invocation（避免測到未接線的孤立函式）
+    import ast
+
+    tree = ast.parse((PKG_DIR / "runner.py").read_text(encoding="utf-8"))
+    run_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_run")
+    called = {
+        node.func.id
+        for node in ast.walk(run_fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "build_invocation" in called, "_run 須經由 build_invocation 組裝建置環境與命令"
+
+
+def test_k6_binary_env_sets_coverage_instrumented_marker():
+    """覆蓋率執行期透過專屬環境變數通知 T9 延遲測試切換可計數模式，一般 CI 不設該變數。"""
+    runner = _sub("runner")
+    assert runner.COVERAGE_INSTRUMENTED_ENV == "SW_COVERAGE_INSTRUMENTED"
+    b = runner.TestBinary(crate="sw-core", name="console_echo_latency", path=Path("/x/t"), kind="test", cwd=Path("/repo/crates/sw-core"))
+    env = runner.binary_env({"PATH": "/usr/bin", "RUSTFLAGS": "-C x", "RUSTC_WORKSPACE_WRAPPER": "/w"}, b, threads="4")
+    assert env[runner.COVERAGE_INSTRUMENTED_ENV] == "1"
+    assert "RUSTFLAGS" not in env
+    assert "RUSTC_WORKSPACE_WRAPPER" not in env
+    assert env["RUST_TEST_THREADS"] == "4"
+    assert env["CARGO_PKG_NAME"] == "sw-core"
+    assert env["CARGO_MANIFEST_DIR"] == str(Path("/repo/crates/sw-core"))
+
+
+def test_k6_run_validates_shard_before_building(tmp_path, capsys):
+    """--shard 格式不合法時須於自檢與建置之前立即以退出碼 2 失敗。"""
+    cli = _sub("cli")
+    rc = cli.main(["run", "--root", str(tmp_path), "--out", str(tmp_path / "out"), "--shard", "bad"])
+    assert rc == 2
+    assert "shard" in capsys.readouterr().err.lower()
 
 
 def test_k6_shard_partition_covers_every_binary_once_and_separates_heavy_targets():
@@ -1401,6 +1457,17 @@ def test_k6_merge_shards_sums_counts_and_rejects_missing_or_incomplete_shards(tm
     ok_fail, meta_fail = runner.merge_shards([s1, s2_fail], tmp_path / "merged-fail", expected_shards=2, crates=CRATES)
     assert ok_fail is False
     assert meta_fail["failed_binaries"] == ["[shard-2] sw-core::sw_core[tests] rc=101"]
+
+    # 各批的 target／toolchain／rustflags 不一致必須失敗
+    for field_name, bad_val in (
+        ("target", "x86_64-pc-windows-gnu"),
+        ("toolchain", "rustc 1.95.0"),
+        ("rustflags", "-C instrument-coverage"),
+    ):
+        s2_bad = make_shard(f"s2-bad-{field_name}", 2, 2, [all_bins[1]], d2_data, **{field_name: bad_val})
+        ok_bad, meta_bad = runner.merge_shards([s1, s2_bad], tmp_path / f"merged-bad-{field_name}", expected_shards=2, crates=CRATES)
+        assert ok_bad is False, (field_name, meta_bad)
+        assert any(field_name in p for p in meta_bad["problems"]), (field_name, meta_bad["problems"])
 
 
 def test_k4_registered_thresholds_file_is_valid_and_covers_the_five_crates():
