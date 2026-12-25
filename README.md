@@ -232,6 +232,7 @@ and `serialwrap benches` lists the codes. Details: [previous README](https://git
 ### Other features
 
 - `serialwrap file push` / `file pull` move files over the UART in checksummed base64 chunks; see [file transfer](docs/design-file-transfer.md).
+  - `file pull` timeout (Rust 0.5.3+, BC-46): `--chunk-timeout` (default `max(profile timeout_s, 30)` seconds) is how long the pull may go **without progress**, not a total limit. Only base64 content lines of this pull and its begin/end markers count as progress; kernel logs, prompt redraws and other output do not. A pull that stalls times out N seconds after its last progress with `TRANSFER_TIMEOUT`, so a 256 KiB or 1 MiB pull at 115200 baud completes. Without `--timeout`, the CLI waits for the daemon reply (up to 630 seconds: the daemon's 600-second file.* reply cap plus 30 seconds); with `--timeout` it uses your value. The daemon still answers file.* after at most 600 seconds, so pulls above roughly 5 MiB at 115200 baud get an internal timeout while the transfer finishes in the background. Python 0.4.x is unchanged.
 - `serialwrap event add --file rule.json` runs a bounded handler when an RX line matches a JSON rule; see [event triggers](docs/design-event-trigger.md).
 
 ### Testing
@@ -459,6 +460,7 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 ### 其他功能
 
 - `serialwrap file push`／`file pull` 以附校驗的 base64 分塊經 UART 傳檔，見[檔案傳輸設計](docs/design-file-transfer.md)。
+  - `file pull` 的時限（Rust 0.5.3 起，BC-46）：`--chunk-timeout`（預設 `max(profile timeout_s, 30)` 秒）是**多久沒有進展**就放棄，不是總時間。只有這次 pull 的 base64 內容行與開始、結束標記算進展，kernel log、prompt 重畫與其他輸出不算；停住的 pull 在最後一次進展後 N 秒回 `TRANSFER_TIMEOUT`，因此 115200 鮑率的 256 KiB、1 MiB 都能傳完。沒有指定 `--timeout` 時 CLI 等到 daemon 回覆（最多 630 秒：daemon 端 file.* 回覆上限 600 秒加 30 秒）；有指定時照你的值。daemon 端最多 600 秒就回覆 file.*，115200 鮑率約 5 MiB 以上的 pull 會收到 internal timeout，傳輸在背景做完。Python 0.4.x 不變。
 - `serialwrap event add --file rule.json` 在 RX 行符合 JSON 規則時執行有時限的 handler，見 [event trigger 設計](docs/design-event-trigger.md)。
 
 ### 測試
