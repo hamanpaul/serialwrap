@@ -239,7 +239,7 @@ def _artifact_dir(plugins_dir: Path, plugin_name: str, payload: dict[str, Any]) 
 
 
 def _read_case_traces(artifact_dir: Path) -> dict[str, dict[str, Any]]:
-    """讀 testpilot 寫出的每案 agent_trace JSON（0.4.0 與 1.0.0 通用）。"""
+    """讀 testpilot 1.0.0 寫出的每案 agent_trace JSON。"""
     trace_dir = artifact_dir / "agent_trace"
     out: dict[str, dict[str, Any]] = {}
     if not trace_dir.is_dir():
@@ -1213,8 +1213,10 @@ def test_regression_cli_preflight_refused_and_unhandled_teardown_fail(
     assert "## 執行中斷" in rep_md
 
 
-def test_stage3_l2_adapter_real_testpilot_100_cli_matches_040_baseline(tmp_path: Path):
-    """432 AC#4：Stage 3 L2 adapter 搭配真的 testpilot 1.0.0 CLI 與固定 case 結果，status 與逐案 verdict 同 0.4.0，多 testpilot rc=1 備註。"""
+def test_stage3_l2_adapter_real_testpilot_100_cli_verdict_and_rc_note(tmp_path: Path):
+    """432 AC#4（V053-e6a6562-2）：Stage 3 L2 adapter 搭配真的 testpilot 1.0.0 CLI 與固定 case 結果，
+    驗證 status、逐案 verdict、testpilot rc=1 備註與無 fw_ver。
+    """
     import time
     from tools.stage3 import proc as s3_proc
     from tools.stage3.suites import l2_regression
@@ -1271,8 +1273,12 @@ subprocess.run = _fake_run
 from realhw import deployed_content, frontends, harness, preflight as rpf
 from serialwrap_regression import core as rcore, plugin as rplugin, preflight as reg_pf
 
-assert Path(rplugin.__file__).resolve().is_relative_to((_REPO / "regression").resolve()), rplugin.__file__
-assert Path(rpf.__file__).resolve().is_relative_to((_REPO / "realhw").resolve()), rpf.__file__
+if not Path(rplugin.__file__).resolve().is_relative_to((_REPO / "regression").resolve()):
+    sys.stderr.write(f"plugin 載入自受測樹之外：{{rplugin.__file__}}\\n")
+    raise SystemExit(2)
+if not Path(rpf.__file__).resolve().is_relative_to((_REPO / "realhw").resolve()):
+    sys.stderr.write(f"realhw 載入自受測樹之外：{{rpf.__file__}}\\n")
+    raise SystemExit(2)
 
 rpf._git_behind = lambda _r: 0
 rpf._tools_missing = lambda *a, **k: []
@@ -1389,5 +1395,78 @@ rcore.run_case_blackbox = lambda cid, _ctx: _fixed[cid]
     assert "testpilot rc=1" in res.notes
     assert verdicts == [("f1-limits-queryable", "PASS"), ("f1-newline-rejected", "FAIL")]
     assert "fw_ver" not in rep["meta"]
+
+
+def test_4bf5dda_1_sitecustomize_source_mismatch_halts_subprocess(tmp_path: Path):
+    """V053-4bf5dda-1：sitecustomize.py 以 raise SystemExit(2) 驗證來源路徑時，子行程必須真的以非 0 中止（不被 site.py 吞掉）。"""
+    shim = _mkdir(tmp_path / "shim-fail")
+    (shim / "sitecustomize.py").write_text(
+        "import sys\n"
+        "sys.stderr.write('plugin 載入自受測樹之外：synthetic\\n')\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    env = _clean_python_env(tmp_path)
+    env["PYTHONPATH"] = str(shim)
+    cp = subprocess.run(
+        [sys.executable, "-c", "print('SHOULD_NOT_RUN')"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert cp.returncode != 0, f"stdout={cp.stdout!r} stderr={cp.stderr!r}"
+    assert "SHOULD_NOT_RUN" not in cp.stdout
+    assert "載入自受測樹之外" in cp.stderr
+
+
+def test_e6a6562_3_adapter_no_result_appears_in_plugin_report_real_testpilot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-e6a6562-3：execute_step 未寫回 plugin.run_results、由 core 判失敗的案例，必須仍出現在 plugin report.json。"""
+    from realhw import harness
+    from serialwrap_reliability.plugin import Plugin
+
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    testbed = _write_reliability_testbed(tmp_path, bench.cli)
+    monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(testbed))
+    monkeypatch.setattr(
+        harness,
+        "REGISTRY",
+        [harness.Case("c-empty", "p0", "empty", lambda _c: harness.CaseResult("PASS"))],
+    )
+    monkeypatch.setattr(Plugin, "execute_step", lambda self, case, step, topology=None: {"success": True, "captured": {}})
+
+    try:
+        res = CliRunner().invoke(
+            tp_cli.main,
+            ["--root", str(_mkdir(tmp_path / "r")), "run", "serialwrap_reliability", "--case", "c-empty"],
+        )
+    finally:
+        _close_fds(bench.bench_fds)
+
+    assert res.exit_code != 0, res.output
+    rep_json, _rep_md = _find_plugin_report(Path(os.environ["HOME"]), "realhw-reports")
+    assert rep_json["overall"] == "FAIL"
+    assert [row["id"] for row in rep_json["results"]] == ["c-empty"]
+    assert rep_json["results"][0]["verdict"] == "FAIL"
+    assert rep_json["results"][0]["reason_code"] == "adapter_no_result"
+
+
+def test_e6a6562_4_list_cases_reliability_succeeds_with_regression_stage3_testbed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-e6a6562-4：只設 SW_STAGE3_TESTBED=<regression 格式> 時，testpilot list-cases serialwrap_reliability 仍正常列出 37 案。"""
+    bench = _install_fake_bench(tmp_path, monkeypatch)
+    reg_tb = _write_regression_testbed(tmp_path, bench.cli)
+    monkeypatch.delenv("SW_RELIABILITY_TESTBED", raising=False)
+    monkeypatch.setenv("SW_STAGE3_TESTBED", str(reg_tb))
+
+    res = CliRunner().invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r")), "list-cases", "serialwrap_reliability"])
+    assert res.exit_code == 0, res.output
+    assert "p0-doctor" in res.output
+    assert "rm-topo-direct" in res.output
+
 
 

@@ -52,7 +52,7 @@ fi
 # 第一個拓樸斷言之前核對容器裡真正在跑的就是宣告的實作（C7／C10：未宣告預設 rust；Stage 3 A 側宣告 python）。
 # 沒設時 daemon 照舊用映像內建的那一支。
 UART_DAEMON_ENV=()
-BUNDLE_DAEMON="" BUNDLE_DAEMON_VERSION="" BUNDLE_DAEMON_FINGERPRINT="" BUNDLE_DAEMON_SHA256="" BUNDLE_EXPECTED_IMPL=""
+BUNDLE_DAEMON="" BUNDLE_DAEMON_VERSION="" BUNDLE_DAEMON_FINGERPRINT="" BUNDLE_EXPECTED_IMPL=""
 if [[ "${SERIALWRAP_BUNDLE_DAEMON:-}" == "1" ]]; then
   [[ ${#CLI_BUNDLE_MOUNT[@]} -gt 0 ]] || fail "SERIALWRAP_BUNDLE_DAEMON=1 需要同時設定 SERIALWRAP_CLI_BUNDLE_DIR"
   BUNDLE_EXPECTED_IMPL="${SERIALWRAP_EXPECTED_IMPLEMENTATION:-rust}"
@@ -60,7 +60,7 @@ if [[ "${SERIALWRAP_BUNDLE_DAEMON:-}" == "1" ]]; then
     rust|python) : ;;
     *) fail "候選核對：宣告的 daemon 實作無效：$BUNDLE_EXPECTED_IMPL" ;;
   esac
-  read -r BUNDLE_DAEMON BUNDLE_DAEMON_VERSION BUNDLE_DAEMON_FINGERPRINT BUNDLE_DAEMON_SHA256 < <(python3 -c '
+  read -r BUNDLE_DAEMON BUNDLE_DAEMON_VERSION BUNDLE_DAEMON_FINGERPRINT < <(python3 -c '
 import json, sys
 expected = sys.argv[2]
 daemon = json.load(open(sys.argv[1], encoding="utf-8"))["components"]["daemon"]
@@ -70,8 +70,7 @@ if impl != expected:
     sys.exit(2)
 launcher = daemon["launcher"]
 fp = daemon.get("code_fingerprint") or (launcher["sha256"][:12] if expected == "rust" else "-")
-image_sha = launcher["sha256"] if expected == "rust" else daemon["runtime"]["sha256"]
-print("/opt/sw-bundle/" + launcher["path"], daemon["version"], fp, image_sha)
+print("/opt/sw-bundle/" + launcher["path"], daemon["version"], fp)
 ' "$CLI_BUNDLE_SOURCE/release-manifest.json" "$BUNDLE_EXPECTED_IMPL") || fail "候選核對：安裝包的 release-manifest.json 讀不到、格式不符或與宣告實作（$BUNDLE_EXPECTED_IMPL）不一致"
   UART_DAEMON_ENV=(-e "SERIALWRAP_DAEMON_EXE=$BUNDLE_DAEMON" -e "SERIALWRAP_CLI_EXE=$CLI_PATH")
 fi

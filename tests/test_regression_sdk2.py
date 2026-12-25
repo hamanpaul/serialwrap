@@ -134,3 +134,49 @@ def test_regression_reporter_n3_summary_and_no_fw_ver(tmp_path: Path):
     )
     with pytest.raises(rh.SummaryCountMismatchError):
         RegressionReporter(plugin=plugin).build_reports(bad_result)
+
+
+def test_e6a6562_7_write_all_excluded_report_does_not_swallow_unexpected_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-e6a6562-7：_write_all_excluded_report 只捕捉 SummaryCountMismatchError，不得用 except Exception 吞掉其他錯誤。"""
+    import types
+
+    fake_api = types.ModuleType("testpilot.api")
+    fake_api.PluginBase = object
+    fake_api.PreparedRun = SimpleNamespace
+    fake_api.fail = lambda *a, **k: False
+    fake_tp = types.ModuleType("testpilot")
+    fake_tp.api = fake_api
+    monkeypatch.setitem(sys.modules, "testpilot", fake_tp)
+    monkeypatch.setitem(sys.modules, "testpilot.api", fake_api)
+    sys.modules.pop("serialwrap_regression.plugin", None)
+
+    from serialwrap_regression.plugin import Plugin  # noqa: PLC0415
+
+    plugin = Plugin()
+    plugin.run_meta = {"started_at": "261224-000000"}
+    plugin.excluded_cases = []
+    plugin.expected_total = 0
+    plugin.ctx = SimpleNamespace(report_dir=tmp_path / "rep")
+    ctx_stub = SimpleNamespace(run_id="r-exc", artifact_dir=tmp_path / "art")
+
+    # 1) 非預期錯誤（例如磁碟寫入失敗 OSError）不得被靜默吞掉
+    monkeypatch.setattr(
+        plugin,
+        "create_reporter",
+        lambda: SimpleNamespace(build_reports=lambda _run: (_ for _ in ()).throw(OSError("disk full"))),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        plugin._write_all_excluded_report(ctx_stub)
+
+    # 2) SummaryCountMismatchError 仍交由 _check_summary_counts() 處理
+    monkeypatch.setattr(
+        plugin,
+        "create_reporter",
+        lambda: SimpleNamespace(
+            build_reports=lambda _run: (_ for _ in ()).throw(rh.SummaryCountMismatchError("mismatch"))
+        ),
+    )
+    plugin._write_all_excluded_report(ctx_stub)
+
