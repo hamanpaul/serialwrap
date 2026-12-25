@@ -323,8 +323,8 @@ where
 
 /// 私有附加開檔：log 檔（收緊失敗即拒絕）與 WAL／mirror（issue 444，收緊失敗由呼叫端決定如何處理）共用。
 ///
-/// `map_open` 把所有開檔錯誤轉成 `PalError`：log 檔把型別拒絕統一成「不是一般檔案」並附 Python 風格檔名；
-/// WAL 維持 0.5.2 既有的 `posix_io_error`（保留 errno，例如目錄為 21）。
+/// `map_open` 把所有開檔錯誤轉成 `PalError`：log 檔的型別拒絕（符號連結、目錄等）回不帶檔名的「不是一般檔案」，其他開檔
+/// 錯誤附 Python 風格檔名；WAL 維持 0.5.2 既有的 `posix_io_error`（保留 errno，例如目錄為 21）。
 pub(crate) fn open_private_file<F, M>(
     p: &Path,
     mode: u32,

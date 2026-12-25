@@ -2827,11 +2827,14 @@ fn command_prompt_decision_meta_rejects_invalid_cross_field_coordinates() {
 }
 
 /// 蒐集 `paths` 內所有列：回傳依檔案順序的 `(dir, seq, event, payload)`（META 列的 `event` 有值、payload 為空；RX 列相反）。
+/// 檔案必須存在、為合法 UTF-8、以換行結尾，且每個實體行都是 JSON object：殘行或壞行一律失敗，不得略過。
 fn collect_wal_rows_from(fs: &FakeWalFs, paths: &[PathBuf]) -> Vec<(String, i64, String, Vec<u8>)> {
     let mut rows = Vec::new();
     for path in paths {
-        let text = String::from_utf8_lossy(&fs.contents(path).unwrap_or_default()).into_owned();
-        for row in dict_lines(&text) {
+        let bytes = fs.contents(path).unwrap_or_else(|| panic!("{} 應存在", path.display()));
+        let text = String::from_utf8(bytes).expect("WAL 檔案應為 UTF-8（payload 已 base64）");
+        assert!(text.is_empty() || text.ends_with('\n'), "{} 尾端有殘行", path.display());
+        for row in text.lines().map(parse_dict) {
             let seq = seq_of(&row).expect("每列都有 seq");
             let dir = str_of(&row, "dir").unwrap_or("").to_string();
             let event = if dir == "META" {
@@ -2901,11 +2904,16 @@ fn tighten_failure_keeps_recording_and_warns_once() {
     // 外部刪檔重建後：只看現行檔，依序恰為「重建 META、後續 RX」，含序號與 payload。
     let after = collect_wal_rows_from(&fs, &[p(WAL).to_path_buf()]);
     assert_eq!(after.len(), 2, "現行檔應只有重建 META 與後續 RX：{after:?}");
-    assert_eq!(after[0].0, "META");
-    assert_eq!(after[0].2, "WAL_RECREATED_AFTER_EXTERNAL_UNLINK");
+    let last = expected.last().unwrap().0;
+    assert_eq!(
+        (after[0].0.as_str(), after[0].1, after[0].2.as_str()),
+        ("META", last + 1, "WAL_RECREATED_AFTER_EXTERNAL_UNLINK"),
+        "重建 META 的序號接在刪檔前最後一筆之後"
+    );
+    assert_eq!(res.seq as i64, last + 2);
     assert_eq!(
         (after[1].0.as_str(), after[1].1, after[1].3.as_slice()),
-        ("RX", res.seq as i64, b"y-after-recreate".as_slice())
+        ("RX", last + 2, b"y-after-recreate".as_slice())
     );
 
     let health = w.health();
