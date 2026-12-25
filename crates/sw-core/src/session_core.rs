@@ -7937,6 +7937,9 @@ impl SessionCore {
             }
             return Vec::new();
         }
+        // issue 325（BC-38 R6，V053-f8730cc-1）：這塊 RX 之前 session 已是開機週期外的已確認 READY。要在 quiet arm 之前判斷：
+        // arm 會把再確認待決設起來，之後再看就一律落在開機週期內。
+        let confirmed_ready = self.confirmed_ready_outside_boot_cycle(now);
         let transition = self
             .quiet
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
@@ -7954,7 +7957,8 @@ impl SessionCore {
                 let mut fx = Vec::new();
                 // issue 325（BC-38 R5、R10）：作用中的救援 lease（帶 allow_attached 在開機週期或 ATTACHED 開的）是 agent
                 // 正在操作 bootloader，banner、倒數行與 bootloader 自己的輸出不撤銷它，也不遞增 owner_gen（在途按鍵照送）。
-                let keep_rescue = self.rescue_lease_active();
+                // 豁免只到開機週期結束：session 已確認 READY 之後才來的 banner 是下一次開機，照 R6 失效（V053-f8730cc-1）。
+                let keep_rescue = self.rescue_lease_active() && !confirmed_ready;
                 self.invalidate_self_test_evidence();
                 self.invalidate_input(InvalidateReason::BootBanner, &mut fx);
                 // DF-20（OD-37 範圍）：重新開機 banner 使既有 agent interactive lease 失效（Rust-only）；開機前就開著的

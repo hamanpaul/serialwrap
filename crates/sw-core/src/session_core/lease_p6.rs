@@ -732,6 +732,13 @@ impl SessionCore {
                 || self.quiet.boot_evidence_wait_active(now))
     }
 
+    /// BC-38 R6（V053-f8730cc-1）：已確認 READY 且不在開機週期內——沒有 quiet、READY 再確認待決或開機證據等待，再確認也
+    /// 沒有以失敗結束（`READY_UNCONFIRMED` 不算已確認）。這時還開著的救援 lease（例如 ATTACHED 開的、之後自動重探或手動
+    /// attach 確認為 READY）已不屬於任何開機週期，之後的重開機照 DF-20 使它失效。
+    pub(super) fn confirmed_ready_outside_boot_cycle(&self, now: Mono) -> bool {
+        self.state == SessionState::Ready && !self.ready_boot_cycle(now) && !self.quiet.failed
+    }
+
     /// BC-38 R3：RECOVERING 且在 reboot 恢復的被動等待段（沒有 login run、沒有停止待決）。
     pub(super) fn reboot_passive_wait(&self) -> bool {
         self.state == SessionState::Recovering
