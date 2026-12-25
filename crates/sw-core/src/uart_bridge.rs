@@ -1747,6 +1747,20 @@ impl RxShared {
         changed
     }
 
+    /// issue 415（G8）：連線結束（detach／release／flash／停止）時，結案觀察（human 行、pending_human）一起作廢，不得以
+    /// 舊連線的 prompt 在之後結案或結清。BC-22 的 pending_human 本身不變（照舊等之後的 prompt 或逾時取用）。
+    pub(crate) fn drop_human_quiet_observations(&self) {
+        let mut human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        human.line_quiet = None;
+        human.line_quiet_rejudged_at = None;
+        human.pending_quiet = None;
+        sync_quiet_hint(&human);
+    }
+
     /// issue 415（G4、G7）：actor 沒有等待命令時，於事件結尾補判已到期的結案觀察（沒有觀察時只讀一個旗標）。
     pub(crate) fn settle_due_human_quiet(&self, now: Mono) {
         if !self.actor_dispatch_gate.quiet_hint.load(Ordering::Acquire) {
@@ -1999,6 +2013,7 @@ impl RxShared {
         // R3：連線世代變更時所有在途 human 行歸零；issue 264 H3(e)：半行同時結束。
         clear_human_lines_locked(&mut human);
         end_half_line_locked(&mut human);
+        drop_stale_quiet_locked(&mut human, epoch);
         if human.pending_human {
             let (boundary_epoch, boundary_offset) =
                 advance_pending_human_boundary(&mut human, epoch, 0);
@@ -4350,6 +4365,9 @@ impl RxShared {
             window.cap_rate();
         }
         let epoch_changed = window.watermark.0 != epoch;
+        if epoch_changed {
+            drop_stale_quiet_locked(&mut human, epoch);
+        }
         window.watermark = (epoch, rx_seq);
         if let Some(wal_seq) = wal_seq {
             window.last_wal_seq = wal_seq;
@@ -6676,6 +6694,19 @@ fn record_human_tx_locked(
         advance_pending_human_boundary(human, epoch, rx_offset);
     human.human_tx_epoch = Some(boundary_epoch);
     human.last_human_tx_rx_offset = boundary_offset;
+    sync_quiet_hint(human);
+}
+
+/// issue 415（G8）：RX 世代換掉時，舊世代的結案觀察（human 行、pending_human）作廢，不得留到下一條連線、以舊連線的
+/// prompt 結案。
+fn drop_stale_quiet_locked(human: &mut ActorDispatchGateState, epoch: u64) {
+    if human.line_quiet.as_ref().is_some_and(|quiet| quiet.epoch != epoch) {
+        human.line_quiet = None;
+        human.line_quiet_rejudged_at = None;
+    }
+    if human.pending_quiet.as_ref().is_some_and(|quiet| quiet.epoch != epoch) {
+        human.pending_quiet = None;
+    }
     sync_quiet_hint(human);
 }
 

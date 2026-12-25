@@ -3017,6 +3017,8 @@ impl SessionCore {
         };
         // issue 364 R3：連線世代變更（detach／release／flash／停止）時所有在途 human 行歸零。
         self.clear_human_lines();
+        // issue 415（G8）：連線結束時結案觀察（含 pending_human 的）一起作廢，不得以舊連線的 prompt 在之後結清。
+        self.deps.rx.drop_human_quiet_observations();
         let _ = self.queue.drain_all();
         self.abort_parked_command();
         self.deps
