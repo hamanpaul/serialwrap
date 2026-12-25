@@ -1,4 +1,4 @@
-"""容器假板 TestPilot 候選核對（C8）與 86 支逐支結果彙整（純邏輯，可單測）。
+"""容器假板 TestPilot 候選核對（C8）與逐支結果彙整（純邏輯，可單測）。
 
 契約要點（v0.5.3 裁決「TestPilot 與實機案例（A6）」）：
 - 動態自 ``serialwrap_regression`` 與 ``serialwrap_reliability`` 兩個 registry 盤點全部案例
@@ -479,7 +479,7 @@ def verify_topology_profiles(profiles: Any, expected_sha: str) -> list[str]:
 
 
 def discover_case_catalog() -> list[dict[str, Any]]:
-    """動態載入兩個 TestPilot plugin registry，回傳完整案例目錄（不寫死 86 支）。"""
+    """動態載入兩個 TestPilot plugin registry，回傳完整案例目錄（不寫死數量）。"""
     from serialwrap_regression import core as reg_core
     from serialwrap_reliability import core as rel_core
 
