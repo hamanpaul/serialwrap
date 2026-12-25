@@ -17,7 +17,7 @@ scope: release
 
 第 2 輪審查補強：
 
-- **G1／G2**：`release_assets.py` 的目錄成品改以一次原子、不覆寫的改名（Linux `renameat2(RENAME_NOREPLACE)`、Windows `os.rename`）交付，不再先建空目錄逐檔填入，也不再遞迴清理已公開的目的目錄；檔案交付在不支援 hard link 時同樣用原子不覆寫改名，無此原語的平台於建立最終檔名前拒絕。`mkbundle_windows.py check-paths` 補：兩個 zip 輸出互為祖先、或任何輸出的既有祖先是一般檔時，在清理既有候選包之前拒絕。
+- **G1／G2**：`release_assets.py` 的目錄成品改以一次原子、不覆寫的改名（Linux `renameat2(RENAME_NOREPLACE)`、Windows `os.rename`）交付，不再先建空目錄逐檔填入，目錄權限和直接建立時相同（依 umask），也不再遞迴清理已公開的目的目錄；檔案交付在不支援 hard link 時同樣用原子不覆寫改名，無此原語的平台於建立最終檔名前拒絕。`mkbundle_windows.py check-paths` 補：兩個 zip 輸出互為祖先、或任何輸出的既有祖先是一般檔時，在清理既有候選包之前拒絕。
 - **G4**：0.5.2 以前的舊 tag 補傳，若既有 `SHA256SUMS` 已宣告該版 Linux xz，上傳前須確認其存在，上傳後下載並核對雜湊；沒有 xz 列的舊版行為不變。
-- **G5**：新增 `release_assets.py backfill-argv`，Windows 補傳的建包器、imports 檢查、smoke 與符號驗證命令改由它依版本規則唯一決定，workflow 只負責執行；逐版（0.5.0／0.5.2／0.5.3）核對最終 argv。
+- **G5**：新增 `release_assets.py backfill-run`，依版本規則選出 Windows 補傳的建包器、imports 檢查、smoke 與符號驗證命令，並在同一步執行、傳回結束碼，不會只選了命令卻沒執行（`backfill-argv` 只印出命令，供核對）；逐版（0.5.0／0.5.2／0.5.3）核對最終 argv。
 - **G6**：`--forbid-skips` 的跨批比對收集階段整檔跳過時只比對模組集合，不再以各 runner 不同的原因文字作相等判準；一般批次維持不比對。
