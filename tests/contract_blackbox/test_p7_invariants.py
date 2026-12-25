@@ -229,7 +229,8 @@ def test_rejected_requests_zero_tx(p7, tmp_path):
     while not _row(p7, observe=False)["ready_reconfirm_failed"]:   # quiet 180 s 結束、D1 判定（慢案）
         assert time.monotonic() - t0 <= 185.0
         time.sleep(1.0)
-    _reject_zero_tx(p7, tgt, "READY_UNCONFIRMED")
+    # Rust 0.5.3 起（BC-37，issue 326）停在 bootloader 收斂為 ATTACHED＋BOOTLOADER_STUCK；Python 基線仍為 READY 未確認。
+    _reject_zero_tx(p7, tgt, "SESSION_NOT_READY" if daemon_is_rust() else "READY_UNCONFIRMED")
 
 
 def test_rejected_requests_zero_tx_credentials_unresolved(p7, tmp_path):

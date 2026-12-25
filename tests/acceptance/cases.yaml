@@ -4789,7 +4789,7 @@ cases:
   source_ref: tests/contract_blackbox/test_p7_invariants.py::test_rejected_requests_zero_tx
   family: L15
   title: '§11.3-1：被拒請求零 TX'
-  contract: '08 Task 18：quiet gate submit、CREDENTIALS_UNRESOLVED、READY_UNCONFIRMED 被拒時 target 0 byte、WAL 無 TX。'
+  contract: '08 Task 18：quiet gate submit、CREDENTIALS_UNRESOLVED、READY 再確認失敗（Python 回 READY_UNCONFIRMED；Rust 停在 bootloader 依 BC-37 回 SESSION_NOT_READY）被拒時 target 0 byte、WAL 無 TX。'
   invariants: [zero_tx_on_reject]
   layer: L1.5
   platforms: [linux]
@@ -4802,7 +4802,7 @@ cases:
   prerequisites: [quiet_reconfirm, login_full]
   necessity: required
   issues: []
-  behavior_changes: []
+  behavior_changes: [BC-37]
   destructive: false
   expected: PASS
   sentinel: null

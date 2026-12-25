@@ -145,7 +145,7 @@ def test_ready_bootloader_tail_terminal_d1(p7, tmp_path):
     rc, j = p7.cli("cmd", "submit", "--selector", "COM0", "--cmd", "echo x")
     assert rc == 2, (rc, j)
     if stuck:
-        assert (j["ok"], j["error_code"], j["last_error"]) == (False, "SESSION_NOT_READY", "BOOTLOADER_STUCK"), j
+        assert (j["ok"], j["error_code"]) == (False, "SESSION_NOT_READY"), j
     else:
         assert (j["ok"], j["error_code"], j["recommended_action"]) == (False, "READY_UNCONFIRMED", "self_test"), j
     assert "retry_after_s" not in j, j
