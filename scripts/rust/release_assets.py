@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import errno
 import gzip
 import hashlib
 import json
@@ -15,6 +16,7 @@ import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping, Sequence
@@ -652,12 +654,51 @@ def _normalized_tarinfo(tar: tarfile.TarFile, entry: Path, arcname: str, epoch: 
     return info
 
 
+def _deliver_file_no_overwrite(staged: Path, dest: Path) -> None:
+    """以不覆寫既有檔案的方式把暫存成品交付至目的路徑（只建立新檔，衝突時不改動既有檔）。"""
+    try:
+        os.link(staged, dest)
+        return
+    except FileExistsError as exc:
+        raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{dest}") from exc
+    except OSError as exc:
+        if exc.errno not in {errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP}:
+            raise
+    created = False
+    try:
+        with staged.open("rb") as src, dest.open("xb") as dst:
+            created = True
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+    except FileExistsError as exc:
+        raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{dest}") from exc
+    except BaseException:
+        if created:
+            dest.unlink(missing_ok=True)
+        raise
+
+
+def _deliver_dir_no_overwrite(stage_dir: Path, out_dir: Path) -> None:
+    """把已完成驗證的暫存目錄成品逐檔交付到新建立的 out_dir；不覆寫既有路徑，失敗只清理本次建立的目錄。"""
+    created_dir = False
+    try:
+        os.mkdir(out_dir)
+        created_dir = True
+        for entry in sorted(stage_dir.iterdir()):
+            _deliver_file_no_overwrite(entry, out_dir / entry.name)
+    except FileExistsError as exc:
+        raise ReleaseValidationError(f"輸出目錄已存在，拒絕覆寫：{out_dir}") from exc
+    except BaseException:
+        if created_dir:
+            shutil.rmtree(out_dir, ignore_errors=True)
+        raise
+
+
 def package_linux_bundle(bundle: Path, out_dir: Path, *, name: str | None = None) -> tuple[Path, Path]:
     """把 mkbundle 的 Linux bundle 目錄打成 ``<名稱>.tar.gz`` 與 ``<名稱>.tar.xz``（v053 E3 P4、P7）。
 
     兩者壓的是同一個 tar 串流，所以逐檔相同；條目依路徑排序、時間與擁有者固定，同一個 bundle 打包兩次位元組相同。
     頂層目錄與檔名預設取 bundle 目錄名稱，``name`` 可另行指定（例如升級容器的 bundle 目錄名稱不是發布名稱）。
-    mkbundle 的 owner marker 不打包。輸出已存在即拒絕覆寫；失敗時不留下半成品。
+    mkbundle 的 owner marker 不打包。每次呼叫使用獨占暫存目錄，僅清理自己建立的檔案；以不覆寫既有檔的方式交付成品。
     """
     root = bundle.resolve()
     if bundle.is_symlink() or not root.is_dir():
@@ -667,14 +708,20 @@ def package_linux_bundle(bundle: Path, out_dir: Path, *, name: str | None = None
         raise ReleaseValidationError(f"Linux bundle 頂層名稱不合法：{top!r}")
     entries = _ensure_bundle_paths_in_root(root, root, "linux")
     epoch = _bundle_epoch(root)
+    if out_dir.exists() and not out_dir.is_dir():
+        raise ReleaseValidationError(f"輸出位置不是目錄：{out_dir}")
     out_dir.mkdir(parents=True, exist_ok=True)
     gz_path = out_dir / f"{top}.tar.gz"
     xz_path = out_dir / f"{top}{LINUX_XZ_SUFFIX}"
     for path in (gz_path, xz_path):
         if path.exists() or path.is_symlink():
             raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{path}")
-    raw_path = out_dir / f".{top}.tar.partial"
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{top}.tmp.", dir=out_dir))
+    delivered: list[Path] = []
     try:
+        raw_path = stage_dir / f"{top}.tar"
+        staged_gz = stage_dir / f"{top}.tar.gz"
+        staged_xz = stage_dir / f"{top}{LINUX_XZ_SUFFIX}"
         with tarfile.open(raw_path, mode="x", format=tarfile.PAX_FORMAT) as tar:
             for entry in entries:
                 if entry == root / ".mkbundle-owner":
@@ -686,19 +733,22 @@ def package_linux_bundle(bundle: Path, out_dir: Path, *, name: str | None = None
                         tar.addfile(info, handle)
                 else:
                     tar.addfile(info)
-        with raw_path.open("rb") as source, gz_path.open("xb") as target:
+        with raw_path.open("rb") as source, staged_gz.open("xb") as target:
             with gzip.GzipFile(filename="", mode="wb", fileobj=target, compresslevel=9, mtime=0) as packed:
                 shutil.copyfileobj(source, packed, 1024 * 1024)
-        with raw_path.open("rb") as source, xz_path.open("xb") as target:
+        with raw_path.open("rb") as source, staged_xz.open("xb") as target:
             with lzma.LZMAFile(target, mode="wb", format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64, preset=XZ_PRESET) as packed:
                 shutil.copyfileobj(source, packed, 1024 * 1024)
-        compare_linux_archives(gz_path, xz_path)
+        compare_linux_archives(staged_gz, staged_xz)
+        for staged, dest in ((staged_gz, gz_path), (staged_xz, xz_path)):
+            _deliver_file_no_overwrite(staged, dest)
+            delivered.append(dest)
     except BaseException:
-        for path in (gz_path, xz_path):
+        for path in delivered:
             path.unlink(missing_ok=True)
         raise
     finally:
-        raw_path.unlink(missing_ok=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
     return gz_path, xz_path
 
 
@@ -782,29 +832,31 @@ def prepare_rc_assets(
         _symbols_source(symbols, version=parsed.version, platform=platform)
     if not guide.is_file() or guide.is_symlink():
         raise ReleaseValidationError(f"RC 試裝說明不存在或不是一般檔案：{guide}")
-    if out_dir.exists():
+    if out_dir.exists() or out_dir.is_symlink():
         raise ReleaseValidationError(f"輸出目錄已存在，拒絕覆寫：{out_dir}")
 
-    out_dir.mkdir(parents=True)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent))
     try:
         windows_name = _bundle_asset_name(parsed.version, "windows")
-        package_linux_bundle(linux_bundle, out_dir)
-        _package_windows_bundle(windows_bundle, out_dir / windows_name)
+        package_linux_bundle(linux_bundle, stage_dir)
+        _package_windows_bundle(windows_bundle, stage_dir / windows_name)
         for platform, symbols in (("linux", linux_symbols), ("windows", windows_symbols)):
             _package_symbols(
-                symbols, out_dir / symbol_asset_name(parsed.version, platform), version=parsed.version, platform=platform
+                symbols, stage_dir / symbol_asset_name(parsed.version, platform), version=parsed.version, platform=platform
             )
-        shutil.copyfile(guide, out_dir / "RC-INSTALL.md")
+        shutil.copyfile(guide, stage_dir / "RC-INSTALL.md")
         asset_names = sorted(expected_asset_names(parsed.version, "rc") - {"SHA256SUMS"})
-        (out_dir / "SHA256SUMS").write_text(
-            "".join(f"{sha256_file(out_dir / name)}  {name}\n" for name in asset_names),
+        (stage_dir / "SHA256SUMS").write_text(
+            "".join(f"{sha256_file(stage_dir / name)}  {name}\n" for name in asset_names),
             encoding="ascii",
             newline="\n",
         )
-        return validate_assets(tag=tag, version_file=version_file, tag_commit=tag_commit, assets_dir=out_dir)
-    except Exception:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        raise
+        report = validate_assets(tag=tag, version_file=version_file, tag_commit=tag_commit, assets_dir=stage_dir)
+        _deliver_dir_no_overwrite(stage_dir, out_dir)
+        return report
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def prepare_formal_assets(
@@ -832,30 +884,32 @@ def prepare_formal_assets(
     if out_dir.exists() or out_dir.is_symlink():
         raise ReleaseValidationError(f"正式版輸出目錄已存在，拒絕覆寫：{out_dir}")
 
-    out_dir.mkdir(parents=True)
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent))
     try:
         for name in (
             _bundle_asset_name(parsed_release.version, "linux"),
             linux_xz_asset_name(parsed_release.version),
             _bundle_asset_name(parsed_release.version, "windows"),
         ):
-            shutil.copyfile(assets_dir / name, out_dir / name)
+            shutil.copyfile(assets_dir / name, stage_dir / name)
         for platform in BUNDLE_PLATFORMS:
             symbols_name = symbol_asset_name(parsed_release.version, platform)
-            shutil.copyfile(assets_dir / symbols_name, out_dir / symbols_name)
-        shutil.copyfile(guide, out_dir / "RELEASE-INSTALL.md")
+            shutil.copyfile(assets_dir / symbols_name, stage_dir / symbols_name)
+        shutil.copyfile(guide, stage_dir / "RELEASE-INSTALL.md")
         asset_names = sorted(expected_asset_names(parsed_release.version, "release") - {"SHA256SUMS"})
-        (out_dir / "SHA256SUMS").write_text(
-            "".join(f"{sha256_file(out_dir / name)}  {name}\n" for name in asset_names),
+        (stage_dir / "SHA256SUMS").write_text(
+            "".join(f"{sha256_file(stage_dir / name)}  {name}\n" for name in asset_names),
             encoding="ascii",
             newline="\n",
         )
-        return validate_assets(
-            tag=release_tag, version_file=version_file, tag_commit=rc_commit, assets_dir=out_dir,
+        report = validate_assets(
+            tag=release_tag, version_file=version_file, tag_commit=rc_commit, assets_dir=stage_dir,
         )
-    except Exception:
-        shutil.rmtree(out_dir, ignore_errors=True)
-        raise
+        _deliver_dir_no_overwrite(stage_dir, out_dir)
+        return report
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _write_github_output(path: Path | None, values: Mapping[str, str]) -> None:

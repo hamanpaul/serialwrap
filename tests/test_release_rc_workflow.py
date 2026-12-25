@@ -1278,18 +1278,12 @@ def test_g1_existing_destination_is_refused_without_overwrite_or_delete_on_race(
     race_xz = out_race / f"{bundle.name}.tar.xz"
     real_gzip = release_assets.gzip.GzipFile
 
-    class _RaceGzipFile:
-        def __init__(self, *args, **kwargs):
-            self._inner = real_gzip(*args, **kwargs)
-
-        def __enter__(self):
-            return self._inner.__enter__()
-
+    class _RaceGzipFile(real_gzip):
         def __exit__(self, exc_type, exc, tb):
             try:
-                return self._inner.__exit__(exc_type, exc, tb)
+                return super().__exit__(exc_type, exc, tb)
             finally:
-                if not race_xz.exists():
+                if self.mode == release_assets.gzip.WRITE and not race_xz.exists():
                     race_xz.write_bytes(b"concurrent-caller-xz")
 
     monkeypatch.setattr(release_assets.gzip, "GzipFile", _RaceGzipFile)
