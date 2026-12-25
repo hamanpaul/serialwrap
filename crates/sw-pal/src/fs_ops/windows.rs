@@ -580,9 +580,344 @@ fn has_trailing_separator(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_with_permission_retries;
+    use super::{replace_with_permission_retries, wide_path, NativeFsOps};
+    use crate::fs_ops::FsOps;
     use crate::traits::{PalError, PalErrorKind};
+    use std::fs::{self, File};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::path::Path;
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetAce,
+        GetAclInformation, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl, IsValidSid,
+        TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+        TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+        WinBuiltinUsersSid, WinLocalSystemSid, WinWorldSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        READ_CONTROL, WRITE_DAC,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    fn aligned_sid_copy(sid: PSID) -> Vec<u64> {
+        assert_ne!(unsafe { IsValidSid(sid) }, 0, "無效 SID");
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        let mut buf = vec![0u64; len.div_ceil(8)];
+        unsafe { std::ptr::copy_nonoverlapping(sid.cast::<u8>(), buf.as_mut_ptr().cast::<u8>(), len) };
+        buf
+    }
+
+    fn current_user_sid() -> Vec<u64> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) },
+            0,
+            "OpenProcessToken 失敗：{}",
+            unsafe { GetLastError() }
+        );
+        let mut needed = 0u32;
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut needed,
+            )
+        };
+        let err = unsafe { GetLastError() };
+        unsafe { CloseHandle(token) };
+        assert_ne!(ok, 0, "GetTokenInformation 失敗：{err}");
+        let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        aligned_sid_copy(user.User.Sid)
+    }
+
+    fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> Vec<u64> {
+        let mut size = SECURITY_MAX_SID_SIZE;
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        assert_ne!(
+            unsafe { CreateWellKnownSid(kind, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) },
+            0,
+            "CreateWellKnownSid({kind}) 失敗：{}",
+            unsafe { GetLastError() }
+        );
+        buf
+    }
+
+    fn open_for_dacl(path: &Path, access: u32, is_dir: bool) -> File {
+        let wide = wide_path(path);
+        let flags = if is_dir {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            handle,
+            INVALID_HANDLE_VALUE,
+            "開啟 {} 查詢/設定 DACL 失敗：{}",
+            path.display(),
+            unsafe { GetLastError() }
+        );
+        unsafe { File::from_raw_handle(handle as _) }
+    }
+
+    /// 幫測試目錄／檔案設定包含 Users 與 Everyone 讀取權的 DACL（可選繼承旗標）。
+    fn set_permissive_dacl(path: &Path, is_dir: bool, ace_flags: u32) {
+        let user = current_user_sid();
+        let system = well_known_sid(WinLocalSystemSid);
+        let admins = well_known_sid(WinBuiltinAdministratorsSid);
+        let users = well_known_sid(WinBuiltinUsersSid);
+        let world = well_known_sid(WinWorldSid);
+        let entries: [(&[u64], u32); 5] = [
+            (&user, FILE_ALL_ACCESS),
+            (&system, FILE_ALL_ACCESS),
+            (&admins, FILE_ALL_ACCESS),
+            (&users, FILE_GENERIC_READ),
+            (&world, FILE_GENERIC_READ),
+        ];
+        let mut acl_len = std::mem::size_of::<ACL>();
+        for (sid, _) in &entries {
+            let slen = unsafe { GetLengthSid(sid.as_ptr() as PSID) } as usize;
+            acl_len += std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + slen;
+        }
+        acl_len = (acl_len + 3) & !3;
+        let mut acl_buf = vec![0u64; acl_len.div_ceil(8)];
+        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+        assert_ne!(unsafe { InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) }, 0);
+        for (sid, mask) in &entries {
+            assert_ne!(
+                unsafe {
+                    AddAccessAllowedAceEx(
+                        acl_ptr,
+                        ACL_REVISION,
+                        ace_flags,
+                        *mask,
+                        sid.as_ptr() as PSID,
+                    )
+                },
+                0,
+                "AddAccessAllowedAceEx 失敗：{}",
+                unsafe { GetLastError() }
+            );
+        }
+        let file = open_for_dacl(path, WRITE_DAC | READ_CONTROL, is_dir);
+        let err = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl_ptr,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(err, 0, "設定測試用寬鬆 DACL 失敗：{err}");
+    }
+
+    struct DaclSummary {
+        protected: bool,
+        has_user: bool,
+        has_system: bool,
+        has_admins: bool,
+        has_users_group: bool,
+        has_everyone: bool,
+        other_sids: usize,
+        unexpected_ace_types: usize,
+    }
+
+    fn inspect_file_dacl(path: &Path) -> DaclSummary {
+        let user = current_user_sid();
+        let system = well_known_sid(WinLocalSystemSid);
+        let admins = well_known_sid(WinBuiltinAdministratorsSid);
+        let users_grp = well_known_sid(WinBuiltinUsersSid);
+        let world = well_known_sid(WinWorldSid);
+
+        let file = open_for_dacl(path, READ_CONTROL, false);
+        let mut needed = 0u32;
+        unsafe {
+            GetKernelObjectSecurity(
+                file.as_raw_handle() as HANDLE,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        assert!(needed > 0, "GetKernelObjectSecurity 查詢大小失敗");
+        let mut sd_buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let sd_ptr = sd_buf.as_mut_ptr().cast();
+        assert_ne!(
+            unsafe {
+                GetKernelObjectSecurity(
+                    file.as_raw_handle() as HANDLE,
+                    DACL_SECURITY_INFORMATION,
+                    sd_ptr,
+                    (sd_buf.len() * 8) as u32,
+                    &mut needed,
+                )
+            },
+            0,
+            "GetKernelObjectSecurity 失敗：{}",
+            unsafe { GetLastError() }
+        );
+        let mut control = 0u16;
+        let mut rev = 0u32;
+        assert_ne!(unsafe { GetSecurityDescriptorControl(sd_ptr, &mut control, &mut rev) }, 0);
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { GetSecurityDescriptorDacl(sd_ptr, &mut present, &mut dacl, &mut defaulted) },
+            0
+        );
+        assert!(present != 0 && !dacl.is_null(), "檔案缺少明確 DACL");
+
+        let mut info = ACL_SIZE_INFORMATION::default();
+        assert_ne!(
+            unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                    std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            },
+            0
+        );
+        let mut out = DaclSummary {
+            protected: (control & SE_DACL_PROTECTED) != 0,
+            has_user: false,
+            has_system: false,
+            has_admins: false,
+            has_users_group: false,
+            has_everyone: false,
+            other_sids: 0,
+            unexpected_ace_types: 0,
+        };
+        for i in 0..info.AceCount {
+            let mut ace_ptr = std::ptr::null_mut();
+            assert_ne!(unsafe { GetAce(dacl, i, &mut ace_ptr) }, 0);
+            let hdr = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            if hdr.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                out.unexpected_ace_types += 1;
+                continue;
+            }
+            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            let sid = (&ace.SidStart as *const u32) as PSID;
+            let mut matched = false;
+            if unsafe { EqualSid(sid, user.as_ptr() as PSID) } != 0 {
+                out.has_user = true;
+                matched = true;
+            }
+            if unsafe { EqualSid(sid, system.as_ptr() as PSID) } != 0 {
+                out.has_system = true;
+                matched = true;
+            }
+            if unsafe { EqualSid(sid, admins.as_ptr() as PSID) } != 0 {
+                out.has_admins = true;
+                matched = true;
+            }
+            if unsafe { EqualSid(sid, users_grp.as_ptr() as PSID) } != 0 {
+                out.has_users_group = true;
+                matched = true;
+            }
+            if unsafe { EqualSid(sid, world.as_ptr() as PSID) } != 0 {
+                out.has_everyone = true;
+                matched = true;
+            }
+            if !matched {
+                out.other_sids += 1;
+            }
+        }
+        out
+    }
+
+    fn assert_owner_only_dacl(path: &Path, context: &str) {
+        let s = inspect_file_dacl(path);
+        assert!(s.protected, "{context}：DACL 必須設定 SE_DACL_PROTECTED（阻斷繼承）");
+        assert!(s.has_user, "{context}：DACL 必須包含目前使用者");
+        assert!(s.has_system, "{context}：DACL 必須包含 SYSTEM");
+        assert!(s.has_admins, "{context}：DACL 必須包含 Administrators");
+        assert!(!s.has_users_group, "{context}：DACL 不得包含 BUILTIN\\Users");
+        assert!(!s.has_everyone, "{context}：DACL 不得包含 Everyone");
+        assert_eq!(s.other_sids, 0, "{context}：DACL 不得包含其他帳戶 SID");
+        assert_eq!(s.unexpected_ace_types, 0, "{context}：DACL 不得含非預期 ACE 類別");
+    }
+
+    /// F2(a) Windows 原生：目錄具可繼承群組讀取權（Users／Everyone）時，新建 log 檔於建立當下即為受保護的擁有者限定 DACL。
+    #[test]
+    fn f2_windows_new_file_blocks_inherited_group_read_dacl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("inherit-dir");
+        fs::create_dir(&dir).unwrap();
+        set_permissive_dacl(&dir, true, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
+
+        // 先以一般檔案確認目錄確實會繼承 Users／Everyone 讀取權。
+        let probe = dir.join("plain-probe.txt");
+        fs::write(&probe, b"probe").unwrap();
+        let probe_dacl = inspect_file_dacl(&probe);
+        assert!(
+            probe_dacl.has_users_group || probe_dacl.has_everyone,
+            "測試前置不成立：目錄未繼承 Users／Everyone 讀取權"
+        );
+
+        let log = dir.join("serialwrapd.log");
+        let (mut handle, size) = NativeFsOps.open_append_private(&log, 0o600).unwrap();
+        assert_eq!(size, 0);
+        handle.write_all_flush(b"first-win-log\n").unwrap();
+        drop(handle);
+
+        assert_owner_only_dacl(&log, "F2(a) 新建 Windows log 檔");
+    }
+
+    /// F2(b) Windows 原生：既有檔已授權 Users／Everyone 讀取時，開檔收緊為受保護的擁有者限定 DACL 並保留既有內容。
+    #[test]
+    fn f2_windows_existing_file_with_other_read_is_tightened_and_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("serialwrapd.log");
+        fs::write(&log, b"preexisting-win\n").unwrap();
+        set_permissive_dacl(&log, false, 0);
+
+        let before = inspect_file_dacl(&log);
+        assert!(
+            before.has_users_group && before.has_everyone,
+            "測試前置不成立：既有檔未授權 Users／Everyone"
+        );
+
+        let (mut handle, size) = NativeFsOps.open_append_private(&log, 0o600).unwrap();
+        assert_eq!(size, b"preexisting-win\n".len() as u64);
+        handle.write_all_flush(b"appended-win\n").unwrap();
+        drop(handle);
+
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "preexisting-win\nappended-win\n"
+        );
+        assert_owner_only_dacl(&log, "F2(b) 既有 Windows log 檔收緊後");
+    }
 
     #[test]
     fn atomic_replace_retries_all_permission_error_win32_codes() {
