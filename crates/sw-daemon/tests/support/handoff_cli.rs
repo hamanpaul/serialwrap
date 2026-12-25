@@ -988,6 +988,38 @@ fn is_product_daemon_executable(pid: u32, exe: &Path, versions: &Path) -> bool {
         && Path::new(args[3].as_ref()).file_name().and_then(|name| name.to_str()) == Some("serialwrapd.py")
 }
 
+/// 每個探測測試專用的閘門目錄（V053-f6e4bdf-2）：建立後立即確認為目錄，避免父目錄不存在使子行程
+/// 開檔失敗卻因錯誤訊息含預期字串而假通過。只刪自己建立的這個精確路徑；結束（含 panic）時先放行後代再清理。
+struct ProbeGateDir {
+    path: PathBuf,
+}
+
+impl ProbeGateDir {
+    fn create(tag: &str) -> ProbeGateDir {
+        let path = cargo_target_tmpdir().join(format!("probe-gate-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("建立探測閘門目錄");
+        assert!(path.is_dir(), "閘門目錄必須建立成功：{}", path.display());
+        ProbeGateDir { path }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    /// 放行持有管線的後代行程（後代以 `release` 檔存在或目錄消失為退出條件）。
+    fn release(&self) {
+        let _ = fs::File::create(self.file("release"));
+    }
+}
+
+impl Drop for ProbeGateDir {
+    fn drop(&mut self) {
+        self.release();
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 fn test_python_exe() -> String {
     std::env::var("SW_TEST_PYTHON")
         .ok()
@@ -1083,15 +1115,13 @@ fn host_windows_task_query_retry_respects_ruling_3() {
     //    V053-04c1eff-6：子行程 flush 輸出後才建立閘門檔，逾時從閘門成立後起算（交握），
     //    慢速 runner 上 Python 啟動再久也不會把「先輸出」誤判成純逾時。
     let python = test_python_exe();
+    let probe_timeout = Duration::from_millis(1500);
     for (label, stream, expected_needle) in [
         ("stdout-then-hang", "stdout", "diag-stdout-line"),
         ("stderr-then-hang", "stderr", "diag-stderr-line"),
     ] {
-        let gate_path = cargo_target_tmpdir().join(format!(
-            "probe-gate-{label}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&gate_path);
+        let gate_dir = ProbeGateDir::create(label);
+        let gate_path = gate_dir.file("gate");
         let script = format!(
             "import sys, time; f = sys.{stream}; f.write('{expected_needle}\\n'); f.flush(); \
              open(sys.argv[1], 'w').close(); time.sleep(30)"
@@ -1106,15 +1136,28 @@ fn host_windows_task_query_retry_respects_ruling_3() {
                 sub_calls += 1;
                 let mut cmd = Command::new(&python);
                 cmd.args(["-S", "-u", "-c", &script]).arg(&gate_path);
-                classify_windows_task_probe(run_probe_command_gated(
-                    cmd,
-                    Duration::from_millis(1500),
-                    &|| gate_path.exists(),
-                ))
+                let started = Instant::now();
+                let outcome = run_probe_command_gated(cmd, probe_timeout, &|| gate_path.exists());
+                let took = started.elapsed();
+                // V053-f6e4bdf-2：分類前先釘住實際結果——必須是「閘門成立後的真逾時」且指定管線帶有預期輸出；
+                // 子行程提早退出（例如開檔失敗）、閘門從未成立或觸及硬上限，都不得靠錯誤訊息含字串而通過。
+                let ProbeCmdOutcome::TimedOut { stdout, stderr, .. } = &outcome else {
+                    panic!("{label}：預期閘門成立後逾時，實際 {outcome:?}");
+                };
+                let piped = if stream == "stdout" { stdout } else { stderr };
+                assert!(
+                    String::from_utf8_lossy(piped).contains(expected_needle),
+                    "{label}：{stream} 管線須含 {expected_needle:?}：stdout={stdout:?} stderr={stderr:?}"
+                );
+                assert!(gate_path.exists(), "{label}：閘門檔須由子行程在輸出後建立");
+                assert!(
+                    took >= probe_timeout && took < PROBE_GATE_HARD_CAP,
+                    "{label}：逾時須自閘門成立後起算 {probe_timeout:?}，且未觸及硬上限（實測 {took:?}）"
+                );
+                classify_windows_task_probe(outcome)
             },
         )
         .expect_err("先輸出再逾時的子行程必須失敗");
-        let _ = fs::remove_file(&gate_path);
         assert_eq!(sub_calls, 1, "{label} 已有輸出，只可查詢一次（不得重試）：{err}");
         assert_eq!(sub_sleeps, 0, "{label} 不得進入重試睡眠：{err}");
         assert!(
@@ -1169,10 +1212,16 @@ fn host_windows_task_probe_exited_branch_fails_closed_on_incomplete_pipes() {
     .expect_err("管線未完整讀取必須立即失敗");
     assert_eq!((calls, sleeps), (1, 0), "不得重試：{err}");
 
-    // 真實子行程：stdout 輸出合法狀態 `Ready` 後正常退出，但後代行程持有 stderr 管線不放 → 讀不到 EOF。
+    // 真實子行程：stdout 輸出合法狀態 `Ready` 後正常退出（rc=0），但後代行程持有 stderr 管線不放 → 讀不到 EOF。
+    // V053-f6e4bdf-3：後代持有 stderr 直到測試端明確釋放（不靠固定睡眠建立競爭窗口）；釋放前先釘住實際結果
+    // 恰為「讀管線失敗、退出碼 0、stdout 已完整讀到、未完成的是 stderr」，最後等後代確認結束。
     let python = test_python_exe();
+    let gate_dir = ProbeGateDir::create("stderr-held");
+    let descendant = "import os, sys, time; d = sys.argv[1]; end = time.time() + 60\n\
+        while os.path.isdir(d) and not os.path.exists(os.path.join(d, 'release')) and time.time() < end: time.sleep(0.05)\n\
+        open(os.path.join(d, 'done'), 'w').close() if os.path.isdir(d) else None";
     let script = "import subprocess, sys; \
-        subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(8)'], stdout=subprocess.DEVNULL); \
+        subprocess.Popen([sys.executable, '-S', '-c', sys.argv[2], sys.argv[1]], stdout=subprocess.DEVNULL); \
         sys.stdout.write('Ready'); sys.stdout.flush()";
     let mut real_calls = 0usize;
     let mut real_sleeps = 0usize;
@@ -1183,11 +1232,28 @@ fn host_windows_task_probe_exited_branch_fails_closed_on_incomplete_pipes() {
         || {
             real_calls += 1;
             let mut cmd = Command::new(&python);
-            cmd.args(["-S", "-u", "-c", script]);
-            classify_windows_task_probe(run_probe_command_checked(cmd, Duration::from_secs(20)))
+            cmd.args(["-S", "-u", "-c", script]).arg(&gate_dir.path).arg(descendant);
+            let outcome = run_probe_command_checked(cmd, Duration::from_secs(20));
+            let ProbeCmdOutcome::PipeReadFailed(detail) = &outcome else {
+                panic!("後代持有 stderr 時預期 PipeReadFailed，實際 {outcome:?}");
+            };
+            assert!(detail.contains("rc=Some(0)"), "子行程須為正常退出碼 0：{detail}");
+            assert!(detail.contains("stdout=已讀 5 bytes"), "stdout 須已完整讀到 Ready：{detail}");
+            assert!(detail.contains("stderr=寬限內未讀到 EOF"), "未完成的須是 stderr：{detail}");
+            assert!(!gate_dir.file("release").exists(), "釋放前斷言：後代仍持有 stderr");
+            classify_windows_task_probe(outcome)
         },
     )
     .expect_err("stderr 未取得 EOF 時不得分類為 NotRunning:Ready");
     assert_eq!((real_calls, real_sleeps), (1, 0), "恰查一次、不重試：{err}");
     assert!(err.contains("管線"), "{err}");
+
+    // 明確釋放後代並確認其結束（回收）。
+    gate_dir.release();
+    let done = gate_dir.file("done");
+    let reclaim_limit = Instant::now() + Duration::from_secs(30);
+    while !done.exists() && Instant::now() < reclaim_limit {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done.exists(), "釋放後後代須在上限內結束並留下 done 標記");
 }
