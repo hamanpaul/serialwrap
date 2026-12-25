@@ -2406,3 +2406,103 @@ fn f7_tail_range_report_does_not_mask_first_seq_io_error_as_none() {
         None
     );
 }
+
+/// F6（FR-io-06）：第一列超過 64 KiB 時，錨點仍只存長度、seq 與摘要並分塊驗證，檔尾 `limit=1` 查詢必須用到稀疏索引。
+#[test]
+fn f6_long_first_row_uses_sparse_index_for_tail_query() {
+    let block = 65_536usize;
+    let fs = FakeWalFs::new();
+    let writer = open_writer(&fs, tuning(block, 4096, 4096), u64::MAX);
+
+    // 首列 payload 60 KiB → base64 約 80 KiB，整列必大於 64 KiB。
+    let big_payload = vec![b'A'; 60 * 1024];
+    let first_res = append(&writer, "COM0", &big_payload);
+    assert!(first_res.ok);
+    assert_eq!(first_res.seq, 1);
+    let first_row_len = fs.contents(&wal_path()).unwrap().len() as u64;
+    assert!(
+        first_row_len > 64 * 1024,
+        "首列須超過 64 KiB，實際 {first_row_len}"
+    );
+
+    // 後面接大量正常短列，使檔案超過 1.5 MiB。
+    let mut last_seq = first_res.seq;
+    while fs.contents(&wal_path()).unwrap().len() < 1_500_000 {
+        let res = append(&writer, "COM0", b"short-tail-payload-0123456789");
+        assert!(res.ok);
+        last_seq = res.seq;
+    }
+    let content = fs.contents(&wal_path()).unwrap();
+    let file_len = content.len() as u64;
+    // 索引命中時只讀：檔尾一小段＋首列驗證＋索引項驗證＋尾端 64B，遠小於整檔。
+    let read_bound = first_row_len + 2 * (block as u64);
+    assert!(read_bound * 4 < file_len, "檔案須遠大於首列驗證＋兩塊");
+
+    // 1. 寫入端即時建立的索引：檔尾 limit=1 必須走索引。
+    super::read::RANGE_PATHS.with(|p| p.set([0; 3]));
+    let (report, stats) = measure(&fs, || {
+        writer
+            .tail_range_report(i128::from(last_seq - 1), None, 1)
+            .unwrap()
+    });
+    let paths = super::read::RANGE_PATHS.with(|p| p.get());
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].get("seq"), Some(&PyValue::Int(PyInt::Small(i128::from(last_seq)))));
+    assert!(!report.truncated);
+    assert_eq!(report.available_from_seq, Some(1));
+    assert_eq!(stats.read_all_calls, 0);
+    assert!(
+        stats.bytes <= read_bound,
+        "首列 {first_row_len} B、整檔 {file_len} B：檔尾 limit=1 讀了 {} B（上限 {read_bound} B），未採用索引（paths={paths:?}）",
+        stats.bytes
+    );
+    assert!(
+        stats.max_request <= block as u64,
+        "驗證超長首列應分塊讀取（max_request={} > block={block}）",
+        stats.max_request
+    );
+    assert_eq!(paths, [1, 0, 0], "應走索引定位成功路徑：{paths:?}");
+
+    // 2. 重啟後（startup_scan 重建索引）同樣必須走索引。
+    let fs2 = FakeWalFs::new();
+    fs2.seed(&wal_path(), &content);
+    let writer2 = open_writer(&fs2, tuning(block, 4096, 4096), u64::MAX);
+    super::read::RANGE_PATHS.with(|p| p.set([0; 3]));
+    let (report2, stats2) = measure(&fs2, || {
+        writer2
+            .tail_range_report(i128::from(last_seq - 1), None, 1)
+            .unwrap()
+    });
+    let paths2 = super::read::RANGE_PATHS.with(|p| p.get());
+    assert_eq!(report2.rows.len(), 1);
+    assert_eq!(report2.available_from_seq, Some(1));
+    assert!(
+        stats2.bytes <= read_bound,
+        "重啟後檔尾 limit=1 讀了 {} B（上限 {read_bound} B），paths={paths2:?}",
+        stats2.bytes
+    );
+    assert!(stats2.max_request <= block as u64);
+    assert_eq!(paths2, [1, 0, 0], "重啟後也應走索引定位：{paths2:?}");
+
+    // 3. 同一 inode 外部改寫超長首列超過 64 KiB 之後的位元組：分塊雜湊驗證必須察覺並退回整檔掃描，結果與 0.5.2 相同。
+    let mut mutated = content.clone();
+    mutated[70_000] = if mutated[70_000] == b'Q' { b'R' } else { b'Q' };
+    fs2.external_truncate(&wal_path(), 0);
+    fs2.external_append(&wal_path(), &mutated);
+    super::read::RANGE_PATHS.with(|p| p.set([0; 3]));
+    let (report3, _) = measure(&fs2, || {
+        writer2
+            .tail_range_report(i128::from(last_seq - 1), None, 1)
+            .unwrap()
+    });
+    let paths3 = super::read::RANGE_PATHS.with(|p| p.get());
+    assert_eq!(paths3, [0, 1, 0], "同一 inode 首列第 70,000 位元組被改寫須由首列雜湊察覺並退回：{paths3:?}");
+    let (ref_rows, ref_trunc) =
+        reference::tail_raw_with_meta(Some(&mutated), Some(i128::from(last_seq - 1)), None, 1);
+    assert_eq!(report3.rows, ref_rows);
+    assert_eq!(report3.truncated, ref_trunc);
+    assert_eq!(
+        report3.available_from_seq,
+        reference::available_from_seq(Some(&mutated))
+    );
+}
