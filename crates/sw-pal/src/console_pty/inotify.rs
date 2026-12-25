@@ -3,7 +3,7 @@
 //! 只監看 IN_OPEN、IN_CLOSE_WRITE、IN_CLOSE_NOWRITE：vtty 的讀寫（IN_ACCESS／IN_MODIFY）不訂閱，避免資料流量變成事件。
 //! inotify 以 inode 計：經 `/dev/ttyMCU` 之類的 symlink 開啟同樣收到事件；dup、fork 繼承不產生事件，最後一個參照
 //! 關閉（含行程被殺時核心代為關閉）才有 IN_CLOSE。持有者集合多半只在開啟與最後一次關閉時改變，但兩者並非完全對上
-//! （審查 V053-ecf0850-3；事件之外的變化由 600 s 保底掃描補上，保底發現不同時記 WARNING）：
+//! （審查 V053-ecf0850-3；事件之外的變化由保底掃描補上（有持有者時 60 s、沒有時 600 s），保底發現不同時記 WARNING）：
 //! - IN_CLOSE 在核心放掉最後一個 file 參照時才送出，不是 fd 從 fd 表移除時。多執行緒程式在另一條執行緒卡在 `read()`
 //!   時 `close(fd)`：fd 立刻從 `/proc` 消失，IN_CLOSE 要等那個 `read` 返回（UART 有資料進來）才送出。minicom、picocom、
 //!   screen、tio 是單執行緒，不受影響。

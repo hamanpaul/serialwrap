@@ -645,13 +645,33 @@ fn q5_backstop_with_holder_does_not_repeat_warnings() {
     h.advance(HELD_BACKSTOP + MS);
     assert!(!h.query().contains(VTTY));
     let after = h.scans();
-    for _ in 0..201 {
+    h.advance(HUB_TICK);
+    h.query();
+    assert_eq!(h.scans() - after, 1, "發現不一致後，下一次查詢再掃一次確認");
+    for _ in 0..200 {
         h.advance(HUB_TICK);
         h.query();
     }
     assert_eq!(h.scans() - after, 1, "沒有持有者後回到 600 s 保底");
+    h.advance(HUB_TICK);
+    h.query();
+    assert_eq!(h.scans() - after, 2, "超過 600 s 才再掃");
     assert_eq!(h.warns().len(), 1, "漏掉的關閉只記一次：{:?}", h.warns());
     assert_eq!(h.gate.stats().backstop_mismatches, 1);
+}
+
+/// Q5：保底掃描剛好落在 fd 交接途中（SCM_RIGHTS）而看不到持有者時，不得單次採信：下一次查詢再掃一次就更正，不必等
+/// 沒有持有者時的 600 s 保底。
+#[test]
+fn q5_backstop_mismatch_is_confirmed_by_next_query() {
+    let h = Harness::new();
+    let _g = watch_held_settled(&h, VTTY);
+    h.advance(HELD_BACKSTOP + MS);
+    h.set_silently(VTTY, false); // 交接途中：沒有任何行程的 fd 表持有，也沒有事件
+    assert!(!h.query().contains(VTTY));
+    h.set_silently(VTTY, true); // 接收端已取得
+    h.advance(HUB_TICK);
+    assert!(h.query().contains(VTTY), "下一次查詢再掃一次即更正；stats={:?}", h.gate.stats());
 }
 
 /// Q5：未監看的路徑（別的終端機、ttyUSB）在保底時不同不算漏事件，不記 WARNING。

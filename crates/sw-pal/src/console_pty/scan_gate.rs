@@ -270,7 +270,6 @@ impl ScanGate {
         self.mark_unsettled(st);
     }
 
-    /// 標為未穩定：戳記在鎖內、於呼叫端涵蓋的動作之後讀，且只往後不往前（見模組說明的時間戳規則）。
     /// 保底間隔（Q5、BC-48）：`held`（上次掃描結果）中有任何被監看的路徑有人持有時為 [`BACKSTOP_HELD_NS`]，否則為
     /// [`BACKSTOP_NS`]。
     fn backstop_interval(regs: &[Reg], held: &HashSet<String>) -> u64 {
@@ -281,6 +280,7 @@ impl ScanGate {
         }
     }
 
+    /// 標為未穩定：戳記在鎖內、於呼叫端涵蓋的動作之後讀，且只往後不往前（見模組說明的時間戳規則）。
     fn mark_unsettled(&self, st: &mut State) {
         let now = (self.now)();
         st.unsettled_since = Some(st.unsettled_since.map_or(now, |since| since.max(now)));
@@ -411,7 +411,7 @@ impl ScanGate {
         if changed {
             self.mark_unsettled(st);
         }
-        // 已在退回中只更新原因（最後一個為準），與逐筆進入相同。
+        // 同一批事件只進入一次，原因以最後一個為準；已在退回中則只更新原因。
         if let Some(reason) = fallback {
             self.enter_fallback(st, reason, 0);
         }
@@ -493,7 +493,8 @@ impl ScanGate {
         (self.warn)("WARNING console 持有者事件監看已恢復（之後無事件時沿用上次掃描結果）");
     }
 
-    /// Q5：保底掃描與快取對被監看路徑的結果不同 → 事件有漏，記 WARNING。
+    /// Q5：保底掃描與快取對被監看路徑的結果不同 → 事件有漏，記 WARNING，並標為未穩定讓下一次查詢再掃一次確認
+    /// （單次掃描可能剛好落在 fd 交接途中而看不到持有者）。
     fn check_backstop(&self, st: &mut State, held: &HashSet<String>) {
         let Some((cached, _)) = st.cache.as_ref() else {
             return;
@@ -514,6 +515,7 @@ impl ScanGate {
             "WARNING console 持有者保底掃描與事件結果不一致（可能漏了開關事件）：{}",
             changed.join(",")
         ));
+        self.mark_unsettled(st);
     }
 }
 
