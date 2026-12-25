@@ -1764,6 +1764,42 @@ fn i264_erased_redisplay_judged_by_screen_for_all_shipped_prompts() {
     });
 }
 
+/// issue 415（G5）：程式執行中按 `q`、回到 prompt（沒有重新顯示）：半行 200 ms 自採用的 prompt 發布時刻起算，開閘取
+/// 「human 行結案（prompt＋Q）」與「半行判定（prompt＋200 ms）」兩者較晚者，前 1 ns 仍在等待。Q 短於（115200 bps）、
+/// 等於（測試台覆寫）、長於（2400 bps）200 ms 三格。
+#[test]
+fn i415_half_line_settle_and_quiet_later_wins() {
+    let slow = SHELL_PROFILE.replace("    timeout_s: 2.0\n", "    timeout_s: 2.0\n    uart:\n      baud: 2400\n");
+    assert_ne!(slow, SHELL_PROFILE, "SHELL_PROFILE 的 timeout_s 行已改變");
+    let slow_q = sw_core::line_quiet::quiet_ns(2400, 8, false, 1);
+    assert!(q_ns() < SETTLE && slow_q > SETTLE, "三格的 Q 須分別短於、長於 200 ms");
+    let cells = [
+        ("Q 短於 200 ms".to_string(), (SHELL_PROFILE.to_string(), None, q_ns())),
+        ("Q 等於 200 ms".to_string(), (SHELL_PROFILE.to_string(), Some(SETTLE), SETTLE)),
+        ("Q 長於 200 ms（2400 bps）".to_string(), (slow, None, slow_q)),
+    ];
+    each_cell(cells, |what, (profile, quiet, q)| {
+        let h = ActorRig::new_with_controlled_clock(&profile);
+        h.rx.set_line_quiet_override_for_test(None);
+        let h = h.ready_with_prompt(READY_PROMPT.as_bytes());
+        h.rx.set_line_quiet_override_for_test(quiet);
+        let g = gate_rig_on(h);
+        let h = &g.h;
+        let (tq, id) = less_quit_waiting(&g);
+        let tp = tq + MS;
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        let open = tp + q.max(SETTLE);
+        advance_to(h, open - 1);
+        assert_waiting(h, &id, &format!("{what}：開閘前 1 ns"));
+        advance_to(h, open);
+        wait_agent_tx(h, &id);
+        assert_eq!(h.clock.mono_ns(), open, "{what}：取兩者較晚者開閘");
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{what}：{record:?}");
+        wait_arbitration(h, &id, "opened");
+    });
+}
+
 /// issue 415（G2、G6）：prompt 之後、靜置 Q 之內又有 RX，重新分類後候選不足：human 行維持在途（與 0.5.2 同一批
 /// 發布時相同），計時器改排到原期限 W，到期回 SESSION_BUSY。畫面上只剩 prompt 的重新顯示（已擦掉）與換行後未完成
 /// 的雜訊行都屬此類（已知限制：真的 prompt 因此失去候選資格，見 `docs/command-completion.md`）。

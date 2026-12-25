@@ -1825,3 +1825,57 @@ fn i415_pending_human_settle_time_survives_processing_delay() {
         assert_eq!(stdout_of(&record), "X", "{record:?}");
     }
 }
+
+/// Q8（G6：期限落在觀察期中）：human 行在途近 W，prompt 在 th+W−20 ms 發布；W 期限落在觀察期內，不判到期、不算卡住，
+/// 觀察結案（prompt＋Q）時開閘，命令照常完成，META 為 opened。
+#[test]
+fn i415_deadline_inside_observation_opens_after_quiet() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (th, id) = echo_waiting(&g);
+    let deadline = th + W.as_nanos() as u64;
+    let tp = deadline - 20 * MS;
+    advance_to(h, tp);
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+    advance_to(h, deadline);
+    assert_waiting(h, &id, "W 期限落在觀察期中");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    wait_agent_tx(h, &id);
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q9（G6：期限落在觀察期中，期限之後觀察期內又有 RX）：(a) prompt 之後同一行接著出現文字，重新分類後候選不足：
+/// 延後的到期在重新分類的時刻處理，恰在該時刻回 SESSION_BUSY；(b) 新 RX 是完整行、候選仍足夠：靜置自新 RX
+/// 重新起算，滿 Q 開閘，不判到期。
+#[test]
+fn i415_deadline_inside_observation_then_rx() {
+    for (name, batch, insufficient) in [
+        ("候選不足", "foo", true),
+        ("候選仍足夠", "KDBG:tick:0\r\n", false),
+    ] {
+        let g = gate_rig();
+        let h = &g.h;
+        let (th, id) = echo_waiting(&g);
+        let deadline = th + W.as_nanos() as u64;
+        let tp = deadline - 20 * MS;
+        advance_to(h, tp);
+        h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+        let tr = deadline + 10 * MS;
+        advance_to(h, tr);
+        assert_waiting(h, &id, &format!("{name}：期限之後、新 RX 之前仍在觀察"));
+        h.inject_rx_reader_processed(batch.as_bytes());
+        if insufficient {
+            assert_busy(h, &id, &format!("{name}：重新分類時到期"), tr);
+            continue;
+        }
+        advance_to(h, tr + q_ns() - 1);
+        assert_waiting(h, &id, &format!("{name}：新 RX＋Q−1 ns"));
+        advance_to(h, tr + q_ns());
+        wait_agent_tx(h, &id);
+        wait_arbitration(h, &id, "opened");
+    }
+}
