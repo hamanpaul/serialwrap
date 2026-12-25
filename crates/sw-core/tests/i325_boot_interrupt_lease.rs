@@ -1214,8 +1214,10 @@ fn i325_r7_lease_end_converges_within_same_event() {
             .try_recv()
             .expect("recover 同步回覆")
             .expect("recover 不得丟例外");
+        // ATTACHED 重探出口的 REPROBE 回應（同 i326 T13）：`recovered:false`、`last_error=BOOTLOADER_STUCK`。
+        assert_eq!(b(&reply, "recovered"), Some(false), "{name}：{reply:?}");
         assert_eq!(
-            s(&reply, "error_code").as_deref(),
+            s(&reply, "last_error").as_deref(),
             Some(STUCK),
             "{name}：{reply:?}"
         );

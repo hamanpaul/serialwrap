@@ -828,7 +828,12 @@ impl SessionCore {
         Ok(result)
     }
 
-    /// BC-38 R7：開機週期內開的 boot_interrupt lease 結束（close、到期、撤銷）之後的第一個 tick。
+    /// BC-38 R7：開機週期內開的 boot_interrupt lease 結束（close、到期、撤銷）之後的重新評估。每個事件分派結束時（含
+    /// tick）呼叫，lease 結束的同一個事件內就評估（V053-f8730cc-5），不留到下一個 tick。
+    ///
+    /// - lease 的 op（interactive_send、open 帶命令）、登入 run 或 READY recover 仍在途時先不評估：旗標保留，其間 READY
+    ///   再確認的期限照樣暫停、reboot 恢復與自動重探照樣不起跑；等它們結束的那個事件再評估（V053-f8730cc-2）。交接凍結
+    ///   期間同樣延後（tick 也不跑）。
     ///
     /// - 仍在開機週期（READY 且再確認待決，或 RECOVERING 的 reboot 恢復），尾行是 bootloader 尾行 → 依 U1／U5 立即收斂為
     ///   ATTACHED＋`BOOTLOADER_STUCK` 並鎖定，零 TX（不先送空 Enter：U-Boot 會重複上一個命令）。
@@ -838,6 +843,13 @@ impl SessionCore {
     /// - 已轉為 ATTACHED（例如 lease 期間再確認以期限結束而鎖定）時不動：R11 維持鎖定、零 TX。停止中或 shutdown 不動（L8）。
     pub(super) fn resume_after_boot_lease(&mut self, now: Mono) {
         if !self.boot_lease_resume || self.boot_interrupt_lease_active() {
+            return;
+        }
+        if self.login_run.is_some()
+            || self.foreground.is_some()
+            || self.ready_recover_in_flight()
+            || self.handoff_frozen()
+        {
             return;
         }
         self.boot_lease_resume = false;
@@ -854,10 +866,7 @@ impl SessionCore {
         if !(ready_cycle || recovering) {
             return;
         }
-        if self.login_run.is_none()
-            && self.foreground.is_none()
-            && self.bootloader_evidence().is_some()
-        {
+        if self.bootloader_evidence().is_some() {
             self.converge_bootloader_stuck(now);
             return;
         }

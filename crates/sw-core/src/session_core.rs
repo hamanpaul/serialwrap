@@ -2092,6 +2092,9 @@ impl SessionCore {
         }
         // BC-40（O2、O3）：所有開埠終態、保管終態與排空回條都在這裡收斂，不逐一列舉來源。
         effects.0.extend(self.converge(now));
+        // issue 325（BC-38 R7，V053-f8730cc-2、-5）：boot_interrupt lease 不論由哪條路徑結束（close、到期 timer、tick、
+        // 惰性到期、DF-20），或結束時在途的 op／登入 run／READY recover 剛結束，都在同一個事件內重新評估，不逐一列舉來源。
+        self.resume_after_boot_lease(now);
         if !finalize {
             return effects;
         }
@@ -8295,10 +8298,11 @@ impl SessionCore {
             // 之後（或停止、關機清掉 side op），下一個 tick 照原本的條件重新評估。
             return Vec::new();
         }
-        if self.boot_interrupt_lease_active() {
+        if self.boot_lease_holds() {
             // issue 325（BC-38 R3、R7）：開機週期內開的 boot_interrupt lease 作用中，READY 再確認與自動重探都不起跑（不送
             // 換行、不移動退避期限、不計次數）：登入 run 的 probe guard 會擋下 lease 的按鍵，daemon 的空 Enter 也會與 agent
-            // 的按鍵交錯。lease 結束後由 `resume_after_boot_lease` 先評估，下一個 tick 起照原本的條件重新評估。
+            // 的按鍵交錯。lease 結束後由 `resume_after_boot_lease` 先評估（結束時 op 仍在途則等它結束，V053-f8730cc-2），
+            // 之後照原本的條件重新評估。
             return Vec::new();
         }
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
@@ -11149,6 +11153,20 @@ impl SessionCore {
             RecoverPlan::ReadyKeys => {
                 // DF-20／D3：READY 救援鍵送出前使舊 agent lease 失效。
                 self.invalidate_agent_lease_df20();
+                // issue 325（BC-38 R7、BC-37 U5／L5）：剛失效的若是 boot_interrupt lease，送救援鍵之前先依 R7 評估。停在
+                // bootloader 即收斂為 BOOTLOADER_STUCK，這次 recover 改照 ATTACHED 的分支處理：不帶 `--force` 走重探出口
+                // （鎖定中、尾行不像 prompt → BOOTLOADER_STUCK、零 TX），不把救援鍵送進 bootloader；`--force` 不變（Force）。
+                self.resume_after_boot_lease(now);
+                if self.state != SessionState::Ready {
+                    if force {
+                        return self.start_force_recover(reply, ForceKind::Direct, now);
+                    }
+                    return self.reprobe_existing_bridge(
+                        reply,
+                        ReprobeWaiter::Recover { force: false },
+                        now,
+                    );
+                }
                 // Python `recover_session` READY 分支不看 `foreground_busy`：救援鍵與在途命令並行（審查 F25）。
                 let grant = self.new_grant(None);
                 self.pending_ops
@@ -11502,10 +11520,10 @@ impl SessionCore {
         if self.reboot_recovery.is_some()
             && self.state == SessionState::Recovering
             && self.recovering
-            && self.boot_interrupt_lease_active()
+            && self.boot_lease_holds()
         {
             // issue 325（BC-38 R3）：boot_interrupt lease 期間 reboot 恢復不送 TX、不判逾時；lease 結束後由
-            // `resume_after_boot_lease` 重新評估並重設期限。
+            // `resume_after_boot_lease` 重新評估並重設期限（結束時 op 仍在途則等它結束，V053-f8730cc-2）。
             return Vec::new();
         }
         let Some(rr) = self.reboot_recovery.as_mut() else {
