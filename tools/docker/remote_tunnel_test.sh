@@ -30,10 +30,13 @@ CONTAINER_PREFIX="${CONTAINER_PREFIX:-sw-rt}"
 NETWORK_PREFIX="${NETWORK_PREFIX:-net}"
 DOCKER_PIDS_LIMIT="${DOCKER_PIDS_LIMIT:-}"
 DOCKER_MEMORY_LIMIT="${DOCKER_MEMORY_LIMIT:-}"
+DOCKER_LABEL="${DOCKER_LABEL:-}"
 SUFFIX="${SUFFIX:-$$}"
 DOCKER_LIMIT_ARGS=()
 [[ -n "$DOCKER_PIDS_LIMIT" ]] && DOCKER_LIMIT_ARGS+=(--pids-limit "$DOCKER_PIDS_LIMIT")
 [[ -n "$DOCKER_MEMORY_LIMIT" ]] && DOCKER_LIMIT_ARGS+=(--memory "$DOCKER_MEMORY_LIMIT")
+DOCKER_LABEL_ARGS=()
+[[ -n "$DOCKER_LABEL" ]] && DOCKER_LABEL_ARGS=(--label "$DOCKER_LABEL")
 
 log() { echo "[serialwrap] $*"; }
 fail() { echo "[serialwrap] FAIL: $*" >&2; exit 1; }
@@ -152,13 +155,14 @@ assert_field_eq() {  # assert_field_eq <json> <field> <expected> <desc>
 # ── docker 資源 helper ──
 mk_net() {
   docker network rm "$1" >/dev/null 2>&1 || true
-  docker network create "$1" >/dev/null
+  docker network create ${DOCKER_LABEL_ARGS[@]+"${DOCKER_LABEL_ARGS[@]}"} "$1" >/dev/null
   NETWORKS+=("$1")
 }
 
 start_plain() {  # start_plain <name> <network>
   docker rm -f "$1" >/dev/null 2>&1 || true
   docker run -d --init --name "$1" --network "$2" \
+    ${DOCKER_LABEL_ARGS[@]+"${DOCKER_LABEL_ARGS[@]}"} \
     ${DOCKER_LIMIT_ARGS[@]+"${DOCKER_LIMIT_ARGS[@]}"} \
     ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} "${IMAGE_TAG}" sleep infinity >/dev/null
   CONTAINERS+=("$1")
@@ -167,6 +171,7 @@ start_plain() {  # start_plain <name> <network>
 start_uart() {  # start_uart <name> <network> — 容器主行程即 uart_harness.py（fake target + serialwrapd）
   docker rm -f "$1" >/dev/null 2>&1 || true
   docker run -d --init --name "$1" --network "$2" -u tester \
+    ${DOCKER_LABEL_ARGS[@]+"${DOCKER_LABEL_ARGS[@]}"} \
     ${DOCKER_LIMIT_ARGS[@]+"${DOCKER_LIMIT_ARGS[@]}"} \
     ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} \
     ${UART_DAEMON_ENV[@]+"${UART_DAEMON_ENV[@]}"} "${IMAGE_TAG}" \
@@ -298,7 +303,19 @@ if impl != expected:
 print(impl)
 ' "$ROOT_DIR" "$CLI_BUNDLE_SOURCE" "$BUNDLE_EXPECTED_IMPL" "$image" "$sha" "$cmdline_b64" "$pid" 2>&1) \
     || fail "候選核對：$c 容器內執行中的 daemon 與宣告實作（$BUNDLE_EXPECTED_IMPL）不符：$verdict_out（image='$image'）"
+  local measured_json
+  measured_json=$(python3 -c '
+import json, sys
+impl, ver, fp, sha = sys.argv[1:5]
+print(json.dumps({
+    "implementation": impl,
+    "version": ver,
+    "code_fingerprint": fp,
+    "image_sha256": sha,
+}, ensure_ascii=False, sort_keys=True))
+' "$verdict_out" "$(jpath "$st" version)" "$(jpath "$st" code_fingerprint)" "$sha")
   log "  候選核對 PASS：$c 執行 $BUNDLE_EXPECTED_IMPL $BUNDLE_DAEMON_VERSION（指紋 $BUNDLE_DAEMON_FINGERPRINT）"
+  log "  候選核對量測：${measured_json}"
 }
 uart_state_files() {
   uart_load_env "$1"

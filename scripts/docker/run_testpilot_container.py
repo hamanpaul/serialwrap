@@ -7,17 +7,20 @@
    - COM0（prpl，免登入 busybox ash，115200 節流，/dev/serial/by-id/usb-SWFAKE_PRPL_SWFAKE0-if00-port0）
    - COM1（bcm，登入型 BDK + busybox ash，115200 節流，/dev/serial/by-id/usb-SWFAKE_BCM_SWFAKE1-if00-port0）
 3. 以候選包的 serialwrapd 啟動隔離 daemon，等兩板 READY 後核對 C8 live subject 與 doctor。
-4. 透過真實 testpilot-core 1.0.0 CLI 執行請求的 regression／realhw 案例，收集報告與逐支觀測，
-   寫出 /out/container-results.json；結束時確實停掉 daemon 與假板。
+4. 透過真實 testpilot-core 1.0.0 CLI 執行請求分片的 regression／realhw 案例，收集報告與逐支觀測，
+   寫出 /out/container-results-<分片>.json（帶入口腳本給的 run_id）；結束時確實停掉 daemon 與假板。
+   任何一步失敗都仍寫出子報告。
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -32,6 +35,7 @@ for _p in (str(REPO_ROOT / "regression"), str(REPO_ROOT / "reliability"), str(RE
         sys.path.insert(0, _p)
 
 from scripts.docker import testpilot_report as tp_rep  # noqa: E402
+from sw_core import release_manifest as sw_manifest  # noqa: E402
 
 BUNDLE_DIR = Path("/opt/sw-bundle")
 CLI_BIN = BUNDLE_DIR / "bin" / "serialwrap"
@@ -49,7 +53,85 @@ BOARD1_SERIAL = "SWFAKE1"
 BRCM_USER = "swfakeadmin"
 
 
-def _build_env(work: Path) -> dict[str, str]:
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_bundle_profiles(bundle_dir: Path) -> tuple[Path, dict[str, str], list[str]]:
+    """優先從候選安裝包讀取 profiles/default.yaml，並與 manifest.components.assets.profiles_sha256 比對（V053-767220f-10）。"""
+    candidates = [
+        ("bundle:py", bundle_dir / "py" / "sw_core" / "assets" / "profiles"),
+        ("bundle:assets", bundle_dir / "assets" / "profiles"),
+        ("repo:fallback", REPO_ROOT / "sw_core" / "assets" / "profiles"),
+    ]
+    chosen_source = ""
+    chosen_dir: Path | None = None
+    for src_label, cand_dir in candidates:
+        if (cand_dir / "default.yaml").is_file():
+            chosen_source = src_label
+            chosen_dir = cand_dir
+            break
+    if chosen_dir is None:
+        return (
+            REPO_ROOT / "sw_core" / "assets" / "profiles" / "default.yaml",
+            {"profiles_source": "missing", "profiles_tree_sha256": "", "default_yaml_sha256": ""},
+            ["找不到出貨 profiles/default.yaml"],
+        )
+
+    default_yaml = chosen_dir / "default.yaml"
+    tree_sha = sw_manifest.tree_sha256(str(chosen_dir))
+    default_sha = _sha256_file(default_yaml)
+    meta = {
+        "profiles_source": chosen_source,
+        "profiles_tree_sha256": tree_sha,
+        "default_yaml_sha256": default_sha,
+    }
+    errors: list[str] = []
+    manifest_path = bundle_dir / "release-manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            declared = (
+                ((manifest.get("components") or {}).get("assets") or {}).get("profiles_sha256")
+                if isinstance(manifest, dict)
+                else None
+            )
+            if declared and str(declared) != tree_sha:
+                errors.append(
+                    f"容器載入之 profiles 樹摘要（{tree_sha[:16]}，來源 {chosen_source}）"
+                    f"與候選 manifest 的 assets.profiles_sha256（{str(declared)[:16]}）不符"
+                )
+        except (OSError, ValueError):
+            pass
+    return default_yaml, meta, errors
+
+
+def _prepare_bundle_tools(work: Path, bundle_dir: Path) -> tuple[Path | None, str]:
+    """若候選安裝包內含 minicom 工具腳本，優先建立 wrapper 置於 PATH 前段（V053-767220f-10）。"""
+    tools_dir = bundle_dir / "py" / "sw_core" / "assets" / "tools"
+    mapping = {
+        "serialwrap-minicom": "minicom_router.sh",
+        "serialwrap-minicom-broker": "minicom-broker.sh",
+        "serialwrap-minicom-raw": "minicom-raw.sh",
+    }
+    if not all((tools_dir / fname).is_file() for fname in mapping.values()):
+        return None, "image:/opt/sw-tools"
+    bin_dir = work / "sw-tools"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for link_name, fname in mapping.items():
+        dst = bin_dir / link_name
+        src = tools_dir / fname
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        dst.symlink_to(src)
+    return bin_dir, "bundle:py"
+
+
+def _build_env(work: Path, *, tools_bin: Path | None = None) -> dict[str, str]:
     user_home = Path("/var/lib/swtest")
     xdg_config = user_home / ".config"
     xdg_state = user_home / ".local" / "state"
@@ -73,8 +155,22 @@ def _build_env(work: Path) -> dict[str, str]:
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(tmux_tmp, 0o700)
 
+    path_parts = [str(BUNDLE_DIR / "bin")]
+    if tools_bin is not None:
+        path_parts.append(str(tools_bin))
+    path_parts.extend([
+        "/opt/sw-tools",
+        "/opt/tp-venv/bin",
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ])
+
     env = {
-        "PATH": f"{BUNDLE_DIR / 'bin'}:/opt/sw-tools:/opt/tp-venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": ":".join(path_parts),
         "HOME": str(user_home),
         "USER": "swtest",
         "LOGNAME": "swtest",
@@ -105,8 +201,10 @@ def _build_env(work: Path) -> dict[str, str]:
     return env
 
 
-def _write_configs(env: dict[str, str], brcm_pass: str) -> tuple[Path, Path]:
-    """寫出隔離 config.yaml、profiles/default.yaml（沿用出貨 template）與 brcm.env（0600）。"""
+def _write_configs(
+    env: dict[str, str], brcm_pass: str, *, default_yaml: Path
+) -> tuple[Path, Path]:
+    """寫出隔離 config.yaml、profiles/default.yaml（沿用候選包出貨 template）與 brcm.env（0600）。"""
     sw_config = Path(env["SERIALWRAP_CONFIG_DIR"])
     sw_profiles = Path(env["SERIALWRAP_PROFILE_DIR"])
     sock_path = Path(env["SERIALWRAP_RUN_DIR"]) / "serialwrapd.sock"
@@ -117,7 +215,7 @@ def _write_configs(env: dict[str, str], brcm_pass: str) -> tuple[Path, Path]:
     brcm_env_path.write_text(f"BRCM_USER={BRCM_USER}\nBRCM_PASS={brcm_pass}\n", encoding="utf-8")
     brcm_env_path.chmod(0o600)
 
-    shipped = yaml.safe_load((REPO_ROOT / "sw_core" / "assets" / "profiles" / "default.yaml").read_text(encoding="utf-8"))
+    shipped = yaml.safe_load(default_yaml.read_text(encoding="utf-8"))
     profiles_doc = dict(shipped or {})
     profiles_doc["targets"] = [
         {
@@ -150,7 +248,9 @@ def _write_configs(env: dict[str, str], brcm_pass: str) -> tuple[Path, Path]:
     return sock_path, brcm_env_path
 
 
-def _start_fake_boards(work: Path, brcm_pass: str) -> tuple[list[subprocess.Popen], list[Path]]:
+def _start_fake_boards(
+    work: Path, brcm_pass: str, *, cpr_query: str = "strip"
+) -> tuple[list[subprocess.Popen], list[Path]]:
     pw_file = work / "brcm-secret.txt"
     pw_file.write_text(brcm_pass + "\n", encoding="utf-8")
     pw_file.chmod(0o600)
@@ -172,6 +272,7 @@ def _start_fake_boards(work: Path, brcm_pass: str) -> tuple[list[subprocess.Pope
         "--home-dir", str(work / "dut-home-0"),
         "--noise-control", str(ctrl0),
         "--ready-file", str(ready0),
+        "--cpr-query", cpr_query,
     ]
     cmd1 = [
         str(TP_PY),
@@ -187,6 +288,7 @@ def _start_fake_boards(work: Path, brcm_pass: str) -> tuple[list[subprocess.Pope
         "--reset-on-hangup",
         "--noise-control", str(ctrl1),
         "--ready-file", str(ready1),
+        "--cpr-query", cpr_query,
     ]
     p0 = subprocess.Popen(cmd0, stdin=subprocess.DEVNULL, stdout=log0, stderr=subprocess.STDOUT, start_new_session=True)
     p1 = subprocess.Popen(cmd1, stdin=subprocess.DEVNULL, stdout=log1, stderr=subprocess.STDOUT, start_new_session=True)
@@ -348,8 +450,14 @@ def _write_testbeds(work: Path, sock_path: Path) -> tuple[Path, Path]:
     return reg_tb, rel_tb
 
 
-def _parse_plugin_report(report_json: Path) -> list[dict[str, Any]]:
+def _parse_plugin_report(report_json: Path) -> tuple[list[dict[str, Any]], str]:
+    """解析 plugin report.json，回傳 (逐支觀測, plugin overall)。
+
+    V053-767220f-9：容器環境是固定的，只接受 ``CONTAINER_UNSUPPORTED_REASONS`` 明確列出的案例
+    作為 ``ENV_UNSUPPORTED``；其餘案例被 plugin 排除（例如映像少了 tmux）一律改判 FAIL，不得混充 PASS。
+    """
     data = json.loads(report_json.read_text(encoding="utf-8"))
+    overall = str(data.get("overall") or data.get("run_status") or "").strip().upper()
     obs: list[dict[str, Any]] = []
     for row in data.get("results") or []:
         verdict = str(row.get("verdict") or "").upper()
@@ -363,26 +471,57 @@ def _parse_plugin_report(report_json: Path) -> list[dict[str, Any]]:
             "duration_s": float(row.get("duration_s") or 0.0),
         })
     for row in data.get("excluded") or []:
+        cid = str(row.get("id") or "")
         kind = str(row.get("kind") or "")
-        if kind == "env_unsupported":
+        if kind == "env_unsupported" and cid in tp_rep.CONTAINER_UNSUPPORTED_REASONS:
             obs.append({
-                "id": str(row.get("id") or ""),
+                "id": cid,
                 "status": "ENV_UNSUPPORTED",
                 "category": "environment",
                 "reason_code": str(row.get("reason_code") or "env_unsupported"),
                 "reason": str(row.get("reason") or "環境不支援"),
                 "duration_s": 0.0,
             })
+        elif kind == "env_unsupported":
+            obs.append({
+                "id": cid,
+                "status": "FAIL",
+                "category": "environment",
+                "reason_code": "unexpected_env_unsupported",
+                "reason": f"固定容器映像不應缺能力（{row.get('reason_code') or 'env_unsupported'}）：{row.get('reason') or ''}",
+                "duration_s": 0.0,
+            })
         else:
             obs.append({
-                "id": str(row.get("id") or ""),
+                "id": cid,
                 "status": "FAIL",
                 "category": "configuration",
                 "reason_code": str(row.get("reason_code") or "unexpected_exclusion"),
                 "reason": str(row.get("reason") or f"未預期排除（kind={kind}）"),
                 "duration_s": 0.0,
             })
-    return obs
+    return obs, overall
+
+
+def _copy_report_tree(src: Path, dst: Path) -> None:
+    """只複製一般檔與目錄，略過指向 /dev/pts 的 symlink、Unix socket 與裝置節點。"""
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(root).relative_to(src)
+        target_dir = dst / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+        for fname in files:
+            src_f = Path(root) / fname
+            try:
+                st = os.lstat(src_f)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            try:
+                shutil.copy2(src_f, target_dir / fname)
+            except OSError:
+                continue
 
 
 def _run_plugin_cases(
@@ -393,11 +532,11 @@ def _run_plugin_cases(
     env: dict[str, str],
     work: Path,
     raw_out: Path,
-) -> tuple[list[dict[str, Any]], int]:
-    """透過真實 testpilot CLI 執行指定 plugin 案例，回傳逐支觀測與 CLI 結束碼。"""
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """透過真實 testpilot CLI 執行指定 plugin 案例，回傳 (逐支觀測, CLI 結束碼, 執行器完整性錯誤)。"""
     raw_out.mkdir(parents=True, exist_ok=True)
     if not case_ids:
-        return [], 0
+        return [], 0, []
 
     report_root = Path(env["HOME"]) / "b-log" / report_subdir
     report_root.mkdir(parents=True, exist_ok=True)
@@ -416,71 +555,120 @@ def _run_plugin_cases(
 
     after = sorted(p for p in report_root.glob("tp-*/report.json") if p.resolve() not in before)
     if len(after) != 1:
-        # 沒產出唯一報告（例如 preflight 拒跑）：不偽造結果，直接讓上層彙整以缺漏＋錯誤攔下。
-        return [], int(cp.returncode) or 3
+        return (
+            [],
+            int(cp.returncode) or 3,
+            [f"{plugin_name} 未產出唯一報告（found={len(after)}, cli_rc={cp.returncode}）"],
+        )
 
     rep_dir = after[0].parent
     dst_dir = raw_out / "plugin-report"
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
-    shutil.copytree(rep_dir, dst_dir, symlinks=False)
-    return _parse_plugin_report(after[0]), int(cp.returncode)
+    _copy_report_tree(rep_dir, dst_dir)
+    obs, rep_overall = _parse_plugin_report(after[0])
+    errs: list[str] = []
+    has_bad_row = any(o.get("status") in ("FAIL", "SKIP") for o in obs)
+    if (int(cp.returncode) != 0 or (rep_overall and rep_overall != "PASS")) and not has_bad_row:
+        errs.append(
+            f"{plugin_name} 整體未通過（cli_rc={cp.returncode}, report_overall={rep_overall or '-'}），"
+            "但逐列皆無 FAIL／SKIP"
+        )
+    return obs, int(cp.returncode), errs
+
+
+def _write_sub_report(
+    *,
+    shard: str,
+    run_id: str,
+    subject: dict[str, Any],
+    assets: dict[str, Any],
+    candidate_errors: list[str],
+    runner_errors: list[str],
+    observations: list[dict[str, Any]],
+    elapsed_s: float,
+) -> None:
+    """寫出本分片的子報告；帶 run_id，彙整端據此拒收不屬於本次執行的殘留檔。"""
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUT_DIR / f"container-results-{shard}.json").write_text(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "shard": shard,
+                "subject": subject,
+                "assets": assets,
+                "candidate_errors": candidate_errors,
+                "runner_errors": runner_errors,
+                "observations": observations,
+                "elapsed_s": round(elapsed_s, 2),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="容器內假板 TestPilot 執行器")
     parser.add_argument("--suite", required=True, choices=("regression", "realhw", "rm-topo", "all"))
     parser.add_argument("--case", action="append", default=[])
+    parser.add_argument("--shard", required=True, choices=tp_rep.SHARD_ORDER, help="本容器負責的分片")
+    parser.add_argument("--run-id", required=True, help="入口腳本產生的執行代號，原樣寫進子報告")
+    parser.add_argument(
+        "--cpr-query",
+        choices=("strip", "pass"),
+        default="strip",
+        help="假板是否濾掉 ash 的游標位置查詢（預設 strip；pass 用於重現 BC-27 已知限制 c）",
+    )
     args = parser.parse_args(argv)
 
     t0 = time.monotonic()
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    work = RUN_ROOT / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    env = _build_env(work)
-
-    # 1. C8 PATH 防繞過核對（任何非候選包 CLI／daemon 存在於 PATH 即拒跑）
-    path_errors = tp_rep.check_path_only_bundle_binaries(BUNDLE_DIR, env_path=env["PATH"])
-    try:
-        tp_rep.verify_bundle_dir(BUNDLE_DIR)
-    except ValueError as exc:
-        path_errors.append(str(exc))
-
-    catalog = tp_rep.discover_case_catalog()
-    scope = tp_rep.select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
-    container_scope = [item for item in scope if item["suite"] in ("regression", "realhw")]
-
-    if path_errors:
-        (OUT_DIR / "container-results.json").write_text(
-            json.dumps(
-                {
-                    "subject": {},
-                    "candidate_errors": path_errors,
-                    "observations": [],
-                    "elapsed_s": round(time.monotonic() - t0, 2),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        print("C8 候選核對失敗：" + "；".join(path_errors), file=sys.stderr)
-        return 2
-
-    brcm_pass = secrets.token_hex(12)
-    sock_path, _brcm_env = _write_configs(env, brcm_pass)
-    reg_tb, rel_tb = _write_testbeds(work, sock_path)
-
     board_procs: list[subprocess.Popen] = []
     daemon_proc: subprocess.Popen | None = None
     secret_files: list[Path] = []
     observations: list[dict[str, Any]] = []
     subject_doc: dict[str, Any] = {}
+    assets_doc: dict[str, Any] = {}
     candidate_errors: list[str] = []
+    runner_errors: list[str] = []
+    env: dict[str, str] | None = None
+    sock_path: Path | None = None
+    rc = 1
 
+    # 任何一步丟例外（含建立目錄、寫設定）都必須留下帶 run_id 的子報告，不能讓彙整端只看到「缺檔」。
     try:
-        board_procs, secret_files = _start_fake_boards(work, brcm_pass)
+        work = RUN_ROOT / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        tools_bin, tools_source = _prepare_bundle_tools(work, BUNDLE_DIR)
+        env = _build_env(work, tools_bin=tools_bin)
+
+        # 1. C8 PATH 防繞過與 bundle／profiles 資產核對
+        candidate_errors.extend(tp_rep.check_path_only_bundle_binaries(BUNDLE_DIR, env_path=env["PATH"]))
+        try:
+            tp_rep.verify_bundle_dir(BUNDLE_DIR)
+        except ValueError as exc:
+            candidate_errors.append(str(exc))
+
+        default_yaml, prof_meta, prof_errs = _resolve_bundle_profiles(BUNDLE_DIR)
+        assets_doc = {**prof_meta, "tools_source": tools_source}
+        candidate_errors.extend(prof_errs)
+
+        if candidate_errors:
+            print("C8 候選核對失敗：" + "；".join(candidate_errors), file=sys.stderr)
+            rc = 2
+            return rc
+
+        catalog = tp_rep.discover_case_catalog()
+        scope = tp_rep.select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
+        container_scope = [item for item in scope if tp_rep.shard_of(item) == args.shard]
+
+        brcm_pass = secrets.token_hex(12)
+        sock_path, _brcm_env = _write_configs(env, brcm_pass, default_yaml=default_yaml)
+        reg_tb, rel_tb = _write_testbeds(work, sock_path)
+
+        board_procs, secret_files = _start_fake_boards(work, brcm_pass, cpr_query=args.cpr_query)
         daemon_proc = _start_daemon_and_wait(env, sock_path, work)
 
         # 2. C8 live daemon 身分核對
@@ -494,16 +682,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         candidate_errors.extend(refusals)
         candidate_errors.extend(tp_rep.verify_live_subject(subject_doc, BUNDLE_DIR))
-        candidate_errors = list(dict.fromkeys(candidate_errors))
+        candidate_errors[:] = list(dict.fromkeys(candidate_errors))
 
         doctor_doc = _cli_json(env, sock_path, "doctor")
-        (OUT_DIR / "doctor.json").write_text(
+        (OUT_DIR / f"doctor-{args.shard}.json").write_text(
             json.dumps(doctor_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
 
         if candidate_errors:
             print("C8 live daemon 核對拒跑：" + "；".join(candidate_errors), file=sys.stderr)
-            return 2
+            rc = 2
+            return rc
 
         # 3. 切分可跑案例 vs 容器環境不支援案例
         reg_runnable: list[str] = []
@@ -525,20 +714,23 @@ def main(argv: list[str] | None = None) -> int:
             elif item["suite"] == "realhw":
                 rel_runnable.append(cid)
 
+        raw_root = OUT_DIR / f"raw-{args.shard}"
+
         # 4. 執行 regression plugin
         if reg_runnable:
             reg_env = dict(env)
             reg_env["SW_STAGE3_TESTBED"] = str(reg_tb)
             reg_env.pop("SW_RELIABILITY_TESTBED", None)
-            reg_obs, _rc = _run_plugin_cases(
+            reg_obs, _rc, reg_errs = _run_plugin_cases(
                 plugin_name="serialwrap_regression",
                 report_subdir="regression-reports",
                 case_ids=reg_runnable,
                 env=reg_env,
                 work=work,
-                raw_out=OUT_DIR / "raw-regression",
+                raw_out=raw_root / "regression",
             )
             observations.extend(reg_obs)
+            runner_errors.extend(reg_errs)
 
         # 5. 執行 reliability plugin（先確認兩板回 READY）
         if rel_runnable:
@@ -552,23 +744,31 @@ def main(argv: list[str] | None = None) -> int:
             rel_env = dict(env)
             rel_env["SW_RELIABILITY_TESTBED"] = str(rel_tb)
             rel_env.pop("SW_STAGE3_TESTBED", None)
-            rel_obs, _rc = _run_plugin_cases(
+            rel_obs, _rc, rel_errs = _run_plugin_cases(
                 plugin_name="serialwrap_reliability",
                 report_subdir="realhw-reports",
                 case_ids=rel_runnable,
                 env=rel_env,
                 work=work,
-                raw_out=OUT_DIR / "raw-realhw",
+                raw_out=raw_root / "realhw",
             )
             observations.extend(rel_obs)
+            runner_errors.extend(rel_errs)
 
-        return 0
+        rc = 0
+        return rc
+    except Exception as exc:  # noqa: BLE001 - 執行器自身的任何失敗都要寫進子報告
+        runner_errors.append(f"{type(exc).__name__}: {exc}")
+        print(f"容器執行器失敗：{type(exc).__name__}: {exc}", file=sys.stderr)
+        rc = 3
+        return rc
     finally:
         # 停 daemon（注意 p1-rst-daemon 可能已重啟換 PID，先透過 CLI daemon stop 停止現有行程）
-        try:
-            _cli_json(env, sock_path, "daemon", "stop", timeout=15.0)
-        except Exception:
-            pass
+        if env is not None and sock_path is not None:
+            try:
+                _cli_json(env, sock_path, "daemon", "stop", timeout=15.0)
+            except Exception:  # noqa: BLE001
+                pass
         if daemon_proc is not None:
             _stop_procs([daemon_proc])
         _stop_procs(board_procs)
@@ -577,19 +777,15 @@ def main(argv: list[str] | None = None) -> int:
                 sf.unlink(missing_ok=True)
             except OSError:
                 pass
-        (OUT_DIR / "container-results.json").write_text(
-            json.dumps(
-                {
-                    "subject": subject_doc,
-                    "candidate_errors": candidate_errors,
-                    "observations": observations,
-                    "elapsed_s": round(time.monotonic() - t0, 2),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
+        _write_sub_report(
+            shard=args.shard,
+            run_id=args.run_id,
+            subject=subject_doc,
+            assets=assets_doc,
+            candidate_errors=candidate_errors,
+            runner_errors=runner_errors,
+            observations=observations,
+            elapsed_s=time.monotonic() - t0,
         )
 
 

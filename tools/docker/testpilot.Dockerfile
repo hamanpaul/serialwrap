@@ -48,7 +48,8 @@ RUN printf 'Acquire::https::Verify-Peer "false";\n' > /etc/apt/apt.conf.d/99boot
 # 家目錄設於 /var/lib/swtest，避免任何固定本機家目錄樣式。
 RUN if getent passwd 1000 >/dev/null; then userdel -r "$(getent passwd 1000 | cut -d: -f1)"; fi \
     && useradd --create-home --home-dir /var/lib/swtest --uid 1000 --shell /bin/bash --groups dialout swtest \
-    && install -d -o swtest -g swtest /var/lib/swtest/.config /var/lib/swtest/.local/state /var/lib/swtest/b-log
+    && mkdir -p /var/lib/swtest/.config /var/lib/swtest/.local/state /var/lib/swtest/.local/share /var/lib/swtest/b-log \
+    && chown -R swtest:swtest /var/lib/swtest
 
 # 以 SHA-256 釘住 testpilot-core 1.0.0 release wheel 安裝到獨立 venv（絕不裝入 serialwrap）。
 RUN python3 -m venv --system-site-packages /opt/tp-venv \

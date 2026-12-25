@@ -4,10 +4,39 @@
 """
 from __future__ import annotations
 
+import os
 import time
 
 from ..harness import Case, CaseResult, register
 from .p1_restart import restart_unproven
+
+
+def _wait_pid_exit(pid_str: str, *, timeout_s: float = 10.0) -> None:
+    """等被終止的外部持有者行程實際退出（minicom 2.9 收 SIGHUP 後需約 2.5~3s 才關 tty）。"""
+    if not pid_str or not pid_str.isdigit():
+        time.sleep(2)
+        return
+    pid = int(pid_str)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            time.sleep(0.2)
+            return
+        except PermissionError:
+            pass
+        # 行程若已成 zombie（Z），fd 已關閉，不等到逾時
+        try:
+            stat_text = open(f"/proc/{pid}/stat", encoding="utf-8").read()
+            rparen = stat_text.rfind(")")
+            if rparen >= 0 and stat_text[rparen + 2 : rparen + 3] == "Z":
+                time.sleep(0.2)
+                return
+        except OSError:
+            time.sleep(0.2)
+            return
+        time.sleep(0.2)
 
 
 def _case(id, title, hints=(), requires=(), destructive=True):
@@ -59,9 +88,11 @@ def p1_ho_cycle(ctx):
             return CaseResult("FAIL",
                               reason=f"外部持有時 attach 未回 DEVICE_STILL_HELD（{att.get('error_code')}）",
                               category="test", reason_code="still_held_not_detected")
+        pane_pid_fn = getattr(ctx.tmux, "pane_pid", None)
+        holder_pid = pane_pid_fn(ses) if callable(pane_pid_fn) else ""
         ctx.tmux.kill(ses)
         started = False
-        time.sleep(2)
+        _wait_pid_exit(str(holder_pid or ""), timeout_s=10.0)
         att2 = ctx.sw.run("device", "attach", "--selector", "COM1")
         ctx.note("attach-ok.json", str(att2))
         if not ctx.sw.wait_state("COM1", "READY", timeout_s=ready_wait):

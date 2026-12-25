@@ -7,6 +7,7 @@
                             ▼
                        M_wire (由本行程獨占持有)
                             ▲  BaudPacer(115200) 雙向節流（RX 與 TX 獨立執行緒，全雙工）
+                            │  預設濾掉 ash 的游標位置查詢（--cpr-query strip，見 strip_cpr_queries）
                             │  可選 LoginGate（login -> password -> BDK ` > ` -> `sh` -> shell）
                             │  可選背景雜訊注入（直接送往 M_wire，模擬 kernel printk）
                             ▼
@@ -224,6 +225,28 @@ def _find_busybox() -> str:
     raise FileNotFoundError("找不到 busybox 執行檔（預期 /bin/busybox 或 /usr/bin/busybox）")
 
 
+_CPR_QUERY = b"\x1b[6n"
+_CPR_PREFIXES = (b"\x1b[6", b"\x1b[", b"\x1b")
+_WIRE_WRITE_MAX_RETRIES = 4
+
+
+def strip_cpr_queries(chunk: bytes, pending: bytes = b"") -> tuple[bytes, bytes]:
+    """濾掉 ash 行編輯器送出的游標位置查詢（``ESC [ 6 n``），回傳（可送出的位元組, 留待下一批的殘段）。
+
+    為什麼要濾：Ubuntu 的 busybox-static 編譯時開了 ``FEATURE_EDITING_ASK_TERMINAL``，每次印出 prompt
+    之後都送這個查詢；busybox 上游與 OpenWrt／prplOS 的預設設定是關閉的。查詢經 daemon 送到 tmux 內的
+    minicom 時，tmux 會自動回一段不帶換行的游標位置回應，daemon 依 BC-27 已知限制 (c) 把它算成 human
+    半行。預設濾掉是為了讓假板的行為與 prpl／bcm 實板一致；``--cpr-query pass`` 可保留查詢以重現該限制。
+
+    查詢可能被讀取邊界切開，因此結尾若是查詢的真前綴就先留著，下一批接上後再判斷。
+    """
+    buf = (pending + chunk).replace(_CPR_QUERY, b"")
+    for pfx in _CPR_PREFIXES:
+        if buf.endswith(pfx):
+            return buf[: -len(pfx)], pfx
+    return buf, b""
+
+
 class FakeBoard:
     """獨立假板行程：建立 wire PTY、by-id 連結，並橋接真實 busybox ash。"""
 
@@ -243,6 +266,7 @@ class FakeBoard:
         noise_text: str = "[kernel] fake-board background noise",
         noise_control: Path | None = None,
         ready_file: Path | None = None,
+        strip_cpr: bool = True,
     ) -> None:
         self._by_id_link = by_id_link
         self._mode = mode  # "shell" | "login"
@@ -255,6 +279,7 @@ class FakeBoard:
         self._noise_text = noise_text
         self._noise_control = noise_control
         self._ready_file = ready_file
+        self._strip_cpr = strip_cpr
         self._busybox = _find_busybox()
 
         self._stop = threading.Event()
@@ -357,16 +382,22 @@ class FakeBoard:
                 return
             with self._wire_write_lock:
                 view = memoryview(chunk)
+                retries = 0
                 while len(view) > 0 and not self._stop.is_set():
                     try:
                         written = os.write(self._wire_master, view)
                         if written <= 0:
                             break
                         view = view[written:]
+                        retries = 0
                     except BlockingIOError:
+                        retries += 1
+                        if retries > _WIRE_WRITE_MAX_RETRIES:
+                            # 無讀者（如 device release 交接期間）或對端停滯：模擬無流控真實 UART 溢位丟棄，
+                            # 不無限持鎖阻塞、也不將過期資料留給下一個開埠者（V053-767220f-11）。
+                            return
                         _, w, _ = select.select([], [self._wire_master], [], 0.05)
                         if not w:
-                            # 對端（serialwrapd）未開啟或讀緩衝滿：避免無限死等阻塞，稍待再試
                             continue
                     except OSError as exc:
                         if exc.errno in (errno.EIO, errno.EPIPE, errno.EBADF):
@@ -453,12 +484,16 @@ class FakeBoard:
             self._write_shell(data)
 
     def _rx_loop(self) -> None:
-        """讀 M_shell（來自 busybox ash），經 115200 節流寫往 M_wire。"""
+        """讀 M_shell（來自 busybox ash），依設定濾掉游標位置查詢後經 115200 節流寫往 M_wire。"""
+        cpr_pending = b""
         while not self._stop.is_set():
             with self._shell_lock:
                 m_fd = self._shell_master
                 proc = self._shell_proc
             if m_fd < 0:
+                if cpr_pending:
+                    self._write_wire(cpr_pending)
+                    cpr_pending = b""
                 self._stop.wait(0.03)
                 continue
             try:
@@ -467,6 +502,9 @@ class FakeBoard:
                 self._stop.wait(0.02)
                 continue
             if not r:
+                if cpr_pending:
+                    self._write_wire(cpr_pending)
+                    cpr_pending = b""
                 if proc is not None and proc.poll() is not None:
                     self._on_shell_exit()
                 continue
@@ -476,14 +514,25 @@ class FakeBoard:
                 continue
             except OSError as exc:
                 if exc.errno == errno.EIO:
+                    if cpr_pending:
+                        self._write_wire(cpr_pending)
+                        cpr_pending = b""
                     self._on_shell_exit()
                     continue
                 self._stop.wait(0.02)
                 continue
             if not data:
+                if cpr_pending:
+                    self._write_wire(cpr_pending)
+                    cpr_pending = b""
                 self._on_shell_exit()
                 continue
-            self._write_wire(data)
+            if self._strip_cpr:
+                out, cpr_pending = strip_cpr_queries(data, cpr_pending)
+            else:
+                out = data
+            if out:
+                self._write_wire(out)
 
     def _on_shell_exit(self) -> None:
         """shell 結束（例如使用者送 exit／Ctrl-D）時：登入板退回 login，免登入板自動重生 ash。"""
@@ -633,6 +682,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--noise-text", default="[kernel] fake-board background noise", help="背景雜訊文字")
     parser.add_argument("--noise-control", default="", help="動態雜訊控制檔路徑")
     parser.add_argument("--ready-file", default="", help="就緒後寫出的 JSON 狀態檔路徑")
+    parser.add_argument(
+        "--cpr-query",
+        choices=("strip", "pass"),
+        default="strip",
+        help="strip（預設）：濾掉 ash 的游標位置查詢，與 prpl／bcm 實板一致；pass：原樣送出",
+    )
     args = parser.parse_args(argv)
 
     password = ""
@@ -653,6 +708,7 @@ def main(argv: list[str] | None = None) -> int:
         noise_text=args.noise_text,
         noise_control=Path(args.noise_control) if args.noise_control else None,
         ready_file=Path(args.ready_file) if args.ready_file else None,
+        strip_cpr=args.cpr_query == "strip",
     )
 
     def _on_signal(_signum: int, _frame: object) -> None:

@@ -5,10 +5,11 @@
 #   scripts/docker/run-testpilot.sh --bundle <目錄> [--suite regression|realhw|rm-topo|all] [--case <id>] [--out <目錄>] [--dry-run] [--keep-image]
 #
 # 隔離保證：
-# - 映像、容器、網路名稱一律以 sw-v053-tp-<run_id>- 開頭；
-# - 假板測試容器採 --network none、--pids-limit 2000、--memory 8g；
+# - 映像、容器、網路名稱一律以全小寫 sw-v053-tp-<run_id>- 開頭，並附帶標籤 sw.v053.tp.run_id=<run_id>；
+# - 假板測試容器採 --init、--network none、--pids-limit 2000、--memory 8g，單次容器執行上限 20 分鐘；
 # - 不掛載 /dev、/run/user、docker.sock、家目錄；不使用 --privileged 或 --cap-add；
-# - 清理只依確切完整名稱與確切絕對路徑，不使用任何萬用字元。
+# - 清理只依確切容器／映像名稱、本輪精確標籤（label=sw.v053.tp.run_id=<run_id>）與確切暫存路徑，
+#   絕不使用 name= 子字串比對或任何萬用字元刪除。
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -67,27 +68,24 @@ case "$SUITE" in
     exit 2 ;;
 esac
 
-# 產生唯一隨機尾碼，確保所有映像／容器／網路皆以 sw-v053-tp- 開頭且互不碰撞。
+# 產生唯一隨機尾碼，確保所有映像／容器／網路皆以 sw-v053-tp- 開頭且全小寫（V053-767220f-1）。
 RAND_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-${RAND_HEX}"
+RUN_ID="$(date -u +%Y%m%dt%H%M%Sz)-${RAND_HEX}"
+RUN_LABEL="sw.v053.tp.run_id=${RUN_ID}"
 TP_IMAGE="sw-v053-tp-${RUN_ID}-img"
-TP_CONTAINER="sw-v053-tp-${RUN_ID}-box"
 RT_IMAGE="sw-v053-tp-${RUN_ID}-rt-img"
 RT_CONTAINER_PREFIX="sw-v053-tp-${RUN_ID}-rt"
 RT_NETWORK_PREFIX="sw-v053-tp-${RUN_ID}-net"
 
 BUNDLE_ABS="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$BUNDLE")"
+# 預設輸出落在 repo 工作樹之外，避免弄髒工作樹（V053-767220f-7）。
 if [[ -z "$OUT" ]]; then
-  OUT="$REPO_ROOT/evidence/v053/testpilot-container/run-${RUN_ID}"
+  OUT="${TMPDIR:-/tmp}/sw-v053-tp-out/run-${RUN_ID}"
 fi
 OUT_ABS="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$OUT")"
 
-if [[ -e "$OUT_ABS/testpilot-report.json" ]]; then
-  echo "拒絕覆寫既有報告：$OUT_ABS/testpilot-report.json" >&2
-  exit 2
-fi
-
-# 1. 在碰觸 docker 之前完成 C8 bundle 核對與參數範圍驗證。
+# 1. 在碰觸 docker 之前檢查輸出目錄無殘留舊報告／子報告（V053-767220f-3）、核對 C8 bundle 與參數範圍。
+PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report check-out-dir --out "$OUT_ABS"
 PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report verify-bundle --bundle "$BUNDLE_ABS" >/dev/null
 
 VAL_ARGS=(--suite "$SUITE")
@@ -101,26 +99,48 @@ d = json.loads(sys.argv[1])
 print("1" if d["needs_container"] else "0", "1" if d["needs_rm_topo"] else "0")
 ' "$PLAN_JSON")
 
-CONTAINER_CMD=(
-  docker run
-  --name "$TP_CONTAINER"
-  --network none
-  --pids-limit 2000
-  --memory 8g
-  --mount "type=bind,source=$BUNDLE_ABS,target=/opt/sw-bundle,readonly"
-  --mount "type=bind,source=$OUT_ABS,target=/out"
-  "$TP_IMAGE"
-  --suite "$SUITE"
-)
-for c in ${CASES[@]+"${CASES[@]}"}; do
-  CONTAINER_CMD+=(--case "$c")
-done
+SHARDS=()
+while IFS= read -r s; do
+  [[ -n "$s" ]] && SHARDS+=("$s")
+done < <(python3 -c '
+import json, sys
+for sh in json.loads(sys.argv[1]).get("shards") or []:
+    print(sh["name"])
+' "$PLAN_JSON")
+
+REPO_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+
+build_shard_cmd() {
+  local shard="$1"
+  local cname="sw-v053-tp-${RUN_ID}-${shard}"
+  SHARD_CMD=(
+    docker run
+    --init
+    --name "$cname"
+    --label "$RUN_LABEL"
+    --network none
+    --pids-limit 2000
+    --memory 8g
+    --mount "type=bind,source=$BUNDLE_ABS,target=/opt/sw-bundle,readonly"
+    --mount "type=bind,source=$OUT_ABS,target=/out"
+    "$TP_IMAGE"
+    --suite "$SUITE"
+    --shard "$shard"
+    --run-id "$RUN_ID"
+  )
+  for c in ${CASES[@]+"${CASES[@]}"}; do
+    SHARD_CMD+=(--case "$c")
+  done
+}
 
 if ((DRY_RUN)); then
   if [[ "$NEEDS_CONTAINER" == "1" ]]; then
     python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
       docker build --progress=plain -f "$TP_DOCKERFILE" -t "$TP_IMAGE" "$REPO_ROOT"
-    python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' "${CONTAINER_CMD[@]}"
+    for shard in ${SHARDS[@]+"${SHARDS[@]}"}; do
+      build_shard_cmd "$shard"
+      python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' "${SHARD_CMD[@]}"
+    done
   fi
   if [[ "$NEEDS_RM_TOPO" == "1" ]]; then
     python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
@@ -130,11 +150,13 @@ if ((DRY_RUN)); then
       --bundle "$BUNDLE_ABS" --out "$OUT_ABS" \
       --image-tag "$RT_IMAGE" \
       --container-prefix "$RT_CONTAINER_PREFIX" \
-      --network-prefix "$RT_NETWORK_PREFIX"
+      --network-prefix "$RT_NETWORK_PREFIX" \
+      --run-id "$RUN_ID"
   fi
   python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
     python3 -m scripts.docker.testpilot_report aggregate \
-    --bundle "$BUNDLE_ABS" --suite "$SUITE" --out "$OUT_ABS"
+    --bundle "$BUNDLE_ABS" --suite "$SUITE" --out "$OUT_ABS" \
+    --run-id "$RUN_ID" --repo-commit "$REPO_COMMIT"
   exit 0
 fi
 
@@ -145,10 +167,15 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
 fi
 
 mkdir -p "$OUT_ABS"
-# 容器內非 root swtest（UID 1000）需可寫入掛載的 /out 目錄
-chmod 0777 "$OUT_ABS" 2>/dev/null || true
+# 容器內非 root swtest（UID 1000）需可寫入 /out；本機 UID 1000 時收斂為 0755（V053-767220f-7）。
+if [[ "$(id -u)" == "1000" ]]; then
+  chmod 0755 "$OUT_ABS" 2>/dev/null || true
+else
+  chmod 0777 "$OUT_ABS" 2>/dev/null || true
+fi
 
-TMP_WORK="$(mktemp -d /tmp/sw-v053-tp-work.XXXXXX)"
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/sw-v053-tp-work.XXXXXX")"
+printf '%s\n' "$PLAN_JSON" > "$TMP_WORK/plan.json"
 CREATED_CONTAINERS=()
 CREATED_IMAGES=()
 
@@ -157,6 +184,20 @@ cleanup() {
   for cname in ${CREATED_CONTAINERS[@]+"${CREATED_CONTAINERS[@]}"}; do
     docker rm -f "$cname" >/dev/null 2>&1 || true
   done
+  # 只依本輪精確標籤清理任何附帶容器與網路，絕不使用 name= 子字串比對（V053-767220f-5）。
+  local labeled_c=() labeled_n=() id
+  while IFS= read -r id; do
+    [[ -n "$id" ]] && labeled_c+=("$id")
+  done < <(docker ps -aq --filter "label=${RUN_LABEL}" 2>/dev/null || true)
+  if ((${#labeled_c[@]} > 0)); then
+    docker rm -f "${labeled_c[@]}" >/dev/null 2>&1 || true
+  fi
+  while IFS= read -r id; do
+    [[ -n "$id" ]] && labeled_n+=("$id")
+  done < <(docker network ls -q --filter "label=${RUN_LABEL}" 2>/dev/null || true)
+  if ((${#labeled_n[@]} > 0)); then
+    docker network rm "${labeled_n[@]}" >/dev/null 2>&1 || true
+  fi
   if ((KEEP_IMAGE == 0)); then
     for img in ${CREATED_IMAGES[@]+"${CREATED_IMAGES[@]}"}; do
       docker image rm -f "$img" >/dev/null 2>&1 || true
@@ -171,43 +212,72 @@ trap cleanup EXIT INT TERM
 
 START_EPOCH="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
 REPORT_INPUTS=()
+STEP_ARGS=()
 SUB_RC=0
 
 if [[ "$NEEDS_CONTAINER" == "1" ]]; then
   echo "[run-testpilot] 建置假板驗證映像：$TP_IMAGE"
-  DOCKER_BUILDKIT=1 docker build --progress=plain -f "$TP_DOCKERFILE" -t "$TP_IMAGE" "$REPO_ROOT"
-  CREATED_IMAGES+=("$TP_IMAGE")
-
-  CREATED_CONTAINERS+=("$TP_CONTAINER")
-  echo "[run-testpilot] 啟動隔離容器：$TP_CONTAINER（--network none, --pids-limit 2000, --memory 8g）"
-  if ! "${CONTAINER_CMD[@]}"; then
+  BUILD_RC=0
+  if DOCKER_BUILDKIT=1 docker build --progress=plain -f "$TP_DOCKERFILE" -t "$TP_IMAGE" "$REPO_ROOT"; then
+    CREATED_IMAGES+=("$TP_IMAGE")
+  else
+    BUILD_RC=$?
     SUB_RC=1
   fi
-  docker rm -f "$TP_CONTAINER" >/dev/null 2>&1 || true
-  REPORT_INPUTS+=(--input "$OUT_ABS/container-results.json")
+  STEP_ARGS+=(--step "build-testpilot=${BUILD_RC}")
+
+  if ((BUILD_RC == 0)); then
+    for shard in ${SHARDS[@]+"${SHARDS[@]}"}; do
+      cname="sw-v053-tp-${RUN_ID}-${shard}"
+      build_shard_cmd "$shard"
+      CREATED_CONTAINERS+=("$cname")
+      echo "[run-testpilot] 啟動隔離容器（分片 ${shard}）：${cname}（--init, --network none, --pids-limit 2000, --memory 8g）"
+      SHARD_RC=0
+      # 單次容器啟動不超過 20 分鐘（1200s）；逾時後立即停止該容器並記錄結束碼。
+      if ! timeout -k 30 1200 "${SHARD_CMD[@]}"; then
+        SHARD_RC=$?
+        SUB_RC=1
+      fi
+      docker rm -f "$cname" >/dev/null 2>&1 || true
+      STEP_ARGS+=(--step "container-${shard}=${SHARD_RC}")
+      REPORT_INPUTS+=(--input "$OUT_ABS/container-results-${shard}.json")
+    done
+  fi
 fi
 
 if [[ "$NEEDS_RM_TOPO" == "1" ]]; then
   echo "[run-testpilot] 建置 rm-topo 映像：$RT_IMAGE"
-  DOCKER_BUILDKIT=1 docker build --progress=plain -f "$RT_DOCKERFILE" -t "$RT_IMAGE" "$REPO_ROOT"
-  CREATED_IMAGES+=("$RT_IMAGE")
-
-  RM_ARGS=(
-    --bundle "$BUNDLE_ABS"
-    --out "$OUT_ABS"
-    --image-tag "$RT_IMAGE"
-    --container-prefix "$RT_CONTAINER_PREFIX"
-    --network-prefix "$RT_NETWORK_PREFIX"
-  )
-  for c in ${CASES[@]+"${CASES[@]}"}; do
-    if [[ "$c" == rm-topo-* ]]; then
-      RM_ARGS+=(--case "$c")
-    fi
-  done
-  if ! PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.run_rm_topo "${RM_ARGS[@]}"; then
+  RT_BUILD_RC=0
+  if DOCKER_BUILDKIT=1 docker build --progress=plain -f "$RT_DOCKERFILE" -t "$RT_IMAGE" "$REPO_ROOT"; then
+    CREATED_IMAGES+=("$RT_IMAGE")
+  else
+    RT_BUILD_RC=$?
     SUB_RC=1
   fi
-  REPORT_INPUTS+=(--input "$OUT_ABS/rm-topo-results.json")
+  STEP_ARGS+=(--step "build-rm-topo=${RT_BUILD_RC}")
+
+  if ((RT_BUILD_RC == 0)); then
+    RM_ARGS=(
+      --bundle "$BUNDLE_ABS"
+      --out "$OUT_ABS"
+      --image-tag "$RT_IMAGE"
+      --container-prefix "$RT_CONTAINER_PREFIX"
+      --network-prefix "$RT_NETWORK_PREFIX"
+      --run-id "$RUN_ID"
+    )
+    for c in ${CASES[@]+"${CASES[@]}"}; do
+      if [[ "$c" == rm-topo-* ]]; then
+        RM_ARGS+=(--case "$c")
+      fi
+    done
+    RM_RC=0
+    if ! PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.run_rm_topo "${RM_ARGS[@]}"; then
+      RM_RC=$?
+      SUB_RC=1
+    fi
+    STEP_ARGS+=(--step "rm-topo=${RM_RC}")
+    REPORT_INPUTS+=(--input "$OUT_ABS/rm-topo-results.json")
+  fi
 fi
 
 ELAPSED="$(python3 -c 'import sys, time; print(f"{max(0.0, time.monotonic() - float(sys.argv[1])):.2f}")' "$START_EPOCH")"
@@ -216,10 +286,13 @@ AGG_ARGS=(
   --suite "$SUITE"
   --out "$OUT_ABS"
   --elapsed "$ELAPSED"
+  --run-id "$RUN_ID"
+  --repo-commit "$REPO_COMMIT"
 )
 for c in ${CASES[@]+"${CASES[@]}"}; do
   AGG_ARGS+=(--case "$c")
 done
+AGG_ARGS+=(${STEP_ARGS[@]+"${STEP_ARGS[@]}"})
 AGG_ARGS+=(${REPORT_INPUTS[@]+"${REPORT_INPUTS[@]}"})
 
 AGG_RC=0

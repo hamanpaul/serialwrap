@@ -734,7 +734,7 @@ def test_v053_767220f_2_container_runner_writes_sub_report_on_early_env_error(
     monkeypatch.setattr(runner, "OUT_DIR", out_dir)
     monkeypatch.setattr(runner, "RUN_ROOT", run_root)
 
-    def boom(_work: Path) -> dict[str, str]:
+    def boom(_work: Path, **_kw: Any) -> dict[str, str]:
         raise PermissionError(13, "Permission denied", "/var/lib/swtest/.local/share")
 
     monkeypatch.setattr(runner, "_build_env", boom)
@@ -1308,19 +1308,23 @@ def test_p1_ho_cycle_waits_for_external_holder_pid_exit(monkeypatch: pytest.Monk
             pass
 
     attach_calls = 0
+    released = False
 
     class FakeSw:
-        def session(self, _com: str) -> dict[str, Any]:
-            return {"attached_real_path": "/dev/pts/9"}
+        def session(self, com: str) -> dict[str, Any]:
+            st = "RELEASED" if (com == "COM1" and released and attach_calls < 2) else "READY"
+            return {"attached_real_path": "/dev/pts/9", "state": st}
 
         def run(self, *args: str) -> dict[str, Any]:
-            nonlocal attach_calls
+            nonlocal attach_calls, released
             if args[:2] == ("device", "release"):
+                released = True
                 return {"ok": True}
             if args[:2] == ("device", "attach"):
                 attach_calls += 1
                 if attach_calls == 1:
                     return {"ok": False, "error_code": "DEVICE_STILL_HELD"}
+                released = False
                 return {"ok": True}
             return {"ok": True}
 

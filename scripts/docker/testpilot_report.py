@@ -6,7 +6,7 @@
 - 每個案例在彙整表恰好出現一列：漏跑、重複、未知案例一律令 ``overall = "FAIL"``。
 - 執行中 ``SKIP`` 視為未通過（``overall = "FAIL"``），絕不得改寫成 ``ENV_UNSUPPORTED``。
 - 只有 ``PASS`` 與具名理由的 ``ENV_UNSUPPORTED``（且 ``passed > 0``、零缺漏／重複／未知、
-  且 C8 候選核對通過）才算 ``overall = "PASS"``。
+  零子步驟非 0 結束碼、子報告 run_id 全數相符、且 C8 候選核對通過）才算 ``overall = "PASS"``。
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -104,6 +105,85 @@ CONTAINER_UNSUPPORTED_REASONS: dict[str, tuple[str, str]] = {
 }
 
 
+# 單一容器啟動上限 20 分鐘：全量 regression＋realhw 放在同一個容器會超過，因此依案例屬性分片，
+# 每片各自起一個全新容器（全新假板與 daemon）。1MB 傳檔（f7-larger-file-not-truncated）、其餘 F7
+# 與 F11 洪水受 115200 線速限制最耗時，各自獨立分片，避免任一容器觸及 20 分鐘上限。
+SHARD_ORDER: tuple[str, ...] = (
+    "regression",
+    "regression-f7",
+    "regression-f7-large",
+    "regression-f11",
+    "realhw",
+)
+
+_STALE_EXACT_NAMES = frozenset({
+    "testpilot-report.json",
+    "testpilot-report.md",
+    "container-results.json",
+    "rm-topo-results.json",
+})
+
+
+def shard_of(item: Mapping[str, Any]) -> str | None:
+    """回傳案例所屬的容器分片名稱；rm-topo 在主機端執行，不屬於任何容器分片。"""
+    suite = str(item.get("suite") or "")
+    cid = str(item.get("id") or "")
+    if suite == "regression":
+        family = str(item.get("group") or "").upper()
+        if cid == "f7-larger-file-not-truncated":
+            return "regression-f7-large"
+        if family == "F7":
+            return "regression-f7"
+        if family == "F11":
+            return "regression-f11"
+        return "regression"
+    if suite == "realhw":
+        return "realhw"
+    return None
+
+
+def plan_shards(scope: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """把本次範圍切成容器分片；每支容器案例恰好落在一片，空的分片不列。"""
+    buckets: dict[str, list[str]] = {name: [] for name in SHARD_ORDER}
+    for item in scope:
+        name = shard_of(item)
+        if name is None:
+            continue
+        buckets[name].append(str(item["id"]))
+    return [{"name": name, "ids": ids} for name, ids in buckets.items() if ids]
+
+
+def find_stale_report_files(out_dir: Path) -> list[str]:
+    """檢查輸出目錄是否已存在任何舊報表或舊子報告（V053-767220f-3）。"""
+    if not out_dir.exists():
+        return []
+    if not out_dir.is_dir():
+        return [out_dir.name]
+    found: list[str] = []
+    for entry in sorted(out_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if name in _STALE_EXACT_NAMES or (name.startswith("container-results-") and name.endswith(".json")):
+            found.append(name)
+    return found
+
+
+def detect_repo_commit(repo_root: Path = REPO_ROOT) -> str:
+    """讀取測試台所在 repo 的 HEAD commit（唯讀），無法取得時回傳 'unknown'。"""
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            return cp.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -139,6 +219,7 @@ def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
         impl = str(daemon_meta.get("implementation") or "")
         version = str(daemon_meta.get("version") or manifest.get("bundle_version") or "")
         fp = str(daemon_meta.get("code_fingerprint") or (daemon_expected_sha[:12] if impl == "rust" else ""))
+        git_rev = str(manifest.get("git_revision") or daemon_meta.get("git_revision") or "")
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"release-manifest.json 欄位缺漏：{exc}") from None
 
@@ -162,16 +243,19 @@ def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
                 f"bundle {label} SHA-256 摘要不符（manifest={expected_sha}，實際={actual_sha}）"
             )
 
+    assets_meta = components.get("assets") if isinstance(components.get("assets"), Mapping) else {}
     return {
         "bundle_dir": str(root),
         "implementation": impl,
         "version": version,
+        "git_revision": git_rev,
         "code_fingerprint": fp,
         "cli_path": cli_rel,
         "cli_sha256": cli_expected_sha,
         "daemon_path": daemon_rel,
         "daemon_sha256": daemon_expected_sha,
         "manifest_sha256": _file_sha256(manifest_path),
+        "profiles_sha256": str(assets_meta.get("profiles_sha256") or ""),
     }
 
 
@@ -291,6 +375,10 @@ def aggregate_results(
     candidate: Mapping[str, Any] | None,
     elapsed_s: float,
     candidate_errors: Sequence[str] = (),
+    run_id: str = "",
+    steps: Sequence[Mapping[str, Any]] = (),
+    repo_commit: str = "",
+    assets: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """彙整所有觀測結果，強制每支預期案例恰好一列；任何缺漏、重複、未知、FAIL、SKIP 都判 FAIL。"""
     scope = select_catalog_scope(catalog, suite=suite, requested_cases=requested_cases)
@@ -383,7 +471,7 @@ def aggregate_results(
     if not subject or not subject.get("implementation") or subject.get("implementation") == "unknown":
         integrity_errors.append("缺少有效的受測 daemon 身分（C8）")
 
-    # 若全部案例皆被判 ENV_UNSUPPORTED（0 PASS），除單案顯式指定且不支援外一律視為未通過。
+    # 沒有任何實際通過的案例（全 ENV_UNSUPPORTED／全 SKIP／全漏跑）一律視為未通過。
     if passed == 0 and failed == 0 and skipped == 0:
         integrity_errors.append("沒有任何實際通過的案例（passed=0）")
 
@@ -394,13 +482,17 @@ def aggregate_results(
     )
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
+        "run_id": run_id,
+        "repo_commit": repo_commit or detect_repo_commit(),
+        "steps": [dict(step) for step in steps],
         "suite": suite,
         "requested_cases": list(requested_cases) if requested_cases else None,
         "overall": overall,
         "elapsed_s": round(float(elapsed_s), 2),
         "candidate": dict(candidate or {}),
         "subject": dict(subject or {}),
+        "assets": dict(assets or {}),
         "summary": {
             "total": len(scope),
             "passed": passed,
@@ -427,23 +519,41 @@ def _status_label(status: str) -> str:
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
-    """輸出繁體中文 Markdown 總報表（含受測物 C8 身分、統計與逐支結果表）。"""
+    """輸出繁體中文 Markdown 總報表（含測試台 commit、受測 bundle 雜湊、C8 身分、統計與逐支結果表）。"""
     subj = report.get("subject") or {}
     cand = report.get("candidate") or {}
+    assets = report.get("assets") or {}
     s = report.get("summary") or {}
     lines = [
         "# TestPilot 容器假板驗證報告",
         "",
         f"- 整體結果：**{report.get('overall')}**",
-        f"- 套件範圍：`{report.get('suite')}`；總耗時：{report.get('elapsed_s', 0.0):.2f}s",
+        f"- 套件範圍：`{report.get('suite')}`；總耗時：{report.get('elapsed_s', 0.0):.2f}s；"
+        f"執行代號：`{report.get('run_id') or '-'}`",
+        f"- 測試台 commit：`{report.get('repo_commit') or '-'}`",
         f"- 候選安裝包：`{cand.get('implementation', '-')}` `{cand.get('version', '-')}`"
-        f"（指紋 `{cand.get('code_fingerprint', '-')}`）",
+        f"（commit `{cand.get('git_revision') or '-'}`、指紋 `{cand.get('code_fingerprint', '-')}`）",
+        f"- 候選雜湊：manifest `{str(cand.get('manifest_sha256') or '-')[:16]}`、"
+        f"CLI `{str(cand.get('cli_sha256') or '-')[:16]}`、"
+        f"daemon `{str(cand.get('daemon_sha256') or '-')[:16]}`",
         f"- 受測 daemon（C8）：`{subj.get('implementation', 'unknown')}` `{subj.get('version', 'unknown')}`"
         f"（程式碼指紋 `{subj.get('code_fingerprint', 'unknown')}`，映像 `{str(subj.get('image_sha256') or '-')[:16]}`）",
         f"- 總計 **{s.get('total', 0)}** 案：PASS **{s.get('passed', 0)}**／FAIL **{s.get('failed', 0)}**／"
         f"SKIP（未通過）**{s.get('skipped', 0)}**／環境不支援 **{s.get('env_unsupported', 0)}**／"
         f"漏跑 **{s.get('missing', 0)}**／重複 **{s.get('duplicate', 0)}**／未知 **{s.get('unexpected', 0)}**",
     ]
+    if assets:
+        lines.append(
+            f"- 容器資產：profiles 來源 `{assets.get('profiles_source', '-')}`"
+            f"（樹摘要 `{str(assets.get('profiles_tree_sha256') or '-')[:16]}`、"
+            f"default.yaml `{str(assets.get('default_yaml_sha256') or '-')[:16]}`）、"
+            f"tools 來源 `{assets.get('tools_source', '-')}`"
+        )
+    steps = report.get("steps") or []
+    if steps:
+        lines.append(
+            "- 子步驟結束碼：" + "、".join(f"`{st.get('name')}`={st.get('rc')}" for st in steps)
+        )
     errors = report.get("integrity_errors") or []
     if errors:
         lines += ["", "## 完整性／核對錯誤", ""]
@@ -479,6 +589,17 @@ def _cli_verify_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_check_out_dir(args: argparse.Namespace) -> int:
+    stale = find_stale_report_files(Path(args.out))
+    if stale:
+        print(
+            f"拒絕覆寫或混用既有報表／子報告（{args.out}）：{', '.join(stale)}",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
 def _cli_validate_args(args: argparse.Namespace) -> int:
     catalog = discover_case_catalog()
     try:
@@ -494,6 +615,7 @@ def _cli_validate_args(args: argparse.Namespace) -> int:
                 "count": len(scope),
                 "needs_container": needs_container,
                 "needs_rm_topo": needs_rm_topo,
+                "shards": plan_shards(scope),
                 "ids": [item["id"] for item in scope],
             },
             ensure_ascii=False,
@@ -502,29 +624,77 @@ def _cli_validate_args(args: argparse.Namespace) -> int:
     return 0
 
 
+def parse_step_args(raw_steps: Sequence[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """解析 ``--step 名稱=結束碼``；結束碼非 0（含無法解析）一律回報為完整性錯誤。"""
+    steps: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for raw in raw_steps:
+        name, sep, rc_text = str(raw).partition("=")
+        name = name.strip()
+        try:
+            rc: int | None = int(rc_text) if sep else None
+        except ValueError:
+            rc = None
+        if not name or rc is None:
+            errors.append(f"子步驟結束碼格式無效：{raw!r}")
+            continue
+        steps.append({"name": name, "rc": rc})
+        if rc != 0:
+            detail = "（逾時遭終止）" if rc in (124, 137) else ""
+            errors.append(f"子步驟 {name} 結束碼 {rc}（非 0）{detail}")
+    return steps, errors
+
+
+def load_sub_reports(
+    inputs: Sequence[str], *, run_id: str
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], list[str]]:
+    """讀取子報告；缺檔、無法解析、或不屬於本次執行（run_id 不符）者一律列錯誤且不採用其結果。"""
+    observations: list[dict[str, Any]] = []
+    subject: dict[str, Any] = {}
+    assets: dict[str, Any] = {}
+    errors: list[str] = []
+    for src in inputs:
+        path = Path(src)
+        if not path.is_file():
+            errors.append(f"缺少子報告檔案：{path.name}")
+            continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            errors.append(f"子報告 {path.name} 無法解析：{type(exc).__name__}")
+            continue
+        if not isinstance(doc, dict):
+            errors.append(f"子報告 {path.name} 頂層不是 JSON object")
+            continue
+        got = doc.get("run_id")
+        if not run_id or got != run_id:
+            errors.append(f"子報告 {path.name} 不屬於本次執行（run_id={got!r}，預期 {run_id!r}），其結果不採用")
+            continue
+        observations.extend(doc.get("observations") or [])
+        for err in doc.get("runner_errors") or []:
+            errors.append(f"子報告 {path.name} 執行器錯誤：{err}")
+        errors.extend(doc.get("candidate_errors") or [])
+        sub_assets = doc.get("assets")
+        if isinstance(sub_assets, dict) and sub_assets and not assets:
+            assets = dict(sub_assets)
+        sub_subject = doc.get("subject")
+        if sub_subject and not subject:
+            subject = dict(sub_subject)
+        elif sub_subject and subject:
+            for key in ("implementation", "version", "code_fingerprint", "image_sha256"):
+                if sub_subject.get(key) != subject.get(key):
+                    errors.append(
+                        f"子報告受測物 {key} 不一致：{subject.get(key)!r} vs {sub_subject.get(key)!r}"
+                    )
+    return observations, subject, assets, errors
+
+
 def _cli_aggregate(args: argparse.Namespace) -> int:
     catalog = discover_case_catalog()
     candidate = verify_bundle_dir(Path(args.bundle))
-    observations: list[dict[str, Any]] = []
-    subject: dict[str, Any] = {}
-    candidate_errors: list[str] = []
-
-    for src in args.input or []:
-        path = Path(src)
-        if not path.is_file():
-            candidate_errors.append(f"缺少子報告檔案：{path.name}")
-            continue
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        observations.extend(doc.get("observations") or [])
-        if doc.get("subject") and not subject:
-            subject = dict(doc["subject"])
-        elif doc.get("subject") and subject:
-            for key in ("implementation", "version", "code_fingerprint"):
-                if doc["subject"].get(key) != subject.get(key):
-                    candidate_errors.append(
-                        f"子報告受測物 {key} 不一致：{subject.get(key)!r} vs {doc['subject'].get(key)!r}"
-                    )
-        candidate_errors.extend(doc.get("candidate_errors") or [])
+    steps, candidate_errors = parse_step_args(args.step or [])
+    observations, subject, assets, sub_errors = load_sub_reports(args.input or [], run_id=args.run_id)
+    candidate_errors.extend(sub_errors)
 
     if subject:
         candidate_errors.extend(verify_live_subject(subject, Path(args.bundle)))
@@ -538,6 +708,10 @@ def _cli_aggregate(args: argparse.Namespace) -> int:
         candidate=candidate,
         elapsed_s=args.elapsed,
         candidate_errors=list(dict.fromkeys(candidate_errors)),
+        run_id=args.run_id,
+        steps=steps,
+        repo_commit=args.repo_commit or detect_repo_commit(),
+        assets=assets,
     )
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -563,6 +737,10 @@ def main(argv: list[str] | None = None) -> int:
     p_vb.add_argument("--bundle", required=True)
     p_vb.set_defaults(func=_cli_verify_bundle)
 
+    p_co = sub.add_parser("check-out-dir")
+    p_co.add_argument("--out", required=True)
+    p_co.set_defaults(func=_cli_check_out_dir)
+
     p_va = sub.add_parser("validate-args")
     p_va.add_argument("--suite", required=True)
     p_va.add_argument("--case", action="append", default=[])
@@ -575,6 +753,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ag.add_argument("--input", action="append", default=[])
     p_ag.add_argument("--out", required=True)
     p_ag.add_argument("--elapsed", type=float, default=0.0)
+    p_ag.add_argument("--run-id", required=True, help="本次執行代號；子報告的 run_id 必須相同")
+    p_ag.add_argument("--repo-commit", default="", help="測試台 repo HEAD commit")
+    p_ag.add_argument("--step", action="append", default=[], help="子步驟結束碼，格式 名稱=結束碼")
     p_ag.set_defaults(func=_cli_aggregate)
 
     ns = parser.parse_args(argv)

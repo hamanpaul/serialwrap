@@ -126,8 +126,12 @@ def p1_con_busy(ctx):
     iid = ""
     try:
         time.sleep(6)
-        human.send_text("echo BUSYCHK")  # 造 human_active（半行、不送出）
-        time.sleep(1)
+        # 完整送出（不留半行）：BC-27（issue 364/264）下未按 Enter 的半行會先由
+        # human_line_in_flight 回 SESSION_BUSY；補 Enter（並等待完成）才能專驗 60s
+        # human_active 視窗的 SESSION_INTERACTIVE_BUSY（對齊 i364p_no_line_keeps_human_active_window）。
+        human.send_text("echo BUSYCHK")
+        human.send_key("Enter")
+        time.sleep(1.5)
         res = ctx.sw.run("session", "interactive-open", "--selector", "COM0",
                          "--owner", "agent:realhw", "--timeout", "10")
         ctx.note("interactive-open.json", str(res))
