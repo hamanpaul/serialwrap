@@ -287,10 +287,18 @@ fn reboot_to_uboot(mode: &str) {
         "session.interactive_open",
         r#"{"selector":"COM0","owner":"agent","timeout_s":60,"allow_attached":true}"#,
     );
-    assert_eq!(open["ok"], true, "{mode}：{open:?}；stderr={}", daemon.stderr());
+    assert_eq!(
+        open["ok"],
+        true,
+        "{mode}：{open:?}；stderr={}",
+        daemon.stderr()
+    );
     assert_eq!(open["recovery_mode"], true, "{mode}：{open:?}");
     assert_eq!(open["boot_interrupt"], true, "{mode}：{open:?}");
-    let id = open["interactive_id"].as_str().expect("interactive_id").to_string();
+    let id = open["interactive_id"]
+        .as_str()
+        .expect("interactive_id")
+        .to_string();
 
     // R5：倒數行不撤銷 lease。
     board.ok("COUNTDOWN");
@@ -302,9 +310,16 @@ fn reboot_to_uboot(mode: &str) {
         "session.interactive_send",
         &format!(r#"{{"interactive_id":"{id}","data":" "}}"#),
     );
-    assert_eq!(send["ok"], true, "{mode}：倒數期間 lease 仍可送鍵：{send:?}");
-    wait_until("假板收到按鍵、停在 U-Boot", || board.state() == "UBOOT");
-    wait_until("daemon 視窗已見 `=> `", || screen(&env, &id).ends_with("=> "));
+    assert_eq!(
+        send["ok"], true,
+        "{mode}：倒數期間 lease 仍可送鍵：{send:?}"
+    );
+    wait_until("假板收到按鍵、停在 U-Boot", || {
+        board.state() == "UBOOT"
+    });
+    wait_until("daemon 視窗已見 `=> `", || {
+        screen(&env, &id).ends_with("=> ")
+    });
 
     // R7：關閉 lease → 停在 bootloader 依 U1／U5 收斂為 BOOTLOADER_STUCK。
     let close = rpc_value(
@@ -337,13 +352,15 @@ fn reboot_to_uboot(mode: &str) {
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
 }
 
-/// 非同步 reboot（R1、R5、R7）。改壞 `interactive_open_branches` 的 READY 開機週期分支即紅（回 `recovery_mode:false`）。
+/// 非同步 reboot（R1、R5、R7）。改壞 `interactive_open_branches` 的 READY 開機週期分支即紅（回 `recovery_mode:false`）；改壞
+/// rx_chunk 的 `Armed` 分支（一律 DF-20）或 `resume_after_boot_lease` 的 bootloader 收斂也紅（兩條皆實測）。
 #[test]
 fn i325_daemon_async_reboot_to_uboot_prompt() {
     reboot_to_uboot("async");
 }
 
-/// 同步 reboot（R3、R5、R7）。改壞 `interactive_open` 的 RECOVERING 判斷即紅（回 SESSION_RECOVERING）。
+/// 同步 reboot（R3、R5、R7）。改壞 `interactive_open` 的 RECOVERING 判斷即紅（回 SESSION_RECOVERING）；改壞 rx_chunk 的
+/// `Armed` 分支或 `resume_after_boot_lease` 的 bootloader 收斂也紅。
 #[test]
 fn i325_daemon_sync_reboot_to_uboot_prompt() {
     reboot_to_uboot("sync");

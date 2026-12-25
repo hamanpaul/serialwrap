@@ -858,6 +858,9 @@ pub struct SessionCore {
     capture_env: CaptureEnv,
     /// reboot 後自動恢復（`_spawn_reboot_recovery` 的 actor 驅動版）。
     reboot_recovery: Option<RebootRecovery>,
+    /// issue 325（BC-38 R7）：開機週期內（READY 再確認待決或 reboot 恢復的被動等待段）開過 boot_interrupt lease，lease
+    /// 結束後的第一個 tick 要重新評估（停在 bootloader 即收斂、否則恢復確認）。
+    boot_lease_resume: bool,
     /// file.* 的 admission ticket 保留至完成回放的 HumanTx 結算（P8 Task 14 handoff busy）。
     replay_admission: Option<Arc<AdmissionTicket>>,
     /// force recover（clear＋reattach＋等待 READY 10 s）的等待者。
@@ -1376,6 +1379,7 @@ impl SessionCore {
             capture_observer: crate::capture::CaptureObserver::new(),
             capture_env: CaptureEnv::default(),
             reboot_recovery: None,
+            boot_lease_resume: false,
             replay_admission: None,
             force_recover: Vec::new(),
             next_force_id: 0,
@@ -7948,11 +7952,17 @@ impl SessionCore {
             QuietTransition::Armed => {
                 // 增補 #13：banner／quiet arm 為 BC-02 失效點（07 D-02）。
                 let mut fx = Vec::new();
+                // issue 325（BC-38 R5、R10）：作用中的救援 lease（帶 allow_attached 在開機週期或 ATTACHED 開的）是 agent
+                // 正在操作 bootloader，banner、倒數行與 bootloader 自己的輸出不撤銷它，也不遞增 owner_gen（在途按鍵照送）。
+                let keep_rescue = self.rescue_lease_active();
                 self.invalidate_self_test_evidence();
                 self.invalidate_input(InvalidateReason::BootBanner, &mut fx);
-                // DF-20（OD-37 範圍）：重新開機 banner 使既有 agent interactive lease 失效（Rust-only）。
-                self.invalidate_agent_lease_df20();
-                fx.extend(self.apply_quiet_armed(now));
+                // DF-20（OD-37 範圍）：重新開機 banner 使既有 agent interactive lease 失效（Rust-only）；開機前就開著的
+                // 一般 lease 照舊失效（BC-38 R6）。
+                if !keep_rescue {
+                    self.invalidate_agent_lease_df20();
+                }
+                fx.extend(self.apply_quiet_armed(now, !keep_rescue));
                 fx
             }
             QuietTransition::Cleared => {
@@ -7967,8 +7977,9 @@ impl SessionCore {
         }
     }
 
-    /// quiet 已 arm（`QuietState::arm`）後的同步：世代遞增、fence 旗標、到期 timer。
-    fn apply_quiet_armed(&mut self, now: Mono) -> Vec<Effect> {
+    /// quiet 已 arm（`QuietState::arm`）後的同步：世代遞增、fence 旗標、到期 timer。`bump_owner` 為假時不遞增
+    /// owner_gen（issue 325 BC-38 R5：救援 lease 作用中，其在途按鍵不得因 banner／倒數行失效）。
+    fn apply_quiet_armed(&mut self, now: Mono, bump_owner: bool) -> Vec<Effect> {
         let Some(epoch) = self.generations.conn_epoch else {
             return Vec::new();
         };
@@ -7977,7 +7988,9 @@ impl SessionCore {
         // 撤銷在途 login run（Python `_update_boot_quiet_locked` 對 console unlock 不遞增 login_gen、probe gate quiet_until=0）。
         let blocks_probe = boot_quiet_blocks_probe(&self.quiet, &self.profile, now);
         self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
-        self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
+        if bump_owner {
+            self.generations.owner_gen = self.generations.owner_gen.saturating_add(1);
+        }
         let pending = self.quiet.pending;
         self.deps.fence.with(|f| {
             f.quiet_active = true;
@@ -8086,7 +8099,7 @@ impl SessionCore {
         // 這是出列前 `RebootCommand` 之外的第二個 BC-02 失效點（reboot 在途期間擷取的 human 輸入不得回放）。
         let mut fx = Vec::new();
         self.invalidate_input(InvalidateReason::QuietRearm, &mut fx);
-        fx.extend(self.apply_quiet_armed(now));
+        fx.extend(self.apply_quiet_armed(now, true));
         fx
     }
 
@@ -8211,6 +8224,7 @@ impl SessionCore {
         {
             self.close_lease_tick();
         }
+        self.resume_after_boot_lease(now);
         effects.extend(self.reboot_recovery_tick(now));
         effects.extend(self.reprobe_tick(now));
         // P8 Task 8（SC-35）：probe 窗口與 manager 標記的 flash-critical 期間都不升 READY（Python `_flash_busy_locked`）。
@@ -8275,6 +8289,12 @@ impl SessionCore {
             // issue 353 第 1 項（BC-41）：READY recover（side op）還在送救援鍵、等 prompt：自動重探不起跑，不送換行、
             // 不清 RX 視窗，也不移動退避期限、不計次數（`prepare_with_busy` 不執行）。recover 的 OpFinished 移除 side op
             // 之後（或停止、關機清掉 side op），下一個 tick 照原本的條件重新評估。
+            return Vec::new();
+        }
+        if self.boot_interrupt_lease_active() {
+            // issue 325（BC-38 R3、R7）：開機週期內開的 boot_interrupt lease 作用中，READY 再確認與自動重探都不起跑（不送
+            // 換行、不移動退避期限、不計次數）：登入 run 的 probe guard 會擋下 lease 的按鍵，daemon 的空 Enter 也會與 agent
+            // 的按鍵交錯。lease 結束後由 `resume_after_boot_lease` 先評估，下一個 tick 起照原本的條件重新評估。
             return Vec::new();
         }
         // 手動 attach／recover（或其他 login run）持有 probe：Python `_prepare_reprobe_locked` 照常排程（前移
@@ -9440,7 +9460,9 @@ impl SessionCore {
         reply: Reply,
         now: Mono,
     ) -> Vec<Effect> {
-        if self.state == SessionState::Recovering {
+        // issue 325（BC-38 R3、R4）：reboot 恢復的被動等待段（沒有 login run）帶 allow_attached 走 boot_interrupt 救援
+        // 判定；其他 RECOVERING 照舊回 SESSION_RECOVERING。
+        if self.state == SessionState::Recovering && !(allow_attached && self.reboot_passive_wait()) {
             return vec![Effect::Reply(
                 reply,
                 Ok(self.selector_error("SESSION_RECOVERING")),
@@ -11451,6 +11473,15 @@ impl SessionCore {
     /// `_spawn_reboot_recovery` 的 actor 驅動版：quiet 期間被動等待（延伸期限至 cap）、其後每 1 s 以
     /// `ensure_ready` 嘗試；期限到 → ATTACHED／`RECOVERY_TIMEOUT`。
     fn reboot_recovery_tick(&mut self, now: Mono) -> Vec<Effect> {
+        if self.reboot_recovery.is_some()
+            && self.state == SessionState::Recovering
+            && self.recovering
+            && self.boot_interrupt_lease_active()
+        {
+            // issue 325（BC-38 R3）：boot_interrupt lease 期間 reboot 恢復不送 TX、不判逾時；lease 結束後由
+            // `resume_after_boot_lease` 重新評估並重設期限。
+            return Vec::new();
+        }
         let Some(rr) = self.reboot_recovery.as_mut() else {
             return Vec::new();
         };
