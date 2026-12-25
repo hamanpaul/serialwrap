@@ -161,11 +161,39 @@ fn session_vtty(env: &IsolatedEnv) -> PyValue {
     get_state(&env.socket, "COM0")["vtty"].clone()
 }
 
+/// 回應本體的鍵（依序；去掉 RPC 外框的 `id` 與 `version`）。
+fn keys(v: &PyValue) -> Vec<String> {
+    match v {
+        PyValue::Dict(d) => d.0.keys().filter(|k| !matches!(k.as_str(), "id" | "version")).cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[test]
 fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
     let mut env = isolated_env_with_pty_target();
     let mut daemon = DaemonProc::spawn(&env, &[]);
     wait_socket(&env.socket, LONG);
+    wait_ready(&env, "COM0");
+
+    // L7（真 `/proc` 掃描）：沒有人開著 console 時，release 照舊關閉 primary（回覆前 devpts 節點已消失），回應不出現
+    // retained_consoles；attach 照舊建新的 primary，回應形狀不變。
+    let first_primary = session_vtty(&env).as_str().expect("primary vtty").to_string();
+    let count = get_state(&env.socket, "COM0")["console_count"].clone();
+    let started = Instant::now();
+    let released = rpc_value(
+        &env.socket,
+        "device.release",
+        r#"{"selector":"COM0","source":"agent:i329","reason":"l7"}"#,
+    );
+    eprintln!("i329：沒有 console 時 release 耗時 {:?}", started.elapsed());
+    assert_eq!(released["ok"], true, "{released:?}；stderr={}", daemon.stderr());
+    assert_eq!(keys(&released), ["ok", "session", "closed_consoles", "aborted_cmd"], "{released:?}");
+    assert_eq!(released["closed_consoles"], count, "{released:?}");
+    assert!(!Path::new(&first_primary).exists(), "沒人開著的 primary 在 release 回覆前已關閉");
+    let attached = rpc_value(&env.socket, "device.attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(attached["ok"], true, "{attached:?}");
+    assert_eq!(keys(&attached), ["ok", "session"], "{attached:?}");
     wait_ready(&env, "COM0");
 
     // A：`minicom -D <session list 的 vtty>`；B：`serialwrap-minicom`（console_attach 回的 vtty）。
@@ -184,12 +212,19 @@ fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
     });
 
     // release：兩個 console 都有人開著 → 保留；回應只多 retained_consoles。
+    let started = Instant::now();
     let released = rpc_value(
         &env.socket,
         "device.release",
         r#"{"selector":"COM0","source":"agent:i329","reason":"flash"}"#,
     );
+    eprintln!("i329：保留兩個 console 時 release 耗時 {:?}", started.elapsed());
     assert_eq!(released["ok"], true, "{released:?}；stderr={}", daemon.stderr());
+    assert_eq!(
+        keys(&released),
+        ["ok", "session", "closed_consoles", "retained_consoles", "aborted_cmd"],
+        "{released:?}"
+    );
     assert_eq!(released["retained_consoles"], 2, "{released:?}");
     assert_eq!(released["closed_consoles"], 0, "{released:?}");
     wait_until("兩個 console 收到釋出說明", || {
@@ -241,4 +276,7 @@ fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
     rpc_once(&env.socket, STOP);
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
     wait_until("daemon 結束後保留的 console 關閉", || a.hup() && b.hup());
+    // L10 的前提：PTY master 關閉後，即使 slave 仍被 minicom 開著，devpts 節點也立即消失（router 據此發現換號）。
+    assert!(!Path::new(&b_path).exists(), "master 關閉後 {b_path} 應已消失");
+    assert!(!Path::new(&list_path).exists(), "master 關閉後 {list_path} 應已消失");
 }
