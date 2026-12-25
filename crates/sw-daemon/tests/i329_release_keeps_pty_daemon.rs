@@ -297,3 +297,79 @@ fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
     assert!(!Path::new(&b_path).exists(), "master 關閉後 {b_path} 應已消失");
     assert!(!Path::new(&list_path).exists(), "master 關閉後 {list_path} 應已消失");
 }
+
+/// `session.console_list` 的 (label, vtty) 列（依回應順序）。
+fn console_list_rows(env: &IsolatedEnv) -> Vec<(String, String)> {
+    let list = rpc_value(&env.socket, "session.console_list", r#"{"selector":"COM0"}"#);
+    assert_eq!(list["ok"], true, "{list:?}");
+    let PyValue::List(rows) = &list["consoles"] else {
+        panic!("console_list 應含 consoles：{list:?}")
+    };
+    rows.iter()
+        .map(|row| {
+            (
+                row["label"].as_str().unwrap_or_default().to_string(),
+                row["vtty"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// 審查 V053-fbf0baa-1（真 daemon、真 `/proc` 掃描）：`serialwrap-minicom` 的預設流程——只有 console_attach 開的 B 有人開著，
+/// `session list` 的哨兵沒人開。release 依 L1 關閉哨兵、保留 B；收回後 B 維持 primary（vtty 與 RELEASED 期間相同），
+/// 同時登記新的 internal 哨兵；B 正常離開（console-detach）後 session 仍 READY、vtty 指向新哨兵、`console_list` 有 primary。
+#[test]
+fn i329_daemon_unheld_sentinel_with_router_console_registers_new_sentinel() {
+    let env = isolated_env_with_pty_target();
+    let mut daemon = DaemonProc::spawn(&env, &[]);
+    wait_socket(&env.socket, LONG);
+    wait_ready(&env, "COM0");
+
+    let sentinel_path = session_vtty(&env).as_str().expect("POSIX bridge 有 primary vtty").to_string();
+    let attach = rpc_value(&env.socket, "session.console_attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(attach["ok"], true, "{attach:?}");
+    let b_cid = attach["client_id"].as_str().expect("console client_id").to_string();
+    let b_path = attach["vtty"].as_str().expect("console vtty").to_string();
+    let mut b = FakeMinicom::open(Path::new(&b_path));
+
+    let released = rpc_value(
+        &env.socket,
+        "device.release",
+        r#"{"selector":"COM0","source":"agent:i329","reason":"router"}"#,
+    );
+    assert_eq!(released["ok"], true, "{released:?}；stderr={}", daemon.stderr());
+    assert_eq!(released["closed_consoles"], 1, "沒人開著的哨兵照舊關閉：{released:?}");
+    assert_eq!(released["retained_consoles"], 1, "{released:?}");
+    wait_until("沒人開著的哨兵在 release 後關閉", || !Path::new(&sentinel_path).exists());
+    assert_eq!(session_vtty(&env), PyValue::from(b_path.as_str()), "RELEASED 期間 vtty 跟著保留者");
+
+    let attached = rpc_value(&env.socket, "device.attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(attached["ok"], true, "{attached:?}；stderr={}", daemon.stderr());
+    wait_ready(&env, "COM0");
+    assert_eq!(session_vtty(&env), PyValue::from(b_path.as_str()), "收回後保留者維持 primary");
+    let rows = console_list_rows(&env);
+    let new_sentinel = rows
+        .iter()
+        .find(|(label, _)| label == "primary")
+        .map(|(_, vtty)| vtty.clone())
+        .unwrap_or_else(|| panic!("收回後應登記新的哨兵：{rows:?}"));
+    assert!(Path::new(&new_sentinel).exists(), "新哨兵的 PTY 節點應存在：{new_sentinel}");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    wait_until("B 顯示已收回", || b.rx_text().contains("已收回"));
+
+    // B 正常離開：primary 轉給新哨兵，READY 的 session 不會沒有 vtty。
+    let detached = rpc_value(
+        &env.socket,
+        "session.console_detach",
+        &format!(r#"{{"selector":"COM0","client_id":"{b_cid}"}}"#),
+    );
+    assert_eq!(detached["ok"], true, "{detached:?}");
+    let state = get_state(&env.socket, "COM0");
+    assert_eq!(state["state"], "READY", "{state:?}");
+    assert_eq!(state["vtty"], PyValue::from(new_sentinel.as_str()), "{state:?}");
+    assert_eq!(console_list_rows(&env), vec![("primary".to_string(), new_sentinel.clone())]);
+    wait_until("B 的 console 關閉", || b.hup());
+
+    rpc_once(&env.socket, STOP);
+    assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());
+}
