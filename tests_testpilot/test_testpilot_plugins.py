@@ -1213,31 +1213,27 @@ def test_regression_cli_preflight_refused_and_unhandled_teardown_fail(
     assert "## 執行中斷" in rep_md
 
 
-def test_stage3_l2_adapter_real_testpilot_100_cli_verdict_and_rc_note(tmp_path: Path):
-    """432 AC#4（V053-e6a6562-2）：Stage 3 L2 adapter 搭配真的 testpilot 1.0.0 CLI 與固定 case 結果，
-    驗證 status、逐案 verdict、testpilot rc=1 備註與無 fw_ver。
+def _write_l2_sitecustomize(
+    shim_dir: Path,
+    *,
+    repo_root: Path,
+    daemon: Path,
+    daemon_sha: str,
+    fp: str,
+) -> Path:
+    """產出 Stage 3 L2 真實 testpilot 1.0.0 子行程共用的 sitecustomize.py。
+
+    子行程只替身硬體／preflight／固定 case 結果，完整驗證 plugin 與 realhw 來源必須落在
+    ``repo_root`` 底下；來源不符時以 ``raise SystemExit(2)`` 直接中止（不可用 ``assert``，
+    否則 ``site.py`` 會吞掉 ``AssertionError``）。
     """
-    import time
-    from tools.stage3 import proc as s3_proc
-    from tools.stage3.suites import l2_regression
-
-    tp_bin = Path(sys.executable).parent / "testpilot"
-    assert tp_bin.is_file(), f"找不到同 venv 的 testpilot CLI：{tp_bin}"
-
-    home = _mkdir(tmp_path / "home")
-    bundle, cli, daemon, fp = _make_fake_bundle(tmp_path)
-    cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
-    daemon_sha = hashlib.sha256(daemon.read_bytes()).hexdigest()
-    manifest_doc = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
-
-    # 子行程 sitecustomize 只替身硬體／preflight／固定 case 結果，完全跑真的 testpilot 1.0.0 CLI 與 regression plugin。
-    shim = _mkdir(tmp_path / "shim")
-    (shim / "sitecustomize.py").write_text(
+    target = shim_dir / "sitecustomize.py"
+    target.write_text(
         f"""
 import json, os, subprocess, sys
 from pathlib import Path
 
-_REPO = Path({str(REPO_ROOT)!r})
+_REPO = Path({str(repo_root)!r})
 for p in (str(_REPO / "regression"), str(_REPO / "reliability"), str(_REPO)):
     while p in sys.path:
         sys.path.remove(p)
@@ -1302,6 +1298,29 @@ rcore.run_case_blackbox = lambda cid, _ctx: _fixed[cid]
 """,
         encoding="utf-8",
     )
+    return target
+
+
+def test_stage3_l2_adapter_real_testpilot_100_cli_verdict_and_rc_note(tmp_path: Path):
+    """432 AC#4（V053-e6a6562-2）：Stage 3 L2 adapter 搭配真的 testpilot 1.0.0 CLI 與固定 case 結果，
+    驗證 status、逐案 verdict、testpilot rc=1 備註與無 fw_ver。
+    """
+    import time
+    from tools.stage3 import proc as s3_proc
+    from tools.stage3.suites import l2_regression
+
+    tp_bin = Path(sys.executable).parent / "testpilot"
+    assert tp_bin.is_file(), f"找不到同 venv 的 testpilot CLI：{tp_bin}"
+
+    home = _mkdir(tmp_path / "home")
+    bundle, cli, daemon, fp = _make_fake_bundle(tmp_path)
+    cli_sha = hashlib.sha256(cli.read_bytes()).hexdigest()
+    daemon_sha = hashlib.sha256(daemon.read_bytes()).hexdigest()
+    manifest_doc = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+
+    # 子行程 sitecustomize 只替身硬體／preflight／固定 case 結果，完全跑真的 testpilot 1.0.0 CLI 與 regression plugin。
+    shim = _mkdir(tmp_path / "shim")
+    _write_l2_sitecustomize(shim, repo_root=REPO_ROOT, daemon=daemon, daemon_sha=daemon_sha, fp=fp)
 
     tpl = tmp_path / "tpl-testbed.yaml"
     tpl.write_text(
@@ -1398,16 +1417,26 @@ rcore.run_case_blackbox = lambda cid, _ctx: _fixed[cid]
 
 
 def test_4bf5dda_1_sitecustomize_source_mismatch_halts_subprocess(tmp_path: Path):
-    """V053-4bf5dda-1：sitecustomize.py 以 raise SystemExit(2) 驗證來源路徑時，子行程必須真的以非 0 中止（不被 site.py 吞掉）。"""
+    """V053-4bf5dda-1／V053-767220f-6：共用真實 sitecustomize.py 遇來源目錄不符時，子行程必須真的以非 0 中止。"""
     shim = _mkdir(tmp_path / "shim-fail")
-    (shim / "sitecustomize.py").write_text(
-        "import sys\n"
-        "sys.stderr.write('plugin 載入自受測樹之外：synthetic\\n')\n"
-        "raise SystemExit(2)\n",
-        encoding="utf-8",
+    wrong_repo = _mkdir(tmp_path / "other-tree")
+    dummy_daemon = tmp_path / "fake-daemon"
+    dummy_daemon.write_text("#!/bin/sh\n", encoding="utf-8")
+    _write_l2_sitecustomize(
+        shim,
+        repo_root=wrong_repo,
+        daemon=dummy_daemon,
+        daemon_sha="0" * 64,
+        fp="0" * 12,
     )
     env = _clean_python_env(tmp_path)
-    env["PYTHONPATH"] = str(shim)
+    # 讓 plugin 與 realhw 確實由 REPO_ROOT 載入，與 shim 內 _REPO=other-tree 不符，觸發真正的來源檢查。
+    env["PYTHONPATH"] = os.pathsep.join([
+        str(shim),
+        str(REPO_ROOT / "regression"),
+        str(REPO_ROOT / "reliability"),
+        str(REPO_ROOT),
+    ])
     cp = subprocess.run(
         [sys.executable, "-c", "print('SHOULD_NOT_RUN')"],
         cwd=tmp_path,
