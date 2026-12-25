@@ -333,7 +333,11 @@ fn rpc_call_once_capped_origin_meta(
                         )),
                     ),
                     None,
-                    None,
+                    Some(RpcFailure {
+                        phase: FailPhase::Connect,
+                        pal_kind: Some(PalErrorKind::Unsupported),
+                        maybe_sent: false,
+                    }),
                 ));
             }
             (
@@ -349,7 +353,17 @@ fn rpc_call_once_capped_origin_meta(
                 ));
             }
             if let Err(error) = p.rpc.resolve_tcp(&host, port) {
-                return Ok((socket_error(error.clone()), error.os_code.map(i64::from), None));
+                let kind = error.kind;
+                let errno = error.os_code.map(i64::from);
+                return Ok((
+                    socket_error(error),
+                    errno,
+                    Some(RpcFailure {
+                        phase: FailPhase::Connect,
+                        pal_kind: Some(kind),
+                        maybe_sent: false,
+                    }),
+                ));
             }
             (EndpointSpec::Tcp { host, port }, sock_timeout(timeout_s)?)
         }

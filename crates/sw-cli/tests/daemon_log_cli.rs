@@ -372,7 +372,9 @@ fn f8_recv_failure_prints_maybe_sent_not_connect_failed() {
     // (2) recv TimedOut（error_code=TIMEOUT）
     let t2 = TestEnv::posix();
     let sock2 = t2.default_socket();
-    let t2 = t2.with_rpc_recv_timeout(&sock2, "command.submit");
+    let t2 = t2
+        .with_rpc_ok(&sock2, "command.submit", r#"{"ok":true}"#)
+        .with_rpc_recv_timeout(&sock2, "command.submit");
     let (rc2, out2, err2) = t2.run(&["-v", "cmd", "submit", "--selector", "COM0", "--cmd", "echo f8"]);
     assert_eq!(rc2, 2, "{out2}\n{err2}");
     assert!(out2.contains("\"error_code\":\"TIMEOUT\""), "{out2}");
@@ -388,7 +390,9 @@ fn f8_recv_failure_prints_maybe_sent_not_connect_failed() {
     // (3) send 成功後連線關閉（EMPTY_RESPONSE）
     let t3 = TestEnv::posix();
     let sock3 = t3.default_socket();
-    let t3 = t3.with_rpc_fail_after_send(&sock3, "command.submit");
+    let t3 = t3
+        .with_rpc_ok(&sock3, "command.submit", r#"{"ok":true}"#)
+        .with_rpc_fail_after_send(&sock3, "command.submit");
     let (rc3, out3, err3) = t3.run(&["-v", "cmd", "submit", "--selector", "COM0", "--cmd", "echo f8"]);
     assert_eq!(rc3, 2, "{out3}\n{err3}");
     assert!(out3.contains("\"error_code\":\"EMPTY_RESPONSE\""), "{out3}");
