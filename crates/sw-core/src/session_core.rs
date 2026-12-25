@@ -8707,6 +8707,10 @@ impl SessionCore {
     }
 
     fn expire_reconfirm(&mut self, now: Mono) {
+        if self.boot_lease_holds() {
+            // issue 325（BC-38 R7，V053-f8730cc-3）：boot_interrupt lease 期間 READY 再確認的期限暫停，lease 結束後重新起算。
+            return;
+        }
         if self.quiet.expire(now, false) {
             self.deps.fence.with(|f| f.reconfirm_pending = false);
         }
@@ -9731,8 +9735,7 @@ impl SessionCore {
         if !human && !self.is_passthrough() {
             // `_agent_gate_reject_locked`＋SC-03（execute 層）；expire 翻轉時同步 fence。
             let was_failed = self.quiet.failed;
-            let reject =
-                crate::quiet_gate::execute_gate_reject(&mut self.quiet, &self.profile.com, now);
+            let reject = self.agent_execute_gate_reject(now);
             if !was_failed && self.quiet.failed {
                 self.deps.fence.with(|f| f.reconfirm_pending = false);
             }
@@ -9744,6 +9747,20 @@ impl SessionCore {
             return Some(pydict! { "ok" => false, "error_code" => "SESSION_RECOVERING" });
         }
         None
+    }
+
+    /// execute 層的 agent quiet gate（`_agent_gate_reject_locked`＋SC-03）。issue 325（BC-38 R7，V053-f8730cc-3）：
+    /// boot_interrupt lease 期間 READY 再確認的期限暫停，只依目前狀態判定、不落有界化終態。
+    fn agent_execute_gate_reject(&mut self, now: Mono) -> Option<PyDict> {
+        if self.boot_lease_holds() {
+            crate::quiet_gate::execute_gate_reject_without_expiry(
+                &self.quiet,
+                &self.profile.com,
+                now,
+            )
+        } else {
+            crate::quiet_gate::execute_gate_reject(&mut self.quiet, &self.profile.com, now)
+        }
     }
 
     /// execute-time 順序的 lease 段（`_refresh_interactive_locked` → 非 interactive 遇 lease：agent 遇 human lease 放行）。
@@ -11413,7 +11430,10 @@ impl SessionCore {
     /// 看狀態而不看「本次翻轉」：期限可能先由 submit／execute 的 gate 判定，之後每個 tick 仍會補收斂。登入、前景命令或
     /// READY recover 在途時等它們自己結束。
     fn converge_failed_reconfirm_at_bootloader(&mut self, now: Mono) {
+        // issue 325（BC-38 R7，V053-f8730cc-3）：boot_interrupt lease 期間（含結束後尚未重新評估）不收斂，lease 結束時由
+        // `resume_after_boot_lease` 評估。
         if self.state == SessionState::Ready
+            && !self.boot_lease_holds()
             && self.quiet.failed
             && !self.is_passthrough()
             && !self.shutdown_requested

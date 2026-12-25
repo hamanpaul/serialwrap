@@ -178,7 +178,7 @@ impl SessionCore {
         if self.generations.conn_epoch.is_none() {
             return Err(pydict! { "ok" => false, "error_code" => "SESSION_NOT_READY" });
         }
-        if let Some(refused) = crate::quiet_gate::execute_gate_reject(&mut self.quiet, &self.profile.com, now) {
+        if let Some(refused) = self.agent_execute_gate_reject(now) {
             return Err(refused);
         }
         if self.recovering {

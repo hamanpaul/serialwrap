@@ -717,6 +717,13 @@ impl SessionCore {
             .is_some_and(|lease| !lease.is_human() && lease.recovery_mode && lease.boot_interrupt)
     }
 
+    /// BC-38 R7：boot_interrupt lease 作用中，或已結束但還沒重新評估（[`Self::resume_after_boot_lease`]）。其間 READY 再確認
+    /// 的期限暫停：非強制的 `QuietState::expire` 一律不執行（tick、submit／execute 的 gate、file 傳輸的 gate），也不因已判
+    /// 失敗而在 lease 期間收斂（V053-f8730cc-3）。
+    pub(super) fn boot_lease_holds(&self) -> bool {
+        self.boot_lease_resume || self.boot_interrupt_lease_active()
+    }
+
     /// BC-38 R1：READY 但仍在開機週期——quiet armed、`ready_reconfirm_pending` 或非同步 reboot 的開機證據等待中。
     fn ready_boot_cycle(&self, now: Mono) -> bool {
         self.state == SessionState::Ready
@@ -818,8 +825,9 @@ impl SessionCore {
     ///
     /// - 仍在開機週期（READY 且再確認待決，或 RECOVERING 的 reboot 恢復），尾行是 bootloader 尾行 → 依 U1／U5 立即收斂為
     ///   ATTACHED＋`BOOTLOADER_STUCK` 並鎖定，零 TX（不先送空 Enter：U-Boot 會重複上一個命令）。
-    /// - 否則恢復確認：READY 由 `reprobe_tick` 照原條件再確認；RECOVERING 的 reboot 恢復期限自此重新起算（lease 期間不判
-    ///   逾時），並立即可再試。
+    /// - 否則恢復確認：READY 由 `reprobe_tick` 照原條件再確認，READY 再確認的期限自此重新起算（lease 期間暫停，見
+    ///   [`Self::boot_lease_holds`]、`QuietState::restart_reconfirm_deadline`）；RECOVERING 的 reboot 恢復期限同樣重新起算
+    ///   （lease 期間不判逾時），並立即可再試。
     /// - 已轉為 ATTACHED（例如 lease 期間再確認以期限結束而鎖定）時不動：R11 維持鎖定、零 TX。停止中或 shutdown 不動（L8）。
     pub(super) fn resume_after_boot_lease(&mut self, now: Mono) {
         if !self.boot_lease_resume || self.boot_interrupt_lease_active() {
@@ -846,6 +854,7 @@ impl SessionCore {
             self.converge_bootloader_stuck(now);
             return;
         }
+        self.quiet.restart_reconfirm_deadline(now);
         if let Some(rr) = self.reboot_recovery.as_mut() {
             rr.deadline = rr.deadline.max(now.saturating_add(rr.timeout_ns));
             rr.cap = rr
