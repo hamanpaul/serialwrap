@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -521,7 +522,9 @@ exit 0
         encoding="utf-8",
     )
     fake_docker.chmod(0o755)
-    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "TMPDIR": str(tmpdir)}
     r = _run_sh("--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable", "--out", str(out), env=env)
     assert r.returncode != 0, _tail(r)
     lines = docker_log.read_text(encoding="utf-8").splitlines()
@@ -530,9 +533,13 @@ exit 0
     m = re.search(r"--name\s+(sw-v053-tp-\S+)", run_lines[0])
     assert m is not None, run_lines[0]
     container_name = m.group(1)
-    # 必須以確切容器名執行 rm -f（不使用 filter 或萬用字元）
+    # 必須以確切容器名執行 rm -f（不使用 name= 子字串 filter 或萬用字元）
     assert any(ln == f"rm -f {container_name}" for ln in lines), lines
+    assert not any("--filter name=" in ln for ln in lines), lines
     assert not any("thala" in ln or "*" in ln for ln in lines), lines
+    # 暫存工作目錄必須已清除（V053-767220f-11）
+    leftover_works = list((tmp_path / "tmpdir").glob("sw-v053-tp-work.*"))
+    assert leftover_works == [], leftover_works
 
 
 @pytest.mark.core_portable
@@ -594,3 +601,738 @@ def test_fake_board_login_gate_rejects_bad_creds_and_enters_bdk_then_shell():
     # 送 sh 才切換到 shell 狀態
     _ = gate.feed(b"sh\r")
     assert gate.state == "shell"
+
+
+# ---------------------------------------------------------------- 7. 審查回合回歸測試（V053-767220f-1～11）
+
+
+_DOCKER_NAME_RE = re.compile(r"^[a-z0-9]+([._-][a-z0-9]+)*$")
+
+
+def _load_container_runner_mod():
+    _require(CONTAINER_RUNNER_PATH)
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from scripts.docker import run_testpilot_container  # noqa: PLC0415
+
+    return run_testpilot_container
+
+
+def _load_rm_topo_mod():
+    _require(RM_TOPO_RUNNER_PATH)
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from scripts.docker import run_rm_topo  # noqa: PLC0415
+
+    return run_rm_topo
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_767220f_1_dry_run_names_tags_lowercase_and_shard_flags(tmp_path: Path):
+    """V053-767220f-1：dry-run 印出的每個 -t／--name／前綴都必須全小寫合規，且容器具備 --init／--label／--shard／--run-id。"""
+    bundle, _ = _make_bundle(tmp_path / "b")
+    out = tmp_path / "out"
+    r = _run_sh("--bundle", str(bundle), "--suite", "all", "--out", str(out), "--dry-run")
+    assert r.returncode == 0, _tail(r)
+
+    cmd_lines = [ln[2:] for ln in r.stdout.splitlines() if ln.startswith("+ ")]
+    assert cmd_lines, r.stdout
+    checked_names: list[str] = []
+    docker_run_lines: list[list[str]] = []
+    for raw in cmd_lines:
+        tokens = shlex.split(raw)
+        if tokens[:2] == ["docker", "run"]:
+            docker_run_lines.append(tokens)
+        for i, tok in enumerate(tokens[:-1]):
+            if tok in ("-t", "--name", "--image-tag", "--container-prefix", "--network-prefix"):
+                val = tokens[i + 1]
+                checked_names.append(val)
+                assert val.startswith("sw-v053-tp-"), f"名稱未帶 sw-v053-tp- 前綴：{val}"
+                assert _DOCKER_NAME_RE.fullmatch(val), f"不合法或含大寫的 Docker 名稱／tag：{val}"
+    assert len(checked_names) >= 5, checked_names
+    assert len(docker_run_lines) >= 2, f"全量套件應切分多個容器分片：{docker_run_lines}"
+    for tokens in docker_run_lines:
+        assert "--init" in tokens, tokens
+        assert "--shard" in tokens, tokens
+        assert "--run-id" in tokens, tokens
+        assert any(
+            tokens[i] == "--label" and tokens[i + 1].startswith("sw.v053.tp.run_id=")
+            for i in range(len(tokens) - 1)
+        ), tokens
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_767220f_1_build_failure_still_writes_fail_report(tmp_path: Path):
+    """V053-767220f-1：假 docker build 拒絕不合法 tag 且建置失敗時，入口必須仍產出 overall=FAIL 的報告。"""
+    bundle, _ = _make_bundle(tmp_path / "bundle")
+    out = tmp_path / "out"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        """#!/usr/bin/env python3
+import re, sys
+args = sys.argv[1:]
+if not args:
+    sys.exit(0)
+cmd = args[0]
+if cmd == "info":
+    sys.exit(0)
+if cmd == "build":
+    for i, a in enumerate(args[:-1]):
+        if a == "-t":
+            tag = args[i + 1]
+            if not re.fullmatch(r"[a-z0-9]+([._-][a-z0-9]+)*", tag):
+                sys.stderr.write(f"ERROR: invalid tag {tag!r}: repository name must be lowercase\\n")
+                sys.exit(1)
+    sys.stderr.write("simulated build failure\\n")
+    sys.exit(1)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "TMPDIR": str(tmpdir)}
+    r = _run_sh(
+        "--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+        "--out", str(out), env=env,
+    )
+    assert r.returncode != 0, _tail(r)
+    assert "repository name must be lowercase" not in r.stderr, _tail(r)
+    rep_json = out / "testpilot-report.json"
+    rep_md = out / "testpilot-report.md"
+    assert rep_json.is_file(), f"docker build 失敗時未產出 JSON 報告：{_tail(r)}"
+    assert rep_md.is_file(), f"docker build 失敗時未產出 Markdown 報告：{_tail(r)}"
+    doc = json.loads(rep_json.read_text(encoding="utf-8"))
+    assert doc["overall"] == "FAIL", doc
+    assert any(st.get("name") == "build-testpilot" and st.get("rc") != 0 for st in doc.get("steps") or []), doc
+    assert doc.get("integrity_errors"), doc
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_767220f_2_dockerfile_chowns_swtest_home_recursively():
+    """V053-767220f-2：Dockerfile 必須建齊 .local/share 並遞迴 chown /var/lib/swtest，不留 root 擁有的 .local。"""
+    text = TP_DOCKERFILE.read_text(encoding="utf-8")
+    assert "/var/lib/swtest/.local/share" in text, "Dockerfile 缺少 /var/lib/swtest/.local/share"
+    assert "chown -R swtest:swtest /var/lib/swtest" in text, "Dockerfile 必須遞迴 chown -R swtest:swtest /var/lib/swtest"
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_767220f_2_container_runner_writes_sub_report_on_early_env_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-767220f-2：_build_env 等早段初始化拋例外時，容器執行器仍須寫出帶 run_id 與 runner_errors 的子報告。"""
+    runner = _load_container_runner_mod()
+    out_dir = tmp_path / "out"
+    run_root = tmp_path / "run-root"
+    monkeypatch.setattr(runner, "OUT_DIR", out_dir)
+    monkeypatch.setattr(runner, "RUN_ROOT", run_root)
+
+    def boom(_work: Path) -> dict[str, str]:
+        raise PermissionError(13, "Permission denied", "/var/lib/swtest/.local/share")
+
+    monkeypatch.setattr(runner, "_build_env", boom)
+    rc = runner.main(["--suite", "regression", "--shard", "regression", "--run-id", "run-early-err"])
+    assert rc != 0
+    sub_path = out_dir / "container-results-regression.json"
+    assert sub_path.is_file(), "早段初始化失敗時未寫出子報告"
+    doc = json.loads(sub_path.read_text(encoding="utf-8"))
+    assert doc.get("run_id") == "run-early-err", doc
+    assert any("PermissionError" in err for err in doc.get("runner_errors") or []), doc
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    "stale_file",
+    [
+        "container-results.json",
+        "container-results-regression.json",
+        "container-results-realhw.json",
+        "rm-topo-results.json",
+        "testpilot-report.md",
+    ],
+)
+def test_v053_767220f_3_refuses_stale_sub_reports_in_out_dir(tmp_path: Path, stale_file: str):
+    """V053-767220f-3：輸出目錄殘留任何舊子報告或舊報表時，入口必須在碰 docker 前直接拒跑（exit 2）。"""
+    bundle, _ = _make_bundle(tmp_path / "b")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / stale_file).write_text('{"observations": []}\n', encoding="utf-8")
+    r = _run_sh("--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable", "--out", str(out), "--dry-run")
+    assert r.returncode == 2, _tail(r)
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_767220f_3_aggregator_rejects_stale_run_id_and_nonzero_step(tmp_path: Path):
+    """V053-767220f-3：run_id 不符或缺少的子報告一律不採用；任一子步驟結束碼非 0 一律判 FAIL。"""
+    mod = _load_report_mod()
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+    good_subject = {
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+        "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+    }
+    stale_sub = tmp_path / "container-results-regression.json"
+    stale_sub.write_text(
+        json.dumps(
+            {
+                "run_id": "stale-run-000",
+                "shard": "regression",
+                "subject": good_subject,
+                "candidate_errors": [],
+                "runner_errors": [],
+                "observations": [
+                    {"id": "f1-limits-queryable", "status": "PASS", "reason_code": "", "reason": "", "duration_s": 0.5}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_stale = tmp_path / "out-stale"
+    rc_stale = mod.main([
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "regression",
+        "--case", "f1-limits-queryable",
+        "--input", str(stale_sub),
+        "--out", str(out_stale),
+        "--run-id", "fresh-run-111",
+        "--step", "container-regression=0",
+    ])
+    assert rc_stale == 1
+    rep_stale = json.loads((out_stale / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rep_stale["overall"] == "FAIL"
+    assert rep_stale["summary"]["passed"] == 0
+    assert rep_stale["summary"]["missing"] == 1
+    assert any("run_id" in e for e in rep_stale["integrity_errors"]), rep_stale["integrity_errors"]
+
+    # run_id 相符且全部 PASS，但子步驟 rc=1 → 仍必須 FAIL
+    fresh_sub = tmp_path / "container-results-fresh.json"
+    fresh_sub.write_text(
+        json.dumps(
+            {
+                "run_id": "fresh-run-222",
+                "shard": "regression",
+                "subject": good_subject,
+                "candidate_errors": [],
+                "runner_errors": [],
+                "observations": [
+                    {"id": "f1-limits-queryable", "status": "PASS", "reason_code": "", "reason": "", "duration_s": 0.5}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_step = tmp_path / "out-step"
+    rc_step = mod.main([
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "regression",
+        "--case", "f1-limits-queryable",
+        "--input", str(fresh_sub),
+        "--out", str(out_step),
+        "--run-id", "fresh-run-222",
+        "--step", "container-regression=1",
+    ])
+    assert rc_step == 1
+    rep_step = json.loads((out_step / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rep_step["overall"] == "FAIL"
+    assert any("container-regression" in e for e in rep_step["integrity_errors"]), rep_step["integrity_errors"]
+    # 報告必須寫明受測 commit 與 bundle 雜湊
+    md_step = (out_step / "testpilot-report.md").read_text(encoding="utf-8")
+    assert manifest["components"]["cli"]["sha256"][:16] in md_step
+    assert manifest["components"]["daemon"]["launcher"]["sha256"][:16] in md_step
+    assert rep_step.get("repo_commit"), rep_step
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_767220f_3_all_skipped_cases_never_pass_end_to_end(tmp_path: Path):
+    """審查第 2 項：全部案例略過（SKIP）時，即使 docker 回 0 也絕對不得得到 PASS。"""
+    bundle, manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    out = tmp_path / "out"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fp = manifest["components"]["daemon"]["code_fingerprint"]
+    daemon_sha = manifest["components"]["daemon"]["launcher"]["sha256"]
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+if not args or args[0] in ("info", "build", "rm", "image", "ps", "network"):
+    sys.exit(0)
+if args[0] == "run":
+    out_dir = None
+    run_id = ""
+    shard = ""
+    for i, a in enumerate(args):
+        if a == "--mount" and "target=/out" in args[i + 1]:
+            for part in args[i + 1].split(","):
+                if part.startswith("source="):
+                    out_dir = pathlib.Path(part.split("=", 1)[1])
+        elif a == "--run-id":
+            run_id = args[i + 1]
+        elif a == "--shard":
+            shard = args[i + 1]
+    assert out_dir is not None and run_id and shard
+    (out_dir / f"container-results-{{shard}}.json").write_text(
+        json.dumps({{
+            "run_id": run_id,
+            "shard": shard,
+            "subject": {{
+                "implementation": "rust",
+                "version": "0.5.2",
+                "code_fingerprint": {fp!r},
+                "image_sha256": {daemon_sha!r},
+            }},
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [
+                {{"id": "f1-limits-queryable", "status": "SKIP", "category": "environment", "reason_code": "simulated_skip", "reason": "略過測試", "duration_s": 0.1}}
+            ],
+        }}),
+        encoding="utf-8",
+    )
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "TMPDIR": str(tmpdir)}
+    r = _run_sh(
+        "--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+        "--out", str(out), env=env,
+    )
+    assert r.returncode != 0, _tail(r)
+    doc = json.loads((out / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert doc["overall"] == "FAIL", doc
+    assert doc["summary"]["skipped"] == 1
+    assert doc["summary"]["passed"] == 0
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_767220f_5_run_rm_topo_sets_unique_resource_tag_and_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-767220f-5：run_rm_topo 必須設定 16 位十六進位 SW_STAGE3_RESOURCE_TAG 與 DOCKER_LABEL，不退回 rhw<pid> 子字串清掃。"""
+    rm_mod = _load_rm_topo_mod()
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+    out = tmp_path / "out"
+    seen_env: dict[str, str | None] = {}
+
+    def fake_topo(ctx, topo: str):
+        seen_env["tag"] = os.environ.get("SW_STAGE3_RESOURCE_TAG")
+        seen_env["label"] = os.environ.get("DOCKER_LABEL")
+        # 寫入模擬的實測候選核對 JSON 行
+        measured = {
+            "implementation": "rust",
+            "version": "0.5.2",
+            "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+            "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+        }
+        ctx.note(f"{topo}.log", f"[serialwrap]   候選核對量測：{json.dumps(measured, sort_keys=True)}\n")
+        return rm_mod.harness.CaseResult("PASS", reason="ok")
+
+    monkeypatch.setattr(rm_mod.remote, "_run_candidate_topology", fake_topo)
+    # 封鎖真實 docker 呼叫（收尾 label 清理）
+    label_calls: list[list[str]] = []
+
+    def fake_subproc_run(argv, *args, **kwargs):
+        label_calls.append([str(a) for a in argv])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(rm_mod.subprocess, "run", fake_subproc_run)
+
+    rc = rm_mod.main([
+        "--bundle", str(bundle),
+        "--out", str(out),
+        "--image-tag", "sw-v053-tp-test-rt-img",
+        "--container-prefix", "sw-v053-tp-test-rt",
+        "--network-prefix", "sw-v053-tp-test-net",
+        "--case", "rm-topo-direct",
+        "--run-id", "run-rm-55",
+    ])
+    assert rc == 0
+    assert seen_env["tag"] and re.fullmatch(r"[0-9a-f]{16}", seen_env["tag"]), seen_env
+    assert seen_env["label"] == "sw.v053.tp.run_id=run-rm-55", seen_env
+    # label 清理不得使用 --filter name=
+    assert all("--filter" not in cmd or any(a.startswith("label=sw.v053.tp.run_id=run-rm-55") for a in cmd) for cmd in label_calls), label_calls
+    sub = json.loads((out / "rm-topo-results.json").read_text(encoding="utf-8"))
+    assert sub["run_id"] == "run-rm-55"
+    assert sub["subject"]["code_fingerprint"] == manifest["components"]["daemon"]["code_fingerprint"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_767220f_8_run_rm_topo_does_not_copy_manifest_subject_when_unmeasured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V053-767220f-8：rm-topo 失敗或未印出實際量測身分時，不得從 manifest 抄寫 subject 假裝已量測。"""
+    rm_mod = _load_rm_topo_mod()
+    bundle, _ = _make_bundle(tmp_path / "b", version="0.5.2")
+    out = tmp_path / "out"
+
+    def fake_fail_topo(ctx, topo: str):
+        ctx.note(f"{topo}.log", "[serialwrap] FAIL: cmd stdout mismatch\n")
+        return rm_mod.harness.CaseResult("FAIL", reason="stdout mismatch", category="test", reason_code="topo_fail")
+
+    monkeypatch.setattr(rm_mod.remote, "_run_candidate_topology", fake_fail_topo)
+    monkeypatch.setattr(
+        rm_mod.subprocess,
+        "run",
+        lambda argv, *a, **k: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+    )
+    rc = rm_mod.main([
+        "--bundle", str(bundle),
+        "--out", str(out),
+        "--image-tag", "sw-v053-tp-test-rt-img",
+        "--container-prefix", "sw-v053-tp-test-rt",
+        "--network-prefix", "sw-v053-tp-test-net",
+        "--case", "rm-topo-direct",
+        "--run-id", "run-rm-fail",
+    ])
+    assert rc == 0
+    sub = json.loads((out / "rm-topo-results.json").read_text(encoding="utf-8"))
+    assert sub["subject"] == {}, f"未量測到 live daemon 卻從 manifest 抄寫了 subject：{sub['subject']}"
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_767220f_5_label_cleanup_preserves_bystander_containers_and_networks(tmp_path: Path):
+    """審查第 3 項：同時存在其他專案／同前綴容器與網路時，清理只刪自己帶標籤的資源，別人完全不受影響。"""
+    bundle, _ = _make_bundle(tmp_path / "bundle")
+    out = tmp_path / "out"
+    state_file = tmp_path / "docker-state.json"
+    bystander_containers = {
+        "thala-runtime": {"label": "other=1"},
+        "sw-v053-tp-other-box": {"label": "sw.v053.tp.run_id=other-run"},
+        "sw-rt-uart1-rhw1234": {"label": ""},
+    }
+    bystander_networks = {
+        "net_agent_pull_586234": {"label": ""},
+        "net_gw_3426812": {"label": ""},
+        "sw-v053-tp-other-net": {"label": "sw.v053.tp.run_id=other-run"},
+    }
+    state_file.write_text(
+        json.dumps({"containers": bystander_containers, "networks": bystander_networks, "calls": []}),
+        encoding="utf-8",
+    )
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+sf = pathlib.Path({str(state_file)!r})
+st = json.loads(sf.read_text(encoding="utf-8"))
+args = sys.argv[1:]
+st["calls"].append(args)
+rc = 0
+if args[:1] == ["info"] or args[:1] == ["build"]:
+    pass
+elif args[:1] == ["run"]:
+    name = ""
+    label = ""
+    for i, a in enumerate(args[:-1]):
+        if a == "--name": name = args[i + 1]
+        elif a == "--label": label = args[i + 1]
+    if name:
+        st["containers"][name] = {{"label": label}}
+    if label:
+        # 同時模擬本輪產生的附帶容器與網路（不在 CREATED_CONTAINERS 名單內），驗證標籤清掃會一併清掉。
+        st["containers"]["sw-v053-tp-child-aux"] = {{"label": label}}
+        st["networks"]["sw-v053-tp-child-net"] = {{"label": label}}
+    rc = 1  # 模擬容器異常退出，觸發清理
+elif args[:2] == ["ps", "-aq"]:
+    flt = args[-1] if "--filter" in args else ""
+    if flt.startswith("label="):
+        want = flt.split("=", 1)[1]
+        for k, v in st["containers"].items():
+            if v.get("label") == want:
+                print(k)
+    elif flt.startswith("name="):
+        sys.stderr.write("FORBIDDEN_SUBSTRING_FILTER\\n")
+        rc = 99
+elif args[:2] == ["rm", "-f"]:
+    for name in args[2:]:
+        st["containers"].pop(name, None)
+elif args[:3] == ["network", "ls", "-q"]:
+    flt = args[-1] if "--filter" in args else ""
+    if flt.startswith("label="):
+        want = flt.split("=", 1)[1]
+        for k, v in st["networks"].items():
+            if v.get("label") == want:
+                print(k)
+    elif flt.startswith("name="):
+        sys.stderr.write("FORBIDDEN_SUBSTRING_FILTER\\n")
+        rc = 99
+elif args[:2] == ["network", "rm"]:
+    for name in args[2:]:
+        st["networks"].pop(name, None)
+sf.write_text(json.dumps(st), encoding="utf-8")
+sys.exit(rc)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "TMPDIR": str(tmpdir)}
+    r = _run_sh(
+        "--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+        "--out", str(out), env=env,
+    )
+    assert r.returncode != 0, _tail(r)
+    assert "FORBIDDEN_SUBSTRING_FILTER" not in r.stderr, _tail(r)
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
+    # 必須有以 --label sw.v053.tp.run_id=... 啟動與標籤清理，不得只靠名稱
+    run_calls = [c for c in final_state["calls"] if c[:1] == ["run"]]
+    assert run_calls and any(
+        c[i] == "--label" and c[i + 1].startswith("sw.v053.tp.run_id=")
+        for c in run_calls
+        for i in range(len(c) - 1)
+    ), final_state["calls"]
+    assert any(
+        c[:2] == ["ps", "-aq"] and any(a.startswith("label=sw.v053.tp.run_id=") for a in c)
+        for c in final_state["calls"]
+    ), final_state["calls"]
+    assert any(
+        c[:3] == ["network", "ls", "-q"] and any(a.startswith("label=sw.v053.tp.run_id=") for a in c)
+        for c in final_state["calls"]
+    ), final_state["calls"]
+    # 別人的容器與網路一個都沒少，且我方所有帶標籤的容器與網路都已清乾淨
+    assert final_state["containers"] == bystander_containers, final_state["containers"]
+    assert final_state["networks"] == bystander_networks, final_state["networks"]
+    assert list(tmpdir.glob("sw-v053-tp-work.*")) == []
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_remote_tunnel_script_supports_docker_label_on_containers_and_networks():
+    """remote_tunnel_test.sh 必須支援 DOCKER_LABEL 並套用於 docker network create 與 docker run。"""
+    text = (REPO / "tools" / "docker" / "remote_tunnel_test.sh").read_text(encoding="utf-8")
+    assert "DOCKER_LABEL" in text
+    assert "--label" in text
+    assert "候選核對量測" in text
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_767220f_7_default_out_dir_is_outside_repo_worktree(tmp_path: Path):
+    """V053-767220f-7：不指定 --out 時，預設輸出路徑必須在 repo 工作樹之外（使用 TMPDIR），不得弄髒工作樹。"""
+    bundle, _ = _make_bundle(tmp_path / "b")
+    tmpdir = tmp_path / "my-tmp"
+    tmpdir.mkdir()
+    r = _run_sh(
+        "--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+        "--dry-run", env={"TMPDIR": str(tmpdir)},
+    )
+    assert r.returncode == 0, _tail(r)
+    assert str(REPO / "evidence") not in r.stdout, r.stdout
+    assert str(tmpdir.resolve()) in r.stdout, r.stdout
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_767220f_9_container_runner_rejects_unexpected_env_unsupported_and_bad_overall(tmp_path: Path):
+    """V053-767220f-9：固定容器內若案例被 plugin 排除但不在 CONTAINER_UNSUPPORTED_REASONS，必須判 FAIL。"""
+    runner = _load_container_runner_mod()
+    rep = tmp_path / "report.json"
+    rep.write_text(
+        json.dumps({
+            "overall": "FAIL",
+            "results": [],
+            "excluded": [
+                {"id": "p0-console-raw", "kind": "env_unsupported", "reason_code": "cap_missing:tmux", "reason": "缺少 tmux"},
+                {"id": "p1-hp-cycle", "kind": "env_unsupported", "reason_code": "env_unsupported:usbipd", "reason": "需要 usbipd"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    obs, rep_overall = runner._parse_plugin_report(rep)
+    assert rep_overall == "FAIL"
+    by_id = {row["id"]: row for row in obs}
+    assert by_id["p0-console-raw"]["status"] == "FAIL", by_id["p0-console-raw"]
+    assert by_id["p0-console-raw"]["reason_code"] == "unexpected_env_unsupported"
+    assert by_id["p1-hp-cycle"]["status"] == "ENV_UNSUPPORTED", by_id["p1-hp-cycle"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_767220f_10_container_runner_prefers_bundle_profiles_and_verifies_sha(tmp_path: Path):
+    """V053-767220f-10：優先讀取候選包內的 profiles，並比對 manifest 的 assets.profiles_sha256。"""
+    runner = _load_container_runner_mod()
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from sw_core import release_manifest as rm  # noqa: PLC0415
+
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+    prof_dir = bundle / "py" / "sw_core" / "assets" / "profiles"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "default.yaml").write_text("profiles:\n  prpl-template:\n    platform: prpl\n", encoding="utf-8")
+    good_sha = rm.tree_sha256(str(prof_dir))
+    manifest["components"]["assets"] = {"profiles_sha256": good_sha}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    default_yaml, asset_meta, errs = runner._resolve_bundle_profiles(bundle)
+    assert default_yaml == prof_dir / "default.yaml"
+    assert asset_meta["profiles_source"] == "bundle:py"
+    assert asset_meta["profiles_tree_sha256"] == good_sha
+    assert errs == []
+
+    # 竄改 bundle 內的 default.yaml → 必須抓出與 manifest.assets.profiles_sha256 不符
+    (prof_dir / "default.yaml").write_text("profiles:\n  tampered: {}\n", encoding="utf-8")
+    _, _, bad_errs = runner._resolve_bundle_profiles(bundle)
+    assert bad_errs, "竄改候選包 profiles 卻未檢出 profiles_sha256 不符"
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_fake_board_strip_cpr_queries_and_bounded_wire_drop(monkeypatch: pytest.MonkeyPatch):
+    """假板過濾 ash 游標查詢（含跨 chunk 切分），且無讀者時 _write_wire 有界丟棄不無限卡鎖（V053-767220f-11）。"""
+    fb = _load_fake_board_mod()
+    out1, pend1 = fb.strip_cpr_queries(b"root@prplOS:/# \x1b[")
+    assert out1 == b"root@prplOS:/# "
+    assert pend1 == b"\x1b["
+    out2, pend2 = fb.strip_cpr_queries(b"6nhello\x1b[31mred\x1b[6n", pend1)
+    assert out2 == b"hello\x1b[31mred"
+    assert pend2 == b""
+
+    # 測試 _write_wire 遇到持續 BlockingIOError（無讀者）時有界返回，不無限阻塞持鎖
+    board = fb.FakeBoard.__new__(fb.FakeBoard)
+    board._wire_master = 999
+    board._stop = fb.threading.Event()
+    board._wire_write_lock = fb.threading.Lock()
+    board._rx_pacer = fb.BaudPacer(baud=115200, burst_bytes=1024, clock=lambda: 0.0, sleeper=lambda _: None)
+
+    writes = 0
+
+    def always_block(_fd: int, _buf: object) -> int:
+        nonlocal writes
+        writes += 1
+        raise BlockingIOError(11, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(fb.os, "write", always_block)
+    monkeypatch.setattr(fb.select, "select", lambda r, w, x, t=None: ([], [], []))
+    board._write_wire(b"noise-without-reader\n")
+    assert 1 <= writes <= 10, f"無讀者時應有界放棄而非無限重試：{writes}"
+    assert not board._wire_write_lock.locked()
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_uart_harness_uses_real_echo_without_exec_prefix():
+    """rm-topo 假 target 回顯不得帶 EXEC: 前綴（對齊 E-1 與 BC-22）。"""
+    text = (REPO / "tools" / "docker" / "uart_harness.py").read_text(encoding="utf-8")
+    assert 'EXEC:{cmd}' not in text
+    assert '"{cmd}\\r\\nRESULT:{cmd}:OK\\r\\nroot@prplOS:/# "' in text
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_p1_con_busy_completes_line_before_interactive_open_for_bc27(monkeypatch: pytest.MonkeyPatch):
+    """BC-27：p1-con-busy 必須先補 Enter 結束輸入行再呼叫 interactive-open，專驗 60s human_active 視窗。"""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from realhw.cases import p1_console  # noqa: PLC0415
+
+    monkeypatch.setattr(p1_console.time, "sleep", lambda _s: None)
+    events: list[tuple[str, str]] = []
+
+    class FakeHuman:
+        def open(self, _com: str) -> None:
+            events.append(("open", _com))
+
+        def send_text(self, text: str) -> None:
+            events.append(("text", text))
+
+        def send_key(self, key: str) -> None:
+            events.append(("key", key))
+
+        def close(self) -> None:
+            events.append(("close", ""))
+
+    class FakeSw:
+        def run(self, *args: str) -> dict[str, Any]:
+            events.append(("sw", " ".join(args[:2])))
+            if args[:2] == ("session", "interactive-open"):
+                return {"ok": False, "error_code": "SESSION_INTERACTIVE_BUSY"}
+            return {"ok": True}
+
+    ctx = SimpleNamespace(human=lambda *_a: FakeHuman(), sw=FakeSw(), note=lambda *_a: None)
+    res = p1_console.p1_con_busy(ctx)
+    assert res.verdict == "PASS"
+    idx_text = next(i for i, e in enumerate(events) if e[0] == "text")
+    idx_open = next(i for i, e in enumerate(events) if e == ("sw", "session interactive-open"))
+    assert ("key", "Enter") in events[idx_text:idx_open], f"送出 interactive-open 前未補 Enter：{events}"
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_p1_ho_cycle_waits_for_external_holder_pid_exit(monkeypatch: pytest.MonkeyPatch):
+    """p1-ho-cycle 結束外部 minicom 時必須等 pane_pid 實際退出，不寫死 sleep(2)。"""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from realhw.cases import p1_handoff  # noqa: PLC0415
+
+    assert hasattr(p1_handoff, "_wait_pid_exit")
+    waited: list[str] = []
+    monkeypatch.setattr(p1_handoff.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(p1_handoff, "_wait_pid_exit", lambda pid, timeout_s=10.0: waited.append(pid))
+
+    class FakeTmux:
+        def name(self, tag: str) -> str:
+            return f"ses-{tag}"
+
+        def new(self, _ses: str, _cmd: str) -> None:
+            pass
+
+        def pane_pid(self, _ses: str) -> str:
+            return "42424"
+
+        def kill(self, _ses: str) -> None:
+            pass
+
+    attach_calls = 0
+
+    class FakeSw:
+        def session(self, _com: str) -> dict[str, Any]:
+            return {"attached_real_path": "/dev/pts/9"}
+
+        def run(self, *args: str) -> dict[str, Any]:
+            nonlocal attach_calls
+            if args[:2] == ("device", "release"):
+                return {"ok": True}
+            if args[:2] == ("device", "attach"):
+                attach_calls += 1
+                if attach_calls == 1:
+                    return {"ok": False, "error_code": "DEVICE_STILL_HELD"}
+                return {"ok": True}
+            return {"ok": True}
+
+        def wait_state(self, _com: str, _want: str, timeout_s: float = 60.0) -> bool:
+            return True
+
+    ctx = SimpleNamespace(
+        cfg={"timeouts": {"ready_wait_s": 5}},
+        tmux=FakeTmux(),
+        sw=FakeSw(),
+        note=lambda *_a: None,
+    )
+    res = p1_handoff.p1_ho_cycle(ctx)
+    assert res.verdict == "PASS"
+    assert waited == ["42424"], waited
