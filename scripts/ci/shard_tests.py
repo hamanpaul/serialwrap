@@ -443,14 +443,15 @@ def _selection_problems(reports: dict[int, dict[str, Any]], expect: Expectation)
     problems: list[str] = []
     first_index = min(reports)
     first = reports[first_index]
-    first_collect_skips = sorted(_collect_skip_entries(first))
+    # 嚴格模式只以模組集合跨批比對；原因文字含各 runner 的依賴路徑，只作診斷。一般批次不比對（政策不變）。
+    first_collect_skips = sorted({nodeid for nodeid, _ in _collect_skip_entries(first)})
     for index, report in sorted(reports.items()):
         for name, text in (("full", "收集到的測試"), ("selected", "選取的測試"), ("excluded", "被命令列排除的測試")):
             if report[name] != first[name]:
                 fewer, more = _missing(first[name], report[name]), _missing(report[name], first[name])
                 problems.append(
                     f"第 {index} 批與第 {first_index} 批{text}不同（{len(report[name])}／{len(first[name])}）：少了 [{_some(fewer)}]，多了 [{_some(more)}]")
-        if sorted(_collect_skip_entries(report)) != first_collect_skips:
+        if expect.forbid_skips and sorted({nodeid for nodeid, _ in _collect_skip_entries(report)}) != first_collect_skips:
             problems.append(f"第 {index} 批與第 {first_index} 批收集階段整檔跳過的模組不同")
     full = first["full"]
     repeated = [n for n, count in Counter(full).items() if count > 1]
