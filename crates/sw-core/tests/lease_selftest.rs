@@ -1281,6 +1281,15 @@ fn log_capture_dir_not_creatable_is_exception() {
 
 #[test]
 fn selftest_probe_drain_race_golden() {
+    // 規則甲：本測試以微秒級的實時錯開，高頻命中「probe 提交」與「drain」的競態視窗，並要求兩條路徑都真的出現。
+    // actor／TX 每筆處理前延遲 N ms 之後，兩個事件不再於同一個實時視窗內交錯（實測 actor=30 為 committed=1000
+    // refused=0），目的與注入互斥；判準（兩條路徑皆須出現）不改。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Actor, sw_pal::fakes::settle::DelayPoint::Tx],
+        "以微秒級實時錯開命中 probe 提交與 drain 的競態視窗；actor／TX 被延遲後視窗消失，只剩單一路徑",
+    ) {
+        return;
+    }
     // R5 審查後續：drain（release）與 probe 提交競態——結果只有「probe 已提交（回 nonce 結果）」或
     // 「零 TX＋golden 碼（拒絕訊息使用實際 shell frame 長度）」兩種。
     let golden_text = std::fs::read_to_string(repo_path("contracts/golden/selftest_refused.json"))

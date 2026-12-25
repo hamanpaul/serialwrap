@@ -73,6 +73,14 @@ struct FloodControlObservation {
 
 const FLOOD_PAYLOAD_BYTE: u8 = b'f';
 
+/// 按鍵到回顯的路徑上會被注入延遲的執行緒（規則甲的登記範圍；event matcher 不在路徑上）。
+const KEYSTROKE_PATH_POINTS: [sw_pal::fakes::settle::DelayPoint; 4] = [
+    sw_pal::fakes::settle::DelayPoint::Actor,
+    sw_pal::fakes::settle::DelayPoint::Reader,
+    sw_pal::fakes::settle::DelayPoint::Tx,
+    sw_pal::fakes::settle::DelayPoint::Hub,
+];
+
 fn count_flood_payload_bytes(tx_after_flood: &[u8]) -> usize {
     tx_after_flood.iter().filter(|&&b| b == FLOOD_PAYLOAD_BYTE).count()
 }
@@ -541,6 +549,14 @@ fn evaluate_keystroke_echo_verdict(
 
 #[test]
 fn console_keystroke_echo_p99_under_10ms() {
+    // 規則甲：本測試量的就是按鍵→UART→回顯的 p99 延遲（門檻 10 ms，不改）。按鍵路徑上的 actor、reader、tx、hub
+    // 每筆處理前各延遲 N ms，量到的延遲必然超過門檻；event matcher 不在這條路徑上，注入它仍照常執行。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &KEYSTROKE_PATH_POINTS,
+        "量的是按鍵到回顯的 p99 延遲（10 ms 門檻）；按鍵路徑上的執行緒每筆都被延遲",
+    ) {
+        return;
+    }
     let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let c1 = rig.attach_pty_console("c1");
@@ -708,11 +724,32 @@ fn console_echo_sample_rejects_local_echo() {
     let before = c2.written_len();
     let r = echo_sample(&rig, &c2, b'z', Duration::from_millis(300));
     assert!(r.is_err(), "line mode 本地回顯不得通過：{r:?}");
-    assert!(c2.written()[before..].contains(&b'z'), "line editor 確實本地回顯（負對照前提）");
+    // 本地回顯由 hub 寫給 console，注入延遲下會晚於上面的 300 ms 取樣期限才到；等這個明確事件發生再判定
+    // （自最後一次進展起算的安全網：console 寫出位元組數有變動即重算）。
+    let mut seen = c2.written_len();
+    let mut stall_deadline = Instant::now() + RIG_WAIT;
+    let hard = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+    while !c2.written()[before..].contains(&b'z') {
+        let now = Instant::now();
+        if c2.written_len() != seen {
+            seen = c2.written_len();
+            stall_deadline = (now + RIG_WAIT).min(hard);
+        }
+        assert!(now < stall_deadline, "line editor 確實本地回顯（負對照前提）：{RIG_WAIT:?} 內沒有進展");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]
 fn console_input_flood_keeps_control_latency() {
+    // 規則甲：本測試量的是輸入洪流下 get_state 的 p99 延遲（20 ms 門檻，不改）；actor 每筆處理前延遲 N ms，
+    // 控制要求的回應時間必然超過門檻。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Actor],
+        "量的是輸入洪流下 get_state 的 p99 延遲（20 ms 門檻）；actor 每筆都被延遲",
+    ) {
+        return;
+    }
     let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let instrumented = is_coverage_instrumented();
     let obs = run_console_input_flood_probe(100, instrumented);

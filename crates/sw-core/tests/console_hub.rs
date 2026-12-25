@@ -68,6 +68,14 @@ fn greeting_written_before_any_fanout_bytes() {
 
 #[test]
 fn slow_console_does_not_block_reader_or_other_console() {
+    // 規則甲：本測試量的是 384 塊（3 MiB）洪流下 reader 不被阻塞，並核對 hub 收下與丟棄的總數；hub 每筆延遲 100 ms 時
+    // 光是清空 256 塊的 rx 佇列就要 25 秒以上，洪流的前提（佇列在 reader 推完之前就已吃滿）已不成立。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Hub],
+        "量的是 hub 吞吐下 reader 不阻塞的洪流（384 塊）；hub 每筆延遲 100 ms 時清空 rx 佇列需 25 秒以上",
+    ) {
+        return;
+    }
     let t = HubHarness::pty("COM0");
     let slow = t.adopt_pty_with(FakeIo::stalled()); // try_write 永遠 Ok(0)
     let fast = t.adopt_pty_with(FakeIo::unbounded());
@@ -90,6 +98,14 @@ fn slow_console_does_not_block_reader_or_other_console() {
 #[test]
 fn full_mailbox_pauses_reading_without_blocking_hub() {
     // D-17(1)
+    // 規則甲：本測試量的是 data lane 塞住時 hub 仍在 500 ms 內處理 critical 關閉；hub 每筆延遲 100 ms 時，
+    // 輸入事件逐筆處理的耗時本身就超過該門檻，且 pending 要 64 筆才會出現「session mailbox 已滿」警告。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Hub],
+        "量的是 hub 在 500 ms 內處理 critical 關閉的延遲；hub 每筆延遲 100 ms 時必然超過",
+    ) {
+        return;
+    }
     let t = HubHarness::tcp("COM0");
     t.hub.cmd.try_send(HubCmd::StartListener).unwrap();
     t.settle();
@@ -555,16 +571,15 @@ fn fill_pending(t: &HubHarness) -> sw_pal::fakes::console::FakeConsoleRef {
     let c = t.fake.connect();
     t.settle();
     t.block_mailbox(true);
-    for _ in 0..200 {
+    // 每次只推一個位元組並等 pending 多一筆：hub 慢（含注入延遲）時，連續推入的位元組會被同一次讀取合併成一筆事件，
+    // 固定間隔推 200 次湊不滿 64 筆。pending 滿了之後再多推的位元組留在 fd 裡（hub 暫停讀取，背壓留在 OS）。
+    let cap = sw_proto::constants::CONSOLE_HUB_PENDING_EVENTS as u64;
+    for want in 1..=cap {
         c.push_input(b"k");
-        std::thread::sleep(Duration::from_millis(1));
+        t.wait_pending_at_least(want);
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while t.status().pending.load(Ordering::Acquire)
-        < sw_proto::constants::CONSOLE_HUB_PENDING_EVENTS as u64
-    {
-        assert!(Instant::now() < deadline, "pending 未滿");
-        std::thread::sleep(Duration::from_millis(2));
+    for _ in 0..(200 - cap) {
+        c.push_input(b"k");
     }
     c
 }
