@@ -620,3 +620,150 @@ def test_rc_assets_reject_symbols_from_another_build(tmp_path: Path, platform: s
         _assets().validate_assets(
             tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit="a" * 40, assets_dir=assets
         )
+
+
+# ---------------------------------------------------------------- G2：Windows 路徑前置檢查與雙 zip 互異
+
+
+MKBUNDLE_WINDOWS_PY = ROOT / "scripts" / "rust" / "mkbundle_windows.py"
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _run_win_helper(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", "-B", str(MKBUNDLE_WINDOWS_PY), *args],
+        cwd=cwd or ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.memory_only
+def test_g2_mkbundle_windows_checks_all_paths_before_any_delete_or_write() -> None:
+    """G2：mkbundle-windows.ps1 必須在第一次 Remove-Item／New-Item／Set-Content 前呼叫 check-paths 完成全部路徑與所有權檢查。"""
+    code = _code(MKBUNDLE_WINDOWS.read_text(encoding="utf-8-sig"))
+    assert "'check-paths'" in code, "mkbundle-windows.ps1 必須呼叫 mkbundle_windows.py check-paths"
+    check_pos = code.index("'check-paths'")
+    for mutating in ("Remove-Item", "New-Item", "Set-Content"):
+        first_mut = code.index(mutating)
+        assert check_pos < first_mut, f"check-paths 必須在任何 {mutating} 之前執行（check={check_pos}, {mutating}={first_mut}）"
+    for flag in ("'--out'", "'--symbols-out'", "'--source-root'", "'--zip-path'", "'--symbols-zip-path'"):
+        assert flag in code, f"check-paths 呼叫缺少 {flag}"
+
+
+@pytest.mark.process_rpc
+def test_g2_check_paths_rejects_overlap_zip_collision_and_input_tree_preserving_files(tmp_path: Path) -> None:
+    """G2(a)(b)(c)(d)：相等、包含、雙 zip 同路徑（含大小寫與 ./..）、輸出在輸入樹內與所有權不符皆拒絕，既有檔不變。"""
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "VERSION").write_text("0.5.3\n", encoding="utf-8")
+
+    out = tmp_path / "candidate"
+    out.mkdir()
+    (out / ".mkbundle-owner").write_text("mkbundle-windows.ps1\n", encoding="utf-8")
+    (out / "keep.bin").write_bytes(b"existing-candidate-bytes")
+
+    foreign_sym = tmp_path / "foreign-symbols"
+    foreign_sym.mkdir()
+    (foreign_sym / "user-data.txt").write_bytes(b"do-not-delete")
+
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    (prebuilt / "serialwrap.exe").write_bytes(b"exe")
+
+    before_out = _snapshot_tree(out)
+    before_foreign = _snapshot_tree(foreign_sym)
+    before_source = _snapshot_tree(source)
+
+    # (a) SymbolsOut 等於 Out（含 . 路徑差異）
+    for sym in (str(out), f"{out}/.", f"{out}/sub/.."):
+        res = _run_win_helper("check-paths", "--out", str(out), "--symbols-out", sym, "--source-root", str(source))
+        assert res.returncode == 1 and "SymbolsOut" in res.stderr, f"G2(a) SymbolsOut={sym} 必須以路徑檢查失敗：{res.stderr}"
+    # (b) SymbolsOut 在 Out 之下，以及 Out 在 SymbolsOut 之下
+    res_sub = _run_win_helper("check-paths", "--out", str(out), "--symbols-out", str(out / "debug"), "--source-root", str(source))
+    assert res_sub.returncode == 1 and "SymbolsOut" in res_sub.stderr, res_sub.stderr
+    res_parent = _run_win_helper("check-paths", "--out", str(out / "inner"), "--symbols-out", str(out), "--source-root", str(source))
+    assert res_parent.returncode == 1 and "SymbolsOut" in res_parent.stderr, res_parent.stderr
+    # 所有權：Out 有 marker 但 SymbolsOut 無 marker
+    res_own = _run_win_helper("check-paths", "--out", str(out), "--symbols-out", str(foreign_sym), "--source-root", str(source))
+    assert res_own.returncode == 1 and ".mkbundle-owner" in res_own.stderr, res_own.stderr
+
+    # (c) 兩個 zip 解析為同一路徑（Windows 大小寫、.、..、正反斜線差異）
+    good_sym = tmp_path / "candidate-debug"
+    for z1, z2 in (
+        (str(tmp_path / "dist" / "out.zip"), str(tmp_path / "dist" / "out.zip")),
+        (str(tmp_path / "dist" / "Out.ZIP"), str(tmp_path / "dist" / "." / "sub" / ".." / "out.zip")),
+        (r"C:\dist\Serialwrap.zip", r"c:/dist/./nested/../serialwrap.ZIP"),
+    ):
+        extra = ["--no-fs-check"] if z1.startswith("C:") else []
+        res_zip = _run_win_helper(
+            "check-paths", "--out", str(out), "--symbols-out", str(good_sym),
+            "--source-root", str(source), "--zip-path", z1, "--symbols-zip-path", z2, *extra,
+        )
+        assert res_zip.returncode == 1 and "同一路徑" in res_zip.stderr, f"G2(c) ({z1!r}, {z2!r})：{res_zip.stderr}"
+
+    # (d) 輸出在輸入樹內（Out、SymbolsOut、ZipPath、SymbolsZipPath 落在 SourceRoot 或 PrebuiltBinDir 內，或 Out 包含 SourceRoot）
+    bad_in_tree_cases = [
+        ("--out", str(source / "out"), "--symbols-out", str(good_sym)),
+        ("--out", str(out), "--symbols-out", str(source / "sym")),
+        ("--out", str(out), "--symbols-out", str(good_sym), "--zip-path", str(source / "a.zip")),
+        ("--out", str(out), "--symbols-out", str(good_sym), "--symbols-zip-path", str(source / "b.zip")),
+        ("--out", str(prebuilt / "out"), "--symbols-out", str(good_sym), "--prebuilt-bin-dir", str(prebuilt)),
+        ("--out", str(tmp_path), "--symbols-out", str(good_sym)),
+        ("--out", str(out), "--symbols-out", str(good_sym), "--zip-path", str(out / "inside.zip")),
+        ("--out", str(out), "--symbols-out", str(good_sym), "--symbols-zip-path", str(good_sym / "inside.zip")),
+    ]
+    for case_args in bad_in_tree_cases:
+        res_in = _run_win_helper("check-paths", "--source-root", str(source), *case_args)
+        assert res_in.returncode == 1, f"G2(d) {case_args} 必須拒絕：{res_in.stderr}"
+
+    # 所有被拒絕的呼叫後，既有目錄檔案內容原封不動
+    assert _snapshot_tree(out) == before_out
+    assert _snapshot_tree(foreign_sym) == before_foreign
+    assert _snapshot_tree(source) == before_source
+
+    # 正向對照：合法互異路徑應通過
+    ok = _run_win_helper(
+        "check-paths", "--out", str(out), "--symbols-out", str(good_sym), "--source-root", str(source),
+        "--prebuilt-bin-dir", str(prebuilt),
+        "--zip-path", str(tmp_path / "dist" / "bundle.zip"),
+        "--symbols-zip-path", str(tmp_path / "dist" / "bundle-debug.zip"),
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+
+@pytest.mark.process_rpc
+def test_g2_cmd_zip_refuses_overwrite_and_output_inside_input_tree(tmp_path: Path) -> None:
+    """G2(c)(d)／FR-proto-08：cmd_zip 拒絕覆寫既有 zip、拒絕輸出位於輸入樹內，失敗時保留既有檔案內容。"""
+    bundle = tmp_path / "serialwrap-0.5.3-windows-x86_64"
+    bundle.mkdir()
+    (bundle / "hello.txt").write_bytes(b"bundle-content")
+    symbols = tmp_path / "serialwrap-0.5.3-windows-x86_64-debug"
+    symbols.mkdir()
+    (symbols / "example.exe.debug").write_bytes(b"debug-content")
+
+    # 1. 同路徑呼叫兩次：第一次交付安裝包，第二次必須拒絕覆寫且保留安裝包內容
+    target_zip = tmp_path / "dist" / "same.zip"
+    first = _run_win_helper("zip", "--bundle-root", str(bundle), "--output", str(target_zip))
+    assert first.returncode == 0, first.stdout + first.stderr
+    first_bytes = target_zip.read_bytes()
+    second = _run_win_helper("zip", "--bundle-root", str(symbols), "--output", str(target_zip))
+    assert second.returncode != 0, "第二次寫同一 zip 路徑必須拒絕覆寫"
+    assert target_zip.read_bytes() == first_bytes, "拒絕覆寫時不得改動或刪除既有 zip"
+    assert sorted(p.name for p in target_zip.parent.iterdir()) == ["same.zip"]
+
+    # 2. 輸出位於輸入樹內：拒絕且保留既有檔
+    inside_zip = bundle / "nested.zip"
+    inside_zip.write_bytes(b"keep-inside")
+    res_inside = _run_win_helper("zip", "--bundle-root", str(bundle), "--output", str(inside_zip))
+    assert res_inside.returncode != 0, "輸出 zip 位於 bundle_root 內必須拒絕"
+    assert inside_zip.is_file() and inside_zip.read_bytes() == b"keep-inside"
