@@ -864,23 +864,39 @@ fn i326_l4_presend_check_after_manual_probe_result() {
 
 /// 審查 V053-6705151-1（L3＋L4、L2）：鎖定中同一塊 RX 先有 kernel 訊息、處理完尾行又是 bootloader 尾行（U-Boot 的 `echo`
 /// 印出 `Starting kernel`；或 kernel 訊息之後板子又重開機回到 bootloader，單次 UART read 合成一塊）→ 維持鎖定（等同解除
-/// 後在同一塊 RX 內立即再鎖定），`last_error` 不在兩個值之間來回；之後打到一半的命令零 TX。
+/// 後在同一塊 RX 內立即再鎖定），`last_error` 不在兩個值之間來回；之後打到一半的命令零 TX。另一格以還沒收到尾端空白的
+/// 半行 `=>` 結尾。
 ///
-/// 改壞 `quiet_gate::bootloader_exit_evidence`（把「尾行是 bootloader 尾行就不算證據」移回 kernel 訊息判斷之後）即紅：
-/// 同一塊 RX 內先解除為 PROMPT_UNAVAILABLE、再由 L4 鎖回，`last_error` 來回一次（觀察者記到兩次變更）。
+/// 改壞 `quiet_gate::bootloader_exit_evidence`：把「尾行是 bootloader 尾行」與「bootloader 命令回顯」兩項排除一起移回
+/// kernel 訊息判斷之後即紅（同一塊 RX 內先解除為 PROMPT_UNAVAILABLE、再由 L4 鎖回，觀察者記到兩次變更）；只移前者由半行
+/// `=>` 那格轉紅（沒有尾端空白，命令回顯的排除接不住）；只移後者這支仍綠（`=> `、`U-Boot> ` 由前者接住），改由
+/// [`i326_l3_kernel_message_then_prompt_with_keystroke_in_window_stays_locked`] 轉紅。
 #[test]
 fn i326_l4_single_chunk_kernel_message_then_bootloader_tail_stays_locked() {
-    type Cell = (fn() -> Stuck, &'static [u8]);
-    let cells: [(String, Cell); 3] = [
+    type Cell = (fn() -> Stuck, &'static [u8], &'static [u8]);
+    let cells: [(String, Cell); 4] = [
         (
             "brcm：U-Boot echo 印出 Starting kernel".into(),
-            (brcm_stuck, b"echo Starting kernel\r\nStarting kernel\r\n=> "),
+            (
+                brcm_stuck,
+                b"echo Starting kernel\r\nStarting kernel\r\n=> ",
+                b"nand erase.chip",
+            ),
         ),
         (
             "brcm：kernel 訊息後重開機回到 `=> `".into(),
             (
                 brcm_stuck,
                 b"boot\r\nStarting kernel ...\r\nU-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\nHit any key to stop autoboot:  0 \r\n=> ",
+                b"nand erase.chip",
+            ),
+        ),
+        (
+            "brcm：U-Boot echo 之後的 prompt 只到半行 `=>`".into(),
+            (
+                brcm_stuck,
+                b"echo Starting kernel\r\nStarting kernel\r\n=>",
+                b" nand erase.chip",
             ),
         ),
         (
@@ -888,10 +904,11 @@ fn i326_l4_single_chunk_kernel_message_then_bootloader_tail_stays_locked() {
             (
                 prpl_stuck,
                 b"boot\r\n[    0.000000] Booting Linux on physical CPU 0x0\r\n\r\nU-Boot 2024.04 (Nov 19 2026 - 10:00:00 +0800)\r\nU-Boot> ",
+                b"nand erase.chip",
             ),
         ),
     ];
-    each_cell(cells, |name, (make, chunk)| {
+    each_cell(cells, |name, (make, chunk, typed)| {
         let st = make();
         st.inject(chunk);
         st.assert_stuck(name);
@@ -901,9 +918,35 @@ fn i326_l4_single_chunk_kernel_message_then_bootloader_tail_stays_locked() {
             "{name}：同一塊 RX 處理完尾行仍是 bootloader 尾行，last_error 不得變動（L2）"
         );
         st.h.advance(Duration::from_secs(1));
-        st.inject(b"nand erase.chip");
+        st.inject(typed);
         st.assert_zero_tx_locked(name);
     });
+}
+
+/// 護欄（已知限制的範圍）：U-Boot 的 `echo Starting kernel` 輸出行與之後的 `=> ` 分成兩塊 RX——前一塊的尾行是
+/// `Starting kernel`，依 L3(a) 字面解除（與真的開機在文字上無法區分）；`=> ` 一到，L4 當下（不推進時鐘）就鎖回，
+/// 之後打到一半的命令零 TX。`last_error` 在兩塊之間來回一次（PROMPT_UNAVAILABLE → BOOTLOADER_STUCK），本測試不斷言
+/// 這一次來回，只斷言鎖回之後不再變動、全程 daemon 零 TX。
+///
+/// 改壞 L4（`bootloader_lock_on_rx` 對剛解除者的再鎖定）即紅：停在 PROMPT_UNAVAILABLE，`nand erase.chip` 之後的自動重探
+/// 送出 `\n`。
+#[test]
+fn i326_l4_split_echo_kernel_line_then_prompt_relocks_zero_tx() {
+    let st = brcm_stuck();
+    st.inject(b"echo Starting kernel\r\nStarting kernel\r\n");
+    st.inject(b"=> ");
+    st.assert_stuck("分塊 echo：`=> ` 到達當下");
+    let relocked = st.errors.lock().unwrap().len();
+    st.h.advance(Duration::from_secs(1));
+    st.inject(b"nand erase.chip");
+    st.h.advance(Duration::from_secs(ZERO_TX_S));
+    assert_eq!(st.sent(), "", "分塊 echo：daemon 不得送出任何位元組");
+    st.assert_stuck("分塊 echo");
+    assert_eq!(
+        st.errors.lock().unwrap()[relocked..].to_vec(),
+        Vec::<String>::new(),
+        "分塊 echo：鎖回之後 last_error 不得變動"
+    );
 }
 
 /// 審查 V053-6705151-2（L4）：U-Boot 的退格回顯（`\x08 \x08`）單獨清理後是空字串，但視窗的尾行因此變回 `=> `——這塊
