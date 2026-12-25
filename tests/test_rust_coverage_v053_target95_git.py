@@ -1,0 +1,286 @@
+"""0.5.3 覆蓋率目標 95%：目標 K3（PR 模式）的行為測試。
+
+需要真的 `git`（建立暫存 repo、提交、改名、搬移）以驗證 merge-base 比對，因此資源分類為 `process_rpc`、平台為 `posix_only`
+（與 `test_rust_coverage_v053_posix.py` 相同）；其餘 95% 目標的邊界測試在 `test_rust_coverage_v053_target95.py`（`memory_only`）。
+"""
+
+from __future__ import annotations
+
+import importlib
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+pytestmark = [pytest.mark.posix_only, pytest.mark.process_rpc]
+
+t95 = importlib.import_module("test_rust_coverage_v053_target95")
+base = t95.base
+C1, C2 = base.C1, base.C2
+_write, _platform, _run, _thresholds, _exemptions, _entry = t95._write, t95._platform, t95._run, t95._thresholds, t95._exemptions, t95._entry
+_sized_tree, _judge, _gate, _both = t95._sized_tree, t95._judge, t95._gate, t95._both
+
+
+def _git(root: Path, *args: str) -> str:
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid", "HOME": str(root), "PATH": "/usr/bin:/bin"}
+    return subprocess.run(["git", "-C", str(root), *args], env=env, check=True, capture_output=True, text=True).stdout
+
+
+def _stmts(prefix: str, n: int) -> str:
+    return "".join(f"    let {prefix}{i} = {i} + 1;\n" for i in range(n))
+
+
+def _fn(name: str, body: str) -> str:
+    return f"pub fn {name}() {{\n{body}}}\n"
+
+
+def _lcov_of(root: Path, rel: str, uncovered: set[int] | frozenset[int] = frozenset()) -> dict[int, int]:
+    """含 `let ` 的行是可執行行；uncovered 內的行號計數 0，其餘 1。"""
+    lines = (root / rel).read_text(encoding="utf-8").split("\n")
+    return {i: (0 if i in uncovered else 1) for i, text in enumerate(lines, 1) if "let " in text}
+
+
+def _k3_setup(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        _write(root, rel, text)
+    _git(root, "init", "-q", "-b", "main")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "base")
+    _git(root, "tag", "base")
+
+
+def _k3_commit(root: Path) -> None:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "head")
+
+
+def _k3_judge(tmp: Path, root: Path, lcov: dict, capsys, *extra: str, platforms: str = "both") -> tuple[int, str]:
+    inputs = _both(tmp, root, lcov) if platforms == "both" else [_platform(tmp / "in-linux", root, "linux", lcov)]
+    return _run(_judge(root, inputs, (C1, C2), "--base-ref", "base", *extra), capsys)
+
+
+PAD = _fn("pad", _stmts("pad", 995))  # 墊高分母：整體覆蓋率與 0.25% 豁免上限不受單行影響
+CORE_BASE = _fn("keep", _stmts("k", 60))
+
+
+def _k3_files(extra_c2: str = "") -> dict[str, str]:
+    return {
+        f"crates/{C1}/src/lib.rs": PAD,
+        f"crates/{C2}/src/lib.rs": CORE_BASE + extra_c2,
+        "docs/readme.md": "舊\n",
+    }
+
+
+def test_k3_changed_uncovered_executable_line_without_a_reason_fails_and_names_file_and_line(tmp_path, capsys):
+    _k3_setup(tmp_path, _k3_files())
+    core = tmp_path / f"crates/{C2}/src/lib.rs"
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    ln = next(i for i, t in enumerate(core.read_text(encoding="utf-8").split("\n"), 1) if "let k3" in t)
+    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), f"crates/{C2}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C2}/src/lib.rs", {ln})}
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
+    assert code == 1, out
+    assert "達標" not in out
+    assert f"crates/{C2}/src/lib.rs:{ln}" in out
+    assert "K3" in out
+
+
+def test_k3_changed_line_that_is_covered_passes(tmp_path, capsys):
+    _k3_setup(tmp_path, _k3_files())
+    core = tmp_path / f"crates/{C2}/src/lib.rs"
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), f"crates/{C2}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C2}/src/lib.rs")}
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
+    assert code == 0, out
+    assert "判定：達標" in out
+
+
+def test_k3_changed_uncovered_line_with_a_registered_reason_passes(tmp_path, capsys):
+    _k3_setup(tmp_path, _k3_files())
+    core = tmp_path / f"crates/{C2}/src/lib.rs"
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    text = core.read_text(encoding="utf-8").split("\n")
+    ln = next(i for i, t in enumerate(text, 1) if "let k3" in t)
+    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), f"crates/{C2}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C2}/src/lib.rs", {ln})}
+    ex = _exemptions(tmp_path / "ex.json", [_entry(f"crates/{C2}/src/lib.rs", "keep", text[ln - 1], category="unreachable_defensive", reason="示範：不可達的防禦行")])
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys, "--exemptions", str(ex))
+    assert code == 0, out
+    assert "K3" in out and "未登記理由 0 行" in out
+
+
+def test_k3_pr_without_any_change_under_crates_src_is_not_affected(tmp_path, capsys):
+    _k3_setup(tmp_path, _k3_files())
+    (tmp_path / "docs/readme.md").write_text("新\n", encoding="utf-8")
+    _k3_commit(tmp_path)
+    core_rel = f"crates/{C2}/src/lib.rs"
+    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(tmp_path, f"crates/{C1}/src/lib.rs"), core_rel: _lcov_of(tmp_path, core_rel, {2, 3})}  # 既有未覆蓋行不算本 PR 的錯
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
+    assert code == 0, out
+    assert "沒有改到 crates/*/src" in out
+
+
+def _all_uncovered(root: Path, rel: str) -> dict[int, int]:
+    return {ln: 0 for ln in _lcov_of(root, rel)}
+
+
+def _k3_lcov(root: Path, core_rel: str | None = None, core: dict[int, int] | None = None, **others: dict[int, int]) -> dict:
+    lcov = {f"crates/{C1}/src/lib.rs": _lcov_of(root, f"crates/{C1}/src/lib.rs")}
+    if core_rel is not None:
+        lcov[core_rel] = core if core is not None else _lcov_of(root, core_rel)
+    for rel, cov in others.items():
+        lcov[rel] = cov
+    return lcov
+
+
+def _violations(out: str) -> list[str]:
+    return re.findall(r"^  ! 目標 K3 違規 (\S+)$", out, re.M)
+
+
+def test_k3_comment_only_and_whitespace_only_changes_are_not_flagged(tmp_path, capsys):
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files()
+    files[core_rel] = _fn("keep", "    let a = 1; // 舊註解\n    let b = foo(1, 2);\n    let c = 3;\n")
+    _k3_setup(tmp_path, files)
+    # 行尾註解改寫、整行註解新增、縮排與空白改變、一行拆成多行（記號序列不變）
+    (tmp_path / core_rel).write_text(
+        _fn("keep", "    let a = 1; // 新註解\n    // 新增整行註解\n    let b = foo(\n        1,\n        2,\n    );\n        let c   =   3;\n"),
+        encoding="utf-8",
+    )
+    _k3_commit(tmp_path)
+    code, out = _k3_judge(tmp_path, tmp_path, _k3_lcov(tmp_path, core_rel, _all_uncovered(tmp_path, core_rel)), capsys)
+    assert "改動且在分母內的可執行行 0 行" in out, out
+    assert _violations(out) == [], out
+
+
+def test_k3_pure_rename_is_not_flagged_even_when_the_whole_file_is_uncovered(tmp_path, capsys):
+    files = _k3_files()
+    files[f"crates/{C2}/src/lib.rs"] = "mod part;\n" + CORE_BASE
+    files[f"crates/{C2}/src/part.rs"] = _fn("part", _stmts("p", 12))
+    _k3_setup(tmp_path, files)
+    _git(tmp_path, "mv", f"crates/{C2}/src/part.rs", f"crates/{C2}/src/part2.rs")
+    lib = tmp_path / f"crates/{C2}/src/lib.rs"
+    lib.write_text(lib.read_text(encoding="utf-8").replace("mod part;", "mod part2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    p2 = f"crates/{C2}/src/part2.rs"
+    lcov = _k3_lcov(tmp_path, f"crates/{C2}/src/lib.rs", **{p2: _all_uncovered(tmp_path, p2)})
+    code, out = _k3_judge(tmp_path, tmp_path, lcov, capsys)
+    assert "改動且在分母內的可執行行 0 行" in out, out
+    assert _violations(out) == [], out
+
+
+def test_k3_rename_with_one_edited_line_flags_only_that_line(tmp_path, capsys):
+    files = _k3_files()
+    files[f"crates/{C2}/src/lib.rs"] = "mod part;\n" + CORE_BASE
+    files[f"crates/{C2}/src/part.rs"] = _fn("part", _stmts("p", 12))
+    _k3_setup(tmp_path, files)
+    _git(tmp_path, "mv", f"crates/{C2}/src/part.rs", f"crates/{C2}/src/part3.rs")
+    lib = tmp_path / f"crates/{C2}/src/lib.rs"
+    lib.write_text(lib.read_text(encoding="utf-8").replace("mod part;", "mod part3;"), encoding="utf-8")
+    p3 = tmp_path / f"crates/{C2}/src/part3.rs"
+    p3.write_text(p3.read_text(encoding="utf-8").replace("let p5 = 5 + 1;", "let p5 = 5 + 9;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    rel3 = f"crates/{C2}/src/part3.rs"
+    ln = next(i for i, t in enumerate(p3.read_text(encoding="utf-8").split("\n"), 1) if "let p5" in t)
+    code, out = _k3_judge(tmp_path, tmp_path, _k3_lcov(tmp_path, f"crates/{C2}/src/lib.rs", **{rel3: _all_uncovered(tmp_path, rel3)}), capsys)
+    assert _violations(out) == [f"{rel3}:{ln}"], out
+    assert code == 1
+
+
+BLOCK = "    let m1 = alpha(1);\n    let m2 = beta(m1, 2);\n    let m3 = gamma(m2, 3);\n    let m4 = delta(m3, 4);\n"
+
+
+def test_k3_block_moved_between_functions_is_not_flagged(tmp_path, capsys):
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files()
+    files[core_rel] = _fn("first", BLOCK) + _fn("second", _stmts("s", 3))
+    _k3_setup(tmp_path, files)
+    (tmp_path / core_rel).write_text(_fn("first", "") + _fn("second", _stmts("s", 3) + BLOCK), encoding="utf-8")
+    _k3_commit(tmp_path)
+    code, out = _k3_judge(tmp_path, tmp_path, _k3_lcov(tmp_path, core_rel, _all_uncovered(tmp_path, core_rel)), capsys)
+    assert _violations(out) == [], out
+    assert re.search(r"略過搬移 [1-9]\d* 行", out), out  # 差異對齊不唯一時邊緣的 `}`／函式標頭可能一併算入，故不鎖死行數
+
+
+def test_k3_edited_line_inside_a_moved_block_is_still_flagged(tmp_path, capsys):
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files()
+    files[core_rel] = _fn("first", BLOCK) + _fn("second", _stmts("s", 3))
+    _k3_setup(tmp_path, files)
+    edited = BLOCK.replace("gamma(m2, 3)", "gamma(m2, 33)")
+    (tmp_path / core_rel).write_text(_fn("first", "") + _fn("second", _stmts("s", 3) + edited), encoding="utf-8")
+    _k3_commit(tmp_path)
+    code, out = _k3_judge(tmp_path, tmp_path, _k3_lcov(tmp_path, core_rel, _all_uncovered(tmp_path, core_rel)), capsys)
+    text = (tmp_path / core_rel).read_text(encoding="utf-8").split("\n")
+    ln_m3 = next(i for i, t in enumerate(text, 1) if "gamma(m2, 33)" in t)
+    ln_m1 = next(i for i, t in enumerate(text, 1) if "alpha(1)" in t)
+    flagged = _violations(out)
+    assert f"{core_rel}:{ln_m3}" in flagged, out
+    assert f"{core_rel}:{ln_m1}" not in flagged, out
+
+
+def test_k3_a_single_line_that_merely_equals_a_removed_line_elsewhere_is_still_new(tmp_path, capsys):
+    """搬移只認連續兩行以上；單行與別處被移除的行相同不得當作搬移（否則重複的 `Ok(())` 之類會讓新行無聲過關）。"""
+    core_rel = f"crates/{C2}/src/lib.rs"
+    files = _k3_files()
+    files[core_rel] = _fn("first", "    let only = compute(1);\n") + _fn("second", _stmts("s", 3))
+    _k3_setup(tmp_path, files)
+    (tmp_path / core_rel).write_text(_fn("first", "") + _fn("second", _stmts("s", 3) + "    let only = compute(1);\n"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    code, out = _k3_judge(tmp_path, tmp_path, _k3_lcov(tmp_path, core_rel, _all_uncovered(tmp_path, core_rel)), capsys)
+    assert len(_violations(out)) == 1, out
+
+
+def test_k3_a_new_file_with_uncovered_executable_lines_is_flagged_line_by_line(tmp_path, capsys):
+    _k3_setup(tmp_path, _k3_files())
+    new_rel = f"crates/{C2}/src/extra.rs"
+    _write(tmp_path, new_rel, _fn("extra", _stmts("e", 3)))
+    lib = tmp_path / f"crates/{C2}/src/lib.rs"
+    lib.write_text(lib.read_text(encoding="utf-8") + "mod extra;\n", encoding="utf-8")
+    _k3_commit(tmp_path)
+    code, out = _k3_judge(tmp_path, tmp_path, _k3_lcov(tmp_path, f"crates/{C2}/src/lib.rs", **{new_rel: _all_uncovered(tmp_path, new_rel)}), capsys)
+    assert _violations(out) == [f"{new_rel}:2", f"{new_rel}:3", f"{new_rel}:4"], out
+    assert code == 1
+
+
+def test_k3_cannot_be_decided_with_a_missing_platform_when_changed_lines_are_uncovered(tmp_path, capsys):
+    core_rel = f"crates/{C2}/src/lib.rs"
+    _k3_setup(tmp_path, _k3_files())
+    core = tmp_path / core_rel
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    ln = next(i for i, t in enumerate(core.read_text(encoding="utf-8").split("\n"), 1) if "let k3" in t)
+    lcov = _k3_lcov(tmp_path, core_rel, {**_lcov_of(tmp_path, core_rel), ln: 0})
+    code, out = _k3_judge(tmp_path / "solo", tmp_path, lcov, capsys, platforms="linux")
+    assert code == 3, out
+    assert "達標" not in out
+    assert "K3" in out
+
+
+def test_k3_unresolvable_base_ref_is_insufficient_not_silently_skipped(tmp_path, capsys):
+    _k3_setup(tmp_path, _k3_files())
+    lcov = _k3_lcov(tmp_path, f"crates/{C2}/src/lib.rs")
+    inputs = _both(tmp_path, tmp_path, lcov)
+    code, out = _run(_judge(tmp_path, inputs, (C1, C2), "--base-ref", "no-such-ref"), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+    assert "no-such-ref" in out
+
+
+def test_k3_gate_fails_on_violations_even_when_the_ratchet_passes(tmp_path, capsys):
+    core_rel = f"crates/{C2}/src/lib.rs"
+    _k3_setup(tmp_path, _k3_files())
+    core = tmp_path / core_rel
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    ln = next(i for i, t in enumerate(core.read_text(encoding="utf-8").split("\n"), 1) if "let k3" in t)
+    lcov = _k3_lcov(tmp_path, core_rel, {**_lcov_of(tmp_path, core_rel), ln: 0})
+    th = _thresholds(tmp_path / "t.json", {"union": {C1: 100, C2: 100}})
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th, "--base-ref", "base"), capsys)
+    assert code == 1, out
+    assert "門檻（棘輪）：通過" in out
+    assert f"{core_rel}:{ln}" in out
+
+
