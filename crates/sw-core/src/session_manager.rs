@@ -2650,7 +2650,8 @@ impl Shared {
     /// 計畫 C1（Q6）：同一份快照先送給全部 `sids`，之後才逐一查狀態。邊送邊查會讓後面的 session 收到更早取的快照，
     /// 並可能覆蓋 hub 在這段期間送進去、較新的掃描結果。沒有 session 時不掃描。
     fn send_console_scan_all(&self, sids: &[String]) {
-        if sids.is_empty() {
+        // 與 0.5.2 的 `send_console_scan` 相同：沒有 actor 的 session 不需要快照；全部都沒有（沒有 session、開機中）就不掃。
+        if !sids.iter().any(|sid| self.actor_of(sid).is_some()) {
             return;
         }
         let scan = self.console_snapshot();

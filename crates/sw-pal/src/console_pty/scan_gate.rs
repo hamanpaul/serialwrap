@@ -268,35 +268,46 @@ impl ScanGate {
     /// 未穩定，讓之後的查詢補掃到穩定。
     pub fn held_with(&self, scan: &dyn Fn() -> Option<HashSet<String>>) -> Option<HashSet<String>> {
         let now = (self.now)();
+        let backstop_only = {
+            let mut guard = self.lock();
+            let st: &mut State = &mut guard;
+            self.ensure_source(st, now);
+            self.drain(st, now);
+            let backstop_due = st
+                .cache
+                .as_ref()
+                .is_some_and(|(_, at)| now.saturating_sub(*at) > BACKSTOP_NS);
+            let must_scan =
+                st.fallback.is_some() || st.cache.is_none() || st.unsettled_since.is_some() || backstop_due;
+            if !must_scan {
+                st.stats.cached += 1;
+                return st.cache.as_ref().map(|(held, _)| held.clone());
+            }
+            st.stats.scans += 1;
+            st.fallback.is_none() && st.unsettled_since.is_none() && backstop_due
+        };
+        // 掃描期間不持鎖（真機一次約 30～50 ms）：建立／移除監看（attach 建 PTY、console 拆除）與 hub 的查詢不等這次
+        // 掃描，與 0.5.2 各自掃描互不阻塞相同。掃描途中到達的事件留在佇列或由別的查詢讀出，兩者都把 `unsettled_since`
+        // 設為晚於本次開始的時間，下面的穩定判斷因此不會清掉它。
+        let result = scan();
         let mut guard = self.lock();
         let st: &mut State = &mut guard;
-        self.ensure_source(st, now);
-        self.drain(st, now);
-        let backstop_due = st
-            .cache
-            .as_ref()
-            .is_some_and(|(_, at)| now.saturating_sub(*at) > BACKSTOP_NS);
-        let must_scan = st.fallback.is_some() || st.cache.is_none() || st.unsettled_since.is_some() || backstop_due;
-        if !must_scan {
-            st.stats.cached += 1;
-            return st.cache.as_ref().map(|(held, _)| held.clone());
-        }
-        let backstop_only = st.fallback.is_none() && st.unsettled_since.is_none() && backstop_due;
-        st.stats.scans += 1;
-        let result = scan();
-        match &result {
-            None => st.cache = None,
-            Some(held) => {
-                if backstop_only {
-                    self.check_backstop(st, held);
+        // 只有本次是最新開始的掃描才寫回：較早開始、較晚完成的結果不得覆蓋較新的結果。
+        if !matches!(&st.cache, Some((_, at)) if *at > now) {
+            match &result {
+                None => st.cache = None,
+                Some(held) => {
+                    if backstop_only {
+                        self.check_backstop(st, held);
+                    }
+                    if st
+                        .unsettled_since
+                        .is_some_and(|since| now >= since.saturating_add(SETTLE_DELAY_NS))
+                    {
+                        st.unsettled_since = None;
+                    }
+                    st.cache = Some((held.clone(), now));
                 }
-                if st
-                    .unsettled_since
-                    .is_some_and(|since| now >= since.saturating_add(SETTLE_DELAY_NS))
-                {
-                    st.unsettled_since = None;
-                }
-                st.cache = Some((held.clone(), now));
             }
         }
         self.try_recover(st, now);
