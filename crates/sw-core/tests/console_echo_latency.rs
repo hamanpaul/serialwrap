@@ -198,7 +198,23 @@ fn evaluate_flood_control_verdict(
     Ok(summary)
 }
 
+/// 洪流按鍵的遞送方式。`DropKeystrokes` 供負對照：在**同一個**已 READY、已進入洪流迴圈的測試台上
+/// 把每一筆洪流按鍵於送進 console 之前丟棄（V053-e4151c9-1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloodDelivery {
+    Deliver,
+    DropKeystrokes,
+}
+
 fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -> FloodControlObservation {
+    run_console_input_flood_probe_with(rounds, include_saturated_check, FloodDelivery::Deliver)
+}
+
+fn run_console_input_flood_probe_with(
+    rounds: usize,
+    include_saturated_check: bool,
+    delivery: FloodDelivery,
+) -> FloodControlObservation {
     let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let c1 = rig.attach_pty_console("c1");
     let hub_status = rig.hub_status();
@@ -217,7 +233,9 @@ fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -
             // 約 1 MiB/s：每 8 ms 8 KiB
             let chunk = vec![FLOOD_PAYLOAD_BYTE; 8192];
             while !stop.load(Ordering::Relaxed) {
-                c1.push_input(&chunk);
+                if delivery == FloodDelivery::Deliver {
+                    c1.push_input(&chunk);
+                }
                 flood_chunks.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(8));
             }
@@ -403,6 +421,44 @@ fn echo_sample(
     }
 }
 
+/// 一般 CI（非插樁）下按鍵→回顯的 p99 門檻（一毫秒都不改）。
+const KEYSTROKE_ECHO_P99_LIMIT: Duration = Duration::from_millis(10);
+/// 量測模式下穿插於按鍵取樣之間的控制要求間隔（每 N 個按鍵一次）。
+const KEYSTROKE_CONTROL_EVERY: u32 = 50;
+
+/// 按鍵回顯的判定（T9，與洪流測試同一套模式）：
+/// - 一般建置：500 筆樣本齊全且 `p99 < p99_limit`（毫秒門檻不變）。
+/// - 覆蓋率量測建置：樣本齊全（每個按鍵都經 UART 往返）且穿插的控制要求全數在期限內回應、零逾時
+///   （「控制要求沒有被卡住」）；不以插樁放大的毫秒數判紅，實測毫秒照印。
+fn evaluate_keystroke_echo_verdict(
+    lat: &[Duration],
+    expected_samples: usize,
+    controls_expected: usize,
+    controls_responded: usize,
+    instrumented: bool,
+    p99_limit: Duration,
+) -> Result<String, String> {
+    if lat.len() != expected_samples {
+        return Err(format!("按鍵樣本筆數不符：{} != {expected_samples}", lat.len()));
+    }
+    let (p50, p95, p, max) = latency_summary(lat.to_vec());
+    let summary = format!(
+        "按鍵→回顯 p99={p:?}（{:.3} ms；p50={p50:?} p95={p95:?} max={max:?}；samples={}；控制要求 responded={controls_responded}/{controls_expected}）",
+        p.as_secs_f64() * 1000.0,
+        lat.len(),
+    );
+    if !instrumented {
+        if p >= p99_limit {
+            return Err(format!("{summary}；超過一般建置門檻 {p99_limit:?}"));
+        }
+        return Ok(summary);
+    }
+    if controls_responded != controls_expected {
+        return Err(format!("按鍵取樣期間控制要求遭卡住（逾時或缺回應）：{summary}"));
+    }
+    Ok(summary)
+}
+
 #[test]
 fn console_keystroke_echo_p99_under_10ms() {
     let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -423,7 +479,10 @@ fn console_keystroke_echo_p99_under_10ms() {
         _ => false,
     });
     assert!(owner_is_c1, "c1 須為 raw owner：{rows:?}");
+    let instrumented = is_coverage_instrumented();
     let mut lat = Vec::new();
+    let mut controls_expected = 0usize;
+    let mut controls_responded = 0usize;
     for i in 0..500u32 {
         let key = b'a' + (i % 26) as u8;
         match echo_sample(&rig, &c1, key, Duration::from_secs(2)) {
@@ -431,12 +490,60 @@ fn console_keystroke_echo_p99_under_10ms() {
             Err(e) => panic!("第 {i} 個按鍵：{e}"),
         }
         std::thread::sleep(Duration::from_millis(5));
+        // 量測模式：取樣之間穿插控制要求（不計入按鍵樣本時間），確認 control 路徑沒有被按鍵流量卡住。
+        if instrumented && i % KEYSTROKE_CONTROL_EVERY == KEYSTROKE_CONTROL_EVERY - 1 {
+            controls_expected += 1;
+            let rx = rig.request_async(SessionRequest::GetState);
+            if let Ok(Ok(resp)) = rx.recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT) {
+                let state = resp.get("session").and_then(|v| match v {
+                    PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
+                    _ => None,
+                });
+                assert_eq!(state, Some("READY"), "按鍵取樣期間 GetState 須為 READY：{resp:?}");
+                controls_responded += 1;
+            }
+        }
     }
-    let (p50, p95, p, max) = latency_summary(lat);
-    assert!(
-        p < Duration::from_millis(10),
-        "按鍵→回顯 p99={p:?}（p50={p50:?} p95={p95:?} max={max:?}）"
-    );
+    match evaluate_keystroke_echo_verdict(
+        &lat,
+        500,
+        controls_expected,
+        controls_responded,
+        instrumented,
+        KEYSTROKE_ECHO_P99_LIMIT,
+    ) {
+        // 量測模式下實測毫秒照印，供與一般 CI 門檻對照。
+        Ok(summary) => eprintln!("[T9 instrumented={instrumented}] {summary}"),
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
+/// T9 回歸：按鍵回顯判定在一般建置仍以 10 ms 門檻判紅；量測模式改判控制要求未被卡住並照印毫秒。
+#[test]
+fn console_keystroke_echo_verdict_modes() {
+    let fast: Vec<Duration> = (0..500).map(|_| Duration::from_micros(300)).collect();
+    let slow: Vec<Duration> = (0..500).map(|_| Duration::from_millis(40)).collect();
+    let limit = KEYSTROKE_ECHO_P99_LIMIT;
+
+    // 一般建置：快通過；慢（插樁放大的數字）仍必紅，門檻不變。
+    assert!(evaluate_keystroke_echo_verdict(&fast, 500, 0, 0, false, limit).is_ok());
+    let err = evaluate_keystroke_echo_verdict(&slow, 500, 0, 0, false, limit)
+        .expect_err("一般建置 p99 超過 10 ms 必須失敗");
+    assert!(err.contains("超過一般建置門檻"), "{err}");
+    // 一般建置的 10 ms 為嚴格小於。
+    let at_limit: Vec<Duration> = (0..500).map(|_| limit).collect();
+    assert!(evaluate_keystroke_echo_verdict(&at_limit, 500, 0, 0, false, limit).is_err());
+
+    // 量測模式：慢數字不因毫秒判紅，但印出實測毫秒。
+    let ok = evaluate_keystroke_echo_verdict(&slow, 500, 10, 10, true, limit)
+        .expect("量測模式：控制要求全數回應時不以毫秒判紅");
+    assert!(ok.contains("p99=") && ok.contains("40.000 ms"), "須印出實測毫秒：{ok}");
+    // 量測模式：控制要求被卡住（缺回應）、樣本不足皆必紅。
+    let stuck = evaluate_keystroke_echo_verdict(&slow, 500, 10, 9, true, limit)
+        .expect_err("控制要求缺回應必須失敗");
+    assert!(stuck.contains("遭卡住"), "{stuck}");
+    assert!(evaluate_keystroke_echo_verdict(&slow[..499], 500, 10, 10, true, limit).is_err());
+    assert!(evaluate_keystroke_echo_verdict(&fast[..499], 500, 0, 0, false, limit).is_err());
 }
 
 /// 負對照：line mode（第二個 console、非 raw owner）的本地回顯不經 UART，`echo_sample` 必須判為失敗——
@@ -529,19 +636,16 @@ fn console_input_flood_uninstrumented_enforces_ms_threshold() {
     bad_no_enqueue.enqueued_bytes = 0;
     assert!(evaluate_flood_control_verdict(&bad_no_enqueue, true, Duration::ZERO).is_err());
 
-    // B-1 負對照：READY 握手已送出非零 TX（不破壞 READY），但洪流 payload 被丟棄、未送抵 UART → 必紅。
-    let ready_only_rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
-    let ready_tx_offset = ready_only_rig.dev.tx_len();
-    assert!(ready_tx_offset > 0, "負對照前提：READY 握手本身會產生非零裝置 TX");
-    let dropped_flood_tx = count_flood_payload_bytes(&ready_only_rig.dev.tx_since(ready_tx_offset));
-    assert_eq!(dropped_flood_tx, 0, "未送出洪流 payload 時，位移後洪流計數須為 0");
-    let mut bad_dropped_flood_payload = obs.clone();
-    bad_dropped_flood_payload.tx_before_flood = ready_tx_offset;
-    bad_dropped_flood_payload.flood_tx_bytes = dropped_flood_tx;
-    assert!(
-        evaluate_flood_control_verdict(&bad_dropped_flood_payload, true, Duration::ZERO).is_err(),
-        "B-1：只有 READY 握手 TX、洪流 payload 遭丟棄時必紅"
-    );
+    // B-1 負對照（V053-e4151c9-1）：在**同一個**已 READY、已進入洪流迴圈的測試台上丟棄洪流按鍵，
+    // 取樣必須是零且量測模式判定必紅；READY 握手的 TX 非零，證明被排除的是位移而非「根本沒有 TX」。
+    let dropped = run_console_input_flood_probe_with(10, false, FloodDelivery::DropKeystrokes);
+    assert!(dropped.tx_before_flood > 0, "負對照前提：同一測試台的 READY 握手本身會產生非零裝置 TX");
+    assert!(dropped.flood_chunks_sent > 0, "負對照前提：洪流迴圈確實執行過（只是按鍵被丟棄）");
+    assert_eq!(dropped.enqueued_bytes, 0, "按鍵被丟棄時 hub 不得有任何入列位元組");
+    assert_eq!(dropped.flood_tx_bytes, 0, "按鍵被丟棄時，位移後洪流 payload 取樣須為 0");
+    let dropped_err = evaluate_flood_control_verdict(&dropped, true, Duration::ZERO)
+        .expect_err("B-1：同一測試台丟棄洪流按鍵時量測模式必紅");
+    assert!(dropped_err.contains("未實際送達 UART"), "須因洪流未送達而失敗：{dropped_err}");
 
     let mut bad_sat_witness = obs.clone();
     bad_sat_witness.saturated_check = Some(SaturatedCheck {
