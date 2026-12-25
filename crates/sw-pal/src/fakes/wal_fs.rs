@@ -49,6 +49,8 @@ struct FsInner {
     read_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
     /// 唯讀 handle 取得檔案長度之後的暫停閘門。
     len_pauses: HashMap<PathBuf, VecDeque<Arc<WalWritePauseState>>>,
+    /// `read_at` 的故障注入佇列：`None` 放行一次，`Some(err)` 該次失敗並回傳 `err`。
+    fail_read_ats: HashMap<PathBuf, VecDeque<Option<PalError>>>,
 }
 
 /// `FakeWalFs` 對單一路徑的讀取統計（issue 272）。
@@ -433,6 +435,17 @@ impl FakeWalFs {
         }
     }
 
+    /// 測試用：設定 `read_at` 失敗排程（覆蓋前次殘留）——先放行 `ok_calls` 次 `read_at`，下一次回傳 `err`。
+    pub fn fail_read_at_after(&self, path: &Path, ok_calls: usize, err: PalError) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let q = inner.fail_read_ats.entry(path.to_path_buf()).or_default();
+        q.clear();
+        for _ in 0..ok_calls {
+            q.push_back(None);
+        }
+        q.push_back(Some(err));
+    }
+
     pub fn fail_next_opens(&self, path: &Path, n: usize, err: PalError) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let q = inner.fail_opens.entry(path.to_path_buf()).or_default();
@@ -610,6 +623,15 @@ impl WalReadFile for FakeWalReadFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> PalResult<usize> {
         if let Some(pause) = begin_read(&self.fs, &self.path, false) {
             pause.notify_paused_and_wait_release();
+        }
+        if let Some(Some(err)) = {
+            let mut inner = self.fs.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .fail_read_ats
+                .get_mut(&self.path)
+                .and_then(VecDeque::pop_front)
+        } {
+            return Err(err);
         }
         let delivered = {
             let data = self.node.bytes.lock().unwrap_or_else(|e| e.into_inner());

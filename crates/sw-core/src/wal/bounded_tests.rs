@@ -2308,3 +2308,65 @@ fn i272_append_file_ops_match_052() {
         assert_eq!(actual, expected, "{name}：{appends} 筆 append 的操作次數");
     }
 }
+
+/// F7(a)(b)（FR-io-07）：取第一個 seq 遇到 I/O 錯誤時不得偽裝成 `available_from_seq = None`；空檔仍回 `None`。
+#[test]
+fn f7_tail_range_report_does_not_mask_first_seq_io_error_as_none() {
+    use sw_pal::PalErrorKind;
+
+    let fs = FakeWalFs::new();
+    let writer = open_writer(&fs, tuning(4096, 64, 16), u64::MAX);
+    let mut content = Vec::new();
+    for seq in 100..=105 {
+        content.extend_from_slice(&canonical_line(seq, "COM0", "RX", b"a", PyDict::new()));
+        content.push(b'\n');
+    }
+    fs.external_replace(&wal_path(), &content);
+
+    // 放行第 1 次 read_at（掃描資料），在第 2 次 read_at（若另讀首列）注入 I/O 錯誤。
+    fs.fail_read_at_after(
+        &wal_path(),
+        1,
+        PalError::plain(PalErrorKind::Io, "injected first-seq read io error"),
+    );
+    match writer.tail_range_report(0, Some("COM0"), 1) {
+        Ok(report) => {
+            assert_eq!(
+                report.available_from_seq,
+                Some(100),
+                "有記錄時不可因取首列 I/O 錯誤而偽裝成 None：{:?}",
+                report.available_from_seq
+            );
+        }
+        Err(err) => {
+            assert_eq!(err.kind, PalErrorKind::Io);
+        }
+    }
+
+    // 索引路徑：放行第 1 次 read_at（索引位移讀資料），第 2 次 read_at（讀首列驗證）注入 I/O 錯誤 → 必須傳回 Err。
+    let fs2 = FakeWalFs::new();
+    let writer2 = open_writer(&fs2, tuning(4096, 1, 64), u64::MAX);
+    for _ in 0..8 {
+        assert!(append(&writer2, "COM0", b"payload").ok);
+    }
+    fs2.fail_read_at_after(
+        &wal_path(),
+        1,
+        PalError::plain(PalErrorKind::Io, "injected indexed first-row io error"),
+    );
+    let err = match writer2.tail_range_report(6, Some("COM0"), 1) {
+        Ok(report) => panic!(
+            "索引驗證首列遇到 I/O 錯誤必須回傳 Err，卻拿到 available_from_seq={:?}",
+            report.available_from_seq
+        ),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind, PalErrorKind::Io);
+
+    // F7(b)：空檔仍合法回 Ok(available_from_seq = None)。
+    fs.external_replace(&wal_path(), b"");
+    let empty = writer.tail_range_report(0, None, 10).unwrap();
+    assert!(empty.rows.is_empty());
+    assert!(!empty.truncated);
+    assert_eq!(empty.available_from_seq, None);
+}
