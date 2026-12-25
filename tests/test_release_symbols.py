@@ -920,3 +920,32 @@ def test_g7_tag_path_and_mkbundle_windows_share_reproducible_archiver(tmp_path: 
     assert r2.returncode == 0, r2.stdout + r2.stderr
     assert win_zip.read_bytes() == (rc_out / win_zip.name).read_bytes()
     assert win_sym_zip.read_bytes() == (rc_out / win_sym_zip.name).read_bytes()
+
+
+@pytest.mark.process_rpc
+def test_g2_check_paths_rejects_file_outputs_that_are_ancestors_or_have_file_parents(tmp_path: Path) -> None:
+    """G2（第 2 輪）：兩個 zip 互為祖先、或輸出的既有祖先是一般檔，必須在清理前拒絕，既有候選包不變。"""
+    source = tmp_path / "src"
+    source.mkdir()
+    out = tmp_path / "candidate"
+    out.mkdir()
+    (out / ".mkbundle-owner").write_text("mkbundle-windows.ps1\n", encoding="utf-8")
+    (out / "keep.bin").write_bytes(b"existing-candidate-bytes")
+    good_sym = tmp_path / "candidate-debug"
+    dist = tmp_path / "dist"
+    plain = tmp_path / "plain-file"
+    plain.write_bytes(b"i-am-a-file")
+    before_out = _snapshot_tree(out)
+
+    base = ("--out", str(out), "--symbols-out", str(good_sym), "--source-root", str(source))
+    cases = {
+        "zip 為 symbols zip 的祖先": ("--zip-path", str(dist / "a.zip"), "--symbols-zip-path", str(dist / "a.zip" / "debug.zip")),
+        "symbols zip 為 zip 的祖先": ("--zip-path", str(dist / "b.zip" / "x.zip"), "--symbols-zip-path", str(dist / "b.zip")),
+        "zip 的父路徑是一般檔": ("--zip-path", str(plain / "x.zip"), "--symbols-zip-path", str(dist / "ok.zip")),
+        "symbols zip 的祖先是一般檔": ("--zip-path", str(dist / "ok2.zip"), "--symbols-zip-path", str(plain / "deep" / "y.zip")),
+    }
+    for label, extra in cases.items():
+        res = _run_win_helper("check-paths", *base, *extra)
+        assert res.returncode == 1, f"{label} 必須拒絕：{res.stdout}{res.stderr}"
+    assert _snapshot_tree(out) == before_out
+    assert plain.read_bytes() == b"i-am-a-file"

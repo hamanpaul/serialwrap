@@ -1320,3 +1320,133 @@ def test_g1_mid_packaging_failure_and_interrupt_leave_output_dir_clean(
     assert seen_final_during_compare == [], f"校驗完成前不應把成品名寫到目的目錄：{seen_final_during_compare}"
     assert sorted(p.name for p in out_dir.iterdir()) == ["keep.txt"]
     assert keep.read_bytes() == b"keep-me"
+
+
+# ---------------------------------------------------------------- G1 補強（第 2 輪審查）：交付當下的衝突與不支援 hard link
+
+
+def _rc_prepare_kwargs(tmp_path: Path, out: Path) -> dict:
+    linux = _bundle(tmp_path / "input", "linux")
+    windows = _bundle(tmp_path / "input", "windows")
+    guide = tmp_path / "guide.md"
+    guide.write_text("試裝說明\n", encoding="utf-8")
+    return dict(
+        tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT,
+        linux_bundle=linux, windows_bundle=windows,
+        linux_symbols=_symbols_dir(linux), windows_symbols=_symbols_dir(windows),
+        guide=guide, out_dir=out,
+    )
+
+
+@pytest.mark.memory_only
+def test_g1_delivery_time_conflict_never_deletes_foreign_files_in_destination_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：目的目錄在交付當下被別的呼叫者占用時，只拒絕、不得遞迴刪除目的目錄內不是自己放的檔案。
+
+    不依賴單一實作：目錄交付前後的兩個可能的關鍵動作（mkdir 與原子改名）都在落地當下植入別人的檔案。
+    """
+    out = tmp_path / "assets"
+    kwargs = _rc_prepare_kwargs(tmp_path, out)
+    foreign_name = "RC-INSTALL.md"
+    foreign_bytes = b"concurrent-caller-file"
+
+    def _plant() -> None:
+        out.mkdir(exist_ok=True)
+        (out / foreign_name).write_bytes(foreign_bytes)
+
+    real_mkdir = os.mkdir
+
+    def _mkdir_then_plant(path, *args, **kw):
+        real_mkdir(path, *args, **kw)
+        if Path(path) == out:
+            _plant()
+
+    monkeypatch.setattr(release_assets.os, "mkdir", _mkdir_then_plant)
+    real_rename = getattr(release_assets, "_rename_noreplace", None)
+
+    def _plant_then_rename(src, dst):
+        if Path(dst) == out:
+            _plant()
+        return real_rename(src, dst)
+
+    if real_rename is not None:
+        monkeypatch.setattr(release_assets, "_rename_noreplace", _plant_then_rename)
+
+    with pytest.raises(release_assets.ReleaseValidationError):
+        release_assets.prepare_rc_assets(**kwargs)
+    assert (out / foreign_name).read_bytes() == foreign_bytes, "別人放進目的目錄的檔案不得被刪除"
+    assert sorted(p.name for p in out.iterdir()) == [foreign_name], "不得在別人占用的目錄留下自己的半成品"
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".assets.tmp.")], "暫存目錄須清除"
+
+
+@pytest.mark.memory_only
+def test_g1_directory_is_delivered_by_one_atomic_noreplace_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：目的目錄名下不得出現不完整的資產集合：交付前不存在，交付當下一次出現且已齊全。"""
+    out = tmp_path / "assets"
+    kwargs = _rc_prepare_kwargs(tmp_path, out)
+    seen: list[list[str]] = []
+    real_link, real_mkdir = os.link, os.mkdir
+
+    def _spy_link(src, dst, *a, **kw):
+        seen.append(sorted(p.name for p in out.iterdir()) if out.is_dir() else [])
+        return real_link(src, dst, *a, **kw)
+
+    monkeypatch.setattr(release_assets.os, "link", _spy_link)
+    monkeypatch.setattr(release_assets.os, "mkdir", lambda p, *a, **k: (_ for _ in ()).throw(AssertionError("不得先建空的公開目錄再逐檔填入")) if Path(p) == out else real_mkdir(p, *a, **k))
+    release_assets.prepare_rc_assets(**kwargs)
+    assert all(names == [] for names in seen), f"逐檔交付時目的目錄已公開部分檔案：{seen}"
+    assert (out / "SHA256SUMS").is_file()
+
+
+@pytest.mark.memory_only
+def test_g1_no_hardlink_fallback_never_exposes_partial_final_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：檔案系統不支援 hard link 時，不得以最終檔名逐步寫入；複製期間最終檔名不存在。"""
+    import errno
+
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    finals = [out_dir / f"{bundle.name}.tar.gz", out_dir / f"{bundle.name}.tar.xz"]
+    visible_during_copy: list[str] = []
+    real_copy = release_assets.shutil.copyfileobj
+
+    def _spy_copy(*a, **kw):
+        visible_during_copy.extend(p.name for p in finals if p.exists())
+        return real_copy(*a, **kw)
+
+    def _no_link(*_a, **_kw):
+        raise OSError(errno.ENOTSUP, "hard link 不支援")
+
+    monkeypatch.setattr(release_assets.os, "link", _no_link)
+    monkeypatch.setattr(release_assets.shutil, "copyfileobj", _spy_copy)
+    release_assets.package_linux_bundle(bundle, out_dir)
+    assert visible_during_copy == [], f"複製過程中最終檔名已存在（截斷風險）：{visible_during_copy}"
+    assert all(p.is_file() and p.stat().st_size > 0 for p in finals)
+    assert sorted(p.name for p in out_dir.iterdir()) == sorted(p.name for p in finals)
+
+
+@pytest.mark.memory_only
+def test_g1_no_hardlink_and_no_atomic_primitive_refuses_before_final_name_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G1：hard link 與原子不覆寫改名都不可用時，建立最終檔名之前就報錯，不留下任何檔案。"""
+    import errno
+
+    bundle = _bundle(tmp_path / "input", "linux")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def _no_link(*_a, **_kw):
+        raise OSError(errno.ENOTSUP, "hard link 不支援")
+
+    monkeypatch.setattr(release_assets.os, "link", _no_link)
+    monkeypatch.setattr(release_assets, "_renameat2_noreplace", lambda *_a: errno.ENOSYS, raising=False)
+    monkeypatch.setattr(release_assets.os, "name", "posix")
+    with pytest.raises(release_assets.ReleaseValidationError):
+        release_assets.package_linux_bundle(bundle, out_dir)
+    assert list(out_dir.iterdir()) == [], "拒絕交付後目的目錄必須乾淨"
