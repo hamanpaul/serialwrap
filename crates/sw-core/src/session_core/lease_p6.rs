@@ -1188,11 +1188,11 @@ impl SessionCore {
             Ok(id) => id,
             Err(busy) => return busy,
         };
+        // C2（BC-47）：READY 時的佇列沖刷與解除註冊由 `set_state` 處理。
         self.set_state(SessionState::Attached, now);
         self.set_last_error(Some("REBOOTING".to_string()), None);
         self.recovering = false;
         self.pending_auto_login = false;
-        self.on_detached_flush();
         pydict! {
             "ok" => true,
             "execution_mode" => "interactive",
