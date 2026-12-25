@@ -1018,6 +1018,6 @@ jobs:
               --pattern "${zip_name}" --pattern "${symbols_name}" --pattern SHA256SUMS --dir verify-dl
           else
             gh release download "$TAG_NAME" \
-              --pattern "${linux_name}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
+              --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
           fi
           python3 scripts/rust/release_assets.py verify-backfill-assets --version "$VERSION" --dir verify-dl
