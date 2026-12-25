@@ -7,12 +7,13 @@
 //! - 記錄規格：[`RECORDS`] 與 `contracts/daemon_logging.yaml` 的 `rust_records` 一一對應（L9）。
 //! - 內容限制（L6）：記錄點只帶 COM、by-id、路徑、session id、method 與錯誤碼；字串值經 [`Q`]／[`Code`] 跳脫或過濾。
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sw_pal::traits::{AppendFile, Clock, DeviceInfo, FsOps, PalError, PalErrorKind, PalResult};
@@ -35,6 +36,8 @@ pub const RETRY_AFTER_NS: u64 = 5_000_000_000;
 pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
 /// INFO／DEBUG 可用的佇列額度；其餘留給 WARNING 以上，大量低等級記錄不會擠掉警告。
 const LOW_LEVEL_QUEUE_BYTES: usize = MAX_QUEUE_BYTES / 4 * 3;
+/// 等待寫出到 stderr 的佇列上限（位元組，每筆另計 [`RECORD_OVERHEAD`]）；stderr 管線塞滿時記憶體用量以此為界（FR-io-04）。
+pub const STDERR_MAX_QUEUE_BYTES: usize = 256 * 1024;
 /// 佇列中每筆記錄的固定開銷估計。
 const RECORD_OVERHEAD: usize = 64;
 /// 佇列清空後保留的容量上限（筆）；超過即釋放。
@@ -101,6 +104,13 @@ pub fn parse_level(raw: Option<&str>) -> LevelSetting {
 
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Warning as u8);
 static FILE_SINK: RwLock<Option<Arc<FileSink>>> = RwLock::new(None);
+static STDERR_SINK: RwLock<Option<Arc<StderrSink>>> = RwLock::new(None);
+static DEFAULT_STDERR: OnceLock<Arc<StderrSink>> = OnceLock::new();
+
+thread_local! {
+    /// 防止 `daemon-stderr` 寫入執行緒內發生 panic 觸發 hook 後再次遞迴入佇。
+    static IN_STDERR_WRITER: Cell<bool> = const { Cell::new(false) };
+}
 
 /// 設定全域等級。
 pub fn set_level(level: Level) {
@@ -173,7 +183,7 @@ fn record(id: &str, args: fmt::Arguments<'_>) -> String {
     body
 }
 
-/// 新增記錄：檔案 sink 先寫，再寫 stderr（`<LEVEL> <body>`）。
+/// 新增記錄：檔案 sink 與 stderr 寫入端各自以獨立有界佇列非同步處理，不阻塞呼叫端（FR-io-04）。
 fn write_record(level: Level, body: &str) {
     if let Some(sink) = file_sink() {
         sink.write_record(level, body);
@@ -183,7 +193,7 @@ fn write_record(level: Level, body: &str) {
     line.push(' ');
     line.push_str(body);
     line.push('\n');
-    write_stderr(line.as_bytes());
+    stderr_sink().write_line(level, line);
 }
 
 /// 既有的單行訊息：stderr 與改版前逐位元組相同（`msg` + 換行），另寫一份到記錄檔；不受等級過濾。
@@ -194,7 +204,7 @@ pub fn line(level: Level, msg: &str) {
     let mut out = String::with_capacity(msg.len() + 1);
     out.push_str(msg);
     out.push('\n');
-    write_stderr(out.as_bytes());
+    stderr_sink().write_line(level, out);
 }
 
 /// 既有的單行訊息，但記錄檔只寫 `file_msg`（例如 panic：訊息本文可能轉述任意資料，記錄檔只留位置，L6）。
@@ -205,37 +215,267 @@ pub fn line_with_file_text(level: Level, msg: &str, file_msg: &str) {
     let mut out = String::with_capacity(msg.len() + 1);
     out.push_str(msg);
     out.push('\n');
-    write_stderr(out.as_bytes());
+    stderr_sink().write_line(level, out);
 }
 
 /// 啟動失敗、行程即將結束的 ERROR：`stderr_text` 原樣寫 stderr（含換行），`file_text` 寫記錄檔。
 ///
-/// 先等記錄檔寫完（上限 [`FATAL_FLUSH`]）再寫 stderr：記錄檔無法寫入的提示因此排在失敗原因之前，
-/// stderr 的最後一行仍是失敗原因（L1）。只用在啟動主流程，不得由 RPC、RX、actor 呼叫。
+/// 先等記錄檔寫完並有界沖刷先前的 stderr 佇列（共用 [`FATAL_FLUSH`] 上限）再同步寫出 `stderr_text`：
+/// 記錄檔無法寫入的提示與前置警告因此維持原順序排在失敗原因之前，stderr 最後一行仍是失敗原因（L1、FR-io-04）。
+/// 只用在啟動主流程，不得由 RPC、RX、actor 呼叫。
 pub fn fatal(stderr_text: &str, file_text: &str) {
+    let deadline = Instant::now() + FATAL_FLUSH;
     if let Some(sink) = file_sink() {
         sink.write_record(Level::Error, file_text);
-        let _ = sink.flush(FATAL_FLUSH);
+        let _ = sink.flush(deadline.saturating_duration_since(Instant::now()));
     }
-    write_stderr(stderr_text.as_bytes());
+    let err_sink = stderr_sink();
+    let _ = err_sink.flush(deadline.saturating_duration_since(Instant::now()));
+    err_sink.write_sync(stderr_text.as_bytes());
 }
 
-/// 一次寫入 stderr（持鎖，與其他 Rust 寫入者不交錯）；寫失敗不影響呼叫端。
-///
-/// 測試建置改走 `eprint!`：libtest 只攔得到它，直接寫 stderr 的訊息會插進測試結果行。寫到真正 stderr 的位元組相同；
-/// `eprint!` 寫失敗會 panic，這裡一樣不影響呼叫端。
+/// 直接同步寫入 OS stderr（持鎖，不交錯；寫失敗不影響呼叫端，也不會因 BrokenPipe 觸發 panic hook）。
+fn write_os_stderr(bytes: &[u8]) {
+    use std::io::Write as _;
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(bytes);
+    let _ = err.flush();
+}
+
+/// 預設 stderr 寫入端：測試建置改走 `eprint!`（libtest 只攔得到它，避免干擾測試輸出），產品建置走 OS stderr。
+/// 產品 daemon 行程（`daemon_main::run`）一律安裝 [`StderrSink::new_os`]，直接走 OS stderr。
 #[cfg(any(test, feature = "test-fakes"))]
-fn write_stderr(bytes: &[u8]) {
+fn write_default_stderr(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
     let _ = std::panic::catch_unwind(|| eprint!("{text}"));
 }
 
 #[cfg(not(any(test, feature = "test-fakes")))]
-fn write_stderr(bytes: &[u8]) {
-    use std::io::Write as _;
-    let mut err = std::io::stderr().lock();
-    let _ = err.write_all(bytes);
-    let _ = err.flush();
+fn write_default_stderr(bytes: &[u8]) {
+    write_os_stderr(bytes);
+}
+
+/// 自訂 stderr 寫入回呼（供 [`StderrSink::with_writer`] 測試注入）。
+pub type StderrWriteFn = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// stderr 獨立有界非同步寫入端（FR-io-04）：與 [`FileSink`] 隔離，避免 stderr 管線塞滿反壓阻塞 RPC／actor／RX。
+///
+/// - 執行緒在第一筆寫出時才建立（預設等級無警告就不建執行緒），閒置停在條件變數、不輪詢。
+/// - 佇列滿時直接捨棄並累計行數；寫入端恢復後自動補一行 `serialwrapd: stderr 寫入阻塞，已捨棄 <N> 行診斷記錄`。
+/// - Drop 時通知寫入執行緒寫完佇列後結束，不永久殘留。
+pub struct StderrSink {
+    inner: Arc<StderrInner>,
+}
+
+struct StderrInner {
+    write_fn: StderrWriteFn,
+    max_bytes: usize,
+    low_level_bytes: usize,
+    queue: Mutex<StderrQueue>,
+    work: Condvar,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct StderrQueue {
+    items: VecDeque<String>,
+    bytes: usize,
+    submitted: u64,
+    processed: u64,
+    dropped: u64,
+    writing_drop_notice: bool,
+    writer: Writer,
+    closing: bool,
+}
+
+enum StderrItem {
+    Line(String),
+    Dropped(u64),
+}
+
+struct StderrWriterGone(Arc<StderrInner>);
+
+impl Drop for StderrWriterGone {
+    fn drop(&mut self) {
+        let mut q = self.0.queue();
+        q.writer = Writer::Gone;
+        q.items = VecDeque::new();
+        q.bytes = 0;
+        q.processed = q.submitted;
+        q.dropped = 0;
+        q.writing_drop_notice = false;
+        drop(q);
+        self.0.done.notify_all();
+    }
+}
+
+struct InStderrWriterGuard;
+
+impl Drop for InStderrWriterGuard {
+    fn drop(&mut self) {
+        IN_STDERR_WRITER.with(|c| c.set(false));
+    }
+}
+
+impl StderrSink {
+    /// 直接寫入 OS stderr（產品 `serialwrapd` 使用：BrokenPipe 不會觸發 panic hook）。
+    pub fn new_os() -> Self {
+        Self::with_writer(Arc::new(write_os_stderr), STDERR_MAX_QUEUE_BYTES)
+    }
+
+    /// 預設寫入端（測試建置走 `eprint!`，產品建置走 OS stderr）。
+    pub fn new_default() -> Self {
+        Self::with_writer(Arc::new(write_default_stderr), STDERR_MAX_QUEUE_BYTES)
+    }
+
+    /// 指定寫入回呼與佇列上限（位元組；至少保留單筆開銷）。
+    pub fn with_writer(write_fn: StderrWriteFn, max_bytes: usize) -> Self {
+        let low_level_bytes = (max_bytes / 4 * 3).max(1);
+        StderrSink {
+            inner: Arc::new(StderrInner {
+                write_fn,
+                max_bytes: max_bytes.max(1),
+                low_level_bytes,
+                queue: Mutex::new(StderrQueue::default()),
+                work: Condvar::new(),
+                done: Condvar::new(),
+            }),
+        }
+    }
+
+    /// 非阻塞入佇一行；佇列滿時直接丟棄並計數，不等待 stderr。
+    pub fn write_line(&self, level: Level, line: String) {
+        if IN_STDERR_WRITER.with(Cell::get) {
+            return;
+        }
+        let cost = line.len().saturating_add(RECORD_OVERHEAD);
+        let limit = if level >= Level::Warning {
+            self.inner.max_bytes
+        } else {
+            self.inner.low_level_bytes
+        };
+        let mut q = self.inner.queue();
+        if q.closing {
+            return;
+        }
+        if q.writer == Writer::NotStarted {
+            q.writer = self.inner.clone().spawn_writer();
+        }
+        if q.writer == Writer::Gone {
+            q.dropped = q.dropped.saturating_add(1);
+            return;
+        }
+        if q.bytes.saturating_add(cost) > limit {
+            q.dropped = q.dropped.saturating_add(1);
+            return;
+        }
+        q.items.push_back(line);
+        q.bytes = q.bytes.saturating_add(cost);
+        q.submitted += 1;
+        drop(q);
+        self.inner.work.notify_one();
+    }
+
+    /// 等目前已入佇的行與待報的丟棄計數寫完，最多等 `timeout`；從未寫出時不建執行緒並直接回 `true`。
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut q = self.inner.queue();
+        if q.writer == Writer::NotStarted {
+            return true;
+        }
+        let target = q.submitted;
+        while q.processed < target || q.dropped > 0 || q.writing_drop_notice {
+            if q.writer == Writer::Gone {
+                return false;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            q = self
+                .inner
+                .done
+                .wait_timeout(q, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+
+    /// 同步寫出（僅供 [`fatal`] 啟動致命錯誤使用）。
+    pub fn write_sync(&self, bytes: &[u8]) {
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.inner.write_fn)(bytes)));
+    }
+}
+
+impl Drop for StderrSink {
+    /// 通知寫入執行緒寫完佇列後結束；不等待。
+    fn drop(&mut self) {
+        self.inner.queue().closing = true;
+        self.inner.work.notify_one();
+    }
+}
+
+impl StderrInner {
+    fn queue(&self) -> MutexGuard<'_, StderrQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn spawn_writer(self: Arc<Self>) -> Writer {
+        let spawned = std::thread::Builder::new()
+            .name("daemon-stderr".to_string())
+            .spawn(move || self.run_writer());
+        match spawned {
+            Ok(_) => Writer::Running,
+            Err(_) => Writer::Gone,
+        }
+    }
+
+    fn run_writer(self: Arc<Self>) {
+        let _gone = StderrWriterGone(self.clone());
+        IN_STDERR_WRITER.with(|c| c.set(true));
+        let _in_writer = InStderrWriterGuard;
+        while let Some(item) = self.next_item() {
+            match item {
+                StderrItem::Dropped(count) => {
+                    let notice = format!("serialwrapd: stderr 寫入阻塞，已捨棄 {count} 行診斷記錄\n");
+                    let _ = catch_unwind(AssertUnwindSafe(|| (self.write_fn)(notice.as_bytes())));
+                    self.queue().writing_drop_notice = false;
+                    self.done.notify_all();
+                }
+                StderrItem::Line(line) => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| (self.write_fn)(line.as_bytes())));
+                    self.queue().processed += 1;
+                    self.done.notify_all();
+                }
+            }
+        }
+    }
+
+    fn next_item(&self) -> Option<StderrItem> {
+        let mut q = self.queue();
+        loop {
+            if q.dropped > 0 {
+                let count = q.dropped;
+                q.dropped = 0;
+                q.writing_drop_notice = true;
+                return Some(StderrItem::Dropped(count));
+            }
+            if let Some(line) = q.items.pop_front() {
+                q.bytes = q
+                    .bytes
+                    .saturating_sub(line.len().saturating_add(RECORD_OVERHEAD));
+                if q.items.is_empty() && q.items.capacity() > IDLE_QUEUE_CAPACITY {
+                    q.items = VecDeque::new();
+                }
+                return Some(StderrItem::Line(line));
+            }
+            if q.closing {
+                return None;
+            }
+            q = self.work.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 fn truncate_at_char(s: &mut String, max: usize) {
@@ -615,7 +855,8 @@ impl SinkInner {
             None => {
                 let mut line = msg;
                 line.push('\n');
-                write_stderr(line.as_bytes());
+                // FR-io-04：滿載／失敗提示交給獨立有界 stderr 寫入端，不可在 RPC 執行緒同步寫回已塞滿的 stderr。
+                stderr_sink().write_line(Level::Warning, line);
             }
         }
     }
@@ -641,9 +882,40 @@ pub fn file_sink() -> Option<Arc<FileSink>> {
     FILE_SINK.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// 等全域記錄檔 sink 處理完已送出的記錄，最多等 `timeout`；未安裝時直接成立。
+/// 安裝全域 stderr 寫入端（產品 `daemon_main::run` 與測試使用）。
+pub fn install_stderr_sink(sink: Arc<StderrSink>) {
+    *STDERR_SINK.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+}
+
+/// 移除全域自訂 stderr 寫入端（退回預設）。
+pub fn clear_stderr_sink() -> Option<Arc<StderrSink>> {
+    STDERR_SINK.write().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn active_stderr_sink_if_init() -> Option<Arc<StderrSink>> {
+    if let Some(sink) = STDERR_SINK.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(sink);
+    }
+    DEFAULT_STDERR.get().cloned()
+}
+
+fn stderr_sink() -> Arc<StderrSink> {
+    if let Some(sink) = STDERR_SINK.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return sink;
+    }
+    DEFAULT_STDERR
+        .get_or_init(|| Arc::new(StderrSink::new_default()))
+        .clone()
+}
+
+/// 等全域記錄檔 sink 與 stderr 寫入端處理完已送出的記錄，合計最多等 `timeout`；先沖刷記錄檔以涵蓋失敗提示。
 pub fn flush(timeout: Duration) -> bool {
-    file_sink().is_none_or(|sink| sink.flush(timeout))
+    let deadline = Instant::now() + timeout;
+    let file_ok = file_sink()
+        .is_none_or(|sink| sink.flush(deadline.saturating_duration_since(Instant::now())));
+    let stderr_ok = active_stderr_sink_if_init()
+        .is_none_or(|sink| sink.flush(deadline.saturating_duration_since(Instant::now())));
+    file_ok && stderr_ok
 }
 
 /// 加引號並跳脫控制字元的顯示（L6：只用於允許記錄的識別值，例如路徑與 by-id）。

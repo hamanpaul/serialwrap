@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sw_core::arbiter::CommandRegistry;
-use sw_core::daemon_log::{self, Code, FileSink, Level, LevelSetting, Q};
+use sw_core::daemon_log::{self, Code, FileSink, Level, LevelSetting, StderrSink, Q};
 use sw_core::dlog;
 use sw_core::event_engine::{EngineDeps, EventEngine};
 use sw_core::flash_endpoint::{EndpointShutdown, FlashCoordinator, FlashEndpoint, ENDPOINT_GRACE};
@@ -1272,6 +1272,7 @@ fn install_daemon_log(env: &EnvSnapshot, paths: &RuntimePaths, p: &Platform) -> 
     if let LevelSetting::Valid(level) = setting {
         daemon_log::set_level(level);
     }
+    daemon_log::install_stderr_sink(Arc::new(StderrSink::new_os()));
     let sink = Arc::new(FileSink::new(
         daemon_log::log_path(Path::new(&paths.state_dir)),
         p.fs.clone(),

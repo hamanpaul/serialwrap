@@ -1030,7 +1030,7 @@ fn f4_full_stderr_pipe_command_submit_replies_and_daemon_stop_completes() {
             &format!(r#"{{"cmd_id":"{cmd_id}"}}"#),
             Duration::from_secs(3),
         )
-        .is_ok_and(|r| r["status"] == "done")
+        .is_ok_and(|r| r["command"]["status"] == "done")
     });
 
     // F4(b)：仍不消費 stderr 管線，直接 daemon.stop——RPC 須回覆且 daemon 行程須在期限內正常結束。
