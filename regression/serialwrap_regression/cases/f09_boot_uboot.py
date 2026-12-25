@@ -1,4 +1,4 @@
-"""F9 開機時序與 U-Boot 保護（#69 #130 #139 #44 #14 #20）——全 destructive，收尾必回 READY。
+"""F9 開機時序與 U-Boot 保護（#69 #130 #139 #44 #14 #20 #326）——全 destructive，收尾必回 READY。
 
 本檔 case 都固定操作 COM0（bench 事實：prpl 板、U-Boot 2024.04、autoboot 窗實測 3
 秒）；COM1（bcm）的 U-Boot 具備性未確認，#224 BRCM 登入回歸另見
@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -498,6 +499,199 @@ def f9_uboot_readonly_and_console_kept(ctx):
                 human.send_line("reset")  # 護欄異常時的最後手段，仍只送 reset
         human.close()
         # 雙保險：不論上面哪個分支提前 return，都再確認一次板子確實回到 READY。
+        guards.ensure_ready(ctx, com, timeout_s=boot_wait_s)
+
+
+_BOOTLOADER_STUCK = "BOOTLOADER_STUCK"
+# 板子已進 U-Boot 的 RX 證據：banner、autoboot 倒數，或行首的 prompt。
+_UBOOT_SEEN = re.compile(rb"U-Boot \d|Hit any key to stop autoboot|(?:^|[\r\n])(?:=>|U-Boot>) ")
+
+
+def _bootloader_typed(ctx, com: str, start_seq: int) -> tuple[list[str], str | None]:
+    """WAL 從 ``start_seq``（送 ``reboot`` 之前）起，板子進入 U-Boot 之後是否有 daemon 的登入步驟：``post_login_cmd``
+    （``sh``）或 ready probe（``echo __READY__…``）。RX 出現 U-Boot banner、autoboot 倒數或 prompt 才開始算，因此
+    autoboot 被中斷當下的 TX 也涵蓋；重開前還在 Linux 的 TX 不算。只留序號與標籤，不把 RX 原文寫進報告。"""
+    hits: list[str] = []
+    cursor = start_seq
+    rx_tail = b""
+    in_uboot = False
+    for _ in range(20):
+        page = ctx.sw.run("log", "tail-raw", "--selector", com,
+                          "--from-seq", str(cursor), "--limit", "200")
+        if not page.get("ok") or not page.get("wal_file_exists", True):
+            return hits, "wal_unavailable"
+        records = page.get("records") or []
+        if not records and page.get("truncated"):
+            return hits, "wal_page_stalled"
+        for rec in records:
+            if rec.get("dir") not in ("RX", "TX"):
+                cursor = max(cursor, int(rec.get("seq") or cursor))
+                continue
+            try:
+                payload = base64.b64decode(rec.get("payload_b64") or "", validate=True)
+            except (ValueError, TypeError):
+                return hits, "wal_decode_failed"
+            if rec.get("dir") == "RX":
+                rx_tail = (rx_tail + payload)[-512:]
+                in_uboot = in_uboot or _UBOOT_SEEN.search(rx_tail) is not None
+            elif not in_uboot:
+                pass
+            elif payload.strip() == b"sh":
+                hits.append(f"seq={rec.get('seq')} post_login_sh")
+            elif b"__READY__" in payload:
+                hits.append(f"seq={rec.get('seq')} ready_probe_tx")
+            cursor = max(cursor, int(rec.get("seq") or cursor))
+        if not page.get("truncated"):
+            return hits, None if in_uboot else "uboot_not_in_wal"
+    return hits, "wal_page_limit"
+
+
+def _confirmed_ready(sess: dict) -> bool:
+    """daemon 已確認可下命令的 READY：重開後的過渡 READY（再確認待決、quiet 未過）不算。"""
+    return (sess.get("state") == "READY" and not sess.get("ready_reconfirm_pending")
+            and not sess.get("ready_reconfirm_failed") and not sess.get("boot_quiet_remaining_s"))
+
+
+def _stuck(sess: dict) -> bool:
+    return sess.get("state") == "ATTACHED" and sess.get("last_error") == _BOOTLOADER_STUCK
+
+
+@_case(
+    "f9-uboot-interrupt-not-ready",
+    "中斷 autoboot 停在 U-Boot 時不得判 READY，離開後自動回 READY（issue 326，BC-37）",
+    issues=("#326",),
+    requires=("human_frontend",),
+    hints=(
+        "需要可重開的板子：本案經 human console 送重開指令，再中斷 autoboot 讓板子停在 U-Boot prompt。",
+        "issue 326 的回歸是『板子停在 `=> `／`U-Boot> `／`CFE> ` 時 daemon 判成 READY，"
+        "`post_login_cmd` 與 ready probe 被打進 U-Boot』；BC-37 起應收斂為 ATTACHED＋`BOOTLOADER_STUCK`。",
+        "停在 U-Boot 期間本案不送任何 U-Boot 命令；收尾只經 guards.UBootConsole.leave('reset')。",
+    ),
+)
+def f9_uboot_interrupt_not_ready(ctx):
+    """issue 326（BC-37）：板子停在 U-Boot 時 session 不得判 READY。
+
+    oracle：
+    1. 中斷 autoboot 後先等 daemon 自己的 READY 再確認跑完（boot quiet 過期、待決清掉，上限 ``boot_wait_s``），
+       期間 session 一次都不能是「已確認的 READY」；確認點結束仍沒收斂時，以 ``session recover``（U5 的手動入口）
+       觸發一次，再觀察 60 秒。
+    2. 收斂結果必須是 ``ATTACHED``＋``last_error=BOOTLOADER_STUCK``。
+    3. 中斷之後的 WAL 不得有 daemon 送出的 ``sh`` 或 ``echo __READY__…``（U2）。
+    4. ``reset`` 離開 U-Boot 後，不經人工恢復即自動回 READY（U7），且 boot_id 證明真的重開過。
+    """
+    com = ctx.cfg["boards"][0]["com"]
+    boot_wait_s = float(ctx.cfg["timeouts"]["boot_wait_s"])
+    observe_s = 60.0
+    proof = reboot_proof.RebootProof.take(ctx, com)
+    if isinstance(proof, CaseResult):
+        return proof
+    human = ctx.human("f9u326", "minicom")
+    human.open(com)
+    ub: guards.UBootConsole | None = None
+    interrupted = False
+    left = False
+
+    try:
+        time.sleep(6)  # 等 console frontend attach
+        # 起點取在重開之前：重開、中斷 autoboot 到 daemon 收斂的整段 TX 都要看得到。
+        wal = ctx.sw.run("wal", "current-seq")
+        if not wal.get("ok") or not isinstance(wal.get("seq"), int):
+            return CaseResult("SKIP", reason="無法取得重開前的 WAL seq", category="environment",
+                              reason_code="wal_unavailable")
+        start_seq = int(wal["seq"])
+        ub = guards.UBootConsole(ctx, com, human)
+        human.send_line(reboot_proof.reboot_cmd(ctx.cfg))
+        interrupted = ub.interrupt_autoboot(window_s=60.0)
+        ctx.note("interrupt-autoboot.txt", f"interrupted={interrupted}")
+        if not interrupted:
+            return CaseResult(
+                "FAIL",
+                reason="重開後 60s 內未能攔到 U-Boot autoboot（板子沒有出現 U-Boot prompt）",
+                category="test", reason_code="autoboot_interrupt_failed",
+            )
+        timeline: list[str] = []
+        sess: dict = {}
+        recovered = False
+        # 先等 daemon 自己的 READY 再確認（boot quiet 過期後的確認點，U5 入口之一）跑完，上限 boot_wait_s；
+        # 確認點結束仍沒收斂、或等到上限，才手動觸發一次 recover（另一個入口），再觀察 observe_s。
+        deadline = time.monotonic() + boot_wait_s
+        while True:
+            sess = ctx.sw.session(com)
+            timeline.append(f"state={sess.get('state')} last_error={sess.get('last_error')} "
+                            f"pending={sess.get('ready_reconfirm_pending')} "
+                            f"quiet={sess.get('boot_quiet_remaining_s')}")
+            if _confirmed_ready(sess) or _stuck(sess):
+                break
+            reconfirm_done = (not sess.get("boot_quiet_remaining_s") and not sess.get("ready_reconfirm_pending")
+                              and sess.get("state") != "RECOVERING")
+            expired = time.monotonic() >= deadline
+            if recovered and expired:
+                break
+            if not recovered and (reconfirm_done or expired):
+                ctx.note("session-recover.json", str(ctx.sw.run("session", "recover", "--selector", com)))
+                recovered = True
+                deadline = time.monotonic() + observe_s
+                continue
+            time.sleep(2)
+        timeline_path = ctx.note("session-timeline.txt", "\n".join(timeline))
+
+        if _confirmed_ready(sess):
+            return CaseResult(
+                "FAIL",
+                reason="板子停在 U-Boot prompt，session 卻被判為 READY（issue 326 回歸）",
+                category="test", reason_code="ready_at_bootloader",
+                evidence={"session-timeline": timeline_path},
+            )
+        if not _stuck(sess):
+            return CaseResult(
+                "FAIL",
+                reason=f"停在 U-Boot 時未收斂為 ATTACHED＋{_BOOTLOADER_STUCK}"
+                f"（末態 state={sess.get('state')!r}、last_error={sess.get('last_error')!r}）",
+                category="test", reason_code="bootloader_not_reported",
+                evidence={"session-timeline": timeline_path},
+            )
+        typed, wal_error = _bootloader_typed(ctx, com, start_seq)
+        typed_path = ctx.note("bootloader-tx.txt", "\n".join(typed))
+        if wal_error:
+            return CaseResult("SKIP", reason=f"WAL 讀取失敗（{wal_error}），無法判定是否有命令打進 U-Boot",
+                              category="environment", reason_code=wal_error,
+                              evidence={"session-timeline": timeline_path})
+        if typed:
+            return CaseResult(
+                "FAIL",
+                reason=f"停在 U-Boot 期間 daemon 仍送出登入步驟（{', '.join(typed)}；issue 326 回歸）",
+                category="test", reason_code="cmd_typed_into_bootloader",
+                evidence={"session-timeline": timeline_path, "bootloader-tx": typed_path},
+            )
+
+        ub.leave("reset")  # 完整硬重開（operator 裁示：脫困一律 reset）
+        left = True
+        # U7：之後收到開機 banner 或正常 prompt 就重新確認；不得需要人工 recover 才回 READY。
+        if not ctx.sw.wait_state(com, "READY", timeout_s=boot_wait_s):
+            final = ctx.sw.session(com)
+            return CaseResult(
+                "FAIL",
+                reason=f"reset 離開 U-Boot 後 {boot_wait_s:.0f}s 內未自動回 READY"
+                f"（末態 state={final.get('state')!r}、last_error={final.get('last_error')!r}）",
+                category="test", reason_code="not_ready_after_reset",
+                evidence={"session-timeline": timeline_path},
+            )
+        unproven = proof.wait(time.monotonic() + boot_wait_s)
+        if unproven is not None:
+            unproven.evidence["session-timeline"] = timeline_path
+            return unproven
+        return CaseResult("PASS", reason="停在 U-Boot 時收斂為 ATTACHED＋BOOTLOADER_STUCK、沒有命令打進 U-Boot，"
+                          "reset 後自動回 READY",
+                          evidence={"session-timeline": timeline_path})
+    finally:
+        # 早退路徑板子可能還停在 U-Boot prompt——ensure_ready 的 recover 不會替板子下 reset。
+        if interrupted and not left:
+            try:
+                if ub is not None:
+                    ub.leave("reset")
+            except Exception:
+                human.send_line("reset")  # 護欄異常時的最後手段，仍只送 reset
+        human.close()
         guards.ensure_ready(ctx, com, timeout_s=boot_wait_s)
 
 

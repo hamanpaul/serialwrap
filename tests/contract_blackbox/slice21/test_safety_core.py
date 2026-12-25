@@ -466,7 +466,8 @@ def _prepare_reject(row: str, request):
         # OD-36：READY_UNCONFIRMED 只在 #162 READY 再確認 pending 逾時（READY_RECONFIRM_MAX_S＝300 s）或逾次
         # （READY_RECONFIRM_MAX_ATTEMPTS）後出現：READY 中收到 boot banner（quiet＋再確認 pending）且目標不回應，
         # 等到 `ready_reconfirm_failed` 落終態才送被拒命令。
-        #   DUT 持續吐出非 prompt 的 bootloader 行（RX 不 idle）：兩個 daemon 都不會在期限內送確認 probe，
+        #   DUT 持續吐出不是任何 prompt 的開機訊息（RX 不 idle；尾行若是 bootloader prompt，Rust 0.5.3 起改判
+        #   ATTACHED＋BOOTLOADER_STUCK，見 BC-37 與 test_p7_quiet_reconfirm.py）：兩個 daemon 都不會在期限內送確認 probe，
         #   以純逾時（READY_RECONFIRM_MAX_S）落終態；不依賴 readiness reprobe（Rust 屬 Slice 2.3，OD-34）。
         import threading
 
@@ -477,7 +478,7 @@ def _prepare_reject(row: str, request):
         def _chatter() -> None:
             while not stop.wait(0.5):
                 try:
-                    t.emit(b"=> \r\n")
+                    t.emit(b"net: waiting for link\r\n")
                 except Exception:  # noqa: BLE001 — target 已關閉即停止
                     return
 

@@ -2680,6 +2680,7 @@ impl Shared {
         detached_error: Option<String>,
         preopened: Option<Preopened>,
         sid_override: Option<&str>,
+        detect_bootloader: Option<String>,
     ) -> Option<String> {
         let sid = sid_override
             .map(str::to_string)
@@ -2758,6 +2759,9 @@ impl Shared {
         }
         if let Some(err) = detached_error {
             core.init_detached_error(err, self.now_iso());
+        }
+        if let Some(matched) = detect_bootloader {
+            core.init_detect_bootloader(matched);
         }
         #[cfg(feature = "test-fakes")]
         let history = {
@@ -2939,6 +2943,7 @@ impl Shared {
         source: &str,
         detached_error: Option<String>,
         preopened: Option<Preopened>,
+        detect_bootloader: Option<String>,
     ) -> Option<String> {
         let com = inner
             .pending_com
@@ -2970,6 +2975,7 @@ impl Shared {
             detached_error,
             preopened,
             None,
+            detect_bootloader,
         )?;
         if alias_kind == AliasKind::Session && alias == choice.alias {
             registry.associate_custom_session_with_device(&alias, &sid, by_id, &self.now_iso());
@@ -4952,11 +4958,14 @@ impl Shared {
             let _ = op.close_parts(parts);
             return;
         }
+        let mut detect_bootloader = None;
         if tpl.is_none() {
-            if let Some(t) = self.detect_template(op, &mut parts) {
+            let (detected, bootloader) = self.detect_template(op, &mut parts);
+            if let Some(t) = detected {
                 tpl = Some(t);
                 source = "detected";
             }
+            detect_bootloader = bootloader;
         }
         if tpl.is_none() {
             tpl = self.default_passthrough_template();
@@ -4987,8 +4996,15 @@ impl Shared {
                     Some(token) => Preopened::claimed(real.clone(), parts, token),
                     None => Preopened::new(real.clone(), parts),
                 });
-                let sid = self
-                    .session_from_template_locked(&mut inner, &tpl, by_id, source, None, preopened);
+                let sid = self.session_from_template_locked(
+                    &mut inner,
+                    &tpl,
+                    by_id,
+                    source,
+                    None,
+                    preopened,
+                    detect_bootloader.take(),
+                );
                 if let Some(sid) = sid {
                     inner.probe_paths.insert(sid.clone(), real.clone());
                     let born = inner.sessions.get(&sid).is_some_and(|entry| {
@@ -5052,6 +5068,7 @@ impl Shared {
             by_id,
             src,
             Some(format!("ATTACH_FAILED:{}", open_error_class(err))),
+            None,
             None,
         );
     }
@@ -5156,31 +5173,47 @@ impl Shared {
 
     /// `detect_template`：送 `\n`、等待 3.0 s（Clock）、以 RX 快照依序比對候選模板的 prompt（再以 login regex 備選）。
     /// 候選排除 passthrough 與 `console_unlock_env`（Python `detect_template`）。RX／TX 以 `com=PROBE` 寫 WAL。
-    fn detect_template(&self, op: &AttachOp, parts: &mut HandleParts) -> Option<ProfileTemplate> {
+    ///
+    /// issue 326（BC-37 U4）：尾行是任一候選 template 的 bootloader 尾行時不選任何 template，第二個值回傳命中的樣式。
+    fn detect_template(
+        &self,
+        op: &AttachOp,
+        parts: &mut HandleParts,
+    ) -> (Option<ProfileTemplate>, Option<String>) {
         let mut buf = vec![0u8; 8192];
         // `clear_rx_buffer`：丟棄開埠後已到的舊資料（仍寫 WAL）。
         let _ = self.probe_drain(parts, &mut buf);
         if !self.probe_send(op, parts, b"\n") {
             // Python：`send_command("")` 拋例外 → 呼叫端 `except: detected = None`，不睡、不比對（審查 F71）。
-            return None;
+            return (None, None);
         }
         self.clock.sleep(DETECT_PROBE);
         let bytes = self.probe_drain(parts, &mut buf);
-        let snapshot = clean_text(&String::from_utf8_lossy(&bytes));
+        let raw = String::from_utf8_lossy(&bytes);
+        // `login_fsm.detect_template`：只略過 passthrough 與 console_unlock_env（P7 Task 3 退役 Slice 2.1 能力閘，
+        // post_login_cmd 模板恢復為候選）。
+        let candidates = || {
+            self.templates
+                .iter()
+                .zip(&self.template_patterns)
+                .filter(|(tpl, _)| {
+                    tpl.platform != "passthrough"
+                        && !tpl
+                            .console_unlock_env
+                            .as_deref()
+                            .is_some_and(|v| !v.is_empty())
+                })
+        };
+        if let Some(matched) = candidates().find_map(|(_, patterns)| {
+            crate::quiet_gate::bootloader_tail(&raw, patterns.bootloader_or_fallback())
+        }) {
+            return (None, Some(matched));
+        }
+        let snapshot = clean_text(&raw);
         let mut login_candidate: Option<ProfileTemplate> = None;
-        for (tpl, patterns) in self.templates.iter().zip(&self.template_patterns) {
-            // `login_fsm.detect_template`：只略過 passthrough 與 console_unlock_env（P7 Task 3 退役 Slice 2.1 能力閘，
-            // post_login_cmd 模板恢復為候選）。
-            if tpl.platform == "passthrough"
-                || tpl
-                    .console_unlock_env
-                    .as_deref()
-                    .is_some_and(|v| !v.is_empty())
-            {
-                continue;
-            }
+        for (tpl, patterns) in candidates() {
             match patterns.prompt.search_ok(&snapshot) {
-                Some(true) => return Some(tpl.clone()),
+                Some(true) => return (Some(tpl.clone()), None),
                 Some(false) => {}
                 None => continue,
             }
@@ -5188,7 +5221,7 @@ impl Shared {
                 login_candidate = Some(tpl.clone());
             }
         }
-        login_candidate
+        (login_candidate, None)
     }
 
     /// 讀完目前可讀的 PROBE RX（零等待），逐塊寫 WAL（com=PROBE），回傳讀到的位元組。
@@ -5360,7 +5393,8 @@ impl Shared {
             self.abort_external_attach(sid, by_id, token, Some(parts));
             return;
         }
-        let detected = self.detect_template(op, &mut parts);
+        // issue 326：再偵測看到 bootloader 尾行時同樣不選 template（維持 fallback）。
+        let (detected, _) = self.detect_template(op, &mut parts);
         if !self.external_still_valid(by_id, &real, op, token) {
             self.abort_external_attach(sid, by_id, token, Some(parts));
             return;
@@ -6022,6 +6056,7 @@ impl Shared {
                     None,
                     None,
                     None,
+                    None,
                 );
                 if let Some(row) = released {
                     self.model_apply(StateDelta::Released {
@@ -6136,6 +6171,7 @@ impl Shared {
                 None,
                 None,
                 Some(sid),
+                None,
             );
             if alias_kind == AliasKind::Automatic && aliases.row(&alias).is_none() {
                 aliases.set_automatic_for_session(sid, &alias, &now);

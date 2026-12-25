@@ -95,7 +95,7 @@ impl ScriptClock {
         self.st.lock().unwrap().now
     }
 
-    fn append_now(&self, text: &str) {
+    pub fn append_now(&self, text: &str) {
         let now = self.now();
         let seq = self.rx_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.rx.append(text.as_bytes(), now, 1, seq);

@@ -1410,6 +1410,77 @@ entries:
     - cargo:sw-daemon::dispatch::i272_log_tail_range_reports_rotated_out_when_from_seq_precedes_current_file
     - cargo:sw-daemon::dispatch::i272_log_tail_range_without_rows_reports_null_available
     owner_phase: P7
+  bc:BC-37:
+    nodeids:
+    - cargo:sw-core::i326_bootloader_lock::i326_l3_kernel_message_then_prompt_with_keystroke_in_window_stays_locked
+    - cargo:sw-core::i326_bootloader_lock::i326_l4_backspace_echo_restores_bootloader_tail_relocks
+    - cargo:sw-core::i326_bootloader_lock::i326_l4_presend_check_after_manual_probe_result
+    - cargo:sw-core::i326_bootloader_lock::i326_l4_single_chunk_kernel_message_then_bootloader_tail_stays_locked
+    - cargo:sw-core::i326_bootloader_lock::i326_l4_split_echo_kernel_line_then_prompt_relocks_zero_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t10_user_at_host_prompt_releases_then_ready
+    - cargo:sw-core::i326_bootloader_lock::i326_t11_bare_hash_prompt_stays_locked_until_manual_recover
+    - cargo:sw-core::i326_bootloader_lock::i326_t12_relock_on_bootloader_tail_after_release
+    - cargo:sw-core::i326_bootloader_lock::i326_t13_manual_entries_on_half_typed_command_zero_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t14_printenv_bootcmd_echo_starting_kernel_not_evidence
+    - cargo:sw-core::i326_bootloader_lock::i326_t15_last_error_never_changes_during_t1_to_t6
+    - cargo:sw-core::i326_bootloader_lock::i326_t16_never_locked_prompt_unavailable_relocks_on_tail
+    - cargo:sw-core::i326_bootloader_lock::i326_t17_shutdown_during_reboot_recovery_probe_not_reclassified
+    - cargo:sw-core::i326_bootloader_lock::i326_t1_prompt_redraw_then_half_typed_command_zero_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t2_prompt_redraw_then_running_command_zero_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t3_agent_lease_bytes_only_zero_daemon_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t4_brcm_tftp_progress_one_hash_per_second_zero_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t5_brcm_tftp_progress_then_silence_zero_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t6_banner_countdown_interrupted_half_typed_zero_tx
+    - cargo:sw-core::i326_bootloader_lock::i326_t7_kernel_messages_release_then_ready
+    - cargo:sw-core::i326_bootloader_lock::i326_t8_kernel_message_split_across_chunks_releases
+    - cargo:sw-core::i326_bootloader_lock::i326_t9_login_and_boot_done_tails_release_then_ready
+    - cargo:sw-core::i326_bootloader_login::i326_custom_bootloader_list_overlapping_shell_prompt_follows_list
+    - cargo:sw-core::i326_bootloader_login::i326_half_line_bootloader_prompt_not_taken_as_shell
+    - cargo:sw-core::i326_bootloader_login::i326_l3_exit_evidence_shipped_profiles
+    - cargo:sw-core::i326_bootloader_login::i326_l9_shipped_command_profiles_include_builtin_three
+    - cargo:sw-core::i326_bootloader_login::i326_normal_shell_tails_still_ready
+    - cargo:sw-core::i326_bootloader_login::i326_others_template_tails_unchanged
+    - cargo:sw-core::i326_bootloader_login::i326_prompt_followed_by_log_is_not_bootloader
+    - cargo:sw-core::i326_bootloader_login::i326_screen_list_is_only_basis
+    - cargo:sw-core::i326_bootloader_login::i326_u1_login_wait_at_bootloader_does_not_send_secret
+    - cargo:sw-core::i326_bootloader_login::i326_u1_post_login_prompt_at_bootloader
+    - cargo:sw-core::i326_bootloader_login::i326_u1_u3_nonce_step_at_bootloader
+    - cargo:sw-core::i326_bootloader_login::i326_u1_u3_ready_prompt_step_at_bootloader
+    - cargo:sw-core::i326_bootloader_login::i326_u2_first_probe_at_bootloader_sends_nothing_more
+    - cargo:sw-core::i326_bootloader_login::i326_u4_detect_template_at_bootloader_selects_none
+    - cargo:sw-core::i326_bootloader_login::i326_u6_bootloader_text_in_middle_tail_normal_prompt_ready
+    - cargo:sw-core::i326_bootloader_login::i326_u8_passthrough_plan_unchanged
+    - cargo:sw-core::i326_bootloader_login::i326_u8_passthrough_profile_login_fsm_unchanged
+    - cargo:sw-core::i326_bootloader_session::i326_u2_prompt_already_on_screen_at_open
+    - cargo:sw-core::i326_bootloader_session::i326_u4_dynamic_detect_at_bootloader
+    - cargo:sw-core::i326_bootloader_session::i326_u5_auto_reprobe_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u5_auto_reprobe_stuck_result_after_tail_moved_on
+    - cargo:sw-core::i326_bootloader_session::i326_u5_first_attach_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u5_first_attach_uboot_prompt_revoked_by_own_banner_text
+    - cargo:sw-core::i326_bootloader_session::i326_u5_first_attach_with_credentials_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u5_ready_reconfirm_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u5_ready_reconfirm_deadline_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u5_ready_reconfirm_flipped_by_submit_then_tick_converges
+    - cargo:sw-core::i326_bootloader_session::i326_u5_reboot_recovery_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u5_reboot_recovery_uboot_prompt_revoked_by_own_banner_text
+    - cargo:sw-core::i326_bootloader_session::i326_u5_recover_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u5_recover_uboot_prompt_revoked_by_own_banner_text
+    - cargo:sw-core::i326_bootloader_session::i326_u5_recover_with_credentials_bootloader_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u7_boot_banner_keeps_lock_no_tx
+    - cargo:sw-core::i326_bootloader_session::i326_u7_boot_to_shell_after_uboot_output_ready
+    - cargo:sw-core::i326_bootloader_session::i326_u7_kernel_message_restarts_confirmation
+    - cargo:sw-core::i326_bootloader_session::i326_u7_lock_after_auto_reprobe_stuck_then_kernel_ready
+    - cargo:sw-core::i326_bootloader_session::i326_u7_lock_holds_on_printenv_uboot_text_no_tx
+    - cargo:sw-core::i326_bootloader_session::i326_u7_lock_holds_on_progress_line_then_prompt_no_tx
+    - cargo:sw-core::i326_bootloader_session::i326_u7_lock_holds_on_uboot_prompt_redraw_no_tx
+    - cargo:sw-core::i326_bootloader_session::i326_u7_lock_holds_on_usage_line_then_prompt_no_tx
+    - cargo:sw-core::i326_bootloader_session::i326_u7_no_auto_reprobe_while_stuck
+    - cargo:sw-core::i326_bootloader_session::i326_u7_self_test_classifies_bootloader
+    - cargo:sw-core::i326_bootloader_session::i326_u8_passthrough_unchanged
+    - cargo:sw-daemon::i326_uboot_pty_daemon::i326_daemon_pty_uboot_no_command_after_first_probe
+    - cargo:sw-core::i326_bootloader_login::i326_u2_bootloader_arrives_just_before_password_not_sent
+    - cargo:sw-core::i326_bootloader_login::i326_u2_bootloader_arrives_just_before_ready_probe_not_sent
+    owner_phase: P7
   bc:BC-40:
     nodeids:
     - cargo:sw-core::i384_rebound_convergence::i384_close_blocked_alone_never_parks_attaching
@@ -4167,6 +4238,7 @@ l1_only_approvals:
   "bc:BC-34": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-34 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-35": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-35 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-36": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-36 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-37": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-37 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-40": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-40 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

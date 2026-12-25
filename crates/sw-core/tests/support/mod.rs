@@ -1971,6 +1971,21 @@ impl ActorRig {
         )
     }
 
+    /// 同 `new_with_controlled_clock`，但在 actor 啟動前可調整 `SessionCore`（issue 326：掛 `last_error` 觀察者）。
+    pub fn new_with_controlled_clock_and(
+        profile_yaml: &str,
+        setup: impl FnOnce(&mut SessionCore),
+    ) -> ActorRig {
+        Self::new_inner_with_clock(
+            profile_yaml,
+            setup,
+            false,
+            sw_core::capture::BackgroundIndex::new(),
+            67_108_864,
+            FakeClock::at(0, 0),
+        )
+    }
+
     /// 同 `new_with`，並注入共用的 background capture 索引（審查 F28：全域上限）。
     pub fn new_with_bg_index(
         profile_yaml: &str,
