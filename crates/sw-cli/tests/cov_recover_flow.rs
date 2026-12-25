@@ -322,3 +322,46 @@ fn recover_reports_config_that_changed_after_the_registration_was_restored() {
     assert_eq!(s(dict(&j, "recovered_journal"), "message"), "還原後的 config.yaml 與原始 SHA-256 不一致");
     assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"), "必須保留 journal");
 }
+
+#[test]
+fn recover_reports_config_that_disappeared_after_the_registration_was_restored() {
+    let probe = crashed_at(POST_SWITCH);
+    let config = probe.config_path();
+    let mut t = probe.with_hook_at("restore_supervisor_and_daemon:after_registration", move || {
+        let _ = std::fs::remove_file(&config);
+    });
+    t.clear_crash();
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    let j = json(&out);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(j["recovered_journal"]["reason"], "restore_verify_failed");
+    assert_eq!(s(dict(&j, "recovered_journal"), "message"), "原始安裝的 config.yaml 在回復後遺失");
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
+}
+
+#[test]
+fn recover_reports_config_that_appeared_although_the_original_install_had_none() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+        .with_crash_at(POST_SWITCH);
+    let _ = std::fs::remove_file(t.config_path());
+    assert_eq!(t.run_from_bundle(&["setup"]).0, 137);
+    let config = t.config_path();
+    let mut t = t.with_hook_at("restore_supervisor_and_daemon:after_registration", move || {
+        std::fs::write(&config, b"supervision_mode: on-demand\n").unwrap();
+    });
+    t.clear_crash();
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    let j = json(&out);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(j["recovered_journal"]["reason"], "restore_verify_failed");
+    assert_eq!(s(dict(&j, "recovered_journal"), "message"), "原始安裝沒有 config.yaml，但回復後檔案仍存在");
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
+}

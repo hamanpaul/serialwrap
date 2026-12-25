@@ -620,3 +620,78 @@ fn safety_check_busy_session_with_text_counter_lists_only_the_interactive_reason
     assert_eq!(reasons.len(), 1, "{reasons:?}");
     assert_eq!(reasons[0]["reason"], "interactive_console");
 }
+
+// ---- run_update／run_install 的跨操作轉送與驗證失敗 ------------------------------------------------
+
+fn win_update_env() -> TestEnv {
+    TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+}
+
+#[test]
+fn run_update_without_a_current_release_is_carried_out_as_an_install() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", false, false)
+        .with_process()
+        .with_new_daemon_reporting_version(CURRENT_VERSION);
+    let bundle = t.bundle_dir();
+    let report = t.with_cli_ctx(|ctx| sw_cli::rollback::run_update(ctx, &bundle, &SupervisionMode::WindowsTask, false, false));
+    assert_eq!(report.op, "install", "沒有 current 的 update 必須改走首次安裝：{report:?}");
+    assert!(report.ok, "{report:?}");
+    assert_eq!(current_version_of(&t), CURRENT_VERSION);
+    assert_eq!(report.from_version, None);
+}
+
+#[test]
+fn run_install_with_an_existing_current_release_is_carried_out_as_an_update() {
+    let t = win_update_env();
+    let bundle = t.bundle_dir();
+    let ns = sw_cli::argparse::Namespace::default();
+    let report = t.with_cli_ctx(|ctx| sw_cli::rollback::run_install(ctx, &bundle, &ns));
+    assert_eq!(report.op, "update", "已有 current 的 install 必須改走更新：{report:?}");
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.from_version.as_deref(), Some("0.4.0"));
+    assert_eq!(current_version_of(&t), CURRENT_VERSION);
+}
+
+#[test]
+fn run_update_reports_unreadable_current_and_missing_bundle_manifest_as_verify_failures() {
+    let t = win_update_env();
+    t.write_file(&t.root().current_file, b"{x");
+    let bundle = t.bundle_dir();
+    let report = t.with_cli_ctx(|ctx| sw_cli::rollback::run_update(ctx, &bundle, &SupervisionMode::WindowsTask, false, false));
+    assert!(!report.ok);
+    assert_eq!((report.error_code, report.phase), (Some("INVALID_ARGS"), Some("update_verify")));
+    assert_eq!(report.steps.last().map(|st| st.step.as_str()), Some("verify"));
+    assert_eq!(std::fs::read(t.root().current_file).unwrap(), b"{x");
+
+    let t = win_update_env();
+    let bundle = t.bundle_dir();
+    std::fs::remove_file(bundle.join("release-manifest.json")).unwrap();
+    let report = t.with_cli_ctx(|ctx| sw_cli::rollback::run_update(ctx, &bundle, &SupervisionMode::WindowsTask, false, false));
+    assert!(!report.ok);
+    assert_eq!((report.error_code, report.phase, report.reason.as_deref()), (Some("INVALID_ARGS"), Some("update_verify"), Some("manifest_invalid")));
+    assert!(report.message.as_deref().unwrap_or("").starts_with("bundle 缺少 release-manifest.json"), "{report:?}");
+    assert_eq!(current_version_of(&t), "0.4.0");
+    assert!(t.service().actions().is_empty(), "manifest 驗證失敗前不得動監管項");
+}
+
+#[test]
+fn safety_check_treats_a_dropped_probe_connection_as_an_empty_response_and_refuses() {
+    let t = win()
+        .with_rpc_ok(TestEnv::win_endpoint(), "health.ping", r#"{"ok":true}"#)
+        .with_rpc_fail_after_send(TestEnv::win_endpoint(), "mcu.status");
+    let (code, detail) = check(&t).unwrap_err();
+    assert_eq!(code, "EMPTY_RESPONSE");
+    assert_eq!(detail.get("probe"), Some(&PyValue::Str("mcu.status".into())));
+    assert_eq!(detail.get("health"), Some(&PyValue::Str("unknown".into())));
+    assert_eq!(detail.get("reason"), Some(&PyValue::Str("malformed_response".into())), "{detail:?}");
+}

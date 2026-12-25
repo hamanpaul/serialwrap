@@ -1138,3 +1138,26 @@ fn update_refuses_snapshot_when_the_systemd_unit_that_should_exist_is_missing() 
     assert!(t.rpc().requests().iter().all(|r| r.1 != "daemon.handoff_stop" && r.1 != "daemon.stop"), "快照失敗就不得停 daemon");
     assert_eq!(current_version(&t), "0.4.0");
 }
+
+#[test]
+fn update_snapshot_fails_when_the_registered_task_cannot_be_exported_or_is_malformed() {
+    let query = ["schtasks", "/Query", "/TN", "serialwrap", "/XML"];
+    let cases: Vec<(i32, &str, &str, &str)> = vec![
+        (1, "", "ERROR: denied\n", "無法匯出已註冊的 Windows Task XML（rc=1）：ERROR: denied"),
+        (0, "<Task><Settings></Settings></Task>", "", "匯出的 Windows Task XML 缺少唯一的 Settings/Enabled 欄位"),
+        (0, "plain text, not xml", "", "無法匯出已註冊的 Windows Task XML（rc=0）："),
+    ];
+    for (rc_value, stdout, stderr, message) in cases {
+        let t = win_idle_update().with_command(&query, rc_value, stdout, stderr);
+        let (rc, j, _) = run_json(&t, &["setup"]);
+        assert_eq!(rc, 2, "{message}");
+        assert_eq!(
+            (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+            ("INTERNAL_ERROR", "update_journal", "journal_write_failed"),
+            "{message}"
+        );
+        assert!(s(&j, "message").contains(message), "訊息應含「{message}」：{j:?}");
+        assert!(acts(&t).is_empty(), "{message}：快照沒做成就不得動監管項");
+        assert_eq!(current_version(&t), "0.4.0");
+    }
+}
