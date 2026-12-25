@@ -2369,4 +2369,40 @@ fn f7_tail_range_report_does_not_mask_first_seq_io_error_as_none() {
     assert!(empty.rows.is_empty());
     assert!(!empty.truncated);
     assert_eq!(empty.available_from_seq, None);
+
+    // 直接驗證 read::available_with：遇到 I/O 錯誤（有／無首列錨點）皆傳回 Err，空檔回 Ok(None)。
+    let line = canonical_line(100, "COM0", "RX", b"a", PyDict::new());
+    let mut with_nl = line.clone();
+    with_nl.push(b'\n');
+    let fs3 = FakeWalFs::new();
+    fs3.external_replace(&wal_path(), &with_nl);
+    let file = fs3.open_read(&wal_path()).unwrap().unwrap();
+    let len = file.len().unwrap();
+    let anchor = super::read::FirstAnchor {
+        seq: 100,
+        len,
+        hash: 0,
+    };
+    fs3.fail_read_at_after(
+        &wal_path(),
+        0,
+        PalError::plain(PalErrorKind::Io, "available_with anchor io error"),
+    );
+    let err = super::read::available_with(&*file, len, Some(anchor), 4096)
+        .expect_err("帶錨點時 I/O 錯誤必須傳回 Err");
+    assert_eq!(err.kind, PalErrorKind::Io);
+    fs3.fail_read_at_after(
+        &wal_path(),
+        0,
+        PalError::plain(PalErrorKind::Io, "available_with scan io error"),
+    );
+    let err = super::read::available_with(&*file, len, None, 4096)
+        .expect_err("無錨點掃描時 I/O 錯誤必須傳回 Err");
+    assert_eq!(err.kind, PalErrorKind::Io);
+    fs3.external_replace(&wal_path(), b"");
+    let empty_file = fs3.open_read(&wal_path()).unwrap().unwrap();
+    assert_eq!(
+        super::read::available_with(&*empty_file, 0, None, 4096).unwrap(),
+        None
+    );
 }

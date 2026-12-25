@@ -3979,39 +3979,38 @@ fn f7_rpc_range_propagates_first_seq_io_error_instead_of_null() {
             1,
             PalError::plain(PalErrorKind::Io, "injected first-seq read io error"),
         );
-        let resp = r.call(method, params);
-        if resp.get("ok") == Some(&PyValue::Bool(true)) {
-            assert_eq!(
-                resp.get("available_from_seq"),
-                Some(&PyValue::from(100i64)),
-                "{method}：不可把首列讀取錯誤偽裝成 null：{resp:?}"
-            );
-            assert_eq!(
-                resp.get("rotated_out"),
-                Some(&PyValue::Bool(true)),
-                "{method}：{resp:?}"
-            );
-        } else {
-            assert_eq!(
-                resp.get("error_code"),
-                Some(&PyValue::from("EXCEPTION")),
-                "{method}：I/O 錯誤應以 EXCEPTION 傳回 RPC：{resp:?}"
-            );
+        match r.call_raw(method, params) {
+            Ok(resp) => {
+                assert_eq!(
+                    resp.get("available_from_seq"),
+                    Some(&PyValue::from(100i64)),
+                    "{method}：不可把首列讀取錯誤偽裝成 null：{resp:?}"
+                );
+                assert_eq!(
+                    resp.get("rotated_out"),
+                    Some(&PyValue::Bool(true)),
+                    "{method}：{resp:?}"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.message.contains("injected first-seq read io error"),
+                    "{method}：I/O 錯誤應直接傳回 RPC：{err:?}"
+                );
+            }
         }
 
-        // 清空可能殘留的注入（若單次讀取已完成則第 2 次未被消耗），改為第 1 次讀取即失敗，確認 I/O 錯誤會傳回 RPC。
+        // 清空可能殘留的注入（若單次讀取已完成則第 2 次未被消耗），改為第 1 次讀取即失敗，確認 I/O 錯誤傳回 RPC（framing 轉 EXCEPTION）。
         r.wfs.external_replace(&path, content.as_bytes());
         r.wfs.fail_read_at_after(
             &path,
             0,
             PalError::plain(PalErrorKind::Io, "injected read io error"),
         );
-        let err_resp = r.call(method, params);
-        assert_eq!(err_resp.get("ok"), Some(&PyValue::Bool(false)), "{method}：{err_resp:?}");
-        assert_eq!(
-            err_resp.get("error_code"),
-            Some(&PyValue::from("EXCEPTION")),
-            "{method}：{err_resp:?}"
+        let err = r.call_err(method, params);
+        assert!(
+            err.message.contains("injected read io error"),
+            "{method}：{err:?}"
         );
     }
 }

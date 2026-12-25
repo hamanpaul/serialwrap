@@ -799,14 +799,43 @@ pub(super) fn tail_range(
     limit: usize,
     block: usize,
 ) -> PalResult<(Vec<PyDict>, bool)> {
+    let (rows, truncated, _) =
+        tail_range_with_first(file, len, start, from, com, limit, block, false)?;
+    Ok((rows, truncated))
+}
+
+/// W2＋FR-io-07：同 [`tail_range`]；`track_first` 為真（須由檔頭 `start == 0` 起掃）時順便記錄第一個
+/// 可見列的 seq（無視 `com` 篩選），供 BC-36 `available_from_seq` 使用而不重複讀檔。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tail_range_with_first(
+    file: &dyn WalReadFile,
+    len: u64,
+    start: u64,
+    from: i128,
+    com: Option<&str>,
+    limit: usize,
+    block: usize,
+    track_first: bool,
+) -> PalResult<(Vec<PyDict>, bool, Option<i128>)> {
     let mut fwd = Forward::new(file, start, len, block);
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut first_seen = None;
     while let Some((_, raw, _)) = fwd.next_line()? {
+        let mut parsed_first: Option<(PyDict, i128)> = None;
+        if track_first && first_seen.is_none() && row_seq(raw, None).is_some() {
+            if let Some((row, seq)) = selected_row(raw, None) {
+                first_seen = Some(seq);
+                parsed_first = Some((row, seq));
+            }
+        }
         if row_seq(raw, com).is_none_or(|seq| seq <= from) {
             continue;
         }
-        let Some((row, _)) = selected_row(raw, com) else {
+        let Some((row, _)) = parsed_first
+            .filter(|(row, _)| slow_visible(row, com).is_some())
+            .or_else(|| selected_row(raw, com))
+        else {
             continue;
         };
         if rows.len() == limit {
@@ -815,7 +844,7 @@ pub(super) fn tail_range(
         }
         rows.push(row);
     }
-    Ok((rows, truncated))
+    Ok((rows, truncated, first_seen))
 }
 
 /// 由檔頭找第一個會被 0.5.2 走訪的列（`available_from_seq` 的退回掃描）。
@@ -1006,7 +1035,7 @@ pub(super) struct IndexHint {
     end: u64,
     /// `[0, end)` 最後至多 [`TAIL_ANCHOR_BYTES`] 個 byte。
     tail: Vec<u8>,
-    first: FirstAnchor,
+    pub(super) first: FirstAnchor,
     /// `seq <= from` 的最後一筆索引項 `(位移, seq)`。
     entry: (u64, u64),
 }
@@ -1325,17 +1354,18 @@ pub(super) fn count_range_path(kind: usize) {
     });
 }
 
-/// `available_from_seq`（W3）：第一列的內容仍是寫入端記住的那一列時只讀該列，否則由檔頭掃描；讀取錯誤回 `None`。
+/// `available_from_seq`（W3）：第一列的內容仍是寫入端記住的那一列時只讀該列，否則由檔頭掃描；
+/// 讀取錯誤以 `Err` 傳回，不偽裝成 `Ok(None)`（FR-io-07）。
 pub(super) fn available_with(
     file: &dyn WalReadFile,
     len: u64,
     first: Option<FirstAnchor>,
     block: usize,
-) -> Option<i128> {
+) -> PalResult<Option<i128>> {
     if let Some(first) = first.filter(|first| first.len <= len) {
-        if first_row_matches(file, first).ok()? {
-            return Some(first.seq);
+        if first_row_matches(file, first)? {
+            return Ok(Some(first.seq));
         }
     }
-    first_visible(file, len, block).ok().flatten()
+    first_visible(file, len, block)
 }
