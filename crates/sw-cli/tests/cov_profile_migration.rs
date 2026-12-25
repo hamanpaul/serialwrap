@@ -172,3 +172,17 @@ fn force_refuses_unparsable_profile_like_default_and_keeps_it() {
     assert!(err.contains("檢查既有 profile") && err.contains("YAML 無法解析"), "{err}");
     assert_eq!(after, input);
 }
+
+#[test]
+fn migration_refuses_templates_it_cannot_locate_unambiguously_in_the_text() {
+    // block scalar 內容裡的 tab：YAML 合法，但無法精確定位 template，拒絕改寫。
+    refused(
+        "profiles:\n  b:\n    platform: prpl\n    note: |\n      \tcontent with tab\n",
+        "YAML 使用 tab 縮排，無法精確定位 template",
+    );
+    // 頂層出現兩次 profiles：解析結果只保留一份，但文字上有兩個位置，拒絕不確定的遷移。
+    refused(
+        "profiles:\n  a:\n    platform: prpl\nprofiles:\n  b:\n    platform: prpl\n",
+        "profiles mapping 重複，拒絕不確定遷移",
+    );
+}

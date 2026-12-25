@@ -284,3 +284,71 @@ fn windows_bootloader_with_python_child_is_recognised_and_both_processes_are_tra
     assert_eq!(pids, vec![4242, 4243], "父子兩個行程都必須列為已停止");
     assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 1);
 }
+
+// ---- 停止後被重新拉起的 daemon ----------------------------------------------------------------
+
+fn relaunch_template(t: &TestEnv, method: &str, pids: &[u32], line: &str) {
+    let ep = t.isolated_endpoint(&t.default_socket());
+    t.rpc().respond_relaunch_template(&ep, method, pids, line);
+}
+
+#[test]
+fn relaunched_daemon_that_supports_handoff_is_handed_off_instead_of_stopped_again() {
+    // 重新出現的是新版（支援交接）daemon：以交接停止，不再送 daemon.stop。
+    let t = legacy_on_demand_install().with_legacy_relaunches(&[5001]);
+    relaunch_template(
+        &t,
+        "daemon.handoff_stop",
+        &[5001],
+        r#"{"ok":true,"stopping":true,"handoff_token":"0123456789abcdef0123456789abcdef"}"#,
+    );
+    // 交接成功後（第二次 daemon.handoff_stop 之後）重新出現的實例結束。
+    let rpc = std::sync::Arc::clone(t.rpc());
+    let ep = t.isolated_endpoint(&t.default_socket());
+    t.procs().alive_while(5001, std::sync::Arc::new(move || rpc.request_count(&ep, "daemon.handoff_stop") < 2));
+    let (rc, j) = run(&t);
+    assert_eq!(rc, 0, "{j:?}");
+    let stop = match &j["install"]["steps"] {
+        PyValue::List(steps) => steps.iter().find(|st| s(*st, "step") == "stop_supervisor").cloned().expect("stop_supervisor"),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(stop["detail"]["legacy_stop"]["relaunch_count"], 1);
+    assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 1, "只有原本的舊 daemon 被 daemon.stop");
+    assert!(methods(&t).iter().filter(|m| *m == "daemon.handoff_stop").count() >= 2, "重新出現者必須以交接停止：{:?}", methods(&t));
+}
+
+#[test]
+fn relaunched_daemon_that_is_not_a_legacy_daemon_aborts_without_restarting_anything() {
+    // 重新出現的 daemon 回報 0.4.0 卻拒絕交接：無法辨識為 0.3.x，不得再停它，也不得啟動任何東西。
+    let t = legacy_on_demand_install().with_legacy_relaunches(&[5001]);
+    relaunch_template(
+        &t,
+        "daemon.handoff_stop",
+        &[5001],
+        r#"{"ok":false,"error_code":"METHOD_NOT_FOUND","version":"0.4.0"}"#,
+    );
+    relaunch_template(&t, "health.status", &[5001], r#"{"ok":true,"pid":5001,"version":"0.4.0","wal":{"healthy":true}}"#);
+    let (rc, j) = run(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("DEVICE_STILL_HELD", "relaunched_daemon_not_legacy"), "{j:?}");
+    assert_eq!(j["legacy_check"], "version_not_legacy");
+    assert_eq!(j["legacy_daemon_stopped"], true);
+    assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 1, "不得停止無法辨識的實例");
+    assert_eq!(t.process().spawn_count(), 0);
+}
+
+#[test]
+fn relaunched_daemon_with_a_busy_session_is_refused_after_the_first_stop() {
+    let t = legacy_on_demand_install().with_legacy_relaunches(&[5001]);
+    relaunch_template(
+        &t,
+        "session.list",
+        &[5001],
+        r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY","foreground_busy":true,"outstanding_commands":1,"interactive_session_id":null,"recovering":false,"attached_real_path":"/dev/ttyUSB0"}],"version":"0.3.2"}"#,
+    );
+    let (rc, j) = run(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("SESSION_BUSY", "legacy_busy"), "{j:?}");
+    assert_eq!(j["legacy_daemon_stopped"], true, "第一個舊 daemon 已停止");
+    assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 1, "忙碌的重拉實例不得被停");
+}
