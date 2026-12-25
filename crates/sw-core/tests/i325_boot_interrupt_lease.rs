@@ -354,6 +354,29 @@ fn i325_r9_without_allow_attached_unchanged() {
     });
 }
 
+/// R9（PR 440 審查）：boot_interrupt 救援 lease 只給 agent。human owner（service 正規化為 `human:…`）帶 allow_attached 時與
+/// 不帶相同——READY 為一般 lease、RECOVERING 為 SESSION_RECOVERING；不得回 `boot_interrupt:true` 卻沒有對應的保護。改壞
+/// `interactive_open`／`interactive_open_branches` 的 owner 判斷即紅。
+#[test]
+fn i325_r9_human_owner_unchanged_with_allow_attached() {
+    each_cell(boot_cells(), |name, boot| {
+        let observe = |allow_attached: bool| {
+            let mut h = boot_state(boot);
+            let r = open(&mut h, "human:cli", 500.0, allow_attached);
+            (
+                b(&r, "ok"),
+                s(&r, "error_code"),
+                b(&r, "recovery_mode"),
+                b(&r, "boot_interrupt"),
+                h.core.active_lease().map(|lease| (lease.owner.clone(), lease.timeout_s)),
+            )
+        };
+        let with = observe(true);
+        assert_eq!(with, observe(false), "{name}：帶不帶 allow_attached 都相同");
+        assert_ne!(with.3, Some(true), "{name}：{with:?}");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // R5／R6：之後的 banner、倒數行與 DF-20。
 
