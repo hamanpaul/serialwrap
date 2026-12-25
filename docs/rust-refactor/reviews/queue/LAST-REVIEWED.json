@@ -129,5 +129,5 @@
   "fix/v053-fr-io": "2759c41",
   "feature/v053-d1-memory": "bf9f9f8",
   "feature/v053-c1-console-scan": "8afdb82",
-  "feature/329-release-keeps-pty": "145f59a"
+  "feature/329-release-keeps-pty": "8ea4bb0"
 }
