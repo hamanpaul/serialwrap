@@ -1519,6 +1519,7 @@ entries:
     - cargo:sw-daemon::i325_boot_interrupt_pty_daemon::i325_daemon_async_reboot_to_uboot_prompt
     - cargo:sw-daemon::i325_boot_interrupt_pty_daemon::i325_daemon_sync_reboot_to_uboot_prompt
     - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_expired_lease_evaluated_before_dequeue
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r9_human_owner_unchanged_with_allow_attached
     owner_phase: P7
   bc:BC-40:
     nodeids:
