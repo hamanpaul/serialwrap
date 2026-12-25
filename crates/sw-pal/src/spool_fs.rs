@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::fs_ops::FileLockGuard;
 use crate::traits::{PalError, PalErrorKind, PalResult};
 
 #[cfg(feature = "test-fakes")]
@@ -67,6 +68,33 @@ pub trait SpoolDir: Send + Sync {
     fn remove(&self, name: &str) -> PalResult<()>;
     /// 目錄內本人擁有的一般檔案名稱（不跟隨符號連結；不含鎖檔）。
     fn list_owned_files(&self) -> PalResult<Vec<String>>;
+    /// 交出目錄鎖（daemon 停止、清完檔案之後）。之後 `create`／`remove`／`list_owned_files` 一律回錯誤：目錄可能已
+    /// 屬於另一個 daemon。冪等。
+    fn release(&self);
+}
+
+/// 目錄鎖的持有狀態（POSIX 與 Windows 共用）：釋放後拒絕建立、刪除與列出。
+pub(crate) struct HeldLock(std::sync::Mutex<Option<FileLockGuard>>);
+
+impl HeldLock {
+    pub(crate) fn new(guard: FileLockGuard) -> HeldLock {
+        HeldLock(std::sync::Mutex::new(Some(guard)))
+    }
+
+    /// 仍持有鎖時回 `Ok`。
+    pub(crate) fn check(&self, dir: &Path) -> PalResult<()> {
+        if self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        Err(PalError::plain(
+            PalErrorKind::PermissionDenied,
+            format!("已交出落地檔目錄的鎖：{}", dir.display()),
+        ))
+    }
+
+    pub(crate) fn release(&self) {
+        drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
 }
 
 /// 落地檔的寫入端（append；不 fsync：daemon 啟動時會清掉前一次留下的檔案）。

@@ -161,3 +161,46 @@ fn p1_operations_follow_the_opened_dir_not_the_path() {
 fn my_uid() -> u32 {
     std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0)
 }
+
+/// P5（審查 V053-aba4d8d-10）：`Spool::shutdown()` 清完落地檔即釋放目錄鎖。舊 daemon 停止後、行程結束前，新 daemon
+/// 開啟同一個目錄時取得鎖，不會整個生命週期都退回記憶體；新 daemon 的檔案不被舊實例碰到。
+#[test]
+fn p5_shutdown_releases_the_dir_lock_before_process_exit() {
+    use std::sync::{Arc, Mutex};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spool");
+    let warns: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = warns.clone();
+    let warn: sw_pal::spool::Warn = Arc::new(move |m| sink.lock().unwrap().push(m));
+    let fs = native();
+    let old = sw_pal::spool::Spool::open(&*fs, &dir, warn.clone()).expect("舊 daemon 開啟");
+    old.shutdown();
+    // 舊實例仍存活（例如行程結束前還在等記錄檔寫完）。
+    let new = sw_pal::spool::Spool::open(&*fs, &dir, warn.clone());
+    assert!(new.is_some(), "舊 daemon 停止後新 daemon 取得目錄鎖：{:?}", warns.lock().unwrap());
+    // 新 daemon 寫了一個落地檔之後，舊實例收尾（再呼叫一次 shutdown、放掉）不得刪掉它。
+    std::fs::write(dir.join("swsp-ffff-c1.spool"), b"new").unwrap();
+    old.shutdown();
+    drop(old);
+    assert_eq!(std::fs::read(dir.join("swsp-ffff-c1.spool")).unwrap(), b"new", "舊實例不碰新 daemon 的檔");
+    drop(new);
+}
+
+
+/// P5：`SpoolDir::release()` 之後不再建立、刪除或列出目錄內的檔案（鎖已交出，目錄可能已屬於另一個 daemon）。
+#[test]
+fn p5_released_dir_refuses_create_remove_and_list() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spool");
+    let d = native().open_dir(&dir).unwrap();
+    d.create("swsp-1-c1.spool").unwrap();
+    d.release();
+    let other = native().open_dir(&dir).expect("釋放後另一方取得鎖");
+    assert!(d.create("swsp-1-c2.spool").is_err(), "釋放後不建檔");
+    assert!(!dir.join("swsp-1-c2.spool").exists());
+    assert!(d.remove("swsp-1-c1.spool").is_err(), "釋放後不刪檔");
+    assert!(dir.join("swsp-1-c1.spool").exists());
+    assert!(d.list_owned_files().is_err(), "釋放後不列目錄");
+    d.release();
+    other.remove("swsp-1-c1.spool").expect("持鎖者照常刪除");
+}

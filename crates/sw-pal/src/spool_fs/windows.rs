@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
-use super::{check_name, join, not_owned_regular, short_read, SpoolDir, SpoolFs, SpoolOpenError, SpoolWrite, LOCK_FILE_NAME};
+use super::{check_name, join, not_owned_regular, short_read, HeldLock, SpoolDir, SpoolFs, SpoolOpenError, SpoolWrite, LOCK_FILE_NAME};
 use crate::fs_ops::{map_file_error, FileLockGuard};
 use crate::traits::{windows_win32_error, PalResult};
 
@@ -26,7 +26,7 @@ pub(crate) struct WindowsSpoolFs;
 
 struct WindowsSpoolDir {
     path: PathBuf,
-    _lock: FileLockGuard,
+    lock: HeldLock,
 }
 
 struct WindowsSpoolWrite(File);
@@ -104,7 +104,7 @@ impl SpoolFs for WindowsSpoolFs {
         }
         Ok(Box::new(WindowsSpoolDir {
             path: dir.to_path_buf(),
-            _lock: FileLockGuard::from_file(file),
+            lock: HeldLock::new(FileLockGuard::from_file(file)),
         }))
     }
 }
@@ -114,7 +114,12 @@ impl SpoolDir for WindowsSpoolDir {
         &self.path
     }
 
+    fn release(&self) {
+        self.lock.release();
+    }
+
     fn create(&self, name: &str) -> PalResult<Box<dyn SpoolWrite>> {
+        self.lock.check(&self.path)?;
         check_name(name)?;
         // CREATE_NEW：名稱已存在（含 reparse point 與 delete pending）一律失敗。
         let file = OpenOptions::new()
@@ -146,6 +151,7 @@ impl SpoolDir for WindowsSpoolDir {
     }
 
     fn remove(&self, name: &str) -> PalResult<()> {
+        self.lock.check(&self.path)?;
         check_name(name)?;
         let path = join(&self.path, name);
         match plain_file(&path) {
@@ -162,6 +168,7 @@ impl SpoolDir for WindowsSpoolDir {
     }
 
     fn list_owned_files(&self) -> PalResult<Vec<String>> {
+        self.lock.check(&self.path)?;
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.path).map_err(map_file_error)? {
             let entry = entry.map_err(map_file_error)?;

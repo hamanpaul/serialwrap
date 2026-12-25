@@ -282,7 +282,8 @@ impl Spool {
         }
     }
 
-    /// daemon 停止：不再寫入，等寫入執行緒收工（至多 [`SHUTDOWN_WAIT`]），再刪掉目錄內全部落地檔。冪等。
+    /// daemon 停止：不再寫入，等寫入執行緒收工（至多 [`SHUTDOWN_WAIT`]），刪掉目錄內全部落地檔，再交出目錄鎖
+    /// （不等行程結束：接手的 daemon 可以立即使用這個目錄；交出後本實例不再建立或刪除任何檔案）。冪等。
     pub fn shutdown(&self) {
         {
             let mut q = lock(&self.q);
@@ -307,6 +308,7 @@ impl Spool {
             q.retry_deletes.clear();
         }
         self.sweep("停止");
+        self.dir.release();
     }
 
     /// 已停止。

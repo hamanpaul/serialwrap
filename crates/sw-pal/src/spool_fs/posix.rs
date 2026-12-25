@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
 
-use super::{check_name, join, not_owned_regular, short_read, SpoolDir, SpoolFs, SpoolOpenError, SpoolWrite, LOCK_FILE_NAME};
+use super::{check_name, join, not_owned_regular, short_read, HeldLock, SpoolDir, SpoolFs, SpoolOpenError, SpoolWrite, LOCK_FILE_NAME};
 use crate::fs_ops::{map_file_error, FileLockGuard};
 use crate::traits::{PalError, PalErrorKind, PalResult};
 
@@ -17,7 +17,7 @@ struct PosixSpoolDir {
     path: PathBuf,
     dir: OwnedFd,
     euid: libc::uid_t,
-    _lock: FileLockGuard,
+    lock: HeldLock,
 }
 
 struct PosixSpoolWrite(File);
@@ -142,7 +142,7 @@ impl SpoolFs for PosixSpoolFs {
             path: dir.to_path_buf(),
             dir: dir_fd,
             euid,
-            _lock: FileLockGuard::from_file(lock_file),
+            lock: HeldLock::new(FileLockGuard::from_file(lock_file)),
         }))
     }
 }
@@ -177,7 +177,12 @@ impl SpoolDir for PosixSpoolDir {
         &self.path
     }
 
+    fn release(&self) {
+        self.lock.release();
+    }
+
     fn create(&self, name: &str) -> PalResult<Box<dyn SpoolWrite>> {
+        self.lock.check(&self.path)?;
         check_name(name)?;
         let c = cstr(name)?;
         // SAFETY: O_CREAT|O_EXCL|O_NOFOLLOW：名稱已存在（含符號連結）一律失敗，不會寫到別處。
@@ -216,6 +221,7 @@ impl SpoolDir for PosixSpoolDir {
     }
 
     fn remove(&self, name: &str) -> PalResult<()> {
+        self.lock.check(&self.path)?;
         check_name(name)?;
         let c = cstr(name)?;
         let st = match fstatat_nofollow(self.dir.as_raw_fd(), &c) {
@@ -238,6 +244,7 @@ impl SpoolDir for PosixSpoolDir {
     }
 
     fn list_owned_files(&self) -> PalResult<Vec<String>> {
+        self.lock.check(&self.path)?;
         // fdopendir 會接管 fd：先 dup，避免關掉目錄 fd；dup 共用讀取位置，故先 rewinddir。
         // SAFETY: dup 目錄 fd；失敗回錯誤。
         let dup = unsafe { libc::fcntl(self.dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };

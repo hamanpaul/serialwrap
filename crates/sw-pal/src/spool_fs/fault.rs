@@ -231,6 +231,10 @@ impl SpoolDir for FaultDir {
     fn list_owned_files(&self) -> PalResult<Vec<String>> {
         self.inner.list_owned_files()
     }
+
+    fn release(&self) {
+        self.inner.release()
+    }
 }
 
 /// 只供測試：路徑本身（不跟隨符號連結）的權限位元；非 POSIX 平台回 `None`。
