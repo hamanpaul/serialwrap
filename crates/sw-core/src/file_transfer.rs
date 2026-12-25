@@ -163,6 +163,11 @@ pub const PULL_POLL_SLICE: Duration = Duration::from_millis(250);
 /// 無換行的超長片段超過此字元數時整段搬走，避免行首永遠停在視窗前緣而被修剪。
 const PULL_FORCE_DRAIN_CHARS: usize = 65_536;
 
+/// issue 441（BC-46）：pull 接收階段總上限的下限＝daemon 端 file.* 的回覆上限（呼叫端此時已收到逾時回覆）。
+/// 實際上限取 `max(timeout, 此值)`，不比修正前的總時限 `timeout` 早結束。
+const PULL_RECEIVE_CAP_FLOOR: Duration =
+    Duration::from_secs(sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S);
+
 type Res<T> = Result<T, TransferAbort>;
 
 fn s(v: &str) -> PyValue {
@@ -471,20 +476,25 @@ pub fn push_file(
 /// 分段收集 pull 的輸出（OD-80）：不依賴 RX 視窗，逐輪把已到達的完整行搬進本地緩衝。
 ///
 /// 回 `Ok(None)` 表示距上次有效進展已滿 `timeout` 仍沒等到 prompt（issue 441，BC-46：時限是「多久沒有進展」，
-/// 不是總時間；有效進展見 [`PullProgress`]）。`timeout` 為 0 時照舊只檢查一次（EVT-D-F1）。
+/// 不是總時間；有效進展見 [`PullProgress`]），或自送出起累計已滿總上限 `max(timeout, 600 s)`
+/// （[`PULL_RECEIVE_CAP_FLOOR`]）。總上限讓不會結束的來源、停住後週期性出現形如 base64 的行也一定結束，本地緩衝
+/// 至多收到「總上限 × 鮑率」；取 max 使任何設定下都不比修正前的總時限早結束。`timeout` 為 0 時照舊只檢查一次
+/// （EVT-D-F1）。
 ///
 /// 計時以輪詢的等待片段累計：沒命中 prompt 的等待一律等滿整個片段才返回（`TransferPort::wait_for_regex_from`
-/// 只在命中或到期時返回），所以累計值不會比實際經過的時間長。進展在片段結束時才看到，閒置時間的誤差至多一個片段。
+/// 只在命中或到期時返回），所以累計值不會比實際經過的時間長。進展在片段結束時才看到，閒置時間的誤差至多一個片段；
+/// 最後一個片段截短到剩餘的總上限，總上限沒有誤差。
 /// 取捨：若引擎輪詢慢於視窗被填滿的速度，被修剪的資料會漏掉；這會讓後續 md5 比對失敗
 /// （`CHECKSUM_MISMATCH`），不會靜默成功。
 fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>> {
     let mut acc = String::new();
     let mut offset = pre;
     let mut idle_left = sess.timeout;
+    let mut total_left = sess.timeout.max(PULL_RECEIVE_CAP_FLOOR);
     let mut progress = PullProgress::default();
     let re = sess.re()?;
     loop {
-        let slice = idle_left.min(PULL_POLL_SLICE);
+        let slice = idle_left.min(total_left).min(PULL_POLL_SLICE);
         let hit = sess.port.wait_for_regex_from(re, offset, slice);
         let hit = hit.map_err(|e| sess.tag.with(e, None))?;
         let text = sess.port.rx_text_from(offset);
@@ -504,9 +514,10 @@ fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>>
         } else {
             idle_left = idle_left.saturating_sub(slice);
         }
+        total_left = total_left.saturating_sub(slice);
         acc.push_str(moved);
         offset += moved.chars().count() as u64;
-        if idle_left.is_zero() {
+        if idle_left.is_zero() || total_left.is_zero() {
             return Ok(None);
         }
     }
@@ -518,8 +529,8 @@ fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>>
 /// 別的程式輸出）不算：開始標記之前與結束標記之後的任何行，以及本體中含 base64 字母表以外字元的行。命令回顯以
 /// 引號拆開標記（`'===SW_XFER_'BEGIN'==='`），不含完整標記，不會被當成開始。
 ///
-/// 本體中剛好形如 base64 的 log 行會被當成進展而延長等待；它同時會混進內容，之後的解碼或 md5 比對失敗，不會
-/// 靜默成功。本判定只決定「何時放棄等待」，成功與否仍由標記之間的完整內容與 md5 決定（P3）。
+/// 本體中剛好形如 base64 的 log 行會被當成進展而延長等待，至多到接收階段的總上限；它同時會混進內容，之後的
+/// 解碼或 md5 比對失敗，不會靜默成功。本判定只決定「何時放棄等待」，成功與否仍由標記之間的完整內容與 md5 決定（P3）。
 #[derive(Default)]
 struct PullProgress {
     /// 已看到開始標記、尚未看到結束標記。
