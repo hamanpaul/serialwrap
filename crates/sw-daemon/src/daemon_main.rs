@@ -2284,7 +2284,7 @@ mod tests {
 
     #[test]
     fn spool_follows_wal_only_when_wal_is_relocated() {
-        let state = Path::new("/home/u/.local/state/serialwrap");
+        let state = Path::new("/state/serialwrap");
         assert_eq!(super::spool_parent(state, &state.join("wal")), state, "預設：放在 state 目錄");
         let wal = Path::new("/mnt/encrypted/sw-wal");
         assert_eq!(super::spool_parent(state, wal), wal, "WAL 改放別處時跟著 WAL");
