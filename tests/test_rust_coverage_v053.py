@@ -1377,6 +1377,51 @@ def test_k7_windows_job_uses_msvc_and_llvm_tools_and_does_not_block_via_continue
     assert "continue-on-error" not in text, "不用 continue-on-error 默默放行；Windows job 不列為必要檢查即不擋 PR"
 
 
+def test_k7_windows_job_installs_same_python_pins_and_gate_prereqs(tmp_path):
+    """Windows 量測 job 必須裝齊與 Linux 相同的 pyyaml／jsonschema 釘版並執行 gate_prereqs_windows.py。"""
+    import yaml
+
+    rust = yaml.safe_load((ROOT / ".github" / "workflows" / "rust.yml").read_text(encoding="utf-8"))
+    pins = lambda steps: {p for s in steps for p in re.findall(r"(?:pyyaml|jsonschema)==[\d.]+", str(s.get("run", "")))}  # noqa: E731
+    want = pins(rust["jobs"]["rust-linux-cargo"]["steps"])
+    assert len(want) == 2
+    win_steps = _workflow()["jobs"]["coverage-windows"]["steps"]
+    assert pins(win_steps) == want
+    assert any("gate_prereqs_windows.py" in str(s.get("run", "")) for s in win_steps)
+
+    # 驗證 gate_prereqs_windows.assemble_stage3_dev_bundle 產出的 manifest 通過 contracts schema 與 SHA256SUMS。
+    spec = importlib.util.spec_from_file_location("gate_prereqs_windows_under_test", ROOT / "scripts" / "rust" / "gate_prereqs_windows.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cli_bin = tmp_path / "serialwrap.exe"
+    daemon_bin = tmp_path / "serialwrapd.exe"
+    cli_bin.write_bytes(b"MZ-fake-cli")
+    daemon_bin.write_bytes(b"MZ-fake-daemon")
+    out = tmp_path / "win-dev-bundle"
+    vdir = mod.assemble_stage3_dev_bundle(
+        repo=ROOT,
+        out_dir=out,
+        version="0.5.2",
+        cli_exe=cli_bin,
+        daemon_exe=daemon_bin,
+        target_triple="x86_64-pc-windows-msvc",
+        git_revision="a" * 40,
+        contract_revision="b" * 40,
+    )
+    manifest = json.loads((vdir / "release-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["stage"] == "3"
+    assert manifest["dev_build"] is True
+    assert manifest["retirement"] == {"python_daemon": "removed"}
+    assert (out / "bin" / "serialwrap.exe").is_file()
+    assert (out / "bin" / "current-release.json").is_file()
+    sums = (vdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    listed = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in sums}
+    assert "bin/serialwrap.exe" in listed and "bin/serialwrapd.exe" in listed
+    assert listed["bin/serialwrap.exe"] == hashlib.sha256(b"MZ-fake-cli").hexdigest()
+    assert listed["bin/serialwrapd.exe"] == hashlib.sha256(b"MZ-fake-daemon").hexdigest()
+
+
 def test_k7_merge_job_runs_the_gate_with_allow_missing_windows_and_uploads_report():
     wf = _workflow()
     steps = wf["jobs"]["coverage-merge"]["steps"]

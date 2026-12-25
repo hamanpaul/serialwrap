@@ -89,6 +89,17 @@ jobs:
           $ver = (rustc -vV | Out-String)
           Write-Output $ver
           if ($ver -notmatch '(?m)^host: x86_64-pc-windows-msvc\s*$') { throw "rustc host 不是 x86_64-pc-windows-msvc：$ver" }
+      - name: "安裝測試前置（PyYAML、jsonschema 與 Windows gate 前置）"
+        shell: pwsh
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install --disable-pip-version-check pyyaml==6.0.3 jsonschema==4.10.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/rust/gate_prereqs_windows.py --ci --github-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "插樁建置並量測（Windows）"
         shell: pwsh
         env:
@@ -131,7 +142,7 @@ jobs:
           python-version: "3.12.3"
       - name: "覆蓋率工具自身的測試"
         run: |
-          python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3
+          python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 jsonschema==4.10.3 pytest==9.0.3
           python3 -m pytest -q tests/test_rust_coverage_v053.py tests/test_rust_coverage_v053_posix.py
       - name: "下載各平台量測資料"
         # 平台 job 沒有產出資料時下載會失敗；缺資料由判定工具印出「未量」，不在此步驟中止。

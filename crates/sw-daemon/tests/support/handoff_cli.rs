@@ -91,7 +91,7 @@ pub fn feature_bundle(cli: &Path) -> (PathBuf, PathBuf) {
             if staged_manifests.len() == 1 {
                 return staged_manifests.pop();
             }
-            let fallback = fallback.join("bin/serialwrap");
+            let fallback = fallback.join(format!("bin/serialwrap{}", std::env::consts::EXE_SUFFIX));
             let fallback = fs::canonicalize(fallback).ok()?;
             let fallback_version = fallback.parent()?.parent()?;
             let fallback_manifest = fallback_version.join("release-manifest.json");
@@ -145,6 +145,24 @@ pub fn endpoint(endpoint: &Path) -> String {
     endpoint.display().to_string()
 }
 
+/// 依 bundle 版本目錄實際檔名決定入口名稱：支援原生 Windows bundle（`.exe`）與 WSL 交叉測試的 Linux bundle。
+fn bundle_entry_names(version_dir: &Path) -> [&'static str; 2] {
+    if version_dir.join("bin/serialwrap.exe").is_file() {
+        ["serialwrap.exe", "serialwrapd.exe"]
+    } else {
+        ["serialwrap", "serialwrapd"]
+    }
+}
+
+/// 依平台安裝佈局決定 `current-release.json` 位置：Windows 位於 `bin/current-release.json`，POSIX 位於根目錄。
+fn current_release_path(install_root: &Path) -> PathBuf {
+    if std::path::MAIN_SEPARATOR == '\\' {
+        install_root.join("bin").join("current-release.json")
+    } else {
+        install_root.join("current-release.json")
+    }
+}
+
 /// 建立隔離安裝入口，供 update 路徑辨識既有 current；bundle 內容來自 mkbundle 產物。
 pub fn seed_install(bundle_dir: &Path, install_root: &Path) {
     let manifest_text =
@@ -163,7 +181,7 @@ pub fn seed_install(bundle_dir: &Path, install_root: &Path) {
     copy_tree(bundle_dir, &old_dir);
     let bin = install_root.join("bin");
     fs::create_dir_all(&bin).expect("建立隔離安裝入口目錄");
-    for name in ["serialwrap", "serialwrapd"] {
+    for name in bundle_entry_names(&old_dir) {
         let link = bin.join(name);
         seed_install_entry(&old_dir, name, &link);
     }
@@ -179,7 +197,7 @@ pub fn seed_install(bundle_dir: &Path, install_root: &Path) {
     );
     let mut bytes = pyjson::dumps(&PyValue::Dict(current), &pyjson::DISK_STABLE).into_bytes();
     bytes.push(b'\n');
-    fs::write(install_root.join("current-release.json"), bytes).expect("寫入隔離 current fixture");
+    fs::write(current_release_path(install_root), bytes).expect("寫入隔離 current fixture");
 }
 
 /// 以 mkbundle 產生的舊版檔案建立可供 update 驗證的隔離安裝。
@@ -199,7 +217,7 @@ pub fn seed_install_from_old_bundle(bundle_dir: &Path, install_root: &Path) {
 
     let bin = install_root.join("bin");
     fs::create_dir_all(&bin).expect("建立隔離安裝入口目錄");
-    for name in ["serialwrap", "serialwrapd"] {
+    for name in bundle_entry_names(&version_dir) {
         let link = bin.join(name);
         seed_install_entry(&version_dir, name, &link);
     }
@@ -211,7 +229,7 @@ pub fn seed_install_from_old_bundle(bundle_dir: &Path, install_root: &Path) {
     current.insert("switched_at", PyValue::Str("handoff-stop-fixture".to_string()));
     let mut bytes = pyjson::dumps(&PyValue::Dict(current), &pyjson::DISK_STABLE).into_bytes();
     bytes.push(b'\n');
-    fs::write(install_root.join("current-release.json"), bytes).expect("寫入隔離 current fixture");
+    fs::write(current_release_path(install_root), bytes).expect("寫入隔離 current fixture");
 }
 
 /// 依產品安裝佈局建立穩定入口：Windows 是一般檔案複本，POSIX 才是相對 symlink。
@@ -319,11 +337,17 @@ fn entry_snapshot(path: &Path) -> EntrySnapshot {
 }
 
 pub fn install_snapshot(install_root: &Path) -> InstallSnapshot {
+    let bin = install_root.join("bin");
+    let [cli_name, daemon_name] = if bin.join("serialwrap.exe").exists() {
+        ["serialwrap.exe", "serialwrapd.exe"]
+    } else {
+        ["serialwrap", "serialwrapd"]
+    };
     InstallSnapshot {
-        current: fs::read(install_root.join("current-release.json"))
+        current: fs::read(current_release_path(install_root))
             .expect("讀取隔離 current-release.json"),
-        cli_entry: entry_snapshot(&install_root.join("bin/serialwrap")),
-        daemon_entry: entry_snapshot(&install_root.join("bin/serialwrapd")),
+        cli_entry: entry_snapshot(&bin.join(cli_name)),
+        daemon_entry: entry_snapshot(&bin.join(daemon_name)),
     }
 }
 
@@ -539,8 +563,10 @@ pub fn run_audited_cli(
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
-    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
-        command.env("TMPDIR", tmpdir);
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
     }
 
     let mut child = match command.spawn() {
