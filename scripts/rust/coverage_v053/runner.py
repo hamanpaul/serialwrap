@@ -56,6 +56,64 @@ fn main() {
 """
 SELFCHECK_CHILD_LINES = (7, 8, 9)  # child_only 函式本體（abort 前執行；子行程不會正常結束）
 
+# 外部相依（.cargo/registry，不在 K1 分母內）不插樁且以 opt-level=3 編譯；工作區五個 crate 透過
+# RUSTC_WORKSPACE_WRAPPER 維持 opt-level=0 並加上連續模式覆蓋率插樁（避免 opt-level=1 造成函式計數不符）。
+EXTERNAL_DEPS_OPT_LEVEL = 3
+
+WORKSPACE_WRAPPER_RS = r"""use std::env;
+use std::process::{Command, exit};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        exit(2);
+    }
+    let rustc = &args[0];
+    let rest = &args[1..];
+    // Cargo 會經由 RUSTC_WORKSPACE_WRAPPER 呼叫 `rustc -vV` 與 `--print=...` 探測；
+    // 只在實際編譯工作區 crate（排除 build script 與 proc-macro）時加上插樁旗標。
+    let is_probe = rest
+        .iter()
+        .any(|a| a == "-vV" || a == "--version" || a == "--print" || a.starts_with("--print="));
+    let is_build_script = rest
+        .windows(2)
+        .any(|w| w[0] == "--crate-name" && w[1] == "build_script_build");
+    let is_proc_macro = rest.iter().any(|a| a == "--crate-type=proc-macro")
+        || rest
+            .windows(2)
+            .any(|w| w[0] == "--crate-type" && w[1] == "proc-macro");
+    let has_target = rest
+        .iter()
+        .any(|a| a == "--crate-name" || a.starts_with("@"));
+    let mut cmd = Command::new(rustc);
+    cmd.args(rest);
+    if has_target && !is_probe && !is_build_script && !is_proc_macro {
+        cmd.arg("-C").arg("instrument-coverage");
+        cmd.arg("-C").arg("llvm-args=-runtime-counter-relocation");
+    }
+    match cmd.status() {
+        Ok(status) => exit(status.code().unwrap_or(1)),
+        Err(err) => {
+            eprintln!("ws-cov-wrap 啟動 rustc 失敗：{err}");
+            exit(1);
+        }
+    }
+}
+"""
+
+
+def build_workspace_wrapper(workdir: Path, platform: str) -> Path:
+    """編譯供 RUSTC_WORKSPACE_WRAPPER 使用的原生小執行檔（只對工作區 crate 加插樁旗標）。"""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    src = workdir / "ws_cov_wrap.rs"
+    src.write_text(WORKSPACE_WRAPPER_RS, encoding="utf-8")
+    exe = workdir / ("ws-cov-wrap.exe" if platform == "windows" else "ws-cov-wrap")
+    r = subprocess.run(["rustc", "-O", str(src), "-o", str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"工作區插樁包裝程式編譯失敗：{r.stderr.strip()[:300]}")
+    return exe
+
 
 def rustflags(platform: str) -> str:
     """連續模式在 Linux 與 windows-msvc 都需要 runtime counter relocation（目前兩個平台旗標相同）。"""
@@ -283,6 +341,7 @@ def run_binary(b: TestBinary, env: dict[str, str], log_dir: Path, *, timeout: in
         e["CARGO_MANIFEST_DIR"] = str(b.cwd)
     e.pop("RUSTFLAGS", None)
     e.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    e.pop("RUSTC_WORKSPACE_WRAPPER", None)
     args = [str(b.path)] + (["--ignored", ignored] if ignored else [])
     t0 = time.time()
     posix = os.name == "posix"
@@ -362,28 +421,31 @@ def cmd_selfcheck(args) -> int:
 # run
 # ---------------------------------------------------------------------------------------
 DEFAULT_BIN_TIMEOUT = 900
-# 窮舉類測試（sw-proto 的 Unicode 名稱表、sw-core 的 WAL 有界讀取等價比對與 session 收斂 BFS 窮舉）在 Windows
-# MSVC 插樁（opt-level=0）下會超過一般 900 秒單檔時限；opt-level=1 在 Linux 實證會造成 llvm-cov 6307 個函式計數
-# 不符與 90 行已覆蓋產品碼遺失計數，故維持 opt-level=0，只針對這三個窮舉 binary 調高單檔逾時。
+# 工作區五個 crate 維持 opt-level=0（opt-level=1 在 Linux 實證造成 llvm-cov 6307 個函式計數不符與 90 行已覆蓋產品碼
+# 遺失計數），外部相依則改為不插樁並以 opt-level=3 編譯；對窮舉類 binary 另維持較高單檔逾時：
+# - sw_proto／sw_core：Windows MSVC 插樁實測分別約 1640 秒與 1348 秒（run 51709227552），給 2400 秒。
+# - v053_convergence：先前外部相依未最佳化時於 2400 秒逾時，先給 3600 秒取得首次 Windows 實測完成時間後再校正。
 SLOW_LIB_TIMEOUTS: dict[tuple[str, str, str], int] = {
     ("sw-proto", "lib", "sw_proto"): 2400,
     ("sw-core", "lib", "sw_core"): 2400,
-    ("sw-core", "test", "v053_convergence"): 2400,
+    ("sw-core", "test", "v053_convergence"): 3600,
 }
-# 分批權重（秒，依 Windows MSVC 插樁實測）：以 LPT 貪婪分配讓重型 binary 分散到不同 shard。
+# 分批權重（LPT 貪婪分配，讓重型 binary 分散到不同 shard）：
+# sw_proto／sw_core／v053_single_handle／command_exec／arbiter／i361／custody／handoff_stop／drain_release_e2e／
+# i264_half_line 依 Windows MSVC 插樁 run 51709227552 實測秒數；v053_convergence 暫設高權重以獨立分流、待首次完成後校正。
 SHARD_WEIGHTS: dict[tuple[str, str, str], int] = {
-    ("sw-proto", "lib", "sw_proto"): 1700,
-    ("sw-core", "test", "v053_convergence"): 1600,
-    ("sw-core", "lib", "sw_core"): 1400,
-    ("sw-core", "test", "command_exec"): 320,
-    ("sw-core", "test", "i363_quiet_starvation"): 320,
-    ("sw-core", "test", "arbiter"): 300,
-    ("sw-core", "test", "i361_login_prompt_under_log"): 100,
-    ("sw-core", "test", "custody"): 90,
-    ("sw-core", "test", "drain_release_e2e"): 90,
-    ("sw-daemon", "test", "handoff_stop"): 90,
-    ("sw-daemon", "test", "dispatch"): 90,
-    ("sw-core", "test", "i264_half_line"): 80,
+    ("sw-proto", "lib", "sw_proto"): 1640,
+    ("sw-core", "lib", "sw_core"): 1350,
+    ("sw-core", "test", "v053_convergence"): 1300,
+    ("sw-core", "test", "v053_single_handle"): 684,
+    ("sw-core", "test", "command_exec"): 447,
+    ("sw-core", "test", "arbiter"): 372,
+    ("sw-core", "test", "i363_quiet_starvation"): 200,
+    ("sw-core", "test", "i361_login_prompt_under_log"): 121,
+    ("sw-core", "test", "custody"): 86,
+    ("sw-daemon", "test", "handoff_stop"): 79,
+    ("sw-core", "test", "drain_release_e2e"): 72,
+    ("sw-core", "test", "i264_half_line"): 57,
 }
 
 
@@ -489,6 +551,8 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         "target": host,
         "toolchain": toolchain,
         "rustflags": rustflags(platform),
+        "instrumentation_scope": "workspace_only",
+        "external_deps_opt_level": EXTERNAL_DEPS_OPT_LEVEL,
         "run_ok": False,
         "failed_binaries": [],
         "sources": {},
@@ -508,8 +572,28 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
                 _write_meta(out, meta)
                 return 4
     # ---- 建置 ----
-    env = dict(os.environ, RUSTFLAGS=rustflags(platform))
-    cmd = ["cargo", "test", "--all-features", "--no-run", "--message-format", "json"]
+    # 工作區 crate 經 RUSTC_WORKSPACE_WRAPPER 以 opt-level=0 插樁；外部相依不插樁且以 opt-level=3 編譯。
+    try:
+        wrapper_exe = build_workspace_wrapper(out / "wrapper", platform)
+    except RuntimeError as exc:
+        meta["problems"].append(str(exc))
+        _write_meta(out, meta)
+        print(meta["problems"][-1], file=sys.stderr)
+        return 4
+    env = dict(os.environ)
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    env["RUSTC_WORKSPACE_WRAPPER"] = str(wrapper_exe)
+    cmd = [
+        "cargo",
+        "test",
+        "--all-features",
+        "--no-run",
+        "--message-format",
+        "json",
+        "--config",
+        f'profile.dev.package."*".opt-level={EXTERNAL_DEPS_OPT_LEVEL}',
+    ]
     cmd += [x for p in args.packages for x in ("-p", p)] if args.packages else ["--workspace"]
     print("建置：" + " ".join(cmd), flush=True)
     t0 = time.time()

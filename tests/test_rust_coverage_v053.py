@@ -1305,10 +1305,26 @@ def test_k6_slow_exhaustive_libs_get_extended_timeout_while_others_keep_default(
     cli_lib = runner.TestBinary(crate="sw-cli", name="sw_cli", path=Path("/x/sw_cli"), kind="lib")
     assert runner.binary_timeout(proto_lib, 900) == 2400
     assert runner.binary_timeout(core_lib, 900) == 2400
-    assert runner.binary_timeout(conv, 900) == 2400
+    assert runner.binary_timeout(conv, 900) == 3600
     assert runner.binary_timeout(core_lib, 3000) == 3000
+    assert runner.binary_timeout(conv, 4000) == 4000
     assert runner.binary_timeout(core_it, 900) == 900
     assert runner.binary_timeout(cli_lib, 900) == 900
+
+
+def test_k6_workspace_wrapper_source_targets_only_workspace_crates_at_opt_level_0():
+    """工作區插樁包裝程式原始碼與 runner 設定：只對工作區 crate 加插樁、略過探測／build_script／proc-macro，外部相依 opt-level=3。"""
+    runner = _sub("runner")
+    assert runner.EXTERNAL_DEPS_OPT_LEVEL == 3
+    src = runner.WORKSPACE_WRAPPER_RS
+    assert "instrument-coverage" in src
+    assert "-runtime-counter-relocation" in src
+    assert "build_script_build" in src
+    assert "proc-macro" in src
+    assert "--print" in src
+    runner_src = (PKG_DIR / "runner.py").read_text(encoding="utf-8")
+    assert "RUSTC_WORKSPACE_WRAPPER" in runner_src
+    assert 'profile.dev.package."*".opt-level=' in runner_src
 
 
 def test_k6_shard_partition_covers_every_binary_once_and_separates_heavy_targets():
@@ -1539,6 +1555,8 @@ def test_k7_merge_job_runs_the_gate_with_allow_missing_windows_and_uploads_repor
     assert "scripts.rust.coverage_v053" in runs and " gate " in runs
     assert "--allow-missing windows" in runs
     assert "--base-thresholds" in runs
+    assert "mkdir -p target/coverage" in runs
+    assert runs.index("mkdir -p target/coverage") < runs.index("tee target/coverage-gate.txt")
     assert any("upload-artifact" in str(s.get("uses", "")) for s in steps)
 
 

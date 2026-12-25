@@ -187,6 +187,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
+          mkdir -p target/coverage
           inputs=()
           for d in coverage-in/coverage-data-linux coverage-in/coverage-data-windows; do
             if [ -d "$d" ]; then inputs+=(--input "$d"); fi
