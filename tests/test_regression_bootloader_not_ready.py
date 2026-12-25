@@ -2,7 +2,7 @@
 
 情況表（每列一支測試）：
 
-| 中斷後 session | WAL（中斷之後的 TX） | reset 之後 | 結果 |
+| 中斷後 session | WAL（進入 U-Boot 之後的 TX） | reset 之後 | 結果 |
 |---|---|---|---|
 | 過渡 READY → ATTACHED＋BOOTLOADER_STUCK | 只有人類按鍵 | 自動 READY | PASS，不呼叫 recover |
 | quiet 還在的過渡 READY 持續 200 s，之後再確認自己收斂為 STUCK | 只有人類按鍵 | 自動 READY | PASS，不呼叫 recover |
@@ -12,6 +12,7 @@
 | 一直沒有 BOOTLOADER_STUCK（recover 後也沒有） | — | — | FAIL `bootloader_not_reported` |
 | STUCK | 有 ``sh`` 或 ``echo __READY__…`` | — | FAIL `cmd_typed_into_bootloader` |
 | STUCK | WAL 讀不到 | — | SKIP `wal_unavailable` |
+| STUCK | WAL 沒有進入 U-Boot 的 RX | — | SKIP `uboot_not_in_wal` |
 | STUCK | 只有人類按鍵 | 不回 READY | FAIL `not_ready_after_reset`，reset 只送一次 |
 | 攔不到 autoboot | — | — | FAIL `autoboot_interrupt_failed`，不送 reset |
 """
@@ -62,9 +63,18 @@ def _tx(seq: int, payload: bytes) -> dict:
     return {"seq": seq, "dir": "TX", "payload_b64": base64.b64encode(payload).decode("ascii")}
 
 
+def _rx(seq: int, payload: bytes) -> dict:
+    return {**_tx(seq, payload), "dir": "RX"}
+
+
+# 送 reboot 之前的起點是 100；U-Boot banner 分成兩塊 RX 到達。
+BOOT_RX = (_rx(103, b"reboot: Restarting system\r\n\r\nU-Bo"), _rx(104, b"ot 2024.04 (Jan 01 2024)\r\n"))
+
+
 class _Human:
     def __init__(self, sw: "_Sw", *, autoboot_stops: bool) -> None:
         self.sw = sw
+        sw.human = self
         self.autoboot_stops = autoboot_stops
         self.lines: list[str] = []
         self.keys = 0
@@ -95,10 +105,11 @@ class _Sw:
     """``before``：中斷後、recover 之前每次查詢依序回的 session；用完重複最後一個。
     ``after_recover``：recover 之後回的 session。``ready_after_reset``：reset 後是否自動 READY。"""
 
-    def __init__(self, before, *, after_recover=None, records=(), wal_ok=True, ready_after_reset=True):
+    def __init__(self, before, *, after_recover=None, records=(), wal_ok=True, ready_after_reset=True,
+                 boot_rx=None):
         self.before = list(before)
         self.after_recover = after_recover
-        self.records = list(records)
+        self.records = sorted([*(BOOT_RX if boot_rx is None else boot_rx), *records], key=lambda r: r["seq"])
         self.wal_ok = wal_ok
         self.ready_after_reset = ready_after_reset
         self.recovers = 0
@@ -119,6 +130,7 @@ class _Sw:
 
     def run(self, *args: str) -> dict:
         if args[:2] == ("wal", "current-seq"):
+            self.lines_at_baseline = list(self.human.lines)
             return {"ok": True, "seq": 100}
         if args[:2] == ("log", "tail-raw"):
             if not self.wal_ok:
@@ -229,18 +241,40 @@ def test_never_reports_bootloader_stuck_fails(monkeypatch):
 @pytest.mark.parametrize("payload", [b"sh\n", b"echo __READY__deadbeef\n"])
 def test_login_step_typed_into_uboot_fails(monkeypatch, payload):
     """U2：看到 bootloader 尾行之後還送 ``post_login_cmd``／ready probe → FAIL。"""
-    sw = _Sw([STUCK], records=[_tx(101, b"\r"), _tx(102, payload)])
+    sw = _Sw([STUCK], records=[_tx(101, b"\r"), _tx(105, payload)])
     result, human, _proof = _run(monkeypatch, sw)
     assert (result.verdict, result.reason_code) == ("FAIL", "cmd_typed_into_bootloader"), result
-    assert "seq=102" in result.reason
+    assert "seq=105" in result.reason
     assert human.lines == ["reboot", "reset"]
 
 
-def test_tx_before_interrupt_is_not_counted(monkeypatch):
-    """中斷 autoboot 之前（seq ≤ 起點）的 ``sh`` 屬於重開前的正常登入，不算打進 U-Boot。"""
-    sw = _Sw([STUCK], records=[_tx(99, b"sh\n"), _tx(101, b"\r")])
+def test_wal_baseline_is_taken_before_reboot(monkeypatch):
+    """起點在送 ``reboot`` 之前：板子一進 U-Boot、autoboot 還沒被中斷時送出的登入步驟也要抓到（PR 439 審查）。"""
+    sw = _Sw([STUCK], records=[_tx(105, b"sh\n"), _rx(106, b"Hit any key to stop autoboot:  0 \r\n=> ")])
+    result, _human, _proof = _run(monkeypatch, sw)
+    assert sw.lines_at_baseline == []
+    assert (result.verdict, result.reason_code) == ("FAIL", "cmd_typed_into_bootloader"), result
+
+
+def test_tx_before_uboot_is_not_counted(monkeypatch):
+    """重開前（seq ≤ 起點），以及送出 ``reboot`` 後板子還在 Linux 時的 ``sh``，不算打進 U-Boot。"""
+    sw = _Sw([STUCK], records=[_tx(99, b"sh\n"), _tx(101, b"\r"), _tx(102, b"sh\n")])
     result, _human, _proof = _run(monkeypatch, sw)
     assert result.verdict == "PASS", result
+
+
+@pytest.mark.parametrize("line", [b"\r\n=> ", b"\r\nU-Boot> ", b"\r\nHit any key to stop autoboot:  3"])
+def test_other_uboot_evidence_starts_the_window(monkeypatch, line):
+    sw = _Sw([STUCK], boot_rx=[_rx(103, line)], records=[_tx(104, b"sh\n")])
+    result, _human, _proof = _run(monkeypatch, sw)
+    assert (result.verdict, result.reason_code) == ("FAIL", "cmd_typed_into_bootloader"), result
+
+
+def test_uboot_missing_from_wal_is_skip(monkeypatch):
+    """WAL 裡找不到進入 U-Boot 的 RX：無法判定從哪裡開始算，不得當成沒有打字而 PASS。"""
+    sw = _Sw([STUCK], boot_rx=[_rx(103, b"reboot: Restarting system\r\n")], records=[_tx(104, b"sh\n")])
+    result, _human, _proof = _run(monkeypatch, sw)
+    assert (result.verdict, result.reason_code) == ("SKIP", "uboot_not_in_wal"), result
 
 
 def test_wal_unavailable_is_skip(monkeypatch):

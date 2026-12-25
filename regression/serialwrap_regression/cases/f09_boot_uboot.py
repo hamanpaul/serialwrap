@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -502,13 +503,18 @@ def f9_uboot_readonly_and_console_kept(ctx):
 
 
 _BOOTLOADER_STUCK = "BOOTLOADER_STUCK"
+# 板子已進 U-Boot 的 RX 證據：banner、autoboot 倒數，或行首的 prompt。
+_UBOOT_SEEN = re.compile(rb"U-Boot \d|Hit any key to stop autoboot|(?:^|[\r\n])(?:=>|U-Boot>) ")
 
 
 def _bootloader_typed(ctx, com: str, start_seq: int) -> tuple[list[str], str | None]:
-    """WAL 從 ``start_seq`` 起是否有 daemon 的登入步驟打進 U-Boot：``post_login_cmd``（``sh``）或
-    ready probe（``echo __READY__…``）。只留序號與標籤，不把 RX 原文寫進報告。"""
+    """WAL 從 ``start_seq``（送 ``reboot`` 之前）起，板子進入 U-Boot 之後是否有 daemon 的登入步驟：``post_login_cmd``
+    （``sh``）或 ready probe（``echo __READY__…``）。RX 出現 U-Boot banner、autoboot 倒數或 prompt 才開始算，因此
+    autoboot 被中斷當下的 TX 也涵蓋；重開前還在 Linux 的 TX 不算。只留序號與標籤，不把 RX 原文寫進報告。"""
     hits: list[str] = []
     cursor = start_seq
+    rx_tail = b""
+    in_uboot = False
     for _ in range(20):
         page = ctx.sw.run("log", "tail-raw", "--selector", com,
                           "--from-seq", str(cursor), "--limit", "200")
@@ -518,20 +524,25 @@ def _bootloader_typed(ctx, com: str, start_seq: int) -> tuple[list[str], str | N
         if not records and page.get("truncated"):
             return hits, "wal_page_stalled"
         for rec in records:
-            if rec.get("dir") != "TX":
+            if rec.get("dir") not in ("RX", "TX"):
                 cursor = max(cursor, int(rec.get("seq") or cursor))
                 continue
             try:
                 payload = base64.b64decode(rec.get("payload_b64") or "", validate=True)
             except (ValueError, TypeError):
                 return hits, "wal_decode_failed"
-            if payload.strip() == b"sh":
+            if rec.get("dir") == "RX":
+                rx_tail = (rx_tail + payload)[-512:]
+                in_uboot = in_uboot or _UBOOT_SEEN.search(rx_tail) is not None
+            elif not in_uboot:
+                pass
+            elif payload.strip() == b"sh":
                 hits.append(f"seq={rec.get('seq')} post_login_sh")
             elif b"__READY__" in payload:
                 hits.append(f"seq={rec.get('seq')} ready_probe_tx")
             cursor = max(cursor, int(rec.get("seq") or cursor))
         if not page.get("truncated"):
-            return hits, None
+            return hits, None if in_uboot else "uboot_not_in_wal"
     return hits, "wal_page_limit"
 
 
@@ -582,6 +593,12 @@ def f9_uboot_interrupt_not_ready(ctx):
 
     try:
         time.sleep(6)  # 等 console frontend attach
+        # 起點取在重開之前：重開、中斷 autoboot 到 daemon 收斂的整段 TX 都要看得到。
+        wal = ctx.sw.run("wal", "current-seq")
+        if not wal.get("ok") or not isinstance(wal.get("seq"), int):
+            return CaseResult("SKIP", reason="無法取得重開前的 WAL seq", category="environment",
+                              reason_code="wal_unavailable")
+        start_seq = int(wal["seq"])
         ub = guards.UBootConsole(ctx, com, human)
         human.send_line(reboot_proof.reboot_cmd(ctx.cfg))
         interrupted = ub.interrupt_autoboot(window_s=60.0)
@@ -592,12 +609,6 @@ def f9_uboot_interrupt_not_ready(ctx):
                 reason="重開後 60s 內未能攔到 U-Boot autoboot（板子沒有出現 U-Boot prompt）",
                 category="test", reason_code="autoboot_interrupt_failed",
             )
-        wal = ctx.sw.run("wal", "current-seq")
-        if not wal.get("ok") or not isinstance(wal.get("seq"), int):
-            return CaseResult("SKIP", reason="無法取得中斷 autoboot 後的 WAL seq", category="environment",
-                              reason_code="wal_unavailable")
-        start_seq = int(wal["seq"])
-
         timeline: list[str] = []
         sess: dict = {}
         recovered = False
