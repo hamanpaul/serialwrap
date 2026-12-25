@@ -362,19 +362,68 @@ def cmd_selfcheck(args) -> int:
 # run
 # ---------------------------------------------------------------------------------------
 DEFAULT_BIN_TIMEOUT = 900
-# 窮舉類單元測試（sw-proto 的 Unicode 名稱表、sw-core 的 WAL 有界讀取等價比對）在 Windows MSVC 插樁
-# （opt-level=0）下會超過一般 900 秒單檔時限；opt-level=1 在 Linux 實證會造成 llvm-cov 6307 個函式計數不符與
-# 90 行已覆蓋產品碼遺失計數，故維持 opt-level=0，只針對這兩個 lib binary 調高單檔逾時。
+# 窮舉類測試（sw-proto 的 Unicode 名稱表、sw-core 的 WAL 有界讀取等價比對與 session 收斂 BFS 窮舉）在 Windows
+# MSVC 插樁（opt-level=0）下會超過一般 900 秒單檔時限；opt-level=1 在 Linux 實證會造成 llvm-cov 6307 個函式計數
+# 不符與 90 行已覆蓋產品碼遺失計數，故維持 opt-level=0，只針對這三個窮舉 binary 調高單檔逾時。
 SLOW_LIB_TIMEOUTS: dict[tuple[str, str, str], int] = {
-    ("sw-proto", "lib", "sw_proto"): 1800,
-    ("sw-core", "lib", "sw_core"): 1800,
+    ("sw-proto", "lib", "sw_proto"): 2400,
+    ("sw-core", "lib", "sw_core"): 2400,
+    ("sw-core", "test", "v053_convergence"): 2400,
+}
+# 分批權重（秒，依 Windows MSVC 插樁實測）：以 LPT 貪婪分配讓重型 binary 分散到不同 shard。
+SHARD_WEIGHTS: dict[tuple[str, str, str], int] = {
+    ("sw-proto", "lib", "sw_proto"): 1700,
+    ("sw-core", "test", "v053_convergence"): 1600,
+    ("sw-core", "lib", "sw_core"): 1400,
+    ("sw-core", "test", "command_exec"): 320,
+    ("sw-core", "test", "i363_quiet_starvation"): 320,
+    ("sw-core", "test", "arbiter"): 300,
+    ("sw-core", "test", "i361_login_prompt_under_log"): 100,
+    ("sw-core", "test", "custody"): 90,
+    ("sw-core", "test", "drain_release_e2e"): 90,
+    ("sw-daemon", "test", "handoff_stop"): 90,
+    ("sw-daemon", "test", "dispatch"): 90,
+    ("sw-core", "test", "i264_half_line"): 80,
 }
 
 
 def binary_timeout(b: TestBinary, default_timeout: int) -> int:
-    """回傳該測試 binary 的逾時秒數；僅指定的兩個窮舉 lib binary 調高下限，其餘維持預設值。"""
+    """回傳該測試 binary 的逾時秒數；僅指定的窮舉 binary 調高下限，其餘維持預設值。"""
     override = SLOW_LIB_TIMEOUTS.get((b.crate, b.kind, b.name))
     return max(default_timeout, override) if override is not None else default_timeout
+
+
+def binary_id(b: TestBinary) -> str:
+    """單一測試 binary 的穩定識別字串，用於分批完整度核對。"""
+    return f"{b.crate}::{b.kind or 'bin'}::{b.name}"
+
+
+def parse_shard(spec: str) -> tuple[int, int]:
+    """解析 `I/N`（1 起算、1 <= I <= N）。"""
+    parts = spec.strip().split("/")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"--shard 格式不合法（須為 I/N）：{spec!r}")
+    index, total = int(parts[0]), int(parts[1])
+    if total < 1 or not (1 <= index <= total):
+        raise ValueError(f"--shard 範圍不合法（須滿足 1 <= I <= N）：{spec!r}")
+    return index, total
+
+
+def select_shard_binaries(binaries: list[TestBinary], index: int, total: int) -> list[TestBinary]:
+    """依權重與字典序做決定性平衡分批，確保所有 shard 聯集恰好涵蓋每個 binary 一次。"""
+    if total == 1:
+        return sorted(binaries, key=lambda b: (b.crate, b.kind, b.name))
+    ordered = sorted(
+        binaries,
+        key=lambda b: (-SHARD_WEIGHTS.get((b.crate, b.kind, b.name), 5), b.crate, b.kind, b.name),
+    )
+    loads = [0] * total
+    buckets: list[list[TestBinary]] = [[] for _ in range(total)]
+    for b in ordered:
+        target = min(range(total), key=lambda k: (loads[k], k))
+        buckets[target].append(b)
+        loads[target] += SHARD_WEIGHTS.get((b.crate, b.kind, b.name), 5)
+    return buckets[index - 1]
 
 
 def add_run_arguments(p) -> None:
@@ -385,7 +434,8 @@ def add_run_arguments(p) -> None:
     p.add_argument("--crate", action="append", dest="crates", help="納入 lcov 的 crate（預設 K1 的五個）")
     p.add_argument("--ignored-prefix", action="append", default=None, help="另以 `--ignored <前綴>` 再跑一輪（預設 Linux 為 cap_posix_pty__；給空字串關閉）")
     p.add_argument("--threads", default="4", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）。預設 4＝GitHub 託管 runner 的核心數；依賴實時處理速度的測試插樁後仍可能紅燈（目前清單見 docs/rust-coverage-v053.md）")
-    p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core 的 lib 窮舉測試下限 1800 秒）")
+    p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core lib 與 v053_convergence 下限 2400 秒）")
+    p.add_argument("--shard", default=None, help="分批執行，格式 I/N（1 起算）；省略則執行全部測試 binary")
     p.add_argument("--no-isolate", action="store_true", help="不建立拋棄式 HOME／XDG 與替身（不建議）")
     p.add_argument("--skip-selfcheck", action="store_true", help="略過子行程計數自檢（僅開發用；run_ok 為假，judge／gate 拒收）")
     p.add_argument("--allow-dirty", action="store_true", help="允許工作樹不乾淨（結果在 meta 標記 dirty，judge 預設不接受）")
@@ -472,7 +522,23 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         print(meta["problems"][-1], file=sys.stderr)
         return 4
     plan = plan_binaries((out / "cargo-build.jsonl").read_text(encoding="utf-8", errors="replace").splitlines())
-    print(f"建置完成（{meta['build_seconds']} 秒）：{len(plan.tests)} 個測試 binary、{len(plan.bins)} 個執行檔", flush=True)
+    shard = parse_shard(args.shard) if getattr(args, "shard", None) else None
+    all_test_ids = sorted(binary_id(b) for b in plan.tests)
+    selected_tests = select_shard_binaries(plan.tests, shard[0], shard[1]) if shard else list(plan.tests)
+    if shard is not None:
+        meta["shard"] = {
+            "index": shard[0],
+            "total": shard[1],
+            "binaries": sorted(binary_id(b) for b in selected_tests),
+            "all_binaries": all_test_ids,
+        }
+        print(
+            f"建置完成（{meta['build_seconds']} 秒）：共 {len(plan.tests)} 個測試 binary、{len(plan.bins)} 個執行檔；"
+            f"本批 shard {shard[0]}/{shard[1]} 執行 {len(selected_tests)} 個",
+            flush=True,
+        )
+    else:
+        print(f"建置完成（{meta['build_seconds']} 秒）：{len(plan.tests)} 個測試 binary、{len(plan.bins)} 個執行檔", flush=True)
     # ---- 執行 ----
     base_env = dict(os.environ)
     run_env = base_env if (args.no_isolate or platform == "windows") else isolated_env(base_env, out / "iso")
@@ -492,11 +558,11 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         return r
 
     t0 = time.time()
-    outcome = run_all(plan.tests, lambda b: do(b, None))
+    outcome = run_all(selected_tests, lambda b: do(b, None))
     results += outcome.results
     failed = list(outcome.failed)
     for pre in prefixes:
-        o2 = run_all(plan.tests, lambda b, pre=pre: do(b, pre))
+        o2 = run_all(selected_tests, lambda b, pre=pre: do(b, pre))
         results += o2.results
         failed += o2.failed
     meta["run_seconds"] = round(time.time() - t0, 1)
@@ -565,3 +631,244 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
 
 def _write_meta(out: Path, meta: dict) -> None:
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------------------
+# merge-shards：合併同一平台多批 shard 的 lcov 與 manifest，並嚴格核對涵蓋完整
+# ---------------------------------------------------------------------------------------
+def add_merge_shards_arguments(p) -> None:
+    p.add_argument("--out", required=True, help="合併後輸出目錄（必須不存在或為空）")
+    p.add_argument("--input", action="append", default=[], help="單一 shard 的輸出目錄（可重複）")
+    p.add_argument("--expected-shards", type=int, default=None, help="預期的 shard 總數（若指定則必須恰好收齊 1..N）")
+    p.add_argument("--platform", choices=["linux", "windows"], default="windows", help="無有效 shard 時寫入失敗 manifest 的平台名")
+    p.add_argument("--crate", action="append", dest="crates", help="納入 lcov 的 crate（預設 K1 的五個）")
+
+
+def merge_shards(
+    inputs: list[Path],
+    out: Path,
+    *,
+    expected_shards: int | None = None,
+    platform_hint: str = "windows",
+    crates: tuple[str, ...] = DEFAULT_CRATES,
+) -> tuple[bool, dict]:
+    """合併同一平台各 shard 的量測產物；任何缺批、重複、失敗、不符或涵蓋缺口皆使 run_ok 為假。"""
+    out = Path(out).resolve()
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(f"輸出目錄 {out} 非空；請換一個新目錄")
+    out.mkdir(parents=True, exist_ok=True)
+    problems: list[str] = []
+    failed_binaries: list[str] = []
+    loaded: list[tuple[Path, dict]] = []
+    for raw in inputs:
+        d = Path(raw)
+        meta_p = d / "meta.json"
+        if not d.is_dir() or not meta_p.is_file():
+            problems.append(f"shard 目錄 {d} 缺少 meta.json（該批未完成）")
+            continue
+        try:
+            m = json.loads(meta_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            problems.append(f"shard {d} 的 meta.json 無法解析：{exc}")
+            continue
+        if not isinstance(m, dict) or m.get("schema") != 1:
+            problems.append(f"shard {d} 的 meta.json schema 不合法")
+            continue
+        loaded.append((d, m))
+
+    if not loaded:
+        problems.append("沒有任何可用的 shard 輸出")
+        meta = {
+            "schema": 1,
+            "platform": platform_hint,
+            "commit": "",
+            "dirty": False,
+            "run_ok": False,
+            "failed_binaries": [],
+            "sources": {},
+            "coverage_map": {},
+            "selfcheck": {"ok": False, "message": "無任何完成之 shard"},
+            "problems": problems,
+        }
+        _write_meta(out, meta)
+        return False, meta
+
+    ref_dir, ref = loaded[0]
+    platform = str(ref.get("platform") or platform_hint)
+    commit = str(ref.get("commit") or "")
+    dirty = any(bool(m.get("dirty")) for _, m in loaded)
+    target = str(ref.get("target") or "")
+    toolchain = str(ref.get("toolchain") or "")
+    flags = str(ref.get("rustflags") or "")
+    ref_sources = ref.get("sources") if isinstance(ref.get("sources"), dict) else {}
+    ref_cov_map = ref.get("coverage_map") if isinstance(ref.get("coverage_map"), dict) else {}
+
+    seen_indices: dict[int, Path] = {}
+    totals: set[int] = set()
+    ref_all_bins: list[str] | None = None
+    seen_bins: dict[str, int] = {}
+    merged_lcov: dict[str, dict[int, int]] = {}
+    stray_total = 0
+    good_total = 0
+    empty_total = 0
+    selfcheck_all_ok = True
+    run_tsv_lines: list[str] = []
+    stray_re = re.compile(rf"(\d+) {STRAY_PROBLEM_MARK}")
+
+    for d, m in loaded:
+        sh = m.get("shard")
+        idx: int | None = None
+        if not isinstance(sh, dict) or not isinstance(sh.get("index"), int) or not isinstance(sh.get("total"), int):
+            problems.append(f"shard {d} 缺少合法的 shard 欄位")
+        else:
+            idx, tot = sh["index"], sh["total"]
+            totals.add(tot)
+            if idx < 1 or idx > tot:
+                problems.append(f"shard {d} 的 index/total 越界：{idx}/{tot}")
+            elif idx in seen_indices:
+                problems.append(f"shard {idx}/{tot} 重複提供（{seen_indices[idx]} 與 {d}）")
+            else:
+                seen_indices[idx] = d
+            bins = sh.get("binaries")
+            all_bins = sh.get("all_binaries")
+            if not isinstance(bins, list) or not isinstance(all_bins, list):
+                problems.append(f"shard {d} 缺少 binaries／all_binaries 清單")
+            else:
+                if ref_all_bins is None:
+                    ref_all_bins = list(all_bins)
+                elif list(all_bins) != ref_all_bins:
+                    problems.append(f"shard {d} 的 all_binaries 清單與其他批不同")
+                for b_id in bins:
+                    if b_id in seen_bins:
+                        problems.append(f"測試 binary {b_id} 在 shard {seen_bins[b_id]} 與 shard {idx} 重複執行")
+                    else:
+                        seen_bins[b_id] = idx
+
+        tag = f"shard-{idx}" if idx is not None else d.name
+        if m.get("platform") != platform:
+            problems.append(f"{tag} platform 不一致：{m.get('platform')!r} != {platform!r}")
+        if m.get("commit") != commit:
+            problems.append(f"{tag} commit 不一致：{m.get('commit')!r} != {commit!r}")
+        if m.get("sources") != ref_sources:
+            problems.append(f"{tag} sources 雜湊與 {ref_dir.name} 不一致")
+        if m.get("coverage_map") != ref_cov_map:
+            problems.append(f"{tag} coverage_map 與 {ref_dir.name} 不一致")
+        sc = m.get("selfcheck")
+        if not (isinstance(sc, dict) and sc.get("ok") is True):
+            selfcheck_all_ok = False
+            problems.append(f"{tag} 自檢未通過")
+        for fb in m.get("failed_binaries") or []:
+            failed_binaries.append(f"[{tag}] {fb}")
+        if not m.get("run_ok"):
+            problems.append(f"{tag} run_ok 為假")
+        for p_msg in m.get("problems") or []:
+            sm = stray_re.match(str(p_msg))
+            if sm:
+                stray_total += int(sm.group(1))
+            else:
+                problems.append(f"{tag}：{p_msg}")
+        pr = m.get("profraw")
+        if isinstance(pr, dict):
+            good_total += int(pr.get("good", 0))
+            empty_total += int(pr.get("empty", 0))
+            if int(pr.get("empty", 0)) > 0:
+                problems.append(f"{tag} 有 {pr.get('empty')} 個空的計數檔")
+        tsv = d / "run.tsv"
+        if tsv.is_file():
+            run_tsv_lines.extend(tsv.read_text(encoding="utf-8", errors="replace").splitlines())
+
+        lcov_p = d / "lcov.info"
+        if not lcov_p.is_file():
+            problems.append(f"{tag} 缺少 lcov.info")
+            continue
+        data, stats = parse_lcov(lcov_p.read_text(encoding="utf-8", errors="replace"), crates)
+        if stats["bad_lines"]:
+            problems.append(f"{tag} lcov.info 損壞：{stats['bad_lines']} 列無法解析")
+            continue
+        shard_map = {rel: len(lines) for rel, lines in data.items()}
+        if shard_map != ref_cov_map:
+            problems.append(f"{tag} lcov.info 與 coverage_map 不符")
+            continue
+        for rel, lines in data.items():
+            dst = merged_lcov.setdefault(rel, {})
+            for ln, count in lines.items():
+                dst[ln] = dst.get(ln, 0) + count
+
+    if len(totals) > 1:
+        problems.append(f"各批宣告的 shard 總數不一致：{sorted(totals)}")
+    total_shards = expected_shards if expected_shards is not None else (next(iter(totals)) if len(totals) == 1 else 0)
+    if expected_shards is not None and totals and totals != {expected_shards}:
+        problems.append(f"預期 {expected_shards} 批，但 shard 宣告為 {sorted(totals)}")
+    if total_shards > 0:
+        missing_idx = sorted(set(range(1, total_shards + 1)) - set(seen_indices))
+        if missing_idx:
+            problems.append(f"缺少 shard：{missing_idx}（預期 1..{total_shards}）")
+    if ref_all_bins is not None:
+        missing_bins = sorted(set(ref_all_bins) - set(seen_bins))
+        extra_bins = sorted(set(seen_bins) - set(ref_all_bins))
+        if missing_bins:
+            problems.append(f"漏跑 {len(missing_bins)} 個測試 binary：{', '.join(missing_bins[:10])}")
+        if extra_bins:
+            problems.append(f"出現未規劃的測試 binary：{', '.join(extra_bins[:10])}")
+
+    run_ok = bool(not problems and not failed_binaries and selfcheck_all_ok and merged_lcov and empty_total == 0 and good_total > 0)
+    out_problems = list(problems)
+    if stray_total > 0:
+        out_problems.append(f"{stray_total} {STRAY_PROBLEM_MARK}（由 {total_shards} 批彙整，皆已併入合併）")
+
+    if run_ok:
+        with open(out / "lcov.info", "w", encoding="utf-8") as f:
+            for rel in sorted(merged_lcov):
+                f.write(f"SF:{rel}\n")
+                for ln, c in sorted(merged_lcov[rel].items()):
+                    f.write(f"DA:{ln},{c}\n")
+                f.write("end_of_record\n")
+    if run_tsv_lines:
+        (out / "run.tsv").write_text("\n".join(run_tsv_lines) + "\n", encoding="utf-8")
+
+    meta = {
+        "schema": 1,
+        "platform": platform,
+        "commit": commit,
+        "dirty": dirty,
+        "target": target,
+        "toolchain": toolchain,
+        "rustflags": flags,
+        "run_ok": run_ok,
+        "failed_binaries": failed_binaries,
+        "sources": ref_sources,
+        "coverage_map": ref_cov_map if run_ok else {},
+        "selfcheck": {
+            "ok": selfcheck_all_ok,
+            "message": f"全部 {total_shards} 批子行程計數自檢通過" if selfcheck_all_ok else "至少有一批自檢失敗",
+        },
+        "problems": out_problems,
+        "profraw": {"good": good_total, "empty": empty_total, "stray": stray_total},
+        "lcov": {
+            "files": len(merged_lcov),
+            "lines": sum(len(v) for v in merged_lcov.values()),
+            "bad_lines": 0,
+        }
+        if run_ok
+        else {"files": 0, "lines": 0, "bad_lines": 0},
+        "shards": {"total": total_shards, "present": sorted(seen_indices), "binaries": len(seen_bins)},
+    }
+    _write_meta(out, meta)
+    return run_ok, meta
+
+
+def cmd_merge_shards(args) -> int:
+    crates = tuple(args.crates) if args.crates else DEFAULT_CRATES
+    ok, meta = merge_shards(
+        [Path(x) for x in args.input],
+        Path(args.out),
+        expected_shards=args.expected_shards,
+        platform_hint=args.platform,
+        crates=crates,
+    )
+    print(f"合併分批完成：platform={meta['platform']} run_ok={ok} shards={meta.get('shards')} 輸出 {args.out}")
+    for fb in meta.get("failed_binaries") or []:
+        print(f"  失敗：{fb}")
+    for p in meta.get("problems") or []:
+        print(f"  問題：{p}")
+    return 0 if ok else 4

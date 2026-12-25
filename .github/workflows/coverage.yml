@@ -66,9 +66,13 @@ jobs:
   coverage-windows:
     runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     concurrency:
-      # 與 rust.yml 相同的規則：同一 PR 的新提交取代舊的；其他事件各自成組，不可被取消（tests/test_ci_concurrency.py）。
-      group: ${{ github.workflow }}-coverage-windows-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      # 與 rust.yml 相同的規則：同一 PR 的新提交取代舊的，各批不互相取消；其他事件各自成組，不可被取消（tests/test_ci_concurrency.py）。
+      group: ${{ github.workflow }}-coverage-windows-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       # 強制 MSVC host：rust-toolchain.toml 只釘 channel，不含 host；RUSTUP_TOOLCHAIN 優先序更高。
@@ -100,7 +104,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/rust/gate_prereqs_windows.py --ci --github-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: "插樁建置並量測（Windows）"
+      - name: "插樁建置並量測（Windows 分批 ${{ matrix.shard }}/${{ strategy.job-total }}）"
         shell: pwsh
         env:
           # hosted runner 工作目錄在 D:、預設暫存在 C:，跨磁碟算不出相對路徑（與 rust.yml 相同）
@@ -108,18 +112,18 @@ jobs:
           TEMP: ${{ runner.temp }}
           PYTHONUTF8: "1"  # hosted runner 預設 cp1252（與 tests.yml 相同）
         run: |
-          python -m scripts.rust.coverage_v053 run --platform windows --out target/coverage/windows
+          python -m scripts.rust.coverage_v053 run --platform windows --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out target/coverage/windows-shard-${{ matrix.shard }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "保存 Windows 量測資料"
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-data-windows
+          name: coverage-data-windows-shard-${{ matrix.shard }}
           path: |
-            target/coverage/windows/lcov.info
-            target/coverage/windows/meta.json
-            target/coverage/windows/run.tsv
-            target/coverage/windows/logs
+            target/coverage/windows-shard-${{ matrix.shard }}/lcov.info
+            target/coverage/windows-shard-${{ matrix.shard }}/meta.json
+            target/coverage/windows-shard-${{ matrix.shard }}/run.tsv
+            target/coverage/windows-shard-${{ matrix.shard }}/logs
           if-no-files-found: warn
 
   coverage-merge:
@@ -167,7 +171,20 @@ jobs:
           fi
           echo "base 分支沒有門檻檔（首次登記）或非 PR；略過「只能往下調」比對"
           echo "args=" >> "$GITHUB_OUTPUT"
+      - name: "合併 Windows 各批覆蓋率並核對涵蓋完整"
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          shards=()
+          for d in coverage-in/coverage-data-windows-shard-*; do
+            if [ -d "$d" ]; then shards+=(--input "$d"); fi
+          done
+          if [ "${#shards[@]}" -gt 0 ]; then
+            python3 -m scripts.rust.coverage_v053 merge-shards --expected-shards 4 --platform windows \
+              --out coverage-in/coverage-data-windows "${shards[@]}"
+          fi
       - name: "合併判定（棘輪門檻；缺 Windows 時印出「Windows 未量」）"
+        if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
           inputs=()

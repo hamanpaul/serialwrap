@@ -91,6 +91,8 @@ def build_parser() -> argparse.ArgumentParser:
     from . import runner
 
     runner.add_run_arguments(r)
+    ms = sub.add_parser("merge-shards", help="合併同一平台多批 shard 的 lcov.info 與 meta.json，並核對涵蓋完整")
+    runner.add_merge_shards_arguments(ms)
     c = sub.add_parser("selfcheck", help="證明被 abort 的子行程計數仍會留在計數檔內（K6）")
     c.add_argument("--workdir", help="暫存目錄（預設 TMPDIR 下新建）")
     return ap
@@ -117,4 +119,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "run":
         return runner.cmd_run(args)
+    if args.cmd == "merge-shards":
+        return runner.cmd_merge_shards(args)
     return runner.cmd_selfcheck(args)

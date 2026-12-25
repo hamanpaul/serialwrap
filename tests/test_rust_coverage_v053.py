@@ -1294,19 +1294,97 @@ def test_k6_selfcheck_source_calls_abort_in_the_child_to_prove_counters_survive(
 
 
 def test_k6_slow_exhaustive_libs_get_extended_timeout_while_others_keep_default():
-    """opt-level=1 在 Linux 實證造成函式計數不符，故維持 opt-level=0，只調高 sw-proto／sw-core 兩個 lib 的逾時。"""
+    """opt-level=1 在 Linux 實證造成函式計數不符，故維持 opt-level=0，只調高窮舉 binary 的逾時。"""
     runner = _sub("runner")
     for platform in ("linux", "windows"):
         assert "opt-level" not in runner.rustflags(platform)
     proto_lib = runner.TestBinary(crate="sw-proto", name="sw_proto", path=Path("/x/sw_proto"), kind="lib")
     core_lib = runner.TestBinary(crate="sw-core", name="sw_core", path=Path("/x/sw_core"), kind="lib")
+    conv = runner.TestBinary(crate="sw-core", name="v053_convergence", path=Path("/x/v053_convergence"), kind="test")
     core_it = runner.TestBinary(crate="sw-core", name="wal_writer", path=Path("/x/wal_writer"), kind="test")
     cli_lib = runner.TestBinary(crate="sw-cli", name="sw_cli", path=Path("/x/sw_cli"), kind="lib")
-    assert runner.binary_timeout(proto_lib, 900) == 1800
-    assert runner.binary_timeout(core_lib, 900) == 1800
-    assert runner.binary_timeout(core_lib, 2400) == 2400
+    assert runner.binary_timeout(proto_lib, 900) == 2400
+    assert runner.binary_timeout(core_lib, 900) == 2400
+    assert runner.binary_timeout(conv, 900) == 2400
+    assert runner.binary_timeout(core_lib, 3000) == 3000
     assert runner.binary_timeout(core_it, 900) == 900
     assert runner.binary_timeout(cli_lib, 900) == 900
+
+
+def test_k6_shard_partition_covers_every_binary_once_and_separates_heavy_targets():
+    runner = _sub("runner")
+    bins = [
+        runner.TestBinary(crate="sw-proto", name="sw_proto", path=Path("/x/1"), kind="lib"),
+        runner.TestBinary(crate="sw-core", name="v053_convergence", path=Path("/x/2"), kind="test"),
+        runner.TestBinary(crate="sw-core", name="sw_core", path=Path("/x/3"), kind="lib"),
+        runner.TestBinary(crate="sw-core", name="command_exec", path=Path("/x/4"), kind="test"),
+        runner.TestBinary(crate="sw-core", name="arbiter", path=Path("/x/5"), kind="test"),
+        runner.TestBinary(crate="sw-daemon", name="handoff_stop", path=Path("/x/6"), kind="test"),
+        runner.TestBinary(crate="sw-cli", name="mgmt_daemon", path=Path("/x/7"), kind="test"),
+        runner.TestBinary(crate="sw-pal", name="lock", path=Path("/x/8"), kind="test"),
+    ]
+    parts = [runner.select_shard_binaries(bins, i, 4) for i in range(1, 5)]
+    ids = [runner.binary_id(b) for part in parts for b in part]
+    assert len(ids) == len(bins)
+    assert set(ids) == {runner.binary_id(b) for b in bins}
+    # 最重的三個窮舉 binary 必須分散在不同 shard
+    heavy = {"sw-proto::lib::sw_proto", "sw-core::test::v053_convergence", "sw-core::lib::sw_core"}
+    heavy_shards = {i for i, part in enumerate(parts) if any(runner.binary_id(b) in heavy for b in part)}
+    assert len(heavy_shards) == 3
+
+
+def test_k6_merge_shards_sums_counts_and_rejects_missing_or_incomplete_shards(tmp_path, capsys):
+    runner = _sub("runner")
+    root = tmp_path / "repo"
+    full = _basic_tree(root)
+    rel1 = f"crates/{C1}/src/lib.rs"
+    rel2 = f"crates/{C2}/src/lib.rs"
+    all_bins = ["sw-proto::lib::sw_proto", "sw-core::lib::sw_core"]
+
+    def make_shard(name: str, idx: int, total: int, bins: list[str], data: dict, **meta_extra) -> Path:
+        d = _platform(tmp_path / name, root, "windows", data)
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        meta["target"] = "x86_64-pc-windows-msvc"
+        meta["toolchain"] = "rustc 1.96.1"
+        meta["rustflags"] = runner.rustflags("windows")
+        meta["profraw"] = {"good": 2, "empty": 0, "stray": 0}
+        meta["shard"] = {"index": idx, "total": total, "binaries": bins, "all_binaries": all_bins}
+        meta.update(meta_extra)
+        (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        return d
+
+    d1_data = {k: {ln: (1 if k == rel1 else 0) for ln in v} for k, v in full.items()}
+    d2_data = {k: {ln: (2 if k == rel2 else 0) for ln in v} for k, v in full.items()}
+    s1 = make_shard("s1", 1, 2, [all_bins[0]], d1_data)
+    s2 = make_shard("s2", 2, 2, [all_bins[1]], d2_data)
+
+    merged = tmp_path / "merged-ok"
+    ok, meta = runner.merge_shards([s1, s2], merged, expected_shards=2, crates=CRATES)
+    assert ok is True, meta
+    assert meta["run_ok"] is True
+    lcov, stats = _sub("lcovfile").parse_lcov((merged / "lcov.info").read_text(encoding="utf-8"), CRATES)
+    assert stats["bad_lines"] == 0
+    assert lcov[rel1] == {ln: 1 for ln in full[rel1]}
+    assert lcov[rel2] == {ln: 2 for ln in full[rel2]}
+
+    # 缺批必須失敗
+    ok_miss, meta_miss = runner.merge_shards([s1], tmp_path / "merged-miss", expected_shards=2, crates=CRATES)
+    assert ok_miss is False
+    assert any("缺少 shard" in p for p in meta_miss["problems"])
+    assert not (tmp_path / "merged-miss" / "lcov.info").exists()
+
+    # 重複 binary 必須失敗
+    s2_dup = make_shard("s2-dup", 2, 2, [all_bins[0]], d2_data)
+    ok_dup, meta_dup = runner.merge_shards([s1, s2_dup], tmp_path / "merged-dup", expected_shards=2, crates=CRATES)
+    assert ok_dup is False
+    assert any("重複執行" in p for p in meta_dup["problems"])
+    assert any("漏跑" in p for p in meta_dup["problems"])
+
+    # 任一批 run_ok 為假必須失敗
+    s2_fail = make_shard("s2-fail", 2, 2, [all_bins[1]], d2_data, run_ok=False, failed_binaries=["sw-core::sw_core[tests] rc=101"])
+    ok_fail, meta_fail = runner.merge_shards([s1, s2_fail], tmp_path / "merged-fail", expected_shards=2, crates=CRATES)
+    assert ok_fail is False
+    assert meta_fail["failed_binaries"] == ["[shard-2] sw-core::sw_core[tests] rc=101"]
 
 
 def test_k4_registered_thresholds_file_is_valid_and_covers_the_five_crates():
@@ -1438,7 +1516,12 @@ def test_k7_linux_and_windows_jobs_upload_their_lcov_and_manifest():
         steps = wf["jobs"][job]["steps"]
         uploads = [s for s in steps if "upload-artifact" in str(s.get("uses", ""))]
         assert uploads, job
-        assert uploads[0]["with"]["name"] == job.replace("coverage-", "coverage-data-")
+        expected_prefix = job.replace("coverage-", "coverage-data-")
+        actual_name = uploads[0]["with"]["name"]
+        if "matrix" in wf["jobs"][job].get("strategy", {}):
+            assert actual_name == f"{expected_prefix}-shard-${{{{ matrix.shard }}}}"
+        else:
+            assert actual_name == expected_prefix
         assert uploads[0].get("if") is not None and "always()" in str(uploads[0]["if"]), "量測失敗時也要上傳 manifest 供合併判定顯示「量測失敗」"
 
 
