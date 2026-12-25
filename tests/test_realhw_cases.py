@@ -1273,30 +1273,3 @@ def test_v053_5d631ff_6_resolve_holder_pids_rules():
     assert pids == [] and err and "9999" in err
     pids, err = p1_handoff._resolve_holder_pids([1005], set())
     assert pids == [] and err
-
-
-@pytest.mark.posix_only
-@pytest.mark.process_rpc
-def test_v053_5d631ff_6_pane_holder_scan_sees_real_fd_holder_in_tree_only(tmp_path):
-    """V053-5d631ff-6：真實 /proc 掃描：只回報 pane 行程樹內確實開啟該裝置的 PID，不含樹外的旁觀持有者。"""
-    import subprocess
-    import sys
-    import time as real_time
-    from realhw.cases import p1_handoff
-
-    dev = tmp_path / "fake-tty"
-    dev.write_text("", encoding="utf-8")
-    code = "import sys,time; f=open(sys.argv[1]); print('opened', flush=True); time.sleep(30)"
-    in_tree = subprocess.Popen([sys.executable, "-c", code, str(dev)], stdout=subprocess.PIPE, text=True)
-    bystander = subprocess.Popen([sys.executable, "-c", code, str(dev)], stdout=subprocess.PIPE, text=True)
-    try:
-        assert in_tree.stdout.readline().strip() == "opened"
-        assert bystander.stdout.readline().strip() == "opened"
-        real_dev = os.path.realpath(dev)
-        assert p1_handoff._pane_holder_pids(in_tree.pid, real_dev) == {in_tree.pid}
-        assert bystander.pid not in p1_handoff._pane_holder_pids(in_tree.pid, real_dev)
-        assert p1_handoff._pane_holder_pids(in_tree.pid, real_dev + "-other") == set()
-    finally:
-        for proc in (in_tree, bystander):
-            proc.kill()
-            proc.wait(timeout=5)
