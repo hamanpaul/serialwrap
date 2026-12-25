@@ -5446,7 +5446,8 @@
         "allow_attached": {
           "type": "boolean",
           "x-coercion": "bool(params.get(k))",
-          "default": false
+          "default": false,
+          "x-note": "ATTACHED 時依 RX 尾行授予救援 lease（bootloader prompt、boot banner、login／password）；Rust 0.5.3 起（BC-38，issue 325）reboot 之後的開機週期內——READY 而 quiet armed、ready_reconfirm_pending 或開機證據等待中，或 RECOVERING 而在 reboot 恢復的被動等待段——也授予救援 lease（recovery_mode=true、boot_interrupt=true，期限上限 120 秒，不看尾行）；其他 READY 仍為一般 lease，其他 RECOVERING 仍回 SESSION_RECOVERING"
         }
       },
       "result": {
@@ -5481,7 +5482,8 @@
           },
           "boot_interrupt": {
             "type": "boolean",
-            "const": true
+            "const": true,
+            "x-note": "ATTACHED 時 RX 尾行命中 boot banner（#114），或 Rust 0.5.3 起開機週期內帶 allow_attached 開的 lease（BC-38）；後者在之後的 banner、autoboot 倒數行與 bootloader 輸出出現時不被撤銷，lease 期間 daemon 不起 READY 再確認、自動重探與 reboot 恢復；lease 結束時板子仍停在 bootloader 即收斂為 ATTACHED＋BOOTLOADER_STUCK"
           },
           "login_required": {
             "type": "boolean",
