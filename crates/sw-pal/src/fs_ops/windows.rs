@@ -13,18 +13,31 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::{
+    AddAccessAllowedAce, CreateWellKnownSid, EqualSid, GetLengthSid, GetTokenInformation,
+    InitializeAcl, InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+    TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, CreateSymbolicLinkW, GetFileAttributesW, GetFileInformationByHandle, GetFileType,
-    LockFileEx, MoveFileExW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    LockFileEx, MoveFileExW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES,
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
+    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// `SECURITY_DESCRIPTOR_REVISION`（Win32 固定常數 1）。
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
 /// `ERROR_PRIVILEGE_NOT_HELD`：未啟用開發者模式且非提權時建立 symlink 的錯誤碼。
 const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
@@ -258,53 +271,9 @@ impl FsOps for NativeFsOps {
     fn open_append_private(
         &self,
         p: &Path,
-        _mode: u32,
+        mode: u32,
     ) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)> {
-        let wide = wide_path(p);
-        // 單一步驟 OPEN_ALWAYS + FILE_FLAG_OPEN_REPARSE_POINT：不存在則建立、存在則不截斷也不取代；
-        // 不跟隨符號連結或 junction，隨即以同一 handle 驗證一般磁碟檔。
-        // SAFETY: wide 為 NUL 結尾 UTF-16，不保留指標。
-        let handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            let code = unsafe { GetLastError() };
-            return Err(crate::fs_ops::with_filename(
-                windows_crt_error(windows_crt_errno(code)),
-                p,
-            ));
-        }
-        // SAFETY: handle 由 CreateFileW 剛配置，移交給 File 確保任意提早返回皆關閉。
-        let file = unsafe { File::from_raw_handle(handle as _) };
-        // SAFETY: handle 由仍存活的 file 持有。
-        let ftype = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
-        if ftype != FILE_TYPE_DISK {
-            return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
-        }
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: handle 由 file 持有，info 為可寫的有效結構。
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-            return Err(last_win32_error());
-        }
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
-        }
-        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-        Ok((
-            Box::new(crate::fs_ops::StdAppendFile {
-                file,
-                map: file_error,
-            }),
-            size,
-        ))
+        open_append_private_with(p, mode, apply_owner_dacl_to_handle)
     }
 
     fn create_truncate(&self, p: &Path, bytes: &[u8]) -> PalResult<()> {
@@ -367,6 +336,253 @@ impl FsRead for NativeFsRead {
             })
             .collect()
     }
+}
+
+/// 擁有者限定 DACL（FR-io-02）：只含目前使用者、SYSTEM、Administrators 三組 SID（去重後）的 `FILE_ALL_ACCESS`。
+struct OwnerOnlyDacl {
+    /// 8-byte 對齊的 Win32 `ACL` 緩衝區。
+    acl_buf: Vec<u64>,
+}
+
+impl OwnerOnlyDacl {
+    fn build() -> PalResult<Self> {
+        let user_sid = query_current_user_sid()?;
+        let system_sid = create_well_known_sid(WinLocalSystemSid)?;
+        let admins_sid = create_well_known_sid(WinBuiltinAdministratorsSid)?;
+
+        let mut sids: Vec<Vec<u64>> = vec![user_sid];
+        for cand in [system_sid, admins_sid] {
+            let dup = sids.iter().any(|existing| {
+                // SAFETY: existing 與 cand 皆為通過驗證且 8-byte 對齊的有效 SID。
+                unsafe { EqualSid(existing.as_ptr() as PSID, cand.as_ptr() as PSID) != 0 }
+            });
+            if !dup {
+                sids.push(cand);
+            }
+        }
+
+        let mut acl_len = std::mem::size_of::<ACL>();
+        for sid in &sids {
+            // SAFETY: sid 為有效 SID。
+            let sid_len = unsafe { GetLengthSid(sid.as_ptr() as PSID) } as usize;
+            acl_len = acl_len
+                .checked_add(
+                    std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>()
+                        + sid_len,
+                )
+                .ok_or_else(|| PalError::plain(PalErrorKind::Io, "DACL 大小溢位"))?;
+        }
+        acl_len = (acl_len + 3) & !3;
+        let acl_len_u32 =
+            u32::try_from(acl_len).map_err(|_| PalError::plain(PalErrorKind::Io, "DACL 過大"))?;
+        let mut acl_buf = vec![0u64; acl_len.div_ceil(8)];
+        let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+        // SAFETY: acl_buf 已配置至少 acl_len_u32 bytes 且對齊；ACL_REVISION 為標準版本 2。
+        if unsafe { InitializeAcl(acl_ptr, acl_len_u32, ACL_REVISION) } == 0 {
+            return Err(last_win32_error());
+        }
+        for sid in &sids {
+            // SAFETY: acl_ptr 已初始化且容量足夠，sid 為有效 SID。
+            if unsafe {
+                AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid.as_ptr() as PSID)
+            } == 0
+            {
+                return Err(last_win32_error());
+            }
+        }
+        Ok(Self { acl_buf })
+    }
+
+    fn as_ptr(&self) -> *const ACL {
+        self.acl_buf.as_ptr().cast::<ACL>()
+    }
+
+    /// 建立具 `SE_DACL_PROTECTED` 的 `SECURITY_DESCRIPTOR`（生命期借用 `self.acl_buf`）。
+    fn make_protected_sd(&self) -> PalResult<SECURITY_DESCRIPTOR> {
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let sd_ptr = (&mut sd as *mut SECURITY_DESCRIPTOR) as PSECURITY_DESCRIPTOR;
+        // SAFETY: sd 為可寫的有效結構，版本為 1。
+        if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(last_win32_error());
+        }
+        // SAFETY: sd 已初始化，self.acl_buf 在 sd 使用期間保持存活；bDaclPresent=1, bDaclDefaulted=0。
+        if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, self.as_ptr(), 0) } == 0 {
+            return Err(last_win32_error());
+        }
+        // 標記受保護 DACL，建檔時即阻斷父目錄群組讀取 ACE 繼承（FR-io-02，建檔與權限之間無空檔）。
+        // SAFETY: sd 已初始化。
+        if unsafe {
+            SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+        } == 0
+        {
+            return Err(last_win32_error());
+        }
+        Ok(sd)
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: OwnedHandle 獨占此 Win32 HANDLE。
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn query_current_user_sid() -> PalResult<Vec<u64>> {
+    let mut raw_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess 回傳虛擬 handle；OpenProcessToken 只取 TOKEN_QUERY。
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+        return Err(last_win32_error());
+    }
+    let token = OwnedHandle(raw_token);
+    let mut needed = 0u32;
+    // SAFETY: null buffer 只查詢所需大小。
+    unsafe {
+        GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(last_win32_error());
+    }
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: buf 已依 needed 配置且 8-byte 對齊。
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(last_win32_error());
+    }
+    // SAFETY: GetTokenInformation(TokenUser) 在緩衝起點填入 TOKEN_USER。
+    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let sid = user.User.Sid;
+    // SAFETY: sid 來自有效的 TOKEN_USER。
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(PalError::plain(PalErrorKind::Io, "目前使用者 SID 無效"));
+    }
+    // SAFETY: sid 已通過 IsValidSid。
+    let len = unsafe { GetLengthSid(sid) } as usize;
+    let mut out = vec![0u64; len.div_ceil(8)];
+    // SAFETY: out 配置至少 len bytes 且與 sid 不重疊。
+    unsafe {
+        std::ptr::copy_nonoverlapping(sid.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), len);
+    }
+    Ok(out)
+}
+
+fn create_well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> PalResult<Vec<u64>> {
+    let mut size = SECURITY_MAX_SID_SIZE;
+    let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+    // SAFETY: buf 容量為 SECURITY_MAX_SID_SIZE（68 bytes，8-byte 對齊）。
+    if unsafe {
+        CreateWellKnownSid(
+            kind,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(last_win32_error());
+    }
+    Ok(buf)
+}
+
+/// 在同一個已開啟檔案 handle 上套用受保護的擁有者限定 DACL（阻斷繼承並移除其他帳戶讀取權，零 TOCTOU）。
+fn apply_owner_dacl_to_handle(handle: HANDLE, dacl: &OwnerOnlyDacl, p: &Path) -> PalResult<()> {
+    // SAFETY: handle 為有效檔案 handle，dacl.as_ptr() 為有效 ACL。
+    let err = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl.as_ptr(),
+            std::ptr::null(),
+        )
+    };
+    if err != 0 {
+        return Err(crate::fs_ops::with_filename(windows_win32_error(err), p));
+    }
+    Ok(())
+}
+
+fn open_append_private_with<F>(
+    p: &Path,
+    _mode: u32,
+    tighten: F,
+) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)>
+where
+    F: FnOnce(HANDLE, &OwnerOnlyDacl, &Path) -> PalResult<()>,
+{
+    let dacl = OwnerOnlyDacl::build()?;
+    let mut sd = dacl.make_protected_sd()?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+        bInheritHandle: 0,
+    };
+    let wide = wide_path(p);
+    // 單一步驟 OPEN_ALWAYS + FILE_FLAG_OPEN_REPARSE_POINT + 受保護 DACL 的 SECURITY_ATTRIBUTES：
+    // - 不存在時建檔當下即套用擁有者限定 DACL（建檔與權限之間無空檔，不繼承父目錄群組讀取權）；
+    // - 存在時不截斷也不取代，隨即以同一 handle 驗證一般磁碟檔並以 WRITE_DAC 收緊 DACL；
+    // - 不跟隨符號連結或 junction。
+    // SAFETY: wide 為 NUL 結尾 UTF-16，sa／sd／dacl 在 CreateFileW 期間皆保持有效。
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | WRITE_DAC | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &sa,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let code = unsafe { GetLastError() };
+        return Err(crate::fs_ops::with_filename(
+            windows_crt_error(windows_crt_errno(code)),
+            p,
+        ));
+    }
+    // SAFETY: handle 由 CreateFileW 剛配置，移交給 File 確保任意提早返回皆關閉。
+    let file = unsafe { File::from_raw_handle(handle as _) };
+    // SAFETY: handle 由仍存活的 file 持有。
+    let ftype = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
+    if ftype != FILE_TYPE_DISK {
+        return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: handle 由 file 持有，info 為可寫的有效結構。
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        return Err(last_win32_error());
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+    }
+    // 在同一個已開啟 handle 上強制收緊為受保護的擁有者限定 DACL（既有檔移除他人權限、新檔確保 SE_DACL_PROTECTED 落盤）；
+    // 收緊失敗時 file 立即關閉、絕不回傳可寫 handle（FR-io-02）。
+    tighten(file.as_raw_handle() as HANDLE, &dacl, p)?;
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    Ok((
+        Box::new(crate::fs_ops::StdAppendFile {
+            file,
+            map: file_error,
+        }),
+        size,
+    ))
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -580,14 +796,19 @@ fn has_trailing_separator(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{replace_with_permission_retries, wide_path, NativeFsOps};
+    use super::{
+        apply_owner_dacl_to_handle, open_append_private_with, replace_with_permission_retries,
+        wide_path, NativeFsOps, OwnerOnlyDacl,
+    };
     use crate::fs_ops::FsOps;
-    use crate::traits::{PalError, PalErrorKind};
+    use crate::traits::{windows_win32_error, PalError, PalErrorKind};
     use std::fs::{self, File};
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::Path;
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         AclSizeInformation, AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetAce,
@@ -600,9 +821,9 @@ mod tests {
         WinBuiltinUsersSid, WinLocalSystemSid, WinWorldSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        READ_CONTROL, WRITE_DAC,
+        CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -917,6 +1138,34 @@ mod tests {
             "preexisting-win\nappended-win\n"
         );
         assert_owner_only_dacl(&log, "F2(b) 既有 Windows log 檔收緊後");
+    }
+
+    /// F2(c) Windows 原生：無 WRITE_DAC 權限的真實 handle 上 `SetSecurityInfo` 收緊必回 `ERROR_ACCESS_DENIED`，
+    /// 且收緊失敗時 `open_append_private` 立即關閉 handle、不寫入任何位元組。
+    #[test]
+    fn f2_windows_tighten_failure_refuses_open_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("serialwrapd.log");
+        fs::write(&log, b"untouched-win\n").unwrap();
+
+        // (1) 真實 Win32 handle 缺少 WRITE_DAC 時，apply_owner_dacl_to_handle 的 SetSecurityInfo 原生回 ERROR_ACCESS_DENIED。
+        let dacl = OwnerOnlyDacl::build().expect("建立擁有者限定 DACL");
+        let no_write_dac = open_for_dacl(&log, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, false);
+        let err = apply_owner_dacl_to_handle(no_write_dac.as_raw_handle() as HANDLE, &dacl, &log)
+            .expect_err("無 WRITE_DAC 的真實 handle 呼叫 SetSecurityInfo 必須失敗");
+        assert_eq!(err.winerror, Some(ERROR_ACCESS_DENIED as i32), "{err:?}");
+        drop(no_write_dac);
+
+        // (2) 收緊失敗時 open_append_private_with 拒絕回傳可寫 handle、檔案內容保持不動。
+        let res = open_append_private_with(&log, 0o600, |_h, _dacl, _p| {
+            Err(windows_win32_error(ERROR_ACCESS_DENIED))
+        });
+        let err2 = match res {
+            Ok(_) => panic!("收緊失敗時不得回傳可寫 handle"),
+            Err(e) => e,
+        };
+        assert_eq!(err2.kind, PalErrorKind::PermissionDenied, "{err2:?}");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "untouched-win\n");
     }
 
     #[test]

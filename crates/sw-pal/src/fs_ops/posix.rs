@@ -264,47 +264,7 @@ impl FsOps for NativeFsOps {
         p: &Path,
         mode: u32,
     ) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)> {
-        let requested = mode & 0o7777;
-        // 單一步驟 O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK：
-        // - 不存在時直接以 requested 建立，建檔與權限間無空檔；
-        // - 存在時絕不取代也不截斷；
-        // - O_NOFOLLOW 拒跟隨（含懸空）符號連結；O_NONBLOCK 避免 FIFO 無讀取端時阻塞。
-        let file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(requested)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(p)
-            .map_err(|e| match e.raw_os_error() {
-                Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
-                    PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
-                }
-                _ => crate::fs_ops::with_filename(posix_io_error(e), p),
-            })?;
-        let meta = file.metadata().map_err(posix_io_error)?;
-        if !meta.file_type().is_file() {
-            return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
-        }
-        // 在同一個已開啟 fd 上收緊權限（零 TOCTOU；同時處理既有檔或 umask／default ACL 影響）。
-        file.set_permissions(fs::Permissions::from_mode(requested))
-            .map_err(posix_io_error)?;
-        // 確認為一般檔案後清除開檔防 FIFO 阻塞用的 O_NONBLOCK。
-        // SAFETY: fd 由仍存活的 `file` 持有；F_GETFL／F_SETFL 只調整此開啟檔案描述的狀態旗標。
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-            // SAFETY: fd 仍由 `file` 持有，僅移除 O_NONBLOCK 位元。
-            let _ = unsafe {
-                libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK)
-            };
-        }
-        let size = meta.len();
-        Ok((
-            Box::new(crate::fs_ops::StdAppendFile {
-                file,
-                map: posix_io_error,
-            }),
-            size,
-        ))
+        open_append_private_with(p, mode, tighten_private_fd)
     }
 
     fn create_truncate(&self, p: &Path, bytes: &[u8]) -> PalResult<()> {
@@ -332,6 +292,77 @@ impl FsOps for NativeFsOps {
             Err(e) => Err(crate::fs_ops::with_filename(posix_io_error(e), p)),
         }
     }
+}
+
+fn open_append_private_with<F>(
+    p: &Path,
+    mode: u32,
+    tighten: F,
+) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)>
+where
+    F: FnOnce(&File, u32) -> PalResult<()>,
+{
+    let requested = mode & 0o7777;
+    // 單一步驟 O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK：
+    // - 不存在時直接以 requested 建立，建檔與權限間無空檔；
+    // - 存在時絕不取代也不截斷；
+    // - O_NOFOLLOW 拒跟隨（含懸空）符號連結；O_NONBLOCK 避免 FIFO 無讀取端時阻塞。
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(requested)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(p)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
+                PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
+            }
+            _ => crate::fs_ops::with_filename(posix_io_error(e), p),
+        })?;
+    let meta = file.metadata().map_err(posix_io_error)?;
+    if !meta.file_type().is_file() {
+        return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+    }
+    // 在同一個已開啟 fd 上收緊權限（零 TOCTOU；同時處理既有檔與繼承／延伸 POSIX ACL）；失敗即關檔拒絕寫入。
+    tighten(&file, requested)?;
+    // 確認為一般檔案後清除開檔防 FIFO 阻塞用的 O_NONBLOCK。
+    // SAFETY: fd 由仍存活的 `file` 持有；F_GETFL／F_SETFL 只調整此開啟檔案描述的狀態旗標。
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+        // SAFETY: fd 仍由 `file` 持有，僅移除 O_NONBLOCK 位元。
+        let _ = unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK)
+        };
+    }
+    let size = meta.len();
+    Ok((
+        Box::new(crate::fs_ops::StdAppendFile {
+            file,
+            map: posix_io_error,
+        }),
+        size,
+    ))
+}
+
+/// 在同一個已開啟 fd 上收緊模式為 `requested`（0600），於 Linux 並移除繼承或既有的延伸 `system.posix_acl_access`。
+fn tighten_private_fd(file: &File, requested: u32) -> PalResult<()> {
+    file.set_permissions(fs::Permissions::from_mode(requested))
+        .map_err(posix_io_error)?;
+    #[cfg(target_os = "linux")]
+    {
+        let name = b"system.posix_acl_access\0";
+        // SAFETY: fd 由仍存活的 `file` 持有，xattr 名稱為 NUL 結尾。
+        if unsafe { libc::fremovexattr(file.as_raw_fd(), name.as_ptr().cast()) } != 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+            ) {
+                return Err(posix_io_error(err));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -621,8 +652,9 @@ impl FsRead for NativeFsRead {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_temp_file, NativeFsOps};
+    use super::{create_temp_file, open_append_private_with, NativeFsOps};
     use crate::fs_ops::FsOps;
+    use crate::traits::{PalError, PalErrorKind};
     use std::ffi::CString;
     use std::fs;
     use std::os::fd::AsRawFd;
@@ -754,5 +786,25 @@ mod tests {
                 "既有 log 檔的延伸讀取 ACL 必須清除"
             );
         }
+    }
+
+    /// F2(c) POSIX：收緊權限失敗時，不得回傳可寫 handle，既有檔內容不動。
+    #[test]
+    fn f2_posix_tighten_failure_refuses_open_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("serialwrapd.log");
+        fs::write(&log, b"untouched-posix\n").unwrap();
+        let res = open_append_private_with(&log, 0o600, |_file, _mode| {
+            Err(PalError::plain(
+                PalErrorKind::PermissionDenied,
+                "injected fchmod failure",
+            ))
+        });
+        let err = match res {
+            Ok(_) => panic!("收緊權限失敗時 open_append_private 必須回 Err"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, PalErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "untouched-posix\n");
     }
 }
