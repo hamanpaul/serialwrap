@@ -123,5 +123,6 @@
   "feature/v053-size-2": "6f70ebe",
   "feature/v053-batch-8": "60e79db",
   "fix/326-uboot": "7d19211",
-  "fix/325-bootlease": "5ed3fed"
+  "fix/325-bootlease": "5ed3fed",
+  "feature/v053-coverage-2": "704e7b6"
 }
