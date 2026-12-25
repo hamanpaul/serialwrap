@@ -1736,6 +1736,33 @@ entries:
     - cargo:sw-pal::console_scan_gate::q5_backstop_with_holder_rescans_after_60s
     - cargo:sw-pal::console_scan_gate::q5_backstop_without_holder_stays_600s
     owner_phase: P7
+  bc:BC-49:
+    nodeids:
+    - cargo:sw-core::f2_log_permissions::f2_tighten_failure_refuses_sink_without_writing_and_notices_once
+    - cargo:sw-core::wal_private::posix_wal_private::created_rotated_and_recreated_files_are_0600
+    - cargo:sw-core::wal_private::posix_wal_private::existing_files_are_tightened_in_place
+    - cargo:sw-core::wal_private::posix_wal_private::mirror_directory_is_rejected_and_wal_continues
+    - cargo:sw-core::wal_private::posix_wal_private::mirror_fifo_is_rejected_without_blocking
+    - cargo:sw-core::wal_private::posix_wal_private::mirror_symlink_is_rejected_and_wal_continues
+    - cargo:sw-core::wal_private::posix_wal_private::symlinked_wal_directory_still_works
+    - cargo:sw-core::wal_private::posix_wal_private::wal_directory_is_rejected
+    - cargo:sw-core::wal_private::posix_wal_private::wal_symlink_is_rejected_without_touching_target
+    - cargo:sw-core::wal_writer::no_tighten_warning_when_tighten_succeeds
+    - cargo:sw-core::wal_writer::tighten_failure_keeps_recording_and_warns_once
+    - cargo:sw-pal::sw_pal::fs_ops::posix::tests::f2_posix_tighten_failure_refuses_open_without_writing
+    - cargo:sw-pal::sw_pal::wal_fs::posix::tests::v1_new_file_is_0600_at_creation_even_if_tighten_fails_under_umask_000
+    - cargo:sw-pal::sw_pal::wal_fs::posix::tests::v2_tighten_failure_on_existing_file_keeps_handle_writable
+    - cargo:sw-pal::wal_fs_private::v1_file_created_after_rotation_is_0600
+    - cargo:sw-pal::wal_fs_private::v1_file_recreated_after_external_delete_is_0600
+    - cargo:sw-pal::wal_fs_private::v1_new_file_ignores_directory_default_acl
+    - cargo:sw-pal::wal_fs_private::v1_new_file_is_0600_even_with_umask_000
+    - cargo:sw-pal::wal_fs_private::v2_existing_0600_file_is_unchanged
+    - cargo:sw-pal::wal_fs_private::v2_existing_0644_file_is_tightened_in_place
+    - cargo:sw-pal::wal_fs_private::v3_directory_is_rejected
+    - cargo:sw-pal::wal_fs_private::v3_fifo_is_rejected_without_blocking
+    - cargo:sw-pal::wal_fs_private::v3_symlink_file_is_rejected
+    - cargo:sw-pal::wal_fs_private::v3_symlinked_directory_still_works
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4403,6 +4430,7 @@ l1_only_approvals:
   "bc:BC-46": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-46 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-47": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-47 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-48": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-48 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-49": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-49 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
