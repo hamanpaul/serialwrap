@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::support::IsolatedEnv;
-use sw_pal::service_ctl::{SupervisionMode, TaskQuery};
 use sw_proto::pyjson::{self, PyDict, PyValue};
 
 const OLD_VERSION: &str = "0.0.1";
@@ -495,12 +496,170 @@ fn repository_root() -> PathBuf {
         .unwrap_or(cwd)
 }
 
-// 依據編排者裁決（2026-12-25，a4-win 第三段裁決 3）：
-// Windows 端主機監管項唯讀查詢允許重試，但只限「命令本身逾時且沒有任何輸出」
-// （`WindowsTaskCtl::query_task_recorded` 對應 `CapturedOutput::TimedOut` 產出的精確值 `"rc=-1 stderr=TIMEOUT"`），
-// 最多 3 次，每次重試皆印出原因；其餘失敗立即失敗。
+// 依據編排者裁決（2026-12-25，a4-win 第三段裁決 3）與審查 V053-e4151c9-3：
+// Windows 端主機監管項唯讀查詢允許重試，但只限「命令本身逾時且兩條輸出管線皆已讀到 EOF 確認無任何輸出」，
+// 最多 3 次，每次重試皆印出原因；凡逾時前已有任何輸出、無法證明輸出為空，或任何非逾時失敗，一律立即失敗。
+// 不經過會丟棄逾時前輸出的 `SysEnv::run` / `CapturedOutput::TimedOut`，由唯讀探測端直接保留逾時與兩條管線狀態。
 const WIN_TASK_QUERY_MAX_ATTEMPTS: usize = 3;
-const WIN_TASK_QUERY_PURE_TIMEOUT: &str = "rc=-1 stderr=TIMEOUT";
+const WIN_TASK_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeCmdOutcome {
+    Exited {
+        rc: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    /// 命令逾時：`both_streams_confirmed_empty` 僅在兩條管線均於寬限內讀至 EOF 且各為 0 bytes 時才為 true。
+    TimedOut {
+        both_streams_confirmed_empty: bool,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    SpawnFailed(String),
+}
+
+fn spawn_pipe_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = pipe.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+fn run_probe_command_checked(mut cmd: Command, timeout: Duration) -> ProbeCmdOutcome {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => return ProbeCmdOutcome::SpawnFailed(error.to_string()),
+    };
+    let stdout_rx = spawn_pipe_reader(child.stdout.take().expect("stdout 已設為 piped"));
+    let stderr_rx = spawn_pipe_reader(child.stderr.take().expect("stderr 已設為 piped"));
+    let deadline = Instant::now() + timeout;
+
+    let exited_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ProbeCmdOutcome::SpawnFailed(error.to_string());
+            }
+        }
+    };
+
+    let stdout_res = stdout_rx.recv_timeout(PROBE_PIPE_DRAIN_GRACE);
+    let stderr_res = stderr_rx.recv_timeout(PROBE_PIPE_DRAIN_GRACE);
+
+    match exited_status {
+        Some(status) => {
+            let stdout = match stdout_res {
+                Ok(Ok(bytes)) => bytes,
+                _ => Vec::new(),
+            };
+            let stderr = match stderr_res {
+                Ok(Ok(bytes)) => bytes,
+                _ => Vec::new(),
+            };
+            ProbeCmdOutcome::Exited {
+                rc: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+            }
+        }
+        None => {
+            let (out_ok, stdout) = match stdout_res {
+                Ok(Ok(bytes)) => (true, bytes),
+                _ => (false, Vec::new()),
+            };
+            let (err_ok, stderr) = match stderr_res {
+                Ok(Ok(bytes)) => (true, bytes),
+                _ => (false, Vec::new()),
+            };
+            let both_streams_confirmed_empty = out_ok && err_ok && stdout.is_empty() && stderr.is_empty();
+            ProbeCmdOutcome::TimedOut {
+                both_streams_confirmed_empty,
+                stdout,
+                stderr,
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TaskProbeResult {
+    State(Vec<u8>),
+    PureTimeoutNoOutput,
+    Failed(String),
+}
+
+fn classify_windows_task_probe(outcome: ProbeCmdOutcome) -> TaskProbeResult {
+    match outcome {
+        ProbeCmdOutcome::TimedOut {
+            both_streams_confirmed_empty: true,
+            ..
+        } => TaskProbeResult::PureTimeoutNoOutput,
+        ProbeCmdOutcome::TimedOut {
+            both_streams_confirmed_empty: false,
+            stdout,
+            stderr,
+        } => TaskProbeResult::Failed(format!(
+            "查詢逾時但非空或無法確認兩條管線為空（stdout={:?} stderr={:?}）",
+            String::from_utf8_lossy(&stdout).trim(),
+            String::from_utf8_lossy(&stderr).trim(),
+        )),
+        ProbeCmdOutcome::SpawnFailed(error) => {
+            TaskProbeResult::Failed(format!("啟動查詢子行程失敗：{error}"))
+        }
+        ProbeCmdOutcome::Exited { rc, stdout, stderr } => {
+            let out_s = String::from_utf8_lossy(&stdout);
+            let err_s = String::from_utf8_lossy(&stderr);
+            if rc != 0 {
+                return TaskProbeResult::Failed(format!(
+                    "rc={rc} stdout={} stderr={}",
+                    out_s.trim(),
+                    err_s.trim()
+                ));
+            }
+            match out_s.trim() {
+                "Running" | "Queued" => TaskProbeResult::State(b"Running".to_vec()),
+                state @ ("Ready" | "Disabled" | "Unknown") => {
+                    TaskProbeResult::State(format!("NotRunning:{state}").into_bytes())
+                }
+                "NotFound" => TaskProbeResult::State(b"NotFound".to_vec()),
+                other => TaskProbeResult::Failed(format!(
+                    "rc=0 非預期狀態 stdout={other:?} stderr={}",
+                    err_s.trim()
+                )),
+            }
+        }
+    }
+}
+
+fn windows_task_query_command(name: &str) -> Command {
+    let escaped = name.replace('\'', "''");
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!(
+            "try {{ (Get-ScheduledTask -TaskName '{escaped}' -ErrorAction Stop).State.ToString() }} catch {{ if ($_.CategoryInfo.Category -eq 'ObjectNotFound') {{ 'NotFound' }} else {{ exit 3 }} }}"
+        ),
+    ]);
+    cmd
+}
 
 fn query_windows_task_with_retry<F, S>(
     label: &str,
@@ -509,23 +668,24 @@ fn query_windows_task_with_retry<F, S>(
     mut query_fn: F,
 ) -> Result<Vec<u8>, String>
 where
-    F: FnMut() -> TaskQuery,
+    F: FnMut() -> TaskProbeResult,
     S: FnMut(Duration),
 {
     for attempt in 1..=WIN_TASK_QUERY_MAX_ATTEMPTS {
         match query_fn() {
-            TaskQuery::Running => return Ok(b"Running".to_vec()),
-            TaskQuery::NotRunning(state) => return Ok(format!("NotRunning:{state}").into_bytes()),
-            TaskQuery::NotFound => return Ok(b"NotFound".to_vec()),
-            TaskQuery::QueryFailed(error)
-                if error == WIN_TASK_QUERY_PURE_TIMEOUT && attempt < WIN_TASK_QUERY_MAX_ATTEMPTS =>
-            {
+            TaskProbeResult::State(bytes) => return Ok(bytes),
+            TaskProbeResult::PureTimeoutNoOutput if attempt < WIN_TASK_QUERY_MAX_ATTEMPTS => {
                 eprintln!(
-                    "handoff_stop: 查詢 Windows serialwrap 排程工作逾時且無任何輸出（{label}/{edge}，第 {attempt}/{WIN_TASK_QUERY_MAX_ATTEMPTS} 次：{error}），準備重試"
+                    "handoff_stop: 查詢 Windows serialwrap 排程工作純逾時且兩條管線確認無任何輸出（{label}/{edge}，第 {attempt}/{WIN_TASK_QUERY_MAX_ATTEMPTS} 次），準備重試"
                 );
                 sleep_fn(Duration::from_millis(250));
             }
-            TaskQuery::QueryFailed(error) => {
+            TaskProbeResult::PureTimeoutNoOutput => {
+                return Err(format!(
+                    "查詢 Windows serialwrap 排程工作連續 {WIN_TASK_QUERY_MAX_ATTEMPTS} 次純逾時無輸出（{label}/{edge}）"
+                ));
+            }
+            TaskProbeResult::Failed(error) => {
                 return Err(format!(
                     "查詢 Windows serialwrap 排程工作失敗（{label}/{edge}，第 {attempt}/{WIN_TASK_QUERY_MAX_ATTEMPTS} 次）：{error}"
                 ));
@@ -539,13 +699,13 @@ fn host_supervisor_state(label: &str, edge: &str) -> Vec<u8> {
     let platform = sw_pal::native();
     let state = if platform.caps.native_device == sw_pal::DeviceBackendKind::Win {
         // Windows 的原生監管項是 Task Scheduler 工作；只查詢狀態，不呼叫變更命令。
-        // 以產品的唯讀 WindowsTaskCtl 查詢對應 \\serialwrap 工作，保留前後相同斷言。
-        query_windows_task_with_retry(
-            label,
-            edge,
-            thread::sleep,
-            || platform.service.query(&SupervisionMode::WindowsTask),
-        )
+        // 直接使用 run_probe_command_checked 保留逾時與 stdout／stderr 狀態，保留前後相同斷言。
+        query_windows_task_with_retry(label, edge, thread::sleep, || {
+            classify_windows_task_probe(run_probe_command_checked(
+                windows_task_query_command("serialwrap"),
+                WIN_TASK_QUERY_TIMEOUT,
+            ))
+        })
         .unwrap_or_else(|error| panic!("{error}"))
     } else {
         // Linux 的既有安全檢查維持唯讀比對正式 systemd unit 的 PID 與啟動時間。
@@ -796,6 +956,13 @@ fn is_product_daemon_executable(pid: u32, exe: &Path, versions: &Path) -> bool {
         && Path::new(args[3].as_ref()).file_name().and_then(|name| name.to_str()) == Some("serialwrapd.py")
 }
 
+fn test_python_exe() -> String {
+    std::env::var("SW_TEST_PYTHON")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string())
+}
+
 #[test]
 fn host_windows_task_query_retry_respects_ruling_3() {
     // 1. 純逾時無輸出：前 2 次逾時、第 3 次成功 → 允許（恰呼叫 3 次，睡 2 次）。
@@ -808,9 +975,9 @@ fn host_windows_task_query_retry_respects_ruling_3() {
         || {
             calls += 1;
             if calls < 3 {
-                TaskQuery::QueryFailed(WIN_TASK_QUERY_PURE_TIMEOUT.to_string())
+                TaskProbeResult::PureTimeoutNoOutput
             } else {
-                TaskQuery::NotFound
+                TaskProbeResult::State(b"NotFound".to_vec())
             }
         },
     );
@@ -827,35 +994,116 @@ fn host_windows_task_query_retry_respects_ruling_3() {
         |_| sleeps_cap += 1,
         || {
             calls_cap += 1;
-            TaskQuery::QueryFailed(WIN_TASK_QUERY_PURE_TIMEOUT.to_string())
+            TaskProbeResult::PureTimeoutNoOutput
         },
     )
     .expect_err("連續 3 次逾時必須失敗");
-    assert!(err.contains("rc=-1 stderr=TIMEOUT"), "{err}");
+    assert!(err.contains("純逾時無輸出"), "{err}");
     assert_eq!(calls_cap, 3, "最多嘗試 3 次");
     assert_eq!(sleeps_cap, 2);
 
-    // 3. 其他失敗（即使訊息夾帶 TIMEOUT 字樣或非零 rc 有輸出）→ 立即失敗，零重試。
-    for non_pure in [
-        "rc=3 stderr=TIMEOUT",
-        "rc=-1 stderr=TIMEOUT extra output",
-        "rc=1 stderr=access denied",
-        "spawn failed",
+    // 3. 無法證明兩條管線為空或非純逾時失敗 → 立即失敗，零重試。
+    for outcome in [
+        ProbeCmdOutcome::TimedOut {
+            both_streams_confirmed_empty: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        },
+        ProbeCmdOutcome::TimedOut {
+            both_streams_confirmed_empty: false,
+            stdout: b"partial".to_vec(),
+            stderr: Vec::new(),
+        },
+        ProbeCmdOutcome::TimedOut {
+            both_streams_confirmed_empty: false,
+            stdout: Vec::new(),
+            stderr: b"diag".to_vec(),
+        },
+        ProbeCmdOutcome::Exited {
+            rc: 3,
+            stdout: Vec::new(),
+            stderr: b"TIMEOUT".to_vec(),
+        },
+        ProbeCmdOutcome::SpawnFailed("spawn failed".to_string()),
     ] {
         let mut c = 0usize;
         let mut s = 0usize;
+        let res = classify_windows_task_probe(outcome);
         let e = query_windows_task_with_retry(
             "t3",
             "after",
             |_| s += 1,
             || {
                 c += 1;
-                TaskQuery::QueryFailed(non_pure.to_string())
+                match &res {
+                    TaskProbeResult::Failed(m) => TaskProbeResult::Failed(m.clone()),
+                    other => panic!("預期 Failed，實際 {other:?}"),
+                }
             },
         )
-        .expect_err("非純逾時失敗必須立即失敗");
-        assert!(e.contains(non_pure), "{e}");
-        assert_eq!(c, 1, "不得對 {non_pure:?} 重試");
-        assert_eq!(s, 0, "不得對 {non_pure:?} 睡眠等待重試");
+        .expect_err("非純逾時無輸出必須立即失敗");
+        assert!(!e.is_empty());
+        assert_eq!(c, 1, "不得對非純逾時無輸出重試：{e}");
+        assert_eq!(s, 0, "不得對非純逾時無輸出睡眠等待重試：{e}");
     }
+
+    // 4. V053-e4151c9-3 真實子行程測試：先輸出到 stdout 或 stderr 再卡住逾時，必須保留輸出且只查一次（零重試）。
+    let python = test_python_exe();
+    for (label, script, expected_needle) in [
+        (
+            "stdout-then-hang",
+            "import sys, time; sys.stdout.write('diag-stdout-line\\n'); sys.stdout.flush(); time.sleep(5)",
+            "diag-stdout-line",
+        ),
+        (
+            "stderr-then-hang",
+            "import sys, time; sys.stderr.write('diag-stderr-line\\n'); sys.stderr.flush(); time.sleep(5)",
+            "diag-stderr-line",
+        ),
+    ] {
+        let mut sub_calls = 0usize;
+        let mut sub_sleeps = 0usize;
+        let err = query_windows_task_with_retry(
+            label,
+            "before",
+            |_| sub_sleeps += 1,
+            || {
+                sub_calls += 1;
+                let mut cmd = Command::new(&python);
+                cmd.args(["-S", "-u", "-c", script]);
+                classify_windows_task_probe(run_probe_command_checked(
+                    cmd,
+                    Duration::from_millis(1500),
+                ))
+            },
+        )
+        .expect_err("先輸出再逾時的子行程必須失敗");
+        assert_eq!(sub_calls, 1, "{label} 已有輸出，只可查詢一次（不得重試）：{err}");
+        assert_eq!(sub_sleeps, 0, "{label} 不得進入重試睡眠：{err}");
+        assert!(
+            err.contains(expected_needle),
+            "{label} 錯誤訊息須保留逾時前輸出 {expected_needle:?}：{err}"
+        );
+    }
+
+    // 5. 真實子行程對照：完全無輸出直接卡住逾時 → 確認兩條管線均為空，依裁決 3 重試至第 3 次失敗。
+    let mut silent_calls = 0usize;
+    let mut silent_sleeps = 0usize;
+    let silent_err = query_windows_task_with_retry(
+        "silent-hang",
+        "before",
+        |_| silent_sleeps += 1,
+        || {
+            silent_calls += 1;
+            let mut cmd = Command::new(&python);
+            cmd.args(["-S", "-u", "-c", "import time; time.sleep(30)"]);
+            classify_windows_task_probe(run_probe_command_checked(
+                cmd,
+                Duration::from_millis(200),
+            ))
+        },
+    )
+    .expect_err("連續 3 次純無輸出逾時必須失敗");
+    assert_eq!(silent_calls, 3, "純無輸出逾時應恰好嘗試 3 次：{silent_err}");
+    assert_eq!(silent_sleeps, 2, "純無輸出逾時應重試睡眠 2 次：{silent_err}");
 }

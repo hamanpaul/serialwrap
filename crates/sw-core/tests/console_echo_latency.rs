@@ -43,6 +43,18 @@ fn latency_summary(mut v: Vec<Duration>) -> (Duration, Duration, Duration, Durat
     (at(50, 100), at(95, 100), at(99, 100), *v.last().unwrap())
 }
 
+/// T9 滿載背壓與控制優先權交握觀測（V053-e4151c9-6）：
+/// 必須同時證明已達 `data == CAP` 與 `pending == CAP`，且之後 hub 至少再完成兩輪迴圈（讓超額 32 塊有機會被讀取）。
+#[derive(Debug, Clone)]
+struct SaturatedCheck {
+    data_backlog: usize,
+    hub_pending: u64,
+    reached_cap: bool,
+    extra_hub_loops: u64,
+    ctrl_witness: u64,
+    ctrl_backlog: usize,
+}
+
 #[derive(Debug, Clone)]
 struct FloodControlObservation {
     latencies: Vec<Duration>,
@@ -55,10 +67,18 @@ struct FloodControlObservation {
     max_tx_in_flight: u64,
     flood_chunks_sent: u64,
     enqueued_bytes: u64,
-    tx_bytes: usize,
+    /// 啟動洪流前 READY 握手已送出的裝置 TX 基準位移（V053-e4151c9-1：不可計入洪流 TX）。
+    tx_before_flood: usize,
+    /// 啟動洪流後實際送抵 UART 的洪流 payload（`b'f'`）位元組數。
+    flood_tx_bytes: usize,
     /// 覆蓋率量測模式（T9）：在 data lane 滿載＋ConsoleHub pending 達上限下的確定性背壓與控制優先權觀測。
-    /// `(burst_data_backlog, burst_hub_pending, burst_ctrl_witness, burst_ctrl_backlog)`。
-    saturated_check: Option<(usize, u64, u64, usize)>,
+    saturated_check: Option<SaturatedCheck>,
+}
+
+const FLOOD_PAYLOAD_BYTE: u8 = b'f';
+
+fn count_flood_payload_bytes(tx_after_flood: &[u8]) -> usize {
+    tx_after_flood.iter().filter(|&&b| b == FLOOD_PAYLOAD_BYTE).count()
 }
 
 /// 依 2026-12-25 編排者裁決 1（T9）判定輸入洪流下的控制回應結果：
@@ -89,7 +109,7 @@ fn evaluate_flood_control_verdict(
     let summary = format!(
         "輸入洪流下 get_state p99={p:?}（p50={p50:?} p95={p95:?} max={max:?}；responded={}/{} timed_out={} \
          max_data_while_waiting={} max_data_backlog={}/{} max_hub_pending={}/{} max_tx_in_flight={}/1 \
-         flood_chunks={} enqueued_bytes={} tx_bytes={} saturated={:?}）",
+         flood_chunks={} enqueued_bytes={} tx_before_flood={} flood_tx_bytes={} saturated={:?}）",
         obs.responded_requests,
         obs.expected_requests,
         obs.timed_out_requests,
@@ -101,7 +121,8 @@ fn evaluate_flood_control_verdict(
         obs.max_tx_in_flight,
         obs.flood_chunks_sent,
         obs.enqueued_bytes,
-        obs.tx_bytes,
+        obs.tx_before_flood,
+        obs.flood_tx_bytes,
         obs.saturated_check,
     );
     if !instrumented {
@@ -111,8 +132,8 @@ fn evaluate_flood_control_verdict(
         return Ok(summary);
     }
     // 覆蓋率插樁模式：驗證可計數產品不變量，不放寬一般 CI 的毫秒門檻。
-    if obs.flood_chunks_sent == 0 || obs.enqueued_bytes == 0 || obs.tx_bytes == 0 {
-        return Err(format!("輸入洪流未實際進入產品管線：{summary}"));
+    if obs.flood_chunks_sent == 0 || obs.enqueued_bytes == 0 || obs.flood_tx_bytes == 0 {
+        return Err(format!("輸入洪流未實際送達 UART 管線：{summary}"));
     }
     if obs.max_data_while_waiting > 1 {
         return Err(format!(
@@ -134,30 +155,49 @@ fn evaluate_flood_control_verdict(
             "human TX pump 在途筆數超過單筆上限 1：{summary}"
         ));
     }
-    let Some((sat_data, sat_pending, sat_witness, sat_ctrl_backlog)) = obs.saturated_check else {
+    let Some(sat) = obs.saturated_check.as_ref() else {
         return Err(format!("量測模式缺少滿載背壓與控制優先權驗證：{summary}"));
     };
-    if sat_data != MAILBOX_DATA_CHUNKS_CAP {
+    if !sat.reached_cap {
         return Err(format!(
-            "滿載洪流應恰好填滿 data lane（{MAILBOX_DATA_CHUNKS_CAP}），實測 {sat_data}：{summary}"
+            "滿載驗證交握逾時，未達 data={} 且 pending={}（最後計數 data={} pending={} extra_loops={}）：{summary}",
+            MAILBOX_DATA_CHUNKS_CAP,
+            CONSOLE_HUB_PENDING_EVENTS,
+            sat.data_backlog,
+            sat.hub_pending,
+            sat.extra_hub_loops,
         ));
     }
-    if sat_pending > CONSOLE_HUB_PENDING_EVENTS as u64 {
+    if sat.extra_hub_loops < 2 {
         return Err(format!(
-            "滿載洪流下 ConsoleHub pending 超過產品上限 {CONSOLE_HUB_PENDING_EVENTS}（實測 {sat_pending}）：{summary}"
+            "滿載驗證交握逾時，達上限後 hub 僅完成 {} 輪（須至少 2 輪以證明超額輸入受背壓阻擋；最後計數 data={} pending={}）：{summary}",
+            sat.extra_hub_loops,
+            sat.data_backlog,
+            sat.hub_pending,
         ));
     }
-    if sat_pending == 0 {
-        return Err(format!("滿載洪流未觸及 ConsoleHub pending 背壓：{summary}"));
-    }
-    if sat_witness > 1 {
+    if sat.data_backlog != MAILBOX_DATA_CHUNKS_CAP {
         return Err(format!(
-            "滿載洪流下控制要求遭 {sat_witness} 筆 data 超越（control 優先權失效）：{summary}"
+            "滿載洪流應恰好填滿 data lane（{MAILBOX_DATA_CHUNKS_CAP}），實測 {}：{summary}",
+            sat.data_backlog
         ));
     }
-    if sat_ctrl_backlog < 100 {
+    if sat.hub_pending != CONSOLE_HUB_PENDING_EVENTS as u64 {
         return Err(format!(
-            "滿載驗證的控制要求未在 data lane 深度積壓下分派（backlog={sat_ctrl_backlog}）：{summary}"
+            "滿載洪流下 ConsoleHub pending 須恰好停在產品上限 {CONSOLE_HUB_PENDING_EVENTS}（實測 {}）：{summary}",
+            sat.hub_pending
+        ));
+    }
+    if sat.ctrl_witness > 1 {
+        return Err(format!(
+            "滿載洪流下控制要求遭 {} 筆 data 超越（control 優先權失效）：{summary}",
+            sat.ctrl_witness
+        ));
+    }
+    if sat.ctrl_backlog < 100 {
+        return Err(format!(
+            "滿載驗證的控制要求未在 data lane 深度積壓下分派（backlog={}）：{summary}",
+            sat.ctrl_backlog
         ));
     }
     Ok(summary)
@@ -169,6 +209,8 @@ fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -
     let hub_status = rig.hub_status();
     let probe = rig.actor_probe();
     let req_before = probe.entries("Request").len();
+    // V053-e4151c9-1：啟動洪流前記下 READY 握手的 TX 位移，避免把握手 probe 誤算成洪流已送抵 UART。
+    let tx_before_flood = rig.dev.tx_len();
 
     let stop = Arc::new(AtomicBool::new(false));
     let flood_chunks = Arc::new(AtomicU64::new(0));
@@ -178,7 +220,7 @@ fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -
         let flood_chunks = flood_chunks.clone();
         std::thread::spawn(move || {
             // 約 1 MiB/s：每 8 ms 8 KiB
-            let chunk = vec![b'f'; 8192];
+            let chunk = vec![FLOOD_PAYLOAD_BYTE; 8192];
             while !stop.load(Ordering::Relaxed) {
                 c1.push_input(&chunk);
                 flood_chunks.fetch_add(1, Ordering::Relaxed);
@@ -236,7 +278,8 @@ fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -
         .max()
         .unwrap_or(0);
     let enqueued_bytes = hub_status.console_input_bytes_enqueued.load(Ordering::Acquire);
-    let tx_bytes = rig.dev.tx_len();
+    let tx_after_flood = rig.dev.tx_since(tx_before_flood);
+    let flood_tx_bytes = count_flood_payload_bytes(&tx_after_flood);
 
     // T9 量測模式：暫停 actor 後灌入超過 data lane＋hub pending 總和的洪流，確定性驗證：
     // (1) ConsoleHub 在 pending 達 CONSOLE_HUB_PENDING_EVENTS 時暫停讀取（不超限）；
@@ -253,21 +296,34 @@ fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -
         let burst_chunks = MAILBOX_DATA_CHUNKS_CAP + CONSOLE_HUB_PENDING_EVENTS + 32;
         c1.push_input(&vec![b'g'; 8192 * burst_chunks]);
 
+        // V053-e4151c9-6：data == CAP、pending == CAP 與之後 hub 至少再跑完兩輪皆為必須完成的交握，
+        // 任一項逾時即以精確計數記錄並於判定端失敗，絕不以尚未完成的快照判過。
         let wait_limit = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
-        while (rig.data_backlog() < MAILBOX_DATA_CHUNKS_CAP
-            || hub_status.pending.load(Ordering::Acquire) < CONSOLE_HUB_PENDING_EVENTS as u64)
-            && Instant::now() < wait_limit
-        {
+        let mut reached_cap = false;
+        while Instant::now() < wait_limit {
+            if rig.data_backlog() >= MAILBOX_DATA_CHUNKS_CAP
+                && hub_status.pending.load(Ordering::Acquire) >= CONSOLE_HUB_PENDING_EVENTS as u64
+            {
+                reached_cap = true;
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
-        // 多等 hub 跑完至少兩輪，若產品拿掉 CONSOLE_HUB_PENDING_EVENTS 上限，額外 32 塊必會衝破上限。
         let loops_at_full = hub_status.loops.load(Ordering::Acquire);
-        let settle_loop_limit = Instant::now() + Duration::from_millis(200);
-        while hub_status.loops.load(Ordering::Acquire) < loops_at_full + 2
-            && Instant::now() < settle_loop_limit
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let extra_hub_loops = if reached_cap {
+            let settle_loop_limit = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+            while hub_status.loops.load(Ordering::Acquire) < loops_at_full + 2
+                && Instant::now() < settle_loop_limit
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            hub_status
+                .loops
+                .load(Ordering::Acquire)
+                .saturating_sub(loops_at_full)
+        } else {
+            0
+        };
         let sat_data = rig.data_backlog();
         let sat_pending = hub_status.pending.load(Ordering::Acquire);
 
@@ -292,7 +348,14 @@ fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -
         let ctrl_entry = after_entries
             .get(before_ctrl)
             .expect("滿載洪流下的 GetState 須留下探針紀錄");
-        Some((sat_data, sat_pending, ctrl_entry.data_while_waiting, ctrl_entry.data_backlog))
+        Some(SaturatedCheck {
+            data_backlog: sat_data,
+            hub_pending: sat_pending,
+            reached_cap,
+            extra_hub_loops,
+            ctrl_witness: ctrl_entry.data_while_waiting,
+            ctrl_backlog: ctrl_entry.data_backlog,
+        })
     } else {
         None
     };
@@ -308,7 +371,8 @@ fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -
         max_tx_in_flight,
         flood_chunks_sent: flood_chunks.load(Ordering::Relaxed),
         enqueued_bytes,
-        tx_bytes,
+        tx_before_flood,
+        flood_tx_bytes,
         saturated_check,
     }
 }
@@ -467,15 +531,82 @@ fn console_input_flood_uninstrumented_enforces_ms_threshold() {
     bad_no_enqueue.enqueued_bytes = 0;
     assert!(evaluate_flood_control_verdict(&bad_no_enqueue, true, Duration::ZERO).is_err());
 
-    let mut bad_no_tx = obs.clone();
-    bad_no_tx.tx_bytes = 0;
-    assert!(evaluate_flood_control_verdict(&bad_no_tx, true, Duration::ZERO).is_err());
+    // B-1 負對照：READY 握手已送出非零 TX（不破壞 READY），但洪流 payload 被丟棄、未送抵 UART → 必紅。
+    let ready_only_rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let ready_tx_offset = ready_only_rig.dev.tx_len();
+    assert!(ready_tx_offset > 0, "負對照前提：READY 握手本身會產生非零裝置 TX");
+    let dropped_flood_tx = count_flood_payload_bytes(&ready_only_rig.dev.tx_since(ready_tx_offset));
+    assert_eq!(dropped_flood_tx, 0, "未送出洪流 payload 時，位移後洪流計數須為 0");
+    let mut bad_dropped_flood_payload = obs.clone();
+    bad_dropped_flood_payload.tx_before_flood = ready_tx_offset;
+    bad_dropped_flood_payload.flood_tx_bytes = dropped_flood_tx;
+    assert!(
+        evaluate_flood_control_verdict(&bad_dropped_flood_payload, true, Duration::ZERO).is_err(),
+        "B-1：只有 READY 握手 TX、洪流 payload 遭丟棄時必紅"
+    );
 
     let mut bad_sat_witness = obs.clone();
-    bad_sat_witness.saturated_check = Some((MAILBOX_DATA_CHUNKS_CAP, CONSOLE_HUB_PENDING_EVENTS as u64, 2, 1024));
+    bad_sat_witness.saturated_check = Some(SaturatedCheck {
+        data_backlog: MAILBOX_DATA_CHUNKS_CAP,
+        hub_pending: CONSOLE_HUB_PENDING_EVENTS as u64,
+        reached_cap: true,
+        extra_hub_loops: 2,
+        ctrl_witness: 2,
+        ctrl_backlog: 1024,
+    });
     assert!(evaluate_flood_control_verdict(&bad_sat_witness, true, Duration::ZERO).is_err());
 
     let mut bad_sat_pending = obs.clone();
-    bad_sat_pending.saturated_check = Some((MAILBOX_DATA_CHUNKS_CAP, CONSOLE_HUB_PENDING_EVENTS as u64 + 1, 0, 1024));
+    bad_sat_pending.saturated_check = Some(SaturatedCheck {
+        data_backlog: MAILBOX_DATA_CHUNKS_CAP,
+        hub_pending: CONSOLE_HUB_PENDING_EVENTS as u64 + 1,
+        reached_cap: true,
+        extra_hub_loops: 2,
+        ctrl_witness: 0,
+        ctrl_backlog: 1024,
+    });
     assert!(evaluate_flood_control_verdict(&bad_sat_pending, true, Duration::ZERO).is_err());
+
+    // B-6 負對照：未達上限交握（reached_cap=false 或 pending 停在 1..63 或 hub 未再跑滿 2 輪）皆必紅。
+    let mut bad_sat_partial = obs.clone();
+    bad_sat_partial.saturated_check = Some(SaturatedCheck {
+        data_backlog: MAILBOX_DATA_CHUNKS_CAP,
+        hub_pending: CONSOLE_HUB_PENDING_EVENTS as u64 - 1,
+        reached_cap: true,
+        extra_hub_loops: 2,
+        ctrl_witness: 0,
+        ctrl_backlog: 1024,
+    });
+    assert!(
+        evaluate_flood_control_verdict(&bad_sat_partial, true, Duration::ZERO).is_err(),
+        "B-6：pending 未達產品上限 64 不得通過"
+    );
+
+    let mut bad_sat_timeout_cap = obs.clone();
+    bad_sat_timeout_cap.saturated_check = Some(SaturatedCheck {
+        data_backlog: MAILBOX_DATA_CHUNKS_CAP,
+        hub_pending: CONSOLE_HUB_PENDING_EVENTS as u64,
+        reached_cap: false,
+        extra_hub_loops: 2,
+        ctrl_witness: 0,
+        ctrl_backlog: 1024,
+    });
+    assert!(
+        evaluate_flood_control_verdict(&bad_sat_timeout_cap, true, Duration::ZERO).is_err(),
+        "B-6：達上限交握逾時不得以快照判過"
+    );
+
+    let mut bad_sat_timeout_loops = obs.clone();
+    bad_sat_timeout_loops.saturated_check = Some(SaturatedCheck {
+        data_backlog: MAILBOX_DATA_CHUNKS_CAP,
+        hub_pending: CONSOLE_HUB_PENDING_EVENTS as u64,
+        reached_cap: true,
+        extra_hub_loops: 1,
+        ctrl_witness: 0,
+        ctrl_backlog: 1024,
+    });
+    assert!(
+        evaluate_flood_control_verdict(&bad_sat_timeout_loops, true, Duration::ZERO).is_err(),
+        "B-6：hub 未在達上限後至少完成 2 輪不得判過"
+    );
 }

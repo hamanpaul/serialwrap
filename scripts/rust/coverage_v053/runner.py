@@ -387,11 +387,28 @@ def binary_env(env: dict[str, str], b: TestBinary, *, threads: str) -> dict[str,
     return e
 
 
+# T9 覆蓋率量測模式下須在通過案例的 CI log 中保留延遲摘要（p50／p95／p99／max；V053-e4151c9-2），
+# 只對這個 binary 啟用 libtest `--show-output`。
+SHOW_OUTPUT_BINARIES: frozenset[tuple[str, str, str]] = frozenset({
+    ("sw-core", "test", "console_echo_latency"),
+})
+
+
+def binary_args(b: TestBinary, *, ignored: str | None) -> list[str]:
+    """組出單一測試 binary 的執行參數。"""
+    args = [str(b.path)]
+    if ignored:
+        args += ["--ignored", ignored]
+    elif (b.crate, b.kind, b.name) in SHOW_OUTPUT_BINARIES:
+        args.append("--show-output")
+    return args
+
+
 def run_binary(b: TestBinary, env: dict[str, str], log_dir: Path, *, timeout: int, ignored: str | None, threads: str) -> BinaryResult:
     suffix = f".ign-{ignored}" if ignored else ""
     log = log_dir / f"{b.crate}.{b.kind or 'bin'}.{b.name}{suffix}.log"
     e = binary_env(env, b, threads=threads)
-    args = [str(b.path)] + (["--ignored", ignored] if ignored else [])
+    args = binary_args(b, ignored=ignored)
     t0 = time.time()
     posix = os.name == "posix"
     with open(log, "wb") as f:

@@ -1306,6 +1306,7 @@ def test_k6_slow_exhaustive_libs_get_extended_timeout_while_others_keep_default(
     assert runner.binary_timeout(proto_lib, 900) == 2400
     assert runner.binary_timeout(core_lib, 900) == 2400
     assert runner.binary_timeout(conv, 900) == 900
+    assert runner.binary_timeout(conv, 4000) == 4000
     assert runner.binary_timeout(core_lib, 3000) == 3000
     assert runner.binary_timeout(core_it, 900) == 900
     assert runner.binary_timeout(cli_lib, 900) == 900
@@ -1373,6 +1374,55 @@ def test_k6_binary_env_sets_coverage_instrumented_marker():
     assert env["RUST_TEST_THREADS"] == "4"
     assert env["CARGO_PKG_NAME"] == "sw-core"
     assert env["CARGO_MANIFEST_DIR"] == str(Path("/repo/crates/sw-core"))
+
+
+def test_k6_console_echo_latency_enables_show_output_for_t9_logs(tmp_path):
+    """V053-e4151c9-2：T9 通過案例的延遲數字須留在 CI 產物 log，故對 console_echo_latency 啟用 --show-output。"""
+    import os
+
+    runner = _sub("runner")
+    t9_bin = runner.TestBinary(crate="sw-core", name="console_echo_latency", path=Path("/x/echo"), kind="test")
+    other_bin = runner.TestBinary(crate="sw-core", name="wal_writer", path=Path("/x/wal"), kind="test")
+    assert "--show-output" in runner.binary_args(t9_bin, ignored=None)
+    assert "--show-output" not in runner.binary_args(other_bin, ignored=None)
+    # 真實呼叫 run_binary（以模擬 libtest 行為的小腳本驗證：有 --show-output 才印出成功案例的延遲數字）
+    if os.name == "posix":
+        fake = tmp_path / "fake-echo"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "echo 'running 1 test'\n"
+            "echo 'test console_input_flood_keeps_control_latency ... ok'\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = '--show-output' ]; then\n"
+            "    echo 'successes:'\n"
+            "    echo '---- console_input_flood_keeps_control_latency stdout ----'\n"
+            "    echo '[T9 instrumented=true] p50=1.2ms p95=2.3ms p99=3.4ms max=4.5ms'\n"
+            "  fi\n"
+            "done\n"
+            "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+    else:
+        fake = tmp_path / "fake-echo.cmd"
+        fake.write_text(
+            "@echo off\r\n"
+            "echo running 1 test\r\n"
+            "echo test console_input_flood_keeps_control_latency ... ok\r\n"
+            "if \"%1\"==\"--show-output\" (\r\n"
+            "  echo successes:\r\n"
+            "  echo ---- console_input_flood_keeps_control_latency stdout ----\r\n"
+            "  echo [T9 instrumented=true] p50=1.2ms p95=2.3ms p99=3.4ms max=4.5ms\r\n"
+            ")\r\n"
+            "echo test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\r\n",
+            encoding="utf-8",
+        )
+    real_bin = runner.TestBinary(crate="sw-core", name="console_echo_latency", path=fake, kind="test", cwd=tmp_path)
+    res = runner.run_binary(real_bin, dict(os.environ), tmp_path, timeout=30, ignored=None, threads="1")
+    assert res.returncode == 0
+    log_text = res.log.read_text(encoding="utf-8")
+    for needle in ("p50=", "p95=", "p99=", "max="):
+        assert needle in log_text, f"通過案例的 log 須含 {needle}：{log_text!r}"
 
 
 def test_k6_run_validates_shard_before_building(tmp_path, capsys):
