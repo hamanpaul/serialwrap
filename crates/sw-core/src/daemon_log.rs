@@ -594,18 +594,10 @@ impl SinkInner {
         Ok(())
     }
 
-    /// 開檔：不存在時以 0600 建立；存在時須為一般檔案（目錄等拒絕，不改其權限），並收緊為 0600。
+    /// 單一步驟開檔：不存在時以 0600 建立，存在時不取代、不截斷並收緊權限；拒絕符號連結與非一般檔案。
     fn open(&self, st: &mut SinkState) -> PalResult<()> {
-        if self.fs.exists(&self.path) || self.fs.is_dir(&self.path) {
-            if !self.fs.is_file(&self.path) {
-                return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
-            }
-            self.fs.set_mode(&self.path, FILE_MODE)?;
-        } else {
-            self.fs.atomic_write(&self.path, b"", Some(FILE_MODE))?;
-        }
-        let handle = self.fs.open_append(&self.path)?;
-        st.size = self.fs.file_size(&self.path)?.unwrap_or(0);
+        let (handle, size) = self.fs.open_append_private(&self.path, FILE_MODE)?;
+        st.size = size;
         st.handle = Some(handle);
         Ok(())
     }

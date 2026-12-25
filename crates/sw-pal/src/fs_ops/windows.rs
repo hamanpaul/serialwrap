@@ -9,16 +9,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileTypeExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateSymbolicLinkW, GetFileAttributesW, LockFileEx, MoveFileExW, SetFileAttributesW,
-    FILE_ATTRIBUTE_READONLY, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
+    CreateFileW, CreateSymbolicLinkW, GetFileAttributesW, GetFileInformationByHandle, GetFileType,
+    LockFileEx, MoveFileExW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -249,6 +253,58 @@ impl FsOps for NativeFsOps {
             file,
             map: file_error,
         }))
+    }
+
+    fn open_append_private(
+        &self,
+        p: &Path,
+        _mode: u32,
+    ) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)> {
+        let wide = wide_path(p);
+        // 單一步驟 OPEN_ALWAYS + FILE_FLAG_OPEN_REPARSE_POINT：不存在則建立、存在則不截斷也不取代；
+        // 不跟隨符號連結或 junction，隨即以同一 handle 驗證一般磁碟檔。
+        // SAFETY: wide 為 NUL 結尾 UTF-16，不保留指標。
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let code = unsafe { GetLastError() };
+            return Err(crate::fs_ops::with_filename(
+                windows_crt_error(windows_crt_errno(code)),
+                p,
+            ));
+        }
+        // SAFETY: handle 由 CreateFileW 剛配置，移交給 File 確保任意提早返回皆關閉。
+        let file = unsafe { File::from_raw_handle(handle as _) };
+        // SAFETY: handle 由仍存活的 file 持有。
+        let ftype = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
+        if ftype != FILE_TYPE_DISK {
+            return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: handle 由 file 持有，info 為可寫的有效結構。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+            return Err(last_win32_error());
+        }
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+        }
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Ok((
+            Box::new(crate::fs_ops::StdAppendFile {
+                file,
+                map: file_error,
+            }),
+            size,
+        ))
     }
 
     fn create_truncate(&self, p: &Path, bytes: &[u8]) -> PalResult<()> {

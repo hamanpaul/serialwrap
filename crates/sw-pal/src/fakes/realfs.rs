@@ -286,6 +286,28 @@ impl FsOps for RealFs {
             ))
         }
     }
+    fn open_append_private(
+        &self,
+        p: &Path,
+        mode: u32,
+    ) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)> {
+        #[cfg(unix)]
+        {
+            crate::fs_ops::posix::NativeFsOps.open_append_private(p, mode)
+        }
+        #[cfg(windows)]
+        {
+            crate::fs_ops::windows::NativeFsOps.open_append_private(p, mode)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (p, mode);
+            Err(PalError::plain(
+                PalErrorKind::Unsupported,
+                "open_append_private is unsupported on this platform",
+            ))
+        }
+    }
 }
 
 /// 真實檔案系統（測試用）。

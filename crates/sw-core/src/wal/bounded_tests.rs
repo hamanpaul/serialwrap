@@ -2308,3 +2308,286 @@ fn i272_append_file_ops_match_052() {
         assert_eq!(actual, expected, "{name}：{appends} 筆 append 的操作次數");
     }
 }
+
+/// F7(a)(b)（FR-io-07）：取第一個 seq 遇到 I/O 錯誤時不得偽裝成 `available_from_seq = None`；空檔仍回 `None`。
+#[test]
+fn f7_tail_range_report_does_not_mask_first_seq_io_error_as_none() {
+    use sw_pal::PalErrorKind;
+
+    let fs = FakeWalFs::new();
+    let writer = open_writer(&fs, tuning(4096, 64, 16), u64::MAX);
+    let mut content = Vec::new();
+    for seq in 100..=105 {
+        content.extend_from_slice(&canonical_line(seq, "COM0", "RX", b"a", PyDict::new()));
+        content.push(b'\n');
+    }
+    fs.external_replace(&wal_path(), &content);
+
+    // 放行第 1 次 read_at（掃描資料），在第 2 次 read_at（若另讀首列）注入 I/O 錯誤。
+    fs.fail_read_at_after(
+        &wal_path(),
+        1,
+        PalError::plain(PalErrorKind::Io, "injected first-seq read io error"),
+    );
+    match writer.tail_range_report(0, Some("COM0"), 1) {
+        Ok(report) => {
+            assert_eq!(
+                report.available_from_seq,
+                Some(100),
+                "有記錄時不可因取首列 I/O 錯誤而偽裝成 None：{:?}",
+                report.available_from_seq
+            );
+        }
+        Err(err) => {
+            assert_eq!(err.kind, PalErrorKind::Io);
+        }
+    }
+
+    // 索引路徑：放行第 1 次 read_at（索引位移讀資料），第 2 次 read_at（讀首列驗證）注入 I/O 錯誤 → 必須傳回 Err。
+    let fs2 = FakeWalFs::new();
+    let writer2 = open_writer(&fs2, tuning(4096, 1, 64), u64::MAX);
+    for _ in 0..8 {
+        assert!(append(&writer2, "COM0", b"payload").ok);
+    }
+    fs2.fail_read_at_after(
+        &wal_path(),
+        1,
+        PalError::plain(PalErrorKind::Io, "injected indexed first-row io error"),
+    );
+    let err = match writer2.tail_range_report(6, Some("COM0"), 1) {
+        Ok(report) => panic!(
+            "索引驗證首列遇到 I/O 錯誤必須回傳 Err，卻拿到 available_from_seq={:?}",
+            report.available_from_seq
+        ),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind, PalErrorKind::Io);
+
+    // F7(b)：空檔仍合法回 Ok(available_from_seq = None)。
+    fs.external_replace(&wal_path(), b"");
+    let empty = writer.tail_range_report(0, None, 10).unwrap();
+    assert!(empty.rows.is_empty());
+    assert!(!empty.truncated);
+    assert_eq!(empty.available_from_seq, None);
+
+    // 直接驗證 read::available_with：遇到 I/O 錯誤（有／無首列錨點）皆傳回 Err，空檔回 Ok(None)。
+    let line = canonical_line(100, "COM0", "RX", b"a", PyDict::new());
+    let mut with_nl = line.clone();
+    with_nl.push(b'\n');
+    let fs3 = FakeWalFs::new();
+    fs3.external_replace(&wal_path(), &with_nl);
+    let file = fs3.open_read(&wal_path()).unwrap().unwrap();
+    let len = file.len().unwrap();
+    let anchor = super::read::FirstAnchor {
+        seq: 100,
+        len,
+        hash: 0,
+    };
+    fs3.fail_read_at_after(
+        &wal_path(),
+        0,
+        PalError::plain(PalErrorKind::Io, "available_with anchor io error"),
+    );
+    let err = super::read::available_with(&*file, len, Some(anchor), 4096)
+        .expect_err("帶錨點時 I/O 錯誤必須傳回 Err");
+    assert_eq!(err.kind, PalErrorKind::Io);
+    fs3.fail_read_at_after(
+        &wal_path(),
+        0,
+        PalError::plain(PalErrorKind::Io, "available_with scan io error"),
+    );
+    let err = super::read::available_with(&*file, len, None, 4096)
+        .expect_err("無錨點掃描時 I/O 錯誤必須傳回 Err");
+    assert_eq!(err.kind, PalErrorKind::Io);
+    fs3.external_replace(&wal_path(), b"");
+    let empty_file = fs3.open_read(&wal_path()).unwrap().unwrap();
+    assert_eq!(
+        super::read::available_with(&*empty_file, 0, None, 4096).unwrap(),
+        None
+    );
+}
+
+/// F6（FR-io-06）：第一列超過 64 KiB 時，錨點仍只存長度、seq 與摘要並分塊驗證，檔尾 `limit=1` 查詢必須用到稀疏索引。
+#[test]
+fn f6_long_first_row_uses_sparse_index_for_tail_query() {
+    let block = 65_536usize;
+    let fs = FakeWalFs::new();
+    let writer = open_writer(&fs, tuning(block, 4096, 4096), u64::MAX);
+
+    // 首列 payload 60 KiB → base64 約 80 KiB，整列必大於 64 KiB。
+    let big_payload = vec![b'A'; 60 * 1024];
+    let first_res = append(&writer, "COM0", &big_payload);
+    assert!(first_res.ok);
+    assert_eq!(first_res.seq, 1);
+    let first_row_len = fs.contents(&wal_path()).unwrap().len() as u64;
+    assert!(
+        first_row_len > 64 * 1024,
+        "首列須超過 64 KiB，實際 {first_row_len}"
+    );
+
+    // 後面接大量正常短列，使檔案超過 1.5 MiB。
+    let mut last_seq = first_res.seq;
+    while fs.contents(&wal_path()).unwrap().len() < 1_500_000 {
+        let res = append(&writer, "COM0", b"short-tail-payload-0123456789");
+        assert!(res.ok);
+        last_seq = res.seq;
+    }
+    let content = fs.contents(&wal_path()).unwrap();
+    let file_len = content.len() as u64;
+    // 索引命中時只讀：檔尾一小段＋首列驗證＋索引項驗證＋尾端 64B，遠小於整檔。
+    let read_bound = first_row_len + 2 * (block as u64);
+    assert!(read_bound * 4 < file_len, "檔案須遠大於首列驗證＋兩塊");
+
+    // 1. 寫入端即時建立的索引：檔尾 limit=1 必須走索引。
+    super::read::RANGE_PATHS.with(|p| p.set([0; 3]));
+    let (report, stats) = measure(&fs, || {
+        writer
+            .tail_range_report(i128::from(last_seq - 1), None, 1)
+            .unwrap()
+    });
+    let paths = super::read::RANGE_PATHS.with(|p| p.get());
+    eprintln!(
+        "F6_METRIC first_row_len={first_row_len} file_len={file_len} read_bytes={} max_request={} paths={paths:?}",
+        stats.bytes, stats.max_request
+    );
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].get("seq"), Some(&PyValue::Int(PyInt::Small(i128::from(last_seq)))));
+    assert!(!report.truncated);
+    assert_eq!(report.available_from_seq, Some(1));
+    assert_eq!(stats.read_all_calls, 0);
+    assert!(
+        stats.bytes <= read_bound,
+        "首列 {first_row_len} B、整檔 {file_len} B：檔尾 limit=1 讀了 {} B（上限 {read_bound} B），未採用索引（paths={paths:?}）",
+        stats.bytes
+    );
+    assert!(
+        stats.max_request <= block as u64,
+        "驗證超長首列應分塊讀取（max_request={} > block={block}）",
+        stats.max_request
+    );
+    assert_eq!(paths, [1, 0, 0], "應走索引定位成功路徑：{paths:?}");
+
+    // 2. 重啟後（startup_scan 重建索引）同樣必須走索引。
+    let fs2 = FakeWalFs::new();
+    fs2.seed(&wal_path(), &content);
+    let writer2 = open_writer(&fs2, tuning(block, 4096, 4096), u64::MAX);
+    super::read::RANGE_PATHS.with(|p| p.set([0; 3]));
+    let (report2, stats2) = measure(&fs2, || {
+        writer2
+            .tail_range_report(i128::from(last_seq - 1), None, 1)
+            .unwrap()
+    });
+    let paths2 = super::read::RANGE_PATHS.with(|p| p.get());
+    assert_eq!(report2.rows.len(), 1);
+    assert_eq!(report2.available_from_seq, Some(1));
+    assert!(
+        stats2.bytes <= read_bound,
+        "重啟後檔尾 limit=1 讀了 {} B（上限 {read_bound} B），paths={paths2:?}",
+        stats2.bytes
+    );
+    assert!(stats2.max_request <= block as u64);
+    assert_eq!(paths2, [1, 0, 0], "重啟後也應走索引定位：{paths2:?}");
+
+    // 3. 同一 inode 外部改寫超長首列超過 64 KiB 之後的位元組：分塊雜湊驗證必須察覺並退回整檔掃描，結果與 0.5.2 相同。
+    let mut mutated = content.clone();
+    mutated[70_000] = if mutated[70_000] == b'Q' { b'R' } else { b'Q' };
+    fs2.external_truncate(&wal_path(), 0);
+    fs2.external_append(&wal_path(), &mutated);
+    super::read::RANGE_PATHS.with(|p| p.set([0; 3]));
+    let (report3, _) = measure(&fs2, || {
+        writer2
+            .tail_range_report(i128::from(last_seq - 1), None, 1)
+            .unwrap()
+    });
+    let paths3 = super::read::RANGE_PATHS.with(|p| p.get());
+    assert_eq!(paths3, [0, 1, 0], "同一 inode 首列第 70,000 位元組被改寫須由首列雜湊察覺並退回：{paths3:?}");
+    let (ref_rows, ref_trunc) =
+        reference::tail_raw_with_meta(Some(&mutated), Some(i128::from(last_seq - 1)), None, 1);
+    assert_eq!(report3.rows, ref_rows);
+    assert_eq!(report3.truncated, ref_trunc);
+    assert_eq!(
+        report3.available_from_seq,
+        reference::available_from_seq(Some(&mutated))
+    );
+}
+
+/// F5 補充：串流分類器在 1-byte／3-byte 切塊下，對跳脫鍵、代理對、非法 UTF-8、Unicode 空白、NaN／Infinity 與深層巢狀
+/// 與 0.5.2 `slow_line` 完全一致。
+#[test]
+fn f5_stream_classifier_matches_slow_line_on_tricky_inputs() {
+    use super::read::{py_int_as_i128, slow_line, SeqTok, SlowLine, StreamClass, StreamLineClassifier};
+
+    let deep_ok = format!(
+        "{{\"seq\":7,\"a\":{}{}}}",
+        "[".repeat(2899),
+        "]".repeat(2899)
+    );
+    let deep_over = format!(
+        "{{\"seq\":7,\"a\":{}{}}}",
+        "[".repeat(2900),
+        "]".repeat(2900)
+    );
+    let big_pos = format!("{{\"seq\":{}}}", "9".repeat(60));
+    let big_neg = format!("{{\"seq\":-{}}}", "9".repeat(60));
+    let big_float = format!("{{\"seq\":{}.0}}", "9".repeat(60));
+    let cases: Vec<Vec<u8>> = vec![
+        b"  \t\r  ".to_vec(),
+        "\u{00a0}\u{3000}".as_bytes().to_vec(),
+        "\u{00a0}{\"\\u0073eq\":42,\"\\u0063om\":\"\\u0043OM0\"}\u{3000}".as_bytes().to_vec(),
+        b"{\"seq\":1,\"seq\":\"not-int\",\"com\":\"COM0\"}".to_vec(),
+        b"{\"seq\":1,\"com\":\"COM0\",\"com\":\"COM1\"}".to_vec(),
+        b"{\"seq\":-0,\"com\":\"COM0\"}".to_vec(),
+        b"{\"seq\":NaN,\"x\":-Infinity,\"y\":Infinity}".to_vec(),
+        b"{\"seq\":1,\"com\":\"a\\uD83D\\uDE00b\"}".to_vec(),
+        b"{\"seq\":1,\"com\":\"a\\uD800b\"}".to_vec(),
+        b"{\"seq\":1,\"com\":\"a\xffb\"}".to_vec(),
+        b"{\"seq\":1,\"bad\":1.}".to_vec(),
+        b"{\"seq\":1,\"bad\":1e}".to_vec(),
+        b"{\"seq\":1,\"bad\":01}".to_vec(),
+        b"{\"seq\":1} trailing".to_vec(),
+        b"[1,2,3]".to_vec(),
+        b"\xff{\"seq\":1}".to_vec(),
+        deep_ok.into_bytes(),
+        deep_over.into_bytes(),
+        big_pos.into_bytes(),
+        big_neg.into_bytes(),
+        big_float.into_bytes(),
+    ];
+    for raw in &cases {
+        for com in [None, Some("COM0"), Some("a😀b"), Some("a\u{fffd}b")] {
+            for chunk_len in [1usize, 3, raw.len().max(1)] {
+                let mut cls = StreamLineClassifier::new(com);
+                for ch in raw.chunks(chunk_len) {
+                    cls.feed(ch);
+                }
+                let got = cls.finish();
+                let want = match slow_line(raw) {
+                    SlowLine::Empty => StreamClass::Empty,
+                    SlowLine::NotDict => StreamClass::NotDict,
+                    SlowLine::Dict(row) => {
+                        let seq = match row.get("seq") {
+                            None => SeqTok::Missing,
+                            Some(PyValue::Int(PyInt::Small(v))) => SeqTok::Small(*v),
+                            Some(PyValue::Int(PyInt::Big(s))) if s.starts_with('-') => SeqTok::BigNeg,
+                            Some(PyValue::Int(PyInt::Big(_))) => SeqTok::BigPos,
+                            Some(other) => {
+                                assert!(py_int_as_i128(other).is_none());
+                                SeqTok::NotInt
+                            }
+                        };
+                        let com_matches = match com {
+                            None => true,
+                            Some(w) => row.get("com").and_then(PyValue::as_str) == Some(w),
+                        };
+                        StreamClass::Dict { seq, com_matches }
+                    }
+                };
+                assert_eq!(
+                    got, want,
+                    "raw={:?} com={com:?} chunk={chunk_len}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+        }
+    }
+}
