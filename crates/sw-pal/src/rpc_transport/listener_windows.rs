@@ -19,7 +19,7 @@ use windows_sys::Win32::Networking::WinSock::{
     WSAEINTR, WSAGetLastError, WSAPOLLFD, WSAPoll, getsockopt,
 };
 
-use super::{SERVER_WRITE_TIMEOUT, check_loopback_host, timeout_ms};
+use super::{NonBlockingWrite, check_loopback_host, timeout_ms, write_once_then_hand_back};
 
 pub(super) fn bind(ep: &EndpointSpec, _opts: &ListenOptions) -> PalResult<Box<dyn RpcListener>> {
     let EndpointSpec::Tcp { host, port } = ep else {
@@ -200,28 +200,16 @@ impl Read for WinRpcServerStream {
     }
 }
 
-impl Write for WinRpcServerStream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        // 快路徑：非阻塞直接寫入，緩衝有空位時零額外 WSAPoll 系統呼叫（S4 吞吐不劣化）。
-        loop {
-            match self.stream.write(buf) {
-                Ok(n) => return Ok(n),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error),
-            }
-        }
-        // 緩衝已滿：短輪詢等待可寫（100 ms）。不論是到期或已可寫，等待之後一律以 WouldBlock 交回控制權，
-        // 由 sw-daemon framing 先重查停止總期限（S1／S3）再決定是否發起下一次 write；若在此直接再寫，
-        // 輪詢醒來時已越過期限仍會多送一次（V053-04c1eff-1）。無停止要求時 framing 立即重試，不截斷（S4）；
-        // 多一次 loop 迭代只在緩衝滿載時發生，快路徑吞吐不受影響。不設 SO_SNDTIMEO，socket 完好無損。
+impl NonBlockingWrite for WinRpcServerStream {
+    fn try_send(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+
+    fn wait_writable(&mut self, timeout: Duration) -> io::Result<bool> {
         let socket = self.stream.as_raw_socket() as SOCKET;
-        let deadline = Instant::now().checked_add(SERVER_WRITE_TIMEOUT);
+        let deadline = Instant::now().checked_add(timeout);
         let Some(revents) = poll_single_socket(socket, POLLWRNORM, deadline)? else {
-            return Err(io::Error::from(ErrorKind::WouldBlock));
+            return Ok(false);
         };
         if revents & POLLNVAL != 0 {
             return Err(io::Error::from(ErrorKind::InvalidInput));
@@ -233,7 +221,16 @@ impl Write for WinRpcServerStream {
                 None => io::Error::from(ErrorKind::BrokenPipe),
             });
         }
-        Err(io::Error::from(ErrorKind::WouldBlock))
+        Ok(true)
+    }
+}
+
+impl Write for WinRpcServerStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // 快路徑直接非阻塞寫入（緩衝有空位時零額外 WSAPoll，S4 吞吐不劣化）；緩衝已滿則短輪詢後
+        // 一律以 WouldBlock 交回 framing 重查停止期限（流程與理由見 `write_once_then_hand_back`）。
+        // 不設 SO_SNDTIMEO，socket 完好無損。
+        write_once_then_hand_back(self, buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -318,7 +315,9 @@ mod tests {
         };
         assert!(server.set_read_timeout(Some(Duration::ZERO)).is_err());
 
-        // 灌滿核心緩衝直到非阻塞寫入進入 100 ms WSAPoll 短輪詢並回傳 WouldBlock（絕不回 TimedOut）。
+        // 灌滿核心緩衝直到非阻塞寫入進入 WSAPoll 短輪詢並回傳 WouldBlock（絕不回 TimedOut）。
+        // 「一定是等滿 100 ms 才返回」由 sw-pal::rpc_transport 的替身測試（等待逾時案例）負責；
+        // 這裡只在真 TCP 上確認緩衝滿時回 WouldBlock、且耗時有上界，不把任何 WouldBlock 當成等滿 50 ms。
         let chunk = vec![b'x'; 64 * 1024];
         let mut saw_would_block = false;
         let started = Instant::now();
@@ -329,8 +328,8 @@ mod tests {
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     let took = t0.elapsed();
                     assert!(
-                        took >= Duration::from_millis(50) && took < Duration::from_secs(1),
-                        "Windows 非阻塞短輪詢應在 ~100 ms 返回 WouldBlock，實測 {took:?}"
+                        took < Duration::from_secs(1),
+                        "Windows 非阻塞短輪詢不得無界等待，實測 {took:?}"
                     );
                     saw_would_block = true;
                     break;
@@ -344,6 +343,8 @@ mod tests {
     #[test]
     fn win_rpc_server_stream_write_hands_back_would_block_even_when_socket_becomes_writable() {
         // V053-04c1eff-1：等待可寫醒來後不得在 PAL 內再送一次，必須回 WouldBlock 讓 framing 重查停止期限。
+        // 真 TCP 整合測試：「恰好只送一次、是因可寫而返回」由 `rpc_transport` 的替身測試精確證明
+        // （V053-f6e4bdf-1）；這裡只保留真 socket 整合：對端排空使 socket 變可寫時，write 仍回 WouldBlock、不回 Ok。
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let mut peer = TcpStream::connect(addr).expect("connect loopback");

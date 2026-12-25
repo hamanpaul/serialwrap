@@ -57,6 +57,10 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
 /// stop 後「正在寫出的回應」的總期限（停止時刻起算；計畫 Task 17 Produces ③）。平時寫入不設期限
 /// （Python `writer.drain()` 無逾時；審查 F06）。PAL 只設短輪詢的 send 逾時，讓寫迴圈能定期檢查停止旗標。
+///
+/// 期限語意（V053-04c1eff-1 裁決）：不會有新的傳送在期限到達後才發起；但若期限前一刻才進入 Windows 的
+/// 等待可寫短輪詢（`SERVER_WRITE_TIMEOUT` = 100 ms），framing 最多再晚一次輪詢才能關線，
+/// 故停止寫入的最壞耗時為「停止時刻 + 2 s + 至多一次 100 ms 輪詢」（約 2.1 s）。測試容差以此為準。
 pub const STOP_WRITE_BUDGET: Duration = Duration::from_secs(2);
 
 /// 單次 `stream.write` 分塊上限（S1／S3）：避免單次送出數十 MiB 回應時，因對端持續慢讀使阻塞寫入
