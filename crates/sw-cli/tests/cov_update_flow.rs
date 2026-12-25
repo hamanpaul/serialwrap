@@ -7,6 +7,7 @@
 mod support;
 
 use support::*;
+use sw_pal::service_ctl::ServiceResult;
 use sw_proto::pyjson::PyValue;
 
 fn health(version: &str) -> String {
@@ -25,6 +26,22 @@ fn upd() -> TestEnv {
         .with_idle_daemon(TestEnv::win_endpoint(), 4242)
         .with_new_daemon_reporting_version(CURRENT_VERSION)
         .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+}
+
+/// 啟動新版成功、之後才失敗的案例用：`health.status` 照預設序列（先新版、回退後舊版）。
+fn upd_full() -> TestEnv {
+    upd_full_with(|t| t)
+}
+
+/// 同 `upd_full`，但在建立「新版 daemon 替身」之前先套用 `pre`（替身的腳本命令是先進先出，要覆蓋就得排在前面）。
+fn upd_full_with(pre: impl FnOnce(TestEnv) -> TestEnv) -> TestEnv {
+    let t = pre(TestEnv::windows().with_install_root());
+    t.with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
 }
 
 fn rb() -> TestEnv {
@@ -393,4 +410,125 @@ fn rollback_records_previous_dir_outside_versions_prefix_using_the_versions_dire
         j["rollback"]["steps"][1]["detail"]["version_dir"].as_str().map(|p| p.replace('\\', "/")),
         Some(format!("{}/0.4.0", t.root().versions.display().to_string().replace('\\', "/")))
     );
+}
+
+// ---- 啟動後驗證（start_and_verify）各失敗點 ---------------------------------------------------
+
+
+/// 重新拉起後的 RPC 回應序列：第一輪給新版驗證用，第二輪給回退後的舊版驗證用。
+fn relaunch(t: TestEnv, method: &str, new_version_line: &str, restored_line: &str) -> TestEnv {
+    t.with_rpc_after_relaunch_seq(method, &[new_version_line, restored_line])
+}
+
+fn start_verify_failure(t: &TestEnv) -> (PyValue, String) {
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(s(&j, "phase"), "update_start_and_verify", "{j:?}");
+    (j, out)
+}
+
+#[test]
+fn update_reverts_when_new_daemon_health_status_has_no_version() {
+    let t = upd().with_rpc_after_relaunch_seq(
+        "health.status",
+        &[r#"{"ok":true,"pid":5252,"wal":{"healthy":true}}"#, health("0.4.0").as_str()],
+    );
+    let (j, _) = start_verify_failure(&t);
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INVALID_RESPONSE", "pairing_mismatch"));
+    assert_eq!(s(&j, "message"), "新版 daemon health.status 缺少版本欄位");
+    assert_reverted_to_old(&t, &j, "pairing_mismatch");
+}
+
+#[test]
+fn update_reverts_when_new_daemon_reports_a_different_version() {
+    let t = upd().with_rpc_after_relaunch_seq("health.status", &[health("0.9.9").as_str(), health("0.4.0").as_str()]);
+    let (j, _) = start_verify_failure(&t);
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INTERNAL_ERROR", "pairing_mismatch"));
+    assert_eq!((s(&j, "expected_version"), s(&j, "actual_version")), (CURRENT_VERSION, "0.9.9"));
+    assert_reverted_to_old(&t, &j, "pairing_mismatch");
+}
+
+#[test]
+fn update_reverts_when_new_daemon_session_list_is_not_a_list() {
+    let t = relaunch(upd_full(), "session.list", r#"{"ok":true}"#, r#"{"ok":true,"sessions":[]}"#);
+    let (j, _) = start_verify_failure(&t);
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INVALID_RESPONSE", "state_incompatible"));
+    assert_reverted_to_old(&t, &j, "state_incompatible");
+}
+
+#[test]
+fn update_reverts_when_new_daemon_lost_a_session_the_old_one_had() {
+    let two = r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false},{"com":"COM1","state":"READY","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false}]}"#;
+    let t = upd_full().with_rpc_ok(TestEnv::win_endpoint(), "session.list", two);
+    let t = relaunch(
+        t,
+        "session.list",
+        r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY"}]}"#,
+        two,
+    );
+    let (j, _) = start_verify_failure(&t);
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INVALID_RESPONSE", "state_incompatible"));
+    assert!(s(&j, "message").contains("COM1"), "訊息必須點名遺失的 session：{j:?}");
+    assert_reverted_to_old(&t, &j, "state_incompatible");
+}
+
+#[test]
+fn update_reverts_when_new_daemon_smoke_lists_are_malformed() {
+    for method in ["alias.list", "device.list"] {
+        let t = relaunch(upd_full(), method, r#"{"ok":true}"#, if method == "alias.list" { r#"{"ok":true,"aliases":[]}"# } else { r#"{"ok":true,"devices":[]}"# });
+        let (j, _) = start_verify_failure(&t);
+        assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INVALID_RESPONSE", "smoke_failed"), "{method}");
+        assert_reverted_to_old(&t, &j, "smoke_failed");
+    }
+}
+
+#[test]
+fn update_reverts_when_switched_cli_cannot_report_its_version() {
+    let t = upd_full_with(|t| {
+        let cli = t.root().versions.join(CURRENT_VERSION).join("bin").join("serialwrap.exe");
+        t.with_command(&[&cli.to_string_lossy(), "--version"], 3, "partial output", "boom")
+    });
+    let (j, _) = start_verify_failure(&t);
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INTERNAL_ERROR", "cli_version_failed"));
+    assert_eq!(j["returncode"], 3);
+    assert_eq!(s(&j, "stdout"), "partial output");
+    assert_eq!(s(&j, "stderr"), "boom");
+    assert_reverted_to_old(&t, &j, "cli_version_failed");
+}
+
+#[test]
+fn update_reverts_when_the_stable_entry_no_longer_matches_the_release_manifest() {
+    // 啟動驗證時發現穩定入口被換掉：CLI、daemon 與 release 不一致，回退並列出差異。
+    let t = upd_full();
+    let entry = t.root().bin.join("serialwrapd.exe");
+    let t = t.with_hook_at("start_and_verify:daemon_ready", {
+        let entry = entry.clone();
+        move || std::fs::write(&entry, b"swapped-by-someone-else").unwrap()
+    });
+    let (j, _) = start_verify_failure(&t);
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INTERNAL_ERROR", "pairing_mismatch"));
+    let diffs = j["update"]["detail"]["pairing_diffs"].as_array().expect("必須列出差異");
+    assert!(
+        diffs.iter().any(|d| s(d, "field") == "stable_entry:serialwrapd"),
+        "{diffs:?}"
+    );
+    assert_reverted_to_old(&t, &j, "pairing_mismatch");
+}
+
+#[test]
+fn update_reverts_when_supervisor_refuses_to_start_the_new_version() {
+    let t = upd_full();
+    let ok = ServiceResult {
+        ok: true, mode: "windows-task".into(), action: "x".into(), rc: Some(0), stdout: None, stderr: None, error_code: None, hint: None, phase: None,
+    };
+    t.service().respond(ok.clone());
+    t.service().respond(ok);
+    t.service().respond(ServiceResult {
+        ok: false, mode: "windows-task".into(), action: "start".into(), rc: Some(1), stdout: None, stderr: None,
+        error_code: Some("INTERNAL_ERROR"), hint: Some("task start refused".into()), phase: None,
+    });
+    let (j, _) = start_verify_failure(&t);
+    assert_eq!((s(&j, "error_code"), s(&j, "message")), ("INTERNAL_ERROR", "task start refused"));
+    assert_reverted_to_old(&t, &j, "supervisor_start_failed");
 }

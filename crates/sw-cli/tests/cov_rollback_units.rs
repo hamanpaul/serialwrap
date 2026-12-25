@@ -263,3 +263,215 @@ fn run_update_and_run_rollback_report_install_lock_contention_as_failed_lock_ste
     }
     assert!(t.journal_json().is_none(), "沒拿到鎖就不得建立 journal");
 }
+
+// ---- restore_backup 的監管註冊還原 ----------------------------------------------------------
+
+use sw_pal::service_ctl::TaskQuery;
+
+fn restore(t: &TestEnv, backup: &Path, snapshot: SupervisorSnapshot) -> Result<Vec<PathBuf>, sw_cli::install_layout::LayoutError> {
+    let set = BackupSet { dir: backup.to_path_buf(), supervisor: snapshot };
+    t.with_cli_ctx(|ctx| sw_cli::rollback::restore_backup(ctx, &set, false))
+}
+
+fn backup_dir(t: &TestEnv, name: &str) -> PathBuf {
+    let dir = t.install_root().join("backups").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn utf16_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+const TASK_XML: &str = "<Task><Settings><Enabled>true</Enabled></Settings></Task>";
+
+fn io_message(error: sw_cli::install_layout::LayoutError) -> String {
+    match error {
+        sw_cli::install_layout::LayoutError::Io { message, .. } => message,
+        other => panic!("應為 Io：{other:?}"),
+    }
+}
+
+#[test]
+fn restore_task_without_backed_up_registration_removes_only_a_task_that_exists() {
+    let snapshot = || sup(SupervisionMode::WindowsTask, Some(true), true, "ep");
+    // 目前沒有任何註冊：什麼都不用做。
+    let t = win().with_supervisor_state("windows-task", true, true);
+    t.service().query_script(vec![TaskQuery::NotFound]);
+    let dir = backup_dir(&t, "no-xml-a");
+    restore(&t, &dir, snapshot()).unwrap();
+    assert!(!t.service().actions().iter().any(|a| a.1 == "uninstall"), "{:?}", t.service().actions());
+
+    // 目前有註冊但備份裡沒有：必須移除，避免留下備份時不存在的工作。
+    for state in [TaskQuery::Running, TaskQuery::NotRunning("Ready".into())] {
+        let t = win().with_supervisor_state("windows-task", true, true);
+        t.service().query_script(vec![state]);
+        let dir = backup_dir(&t, "no-xml-b");
+        restore(&t, &dir, snapshot()).unwrap();
+        assert_eq!(t.service().actions().iter().filter(|a| a.1 == "uninstall").count(), 1);
+    }
+
+    // 移除失敗要回報，不得假裝還原成功。
+    let t = win().with_supervisor_state("windows-task", true, true);
+    t.service().query_script(vec![TaskQuery::Running]);
+    t.service().fail_records("uninstall", 1);
+    let dir = backup_dir(&t, "no-xml-c");
+    let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
+    assert_eq!(message, "移除沒有備份的 Windows 工作註冊失敗");
+
+    // 查不到目前註冊狀態：不得動它。
+    let t = win().with_supervisor_state("windows-task", true, true);
+    t.service().query_script(vec![TaskQuery::QueryFailed("access denied".into())]);
+    let dir = backup_dir(&t, "no-xml-d");
+    let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
+    assert_eq!(message, "無法確認目前 Windows 工作註冊：access denied");
+    assert!(!t.service().actions().iter().any(|a| a.1 == "uninstall"));
+}
+
+#[test]
+fn restore_task_registration_reports_schtasks_failure_and_malformed_backup_xml() {
+    let t = win().with_supervisor_state("windows-task", true, true);
+    let dir = backup_dir(&t, "xml-a");
+    std::fs::write(dir.join("registered.task.xml"), utf16_bom(TASK_XML)).unwrap();
+    let held = dir.join("registered.task.held.xml");
+    let t = t.with_command(
+        &["schtasks", "/Create", "/XML", &held.to_string_lossy(), "/TN", "serialwrap", "/F"],
+        2,
+        "",
+        "access denied\n",
+    );
+    let message = io_message(restore(&t, &dir, sup(SupervisionMode::WindowsTask, Some(true), true, "ep")).unwrap_err());
+    assert_eq!(message, "還原 Windows 工作註冊失敗（rc=2）：access denied");
+    // 以 held 版本註冊：Enabled 必須被改成 false。
+    let held_xml = std::fs::read(&held).unwrap();
+    assert_eq!(&held_xml[..2], &[0xFF, 0xFE]);
+    let text: String = String::from_utf16(&held_xml[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap();
+    assert!(text.contains("<Enabled>false</Enabled>") && !text.contains("<Enabled>true</Enabled>"), "{text}");
+
+    // 備份的 XML 有兩個 Enabled：無法決定改哪一個，拒絕。
+    let t = win().with_supervisor_state("windows-task", true, true);
+    let dir = backup_dir(&t, "xml-b");
+    std::fs::write(
+        dir.join("registered.task.xml"),
+        utf16_bom("<Task><Settings><Enabled>true</Enabled><Enabled>false</Enabled></Settings></Task>"),
+    )
+    .unwrap();
+    let message = io_message(restore(&t, &dir, sup(SupervisionMode::WindowsTask, Some(true), true, "ep")).unwrap_err());
+    assert_eq!(message, "匯出的 Task XML 缺少唯一的 Settings/Enabled 欄位");
+}
+
+#[test]
+fn restore_windows_service_reports_failed_reregistration() {
+    let t = win().with_supervisor_state("windows-service", true, true);
+    t.service().fail_records("install", 3);
+    let dir = backup_dir(&t, "svc-a");
+    let message = io_message(restore(&t, &dir, sup(SupervisionMode::WindowsService, Some(true), true, "ep")).unwrap_err());
+    assert_eq!(message, "重新註冊監管定義失敗");
+    assert!(t.service().actions().iter().any(|a| a.1 == "install"));
+
+    let t = win().with_supervisor_state("windows-service", true, true);
+    let dir = backup_dir(&t, "svc-b");
+    restore(&t, &dir, sup(SupervisionMode::WindowsService, Some(true), true, "ep")).unwrap();
+    assert_eq!(t.service().actions().iter().filter(|a| a.1 == "install").count(), 1);
+}
+
+fn posix_unit_env() -> TestEnv {
+    TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_supervisor_state("systemd-user", true, true)
+}
+
+#[test]
+fn restore_systemd_user_unit_copies_saved_unit_or_removes_unit_that_was_not_there() {
+    let unit_path = |t: &TestEnv| t.home().join(".config/systemd/user/serialwrap.service");
+    let snapshot = || sup(SupervisionMode::SystemdUser, Some(true), true, "ep");
+    let reload = ["systemctl", "--user", "daemon-reload"];
+
+    // 備份有 unit：還原並 daemon-reload。
+    let t = posix_unit_env();
+    let dir = backup_dir(&t, "u-a");
+    std::fs::write(dir.join("registered.unit"), "[Service]\nExecStart=/old\n").unwrap();
+    restore(&t, &dir, snapshot()).unwrap();
+    assert_eq!(std::fs::read_to_string(unit_path(&t)).unwrap(), "[Service]\nExecStart=/old\n");
+    assert!(t.calls().iter().any(|c| c == &reload), "{:?}", t.calls());
+
+    // daemon-reload 失敗：回報。
+    let t = posix_unit_env().with_command(&reload, 1, "", "no bus");
+    let dir = backup_dir(&t, "u-b");
+    std::fs::write(dir.join("registered.unit"), "[Service]\n").unwrap();
+    let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
+    assert_eq!(message, "systemd daemon-reload 失敗");
+
+    // 備份沒有 unit、目前有：移除並 reload。
+    let t = posix_unit_env();
+    std::fs::create_dir_all(unit_path(&t).parent().unwrap()).unwrap();
+    std::fs::write(unit_path(&t), "[Service]\nExecStart=/new\n").unwrap();
+    let dir = backup_dir(&t, "u-c");
+    restore(&t, &dir, snapshot()).unwrap();
+    assert!(!unit_path(&t).exists(), "備份時不存在的 unit 必須移除");
+    assert!(t.calls().iter().any(|c| c == &reload));
+
+    // 同上但 reload 失敗。
+    let t = posix_unit_env().with_command(&reload, 1, "", "no bus");
+    std::fs::create_dir_all(unit_path(&t).parent().unwrap()).unwrap();
+    std::fs::write(unit_path(&t), "[Service]\n").unwrap();
+    let dir = backup_dir(&t, "u-d");
+    let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
+    assert_eq!(message, "systemd daemon-reload 失敗");
+    assert!(!unit_path(&t).exists(), "unit 已移除，失敗的只是 reload");
+}
+
+#[test]
+fn restore_systemd_system_unit_goes_through_sudo_and_reports_each_failing_step() {
+    let snapshot = || sup(SupervisionMode::SystemdSystem, Some(true), true, "ep");
+    let target = "/etc/systemd/system/serialwrap.service";
+    let sudo_reload = ["sudo", "systemctl", "daemon-reload"];
+    let env = || {
+        TestEnv::posix()
+            .with_install_root()
+            .with_installed("0.4.0")
+            .with_current("0.4.0", None)
+            .with_supervisor_state("systemd-system", true, true)
+    };
+
+    // 備份有 unit：sudo install → daemon-reload。
+    let t = env();
+    let dir = backup_dir(&t, "s-a");
+    std::fs::write(dir.join("registered.unit"), "[Service]\n").unwrap();
+    restore(&t, &dir, snapshot()).unwrap();
+    let calls = t.calls();
+    let install = calls
+        .iter()
+        .position(|c| c.first().map(String::as_str) == Some("sudo") && c.get(1).map(String::as_str) == Some("install"))
+        .expect("必須以 sudo install 還原 unit");
+    assert_eq!(calls[install].last().map(String::as_str), Some(target));
+    assert_eq!(calls[install + 1], sudo_reload, "{calls:?}");
+
+    // sudo install 失敗。
+    let t = env();
+    let dir = backup_dir(&t, "s-b");
+    let saved = dir.join("registered.unit");
+    std::fs::write(&saved, "[Service]\n").unwrap();
+    let argv = ["sudo", "install", "-m", "0644", &saved.to_string_lossy(), target];
+    let t = t.with_command(&argv, 1, "", "denied");
+    let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
+    assert_eq!(message, "systemd-system unit 還原失敗");
+
+    // 備份沒有 unit：sudo rm -f；失敗要回報。
+    let t = env().with_command(&["sudo", "rm", "-f", target], 1, "", "denied");
+    let dir = backup_dir(&t, "s-c");
+    let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
+    assert_eq!(message, "移除沒有備份的 systemd-system unit 失敗");
+
+    // daemon-reload 失敗。
+    let t = env().with_command(&sudo_reload, 1, "", "denied");
+    let dir = backup_dir(&t, "s-d");
+    let message = io_message(restore(&t, &dir, snapshot()).unwrap_err());
+    assert_eq!(message, "systemd-system daemon-reload 失敗");
+}

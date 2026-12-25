@@ -549,6 +549,8 @@ pub struct TestEnv {
     uart_operations: Option<Arc<std::sync::atomic::AtomicUsize>>,
     config_rewrite_on_read: Arc<Mutex<Option<ConfigRewriteOnRead>>>,
     config_rewrite_hook: Option<(String, Vec<PathBuf>, Option<Vec<u8>>)>,
+    /// 在指定更新測試鉤子點執行的任意回呼（`with_hook_at`）。
+    custom_hook: Option<(String, Arc<dyn Fn() + Send + Sync>)>,
     config_rewrite_target: Arc<Mutex<Option<PathBuf>>>,
     clock: Arc<FakeClock>,
     rpc: Arc<FakeRpcConnector>,
@@ -647,6 +649,7 @@ impl TestEnv {
             uart_operations: None,
             config_rewrite_on_read: event_fs.config_rewrite_on_read,
             config_rewrite_hook: None,
+            custom_hook: None,
             config_rewrite_target: Arc::new(Mutex::new(None)),
             clock: FakeClock::new(),
             rpc: FakeRpcConnector::new(),
@@ -822,6 +825,12 @@ impl TestEnv {
         let path = self.config_path();
         let contents = std::fs::read(&path).expect("讀取競態測試的 config");
         self.config_rewrite_hook = Some((point.to_string(), vec![path], Some(contents)));
+        self
+    }
+
+    /// 在指定更新測試鉤子點執行任意回呼（例如在啟動驗證前改動檔案），每次 `run` 只觸發一次。
+    pub fn with_hook_at(mut self, point: &str, callback: impl Fn() + Send + Sync + 'static) -> Self {
+        self.custom_hook = Some((point.to_string(), Arc::new(callback)));
         self
     }
 
@@ -2651,6 +2660,11 @@ impl TestEnv {
                 *target.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.clone());
             });
             (point, callback)
+        }).or(hook);
+        let hook = self.custom_hook.as_ref().map(|(point, callback)| {
+            let callback = Arc::clone(callback);
+            let boxed: Box<dyn FnOnce()> = Box::new(move || callback());
+            (point.clone(), boxed)
         }).or(hook);
         let (hook_point, hook_callback) = match hook { Some((point, callback)) => (Some(point), Some(callback)), None => (None, None) };
         sw_cli::rollback::set_test_hook(hook_point, hook_callback);
