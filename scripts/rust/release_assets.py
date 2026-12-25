@@ -834,43 +834,68 @@ def _compress_reproducible_gzip(raw_path: Path, destination_gz: Path) -> None:
             shutil.copyfileobj(source, packed, 1024 * 1024)
 
 
+def _renameat2_noreplace(src: str, dst: str) -> int:
+    """以 Linux ``renameat2(RENAME_NOREPLACE)`` 原子改名；成功回 0，失敗回 errno（不可用時為 ENOSYS）。"""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        func = libc.renameat2
+    except (OSError, AttributeError):
+        return errno.ENOSYS
+    func.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    func.restype = ctypes.c_int
+    at_fdcwd, rename_noreplace = -100, 1
+    if func(at_fdcwd, os.fsencode(src), at_fdcwd, os.fsencode(dst), rename_noreplace) == 0:
+        return 0
+    return ctypes.get_errno() or errno.EIO
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    """原子且不覆寫地把 ``src`` 改名為 ``dst``（檔案或目錄）：目的已存在就拒絕、既有內容不動。
+
+    只依賴「目的不存在才成功」的原語；平台不支援時拒絕交付，絕不退回逐檔複製或遞迴清理已公開的目的。
+    """
+    if os.name == "nt":
+        try:
+            os.rename(src, dst)
+        except (FileExistsError, PermissionError) as exc:
+            if dst.exists() or dst.is_symlink():
+                raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{dst}") from exc
+            raise
+        return
+    code = _renameat2_noreplace(str(src), str(dst))
+    if code == 0:
+        return
+    if code in {errno.EEXIST, errno.ENOTEMPTY}:
+        raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{dst}")
+    raise ReleaseValidationError(
+        f"此檔案系統或平台不支援原子且不覆寫的交付（errno={code}），拒絕交付：{dst}"
+    )
+
+
 def _deliver_file_no_overwrite(staged: Path, dest: Path) -> None:
-    """以不覆寫既有檔案的方式把暫存成品交付至目的路徑（只建立新檔，衝突時不改動既有檔）。"""
+    """把暫存成品交付至目的路徑：不覆寫既有檔，且最終檔名永遠是完整檔案（hard link 或原子不覆寫改名）。"""
     try:
         os.link(staged, dest)
         return
     except FileExistsError as exc:
         raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{dest}") from exc
     except OSError as exc:
-        if exc.errno not in {errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP}:
+        if exc.errno not in {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}:
             raise
-    created = False
-    try:
-        with staged.open("rb") as src, dest.open("xb") as dst:
-            created = True
-            shutil.copyfileobj(src, dst, 1024 * 1024)
-    except FileExistsError as exc:
-        raise ReleaseValidationError(f"輸出已存在，拒絕覆寫：{dest}") from exc
-    except BaseException:
-        if created:
-            dest.unlink(missing_ok=True)
-        raise
+    # 不支援 hard link：暫存檔與目的同目錄（同一檔案系統），以原子不覆寫改名交付；做不到就在建立最終檔名前拒絕。
+    _rename_noreplace(staged, dest)
 
 
 def _deliver_dir_no_overwrite(stage_dir: Path, out_dir: Path) -> None:
-    """把已完成驗證的暫存目錄成品逐檔交付到新建立的 out_dir；不覆寫既有路徑，失敗只清理本次建立的目錄。"""
-    created_dir = False
-    try:
-        os.mkdir(out_dir)
-        created_dir = True
-        for entry in sorted(stage_dir.iterdir()):
-            _deliver_file_no_overwrite(entry, out_dir / entry.name)
-    except FileExistsError as exc:
-        raise ReleaseValidationError(f"輸出目錄已存在，拒絕覆寫：{out_dir}") from exc
-    except BaseException:
-        if created_dir:
-            shutil.rmtree(out_dir, ignore_errors=True)
-        raise
+    """把已完成驗證的暫存目錄以一次原子、不覆寫的改名交付為 out_dir。
+
+    out_dir 不先建立、不逐檔填入，也不遞迴清理：衝突時目的目錄（可能含別人的檔案）完全不動，
+    中途被終止時 out_dir 名下不是不存在就是完整齊全。
+    """
+    os.chmod(stage_dir, 0o755)
+    _rename_noreplace(stage_dir, out_dir)
 
 
 def package_linux_bundle(bundle: Path, out_dir: Path, *, name: str | None = None) -> tuple[Path, Path]:

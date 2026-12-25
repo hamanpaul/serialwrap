@@ -621,6 +621,15 @@ def validate_output_paths(
     if zip_key is not None and symbols_zip_key is not None and zip_key == symbols_zip_key:
         errors.append(f"ZipPath 與 SymbolsZipPath 解析為同一路徑：{zip_path} vs {symbols_zip_path}")
 
+    # 2b. 兩個 zip 輸出不得互為祖先（一個檔案不可能同時是另一個檔案的父目錄）。
+    if (
+        zip_key is not None
+        and symbols_zip_key is not None
+        and zip_key != symbols_zip_key
+        and (_is_same_or_inside(zip_key, symbols_zip_key) or _is_same_or_inside(symbols_zip_key, zip_key))
+    ):
+        errors.append(f"ZipPath 與 SymbolsZipPath 互為祖先路徑，無法同時成立：{zip_path} vs {symbols_zip_path}")
+
     # 3. zip 輸出不得與 Out 或 SymbolsOut 相同或重疊。
     zip_outputs = [
         (label, raw, key)
@@ -673,6 +682,17 @@ def validate_output_paths(
                 existing = list(path.iterdir())
                 if existing and not (path / OWNER_MARKER).is_file():
                     errors.append(f"{label} 非空且不是 mkbundle 建立（缺少 {OWNER_MARKER}）：{path}")
+        # 每個輸出的既有祖先都必須是目錄（父路徑是一般檔的輸出不可能建立成功，須在清理既有候選包之前拒絕）。
+        for label, raw in (
+            ("Out", out), ("SymbolsOut", symbols_out),
+            *((lbl, r) for lbl, r, _k in zip_outputs),
+        ):
+            path = pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(anchor) / raw
+            for ancestor in path.parents:
+                if ancestor.is_symlink() or ancestor.exists():
+                    if not ancestor.is_dir():
+                        errors.append(f"{label} 的上層路徑不是目錄：{ancestor}（輸出={path}）")
+                    break
         for label, raw, _key in zip_outputs:
             path = pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(anchor) / raw
             if path.is_dir():
