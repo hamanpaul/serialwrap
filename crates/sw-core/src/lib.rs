@@ -42,6 +42,7 @@ pub mod self_test;
 pub mod session_auth;
 pub mod session_core;
 pub mod session_manager;
+pub mod spool;
 pub mod state_store;
 pub mod telnet_console;
 pub mod template_patterns;

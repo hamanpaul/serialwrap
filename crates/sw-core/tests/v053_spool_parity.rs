@@ -99,8 +99,21 @@ fn gen_text(rng: &mut Rng, chars: usize) -> String {
 // capture：操作序列
 // ---------------------------------------------------------------------------
 
-/// 修正前後共用的 capture 建構方式（後續 commit 以同一序列另跑落地版本）。
+/// 修正前後共用的 capture 建構方式（落地版本以同一序列另跑）。
 pub type CaptureFactory<'a> = &'a dyn Fn(&str) -> BackgroundCapture;
+
+thread_local! {
+    /// 每次加入 chunk／完成命令之後呼叫（落地的「每步寫完」版本用來等寫入執行緒；其餘版本不設）。不產生任何輸出行。
+    static SETTLE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn settle() {
+    SETTLE.with(|s| {
+        if let Some(f) = &*s.borrow() {
+            f();
+        }
+    });
+}
 
 fn mem_capture(cmd_id: &str) -> BackgroundCapture {
     BackgroundCapture::new(cmd_id.into(), "p:COM0".into(), 7, 0, 2.0, "2026-12-25T00:00:00+00:00".into(), 0, 1)
@@ -134,6 +147,7 @@ impl<'a> CapTrack<'a> {
 
     fn add(&mut self, chunk: &str) {
         self.cap.add_chunk(chunk, self.max_chars);
+        settle();
         let label = self.label("add");
         self.lines.push(format!(
             "{label}\tin={} n={} t={} d={}",
@@ -395,6 +409,7 @@ impl RegOut<'_> {
         self.r.mark_running(id, &now);
         let now = self.now();
         self.r.complete(id, outcome, &now);
+        settle();
     }
 }
 
@@ -486,9 +501,11 @@ pub fn registry_lines(r: &CommandRegistry) -> Vec<String> {
     );
     let now = o.now();
     r.complete("twice", result(vec![("ok", PyValue::from(true)), ("stdout", PyValue::from("small"))]), &now);
+    settle();
     o.rec("twice.small", "twice");
     let now = o.now();
     r.complete("twice", result(vec![("ok", PyValue::from(true)), ("stdout", PyValue::from(big.as_str()))]), &now);
+    settle();
     o.rec("twice.big", "twice");
     // 取消後完成：canceled 紀錄不被覆寫。
     let now = o.now();
@@ -499,6 +516,7 @@ pub fn registry_lines(r: &CommandRegistry) -> Vec<String> {
     let _ = r.cancel("canceled", &now);
     let now = o.now();
     r.complete("canceled", result(vec![("ok", PyValue::from(true)), ("stdout", PyValue::from(big.as_str()))]), &now);
+    settle();
     o.rec("canceled.done", "canceled");
 
     // 512 筆淘汰：每筆 4 KB 輸出；淘汰後早期紀錄查無、晚期紀錄照舊。
@@ -584,7 +602,15 @@ fn tail(h: &ActorRig, id: &str, from: i128, limit: i128) -> String {
 /// 改放磁碟之後，這兩個時點也不得讓回應改變。
 #[test]
 fn p2_capture_readable_after_wal_reset_and_session_clear() {
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    readable_after_wal_reset_and_session_clear(None);
+}
+
+fn readable_after_wal_reset_and_session_clear(spool: Option<&SpoolEnv>) {
+    let index = sw_core::capture::BackgroundIndex::new();
+    if let Some(env) = spool {
+        assert!(index.set_spool(env.spool.clone()));
+    }
+    let h = ActorRig::new_with_bg_index(SHELL_PROFILE, |_| {}, index).ready();
     h.dev.on_tx_reply(b"dmesg\n", b"dmesg\r\nline1\r\n\xe4\xb8\xad\xe6\x96\x87\r\nroot@t:/# ");
     let id = h.submit_with("dmesg", |r| r.mode = "bg".into());
     let _ = h.wait_done(&id);
@@ -594,6 +620,13 @@ fn p2_capture_readable_after_wal_reset_and_session_clear() {
     assert!(before.contains("\"status\":\"done\""), "{before}");
     assert!(before.contains("line1"), "{before}");
     let before_partial = tail(&h, &id, 1, 1);
+    let files_before = spool.map(|env| {
+        assert!(env.spool.wait_idle(Duration::from_secs(10)));
+        let files = env.files();
+        assert!(!files.is_empty(), "capture 已寫到落地檔");
+        assert_eq!(tail(&h, &id, 0, 200), before, "改從落地檔讀取後回應不變");
+        files
+    });
 
     h.wal_reset_for_test();
     assert_eq!(tail(&h, &id, 0, 200), before, "wal.reset 之後 result_tail 不變");
@@ -606,4 +639,253 @@ fn p2_capture_readable_after_wal_reset_and_session_clear() {
     h.wait_state("READY");
     assert_eq!(tail(&h, &id, 0, 200), before, "session.clear 之後 result_tail 不變");
     assert_eq!(tail(&h, &id, 1, 1), before_partial);
+    if let (Some(env), Some(files)) = (spool, files_before) {
+        // 修正前這兩個時點不清 capture；落地檔留到 capture 被淘汰、session 結束或 daemon 停止（SPEC-GAP，見 changelog）。
+        assert!(env.spool.wait_idle(Duration::from_secs(10)));
+        let now = env.files();
+        for f in &files {
+            assert!(now.contains(f), "wal.reset／session.clear 不刪 capture 仍在使用的落地檔：{f}");
+        }
+        assert!(env.warnings().is_empty(), "{:?}", env.warnings());
+    }
 }
+
+// ---------------------------------------------------------------------------
+// 落地版本：同一序列、同一份 golden（P2 的各種時序與 P3 的各種失敗）
+// ---------------------------------------------------------------------------
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use sw_core::spool::{Spool, SpoolOptions, is_spool_file_name};
+use sw_pal::spool_fs::fault::{FaultPlan, FaultSpoolFs};
+
+/// 一個測試專用的 state 目錄與其中的落地檔目錄（native 檔案系統外包一層故障注入）。
+pub struct SpoolEnv {
+    root: PathBuf,
+    pub spool: Arc<Spool>,
+    pub plan: Arc<FaultPlan>,
+    warnings: Arc<Mutex<Vec<String>>>,
+}
+
+fn unique_root(tag: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!("sw-v053-d2-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("建立測試 state 目錄");
+    root
+}
+
+impl SpoolEnv {
+    pub fn new(tag: &str, opts: SpoolOptions) -> SpoolEnv {
+        let root = unique_root(tag);
+        let plan = FaultPlan::new();
+        let fs = FaultSpoolFs::new(sw_pal::spool_fs::native(), plan.clone());
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let sink = warnings.clone();
+        let spool = Spool::open_with(
+            &*fs,
+            &root.join("spool"),
+            Arc::new(move |m: String| sink.lock().unwrap().push(m)),
+            opts,
+        )
+        .expect("開啟落地檔目錄");
+        SpoolEnv {
+            root,
+            spool,
+            plan,
+            warnings,
+        }
+    }
+
+    /// 落地檔目錄內符合命名規則的檔名（排序）。
+    pub fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.root.join("spool"))
+            .expect("列出落地檔目錄")
+            .map(|e| e.expect("目錄項").file_name().to_string_lossy().into_owned())
+            .filter(|n| is_spool_file_name(n))
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.lock().unwrap().clone()
+    }
+
+    fn idle(&self) {
+        assert!(self.spool.wait_idle(Duration::from_secs(60)), "寫入執行緒未在期限內收工");
+    }
+}
+
+impl Drop for SpoolEnv {
+    fn drop(&mut self) {
+        self.plan.open_gate();
+        self.spool.shutdown();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// 以落地 capture 與掛上落地檔的 registry 跑完整序列。`each_step`：每次加入 chunk／完成命令後等寫入執行緒收工，
+/// 使讀取一定走落地檔；否則寫入與讀取同時進行。
+fn spool_lines(env: &SpoolEnv, each_step: bool) -> Vec<String> {
+    let spool = env.spool.clone();
+    let registry = CommandRegistry::new();
+    assert!(registry.set_spool(spool.clone()));
+    if each_step {
+        let s = spool.clone();
+        SETTLE.with(|c| {
+            *c.borrow_mut() = Some(Box::new(move || {
+                assert!(s.wait_idle(Duration::from_secs(60)), "寫入執行緒未在期限內收工");
+            }))
+        });
+    }
+    let factory = |id: &str| mem_capture(id).spooled(Some(spool.clone()));
+    let lines = all_lines(&factory, &registry);
+    SETTLE.with(|c| *c.borrow_mut() = None);
+    lines
+}
+
+/// 每一步都寫完才讀：讀取跨記憶體尾段與多個落地檔（小段大小使 capture 跨很多檔）。結束後 capture 全部消失、
+/// registry 釋放，落地檔全部刪除。
+#[test]
+fn p2_spool_each_step_written_matches_golden() {
+    let env = SpoolEnv::new(
+        "each",
+        SpoolOptions {
+            segment_bytes: 64 << 10,
+            ..SpoolOptions::default()
+        },
+    );
+    let lines = spool_lines(&env, true);
+    assert_matches_golden(&lines, "落地（每步寫完）");
+    env.idle();
+    assert!(env.files().is_empty(), "capture 與命令紀錄都已釋放，落地檔應全部刪除：{:?}", env.files());
+    assert!(env.warnings().is_empty(), "{:?}", env.warnings());
+    assert!(env.plan.creates.load(std::sync::atomic::Ordering::SeqCst) > 100, "確實寫了落地檔");
+}
+
+/// 寫入執行緒與讀取同時進行（沒有等待）：每次讀取時各段可能在記憶體或已在檔案。
+#[test]
+fn p2_spool_concurrent_writer_matches_golden() {
+    for round in 0..2 {
+        let env = SpoolEnv::new(
+            "conc",
+            SpoolOptions {
+                segment_bytes: if round == 0 { 1 << 20 } else { 8 << 10 },
+                ..SpoolOptions::default()
+            },
+        );
+        let lines = spool_lines(&env, false);
+        assert_matches_golden(&lines, &format!("落地（同時寫入，第 {round} 輪）"));
+        env.idle();
+        assert!(env.files().is_empty(), "{:?}", env.files());
+        assert!(env.warnings().is_empty(), "{:?}", env.warnings());
+    }
+}
+
+/// 慢寫入：每次寫入都延遲，讀取多半碰到「部分已寫、部分仍在記憶體」。
+#[test]
+fn p2_spool_slow_writer_matches_golden() {
+    let env = SpoolEnv::new(
+        "slow",
+        SpoolOptions {
+            segment_bytes: 256 << 10,
+            ..SpoolOptions::default()
+        },
+    );
+    *env.plan.append_delay.lock().unwrap() = Duration::from_micros(300);
+    let lines = spool_lines(&env, false);
+    assert_matches_golden(&lines, "落地（慢寫入）");
+    *env.plan.append_delay.lock().unwrap() = Duration::ZERO;
+    env.idle();
+    assert!(env.files().is_empty(), "{:?}", env.files());
+    assert!(env.warnings().is_empty(), "{:?}", env.warnings());
+}
+
+/// 寫入完全卡住（磁碟不回應）：全部留在記憶體、上限不變，回應照舊；恢復後清乾淨。
+#[test]
+fn p2_spool_stalled_writer_matches_golden() {
+    let env = SpoolEnv::new("stall", SpoolOptions::default());
+    env.plan.close_gate();
+    let lines = spool_lines(&env, false);
+    assert_matches_golden(&lines, "落地（寫入卡住）");
+    env.plan.open_gate();
+    env.idle();
+    assert!(env.files().is_empty(), "{:?}", env.files());
+    assert!(env.warnings().is_empty(), "{:?}", env.warnings());
+}
+
+/// 落地版本的 actor 層：`wal.reset` 與 `session.clear` 之後仍讀得到，且回應與記憶體版本相同。
+#[test]
+fn p2_spool_capture_readable_after_wal_reset_and_session_clear() {
+    let env = SpoolEnv::new("actor", SpoolOptions::default());
+    readable_after_wal_reset_and_session_clear(Some(&env));
+}
+
+/// 依 cmd_id 計算 capture 寫入失敗的 WARNING 數（每份 capture 至多一次）。
+fn capture_warning_counts(warnings: &[String]) -> std::collections::BTreeMap<String, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for w in warnings {
+        if let Some(rest) = w.strip_prefix("serialwrapd: background capture ") {
+            let id = rest.split(' ').next().unwrap_or("").to_string();
+            *counts.entry(id).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn output_warning_count(warnings: &[String]) -> usize {
+    warnings
+        .iter()
+        .filter(|w| w.starts_with("serialwrapd: 命令輸出寫不進落地檔"))
+        .count()
+}
+
+const TRACK_IDS: [&str; 6] = ["cb", "c64", "c1k", "c4m", "csteady", "creal"];
+
+/// P3 磁碟滿（一開始就建不了檔）與目錄不可寫：全部留記憶體，回應同修正前；每份 capture 只記一次 WARNING，
+/// 命令輸出連續失敗只記一次。
+#[test]
+fn p3_create_failure_falls_back_to_memory_with_one_warning_per_capture() {
+    for (what, err) in [("磁碟滿", FaultPlan::enospc()), ("目錄不可寫", FaultPlan::eacces())] {
+        let env = SpoolEnv::new("cfail", SpoolOptions::default());
+        *env.plan.create_error.lock().unwrap() = Some(err);
+        let lines = spool_lines(&env, true);
+        assert_matches_golden(&lines, what);
+        env.idle();
+        let warnings = env.warnings();
+        let counts = capture_warning_counts(&warnings);
+        for id in TRACK_IDS {
+            assert_eq!(counts.get(id), Some(&1), "{what}：capture {id} 只記一次 WARNING：{warnings:?}");
+        }
+        assert_eq!(counts.len(), TRACK_IDS.len(), "{warnings:?}");
+        assert_eq!(output_warning_count(&warnings), 1, "{what}：{warnings:?}");
+        assert_eq!(warnings.len(), TRACK_IDS.len() + 1, "{what}：{warnings:?}");
+        assert!(env.files().is_empty(), "{:?}", env.files());
+    }
+}
+
+/// P3 寫到一半失敗（剩餘空間用完時寫進一部分再回 ENOSPC）：已寫出的部分照舊從檔案讀，之後留記憶體；
+/// 回應同修正前。
+#[test]
+fn p3_partial_write_failure_keeps_written_part_and_matches_golden() {
+    let env = SpoolEnv::new(
+        "partial",
+        SpoolOptions {
+            segment_bytes: 64 << 10,
+            ..SpoolOptions::default()
+        },
+    );
+    *env.plan.append_budget.lock().unwrap() = Some(3 << 20);
+    let lines = spool_lines(&env, true);
+    assert_matches_golden(&lines, "寫到一半失敗");
+    env.idle();
+    let warnings = env.warnings();
+    let counts = capture_warning_counts(&warnings);
+    assert!(counts.values().all(|&n| n == 1), "{warnings:?}");
+    assert!(counts.contains_key("c4m"), "預算在 c4m 用完：{warnings:?}");
+    assert!(!counts.contains_key("cb") && !counts.contains_key("c64"), "預算用完前的 capture 不告警：{warnings:?}");
+    assert!(output_warning_count(&warnings) <= 1, "{warnings:?}");
+    assert!(env.files().is_empty(), "{:?}", env.files());
+}
+

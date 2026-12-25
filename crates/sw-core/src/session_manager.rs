@@ -11455,6 +11455,11 @@ impl SessionManager {
         *lock(&self.shared.alias_pre_lock_hook) = Some(Arc::from(hook));
     }
 
+    /// 0.5.3 D2：設定 background capture 的落地檔目錄（daemon 組裝點於 `new()` 之後、任何 attach 之前呼叫；只生效一次）。
+    pub fn set_capture_spool(&self, spool: Arc<crate::spool::Spool>) {
+        self.shared.bg_index.set_spool(spool);
+    }
+
     /// 設定 state.json 持久化觀察者（P5-T19 #3／#4／#68；daemon 組裝點於 `new()` 之後、任何 attach 之前呼叫）。
     pub fn set_persist_observer(&self, observer: Arc<dyn PersistObserver>) {
         *lock(&self.shared.persist_observer) = Some(observer);
