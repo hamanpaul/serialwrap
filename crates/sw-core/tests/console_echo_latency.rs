@@ -32,11 +32,6 @@ fn is_coverage_instrumented() -> bool {
     is_coverage_instrumented_val(std::env::var(COVERAGE_INSTRUMENTED_ENV).ok().as_deref())
 }
 
-fn p99(mut v: Vec<Duration>) -> Duration {
-    v.sort();
-    v[(v.len() * 99 / 100).min(v.len() - 1)]
-}
-
 fn latency_summary(mut v: Vec<Duration>) -> (Duration, Duration, Duration, Duration) {
     v.sort();
     let at = |num: usize, den: usize| v[(v.len() * num / den).min(v.len() - 1)];
@@ -392,10 +387,10 @@ fn echo_sample(
     let limit = t + deadline;
     let mut uart_seen = false;
     loop {
-        if !uart_seen && rig.dev.tx_since(tx_before).contains(&key) {
+        if !uart_seen && rig.dev.tx_len() > tx_before && rig.dev.tx_since(tx_before).contains(&key) {
             uart_seen = true;
         }
-        if uart_seen {
+        if uart_seen && console.written_len() > before {
             let w = console.written();
             if w.len() > before && w[before..].contains(&key) {
                 return Ok(t.elapsed());
@@ -437,8 +432,11 @@ fn console_keystroke_echo_p99_under_10ms() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let p = p99(lat);
-    assert!(p < Duration::from_millis(10), "按鍵→回顯 p99={p:?}");
+    let (p50, p95, p, max) = latency_summary(lat);
+    assert!(
+        p < Duration::from_millis(10),
+        "按鍵→回顯 p99={p:?}（p50={p50:?} p95={p95:?} max={max:?}）"
+    );
 }
 
 /// 負對照：line mode（第二個 console、非 raw owner）的本地回顯不經 UART，`echo_sample` 必須判為失敗——

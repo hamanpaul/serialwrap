@@ -21,8 +21,8 @@ use sw_pal::traits::{
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
-/// 管理操作與 route 的 RPC 等待上限。
-const RPC: Duration = Duration::from_secs(5);
+/// 管理操作與 route 的 RPC 等待上限（對齊 `support::RIG_RPC_TIMEOUT`，符合 T2 安全網）。
+const RPC: Duration = RIG_RPC_TIMEOUT;
 
 /// `route`／管理操作的 `Result` 解包（Err 時把 PyErr 訊息帶進 panic 訊息）。
 fn rpc(r: Result<PyDict, PyErr>) -> PyDict {
@@ -2758,7 +2758,7 @@ fn wp510_review_late_placeholder_attach_completion_clears_drain_stall() {
         ));
     });
     let stalled = release_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(RPC)
         .expect("release 排空期限內應回覆")
         .expect("release RPC 回應");
     assert_eq!(
@@ -3777,7 +3777,7 @@ fn wp510_review_open_failure_after_release_clears_drain_stall() {
             ));
         });
         let stalled = release_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(RPC)
             .expect("release 排空期限內應回覆")
             .expect("release RPC 回應");
         assert_eq!(
