@@ -1056,11 +1056,10 @@ impl WriteGate {
         }
         true
     }
-    /// 進入首次寫入：登記後最多等 10 秒放行（逾時視同放行，避免測試失敗時執行緒懸掛）。
+    /// 進入首次寫入：登記後只等測試端開閘，不自行逾時通行（測試端的等待有界，離開時由 [`GateOpenOnDrop`] 一律開閘）。
     fn enter_and_wait(&self) {
         self.arrived.fetch_add(1, Ordering::SeqCst);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.open.load(Ordering::SeqCst) && Instant::now() < deadline {
+        while !self.open.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -1305,15 +1304,12 @@ fn r2_large_response_past_stop_deadline_closes_after_single_write_when_peer_neve
 
 /// R2（多連線）：多條連線同時在停止後 2.5 秒完成大回應（各 256 KiB＝4× WRITE_CHUNK_MAX）且對端皆不收，
 /// 各連線並行只嘗試一次即關線，停止總耗時維持有界、不隨連線數線性累積。
-/// 以首次寫入閘門要求「全部連線在尚未放行任何一條時都已進入首次寫入」，才能辨別並行與共用鎖串行的實作。
 #[test]
 fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
     const CONNS: usize = 8;
     let blob_len = 256 * 1024;
     let h = DelayedReplyHandler::new(blob_len);
-    let gate = WriteGate::new();
-    let _open_on_exit = GateOpenOnDrop(Arc::clone(&gate));
-    let (server, port, audits) = tcp_server_with_gated_write_audits(h.clone(), Some(Arc::clone(&gate)));
+    let (server, port, audits) = tcp_server_with_write_audits(h.clone());
     let mut clients = Vec::with_capacity(CONNS);
     for i in 0..CONNS {
         let mut c = connect(port);
@@ -1324,17 +1320,9 @@ fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
     h.wait_entered(CONNS);
     server.stop_accept();
     std::thread::sleep(Duration::from_millis(2500));
+    let t_release = Instant::now();
     h.release();
-    let all_arrived = gate.wait_arrived(CONNS, Duration::from_secs(5));
-    let arrived = gate.arrived.load(Ordering::SeqCst);
-    // 先放行再斷言：失敗時也不讓伺服端執行緒懸掛。
-    let t_open = Instant::now();
-    gate.open();
-    assert!(
-        all_arrived,
-        "R2（多連線）：{CONNS} 條連線須在尚未放行任何一條時同時進入首次寫入（並行），實際僅 {arrived} 條（疑似寫入被串行化）"
-    );
-    let pending = server.join_handlers(t_open + Duration::from_secs(5));
+    let pending = server.join_handlers(t_release + Duration::from_secs(5));
     let joined_at = Instant::now();
     assert!(pending.is_empty(), "R2（多連線）：所有連線須在單次嘗試後收斂：{pending:?}");
     let list: Vec<Arc<ConnWriteAudit>> = audits.lock().unwrap().clone();
@@ -1361,11 +1349,10 @@ fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
             "R2（多連線）：第 {i} 條連線單次寫出須在 1..={WRITE_CHUNK_MAX}，實寫 {written} bytes"
         );
     }
-    let _ = earliest_write;
-    let write_to_close = joined_at.saturating_duration_since(t_open);
+    let write_to_close = joined_at.saturating_duration_since(earliest_write.unwrap());
     assert!(
         write_to_close < Duration::from_secs(1),
-        "R2（多連線）：{CONNS} 條大回應連線須並行於單次寫入後收斂，實測放行至全數收斂耗時 {write_to_close:?}"
+        "R2（多連線）：{CONNS} 條大回應連線須並行於單次寫入後收斂，實測首寫至全數收斂耗時 {write_to_close:?}"
     );
     for (i, c) in clients.iter_mut().enumerate() {
         let drained = drain_until_closed(c);
@@ -1373,5 +1360,37 @@ fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
             drained <= WRITE_CHUNK_MAX && drained < blob_len,
             "R2（多連線）：第 {i} 條連線收量須 ≤ {WRITE_CHUNK_MAX} 並見關線（實收 {drained} bytes）"
         );
+    }
+}
+
+/// R2（多連線並行）：各連線的寫入互不等待。以首次寫入閘門要求「還沒放行任何一條時，全部連線都已進入首次寫入」，
+/// 區分並行與以共用鎖串行的實作；整段收尾的耗時由上一支不經閘門的案例核對。
+#[test]
+fn r2_multiple_connections_enter_first_write_in_parallel() {
+    const CONNS: usize = 8;
+    let h = DelayedReplyHandler::new(256 * 1024);
+    let gate = WriteGate::new();
+    let _open_on_exit = GateOpenOnDrop(Arc::clone(&gate));
+    let (server, port, audits) = tcp_server_with_gated_write_audits(h.clone(), Some(Arc::clone(&gate)));
+    let mut clients = Vec::with_capacity(CONNS);
+    for i in 0..CONNS {
+        let mut c = connect(port);
+        c.write_all(format!("{{\"id\":{i},\"method\":\"stall\"}}\n").as_bytes())
+            .unwrap();
+        clients.push(c);
+    }
+    h.wait_entered(CONNS);
+    server.stop_accept();
+    std::thread::sleep(Duration::from_millis(2500));
+    h.release();
+    // 閘門只由這裡（或離開測試時的守衛）打開，worker 不會自行通行，所以抵達數就是同時停在首次寫入的連線數。
+    let all_arrived = gate.wait_arrived(CONNS, Duration::from_secs(5));
+    let arrived = gate.arrived.load(Ordering::SeqCst);
+    gate.open();
+    assert!(all_arrived, "{CONNS} 條連線須同時進入首次寫入，實際僅 {arrived} 條（疑似寫入被串行化）");
+    let pending = server.join_handlers(Instant::now() + Duration::from_secs(5));
+    assert!(pending.is_empty(), "放行後所有連線須收斂：{pending:?}");
+    for (i, audit) in audits.lock().unwrap().iter().enumerate() {
+        assert_eq!(audit.write_calls.load(Ordering::SeqCst), 1, "第 {i} 條連線必須恰好嘗試 1 次寫入");
     }
 }
