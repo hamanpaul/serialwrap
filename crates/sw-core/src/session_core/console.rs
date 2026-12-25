@@ -2207,7 +2207,7 @@ impl SessionCore {
     /// 已有保留 console 時（Python 沿用 preserved）丟棄預建 PTY。
     ///
     /// issue 329（審查 V053-fbf0baa-1）：`release_reclaim` 為 release 收回（`reclaim_released_consoles` 之後仍有保留者）。
-    /// 丟棄的前提是保留者裡有 internal 哨兵（clear／recover 全保留時恆成立）；release 依 L1 關閉了沒人開的哨兵時不成立，
+    /// 丟棄的前提是保留者裡有 internal 哨兵（哨兵跟著任一保留者一起保留）；哨兵在 release 之前已被 `console-detach` 移除時不成立，
     /// 此時新哨兵照常登記為 internal，排在保留者之後並接手 primary 與 vtty，與 release 前的組成相同（哨兵 primary、保留者
     /// 不是）：primary 不會被當成過期 console 清掉，保留者不論怎麼離開 vtty 都有效（審查 V053-145f59a-1、-2）。
     /// clear／recover 的路徑不變。
@@ -2245,18 +2245,28 @@ impl SessionCore {
 
     /// issue 329（BC-39 L1）：release 時保留的 console。只限 PTY（TCP、com0com 照舊關閉）；外部有人開著（`peer_present`，
     /// 最近一次掃描；從未掃描或掃描失敗視為有人），或非 internal 且仍在 `STALE_CONSOLE_GRACE_S` 內（剛 attach、掃描還
-    /// 看不到 holder）。已在延後移除中的不保留。回傳順序與 `consoles` 相同。
+    /// 看不到 holder）。只要有任何一個這樣的 console，沒人開著的 internal 哨兵也一起保留：`serialwrap-minicom` 開的是自己
+    /// attach 的 console，哨兵才是 `session list` 的 vtty，一起保留 vtty 才會與 release 前相同（審查 V053-145f59a-1、-2）。
+    /// 都沒有人開著時全部關閉，與今天相同。已在延後移除中的不保留。回傳順序與 `consoles` 相同。
     pub(super) fn release_retain_set(&self, now: Mono) -> Vec<String> {
         let grace = super::lease_p6::secs_to_ns(sw_proto::constants::STALE_CONSOLE_GRACE_S);
-        self.human
+        let candidates: Vec<&ConsoleRecord> = self
+            .human
             .consoles
             .values()
             .filter(|c| c.kind == ConsoleTransportKind::Pty)
             .filter(|c| !self.is_console_removal_pending(&c.client_id))
-            .filter(|c| {
-                self.human.peer_present.get(&c.client_id).copied().unwrap_or(true)
-                    || (!c.internal && now.saturating_sub(c.attached_at) < grace)
-            })
+            .collect();
+        let in_use = |c: &ConsoleRecord| {
+            self.human.peer_present.get(&c.client_id).copied().unwrap_or(true)
+                || (!c.internal && now.saturating_sub(c.attached_at) < grace)
+        };
+        if !candidates.iter().any(|c| in_use(c)) {
+            return Vec::new();
+        }
+        candidates
+            .into_iter()
+            .filter(|c| c.internal || in_use(c))
             .map(|c| c.client_id.clone())
             .collect()
     }
@@ -2315,7 +2325,7 @@ impl SessionCore {
     /// issue 329（BC-39 L4、L6）：新 bridge 接上時處理 release 保留的 console。依最新持有者判定（`release_retain_set`）
     /// 關閉已沒人開著的；全部關閉時行為與沒有保留時相同（新哨兵照常登記）。仍有保留時請 hub 讀完收回前的輸入並送回屏障，
     /// 屏障到達前輸入照樣丟棄。保留者含 internal 哨兵時沿用它的 primary 與 vtty，新哨兵由 `register_sentinel` 丟棄；
-    /// 不含時（哨兵沒人開、release 已關閉）新哨兵照常登記並接手 primary 與 vtty（審查 V053-fbf0baa-1、V053-145f59a-1、-2）。
+    /// 不含時（release 前已被 `console-detach` 移除）新哨兵照常登記並接手 primary 與 vtty（審查 V053-fbf0baa-1、V053-145f59a-1、-2）。
     pub(super) fn reclaim_released_consoles(&mut self, now: Mono) -> Vec<Effect> {
         let mut fx = Vec::new();
         if self.released_input_gate != ReleasedInputGate::Released {

@@ -379,18 +379,62 @@ fn console_list_labels(h: &mut CoreHarness) -> Vec<String> {
         .collect()
 }
 
-/// L4（審查 V053-fbf0baa-1）：`serialwrap-minicom` 的預設流程——哨兵沒人開、另一個 console 有人開著。release 依 L1 關閉
-/// 哨兵、保留有人開著的 console；收回時保留者裡沒有 internal 哨兵，新開的哨兵要登記（不得丟棄），否則 session 在 READY
-/// 卻沒有 primary 哨兵，保留者離開後 vtty 變成 null。新哨兵是 primary（與 release 前的組成相同：哨兵 primary、保留者不是），
-/// 排在保留者之後；保留者怎麼離開都不影響 vtty（審查 V053-145f59a-1、-2）。
+/// L4：`serialwrap-minicom` 的預設流程——哨兵沒人開（但它是 `session list` 的 vtty）、router 自己 attach 的 console 有人開著。
+/// 只要有人開著任一個 console，哨兵就一起保留：release、RELEASED 期間與收回後 vtty 都不變，不另建哨兵。過了 grace 的
+/// `console_list` 不得清掉它；保留者正常離開後 vtty 仍有效（審查 V053-fbf0baa-1、V053-145f59a-1）。
 #[test]
-fn l4_unheld_sentinel_with_held_console_registers_new_sentinel_on_reclaim() {
+fn l4_unheld_sentinel_kept_with_held_console_vtty_unchanged() {
     let mut h = ready_with_sentinel();
     h.attach_pty_console("c1", true);
     h.advance(Duration::from_secs(3));
     rpc_scan(&mut h, Some(&["/dev/pts/101"]));
+    let before = vtty(&mut h);
+    assert_eq!(before, PyValue::from(SENTINEL_PTS));
+    let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert_eq!(keep_of(&phase1), Some(vec![SENTINEL_CID.to_string(), "c1".to_string()]));
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(0)));
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(2)));
+    assert_eq!(vtty(&mut h), before, "RELEASED 期間 vtty 不變");
+
+    let (rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
+    let fx = bridge_with_sentinel(&mut h, 9_002, "/dev/pts/91", "sentinel0002");
+    recv_ok(&rx);
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleDiscard { token: 9_002 })), 1, "沿用原本的哨兵");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleAdopt { .. } | Effect::ConsoleClose { .. })), 0);
+    login_ready(&mut h);
+    h.deliver_input_barrier(Vec::new());
+    let (rows, primary) = console_rows(&h);
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec![SENTINEL_CID, "c1"]);
+    assert_eq!(primary.as_deref(), Some(SENTINEL_CID));
+    assert_eq!(vtty(&mut h), before, "收回後 vtty 與 release 前相同");
+    assert_eq!(h.core.active_lease().expect("收回後重建 human lease").owner, "human:c1", "操作權交還原本的 console（L5）");
+
+    h.advance(Duration::from_secs(3));
+    rpc_scan(&mut h, Some(&["/dev/pts/101"]));
+    let (rx, fx) = h.rpc_deferred(SessionRequest::ConsoleList);
+    recv_ok(&rx);
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { .. })), 0, "哨兵不得被當成過期 console 清掉");
+    assert_eq!(console_list_labels(&mut h), vec!["c1".to_string(), "primary".to_string()]);
+
+    let resp = h.rpc(SessionRequest::ConsoleDetach { client_id: "c1".into() }).unwrap();
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    assert_eq!(h.core.state(), SessionState::Ready);
+    assert_eq!(vtty(&mut h), before);
+    assert_eq!(console_list_labels(&mut h), vec!["primary".to_string()]);
+}
+
+/// L4 邊界（審查 V053-fbf0baa-1）：哨兵在 release 之前就被 `console-detach` 移除，保留者裡沒有 internal 哨兵。收回時新開的
+/// 哨兵要登記（不得丟棄）並接手 primary，否則 session 在 READY 卻沒有哨兵，保留者離開後 vtty 變成 null。
+#[test]
+fn l4_sentinel_detached_before_release_registers_new_sentinel_on_reclaim() {
+    let mut h = ready_with_sentinel();
+    h.attach_pty_console("c1", true);
+    let resp = h.rpc(SessionRequest::ConsoleDetach { client_id: SENTINEL_CID.into() }).unwrap();
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    h.advance(Duration::from_secs(3));
+    rpc_scan(&mut h, Some(&["/dev/pts/101"]));
     let (reply, _, _) = release_full(&mut h, "agent:t", PyValue::Null);
-    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(1)), "沒人開著的哨兵照舊關閉");
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(0)));
     assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(1)));
     assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"));
 
@@ -448,7 +492,7 @@ fn l4_unheld_sentinel_with_held_console_registers_new_sentinel_on_reclaim() {
 }
 
 /// L6（審查 V053-145f59a-2）：收回後保留者不經 `console-detach` 就消失（minicom 被關掉），由 hub 掃描回收：`session list`
-/// 的 vtty 仍指向存在的新哨兵，不會停在已消失的路徑。
+/// 的 vtty 仍指向一起保留的哨兵，不會停在已消失的路徑。
 #[test]
 fn l6_retained_console_reaped_after_reclaim_leaves_live_vtty() {
     let mut h = ready_with_sentinel();
@@ -469,10 +513,10 @@ fn l6_retained_console_reaped_after_reclaim_leaves_live_vtty() {
     }
     assert_eq!(closed, 1, "沒人開著的保留者由 hub 掃描回收");
     let (rows, primary) = console_rows(&h);
-    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["sentinel0002"]);
-    assert_eq!(primary.as_deref(), Some("sentinel0002"));
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec![SENTINEL_CID]);
+    assert_eq!(primary.as_deref(), Some(SENTINEL_CID));
     assert_eq!(h.core.state(), SessionState::Ready);
-    assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/91"), "vtty 指向仍存在的 primary");
+    assert_eq!(vtty(&mut h), PyValue::from(SENTINEL_PTS), "vtty 指向仍存在的 primary");
 }
 
 /// L8 邊界（審查 V053-fbf0baa-1 的修法只限 release 收回）：clear 時保留的 console 裡沒有 internal 哨兵（哨兵先前已被
@@ -611,7 +655,8 @@ fn l1_two_held_consoles_retained_in_order() {
     assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(3)));
 }
 
-/// L1：一個有人、一個沒人（含沒人開著的 internal 哨兵）：只保留有人的；primary 轉給保留者；計數只算真的關掉的。
+/// L1：一個有人、一個沒人：保留有人的，以及作為 `session list` vtty 的 internal 哨兵（即使它沒人開著）；沒人開著的其他
+/// console 照舊關閉，計數只算真的關掉的。
 #[test]
 fn l1_held_kept_unheld_closed() {
     let mut h = ready_with_sentinel();
@@ -622,13 +667,13 @@ fn l1_held_kept_unheld_closed() {
     rpc_scan(&mut h, Some(&["/dev/pts/102"]));
     assert_eq!(h.core.human_console().consoles.len(), 3);
     let (reply, phase1, _) = release_full(&mut h, "agent:t", PyValue::Null);
-    assert_eq!(keep_of(&phase1), Some(vec!["c1".to_string()]));
+    assert_eq!(keep_of(&phase1), Some(vec![SENTINEL_CID.to_string(), "c1".to_string()]));
     let (rows, primary) = console_rows(&h);
-    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["c1"]);
-    assert_eq!(primary.as_deref(), Some("c1"));
-    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(2)));
-    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(1)));
-    assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/102"));
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec![SENTINEL_CID, "c1"]);
+    assert_eq!(primary.as_deref(), Some(SENTINEL_CID));
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(1)));
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(2)));
+    assert_eq!(vtty(&mut h), PyValue::from(SENTINEL_PTS));
     assert_eq!(h.core.retained_human_owner(), None, "owner 的 console 已關閉，不保留 human lease");
 }
 
@@ -783,7 +828,7 @@ fn l5_old_lease_invalid_and_raw_owner_restored_on_same_console() {
 // ---------------- L6：RELEASED 期間人離開 minicom ----------------
 
 /// L6：RELEASED 期間人離開 minicom，hub 掃描照一般規則（`reap_stale_consoles`）回收；全部離開後 attach 的行為與今天相同：
-/// 建新的哨兵、不要求輸入屏障、不再丟棄輸入，回應與 L7（沒人開著）的基線逐位元組相同。
+/// 關閉一起保留而沒人開著的哨兵、建新的哨兵、不要求輸入屏障、不再丟棄輸入，回應與 L7（沒人開著）的基線逐位元組相同。
 #[test]
 fn l6_all_leave_while_released_then_attach_same_as_today() {
     let mut h = ready_with_sentinel();
@@ -791,18 +836,19 @@ fn l6_all_leave_while_released_then_attach_same_as_today() {
     h.advance(Duration::from_secs(3));
     rpc_scan(&mut h, Some(&["/dev/pts/101"]));
     let (reply, _, _) = release_full(&mut h, "agent:t", PyValue::Null);
-    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(1)));
-    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(1)), "沒人開著的哨兵照舊關閉");
+    assert_eq!(reply.get("retained_consoles"), Some(&PyValue::from(2)));
+    assert_eq!(reply.get("closed_consoles"), Some(&PyValue::from(0)));
     assert_eq!(h.core.retained_human_owner(), Some("human:c1"));
 
     // c1 的 minicom 結束：下一次 hub 掃描看不到 holder，照一般規則回收（RELEASED 時沒有 interactive owner 可保護）。
     let fx = h.scan(Some(&[]));
     assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { client_id } if client_id == "c1")), 1);
-    assert!(h.core.human_console().consoles.is_empty());
-    assert_eq!(vtty(&mut h), PyValue::Null, "沒有保留的 console 時 vtty 為 null");
+    assert_eq!(h.core.human_console().consoles.keys().collect::<Vec<_>>(), vec![SENTINEL_CID], "哨兵不由掃描回收");
+    assert_eq!(vtty(&mut h), PyValue::from(SENTINEL_PTS));
 
     let (rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
     let fx = bridge_with_sentinel(&mut h, 9_002, "/dev/pts/91", "sentinel0002");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { client_id } if client_id == SENTINEL_CID)), 1);
     assert_eq!(
         count(&fx, |e| matches!(e, Effect::ConsoleAdopt { client_id, .. } if client_id == "sentinel0002")),
         1,
@@ -858,10 +904,10 @@ fn l6_leave_and_reopen_same_pts_kept() {
     assert_eq!(vtty(&mut h), PyValue::from(SENTINEL_PTS));
 }
 
-/// L6：保留的哨兵在 RELEASED 期間沒人開了（掃描只更新 peer 判定）：attach 時依最新判定關閉，照今天的行為登記新哨兵；
-/// 同時保留的另一個有人開著的 console 照常沿用，primary 與 vtty 為新哨兵（排在它之後，審查 V053-145f59a-1、-2）。
+/// L6：保留的哨兵在 RELEASED 期間沒人開了（掃描只更新 peer 判定），另一個 console 仍有人開著：收回時哨兵一起沿用，
+/// primary 與 vtty 不變，不另建哨兵（審查 V053-145f59a-1、-2）。
 #[test]
-fn l6_sentinel_left_while_released_closed_at_attach() {
+fn l6_sentinel_left_while_released_kept_with_other_held_console() {
     let mut h = ready_with_sentinel();
     h.attach_pty_console("c1", true);
     h.scan(Some(&[SENTINEL_PTS, "/dev/pts/101"]));
@@ -873,17 +919,13 @@ fn l6_sentinel_left_while_released_closed_at_attach() {
     let (rx, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
     let fx = bridge_with_sentinel(&mut h, 9_002, "/dev/pts/91", "sentinel0002");
     recv_ok(&rx);
-    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { client_id } if client_id == SENTINEL_CID)), 1);
-    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleDiscard { .. })), 0, "保留者沒有哨兵時新哨兵不丟棄");
-    assert_eq!(
-        count(&fx, |e| matches!(e, Effect::ConsoleAdopt { client_id, .. } if client_id == "sentinel0002")),
-        1
-    );
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleDiscard { token: 9_002 })), 1);
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { .. } | Effect::ConsoleAdopt { .. })), 0);
     login_ready(&mut h);
     let (rows, primary) = console_rows(&h);
-    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["c1", "sentinel0002"]);
-    assert_eq!(primary.as_deref(), Some("sentinel0002"));
-    assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/91"));
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec![SENTINEL_CID, "c1"]);
+    assert_eq!(primary.as_deref(), Some(SENTINEL_CID));
+    assert_eq!(vtty(&mut h), PyValue::from(SENTINEL_PTS));
 }
 
 // ---------------- L8：其他停止路徑的 console 處理 ----------------

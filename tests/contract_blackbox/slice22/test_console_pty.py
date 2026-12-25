@@ -421,7 +421,8 @@ def test_vtty_stable_across_recover(console_daemon) -> None:
 
 @pytest.mark.rust_only
 def test_release_closes_consoles_before_reply(console_daemon) -> None:
-    """release 在回覆前關閉沒人開著的 console；外部仍開著的 PTY console 保留（Rust 0.5.3 起，BC-39，issue 329）。
+    """沒有人開著 console 時 release 在回覆前全部關閉；外部仍開著任一個 PTY console 時，它與 primary 一起保留、vtty 不變
+    （Rust 0.5.3 起，BC-39，issue 329）。
 
     只比 Rust：Python 0.4.x 基線照舊在 release 時關閉所有 console（基線不改），與 BC-39 的保留規則不同，兩版無法對照；
     nodeid 沿用（L1 鎖）。沒人開著的 primary 以 devpts 節點在回覆前消失判定已關閉（開 fd 觀察會讓它變成有人開著）。
@@ -429,19 +430,29 @@ def test_release_closes_consoles_before_reply(console_daemon) -> None:
     d, _target = console_daemon
     primary = d._session("COM0")["vtty"]
     assert primary and os.path.exists(primary), primary
+    count = d._session("COM0")["console_count"]
+    r = d.sw("device", "release", "--selector", "COM0")
+    assert r["ok"] is True and r["closed_consoles"] == count and "retained_consoles" not in r, r
+    assert not os.path.exists(primary), "沒人開著的 console 在 release 回覆前已關閉"
+    r = d.sw("device", "attach", "--selector", "COM0")
+    assert r["ok"] is True, r
+    d.wait_state("COM0", "READY")
+
+    primary = d._session("COM0")["vtty"]
+    assert primary and os.path.exists(primary), primary
     a1 = d.sw("session", "console-attach", "--selector", "COM0", "--label", "h1")
     fd1 = open_vtty(a1["vtty"])
     try:
         count = d._session("COM0")["console_count"]
         r = d.sw("device", "release", "--selector", "COM0")
-        assert r["ok"] is True and r["closed_consoles"] == count - 1 and r["retained_consoles"] == 1, r
-        assert not os.path.exists(primary), "沒人開著的 primary 在 release 回覆前已關閉"
+        assert r["ok"] is True and r["closed_consoles"] == 0 and r["retained_consoles"] == count, r
+        assert os.path.exists(primary), "有人開著任一個 console 時 primary 一起保留"
         assert os.path.exists(a1["vtty"]), "外部開著的 console 保留"
         notice = read_until(fd1, "釋出".encode(), 3.0)
         assert "釋出".encode() in notice, notice
         session = d._session("COM0")
         assert session["state"] == "RELEASED"
-        assert session["vtty"] == a1["vtty"], session
+        assert session["vtty"] == primary, session
     finally:
         os.close(fd1)
 
