@@ -237,9 +237,15 @@ fn run_line(shell: &Arc<Mutex<FakeShell>>, line: &str) -> String {
     let text = sh.rx_text_from(before);
     let echo = format!("{line}\r\n");
     let body = text.strip_prefix(&echo).unwrap_or(&text);
-    let body = body.strip_suffix("# ").unwrap_or(body);
+    // issue 441：FakeShell 刻意不回 prompt（例如 pull 停在傳輸中途）時，peer 也不補 prompt。
+    let (body, prompt) = match body.strip_suffix("# ") {
+        Some(body) => (body, true),
+        None => (body, false),
+    };
     let mut s = body.replace("\r\n", "\n").replace('\n', "\r\n");
-    s.push_str(PEER_PROMPT);
+    if prompt {
+        s.push_str(PEER_PROMPT);
+    }
     s
 }
 
