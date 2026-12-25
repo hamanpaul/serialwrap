@@ -149,6 +149,11 @@ fn human_priority_when_minicom_opens_later(r: &ServiceRig) -> Vec<String> {
         seen.contains(&b'Q')
     });
     trace.push("回放 Q".to_string());
+    // device 收到 Q 之後，writer 的完成回報才讓 actor 結算 replay hold（D-22(3)），之前 `foreground_busy` 仍為 true；
+    // 這段窗口與 console 掃描無關，兩種 rig 都會遇到。等 hold 結算再觀察，結算不了（真回歸）會在這裡逾時。
+    wait_for("回放 hold 結算", || {
+        r.session("COM0").and_then(|st| st.get("foreground_busy").cloned()) == Some(PyValue::Bool(false))
+    });
     trace.push(observe(r));
     trace
 }
