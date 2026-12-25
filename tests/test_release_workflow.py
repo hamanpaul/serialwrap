@@ -1221,3 +1221,169 @@ def test_g4_windows_backfill_succeeds_when_all_required_assets_present_and_verif
         "serialwrap-0.5.3-windows-x86_64-debug.zip",
     ):
         assert f"  {name}\n" in sums and (release / name).is_file()
+
+
+# ---- G5：舊 tag 補傳依該版自己的規則，不支援版本於開頭拒絕並寫明最舊可補傳版本 ----
+
+
+def _extract_git_tag_tree(tag: str, dest: Path) -> Path:
+    """從本 repo 的真實 tag 匯出隔離來源樹（供 G5 驗證 v0.5.0／v0.5.2 實際檔案結構）。"""
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "archive", "--format=tar", tag],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    with tarfile.open(fileobj=subprocess.io.BytesIO(archive.stdout) if hasattr(subprocess, "io") else __import__("io").BytesIO(archive.stdout)) as tar:
+        tar.extractall(dest, filter="data")
+    return dest
+
+
+def _run_backfill_plan(tag: str, source_root: Path, github_env: Path | None = None) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        os.environ.get("PYTHON", "python3"),
+        str(REPO_ROOT / "scripts/rust/release_assets.py"),
+        "backfill-plan",
+        "--tag", tag,
+        "--source-root", str(source_root),
+    ]
+    if github_env is not None:
+        cmd.extend(["--github-env", str(github_env)])
+    return subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False)
+
+
+@pytest.mark.process_rpc
+def test_g5_backfill_rejects_unsupported_older_version_naming_minimum_version(tmp_path: Path) -> None:
+    """G5：低於最舊可補傳版本（v0.5.0）的舊 tag 在開頭即拒絕，且錯誤訊息寫明最舊可補傳版本 v0.5.0。"""
+    src = tmp_path / "v0.4.1"
+    src.mkdir()
+    (src / "VERSION").write_text("0.4.1\n", encoding="utf-8")
+    res = _run_backfill_plan("v0.4.1", src)
+    assert res.returncode == 1, f"v0.4.1 必須被 backfill-plan 拒絕（rc={res.returncode}）：{res.stderr}"
+    assert "v0.5.0" in res.stderr, f"拒絕訊息必須寫明最舊可補傳的版本 v0.5.0：{res.stderr}"
+
+
+@pytest.mark.process_rpc
+def test_g5_v050_backfill_uses_own_rules_without_com0com_or_v053_checks(tmp_path: Path) -> None:
+    """G5（v0.5.0）：v0.5.0 補傳使用該版自己的建包器（無 com0com、無符號資產、無 0.5.3 授權／引擎檢查），並能完成舊格式上傳核對。"""
+    src = _extract_git_tag_tree("v0.5.0", tmp_path / "src-050")
+    gh_env = tmp_path / "github_env"
+    res = _run_backfill_plan("v0.5.0", src, github_env=gh_env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    plan = json.loads(res.stdout)
+    assert plan["version"] == "0.5.0"
+    assert plan["min_backfill_version"] == "0.5.0"
+    assert plan["use_source_scripts"] is True
+    assert plan["has_com0com"] is False
+    assert plan["has_symbols"] is False
+    assert plan["has_linux_xz"] is False
+    assert plan["requires_v053_checks"] is False
+    assert plan["required_linux_assets"] == ["serialwrap-0.5.0-linux-x86_64.tar.gz"]
+    assert plan["windows_assets"] == ["serialwrap-0.5.0-windows-x86_64.zip"]
+    env_text = gh_env.read_text(encoding="utf-8")
+    assert "BACKFILL_HAS_COM0COM=false\n" in env_text
+    assert "BACKFILL_HAS_SYMBOLS=false\n" in env_text
+    assert "BACKFILL_USE_SOURCE_SCRIPTS=true\n" in env_text
+
+    # 實跑 upload 步驟：v0.5.0 僅有 Linux tar.gz，上傳 Windows zip（不要求 xz 與 debug）。
+    up_res, release, _ = _stage_upload_work(
+        tmp_path / "up-050",
+        version="0.5.0",
+        include_linux_gz=True,
+        include_linux_xz=False,
+        include_linux_debug=False,
+        list_linux_gz_row=True,
+        list_linux_xz_row=False,
+        list_linux_debug_row=False,
+    )
+    assert up_res.returncode == 0, up_res.stdout + up_res.stderr
+    assert (release / "serialwrap-0.5.0-windows-x86_64.zip").is_file()
+    assert not (release / "serialwrap-0.5.0-windows-x86_64-debug.zip").exists()
+
+
+@pytest.mark.process_rpc
+def test_g5_v052_backfill_uses_own_rules_without_v053_license_or_symbol_requirements(tmp_path: Path) -> None:
+    """G5（v0.5.2）：v0.5.2 沒有 0.5.3 的 THIRD-PARTY-LICENSES-windows.txt，補傳改走該版建包器（含 com0com、無符號與 xz）。"""
+    src = _extract_git_tag_tree("v0.5.2", tmp_path / "src-052")
+    assert not (src / "packaging/third-party/THIRD-PARTY-LICENSES-windows.txt").exists()
+    gh_env = tmp_path / "github_env"
+    res = _run_backfill_plan("v0.5.2", src, github_env=gh_env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    plan = json.loads(res.stdout)
+    assert plan["version"] == "0.5.2"
+    assert plan["use_source_scripts"] is True
+    assert plan["has_com0com"] is True
+    assert plan["has_symbols"] is False
+    assert plan["has_linux_xz"] is False
+    assert plan["requires_v053_checks"] is False
+    assert plan["required_linux_assets"] == ["serialwrap-0.5.2-linux-x86_64.tar.gz"]
+    assert plan["windows_assets"] == ["serialwrap-0.5.2-windows-x86_64.zip"]
+    env_text = gh_env.read_text(encoding="utf-8")
+    assert "BACKFILL_HAS_COM0COM=true\n" in env_text
+    assert "BACKFILL_HAS_SYMBOLS=false\n" in env_text
+    assert "BACKFILL_USE_SOURCE_SCRIPTS=true\n" in env_text
+
+    # 實跑 upload 步驟：v0.5.2 僅有 Linux tar.gz，上傳 Windows zip。
+    up_res, release, _ = _stage_upload_work(
+        tmp_path / "up-052",
+        version="0.5.2",
+        include_linux_gz=True,
+        include_linux_xz=False,
+        include_linux_debug=False,
+        list_linux_gz_row=True,
+        list_linux_xz_row=False,
+        list_linux_debug_row=False,
+    )
+    assert up_res.returncode == 0, up_res.stdout + up_res.stderr
+    assert (release / "serialwrap-0.5.2-windows-x86_64.zip").is_file()
+    assert not (release / "serialwrap-0.5.2-windows-x86_64-debug.zip").exists()
+
+
+@pytest.mark.process_rpc
+def test_g5_v053_backfill_enforces_v053_rules_and_workflow_routes_by_backfill_plan(tmp_path: Path) -> None:
+    """G5（v0.5.3）：0.5.3 啟用授權、符號與 xz 規則，缺 0.5.3 授權檔在開頭拒絕；workflow 依 backfill-plan 分流。"""
+    src = tmp_path / "src-053"
+    (src / "packaging" / "com0com").mkdir(parents=True)
+    (src / "packaging" / "third-party").mkdir(parents=True)
+    (src / "contracts").mkdir(parents=True)
+    (src / "VERSION").write_text("0.5.3\n", encoding="utf-8")
+    (src / "packaging/com0com/PROVENANCE.json").write_text("{}", encoding="utf-8")
+    (src / "contracts/release_manifest.schema.json").write_text("{}", encoding="utf-8")
+    # 缺 THIRD-PARTY-LICENSES-windows.txt 時 0.5.3 在開頭就被拒絕
+    missing_lic = _run_backfill_plan("v0.5.3", src)
+    assert missing_lic.returncode == 1 and "THIRD-PARTY-LICENSES-windows.txt" in missing_lic.stderr
+
+    (src / "packaging/third-party/THIRD-PARTY-LICENSES-windows.txt").write_text("ok\n", encoding="utf-8")
+    gh_env = tmp_path / "github_env"
+    res = _run_backfill_plan("v0.5.3", src, github_env=gh_env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    plan = json.loads(res.stdout)
+    assert plan["version"] == "0.5.3"
+    assert plan["use_source_scripts"] is False
+    assert plan["has_com0com"] is True
+    assert plan["has_symbols"] is True
+    assert plan["has_linux_xz"] is True
+    assert plan["requires_v053_checks"] is True
+    assert plan["required_linux_assets"] == [
+        "serialwrap-0.5.3-linux-x86_64.tar.gz",
+        "serialwrap-0.5.3-linux-x86_64.tar.xz",
+        "serialwrap-0.5.3-linux-x86_64-debug.tar.gz",
+    ]
+    assert plan["windows_assets"] == [
+        "serialwrap-0.5.3-windows-x86_64.zip",
+        "serialwrap-0.5.3-windows-x86_64-debug.zip",
+    ]
+
+    # 驗證 release.yml 確實呼叫 backfill-plan 並依版本結果分流 com0com、建包器與 smoke 腳本。
+    verify_run = _win_step("verify-version")["run"]
+    assert "backfill-plan" in verify_run
+    com0com_step = _win_step("download-com0com")
+    assert "BACKFILL_HAS_COM0COM" in str(com0com_step.get("if", ""))
+    mkbundle_run = _win_step("mkbundle")["run"]
+    assert "BACKFILL_HAS_SYMBOLS" in mkbundle_run
+    assert "BACKFILL_HAS_COM0COM" in mkbundle_run
+    assert "Join-Path $env:SOURCE_DIR 'scripts\\rust\\mkbundle-windows.ps1'" in mkbundle_run
+    smoke_run = _win_step("smoke")["run"]
+    assert "BACKFILL_USE_SOURCE_SCRIPTS" in smoke_run
+    assert "Join-Path $env:SOURCE_DIR 'scripts\\rust\\smoke-windows-bundle.ps1'" in smoke_run
