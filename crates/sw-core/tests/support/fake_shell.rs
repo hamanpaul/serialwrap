@@ -55,6 +55,8 @@ pub struct ShellCaps {
     /// issue 441：log 洪流 `(cmd_id 後綴, 文字)`：最近一筆命令的 cmd_id 以該後綴結尾、且待釋出的命令輸出已全部進 RX
     /// 之後，每次 `wait_for_regex_from` 都在 RX 追加這段文字。
     pub log_per_wait: Option<(&'static str, String)>,
+    /// issue 441：`log_per_wait` 改為每 n 次洪流等待才追加一次（週期性出現的輸出）；`None` 為每次都追加。
+    pub log_period_waits: Option<usize>,
     /// issue 441：第 n 次（1 起算）`wait_for_regex_from` 回 `TxRejected`（等待被取消）。
     pub reject_wait_on_n: Option<(usize, TxRejection)>,
 }
@@ -86,6 +88,7 @@ impl ShellCaps {
             pull_preamble: None,
             pull_interleave: None,
             log_per_wait: None,
+            log_period_waits: None,
             reject_wait_on_n: None,
         }
     }
@@ -130,6 +133,8 @@ pub struct FakeShell {
     pub now_ns: u64,
     /// issue 441：待釋出的命令輸出最後一次被清空（最後一個字元進 RX）時的虛擬時間。
     pub pending_drained_at_ns: Option<u64>,
+    /// `log_per_wait` 洪流期間（待釋出的命令輸出已全部進 RX）經過的等待次數。
+    flood_waits: usize,
     /// 目前這一行命令不回 prompt（`run` 內設定，`execute` 讀取後清除）。
     suppress_prompt: bool,
 }
@@ -151,6 +156,7 @@ impl FakeShell {
             wait_calls: 0,
             now_ns: 0,
             pending_drained_at_ns: None,
+            flood_waits: 0,
             suppress_prompt: false,
         }
     }
@@ -566,7 +572,10 @@ impl TransferPort for FakeShell {
         if let Some((suffix, log)) = self.caps.log_per_wait.clone() {
             let flooding = self.cmd_ids.last().is_some_and(|id| id.ends_with(suffix));
             if flooding && self.pending.is_empty() {
-                self.append_rx(&log);
+                self.flood_waits += 1;
+                if self.caps.log_period_waits.is_none_or(|k| self.flood_waits % k == 0) {
+                    self.append_rx(&log);
+                }
             }
         }
         let hit = re.search(&self.rx_text_from(from_offset)).is_some();

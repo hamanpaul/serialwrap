@@ -869,3 +869,86 @@ fn bc46_p5_cancel_after_old_total_limit_aborts_at_that_wait() {
         assert!(files.get("blob.bin").is_none());
     }
 }
+
+// ── issue 441 第 2 輪（審查 V053-39a5ea6-1）：接收階段另有總上限 max(N, 600 s) ──
+//
+// 閒置計時只在沒有有效進展時倒數。來源不會結束（例如 `/dev/zero`），或傳到一半停住、之後週期性出現形如 base64 的行
+// 時，每次都算進展：沒有總上限就永遠不結束，本地緩衝無上限成長，前景槽一直被占住（修正前在 N 秒就結束）。總上限
+// 以同一套輪詢片段自送出 pull 起累計，到達即回 TRANSFER_TIMEOUT；取 max(N, daemon 回覆上限 600 s)，不比修正前的
+// 總時限 N 早結束。
+//
+// 測試以 `reject_wait_on_n` 當保險絲：上限失效時，引擎在保險絲那次等待被取消而回 Err，測試以紅燈失敗，不會卡住。
+
+/// daemon 端 file.* 的回覆上限（`sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S`）。
+const REPLY_CAP: Duration = Duration::from_secs(600);
+
+/// 涵蓋 `d` 所需的輪詢片段數。
+fn slices_in(d: Duration) -> usize {
+    (ns_of(d) / SLICE_NS) as usize
+}
+
+/// 形如 base64 的不結束來源（`base64 < /dev/zero`）：每次輪詢（250 ms）37 行 76 字元＝2849 字元，接近 115200 的速率。
+fn endless_zero_b64() -> String {
+    format!("{}\n", "A".repeat(76)).repeat(37)
+}
+
+/// 跑一次永遠不回 prompt 的 pull，保險絲設在第 `fuse` 次等待；回（結果 JSON, shell, 本地檔）。
+fn run_pull_with_fuse(mut caps: ShellCaps, timeout: Duration, fuse: usize) -> (String, FakeShell, MemFiles) {
+    caps.reject_wait_on_n = Some((fuse, rej(RejectReason::Cancelled, 0)));
+    let (r, sh, files) = run_pull(caps, Some(&data_n(256 * 1024)), |p| p.timeout = timeout);
+    match r {
+        Ok(d) => (j(d), sh, files),
+        Err(e) => panic!(
+            "接收階段沒有在總上限結束：第 {} 次等待（虛擬 {} ns）撞到保險絲：{e:?}",
+            sh.wait_calls, sh.now_ns
+        ),
+    }
+}
+
+#[test]
+fn bc46_cap_endless_base64_source_times_out_at_reply_cap() {
+    let mut caps = uart_caps();
+    // pull 只輸出 BEGIN，之後每次輪詢都湧入形如內容的行，永遠沒有 END 與 prompt。
+    caps.pull_stall_after_lines = Some(0);
+    caps.log_per_wait = Some(("-b64", endless_zero_b64()));
+    let cap_slices = slices_in(REPLY_CAP);
+    let (r, sh, files) = run_pull_with_fuse(caps, IDLE_N, 1 + cap_slices + 200);
+    assert_eq!(r, TIMEOUT_JSON);
+    assert_eq!(sh.now_ns, ns_of(REPLY_CAP), "自送出 pull 起 600 s 回 TRANSFER_TIMEOUT");
+    assert_eq!(sh.wait_calls, 1 + cap_slices, "probe 一次，之後每 250 ms 一次直到上限");
+    assert_eq!(sh.cmd_ids(), ["ft-eeeeeeee-probe", "ft-eeeeeeee-b64"], "不送 md5");
+    assert!(files.get("blob.bin").is_none());
+}
+
+#[test]
+fn bc46_cap_stall_then_periodic_base64_like_line_times_out_at_reply_cap() {
+    // 約 20 s 的內容（3000 行 × 77 字元）後停住；之後每 20 s（短於 N＝30 s）出現一行形如 base64 的其他輸出。
+    for line in ["deadbeef\n", "QUJDREVG\n"] {
+        let mut caps = uart_caps();
+        caps.pull_stall_after_lines = Some(3000);
+        caps.log_per_wait = Some(("-b64", line.to_string()));
+        caps.log_period_waits = Some(slices_in(Duration::from_secs(20)));
+        let cap_slices = slices_in(REPLY_CAP);
+        let (r, sh, files) = run_pull_with_fuse(caps, IDLE_N, 1 + cap_slices + 200);
+        assert_eq!(r, TIMEOUT_JSON, "{line:?}");
+        let last = sh.pending_drained_at_ns.expect("停住前的內容已全部抵達");
+        assert!(last > ns_of(IDLE_N) / 2, "{line:?}：前提：停住前已傳送一段時間（{last} ns）");
+        assert_eq!(sh.now_ns, ns_of(REPLY_CAP), "{line:?}：自送出 pull 起 600 s 回 TRANSFER_TIMEOUT");
+        assert!(files.get("blob.bin").is_none(), "{line:?}");
+    }
+}
+
+#[test]
+fn bc46_cap_not_shorter_than_n() {
+    // N 大於 daemon 回覆上限時，總上限取 N：不比修正前的總時限早結束。
+    let n = Duration::from_secs(900);
+    let mut caps = uart_caps();
+    caps.pull_stall_after_lines = Some(0);
+    caps.log_per_wait = Some(("-b64", endless_zero_b64()));
+    let cap_slices = slices_in(n);
+    let (r, sh, files) = run_pull_with_fuse(caps, n, 1 + cap_slices + 200);
+    assert_eq!(r, TIMEOUT_JSON);
+    assert_eq!(sh.now_ns, ns_of(n), "N＝900 s：自送出 pull 起 900 s 回 TRANSFER_TIMEOUT");
+    assert_eq!(sh.wait_calls, 1 + cap_slices);
+    assert!(files.get("blob.bin").is_none());
+}
