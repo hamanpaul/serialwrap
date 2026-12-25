@@ -1777,7 +1777,8 @@ pub fn teardown_hub(hub: &sw_core::human_console::hub::HubHandle) {
     }
 }
 
-const RIG_WAIT: Duration = Duration::from_secs(5);
+/// 測試決定性（二）T2：無進展停滯上限須 ≥ 10 秒；插樁下大視窗正規掃描單次可逾 5 秒，故設 30 秒。
+const RIG_WAIT: Duration = Duration::from_secs(30);
 /// [`RigDeadline`] 讀取進展鍵、以及同步請求等待回覆的切片長度。
 const RIG_PROGRESS_POLL: Duration = Duration::from_millis(20);
 
@@ -2616,7 +2617,7 @@ impl ActorRig {
 
     /// [`RigDeadline`] 的進展鍵：假時鐘、actor 已分派的事件數（`Request` 扣除本測試台自己完成的同步請求，輪詢本身
     /// 不算進展）、RX 交付與 op 完成數、假裝置的 TX／RX 位元組數、WAL 序號。任一變動即視為仍有進展。
-    fn progress_key(&self) -> Vec<u64> {
+    pub fn progress_key(&self) -> Vec<u64> {
         let probe = &self.actor.probe;
         let mut key = vec![
             self.clock.mono_ns(),

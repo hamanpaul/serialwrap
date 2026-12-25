@@ -4,11 +4,15 @@
 #![cfg(feature = "test-fakes")]
 mod support;
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use support::*;
 use sw_core::session_core::SessionRequest;
 use sw_proto::pyjson::PyValue;
+
+/// 本檔的實時延遲測試串行執行，避免 1 MiB/s 輸入洪流測試與 10 ms 按鍵回顯 SLO 測試在同一 binary 內互搶 CPU。
+static LATENCY_SERIAL: Mutex<()> = Mutex::new(());
 
 fn p99(mut v: Vec<Duration>) -> Duration {
     v.sort();
@@ -48,6 +52,7 @@ fn echo_sample(
 
 #[test]
 fn console_keystroke_echo_p99_under_10ms() {
+    let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let c1 = rig.attach_pty_console("c1");
     rig.dev.set_loopback(true); // DUT 端收到的每個 byte 立即回送為 RX
@@ -95,6 +100,7 @@ fn console_echo_sample_rejects_local_echo() {
 
 #[test]
 fn console_input_flood_keeps_control_latency() {
+    let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let c1 = rig.attach_pty_console("c1");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

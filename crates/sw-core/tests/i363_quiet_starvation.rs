@@ -45,8 +45,10 @@ const Q_1200: u64 = 583_333_333;
 /// 飢餓上限（DEC-02 乙）：500 ms，且不小於 2Q；上列鮑率中只有 1200 由 2Q 決定。
 const CAP: u64 = 500 * MS;
 const READY_PROMPT: &str = "root@t:/# ";
-/// 等待明確事件的安全網（不是判定依據）。
-const SAFETY: Duration = Duration::from_secs(30);
+/// 等待明確事件的總安全網上限（測試決定性（二）T2：以 SETTLE_HARD_LIMIT 為硬上限，非判定依據）。
+const SAFETY: Duration = sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+/// 自最後一次觀察到進展起算的停滯安全網（不小於 10 秒；總計仍受 `SAFETY` 約束）。
+const STALL_WAIT: Duration = Duration::from_secs(30);
 
 /// 每一批分類事件的 hook 型別：（是否有合格候選, 快照）。
 type BatchHook = Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>;
@@ -208,7 +210,10 @@ impl Rig {
     /// 等到以 `suffix` 結尾的批次完成分類；等待者停在該批（尚未提交），回傳是否有合格候選。
     fn wait_batch(&mut self, suffix: &[u8]) -> bool {
         let suffix = String::from_utf8(suffix.to_vec()).expect("測試刺激為 UTF-8");
-        let deadline = Instant::now() + SAFETY;
+        let started = Instant::now();
+        let hard = started + SAFETY;
+        let mut stall = (started + STALL_WAIT).min(hard);
+        let mut last = self.h.progress_key();
         loop {
             match self.seen.recv_timeout(Duration::from_millis(20)) {
                 Ok((classified, text)) => {
@@ -217,10 +222,19 @@ impl Rig {
                         return classified;
                     }
                     self.release();
+                    let now = Instant::now();
+                    stall = (now + STALL_WAIT).min(hard);
+                    last = self.h.progress_key();
                 }
                 Err(_) => {
                     self.fail_if_finished("該批的靜置分類事件");
-                    assert!(Instant::now() < deadline, "等待批次分類逾時：{suffix:?}");
+                    let now = Instant::now();
+                    let cur = self.h.progress_key();
+                    if cur != last {
+                        last = cur;
+                        stall = (now + STALL_WAIT).min(hard);
+                    }
+                    assert!(now < stall && now < hard, "等待批次分類逾時：{suffix:?}");
                 }
             }
         }
@@ -249,19 +263,32 @@ impl Rig {
 
     /// 等下一個靜置事件；命令提早結束或在此之前就採用者直接失敗。
     fn wait_event(&self, wanted: LineQuietEvent) {
-        let deadline = Instant::now() + SAFETY;
+        let started = Instant::now();
+        let hard = started + SAFETY;
+        let mut stall = (started + STALL_WAIT).min(hard);
+        let mut last = self.h.progress_key();
         loop {
             match self.events.recv_timeout(Duration::from_millis(20)) {
                 Ok(event) if event == wanted => return,
                 Ok(event @ (LineQuietEvent::Committed { .. } | LineQuietEvent::DeadlineClassified { .. })) => {
                     panic!("等待 {wanted:?} 時先收到終態事件 {event:?}（t0={}）", self.t0)
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    let now = Instant::now();
+                    stall = (now + STALL_WAIT).min(hard);
+                    last = self.h.progress_key();
+                }
                 Err(_) => {
                     if !matches!(wanted, LineQuietEvent::Committed { .. } | LineQuietEvent::DeadlineClassified { .. }) {
                         self.fail_if_finished("靜置事件");
                     }
-                    assert!(Instant::now() < deadline, "等待靜置事件逾時：{wanted:?}（t0={}）", self.t0);
+                    let now = Instant::now();
+                    let cur = self.h.progress_key();
+                    if cur != last {
+                        last = cur;
+                        stall = (now + STALL_WAIT).min(hard);
+                    }
+                    assert!(now < stall && now < hard, "等待靜置事件逾時：{wanted:?}（t0={}）", self.t0);
                 }
             }
         }

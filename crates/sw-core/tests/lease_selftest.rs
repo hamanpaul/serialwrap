@@ -1259,7 +1259,9 @@ fn log_capture_dir_not_creatable_is_exception() {
     let dir = file.join("sub").to_string_lossy().into_owned();
     let h = ActorRig::new(&log_profile(&dir)).ready();
     let rx = h.request_async(SessionRequest::LogStart);
-    let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let r = rx
+        .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+        .unwrap();
     let err = r.expect_err("makedirs 失敗為例外（framing EXCEPTION），不是 LOG_OPEN_FAILED");
     if std::path::MAIN_SEPARATOR == '\\' {
         assert!(
@@ -1305,6 +1307,11 @@ fn selftest_probe_drain_race_golden() {
         .unwrap_or(1000);
     let h = ActorRig::new(SHELL_PROFILE).ready();
     let (mut committed, mut refused) = (0usize, 0usize);
+    // 自適應追蹤真實的 probe 提交／drain 競態邊界（不假設固定 CPU 速度）：
+    // 上一輪被 drain 搶先（refused）則拉長錯開，上一輪 probe 先提交（committed）則對折縮短，
+    // 再疊加小幅抖動，讓快機器與緩慢插樁環境都能在真正競態視窗內高頻命中兩條路徑。
+    let mut delay_us: u64 = 0;
+    const MAX_RACE_DELAY_US: u64 = 200_000;
     for i in 0..iterations {
         // 每輪是獨立的競態試驗：先把假時鐘推過 RX 速率窗口（10 s），前幾輪 reattach 與 probe 回應的 RX 不得
         // 累積成 RX_FLOOD。假時鐘只在等待 self-test 回覆時推進，回覆越快、窗口內累積的輪數越多。
@@ -1312,8 +1319,11 @@ fn selftest_probe_drain_race_golden() {
         let _ = h.dev.take_tx();
         let submits = h.dev.os_submits();
         let probe_rx = h.request_async(self_test());
-        // 錯開 0～1.9 ms，讓兩種結果（提交前／提交後被 drain）都會出現。
-        std::thread::sleep(Duration::from_micros((i % 20) as u64 * 100));
+        let jitter_us = (i as u64 % 5) * 50;
+        let wait_us = delay_us.saturating_add(jitter_us);
+        if wait_us > 0 {
+            std::thread::sleep(Duration::from_micros(wait_us));
+        }
         // release 經 control lane（與 self-test 同 FIFO）：保證 pre-check 先通過，競態只落在 probe 提交點。
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
         h.send_control(ControlEvent::Request {
@@ -1327,7 +1337,7 @@ fn selftest_probe_drain_race_golden() {
         // 若在 release 等待期間每 1 ms 推進 100 ms，可能先於 worker receipt 觸發 3 s drain timeout，
         // 將測試時鐘飆速誤報成 release DRAIN_STALLED。
         let rel = release_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
             .expect("release 回覆")
             .expect("release ok");
         assert_eq!(
@@ -1336,7 +1346,7 @@ fn selftest_probe_drain_race_golden() {
             "第 {i} 輪 release 回覆：{rel:?}"
         );
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
         let result = loop {
             if let Ok(v) = probe_rx.try_recv() {
                 break v;
@@ -1356,6 +1366,7 @@ fn selftest_probe_drain_race_golden() {
                 );
                 assert_eq!(h.dev.os_submits(), submits + 1, "第 {i} 輪：計入 committed");
                 committed += 1;
+                delay_us /= 2;
             }
             Err(err) => {
                 assert_eq!(
@@ -1365,6 +1376,11 @@ fn selftest_probe_drain_race_golden() {
                 );
                 assert_eq!(h.dev.os_submits(), submits, "第 {i} 輪：零 TX");
                 refused += 1;
+                delay_us = if delay_us == 0 {
+                    100
+                } else {
+                    (delay_us.saturating_mul(3) / 2).min(MAX_RACE_DELAY_US)
+                };
             }
         }
         h.wait_state("RELEASED");
