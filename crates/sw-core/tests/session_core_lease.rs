@@ -1719,3 +1719,29 @@ fn op_panic_warning_reports_the_resulting_state() {
         assert!(warnings[0].contains(phrase), "{forced:?}：{}", warnings[0]);
     }
 }
+
+/// F3（FR-io-03）：op 執行緒 panic 的結算警告會被持久化到記錄檔，不得帶 panic 本文；只留 COM、op 類別與結果。
+#[test]
+fn f3_op_panic_warning_never_carries_the_payload() {
+    const MARKER: &str = "F3-SECRET-MARKER-9f3a";
+    let mut h = ready();
+    let (_rx, grant, _) = rpc_with_op(&mut h, open_req("agent", 60.0, "help", true));
+    let grant = grant.expect("interactive_open 帶初始命令會起一個 op");
+    let effects = finish_op(
+        &mut h,
+        &grant,
+        OpOutcome::Panicked { message: format!("op 執行緒 panic：{MARKER}") },
+    );
+    let warnings: Vec<&str> = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Warn(m) => Some(m.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(!warnings[0].contains(MARKER), "警告不得帶 panic 本文：{}", warnings[0]);
+    assert!(warnings[0].contains("COM"), "警告要寫 COM：{}", warnings[0]);
+    assert!(warnings[0].contains("op 執行緒 panic"), "{}", warnings[0]);
+    assert!(warnings[0].contains("session 轉 ATTACHED"), "{}", warnings[0]);
+}
