@@ -316,10 +316,21 @@ fn console_list_rows(env: &IsolatedEnv) -> Vec<(String, String)> {
 }
 
 /// 審查 V053-fbf0baa-1（真 daemon、真 `/proc` 掃描）：`serialwrap-minicom` 的預設流程——只有 console_attach 開的 B 有人開著，
-/// `session list` 的哨兵沒人開。release 依 L1 關閉哨兵、保留 B；收回後 B 維持 primary（vtty 與 RELEASED 期間相同），
-/// 同時登記新的 internal 哨兵；B 正常離開（console-detach）後 session 仍 READY、vtty 指向新哨兵、`console_list` 有 primary。
+/// `session list` 的哨兵沒人開。release 依 L1 關閉哨兵、保留 B；收回時登記新的 internal 哨兵並由它當 primary。過了 2 秒
+/// grace 的 `console_list` 不得清掉沒人開的新哨兵；B 正常離開（console-detach）後 session 仍 READY、vtty 有效。
 #[test]
 fn i329_daemon_unheld_sentinel_with_router_console_registers_new_sentinel() {
+    unheld_sentinel_flow(true);
+}
+
+/// 審查 V053-145f59a-2：同一流程，但 B 不呼叫 `console-detach` 就消失（minicom 被關掉），由掃描回收；vtty 仍指向存在的
+/// PTY，不會停在 B 已消失的路徑。
+#[test]
+fn i329_daemon_retained_console_killed_after_reclaim_leaves_live_vtty() {
+    unheld_sentinel_flow(false);
+}
+
+fn unheld_sentinel_flow(detach: bool) {
     let env = isolated_env_with_pty_target();
     let mut daemon = DaemonProc::spawn(&env, &[]);
     wait_socket(&env.socket, LONG);
@@ -346,7 +357,8 @@ fn i329_daemon_unheld_sentinel_with_router_console_registers_new_sentinel() {
     let attached = rpc_value(&env.socket, "device.attach", r#"{"selector":"COM0"}"#);
     assert_eq!(attached["ok"], true, "{attached:?}；stderr={}", daemon.stderr());
     wait_ready(&env, "COM0");
-    assert_eq!(session_vtty(&env), PyValue::from(b_path.as_str()), "收回後保留者維持 primary");
+    // 等過 STALE_CONSOLE_GRACE_S（2 秒）：`console_list` 會清掉過期且沒人開的非 primary console。
+    std::thread::sleep(Duration::from_millis(2_500));
     let rows = console_list_rows(&env);
     let new_sentinel = rows
         .iter()
@@ -355,20 +367,27 @@ fn i329_daemon_unheld_sentinel_with_router_console_registers_new_sentinel() {
         .unwrap_or_else(|| panic!("收回後應登記新的哨兵：{rows:?}"));
     assert!(Path::new(&new_sentinel).exists(), "新哨兵的 PTY 節點應存在：{new_sentinel}");
     assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(session_vtty(&env), PyValue::from(new_sentinel.as_str()), "新哨兵是 primary");
+    assert!(Path::new(&b_path).exists(), "保留的 console 路徑不變");
     wait_until("B 顯示已收回", || b.rx_text().contains("已收回"));
 
-    // B 正常離開：primary 轉給新哨兵，READY 的 session 不會沒有 vtty。
-    let detached = rpc_value(
-        &env.socket,
-        "session.console_detach",
-        &format!(r#"{{"selector":"COM0","client_id":"{b_cid}"}}"#),
-    );
-    assert_eq!(detached["ok"], true, "{detached:?}");
+    // B 離開：READY 的 session 不會沒有 vtty。
+    if detach {
+        let detached = rpc_value(
+            &env.socket,
+            "session.console_detach",
+            &format!(r#"{{"selector":"COM0","client_id":"{b_cid}"}}"#),
+        );
+        assert_eq!(detached["ok"], true, "{detached:?}");
+        wait_until("B 的 console 關閉", || b.hup());
+    } else {
+        drop(b);
+        wait_until("沒人開著的 B 被回收", || !Path::new(&b_path).exists());
+    }
     let state = get_state(&env.socket, "COM0");
     assert_eq!(state["state"], "READY", "{state:?}");
     assert_eq!(state["vtty"], PyValue::from(new_sentinel.as_str()), "{state:?}");
     assert_eq!(console_list_rows(&env), vec![("primary".to_string(), new_sentinel.clone())]);
-    wait_until("B 的 console 關閉", || b.hup());
 
     rpc_once(&env.socket, STOP);
     assert_eq!(daemon.wait(LONG).code(), Some(0), "{}", daemon.stderr());

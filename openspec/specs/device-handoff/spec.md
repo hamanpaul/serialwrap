@@ -90,7 +90,7 @@ primary 有保留時 `session list` 的 vtty 與 release 前相同），收回�
 console 顯示一行已收回，並以新的 `interactive_id` 把 human 的 raw 操作權交還原本的 console。收回前（含 hub 尚未讀取、
 還在 PTY 內的）輸入一律丟棄、不補送。attach 失敗（外部仍占用、裝置不在）期間 session 仍是 `RELEASED`、console 照樣保留；
 `RELEASED` 期間人全部離開 console 後再 attach，行為與沒有保留時相同（新建 primary console）。release 時 primary 沒人開著而
-已關閉、只保留其他 console 時，收回 SHALL 另建新的 internal primary console，排在保留者之後；保留者離開時由它接手 vtty。
+已關閉、只保留其他 console 時，收回 SHALL 另建新的 internal primary console（排在保留者之後）並由它接手 `session list` 的 vtty；保留者自己的路徑不變。
 
 #### Scenario: attach 收回並恢復 console
 
@@ -111,9 +111,9 @@ console 顯示一行已收回，並以新的 `interactive_id` 把 human 的 raw 
 
 - **WHEN** `session list` 的 vtty 沒人開著，只有 `serialwrap-minicom` 以 console attach 開的 console 有人開著
 - **AND** caller 先後呼叫 `device.release` 與 `device.attach`
-- **THEN** release 關閉沒人開著的 primary，保留的 console 路徑不變，`session list` 的 vtty 顯示它的路徑
-- **AND** 收回時另建一個新的 internal primary console
-- **AND** 保留的 console 離開後 session 仍是 `READY`，`session list` 的 vtty 指向新的 primary console
+- **THEN** release 關閉沒人開著的 primary，保留的 console 路徑不變，`RELEASED` 期間 `session list` 的 vtty 顯示它的路徑
+- **AND** 收回時另建一個新的 internal primary console，`session list` 的 vtty 指向它
+- **AND** 保留的 console 之後不論以 detach 或直接關閉離開，session 仍是 `READY`、`session list` 的 vtty 仍指向存在的 PTY
 
 ### Requirement: device.attach SHALL 預設拒絕外部仍持有的收回
 

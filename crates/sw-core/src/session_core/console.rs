@@ -2208,14 +2208,14 @@ impl SessionCore {
     ///
     /// issue 329（審查 V053-fbf0baa-1）：`release_reclaim` 為 release 收回（`reclaim_released_consoles` 之後仍有保留者）。
     /// 丟棄的前提是保留者裡有 internal 哨兵（clear／recover 全保留時恆成立）；release 依 L1 關閉了沒人開的哨兵時不成立，
-    /// 此時新哨兵照常登記為 internal，排在保留者之後，primary 與 vtty 維持保留者（保留者離開時 primary 轉給新哨兵）。
+    /// 此時新哨兵照常登記為 internal，排在保留者之後並接手 primary 與 vtty，與 release 前的組成相同（哨兵 primary、保留者
+    /// 不是）：primary 不會被當成過期 console 清掉，保留者不論怎麼離開 vtty 都有效（審查 V053-145f59a-1、-2）。
     /// clear／recover 的路徑不變。
     pub(super) fn register_sentinel(&mut self, pty: PtyInfo, release_reclaim: bool, now: Mono) -> Vec<Effect> {
         let keeps_internal = self.human.consoles.values().any(|c| c.internal);
         if !self.human.consoles.is_empty() && (!release_reclaim || keeps_internal) {
             return vec![Effect::ConsoleDiscard { token: pty.token }];
         }
-        let join_retained = !self.human.consoles.is_empty();
         let lifetime = self.human.alloc_lifetime();
         let label = "primary".to_string();
         let client_id = pty.client_id.clone();
@@ -2232,15 +2232,8 @@ impl SessionCore {
                 line: LineEditor::new(),
             },
         );
-        if join_retained {
-            if self.human.primary_client_id.is_none() {
-                self.human.primary_client_id = Some(client_id.clone());
-            }
-            self.recompute_vtty_cache();
-        } else {
-            self.human.primary_client_id = Some(client_id.clone());
-            self.human.vtty_cache = Some(pty.slave_path);
-        }
+        self.human.primary_client_id = Some(client_id.clone());
+        self.human.vtty_cache = Some(pty.slave_path);
         vec![Effect::ConsoleAdopt {
             token: pty.token,
             client_id,
@@ -2321,8 +2314,8 @@ impl SessionCore {
 
     /// issue 329（BC-39 L4、L6）：新 bridge 接上時處理 release 保留的 console。依最新持有者判定（`release_retain_set`）
     /// 關閉已沒人開著的；全部關閉時行為與沒有保留時相同（新哨兵照常登記）。仍有保留時請 hub 讀完收回前的輸入並送回屏障，
-    /// 屏障到達前輸入照樣丟棄；primary 與 vtty 沿用保留者。保留者含 internal 哨兵時新哨兵由 `register_sentinel` 丟棄，
-    /// 不含時（哨兵沒人開、release 已關閉）新哨兵照常登記在保留者之後（審查 V053-fbf0baa-1）。
+    /// 屏障到達前輸入照樣丟棄。保留者含 internal 哨兵時沿用它的 primary 與 vtty，新哨兵由 `register_sentinel` 丟棄；
+    /// 不含時（哨兵沒人開、release 已關閉）新哨兵照常登記並接手 primary 與 vtty（審查 V053-fbf0baa-1、V053-145f59a-1、-2）。
     pub(super) fn reclaim_released_consoles(&mut self, now: Mono) -> Vec<Effect> {
         let mut fx = Vec::new();
         if self.released_input_gate != ReleasedInputGate::Released {

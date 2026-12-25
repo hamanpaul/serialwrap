@@ -140,8 +140,8 @@ fn l2_release_completes_while_console_hub_stalled() {
     assert!(sentinel_io(&rig).closed(), "沒人開著的哨兵已關閉");
 }
 
-/// L1＋L4：hub 尚未收養（AdoptPty 仍在佇列）就 release：有人開著的照樣收養、不被 close 世代丟棄；attach 後 vtty 不變、
-/// UART 輸出送到同一個 console。
+/// L1＋L4：hub 尚未收養（AdoptPty 仍在佇列）就 release：有人開著的照樣收養、不被 close 世代丟棄；attach 後
+/// 它的路徑不變、仍在 console 清單，UART 輸出送到同一個 console；`session list` 的 vtty 是新登記的哨兵。
 #[test]
 fn l1_l4_release_before_adopt_keeps_held_pty_and_reclaims() {
     let rig = build_rig();
@@ -161,7 +161,21 @@ fn l1_l4_release_before_adopt_keeps_held_pty_and_reclaims() {
     let attached = rig.service.call("device.attach", r#"{"selector":"COM0"}"#);
     assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
     rig.service.wait_state("COM0", "ATTACHED");
-    assert_eq!(vtty(&rig), PyValue::from(slave), "收回後 vtty 與 release 前相同");
+    assert!(!io.closed(), "收回不關閉保留的 console");
+    let list = rig.service.call("session.console_list", r#"{"selector":"COM0"}"#);
+    let Some(PyValue::List(rows)) = list.get("consoles") else {
+        panic!("console_list 應含 consoles：{list:?}")
+    };
+    let path_of = |primary: bool| -> Vec<&PyValue> {
+        rows.iter()
+            .filter_map(|row| match row {
+                PyValue::Dict(d) if (d.get("label") == Some(&PyValue::from("primary"))) == primary => d.get("vtty"),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(path_of(false), vec![&PyValue::from(slave)], "保留的 console 路徑不變：{list:?}");
+    assert_eq!(path_of(true), vec![&vtty(&rig)], "vtty 指向新登記的哨兵：{list:?}");
     let written = io.written_len();
     rig.device.push_rx(b"after reclaim\r\n");
     support::wait_until("UART 輸出送到保留的 console", || {
@@ -252,7 +266,6 @@ fn l8_clear_and_replug_while_released_no_fd_or_hub_leak() {
     let after = rig.service.mgr.console_hub_for_test("COM0").expect("COM0 ConsoleHub");
     assert!(Arc::ptr_eq(&hub, &after), "同一個 hub，沒有另建 hub thread");
     assert!(!hub.status.exited.load(Ordering::Acquire));
-    assert_eq!(vtty(&rig), PyValue::from(slave.clone()), "收回後 vtty 不變");
     assert!(!io.closed());
     let created = rig.service.console.as_ref().expect("factory").created();
     let open: Vec<&String> = created
@@ -274,6 +287,7 @@ fn l8_clear_and_replug_while_released_no_fd_or_hub_leak() {
         })
         .collect();
     assert_eq!(sentinels.len(), 1, "收回後登記一個新哨兵：{list:?}");
+    assert_eq!(vtty(&rig), PyValue::from(sentinels[0].clone()), "新哨兵是 primary");
     assert_eq!(open, vec![&sentinels[0]], "保留者與新哨兵以外的 console fd 都已關閉");
     assert!(sentinel_io(&rig).closed(), "release 前沒人開的哨兵已關閉");
 }
