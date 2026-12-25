@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from bb_harness import NL, repo_root, run_cli
+from bb_harness import NL, is_rust, repo_root, run_cli
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
 
@@ -28,6 +28,8 @@ _LONG_TIMEOUT_METHODS = {
     "session.clear",
     "session.bind",
 }
+# BC-46（issue 441，只適用 Rust CLI）：沒指定 `--timeout` 時 `file pull` 等到 daemon 回覆（600 秒上限再加 30 秒）。
+_RUST_FILE_PULL_TIMEOUT_S = 630.0
 
 
 @pytest.mark.parametrize("row", ROWS, ids=[f"{r['method']}_{'_'.join(r['argv'])}" for r in ROWS])
@@ -61,4 +63,6 @@ def test_rpc_params_wire(env, stubd, row):
     trace = json.loads(stderr_lines[0])
     assert trace["method"] == method
     expected_timeout = 45.0 if method in _LONG_TIMEOUT_METHODS else 5.0
+    if method == "file.pull" and is_rust():
+        expected_timeout = _RUST_FILE_PULL_TIMEOUT_S
     assert trace["timeout_s"] == expected_timeout, f"timeout_s 不符: {trace['timeout_s']} vs {expected_timeout}"
