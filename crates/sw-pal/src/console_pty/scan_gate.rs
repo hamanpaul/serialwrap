@@ -310,7 +310,8 @@ impl ScanGate {
                 }
             }
         }
-        self.try_recover(st, now);
+        // 恢復時監看在此刻（掃描結束後）才重新加上，穩定窗口要從此刻起算，不能用掃描開始的時間。
+        self.try_recover(st, (self.now)());
         result
     }
 
