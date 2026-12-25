@@ -872,3 +872,314 @@ fn l3_rpc_replies_while_log_write_is_held() {
         "放行後記錄仍須完整"
     );
 }
+
+// ---------------------------------------------------------------------------
+// F4（FR-io-04）：stderr 獨立有界非同步寫入、管線塞滿不擋 RPC／stop、恢復後補丟棄計數
+// ---------------------------------------------------------------------------
+
+/// 帶 piped stderr 的受管子行程；Drop 時必殺並回收，避免紅燈失敗留下殘留行程。
+struct PipedDaemon {
+    child: std::process::Child,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+impl PipedDaemon {
+    fn spawn(vars: &BTreeMap<String, String>) -> Self {
+        let mut child = std::process::Command::new(daemon_binary())
+            .envs(vars)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("啟動 piped stderr serialwrapd 失敗");
+        let stderr = child.stderr.take();
+        Self { child, stderr }
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(st) = self.child.try_wait().expect("try_wait") {
+                return st;
+            }
+            if Instant::now() >= deadline {
+                panic!("piped stderr serialwrapd 未在 {timeout:?} 內結束");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for PipedDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 單筆有界逾時的 RPC 呼叫（逾時回 `Err`，避免被塞滿的 daemon 永久卡住）。
+fn rpc_value_bounded(
+    socket: &std::path::Path,
+    method: &str,
+    params: &str,
+    timeout: Duration,
+) -> Result<sw_proto::pyjson::PyValue, String> {
+    let platform = sw_pal::native();
+    let endpoint = endpoint_spec(socket);
+    let mut stream = platform
+        .rpc
+        .connect(&endpoint, sw_pal::traits::SockTimeout::Blocking(timeout))
+        .map_err(|e| format!("connect 失敗：{e:?}"))?;
+    let req = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{params}}}\n");
+    stream
+        .send_all(req.as_bytes())
+        .map_err(|e| format!("send 失敗：{e:?}"))?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + timeout;
+    while !out.contains(&b'\n') {
+        if Instant::now() >= deadline {
+            return Err(format!("{method} 回應逾時（{timeout:?}）"));
+        }
+        match stream.recv(&mut buf) {
+            Ok(0) => return Err(format!("{method} 收到 EOF")),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) => return Err(format!("{method} recv 失敗：{e:?}")),
+        }
+    }
+    let line = String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    sw_proto::pyjson::loads(&line).map_err(|e| format!("JSON 解析失敗：{e:?} ({line:?})"))
+}
+
+/// 同連線連續送出 `count` 筆 `health.ping` 直到塞滿 OS stderr 管線（與目標佇列）；回傳成功筆數或首筆失敗原因。
+fn flood_pings(
+    socket: &std::path::Path,
+    count: usize,
+    io_timeout: Duration,
+) -> Result<usize, String> {
+    let platform = sw_pal::native();
+    let endpoint = endpoint_spec(socket);
+    let mut stream = platform
+        .rpc
+        .connect(&endpoint, sw_pal::traits::SockTimeout::Blocking(io_timeout))
+        .map_err(|e| format!("connect 失敗：{e:?}"))?;
+    let mut buf = [0u8; 4096];
+    let mut pending = Vec::new();
+    for i in 0..count {
+        let req = format!("{{\"id\":{i},\"method\":\"health.ping\",\"params\":{{}}}}\n");
+        stream
+            .send_all(req.as_bytes())
+            .map_err(|e| format!("第 {i} 筆 send 失敗：{e:?}"))?;
+        let deadline = Instant::now() + io_timeout;
+        loop {
+            if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=pos).collect();
+                let parsed = sw_proto::pyjson::loads(&String::from_utf8_lossy(&line))
+                    .map_err(|e| format!("第 {i} 筆回應解析失敗：{e:?}"))?;
+                if parsed["ok"] != true {
+                    return Err(format!("第 {i} 筆回應非 ok：{parsed:?}"));
+                }
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("第 {i}/{count} 筆 ping 逾時（stderr 管線反壓阻塞 RPC）"));
+            }
+            match stream.recv(&mut buf) {
+                Ok(0) => return Err(format!("第 {i}/{count} 筆收到 EOF")),
+                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                Err(e) => return Err(format!("第 {i}/{count} 筆 recv 失敗：{e:?}")),
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// F4(a)＋F4(b)：stderr 管線塞滿（無人消費）時，`command.submit` 仍在期限內回覆且完成，`daemon.stop` 仍回覆且行程結束。
+#[test]
+fn f4_full_stderr_pipe_command_submit_replies_and_daemon_stop_completes() {
+    let env = isolated_env_with_pty_target();
+    let vars = with_level(&env, "DEBUG");
+    let mut d = PipedDaemon::spawn(&vars);
+    wait_socket(&env.socket, SHORT);
+    wait_ready(&env, "COM0");
+
+    // 2500 筆 DEBUG rpc 行約 155 KiB，遠超過 Linux 預設 64 KiB 管線緩衝；保持 stderr 讀取端不消費。
+    let done_pings = flood_pings(&env.socket, 2500, Duration::from_secs(3))
+        .unwrap_or_else(|e| panic!("F4(a) 塞滿 stderr 管線期間 RPC 被擋住：{e}"));
+    assert_eq!(done_pings, 2500);
+
+    // F4(a)：管線仍塞滿時送出 command.submit，必須在期限內回覆並執行完成。
+    let submit = rpc_value_bounded(
+        &env.socket,
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"echo f4-pipe-full"}"#,
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|e| panic!("F4(a) stderr 管線塞滿時 command.submit 未回覆：{e}"));
+    assert_eq!(submit["ok"], true, "{submit:?}");
+    let cmd_id = submit["cmd_id"].as_str().unwrap_or_default().to_string();
+    assert!(!cmd_id.is_empty(), "{submit:?}");
+    wait_until("F4(a) command done", Duration::from_secs(10), || {
+        rpc_value_bounded(
+            &env.socket,
+            "command.get",
+            &format!(r#"{{"cmd_id":"{cmd_id}"}}"#),
+            Duration::from_secs(3),
+        )
+        .is_ok_and(|r| r["status"] == "done")
+    });
+
+    // F4(b)：仍不消費 stderr 管線，直接 daemon.stop——RPC 須回覆且 daemon 行程須在期限內正常結束。
+    let stop_resp = rpc_value_bounded(&env.socket, "daemon.stop", "{}", Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("F4(b) stderr 管線塞滿時 daemon.stop 未回覆：{e}"));
+    assert_eq!(stop_resp["ok"], true, "{stop_resp:?}");
+    assert_eq!(stop_resp["stopping"], true, "{stop_resp:?}");
+    let status = d.wait_exit(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0), "daemon.stop 後行程須正常結束：{status:?}");
+}
+
+/// F4(d)：stderr 管線塞滿並超過有界佇列後會捨棄並計數，待消費端恢復讀取後須補出一行丟棄計數且後續記錄照常輸出。
+#[test]
+fn f4_full_stderr_pipe_recovery_reports_dropped_count() {
+    let env = isolated_env();
+    let vars = with_level(&env, "DEBUG");
+    let mut d = PipedDaemon::spawn(&vars);
+    wait_socket(&env.socket, SHORT);
+
+    // 10000 筆 DEBUG rpc 行約 630 KiB，遠超過 64 KiB OS 管線＋256 KiB stderr 佇列，必觸發丟棄並計數。
+    let done_pings = flood_pings(&env.socket, 10_000, Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("F4(d) stderr 管線與佇列塞滿時 RPC 被擋住：{e}"));
+    assert_eq!(done_pings, 10_000);
+
+    // 恢復消費 stderr 管線。
+    let mut stderr_pipe = d.stderr.take().expect("stderr pipe");
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    // 恢復後再做一筆 RPC 與 daemon.stop，確認寫入端恢復運作且關機時沖刷。
+    let ping = rpc_value_bounded(&env.socket, "health.ping", "{}", Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("F4(d) 恢復後 health.ping 失敗：{e}"));
+    assert_eq!(ping["ok"], true, "{ping:?}");
+    let stop_resp = rpc_value_bounded(&env.socket, "daemon.stop", "{}", Duration::from_secs(5))
+        .unwrap_or_else(|e| panic!("F4(d) daemon.stop 失敗：{e}"));
+    assert_eq!(stop_resp["ok"], true, "{stop_resp:?}");
+    let status = d.wait_exit(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0), "{status:?}");
+
+    let captured = reader.join().expect("stderr reader join");
+    let drop_lines: Vec<&str> = captured
+        .lines()
+        .filter(|l| l.contains("已捨棄") && l.contains("行"))
+        .collect();
+    assert!(
+        !drop_lines.is_empty(),
+        "F4(d) 恢復後 stderr 必須補一行丟棄計數（總行數={}）",
+        captured.lines().count()
+    );
+    let total_dropped: u64 = drop_lines
+        .iter()
+        .filter_map(|l| {
+            let after = l.split("已捨棄").nth(1)?.trim_start();
+            after
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .sum();
+    assert!(
+        total_dropped > 0,
+        "F4(d) 丟棄計數須大於 0：{drop_lines:?}"
+    );
+    assert!(
+        captured.lines().any(|l| l == "INFO daemon_stop rc=0"),
+        "F4(d) 恢復後直到關機的記錄須完整沖刷到 stderr"
+    );
+    // 磁碟檔案 sink 與 stderr 隔離：記錄檔同樣健康收尾。
+    assert!(
+        log_records(&env)
+            .iter()
+            .any(|(l, b)| l == "INFO" && b == "daemon_stop rc=0"),
+        "F4(d) 記錄檔 sink 不受 stderr 阻塞影響"
+    );
+}
+
+/// F4(c)：啟動失敗的致命訊息維持同步輸出與原順序（前置警告／記錄檔失敗提示在前，致命原因在最後一行）。
+#[test]
+fn f4_startup_failure_messages_remain_complete_and_ordered() {
+    // (1) INFO 等級下啟動第二個 daemon：daemon_start → no profiles loaded → 最後一行 DAEMON_ALREADY_RUNNING。
+    let env = isolated_env();
+    let mut primary = DaemonProc::spawn(&env, &[]);
+    wait_socket(&env.socket, SHORT);
+    let out = run_to_exit(&env, &with_level(&env, "INFO"), &[]);
+    stop_and_wait(&env, &mut primary);
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert!(
+        lines.iter().any(|l| l.starts_with("INFO daemon_start ")),
+        "啟動期 INFO 記錄須在致命訊息前沖刷完整：{}",
+        out.stderr
+    );
+    let idx_no_prof = lines
+        .iter()
+        .position(|l| *l == "serialwrapd: no profiles loaded")
+        .unwrap_or_else(|| panic!("缺 no profiles loaded：{}", out.stderr));
+    let idx_fatal = lines
+        .iter()
+        .position(|l| *l == "serialwrapd: DAEMON_ALREADY_RUNNING")
+        .unwrap_or_else(|| panic!("缺 DAEMON_ALREADY_RUNNING：{}", out.stderr));
+    assert!(
+        idx_no_prof < idx_fatal && idx_fatal + 1 == lines.len(),
+        "致命訊息須排在最後且前置警告不亂序：{}",
+        out.stderr
+    );
+
+    // (2) 無效後端環境變數：no profiles loaded 在前，unsupported backend 在後。
+    let env2 = isolated_env();
+    let mut vars2 = env2.vars.clone();
+    vars2.insert(
+        "SERIALWRAP_DEVICE_BACKEND".to_string(),
+        "bogus-f4-backend".to_string(),
+    );
+    let out2 = run_to_exit(&env2, &vars2, &[]);
+    assert_eq!(out2.code, Some(1), "{}", out2.stderr);
+    assert_eq!(
+        out2.stderr,
+        "serialwrapd: no profiles loaded\nserialwrapd: unsupported backend: 'bogus-f4-backend'\n"
+    );
+
+    // (3) 狀態目錄唯讀：無法寫入記錄檔提示排在 traceback 之前，最後一行維持 PermissionError。
+    #[cfg(all(test, unix))]
+    {
+        assert!(!is_root(), "證據不足：root 下 chmod 無效");
+        let env3 = isolated_env_with_pty_target();
+        chmod(&env3.state_dir, "555");
+        let out3 = run_to_exit(&env3, &env3.vars, &[]);
+        chmod(&env3.state_dir, "755");
+        assert_eq!(out3.code, Some(1), "{}", out3.stderr);
+        let lines3: Vec<&str> = out3.stderr.lines().collect();
+        let idx_notice = lines3
+            .iter()
+            .position(|l| l.contains("無法寫入記錄檔"))
+            .unwrap_or_else(|| panic!("缺記錄檔失敗提示：{}", out3.stderr));
+        let idx_tb = lines3
+            .iter()
+            .position(|l| l.starts_with("Traceback (most recent call last):"))
+            .unwrap_or_else(|| panic!("缺 traceback：{}", out3.stderr));
+        assert!(idx_notice < idx_tb, "提示須在 traceback 之前：{}", out3.stderr);
+        assert!(
+            lines3
+                .last()
+                .is_some_and(|l| l.starts_with("PermissionError: [Errno 13] Permission denied")),
+            "最後一行須維持 PermissionError：{}",
+            out3.stderr
+        );
+    }
+}
