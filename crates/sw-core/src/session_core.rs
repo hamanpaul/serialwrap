@@ -10630,7 +10630,7 @@ impl SessionCore {
                 evidence_is_current,
             );
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked, &mut effects, now);
+            self.attach_after_op_panic(panicked, epoch, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10651,7 +10651,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked, &mut effects, now);
+            self.attach_after_op_panic(panicked, epoch, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10757,29 +10757,35 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
-        self.attach_after_op_panic(panicked, &mut effects, now);
+        self.attach_after_op_panic(panicked, epoch, &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
     }
 
-    /// issue 419：op 執行緒 panic 後（`panicked` 為 panic 訊息）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
+    /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
     /// 命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有對應值）。停止流程進行中、
-    /// FLASHING／RELEASED 時只記警告。
+    /// FLASHING／RELEASED 時只記警告。`epoch` 為該 op 所屬的連線：C3（FR-core-3）op 結果只影響產生它的那條連線，
+    /// 與目前連線不符（停止已完成、或已換成新連線）時只記警告，不改 session 狀態、不沖刷佇列。
     fn attach_after_op_panic(
         &mut self,
         panicked: Option<&'static str>,
+        epoch: u64,
         effects: &mut Vec<Effect>,
         now: Mono,
     ) {
         let Some(class) = panicked else {
             return;
         };
+        let stale = self.generations.conn_epoch != Some(epoch);
         // 停止流程、FLASHING、RELEASED 由各自的流程決定狀態，這裡不改；警告照實寫目前狀態。
-        let keeps_state = self.stop.is_some()
+        let keeps_state = stale
+            || self.stop.is_some()
             || self.pending_open_stop.is_some()
             || matches!(self.state, SessionState::Flashing | SessionState::Released);
-        let next = if keeps_state {
+        let next = if stale {
+            format!("op 屬於已結束的連線，狀態維持 {}", self.state.as_str())
+        } else if keeps_state {
             format!("狀態維持 {}", self.state.as_str())
         } else {
             "session 轉 ATTACHED".to_string()
