@@ -1478,6 +1478,8 @@ entries:
     - cargo:sw-core::i326_bootloader_session::i326_u7_self_test_classifies_bootloader
     - cargo:sw-core::i326_bootloader_session::i326_u8_passthrough_unchanged
     - cargo:sw-daemon::i326_uboot_pty_daemon::i326_daemon_pty_uboot_no_command_after_first_probe
+    - cargo:sw-core::i326_bootloader_login::i326_u2_bootloader_arrives_just_before_password_not_sent
+    - cargo:sw-core::i326_bootloader_login::i326_u2_bootloader_arrives_just_before_ready_probe_not_sent
     owner_phase: P7
   bc:BC-40:
     nodeids:
