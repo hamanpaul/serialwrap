@@ -148,3 +148,98 @@ def test_judge_output_lists_every_crate_with_total_uncovered_percent_and_distanc
     assert re.search(rf"crate {C1}：總行數 100，覆蓋 80，未覆蓋 20.*覆蓋率 80\.00%.*距 95% 還差 15 行.*距 90% 還差 10 行", out), out
     assert re.search(rf"crate {C2}：總行數 900，覆蓋 900，未覆蓋 0.*覆蓋率 100\.00%.*距 95% 還差 0 行.*距 90% 還差 0 行", out), out
     assert "100%" not in out.replace("100.00%", ""), "判定文字不得再出現 100% 目標"
+
+
+# --------------------------------------------------------------------------------------
+# 步驟 2：gate——達標前逐 crate 棘輪不放寬；達標後以 K1、K2 為下限
+# --------------------------------------------------------------------------------------
+def _gate(root: Path, inputs: list[Path], thresholds: Path, *extra: str, crates: tuple[str, ...] = (C1, C2)) -> list[str]:
+    argv = ["gate", "--root", str(root), "--thresholds", str(thresholds)]
+    for c in crates:
+        argv += ["--crate", c]
+    for d in inputs:
+        argv += ["--input", str(d)]
+    return argv + list(extra)
+
+
+def _flagged(path: Path, baseline: dict, reached: object = True) -> Path:
+    path.write_text(json.dumps({"schema": 1, "baseline": baseline, "target_reached": reached}), encoding="utf-8")
+    return path
+
+
+def test_gate_before_the_target_is_reached_still_ratchets_per_crate(tmp_path, capsys):
+    lcov = _sized_tree(tmp_path, {C1: (80, 100), C2: (800, 900)})  # 兩者都低於 90%
+    inputs = _both(tmp_path, tmp_path, lcov)
+    ok = _thresholds(tmp_path / "ok.json", {"union": {C1: 20, C2: 100}})
+    code, out = _run(_gate(tmp_path, inputs, ok), capsys)
+    assert code == 0, out
+    assert "達標" not in out
+    assert "門檻（棘輪）：通過" in out
+    tight = _thresholds(tmp_path / "tight.json", {"union": {C1: 19, C2: 100}})
+    code2, out2 = _run(_gate(tmp_path, inputs, tight), capsys)
+    assert code2 == 1, out2
+    assert "門檻（棘輪）：失敗" in out2
+
+
+def test_gate_after_the_target_is_reached_uses_k1_k2_as_the_floor_instead_of_the_ratchet(tmp_path, capsys):
+    lcov = _sized_tree(tmp_path, {C1: (95, 100), C2: (860, 900)})  # 955/1000＝95.5%，sw-proto 95%，sw-core 95.55%
+    inputs = _both(tmp_path, tmp_path, lcov)
+    # 登記的淨未覆蓋數比實測更小（棘輪會失敗），但目標已達成：改以下限判定，通過
+    th = _flagged(tmp_path / "t.json", {"union": {C1: 1, C2: 1}})
+    code, out = _run(_gate(tmp_path, inputs, th), capsys)
+    assert code == 0, out
+    assert "門檻（下限）：通過" in out
+    assert "門檻（棘輪）" not in out
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        {C1: (90, 100), C2: (859, 900)},  # 合計 949/1000：少一行
+        {C1: (8999, 10000), C2: (90000, 90000)},  # 單一 crate 89.99%
+    ],
+)
+def test_gate_after_the_target_is_reached_fails_below_the_floor_even_if_a_ratchet_would_pass(tmp_path, capsys, sizes):
+    lcov = _sized_tree(tmp_path, sizes)
+    inputs = _both(tmp_path, tmp_path, lcov)
+    th = _flagged(tmp_path / "t.json", {"union": {C1: 100000, C2: 100000}})  # 棘輪數字再鬆也不得救
+    code, out = _run(_gate(tmp_path, inputs, th), capsys)
+    assert code == 1, out
+    assert "門檻（下限）：失敗" in out
+    assert "達標" not in out
+
+
+def test_gate_target_reached_flag_cannot_be_withdrawn_relative_to_base(tmp_path, capsys):
+    lcov = _sized_tree(tmp_path, {C1: (95, 100), C2: (860, 900)})
+    inputs = _both(tmp_path, tmp_path, lcov)
+    base_th = _flagged(tmp_path / "base.json", {"union": {C1: 5, C2: 40}})
+    cur = _thresholds(tmp_path / "cur.json", {"union": {C1: 5, C2: 40}})  # 拿掉旗標＝退回棘輪，等於放寬
+    code, out = _run(_gate(tmp_path, inputs, cur, "--base-thresholds", str(base_th)), capsys)
+    assert code == 1, out
+    assert "不得撤銷" in out
+
+
+def test_gate_claiming_the_target_reached_without_meeting_it_fails(tmp_path, capsys):
+    lcov = _sized_tree(tmp_path, {C1: (50, 100), C2: (800, 900)})
+    th = _flagged(tmp_path / "t.json", {"union": {C1: 50, C2: 100}})
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th), capsys)
+    assert code == 1, out
+    assert "門檻（下限）：失敗" in out
+
+
+def test_gate_target_reached_flag_with_a_missing_platform_is_insufficient(tmp_path, capsys):
+    lcov = _sized_tree(tmp_path, {C1: (100, 100), C2: (900, 900)})
+    only_linux = [_platform(tmp_path / "in-linux", tmp_path, "linux", lcov)]
+    th = _flagged(tmp_path / "t.json", {"union": {C1: 0, C2: 0}, "linux": {C1: 0, C2: 0}})
+    code, out = _run(_gate(tmp_path, only_linux, th, "--allow-missing", "windows"), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, None, []])
+def test_gate_target_reached_flag_must_be_a_boolean(tmp_path, capsys, bad):
+    lcov = _sized_tree(tmp_path, {C1: (100, 100), C2: (900, 900)})
+    th = _flagged(tmp_path / "t.json", {"union": {C1: 0, C2: 0}}, reached=bad)
+    code, out = _run(_gate(tmp_path, _both(tmp_path, tmp_path, lcov), th), capsys)
+    assert code == 3, out
+    assert "target_reached" in out

@@ -507,6 +507,41 @@ def _load_thresholds(path: Path | None) -> tuple[dict[str, dict[str, int]] | Non
     return out, []
 
 
+def _target_flag(path: Path | None) -> tuple[bool, list[str]]:
+    """門檻檔的 `target_reached`：缺省為 False；存在就必須是布林（型別不對是證據問題，不猜）。讀不到檔由 _load_thresholds 報告。"""
+    if path is None:
+        return False, []
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, []
+    if not isinstance(data, dict) or "target_reached" not in data:
+        return False, []
+    flag = data["target_reached"]
+    if not isinstance(flag, bool):
+        return False, [f"門檻檔 {path} 的 target_reached 必須是布林（實際 {flag!r}）"]
+    return flag, []
+
+
+def _floor(v: Verdict) -> None:
+    """目標已達成後的下限判定：兩平台合併 ≥95%（K1）且每個 crate ≥90%（K2），未扣豁免；棘輪不再當依據。"""
+    problems: list[str] = []
+    if not v.k1_met:
+        t = v.total
+        problems.append(
+            f"合計覆蓋率 {_pct(t.covered, v.total_denominator)} 低於下限 {TARGET_TOTAL_PCT}%"
+            f"（還差 {lines_short(t.covered, v.total_denominator, TARGET_TOTAL_PCT)} 行）"
+        )
+    for c in v.k2_unmet():
+        den = v.crate_denominator(c)
+        problems.append(
+            f"crate {c} 覆蓋率 {_pct(v.crates[c].covered, den)} 低於下限 {TARGET_CRATE_PCT}%"
+            f"（還差 {lines_short(v.crates[c].covered, den, TARGET_CRATE_PCT)} 行）"
+        )
+    v.floor_problems = problems
+    v.floor_status = "失敗" if problems else "通過"
+
+
 def _gate(v: Verdict, crates: tuple[str, ...], thresholds_path: Path | None, base_path: Path | None) -> None:
     if v.evidence:
         v.ratchet_status = "未判定"
@@ -520,30 +555,53 @@ def _gate(v: Verdict, crates: tuple[str, ...], thresholds_path: Path | None, bas
         v.evidence.extend(errs)
         v.status = "INSUFFICIENT"
         return
-    table = cur.get(basis)
-    if table is None:
-        v.ratchet_status = "未登記"
-        msg = f"門檻檔沒有登記基準 {basis!r}（兩平台都量到時要用 union；缺平台只在 --allow-missing 時用該平台名稱）"
-        v.ratchet_problems.append(msg)
-        v.evidence.append(msg)
+    flag, ferrs = _target_flag(thresholds_path)
+    base_flag, bferrs = _target_flag(base_path)
+    if ferrs or bferrs:
+        v.ratchet_status = "未判定"
+        v.ratchet_problems.extend(ferrs + bferrs)
+        v.evidence.extend(ferrs + bferrs)
         v.status = "INSUFFICIENT"
         return
+    v.target_reached_flag = flag
     failed = False
-    for c in crates:
-        net = v.crates[c].net if c in v.crates else 0
-        reg = table.get(c)
-        if reg is None:
-            msg = f"crate {c}：門檻檔的基準 {basis!r} 沒有登記此 crate"
+    if base_flag and not flag:
+        failed = True
+        v.floor_problems.append("base 分支已宣告目標達成（target_reached），本分支不得撤銷：退回棘輪等於放寬")
+    if flag:
+        if v.provisional:
+            msg = "門檻檔宣告目標已達成（target_reached）但缺平台：無法驗證 K1／K2 下限，證據不足"
+            v.floor_status = "未判定"
+            v.evidence.append(msg)
+            v.status = "INSUFFICIENT"
+            return
+        _floor(v)
+        v.ratchet_status = ""
+        failed = failed or v.floor_status == "失敗"
+    else:
+        table = cur.get(basis)
+        if table is None:
+            v.ratchet_status = "未登記"
+            msg = f"門檻檔沒有登記基準 {basis!r}（兩平台都量到時要用 union；缺平台只在 --allow-missing 時用該平台名稱）"
             v.ratchet_problems.append(msg)
             v.evidence.append(msg)
             v.status = "INSUFFICIENT"
-            v.ratchet_status = "未登記"
             return
-        if net > reg:
-            failed = True
-            v.ratchet.append(f"crate {c}：淨未覆蓋 {net} 超過登記的 {reg}")
-        else:
-            v.ratchet.append(f"crate {c}：淨未覆蓋 {net} ≤ 登記的 {reg}" + ("（可往下調）" if net < reg else ""))
+        for c in crates:
+            net = v.crates[c].net if c in v.crates else 0
+            reg = table.get(c)
+            if reg is None:
+                msg = f"crate {c}：門檻檔的基準 {basis!r} 沒有登記此 crate"
+                v.ratchet_problems.append(msg)
+                v.evidence.append(msg)
+                v.status = "INSUFFICIENT"
+                v.ratchet_status = "未登記"
+                return
+            if net > reg:
+                failed = True
+                v.ratchet.append(f"crate {c}：淨未覆蓋 {net} 超過登記的 {reg}")
+            else:
+                v.ratchet.append(f"crate {c}：淨未覆蓋 {net} ≤ 登記的 {reg}" + ("（可往下調）" if net < reg else ""))
     if base_path is not None:
         base, berr = _load_thresholds(base_path)
         if base is None:
@@ -556,7 +614,13 @@ def _gate(v: Verdict, crates: tuple[str, ...], thresholds_path: Path | None, bas
                     if old is not None and val > old:
                         failed = True
                         v.ratchet_problems.append(f"門檻被調高：基準 {b} 的 {c} 從 {old} 調到 {val}（只能往下調）")
-    v.ratchet_status = "失敗" if failed else "通過"
+    if flag:
+        if v.floor_status != "失敗" and failed:
+            v.floor_status = "失敗"
+    else:
+        v.ratchet_status = "失敗" if failed else "通過"
+        if base_flag and not flag:
+            v.ratchet_status = "失敗"
 
 
 # ---------------------------------------------------------------------------------------
@@ -622,10 +686,13 @@ def render(v: Verdict) -> str:
         lines = sum(b - a + 1 for _, a, b in v.not_fakes)
         out.append(f"分母缺口：{len(v.not_fakes)} 處 cfg(not(feature = \"test-fakes\")) 產品碼（約 {lines} 行）在 --all-features 量測下不會編譯，未納入分母；以未覆蓋計入目標判定")
     if v.mode == "gate":
+        if v.floor_status:
+            out.append(f"門檻（下限）：{v.floor_status}（目標已達成，改以 K1 合併 ≥{TARGET_TOTAL_PCT}%、K2 每個 crate ≥{TARGET_CRATE_PCT}% 為下限）")
+        out.extend(f"  ! {p}" for p in v.floor_problems)
         if v.ratchet_status:
             out.append(f"門檻（棘輪）：{v.ratchet_status}" + (f"（基準 {v.basis}）" if v.basis else ""))
         out.extend(f"  {r}" for r in v.ratchet)
         out.extend(f"  ! {p}" for p in v.ratchet_problems)
-        if v.status != "INSUFFICIENT" or v.provisional:
+        if (v.status != "INSUFFICIENT" or v.provisional) and not v.target_reached_flag:
             out.append(f"棘輪只保證不退步；通過不代表已達 {TARGET_TOTAL_PCT}%／{TARGET_CRATE_PCT}% 目標。")
     return "\n".join(out) + "\n"
