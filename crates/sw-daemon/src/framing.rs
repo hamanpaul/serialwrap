@@ -736,7 +736,23 @@ mod tests {
             s_ok.chunk_lens
         );
 
-        // 2. S1：即使每次 write 都回 Ok(n)，只要寫完第一塊時停止期限已到，立即中止並回 false（不寫完整筆）。
+        // 2a. S1（迴圈頭）：進入寫入前停止期限已過期 → 零次 write 立即中止並回 false。
+        let stop_pre_expired = ConnStop::new();
+        stop_pre_expired.request_at(Instant::now() - STOP_WRITE_BUDGET - Duration::from_millis(1));
+        let mut s_pre = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: None,
+        };
+        assert!(
+            !write_line_with(&mut s_pre, &payload, &stop_pre_expired, false),
+            "S1：進入寫入前已過期須立即回 false"
+        );
+        assert!(s_pre.chunk_lens.is_empty(), "已過期不得再發起任何 write");
+        assert_eq!(s_pre.flushed, 0);
+
+        // 2b. S1（部分寫出後）：即使每次 write 都回 Ok(n)，只要寫完第一塊時停止期限已到，立即中止並回 false（不寫完整筆）。
         let stop_expired = Arc::new(ConnStop::new());
         let stop_cb = Arc::clone(&stop_expired);
         let mut s_cut = ChunkAuditStream {

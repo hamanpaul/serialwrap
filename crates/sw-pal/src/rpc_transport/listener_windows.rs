@@ -364,5 +364,11 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(server.read(&mut buf).expect("EOF"), 0);
         assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // 核對 poll_remaining_ms 無期限與到期邊界。
+        let now = Instant::now();
+        assert_eq!(poll_remaining_ms(None, now), -1);
+        assert_eq!(poll_remaining_ms(Some(now), now), 0);
+        assert_eq!(poll_remaining_ms(Some(now + Duration::from_micros(1)), now), 1);
     }
 }
