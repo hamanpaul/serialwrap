@@ -1,7 +1,9 @@
-"""K2～K5：合併兩個平台的 lcov、套用豁免、與門檻比較，輸出判定。
+"""K1～K6（2026-12-25 擁有者改為 95%）：合併兩個平台的 lcov、套用豁免、與目標及門檻比較，輸出判定。
 
-判定三態：PASS（100% 達標）、FAIL（未滿 100% 或豁免不合規）、INSUFFICIENT（證據不足：缺平台、commit 不同、原始碼對不上、
-量測失敗、lcov 損壞或不完整…）。`gate` 是 CI 用的棘輪門檻：未覆蓋數不得比已登記的多（逐 crate），通過也不代表 100%。
+判定三態：PASS（兩平台合併 ≥95% 且每個 crate ≥90%，皆未扣豁免）、FAIL（未達 95%／90%、豁免不合規或 K3 違規）、
+INSUFFICIENT（證據不足：缺平台、commit 不同、原始碼對不上、量測失敗、lcov 損壞或不完整…）。
+`gate` 是 CI 用的棘輪門檻：達標前未覆蓋數不得比已登記的多（逐 crate）；達標後改以 K1、K2 為下限。
+百分比一律以整數運算比較、無條件捨去顯示，絕不因四捨五入把差一點的數字印成目標值。
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ from .rustsrc import DEFAULT_CRATES, TreeScan, scan_tree
 REQUIRED_PLATFORMS = ("linux", "windows")
 LABEL = {"linux": "Linux", "windows": "Windows"}
 EXEMPT_RATIO_DENOM = 400  # 0.25% ＝ 1/400；以整數比較 n * 400 <= 分母 避免浮點
+TARGET_TOTAL_PCT = 95  # K1：兩平台合併、未扣豁免
+TARGET_CRATE_PCT = 90  # K2：每個 crate 各自
 META_FIELDS = (
     ("schema", int), ("platform", str), ("commit", str), ("dirty", bool), ("run_ok", bool),
     ("failed_binaries", list), ("sources", dict), ("coverage_map", dict),
@@ -93,19 +97,62 @@ class Verdict:
     ratchet_problems: list[str] = field(default_factory=list)
     basis: str = ""
     have_numbers: bool = False
+    gap: dict[str, int] = field(default_factory=dict)  # crate → 分母缺口行數（盲區函式＋cfg(not(test-fakes)) 產品碼；以未覆蓋計）
+    base_ref: str = ""  # K3：PR 模式的 base 參照（空字串＝非 PR 模式，不檢查 K3）
+    k3_changed: int = 0  # K3：改動且在分母內的行數
+    k3_moved: int = 0  # K3：被判定為搬移而略過的行數
+    k3_violations: list[tuple[str, int]] = field(default_factory=list)  # 改動、未覆蓋、沒有登記理由的行
+    target_reached_flag: bool = False  # 門檻檔宣告目標已達成（gate 改以 K1、K2 為下限）
+    floor_status: str = ""  # "" | 通過 | 失敗（gate 在 target_reached 時的 K1／K2 下限判定）
+    floor_problems: list[str] = field(default_factory=list)
+
+    def crate_denominator(self, crate: str) -> int:
+        """目標判定用的分母：量到的可執行行＋分母缺口（缺口一律當未覆蓋，寧可判未達也不讓它無聲變成達標）。"""
+        cc = self.crates.get(crate)
+        return (cc.denominator if cc else 0) + self.gap.get(crate, 0)
+
+    @property
+    def total_denominator(self) -> int:
+        return self.total.denominator + sum(self.gap.values())
+
+    @property
+    def k1_met(self) -> bool:
+        return target_met(self.total.covered, self.total_denominator, TARGET_TOTAL_PCT)
+
+    def k2_unmet(self) -> list[str]:
+        return [c for c, cc in self.crates.items() if not target_met(cc.covered, self.crate_denominator(c), TARGET_CRATE_PCT)]
+
+    @property
+    def target_met(self) -> bool:
+        return self.have_numbers and self.k1_met and not self.k2_unmet()
 
     @property
     def exit_code(self) -> int:
-        """judge：0 達標／1 未滿 100%／3 證據不足。gate：0 棘輪通過／1 失敗／3 證據不足（缺平台但已 --allow-missing 者以棘輪為準）。"""
+        """judge：0 達標／1 未達 95%／90% 目標／3 證據不足。gate：0 棘輪（或達標後的 K1／K2 下限）通過／1 失敗／3 證據不足（缺平台但已 --allow-missing 者以棘輪為準）。"""
         if self.evidence or not self.present:
             return 3
         if self.mode == "gate":
-            return 1 if (self.exemption_problems or self.ratchet_status == "失敗") else 0
+            failed = self.exemption_problems or self.ratchet_status == "失敗" or self.floor_status == "失敗" or self.k3_violations
+            return 1 if failed else 0
         return {"PASS": 0, "FAIL": 1}.get(self.status, 3)
 
 
 def _pct(a: int, b: int) -> str:
-    return f"{100.0 * a / b:.2f}%" if b else "—"
+    """覆蓋率顯示：整數運算、小數第二位無條件捨去（顯示值永不高於實際值，94.996% 不會印成 95.00%）。"""
+    if not b:
+        return "—"
+    hundredths = (10000 * a) // b
+    return f"{hundredths // 100}.{hundredths % 100:02d}%"
+
+
+def target_met(covered: int, denominator: int, pct: int) -> bool:
+    """covered/denominator ≥ pct%，整數比較；分母為 0 不成立（沒有可執行行就沒有證據）。"""
+    return denominator > 0 and covered * 100 >= pct * denominator
+
+
+def lines_short(covered: int, denominator: int, pct: int) -> int:
+    """到 pct% 還差幾行（需要再多測到幾行）；已達成為 0。"""
+    return max(0, (pct * denominator + 99) // 100 - covered)
 
 
 # ---------------------------------------------------------------------------------------
@@ -421,20 +468,22 @@ def evaluate(
                 if not any(f.start <= ln <= f.end for ln in lines_sorted):
                     v.blind.append((rel, f.name, f.start, f.end))
     v.not_fakes = [(s.file, s.start, s.end) for s in scan.not_test_fakes]
+    # 分母缺口（盲區函式、cfg(not(test-fakes)) 產品碼）不在 coverage map 內：以未覆蓋計入目標判定的分母（最壞情況）
+    for rel, _name, a, b in v.blind:
+        v.gap[rel.split("/")[1]] = v.gap.get(rel.split("/")[1], 0) + (b - a + 1)
+    for rel, a, b in v.not_fakes:
+        v.gap[rel.split("/")[1]] = v.gap.get(rel.split("/")[1], 0) + (b - a + 1)
+    if plats:
+        for c in crates:
+            if v.crates[c].denominator == 0:
+                v.evidence.append(f"crate {c} 沒有任何可執行行（分母為 0）：沒有證據，不能判定該 crate 達到 {TARGET_CRATE_PCT}%")
     # ---- 判定 ----
     if v.evidence:
         v.status = "INSUFFICIENT"
     elif v.provisional:
         v.status = "INSUFFICIENT"  # 缺平台：總數不成立
     else:
-        clean = (
-            not v.exemption_problems
-            and all(c.net == 0 for c in v.crates.values())
-            and not v.blind
-            and not v.not_fakes
-            and v.have_numbers
-        )
-        v.status = "PASS" if clean else "FAIL"
+        v.status = "PASS" if (not v.exemption_problems and v.target_met) else "FAIL"
     if mode == "gate":
         _gate(v, crates, thresholds_path, base_thresholds_path)
     return v
@@ -515,8 +564,12 @@ def _gate(v: Verdict, crates: tuple[str, ...], thresholds_path: Path | None, bas
 # ---------------------------------------------------------------------------------------
 def render(v: Verdict) -> str:
     out: list[str] = []
-    out.append(f"覆蓋率判定（{v.mode}；規則 K1～K5）")
-    label = {"PASS": "判定：達標（100%）", "FAIL": "判定：未滿 100%", "INSUFFICIENT": "判定：證據不足"}[v.status]
+    out.append(f"覆蓋率判定（{v.mode}；規則 K1～K6）")
+    label = {
+        "PASS": f"判定：達標（合併 ≥{TARGET_TOTAL_PCT}% 且每個 crate ≥{TARGET_CRATE_PCT}%）",
+        "FAIL": f"判定：未達 {TARGET_TOTAL_PCT}%／{TARGET_CRATE_PCT}% 目標",
+        "INSUFFICIENT": "判定：證據不足",
+    }[v.status]
     out.append(label)
     for n in v.missing:
         out.append(f"{LABEL[n]} 未量")
@@ -546,19 +599,33 @@ def render(v: Verdict) -> str:
     out.append(f"豁免：{v.exempt_valid} 行（上限 {v.exempt_cap} 行＝分母 0.25%）")
     for p in v.exemption_problems:
         out.append(f"  ! {p}")
+    if v.have_numbers:
+        t = v.total
+        den = v.total_denominator
+        out.append(
+            f"合計{scope}：總行數 {den}，覆蓋 {t.covered}，未覆蓋 {den - t.covered}，覆蓋率 {_pct(t.covered, den)}，"
+            f"距 {TARGET_TOTAL_PCT}% 還差 {lines_short(t.covered, den, TARGET_TOTAL_PCT)} 行"
+        )
     for c, cc in v.crates.items():
-        out.append(f"crate {c}：分母 {cc.denominator}，覆蓋 {cc.covered}，未覆蓋 {cc.uncovered}，豁免 {cc.exempt}，淨未覆蓋 {cc.net}")
+        den = v.crate_denominator(c)
+        out.append(
+            f"crate {c}：總行數 {den}，覆蓋 {cc.covered}，未覆蓋 {den - cc.covered}，豁免 {cc.exempt}，淨未覆蓋 {cc.net}，"
+            f"覆蓋率 {_pct(cc.covered, den)}，距 {TARGET_TOTAL_PCT}% 還差 {lines_short(cc.covered, den, TARGET_TOTAL_PCT)} 行，"
+            f"距 {TARGET_CRATE_PCT}% 還差 {lines_short(cc.covered, den, TARGET_CRATE_PCT)} 行"
+        )
+    if v.gap:
+        out.append("分母缺口（以未覆蓋計入上列行數）：" + "、".join(f"{c} {n} 行" for c, n in sorted(v.gap.items())))
     if v.blind:
-        out.append(f"未被 coverage map 記錄的產品碼函式：{len(v.blind)} 個（疑似從未實例化的泛型，覆蓋率看不出來；100% 判定不成立）")
+        out.append(f"未被 coverage map 記錄的產品碼函式：{len(v.blind)} 個（疑似從未實例化的泛型，覆蓋率看不出來；函式範圍的行數以未覆蓋計入目標判定）")
         out.extend(f"  - {f}:{a}-{b} {n}" for f, n, a, b in v.blind[:20])
     if v.not_fakes:
         lines = sum(b - a + 1 for _, a, b in v.not_fakes)
-        out.append(f"分母缺口：{len(v.not_fakes)} 處 cfg(not(feature = \"test-fakes\")) 產品碼（約 {lines} 行）在 --all-features 量測下不會編譯，未納入分母；100% 判定不成立")
+        out.append(f"分母缺口：{len(v.not_fakes)} 處 cfg(not(feature = \"test-fakes\")) 產品碼（約 {lines} 行）在 --all-features 量測下不會編譯，未納入分母；以未覆蓋計入目標判定")
     if v.mode == "gate":
         if v.ratchet_status:
             out.append(f"門檻（棘輪）：{v.ratchet_status}" + (f"（基準 {v.basis}）" if v.basis else ""))
         out.extend(f"  {r}" for r in v.ratchet)
         out.extend(f"  ! {p}" for p in v.ratchet_problems)
         if v.status != "INSUFFICIENT" or v.provisional:
-            out.append("棘輪只保證不退步；通過不代表達到 100%。")
+            out.append(f"棘輪只保證不退步；通過不代表已達 {TARGET_TOTAL_PCT}%／{TARGET_CRATE_PCT}% 目標。")
     return "\n".join(out) + "\n"

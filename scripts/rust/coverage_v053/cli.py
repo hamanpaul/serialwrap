@@ -1,4 +1,4 @@
-"""命令列：judge（100% 判定）、gate（CI 棘輪門檻）、suggest（產生豁免條目）、run（建置＋量測，Linux／Windows）、selfcheck。"""
+"""命令列：judge（95%/90% 目標判定）、gate（CI 棘輪門檻）、suggest（產生豁免條目）、run（建置＋量測，Linux／Windows）、selfcheck。"""
 
 from __future__ import annotations
 
@@ -74,9 +74,9 @@ def _suggest(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python3 -m scripts.rust.coverage_v053", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    j = sub.add_parser("judge", help="100%% 判定（K2～K5）：退出碼 0 達標／1 未滿 100%%／3 證據不足")
+    j = sub.add_parser("judge", help="95%%/90%% 目標判定（K1、K2）：退出碼 0 達標（合併 ≥95%% 且每個 crate ≥90%%）/1 未達/3 證據不足")
     _common(j)
-    g = sub.add_parser("gate", help="CI 棘輪門檻（K4）：退出碼 0 通過／1 失敗／3 證據不足；通過不代表 100%%")
+    g = sub.add_parser("gate", help="CI 棘輪門檻（K4）：退出碼 0 通過／1 失敗／3 證據不足；通過不代表已達 95%%/90%% 目標")
     _common(g)
     g.add_argument("--thresholds", help="已登記的未覆蓋數（預設 <root>/%s/thresholds.json）" % DATA_DIR)
     g.add_argument("--base-thresholds", help="base 分支上的門檻檔；本檔任何數字比它大即失敗（只能往下調）")

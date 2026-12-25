@@ -813,9 +813,9 @@ def test_k5_unmet_prints_all_four_numbers_and_never_the_pass_word(tmp_path, caps
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 1, out
     assert "達標" not in out
-    assert "判定：未滿 100%" in out
-    assert re.search(r"未扣豁免：覆蓋 13/15（86\.67%）", out), out
-    assert re.search(r"扣除後：覆蓋 13/15（86\.67%）", out), out
+    assert "判定：未達 95%／90% 目標" in out
+    assert re.search(r"未扣豁免：覆蓋 13/15（86\.66%）", out), out
+    assert re.search(r"扣除後：覆蓋 13/15（86\.66%）", out), out
     assert re.search(r"平台 linux：覆蓋 13/15", out), out
     assert re.search(r"平台 windows：覆蓋 13/15", out), out
     assert re.search(r"豁免：0 行", out), out
@@ -1095,8 +1095,8 @@ def test_k4_ratchet_gate_passes_at_registered_count_and_fails_above(tmp_path, ca
         argv += ["--input", str(d)]
     code, out = _run(argv, capsys)
     assert code == 0, out
-    assert "達標" not in out, "棘輪通過不等於 100%"
-    assert "判定：未滿 100%" in out
+    assert "達標" not in out, "棘輪通過不等於達到 95%／90% 目標"
+    assert "判定：未達 95%／90% 目標" in out
     assert "門檻（棘輪）：通過" in out
     tight = _thresholds(tmp_path / "t2.json", {"union": {C1: 1, C2: 0}})
     argv2 = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(tight)]
@@ -1116,7 +1116,7 @@ def test_k4_ratchet_net_uncovered_subtracts_valid_exemptions(tmp_path, capsys):
     for d in inputs:
         argv += ["--input", str(d)]
     code, out = _run(argv, capsys)
-    # 淨未覆蓋 0 ≤ 門檻 0；但豁免超過 0.25% 上限仍使 100% 判定失敗，棘輪亦須反映（豁免不合規不得放行）
+    # 淨未覆蓋 0 ≤ 門檻 0；但豁免超過 0.25% 上限仍使目標判定失敗，棘輪亦須反映（豁免不合規不得放行）
     assert "豁免超過分母的 0.25%" in out
     assert code == 1
 
@@ -1749,7 +1749,7 @@ SHARED_LIB = """pub fn f(x: bool) -> i32 {
 
 
 def test_k1_test_hook_sharing_a_line_with_product_code_keeps_the_line(tmp_path, capsys):
-    """同一行在扣除區段之後還有產品敘述：整行保留在分母，未覆蓋就是未覆蓋（不得判 100%）。"""
+    """同一行在扣除區段之後還有產品敘述：整行保留在分母，未覆蓋就是未覆蓋（不得判達標）。"""
     _write(tmp_path, f"crates/{C1}/src/lib.rs", SHARED_LIB)
     _write(tmp_path, f"crates/{C2}/src/lib.rs", CORE_RS)
     lcov = {
