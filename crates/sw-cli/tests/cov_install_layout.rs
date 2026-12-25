@@ -317,7 +317,9 @@ fn posix_with_symlink_entries() -> (TestEnv, PathBuf) {
     std::fs::create_dir_all(&root.bin).unwrap();
     for name in &root.entry_names {
         let _ = std::fs::remove_file(root.bin.join(name));
-        std::os::unix::fs::symlink(root.versions.join("0.4.0").join("bin").join(name), root.bin.join(name)).unwrap();
+        sw_pal::fakes::real_fs()
+            .symlink_file(&root.bin.join(name), &root.versions.join("0.4.0").join("bin").join(name))
+            .expect("建立入口 symlink 失敗");
     }
     let new_version = root.versions.join(CURRENT_VERSION);
     (t, new_version)
@@ -351,7 +353,9 @@ fn switch_entries_rejects_relative_version_dir_and_non_regular_sources() {
     // 入口來源本身是 symlink：不得接受。
     let source = version_dir.join("bin").join(&root.entry_names[0]);
     std::fs::remove_file(&source).unwrap();
-    std::os::unix::fs::symlink("/etc/hostname", &source).unwrap();
+    sw_pal::fakes::real_fs()
+        .symlink_file(&source, std::path::Path::new("/etc/hostname"))
+        .expect("建立 symlink 失敗");
     match t.with_cli_ctx(|ctx| layout::switch_entries(ctx, &root, &version_dir)) {
         Err(LayoutError::Parse { message, path }) => {
             assert_eq!(message, "版本入口必須是已存在的一般檔案");

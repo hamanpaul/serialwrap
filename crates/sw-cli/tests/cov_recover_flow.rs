@@ -502,7 +502,9 @@ fn recover_restores_symlink_entries_of_a_posix_install() {
     for name in &root.entry_names {
         let entry = root.bin.join(name);
         let _ = std::fs::remove_file(&entry);
-        std::os::unix::fs::symlink(root.versions.join("0.4.0").join("bin").join(name), &entry).unwrap();
+        sw_pal::fakes::real_fs()
+            .symlink_file(&entry, &root.versions.join("0.4.0").join("bin").join(name))
+            .expect("建立入口 symlink 失敗");
     }
     assert_eq!(t.run_from_bundle(&["setup"]).0, 137);
     // 中斷時入口已有一個被切到新版：確認真的被動過，才有「還原」可言。
