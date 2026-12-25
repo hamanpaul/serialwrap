@@ -194,8 +194,8 @@ impl BackgroundCapture {
 
     /// 0.5.3 D2：之後加入的段改放 `spool`（`None`＝留記憶體）。只在尚未加入任何段時呼叫。
     pub fn spooled(mut self, spool: Option<Arc<Spool>>) -> BackgroundCapture {
-        if spool.is_some() && self.chunks.is_empty() {
-            self.chunks = ChunkStore::new(&self.cmd_id, spool);
+        if let Some(spool) = spool {
+            self.chunks.set_spool(spool);
         }
         self
     }

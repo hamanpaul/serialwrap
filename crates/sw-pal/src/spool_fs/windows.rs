@@ -136,7 +136,7 @@ impl SpoolDir for WindowsSpoolDir {
         let mut got = 0;
         while got < len {
             match file.seek_read(&mut buf[got..], offset + got as u64) {
-                Ok(0) => return Err(short_read(&path, len, got)),
+                Ok(0) => return Err(short_read(&path, len)),
                 Ok(n) => got += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(map_file_error(e)),

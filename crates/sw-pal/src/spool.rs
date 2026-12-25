@@ -781,6 +781,18 @@ impl ChunkStore {
         }
     }
 
+    /// 改放 `spool`（只在尚未加入任何段、也還沒有分享出去時生效；回傳是否生效）。
+    pub fn set_spool(&mut self, spool: Arc<Spool>) -> bool {
+        let Some(inner) = Arc::get_mut(&mut self.inner) else {
+            return false;
+        };
+        if !inner.st.get_mut().is_ok_and(|st| st.slots.is_empty()) {
+            return false;
+        }
+        inner.spool = Some(spool);
+        true
+    }
+
     /// 目前保留的段數。
     pub fn len(&self) -> usize {
         lock(&self.inner.st).slots.len()

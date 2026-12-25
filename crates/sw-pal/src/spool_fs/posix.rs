@@ -208,16 +208,11 @@ impl SpoolDir for PosixSpoolDir {
     fn read_at(&self, name: &str, offset: u64, len: usize) -> PalResult<Vec<u8>> {
         let file = self.open_existing(name)?;
         let mut buf = vec![0u8; len];
-        let mut got = 0;
-        while got < len {
-            match file.read_at(&mut buf[got..], offset + got as u64) {
-                Ok(0) => return Err(short_read(&join(&self.path, name), len, got)),
-                Ok(n) => got += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(map_file_error(e)),
-            }
+        match file.read_exact_at(&mut buf, offset) {
+            Ok(()) => Ok(buf),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(short_read(&join(&self.path, name), len)),
+            Err(e) => Err(map_file_error(e)),
         }
-        Ok(buf)
     }
 
     fn remove(&self, name: &str) -> PalResult<()> {

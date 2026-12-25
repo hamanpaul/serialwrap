@@ -92,8 +92,8 @@ impl FsRead for NativeFsOps {
 }
 
 impl FsOps for NativeFsOps {
-    fn spool_fs(&self) -> Option<std::sync::Arc<dyn crate::spool_fs::SpoolFs>> {
-        Some(crate::spool_fs::native())
+    fn spools_to_disk(&self) -> bool {
+        true
     }
 
     fn atomic_write(&self, p: &Path, data: &[u8], mode: Option<u32>) -> PalResult<()> {

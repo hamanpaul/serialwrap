@@ -127,13 +127,10 @@ pub(crate) fn check_name(name: &str) -> PalResult<()> {
 }
 
 /// 讀到的長度不足（檔案被截短）。
-pub(crate) fn short_read(path: &Path, want: usize, got: usize) -> PalError {
+pub(crate) fn short_read(path: &Path, want: usize) -> PalError {
     PalError::plain(
         PalErrorKind::Eof,
-        format!(
-            "落地檔內容不足：{}（需要 {want} bytes，只讀到 {got} bytes）",
-            path.display()
-        ),
+        format!("落地檔內容不足：{}（需要 {want} bytes）", path.display()),
     )
 }
 

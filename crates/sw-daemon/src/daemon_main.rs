@@ -1558,9 +1558,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     // 0.5.3 D2：background capture 與大量命令輸出的落地檔目錄（`<state_dir>/spool`）。在實例鎖與啟動存檔之後、
     // 任何 attach 之前開啟；取得目錄鎖後先清掉前一次留下的落地檔。不可用時（替身平台、另一個 daemon 持有目錄鎖、
     // 目錄不安全）全部留在記憶體，同修正前。
-    if let Some(spool_fs) = p.fs.spool_fs() {
+    if p.fs.spools_to_disk() {
         let state_dir = Path::new(&paths.state_dir);
         let _ = p.fs.mkdirs(state_dir);
+        let spool_fs = sw_pal::spool_fs::native();
         if let Some(spool) =
             sw_core::spool::Spool::open(&*spool_fs, &sw_core::spool::spool_dir_for(state_dir), warn.clone())
         {
