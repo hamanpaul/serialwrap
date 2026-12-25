@@ -1362,6 +1362,7 @@ def test_p1_ho_cycle_waits_for_external_holder_pid_exit(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(p1_handoff, "_read_ppid_map", lambda: {pane_pid: 1, holder_pid: pane_pid})
     monkeypatch.setattr(p1_handoff, "_pid_state", fake_state)
+    monkeypatch.setattr(p1_handoff, "_pane_holder_pids", lambda _pane, _dev: {holder_pid})
 
     class FakeTmux:
         def name(self, tag: str) -> str:

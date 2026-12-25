@@ -95,28 +95,29 @@ def _is_pid_alive(pid: int) -> bool:
     return state is not None and state not in ("Z", "X")
 
 
-def _resolve_holder_pids(held_pids_raw: Any, pane_pid_raw: Any) -> list[int]:
-    """將 DEVICE_STILL_HELD.pids 與本次建立的 tmux pane 行程樹對應，選出真正持有 tty 的目標 PID 清單（V053-dab4b0c-6／T3）。"""
-    held_pids: list[int] = []
+def _resolve_holder_pids(held_pids_raw: Any, observed: Sequence[int] | set[int]) -> tuple[list[int], str | None]:
+    """決定要等哪些 PID 退出：只信「本次 minicom 實際持有該 tty」的已觀測集合（V053-5d631ff-6）。
+
+    ``observed`` 是 minicom 開啟後、attach 之前自 ``/proc/<pid>/fd`` 量到的持有者；
+    不以整個 pane 行程樹或不相干的旁觀 PID 代替。DEVICE_STILL_HELD 帶 ``pids`` 時，
+    必須與已觀測集合有交集（否則 daemon 看到的持有者不是本次 minicom），回報錯誤說明；
+    沒帶 ``pids``（例如 ``holder_unknown``）時仍用先前確認過的已觀測 PID。
+    """
+    seen = sorted({int(p) for p in observed if int(p) > 0})
+    reported: set[int] = set()
     if isinstance(held_pids_raw, (list, tuple)):
         for raw in held_pids_raw:
             parsed = _parse_pos_int(raw)
             if parsed is not None:
-                held_pids.append(parsed)
-    pane_pid = _parse_pos_int(pane_pid_raw)
-    pane_tree = _pane_descendants(pane_pid)
-
-    if held_pids and pane_tree:
-        matched = sorted(set(held_pids) & pane_tree)
-        if matched:
-            return matched
-        # 若 holder 已 reparent 或為外來行程，仍以 DEVICE_STILL_HELD.pids 實際持有者為準（不退回只等 pane PID）。
-        return sorted(set(held_pids))
-    if held_pids:
-        return sorted(set(held_pids))
-    if pane_tree:
-        return sorted(pane_tree)
-    return []
+                reported.add(parsed)
+    if not seen:
+        return [], "沒有已觀測到持有該 tty 的本次 minicom PID"
+    if reported and not (reported & set(seen)):
+        return [], (
+            f"DEVICE_STILL_HELD.pids={sorted(reported)} 與本次 minicom 實際持有者 {seen} 沒有交集，"
+            "daemon 看到的持有者不是本次建立的 minicom"
+        )
+    return seen, None
 
 
 def _wait_pids_exit(pids: Sequence[int], *, timeout_s: float = 15.0, poll_s: float = 0.2) -> list[int]:
@@ -134,10 +135,11 @@ def _wait_pids_exit(pids: Sequence[int], *, timeout_s: float = 15.0, poll_s: flo
         time.sleep(poll_s)
 
 
-def _pane_holds_device(pane_pid: int | None, real_device: str) -> bool:
-    """檢查 pane 行程樹內是否已有行程實際開啟指定 tty 裝置（唯讀掃 /proc/<pid>/fd）。"""
+def _pane_holder_pids(pane_pid: int | None, real_device: str) -> set[int]:
+    """pane 行程樹內實際開啟指定 tty 裝置的 PID 集合（唯讀掃 /proc/<pid>/fd）；沒有或無 /proc 則為空集合。"""
     if pane_pid is None or not real_device:
-        return False
+        return set()
+    holders: set[int] = set()
     for pid in _pane_descendants(pane_pid):
         fd_dir = Path(f"/proc/{pid}/fd")
         try:
@@ -147,25 +149,28 @@ def _pane_holds_device(pane_pid: int | None, real_device: str) -> bool:
         for fd_link in fds:
             try:
                 if os.path.realpath(os.readlink(fd_link)) == real_device:
-                    return True
+                    holders.add(pid)
+                    break
             except OSError:
                 continue
-    return False
+    return holders
 
 
-def _wait_holder_opened(ctx, ses: str, attached: str, *, timeout_s: float = 10.0, poll_s: float = 0.2) -> bool:
-    """等待本次 tmux 啟動的 minicom 實際開啟目標 tty；非實體路徑或無 /proc 時立即返回供後續 attach 判定。"""
-    if not attached or not os.path.exists(attached) or not Path("/proc").is_dir():
-        return False
+def _wait_holder_opened(ctx, ses: str, attached: str, *, timeout_s: float = 10.0, poll_s: float = 0.2) -> set[int]:
+    """等本次 tmux 啟動的 minicom 實際開啟目標 tty，回傳實際持有該 tty 的 PID 集合；逾時仍沒有則回空集合。"""
+    if not attached:
+        return set()
     real_dev = os.path.realpath(attached)
     pane_pid_fn = getattr(ctx.tmux, "pane_pid", None)
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while True:
         raw_pid = pane_pid_fn(ses) if callable(pane_pid_fn) else ""
-        if _pane_holds_device(_parse_pos_int(raw_pid), real_dev):
-            return True
+        holders = _pane_holder_pids(_parse_pos_int(raw_pid), real_dev)
+        if holders:
+            return holders
+        if time.monotonic() >= deadline:
+            return set()
         time.sleep(poll_s)
-    return False
 
 
 def _case(id, title, hints=(), requires=(), destructive=True):
@@ -210,7 +215,20 @@ def p1_ho_cycle(ctx):
     try:
         ctx.tmux.new(ses, f"minicom -D {attached} -b 115200")  # 外部獨佔持有者
         started = True
-        _wait_holder_opened(ctx, ses, attached, timeout_s=10.0)
+        # V053-5d631ff-6：先證明「本次」minicom 真的持有該 tty，才開始交接；證明不了就 FAIL 並寫明，
+        # 不讓旁觀行程恰好持有 tty 而自行退出的情況冒充本次交接成功。
+        observed = _wait_holder_opened(ctx, ses, attached, timeout_s=10.0)
+        raw_pane_pid = pane_pid_fn(ses) if callable(pane_pid_fn) else ""
+        ctx.note("minicom-holder.json", json.dumps(
+            {"tty": attached, "real_tty": os.path.realpath(attached), "pane_pid": raw_pane_pid,
+             "observed_holder_pids": sorted(observed)}, ensure_ascii=False))
+        if not observed:
+            return CaseResult(
+                "FAIL",
+                reason=f"無法證明本次 minicom 持有 {attached}（pane_pid={raw_pane_pid or '未知'}，10s 內 pane 行程樹沒有任何行程開啟該 tty）；未開始交接",
+                category="environment",
+                reason_code="minicom_not_holding_tty",
+            )
         ctx.note("daemon-status.json", str(ctx.sw.run("daemon", "status")))  # foreign_holders 供參
         att = ctx.sw.run("device", "attach", "--selector", "COM1")
         ctx.note("attach-held.json", str(att))
@@ -218,18 +236,16 @@ def p1_ho_cycle(ctx):
             return CaseResult("FAIL",
                               reason=f"外部持有時 attach 未回 DEVICE_STILL_HELD（{att.get('error_code')}）",
                               category="test", reason_code="still_held_not_detected")
-        raw_pane_pid = pane_pid_fn(ses) if callable(pane_pid_fn) else ""
-        # 必須在 kill-session 之前將 DEVICE_STILL_HELD.pids 與本次 pane 行程樹對應，
-        # 避免 shell（pane PID）先退出後誤判 minicom 已釋放 tty（V053-dab4b0c-6／T3）。
-        holder_pids = _resolve_holder_pids(att.get("pids"), raw_pane_pid)
+        # 等待對象＝已觀測到持有該 tty 的本次 minicom PID；DEVICE_STILL_HELD.pids 必須與它相符。
+        holder_pids, mismatch = _resolve_holder_pids(att.get("pids"), observed)
         ctx.tmux.kill(ses)
         started = False
-        if not holder_pids:
+        if mismatch:
             return CaseResult(
                 "FAIL",
-                reason="無法從 DEVICE_STILL_HELD.pids 或 tmux pane 行程樹識別外部持有者 PID",
+                reason=mismatch,
                 category="environment",
-                reason_code="holder_pid_unknown",
+                reason_code="holder_pid_mismatch",
             )
         still_alive = _wait_pids_exit(holder_pids, timeout_s=15.0)
         ctx.note(

@@ -909,6 +909,8 @@ def test_v053_dab4b0c_6_p1_ho_cycle_waits_for_actual_tty_holder_after_pane_exits
         monkeypatch.setattr(p1_handoff, "_read_ppid_map", fake_ppid_map)
     if hasattr(p1_handoff, "_pid_state"):
         monkeypatch.setattr(p1_handoff, "_pid_state", proc_state)
+    # 本次 minicom（holder_pid）確實持有該 tty：以 /proc/<pid>/fd 的觀測替身提供
+    monkeypatch.setattr(p1_handoff, "_pane_holder_pids", lambda _pane, _dev: {holder_pid})
 
     class FakeTmux:
         def name(self, tag: str) -> str:
@@ -992,6 +994,7 @@ def test_v053_dab4b0c_6_p1_ho_cycle_timeout_reports_still_alive_holder_pid(tmp_p
         monkeypatch.setattr(p1_handoff, "_read_ppid_map", lambda: {pane_pid: 1, holder_pid: pane_pid})
     if hasattr(p1_handoff, "_pid_state"):
         monkeypatch.setattr(p1_handoff, "_pid_state", proc_state)
+    monkeypatch.setattr(p1_handoff, "_pane_holder_pids", lambda _pane, _dev: {holder_pid})
     monkeypatch.setattr(
         p1_handoff.os,
         "kill",
@@ -1041,8 +1044,8 @@ def test_v053_dab4b0c_6_p1_ho_cycle_timeout_reports_still_alive_holder_pid(tmp_p
 
 
 @pytest.mark.core_portable
-def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_falls_back_to_pane_tree_and_fails_if_unknown(tmp_path, monkeypatch):
-    """V053-dab4b0c-6／T3：DEVICE_STILL_HELD 未帶 pids 時改等整個 pane 行程樹；兩者皆空則 fail-closed 不得固定 sleep。"""
+def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_uses_observed_holder_and_fails_if_unproven(tmp_path, monkeypatch):
+    """V053-dab4b0c-6／T3：DEVICE_STILL_HELD 未帶 pids 時改等先前已觀測持有該 tty 的 PID；觀測不到任何持有者則 fail-closed。"""
     from realhw.cases import p1_handoff
 
     clock = [0.0]
@@ -1066,6 +1069,8 @@ def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_falls_back_to_pane_tree_and_fails
         monkeypatch.setattr(p1_handoff, "_read_ppid_map", lambda: {3000: 1, 3005: 3000})
     if hasattr(p1_handoff, "_pid_state"):
         monkeypatch.setattr(p1_handoff, "_pid_state", state_a)
+    # 本次 minicom（3005）持有 tty；pane_pid 取不到時觀測不到任何持有者
+    monkeypatch.setattr(p1_handoff, "_pane_holder_pids", lambda pane, _dev: {3005} if pane else set())
     monkeypatch.setattr(
         p1_handoff.os,
         "kill",
@@ -1105,7 +1110,7 @@ def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_falls_back_to_pane_tree_and_fails
     assert res_a.verdict == "PASS", res_a
     assert killed_at and (attach_times[1] - killed_at[0]) >= 2.0, (killed_at, attach_times)
 
-    # 情境 B：pids=[] 且 pane_pid="" → 無法識別任何持有者 PID，直接 fail-closed
+    # 情境 B：pane_pid="" → 觀測不到本次 minicom 持有 tty，在交接開始之前就 fail-closed（V053-5d631ff-6）
     class TmuxEmpty(TmuxA):
         def pane_pid(self, _ses: str) -> str: return ""
 
@@ -1115,8 +1120,8 @@ def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_falls_back_to_pane_tree_and_fails
     ctx_b = SimpleNamespace(cfg={"timeouts": {"ready_wait_s": 5}}, tmux=TmuxEmpty(), sw=SwA(), note=lambda *_a: None)
     res_b = p1_handoff.p1_ho_cycle(ctx_b)
     assert res_b.verdict == "FAIL", res_b
-    assert res_b.reason_code == "holder_pid_unknown", res_b
-    assert len(attach_times) == 1, attach_times
+    assert res_b.reason_code == "minicom_not_holding_tty", res_b
+    assert attach_times == [], f"證明不了 minicom 持有 tty 時不得開始交接：{attach_times}"
 
 
 @pytest.mark.core_portable
@@ -1162,3 +1167,136 @@ def test_v053_5d631ff_5_rule_lost_while_waiting_fails_with_reason_and_no_interac
     res = p1_console.p1_con_busy(ctx)
     assert res.verdict == "FAIL" and res.reason_code == "prompt_rule_unavailable", res
     assert opened == []
+
+
+def _handoff_bench(monkeypatch, p1_handoff, *, observed, rpc_pids, bystander_exit_s=5.0):
+    """p1-ho-cycle 的替身工作台：``observed`` 為本次 minicom 實際持有 tty 的 PID 集合（可為空＝minicom 沒開到 tty）；
+    另有一個旁觀行程 9999 持有同一個 tty，``bystander_exit_s`` 秒後自行退出。"""
+    clock = [0.0]
+    monkeypatch.setattr(p1_handoff.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_handoff.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+    killed: list[float] = []
+    attaches: list[float] = []
+    bystander = 9999
+
+    def state(pid: int):
+        if pid == bystander:
+            return "S" if clock[0] < bystander_exit_s else None
+        if pid in observed:
+            return None if killed else "S"
+        return None
+
+    monkeypatch.setattr(p1_handoff, "_pid_state", state)
+    monkeypatch.setattr(p1_handoff, "_read_ppid_map", lambda: {1000: 1, **{pid: 1000 for pid in observed}})
+    monkeypatch.setattr(p1_handoff, "_pane_holder_pids", lambda _pane, _dev: set(observed))
+    released = [False]
+
+    class Tmux:
+        def name(self, tag): return f"ses-{tag}"
+        def new(self, _ses, _cmd): pass
+        def pane_pid(self, _ses): return "1000"
+        def kill(self, _ses): killed.append(clock[0])
+
+    class Sw:
+        def session(self, com):
+            return {"attached_real_path": "/dev/ttyUSB-fake", "state": "RELEASED" if (com == "COM1" and released[0]) else "READY"}
+
+        def run(self, *args, **_kw):
+            if args[:2] == ("device", "release"):
+                released[0] = True
+            elif args[:2] == ("device", "attach"):
+                if "--force" in args:
+                    released[0] = False
+                    return {"ok": True}
+                attaches.append(clock[0])
+                if state(bystander) is not None or any(state(p) is not None for p in observed):
+                    return {"ok": False, "error_code": "DEVICE_STILL_HELD", "pids": list(rpc_pids), "holder_unknown": False}
+                released[0] = False
+            return {"ok": True}
+
+        def wait_state(self, com, want, timeout_s=60.0):
+            return self.session(com).get("state") == want
+
+    notes: dict[str, str] = {}
+    ctx = SimpleNamespace(cfg={"timeouts": {"ready_wait_s": 5}}, tmux=Tmux(), sw=Sw(),
+                          note=lambda name, content: notes.__setitem__(name, content))
+    return ctx, attaches, killed, notes
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_6_minicom_never_opened_tty_fails_even_if_bystander_holder_exits(monkeypatch):
+    """V053-5d631ff-6：本次 minicom 沒開到 tty、旁觀行程恰好持有並在期限內退出時，不得 PASS；寫明證明不了，且不開始交接。"""
+    from realhw.cases import p1_handoff
+
+    ctx, attaches, _killed, notes = _handoff_bench(monkeypatch, p1_handoff, observed=set(), rpc_pids=[9999])
+    res = p1_handoff.p1_ho_cycle(ctx)
+    assert res.verdict == "FAIL" and res.reason_code == "minicom_not_holding_tty", res
+    assert "無法證明" in res.reason and "/dev/ttyUSB-fake" in res.reason, res.reason
+    assert attaches == [], "證明不了 minicom 持有 tty 時不得開始交接（attach）"
+    assert '"observed_holder_pids": []' in notes["minicom-holder.json"], notes
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_6_rpc_pids_must_match_observed_minicom_holder(monkeypatch):
+    """V053-5d631ff-6：DEVICE_STILL_HELD.pids 與本次 minicom 的已觀測持有者沒有交集時，不接受旁觀 PID 當成功證據。"""
+    from realhw.cases import p1_handoff
+
+    ctx, attaches, _killed, _notes = _handoff_bench(monkeypatch, p1_handoff, observed={1005}, rpc_pids=[9999])
+    res = p1_handoff.p1_ho_cycle(ctx)
+    assert res.verdict == "FAIL" and res.reason_code == "holder_pid_mismatch", res
+    assert "9999" in res.reason and "1005" in res.reason, res.reason
+    assert len(attaches) == 1, f"不得在對不上持有者時繼續第二次 attach：{attaches}"
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_6_observed_holder_passes_when_rpc_pids_agree_or_absent(monkeypatch):
+    """V053-5d631ff-6：已觀測持有者與 RPC 相符（或 RPC 沒給 pids）時，原本的交接流程照常 PASS，斷言不放寬。"""
+    from realhw.cases import p1_handoff
+
+    for rpc_pids in ([1005], [1005, 9999], []):
+        ctx, attaches, killed, _ = _handoff_bench(monkeypatch, p1_handoff, observed={1005}, rpc_pids=rpc_pids,
+                                                   bystander_exit_s=0.0)
+        res = p1_handoff.p1_ho_cycle(ctx)
+        assert res.verdict == "PASS", (rpc_pids, res)
+        assert len(attaches) == 2 and killed, (rpc_pids, attaches, killed)
+
+
+@pytest.mark.core_portable
+def test_v053_5d631ff_6_resolve_holder_pids_rules():
+    """V053-5d631ff-6：等待對象只來自已觀測集合；有 RPC pids 就必須有交集，不退回整個 pane 樹或旁觀 PID。"""
+    from realhw.cases import p1_handoff
+
+    assert p1_handoff._resolve_holder_pids([1005], {1000, 1005}) == ([1000, 1005], None)
+    assert p1_handoff._resolve_holder_pids([], {1005}) == ([1005], None)
+    assert p1_handoff._resolve_holder_pids(None, {1005}) == ([1005], None)
+    pids, err = p1_handoff._resolve_holder_pids([9999], {1000, 1005})
+    assert pids == [] and err and "9999" in err
+    pids, err = p1_handoff._resolve_holder_pids([1005], set())
+    assert pids == [] and err
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_5d631ff_6_pane_holder_scan_sees_real_fd_holder_in_tree_only(tmp_path):
+    """V053-5d631ff-6：真實 /proc 掃描：只回報 pane 行程樹內確實開啟該裝置的 PID，不含樹外的旁觀持有者。"""
+    import subprocess
+    import sys
+    import time as real_time
+    from realhw.cases import p1_handoff
+
+    dev = tmp_path / "fake-tty"
+    dev.write_text("", encoding="utf-8")
+    code = "import sys,time; f=open(sys.argv[1]); print('opened', flush=True); time.sleep(30)"
+    in_tree = subprocess.Popen([sys.executable, "-c", code, str(dev)], stdout=subprocess.PIPE, text=True)
+    bystander = subprocess.Popen([sys.executable, "-c", code, str(dev)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert in_tree.stdout.readline().strip() == "opened"
+        assert bystander.stdout.readline().strip() == "opened"
+        real_dev = os.path.realpath(dev)
+        assert p1_handoff._pane_holder_pids(in_tree.pid, real_dev) == {in_tree.pid}
+        assert bystander.pid not in p1_handoff._pane_holder_pids(in_tree.pid, real_dev)
+        assert p1_handoff._pane_holder_pids(in_tree.pid, real_dev + "-other") == set()
+    finally:
+        for proc in (in_tree, bystander):
+            proc.kill()
+            proc.wait(timeout=5)
