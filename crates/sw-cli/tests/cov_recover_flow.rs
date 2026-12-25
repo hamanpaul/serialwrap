@@ -6,6 +6,7 @@
 mod support;
 
 use support::*;
+use sw_pal::service_ctl::ServiceResult;
 use sw_proto::pyjson::{dumps_dict, PyDict, PyValue, DISK_STABLE};
 
 fn health(version: &str) -> String {
@@ -214,4 +215,51 @@ fn recover_restores_install_where_config_never_existed() {
     assert!(report.ok, "{report:?}");
     assert!(!t.config_path().exists(), "原本沒有的 config 不得被建出來");
     assert!(t.journal_json().is_none());
+}
+
+// ---- 復原時舊實例仍在：停止失敗的各種回報 ---------------------------------------------------------
+
+/// 切換後中斷、而 endpoint 上又出現一個永遠不結束的實例（pid 7000）。
+fn crashed_with_stubborn_instance() -> TestEnv {
+    let t = crashed_at(POST_SWITCH);
+    let ep = TestEnv::win_endpoint();
+    t.rpc().revive_endpoint(ep);
+    t.rpc().respond(ep, "health.ping", r#"{"ok":true,"pid":7000,"version":"0.4.0"}"#);
+    t.rpc().respond(ep, "health.status", r#"{"ok":true,"pid":7000,"version":"0.4.0","wal":{"healthy":true}}"#);
+    t.rpc().respond(ep, "daemon.handoff_stop", r#"{"ok":true,"stopping":true,"handoff_token":"0123456789abcdef0123456789abcdef"}"#);
+    t.procs().add_instance(sw_pal::proc_scan::DaemonProc {
+        pid: 7000,
+        socket: Some(ep.to_string()),
+        tree: vec![sw_pal::proc_scan::ProcIdentity { pid: 7000, start_ticks: Some(7000) }],
+    });
+    t.procs().alive_while(7000, std::sync::Arc::new(|| true));
+    t
+}
+
+#[test]
+fn recover_reports_handoff_timeout_when_instance_never_exits() {
+    let t = crashed_with_stubborn_instance();
+    let report = t.recover().unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(
+        (report.error_code, report.reason.as_deref(), report.message.as_deref()),
+        (Some("TIMEOUT"), Some("handoff_timeout"), Some("daemon 交接逾時；保留 journal 待確認"))
+    );
+    assert!(report.journal_kept);
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
+    assert_eq!(current_version(&t), "0.4.0", "停不下來就不得繼續還原");
+}
+
+#[test]
+fn recover_reports_failed_hard_stop_as_unverified_hold() {
+    let t = crashed_with_stubborn_instance();
+    // 復原重用中斷前的 hold，所以第一個需要服務回應的動作就是 hard_stop。
+    t.service().respond(ServiceResult { ok: false, mode: "windows-task".into(), action: "hard_stop".into(), rc: Some(1), stdout: None, stderr: None, error_code: Some("INTERNAL_ERROR"), hint: Some("cannot end task".into()), phase: None });
+    let report = t.recover().unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!((report.error_code, report.reason.as_deref()), (Some("INTERNAL_ERROR"), Some("autostart_hold_unverified")));
+    assert_eq!(report.message.as_deref(), Some("cannot end task"));
+    assert!(acts(&t).iter().any(|a| a == "hard_stop"), "必須真的嘗試過 hard_stop：{:?}", acts(&t));
+    assert!(report.journal_kept);
+    assert_eq!(journal_step(&t).as_deref(), Some("entries_switching"));
 }

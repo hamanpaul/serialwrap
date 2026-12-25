@@ -603,3 +603,36 @@ fn update_refuses_to_overwrite_a_corrupt_existing_version_directory() {
     assert!(acts(&t).is_empty());
     assert_eq!(current_version(&t), "0.4.0");
 }
+
+// ---- 入口切換失敗與入口回復 ------------------------------------------------------------------
+
+#[test]
+fn update_entry_switch_failure_is_reported_and_previous_entries_are_restored() {
+    let t = upd().with_fs_fault_replace_source_contains("serialwrapd.exe.new");
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")), ("INTERNAL_ERROR", "update_start_and_verify", "install_io"));
+    assert_eq!(s(&j, "message"), "fake replace fault");
+    assert_reverted_to_old(&t, &j, "install_io");
+    assert_eq!(
+        t.entry_bytes("serialwrapd.exe"),
+        t.version_bytes("0.4.0", "bin/serialwrapd.exe"),
+        "第二個入口切換失敗，兩個入口都必須回到舊版"
+    );
+}
+
+#[test]
+fn update_reports_when_entry_switch_fails_and_the_entries_cannot_be_reverted_either() {
+    let t = upd()
+        .with_fs_fault_replace_source_contains("serialwrapd.exe.new")
+        .with_fs_fault_replace_source_contains(".old.");
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")), ("INTERNAL_ERROR", "update_start_and_verify", "pairing_mismatch"));
+    assert_eq!(s(&j, "message"), "安裝入口切換失敗且回復未完成");
+    assert!(s(&j, "original").contains("fake replace fault"), "{j:?}");
+    assert!(s(&j, "revert").contains("入口回復失敗"), "{j:?}");
+    // 入口層的回復失敗不代表整個更新無法還原：交易層以快照／備份把入口、current 與設定都還原，journal 清除。
+    assert_reverted_to_old(&t, &j, "pairing_mismatch");
+    assert_eq!(t.entry_bytes("serialwrapd.exe"), t.version_bytes("0.4.0", "bin/serialwrapd.exe"));
+}
