@@ -767,3 +767,156 @@ def test_g2_cmd_zip_refuses_overwrite_and_output_inside_input_tree(tmp_path: Pat
     res_inside = _run_win_helper("zip", "--bundle-root", str(bundle), "--output", str(inside_zip))
     assert res_inside.returncode != 0, "輸出 zip 位於 bundle_root 內必須拒絕"
     assert inside_zip.is_file() and inside_zip.read_bytes() == b"keep-inside"
+
+
+# ---------------------------------------------------------------- G7：同一 Release 所有壓縮檔（含符號檔）可重現且共用實作
+
+
+def _set_created_at_and_metadata(
+    bundle_dir: Path,
+    symbols_dir: Path,
+    *,
+    created_at: str,
+    mtime: int,
+    file_mode: int,
+    dir_mode: int,
+) -> None:
+    manifest_path = bundle_dir / "versions" / VERSION / "release-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["created_at"] = created_at
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    for root in (bundle_dir, symbols_dir):
+        for path in [root, *sorted(root.rglob("*"))]:
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                os.chmod(path, dir_mode)
+            else:
+                # 保留使用者可執行位元給原本可執行的檔案，其餘只改變 group/other 權限模擬不同 umask。
+                cur = path.stat().st_mode
+                mode = (file_mode | 0o100) if (cur & 0o100) else file_mode
+                os.chmod(path, mode)
+            os.utime(path, (mtime, mtime))
+
+
+@pytest.mark.memory_only
+def test_g7_symbol_and_bundle_archives_reproducible_across_mtime_and_umask(tmp_path: Path) -> None:
+    """G7：只改來源 mtime、只改 umask（0022 vs 0077），Linux 與 Windows 符號檔與安裝包皆逐位元組相同且 header 固定。"""
+    rc = importlib.import_module("test_release_rc_workflow")
+    assets_mod = _assets()
+    created_at = "2026-12-20T01:02:04Z"
+    expected_epoch = 1797728524
+
+    def build_rc(tag_dir: Path, *, mtime: int, file_mode: int, dir_mode: int) -> Path:
+        linux = rc._bundle(tag_dir / "in", "linux")
+        windows = rc._bundle(tag_dir / "in", "windows")
+        linux_sym = rc._symbols_dir(linux)
+        windows_sym = rc._symbols_dir(windows)
+        (linux_sym / ".mkbundle-owner").write_text("owner\n", encoding="utf-8")
+        (windows_sym / ".mkbundle-owner").write_text("owner\n", encoding="utf-8")
+        _set_created_at_and_metadata(linux, linux_sym, created_at=created_at, mtime=mtime, file_mode=file_mode, dir_mode=dir_mode)
+        _set_created_at_and_metadata(windows, windows_sym, created_at=created_at, mtime=mtime, file_mode=file_mode, dir_mode=dir_mode)
+        guide = tag_dir / "guide.md"
+        guide.write_text("試裝說明\n", encoding="utf-8")
+        out = tag_dir / "out"
+        assets_mod.prepare_rc_assets(
+            tag=f"v{VERSION}-rc.1",
+            version_file=ROOT / "VERSION",
+            tag_commit=rc.COMMIT,
+            linux_bundle=linux,
+            windows_bundle=windows,
+            linux_symbols=linux_sym,
+            windows_symbols=windows_sym,
+            guide=guide,
+            out_dir=out,
+        )
+        return out
+
+    base = build_rc(tmp_path / "base", mtime=1_700_000_000, file_mode=0o644, dir_mode=0o755)
+    diff_mtime = build_rc(tmp_path / "diff-mtime", mtime=1_800_000_000, file_mode=0o644, dir_mode=0o755)
+    diff_umask = build_rc(tmp_path / "diff-umask", mtime=1_700_000_000, file_mode=0o600, dir_mode=0o700)
+
+    linux_dbg_name = assets_mod.symbol_asset_name(VERSION, "linux")
+    win_dbg_name = assets_mod.symbol_asset_name(VERSION, "windows")
+    win_bundle_name = f"serialwrap-{VERSION}-windows-x86_64.zip"
+
+    for label, other in (("只改 mtime", diff_mtime), ("只改 umask", diff_umask)):
+        assert (base / linux_dbg_name).read_bytes() == (other / linux_dbg_name).read_bytes(), f"{label}：Linux 符號檔不一致"
+        assert (base / win_dbg_name).read_bytes() == (other / win_dbg_name).read_bytes(), f"{label}：Windows 符號檔不一致"
+        assert (base / win_bundle_name).read_bytes() == (other / win_bundle_name).read_bytes(), f"{label}：Windows 安裝包不一致"
+        assert (base / "SHA256SUMS").read_bytes() == (other / "SHA256SUMS").read_bytes(), f"{label}：SHA256SUMS 不一致"
+
+    # 驗證 Linux 符號檔 gzip header（無檔名、mtime=0、level=9）與 tar 欄位正規化。
+    linux_dbg_bytes = (base / linux_dbg_name).read_bytes()
+    assert linux_dbg_bytes[:10] == bytes.fromhex("1f8b08000000000002ff"), f"gzip header 未固定：{linux_dbg_bytes[:10].hex()}"
+    with tarfile.open(base / linux_dbg_name, mode="r:gz") as tar:
+        members = tar.getmembers()
+    assert {(m.uid, m.gid, m.uname, m.gname) for m in members} == {(0, 0, "", "")}
+    assert {m.mtime for m in members} == {expected_epoch}
+    assert all(m.mode == (0o755 if m.isdir() else 0o644) for m in members)
+    assert not any(m.name.endswith(".mkbundle-owner") for m in members)
+
+    # 驗證 Windows 符號檔 zip 欄位（時間取 bundle manifest epoch、權限固定 0644）。
+    with zipfile.ZipFile(base / win_dbg_name) as zf:
+        infos = zf.infolist()
+    assert {info.date_time for info in infos} == {(2026, 12, 20, 1, 2, 4)}
+    assert {info.external_attr for info in infos} == {0o100644 << 16}
+
+
+@pytest.mark.process_rpc
+def test_g7_tag_path_and_mkbundle_windows_share_reproducible_archiver(tmp_path: Path) -> None:
+    """G7：tag 路徑的 Linux 符號打包與 Windows mkbundle_windows.py zip 與 RC 路徑共用同一可重現實作。"""
+    symbols_step = _job_step("publish-linux-bundle", "symbols")["run"]
+    assert "release_assets.py package-symbols --platform linux" in symbols_step
+    assert "tar -C" not in symbols_step and "-czf" not in symbols_step
+
+    rc = importlib.import_module("test_release_rc_workflow")
+    assets_mod = _assets()
+    created_at = "2026-12-20T01:02:04Z"
+
+    linux = rc._bundle(tmp_path / "in", "linux")
+    windows = rc._bundle(tmp_path / "in", "windows")
+    linux_sym = rc._symbols_dir(linux)
+    windows_sym = rc._symbols_dir(windows)
+    (linux_sym / ".mkbundle-owner").write_text("owner\n", encoding="utf-8")
+    (windows_sym / ".mkbundle-owner").write_text("owner\n", encoding="utf-8")
+    _set_created_at_and_metadata(linux, linux_sym, created_at=created_at, mtime=1_700_000_000, file_mode=0o600, dir_mode=0o700)
+    _set_created_at_and_metadata(windows, windows_sym, created_at=created_at, mtime=1_700_000_000, file_mode=0o600, dir_mode=0o700)
+
+    guide = tmp_path / "guide.md"
+    guide.write_text("試裝說明\n", encoding="utf-8")
+    rc_out = tmp_path / "rc-out"
+    assets_mod.prepare_rc_assets(
+        tag=f"v{VERSION}-rc.1",
+        version_file=ROOT / "VERSION",
+        tag_commit=rc.COMMIT,
+        linux_bundle=linux,
+        windows_bundle=windows,
+        linux_symbols=linux_sym,
+        windows_symbols=windows_sym,
+        guide=guide,
+        out_dir=rc_out,
+    )
+
+    tag_out = tmp_path / "tag-out"
+    res = subprocess.run(
+        [
+            sys.executable, str(ROOT / "scripts/rust/release_assets.py"), "package-symbols",
+            "--platform", "linux", "--version", VERSION,
+            "--symbols", str(linux_sym), "--bundle", str(linux), "--out-dir", str(tag_out),
+        ],
+        capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    linux_dbg_name = assets_mod.symbol_asset_name(VERSION, "linux")
+    assert (tag_out / linux_dbg_name).read_bytes() == (rc_out / linux_dbg_name).read_bytes()
+
+    # Windows mkbundle_windows.py zip（含 --epoch-from）與 RC 路徑逐位元組相同。
+    win_zip = tmp_path / "win-out" / f"serialwrap-{VERSION}-windows-x86_64.zip"
+    win_sym_zip = tmp_path / "win-out" / f"serialwrap-{VERSION}-windows-x86_64-debug.zip"
+    r1 = _run_win_helper("zip", "--bundle-root", str(windows), "--output", str(win_zip))
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    r2 = _run_win_helper("zip", "--bundle-root", str(windows_sym), "--epoch-from", str(windows), "--output", str(win_sym_zip))
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert win_zip.read_bytes() == (rc_out / win_zip.name).read_bytes()
+    assert win_sym_zip.read_bytes() == (rc_out / win_sym_zip.name).read_bytes()
