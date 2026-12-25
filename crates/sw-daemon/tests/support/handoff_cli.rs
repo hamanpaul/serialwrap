@@ -503,6 +503,8 @@ fn repository_root() -> PathBuf {
 const WIN_TASK_QUERY_MAX_ATTEMPTS: usize = 3;
 const WIN_TASK_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// 測試交握閘門未成立時的額外等待上限（僅 [`run_probe_command_gated`] 使用）。
+const PROBE_GATE_HARD_CAP: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq, Eq)]
 enum ProbeCmdOutcome {
@@ -518,6 +520,9 @@ enum ProbeCmdOutcome {
         stderr: Vec<u8>,
     },
     SpawnFailed(String),
+    /// 命令已正常退出，但至少一條輸出管線未能在寬限內讀至 EOF 或讀取發生 I/O 錯誤：
+    /// 缺少的證據不得當成「空輸出」，一律 fail closed（V053-04c1eff-3）。
+    PipeReadFailed(String),
 }
 
 fn spawn_pipe_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
@@ -530,7 +535,18 @@ fn spawn_pipe_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std
     rx
 }
 
-fn run_probe_command_checked(mut cmd: Command, timeout: Duration) -> ProbeCmdOutcome {
+fn run_probe_command_checked(cmd: Command, timeout: Duration) -> ProbeCmdOutcome {
+    run_probe_command_gated(cmd, timeout, &|| true)
+}
+
+/// 同 [`run_probe_command_checked`]，但逾時計時從 `start_gate()` 第一次回 true 才起算（測試用交握：
+/// 子行程確認已輸出並 flush 後才開始計逾時，避免慢速 runner 上 Python 啟動時間吃掉期限；V053-04c1eff-6）。
+/// 閘門始終不成立時，以 `timeout + PROBE_GATE_HARD_CAP` 為硬上限，避免測試無限等待。
+fn run_probe_command_gated(
+    mut cmd: Command,
+    timeout: Duration,
+    start_gate: &dyn Fn() -> bool,
+) -> ProbeCmdOutcome {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -540,12 +556,17 @@ fn run_probe_command_checked(mut cmd: Command, timeout: Duration) -> ProbeCmdOut
     };
     let stdout_rx = spawn_pipe_reader(child.stdout.take().expect("stdout 已設為 piped"));
     let stderr_rx = spawn_pipe_reader(child.stderr.take().expect("stderr 已設為 piped"));
-    let deadline = Instant::now() + timeout;
+    let hard_cap = Instant::now() + timeout + PROBE_GATE_HARD_CAP;
+    let mut deadline: Option<Instant> = None;
 
     let exited_status = loop {
+        if deadline.is_none() && start_gate() {
+            deadline = Some(Instant::now() + timeout);
+        }
+        let limit = deadline.unwrap_or(hard_cap);
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) if Instant::now() < limit => thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -563,21 +584,19 @@ fn run_probe_command_checked(mut cmd: Command, timeout: Duration) -> ProbeCmdOut
     let stderr_res = stderr_rx.recv_timeout(PROBE_PIPE_DRAIN_GRACE);
 
     match exited_status {
-        Some(status) => {
-            let stdout = match stdout_res {
-                Ok(Ok(bytes)) => bytes,
-                _ => Vec::new(),
-            };
-            let stderr = match stderr_res {
-                Ok(Ok(bytes)) => bytes,
-                _ => Vec::new(),
-            };
-            ProbeCmdOutcome::Exited {
+        Some(status) => match (stdout_res, stderr_res) {
+            (Ok(Ok(stdout)), Ok(Ok(stderr))) => ProbeCmdOutcome::Exited {
                 rc: status.code().unwrap_or(-1),
                 stdout,
                 stderr,
-            }
-        }
+            },
+            (stdout_res, stderr_res) => ProbeCmdOutcome::PipeReadFailed(format!(
+                "子行程已退出（rc={:?}）但輸出管線未完整讀取：stdout={}、stderr={}",
+                status.code(),
+                describe_pipe_result(&stdout_res),
+                describe_pipe_result(&stderr_res),
+            )),
+        },
         None => {
             let (out_ok, stdout) = match stdout_res {
                 Ok(Ok(bytes)) => (true, bytes),
@@ -594,6 +613,16 @@ fn run_probe_command_checked(mut cmd: Command, timeout: Duration) -> ProbeCmdOut
                 stderr,
             }
         }
+    }
+}
+
+fn describe_pipe_result(
+    result: &Result<std::io::Result<Vec<u8>>, mpsc::RecvTimeoutError>,
+) -> String {
+    match result {
+        Ok(Ok(bytes)) => format!("已讀 {} bytes", bytes.len()),
+        Ok(Err(error)) => format!("讀取錯誤 {error}"),
+        Err(error) => format!("寬限內未讀到 EOF（{error}）"),
     }
 }
 
@@ -621,6 +650,9 @@ fn classify_windows_task_probe(outcome: ProbeCmdOutcome) -> TaskProbeResult {
         )),
         ProbeCmdOutcome::SpawnFailed(error) => {
             TaskProbeResult::Failed(format!("啟動查詢子行程失敗：{error}"))
+        }
+        ProbeCmdOutcome::PipeReadFailed(detail) => {
+            TaskProbeResult::Failed(format!("查詢輸出管線讀取失敗（不視為空輸出）：{detail}"))
         }
         ProbeCmdOutcome::Exited { rc, stdout, stderr } => {
             let out_s = String::from_utf8_lossy(&stdout);
@@ -1048,19 +1080,22 @@ fn host_windows_task_query_retry_respects_ruling_3() {
     }
 
     // 4. V053-e4151c9-3 真實子行程測試：先輸出到 stdout 或 stderr 再卡住逾時，必須保留輸出且只查一次（零重試）。
+    //    V053-04c1eff-6：子行程 flush 輸出後才建立閘門檔，逾時從閘門成立後起算（交握），
+    //    慢速 runner 上 Python 啟動再久也不會把「先輸出」誤判成純逾時。
     let python = test_python_exe();
-    for (label, script, expected_needle) in [
-        (
-            "stdout-then-hang",
-            "import sys, time; sys.stdout.write('diag-stdout-line\\n'); sys.stdout.flush(); time.sleep(5)",
-            "diag-stdout-line",
-        ),
-        (
-            "stderr-then-hang",
-            "import sys, time; sys.stderr.write('diag-stderr-line\\n'); sys.stderr.flush(); time.sleep(5)",
-            "diag-stderr-line",
-        ),
+    for (label, stream, expected_needle) in [
+        ("stdout-then-hang", "stdout", "diag-stdout-line"),
+        ("stderr-then-hang", "stderr", "diag-stderr-line"),
     ] {
+        let gate_path = cargo_target_tmpdir().join(format!(
+            "probe-gate-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&gate_path);
+        let script = format!(
+            "import sys, time; f = sys.{stream}; f.write('{expected_needle}\\n'); f.flush(); \
+             open(sys.argv[1], 'w').close(); time.sleep(30)"
+        );
         let mut sub_calls = 0usize;
         let mut sub_sleeps = 0usize;
         let err = query_windows_task_with_retry(
@@ -1070,14 +1105,16 @@ fn host_windows_task_query_retry_respects_ruling_3() {
             || {
                 sub_calls += 1;
                 let mut cmd = Command::new(&python);
-                cmd.args(["-S", "-u", "-c", script]);
-                classify_windows_task_probe(run_probe_command_checked(
+                cmd.args(["-S", "-u", "-c", &script]).arg(&gate_path);
+                classify_windows_task_probe(run_probe_command_gated(
                     cmd,
                     Duration::from_millis(1500),
+                    &|| gate_path.exists(),
                 ))
             },
         )
         .expect_err("先輸出再逾時的子行程必須失敗");
+        let _ = fs::remove_file(&gate_path);
         assert_eq!(sub_calls, 1, "{label} 已有輸出，只可查詢一次（不得重試）：{err}");
         assert_eq!(sub_sleeps, 0, "{label} 不得進入重試睡眠：{err}");
         assert!(
@@ -1106,4 +1143,51 @@ fn host_windows_task_query_retry_respects_ruling_3() {
     .expect_err("連續 3 次純無輸出逾時必須失敗");
     assert_eq!(silent_calls, 3, "純無輸出逾時應恰好嘗試 3 次：{silent_err}");
     assert_eq!(silent_sleeps, 2, "純無輸出逾時應重試睡眠 2 次：{silent_err}");
+}
+
+#[test]
+fn host_windows_task_probe_exited_branch_fails_closed_on_incomplete_pipes() {
+    // V053-04c1eff-3：查詢退出碼 0 且 stdout 為合法狀態，但 stderr 沒讀完或讀取失敗時，
+    // 缺失的證據不得被當成空輸出而分類成功；必須 Failed 且只查一次（不重試）。
+    let detail = "stderr=寬限內未讀到 EOF".to_string();
+    let classified = classify_windows_task_probe(ProbeCmdOutcome::PipeReadFailed(detail));
+    let TaskProbeResult::Failed(message) = &classified else {
+        panic!("管線未完整讀取必須 Failed，實際 {classified:?}");
+    };
+    let mut calls = 0usize;
+    let mut sleeps = 0usize;
+    let message = message.clone();
+    let err = query_windows_task_with_retry(
+        "pipe",
+        "after",
+        |_| sleeps += 1,
+        || {
+            calls += 1;
+            TaskProbeResult::Failed(message.clone())
+        },
+    )
+    .expect_err("管線未完整讀取必須立即失敗");
+    assert_eq!((calls, sleeps), (1, 0), "不得重試：{err}");
+
+    // 真實子行程：stdout 輸出合法狀態 `Ready` 後正常退出，但後代行程持有 stderr 管線不放 → 讀不到 EOF。
+    let python = test_python_exe();
+    let script = "import subprocess, sys; \
+        subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(8)'], stdout=subprocess.DEVNULL); \
+        sys.stdout.write('Ready'); sys.stdout.flush()";
+    let mut real_calls = 0usize;
+    let mut real_sleeps = 0usize;
+    let err = query_windows_task_with_retry(
+        "stderr-held",
+        "after",
+        |_| real_sleeps += 1,
+        || {
+            real_calls += 1;
+            let mut cmd = Command::new(&python);
+            cmd.args(["-S", "-u", "-c", script]);
+            classify_windows_task_probe(run_probe_command_checked(cmd, Duration::from_secs(20)))
+        },
+    )
+    .expect_err("stderr 未取得 EOF 時不得分類為 NotRunning:Ready");
+    assert_eq!((real_calls, real_sleeps), (1, 0), "恰查一次、不重試：{err}");
+    assert!(err.contains("管線"), "{err}");
 }

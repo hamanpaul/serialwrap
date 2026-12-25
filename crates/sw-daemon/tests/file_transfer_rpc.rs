@@ -308,11 +308,9 @@ fn session_log_dir_create_error_matches_python_via_rpc() {
     let quoted_blocker = quoted_parent.join("not-a-directory");
     std::fs::write(&quoted_blocker, b"file blocks directory creation").unwrap();
     let quoted_log_dir = quoted_blocker.to_string_lossy().into_owned();
-    let quoted_repr = assert_log_dir_create_error_matches_python(&quoted_log_dir);
-    assert!(
-        quoted_repr.starts_with('"') && quoted_repr.ends_with('"'),
-        "含單引號路徑的 Python repr 應以雙引號包住：{quoted_repr:?}"
-    );
+    // 完整 oracle 比對由 helper 內的同機 Python 逐字元比對負責；不另對絕對路徑外層引號做斷言，
+    // 因為系統暫存根本身可能含 `"`，使 Python 改用單引號並跳脫內部單引號（V053-04c1eff-4）。
+    let _ = assert_log_dir_create_error_matches_python(&quoted_log_dir);
 }
 
 #[test]
