@@ -10508,11 +10508,6 @@ impl SessionCore {
     ) -> Vec<Effect> {
         // issue 418：救援 op 隨命令 op 結束；提早返回與過期路徑同命令 op 一樣不結算（舊 worker 的帳本隨回條交出）。
         let rescue_op = self.recovery_ops.remove(&op_id);
-        // issue 419：op 執行緒 panic。各種 op 的結算照下方原路徑（明確的 `Panicked` 分支），收尾時 session 轉 ATTACHED。
-        let panicked = match &outcome {
-            OpOutcome::Panicked { message } => Some(message.clone()),
-            _ => None,
-        };
         if self.stop.as_ref().is_some_and(|stop| {
             stop.epoch == epoch
                 && stop
@@ -10524,6 +10519,10 @@ impl SessionCore {
             return Vec::new();
         }
         let pending = self.pending_ops.remove(&op_id);
+        // issue 419：op 執行緒 panic。各種 op 的結算照下方原路徑（明確的 `Panicked` 分支），收尾時 session 轉 ATTACHED。
+        // F3（FR-io-03）：結算警告會被持久化到記錄檔，只帶 op 類別；panic 本文只在 RPC 結果（`message`）與 stderr（hook）。
+        let panicked = matches!(outcome, OpOutcome::Panicked { .. })
+            .then(|| PendingOp::class_label(pending.as_ref()));
         if let Some(PendingOp::SelfTest {
             epoch: start_epoch,
             owner_gen,
@@ -10560,7 +10559,7 @@ impl SessionCore {
                 evidence_is_current,
             );
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
+            self.attach_after_op_panic(panicked, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10581,7 +10580,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
-            self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
+            self.attach_after_op_panic(panicked, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
             return effects;
@@ -10687,7 +10686,7 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
-        self.attach_after_op_panic(panicked.as_deref(), &mut effects, now);
+        self.attach_after_op_panic(panicked, &mut effects, now);
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
@@ -10696,8 +10695,13 @@ impl SessionCore {
     /// issue 419：op 執行緒 panic 後（`panicked` 為 panic 訊息）記一筆警告並轉 `ATTACHED`：結果不明，不再自動送
     /// 命令（READY 時沖刷佇列，同 `transition_to_attached`）。last_error 不另設（目錄沒有對應值）。停止流程進行中、
     /// FLASHING／RELEASED 時只記警告。
-    fn attach_after_op_panic(&mut self, panicked: Option<&str>, effects: &mut Vec<Effect>, now: Mono) {
-        let Some(message) = panicked else {
+    fn attach_after_op_panic(
+        &mut self,
+        panicked: Option<&'static str>,
+        effects: &mut Vec<Effect>,
+        now: Mono,
+    ) {
+        let Some(class) = panicked else {
             return;
         };
         // 停止流程、FLASHING、RELEASED 由各自的流程決定狀態，這裡不改；警告照實寫目前狀態。
@@ -10710,7 +10714,7 @@ impl SessionCore {
             "session 轉 ATTACHED".to_string()
         };
         effects.push(Effect::Warn(format!(
-            "WARNING session {} {message}；{next}",
+            "WARNING session {} op 執行緒 panic（{class}）；{next}",
             self.profile.com
         )));
         if keeps_state {
@@ -12382,6 +12386,20 @@ enum PendingOp {
 }
 
 impl PendingOp {
+    /// op 類別（寫進記錄檔的警告用；固定字串，不含任何執行期資料）。
+    fn class_label(op: Option<&PendingOp>) -> &'static str {
+        match op {
+            Some(PendingOp::Command { .. }) => "command",
+            Some(PendingOp::InteractiveCmd { .. }) => "interactive_command",
+            Some(PendingOp::Recover { .. }) => "recover",
+            Some(PendingOp::SelfTest { .. }) => "self_test",
+            Some(PendingOp::InteractiveSend { .. }) => "interactive_send",
+            Some(PendingOp::InteractiveOpen { .. }) => "interactive_open",
+            Some(PendingOp::FileTransfer { .. }) => "file_transfer",
+            _ => "other",
+        }
+    }
+
     /// self-test probe 的 suspend 憑證（其他 op 為 `None`）。
     fn self_test_suspend_token(op: Option<&PendingOp>) -> Option<u64> {
         match op {
