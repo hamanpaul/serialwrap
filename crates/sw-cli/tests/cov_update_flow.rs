@@ -636,3 +636,83 @@ fn update_reports_when_entry_switch_fails_and_the_entries_cannot_be_reverted_eit
     assert_reverted_to_old(&t, &j, "pairing_mismatch");
     assert_eq!(t.entry_bytes("serialwrapd.exe"), t.version_bytes("0.4.0", "bin/serialwrapd.exe"));
 }
+
+// ---- 切換後寫入 config／current、釋放 hold、啟動前 config 檢查 ------------------------------------
+
+#[test]
+fn rollback_config_restore_write_failure_names_the_file_and_keeps_the_transaction() {
+    let t = rb().with_fs_fault_write_suffix("config.yaml");
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "message")),
+        ("INTERNAL_ERROR", "update_start_and_verify", "install_io", "fake write fault")
+    );
+    assert!(s(&j, "path").ends_with("config.yaml"), "{j:?}");
+    assert_eq!(j["rollback"]["op"], "rollback");
+    assert_eq!(current_version(&t), CURRENT_VERSION, "rollback 沒完成就不得前進 current");
+    assert!(t.journal_json().is_some(), "交易未完成：journal 保留");
+}
+
+#[test]
+fn update_current_pointer_write_failure_keeps_journal_when_even_the_revert_cannot_write_it() {
+    let t = upd_full().with_fs_fault_write_suffix("bin\\current-release.json");
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "message")),
+        ("INTERNAL_ERROR", "update_start_and_verify", "install_io", "fake write fault")
+    );
+    assert!(s(&j, "path").ends_with("current-release.json"), "{j:?}");
+    assert_eq!(j["update"]["reverted"], false);
+    assert_eq!(j["update"]["revert_pending"], true, "還原同一個檔案也失敗：必須標為待處理");
+    assert!(
+        j["update"]["revert_error"]["message"].as_str().unwrap_or_default().contains("current-release.json"),
+        "{j:?}"
+    );
+    assert_eq!(t.journal_json().expect("journal 必須保留")["step"], "revert_to_previous");
+    assert_eq!(current_version(&t), "0.4.0", "current 檔從未被改寫");
+}
+
+#[test]
+fn cross_mode_update_config_write_failure_reverts() {
+    let t = upd().with_fs_fault_write_suffix("config.yaml");
+    let (rc, j, _) = run_json(&t, &["setup", "--on-demand"]);
+    assert_eq!(rc, 2);
+    assert_eq!((s(&j, "error_code"), s(&j, "phase")), ("INTERNAL_ERROR", "update_start_and_verify"));
+    assert!(s(&j, "message").contains("fake write fault"), "{j:?}");
+    assert_reverted_to_old(&t, &j, "config_update_failed");
+    assert!(acts(&t).iter().any(|a| a == "uninstall"), "舊監管已移除，回退時必須重新註冊並啟動：{:?}", acts(&t));
+}
+
+#[test]
+fn update_keeps_journal_when_the_autostart_hold_cannot_be_released_after_the_switch() {
+    let t = upd_full();
+    t.service().respond(ServiceResult { ok: true, mode: "windows-task".into(), action: "hold_autostart".into(), rc: Some(0), stdout: None, stderr: None, error_code: None, hint: None, phase: None });
+    t.service().respond(ServiceResult { ok: false, mode: "windows-task".into(), action: "release_autostart".into(), rc: Some(1), stdout: None, stderr: None, error_code: Some("INTERNAL_ERROR"), hint: Some("cannot release".into()), phase: None });
+    let (rc, j, _) = run_json(&t, &["setup"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "hint")),
+        ("INTERNAL_ERROR", "update_autostart_release", "autostart_release_failed", "cannot release")
+    );
+    assert_eq!(j["update"]["reverted"], false, "已切換、尚未啟動新版：不自動回退");
+    assert!(!acts(&t).iter().any(|a| a == "start"), "hold 沒撤銷成功就不得啟動：{:?}", acts(&t));
+    assert_eq!(t.journal_json().expect("journal 必須保留")["step"], "start_and_verify");
+    assert_eq!(current_version(&t), CURRENT_VERSION);
+}
+
+#[test]
+fn rollback_refuses_to_start_daemon_when_config_changed_after_restore() {
+    // 還原完成、啟動舊 daemon 之前 config 被別人改了：不得啟動，journal 保留。
+    let t = rb().with_config_changed_at("start_and_verify:before_effect", b"supervision_mode: on-demand\n# changed\n");
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "update_start_and_verify", "config_ownership_unknown")
+    );
+    assert!(s(&j, "message").starts_with("啟動前 config 內容與 journal 不一致："), "{j:?}");
+    assert!(t.process().spawns().is_empty(), "config 不一致時不得啟動 daemon");
+    assert!(t.journal_json().is_some());
+}
