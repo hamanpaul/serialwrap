@@ -9,7 +9,7 @@
 //! 拉取式：只在呼叫端（hub 每 3 s、RPC 前）查詢時讀乾事件並決定要不要掃，不另開執行緒，全 daemon 共用一個開關。
 //! 快取只對「被監看的路徑」保證與掃描相同；未監看的路徑（別的終端機、ttyUSB 等）可能過期——消費端只查自己建立的 vtty。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Q3：事件之後至少要有一次「開始時間不早於最後事件加上此延遲」的掃描，才視為穩定（涵蓋 IN_OPEN 先於 fd 出現在
@@ -104,6 +104,7 @@ enum Source {
 }
 
 struct Reg {
+    id: u64,
     path: String,
     wd: Option<i32>,
 }
@@ -113,12 +114,14 @@ struct Fallback {
     retry_at: u64,
 }
 
+// 註冊數與 wd 數都很小（每個 vtty 一筆），以 Vec 線性查找：比 BTreeMap／HashMap 少約 5 KB 執行檔（daemon 體積守門）。
 struct State {
     source: Source,
-    regs: BTreeMap<u64, Reg>,
+    /// 依註冊順序排列。
+    regs: Vec<Reg>,
     next_reg: u64,
-    /// wd → 使用中的註冊數。
-    wds: HashMap<i32, usize>,
+    /// （wd, 使用中的註冊數）。
+    wds: Vec<(i32, usize)>,
     /// 最近一次成功掃描的結果與開始時間。
     cache: Option<(HashSet<String>, u64)>,
     /// 最近一次觀察到變動（事件、註冊、移除註冊、恢復）的時間；`None` 為已穩定。
@@ -174,9 +177,9 @@ impl ScanGate {
         Arc::new(ScanGate {
             state: Mutex::new(State {
                 source: Source::NotOpened,
-                regs: BTreeMap::new(),
+                regs: Vec::new(),
                 next_reg: 1,
-                wds: HashMap::new(),
+                wds: Vec::new(),
                 cache: None,
                 unsettled_since: None,
                 fallback: None,
@@ -211,24 +214,21 @@ impl ScanGate {
         self.ensure_source(st, now);
         let id = st.next_reg;
         st.next_reg += 1;
-        st.regs.insert(
-            id,
-            Reg {
-                path: path.to_string(),
-                wd: None,
-            },
-        );
+        let mut wd = None;
         if let Source::Open(source) = &mut st.source {
             match source.add_watch(path) {
-                Ok(wd) => {
-                    if let Some(reg) = st.regs.get_mut(&id) {
-                        reg.wd = Some(wd);
-                    }
-                    *st.wds.entry(wd).or_insert(0) += 1;
+                Ok(w) => {
+                    wd = Some(w);
+                    add_ref(&mut st.wds, w);
                 }
                 Err(e) => self.enter_fallback(st, FallbackReason::WatchFailed(format!("{path}：{e}")), now, RETRY_NS),
             }
         }
+        st.regs.push(Reg {
+            id,
+            path: path.to_string(),
+            wd,
+        });
         st.unsettled_since = Some(now);
         WatchGuard {
             gate: Arc::clone(self),
@@ -242,22 +242,19 @@ impl ScanGate {
         let now = (self.now)();
         let mut guard = self.lock();
         let st: &mut State = &mut guard;
-        let Some(reg) = st.regs.remove(&id) else {
+        let Some(pos) = st.regs.iter().position(|reg| reg.id == id) else {
             return;
         };
+        let reg = st.regs.remove(pos);
         if let Some(wd) = reg.wd {
-            let last = match st.wds.get_mut(&wd) {
-                Some(n) if *n > 1 => {
-                    *n -= 1;
-                    false
-                }
-                Some(_) => true,
-                None => false,
-            };
-            if last {
-                st.wds.remove(&wd);
-                if let Source::Open(source) = &mut st.source {
-                    source.rm_watch(wd);
+            if let Some(i) = st.wds.iter().position(|(w, _)| *w == wd) {
+                if st.wds[i].1 > 1 {
+                    st.wds[i].1 -= 1;
+                } else {
+                    st.wds.swap_remove(i);
+                    if let Source::Open(source) = &mut st.source {
+                        source.rm_watch(wd);
+                    }
                 }
             }
         }
@@ -340,18 +337,21 @@ impl ScanGate {
         for ev in events {
             match ev {
                 HeldEvent::Activity(wd) => {
-                    if st.wds.contains_key(&wd) {
+                    if st.wds.iter().any(|(w, _)| *w == wd) {
                         st.unsettled_since = Some(now);
                     }
                 }
                 HeldEvent::Removed(wd) => {
-                    if st.wds.remove(&wd).is_none() {
+                    let Some(i) = st.wds.iter().position(|(w, _)| *w == wd) else {
                         continue; // 自己移除的監看，或已處理過
-                    }
+                    };
+                    st.wds.swap_remove(i);
                     let mut paths = Vec::new();
-                    for reg in st.regs.values_mut().filter(|reg| reg.wd == Some(wd)) {
-                        reg.wd = None;
-                        paths.push(reg.path.clone());
+                    for reg in st.regs.iter_mut() {
+                        if reg.wd == Some(wd) {
+                            reg.wd = None;
+                            paths.push(reg.path.clone());
+                        }
                     }
                     st.unsettled_since = Some(now);
                     self.enter_fallback(st, FallbackReason::WatchRemoved(paths.join(",")), now, 0);
@@ -399,7 +399,7 @@ impl ScanGate {
                 Ok(source) => {
                     st.source = Source::Open(source);
                     st.wds.clear();
-                    for reg in st.regs.values_mut() {
+                    for reg in st.regs.iter_mut() {
                         reg.wd = None;
                     }
                 }
@@ -414,13 +414,13 @@ impl ScanGate {
         };
         // 重新監看全部註冊（同一 inode 回同一 wd；監看已失效者得到新 wd），對照表依結果重建。溢位可能連 IN_IGNORED 都吃掉，
         // 所以不沿用舊 wd。
-        let mut wds: HashMap<i32, usize> = HashMap::new();
+        let mut wds = Vec::new();
         let mut failed = None;
-        for reg in st.regs.values_mut() {
+        for reg in st.regs.iter_mut() {
             match source.add_watch(&reg.path) {
                 Ok(wd) => {
                     reg.wd = Some(wd);
-                    *wds.entry(wd).or_insert(0) += 1;
+                    add_ref(&mut wds, wd);
                 }
                 Err(e) => {
                     reg.wd = None;
@@ -444,21 +444,29 @@ impl ScanGate {
         let Some((cached, _)) = st.cache.as_ref() else {
             return;
         };
-        let mut changed: Vec<&str> = st
-            .regs
-            .values()
-            .map(|reg| reg.path.as_str())
-            .filter(|path| cached.contains(*path) != held.contains(*path))
-            .collect();
+        // 依註冊順序列出、去重（同一路徑可能註冊多次）；不排序，免得為一行警告多帶一組排序實作。
+        let mut changed: Vec<&str> = Vec::new();
+        for reg in &st.regs {
+            let path = reg.path.as_str();
+            if cached.contains(path) != held.contains(path) && !changed.contains(&path) {
+                changed.push(path);
+            }
+        }
         if changed.is_empty() {
             return;
         }
-        changed.sort_unstable();
-        changed.dedup();
         st.stats.backstop_mismatches += 1;
         (self.warn)(&format!(
             "WARNING console 持有者保底掃描與事件結果不一致（可能漏了開關事件）：{}",
             changed.join(",")
         ));
+    }
+}
+
+/// wd 的使用中註冊數加一（同一 inode 重複監看會回同一 wd）。
+fn add_ref(wds: &mut Vec<(i32, usize)>, wd: i32) {
+    match wds.iter_mut().find(|(w, _)| *w == wd) {
+        Some((_, n)) => *n += 1,
+        None => wds.push((wd, 1)),
     }
 }
