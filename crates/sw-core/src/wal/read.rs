@@ -991,8 +991,6 @@ pub(super) fn startup_scan(
 const TAIL_ANCHOR_BYTES: usize = 64;
 /// 驗證索引位置那一列時的讀取塊大小（一般的列一次就讀完）。
 const ENTRY_BLOCK_BYTES: usize = 4096;
-/// 第一列錨點的長度上限：超過時不記錄，`available_from_seq` 改由檔頭掃描。
-const FIRST_ANCHOR_MAX_BYTES: usize = 64 * 1024;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1173,7 +1171,7 @@ impl WalIndex {
         }
         if self.first_pending {
             self.first_pending = false;
-            if offset == 0 && terminated && line.len() < FIRST_ANCHOR_MAX_BYTES {
+            if offset == 0 && terminated {
                 self.first = Some(FirstAnchor {
                     seq,
                     len: line.len() as u64 + 1,
@@ -1289,10 +1287,27 @@ fn read_full(file: &dyn WalReadFile, offset: u64, buf: &mut [u8]) -> PalResult<u
     Ok(filled)
 }
 
-/// `[0, first.len)` 的內容是否仍是寫入端記住的第一列。
-fn first_row_matches(file: &dyn WalReadFile, first: FirstAnchor) -> PalResult<bool> {
-    let mut head = vec![0u8; first.len as usize];
-    Ok(read_full(file, 0, &mut head)? == head.len() && fnv1a(FNV_OFFSET, &head) == first.hash)
+/// `[0, first.len)` 的內容是否仍是寫入端記住的第一列：以固定塊大小分塊讀取並累加雜湊，
+/// 不配置與列等長的記憶體（FR-io-06）。
+fn first_row_matches(file: &dyn WalReadFile, first: FirstAnchor, block: usize) -> PalResult<bool> {
+    let chunk_size = usize::try_from(first.len)
+        .unwrap_or(usize::MAX)
+        .min(block.max(1));
+    let mut buf = vec![0u8; chunk_size];
+    let mut offset = 0u64;
+    let mut hash = FNV_OFFSET;
+    while offset < first.len {
+        let want = usize::try_from(first.len - offset)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let got = read_full(file, offset, &mut buf[..want])?;
+        if got < want {
+            return Ok(false);
+        }
+        hash = fnv1a(hash, &buf[..got]);
+        offset += got as u64;
+    }
+    Ok(hash == first.hash)
 }
 
 /// W9：索引位置必須是列首，該列必須能解析且 seq 與索引記錄相同。由前一個 byte（必須是 `\n`）讀起。
@@ -1333,7 +1348,7 @@ pub(super) fn tail_indexed(
         return Ok(None);
     }
     let found = tail_range(file, len, hint.entry.0, from, com, limit, block)?;
-    let intact = first_row_matches(file, hint.first)?
+    let intact = first_row_matches(file, hint.first, block)?
         && entry_matches(file, hint, block)?
         && tail_matches(file, hint)?;
     Ok(intact.then_some(found))
@@ -1363,7 +1378,7 @@ pub(super) fn available_with(
     block: usize,
 ) -> PalResult<Option<i128>> {
     if let Some(first) = first.filter(|first| first.len <= len) {
-        if first_row_matches(file, first)? {
+        if first_row_matches(file, first, block)? {
             return Ok(Some(first.seq));
         }
     }

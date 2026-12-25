@@ -2446,6 +2446,10 @@ fn f6_long_first_row_uses_sparse_index_for_tail_query() {
             .unwrap()
     });
     let paths = super::read::RANGE_PATHS.with(|p| p.get());
+    eprintln!(
+        "F6_METRIC first_row_len={first_row_len} file_len={file_len} read_bytes={} max_request={} paths={paths:?}",
+        stats.bytes, stats.max_request
+    );
     assert_eq!(report.rows.len(), 1);
     assert_eq!(report.rows[0].get("seq"), Some(&PyValue::Int(PyInt::Small(i128::from(last_seq)))));
     assert!(!report.truncated);
