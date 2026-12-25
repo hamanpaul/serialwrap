@@ -291,10 +291,10 @@ fn m4_first_event_spawns_exactly_one_worker() {
     wait_live(&probe, 0, "stop 之後");
 }
 
-/// M4「第一個事件的額外延遲」：dispatch 到 handler `run` 開始的時間，冷啟動（需建執行緒）與暖機（已有閒置
-/// worker）各量 20 次取中位數；冷啟動中位數不得比暖機多 5 ms 以上（沒有既有契約，此為非回歸檢查）。
+/// M4「第一個事件的額外延遲」：第一個事件的額外成本只有建立一條執行緒——不等輪詢或下一個事件就處理完，第二個事件沿用
+/// 同一條。以事件順序判定；冷啟動與暖機的實時中位數只印出供參考，不作判定（負載高時不穩定）。
 #[test]
-fn m4_first_event_latency_close_to_warm_dispatch() {
+fn m4_first_event_handled_by_one_new_worker() {
     let _t = timing();
     let mut cold = Vec::new();
     let mut warm = Vec::new();
@@ -308,8 +308,14 @@ fn m4_first_event_latency_close_to_warm_dispatch() {
         }));
         let d = r.start(8, sp.clone());
         let t0 = Instant::now();
+        assert_eq!(d.worker_probe_for_test().peak(), 0, "沒有事件之前不建執行緒");
         d.dispatch(fire("o.a", "COM0", 1), "x".into());
         r.emit.wait_for("fire_completed", 1);
+        assert_eq!(
+            d.worker_probe_for_test().peak(),
+            1,
+            "只靠第一個事件就建立一條並處理完"
+        );
         cold.push(started.lock().unwrap().take().unwrap() - t0);
         wait_inflight(&d, 0);
         wait_live(&d.worker_probe_for_test(), 1, "冷啟動之後");
@@ -317,6 +323,7 @@ fn m4_first_event_latency_close_to_warm_dispatch() {
         d.dispatch(fire("o.b", "COM0", 2), "x".into());
         r.emit.wait_for("fire_completed", 2);
         warm.push(started.lock().unwrap().take().unwrap() - t1);
+        assert_eq!(d.worker_probe_for_test().peak(), 1, "第二個事件沿用同一條");
         d.stop(soon());
     }
     cold.sort();
@@ -326,10 +333,6 @@ fn m4_first_event_latency_close_to_warm_dispatch() {
         "M4 第一個事件延遲：冷啟動中位數 {cold_med:?}（最大 {:?}），暖機中位數 {warm_med:?}（最大 {:?}）",
         cold[cold.len() - 1],
         warm[warm.len() - 1]
-    );
-    assert!(
-        cold_med <= warm_med + Duration::from_millis(5),
-        "冷啟動中位數 {cold_med:?} 比暖機 {warm_med:?} 多出 5 ms 以上"
     );
 }
 

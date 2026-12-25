@@ -552,7 +552,7 @@ fn m3_record_outputs_match_pre_change_golden() {
     let text = lines.join("\n") + "\n";
     if let Some(path) = std::env::var_os("SW_V053_M3_WRITE_GOLDEN") {
         std::fs::write(path, &text).unwrap();
-        return;
+        panic!("已寫出 golden；移除 SW_V053_M3_WRITE_GOLDEN 後重跑才算比對過");
     }
     let golden: Vec<&str> = GOLDEN.lines().collect();
     for (i, (got, want)) in lines.iter().zip(golden.iter()).enumerate() {
