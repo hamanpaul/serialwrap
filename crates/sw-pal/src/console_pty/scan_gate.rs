@@ -8,6 +8,12 @@
 //!
 //! 拉取式：只在呼叫端（hub 每 3 s、RPC 前）查詢時讀乾事件並決定要不要掃，不另開執行緒，全 daemon 共用一個開關。
 //! 快取只對「被監看的路徑」保證與掃描相同；未監看的路徑（別的終端機、ttyUSB 等）可能過期——消費端只查自己建立的 vtty。
+//!
+//! **時間戳規則**（審查 V053-ecf0850-1）：所有時間戳都在鎖內讀。「未穩定」的戳記在它涵蓋的動作（讀乾事件、加上
+//! 監看、移除註冊）**之後**讀，而且只往後不往前（[`ScanGate::mark_unsettled`]）；掃描開始時間在鎖內、讀乾事件之後讀，
+//! 放開鎖之後才真正開始掃描，所以它不晚於實際開始的時間。兩者都由同一把鎖排序：一次掃描只有在「開始時間不早於最後
+//! 一次變動加上 [`SETTLE_DELAY_NS`]」時才清掉未穩定，因此不會被開始得比變動更早的掃描清掉。若在取鎖之前讀時鐘，讀完
+//! 之後被停住的執行緒會帶著過去的時間進來，使進行中、其實早於變動開始的掃描誤判已穩定。
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -208,10 +214,9 @@ impl ScanGate {
     /// 監看 `path`（vtty slave）的開啟與關閉。註冊當下即標為未穩定：同一 pts 編號先前可能由別的程式持有（未監看時
     /// 快取可能已過期），下一次查詢必須重掃（審查第 1 題）。
     pub fn watch(self: &Arc<Self>, path: &str) -> WatchGuard {
-        let now = (self.now)();
         let mut guard = self.lock();
         let st: &mut State = &mut guard;
-        self.ensure_source(st, now);
+        self.ensure_source(st);
         let id = st.next_reg;
         st.next_reg += 1;
         let mut wd = None;
@@ -221,7 +226,7 @@ impl ScanGate {
                     wd = Some(w);
                     add_ref(&mut st.wds, w);
                 }
-                Err(e) => self.enter_fallback(st, FallbackReason::WatchFailed(format!("{path}：{e}")), now, RETRY_NS),
+                Err(e) => self.enter_fallback(st, FallbackReason::WatchFailed(format!("{path}：{e}")), RETRY_NS),
             }
         }
         st.regs.push(Reg {
@@ -229,7 +234,8 @@ impl ScanGate {
             path: path.to_string(),
             wd,
         });
-        st.unsettled_since = Some(now);
+        // 加上監看之後才讀時鐘：監看加上之前的開關不會有事件，只能由開始時間晚於此刻加延遲的掃描涵蓋。
+        self.mark_unsettled(st);
         WatchGuard {
             gate: Arc::clone(self),
             id,
@@ -239,7 +245,6 @@ impl ScanGate {
     /// 移除註冊；同一 wd 已無其他註冊時才 `rm_watch`。wd 在此當下自對照表刪除，之後到達的 IN_IGNORED 視為預期。
     /// 移除後標為未穩定：保守地讓下一次查詢重掃（vtty 關閉、重建時 core 的 console 紀錄可能仍在途）。
     fn unwatch(&self, id: u64) {
-        let now = (self.now)();
         let mut guard = self.lock();
         let st: &mut State = &mut guard;
         let Some(pos) = st.regs.iter().position(|reg| reg.id == id) else {
@@ -258,21 +263,28 @@ impl ScanGate {
                 }
             }
         }
-        st.unsettled_since = Some(now);
+        self.mark_unsettled(st);
+    }
+
+    /// 標為未穩定：戳記在鎖內、於呼叫端涵蓋的動作之後讀，且只往後不往前（見模組說明的時間戳規則）。
+    fn mark_unsettled(&self, st: &mut State) {
+        let now = (self.now)();
+        st.unsettled_since = Some(st.unsettled_since.map_or(now, |since| since.max(now)));
     }
 
     /// 以開關決定是否呼叫 `scan`（原本的全機掃描）；回傳值與 `scan` 的型別相同。
     ///
-    /// 順序固定為「讀乾事件 → 決定 → 掃描」：掃描途中到達的事件留在佇列，下一次查詢一定看得到（反過來先掃再讀會吃掉
-    /// 事件，使已關閉的 vtty 一直被當成持有）。退回狀態下每次都掃（0.5.2 行為）；恢復在掃描之後嘗試，恢復後先標為
-    /// 未穩定，讓之後的查詢補掃到穩定。
+    /// 順序固定為「讀乾事件 → 讀時鐘 → 決定 → 掃描」：掃描途中到達的事件留在佇列，下一次查詢一定看得到（反過來先掃
+    /// 再讀會吃掉事件，使已關閉的 vtty 一直被當成持有）。退回狀態下每次都掃（0.5.2 行為）；恢復在掃描之後嘗試，恢復後
+    /// 先標為未穩定，讓之後的查詢補掃到穩定。
     pub fn held_with(&self, scan: &dyn Fn() -> Option<HashSet<String>>) -> Option<HashSet<String>> {
-        let now = (self.now)();
-        let backstop_only = {
+        let (now, backstop_only) = {
             let mut guard = self.lock();
             let st: &mut State = &mut guard;
-            self.ensure_source(st, now);
-            self.drain(st, now);
+            self.ensure_source(st);
+            self.drain(st);
+            // 掃描開始時間：鎖內、讀乾事件之後（時間戳規則）。
+            let now = (self.now)();
             let backstop_due = st
                 .cache
                 .as_ref()
@@ -284,11 +296,11 @@ impl ScanGate {
                 return st.cache.as_ref().map(|(held, _)| held.clone());
             }
             st.stats.scans += 1;
-            st.fallback.is_none() && st.unsettled_since.is_none() && backstop_due
+            (now, st.fallback.is_none() && st.unsettled_since.is_none() && backstop_due)
         };
         // 掃描期間不持鎖（真機一次約 30～50 ms）：建立／移除監看（attach 建 PTY、console 拆除）與 hub 的查詢不等這次
-        // 掃描，與 0.5.2 各自掃描互不阻塞相同。掃描途中到達的事件留在佇列或由別的查詢讀出，兩者都把 `unsettled_since`
-        // 設為晚於本次開始的時間，下面的穩定判斷因此不會清掉它。
+        // 掃描，與 0.5.2 各自掃描互不阻塞相同。掃描途中到達的事件留在佇列或由別的查詢讀出；讀出的戳記在鎖內、晚於本次
+        // 開始時間，下面的穩定判斷因此不會清掉它。
         let result = scan();
         let mut guard = self.lock();
         let st: &mut State = &mut guard;
@@ -298,7 +310,12 @@ impl ScanGate {
                 None => st.cache = None,
                 Some(held) => {
                     if backstop_only {
-                        self.check_backstop(st, held);
+                        // 比對前再讀一次事件（審查 V053-ecf0850-2）：掃描途中有開關事件或註冊變動時，差異可能就是這段
+                        // 期間的變化，不算漏事件；讀出的事件照常標為未穩定，下一次查詢補掃。
+                        self.drain(st);
+                        if st.unsettled_since.is_none() {
+                            self.check_backstop(st, held);
+                        }
                     }
                     if st
                         .unsettled_since
@@ -310,47 +327,50 @@ impl ScanGate {
                 }
             }
         }
-        // 恢復時監看在此刻（掃描結束後）才重新加上，穩定窗口要從此刻起算，不能用掃描開始的時間。
-        self.try_recover(st, (self.now)());
+        // 恢復時監看在掃描結束後才重新加上，穩定窗口從重新監看之後起算（`try_recover` 內讀時鐘），不能用掃描開始的時間。
+        self.try_recover(st);
         result
     }
 
     /// 第一次使用時建立事件來源；平台不支援或建立失敗即退回。
-    fn ensure_source(&self, st: &mut State, now: u64) {
+    fn ensure_source(&self, st: &mut State) {
         if !matches!(st.source, Source::NotOpened) {
             return;
         }
         match &self.open_source {
             None => {
                 st.source = Source::Broken;
-                self.enter_fallback(st, FallbackReason::Unsupported, now, u64::MAX);
+                self.enter_fallback(st, FallbackReason::Unsupported, u64::MAX);
             }
             Some(open) => match open() {
                 Ok(source) => st.source = Source::Open(source),
                 Err(e) => {
                     st.source = Source::Broken;
-                    self.enter_fallback(st, FallbackReason::InitFailed(e), now, RETRY_NS);
+                    self.enter_fallback(st, FallbackReason::InitFailed(e), RETRY_NS);
                 }
             },
         }
     }
 
-    /// 讀乾事件。被監看路徑的開關事件 → 未穩定；溢位、非預期的監看移除、讀取失敗 → 退回。
-    fn drain(&self, st: &mut State, now: u64) {
+    /// 讀乾事件。被監看路徑的開關事件 → 未穩定；溢位、非預期的監看移除、讀取失敗 → 退回。未穩定的戳記在讀乾之後才讀
+    /// 時鐘（時間戳規則），一批事件只讀一次。
+    fn drain(&self, st: &mut State) {
         let Source::Open(source) = &mut st.source else {
             return;
         };
         let mut events = Vec::new();
         if let Err(e) = source.drain(&mut events) {
             st.source = Source::Broken;
-            self.enter_fallback(st, FallbackReason::SourceFailed(e), now, RETRY_NS);
+            self.enter_fallback(st, FallbackReason::SourceFailed(e), RETRY_NS);
             return;
         }
+        let mut changed = false;
+        let mut fallback = None;
         for ev in events {
             match ev {
                 HeldEvent::Activity(wd) => {
                     if st.wds.iter().any(|(w, _)| *w == wd) {
-                        st.unsettled_since = Some(now);
+                        changed = true;
                     }
                 }
                 HeldEvent::Removed(wd) => {
@@ -365,20 +385,27 @@ impl ScanGate {
                             paths.push(reg.path.clone());
                         }
                     }
-                    st.unsettled_since = Some(now);
-                    self.enter_fallback(st, FallbackReason::WatchRemoved(paths.join(",")), now, 0);
+                    changed = true;
+                    fallback = Some(FallbackReason::WatchRemoved(paths.join(",")));
                 }
                 HeldEvent::Overflow => {
-                    st.unsettled_since = Some(now);
-                    self.enter_fallback(st, FallbackReason::Overflow, now, 0);
+                    changed = true;
+                    fallback = Some(FallbackReason::Overflow);
                 }
             }
+        }
+        if changed {
+            self.mark_unsettled(st);
+        }
+        // 已在退回中只更新原因（最後一個為準），與逐筆進入相同。
+        if let Some(reason) = fallback {
+            self.enter_fallback(st, reason, 0);
         }
     }
 
     /// 進入退回狀態（已在退回中只更新原因與重試時間，不重複記錄）。
-    fn enter_fallback(&self, st: &mut State, reason: FallbackReason, now: u64, retry_after: u64) {
-        let retry_at = now.saturating_add(retry_after);
+    fn enter_fallback(&self, st: &mut State, reason: FallbackReason, retry_after: u64) {
+        let retry_at = (self.now)().saturating_add(retry_after);
         match &mut st.fallback {
             Some(fallback) => {
                 fallback.reason = reason;
@@ -396,11 +423,11 @@ impl ScanGate {
     }
 
     /// 退回中且到了重試時間：重建事件來源（必要時）並重新監看全部註冊；全部成功即恢復，標為未穩定以補掃。
-    fn try_recover(&self, st: &mut State, now: u64) {
+    fn try_recover(&self, st: &mut State) {
         let Some(fallback) = st.fallback.as_ref() else {
             return;
         };
-        if fallback.reason == FallbackReason::Unsupported || now < fallback.retry_at {
+        if fallback.reason == FallbackReason::Unsupported || (self.now)() < fallback.retry_at {
             return;
         }
         if !matches!(st.source, Source::Open(_)) {
@@ -416,7 +443,7 @@ impl ScanGate {
                     }
                 }
                 Err(e) => {
-                    self.enter_fallback(st, FallbackReason::InitFailed(e), now, RETRY_NS);
+                    self.enter_fallback(st, FallbackReason::InitFailed(e), RETRY_NS);
                     return;
                 }
             }
@@ -442,12 +469,13 @@ impl ScanGate {
         }
         st.wds = wds;
         if let Some(e) = failed {
-            self.enter_fallback(st, FallbackReason::WatchFailed(e), now, RETRY_NS);
+            self.enter_fallback(st, FallbackReason::WatchFailed(e), RETRY_NS);
             return;
         }
         st.fallback = None;
         st.stats.recoveries += 1;
-        st.unsettled_since = Some(now);
+        // 重新監看之後才讀時鐘（時間戳規則）。
+        self.mark_unsettled(st);
         (self.warn)("WARNING console 持有者事件監看已恢復（之後無事件時沿用上次掃描結果）");
     }
 
