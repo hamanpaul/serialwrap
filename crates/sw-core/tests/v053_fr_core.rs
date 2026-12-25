@@ -630,6 +630,55 @@ fn assert_back_ready_clean(h: &mut CoreHarness, fx: &[Effect], ctx: &str) {
     assert_eq!(h.reg.pending(&sid), 0, "{ctx}：pending 應歸零");
 }
 
+/// 以 `CommandResult` 結束目前連線上的前景 op。
+fn finish_fg(h: &mut CoreHarness, op_id: sw_core::tx_writer::OpId) -> Vec<Effect> {
+    let epoch = h.epoch();
+    h.feed(ControlEvent::OpFinished {
+        op_id,
+        epoch,
+        outcome: sw_core::op_runner::OpOutcome::CommandResult(
+            sw_proto::pydict! { "ok" => true, "stdout" => "" },
+        ),
+        after_rx_seq: None,
+    })
+}
+
+fn assert_pending_zero(h: &CoreHarness, ctx: &str) {
+    let sid = session_id(h);
+    assert_eq!(h.reg.pending(&sid), 0, "{ctx}：pending 應歸零");
+}
+
+/// 連線已結束之後回到 READY：沒有開埠在途時由 manager 送 `DeviceAttached`（拔除後插回，或 clear 的 `Reattach` 由 manager
+/// 重新解析），開埠成功、登入 READY；回傳回到 READY 那一刻的效果。
+fn reattach_to_ready(h: &mut CoreHarness, ctx: &str) -> Vec<Effect> {
+    if !h.core.convergence_probe().open_in_flight {
+        h.attach_device();
+    }
+    assert!(
+        h.core.convergence_probe().open_in_flight,
+        "{ctx}：應有開埠在途（state={:?}）",
+        h.core.state()
+    );
+    h.bridge_ok();
+    assert_eq!(h.core.state(), SessionState::Attaching, "{ctx}：開埠後登入");
+    let (epoch, fsm_gen) = (h.epoch(), h.core.generations().fsm_gen);
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    })
+}
+
+/// `session clear` → 排空回條 → 重新開埠登入 READY；回傳回到 READY 那一刻的效果。
+fn clear_and_reattach_to_ready(h: &mut CoreHarness, ctx: &str) -> Vec<Effect> {
+    let (rx, _) = request(h, SessionRequest::Clear);
+    let (epoch, stop_id) = h.pending_stop();
+    h.receipt(epoch, stop_id).feed();
+    assert_eq!(drain(&rx).len(), 1, "{ctx}：clear 恰好回覆一次");
+    reattach_to_ready(h, ctx)
+}
+
 /// ATTACHED 之後以 `session recover`（不帶 `--force`）重探回 READY；回傳回到 READY 那一刻的效果。
 fn recover_to_ready(h: &mut CoreHarness, ctx: &str) -> Vec<Effect> {
     let (rx, fx) = request(h, recover());
@@ -785,6 +834,9 @@ fn c2_command_outcomes_leaving_ready_flush_once() {
             LineCheck::Rejected("c2")
         };
         assert_left_ready(&mut h, Some(&queued), "FLUSHED_BY_RECOVERY", line, &ctx);
+        assert_pending_zero(&h, &ctx);
+        // RebootExpected 停在 reboot 恢復（RECOVERING）：期間的 console 輸入依 BC-20 暫存、probe 收尾後回放（既有規則），
+        // 回到 READY 時回放的整行本來就會送出，不在「舊命令」之列；回 READY 的檢查由 ATTACHED 的兩格負責。
         if h.core.state() == SessionState::Attached {
             let fx = recover_to_ready(&mut h, &ctx);
             assert_back_ready_clean(&mut h, &fx, &ctx);
@@ -848,6 +900,8 @@ fn c2_human_reboot_promote_flushes_queue() {
         LineCheck::Rejected("c3"),
         ctx,
     );
+    // human lease 由 c2 持有（PROMOTE_HUMAN_INTERACTIVE），回 READY 要等人關 lease，不在本案範圍。
+    assert_pending_zero(&h, ctx);
 }
 
 /// 停止流程（drain Phase 1）：拔除、clear 以 `FLUSHED_BY_RECOVERY`、shutdown 以 `FLUSHED_BY_SHUTDOWN` 沖刷（結束碼不變，
@@ -902,6 +956,10 @@ fn c2_stop_from_ready_flushes_once_and_rejects_lines_during_drain() {
             "{ctx}：排空後不得留下 accepted：{leaked:?}"
         );
         assert_eq!(h.reg.pending(&sid), 0, "{ctx}：排空後 pending 應歸零");
+        if name != "shutdown" {
+            let fx = reattach_to_ready(&mut h, &ctx);
+            assert_back_ready_clean(&mut h, &fx, &ctx);
+        }
     }
 }
 
@@ -935,6 +993,10 @@ fn c2_mark_attach_stalled_from_ready_flushes_queue_keeps_running_command() {
         LineCheck::Rejected("c2"),
         ctx,
     );
+    finish_fg(&mut h, fg.op_id);
+    assert_pending_zero(&h, ctx);
+    let fx = clear_and_reattach_to_ready(&mut h, ctx);
+    assert_back_ready_clean(&mut h, &fx, ctx);
 }
 
 /// READY → FLASHING（`flash_sync_matched`）：離開 READY 解除註冊；flash 結束還原 READY 後重新註冊、照常出列。
@@ -998,6 +1060,15 @@ fn c2_bind_stall_from_ready_flushes_queue_keeps_running_command() {
             LineCheck::Rejected("c2"),
             &ctx,
         );
+        finish_fg(&mut h, fg.op_id);
+        assert_pending_zero(&h, &ctx);
+        // 關閉失敗（handle_closed:false）的舊 bridge 未確認關閉，依 D1 iii 由人處理、不自動重新開埠，不測回 READY；逾時那格
+        // 補上遲到的成功回條後以 clear 重新開埠回 READY。
+        if !close_failed {
+            h.receipt(r_epoch, r_stop).handle_closed(true).feed();
+            let fx = clear_and_reattach_to_ready(&mut h, &ctx);
+            assert_back_ready_clean(&mut h, &fx, &ctx);
+        }
     }
 }
 
@@ -1210,4 +1281,42 @@ fn c3_same_connection_op_panic_still_attaches() {
         assert_eq!(warns.len(), 1, "{ctx}：{warns:?}");
         assert!(warns[0].contains("session 轉 ATTACHED"), "{ctx}：{warns:?}");
     });
+}
+
+/// READY → FLASHING 時佇列有命令（flash probe 授權後、Matched 之前仍是 READY：第一筆 agent 命令立即執行，第二筆排隊）：
+/// 佇列中的命令以 `FLASHING_BUSY` 結束（Python `execute_command` 在 FLASHING 時出列即回 `FLASHING_BUSY`，
+/// `enter_flashing` 不解除註冊），不跨 flash 保留；執行中的命令不受影響；flash 結束回 READY 後不送出舊命令。
+#[test]
+fn c2_flashing_flushes_probe_window_queue_as_flashing_busy() {
+    use support::flash_core::kit;
+    let ctx = "FLASHING probe 窗口";
+    let mut h = kit::ready_passthrough();
+    connect_consoles(&mut h);
+    kit::probe_start(&mut h, 1).expect("probe");
+    assert_eq!(h.core.state(), SessionState::Ready, "{ctx}：前置");
+    let running = h.start_foreground_command("echo running");
+    let queued = submit_queued(&mut h, "echo second");
+    kit::matched(&mut h, 1).expect("matched");
+    assert_eq!(h.core.state(), SessionState::Flashing, "{ctx}");
+    assert_eq!(
+        record_field(&h, &running.cmd_id, "status").as_deref(),
+        Some("running"),
+        "{ctx}：正在執行的命令不得被沖刷"
+    );
+    assert_left_ready(
+        &mut h,
+        Some(&queued),
+        "FLASHING_BUSY",
+        LineCheck::Dropped("flash"),
+        ctx,
+    );
+    let fx = kit::holder_gone(&mut h, 1);
+    assert_eq!(
+        h.core.state(),
+        SessionState::Ready,
+        "{ctx}：flash 結束還原 READY"
+    );
+    assert!(started_cmds(&fx).is_empty(), "{ctx}：還原時不得送出舊命令");
+    let fx = finish_fg(&mut h, running.op_id);
+    assert_back_ready_clean(&mut h, &fx, ctx);
 }
