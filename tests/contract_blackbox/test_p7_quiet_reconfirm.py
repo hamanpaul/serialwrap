@@ -19,7 +19,7 @@ import time
 import pytest
 
 from bb_faketarget import FakeTarget
-from bb_harness import is_rust
+from bb_harness import daemon_is_rust, is_rust
 from bb_p7 import wait_state
 
 pytestmark = [pytest.mark.posix_only]
@@ -126,7 +126,10 @@ def test_attach_during_quiet_zero_tx(p7, tmp_path):
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
 def test_ready_bootloader_tail_terminal_d1(p7, tmp_path):
-    """慢案：READY 後 banner 停在 `=> `；quiet（180 s，常數不可調）結束後 D1 判定 READY_UNCONFIRMED，全程 0 byte。"""
+    """慢案：READY 後 banner 停在 `=> `；quiet（180 s，常數不可調）結束後判定再確認失敗，全程 0 byte。
+
+    Python 基線（D1）：state 仍 READY，submit 回 READY_UNCONFIRMED。Rust 0.5.3 起（BC-37，issue 326）：收斂為
+    ATTACHED＋BOOTLOADER_STUCK，submit 回 SESSION_NOT_READY。"""
     tgt = _ready_bootloader_target(p7, tmp_path)
     mark = tgt.rx_mark()
     tgt.emit(BANNER + "\r\n=> ")
@@ -136,10 +139,15 @@ def test_ready_bootloader_tail_terminal_d1(p7, tmp_path):
         assert time.monotonic() - t0 <= 182.0, f"180 s＋2 s 內應判定 ready_reconfirm_failed：{s!r}"
         time.sleep(1.0)
         s = _row(p7, observe=False)
-    assert (s["state"], s["last_error"], s["ready_reconfirm_pending"]) == ("READY", None, False), s
+    stuck = daemon_is_rust()
+    expected = ("ATTACHED", "BOOTLOADER_STUCK", False) if stuck else ("READY", None, False)
+    assert (s["state"], s["last_error"], s["ready_reconfirm_pending"]) == expected, s
     rc, j = p7.cli("cmd", "submit", "--selector", "COM0", "--cmd", "echo x")
     assert rc == 2, (rc, j)
-    assert (j["ok"], j["error_code"], j["recommended_action"]) == (False, "READY_UNCONFIRMED", "self_test"), j
+    if stuck:
+        assert (j["ok"], j["error_code"], j["last_error"]) == (False, "SESSION_NOT_READY", "BOOTLOADER_STUCK"), j
+    else:
+        assert (j["ok"], j["error_code"], j["recommended_action"]) == (False, "READY_UNCONFIRMED", "self_test"), j
     assert "retry_after_s" not in j, j
     time.sleep(1.0)
     assert tgt.rx_log_since(mark) == b"", "D1 不對 U-Boot 送 probe"
