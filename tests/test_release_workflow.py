@@ -1420,3 +1420,94 @@ def test_g5_v053_backfill_enforces_v053_rules_and_workflow_routes_by_backfill_pl
     smoke_run = _win_step("smoke")["run"]
     assert "BACKFILL_USE_SOURCE_SCRIPTS" in smoke_run
     assert "Join-Path $env:SOURCE_DIR 'scripts\\rust\\smoke-windows-bundle.ps1'" in smoke_run
+
+
+# ---- G5（第 2 輪）：workflow 實際執行的建包器、smoke 與最終 argv 由可執行步驟決定並逐版驗證 ----
+
+
+def _backfill_argv(kind: str, tag: str, src: Path, repo_root: Path, **extra: str) -> list[str]:
+    cmd = [
+        os.environ.get("PYTHON", "python3"),
+        str(REPO_ROOT / "scripts/rust/release_assets.py"),
+        "backfill-argv", "--kind", kind, "--tag", tag,
+        "--source-root", str(src), "--repo-root", str(repo_root),
+    ]
+    for key, value in extra.items():
+        cmd.extend([f"--{key.replace('_', '-')}", value])
+    res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return res.stdout.splitlines()
+
+
+def _stage_053_source(tmp_path: Path) -> Path:
+    src = tmp_path / "src-053"
+    (src / "packaging" / "com0com").mkdir(parents=True)
+    (src / "packaging" / "third-party").mkdir(parents=True)
+    (src / "contracts").mkdir(parents=True)
+    (src / "VERSION").write_text("0.5.3\n", encoding="utf-8")
+    (src / "packaging/com0com/PROVENANCE.json").write_text("{}", encoding="utf-8")
+    (src / "contracts/release_manifest.schema.json").write_text("{}", encoding="utf-8")
+    (src / "packaging/third-party/THIRD-PARTY-LICENSES-windows.txt").write_text("ok\n", encoding="utf-8")
+    return src
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    ("tag", "has_com0com", "has_symbols"),
+    [("v0.5.0", False, False), ("v0.5.2", True, False), ("v0.5.3", True, True)],
+)
+def test_g5_backfill_argv_selects_builder_smoke_and_full_argv_per_version(tmp_path: Path, tag: str, has_com0com: bool, has_symbols: bool) -> None:
+    """G5（第 2 輪）：0.5.0／0.5.2／0.5.3 各自攔下建包器、imports 檢查與 smoke 的最終 argv，逐項核對腳本路徑與完整參數。"""
+    src = _stage_053_source(tmp_path) if tag == "v0.5.3" else _extract_git_tag_tree(tag, tmp_path / f"src-{tag}")
+    repo = tmp_path / "repo-checkout"
+    version = tag[1:]
+    use_source = not has_symbols
+    scripts = (src if use_source else repo) / "scripts" / "rust"
+    out, zip_path = str(tmp_path / "bundle" / f"serialwrap-{version}-windows-x86_64"), "dist/b.zip"
+
+    build = _backfill_argv(
+        "build", tag, src, repo, out=out, com0com_zip="C:/c0c.zip", zip_path=zip_path,
+        symbols_out=out + "-debug", symbols_zip_path="dist/b-debug.zip",
+    )
+    expected = [
+        "pwsh", "-NoProfile", "-File", str(scripts / "mkbundle-windows.ps1"),
+        "-Stage", "2", "-Out", out, "-SourceRoot", str(src), "-HostPython", "python",
+    ]
+    if has_com0com:
+        expected += ["-Com0comZip", "C:/c0c.zip"]
+    expected += ["-ZipPath", zip_path]
+    if has_symbols:
+        expected += ["-SymbolsOut", out + "-debug", "-SymbolsZipPath", "dist/b-debug.zip"]
+    assert build == expected
+
+    imports = _backfill_argv("imports", tag, src, repo, out=out)
+    assert imports == [
+        "python", str(scripts / "check_win_imports.py"),
+        str(Path(out) / "bin" / "serialwrap.exe"), str(Path(out) / "bin" / "serialwrapd.exe"),
+    ]
+    smoke = _backfill_argv("smoke", tag, src, repo, zip_path=zip_path)
+    assert smoke == [
+        "pwsh", "-NoProfile", "-File", str(scripts / "smoke-windows-bundle.ps1"),
+        "-Zip", zip_path, "-Version", version, "-HostPython", "python", "-SourceRoot", str(src),
+    ]
+    verify_symbols = _backfill_argv("verify-symbols", tag, src, repo, zip_path=zip_path, symbols_zip_path="dist/b-debug.zip")
+    if has_symbols:
+        assert verify_symbols == [
+            "python", "scripts/rust/release_assets.py", "verify-symbols", "--platform", "windows",
+            "--version", version, "--bundle", zip_path, "--symbols", "dist/b-debug.zip",
+        ]
+    else:
+        assert verify_symbols == []
+
+
+@pytest.mark.memory_only
+def test_g5_workflow_build_and_smoke_steps_run_the_argv_chosen_by_backfill_argv() -> None:
+    """G5（第 2 輪）：workflow 的建包、imports 檢查、smoke 步驟實際執行 backfill-argv 的輸出，不再內嵌版本分支與腳本路徑。"""
+    build = _win_step("mkbundle")["run"]
+    smoke = _win_step("smoke")["run"]
+    for kind in ("build", "imports", "verify-symbols"):
+        assert f"backfill-argv --kind {kind}" in build, kind
+    assert "backfill-argv --kind smoke" in smoke
+    for text in (build, smoke):
+        assert "mkbundle-windows.ps1" not in text and "smoke-windows-bundle.ps1" not in text
+        assert "BACKFILL_HAS_COM0COM" not in text and "BACKFILL_USE_SOURCE_SCRIPTS" not in text
