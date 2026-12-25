@@ -1,0 +1,585 @@
+"""容器假板 TestPilot 候選核對（C8）與 86 支逐支結果彙整（純邏輯，可單測）。
+
+契約要點（v0.5.3 裁決「TestPilot 與實機案例（A6）」）：
+- 動態自 ``serialwrap_regression`` 與 ``serialwrap_reliability`` 兩個 registry 盤點全部案例
+  （絕不硬編碼案例總數或清單，案例增減時彙整自動跟隨）。
+- 每個案例在彙整表恰好出現一列：漏跑、重複、未知案例一律令 ``overall = "FAIL"``。
+- 執行中 ``SKIP`` 視為未通過（``overall = "FAIL"``），絕不得改寫成 ``ENV_UNSUPPORTED``。
+- 只有 ``PASS`` 與具名理由的 ``ENV_UNSUPPORTED``（且 ``passed > 0``、零缺漏／重複／未知、
+  且 C8 候選核對通過）才算 ``overall = "PASS"``。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+for _p in (str(REPO_ROOT / "regression"), str(REPO_ROOT / "reliability"), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+VALID_SUITES = frozenset({"regression", "realhw", "rm-topo", "all"})
+VALID_STATUSES = frozenset({"PASS", "FAIL", "SKIP", "ENV_UNSUPPORTED"})
+
+# 容器環境先天無法滿足、須真實硬體／主機環境的案例清單（reason_code, 說明）。
+# 執行中才發生的 SKIP 絕不列在此表，維持 SKIP 並令整場 FAIL。
+CONTAINER_UNSUPPORTED_REASONS: dict[str, tuple[str, str]] = {
+    "f4-usb-fast-reattach": (
+        "env_unsupported:windows_com0com",
+        "環境不支援：需要 Windows com0com COM20:COM21 虛擬序列埠與擁有者控制工具",
+    ),
+    "f5-deferred-dropped-after-reboot": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板重開（容器內 /proc/sys/kernel/random/boot_id 不變，C4 禁止假造重開證明）",
+    ),
+    "f8-legacy-attached-upgrade": (
+        "env_unsupported:legacy_systemd_upgrade",
+        "環境不支援：需要預先安裝 0.3.x 舊版 daemon 與真實 systemd --user／(sd-pam) 環境",
+    ),
+    "f9-reboot-autoboot-unmolested": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板重開與 U-Boot autoboot 流程（容器內 boot_id 不變，C4）",
+    ),
+    "f9-quiet-window-agent-passthrough": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板重開證明（容器內 boot_id 不變，C4）",
+    ),
+    "f9-reboot-stale-ready": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板重開與延遲開機 banner（容器內 boot_id 不變，C4）",
+    ),
+    "f9-attach-during-boot-reprobes": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板重開開機窗（容器內 boot_id 不變，C4）",
+    ),
+    "f9-uboot-readonly-and-console-kept": (
+        "env_unsupported:container_no_uboot",
+        "環境不支援：需要實板重開與 U-Boot 互動提示符（容器內 boot_id 不變，C4）",
+    ),
+    "f9-spontaneous-reboot-agent-gated": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板自發重開證明（容器內 boot_id 不變，C4）",
+    ),
+    "f9-expect-reboot-chained": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板串接重開證明（容器內 boot_id 不變，C4）",
+    ),
+    "f9-brcm-spaced-prompt-reboot-login": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要 BRCM 實板重開證明（容器內 boot_id 不變，C4）",
+    ),
+    "p1-rst-reboot": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板重開證明（容器內 boot_id 不變，C4）",
+    ),
+    "p1-rst-bootwindow": (
+        "env_unsupported:container_no_real_reboot",
+        "環境不支援：需要實板重開開機窗（容器內 boot_id 不變，C4）",
+    ),
+    "p1-hp-cycle": (
+        "env_unsupported:usbipd",
+        "環境不支援：需要實體 USB-UART 與 usbipd 熱插拔能力",
+    ),
+    "p1-hp-reorder": (
+        "env_unsupported:usbipd",
+        "環境不支援：需要兩塊實體 USB-UART 與 usbipd 熱插拔重排能力",
+    ),
+    "rm-live-e2e": (
+        "env_unsupported:docker",
+        "環境不支援：測試容器採 --network none 且不掛載 docker.sock，無法自容器內啟動對端 sshd 容器",
+    ),
+    "rm-live-orphan": (
+        "env_unsupported:docker",
+        "環境不支援：測試容器採 --network none 且不掛載 docker.sock，無法自容器內啟動對端 sshd 容器",
+    ),
+    "rm-live-cycle": (
+        "env_unsupported:docker",
+        "環境不支援：測試容器採 --network none 且不掛載 docker.sock，無法自容器內啟動對端 sshd 容器",
+    ),
+}
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_bundle_dir(bundle_dir: Path) -> dict[str, Any]:
+    """C8 進場核對：確認候選目錄含有效 release-manifest.json，且 CLI／daemon 執行檔與摘要逐項相符。"""
+    root = Path(bundle_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"bundle 目錄不存在：{root}")
+    manifest_path = root / "release-manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"bundle 缺少 release-manifest.json：{root}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"release-manifest.json 無法解析：{exc}") from None
+    if not isinstance(manifest, dict):
+        raise ValueError("release-manifest.json 頂層必須是 JSON object")
+
+    try:
+        components = manifest["components"]
+        cli_meta = components["cli"]
+        daemon_meta = components["daemon"]
+        cli_rel = str(cli_meta["path"])
+        cli_expected_sha = str(cli_meta["sha256"])
+        launcher = daemon_meta["launcher"]
+        daemon_rel = str(launcher["path"])
+        daemon_expected_sha = str(launcher["sha256"])
+        impl = str(daemon_meta.get("implementation") or "")
+        version = str(daemon_meta.get("version") or manifest.get("bundle_version") or "")
+        fp = str(daemon_meta.get("code_fingerprint") or (daemon_expected_sha[:12] if impl == "rust" else ""))
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f"release-manifest.json 欄位缺漏：{exc}") from None
+
+    if impl not in ("rust", "python"):
+        raise ValueError(f"release-manifest.json daemon implementation 無效：{impl!r}")
+    if not version:
+        raise ValueError("release-manifest.json 缺少版本號")
+
+    for label, rel, expected_sha in (
+        ("cli", cli_rel, cli_expected_sha),
+        ("daemon", daemon_rel, daemon_expected_sha),
+    ):
+        target = (root / rel).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"bundle {label} 路徑越界：{rel}")
+        if not target.is_file() or not os.access(target, os.X_OK):
+            raise ValueError(f"bundle 缺少可執行 {label}：{target}")
+        actual_sha = _file_sha256(target)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"bundle {label} SHA-256 摘要不符（manifest={expected_sha}，實際={actual_sha}）"
+            )
+
+    return {
+        "bundle_dir": str(root),
+        "implementation": impl,
+        "version": version,
+        "code_fingerprint": fp,
+        "cli_path": cli_rel,
+        "cli_sha256": cli_expected_sha,
+        "daemon_path": daemon_rel,
+        "daemon_sha256": daemon_expected_sha,
+        "manifest_sha256": _file_sha256(manifest_path),
+    }
+
+
+def check_path_only_bundle_binaries(bundle_dir: Path, *, env_path: str | None = None) -> list[str]:
+    """C8 防繞過：掃描 PATH 上全部目錄，若出現不屬於候選 bundle/bin 的 serialwrap／serialwrapd 一律拒跑。"""
+    bundle_bin = (Path(bundle_dir).resolve() / "bin").resolve()
+    raw_path = os.environ.get("PATH", "") if env_path is None else env_path
+    errors: list[str] = []
+    seen: dict[str, list[Path]] = {"serialwrap": [], "serialwrapd": []}
+    for entry in raw_path.split(os.pathsep):
+        if not entry:
+            continue
+        directory = Path(entry)
+        for name in ("serialwrap", "serialwrapd"):
+            candidate = directory / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                resolved = candidate.resolve()
+                seen[name].append(resolved)
+                if not resolved.is_relative_to(bundle_bin):
+                    errors.append(
+                        f"PATH 存在非候選包的 {name}（{candidate} -> {resolved}），可能繞過 C8 候選核對"
+                    )
+    for name in ("serialwrap", "serialwrapd"):
+        if not seen[name]:
+            errors.append(f"PATH 找不到候選包的 {name}")
+        elif not seen[name][0].is_relative_to(bundle_bin):
+            errors.append(f"PATH 首位 {name} 不是候選包（實際為 {seen[name][0]}）")
+    return list(dict.fromkeys(errors))
+
+
+def verify_live_subject(subject: Mapping[str, Any] | None, bundle_dir: Path) -> list[str]:
+    """C8 live 核對：執行中 daemon 的實作、版本、程式碼指紋、執行檔雜湊必須與候選 manifest 逐項相等。"""
+    from realhw import subject as rhw_subject
+
+    if not isinstance(subject, Mapping):
+        return ["缺少受測 daemon 身分量測（subject 為空）"]
+    try:
+        candidate = rhw_subject.load_candidate(Path(bundle_dir))
+    except rhw_subject.CandidateError as exc:
+        return [str(exc.args[0])]
+    return rhw_subject.mismatches(subject, candidate)
+
+
+def discover_case_catalog() -> list[dict[str, Any]]:
+    """動態載入兩個 TestPilot plugin registry，回傳完整案例目錄（不寫死 86 支）。"""
+    from serialwrap_regression import core as reg_core
+    from serialwrap_reliability import core as rel_core
+
+    catalog: list[dict[str, Any]] = []
+    for case in reg_core.load_registry():
+        catalog.append({
+            "id": str(case.id),
+            "plugin": "serialwrap_regression",
+            "suite": "regression",
+            "group": str(getattr(case, "family", "")),
+            "title": str(getattr(case, "title", "")),
+            "destructive": bool(getattr(case, "destructive", False)),
+            "requires": list(getattr(case, "requires", ()) or ()),
+        })
+    for case in rel_core.load_registry():
+        cid = str(case.id)
+        suite = "rm-topo" if cid.startswith("rm-topo-") else "realhw"
+        catalog.append({
+            "id": cid,
+            "plugin": "serialwrap_reliability",
+            "suite": suite,
+            "group": str(getattr(case, "tier", "")),
+            "title": str(getattr(case, "title", "")),
+            "destructive": bool(getattr(case, "destructive", False)),
+            "requires": list(getattr(case, "requires", ()) or ()),
+        })
+    return catalog
+
+
+def select_catalog_scope(
+    catalog: Sequence[Mapping[str, Any]],
+    *,
+    suite: str,
+    requested_cases: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """依 --suite 與 --case 計算本次應覆蓋的精確案例集合；無效參數拋出 ValueError。"""
+    if suite not in VALID_SUITES:
+        raise ValueError(f"不支援的 --suite：{suite!r}（僅接受 regression|realhw|rm-topo|all）")
+    by_id = {str(item["id"]): dict(item) for item in catalog}
+    if suite == "all":
+        suite_items = [dict(item) for item in catalog]
+    else:
+        suite_items = [dict(item) for item in catalog if item["suite"] == suite]
+
+    if not requested_cases:
+        return suite_items
+
+    suite_ids = {item["id"] for item in suite_items}
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in requested_cases:
+        cid = str(raw).strip()
+        if not cid:
+            raise ValueError("--case 不得為空字串")
+        if cid not in by_id:
+            raise ValueError(f"未知的 --case：{cid}")
+        if cid not in suite_ids:
+            raise ValueError(f"案例 {cid} 不屬於 --suite {suite}（其所屬為 {by_id[cid]['suite']}）")
+        if cid not in seen:
+            seen.add(cid)
+            out.append(by_id[cid])
+    return out
+
+
+def aggregate_results(
+    *,
+    catalog: Sequence[Mapping[str, Any]],
+    observations: Sequence[Mapping[str, Any]],
+    suite: str,
+    requested_cases: Sequence[str] | None,
+    subject: Mapping[str, Any] | None,
+    candidate: Mapping[str, Any] | None,
+    elapsed_s: float,
+    candidate_errors: Sequence[str] = (),
+) -> dict[str, Any]:
+    """彙整所有觀測結果，強制每支預期案例恰好一列；任何缺漏、重複、未知、FAIL、SKIP 都判 FAIL。"""
+    scope = select_catalog_scope(catalog, suite=suite, requested_cases=requested_cases)
+    scope_by_id = {item["id"]: item for item in scope}
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    unexpected_ids: list[str] = []
+    for raw in observations:
+        cid = str(raw.get("id") or "").strip()
+        if not cid:
+            unexpected_ids.append("<empty>")
+            continue
+        if cid not in scope_by_id:
+            unexpected_ids.append(cid)
+            continue
+        grouped.setdefault(cid, []).append(dict(raw))
+
+    integrity_errors: list[str] = list(candidate_errors)
+    missing_ids = [item["id"] for item in scope if item["id"] not in grouped]
+    duplicate_ids = [cid for cid, rows in grouped.items() if len(rows) > 1]
+
+    if missing_ids:
+        integrity_errors.append(f"漏跑案例（{len(missing_ids)}）：{','.join(missing_ids)}")
+    if duplicate_ids:
+        integrity_errors.append(f"重複回報案例（{len(duplicate_ids)}）：{','.join(duplicate_ids)}")
+    if unexpected_ids:
+        integrity_errors.append(f"範圍外／未知案例（{len(unexpected_ids)}）：{','.join(unexpected_ids)}")
+
+    passed = failed = skipped = env_unsupported = 0
+    rows_out: list[dict[str, Any]] = []
+    for item in scope:
+        cid = item["id"]
+        obs_list = grouped.get(cid)
+        if not obs_list:
+            rows_out.append({
+                "id": cid,
+                "plugin": item["plugin"],
+                "suite": item["suite"],
+                "group": item["group"],
+                "destructive": item["destructive"],
+                "status": "MISSING",
+                "category": "environment",
+                "reason_code": "case_missing",
+                "reason": "未產生執行結果（漏跑）",
+                "duration_s": 0.0,
+            })
+            continue
+
+        obs = obs_list[-1]
+        status = str(obs.get("status") or "").strip().upper()
+        reason = str(obs.get("reason") or "").strip()
+        reason_code = str(obs.get("reason_code") or "").strip()
+        category = str(obs.get("category") or "").strip()
+        try:
+            duration_s = float(obs.get("duration_s") or 0.0)
+        except (TypeError, ValueError):
+            duration_s = 0.0
+
+        if status not in VALID_STATUSES:
+            integrity_errors.append(f"案例 {cid} 狀態無效：{status!r}")
+            status = "FAIL"
+            reason = reason or f"無效狀態：{obs.get('status')!r}"
+            reason_code = reason_code or "invalid_status"
+
+        if status == "PASS":
+            passed += 1
+        elif status == "FAIL":
+            failed += 1
+        elif status == "SKIP":
+            # A6 硬規則：SKIP 視為未通過，不得改寫為 ENV_UNSUPPORTED。
+            skipped += 1
+        elif status == "ENV_UNSUPPORTED":
+            env_unsupported += 1
+            if not reason:
+                integrity_errors.append(f"環境不支援案例 {cid} 缺少原因說明")
+
+        rows_out.append({
+            "id": cid,
+            "plugin": item["plugin"],
+            "suite": item["suite"],
+            "group": item["group"],
+            "destructive": item["destructive"],
+            "status": status,
+            "category": category,
+            "reason_code": reason_code,
+            "reason": reason,
+            "duration_s": round(duration_s, 3),
+        })
+
+    if not subject or not subject.get("implementation") or subject.get("implementation") == "unknown":
+        integrity_errors.append("缺少有效的受測 daemon 身分（C8）")
+
+    # 若全部案例皆被判 ENV_UNSUPPORTED（0 PASS），除單案顯式指定且不支援外一律視為未通過。
+    if passed == 0 and failed == 0 and skipped == 0:
+        integrity_errors.append("沒有任何實際通過的案例（passed=0）")
+
+    overall = (
+        "PASS"
+        if (not integrity_errors and failed == 0 and skipped == 0 and passed > 0)
+        else "FAIL"
+    )
+
+    return {
+        "schema_version": 1,
+        "suite": suite,
+        "requested_cases": list(requested_cases) if requested_cases else None,
+        "overall": overall,
+        "elapsed_s": round(float(elapsed_s), 2),
+        "candidate": dict(candidate or {}),
+        "subject": dict(subject or {}),
+        "summary": {
+            "total": len(scope),
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "env_unsupported": env_unsupported,
+            "missing": len(missing_ids),
+            "duplicate": len(duplicate_ids),
+            "unexpected": len(unexpected_ids),
+        },
+        "integrity_errors": integrity_errors,
+        "cases": rows_out,
+    }
+
+
+def _status_label(status: str) -> str:
+    return {
+        "PASS": "PASS",
+        "FAIL": "FAIL",
+        "SKIP": "SKIP（未通過）",
+        "ENV_UNSUPPORTED": "環境不支援",
+        "MISSING": "MISSING（漏跑）",
+    }.get(status, status)
+
+
+def render_markdown(report: Mapping[str, Any]) -> str:
+    """輸出繁體中文 Markdown 總報表（含受測物 C8 身分、統計與逐支結果表）。"""
+    subj = report.get("subject") or {}
+    cand = report.get("candidate") or {}
+    s = report.get("summary") or {}
+    lines = [
+        "# TestPilot 容器假板驗證報告",
+        "",
+        f"- 整體結果：**{report.get('overall')}**",
+        f"- 套件範圍：`{report.get('suite')}`；總耗時：{report.get('elapsed_s', 0.0):.2f}s",
+        f"- 候選安裝包：`{cand.get('implementation', '-')}` `{cand.get('version', '-')}`"
+        f"（指紋 `{cand.get('code_fingerprint', '-')}`）",
+        f"- 受測 daemon（C8）：`{subj.get('implementation', 'unknown')}` `{subj.get('version', 'unknown')}`"
+        f"（程式碼指紋 `{subj.get('code_fingerprint', 'unknown')}`，映像 `{str(subj.get('image_sha256') or '-')[:16]}`）",
+        f"- 總計 **{s.get('total', 0)}** 案：PASS **{s.get('passed', 0)}**／FAIL **{s.get('failed', 0)}**／"
+        f"SKIP（未通過）**{s.get('skipped', 0)}**／環境不支援 **{s.get('env_unsupported', 0)}**／"
+        f"漏跑 **{s.get('missing', 0)}**／重複 **{s.get('duplicate', 0)}**／未知 **{s.get('unexpected', 0)}**",
+    ]
+    errors = report.get("integrity_errors") or []
+    if errors:
+        lines += ["", "## 完整性／核對錯誤", ""]
+        for err in errors:
+            lines.append(f"- {err}")
+
+    lines += [
+        "",
+        "## 逐支結果表",
+        "",
+        "| case | suite | 狀態 | 分類／原因碼 | 耗時(s) | 說明 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for row in report.get("cases") or []:
+        code = row.get("reason_code") or "-"
+        cat = row.get("category") or ""
+        tag = f"{cat}/{code}" if cat and code != "-" else (cat or code)
+        reason = str(row.get("reason") or "").replace("|", "\\|").replace("\n", " ")
+        lines.append(
+            f"| `{row.get('id')}` | {row.get('suite')} | {_status_label(str(row.get('status')))} "
+            f"| `{tag}` | {float(row.get('duration_s') or 0.0):.1f} | {reason} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _cli_verify_bundle(args: argparse.Namespace) -> int:
+    try:
+        info = verify_bundle_dir(Path(args.bundle))
+    except ValueError as exc:
+        print(f"bundle 核對失敗：{exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(info, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _cli_validate_args(args: argparse.Namespace) -> int:
+    catalog = discover_case_catalog()
+    try:
+        scope = select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
+    except ValueError as exc:
+        print(f"參數錯誤：{exc}", file=sys.stderr)
+        return 2
+    needs_container = any(item["suite"] in ("regression", "realhw") for item in scope)
+    needs_rm_topo = any(item["suite"] == "rm-topo" for item in scope)
+    print(
+        json.dumps(
+            {
+                "count": len(scope),
+                "needs_container": needs_container,
+                "needs_rm_topo": needs_rm_topo,
+                "ids": [item["id"] for item in scope],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _cli_aggregate(args: argparse.Namespace) -> int:
+    catalog = discover_case_catalog()
+    candidate = verify_bundle_dir(Path(args.bundle))
+    observations: list[dict[str, Any]] = []
+    subject: dict[str, Any] = {}
+    candidate_errors: list[str] = []
+
+    for src in args.input or []:
+        path = Path(src)
+        if not path.is_file():
+            candidate_errors.append(f"缺少子報告檔案：{path.name}")
+            continue
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        observations.extend(doc.get("observations") or [])
+        if doc.get("subject") and not subject:
+            subject = dict(doc["subject"])
+        elif doc.get("subject") and subject:
+            for key in ("implementation", "version", "code_fingerprint"):
+                if doc["subject"].get(key) != subject.get(key):
+                    candidate_errors.append(
+                        f"子報告受測物 {key} 不一致：{subject.get(key)!r} vs {doc['subject'].get(key)!r}"
+                    )
+        candidate_errors.extend(doc.get("candidate_errors") or [])
+
+    if subject:
+        candidate_errors.extend(verify_live_subject(subject, Path(args.bundle)))
+
+    report = aggregate_results(
+        catalog=catalog,
+        observations=observations,
+        suite=args.suite,
+        requested_cases=args.case or None,
+        subject=subject,
+        candidate=candidate,
+        elapsed_s=args.elapsed,
+        candidate_errors=list(dict.fromkeys(candidate_errors)),
+    )
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "testpilot-report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (out_dir / "testpilot-report.md").write_text(render_markdown(report), encoding="utf-8")
+    s = report["summary"]
+    print(
+        f"[testpilot-container] overall={report['overall']} total={s['total']} "
+        f"pass={s['passed']} fail={s['failed']} skip={s['skipped']} "
+        f"env_unsupported={s['env_unsupported']} missing={s['missing']} "
+        f"elapsed={report['elapsed_s']:.2f}s"
+    )
+    return 0 if report["overall"] == "PASS" else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="容器假板 TestPilot 驗證核對與報表彙整工具")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_vb = sub.add_parser("verify-bundle")
+    p_vb.add_argument("--bundle", required=True)
+    p_vb.set_defaults(func=_cli_verify_bundle)
+
+    p_va = sub.add_parser("validate-args")
+    p_va.add_argument("--suite", required=True)
+    p_va.add_argument("--case", action="append", default=[])
+    p_va.set_defaults(func=_cli_validate_args)
+
+    p_ag = sub.add_parser("aggregate")
+    p_ag.add_argument("--bundle", required=True)
+    p_ag.add_argument("--suite", required=True)
+    p_ag.add_argument("--case", action="append", default=[])
+    p_ag.add_argument("--input", action="append", default=[])
+    p_ag.add_argument("--out", required=True)
+    p_ag.add_argument("--elapsed", type=float, default=0.0)
+    p_ag.set_defaults(func=_cli_aggregate)
+
+    ns = parser.parse_args(argv)
+    return int(ns.func(ns))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

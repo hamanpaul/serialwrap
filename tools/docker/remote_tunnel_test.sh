@@ -24,7 +24,16 @@ set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE_TAG="${IMAGE_TAG:-serialwrap:remote-tunnel-test}"
+DOCKERFILE="${DOCKERFILE:-}"
+SKIP_BUILD="${SKIP_BUILD:-0}"
+CONTAINER_PREFIX="${CONTAINER_PREFIX:-sw-rt}"
+NETWORK_PREFIX="${NETWORK_PREFIX:-net}"
+DOCKER_PIDS_LIMIT="${DOCKER_PIDS_LIMIT:-}"
+DOCKER_MEMORY_LIMIT="${DOCKER_MEMORY_LIMIT:-}"
 SUFFIX="${SUFFIX:-$$}"
+DOCKER_LIMIT_ARGS=()
+[[ -n "$DOCKER_PIDS_LIMIT" ]] && DOCKER_LIMIT_ARGS+=(--pids-limit "$DOCKER_PIDS_LIMIT")
+[[ -n "$DOCKER_MEMORY_LIMIT" ]] && DOCKER_LIMIT_ARGS+=(--memory "$DOCKER_MEMORY_LIMIT")
 
 log() { echo "[serialwrap] $*"; }
 fail() { echo "[serialwrap] FAIL: $*" >&2; exit 1; }
@@ -149,13 +158,17 @@ mk_net() {
 
 start_plain() {  # start_plain <name> <network>
   docker rm -f "$1" >/dev/null 2>&1 || true
-  docker run -d --init --name "$1" --network "$2" ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} "${IMAGE_TAG}" sleep infinity >/dev/null
+  docker run -d --init --name "$1" --network "$2" \
+    ${DOCKER_LIMIT_ARGS[@]+"${DOCKER_LIMIT_ARGS[@]}"} \
+    ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} "${IMAGE_TAG}" sleep infinity >/dev/null
   CONTAINERS+=("$1")
 }
 
 start_uart() {  # start_uart <name> <network> — 容器主行程即 uart_harness.py（fake target + serialwrapd）
   docker rm -f "$1" >/dev/null 2>&1 || true
-  docker run -d --init --name "$1" --network "$2" -u tester ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} \
+  docker run -d --init --name "$1" --network "$2" -u tester \
+    ${DOCKER_LIMIT_ARGS[@]+"${DOCKER_LIMIT_ARGS[@]}"} \
+    ${CLI_BUNDLE_MOUNT[@]+"${CLI_BUNDLE_MOUNT[@]}"} \
     ${UART_DAEMON_ENV[@]+"${UART_DAEMON_ENV[@]}"} "${IMAGE_TAG}" \
     python3 /opt/serialwrap/tools/docker/uart_harness.py >/dev/null
   CONTAINERS+=("$1")
@@ -411,8 +424,8 @@ assert_session_and_cmd() {  # assert_session_and_cmd <endpoint_container> <user>
 # ══════════════════════════ 拓樸 1／direct ══════════════════════════
 topology_direct() {
   log "=== 拓樸 1／direct：uart + agent 同網段（net_direct）==="
-  local net="net_direct_${SUFFIX}"
-  local uart="sw-rt-uart1-${SUFFIX}" agent="sw-rt-agent1-${SUFFIX}" attacker="sw-rt-attacker1-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_direct_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uart1-${SUFFIX}" agent="${CONTAINER_PREFIX}-agent1-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attacker1-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
 
   mk_net "$net"
@@ -454,8 +467,8 @@ topology_direct() {
 # ══════════════════════════ 拓樸 2／NAT→host ══════════════════════════
 topology_nat_host() {
   log "=== 拓樸 2／NAT→host：uart(NAT) + relay 同網段（net_a），agent CLI colocate 在 relay ==="
-  local net="net_a_${SUFFIX}"
-  local uart="sw-rt-uart2-${SUFFIX}" relay="sw-rt-relay2-${SUFFIX}" attacker="sw-rt-attacker2-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_a_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uart2-${SUFFIX}" relay="${CONTAINER_PREFIX}-relay2-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attacker2-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
   local sock=/home/tester/.sw-relay/relay-sw.sock
 
@@ -527,8 +540,8 @@ topology_nat_host() {
 # ══════════════════════════ 拓樸 3／NAT←client（雙 NAT relay）══════════════════════════
 topology_dual_nat() {
   log "=== 拓樸 3／NAT←client：net_a=uart+relay、net_b=agent+relay，uart 與 agent 無共網段 ==="
-  local neta="net_a_${SUFFIX}" netb="net_b_${SUFFIX}"
-  local uart="sw-rt-uart3-${SUFFIX}" relay="sw-rt-relay3-${SUFFIX}" agent="sw-rt-agent3-${SUFFIX}" attacker="sw-rt-attacker3-${SUFFIX}"
+  local neta="${NETWORK_PREFIX}_a_${SUFFIX}" netb="${NETWORK_PREFIX}_b_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uart3-${SUFFIX}" relay="${CONTAINER_PREFIX}-relay3-${SUFFIX}" agent="${CONTAINER_PREFIX}-agent3-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attacker3-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
   local sock=/home/tester/.sw-relay/relay-sw.sock
 
@@ -633,8 +646,8 @@ except OSError:
 # ══════════════════════════ 拓樸 4／agent_pull（方向反轉：agent -L 拉 uart）══════════════════════════
 topology_agent_pull() {
   log "=== 拓樸 4／agent_pull：uart + agent 同網段，agent 端主動 -L 拉 uart 的 serialwrapd.sock（無 -R、無 relay）==="
-  local net="net_agent_pull_${SUFFIX}"
-  local uart="sw-rt-uartap-${SUFFIX}" agent="sw-rt-agentap-${SUFFIX}" attacker="sw-rt-attackerap-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_agent_pull_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uartap-${SUFFIX}" agent="${CONTAINER_PREFIX}-agentap-${SUFFIX}" attacker="${CONTAINER_PREFIX}-attackerap-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
 
   mk_net "$net"
@@ -682,8 +695,8 @@ topology_agent_pull() {
 # ══════════════════════════ 額外／斷言⑦：GatewayPorts yes fail-closed ══════════════════════════
 topology_gatewayports_failclosed() {
   log "=== 額外／斷言⑦：GatewayPorts yes relay 的 fail-closed 驗證 ==="
-  local net="net_gw_${SUFFIX}"
-  local uart="sw-rt-uartgw-${SUFFIX}" relay="sw-rt-relaygw-${SUFFIX}"
+  local net="${NETWORK_PREFIX}_gw_${SUFFIX}"
+  local uart="${CONTAINER_PREFIX}-uartgw-${SUFFIX}" relay="${CONTAINER_PREFIX}-relaygw-${SUFFIX}"
   local ep="tcp://127.0.0.1:7777"
   local sock=/home/tester/.sw-relay/gw.sock
 
@@ -741,8 +754,16 @@ main() {
     *) fail "未知拓樸參數：${sel}（可用：direct|nat_host|dual_nat|agent_pull|gwports|all）" ;;
   esac
 
-  log "build image: ${IMAGE_TAG}"
-  DOCKER_BUILDKIT=1 docker build --progress=plain -t "${IMAGE_TAG}" "${ROOT_DIR}" || fail "docker build 失敗"
+  if [[ "$SKIP_BUILD" != "1" ]]; then
+    log "build image: ${IMAGE_TAG}"
+    local build_args=(--progress=plain -t "${IMAGE_TAG}")
+    if [[ -n "$DOCKERFILE" ]]; then
+      build_args+=(-f "${DOCKERFILE}")
+    fi
+    DOCKER_BUILDKIT=1 docker build "${build_args[@]}" "${ROOT_DIR}" || fail "docker build 失敗"
+  else
+    log "use prebuilt image: ${IMAGE_TAG}"
+  fi
 
   case "$sel" in
     direct)     topology_direct ;;

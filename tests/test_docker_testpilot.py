@@ -36,6 +36,10 @@ RT_DOCKERFILE = REPO / "tools" / "docker" / "remote_tunnel.Dockerfile"
 
 PINNED_TP_WHEEL_SHA256 = "06eac66753fccbe0e22dc2b06459c0c2b444ede9253d59a077fc68bd1435233a"
 
+RESOURCE_AUDIT_WAIVERS = {
+    "interactive_desktop": "僅靜態比對 Dockerfile 套件名稱字串（含 tmux），測試本身未啟動 tmux 互動視窗",
+}
+
 
 def _require(path: Path) -> None:
     assert path.is_file(), f"缺少預期檔案：{path.relative_to(REPO)}"

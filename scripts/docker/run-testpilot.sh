@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# v0.5.3 A6 第二段：可重複執行的容器假板 TestPilot 驗證入口。
+#
+# 用法：
+#   scripts/docker/run-testpilot.sh --bundle <目錄> [--suite regression|realhw|rm-topo|all] [--case <id>] [--out <目錄>] [--dry-run] [--keep-image]
+#
+# 隔離保證：
+# - 映像、容器、網路名稱一律以 sw-v053-tp-<run_id>- 開頭；
+# - 假板測試容器採 --network none、--pids-limit 2000、--memory 8g；
+# - 不掛載 /dev、/run/user、docker.sock、家目錄；不使用 --privileged 或 --cap-add；
+# - 清理只依確切完整名稱與確切絕對路徑，不使用任何萬用字元。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+TP_DOCKERFILE="$REPO_ROOT/tools/docker/testpilot.Dockerfile"
+RT_DOCKERFILE="$REPO_ROOT/tools/docker/remote_tunnel.Dockerfile"
+
+BUNDLE=""
+SUITE="all"
+OUT=""
+DRY_RUN=0
+KEEP_IMAGE=0
+CASES=()
+
+usage() {
+  cat >&2 <<'EOF'
+用法：scripts/docker/run-testpilot.sh --bundle <目錄> [--suite regression|realhw|rm-topo|all] [--case <id>] [--out <目錄>] [--dry-run] [--keep-image]
+EOF
+}
+
+while (($#)); do
+  case "$1" in
+    --bundle)
+      (($# >= 2)) || { echo "缺少 --bundle 參數值" >&2; usage; exit 2; }
+      BUNDLE="$2"; shift 2 ;;
+    --suite)
+      (($# >= 2)) || { echo "缺少 --suite 參數值" >&2; usage; exit 2; }
+      SUITE="$2"; shift 2 ;;
+    --case)
+      (($# >= 2)) || { echo "缺少 --case 參數值" >&2; usage; exit 2; }
+      CASES+=("$2"); shift 2 ;;
+    --out)
+      (($# >= 2)) || { echo "缺少 --out 參數值" >&2; usage; exit 2; }
+      OUT="$2"; shift 2 ;;
+    --dry-run)
+      DRY_RUN=1; shift ;;
+    --keep-image)
+      KEEP_IMAGE=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    *)
+      echo "不支援的參數：$1" >&2; usage; exit 2 ;;
+  esac
+done
+
+if [[ -z "$BUNDLE" ]]; then
+  echo "必須指定 --bundle <目錄>" >&2
+  usage
+  exit 2
+fi
+
+case "$SUITE" in
+  regression|realhw|rm-topo|all) ;;
+  *)
+    echo "不支援的 --suite：$SUITE（僅接受 regression|realhw|rm-topo|all）" >&2
+    exit 2 ;;
+esac
+
+# 產生唯一隨機尾碼，確保所有映像／容器／網路皆以 sw-v053-tp- 開頭且互不碰撞。
+RAND_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-${RAND_HEX}"
+TP_IMAGE="sw-v053-tp-${RUN_ID}-img"
+TP_CONTAINER="sw-v053-tp-${RUN_ID}-box"
+RT_IMAGE="sw-v053-tp-${RUN_ID}-rt-img"
+RT_CONTAINER_PREFIX="sw-v053-tp-${RUN_ID}-rt"
+RT_NETWORK_PREFIX="sw-v053-tp-${RUN_ID}-net"
+
+BUNDLE_ABS="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$BUNDLE")"
+if [[ -z "$OUT" ]]; then
+  OUT="$REPO_ROOT/evidence/v053/testpilot-container/run-${RUN_ID}"
+fi
+OUT_ABS="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$OUT")"
+
+if [[ -e "$OUT_ABS/testpilot-report.json" ]]; then
+  echo "拒絕覆寫既有報告：$OUT_ABS/testpilot-report.json" >&2
+  exit 2
+fi
+
+# 1. 在碰觸 docker 之前完成 C8 bundle 核對與參數範圍驗證。
+PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report verify-bundle --bundle "$BUNDLE_ABS" >/dev/null
+
+VAL_ARGS=(--suite "$SUITE")
+for c in ${CASES[@]+"${CASES[@]}"}; do
+  VAL_ARGS+=(--case "$c")
+done
+PLAN_JSON="$(PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report validate-args "${VAL_ARGS[@]}")"
+read -r NEEDS_CONTAINER NEEDS_RM_TOPO < <(python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+print("1" if d["needs_container"] else "0", "1" if d["needs_rm_topo"] else "0")
+' "$PLAN_JSON")
+
+CONTAINER_CMD=(
+  docker run
+  --name "$TP_CONTAINER"
+  --network none
+  --pids-limit 2000
+  --memory 8g
+  --mount "type=bind,source=$BUNDLE_ABS,target=/opt/sw-bundle,readonly"
+  --mount "type=bind,source=$OUT_ABS,target=/out"
+  "$TP_IMAGE"
+  --suite "$SUITE"
+)
+for c in ${CASES[@]+"${CASES[@]}"}; do
+  CONTAINER_CMD+=(--case "$c")
+done
+
+if ((DRY_RUN)); then
+  if [[ "$NEEDS_CONTAINER" == "1" ]]; then
+    python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
+      docker build --progress=plain -f "$TP_DOCKERFILE" -t "$TP_IMAGE" "$REPO_ROOT"
+    python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' "${CONTAINER_CMD[@]}"
+  fi
+  if [[ "$NEEDS_RM_TOPO" == "1" ]]; then
+    python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
+      docker build --progress=plain -f "$RT_DOCKERFILE" -t "$RT_IMAGE" "$REPO_ROOT"
+    python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
+      python3 -m scripts.docker.run_rm_topo \
+      --bundle "$BUNDLE_ABS" --out "$OUT_ABS" \
+      --image-tag "$RT_IMAGE" \
+      --container-prefix "$RT_CONTAINER_PREFIX" \
+      --network-prefix "$RT_NETWORK_PREFIX"
+  fi
+  python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
+    python3 -m scripts.docker.testpilot_report aggregate \
+    --bundle "$BUNDLE_ABS" --suite "$SUITE" --out "$OUT_ABS"
+  exit 0
+fi
+
+# 檢查本機 docker 可用性
+if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+  echo "本機 docker 不可用，無法啟動容器假板" >&2
+  exit 3
+fi
+
+mkdir -p "$OUT_ABS"
+# 容器內非 root swtest（UID 1000）需可寫入掛載的 /out 目錄
+chmod 0777 "$OUT_ABS" 2>/dev/null || true
+
+TMP_WORK="$(mktemp -d /tmp/sw-v053-tp-work.XXXXXX)"
+CREATED_CONTAINERS=()
+CREATED_IMAGES=()
+
+cleanup() {
+  local rc=$?
+  for cname in ${CREATED_CONTAINERS[@]+"${CREATED_CONTAINERS[@]}"}; do
+    docker rm -f "$cname" >/dev/null 2>&1 || true
+  done
+  if ((KEEP_IMAGE == 0)); then
+    for img in ${CREATED_IMAGES[@]+"${CREATED_IMAGES[@]}"}; do
+      docker image rm -f "$img" >/dev/null 2>&1 || true
+    done
+  fi
+  if [[ -n "$TMP_WORK" && -d "$TMP_WORK" ]]; then
+    rm -rf -- "$TMP_WORK"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+START_EPOCH="$(python3 -c 'import time; print(f"{time.monotonic():.3f}")')"
+REPORT_INPUTS=()
+SUB_RC=0
+
+if [[ "$NEEDS_CONTAINER" == "1" ]]; then
+  echo "[run-testpilot] 建置假板驗證映像：$TP_IMAGE"
+  DOCKER_BUILDKIT=1 docker build --progress=plain -f "$TP_DOCKERFILE" -t "$TP_IMAGE" "$REPO_ROOT"
+  CREATED_IMAGES+=("$TP_IMAGE")
+
+  CREATED_CONTAINERS+=("$TP_CONTAINER")
+  echo "[run-testpilot] 啟動隔離容器：$TP_CONTAINER（--network none, --pids-limit 2000, --memory 8g）"
+  if ! "${CONTAINER_CMD[@]}"; then
+    SUB_RC=1
+  fi
+  docker rm -f "$TP_CONTAINER" >/dev/null 2>&1 || true
+  REPORT_INPUTS+=(--input "$OUT_ABS/container-results.json")
+fi
+
+if [[ "$NEEDS_RM_TOPO" == "1" ]]; then
+  echo "[run-testpilot] 建置 rm-topo 映像：$RT_IMAGE"
+  DOCKER_BUILDKIT=1 docker build --progress=plain -f "$RT_DOCKERFILE" -t "$RT_IMAGE" "$REPO_ROOT"
+  CREATED_IMAGES+=("$RT_IMAGE")
+
+  RM_ARGS=(
+    --bundle "$BUNDLE_ABS"
+    --out "$OUT_ABS"
+    --image-tag "$RT_IMAGE"
+    --container-prefix "$RT_CONTAINER_PREFIX"
+    --network-prefix "$RT_NETWORK_PREFIX"
+  )
+  for c in ${CASES[@]+"${CASES[@]}"}; do
+    if [[ "$c" == rm-topo-* ]]; then
+      RM_ARGS+=(--case "$c")
+    fi
+  done
+  if ! PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.run_rm_topo "${RM_ARGS[@]}"; then
+    SUB_RC=1
+  fi
+  REPORT_INPUTS+=(--input "$OUT_ABS/rm-topo-results.json")
+fi
+
+ELAPSED="$(python3 -c 'import sys, time; print(f"{max(0.0, time.monotonic() - float(sys.argv[1])):.2f}")' "$START_EPOCH")"
+AGG_ARGS=(
+  --bundle "$BUNDLE_ABS"
+  --suite "$SUITE"
+  --out "$OUT_ABS"
+  --elapsed "$ELAPSED"
+)
+for c in ${CASES[@]+"${CASES[@]}"}; do
+  AGG_ARGS+=(--case "$c")
+done
+AGG_ARGS+=(${REPORT_INPUTS[@]+"${REPORT_INPUTS[@]}"})
+
+AGG_RC=0
+if ! PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report aggregate "${AGG_ARGS[@]}"; then
+  AGG_RC=1
+fi
+
+echo "[run-testpilot] JSON 報告：$OUT_ABS/testpilot-report.json"
+echo "[run-testpilot] Markdown 報告：$OUT_ABS/testpilot-report.md"
+
+if ((AGG_RC != 0 || SUB_RC != 0)); then
+  exit 1
+fi
+exit 0
