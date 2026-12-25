@@ -142,6 +142,30 @@ def shard_of(item: Mapping[str, Any]) -> str | None:
     return None
 
 
+RM_TOPO_SHARD = "rm-topo"
+
+
+def report_shard_of(item: Mapping[str, Any]) -> str | None:
+    """案例在彙整端所屬的「子報告分片」：容器分片，或在主機端執行的 ``rm-topo``。"""
+    name = shard_of(item)
+    if name is not None:
+        return name
+    if str(item.get("suite") or "") == "rm-topo":
+        return RM_TOPO_SHARD
+    return None
+
+
+def expected_shard_cases(scope: Sequence[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """固定的「分片 → 案例 ID」清單（V053-5d631ff-1）；彙整端以它核對各子報告，不採信子報告自述。"""
+    out: dict[str, list[str]] = {}
+    for item in scope:
+        name = report_shard_of(item)
+        if name is None:
+            continue
+        out.setdefault(name, []).append(str(item["id"]))
+    return out
+
+
 def plan_shards(scope: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """把本次範圍切成容器分片；每支容器案例恰好落在一片，空的分片不列。"""
     buckets: dict[str, list[str]] = {name: [] for name in SHARD_ORDER}
@@ -761,6 +785,7 @@ def load_sub_reports(
     inputs: Sequence[str],
     *,
     run_id: str,
+    scope: Sequence[Mapping[str, Any]],
     bundle_dir: Path | None = None,
     candidate: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any], list[str]]:
@@ -768,12 +793,17 @@ def load_sub_reports(
 
     缺檔、無法解析、或不屬於本次執行（run_id 不符）者一律列錯誤且不採用其結果；
     任何有 PASS／非 FAIL 結果的分片或 rm-topo 拓樸缺少獨立量測或與候選不符時一律 FAIL，絕不借用旁片身分。
+    ``scope`` 決定固定的「分片 → 案例」清單（V053-5d631ff-1）：每個預定分片恰有一份子報告，
+    宣告的分片名稱必須在清單內，且其案例集合與清單完全相同（放錯分片、多報、少報都 FAIL）。
     """
     observations: list[dict[str, Any]] = []
     subject: dict[str, Any] = {}
     assets: dict[str, Any] = {}
     errors: list[str] = []
     expected_profiles_sha = str((candidate or {}).get("profiles_sha256") or "")
+    expected_cases = expected_shard_cases(scope)
+    case_owner = {cid: name for name, ids in expected_cases.items() for cid in ids}
+    seen_shards: dict[str, str] = {}
 
     for src in inputs:
         path = Path(src)
@@ -793,13 +823,40 @@ def load_sub_reports(
             errors.append(f"子報告 {path.name} 不屬於本次執行（run_id={got!r}，預期 {run_id!r}），其結果不採用")
             continue
 
-        shard_name = str(doc.get("shard") or path.stem)
+        declared_shard = doc.get("shard")
+        shard_name = str(declared_shard) if isinstance(declared_shard, str) and declared_shard else ""
         doc_obs = [o for o in (doc.get("observations") or []) if isinstance(o, Mapping)]
         observations.extend(doc_obs)
         for err in doc.get("runner_errors") or []:
-            errors.append(f"子報告 {path.name}（分片 {shard_name}）執行器錯誤：{err}")
+            errors.append(f"子報告 {path.name}（分片 {shard_name or '未宣告'}）執行器錯誤：{err}")
         for err in doc.get("candidate_errors") or []:
             errors.append(str(err))
+
+        # V053-5d631ff-1：分片名稱必須在固定清單內，且每個預定分片只收一份、案例集合與清單相同。
+        if not shard_name:
+            errors.append(
+                f"子報告 {path.name} 未宣告分片（shard）；預定分片：{', '.join(sorted(expected_cases)) or '無'}"
+            )
+            continue
+        if shard_name not in expected_cases:
+            errors.append(
+                f"子報告 {path.name} 宣告的分片 {shard_name} 不在本次預定分片內"
+                f"（預定：{', '.join(sorted(expected_cases)) or '無'}）"
+            )
+            continue
+        if shard_name in seen_shards:
+            errors.append(f"分片 {shard_name} 重複回報（{seen_shards[shard_name]} 與 {path.name}）")
+        seen_shards.setdefault(shard_name, path.name)
+        reported_ids = [str(o.get("id") or "") for o in doc_obs]
+        for cid in dict.fromkeys(reported_ids):
+            if cid not in expected_cases[shard_name]:
+                errors.append(
+                    f"分片 {shard_name} 的子報告 {path.name} 回報了不屬於它的案例 {cid or '<empty>'}"
+                    f"（預定分片：{case_owner.get(cid, '範圍外')}）"
+                )
+        absent = [cid for cid in expected_cases[shard_name] if cid not in reported_ids]
+        if absent:
+            errors.append(f"分片 {shard_name} 的子報告 {path.name} 缺少預定案例：{', '.join(absent)}")
 
         has_pass = any(str(o.get("status") or "").strip().upper() == "PASS" for o in doc_obs)
         has_fail = any(str(o.get("status") or "").strip().upper() == "FAIL" for o in doc_obs)
@@ -862,6 +919,10 @@ def load_sub_reports(
         elif isinstance(sub_assets, Mapping) and sub_assets and not assets:
             assets = dict(sub_assets)
 
+    for name, ids in expected_cases.items():
+        if name not in seen_shards:
+            errors.append(f"缺少預定分片 {name} 的有效子報告（案例：{', '.join(ids)}）")
+
     return observations, subject, assets, errors
 
 
@@ -875,6 +936,7 @@ def _cli_aggregate(args: argparse.Namespace) -> int:
     observations, subject, assets, sub_errors = load_sub_reports(
         args.input or [],
         run_id=args.run_id,
+        scope=scope,
         bundle_dir=bundle_path,
         candidate=candidate,
     )

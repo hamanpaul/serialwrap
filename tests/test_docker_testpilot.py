@@ -2363,3 +2363,148 @@ def test_v053_dab4b0c_7_fake_board_standalone_script_cli_help():
     )
     assert cp.returncode == 0, _tail(cp)
     assert "--cpr-query" in cp.stdout, cp.stdout
+
+
+# ---------------------------------------------------------------- 9. 第三輪審查回歸測試（V053-5d631ff-1～6）
+# 防護範圍：測試台防「意外」（子步驟失敗、檔案沒產生、跑錯版本、漏跑、等錯條件），不防刻意竄改子報告。
+
+
+def _fix3_setup(tmp_path: Path) -> tuple[Path, dict[str, Any], str]:
+    """建立宣告 profiles 摘要的 Rust 候選包；回傳 (bundle, manifest, profiles_sha)。"""
+    bundle, manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    profiles_sha = "c" * 64
+    manifest["components"]["assets"] = {"profiles_sha256": profiles_sha}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return bundle, manifest, profiles_sha
+
+
+def _fix3_subject(manifest: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+        "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+        "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+
+
+def _fix3_docs(manifest: dict[str, Any], profiles_sha: str, run_id: str) -> dict[str, dict[str, Any]]:
+    """三份各自完整的 PASS 子報告：regression／realhw 容器分片與 rm-topo（每份含自己的量測）。"""
+    subj = _fix3_subject(manifest)
+    assets = {
+        "profiles_source": "bundle:py",
+        "profiles_tree_sha256": profiles_sha,
+        "default_yaml_sha256": "d" * 64,
+        "tools_source": "bundle:py",
+    }
+    topo_profiles = {
+        "profiles_source": "bundle:py",
+        "profiles_tree_sha256": profiles_sha,
+        "effective_profile_source": "generated:func-test/lib/daemon_harness.py",
+        "effective_profile_sha256": "e" * 64,
+    }
+
+    def container(shard: str, cid: str) -> dict[str, Any]:
+        return {
+            "run_id": run_id, "shard": shard, "subject": dict(subj), "assets": dict(assets),
+            "candidate_errors": [], "runner_errors": [],
+            "observations": [{"id": cid, "status": "PASS", "duration_s": 0.1}],
+        }
+
+    return {
+        "regression": container("regression", "f1-limits-queryable"),
+        "realhw": container("realhw", "p0-doctor"),
+        "rm-topo": {
+            "run_id": run_id, "shard": "rm-topo", "subject": dict(subj),
+            "topology_subjects": {"rm-topo-direct": dict(subj)},
+            "topology_profiles": {"rm-topo-direct": dict(topo_profiles)},
+            "candidate_errors": [], "runner_errors": [],
+            "observations": [{"id": "rm-topo-direct", "status": "PASS", "duration_s": 0.1}],
+        },
+    }
+
+
+def _fix3_aggregate(
+    tmp_path: Path,
+    bundle: Path,
+    docs: dict[str, dict[str, Any]],
+    *,
+    name: str,
+    run_id: str = "run-fix3",
+    extra_files: dict[str, dict[str, Any]] | None = None,
+    case_ids: tuple[str, ...] = ("f1-limits-queryable", "p0-doctor", "rm-topo-direct"),
+) -> tuple[int, dict[str, Any]]:
+    """把子報告寫成檔案後呼叫正式彙整入口；``docs`` 的鍵決定檔名（分片名稱），內容原樣寫入。"""
+    mod = _load_report_mod()
+    out_dir = tmp_path / f"out-{name}"
+    in_dir = tmp_path / f"in-{name}"
+    in_dir.mkdir(parents=True)
+    inputs: list[str] = []
+    steps = ["build-testpilot=0", "container-regression=0", "container-realhw=0", "build-rm-topo=0", "rm-topo=0"]
+    for key, doc in {**docs, **(extra_files or {})}.items():
+        fname = "rm-topo-results.json" if key == "rm-topo" else f"container-results-{key}.json"
+        path = in_dir / fname
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        inputs.extend(["--input", str(path)])
+    argv = ["aggregate", "--bundle", str(bundle), "--suite", "all", "--out", str(out_dir), "--run-id", run_id]
+    for cid in case_ids:
+        argv.extend(["--case", cid])
+    argv.extend(inputs)
+    for st in steps:
+        argv.extend(["--step", st])
+    rc = mod.main(argv)
+    return rc, json.loads((out_dir / "testpilot-report.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_5d631ff_1_control_three_complete_shards_pass(tmp_path: Path):
+    """對照組：三份各自完整的子報告（含 rm-topo 逐拓樸量測）彙整為 PASS 3/3。"""
+    bundle, manifest, sha = _fix3_setup(tmp_path)
+    rc, rep = _fix3_aggregate(tmp_path, bundle, _fix3_docs(manifest, sha, "run-fix3"), name="control")
+    assert rc == 0 and rep["overall"] == "PASS", rep
+    assert rep["summary"]["passed"] == 3, rep
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "case_moved_to_wrong_shard_and_realhw_emptied",
+        "realhw_without_shard_and_assets",
+        "unknown_shard_name",
+        "extra_case_from_other_shard",
+        "expected_shard_report_absent",
+        "same_shard_reported_twice",
+    ],
+)
+def test_v053_5d631ff_1_case_to_shard_list_is_enforced(tmp_path: Path, scenario: str):
+    """V053-5d631ff-1：以固定「案例→分片」清單核對；案例放錯分片、分片未宣告／未知、少報告、多報告一律 FAIL。"""
+    bundle, manifest, sha = _fix3_setup(tmp_path)
+    docs = _fix3_docs(manifest, sha, "run-fix3")
+    extra: dict[str, dict[str, Any]] = {}
+    expect_text = ""
+    if scenario == "case_moved_to_wrong_shard_and_realhw_emptied":
+        docs["regression"]["observations"].append(docs["realhw"]["observations"][0])
+        docs["realhw"].update({"observations": [], "subject": {}, "assets": {}})
+        expect_text = "p0-doctor"
+    elif scenario == "realhw_without_shard_and_assets":
+        docs["realhw"].pop("shard")
+        docs["realhw"].pop("assets")
+        expect_text = "realhw"
+    elif scenario == "unknown_shard_name":
+        docs["realhw"]["shard"] = "realhw-extra"
+        expect_text = "realhw-extra"
+    elif scenario == "extra_case_from_other_shard":
+        docs["realhw"]["observations"].append({"id": "f1-limits-queryable", "status": "PASS", "duration_s": 0.1})
+        expect_text = "f1-limits-queryable"
+    elif scenario == "expected_shard_report_absent":
+        docs.pop("realhw")
+        expect_text = "realhw"
+    elif scenario == "same_shard_reported_twice":
+        extra["realhw-copy"] = json.loads(json.dumps(docs["realhw"]))
+        expect_text = "realhw"
+    rc, rep = _fix3_aggregate(tmp_path, bundle, docs, name=scenario, extra_files=extra)
+    assert rc == 1 and rep["overall"] == "FAIL", f"{scenario} 竟判 PASS：{rep}"
+    assert any(expect_text in e for e in rep["integrity_errors"]), rep["integrity_errors"]
