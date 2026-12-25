@@ -452,12 +452,20 @@ fn control_during_held_keystroke_write(
         rig.dev.clear_write_script();
         return Err("按鍵寫入未進入在途暫停點，無法建立重疊前提".to_string());
     }
+    // V053-d467c09-1：進入暫停點後立刻掛上 Drop guard，確保 after_held 或控制等待中途 panic 仍必放行。
+    struct ReleasePauseGuard<'a>(&'a sw_pal::fakes::serial::FakeDevice);
+    impl Drop for ReleasePauseGuard<'_> {
+        fn drop(&mut self) {
+            self.0.release_pause();
+        }
+    }
+    let pause_guard = ReleasePauseGuard(&rig.dev);
     after_held();
     let rx = rig.request_async(SessionRequest::GetState);
     let reply = rx.recv_timeout(reply_timeout);
     // 在放行前取樣：回應到達時，被扣住的寫入仍未送抵裝置。
     let tx_at_reply = rig.dev.tx_len();
-    rig.dev.release_pause();
+    drop(pause_guard);
     let resp = match reply {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => return Err(format!("按鍵寫入在途時 GetState 回錯誤：{err:?}")),
@@ -626,6 +634,37 @@ fn console_control_blocked_is_detected_by_held_write_helper() {
     let (pause, hold_rx) = held.expect("after_held 須已執行");
     let _ = pause.resume.send(());
     let _ = hold_rx.recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT);
+}
+
+/// V053-d467c09-1 回歸：`after_held` 中途 panic 時，helper 的 Drop guard 仍須放行暫停中的寫入，不留下卡住的 writer。
+#[test]
+fn console_held_write_helper_releases_pause_on_after_held_panic() {
+    let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let c1 = rig.attach_pty_console("c1");
+    rig.dev.set_loopback(true);
+    std::thread::sleep(Duration::from_millis(50));
+    let tx_before = rig.dev.tx_len();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = control_during_held_keystroke_write(&rig, &c1, b'q', Duration::from_millis(300), &mut || {
+            panic!("模擬 after_held 中途 panic");
+        });
+    }));
+    assert!(caught.is_err(), "after_held 的 panic 應向外傳遞");
+    let limit = Instant::now() + Duration::from_millis(500);
+    let mut released = false;
+    while Instant::now() < limit {
+        if rig.dev.tx_since(tx_before).contains(&b'q') {
+            released = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if !released {
+        // 避免測試失敗時把背景 writer 卡死於 drop 階段
+        rig.dev.release_pause();
+    }
+    assert!(released, "after_held 中途 panic 後，Drop guard 必須放行在途寫入讓按鍵送抵 UART");
 }
 
 /// T9 回歸：按鍵回顯判定在一般建置仍以 10 ms 門檻判紅；量測模式改判控制要求未被卡住並照印毫秒。
