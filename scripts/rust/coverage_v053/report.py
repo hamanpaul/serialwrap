@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from . import k5
 from .judge import Verdict, _pct
 
 
@@ -76,4 +77,4 @@ def write_report(v: Verdict, out_dir: Path) -> list[Path]:
     for b in v.blocks[:400]:
         lines.append(f"- `{b.file}:{b.start}-{b.end}`（{b.lines} 行）`{b.function}`：{b.first[:80]}")
     p_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return [p_json, p_tsv, p_md]
+    return [p_json, p_tsv, p_md, *k5.write(v, out_dir)]

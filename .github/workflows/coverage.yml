@@ -169,6 +169,8 @@ jobs:
           set -euo pipefail
           rm -f base-thresholds.json
           if [ "$EVENT_NAME" = "pull_request" ]; then
+            # K3：PR 模式改動的可執行行必須被測到或登記理由（與 base 比對）
+            echo "k3=--base-ref origin/$BASE_REF" >> "$GITHUB_OUTPUT"
             if git show "origin/$BASE_REF:scripts/rust/coverage_v053/data/thresholds.json" > base-thresholds.json 2>/dev/null; then
               echo "args=--base-thresholds base-thresholds.json" >> "$GITHUB_OUTPUT"
               exit 0
@@ -176,6 +178,7 @@ jobs:
           fi
           echo "base 分支沒有門檻檔（首次登記）或非 PR；略過「只能往下調」比對"
           echo "args=" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" != "pull_request" ]; then echo "k3=" >> "$GITHUB_OUTPUT"; fi
       - name: "合併 Windows 各批覆蓋率並核對涵蓋完整"
         if: ${{ !cancelled() }}
         run: |
@@ -197,7 +200,7 @@ jobs:
           for d in coverage-in/coverage-data-linux coverage-in/coverage-data-windows; do
             if [ -d "$d" ]; then inputs+=(--input "$d"); fi
           done
-          python3 -m scripts.rust.coverage_v053 gate --allow-missing windows ${{ steps.base.outputs.args }} \
+          python3 -m scripts.rust.coverage_v053 gate --allow-missing windows ${{ steps.base.outputs.args }} ${{ steps.base.outputs.k3 }} \
             --report-dir target/coverage/report "${inputs[@]}" | tee target/coverage-gate.txt
           rc=${PIPESTATUS[0]}
           { echo '## 覆蓋率判定'; echo '```'; cat target/coverage-gate.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -210,4 +213,13 @@ jobs:
           path: |
             target/coverage/report
             target/coverage-gate.txt
+          if-no-files-found: warn
+      - name: "保存 K5 未覆蓋行清單（逐檔、逐函式、行號；命令送出、登入與帳密、WAL、交接優先）"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-k5-list
+          path: |
+            target/coverage/report/k5-uncovered.md
+            target/coverage/report/k5-uncovered.json
           if-no-files-found: warn

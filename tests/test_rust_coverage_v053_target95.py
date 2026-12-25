@@ -508,3 +508,75 @@ def test_k3_gate_fails_on_violations_even_when_the_ratchet_passes(tmp_path, caps
     assert code == 1, out
     assert "門檻（棘輪）：通過" in out
     assert f"{core_rel}:{ln}" in out
+
+
+# --------------------------------------------------------------------------------------
+# 步驟 4：K5——未覆蓋清單（逐檔、逐函式、行號），依優先路徑分組，隨 workflow 產物公開
+# --------------------------------------------------------------------------------------
+def _k5_tree(root: Path) -> dict[str, dict[int, int]]:
+    """四條優先路徑各放一個檔，另加一個一般檔；每檔一個函式，部分行未覆蓋。"""
+    layout = {
+        f"crates/{C2}/src/arbiter.rs": ("submit", {2: 0, 3: 0, 4: 1}),
+        f"crates/{C2}/src/login_fsm.rs": ("login", {2: 0, 3: 1}),
+        f"crates/{C2}/src/wal/read.rs": ("read_wal", {2: 0, 3: 0, 4: 0}),
+        f"crates/{C2}/src/custody.rs": ("release", {2: 0}),
+        f"crates/{C2}/src/lib.rs": ("misc", {2: 0, 3: 1}),
+    }
+    out: dict[str, dict[int, int]] = {}
+    for rel, (fn, cov) in layout.items():
+        body = "".join(f"    let a{ln} = {ln};\n" for ln in sorted(cov))
+        _write(root, rel, f"pub fn {fn}() {{\n{body}}}\n")
+        out[rel] = dict(cov)
+    # lib.rs 宣告子模組（讓這些檔案都在模組樹內）
+    lib = root / f"crates/{C2}/src/lib.rs"
+    lib.write_text("pub mod arbiter;\npub mod login_fsm;\npub mod wal;\npub mod custody;\n" + lib.read_text(encoding="utf-8"), encoding="utf-8")
+    out[f"crates/{C2}/src/lib.rs"] = {ln + 4: c for ln, c in out[f"crates/{C2}/src/lib.rs"].items()}
+    _write(root, f"crates/{C2}/src/wal.rs", "pub mod read;\n")
+    return out
+
+
+def test_k5_list_is_written_per_file_and_function_with_line_numbers_grouped_by_priority(tmp_path, capsys):
+    lcov = _k5_tree(tmp_path)
+    inputs = _both(tmp_path, tmp_path, lcov)
+    rd = tmp_path / "report"
+    code, out = _run(_judge(tmp_path, inputs, (C2,), "--report-dir", str(rd)), capsys)
+    assert code == 1, out
+    data = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    groups = [g["name"] for g in data["groups"]]
+    assert groups == ["命令送出", "登入與帳密", "WAL", "交接", "其他"]
+    by_name = {g["name"]: g for g in data["groups"]}
+    arb = by_name["命令送出"]["files"][0]
+    assert arb["file"] == f"crates/{C2}/src/arbiter.rs"
+    assert arb["uncovered"] == 2
+    assert arb["functions"] == [{"function": "submit", "uncovered": 2, "lines": [2, 3], "ranges": ["2-3"]}]
+    assert by_name["WAL"]["files"][0]["file"] == f"crates/{C2}/src/wal/read.rs"
+    assert by_name["交接"]["files"][0]["file"] == f"crates/{C2}/src/custody.rs"
+    assert by_name["其他"]["files"][0]["file"] == f"crates/{C2}/src/lib.rs"
+    assert data["totals"]["uncovered"] == 2 + 1 + 3 + 1 + 1
+    md = (rd / "k5-uncovered.md").read_text(encoding="utf-8")
+    assert "## 命令送出" in md and "`submit`" in md and "2-3" in md
+    assert md.index("## 命令送出") < md.index("## 登入與帳密") < md.index("## WAL") < md.index("## 交接") < md.index("## 其他")
+
+
+def test_k5_list_excludes_covered_lines(tmp_path, capsys):
+    lcov = _k5_tree(tmp_path)
+    inputs = _both(tmp_path, tmp_path, lcov)
+    rd = tmp_path / "report"
+    _run(_judge(tmp_path, inputs, (C2,), "--report-dir", str(rd)), capsys)
+    data = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    listed = {(f["file"], ln) for g in data["groups"] for f in g["files"] for fn in f["functions"] for ln in fn["lines"]}
+    assert (f"crates/{C2}/src/arbiter.rs", 4) not in listed, "已覆蓋的行不得列入"
+
+
+def test_k5_workflow_publishes_the_list_as_its_own_artifact():
+    text = base.COVERAGE_YML.read_text(encoding="utf-8")
+    assert "coverage-k5-list" in text
+    assert "k5-uncovered" in text
+
+
+def test_k3_workflow_passes_the_pull_request_base_to_the_gate_only_for_pull_requests():
+    text = base.COVERAGE_YML.read_text(encoding="utf-8")
+    assert 'echo "k3=--base-ref origin/$BASE_REF"' in text
+    assert "${{ steps.base.outputs.k3 }}" in text
+    # 非 PR 事件不帶 --base-ref（沒有 base 可比）
+    assert re.search(r'echo "k3=" >> "\$GITHUB_OUTPUT"', text)
