@@ -12,7 +12,7 @@ aho-corasick 1.1.5
   授權：Unlicense OR MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba
-  用於：serialwrap、serialwrapd
+  用於：serialwrapd
   授權全文：[L01] COPYING、[L02] LICENSE-MIT、[L03] UNLICENSE
 
 arraydeque 0.5.1
@@ -167,7 +167,7 @@ memchr 2.8.3
   授權：Unlicense OR MIT
   來源：https://github.com/rust-lang/crates.io-index
   校驗碼：cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98
-  用於：serialwrap、serialwrapd
+  用於：serialwrapd
   授權全文：[L01] COPYING、[L02] LICENSE-MIT、[L03] UNLICENSE
 
 regex-automata 0.4.18
