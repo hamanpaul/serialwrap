@@ -624,6 +624,49 @@ def _cli_validate_args(args: argparse.Namespace) -> int:
     return 0
 
 
+def required_step_names(scope: Sequence[Mapping[str, Any]]) -> list[str]:
+    """計算本次範圍所有必要子步驟名稱（T1：任一子步驟結束碼遺失一律 FAIL）。"""
+    names: list[str] = []
+    shards = plan_shards(scope)
+    if shards:
+        names.append("build-testpilot")
+        for sh in shards:
+            names.append(f"container-{sh['name']}")
+    if any(item.get("suite") == "rm-topo" for item in scope):
+        names.append("build-rm-topo")
+        names.append("rm-topo")
+    return names
+
+
+def check_required_steps(
+    scope: Sequence[Mapping[str, Any]],
+    steps: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """核對必要子步驟結束碼皆已回報且無重複；缺漏者逐項點名（T1）。"""
+    seen_counts: dict[str, int] = {}
+    rc_by_name: dict[str, int] = {}
+    for st in steps:
+        name = str(st.get("name") or "")
+        if not name:
+            continue
+        seen_counts[name] = seen_counts.get(name, 0) + 1
+        rc_by_name[name] = int(st.get("rc", 0))
+
+    errors: list[str] = []
+    for name, count in seen_counts.items():
+        if count > 1:
+            errors.append(f"子步驟 {name} 結束碼重複回報（{count} 次）")
+
+    for req in required_step_names(scope):
+        if req.startswith("container-") and rc_by_name.get("build-testpilot", 0) != 0:
+            continue
+        if req == "rm-topo" and rc_by_name.get("build-rm-topo", 0) != 0:
+            continue
+        if req not in seen_counts:
+            errors.append(f"缺少必要子步驟結束碼：{req}")
+    return errors
+
+
 def parse_step_args(raw_steps: Sequence[str]) -> tuple[list[dict[str, Any]], list[str]]:
     """解析 ``--step 名稱=結束碼``；結束碼非 0（含無法解析）一律回報為完整性錯誤。"""
     steps: list[dict[str, Any]] = []
@@ -691,8 +734,10 @@ def load_sub_reports(
 
 def _cli_aggregate(args: argparse.Namespace) -> int:
     catalog = discover_case_catalog()
+    scope = select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
     candidate = verify_bundle_dir(Path(args.bundle))
     steps, candidate_errors = parse_step_args(args.step or [])
+    candidate_errors.extend(check_required_steps(scope, steps))
     observations, subject, assets, sub_errors = load_sub_reports(args.input or [], run_id=args.run_id)
     candidate_errors.extend(sub_errors)
 

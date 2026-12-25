@@ -1346,3 +1346,230 @@ def test_p1_ho_cycle_waits_for_external_holder_pid_exit(monkeypatch: pytest.Monk
     res = p1_handoff.p1_ho_cycle(ctx)
     assert res.verdict == "PASS"
     assert waited == ["42424"], waited
+
+
+# ---------------------------------------------------------------- 8. 第二輪審查回歸測試（V053-dab4b0c-1～7）
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_dab4b0c_1_container_nonzero_exit_after_valid_sub_report_is_fail(tmp_path: Path):
+    """V053-dab4b0c-1：容器寫出完全有效的 PASS 子報告後以 125 結束，入口產出的 JSON／MD 必須判 FAIL 並保留 125。"""
+    bundle, manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    out = tmp_path / "out"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fp = manifest["components"]["daemon"]["code_fingerprint"]
+    daemon_sha = manifest["components"]["daemon"]["launcher"]["sha256"]
+    cli_sha = manifest["components"]["cli"]["sha256"]
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+if not args or args[0] in ("info", "build", "rm", "image", "ps", "network"):
+    sys.exit(0)
+if args[0] == "run":
+    out_dir = None
+    run_id = ""
+    shard = ""
+    for i, a in enumerate(args):
+        if a == "--mount" and "target=/out" in args[i + 1]:
+            for part in args[i + 1].split(","):
+                if part.startswith("source="):
+                    out_dir = pathlib.Path(part.split("=", 1)[1])
+        elif a == "--run-id":
+            run_id = args[i + 1]
+        elif a == "--shard":
+            shard = args[i + 1]
+    assert out_dir is not None and run_id and shard
+    (out_dir / f"container-results-{{shard}}.json").write_text(
+        json.dumps({{
+            "run_id": run_id,
+            "shard": shard,
+            "subject": {{
+                "implementation": "rust",
+                "version": "0.5.2",
+                "code_fingerprint": {fp!r},
+                "image_sha256": {daemon_sha!r},
+                "cli_sha256": {cli_sha!r},
+            }},
+            "assets": {{
+                "profiles_source": "bundle:py",
+                "profiles_tree_sha256": "a" * 64,
+                "default_yaml_sha256": "b" * 64,
+                "tools_source": "bundle:py",
+            }},
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [
+                {{"id": "f1-limits-queryable", "status": "PASS", "category": "", "reason_code": "", "reason": "", "duration_s": 0.2}}
+            ],
+        }}),
+        encoding="utf-8",
+    )
+    sys.exit(125)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "TMPDIR": str(tmpdir)}
+    r = _run_sh(
+        "--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+        "--out", str(out), env=env,
+    )
+    assert r.returncode != 0, _tail(r)
+    doc = json.loads((out / "testpilot-report.json").read_text(encoding="utf-8"))
+    md = (out / "testpilot-report.md").read_text(encoding="utf-8")
+    assert doc["overall"] == "FAIL", doc
+    assert {"name": "container-regression", "rc": 125} in doc.get("steps", []), doc.get("steps")
+    assert any("container-regression" in e and "125" in e for e in doc.get("integrity_errors", [])), doc
+    assert "**FAIL**" in md and "`container-regression`=125" in md, md
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_dab4b0c_1_rm_topo_nonzero_exit_after_valid_sub_report_is_fail(tmp_path: Path):
+    """V053-dab4b0c-1：rm-topo 子步驟寫出有效 PASS 子報告後以 42 結束，入口必須保留 42 並判 FAIL。"""
+    bundle, manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    out = tmp_path / "out"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fp = manifest["components"]["daemon"]["code_fingerprint"]
+    daemon_sha = manifest["components"]["daemon"]["launcher"]["sha256"]
+    cli_sha = manifest["components"]["cli"]["sha256"]
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_docker.chmod(0o755)
+
+    fake_py = fake_bin / "python3"
+    fake_py.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "-m" and args[1] == "scripts.docker.run_rm_topo":
+    out_dir = None
+    run_id = ""
+    for i, a in enumerate(args):
+        if a == "--out":
+            out_dir = pathlib.Path(args[i + 1])
+        elif a == "--run-id":
+            run_id = args[i + 1]
+    assert out_dir is not None and run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    subj = {{
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": {fp!r},
+        "image_sha256": {daemon_sha!r},
+        "cli_sha256": {cli_sha!r},
+    }}
+    (out_dir / "rm-topo-results.json").write_text(
+        json.dumps({{
+            "run_id": run_id,
+            "shard": "rm-topo",
+            "subject": subj,
+            "topology_subjects": {{"rm-topo-direct": subj}},
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [
+                {{"id": "rm-topo-direct", "status": "PASS", "category": "", "reason_code": "", "reason": "", "duration_s": 0.2}}
+            ],
+        }}),
+        encoding="utf-8",
+    )
+    sys.exit(42)
+os.execv({sys.executable!r}, [{sys.executable!r}, *args])
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "TMPDIR": str(tmpdir)}
+    r = _run_sh(
+        "--bundle", str(bundle), "--suite", "rm-topo", "--case", "rm-topo-direct",
+        "--out", str(out), env=env,
+    )
+    assert r.returncode != 0, _tail(r)
+    doc = json.loads((out / "testpilot-report.json").read_text(encoding="utf-8"))
+    md = (out / "testpilot-report.md").read_text(encoding="utf-8")
+    assert doc["overall"] == "FAIL", doc
+    assert {"name": "rm-topo", "rc": 42} in doc.get("steps", []), doc.get("steps")
+    assert any("rm-topo" in e and "42" in e for e in doc.get("integrity_errors", [])), doc
+    assert "**FAIL**" in md and "`rm-topo`=42" in md, md
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("drop_step", ["build-testpilot", "container-regression", "build-rm-topo", "rm-topo"])
+def test_v053_dab4b0c_1_missing_required_step_exit_code_fails_aggregate(tmp_path: Path, drop_step: str):
+    """T1：彙整端缺少任一必要子步驟的結束碼時，一律 FAIL 並點出缺少哪一項。"""
+    mod = _load_report_mod()
+    bundle, manifest = _make_bundle(tmp_path / "b", version="0.5.2")
+    subj = {
+        "implementation": "rust",
+        "version": "0.5.2",
+        "code_fingerprint": manifest["components"]["daemon"]["code_fingerprint"],
+        "image_sha256": manifest["components"]["daemon"]["launcher"]["sha256"],
+        "cli_sha256": manifest["components"]["cli"]["sha256"],
+    }
+    sub_reg = tmp_path / "container-results-regression.json"
+    sub_reg.write_text(
+        json.dumps({
+            "run_id": "run-step-check",
+            "shard": "regression",
+            "subject": subj,
+            "assets": {
+                "profiles_source": "bundle:py",
+                "profiles_tree_sha256": "a" * 64,
+                "default_yaml_sha256": "b" * 64,
+                "tools_source": "bundle:py",
+            },
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [{"id": "f1-limits-queryable", "status": "PASS", "duration_s": 0.1}],
+        }),
+        encoding="utf-8",
+    )
+    sub_rm = tmp_path / "rm-topo-results.json"
+    sub_rm.write_text(
+        json.dumps({
+            "run_id": "run-step-check",
+            "shard": "rm-topo",
+            "subject": subj,
+            "topology_subjects": {"rm-topo-direct": subj},
+            "candidate_errors": [],
+            "runner_errors": [],
+            "observations": [{"id": "rm-topo-direct", "status": "PASS", "duration_s": 0.1}],
+        }),
+        encoding="utf-8",
+    )
+    all_steps = [
+        "build-testpilot=0",
+        "container-regression=0",
+        "build-rm-topo=0",
+        "rm-topo=0",
+    ]
+    kept = [s for s in all_steps if not s.startswith(f"{drop_step}=")]
+    argv = [
+        "aggregate",
+        "--bundle", str(bundle),
+        "--suite", "all",
+        "--case", "f1-limits-queryable",
+        "--case", "rm-topo-direct",
+        "--input", str(sub_reg),
+        "--input", str(sub_rm),
+        "--out", str(tmp_path / f"out-{drop_step}"),
+        "--run-id", "run-step-check",
+    ]
+    for st in kept:
+        argv.extend(["--step", st])
+    rc = mod.main(argv)
+    assert rc == 1
+    rep = json.loads((tmp_path / f"out-{drop_step}" / "testpilot-report.json").read_text(encoding="utf-8"))
+    assert rep["overall"] == "FAIL", rep
+    assert any(drop_step in e for e in rep["integrity_errors"]), rep["integrity_errors"]

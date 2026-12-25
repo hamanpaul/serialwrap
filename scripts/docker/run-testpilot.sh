@@ -234,8 +234,10 @@ if [[ "$NEEDS_CONTAINER" == "1" ]]; then
       CREATED_CONTAINERS+=("$cname")
       echo "[run-testpilot] 啟動隔離容器（分片 ${shard}）：${cname}（--init, --network none, --pids-limit 2000, --memory 8g）"
       SHARD_RC=0
-      # 單次容器啟動不超過 20 分鐘（1200s）；逾時後立即停止該容器並記錄結束碼。
-      if ! timeout -k 30 1200 "${SHARD_CMD[@]}"; then
+      # 單次容器啟動不超過 20 分鐘（1200s）；逾時後立即停止該容器並記錄結束碼（避免 if ! 反相遺失 $?，V053-dab4b0c-1）。
+      if timeout -k 30 1200 "${SHARD_CMD[@]}"; then
+        SHARD_RC=0
+      else
         SHARD_RC=$?
         SUB_RC=1
       fi
@@ -271,8 +273,9 @@ if [[ "$NEEDS_RM_TOPO" == "1" ]]; then
         RM_ARGS+=(--case "$c")
       fi
     done
-    RM_RC=0
-    if ! PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.run_rm_topo "${RM_ARGS[@]}"; then
+    if PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.run_rm_topo "${RM_ARGS[@]}"; then
+      RM_RC=0
+    else
       RM_RC=$?
       SUB_RC=1
     fi
@@ -296,9 +299,10 @@ done
 AGG_ARGS+=(${STEP_ARGS[@]+"${STEP_ARGS[@]}"})
 AGG_ARGS+=(${REPORT_INPUTS[@]+"${REPORT_INPUTS[@]}"})
 
-AGG_RC=0
-if ! PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report aggregate "${AGG_ARGS[@]}"; then
-  AGG_RC=1
+if PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report aggregate "${AGG_ARGS[@]}"; then
+  AGG_RC=0
+else
+  AGG_RC=$?
 fi
 
 echo "[run-testpilot] JSON 報告：$OUT_ABS/testpilot-report.json"
