@@ -1518,6 +1518,7 @@ entries:
     - cargo:sw-core::i326_bootloader_session::i325_r12_reboot_recovery_uboot_prompt_already_shown_zero_tx
     - cargo:sw-daemon::i325_boot_interrupt_pty_daemon::i325_daemon_async_reboot_to_uboot_prompt
     - cargo:sw-daemon::i325_boot_interrupt_pty_daemon::i325_daemon_sync_reboot_to_uboot_prompt
+    - cargo:sw-core::i325_boot_interrupt_lease::i325_r7_expired_lease_evaluated_before_dequeue
     owner_phase: P7
   bc:BC-40:
     nodeids:
