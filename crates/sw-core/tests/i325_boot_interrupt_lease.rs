@@ -11,10 +11,11 @@ mod support;
 use std::time::Duration;
 
 use support::*;
+use sw_core::human_console::ConsoleTransportKind;
 use sw_core::login_fsm::LoginOutcome;
-use sw_core::mailbox::ControlEvent;
+use sw_core::mailbox::{ControlEvent, TimerEvent};
 use sw_core::op_runner::OpOutcome;
-use sw_core::session_core::{Effect, OpGrant, SessionState};
+use sw_core::session_core::{Effect, OpGrant, SessionRequest, SessionState};
 use sw_core::tx_writer::{Fence, FenceReject, TxClass, TxPermit};
 use sw_pal::traits::Clock;
 use sw_proto::pydict;
@@ -109,6 +110,12 @@ fn async_rebooted() -> CoreHarness {
 fn sync_rebooted() -> CoreHarness {
     let mut h = CoreHarness::new(PRPL);
     h.to_ready();
+    sync_reboot(&mut h);
+    h
+}
+
+/// 已在 READY 的測試台送出同步 `reboot`（見 [`sync_rebooted`]）。
+fn sync_reboot(h: &mut CoreHarness) {
     let started = h.start_foreground_command("reboot");
     let epoch = h.epoch();
     h.feed(ControlEvent::UartTxCompleted {
@@ -133,7 +140,6 @@ fn sync_rebooted() -> CoreHarness {
         !has_start_login(&fx),
         "前置：quiet 中被動等待，沒有 login run"
     );
-    h
 }
 
 fn open(h: &mut CoreHarness, owner: &str, timeout_s: f64, allow_attached: bool) -> PyDict {
@@ -798,5 +804,430 @@ fn i325_r1_reconfirm_run_in_flight_busy() {
         fsm_gen: gen,
         result: LoginOutcome::Ready,
         after_rx_seq: None,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 第 2 輪審查（V053-f8730cc-1～5）的回歸：救援 lease 升為已確認 READY 後的 DF-20、lease 結束時在途的 op、長 lease 的 READY
+// 再確認期限、RECOVERING 下的 TCP／PTY human 優先、lease 結束當下即收斂。
+
+fn start_login_of(fx: &[Effect]) -> Option<(u64, u64)> {
+    fx.iter().find_map(|e| match e {
+        Effect::StartLogin { epoch, fsm_gen, .. } => Some((*epoch, *fsm_gen)),
+        _ => None,
+    })
+}
+
+fn has_start_op(fx: &[Effect]) -> bool {
+    fx.iter().any(|e| matches!(e, Effect::StartOp { .. }))
+}
+
+/// ATTACHED 鎖定中開的救援 lease，經 kernel 訊息解除鎖定、板子開到 Linux shell 之後，session 以自動重探或手動
+/// `session attach` 升為已確認 READY（開機週期結束）；lease 仍開著。
+fn rescue_lease_then_confirmed_ready(manual: bool) -> (CoreHarness, String) {
+    let mut h = attached_locked();
+    let r = open(&mut h, "agent", 120.0, true);
+    assert_eq!(
+        b(&r, "recovery_mode"),
+        Some(true),
+        "前置：救援 lease：{r:?}"
+    );
+    let id = s(&r, "interactive_id").expect("interactive_id");
+    feed_rx(
+        &mut h,
+        b"boot\r\n\r\nStarting kernel ...\r\n\r\nroot@prplOS:/# ",
+    );
+    assert_ne!(
+        h.public()["last_error"],
+        PyValue::from(STUCK),
+        "前置：kernel 訊息解除鎖定"
+    );
+    let fx = if manual {
+        h.rpc_deferred(SessionRequest::SessionAttach).1
+    } else {
+        let mut fx = Vec::new();
+        for _ in 0..10 {
+            fx.extend(h.advance(Duration::from_secs(1)));
+            if has_start_login(&fx) {
+                break;
+            }
+        }
+        fx
+    };
+    let (epoch, fsm_gen) = start_login_of(&fx).expect("前置：確認 READY 的 run 起跑");
+    h.feed(ControlEvent::LoginFinished {
+        epoch,
+        fsm_gen,
+        result: LoginOutcome::Ready,
+        after_rx_seq: None,
+    });
+    let p = h.public();
+    assert_eq!(
+        p["state"],
+        PyValue::from("READY"),
+        "前置：已確認 READY：{p:?}"
+    );
+    assert_eq!(
+        p["ready_reconfirm_pending"],
+        PyValue::Bool(false),
+        "前置：沒有開機週期狀態：{p:?}"
+    );
+    assert!(lease_alive(&mut h, &id), "前置：救援 lease 仍開著");
+    (h, id)
+}
+
+/// V053-f8730cc-1（R6、DF-20）：ATTACHED 開的救援 lease 在 session 升為已確認 READY（開機週期已結束）之後，下一次重開機的
+/// banner 照 DF-20 使它失效；開機前的在途按鍵被 fence 擋下，不得打進 bootloader。R10 的豁免只到開機週期結束為止。
+/// 改壞 rx_chunk 的 `keep_rescue`（不看「無開機週期的已確認 READY」）即紅兩格。
+#[test]
+fn i325_r6_rescue_lease_after_confirmed_ready_invalidated_by_next_boot() {
+    each_cell(
+        [("自動重探", false), ("手動 session attach", true)].map(|(n, m)| (n.to_string(), m)),
+        |name, manual| {
+            let (mut h, id) = rescue_lease_then_confirmed_ready(manual);
+            let grant = send_grant(&mut h, &id, "STALE\n");
+            feed_rx(&mut h, BANNER);
+            assert_eq!(
+                fence_admits(&h, &grant, "agent"),
+                Err(FenceReject::OwnerMismatch),
+                "{name}：開機前的在途按鍵不得打進 bootloader"
+            );
+            let st = h.rpc(status_req(&id, 64)).unwrap();
+            assert_eq!(
+                s(&st, "error_code").as_deref(),
+                Some("INTERACTIVE_NOT_FOUND"),
+                "{name}：{st:?}"
+            );
+        },
+    );
+}
+
+/// V053-f8730cc-2（R7、BC-37 L2、審查第 3 項）：lease 結束（close／到期）時 agent 的 interactive_send 仍在途——在途期間不評估
+/// 也不起 reboot 恢復或 READY 再確認；op 結束（`OpFinished`）的同一個事件內，板子停在 `=> ` → 零 TX 收斂為
+/// ATTACHED＋BOOTLOADER_STUCK（不推進時鐘即可觀察），之後 260 秒零 TX。改壞 `resume_after_boot_lease`（在途時先清旗標
+/// 再略過收斂）即紅八格。
+#[test]
+fn i325_r7_lease_end_with_send_in_flight_converges_after_op_finished() {
+    let mut cells = Vec::new();
+    for (bn, boot) in boot_cells() {
+        for (en, end) in [("close", End::Close), ("到期", End::Expire)] {
+            cells.push((format!("{bn}／{en}"), (boot, end)));
+        }
+    }
+    each_cell(cells, |name, (boot, end)| {
+        let mut h = boot_state(boot);
+        let r = open(&mut h, "agent", 30.0, true);
+        let id = s(&r, "interactive_id").expect("interactive_id");
+        feed_rx(&mut h, BANNER);
+        feed_rx(&mut h, COUNTDOWN);
+        feed_rx(&mut h, UBOOT_PROMPT);
+        let grant = send_grant(&mut h, &id, "printenv\r");
+        let mut fx = Vec::new();
+        match end {
+            End::Close => {
+                let c = h.rpc(close_req(&id)).unwrap();
+                assert_eq!(b(&c, "ok"), Some(true), "{name}：{c:?}");
+                fx.extend(h.advance(Duration::from_secs(3)));
+            }
+            End::Expire => {
+                fx.extend(h.advance(Duration::from_secs(32)));
+                assert!(h.core.active_lease().is_none(), "{name}：lease 已到期收回");
+            }
+        }
+        assert_eq!(
+            daemon_tx(&fx),
+            Vec::<String>::new(),
+            "{name}：op 在途期間零 TX"
+        );
+        let epoch = h.epoch();
+        let mut after = h.feed(ControlEvent::OpFinished {
+            op_id: grant.op_id,
+            epoch,
+            outcome: OpOutcome::Sent { bytes: 9 },
+            after_rx_seq: None,
+        });
+        let p = h.public();
+        assert_eq!(
+            p["state"],
+            PyValue::from("ATTACHED"),
+            "{name}：op 結束當下收斂：{p:?}"
+        );
+        assert_eq!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+        after.extend(h.advance(Duration::from_secs(260)));
+        assert_eq!(
+            daemon_tx(&after),
+            Vec::<String>::new(),
+            "{name}：收斂後零 TX"
+        );
+        assert_eq!(
+            h.public()["last_error"],
+            PyValue::from(STUCK),
+            "{name}：維持鎖定"
+        );
+    });
+}
+
+/// V053-f8730cc-3（R7）：READY 開機週期內開的 boot_interrupt lease 以 interactive_status 續約，持續超過 READY 再確認的期限
+/// （非同步 reboot 起 300 秒）。lease 期間不判逾時、不提前收斂；結束時板子開到 Linux → 恢復 READY 再確認（起 login run），
+/// 不以 READY_UNCONFIRMED 收場；期限到時停在 `=> ` → lease 結束時才依 U1 零 TX 收斂。改壞 `expire_reconfirm` 的 lease
+/// 判斷即紅兩格。
+#[test]
+fn i325_r7_ready_reconfirm_deadline_paused_during_long_lease() {
+    each_cell(
+        [
+            ("期限到時在 tftpboot、結束時開到 Linux", false),
+            ("期限到時停在 =>", true),
+        ]
+        .map(|(n, a)| (n.to_string(), a)),
+        |name, at_uboot| {
+            let mut h = async_rebooted();
+            let r = open(&mut h, "agent", 120.0, true);
+            let id = assert_boot_interrupt_lease(&h, &r, name);
+            feed_rx(&mut h, BANNER);
+            feed_rx(&mut h, COUNTDOWN);
+            feed_rx(&mut h, UBOOT_PROMPT);
+            if !at_uboot {
+                feed_rx(&mut h, b"tftpboot\r\nLoading: #################");
+            }
+            let mut during = Vec::new();
+            for sec in 1..=310u32 {
+                during.extend(h.advance(Duration::from_secs(1)));
+                if sec % 30 == 0 {
+                    assert!(
+                        lease_alive(&mut h, &id),
+                        "{name}：第 {sec} 秒 lease 仍有效（status 續約）"
+                    );
+                }
+            }
+            assert_eq!(
+                daemon_tx(&during),
+                Vec::<String>::new(),
+                "{name}：lease 期間零 TX"
+            );
+            let p = h.public();
+            assert_eq!(
+                p["state"],
+                PyValue::from("READY"),
+                "{name}：lease 期間不提前收斂：{p:?}"
+            );
+            assert_ne!(
+                p["ready_reconfirm_failed"],
+                PyValue::Bool(true),
+                "{name}：lease 期間不判 READY 再確認逾時：{p:?}"
+            );
+            assert!(lease_alive(&mut h, &id), "{name}：lease 仍有效");
+            if at_uboot {
+                let c = h.rpc(close_req(&id)).unwrap();
+                assert_eq!(b(&c, "ok"), Some(true), "{name}：{c:?}");
+                let mut fx = h.advance(Duration::from_secs(1));
+                let p = h.public();
+                assert_eq!(p["state"], PyValue::from("ATTACHED"), "{name}：{p:?}");
+                assert_eq!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+                fx.extend(h.advance(Duration::from_secs(260)));
+                assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "{name}：零 TX");
+            } else {
+                feed_rx(&mut h, b"\r\nStarting kernel ...\r\n\r\nroot@prplOS:/# ");
+                let c = h.rpc(close_req(&id)).unwrap();
+                assert_eq!(b(&c, "ok"), Some(true), "{name}：{c:?}");
+                let mut fx = Vec::new();
+                for _ in 0..5 {
+                    fx.extend(h.advance(Duration::from_secs(1)));
+                    if has_start_login(&fx) {
+                        break;
+                    }
+                }
+                let p = h.public();
+                assert!(
+                    has_start_login(&fx),
+                    "{name}：lease 結束後恢復 READY 再確認：{p:?}"
+                );
+                assert_ne!(
+                    p["ready_reconfirm_failed"],
+                    PyValue::Bool(true),
+                    "{name}：不以 READY_UNCONFIRMED 收場：{p:?}"
+                );
+            }
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+enum Console {
+    Tcp,
+    Pty,
+}
+
+/// V053-f8730cc-4（R8）：同步 reboot 的 RECOVERING 被動等待段，human console 仍是 raw owner。human 使用中（剛有輸入）→ busy，
+/// raw owner 不變；human 閒置 → stash＋suspend、回 `soft_preempted:true`，close 後 raw owner 還原為該 human。PTY 兩格起點
+/// 即綠（守護格）；TCP 兩格在起點紅：RECOVERING 的 tick 把 TCP 鏡像 lease 丟掉，agent 直接覆蓋 raw owner、close 後歸零。
+/// 改壞 `tcp_mirror_guard_allows_new`（拿掉 RECOVERING 的 reboot 恢復）即紅 TCP 兩格。
+#[test]
+fn i325_r8_human_priority_in_recovering_tcp_and_pty() {
+    let mut cells = Vec::new();
+    for (cn, console) in [("TCP", Console::Tcp), ("PTY", Console::Pty)] {
+        for (an, active) in [("human 使用中", true), ("human 閒置", false)] {
+            cells.push((format!("{cn}／{an}"), (console, active)));
+        }
+    }
+    each_cell(cells, |name, (console, active)| {
+        let mut h = CoreHarness::new(PRPL);
+        h.to_ready();
+        let cid = "c1";
+        match console {
+            Console::Tcp => {
+                h.connect_stream_console(cid, ConsoleTransportKind::TcpTelnet);
+            }
+            Console::Pty => {
+                h.attach_pty_console(cid, true);
+            }
+        }
+        let owner = format!("human:{cid}");
+        let raw_owner =
+            |h: &CoreHarness| h.core.human_console().ownership.interactive_owner.clone();
+        assert_eq!(
+            raw_owner(&h).as_deref(),
+            Some(owner.as_str()),
+            "{name}：前置"
+        );
+        sync_reboot(&mut h);
+        assert_eq!(
+            raw_owner(&h).as_deref(),
+            Some(owner.as_str()),
+            "{name}：前置：reboot 之後 raw owner 還原為 human"
+        );
+        if active {
+            h.input(cid, b"x");
+        } else {
+            h.advance(Duration::from_secs(61));
+        }
+        feed_rx(&mut h, BANNER);
+        let r = open(&mut h, "agent", 120.0, true);
+        if active {
+            assert_eq!(b(&r, "ok"), Some(false), "{name}：{r:?}");
+            assert!(
+                matches!(
+                    s(&r, "error_code").as_deref(),
+                    Some("SESSION_INTERACTIVE_BUSY" | "SESSION_BUSY")
+                ),
+                "{name}：{r:?}"
+            );
+            assert!(
+                h.core.active_lease().is_none_or(|l| l.is_human()),
+                "{name}：不得開 agent lease"
+            );
+            assert_eq!(
+                raw_owner(&h).as_deref(),
+                Some(owner.as_str()),
+                "{name}：raw owner 不變"
+            );
+        } else {
+            let id = assert_boot_interrupt_lease(&h, &r, name);
+            assert_eq!(
+                b(&r, "soft_preempted"),
+                Some(true),
+                "{name}：與 READY 分支的 soft preempt 同一回應欄位：{r:?}"
+            );
+            let c = h.rpc(close_req(&id)).unwrap();
+            assert_eq!(b(&c, "ok"), Some(true), "{name}：{c:?}");
+            assert_eq!(
+                raw_owner(&h).as_deref(),
+                Some(owner.as_str()),
+                "{name}：close 後 raw owner 還原為 human"
+            );
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+enum Ending {
+    Close,
+    /// `LeaseExpiry` timer 精準到期（只投遞 timer，不跑 tick）。
+    ExpiryTimer,
+    /// lease 仍作用中就 `session recover`（DF-20 使 lease 失效）。
+    RecoverWhileOpen,
+}
+
+/// V053-f8730cc-5（R7、BC-37 L5）：板子停在 `=> ` 時 lease 以 close 或精準到期結束——結束的同一個事件內就零 TX 收斂為
+/// ATTACHED＋BOOTLOADER_STUCK，不等下一個 tick；緊接著的 `session recover` 回 BOOTLOADER_STUCK、零 TX（不把救援鍵送進
+/// U-Boot）。READY 的三格另測 lease 仍作用中就 `session recover`：DF-20 使 lease 失效後同樣先收斂、零 TX。改壞 dispatch
+/// 結尾的 `resume_after_boot_lease` 即紅 close 與到期格；改壞 recover 的 ReadyKeys 分支（不先收斂）即紅「lease 作用中」格。
+#[test]
+fn i325_r7_lease_end_converges_within_same_event() {
+    let mut cells = Vec::new();
+    for (bn, boot) in boot_cells() {
+        let mut endings = vec![
+            ("close", Ending::Close),
+            ("timer 到期", Ending::ExpiryTimer),
+        ];
+        if !matches!(boot, Boot::Recovering) {
+            endings.push(("lease 作用中 recover", Ending::RecoverWhileOpen));
+        }
+        for (en, ending) in endings {
+            cells.push((format!("{bn}／{en}"), (boot, ending)));
+        }
+    }
+    each_cell(cells, |name, (boot, ending)| {
+        let mut h = boot_state(boot);
+        let r = open(&mut h, "agent", 30.0, true);
+        let id = s(&r, "interactive_id").expect("interactive_id");
+        feed_rx(&mut h, BANNER);
+        feed_rx(&mut h, COUNTDOWN);
+        feed_rx(&mut h, UBOOT_PROMPT);
+        match ending {
+            Ending::Close => {
+                let c = h.rpc(close_req(&id)).unwrap();
+                assert_eq!(b(&c, "ok"), Some(true), "{name}：{c:?}");
+            }
+            Ending::ExpiryTimer => {
+                let lease = h.core.active_lease().expect("lease 已開").clone();
+                let deadline = lease.deadline();
+                let now = h.clock.mono_ns();
+                h.clock
+                    .advance(Duration::from_nanos(deadline.saturating_sub(now) + 1));
+                h.feed(ControlEvent::Timer(TimerEvent::LeaseExpiry {
+                    lease_id: lease.interactive_id.clone(),
+                    deadline,
+                }));
+                assert!(h.core.active_lease().is_none(), "{name}：timer 收回 lease");
+            }
+            Ending::RecoverWhileOpen => {}
+        }
+        if !matches!(ending, Ending::RecoverWhileOpen) {
+            let p = h.public();
+            assert_eq!(
+                p["state"],
+                PyValue::from("ATTACHED"),
+                "{name}：lease 結束的同一個事件內收斂：{p:?}"
+            );
+            assert_eq!(p["last_error"], PyValue::from(STUCK), "{name}：{p:?}");
+        }
+        let (reply, fx) = h.rpc_deferred(SessionRequest::Recover {
+            timeout_s: 2.0,
+            force: false,
+        });
+        assert!(
+            !has_start_op(&fx) && !has_start_login(&fx),
+            "{name}：recover 零 TX：{:?}",
+            daemon_tx(&fx)
+        );
+        let reply = reply
+            .try_recv()
+            .expect("recover 同步回覆")
+            .expect("recover 不得丟例外");
+        assert_eq!(
+            s(&reply, "error_code").as_deref(),
+            Some(STUCK),
+            "{name}：{reply:?}"
+        );
+        if matches!(ending, Ending::RecoverWhileOpen) {
+            let st = h.rpc(status_req(&id, 64)).unwrap();
+            assert_eq!(
+                s(&st, "error_code").as_deref(),
+                Some("INTERACTIVE_NOT_FOUND"),
+                "{name}：受理的 recover 使 lease 失效（DF-20）：{st:?}"
+            );
+        }
+        let fx = h.advance(Duration::from_secs(260));
+        assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "{name}：之後零 TX");
     });
 }
