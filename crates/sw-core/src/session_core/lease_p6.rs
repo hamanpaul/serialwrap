@@ -878,9 +878,10 @@ impl SessionCore {
         self.quiet.restart_reconfirm_deadline(now);
         if let Some(rr) = self.reboot_recovery.as_mut() {
             rr.deadline = rr.deadline.max(now.saturating_add(rr.timeout_ns));
-            rr.cap = rr
-                .cap
-                .max(now.saturating_add(BOOT_QUIET_WINDOW_NS).saturating_add(rr.timeout_ns));
+            rr.cap = rr.cap.max(
+                now.saturating_add(BOOT_QUIET_WINDOW_NS)
+                    .saturating_add(rr.timeout_ns),
+            );
             rr.next_attempt = rr.next_attempt.min(now);
         }
     }
@@ -894,8 +895,7 @@ impl SessionCore {
     ) -> Result<PyDict, PyDict> {
         // issue 325（BC-38 R1、R3）：開機週期內帶 allow_attached → boot_interrupt 救援 lease；沒有開機週期狀態的 READY
         // （R2）與不帶 allow_attached（R9）照舊。
-        if allow_attached
-            && (self.ready_boot_cycle(now) || self.state == SessionState::Recovering)
+        if allow_attached && (self.ready_boot_cycle(now) || self.state == SessionState::Recovering)
         {
             return self.boot_interrupt_open(owner, timeout_s, now);
         }
