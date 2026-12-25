@@ -137,7 +137,7 @@ fn m1_tx_writer_job_queue_allocates_pointer_sized_slots() {
     let fence = Fence::new();
     let cancel = CancelToken::new(waker);
     let rx = RxShared::new(1024, 0);
-    let (ctl_tx, _ctl_rx) = crossbeam_channel::bounded::<ControlEvent>(16);
+    let (ctl_tx, _ctl_rx) = sw_core::mailbox::control_channel(16);
     let context = TxWriterContext {
         rx,
         epoch: 7,

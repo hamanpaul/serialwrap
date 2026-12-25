@@ -77,7 +77,7 @@ fn setup(observers: Vec<Arc<dyn RxObserver>>) -> Setup {
         .unwrap();
     let (reader, _writer, waker, close) = handle.split();
     let (data_tx, data_rx) = bounded(64);
-    let (control_tx, _control_rx) = bounded(64);
+    let (control_tx, _control_rx) = sw_core::mailbox::control_channel(64);
     let stop = Arc::new(AtomicBool::new(false));
     let worker = spawn_reader_observed(
         reader,

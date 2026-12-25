@@ -287,11 +287,11 @@ pub struct CoreHarness {
     rx_seq: u64,
     wal_seq: u64,
     data_tx: Sender<DataEvent>,
-    ctl_tx: Sender<ControlEvent>,
-    _keep: (Receiver<DataEvent>, Receiver<ControlEvent>),
+    ctl_tx: sw_core::mailbox::ControlSender,
+    _keep: (Receiver<DataEvent>, sw_core::mailbox::ControlReceiver),
     workers: HarnessWorkers,
-    finish_tx: Sender<ControlEvent>,
-    finish_rx: Receiver<ControlEvent>,
+    finish_tx: sw_core::mailbox::ControlSender,
+    finish_rx: sw_core::mailbox::ControlReceiver,
     last_stop: Option<(u64, StopId)>,
     wal_metas: Vec<PyDict>,
     defer_state_commits: bool,
@@ -309,11 +309,11 @@ pub struct CoreHarness {
 
 struct HarnessWorkers {
     items: HashMap<u64, IoWorker>,
-    finish_tx: Sender<ControlEvent>,
+    finish_tx: sw_core::mailbox::ControlSender,
 }
 
 impl HarnessWorkers {
-    fn new(finish_tx: Sender<ControlEvent>) -> HarnessWorkers {
+    fn new(finish_tx: sw_core::mailbox::ControlSender) -> HarnessWorkers {
         HarnessWorkers {
             items: HashMap::new(),
             finish_tx,
@@ -379,8 +379,8 @@ impl CoreHarness {
         let files_for_read = Arc::clone(&credential_files);
         let wall_us = Arc::new(AtomicI64::new(START_WALL_US));
         let (data_tx, data_rx) = bounded::<DataEvent>(1024);
-        let (ctl_tx, ctl_rx) = bounded::<ControlEvent>(256);
-        let (finish_tx, finish_rx) = bounded::<ControlEvent>(16);
+        let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(256);
+        let (finish_tx, finish_rx) = sw_core::mailbox::control_channel(16);
 
         let wall_for_iso = Arc::clone(&wall_us);
         let input_epoch_pub = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1057,7 +1057,7 @@ impl ReceiptBuilder<'_> {
 pub struct ReplyExec;
 
 impl sw_core::actor::EffectExecutor for ReplyExec {
-    fn execute(&mut self, e: Effect, _tx: &Sender<ControlEvent>, _safety: &Sender<ControlEvent>) {
+    fn execute(&mut self, e: Effect, _tx: &sw_core::mailbox::ControlSender, _safety: &sw_core::mailbox::ControlSender) {
         if let Effect::Reply(reply, result) = e {
             let _ = reply.try_send(result);
         }
@@ -1068,7 +1068,7 @@ impl sw_core::actor::EffectExecutor for ReplyExec {
 pub struct SilentExec;
 
 impl sw_core::actor::EffectExecutor for SilentExec {
-    fn execute(&mut self, _e: Effect, _tx: &Sender<ControlEvent>, _safety: &Sender<ControlEvent>) {}
+    fn execute(&mut self, _e: Effect, _tx: &sw_core::mailbox::ControlSender, _safety: &sw_core::mailbox::ControlSender) {}
 }
 
 /// 以指定 reason 組成 `WorkerStopped` 收據（BC-03 帳本為空、handle 已關閉）。
@@ -1327,7 +1327,7 @@ impl EffectExecutor for RigExec {
         self.prepared_human_guards.clear();
     }
 
-    fn execute(&mut self, e: Effect, tx: &Sender<ControlEvent>, safety: &Sender<ControlEvent>) {
+    fn execute(&mut self, e: Effect, tx: &sw_core::mailbox::ControlSender, safety: &sw_core::mailbox::ControlSender) {
         match e {
             Effect::Reply(reply, result) => {
                 let _ = reply.try_send(result);
@@ -4561,7 +4561,7 @@ pub struct TxRig {
     handle: TxWriterHandle,
     wfs: Arc<FakeWalFs>,
     next_op: std::sync::atomic::AtomicU64,
-    _ctl: Receiver<ControlEvent>,
+    _ctl: sw_core::mailbox::ControlReceiver,
 }
 
 const TXRIG_EPOCH: u64 = 7;
@@ -4589,7 +4589,7 @@ impl TxRig {
         let fence = Fence::new();
         fence.with(|s| s.active_epoch = Some(TXRIG_EPOCH));
         let cancel = sw_pal::CancelToken::new(waker);
-        let (ctl_tx, ctl_rx) = bounded::<ControlEvent>(1024);
+        let (ctl_tx, ctl_rx) = sw_core::mailbox::control_channel(1024);
         let (handle, _stop, _join) = sw_core::tx_writer::spawn_tx_writer(
             "COM0".into(),
             w,

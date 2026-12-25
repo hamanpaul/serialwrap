@@ -10,6 +10,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
+
+use crate::lane::{box_bounded, box_unbounded, BoxReceiver, BoxSender};
 use sw_pal::traits::{Clock, HolderReport, PalError};
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::PyDict;
@@ -26,6 +28,23 @@ use crate::Mono;
 
 /// RPC 回覆通道（容量 1；接收端已離開時丟棄）。
 pub type Reply = Sender<Result<PyDict, PyErr>>;
+
+/// control／safety lane 的送出端（0.5.3 D1 M1：每格只放 `Box<ControlEvent>`；容量、FIFO 與滿載行為同
+/// `crossbeam_channel::bounded`，錯誤帶回原事件）。
+pub type ControlSender = BoxSender<ControlEvent>;
+
+/// control／safety lane 的接收端（收到的事件已解 box）。
+pub type ControlReceiver = BoxReceiver<ControlEvent>;
+
+/// 建立容量 `cap` 的 control 通道（mailbox 以外的接收端，例如 executor 的立即回饋、測試台）。
+pub fn control_channel(cap: usize) -> (ControlSender, ControlReceiver) {
+    box_bounded(cap)
+}
+
+/// 建立無上限的 control 通道（同 `crossbeam_channel::unbounded()`）。
+pub fn control_channel_unbounded() -> (ControlSender, ControlReceiver) {
+    box_unbounded()
+}
 
 /// 資料 lane（RX chunk）。
 #[derive(Debug)]
@@ -353,17 +372,18 @@ pub enum MailboxItem {
 /// 有界 mailbox：一般 control 與 safety control 各依 `control_cap` 限制，data 依 `data_cap` 限制；
 /// 依賴 RX 的 control 另有 stash、pending 與有界延伸 queue。
 pub struct Mailbox {
-    control_tx: Sender<ControlEvent>,
-    control_rx: Receiver<ControlEvent>,
-    safety_tx: Sender<ControlEvent>,
-    safety_rx: Receiver<ControlEvent>,
+    control_tx: ControlSender,
+    control_rx: ControlReceiver,
+    safety_tx: ControlSender,
+    safety_rx: ControlReceiver,
     data_tx: Sender<DataEvent>,
     data_rx: Receiver<DataEvent>,
-    stash: VecDeque<ControlEvent>,
-    pending_control: Option<ControlEvent>,
-    deferred_control: VecDeque<ControlEvent>,
+    // 0.5.3 D1 M1：暫存佇列同樣只放指標（事件本體 784 bytes）。
+    stash: VecDeque<Box<ControlEvent>>,
+    pending_control: Option<Box<ControlEvent>>,
+    deferred_control: VecDeque<Box<ControlEvent>>,
     deferred_control_cap: usize,
-    drain_barriers: VecDeque<ControlEvent>,
+    drain_barriers: VecDeque<Box<ControlEvent>>,
     stopped: VecDeque<WorkerStoppedReceipt>,
     control_closed: bool,
     safety_closed: bool,
@@ -424,8 +444,8 @@ fn bump_first(queue: &mut VecDeque<u64>, len: usize) {
 
 impl Mailbox {
     pub fn new(control_cap: usize, data_cap: usize) -> Mailbox {
-        let (control_tx, control_rx) = bounded(control_cap);
-        let (safety_tx, safety_rx) = bounded(control_cap);
+        let (control_tx, control_rx) = box_bounded(control_cap);
+        let (safety_tx, safety_rx) = box_bounded(control_cap);
         let (data_tx, data_rx) = bounded(data_cap);
         Mailbox {
             control_tx,
@@ -470,12 +490,12 @@ impl Mailbox {
     }
 
     /// 一般控制與依賴 RX watermark 的完成事件使用此有界 lane。
-    pub fn control_sender(&self) -> Sender<ControlEvent> {
+    pub fn control_sender(&self) -> ControlSender {
         self.control_tx.clone()
     }
 
     /// Release、WorkerStopped 等 safety control 使用獨立有界 lane，避免被依賴 RX 的 backlog 擋住。
-    pub fn safety_sender(&self) -> Sender<ControlEvent> {
+    pub fn safety_sender(&self) -> ControlSender {
         self.safety_tx.clone()
     }
 
@@ -487,7 +507,7 @@ impl Mailbox {
 
     /// 測試用：觀察 safety lane 積壓，不取走事件。
     #[cfg(feature = "test-fakes")]
-    pub fn safety_receiver_for_test(&self) -> Receiver<ControlEvent> {
+    pub fn safety_receiver_for_test(&self) -> ControlReceiver {
         self.safety_rx.clone()
     }
 
@@ -531,10 +551,10 @@ impl Mailbox {
     /// S2-PAR-wp510r R5：actor 結束前取出尚未處理的控制事件（不等待、不經依賴判定）。退休的 OD-63 佔位 actor 以此回覆已排入
     /// 的請求（SESSION_NOT_FOUND），不讓呼叫端等到逾時。
     pub fn drain_control_for_exit(&mut self) -> Vec<ControlEvent> {
-        let mut out: Vec<ControlEvent> = self.pending_control.take().into_iter().collect();
-        out.extend(self.stash.drain(..));
-        out.extend(self.deferred_control.drain(..));
-        out.extend(self.drain_barriers.drain(..));
+        let mut out: Vec<ControlEvent> = self.pending_control.take().into_iter().map(|ev| *ev).collect();
+        out.extend(self.stash.drain(..).map(|ev| *ev));
+        out.extend(self.deferred_control.drain(..).map(|ev| *ev));
+        out.extend(self.drain_barriers.drain(..).map(|ev| *ev));
         while let Ok(ev) = self.safety_rx.try_recv() {
             out.push(ev);
         }
@@ -628,12 +648,12 @@ impl Mailbox {
                 .iter()
                 .position(|ev| dependency_ready(ev, processed, current_epoch))
             {
-                return self.stash.remove(index).map(MailboxItem::Control);
+                return self.stash.remove(index).map(|ev| MailboxItem::Control(*ev));
             }
 
             if let Some(ev) = self.pending_control.take() {
                 if dependency_ready(&ev, processed, current_epoch) {
-                    return Some(MailboxItem::Control(ev));
+                    return Some(MailboxItem::Control(*ev));
                 }
                 if self.stash.len() < crate::resources::MAILBOX_STASH_MAX {
                     self.stash.push_back(ev);
@@ -648,7 +668,7 @@ impl Mailbox {
             if self.stash.len() < crate::resources::MAILBOX_STASH_MAX {
                 if let Some(ev) = self.deferred_control.pop_front() {
                     if dependency_ready(&ev, processed, current_epoch) {
-                        return Some(MailboxItem::Control(ev));
+                        return Some(MailboxItem::Control(*ev));
                     }
                     self.stash.push_back(ev);
                     continue;
@@ -658,7 +678,7 @@ impl Mailbox {
             // OD-69：barrier 帶 reader join 時最後成功入列的 watermark；只等到該 RX 完成 dispatch，
             // 不必排空 reader 停止後仍可能持續收到的其他 data。actor 每次只取一筆，下一輪已更新 processed。
             if !self.drain_barriers.is_empty() {
-                let (epoch, rx_seq, expired) = match self.drain_barriers.front() {
+                let (epoch, rx_seq, expired) = match self.drain_barriers.front().map(|ev| &**ev) {
                     Some(ControlEvent::DrainDataBarrier {
                         epoch,
                         rx_seq,
@@ -674,7 +694,7 @@ impl Mailbox {
                         self.witness.current = Some(0);
                         self.witness.current_pre = Some(0);
                     }
-                    return Some(MailboxItem::Control(barrier));
+                    return Some(MailboxItem::Control(*barrier));
                 }
                 if let Ok(data) = self.data_rx.try_recv() {
                     return Some(MailboxItem::Data(data));
@@ -691,7 +711,7 @@ impl Mailbox {
                     .position(|ev| dependency_epoch(ev) == Some(receipt.epoch))
                 {
                     if let Some(ev) = self.stash.remove(index) {
-                        return Some(MailboxItem::Control(ev));
+                        return Some(MailboxItem::Control(*ev));
                     }
                 }
                 if self
@@ -700,7 +720,7 @@ impl Mailbox {
                     .is_some_and(|ev| dependency_epoch(ev) == Some(receipt.epoch))
                 {
                     if let Some(ev) = self.pending_control.take() {
-                        return Some(MailboxItem::Control(ev));
+                        return Some(MailboxItem::Control(*ev));
                     }
                 }
                 if let Some(index) = self
@@ -709,7 +729,7 @@ impl Mailbox {
                     .position(|ev| dependency_epoch(ev) == Some(receipt.epoch))
                 {
                     if let Some(ev) = self.deferred_control.remove(index) {
-                        return Some(MailboxItem::Control(ev));
+                        return Some(MailboxItem::Control(*ev));
                     }
                 }
                 if let Some(receipt) = self.stopped.pop_front() {
@@ -735,12 +755,12 @@ impl Mailbox {
             let control_rx = if self.control_closed {
                 crossbeam_channel::never()
             } else {
-                self.control_rx.clone()
+                self.control_rx.raw().clone()
             };
             let safety_rx = if self.safety_closed {
                 crossbeam_channel::never()
             } else {
-                self.safety_rx.clone()
+                self.safety_rx.raw().clone()
             };
             let data_rx = if self.data_closed {
                 crossbeam_channel::never()
@@ -771,23 +791,24 @@ impl Mailbox {
                     }
                 }
                 crossbeam_channel::select_biased! {
-                    recv(safety_rx) -> safety => match safety {
-                        Ok(ev @ ControlEvent::DrainDataBarrier { .. }) => {
+                    recv(safety_rx) -> safety => match safety.map(|ev| (self.lane_kind(&ev, None), ev)) {
+                        Ok((LaneKind::Barrier, ev)) => {
                             #[cfg(feature = "test-fakes")]
                             self.note_lane_recv(true);
                             self.drain_barriers.push_back(ev);
                         }
-                        Ok(ControlEvent::WorkerStopped(receipt))
-                            if self.has_dependency_epoch(receipt.epoch) =>
-                        {
+                        Ok((LaneKind::Stopped, ev)) => {
+                            let ControlEvent::WorkerStopped(receipt) = *ev else {
+                                unreachable!("LaneKind::Stopped 僅對應 WorkerStopped")
+                            };
                             #[cfg(feature = "test-fakes")]
                             { self.note_lane_recv(true); self.note_stopped_push(receipt.epoch); }
                             self.stopped.push_back(receipt);
                         }
-                        Ok(ev) => {
+                        Ok((_, ev)) => {
                             #[cfg(feature = "test-fakes")]
                             self.note_lane_recv(true);
-                            return Some(MailboxItem::Control(ev));
+                            return Some(MailboxItem::Control(*ev));
                         }
                         Err(_) => {
                             self.safety_closed = true;
@@ -805,43 +826,47 @@ impl Mailbox {
                 }
             } else {
                 crossbeam_channel::select_biased! {
-                    recv(safety_rx) -> safety => match safety {
-                        Ok(ev @ ControlEvent::DrainDataBarrier { .. }) => {
+                    recv(safety_rx) -> safety => match safety.map(|ev| (self.lane_kind(&ev, None), ev)) {
+                        Ok((LaneKind::Barrier, ev)) => {
                             #[cfg(feature = "test-fakes")]
                             self.note_lane_recv(true);
                             self.drain_barriers.push_back(ev);
                         }
-                        Ok(ControlEvent::WorkerStopped(receipt))
-                            if self.has_dependency_epoch(receipt.epoch) =>
-                        {
+                        Ok((LaneKind::Stopped, ev)) => {
+                            let ControlEvent::WorkerStopped(receipt) = *ev else {
+                                unreachable!("LaneKind::Stopped 僅對應 WorkerStopped")
+                            };
                             #[cfg(feature = "test-fakes")]
                             { self.note_lane_recv(true); self.note_stopped_push(receipt.epoch); }
                             self.stopped.push_back(receipt);
                         }
-                        Ok(ev) => {
+                        Ok((_, ev)) => {
                             #[cfg(feature = "test-fakes")]
                             self.note_lane_recv(true);
-                            return Some(MailboxItem::Control(ev));
+                            return Some(MailboxItem::Control(*ev));
                         }
                         Err(_) => {
                             self.safety_closed = true;
                             if self.control_closed && self.data_closed { return None; }
                         }
                     },
-                    recv(control_rx) -> control => match control {
-                        Ok(ev @ ControlEvent::DrainDataBarrier { .. }) => {
+                    recv(control_rx) -> control => match control
+                        .map(|ev| (self.lane_kind(&ev, Some((processed, current_epoch))), ev))
+                    {
+                        Ok((LaneKind::Barrier, ev)) => {
                             #[cfg(feature = "test-fakes")]
                             self.note_lane_recv(false);
                             self.drain_barriers.push_back(ev);
                         }
-                        Ok(ControlEvent::WorkerStopped(receipt))
-                            if self.has_dependency_epoch(receipt.epoch) =>
-                        {
+                        Ok((LaneKind::Stopped, ev)) => {
+                            let ControlEvent::WorkerStopped(receipt) = *ev else {
+                                unreachable!("LaneKind::Stopped 僅對應 WorkerStopped")
+                            };
                             #[cfg(feature = "test-fakes")]
                             { self.note_lane_recv(false); self.note_stopped_push(receipt.epoch); }
                             self.stopped.push_back(receipt);
                         }
-                        Ok(ev) if dependency_waits(&ev, processed, current_epoch) => {
+                        Ok((LaneKind::Dependent, ev)) => {
                             #[cfg(feature = "test-fakes")]
                             {
                                 self.note_lane_recv(false);
@@ -856,10 +881,10 @@ impl Mailbox {
                                 self.deferred_control.push_back(ev);
                             }
                         }
-                        Ok(ev) => {
+                        Ok((LaneKind::Ready, ev)) => {
                             #[cfg(feature = "test-fakes")]
                             self.note_lane_recv(false);
-                            return Some(MailboxItem::Control(ev));
+                            return Some(MailboxItem::Control(*ev));
                         }
                         Err(_) => {
                             self.control_closed = true;
@@ -883,6 +908,19 @@ impl Mailbox {
         }
     }
 
+    /// lane 收到的事件要放到哪裡（與修正前 match 的分支順序相同：barrier → 有同 epoch 依賴的 WorkerStopped →
+    /// 依賴 RX（只有 control lane 判定，`dependency` 為 `Some`）→ 立即回傳）。
+    fn lane_kind(&self, ev: &ControlEvent, dependency: Option<((u64, u64), Option<u64>)>) -> LaneKind {
+        match ev {
+            ControlEvent::DrainDataBarrier { .. } => LaneKind::Barrier,
+            ControlEvent::WorkerStopped(receipt) if self.has_dependency_epoch(receipt.epoch) => LaneKind::Stopped,
+            _ if dependency.is_some_and(|(processed, current_epoch)| dependency_waits(ev, processed, current_epoch)) => {
+                LaneKind::Dependent
+            }
+            _ => LaneKind::Ready,
+        }
+    }
+
     fn has_dependency_epoch(&self, epoch: u64) -> bool {
         self.stash
             .iter()
@@ -901,7 +939,7 @@ impl Mailbox {
     fn drain_barrier_expiry_for_test(&self) -> Vec<Arc<AtomicBool>> {
         self.drain_barriers
             .iter()
-            .filter_map(|ev| match ev {
+            .filter_map(|ev| match &**ev {
                 ControlEvent::DrainDataBarrier { expired, .. } => Some(Arc::clone(expired)),
                 _ => None,
             })
@@ -914,9 +952,9 @@ impl Mailbox {
 /// 單位時維持原本的等待。
 #[cfg(feature = "test-fakes")]
 fn settle_wait_lanes(
-    safety: &Receiver<ControlEvent>,
+    safety: &Receiver<Box<ControlEvent>>,
     data: &Receiver<DataEvent>,
-    control: Option<&Receiver<ControlEvent>>,
+    control: Option<&Receiver<Box<ControlEvent>>>,
     expiry: Vec<Arc<AtomicBool>>,
     wake: &(Sender<()>, Receiver<()>),
     deadline: Option<Mono>,
@@ -954,6 +992,14 @@ fn settle_wait_lanes(
     // 戳記只用來提前醒來；醒來後由呼叫端重新判定期限。
     let _ = wake.1.try_recv();
     Duration::ZERO
+}
+
+/// lane 事件的去處（[`Mailbox::lane_kind`]）。
+enum LaneKind {
+    Barrier,
+    Stopped,
+    Dependent,
+    Ready,
 }
 
 fn dependency_epoch(ev: &ControlEvent) -> Option<u64> {

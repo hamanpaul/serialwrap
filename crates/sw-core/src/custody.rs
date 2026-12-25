@@ -15,7 +15,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 use crate::admission::{AdmissionGate, GateSnapshot, HandoffFreezeState};
 use crate::drain::{StopId, WorkerStoppedReceipt};
-use crate::mailbox::ControlEvent;
+use crate::mailbox::{ControlEvent, ControlReceiver, ControlSender};
 use crate::session_core::UnconfirmedCloses;
 use crate::session_manager::HandleParts;
 use crate::uart_bridge::IoWorker;
@@ -290,7 +290,7 @@ impl ActorExitedJob {
     pub fn execute_and_settle(
         self,
         ledger: &mut CustodyLedger,
-        reaper_tx: Option<&Sender<ControlEvent>>,
+        reaper_tx: Option<&ControlSender>,
     ) -> Result<Option<Terminal>, (JobExecutionError, Self)> {
         match self {
             ActorExitedJob::CloseHeld { token, parts, .. } => {
@@ -382,7 +382,7 @@ impl ReclaimWorker {
         }
     }
 
-    pub fn finish_async(self, stop_id: StopId, control: Sender<ControlEvent>) -> bool {
+    pub fn finish_async(self, stop_id: StopId, control: ControlSender) -> bool {
         match self {
             ReclaimWorker::Real(w) => {
                 w.finish_async(stop_id, control);
@@ -489,7 +489,7 @@ pub fn send_reclaim_or_finish(
     token: u64,
     epoch: u64,
     worker: ReclaimWorker,
-    control: Option<&Sender<ControlEvent>>,
+    control: Option<&ControlSender>,
 ) -> bool {
     match cmd_tx.send(ReaperCmd::Reclaim {
         actor,
@@ -501,7 +501,7 @@ pub fn send_reclaim_or_finish(
         Err(crossbeam_channel::SendError(ReaperCmd::Reclaim { worker, .. })) => {
             let control = control
                 .cloned()
-                .unwrap_or_else(|| crossbeam_channel::unbounded().0);
+                .unwrap_or_else(|| crate::mailbox::control_channel_unbounded().0);
             worker.finish_async(StopId(0), control);
             false
         }
@@ -1134,7 +1134,7 @@ impl Deliverer {
         &mut self,
         sid: &str,
         actor: ActorId,
-        actor_tx: &Sender<ControlEvent>,
+        actor_tx: &ControlSender,
         now: Instant,
     ) -> DeliveryStepResult {
         let snap = self.gate.snapshot_at(now);
@@ -1146,7 +1146,7 @@ impl Deliverer {
         &mut self,
         sid: &str,
         actor: ActorId,
-        actor_tx: &Sender<ControlEvent>,
+        actor_tx: &ControlSender,
         snap: GateSnapshot,
     ) -> DeliveryStepResult {
         self.step_delivery_with_retry_clock(sid, actor, actor_tx, snap, snap.now)
@@ -1157,7 +1157,7 @@ impl Deliverer {
         &mut self,
         sid: &str,
         actor: ActorId,
-        actor_tx: &Sender<ControlEvent>,
+        actor_tx: &ControlSender,
         snap: GateSnapshot,
         retry_now: Instant,
     ) -> DeliveryStepResult {
@@ -1233,7 +1233,7 @@ impl Deliverer {
 /// 回收者命令與事件回呼介面。
 pub trait ReaperCallback: Send + Sync + 'static {
     /// 執行命令並回報本次啟動、預期送回的 `WorkerStopped` 數量。
-    fn handle_cmd(&self, cmd: ReaperCmd, event_tx: &Sender<ControlEvent>) -> usize;
+    fn handle_cmd(&self, cmd: ReaperCmd, event_tx: &ControlSender) -> usize;
     fn handle_worker_stopped(&self, receipt: WorkerStoppedReceipt);
 }
 
@@ -1243,7 +1243,7 @@ pub struct ReaperThread {
     allow_exit: Arc<AtomicBool>,
     wake: Sender<()>,
     command_rx: Receiver<ReaperCmd>,
-    event_rx: Receiver<ControlEvent>,
+    event_rx: ControlReceiver,
     pending_receipts: Arc<std::sync::atomic::AtomicUsize>,
     active: Arc<AtomicBool>,
     #[cfg(feature = "test-fakes")]
@@ -1257,8 +1257,8 @@ pub struct ReaperThread {
 impl ReaperThread {
     pub fn start(
         reaper_cmd_rx: Receiver<ReaperCmd>,
-        reaper_event_rx: Receiver<ControlEvent>,
-        reaper_event_tx: Sender<ControlEvent>,
+        reaper_event_rx: ControlReceiver,
+        reaper_event_tx: ControlSender,
         callback: Arc<dyn ReaperCallback>,
     ) -> Self {
         let stopped = Arc::new(AtomicBool::new(false));
@@ -1331,8 +1331,8 @@ impl ReaperThread {
                                 Err(_) => stopping = true,
                             }
                         }
-                        recv(reaper_event_rx) -> msg => {
-                            match msg {
+                        recv(reaper_event_rx.raw()) -> msg => {
+                            match msg.map(|ev| *ev) {
                                 Ok(ControlEvent::DrainDataBarrier { expired, reply, .. }) => {
                                     // 不確認：設 expired=true 並立即丟棄 reply
                                     expired.store(true, Ordering::Release);

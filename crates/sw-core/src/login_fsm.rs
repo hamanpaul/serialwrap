@@ -1425,7 +1425,7 @@ mod issue311_tests {
                 bytes: vec![0],
             })
             .expect("先填滿 data lane");
-        let (control_tx, control_rx) = crossbeam_channel::bounded::<ControlEvent>(16);
+        let (control_tx, control_rx) = crate::mailbox::control_channel(16);
         let worker = IoWorker::start(
             handle,
             IoWorkerArgs {

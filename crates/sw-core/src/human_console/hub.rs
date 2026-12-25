@@ -32,7 +32,7 @@ use crate::telnet_console::{escape_iac, TelnetFilter};
 use crate::Mono;
 
 /// hub→mailbox control lane 送端。
-pub type ControlSender = Sender<ControlEvent>;
+pub use crate::mailbox::ControlSender;
 /// hub→mailbox data lane 送端（`ConsoleInputBytes`／`ConsoleDisconnected` 同一條 FIFO，07 D-17(3)）。
 pub type DataSender = Sender<DataEvent>;
 
