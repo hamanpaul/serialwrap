@@ -5483,7 +5483,7 @@
           "boot_interrupt": {
             "type": "boolean",
             "const": true,
-            "x-note": "ATTACHED 時 RX 尾行命中 boot banner（#114），或 Rust 0.5.3 起開機週期內帶 allow_attached 開的 lease（BC-38）；後者在之後的 banner、autoboot 倒數行與 bootloader 輸出出現時不被撤銷，lease 期間 daemon 不起 READY 再確認、自動重探與 reboot 恢復；lease 結束時板子仍停在 bootloader 即收斂為 ATTACHED＋BOOTLOADER_STUCK"
+            "x-note": "ATTACHED 時 RX 尾行命中 boot banner（#114），或 Rust 0.5.3 起開機週期內帶 allow_attached 開的 lease（BC-38）；後者在之後的 banner、autoboot 倒數行與 bootloader 輸出出現時不被撤銷，lease 期間 daemon 不起 READY 再確認、自動重探與 reboot 恢復，也不判逾時；lease 結束的當下（op 在途時等它結束）板子仍停在 bootloader 即收斂為 ATTACHED＋BOOTLOADER_STUCK"
           },
           "login_required": {
             "type": "boolean",
