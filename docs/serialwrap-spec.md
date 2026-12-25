@@ -229,11 +229,12 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 - 現象：板端輸入緩衝若已有半行（例如 `echo BUSYCHK`），agent 再送出 `echo MODE_LINE`，板端實際執行的是 `echo BUSYCHKecho MODE_LINE`。
 - 成因：suspend／deferred 只延後 agent 命令執行期間才到達的 human 按鍵；命令提交之前所打的半行，在 raw 模式下已即時送到 UART。
 - Python 0.4.x：照舊會黏行，沒有閘門；命令狀態可能仍回 `done`，結果卻是黏接後那一行的輸出，不易察覺。讓 agent 送命令之前，human 先按 Enter 送出，或先用 Ctrl-U 清掉手上的半行。
-- Rust 0.5.2 起（BC-27）：由人機仲裁閘門擋下。非 passthrough 的 session 有半行在途時，視同 human 行在途：agent 命令等待、到期回 `SESSION_BUSY`、卡住回 `pending_human`，self-test、`file.push`、`file.pull`、`interactive_open` 立即回 `SESSION_BUSY`，規則全部沿用（見 `docs/command-completion.md`「human 行在途時的 agent 命令」）。半行在按 Enter、按 Ctrl-U（立即生效）、按 Ctrl-C 之後出現 prompt、遇到會把 human 行歸零的事件時結束；程式執行中按的鍵在該程式的 prompt 出現後 200 ms 判定。agent 可用 `interactive-send` 送 Ctrl-U（或 Ctrl-C 並等 prompt）清行。BC-22 對半行的完成判定不變：命令開始時若仍有半行，仍不回 `done`。
+- Rust 0.5.2 起（BC-27）：由人機仲裁閘門擋下。非 passthrough 的 session 有半行在途時，視同 human 行在途：agent 命令等待、到期回 `SESSION_BUSY`、卡住回 `pending_human`，self-test、`file.push`、`file.pull`、`interactive_open` 立即回 `SESSION_BUSY`，規則全部沿用（見 `docs/command-completion.md`「human 行在途時的 agent 命令」）。半行在按 Enter、按 Ctrl-U（立即生效）、按 Ctrl-C 之後出現 prompt、遇到會把 human 行歸零的事件時結束；程式執行中按的鍵在該程式的 prompt 出現後 200 ms 判定。Rust 0.5.3 起（issue 415）最後一條 human 行在 prompt 之後靜置 Q（或自首個候選起滿飢餓上限 C，與 BC-30 同一組）才結案，200 ms 仍從該 prompt 的發布時刻起算，開閘取兩者較晚者。agent 可用 `interactive-send` 送 Ctrl-U（或 Ctrl-C 並等 prompt）清行。BC-22 對半行的完成判定不變：命令開始時若仍有半行，仍不回 `done`。
 - Rust 0.5.2 的已知限制：
   1. 用退格把字全部刪掉、或按方向鍵叫出歷史命令後，仍算半行在途，要按 Enter 或 Ctrl-U。
   2. human 在命令執行時先打了下一行的前半，而該 shell 不會在 prompt 之後重新顯示它時，agent 命令仍可能接在後面。
   3. 終端機自動送出的回覆（例如游標位置查詢的回應）也算 human 按鍵。
+  4. Rust 0.5.3 起（issue 415）：prompt 之後 Q 之內就重新顯示先打好的內容（即使隨後擦掉），或換行後出現未完成的行時，human 行重新分類後仍在途，等 human 按 Enter 或 W 到期回 `SESSION_BUSY`，不走 200 ms 的判定（0.5.2 只有與 prompt 同一批發布時如此）。human 輸出中的 prompt 樣式行之後停頓超過 Q，或輸出連續超過 C 時，閘門仍可能提早打開（見 `docs/command-completion.md` 的已知限制）。
 
 Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifetime mirror lease，讓 self-test、human activity reprobe 暫緩與 agent interactive arbitration 看見 TCP human；EOF 僅移除該 client lifetime 的鏡像，不清除替換後 owner。鏡像只在內部 LeaseIndex 標記，不產生 `AdmissionFlag::Lease`，因此 handoff 不會只因 TCP console 持續連線而被阻擋。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease；既有 mirror 簿記由同步路徑撤除，raw ownership、admission、suspend／resume、deferred input、回放及 raw／line 輸入路由維持修前 Rust 基線。guard 開放至下一次同步之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。此鏡像不改變 agent 命令與 human 命令的來源政策：已有 human lease 時，bare `source: "human"` 的預設 line `command.submit` 在執行 gate 回 `SESSION_INTERACTIVE_BUSY` 且零 TX；`file.push`／`file.pull` 仍沿 RPC agent 路徑與既有傳輸 gate 執行。Windows 原生與 Tera Term smoke 不由此 Rust Linux 測試證明。
 
