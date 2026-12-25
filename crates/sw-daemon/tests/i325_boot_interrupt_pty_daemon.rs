@@ -10,8 +10,9 @@
 //! 關閉 lease → R7：依 U1／U5 收斂為 `ATTACHED`＋`BOOTLOADER_STUCK`。reboot 之後假板只收到 agent 的那一個按鍵（daemon 零 TX）。
 //!
 //! 判定只看明確事件：RPC 回應、session 狀態、假板的狀態與收到的位元組、daemon 視窗（`interactive_status` 的 screen）；
-//! 實時上限只當安全網。
-#![cfg(all(feature = "test-fakes", unix))]
+//! 實時上限只當安全網。假板以 `python3` 的 `pty.openpty` 建立，需要 POSIX 主機（與 `i326_uboot_pty_daemon` 相同）；
+//! 測試碼不寫平台 cfg（`scripts/rust/check_cfg_boundary.py`）。
+#![cfg(feature = "test-fakes")]
 
 mod support;
 
