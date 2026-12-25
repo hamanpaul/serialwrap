@@ -148,3 +148,109 @@ fn switch_reports_failed_hold_release_next_to_the_original_failure() {
     assert_eq!(release["error_code"], "INTERNAL_ERROR");
     assert!(hold_file(&t).exists(), "撤銷失敗時 hold 紀錄必須保留，供下次 setup 復原");
 }
+
+// ---- 中斷後 autostart-hold.json 的復原判讀 ----------------------------------------------------
+
+fn hold_env() -> TestEnv {
+    TestEnv::posix()
+        .with_systemd(true)
+        .with_var("USER", "alice")
+        .with_config("supervision_mode: on-demand\n")
+        .with_supervisor_state("on-demand", false, false)
+}
+
+fn write_hold(t: &TestEnv, body: &str) -> std::path::PathBuf {
+    let path = hold_file(t);
+    t.write_file(&path, body.as_bytes());
+    path
+}
+
+fn run_setup(t: &TestEnv) -> (i32, PyValue) {
+    let (rc, out, _) = t.run(&["setup", "--on-demand"]);
+    (rc, json(&out))
+}
+
+use sw_proto::pyjson::PyValue;
+
+#[test]
+fn hold_record_that_is_not_an_object_or_lacks_required_fields_is_refused_and_kept() {
+    for (body, reason, message_part) in [
+        ("[1,2]\n", "autostart_hold_corrupt", "頂層必須為物件"),
+        ("{not json\n", "autostart_hold_corrupt", ""),
+        (
+            r#"{"schema_version":2,"op":"supervision_set","old_mode":"windows-task","target_mode":"on-demand"}"#,
+            "autostart_hold_ambiguous",
+            "欄位不足或版本不支援",
+        ),
+        (
+            r#"{"schema_version":1,"op":"other_op","old_mode":"windows-task","target_mode":"on-demand"}"#,
+            "autostart_hold_ambiguous",
+            "欄位不足或版本不支援",
+        ),
+        (r#"{"schema_version":1,"op":"supervision_set","target_mode":"on-demand"}"#, "autostart_hold_ambiguous", "欄位不足或版本不支援"),
+    ] {
+        let t = hold_env();
+        let path = write_hold(&t, body);
+        let (rc, j) = run_setup(&t);
+        assert_eq!(rc, 2, "{body}：{j:?}");
+        assert_eq!(
+            (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+            ("INTERNAL_ERROR", "supervision_set_recover", reason),
+            "{body}"
+        );
+        assert!(s(&j, "message").contains(message_part), "{body}：{j:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), body.as_bytes(), "無法判讀的 hold 紀錄必須原樣保留");
+        assert!(t.service().actions().is_empty(), "{body}：不得動監管項");
+    }
+}
+
+#[test]
+fn hold_record_for_unfinished_switch_with_running_target_is_ambiguous() {
+    // 設定仍指向舊模式（on-demand），但目標監管項已在執行：不能判定該不該撤銷，保留 hold。
+    let t = hold_env();
+    t.service().query_script(vec![sw_pal::service_ctl::TaskQuery::Running]);
+    let body = r#"{"schema_version":1,"op":"supervision_set","old_mode":"on-demand","target_mode":"systemd-user","kind":"no_supervisor"}"#;
+    let path = write_hold(&t, body);
+    let (rc, j) = run_setup(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!((s(&j, "reason"), s(&j, "message")), ("autostart_hold_ambiguous", "設定仍指向舊模式，但目標監管項已在執行或狀態不明"));
+    assert_eq!(j["autostart_hold"]["target_mode"], "systemd-user", "回報要附上原紀錄供人判讀");
+    assert!(path.exists());
+}
+
+#[test]
+fn hold_record_release_failure_keeps_the_record() {
+    let t = hold_env();
+    t.service().respond(refusal("on-demand", "release_autostart", false));
+    let body = r#"{"schema_version":1,"op":"supervision_set","old_mode":"windows-task","target_mode":"on-demand","kind":"task_disabled","prior_enabled":true}"#;
+    let path = write_hold(&t, body);
+    let (rc, j) = run_setup(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(
+        (s(&j, "reason"), s(&j, "message")),
+        ("autostart_release_failed", "service refused")
+    );
+    assert!(path.exists(), "撤銷失敗必須保留 hold 紀錄");
+}
+
+#[test]
+fn hold_record_kinds_are_rebuilt_and_non_boolean_prior_enabled_means_unknown() {
+    // (kind, prior_enabled)：未知的 kind 依舊模式推導；prior_enabled 不是布林就不還原啟用狀態（keep）。
+    for (kind, prior, expected_release) in [
+        ("service_disabled", r#""prior_enabled":true"#, "release_autostart:true"),
+        ("no_supervisor", r#""prior_enabled":"maybe""#, "release_autostart:keep"),
+        ("totally_unknown", r#""prior_enabled":null"#, "release_autostart:keep"),
+    ] {
+        let t = hold_env();
+        let body = format!(
+            r#"{{"schema_version":1,"op":"supervision_set","old_mode":"on-demand","target_mode":"on-demand",{prior},"kind":"{kind}"}}"#
+        );
+        // 設定在舊模式與目標模式之間任一個都算「可判讀」；這裡舊＝目標＝on-demand，目標視為已停止。
+        let path = write_hold(&t, &body);
+        let (rc, j) = run_setup(&t);
+        assert_eq!(rc, 0, "{kind}：{j:?}");
+        assert_eq!(j["recovered_autostart_hold"]["action"], "restored", "{kind}");
+        assert!(!path.exists(), "{kind}：復原成功後 hold 紀錄必須移除");
+        assert!(acts(&t).iter().any(|a| a == expected_release), "{kind}：應執行 {expected_release}：{:?}", acts(&t));
+    }
+}
