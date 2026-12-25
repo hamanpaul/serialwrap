@@ -574,6 +574,82 @@ fn scan_failure_is_not_cached() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// Q7（startup 守門）：掃描進行中（真機約 30～50 ms）不得擋住另一條執行緒建立監看（PTY 建立）、移除監看與查詢。
+/// 0.5.2 沒有共用鎖；掃描若持鎖，開機時 `wait_ready` 的每次 `session.list` 掃描都會擋住 attach 建 PTY。
+#[test]
+fn scan_in_progress_does_not_block_watch_or_other_queries() {
+    let h = Arc::new(Harness::new());
+    let _g = h.watch_settled(VTTY);
+    h.open(VTTY);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let a = {
+        let h = Arc::clone(&h);
+        std::thread::spawn(move || {
+            h.gate.held_with(&move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                Some(HashSet::new())
+            })
+        })
+    };
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("掃描已開始");
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let b = {
+        let h = Arc::clone(&h);
+        std::thread::spawn(move || {
+            let g = h.gate.watch("/dev/pts/77");
+            drop(g);
+            let _ = h.query();
+            done_tx.send(()).unwrap();
+        })
+    };
+    let finished = done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+    release_tx.send(()).unwrap();
+    a.join().unwrap();
+    b.join().unwrap();
+    assert!(finished, "掃描進行中，建立／移除監看與另一次查詢不得等這次掃描結束");
+}
+
+/// 不持鎖掃描的寫回規則：較早開始的掃描晚完成時，不得覆蓋較新的掃描結果（否則「已有人開著」會被舊結果蓋成沒人）。
+#[test]
+fn older_scan_finishing_late_does_not_overwrite_newer_result() {
+    let h = Arc::new(Harness::new());
+    let _g = h.watch_settled(VTTY);
+    let wd = h.wd(VTTY);
+    h.set_silently(VTTY, true);
+    h.push(HeldEvent::Activity(wd)); // 開啟事件已到，但較早那次掃描還看不到 fd
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let a = {
+        let h = Arc::clone(&h);
+        std::thread::spawn(move || {
+            h.gate.held_with(&move || {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                Some(HashSet::new())
+            })
+        })
+    };
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("較早的掃描已開始");
+    h.advance(SETTLE_DELAY_NS + 50 * MS);
+    let newer = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h2 = Arc::clone(&h);
+        std::thread::spawn(move || tx.send(h2.query()).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+    };
+    release_tx.send(()).unwrap();
+    let older = a.join().unwrap().unwrap();
+    let newer = newer.expect("較新的查詢不等較早的掃描");
+    assert!(!older.contains(VTTY));
+    assert!(newer.contains(VTTY));
+    h.advance(HUB_TICK);
+    let base = h.scans();
+    assert!(h.query().contains(VTTY), "快取保留較新的結果");
+    assert_eq!(h.scans() - base, 0, "較新的掃描已穩定，之後無事件不再掃");
+}
+
 /// Q1：真 PTY＋真 inotify＋真 `/proc` 掃描的隨機等價比對（`cap:posix_pty`）。
 ///
 /// 執行：`cargo test -p sw-pal --features test-fakes --test console_scan_gate -- --ignored cap_posix_pty__`。
