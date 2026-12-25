@@ -32,10 +32,11 @@ pub(crate) trait NonBlockingWrite {
     fn wait_writable(&mut self, timeout: Duration) -> std::io::Result<bool>;
 }
 
-/// Windows 伺服端寫入流程（S1／S3）：先送一次；緩衝已滿時等待可寫（最多 [`SERVER_WRITE_TIMEOUT`]），
+/// Windows 伺服端寫入流程（S1／S3／R2）：先送一次；緩衝已滿時等待可寫（最多 [`SERVER_WRITE_TIMEOUT`]），
 /// 之後**不論已可寫或等待逾時**一律回 `WouldBlock` 交回 framing，由 framing 先重查停止總期限再決定是否再送；
 /// 若在此直接再送，輪詢醒來時已越過期限仍會多送一次（V053-04c1eff-1）。
-/// 因此停止寫入的最壞耗時為「停止時刻 + 2 s」再加至多一次 100 ms 輪詢（約 2.1 s），無停止要求時 framing 立即重試，不截斷（S4）。
+/// 因此期限內已在寫出者最壞約「停止時刻 + 2 s + 至多一次 100 ms 輪詢」（約 2.1 s），
+/// 期限已過後才進入寫出的回應亦最多只做一次寫入嘗試（最多一次 100 ms 輪詢，R1／R2），無停止要求時 framing 立即重試，不截斷（S4）。
 #[cfg(any(windows, test))]
 pub(crate) fn write_once_then_hand_back<W: NonBlockingWrite + ?Sized>(
     io: &mut W,

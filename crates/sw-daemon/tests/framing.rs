@@ -1017,3 +1017,292 @@ fn s4_unstopped_slow_reader_and_large_response_keep_behavior_and_throughput() {
     drop(fast_c);
     assert!(server.stop(Duration::from_secs(5)));
 }
+
+// ---------------------------------------------------------------------------
+// 0.5.3 R1～R3：停止超過 2 秒後才完成的回應（至少嘗試送一次；送不完一次即關線）
+// ---------------------------------------------------------------------------
+
+/// 單一連線的伺服端寫入次數、已寫位元組與首次寫入時刻統計（供真 TCP 案例精確核對 R1／R2）。
+struct ConnWriteAudit {
+    write_calls: AtomicUsize,
+    bytes_written: AtomicUsize,
+    first_write_at: Mutex<Option<Instant>>,
+}
+
+struct WriteAuditStream {
+    inner: Box<dyn RpcServerStream>,
+    audit: Arc<ConnWriteAudit>,
+}
+impl Read for WriteAuditStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl Write for WriteAuditStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.audit.write_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            *self.audit.first_write_at.lock().unwrap() = Some(Instant::now());
+        }
+        let result = self.inner.write(buf);
+        if let Ok(n) = result {
+            self.audit.bytes_written.fetch_add(n, Ordering::SeqCst);
+        }
+        result
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl RpcServerStream for WriteAuditStream {
+    fn shutdown_read(&mut self) -> PalResult<()> {
+        self.inner.shutdown_read()
+    }
+    fn set_read_timeout(&mut self, d: Option<Duration>) -> PalResult<()> {
+        self.inner.set_read_timeout(d)
+    }
+}
+
+struct WriteAuditListener {
+    inner: Box<dyn RpcListener>,
+    audits: Arc<Mutex<Vec<Arc<ConnWriteAudit>>>>,
+}
+impl RpcListener for WriteAuditListener {
+    fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        Ok(self.inner.accept(timeout)?.map(|inner| {
+            let audit = Arc::new(ConnWriteAudit {
+                write_calls: AtomicUsize::new(0),
+                bytes_written: AtomicUsize::new(0),
+                first_write_at: Mutex::new(None),
+            });
+            self.audits.lock().unwrap().push(Arc::clone(&audit));
+            Box::new(WriteAuditStream { inner, audit }) as Box<dyn RpcServerStream>
+        }))
+    }
+    fn close(self: Box<Self>) {
+        self.inner.close();
+    }
+}
+
+fn tcp_server_with_write_audits(
+    handler: Arc<dyn RpcHandler>,
+) -> (RpcServer, u16, Arc<Mutex<Vec<Arc<ConnWriteAudit>>>>) {
+    let port = free_port();
+    let ep = EndpointSpec::Tcp { host: "127.0.0.1".into(), port };
+    let opts = ListenOptions { mode: 0o660, group: None, ensure_dir_mode: None };
+    let listener = sw_pal::native().rpc_listen.bind(&ep, &opts).expect("bind tcp loopback");
+    let audits = Arc::new(Mutex::new(Vec::new()));
+    let listener = Box::new(WriteAuditListener {
+        inner: listener,
+        audits: Arc::clone(&audits),
+    });
+    (RpcServer::start(listener, handler), port, audits)
+}
+
+/// 可控放行的 handler：紀錄所有被呼叫的 method，並依方法回傳小回應或指定大小的大回應。
+struct DelayedReplyHandler {
+    entered: AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
+    calls: Mutex<Vec<String>>,
+    blob_len: usize,
+}
+impl DelayedReplyHandler {
+    fn new(blob_len: usize) -> Arc<DelayedReplyHandler> {
+        Arc::new(DelayedReplyHandler {
+            entered: AtomicUsize::new(0),
+            released: std::sync::atomic::AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+            blob_len,
+        })
+    }
+    fn wait_entered(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.entered.load(Ordering::SeqCst) < n {
+            assert!(Instant::now() < deadline, "handler 未全部進入（預期 {n}）");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+impl RpcHandler for DelayedReplyHandler {
+    fn call(&self, m: &str, _p: &PyDict) -> Result<PyDict, sw_proto::pycompat::PyErr> {
+        self.calls.lock().unwrap().push(m.to_string());
+        if m == "stall" {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !self.released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let mut d = PyDict::new();
+        d.insert("ok", PyValue::Bool(true));
+        if m == "stall" && self.blob_len > 0 {
+            d.insert("blob", PyValue::Str("z".repeat(self.blob_len)));
+        }
+        Ok(d)
+    }
+    fn request_stop(&self) {}
+}
+
+/// 讀取對端直到連線關閉（EOF 或重設），確認不是讀取逾時，並回傳已收總位元組數。
+fn drain_until_closed(c: &mut TcpStream) -> usize {
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut drained = 0usize;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match c.read(&mut buf) {
+            Ok(0) => return drained,
+            Ok(n) => drained += n,
+            Err(e) if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => return drained,
+            Err(e) => panic!("預期伺服器關閉連線（EOF／重設），實際 {e:?}（已收 {drained} bytes）"),
+        }
+    }
+}
+
+/// R1＋R3：handler 在停止後 2.5 秒才完成（已超過 STOP_WRITE_BUDGET = 2 s），小回應仍完整送達；
+/// 同一連線排在後面的第二筆請求不得再被處理。
+#[test]
+fn r1_small_response_delivered_when_handler_finishes_past_stop_deadline() {
+    let h = DelayedReplyHandler::new(0);
+    let (server, port) = tcp_server(h.clone());
+    let mut c = connect(port);
+    // 預先管線送入兩筆：第一筆停在 handler，第二筆不得在停止後被處理（R3）。
+    c.write_all(b"{\"id\":1,\"method\":\"stall\"}\n{\"id\":2,\"method\":\"ping\"}\n")
+        .unwrap();
+    h.wait_entered(1);
+    server.stop_accept();
+    // 故意等待超過停止期限（2.5 s > 2 s）。
+    std::thread::sleep(Duration::from_millis(2500));
+    h.release();
+    assert_eq!(
+        server.join_handlers(Instant::now() + Duration::from_secs(5)),
+        Vec::<String>::new(),
+        "R1：小回應寫出後連線須正常收斂"
+    );
+    let mut out = Vec::new();
+    c.read_to_end(&mut out).expect("讀取完整回應與 EOF");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "{\"id\":1,\"ok\":true}\n",
+        "R1：停止後 2.5 秒才完成的小回應必須完整送達，且不得夾帶第二筆回應"
+    );
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        vec!["stall".to_string()],
+        "R3：同一連線在停止後不得再處理下一個要求"
+    );
+}
+
+/// R2：讀取端完全不收、handler 在停止後 2.5 秒才完成 4 MiB 大回應（64× WRITE_CHUNK_MAX）：
+/// 仍嘗試送出一次（≤ WRITE_CHUNK_MAX），送不完立即關線，不得續寫整筆回應或無界等待。
+#[test]
+fn r2_large_response_past_stop_deadline_closes_after_single_write_when_peer_never_reads() {
+    let blob_len = 4 * 1024 * 1024;
+    let h = DelayedReplyHandler::new(blob_len);
+    let (server, port, audits) = tcp_server_with_write_audits(h.clone());
+    let mut c = connect(port);
+    c.write_all(b"{\"id\":1,\"method\":\"stall\"}\n").unwrap();
+    h.wait_entered(1);
+    server.stop_accept();
+    std::thread::sleep(Duration::from_millis(2500));
+    let t_release = Instant::now();
+    h.release();
+    let pending = server.join_handlers(t_release + Duration::from_secs(5));
+    let joined_at = Instant::now();
+    assert!(pending.is_empty(), "R2：大回應一次嘗試後須立即關線收斂：{pending:?}");
+    let audit = {
+        let guard = audits.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        Arc::clone(&guard[0])
+    };
+    assert_eq!(
+        audit.write_calls.load(Ordering::SeqCst),
+        1,
+        "R2：期限已過時必須恰好嘗試 1 次寫入即關線"
+    );
+    let first_write = audit
+        .first_write_at
+        .lock()
+        .unwrap()
+        .expect("應已記錄首次寫入時刻");
+    let write_to_close = joined_at.saturating_duration_since(first_write);
+    assert!(
+        write_to_close < Duration::from_secs(1),
+        "R2：期限已過時一筆大回應最多再用一次寫入（≤ 100 ms），實測首次寫入至關線耗時 {write_to_close:?}"
+    );
+    let written = audit.bytes_written.load(Ordering::SeqCst);
+    assert!(
+        written > 0 && written <= WRITE_CHUNK_MAX,
+        "R2：單次寫入不得超過 WRITE_CHUNK_MAX（{WRITE_CHUNK_MAX}），實寫 {written} bytes"
+    );
+    let drained = drain_until_closed(&mut c);
+    assert!(
+        drained <= WRITE_CHUNK_MAX && drained < blob_len,
+        "R2：客戶端收到不超過一塊即見連線關閉（實收 {drained} bytes）"
+    );
+}
+
+/// R2（多連線）：多條連線同時在停止後 2.5 秒完成大回應（各 256 KiB＝4× WRITE_CHUNK_MAX）且對端皆不收，
+/// 各連線並行只嘗試一次即關線，停止總耗時維持有界、不隨連線數線性累積。
+#[test]
+fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
+    const CONNS: usize = 8;
+    let blob_len = 256 * 1024;
+    let h = DelayedReplyHandler::new(blob_len);
+    let (server, port, audits) = tcp_server_with_write_audits(h.clone());
+    let mut clients = Vec::with_capacity(CONNS);
+    for i in 0..CONNS {
+        let mut c = connect(port);
+        c.write_all(format!("{{\"id\":{i},\"method\":\"stall\"}}\n").as_bytes())
+            .unwrap();
+        clients.push(c);
+    }
+    h.wait_entered(CONNS);
+    server.stop_accept();
+    std::thread::sleep(Duration::from_millis(2500));
+    let t_release = Instant::now();
+    h.release();
+    let pending = server.join_handlers(t_release + Duration::from_secs(5));
+    let joined_at = Instant::now();
+    assert!(pending.is_empty(), "R2（多連線）：所有連線須在單次嘗試後收斂：{pending:?}");
+    let list: Vec<Arc<ConnWriteAudit>> = audits.lock().unwrap().clone();
+    assert_eq!(list.len(), CONNS);
+    let mut earliest_write: Option<Instant> = None;
+    for (i, audit) in list.iter().enumerate() {
+        assert_eq!(
+            audit.write_calls.load(Ordering::SeqCst),
+            1,
+            "R2（多連線）：第 {i} 條連線必須恰好嘗試 1 次寫入"
+        );
+        let first = audit
+            .first_write_at
+            .lock()
+            .unwrap()
+            .expect("每條連線皆應記錄首次寫入時刻");
+        earliest_write = Some(match earliest_write {
+            Some(prev) => prev.min(first),
+            None => first,
+        });
+        let written = audit.bytes_written.load(Ordering::SeqCst);
+        assert!(
+            written > 0 && written <= WRITE_CHUNK_MAX,
+            "R2（多連線）：第 {i} 條連線單次寫出須在 1..={WRITE_CHUNK_MAX}，實寫 {written} bytes"
+        );
+    }
+    let write_to_close = joined_at.saturating_duration_since(earliest_write.unwrap());
+    assert!(
+        write_to_close < Duration::from_secs(1),
+        "R2（多連線）：{CONNS} 條大回應連線須並行於單次寫入後收斂，實測首寫至全數收斂耗時 {write_to_close:?}"
+    );
+    for (i, c) in clients.iter_mut().enumerate() {
+        let drained = drain_until_closed(c);
+        assert!(
+            drained <= WRITE_CHUNK_MAX && drained < blob_len,
+            "R2（多連線）：第 {i} 條連線收量須 ≤ {WRITE_CHUNK_MAX} 並見關線（實收 {drained} bytes）"
+        );
+    }
+}
