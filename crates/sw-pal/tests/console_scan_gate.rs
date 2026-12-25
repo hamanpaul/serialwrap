@@ -146,16 +146,20 @@ impl Harness {
     /// 外部程式開啟 `path`：fd 立即可見並送出 IN_OPEN。
     fn open(&self, path: &str) {
         self.held.lock().unwrap().insert(path.to_string());
-        if let Some(wd) = self.script.lock().unwrap().live.get(path).copied() {
-            self.script.lock().unwrap().queue.push(HeldEvent::Activity(wd));
-        }
+        self.notify(path);
     }
 
     /// 外部程式關閉 `path`：fd 立即消失並送出 IN_CLOSE。
     fn close(&self, path: &str) {
         self.held.lock().unwrap().remove(path);
-        if let Some(wd) = self.script.lock().unwrap().live.get(path).copied() {
-            self.script.lock().unwrap().queue.push(HeldEvent::Activity(wd));
+        self.notify(path);
+    }
+
+    /// `path` 有監看時送一筆開關事件（模擬核心的 IN_OPEN／IN_CLOSE）。
+    fn notify(&self, path: &str) {
+        let mut script = self.script.lock().unwrap();
+        if let Some(wd) = script.live.get(path).copied() {
+            script.queue.push(HeldEvent::Activity(wd));
         }
     }
 
@@ -568,4 +572,241 @@ fn scan_failure_is_not_cached() {
     h.advance(HUB_TICK);
     assert!(h.query().contains(VTTY), "失敗後下一次查詢重掃");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Q1：真 PTY＋真 inotify＋真 `/proc` 掃描的隨機等價比對（`cap:posix_pty`）。
+///
+/// 執行：`cargo test -p sw-pal --features test-fakes --test console_scan_gate -- --ignored cap_posix_pty__`。
+/// 重現：`SW_C1_Q1_SEED=<種子> SW_C1_Q1_ROUNDS=<輪數>`（預設種子 0x5eedc153、400 輪；開頭印出實際使用的種子）。
+#[cfg(target_os = "linux")]
+#[allow(non_snake_case)]
+mod real_pty {
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::time::Duration;
+
+    use sw_pal::console_pty::scan_gate::SETTLE_DELAY_NS;
+    use sw_pal::console_pty::{ConsoleTransportFactory, NativeConsoleFactory, PtyPair};
+    use sw_pal::proc_scan::PosixProcScan;
+    use sw_pal::ConsoleKind;
+
+    /// 開啟後持有（`exec sleep` 保留 fd，等同 exec 繼承）；收到一行即關閉、行程留著。
+    const OPEN: &str = r#"exec 3<>"$1"; echo ok; read x; exec 3>&-; echo closed; exec sleep 600"#;
+    /// 開啟後 dup 到 fd 4 再關掉原 fd（不產生關閉事件，仍持有）；收到一行即關閉 fd 4。
+    const DUP: &str = r#"exec 3<>"$1"; exec 4>&3; exec 3>&-; echo ok; read x; exec 4>&-; echo closed; exec sleep 600"#;
+    /// 開啟後 fork 子行程繼承，父行程關掉自己的 fd（不產生關閉事件，由子行程持有）；收到一行即結束子行程。
+    const FORK: &str = r#"exec 3<>"$1"; sleep 600 & exec 3>&-; echo ok; read x; kill $!; wait $! 2>/dev/null; echo closed; exec sleep 600"#;
+
+    struct Ext {
+        child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+        path: String,
+        holding: bool,
+    }
+
+    impl Ext {
+        fn spawn(script: &str, path: &str) -> Ext {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .arg("sh")
+                .arg(path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("啟動 sh");
+            let stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            expect_line(&mut stdout, "ok");
+            Ext { child, stdin, stdout, path: path.to_string(), holding: true }
+        }
+
+        /// 行程留著、只關閉持有的 fd。
+        fn close(&mut self) {
+            writeln!(self.stdin).unwrap();
+            self.stdin.flush().unwrap();
+            expect_line(&mut self.stdout, "closed");
+            self.holding = false;
+        }
+
+        /// SIGKILL 整個行程群組並收屍（核心代為關閉 fd）。
+        fn kill(mut self) {
+            // SAFETY: 群組 id 即子行程 pid（process_group(0)）。
+            unsafe {
+                libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+            // 背景 sleep（FORK）由 init 收屍；等它從 /proc 消失，避免殭屍期間的 fd 狀態干擾比對。
+            for _ in 0..200 {
+                // SAFETY: 只探測群組是否仍存在。
+                if unsafe { libc::killpg(self.child.id() as libc::pid_t, 0) } != 0 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("行程群組 {} 未於 1 s 內結束", self.child.id());
+        }
+    }
+
+    fn expect_line(r: &mut BufReader<ChildStdout>, want: &str) {
+        let mut line = String::new();
+        r.read_line(&mut line).expect("讀子行程輸出");
+        assert_eq!(line.trim(), want, "子行程回應");
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn env_u64(key: &str, default: u64) -> u64 {
+        match std::env::var(key) {
+            Ok(v) => {
+                let v = v.trim();
+                match v.strip_prefix("0x") {
+                    Some(hex) => u64::from_str_radix(hex, 16).expect("十六進位"),
+                    None => v.parse().expect("整數"),
+                }
+            }
+            Err(_) => default,
+        }
+    }
+
+    fn restrict(held: &Option<HashSet<String>>, paths: &[String]) -> BTreeSet<String> {
+        let held = held.as_ref().expect("/proc 可讀");
+        paths.iter().filter(|p| held.contains(*p)).cloned().collect()
+    }
+
+    #[test]
+    #[ignore = "cap:posix_pty"]
+    fn cap_posix_pty__q1_gate_matches_scan_every_time_on_random_ops() {
+        let seed = env_u64("SW_C1_Q1_SEED", 0x5eed_c153);
+        let rounds = env_u64("SW_C1_Q1_ROUNDS", 400) as usize;
+        eprintln!("Q1 隨機比對：seed=0x{seed:x} rounds={rounds}");
+        let mut rng = Rng(seed.max(1));
+        let factory = NativeConsoleFactory::new(ConsoleKind::Pty);
+        let pairs: Vec<PtyPair> = (0..4).map(|_| factory.create_pty().expect("openpty")).collect();
+        let paths: Vec<String> = pairs.iter().map(|p| p.slave_path.clone()).collect();
+        let settle = Duration::from_nanos(SETTLE_DELAY_NS) + Duration::from_millis(20);
+        let scan_now = || PosixProcScan::new().held_fd_targets();
+        // 起點：開關先穩定。
+        factory.held_slave_paths();
+        std::thread::sleep(settle);
+        factory.held_slave_paths();
+        let mut live: Vec<Ext> = Vec::new();
+        let mut ops: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut cached_rounds = 0usize;
+        for round in 0..rounds {
+            let before = factory.scan_gate_stats().unwrap();
+            let op = match rng.below(10) {
+                0 | 1 if live.len() < 6 => "open",
+                2 if live.len() < 6 => "dup",
+                3 if live.len() < 6 => "fork",
+                4 | 5 if live.iter().any(|e| e.holding) => "close",
+                6 | 7 if !live.is_empty() => "kill",
+                _ => "noop",
+            };
+            match op {
+                "open" | "dup" | "fork" => {
+                    let path = &paths[rng.below(paths.len())];
+                    let script = match op {
+                        "open" => OPEN,
+                        "dup" => DUP,
+                        _ => FORK,
+                    };
+                    live.push(Ext::spawn(script, path));
+                }
+                "close" => {
+                    let holders: Vec<usize> = (0..live.len()).filter(|i| live[*i].holding).collect();
+                    let i = holders[rng.below(holders.len())];
+                    live[i].close();
+                }
+                "kill" => {
+                    let i = rng.below(live.len());
+                    live.swap_remove(i).kill();
+                }
+                _ => {}
+            }
+            *ops.entry(op).or_default() += 1;
+            let expected: BTreeSet<String> = live.iter().filter(|e| e.holding).map(|e| e.path.clone()).collect();
+            // hub 的兩次拉取：動作後立即一次、延遲後一次；兩次都與「每次都掃」的版本逐步比對。
+            let first = restrict(&factory.held_slave_paths(), &paths);
+            let truth_first = restrict(&scan_now(), &paths);
+            assert_eq!(first, truth_first, "第 {round} 輪（{op}）第一次拉取與每次都掃不同；seed=0x{seed:x}");
+            std::thread::sleep(settle);
+            let second = restrict(&factory.held_slave_paths(), &paths);
+            let truth = restrict(&scan_now(), &paths);
+            assert_eq!(second, truth, "第 {round} 輪（{op}）穩定後與每次都掃不同；seed=0x{seed:x}");
+            assert_eq!(truth, expected, "第 {round} 輪（{op}）掃描與實況不同；seed=0x{seed:x}");
+            let after = factory.scan_gate_stats().unwrap();
+            if after.scans == before.scans {
+                cached_rounds += 1;
+            }
+        }
+        for ext in live {
+            ext.kill();
+        }
+        let stats = factory.scan_gate_stats().unwrap();
+        eprintln!("Q1 結果：seed=0x{seed:x} rounds={rounds} ops={ops:?} 全程沿用快取的輪數={cached_rounds} stats={stats:?}");
+        assert_eq!(stats.fallbacks, 0, "不得退回：{stats:?}");
+        assert_eq!(stats.backstop_mismatches, 0);
+        assert!(
+            cached_rounds >= ops.get("noop").copied().unwrap_or(0),
+            "沒有動作的輪次必須全程回快取（不掃描）：cached={cached_rounds} ops={ops:?}"
+        );
+        drop(pairs);
+    }
+
+    /// 審查第 1 題（真 PTY）：vtty 關閉後重建、拿到同一個 pts 編號時，舊監看的 IN_IGNORED 不造成退回，新監看照常收
+    /// 開啟與「行程被殺」的關閉事件。（未監看期間別的程式持有同一編號的情境見替身案例
+    /// `reuse_registration_invalidates_stale_cache`。）
+    #[test]
+    #[ignore = "cap:posix_pty"]
+    fn cap_posix_pty__rebuild_same_pts_number_keeps_tracking() {
+        let factory = NativeConsoleFactory::new(ConsoleKind::Pty);
+        let settle = Duration::from_nanos(SETTLE_DELAY_NS) + Duration::from_millis(20);
+        let a = factory.create_pty().unwrap();
+        let path = a.slave_path.clone();
+        factory.held_slave_paths();
+        std::thread::sleep(settle);
+        factory.held_slave_paths();
+        drop(a);
+        // 重建：devpts 配最小的空號，通常拿回同一編號；拿不到時改找重用到同一編號的那一個。
+        let mut spare = Vec::new();
+        let b = loop {
+            let p = factory.create_pty().unwrap();
+            if p.slave_path == path || spare.len() >= 8 {
+                break p;
+            }
+            spare.push(p);
+        };
+        let reused = b.slave_path == path;
+        let paths = vec![b.slave_path.clone()];
+        factory.held_slave_paths();
+        std::thread::sleep(settle);
+        assert!(restrict(&factory.held_slave_paths(), &paths).is_empty());
+        let ext = Ext::spawn(OPEN, &b.slave_path);
+        assert_eq!(restrict(&factory.held_slave_paths(), &paths).len(), 1, "新監看收到開啟事件");
+        ext.kill();
+        assert!(restrict(&factory.held_slave_paths(), &paths).is_empty(), "行程被殺後收到關閉事件");
+        let stats = factory.scan_gate_stats().unwrap();
+        eprintln!("重建同編號：reused={reused} path={path} stats={stats:?}");
+        assert_eq!(stats.fallbacks, 0, "舊監看的 IN_IGNORED 是預期的：{stats:?}");
+        drop(spare);
+    }
 }

@@ -127,6 +127,20 @@ struct State {
     stats: GateStats,
 }
 
+/// 此平台的事件來源：Linux 為 inotify，其餘平台不支援（`None`，一律每次掃描）。
+pub fn native_source_factory() -> Option<SourceFactory> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(Box::new(|| {
+            super::inotify::InotifySource::open().map(|source| Box::new(source) as Box<dyn HeldEventSource>)
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// console 持有者掃描的事件開關（見模組說明）。
 pub struct ScanGate {
     state: Mutex<State>,
@@ -188,23 +202,263 @@ impl ScanGate {
         self.lock().fallback.as_ref().map(|f| f.reason.clone())
     }
 
-    /// 監看 `path`（vtty slave）的開啟與關閉。
+    /// 監看 `path`（vtty slave）的開啟與關閉。註冊當下即標為未穩定：同一 pts 編號先前可能由別的程式持有（未監看時
+    /// 快取可能已過期），下一次查詢必須重掃（審查第 1 題）。
     pub fn watch(self: &Arc<Self>, path: &str) -> WatchGuard {
-        let _ = path;
+        let now = (self.now)();
+        let mut guard = self.lock();
+        let st: &mut State = &mut guard;
+        self.ensure_source(st, now);
+        let id = st.next_reg;
+        st.next_reg += 1;
+        st.regs.insert(
+            id,
+            Reg {
+                path: path.to_string(),
+                wd: None,
+            },
+        );
+        if let Source::Open(source) = &mut st.source {
+            match source.add_watch(path) {
+                Ok(wd) => {
+                    if let Some(reg) = st.regs.get_mut(&id) {
+                        reg.wd = Some(wd);
+                    }
+                    *st.wds.entry(wd).or_insert(0) += 1;
+                }
+                Err(e) => self.enter_fallback(st, FallbackReason::WatchFailed(format!("{path}：{e}")), now, RETRY_NS),
+            }
+        }
+        st.unsettled_since = Some(now);
         WatchGuard {
             gate: Arc::clone(self),
-            id: 0,
+            id,
         }
     }
 
+    /// 移除註冊；同一 wd 已無其他註冊時才 `rm_watch`。wd 在此當下自對照表刪除，之後到達的 IN_IGNORED 視為預期。
+    /// 移除後標為未穩定：保守地讓下一次查詢重掃（vtty 關閉、重建時 core 的 console 紀錄可能仍在途）。
     fn unwatch(&self, id: u64) {
-        let _ = id;
+        let now = (self.now)();
+        let mut guard = self.lock();
+        let st: &mut State = &mut guard;
+        let Some(reg) = st.regs.remove(&id) else {
+            return;
+        };
+        if let Some(wd) = reg.wd {
+            let last = match st.wds.get_mut(&wd) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            };
+            if last {
+                st.wds.remove(&wd);
+                if let Source::Open(source) = &mut st.source {
+                    source.rm_watch(wd);
+                }
+            }
+        }
+        st.unsettled_since = Some(now);
     }
 
     /// 以開關決定是否呼叫 `scan`（原本的全機掃描）；回傳值與 `scan` 的型別相同。
+    ///
+    /// 順序固定為「讀乾事件 → 決定 → 掃描」：掃描途中到達的事件留在佇列，下一次查詢一定看得到（反過來先掃再讀會吃掉
+    /// 事件，使已關閉的 vtty 一直被當成持有）。退回狀態下每次都掃（0.5.2 行為）；恢復在掃描之後嘗試，恢復後先標為
+    /// 未穩定，讓之後的查詢補掃到穩定。
     pub fn held_with(&self, scan: &dyn Fn() -> Option<HashSet<String>>) -> Option<HashSet<String>> {
-        let mut st = self.lock();
+        let now = (self.now)();
+        let mut guard = self.lock();
+        let st: &mut State = &mut guard;
+        self.ensure_source(st, now);
+        self.drain(st, now);
+        let backstop_due = st
+            .cache
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_sub(*at) > BACKSTOP_NS);
+        let must_scan = st.fallback.is_some() || st.cache.is_none() || st.unsettled_since.is_some() || backstop_due;
+        if !must_scan {
+            st.stats.cached += 1;
+            return st.cache.as_ref().map(|(held, _)| held.clone());
+        }
+        let backstop_only = st.fallback.is_none() && st.unsettled_since.is_none() && backstop_due;
         st.stats.scans += 1;
-        scan()
+        let result = scan();
+        match &result {
+            None => st.cache = None,
+            Some(held) => {
+                if backstop_only {
+                    self.check_backstop(st, held);
+                }
+                if st
+                    .unsettled_since
+                    .is_some_and(|since| now >= since.saturating_add(SETTLE_DELAY_NS))
+                {
+                    st.unsettled_since = None;
+                }
+                st.cache = Some((held.clone(), now));
+            }
+        }
+        self.try_recover(st, now);
+        result
+    }
+
+    /// 第一次使用時建立事件來源；平台不支援或建立失敗即退回。
+    fn ensure_source(&self, st: &mut State, now: u64) {
+        if !matches!(st.source, Source::NotOpened) {
+            return;
+        }
+        match &self.open_source {
+            None => {
+                st.source = Source::Broken;
+                self.enter_fallback(st, FallbackReason::Unsupported, now, u64::MAX);
+            }
+            Some(open) => match open() {
+                Ok(source) => st.source = Source::Open(source),
+                Err(e) => {
+                    st.source = Source::Broken;
+                    self.enter_fallback(st, FallbackReason::InitFailed(e), now, RETRY_NS);
+                }
+            },
+        }
+    }
+
+    /// 讀乾事件。被監看路徑的開關事件 → 未穩定；溢位、非預期的監看移除、讀取失敗 → 退回。
+    fn drain(&self, st: &mut State, now: u64) {
+        let Source::Open(source) = &mut st.source else {
+            return;
+        };
+        let mut events = Vec::new();
+        if let Err(e) = source.drain(&mut events) {
+            st.source = Source::Broken;
+            self.enter_fallback(st, FallbackReason::SourceFailed(e), now, RETRY_NS);
+            return;
+        }
+        for ev in events {
+            match ev {
+                HeldEvent::Activity(wd) => {
+                    if st.wds.contains_key(&wd) {
+                        st.unsettled_since = Some(now);
+                    }
+                }
+                HeldEvent::Removed(wd) => {
+                    if st.wds.remove(&wd).is_none() {
+                        continue; // 自己移除的監看，或已處理過
+                    }
+                    let mut paths = Vec::new();
+                    for reg in st.regs.values_mut().filter(|reg| reg.wd == Some(wd)) {
+                        reg.wd = None;
+                        paths.push(reg.path.clone());
+                    }
+                    st.unsettled_since = Some(now);
+                    self.enter_fallback(st, FallbackReason::WatchRemoved(paths.join(",")), now, 0);
+                }
+                HeldEvent::Overflow => {
+                    st.unsettled_since = Some(now);
+                    self.enter_fallback(st, FallbackReason::Overflow, now, 0);
+                }
+            }
+        }
+    }
+
+    /// 進入退回狀態（已在退回中只更新原因與重試時間，不重複記錄）。
+    fn enter_fallback(&self, st: &mut State, reason: FallbackReason, now: u64, retry_after: u64) {
+        let retry_at = now.saturating_add(retry_after);
+        match &mut st.fallback {
+            Some(fallback) => {
+                fallback.reason = reason;
+                fallback.retry_at = retry_at;
+            }
+            None => {
+                (self.warn)(&format!(
+                    "WARNING console 持有者事件監看退回每次掃描（{}）",
+                    reason.describe()
+                ));
+                st.stats.fallbacks += 1;
+                st.fallback = Some(Fallback { reason, retry_at });
+            }
+        }
+    }
+
+    /// 退回中且到了重試時間：重建事件來源（必要時）並重新監看全部註冊；全部成功即恢復，標為未穩定以補掃。
+    fn try_recover(&self, st: &mut State, now: u64) {
+        let Some(fallback) = st.fallback.as_ref() else {
+            return;
+        };
+        if fallback.reason == FallbackReason::Unsupported || now < fallback.retry_at {
+            return;
+        }
+        if !matches!(st.source, Source::Open(_)) {
+            let Some(open) = &self.open_source else {
+                return;
+            };
+            match open() {
+                Ok(source) => {
+                    st.source = Source::Open(source);
+                    st.wds.clear();
+                    for reg in st.regs.values_mut() {
+                        reg.wd = None;
+                    }
+                }
+                Err(e) => {
+                    self.enter_fallback(st, FallbackReason::InitFailed(e), now, RETRY_NS);
+                    return;
+                }
+            }
+        }
+        let Source::Open(source) = &mut st.source else {
+            return;
+        };
+        // 重新監看全部註冊（同一 inode 回同一 wd；監看已失效者得到新 wd），對照表依結果重建。溢位可能連 IN_IGNORED 都吃掉，
+        // 所以不沿用舊 wd。
+        let mut wds: HashMap<i32, usize> = HashMap::new();
+        let mut failed = None;
+        for reg in st.regs.values_mut() {
+            match source.add_watch(&reg.path) {
+                Ok(wd) => {
+                    reg.wd = Some(wd);
+                    *wds.entry(wd).or_insert(0) += 1;
+                }
+                Err(e) => {
+                    reg.wd = None;
+                    failed.get_or_insert_with(|| format!("{}：{e}", reg.path));
+                }
+            }
+        }
+        st.wds = wds;
+        if let Some(e) = failed {
+            self.enter_fallback(st, FallbackReason::WatchFailed(e), now, RETRY_NS);
+            return;
+        }
+        st.fallback = None;
+        st.stats.recoveries += 1;
+        st.unsettled_since = Some(now);
+        (self.warn)("WARNING console 持有者事件監看已恢復（之後無事件時沿用上次掃描結果）");
+    }
+
+    /// Q5：保底掃描與快取對被監看路徑的結果不同 → 事件有漏，記 WARNING。
+    fn check_backstop(&self, st: &mut State, held: &HashSet<String>) {
+        let Some((cached, _)) = st.cache.as_ref() else {
+            return;
+        };
+        let mut changed: Vec<&str> = st
+            .regs
+            .values()
+            .map(|reg| reg.path.as_str())
+            .filter(|path| cached.contains(*path) != held.contains(*path))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        st.stats.backstop_mismatches += 1;
+        (self.warn)(&format!(
+            "WARNING console 持有者保底掃描與事件結果不一致（可能漏了開關事件）：{}",
+            changed.join(",")
+        ));
     }
 }
