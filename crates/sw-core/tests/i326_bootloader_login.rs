@@ -16,7 +16,11 @@ use common::p7::{default_templates, session_profile_for};
 use login_rig::{LoginRig, LoginRigBuilder};
 use sw_core::login_fsm::*;
 use sw_core::session_auth::{AuthResolution, SessionAuth};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use sw_pal::fakes::FakeEnv;
+use sw_pal::traits::{CmdOutput, CmdOutputRaw, PalResult, SysEnv};
 use sw_proto::config_types::SessionProfile;
 
 const STUCK: &str = "BOOTLOADER_STUCK";
@@ -356,6 +360,138 @@ fn i326_u1_login_wait_at_bootloader_does_not_send_secret() {
         .on_secret("\r\n# ")
         .build();
     assert_eq!(login(&rig, &prof("brcm-template")), stuck_login());
+    assert_eq!(tx(&rig), ["\n", "root\n"], "密碼不得送進 bootloader");
+}
+
+/// 讀到密碼環境變數的當下，讓 RX 出現 `=> `（登入步驟命中之後、送出之前的空檔）；登入只用到 `var`。
+struct EnvThenBootloader {
+    clock: std::sync::Arc<login_rig::ScriptClock>,
+}
+
+impl SysEnv for EnvThenBootloader {
+    fn var(&self, k: &str) -> Option<String> {
+        if k != "I326_PASS" {
+            return None;
+        }
+        self.clock.append_now("\r\n=> ");
+        Some("pw".into())
+    }
+    fn vars(&self) -> Vec<(String, String)> {
+        unimplemented!()
+    }
+    fn system_config_dir(&self) -> String {
+        unimplemented!()
+    }
+    fn current_user_home(&self) -> Option<String> {
+        unimplemented!()
+    }
+    fn user_home(&self, _: &str) -> Option<String> {
+        unimplemented!()
+    }
+    fn current_exe(&self) -> PalResult<PathBuf> {
+        unimplemented!()
+    }
+    fn realpath(&self, _: &Path) -> PalResult<PathBuf> {
+        unimplemented!()
+    }
+    fn terminal_columns(&self) -> Option<u16> {
+        unimplemented!()
+    }
+    fn stdout_is_terminal(&self) -> bool {
+        unimplemented!()
+    }
+    fn errno_name(&self, _: i32) -> Option<&'static str> {
+        unimplemented!()
+    }
+    fn pid(&self) -> u32 {
+        unimplemented!()
+    }
+    fn run(&self, _: &[String], _: Option<Duration>) -> PalResult<CmdOutput> {
+        unimplemented!()
+    }
+    fn run_raw(
+        &self,
+        _: &[String],
+        _: Option<&[(OsString, OsString)]>,
+        _: Option<Duration>,
+    ) -> PalResult<CmdOutputRaw> {
+        unimplemented!()
+    }
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        unimplemented!()
+    }
+    fn which_all(&self, _: &str) -> Vec<PathBuf> {
+        unimplemented!()
+    }
+    fn has_systemd(&self) -> bool {
+        unimplemented!()
+    }
+    fn is_wsl(&self) -> bool {
+        unimplemented!()
+    }
+    fn user_in_group(&self, _: &str) -> bool {
+        unimplemented!()
+    }
+    fn user_identity(&self) -> String {
+        unimplemented!()
+    }
+    fn local_appdata(&self) -> Option<PathBuf> {
+        unimplemented!()
+    }
+}
+
+/// U2（送出前再看一次，PR 439 審查）：上一步命中時尾行還是 shell prompt，送出 ready probe 之前 `=> ` 才到
+/// （板子在這個空檔重開並停在 U-Boot）——不送 probe。
+///
+/// 拿掉 ready probe 送出前的檢查即紅：TX 多出 `echo __READY__…`。
+#[test]
+fn i326_u2_bootloader_arrives_just_before_ready_probe_not_sent() {
+    for profile in ["brcm-template", "prpl-template", "op3-template"] {
+        let sp = prof(profile);
+        let shell = match profile {
+            "prpl-template" => "\r\nroot@prplOS:~# ",
+            _ => "\r\nroot@board:~# ",
+        };
+        let rig = LoginRig::new()
+            .on_eq("", shell)
+            .on_eq("sh", &format!("sh{shell}"))
+            .on_prefix("echo __READY__", "echo __READY__{nonce}\r\n__READY__{nonce}\r\n=> ")
+            .build();
+        let nonce = || {
+            rig.clock.append_now("\r\n=> ");
+            "deadbeef".to_string()
+        };
+        let mut io = rig.io();
+        io.nonce = &nonce;
+        assert_eq!(probe_ready(&io, &sp), stuck_probe(), "{profile}");
+        let expected: &[&str] = if sp.template.post_login_cmd.is_empty() {
+            &["\n"]
+        } else {
+            &["\n", "sh\n"]
+        };
+        assert_eq!(tx(&rig), expected, "{profile}：ready probe 不得送進 bootloader");
+    }
+}
+
+/// U2（送出前再看一次）：password 提示命中之後、送出密碼之前 `=> ` 才到——不送密碼。
+///
+/// 拿掉密碼送出前的檢查即紅：TX 多出密碼。
+#[test]
+fn i326_u2_bootloader_arrives_just_before_password_not_sent() {
+    let mut sp = prof("brcm-template");
+    sp.template.pass_env = Some("I326_PASS".into());
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nlogin: ")
+        .on_eq("root", "root\r\nPassword: ")
+        .on_secret("\r\n=> ")
+        .build();
+    let no_password = SessionAuth {
+        username: Some("root".into()),
+        password: None,
+        console_unlock: None,
+    };
+    let outcome = ensure_ready(&rig.io(), &sp, &no_password, &EnvThenBootloader { clock: rig.clock.clone() });
+    assert_eq!(outcome, stuck_login());
     assert_eq!(tx(&rig), ["\n", "root\n"], "密碼不得送進 bootloader");
 }
 
