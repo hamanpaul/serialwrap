@@ -696,4 +696,62 @@ def test_failed_platform_commit_is_recorded_before_validity_check_and_printed(tm
     assert j3["commits"] == {"linux": sha_l, "windows": sha_l}
 
 
+# --------------------------------------------------------------------------------------
+# 第 4 輪審查回歸：單次讀取 manifest 消除兩讀間換版分歧（V053-7486365-3）
+# --------------------------------------------------------------------------------------
+def test_counterexample_7486365_3_single_manifest_read_keeps_verdict_and_k5_commit_identical(tmp_path, capsys, monkeypatch):
+    """V053-7486365-3：每個輸入的 meta.json 只能讀取一次，由同一份 manifest 記錄診斷 SHA、判斷降級、建立 Platform 並判定。
+
+    反例：讓 Linux、Windows 的 meta.json 第 1 次讀取回傳合法 SHA A，第 2 次讀取回傳合法 SHA B（模擬兩讀之間換版）。
+    舊版 _peek_platform_commit 讀到 A 並由 setdefault 留進 K5，load_platform 卻讀到 B 並讓判定 PASS，造成 B 版通過卻記在 A 版。
+    修正後每個輸入只讀一次 meta.json，判定與 K5／report.json 的 SHA 完全一致。
+    """
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    lcov = _sized_tree(tmp_path, _five((100, 100), (600, 600)))
+    in_lin = _platform(tmp_path / "in-lin", tmp_path, "linux", lcov, commit=sha_a)
+    in_win = _platform(tmp_path / "in-win", tmp_path, "windows", lcov, commit=sha_a)
+    lin_meta = in_lin / "meta.json"
+    win_meta = in_win / "meta.json"
+    meta_a = {lin_meta: lin_meta.read_text(encoding="utf-8"), win_meta: win_meta.read_text(encoding="utf-8")}
+    meta_b = {p: json.dumps({**json.loads(txt), "commit": sha_b}) for p, txt in meta_a.items()}
+
+    orig_read_text = Path.read_text
+    reads: dict[Path, int] = {lin_meta: 0, win_meta: 0}
+
+    def switching_read_text(self: Path, *args, **kwargs) -> str:
+        if self in reads:
+            reads[self] += 1
+            return meta_a[self] if reads[self] == 1 else meta_b[self]
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", switching_read_text)
+    rd = tmp_path / "rd"
+    code, out = _run(_judge(tmp_path, [in_lin, in_win], None, "--report-dir", str(rd)), capsys)
+    assert code == 0, out
+    assert reads == {lin_meta: 1, win_meta: 1}, f"每個輸入的 meta.json 只得讀取一次，實際：{reads}"
+    j_k5 = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    j_rep = json.loads((rd / "report.json").read_text(encoding="utf-8"))
+    assert j_k5["commit"] == sha_a and j_k5["commits"] == {"linux": sha_a, "windows": sha_a}
+    assert j_rep["commit"] == sha_a and j_rep["commits"] == {"linux": sha_a, "windows": sha_a}
+    assert sha_b not in out
+
+    # gate --allow-missing windows 帶入成功的 Linux 與失敗降級的 Windows：兩份 meta.json 也各只讀一次
+    win_fail = _platform(tmp_path / "in-win-fail", tmp_path, "windows", lcov, commit=sha_a, run_ok=False, failed=["sw-core::t"])
+    win_fail_meta = win_fail / "meta.json"
+    meta_a[win_fail_meta] = win_fail_meta.read_text(encoding="utf-8")
+    meta_b[win_fail_meta] = json.dumps({**json.loads(meta_a[win_fail_meta]), "commit": sha_b})
+    reads[lin_meta] = 0
+    reads[win_fail_meta] = 0
+    th = _thresholds(tmp_path / "th.json", {"linux": {C1: 10, C2: 10}})
+    rd_g = tmp_path / "rd-gate"
+    code_g, out_g = _run(_gate(tmp_path, [in_lin, win_fail], th, "--allow-missing", "windows", "--report-dir", str(rd_g)), capsys)
+    assert code_g == 0, out_g
+    assert reads[lin_meta] == 1 and reads[win_fail_meta] == 1, f"gate 模式每個輸入的 meta.json 也只得讀取一次：{reads}"
+    j_g = json.loads((rd_g / "k5-uncovered.json").read_text(encoding="utf-8"))
+    assert j_g["commit"] is None
+    assert j_g["commits"] == {"linux": sha_a, "windows": sha_a}
+
+
+
 

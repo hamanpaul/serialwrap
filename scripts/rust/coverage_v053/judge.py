@@ -184,23 +184,47 @@ def lines_short(covered: int, denominator: int, pct: int) -> int:
 # ---------------------------------------------------------------------------------------
 # 載入
 # ---------------------------------------------------------------------------------------
+@dataclass
+class _ManifestLoad:
+    """單次讀取輸入目錄 meta.json 的結果，供診斷 SHA 記錄、降級判斷與 Platform 載入共用，避免兩讀之間換版分歧。"""
+
+    path: Path
+    is_dir: bool
+    exists: bool
+    meta: dict | None = None
+    error: str | None = None
+
+
 def _bad_fields(meta: dict) -> list[str]:
     """manifest 必備欄位中缺少或型別不對者。"""
     return [k for k, typ in META_FIELDS if not isinstance(meta.get(k), typ)]
 
 
-def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None, list[str]]:
-    if not Path(path).is_dir():
-        return None, [f"{path} 不是目錄（輸入路徑不存在？）"]
-    lcov_p, meta_p = Path(path) / "lcov.info", Path(path) / "meta.json"
-    if not lcov_p.is_file() or not meta_p.is_file():
-        return None, [f"{path} 缺少 lcov.info 或 meta.json"]
+def _read_manifest(path: Path) -> _ManifestLoad:
+    p = Path(path)
+    if not p.is_dir():
+        return _ManifestLoad(p, is_dir=False, exists=False, error=f"{p} 不是目錄（輸入路徑不存在？）")
+    meta_p = p / "meta.json"
+    if not meta_p.is_file():
+        return _ManifestLoad(p, is_dir=True, exists=False)
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:  # ValueError 含 JSON 與 UTF-8 解碼錯誤
-        return None, [f"{meta_p} 不是合法 JSON：{exc}"]
+        return _ManifestLoad(p, is_dir=True, exists=True, error=f"{meta_p} 不是合法 JSON：{exc}")
     if not isinstance(meta, dict):
-        return None, [f"{meta_p} 頂層必須是物件"]
+        return _ManifestLoad(p, is_dir=True, exists=True, error=f"{meta_p} 頂層必須是物件")
+    return _ManifestLoad(p, is_dir=True, exists=True, meta=meta)
+
+
+def _load_platform_from_manifest(ml: _ManifestLoad, crates: tuple[str, ...]) -> tuple[Platform | None, list[str]]:
+    if not ml.is_dir:
+        return None, [ml.error or f"{ml.path} 不是目錄（輸入路徑不存在？）"]
+    lcov_p, meta_p = ml.path / "lcov.info", ml.path / "meta.json"
+    if not lcov_p.is_file() or not ml.exists:
+        return None, [f"{ml.path} 缺少 lcov.info 或 meta.json"]
+    if ml.error is not None or ml.meta is None:
+        return None, [ml.error or f"{meta_p} 無法讀取"]
+    meta = ml.meta
     errs = [f"{meta_p} 欄位 {k} 缺少或型別不對" for k in _bad_fields(meta)]
     if errs:
         return None, errs
@@ -209,25 +233,11 @@ def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None,
     lcov, stats = parse_lcov(lcov_p.read_text(encoding="utf-8", errors="replace"), crates)
     if stats["bad_lines"]:
         return None, [f"{lcov_p} lcov.info 損壞：{stats['bad_lines']} 列無法解析或記錄不完整（整份拒收，不清洗後當證據）"]
-    return Platform(meta["platform"], Path(path), lcov, meta), []
+    return Platform(meta["platform"], ml.path, lcov, meta), []
 
 
-def _peek_platform_commit(path: Path) -> tuple[str | None, str | None]:
-    """在判斷輸入有效與否之前，先從 meta.json 讀取（平台名, commit）；失敗或殘缺的平台也留作診斷紀錄。"""
-    meta_p = path / "meta.json"
-    if not path.is_dir() or not meta_p.is_file():
-        return None, None
-    try:
-        meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None
-    if not isinstance(meta, dict):
-        return None, None
-    plat = meta.get("platform")
-    commit = meta.get("commit")
-    if plat in REQUIRED_PLATFORMS and isinstance(commit, str):
-        return plat, commit
-    return None, None
+def load_platform(path: Path, crates: tuple[str, ...]) -> tuple[Platform | None, list[str]]:
+    return _load_platform_from_manifest(_read_manifest(Path(path)), crates)
 
 
 def _selfcheck_ok(meta: dict) -> bool:
@@ -235,20 +245,16 @@ def _selfcheck_ok(meta: dict) -> bool:
     return isinstance(sc, dict) and sc.get("ok") is True
 
 
-def _unmeasured_reason(path: Path) -> tuple[str | None, str | None]:
-    """輸出目錄「自己表明」沒有成功量測時回傳（平台或 None, 原因），供 gate 降為「未量」；其他情況原因回 None，
-    交由 load_platform 與 evaluate 嚴格驗證。只有兩種算自己表明：目錄存在但沒有 meta.json；完好的 manifest 寫著
-    run_ok 為假。宣稱成功、型別損壞、路徑不存在一律不降級。
+def _unmeasured_reason_from_manifest(ml: _ManifestLoad) -> tuple[str | None, str | None]:
+    """依已讀取的單份 manifest 判斷輸出目錄是否「自己表明」沒有成功量測，回傳（平台或 None, 原因），供 gate 降為「未量」；
+    其他情況原因回 None，交由 _load_platform_from_manifest 與 evaluate 嚴格驗證。只有兩種算自己表明：目錄存在但沒有
+    meta.json；完好的 manifest 寫著 run_ok 為假。宣稱成功、型別損壞、路徑不存在一律不降級。
     """
-    if not path.is_dir():
+    if not ml.is_dir:
         return None, None  # 呼叫端的路徑錯誤，不是「未量」
-    meta_p = path / "meta.json"
-    if not meta_p.is_file():
+    if not ml.exists:
         return None, "沒有 meta.json（量測沒有完成）"
-    try:
-        meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None  # 損壞的 manifest 是證據問題，不是「未量」
+    meta = ml.meta
     if not (
         isinstance(meta, dict)
         and not _bad_fields(meta)
@@ -263,7 +269,7 @@ def _unmeasured_reason(path: Path) -> tuple[str | None, str | None]:
         why.append("失敗項目：" + ", ".join(map(str, meta["failed_binaries"])))
     if not _selfcheck_ok(meta):
         why.append("子行程計數自檢未通過或未執行")
-    if not (path / "lcov.info").is_file():
+    if not (ml.path / "lcov.info").is_file():
         why.append("沒有 lcov.info")
     return meta["platform"], "量測失敗（" + "；".join(why) + "）"
 
@@ -337,23 +343,25 @@ def evaluate(
     skipped: Counter[str] = Counter()  # 具名降級的輸入份數
     anonymous: list[Path] = []  # 沒有 meta.json、無法得知平台的輸入
     for d in inputs:
-        seen_plat, seen_commit = _peek_platform_commit(Path(d))
-        if seen_plat is not None and seen_commit is not None:
-            if seen_plat in v.platform_commits and v.platform_commits[seen_plat] != seen_commit:
-                v.platform_commit_conflict = True
-            else:
-                v.platform_commits[seen_plat] = seen_commit
+        ml = _read_manifest(Path(d))
+        if ml.meta is not None:
+            seen_plat, seen_commit = ml.meta.get("platform"), ml.meta.get("commit")
+            if seen_plat in REQUIRED_PLATFORMS and isinstance(seen_commit, str):
+                if seen_plat in v.platform_commits and v.platform_commits[seen_plat] != seen_commit:
+                    v.platform_commit_conflict = True
+                else:
+                    v.platform_commits[seen_plat] = seen_commit
         if allowed:
-            name, why = _unmeasured_reason(Path(d))
+            name, why = _unmeasured_reason_from_manifest(ml)
             if why is not None and (name is None or name in allowed):
                 v.notes.append(f"不併入 {d} 的資料：{why}")
                 if name is None:
-                    anonymous.append(Path(d))
+                    anonymous.append(ml.path)
                 else:
                     unmeasured[name] = why
                     skipped[name] += 1
                 continue
-        p, errs = load_platform(Path(d), crates)
+        p, errs = _load_platform_from_manifest(ml, crates)
         if p is None:
             v.evidence.extend(errs)
         elif p.name in plats:
@@ -362,8 +370,6 @@ def evaluate(
             plats[p.name] = p
     v.present = [n for n in REQUIRED_PLATFORMS if n in plats]
     v.missing = [n for n in REQUIRED_PLATFORMS if n not in plats]
-    for n in v.present:
-        v.platform_commits.setdefault(n, plats[n].meta["commit"])
     for n in v.missing:
         why = unmeasured.get(n, f"沒有 {n} 平台的 lcov 與 manifest")
         if n in allowed:

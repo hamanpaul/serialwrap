@@ -911,3 +911,45 @@ def test_counterexample_7486365_2_missing_patch_header_for_modified_src_file_ret
     assert core_rel in out
 
 
+def test_counterexample_7486365_3_pr_mode_verdict_and_k5_use_same_manifest_sha(tmp_path, capsys, monkeypatch):
+    """V053-7486365-3（PR 模式）：第一次讀回舊 SHA A、第二次讀回受測 HEAD SHA B 時，
+    舊版會以第二次讀的 B 通過 PR 檢核卻在 K5 印 A（rc=0）；修正後只讀一次 A，立即與 HEAD B 不符並回 3。
+    """
+    import json
+
+    core_rel = f"crates/{C2}/src/lib.rs"
+    _k3_setup(tmp_path, _k3_files())
+    sha_a = _git(tmp_path, "rev-parse", "HEAD").strip()
+    core = tmp_path / core_rel
+    core.write_text(core.read_text(encoding="utf-8").replace("let k3 = 3 + 1;", "let k3 = 3 + 2;"), encoding="utf-8")
+    _k3_commit(tmp_path)
+    sha_b = _git(tmp_path, "rev-parse", "HEAD").strip()
+    assert sha_a != sha_b
+    lcov = _k3_lcov(tmp_path, core_rel)
+    in_lin = _platform(tmp_path / "in-lin", tmp_path, "linux", lcov, commit=sha_a)
+    in_win = _platform(tmp_path / "in-win", tmp_path, "windows", lcov, commit=sha_a)
+    lin_meta, win_meta = in_lin / "meta.json", in_win / "meta.json"
+    meta_a = {lin_meta: lin_meta.read_text(encoding="utf-8"), win_meta: win_meta.read_text(encoding="utf-8")}
+    meta_b = {p: json.dumps({**json.loads(txt), "commit": sha_b}) for p, txt in meta_a.items()}
+    orig_read_text = Path.read_text
+    reads = {lin_meta: 0, win_meta: 0}
+
+    def switching_read_text(self: Path, *args, **kwargs) -> str:
+        if self in reads:
+            reads[self] += 1
+            return meta_a[self] if reads[self] == 1 else meta_b[self]
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", switching_read_text)
+    rd = tmp_path / "rd"
+    code, out = _run(_judge(tmp_path, [in_lin, in_win], None, "--base-ref", "base", "--head-ref", sha_b, "--report-dir", str(rd)), capsys)
+    assert code == 3, out
+    assert "達標" not in out
+    assert reads == {lin_meta: 1, win_meta: 1}, reads
+    assert sha_a[:12] in out and sha_b[:12] in out, out
+    j_k5 = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
+    assert j_k5["status"] == "INSUFFICIENT"
+    assert j_k5["commits"] == {"linux": sha_a, "windows": sha_a}
+
+
+
