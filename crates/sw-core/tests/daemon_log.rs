@@ -506,6 +506,17 @@ impl FsOps for FlakyFs {
             fail: self.fail.clone(),
         }))
     }
+    fn open_append_private(&self, p: &Path, mode: u32) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let (inner, size) = self.inner.open_append_private(p, mode)?;
+        Ok((
+            Box::new(FlakyAppend {
+                inner,
+                fail: self.fail.clone(),
+            }),
+            size,
+        ))
+    }
     fn file_size(&self, p: &Path) -> PalResult<Option<u64>> {
         self.inner.file_size(p)
     }
@@ -730,6 +741,16 @@ impl FsOps for GateFs {
             inner: self.inner.open_append(p)?,
             gate: self.write.clone(),
         }))
+    }
+    fn open_append_private(&self, p: &Path, mode: u32) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        let (inner, size) = self.inner.open_append_private(p, mode)?;
+        Ok((
+            Box::new(GateAppend {
+                inner,
+                gate: self.write.clone(),
+            }),
+            size,
+        ))
     }
     fn file_size(&self, p: &Path) -> PalResult<Option<u64>> {
         self.inner.file_size(p)
@@ -1534,6 +1555,10 @@ impl FsOps for RaceOpenFs {
     }
     fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
         self.inner.open_append(p)
+    }
+    fn open_append_private(&self, p: &Path, mode: u32) -> PalResult<(Box<dyn AppendFile>, u64)> {
+        self.pause_once();
+        self.inner.open_append_private(p, mode)
     }
     fn file_size(&self, p: &Path) -> PalResult<Option<u64>> {
         self.inner.file_size(p)
