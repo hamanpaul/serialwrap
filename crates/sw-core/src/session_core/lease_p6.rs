@@ -840,7 +840,7 @@ impl SessionCore {
     ///   再確認的期限照樣暫停、reboot 恢復與自動重探照樣不起跑；等它們結束的那個事件再評估（V053-f8730cc-2）。交接凍結
     ///   期間同樣延後（tick 也不跑）。
     ///
-    /// - 仍在開機週期（READY 且再確認待決，或 RECOVERING 的 reboot 恢復），尾行是 bootloader 尾行 → 依 U1／U5 立即收斂為
+    /// - 仍在開機週期（READY 且再確認待決或已以失敗結束，或 RECOVERING 的 reboot 恢復），尾行是 bootloader 尾行 → 依 U1／U5 立即收斂為
     ///   ATTACHED＋`BOOTLOADER_STUCK` 並鎖定，零 TX（不先送空 Enter：U-Boot 會重複上一個命令）。
     /// - 否則恢復確認：READY 由 `reprobe_tick` 照原條件再確認，READY 再確認的期限自此重新起算（lease 期間暫停，見
     ///   [`Self::boot_lease_holds`]、`QuietState::restart_reconfirm_deadline`）；RECOVERING 的 reboot 恢復期限同樣重新起算
@@ -866,7 +866,8 @@ impl SessionCore {
         {
             return;
         }
-        let ready_cycle = self.state == SessionState::Ready && self.quiet.pending;
+        let ready_cycle =
+            self.state == SessionState::Ready && (self.quiet.pending || self.quiet.failed);
         let recovering = self.state == SessionState::Recovering && self.reboot_recovery.is_some();
         if !(ready_cycle || recovering) {
             return;
