@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -894,13 +895,24 @@ def _deliver_file_no_overwrite(staged: Path, dest: Path) -> None:
     _rename_noreplace(staged, dest)
 
 
+def _private_stage(out_dir: Path) -> tuple[Path, Path]:
+    """建立交付 ``out_dir`` 用的暫存位置，回傳（外層私有目錄，待交付目錄）。
+
+    外層由 ``mkdtemp`` 建成 0700，完成前別人看不到內容；待交付目錄在裡面以一般 ``mkdir`` 建立，權限因此和直接
+    ``mkdir(out_dir)`` 相同（依 umask 與繼承的 ACL），交付時不必再改權限。
+    """
+    stage_root = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent))
+    stage_dir = stage_root / "payload"
+    stage_dir.mkdir()
+    return stage_root, stage_dir
+
+
 def _deliver_dir_no_overwrite(stage_dir: Path, out_dir: Path) -> None:
     """把已完成驗證的暫存目錄以一次原子、不覆寫的改名交付為 out_dir。
 
     out_dir 不先建立、不逐檔填入，也不遞迴清理：衝突時目的目錄（可能含別人的檔案）完全不動，
     中途被終止時 out_dir 名下不是不存在就是完整齊全。
     """
-    os.chmod(stage_dir, 0o755)
     _rename_noreplace(stage_dir, out_dir)
 
 
@@ -1091,7 +1103,7 @@ def prepare_rc_assets(
         raise ReleaseValidationError(f"輸出目錄已存在，拒絕覆寫：{out_dir}")
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent))
+    stage_root, stage_dir = _private_stage(out_dir)
     try:
         windows_name = _bundle_asset_name(parsed.version, "windows")
         package_linux_bundle(linux_bundle, stage_dir)
@@ -1119,7 +1131,7 @@ def prepare_rc_assets(
         _deliver_dir_no_overwrite(stage_dir, out_dir)
         return report
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def prepare_formal_assets(
@@ -1148,7 +1160,7 @@ def prepare_formal_assets(
         raise ReleaseValidationError(f"正式版輸出目錄已存在，拒絕覆寫：{out_dir}")
 
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=out_dir.parent))
+    stage_root, stage_dir = _private_stage(out_dir)
     try:
         for name in (
             _bundle_asset_name(parsed_release.version, "linux"),
@@ -1172,7 +1184,7 @@ def prepare_formal_assets(
         _deliver_dir_no_overwrite(stage_dir, out_dir)
         return report
     finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def _write_github_output(path: Path | None, values: Mapping[str, str]) -> None:
@@ -1271,7 +1283,7 @@ def backfill_command(
     raise ReleaseValidationError(f"未知的 backfill-argv 種類：{kind}")
 
 
-def _cmd_backfill_argv(args: argparse.Namespace) -> int:
+def _backfill_command_from_args(args: argparse.Namespace) -> list[str]:
     plan = resolve_backfill_plan(tag=args.tag, source_root=args.source_root)
     argv = backfill_command(
         args.kind, plan, repo_root=args.repo_root, source_root=args.source_root, out=args.out,
@@ -1281,8 +1293,28 @@ def _cmd_backfill_argv(args: argparse.Namespace) -> int:
     for item in argv:
         if "\n" in item or "\r" in item:
             raise ReleaseValidationError(f"參數不得含換行：{item!r}")
+    return argv
+
+
+def _cmd_backfill_argv(args: argparse.Namespace) -> int:
+    for item in _backfill_command_from_args(args):
         print(item)
     return 0
+
+
+def _cmd_backfill_run(args: argparse.Namespace) -> int:
+    """執行選出的命令並原樣傳回結束碼：選命令與執行在同一步，workflow 不可能只選了卻沒執行（G5）。"""
+    argv = _backfill_command_from_args(args)
+    if not argv:
+        if args.kind != "verify-symbols":
+            raise ReleaseValidationError(f"backfill-run --kind {args.kind} 沒有可執行的命令")
+        print(f"{args.tag} 沒有符號資產，不需要驗證")
+        return 0
+    program = shutil.which(argv[0])
+    if program is None:
+        raise ReleaseValidationError(f"找不到要執行的程式：{argv[0]}")
+    print("執行：" + " ".join(argv), flush=True)
+    return subprocess.run([program, *argv[1:]], check=False).returncode
 
 
 def _cmd_backfill_plan(args: argparse.Namespace) -> int:
@@ -1414,19 +1446,21 @@ def build_parser() -> argparse.ArgumentParser:
     backfill_plan.add_argument("--github-env", type=Path)
     backfill_plan.set_defaults(handler=_cmd_backfill_plan)
 
-    backfill_argv = commands.add_parser(
-        "backfill-argv", help="印出 Windows 補傳 workflow 該執行的外部命令（每行一個參數；版本規則唯一來源，G5）",
-    )
-    backfill_argv.add_argument("--kind", required=True, choices=("build", "imports", "smoke", "verify-symbols"))
-    backfill_argv.add_argument("--tag", required=True)
-    backfill_argv.add_argument("--source-root", type=Path, required=True)
-    backfill_argv.add_argument("--repo-root", type=Path, default=Path("."))
-    backfill_argv.add_argument("--out", type=Path)
-    backfill_argv.add_argument("--com0com-zip")
-    backfill_argv.add_argument("--zip-path")
-    backfill_argv.add_argument("--symbols-out")
-    backfill_argv.add_argument("--symbols-zip-path")
-    backfill_argv.set_defaults(handler=_cmd_backfill_argv)
+    for name, handler, text in (
+        ("backfill-argv", _cmd_backfill_argv, "印出 Windows 補傳 workflow 該執行的外部命令（每行一個參數；版本規則唯一來源）"),
+        ("backfill-run", _cmd_backfill_run, "選出並執行 Windows 補傳 workflow 的外部命令，傳回該命令的結束碼"),
+    ):
+        backfill = commands.add_parser(name, help=text)
+        backfill.add_argument("--kind", required=True, choices=("build", "imports", "smoke", "verify-symbols"))
+        backfill.add_argument("--tag", required=True)
+        backfill.add_argument("--source-root", type=Path, required=True)
+        backfill.add_argument("--repo-root", type=Path, default=Path("."))
+        backfill.add_argument("--out", type=Path)
+        backfill.add_argument("--com0com-zip")
+        backfill.add_argument("--zip-path")
+        backfill.add_argument("--symbols-out")
+        backfill.add_argument("--symbols-zip-path")
+        backfill.set_defaults(handler=handler)
 
     list_rc = commands.add_parser("list-rc", help="從 gh release list JSON 選出同版已發布 prerelease")
     list_rc.add_argument("--version-file", type=Path, required=True)

@@ -523,9 +523,9 @@ def test_linux_tag_job_packages_verifies_and_uploads_symbols() -> None:
 def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols(tmp_path: Path) -> None:
     job = "publish-windows-bundle"
     mkbundle = _job_step(job, "mkbundle")["run"]
-    # 符號輸出與驗證的參數由 backfill-argv 決定：workflow 傳入 -debug 路徑並執行 verify-symbols 命令。
+    # 符號輸出與驗證的參數由 backfill-run 決定：workflow 傳入 -debug 路徑並執行 verify-symbols 命令。
     assert '--symbols-out "$out-debug"' in mkbundle and '--symbols-zip-path "dist\\$name-debug.zip"' in mkbundle
-    assert "backfill-argv --kind verify-symbols" in mkbundle
+    assert "backfill-run --kind verify-symbols" in mkbundle
     out = "/tmp/b/serialwrap-0.5.3-windows-x86_64"
     src = tmp_path / "src"
     (src / "packaging" / "com0com").mkdir(parents=True)

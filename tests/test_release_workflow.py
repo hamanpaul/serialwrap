@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -414,7 +415,7 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     assert steps[0]["run"].strip() == "git config --global core.autocrlf false", "checkout 之前須關閉 autocrlf（位元組須與 Linux 一致）"
     mkbundle = _win_step("mkbundle")["run"]
     # 建包器與 imports 檢查的程式與參數由 backfill-argv 決定（G5）；這裡核對 workflow 執行它，並對實際 argv 做原有的核對。
-    assert "backfill-argv --kind build" in mkbundle and "backfill-argv --kind imports" in mkbundle
+    assert "backfill-run --kind build" in mkbundle and "backfill-run --kind imports" in mkbundle
     assert "windows-x86_64" in mkbundle
     src053 = _stage_053_source(tmp_path / "argv-src")
     repo_checkout = tmp_path / "argv-repo"
@@ -469,7 +470,7 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     assert "VERSION=" in _win_step("verify-version")["run"]
     smoke = _win_step("smoke")["run"]
     smoke_argv = _backfill_argv("smoke", "v0.5.3", src053, repo_checkout, zip_path="dist/z.zip")
-    assert "backfill-argv --kind smoke" in smoke
+    assert "backfill-run --kind smoke" in smoke
     assert smoke_argv[3].endswith("smoke-windows-bundle.ps1") and "-Zip" in smoke_argv
     setup_python = [s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@")]
     assert len(setup_python) == 1 and setup_python[0]["with"]["python-version"] == "3.12.3"
@@ -1428,8 +1429,8 @@ def test_g5_v053_backfill_enforces_v053_rules_and_workflow_routes_by_backfill_pl
     com0com_step = _win_step("download-com0com")
     assert "BACKFILL_HAS_COM0COM" in str(com0com_step.get("if", ""))
     # 建包器與 smoke 的版本分流由 backfill-argv 執行（逐版 argv 見 test_g5_backfill_argv_*）；此處核對 workflow 確實呼叫它。
-    assert "backfill-argv --kind build" in _win_step("mkbundle")["run"]
-    assert "backfill-argv --kind smoke" in _win_step("smoke")["run"]
+    assert "backfill-run --kind build" in _win_step("mkbundle")["run"]
+    assert "backfill-run --kind smoke" in _win_step("smoke")["run"]
 
 
 # ---- G5（第 2 輪）：workflow 實際執行的建包器、smoke 與最終 argv 由可執行步驟決定並逐版驗證 ----
@@ -1510,14 +1511,63 @@ def test_g5_backfill_argv_selects_builder_smoke_and_full_argv_per_version(tmp_pa
         assert verify_symbols == []
 
 
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("tag", ["v0.5.0", "v0.5.2", "v0.5.3"])
+def test_g5_backfill_run_executes_the_chosen_command_and_returns_its_exit_code(tmp_path: Path, tag: str) -> None:
+    """G5：backfill-run 真的執行選出的命令（argv 與 backfill-argv 相同），並原樣傳回結束碼；找不到程式即失敗。"""
+    src = _stage_053_source(tmp_path) if tag == "v0.5.3" else _extract_git_tag_tree(tag, tmp_path / f"src-{tag}")
+    repo = tmp_path / "repo-checkout"
+    fakebin, log = tmp_path / "bin", tmp_path / "calls.log"
+    fakebin.mkdir()
+    for name in ("pwsh", "python"):
+        exe = fakebin / name
+        exe.write_text(f'#!/bin/sh\nfor a in "{name}" "$@"; do printf "%s\\n" "$a"; done > "{log}"\nexit "$FAKE_RC"\n', encoding="utf-8")
+        exe.chmod(0o755)
+    kinds = {
+        "build": {"out": str(tmp_path / "o"), "com0com_zip": "c0c.zip", "zip_path": "dist/b.zip", "symbols_out": "s", "symbols_zip_path": "dist/s.zip"},
+        "imports": {"out": str(tmp_path / "o")},
+        "smoke": {"zip_path": "dist/b.zip"},
+        "verify-symbols": {"zip_path": "dist/b.zip", "symbols_zip_path": "dist/s.zip"},
+    }
+
+    def run(kind: str, extra: dict[str, str], *, rc: int, path: str) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(REPO_ROOT / "scripts/rust/release_assets.py"), "backfill-run", "--kind", kind, "--tag", tag,
+               "--source-root", str(src), "--repo-root", str(repo)]
+        for key, value in extra.items():
+            cmd.extend([f"--{key.replace('_', '-')}", value])
+        return subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False,
+                              env={**os.environ, "PATH": path, "FAKE_RC": str(rc)})
+
+    for kind, extra in kinds.items():
+        expected = _backfill_argv(kind, tag, src, repo, **extra)
+        for rc in (0, 7):
+            log.unlink(missing_ok=True)
+            res = run(kind, extra, rc=rc, path=f"{fakebin}:{os.environ['PATH']}")
+            if not expected:
+                assert kind == "verify-symbols" and tag != "v0.5.3"
+                assert res.returncode == 0 and not log.exists(), res.stderr
+                continue
+            assert res.returncode == rc, (kind, res.stdout + res.stderr)
+            assert log.read_text(encoding="utf-8").splitlines() == expected, kind
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    missing = run("smoke", kinds["smoke"], rc=0, path=str(empty))
+    assert missing.returncode != 0 and "找不到要執行的程式" in missing.stdout + missing.stderr
+
+
 @pytest.mark.memory_only
 def test_g5_workflow_build_and_smoke_steps_run_the_argv_chosen_by_backfill_argv() -> None:
-    """G5（第 2 輪）：workflow 的建包、imports 檢查、smoke 步驟實際執行 backfill-argv 的輸出，不再內嵌版本分支與腳本路徑。"""
+    """G5：建包、imports 檢查、smoke 與符號驗證各由一行 backfill-run 選出並執行，下一行就檢查結束碼；不得只選命令（backfill-argv）
+    而把執行留給另一行，也不再內嵌版本分支與腳本路徑。"""
     build = _win_step("mkbundle")["run"]
     smoke = _win_step("smoke")["run"]
-    for kind in ("build", "imports", "verify-symbols"):
-        assert f"backfill-argv --kind {kind}" in build, kind
-    assert "backfill-argv --kind smoke" in smoke
-    for text in (build, smoke):
+    for text, kinds in ((build, ("build", "imports", "verify-symbols")), (smoke, ("smoke",))):
+        lines = [line.strip() for line in text.splitlines()]
+        for kind in kinds:
+            at = [n for n, line in enumerate(lines) if line.startswith(f"python scripts/rust/release_assets.py backfill-run --kind {kind} ")]
+            assert len(at) == 1, (kind, at)
+            assert lines[at[0] + 1] == "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", kind
+        assert "backfill-argv" not in text
         assert "mkbundle-windows.ps1" not in text and "smoke-windows-bundle.ps1" not in text
         assert "BACKFILL_HAS_COM0COM" not in text and "BACKFILL_USE_SOURCE_SCRIPTS" not in text

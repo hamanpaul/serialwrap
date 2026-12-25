@@ -475,8 +475,8 @@ def test_every_release_bundle_build_explicitly_selects_stage2() -> None:
     linux = "\n".join(step.get("run", "") for step in jobs["publish-linux-bundle"]["steps"])
     windows = "\n".join(step.get("run", "") for step in jobs["publish-windows-bundle"]["steps"])
     assert "mkbundle.sh --release-bundle --stage 2" in linux
-    # Windows 建包命令由 backfill-argv 組出（含 -Stage 2，見 test_g5_backfill_argv_*）；workflow 必須實際呼叫它。
-    assert "backfill-argv --kind build" in windows
+    # Windows 建包命令由 backfill-run 選出並執行（含 -Stage 2，見 test_g5_backfill_argv_*）；workflow 必須實際呼叫它。
+    assert "backfill-run --kind build" in windows
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1400,6 +1400,24 @@ def test_g1_directory_is_delivered_by_one_atomic_noreplace_rename(
     release_assets.prepare_rc_assets(**kwargs)
     assert all(names == [] for names in seen), f"逐檔交付時目的目錄已公開部分檔案：{seen}"
     assert (out / "SHA256SUMS").is_file()
+    assert [p.name for p in out.parent.iterdir() if p.name.startswith(".assets.tmp.")] == [], "外層暫存目錄須清掉"
+
+
+@pytest.mark.posix_only
+@pytest.mark.memory_only
+@pytest.mark.parametrize("umask", [0o077, 0o022, 0o027])
+def test_g1_delivered_directory_mode_follows_umask(tmp_path: Path, umask: int) -> None:
+    """交付目錄的權限和同一位置直接 mkdir 相同：umask 077 時不得變成其他帳號可列舉。"""
+    out = tmp_path / "assets"
+    kwargs = _rc_prepare_kwargs(tmp_path, out)
+    old = os.umask(umask)
+    try:
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        release_assets.prepare_rc_assets(**kwargs)
+    finally:
+        os.umask(old)
+    assert oct(out.stat().st_mode & 0o7777) == oct(plain.stat().st_mode & 0o7777)
 
 
 @pytest.mark.memory_only
