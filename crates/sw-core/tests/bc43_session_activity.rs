@@ -464,11 +464,22 @@ fn hot_replug_keeps_console_fields_and_publishes_path_and_rx_once_port_is_open()
     assert_eq!(s["rx_rate_bps"], PyValue::Int(PyInt::Small(0)));
 }
 
-/// `device release` 會關閉全部 console，之後 `device attach` 重新接上時，開埠後就公開新的連線欄位。
+/// `device release` 會關閉沒有人開著的 console，之後 `device attach` 重新接上時，開埠後就公開新的連線欄位。
 #[test]
 fn device_attach_after_release_publishes_connection_fields_once_port_is_open() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     ready_with_sentinel(&mut h);
+    // issue 329（BC-39 L1）：有人開著或持有者未知的 console 在 release 時保留；本案例驗「全部關閉後重建」，
+    // 故先讓哨兵過了寬限期、掃描確認沒有人開著。
+    h.advance(Duration::from_secs(3));
+    let now = sw_pal::traits::Clock::mono_ns(&*h.clock);
+    h.feed(ControlEvent::ConsoleScan {
+        scan: sw_core::human_console::ConsoleScanSnapshot {
+            held: Some(Default::default()),
+            taken_at: now,
+        },
+        source: sw_core::human_console::ScanSource::Rpc,
+    });
     let (_released, _) = h.rpc_deferred(SessionRequest::Release {
         source: "cli".into(),
         reason: PyValue::Null,
