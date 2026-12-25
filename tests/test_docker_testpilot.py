@@ -1319,15 +1319,30 @@ def test_p1_con_busy_completes_line_before_interactive_open_for_bc27(monkeypatch
 @pytest.mark.core_portable
 @pytest.mark.memory_only
 def test_p1_ho_cycle_waits_for_external_holder_pid_exit(monkeypatch: pytest.MonkeyPatch):
-    """p1-ho-cycle 結束外部 minicom 時必須等 pane_pid 實際退出，不寫死 sleep(2)。"""
+    """p1-ho-cycle 結束外部 minicom 時必須以真實等待函式等到持有 tty 的 PID 退出（T5：不 mock 等待函式）。"""
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
     from realhw.cases import p1_handoff  # noqa: PLC0415
 
-    assert hasattr(p1_handoff, "_wait_pid_exit")
-    waited: list[str] = []
-    monkeypatch.setattr(p1_handoff.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(p1_handoff, "_wait_pid_exit", lambda pid, timeout_s=10.0: waited.append(pid))
+    clock = [0.0]
+    killed_at: list[float] = []
+    attach_times: list[float] = []
+    monkeypatch.setattr(p1_handoff.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_handoff.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    pane_pid, holder_pid = 42400, 42424
+
+    def fake_state(pid: int) -> str | None:
+        if not killed_at:
+            return "S" if pid in (pane_pid, holder_pid) else None
+        if pid == pane_pid:
+            return None
+        if pid == holder_pid:
+            return "S" if (clock[0] - killed_at[0]) < 2.6 else None
+        return None
+
+    monkeypatch.setattr(p1_handoff, "_read_ppid_map", lambda: {pane_pid: 1, holder_pid: pane_pid})
+    monkeypatch.setattr(p1_handoff, "_pid_state", fake_state)
 
     class FakeTmux:
         def name(self, tag: str) -> str:
@@ -1337,34 +1352,35 @@ def test_p1_ho_cycle_waits_for_external_holder_pid_exit(monkeypatch: pytest.Monk
             pass
 
         def pane_pid(self, _ses: str) -> str:
-            return "42424"
+            return str(pane_pid)
 
         def kill(self, _ses: str) -> None:
-            pass
+            killed_at.append(clock[0])
 
-    attach_calls = 0
-    released = False
+    released = [False]
 
     class FakeSw:
         def session(self, com: str) -> dict[str, Any]:
-            st = "RELEASED" if (com == "COM1" and released and attach_calls < 2) else "READY"
-            return {"attached_real_path": "/dev/pts/9", "state": st}
+            st = "RELEASED" if (com == "COM1" and released[0]) else "READY"
+            return {"attached_real_path": "/nonexistent/pts9", "state": st}
 
         def run(self, *args: str) -> dict[str, Any]:
-            nonlocal attach_calls, released
             if args[:2] == ("device", "release"):
-                released = True
+                released[0] = True
                 return {"ok": True}
             if args[:2] == ("device", "attach"):
-                attach_calls += 1
-                if attach_calls == 1:
-                    return {"ok": False, "error_code": "DEVICE_STILL_HELD"}
-                released = False
+                if "--force" in args:
+                    released[0] = False
+                    return {"ok": True}
+                attach_times.append(clock[0])
+                if fake_state(holder_pid) is not None:
+                    return {"ok": False, "error_code": "DEVICE_STILL_HELD", "pids": [holder_pid], "holder_unknown": False}
+                released[0] = False
                 return {"ok": True}
             return {"ok": True}
 
-        def wait_state(self, _com: str, _want: str, timeout_s: float = 60.0) -> bool:
-            return True
+        def wait_state(self, com: str, want: str, timeout_s: float = 60.0) -> bool:
+            return self.session(com).get("state") == want
 
     ctx = SimpleNamespace(
         cfg={"timeouts": {"ready_wait_s": 5}},
@@ -1373,8 +1389,8 @@ def test_p1_ho_cycle_waits_for_external_holder_pid_exit(monkeypatch: pytest.Monk
         note=lambda *_a: None,
     )
     res = p1_handoff.p1_ho_cycle(ctx)
-    assert res.verdict == "PASS"
-    assert waited == ["42424"], waited
+    assert res.verdict == "PASS", res
+    assert len(attach_times) == 2 and killed_at and (attach_times[1] - killed_at[0]) >= 2.6, (killed_at, attach_times)
 
 
 # ---------------------------------------------------------------- 8. 第二輪審查回歸測試（V053-dab4b0c-1～7）

@@ -642,3 +642,263 @@ def test_v053_dab4b0c_5_shell_prompt_matcher_covers_real_boards(line: str, expec
     from realhw.cases import p1_console
 
     assert bool(p1_console._SHELL_PROMPT_LINE_RE.match(line)) is expected
+
+
+# ---------------------------------------------------------------- v0.5.3 第二輪審查回歸（V053-dab4b0c-6：p1-ho-cycle）
+
+
+@pytest.mark.core_portable
+def test_v053_dab4b0c_6_p1_ho_cycle_waits_for_actual_tty_holder_after_pane_exits(tmp_path, monkeypatch):
+    """V053-dab4b0c-6／T3／T5：pane PID（sh）先退出、真正持有 tty 的子行程（minicom）延後 3s 才退出；不 mock 等待函式本身。"""
+    from realhw.cases import p1_handoff
+
+    clock = [0.0]
+    killed_at: list[float] = []
+    attach_times: list[float] = []
+
+    monkeypatch.setattr(p1_handoff.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_handoff.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    pane_pid = 1000
+    holder_pid = 1005
+    bystander_pid = 9999
+
+    def proc_state(pid: int) -> str | None:
+        if pid == bystander_pid:
+            return "S"
+        if not killed_at:
+            return "S" if pid in (pane_pid, holder_pid) else None
+        dt = clock[0] - killed_at[0]
+        if pid == pane_pid:
+            return None  # pane shell 立刻退出
+        if pid == holder_pid:
+            if dt < 3.0:
+                return "S"  # minicom 尚在關閉 tty
+            if dt < 3.4:
+                return "Z"  # zombie：fd 已關
+            return None
+        return None
+
+    def fake_ppid_map() -> dict[int, int]:
+        if not killed_at:
+            return {pane_pid: 1, holder_pid: pane_pid, bystander_pid: 1}
+        return {holder_pid: 1, bystander_pid: 1} if proc_state(holder_pid) is not None else {bystander_pid: 1}
+
+    def fake_kill(pid: int, sig: int) -> None:
+        assert sig == 0
+        if proc_state(pid) is None:
+            raise ProcessLookupError(3, "No such process")
+
+    monkeypatch.setattr(p1_handoff.os, "kill", fake_kill)
+    if hasattr(p1_handoff, "_read_ppid_map"):
+        monkeypatch.setattr(p1_handoff, "_read_ppid_map", fake_ppid_map)
+    if hasattr(p1_handoff, "_pid_state"):
+        monkeypatch.setattr(p1_handoff, "_pid_state", proc_state)
+
+    class FakeTmux:
+        def name(self, tag: str) -> str:
+            return f"ses-{tag}"
+
+        def new(self, _ses: str, _cmd: str) -> None:
+            pass
+
+        def pane_pid(self, _ses: str) -> str:
+            return str(pane_pid)
+
+        def kill(self, _ses: str) -> None:
+            killed_at.append(clock[0])
+
+    released = [False]
+    attach_calls = [0]
+
+    class FakeSw:
+        def session(self, com: str) -> dict:
+            st = "RELEASED" if (com == "COM1" and released[0]) else "READY"
+            return {"attached_real_path": "/nonexistent/fake-tty-com1", "state": st}
+
+        def run(self, *args: str) -> dict:
+            if args[:2] == ("device", "release"):
+                released[0] = True
+                return {"ok": True}
+            if args[:2] == ("device", "attach"):
+                attach_calls[0] += 1
+                attach_times.append(clock[0])
+                if "--force" in args:
+                    released[0] = False
+                    return {"ok": True}
+                # 只要真正持有 tty 的 holder_pid 仍存活（非 zombie），daemon 就會回 DEVICE_STILL_HELD
+                if proc_state(holder_pid) not in (None, "Z"):
+                    return {
+                        "ok": False,
+                        "error_code": "DEVICE_STILL_HELD",
+                        "pids": [holder_pid],
+                        "holder_unknown": False,
+                    }
+                released[0] = False
+                return {"ok": True}
+            return {"ok": True}
+
+        def wait_state(self, com: str, want: str, timeout_s: float = 60.0) -> bool:
+            return self.session(com).get("state") == want
+
+    ctx = SimpleNamespace(
+        cfg={"timeouts": {"ready_wait_s": 5}},
+        tmux=FakeTmux(),
+        sw=FakeSw(),
+        note=lambda name, content: (tmp_path / name).write_text(content, encoding="utf-8") and name,
+    )
+    res = p1_handoff.p1_ho_cycle(ctx)
+    assert res.verdict == "PASS", res
+    assert attach_calls[0] == 2, attach_calls
+    assert killed_at and (attach_times[1] - killed_at[0]) >= 3.0, (killed_at, attach_times)
+
+
+@pytest.mark.core_portable
+def test_v053_dab4b0c_6_p1_ho_cycle_timeout_reports_still_alive_holder_pid(tmp_path, monkeypatch):
+    """V053-dab4b0c-6／T3：外部持有者逾時未退出時，必須明確 FAIL 並報出仍在的 PID，不得送出第二次 attach。"""
+    from realhw.cases import p1_handoff
+
+    clock = [0.0]
+    monkeypatch.setattr(p1_handoff.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_handoff.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    pane_pid = 2000
+    holder_pid = 2005
+    killed = [False]
+
+    def proc_state(pid: int) -> str | None:
+        if pid == pane_pid:
+            return None if killed[0] else "S"
+        if pid == holder_pid:
+            return "S"  # 永遠不退出
+        return None
+
+    if hasattr(p1_handoff, "_read_ppid_map"):
+        monkeypatch.setattr(p1_handoff, "_read_ppid_map", lambda: {pane_pid: 1, holder_pid: pane_pid})
+    if hasattr(p1_handoff, "_pid_state"):
+        monkeypatch.setattr(p1_handoff, "_pid_state", proc_state)
+    monkeypatch.setattr(
+        p1_handoff.os,
+        "kill",
+        lambda pid, sig: None if proc_state(pid) is not None else (_ for _ in ()).throw(ProcessLookupError()),
+    )
+
+    class FakeTmux:
+        def name(self, tag: str) -> str: return f"ses-{tag}"
+        def new(self, _ses: str, _cmd: str) -> None: pass
+        def pane_pid(self, _ses: str) -> str: return str(pane_pid)
+        def kill(self, _ses: str) -> None: killed[0] = True
+
+    released = [False]
+    non_force_attaches = [0]
+
+    class FakeSw:
+        def session(self, com: str) -> dict:
+            st = "RELEASED" if (com == "COM1" and released[0]) else "READY"
+            return {"attached_real_path": "/nonexistent/fake-tty-com1", "state": st}
+
+        def run(self, *args: str) -> dict:
+            if args[:2] == ("device", "release"):
+                released[0] = True
+                return {"ok": True}
+            if args[:2] == ("device", "attach"):
+                if "--force" in args:
+                    released[0] = False
+                    return {"ok": True}
+                non_force_attaches[0] += 1
+                return {"ok": False, "error_code": "DEVICE_STILL_HELD", "pids": [holder_pid], "holder_unknown": False}
+            return {"ok": True}
+
+        def wait_state(self, com: str, want: str, timeout_s: float = 60.0) -> bool:
+            return self.session(com).get("state") == want
+
+    ctx = SimpleNamespace(
+        cfg={"timeouts": {"ready_wait_s": 5}},
+        tmux=FakeTmux(),
+        sw=FakeSw(),
+        note=lambda name, content: (tmp_path / name).write_text(content, encoding="utf-8") and name,
+    )
+    res = p1_handoff.p1_ho_cycle(ctx)
+    assert res.verdict == "FAIL", res
+    assert res.reason_code == "holder_exit_timeout", res
+    assert str(holder_pid) in res.reason, res
+    assert non_force_attaches[0] == 1, f"holder 逾時仍在時不得繼續第二次 attach：{non_force_attaches}"
+
+
+@pytest.mark.core_portable
+def test_v053_dab4b0c_6_p1_ho_cycle_empty_pids_falls_back_to_pane_tree_and_fails_if_unknown(tmp_path, monkeypatch):
+    """V053-dab4b0c-6／T3：DEVICE_STILL_HELD 未帶 pids 時改等整個 pane 行程樹；兩者皆空則 fail-closed 不得固定 sleep。"""
+    from realhw.cases import p1_handoff
+
+    clock = [0.0]
+    monkeypatch.setattr(p1_handoff.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_handoff.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    # 情境 A：pids=[] 但 pane_tree 有子行程 3005，3000 先退、3005 延後 2s 退 → 仍等 3005 後 PASS
+    killed_at: list[float] = []
+    attach_times: list[float] = []
+
+    def state_a(pid: int) -> str | None:
+        if not killed_at:
+            return "S" if pid in (3000, 3005) else None
+        if pid == 3000:
+            return None
+        if pid == 3005:
+            return "S" if (clock[0] - killed_at[0]) < 2.0 else None
+        return None
+
+    if hasattr(p1_handoff, "_read_ppid_map"):
+        monkeypatch.setattr(p1_handoff, "_read_ppid_map", lambda: {3000: 1, 3005: 3000})
+    if hasattr(p1_handoff, "_pid_state"):
+        monkeypatch.setattr(p1_handoff, "_pid_state", state_a)
+    monkeypatch.setattr(
+        p1_handoff.os,
+        "kill",
+        lambda pid, sig: None if state_a(pid) is not None else (_ for _ in ()).throw(ProcessLookupError()),
+    )
+
+    class TmuxA:
+        def name(self, tag: str) -> str: return f"ses-{tag}"
+        def new(self, _ses: str, _cmd: str) -> None: pass
+        def pane_pid(self, _ses: str) -> str: return "3000"
+        def kill(self, _ses: str) -> None: killed_at.append(clock[0])
+
+    released = [False]
+
+    class SwA:
+        def session(self, com: str) -> dict:
+            return {"attached_real_path": "/nonexistent/tty", "state": "RELEASED" if (com == "COM1" and released[0]) else "READY"}
+        def run(self, *args: str) -> dict:
+            if args[:2] == ("device", "release"):
+                released[0] = True
+                return {"ok": True}
+            if args[:2] == ("device", "attach"):
+                if "--force" in args:
+                    released[0] = False
+                    return {"ok": True}
+                attach_times.append(clock[0])
+                if state_a(3005) is not None:
+                    return {"ok": False, "error_code": "DEVICE_STILL_HELD", "pids": [], "holder_unknown": True}
+                released[0] = False
+                return {"ok": True}
+            return {"ok": True}
+        def wait_state(self, com: str, want: str, timeout_s: float = 60.0) -> bool:
+            return self.session(com).get("state") == want
+
+    ctx_a = SimpleNamespace(cfg={"timeouts": {"ready_wait_s": 5}}, tmux=TmuxA(), sw=SwA(), note=lambda *_a: None)
+    res_a = p1_handoff.p1_ho_cycle(ctx_a)
+    assert res_a.verdict == "PASS", res_a
+    assert killed_at and (attach_times[1] - killed_at[0]) >= 2.0, (killed_at, attach_times)
+
+    # 情境 B：pids=[] 且 pane_pid="" → 無法識別任何持有者 PID，直接 fail-closed
+    class TmuxEmpty(TmuxA):
+        def pane_pid(self, _ses: str) -> str: return ""
+
+    killed_at.clear()
+    released[0] = False
+    attach_times.clear()
+    ctx_b = SimpleNamespace(cfg={"timeouts": {"ready_wait_s": 5}}, tmux=TmuxEmpty(), sw=SwA(), note=lambda *_a: None)
+    res_b = p1_handoff.p1_ho_cycle(ctx_b)
+    assert res_b.verdict == "FAIL", res_b
+    assert res_b.reason_code == "holder_pid_unknown", res_b
+    assert len(attach_times) == 1, attach_times
