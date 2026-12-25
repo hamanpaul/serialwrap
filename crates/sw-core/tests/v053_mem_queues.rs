@@ -262,3 +262,178 @@ fn m1_mixed_lane_priority_order_unchanged() {
     }
     assert_eq!(order, ["c20", "c21", "c10", "c11", "d1", "d2"]);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// M2：按需成長、上限不變、用完歸還
+// ---------------------------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+use sw_pal::clock::posix::NativeClock;
+#[cfg(windows)]
+use sw_pal::clock::windows::NativeClock;
+
+/// 依賴 RX（epoch 1、rx_seq 100）的登入結果：在 current_epoch 為 1、processed 未到 100 時進入 stash／pending／deferred。
+fn dependent(n: u64) -> ControlEvent {
+    ControlEvent::LoginFinished {
+        epoch: 1,
+        fsm_gen: n,
+        result: sw_core::login_fsm::LoginOutcome::Ready,
+        after_rx_seq: Some(100),
+    }
+}
+
+/// 以實際時鐘收到期限為止（依賴未就緒的事件被收進暫存佇列；期限到回 `None`）。回傳期間取出的項目數。
+fn absorb_until_idle(mb: &mut Mailbox, ms: u64) -> usize {
+    let clock = NativeClock;
+    let mut n = 0;
+    while mb
+        .recv_next((1, 0), Some(1), Some(clock.mono_ns() + ms * 1_000_000), &clock)
+        .is_some()
+    {
+        n += 1;
+    }
+    n
+}
+
+/// M2：建立 mailbox 時 data 佇列不預先配置 1024 格（修正前約 82 KB）；control／safety 已是指標格（M1）。
+#[test]
+fn m2_mailbox_data_lane_not_preallocated() {
+    let (bytes, mb) = measure(|| Mailbox::new(MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP));
+    assert!(
+        bytes <= 16 * 1024,
+        "Mailbox::new({MAILBOX_CONTROL_CAP}, {MAILBOX_DATA_CHUNKS_CAP}) 配置 {bytes} bytes，應 ≤ 16 KB（data 佇列按需成長）"
+    );
+    drop(mb);
+}
+
+/// M2：data 佇列 0 → 上限 → 0 的配置量：填滿時成長、上限一格不多；全部取出後歸還到建立時的水準（最多留兩個區塊）。
+#[test]
+fn m2_data_lane_grows_to_cap_and_returns_capacity() {
+    let clock = FakeClock::at(0, 0);
+    let (_, mut mb) = measure(|| Mailbox::new(MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP));
+    let data = mb.data_sender();
+    let base = live();
+    for i in 1..=MAILBOX_DATA_CHUNKS_CAP as u64 {
+        data.try_send(rx_chunk(1, i)).expect("上限內應可排入");
+    }
+    let full = live() - base;
+    let payload = (MAILBOX_DATA_CHUNKS_CAP * std::mem::size_of::<DataEvent>()) as isize;
+    assert!(full >= payload, "填滿 {MAILBOX_DATA_CHUNKS_CAP} 筆後應配置至少 {payload} bytes，實際 {full}");
+    assert!(
+        matches!(data.try_send(rx_chunk(1, 9999)), Err(TrySendError::Full(DataEvent::UartRxChunk { rx_seq: 9999, .. }))),
+        "上限後一筆應回 Full 並帶回原事件"
+    );
+    for i in 1..=MAILBOX_DATA_CHUNKS_CAP as u64 {
+        let item = recv(&mut mb, &*clock).expect("應取得 data");
+        assert_eq!(data_seq(&item), Some(i), "FIFO");
+    }
+    let after = live() - base;
+    assert!(after <= 8 * 1024, "全部取出後應歸還容量，仍多 {after} bytes（填滿時 {full}）");
+    // 歸還後可再成長到上限（不會因歸還而縮小上限）。
+    for i in 1..=MAILBOX_DATA_CHUNKS_CAP as u64 {
+        data.try_send(rx_chunk(2, i)).expect("歸還後上限內仍應可排入");
+    }
+    assert!(matches!(data.try_send(rx_chunk(2, 0)), Err(TrySendError::Full(_))));
+}
+
+/// M2：data 佇列上限前後一格與滿載時送出端的行為（Full／Timeout 帶回原事件、騰出一格後可送、關閉後 Disconnected）。
+#[test]
+fn m2_data_lane_full_behaviour_unchanged() {
+    let clock = FakeClock::at(0, 0);
+    let mut mb = Mailbox::new(MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP);
+    let data = mb.data_sender();
+    for i in 1..MAILBOX_DATA_CHUNKS_CAP as u64 {
+        data.try_send(rx_chunk(1, i)).unwrap();
+    }
+    assert!(!data.is_full(), "上限前一格不應滿");
+    data.try_send(rx_chunk(1, MAILBOX_DATA_CHUNKS_CAP as u64)).expect("第 1024 筆應可排入");
+    assert!(data.is_full(), "第 1024 筆後應滿");
+    let t0 = Instant::now();
+    match data.send_timeout(rx_chunk(1, 7777), Duration::from_millis(60)) {
+        Err(SendTimeoutError::Timeout(DataEvent::UartRxChunk { rx_seq: 7777, .. })) => {}
+        _ => panic!("滿載 send_timeout 應回 Timeout 並帶回原事件"),
+    }
+    assert!(t0.elapsed() >= Duration::from_millis(50), "滿載 send_timeout 應等到期限");
+
+    // 另一個執行緒卡在滿載；取出一筆後它應立即送出（不等到期限）。
+    let blocked = data.clone();
+    let waiter = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let r = blocked.send_timeout(rx_chunk(1, 1025), Duration::from_secs(10));
+        (r.is_ok(), t0.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(data_seq(&recv(&mut mb, &*clock).unwrap()), Some(1));
+    let (sent, waited) = waiter.join().unwrap();
+    assert!(sent, "騰出一格後卡住的送出端應送出");
+    assert!(waited < Duration::from_secs(5), "不應等到期限：{waited:?}");
+    assert!(data.is_full());
+
+    // 卡在滿載的送出端在 mailbox 關閉時立即回 Disconnected。
+    let blocked = data.clone();
+    let waiter = std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let r = blocked.send_timeout(rx_chunk(1, 4242), Duration::from_secs(10));
+        (matches!(r, Err(SendTimeoutError::Disconnected(DataEvent::UartRxChunk { rx_seq: 4242, .. }))), t0.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    drop(mb);
+    let (disconnected, waited) = waiter.join().unwrap();
+    assert!(disconnected, "mailbox 關閉後卡住的送出端應回 Disconnected");
+    assert!(waited < Duration::from_secs(5), "不應等到 10 s 期限：{waited:?}");
+    assert!(matches!(
+        data.try_send(rx_chunk(1, 1)),
+        Err(TrySendError::Disconnected(DataEvent::UartRxChunk { rx_seq: 1, .. }))
+    ));
+}
+
+/// M2：`deferred_control` 0 → 上限 → 0：建立時不預留；依賴事件超過 stash＋pending 才成長，上限仍是 256（滿了之後
+/// control lane 不再被讀取、再送 256 筆後回 Full）；依賴全部釋放後把多出的容量還回去。
+#[test]
+fn m2_deferred_control_grows_to_cap_and_returns_capacity() {
+    let mut mb = Mailbox::new(MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP);
+    assert_eq!(mb.deferred_control_for_test(), (0, 0), "建立時不預留 deferred 容量");
+    let ctl = mb.control_sender();
+    let stash = sw_core::resources::MAILBOX_STASH_MAX;
+
+    // 先送 stash＋pending 的量：不應動到 deferred。
+    for n in 0..(stash + 1) as u64 {
+        ctl.try_send(dependent(n)).unwrap();
+    }
+    assert_eq!(absorb_until_idle(&mut mb, 30), 0, "依賴未就緒不應回傳");
+    assert_eq!(mb.deferred_control_for_test(), (0, 0), "stash 與 pending 還有空位時不動 deferred");
+
+    // 再送滿 deferred 的上限。
+    let mut sent = stash + 1;
+    while sent < stash + 1 + MAILBOX_CONTROL_CAP {
+        for _ in 0..MAILBOX_CONTROL_CAP.min(stash + 1 + MAILBOX_CONTROL_CAP - sent) {
+            ctl.try_send(dependent(sent as u64)).unwrap();
+            sent += 1;
+        }
+        assert_eq!(absorb_until_idle(&mut mb, 30), 0);
+    }
+    let (len, cap) = mb.deferred_control_for_test();
+    assert_eq!(len, MAILBOX_CONTROL_CAP, "deferred 上限 256");
+    assert!(cap >= MAILBOX_CONTROL_CAP);
+
+    // deferred 滿載後 control lane 不再被讀取：lane 再收 256 筆後回 Full（與修正前相同的阻塞點）。
+    for _ in 0..MAILBOX_CONTROL_CAP {
+        ctl.try_send(dependent(sent as u64)).unwrap();
+        sent += 1;
+    }
+    assert_eq!(absorb_until_idle(&mut mb, 30), 0);
+    assert_eq!(mb.deferred_control_for_test().0, MAILBOX_CONTROL_CAP, "deferred 不得超過上限");
+    assert!(matches!(ctl.try_send(tick_count(1)), Err(TrySendError::Full(_))), "lane 滿載應回 Full");
+
+    // 換 epoch：舊 epoch 依賴立即釋放；全部取出（不得丟棄）。
+    let clock = NativeClock;
+    let mut released = 0;
+    while let Some(item) = mb.recv_next((1, 0), Some(2), Some(clock.mono_ns() + 30_000_000), &clock) {
+        assert!(matches!(item, MailboxItem::Control(ControlEvent::LoginFinished { .. })));
+        released += 1;
+    }
+    assert_eq!(released, sent, "所有依賴事件都應被取出");
+    let (len, cap) = mb.deferred_control_for_test();
+    assert_eq!(len, 0);
+    assert!(cap <= sw_core::resources::MAILBOX_STASH_MAX, "依賴釋放後應歸還 deferred 容量，仍配置 {cap} 格");
+}

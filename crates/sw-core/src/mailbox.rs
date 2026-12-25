@@ -523,6 +523,12 @@ impl Mailbox {
         !self.safety_rx.is_empty() || !self.control_rx.is_empty() || !self.drain_barriers.is_empty() || !self.stopped.is_empty()
     }
 
+    /// 測試用（0.5.3 D1 M2）：依賴 RX 的延伸佇列 `deferred_control` 目前的筆數與已配置的格數。
+    #[cfg(feature = "test-fakes")]
+    pub fn deferred_control_for_test(&self) -> (usize, usize) {
+        (self.deferred_control.len(), self.deferred_control.capacity())
+    }
+
     /// 測試用：包含 lane channel 與 mailbox 內部暫存佇列的完整待處理狀態。
     #[cfg(feature = "test-fakes")]
     pub fn has_pending_for_test(&self) -> bool {
