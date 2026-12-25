@@ -1900,6 +1900,12 @@ def test_v053_dab4b0c_2_t2_per_shard_and_topo_identity_conditions(tmp_path: Path
     }
     if include_topo_map:
         rm_doc["topology_subjects"] = {"rm-topo-direct": topo_subj}
+        rm_doc["topology_profiles"] = {"rm-topo-direct": {
+            "profiles_source": "bundle:py",
+            "profiles_tree_sha256": profiles_sha,
+            "effective_profile_source": "generated:func-test/lib/daemon_harness.py",
+            "effective_profile_sha256": "e" * 64,
+        }}
     sub_rm = tmp_path / "rm-topo-results.json"
     sub_rm.write_text(json.dumps(rm_doc), encoding="utf-8")
 
@@ -1979,8 +1985,9 @@ def _make_python_launcher_bundle(root: Path, *, version: str = "0.5.3") -> tuple
 
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
+@pytest.mark.parametrize("scenario", ["ok", "no_profile_dir_in_cmdline", "no_generated_profile", "shipped_profiles_mismatch"])
 def test_v053_dab4b0c_3_python_launcher_rm_topo_flows_runtime_sha_to_aggregate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ):
     """V053-dab4b0c-3：ok_launcher 實測 runtime_sha256 從 remote_tunnel_test.sh 一路傳到 run_rm_topo 與最終彙整 PASS。"""
     import base64
@@ -1998,7 +2005,19 @@ def test_v053_dab4b0c_3_python_launcher_rm_topo_flows_runtime_sha_to_aggregate(
     host_py_fake_sha = "1" * 64  # 與 LAUNCHER_SHA256 刻意不同
     cmdline_b64 = base64.b64encode(
         b"/opt/sw-bundle/py/bin/python3\x00-I\x00-B\x00/opt/sw-bundle/py/serialwrapd.py\x00"
+        + (b"" if scenario == "no_profile_dir_in_cmdline" else b"--profile-dir\x00/tmp/sw-harness/config/profiles\x00")
     ).decode("ascii")
+    # V053-5d631ff-2：候選包自帶出貨 profiles，manifest 宣告其樹摘要；容器內 daemon 另有生成的 func-test.yaml。
+    from sw_core import release_manifest as sw_manifest  # noqa: PLC0415
+
+    shipped = bundle / "py" / "sw_core" / "assets" / "profiles"
+    shipped.mkdir(parents=True)
+    (shipped / "default.yaml").write_text("defaults: {}\nprofiles: {}\n", encoding="utf-8")
+    shipped_sha = sw_manifest.tree_sha256(str(shipped))
+    declared_sha = "0" * 64 if scenario == "shipped_profiles_mismatch" else shipped_sha
+    manifest["components"]["assets"] = {"profiles_sha256": declared_sha}
+    (bundle / "release-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    effective_sha = "9" * 64
 
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
@@ -2015,6 +2034,9 @@ if args[0] == "exec":
         sys.exit(0)
     if "cat " in joined and "/sw-uart.env" in joined:
         print("export SERIALWRAP_RUN_DIR=/tmp/run")
+        sys.exit(0)
+    if "sha256sum -- *" in joined:
+        print("{effective_sha}  {'other.yaml' if scenario == 'no_generated_profile' else 'func-test.yaml'}")
         sys.exit(0)
     if "readlink /proc/88/exe" in joined:
         print({host_py!r})
@@ -2074,10 +2096,27 @@ sys.exit(0)
     ])
     assert rc_rm == 0
     sub_doc = json.loads((out_dir / "rm-topo-results.json").read_text(encoding="utf-8"))
+    if scenario != "ok":
+        # 量不到實際生效的 profiles、或出貨 profiles 與 manifest 不符：該拓樸必須 FAIL，不得留下 profiles 證據。
+        assert sub_doc["observations"][0]["status"] == "FAIL", sub_doc
+        assert sub_doc["topology_profiles"]["rm-topo-direct"] == {}, sub_doc
+        topo_log = (out_dir / "raw-rm-topo" / "rm-topo-direct" / "direct.log").read_text(encoding="utf-8")
+        expected_log = {
+            "no_profile_dir_in_cmdline": "沒有 --profile-dir",
+            "no_generated_profile": "func-test.yaml",
+            "shipped_profiles_mismatch": "與 manifest 宣告",
+        }[scenario]
+        assert "候選核對：" in topo_log and expected_log in topo_log, topo_log[-600:]
+        return
     assert sub_doc["observations"][0]["status"] == "PASS", sub_doc
     assert sub_doc["subject"].get("runtime_sha256") == python_launcher.LAUNCHER_SHA256, sub_doc
     assert sub_doc["subject"].get("cli_sha256") == cli_sha, sub_doc
     assert sub_doc["topology_subjects"]["rm-topo-direct"].get("runtime_sha256") == python_launcher.LAUNCHER_SHA256, sub_doc
+    topo_prof = sub_doc["topology_profiles"]["rm-topo-direct"]
+    assert topo_prof["profiles_tree_sha256"] == shipped_sha, sub_doc
+    assert topo_prof["effective_profile_files"] == {"func-test.yaml": effective_sha}, sub_doc
+    assert topo_prof["effective_profile_source"] == "generated:func-test/lib/daemon_harness.py", sub_doc
+    assert not sub_doc["candidate_errors"], sub_doc
 
     rc_agg = rep_mod.main([
         "aggregate",
@@ -2508,3 +2547,114 @@ def test_v053_5d631ff_1_case_to_shard_list_is_enforced(tmp_path: Path, scenario:
     rc, rep = _fix3_aggregate(tmp_path, bundle, docs, name=scenario, extra_files=extra)
     assert rc == 1 and rep["overall"] == "FAIL", f"{scenario} 竟判 PASS：{rep}"
     assert any(expect_text in e for e in rep["integrity_errors"]), rep["integrity_errors"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "no_topology_profiles_map",
+        "topology_entry_empty",
+        "shipped_profiles_sha_wrong",
+        "shipped_profiles_sha_missing",
+        "effective_profile_sha_missing",
+        "effective_profile_source_missing",
+    ],
+)
+def test_v053_5d631ff_2_rm_topo_requires_per_topology_profiles_evidence(tmp_path: Path, mutation: str):
+    """V053-5d631ff-2：每個通過的 rm-topo 拓樸必須各自帶 profiles 量測（候選出貨樹摘要＋實際生效的測試 profile）。"""
+    bundle, manifest, sha = _fix3_setup(tmp_path)
+    docs = _fix3_docs(manifest, sha, "run-fix3")
+    prof = docs["rm-topo"]["topology_profiles"]
+    if mutation == "no_topology_profiles_map":
+        docs["rm-topo"].pop("topology_profiles")
+    elif mutation == "topology_entry_empty":
+        prof["rm-topo-direct"] = {}
+    elif mutation == "shipped_profiles_sha_wrong":
+        prof["rm-topo-direct"]["profiles_tree_sha256"] = "f" * 64
+    elif mutation == "shipped_profiles_sha_missing":
+        prof["rm-topo-direct"].pop("profiles_tree_sha256")
+    elif mutation == "effective_profile_sha_missing":
+        prof["rm-topo-direct"].pop("effective_profile_sha256")
+    elif mutation == "effective_profile_source_missing":
+        prof["rm-topo-direct"].pop("effective_profile_source")
+    rc, rep = _fix3_aggregate(tmp_path, bundle, docs, name=mutation)
+    assert rc == 1 and rep["overall"] == "FAIL", f"{mutation} 竟判 PASS：{rep}"
+    assert any("rm-topo-direct" in e and "profiles" in e for e in rep["integrity_errors"]), rep["integrity_errors"]
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_5d631ff_2_second_topology_without_profiles_fails_even_if_first_has_them(tmp_path: Path):
+    """V053-5d631ff-2：同一份 rm-topo 子報告內，第二個 PASS 拓樸缺量測時不得借用第一個拓樸的 profiles 證據。"""
+    bundle, manifest, sha = _fix3_setup(tmp_path)
+    docs = _fix3_docs(manifest, sha, "run-fix3")
+    rm = docs["rm-topo"]
+    rm["observations"].append({"id": "rm-topo-nat-host", "status": "PASS", "duration_s": 0.1})
+    rm["topology_subjects"]["rm-topo-nat-host"] = _fix3_subject(manifest)
+    rc, rep = _fix3_aggregate(
+        tmp_path, bundle, docs, name="second-topo",
+        case_ids=("f1-limits-queryable", "p0-doctor", "rm-topo-direct", "rm-topo-nat-host"),
+    )
+    assert rc == 1 and rep["overall"] == "FAIL", rep
+    assert any("rm-topo-nat-host" in e and "profiles" in e for e in rep["integrity_errors"]), rep["integrity_errors"]
+    assert not any("rm-topo-direct" in e and "profiles" in e for e in rep["integrity_errors"]), rep["integrity_errors"]
+
+
+def _run_rm_topo_with_fake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundle: Path, notes: dict[str, str], name: str,
+) -> dict[str, Any]:
+    """以替身拓樸執行正式 ``run_rm_topo.main``；``notes`` 為各拓樸 log 內容（鍵為 direct／nat_host…）。"""
+    rm_mod = _load_rm_topo_mod()
+    monkeypatch.setattr(
+        rm_mod.subprocess, "run",
+        lambda argv, *a, **k: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+    )
+
+    def fake_topology(ctx, topo: str):
+        ctx.note(f"{topo}.log", notes.get(topo, ""))
+        return rm_mod.harness.CaseResult("PASS", reason="ok")
+
+    monkeypatch.setattr(rm_mod.remote, "_run_candidate_topology", fake_topology)
+    out = tmp_path / f"out-{name}"
+    args = ["--bundle", str(bundle), "--out", str(out), "--image-tag", "sw-v053-tp-img",
+            "--container-prefix", f"sw-v053-tp-{name[:6]}", "--network-prefix", f"sw-v053-tp-{name[:6]}",
+            "--run-id", f"run-{name}"]
+    topo_ids = {"direct": "rm-topo-direct", "nat_host": "rm-topo-nat-host"}
+    for topo in notes:
+        args.extend(["--case", topo_ids[topo]])
+    assert rm_mod.main(args) == 0
+    return json.loads((out / "rm-topo-results.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_v053_5d631ff_2_run_rm_topo_measures_profiles_per_topology(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """V053-5d631ff-2：run_rm_topo 各拓樸自己的 log 量到 profiles 才算；PASS 卻量不到、或出貨摘要與 manifest 不符都要寫進錯誤。"""
+    bundle, manifest, sha = _fix3_setup(tmp_path)
+    subj = _fix3_subject(manifest)
+    good = {
+        "profiles_source": "bundle:py", "profiles_tree_sha256": sha,
+        "effective_profile_source": "generated:func-test/lib/daemon_harness.py",
+        "effective_profile_sha256": "e" * 64,
+    }
+    bad = dict(good, profiles_tree_sha256="f" * 64)
+
+    def log(profiles: dict[str, Any] | None) -> str:
+        text = f"[serialwrap]   候選核對量測：{json.dumps(subj, sort_keys=True)}\n"
+        if profiles is not None:
+            text += f"[serialwrap]   候選 profiles 量測：{json.dumps(profiles, sort_keys=True)}\n"
+        return text
+
+    doc = _run_rm_topo_with_fake(
+        tmp_path, monkeypatch, bundle, {"direct": log(good), "nat_host": log(None)}, "own",
+    )
+    assert doc["topology_profiles"]["rm-topo-direct"] == good, doc
+    assert doc["topology_profiles"]["rm-topo-nat-host"] == {}, doc
+    errs = doc["candidate_errors"]
+    assert any("rm-topo-nat-host" in e and "profiles" in e for e in errs), errs
+    assert not any("rm-topo-direct" in e and "profiles" in e for e in errs), errs
+
+    doc2 = _run_rm_topo_with_fake(tmp_path, monkeypatch, bundle, {"direct": log(bad)}, "mismatch")
+    assert any("rm-topo-direct" in e and "profiles" in e for e in doc2["candidate_errors"]), doc2

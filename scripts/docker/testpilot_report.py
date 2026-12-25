@@ -357,6 +357,84 @@ def verify_live_subject(
     return errors
 
 
+# rm-topo 拓樸的 daemon 實際載入的是 ``DaemonHarness`` 生成的測試 profile（``func-test.yaml``），
+# 與候選包出貨的 profiles 是兩份不同內容；兩者都要各自量測，不要求雜湊相同（V053-5d631ff-2）。
+EFFECTIVE_PROFILE_SOURCE = "generated:func-test/lib/daemon_harness.py"
+EFFECTIVE_PROFILE_FILE = "func-test.yaml"
+
+
+def _bundle_profiles_dir(bundle_dir: Path) -> tuple[str, Path] | None:
+    """候選包自帶的出貨 profiles 目錄；沒有就回 None（rm-topo 不退回 repo 內的檔案）。"""
+    root = Path(bundle_dir)
+    for label, cand in (
+        ("bundle:py", root / "py" / "sw_core" / "assets" / "profiles"),
+        ("bundle:assets", root / "assets" / "profiles"),
+    ):
+        if (cand / "default.yaml").is_file():
+            return label, cand
+    return None
+
+
+def measure_topology_profiles(bundle_dir: Path, effective_listing: str) -> dict[str, Any]:
+    """量測 rm-topo 拓樸的 profiles 證據：候選出貨樹摘要，加上容器內實際生效的測試 profile。
+
+    ``effective_listing`` 為在 daemon ``--profile-dir`` 內執行 ``sha256sum -- *`` 的輸出。
+    出貨樹摘要與候選 manifest 宣告不符、找不到出貨 profiles、或生效目錄沒有生成的測試 profile 時拋 ValueError。
+    """
+    from sw_core import release_manifest as sw_manifest
+
+    found = _bundle_profiles_dir(bundle_dir)
+    if found is None:
+        raise ValueError("候選包內找不到出貨 profiles/default.yaml，無法量測出貨 profiles")
+    label, shipped_dir = found
+    tree_sha = sw_manifest.tree_sha256(str(shipped_dir))
+    try:
+        manifest = json.loads((Path(bundle_dir) / "release-manifest.json").read_text(encoding="utf-8"))
+        declared = str(((manifest.get("components") or {}).get("assets") or {}).get("profiles_sha256") or "")
+    except (OSError, ValueError, AttributeError):
+        declared = ""
+    if declared and declared != tree_sha:
+        raise ValueError(
+            f"候選出貨 profiles 樹摘要 {tree_sha[:16]}（{label}）與 manifest 宣告 {declared[:16]} 不符"
+        )
+
+    files: dict[str, str] = {}
+    for line in effective_listing.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or len(parts[0]) != 64:
+            continue
+        files[parts[1].lstrip("*").strip()] = parts[0].lower()
+    if EFFECTIVE_PROFILE_FILE not in files:
+        raise ValueError(f"daemon 實際使用的 profile 目錄沒有 {EFFECTIVE_PROFILE_FILE}（量到的檔案：{sorted(files)}）")
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(f"{name}\0{files[name]}\n".encode("utf-8"))
+    return {
+        "profiles_source": label,
+        "profiles_tree_sha256": tree_sha,
+        "effective_profile_source": EFFECTIVE_PROFILE_SOURCE,
+        "effective_profile_sha256": digest.hexdigest(),
+        "effective_profile_files": dict(sorted(files.items())),
+    }
+
+
+def verify_topology_profiles(profiles: Any, expected_sha: str) -> list[str]:
+    """核對單一 rm-topo 拓樸的 profiles 量測；缺項、出貨摘要與候選不符都回報（量不到就是錯）。"""
+    if not isinstance(profiles, Mapping) or not profiles:
+        return ["缺少該拓樸自己的 profiles 量測"]
+    errors: list[str] = []
+    shipped = str(profiles.get("profiles_tree_sha256") or "")
+    if not shipped or profiles.get("profiles_source") in (None, "", "missing"):
+        errors.append("缺少出貨 profiles 樹摘要量測")
+    elif expected_sha and shipped != expected_sha:
+        errors.append(f"出貨 profiles 樹摘要不符候選 manifest：預期 {expected_sha[:16]}，實得 {shipped[:16]}")
+    if not str(profiles.get("effective_profile_sha256") or ""):
+        errors.append("缺少實際生效測試 profile 的雜湊量測")
+    if not str(profiles.get("effective_profile_source") or ""):
+        errors.append("缺少實際生效測試 profile 的生成來源")
+    return errors
+
+
 def discover_case_catalog() -> list[dict[str, Any]]:
     """動態載入兩個 TestPilot plugin registry，回傳完整案例目錄（不寫死 86 支）。"""
     from serialwrap_regression import core as reg_core
@@ -647,6 +725,16 @@ def _cli_verify_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_measure_profiles(args: argparse.Namespace) -> int:
+    try:
+        info = measure_topology_profiles(Path(args.bundle), sys.stdin.read())
+    except ValueError as exc:
+        print(f"profiles 量測失敗：{exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(info, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def _cli_check_out_dir(args: argparse.Namespace) -> int:
     stale = find_stale_report_files(Path(args.out))
     if stale:
@@ -880,6 +968,7 @@ def load_sub_reports(
         rm_topo_obs = [o for o in doc_obs if str(o.get("id") or "").startswith("rm-topo-")]
         if shard_name == "rm-topo" or rm_topo_obs:
             topo_subjects = doc.get("topology_subjects")
+            topo_profiles = doc.get("topology_profiles")
             for obs in rm_topo_obs:
                 cid = str(obs.get("id") or "")
                 st = str(obs.get("status") or "").strip().upper()
@@ -893,6 +982,11 @@ def load_sub_reports(
                         errors.extend(_compare_shard_subjects(f"子報告 {path.name} 拓樸 {cid}", subject, t_subj_dict))
                 elif st == "PASS":
                     errors.append(f"子報告 {path.name} 拓樸 {cid} 通過但缺少獨立受測身分量測（C8）")
+                # V053-5d631ff-2：每個未失敗的拓樸各自帶 profiles 量測，不借用旁案或其他分片的資產證據。
+                if st != "FAIL":
+                    t_profiles = topo_profiles.get(cid) if isinstance(topo_profiles, Mapping) else None
+                    for err in verify_topology_profiles(t_profiles, expected_profiles_sha):
+                        errors.append(f"子報告 {path.name} 拓樸 {cid} profiles 核對失敗：{err}")
 
         # 容器分片：每個分片各自核對 profiles 資產量測與跨分片一致性（T2）。
         is_container_shard = shard_name in SHARD_ORDER
@@ -982,6 +1076,10 @@ def main(argv: list[str] | None = None) -> int:
     p_vb = sub.add_parser("verify-bundle")
     p_vb.add_argument("--bundle", required=True)
     p_vb.set_defaults(func=_cli_verify_bundle)
+
+    p_mp = sub.add_parser("measure-profiles", help="由 stdin 讀 sha256sum 清單，輸出 rm-topo 拓樸的 profiles 量測 JSON")
+    p_mp.add_argument("--bundle", required=True)
+    p_mp.set_defaults(func=_cli_measure_profiles)
 
     p_co = sub.add_parser("check-out-dir")
     p_co.add_argument("--out", required=True)

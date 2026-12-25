@@ -33,6 +33,7 @@ from scripts.docker import testpilot_report as tp_rep  # noqa: E402
 RESOURCE_TAG_ENV = "SW_STAGE3_RESOURCE_TAG"
 DOCKER_LABEL_ENV = "DOCKER_LABEL"
 MEASURED_SUBJECT_MARKER = "候選核對量測："
+MEASURED_PROFILES_MARKER = "候選 profiles 量測："
 
 RM_TOPO_MAP: dict[str, str] = {
     "rm-topo-direct": "direct",
@@ -102,6 +103,24 @@ def _extract_measured_subjects(log_path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _extract_measured_profiles(log_path: Path) -> list[dict[str, Any]]:
+    """從 remote_tunnel_test.sh 的 log 抽出該拓樸容器內量到的 profiles JSON（V053-5d631ff-2）。"""
+    if not log_path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        idx = line.find(MEASURED_PROFILES_MARKER)
+        if idx < 0:
+            continue
+        try:
+            doc = json.loads(line[idx + len(MEASURED_PROFILES_MARKER) :].strip())
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and doc.get("profiles_tree_sha256"):
+            out.append(doc)
+    return out
+
+
 def _sweep_by_label(label: str) -> None:
     """只依精確標籤清理本次執行建立的容器與網路，絕不使用 name= 子字串比對。"""
     try:
@@ -151,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     runner_errors: list[str] = []
     subject_doc: dict[str, Any] = {}
     topology_subjects: dict[str, dict[str, Any]] = {}
+    topology_profiles: dict[str, dict[str, Any]] = {}
     rc = 1
     try:
         cand_info = tp_rep.verify_bundle_dir(bundle)
@@ -225,6 +245,14 @@ def main(argv: list[str] | None = None) -> int:
                             candidate_errors.append(f"rm-topo {cid} C8 核對失敗：{err}")
                         topology_subjects[cid] = first_t
                         measured_by_topo.append((cid, first_t))
+                    # V053-5d631ff-2：每個拓樸各自量測 profiles（出貨樹摘要＋實際生效的測試 profile），量不到不借用旁案。
+                    topo_profiles = _extract_measured_profiles(case_dir / f"{topo}.log")
+                    topology_profiles[cid] = topo_profiles[0] if topo_profiles else {}
+                    if status != "FAIL":
+                        for err in tp_rep.verify_topology_profiles(
+                            topology_profiles[cid], str(cand_info.get("profiles_sha256") or "")
+                        ):
+                            candidate_errors.append(f"rm-topo {cid} profiles 核對失敗：{err}")
             finally:
                 os.environ.clear()
                 os.environ.update(old_env)
@@ -250,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
                     "shard": "rm-topo",
                     "subject": subject_doc,
                     "topology_subjects": topology_subjects,
+                    "topology_profiles": topology_profiles,
                     "candidate_errors": list(dict.fromkeys(candidate_errors)),
                     "runner_errors": runner_errors,
                     "observations": observations,

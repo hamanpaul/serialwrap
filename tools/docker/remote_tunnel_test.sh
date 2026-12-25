@@ -339,6 +339,32 @@ print(json.dumps(out, ensure_ascii=False, sort_keys=True))
     || fail "候選核對：$c 容器內執行中的 daemon 與宣告實作（$BUNDLE_EXPECTED_IMPL）不符：$verdict_out（image='$image'）"
   log "  候選核對 PASS：$c 執行 $BUNDLE_EXPECTED_IMPL $BUNDLE_DAEMON_VERSION（指紋 $BUNDLE_DAEMON_FINGERPRINT）"
   log "  候選核對量測：${verdict_out}"
+  assert_bundle_profiles "$c" "$pid"
+}
+# V053-5d631ff-2：每個拓樸各自量測「候選出貨 profiles 樹摘要」與「daemon 實際使用的測試 profile」。
+# 實際使用的目錄取自該 daemon 的 /proc/<pid>/cmdline（--profile-dir），不是從別處推測；量不到就 fail。
+assert_bundle_profiles() {  # assert_bundle_profiles <container> <daemon_pid>
+  local c=$1 pid=$2 prof_cmdline_b64 prof_dir listing prof_out
+  prof_cmdline_b64=$(docker exec -u tester "$c" base64 -w0 "/proc/$pid/cmdline" 2>/dev/null) || prof_cmdline_b64=""
+  prof_dir=$(python3 -c '
+import base64, sys
+raw = base64.b64decode(sys.argv[1]) if sys.argv[1] else b""
+parts = [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\x00") if p]
+for i, part in enumerate(parts):
+    if part == "--profile-dir" and i + 1 < len(parts):
+        print(parts[i + 1])
+        break
+    if part.startswith("--profile-dir="):
+        print(part.split("=", 1)[1])
+        break
+' "$prof_cmdline_b64") || prof_dir=""
+  [[ -n "$prof_dir" ]] || fail "候選核對：$c 的 daemon 命令列沒有 --profile-dir，無法量測實際生效的 profiles"
+  listing=$(docker exec -u tester "$c" sh -c 'cd "$1" && sha256sum -- *' _ "$prof_dir" 2>&1) \
+    || fail "候選核對：$c 讀不到 daemon 實際使用的 profile 目錄 $prof_dir：$listing"
+  prof_out=$(printf '%s\n' "$listing" \
+    | python3 "$ROOT_DIR/scripts/docker/testpilot_report.py" measure-profiles --bundle "$CLI_BUNDLE_SOURCE" 2>&1) \
+    || fail "候選核對：$c profiles 量測不成立：$prof_out"
+  log "  候選 profiles 量測：${prof_out}"
 }
 uart_state_files() {
   uart_load_env "$1"
