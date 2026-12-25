@@ -2313,6 +2313,11 @@ impl ActorRig {
         self.wal.health()
     }
 
+    /// 0.5.3 D2：`wal.reset`（`WalWriter::reset`；service 的 `wal.reset` RPC 只呼叫這一個）。
+    pub fn wal_reset_for_test(&self) {
+        self.wal.reset().expect("wal.reset");
+    }
+
     /// Task 12b：actor 事件延遲探針（test-fakes）。
     pub fn actor_probe(&self) -> Arc<sw_core::actor::ActorLatencyProbe> {
         self.actor.probe.clone()
