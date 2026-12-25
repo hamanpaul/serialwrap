@@ -928,27 +928,25 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $name = "serialwrap-$env:VERSION-windows-x86_64"
           $out = Join-Path $env:RUNNER_TEMP "bundle\$name"
-          if ($env:BACKFILL_HAS_SYMBOLS -eq 'true') {
-            # v053 S3：執行檔剝除符號，除錯資訊另存成獨立的 -debug.zip（PE 沒有 build-id，以 SYMBOLS.json 的 SHA-256 配對）。
-            .\scripts\rust\mkbundle-windows.ps1 -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -Com0comZip $env:COM0COM_ZIP -ZipPath "dist\$name.zip" -SymbolsOut "$out-debug" -SymbolsZipPath "dist\$name-debug.zip"
-            if (-not $?) { exit 1 }
-            # 二進位只允許 allowlist 內的系統 DLL（不得帶 MinGW runtime DLL）。
-            python scripts/rust/check_win_imports.py "$out\bin\serialwrap.exe" "$out\bin\serialwrapd.exe"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            # 符號資產必須與實際要發佈的 zip 內執行檔配對，且 zip 不含符號檔。
-            python scripts/rust/release_assets.py verify-symbols --platform windows --version $env:VERSION --bundle "dist\$name.zip" --symbols "dist\$name-debug.zip"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            # G5：0.5.2 以前的舊 tag 使用該版自己的建包器與規則，不施加 0.5.3 的授權、符號與 regex 引擎檢查。
-            $legacyBuilder = Join-Path $env:SOURCE_DIR 'scripts\rust\mkbundle-windows.ps1'
-            $legacyImports = Join-Path $env:SOURCE_DIR 'scripts\rust\check_win_imports.py'
-            if ($env:BACKFILL_HAS_COM0COM -eq 'true') {
-              & $legacyBuilder -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -Com0comZip $env:COM0COM_ZIP -ZipPath "dist\$name.zip"
-            } else {
-              & $legacyBuilder -Stage 2 -Out $out -SourceRoot $env:SOURCE_DIR -HostPython python -ZipPath "dist\$name.zip"
-            }
-            if (-not $?) { exit 1 }
-            python $legacyImports "$out\bin\serialwrap.exe" "$out\bin\serialwrapd.exe"
+          # G5：建包器、imports 檢查與符號驗證的程式與完整參數由 release_assets.py backfill-argv 依版本規則決定
+          # （0.5.2 以前用該版來源樹自己的腳本；0.5.3 起用觸發 ref 的腳本並含符號資產），workflow 只負責執行。
+          $common = @('--tag', $env:TAG_NAME, '--source-root', $env:SOURCE_DIR, '--repo-root', '.')
+          $com0com = @()
+          if ($env:COM0COM_ZIP) { $com0com = @('--com0com-zip', $env:COM0COM_ZIP) }
+          $argv = @(python scripts/rust/release_assets.py backfill-argv --kind build @common --out $out @com0com --zip-path "dist\$name.zip" --symbols-out "$out-debug" --symbols-zip-path "dist\$name-debug.zip")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $argv[0] $argv[1..($argv.Count - 1)]
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 二進位只允許 allowlist 內的系統 DLL（不得帶 MinGW runtime DLL）。
+          $argv = @(python scripts/rust/release_assets.py backfill-argv --kind imports @common --out $out)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $argv[0] $argv[1..($argv.Count - 1)]
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 0.5.3 起：符號資產必須與實際要發佈的 zip 內執行檔配對，且 zip 不含符號檔（舊版此命令為空，不執行）。
+          $argv = @(python scripts/rust/release_assets.py backfill-argv --kind verify-symbols @common --zip-path "dist\$name.zip" --symbols-zip-path "dist\$name-debug.zip")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($argv.Count -gt 0) {
+            & $argv[0] $argv[1..($argv.Count - 1)]
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -959,13 +957,10 @@ jobs:
           # 在 throwaway 根目錄解開實際要發佈的 zip：--version／--help、內層 SHA256SUMS、manifest 版本、._pth 無絕對路徑、
           # 共用 validator 的逐名測試鉤子政策、runtime 隔離（yaml／serial／sw_core 皆由 bundle 載入）、setup／doctor、daemon start／status／stop。
           # 全程使用隔離目錄與 SERIALWRAP_TEST_DEVICE_ALLOWLIST=COM999，不開任何 COM 埠。
-          if ($env:BACKFILL_USE_SOURCE_SCRIPTS -eq 'true') {
-            $legacySmoke = Join-Path $env:SOURCE_DIR 'scripts\rust\smoke-windows-bundle.ps1'
-            & $legacySmoke -Zip "dist\serialwrap-$env:VERSION-windows-x86_64.zip" -Version $env:VERSION -HostPython python -SourceRoot $env:SOURCE_DIR
-          } else {
-            .\scripts\rust\smoke-windows-bundle.ps1 -Zip "dist\serialwrap-$env:VERSION-windows-x86_64.zip" -Version $env:VERSION -HostPython python -SourceRoot $env:SOURCE_DIR
-          }
-          if (-not $?) { exit 1 }
+          $argv = @(python scripts/rust/release_assets.py backfill-argv --kind smoke --tag $env:TAG_NAME --source-root $env:SOURCE_DIR --repo-root . --zip-path "dist\serialwrap-$env:VERSION-windows-x86_64.zip")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $argv[0] $argv[1..($argv.Count - 1)]
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Merge SHA256SUMS and upload bundle to release
         id: upload

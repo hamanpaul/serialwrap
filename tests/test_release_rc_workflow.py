@@ -475,7 +475,8 @@ def test_every_release_bundle_build_explicitly_selects_stage2() -> None:
     linux = "\n".join(step.get("run", "") for step in jobs["publish-linux-bundle"]["steps"])
     windows = "\n".join(step.get("run", "") for step in jobs["publish-windows-bundle"]["steps"])
     assert "mkbundle.sh --release-bundle --stage 2" in linux
-    assert "-Stage 2" in windows
+    # Windows 建包命令由 backfill-argv 組出（含 -Stage 2，見 test_g5_backfill_argv_*）；workflow 必須實際呼叫它。
+    assert "backfill-argv --kind build" in windows
 
 
 def _git(repo: Path, *args: str) -> str:

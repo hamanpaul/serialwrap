@@ -520,11 +520,34 @@ def test_linux_tag_job_packages_verifies_and_uploads_symbols() -> None:
 
 
 @pytest.mark.memory_only
-def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols() -> None:
+def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols(tmp_path: Path) -> None:
     job = "publish-windows-bundle"
     mkbundle = _job_step(job, "mkbundle")["run"]
-    assert '-SymbolsOut "$out-debug"' in mkbundle and '-SymbolsZipPath "dist\\$name-debug.zip"' in mkbundle
-    assert "release_assets.py verify-symbols --platform windows" in mkbundle
+    # 符號輸出與驗證的參數由 backfill-argv 決定：workflow 傳入 -debug 路徑並執行 verify-symbols 命令。
+    assert '--symbols-out "$out-debug"' in mkbundle and '--symbols-zip-path "dist\\$name-debug.zip"' in mkbundle
+    assert "backfill-argv --kind verify-symbols" in mkbundle
+    out = "/tmp/b/serialwrap-0.5.3-windows-x86_64"
+    src = tmp_path / "src"
+    (src / "packaging" / "com0com").mkdir(parents=True)
+    (src / "packaging" / "third-party").mkdir(parents=True)
+    (src / "contracts").mkdir(parents=True)
+    (src / "VERSION").write_text("0.5.3\n", encoding="utf-8")
+    (src / "packaging/com0com/PROVENANCE.json").write_text("{}", encoding="utf-8")
+    (src / "contracts/release_manifest.schema.json").write_text("{}", encoding="utf-8")
+    (src / "packaging/third-party/THIRD-PARTY-LICENSES-windows.txt").write_text("ok\n", encoding="utf-8")
+    base = [sys.executable, str(ROOT / "scripts/rust/release_assets.py"), "backfill-argv", "--tag", "v0.5.3",
+            "--source-root", str(src), "--repo-root", "."]
+    built = subprocess.run(
+        [*base, "--kind", "build", "--out", out, "--com0com-zip", "c.zip", "--zip-path", "z.zip",
+         "--symbols-out", out + "-debug", "--symbols-zip-path", "zd.zip"],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.splitlines()
+    assert ["-SymbolsOut", out + "-debug", "-SymbolsZipPath", "zd.zip"] == built[-4:]
+    verified = subprocess.run(
+        [*base, "--kind", "verify-symbols", "--zip-path", "z.zip", "--symbols-zip-path", "zd.zip"],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.splitlines()
+    assert verified[2:4] == ["verify-symbols", "--platform"] and verified[4] == "windows"
     guard = _job_step(job, "refuse-dispatch-overwrite")["run"]
     assert 'symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"' in guard
     upload = _job_step(job, "upload")["run"]

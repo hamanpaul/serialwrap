@@ -413,11 +413,22 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     steps = _win_steps()
     assert steps[0]["run"].strip() == "git config --global core.autocrlf false", "checkout 之前須關閉 autocrlf（位元組須與 Linux 一致）"
     mkbundle = _win_step("mkbundle")["run"]
-    assert "mkbundle-windows.ps1" in mkbundle and "-Stage 2" in mkbundle and "-ZipPath" in mkbundle
+    # 建包器與 imports 檢查的程式與參數由 backfill-argv 決定（G5）；這裡核對 workflow 執行它，並對實際 argv 做原有的核對。
+    assert "backfill-argv --kind build" in mkbundle and "backfill-argv --kind imports" in mkbundle
     assert "windows-x86_64" in mkbundle
-    assert "check_win_imports.py" in mkbundle and "serialwrapd.exe" in mkbundle
+    src053 = _stage_053_source(tmp_path / "argv-src")
+    repo_checkout = tmp_path / "argv-repo"
+    out_dir = str(tmp_path / "argv-out" / "serialwrap-0.5.3-windows-x86_64")
+    build_argv = _backfill_argv(
+        "build", "v0.5.3", src053, repo_checkout, out=out_dir, com0com_zip="c0c.zip", zip_path="dist/z.zip",
+        symbols_out=out_dir + "-debug", symbols_zip_path="dist/z-debug.zip",
+    )
+    imports_argv = _backfill_argv("imports", "v0.5.3", src053, repo_checkout, out=out_dir)
+    assert build_argv[3].endswith("mkbundle-windows.ps1") and "-Stage" in build_argv and build_argv[build_argv.index("-Stage") + 1] == "2"
+    assert "-ZipPath" in build_argv
+    assert imports_argv[1].endswith("check_win_imports.py") and imports_argv[-1].endswith("serialwrapd.exe")
     for forbidden in ("-Prebuilt", "-AllowDirty", "test-fakes", "signtool", "Authenticode", "win-blackbox", "New-WindowsDevBundle"):
-        assert forbidden not in mkbundle, f"正式 Windows bundle 不得使用 {forbidden}"
+        assert forbidden not in mkbundle and forbidden not in " ".join(build_argv), f"正式 Windows bundle 不得使用 {forbidden}"
     provenance = _win_step("download-com0com")
     assert "PROVENANCE.json" in provenance["run"] and "upstream_url" in provenance["run"]
     # SourceForge 對 PowerShell 的 user agent 回傳 HTML 下載頁（HTTP 200），雜湊驗證必定失敗；只能用 curl.exe。
@@ -443,7 +454,8 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     windows_script = (REPO_ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
     assert "extract_com0com.py" in windows_script and "--provenance" in windows_script
     assert "(Join-Path $SourceRoot 'packaging\\com0com\\PROVENANCE.json')" in windows_script
-    assert "-SourceRoot $env:SOURCE_DIR" in _win_step("mkbundle")["run"]
+    assert "'--source-root', $env:SOURCE_DIR" in _win_step("mkbundle")["run"]
+    assert build_argv[build_argv.index("-SourceRoot") + 1] == str(src053)
     source_provenance = json.loads(
         (REPO_ROOT / "packaging/com0com/PROVENANCE.json").read_text(encoding="utf-8")
     )
@@ -452,11 +464,13 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     )
     assert source_provenance["upstream_file"] == "com0com-3.0.0.0-i386-and-x64-signed.zip"
     assert "extract_com0com.py" in (REPO_ROOT / "scripts/rust/mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
-    assert "-Com0comZip" in mkbundle and "-Com0comFixture" not in mkbundle
+    assert "-Com0comZip" in build_argv and "-Com0comFixture" not in mkbundle and "-Com0comFixture" not in build_argv
     assert "-Com0comFixture" not in "\n".join(step.get("run", "") for step in steps)
     assert "VERSION=" in _win_step("verify-version")["run"]
     smoke = _win_step("smoke")["run"]
-    assert "smoke-windows-bundle.ps1" in smoke and "-Zip" in smoke
+    smoke_argv = _backfill_argv("smoke", "v0.5.3", src053, repo_checkout, zip_path="dist/z.zip")
+    assert "backfill-argv --kind smoke" in smoke
+    assert smoke_argv[3].endswith("smoke-windows-bundle.ps1") and "-Zip" in smoke_argv
     setup_python = [s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@")]
     assert len(setup_python) == 1 and setup_python[0]["with"]["python-version"] == "3.12.3"
 
@@ -1413,13 +1427,9 @@ def test_g5_v053_backfill_enforces_v053_rules_and_workflow_routes_by_backfill_pl
     assert "backfill-plan" in verify_run
     com0com_step = _win_step("download-com0com")
     assert "BACKFILL_HAS_COM0COM" in str(com0com_step.get("if", ""))
-    mkbundle_run = _win_step("mkbundle")["run"]
-    assert "BACKFILL_HAS_SYMBOLS" in mkbundle_run
-    assert "BACKFILL_HAS_COM0COM" in mkbundle_run
-    assert "Join-Path $env:SOURCE_DIR 'scripts\\rust\\mkbundle-windows.ps1'" in mkbundle_run
-    smoke_run = _win_step("smoke")["run"]
-    assert "BACKFILL_USE_SOURCE_SCRIPTS" in smoke_run
-    assert "Join-Path $env:SOURCE_DIR 'scripts\\rust\\smoke-windows-bundle.ps1'" in smoke_run
+    # 建包器與 smoke 的版本分流由 backfill-argv 執行（逐版 argv 見 test_g5_backfill_argv_*）；此處核對 workflow 確實呼叫它。
+    assert "backfill-argv --kind build" in _win_step("mkbundle")["run"]
+    assert "backfill-argv --kind smoke" in _win_step("smoke")["run"]
 
 
 # ---- G5（第 2 輪）：workflow 實際執行的建包器、smoke 與最終 argv 由可執行步驟決定並逐版驗證 ----
@@ -1493,7 +1503,7 @@ def test_g5_backfill_argv_selects_builder_smoke_and_full_argv_per_version(tmp_pa
     verify_symbols = _backfill_argv("verify-symbols", tag, src, repo, zip_path=zip_path, symbols_zip_path="dist/b-debug.zip")
     if has_symbols:
         assert verify_symbols == [
-            "python", "scripts/rust/release_assets.py", "verify-symbols", "--platform", "windows",
+            "python", str(repo / "scripts" / "rust" / "release_assets.py"), "verify-symbols", "--platform", "windows",
             "--version", version, "--bundle", zip_path, "--symbols", "dist/b-debug.zip",
         ]
     else:

@@ -1214,6 +1214,77 @@ def _cmd_verify_backfill_assets(args: argparse.Namespace) -> int:
     return 0
 
 
+def backfill_command(
+    kind: str,
+    plan: Mapping[str, Any],
+    *,
+    repo_root: Path,
+    source_root: Path,
+    out: Path | None = None,
+    com0com_zip: str | None = None,
+    zip_path: str | None = None,
+    symbols_out: str | None = None,
+    symbols_zip_path: str | None = None,
+) -> list[str]:
+    """Windows 補傳 workflow 實際執行的外部命令（第一個元素是程式），由版本規則唯一決定（G5）。
+
+    - 0.5.2 以前的舊 tag：建包器、imports 檢查與 smoke 取自該版來源樹；0.5.3 起取自觸發 ref 的 checkout。
+    - ``-Com0comZip`` 只在該版支援 com0com 時帶；符號輸出與符號驗證只在 0.5.3 起帶。
+    - ``verify-symbols`` 在沒有符號資產的版本回傳空清單（workflow 不執行）。
+    """
+    use_source = bool(plan["use_source_scripts"])
+    scripts = (source_root if use_source else repo_root) / "scripts" / "rust"
+
+    def need(value: str | Path | None, label: str) -> str:
+        if value is None or str(value) == "":
+            raise ReleaseValidationError(f"backfill-argv --kind {kind} 缺少 {label}")
+        return str(value)
+
+    if kind == "build":
+        argv = [
+            "pwsh", "-NoProfile", "-File", str(scripts / "mkbundle-windows.ps1"),
+            "-Stage", "2", "-Out", need(out, "--out"), "-SourceRoot", str(source_root), "-HostPython", "python",
+        ]
+        if plan["has_com0com"]:
+            argv += ["-Com0comZip", need(com0com_zip, "--com0com-zip")]
+        argv += ["-ZipPath", need(zip_path, "--zip-path")]
+        if plan["has_symbols"]:
+            argv += ["-SymbolsOut", need(symbols_out, "--symbols-out"), "-SymbolsZipPath", need(symbols_zip_path, "--symbols-zip-path")]
+        return argv
+    if kind == "imports":
+        bin_dir = Path(need(out, "--out")) / "bin"
+        return ["python", str(scripts / "check_win_imports.py"), str(bin_dir / "serialwrap.exe"), str(bin_dir / "serialwrapd.exe")]
+    if kind == "smoke":
+        return [
+            "pwsh", "-NoProfile", "-File", str(scripts / "smoke-windows-bundle.ps1"),
+            "-Zip", need(zip_path, "--zip-path"), "-Version", str(plan["version"]), "-HostPython", "python",
+            "-SourceRoot", str(source_root),
+        ]
+    if kind == "verify-symbols":
+        if not plan["has_symbols"]:
+            return []
+        return [
+            "python", str(repo_root / "scripts" / "rust" / "release_assets.py"), "verify-symbols",
+            "--platform", "windows", "--version", str(plan["version"]),
+            "--bundle", need(zip_path, "--zip-path"), "--symbols", need(symbols_zip_path, "--symbols-zip-path"),
+        ]
+    raise ReleaseValidationError(f"未知的 backfill-argv 種類：{kind}")
+
+
+def _cmd_backfill_argv(args: argparse.Namespace) -> int:
+    plan = resolve_backfill_plan(tag=args.tag, source_root=args.source_root)
+    argv = backfill_command(
+        args.kind, plan, repo_root=args.repo_root, source_root=args.source_root, out=args.out,
+        com0com_zip=args.com0com_zip, zip_path=args.zip_path,
+        symbols_out=args.symbols_out, symbols_zip_path=args.symbols_zip_path,
+    )
+    for item in argv:
+        if "\n" in item or "\r" in item:
+            raise ReleaseValidationError(f"參數不得含換行：{item!r}")
+        print(item)
+    return 0
+
+
 def _cmd_backfill_plan(args: argparse.Namespace) -> int:
     plan = resolve_backfill_plan(tag=args.tag, source_root=args.source_root)
     _write_github_output(
@@ -1342,6 +1413,20 @@ def build_parser() -> argparse.ArgumentParser:
     backfill_plan.add_argument("--source-root", type=Path, required=True)
     backfill_plan.add_argument("--github-env", type=Path)
     backfill_plan.set_defaults(handler=_cmd_backfill_plan)
+
+    backfill_argv = commands.add_parser(
+        "backfill-argv", help="印出 Windows 補傳 workflow 該執行的外部命令（每行一個參數；版本規則唯一來源，G5）",
+    )
+    backfill_argv.add_argument("--kind", required=True, choices=("build", "imports", "smoke", "verify-symbols"))
+    backfill_argv.add_argument("--tag", required=True)
+    backfill_argv.add_argument("--source-root", type=Path, required=True)
+    backfill_argv.add_argument("--repo-root", type=Path, default=Path("."))
+    backfill_argv.add_argument("--out", type=Path)
+    backfill_argv.add_argument("--com0com-zip")
+    backfill_argv.add_argument("--zip-path")
+    backfill_argv.add_argument("--symbols-out")
+    backfill_argv.add_argument("--symbols-zip-path")
+    backfill_argv.set_defaults(handler=_cmd_backfill_argv)
 
     list_rc = commands.add_parser("list-rc", help="從 gh release list JSON 選出同版已發布 prerelease")
     list_rc.add_argument("--version-file", type=Path, required=True)
