@@ -241,6 +241,90 @@ def _task_xml_template_sha(service_ctl: pathlib.Path) -> str:
     return hashlib.sha256(template.encode("utf-8")).hexdigest()
 
 
+def build_stage_manifest(
+    *,
+    version: str,
+    stage: str,
+    created_at: str,
+    target: str,
+    git_revision: str,
+    contract_revision: str,
+    cli_sha: str,
+    daemon_launcher_sha: str,
+    fingerprint: str,
+    runtime_sha: str,
+    py_version: str,
+    package_tree: str,
+    skill_sha: str,
+    skill_windows_sha: str,
+    profiles_tree: str,
+    supervisor_sha: str,
+    task_xml_template_sha: str,
+    dev: bool = False,
+    com0com: dict | None = None,
+) -> dict:
+    """組裝 Windows Stage 1／2 release-manifest.json 物件（供 mkbundle-windows 與 gate_prereqs_windows 共用）。"""
+    is_stage2 = stage == "2"
+    stage_label = ("rust-2-dev" if dev else "rust-2") if is_stage2 else "1A"
+    manifest = {
+        "schema_version": 1,
+        "bundle_version": version,
+        "stage": stage_label,
+        "created_at": created_at,
+        "target": target,
+        "git_revision": git_revision,
+        "contract_revision": contract_revision,
+        "components": {
+            "cli": {
+                "implementation": "rust",
+                "version": version,
+                "git_revision": git_revision,
+                "path": "bin/serialwrap.exe",
+                "sha256": cli_sha,
+            },
+            "python_cli_delegate": {
+                "entry": ["py/python.exe", "-I", "-B", "-m", "sw_core.cli"],
+                "tree_sha256": package_tree,
+                "runtime_python_version": py_version,
+            },
+            "daemon": {
+                "implementation": "rust" if is_stage2 else "python",
+                "version": version,
+                "git_revision": git_revision,
+                "entry": ["bin/serialwrapd.exe"] if is_stage2 else ["py/python.exe", "-I", "-B", "py/serialwrapd.py"],
+                "state_schema": "python-state-v0",
+                "code_fingerprint": fingerprint,
+                "launcher": {"path": "bin/serialwrapd.exe", "sha256": daemon_launcher_sha},
+                "runtime": {
+                    "path": "py/python.exe",
+                    "python_version": py_version,
+                    "sha256": runtime_sha,
+                },
+                "package": {
+                    "name": "serialwrap",
+                    "version": version,
+                    "wheel_sha256": None,
+                    "tree_sha256": package_tree,
+                },
+            },
+            "assets": {
+                "skill_sha256": skill_sha,
+                "skill_windows_sha256": skill_windows_sha,
+                "profiles_sha256": profiles_tree,
+            },
+            "supervisor": {
+                "default_mode": "on-demand",
+                "definition_sha256": supervisor_sha,
+                "task_xml_template_sha256": task_xml_template_sha,
+            },
+        },
+        "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
+    }
+    if com0com is not None:
+        manifest["components"]["com0com"] = com0com
+    return manifest
+
+
 def cmd_manifest(args: argparse.Namespace) -> int:
     import sw_core.release_manifest as rm
     import sw_core.version as sv
@@ -291,65 +375,32 @@ def cmd_manifest(args: argparse.Namespace) -> int:
     package_tree = rm.package_tree_sha256()
     profiles_tree = rm.tree_sha256(str(package / "assets" / "profiles"))
     daemon_launcher_sha = sha256_file(launcher)
-    is_stage2 = args.stage == "2"
-    manifest = {
-        "schema_version": 1,
-        "bundle_version": version,
-        "stage": "rust-2" if is_stage2 else "1A",
-        "created_at": _created_at(source, args.git_revision),
-        "target": TARGET,
-        "git_revision": args.git_revision,
-        "contract_revision": args.contract_revision,
-        "components": {
-            "cli": {
-                "implementation": "rust",
-                "version": version,
-                "git_revision": args.git_revision,
-                "path": "bin/serialwrap.exe",
-                "sha256": sha256_file(cli),
-            },
-            "python_cli_delegate": {
-                "entry": ["py/python.exe", "-I", "-B", "-m", "sw_core.cli"],
-                "tree_sha256": package_tree,
-                "runtime_python_version": py_version,
-            },
-            "daemon": {
-                "implementation": "rust" if is_stage2 else "python",
-                "version": version,
-                "git_revision": args.git_revision,
-                "entry": ["bin/serialwrapd.exe"] if is_stage2 else ["py/python.exe", "-I", "-B", "py/serialwrapd.py"],
-                "state_schema": "python-state-v0",
-                "code_fingerprint": fingerprint,
-                "launcher": {"path": "bin/serialwrapd.exe", "sha256": daemon_launcher_sha},
-                "runtime": {
-                    "path": "py/python.exe",
-                    "python_version": py_version,
-                    "sha256": sha256_file(runtime),
-                },
-                "package": {
-                    "name": "serialwrap",
-                    "version": version,
-                    "wheel_sha256": None,
-                    "tree_sha256": package_tree,
-                },
-            },
-            "assets": {
-                "skill_sha256": sha256_file(package / "assets" / "skill" / "SKILL.md"),
-                "skill_windows_sha256": sha256_file(package / "assets" / "skill" / "SKILL_WINDOWS.md"),
-                "profiles_sha256": profiles_tree,
-            },
-            "supervisor": {
-                "default_mode": "on-demand",
-                "definition_sha256": sha256_file(package / "systemd_units.py"),
-                "task_xml_template_sha256": _task_xml_template_sha(source / "crates" / "sw-pal" / "src" / "service_ctl.rs"),
-            },
-        },
-        "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
-    }
-    if args.com0com_dir is not None and args.com0com_helper is not None:
-        manifest["components"]["com0com"] = _com0com_manifest_record(
-            vdir, args.com0com_dir, args.com0com_helper
-        )
+    com0com_record = (
+        _com0com_manifest_record(vdir, args.com0com_dir, args.com0com_helper)
+        if args.com0com_dir is not None and args.com0com_helper is not None
+        else None
+    )
+    manifest = build_stage_manifest(
+        version=version,
+        stage=args.stage,
+        created_at=_created_at(source, args.git_revision),
+        target=TARGET,
+        git_revision=args.git_revision,
+        contract_revision=args.contract_revision,
+        cli_sha=sha256_file(cli),
+        daemon_launcher_sha=daemon_launcher_sha,
+        fingerprint=fingerprint,
+        runtime_sha=sha256_file(runtime),
+        py_version=py_version,
+        package_tree=package_tree,
+        skill_sha=sha256_file(package / "assets" / "skill" / "SKILL.md"),
+        skill_windows_sha=sha256_file(package / "assets" / "skill" / "SKILL_WINDOWS.md"),
+        profiles_tree=profiles_tree,
+        supervisor_sha=sha256_file(package / "systemd_units.py"),
+        task_xml_template_sha=_task_xml_template_sha(source / "crates" / "sw-pal" / "src" / "service_ctl.rs"),
+        dev=False,
+        com0com=com0com_record,
+    )
     with (vdir / "release-manifest.json").open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(manifest, handle, ensure_ascii=False, indent=2, sort_keys=True)
         handle.write("\n")

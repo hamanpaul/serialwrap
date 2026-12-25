@@ -3,15 +3,16 @@
 
 負責準備：
 1. 獨立 target 建置的正式（no-fakes）CLI：`SW_TEST_SERIALWRAP_NO_FAKES`
-2. 帶 `test-fakes` 的 Windows dev Stage 3 bundles（候選版 `bundle` 與舊版 `0.0.1` `base-bundle`）：
+2. 帶 `test-fakes` 的 Windows Stage 2 dev bundles（候選版 `bundle` 與舊版 `0.0.1` `base-bundle`，對齊 Linux `mkbundle.sh --dev --stage 2`）：
    `SW_TEST_SERIALWRAP`、`SW_TEST_FEATURE_BUNDLE`、`SW_TEST_BASE_BUNDLE`
 3. 含 `pyyaml` 與 `jsonschema` 的測試 Python 路徑：`SW_TEST_PYTHON`
 
 設計要點：
 - 不動工作樹內任何受版控檔案（不寫 `embedded_code_fingerprint.bin`），確保 `git status` 維持乾淨。
 - 建置一律清除外層 `RUSTFLAGS`／`CARGO_ENCODED_RUSTFLAGS`，避免污染獨立 target 或把插樁旗標帶進 no-fakes CLI。
-- bundle 採 Stage 3（Python daemon 退役形狀，`dev_build: true`），只包含執行檔、資產、`THIRD-PARTY-LICENSES.txt`、
-  `release-manifest.json` 與 `SHA256SUMS`，並以 `contracts/release_manifest.schema.json` 驗證後才寫出。
+- bundle 採與 Linux `gate_prereqs.sh` 相同的 Stage 2 形狀（`stage: "rust-2-dev"`、含 `components.daemon.state_schema`、
+  `py/python.exe` 與 `py/sw_core`），manifest 產生直接重用 `scripts/rust/mkbundle_windows.py` 的 `build_stage_manifest`，
+  並以 `contracts/release_manifest.schema.json` 驗證後才寫出。
 """
 
 from __future__ import annotations
@@ -85,21 +86,22 @@ def _prepare_owned_dir(path: pathlib.Path) -> None:
     (path / OWNER_MARKER).write_text("gate_prereqs_windows.py 建立的測試前置目錄\n", encoding="utf-8")
 
 
-def _copy_assets(repo: pathlib.Path, version_dir: pathlib.Path) -> None:
-    source = repo / "sw_core" / "assets"
-    target = version_dir / "assets"
-    (target / "skill").mkdir(parents=True, exist_ok=True)
-    for name in ("SKILL.md", "SKILL_WINDOWS.md"):
-        shutil.copyfile(source / "skill" / name, target / "skill" / name)
+def _stage_stage2_py_tree(repo: pathlib.Path, version_dir: pathlib.Path, python_exe: pathlib.Path) -> pathlib.Path:
+    """佈署 Stage 2 dev bundle 的 `py/python.exe`、`py/sw_core` 與第三方授權檔，回傳 `py/sw_core`。"""
+    py_dir = version_dir / "py"
+    py_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(python_exe, py_dir / "python.exe")
+    package_dir = py_dir / "sw_core"
     shutil.copytree(
-        source / "profiles",
-        target / "profiles",
+        repo / "sw_core",
+        package_dir,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     shutil.copyfile(
         repo / "packaging" / "third-party" / "THIRD-PARTY-LICENSES-windows.txt",
         version_dir / "THIRD-PARTY-LICENSES.txt",
     )
+    return package_dir
 
 
 def _validate_manifest_schema(repo: pathlib.Path, manifest: dict) -> None:
@@ -114,7 +116,7 @@ def _validate_manifest_schema(repo: pathlib.Path, manifest: dict) -> None:
         raise RuntimeError(f"dev bundle release-manifest.json 未通過 schema 驗證：{summary}")
 
 
-def assemble_stage3_dev_bundle(
+def assemble_stage2_dev_bundle(
     *,
     repo: pathlib.Path,
     out_dir: pathlib.Path,
@@ -124,14 +126,20 @@ def assemble_stage3_dev_bundle(
     target_triple: str,
     git_revision: str,
     contract_revision: str,
+    python_exe: pathlib.Path | None = None,
+    python_version: str | None = None,
 ) -> pathlib.Path:
-    """組裝最小合規的 Stage 3 Windows dev bundle（`dev_build: true`），回傳 `versions/<version>`。"""
+    """組裝與 Linux `gate_prereqs.sh` 同階段的 Stage 2 Windows dev bundle（`stage: "rust-2-dev"`），回傳 `versions/<version>`。"""
     repo = repo.resolve()
     out_dir = out_dir.resolve()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError(f"bundle version 格式不合法：{version!r}")
     if not cli_exe.is_file() or not daemon_exe.is_file():
         raise FileNotFoundError(f"缺少 CLI 或 daemon 執行檔：{cli_exe} / {daemon_exe}")
+    runtime_src = (python_exe or pathlib.Path(sys.executable)).resolve()
+    if not runtime_src.is_file():
+        raise FileNotFoundError(f"缺少 Python runtime 執行檔：{runtime_src}")
+    py_ver = python_version or ".".join(str(part) for part in sys.version_info[:3])
 
     sys.path.insert(0, str(repo))
     import sw_core.release_manifest as rm
@@ -151,51 +159,38 @@ def assemble_stage3_dev_bundle(
     shutil.copyfile(daemon_exe, staged_daemon)
     shutil.copyfile(staged_cli, root_bin / "serialwrap.exe")
     shutil.copyfile(staged_daemon, root_bin / "serialwrapd.exe")
-    _copy_assets(repo, version_dir)
+    package_dir = _stage_stage2_py_tree(repo, version_dir, runtime_src)
+    py_dir = version_dir / "py"
 
     cli_sha = _sha256_file(staged_cli)
     daemon_sha = _sha256_file(staged_daemon)
-    profiles_sha = rm.tree_sha256(str(version_dir / "assets" / "profiles"))
-    manifest = {
-        "schema_version": 1,
-        "bundle_version": version,
-        "stage": "3",
-        "dev_build": True,
-        "retirement": {"python_daemon": "removed"},
-        "created_at": mkwin._created_at(repo, git_revision),
-        "target": target_triple,
-        "git_revision": git_revision,
-        "contract_revision": contract_revision,
-        "components": {
-            "cli": {
-                "implementation": "rust",
-                "version": version,
-                "git_revision": git_revision,
-                "path": "bin/serialwrap.exe",
-                "sha256": cli_sha,
-            },
-            "daemon": {
-                "implementation": "rust",
-                "version": version,
-                "git_revision": git_revision,
-                "code_fingerprint": daemon_sha[:12],
-                "launcher": {"path": "bin/serialwrapd.exe", "sha256": daemon_sha},
-            },
-            "assets": {
-                "skill_sha256": _sha256_file(version_dir / "assets" / "skill" / "SKILL.md"),
-                "skill_windows_sha256": _sha256_file(version_dir / "assets" / "skill" / "SKILL_WINDOWS.md"),
-                "profiles_sha256": profiles_sha,
-            },
-            "supervisor": {
-                "default_mode": "on-demand",
-                "definition_sha256": _sha256_file(repo / "sw_core" / "systemd_units.py"),
-                "task_xml_template_sha256": mkwin._task_xml_template_sha(
-                    repo / "crates" / "sw-pal" / "src" / "service_ctl.rs"
-                ),
-            },
-        },
-        "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
-    }
+    runtime_sha = _sha256_file(py_dir / "python.exe")
+    # 與 Rust install_layout::tree_sha256_with_prefix(dir/py/sw_core, "sw_core/") 及 sw_core.release_manifest.package_tree_sha256 逐位元組對齊
+    pkg_rels = rm._walk_files(str(package_dir), str(py_dir))
+    package_tree = rm._digest_pairs((rel, str(py_dir.joinpath(*rel.split("/")))) for rel in pkg_rels)
+    profiles_sha = rm.tree_sha256(str(package_dir / "assets" / "profiles"))
+    manifest = mkwin.build_stage_manifest(
+        version=version,
+        stage="2",
+        created_at=mkwin._created_at(repo, git_revision),
+        target=target_triple,
+        git_revision=git_revision,
+        contract_revision=contract_revision,
+        cli_sha=cli_sha,
+        daemon_launcher_sha=daemon_sha,
+        fingerprint=mkwin.rust_daemon_fingerprint(staged_daemon),
+        runtime_sha=runtime_sha,
+        py_version=py_ver,
+        package_tree=package_tree,
+        skill_sha=_sha256_file(package_dir / "assets" / "skill" / "SKILL.md"),
+        skill_windows_sha=_sha256_file(package_dir / "assets" / "skill" / "SKILL_WINDOWS.md"),
+        profiles_tree=profiles_sha,
+        supervisor_sha=_sha256_file(package_dir / "systemd_units.py"),
+        task_xml_template_sha=mkwin._task_xml_template_sha(
+            repo / "crates" / "sw-pal" / "src" / "service_ctl.rs"
+        ),
+        dev=True,
+    )
     _validate_manifest_schema(repo, manifest)
 
     manifest_path = version_dir / "release-manifest.json"
@@ -268,7 +263,7 @@ def build_prereqs(repo: pathlib.Path, prereqs_root: pathlib.Path | None = None) 
         if not p.is_file():
             raise RuntimeError(f"建置後找不到預期執行檔：{p}")
 
-    assemble_stage3_dev_bundle(
+    assemble_stage2_dev_bundle(
         repo=repo,
         out_dir=base_bundle,
         version=BASE_VERSION,
@@ -278,7 +273,7 @@ def build_prereqs(repo: pathlib.Path, prereqs_root: pathlib.Path | None = None) 
         git_revision=git_revision,
         contract_revision=contract_revision,
     )
-    assemble_stage3_dev_bundle(
+    assemble_stage2_dev_bundle(
         repo=repo,
         out_dir=feature_bundle,
         version=version,

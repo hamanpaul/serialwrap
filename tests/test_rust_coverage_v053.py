@@ -1467,17 +1467,20 @@ def test_k7_windows_job_installs_same_python_pins_and_gate_prereqs(tmp_path):
     assert pins(win_steps) == want
     assert any("gate_prereqs_windows.py" in str(s.get("run", "")) for s in win_steps)
 
-    # 驗證 gate_prereqs_windows.assemble_stage3_dev_bundle 產出的 manifest 通過 contracts schema 與 SHA256SUMS。
+    # 驗證 gate_prereqs_windows.assemble_stage2_dev_bundle 產出的 manifest 與 Linux gate_prereqs.sh（Stage 2 dev）
+    # 形狀一致（含 state_schema，否則 rollback.rs::schemas_incompatible(None, None) 會拒絕更新）、並通過 schema 與 SHA256SUMS。
     spec = importlib.util.spec_from_file_location("gate_prereqs_windows_under_test", ROOT / "scripts" / "rust" / "gate_prereqs_windows.py")
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     cli_bin = tmp_path / "serialwrap.exe"
     daemon_bin = tmp_path / "serialwrapd.exe"
+    py_bin = tmp_path / "python.exe"
     cli_bin.write_bytes(b"MZ-fake-cli")
     daemon_bin.write_bytes(b"MZ-fake-daemon")
+    py_bin.write_bytes(b"MZ-fake-python")
     out = tmp_path / "win-dev-bundle"
-    vdir = mod.assemble_stage3_dev_bundle(
+    vdir = mod.assemble_stage2_dev_bundle(
         repo=ROOT,
         out_dir=out,
         version="0.5.2",
@@ -1486,18 +1489,47 @@ def test_k7_windows_job_installs_same_python_pins_and_gate_prereqs(tmp_path):
         target_triple="x86_64-pc-windows-msvc",
         git_revision="a" * 40,
         contract_revision="b" * 40,
+        python_exe=py_bin,
+        python_version="3.12.3",
     )
     manifest = json.loads((vdir / "release-manifest.json").read_text(encoding="utf-8"))
-    assert manifest["stage"] == "3"
-    assert manifest["dev_build"] is True
-    assert manifest["retirement"] == {"python_daemon": "removed"}
+    # 與 Linux scripts/rust/gate_prereqs.sh（mkbundle.sh --dev --stage 2）同形狀：rust-2-dev、無 retirement、具 state_schema
+    linux_prereqs = (ROOT / "scripts" / "rust" / "gate_prereqs.sh").read_text(encoding="utf-8")
+    assert "--dev --stage 2" in linux_prereqs
+    assert manifest["stage"] == "rust-2-dev"
+    assert "retirement" not in manifest
+    assert set(manifest.keys()) == {
+        "schema_version", "bundle_version", "stage", "created_at", "target",
+        "git_revision", "contract_revision", "components", "pairing",
+    }
+    assert set(manifest["components"].keys()) == {"cli", "python_cli_delegate", "daemon", "assets", "supervisor"}
+    daemon = manifest["components"]["daemon"]
+    assert daemon["implementation"] == "rust"
+    assert daemon["entry"] == ["bin/serialwrapd.exe"]
+    assert daemon["state_schema"] == "python-state-v0"
+    assert daemon["code_fingerprint"] == hashlib.sha256(b"MZ-fake-daemon").hexdigest()[:12]
+    assert daemon["runtime"] == {
+        "path": "py/python.exe",
+        "python_version": "3.12.3",
+        "sha256": hashlib.sha256(b"MZ-fake-python").hexdigest(),
+    }
+    assert daemon["package"]["tree_sha256"] == manifest["components"]["python_cli_delegate"]["tree_sha256"]
     assert (out / "bin" / "serialwrap.exe").is_file()
     assert (out / "bin" / "current-release.json").is_file()
     sums = (vdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
     listed = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in sums}
-    assert "bin/serialwrap.exe" in listed and "bin/serialwrapd.exe" in listed
+    for rel in (
+        "bin/serialwrap.exe",
+        "bin/serialwrapd.exe",
+        "py/python.exe",
+        "py/sw_core/assets/skill/SKILL.md",
+        "py/sw_core/assets/skill/SKILL_WINDOWS.md",
+        "py/sw_core/systemd_units.py",
+    ):
+        assert rel in listed, f"SHA256SUMS 缺列 {rel}"
     assert listed["bin/serialwrap.exe"] == hashlib.sha256(b"MZ-fake-cli").hexdigest()
     assert listed["bin/serialwrapd.exe"] == hashlib.sha256(b"MZ-fake-daemon").hexdigest()
+    assert listed["py/python.exe"] == hashlib.sha256(b"MZ-fake-python").hexdigest()
 
 
 def test_k7_merge_job_runs_the_gate_with_allow_missing_windows_and_uploads_report():
