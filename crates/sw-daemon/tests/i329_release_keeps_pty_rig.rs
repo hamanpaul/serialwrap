@@ -168,3 +168,43 @@ fn l1_l4_release_before_adopt_keeps_held_pty_and_reclaims() {
         io.written()[written..].windows(13).any(|w| w == b"after reclaim")
     });
 }
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// L3（經真實 hub）：RELEASED 期間打的字（含收回當下還在 PTY 內、hub 尚未讀的）在 attach 後不會出現在 UART；console 看到
+/// 釋出與已收回兩行說明；收回後打的字照常送出。
+#[test]
+fn l3_input_typed_while_released_never_reaches_uart() {
+    let rig = build_rig();
+    let (_cid, slave, io) = attach_console(&rig);
+    set_held(&rig, &[&slave]);
+    settle_hub(&rig);
+    let released = rig.service.call(
+        "device.release",
+        r#"{"selector":"COM0","source":"agent:i329","reason":"flash"}"#,
+    );
+    assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)), "{released:?}");
+    let tx_at_release = rig.device.tx_len();
+    support::wait_until("釋出說明行", || contains(&io.written(), "已由 agent:i329 釋出".as_bytes()));
+    io.push_input(b"secret-line\r");
+    io.push_input(b"half");
+    settle_hub(&rig);
+    // 收回前一刻打的字還在 PTY 內（hub 停住、尚未讀取）。
+    let gate = stall_hub(&rig);
+    io.push_input(b"in-kernel");
+    let attached = rig.service.call("device.attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
+    release_hub(&gate);
+    rig.service.wait_state("COM0", "ATTACHED");
+    support::wait_until("已收回說明行", || contains(&io.written(), "已收回".as_bytes()));
+    settle_hub(&rig);
+    rig.service.settle();
+    let tx = rig.device.tx_since(tx_at_release);
+    for needle in [&b"secret-line"[..], b"half", b"in-kernel"] {
+        assert!(!contains(&tx, needle), "RELEASED 期間的輸入送進 UART：{:?}", String::from_utf8_lossy(&tx));
+    }
+    io.push_input(b"after");
+    support::wait_until("收回後的輸入照常送出", || contains(&rig.device.tx_since(tx_at_release), b"after"));
+}

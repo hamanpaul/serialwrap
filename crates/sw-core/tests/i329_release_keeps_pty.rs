@@ -213,46 +213,115 @@ const L7B_ATTACH: &str = r#"{"ok":true,"session":{"session_id":"t:COM0","profile
 // ---------------- L3：RELEASED 期間的說明行與輸入丟棄 ----------------
 
 /// L3：保留的 console 在 RELEASED 時收到一行說明（誰、原因、收回前輸入不會送出）；半行、整行、連打一律丟棄並各記
-/// 一筆 `console_input_rejected`（reason=release），收回後不補送。
+/// 一筆 `console_input_rejected`（reason=release），收回後不補送。c1 是 raw owner、c2 走 line-buffer（release 前已有半行）。
 #[test]
 fn l3_released_console_notice_and_input_dropped_not_replayed() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_ready();
     h.attach_pty_console("c1", true);
-    // release 前打了半行（line editor／deferred 內的殘片也不得在收回後送出）。
-    h.input("c1", b"pre");
+    h.attach_pty_console("c2", true);
+    // release 前 c2（line-buffer）打了半行：收回後不得送出。
+    h.input("c2", b"pre");
     let tx_before = h.tx_order().len();
     let (_reply, phase1, after) = release_full(&mut h, "agent:flasher", PyValue::from("flash fw"));
+    assert!(h.core.human_console().consoles.contains_key("c1"), "有人開著的 PTY console 保留");
+    assert!(h.core.human_console().consoles.contains_key("c2"));
+    assert_eq!(
+        release_rejected_metas(&h, "c2").len(),
+        1,
+        "release 前 line editor 的半行丟棄並記一筆：{:?}",
+        h.wal_meta_events()
+    );
     let mut fx = phase1;
     fx.extend(after);
-    assert!(h.core.human_console().consoles.contains_key("c1"), "有人開著的 PTY console 保留");
-    let notice = console_out_text(&fx, "c1");
-    assert!(notice.contains("agent:flasher"), "說明行含 source：{notice:?}");
-    assert!(notice.contains("flash fw"), "說明行含 reason：{notice:?}");
-    assert!(notice.contains("不會送出"), "說明行註明收回前輸入不會送出：{notice:?}");
+    for cid in ["c1", "c2"] {
+        let notice = console_out_text(&fx, cid);
+        assert!(notice.contains("agent:flasher"), "說明行含 source：{notice:?}");
+        assert!(notice.contains("flash fw"), "說明行含 reason：{notice:?}");
+        assert!(notice.contains("不會送出"), "說明行註明收回前輸入不會送出：{notice:?}");
+        assert_eq!(notice.matches("[serialwrap]").count(), 1, "只送一行：{notice:?}");
+    }
 
-    // RELEASED 期間：半行、整行、連打。
-    let chunks: [&[u8]; 5] = [b"ab", b"ls -l\r", b"x", b"y", b"z"];
-    for chunk in chunks {
-        let fx = h.input("c1", chunk);
+    // RELEASED 期間：半行、整行、連打（raw 與 line-buffer 兩種 console）。
+    let chunks: [(&str, &[u8]); 6] = [
+        ("c1", b"ab"),
+        ("c2", b"ls -l\r"),
+        ("c1", b"x"),
+        ("c1", b"y"),
+        ("c1", b"z"),
+        ("c2", b"cd"),
+    ];
+    for (cid, chunk) in chunks {
+        let fx = h.input(cid, chunk);
         assert_eq!(count(&fx, |e| matches!(e, Effect::HumanTx { .. })), 0);
     }
-    assert_eq!(
-        release_rejected_metas(&h, "c1").len(),
-        chunks.len(),
-        "每段輸入恰記一筆 console_input_rejected（reason=release）"
-    );
+    assert_eq!(release_rejected_metas(&h, "c1").len(), 4, "每段輸入恰記一筆（reason=release）");
+    assert_eq!(release_rejected_metas(&h, "c2").len(), 3);
     assert_eq!(h.deferred_len("c1"), 0);
+    assert_eq!(h.deferred_len("c2"), 0);
 
     let (_attach, fx) = reclaim_ready(&mut h);
-    // adopt 之後、hub 的輸入屏障之前才送達 core 的輸入（RELEASED 期間打的、還在 PTY／佇列中）也不得送出。
+    assert_eq!(h.input_barrier_tokens().len(), 1, "收回時要求一次輸入屏障");
+    assert!(!console_out_text(&fx, "c1").contains("已收回"), "屏障到達前不宣告已收回");
+    // adopt 之後、hub 的輸入屏障之前才送達 core 的輸入（RELEASED 期間打的、還在佇列中）也不得送出。
     let late = h.input("c1", b"late");
     assert_eq!(count(&late, |e| matches!(e, Effect::HumanTx { .. })), 0);
+    assert_eq!(release_rejected_metas(&h, "c1").len(), 5);
+    // hub 在屏障前從 PTY 讀到的（還在 kernel 緩衝內的）字同樣丟棄並記錄。
+    let lifetime = h.lifetime("c2");
+    let epoch = h.core.generations().input_epoch;
+    let fx = h.deliver_input_barrier(vec![sw_core::mailbox::BarrierDrop {
+        client_id: "c2".into(),
+        client_lifetime: lifetime,
+        input_epoch: epoch,
+        bytes: 7,
+    }]);
+    assert_eq!(release_rejected_metas(&h, "c2").len(), 4);
+    assert!(console_out_text(&fx, "c1").contains("已收回"), "屏障到達後顯示一行已收回");
     assert_eq!(count(&fx, |e| matches!(e, Effect::HumanTx { .. })), 0);
-    for needle in [&b"pre"[..], b"ab", b"ls -l", b"late"] {
+    for needle in [&b"pre"[..], b"ab", b"ls -l", b"late", b"cd"] {
         assert!(!uart_saw(&h, needle), "收回後不得補送 {:?}", String::from_utf8_lossy(needle));
     }
     assert_eq!(h.tx_order().len(), tx_before, "attach 後 UART 上看不到人在 RELEASED 期間打的任何 byte");
+    // 屏障之後的輸入照一般規則送出（raw owner c1）。
+    let fx = h.input("c1", b"\x1b[A");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::HumanTx { .. })), 1, "收回後的即時按鍵可用");
+}
+
+/// L3：說明行的 source／reason 清掉控制字元（C0、DEL、C1）並設長度上限；reason 為 null 時顯示「-」。
+#[test]
+fn l3_notice_fields_sanitized_and_capped() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    let long = "r".repeat(200);
+    let reason = format!("a\r\nb\x1b[2J\u{9b}c{long}");
+    let (_reply, _, after) = release_full(&mut h, "agent:\x1b[31mred\x07\x7f", PyValue::from(reason));
+    let notice = console_out_text(&after, "c1");
+    let body = notice.trim_start_matches("\r\n").trim_end_matches("\r\n");
+    assert!(!body.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || (0x80..=0x9f).contains(&(c as u32))), "{notice:?}");
+    assert!(body.contains("agent:[31mred"), "{notice:?}");
+    assert!(body.contains("ab[2Jc"), "{notice:?}");
+    assert!(body.contains('…'), "超長 reason 截斷：{notice:?}");
+    assert!(!body.contains(&"r".repeat(64)), "{notice:?}");
+
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    let (_reply, _, after) = release_full(&mut h, "agent:t", PyValue::Null);
+    assert!(console_out_text(&after, "c1").contains("原因：-"));
+}
+
+/// L3：已 RELEASED 的冪等 release（`already_released`）不重送說明行。
+#[test]
+fn l3_idempotent_release_does_not_resend_notice() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    release_full(&mut h, "agent:t", PyValue::Null);
+    let (reply, fx) = h.rpc_full(release_req("agent:u", PyValue::Null));
+    assert_eq!(reply.unwrap().get("already_released"), Some(&PyValue::Bool(true)));
+    assert_eq!(console_out_text(&fx, "c1"), "");
 }
 
 // ---------------- L4：收回沿用保留的 PTY ----------------
@@ -273,7 +342,10 @@ fn l4_attach_reuses_retained_pty_and_vtty() {
     assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleAdopt { .. })), 0, "不建新的 console");
     assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleCloseAll | Effect::ConsoleClose { .. })), 0);
     assert!(h.core.human_console().consoles.contains_key("c1"));
+    let fx = h.deliver_input_barrier(Vec::new());
     assert!(console_out_text(&fx, "c1").contains("已收回"), "console 顯示一行已收回");
+    // UART 輸出恢復後照常送到原本的 console（RX fan-out 由 hub 依 consoles 送出；core 端確認 console 仍登記且為 primary）。
+    assert_eq!(h.core.human_console().primary_client_id.as_deref(), Some("c1"));
 }
 
 /// L4：哨兵本身有人開著（`minicom -D <session list 的 vtty>`）：收回後 vtty 仍是同一個哨兵路徑，新開的哨兵 PTY 丟棄。

@@ -126,3 +126,77 @@ fn l2_close_all_except_never_blocks_on_stalled_hub() {
     h.settle();
     assert!(!stuck.closed());
 }
+
+fn barriers(h: &HubHarness) -> Vec<(u64, Vec<sw_core::mailbox::BarrierDrop>)> {
+    h.data_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            sw_core::mailbox::DataEvent::ConsoleInputBarrier { token, dropped } => Some((token, dropped)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn input_bytes(h: &HubHarness, cid: &str) -> Vec<u8> {
+    h.data_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            sw_core::mailbox::DataEvent::ConsoleInputBytes { client_id, bytes, .. } if client_id == cid => Some(bytes),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// L3：屏障前還在 PTY 內（hub 尚未讀）的輸入由 hub 讀掉、只回報 bytes 數，不會以 `ConsoleInputBytes` 送出；屏障排在
+/// 此前已送出的輸入之後。
+#[test]
+fn l3_input_barrier_drains_unread_pty_input() {
+    let h = HubHarness::pty("COM0");
+    let c = h.adopt_pty_with(FakeIo::unbounded());
+    h.settle();
+    c.push_input(b"early");
+    h.settle();
+    h.stall();
+    c.push_input(b"typed-while-released");
+    h.hub.input_barrier(1);
+    h.unstall();
+    h.settle();
+    assert_eq!(input_bytes(&h, &c.client_id()), b"early".to_vec(), "屏障前讀到的字不得以輸入送出");
+    let got = barriers(&h);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, 1);
+    assert_eq!(got[0].1.len(), 1);
+    assert_eq!(got[0].1[0].client_id, c.client_id());
+    assert_eq!(got[0].1[0].bytes, b"typed-while-released".len());
+    let events = h.data_events();
+    let barrier_at = events
+        .iter()
+        .position(|e| matches!(e, sw_core::mailbox::DataEvent::ConsoleInputBarrier { .. }))
+        .expect("barrier");
+    let early_at = events
+        .iter()
+        .position(|e| matches!(e, sw_core::mailbox::DataEvent::ConsoleInputBytes { .. }))
+        .expect("early");
+    assert!(early_at < barrier_at, "屏障排在此前的輸入之後");
+    // 屏障之後打的字照常送出。
+    c.push_input(b"after");
+    h.settle();
+    assert_eq!(input_bytes(&h, &c.client_id()), b"earlyafter".to_vec());
+    assert!(!c.closed());
+}
+
+/// L3：沒有任何 console 時屏障照樣送回（core 不會一直等）；多次請求只送最新者。
+#[test]
+fn l3_input_barrier_without_consoles_and_coalesced() {
+    let h = HubHarness::pty("COM0");
+    h.stall();
+    h.hub.input_barrier(3);
+    h.hub.input_barrier(4);
+    h.unstall();
+    h.settle();
+    let got = barriers(&h);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, 4);
+    assert!(got[0].1.is_empty());
+}

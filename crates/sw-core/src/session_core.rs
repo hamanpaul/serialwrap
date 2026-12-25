@@ -465,6 +465,11 @@ pub enum Effect {
     ConsoleCloseAllExcept {
         keep: Vec<String>,
     },
+    /// issue 329（BC-39 L3）：收回 release 保留的 console 時，請 hub 讀完各 console 當下可讀的輸入後在 data lane 送
+    /// `DataEvent::ConsoleInputBarrier{token}`（hub critical 旁路，永不阻塞）；沒有 hub 時 executor 直接送該事件。
+    ConsoleInputBarrier {
+        token: u64,
+    },
     /// P6 增補 #10（07 Task 10）：executor 把 `pending_pty[token]` 交給 hub（`HubCmd::AdoptPty`）。
     ConsoleAdopt {
         token: u64,
@@ -884,6 +889,10 @@ pub struct SessionCore {
     pending_release: Option<PendingRelease>,
     /// issue 329（BC-39 L1）：release 受理時算好的保留 console，交給同一事件的 Phase 1（`human_phase1`）取用。
     release_keep: Option<Vec<String>>,
+    /// issue 329（BC-39 L3）：release 保留 console 後的輸入閘門（RELEASED 期間與收回後到 hub 屏障之前一律丟棄並記錄）。
+    released_input_gate: ReleasedInputGate,
+    /// issue 329（BC-39 L3）：上一個送出的輸入屏障 token（單調遞增）。
+    last_input_barrier: u64,
     pending_auto_login: bool,
     shutdown_requested: bool,
     shutdown_complete: bool,
@@ -1042,6 +1051,17 @@ struct PendingReleaseClaim {
     reply: Reply,
     ack: Option<crossbeam_channel::Sender<crate::mailbox::WaitAck>>,
     release_deadline: std::time::Instant,
+}
+
+/// issue 329（BC-39 L3）：release 保留 console 時的輸入閘門。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleasedInputGate {
+    /// 沒有保留的 console（或已收回且屏障已到）：輸入照一般規則處理。
+    Off,
+    /// release Phase 1 保留了 console、尚未收回：輸入一律丟棄並記錄。
+    Released,
+    /// 已收回（新 bridge 已接上），等 hub 讀完收回前的輸入並送回同一 token 的屏障；之前到的輸入一律丟棄並記錄。
+    AwaitBarrier(u64),
 }
 
 struct PendingRelease {
@@ -1417,6 +1437,8 @@ impl SessionCore {
             capture_finalize_pending: false,
             pending_release: None,
             release_keep: None,
+            released_input_gate: ReleasedInputGate::Off,
+            last_input_barrier: 0,
             pending_auto_login: false,
             shutdown_requested: false,
             shutdown_complete: false,
@@ -2060,6 +2082,9 @@ impl SessionCore {
                 effects
                     .0
                     .extend(self.console_disconnected(&client_id, client_lifetime));
+            }
+            MailboxItem::Data(DataEvent::ConsoleInputBarrier { token, dropped }) => {
+                effects.0.extend(self.console_input_barrier(token, dropped));
             }
             #[cfg(feature = "test-fakes")]
             MailboxItem::Data(DataEvent::TestBarrier { .. }) => {}
@@ -7425,6 +7450,8 @@ impl SessionCore {
             worker,
             real_path,
         }];
+        // issue 329（BC-39 L4、L6）：release 保留的 console 依最新判定沿用或關閉，並請 hub 送輸入屏障。
+        effects.extend(self.reclaim_released_consoles(now));
         // uart_io.py `start()`：沒有保留 console 時以 internal 哨兵為 primary；與 bridge adopt 同一事件登記，
         // 之後任何 ATTACHED／READY 發布與 console_attach 都看得到它（Python 同一把鎖內完成）。
         if let Some(pty) = sentinel {
@@ -9401,6 +9428,8 @@ impl SessionCore {
         self.reset_reprobe_for_lifecycle();
         self.drain_stalled = false;
         self.set_state(SessionState::Released, now);
+        // issue 329（BC-39 L3）：保留的 console 顯示一行說明（已 RELEASED 的冪等 release 不經此處、不重送）。
+        self.notify_released_consoles();
     }
 
     // -----------------------------------------------------------------------

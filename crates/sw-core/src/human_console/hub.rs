@@ -100,6 +100,8 @@ pub struct HubCritical {
     /// 單調遞增的已提出 close-all 世代；不隨 pending 請求取出而歸零。
     pub close_generation: u64,
     pub shutdown: bool,
+    /// issue 329（BC-39 L3）：待處理的輸入屏障（token 單調遞增，只需最新者）。
+    pub input_barrier: Option<u64>,
 }
 
 /// hub 對外可讀的狀態。
@@ -288,6 +290,12 @@ impl HubHandle {
     }
     pub fn shutdown(&self) {
         self.critical(|c| c.shutdown = true);
+    }
+
+    /// issue 329（BC-39 L3）：請 hub 讀完各 console 當下可讀的輸入後，在 data lane 送 `ConsoleInputBarrier{token}`。
+    /// 寫 critical＋wake，永不阻塞。
+    pub fn input_barrier(&self, token: u64) {
+        self.critical(|c| c.input_barrier = Some(c.input_barrier.map_or(token, |t| t.max(token))));
     }
 
     /// reader 用的 tap（clone `rx`／`waker`／`status`）。
@@ -644,7 +652,11 @@ impl Hub {
                 };
                 // critical 鎖被他人持有時保守視為待處理。
                 let critical = critical.try_lock().map_or(true, |c| {
-                    !c.close.is_empty() || c.close_all || c.close_all_requests > 0 || c.shutdown
+                    !c.close.is_empty()
+                        || c.close_all
+                        || c.close_all_requests > 0
+                        || c.shutdown
+                        || c.input_barrier.is_some()
                 });
                 !cmd.is_empty() || !rx.is_empty() || flushable || critical
             })
@@ -661,6 +673,7 @@ impl Hub {
                 close_all_requests: std::mem::replace(&mut critical.close_all_requests, 0),
                 close_generation: critical.close_generation,
                 shutdown: critical.shutdown,
+                input_barrier: critical.input_barrier.take(),
             }
         };
         if taken.shutdown {
@@ -690,7 +703,57 @@ impl Hub {
         self.status
             .closed_markers
             .store(self.closed_before_adopt.len(), Ordering::Release);
+        if let Some(token) = taken.input_barrier {
+            let dropped = self.drain_input_for_barrier();
+            // 屏障不受 pending 上限限制（每次收回一筆）：遺失會讓 core 一直丟棄輸入。
+            self.pending
+                .push_back(Pending::Data(DataEvent::ConsoleInputBarrier { token, dropped }));
+        }
         false
+    }
+
+    /// issue 329（BC-39 L3）：讀完每個 PTY console 當下可讀的輸入（非阻塞，每個 client 至多 `BARRIER_DRAIN_READS` 次），
+    /// 內容丟棄、只回報 bytes 數。這些是收回前打的字，不得在收回後送出；EOF／讀取錯誤照一般規則移除並通知。
+    fn drain_input_for_barrier(&mut self) -> Vec<crate::mailbox::BarrierDrop> {
+        const BARRIER_DRAIN_READS: usize = 64;
+        let epoch = self.input_epoch.load(Ordering::Acquire);
+        // 只讀 PTY（保留的 console 只有 PTY）；TCP 的 telnet 協商不在此截斷，其輸入由 core 的閘門照樣丟棄並記錄。
+        let ids: Vec<MuxId> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| c.kind == ConsoleTransportKind::Pty)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut dropped = Vec::new();
+        let mut buf = vec![0u8; SERIAL_READ_CHUNK];
+        for id in ids {
+            let mut bytes = 0usize;
+            let mut gone = false;
+            for _ in 0..BARRIER_DRAIN_READS {
+                match self.mux.read(id, &mut buf) {
+                    Ok(ReadOutcome::Data(n)) if n > 0 => bytes += n,
+                    Ok(ReadOutcome::Data(_) | ReadOutcome::TimedOut | ReadOutcome::Woken) => break,
+                    Ok(ReadOutcome::Eof) | Err(_) => {
+                        gone = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(client) = self.clients.get(&id) {
+                if bytes > 0 {
+                    dropped.push(crate::mailbox::BarrierDrop {
+                        client_id: client.cid.clone(),
+                        client_lifetime: client.lifetime,
+                        input_epoch: epoch,
+                        bytes,
+                    });
+                }
+            }
+            if gone {
+                self.remove_client(id, true);
+            }
+        }
+        dropped
     }
 
     fn close_everything(&mut self) {

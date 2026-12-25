@@ -8502,6 +8502,16 @@ impl EffectExecutor for ManagerExec {
                     hub.close_all_except(&keep);
                 }
             }
+            Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
+                Some(hub) => hub.input_barrier(token),
+                // 沒有 hub 就沒有 console 輸入在途：直接在 data lane 尾端送回屏障。
+                None => {
+                    let _ = self.data.try_send(DataEvent::ConsoleInputBarrier {
+                        token,
+                        dropped: Vec::new(),
+                    });
+                }
+            },
             Effect::ConsoleAdopt {
                 ..
             } => unreachable!("ConsoleAdopt 必須經 execute_with_feedback 處理"),
