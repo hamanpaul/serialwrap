@@ -1,11 +1,144 @@
 """P1 console 對抗（human console 與 agent 命令共存的邊界）。"""
 from __future__ import annotations
 
+import base64
+import json
 import random
+import re
 import time
+from typing import Any
 
 from ..drivers import find_marker, strip_ansi
 from ..harness import Case, CaseResult, register
+
+# 匹配 COM0 常見 shell 提示符（prplOS／OpenWrt／op3／Smart4R／BusyBox），
+# 要求提示符字元（# 或 $）後至少有一個空白，避免在 `root@prplOS:/#` 尚未收到尾隨空白前過早命中
+# （prpl-template／op3-template 的 prompt_regex 皆要求尾隨空白才關閉 human 行）。
+_SHELL_PROMPT_LINE_RE = re.compile(
+    r"^(?:"
+    r"[A-Za-z0-9_.-]+@[A-Za-z0-9_. -]+:[^\r\n#$]*[#$][ \t]+"
+    r"|(?:[^\r\n#$]*[^#$>\s]|)[ \t]*[#$][ \t]+$"
+    r")"
+)
+
+
+def _decode_wal_payload(rec: dict[str, Any]) -> str:
+    raw = rec.get("payload_b64")
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        return base64.b64decode(raw, validate=False).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
+def _wait_human_console_ready(ctx, human, com: str, *, timeout_s: float = 15.0, poll_s: float = 0.2) -> bool:
+    """等 human console 取得 raw interactive ownership（tmux-minicom 另確認 minicom 已繪出畫面就緒）。"""
+    deadline = time.monotonic() + timeout_s
+    owner_since: float | None = None
+    is_tmux_minicom = getattr(human, "kind", "") == "tmux-minicom"
+    while time.monotonic() < deadline:
+        cl = ctx.sw.run("session", "console-list", "--selector", com)
+        consoles = cl.get("consoles") or []
+        if any(c.get("interactive_owner") for c in consoles):
+            if not is_tmux_minicom:
+                return True
+            if owner_since is None:
+                owner_since = time.monotonic()
+            capture_fn = getattr(human, "capture", None)
+            pane = capture_fn() if callable(capture_fn) else ""
+            lower = pane.lower()
+            if "ctrl-a" in lower or "welcome to minicom" in lower or "meta-z" in lower:
+                return True
+            if (time.monotonic() - owner_since) >= 3.0 and pane.strip():
+                return True
+        time.sleep(poll_s)
+    return False
+
+
+def _wait_human_line_complete(
+    ctx,
+    *,
+    com: str,
+    start_seq: int,
+    tx_token: str,
+    output_marker: str,
+    timeout_s: float,
+    poll_s: float = 0.2,
+) -> tuple[bool, dict[str, Any]]:
+    """以 WAL 事件確認本次 human TX（含 Enter）之後的新 RX 已出現命令輸出與新 prompt（V053-dab4b0c-5／T3）。"""
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    cursor = int(start_seq)
+    tx_buf = ""
+    tx_enter_seq: int | None = None
+    rx_after_tx = ""
+    saw_marker = False
+    matched_prompt = ""
+
+    while True:
+        while True:
+            exp = ctx.sw.run("wal", "export", "--from-seq", str(cursor))
+            records = exp.get("records") or []
+            if not records:
+                break
+            progressed = False
+            for rec in records:
+                seq = rec.get("seq")
+                if not isinstance(seq, int) or seq <= cursor:
+                    continue
+                cursor = seq
+                progressed = True
+                rec_com = rec.get("com")
+                if rec_com and rec_com != com:
+                    continue
+                direction = str(rec.get("dir") or "").upper()
+                text = _decode_wal_payload(rec)
+                if not text:
+                    continue
+                if direction == "TX":
+                    tx_buf += text
+                    if tx_enter_seq is None:
+                        tok_idx = tx_buf.find(tx_token)
+                        if tok_idx >= 0:
+                            after_tok = tx_buf[tok_idx + len(tx_token) :]
+                            if "\r" in after_tok or "\n" in after_tok:
+                                tx_enter_seq = seq
+                elif direction == "RX" and tx_enter_seq is not None and seq > tx_enter_seq:
+                    rx_after_tx += text
+            if not progressed:
+                break
+
+        if tx_enter_seq is not None and rx_after_tx:
+            clean_rx = re.sub(r"\r\n|\r", "\n", strip_ansi(rx_after_tx))
+            m_idx = clean_rx.find(output_marker)
+            if m_idx >= 0:
+                saw_marker = True
+                after_marker = clean_rx[m_idx + len(output_marker) :]
+                if "\n" in after_marker:
+                    for line in after_marker.split("\n")[1:]:
+                        if _SHELL_PROMPT_LINE_RE.match(line):
+                            matched_prompt = line
+                            return True, {
+                                "start_seq": start_seq,
+                                "tx_enter_seq": tx_enter_seq,
+                                "cursor_seq": cursor,
+                                "saw_marker": True,
+                                "matched_prompt": matched_prompt,
+                                "elapsed_s": round(time.monotonic() - t0, 3),
+                            }
+
+        if time.monotonic() >= deadline:
+            return False, {
+                "start_seq": start_seq,
+                "tx_enter_seq": tx_enter_seq,
+                "cursor_seq": cursor,
+                "saw_marker": saw_marker,
+                "matched_prompt": matched_prompt,
+                "rx_tail": strip_ansi(rx_after_tx)[-400:],
+                "elapsed_s": round(time.monotonic() - t0, 3),
+            }
+        time.sleep(poll_s)
 
 
 def _case(id, title, hints=(), requires=(), destructive=False):
@@ -125,13 +258,41 @@ def p1_con_busy(ctx):
     human = _open_human(ctx, "conbusy")
     iid = ""
     try:
-        time.sleep(6)
-        # 完整送出（不留半行）：BC-27（issue 364/264）下未按 Enter 的半行會先由
-        # human_line_in_flight 回 SESSION_BUSY；補 Enter（並等待完成）才能專驗 60s
-        # human_active 視窗的 SESSION_INTERACTIVE_BUSY（對齊 i364p_no_line_keeps_human_active_window）。
-        human.send_text("echo BUSYCHK")
+        if not _wait_human_console_ready(ctx, human, "COM0", timeout_s=15.0):
+            return CaseResult("FAIL", reason="human console 未於 15s 內取得 raw interactive ownership",
+                              category="environment", reason_code="raw_ownership_not_granted")
+        # 完整送出（不留半行）：BC-27（issue 364/264）下 human 行由 TX 邊界之後的新 prompt 結案；
+        # 以 POSIX 空引號拼接 `echo BUSYCHK''_<token>` 區分命令回顯與實際輸出，並自 WAL 觀測本次 TX
+        # 之後的新 RX 出現輸出與新 prompt，再於 60s human_active 視窗內做單次 interactive-open 斷言
+        # （V053-dab4b0c-5／T3）。
+        start_seq = int((ctx.sw.run("wal", "current-seq") or {}).get("seq") or 0)
+        token = f"{random.randint(10000, 99999)}"
+        marker = f"BUSYCHK_{token}"
+        human.send_text(f"echo BUSYCHK''_{token}")
         human.send_key("Enter")
-        time.sleep(1.5)
+
+        timeouts = (getattr(ctx, "cfg", None) or {}).get("timeouts") or {}
+        active_window_s = float(timeouts.get("human_active_window_s", 60))
+        wait_budget_s = min(30.0, max(5.0, active_window_s - 15.0))
+        completed, diag = _wait_human_line_complete(
+            ctx,
+            com="COM0",
+            start_seq=start_seq,
+            tx_token=token,
+            output_marker=marker,
+            timeout_s=wait_budget_s,
+        )
+        ctx.note("human-line-wait.json", json.dumps(diag, ensure_ascii=False, indent=2))
+        if not completed:
+            return CaseResult(
+                "FAIL",
+                reason=(
+                    f"human 行於 {wait_budget_s:.1f}s 內未完成"
+                    f"（tx_enter_seq={diag.get('tx_enter_seq')} saw_marker={diag.get('saw_marker')}）"
+                ),
+                category="test",
+                reason_code="human_line_not_completed",
+            )
         res = ctx.sw.run("session", "interactive-open", "--selector", "COM0",
                          "--owner", "agent:realhw", "--timeout", "10")
         ctx.note("interactive-open.json", str(res))

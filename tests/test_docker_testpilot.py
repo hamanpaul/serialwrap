@@ -1251,23 +1251,44 @@ def test_uart_harness_uses_real_echo_without_exec_prefix():
 @pytest.mark.core_portable
 @pytest.mark.memory_only
 def test_p1_con_busy_completes_line_before_interactive_open_for_bc27(monkeypatch: pytest.MonkeyPatch):
-    """BC-27：p1-con-busy 必須先補 Enter 結束輸入行再呼叫 interactive-open，專驗 60s human_active 視窗。"""
+    """BC-27：p1-con-busy 必須先補 Enter 並確認新 RX 輸出與新 prompt 結案後，再呼叫 interactive-open 專驗 60s human_active 視窗。"""
+    import base64
+
     if str(REPO) not in sys.path:
         sys.path.insert(0, str(REPO))
     from realhw.cases import p1_console  # noqa: PLC0415
 
-    monkeypatch.setattr(p1_console.time, "sleep", lambda _s: None)
+    clock = [0.0]
+    monkeypatch.setattr(p1_console.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_console.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
     events: list[tuple[str, str]] = []
+    sent_text: list[str] = []
+    wal_records: list[dict[str, Any]] = []
 
     class FakeHuman:
+        kind = "telnet"
+
         def open(self, _com: str) -> None:
             events.append(("open", _com))
 
         def send_text(self, text: str) -> None:
+            sent_text.append(text)
             events.append(("text", text))
 
         def send_key(self, key: str) -> None:
             events.append(("key", key))
+            if key == "Enter":
+                cmd = "".join(sent_text)
+                m = re.search(r"echo\s+(.+)", cmd)
+                out = m.group(1).replace("''", "").replace('""', "") if m else "BUSYCHK"
+                wal_records.append({
+                    "seq": 11, "com": "COM0", "dir": "TX", "source": "human:minicom",
+                    "payload_b64": base64.b64encode((cmd + "\r").encode("utf-8")).decode("ascii"),
+                })
+                wal_records.append({
+                    "seq": 12, "com": "COM0", "dir": "RX", "source": "device",
+                    "payload_b64": base64.b64encode(f"{out}\r\nroot@prplOS:/# ".encode("utf-8")).decode("ascii"),
+                })
 
         def close(self) -> None:
             events.append(("close", ""))
@@ -1275,16 +1296,24 @@ def test_p1_con_busy_completes_line_before_interactive_open_for_bc27(monkeypatch
     class FakeSw:
         def run(self, *args: str) -> dict[str, Any]:
             events.append(("sw", " ".join(args[:2])))
+            if args[:2] == ("session", "console-list"):
+                return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
+            if args[:2] == ("wal", "current-seq"):
+                return {"ok": True, "seq": 10}
+            if args[:2] == ("wal", "export"):
+                from_seq = int(args[args.index("--from-seq") + 1]) if "--from-seq" in args else 0
+                return {"ok": True, "records": [r for r in wal_records if r["seq"] > from_seq]}
             if args[:2] == ("session", "interactive-open"):
                 return {"ok": False, "error_code": "SESSION_INTERACTIVE_BUSY"}
             return {"ok": True}
 
     ctx = SimpleNamespace(human=lambda *_a: FakeHuman(), sw=FakeSw(), note=lambda *_a: None)
     res = p1_console.p1_con_busy(ctx)
-    assert res.verdict == "PASS"
+    assert res.verdict == "PASS", res
     idx_text = next(i for i, e in enumerate(events) if e[0] == "text")
     idx_open = next(i for i, e in enumerate(events) if e == ("sw", "session interactive-open"))
     assert ("key", "Enter") in events[idx_text:idx_open], f"送出 interactive-open 前未補 Enter：{events}"
+    assert ("sw", "wal export") in events[idx_text:idx_open], f"送出 interactive-open 前未以 WAL 確認新 RX／prompt：{events}"
 
 
 @pytest.mark.core_portable

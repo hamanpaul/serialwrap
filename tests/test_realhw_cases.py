@@ -439,3 +439,206 @@ def test_hotplug_rechecks_before_each_action(tmp_path, monkeypatch, phase):
                                    ("attach", "8-1"), ("restart",), ("list",)], "verdict": "PASS"},
         }
     assert observed == expected
+
+
+# ---------------------------------------------------------------- v0.5.3 第二輪審查回歸（V053-dab4b0c-5：p1-con-busy）
+
+
+def _b64_bytes(text: str) -> str:
+    import base64
+
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+@pytest.mark.core_portable
+def test_v053_dab4b0c_5_p1_con_busy_waits_for_delayed_prompt_after_tx(tmp_path, monkeypatch):
+    """V053-dab4b0c-5／T3：板子在 Enter 後延遲 >2s 才回 prompt；p1-con-busy 必須等到新 RX 輸出與新 prompt 才呼單次 interactive-open。"""
+    import re
+    from realhw.cases import p1_console
+
+    clock = [0.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(dt: float) -> None:
+        clock[0] += dt
+
+    monkeypatch.setattr(p1_console.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(p1_console.time, "sleep", fake_sleep)
+
+    sent_chunks: list[str] = []
+    wal_records: list[dict] = []
+    open_calls: list[float] = []
+    prompt_delivered = [False]
+    tx_sent_at: list[float] = []
+
+    class FakeHuman:
+        kind = "telnet"
+
+        def open(self, _com: str) -> None:
+            pass
+
+        def alive(self) -> bool:
+            return True
+
+        def send_text(self, text: str) -> None:
+            sent_chunks.append(text)
+
+        def send_key(self, key: str) -> None:
+            if key == "Enter":
+                tx_sent_at.append(clock[0])
+                cmd = "".join(sent_chunks)
+                wal_records.append({
+                    "seq": 101, "com": "COM0", "dir": "TX", "source": "human:minicom",
+                    "payload_b64": _b64_bytes(cmd + "\r"),
+                })
+
+        def capture(self) -> str:
+            return ""
+
+        def close(self) -> None:
+            pass
+
+    def _deliver_up_to_now() -> None:
+        if not tx_sent_at:
+            return
+        dt = clock[0] - tx_sent_at[0]
+        cmd = "".join(sent_chunks)
+        # 解析真實命令執行輸出（移除 POSIX 空引號拼接 '' / ""）
+        m = re.search(r"echo\s+(.+)", cmd)
+        expected_out = m.group(1).replace("''", "").replace('""', "") if m else "BUSYCHK"
+        have = {r["seq"] for r in wal_records}
+        if dt >= 0.4 and 102 not in have:
+            wal_records.append({
+                "seq": 102, "com": "COM0", "dir": "RX", "source": "device",
+                "payload_b64": _b64_bytes(cmd + "\r\n"),
+            })
+        if dt >= 1.8 and 103 not in have:
+            wal_records.append({
+                "seq": 103, "com": "COM0", "dir": "RX", "source": "device",
+                "payload_b64": _b64_bytes(f"{expected_out}\r\n[  12.345] bg kmsg\r\n"),
+            })
+        if dt >= 2.0 and 104 not in have:
+            # 尚缺尾隨空白的半截提示符
+            wal_records.append({
+                "seq": 104, "com": "COM0", "dir": "RX", "source": "device",
+                "payload_b64": _b64_bytes("root@prplOS:/#"),
+            })
+        if dt >= 2.2 and 105 not in have:
+            wal_records.append({
+                "seq": 105, "com": "COM0", "dir": "RX", "source": "device",
+                "payload_b64": _b64_bytes(" "),
+            })
+            prompt_delivered[0] = True
+
+    class FakeSw:
+        def run(self, *args: str) -> dict:
+            _deliver_up_to_now()
+            if args[:2] == ("session", "console-list"):
+                return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
+            if args[:2] == ("wal", "current-seq"):
+                return {"ok": True, "seq": wal_records[-1]["seq"] if wal_records else 100}
+            if args[:2] == ("wal", "export"):
+                from_seq = int(args[args.index("--from-seq") + 1]) if "--from-seq" in args else 0
+                return {"ok": True, "records": [r for r in wal_records if r["seq"] > from_seq]}
+            if args[:2] == ("session", "interactive-open"):
+                open_calls.append(clock[0])
+                if not prompt_delivered[0]:
+                    # BC-27：prompt 尚未到達時 human 行仍在途，必須回 SESSION_BUSY
+                    return {"ok": False, "error_code": "SESSION_BUSY", "detail": {"reason": "human_line_in_flight"}}
+                return {"ok": False, "error_code": "SESSION_INTERACTIVE_BUSY"}
+            return {"ok": True}
+
+    ctx = SimpleNamespace(
+        cfg={"timeouts": {"human_active_window_s": 60}},
+        human=lambda *_a: FakeHuman(),
+        sw=FakeSw(),
+        note=lambda name, content: (tmp_path / name).write_text(content, encoding="utf-8") and name,
+    )
+    res = p1_console.p1_con_busy(ctx)
+    assert res.verdict == "PASS", res
+    assert len(open_calls) == 1, f"應在 prompt 結案後做原本的單次斷言，實際呼叫次數={len(open_calls)}"
+    assert prompt_delivered[0], "interactive-open 呼叫前應已觀測到延後的 prompt"
+    assert tx_sent_at and (open_calls[0] - tx_sent_at[0]) >= 2.2, (tx_sent_at, open_calls)
+
+
+@pytest.mark.core_portable
+def test_v053_dab4b0c_5_p1_con_busy_fails_when_prompt_never_arrives(tmp_path, monkeypatch):
+    """V053-dab4b0c-5／T3：Enter 後輸出到達但 prompt 始終未回時，必須明確 FAIL 且不呼叫 interactive-open。"""
+    from realhw.cases import p1_console
+
+    clock = [0.0]
+    monkeypatch.setattr(p1_console.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p1_console.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt))
+
+    wal_records: list[dict] = []
+    open_calls: list[float] = []
+    sent: list[str] = []
+
+    class FakeHuman:
+        kind = "telnet"
+        def open(self, _com: str) -> None: pass
+        def alive(self) -> bool: return True
+        def send_text(self, text: str) -> None: sent.append(text)
+        def send_key(self, key: str) -> None:
+            if key == "Enter":
+                wal_records.append({
+                    "seq": 201, "com": "COM0", "dir": "TX", "source": "human:minicom",
+                    "payload_b64": _b64_bytes("".join(sent) + "\r"),
+                })
+                wal_records.append({
+                    "seq": 202, "com": "COM0", "dir": "RX", "source": "device",
+                    "payload_b64": _b64_bytes("#####\r\nstill running...\r\n"),
+                })
+        def capture(self) -> str: return ""
+        def close(self) -> None: pass
+
+    class FakeSw:
+        def run(self, *args: str) -> dict:
+            if args[:2] == ("session", "console-list"):
+                return {"ok": True, "consoles": [{"client_id": "c1", "interactive_owner": True}]}
+            if args[:2] == ("wal", "current-seq"):
+                return {"ok": True, "seq": 200}
+            if args[:2] == ("wal", "export"):
+                from_seq = int(args[args.index("--from-seq") + 1]) if "--from-seq" in args else 0
+                return {"ok": True, "records": [r for r in wal_records if r["seq"] > from_seq]}
+            if args[:2] == ("session", "interactive-open"):
+                open_calls.append(clock[0])
+                return {"ok": False, "error_code": "SESSION_INTERACTIVE_BUSY"}
+            return {"ok": True}
+
+    ctx = SimpleNamespace(
+        cfg={"timeouts": {"human_active_window_s": 60}},
+        human=lambda *_a: FakeHuman(),
+        sw=FakeSw(),
+        note=lambda name, content: (tmp_path / name).write_text(content, encoding="utf-8") and name,
+    )
+    res = p1_console.p1_con_busy(ctx)
+    assert res.verdict == "FAIL", res
+    assert res.reason_code == "human_line_not_completed", res
+    assert open_calls == [], f"human 行未完成前不得呼叫 interactive-open：{open_calls}"
+
+
+@pytest.mark.core_portable
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        ("root@prplOS:/# ", True),
+        ("root@OpenWrt:~# ", True),
+        ("root@Speedport Smart 4 Typ A:/# [ 42.1] kmsg", True),
+        ("paul@op3:~$ ", True),
+        ("/ # ", True),
+        ("# ", True),
+        ("$ ", True),
+        ("root@prplOS:/#", False),  # 尚缺尾隨空白
+        ("##### ", False),  # 裝飾線
+        ("BUSYCHK_12345", False),
+        ("[  12.345] eth0: link up", False),
+    ],
+)
+def test_v053_dab4b0c_5_shell_prompt_matcher_covers_real_boards(line: str, expected: bool):
+    """審查第 2 項：確認新 prompt 辨識規則涵蓋各實板提示符且不誤判裝飾線或半截提示符。"""
+    from realhw.cases import p1_console
+
+    assert bool(p1_console._SHELL_PROMPT_LINE_RE.match(line)) is expected
