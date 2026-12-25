@@ -1558,11 +1558,11 @@ fn l3_writer_panic_is_contained_and_queue_overflow_drops_low_level_first() {
         }
         fn set_mode(&self, p: &Path, m: u32) -> PalResult<()> { self.inner.set_mode(p, m) }
         fn open_append(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> { self.inner.open_append(p) }
-        fn open_append_private(&self, p: &Path) -> PalResult<Box<dyn AppendFile>> {
+        fn open_append_private(&self, p: &Path, mode: u32) -> PalResult<(Box<dyn AppendFile>, u64)> {
             if self.should_panic.swap(false, Ordering::SeqCst) {
                 panic!("測試注入 open_append_private panic");
             }
-            self.inner.open_append_private(p)
+            self.inner.open_append_private(p, mode)
         }
         fn file_size(&self, p: &Path) -> PalResult<Option<u64>> { self.inner.file_size(p) }
     }
