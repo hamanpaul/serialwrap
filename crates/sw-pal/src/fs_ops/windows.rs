@@ -30,7 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES,
     LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, READ_CONTROL, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -537,12 +537,14 @@ where
     // 單一步驟 OPEN_ALWAYS + FILE_FLAG_OPEN_REPARSE_POINT + 受保護 DACL 的 SECURITY_ATTRIBUTES：
     // - 不存在時建檔當下即套用擁有者限定 DACL（建檔與權限之間無空檔，不繼承父目錄群組讀取權）；
     // - 存在時不截斷也不取代，隨即以同一 handle 驗證一般磁碟檔並以 WRITE_DAC 收緊 DACL；
+    // - `SetSecurityInfo` 會先讀取物件既有的安全描述元，handle 須同時具 READ_CONTROL 與 WRITE_DAC
+    //   （Windows CI 原生實跑：缺 READ_CONTROL 時新建與既有檔都回 ERROR_ACCESS_DENIED，sink 完全不寫檔）；
     // - 不跟隨符號連結或 junction。
     // SAFETY: wide 為 NUL 結尾 UTF-16，sa／sd／dacl 在 CreateFileW 期間皆保持有效。
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | WRITE_DAC | SYNCHRONIZE,
+            FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &sa,
             OPEN_ALWAYS,
