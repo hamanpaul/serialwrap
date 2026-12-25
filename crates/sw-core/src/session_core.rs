@@ -7575,6 +7575,22 @@ impl SessionCore {
         }
     }
 
+    /// C1（BC-47）：登入 run 已結束但結果不套用時，取走 run 並以現況回覆所有等待者（rulings v053 Q2：每個已受理的
+    /// RPC 恰好回覆一次；`login_run` 只在真的有登入工作時存在）。自動重探的在途旗標一併放下。
+    fn take_login_run_replying(&mut self, now: Mono) -> Vec<Effect> {
+        let Some(run) = self.login_run.take() else {
+            return Vec::new();
+        };
+        if run.kind == LoginRunKind::AutoReprobe {
+            self.reprobe.inflight = false;
+        }
+        let mut effects = Vec::new();
+        for (waiter, kind) in run.waiters {
+            effects.extend(self.reprobe_reply(waiter, kind, now));
+        }
+        effects
+    }
+
     fn login_finished(
         &mut self,
         epoch: u64,
@@ -7613,7 +7629,9 @@ impl SessionCore {
             .as_ref()
             .is_some_and(|run| run.epoch == epoch && run.kind == LoginRunKind::Reprobe);
         if self.generations.conn_epoch != Some(epoch) {
-            return Vec::new();
+            // C1（BC-47）：run 已確認屬於本事件，結果不套用也要取走 run、回覆等待者。停止流程通常已先取走，這裡是防禦；
+            // 舊連線的 probe 保護已隨停止重設，不經 `finish_login_probe_guard`。
+            return self.take_login_run_replying(now);
         }
         if reprobe && self.state == SessionState::Attached {
             if let Some((_, message)) = login_exception(&result) {
@@ -7649,7 +7667,11 @@ impl SessionCore {
         if reprobe {
             // 既有 bridge 再探（attach_session ATTACHED 分支）：結果一律回填，quiet 撤銷造成的拒絕亦然（Python 同步 probe）。
             if self.state != SessionState::Attached {
-                return self.finish_login_probe_guard(epoch, fsm_gen, now);
+                // C1（BC-47，FR-core-1）：session 已不是 ATTACHED（例如期間轉 FLASHING）時結果不套用，但 run 已結束：取走
+                // run、以現況回覆所有等待者，`login_run` 不得殘留。
+                let mut effects = self.take_login_run_replying(now);
+                effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+                return effects;
             }
         } else if self.state != SessionState::Attaching
             || !self.login_run.as_ref().is_some_and(|run| {
@@ -7658,7 +7680,17 @@ impl SessionCore {
         {
             // 只丟棄「不屬於現行 attach run」的事件（已被新 run 取代或世代不符）；quiet arm 推進的 core
             // `fsm_gen` 不使現行 run 失效（審查 F15；Python `_attach_by_id` 照常寫 ATTACHED／READY／DETACHED）。
-            return self.finish_login_probe_guard(epoch, fsm_gen, now);
+            // C1（BC-47）：函式開頭已確認事件屬於現行 run；session 已離開 ATTACHING（例如 bind 的 attach 作業逾時寫成
+            // RECOVERING，#26）時結果不套用，run 仍要取走。
+            let mut effects = if self.login_run.as_ref().is_some_and(|run| {
+                run.epoch == epoch && run.kind == LoginRunKind::Attach && run.fsm_gen == fsm_gen
+            }) {
+                self.take_login_run_replying(now)
+            } else {
+                Vec::new()
+            };
+            effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
+            return effects;
         }
         let run = self.login_run.take();
         let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
@@ -8548,13 +8580,16 @@ impl SessionCore {
         result: crate::login_fsm::LoginOutcome,
         now: Mono,
     ) -> Vec<Effect> {
-        if self.generations.conn_epoch != Some(epoch)
-            || !self
-                .login_run
-                .as_ref()
-                .is_some_and(|run| run.epoch == epoch && run.fsm_gen == fsm_gen)
+        if !self
+            .login_run
+            .as_ref()
+            .is_some_and(|run| run.epoch == epoch && run.fsm_gen == fsm_gen)
         {
             return Vec::new();
+        }
+        if self.generations.conn_epoch != Some(epoch) {
+            // C1（BC-47）：屬於本 run 的結果，連線已換掉時不套用，但仍取走 run、回覆等待者（停止流程通常已先取走）。
+            return self.take_login_run_replying(now);
         }
         if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Permanent {
             return self.discard_handoff_login_run(now);
@@ -8583,9 +8618,15 @@ impl SessionCore {
         } else {
             self.auto_reprobe_converge(result, now, probe_failed_after_tx)
         };
-        // 等在 auto run 上的手動 attach／recover：以新世代重新 probe（第一個起 run，其餘加入等待）。
+        // 等在 auto run 上的手動 attach／recover：仍是 ATTACHED 時以新世代重新 probe（第一個起 run，其餘加入等待）。
+        // C1（BC-47，FR-core-1）：自動重探收斂後已不是 ATTACHED（READY 等）就直接回覆現況，不再起一次 probe——READY 上
+        // 起的 Reprobe run 結果不會套用，等待者因此永遠收不到回覆（Python `_probe_existing_bridge` 此時回 ok＋READY）。
         for (reply, kind) in deferred {
-            effects.extend(self.reprobe_existing_bridge(reply, kind, now));
+            if self.state == SessionState::Attached {
+                effects.extend(self.reprobe_existing_bridge(reply, kind, now));
+            } else {
+                effects.extend(self.reprobe_reply(reply, kind, now));
+            }
         }
         effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
         effects
