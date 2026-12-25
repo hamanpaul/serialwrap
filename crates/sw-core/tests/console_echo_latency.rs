@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use support::*;
 use sw_core::resources::MAILBOX_DATA_CHUNKS_CAP;
 use sw_core::session_core::SessionRequest;
+use sw_pal::fakes::serial::FakeWriteStep;
 use sw_proto::constants::CONSOLE_HUB_PENDING_EVENTS;
 use sw_proto::pyjson::PyValue;
 
@@ -127,6 +128,9 @@ fn evaluate_flood_control_verdict(
         return Ok(summary);
     }
     // 覆蓋率插樁模式：驗證可計數產品不變量，不放寬一般 CI 的毫秒門檻。
+    if obs.enqueued_bytes > 0 && obs.flood_tx_bytes == 0 {
+        return Err(format!("輸入洪流已入列但未實際送達 UART（入列後遺失）：{summary}"));
+    }
     if obs.flood_chunks_sent == 0 || obs.enqueued_bytes == 0 || obs.flood_tx_bytes == 0 {
         return Err(format!("輸入洪流未實際送達 UART 管線：{summary}"));
     }
@@ -204,6 +208,9 @@ fn evaluate_flood_control_verdict(
 enum FloodDelivery {
     Deliver,
     DropKeystrokes,
+    /// 按鍵照常入列（`enqueued_bytes > 0`），但裝置端丟棄洪流 byte、不記入 TX：
+    /// 模擬「已入列、未送抵 UART」，證明取樣以送達為準而非以入列為準。
+    DropAtUart,
 }
 
 fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -> FloodControlObservation {
@@ -222,6 +229,9 @@ fn run_console_input_flood_probe_with(
     let req_before = probe.entries("Request").len();
     // V053-e4151c9-1：啟動洪流前記下 READY 握手的 TX 位移，避免把握手 probe 誤算成洪流已送抵 UART。
     let tx_before_flood = rig.dev.tx_len();
+    if delivery == FloodDelivery::DropAtUart {
+        rig.dev.drop_tx_byte(Some(FLOOD_PAYLOAD_BYTE));
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let flood_chunks = Arc::new(AtomicU64::new(0));
@@ -233,7 +243,7 @@ fn run_console_input_flood_probe_with(
             // 約 1 MiB/s：每 8 ms 8 KiB
             let chunk = vec![FLOOD_PAYLOAD_BYTE; 8192];
             while !stop.load(Ordering::Relaxed) {
-                if delivery == FloodDelivery::Deliver {
+                if delivery != FloodDelivery::DropKeystrokes {
                     c1.push_input(&chunk);
                 }
                 flood_chunks.fetch_add(1, Ordering::Relaxed);
@@ -421,6 +431,68 @@ fn echo_sample(
     }
 }
 
+/// 按鍵 UART 寫入「已開始、尚未送抵」期間的控制要求（V053-8ce7fe4-1）：
+/// 以假 UART 的寫入同步點（`PauseBeforeSubmit`）扣住一個已出列的按鍵寫入，**在放行前**送 `GetState`，
+/// 要求在寫入仍被扣住時就收到 `READY` 回應，之後才放行並確認該鍵照常回顯。
+/// 以事件（寫入確實停在途中、裝置端 TX 尚未增加）證明兩者重疊；`reply_timeout` 只防測試掛死。
+/// `after_held` 供負對照在寫入被扣住後、送控制要求前動手腳；正式取樣傳空閉包。
+/// 任何路徑結束前都會放行寫入，不留下卡住的 writer。
+fn control_during_held_keystroke_write(
+    rig: &ActorRig,
+    console: &sw_pal::fakes::console::FakeConsoleRef,
+    key: u8,
+    reply_timeout: Duration,
+    after_held: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let tx_before = rig.dev.tx_len();
+    let written_before = console.written_len();
+    rig.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    console.push_input(&[key]);
+    if !rig.dev.wait_paused(sw_pal::fakes::settle::SETTLE_HARD_LIMIT) {
+        rig.dev.clear_write_script();
+        return Err("按鍵寫入未進入在途暫停點，無法建立重疊前提".to_string());
+    }
+    after_held();
+    let rx = rig.request_async(SessionRequest::GetState);
+    let reply = rx.recv_timeout(reply_timeout);
+    // 在放行前取樣：回應到達時，被扣住的寫入仍未送抵裝置。
+    let tx_at_reply = rig.dev.tx_len();
+    rig.dev.release_pause();
+    let resp = match reply {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => return Err(format!("按鍵寫入在途時 GetState 回錯誤：{err:?}")),
+        Err(_) => return Err(format!("按鍵寫入在途時控制要求遭卡住：{reply_timeout:?} 內未收到回應")),
+    };
+    if tx_at_reply != tx_before {
+        return Err(format!(
+            "控制回應到達前按鍵已送抵 UART（tx {tx_before}→{tx_at_reply}），未能證明與在途寫入重疊"
+        ));
+    }
+    let state = resp.get("session").and_then(|v| match v {
+        PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
+        _ => None,
+    });
+    if state != Some("READY") {
+        return Err(format!("按鍵寫入在途時 GetState 須為 READY：{resp:?}"));
+    }
+    // 放行後，被扣住的按鍵須照常送抵 UART 並回顯。
+    let limit = Instant::now() + Duration::from_secs(2);
+    loop {
+        let sent = rig.dev.tx_since(tx_before).contains(&key);
+        let echoed = {
+            let w = console.written();
+            w.len() > written_before && w[written_before..].contains(&key)
+        };
+        if sent && echoed {
+            return Ok(());
+        }
+        if Instant::now() >= limit {
+            return Err(format!("放行後按鍵未完成往返：sent={sent} echoed={echoed}"));
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// 一般 CI（非插樁）下按鍵→回顯的 p99 門檻（一毫秒都不改）。
 const KEYSTROKE_ECHO_P99_LIMIT: Duration = Duration::from_millis(10);
 /// 量測模式下穿插於按鍵取樣之間的控制要求間隔（每 N 個按鍵一次）。
@@ -490,17 +562,13 @@ fn console_keystroke_echo_p99_under_10ms() {
             Err(e) => panic!("第 {i} 個按鍵：{e}"),
         }
         std::thread::sleep(Duration::from_millis(5));
-        // 量測模式：取樣之間穿插控制要求（不計入按鍵樣本時間），確認 control 路徑沒有被按鍵流量卡住。
+        // 量測模式：每 N 個按鍵，另以假 UART 寫入同步點扣住一個在途按鍵寫入，於放行前送控制要求（不計入按鍵樣本時間），
+        // 確認 control 路徑在按鍵寫入處理中沒有被卡住（V053-8ce7fe4-1）。
         if instrumented && i % KEYSTROKE_CONTROL_EVERY == KEYSTROKE_CONTROL_EVERY - 1 {
             controls_expected += 1;
-            let rx = rig.request_async(SessionRequest::GetState);
-            if let Ok(Ok(resp)) = rx.recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT) {
-                let state = resp.get("session").and_then(|v| match v {
-                    PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
-                    _ => None,
-                });
-                assert_eq!(state, Some("READY"), "按鍵取樣期間 GetState 須為 READY：{resp:?}");
-                controls_responded += 1;
+            match control_during_held_keystroke_write(&rig, &c1, key, CONTROL_FLOOD_REPLY_TIMEOUT, &mut || {}) {
+                Ok(()) => controls_responded += 1,
+                Err(e) => eprintln!("[T9] 第 {i} 個按鍵的在途控制要求失敗：{e}"),
             }
         }
     }
@@ -516,6 +584,48 @@ fn console_keystroke_echo_p99_under_10ms() {
         Ok(summary) => eprintln!("[T9 instrumented={instrumented}] {summary}"),
         Err(msg) => panic!("{msg}"),
     }
+}
+
+/// V053-8ce7fe4-1：按鍵 UART 寫入在途（被假裝置扣住）時，控制要求須在放行前就得到 READY 回應。
+/// 一般與插樁模式都跑（不涉及毫秒門檻，只驗證重疊事件）。
+#[test]
+fn console_control_not_blocked_by_inflight_keystroke_write() {
+    let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let c1 = rig.attach_pty_console("c1");
+    rig.dev.set_loopback(true);
+    std::thread::sleep(Duration::from_millis(50));
+    for key in [b'a', b'b', b'c'] {
+        control_during_held_keystroke_write(&rig, &c1, key, CONTROL_FLOOD_REPLY_TIMEOUT, &mut || {})
+            .unwrap_or_else(|e| panic!("按鍵 {}：{e}", key as char));
+    }
+}
+
+/// 負對照：actor 卡在某個 Request（控制路徑確實被卡住）時，同一個 helper 必須回報「遭卡住」，
+/// 證明上面的測試不會在控制路徑卡住時仍得到通過。
+#[test]
+fn console_control_blocked_is_detected_by_held_write_helper() {
+    let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let c1 = rig.attach_pty_console("c1");
+    rig.dev.set_loopback(true);
+    std::thread::sleep(Duration::from_millis(50));
+    let mut held = None;
+    let err = control_during_held_keystroke_write(&rig, &c1, b'x', Duration::from_millis(300), &mut || {
+        // 按鍵寫入已被扣住之後，再讓 actor 卡在某個 Request：控制路徑確實被卡住。
+        let pause = rig.pause_before_event("Request");
+        let hold_rx = rig.request_async(SessionRequest::GetState);
+        pause
+            .entered
+            .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+            .expect("actor 須於安全網內進入 Request 暫停點");
+        held = Some((pause, hold_rx));
+    })
+    .expect_err("控制路徑被卡住時 helper 必須回報失敗");
+    assert!(err.contains("遭卡住"), "{err}");
+    let (pause, hold_rx) = held.expect("after_held 須已執行");
+    let _ = pause.resume.send(());
+    let _ = hold_rx.recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT);
 }
 
 /// T9 回歸：按鍵回顯判定在一般建置仍以 10 ms 門檻判紅；量測模式改判控制要求未被卡住並照印毫秒。
@@ -646,6 +756,18 @@ fn console_input_flood_uninstrumented_enforces_ms_threshold() {
     let dropped_err = evaluate_flood_control_verdict(&dropped, true, Duration::ZERO)
         .expect_err("B-1：同一測試台丟棄洪流按鍵時量測模式必紅");
     assert!(dropped_err.contains("未實際送達 UART"), "須因洪流未送達而失敗：{dropped_err}");
+
+    // 入列後遺失的負對照（V053-e4151c9-1 補強）：同一測試台、按鍵照常入列，但裝置端丟棄洪流 byte。
+    // 入列計數非零而送達取樣為零，量測模式必須因「已入列但未送達」而紅；
+    // 若把送達取樣誤接成入列計數，這支測試會轉綠而失效。
+    let lost = run_console_input_flood_probe_with(10, false, FloodDelivery::DropAtUart);
+    assert!(lost.tx_before_flood > 0, "負對照前提：READY 握手 TX 非零");
+    assert!(lost.flood_chunks_sent > 0, "負對照前提：洪流迴圈確實執行");
+    assert!(lost.enqueued_bytes > 0, "負對照前提：洪流按鍵確實入列（與丟棄於入列前的負對照不同）：{lost:?}");
+    assert_eq!(lost.flood_tx_bytes, 0, "裝置端丟棄後，送達取樣須為 0");
+    let lost_err = evaluate_flood_control_verdict(&lost, true, Duration::ZERO)
+        .expect_err("已入列但未送達 UART 時量測模式必紅");
+    assert!(lost_err.contains("已入列但未實際送達"), "須因入列後遺失而失敗：{lost_err}");
 
     let mut bad_sat_witness = obs.clone();
     bad_sat_witness.saturated_check = Some(SaturatedCheck {

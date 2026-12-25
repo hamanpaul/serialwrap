@@ -333,6 +333,8 @@ pub(crate) struct FakeDeviceInner {
     blocked_now: AtomicBool,
     /// P6 Task 9：loopback 游標（`Some(已回送的 tx 長度)`＝開啟）。
     loopback: Mutex<Option<usize>>,
+    /// 負對照用：預設 `Accept` 寫入確認成功，但等於此值的 byte 不記入裝置端 TX（模擬入列後、送抵 UART 前遺失）。
+    tx_drop_byte: Mutex<Option<u8>>,
     /// 下一次 close 於暫停點（`wait_paused`／`release_pause`）停住（審查 F46）。
     pause_close: AtomicBool,
     close_err: Mutex<Option<PalError>>,
@@ -383,6 +385,7 @@ impl FakeDeviceInner {
             pause_gen: Arc::new(AtomicU64::new(0)),
             blocked_now: AtomicBool::new(false),
             loopback: Mutex::new(None),
+            tx_drop_byte: Mutex::new(None),
             pause_close: AtomicBool::new(false),
             close_err: Mutex::new(None),
             configure_err: Mutex::new(None),
@@ -811,6 +814,16 @@ impl FakeDevice {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+    }
+
+    /// 負對照：之後 `Accept` 寫入（含預設的全數接受）仍回報成功，但等於 `byte` 的位元組不記入裝置端 TX，
+    /// 供「已入列但從未送抵 UART」情境證明取樣以送達為準（`None` 還原）。
+    pub fn drop_tx_byte(&self, byte: Option<u8>) {
+        *self
+            .inner
+            .tx_drop_byte
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = byte;
     }
 
     /// P6 Task 9：loopback——之後確認寫出的每個 byte 立即回送為 RX。
@@ -1506,6 +1519,11 @@ impl SerialWriter for FakeSerialWriter {
             }
             FakeWriteStep::Accept(n) => {
                 let to_accept = n.min(data.len());
+                let drop_byte = *self
+                    .inner
+                    .tx_drop_byte
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let mut committed = 0;
                 let submit_res = gate.submit(&mut || {
                     self.inner.os_submits.fetch_add(1, Ordering::SeqCst);
@@ -1522,7 +1540,7 @@ impl SerialWriter for FakeSerialWriter {
                         .tx
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .extend_from_slice(&data[..to_accept]);
+                        .extend(data[..to_accept].iter().copied().filter(|b| drop_byte != Some(*b)));
                     check_tx_triggers_and_matches(&self.inner);
                     if let Some(hook) = self
                         .inner
