@@ -7451,11 +7451,13 @@ impl SessionCore {
             real_path,
         }];
         // issue 329（BC-39 L4、L6）：release 保留的 console 依最新判定沿用或關閉，並請 hub 送輸入屏障。
+        let release_reclaim = self.released_input_gate == ReleasedInputGate::Released;
         effects.extend(self.reclaim_released_consoles(now));
         // uart_io.py `start()`：沒有保留 console 時以 internal 哨兵為 primary；與 bridge adopt 同一事件登記，
-        // 之後任何 ATTACHED／READY 發布與 console_attach 都看得到它（Python 同一把鎖內完成）。
+        // 之後任何 ATTACHED／READY 發布與 console_attach 都看得到它（Python 同一把鎖內完成）。release 收回時保留者
+        // 沒有哨兵也照常登記（審查 V053-fbf0baa-1），READY 的 session 恆有 internal 哨兵。
         if let Some(pty) = sentinel {
-            effects.extend(self.register_sentinel(pty, now));
+            effects.extend(self.register_sentinel(pty, release_reclaim, now));
         }
         if quiet_active {
             // 跨 detach 保留的 quiet：為新 epoch 排到期計時器，到期解除 fence（Python 時間式 gate；審查 92e0223_76de0cf bea2d8e-1）。

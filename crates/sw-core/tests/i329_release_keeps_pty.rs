@@ -808,7 +808,7 @@ fn l6_leave_and_reopen_same_pts_kept() {
 }
 
 /// L6：保留的哨兵在 RELEASED 期間沒人開了（掃描只更新 peer 判定）：attach 時依最新判定關閉，照今天的行為登記新哨兵；
-/// 同時保留的另一個有人開著的 console 照常沿用，primary 與 vtty 跟著它。
+/// 同時保留的另一個有人開著的 console 照常沿用，primary 與 vtty 跟著它（新哨兵排在它之後，審查 V053-fbf0baa-1）。
 #[test]
 fn l6_sentinel_left_while_released_closed_at_attach() {
     let mut h = ready_with_sentinel();
@@ -823,10 +823,14 @@ fn l6_sentinel_left_while_released_closed_at_attach() {
     let fx = bridge_with_sentinel(&mut h, 9_002, "/dev/pts/91", "sentinel0002");
     recv_ok(&rx);
     assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleClose { client_id } if client_id == SENTINEL_CID)), 1);
-    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleDiscard { token: 9_002 })), 1, "仍有保留者時新哨兵丟棄");
+    assert_eq!(count(&fx, |e| matches!(e, Effect::ConsoleDiscard { .. })), 0, "保留者沒有哨兵時新哨兵不丟棄");
+    assert_eq!(
+        count(&fx, |e| matches!(e, Effect::ConsoleAdopt { client_id, .. } if client_id == "sentinel0002")),
+        1
+    );
     login_ready(&mut h);
     let (rows, primary) = console_rows(&h);
-    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["c1"]);
+    assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), vec!["c1", "sentinel0002"]);
     assert_eq!(primary.as_deref(), Some("c1"));
     assert_eq!(vtty(&mut h), PyValue::from("/dev/pts/101"));
 }

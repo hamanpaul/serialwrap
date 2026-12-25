@@ -210,8 +210,8 @@ fn l3_input_typed_while_released_never_reaches_uart() {
 }
 
 /// L8（經真實 RPC 與 hub）：`RELEASED` 期間 `session clear`（照今天只回 `released:true`）與拔插（照今天維持 RELEASED）
-/// 不動保留的 console、不另建 hub；之後 `device attach` 沿用同一個 PTY，除了保留者以外的 console fd 全部關閉（新開的
-/// 哨兵由 hub 丟棄），不殘留 fd 或 hub thread。
+/// 不動保留的 console、不另建 hub；之後 `device attach` 沿用同一個 PTY，除了保留者與收回時新登記的哨兵（保留者裡沒有
+/// 哨兵，審查 V053-fbf0baa-1）以外的 console fd 全部關閉，不殘留 fd 或 hub thread。
 #[test]
 fn l8_clear_and_replug_while_released_no_fd_or_hub_leak() {
     use sw_pal::traits::DeviceInfo;
@@ -260,5 +260,20 @@ fn l8_clear_and_replug_while_released_no_fd_or_hub_leak() {
         .filter(|(path, c)| *path != slave && !c.closed())
         .map(|(path, _)| path)
         .collect();
-    assert!(open.is_empty(), "保留者以外的 console fd 都已關閉：{open:?}");
+    let list = rig.service.call("session.console_list", r#"{"selector":"COM0"}"#);
+    let Some(PyValue::List(rows)) = list.get("consoles") else {
+        panic!("console_list 應含 consoles：{list:?}")
+    };
+    let sentinels: Vec<String> = rows
+        .iter()
+        .filter_map(|row| match row {
+            PyValue::Dict(d) if d.get("label") == Some(&PyValue::from("primary")) => {
+                d.get("vtty").and_then(PyValue::as_str).map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sentinels.len(), 1, "收回後登記一個新哨兵：{list:?}");
+    assert_eq!(open, vec![&sentinels[0]], "保留者與新哨兵以外的 console fd 都已關閉");
+    assert!(sentinel_io(&rig).closed(), "release 前沒人開的哨兵已關閉");
 }

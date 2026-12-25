@@ -77,9 +77,9 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 
 ## 裝置 handoff（把 raw device 暫時交給外部工具，如 MCU 韌體燒錄）（#54）
 當外部工具需要對同一 raw `/dev/ttyUSBx` 做**獨佔**存取（例如 `ocp-mcu-upgrade` 燒錄 MCU SBL 二進位協定）時，serialwrap 持有該 FD 會造成 two-reader 競爭、外部工具 timeout。**不要**用 `session clear`（detach 後會自動 re-attach 搶回），改用 first-class handoff：
-1. `serialwrap device release --selector COM0 --source agent:flash --reason "flash MCU"`：serialwrap 關閉該 UART FD、clean-slate 清空沒人開著的 console、進入 `RELEASED`，**不會自動搶回**（跨 daemon 重啟亦保留）。Rust 0.5.3 起（BC-39，issue 329），人類 minicom 仍開著的 POSIX PTY console 保留（vtty 不變，回應多 `retained_consoles`，`closed_consoles` 只算真的關掉的）；`RELEASED` 期間 console 只顯示一行釋出說明，人打的字一律丟棄、收回後不送進板子。
+1. `serialwrap device release --selector COM0 --source agent:flash --reason "flash MCU"`：serialwrap 關閉該 UART FD、clean-slate 清空沒人開著的 console、進入 `RELEASED`，**不會自動搶回**（跨 daemon 重啟亦保留）。Rust 0.5.3 起（BC-39，issue 329），人類 minicom 仍開著的 POSIX PTY console 保留（路徑不變，回應多 `retained_consoles`，`closed_consoles` 只算真的關掉的；`session list` 的 vtty 本身沒人開著時照樣關閉，改顯示保留 console 的路徑）；`RELEASED` 期間 console 只顯示一行釋出說明，人打的字一律丟棄、收回後不送進板子。
 2. 外部工具獨佔該 raw device 完成燒錄。
-3. `serialwrap device attach --selector COM0`：收回裝置並重建 primary console（有保留的 console 時沿用原本的 PTY，`session list` 的 vtty 與 release 前相同，human 的 raw 操作權以新的 `interactive_id` 交還原本的 console；release 前的 `interactive_id` 一律失效）。外部仍持有時回 `DEVICE_STILL_HELD`（附 pids）；`--force` 只略過開檔前預檢，鎖後仍識別到 holder 時不會強制搶占，須等外部持有者釋放後再試。
+3. `serialwrap device attach --selector COM0`：收回裝置並重建 primary console（有保留的 console 時沿用原本的 PTY；release 前 `session list` 的 vtty 有人開著時與 release 前相同，沒人開著時已在 release 關閉，收回時另建新的 primary console，保留的 console 離開後 vtty 改指向它；human 的 raw 操作權以新的 `interactive_id` 交還原本的 console；release 前的 `interactive_id` 一律失效）。外部仍持有時回 `DEVICE_STILL_HELD`（附 pids）；`--force` 只略過開檔前預檢，鎖後仍識別到 holder 時不會強制搶占，須等外部持有者釋放後再試。
 4. 期間 `serialwrap session self-test --selector COM0` 在 `RELEASED` 會回 `external_holder` / `reclaimable` / `recommended_action`（`wait_external_flash` 或 `device_attach`）；屬唯讀偵測，不開 tty、不干擾燒錄。
 5. 被遺忘的 release 可由 self-test 的 `reclaimable=true` 辨識（裝置不會永久卡住，但需明確 `device attach` 收回）。
 6. 若 `device release` 回 `DRAIN_STALLED`（drain 逾 3 秒仍無成功的 handle 關閉回條）：session 維持 `RECOVERING`，**不要**讓外部工具開啟該裝置；以 `session list` 輪詢，只有 `RELEASED` 才交接，上限到期仍為 `RECOVERING` 時交由操作員檢查 daemon 與 handle。`DRAIN_STALLED` 不可盲目重試；晚到的成功回條仍會完成 release。
