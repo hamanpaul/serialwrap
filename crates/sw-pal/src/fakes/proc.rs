@@ -406,6 +406,21 @@ impl FakeProcScan {
     }
 }
 
+impl FakeProcScan {
+    /// `multi_open_tty_holders` 的結果：已設定 `multi_open_holders` 時用它，否則沿用 `serialwrapd_tty_holders`。
+    fn multi_open_result(&self, paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        let preset = self
+            .multi_open_holders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match preset {
+            Some(v) => v,
+            None => self.serialwrapd_tty_holders(paths),
+        }
+    }
+}
+
 impl ProcScan for FakeProcScan {
     fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
         self.instances_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -462,15 +477,12 @@ impl ProcScan for FakeProcScan {
 
     fn multi_open_tty_holders(&self, paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
         self.multi_open_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let preset = self
-            .multi_open_holders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        match preset {
-            Some(v) => v,
-            None => self.serialwrapd_tty_holders(paths),
-        }
+        self.multi_open_result(paths)
+    }
+
+    /// 結果與 `multi_open_tty_holders` 相同，但不計入 `multi_open_calls`（原生版不重新列舉 `/proc`）。
+    fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        self.multi_open_result(paths)
     }
 
     fn pid_alive(&self, pid: u32) -> bool {

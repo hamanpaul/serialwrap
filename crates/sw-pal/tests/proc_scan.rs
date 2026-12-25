@@ -636,3 +636,47 @@ fn fake_proc_stat(pid: u32, comm: &[u8], state: u8, start_ticks: u64) -> Vec<u8>
     stat.extend_from_slice(format!(" {start_ticks}\n").as_bytes());
     stat
 }
+
+#[cfg(unix)]
+#[test]
+fn posix_multi_open_holders_among_matches_per_tty_rescan() {
+    // 計畫 C1（Q6）：health.status 先列舉一次 serialwrapd，再逐 tty 以同一份 pid 查詢；結果須與逐 tty 各自重新列舉的
+    // `multi_open_tty_holders` 逐項相同（含 tty 本身 stat 失敗略過、fd 目錄讀不到降級的狀態規則）。
+    let tmp = tempfile::tempdir().unwrap();
+    let held = tmp.path().join("tty-held");
+    let idle = tmp.path().join("tty-idle");
+    std::fs::write(&held, b"").unwrap();
+    std::fs::write(&idle, b"").unwrap();
+    // 301：持有 tty-held；302：fd 不是目錄（讀不到 → Unknown）；303：非 serialwrapd，即使持有也不在範圍內。
+    for (pid, argv, fd_is_dir) in [(301u32, &b"serialwrapd\0"[..], true), (302, b"serialwrapd\0", false), (303, b"sleep\0", true)] {
+        let dir = tmp.path().join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cmdline"), argv).unwrap();
+        if fd_is_dir {
+            std::fs::create_dir_all(dir.join("fd")).unwrap();
+            std::os::unix::fs::symlink(&held, dir.join("fd/7")).unwrap();
+        } else {
+            std::fs::write(dir.join("fd"), b"not a directory").unwrap();
+        }
+    }
+    let scan = PosixProcScan::with_root(tmp.path());
+    let daemon_pids: Vec<u32> = scan.serialwrapd_instances().unwrap().iter().map(|d| d.pid).collect();
+    assert_eq!(daemon_pids, vec![301, 302]);
+    let missing = tmp.path().join("tty-missing");
+    for tty in [held.clone(), idle.clone(), missing] {
+        let one = std::slice::from_ref(&tty);
+        assert_eq!(
+            scan.multi_open_tty_holders_among(&daemon_pids, one),
+            scan.multi_open_tty_holders(one),
+            "{tty:?}"
+        );
+    }
+    assert_eq!(
+        scan.multi_open_tty_holders_among(&daemon_pids, &[]),
+        scan.multi_open_tty_holders(&[])
+    );
+    assert_eq!(
+        scan.multi_open_tty_holders_among(&daemon_pids, std::slice::from_ref(&held)),
+        (vec![301], HolderScanStatus::Unknown)
+    );
+}

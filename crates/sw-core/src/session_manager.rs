@@ -2619,24 +2619,54 @@ impl Shared {
     /// 07 D-09：RPC handler thread 取 `/proc` 持有者快照，經同一條 control sender 先於 request 送
     /// `ConsoleScan{source: Rpc}`（FIFO 保證 core 處理 request 前已更新 peer 判定）。lane 滿時略過。
     fn send_console_scan(&self, sid: &str) {
-        let Some(actor) = self.actor_of(sid) else {
+        if self.actor_of(sid).is_none() {
             return;
-        };
-        let scan = crate::human_console::ConsoleScanSnapshot {
+        }
+        let scan = self.console_snapshot();
+        self.send_console_scan_with(sid, &scan);
+    }
+
+    /// 計畫 C1（Q6；07 D-09「先取一次快照」）：一次 `/proc` 持有者快照，供同一個請求內的所有 session 共用。
+    fn console_snapshot(&self) -> crate::human_console::ConsoleScanSnapshot {
+        crate::human_console::ConsoleScanSnapshot {
             held: self.console.held_slave_paths(),
             taken_at: self.clock.mono_ns(),
+        }
+    }
+
+    /// 把既有快照以 `ConsoleScan{source: Rpc}` 送給 `sid` 的 actor（同 [`Self::send_console_scan`]，但不重掃）。
+    fn send_console_scan_with(&self, sid: &str, scan: &crate::human_console::ConsoleScanSnapshot) {
+        let Some(actor) = self.actor_of(sid) else {
+            return;
         };
         #[cfg(feature = "test-fakes")]
         lock(&self.rpc_console_scans).push((sid.to_string(), scan.taken_at));
         let _ = actor.control.try_send(ControlEvent::ConsoleScan {
-            scan,
+            scan: scan.clone(),
             source: crate::human_console::ScanSource::Rpc,
         });
+    }
+
+    /// 計畫 C1（Q6）：同一份快照先送給全部 `sids`，之後才逐一查狀態。邊送邊查會讓後面的 session 收到更早取的快照，
+    /// 並可能覆蓋 hub 在這段期間送進去、較新的掃描結果。沒有 session 時不掃描。
+    fn send_console_scan_all(&self, sids: &[String]) {
+        if sids.is_empty() {
+            return;
+        }
+        let scan = self.console_snapshot();
+        for sid in sids {
+            self.send_console_scan_with(sid, &scan);
+        }
     }
 
     /// actor 的 `session` 公開欄位（GetState）。
     fn session_public(&self, sid: &str) -> Option<PyDict> {
         self.send_console_scan(sid);
+        self.session_public_scanned(sid)
+    }
+
+    /// 同 [`Self::session_public`]，但呼叫端已先送過本次請求的 `ConsoleScan`（Q6）。
+    fn session_public_scanned(&self, sid: &str) -> Option<PyDict> {
         let actor = self.actor_of(sid)?;
         let r = actor
             .request(SessionRequest::GetState, self.query_timeout())
@@ -2649,8 +2679,8 @@ impl Shared {
         Some(s)
     }
 
-    fn session_public_checked(&self, sid: &str) -> Result<PyDict, PyErr> {
-        self.send_console_scan(sid);
+    /// 同 [`Self::session_public_scanned`]，查詢失敗回錯誤（交接專用）。呼叫端已先送過本次請求的 `ConsoleScan`（Q6）。
+    fn session_public_checked_scanned(&self, sid: &str) -> Result<PyDict, PyErr> {
         let actor = self
             .actor_of(sid)
             .ok_or_else(|| PyErr::value_error(format!("session actor unavailable: {sid}")))?;
@@ -9314,8 +9344,10 @@ impl SessionManager {
     pub fn list_sessions(&self) -> Vec<PyDict> {
         let mut sids: Vec<String> = lock(&self.shared.inner).sessions.keys().cloned().collect();
         sids.sort();
+        // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
+        self.shared.send_console_scan_all(&sids);
         sids.iter()
-            .filter_map(|sid| self.shared.session_public(sid))
+            .filter_map(|sid| self.shared.session_public_scanned(sid))
             .collect()
     }
 
@@ -9327,9 +9359,12 @@ impl SessionManager {
             .map(|entry| (entry.sid.clone(), entry.profile.com.clone()))
             .collect();
         sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        // 計畫 C1（Q6）：同 `list_sessions`，一次快照共用。
+        let sids: Vec<String> = sessions.iter().map(|(sid, _)| sid.clone()).collect();
+        self.shared.send_console_scan_all(&sids);
         sessions
             .into_iter()
-            .map(|(sid, com)| self.shared.session_public_checked(&sid).map_err(|_| com))
+            .map(|(sid, com)| self.shared.session_public_checked_scanned(&sid).map_err(|_| com))
             .collect()
     }
 
