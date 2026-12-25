@@ -1941,6 +1941,40 @@ fn i415_enter_after_reclassified_tail_opens_new_line() {
     });
 }
 
+/// issue 415（G2，已知限制列）：prompt 之後、靜置 Q 之內重新顯示先打的 `ec`，human 以退格（不是 Ctrl-U）刪掉，板端回顯
+/// 把畫面還原成 prompt。舊行自回顯起靜置 Q 結案，但重新分類之後才打的按鍵不算給執行中程式的輸入（與 0.5.2 在 prompt
+/// 當下結案相同），半行照已知限制「退格刪到空仍算半行」維持在途，閘門等到 W 回 SESSION_BUSY，不走 200 ms 的判定。
+#[test]
+fn i415_backspace_after_reclassified_tail_keeps_half_line() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"sleep 5\r");
+    advance_to(h, th + SEC);
+    g.human(b"ec");
+    advance_to(h, th + SEC + MS);
+    let id = submit(h, "printf X");
+    let tp = th + 5 * SEC;
+    advance_to(h, tp);
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+    advance_to(h, tp + 2 * MS);
+    h.inject_rx_reader_processed(b"ec");
+    advance_to(h, tp + 300 * MS);
+    let tb = g.human(b"\x7f\x7f");
+    let te = tp + 301 * MS;
+    advance_to(h, te);
+    h.inject_rx_reader_processed(b"\x08\x08\x1b[K");
+    advance_to(h, te + q_ns());
+    assert_eq!(h.rx.human_lines_open_for_test(), 0, "回顯後靜置 Q：舊行已結案");
+    assert!(h.rx.human_tx_state().raw_line_open, "退格刪除後半行仍在途");
+    advance_to(h, te + SETTLE + 900 * MS);
+    assert_waiting(h, &id, "回顯＋1100 ms");
+    let deadline = tb + w_ns();
+    advance_to(h, deadline - 1);
+    assert_waiting(h, &id, "W−1 ns");
+    advance_to(h, deadline);
+    assert_busy(h, &id, "W 到期", deadline);
+}
+
 /// HL33：human 送 `ls\r`，輸出與 prompt 在寫入結果回報之前發布：human 行正常結案，不留半行、不卡住。
 ///
 /// issue 415（BC-27）：結案改在 prompt 發布後靜置滿 Q 時（不等下一批 RX）；Q−1 ns 時仍在途。
