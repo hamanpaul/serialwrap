@@ -367,7 +367,7 @@ impl SizeSnapshot {
 pub struct WalWriter {
     dir: PathBuf,
     dir_identity_known: AtomicBool,
-    /// issue 444 W3：收緊 WAL／mirror 權限失敗的 WARNING 在整個 writer（daemon）生命週期只記一次。
+    /// issue 444：收緊 WAL／mirror 權限失敗的 WARNING 在整個 writer（daemon）生命週期只記一次。
     tighten_warned: AtomicBool,
     wal_path: PathBuf,
     mirror_path: PathBuf,
@@ -778,22 +778,6 @@ impl WalWriter {
         }
         let previous_seq = inner.seq;
         let timestamp = strftime_utc(self.clock.wall_unix_us(), "%Y%m%d-%H%M%S");
-
-        // issue 444（W2）：升級後尚未追加就 reset 時，非空的現行檔還沒開過寫入 handle，若直接改名歸檔就會留下
-        // 仍可被其他帳號讀取的歸檔。先走與追加相同的開檔（收緊、型別檢查、一次性告警）；開檔失敗（例如符號連結）
-        // 不阻擋 reset，維持原本的歸檔行為。不建立缺席的檔案（只處理非空的既有檔）。
-        for target in [Target::Wal, Target::Mirror] {
-            if inner.file(target).is_none()
-                && self
-                    .fs
-                    .size(self.path_for(target))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|size| size > 0)
-            {
-                let _ = self.open_handle_locked(&mut inner, target);
-            }
-        }
 
         for target in [Target::Wal, Target::Mirror] {
             if inner.file(target).is_some() {
@@ -1573,7 +1557,7 @@ impl WalWriter {
         }
         let opened = self.fs.open_append_private(self.path_for(target))?;
         let handle = opened.file;
-        // W3：收緊權限失敗不阻擋記錄，handle 照常使用；整個生命週期只告警一次。
+        // 收緊權限失敗不阻擋記錄，handle 照常使用；整個生命週期只告警一次。
         if let Some(error) = opened.tighten_error {
             if !self.tighten_warned.swap(true, Ordering::Relaxed) {
                 self.warn(&format!(

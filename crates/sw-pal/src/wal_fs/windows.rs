@@ -12,9 +12,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileAttributesW,
     GetFileInformationByHandleEx, MoveFileExW, ReadFile, SetFilePointerEx, WriteFile,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_STANDARD_INFO, OPEN_ALWAYS, OPEN_EXISTING,
 };
 
 use crate::traits::{
@@ -145,24 +145,12 @@ impl WalFs for WindowsWalFs {
         Ok(self.open_append_private(path)?.file)
     }
 
-    /// issue 444（BC-49）：與 log 檔共用 `fs_ops::windows::open_private_file`——建檔當下即帶受保護的 DACL
-    /// （目前使用者、SYSTEM、Administrators；建檔與權限間無空窗）、不跟隨符號連結與 junction、拒絕目錄與非磁碟檔、
-    /// 既有檔於同一 handle 上就地收緊。收緊失敗（含沒有 `WRITE_DAC` 權限）不阻擋記錄，`tighten_error` 交呼叫端告警。
+    /// issue 444（BC-49，只有兩級）：
+    /// 1. 與 log 檔共用 `fs_ops::windows::open_private_file`——能收緊的權限開檔、建檔當下即帶受保護的擁有者限定 DACL、
+    ///    不跟隨符號連結、既有檔於同一 handle 上就地收緊；收緊失敗不阻擋記錄，原因經 `tighten_error` 回報。
+    /// 2. 開檔被拒絕（例如沒有 `WRITE_DAC`）時，改用 0.5.2 原本的開檔參數照常寫入，並把該拒絕記為收緊失敗。
     fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
-        use std::os::windows::io::IntoRawHandle;
-        wide_path(path)?;
-        let opened = crate::fs_ops::windows::open_private_file(
-            path,
-            crate::fs_ops::windows::apply_owner_dacl_to_handle,
-            false,
-            wal_win32_error,
-        )?;
-        Ok(WalOpened {
-            file: Box::new(WindowsWalFile {
-                handle: Some(opened.file.into_raw_handle() as HANDLE),
-            }),
-            tighten_error: opened.tighten_error,
-        })
+        open_append_private_with(path, crate::fs_ops::windows::apply_owner_dacl_to_handle)
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {
@@ -254,36 +242,18 @@ impl WalFs for WindowsWalFs {
         match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(read_open_error(error, path)),
+            Err(error) => Err(file_error(error)),
         }
     }
 
     fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         // 與 `read_all` 的 `fs::read` 同一種開檔方式與錯誤對映：不存在 → `None`；classic DeletePending、
-        // 目錄等 → `ERROR_ACCESS_DENIED` 經 `file_error` 轉成 CRT errno（目錄改回 EISDIR 並帶檔名）。
-        // `FILE_FLAG_OPEN_REPARSE_POINT`：檔案本身是符號連結或 junction 時開到連結本身而非目標，隨即拒絕
-        // （與寫入端一致，issue 444 W4；父目錄是符號連結不受影響）。
-        let file = match fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(read_open_error(error, path)),
-        };
-        let attributes = file
-            .metadata()
-            .map_err(|error| read_open_error(error, path))?
-            .file_attributes();
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(PalError::plain(
-                PalErrorKind::InvalidInput,
-                format!("不是一般檔案（符號連結或 junction）：{}", path.display()),
-            ));
+        // 目錄等 → `ERROR_ACCESS_DENIED` 經 `file_error` 轉成 CRT errno。
+        match fs::File::open(path) {
+            Ok(file) => Ok(Some(Box::new(WindowsWalReadFile { file }))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(file_error(error)),
         }
-        Ok(Some(Box::new(WindowsWalReadFile { file })))
     }
 
     fn rename_noreplace_or_suffix(&self, from: &Path, base_to: &Path) -> PalResult<PathBuf> {
@@ -378,27 +348,82 @@ fn write_error(code: u32) -> PalError {
     windows_crt_error(windows_crt_errno(code))
 }
 
+#[cfg(test)]
+impl WindowsWalFs {
+    /// 測試用：以可注入的收緊動作執行 [`WalFs::open_append_private`] 的實作。
+    pub(crate) fn open_append_private_with<F>(&self, path: &Path, tighten: F) -> PalResult<WalOpened>
+    where
+        F: FnOnce(HANDLE, &crate::fs_ops::windows::OwnerOnlyDacl, &Path) -> PalResult<()>,
+    {
+        open_append_private_with(path, tighten)
+    }
+}
+
+/// [`WalFs::open_append_private`] 的實作；`tighten` 為實際收緊動作（測試可注入失敗）。
+fn open_append_private_with<F>(path: &Path, tighten: F) -> PalResult<WalOpened>
+where
+    F: FnOnce(HANDLE, &crate::fs_ops::windows::OwnerOnlyDacl, &Path) -> PalResult<()>,
+{
+    use crate::fs_ops::windows::PrivateOpenError;
+    use std::os::windows::io::IntoRawHandle;
+    wide_path(path)?;
+    let tighten_error = std::cell::Cell::new(None);
+    let opened = crate::fs_ops::windows::open_private_file(path, |handle, dacl, p| {
+        // 收緊失敗不得停止記錄：吞下錯誤、交由 `tighten_error` 回報。
+        if let Err(error) = tighten(handle, dacl, p) {
+            tighten_error.set(Some(error));
+        }
+        Ok(())
+    });
+    match opened {
+        Ok((file, _size)) => Ok(WalOpened {
+            file: Box::new(WindowsWalFile {
+                handle: Some(file.into_raw_handle() as HANDLE),
+            }),
+            tighten_error: tighten_error.into_inner(),
+        }),
+        Err(PrivateOpenError::Os(code)) if code == ERROR_ACCESS_DENIED => {
+            // 第二級：0.5.2 原本的開檔參數。
+            let handle = open_append_legacy(path)?;
+            Ok(WalOpened {
+                file: Box::new(WindowsWalFile {
+                    handle: Some(handle),
+                }),
+                tighten_error: Some(wal_win32_error(code)),
+            })
+        }
+        Err(PrivateOpenError::Os(code)) => Err(wal_win32_error(code)),
+        Err(PrivateOpenError::Other(error)) => Err(error),
+    }
+}
+
+/// 0.5.2 的 WAL 開檔參數（不帶安全描述元、不收緊）。
+fn open_append_legacy(path: &Path) -> PalResult<HANDLE> {
+    let path = wide_path(path)?;
+    // 安全性：路徑 NUL 結尾且呼叫期間有效；handle 成功後交由 WindowsWalFile 唯一持有。
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_APPEND_DATA | windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(last_error());
+    }
+    Ok(handle)
+}
+
 fn wal_win32_error(code: u32) -> PalError {
     let mut error = windows_win32_error(code);
     if code == ERROR_ACCESS_DENIED {
         error.kind = PalErrorKind::AccessDenied;
     }
     error
-}
-
-/// 讀取端開檔錯誤：Python 風格帶檔名；路徑是目錄時（Windows 以 `ERROR_ACCESS_DENIED` 失敗）改回 EISDIR，寫明原因。
-fn read_open_error(error: io::Error, path: &Path) -> PalError {
-    let is_dir = wide_path(path).is_ok_and(|wide| {
-        // 安全性：路徑 NUL 結尾且呼叫期間有效；GetFileAttributesW 不保留指標。
-        let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        attributes != u32::MAX && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-    });
-    let base = if is_dir {
-        windows_crt_error(21)
-    } else {
-        file_error(error)
-    };
-    crate::fs_ops::with_filename(base, path)
 }
 
 fn file_error(error: io::Error) -> PalError {

@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::traits::{posix_io_error, PalError, PalResult};
@@ -147,9 +147,9 @@ impl WalFs for PosixWalFs {
         Ok(self.open_append_private(path)?.file)
     }
 
-    /// issue 444（BC-49）：與 log 檔共用 `fs_ops::posix::open_private_file`——新建 `0600`（不受 umask 與目錄預設
-    /// ACL 影響）、不跟隨符號連結、拒絕 FIFO／目錄等非一般檔案、既有檔於同一 fd 上就地收緊（內容與 inode 不變）。
-    /// 收緊失敗不阻擋記錄（`tighten_error` 交呼叫端告警）。收緊只在開檔時做一次，寫入熱路徑不增加系統呼叫。
+    /// issue 444（BC-49）：新建檔以 `0600` 建立（`O_CREAT` 的 mode，建檔當下即私有，不受 umask 放寬）；既有檔於同一個
+    /// fd 上就地收緊（內容與 inode 不變）；符號連結、FIFO、目錄等非一般檔案拒絕。與 log 檔共用 `fs_ops::posix`
+    /// 的開檔。收緊失敗不阻擋記錄，原因經 `tighten_error` 交呼叫端告警。
     fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
         open_append_private_with(path, crate::fs_ops::posix::tighten_private_fd)
     }
@@ -189,52 +189,20 @@ impl WalFs for PosixWalFs {
         match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(crate::fs_ops::with_filename(posix_io_error(error), path)),
+            Err(error) => Err(posix_io_error(error)),
         }
     }
 
     fn open_read(&self, path: &Path) -> PalResult<Option<Box<dyn WalReadFile>>> {
-        // 與 `fs::read` 相同的開檔方式（`O_RDONLY|O_CLOEXEC`），錯誤對映也與 `read_all` 一致（Python 風格，帶檔名）。
-        // 加 `O_NONBLOCK`：路徑若是沒有寫入端的 FIFO，普通 `open(O_RDONLY)` 會永遠阻塞（daemon 啟動掃描會卡死）；
-        // 對一般檔案無影響。加 `O_NOFOLLOW`：檔案本身若是符號連結就拒絕（與寫入端一致，issue 444 W4）——
-        // 否則啟動掃描與 `wal export` 會採用連結指向的另一份 WAL；父目錄是符號連結不受影響。
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(path)
-        {
+        // 與 `fs::read` 相同的開檔方式（`O_RDONLY|O_CLOEXEC`），錯誤對映也與 `read_all` 一致。
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(PalError::plain(
-                    crate::traits::PalErrorKind::InvalidInput,
-                    format!("不是一般檔案（符號連結）：{}", path.display()),
-                ));
-            }
-            Err(error) => return Err(crate::fs_ops::with_filename(posix_io_error(error), path)),
+            Err(error) => return Err(posix_io_error(error)),
         };
         // `fs::read` 對目錄在 read 時回 EISDIR；此處在開檔時就回同一個錯誤，避免把目錄長度當成內容。
-        let metadata = file
-            .metadata()
-            .map_err(|error| crate::fs_ops::with_filename(posix_io_error(error), path))?;
-        if metadata.is_dir() {
-            return Err(crate::fs_ops::with_filename(
-                posix_io_error(io::Error::from_raw_os_error(libc::EISDIR)),
-                path,
-            ));
-        }
-        // FIFO、裝置等非一般檔案不是 WAL（寫入側同樣拒絕，issue 444 W4）；明確報錯而非讀出無意義內容。
-        if !metadata.is_file() {
-            use std::os::unix::fs::FileTypeExt;
-            let why = if metadata.file_type().is_fifo() {
-                "FIFO"
-            } else {
-                "裝置、socket 或其他特殊檔案"
-            };
-            return Err(PalError::plain(
-                crate::traits::PalErrorKind::InvalidInput,
-                format!("不是一般檔案（{why}）：{}", path.display()),
-            ));
+        if file.metadata().map_err(posix_io_error)?.is_dir() {
+            return Err(posix_io_error(io::Error::from_raw_os_error(libc::EISDIR)));
         }
         Ok(Some(Box::new(PosixWalReadFile { file })))
     }
@@ -275,26 +243,28 @@ impl WalFs for PosixWalFs {
     }
 }
 
-/// [`WalFs::open_append_private`] 的實作；`base_tighten` 為實際收緊動作（測試可注入「chmod 無效」等情況）。
-///
-/// 收緊後一律以同一 fd 核對實際權限（開檔時一次，不進寫入熱路徑），核對不符以 `tighten_error` 回報。
+/// [`WalFs::open_append_private`] 的實作；`base_tighten` 為實際收緊動作（測試可注入失敗）。
 fn open_append_private_with<F>(path: &Path, base_tighten: F) -> PalResult<WalOpened>
 where
     F: FnOnce(&File, u32) -> PalResult<()>,
 {
     path_cstring(path)?;
-    let opened = crate::fs_ops::posix::open_private_file(
+    let tighten_error = std::cell::Cell::new(None);
+    let (file, _size) = crate::fs_ops::posix::open_private_file(
         path,
         0o600,
         |file, requested| {
-            crate::fs_ops::posix::tighten_and_verify_private_fd(file, requested, base_tighten)
+            // 收緊失敗不得停止記錄：吞下錯誤、交由 `tighten_error` 回報。
+            if let Err(error) = base_tighten(file, requested) {
+                tighten_error.set(Some(error));
+            }
+            Ok(())
         },
-        false,
-        |error, path| crate::fs_ops::with_filename(posix_io_error(error), path),
+        |error, _| posix_io_error(error),
     )?;
     Ok(WalOpened {
-        file: Box::new(PosixWalFile::new(opened.file)),
-        tighten_error: opened.tighten_error,
+        file: Box::new(PosixWalFile::new(file)),
+        tighten_error: tighten_error.into_inner(),
     })
 }
 
@@ -596,84 +566,50 @@ mod tests {
         );
     }
 
-    /// issue 444 W3：收緊失敗時 WAL 路徑（`fail_closed == false`）仍回傳可寫 handle、內容不動、原因經 `tighten_error` 回報；
-    /// 同一個失敗在 log 檔路徑（`fail_closed == true`）則拒絕開檔。
-    #[test]
-    fn w3_tighten_failure_keeps_handle_writable_for_wal() {
-        use crate::fs_ops::posix::open_private_file;
-        use crate::traits::{PalError, PalErrorKind};
-        use std::io::Write;
+    /// 切換 umask 的測試互斥（umask 為行程全域狀態）。
+    static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("raw.wal.ndjson");
-        std::fs::write(&path, b"old\n").unwrap();
-        let inject = |_: &std::fs::File, _: u32| -> Result<(), PalError> {
-            Err(PalError::plain(
-                PalErrorKind::PermissionDenied,
-                "injected fchmod failure",
+    fn injected_failure() -> impl FnOnce(&std::fs::File, u32) -> Result<(), crate::traits::PalError> {
+        |_, _| {
+            Err(crate::traits::PalError::plain(
+                crate::traits::PalErrorKind::PermissionDenied,
+                "injected tighten failure",
             ))
-        };
-        let opened = open_private_file(&path, 0o600, inject, false, |e, _| {
-            crate::traits::posix_io_error(e)
-        })
-        .unwrap();
-        let reason = opened.tighten_error.as_ref().expect("應回報收緊失敗");
-        assert_eq!(reason.py_message, "injected fchmod failure");
-        assert_eq!(opened.size, 4);
-        let mut file = opened.file;
-        file.write_all(b"new\n").unwrap();
-        drop(file);
-        assert_eq!(std::fs::read(&path).unwrap(), b"old\nnew\n");
-
-        let closed = open_private_file(&path, 0o600, inject, true, |e, _| {
-            crate::traits::posix_io_error(e)
-        });
-        assert!(closed.is_err(), "log 檔路徑收緊失敗必須拒絕");
-        assert_eq!(std::fs::read(&path).unwrap(), b"old\nnew\n");
+        }
     }
-    /// issue 444 W3：檔案系統忽略 `chmod`（回報成功、實際模式不變）時，不得靜默宣告已收緊——
-    /// 以同一 fd 核對實際權限，不符即回報 `tighten_error`；handle 仍可寫、內容不動。
+
+    /// issue 444 V1：umask 000 且收緊步驟被注入為失敗時，新檔仍是 0600（證明「建檔當下」就是私有，不是先寬後緊）。
     #[test]
-    fn w3_ignored_chmod_is_reported_and_handle_stays_writable() {
+    fn v1_new_file_is_0600_at_creation_even_if_tighten_fails_under_umask_000() {
+        use std::os::unix::fs::MetadataExt;
+        let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.wal.ndjson");
+        // 安全性：umask 只影響本行程後續建檔；持有互斥並於呼叫後立即還原。
+        let old = unsafe { libc::umask(0) };
+        let opened = super::open_append_private_with(&path, injected_failure());
+        unsafe { libc::umask(old) };
+        let opened = opened.unwrap();
+        assert!(opened.tighten_error.is_some(), "注入的收緊失敗必須回報");
+        drop(opened);
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    }
+
+    /// issue 444 V2：既有 0644 檔收緊失敗時照常寫入（內容不動、可附加），原因經 `tighten_error` 回報。
+    #[test]
+    fn v2_tighten_failure_on_existing_file_keeps_handle_writable() {
         use crate::wal_fs::WalFile;
         use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("raw.wal.ndjson");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.wal.ndjson");
         std::fs::write(&path, b"old\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        // 注入「chmod 回報成功但什麼都沒做」。
-        let opened = super::open_append_private_with(&path, |_file, _mode| Ok(())).unwrap();
-        let reason = opened.tighten_error.as_ref().expect("實際權限未收緊必須回報");
-        assert!(reason.py_message.contains("0644"), "{}", reason.py_message);
-        assert!(reason.py_message.contains("0600"), "{}", reason.py_message);
-        // WAL 不得因此停止記錄。
+        let opened = super::open_append_private_with(&path, injected_failure()).unwrap();
+        let reason = opened.tighten_error.as_ref().expect("應回報收緊失敗");
+        assert_eq!(reason.py_message, "injected tighten failure");
         let mut file = opened.file;
         file.write_all_flush(b"new\n").unwrap();
         file.close().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"old\nnew\n");
-        // 真的收緊成功時不回報。
-        let ok = super::open_append_private_with(&path, crate::fs_ops::posix::tighten_private_fd)
-            .unwrap();
-        assert!(ok.tighten_error.is_none());
-        drop(ok);
-    }
-
-    /// issue 444 W1：新建檔在收緊動作執行之前就已經是 0600（建檔當下即私有，沒有「先寬後緊」的空窗）。
-    /// 收緊回呼是第一個能觀察到該 fd 的地方；若建檔模式退回 0666（只靠事後 fchmod），此處的核對會轉紅。
-    #[test]
-    fn w1_new_file_is_private_before_tighten_runs() {
-        use std::os::unix::fs::MetadataExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("raw.wal.ndjson");
-        let observed = std::cell::Cell::new(None);
-        let opened = super::open_append_private_with(&path, |file, _mode| {
-            observed.set(Some(file.metadata().unwrap().mode() & 0o777));
-            Ok(())
-        })
-        .unwrap();
-        drop(opened);
-        assert_eq!(observed.get(), Some(0o600), "建檔當下就必須是 0600");
     }
 }

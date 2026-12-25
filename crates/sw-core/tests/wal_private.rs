@@ -1,4 +1,4 @@
-//! issue 444（BC-49，規則 W1／W2／W4／W5）：以原生檔案系統驗證 `WalWriter` 建立、輪替、外部刪檔重建的 WAL 與
+//! issue 444（BC-49，規則 V1／V2／V3）：以原生檔案系統驗證 `WalWriter` 建立、輪替、外部刪檔重建的 WAL 與
 //! mirror 檔只有擁有者可讀，既有檔收緊，非一般檔案被拒絕（POSIX；Windows 的 DACL 見 sw-pal 的原生測試）。
 
 #![cfg(feature = "test-fakes")]
@@ -80,7 +80,7 @@ mod posix_wal_private {
         dir.join("raw.mirror.log")
     }
 
-    /// W1：新建的 WAL、mirror 是 0600；輪替後新檔與歸檔檔、外部刪檔重建的新檔也是 0600。
+    /// V1：新建的 WAL、mirror 是 0600；輪替後新檔與歸檔檔、外部刪檔重建的新檔也是 0600。
     #[test]
     fn created_rotated_and_recreated_files_are_0600() {
         let dir = tempfile::tempdir().unwrap();
@@ -108,7 +108,7 @@ mod posix_wal_private {
         assert_eq!(mode(&wal(dir.path())), 0o600, "外部刪檔重建的新檔");
     }
 
-    /// W2：既有 0644 的 WAL／mirror 在第一次寫入時收緊，內容與 inode 不變，WAL 繼續記錄。
+    /// V2：既有 0644 的 WAL／mirror 在第一次寫入時收緊，內容與 inode 不變，WAL 繼續記錄。
     #[test]
     fn existing_files_are_tightened_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -147,22 +147,21 @@ mod posix_wal_private {
         assert!(health.write_failures >= 1, "{name}");
         let all = warnings.lock().unwrap().join("\n");
         assert!(all.contains(why), "{name}：{all}");
-        assert!(all.contains(&dir.join(name).display().to_string()), "{name}：{all}");
         assert_eq!(health.wal_path, dir.join(name).to_string_lossy(), "{name}：health 帶出路徑");
     }
 
-    /// W4：WAL 檔本身是符號連結 → 拒絕（不寫入被指向的檔案），錯誤寫明路徑與原因。
+    /// V3：WAL 檔本身是符號連結 → 拒絕（不寫入被指向的檔案），錯誤寫明路徑與原因。
     #[test]
     fn wal_symlink_is_rejected_without_touching_target() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("elsewhere.txt");
         fs::write(&target, b"keep").unwrap();
         symlink(&target, &wal(dir.path()));
-        rejected(dir.path(), "raw.wal.ndjson", "符號連結");
+        rejected(dir.path(), "raw.wal.ndjson", "不是一般檔案");
         assert_eq!(fs::read(&target).unwrap(), b"keep");
     }
 
-    /// W4：mirror 是符號連結 → 拒絕。WAL 本身照常記錄。
+    /// V3：mirror 是符號連結 → 拒絕。WAL 本身照常記錄。
     #[test]
     fn mirror_symlink_is_rejected_and_wal_continues() {
         let dir = tempfile::tempdir().unwrap();
@@ -174,14 +173,14 @@ mod posix_wal_private {
         assert!(appended.seq == 1);
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         let all = warnings.lock().unwrap().join("\n");
-        assert!(all.contains("raw.mirror.log") && all.contains("符號連結"), "{all}");
+        assert!(all.contains("不是一般檔案"), "{all}");
         assert!(
             fs::read_to_string(wal(dir.path())).unwrap().contains("\"seq\":1"),
             "WAL 仍須記錄"
         );
     }
 
-    /// W4：WAL 檔本身是目錄 → 拒絕。
+    /// V3：WAL 檔本身是目錄 → 拒絕。
     #[test]
     fn wal_directory_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
@@ -190,23 +189,39 @@ mod posix_wal_private {
         rejected(dir.path(), "raw.wal.ndjson", "Is a directory");
     }
 
-    /// W4：WAL 檔本身是 FIFO → 拒絕，daemon 啟動掃描與寫入都不阻塞。
+    /// V3：mirror 是 FIFO（沒有讀取端）→ 拒絕且寫入不阻塞，WAL 照常記錄。
+    /// （WAL 本身是 FIFO 時，啟動掃描走讀取端；讀取端依 V5 維持 0.5.2 行為，不在本規則範圍。）
     #[test]
-    fn wal_fifo_is_rejected_without_blocking() {
+    fn mirror_fifo_is_rejected_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = wal(dir.path());
-        run("mkfifo", &[fifo.as_os_str()]);
+        run("mkfifo", &[mirror(dir.path()).as_os_str()]);
         let (tx, rx) = std::sync::mpsc::channel();
         let path = dir.path().to_path_buf();
         std::thread::spawn(move || {
-            rejected(&path, "raw.wal.ndjson", "FIFO");
+            let (w, _, warnings) = writer(&path, 64 * 1024 * 1024);
+            assert_eq!(w.append(req(b"x")).seq, 1);
+            let all = warnings.lock().unwrap().join("\n");
+            assert!(all.contains("不是一般檔案"), "{all}");
+            assert!(fs::read_to_string(wal(&path)).unwrap().contains("\"seq\":1"), "WAL 仍須記錄");
             tx.send(()).ok();
         });
         rx.recv_timeout(std::time::Duration::from_secs(20))
-            .expect("WAL 為 FIFO 時 writer 啟動與寫入不得阻塞");
+            .expect("mirror 為 FIFO 時寫入不得阻塞");
     }
 
-    /// W4：WAL 目錄是符號連結 → 照常可用，檔案 0600。
+    /// V3：mirror 是目錄 → 拒絕，WAL 照常記錄。
+    #[test]
+    fn mirror_directory_is_rejected_and_wal_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(mirror(dir.path())).unwrap();
+        let (w, _, warnings) = writer(dir.path(), 64 * 1024 * 1024);
+        assert_eq!(w.append(req(b"x")).seq, 1);
+        let all = warnings.lock().unwrap().join("\n");
+        assert!(all.contains("寫入失敗"), "{all}");
+        assert!(fs::read_to_string(wal(dir.path())).unwrap().contains("\"seq\":1"), "WAL 仍須記錄");
+    }
+
+    /// V3：WAL 目錄是符號連結 → 照常可用，檔案 0600。
     #[test]
     fn symlinked_wal_directory_still_works() {
         let root = tempfile::tempdir().unwrap();
@@ -219,62 +234,5 @@ mod posix_wal_private {
         assert!(warnings.lock().unwrap().is_empty());
         assert_eq!(mode(&wal(&real)), 0o600);
         assert_eq!(mode(&mirror(&real)), 0o600);
-    }
-    /// W4：WAL 檔本身是符號連結（指向另一份有效 WAL）→ 啟動掃描不採用其 seq，寫入端與讀取端都拒絕。
-    #[test]
-    fn wal_symlink_to_valid_wal_is_not_adopted() {
-        let dir = tempfile::tempdir().unwrap();
-        let other = dir.path().join("other.wal");
-        let other_body: &[u8] = b"{\"seq\":41,\"dir\":\"RX\",\"com\":\"COM0\",\"source\":\"uart\",\"payload_b64\":\"eA==\",\"len\":1,\"crc32\":\"00000000\"}\n";
-        fs::write(&other, other_body).unwrap();
-        symlink(&other, &wal(dir.path()));
-        let (w, _, warnings) = writer(dir.path(), 64 * 1024 * 1024);
-        assert_eq!(w.current_seq(), 0, "不得採用連結指向的另一份 WAL 的 seq");
-        assert!(!w.append(req(b"x")).ok, "寫入必須拒絕");
-        assert!(w.tail_raw_with_meta(None, None, 10).is_err(), "讀取（wal export 入口）必須拒絕");
-        let all = warnings.lock().unwrap().join("\n");
-        assert!(all.contains("符號連結"), "{all}");
-        assert_eq!(fs::read(&other).unwrap(), other_body, "被指向的檔案不得被寫入");
-    }
-
-    /// W2：升級後尚未追加就 `wal reset`：非空且 0644 的現行 WAL／mirror 在歸檔前先收緊，歸檔檔為 0600；
-    /// 不建立缺席的檔案，歸檔命名與內容不變。
-    #[test]
-    fn reset_before_first_append_tightens_archives() {
-        let dir = tempfile::tempdir().unwrap();
-        let wal_path = wal(dir.path());
-        let mirror_path = mirror(dir.path());
-        let wal_body: &[u8] = b"{\"seq\":1,\"dir\":\"RX\",\"com\":\"COM0\",\"source\":\"uart\",\"payload_b64\":\"eA==\",\"len\":1,\"crc32\":\"00000000\"}\n";
-        fs::write(&wal_path, wal_body).unwrap();
-        fs::write(&mirror_path, b"mirror-old\n").unwrap();
-        for p in [&wal_path, &mirror_path] {
-            chmod(p, "644");
-        }
-        let (w, _, warnings) = writer(dir.path(), 64 * 1024 * 1024);
-        let reset = w.reset().expect("reset 成功");
-        let mut archives: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| {
-                let n = p.file_name().unwrap().to_string_lossy().into_owned();
-                n.starts_with("raw.wal.ndjson.") || n.starts_with("raw.mirror.log.")
-            })
-            .collect();
-        archives.sort();
-        assert_eq!(archives.len(), 2, "WAL 與 mirror 都應歸檔：{archives:?}");
-        for archived in &archives {
-            assert_eq!(mode(archived), 0o600, "{archived:?} 不得保留可被其他帳號讀取的權限");
-        }
-        assert!(
-            archives.iter().any(|p| p.to_string_lossy().ends_with(&reset.rotated_suffix)),
-            "歸檔命名不變"
-        );
-        let wal_archive = archives
-            .iter()
-            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("raw.wal.ndjson."))
-            .unwrap();
-        assert_eq!(fs::read(wal_archive).unwrap(), wal_body, "歸檔內容不變");
-        assert!(!wal_path.exists() && !mirror_path.exists(), "reset 不建立缺席的現行檔");
-        assert!(warnings.lock().unwrap().is_empty(), "收緊成功不應告警");
     }
 }

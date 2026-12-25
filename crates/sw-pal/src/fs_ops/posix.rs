@@ -306,51 +306,27 @@ fn open_append_private_with<F>(
 where
     F: FnOnce(&File, u32) -> PalResult<()>,
 {
-    let opened = open_private_file(
-        p,
-        mode,
-        tighten,
-        true,
-        |e, p| crate::fs_ops::with_filename(posix_io_error(e), p),
-    )?;
+    let (file, size) = open_private_file(p, mode, tighten, |e, p| {
+        crate::fs_ops::with_filename(posix_io_error(e), p)
+    })?;
     Ok((
         Box::new(crate::fs_ops::StdAppendFile {
-            file: opened.file,
+            file,
             map: posix_io_error,
         }),
-        opened.size,
+        size,
     ))
 }
 
-/// [`open_private_file`] 的結果。
-pub(crate) struct PrivateOpen {
-    pub(crate) file: File,
-    /// 開檔當下的檔案長度。
-    pub(crate) size: u64,
-    /// 收緊權限失敗的原因（僅 `fail_closed == false` 時可能為 `Some`）。
-    pub(crate) tighten_error: Option<PalError>,
-}
-
-/// 非一般檔案的拒絕錯誤：寫明路徑與原因（符號連結、目錄、FIFO、其他）。
-fn not_regular_file_error(p: &Path, why: &str) -> PalError {
-    PalError::plain(
-        PalErrorKind::InvalidInput,
-        format!("不是一般檔案（{why}）：{}", p.display()),
-    )
-}
-
-/// 以私有模式附加開檔的共用實作（log 檔與 WAL／mirror 共用同一套開檔、型別檢查與收緊）。
+/// 私有附加開檔：log 檔（收緊失敗即拒絕）與 WAL／mirror（issue 444，收緊失敗由呼叫端決定如何處理）共用。
 ///
-/// `fail_closed == true`（log 檔）：收緊失敗即關檔並回傳錯誤；`false`（WAL／mirror）：收緊失敗不阻擋記錄，
-/// 以 `tighten_error` 回報，handle 照常可寫。`map_open` 把一般開檔錯誤（非型別拒絕）轉成 `PalError`，
-/// 由呼叫端決定是否附檔名（log 檔附 Python 風格檔名；WAL 維持既有不含檔名的訊息）。
+/// `map_open` 把一般開檔錯誤（非型別拒絕）轉成 `PalError`：log 檔附 Python 風格檔名，WAL 維持 0.5.2 既有的訊息。
 pub(crate) fn open_private_file<F, M>(
     p: &Path,
     mode: u32,
     tighten: F,
-    fail_closed: bool,
     map_open: M,
-) -> PalResult<PrivateOpen>
+) -> PalResult<(File, u64)>
 where
     F: FnOnce(&File, u32) -> PalResult<()>,
     M: FnOnce(io::Error, &Path) -> PalError,
@@ -367,34 +343,17 @@ where
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(p)
         .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) => not_regular_file_error(p, "符號連結"),
-            Some(libc::EISDIR) => not_regular_file_error(p, "目錄"),
-            Some(libc::ENXIO) => not_regular_file_error(p, "沒有讀取端的 FIFO 或裝置"),
+            Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
+                PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
+            }
             _ => map_open(e, p),
         })?;
     let meta = file.metadata().map_err(posix_io_error)?;
-    let file_type = meta.file_type();
-    if !file_type.is_file() {
-        use std::os::unix::fs::FileTypeExt;
-        let why = if file_type.is_fifo() {
-            "FIFO"
-        } else if file_type.is_dir() {
-            "目錄"
-        } else if file_type.is_symlink() {
-            "符號連結"
-        } else {
-            "裝置、socket 或其他特殊檔案"
-        };
-        return Err(not_regular_file_error(p, why));
+    if !meta.file_type().is_file() {
+        return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
     }
-    // 在同一個已開啟 fd 上收緊權限（零 TOCTOU；同時處理既有檔與繼承／延伸 POSIX ACL）。
-    let mut tighten_error = None;
-    if let Err(error) = tighten(&file, requested) {
-        if fail_closed {
-            return Err(error);
-        }
-        tighten_error = Some(error);
-    }
+    // 在同一個已開啟 fd 上收緊權限（零 TOCTOU；同時處理既有檔與繼承／延伸 POSIX ACL）；失敗即關檔拒絕寫入。
+    tighten(&file, requested)?;
     // 確認為一般檔案後清除開檔防 FIFO 阻塞用的 O_NONBLOCK。
     // SAFETY: fd 由仍存活的 `file` 持有；F_GETFL／F_SETFL 只調整此開啟檔案描述的狀態旗標。
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
@@ -404,11 +363,7 @@ where
             libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK)
         };
     }
-    Ok(PrivateOpen {
-        file,
-        size: meta.len(),
-        tighten_error,
-    })
+    Ok((file, meta.len()))
 }
 
 /// 在同一個已開啟 fd 上收緊模式為 `requested`（0600），於 Linux 並移除繼承或既有的延伸 `system.posix_acl_access`。
@@ -430,35 +385,6 @@ pub(crate) fn tighten_private_fd(file: &File, requested: u32) -> PalResult<()> {
         }
     }
     Ok(())
-}
-
-/// 收緊後以同一個 fd 核對實際權限位元（只在開檔時做一次，不進寫入熱路徑）。
-///
-/// 有些檔案系統（例如固定 `file_mode` 的 CIFS、無中繼資料的 drvfs）會讓 `chmod` 回報成功卻不改變實際模式；
-/// 只看 `set_permissions` 的返回值會把「其他帳號仍可讀」誤判成已收緊（issue 444 W3）。
-pub(crate) fn verify_private_fd(file: &File, requested: u32) -> PalResult<()> {
-    let actual = file.metadata().map_err(posix_io_error)?.mode() & 0o777;
-    let wanted = requested & 0o777;
-    if actual != wanted {
-        return Err(PalError::plain(
-            PalErrorKind::Io,
-            format!("收緊後實際權限為 {actual:04o}，預期 {wanted:04o}（檔案系統可能忽略 chmod）"),
-        ));
-    }
-    Ok(())
-}
-
-/// 收緊並核對實際結果：先執行 `tighten`（成功才算數），再以 [`verify_private_fd`] 核對。
-pub(crate) fn tighten_and_verify_private_fd<F>(
-    file: &File,
-    requested: u32,
-    tighten: F,
-) -> PalResult<()>
-where
-    F: FnOnce(&File, u32) -> PalResult<()>,
-{
-    tighten(file, requested)?;
-    verify_private_fd(file, requested)
 }
 
 fn parent_dir(path: &Path) -> &Path {

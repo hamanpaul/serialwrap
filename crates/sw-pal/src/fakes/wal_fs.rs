@@ -457,7 +457,7 @@ impl FakeWalFs {
         }
     }
 
-    /// issue 444 W3：接下來 `n` 次 `open_append_private` 以 `err` 回報收緊權限失敗（handle 仍可寫入）。
+    /// issue 444 V2：接下來 `n` 次 `open_append_private` 以 `err` 回報收緊權限失敗（handle 仍可寫入）。
     pub fn fail_next_tightens(&self, n: usize, err: PalError) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..n {
