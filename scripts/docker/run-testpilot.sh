@@ -167,19 +167,20 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   exit 3
 fi
 
-# 容器內以 swtest（UID 1000）寫入 /out，輸出目錄只給最小必要權限（V053-767220f-7）：
-#   - 本機 UID 1000：只有擁有者可存取（0700），且只對本次新建的目錄設定，不改動既有目錄的權限；
-#   - 其他 UID：只對 UID 1000 加一筆 ACL（u:1000:rwx），不開放給其他人；沒有 setfacl 或失敗就明確結束。
-OUT_CREATED=0
-[[ -d "$OUT_ABS" ]] || OUT_CREATED=1
-mkdir -p "$OUT_ABS"
-if [[ "$(id -u)" == "1000" ]]; then
-  if ((OUT_CREATED == 1)); then
-    chmod 0700 "$OUT_ABS"
+# 輸出目錄只給最小必要權限（V053-767220f-7、V053-3d2ea9a-2）：
+#   - 新建的目錄一律從 0700 建立，不受呼叫者 umask 影響；既有目錄的權限不改動；
+#   - 只有會把輸出目錄掛成容器的 /out（NEEDS_CONTAINER=1）時，容器內的 swtest（UID 1000）才需要寫入權：
+#     本機 UID 1000 免處理；其他 UID 只對 UID 1000 加一筆 ACL（u:1000:rwx），不開放給其他人，
+#     沒有 setfacl 或失敗就明確結束（exit 3）；
+#   - 純 rm-topo 的 log 與子報告由主機端寫入，沒有容器寫 /out，不要求 ACL。
+if [[ ! -d "$OUT_ABS" ]]; then
+  mkdir -p -m 0700 "$OUT_ABS"
+fi
+if [[ "$NEEDS_CONTAINER" == "1" && "$(id -u)" != "1000" ]]; then
+  if ! command -v setfacl >/dev/null 2>&1 || ! setfacl -m u:1000:rwx "$OUT_ABS" 2>/dev/null; then
+    echo "無法讓容器內 UID 1000 寫入輸出目錄 $OUT_ABS：請改以 UID 1000 執行，或安裝 setfacl 並使用支援 ACL 的檔案系統" >&2
+    exit 3
   fi
-elif ! command -v setfacl >/dev/null 2>&1 || ! setfacl -m u:1000:rwx "$OUT_ABS" 2>/dev/null; then
-  echo "無法讓容器內 UID 1000 寫入輸出目錄 $OUT_ABS：請改以 UID 1000 執行，或安裝 setfacl 並使用支援 ACL 的檔案系統" >&2
-  exit 3
 fi
 
 CREATED_CONTAINERS=()

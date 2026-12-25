@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -2930,3 +2931,84 @@ def test_v053_87074e6_7_11_entry_script_uses_least_privilege_out_dir_and_has_no_
     text = RUN_TESTPILOT.read_text(encoding="utf-8")
     assert "0777" not in text, "輸出目錄不得放寬為全域可寫"
     assert "plan.json" not in text, "plan.json 沒有任何讀者，不得再寫出"
+
+
+def _acl_env(tmp_path: Path, *, setfacl_ok: bool, py_hook: bool) -> tuple[dict[str, str], Path, Path]:
+    """假 ``id -u``＝1001、假 ``setfacl``（記錄呼叫並依參數成功或失敗）、假 docker；回傳 (env, setfacl 記錄, rm-topo 記錄)。"""
+    fake_bin = tmp_path / "acl-bin"
+    fake_bin.mkdir()
+    real_id = shutil.which("id") or "/usr/bin/id"
+    (fake_bin / "id").write_text(
+        f'#!/bin/sh\nif [ "$1" = "-u" ]; then echo 1001; exit 0; fi\nexec {real_id} "$@"\n', encoding="utf-8")
+    acl_log = tmp_path / "setfacl.log"
+    rt_log = tmp_path / "rm-topo-invoked.log"
+    (fake_bin / "setfacl").write_text(
+        f'#!/bin/sh\necho "$@" >> {acl_log}\nexit {0 if setfacl_ok else 1}\n', encoding="utf-8")
+    (fake_bin / "docker").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if py_hook:
+        (fake_bin / "python3").write_text(
+            f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "-m" and args[1] == "scripts.docker.run_rm_topo":
+    open({str(rt_log)!r}, "a").write("invoked\\n")
+    sys.exit(0)
+os.execv({sys.executable!r}, [{sys.executable!r}, *args])
+""", encoding="utf-8")
+    for p in fake_bin.iterdir():
+        p.chmod(0o755)
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    return {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}", "TMPDIR": str(tmpdir)}, acl_log, rt_log
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_3d2ea9a_2_rm_topo_only_does_not_require_container_acl(tmp_path: Path):
+    """V053-3d2ea9a-2：只跑 rm-topo 時沒有容器寫 /out，非 UID 1000 也不得因 setfacl 失敗而拒跑；新目錄為 0700。"""
+    bundle, _manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    out = tmp_path / "out"
+    env, acl_log, rt_log = _acl_env(tmp_path, setfacl_ok=False, py_hook=True)
+    old = os.umask(0)  # 呼叫者 umask 000 也不得讓新目錄開放給其他人
+    try:
+        r = _run_sh("--bundle", str(bundle), "--suite", "rm-topo", "--case", "rm-topo-direct",
+                    "--out", str(out), env=env)
+    finally:
+        os.umask(old)
+    assert "無法讓容器內 UID 1000" not in r.stderr, _tail(r)
+    assert rt_log.exists(), "rm-topo 步驟應已啟動\n" + _tail(r)
+    assert not acl_log.exists(), "純 rm-topo 不需要容器寫入權，不得呼叫 setfacl"
+    assert (out.stat().st_mode & 0o777) == 0o700, oct(out.stat().st_mode)
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_3d2ea9a_2_container_suite_still_refuses_when_acl_unavailable(tmp_path: Path):
+    """容器分片需要 UID 1000 寫入權：非 UID 1000 且 setfacl 失敗 → exit 3，且不進入 build／分片。"""
+    bundle, _manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    out = tmp_path / "out"
+    env, acl_log, _rt_log = _acl_env(tmp_path, setfacl_ok=False, py_hook=False)
+    r = _run_sh("--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+                "--out", str(out), env=env)
+    assert r.returncode == 3, _tail(r)
+    assert "無法讓容器內 UID 1000" in r.stderr, _tail(r)
+    assert acl_log.exists()
+    assert "建置假板驗證映像" not in r.stdout, _tail(r)
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_v053_3d2ea9a_2_container_suite_new_out_dir_is_0700_then_acl_for_uid_1000_only(tmp_path: Path):
+    """容器分片：新目錄從 0700 建立（umask 000 也一樣），只對 UID 1000 加 ACL。"""
+    bundle, _manifest = _make_bundle(tmp_path / "bundle", version="0.5.2")
+    out = tmp_path / "out"
+    env, acl_log, _rt_log = _acl_env(tmp_path, setfacl_ok=True, py_hook=False)
+    old = os.umask(0)
+    try:
+        _run_sh("--bundle", str(bundle), "--suite", "regression", "--case", "f1-limits-queryable",
+                "--out", str(out), env=env)
+    finally:
+        os.umask(old)
+    assert (out.stat().st_mode & 0o777) == 0o700, oct(out.stat().st_mode)
+    calls = acl_log.read_text(encoding="utf-8").splitlines()
+    assert calls == [f"-m u:1000:rwx {out}"], calls

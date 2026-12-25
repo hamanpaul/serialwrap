@@ -56,13 +56,13 @@ scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --dry-run
 - **隔離與清理**：
   - 容器採 `--init`、`--network none`、`--pids-limit 2000`、`--memory 8g`，不掛載 `/dev`、`/run/user`、`docker.sock` 或家目錄，不加 `--privileged` 或任何 capability；完全不碰主機 `/dev/tty*`、正式 daemon 或 `~/.config/serialwrap`。
   - 所有映像、容器、網路一律以全小寫 `sw-v053-tp-` 隨機名稱建立並附加精確標籤 `sw.v053.tp.run_id=<run_id>`；`rm-topo` 另自產 16 碼十六進位 `SW_STAGE3_RESOURCE_TAG`。收尾只依確切名稱與本輪精確標籤清理，不影響同機其他容器與網路。
-  - 未指定 `--out` 時預設輸出在 `$TMPDIR/sw-v053-tp-out/run-<run_id>`（repo 工作樹外）；輸出目錄只給最小必要權限：本機 UID 1000 時新建目錄為 0700（既有目錄不改權限），其他 UID 僅對容器內 UID 1000 加一筆 ACL（`setfacl -m u:1000:rwx`，做不到就拒跑），不再使用 0777。輸出目錄已有舊報表或殘留子報告時直接拒跑（exit 2）；彙整器核對每份子報告的 `run_id`、各子步驟結束碼與 C8 live daemon 身分，任何缺漏、重複、未知案例、執行中 `SKIP` 或 0 PASS 皆判 `overall=FAIL`。
+  - 未指定 `--out` 時預設輸出在 `$TMPDIR/sw-v053-tp-out/run-<run_id>`（repo 工作樹外）；輸出目錄只給最小必要權限：新建目錄一律從 0700 建立（不受呼叫者 umask 影響，既有目錄不改權限）；只有會把輸出目錄掛進容器的分片才要求容器內 UID 1000 可寫——本機非 UID 1000 時僅對該 UID 加一筆 ACL（`setfacl -m u:1000:rwx`，做不到就拒跑，exit 3），純 `rm-topo`（log 與子報告由主機端寫入）不要求 ACL；不再使用 0777。輸出目錄已有舊報表或殘留子報告時直接拒跑（exit 2）；彙整器核對每份子報告的 `run_id`、各子步驟結束碼與 C8 live daemon 身分，任何缺漏、重複、未知案例、執行中 `SKIP` 或 0 PASS 皆判 `overall=FAIL`。
 - **彙整核對（防「意外」，不防刻意竄改子報告）**：
   - 彙整端以固定的「分片 → 案例」清單核對：每個預定分片恰有一份子報告，宣告的分片必須在清單內，案例集合必須與清單完全相同；放錯分片、多報、少報、重複、未宣告分片名稱一律 `FAIL`。
   - `rm-topo` 每個拓樸各自量測（不借用旁案或其他分片）：候選包出貨 profiles 樹摘要（須等於 manifest 的 `assets.profiles_sha256`），加上該拓樸 daemon 實際使用的測試 profile（`--profile-dir` 內由 `DaemonHarness` 生成的 `func-test.yaml` 的雜湊與生成來源）；量不到就 `FAIL`。
   - 比對 `runtime_sha256`（固定啟動檔）或 `image_sha256`（Rust、Python 直譯器複本）由受測 bundle 的 manifest 決定，子報告的欄位模式不符即 `FAIL`。
   - 候選必須在 manifest 的 `components.assets.profiles_sha256` 宣告 64 碼小寫十六進位的 profiles 樹摘要：`verify-bundle`、`measure-profiles`、容器分片、`rm-topo` 與彙整任一入口發現缺漏或格式不符一律 `FAIL`，核對時預期值為空也不略過。
-  - 實機案例：`p1-con-busy` 送出 `echo …` 加 Enter 後，不讀 WAL、不查 profile，只反覆呼叫 `session interactive-open` 由 daemon 的回覆判定（單一 30 秒截止時間，每次呼叫逾時不超過剩餘時間）：`SESSION_INTERACTIVE_BUSY`＝PASS；`SESSION_BUSY`（原因 `human_line_in_flight` 或未附原因）每 0.2 秒再問，到期仍如此＝FAIL「human 行沒有結束」；`ok:true`（agent 搶到操作權）＝FAIL 並收回 lease；其他錯誤碼＝FAIL 並附原始回覆。`p1-ho-cycle` 先證明本次 minicom 持有該 tty（`/proc/<pid>/fd`）才開始交接，`DEVICE_STILL_HELD.pids` 必須與已觀測持有者相符，證明不了就 `FAIL` 並寫明。
+  - 實機案例：`p1-con-busy` 送出 `echo …` 加 Enter 後，不讀 WAL、不查 profile，只反覆呼叫 `session interactive-open` 由 daemon 的回覆判定（單一 30 秒截止時間，每次呼叫逾時不超過剩餘時間）：`SESSION_INTERACTIVE_BUSY`＝PASS（回覆處理時須仍在截止時間內，逾期才處理到則 FAIL「human 行沒有結束」）；`SESSION_BUSY`（原因 `human_line_in_flight` 或未附原因）每 0.2 秒再問，到期仍如此＝FAIL「human 行沒有結束」；`ok:true`（agent 搶到操作權）＝FAIL 並收回 lease；其他錯誤碼＝FAIL 並附原始回覆。`p1-ho-cycle` 先證明本次 minicom 持有該 tty（`/proc/<pid>/fd`）才開始交接，`DEVICE_STILL_HELD.pids` 必須與已觀測持有者相符，證明不了就 `FAIL` 並寫明。
 - **容器環境先天不支援的 18 支案例**：
   - 需要真實核心重開（`boot_id` 改變，C4 禁止假造）或 U-Boot 提示符（11 支）：`f5-deferred-dropped-after-reboot`、F9 重開機 8 支、`p1-rst-reboot`、`p1-rst-bootwindow`。
   - 需要實體硬體／Windows／舊版 systemd（4 支）：`f4-usb-fast-reattach`（Windows com0com）、`f8-legacy-attached-upgrade`（0.3.x＋真實 `systemd --user`）、`p1-hp-cycle`／`p1-hp-reorder`（USB-UART＋`usbipd`）。
