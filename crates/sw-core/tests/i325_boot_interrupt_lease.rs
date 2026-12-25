@@ -1306,3 +1306,60 @@ fn i325_r7_send_in_flight_after_quiet_ended_no_recovery_tx() {
         );
     });
 }
+
+/// V053-f8730cc-3（R7）：READY 再確認在 lease 開之前就以期限結束（quiet 因第二個 banner 仍有效，所以仍算開機週期），
+/// lease 期間板子停在 `=> `——lease 作用中不收斂（不在 agent 操作 bootloader 時改判 ATTACHED＋BOOTLOADER_STUCK），lease
+/// 結束後才依 U5 零 TX 收斂。改壞 `converge_failed_reconfirm_at_bootloader` 的 lease 判斷即紅。
+#[test]
+fn i325_r7_failed_reconfirm_does_not_converge_during_lease() {
+    let mut h = async_rebooted();
+    feed_rx(&mut h, BANNER);
+    let mut fx = h.advance(Duration::from_secs(170));
+    // 第二個 banner：quiet 重臂（延到 350 秒），READY 再確認的期限不延長（#162，仍是 300 秒）。
+    feed_rx(&mut h, BANNER);
+    feed_rx(&mut h, COUNTDOWN);
+    fx.extend(h.advance(Duration::from_secs(131)));
+    let p = h.public();
+    assert_eq!(
+        p["ready_reconfirm_failed"],
+        PyValue::Bool(true),
+        "前置：再確認已以期限結束：{p:?}"
+    );
+    assert!(
+        !p["boot_quiet_remaining_s"].is_null(),
+        "前置：quiet 仍有效：{p:?}"
+    );
+    assert_eq!(p["state"], PyValue::from("READY"), "前置：{p:?}");
+    let r = open(&mut h, "agent", 120.0, true);
+    let id = assert_boot_interrupt_lease(&h, &r, "再確認已失敗、quiet 仍有效");
+    let grant = send_grant(&mut h, &id, " ");
+    let epoch = h.epoch();
+    h.feed(ControlEvent::OpFinished {
+        op_id: grant.op_id,
+        epoch,
+        outcome: OpOutcome::Sent { bytes: 1 },
+        after_rx_seq: None,
+    });
+    feed_rx(&mut h, UBOOT_PROMPT);
+    for _ in 0..5 {
+        fx.extend(h.advance(Duration::from_secs(1)));
+    }
+    let p = h.public();
+    assert_eq!(
+        p["state"],
+        PyValue::from("READY"),
+        "lease 作用中不收斂：{p:?}"
+    );
+    assert!(lease_alive(&mut h, &id), "lease 仍有效");
+    h.rpc(close_req(&id)).unwrap();
+    fx.extend(h.advance(Duration::from_secs(1)));
+    let p = h.public();
+    assert_eq!(
+        p["state"],
+        PyValue::from("ATTACHED"),
+        "lease 結束後收斂：{p:?}"
+    );
+    assert_eq!(p["last_error"], PyValue::from(STUCK), "{p:?}");
+    fx.extend(h.advance(Duration::from_secs(260)));
+    assert_eq!(daemon_tx(&fx), Vec::<String>::new(), "daemon 零 TX");
+}
