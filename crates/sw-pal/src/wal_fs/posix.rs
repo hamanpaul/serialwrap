@@ -3,13 +3,13 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::traits::{posix_io_error, PalError, PalResult};
-use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
+use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalOpened, WalReadFile, WalWriteError};
 
 /// POSIX WAL 檔案系統。
 pub struct PosixWalFs;
@@ -144,21 +144,14 @@ impl WalReadFile for PosixWalReadFile {
 
 impl WalFs for PosixWalFs {
     fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {
-        let path = path_cstring(path)?;
-        // 安全性：路徑 NUL 結尾且呼叫期間有效；open 成功後 fd 所有權立即交給 File。
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_CLOEXEC,
-                0o666,
-            )
-        };
-        if fd < 0 {
-            return Err(posix_io_error(io::Error::last_os_error()));
-        }
-        // 安全性：fd 是剛取得且尚未交給其他物件的有效描述符。
-        let file = unsafe { File::from_raw_fd(fd) };
-        Ok(Box::new(PosixWalFile::new(file)))
+        Ok(self.open_append_private(path)?.file)
+    }
+
+    /// issue 444（BC-49）：新建檔以 `0600` 建立（`O_CREAT` 的 mode，建檔當下即私有，不受 umask 放寬）；既有檔於同一個
+    /// fd 上就地收緊（內容與 inode 不變）；符號連結、FIFO、目錄等非一般檔案拒絕。與 log 檔共用 `fs_ops::posix`
+    /// 的開檔。收緊失敗不阻擋記錄，原因經 `tighten_error` 交呼叫端告警。
+    fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
+        open_append_private_with(path, crate::fs_ops::posix::tighten_private_fd)
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {
@@ -248,6 +241,31 @@ impl WalFs for PosixWalFs {
         // 安全性：路徑 NUL 結尾且呼叫期間有效；access 不保留指標。
         unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
     }
+}
+
+/// [`WalFs::open_append_private`] 的實作；`base_tighten` 為實際收緊動作（測試可注入失敗）。
+fn open_append_private_with<F>(path: &Path, base_tighten: F) -> PalResult<WalOpened>
+where
+    F: FnOnce(&File, u32) -> PalResult<()>,
+{
+    path_cstring(path)?;
+    let tighten_error = std::cell::Cell::new(None);
+    let (file, _size) = crate::fs_ops::posix::open_private_file(
+        path,
+        0o600,
+        |file, requested| {
+            // 收緊失敗不得停止記錄：吞下錯誤、交由 `tighten_error` 回報。
+            if let Err(error) = base_tighten(file, requested) {
+                tighten_error.set(Some(error));
+            }
+            Ok(())
+        },
+        |error, _| posix_io_error(error),
+    )?;
+    Ok(WalOpened {
+        file: Box::new(PosixWalFile::new(file)),
+        tighten_error: tighten_error.into_inner(),
+    })
 }
 
 fn path_cstring(path: &Path) -> PalResult<CString> {
@@ -546,5 +564,52 @@ mod tests {
                 "rollback-destination"
             ]
         );
+    }
+
+    /// 切換 umask 的測試互斥（umask 為行程全域狀態）。
+    static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn injected_failure() -> impl FnOnce(&std::fs::File, u32) -> Result<(), crate::traits::PalError> {
+        |_, _| {
+            Err(crate::traits::PalError::plain(
+                crate::traits::PalErrorKind::PermissionDenied,
+                "injected tighten failure",
+            ))
+        }
+    }
+
+    /// issue 444 V1：umask 000 且收緊步驟被注入為失敗時，新檔仍是 0600（證明「建檔當下」就是私有，不是先寬後緊）。
+    #[test]
+    fn v1_new_file_is_0600_at_creation_even_if_tighten_fails_under_umask_000() {
+        use std::os::unix::fs::MetadataExt;
+        let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.wal.ndjson");
+        // 安全性：umask 只影響本行程後續建檔；持有互斥並於呼叫後立即還原。
+        let old = unsafe { libc::umask(0) };
+        let opened = super::open_append_private_with(&path, injected_failure());
+        unsafe { libc::umask(old) };
+        let opened = opened.unwrap();
+        assert!(opened.tighten_error.is_some(), "注入的收緊失敗必須回報");
+        drop(opened);
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+    }
+
+    /// issue 444 V2：既有 0644 檔收緊失敗時照常寫入（內容不動、可附加），原因經 `tighten_error` 回報。
+    #[test]
+    fn v2_tighten_failure_on_existing_file_keeps_handle_writable() {
+        use crate::wal_fs::WalFile;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raw.wal.ndjson");
+        std::fs::write(&path, b"old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let opened = super::open_append_private_with(&path, injected_failure()).unwrap();
+        let reason = opened.tighten_error.as_ref().expect("應回報收緊失敗");
+        assert_eq!(reason.py_message, "injected tighten failure");
+        let mut file = opened.file;
+        file.write_all_flush(b"new\n").unwrap();
+        file.close().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"old\nnew\n");
     }
 }

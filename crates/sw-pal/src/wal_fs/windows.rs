@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::traits::{
     windows_crt_errno, windows_crt_error, windows_win32_error, PalError, PalErrorKind, PalResult,
 };
-use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalReadFile, WalWriteError};
+use crate::wal_fs::{FileIdentity, WalFile, WalFs, WalOpened, WalReadFile, WalWriteError};
 
 /// Windows WAL 檔案系統。
 pub struct WindowsWalFs;
@@ -142,25 +142,15 @@ impl WalReadFile for WindowsWalReadFile {
 
 impl WalFs for WindowsWalFs {
     fn open_append(&self, path: &Path) -> PalResult<Box<dyn WalFile>> {
-        let path = wide_path(path)?;
-        // 安全性：路徑 NUL 結尾且呼叫期間有效；handle 成功後交由 WindowsWalFile 唯一持有。
-        let handle = unsafe {
-            CreateFileW(
-                path.as_ptr(),
-                FILE_APPEND_DATA | windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null(),
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(last_error());
-        }
-        Ok(Box::new(WindowsWalFile {
-            handle: Some(handle),
-        }))
+        Ok(self.open_append_private(path)?.file)
+    }
+
+    /// issue 444（BC-49，只有兩級）：
+    /// 1. 與 log 檔共用 `fs_ops::windows::open_private_file`——能收緊的權限開檔、建檔當下即帶受保護的擁有者限定 DACL、
+    ///    不跟隨符號連結、既有檔於同一 handle 上就地收緊；收緊失敗不阻擋記錄，原因經 `tighten_error` 回報。
+    /// 2. 開檔被拒絕（例如沒有 `WRITE_DAC`）時，改用 0.5.2 原本的開檔參數照常寫入，並把該拒絕記為收緊失敗。
+    fn open_append_private(&self, path: &Path) -> PalResult<WalOpened> {
+        open_append_private_with(path, crate::fs_ops::windows::apply_owner_dacl_to_handle)
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {
@@ -356,6 +346,76 @@ fn last_write_error() -> PalError {
 
 fn write_error(code: u32) -> PalError {
     windows_crt_error(windows_crt_errno(code))
+}
+
+#[cfg(test)]
+impl WindowsWalFs {
+    /// 測試用：以可注入的收緊動作執行 [`WalFs::open_append_private`] 的實作。
+    pub(crate) fn open_append_private_with<F>(&self, path: &Path, tighten: F) -> PalResult<WalOpened>
+    where
+        F: FnOnce(HANDLE, &crate::fs_ops::windows::OwnerOnlyDacl, &Path) -> PalResult<()>,
+    {
+        open_append_private_with(path, tighten)
+    }
+}
+
+/// [`WalFs::open_append_private`] 的實作；`tighten` 為實際收緊動作（測試可注入失敗）。
+fn open_append_private_with<F>(path: &Path, tighten: F) -> PalResult<WalOpened>
+where
+    F: FnOnce(HANDLE, &crate::fs_ops::windows::OwnerOnlyDacl, &Path) -> PalResult<()>,
+{
+    use crate::fs_ops::windows::PrivateOpenError;
+    use std::os::windows::io::IntoRawHandle;
+    wide_path(path)?;
+    let tighten_error = std::cell::Cell::new(None);
+    let opened = crate::fs_ops::windows::open_private_file(path, |handle, dacl, p| {
+        // 收緊失敗不得停止記錄：吞下錯誤、交由 `tighten_error` 回報。
+        if let Err(error) = tighten(handle, dacl, p) {
+            tighten_error.set(Some(error));
+        }
+        Ok(())
+    });
+    match opened {
+        Ok((file, _size)) => Ok(WalOpened {
+            file: Box::new(WindowsWalFile {
+                handle: Some(file.into_raw_handle() as HANDLE),
+            }),
+            tighten_error: tighten_error.into_inner(),
+        }),
+        Err(PrivateOpenError::Os(code)) if code == ERROR_ACCESS_DENIED => {
+            // 第二級：0.5.2 原本的開檔參數。
+            let handle = open_append_legacy(path)?;
+            Ok(WalOpened {
+                file: Box::new(WindowsWalFile {
+                    handle: Some(handle),
+                }),
+                tighten_error: Some(wal_win32_error(code)),
+            })
+        }
+        Err(PrivateOpenError::Os(code)) => Err(wal_win32_error(code)),
+        Err(PrivateOpenError::Other(error)) => Err(error),
+    }
+}
+
+/// 0.5.2 的 WAL 開檔參數（不帶安全描述元、不收緊）。
+fn open_append_legacy(path: &Path) -> PalResult<HANDLE> {
+    let path = wide_path(path)?;
+    // 安全性：路徑 NUL 結尾且呼叫期間有效；handle 成功後交由 WindowsWalFile 唯一持有。
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_APPEND_DATA | windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(last_error());
+    }
+    Ok(handle)
 }
 
 fn wal_win32_error(code: u32) -> PalError {

@@ -27,15 +27,22 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIRECTORY = Path("packaging/third-party")
-# 平台 →（cargo target，出貨執行檔所屬的 workspace 套件與檔名）。Windows 兩種工具鏈都展開，取聯集。
+# 平台 →（cargo target，出貨執行檔所屬的 workspace 套件 → (檔名, 正式建置額外 feature 參數)）。Windows 兩種工具鏈都展開，取聯集。
 PLATFORMS = {
     "linux": (
         ("x86_64-unknown-linux-gnu",),
-        {"sw-cli": "serialwrap", "sw-daemon": "serialwrapd"},
+        {
+            "sw-cli": ("serialwrap", ()),
+            "sw-daemon": ("serialwrapd", ()),
+        },
     ),
     "windows": (
         ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
-        {"sw-cli": "serialwrap.exe", "sw-daemon": "serialwrapd.exe", "sw-com0com-helper": "sw-com0com-helper.exe"},
+        {
+            "sw-cli": ("serialwrap.exe", ()),
+            "sw-daemon": ("serialwrapd.exe", ()),
+            "sw-com0com-helper": ("sw-com0com-helper.exe", ()),
+        },
     ),
 }
 LICENSE_NAME = re.compile(r"licen[cs]e|^copying|^copyright|^notice|^unlicense", re.IGNORECASE)
@@ -98,28 +105,39 @@ def _cargo(repo: Path, *args: str) -> str:
 
 
 def linked_packages(repo: Path, platform: str) -> dict[tuple[str, str], set[str]]:
-    """連結進出貨執行檔的外部套件 → 用到它的執行檔。"""
+    """連結進出貨執行檔的外部套件 → 用到它的執行檔。
+
+    依每個 (target, 出貨執行檔) 以正式建置的 feature 分開執行 ``cargo tree``，再合併歸屬（G8），
+    避免 cargo 把多支執行檔的 feature 取聯集而錯標給未啟用該 feature 的執行檔。
+    """
     targets, binaries = PLATFORMS[platform]
     external = locked_packages(repo)
     linked: dict[tuple[str, str], set[str]] = {}
     for target in targets:
-        # 所有執行檔一起展開，feature 取聯集；分開建置時只會更少。
-        selected = [arg for crate in binaries for arg in ("-p", crate)]
-        tree = _cargo(repo, "tree", "--locked", "--target", target, *selected, "--edges", "normal,no-proc-macro",
-                      "--prefix", "depth", "--no-dedupe", "--format", "{p}")
-        root = None
-        for line in filter(None, tree.splitlines()):
-            match = TREE_LINE.fullmatch(line)
-            if match is None:
-                raise LicenseError(f"看不懂 cargo tree 的輸出：{line!r}")
-            if match["depth"] == "0":
-                root = binaries[match["name"]]
-                continue
-            key = match["name"], match["version"]
-            if key in external:
-                linked.setdefault(key, set()).add(root)
-            elif not (repo / "crates" / match["name"] / "Cargo.toml").is_file():
-                raise LicenseError(f"{key[0]} {key[1]} 不在 Cargo.lock 的外部套件，也不是本 repo 的套件")
+        for crate, (binary_name, feature_args) in binaries.items():
+            tree = _cargo(
+                repo, "tree", "--locked", "--target", target, "-p", crate, *feature_args,
+                "--edges", "normal,no-proc-macro", "--prefix", "depth", "--no-dedupe", "--format", "{p}",
+            )
+            seen_root = False
+            for line in filter(None, tree.splitlines()):
+                match = TREE_LINE.fullmatch(line)
+                if match is None:
+                    raise LicenseError(f"看不懂 cargo tree 的輸出：{line!r}")
+                if match["depth"] == "0":
+                    if match["name"] != crate:
+                        raise LicenseError(f"cargo tree 根節點為 {match['name']!r}，預期 {crate!r}")
+                    seen_root = True
+                    continue
+                if not seen_root:
+                    raise LicenseError(f"cargo tree 缺少根節點 {crate}")
+                key = match["name"], match["version"]
+                if key in external:
+                    linked.setdefault(key, set()).add(binary_name)
+                elif not (repo / "crates" / match["name"] / "Cargo.toml").is_file():
+                    raise LicenseError(f"{key[0]} {key[1]} 不在 Cargo.lock 的外部套件，也不是本 repo 的套件")
+            if not seen_root:
+                raise LicenseError(f"cargo tree 未輸出根套件 {crate}")
     if not linked:
         raise LicenseError("沒有任何外部套件，cargo tree 的輸出不可信")
     return linked

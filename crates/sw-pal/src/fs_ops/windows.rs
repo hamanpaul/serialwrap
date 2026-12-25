@@ -343,7 +343,7 @@ impl FsRead for NativeFsRead {
 }
 
 /// 擁有者限定 DACL（FR-io-02）：只含目前使用者、SYSTEM、Administrators 三組 SID（去重後）的 `FILE_ALL_ACCESS`。
-struct OwnerOnlyDacl {
+pub(crate) struct OwnerOnlyDacl {
     /// 8-byte 對齊的 Win32 `ACL` 緩衝區。
     acl_buf: Vec<u64>,
 }
@@ -503,7 +503,7 @@ fn create_well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> PalResult<Vec<u64>> {
 }
 
 /// 在同一個已開啟檔案 handle 上套用受保護的擁有者限定 DACL（阻斷繼承並移除其他帳戶讀取權，零 TOCTOU）。
-fn apply_owner_dacl_to_handle(handle: HANDLE, dacl: &OwnerOnlyDacl, p: &Path) -> PalResult<()> {
+pub(crate) fn apply_owner_dacl_to_handle(handle: HANDLE, dacl: &OwnerOnlyDacl, p: &Path) -> PalResult<()> {
     // SAFETY: handle 為有效檔案 handle，dacl.as_ptr() 為有效 ACL。
     let err = unsafe {
         SetSecurityInfo(
@@ -530,8 +530,35 @@ fn open_append_private_with<F>(
 where
     F: FnOnce(HANDLE, &OwnerOnlyDacl, &Path) -> PalResult<()>,
 {
-    let dacl = OwnerOnlyDacl::build()?;
-    let mut sd = dacl.make_protected_sd()?;
+    let (file, size) = open_private_file(p, tighten).map_err(|error| match error {
+        PrivateOpenError::Os(code) => {
+            crate::fs_ops::with_filename(windows_crt_error(windows_crt_errno(code)), p)
+        }
+        PrivateOpenError::Other(error) => error,
+    })?;
+    Ok((
+        Box::new(crate::fs_ops::StdAppendFile {
+            file,
+            map: file_error,
+        }),
+        size,
+    ))
+}
+
+/// [`open_private_file`] 的失敗：`Os` 為 `CreateFileW` 本身失敗的 Win32 錯誤碼（由呼叫端決定對映與是否降級），
+/// `Other` 為開檔之後的拒絕（非一般檔案、收緊失敗等）。
+pub(crate) enum PrivateOpenError {
+    Os(u32),
+    Other(PalError),
+}
+
+/// 私有附加開檔：log 檔（收緊失敗即拒絕）與 WAL／mirror（issue 444，收緊失敗由呼叫端決定如何處理）共用。
+pub(crate) fn open_private_file<F>(p: &Path, tighten: F) -> Result<(File, u64), PrivateOpenError>
+where
+    F: FnOnce(HANDLE, &OwnerOnlyDacl, &Path) -> PalResult<()>,
+{
+    let dacl = OwnerOnlyDacl::build().map_err(PrivateOpenError::Other)?;
+    let mut sd = dacl.make_protected_sd().map_err(PrivateOpenError::Other)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
@@ -557,38 +584,34 @@ where
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        let code = unsafe { GetLastError() };
-        return Err(crate::fs_ops::with_filename(
-            windows_crt_error(windows_crt_errno(code)),
-            p,
-        ));
+        return Err(PrivateOpenError::Os(unsafe { GetLastError() }));
     }
     // SAFETY: handle 由 CreateFileW 剛配置，移交給 File 確保任意提早返回皆關閉。
     let file = unsafe { File::from_raw_handle(handle as _) };
     // SAFETY: handle 由仍存活的 file 持有。
     let ftype = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
     if ftype != FILE_TYPE_DISK {
-        return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+        return Err(PrivateOpenError::Other(PalError::plain(
+            PalErrorKind::InvalidInput,
+            "不是一般檔案",
+        )));
     }
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: handle 由 file 持有，info 為可寫的有效結構。
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-        return Err(last_win32_error());
+        return Err(PrivateOpenError::Other(last_win32_error()));
     }
     if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
+        return Err(PrivateOpenError::Other(PalError::plain(
+            PalErrorKind::InvalidInput,
+            "不是一般檔案",
+        )));
     }
     // 在同一個已開啟 handle 上強制收緊為受保護的擁有者限定 DACL（既有檔移除他人權限、新檔確保 SE_DACL_PROTECTED 落盤）；
     // 收緊失敗時 file 立即關閉、絕不回傳可寫 handle（FR-io-02）。
-    tighten(file.as_raw_handle() as HANDLE, &dacl, p)?;
+    tighten(file.as_raw_handle() as HANDLE, &dacl, p).map_err(PrivateOpenError::Other)?;
     let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-    Ok((
-        Box::new(crate::fs_ops::StdAppendFile {
-            file,
-            map: file_error,
-        }),
-        size,
-    ))
+    Ok((file, size))
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -806,6 +829,7 @@ mod tests {
         apply_owner_dacl_to_handle, open_append_private_with, replace_with_permission_retries,
         wide_path, NativeFsOps, OwnerOnlyDacl,
     };
+    use std::io::Read as _;
     use crate::fs_ops::FsOps;
     use crate::traits::{windows_win32_error, PalError, PalErrorKind};
     use std::fs::{self, File};
@@ -824,11 +848,12 @@ mod tests {
         CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
         PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
         TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
-        WinBuiltinUsersSid, WinLocalSystemSid, WinWorldSid,
+        WinBuiltinUsersSid, WinCreatorOwnerRightsSid, WinLocalSystemSid, WinWorldSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -924,8 +949,13 @@ mod tests {
             (&users, FILE_GENERIC_READ),
             (&world, FILE_GENERIC_READ),
         ];
+        set_dacl_entries(path, is_dir, ace_flags, &entries);
+    }
+
+    /// 以指定的（SID、存取遮罩）清單設定受保護的 DACL。
+    fn set_dacl_entries(path: &Path, is_dir: bool, ace_flags: u32, entries: &[(&[u64], u32)]) {
         let mut acl_len = std::mem::size_of::<ACL>();
-        for (sid, _) in &entries {
+        for (sid, _) in entries {
             let slen = unsafe { GetLengthSid(sid.as_ptr() as PSID) } as usize;
             acl_len += std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>() + slen;
         }
@@ -933,7 +963,7 @@ mod tests {
         let mut acl_buf = vec![0u64; acl_len.div_ceil(8)];
         let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
         assert_ne!(unsafe { InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) }, 0);
-        for (sid, mask) in &entries {
+        for (sid, mask) in entries {
             assert_ne!(
                 unsafe {
                     AddAccessAllowedAceEx(
@@ -1172,6 +1202,149 @@ mod tests {
         };
         assert_eq!(err2.kind, PalErrorKind::PermissionDenied, "{err2:?}");
         assert_eq!(fs::read_to_string(&log).unwrap(), "untouched-win\n");
+    }
+
+    /// issue 444 V1（Windows 原生）：目錄具可繼承的群組讀取權時，新建的 WAL／mirror 與輪替後的新檔，於建立當下
+    /// 就是受保護的擁有者限定 DACL。
+    #[test]
+    fn v1_windows_wal_new_and_rotated_files_are_owner_only() {
+        use crate::wal_fs::{WalFs, WindowsWalFs};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("inherit-dir");
+        fs::create_dir(&dir).unwrap();
+        set_permissive_dacl(&dir, true, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
+        let wal = dir.join("raw.wal.ndjson");
+        let mirror = dir.join("raw.mirror.log");
+        let mut a = WindowsWalFs.open_append(&wal).unwrap();
+        let mut b = WindowsWalFs.open_append(&mirror).unwrap();
+        a.write_all_flush(b"x\n").unwrap();
+        b.write_all_flush(b"x").unwrap();
+        assert_owner_only_dacl(&wal, "V1 新建 WAL");
+        assert_owner_only_dacl(&mirror, "V1 新建 mirror");
+        a.close().unwrap();
+        let archived = WindowsWalFs
+            .rename_noreplace_or_suffix(&wal, &dir.join("raw.wal.ndjson.20261015-030617"))
+            .unwrap();
+        let mut again = WindowsWalFs.open_append(&wal).unwrap();
+        again.write_all_flush(b"y\n").unwrap();
+        assert_owner_only_dacl(&wal, "V1 輪替後的新 WAL");
+        assert_owner_only_dacl(&archived, "V1 歸檔 WAL");
+    }
+
+    /// issue 444 V1（Windows 原生）：新建檔在收緊動作執行之前就已是受保護的擁有者限定 DACL，且收緊被注入為失敗時
+    /// 仍是（證明建檔當下就對，不是先寬後緊）。
+    #[test]
+    fn v1_windows_new_file_is_owner_only_before_tighten_runs() {
+        use crate::wal_fs::WindowsWalFs;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("inherit-dir");
+        fs::create_dir(&dir).unwrap();
+        set_permissive_dacl(&dir, true, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
+        let wal = dir.join("raw.wal.ndjson");
+        let opened = WindowsWalFs
+            .open_append_private_with(&wal, |_handle, _dacl, p| {
+                assert_owner_only_dacl(p, "V1 收緊前（建檔當下）");
+                Err(windows_win32_error(ERROR_ACCESS_DENIED))
+            })
+            .unwrap();
+        assert!(opened.tighten_error.is_some(), "注入的收緊失敗必須回報");
+        drop(opened);
+        assert_owner_only_dacl(&wal, "V1 收緊失敗後");
+    }
+
+    /// issue 444 V2（Windows 原生）：既有檔授權 Users／Everyone 讀取時，WAL 開檔就地收緊，內容不變且可繼續附加。
+    #[test]
+    fn v2_windows_wal_existing_file_is_tightened_in_place() {
+        use crate::wal_fs::{WalFs, WindowsWalFs};
+        let tmp = tempfile::tempdir().unwrap();
+        let wal = tmp.path().join("raw.wal.ndjson");
+        fs::write(&wal, b"old\n").unwrap();
+        set_permissive_dacl(&wal, false, 0);
+        let mut f = WindowsWalFs.open_append(&wal).unwrap();
+        f.write_all_flush(b"new\n").unwrap();
+        drop(f);
+        assert_eq!(fs::read(&wal).unwrap(), b"old\nnew\n");
+        assert_owner_only_dacl(&wal, "V2 既有 WAL 收緊後");
+    }
+
+    /// issue 444 V2（Windows 原生）：既有檔收緊失敗時照常寫入，內容不動。
+    #[test]
+    fn v2_windows_wal_tighten_failure_keeps_handle_writable() {
+        use crate::wal_fs::WindowsWalFs;
+        let tmp = tempfile::tempdir().unwrap();
+        let wal = tmp.path().join("raw.wal.ndjson");
+        fs::write(&wal, b"old\n").unwrap();
+        let opened = WindowsWalFs
+            .open_append_private_with(&wal, |_h, _dacl, _p| Err(windows_win32_error(ERROR_ACCESS_DENIED)))
+            .unwrap();
+        assert!(opened.tighten_error.is_some(), "應回報收緊失敗");
+        let mut file = opened.file;
+        file.write_all_flush(b"new\n").unwrap();
+        file.close().unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), b"old\nnew\n");
+    }
+
+    /// issue 444 V4（Windows 原生）：能收緊的開檔被拒絕（有效權限不含 `WRITE_DAC`／`READ_CONTROL`）時，改用 0.5.2 原本的
+    /// 開檔參數照常寫入，並把該拒絕記為收緊失敗（只有兩級）。
+    #[test]
+    fn v4_windows_wal_denied_open_falls_back_to_legacy_open() {
+        use crate::wal_fs::{WalFs, WindowsWalFs};
+        let tmp = tempfile::tempdir().unwrap();
+        let wal = tmp.path().join("raw.wal.ndjson");
+        fs::write(&wal, b"old\n").unwrap();
+        let user = current_user_sid();
+        let owner_rights = well_known_sid(WinCreatorOwnerRightsSid);
+        // OWNER RIGHTS 只給 SYNCHRONIZE：抑制擁有者的隱含 READ_CONTROL／WRITE_DAC。
+        set_dacl_entries(
+            &wal,
+            false,
+            0,
+            &[
+                (&owner_rights, SYNCHRONIZE),
+                (&user, FILE_APPEND_DATA | FILE_READ_DATA | SYNCHRONIZE),
+            ],
+        );
+        // 前置：能收緊的開檔確實被拒。
+        let wide = wide_path(&wal);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        let code = unsafe { GetLastError() };
+        if handle != INVALID_HANDLE_VALUE {
+            unsafe { CloseHandle(handle) };
+        }
+        assert!(
+            handle == INVALID_HANDLE_VALUE && code == ERROR_ACCESS_DENIED,
+            "測試前置不成立：能收緊的開檔應被拒（錯誤碼={code}）"
+        );
+        let opened = WindowsWalFs.open_append_private(&wal).expect("退到 0.5.2 的開檔參數後應能開檔");
+        assert!(opened.tighten_error.is_some(), "無法收緊必須回報原因");
+        let mut file = opened.file;
+        file.write_all_flush(b"new\n").unwrap();
+        file.close().unwrap();
+        let mut content = Vec::new();
+        open_for_dacl(&wal, FILE_READ_DATA | SYNCHRONIZE, false)
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(content, b"old\nnew\n", "內容不缺、不重複");
+    }
+
+    /// issue 444 V4（Windows 原生）：目錄不降級、直接失敗（既有的開檔失敗處理）。
+    #[test]
+    fn v4_windows_wal_directory_is_rejected() {
+        use crate::wal_fs::{WalFs, WindowsWalFs};
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("raw.wal.ndjson");
+        fs::create_dir(&sub).unwrap();
+        assert!(WindowsWalFs.open_append(&sub).is_err());
     }
 
     #[test]

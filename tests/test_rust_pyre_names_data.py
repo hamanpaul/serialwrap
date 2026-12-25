@@ -128,3 +128,43 @@ def test_embedded_chunks_inflate_to_the_tsv_records():
     assert decoded == expected
     lengths = [length for _, length, _, _ in table["chunks"]]
     assert table["max_chunk_len"] == max(lengths) <= WINDOW
+
+
+@pytest.mark.core_portable
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    ("branch", "codepoint_hex", "entry_name"),
+    [
+        ("general", "D800", "INVALID SURROGATE LOW"),
+        ("general", "DFFF", "INVALID SURROGATE HIGH"),
+        ("general", "110000", "INVALID OUT OF RANGE"),
+        ("cjk", "D800", "CJK UNIFIED IDEOGRAPH-D800"),
+        ("cjk", "DFFF", "CJK UNIFIED IDEOGRAPH-DFFF"),
+        ("cjk", "110000", "CJK UNIFIED IDEOGRAPH-110000"),
+    ],
+    ids=[
+        "general-D800",
+        "general-DFFF",
+        "general-110000",
+        "cjk-D800",
+        "cjk-DFFF",
+        "cjk-110000",
+    ],
+)
+def test_g9_generator_rejects_surrogate_and_out_of_range_before_writing_output(
+    tmp_path: Path, branch: str, codepoint_hex: str, entry_name: str,
+) -> None:
+    """G9／FR-proto-10：一般與 CJK 分支遇到 surrogate（D800、DFFF）或超界碼位（110000）時，必須在寫輸出前失敗。"""
+    bad_tsv = tmp_path / f"bad-{branch}-{codepoint_hex}.tsv"
+    bad_tsv.write_text(TSV.read_text(encoding="ascii") + f"{entry_name}\t{codepoint_hex}\n", encoding="ascii")
+    out = tmp_path / "unicode_names_table.rs"
+    res = subprocess.run(
+        [sys.executable, str(GENERATOR), "--tsv", str(bad_tsv), "--out", str(out)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+    assert res.returncode != 0, f"{branch} 分支不應接受 U+{codepoint_hex}：{res.stdout}\n{res.stderr}"
+    assert not out.exists(), f"拒絕無效碼位 U+{codepoint_hex} 時不得寫出輸出檔"

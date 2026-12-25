@@ -121,8 +121,27 @@ foreach ($file in Get-ChildItem -LiteralPath (Join-Path $SourceRoot 'sw_core') -
     if ([Array]::IndexOf($bytes, [byte]13) -ge 0) { Fail "$($file.FullName) 含 CR；請以 core.autocrlf=false 取出原始碼" }
 }
 
-# ---- 輸出目錄所有權 ----
+# ---- 路徑關係與所有權前置檢查（G2：所有檢查都在任何刪除或寫入之前完成）----
+$Helper = Join-Path $ScriptRoot 'mkbundle_windows.py'
 $Out = [System.IO.Path]::GetFullPath($Out)
+if (-not $SymbolsOut) { $SymbolsOut = "$Out-debug" }
+$SymbolsOut = [System.IO.Path]::GetFullPath($SymbolsOut)
+if ($ZipPath) { $ZipPath = [System.IO.Path]::GetFullPath($ZipPath) }
+if ($SymbolsZipPath) { $SymbolsZipPath = [System.IO.Path]::GetFullPath($SymbolsZipPath) }
+$pathCheckArgs = @(
+    '-I', '-B', $Helper, 'check-paths',
+    '--out', $Out,
+    '--symbols-out', $SymbolsOut,
+    '--source-root', $SourceRoot
+)
+if ($PrebuiltBinDir) { $pathCheckArgs += @('--prebuilt-bin-dir', [System.IO.Path]::GetFullPath($PrebuiltBinDir)) }
+if ($Com0comZip) { $pathCheckArgs += @('--com0com-zip', [System.IO.Path]::GetFullPath($Com0comZip)) }
+if ($PythonEmbedArchive) { $pathCheckArgs += @('--python-embed-archive', [System.IO.Path]::GetFullPath($PythonEmbedArchive)) }
+if ($ZipPath) { $pathCheckArgs += @('--zip-path', $ZipPath) }
+if ($SymbolsZipPath) { $pathCheckArgs += @('--symbols-zip-path', $SymbolsZipPath) }
+Invoke-Native $HostPython $pathCheckArgs '輸出路徑與所有權檢查' | Out-Host
+
+# ---- 輸出與符號目錄初始化（前置檢查全數通過後才清空既有目錄）----
 if (Test-Path -LiteralPath $Out) {
     $existing = @(Get-ChildItem -LiteralPath $Out -Force)
     if ($existing.Count -gt 0) {
@@ -133,15 +152,6 @@ if (Test-Path -LiteralPath $Out) {
 $null = New-Item -ItemType Directory -Path $Out -Force
 Set-Content -LiteralPath (Join-Path $Out $OwnerMarker) -Value 'mkbundle-windows.ps1 建立的輸出目錄' -Encoding UTF8
 
-# ---- 符號目錄所有權（v053 S3：符號另存，不放進 bundle）----
-if (-not $SymbolsOut) { $SymbolsOut = "$Out-debug" }
-$SymbolsOut = [System.IO.Path]::GetFullPath($SymbolsOut)
-$outPrefix = $Out.TrimEnd('\') + '\'
-$symbolsPrefix = $SymbolsOut.TrimEnd('\') + '\'
-if ($symbolsPrefix.StartsWith($outPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
-        $outPrefix.StartsWith($symbolsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-    Fail "SymbolsOut 不得與 Out 相同或互相包含（bundle 不得含符號檔）：$SymbolsOut"
-}
 if (Test-Path -LiteralPath $SymbolsOut) {
     $existing = @(Get-ChildItem -LiteralPath $SymbolsOut -Force)
     if ($existing.Count -gt 0) {
@@ -160,7 +170,6 @@ $PyDir = Join-Path $VersionDir 'py'
 $VBin = Join-Path $VersionDir 'bin'
 $RootBin = Join-Path $Out 'bin'
 $null = New-Item -ItemType Directory -Path $PyDir, $VBin, $RootBin -Force
-$Helper = Join-Path $ScriptRoot 'mkbundle_windows.py'
 
 # ---- CPython 3.12.3 embeddable ----
 $checksumFile = Join-Path $ScriptRoot 'win-python-3.12.3.sha256'
@@ -430,6 +439,6 @@ if ($ZipPath) {
 }
 
 if ($SymbolsZipPath) {
-    Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $SymbolsOut, '--output', $SymbolsZipPath) 'symbols zip' | Out-Host
+    Invoke-Native $HostPython @('-I', '-B', $Helper, 'zip', '--bundle-root', $SymbolsOut, '--epoch-from', $Out, '--output', $SymbolsZipPath) 'symbols zip' | Out-Host
 }
 Write-Output $Out
