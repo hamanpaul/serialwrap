@@ -2497,21 +2497,8 @@ fn judge_manager_cell(
             w.m.events()
         )
     };
-    if !quiet {
-        let state = w.state();
-        if matches!(state.as_str(), "ATTACHING" | "RECOVERING") {
-            violations.push((format!("Q1:停在 {state}"), detail(w)));
-        }
-        if w.m.mgr.has_inflight_attach_for_test(&w.by_id) {
-            violations.push(("Q4:殘留 attach 作業".into(), detail(w)));
-        }
-        if !w.m.mgr.background_idle_for_test() {
-            violations.push(("Q4:背景工作沒有結束".into(), detail(w)));
-        }
-        if w.m.mgr.custody_for_test(&w.by_id).is_some() {
-            violations.push(("Q4:殘留帳本紀錄".into(), detail(w)));
-        }
-    }
+    // 送出 RPC 的執行緒不在受追蹤之列：`session clear` 釋放之後的重開由它發起，它還沒排到執行時各項計數都是 0、狀態是
+    // `DETACHED`，看起來像靜止。先等每個 RPC 回覆，再確認一次靜止，才開始判定。
     let mut accepted = Vec::new();
     for (label, rpc) in book.rpcs.drain(..) {
         let joined = rpc.join();
@@ -2529,6 +2516,22 @@ fn judge_manager_cell(
             }
             Ok(Err(_)) => {}
             Err(_) => violations.push((format!("Q2:{label} 執行緒 panic"), detail(w))),
+        }
+    }
+    let quiet = quiet && w.settle_quiet();
+    if !quiet {
+        let state = w.state();
+        if matches!(state.as_str(), "ATTACHING" | "RECOVERING") {
+            violations.push((format!("Q1:停在 {state}"), detail(w)));
+        }
+        if w.m.mgr.has_inflight_attach_for_test(&w.by_id) {
+            violations.push(("Q4:殘留 attach 作業".into(), detail(w)));
+        }
+        if !w.m.mgr.background_idle_for_test() {
+            violations.push(("Q4:背景工作沒有結束".into(), detail(w)));
+        }
+        if w.m.mgr.custody_for_test(&w.by_id).is_some() {
+            violations.push(("Q4:殘留帳本紀錄".into(), detail(w)));
         }
     }
     if !book.user_ops.is_empty() {
