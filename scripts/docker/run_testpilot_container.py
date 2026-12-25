@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -640,6 +641,352 @@ def _run_plugin_cases(
     return obs, int(cp.returncode), errs
 
 
+# ---------------------------------------------------------------- 雙前端一致性（issue 431，F1～F4）
+
+# 起點指紋只取這些穩定欄位（不含 pid、時間戳、計數），避免把正常的行程差異當成起點差異。
+_FP_SESSION_KEYS = ("com", "state", "alias", "platform", "device_by_id", "profile")
+
+
+def _file_sha_or_none(path: Path) -> str | None:
+    try:
+        return _sha256_file(path)
+    except OSError:
+        return None
+
+
+def _start_fingerprint(env: dict[str, str], sock_path: Path) -> dict[str, Any]:
+    """兩次執行起點的指紋：daemon 版本、兩板 session 的穩定欄位、設定檔雜湊與兩條 by-id 連結是否存在。"""
+    sessions = _cli_json(env, sock_path, "session", "list", timeout=20.0).get("sessions") or []
+    status = _cli_json(env, sock_path, "daemon", "status", timeout=20.0)
+    cfg_dir = Path(env["SERIALWRAP_CONFIG_DIR"])
+    prof_dir = Path(env["SERIALWRAP_PROFILE_DIR"])
+    return {
+        "daemon_running": bool(status.get("ok") and status.get("running")),
+        "daemon_version": str(status.get("version") or ""),
+        "sessions": sorted(
+            ({key: s.get(key) for key in _FP_SESSION_KEYS} for s in sessions if isinstance(s, dict)),
+            key=lambda row: str(row.get("com") or ""),
+        ),
+        "config_sha256": _file_sha_or_none(cfg_dir / "config.yaml"),
+        "profiles_default_sha256": _file_sha_or_none(prof_dir / "default.yaml"),
+        "brcm_env_sha256": _file_sha_or_none(prof_dir / "brcm.env"),
+        "by_id_links": [
+            (BY_ID_DIR / name).is_symlink() for name in (BOARD0_BY_ID_NAME, BOARD1_BY_ID_NAME)
+        ],
+    }
+
+
+def _fingerprint_problems(baseline: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    problems = [
+        f"起點指紋 {key} 不同：基準={baseline.get(key)!r}、恢復後={current.get(key)!r}"
+        for key in sorted(set(baseline) | set(current))
+        if baseline.get(key) != current.get(key)
+    ]
+    not_ready = [s.get("com") for s in current.get("sessions") or [] if s.get("state") != "READY"]
+    if not_ready:
+        problems.append(f"恢復後 session 未 READY：{', '.join(str(c) for c in not_ready)}")
+    return problems
+
+
+def _wipe_dir_contents(path: Path) -> None:
+    if not path.is_dir():
+        return
+    for child in path.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+
+
+def _leftovers(paths: list[Path]) -> list[str]:
+    return [str(p) for p in paths if p.is_dir() and any(p.iterdir())]
+
+
+def _bench_lock_held(lock_path: Path) -> bool:
+    """bench 鎖是否仍被某行程持有（沒有鎖檔視為未持有）。"""
+    if not lock_path.exists():
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDWR)
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+class _Stack:
+    """容器內的一組假板＋daemon 行程；重置時整組換新。"""
+
+    def __init__(self) -> None:
+        self.board_procs: list[subprocess.Popen] = []
+        self.daemon_proc: subprocess.Popen | None = None
+        self.secret_files: list[Path] = []
+
+    def stop(self, env: dict[str, str] | None, sock_path: Path | None) -> None:
+        # 先透過 CLI daemon stop 停現有行程（p1-rst-daemon 之類可能已換 PID），再收尾我們啟動的行程。
+        if env is not None and sock_path is not None:
+            try:
+                _cli_json(env, sock_path, "daemon", "stop", timeout=15.0)
+            except Exception:  # noqa: BLE001
+                pass
+        if self.daemon_proc is not None:
+            _stop_procs([self.daemon_proc])
+            self.daemon_proc = None
+        _stop_procs(self.board_procs)
+        self.board_procs = []
+        for sf in self.secret_files:
+            try:
+                sf.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.secret_files = []
+
+
+def _reset_stack(
+    stack: _Stack,
+    *,
+    env: dict[str, str],
+    sock_path: Path,
+    work: Path,
+    brcm_pass: str,
+    cpr_query: str,
+    baseline: dict[str, Any],
+) -> list[str]:
+    """把假板與 daemon 整組換新到與基準相同的起點（F2）；回傳問題清單，空清單表示已恢復並核對指紋相同。
+
+    做法：停 daemon 與假板、掃除 tmux、清空 daemon 狀態／WAL／執行目錄與兩板的家目錄與雜訊控制檔，
+    再以同一份設定檔重新啟動；任何一步做不到、殘留未清、bench 鎖仍被持有、或重啟後指紋與基準不同都回傳問題。
+    """
+    problems: list[str] = []
+    try:
+        stack.stop(env, sock_path)
+        try:
+            from serialwrap_reliability import core as rel_core  # noqa: PLC0415
+
+            rel_core.sweep_tmux("swtp-rel")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"清掃殘留 tmux 失敗：{type(exc).__name__}: {exc}")
+        state_dirs = [
+            Path(env["SERIALWRAP_STATE_DIR"]),
+            Path(env["SERIALWRAP_RUN_DIR"]),
+            Path(env["SERIALWRAP_EVENTS_DIR"]),
+            Path(env["SERIALWRAP_EVENTS_RUNTIME_DIR"]),
+            Path(env["SERIALWRAP_BY_PATH_DIR"]),
+        ]
+        for d in state_dirs:
+            _wipe_dir_contents(d)
+        for name in ("dut-home-0", "dut-home-1"):
+            shutil.rmtree(work / name, ignore_errors=True)
+        for name in ("board0-ready.json", "board1-ready.json", "board0-noise.ctrl", "board1-noise.ctrl"):
+            (work / name).unlink(missing_ok=True)
+        for link in (BOARD0_BY_ID_NAME, BOARD1_BY_ID_NAME):
+            try:
+                (BY_ID_DIR / link).unlink(missing_ok=True)
+            except OSError as exc:
+                problems.append(f"無法移除舊 by-id 連結 {link}：{exc}")
+        left = _leftovers(state_dirs)
+        if left:
+            problems.append("重置後仍有殘留狀態目錄：" + "、".join(left))
+        if _bench_lock_held(work / "bench.lock"):
+            problems.append("bench 鎖仍被某行程持有，無法視為相同起點")
+        if problems:
+            return problems
+        Path(env["SERIALWRAP_WAL_DIR"]).mkdir(parents=True, exist_ok=True)
+        stack.board_procs, stack.secret_files = _start_fake_boards(work, brcm_pass, cpr_query=cpr_query)
+        stack.daemon_proc = _start_daemon_and_wait(env, sock_path, work)
+        problems.extend(_fingerprint_problems(baseline, _start_fingerprint(env, sock_path)))
+    except Exception as exc:  # noqa: BLE001 - 恢復不了就是失敗，不得略過比較
+        problems.append(f"恢復起點失敗：{type(exc).__name__}: {exc}")
+    return problems
+
+
+def _phase_from_plugin(
+    *, obs: list[dict[str, Any]], errs: list[str], report_json: Path
+) -> dict[str, Any]:
+    """plugin 一次執行 → 階段結果（逐支觀測、錯誤、比對列、報告 meta）。"""
+    rows: list[dict[str, Any]] | None = None
+    meta: dict[str, Any] | None = None
+    errors = list(errs)
+    if report_json.is_file():
+        try:
+            doc = json.loads(report_json.read_text(encoding="utf-8"))
+            rows = tp_rep.plugin_frontend_rows(doc)
+            meta = dict(doc.get("meta") or {})
+        except (OSError, ValueError) as exc:
+            errors.append(f"plugin 報告無法解析：{type(exc).__name__}: {exc}")
+    else:
+        errors.append(f"plugin 沒有匯出可比對的報告（{report_json.name}）")
+    return {"observations": obs, "errors": errors, "rows": rows, "meta": meta}
+
+
+def _standalone_observations(rows: list[dict[str, Any]], durations: dict[str, float]) -> list[dict[str, Any]]:
+    """standalone 結果 → 彙整用逐支觀測；規則與 plugin 路徑相同（容器環境固定，未列名的環境不支援一律 FAIL）。"""
+    obs: list[dict[str, Any]] = []
+    for row in rows:
+        status = row["status"]
+        item = {
+            "id": row["id"], "status": status, "category": row["category"],
+            "reason_code": row["reason_code"], "reason": row["reason"],
+            "duration_s": durations.get(row["id"], 0.0),
+        }
+        if status == "ENV_UNSUPPORTED" and row["id"] not in tp_rep.CONTAINER_UNSUPPORTED_REASONS:
+            item.update(status="FAIL", category="environment", reason_code="unexpected_env_unsupported",
+                        reason=f"固定容器映像不應缺能力（{row['reason_code']}）：{row['reason']}")
+        elif status not in ("PASS", "FAIL", "SKIP", "ENV_UNSUPPORTED"):
+            item["status"] = "FAIL"
+        obs.append(item)
+    return obs
+
+
+def _write_standalone_config(rel_tb: Path, dest: Path) -> tuple[Path, str, str]:
+    """由 plugin 用的同一份 testbed 導出 standalone 的 config.json；回傳（路徑, 設定雜湊, 長跑時長字串）。
+
+    兩邊用同一個 ``testbed_to_cfg`` 正規化，standalone 只是把它存成 JSON 交給 ``--config``。
+    """
+    from serialwrap_reliability.testbed_loader import testbed_to_cfg  # noqa: PLC0415
+
+    cfg = testbed_to_cfg(yaml.safe_load(rel_tb.read_text(encoding="utf-8")) or {})
+    cfg = {k: v for k, v in cfg.items() if not str(k).startswith("_")}
+    text = json.dumps(cfg, ensure_ascii=False, sort_keys=True, indent=1)
+    dest.write_text(text + "\n", encoding="utf-8")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return dest, digest, f"{int(cfg.get('duration_s') or 0)}s"
+
+
+def _run_standalone_cases(
+    *,
+    case_ids: list[str],
+    env: dict[str, str],
+    work: Path,
+    raw_out: Path,
+    cfg_json: Path,
+    duration: str,
+    catalog: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """以 ``python3 -m realhw --tier p0,p1`` 執行指定案例（其餘 P0＋P1 案例以 --skip 排除）。"""
+    raw_out.mkdir(parents=True, exist_ok=True)
+    wanted = set(case_ids)
+    skip = [
+        str(item["id"]) for item in catalog
+        if item.get("plugin") == "serialwrap_reliability"
+        and str(item.get("group")) in tp_rep.FRONTEND_TIERS and str(item["id"]) not in wanted
+    ]
+    report_dir = raw_out / "standalone-report"
+    if report_dir.exists():
+        shutil.rmtree(report_dir)
+    argv = [str(TP_PY), "-m", "realhw", "--tier", "p0,p1", "--config", str(cfg_json),
+            "--duration", duration, "--report-dir", str(report_dir)]
+    if skip:
+        argv += ["--skip", ",".join(skip)]
+    run_env = dict(env)
+    run_env["PYTHONPATH"] = str(REPO_ROOT)
+    print(f"[container] 執行 standalone realhw（{len(case_ids)} 案）", flush=True)
+    cp = subprocess.run(argv, cwd=str(work), env=run_env, capture_output=True, text=True, check=False)
+    (raw_out / "cli-stdout.log").write_text(cp.stdout or "", encoding="utf-8")
+    (raw_out / "cli-stderr.log").write_text(cp.stderr or "", encoding="utf-8")
+    report_json = report_dir / "report.json"
+    errors: list[str] = []
+    if not report_json.is_file():
+        errors.append(f"standalone realhw 未產出 report.json（rc={cp.returncode}，可能是 preflight 拒跑）")
+        return {"observations": [], "errors": errors, "rows": None, "meta": None}
+    try:
+        doc = json.loads(report_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        errors.append(f"standalone report.json 無法解析：{type(exc).__name__}: {exc}")
+        return {"observations": [], "errors": errors, "rows": None, "meta": None}
+    requires_by_id = {str(i["id"]): list(i.get("requires") or []) for i in catalog}
+    rows = tp_rep.standalone_frontend_rows(doc, requires_by_id=requires_by_id)
+    durations = {str(r.get("id")): float(r.get("duration_s") or 0.0) for r in doc.get("results") or []}
+    return {
+        "observations": _standalone_observations(rows, durations),
+        "errors": errors, "rows": rows, "meta": dict(doc.get("meta") or {}),
+    }
+
+
+def _orchestrate_frontends(
+    *,
+    frontend: str,
+    rel_runnable: list[str],
+    compare_ids: list[str],
+    static_rows: list[dict[str, Any]],
+    run_plugin: Any,
+    run_standalone: Any,
+    reset_start_state: Any,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any] | None]:
+    """依 ``--frontend`` 安排 realhw 分片的執行順序，回傳（逐支觀測, 錯誤, 前端文件）。
+
+    - ``plugin``：整批交給 plugin 一次執行（既有行為，不產生前端文件）。
+    - ``both``：P0＋P1 非破壞性案例先交 plugin、整組換新到相同起點、再交 standalone，兩邊結果逐案比對（F3）；
+      起點恢復不了就不比對、整體失敗（F2）。其餘案例在第二次換新後由 plugin 執行。
+    - ``standalone``：上述案例只交 standalone，其餘仍由 plugin 執行。
+    靜態環境不支援的案例（容器本來就不執行）兩邊套用同一條規則，原樣列入比對與數量。
+    """
+    if frontend == "plugin":
+        phase = run_plugin(list(rel_runnable), "all")
+        return list(phase["observations"]), list(phase["errors"]), None
+
+    compare_set = set(compare_ids)
+    run_ids = [i for i in rel_runnable if i in compare_set]
+    rest = [i for i in rel_runnable if i not in compare_set]
+    observations: list[dict[str, Any]] = []
+    errors: list[str] = []
+    fdoc: dict[str, Any] = {
+        "requested": frontend, "compare_ids": list(compare_ids), "comparison": None, "start_state": None,
+    }
+    if not run_ids:
+        errors.append(f"--frontend {frontend} 沒有可實際執行的 P0＋P1 非破壞性案例（全為容器環境不支援或不在範圍內）")
+        if frontend == "both":
+            fdoc["comparison"] = {"compared": False, "consistent": False, "counts": {}, "cases": [],
+                                  "problems": [errors[-1]]}
+        return observations, errors, fdoc
+
+    if frontend == "both":
+        plug = run_plugin(run_ids, "frontend-plugin")
+        observations.extend(plug["observations"])
+        errors.extend(plug["errors"])
+        problems = reset_start_state("between-frontends")
+        if problems:
+            msg = "無法把假板與 session 恢復到相同起點，未進行雙前端比對：" + "；".join(problems)
+            errors.append(msg)
+            fdoc["comparison"] = {"compared": False, "consistent": False, "counts": {}, "cases": [], "problems": problems}
+            fdoc["start_state"] = {"equal": False, "note": "；".join(problems)}
+            return observations, errors, fdoc
+        std = run_standalone(run_ids, "frontend-standalone")
+        errors.extend(std["errors"])
+        plugin_rows = list(plug["rows"] or []) + [dict(r) for r in static_rows]
+        std_rows = list(std["rows"] or []) + [dict(r) for r in static_rows]
+        identity = tp_rep.frontend_identity_problems(plug["meta"], std["meta"])
+        cmp = tp_rep.compare_frontends(list(compare_ids), plugin_rows, std_rows, extra_problems=identity)
+        cmp["requested"] = "both"
+        fdoc["comparison"] = cmp
+        fdoc["start_state"] = {
+            "equal": True,
+            "note": "兩次執行之間整組換新假板與 daemon、清空狀態並核對指紋與基準相同",
+        }
+        errors.extend(f"雙前端比對不一致：{p}" for p in cmp["problems"])
+    else:
+        std = run_standalone(run_ids, "frontend-standalone")
+        observations.extend(std["observations"])
+        errors.extend(std["errors"])
+
+    if rest:
+        problems = reset_start_state("before-rest")
+        if problems:
+            errors.append("無法恢復起點，其餘案例未執行：" + "；".join(problems))
+        else:
+            tail = run_plugin(rest, "rest")
+            observations.extend(tail["observations"])
+            errors.extend(tail["errors"])
+    return observations, errors, fdoc
+
+
 def _write_sub_report(
     *,
     shard: str,
@@ -650,30 +997,30 @@ def _write_sub_report(
     runner_errors: list[str],
     observations: list[dict[str, Any]],
     elapsed_s: float,
+    frontend: dict[str, Any] | None = None,
 ) -> None:
     """寫出本分片的子報告；帶 run_id，彙整端據此拒收不屬於本次執行的殘留檔。"""
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    doc: dict[str, Any] = {
+        "run_id": run_id,
+        "shard": shard,
+        "subject": subject,
+        "assets": assets,
+        "candidate_errors": candidate_errors,
+        "runner_errors": runner_errors,
+        "observations": observations,
+        "elapsed_s": round(elapsed_s, 2),
+    }
+    if frontend is not None:
+        # 非預設前端才帶；彙整端據此核對要求的前端與逐案比對（預設 plugin 的子報告格式不變）。
+        doc["frontend"] = frontend
     (OUT_DIR / f"container-results-{shard}.json").write_text(
-        json.dumps(
-            {
-                "run_id": run_id,
-                "shard": shard,
-                "subject": subject,
-                "assets": assets,
-                "candidate_errors": candidate_errors,
-                "runner_errors": runner_errors,
-                "observations": observations,
-                "elapsed_s": round(elapsed_s, 2),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
+        json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="容器內假板 TestPilot 執行器")
     parser.add_argument("--suite", required=True, choices=("regression", "realhw", "rm-topo", "all"))
     parser.add_argument("--case", action="append", default=[])
@@ -685,12 +1032,22 @@ def main(argv: list[str] | None = None) -> int:
         default="strip",
         help="假板是否濾掉 ash 的游標位置查詢（預設 strip；pass 用於重現 BC-27 已知限制 c）",
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        "--frontend",
+        choices=tp_rep.FRONTENDS,
+        default="plugin",
+        help="realhw 案例的執行前端：plugin（預設，行為不變）、standalone（python3 -m realhw）、"
+        "both（P0＋P1 非破壞性案例兩邊各跑一次並逐案比對；只適用 realhw）",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
 
     t0 = time.monotonic()
-    board_procs: list[subprocess.Popen] = []
-    daemon_proc: subprocess.Popen | None = None
-    secret_files: list[Path] = []
+    stack = _Stack()
+    frontend_doc: dict[str, Any] | None = None
     observations: list[dict[str, Any]] = []
     subject_doc: dict[str, Any] = {}
     assets_doc: dict[str, Any] = {}
@@ -725,14 +1082,19 @@ def main(argv: list[str] | None = None) -> int:
 
         catalog = tp_rep.discover_case_catalog()
         scope = tp_rep.select_catalog_scope(catalog, suite=args.suite, requested_cases=args.case or None)
+        frontend_errs = tp_rep.frontend_arg_errors(args.frontend, args.suite, scope)
+        if frontend_errs:
+            runner_errors.extend(frontend_errs)
+            rc = 2
+            return rc
         container_scope = [item for item in scope if tp_rep.shard_of(item) == args.shard]
 
         brcm_pass = secrets.token_hex(12)
         sock_path, _brcm_env = _write_configs(env, brcm_pass, default_yaml=default_yaml)
         reg_tb, rel_tb = _write_testbeds(work, sock_path)
 
-        board_procs, secret_files = _start_fake_boards(work, brcm_pass, cpr_query=args.cpr_query)
-        daemon_proc = _start_daemon_and_wait(env, sock_path, work)
+        stack.board_procs, stack.secret_files = _start_fake_boards(work, brcm_pass, cpr_query=args.cpr_query)
+        stack.daemon_proc = _start_daemon_and_wait(env, sock_path, work)
 
         # 2. C8 live daemon 與 CLI 身分核對（T2：每個分片各自實測 CLI 與 daemon 雜湊）
         from realhw import subject as rhw_subject  # noqa: PLC0415
@@ -765,6 +1127,7 @@ def main(argv: list[str] | None = None) -> int:
         # 3. 切分可跑案例 vs 容器環境不支援案例
         reg_runnable: list[str] = []
         rel_runnable: list[str] = []
+        static_unsupported: dict[str, dict[str, Any]] = {}
         for item in container_scope:
             cid = item["id"]
             if cid in tp_rep.CONTAINER_UNSUPPORTED_REASONS:
@@ -777,6 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
                     "reason": reason,
                     "duration_s": 0.0,
                 })
+                static_unsupported[cid] = observations[-1]
             elif item["suite"] == "regression":
                 reg_runnable.append(cid)
             elif item["suite"] == "realhw":
@@ -800,26 +1164,78 @@ def main(argv: list[str] | None = None) -> int:
             observations.extend(reg_obs)
             runner_errors.extend(reg_errs)
 
-        # 5. 執行 reliability plugin（先確認兩板回 READY）
+        # 5. 執行 reliability（先確認兩板回 READY）；--frontend 決定 plugin／standalone／兩邊各跑一次
         if rel_runnable:
-            for com in ("COM0", "COM1"):
-                sess = next(
-                    (s for s in (_cli_json(env, sock_path, "session", "list").get("sessions") or []) if s.get("com") == com),
-                    {},
-                )
-                if sess.get("state") != "READY":
-                    _cli_json(env, sock_path, "session", "recover", "--selector", com, timeout=60.0)
+            def _ensure_ready() -> None:
+                for com in ("COM0", "COM1"):
+                    sess = next(
+                        (s for s in (_cli_json(env, sock_path, "session", "list").get("sessions") or []) if s.get("com") == com),
+                        {},
+                    )
+                    if sess.get("state") != "READY":
+                        _cli_json(env, sock_path, "session", "recover", "--selector", com, timeout=60.0)
+
             rel_env = dict(env)
             rel_env["SW_RELIABILITY_TESTBED"] = str(rel_tb)
             rel_env.pop("SW_STAGE3_TESTBED", None)
-            rel_obs, _rc, rel_errs = _run_plugin_cases(
-                plugin_name="serialwrap_reliability",
-                report_subdir="realhw-reports",
-                case_ids=rel_runnable,
-                env=rel_env,
-                work=work,
-                raw_out=raw_root / "realhw",
+
+            def _run_plugin(ids: list[str], label: str) -> dict[str, Any]:
+                _ensure_ready()
+                sub = "realhw" if label == "all" else f"realhw-{label}"
+                raw_out = raw_root / sub
+                obs_p, _rc, errs_p = _run_plugin_cases(
+                    plugin_name="serialwrap_reliability",
+                    report_subdir="realhw-reports",
+                    case_ids=ids,
+                    env=rel_env,
+                    work=work,
+                    raw_out=raw_out,
+                )
+                return _phase_from_plugin(obs=obs_p, errs=errs_p, report_json=raw_out / "plugin-report" / "report.json")
+
+            cfg_json: Path | None = None
+            cfg_duration = ""
+            cfg_sha = ""
+            if args.frontend != "plugin":
+                cfg_json, cfg_sha, cfg_duration = _write_standalone_config(rel_tb, work / "standalone-config.json")
+
+            def _run_standalone(ids: list[str], label: str) -> dict[str, Any]:
+                _ensure_ready()
+                return _run_standalone_cases(
+                    case_ids=ids, env=rel_env, work=work, raw_out=raw_root / f"realhw-{label}",
+                    cfg_json=cfg_json, duration=cfg_duration, catalog=catalog,
+                )
+
+            baseline_fp: dict[str, Any] = {}
+            if args.frontend != "plugin":
+                baseline_fp = _start_fingerprint(env, sock_path)
+                bad = [s.get("com") for s in baseline_fp["sessions"] if s.get("state") != "READY"]
+                if bad:
+                    raise RuntimeError(f"基準起點未 READY：{bad}")
+
+            def _reset(label: str) -> list[str]:
+                return _reset_stack(
+                    stack, env=env, sock_path=sock_path, work=work, brcm_pass=brcm_pass,
+                    cpr_query=args.cpr_query, baseline=baseline_fp,
+                )
+
+            compare_ids = [str(i["id"]) for i in tp_rep.frontend_scope(container_scope)]
+            rel_obs, rel_errs, frontend_doc = _orchestrate_frontends(
+                frontend=args.frontend,
+                rel_runnable=rel_runnable,
+                compare_ids=compare_ids,
+                static_rows=[
+                    {"id": cid, "status": o["status"], "category": o["category"],
+                     "reason_code": o["reason_code"], "reason": o["reason"]}
+                    for cid, o in static_unsupported.items() if cid in compare_ids
+                ],
+                run_plugin=_run_plugin,
+                run_standalone=_run_standalone,
+                reset_start_state=_reset,
             )
+            if frontend_doc is not None:
+                frontend_doc["config_sha256"] = cfg_sha
+                frontend_doc["baseline_fingerprint"] = baseline_fp
             observations.extend(rel_obs)
             runner_errors.extend(rel_errs)
 
@@ -832,19 +1248,7 @@ def main(argv: list[str] | None = None) -> int:
         return rc
     finally:
         # 停 daemon（注意 p1-rst-daemon 可能已重啟換 PID，先透過 CLI daemon stop 停止現有行程）
-        if env is not None and sock_path is not None:
-            try:
-                _cli_json(env, sock_path, "daemon", "stop", timeout=15.0)
-            except Exception:  # noqa: BLE001
-                pass
-        if daemon_proc is not None:
-            _stop_procs([daemon_proc])
-        _stop_procs(board_procs)
-        for sf in secret_files:
-            try:
-                sf.unlink(missing_ok=True)
-            except OSError:
-                pass
+        stack.stop(env, sock_path)
         _write_sub_report(
             shard=args.shard,
             run_id=args.run_id,
@@ -854,6 +1258,11 @@ def main(argv: list[str] | None = None) -> int:
             runner_errors=runner_errors,
             observations=observations,
             elapsed_s=time.monotonic() - t0,
+            frontend=(
+                frontend_doc
+                if frontend_doc is not None
+                else ({"requested": args.frontend, "comparison": None} if args.frontend != "plugin" else None)
+            ),
         )
 
 
