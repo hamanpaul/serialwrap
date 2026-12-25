@@ -31,6 +31,15 @@ use sw_proto::pypath::PathFlavor;
 
 /// 測試用 profile 目錄（只存在於記憶體 ProfileFs）。
 const PROFILE_DIR: &str = "/fake/profiles";
+
+/// V053-bbf36f6-3（F3 端到端）：開啟後 rig 的 warn 除了推進 `stderr_lines`，另照產品 `daemon_main` 的路由交給
+/// `daemon_log::line(Level::Warning, …)`。全行程共用，只在獨立的測試執行檔（`f3_panic_log_file.rs`）開啟。
+static WARN_VIA_DAEMON_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 開啟 [`WARN_VIA_DAEMON_LOG`]（不可關回；呼叫的測試執行檔只放需要它的測試）。
+pub fn route_warn_via_daemon_log() {
+    WARN_VIA_DAEMON_LOG.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 /// `RigPathStyle::Native` 在 Windows 主機上的記憶體 profile 目錄（`ntpath` 絕對路徑）。
 const WINDOWS_PROFILE_DIR: &str = r"C:\fake\profiles";
 /// state.json 路徑（只存在於 RigFs）。
@@ -1470,7 +1479,13 @@ impl ServiceRig {
             fs: fs.clone(),
             warn: {
                 let lines = stderr_lines.clone();
-                Arc::new(move |line: String| lines.lock().unwrap_or_else(|e| e.into_inner()).push(line))
+                Arc::new(move |line: String| {
+                    if WARN_VIA_DAEMON_LOG.load(std::sync::atomic::Ordering::SeqCst) {
+                        // 同產品 `daemon_main` 的 warn 路由：寫進已安裝的記錄檔 sink 與 stderr 寫入端。
+                        sw_core::daemon_log::line(sw_core::daemon_log::Level::Warning, &line);
+                    }
+                    lines.lock().unwrap_or_else(|e| e.into_inner()).push(line)
+                })
             },
             device_dirs: sw_core::device_declaration::DeviceDirs {
                 by_id_dir: "/s/by-id".to_string(),
