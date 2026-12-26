@@ -5,7 +5,7 @@
 //! I/O 效果交給注入的 executor；定時事件與單調時鐘 tick 由 actor 排程。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ use crate::uart_bridge::ActorDispatchGate;
 
 /// actor 的外部控制代碼（RPC 分派與測試共用）。
 pub struct ActorHandle {
+    /// BC-50：固定大小的最後已知純量；鎖內只做複製，不等待 actor 或 I/O。
+    pub(crate) list_status: Arc<Mutex<crate::session_core::SessionListStatus>>,
     pub control: ControlSender,
     pub safety: ControlSender,
     pub data: crate::mailbox::DataSender,
@@ -605,6 +607,8 @@ pub fn try_spawn_actor_with_reaper(
         .map(|(_, com)| com.to_string())
         .unwrap_or_else(|| core.session_id().to_string());
     let startup_effects = core.take_startup_effects();
+    let list_status = Arc::new(Mutex::new(core.list_status(clock.mono_ns())));
+    let thread_list_status = list_status.clone();
     // 測試決定性（二）：actor 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。只有停在 mailbox 的阻塞
     // 等待（期限＝最近的 timer／tick）才算閒。
     #[cfg(feature = "test-fakes")]
@@ -643,6 +647,8 @@ pub fn try_spawn_actor_with_reaper(
 
             loop {
                 let now = clock.mono_ns();
+                let status = core.list_status(now);
+                *thread_list_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
                 #[cfg(feature = "test-fakes")]
                 thread_probe.human_gate_timers_scheduled.store(
                     timers
@@ -873,6 +879,7 @@ pub fn try_spawn_actor_with_reaper(
                     break;
                 }
             }
+            *thread_list_status.lock().unwrap_or_else(|e| e.into_inner()) = core.list_status(clock.mono_ns());
             if core.retired() {
                 // S2-PAR-wp510r R5（設計 §3.1.3 `retired`）：退休的佔位 actor 結束前回覆已排入的請求（SESSION_NOT_FOUND）。
                 for event in mailbox.drain_control_for_exit() {
@@ -897,6 +904,7 @@ pub fn try_spawn_actor_with_reaper(
         .map_err(SpawnError)?;
 
     Ok(ActorHandle {
+        list_status,
         control,
         safety,
         data,
@@ -985,6 +993,7 @@ fn dispatch(
         MailboxItem::Control(ControlEvent::LoginFinished { .. }) => (None, "LoginFinished"),
         MailboxItem::Control(ControlEvent::Timer(_)) => (None, "Timer"),
         MailboxItem::Control(ControlEvent::StateCommitted { .. }) => (None, "StateCommitted"),
+        MailboxItem::Control(ControlEvent::SessionEventDelivered { .. }) => (None, "SessionEventDelivered"),
         MailboxItem::Control(ControlEvent::Tick) => (None, "Tick"),
         // P8 Task 8：flash 事件的 `FlashReply` 隨事件移入 core；panic 時被丟棄，呼叫端以通道斷線收斂。
         MailboxItem::Control(ControlEvent::FlashSyncProbeStart { .. }) => {
@@ -1070,6 +1079,7 @@ fn dispatch(
                 | ControlEvent::DrainDataBarrier { .. }
                 | ControlEvent::OpFinished { .. }
                 | ControlEvent::LoginFinished { .. }
+                | ControlEvent::SessionEventDelivered { .. }
                 | ControlEvent::Tick
                 | ControlEvent::ShutdownGate { .. }
                 | ControlEvent::ShutdownFlushWaiters

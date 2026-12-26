@@ -458,7 +458,28 @@ pub struct CmdOutputRaw {
     pub stderr: Vec<u8>,
 }
 
+/// 雜湊快取的檔案身分；時間採奈秒，任一欄位改變都失效。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DigestStamp {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+}
+
 pub trait FsRead: Send + Sync {
+    /// profile catalog 的載入來源時間戳；記憶體替身預設為固定零值。
+    fn modified_ns(&self, _p: &Path) -> PalResult<i128> { Ok(0) }
+    /// 不具備完整身分的替身或檔案系統回 None，安全地重新讀取，不能以缺欄位快取。
+    fn digest_stamp(&self, _p: &Path) -> Option<DigestStamp> { None }
+
+    /// 內容與讀前、讀後身分來自同一 handle；無此保證的實作不得回傳可快取身分。
+    fn read_stamped(&self, p: &Path, stamp: &mut Option<DigestStamp>) -> PalResult<Vec<u8>> {
+        *stamp = None;
+        self.read(p)
+    }
+
     /// open()+read；Windows 錯誤以 CRT errno 風格（_dosmaperr＋CRT strerror）。
     fn read(&self, p: &Path) -> PalResult<Vec<u8>>;
     /// `os.path.exists`。
@@ -472,6 +493,14 @@ pub trait FsRead: Send + Sync {
 }
 
 pub trait Clock: Send + Sync {
+    /// C5 測試觀察等待參數；正式版不含此入口。
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, _name: &'static str, _timeout: Option<Duration>) {}
+
+    /// 時鐘離散前進的廣播通知；先訂閱、再檢查期限，避免檢查與等待之間漏喚醒。
+    /// 正式與固定時鐘回永不就緒的 receiver；可前進的替身每次 advance 都通知所有訂閱者（可合併未消費通知）。
+    /// 不提供預設值，避免包裝假時鐘遺漏轉送而靜默變成不會通知的時鐘。
+    fn subscribe_changes(&self) -> crate::clock::ClockChanges;
     fn mono_ns(&self) -> u64;
     fn sleep(&self, d: Duration);
     /// 等到單調時鐘期限或取消；回 `true` 表示期限已到，`false` 表示取消。
@@ -481,6 +510,7 @@ pub trait Clock: Send + Sync {
         deadline_ns: u64,
         cancel: &crossbeam_channel::Receiver<()>,
     ) -> bool {
+        let changed = self.subscribe_changes();
         loop {
             let now = self.mono_ns();
             if now >= deadline_ns {
@@ -490,6 +520,7 @@ pub trait Clock: Send + Sync {
             let remaining = Duration::from_nanos(deadline_ns - now);
             crossbeam_channel::select! {
                 recv(cancel) -> _ => return false,
+                recv(changed) -> _ => {},
                 recv(crossbeam_channel::after(remaining)) -> _ => {}
             }
         }
@@ -528,6 +559,8 @@ pub trait RpcConnector: Send + Sync {
 }
 
 pub trait RpcStream: Send {
+    /// 核心提供的本機 Unix 對端 PID；TCP、無法驗證或替身預設皆不宣稱本機身分。
+    fn local_peer_pid(&self) -> Option<u32> { None }
     /// sendall；`Blocking(d)` 為整體上限。
     fn send_all(&mut self, data: &[u8]) -> PalResult<()>;
     /// 每次呼叫各自套 timeout；0 = EOF。

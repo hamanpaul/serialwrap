@@ -41,6 +41,12 @@
 - human-visible 文字輸出不得污染 target
 - target UART 上不得插入 broker marker
 
+### 2.3 閒置喚醒（Rust 0.5.3）
+
+manager、reaper、matcher、ttyMCU 與送達者依事件或下一個期限醒來。送達者在讀義務前訂閱容量一的變動通知；新增、取代、取消義務與交接凍結結案均通知，無義務或交接尚未結案時不設重試期限，其餘沿用最早的 `next_at` 與既有退避。停止另以事件打斷等待，不延長關機期限。ttyMCU 第一次可讀到資料才算被開啟，只開啟而未寫入不必喚醒。
+
+正式版保留 30 秒保底重查，有工作就照常處理，透過既有日誌機制記一行 DEBUG；不推定是漏喚醒、不累計次數，也不記漏喚醒 WARNING。`test-fakes` 停用保底，漏通知必須由測試揭露。50 ms 測試以被測執行緒記下的事件時刻判定，觀測者讀取結果的排程延遲不計入，失敗後的清理亦須有期限。
+
 ## 3. 系統元件
 
 ### 3.1 元件清單
@@ -182,6 +188,12 @@ sequenceDiagram
 - 同一塊板同一時間最多一個 handle；移除保管紀錄或 attach 作業前比對 token。
 
 #### 5.1.1 活動欄位與「板子沒反應」的判斷
+
+Rust 0.5.3（BC-50）的 `session.list` 以 manager 登記快照決定列數，依 `session_id` 排序；actor 忙碌、失聯或回覆失敗均不得少列。共用的 console 持有者同步掃描結束後，全部 actor 的送出與回覆共用一次三秒期限；掃描沿用既有計時，不消耗 actor 預算，讓預設五秒用戶端留有接收回覆的時間。滿載的 mailbox 不阻擋其他 session 的查詢。本次登記的 SID、profile、綁定與 alias 在等待期間固定；actor 回覆的身分若已換版，不混入該列。正常回覆內容不變；在期限內未取得符合登記身分回覆的列附 `stale: true`、`stale_reason: "actor_unresponsive"`，正常列省略這兩欄。
+
+未回應列以 manager 既有 profile／身分鏡像組成，`state` 與 schema 不允許空值的執行期欄位取 actor 在事件之間發布的最後已知純量。此固定大小結構不保存字串內容、capture 或完整公開字典；完整列只在這次呼叫中組成。同 SID、最後狀態為 RELEASED，且同一份裝置快照以既有無歧義同板判定確認 by-id／by-path／實體路徑相符時（相同名稱沿用離線規則），沿用 manager 已實體化釋出紀錄的 `released_by`、`released_at`、`released_reason`，三欄與正常 actor 初始化共用轉換，前兩欄為字串或 `null`，reason 保留任意 JSON；不同板或名稱有歧義均不帶出。其餘未知且 schema 允許空值的欄位填 `null`，不能把它解讀為確定沒有錯誤、沒有 lease 或沒有活動。`transport_health` 為可省略的未知欄位，未回應列不輸出。
+
+整個 stale 列均為目前狀態未知，不得把最後已知 `READY`／`ATTACHED`／`RELEASED` 或活動分類用作操作許可。`mcu.status` 不把它列為燒錄候選，CLI 更新前的閒置檢查與新版 daemon 狀態驗證會拒絕它。`health.status.sessions` 仍計入這一列；背景結果擷取保留命令 owner 優先，其他候選略過本輪未回應的列，再沿用 registry fallback。`serialwrap-minicom` 的自動選列、等待與重接均不接受 stale READY／ATTACHED，明確指定 stale selector 時保留 selector 並回報未回應。需要完整成功快照的 `list_sessions_checked` 與交接流程維持既有的失敗時拒絕。CLI `session list` 原樣轉交 JSON；`doctor` 目前只讀健康摘要、不逐列列出 session。Python 0.4.x 的鎖內完整快照不變。
 
 `session.list`／`session.get_state` 的 session 物件帶下列活動欄位（`*_age_s` 是距今秒數、取到小數一位；從未發生為 `null`）：
 
@@ -629,7 +641,40 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
 經 `serialwrap-minicom COMx`，勿直接對 tty 開裸 `minicom -D /dev/ttyUSBx`（會與 daemon
 搶 tty，two-reader）。
 
-## 9. self_test 與 recover
+### 8.7 STALL 通知與明確 USB 重置（SC-43，issue 233）
+
+Rust 0.5.3 新增 `session_event` 規則種類，第一版只支援精確名稱 `transport_stall` 與 `transport_recovered`。前者沿用既有 `TRANSPORT_STALL` 判定、WARNING 與 WAL META；後者在再次收到非空 RX 時發出，代表傳輸恢復，並不保證登入已達 READY。RX 文字即使恰好包含事件名稱也不觸發這類規則。
+
+規則仍使用 schema version 1、既有 owner／name／selectors／handler 欄位及同一個 matcher、dispatcher、handler timeout、cooldown、max_fires、COM enable／disable 機制，不新增執行緒。`pattern.kind` 必須是 `event`，`pattern.value` 為上述兩個名稱之一，不接受 flags；scope 只接受 `spontaneous`。例如將以下 JSON 存成規則檔，並以 `serialwrap event add --file rule.json` 註冊（handler 路徑由操作者提供）：
+
+```json
+{
+  "schema_version": 1,
+  "owner": "operator",
+  "name": "stall-notice",
+  "kind": "session_event",
+  "selectors": ["COM0"],
+  "pattern": {"kind": "event", "value": "transport_stall"},
+  "scope": "spontaneous",
+  "handler": {"exec": ["/usr/local/bin/notify-stall"]}
+}
+```
+
+同一次 STALL 只入列一次，三次重探、last_error 重寫、actor 重連或 daemon 重啟不重複。edge 狀態存於 events runtime 目錄的 `transport-stalls.json`，由 PAL 原子更新；收到 RX 的離開事件才清除。通知交付與 WARNING 各自去重：首次保存失敗時，actor 保留待送事件，由既有 tick 重試，成功確認後才移出待送佇列；恢復事件保持在先前 STALL 之後，不新增執行緒。停用期間也更新 edge，不補發停用期間的通知；佇列上限與 handler 停用、逾時語意沿用既有 Event Engine。`event list`／`event.rule_list` 保留新種類與格式；`serialwrap event test --selector COM0 --event transport_stall`／`event.test` 只預覽事件名稱及 selector 符合的規則 ID，不執行 handler、不更新計數與 edge，也不模擬 cooldown／profile gate。0.5.2 的 schema 不認識 `session_event`：`event add` 回 `INVALID_RULE_SCHEMA`，載入／reload 時跳過該檔並記錄規則錯誤，舊種類照常載入。
+
+`serialwrap device usb-reset --selector <COM> [--force]` 是 CLI 本程序的明確重置入口。daemon 只通知；`device.usb_reset` RPC、manager／actor 重置預約及 attach USB 身分記錄均已移除。CLI 以既有 `session.list`、`session.get_state` 取得 session 裝置與狀態，以 `health.status` 取得 daemon PID，PAL 負責所有 sysfs 與 `/proc` 存取。CLI 不接受 busid 或 sysfs 路徑參數，不從 selector 猜裝置。只接受本機 Unix socket，PAL 核對核心提供的對端 PID 與 health PID 相同，且 PID／mount／user namespace 與 root／dev／sys 掛載身分一致；TCP（含 loopback、bench 轉送）與無法驗證者回 `USB_RESET_UNAVAILABLE`，即使 force 也零寫入，提示在 daemon 主機以本機 socket 執行。首次檢查與寫入前均另核對 `/proc/<pid>/exe` 檔名去掉 ` (deleted)` 字尾後恰為 `serialwrapd`，讀不到也拒絕且 force 不可略過；TCP 在查詢本機 USB 前即拒絕，fd 掃描權限不足回完整 sudo 命令且零寫入，輪詢讀取失敗不算裝置消失。
+
+Linux PAL 從當下 by-id 連結解析 tty，再由嚴格 sysfs 拓樸取得最近 USB busid、列舉身分與同裝置的全部序列埠，核對 USB bus 連結。非 Linux、非 USB、by-id 不在、sysfs 不可讀或無法完整取得持有者資訊，皆明確失敗、非零結束。預檢與寫入由同一程序完成、不快取或跨程序傳遞；開啟既有 authorized（不建立、不截斷）後，寫入前最後再核對 by-id → tty → busid 與列舉身分；authorized inode 被替換亦拒絕。`--force` 不略過身分核對。session 回報 attached tty 時，首次檢查與最後寫入前均以 inode／裝置號確認它與 by-id 指向同一裝置；矛盾或不可讀一律拒絕。
+
+下列任一成立時回 `USB_RESET_BUSY` 或 `USB_RESET_SHARED`、零寫入，除非操作者明確帶 `--force`：READY／FLASHING、有前景／背景命令、有 lease、human 正在使用主控 console、同一 USB 裝置有其他序列埠（含未綁定埠）、tty 被 daemon 以外的行程開啟。holder 沿用 PAL 的 `same_tty` 以 inode／實體字元裝置號比對，不以路徑文字判斷，且 devpts 不只憑裝置號認定相同。以當次狀態與當次 `/proc` 掃描判斷，不沿用 actor 的 holder 快照；主控 console 路徑也掃持有者，無人開啟的 internal primary 不算使用中。`affected_ports` 列出各埠及對應 session，重置會影響整個 USB 裝置，不只 selector 指定的埠。
+
+權限不足回專用 `USB_RESET_PERMISSION_DENIED`、結束碼 1、零寫入，提示完整的 `sudo <目前 CLI 絕對路徑> --socket <目前使用 endpoint> device usb-reset --selector <COM>`；只有原命令帶 `--force` 才附上。不能確認 CLI 絕對路徑就明確失敗。命令不自動提權、不印直接寫 sysfs 的命令；使用者執行 sudo 時重新做全部檢查。
+
+寫入 authorized 0 再 1 後，最多等待 15 秒讓同一 by-id 重新出現；必須看到消失後出現或列舉身分改變，原本仍在的連結不算完成。再讀 session 狀態並回報 `reenumerated`、`session_state`、`last_error`；只有重新列舉完成、session 身分未變且 `TRANSPORT_STALL` 已清除才回 `ok:true,recovered:true`。否則回 `USB_RESET_NOT_RECOVERED`、非零結束與「已重置，session 尚未恢復」，附明確檢查／recover 下一步。不主動 release 或 attach、不重試重置；切換失敗回 `USB_RESET_FAILED`，可能已有部分寫入，不能宣稱恢復。
+
+每筆通知於 actor 首次排入時固定啟停決定，包含排在未保存 STALL 後方的恢復事件；持久化失敗後的重試沿用該決定，之後啟停不補發或漏發。observer 的交付回條走 actor 既有立即回饋佇列，不阻塞送回自己的信箱。`timeout_ms`、`cooldown_ms` 接受既有 `rule_set` 的整數轉換（含數字字串），由同一組案例核對 schema 與實作。`device`、`event` 群組 help 使用相同 Python 產生器的 `contracts/cli_help/rust_only`，Python 0.4.x golden 不變。
+
+實體 USB reset、真實拔插／重新列舉、sudo 權限差異與 Windows 實機驗收仍未執行，維持 BLOCKED-OWNER。本輪僅有暫存 sysfs／proc 與假 RPC 測試。最後核對到寫入之間（毫秒級）換板的競態為已知限制；不宣稱原子地排除所有使用中狀態變化。
 
 ### 9.1 `session.self_test`
 
@@ -1191,6 +1236,22 @@ targets:
 - profiles 定義順序決定偵測優先級 → 把 specific（prpl/bcm）排在 generic（shell）前面
 - `max_sessions` 預設 16，超過則 log warning 並忽略新裝置
 
+### 13.6 不斷線重讀 profile（Rust 0.5.3，issue 182）
+
+`serialwrap daemon reload` 對應 RPC `daemon.reload`，無參數。來源固定為 daemon 啟動時的 `profile-dir`，不含外層的 `config.yaml`，不更動監管模式或 daemon 執行檔。舊 daemon 回 `METHOD_NOT_FOUND` 時，CLI 保留錯誤碼、加上升級訊息，exit 2；不自動重啟。
+
+只有 SessionManager 擁有不可變 catalog（templates、merged targets、上限、來源 refs）與單調遞增世代。啟動世代為 1；成功 reload 加一。`health.status`（CLI `daemon status`）選填欄位：`profile_generation`、UTC `profile_loaded_at`、`profile_refs`；每個 ref 有完整 `path`、整數奈秒 `mtime_ns` 與 SHA-256 `digest`。無 reload 也回報初次快照，無 profile 時 refs 為空。摘要不包含 YAML 內容或帳密。
+
+重讀依序取得排隊資格，讀檔、解析與樣式編譯不持有 session／catalog 鎖。檔案集合、mtime 與內容經兩次讀取核對；壞 YAML、無效 reference／regex、讀取期間消失或改寫都回 `PROFILE_RELOAD_INVALID`（`file`、`reason`）。已載入的檔案被移除也拒絕。全部成立後在 ownership 臨界區重新核對 session，新增 DETACHED target 並一次交換。新 target 受 `max_sessions` 限制；actor 建立失敗會撤銷新增列。所有新增 actor 成功才登錄 YAML alias；不送 presence，裝置日後出現時走既有熱插路徑。一次新增多筆 target 時，交換期間 `alias.list` 可能短暫只看到部分新 alias（已知 Low 限制）。`profiles` 支援與啟動 loader 相同的 mapping 或具名清單，`defaults` 仍須為 mapping。reload 不開 UART、不取得 lease、不送 TX，不修改既有連線世代、capture、背景命令或 RELEASED／FLASHING 狀態。
+
+主要用途是不斷線套用改過的 template。新增 target 只支援板子尚未插上的情況：宣告裝置（包含掃描已知的任何別名、實體路徑）不在裝置表、沒有 session 或動態預配擁有它、COM 未被使用或預配，且 alias 未指派給任何裝置或 session（含離線持久化指派），才接受。所有占用條件與新增／交換都在同一個 ownership 臨界區檢查。任一不成立，或既有 target 的 COM／原始裝置宣告被更改或刪除、重複 COM／裝置宣告，回 `PROFILE_RELOAD_CONFLICT`，附 `conflicts[{session,reason,files}]`，catalog 不變。不得藉 reload 自動接管既有 owner。在線板要換 template 時，改用 `session pin`＋`session clear`；要讓新增 target 生效則重啟 daemon。後兩種操作會中斷相應連線，請按目標安排。
+
+新設定只於 targeted clear 收尾，或沒有連線的 attach／recover 套用；已有連線的 attach／recover 不宣稱已套用。clear 會中斷所選 session。fallback 重新偵測，命中時依來源與 template 內容／世代重物化（同名也更新），完成才標記新世代；未命中則保留 fallback，並更新 self-test 建議所用的 template 快照；pin 依名稱取新 template（同名 revision 仍更新）；detected／sticky 維持既有 materialized profile；YAML target 依相同 COM／裝置 owner 找新 merged template。手動離線 attach 在第一次開埠前也先解析目前世代，RELEASED 的 binding override 保護維持。attach 作業攜帶開始時的 catalog；PROBE／正式 bridge 提交前檢查世代，過期的未交付 handle 確認關閉後以新 catalog 重試，沿用原請求全部選項（含 holder 預查與 force）；`force:false` 且已知有 holder 時，不進入序列埠後端開埠。已交付 bridge 的登入持續使用其既有 materialized profile，不混用新 catalog。
+
+重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
+
+驗證由 `crates/sw-daemon/tests/profile_reload.rs` 承擔 L1～L9（含真 daemon 組裝／原生 RPC、記憶體 DUT、human console 與 capture），CLI 舊 daemon 行為見 `crates/sw-cli/tests/mgmt_daemon.rs` 的 `l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn`。這不是實體 UART 或原生 Windows 驗證。
+
 ## 14. 驗收標準
 
 - line mode 命令完成後 `stdout` 正確回填
@@ -1243,3 +1304,29 @@ targets:
 - 再次引入 tmux / pane marker
 - 允許 broker 外部直接寫 `/dev/ttyUSB*`
 - 將 raw WAL 降格為非權威資料
+
+## 停止診斷與復原（issue 228）
+
+### RX STALL 與停止卡住的界線
+
+`TRANSPORT_STALL` 是確認 TX 後沒有 RX 的疑似傳輸異常；靜默的 DUT 也可能符合條件，不能單憑此判定 USB/IP 或核心故障。先核對 session、裝置身分、供電與線路，透過 broker console 觀察；確定無人使用且需要重置時才依前述 `device usb-reset` 程序操作。重置後須確認同一 by-id 已重新列舉、session 與 `last_error` 恢復，不能把「完成重置」當成「已恢復」。
+
+停止卡住則指停止要求後行程仍未結束。WSL2 的 USB/IP 異常可能在 `exit_group` 關閉 tty 時卡於 `usb_kill_urb` 等核心等待。D 代表不可中斷等待，不單獨證明 USB 根因；等待解除前再送 SIGKILL 無效。0.5.x 已在既有五秒停止預算內明確關閉每個 UART，逾時列出未收斂 session 並以 1 結束；核心 close 或最終退出仍可能卡住，userspace 無法根治。
+
+### 唯讀診斷與限制
+
+Rust CLI 在 systemd `service stop`／`restart` 失敗及其 `daemon stop` 轉送路徑、既有 Windows 停止等待逾時、on-demand restart 的既有退出等待逾時，附加選填 `stop_diagnostics` 陣列。每項含 `pid`、`status`（`observed`／`stopped`／`unavailable`）、`state`、`wchan`、`sigkill_sent`、`unavailable` 原因及 `message`。未知值為 null，不猜測。讀 `/proc/<pid>/status` 與 `wchan`，結尾再確認 status；途中消失或 Z／X 視為已停止。這是診斷快照，原失敗回應與結束碼仍保留，不把監管停止失敗改成成功。
+
+`sigkill_sent=true` 僅表示 SigPnd 或 ShdPnd 存在 SIGKILL 位元；否則為 null（未知），不是 false。沒有讀取 journal、沒有永久訊號歷史，也不因 unit 設有 SendSIGKILL 就推定實際已送出。wchan 為 0、權限不足、proc 不可用及原生 Windows 均明確降級；不增加依賴、重試、等待或 kill。systemd 停止前以 proc 命令列確認 daemon，再從 cgroup 的葉節點 `serialwrap.service` 與所選 system／目前使用者的 user manager 範圍辨識目標；無參數 ExecStart 也適用，不以 CLI 的 `--socket` 選取另一個 daemon。只接受 v2 或 v1 的 systemd 階層；無法證明 unit／scope 歸屬時回 unavailable。不另查 systemd MainPID、不增加命令逾時。
+
+停止前保留 PID 與 stat 的 `start_ticks`；systemd 停止後及 on-demand restart 逾時的快照前後都核對世代。PID 被重用表示原行程已停止，不讀新行程的 D state 作為舊 daemon 證據；世代缺失、權限不足或格式無法解析時明確降級。快照不是核心原子快照，不保證診斷完成後行程狀態仍相同。
+
+`doctor` 的 `single_daemon` 將 D 且 pending SIGKILL 的殘留獨立列出，不將它算入一般多開。退出中的 Rust daemon 即使 cmdline 已清空，comm 仍為 serialwrapd 時也能辨識。只有 D、沒有 pending SIGKILL 不足以宣稱停不掉；名稱已不可辨識的舊 Python 行程可能無法發現。on-demand `daemon stop` 沿用 Python 基線，只回停止 RPC、不等待 PID 消失，故無新增退出診斷時點。
+
+### 復原步驟與尚未實測項目
+
+1. 保存診斷中的 PID、state、wchan 與 SIGKILL 證據，確認是 RX STALL 還是停止卡住。不要反覆 kill、另起 daemon 或讓外部工具直接開啟 UART。
+2. 若確認為 WSL USB/IP 異常，由 Windows 擁有者確認正確 BUSID 與裝置，再執行 `usbipd detach --busid <BUSID>`；確認 Windows 裝置重新列舉，對已正確 bind 的裝置執行 `usbipd attach --wsl --busid <BUSID>`。回 WSL 確認相同裝置的 by-id／by-path、殘留 PID 是否已退出及 session 狀態；重新列舉不保證核心等待一定解除。只有確認舊行程退出後才依原監管模式重啟服務。
+3. 若仍無法退出，保存所有 WSL 工作後由 Windows 執行 `wsl --shutdown`。它會關掉所有 WSL 發行版及其中的行程，影響其他專案與服務；恢復 WSL 後重新 attach USB、核對裝置與服務，不保證每種 USB/IP／驅動異常皆可由此修復。
+
+本項只以假 proc 與假監管器測試 D／Z／R、消失及權限錯誤。真正 USB/IP 異常不在測試範圍；detach／attach、實體重新列舉、wsl shutdown 及原生 Windows 均未實測，維持 BLOCKED-OWNER，不能將交叉編譯當成硬體復原證據。

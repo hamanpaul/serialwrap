@@ -149,6 +149,23 @@ pub enum ManagerNote {
     },
 }
 
+/// BC-50：只有 schema 不允許空值的執行期純量；不持有動態字串、capture 或完整公開快照。
+#[derive(Clone, Copy)]
+pub(crate) struct SessionListStatus {
+    pub state: SessionState,
+    pub bridge_generation: u64,
+    pub recovering: bool,
+    pub foreground_busy: bool,
+    pub console_count: usize,
+    pub reprobe_attempts: u32,
+    pub reprobe_exhausted: bool,
+    pub ready_reconfirm_pending: bool,
+    pub ready_reconfirm_failed: bool,
+    pub outstanding_commands: usize,
+    pub activity_classification: &'static str,
+    pub drain_stalled: bool,
+}
+
 /// session 狀態（02 §6.1 `state` 欄位）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionState {
@@ -259,6 +276,10 @@ pub enum SessionRequest {
     },
     /// P6 增補 #9。
     ConsoleList,
+    /// 離線套用 catalog 時一併更新 self-test 建議來源，不影響實體化的 profile。
+    SetSuggestionTemplates {
+        templates: Arc<Vec<sw_proto::config_types::ProfileTemplate>>,
+    },
     /// P5-T16：manager 的 profile 再解析（#181 `_rematerialize_profile_locked`）：無 bridge 時原地換 template，
     /// `session_id` 依新 `profile_name` 重算；有 bridge 或 drain 中回 `SESSION_RECOVERING`（manager 不在此時呼叫）。
     SetProfile {
@@ -358,6 +379,9 @@ pub enum SessionRequest {
     /// 只供測試（test-fakes）：替換 USB busid 解析結果，驗證 BC-21 的平台提示。
     #[cfg(feature = "test-fakes")]
     SetUsbBusidForTest(Option<String>),
+    /// U7：只在測試送出通知，走正式 executor 與有界 control lane。
+    #[cfg(feature = "test-fakes")]
+    EmitSessionEventForTest,
     /// 只供測試（test-fakes）：查詢 passive witness 與 writer 結算屏障。
     #[cfg(feature = "test-fakes")]
     PassiveTransportSnapshotForTest,
@@ -391,6 +415,8 @@ pub enum Effect {
         by_id: String,
         real_path: String,
     },
+    /// L3：明確 attach 的未交付 handle 已確認關閉；保留原 RPC，重新解析時可沿用尚未撤銷的 RELEASED 保護列。
+    RetryProfileAttach { by_id: String },
     /// S2-PAR-wp510r R3（設計 §3.1.4 W2／W3）：出生即接管或 `AcceptCustody` 之後的開埠：開埠工作以 `token` 認領本
     /// session 的帳本紀錄（`Held` → `Taken{OpenJob}`），在 adopt 提交點（manager 鎖內）看到取消就關閉而不接手
     /// （`OpenFailure::Cancelled`，另送 `CustodyTerminal`）。紀錄已轉 Closing、已有取消或不存在時不開埠
@@ -444,6 +470,9 @@ pub enum Effect {
     Notify(ManagerNote),
     /// daemon stderr WARNING（GAP-G-01 模板）。
     Warn(String),
+    SessionEvent(&'static str),
+    /// 首次排入即固定通知決定；即使前方事件尚未保存，也不延後到交付時才決定。
+    PrepareSessionEvent(&'static str),
     /// R1-F8：op 終態處理點產生；executor 只對現行 worker epoch 呼叫 `tx().settle`（非阻塞）。
     SettleTx {
         epoch: u64,
@@ -782,6 +811,7 @@ pub struct SessionCore {
     login_rx_before: Option<u64>,
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
     transport_stall_warned: bool,
+    pending_session_events: VecDeque<&'static str>,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
@@ -1081,6 +1111,8 @@ struct PendingAttach {
     previous_state: SessionState,
     /// `session.attach`（true）或 `device.attach`（false）；開埠 gate 拒絕時依 Python 各自的回應收尾。
     session_attach: bool,
+    /// M2：catalog 世代重試沿用原請求的 holder 預查（force=false）。
+    precheck_holders: bool,
     /// S2-PAR-wp510r R5（P8-3786805-1）：呼叫者原 selector（`None`＝以 COM 回顯）。
     selector: Option<String>,
     /// S2-PAR-wp510r R5（設計 §3.1.3 `mode: PlaceholderRaw`）：OD-63 佔位的 W1 進度；`None`＝一般開埠（`Normal`）。
@@ -1384,6 +1416,7 @@ impl SessionCore {
             pending_not_found_retry: None,
             login_rx_before: None,
             transport_stall_warned: false,
+            pending_session_events: VecDeque::new(),
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
@@ -2045,6 +2078,13 @@ impl SessionCore {
             MailboxItem::Control(ControlEvent::Timer(timer)) => {
                 effects.0.extend(self.timer(timer, now));
             }
+            MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered }) => {
+                if delivered && self.pending_session_events.front() == Some(&name) {
+                    self.pending_session_events.pop_front();
+                }
+                // 失敗不立刻自旋；等既有 actor tick 或下一筆事件。
+                return effects;
+            }
             MailboxItem::Control(ControlEvent::Tick) => {
                 effects.0.extend(self.tick(now));
             }
@@ -2060,6 +2100,10 @@ impl SessionCore {
                 wal_seq,
                 bytes,
             }) => {
+                if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
+                    // 引擎持久化的 edge latch 決定是否發出恢復；新 actor 的第一筆 RX 也能解除舊 STALL。
+                    effects.0.push(Effect::SessionEvent("transport_recovered"));
+                }
                 effects
                     .0
                     .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, now));
@@ -2166,6 +2210,21 @@ impl SessionCore {
         // P7 Task 10／16-wire：發布命令或有效 replay_hold 的忙碌狀態（合併裁決 D8、EVT-D-L1）。
         // interactive open／send 本身不計前景命令；狀態供 reader agent log 與 EventEngine 共用。
         self.publish_foreground_busy();
+        // 通知與 WARNING 各自去重。保存失敗時保留順序，恢復通知不得越過尚未交付的 STALL。
+        let mut first_events = Vec::new();
+        effects.0.retain(|effect| {
+            if let Effect::SessionEvent(name) = effect {
+                if self.pending_session_events.back() != Some(name) {
+                    self.pending_session_events.push_back(name);
+                    first_events.push(Effect::PrepareSessionEvent(name));
+                }
+                false
+            } else { true }
+        });
+        // 先固定決定，再發布同事件的 RPC 回覆；避免呼叫端收到回覆後啟停搶在快照之前。
+        first_events.append(&mut effects.0);
+        effects.0 = first_events;
+        if let Some(name) = self.pending_session_events.front() { effects.0.push(Effect::SessionEvent(name)); }
         effects
     }
 
@@ -2407,6 +2466,24 @@ impl SessionCore {
             out.insert("console_endpoint", option_string(endpoint.as_deref()));
         }
         out
+    }
+
+    /// actor 在事件之間發布，停住時仍可讀取最後已知的非空欄位。
+    pub(crate) fn list_status(&self, now: Mono) -> SessionListStatus {
+        SessionListStatus {
+            state: self.state,
+            bridge_generation: self.generations.bridge_generation,
+            recovering: self.recovering,
+            foreground_busy: self.foreground_busy(),
+            console_count: self.public_console_count(),
+            reprobe_attempts: self.reprobe.attempts,
+            reprobe_exhausted: self.reprobe.exhausted,
+            ready_reconfirm_pending: self.quiet.pending,
+            ready_reconfirm_failed: self.quiet.failed,
+            outstanding_commands: self.background_cmd_ids.len() + usize::from(self.foreground_busy()),
+            activity_classification: self.activity_classification(now),
+            drain_stalled: self.drain_stalled,
+        }
     }
 
     pub fn state(&self) -> SessionState {
@@ -4511,11 +4588,16 @@ impl SessionCore {
                 vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))]
             }
             SessionRequest::Bind { by_id } => self.bind_request(by_id, reply, None, false, now),
+            SessionRequest::SetSuggestionTemplates { templates } => {
+                self.self_test_probes.templates = templates;
+                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
             SessionRequest::SetProfile {
                 profile,
                 profile_source,
             } => {
-                if self.generations.conn_epoch.is_some()
+                if (profile_source == "yaml-target" && self.state == SessionState::Released)
+                    || self.generations.conn_epoch.is_some()
                     || self.drain_in_progress()
                     || self.open_real_path.is_some()
                 {
@@ -4626,6 +4708,8 @@ impl SessionCore {
                 self.set_state_with(state, now, LeaveReadyQueue::Untouched);
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
             }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::EmitSessionEventForTest => vec![Effect::SessionEvent("transport_stall"), Effect::Reply(reply, Ok(self.ok_session(now)))],
             #[cfg(feature = "test-fakes")]
             SessionRequest::SetUsbBusidForTest(busid) => {
                 self.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(busid)));
@@ -5019,6 +5103,7 @@ impl SessionCore {
             reply,
             previous_state,
             session_attach,
+            precheck_holders: !force,
             selector,
             placeholder,
         });
@@ -5524,12 +5609,19 @@ impl SessionCore {
         }
         self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
         self.open_generation = self.generations.fsm_gen;
+        if awaiting {
+            if let Some(pending) = self.pending_attach.as_mut().filter(|p| p.by_id == by_id && p.real_path == real_path) {
+                pending.generation = self.open_generation;
+            }
+        }
         self.open_real_path = Some(real_path.to_string());
         self.set_state(SessionState::Attaching, now);
         vec![Effect::OpenBridge {
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
-            precheck_holders: false,
+            precheck_holders: self.pending_attach.as_ref()
+                .filter(|p| p.by_id == by_id && p.real_path == real_path)
+                .is_some_and(|p| p.precheck_holders),
             password_regex: self.password_regex.clone(),
             unlock_env: self.profile.template.console_unlock_env.clone(),
         }]
@@ -5651,6 +5743,21 @@ impl SessionCore {
         result: Result<OpenedBridge, OpenFailure>,
         now: Mono,
     ) -> Vec<Effect> {
+        // L3：尚未交付的 handle 已確認關閉，保留 attach 等待者，以新 catalog 重新解析。
+        if matches!(&result, Err(OpenFailure::Other(e)) if e.py_message == "PROFILE_CATALOG_CHANGED")
+            && self.pending_open_stop.is_none() && self.stop.is_none() && !self.shutdown_requested
+        {
+            self.open_real_path = None;
+            self.external_attach = None;
+            self.external_claimed = false;
+            self.reattach_pending = true;
+            self.set_state(SessionState::Attaching, now);
+            return if self.pending_attach.is_some() {
+                vec![Effect::RetryProfileAttach { by_id: self.profile.device_by_id.clone() }]
+            } else {
+                vec![Effect::Reattach { by_id: self.profile.device_by_id.clone(), real_path: String::new() }]
+            };
+        }
         match result {
             Ok(opened) => {
                 if let Some(pending) = self.pending_open_stop.take() {
@@ -5935,6 +6042,8 @@ impl SessionCore {
             .or_else(|| {
                 self.pending_attach
                     .as_ref()
+                    // L3：catalog 重試已確認舊 handle 關閉；保留的是 RPC 等待者，不是開埠作業。
+                    .filter(|_| !self.reattach_pending)
                     .map(|pending| pending.real_path.as_str())
             })
             .or(match &self.pending_commit {
@@ -7625,6 +7734,7 @@ impl SessionCore {
         );
         if let Some(warning) = refined.stall_warning {
             self.transport_stall_warned = true;
+            effects.push(Effect::SessionEvent("transport_stall"));
             effects.push(Effect::Warn(warning.log_line));
             effects.push(Effect::WalMeta {
                 cmd_id: None,
@@ -9446,15 +9556,18 @@ impl SessionCore {
     /// `to_public_dict` 的 console 三欄（07 Task 10 Step 3 第 3 點）：有 bridge 時 console 數＝哨兵計數＋human
     /// console；無 bridge 時為保留的 console 數。`vtty` 取 D-20 快取，無快取且無 bridge 時取保留 console 的 primary。
     /// `console_endpoint` 只在 TCP console 後端或有端點時輸出（PTY 後端不輸出）。
-    fn public_ctx(&self) -> PublicCtx {
+    fn public_console_count(&self) -> usize {
         // Python `len(bridge.list_consoles())` 含 internal 哨兵；`console_count` 為 06 測試替身的哨兵計數。
         // issue 416：清理程序移除、仍在結算佇列的 console 不計入 console_count。
         let consoles = self.human.consoles.len() - self.hidden_console_count();
-        let console_count = if self.generations.conn_epoch.is_some() {
+        if self.generations.conn_epoch.is_some() {
             self.console_count + consoles
         } else {
             consoles
-        };
+        }
+    }
+
+    fn public_ctx(&self) -> PublicCtx {
         let vtty = self.human.vtty_cache.clone().or_else(|| {
             if self.generations.conn_epoch.is_some() {
                 return None;
@@ -9466,7 +9579,7 @@ impl SessionCore {
                 .map(|c| c.vtty.clone())
         });
         PublicCtx {
-            console_count: console_count as i128,
+            console_count: self.public_console_count() as i128,
             vtty,
             // Python `if console_endpoint is not None or not _pty_available()`：TCP 後端恆輸出（無端點為 null）。
             console_endpoint: (self.human.tcp_console || self.human.console_endpoint.is_some())

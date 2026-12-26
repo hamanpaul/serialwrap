@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/cli_schema.json",
   "title": "serialwrap CLI contract",
-  "x-catalog-revision": 12,
+  "x-catalog-revision": 13,
   "x-prog": "serialwrap",
   "x-conventions": {
     "params_source": "rpc.params 的值為來源：字串為該子命令 argparse namespace 的 dest，送出 args.<dest> 原值；\"selector|com\" 表示 args.selector or args.com（盤點 01 §6.6 stream tail、§6.7 log tail-raw／tail-text）；{\"$document\": \"file\"} 表示 --file 讀入的整份 JSON 物件即為 RPC params（event add）。",
@@ -186,6 +186,20 @@
             "local_reject_empty": [],
             "send_null": []
           }
+        },
+        {
+          "name": "reload",
+          "options": [],
+          "mutex": [],
+          "rpc": {
+            "method": "daemon.reload",
+            "params": {},
+            "omit_when_none": [],
+            "omit_when_falsy": [],
+            "local_reject_empty": [],
+            "send_null": []
+          },
+          "x-note": "僅 Rust；不含 config.yaml。舊 daemon 回 METHOD_NOT_FOUND 時顯示升級訊息，exit 2。"
         }
       ]
     },
@@ -291,6 +305,41 @@
             "local_reject_empty": [],
             "send_null": []
           }
+        },
+        {
+          "name": "usb-reset",
+          "options": [
+            {
+              "flags": [
+                "--selector"
+              ],
+              "action": "store",
+              "dest": "selector",
+              "type": "str",
+              "default": null,
+              "required": true
+            },
+            {
+              "flags": [
+                "--force"
+              ],
+              "action": "store_true",
+              "dest": "force",
+              "default": false
+            }
+          ],
+          "mutex": [],
+          "rpc": null,
+          "x-rust-only": true,
+          "x-errors": [
+            "USB_RESET_UNAVAILABLE",
+            "USB_RESET_PERMISSION_DENIED",
+            "USB_RESET_SHARED",
+            "USB_RESET_BUSY",
+            "USB_RESET_FAILED",
+            "USB_RESET_NOT_RECOVERED"
+          ],
+          "x-note": "CLI 本程序以 session.list／session.get_state 與 health.status 讀取資訊，PAL 檢查並重置；不 release、不 attach，等待同 by-id 最多 15 秒。"
         }
       ]
     },
@@ -2230,6 +2279,44 @@
               "since_ts"
             ]
           }
+        },
+        {
+          "name": "test",
+          "options": [
+            {
+              "flags": [
+                "--selector"
+              ],
+              "action": "store",
+              "dest": "selector",
+              "type": "str",
+              "default": null,
+              "required": true
+            },
+            {
+              "flags": [
+                "--event"
+              ],
+              "action": "store",
+              "dest": "event",
+              "type": "str",
+              "default": null,
+              "required": true
+            }
+          ],
+          "mutex": [],
+          "rpc": {
+            "method": "event.test",
+            "params": {
+              "selector": "selector",
+              "event": "event"
+            },
+            "omit_when_none": [],
+            "omit_when_falsy": [],
+            "local_reject_empty": [],
+            "send_null": []
+          },
+          "x-rust-only": true
         }
       ]
     },
@@ -2636,6 +2723,20 @@
         "INVALID_ARGS": 2
       },
       "note": "無 context：serialwrap: failed: INVALID_ARGS，exit 2"
+    },
+    {
+      "context": "device usb-reset",
+      "success": 0,
+      "failure": 1,
+      "codes": {
+        "USB_RESET_BUSY": 1,
+        "USB_RESET_FAILED": 1,
+        "USB_RESET_NOT_RECOVERED": 1,
+        "USB_RESET_PERMISSION_DENIED": 1,
+        "USB_RESET_SHARED": 1,
+        "USB_RESET_UNAVAILABLE": 1
+      },
+      "note": "CLI 本程序重置；重列舉或 session 尚未恢復均回非零。"
     }
   ],
   "x-exit-codes-simple": [
@@ -2656,6 +2757,12 @@
       "success": 0,
       "failure": null,
       "note": "argparse 內建輸出，無失敗路徑"
+    },
+    {
+      "context": "daemon reload",
+      "success": 0,
+      "failure": 2,
+      "note": "失敗保留 catalog；舊 daemon METHOD_NOT_FOUND 附升級訊息，不自動重啟。"
     }
   ],
   "x-retry": {
@@ -3233,6 +3340,22 @@
         "compared_templates and each missing_fields key list are sorted"
       ]
     }
+  },
+  "x-stop-diagnostics": {
+    "rust_only": true,
+    "field": "stop_diagnostics",
+    "type": "array",
+    "contexts": ["service stop failure", "service restart failure", "daemon stop routed to service", "daemon restart exit timeout", "doctor.single_daemon"],
+    "item_fields": {
+      "pid": "integer|null",
+      "status": "observed|stopped|unavailable",
+      "state": "string|null",
+      "wchan": "string|null",
+      "sigkill_sent": "true|null；只有 pending SIGKILL 為正向證據，沒有 pending 不證明從未送出",
+      "unavailable": "string|null；權限、平台、PID 或 proc 資訊不足原因",
+      "message": "string；D state 說明 SIGKILL 無效並指向復原文件"
+    },
+    "note": "選填診斷，不新增 CLI／RPC／錯誤碼，不改既有退出碼、停止步驟與逾時。on-demand daemon stop 只回 RPC 確認，不加等待。doctor 只有 D 且 pending SIGKILL 才分類為停不掉的殘留。"
   },
   "x-setup-output": {
     "top_level": {

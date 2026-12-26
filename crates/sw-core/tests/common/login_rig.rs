@@ -61,6 +61,7 @@ struct ClockState {
     pending: Vec<(f64, u64, Due)>,
     seq: u64,
     cancel_at: Option<f64>,
+    subscribers: Vec<crossbeam_channel::Sender<()>>,
 }
 
 fn to_ns(t: f64) -> u64 {
@@ -139,10 +140,20 @@ impl ScriptClock {
                 c.trigger();
             }
         }
+        // 先發布同一虛擬時刻的 RX／取消，再通知期限等待者，避免到期先於該時刻的輸入。
+        self.st.lock().unwrap().subscribers.retain(|tx| {
+            !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(())))
+        });
     }
 }
 
 impl Clock for ScriptClock {
+    fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.st.lock().unwrap().subscribers.push(tx);
+        rx
+    }
+
     fn mono_ns(&self) -> u64 {
         self.now()
     }

@@ -23,6 +23,9 @@ impl Clock for ProbeClock {
     fn local_utc_offset_s(&self) -> i32 {
         0
     }
+    fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges {
+        sw_pal::clock::never_changes()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

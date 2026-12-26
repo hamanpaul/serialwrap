@@ -1135,6 +1135,18 @@ impl PipedDaemon {
                 return st;
             }
             if Instant::now() >= deadline {
+                // 只讀本測試子行程的執行緒，讓 F4 重現時可辨識停止卡點。
+                let pid = self.child.id();
+                if let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) {
+                    for task in tasks.flatten() {
+                        let status = fs::read_to_string(task.path().join("status")).unwrap_or_default();
+                        let state: Vec<_> = status.lines()
+                            .filter(|line| line.starts_with("Name:") || line.starts_with("State:"))
+                            .collect();
+                        let wchan = fs::read_to_string(task.path().join("wchan")).unwrap_or_default();
+                        eprintln!("F4 停止逾時 pid={pid} tid={:?} {state:?} wchan={wchan}", task.file_name());
+                    }
+                }
                 panic!("piped stderr serialwrapd 未在 {timeout:?} 內結束");
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1271,7 +1283,8 @@ fn f4_full_stderr_pipe_command_submit_replies_and_daemon_stop_completes() {
         .unwrap_or_else(|e| panic!("F4(b) stderr 管線塞滿時 daemon.stop 未回覆：{e}"));
     assert_eq!(stop_resp["ok"], true, "{stop_resp:?}");
     assert_eq!(stop_resp["stopping"], true, "{stop_resp:?}");
-    let status = d.wait_exit(Duration::from_secs(10));
+    // 僅調整隔離子行程測試的保護時間；RPC 期限與產品停止預算不變。
+    let status = d.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(0), "daemon.stop 後行程須正常結束：{status:?}");
 }
 

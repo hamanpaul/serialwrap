@@ -22,6 +22,7 @@ pub mod source_policy;
 // P4-T1 空殼：以下模組的實作由 Stage 1B 各 Task 承接（見 docs/rust-refactor/plans/05-stage1b-rust-cli-mgmt.md）。
 pub mod doctor_cmd;
 pub mod graceful_stop;
+mod stop_diagnostics;
 pub mod install_layout;
 pub(crate) mod legacy_handoff;
 pub mod pairing;
@@ -30,6 +31,8 @@ pub mod setup_cmd;
 pub mod state_migrate;
 pub mod supervisor_defs;
 pub mod user_path;
+mod startup_poll;
+mod file_digest;
 mod tree_digest;
 pub mod wslconf;
 /// P8 Task 13：windows-task 實跑測試的正式停止路徑 harness（只在 `test-fakes` 建置）。
@@ -117,6 +120,7 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let _digests = file_digest::CommandDigests::enter();
     let io = TextIo::new(out, err, p.caps.text_newline);
     let env = env_snapshot(p);
     let home = PlatformHome(p.env.as_ref());

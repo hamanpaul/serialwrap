@@ -91,6 +91,10 @@ struct ControlledReaderClock {
 }
 
 impl Clock for ControlledReaderClock {
+    fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges {
+        self.inner.subscribe_changes()
+    }
+
     fn mono_ns(&self) -> u64 {
         self.inner.mono_ns()
     }

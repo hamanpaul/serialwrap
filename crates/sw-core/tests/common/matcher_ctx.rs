@@ -24,6 +24,7 @@ pub struct RecordingMatcherCtx {
     st: Mutex<St>,
     cv: Condvar,
     blocking: bool,
+    waits: Mutex<Option<crossbeam_channel::Sender<Option<Duration>>>>,
     pub active: Mutex<Option<String>>,
     pub profile: Mutex<Option<String>>,
     pub now: Mutex<i64>,
@@ -42,10 +43,16 @@ impl RecordingMatcherCtx {
             st: Mutex::new(St::default()),
             cv: Condvar::new(),
             blocking,
+            waits: Mutex::new(None),
             active: Mutex::new(None),
             profile: Mutex::new(None),
             now: Mutex::new(0),
         })
+    }
+    pub fn observe_waits(&self) -> crossbeam_channel::Receiver<Option<Duration>> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        *self.waits.lock().unwrap() = Some(tx);
+        rx
     }
     pub fn set_counter(&self, c: Counter) {
         self.st.lock().unwrap().counter = Some(c);
@@ -97,6 +104,12 @@ impl RecordingMatcherCtx {
 }
 
 impl MatcherContext for RecordingMatcherCtx {
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, timeout: Option<Duration>) {
+        if let Some(tx) = &*self.waits.lock().unwrap() {
+            let _ = tx.send(timeout);
+        }
+    }
     fn active_cmd_id(&self, _com: &str) -> Option<String> {
         self.active.lock().unwrap().clone()
     }

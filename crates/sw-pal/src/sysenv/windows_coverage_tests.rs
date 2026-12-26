@@ -232,7 +232,8 @@ fn isolated_environment_and_command_queries() {
         env.realpath(Path::new("missing/../future")).unwrap(),
         root.join("future")
     );
-    let cmd = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap()).join("System32/cmd.exe");
+    // 路徑不可含斜線：cmd.exe 會掃整條命令列找開關，把「/cmd.exe」當成 /c。
+    let cmd = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap()).join("System32").join("cmd.exe");
     let argv = vec![
         cmd.display().to_string(),
         "/d".into(),

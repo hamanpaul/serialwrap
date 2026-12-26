@@ -26,7 +26,7 @@ use sw_proto::pyfmt::{py_repr_argv, surrogate_of_escape};
 use sw_proto::pyjson::{loads_keep_lone_surrogates, PyDict, PyInt, PyValue};
 
 /// 子指令名 → RPC method（與 Python `_EVENT_CMD_METHOD` 同序、同值）。
-pub const EVENT_CMD_METHOD: [(&str, &str); 10] = [
+pub const EVENT_CMD_METHOD: [(&str, &str); 11] = [
     ("add", "event.rule_set"),
     ("rm", "event.rule_delete"),
     ("list", "event.rule_list"),
@@ -37,6 +37,7 @@ pub const EVENT_CMD_METHOD: [(&str, &str); 10] = [
     ("reset", "event.reset"),
     ("reload", "event.reload"),
     ("tail", "event.tail"),
+    ("test", "event.test"),
 ];
 
 /// 組裝 RPC params（`_dispatch_event` 各分支）。
@@ -58,6 +59,7 @@ pub fn event_params(ctx: &CliCtx, ns: &Namespace) -> Result<PyValue, String> {
             ("selector", text(ns, "selector")),
         ]),
         "reload" => obj(vec![]),
+        "test" => obj(vec![("selector", text(ns, "selector")), ("event", text(ns, "event"))]),
         "tail" => obj(vec![
             ("rule_id", text(ns, "rule_id")),
             ("selector", text(ns, "selector")),

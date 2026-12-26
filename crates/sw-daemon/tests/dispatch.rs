@@ -763,6 +763,9 @@ fn health_status_key_order_and_limits() {
             "mirror_path",
             "wal",
             "limits",
+            "profile_generation",
+            "profile_loaded_at",
+            "profile_refs",
             "multi_open",
             "foreign_holders",
             "multi_open_detail"
@@ -6243,6 +6246,30 @@ fn mcu_status_shape() {
 }
 
 #[test]
+fn bc50_list_and_health_keep_unresponsive_session() {
+    let r = ServiceRig::two_shells();
+    let (entered, resume) = r.mgr.pause_next_request_for_test("COM0").unwrap();
+    let manager = r.mgr.clone();
+    let query = std::thread::spawn(move || {
+        let _ = manager.route("t:COM0", sw_core::session_core::SessionRequest::GetState, Duration::from_secs(10));
+    });
+    entered.recv_timeout(Duration::from_secs(5)).expect("actor 已停在查詢交握點");
+    r.mgr.set_query_timeout_for_test(Duration::from_millis(100));
+    let response = r.call("session.list", "{}");
+    let health = r.call("health.status", "{}");
+    // 先回收扣住的 actor，斷言失敗亦不留下測試執行緒。
+    resume.send(()).unwrap();
+    query.join().unwrap();
+    let rows = response.get("sessions").and_then(PyValue::as_array).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["stale"], PyValue::Bool(true));
+    assert_eq!(rows[1]["state"].as_str(), Some("READY"));
+    let PyValue::Dict(healthy) = &rows[1] else { panic!("正常 session 應為物件"); };
+    assert!(healthy.get("stale").is_none());
+    assert_eq!(health.get("sessions"), Some(&PyValue::from(2)));
+}
+
+#[test]
 fn session_list_sorted_by_session_id() {
     let r = ServiceRig::two_shells();
     let resp = r.call("session.list", "{}");
@@ -6347,7 +6374,7 @@ fn health_status_templates_only_with_device_warns_no_profiles() {
     );
     let k = keys(&h);
     let w = k.iter().position(|x| *x == "warnings").unwrap();
-    assert_eq!(k[w - 1], "limits");
+    assert_eq!(k[w - 1], "profile_refs");
     assert_eq!(k[w + 1], "multi_open");
 }
 
@@ -15301,4 +15328,36 @@ fn release_reply_follows_drain(backend: &Wp510BlockingOpenBackend, dev: &FakeDev
         && dev.open_count() == 1 && dev.close_count() == 1
         // 只呼叫過 close 不算：close 可能失敗，或已計數但 handle 還開著。
         && !dev.is_open()
+}
+
+#[test]
+fn bc50_result_tail_skips_unresponsive_nonowner() {
+    let r = ServiceRig::two_shells();
+    let (entered, resume) = r.mgr.pause_next_request_for_test("COM0").unwrap();
+    let manager = r.mgr.clone();
+    let query = std::thread::spawn(move || {
+        let _ = manager.route("t:COM0", sw_core::session_core::SessionRequest::GetState, Duration::from_secs(10));
+    });
+    entered.recv_timeout(Duration::from_secs(5)).expect("非 owner actor 已停住");
+    r.mgr.set_query_timeout_for_test(Duration::from_millis(50));
+    for method in ["command.result_tail", "result.tail"] {
+        let svc = r.svc.clone();
+        let (done, result) = crossbeam_channel::bounded(1);
+        let request = std::thread::spawn(move || {
+            done.send(svc.rpc(method, &sw_proto::pydict! { "cmd_id" => "bc50-missing" })).unwrap();
+        });
+        let response = result.recv_timeout(Duration::from_secs(1));
+        // 紅燈時先放行避免等待原有的 60 秒；綠燈時留住 actor 以驗證兩個入口。
+        if response.is_err() {
+            resume.send(()).unwrap();
+            request.join().unwrap();
+            query.join().unwrap();
+            panic!("{method} 不應再等已知未回應的非 owner");
+        }
+        request.join().unwrap();
+        let response = response.unwrap().unwrap();
+        assert_eq!(response.get("error_code"), Some(&PyValue::from("CMD_NOT_FOUND")));
+    }
+    resume.send(()).unwrap();
+    query.join().unwrap();
 }

@@ -70,6 +70,13 @@ pub fn test_set_path_mode(path: &Path, mode: u32) -> PalResult<()> {
 }
 
 impl FsRead for NativeFsOps {
+    fn modified_ns(&self, p: &Path) -> PalResult<i128> { crate::fs_ops::modified_ns(p) }
+    fn digest_stamp(&self, path: &Path) -> Option<crate::traits::DigestStamp> {
+        super::native_digest_stamp(path)
+    }
+    fn read_stamped(&self, path: &Path, stamp: &mut Option<crate::traits::DigestStamp>) -> PalResult<Vec<u8>> {
+        NativeFsRead.read_stamped(path, stamp)
+    }
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         NativeFsRead.read(path)
     }
@@ -643,6 +650,13 @@ fn set_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
 }
 
 impl FsRead for NativeFsRead {
+    fn modified_ns(&self, p: &Path) -> PalResult<i128> { crate::fs_ops::modified_ns(p) }
+    fn digest_stamp(&self, path: &Path) -> Option<crate::traits::DigestStamp> {
+        super::native_digest_stamp(path)
+    }
+    fn read_stamped(&self, path: &Path, stamp: &mut Option<crate::traits::DigestStamp>) -> PalResult<Vec<u8>> {
+        super::native_read_stamped(path, stamp).map_err(posix_io_error)
+    }
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         fs::read(path).map_err(posix_io_error)
     }

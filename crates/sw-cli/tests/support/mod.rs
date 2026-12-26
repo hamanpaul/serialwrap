@@ -186,6 +186,21 @@ impl EventFs {
 }
 
 impl FsRead for EventFs {
+    fn digest_stamp(&self, path: &Path) -> Option<sw_pal::traits::DigestStamp> {
+        if self.read_fault.lock().unwrap().is_some() || self.config_rewrite_on_read.lock().unwrap().is_some() { return None; }
+        self.inner.digest_stamp(path)
+    }
+
+    fn read_stamped(&self, path: &Path, stamp: &mut Option<sw_pal::traits::DigestStamp>) -> PalResult<Vec<u8>> {
+        if self.read_fault.lock().unwrap().is_some() || self.config_rewrite_on_read.lock().unwrap().is_some() {
+            *stamp = None;
+            return self.read(path);
+        }
+        let result = self.inner.read_stamped(path, stamp);
+        if let Ok(bytes) = &result { self.record_event(format!("fs:read:{}:{}", path.display(), bytes.len())); }
+        result
+    }
+
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         let fault = self
             .read_fault
@@ -220,7 +235,11 @@ impl FsRead for EventFs {
         if let Some(contents) = rewrite {
             self.inner.write_file(path, &contents)?;
         }
-        self.inner.read(path)
+        let result = self.inner.read(path);
+        if let Ok(bytes) = &result {
+            self.record_event(format!("fs:read:{}:{}", path.display(), bytes.len()));
+        }
+        result
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -306,7 +325,9 @@ impl FsOps for EventFs {
     }
     fn sync_dir(&self, path: &Path) -> PalResult<()> {
         self.record_mutation("sync_dir", path);
-        self.inner.sync_dir(path)
+        self.inner.sync_dir(path)?;
+        self.record_event(format!("fs:sync_dir:{}", path.display()));
+        Ok(())
     }
     fn symlink_file(&self, link: &Path, target: &Path) -> PalResult<()> {
         self.record_mutation("symlink_file", link);
@@ -2940,6 +2961,33 @@ pub struct EventOrder {
 }
 
 impl EventOrder {
+    /// 指定檔案經 PAL 讀取的次數與位元組數，包含失敗前已成功完成的讀取。
+    pub fn read_stats(&self, path: &Path) -> (usize, u64) {
+        let want = Self::comparable(path);
+        self.events.iter().filter_map(|event| event.strip_prefix("fs:read:")?.rsplit_once(':'))
+            .filter(|(read, _)| Self::comparable(Path::new(read)) == want)
+            .map(|(_, bytes)| bytes.parse::<u64>().unwrap()).fold((0, 0), |(n, b), size| (n + 1, b + size))
+    }
+
+    /// Windows 主機上同一個檔可寫成不同字串（正斜線與反斜線、8.3 短檔名、verbatim 前綴）：解析最近一層存在的上層後再比。
+    /// 其他主機逐字比對，不解析符號連結（經連結讀與直接讀要分開計數）。
+    fn comparable(path: &Path) -> PathBuf {
+        if !cfg!(windows) {
+            return path.to_path_buf();
+        }
+        let (mut rest, mut cur) = (Vec::new(), path);
+        loop {
+            if let Ok(mut base) = std::fs::canonicalize(cur) {
+                base.extend(rest.iter().rev());
+                return base;
+            }
+            match (cur.file_name(), cur.parent()) {
+                (Some(name), Some(parent)) => { rest.push(name.to_owned()); cur = parent; }
+                _ => return path.to_path_buf(),
+            }
+        }
+    }
+
     /// 第一次出現位置；找不到即 panic（計畫 Task 1）。
     pub fn index_of(&self, s: &str) -> usize {
         self.index_of_nth(s, 0)
@@ -2959,6 +3007,10 @@ impl EventOrder {
                     self.events
                 )
             })
+    }
+
+    pub fn last_index_of(&self, label: &str) -> usize {
+        self.events.iter().rposition(|event| event == label).unwrap_or_else(|| panic!("缺少事件 {label}：{:?}", self.events))
     }
 
     /// 以 `prefix` 開頭的事件數。

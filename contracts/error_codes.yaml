@@ -6,7 +6,7 @@
 # extra_fields 不含共通欄位 ok、error_code、id、version（見盤點 03 §1.1）。
 # retryable：yes＝可在條件滿足後重送；no＝不可直接重送；conditional＝視條件；fix_args＝修正參數或設定後再送。
 schema_version: 1
-revision: 8
+revision: 9
 namespace: error_code
 codes:
   - code: ALIAS_NOT_FOUND
@@ -848,6 +848,36 @@ codes:
     contract_tests: ["tests/test_cowork_session_usability.py::TestCommandCapableGate::test_non_passthrough_empty_ready_probe_cmd_submit_still_not_capable", "tests/test_p1oc_sc35_commands.py::test_file_push_pull_passthrough_rejected"]
     behavior_change: ["SC-35"]
     sources: ["sw_core/service.py:628"]
+  - code: PROFILE_RELOAD_CONFLICT
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["daemon.reload"], platforms: [posix, windows]}
+    meaning: "profile candidate 與既有 owner 或 session 上限衝突"
+    side_effect: "catalog 保持不變，既有 UART 零 TX、零斷線"
+    retryable: "fix_args"
+    uart_tx: none
+    agent_action: "依 session 與檔案清單排除 ownership 衝突後再 reload"
+    extra_fields: ["conflicts"]
+    contract_tests: ["tests/test_profile_reload_contract.py::test_l1_l6_reload_errors_are_declared_and_leave_catalog_unchanged"]
+    behavior_change: ["SC-42"]
+    sources: ["crates/sw-core/src/profile_reload_manager.rs:178"]
+
+  - code: PROFILE_RELOAD_INVALID
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["daemon.reload"], platforms: [posix, windows]}
+    meaning: "profile 讀取、解析、驗證或建立新 target 失敗"
+    side_effect: "catalog 保持不變，既有 UART 零 TX、零斷線"
+    retryable: "fix_args"
+    uart_tx: none
+    agent_action: "修正回報的檔案與原因後再 reload"
+    extra_fields: ["file", "reason"]
+    contract_tests: ["tests/test_profile_reload_contract.py::test_l1_l6_reload_errors_are_declared_and_leave_catalog_unchanged"]
+    behavior_change: ["SC-42"]
+    sources: ["crates/sw-core/src/profile_catalog.rs:34"]
+
   - code: PROMPT_TIMEOUT
     status: EXISTING
     reachable: true
@@ -1349,6 +1379,96 @@ codes:
     contract_tests: ["tests/test_cli_profile_test.py::test_profile_test_unknown_profile_returns_ok_false", "tests/test_profile_pin_sticky.py::TestPinUnpin::test_pin_unknown_profile_rejected"]
     behavior_change: []
     sources: ["sw_core/session_manager.py:2113", "sw_core/cli.py:1870"]
+  - code: USB_RESET_BUSY
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [cli_local], methods: ["device usb-reset"], platforms: [posix, windows]}
+    meaning: "session 有命令、lease、human 使用或 tty 外部持有者；拒絕重置"
+    side_effect: "零 authorized 寫入，不 release、不 attach"
+    exit_codes: {"device usb-reset": 1}
+    retryable: "no"
+    uart_tx: none
+    agent_action: "等待命令、lease 與 human 使用結束；確認整個 USB 的影響後才由操作者明確 --force"
+    extra_fields: [error, busid, affected_ports, recovered, reenumerated, session_state, last_error, next_step]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: ["SC-43"]
+    sources: ["crates/sw-cli/src/commands/usb_reset_cmd.rs", "crates/sw-pal/src/usb_reset.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_FAILED
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [cli_local], methods: ["device usb-reset"], platforms: [posix, windows]}
+    meaning: "authorized 切換失敗；不宣稱重置成功"
+    side_effect: "可能已寫 authorized=0；即使停用失敗也嘗試寫 1，不宣稱恢復"
+    exit_codes: {"device usb-reset": 1}
+    retryable: "no"
+    uart_tx: none
+    agent_action: "確認 USB 與權限；錯誤後可能需人工檢查 USB 及 session"
+    extra_fields: [error, busid, affected_ports, recovered, reenumerated, session_state, last_error, next_step]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: ["SC-43"]
+    sources: ["crates/sw-cli/src/commands/usb_reset_cmd.rs", "crates/sw-pal/src/usb_reset.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_NOT_RECOVERED
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [cli_local], methods: ["device usb-reset"], platforms: [posix, windows]}
+    meaning: "authorized 已切換，但 15 秒內未確認同 by-id 重新列舉或 TRANSPORT_STALL 未清除"
+    side_effect: "已切換 authorized；CLI 不 release、不 attach，session 尚未恢復"
+    exit_codes: {"device usb-reset": 1}
+    retryable: "no"
+    uart_tx: none
+    agent_action: "檢查 sessions；明確回報 recovered=false，不視為恢復"
+    extra_fields: [error, busid, affected_ports, recovered, reenumerated, session_state, last_error, next_step]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: ["SC-43"]
+    sources: ["crates/sw-cli/src/commands/usb_reset_cmd.rs", "crates/sw-pal/src/usb_reset.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_PERMISSION_DENIED
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [cli_local], methods: ["device usb-reset"], platforms: [posix, windows]}
+    meaning: "authorized 不可寫；未 release、未寫入、不提權"
+    side_effect: "零寫入、零 release、不改變裝置或 session、不提權"
+    exit_codes: {"device usb-reset": 1}
+    retryable: "no"
+    uart_tx: none
+    agent_action: "由操作者檢查 error 中的確切 sudo 命令；CLI 結束碼 1"
+    extra_fields: [error, busid, affected_ports, recovered, reenumerated, session_state, last_error, next_step]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: ["SC-43"]
+    sources: ["crates/sw-cli/src/commands/usb_reset_cmd.rs", "crates/sw-pal/src/usb_reset.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_SHARED
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [cli_local], methods: ["device usb-reset"], platforms: [posix, windows]}
+    meaning: "同一 USB 裝置有其他序列埠（含未綁定埠），未明確允許共同重置"
+    side_effect: "零寫入、零 release；列出受影響的埠與對應 session"
+    exit_codes: {"device usb-reset": 1}
+    retryable: "no"
+    uart_tx: none
+    agent_action: "檢查 affected_ports 後由操作者明確加 --force"
+    extra_fields: [error, busid, affected_ports, recovered, reenumerated, session_state, last_error, next_step]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: ["SC-43"]
+    sources: ["crates/sw-cli/src/commands/usb_reset_cmd.rs", "crates/sw-pal/src/usb_reset.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_UNAVAILABLE
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [cli_local], methods: ["device usb-reset"], platforms: [posix, windows]}
+    meaning: "Windows、非 USB、sysfs 無法讀取或拓樸改變，無法安全解析 USB 裝置"
+    side_effect: "零 authorized 寫入，不 release、不 attach"
+    exit_codes: {"device usb-reset": 1}
+    retryable: "no"
+    uart_tx: none
+    agent_action: "確認 Linux USB 裝置及 sysfs 可讀；不猜 busid"
+    extra_fields: [error, busid, affected_ports, recovered, reenumerated, session_state, last_error, next_step]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: ["SC-43"]
+    sources: ["crates/sw-cli/src/commands/usb_reset_cmd.rs", "crates/sw-pal/src/usb_reset.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
   - code: WAL_MISSING
     status: EXISTING
     reachable: true

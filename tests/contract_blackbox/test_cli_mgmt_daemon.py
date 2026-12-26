@@ -27,7 +27,7 @@ from bb_harness import cli_prefix, is_rust, python_baseline_prefix, repo_root, r
 
 FAKE_SERIALWRAPD = repo_root() / "tests" / "contract_blackbox" / "bin" / "fake-serialwrapd"
 # 正規化時會被置換的 P1 欄位（行程識別與時間戳）。
-_VOLATILE_KEYS = {"pid", "started_at", "stopped_pid", "existing_pid", "returncode"}
+_VOLATILE_KEYS = {"pid", "started_at", "stopped_pid", "existing_pid", "returncode", "profile_loaded_at"}
 
 
 def _normalize(text: str, sock: str | None = None) -> str:

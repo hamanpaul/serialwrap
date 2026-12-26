@@ -97,6 +97,10 @@ fn measure_peak<R>(f: impl FnOnce() -> R) -> (R, usize, Duration) {
 struct StubClock;
 
 impl Clock for StubClock {
+    fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges {
+        sw_pal::clock::never_changes()
+    }
+
     fn mono_ns(&self) -> u64 {
         1_000_000_000
     }

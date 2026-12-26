@@ -7,8 +7,33 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 
 > 本檔為 serialwrap agent 操作的**唯一權威來源**（CLI-first）。所有指令以 `serialwrap <group> <subcmd>` 表達；不存在 MCP tool。語意以 `README.md` 與 `openspec/specs/*` 為準。
 
+
+## STALL 通知與明確 USB 重置（Rust 0.5.3，SC-43，issue 233）
+
+- 以 `serialwrap event add --file rule.json` 註冊 `kind:"session_event"` 規則，`pattern:{"kind":"event","value":"transport_stall"}`；離開事件用 `transport_recovered`。沿用既有 handler／逾時／停用機制；重探與 daemon 重啟不重複通知，收到 RX 後才重新武裝。完整格式見 `docs/serialwrap-spec.md` 8.7。
+- `serialwrap event list` 列出規則；`serialwrap event test --selector COM0 --event transport_stall` 只預覽名稱與 selector 符合的規則，不執行 handler。0.5.2 拒絕新增此種類，載入時跳過並記錄規則錯誤；降版前另存規則檔。
+- 通知保存失敗由既有 actor tick 重試，交付成功後才清除待送事件；不新增執行緒。
+- 只有操作者明確要求才執行 `serialwrap device usb-reset --selector COM0`。daemon 只通知，重置在 CLI 同一次程序內執行；PAL 由當下 by-id → tty → busid 核對 USB 身分，寫入前再核對一次，不使用 attach 快取。
+- 重置只接受本機 Unix socket；TCP／bench 轉送即使為 loopback 也拒絕，請在 daemon 主機執行。PAL 核對核心對端 PID、PID／mount／user namespace 及 root／dev／sys 掛載；attached tty 與 by-id 身分矛盾時，force 也不可略過。FLASHING 同 READY 須明確 force；holder 以 inode／裝置號比對，換路徑名稱仍會擋下。每筆通知在 actor 首次排入時固定啟停決定，恢復事件排在保存失敗的 STALL 後方也不例外。
+- READY、前景／背景命令、lease、正在使用的主控 human console、共用 USB 的其他埠（含未綁定埠）及外部 tty holder，須明確 `--force`；先檢查 `affected_ports` 的埠名與對應 session。holder 由當次 `/proc` 掃描取得，空的 internal primary 不算使用中；force 不略過 by-id／busid 身分核對。
+- 權限不足回 `USB_RESET_PERMISSION_DENIED`、結束碼 1，零寫入、不自行提權；只交給使用者完整的 `sudo <CLI 絕對路徑> --socket <目前 endpoint> device usb-reset --selector COM0`（原命令有 `--force` 才帶）。sudo 重新執行全部檢查，沒有直接寫 sysfs 的 shell 提示。
+- CLI 寫入後最多等 15 秒讓同一 by-id 重新列舉，再回報 `reenumerated`、`session_state`、`last_error`。只有 `TRANSPORT_STALL` 清除才說已恢復；否則回「已重置，session 尚未恢復」、`USB_RESET_NOT_RECOVERED`、非零結束及下一步。不主動 attach、不自動重置或重試。非 Linux（含 Windows）、非 USB、by-id 不在、sysfs 不可讀明確失敗。
+- 通知保存失敗由既有 actor tick 重試，沿用首次接收時的啟停決定；回條走立即回饋佇列，不阻塞 actor。`timeout_ms`／`cooldown_ms` 沿用 rule_set 的數字字串寫法。
+- 實體 USB、sudo 及真實重新列舉尚未驗證，維持 BLOCKED-OWNER；最後檢查到寫入間毫秒級換板列已知限制。通知不代表重置授權，不把未恢復或未驗證的結果改成 PASS。
+
 ## 目的
 定義 Agent 在 UART 任務中使用 `serialwrap` CLI 的觸發條件、操作順序與安全邊界，避免直接碰觸實體 UART 造成資料失真或多 writer 衝突。serialwrap daemon（`serialwrapd`）對每條 UART 維持**唯一 reader/writer**，所有 agent 與人類 minicom 共用同一仲裁視圖。
+
+## 重讀 profile（Rust 0.5.3，issue 182）
+
+修改啟動時 profile-dir 內的 YAML 後執行 `serialwrap daemon reload`，再以 `serialwrap daemon status` 的 `profile_generation`、`profile_loaded_at` 與 `profile_refs`（路徑、mtime_ns、SHA-256 digest）確認載入版本。`config.yaml` 不在範圍，修改監管／socket 等設定仍須依原程序處理。
+新 target 的 YAML alias 在 reload 返回前可見；只支援板子尚未插上的情況，動態 COM 預配也受 owner 衝突保護。離線手動 attach 先取新世代 UART，fallback clear 後的 self-test 使用新 template 清單。
+
+reload 不斷線、不送 UART TX，保留 human console、lease、capture 與背景命令。新設定在所選 session 下一次 clear 或無連線的 attach／recover 才套用；clear 會中斷該 session，請按目標逐一操作。fallback 重偵測、pin 同名也更新、detected／sticky 保留；YAML target 保留 COM／裝置 owner。主要用途是不斷線套用 template 修改。新 target 只在板子尚未插上、裝置（含已知別名與實體路徑）及 COM 均無 session／動態預配占用，且 alias 未指派（含離線持久化指派）時接受；只建 DETACHED，不送 presence，日後插入走既有熱插路徑。任一衝突整批回 `PROFILE_RELOAD_CONFLICT`，設定不變。在線板請用 `session pin`＋`session clear` 套用 template，或重啟 daemon 讓新增 target 生效；這些操作會中斷相應連線。同名 fallback 命中也會更新內容與來源，重試保留 holder 預查與 force。一次新增多筆 target 時，`alias.list` 在交換期間可能短暫只看到部分新 alias（已知 Low 限制）。
+
+重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
+
+`PROFILE_RELOAD_INVALID`：依 file／reason 修正檔案後重試；`PROFILE_RELOAD_CONFLICT`：依 conflicts 的 session／files 排除 owner、重複宣告或上限衝突。兩者均保留舊 catalog。舊 daemon 回 `METHOD_NOT_FOUND` 時 CLI 提示升級並 exit 2，不會代為重啟。
 
 ## 何時該使用
 - 需要多 Agent 共用同一 UART 並保證單寫入仲裁。
@@ -421,6 +446,14 @@ print(f"原始報告：{sys.argv[1]}")
 PY
 ```
 
+## 停止診斷（issue 228）
+
+RX STALL（`TRANSPORT_STALL`）只表示疑似無 RX，與停止行程卡在核心 D state 分開處理。監管停止失敗的 `stop_diagnostics` 及 doctor 的殘留行程說明含 state、wchan 與 SIGKILL 證據；權限不足或 Windows 不支援 proc 時為未知。殭屍與讀取途中消失為已停止，原結束碼不變；on-demand `daemon stop` 仍不等待退出。D 等待解除前再送 SIGKILL 無效，不能靠反覆 kill 或另起 daemon 根治。
+
+systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 manager 範圍選取目標（含無參數 ExecStart），不依顯式 socket 推測另一個 daemon。停止前保留 PID 與建立時間，快照前後核對；PID 重用視為原行程已停止，無法證明身分則標未知。原生 Windows 沒有 proc 證據，維持明確降級。
+
+依 `docs/serialwrap-spec.md`「停止診斷與復原」先確認正確裝置；WSL USB/IP 才由 Windows 擁有者執行 usbipd detach／attach，確認重新列舉與舊 PID 退出後再啟動。必要時先保存工作再執行 `wsl --shutdown`，它會關閉所有 WSL 發行版。原生 Windows 不套用 Linux D state 判讀。真實 USB/IP 故障、硬體復原及 Windows 原生均未在本項實測（BLOCKED-OWNER）；不要把重置完成當作已恢復。
+
 ## 錯誤碼與 last_error 處置目錄（自動產生；勿手改）
 
 本節由 `python3 -m tools.contracts skill-section` 依 `contracts/error_codes.yaml` 與 `contracts/session_last_errors.yaml` 產生；`error_code` 與 session `last_error` 是兩個不同命名空間。修改請改 `contracts/` 後重新產生。
@@ -492,6 +525,8 @@ PY
 | `NO_SYSTEMD` | cli_local／posix、windows | 修正參數後 | on-demand 或未知的監管模式下呼叫 service 管理動作 | 依 supervision_mode 改用正確的 daemon 管理方式（on-demand 使用 daemon start 與 daemon stop） |
 | `PROFILE_IS_EXPLICIT` | rpc／posix、windows | 修正參數後 | session 的 profile 來源為 yaml-target，不可 pin 或 unpin | 改為修改 YAML target 設定，而非使用 pin 或 unpin |
 | `PROFILE_NOT_COMMAND_CAPABLE` | rpc／posix、windows | 否 | session 為 ATTACHED 且非 passthrough 的 profile 不支援命令（command_capable 為 false），或 file.push／file.pull 的目標為 passthrough（任何狀態） | 命令使用 command-capable profile；passthrough 檔案傳輸改用互動 console |
+| `PROFILE_RELOAD_CONFLICT` | rpc／posix、windows | 修正參數後 | profile candidate 與既有 owner 或 session 上限衝突 | 依 session 與檔案清單排除 ownership 衝突後再 reload |
+| `PROFILE_RELOAD_INVALID` | rpc／posix、windows | 修正參數後 | profile 讀取、解析、驗證或建立新 target 失敗 | 修正回報的檔案與原因後再 reload |
 | `PROMPT_TIMEOUT` | rpc、rec／posix、windows | 否 | 命令逾時且未達完成條件；Rust 依有效 profile timeout_recovery_keys 救援，語言層預設只送 CTRL-C，passthrough 維持 READY 且不送救援按鍵 | 命令結果不明：先以 session self-test 與 session get_state 確認狀態，再由操作者決定是否重送 |
 | `PROMPT_TIMEOUT_FORCE_RECOVERED` | rpc／posix、windows | 否 | session.recover 的設定救援鍵未恢復 prompt 後，經 force clear 與重新 attach 成功（ok:true 回應，非失敗）；空清單時直接進入此路徑 | 命令已執行，勿重送；以 session get_state 確認當前狀態 |
 | `PROMPT_TIMEOUT_RECOVERED` | rpc、rec／posix、windows | 否 | 命令逾時後由有效 profile 設定的救援鍵救回 prompt（Rust 預設只送 CTRL-C；ok:true 回應）；命令紀錄不寫入此碼，僅 capture 保留 | 命令已中止且不會自動重送；依 stdout 判斷結果，必要時由操作者決定是否重送 |
@@ -529,6 +564,12 @@ PY
 | `UNKNOWN_BENCH_CODE` | cli_local／posix、windows | 修正參數後 | bench_registry 找不到指定的 bench code | 以 benches.yaml 內存在的 bench code 重試 |
 | `UNKNOWN_EVENT_CMD` | cli_local／posix、windows | 修正參數後 | event 子命令未知 | 改用 event 支援的子命令重試 |
 | `UNKNOWN_PROFILE` | rpc、cli_local／posix、windows | 修正參數後 | profile 名稱不存在 | 以 profile 目錄中存在的名稱重試 |
+| `USB_RESET_BUSY` | cli_local／posix、windows | 否 | session 有命令、lease、human 使用或 tty 外部持有者；拒絕重置 | 等待命令、lease 與 human 使用結束；確認整個 USB 的影響後才由操作者明確 --force |
+| `USB_RESET_FAILED` | cli_local／posix、windows | 否 | authorized 切換失敗；不宣稱重置成功 | 確認 USB 與權限；錯誤後可能需人工檢查 USB 及 session |
+| `USB_RESET_NOT_RECOVERED` | cli_local／posix、windows | 否 | authorized 已切換，但 15 秒內未確認同 by-id 重新列舉或 TRANSPORT_STALL 未清除 | 檢查 sessions；明確回報 recovered=false，不視為恢復 |
+| `USB_RESET_PERMISSION_DENIED` | cli_local／posix、windows | 否 | authorized 不可寫；未 release、未寫入、不提權 | 由操作者檢查 error 中的確切 sudo 命令；CLI 結束碼 1 |
+| `USB_RESET_SHARED` | cli_local／posix、windows | 否 | 同一 USB 裝置有其他序列埠（含未綁定埠），未明確允許共同重置 | 檢查 affected_ports 後由操作者明確加 --force |
+| `USB_RESET_UNAVAILABLE` | cli_local／posix、windows | 否 | Windows、非 USB、sysfs 無法讀取或拓樸改變，無法安全解析 USB 裝置 | 確認 Linux USB 裝置及 sysfs 可讀；不猜 busid |
 | `WAL_MISSING` | rpc／posix、windows | 視情況 | WAL 曾寫入過（current_seq 大於 0）但目前的 WAL 檔不存在 | 執行 serialwrap doctor 檢查 WAL 目錄與狀態 |
 <!-- END: generated-fact marker="error-codes" -->
 

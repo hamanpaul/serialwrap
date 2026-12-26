@@ -16,6 +16,8 @@ use crate::proc_scan::{
 pub struct PosixProcScan {
     #[allow(dead_code)]
     pub proc_root: PathBuf,
+    #[cfg(feature = "test-fakes")]
+    current_uid_override: Option<u32>,
 }
 
 impl Default for PosixProcScan {
@@ -32,7 +34,17 @@ impl PosixProcScan {
     pub fn with_root(p: impl AsRef<Path>) -> Self {
         Self {
             proc_root: p.as_ref().to_path_buf(),
+            #[cfg(feature = "test-fakes")]
+            current_uid_override: None,
         }
+    }
+
+    /// 假 proc 的 UID 與資料一起注入，不依賴測試主機的 UID 或平台。
+    #[cfg(feature = "test-fakes")]
+    pub fn with_root_and_uid(p: impl AsRef<Path>, uid: u32) -> Self {
+        let mut scan = Self::with_root(p);
+        scan.current_uid_override = Some(uid);
+        scan
     }
 
     pub fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
@@ -109,6 +121,38 @@ pub fn held_tty_paths_with(
 }
 
 impl ProcScan for PosixProcScan {
+    fn stop_probe(&self, pid: u32) -> crate::proc_scan::stop_probe::StopProbe {
+        if !self.proc_root.is_dir() {
+            return crate::proc_scan::stop_probe::StopProbe::unavailable("proc_unavailable");
+        }
+        let dir = self.proc_root.join(pid.to_string());
+        crate::proc_scan::stop_probe::read_stop_probe(|name| fs::read_to_string(dir.join(name)))
+    }
+
+    fn stop_probe_identity(&self, id: &ProcIdentity) -> crate::proc_scan::stop_probe::StopProbe {
+        if !self.proc_root.is_dir() {
+            return crate::proc_scan::stop_probe::StopProbe::unavailable("proc_unavailable");
+        }
+        let dir = self.proc_root.join(id.pid.to_string());
+        crate::proc_scan::stop_probe::read_identity_stop_probe(id.start_ticks, |name| {
+            fs::read_to_string(dir.join(name))
+        })
+    }
+
+    fn stopping_serialwrapd(&self) -> Vec<u32> {
+        let Ok(entries) = fs::read_dir(&self.proc_root) else { return Vec::new(); };
+        let mut pids = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue; };
+            if fs::read_to_string(entry.path().join("comm")).is_ok_and(|comm| comm.trim() == "serialwrapd")
+                && self.stop_probe(pid).stuck_after_kill() {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable();
+        pids
+    }
+
     fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
         let entries = fs::read_dir(&self.proc_root).map_err(|_| ScanFailure)?;
         let mut daemons = Vec::new();
@@ -225,6 +269,8 @@ impl ProcScan for PosixProcScan {
     }
 
     fn current_uid(&self) -> Option<u32> {
+        #[cfg(feature = "test-fakes")]
+        if let Some(uid) = self.current_uid_override { return Some(uid); }
         #[cfg(unix)]
         {
             // SAFETY: getuid 無參數、不會失敗。

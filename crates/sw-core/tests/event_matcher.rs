@@ -54,6 +54,35 @@ fn queue_overflow_drops_oldest_and_emits_event_dropped() {
     w.stop();
 }
 
+/// SC-43：佇列滿時 RX 行不得擠掉卡死／恢復通知（那一筆不會重送）；兩者的先後順序不變。
+#[test]
+fn queue_overflow_never_drops_session_events() {
+    let ctx = RecordingMatcherCtx::blocking();
+    let stall = rule(
+        r#"{"name":"stall","kind":"session_event","selectors":["ALL"],"pattern":{"kind":"event","value":"transport_stall"}}"#,
+    );
+    let recovered = rule(
+        r#"{"name":"recovered","kind":"session_event","selectors":["ALL"],"pattern":{"kind":"event","value":"transport_recovered"}}"#,
+    );
+    let (stall_id, recovered_id) = (stall.rule_id.clone(), recovered.rule_id.clone());
+    let w = MatcherWorker::start(vec![rule_contains("x", &["ALL"]), stall, recovered], ctx.clone(), 2).unwrap();
+    w.feed_line("COM0", "x0".into(), 100);
+    ctx.wait_blocked();
+    w.feed_session_event("COM0", "transport_stall");
+    for i in 1..=5 {
+        w.feed_line("COM0", format!("x{i}"), 100 + i);
+    }
+    // 佇列（2）裡只剩 session 事件時，新的 session 事件仍要排入，RX 行則丟新的。
+    w.feed_session_event("COM0", "transport_recovered");
+    w.feed_line("COM0", "x6".into(), 106);
+    ctx.release();
+    ctx.wait_fires(3);
+    w.stop();
+    let ids = ctx.fire_rule_ids();
+    assert_eq!(ids[1..], [stall_id, recovered_id], "{ids:?}");
+    assert_eq!(ctx.events_of_type("event_dropped").len(), 6, "x1～x6 都記錄為丟棄");
+}
+
 #[test]
 fn regex_input_capped_4096_chars() {
     let line = format!("{}TARGET", "a".repeat(4096));

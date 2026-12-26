@@ -7,6 +7,7 @@
 //! `reset` 回 `Result<_, PyErr>`；`reload` 回 `Result<PyDict, PyErr>`（`added`／`removed`／`changed` 升冪）。
 #![cfg(feature = "test-fakes")]
 mod common;
+mod support;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -591,4 +592,174 @@ fn close_intake_stops_feed_and_stop_reports() {
     );
     let _: &Path = h.dir.path();
     let _ = HandlerOutcome::TimedOut;
+}
+
+/// T1、T3：新種類只接受兩個事件名稱，舊規則仍可載入與列出。
+#[test]
+fn t1_t3_session_event_schema_and_list() {
+    let h = harness(&["COM0"]);
+    for name in ["transport_stall", "transport_recovered"] {
+        let r = rule(&format!(r#"{{"kind":"session_event","pattern":{{"kind":"event","value":"{name}"}}}}"#));
+        h.engine.rule_set(&r).expect("T1：session_event 規則應載入");
+        assert_eq!(h.engine.rule_list(None, None).unwrap()[0]["kind"], PyValue::from("session_event"));
+    }
+    assert!(h.engine.rule_set(&rule(r#"{"kind":"session_event","pattern":{"kind":"event","value":"unknown"}}"#)).is_err());
+    // 錯誤訊息要指出 session_event 真正接受的值，不能叫人改成 contains／regex。
+    let wrong = h.engine.rule_set(&rule(r#"{"kind":"session_event","pattern":{"kind":"contains","value":"transport_stall"}}"#));
+    let text = format!("{:?}", wrong.err().expect("session_event 不接受 contains"));
+    assert!(text.contains("'event'") && !text.contains("regex"), "{text}");
+    h.engine.rule_set(&rule("{}")).unwrap();
+    h.engine.stop(Instant::now()+Duration::from_secs(30));
+}
+
+/// T1、T2：共用 dispatcher，重探／重連不重複、恢復後重新武裝；文字 RX 不冒充事件。
+#[test]
+fn t1_t2_session_event_dispatch_and_persistent_latch() {
+    let h = harness(&["COM0"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.sp.set_hook(Arc::new(move |_| { tx.send(()).unwrap(); }));
+    for (name, event) in [("stall", "transport_stall"), ("recovered", "transport_recovered")] {
+        h.engine.rule_set(&rule_json(&format!(r#"{{"name":"{name}","kind":"session_event","pattern":{{"kind":"event","value":"{event}"}}}}"#))).unwrap();
+    }
+    h.engine.feed_session_event("COM0", "transport_stall").unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    for _ in 0..3 { h.engine.feed_session_event("COM0", "transport_stall").unwrap(); }
+    h.engine.feed_rx("COM0", b"transport_stall\n", 1);
+    h.engine.feed_session_event("COM0", "transport_recovered").unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    h.engine.feed_session_event("COM0", "transport_stall").unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
+    assert_eq!(h.sp.spawn_count(), 3);
+    // daemon 重啟沿用同一路徑，既有 STALL 不再進 dispatcher。
+    let platform = sw_pal::fakes::platform().fs(sw_pal::native().fs).clock(FakeClock::new()).handlers(h.sp.clone()).build();
+    let restarted = EventEngine::new(EngineDeps { events_dir: h.events_dir(), runtime_dir: h.dir.path().join("rt"), log_path: h.dir.path().join("events.ndjson"), bridge: h.bridge.clone(), queue_max: 1024, per_daemon_max: 8, platform: Arc::new(platform), warn: Arc::new(|_| {}) }).unwrap();
+    restarted.start().unwrap();
+    restarted.feed_session_event("COM0", "transport_stall").unwrap();
+    restarted.stop(Instant::now() + Duration::from_secs(30));
+    assert_eq!(h.sp.spawn_count(), 3);
+}
+
+/// T3：schema 與 RPC 使用同一份完整規則，各必填欄位刪除後一律拒絕。
+#[test]
+fn t3_required_rule_fields_match_schema_fixture() {
+    let h = harness(&["COM0"]);
+    let rule = loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json"));
+    h.engine.rule_set(&rule).unwrap();
+    for field in ["schema_version", "owner", "name", "kind", "selectors", "pattern", "handler"] {
+        let PyValue::Dict(mut incomplete) = rule.clone() else { unreachable!() };
+        incomplete.0.shift_remove(field);
+        assert!(h.engine.rule_set(&PyValue::Dict(incomplete)).is_err(), "{field}");
+    }
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
+}
+
+/// T2：首次 atomic_write 失敗不取得 latch，既有 actor 重試後 handler 恰執行一次。
+#[test]
+fn t2_first_persistence_failure_then_success_delivers_once() {
+    use sw_core::uart_bridge::RxObserver;
+    let h = harness(&["COM0"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.sp.set_hook(Arc::new(move |_| { tx.send(()).unwrap(); }));
+    h.engine.rule_set(&loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json"))).unwrap();
+    let latch = h.dir.path().join("rt/transport-stalls.json");
+    std::fs::create_dir(&latch).unwrap();
+    assert!(!h.engine.on_session_event("COM0", "transport_stall"));
+    std::fs::remove_dir(&latch).unwrap();
+    assert!(h.engine.on_session_event("COM0", "transport_stall"));
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    for _ in 0..3 { assert!(h.engine.on_session_event("COM0", "transport_stall")); }
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
+    assert_eq!(h.sp.spawn_count(), 1);
+}
+
+/// U7：第一次接收的通知決定跨越保存失敗與啟停仍不變。
+#[test]
+fn u7_retry_keeps_initial_enabled_decision() {
+    for initially_enabled in [false, true] {
+        let h = harness(&["COM0","COM1"]);
+        h.engine.rule_set(&loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json"))).unwrap();
+        if !initially_enabled { h.engine.com_disable("COM0").unwrap(); }
+        let latch = h.dir.path().join("rt/transport-stalls.json");
+        std::fs::create_dir(&latch).unwrap();
+        assert!(h.engine.feed_session_event("COM0", "transport_stall").is_err());
+        if initially_enabled { h.engine.com_disable("COM0").unwrap(); }
+        else { h.engine.com_enable("COM0").unwrap(); }
+        std::fs::remove_dir(&latch).unwrap();
+        h.engine.feed_session_event("COM0", "transport_stall").unwrap();
+        // 同一 matcher FIFO 的另一個 COM 作為完成屏障，避免 stop 丟掉尚未處理的測試事件。
+        let PyValue::Dict(mut barrier)=loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json")) else {unreachable!()};
+        barrier.insert("name",PyValue::from("barrier")); barrier.insert("selectors",PyValue::List(vec![PyValue::from("COM1")]));
+        h.engine.rule_set(&PyValue::Dict(barrier)).unwrap();
+        h.engine.feed_session_event("COM1","transport_stall").unwrap();
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !h.log().iter().any(|r|r.get("type")==Some(&PyValue::from("match_recorded")) && r.get("selector")==Some(&PyValue::from("COM1"))) {
+            assert!(Instant::now()<deadline,"matcher 屏障逾時"); std::thread::sleep(Duration::from_millis(5));
+        }
+        h.engine.stop(Instant::now() + Duration::from_secs(30));
+        assert_eq!(h.sp.spawn_count(), 1+usize::from(initially_enabled));
+    }
+}
+
+/// 經 actor 的雙事件佇列：恢復尚未成為隊首時，啟停決定就必須固定。
+#[test]
+fn queued_recovery_keeps_decision_before_stall_persistence_recovers() {
+    use sw_core::{mailbox::ControlEvent, session_core::SessionRequest};
+    for initially_enabled in [true, false] {
+        let mut h = harness(&["COM0", "COM1"]);
+        let rule = include_str!("../../../tests/fixtures/i233-session-event-rule.json");
+        h.engine.rule_set(&loads(rule)).unwrap();
+        h.engine.rule_set(&loads(&rule.replace("\"stall\"", "\"recovery\"")
+            .replace("transport_stall", "transport_recovered"))).unwrap();
+        if !initially_enabled { h.engine.com_disable("COM0").unwrap(); }
+        let engine = Arc::new(h.engine);
+        let mut actor = support::CoreHarness::new(support::SHELL_NO_PROBE_PROFILE);
+        actor.core.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
+        actor.to_attached(None);
+        actor.session_event_observer = Some(engine.clone());
+        let latch = h.dir.path().join("rt/transport-stalls.json");
+        std::fs::create_dir(&latch).unwrap();
+        actor.rpc(SessionRequest::EmitSessionEventForTest).unwrap();
+        actor.rx(b"recovered\n");
+        if initially_enabled { engine.com_disable("COM0").unwrap(); }
+        else { engine.com_enable("COM0").unwrap(); }
+        std::fs::remove_dir(&latch).unwrap();
+        // 第一次重試交付 STALL；下一個 actor 事件才交付恢復，保持正式順序。
+        actor.feed(ControlEvent::Tick);
+        actor.feed(ControlEvent::Tick);
+        // 同 matcher FIFO 的屏障，確認兩筆事件已處理後才停 worker。
+        let barrier = rule.replace("\"stall\"", "\"barrier\"").replace("COM0", "COM1");
+        engine.rule_set(&loads(&barrier)).unwrap();
+        engine.feed_session_event("COM1", "transport_stall").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = std::fs::read_to_string(h.dir.path().join("events.ndjson")).unwrap();
+            if log.lines().any(|line| { let v=loads(line); v.get("type")==Some(&PyValue::from("match_recorded")) && v.get("selector")==Some(&PyValue::from("COM1")) }) { break; }
+            assert!(Instant::now() < deadline, "matcher 屏障逾時");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.stop(Instant::now() + Duration::from_secs(30));
+        let log = std::fs::read_to_string(h.dir.path().join("events.ndjson")).unwrap();
+        for name in ["stall", "recovery"] {
+            let id = format!("ops.{name}");
+            let matches = log.lines().map(loads).filter(|v| v.get("type")==Some(&PyValue::from("match_recorded")) && v.get("rule_id")==Some(&PyValue::from(id.clone()))).count();
+            assert_eq!(matches, usize::from(initially_enabled), "{id} 首次通知決定遺失：{log}");
+            let completed = log.lines().map(loads).filter(|v| v.get("type")==Some(&PyValue::from("fire_completed")) && v.get("rule_id")==Some(&PyValue::from(id.clone()))).count();
+            assert_eq!(completed, usize::from(initially_enabled), "{id} handler 次數錯誤：{log}");
+        }
+    }
+}
+
+#[test]
+fn u7_time_coercion_shared_schema_cases() {
+    let h = harness(&["COM0"]);
+    let cases = loads(include_str!("../../../tests/fixtures/i233-time-coercion.json"));
+    for case in cases.as_array().unwrap() {
+        let PyValue::Dict(mut rule) = loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json")) else { unreachable!() };
+        for (field,accepted) in [("timeout_ms","accepted"),("cooldown_ms","cooldown_accepted")] {
+            let mut candidate=rule.clone(); candidate.insert(field,case.get("value").unwrap().clone());
+            assert_eq!(h.engine.rule_set(&PyValue::Dict(candidate)).is_ok(), case.get(accepted)==Some(&PyValue::Bool(true)), "{field}: {case:?}");
+        }
+    }
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
 }

@@ -723,7 +723,7 @@ fn s1m241_assessment_restart_after_unreachable_is_reported() {
     let daemon_code = dict_field(&result, "daemon_code");
     assert_eq!(str_field(&daemon_code, "action"), "restarted");
     assert_eq!(str_field(&daemon_code, "after"), "unreachable");
-    assert_eq!(t.rpc().request_count(&endpoint, "health.ping"), 22);
+    assert_eq!(t.rpc().request_count(&endpoint, "health.ping"), 205); // C8 Y1：含既有的首次查詢。
     assert_eq!(t.rpc().request_count(&endpoint, "mcu.status"), 1);
     assert!(t
         .calls()
@@ -865,10 +865,12 @@ fn s1m241_failure_after_unreachable_preserves_python_stderr_and_exit_zero() {
         Some(hint),
         &format!("{hint}\n"),
     );
-    assert_eq!(t.rpc().request_count(&endpoint, "health.ping"), 22);
+    assert_eq!(t.rpc().request_count(&endpoint, "health.ping"), 205); // C8 Y1：含既有的首次查詢。
     assert_eq!(t.clock().elapsed(), Duration::from_secs(10));
-    assert_eq!(t.clock().sleeps_s().len(), 20);
-    assert!(t.clock().sleeps_s().iter().all(|sleep| *sleep == 0.5));
+    let mut expected = vec![0.005, 0.01, 0.02, 0.04];
+    expected.extend(vec![0.05; 198]);
+    expected.push(0.025);
+    assert_eq!(t.clock().sleeps_s(), expected); // C8 Y1：期限仍為十秒。
 }
 
 #[test]
@@ -912,8 +914,8 @@ fn s1m241_failure_retries_unreachable_then_reports_match() {
     assert_eq!(str_field(&daemon_code, "daemon"), "deadbeef0001");
     assert_eq!(str_field(&daemon_code, "installed"), "a1b2c3d4e5f6");
     assert_eq!(t.rpc().request_count(&endpoint, "health.ping"), 3);
-    assert_eq!(t.clock().elapsed(), Duration::from_millis(500));
-    assert_eq!(t.clock().sleeps_s(), vec![0.5]);
+    assert_eq!(t.clock().elapsed(), Duration::from_millis(5)); // C8 Y1
+    assert_eq!(t.clock().sleeps_s(), vec![0.005]); // C8 Y1
 }
 
 #[test]
@@ -3122,7 +3124,7 @@ fn s1m241_verify_restart_fingerprint() {
     });
     assert_eq!(
         temporarily_unavailable.clock().elapsed(),
-        Duration::from_millis(500)
+        Duration::from_millis(5) // C8 Y1
     );
     assert_eq!(temporarily_unavailable.rpc().timeouts_s(), vec![0.5, 0.5]);
 
@@ -3177,13 +3179,11 @@ fn s1m241_verify_restart_fingerprint() {
         );
     });
     assert_eq!(unreachable.clock().elapsed(), Duration::from_secs(10));
-    assert_eq!(unreachable.clock().sleeps_s().len(), 20);
-    assert!(unreachable
-        .clock()
-        .sleeps_s()
-        .iter()
-        .all(|sleep| *sleep == 0.5));
-    assert_eq!(unreachable.rpc().timeouts_s().len(), 21);
+    let mut expected_sleeps = vec![0.005, 0.01, 0.02, 0.04];
+    expected_sleeps.extend(std::iter::repeat_n(0.05, 198));
+    expected_sleeps.push(0.025);
+    assert_eq!(unreachable.clock().sleeps_s(), expected_sleeps);
+    assert_eq!(unreachable.rpc().timeouts_s().len(), 204);
     assert!(unreachable
         .rpc()
         .timeouts_s()
@@ -3291,7 +3291,7 @@ fn s1m_c1_verify_reresolves_endpoint_each_poll() {
             "match"
         );
     });
-    assert_eq!(t.clock().elapsed(), Duration::from_millis(500));
+    assert_eq!(t.clock().elapsed(), Duration::from_millis(5)); // C8 Y1
     assert_eq!(t.rpc().request_count(&old_endpoint, "health.ping"), 1);
     assert_eq!(t.rpc().request_count(&canonical, "health.ping"), 1);
 }

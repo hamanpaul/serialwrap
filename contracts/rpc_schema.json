@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
-  "x-catalog-revision": 23,
+  "x-catalog-revision": 25,
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -141,6 +141,12 @@
     },
     "SessionPublic": {
       "type": "object",
+      "x-order-stale-suffix": ["stale", "stale_reason"],
+      "x-order-note": "x-order 保留正常列與 Python 基線順序；Rust session.list 未回應列在最後追加 x-order-stale-suffix，未知的可空欄位為 null。",
+      "dependentRequired": {
+        "stale": ["stale_reason"],
+        "stale_reason": ["stale"]
+      },
       "x-order": [
         "session_id",
         "profile",
@@ -514,6 +520,16 @@
             "integer",
             "null"
           ]
+        },
+        "stale": {
+          "type": "boolean",
+          "const": true,
+          "x-conditional": "僅 Rust session.list 在期限內未取得符合登記身分的 actor 回覆時出現；正常回覆不出現"
+        },
+        "stale_reason": {
+          "type": "string",
+          "enum": ["actor_unresponsive"],
+          "x-conditional": "與 stale: true 同時出現；整列目前狀態未知，不能授權 READY 或閒置操作"
         },
         "console_endpoint": {
           "type": [
@@ -1256,6 +1272,163 @@
           "type": "string"
         }
       }
+    },
+    "SessionEventRule": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "kind": {
+          "const": "session_event"
+        },
+        "pattern": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "event"
+            },
+            "value": {
+              "enum": [
+                "transport_stall",
+                "transport_recovered"
+              ]
+            },
+            "flags": {
+              "const": ""
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        "scope": {
+          "const": "spontaneous"
+        },
+        "owner": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,64}$"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,64}$"
+        },
+        "selectors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "handler": {
+          "type": "object",
+          "oneOf": [
+            {
+              "required": [
+                "exec"
+              ],
+              "properties": {
+                "exec": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "shell": {
+                  "type": [
+                    "null",
+                    "string"
+                  ],
+                  "maxLength": 0
+                }
+              }
+            },
+            {
+              "required": [
+                "shell"
+              ],
+              "properties": {
+                "shell": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "exec": {
+                  "type": [
+                    "null",
+                    "array"
+                  ],
+                  "maxItems": 0
+                }
+              }
+            }
+          ]
+        },
+        "level": {
+          "enum": [
+            "CRITL",
+            "ENMR",
+            "ERR",
+            "INFO",
+            "NOTYS",
+            "WARN"
+          ]
+        },
+        "max_fires": {
+          "type": [
+            "integer",
+            "boolean",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cooldown_ms": {
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": -1
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "pattern": "(?:^\\s*\\+?(?![0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰_]*\\s*$)\\d(?:_?\\d)*\\s*$)|(?:^\\s*[+-]?[0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰](?:_?[0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰])*\\s*$)"
+            }
+          ],
+          "x-coercion": "int(value)；timeout_ms > 0，cooldown_ms >= 0；與 rule_set 共用案例"
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 1
+            },
+            {
+              "type": "boolean",
+              "const": true
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\+?(?![0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰_]*\\s*$)\\d(?:_?\\d)*\\s*$"
+            }
+          ],
+          "x-coercion": "int(value)；timeout_ms > 0，cooldown_ms >= 0；與 rule_set 共用案例"
+        }
+      },
+      "required": [
+        "schema_version",
+        "owner",
+        "name",
+        "kind",
+        "selectors",
+        "pattern",
+        "handler"
+      ],
+      "x-note": "其餘 owner/name/selectors/handler、逾時、停用、max_fires/cooldown 沿用既有規則。舊種類完全不變；0.5.2 拒絕新種類。"
     }
   },
   "x-methods": {
@@ -3063,7 +3236,8 @@
       "status": "EXISTING",
       "source": "sw_core/service.py:1133-1172 → event_engine/engine.py（整個 params 即規則物件）",
       "x-notes": {
-        "x-params-mode": "whole_object: params or {} 即規則物件，無個別欄位轉型"
+        "x-params-mode": "whole_object: params or {} 即規則物件，無個別欄位轉型",
+        "session_event": "Rust 0.5.3 新增種類，擴充 schema 見 #/$defs/SessionEventRule；只接受兩個精確事件名稱。"
       }
     },
     "event.tail": {
@@ -3536,6 +3710,9 @@
           "mirror_path",
           "wal",
           "limits",
+          "profile_generation",
+          "profile_loaded_at",
+          "profile_refs",
           "warnings",
           "multi_open",
           "foreign_holders",
@@ -3858,6 +4035,36 @@
             ],
             "additionalProperties": false,
             "x-note": "僅 allowlist 生效時出現（SC-19，OD-11）且位於 multi_open_detail 之後；env（SERIALWRAP_TEST_DEVICE_ALLOWLIST）優先於 config（windows.test_device_allowlist）；被拒時 daemon 不啟動（TEST_DEVICE_ALLOWLIST_REJECTED，exit 2）"
+          },
+          "profile_generation": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "profile_loaded_at": {
+            "type": "string"
+          },
+          "profile_refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "mtime_ns": {
+                  "type": "integer"
+                },
+                "digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "path",
+                "mtime_ns",
+                "digest"
+              ]
+            }
           }
         },
         "required": [
@@ -8774,6 +8981,138 @@
       "selector_chain": null,
       "status": "EXISTING",
       "source": "sw_core/service.py:1045-1046 → wal.py:242-253"
+    },
+    "daemon.reload": {
+      "params": {},
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "profile_generation": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "profile_loaded_at": {
+            "type": "string"
+          },
+          "profile_refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "mtime_ns": {
+                  "type": "integer"
+                },
+                "digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "path",
+                "mtime_ns",
+                "digest"
+              ]
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "profile_generation",
+          "profile_loaded_at",
+          "profile_refs"
+        ],
+        "x-order": [
+          "ok",
+          "profile_generation",
+          "profile_loaded_at",
+          "profile_refs"
+        ]
+      },
+      "errors": [
+        "PROFILE_RELOAD_INVALID",
+        "PROFILE_RELOAD_CONFLICT"
+      ],
+      "error_order": [
+        "PROFILE_RELOAD_INVALID",
+        "PROFILE_RELOAD_CONFLICT"
+      ],
+      "side_effects": [
+        {
+          "what": "整批交換 profile 設定；必要時新增 DETACHED 的 target",
+          "when": "on_success",
+          "idempotent": true
+        }
+      ],
+      "retryable_readonly": false,
+      "blocking": true,
+      "long_timeout": false,
+      "selector_chain": null,
+      "status": "IMPLEMENTED",
+      "source": "crates/sw-core/src/profile_reload_manager.rs:55",
+      "x-note": "只有 Rust 0.5.3 起提供（SC-42，issue 182）；Python 0.4.x 沒有此方法。重讀不送 TX、不斷線；config.yaml 不在範圍。失敗時不交換設定：INVALID 帶 file 與 reason，CONFLICT 帶 conflicts[{session,reason,files}]。"
+    },
+    "event.test": {
+      "params": {
+        "selector": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "transport_stall",
+            "transport_recovered"
+          ]
+        }
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "selector": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "matched_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "selector",
+          "event",
+          "matched_rules"
+        ]
+      },
+      "errors": [
+        "INVALID_ARGS"
+      ],
+      "error_order": [
+        "INVALID_ARGS"
+      ],
+      "side_effects": [],
+      "retryable_readonly": false,
+      "blocking": false,
+      "long_timeout": false,
+      "selector_chain": "selector",
+      "status": "IMPLEMENTED",
+      "source": "crates/sw-daemon/src/service.rs::event_rpc",
+      "x-notes": {
+        "preview": "只比對種類、事件名稱、selector；不消耗計數、不執行 handler，不套用執行期 gate"
+      }
     }
   },
   "x-pending": []

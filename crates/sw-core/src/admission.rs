@@ -127,6 +127,7 @@ struct GateInner {
     tickets: BTreeMap<u64, (String, Option<String>)>,
     flags: BTreeMap<String, BTreeSet<AdmissionFlag>>,
     next_seq: u64,
+    changes: Vec<crossbeam_channel::Sender<()>>,
     frozen: bool,
     token: Option<String>,
     /// 只記錄由 `freeze_if_idle` 新建立之凍結的 token；`freeze()` 建立或接手者不計入。
@@ -208,6 +209,22 @@ impl AdmissionGate {
         Instant::now()
     }
 
+    /// J1：容量一的獨立訂閱；必須先訂閱，再讀取狀態，最後等待。
+    pub fn subscribe_changes(&self) -> crossbeam_channel::Receiver<()> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.lock().changes.push(tx);
+        rx
+    }
+
+    fn notify_changes_locked(g: &mut GateInner) {
+        g.changes.retain(|tx| !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(_))));
+    }
+
+    /// 義務與閘門共用通知來源；呼叫時義務的狀態變更已完成。
+    pub(crate) fn notify_delivery_change(&self) {
+        Self::notify_changes_locked(&mut self.lock());
+    }
+
     /// 是否已凍結（shutdown 或交接）。
     pub fn frozen(&self) -> bool {
         self.lock().frozen
@@ -268,6 +285,7 @@ impl AdmissionGate {
             g.token = Some(new_token());
         }
         self.handoff_settled.notify_all();
+        Self::notify_changes_locked(&mut g);
     }
 
     /// 撤銷由 `freeze_if_idle` 新建立、token 相符的凍結；其餘情形不動作並回 false。
@@ -287,6 +305,7 @@ impl AdmissionGate {
             g.frozen_intervals.push((since, now));
         }
         self.handoff_settled.notify_all();
+        Self::notify_changes_locked(&mut g);
         true
     }
 
@@ -321,6 +340,7 @@ impl AdmissionGate {
             g.frozen_intervals.push((since, now));
         }
         self.handoff_settled.notify_all();
+        Self::notify_changes_locked(&mut g);
         true
     }
 
@@ -341,6 +361,7 @@ impl AdmissionGate {
                 }
             }
             self.handoff_settled.notify_all();
+            Self::notify_changes_locked(&mut g);
             let token = g.token.get_or_insert_with(new_token).clone();
             return FreezeOutcome::Frozen { token, created: false };
         }
@@ -380,6 +401,7 @@ impl AdmissionGate {
         // Open -> Pending：記下 pending_since
         let now = self.now();
         g.pending_since = Some(now);
+        Self::notify_changes_locked(&mut g);
         FreezeOutcome::Frozen { token, created: true }
     }
 

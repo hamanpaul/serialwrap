@@ -1,4 +1,6 @@
 //! RPC client（白名單重試、退避、TIMEOUT 探測）測試：P3-T13 紅燈階段。
+mod common;
+
 use std::time::Duration;
 
 use sw_cli::client::{rpc_call, sock_timeout, ClientCrash};
@@ -34,14 +36,22 @@ fn whitelist_method_retries_socket_error_with_backoff() {
 
 #[test]
 fn non_whitelist_never_retries() {
-    // Method::known() 扣掉 11 個白名單＝44 個方法（含 daemon.handoff_stop）× 三種 transient 失敗；每種都只能 connect 一次
+    // 由權威契約取得非白名單集合（含 issue 182 的 reload、SC-43 的 event.test），逐一驗證三種 transient 失敗只連線一次。
     let wl = sw_proto::constants::RETRYABLE_READONLY_METHODS;
     let methods: Vec<&str> = sw_proto::rpc_types::Method::known()
         .iter()
         .copied()
         .filter(|m| !wl.contains(m))
         .collect();
-    assert_eq!(methods.len(), 44);
+    let schema_path = common::data_root().join("contracts/rpc_schema.json");
+    let schema = sw_proto::pyjson::loads(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
+    let PyValue::Dict(schema) = schema else { panic!("RPC 契約須為 object") };
+    let Some(PyValue::Dict(declared)) = schema.get("x-methods") else {
+        panic!("RPC 契約缺少方法集合")
+    };
+    let expected: std::collections::BTreeSet<_> = declared.0.keys()
+        .map(String::as_str).filter(|m| !wl.contains(m)).collect();
+    assert_eq!(methods.iter().copied().collect::<std::collections::BTreeSet<_>>(), expected);
     for m in methods {
         for (kind, conn_step) in [
             (

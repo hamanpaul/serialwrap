@@ -1,0 +1,44 @@
+usage: serialwrap event
+       [-h]
+       <command> ...
+
+event-trigger 規則註冊表與
+matcher 控制：新增／刪除／列舉／啟用停
+用規則與檢視觸發紀錄。
+
+positional arguments:
+  <command>
+    add
+    從 JSON 檔註冊或更新一條規則
+    rm
+    依 id 刪除一條規則
+    list
+    列出規則（可依
+    selector／owner 過濾）
+    show
+    依 id 顯示單一規則內容
+    enable
+    啟用指定 selector 的規則
+    matcher
+    disable
+    停用指定 selector 的規則
+    matcher
+    status
+    顯示 matcher 狀態（可依
+    selector 過濾）
+    reset
+    重設規則計數／狀態（--rule-id
+    或 --selector 擇一）
+    reload
+    重新載入規則註冊表
+    tail
+    檢視規則觸發紀錄（可依 rule-
+    id／selector 過濾）
+    test
+    預覽 session 事件比對，不執行
+    handler
+
+options:
+  -h, --help
+    show this help
+    message and exit

@@ -548,6 +548,8 @@ fn legacy_k_relaunch_inside_stability_window_is_not_stopped() {
     let waited = match legacy.get_key("waited_ms") { Some(PyValue::Int(PyInt::Small(ms))) => *ms, other => panic!("{other:?}") };
     assert!(waited >= 9_000, "重拉後必須重新計穩定窗：{waited}");
     assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 2);
+    assert_eq!(t.clock().sleeps_s().iter().filter(|sleep| **sleep == 0.005).count(), 2,
+        "Y1：再次送出停止後，退避必須重新從 5 ms 起算");
 }
 
 /// 2026-11-06 實機的掃描形狀：`systemd --user`（fd 目錄可讀、條目全部 PermissionDenied）與 `(sd-pam)`（fd 目錄讀不到）。
@@ -1098,4 +1100,14 @@ fn s1_f3c66b4_2_recover_reinterrupted_after_target_hold_completes() {
     assert!(recovered.ok, "{recovered:?}");
     assert!(t.journal_json().is_none());
     assert_eq!(t.service().hold_state_now(), HoldState::NotHeld);
+}
+
+#[test]
+fn y1_legacy_stop_polls_immediately_with_five_ms_backoff() {
+    let t = legacy_on_demand_install();
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(rc, 0, "{out}");
+    let sleeps = t.clock().sleeps_s();
+    assert_eq!(&sleeps[..4], &[0.005, 0.01, 0.02, 0.04], "Y1：舊版 daemon 結束等待也使用退避");
+    assert!(t.clock().elapsed() >= std::time::Duration::from_secs(5), "Y6：原穩定窗口不得縮短");
 }

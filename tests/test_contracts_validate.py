@@ -1237,3 +1237,52 @@ def test_real_repo_contract_check_passes():
     out = json.loads(proc.stdout)
     assert proc.returncode == 0, json.dumps(out["findings"], ensure_ascii=False, indent=1)
     assert out["ok"] is True
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("reference", ['ErrorCode::OnlyRust.as_str()', '"ONLY_RUST"'])
+def test_c04_rust_only_requires_reference_in_declared_rust_source(tmp_path, reference):
+    _make_repo(tmp_path, codes=[_code("ONLY_RUST", rust_only=True, sources=["crates/emit.rs:1"])])
+    source = tmp_path / "crates/emit.rs"
+    source.parent.mkdir()
+    source.write_text(f"fn emit() {{ let code = {reference}; }}\n", encoding="utf-8")
+    cat, res = _context(tmp_path)
+    assert cat.error_codes[0].rust_only is True
+    assert _find(_load("validate").check_catalog_against_emissions(cat, res, tmp_path), "C04") == []
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("sources,text", [
+    ([], '"ONLY_RUST"'),
+    (["crates/missing.rs:1"], '"ONLY_RUST"'),
+    (["pkg/emit.py:1"], '"ONLY_RUST"'),
+    (["crates/emit.rs:1"], '// ONLY_RUST\n/* ErrorCode::OnlyRust */'),
+    (["crates/emit.rs:1"], 'ErrorCode::OnlyRustOther'),
+    (["../outside.rs:1"], '"ONLY_RUST"'),
+])
+def test_c04_rust_only_missing_reference_fails(tmp_path, sources, text):
+    _make_repo(tmp_path, codes=[_code("ONLY_RUST", rust_only=True, sources=sources)])
+    source = tmp_path / "crates/emit.rs"
+    source.parent.mkdir()
+    source.write_text(text, encoding="utf-8")
+    cat, res = _context(tmp_path)
+    hits = _find(_load("validate").check_catalog_against_emissions(cat, res, tmp_path), "C04")
+    assert [f.subject for f in hits] == ["ONLY_RUST"]
+
+
+@pytest.mark.memory_only
+def test_c04_rust_only_false_keeps_python_emission_requirement(tmp_path):
+    _make_repo(tmp_path, codes=[_code("ONLY_RUST", rust_only=False, sources=["crates/emit.rs:1"])])
+    source = tmp_path / "crates/emit.rs"
+    source.parent.mkdir()
+    source.write_text('"ONLY_RUST"', encoding="utf-8")
+    cat, res = _context(tmp_path)
+    hits = _find(_load("validate").check_catalog_against_emissions(cat, res, tmp_path), "C04")
+    assert [f.subject for f in hits] == ["ONLY_RUST"]
+
+
+@pytest.mark.memory_only
+def test_rust_only_field_rejects_non_boolean(tmp_path):
+    _make_repo(tmp_path, codes=[_code("ONLY_RUST", rust_only="true")])
+    with pytest.raises(_load("catalog").CatalogError, match="rust_only"):
+        _context(tmp_path)

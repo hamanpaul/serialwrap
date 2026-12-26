@@ -1,0 +1,14 @@
+usage: serialwrap daemon [-h] <command> ...
+
+管理 serialwrap daemon 行程：啟動、停止、重啟與查詢執行狀態。
+
+positional arguments:
+  <command>
+    start     啟動 daemon（--foreground 可前景執行；systemd 模式重導 service start）
+    stop      停止執行中的 daemon
+    restart   重啟 daemon（systemd 模式重導 service restart）
+    status    顯示 daemon 狀態（pid／sessions／devices／log 路徑／多開偵測 multi_open）
+    reload    不斷線重讀 profile YAML（不含 config.yaml）；現有連線下次 clear／離線 attach 才套用
+
+options:
+  -h, --help  show this help message and exit
