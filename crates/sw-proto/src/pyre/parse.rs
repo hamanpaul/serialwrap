@@ -560,6 +560,9 @@ impl Parser<'_> {
                 self.pos += 1;
                 let name_pos = self.pos;
                 let name = self.read_until(')');
+                if name.is_empty() {
+                    return Err(self.error("missing group name", Some(name_pos)));
+                }
                 if self.peek() != Some(')') {
                     return Err(self.error("missing ), unterminated name", Some(name_pos)));
                 }
@@ -599,6 +602,9 @@ impl Parser<'_> {
         self.pos += 1; // 條件式的第二個左括號
         let group_pos = self.pos;
         let group_text = self.read_until(')');
+        if group_text.is_empty() {
+            return Err(self.error("missing group name", Some(group_pos)));
+        }
         if self.peek() != Some(')') {
             return Err(self.error("missing ), unterminated name", Some(group_pos)));
         }

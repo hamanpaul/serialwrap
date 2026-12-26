@@ -1390,7 +1390,8 @@ fn last_idx_col(chars: &[char], idx: usize) -> usize {
 pub(super) fn build_document(text: &str) -> Result<YValue, YamlError> {
     // YAML 1.1 的原始 NEL 是換行；跳脫的 `\N` 仍由 scalar constructor 保留。
     let normalized: std::borrow::Cow<'_, str> = if text.contains('\u{85}') {
-        text.replace('\u{85}', "\n").into()
+        // 先合併原始 CRLF，再轉換單獨 CR 與 NEL，避免 CR＋NEL 意外變成 CRLF。
+        text.replace("\r\n", "\n").replace(['\r', '\u{85}'], "\n").into()
     } else {
         text.into()
     };
