@@ -1791,7 +1791,8 @@ pub fn teardown_hub(hub: &sw_core::human_console::hub::HubHandle) {
     }
 }
 
-const RIG_WAIT: Duration = Duration::from_secs(5);
+/// v053 RX brief：實時逾時僅作失敗保護，至少 30 秒；正向同步仍依明確事件與假時鐘。
+const RIG_WAIT: Duration = Duration::from_secs(30);
 /// [`RigDeadline`] 讀取進展鍵、以及同步請求等待回覆的切片長度。
 const RIG_PROGRESS_POLL: Duration = Duration::from_millis(20);
 
