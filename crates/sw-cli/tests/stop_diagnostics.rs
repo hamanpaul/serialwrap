@@ -250,3 +250,20 @@ fn w3_failed_stop_with_unknown_pid_explicitly_degrades() {
     assert!(err.contains("未知"));
     assert!(!err.contains("再送 SIGKILL 無效"));
 }
+
+#[test]
+fn w4_failed_stop_does_not_add_systemctl_query_or_timeout() {
+    // 使用真 PAL＋假命令執行器，避免 FakeServiceCtl 掩蓋 MainPID 額外的五秒等待。
+    let mut t = TestEnv::posix()
+        .with_supervisor_state("systemd-user", true, true)
+        .with_command_raw(
+            &["systemctl", "--user", "stop", "serialwrap"],
+            1, b"", b"stop timed out\n",
+        );
+    t.use_real_service();
+    let root = fixture("D (disk sleep)", "0000000000000100");
+    let (rc, _, _) = run(&t, &root, &["service", "stop"]);
+    assert_eq!(rc, 2);
+    assert_eq!(t.calls(), vec![vec!["systemctl", "--user", "stop", "serialwrap"]]);
+    assert_eq!(t.sysenv_timeouts(), vec![None]);
+}
