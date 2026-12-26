@@ -96,6 +96,7 @@ fn i2_i4_i5_i6_i7_matcher_empty_rules_add_feed_and_stop() {
     let worker = MatcherWorker::start(vec![], ctx.clone(), 8).unwrap();
     assert_eq!(recv(&waits), None, "I2／I4／I7：無規則時不可輪詢");
     worker.replace_rules(vec![matcher_ctx::rule_contains("x", &["ALL"])]).unwrap();
+    recv(&waits); // 先收完規則更新的喚醒，下一筆等待回報才代表此行求值完成。
     let t = Instant::now();
     worker.feed_line("COM0", "x".into(), 1);
     recv(&waits); // 回到等待必定已完成此行的求值。
