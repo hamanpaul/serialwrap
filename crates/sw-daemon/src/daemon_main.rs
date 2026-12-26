@@ -1682,7 +1682,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     hooks.trace(Stage::BootstrapAttach);
     manager.bootstrap_attach(); // P1 DF-14：bootstrap 在 watcher.start 之前
     hooks.trace(Stage::WatcherStart);
-    let watcher = DeviceWatcher::start_with_baseline(src, WATCHER_POLL, manager.watcher_sender(), p.clock.clone(), initial);
+    let watcher = DeviceWatcher::start_with_maintenance(src, WATCHER_POLL, manager.watcher_sender(), p.clock.clone(), initial, Some(manager.watcher_maintenance()));
     let code_identity = load_code_identity(&p, &env, &paths);
     // P8 Task 10：bootstrap attach 與 watcher 啟動之後才開 `/dev/ttyMCU`（Python `service.start()` 尾端
     // `_flash_endpoint.start()`）；`caps.flash_endpoint=false` 回 `Ok(None)`。start 失敗（PTY／raw／link）→ exit 1
@@ -1721,10 +1721,12 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     svc.attach_flash(flash.0.clone());
     // P8 Task 14：flash sync-probe 與 RPC 分派共用 Service 的 admission 邊界（T9 裁決：sync-probe 的 ticket 屬本 Task）。
     flash_coord.set_admission(svc.admission().clone());
-    // 先取得停止通知；若 listener 用掉最後一個描述元，也不會在 bind 後 panic 或留下 UDS。
-    // 通知與 bind 共用既有啟動失敗收尾，尚未 bind 時不會建立 socket 路徑。
-    let (stop_accept, listener) = match RpcStopAccept::try_new().and_then(|stop| {
-        p.rpc_listen.bind(&ep, &listen_options(&*p.env)).map(|listener| (stop, listener))
+    // J8：正式 endpoint 先保留，避免 Windows 通知的臨時埠占用指定 RPC 埠。
+    let (stop_accept, listener) = match p.rpc_listen.bind(&ep, &listen_options(&*p.env)).and_then(|listener| {
+        match RpcStopAccept::try_new() {
+            Ok(stop) => Ok((stop, listener)),
+            Err(error) => { listener.close(); Err(error) }
+        }
     }) {
         Ok(pair) => pair,
         Err(e) => {

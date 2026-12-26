@@ -45,8 +45,8 @@ fn j10_missing_directories_create_remove_retarget_and_recreate() {
     symlink(&a, byid.join("dut")).unwrap();
     delta(&rx, Some(&a));
     // 原子改指，同名仍必須產生 changed Delta。
-    symlink(&b, byid.join("next")).unwrap();
-    std::fs::rename(byid.join("next"), byid.join("dut")).unwrap();
+    symlink(&b, dir.path().join("next")).unwrap();
+    std::fs::rename(dir.path().join("next"), byid.join("dut")).unwrap();
     delta(&rx, Some(&b));
     std::fs::remove_file(byid.join("dut")).unwrap();
     delta(&rx, None);
@@ -86,5 +86,85 @@ fn j11_rapid_events_always_scan_after_last_event() {
             if snapshot.iter().any(|(id, _)| id.ends_with("/last")) { break; }
         }
     }
+    handle.stop();
+}
+
+fn wait_duration(rx: &Receiver<(&'static str, Option<Duration>)>, expected: Duration) {
+    loop {
+        let (name, duration) = rx.recv_timeout(GUARD).unwrap();
+        if name == "device-watcher" { assert_eq!(duration, Some(expected)); return; }
+    }
+}
+
+#[test]
+fn j10_watch_failure_keeps_one_second_poll_and_stop_notification() {
+    struct FailingWatch(PosixDeviceSource);
+    impl DeviceSource for FailingWatch {
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> {
+            inotify::FAIL_INIT.with(|flag| flag.set(true));
+            self.0.watch_dirs()
+        }
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { self.0.scan() }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    std::fs::create_dir(&byid).unwrap();
+    let file = dir.path().join("dut");
+    std::fs::write(&file, "a").unwrap();
+    let clock = FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, rx) = bounded(32);
+    let handle = DeviceWatcher::start(Box::new(FailingWatch(PosixDeviceSource::new(vec![byid.clone()], None))), Duration::from_secs(1), tx, clock.clone());
+    tick(&rx);
+    wait_duration(&waits, Duration::from_secs(1));
+    symlink(&file, byid.join("link")).unwrap();
+    clock.advance(Duration::from_millis(999));
+    wait_duration(&waits, Duration::from_millis(1));
+    assert!(rx.try_recv().is_err(), "未到一秒不得掃描");
+    clock.advance(Duration::from_millis(1));
+    delta(&rx, Some(&file));
+    handle.stop();
+}
+
+#[test]
+fn j11_rejected_event_retries_at_one_second_without_new_filesystem_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    std::fs::create_dir(&byid).unwrap();
+    let file = dir.path().join("dut");
+    std::fs::write(&file, "a").unwrap();
+    symlink(&file, byid.join("link")).unwrap();
+    let clock = FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, rx) = bounded(32);
+    let handle = DeviceWatcher::start(Box::new(PosixDeviceSource::new(vec![byid], None)), Duration::from_secs(1), tx, clock.clone());
+    match rx.recv_timeout(GUARD).unwrap() {
+        WatcherEvent::Delta { ack, .. } => ack.unwrap().send(false).unwrap(),
+        e => panic!("應先收到 Delta：{e:?}"),
+    }
+    tick(&rx);
+    wait_duration(&waits, Duration::from_secs(1));
+    clock.advance(Duration::from_secs(1));
+    delta(&rx, Some(&file));
+    handle.stop();
+}
+
+#[test]
+fn j10_ancestor_move_and_recreation_rearms_before_final_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let serial = dir.path().join("serial");
+    let byid = serial.join("by-id");
+    std::fs::create_dir_all(&byid).unwrap();
+    let file = dir.path().join("dut");
+    std::fs::write(&file, "a").unwrap();
+    symlink(&file, byid.join("old")).unwrap();
+    let (tx, rx) = bounded(32);
+    let handle = DeviceWatcher::start(Box::new(PosixDeviceSource::new(vec![byid.clone()], None)), Duration::from_secs(1), tx, FakeClock::at(0, 0));
+    delta(&rx, Some(&file));
+    std::fs::rename(&serial, dir.path().join("moved")).unwrap();
+    delta(&rx, None);
+    std::fs::create_dir_all(&byid).unwrap();
+    symlink(&file, byid.join("new")).unwrap();
+    delta(&rx, Some(&file));
     handle.stop();
 }

@@ -284,21 +284,7 @@ impl RpcListener for NativeListener {
 fn native_server() -> (RpcServer, u16, mpsc::Receiver<()>) {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let listener = sw_pal::native()
-        .rpc_listen
-        .bind(
-            &sw_pal::traits::EndpointSpec::Tcp {
-                host: "127.0.0.1".into(),
-                port,
-            },
-            &sw_pal::traits::ListenOptions {
-                mode: 0o600,
-                group: None,
-                ensure_dir_mode: None,
-            },
-        )
-        .unwrap();
+    let listener = sw_pal::rpc_transport::from_bound_tcp_for_test(probe).unwrap();
     let (tx, rx) = mpsc::channel();
     let server = RpcServer::start(
         Box::new(NativeListener {
@@ -371,9 +357,15 @@ fn r5_stop_interrupts_resource_error_backoff() {
     let server = RpcServer::start(Box::new(Fail(tx)), Arc::new(Echo));
     // pending 鎖內的事件證明退避已登記；stop 通知不能從檢查與等待間漏掉。
     rx.recv_timeout(GUARD).unwrap();
-    let started = Instant::now();
-    assert!(server.stop(GUARD));
-    assert!(started.elapsed() < Duration::from_millis(50));
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let stopped = server.stop(GUARD);
+        let _ = done.send((stopped, started.elapsed()));
+    });
+    let (stopped, elapsed) = finished.recv_timeout(GUARD).expect("R5：停止通知沒有解除凍結的退避");
+    assert!(stopped);
+    assert!(elapsed < Duration::from_millis(50));
 }
 
 /// R2／R5（V053-43a1987-1）：accept 成功後通知配置耗盡，已收請求仍須回覆。
@@ -417,22 +409,29 @@ fn r2_r4_raw_windows_stream_keeps_bounded_compatibility_read() {
         "裸阻塞 TcpStream 不可在 WSAPoll 後進入無期限 read；須繼承 100 ms 相容路徑");
 }
 
+#[cfg(all(test, unix))]
+mod posix_j7 {
+use super::*;
 /// J7：限制只套在隔離子程序；空 backlog 不得占掉最後的 WAL 讀取描述元。
-#[cfg(target_os = "linux")]
 #[test]
 fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
     const CHILD: &str = "SW_J7_FD_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "j7_idle_accept_preserves_last_fd_for_existing_wal_reader", "--nocapture"])
-            .env(CHILD, "1").status().unwrap();
-        assert!(status.success(), "J7：受限描述元子程序失敗");
+        for spare in ["1", "0"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "posix_j7::j7_idle_accept_preserves_last_fd_for_existing_wal_reader", "--nocapture"])
+                .env(CHILD, spare).status().unwrap();
+            assert!(status.success(), "J7：受限描述元子程序失敗，剩餘空位 {spare}");
+        }
         return;
     }
-    use std::os::unix::net::UnixStream;
+    use sw_pal::test_support::idle::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let spare = std::env::var(CHILD).unwrap() == "1";
     struct WalReader(std::path::PathBuf);
     impl RpcHandler for WalReader {
-        fn call(&self, _: &str, _: &PyDict) -> Result<PyDict, sw_proto::pycompat::PyErr> {
+        fn call(&self, method: &str, _: &PyDict) -> Result<PyDict, sw_proto::pycompat::PyErr> {
+            if method != "log.tail_raw" { return Echo.call("", &PyDict::new()); }
             let data = std::fs::read_to_string(&self.0).map_err(|e| sw_proto::pycompat::PyErr::value_error(e.to_string()))?;
             assert_eq!(data, "WAL 可讀");
             Echo.call("", &PyDict::new())
@@ -443,6 +442,7 @@ fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
         stream: Option<Box<dyn RpcServerStream>>,
         gate: mpsc::Receiver<()>,
         waiting: mpsc::Sender<()>,
+        attempts: Arc<AtomicUsize>,
     }
     impl RpcListener for Listener {
         fn wait_ready(&mut self, wake: &sw_pal::rpc_transport::RpcWake) -> PalResult<bool> {
@@ -453,6 +453,8 @@ fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
         }
         fn accept_with_wake(&mut self, wake: &sw_pal::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
             if let Some(stream) = self.stream.take() {
+                let attempts = self.attempts.clone();
+                sw_pal::rpc_transport::test_hooks::observe_creating_wake(Some(Box::new(move || { attempts.fetch_add(1, Ordering::SeqCst); })));
                 self.waiting.send(()).unwrap();
                 self.gate.recv_timeout(GUARD).unwrap();
                 return Ok(Some(stream));
@@ -471,25 +473,23 @@ fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
     peer.set_read_timeout(Some(GUARD)).unwrap();
     let (tx, rx) = mpsc::channel();
     let (release, gate) = mpsc::channel();
-    let server = RpcServer::start(Box::new(Listener { stream: Some(Box::new(stream)), gate, waiting: tx }), Arc::new(WalReader(wal)));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server = RpcServer::start(Box::new(Listener { attempts: attempts.clone(), stream: Some(Box::new(stream)), gate, waiting: tx }), Arc::new(WalReader(wal)));
     rx.recv_timeout(GUARD).unwrap();
-    // SAFETY：僅在專用子程序降低 soft limit；不影響測試主程序。
-    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    unsafe { assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0); }
-    limit.rlim_cur = 128.min(limit.rlim_max);
-    unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0); }
-    let mut held = Vec::new();
-    while let Ok(file) = std::fs::File::open("/dev/null") { held.push(file); }
-    drop(held.pop().unwrap()); // 唯一空位留給既有連線讀 WAL。
+    let held = sw_pal::test_support::idle::exhaust_descriptor_slots(spare);
     release.send(()).unwrap();
     let parked = rx.recv_timeout(GUARD);
-    peer.write_all(b"{\"id\":1,\"method\":\"log.tail_raw\"}\n").unwrap();
+    let request = if spare { b"{\"id\":1,\"method\":\"log.tail_raw\"}\n".as_slice() } else { b"{\"id\":1,\"method\":\"echo\"}\n".as_slice() };
+    peer.write_all(request).unwrap();
     let mut reply = [0; 19];
     let got = peer.read_exact(&mut reply);
     // 先還原資源再收尾，紅燈亦可停止。
     drop(held);
     assert!(server.stop(GUARD));
     parked.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 0, "空 backlog 不得配置或重試通知描述元");
     got.unwrap();
     assert_eq!(&reply, b"{\"id\":1,\"ok\":true}\n");
+}
+
 }

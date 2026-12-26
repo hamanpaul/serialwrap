@@ -726,6 +726,8 @@ struct Inner {
     /// BC-34：上一次掃描處理時因開埠或停止尚未結算而沿用原名稱的裝置（`DeviceClaim::Attaching` 的鍵）。結算後由
     /// `scan_completed` 以同一份掃描重新判斷歸屬（watcher 在內容不變時只送 Tick，不會再送 Delta）。
     recheck_names: HashSet<String>,
+    /// 最近一輪是否有有效快照；失敗時穩定期限不得造成立即重掃。
+    last_scan_succeeded: bool,
     /// BC-34 H5：已記過「別名晚出現、不在線上換手」WARNING 的（裝置、宣告它的 target sid）；裝置離線即移除。
     late_alias_warned: HashSet<(String, String)>,
 }
@@ -733,8 +735,8 @@ struct Inner {
 /// BC-34 H3：名稱集合一直改變時，自第一次看到起最多等待的時間。
 const NAME_SETTLE_MAX_NS: u64 = 3_000_000_000;
 
-/// BC-34 H1：名稱集合連續相同幾次掃描才算穩定。
-const NAME_SETTLE_SCANS: u32 = 2;
+/// BC-34 H1：名稱集合維持相同的時間（原每秒掃描的兩個相鄰快照）。
+const NAME_SETTLE_STABLE_NS: u64 = 1_000_000_000;
 
 /// BC-34 H1～H4：一個等待名稱穩定的裝置。
 #[derive(Debug)]
@@ -745,8 +747,8 @@ struct Settling {
     names: Vec<String>,
     /// 第一次看到的時間（manager 時鐘 `mono_ns`）。
     first_seen_ns: u64,
-    /// 名稱集合維持相同、已完成的掃描次數。
-    stable_scans: u32,
+    /// 名稱集合最近一次變動的時刻。
+    stable_since_ns: u64,
 }
 
 /// BC-34：`Shared::device_key_locked` 判定的裝置歸屬。
@@ -836,6 +838,7 @@ impl Inner {
             deliverer: crate::custody::Deliverer::new(admission),
             settling: HashMap::new(),
             recheck_names: HashSet::new(),
+            last_scan_succeeded: true,
             late_alias_warned: HashSet::new(),
         }
     }
@@ -3113,14 +3116,15 @@ impl Shared {
         }
     }
 
-    /// BC-34 H1、H3：一次掃描完成。等待中的裝置名稱集合已連續 `NAME_SETTLE_SCANS` 次掃描相同，或自第一次看到起已滿
+    /// BC-34 H1、H3：一次掃描完成。等待中的裝置名稱集合已維持 `NAME_SETTLE_STABLE_NS` 相同，或自第一次看到起已滿
     /// `NAME_SETTLE_MAX_NS` → 以目前的名稱處理（照 Y2～Y4、Y8）。`counted` 為 `false`（掃描失敗）時只看等待上限。
     ///
     /// 上一次掃描因開埠或停止在途而沿用原名稱的裝置（`recheck_names`），結算後先以同一份掃描重新判斷歸屬：有 session 持有
     /// → 黏著（必要時記 H5 的 WARNING）；沒有持有者 → 依目前名稱改歸宣告它的 target（H9）。
     fn scan_completed(self: &Arc<Self>, counted: bool) {
         let recheck = {
-            let inner = lock(&self.inner);
+            let mut inner = lock(&self.inner);
+            inner.last_scan_succeeded = counted;
             (!inner.stopping
                 && inner
                     .recheck_names
@@ -3140,10 +3144,7 @@ impl Shared {
             }
             let mut ready = Vec::new();
             inner.settling.retain(|_, s| {
-                if counted {
-                    s.stable_scans += 1;
-                }
-                let done = s.stable_scans >= NAME_SETTLE_SCANS
+                let done = (counted && now.saturating_sub(s.stable_since_ns) >= NAME_SETTLE_STABLE_NS)
                     || now.saturating_sub(s.first_seen_ns) >= NAME_SETTLE_MAX_NS;
                 if done {
                     ready.push(s.key.clone());
@@ -3496,7 +3497,7 @@ impl Shared {
                 Some(mut s) if waitable => {
                     if s.names != names {
                         s.names = names;
-                        s.stable_scans = 0;
+                        s.stable_since_ns = now;
                     }
                     s.key = key.clone();
                     still.insert(id.to_string(), s);
@@ -3514,7 +3515,7 @@ impl Shared {
                             key: key.clone(),
                             names,
                             first_seen_ns: now,
-                            stable_scans: 0,
+                            stable_since_ns: now,
                         },
                     );
                 }
@@ -11020,6 +11021,35 @@ impl SessionManager {
     }
 
     /// DeviceWatcher → manager 的事件送端（Delta 轉 `update_devices`、Tick 轉 `on_tick`）。
+    /// J11：只有真正有名稱等待／重判、同板 override 重試或 WAL 延後輪替時才保留期限。
+    pub fn watcher_maintenance(self: &Arc<Self>) -> sw_pal::device_watcher::Maintenance {
+        let changed = self.shared.wal.subscribe_maintenance(); // 先訂閱，再由 watcher 查狀態。
+        let shared = self.shared.clone();
+        let manager = self.clone();
+        (changed, Box::new(move || {
+            // 等本輪 Tick 完成再取期限，避免消費者尚未清掉的到期項目造成連續掃描。
+            manager.pump();
+            let now = shared.clock.mono_ns();
+            let inner = lock(&shared.inner);
+            let names = inner.settling.values().map(|s| {
+                let max = s.first_seen_ns.saturating_add(NAME_SETTLE_MAX_NS);
+                if inner.last_scan_succeeded {
+                    s.stable_since_ns.saturating_add(NAME_SETTLE_STABLE_NS).min(max)
+                } else { max }
+            }).min();
+            let legacy = lock(&shared.legacy_overrides);
+            let retry = !inner.recheck_names.is_empty() || inner.sessions.values().any(|e| {
+                shared.yaml_declared.get(&e.sid).is_some_and(|declared| {
+                    legacy.contains(&e.sid) && !e.released_placeholder && e.profile.device_by_id != *declared
+                        && inner.devices.get(declared).is_some_and(|info| device_names(info).contains(&e.profile.device_by_id.as_str()))
+                        && inner.session_by_id(declared).is_none()
+                })
+            }) || shared.wal.has_maintenance();
+            let retry_at = retry.then(|| now.saturating_add(1_000_000_000));
+            names.into_iter().chain(retry_at).min()
+        }))
+    }
+
     pub fn watcher_sender(&self) -> Sender<WatcherEvent> {
         self.watcher_tx.clone()
     }

@@ -270,10 +270,16 @@ impl RpcServerStream for WinRpcServerStream {
 }
 
 impl RpcListener for WinTcpRpcListener {
-    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+    fn wait_ready(&mut self, wake: &super::RpcWake) -> PalResult<bool> {
         let sockets = self.listeners.iter().map(|l| l.as_raw_socket() as SOCKET).collect::<Vec<_>>();
-        if wake.readable(&sockets, None)?.is_none() { return Ok(None); }
+        Ok(wake.readable(&sockets, None)?.is_some())
+    }
+    fn accept_ready(&mut self, _wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         self.accept(Duration::ZERO)
+    }
+    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        if !self.wait_ready(wake)? { return Ok(None); }
+        self.accept_ready(wake)
     }
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         let sockets: Vec<SOCKET> = self
@@ -421,4 +427,10 @@ mod tests {
         assert_eq!(poll_remaining_ms(Some(now), now), 0);
         assert_eq!(poll_remaining_ms(Some(now + Duration::from_micros(1)), now), 1);
     }
+}
+
+#[cfg(feature = "test-fakes")]
+pub(super) fn from_bound_tcp(listener: TcpListener) -> PalResult<Box<dyn RpcListener>> {
+    listener.set_nonblocking(true).map_err(map_std_io_error)?;
+    Ok(Box::new(WinTcpRpcListener { listeners: vec![listener] }))
 }

@@ -531,7 +531,14 @@ impl RpcServer {
                             let _ = wake.wait(None);
                             continue;
                         }
-                        // 先配置通知再從 backlog 取連線：EMFILE 時保留對端與已送出的請求。
+                        // J7：閒置時只等 listener；確有 backlog 才配置連線通知。
+                        match listener.wait_ready(&wake) {
+                            Ok(true) => {},
+                            Ok(false) => continue,
+                            Err(_) => { accept_retry(&wake, &stopping); continue; }
+                        }
+                        if stopping.load(Ordering::SeqCst) { break; }
+                        // EMFILE 時不取走 backlog，保留對端與已送出的請求。
                         let stop = match ConnStop::try_new() {
                             Ok(stop) => Arc::new(stop),
                             Err(_) => {
@@ -539,7 +546,7 @@ impl RpcServer {
                                 continue;
                             }
                         };
-                        let mut stream = match listener.accept_with_wake(&wake) {
+                        let mut stream = match listener.accept_ready(&wake) {
                             Ok(Some(s)) => s,
                             Ok(None) => continue,
                             Err(_) => {

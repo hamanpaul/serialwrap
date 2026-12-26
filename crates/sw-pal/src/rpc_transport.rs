@@ -91,6 +91,15 @@ impl crate::traits::RpcListenerFactory for NativeRpcListenerFactory {
     }
 }
 
+/// 測試保留 OS 配發的動態埠，直接交給正式 RPC 後端，避免放掉再綁定的競態。
+#[cfg(feature = "test-fakes")]
+pub fn from_bound_tcp_for_test(listener: std::net::TcpListener) -> PalResult<Box<dyn crate::traits::RpcListener>> {
+    #[cfg(unix)]
+    { listener_posix::from_bound_tcp(listener) }
+    #[cfg(windows)]
+    { listener_windows::from_bound_tcp(listener) }
+}
+
 /// 以目前平台的 RPC listener 暫時探測 loopback TCP 位址與埠是否可 bind。
 /// 成功時立即關閉 listener；此探測不啟動 RPC accept loop。
 pub fn probe_loopback_tcp_bind(

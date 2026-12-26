@@ -176,10 +176,16 @@ struct UnixRpcListener {
 }
 
 impl RpcListener for UnixRpcListener {
-    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+    fn wait_ready(&mut self, wake: &super::RpcWake) -> PalResult<bool> {
         let sockets = [self.listener.as_ref().unwrap().as_raw_fd()];
-        if wake.readable(&sockets, None)?.is_none() { return Ok(None); }
+        Ok(wake.readable(&sockets, None)?.is_some())
+    }
+    fn accept_ready(&mut self, _wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         self.accept(Duration::ZERO)
+    }
+    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        if !self.wait_ready(wake)? { return Ok(None); }
+        self.accept_ready(wake)
     }
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         let Some(listener) = self.listener.as_ref() else {
@@ -215,10 +221,16 @@ struct TcpRpcListener {
 }
 
 impl RpcListener for TcpRpcListener {
-    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+    fn wait_ready(&mut self, wake: &super::RpcWake) -> PalResult<bool> {
         let sockets = self.listeners.iter().map(|l| l.as_raw_fd()).collect::<Vec<_>>();
-        if wake.readable(&sockets, None)?.is_none() { return Ok(None); }
+        Ok(wake.readable(&sockets, None)?.is_some())
+    }
+    fn accept_ready(&mut self, _wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         self.accept(Duration::ZERO)
+    }
+    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        if !self.wait_ready(wake)? { return Ok(None); }
+        self.accept_ready(wake)
     }
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         let fds: Vec<RawFd> = self.listeners.iter().map(|l| l.as_raw_fd()).collect();
@@ -248,9 +260,9 @@ mod idle_wait_tests {
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
-    fn verify(ep: EndpointSpec) {
+    fn verify(ep: EndpointSpec, bound: Option<Box<dyn RpcListener>>) {
         let wake = super::super::RpcWake::new().unwrap();
-        let mut listener = bind(&ep, &ListenOptions { mode: 0o600, group: None, ensure_dir_mode: None }).unwrap();
+        let mut listener = bound.unwrap_or_else(|| bind(&ep, &ListenOptions { mode: 0o600, group: None, ensure_dir_mode: None }).unwrap());
         let mut peer: Box<dyn RpcServerStream> = match &ep {
             EndpointSpec::Unix(path) => Box::new(std::os::unix::net::UnixStream::connect(path).unwrap()),
             EndpointSpec::Tcp { host, port } => Box::new(std::net::TcpStream::connect((host.as_str(), *port)).unwrap()),
@@ -274,14 +286,20 @@ mod idle_wait_tests {
     #[test]
     fn r1_native_uds_has_no_idle_deadline() {
         let dir = tempfile::tempdir().unwrap();
-        verify(EndpointSpec::Unix(dir.path().join("rpc.sock").into_os_string()));
+        verify(EndpointSpec::Unix(dir.path().join("rpc.sock").into_os_string()), None);
     }
     /// R1（V053-43a1987-4）：TCP 同樣不得只靠替身自行宣稱沒有 timeout。
     #[test]
     fn r1_native_tcp_has_no_idle_deadline() {
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        verify(EndpointSpec::Tcp { host: "127.0.0.1".into(), port });
+        probe.set_nonblocking(true).unwrap();
+        verify(EndpointSpec::Tcp { host: "127.0.0.1".into(), port }, Some(Box::new(TcpRpcListener { listeners: vec![probe] })));
     }
+}
+
+#[cfg(feature = "test-fakes")]
+pub(super) fn from_bound_tcp(listener: TcpListener) -> PalResult<Box<dyn RpcListener>> {
+    listener.set_nonblocking(true).map_err(posix_io_error)?;
+    Ok(Box::new(TcpRpcListener { listeners: vec![listener] }))
 }

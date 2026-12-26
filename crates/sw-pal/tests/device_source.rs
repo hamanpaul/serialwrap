@@ -1040,6 +1040,7 @@ fn watcher_stop_interrupts_full_event_queue() {
 fn watcher_poll_wait_uses_fake_clock_and_stop_interrupts_it() {
     let rounds = Arc::new(AtomicUsize::new(0));
     let clock = FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
     let (tx, rx) = crossbeam_channel::unbounded();
     let poll = Duration::from_secs(60);
     let handle = DeviceWatcher::start(
@@ -1050,24 +1051,18 @@ fn watcher_poll_wait_uses_fake_clock_and_stop_interrupts_it() {
     );
 
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), WatcherEvent::Tick));
-    wait_until("FakeClock 註冊第一個 watcher 等待", || {
-        clock.sleeps.lock().unwrap().len() >= 1
-    });
+    assert_eq!(waits.recv_timeout(WAIT).unwrap(), ("device-watcher", Some(poll)));
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(rounds.load(Ordering::SeqCst), 1, "假時鐘未前進時不得再次掃描");
 
     clock.advance(poll - Duration::from_millis(1));
-    wait_until("FakeClock 註冊剩餘 1 ms 等待", || {
-        clock.sleeps.lock().unwrap().len() >= 2
-    });
+    assert_eq!(waits.recv_timeout(WAIT).unwrap(), ("device-watcher", Some(Duration::from_millis(1))));
     assert_eq!(rounds.load(Ordering::SeqCst), 1, "期限前不得再次掃描");
 
     clock.advance(Duration::from_millis(1));
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), WatcherEvent::Tick));
     assert_eq!(rounds.load(Ordering::SeqCst), 2, "期限到達後應再掃描一次");
-    wait_until("FakeClock 註冊下一輪 watcher 等待", || {
-        clock.sleeps.lock().unwrap().len() >= 3
-    });
+    assert_eq!(waits.recv_timeout(WAIT).unwrap(), ("device-watcher", Some(poll)));
 
     let started = Instant::now();
     handle.stop();

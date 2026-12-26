@@ -20,6 +20,13 @@ pub struct WatcherHandle {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
+#[path = "device_watcher/inotify.rs"]
+mod inotify;
+
+/// J11：消費者真正有待辦時才給下一個掃描期限；通知用於新增待辦。
+pub type Maintenance = (Receiver<()>, Box<dyn Fn() -> Option<u64> + Send>);
+
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl DeviceWatcher {
@@ -35,17 +42,32 @@ impl DeviceWatcher {
 
     /// 以呼叫端已完成 rank 的初始掃描快照作為基線（DF-14）。
     pub fn start_with_baseline(
-        mut src: Box<dyn DeviceSource>,
+        src: Box<dyn DeviceSource>,
         poll: Duration,
         tx: Sender<WatcherEvent>,
         clock: Arc<dyn Clock>,
         baseline: Vec<(String, DeviceInfo)>,
+    ) -> WatcherHandle {
+        Self::start_with_maintenance(src, poll, tx, clock, baseline, None)
+    }
+
+    pub fn start_with_maintenance(
+        mut src: Box<dyn DeviceSource>, poll: Duration, tx: Sender<WatcherEvent>,
+        clock: Arc<dyn Clock>, baseline: Vec<(String, DeviceInfo)>, maintenance: Option<Maintenance>,
     ) -> WatcherHandle {
         let (stop_tx, stop_rx) = bounded(1);
         let (done_tx, done_rx) = bounded(1);
         let thread = thread::Builder::new()
             .name("serialwrap-device-watcher".into())
             .spawn(move || {
+                // 先訂閱時鐘及掛監看，之後才掃描。掛載空窗中的事件一定由後續掃描收進來。
+                let changed = clock.subscribe_changes();
+                let maintenance_rx = maintenance.as_ref().map(|m| m.0.clone()).unwrap_or_else(crossbeam_channel::never);
+                #[cfg(target_os = "linux")]
+                let mut watch = src.watch_dirs().and_then(|dirs| match inotify::Watch::new(dirs) {
+                    Ok(watch) => Some(watch),
+                    Err(error) => { watch_warning(&error); None }
+                });
                 let mut previous = baseline;
                 let poll_stop_rx = stop_rx.clone();
                 loop {
@@ -53,26 +75,59 @@ impl DeviceWatcher {
                         break;
                     }
 
+                    #[cfg(target_os = "linux")]
+                    if let Some(active) = watch.as_mut() {
+                        if let Err(error) = active.refresh() { watch_warning(&error); watch = None; }
+                    }
+                    let mut retry = false;
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        Self::poll_once(src.as_mut(), &mut previous, &tx, &poll_stop_rx)
+                        Self::poll_once(src.as_mut(), &mut previous, &tx, &poll_stop_rx, &mut retry)
                     }));
                     match result {
                         Ok(true) => {}
                         Ok(false) => break,
                         // issue 171（L6）：panic 本文只寫 stderr，記錄檔不轉述。
-                        Err(error) => crate::diag::warn_line_with_file_text(
+                        Err(error) => { retry = true; crate::diag::warn_line_with_file_text(
                             &format!(
                                 "WARNING device watcher tick 例外，略過本輪：{}",
                                 panic_message(error.as_ref())
                             ),
                             "WARNING device watcher tick 例外，略過本輪",
-                        ),
+                        ) },
                     }
 
-                    let poll_ns = poll.as_nanos().min(u64::MAX as u128) as u64;
-                    let deadline = clock.mono_ns().saturating_add(poll_ns);
-                    if !clock.wait_until_or_cancel(deadline, &poll_stop_rx) {
-                        break;
+                    #[cfg(target_os = "linux")]
+                    let event_rx = watch.as_ref().map(|w| w.events.clone()).unwrap_or_else(crossbeam_channel::never);
+                    #[cfg(not(target_os = "linux"))]
+                    let event_rx: Receiver<()> = crossbeam_channel::never();
+                    #[cfg(target_os = "linux")]
+                    let event_driven = watch.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let event_driven = false;
+                    let interval = if event_driven && !retry { Duration::from_secs(30) } else { poll };
+                    let mut deadline = clock.mono_ns().saturating_add(interval.as_nanos().min(u64::MAX as u128) as u64);
+                    loop {
+                        if event_driven {
+                            if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)()) { deadline = deadline.min(at); }
+                        }
+                        let now = clock.mono_ns();
+                        if now >= deadline { break; }
+                        let left = Duration::from_nanos(deadline - now);
+                        #[cfg(feature = "test-fakes")]
+                        clock.observe_idle_wait("device-watcher", Some(left));
+                        select! {
+                            recv(poll_stop_rx) -> _ => { let _ = done_tx.send(()); return; },
+                            recv(event_rx) -> event => {
+                                if event.is_err() {
+                                    #[cfg(target_os = "linux")]
+                                    { watch_warning(&crate::traits::PalError::from_errno(5)); watch = None; }
+                                }
+                                break;
+                            },
+                            recv(maintenance_rx) -> _ => {},
+                            recv(changed) -> _ => {},
+                            default(left) => {},
+                        }
                     }
                 }
                 let _ = done_tx.send(());
@@ -136,10 +191,12 @@ impl DeviceWatcher {
         previous: &mut Vec<(String, DeviceInfo)>,
         tx: &Sender<WatcherEvent>,
         stop_rx: &Receiver<()>,
+        retry: &mut bool,
     ) -> bool {
         let current = match src.scan() {
             Ok(current) => current,
             Err(error) => {
+                *retry = true;
                 crate::diag::warn_line(&format!(
                     "WARNING device watcher tick 失敗，略過本輪：{}",
                     error.py_message
@@ -171,6 +228,8 @@ impl DeviceWatcher {
             };
             if accepted {
                 *previous = current;
+            } else {
+                *retry = true;
             }
         }
         send_or_stop(tx, stop_rx, WatcherEvent::Tick)
@@ -236,3 +295,8 @@ impl Drop for WatcherHandle {
 #[cfg(all(test, target_os = "linux", feature = "test-fakes"))]
 #[path = "device_watcher/idle_tests.rs"]
 mod idle_tests;
+
+#[cfg(target_os = "linux")]
+fn watch_warning(error: &crate::traits::PalError) {
+    crate::diag::warn_line(&format!("WARNING 裝置 inotify 監看失敗，退回每秒掃描：{}", error.py_message));
+}

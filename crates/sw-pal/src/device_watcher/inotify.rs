@@ -1,0 +1,109 @@
+//! J10：先掛監看再掃描；通知保留到 consumer 收取，不用輪詢 fd。
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CString, OsStr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use crossbeam_channel::{bounded, Receiver};
+use crate::console_mux::posix::WakeFd;
+use crate::traits::{IoWaker, PalResult, posix_io_error};
+
+#[cfg(all(test, feature = "test-fakes"))]
+thread_local! { pub(super) static FAIL_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+pub(super) struct Watch {
+    fd: Arc<OwnedFd>,
+    dirs: Vec<PathBuf>,
+    paths: Arc<Mutex<BTreeMap<i32, PathBuf>>>,
+    stop: Arc<WakeFd>,
+    thread: Option<JoinHandle<()>>,
+    pub events: Receiver<()>,
+}
+impl Watch {
+    pub fn new(dirs: Vec<PathBuf>) -> PalResult<Self> {
+        #[cfg(all(test, feature = "test-fakes"))]
+        if FAIL_INIT.with(|flag| flag.replace(false)) { return Err(crate::traits::PalError::from_errno(24)); }
+        // SAFETY：無指標參數；成功的 fd 立即交給 OwnedFd。
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 { return Err(posix_io_error(std::io::Error::last_os_error())); }
+        let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let stop = WakeFd::new()?;
+        let (tx, events) = bounded(1);
+        let mut watch = Self { fd, dirs, paths: Arc::new(Mutex::new(BTreeMap::new())), stop, thread: None, events };
+        watch.refresh()?;
+        let (fd, stop, paths, dirs) = (watch.fd.clone(), watch.stop.clone(), watch.paths.clone(), watch.dirs.clone());
+        watch.thread = Some(std::thread::Builder::new().name("device-inotify".into()).spawn(move || {
+            let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: stop.read_fd(), events: libc::POLLIN, revents: 0 }];
+            let mut buf = [0u8; 65536];
+            loop {
+                // SAFETY：fds、buf 都由此 thread 獨占。
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
+                    break;
+                }
+                if fds[1].revents != 0 { return; }
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock { continue; }
+                    break;
+                }
+                let paths = paths.lock().unwrap_or_else(|e| e.into_inner());
+                let mut offset = 0;
+                let mut relevant = false;
+                while offset + std::mem::size_of::<libc::inotify_event>() <= n as usize {
+                    // inotify 的記錄可能未對齊 Rust 結構，使用 read_unaligned。
+                    let event = unsafe { (buf.as_ptr().add(offset) as *const libc::inotify_event).read_unaligned() };
+                    let start = offset + std::mem::size_of::<libc::inotify_event>();
+                    let end = start + event.len as usize;
+                    if end > n as usize { break; }
+                    let name = &buf[start..end];
+                    let name = OsStr::from_bytes(name.split(|b| *b == 0).next().unwrap_or_default());
+                    relevant |= event.mask & (libc::IN_Q_OVERFLOW | libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0
+                        || paths.get(&event.wd).is_some_and(|path| {
+                            dirs.iter().any(|dir| path == dir || dir.strip_prefix(path).ok()
+                                .and_then(|p| p.components().next()).is_some_and(|c| c.as_os_str() == name))
+                        });
+                    offset = end;
+                }
+                if relevant { let _ = tx.try_send(()); }
+            }
+            // 通道斷線使外層明確退回每秒掃描。
+        }).map_err(posix_io_error)?);
+        Ok(watch)
+    }
+    /// 所有存在的祖先也掛上監看（只接收通往指定目錄的名稱），涵蓋祖先被搬走再重建。
+    pub fn refresh(&mut self) -> PalResult<bool> {
+        let mut wanted = BTreeSet::new();
+        for dir in &self.dirs {
+            for path in dir.ancestors() {
+                if path.is_dir() { wanted.insert(path.to_path_buf()); }
+            }
+        }
+        let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = BTreeMap::new();
+        for path in wanted {
+            let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+            let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO
+                | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
+            let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), name.as_ptr(), mask) };
+            if wd < 0 { return Err(posix_io_error(std::io::Error::last_os_error())); }
+            next.insert(wd, path);
+        }
+        let changed = *paths != next;
+        for wd in paths.keys().filter(|wd| !next.contains_key(wd)) {
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), *wd); }
+        }
+        *paths = next;
+        Ok(changed)
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.wake();
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
