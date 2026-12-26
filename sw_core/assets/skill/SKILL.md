@@ -52,7 +52,7 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 6. `line` 前景命令：`serialwrap cmd status --cmd-id <cmd_id>` 直接讀 stdout。
 7. `background` 命令：`serialwrap cmd result-tail --cmd-id <cmd_id> --from-chunk 0 --limit 100` 增量取回 chunk。
 8. `interactive` 任務：用 `session interactive-open/-send/-status/-close`，不要拿 `cmd submit` 硬跑全螢幕互動程式。
-9. 需要完整證據時：`serialwrap log tail-raw --selector COM0` 預設只讀現行 WAL 的最新資料；增量讀取帶 `--from-seq N`，回應的 `last_seq`、`current_seq`、`truncated` 用於續讀。Rust 0.5.3 起（issue 272），範圍模式另回 `available_from_seq`（現行檔第一筆可解析的 seq，無資料為 null）及 `rotated_out`：當 `N + 1` 小於該值時為 true，表示要求的起點已早於現行檔；latest 模式沒有這兩欄。`truncated` 只描述現行檔的截斷，不能用來判斷歸檔是否缺段。seq 由所有 COM 共用，單一 COM 的相鄰回傳 seq 不連續是正常的。`rotated_out` 為 true 時，從回應的 `wal_path` 所在目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔檔（同名可能帶數字後綴），依各行 JSON 的 `seq` 與 COM 篩選並合併現行資料；歸檔可能已被移走或刪除。舊版可用 `serialwrap wal export` 的 `rotated_out`／`available_from_seq` 檢查，但它也只回現行檔。只查目前 seq 用 `serialwrap wal current-seq`。
+9. 需要完整證據時：`serialwrap log tail-raw --selector COM0` 預設只讀現行 WAL 的最新資料；增量讀取帶 `--from-seq N`，回應的 `last_seq`、`current_seq`、`truncated` 用於續讀。Rust 0.5.3 起（issue 272），範圍模式另回 `available_from_seq`（現行檔第一筆可解析的 seq，無資料為 null）及 `rotated_out`：當 `N + 1` 小於該值時為 true，表示要求的起點已早於現行檔；latest 模式沒有這兩欄。`truncated` 只描述現行檔的截斷，不能用來判斷歸檔是否缺段。seq 由所有 COM 共用，單一 COM 的相鄰回傳 seq 不連續是正常的。`rotated_out` 為 true 時，從回應的 `wal_path` 所在目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔檔（同名可能帶數字後綴），依各行 JSON 的 `seq` 與 COM 篩選並合併現行資料；歸檔可能已被移走或刪除。舊版可用相同起點檢查：例如原查詢是 `--from-seq 150` 時執行 `serialwrap wal export --from-seq 150 --limit 1`，有區間終點則再加 `--to-seq`；依這次回應的 `rotated_out`／`available_from_seq` 決定是否讀歸檔，它也只回現行檔。只查目前 seq 用 `serialwrap wal current-seq`。
    - **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272；Python 0.4.x 沒有）**：帶 `--from-seq N` 時回應另附 `available_from_seq`（現行 WAL 檔第一筆記錄的 seq，沒有記錄時為 null）與 `rotated_out`；`rotated_out:true` 表示 N + 1 早於現行檔第一個可解析 seq；可能缺少更早的記錄，要補齊就讀歸檔檔 `raw.wal.ndjson.<ts>`。語意同 `wal range`；latest 模式不附這兩欄。`log tail-text` 相同。
    - **`error_code: WAL_MISSING`（#189）**：已寫過紀錄但現行 WAL 檔不存在＝稽核紀錄在 daemon 運行期間被刪掉（常見於外部工具 rmtree 掉 WAL 目錄），該區段**無法復原**。不要當成「這段時間沒有輸出」。daemon 會在下一次寫入自動重建目錄續寫；用 `serialwrap doctor` 的 `wal_writable` 檢查確認目錄狀態。所有回應都帶 `wal_path` / `wal_file_exists`，可據此分辨「查得到但沒資料」與「檔案不見了」。
 
@@ -160,10 +160,22 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
 - **建議做法**：在板端先用 `command -v setsid` 判斷；有則以 `setsid` 啟動，沒有則使用 `sh` 的 `trap` 忽略 INT／HUP（issue 273）。以下是以 `sleep 5` 模擬工作的可貼上範例，須有 READY 的 COM0 與可寫的板端 `/tmp`；換成實際工作前先確認命令與路徑。每次啟動先清空結果檔，避免誤讀上次結果，不要同時啟動多份使用相同路徑的工作：
   ```bash
   serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'command -v setsid'
-  serialwrap cmd submit --selector COM0 --source agent:diag --cmd " : > /tmp/sw-job.rc; if command -v setsid >/dev/null 2>&1; then setsid sh -c 'trap \"\" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo \$? >/tmp/sw-job.rc' </dev/null >/dev/null 2>&1 & else sh -c 'trap \"\" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo \$? >/tmp/sw-job.rc' </dev/null >/dev/null 2>&1 & fi"
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd ': > /tmp/sw-job.rc'
+  ```
+  每次提交後以回應的 cmd_id 用 `cmd status` 讀取終態與 stdout。確認探測結果後，只擇一執行：
+
+  ```bash
+  # 有 setsid
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'setsid sh -c '"'"'trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'"'"' </dev/null >/dev/null 2>&1 &'
+  # 沒有 setsid
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'sh -c '"'"'trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'"'"' </dev/null >/dev/null 2>&1 &'
+  ```
+  反覆提交以下短命令，並以 `cmd status` 讀取每次的終態與 stdout，直到 stdout 出現數字狀態碼：
+
+  ```bash
   serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'if [ -s /tmp/sw-job.rc ]; then cat /tmp/sw-job.rc; else echo running; fi'
   ```
-  每次提交後以回應的 cmd_id 用 `cmd status` 讀取終態與 stdout（見標準執行順序）；反覆送最後一條短命令直到 stdout 出現數字狀態碼。0 表示工作成功，非零表示失敗。`cmd submit` 的回應不代表背景工作成功。可讀板端 `/tmp/sw-job.log` 排查。忽略訊號不能保證工作在重開機或其他終止情況下存活。此組範例尚未以拋棄式 daemon 與假板逐條驗證；issue 273 的實機證據只涵蓋不使用 `setsid` 的寫法。
+  0 表示工作成功，非零表示失敗。`cmd submit` 的回應不代表背景工作成功。可讀板端 `/tmp/sw-job.log` 排查。忽略訊號不能保證工作在重開機或其他終止情況下存活。此組範例尚未以拋棄式 daemon 與假板逐條驗證；issue 273 的實機證據只涵蓋不使用 `setsid` 的寫法。
 
 ### `--completion-regex`（console 持續吐 log、等不到 prompt 時）
 `cmd submit --completion-regex <regex>`（限 `line`／`background`）把「等什麼」從 profile 的 `prompt_regex` 換成呼叫端自訂的完成標記。完整契約見 `docs/command-completion.md`，要點：

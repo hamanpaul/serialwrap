@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from pathlib import Path
 
@@ -60,3 +61,28 @@ def test_parser_accepts_skill_subcommand() -> None:
 def test_parser_skill_platform_defaults_to_auto() -> None:
     args = cli.build_parser().parse_args(["skill"])
     assert args.platform == "auto"
+
+
+def test_wal_export_uses_original_range() -> None:
+    text = _asset_text("SKILL.md")
+    assert "serialwrap wal export --from-seq 150 --limit 1" in text
+
+
+def test_background_examples_fit_256_byte_limit() -> None:
+    text = _asset_text("SKILL.md")
+    block = text.split("## `cmd submit` 的期限語意", 1)[1].split("### `--completion-regex`", 1)[0]
+    lines = [line.strip() for line in block.splitlines() if line.strip().startswith("serialwrap cmd submit")]
+    commands = [shlex.split(line)[-1] for line in lines]
+    launches = [cmd for cmd in commands if "sleep 5" in cmd]
+    assert len(launches) == 2
+    assert all(len(cmd.encode()) <= 256 for cmd in launches)
+    assert any(cmd.startswith("setsid ") for cmd in launches)
+    assert any(cmd.startswith("sh ") for cmd in launches)
+
+
+def test_windows_has_powershell_background_examples() -> None:
+    text = _asset_text("SKILL_WINDOWS.md")
+    section = text.split("### 背景工作、WAL 與 stdout 排查", 1)[1].split("### 板子停在 bootloader", 1)[0]
+    assert "```powershell" in section
+    assert "echo $? >/tmp/sw-job.rc" in section
+    assert "serialwrap wal export --from-seq 150 --limit 1" in section

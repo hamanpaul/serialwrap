@@ -294,9 +294,32 @@ serialwrap device attach --selector COM0
 
 ### 背景工作、WAL 與 stdout 排查（issue 271、272、273）
 
-板端是 POSIX shell 時，先以 `command -v setsid` 判斷是否存在；沒有時使用 `sh -c` 忽略 INT／HUP 並以結果檔輪詢。完整可貼上範例及限制見 Linux 版「`cmd submit` 的期限語意」。這些命令在板端執行，與 host 是否為 Windows 無關。
+板端是 POSIX shell 時，以下範例要求 PowerShell 7.3 以上、COM0 為 READY 且板端 `/tmp` 可寫；先將原生程式參數傳遞模式設為 Standard，保留傳給板端的雙引號。每次提交後以回應的 cmd_id 用 `serialwrap cmd status --cmd-id <cmd_id>` 查終態與 stdout。先探測並清空舊結果，避免誤讀；不要同時啟動多份使用相同路徑的工作：
 
-Rust 0.5.3 的 `log tail-raw`／`tail-text` 範圍模式回 `rotated_out` 與 `available_from_seq`；latest 模式沒有這兩欄。seq 由所有 COM 共用，不能從單一 COM 的 seq 間隔判斷缺段。輪替後依回應 `wal_path` 的目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔，依 JSON 的 seq 和 COM 篩選；詳細條件與 `truncated` 語意見 Linux 版「標準執行順序」。
+```powershell
+$PSNativeCommandArgumentPassing = 'Standard'
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'command -v setsid'
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd ': > /tmp/sw-job.rc'
+```
+
+依探測結果只選一條啟動（`sleep 5` 是示範工作）：
+
+```powershell
+# 有 setsid
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'setsid sh -c ''trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'' </dev/null >/dev/null 2>&1 &'
+# 沒有 setsid
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'sh -c ''trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'' </dev/null >/dev/null 2>&1 &'
+```
+
+反覆提交並查狀態，直到 stdout 出現數字；0 表示成功，非零表示失敗。提交成功不代表工作成功；可讀板端 `/tmp/sw-job.log` 排查，忽略 INT／HUP 也不保證重開機後存活。
+
+```powershell
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'if [ -s /tmp/sw-job.rc ]; then cat /tmp/sw-job.rc; else echo running; fi'
+```
+
+此組範例尚未以 Windows PowerShell、拋棄式 daemon 與假板逐條驗證；issue 273 的實機證據只涵蓋不使用 `setsid` 的板端寫法。
+
+Rust 0.5.3 的 `log tail-raw`／`tail-text` 成功的範圍模式回 `rotated_out` 與 `available_from_seq`；latest 模式沒有這兩欄。`--from-seq N` 的 N + 1 小於現行檔第一筆可解析 seq 時 `rotated_out` 為 true；無資料時 `available_from_seq` 為 null。seq 由所有 COM 共用，不能從單一 COM 的 seq 間隔判斷缺段。輪替後依回應 `wal_path` 的目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔（同名可能有數字後綴），依 JSON 的 seq 和 COM 篩選；歸檔可能已被移走或刪除。`truncated` 僅描述現行檔。舊版用相同起點檢查，例如 `serialwrap wal export --from-seq 150 --limit 1`；有終點則加 `--to-seq`，依這次回應決定是否讀歸檔。
 
 stdout 混入 prompt 時，先查執行中 daemon 實際載入的 profile 目錄與該 target 的有效 `prompt_regex`，target 可覆蓋 template；舊的未錨定規則可能留下 prompt 前綴。自行維護的 YAML 須自行更新並重新載入。輸出結尾沒有換行的問題自 Rust 0.5.1 起已修正；詳見 Linux 版「stdout 混入 prompt 的排查」。
 
