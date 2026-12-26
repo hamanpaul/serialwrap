@@ -25,6 +25,7 @@ struct F {
     enumerate: bool,
     swap_generation: bool,
     extra_sessions: Vec<String>,
+    endpoint: String,
 }
 impl F {
     fn new() -> Self {
@@ -59,6 +60,7 @@ impl F {
             enumerate: true,
             swap_generation: false,
             extra_sessions: Vec::new(),
+            endpoint: "/fake/rpc.sock".into(),
         }
     }
     fn state(&self, extra: &str) -> String {
@@ -172,7 +174,7 @@ impl F {
         let mut args = vec![
             "serialwrap",
             "--socket",
-            "/fake/rpc.sock",
+            &self.endpoint,
             "device",
             "usb-reset",
             "--selector",
@@ -209,6 +211,57 @@ impl F {
     fn untouched(&self) {
         assert_eq!(std::fs::read_to_string(&self.auth).unwrap(), "9");
     }
+}
+/// loopback 也可能是 SSH bench 轉送，force 不得授權重置本機的同名板子。
+#[test]
+fn remote_loopback_session_never_resets_local_usb() {
+    for force in [false, true] {
+        let mut f = F::new();
+        f.endpoint = "tcp://127.0.0.1:48700".into();
+        let (rc, out) = f.run("", force, false, true);
+        assert_ne!(rc, 0, "{out}");
+        assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
+        f.untouched();
+    }
+}
+/// session 兩次都相同，仍不能把 A 的 session 套用到當下指向 B 的 by-id。
+#[test]
+fn attached_tty_mismatch_is_zero_write_even_with_force() {
+    for force in [false, true] {
+        let f = F::new();
+        let old = f.dir.path().join("dev/ttyOLD");
+        std::fs::write(&old, "").unwrap();
+        let (rc, out) = f.run(&format!(r#", "attached_real_path":"{}""#, old.display()), force, false, true);
+        assert_ne!(rc, 0, "{out}");
+        assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
+        f.untouched();
+    }
+}
+#[test]
+fn external_holder_using_another_name_is_zero_write() {
+    let f = F::new();
+    let alias = f.dir.path().join("dev/another-name");
+    std::fs::hard_link(f.dir.path().join("dev/ttyFAKE"), &alias).unwrap();
+    std::fs::create_dir_all(f.dir.path().join("proc/71/fd")).unwrap();
+    symlink(alias, f.dir.path().join("proc/71/fd/3")).unwrap();
+    let (rc, out) = f.run("", false, false, true);
+    assert_ne!(rc, 0, "{out}");
+    assert!(out.contains("USB_RESET_BUSY") && out.contains("71"), "{out}");
+    f.untouched();
+}
+/// flasher 只開 ttyMCU、實體 tty 由 daemon 持有時，公開 FLASHING 仍必須擋下。
+#[test]
+fn flashing_with_only_daemon_uart_holder_is_zero_write() {
+    let f = F::new();
+    std::fs::create_dir_all(f.dir.path().join("proc/42/fd")).unwrap();
+    symlink(f.dir.path().join("dev/ttyFAKE"), f.dir.path().join("proc/42/fd/3")).unwrap();
+    std::fs::write(f.dir.path().join("dev/ttyMCU"), "").unwrap();
+    std::fs::create_dir_all(f.dir.path().join("proc/71/fd")).unwrap();
+    symlink(f.dir.path().join("dev/ttyMCU"), f.dir.path().join("proc/71/fd/3")).unwrap();
+    let (rc, out) = f.run(",\"state\":\"FLASHING\"", false, false, true);
+    assert_ne!(rc, 0, "{out}");
+    assert!(out.contains("USB_RESET_BUSY"), "{out}");
+    f.untouched();
 }
 #[test]
 fn u2_cli_resets_locally_without_attach() {

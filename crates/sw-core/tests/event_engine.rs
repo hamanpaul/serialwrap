@@ -7,6 +7,7 @@
 //! `reset` 回 `Result<_, PyErr>`；`reload` 回 `Result<PyDict, PyErr>`（`added`／`removed`／`changed` 升冪）。
 #![cfg(feature = "test-fakes")]
 mod common;
+mod support;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -693,6 +694,53 @@ fn u7_retry_keeps_initial_enabled_decision() {
         }
         h.engine.stop(Instant::now() + Duration::from_secs(30));
         assert_eq!(h.sp.spawn_count(), 1+usize::from(initially_enabled));
+    }
+}
+
+/// 經 actor 的雙事件佇列：恢復尚未成為隊首時，啟停決定就必須固定。
+#[test]
+fn queued_recovery_keeps_decision_before_stall_persistence_recovers() {
+    use sw_core::{mailbox::ControlEvent, session_core::SessionRequest};
+    for initially_enabled in [true, false] {
+        let mut h = harness(&["COM0", "COM1"]);
+        let rule = include_str!("../../../tests/fixtures/i233-session-event-rule.json");
+        h.engine.rule_set(&loads(rule)).unwrap();
+        h.engine.rule_set(&loads(&rule.replace("\"stall\"", "\"recovery\"")
+            .replace("transport_stall", "transport_recovered"))).unwrap();
+        if !initially_enabled { h.engine.com_disable("COM0").unwrap(); }
+        let engine = Arc::new(h.engine);
+        let mut actor = support::CoreHarness::new(support::SHELL_NO_PROBE_PROFILE);
+        actor.core.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
+        actor.to_attached(None);
+        actor.session_event_observer = Some(engine.clone());
+        let latch = h.dir.path().join("rt/transport-stalls.json");
+        std::fs::create_dir(&latch).unwrap();
+        actor.rpc(SessionRequest::EmitSessionEventForTest).unwrap();
+        actor.rx(b"recovered\n");
+        if initially_enabled { engine.com_disable("COM0").unwrap(); }
+        else { engine.com_enable("COM0").unwrap(); }
+        std::fs::remove_dir(&latch).unwrap();
+        // 第一次重試交付 STALL；下一個 actor 事件才交付恢復，保持正式順序。
+        actor.feed(ControlEvent::Tick);
+        actor.feed(ControlEvent::Tick);
+        // 同 matcher FIFO 的屏障，確認兩筆事件已處理後才停 worker。
+        let barrier = rule.replace("\"stall\"", "\"barrier\"").replace("COM0", "COM1");
+        engine.rule_set(&loads(&barrier)).unwrap();
+        engine.feed_session_event("COM1", "transport_stall").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = std::fs::read_to_string(h.dir.path().join("events.ndjson")).unwrap();
+            if log.lines().any(|line| { let v=loads(line); v.get("type")==Some(&PyValue::from("match_recorded")) && v.get("selector")==Some(&PyValue::from("COM1")) }) { break; }
+            assert!(Instant::now() < deadline, "matcher 屏障逾時");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        engine.stop(Instant::now() + Duration::from_secs(30));
+        let log = std::fs::read_to_string(h.dir.path().join("events.ndjson")).unwrap();
+        for name in ["stall", "recovery"] {
+            let id = format!("ops.{name}");
+            let matches = log.lines().map(loads).filter(|v| v.get("type")==Some(&PyValue::from("match_recorded")) && v.get("rule_id")==Some(&PyValue::from(id.clone()))).count();
+            assert_eq!(matches, usize::from(initially_enabled), "{id} 首次通知決定遺失：{log}");
+        }
     }
 }
 

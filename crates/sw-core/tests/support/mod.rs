@@ -307,6 +307,7 @@ pub struct CoreHarness {
     pub custody_observation: Option<sw_core::custody::CustodyBarrier>,
     /// SC-43：模擬正式 executor 的交付確認；故障案例可關閉後自行送負面確認。
     pub auto_ack_session_events: bool,
+    pub session_event_observer: Option<Arc<dyn sw_core::uart_bridge::RxObserver>>,
 }
 
 struct HarnessWorkers {
@@ -449,6 +450,7 @@ impl CoreHarness {
             next_release_claims: Vec::new(),
             release_claim_requests: Vec::new(),
             auto_ack_session_events: true,
+            session_event_observer: None,
             custody_observation: None,
         }
     }
@@ -933,7 +935,9 @@ impl CoreHarness {
             for effect in effects {
                 if self.auto_ack_session_events {
                     if let Effect::SessionEvent(name) = &effect {
-                        pending.insert(0, MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered: true }));
+                        let delivered = self.session_event_observer.as_ref()
+                            .is_none_or(|o| o.on_session_event("COM0", name));
+                        pending.insert(0, MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered }));
                     }
                 }
                 // P6：記錄 console／human TX 效果；auto-complete 的結算排在本批之後投遞。
