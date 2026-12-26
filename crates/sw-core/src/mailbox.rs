@@ -828,16 +828,14 @@ impl Mailbox {
                 &safety_rx,
                 &data_rx,
                 (!full_backlog).then_some(&control_rx),
-                self.drain_barrier_expiry_for_test(),
+                self.head_drain_expiry().into_iter().collect(),
                 &self.settle_wake,
                 &changed,
                 deadline,
                 wait,
             );
-            let expiry = self.drain_barriers.front().and_then(|ev| match &**ev {
-                ControlEvent::DrainDataBarrier { expired, .. } => Some(expired.changed.1.clone()),
-                _ => None,
-            }).unwrap_or_else(crossbeam_channel::never);
+            let expiry = self.head_drain_expiry().map(|flag| flag.changed.1.clone())
+                .unwrap_or_else(crossbeam_channel::never);
             let timeout = wait.map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
             if full_backlog {
                 #[cfg(feature = "test-fakes")]
@@ -1013,17 +1011,14 @@ impl Mailbox {
                 .iter()
                 .any(|ev| dependency_epoch(ev) == Some(epoch))
     }
-    /// 測試決定性（二）：等待中的 drain barrier 逾時旗標（由其他執行緒設定；設定後 actor 需要重新判定）。
-    #[cfg(feature = "test-fakes")]
-    fn drain_barrier_expiry_for_test(&self) -> Vec<Arc<DrainExpiry>> {
-        self.drain_barriers
-            .iter()
-            .filter_map(|ev| match &**ev {
-                ControlEvent::DrainDataBarrier { expired, .. } => Some(Arc::clone(expired)),
-                _ => None,
-            })
-            .collect()
+    /// J18：正式等待與靜止判定共用隊首屏障，後續屏障不得提前叫醒信箱。
+    fn head_drain_expiry(&self) -> Option<Arc<DrainExpiry>> {
+        self.drain_barriers.front().and_then(|ev| match &**ev {
+            ControlEvent::DrainDataBarrier { expired, .. } => Some(Arc::clone(expired)),
+            _ => None,
+        })
     }
+
 }
 
 /// 測試決定性（二）：actor 在 mailbox 阻塞等待前停放；期限＝最近的 timer／tick，述詞＝任一 lane 非空或 drain
@@ -1165,7 +1160,7 @@ mod idle_deadline_tests {
             waits.recv_timeout(GUARD).unwrap();
             flags[1].store(true, std::sync::atomic::Ordering::Release);
             let extra = waits.recv_timeout(Duration::from_millis(100));
-            let settled = !tracked || tracker.wait_settled(&|| 0, Duration::from_millis(100)).is_ok();
+            let settled = !tracked || (extra.is_err() && tracker.wait_settled(&|| 0, Duration::from_millis(100)).is_ok());
             let premature = finished.try_recv();
             flags[0].store(true, std::sync::atomic::Ordering::Release);
             let first = finished.recv_timeout(GUARD).unwrap();

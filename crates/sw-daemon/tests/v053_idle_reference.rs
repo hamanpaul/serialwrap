@@ -76,7 +76,7 @@ fn j13_idle_thread_wakes_and_cpu_reference() {
                 if let Some((_, start)) = before.get(&tid) {
                     let rate = end.saturating_sub(*start) as f64 / seconds;
                     total += rate;
-                    eprintln!("J13 tid={tid} thread={name} wakes_per_s={rate:.3}");
+                    eprintln!("J13 tid={tid} thread={name} wakes={} wakes_per_s={rate:.3}", end.saturating_sub(*start));
                 }
             }
             eprintln!("J13 sessions={sessions} total_wakes_per_s={total:.3}");

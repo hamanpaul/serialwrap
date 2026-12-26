@@ -70,33 +70,49 @@ impl DeviceWatcher {
                 });
                 let mut previous = baseline;
                 let poll_stop_rx = stop_rx.clone();
-                loop {
-                    if !poll_stop_rx.is_empty() {
+                let mut coalesce = false;
+                'watcher: loop {
+                    if coalesce {
+                        let left = Duration::from_millis(50);
+                        #[cfg(feature = "test-fakes")]
+                        clock.observe_idle_wait("device-watcher", Some(left));
+                        select! { recv(poll_stop_rx) -> _ => break, default(left) => {} }
+                        #[cfg(target_os = "linux")]
+                        if let Some(active) = &watch { let _ = active.events.try_recv(); }
+                    }
+                    coalesce = false;
+                    let mut retry = false;
+                    let mut failed_at = None;
+                    // J16：每掃之後重算監看集合；更新後再掃，連續最多五次。
+                    for pass in 0..5 {
+                        if !poll_stop_rx.is_empty() { break 'watcher; }
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            Self::poll_once(src.as_mut(), &mut previous, &tx, &poll_stop_rx, &mut retry)
+                        }));
+                        match result {
+                            Ok(true) => {}
+                            Ok(false) => break 'watcher,
+                            Err(error) => {
+                                retry = true;
+                                crate::diag::warn_line_with_file_text(
+                                    &format!("WARNING device watcher tick 例外，略過本輪：{}", panic_message(error.as_ref())),
+                                    "WARNING device watcher tick 例外，略過本輪",
+                                );
+                                if !send_or_stop(&tx, &poll_stop_rx, WatcherEvent::ScanFailed(crate::traits::PalError::from_errno(5))) { break 'watcher; }
+                            }
+                        }
+                        if retry { failed_at = Some(clock.mono_ns()); }
+                        #[cfg(target_os = "linux")]
+                        if let Some(active) = watch.as_mut() {
+                            match active.refresh() {
+                                Ok(true) if !retry => { coalesce = pass == 4; continue; },
+                                Ok(_) => {},
+                                Err(error) => { watch_warning(&error); watch = None; },
+                            }
+                        }
                         break;
                     }
-
-                    #[cfg(target_os = "linux")]
-                    if let Some(active) = watch.as_mut() {
-                        if let Err(error) = active.refresh() { watch_warning(&error); watch = None; }
-                    }
-                    let mut retry = false;
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        Self::poll_once(src.as_mut(), &mut previous, &tx, &poll_stop_rx, &mut retry)
-                    }));
-                    match result {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        // issue 171（L6）：panic 本文只寫 stderr，記錄檔不轉述。
-                        Err(error) => { retry = true; crate::diag::warn_line_with_file_text(
-                            &format!(
-                                "WARNING device watcher tick 例外，略過本輪：{}",
-                                panic_message(error.as_ref())
-                            ),
-                            "WARNING device watcher tick 例外，略過本輪",
-                        );
-                            if !send_or_stop(&tx, &poll_stop_rx, WatcherEvent::ScanFailed(crate::traits::PalError::from_errno(5))) { break; }
-                        },
-                    }
+                    if coalesce { continue; }
 
                     #[cfg(target_os = "linux")]
                     let event_rx = watch.as_ref().map(|w| w.events.clone()).unwrap_or_else(crossbeam_channel::never);
@@ -107,12 +123,12 @@ impl DeviceWatcher {
                     #[cfg(not(target_os = "linux"))]
                     let event_driven = false;
                     let interval = if event_driven && !retry { Duration::from_secs(30) } else { poll };
-                    let mut deadline = clock.mono_ns().saturating_add(interval.as_nanos().min(u64::MAX as u128) as u64);
+                    let mut deadline = failed_at.unwrap_or_else(|| clock.mono_ns()).saturating_add(interval.as_nanos().min(u64::MAX as u128) as u64);
                     loop {
                         if event_driven {
                             if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)(&poll_stop_rx)) {
-                                // 失敗尚未消費的到期工作不能穿透本輪退避。
-                                if !retry { deadline = deadline.min(at); }
+                                // J17：只忽略失敗當下已過期的工作，未來期限仍可提早重試。
+                                if failed_at.is_none_or(|failed| at > failed) { deadline = deadline.min(at); }
                             }
                         }
                         if !poll_stop_rx.is_empty() { let _ = done_tx.send(()); return; }
@@ -128,6 +144,7 @@ impl DeviceWatcher {
                                     #[cfg(target_os = "linux")]
                                     { watch_warning(&crate::traits::PalError::from_errno(5)); watch = None; }
                                 }
+                                coalesce = event.is_ok();
                                 break;
                             },
                             recv(maintenance_rx) -> _ => {},

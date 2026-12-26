@@ -205,7 +205,7 @@ fn j11_scan_panic_reports_failure_and_backs_off_past_expired_maintenance() {
     let (tx, rx) = bounded(32);
     let (_notify, changed) = bounded(1);
     let scans = Arc::new(AtomicUsize::new(0));
-    let handle = DeviceWatcher::start_with_maintenance(Box::new(Panics(dir.path().to_path_buf(), scans.clone())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(0)))));
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(Panics(dir.path().join("by-id"), scans.clone())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(0)))));
     let event = rx.recv_timeout(Duration::from_secs(2));
     // 舊實作漏送失敗時先結束 watcher，忙迴圈也不留下執行緒。
     let wait = waits.recv_timeout(Duration::from_millis(100));
@@ -323,7 +323,7 @@ fn j17_scan_failure_at_2800ms_preserves_3000ms_deadline() {
     let waits = clock.subscribe_idle_waits();
     let (tx, rx) = bounded(32);
     let (_notify, changed) = bounded(1);
-    let handle = DeviceWatcher::start_with_maintenance(Box::new(Fails(dir.path().into())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(3_000_000_000)))));
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(Fails(dir.path().join("by-id"))), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(3_000_000_000)))));
     assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
     let first = waits.recv_timeout(GUARD).unwrap();
     if first.1 != Some(Duration::from_millis(200)) { handle.stop(); panic!("J17：應保留 3.0 秒期限：{first:?}"); }
