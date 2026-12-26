@@ -13,6 +13,9 @@ use crate::traits::{IoWaker, PalResult, posix_io_error};
 #[cfg(all(test, feature = "test-fakes"))]
 thread_local! { pub(super) static FAIL_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+#[cfg(all(test, feature = "test-fakes"))]
+thread_local! { static BEFORE_ADD: std::cell::RefCell<Option<Box<dyn FnMut(&std::path::Path)>>> = std::cell::RefCell::new(None); }
+
 pub(super) struct Watch {
     fd: Arc<OwnedFd>,
     dirs: Vec<PathBuf>,
@@ -86,6 +89,8 @@ impl Watch {
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = BTreeMap::new();
         for path in wanted {
+            #[cfg(all(test, feature = "test-fakes"))]
+            BEFORE_ADD.with(|hook| { if let Some(hook) = hook.borrow_mut().as_mut() { hook(&path); } });
             let name = CString::new(path.as_os_str().as_bytes()).unwrap();
             let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO
                 | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
@@ -106,4 +111,26 @@ impl Drop for Watch {
         self.stop.wake();
         if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[test]
+fn j10_child_created_before_parent_watch_is_armed() {
+    let dir = tempfile::tempdir().unwrap();
+    let serial = dir.path().join("serial");
+    let byid = serial.join("by-id");
+    std::fs::create_dir(&serial).unwrap();
+    let (parent, child) = (serial.clone(), byid.clone());
+    BEFORE_ADD.with(|hook| *hook.borrow_mut() = Some(Box::new(move |path| {
+        if path == parent && !child.exists() { std::fs::create_dir(&child).unwrap(); }
+    })));
+    let watch = Watch::new(vec![byid.clone()]).unwrap();
+    BEFORE_ADD.with(|hook| *hook.borrow_mut() = None);
+    assert!(watch.paths.lock().unwrap().values().any(|p| p == &byid),
+        "J10：父目錄掛載前出現的子目錄必須已掛載，才可採用掃描結果");
+    std::fs::write(byid.join("dut"), "A").unwrap();
+    watch.events.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    std::fs::write(dir.path().join("next"), "B").unwrap();
+    std::fs::rename(dir.path().join("next"), byid.join("dut")).unwrap();
+    watch.events.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
 }

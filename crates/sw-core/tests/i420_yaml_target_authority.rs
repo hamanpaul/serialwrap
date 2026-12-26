@@ -2734,3 +2734,53 @@ fn j11_failed_scan_uses_max_wait_instead_of_expired_stability_deadline() {
     m.mgr.watcher_sender().send(WatcherEvent::ScanFailed(PalError::from_errno(5))).unwrap();
     assert_eq!(next(), None);
 }
+
+/// V053-bab90d6-3：開埠跨過期限，恢復名稱等待必須叫醒已停放的監看者。
+#[test]
+fn j11_failed_manual_open_notifies_restored_name_deadline() {
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    com1_board_waiting_after_replug(&m);
+    let (changed, next) = m.mgr.watcher_maintenance();
+    while changed.try_recv().is_ok() {}
+    let sid = m.mgr.resolve("COM1").unwrap();
+    let attempts = m.serial.open_attempts(REAL_A);
+    m.serial.fail_next_open(REAL_A, OpenError::Other(PalError::from_errno(5)));
+    m.serial.block_open(REAL_A);
+    let mgr = m.mgr.clone();
+    let rpc = std::thread::spawn(move || mgr.route(&sid, SessionRequest::DeviceAttach { force: false }, RPC));
+    wait_until("開埠取走名稱等待", || m.serial.open_attempts(REAL_A) > attempts);
+    m.clock.advance(Duration::from_secs(2));
+    assert_eq!(next(), None, "開埠在途且無其他維護工作時停放至保底");
+    while changed.try_recv().is_ok() {}
+    m.serial.release_open(REAL_A);
+    let _ = rpc.join().unwrap();
+    changed.recv_timeout(Duration::from_secs(2)).expect("恢復過期名稱等待必須通知 watcher");
+    assert!(next().is_some());
+}
+
+/// V053-bab90d6-5：期限查詢等 manager 時，stop 必須中斷等待。
+#[test]
+fn j11_watcher_stop_interrupts_maintenance_query_behind_busy_manager() {
+    struct Empty;
+    impl DeviceSource for Empty {
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { Ok(vec![]) }
+        #[cfg(target_os = "linux")]
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![]) }
+    }
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    let maintenance = m.mgr.watcher_maintenance();
+    let (entered_tx, entered) = crossbeam_channel::bounded(1);
+    let (release, go) = crossbeam_channel::bounded(1);
+    let mgr = m.mgr.clone();
+    let held = std::thread::spawn(move || mgr.hold_pump_for_test(entered_tx, go));
+    entered.recv().unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    let watcher = sw_pal::device_watcher::DeviceWatcher::start_with_maintenance(Box::new(Empty), Duration::from_secs(1), tx, m.clock.clone(), vec![], Some(maintenance));
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), WatcherEvent::Tick));
+    let started = std::time::Instant::now();
+    watcher.stop();
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    held.join().unwrap();
+    assert!(elapsed < Duration::from_secs(1), "停止不可等 manager 工作：{elapsed:?}");
+}

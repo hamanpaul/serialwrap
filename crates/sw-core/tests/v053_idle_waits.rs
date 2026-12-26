@@ -481,3 +481,26 @@ fn j1_gate_subscription_retains_and_coalesces_changes() {
     gate.freeze();
     recv(&b);
 }
+
+/// V053-bab90d6-6：沒有 WorkerStopped 或 Tick 代喚醒，也要取出到期的屏障。
+#[test]
+fn j9_expired_drain_barrier_wakes_parked_mailbox_before_worker_stopped() {
+    use sw_core::mailbox::{Mailbox, MailboxItem};
+    let clock = sw_pal::fakes::clock::FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
+    let mut mailbox = Mailbox::new(4, 4);
+    let safety = mailbox.safety_sender();
+    let (done, finished) = bounded(1);
+    let c = clock.clone();
+    let actor = std::thread::spawn(move || {
+        let item = mailbox.recv_next((1, 0), Some(1), None, &*c);
+        done.send(matches!(item, Some(MailboxItem::Control(ControlEvent::DrainDataBarrier { .. })))).unwrap();
+    });
+    recv(&waits);
+    assert!(sw_core::uart_bridge::wait_for_rx_dispatch_with_timeout_for_test(&safety, 1, 1, Duration::from_millis(100)).is_err());
+    let result = finished.recv_timeout(Duration::from_millis(200));
+    // 清理舊版的無限等待，不把清理喚醒算成成功。
+    safety.send(ControlEvent::Tick).unwrap();
+    actor.join().unwrap();
+    assert_eq!(result.ok(), Some(true), "到期旗標必須直接喚醒信箱");
+}

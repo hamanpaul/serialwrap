@@ -49,9 +49,9 @@ impl RpcWake {
         // 退避不依賴可能失敗的 poll：即使 OS 回 ENOMEM／EBADF，也不會變成忙迴圈。
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "test-fakes")]
-        super::test_hooks::waiting(timeout);
-        #[cfg(feature = "test-fakes")]
         let timeout = super::test_hooks::wait_timeout(timeout);
+        #[cfg(feature = "test-fakes")]
+        super::test_hooks::waiting(timeout);
         let mut pending = match timeout {
             Some(d) => {
                 self.changed

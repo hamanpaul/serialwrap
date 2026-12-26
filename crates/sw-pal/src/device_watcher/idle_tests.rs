@@ -168,3 +168,43 @@ fn j10_ancestor_move_and_recreation_rearms_before_final_scan() {
     delta(&rx, Some(&file));
     handle.stop();
 }
+
+#[test]
+fn j10_fixed_symlink_target_creation_and_removal_wake_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    std::fs::create_dir(&byid).unwrap();
+    let target = dir.path().join("nodes").join("dut");
+    symlink(&target, byid.join("link")).unwrap();
+    let clock = FakeClock::at(0, 0);
+    let (tx, rx) = bounded(32);
+    let handle = DeviceWatcher::start(Box::new(PosixDeviceSource::new(vec![byid], None)), Duration::from_secs(1), tx, clock);
+    tick(&rx);
+    std::fs::create_dir(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "A").unwrap();
+    delta(&rx, Some(&target));
+    std::fs::remove_file(&target).unwrap();
+    delta(&rx, None);
+    handle.stop();
+}
+
+#[test]
+fn j11_scan_panic_reports_failure_and_backs_off_past_expired_maintenance() {
+    struct Panics(std::path::PathBuf);
+    impl DeviceSource for Panics {
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.0.clone()]) }
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { panic!("測試掃描 panic") }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::at(1_000_000_000, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, rx) = bounded(32);
+    let (_notify, changed) = bounded(1);
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(Panics(dir.path().to_path_buf())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|| Some(0)))));
+    let event = rx.recv_timeout(Duration::from_secs(2));
+    // 先結束 watcher，即使舊實作忙迴圈也不留下執行緒。
+    let wait = waits.recv_timeout(Duration::from_millis(100));
+    handle.stop();
+    assert!(matches!(event, Ok(WatcherEvent::ScanFailed(_))), "panic 必須結算掃描失敗：{event:?}");
+    assert_eq!(wait.unwrap().1, Some(Duration::from_secs(1)), "失敗時不可重用已過期維護期限");
+}

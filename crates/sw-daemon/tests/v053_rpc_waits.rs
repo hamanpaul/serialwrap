@@ -346,7 +346,7 @@ fn r5_stop_interrupts_resource_error_backoff() {
             sw_pal::rpc_transport::test_hooks::freeze_wait_deadlines();
             let tx = self.0.clone();
             sw_pal::rpc_transport::test_hooks::observe_wait(Some(Box::new(move |timeout| {
-                assert!(timeout.is_some(), "R5：必須已登記錯誤退避");
+                assert!(timeout.is_some_and(|d| d > GUARD), "R5：必須保留有限時分支，OS 期限須超過 guard");
                 tx.send(()).unwrap();
             })));
             Err(PalError::from_errno(24))

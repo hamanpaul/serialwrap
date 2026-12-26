@@ -9041,6 +9041,14 @@ impl SessionManager {
         drain_events(&self.shared, &self.watcher_rx, &self.note_rx);
     }
 
+    /// 僅測試：模擬 manager 被另一個已受理的工作占住。
+    #[cfg(feature = "test-fakes")]
+    pub fn hold_pump_for_test(&self, entered: Sender<()>, release: Receiver<()>) {
+        let _guard = lock(&self.pump_lock);
+        entered.send(()).unwrap();
+        release.recv().unwrap();
+    }
+
     /// DF-14：於 lock 內依 `device_sort_key` 預先排定動態 COM（在 watcher 啟動前呼叫）。
     /// explicit YAML target／binding override／RELEASED／已有 session 的 by_id 不參與；已用 COM 跳過。
     /// 只有名稱、沒有別名資訊；daemon 改用 [`SessionManager::prepare_dynamic_rank_devices`]。
