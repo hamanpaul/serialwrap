@@ -375,6 +375,14 @@ stdout 混入 prompt 時，先查執行中 daemon 實際載入的 profile 目錄
   human 打字、救援鍵，寫出 0 byte 也算）。`ATTACHING` 期間就看得到 `console_endpoint`、`attached_real_path`、
   `rx_*`，但 `session console-attach` 仍回 `SESSION_NOT_READY`。
 
+## 停止診斷（issue 228）
+
+RX STALL（`TRANSPORT_STALL`）只表示疑似無 RX，與停止行程卡在核心 D state 分開處理。監管停止失敗的 `stop_diagnostics` 及 doctor 的殘留行程說明含 state、wchan 與 SIGKILL 證據；權限不足或 Windows 不支援 proc 時為未知。殭屍與讀取途中消失為已停止，原結束碼不變；on-demand `daemon stop` 仍不等待退出。D 等待解除前再送 SIGKILL 無效，不能靠反覆 kill 或另起 daemon 根治。
+
+systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 manager 範圍選取目標（含無參數 ExecStart），不依顯式 socket 推測另一個 daemon。停止前保留 PID 與建立時間，快照前後核對；PID 重用視為原行程已停止，無法證明身分則標未知。原生 Windows 沒有 proc 證據，維持明確降級。
+
+依 `docs/serialwrap-spec.md`「停止診斷與復原」先確認正確裝置；WSL USB/IP 才由 Windows 擁有者執行 usbipd detach／attach，確認重新列舉與舊 PID 退出後再啟動。必要時先保存工作再執行 `wsl --shutdown`，它會關閉所有 WSL 發行版。原生 Windows 不套用 Linux D state 判讀。真實 USB/IP 故障、硬體復原及 Windows 原生均未在本項實測（BLOCKED-OWNER）；不要把重置完成當作已恢復。
+
 ## 13. 錯誤碼與 last_error 處置目錄（自動產生；勿手改）
 
 本節由 `python3 -m tools.contracts skill-section` 依 `contracts/error_codes.yaml` 與 `contracts/session_last_errors.yaml` 產生；`error_code` 與 session `last_error` 是兩個不同命名空間。修改請改 `contracts/` 後重新產生。
@@ -536,12 +544,3 @@ stdout 混入 prompt 時，先查執行中 daemon 實際載入的 profile 目錄
 <!-- END: generated-fact marker="session-last-errors" -->
 
 Python 0.4.x 的 `PROMPT_TIMEOUT`：命令送出後等不到 prompt，且 CTRL_C／CTRL_D 皆未恢復（或 boot quiet 期間跳過強制按鍵）時，`_transition_to_attached` 會將 session 轉為 ATTACHED。
-
-
-## 停止診斷（issue 228）
-
-RX STALL（`TRANSPORT_STALL`）只表示疑似無 RX，與停止行程卡在核心 D state 分開處理。監管停止失敗的 `stop_diagnostics` 及 doctor 的殘留行程說明含 state、wchan 與 SIGKILL 證據；權限不足或 Windows 不支援 proc 時為未知。殭屍與讀取途中消失為已停止，原結束碼不變；on-demand `daemon stop` 仍不等待退出。D 等待解除前再送 SIGKILL 無效，不能靠反覆 kill 或另起 daemon 根治。
-
-systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 manager 範圍選取目標（含無參數 ExecStart），不依顯式 socket 推測另一個 daemon。停止前保留 PID 與建立時間，快照前後核對；PID 重用視為原行程已停止，無法證明身分則標未知。原生 Windows 沒有 proc 證據，維持明確降級。
-
-依 `docs/serialwrap-spec.md`「停止診斷與復原」先確認正確裝置；WSL USB/IP 才由 Windows 擁有者執行 usbipd detach／attach，確認重新列舉與舊 PID 退出後再啟動。必要時先保存工作再執行 `wsl --shutdown`，它會關閉所有 WSL 發行版。原生 Windows 不套用 Linux D state 判讀。真實 USB/IP 故障、硬體復原及 Windows 原生均未在本項實測（BLOCKED-OWNER）；不要把重置完成當作已恢復。
