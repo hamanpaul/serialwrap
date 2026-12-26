@@ -548,7 +548,7 @@ systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 
 
 ## Windows USB 排除與 WSL 交接（Rust 0.5.3，issue 322）
 
-- Windows `config.yaml` 的 `windows.exclude_usb` 為清單，每筆可填 `vid_pid: "10c4:ea60"`、`serial`、`location`；同筆 AND、多筆 OR，值不分大小寫。空筆、未知鍵或錯誤型別整筆忽略並 WARNING；設定後重新啟動 Windows daemon。無設定沿用原有接管。
+- Windows `config.yaml` 的 `windows.exclude_usb` 為清單，每筆可填 `vid_pid: "10c4:ea60"`、`serial`、`location`；同筆 AND、多筆 OR，值不分大小寫。空筆、未知鍵或錯誤型別整筆忽略並 WARNING；設定後重新啟動 Windows daemon。無設定沿用原有接管。 USB 反查先核對目前在場的 PnP instance，忽略離線歷史 PortName；在場清單不可讀時維持未知。doctor 與 daemon 共用含 serial_console 兩端的有效 COM 排除集合，登錄失敗仍揭露排除設定警告。
 - `session list` 的選填 `usb` 與 doctor 裝置項的 `usb_devices` 提供 VID:PID、instance 以對照 `usbipd list`。`usb_excluded` 為排除 COM，`usb_warnings` 為格式警告；`usb_unknown` 表示未知身分仍自動接管，不代表排除成功。非 Windows 不輸出這些欄位。位置比對登錄 LocationInformation，無序號的 CH340 不可依生成的 instance 當序號匹配。
 - 交給 WSL：Windows 先 `serialwrap device release --selector <Windows-session>`，新增排除並重新啟動 Windows daemon，再 `usbipd attach --wsl --busid <BUSID>`。已排除、沒有 session 時略過 release。
 - 還給 Windows：`usbipd detach --busid <BUSID>`，移除排除並重新啟動 Windows daemon，再對保留的 RELEASED session `serialwrap device attach --selector <Windows-session>`。全新裝置可自動接管。兩端的 session selector 不一定等於實體 COM。

@@ -253,6 +253,8 @@ windows:
 
 Each entry requires at least one of `vid_pid` (`VVVV:PPPP`), `serial`, or `location`. All fields within an entry must match; entries are alternatives, and values are case insensitive. A VID:PID-only entry excludes every matching adapter. Invalid entries are ignored individually with a WARNING, and `doctor` lists them in `usb_warnings`. Restart the Windows daemon after editing this setting. No setting preserves existing automatic takeover. USB identity is read from Enum USB/FTDIBUS only when a new COM appears; a COM disappearing clears its cache. Unknown identity (permission denial, non-USB, or conflicting registry instances) keeps automatic takeover and is listed in `doctor.usb_unknown` within its `devices` check. Unknown serial/location cannot match a rule requiring that field. `location` matches registry `LocationInformation`; a generated CH340 instance is not a serial number. FTDI serials are verified against the USB parent rather than guessed from a channel suffix.
 
+USB identity lookup first checks the currently present PnP instances; historical `PortName` entries for offline adapters cannot identify the current COM device. If that check fails, identity stays unknown and automatic takeover continues under U4.
+
 Use `session list`'s optional `usb` object (`vid_pid`, `instance`, `serial`, `location`) and the `doctor` devices check's `usb_devices` to compare managed adapters with `usbipd list`. Non-Windows output omits these fields.
 
 Detection gap pending a ruling: if an adapter is replaced between polls and the same COM never appears absent, the cached identity cannot detect that replacement. Restart the Windows daemon to rebuild the cache; reliable invalidation would require a device event or an agreed change to U2.
@@ -534,6 +536,8 @@ windows:
 ```
 
 每筆至少指定 `vid_pid`（`VVVV:PPPP`）、`serial`、`location` 之一；同筆全部符合，多筆任一符合，值不分大小寫。只填 VID:PID 會排除所有相符 adapter。格式錯的項目整筆不採用並記 WARNING，`doctor` 的 `usb_warnings` 逐筆列出。編輯後重新啟動 Windows daemon；未設定時沿用原有自動接管。只有新 COM 出現才讀 Enum USB／FTDIBUS，COM 消失即清除該筆快取。識別未知（權限不足、非 USB 或登錄 instance 衝突）仍自動接管，列在 `doctor` 的 `devices` 項之 `usb_unknown`；序號／位置未知時不匹配要求該欄位的條件。`location` 比對登錄 `LocationInformation`；CH340 的位置型 instance 不當序號，FTDI 序號由 USB 父節點核對，不猜通道後綴。
+
+USB 識別反查先核對目前在場的 PnP instance；離線 adapter 留下的歷史 `PortName` 不會套給目前的 COM。核對失敗時身分維持未知，依 U4 保留自動接管。
 
 `session list` 的選填 `usb` 物件（`vid_pid`、`instance`、`serial`、`location`），以及 `doctor` 裝置項的 `usb_devices` 可與 `usbipd list` 對照自動接管的 adapter；非 Windows 不輸出這些欄位。
 
