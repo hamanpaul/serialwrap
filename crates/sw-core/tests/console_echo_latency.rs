@@ -408,6 +408,40 @@ fn run_console_input_flood_probe_with(
     }
 }
 
+/// 一個按鍵樣本的核心取樣迴圈：必須先經 UART TX（DUT 收到該 byte），console 才可接受回顯；
+/// 本地回顯（line mode）不算。`should_stop` 決定何時結束等待（`console_seen` 告知是否已於 console 端觀察到該 byte）。
+fn echo_sample_until(
+    rig: &ActorRig,
+    console: &sw_pal::fakes::console::FakeConsoleRef,
+    key: u8,
+    mut should_stop: impl FnMut(Instant, bool) -> Option<String>,
+) -> Result<Duration, String> {
+    let before = console.written_len();
+    let tx_before = rig.dev.tx_len();
+    let t = Instant::now();
+    console.push_input(&[key]);
+    let mut uart_seen = false;
+    let mut console_seen = false;
+    loop {
+        if !uart_seen && rig.dev.tx_len() > tx_before && rig.dev.tx_since(tx_before).contains(&key) {
+            uart_seen = true;
+        }
+        if !console_seen && console.written_len() > before {
+            let w = console.written();
+            if w.len() > before && w[before..].contains(&key) {
+                console_seen = true;
+            }
+        }
+        if uart_seen && console_seen {
+            return Ok(t.elapsed());
+        }
+        if let Some(reason) = should_stop(t, console_seen) {
+            return Err(format!("uart_seen={uart_seen} console_seen={console_seen}：{reason}"));
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// 一個按鍵樣本：必須先經 UART TX（DUT 收到該 byte），console 才可接受回顯；本地回顯（line mode）不算。
 /// 回 `Err` 表示 deadline 內 UART 未收到該按鍵或 console 未見回顯。
 fn echo_sample(
@@ -416,27 +450,9 @@ fn echo_sample(
     key: u8,
     deadline: Duration,
 ) -> Result<Duration, String> {
-    let before = console.written_len();
-    let tx_before = rig.dev.tx_len();
-    let t = Instant::now();
-    console.push_input(&[key]);
-    let limit = t + deadline;
-    let mut uart_seen = false;
-    loop {
-        if !uart_seen && rig.dev.tx_len() > tx_before && rig.dev.tx_since(tx_before).contains(&key) {
-            uart_seen = true;
-        }
-        if uart_seen && console.written_len() > before {
-            let w = console.written();
-            if w.len() > before && w[before..].contains(&key) {
-                return Ok(t.elapsed());
-            }
-        }
-        if Instant::now() >= limit {
-            return Err(format!("uart_seen={uart_seen}：UART TX／loopback RX 未在 {deadline:?} 內完成"));
-        }
-        std::thread::yield_now();
-    }
+    echo_sample_until(rig, console, key, |t, _| {
+        (t.elapsed() >= deadline).then(|| format!("UART TX／loopback RX 未在 {deadline:?} 內完成"))
+    })
 }
 
 /// 按鍵 UART 寫入「已開始、尚未送抵」期間的控制要求（V053-8ce7fe4-1）：
@@ -711,8 +727,10 @@ fn console_keystroke_echo_verdict_modes() {
     assert!(evaluate_keystroke_echo_verdict(&fast[..499], 500, 0, 0, false, limit).is_err());
 }
 
-/// 負對照：line mode（第二個 console、非 raw owner）的本地回顯不經 UART，`echo_sample` 必須判為失敗——
+/// 負對照：line mode（第二個 console、非 raw owner）的本地回顯不經 UART，`echo_sample_until` 必須判為失敗——
 /// 證明上面的 SLO 測試不會把本地回顯量成 DUT 回顯。
+/// 必須在**同一次取樣**中確實觀察到本地回顯 `z` 且 UART 沒有 `z` 後才結束取樣並斷言拒絕，不得以「回顯尚未到達」
+/// 的固定逾時代替拒絕結果（否則移除 `uart_seen &&` 也會假綠）。
 #[test]
 fn console_echo_sample_rejects_local_echo() {
     let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -720,24 +738,82 @@ fn console_echo_sample_rejects_local_echo() {
     let _c1 = rig.attach_pty_console("c1");
     let c2 = rig.attach_pty_console("c2");
     rig.dev.set_loopback(true);
-    std::thread::sleep(Duration::from_millis(50));
+    // 先等兩個 console 的註冊對 actor 可見（c1 為 raw owner、c2 為非 owner 的 line mode），再開始負對照取樣。
+    rig.wait_for("c1 為 raw owner 且 c2 為非 owner", |r| {
+        let list = r.request(SessionRequest::ConsoleList);
+        let Some(PyValue::List(rows)) = list.get("consoles") else {
+            return false;
+        };
+        let has_c1_owner = rows.iter().any(|row| match row {
+            PyValue::Dict(d) => {
+                d.get("client_id") == Some(&PyValue::from("c1"))
+                    && d.get("interactive_owner") == Some(&PyValue::Bool(true))
+            }
+            _ => false,
+        });
+        let has_c2_line = rows.iter().any(|row| match row {
+            PyValue::Dict(d) => {
+                d.get("client_id") == Some(&PyValue::from("c2"))
+                    && d.get("interactive_owner") == Some(&PyValue::Bool(false))
+            }
+            _ => false,
+        });
+        has_c1_owner && has_c2_line
+    });
     let before = c2.written_len();
-    let r = echo_sample(&rig, &c2, b'z', Duration::from_millis(300));
-    assert!(r.is_err(), "line mode 本地回顯不得通過：{r:?}");
-    // 本地回顯由 hub 寫給 console，注入延遲下會晚於上面的 300 ms 取樣期限才到；等這個明確事件發生再判定
-    // （自最後一次進展起算的安全網：console 寫出位元組數有變動即重算）。
-    let mut seen = c2.written_len();
-    let mut stall_deadline = Instant::now() + RIG_WAIT;
-    let hard = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
-    while !c2.written()[before..].contains(&b'z') {
+    let tx_before = rig.dev.tx_len();
+    let hub_status = rig.hub_status();
+    let actor_probe = rig.actor_probe();
+    let started = Instant::now();
+    let hard = started + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+    let mut stall_deadline = started + RIG_WAIT;
+    let mut last_progress = (
+        c2.written_len(),
+        hub_status.loops.load(Ordering::Acquire),
+        actor_probe.data_items(),
+    );
+    let mut barrier_done = false;
+    let r = echo_sample_until(&rig, &c2, b'z', |_t, console_seen| {
+        if console_seen {
+            if !barrier_done {
+                // 先以 actor 屏障確認該輸入事件已完整結算，並讓取樣迴圈再檢一次 uart_seen 後才停止。
+                let _ = rig.get_state();
+                barrier_done = true;
+                return None;
+            }
+            return Some("已觀察到本地回顯，但 UART 未收到該鍵（line mode 本地回顯被拒絕）".to_string());
+        }
         let now = Instant::now();
-        if c2.written_len() != seen {
-            seen = c2.written_len();
+        let progress = (
+            c2.written_len(),
+            hub_status.loops.load(Ordering::Acquire),
+            actor_probe.data_items(),
+        );
+        if progress != last_progress {
+            last_progress = progress;
             stall_deadline = (now + RIG_WAIT).min(hard);
         }
-        assert!(now < stall_deadline, "line editor 確實本地回顯（負對照前提）：{RIG_WAIT:?} 內沒有進展");
+        assert!(
+            now < stall_deadline,
+            "line editor 確實本地回顯（負對照前提）：{RIG_WAIT:?} 內沒有進展"
+        );
         std::thread::sleep(Duration::from_millis(1));
-    }
+        None
+    });
+    let err = r.expect_err("line mode 本地回顯不得通過");
+    assert!(
+        err.contains("console_seen=true"),
+        "必須於同一次取樣內實際觀察到本地回顯再拒絕：{err}"
+    );
+    assert!(
+        err.contains("uart_seen=false"),
+        "line mode 單字元不得送至 UART：{err}"
+    );
+    assert!(c2.written()[before..].contains(&b'z'), "line editor 確實本地回顯");
+    assert!(
+        !rig.dev.tx_since(tx_before).contains(&b'z'),
+        "負對照前提：UART 不得收到本地回顯的單字元"
+    );
 }
 
 #[test]

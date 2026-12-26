@@ -551,13 +551,17 @@ fn stop_during_multi_candidate_probe() {
     assert!(t0.elapsed() < Duration::from_secs(2), "stop() 在 2.0 s 內返回");
     assert_eq!((r.joined, r.unlinked), (true, true));
     assert!(r.stalled_threads.is_empty());
+    // coordinator 的外層 finally 於 `stop()` 返回前同步解除全部候選的 flash-critical，
+    // 必須在進入任何非同步等待前立即檢查（不可被後續等待掩蓋）。
+    for com in ["COM0", "COM1", "COM2"] {
+        assert!(!rig.flash_critical(com), "{com} 在 stop() 返回時已 unmark");
+    }
     // flash_mode 由各 session actor 處理 coordinator 送出的 `FlashProbeReleased`／停止收尾後才清為 Off，
     // 與 `stop()` 返回之間沒有同步點；actor 每筆處理被延遲時，立即讀取會停在 `Probe(n)`。等這個明確的結果，
     // 不用固定時間（`wait_real` 只是安全網）。
     for com in ["COM0", "COM1", "COM2"] {
         wait_real(&format!("{com} flash_mode 清為 Off"), || rig.flash_mode_of(com) == FlashMode::Off);
         assert_eq!(rig.flash_mode_of(com), FlashMode::Off, "{com}");
-        assert!(!rig.flash_critical(com), "{com} 已 unmark");
     }
     assert_eq!(rig.events_of("COM0", "FlashProbeReleased").len(), 1, "已命中者於收尾 Released");
     assert_eq!(rig.events_of("COM1", "FlashProbeReleased").len(), 1);
