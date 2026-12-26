@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::traits::UsbTopology;
 
 /// 以 `sysfs_root`（預設 `/sys`）解析 USB busid；測試可注入 tempdir。
+#[derive(Clone)]
 pub struct SysfsUsbTopology {
     root: PathBuf,
 }
@@ -134,6 +135,61 @@ fn realpath_lenient(path: &Path) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(resolved))
 }
 
+impl SysfsUsbTopology {
+    pub(crate) fn usb_identity(&self, real_path: &str) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let name = real_path.strip_prefix("/dev/").filter(|s| !s.is_empty() && !s.contains('/'))?;
+        let root = self.root.canonicalize().ok()?;
+        let tty = root.join("class/tty").join(name).join("device").canonicalize().ok()?;
+        if !tty.starts_with(root.join("devices")) { return None; }
+        let device = tty.ancestors().find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(is_busid))?;
+        let busid = device.file_name()?.to_str()?;
+        if root.join("bus/usb/devices").join(busid).canonicalize().ok()?.as_path() != device { return None; }
+        let metadata = device.metadata().ok()?;
+        let tty_meta = tty.metadata().ok()?;
+        let number = std::fs::read_to_string(device.join("devnum")).ok()?;
+        let serial = std::fs::read_to_string(device.join("serial")).unwrap_or_default();
+        Some(format!("{busid}:{}:{}:{}:{}:{}", metadata.dev(), metadata.ino(), tty_meta.ino(), number.trim(), serial.trim()))
+    }
+    pub fn prepare_reset(&self, real_path: &str) -> Result<Box<dyn crate::usb_reset::UsbReset>, crate::usb_reset::UsbResetError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use crate::usb_reset::UsbResetError;
+        // 重置與提示不同：不能沿用 lenient realpath，也不能接受懸空連結或由名稱猜 busid。
+        let unavailable = || UsbResetError::unavailable("找不到可驗證的 USB busid（非 USB 或 sysfs 不可讀）");
+        let name = real_path.strip_prefix("/dev/").filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..").ok_or_else(unavailable)?;
+        let root = self.root.canonicalize().map_err(|_| unavailable())?;
+        let tty = root.join("class/tty").join(name).join("device").canonicalize().map_err(|_| unavailable())?;
+        if !tty.starts_with(root.join("devices")) { return Err(unavailable()); }
+        let device = tty.ancestors().find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(is_busid)).ok_or_else(unavailable)?;
+        let busid = device.file_name().unwrap().to_str().unwrap().to_string();
+        let link = root.join("bus/usb/devices").join(&busid);
+        if link.canonicalize().ok().as_deref() != Some(device) { return Err(unavailable()); }
+        // USB 裝置即使只有一個 session，也可能有另一個尚未綁定的序列埠。
+        let mut ports = Vec::new();
+        for entry in std::fs::read_dir(root.join("class/tty")).map_err(|_| unavailable())? {
+            let entry = entry.map_err(|_| unavailable())?;
+            if entry.path().join("device").canonicalize().is_ok_and(|p| p.starts_with(device)) {
+                ports.push(format!("/dev/{}", entry.file_name().to_string_lossy()));
+            }
+        }
+        ports.sort();
+        ports.dedup();
+        if !ports.iter().any(|p| p == real_path) { return Err(unavailable()); }
+        let auth = device.join("authorized");
+        let metadata = std::fs::symlink_metadata(&auth).map_err(|_| unavailable())?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() { return Err(unavailable()); }
+        let denied = || crate::usb_reset::UsbResetError { code: "USB_RESET_PERMISSION_DENIED", message: "沒有 authorized 寫入權限；未變更裝置".into(), exit_code: 1 };
+        if metadata.permissions().mode() & 0o222 == 0 { return Err(denied()); }
+        let file = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&auth).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { UsbResetError::failed(e.to_string()) }
+        })?;
+        let identity = self.usb_identity(real_path).ok_or_else(unavailable)?;
+        Ok(Box::new(AuthorizedReset { file, auth, link, device: device.to_path_buf(), busid, ports,
+            topology: self.clone(), real_path: real_path.to_string(), identity }))
+    }
+
+}
+
 impl UsbTopology for SysfsUsbTopology {
     fn usb_busid(&self, real_path: &str) -> Option<String> {
         if real_path.is_empty() {
@@ -150,6 +206,78 @@ impl UsbTopology for SysfsUsbTopology {
         text.rsplit('/')
             .find(|seg| is_busid(seg))
             .map(str::to_string)
+    }
+}
+
+/// 保留開檔時的 inode，且每次切換前重核拓樸；不建立任何 sysfs 檔案。
+struct AuthorizedReset {
+    topology: SysfsUsbTopology,
+    real_path: String,
+    identity: String,
+    file: std::fs::File,
+    auth: PathBuf,
+    link: PathBuf,
+    device: PathBuf,
+    busid: String,
+    ports: Vec<String>,
+}
+impl crate::usb_reset::UsbReset for AuthorizedReset {
+    fn busid(&self) -> &str { &self.busid }
+    fn ports(&self) -> &[String] { &self.ports }
+    fn reset(&mut self) -> Result<(), crate::usb_reset::UsbResetError> {
+        use std::os::unix::fs::MetadataExt;
+        let fail = |e: std::io::Error| crate::usb_reset::UsbResetError::failed(e.to_string());
+        if self.topology.usb_identity(&self.real_path).as_ref() != Some(&self.identity)
+            || self.link.canonicalize().ok().as_ref() != Some(&self.device) {
+            return Err(crate::usb_reset::UsbResetError::unavailable("USB 拓樸已改變，取消重置"));
+        }
+        let current = std::fs::symlink_metadata(&self.auth).map_err(fail)?;
+        let opened = self.file.metadata().map_err(fail)?;
+        if current.file_type().is_symlink() || current.dev() != opened.dev() || current.ino() != opened.ino() {
+            return Err(crate::usb_reset::UsbResetError::unavailable("authorized 已被替換，取消重置"));
+        }
+        toggle_authorized(&mut self.file).map_err(fail)
+    }
+}
+
+fn toggle_authorized(file: &mut (impl std::io::Write + std::io::Seek)) -> std::io::Result<()> {
+    use std::io::SeekFrom;
+    file.seek(SeekFrom::Start(0))?;
+    let off = file.write_all(b"0");
+    // 即使停用寫入失敗，也盡力恢復原裝置；任一失敗均回非零，不宣稱已恢復。
+    let on = file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(b"1"));
+    off.and(on)
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use std::io::{self, Seek, SeekFrom, Write};
+    #[derive(Default)]
+    struct Writes { bytes: Vec<Vec<u8>>, seeks: Vec<SeekFrom>, fail_off: bool }
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.push(bytes.to_vec());
+            if self.fail_off && bytes == b"0" { Err(io::Error::other("停用失敗")) } else { Ok(bytes.len()) }
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl Seek for Writes {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> { self.seeks.push(position); Ok(0) }
+    }
+    /// T4、T8：只在記憶體記錄每次寫入，精確斷言 0 → 1，不接觸任何 sysfs。
+    #[test]
+    fn t4_authorized_writes_zero_then_one() {
+        let mut writes = Writes::default();
+        super::toggle_authorized(&mut writes).unwrap();
+        assert_eq!(writes.bytes, [b"0", b"1"]);
+        assert_eq!(writes.seeks, [SeekFrom::Start(0), SeekFrom::Start(0)]);
+    }
+    /// T4：停用寫入失敗仍嘗試恢復，但整個操作必須失敗。
+    #[test]
+    fn t4_failed_off_still_attempts_on_and_returns_failure() {
+        let mut writes = Writes { fail_off: true, ..Default::default() };
+        assert!(super::toggle_authorized(&mut writes).is_err());
+        assert_eq!(writes.bytes, [b"0", b"1"]);
     }
 }
 

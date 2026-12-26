@@ -111,17 +111,19 @@ pub fn run_service(ns: &Namespace, ctx: &mut CliCtx) -> i32 {
         return finish_service_action_response(ctx, response, request, |_, _, _, _| None);
     }
     // on-demand／未知模式不呼叫任何監管後端（Python `service_action` 亦不呼叫 systemctl）；結果與 NO_SYSTEMD 相同。
+    let stop_pids = stop_diagnostic_identities(ctx, &mode, action);
     let result = if mode.is_supervised() {
         ctx.p.service.action(&mode, action, with_sudo)
     } else {
         no_systemd_result(&mode, action)
     };
 
-    let mut resp = result_to_pydict(&result);
+    let mut resp = stop_result_with_diagnostics(ctx, &result, &mode, action, &stop_pids);
     if let Some(raw) = raw_mode_json {
         resp.insert("mode", raw);
     }
     let code = if result.ok { 0 } else { 2 };
+    crate::stop_diagnostics::print(ctx, &resp);
     let _ = output::print_json(&mut ctx.io, &resp);
     let _ = output::mirror_err(&mut ctx.io, &resp, Some(&context));
     code
@@ -433,6 +435,7 @@ fn emit_service_action_response(
     if let Some(route) = routed_to {
         response.insert("_routed_to", PyValue::Str(route.to_string()));
     }
+    crate::stop_diagnostics::print(ctx, &response);
     let _ = output::print_json(&mut ctx.io, &response);
     let _ = output::mirror_err(&mut ctx.io, &response, Some(context));
     code
@@ -526,9 +529,11 @@ fn service_action_response_unlocked(
                 }
                 return (resp, 0);
             }
-            Err(crate::graceful_stop::StopFailure::Timeout { phase, .. }) => {
+            Err(crate::graceful_stop::StopFailure::Timeout { phase, id, .. }) => {
                 let mut resp = service_failure(mode, action, "daemon 未在期限內結束", phase);
                 resp.insert("graceful", PyValue::Bool(false));
+                let pids = crate::stop_diagnostics::identities(&id);
+                crate::stop_diagnostics::attach(ctx, &mut resp, &pids);
                 if keep_disabled {
                     resp.insert(
                         "hint",
@@ -583,13 +588,87 @@ fn service_action_response_unlocked(
         }
     }
 
+    let stop_pids = stop_diagnostic_identities(ctx, mode, action);
     let result = if mode.is_supervised() {
         ctx.p.service.action(mode, action, with_sudo)
     } else {
         no_systemd_result(mode, action)
     };
     let code = if result.ok { 0 } else { 2 };
-    (result_to_pydict(&result), code)
+    (stop_result_with_diagnostics(ctx, &result, mode, action, &stop_pids), code)
+}
+
+// 診斷與監管器實際停止的 scope／固定 unit 一致，不以 CLI endpoint 推測目標。
+// 只讀本機 proc，不查 MainPID、不新增監管命令或等待。
+fn stop_diagnostic_identities(
+    ctx: &CliCtx<'_>,
+    mode: &SupervisionMode,
+    action: ServiceAction,
+) -> Vec<sw_pal::proc_scan::ProcIdentity> {
+    if !matches!(mode, SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem)
+        || !matches!(action, ServiceAction::Stop | ServiceAction::Restart)
+    {
+        return Vec::new();
+    }
+    let mut identities = Vec::new();
+    for daemon in ctx.p.procs.serialwrapd_instances().unwrap_or_default() {
+        let Some(cgroup) = ctx.p.procs.proc_cgroup(daemon.pid) else { continue; };
+        // v2 優先；v1 只採 systemd 階層，不把其他 controller 的路徑當 unit。
+        fn fields(line: &str) -> Option<(&str, &str, &str)> {
+            let mut fields = line.splitn(3, ':');
+            Some((fields.next()?, fields.next()?, fields.next()?))
+        }
+        let path = cgroup.lines().filter_map(fields)
+            .find_map(|(id, controllers, path)| (id == "0" && controllers.is_empty()).then_some(path))
+            .or_else(|| cgroup.lines().filter_map(fields)
+                .find_map(|(_, controllers, path)| (controllers == "name=systemd").then_some(path)));
+        let Some(path) = path.map(str::trim) else { continue; };
+        let matches = match mode {
+            SupervisionMode::SystemdSystem => path.strip_prefix('/').is_some_and(|tail| {
+                let mut parts = tail.rsplit('/');
+                parts.next() == Some("serialwrap.service")
+                    && parts.all(|part| part.ends_with(".slice") && part.len() > ".slice".len())
+            }),
+            SupervisionMode::SystemdUser => ctx.p.procs.current_uid().is_some_and(|uid| {
+                let prefix = format!("/user.slice/user-{uid}.slice/user@{uid}.service/");
+                let Some(tail) = path.strip_prefix(&prefix) else { return false; };
+                let mut parts = tail.rsplit('/');
+                parts.next() == Some("serialwrap.service")
+                    && parts.all(|part| part.ends_with(".slice"))
+            }),
+            _ => false,
+        };
+        if matches {
+            if let Some(id) = daemon.tree.into_iter().find(|id| id.pid == daemon.pid) {
+                identities.push(id);
+            }
+        }
+    }
+    identities.sort_by_key(|id| id.pid);
+    identities.dedup_by_key(|id| id.pid);
+    identities
+}
+
+fn stop_result_with_diagnostics(
+    ctx: &CliCtx<'_>,
+    result: &ServiceResult,
+    mode: &SupervisionMode,
+    action: ServiceAction,
+    pids: &[sw_pal::proc_scan::ProcIdentity],
+) -> PyDict {
+    let mut response = result_to_pydict(result);
+    // systemctl 已完成原有停止等待後才讀診斷；不增加等待、不重試、不送訊號。
+    if !result.ok
+        && matches!(action, ServiceAction::Stop | ServiceAction::Restart)
+        && matches!(
+            mode,
+            SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem
+        )
+        && result.rc.is_some()
+    {
+        crate::stop_diagnostics::attach(ctx, &mut response, pids);
+    }
+    response
 }
 
 fn service_failure(

@@ -13,6 +13,17 @@ use support::*;
 
 const OK_LIST: &str = r#"{"ok":true,"sessions":[]}"#;
 
+#[test]
+fn bc50_session_list_json_preserves_stale_rows() {
+    let payload = r#"{"ok":true,"sessions":[{"session_id":"t:COM0","state":"READY","stale":true,"stale_reason":"actor_unresponsive"},{"session_id":"t:COM1","state":"READY"}]}"#;
+    let base = TestEnv::posix();
+    let endpoint = base.default_socket();
+    let t = base.with_rpc_ok(&endpoint, "session.list", payload);
+    let (rc, out, err) = t.run(&["session", "list"]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(sw_proto::pyjson::loads(out.trim()).unwrap(), sw_proto::pyjson::loads(payload).unwrap());
+}
+
 fn ping_ok(t: &TestEnv, ep: &str) -> bool {
     let spec = EndpointSpec::Unix(std::ffi::OsString::from(ep.trim_start_matches("unix://")));
     t.rpc()

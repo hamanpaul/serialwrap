@@ -86,7 +86,7 @@ pub const PY_VERSION_CODE: &str = "import sys;print('%d.%d.%d'%sys.version_info[
 pub const PYYAML_CODE: &str = "import yaml;print(getattr(yaml,'__version__','已安裝'))";
 pub const PYSERIAL_CODE: &str = "import serial;print(getattr(serial,'__version__','已安裝'))";
 /// `health.status` 的固定逾時（秒）；doctor 不讀 `--timeout`／`--retries`（01 §4.6）。
-const HEALTH_TIMEOUT_S: f64 = 0.5;
+const HEALTH_TIMEOUT_S: f64 = 2.0;
 
 // ---- 07 §7.3 固定字串常數（逐列對照；detail／fix 逐字不得改動，A/B 與單元測試已鎖字串）----
 /// `python`：版本低於 3.10 的 fix（07 §7.3）。
@@ -325,7 +325,7 @@ fn plain_endpoint(ctx: &CliCtx) -> String {
     cfg_socket(ctx).unwrap_or_else(|| endpoint_resolve::local_default_endpoint(ctx))
 }
 
-/// `health.status`（0.5 s 固定逾時）；失敗一律回空字典（doctor 永不拋例外）。
+/// `health.status`（2 s 固定逾時）；失敗一律回空字典（doctor 永不拋例外）。
 fn health_status(ctx: &CliCtx, endpoint: &str) -> PyDict {
     client::call(
         ctx,
@@ -1168,22 +1168,32 @@ fn check_supervision_mode(ctx: &CliCtx) -> Check {
 
 /// `single_daemon`：同機 serialwrapd 多開（>1）即 not ok。
 fn check_single_daemon(ctx: &CliCtx) -> Check {
-    let count = daemon_instances(ctx).len();
+    let mut pids = daemon_instances(ctx).into_iter().map(|d| d.pid).collect::<Vec<_>>();
+    pids.extend(ctx.p.procs.stopping_serialwrapd());
+    pids.sort_unstable();
+    pids.dedup();
+    let probes = pids.into_iter().map(|pid| (pid, ctx.p.procs.stop_probe(pid)))
+        .filter(|(_, probe)| probe.status != "stopped").collect::<Vec<_>>();
+    let stuck = probes.iter().filter(|(_, probe)| probe.stuck_after_kill()).collect::<Vec<_>>();
+    let count = probes.len() - stuck.len();
     let multi_open = count > 1;
+    let mut extra = PyDict::new();
+    let mut detail = format!("{count} 個 serialwrapd 在跑{}", if multi_open { DETAIL_MULTI_OPEN } else { "" });
+    let fix = if stuck.is_empty() {
+        if multi_open { FIX_SINGLE_DAEMON.to_string() } else { String::new() }
+    } else {
+        let messages = stuck.iter().map(|(pid, probe)| format!("PID {pid}：{}", crate::stop_diagnostics::message(probe))).collect::<Vec<_>>().join("；");
+        detail.push_str(&format!("；殘留行程停止卡住：{messages}"));
+        extra.insert("stop_diagnostics", PyValue::List(stuck.iter().map(|(pid, probe)| crate::stop_diagnostics::entry(Some(*pid), probe)).collect()));
+        format!("復原：{}", crate::stop_diagnostics::RECOVERY)
+    };
     Check {
         check: "single_daemon",
-        ok: !multi_open,
-        detail: format!(
-            "{count} 個 serialwrapd 在跑{}",
-            if multi_open { DETAIL_MULTI_OPEN } else { "" }
-        ),
-        fix: Some(if multi_open {
-            FIX_SINGLE_DAEMON.to_string()
-        } else {
-            String::new()
-        }),
+        ok: !multi_open && stuck.is_empty(),
+        detail,
+        fix: Some(fix),
         advisory: false,
-        extra: PyDict::new(),
+        extra,
     }
 }
 

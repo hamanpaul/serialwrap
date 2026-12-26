@@ -1740,6 +1740,27 @@ fn update_busy_recovering() {
 }
 
 #[test]
+fn bc50_update_safety_stale_idle_session_refuses() {
+    let t = TestEnv::windows()
+        .with_supervisor_state("windows-task", false, false)
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_rpc_ok(TestEnv::win_endpoint(), "health.ping", "{\"ok\":true}")
+        .with_rpc_ok(TestEnv::win_endpoint(), "mcu.status", "{\"flashing\":false,\"ok\":true}")
+        .with_rpc_ok(TestEnv::win_endpoint(), "session.list", r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false,"stale":true,"stale_reason":"actor_unresponsive"}]}"#);
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2);
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "probe")),
+        ("INVALID_RESPONSE", "update_safety_check", "session.list"),
+        "最後已知 READY 與閒置欄位不能成為更新許可"
+    );
+}
+
+#[test]
 fn update_safety_malformed_session_list_refuses() {
     let t = TestEnv::windows()
         .with_supervisor_state("windows-task", false, false)
@@ -2626,6 +2647,26 @@ fn update_revert_keeps_journal_when_previous_tty_holder_remains() {
     assert_eq!(s(&json(&current), "bundle_version"), CURRENT_VERSION);
     let journal = t.journal_json().expect("失敗回退需保留 journal");
     assert_eq!(s(&journal, "step"), "start_and_verify");
+}
+
+#[test]
+fn bc50_update_new_daemon_stale_released_session_reverts() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_rpc_ok(TestEnv::win_endpoint(), "session.list", r#"{"ok":true,"sessions":[{"com":"COM1","state":"RELEASED","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false}]}"#)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch("session.list", r#"{"ok":true,"sessions":[{"com":"COM1","state":"RELEASED","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false,"stale":true,"stale_reason":"actor_unresponsive"}]}"#);
+    t.write_file(&t.state_dir().join("state.json"), b"{\"released\":{\"COM1\":{\"released_by\":\"test\"}}}\n");
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "未回應的 RELEASED 列不能通過新版狀態驗證：{out}");
+    let j = json(&out);
+    assert_eq!(s(&j, "reason"), "state_incompatible");
+    assert!(b(&dict(&j, "update"), "reverted"));
 }
 
 #[test]

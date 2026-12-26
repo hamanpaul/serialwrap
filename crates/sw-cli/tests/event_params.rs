@@ -202,3 +202,20 @@ fn rm_keeps_valid_utf8_argv_unchanged() {
         r#"{"id":1,"method":"event.rule_delete","params":{"rule_id":"ünï"}}"#,
     );
 }
+
+/// T3：新命令經完整 CLI 分派，既有十個事件命令的 wire 斷言維持。
+#[test]
+fn t3_session_event_test_wire() {
+    assert_wire(&["event", "test", "--selector", "COM0", "--event", "transport_stall"], r#"{"id":1,"method":"event.test","params":{"selector":"COM0","event":"transport_stall"}}"#);
+}
+/// T4、T6：重置只由明確的命令送出，force 必須由操作者指定。
+#[test]
+fn t4_t6_usb_reset_cli_wire() {
+    for argv in [vec!["device", "usb-reset", "--selector", "COM0"],vec!["device", "usb-reset", "--selector", "COM0", "--force"]] {
+        let ns = sw_cli::argparse::parse_args(&sw_cli::cli_spec::root_spec(&sw_cli::cli_spec::SpecDefaults {version_line:"serialwrap".into(),profile_dir:"/fake/profiles".into(),lock_path:"/fake/lock".into()}), &argv.iter().map(|s|s.to_string()).collect::<Vec<_>>(), 78);
+        // CLI 內執行，不再映射任何重置 RPC；正式路徑由 usb_reset_i233 驗證。
+        let sw_cli::argparse::ParseResult::Ok(ns)=ns else {panic!("解析失敗")};
+        assert_eq!(sw_cli::commands::rpc_cmds::request_for(&ns),None);
+        assert_eq!(matches!(ns.get("force"),sw_cli::argparse::ArgValue::Bool(true)),argv.contains(&"--force"));
+    }
+}

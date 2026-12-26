@@ -431,3 +431,21 @@ fn doctor_covers_wal_types_python_errors_other_installs_wsl_devices_and_profile_
     assert!(!b(vp_w, "ok"));
     assert!(s(vp_w, "detail").contains("daemon_version"), "{vp_w:?}");
 }
+
+#[test]
+fn y3_retired_manifest_never_runs_python_and_keeps_runtime_check_order() {
+    let t = TestEnv::posix();
+    let manifest = t.home().join("retired.json");
+    t.write_file(&manifest, retired_manifest_json().as_bytes());
+    let t = t.with_var("SERIALWRAP_RELEASE_MANIFEST", &manifest.to_string_lossy());
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let checks = doc["checks"].as_array().unwrap();
+    assert_eq!(s(&checks[0], "check"), "python");
+    assert_eq!(s(&checks[1], "check"), "pyyaml");
+    for check in &checks[..2] {
+        assert_eq!(s(check, "detail"), "python daemon retired");
+        assert!(b(check, "ok") && b(check, "advisory"));
+    }
+    assert!(!t.calls().iter().any(|args| args.iter().any(|arg| arg == "-I" || arg.contains("python"))), "Y3：不得啟動 Python runtime 檢查");
+}

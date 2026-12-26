@@ -748,8 +748,10 @@ fn start_not_ready_posix_15_attempts() {
     );
     assert_eq!(err, "serialwrap: daemon start failed: DAEMON_NOT_READY\n");
     let sleeps = t.clock().sleeps_s();
-    assert_eq!(sleeps.len(), 15);
-    assert!(sleeps.iter().all(|s| (s - 0.2).abs() < 1e-9));
+    // C8 Y1 取代固定次數，保留完整期限與原錯誤形狀。
+    assert_eq!(&sleeps[..4], &[0.005, 0.01, 0.02, 0.04]);
+    assert!((sleeps.iter().sum::<f64>() - 3.0).abs() < 1e-9);
+    assert!(sleeps.iter().all(|s| *s <= 0.05));
 }
 
 #[test]
@@ -759,8 +761,10 @@ fn start_not_ready_windows_50_attempts() {
     assert_eq!(rc, 2);
     assert_eq!(fstr(&json(&out), "error_code"), "DAEMON_NOT_READY");
     let sleeps = t.clock().sleeps_s();
-    assert_eq!(sleeps.len(), 50);
-    assert!(sleeps.iter().all(|s| (s - 0.2).abs() < 1e-9));
+    // C8 Y1／Y5：Windows 的期限仍為十秒。
+    assert_eq!(&sleeps[..4], &[0.005, 0.01, 0.02, 0.04]);
+    assert!((sleeps.iter().sum::<f64>() - 10.0).abs() < 1e-9);
+    assert!(sleeps.iter().all(|s| *s <= 0.05));
 }
 
 #[test]
@@ -933,7 +937,11 @@ fn restart_on_demand_timeout_is_p1_shape() {
         .with_process();
     let (rc, out, _) = t.run(&["daemon", "restart"]);
     assert_eq!(rc, 1);
-    assert_eq!(out, "{\"error_code\":\"TIMEOUT\",\"ok\":false,\"phase\":\"restart_wait_old_exit\"}\n");
+    // W4：只增加選填診斷；仍逐位元組驗證原 TIMEOUT 欄位與緊湊 JSON。
+    assert_eq!(out, concat!(
+        r#"{"error_code":"TIMEOUT","ok":false,"phase":"restart_wait_old_exit","stop_diagnostics":[{"message":"行程狀態=未知，等待位置=未知，是否已送過 SIGKILL=未知（沒有可確認的送出紀錄）；/proc 診斷不完整或平台不支援","pid":4321,"sigkill_sent":null,"state":null,"status":"unavailable","unavailable":"unsupported","wchan":null}]}"#,
+        "\n"
+    ));
     assert_eq!(t.process().spawn_count(), 0);
     assert!(t.clock().elapsed() >= Duration::from_secs(10));
 }
@@ -966,7 +974,11 @@ fn restart_waits_for_process_when_ping_is_already_down() {
         .with_rpc_refused(&sock);
     let (rc, out, _) = t.run(&["daemon", "restart"]);
     assert_eq!(rc, 1);
-    assert_eq!(out, "{\"error_code\":\"TIMEOUT\",\"ok\":false,\"phase\":\"restart_wait_old_exit\"}\n");
+    // W4：只增加選填診斷；仍逐位元組驗證原 TIMEOUT 欄位與緊湊 JSON。
+    assert_eq!(out, concat!(
+        r#"{"error_code":"TIMEOUT","ok":false,"phase":"restart_wait_old_exit","stop_diagnostics":[{"message":"行程狀態=未知，等待位置=未知，是否已送過 SIGKILL=未知（沒有可確認的送出紀錄）；/proc 診斷不完整或平台不支援","pid":4321,"sigkill_sent":null,"state":null,"status":"unavailable","unavailable":"unsupported","wchan":null}]}"#,
+        "\n"
+    ));
     assert_eq!(t.process().spawn_count(), 0, "舊行程仍存活時不得啟動新 daemon");
     assert!(t.clock().elapsed() >= Duration::from_secs(10));
 }
@@ -1618,4 +1630,16 @@ fn p277_nested_autostart_fails_when_windows_task_daemon_never_becomes_ready() {
             argv(&["schtasks", "/Run", "/TN", "serialwrap"]),
         ]
     );
+}
+
+#[test]
+fn l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn() {
+    let t = TestEnv::posix().with_process().with_rpc_ok_default(
+        "daemon.reload", r#"{"ok":false,"error_code":"METHOD_NOT_FOUND"}"#,
+    );
+    let (rc, out, _) = t.run(&["daemon", "reload"]);
+    assert_eq!(rc, 2, "{out}");
+    assert_eq!(fstr(&json(&out), "error_code"), "METHOD_NOT_FOUND");
+    assert!(fstr(&json(&out), "message").contains("尚未支援 profile reload"));
+    assert!(t.process().spawns().is_empty());
 }

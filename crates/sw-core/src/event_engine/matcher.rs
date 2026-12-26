@@ -39,7 +39,7 @@ impl PatternMatcher {
     pub fn new(p: &Pattern) -> Result<Self, RuleError> {
         let raw = match p.kind.as_str() {
             "regex" => p.value.clone(),
-            "contains" => escape(&p.value),
+            "contains" | "event" => escape(&p.value),
             other => return Err(RuleError::Value(format!("unknown pattern kind: {other}"))),
         };
         let flags = flags_from_string(&p.flags)?;
@@ -232,6 +232,7 @@ pub struct MatcherFire {
 }
 
 struct Item {
+    session_event: bool,
     selector: String,
     line: String,
     wal_seq: u64,
@@ -331,12 +332,14 @@ impl Shared {
         };
         let ctx = &self.ctx;
         for rule in rules {
+            if (rule.kind == "session_event") != item.session_event { continue; }
+            if item.session_event && rule.pattern.value != item.line { continue; }
             if !rule.selectors.iter().any(|s| s == "ALL" || *s == item.selector) {
                 continue;
             }
             let counter = ctx.counter_for(&rule.rule_id);
             let now = ctx.now_ms();
-            let active = ctx.active_cmd_id(&item.selector);
+            let active = if item.session_event { None } else { ctx.active_cmd_id(&item.selector) };
             let profile = ctx.com_profile(&item.selector);
             let Some(pm) = compiled.get(&rule.rule_id) else {
                 continue;
@@ -413,21 +416,36 @@ impl MatcherWorker {
     }
 
     pub fn feed_line(&self, selector: &str, line: String, wal_seq: u64) {
+        self.feed(selector, line, wal_seq, false);
+    }
+
+    pub fn feed_session_event(&self, selector: &str, event: &str) {
+        self.feed(selector, event.to_string(), 0, true);
+    }
+
+    fn feed(&self, selector: &str, line: String, wal_seq: u64, session_event: bool) {
         let item = Item {
+            session_event,
             selector: selector.to_string(),
             line,
             wal_seq,
         };
         let dropped = {
             let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            // session 事件（卡死／恢復）每次只送一筆、不會重送，因此不參與丟棄：滿了就丟最舊的 RX 行；
+            // 佇列裡全是 session 事件時，新的 session 事件照樣排入（筆數受 session 狀態變化次數限制），RX 行則丟新的。
             if q.len() < self.shared.queue_max {
                 q.push_back(item);
                 None
-            } else if let Some(oldest) = q.pop_front() {
+            } else if let Some(i) = q.iter().position(|queued| !queued.session_event) {
+                let oldest = q.remove(i).expect("position 剛找到");
                 q.push_back(item);
                 Some((oldest.selector, oldest.wal_seq))
+            } else if item.session_event {
+                q.push_back(item);
+                None
             } else {
-                // queue_max == 0：新 item 自身被丟棄（Python 第二次 put_nowait 仍 Full）。
+                // 含 queue_max == 0：新 item 自身被丟棄（Python 第二次 put_nowait 仍 Full）。
                 Some((item.selector, item.wal_seq))
             }
         };

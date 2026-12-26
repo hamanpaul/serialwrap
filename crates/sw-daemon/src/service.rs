@@ -55,6 +55,7 @@ const ADMISSION_METHODS: &[&str] = &[
     "alias.unassign",
     "command.cancel",
     "command.result_tail",
+    "daemon.reload",
     "device.attach",
     "device.release",
     "event.com_disable",
@@ -152,8 +153,6 @@ pub struct Service {
     pub(crate) code_fingerprint: Option<String>,
     pub(crate) code_path: Option<String>,
     pub(crate) started_at: String,
-    /// Python `_profile_count`：只計 explicit YAML target（RPC-H-17）。
-    pub(crate) profile_count: usize,
     pub(crate) allowlist: Option<TestAllowlist>,
     pub(crate) pid: u32,
     mcu: McuPatternRegistry,
@@ -379,7 +378,6 @@ impl Service {
             code_fingerprint: deps.code_fingerprint,
             code_path: deps.code_path,
             started_at: deps.started_at,
-            profile_count: deps.explicit_target_count,
             allowlist: deps.test_device_allowlist.filter(|a| a.enabled),
             pid: deps.pid,
             mcu: McuPatternRegistry::default_registry(),
@@ -711,6 +709,13 @@ impl Service {
                 Ok(pydict! { "ok" => true, "cleared" => int(cleared) })
             }
             "event.reload" => Ok(spread(engine.reload()?)),
+            "event.test" => {
+                let selector = p.str_or("selector", "")?;
+                let name = p.str_or("event", "")?;
+                if selector.is_empty() || !matches!(name.as_str(), "transport_stall" | "transport_recovered") { return Ok(invalid_args()); }
+                let rules = engine.test_session_event(&selector, &name)?;
+                Ok(pydict! { "ok" => true, "event" => name, "selector" => selector, "matched_rules" => PyValue::List(rules.into_iter().map(PyValue::from).collect()) })
+            }
             _ => {
                 let entries =
                     engine.tail(raw("rule_id"), raw("selector"), raw("since_ts"), raw("n"))?;
@@ -836,6 +841,8 @@ impl Service {
             .manager
             .list_sessions()
             .into_iter()
+            // BC-50：owner 仍優先查；非 owner 若本輪已未回應，不再追加一次路由期限。
+            .filter(|s| s.get("stale") != Some(&PyValue::Bool(true)))
             .filter_map(|s| s.get("session_id").and_then(PyValue::as_str).map(str::to_string))
             .filter(|sid| Some(sid) != owner.as_ref());
         for sid in owner.clone().into_iter().chain(others) {
@@ -879,6 +886,7 @@ impl Service {
         let p = Params::new(params);
         match method {
             "health.ping" => Ok(pydict! { "ok" => true, "pong" => true }),
+            "daemon.reload" => Ok(self.manager.reload_profiles()),
             "health.status" => Ok(crate::health::health(self)),
 
             "mcu.patterns" => self.mcu_patterns(),
@@ -1432,7 +1440,7 @@ impl Service {
             // `catch_unwind` 轉 `EXCEPTION` 且 daemon 存活。產品 build 不編譯此分支（落入 METHOD_NOT_FOUND）。
             "event.rule_set" | "event.rule_delete" | "event.rule_list" | "event.rule_get"
             | "event.com_enable" | "event.com_disable" | "event.com_status" | "event.reset"
-            | "event.reload" | "event.tail"
+            | "event.reload" | "event.tail" | "event.test"
                 if self.engine.get().is_some() =>
             {
                 let engine = Arc::clone(self.engine.get().expect("guarded"));

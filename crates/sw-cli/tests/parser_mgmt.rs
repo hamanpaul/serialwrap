@@ -155,3 +155,24 @@ fn supervision_mode_words_nargs_star() {
         ParseResult::Delegated => panic!("不應委派"),
     }
 }
+
+/// M5：daemon 擴充獨立比對 Rust-only golden，保留全部九種寬度。
+#[test]
+fn daemon_help_matches_rust_only_golden() {
+    let spec = root_spec(&SpecDefaults {
+        version_line: sw_proto::version::version_line(),
+        profile_dir: "/golden/config/profiles".into(),
+        lock_path: "/golden/run/serialwrapd.lock".into(),
+    });
+    for cols in [20, 21, 25, 30, 40, 60, 80, 90, 120] {
+        let path = common::data_root().join(format!("contracts/cli_help/rust_only/daemon.{cols}.txt"));
+        let want = std::fs::read_to_string(path).expect("daemon Rust-only golden 必須存在");
+        match parse_args(&spec, &["daemon".into(), "--help".into()], cols - 2) {
+            ParseResult::Exit(x) => {
+                assert_eq!(x.code, 0);
+                assert_eq!(x.stdout, want, "寬度 {cols}");
+            }
+            _ => panic!("daemon --help 應成功結束"),
+        }
+    }
+}

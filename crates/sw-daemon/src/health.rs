@@ -93,7 +93,8 @@ pub fn health(svc: &Service) -> PyDict {
     let sessions = svc.manager.list_sessions();
     let devices = svc.manager.list_devices();
     let mut warnings: Vec<PyValue> = Vec::new();
-    if svc.profile_count == 0 {
+    let catalog = svc.manager.profile_catalog();
+    if catalog.load.profiles.is_empty() {
         warnings.push(PyValue::from("no_profiles_loaded"));
     }
     if devices.is_empty() {
@@ -130,6 +131,9 @@ pub fn health(svc: &Service) -> PyDict {
             "newline_forbidden" => true,
         },
     };
+    for (key, value) in catalog.status().0.iter() {
+        result.insert(key, value.clone());
+    }
     if !warnings.is_empty() {
         result.insert("warnings", PyValue::List(warnings));
     }

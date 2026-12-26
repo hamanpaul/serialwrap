@@ -643,8 +643,14 @@ fn handoff_session_query_timeout_preserves_lease_ticket() {
     let incomplete = thread::spawn(move || mgr.list_sessions());
     entered.recv_timeout(Duration::from_secs(2)).expect("GetState request 進入 actor");
     let rows = incomplete.join().expect("session.list query");
-    assert!(rows.is_empty(), "actor GetState 逾時應重現 filter_map 遺漏：{rows:?}");
     resume.send(()).expect("放行 actor");
+    // BC-50：一般清單必須保留未回應列；交接仍須使用完整快照，不能拿最後已知 READY 授權。
+    assert_eq!(rows.len(), 1, "actor GetState 逾時不得漏列：{rows:?}");
+    assert_eq!(s(&rows[0], "com"), Some("COM0"));
+    assert_eq!(s(&rows[0], "state"), Some("READY"));
+    assert_eq!(rows[0].get("stale"), Some(&PyValue::Bool(true)));
+    assert_eq!(s(&rows[0], "stale_reason"), Some("actor_unresponsive"));
+    assert_eq!(rows[0].get("interactive_session_id"), Some(&PyValue::Null), "未知 lease 不得捏造");
 
     let (entered, resume) = r.mgr.pause_next_request_for_test("COM0").expect("COM0 actor");
     let svc = r.svc.clone();

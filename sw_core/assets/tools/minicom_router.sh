@@ -127,9 +127,14 @@ _find_row_by_selector() {
   printf '%s' "${obj}" | jq -c --arg sel "${sel}" '.sessions[]? | select(.alias==$sel or .com==$sel or .session_id==$sel)' | head -n 1
 }
 
+# BC-50：所有開啟、等待與重接判斷共用；最後已知 READY／ATTACHED 不代表目前可用。
+_row_state() {
+  printf '%s' "$1" | jq -r 'if .stale == true then "未回應" else .state // "" end'
+}
+
 _find_first_ready_row() {
   local obj="$1"
-  printf '%s' "${obj}" | jq -c '.sessions[]? | select(.state=="READY")' | head -n 1
+  printf '%s' "${obj}" | jq -c '.sessions[]? | select(.stale != true and .state=="READY")' | head -n 1
 }
 
 _find_first_console_row() {
@@ -140,13 +145,14 @@ _find_first_console_row() {
     printf '%s' "${row}"
     return 0
   fi
-  printf '%s' "${obj}" | jq -c '.sessions[]? | select(.state=="ATTACHED")' | head -n 1
+  printf '%s' "${obj}" | jq -c '.sessions[]? | select(.stale != true and .state=="ATTACHED")' | head -n 1
 }
 
 _find_first_reprobe_row() {
   local obj="$1"
   printf '%s' "${obj}" | jq -c '
     .sessions[]?
+    | select(.stale != true)
     | select(.state!="READY")
     | select(
         ((.last_error // "") == "PROMPT_UNAVAILABLE")
@@ -163,7 +169,7 @@ _find_first_reprobe_row() {
 _row_needs_reprobe_hint() {
   local row="$1"
   [[ "$(printf '%s' "${row}" | jq -r '
-    (((.last_error // "") == "PROMPT_UNAVAILABLE")
+    (.stale != true) and (((.last_error // "") == "PROMPT_UNAVAILABLE")
       or ((.last_error // "") == "PROMPT_TIMEOUT")
       or ((.last_error // "") | endswith("_PROMPT_TIMEOUT"))
       or ((.last_error // "") == "RX_FLOOD")
@@ -176,12 +182,12 @@ _row_needs_reprobe_hint() {
 _find_attach_selector_default() {
   local obj="$1"
   local pick
-  pick="$(printf '%s' "${obj}" | jq -r --arg com "${PREFERRED_COM}" '.sessions[]? | select(.com==$com) | .com' | head -n 1)"
+  pick="$(printf '%s' "${obj}" | jq -r --arg com "${PREFERRED_COM}" '.sessions[]? | select(.stale != true and .com==$com) | .com' | head -n 1)"
   if [[ -n "${pick}" ]]; then
     printf '%s' "${pick}"
     return 0
   fi
-  printf '%s' "${obj}" | jq -r '.sessions[]?.com' | head -n 1
+  printf '%s' "${obj}" | jq -r '.sessions[]? | select(.stale != true) | .com' | head -n 1
 }
 
 _exec_minicom() {
@@ -348,7 +354,7 @@ _wait_console_row() {
     row="$(_find_row_by_selector "${state_json}" "${sel}")"
     if [[ -n "${row}" ]]; then
       local state
-      state="$(printf '%s' "${row}" | jq -r '.state // ""')"
+      state="$(_row_state "${row}")"
       if [[ "${state}" == "READY" || "${state}" == "ATTACHED" ]]; then
         printf '%s' "${row}"
         return 0
@@ -401,7 +407,7 @@ _attach_and_wait_console_row() {
   if _json_ok "${state_json}" 2>/dev/null; then
     row="$(_find_row_by_selector "${state_json}" "${sel}")"
     if [[ -n "${row}" ]]; then
-      state="$(printf '%s' "${row}" | jq -r '.state // "unavailable"')"
+      state="$(_row_state "${row}")"
       last_error="$(printf '%s' "${row}" | jq -r '.last_error // "-"')"
       reprobe_attempts="$(printf '%s' "${row}" | jq -r '.reprobe_attempts // 0')"
       reprobe_exhausted="$(printf '%s' "${row}" | jq -r '.reprobe_exhausted // false')"
@@ -422,7 +428,7 @@ _wait_ready_row() {
   local sel="$1"
   local row=""
   row="$(_wait_console_row "${sel}")" || return 1
-  if [[ "$(printf '%s' "${row}" | jq -r '.state // ""')" == "READY" ]]; then
+  if [[ "$(_row_state "${row}")" == "READY" ]]; then
       printf '%s' "${row}"
       return 0
   fi
@@ -443,7 +449,7 @@ _wait_ready_only_row() {
     fi
     row="$(_find_row_by_selector "${state_json}" "${sel}")"
     if [[ -n "${row}" ]]; then
-      state="$(printf '%s' "${row}" | jq -r '.state // ""')"
+      state="$(_row_state "${row}")"
       if [[ "${state}" == "READY" ]]; then
         printf '%s' "${row}"
         return 0
@@ -516,7 +522,7 @@ _broker_reattach_wait() {
     if _json_ok "${state_json}" 2>/dev/null; then
       row="$(_find_row_by_selector "${state_json}" "${sel}")"
       if [[ -n "${row}" ]]; then
-        state="$(printf '%s' "${row}" | jq -r '.state // ""')"
+        state="$(_row_state "${row}")"
         _BROKER_LAST_STATE="${state:-unknown}"
         if [[ "${state}" == "READY" || "${state}" == "ATTACHED" ]] && _broker_attach "${sel}"; then
           if [[ -e "${_BROKER_VTTY}" ]]; then
@@ -637,7 +643,11 @@ if _json_ok "${state_json}"; then
     fi
   else
     row="$(_find_row_by_selector "${state_json}" "${selector}")"
-    if [[ -n "${row}" && "$(printf '%s' "${row}" | jq -r '.state // ""')" != "READY" && "$(printf '%s' "${row}" | jq -r '.state // ""')" != "ATTACHED" && "${ATTACH_WHEN_NOT_READY}" == "1" ]]; then
+    if [[ -n "${row}" && "$(_row_state "${row}")" == "未回應" ]]; then
+      echo "minicom_router: ${selector} 未回應（actor_unresponsive）；請稍後重試" >&2
+      exit 2
+    fi
+    if [[ -n "${row}" && "$(_row_state "${row}")" != "READY" && "$(_row_state "${row}")" != "ATTACHED" && "${ATTACH_WHEN_NOT_READY}" == "1" ]]; then
       if _attach_and_wait_console_row "${selector}"; then
         :
       fi
@@ -649,7 +659,7 @@ if _json_ok "${state_json}"; then
   fi
 
   if [[ -n "${row:-}" ]]; then
-    state="$(printf '%s' "${row}" | jq -r '.state // ""')"
+    state="$(_row_state "${row}")"
   else
     state=""
   fi

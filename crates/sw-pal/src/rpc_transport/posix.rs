@@ -73,6 +73,16 @@ impl RpcConnector for NativeRpcConnector {
 }
 
 impl RpcStream for SocketStream {
+    #[cfg(target_os = "linux")]
+    fn local_peer_pid(&self) -> Option<u32> {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+        // SAFETY: fd 屬於此 stream，cred 與 len 均指向足夠大小的可寫記憶體。
+        let rc = unsafe { libc::getsockopt(self.fd, libc::SOL_SOCKET, libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(), &mut len) };
+        (rc == 0 && len as usize == std::mem::size_of_val(&cred))
+            .then(|| u32::try_from(cred.pid).ok()).flatten().filter(|pid| *pid > 0)
+    }
     fn send_all(&mut self, data: &[u8]) -> PalResult<()> {
         let deadline = match self.timeout {
             SockTimeout::Blocking(duration) => Instant::now().checked_add(duration),

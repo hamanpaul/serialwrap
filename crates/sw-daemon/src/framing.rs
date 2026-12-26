@@ -1280,7 +1280,10 @@ mod cov_tests {
                         })))
                     }
                     _ => {
-                        let _ = self.done_tx.try_send(());
+                        // 等連線執行緒真的寫出回覆才放行停止；只等「接受過下一條」時，停止可能早於它讀到請求。
+                        if !self.served.lock().unwrap().is_empty() {
+                            let _ = self.done_tx.try_send(());
+                        }
                         Ok(None)
                     }
                 }

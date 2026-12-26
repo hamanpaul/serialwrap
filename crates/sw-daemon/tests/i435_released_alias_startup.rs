@@ -158,6 +158,7 @@ fn watch_scan_with(
 struct Run {
     sessions: Vec<PyDict>,
     late_sessions: Vec<PyDict>,
+    stale_sessions: Vec<PyDict>,
     state: LoadedState,
     bytes: Vec<u8>,
     scans_before_watcher: usize,
@@ -255,6 +256,8 @@ fn scenario_with_scan(
     let late_states = Arc::new(Mutex::new(Vec::new()));
     let late_states_hook = late_states.clone();
     let observed = Arc::new(Mutex::new((Vec::new(), Vec::new(), 0)));
+    let stale = Arc::new(Mutex::new(Vec::new()));
+    let stale_hook = stale.clone();
     let observed_hook = observed.clone();
     let scans_hook = scans.clone();
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -270,6 +273,7 @@ fn scenario_with_scan(
                 let mut result = observed_hook.lock().unwrap();
                 result.0 = m.list_sessions();
                 result.2 = scans_hook.load(Ordering::SeqCst);
+                *stale_hook.lock().unwrap() = stale_released(&m, &result.0);
                 if reclaim {
                     *reclaim_hook.lock().unwrap() = Some(m.route(NEW, sw_core::session_core::SessionRequest::DeviceAttach { force: false }, GUARD).unwrap());
                     result.1 = m.list_sessions();
@@ -295,7 +299,8 @@ fn scenario_with_scan(
     let reclaim = reclaim_reply.lock().unwrap().clone();
     let late_opens = late_opens.lock().unwrap().clone();
     let late_states = late_states.lock().unwrap().clone();
-    Run { sessions, late_sessions, state, bytes, scans_before_watcher,
+    let stale_sessions = stale.lock().unwrap().clone();
+    Run { sessions, late_sessions, stale_sessions, state, bytes, scans_before_watcher,
         opens: handles.devices.iter().map(|d| d.open_attempts()).collect(),
         tx: handles.devices.iter().map(|d| d.tx_len()).collect(),
         reclaim, late_opens, late_states }
@@ -306,11 +311,39 @@ fn state_of(rows: &[PyDict], sid: &str) -> Option<String> {
         .and_then(|r| r.get("state")).and_then(PyValue::as_str).map(str::to_string)
 }
 
+/// 只扣住 RELEASED actor；所有測試仍經正式啟動與磁碟 state.json。
+fn stale_released(m: &Arc<SessionManager>, rows: &[PyDict]) -> Vec<PyDict> {
+    let mut paused = Vec::new();
+    for row in rows.iter().filter(|r| r.get("state").and_then(PyValue::as_str) == Some("RELEASED")) {
+        let sid = row.get("session_id").and_then(PyValue::as_str).unwrap().to_string();
+        let (entered, resume) = m.pause_next_request_for_test(&sid).unwrap();
+        let manager = m.clone();
+        let query = std::thread::spawn(move || {
+            manager.route(&sid, sw_core::session_core::SessionRequest::GetState, GUARD)
+        });
+        entered.recv_timeout(GUARD).unwrap();
+        paused.push((resume, query));
+    }
+    m.set_query_timeout_for_test(Duration::from_millis(10));
+    let result = m.list_sessions();
+    for (resume, query) in paused { resume.send(()).unwrap(); query.join().unwrap().unwrap(); }
+    m.set_query_timeout_for_test(Duration::from_secs(5));
+    result
+}
+
+fn assert_release_fields(normal: &PyDict, stale: &PyDict) {
+    assert_eq!(stale.get("stale"), Some(&PyValue::Bool(true)));
+    for key in ["released_by", "released_at", "released_reason"] {
+        assert_eq!(stale.get(key), normal.get(key), "正常與 stale release 欄位必須相同：{key}");
+    }
+}
+
 fn assert_moved(r: &Run, name: &str) {
     assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"), "{:?}", r.sessions);
     assert_eq!(state_of(&r.sessions, OLD), None, "舊 session 不得重建");
     assert_eq!(r.sessions.len(), 1, "同板只有一個 session");
     assert_eq!(r.sessions[0].get("last_error"), Some(&PyValue::Null), "在線板應仍可由 target 收回，不得誤報離線");
+    assert_release_fields(&r.sessions[0], &r.stale_sessions[0]);
     assert_eq!(r.state.released.get(NEW), Some(&row(name)), "保留原始 released 欄位與路徑");
     assert!(!r.state.released.contains_key(OLD));
     assert!(!r.state.bindings.contains_key(OLD));
@@ -620,4 +653,60 @@ fn d5_rpc_backend_failure_has_no_early_console_warning() {
     let out = run_to_exit(&env, &vars, &[]);
     assert_eq!(out.code, Some(1));
     assert_eq!(out.stderr, "serialwrapd: unsupported backend: 'bogus'\n");
+}
+
+/// L8：loader 接受的非字串值，正常與 stale 必須經過同一公開轉換。
+#[test]
+fn bc50_persisted_release_types_match_stale_after_startup() {
+    for (by, at, reason) in [
+        (PyValue::from(7), PyValue::from("2026-12-26T00:00:00Z"), PyValue::from(9)),
+        (PyValue::Bool(true), PyValue::from(12), sw_proto::pydict! { "tool" => "flash" }.into()),
+        (PyValue::Null, PyValue::Null, PyValue::List(vec!["flash".into()])),
+    ] {
+        let env = isolated_env();
+        let id = env.by_id_dir.join("usb-A").display().to_string();
+        let mut state = LoadedState::default();
+        state.released.insert(NEW.into(), ReleasedRow {
+            by_id: id.clone().into(), released_by: by, released_at: at, reason,
+        });
+        fs::write(env.state_dir.join("state.json"), serialize_state(&state)).unwrap();
+        let r = run(&env, &id, vec![board(&id, "port-A", REAL)], false, None, false);
+        assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"));
+        assert_release_fields(&r.sessions[0], &r.stale_sessions[0]);
+        for key in ["released_by", "released_at"] {
+            assert!(matches!(r.stale_sessions[0].get(key), Some(PyValue::Str(_) | PyValue::Null)));
+        }
+    }
+}
+
+/// L9：搬移後的快照不再能確認同板（不同板／任一側名稱有歧義），stale 不得帶出舊 release。
+#[test]
+fn bc50_stale_release_rejects_different_or_ambiguous_snapshot() {
+    for case in ["different", "ambiguous_old", "ambiguous_target"] {
+        let env = isolated_env();
+        let id = env.by_id_dir.join("usb-A").display().to_string();
+        let path = env.by_path_dir.join("port-A").display().to_string();
+        seed(&env, &id);
+        let initial = vec![board(&id, &path, REAL)];
+        let mut changed = initial.clone();
+        match case {
+            "different" => {
+                changed[0].1.aliases.clear();
+                changed.push(board("other", &path, "/dev/sw-435-b"));
+            }
+            "ambiguous_old" => changed.push(board("other", &id, "/dev/sw-435-b")),
+            _ => changed.push(board("other", &path, "/dev/sw-435-b")),
+        }
+        let r = scenario_with_scan(&env, &path, initial, false, vec![changed], false, false, false,
+            |m, _, snapshot| {
+                m.update_devices(snapshot);
+                stale_released(m, &m.list_sessions())
+            });
+        assert_moved(&r, &id);
+        let stale = r.late_sessions.iter().find(|r| r.get("session_id").and_then(PyValue::as_str) == Some(NEW)).unwrap();
+        assert_eq!(stale.get("stale"), Some(&PyValue::Bool(true)));
+        for key in ["released_by", "released_at", "released_reason"] {
+            assert_eq!(stale.get(key), Some(&PyValue::Null), "不可證明同板時不帶 release：{case}/{key}");
+        }
+    }
 }

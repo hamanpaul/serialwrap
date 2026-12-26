@@ -688,6 +688,11 @@ impl StateModel {
             .collect()
     }
 
+    /// BC-50：只借用已實體化的釋出紀錄，避免清單為了三個欄位複製整份持久化模型。
+    pub(crate) fn materialized_release(&self, sid: &str) -> Option<&ReleasedRow> {
+        self.state.released.get(sid)
+    }
+
     /// 已載入但尚未實體化的 released 列（Python `_loaded_released`；SessionManager 啟動時逐列嘗試實體化）。
     pub fn unmaterialized_released(&self) -> &IndexMap<String, ReleasedRow> {
         &self.loaded_released

@@ -296,3 +296,7 @@ fn map_std_io_error(error: std::io::Error) -> PalError {
         .map(crate::traits::windows_wsa_error)
         .unwrap_or_else(|| PalError::plain(PalErrorKind::Io, error.to_string()))
 }
+
+#[cfg(test)]
+#[path = "windows_coverage_tests.rs"]
+mod coverage_v053;

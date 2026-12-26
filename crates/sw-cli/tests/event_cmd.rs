@@ -17,6 +17,7 @@ fn event_cmd_method_table_matches() {
             ("reset", "event.reset"),
             ("reload", "event.reload"),
             ("tail", "event.tail"),
+            ("test", "event.test"),
         ]
     );
 }

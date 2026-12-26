@@ -1,6 +1,6 @@
 //! RPC 方法表與型別（P3-T7）。
 //!
-//! 方法名稱以 `contracts/rpc_schema.json` 為權威來源（`x-methods` 54 項＋ `x-pending` 的 `daemon.handoff_stop`，SC-11）。
+//! 方法名稱以 `contracts/rpc_schema.json` 為權威來源（`x-methods` 與 `x-pending`，含 SC-11、issue 182 與 SC-43 的 Rust-only 方法）。
 //! 重試白名單與長逾時集合分別取自 [`crate::constants`]，測試 `tests/rpc_types.rs` 以集合比對。
 
 use crate::constants::{LONG_RPC_METHODS, RETRYABLE_READONLY_METHODS};
@@ -10,6 +10,7 @@ use crate::constants::{LONG_RPC_METHODS, RETRYABLE_READONLY_METHODS};
 pub enum Method {
     HealthPing,
     HealthStatus,
+    DaemonReload,
     DaemonStop,
     DaemonHandoffStop,
     DeviceList,
@@ -63,13 +64,15 @@ pub enum Method {
     EventReset,
     EventReload,
     EventTail,
+    EventTest,
     Unknown(String),
 }
 
-/// 方法名稱表（55 項），與 [`Method`] 的已知變體一一對應。
-static KNOWN: [&str; 55] = [
+/// 方法名稱表，與 [`Method`] 的已知變體一一對應。
+static KNOWN: &[&str] = &[
     "health.ping",
     "health.status",
+    "daemon.reload",
     "daemon.stop",
     "daemon.handoff_stop",
     "device.list",
@@ -123,6 +126,7 @@ static KNOWN: [&str; 55] = [
     "event.reset",
     "event.reload",
     "event.tail",
+    "event.test",
 ];
 
 impl Method {
@@ -131,6 +135,7 @@ impl Method {
         match self {
             Method::HealthPing => "health.ping",
             Method::HealthStatus => "health.status",
+            Method::DaemonReload => "daemon.reload",
             Method::DaemonStop => "daemon.stop",
             Method::DaemonHandoffStop => "daemon.handoff_stop",
             Method::DeviceList => "device.list",
@@ -184,6 +189,7 @@ impl Method {
             Method::EventReset => "event.reset",
             Method::EventReload => "event.reload",
             Method::EventTail => "event.tail",
+            Method::EventTest => "event.test",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -193,6 +199,7 @@ impl Method {
         match s {
             "health.ping" => Method::HealthPing,
             "health.status" => Method::HealthStatus,
+            "daemon.reload" => Method::DaemonReload,
             "daemon.stop" => Method::DaemonStop,
             "daemon.handoff_stop" => Method::DaemonHandoffStop,
             "device.list" => Method::DeviceList,
@@ -246,13 +253,14 @@ impl Method {
             "event.reset" => Method::EventReset,
             "event.reload" => Method::EventReload,
             "event.tail" => Method::EventTail,
+            "event.test" => Method::EventTest,
             _ => Method::Unknown(s.to_string()),
         }
     }
 
-    /// 已知方法名稱（55 項，無重複）。
+    /// 已知方法名稱（無重複）。
     pub fn known() -> &'static [&'static str] {
-        &KNOWN
+        KNOWN
     }
 
     /// 是否在 client 端可安全重送的唯讀白名單內（`RETRYABLE_READONLY_METHODS`）。
@@ -260,7 +268,7 @@ impl Method {
         RETRYABLE_READONLY_METHODS.contains(&self.as_str())
     }
 
-    /// 是否使用長 RPC 逾時（`LONG_RPC_METHODS`）。
+    /// 是否使用長 RPC 逾時（含 Rust-only 擴充）。
     pub fn uses_long_timeout(&self) -> bool {
         LONG_RPC_METHODS.contains(&self.as_str())
     }

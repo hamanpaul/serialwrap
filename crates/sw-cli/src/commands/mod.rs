@@ -16,14 +16,17 @@ pub mod remote_cmd;
 pub mod rpc_cmds;
 pub mod service_cmd;
 pub mod skill_cmd;
+pub mod usb_reset_cmd;
 pub mod supervision_cmd;
 
 pub fn dispatch(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
     let path = ns.path();
     match path.as_slice() {
+        ["device", "usb-reset"] => return usb_reset_cmd::run(ctx, ns),
         ["event", ..] => return event_cmd::dispatch_event(ctx, ns),
         ["daemon", "start"] => return daemon_cmd::run_daemon_start(ns, ctx),
         ["daemon", "stop"] => return daemon_cmd::run_daemon_stop(ns, ctx),
+        ["daemon", "reload"] => return daemon_cmd::run_daemon_reload(ns, ctx),
         ["daemon", "status"] => return daemon_cmd::run_daemon_status(ns, ctx),
         ["daemon", "restart"] => return daemon_cmd::run_daemon_restart(ns, ctx),
         ["remote", ..] => return remote_cmd::run_remote(ctx, ns),

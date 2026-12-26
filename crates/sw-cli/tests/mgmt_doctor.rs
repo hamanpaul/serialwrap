@@ -367,8 +367,8 @@ fn s1m241_doctor_daemon_code_current_matrix() {
         );
         assert_eq!(s(check, "fix"), "");
         assert!(t.rpc().request_count(&endpoint, "health.ping") > 0);
-        // 前兩筆為一般與本項 endpoint resolver 的 0.2 s 探測；health.ping 本身固定 0.5 s。
-        let expected_timeouts = vec![0.2, 0.2, 0.5, 0.5, 0.5, 0.2, 0.5];
+        // 前兩筆為一般與本項 endpoint resolver 的 0.2 s 探測；C8 Y3：health 查詢本身固定 2 s。
+        let expected_timeouts = vec![0.2, 0.2, 2.0, 2.0, 2.0, 0.2, 2.0];
         assert_eq!(
             t.rpc().timeouts_s(),
             expected_timeouts,
@@ -1881,15 +1881,15 @@ fn runtime_path_outside_bundle_is_not_executed() {
 
 #[test]
 fn doctor_ignores_timeout_and_retries() {
-    // doctor 的固定逾時（health.status 0.5 s、runtime 5 s、--version 2 s）不讀 --timeout／--retries（01 §4.6）。
+    // doctor 的固定逾時（health.status 2 s、runtime 5 s、--version 2 s）不讀 --timeout／--retries（01 §4.6）。
     let t = TestEnv::posix().with_doctor_bundle("3.12.7");
     let (rc, _out, _) = t.run(&["--timeout", "99", "--retries", "5", "doctor"]);
     assert_eq!(rc, 0);
     let rpc = t.rpc().timeouts_s();
     assert!(!rpc.is_empty());
     assert!(
-        rpc.iter().all(|seconds| (seconds - 0.5).abs() < 1e-9),
-        "health.status 逾時應為 0.5 s：{rpc:?}"
+        rpc.iter().all(|seconds| (seconds - 2.0).abs() < 1e-9),
+        "C8 Y3：health.status 逾時應為 2 s：{rpc:?}"
     );
     let runtime_timeouts: Vec<_> = t
         .calls()

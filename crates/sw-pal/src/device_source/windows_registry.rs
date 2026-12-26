@@ -474,3 +474,84 @@ fn wide_null(value: &str) -> Vec<u16> {
 fn is_missing(code: u32) -> bool {
     code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND
 }
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::*;
+
+    #[test]
+    fn registry_readonly_missing_hive_validation_and_utf16() {
+        assert_eq!(strip_hklm(r"HKLM\SOFTWARE"), Some("SOFTWARE"));
+        assert_eq!(strip_hklm(r"hkey_local_machine\SOFTWARE"), Some("SOFTWARE"));
+        assert_eq!(strip_hklm(r"HKCU\Environment"), None);
+        assert_eq!(strip_hklm("HKLM"), None);
+        let registry = WinRegistryView;
+        assert_eq!(
+            registry.enum_values(r"HKCU\Environment").unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        let absent = format!(
+            r"HKLM\SOFTWARE\serialwrap-test-{}-absent",
+            std::process::id()
+        );
+        assert!(registry.enum_values(&absent).unwrap().is_empty());
+        assert!(registry.enum_subkeys(&absent).unwrap().is_empty());
+        assert_eq!(registry.query_string(&absent, "none").unwrap(), None);
+        assert_eq!(
+            decode_registry_string(&[65, 0, 0, 0, 66, 0]),
+            Some("A".into())
+        );
+        assert_eq!(decode_registry_string(&[0, 0xd8]), Some("�".into()));
+        assert_eq!(decode_registry_string(&[65]), Some("".into()));
+        assert_eq!(wide_null("中"), vec![0x4e2d, 0]);
+        for code in [2, 3] {
+            assert!(is_missing(code));
+        }
+        for code in [0, 5, 87] {
+            assert!(!is_missing(code));
+        }
+    }
+
+    #[test]
+    fn readonly_system_root_values_subkeys_and_missing_value() {
+        let registry = WinRegistryView;
+        let key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        let expected = std::env::var("SYSTEMROOT").unwrap();
+        let root = registry.query_string(key, "SystemRoot").unwrap().unwrap();
+        assert!(root.eq_ignore_ascii_case(&expected), "SystemRoot={root:?}");
+        let rows = registry.enum_values(key).unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|(name, _)| name == "SystemRoot")
+                .map(|(_, value)| value),
+            Some(&root)
+        );
+        let names = registry
+            .enum_subkeys(r"HKLM\SOFTWARE\Microsoft\Windows NT")
+            .unwrap();
+        assert!(names.iter().any(|name| name == "CurrentVersion"));
+        assert_eq!(
+            registry
+                .query_string(key, "serialwrap-test-absent-value")
+                .unwrap(),
+            None
+        );
+        let handle = open_key(key).unwrap();
+        let (kind, bytes) = query_value(handle.0, "SystemRoot").unwrap().unwrap();
+        assert_eq!(kind, REG_SZ);
+        assert_eq!(decode_registry_string(&bytes), Some(root));
+        assert_eq!(
+            query_value(handle.0, "serialwrap-test-absent-value").unwrap(),
+            None
+        );
+        // 無效控制代碼只進行唯讀查詢，驗證錯誤不會被當成缺值。
+        assert_eq!(
+            query_value(std::ptr::null_mut(), "x").unwrap_err().winerror,
+            Some(6)
+        );
+        assert_eq!(
+            enum_value(std::ptr::null_mut(), 0).unwrap_err().winerror,
+            Some(6)
+        );
+    }
+}
